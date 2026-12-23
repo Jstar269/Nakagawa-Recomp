@@ -3976,6 +3976,93 @@ static void test_player_handle_word(void) {
     free(image);
 }
 
+/* A paused player holds its picture (#5639). pspautotests tests/video/psmfplayer/getvideodata.expected
+ * and playmode.expected at 49ed32cd5890d3817d18d253fa7ea95b7faa8279 (recorded on a PSP; corroborative
+ * here): while paused, scePsmfPlayerGetVideoData returns 0, writes the picture and keeps its time. The
+ * audio getter gives nothing meanwhile, so after the pause both go on where they stopped. The guest
+ * may have drawn over the old buffer or pass another one, so neither is relied on.
+ *
+ * MUTANT: drop the play-mode test in h_PsmfGetVideo -- the picture's time moves on during the pause.
+ * MUTANT: copy from the last display buffer instead of the held picture -- the drawn-over bytes return. */
+#define AV_NID_CHANGE_PLAY_MODE 0xa3d81169u
+#define AV_NID_CONFIG_PLAYER    0x1e57a8e7u
+#define PAUSE_BUF_B (GUEST_BUF + 0x40000u)
+static int pause_step(uint32_t buf, uint32_t stride, uint32_t *pts) {
+    MEM_W32(AV_VIDEO + 0, stride);
+    MEM_W32(AV_VIDEO + 4, buf);
+    MEM_W32(AV_VIDEO + 8, 0xdeadbeefu);
+    (void)guest_mpeg_import(AV_NID_UPDATE, AV_PLAYER, 0, 0, 0, 0);
+    const uint32_t r = guest_mpeg_import(AV_NID_GET_VIDEO, AV_PLAYER, AV_VIDEO, 0, 0, 0);
+    *pts = MEM_R32(AV_VIDEO + 8);
+    return r == 0u;
+}
+
+static void test_paused_player_holds_its_picture(void) {
+    enum { ROW = 64u * 4u, ROWS = FIX_H_MBS * 16u, BYTES = ROW * ROWS };
+    static uint8_t last[BYTES];
+    uint32_t size = 0, pts = 0, held = 0;
+    uint8_t *image;
+    if (!sr_h264_backend_available()) {
+        media_skip("the paused player's picture needs an H.264 backend\n");
+        return;
+    }
+    image = build_psmf_av(&size, AV_LAYOUT_SPLIT);
+    if (!image) { CHECK(0, "psmf-pause: the stream builds"); return; }
+    s_player_image = image;
+    s_player_image_size = size;
+    lc_prepare_guest();
+    CHECK(guest_mpeg_import(AV_NID_CREATE, AV_PLAYER, AV_CREATE, 0, 0, 0) == 0 &&
+              lc_play_first_picture(AV_PLAYER),
+          "psmf-pause: the movie plays its first picture");
+    for (int i = 0; i < 5; i++)
+        CHECK(pause_step(GUEST_BUF, 64u, &held), "psmf-pause: the movie plays on");
+    CHECK((int64_t)held == av_video_pts(5), "psmf-pause: six pictures were shown");
+    memcpy(last, SR_HOST(GUEST_BUF), BYTES);
+
+    CHECK(guest_mpeg_import(AV_NID_CHANGE_PLAY_MODE, AV_PLAYER, 3u, 1u, 0, 0) == 0, "psmf-pause: the movie pauses");
+    int same_time = 1, same_picture = 1, silent = 1;
+    for (int i = 0; i < 20; i++) {
+        const uint32_t buf = (i & 1) ? PAUSE_BUF_B : GUEST_BUF;
+        memset(SR_HOST(GUEST_BUF), 0xa5, BYTES);
+        memset(SR_HOST(PAUSE_BUF_B), 0xa5, BYTES);
+        if (!pause_step(buf, 64u, &pts) || pts != held) same_time = 0;
+        if (memcmp(SR_HOST(buf), last, BYTES) != 0) same_picture = 0;
+        if (guest_mpeg_import(AV_NID_GET_AUDIO, AV_PLAYER, AV_AUDIO, 0, 0, 0) != AV_ERR_NO_DATA) silent = 0;
+    }
+    CHECK(same_time, "psmf-pause: every video call during the pause succeeds with the same time");
+    CHECK(same_picture, "psmf-pause: and writes the same picture into the buffer of that call");
+    CHECK(silent, "psmf-pause: no sound is handed out during the pause");
+    CHECK(guest_mpeg_import(AV_NID_GET_CUR_PTS, AV_PLAYER, AV_PTSOUT, 0, 0, 0) == 0 && MEM_R32(AV_PTSOUT) == held,
+          "psmf-pause: the player's current time stands still");
+
+    /* Another stride during the pause: the same rows, the rest of each line untouched. */
+    memset(SR_HOST(PAUSE_BUF_B), 0xa5, 2u * BYTES);
+    CHECK(pause_step(PAUSE_BUF_B, 128u, &pts) && pts == held, "psmf-pause: a wider buffer is filled too");
+    int rows = 1;
+    for (uint32_t y = 0; y < ROWS; y++) {
+        const uint8_t *line = SR_HOST(PAUSE_BUF_B + y * 2u * ROW);
+        if (memcmp(line, last + y * ROW, ROW) != 0) rows = 0;
+        for (uint32_t x = ROW; x < 2u * ROW; x++) if (line[x] != 0xa5) rows = 0;
+    }
+    CHECK(rows, "psmf-pause: each row lands on the wider stride and nothing beyond it is written");
+
+    /* No copy in another pixel mode: no data, and the movie still does not move. */
+    CHECK(guest_mpeg_import(AV_NID_CONFIG_PLAYER, AV_PLAYER, 1u, 0u, 0, 0) == 0 &&
+              guest_mpeg_import(AV_NID_GET_VIDEO, AV_PLAYER, AV_VIDEO, 0, 0, 0) == AV_ERR_NO_DATA &&
+              guest_mpeg_import(AV_NID_CONFIG_PLAYER, AV_PLAYER, 1u, 3u, 0, 0) == 0,
+          "psmf-pause: a pixel mode changed during the pause gives no data");
+
+    CHECK(guest_mpeg_import(AV_NID_CHANGE_PLAY_MODE, AV_PLAYER, 0u, 1u, 0, 0) == 0, "psmf-pause: the movie goes on");
+    CHECK(pause_step(GUEST_BUF, 64u, &pts) && (int64_t)pts == av_video_pts(6) &&
+              memcmp(SR_HOST(GUEST_BUF), last, BYTES) != 0,
+          "psmf-pause: the next picture follows the one that was held");
+    CHECK(guest_mpeg_import(AV_NID_GET_AUDIO, AV_PLAYER, AV_AUDIO, 0, 0, 0) == 0, "psmf-pause: and the sound goes on");
+    CHECK(guest_mpeg_import(AV_NID_DELETE, AV_PLAYER, 0, 0, 0, 0) == 0, "psmf-pause: the player is deleted");
+    s_player_image = NULL;
+    s_player_image_size = 0;
+    free(image);
+}
+
 /* #2205: scePsmfPlayerGetAudioData checks the access unit's length against the size in its header
  * in psmf_audio_fill (hle_mpeg.c).  A 0x810-byte frame (b2 & 3 = 1) is read as a 0x110-byte one
  * if the multiply comes before the OR, and the player then refuses every audio block. */
@@ -5287,7 +5374,7 @@ static void pb_audio_step(const PbScenario *sc) {
         ? guest_mpeg_import(PB_NID_OUT2_BLOCK, 0x8000u, pb_audio_buf(played), 0, 0, 0)
         : guest_mpeg_import(PB_NID_OUTPUT_BLOCK, (uint32_t)pb.channel, 0x8000u,
                             pb_audio_buf(played), 0, 0);
-    CHECK(sc->output2 ? r == 0u : r == (uint32_t)PB_FRAMES,
+    CHECK(r == (uint32_t)PB_FRAMES,
           "psmf-present: the production audio output handler accepts the block");
     pb_check_new_windows(sc);
 }
@@ -8171,8 +8258,7 @@ static int videorec_audio_hooks(const char *dir, const char *which) {
                      : output2 ? guest_mpeg_import(PB_NID_OUT2_BLOCK, 0x8000u, PB_AU_A, 0, 0, 0)
                                : guest_mpeg_import(PB_NID_OUTPUT_BLOCK, (uint32_t)channel, 0x8000u,
                                                    PB_AU_A, 0, 0);
-        /* sceAudioOutput2OutputBlocking returns 0; the other two return the sample count. */
-        CHECK(r == (output2 ? 0u : (uint32_t)PB_FRAMES),
+        CHECK(r == (uint32_t)PB_FRAMES,   /* each of the three returns the sample count */
               "videorec-audio: the production output handler takes the block");
     }
     s_vcount++;
@@ -8302,6 +8388,7 @@ int main(int argc, char **argv) {
     test_player_lifecycle_releases_what_it_acquired();
     test_player_get_psmf_info();
     test_player_handle_word();
+    test_paused_player_holds_its_picture();
     test_player_audio_frame_over_2_kib();
     test_psmf_player_display_in_vram_mirrors();
     test_player_temp_buf_config_and_break_cells();
