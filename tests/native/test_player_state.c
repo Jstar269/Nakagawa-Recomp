@@ -81,6 +81,7 @@
 #if defined(_WIN32) || defined(_WIN64)
 #include <direct.h>
 #include <io.h>
+#include <fcntl.h>
 #include <process.h>
 #include <windows.h>
 #include <winioctl.h>
@@ -2334,7 +2335,13 @@ static const char *runtime_package_status_name(NkRuntimePackageStatus status) {
 /* The synthetic runtime's event stream, picked as the real runtime picks it (#3750): stderr
    when the launcher relays its output (SR_OUTPUT_RELAY), else the event file, appended to. */
 static FILE *synthetic_event_open(const char *boot_event_path) {
-    if (nk_shared_output_relayed_env()) return stderr;
+    if (nk_shared_output_relayed_env()) {
+#if defined(_WIN32) || defined(_WIN64)
+        /* The events land as they are written, as in the file below; the CRT would add a '\r'. */
+        (void)_setmode(_fileno(stderr), _O_BINARY);
+#endif
+        return stderr;
+    }
     return boot_event_path && *boot_event_path ? fopen(boot_event_path, "ab") : NULL;
 }
 
