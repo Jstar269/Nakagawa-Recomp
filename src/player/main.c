@@ -5656,6 +5656,7 @@ static int player_prepare_build_package(PlayerApp *app, int index, bool outdated
         fprintf(stderr, "[PLAYER] The build did not start: %s\n",
                 app->last_error.message[0] ? app->last_error.message
                                            : "no reason was given.");
+        if (app->last_error.details[0]) fprintf(stderr, "%s\n", app->last_error.details);
         printf("[PLAYER] PREPARE_RESULT status=FAIL disc_id=%s stage=start\n", game->disc_id);
         return 4;
     }

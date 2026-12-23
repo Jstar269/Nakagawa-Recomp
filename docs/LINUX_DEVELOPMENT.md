@@ -222,7 +222,7 @@ rebuild with SDL3_ttf installed.
   interpreter instead, by a name looked up on `PATH` (`PYTHON=python3.15`) or by its path. Nothing is downloaded on Linux: the pinned prerequisite download is Windows-only. When a
   tool is missing, the card names it and the Ubuntu package that provides it
   (`BUILD_TOOLCHAIN_MISSING`). Where the system's own files are read-only (`/usr` on SteamOS or Fedora Silverblue)
-  no package can be added in place, so the card names the
+  the usual package install does not work, so the card names the
   [container route](SETUP.md#build-games-on-a-read-only-system) instead (Experimental). These checks do not qualify an end-to-end retail build, launch or play session.
 - **Open folder** buttons (saves, build inputs, updates) go through `xdg-open`. Without it, as in a
   minimal WSL distribution, the player shows a `FOLDER_OPEN_FAILED` card with the folder's path.

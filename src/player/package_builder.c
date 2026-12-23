@@ -4241,7 +4241,8 @@ bool package_builder_toolchain_missing(
         /* Ubuntu 24.04 is the oldest system the Linux archive supports, so what is built
            there needs no newer glibc than the system outside the container has. */
         python_fix = gcc_fix = make_fix =
-            "This system's own files are read-only, so its packages cannot add it. Build in a "
+            "This system's own files are read-only, so the usual package install does not work "
+            "here. Build in a "
             "container instead: distrobox create --name nakagawa --image "
             "docker.io/library/ubuntu:24.04, then distrobox enter nakagawa.";
         source =

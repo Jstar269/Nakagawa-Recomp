@@ -8,6 +8,7 @@ from typing import Any
 
 import argparse
 import contextlib
+import errno
 import io
 import json
 import os
@@ -1214,6 +1215,11 @@ class NkCliProgressTests(unittest.TestCase):
             with patch("os.statvfs") as mount:
                 mount.return_value.f_flag = os.ST_RDONLY
                 self.assertTrue(nk_doctor_checks.linux_system_read_only(folder))
+            # A read-only btrfs subvolume has no mount flag: only the write check's error tells.
+            for error, read_only in ((errno.EROFS, True), (errno.EACCES, False)):
+                with patch("ctypes.CDLL") as library, patch("ctypes.get_errno", return_value=error):
+                    library.return_value.access.return_value = -1
+                    self.assertIs(nk_doctor_checks.linux_system_read_only(folder), read_only)
 
     def test_the_linux_library_check_does_not_run_on_another_host_or_for_android(self) -> None:
         import title_codegen_plan

@@ -573,7 +573,7 @@ You do not need SDL3 from your distribution: when the system has none, the build
 something is missing, BUILD GAME stops before it starts and names it (`BUILD_TOOLCHAIN_MISSING` for the compiler,
 Make or Python; `BUILD_LIBRARIES_MISSING` for Vulkan or SDL3, whose Fedora package is
 `SDL3-devel`). Build tools are downloaded only on Windows; on Linux the build uses the ones your system has. On a
-system that cannot install packages, such as the Steam Deck's, see
+system where the usual package install does not work, such as the Steam Deck's, see
 [Build games on a read-only system](#build-games-on-a-read-only-system).
 
 **Install.**
@@ -655,7 +655,7 @@ deadsnakes PPA; distrobox and `apt` download them, not Nakagawa.
 
 4. Close Nakagawa if it is open outside the container: one launcher at a time uses your library. Then start
    `bin/nakagawa_player` in the container, add your disc image and select **BUILD GAME**. If no window opens there,
-   this builds a game without one: `SDL_VIDEODRIVER=offscreen bin/nakagawa_player --iso=<your disc image> --prepare`.
+   this builds a game from Nakagawa's title list without one: `bin/nakagawa_player --iso=<your disc image> --prepare`.
 5. When the build is done, close the player, leave the container with `exit`, and start `bin/nakagawa_player`
    as usual to play.
 
