@@ -54,6 +54,8 @@ SrPgd *sr_pgd_test_zero_view(void);
 /* Test-only: open PSP-EDAT files with these keys instead of the built-in tables (NULL restores
  * them), so a selftest builds its fixtures with values it made up. */
 void sr_pgd_test_use_keys(const struct NkKeystore *keys);
+/* Test-only: while none is not 0, sr_pgd_keys_available reports that this build has no keys. */
+void sr_pgd_test_no_keys(int none);
 #endif
 
 #endif
