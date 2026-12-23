@@ -107,7 +107,9 @@ void sched_liveness_set_starvation_limit(unsigned limit);
 #include <SDL3/SDL_thread.h>
 #include <SDL3/SDL_timer.h>
 #include <SDL3/SDL_video.h>
-#include <SDL3/SDL_loadso.h>
+#ifdef _WIN32
+#include <SDL3/SDL_loadso.h>     /* avrt.dll, for the MMCSS task */
+#endif
 #else
 #define SCHED_HOST_SDL3 0
 #include <errno.h>
