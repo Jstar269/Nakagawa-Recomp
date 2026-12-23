@@ -89,8 +89,10 @@ ALLOWLIST: Mapping[str, tuple[int, str]] = {
         9, "PPSSPP folder discovery and its own wide file calls; to move behind "
             "nk_platform (#306)"),
     "src/player/update_check.c": (
-        5, "the Windows-only ZIP install (tar.exe); nk_update_install_supported() "
-           "tells callers"),
+        3, "the install backend, picked by one host test at the top and named "
+           "UPDATE_INSTALL_WINDOWS (tar.exe, the Windows ZIP) or UPDATE_INSTALL_LINUX (the "
+           "system's tar, the Linux archive, #5102), plus <windows.h> and the POSIX feature "
+           "macro; nk_update_install_supported() tells callers"),
     "src/ui/nk_ui_ttf.c": (
         3, "the SDL3_ttf default name on Win32, macOS and Android (APK libraries carry "
            "no version): the UI library links no platform layer"),
@@ -173,6 +175,15 @@ def message_box_callers(sources: Mapping[str, str]) -> list[str]:
 
 
 class PlatformSeamTests(unittest.TestCase):
+    def test_windows_lock_probe_checks_the_unfollowed_handle(self) -> None:
+        source = (ROOT / "src/core/nk_platform_win32.c").read_text(encoding="utf-8")
+        probe = source.split("bool nk_platform_file_lock_probe_existing(", 1)[1].split("\n}\n", 1)[0]
+        open_and_check = probe.split("LockFileEx(", 1)[0]
+        self.assertRegex(open_and_check, r"OPEN_EXISTING,\s*FILE_FLAG_OPEN_REPARSE_POINT")
+        self.assertIn("GetFileInformationByHandle(handle,", open_and_check)
+        self.assertIn("FILE_ATTRIBUTE_REPARSE_POINT", open_and_check)
+        self.assertIn("FILE_TYPE_DISK", open_and_check)
+
     def test_host_conditionals_stay_in_the_backends(self) -> None:
         self.assertEqual(problems(scan(tree_sources())), [])
 

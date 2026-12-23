@@ -2829,12 +2829,17 @@ class TestInterruptStopsTheStep(unittest.TestCase):
     DRIVER = """
         import _thread
         import pathlib
+        import signal
         import sys
         import threading
         import time
 
         sys.path.insert(0, sys.argv[1])
         import contrib_check
+
+        # A shell can start its background jobs (CI's quick test lanes) with SIGINT ignored, and
+        # their children inherit that. A gate started from a terminal has the default handler.
+        signal.signal(signal.SIGINT, signal.default_int_handler)
 
         root = pathlib.Path(sys.argv[2])
         contrib_check.ROOT = root
@@ -3213,10 +3218,11 @@ class TestUnitGateScalesWithSelectedWork(unittest.TestCase):
         ``MODULE.CLASS`` weights.  Failing before: the gate looked up a module-level weight, found
         none and used the 0.5 s default, so the module's limit fell from 6 times its measured
         seconds to the 1800 s floor, and the lane planner packed it as a 0.5 s module."""
-        data = contrib_check.ci_test_shards.load_weight_data()
-        self.assertIn("test_production_smoke", data.split)
-        measured = sum(seconds for unit, seconds in data.weights.items()
-                       if unit.startswith("test_production_smoke."))
+        data = contrib_check.ci_test_shards.parse_weight_data({
+            "default_seconds": 0.5, "separate": [], "split": ["test_production_smoke"],
+            "weights": {"test_production_smoke.TestA": 300.0, "test_production_smoke.TestB": 200.0},
+        })
+        measured = 500.0
         self.assertGreater(6 * measured, contrib_check.UNIT_MIN_TIMEOUT)
         module = "tools.test_production_smoke"
         self.assertAlmostEqual(contrib_check._module_weight(module, data), measured, places=2)

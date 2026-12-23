@@ -218,6 +218,12 @@ $(eval $(call PROJECT_FONT_RULE,korean,nkkr.pgf,tests/fixtures/fonts/gowundodum/
 
 project-fonts: $(PROJECT_FONT_SLOT_TARGETS)
 
+# What a build ships in font/: each project PGF with its manifest and licence text. The
+# Windows copy step names the same files (tools/copy_build_assets.ps1);
+# tools/test_asset_index_c.py holds the two lists together.
+PROJECT_FONT_STEMS := nkjpn nkltn nkltns nkkr $(foreach i,1 2 3 4 5 6 7 9 10 11 12 13 14 15,nkltn$(i))
+PROJECT_FONT_FILES := $(foreach stem,$(PROJECT_FONT_STEMS),$(stem).pgf $(stem).json $(stem)-OFL.txt)
+
 # Project PGFs are generated before compile but are not link inputs, so keep the
 # dependency order-only and preserve the link set below.
 compile: | project-fonts
