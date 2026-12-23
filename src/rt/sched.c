@@ -2799,7 +2799,7 @@ static int vblank_event_producible(void) {
  * Handlers run with s_cur == -1, so sched_is_intr_context() is true and every API that
  * refuses a blocking wait from interrupt context refuses it here too. */
 /* A PSP has no small alarm table: PSP-ALARM-001 (alarm-table-exhaustion) set 4289 and 4286 alarms
- * before NO_MEMORY, and pspautotests tests/threads/alarm/set over 1000. The console's count follows
+ * before NO_MEMORY, and pspautotests tests/threads/alarm/set (issue #5681) over 1000. The console's count follows
  * its free kernel memory, which is not modelled; this is the smaller of the two. */
 #define SCHED_ALARM_MAX 4286u
 /* Unknown alarm id.  Measured on hardware (docs/HARDWARE_ORACLE.md, kernel-object table:
@@ -6253,7 +6253,7 @@ uint32_t sched_suspend_thread(uint32_t uid) {
  * thread-resume-idle) and for the calling thread; and NOT_SUSPEND for a thread that is not
  * suspended (measured, docs/HARDWARE_ORACLE.md "Threads / Status codes"), one that never
  * started or has ended included (PSP-THREAD-003 thread-suspend-idle out2 for an ended one).
- * pspautotests tests/threads/threads/suspend records all of them. */
+ * pspautotests tests/threads/threads/suspend, as read in issue #5681, records all of them. */
 uint32_t sched_resume_thread(uint32_t uid) {
     if (uid == 0) return SCE_KERNEL_ERROR_ILLEGAL_THID;
     TCB *t = tcb_by_uid(uid);

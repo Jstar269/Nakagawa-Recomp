@@ -160,8 +160,8 @@ static int ge_sync_block(const char *api, uint32_t *result) {
     }
     return 1;
 }
-/* pspautotests tests/gpu/ge/intrsuspend: with thread dispatch suspended, the waiting forms of both
- * syncs answer CAN_NOT_WAIT whether or not anything is left to draw. */
+/* pspautotests tests/gpu/ge/intrsuspend, as read in issue #5681: with thread dispatch suspended, the
+ * waiting forms of both syncs answer CAN_NOT_WAIT whether or not anything is left to draw. */
 static int ge_sync_wait_refused(void) {
     return !sched_dispatch_enabled() && !sched_is_intr_context();
 }
@@ -688,9 +688,10 @@ unsigned sr_hle_test_ge_late_stall_ignored(void) { return s_ge_late_stall_ignore
  *      sceGeDrawSync(0) in between, and others as 0 (ge-list-sync-after-reenqueue,
  *      ge-list-sync-stale-1..3); the driver's list lifecycle has no transition that frees
  *      a slot there, so this keeps 0 until a sceGeDrawSync(0).
- *   0, the wait: CAN_NOT_WAIT with dispatch suspended; otherwise returns 0 once the slot's completion bit is set, as the driver waits on the
- *      list's event flag bit (see GE_LIST_FREE above). A caller with no guest thread to park
- *      stops the run by name instead. */
+ *   0, the wait: CAN_NOT_WAIT with dispatch suspended (ge_sync_wait_refused); otherwise returns 0
+ *      once the slot's completion bit is set, as the driver waits on the list's event flag bit
+ *      (see GE_LIST_FREE above). A caller with no guest thread to park stops the run by name
+ *      instead. */
 static uint32_t h_GeListSync(CpuState *s) {
     if (ge_signal_handler_running()) return ge_signal_reentry_stop("sceGeListSync");
     uint32_t qid = A0;

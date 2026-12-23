@@ -2902,8 +2902,8 @@ static uint32_t h_WaitEventFlag(CpuState *s) {
     if (toptr && !sr_guest_span_writable(toptr, 4u)) return SCE_KERNEL_ERROR_ILLEGAL_ADDR;
     uint64_t wait_end = 0;      /* fixed by the first block; see h_WaitSema */
     int wait_end_set = 0;
-    /* pspautotests tests/threads/events/wait: a timeout of 0 that expires leaves outBits alone. The CB
-     * form is not in that reading and still writes them. */
+    /* pspautotests tests/threads/events/wait, as read in issue #5681: a timeout of 0 that expires
+     * leaves outBits alone. The CB form is not in that reading and still writes them. */
     const uint32_t expired_outp = toptr && MEM_R32(toptr) == 0u ? 0u : outp;
     while (!sr_evf_matches(m->pattern, bits, mode)) {
         /* Measured (PSP-B3-01): evf waits report waitType 4. */
@@ -3057,8 +3057,9 @@ static uint32_t h_PollEventFlag(CpuState *s) {
     Sync *m = evf_find(uid); if (!m) return SCE_KERNEL_ERROR_UNKNOWN_EVFID;
     if (!sr_evf_matches(m->pattern, bits, mode)) {
         if (outp) MEM_W32(outp, m->pattern);
-        /* pspautotests tests/threads/events/poll: with another thread waiting on a single-wait flag
-         * (attr without 0x200), an unmet poll answers as a second waiter does. */
+        /* pspautotests tests/threads/events/poll, as read in issue #5681: with another thread
+         * waiting on a single-wait flag (attr without 0x200), an unmet poll answers as a second
+         * waiter does. */
         if (!(m->attr & 0x200u) && sched_count_waiters(uid) > 0) return 0x800201b0u;
         return SR_EVF_ERR_COND;
     }

@@ -52,9 +52,9 @@ static uint32_t h_CreateThread(CpuState *s) {
     if (A3 < 0x200u) return HLE_KERNEL_ERROR_ILLEGAL_STACK_SIZE;
     uint32_t uid = sched_create_thread_ex(A1, (int)A2, A3, attr, name);
     if (uid) sched_mark_code_pointer_entry(uid);   /* the entry is a guest code pointer (#1375) */
-    /* pspautotests tests/threads/scheduling/dispatch: a create from a thread that suspended dispatch
-     * turns it back on. A refused create and one with the CPU's interrupts off are not in the record
-     * and change nothing. */
+    /* pspautotests tests/threads/scheduling/dispatch, as read in issue #5681: a create from a thread
+     * that suspended dispatch turns it back on. A refused create and one with the CPU's interrupts
+     * off are not in the record and change nothing. */
     if (uid && !sched_dispatch_enabled() && !sched_is_intr_context()) (void)sched_resume_dispatch(1u);
     return uid ? uid : 0x80020190u;   /* SCE_KERNEL_ERROR_NO_MEMORY */
 }
@@ -700,7 +700,7 @@ static uint32_t h_NotifyCallback(CpuState *s) {
  * (e.g. waiting for the HOME-button exit callback) and only branches on
  * zero/nonzero. The internal pump (sr_thread_dispatch_callbacks) still returns a
  * count, which is collapsed to 0/1 here.
- * pspautotests tests/threads/callbacks/nested: from inside one of the thread's own callbacks the
+ * pspautotests tests/threads/callbacks/nested, as read in issue #5681: from inside one of the thread's own callbacks the
  * call returns ILLEGAL_CONTEXT and runs nothing. */
 static uint32_t h_CheckCallback(CpuState *s) {
     (void)s;
