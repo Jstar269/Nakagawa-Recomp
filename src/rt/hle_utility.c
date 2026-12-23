@@ -723,7 +723,8 @@ static uint32_t msg_dialog_unshown_answer(uint32_t param, uint32_t param_size) {
     const uint32_t options = MEM_R32(param + 0x23c);
     if (sr_dialog_ui_draw_failed() && (options & MSG_DIALOG_OPTION_YESNO) &&
         !msg_dialog_no_cancel(param_size, options)) {
-        fprintf(stderr, "sceUtilityMsgDialog: presenter failed; answered NO as Circle (UNMEASURED)\n");
+        fprintf(stderr, "sceUtilityMsgDialog: presenter failed; the answer will be NO, as Circle "
+                "(UNMEASURED)\n");
         return 2u;
     }
     return msg_dialog_default_answer(options);
