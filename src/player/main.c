@@ -7496,15 +7496,18 @@ static void player_achievements_report_dropped_events(PlayerRun *run) {
 static void player_achievements_drop_unsupported(PlayerRun *run, uint64_t now_ms) {
     if (now_ms < run->achievements_unsupported_check_ms ||
         nk_ach_pending_unlock_count(run->achievements) == 0u) return;
-    run->achievements_unsupported_wait_ms =
-        player_ach_unsupported_wait_ms(run->achievements_unsupported_wait_ms);
-    run->achievements_unsupported_check_ms = now_ms + run->achievements_unsupported_wait_ms;
+    uint64_t slowest_failure_ms = 0u;
     for (int i = 0; i < run->app.game_count; i++) {
         if (!player_app_achievements_unsupported(&run->app, i)) continue;
         const GameRecord *game = &run->app.games[i];
         if (!run->achievements_unsupported_hash[0] ||
             strcmp(run->achievements_unsupported_iso, game->iso_path) != 0) {
-            if (!nk_ach_psp_hash_iso(game->iso_path, run->achievements_unsupported_hash)) continue;
+            const uint64_t read_from_ms = SDL_GetTicks();
+            if (!nk_ach_psp_hash_iso(game->iso_path, run->achievements_unsupported_hash)) {
+                const uint64_t took_ms = SDL_GetTicks() - read_from_ms;
+                if (took_ms > slowest_failure_ms) slowest_failure_ms = took_ms;
+                continue;
+            }
             snprintf(run->achievements_unsupported_iso, sizeof run->achievements_unsupported_iso,
                      "%s", game->iso_path);
         }
@@ -7516,10 +7519,13 @@ static void player_achievements_drop_unsupported(PlayerRun *run, uint64_t now_ms
                     (unsigned)dropped, dropped == 1u ? "" : "s", game->disc_id);
         }
     }
+    run->achievements_unsupported_wait_ms =
+        player_ach_unsupported_wait_ms(run->achievements_unsupported_wait_ms, slowest_failure_ms);
+    run->achievements_unsupported_check_ms = now_ms + run->achievements_unsupported_wait_ms;
 }
 
 /* Sends the saved unlocks that are due. One time for both steps, so an unlock due again is looked
-   at first. */
+   at first, unless the last look took so long that the next one waits. */
 static void player_achievements_replay_saved(PlayerRun *run) {
     const uint64_t now_ms = SDL_GetTicks();
     player_achievements_drop_unsupported(run, now_ms);

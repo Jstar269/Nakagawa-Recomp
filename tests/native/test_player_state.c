@@ -38680,10 +38680,17 @@ int main(int argc, char **argv) {
             assert(player_app_achievements_unsupported(s_app2, 0));
             assert(!player_app_achievements_unsupported(s_app2, 1));
             assert(!player_app_achievements_unsupported(s_app2, -1));
-            assert(player_ach_unsupported_wait_ms(0u) == 30000u);
-            assert(player_ach_unsupported_wait_ms(30000u) == 60000u);
-            assert(player_ach_unsupported_wait_ms(480000u) == 600000u);
-            assert(player_ach_unsupported_wait_ms(600000u) == 600000u);
+            /* A disc image that is missing fails at once: every look comes 30 seconds after the
+               last, so an unlock due again never goes out unlooked at. */
+            assert(player_ach_unsupported_wait_ms(0u, 0u) == 30000u);
+            assert(player_ach_unsupported_wait_ms(30000u, 0u) == 30000u);
+            assert(player_ach_unsupported_wait_ms(30000u, 1000u) == 30000u);
+            /* A drive that does not answer: less and less often, and back once it does. */
+            assert(player_ach_unsupported_wait_ms(0u, 20000u) == 30000u);
+            assert(player_ach_unsupported_wait_ms(30000u, 1001u) == 60000u);
+            assert(player_ach_unsupported_wait_ms(480000u, 20000u) == 600000u);
+            assert(player_ach_unsupported_wait_ms(600000u, 20000u) == 600000u);
+            assert(player_ach_unsupported_wait_ms(600000u, 0u) == 30000u);
             s_app2->game_count = 0;
             s_app2->cheats_session = true;
             assert(player_app_achievements_block(s_app2, -1) != NULL);
