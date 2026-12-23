@@ -13354,6 +13354,13 @@ static bool player_saves_copy_file(const char *from, const char *to, PlayerSaves
         snprintf(copy->problem, sizeof(copy->problem), "%s could not be read.", from);
         ok = false;
     }
+    if (ok) {
+        /* The save keeps its date, which the game's list shows and sorts by (#5559). */
+        NkFileWriteTime modified;
+        if (nk_platform_file_write_time(in, &modified)) {
+            (void)nk_platform_set_file_write_time(out, modified);
+        }
+    }
     if (ok && !nk_platform_sync_file(out)) {
         snprintf(copy->problem, sizeof(copy->problem), "%s could not be written to the disk.", to);
         ok = false;
