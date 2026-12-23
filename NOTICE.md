@@ -409,14 +409,22 @@ game. Both files are listed with the SHA-256 of their exact bytes in assets/rele
 
 ## Launcher screenshots
 
-The PNG files docs/media/launcher-library.png, docs/media/launcher-building.png, docs/media/launcher-first-start.png,
-docs/media/launcher-game-page.png and docs/media/pause-menu.png are presentation screenshots of Nakagawa built from
-the development line toward v0.1.0. The library shows the disc art of Hot Shots Tennis: Get a Grip and God of War:
-Chains of Olympus, the game page shows the disc art of Hot Shots Tennis, and the pause menu lies over a dimmed match
-of Hot Shots Tennis. Those games, their logos, artwork and names belong to their publishers, are not licensed under
-this repository's GPL-3.0-or-later declaration and are shown only to identify the games. The first-start and build
-pictures show only the project's own demos. The repository contains no game data files, and users need their own copy
-of each game. Each file is listed with the SHA-256 of its exact bytes in assets/release_manifest.json.
+The PNG files docs/media/launcher-library.png and docs/media/launcher-building.png are presentation
+screenshots of the Nakagawa player from the v0.0.1 release build. The library shows the disc art of Hot Shots
+Tennis: Get a Grip and LocoRoco, and the build screen names Hot Shots Tennis; those games, their art and
+names belong to their publishers and are shown only to identify them. The repository contains no game data
+files, and users need their own copy of a game. Both files are listed with the SHA-256 of their exact bytes in
+assets/release_manifest.json.
+
+## Pictures in the first-game guide
+
+The PNG files docs/media/launcher-first-start.png, docs/media/launcher-game-page.png and docs/media/pause-menu.png are
+presentation screenshots of Nakagawa built from the development line toward v0.1.0. The game page shows the disc art
+of Hot Shots Tennis: Get a Grip, and the pause menu lies over a dimmed match of it. The game, its logo, artwork and
+name belong to its publisher, are not licensed under this repository's GPL-3.0-or-later declaration and are shown only
+to identify the game. The first-start picture shows only the project's own demos. The repository contains no game data
+files, and users need their own copy of the game. Each file is listed with the SHA-256 of its exact bytes in
+assets/release_manifest.json.
 
 ## Presentation screenshots of Hot Shots Tennis
 

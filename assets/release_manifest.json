@@ -786,7 +786,7 @@
       "public_scope_included": true,
       "optional": false,
       "hashes": {
-        "sha256": "cf23444b4a951a4df17143e4d83b32cc29633284025bb3d78bbab7bae19126c1"
+        "sha256": "11b2a12b5a4196cf278439e48696fa5be8f02a1cfccb68ea51c2cabb6363f89a"
       },
       "comment": "Project-authored link preview: the N1 mark, a short MIPS listing written for the card, and text in Chakra Petch, Geist and Geist Mono (OFL-1.1). No game imagery or game code."
     },
@@ -905,9 +905,9 @@
       "public_scope_included": true,
       "optional": false,
       "hashes": {
-        "sha256": "962b6d1fc3a6674641ab80709fc083aa8c6398a40a1be8770b9a5687ac267bf5"
+        "sha256": "0e40d1d521ca853bb711cf8fc369f6aba0f7666576d4665ef4f2a3b7898596ac"
       },
-      "comment": "Presentation screenshot of the Nakagawa launcher toward v0.1.0, with the disc art of Hot Shots Tennis: Get a Grip and God of War: Chains of Olympus. The games belong to their publishers; not licensed under this repository. Published with its notice under the presentation-media rule (AGENTS.md section 5)."
+      "comment": "Presentation screenshot of the Nakagawa player from the v0.0.1 release build, approved by the maintainer on 2026-10-27. Game art and names shown belong to their publishers; not licensed under this repository. Published with its notice under the presentation-media rule (AGENTS.md section 5)."
     },
     {
       "id": "site-launcher-building",
@@ -922,9 +922,9 @@
       "public_scope_included": true,
       "optional": false,
       "hashes": {
-        "sha256": "a6b189eac20513d87774b4a503a9ada2df796db27bf9e9ac46ca52db431a96bf"
+        "sha256": "1f1706c9a8aa1c11e7a3b44f3c9eb9cc8edbad059233f51fc7e6e6eea91c40db"
       },
-      "comment": "Presentation screenshot of the Nakagawa launcher toward v0.1.0. It shows only the project's own demos and no game. Published with its notice under the presentation-media rule (AGENTS.md section 5)."
+      "comment": "Presentation screenshot of the Nakagawa player from the v0.0.1 release build, approved by the maintainer on 2026-10-27. Game art and names shown belong to their publishers; not licensed under this repository. Published with its notice under the presentation-media rule (AGENTS.md section 5)."
     },
     {
       "id": "docs-launcher-first-start",
