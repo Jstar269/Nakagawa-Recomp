@@ -232,8 +232,8 @@ _Static_assert(GEGPU_FALLBACK_REASONS == (int)NK_RENDER_EFFECT_COUNT &&
 /* Why a color-test primitive went to ge.c: GEGPU_FALLBACK_COLOR_TEST split by cause (#3283). The
  * first that applies names it, in this order: GOURAUD, Gouraud shading of vertex colours that
  * differ (T&L: always); FOG, transform-mode fog; MIPS, mip levels; FILTER, one TEXFILTER field
- * linear and the other nearest; LINE_FUNC, a textured line whose texture function is not REPLACE
- * or DECAL without texture alpha; RUN, a primitive psp.frag could draw exactly, after ge.c drew
+ * linear and the other nearest; LINE_FUNC, a textured line's texture function (no state gives it since
+ * #3284; it keeps its place in the counts); RUN, a primitive psp.frag could draw exactly, after ge.c drew
  * the last one into the same colour buffer (ge_gpu.c color_test_soft). */
 enum {
     GEGPU_CTEST_GOURAUD, GEGPU_CTEST_FOG, GEGPU_CTEST_MIPS, GEGPU_CTEST_FILTER,

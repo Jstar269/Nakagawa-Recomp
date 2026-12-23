@@ -2101,10 +2101,10 @@ gpu-dst-read-mutants: shader-verify $(RT_GE_O)
 # the raw texel coordinate instead of the centre of the texel ge.c picks, 7 drops the batch placement of
 # a line that reads the destination (the snapshot route), 8 drops the rule that keeps a line whose
 # texture overlaps its own framebuffer on ge.c, 9 sizes an 8888 framebuffer at 2 bytes a pixel, 10
-# sees only a texture that starts inside the framebuffer, 11 skips the footprint of a transform-mode
-# line's last pixel, 12 calls exactly one texel per pixel minified, 13 draws an antialiased line on the
-# GPU (fallback-reasons catches 9 to 13), 14 has hook_line ask the textured rule alone instead of
-# line_forced, so the lines case's antialiased list reaches the GPU, and 15 draws a clear-mode line on the GPU
+# sees only a texture that starts inside the framebuffer (fallback-reasons catches 9 and 10), 11 leaves
+# psp.frag's integer texel path off, so a linear texel comes from the sampler, 12 calls exactly one texel
+# per pixel minified, 13 keeps the vertex alpha of an antialiased line, 14 samples an antialiased line at
+# its vertices' texture coordinates, and 15 draws a clear-mode line on the GPU
 # with the sprite clear state (#3249), so the lines case's clear-mode list takes no fallback. Each builds its
 # own binary and must fail with its own message. Exit 77 (no Vulkan device) prints a SKIP line and fails the
 # target with status 77.
@@ -2116,15 +2116,15 @@ gpu-line-mutants: shader-verify $(RT_GE_O)
 		args="--case lines"; \
 		case $$m in \
 			3) kill="lines\]: tex-(transform-8888|blend-twice-5551): read back, [1-9][0-9]* depth values differ";; \
-			5) kill="lines\]: tex-mag-linear-8888 list took the software fallback for [1-9]";; \
+			5) kill="lines\]: tex-mag-linear-8888: [1-9][0-9]* pixels differ from ge.c";; \
 			7) args="--dst-read snapshot --case lines"; kill="lines\]: tex-blend-twice-5551: [1-9][0-9]* pixels differ from ge.c";; \
 			8) kill="lines\]: tex-feedback-8888 list took the software fallback for [0-9]+ primitives";; \
 			9) args="--case fallback-reasons"; kill="fallback-reasons\]: line texture in the second half of an 8888 framebuffer gave -1";; \
 			10) args="--case fallback-reasons"; kill="fallback-reasons\]: line texture running into the framebuffer from below it gave -1";; \
-			11) args="--case fallback-reasons"; kill="fallback-reasons\]: line transform, minified at its last pixel only gave -1";; \
-			12) args="--case fallback-reasons"; kill="fallback-reasons\]: line one texel per pixel, min linear gave [0-9]";; \
-			13) args="--case fallback-reasons"; kill="fallback-reasons\]: antialiased line, untextured gave -1";; \
-			14) kill="lines\]: aa-8888 list took the software fallback for 0 primitives";; \
+			11) kill="lines\]: tex-linear-8888: [1-9][0-9]* pixels differ from ge.c";; \
+			12) kill="lines\]: tex-mixed-8888: [1-9][0-9]* pixels differ from ge.c";; \
+			13) kill="lines\]: aa-5551: [1-9][0-9]* pixels differ from ge.c";; \
+			14) kill="lines\]: tex-aa-8888: [1-9][0-9]* pixels differ from ge.c";; \
 			15) kill="lines\]: clear-8888 list took the software fallback for 0 primitives";; \
 			*) kill="lines\]: tex-[a-z0-9-]*: [1-9][0-9]* pixels differ from ge.c";; \
 		esac; \

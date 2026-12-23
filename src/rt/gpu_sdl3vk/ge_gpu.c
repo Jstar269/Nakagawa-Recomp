@@ -3048,6 +3048,12 @@ static int rmw_refuses(const Batch *b) {
     return 0;
 }
 
+/* EQUAL under a mask of 0 (batch_exact_texel, or a title's own): the color test turns no pixel away. */
+static int ctest_passes_all(const Batch *b) {
+    const uint32_t flags = (uint32_t)b->pc.cfg[0] >> 8;
+    return ((flags >> F_CTEST_FUNC_SHIFT) & 3u) == 2u && b->pc.fixb[3] == 0.0f;
+}
+
 /* The rmwzfb rule (#2109): the early depth test of the RMW variant writes depth before the
  * shader runs, so a batch whose shader may kill a fragment that the depth test already wrote
  * needs the depth test and write in the shader, after its kills (record_rmw_range): with depth
@@ -3063,7 +3069,7 @@ static int rmw_shader_depth(const Batch *b) {
     if (!b->key.zwrite) return 0;
     if (((uint32_t)b->pc.cfg[1] & 7u) != 1u) return 1;
 #if SR_GPU_DSTREAD_MUTANT != 6
-    if (flags & F_CTEST) return 1;
+    if ((flags & F_CTEST) && !ctest_passes_all(b)) return 1;
 #endif
 #if SR_GPU_DSTREAD_MUTANT != 11
     if ((flags & F_PERSP) && (b->pc.cfg[2] > 0 || b->pc.cfg[3] < 65535)) return 1;
@@ -10199,19 +10205,24 @@ static int hook_sprite(const GeVtx *p0, const GeVtx *p1, int persp) {
  * A textured line (#3284) samples each pixel at the texel coordinate ge.c gives it: interpolated at
  * the same clamped parameter and, in transform mode, divided by the interpolated rw. ge.c picks the
  * filter from the line's footprint (the coordinate's change per major-axis pixel; above one texel
- * squared it minifies), so the CPU makes the same pick per pixel. Where that pick is nearest, ge.c
- * returns texel floor(u), and the quad carries the centre of that texel, constant across it:
- * psp.frag's 1/4096 rounding keeps it, and either Vulkan filter returns that texel (a coordinate
- * interpolated across the quad would be rounded first, and a value a few ulps below a texel edge
- * would sample the next texel). Four kinds stay on ge.c (line_tex_forced: GEGPU_FALLBACK_LINE, or
- * GEGPU_FALLBACK_COLOR_TEST): a line whose pick is linear on any pixel, whose weights psp.frag
- * computes in floating point where ge.c truncates to 1/16; a texture with mip levels, whose level
+ * squared it minifies), so the CPU makes the same pick per pixel. The quad carries the coordinate
+ * ge.c's sample comes from, constant across it (point_texel_axis): the centre of texel floor(u)
+ * where the pick is nearest, else the tap pair and 1/16 weight ge.c truncates. psp.frag then
+ * filters the four taps and runs the texture function in integers, as ge.c does, which is what its
+ * color test's path computes: batch_exact_texel turns that path on, with a test that passes every
+ * pixel where the title has none. A nearest pick on a line that also filters is that sum with a
+ * weight of 1 on its own texel.
+ *
+ * An antialiased line (ANTIALIASENABLE outside clear mode, PSP-GE-AALINE-001, #3325) replaces each
+ * pixel's alpha with its coverage and samples the texel point ge.c gives it (ge_line_aa_alpha,
+ * ge_line_aa_texel), magnified, whatever the vertices' coordinates.
+ *
+ * Three kinds stay on ge.c (line_forced, GEGPU_FALLBACK_LINE): a texture with mip levels, whose level
  * comes from ge.c's level of detail; a texture that overlaps the framebuffer the line draws
  * (line_tex_reads_own_fb), which ge.c samples in guest VRAM as the primitive's earlier lines left it
  * and, past the target's last row, as whatever VRAM holds there, where the GPU path samples a
- * snapshot of the target image; and a colour test on a texel colour psp.frag cannot reproduce
- * exactly (color_test_colour_inexact). An antialiased line, textured or not, stays on ge.c too, and
- * so does a line in clear mode (line_forced).
+ * snapshot of the target image; and a line in clear mode. The color test keeps none: the colour it
+ * sees, fog included, is ge.c's integer one.
  *
  * Outside clear mode a line whose state reads the destination opens a new batch when it lands on a
  * pixel an earlier line of its batch drew (dst_batch_place), as a point does. These claims are
@@ -10322,70 +10333,44 @@ static int line_tex_reads_own_fb(void) {
 #endif
 }
 
-/* The color-test cause (GEGPU_CTEST_*) that keeps a textured line on ge.c, or -1. Under the color
- * test a textured line keeps the texture functions whose texel reaches the test unchanged, REPLACE
- * and DECAL without texture alpha: the line lists test no other function under it, so the integer
- * texture functions psp.frag runs for triangles and sprites (#3283) wait for a line cell of their
- * own (LINE_FUNC). */
-static int line_ctest_cause(int persp) {
+/* Why a line stays on ge.c, or -1 when the GPU draws it as ge.c does: clear mode, mip levels, or a
+ * texture that overlaps the line's own framebuffer. Each depends on the GE state alone, so the lines of
+ * one primitive all take the same side. A line in clear mode stays on ge.c (#3249): ge.c draws it
+ * with its depth, stencil, alpha and colour tests and its ordinary writes (draw_line_vtx has no clear
+ * branch), where the GPU path's clear state is a sprite's (no tests, the CLEAR bits choosing what it
+ * writes). Which of the two a PSP does is unmeasured, so the line keeps ge.c's picture until a PSP
+ * cell decides. */
+static int line_forced(void) {
     const GeState *g = s_ge;
-    if (color_test_active(g)) {
-        const uint32_t tf = g->tex_func & 7u;
-        if (!(tf == 3u || (tf == 1u && !(g->tex_func & 0x100u)))) return GEGPU_CTEST_LINE_FUNC;
-    }
-    return color_test_colour_inexact(0, persp);
-}
-
-/* Why a textured line stays on ge.c, or -1 when the GPU draws it exactly: mip levels, a texture
- * that overlaps the line's own framebuffer, a filter pick that is linear on any of its pixels, or a
- * colour test psp.frag cannot match. Each depends on the GE state and the line alone, so the same
- * line in the same state always takes the same side. The lines of one primitive can still alternate
- * between the GPU and ge.c under mixed filters (min linear, mag nearest or the reverse), because the
- * footprint differs from line to line (a strip whose segments step through the texture at different
- * rates). Each switch is correct but pays a target handover and its readback. */
-static int line_tex_forced(const GeVtx *A, const GeVtx *B, int persp) {
-    const GeState *g = s_ge;
+#if SR_GPU_LINE_MUTANT != 15
+    if (g->clear) return GEGPU_FALLBACK_LINE;
+#endif
+    if (!g->tex_enable || g->clear || !g->tex_addr) return -1;
     if (ge_tex_mip_active(g)) return GEGPU_FALLBACK_LINE;
 #if SR_GPU_LINE_MUTANT != 8
     if (line_tex_reads_own_fb()) return GEGPU_FALLBACK_LINE;
 #endif
-    const int min_lin = (int)(g->tex_filter & 1u), mag_lin = (int)((g->tex_filter >> 8) & 1u);
-    if (min_lin && mag_lin) return GEGPU_FALLBACK_LINE;
-    if (min_lin || mag_lin) {
-        LineDda d;
-        line_dda(A, B, &d);
-        /* Through mode: the footprint is the same at every pixel. */
-#if SR_GPU_LINE_MUTANT == 11
-        const int n = persp ? d.steps - 1 : 1;
-#else
-        const int n = persp ? d.steps : 1;
-#endif
-        for (int i = 0; i < n; i++) {
-            float u, v;
-            const int minified = line_texel(A, B, persp, line_clamp01(line_param(&d, d.p0 + i * d.dir)), d.len, &u, &v);
-            if (minified ? min_lin : mag_lin) return GEGPU_FALLBACK_LINE;
-        }
-    }
-    return line_ctest_cause(persp) >= 0 ? GEGPU_FALLBACK_COLOR_TEST : -1;
+    return -1;
 }
 
-/* Why a line stays on ge.c, or -1 when the GPU draws it exactly. A line in clear mode stays on ge.c
- * (#3249): ge.c draws it with its depth, stencil, alpha and colour tests and its ordinary writes
- * (draw_line_vtx has no clear branch), where the GPU path's clear state is a sprite's (no tests,
- * the CLEAR bits choosing what it writes). Which of the two a PSP does is unmeasured, so the line
- * keeps ge.c's picture until a PSP cell decides. An antialiased line (ANTIALIASENABLE outside clear
- * mode, ge.c line_aa_on) replaces its alpha with its coverage and samples a texel point of its own
- * (PSP-GE-AALINE-001, #3325), which only ge.c draws. */
-static int line_forced(const GeVtx *A, const GeVtx *B, int persp) {
-#if SR_GPU_LINE_MUTANT != 15
-    if (s_ge->clear) return GEGPU_FALLBACK_LINE;
+/* Make a textured batch take psp.frag's color-test texel path (F_CTEST): the texel read or filtered
+ * and the texture function run in integers, as ge.c's (#3284). For a primitive whose every pixel
+ * carries the coordinate of its own sample (point_texel_axis). Where the title has no color test
+ * the test is EQUAL under a mask of 0, which every colour passes. */
+static void batch_exact_texel(Batch *b) {
+#if SR_GPU_LINE_MUTANT != 11
+    uint32_t flags = (uint32_t)b->pc.cfg[0] >> 8;
+    if (!(flags & F_TEX) || (flags & (F_CTEST | F_LODFRAG))) return;
+    flags |= F_CTEST | (2u << F_CTEST_FUNC_SHIFT);
+    b->pc.cfg[0] = (int32_t)(((uint32_t)b->pc.cfg[0] & 0xFFu) | (flags << 8));
+    b->pc.cfg[1] |= (int32_t)(((s_ge->tex_wrap & 1u) | (((s_ge->tex_wrap >> 8) & 1u) << 1)) << 24);
+    b->pc.fixa[3] = b->pc.fixb[3] = 0.0f;
+#else
+    (void)b;
 #endif
-#if SR_GPU_LINE_MUTANT != 13
-    if (s_ge->line_aa && !s_ge->clear) return GEGPU_FALLBACK_LINE;
-#endif
-    const int textured = s_ge->tex_enable && !s_ge->clear && s_ge->tex_addr;
-    return textured ? line_tex_forced(A, B, persp) : -1;
 }
+
+static float point_texel_axis(float u, int linear);
 
 static int hook_line(const GeVtx *A, const GeVtx *B, int persp) {
     if (!s_ready) return 0;
@@ -10393,18 +10378,12 @@ static int hook_line(const GeVtx *A, const GeVtx *B, int persp) {
     { const GeVtx *vv[2] = { A, B };
       if (!hook_finite(vv, 2)) return cpu_profile_hook_leave(1); }
     const int textured = s_ge->tex_enable && !s_ge->clear && s_ge->tex_addr;
-#if SR_GPU_LINE_MUTANT == 14
-    /* the hook asks the textured rule alone, as before line_forced */
-    const int forced = textured ? line_tex_forced(A, B, persp) : -1;
-#else
-    const int forced = line_forced(A, B, persp);
-#endif
-    const int fb = fallback_hook_result(software_fallback_begin_counted(
-        forced, forced == GEGPU_FALLBACK_COLOR_TEST ? line_ctest_cause(persp) : -1, 1));
+    const int fb = fallback_hook_result(software_fallback_begin(line_forced()));
     if (fb >= 0) return cpu_profile_hook_leave(fb);
     Batch b;
     state_get(persp, 1, &b);              /* sprite semantics: no culling */
     if (!begin_target()) return cpu_profile_hook_leave(target_failed_fallback());
+    if (textured) batch_exact_texel(&b);
 
     /* ge.c draw_line_vtx, expression for expression. */
     LineDda d;
@@ -10415,6 +10394,11 @@ static int hook_line(const GeVtx *A, const GeVtx *B, int persp) {
 #endif
     const int use_fog = persp && s_ge->fog_enable && !s_ge->clear;
     const int flat = !s_ge->shade_gouraud;
+    const int min_lin = (int)(s_ge->tex_filter & 1u), mag_lin = (int)((s_ge->tex_filter >> 8) & 1u);
+    const int aa = s_ge->line_aa && !s_ge->clear;
+    const long long g_amaj = ge_line_aa_grid(d.a_major), g_amin = ge_line_aa_grid(d.a_minor);
+    const long long g_dmaj = ge_line_aa_grid(d.xmajor ? B->x : B->y) - g_amaj;
+    const long long g_dmin = ge_line_aa_grid(d.xmajor ? B->y : B->x) - g_amin;
 
     /* Every pixel first, so that a state reading the destination can place the line's batch by
      * the pixels it draws (dst_batch_place) before any of them is queued. */
@@ -10434,6 +10418,10 @@ static int hook_line(const GeVtx *A, const GeVtx *B, int persp) {
         px->r = (int)(A->r + (B->r - A->r) * t); px->g = (int)(A->g + (B->g - A->g) * t);
         px->b = (int)(A->b + (B->b - A->b) * t); px->a = (int)(A->a + (B->a - A->a) * t);
         if (flat) { px->r = B->r; px->g = B->g; px->b = B->b; px->a = B->a; }
+        const float aa_dist = aa ? ge_line_aa_dist(g_amaj, g_amin, g_dmaj, g_dmin, p, q) : 0.0f;
+#if SR_GPU_LINE_MUTANT != 13
+        if (aa) px->a = ge_line_aa_alpha(aa_dist);
+#endif
 #if SR_GPU_LINE_MUTANT == 3
         const float lz = A->z + (B->z - A->z) * (textured ? line_clamp01(t + 0.5f / d.len) : t);
 #else
@@ -10449,16 +10437,24 @@ static int hook_line(const GeVtx *A, const GeVtx *B, int persp) {
         px->u = px->v = 0.0f;
         if (textured) {
             float u, v;
-#if SR_GPU_LINE_MUTANT == 2
-            (void)line_texel(A, B, persp, line_clamp01(((float)p - d.a_major) / (d.d_major != 0.0f ? d.d_major : 1.0f)), d.len, &u, &v);
+            int minified = 0;                      /* an antialiased line is magnified */
+#if SR_GPU_LINE_MUTANT == 14
+            const int aa_texel = 0;
 #else
-            (void)line_texel(A, B, persp, t, d.len, &u, &v);
+            const int aa_texel = aa;
 #endif
-            /* Nearest (line_tex_forced): the centre of texel floor(u). */
+            if (aa_texel) ge_line_aa_texel(px->x, px->y, d.xmajor, aa_dist, s_ge->tex_w, s_ge->tex_h, &u, &v);
+#if SR_GPU_LINE_MUTANT == 2
+            else minified = line_texel(A, B, persp, line_clamp01(((float)p - d.a_major) / (d.d_major != 0.0f ? d.d_major : 1.0f)), d.len, &u, &v);
+#else
+            else minified = line_texel(A, B, persp, t, d.len, &u, &v);
+#endif
 #if SR_GPU_LINE_MUTANT == 6
+            (void)minified; (void)min_lin; (void)mag_lin;
             px->u = u; px->v = v;
 #else
-            px->u = floorf(u) + 0.5f; px->v = floorf(v) + 0.5f;
+            const int linear = minified ? min_lin : mag_lin;
+            px->u = point_texel_axis(u, linear); px->v = point_texel_axis(v, linear);
 #endif
         }
         s_major[n] = p; s_minor[n] = q;
@@ -10492,7 +10488,7 @@ static int hook_line(const GeVtx *A, const GeVtx *B, int persp) {
     return cpu_profile_hook_leave(1);
 }
 
-/* A point's texel coordinate on one axis, moved to where psp.frag's own rounding and filter
+/* A point's or a line pixel's texel coordinate on one axis, moved to where psp.frag's own rounding and filter
  * rule return ge.c sample_level_f's sample unchanged: the centre of texel floor(u) for nearest,
  * and for linear the tap pair and 1/16 weight ge.c truncates from u - 0.5. Both are multiples of
  * 1/32, which psp.frag's 1/4096 rounding keeps, so a coordinate within 1/8192 below a texel edge
