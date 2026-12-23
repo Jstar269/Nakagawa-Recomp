@@ -194,8 +194,8 @@ workspace (`NK_BUILD_ROOT` or Windows 8.3 short paths) and atomically promotes i
 destination; otherwise an unsupported path is rejected as `PACKAGE_UNSUPPORTED_PATH`.
 Paths derived from that workspace are checked as written and never resolved again, because
 resolving a short form expands it back to the spaced name (#2281).
-On Windows a folder whose letters the PC's code page does not hold counts as unsupported for Make too. Its 8.3 name
-or a junction stands for it during the build (`tools/nk_core/plain_names.py`), never in a cache key (#5618).
+On Windows a folder with a non-ASCII letter counts as unsupported for Make too. Its 8.3 name or a junction stands for
+it during the build (`tools/nk_core/plain_names.py`), and no junction's name gets into a cache key (#5618).
 
 An enhancement data root is read in place, not copied. The rule for it is the one for
 every path Make cannot take: it is used in its short (8.3) form, or refused by name when
