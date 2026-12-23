@@ -7520,7 +7520,8 @@ static void player_achievements_drop_unsupported(PlayerRun *run, uint64_t now_ms
     }
     run->achievements_unsupported_wait_ms =
         player_ach_unsupported_wait_ms(run->achievements_unsupported_wait_ms, slowest_failure_ms);
-    run->achievements_unsupported_check_ms = now_ms + run->achievements_unsupported_wait_ms;
+    /* Counted from the end of the look: a read that fails slowly can outlast the wait. */
+    run->achievements_unsupported_check_ms = SDL_GetTicks() + run->achievements_unsupported_wait_ms;
 }
 
 /* Sends the saved unlock that is due. The look comes right before each send, on whatever schedule
