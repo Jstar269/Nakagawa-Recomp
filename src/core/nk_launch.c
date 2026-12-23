@@ -1333,8 +1333,9 @@ bool nk_launch_package_dir_name(const NkGameEntry *game, char *out, size_t out_s
                                               out, out_size);
 }
 
-bool nk_launch_import_android_package(const char *inbox, const char *user_data_root,
-                                      const NkGameEntry *game, char *reason, size_t reason_size) {
+static bool launch_android_package(const char *inbox, const char *user_data_root,
+                                   const NkGameEntry *game, bool replace, char *reason,
+                                   size_t reason_size) {
     if (!game || !memchr(game->iso_path, '\0', sizeof(game->iso_path)) ||
         nk_platform_path_is_device(game->iso_path) || game->enhancement_package_id[0] ||
         game->is_sample || game->is_showcase_package) {
@@ -1342,10 +1343,21 @@ bool nk_launch_import_android_package(const char *inbox, const char *user_data_r
             "An Android package requires a stock library disc with a valid source path.");
         return false;
     }
-    return nk_title_manifest_import_android_package(
+    return (replace ? nk_title_manifest_replace_android_package
+                    : nk_title_manifest_import_android_package)(
         inbox, user_data_root, game->disc_id, game->title_id, game->is_experimental,
         game->selected_executable, game->disc_version, game->iso_path,
         SR_CPUSTATE_ABI_VERSION, reason, reason_size);
+}
+
+bool nk_launch_import_android_package(const char *inbox, const char *user_data_root,
+                                      const NkGameEntry *game, char *reason, size_t reason_size) {
+    return launch_android_package(inbox, user_data_root, game, false, reason, reason_size);
+}
+
+bool nk_launch_replace_android_package(const char *inbox, const char *user_data_root,
+                                       const NkGameEntry *game, char *reason, size_t reason_size) {
+    return launch_android_package(inbox, user_data_root, game, true, reason, reason_size);
 }
 
 NkRuntimePackageStatus nk_launch_validate_runtime_package(
@@ -2808,6 +2820,12 @@ static NkResult launch_start_child(NkLaunchSession *session) {
     envp[env_count++] = env_vsync;
     envp[env_count++] = env_fs;
     envp[env_count++] = env_fullscreen;
+    /* A game the player starts needs its window: with no presenter to open one, the runtime
+       stops by name before the game starts (#5083) rather than run with nothing on screen. A
+       headless acceptance launch keeps its own refusal. Always exported, so an inherited value
+       cannot change it. */
+    envp[env_count++] = session->config.headless_accept_presented_frames > 0u
+        ? "SR_WINDOW_REQUIRED=0" : "SR_WINDOW_REQUIRED=1";
     /* The display the game window opens on, windowed or fullscreen: the one that
        holds the launcher window. Always exported, so an inherited value cannot
        move the window; empty when the launcher does not know its display. */

@@ -3,10 +3,34 @@
 
 # Nakagawa Recomp v0.1.0 Release Notes
 
-Status: DRAFT. v0.1.0 is not released. This draft records the player stability policy; the full change list and
-release qualification are tracked in [#2752](https://github.com/Jstar269/Nakagawa-Recomp/issues/2752).
+Status: DRAFT. v0.1.0 is not released. This draft records the player stability policy and the Linux archive's
+status; the full change list and release qualification are tracked in [#2752](https://github.com/Jstar269/Nakagawa-Recomp/issues/2752).
 For the published release, see the [v0.0.4 release notes](RELEASE_NOTES_v0.0.4.md).
 The evidence the release must publish has its own unfilled form, the [v0.1.0 release evidence](RELEASE_EVIDENCE_v0.1.0.md).
+
+Nakagawa is a work in progress, and v0.1.0 is an early release.
+
+## Optional features
+
+Games start in Authentic mode, as released, until you choose Enhanced or Ace. Everything below is off until you turn
+it on. New in v0.1.0: Local play, the **Cheats** panel on a game's page, and an updated Ace package for Hot Shots
+Tennis.
+
+- **Ace for Hot Shots Tennis** plays a match at about 60 FPS instead of 30, in one test on a quiet Windows PC
+  ([what was measured](COMPATIBILITY.md#ace-mode-what-was-measured)). Choose Ace on the game's page.
+- **Ace for LittleBigPlanet** is Experimental and works with disc version 2.00 only. It has not been measured at
+  60 FPS.
+- **Texture packs** (Experimental) replace a game's textures in Enhanced and Ace, once you choose a pack
+  ([how](YOUR_OWN_GAMES.md#texture-packs)).
+- **Loading speed** (Experimental) fast-forwards silent disc loads in Enhanced and Ace. It has not been measured yet,
+  and older game packages need a rebuild to use it.
+- **Fast forward:** in Enhanced and Ace, hold Tab or press F9.
+- **Cheats** (Experimental) come from a CWCheat file you supply, or from a community database you choose to download
+  ([how](SETUP.md#cheats-cwcheat-files)).
+- **Online play** lets games use the PSP's ad hoc multiplayer over the internet through a community server. The
+  connection is not encrypted ([how](ONLINE_FEATURES.md#online-play)).
+- **Local play** (Experimental) joins devices on one home network, with no internet server
+  ([how](ONLINE_FEATURES.md#local-play)).
 
 ## Checking your download
 
@@ -14,23 +38,15 @@ These steps are for the Windows ZIP, `nakagawa-recomp-0.1.0-windows-x64.zip`.
 
 <!-- Release day (owner): these steps describe an unsigned Windows build, which is what the project can make today.
 If the v0.1.0 binaries are Authenticode-signed, the build attestations no longer match the signed files
-(RELEASE_SIGNING.md, "What the attestations cover"): rewrite the SmartScreen paragraph and step 3 before publishing.
+(RELEASE_SIGNING.md, "What the attestations cover"): rewrite the SmartScreen paragraph here and in FIRST_GAME.md
+section 3, and step 3 below, before publishing.
 Delete this comment before the notes are packaged or published. -->
 
 The project has no Windows code-signing certificate today
 ([#1284](https://github.com/Jstar269/Nakagawa-Recomp/issues/1284)), so unless that changes before the release,
-`nakagawa_player.exe` has no publisher signature. The first time you run it, Windows SmartScreen may then say
-"Windows protected your PC". SmartScreen warns about programs it does not recognize, which includes a new program
-with no publisher signature, and also about programs reported as unsafe. The warning cannot tell you whether the
-file is the one this project published; only the checks below tell you that. Don't turn SmartScreen or your
-antivirus off. Go on only if the warning says the app is unrecognized; if Windows says the file might be malicious
-or reports a threat, stop and don't run it.
-
-If your antivirus reports a detection or quarantines a file from the download, stop and don't run it, even if the
-checks below pass. Report it privately, as [`SECURITY.md`](../SECURITY.md#report-a-vulnerability) describes, and, if
-every check passed, also report it to your antivirus vendor as a possible false positive. Choose **More info** and
-then **Run anyway** only when each of the three PowerShell checks below ends with `PASSED`, any signature check
-you run also succeeds, and no antivirus has flagged the download.
+`nakagawa_player.exe` has no publisher signature, and Windows may warn you the first time you run it. Do the checks
+below first. [Your first game](FIRST_GAME.md#3-extract-and-start) says when it is safe to go on past the warning. If
+Windows or your antivirus reports a threat, stop and don't run the file, even if the checks below pass.
 
 To open PowerShell in a folder, open that folder in File Explorer, type `powershell` in the address bar and press
 Enter. Copy each check whole, from its first line to its last, paste it into that window, then press Enter if it has
@@ -149,7 +165,7 @@ don't run the file.
 
 ## Android ARM64 (Experimental)
 
-The APK includes only the launcher, with no games or demos. You need an ARM64 device with Android 10 or later
+The APK includes only the launcher, with no games or demos. You need an ARM64 device with Android 11 or later
 and Vulkan 1.1. To try a PSP game you own, build it on a PC with the Android Native Development Kit (NDK).
 
 1. Install the signed ARM64 APK from this release's assets if it is available. Check its SHA-256 against
@@ -159,19 +175,25 @@ and Vulkan 1.1. To try a PSP game you own, build it on a PC with the Android Nat
    if Android refuses the update.
 2. On your PC, add your disc image to Nakagawa. On the game's page in the desktop version for this release, choose
    **Build for Android (Experimental)** if it is offered. Choose **Choose APK**, pick the same APK you installed on
-   your phone, then select **Build** or **Build again**, whichever is shown.
-3. Follow the transfer instructions on the PC to copy both exported folders to your phone.
-4. Add the same disc image on your phone and open the game's page. Once the package check finishes, choose
-   **IMPORT AND PLAY** if offered. An already installed, ready package shows **PLAY** instead.
+   your device, then select **Build** or **Build again**, whichever is shown.
+3. Follow the transfer instructions on the PC. You copy one `.nkandroid` file to your device, for example by USB.
+4. Add the same disc image on your device and open the game's page. Choose **Choose exported file** and pick the
+   file. Once the package check finishes, choose **IMPORT AND PLAY** if offered. An
+   already installed, ready package shows **PLAY** instead. To replace it with a newer build, choose the newer file the
+   same way, then **Replace and play**. Your saves are kept.
 
-With a debug build of the app, four retail games have started from unchanged PC exports on one phone (a Pixel 11
+The app asks **Add this game build?** each time before it adds a build. Choose **Add** for a file you exported
+yourself; **Cancel** changes nothing.
+
+With a debug build of the app, four retail games have started from unchanged PC exports on one device (a Pixel 11
 Pro Fold) and reached their first screens. None of the four was played beyond those screens in this test, so
 gameplay from an unchanged PC export remains unverified. The one title screen measured ran at about 12 frames per
 second ([#4578](https://github.com/Jstar269/Nakagawa-Recomp/issues/4578)); gameplay speed remains unmeasured in
 these four tests.
 
-The Experimental Android game runtime adds an on-screen pad with matching touch zones. The pad is hidden while
-the runtime recognizes a game controller. This does not add games to the launcher APK.
+The Experimental Android game runtime shows an on-screen pad with matching touch zones. It is on by default and
+hides while a game controller is connected. To turn it off, open **Settings > Controls** and choose
+**On-screen touch pad**. This does not add games to the launcher APK.
 
 [Online play](ONLINE_FEATURES.md#online-play) on Android is Experimental and off by default. To try it, go to
 **Settings > Online and developer > Online play** and choose a server. The connection is unencrypted.
@@ -185,7 +207,14 @@ Local backups stay inside the app: there is no in-app export to a PC. The
 [Android handheld walkthrough](ANDROID_DEVELOPMENT.md#play-on-an-android-handheld-experimental) covers the two
 transfer folders, controller and touch controls, how to quit, and what to keep before changing installs.
 
-## Linux x64 archive (if published)
+## Linux x64 archive (Experimental, if published)
+
+One title has been imported, built and run through its scripted route from a test build of the archive, on Ubuntu
+24.04 under WSL 2, without a display or a graphics card
+([the run](https://github.com/Jstar269/Nakagawa-Recomp/issues/306#issuecomment-7543291576)). Nobody has yet reported a
+real window, a graphics card, sound, a controller or the Steam Deck; the checklist in
+[Linux x64 archive](SETUP.md#linux-x64-archive-experimental) says what to try
+([#306](https://github.com/Jstar269/Nakagawa-Recomp/issues/306)).
 
 1. If the release includes `nakagawa-recomp-<version>-linux-x64.tar.gz`, check it against its `.sha256`.
    Extract it to a new folder on a Linux filesystem. In a desktop session, run `bin/nakagawa_player`
@@ -194,11 +223,16 @@ transfer folders, controller and touch controls, how to quit, and what to keep b
    The archive includes SDL3 and SDL3_ttf. To build a game, you also need the host's CPython 3.14 or 3.15,
    GCC and Make; the player does not download them on Linux. See the
    [Linux player notes](LINUX_DEVELOPMENT.md#the-player-on-linux).
-3. Add your own disc, choose **BUILD PACKAGE**, then **PLAY** when the package is ready. If the game opens
+3. Add your own disc, choose **Build game**, then **Play** when the package is ready. If the game opens
    behind the launcher, switch to the game window in your desktop session. If the controller sends
    **Guide** to the game, it opens the pause menu; the Android on-screen game pad is not available on Linux.
    Save in the game before quitting to the library. For existing saves, keep a separate copy first and see
    [where your data lives](SETUP.md#switching-to-the-new-data-folder).
+
+There is no installer. **Check for updates** uses your system's libcurl. **Download** appears only when this build and
+the new release both carry the project's update signatures; otherwise the page links to the release on GitHub.
+**Install** (Experimental) unpacks the checked archive into a new folder beside the running copy with the system's
+tar. It has not been tried on a real Linux desktop.
 
 A Linux x64 archive does not cover ARM Linux or establish that any specific handheld can play a game.
 
@@ -265,12 +299,18 @@ folder. A portable copy has its own data folder; follow the [portable update ste
 ## Launching and troubleshooting
 
 - For recognized network stops reported by older game packages, the error card and its known-issue link name the
-  same issue. This doesn't add online play.
+  same issue.
+- A game built with v0.0.4 or earlier doesn't read the choices from the **Cheats** panel. With cheats on and choices
+  saved for that game, it won't start until you rebuild its package or turn cheats off.
+- After you unpack a new ZIP into a new folder, a Steam shortcut still starts the old copy. Close Steam, then
+  choose **Add to Steam** once on the game's page in the new copy: it updates the shortcut instead of adding a
+  second one.
 
 ## Controls and graphics
 
 - Controller settings can name an Xbox Elite Series 2 when SDL doesn't provide a specific name and the
   controller reports matching IDs.
+- Graphics presets are off until you choose one, and a preset applies only when a game plays in Enhanced or Ace.
 - If the runtime reports an FSR 1 refusal with a reason the player doesn't recognize, graphics settings show a
   generic refusal notice while the affected FSR 1 preset remains selected. The refusal does not change your
   selection.
@@ -302,5 +342,5 @@ sets out what users and later releases can rely on
 - **Save states.** Save states are bound to the exact build that wrote them and are not a stable format. They are
   not offered by the v0.1.0 player, and the policy does not promise to carry them across a rebuild or update.
 
-The policy's classes and notice period were adopted in
-[#3056](https://github.com/Jstar269/Nakagawa-Recomp/pull/3056). This entry records that policy without changing it.
+The policy's classes and notice period are set out in the runtime packaging architecture
+([#2745](https://github.com/Jstar269/Nakagawa-Recomp/issues/2745)). This entry records that policy without changing it.

@@ -197,7 +197,7 @@ set, so a new subpackage cannot ship undiscoverable either:
 | `ge_stat_windows.py` | Read the runtime's `SR_GESTAT` windows by the vblank that closed them, for gates such as the showcase smoke. |
 | `ge_draw_identity.py` | Draw-identity census from an `SR_GEWATCH` log: how many of each frame's transform PRIMs pair with the previous frame's, by exact key, order and the motion design's matcher. A frame the trace does not show whole is not counted, and cut or garbled trace lines are reported. |
 | `perf_summary_diff.py` | Compare two runtime performance summaries within a tolerance. |
-| `perf_attribution.py` | Present cadence (flips, re-presents, vblanks per new frame, implied fps) and cost shares for one `SR_PERF` run, or a diff of two runs. |
+| `perf_attribution.py` | Present cadence (flips, re-presents, vblanks per new frame, implied fps) and cost shares for one `SR_PERF` run, or a diff of two runs. `--release-baseline` runs a release's performance baseline and prints its table rows. |
 | `pgf_writer.py` | Deterministic PGF writer for project-generated glyph bitmaps (a fixture generator, never an authenticity claim). |
 | `ttf2pgf.py` | Deterministic OpenType/TTF to PGF converter for pinned public fixtures; behaviour contract and independence record in `docs/cleanroom/PGF_CONVERTER_SPEC.md` (issue #313). |
 | `evidence_model.py` | Fail-closed evidence grading and revision identity primitives. |

@@ -29,6 +29,7 @@ from tools.lint_docs import (
     lint_doc_links_and_topology,
     lint_doc_truth,
     lint_docs_index_completeness,
+    lint_font_updater_limit,
     lint_hle_census_counts,
     lint_pages_url_case,
     lint_readme,
@@ -425,6 +426,16 @@ class TestPlayerGuideReview(unittest.TestCase):
         guide = " ".join((self.root / "docs/PLAYER_UI_DESIGN.md").read_text(encoding="utf-8").split())
         self.assertIn("main actions are at least 44 px", guide)
         self.assertIn("RESUME is 52 px in the full menu and 44 px in the compact menu", guide)
+
+
+class TestDiscordSetupGuide(unittest.TestCase):
+    root = pathlib.Path(__file__).resolve().parents[1]
+
+    def test_setup_documents_discord_switch_with_stored_on(self) -> None:
+        guide = (self.root / "docs/SETUP.md").read_text(encoding="utf-8")
+        discord = next(p for p in guide.split("\n\n") if "Discord application ID" in p)
+        paragraph = " ".join(discord.split())
+        self.assertRegex(paragraph, r"Linux and macOS .*stored setting is On.*turned off")
 
 
 class TestDocTruthInvariants(unittest.TestCase):
@@ -2073,6 +2084,45 @@ class RecompListingMetadataTests(unittest.TestCase):
         # game key tables src/core/nk_psp_builtin_keys.c does ship.
         self.assertIn("console-bound keys", notes)
         self.assertIn("no game data", notes)
+
+
+class TestFontUpdaterLimit(unittest.TestCase):
+    """#5340: the newest updater the font reader takes is stated where a player looks."""
+
+    HEADER = "src/core/nk_psp_psar_fonts.h"
+    DOCS = ("docs/SETUP.md", "docs/FAILURE_CODES.md")
+
+    def lint_with(self, changed: str, old: str, new: str) -> list[str]:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            for rel in (self.HEADER, *self.DOCS):
+                text = (ROOT / rel).read_text(encoding="utf-8")
+                if rel == changed:
+                    self.assertIn(old, text)
+                    text = text.replace(old, new)
+                (root / rel).parent.mkdir(parents=True, exist_ok=True)
+                (root / rel).write_text(text, encoding="utf-8")
+            return lint_font_updater_limit(root)
+
+    def test_the_repository_states_the_limit(self) -> None:
+        self.assertEqual(lint_font_updater_limit(ROOT), [])
+
+    def test_a_changed_limit_or_doc_is_reported(self) -> None:
+        moved = self.lint_with(self.HEADER, '"3.52"', '"3.80"')
+        self.assertEqual([error.split(":", 1)[0] for error in moved], list(self.DOCS))
+        for rel in self.DOCS:
+            with self.subTest(doc=rel):
+                errors = self.lint_with(rel, "updaters up to version 3.52", "updaters")
+                self.assertEqual([error.split(":", 1)[0] for error in errors], [rel])
+        # Said elsewhere in the guide, it no longer covers the section that needs it.
+        moved = self.lint_with("docs/SETUP.md", "\n### Your own firmware\n",
+                               "\n### Your own firmware\n\n### Another section\n")
+        self.assertEqual([error.split(":", 1)[0] for error in moved], ["docs/SETUP.md"])
+        self.assertEqual(len(self.lint_with(self.HEADER, "NK_PSAR_FONT_LAST_VERSION", "RENAMED")), 1)
+
+    def test_the_full_lint_runs_the_check(self) -> None:
+        with patch.object(lint_docs, "lint_font_updater_limit", return_value=["font limit"]):
+            self.assertIn("font limit", run_all_doc_lints(ROOT))
 
 
 class TestPlayerExitCodeGuide(unittest.TestCase):

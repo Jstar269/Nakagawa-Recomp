@@ -191,7 +191,12 @@ three of its 16 px lines; a drag with the mouse held, or a finger, moves it with
 moment; a drag that scrolls more than 8 px is no click on the control it started on. A control inside it that takes
 focus, by key, pad or pointer, is scrolled fully into view, by the least it takes. Where scroll containers nest (a
 list inside a page that scrolls, up to `NK_UI_FOCUS_SCROLL_DEPTH` deep) every container around the control scrolls,
-the innermost first, each to show what the one inside it shows of the control. A move is judged on the layout
+the innermost first, each to show what the one inside it shows of the control. A control can name an element around
+it, such as its card (`nk_ui_focus_shows`): focus moved to it then shows the whole element where it fits, else the
+control and as much of the element above it as fits. What lies above a page's first
+control takes no focus, so a move or Tab to that control shows the page's top with it when both fit, and Up from there,
+whether it leaves the page or finds nothing, scrolls the page to its top (#5337). A click shows the control alone, so
+it stays under the pointer. A move is judged on the layout
 before it, and a page that describes its focused control changes height with the focus, so the two layouts after a
 focus change bring the focused control into view again where they put it (`NK_UI_FOCUS_REVEAL_FRAMES`). Later, a
 page can still change shape under the focused control on its own (a card appears above it, or a library refresh
@@ -200,6 +205,10 @@ view is scrolled back into view, focus unchanged, while one the user scrolled aw
 When the focused control itself goes (a card replaced or removed under it) or turns off, focus falls back to the
 page's default control, else its first one that is not destructive, and that control is scrolled into view as a
 move would scroll it.
+The pad's right stick scrolls without moving focus, up to 1200 px a second in proportion to the push
+(`NK_UI_EV_SCROLL`): the innermost container around the focused control that has room that way, or the largest one on
+the screen when the focus is in none that scrolls, and never a page behind a card. The next move brings the focus back
+into view, one with nowhere to go too.
 The launcher draws at 60 Hz while a list, or anything else, still moves (`player_ui_nk_wait_ms`) and waits for input
 again once it settles. A wheel over anything else is
 the screen's own: the library turns its page with it. Only the lines a long list shows are laid out, with spacers
@@ -243,7 +252,10 @@ reserve room for text from its own measurements (`nk_ui_text_width`, `nk_ui_butt
 not from constants. At a larger text size:
 
 - a column sized for its words grows to the widest of them (check rows, the setting rows' button column, the licence
-  card, the Controls page's CONTROLLER and KEYBOARD pair and stick button);
+  card, the Controls page's CONTROLLER and KEYBOARD pair and stick button, and its two columns of bindings, for
+  which the page's 1120 px column grows into the room beside it);
+- a PSP control's name on the Controls page that still does not fit beside its binding wraps onto a second line, so no
+  row is cut and no two rows read the same (#5354);
 - a row of buttons wraps onto a second row when it would run past its column (`nk_ui_flow_begin`: the Settings
   actions, the title page's actions);
 - the setting rows on Accessibility, the online options, Updates and build tools put each sentence under its
@@ -545,17 +557,23 @@ draws the whole card inside the page's visible area, with the page at rest and n
 it, a card that passes through the view for one frame, a dialog over the page, a minimised window or a frame SDL
 refused to present does not use it up.
 
+A game whose recorded rating is WON'T BOOT that can be built on this device has one sentence in `BODY_S` `warning`
+right above the action row: "You can build this game, but it may not start up yet." A game nobody has rated, an
+untested one included, has no such line. Building stays possible (#5355).
+
 One action row on the column's left edge has 52 px buttons (the primary action, PLAY when
 the package is ready, STARTING… while the launch starts, STOP GAME while a game runs, PLAY MODE beside it
 for a game with Ace, then SAVES (the
-[Saves](#saves-built) dialog), CHEATS for a disc the user added (the [Cheats](#cheats-built) dialog) and BACK), and the WHAT TO EXPECT card. Its eyebrow carries a player tier chip (PERFECT and PLAYABLE `ready`, IN-GAME
-and MENU `info`, TITLE SCREEN `warning`, WON'T BOOT `error`; no chip for a title no one has tried). Below it come
+[Saves](#saves-built) dialog), CHEATS for a disc the user added (the [Cheats](#cheats-built) dialog) and BACK), and the WHAT TO EXPECT card. A game nothing is known about (no record, no words, no tier) has no card: one `BODY_S` `muted`
+line right under the action row says "No test results yet. This game may not start.", except while the game runs
+(#4320). The card's eyebrow carries a player tier chip (PERFECT and PLAYABLE `ready`, IN-GAME
+and MENU `info`, TITLE SCREEN `warning`, WON'T BOOT `error`; no chip for a result without a tier). Below it come
 one or two plain sentences on what to expect on this PC in `BODY_S` `paper`, then the known issues in `muted`
 when there are any. The tier comes from the title's own player record, or else from its `docs/COMPATIBILITY.md`
 status word through the table in [Status words](COMPATIBILITY.md#status-words). The status word itself describes
 the project's test route and read as a claim about the user's game (#1297), so only developer mode names it, in a
-`FOOTNOTE`. A title with an enhancement package then has an ENHANCEMENTS card (eyebrow and a tag, OPTIONAL for a
-package the maintainer released and EXPERIMENTAL for any other; [ENHANCEMENT_CONTRACT.md](ENHANCEMENT_CONTRACT.md#910-experimental-or-released)
+`FOOTNOTE` on the card. A title with an enhancement package then has an ENHANCEMENTS card (eyebrow and a tag,
+OPTIONAL for a package the maintainer released and EXPERIMENTAL for any other; [ENHANCEMENT_CONTRACT.md](ENHANCEMENT_CONTRACT.md#910-experimental-or-released)
 section 9.10). Only a package found in the source tree's `assets/enhancements/` can read OPTIONAL, never one from
 the user's data folder, which is tagged EXPERIMENTAL whatever it declares. The card holds the switch 60 FPS GAME
 LOGIC: ON or OFF (the Settings switch, never the default focus, disabled while a game starts or runs or the title's
@@ -578,6 +596,26 @@ and one `BODY_S` `muted` line: "The game closes now, and anything since its last
 first focus and Back closes the card as it does; STOP GAME is a `DANGER` button, never the default focus. The card
 closes by itself if the game ends meanwhile. Prompt bar: MOVE, SELECT, KEEP PLAYING. The no-new-frames card's own
 STOP GAME is already that choice, so it stops the game without a second question.
+
+### Quit Nakagawa? (built)
+
+Back (Esc, Backspace, the pad's east button, the mouse's back button or Android's Back) goes back one page. In the
+library there is none, so it asks (#5343), which a controller can answer where the host's box cannot be. The Stop
+game card's shape: the title "Quit Nakagawa?" with no body text, then CANCEL (the first focus), LEAVE FULLSCREEN
+(only in full screen) and QUIT (danger). A window and Android have CANCEL and QUIT. While a game runs, one `BODY_S`
+`warning` line has the close box's words: which game, and that quitting closes it and loses anything since its last save. That
+card is the only question; closing the window still asks in the host's box. Back again is CANCEL, and focus returns to
+where it was. The find box and the nickname editor take Back first: it closes them and asks nothing. On Android
+QUIT ends the launcher as its Back did before. Prompt bar: MOVE, SELECT, CANCEL.
+
+### Add this game build? (built)
+
+On Android, Import and play and Replace and play ask first, once for each build they add, because it contains a
+program. The Stop game card's shape again: the title "Add this game build?", one `BODY_S` line in `paper` ("It contains
+a program that will run on this device. Only add files you exported from your own computer."), then CANCEL (the first
+focus) and ADD, neither of them a danger or primary button. Back is CANCEL, and so is a press that begins and ends
+beside the card, between the two bars. The question goes when its game leaves the library or another card opens. PLAY of
+an installed build never asks, and no setting turns the question off. Prompt bar: MOVE, SELECT, CANCEL.
 
 ### Remove from library (built)
 
@@ -641,9 +679,13 @@ backups above the limit. Backups stay on this device. Prompt bar: MOVE, SELECT, 
 
 With a ready shared Memory Stick (#2744), the title's Saves card offers BRING IN for a
 new or changed save found in that title's legacy folder. The question names the whole
-save folder and focuses CANCEL first. If the shared stick already holds a different
-save of that name, its progress stays active and the older version goes to Kept copies.
-An interrupted copy can be confirmed again. BRING IN leaves the older player's folder
+save folder, with the date the older Nakagawa saved it, and focuses CANCEL first. If the
+shared stick already holds a different save of that name, the stick's save stays active
+and the legacy folder's copy goes to Kept copies; the note gives the stick save's date and
+says which of the two copies is the later one (#4585). An interrupted copy can be confirmed
+again. When an older Nakagawa saved into a title's legacy folder after the first move, the
+library says so once after the player starts, naming the title and the date, and the
+title's card shows "Save to bring in" until that save is brought in (#4585). BRING IN leaves the older player's folder
 in place. This action requires a ready stick. First migration and the switch to shared
 storage for ordinary launches are separate.
 
@@ -714,13 +756,13 @@ across a restart.
 
 While it builds, BUILD is STOP BUILD (`DANGER`, never the default focus), CHOOSE APK is off, and two lines say what the
 build is doing ("Building for Android: *step* (*n* of *m* parts)") and that Back leaves the build running, which the
-card shows again when it is opened. The build never shows the PC build's card, changes the game's status or package,
+card shows again when it is opened. **Back to build** on the "Build already running" card opens this dialog too, or
+the library when the game has left it. The build never shows the PC build's card, changes the game's status or package,
 or joins the build queue; a build tools download it needs comes first, and the build for Android starts when it ends.
 When it is written, a card leads the dialog, right under the game's name and in place of the line about what the
 build makes, so its steps are on screen at 150 % text in the minimum window: ANDROID BUILD READY in `LABEL_S`
 `ready`, the export's folder in `DATA`, how to put it on the device (copy its `.nkandroid` file there and choose
-Choose exported file on the game's page, then Import and play; or copy its `packages` and `title-input-identities`
-folders into `Android/data/io.github.jstar269.nakagawa/files/package-import/`), and a small OPEN FOLDER button, which then has the focus. The APK box and the buttons follow it. A refusal is one `warning` line with what the build said, then
+Choose exported file on the game's page, then Import and play), and a small OPEN FOLDER button, which then has the focus. The APK box and the buttons follow it. A refusal is one `warning` line with what the build said, then
 where its log is (`logs/build_<DISC_ID>_android.log`), with BUILD focused to try again.
 
 Without the Android NDK (`ANDROID_NDK_MISSING`, or `ANDROID_NDK_UNUSABLE` for one that doesn't run) the card is one
@@ -812,8 +854,12 @@ sits immediately before a 46 x 26 pill at the right of the control area. Its rou
 - A disabled switch keeps the word and knob position. The word and knob use `dim`, the track uses
   `line_strong` and its edge uses `selected_neutral_edge_dimmed`.
 
-Both the word and the knob position identify the state without colour. The knob changes ends immediately,
-including with Reduce motion. Interface size scales the track and knob. Text size scales only the label.
+Both the word and the knob position identify the state without colour. When a switch on screen changes
+state, its knob slides to the other end over `NK_UI_MOTION_FAST` with the same ease-out as the other
+transitions, and the track and knob colours follow it (#5338). The state, the word, focus and input change at
+once: only the drawing eases. A switch that first appears, a list row that now shows another item
+(`nk_ui_toggle_subject`: the next page of cheats), a disabled one, and every switch under Reduce motion, is
+drawn at its end at once. Interface size scales the track and knob. Text size scales only the label.
 The full control area is a single target. It is as tall as the button the switch took the place of
 (`nk_ui_button_configuration` with the same flags: a control-height button on Controls, the wizard, the online
 and update settings, the game page and the developer log; a small button on the Settings rows and the cheat
@@ -1042,12 +1088,13 @@ while a button is awaited, or which controller is connected. Two cards side by s
   X) or the arrow keys. A control with nothing bound has no glyph.
 - STICK AND TRIGGERS: PSP STICK with LEFT STICK or RIGHT STICK (which controller stick drives it), dead zone and
   trigger threshold with - and +, CALIBRATE STICK, and LIVE INPUT in `DATA`: the raw stick, the PSP value it maps to,
-  the triggers and the buttons held.
+  the triggers and the buttons held, named as the binding words name them (#5091).
 
 An input another control already uses moves to the control chosen, and that control takes the chosen one's input in
 its place, so one input never drives two controls and every mapping can be saved. The status line names what changed
-("A (Cross) was Cross's. Cross now uses B (Circle)."); a control left with nothing (the chosen one had no input to
-give) is named in `error` so it can be bound next. Nothing a player does here can take the launcher's own keys and
+("PSP Cross now uses B (Circle), not A (Cross)."), calling the PSP's control PSP because a PlayStation pad has a
+Cross of its own; a control left with nothing (the chosen one had no input to give) is named in `error` so
+it can be bound next. Nothing a player does here can take the launcher's own keys and
 buttons, which are fixed: the arrows, Enter and Esc, and the pad's D-pad, south and east buttons.
 
 With KEYBOARD (#1299) the rows show each control's keys by their names on a US keyboard (`KEYS · GLOBAL MAPPING`),
@@ -1069,16 +1116,35 @@ on MOUSE AIM. The settings are the keyboard and mouse's: RESET TO DEFAULTS with 
 100%, and with CONTROLLER shown leaves it as set. Every row shows whole in every launcher window at every text size
 (`test_controller_mouse_aim`).
 
-A host input is named by the label a pad prints on it, with its other common name in brackets (`A (Cross)`,
-`LB (L1)`, `RT (R2)`), and a key pair of one modifier reads as the modifier alone (`Shift` for Left and Right Shift), so
-every default binding, two inputs included, and any one input fit their button whole: at most 20 characters
-(`INPUT_SETTINGS_BINDING_TEXT_MAX`), the width `test_binding_labels_fit` checks at every launcher size. The margin
-leaves room for the prompt glyph beside the binding (#1299).
+A host input is named by the label the pad shown prints on it, the pause menu's word for that button (#4987):
+`Cross`, `L1` and `L2` on a PlayStation-type pad, `A`, `LB` and `LT` on an Xbox-type one, `B`, `L` and `ZL` on a
+Switch-type one. A pad of no known family gets the label with its other common name in brackets (`A (Cross)`,
+`LB (L1)`, `RT (R2)`). The D-pad's directions, the paddles and a stick press on a Switch-type pad keep this page's own
+words. The pad shown is the one the launcher plays with, also while the keyboard is used. The game picks its pad by the
+same rule (`nk_pad_should_select`), and the pause menu's Controls table names that one (#5091). A key pair of one modifier
+reads as the modifier alone (`Shift` for Left and Right Shift), so every default binding, two inputs included, and any
+one input fit their button whole: at most 20 characters (`INPUT_SETTINGS_BINDING_TEXT_MAX`), the width
+`test_binding_labels_fit` checks at every launcher size. The margin leaves room for the prompt glyph beside the binding
+(#1299).
 
 Under the cards RESET TO DEFAULTS (the device shown only) and, with a game selected, USE THIS GAME'S OWN MAPPING or
 USE THE GLOBAL MAPPING; BACK sits at the right end, under the stick card. There is no save step: every change is
 written to the input profile as it is made, and a write that fails says so in the status line. The page opens on the
 first binding.
+
+Every row shows its whole name, and its whole binding when that has at most 20 characters, in every launcher window at
+every text size (`test_controller_rows_read_whole`, #5354). Each default binding and each single input is within that;
+two inputs a player binds to one control may be longer, and the button then ends them with "…" where they do not fit.
+(On the keyboard page the stick's four keys share the width: bindings that long on them as well can cut a button's
+sooner.) The names have 104 px, or what the bindings leave them where the text is larger; a name wider than that takes
+two lines of 16 px, scaled with the text. The button keeps its 34 px, and the row beside it takes the same height, so
+the two columns stay level and an arrow key goes to the row it goes to at 100%. A page with a wrapped name takes the
+compact layout of a short window (no heading, narrower gaps and top margin) unless the window has the height for both.
+Above 100% text the PSP stick's line of LIVE INPUT and the line of held buttons may each take a second row. Room for
+both is kept free while it is not needed, so that moving the stick or pressing a button does not move the page. More
+held buttons than two rows hold end in "…". At 720 px tall that page has the narrower top margin, so the buttons at
+the bottom keep theirs.
+
 Calibration replaces the cards with a 720 px dialog card per step: rest (a progress bar, CANCEL only), range
 (FINISH) and result (ACCEPT), each with its live numbers. Esc or East cancels a step and returns to CALIBRATE STICK.
 Every page, the mouse aiming settings included, fits 960 x 540.
@@ -1096,11 +1162,11 @@ developer mode ends. The screens keep their width, so the panel covers their rig
 
 ### First run (C7)
 
-Built now: the setup wizard's four steps (Welcome, Options, Game, Verify) on the existing wizard state, in the
+Built now: the setup wizard's four steps (Welcome, Developer, Game, Verify) on the existing wizard state, in the
 dialog card the build and error screens use. Copying the disc's files at Verify ends on the library card, where the
 game is built and played, and the PSP fonts are imported in Settings > PSP fonts, so the step chips name only those
 four steps. The older Fonts and Ready step states remain only for state-only callers.
-Options ("Online and developer options", [`ONLINE_FEATURES.md`](ONLINE_FEATURES.md)) comes right after Welcome because it needs no game: one line saying "Turn on online features in Settings.", one switch row (Developer mode, with its sentence beside it), then CONTINUE (the default focus, so Enter never flips a switch), SKIP and BACK. A strip of step chips sits at the top (current: accent fill; done:
+Developer (titled "Developer mode", the one thing it sets; [`ONLINE_FEATURES.md`](ONLINE_FEATURES.md)) comes right after Welcome because it needs no game: one line saying "Turn on online features in Settings.", one switch row (Developer mode, with its sentence beside it), then CONTINUE (the default focus, so Enter never flips a switch), SKIP and BACK. A strip of step chips sits at the top (current: accent fill; done:
 `ready` edge and a check); each step has one primary action first, then Back and Cancel. Every control returns
 `PLAYER_UI_ACTION_WIZARD` with an op that `main.c` runs through the handlers the existing wizard calls. The Welcome
 step says the privacy promise once. The left rail below is a design that is not built:
@@ -1213,7 +1279,8 @@ Drawn by the runtime over the frozen game frame under the `scrim` while the game
    and listed in [`FAILURE_CODES.md`](FAILURE_CODES.md).
 2. Title (`TITLE`, `paper`): what happened, in plain words; "Something went wrong" only when the caller gave none.
 3. The failed stage, when there is one, as a `warning` status pill ("Failed stage: …").
-4. Message (`BODY`, `muted`): what to do next.
+4. Message (`BODY`, `muted`): what to do next. A path in it that is wider than the card is broken across lines
+   (`nk_ui_text_break`), as in Details.
 5. Details (`DATA`, `muted`, wrapped in a ground-filled box): paths, the boundary, the log file.
 6. Buttons: the recovery action first and primary (default "Back to library"), then a retry when the failure can
    be retried, then COPY DETAILS.

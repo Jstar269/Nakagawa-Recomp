@@ -49,7 +49,9 @@ typedef enum {
     PLAYER_UI_ROUTE_QUEUE = 10,    /* the build queue: its order, Remove, Resume */
     PLAYER_UI_ROUTE_LOVE_ALL = 11, /* the hidden credits (launcher_secret.h) */
     PLAYER_UI_ROUTE_CHEATS = 12,   /* a title's cheats: each one on or off (#2639) */
-    PLAYER_UI_ROUTE_ANDROID = 13   /* a title's Build for Android (#3956, Experimental) */
+    PLAYER_UI_ROUTE_ANDROID = 13,  /* a title's Build for Android (#3956, Experimental) */
+    PLAYER_UI_ROUTE_LEAVE = 14,    /* Back at the library: leave full screen or quit (#5343) */
+    PLAYER_UI_ROUTE_ADD_BUILD = 15 /* "Add this game build?" before a build from the inbox */
 } PlayerUiRoute;
 
 /* The player's version: the one place it is written. The About page shows
@@ -84,7 +86,7 @@ typedef enum {
 
 /* The player tier on the title page's compatibility chip (#1297): the words
    players know from other compatibility lists. NONE draws no chip, for a
-   title no one has tried. */
+   result without a tier. */
 typedef enum {
     PLAYER_UI_TIER_NONE = 0,
     PLAYER_UI_TIER_WONT_BOOT,
@@ -117,6 +119,7 @@ typedef enum {
     PLAYER_UI_ACTION_KEEP_JOB,
     PLAYER_UI_ACTION_CONFIRM_CANCEL_JOB,
     PLAYER_UI_ACTION_LEAVE_BUILD,      /* the package is written: back to the library */
+    PLAYER_UI_ACTION_BUILD_DETAILS,    /* a written build's output lines: show or hide them */
     PLAYER_UI_ACTION_PREREQ_ACCEPT,    /* download the listed build tools */
     PLAYER_UI_ACTION_PREREQ_CANCEL,
     PLAYER_UI_ACTION_ERROR_RECOVER,    /* the error card's recovery action */
@@ -159,6 +162,8 @@ typedef enum {
                                            the op (PlayerUiDiscVerifyOp) */
     PLAYER_UI_ACTION_CHOOSE_ANDROID_FILE, /* an Android game's page: Choose exported file (#4212);
                                              .title_index is the game */
+    PLAYER_UI_ACTION_REPLACE_ANDROID_PACKAGE, /* an Android game's page: Replace and play
+                                                 (#4498); .title_index is the game */
     PLAYER_UI_ACTION_OPEN_SAVES,        /* the title page's Saves (#1883) */
     PLAYER_UI_ACTION_SAVES,             /* a Saves dialog control; .primary carries the
                                            op (PlayerUiSavesOp) */
@@ -179,6 +184,10 @@ typedef enum {
     PLAYER_UI_ACTION_ACE_NOT_NOW,
     PLAYER_UI_ACTION_HIDE_FONT_NOTE,    /* the title page's font note: Hide, for .title_index's game */
     PLAYER_UI_ACTION_OPEN_LOVE_ALL,     /* About's Love All: the hidden credits */
+    PLAYER_UI_ACTION_LEAVE_FULL_SCREEN, /* the library's Back question (#5343): */
+    PLAYER_UI_ACTION_QUIT,              /* the launcher to a window, or closed */
+    PLAYER_UI_ACTION_ADD_BUILD,         /* the answer to "Add this game build?": .choice_index is
+                                           1 for Add, 0 for Cancel */
     PLAYER_UI_ACTION_CANCEL_SAVES_MOVE, /* the start card's Cancel while the saves move (#2744) */
     PLAYER_UI_ACTION_BUILD_FOR_ANDROID, /* the title page's Build for Android (#3956) */
     PLAYER_UI_ACTION_ANDROID,           /* a Build for Android dialog control; .primary carries
@@ -346,7 +355,8 @@ typedef struct {
     const char *library_status;
     const char *library_status_detail;
     /* What to expect on this PC, in plain words, and the known issues as one
-       sentence (empty when there are none) (#1297). */
+       sentence (empty when there are none) (#1297). NULL words, no known issues and no tier:
+       nothing is known about the game, and its page has no What to expect card (#4320). */
     const char *compatibility_expect;
     const char *compatibility_known_issues;
     /* The docs/COMPATIBILITY.md category, for the developer view only: NULL
@@ -565,14 +575,14 @@ typedef enum {
     PLAYER_UI_NOTE_ERROR
 } PlayerUiNoteKind;
 
-/* The setup wizard's steps that a first run shows: Welcome, Online and
-   developer options, Select game and Verify. Copying the files ends on the
-   library card, and the fonts are imported in Settings > PSP fonts. */
+/* The setup wizard's steps that a first run shows: Welcome, Developer
+   mode, Select game and Verify. Copying the files ends on the library
+   card, and the fonts are imported in Settings > PSP fonts. */
 #define PLAYER_UI_WIZARD_ROUTE_STEPS 4
 
-/* The setup wizard (VIEW_SETUP_WIZARD). step is 0-5: Welcome, Online and
-   developer options, Select game, Verify, then Fonts and system and Ready,
-   which only the older state-only callers reach. */
+/* The setup wizard (VIEW_SETUP_WIZARD). step is 0-5: Welcome, Developer
+   mode, Select game, Verify, then Fonts and system and Ready, which only the
+   older state-only callers reach. */
 typedef struct {
     int step;
     /* Select game */
@@ -615,7 +625,7 @@ typedef struct {
     /* Ready */
     bool runtime_ready;
     const char *summary_line;
-    /* Online and developer options */
+    /* Developer mode */
     bool developer_mode;
     float logical_width;
     float logical_height;
@@ -1066,6 +1076,7 @@ typedef struct {
     bool update_data_portable;      /* update_data_folder is this copy's portable data folder */
     const char *update_error_title;
     const char *update_error_message;
+    bool update_distrusted;   /* the failure says not to download the release by hand: no release page */
     /* Problem report (VIEW_PROBLEM_REPORT): the files it would hold, then where it went */
     PlayerUiReportStep report_step;
     const char *report_lines[PLAYER_UI_REPORT_LINES];   /* "name  (size)" */
@@ -1076,6 +1087,9 @@ typedef struct {
     const char *report_message;     /* why it failed */
     /* Online and developer options */
     bool online_news;
+    /* The build can fetch the news (#5061); without it the Show news row shows only while stored
+       On, so it can be turned off, as the Discord status row does. */
+    bool news_available;
     bool online_reports;
     bool developer_mode;
     /* Online play (#1139): off by default; its own page, the consent card and the picker. */
@@ -1103,6 +1117,7 @@ typedef struct {
     const char *online_play_list_status;
     bool online_play_list_busy;           /* a download is running: Refresh waits */
     bool online_play_list_live;           /* the list was downloaded, not the shipped copy */
+    bool online_play_list_downloadable;   /* this build has a transport for it */
     /* Local play (#4085, Experimental): its switch on the Online and developer page, and its card,
        which the card page shows instead of Online play's while local_play_card is set. */
     bool local_play;
@@ -1312,7 +1327,9 @@ typedef struct {
     const char *title_line;        /* "Game name (DISC-ID)" */
     int stage;
     bool asking_cancel;
-    bool built;                    /* written; being checked before PLAY */
+    bool built;                    /* the package is written */
+    bool checking;                 /* built: its check before PLAY has not ended */
+    bool details;                  /* built: the output lines show, not just that compiling ended */
     float fraction;                /* compiled share of the parts, -1 when unknown */
     const char *notice;            /* compile-stage "other apps may feel slower" note */
     /* "Build speed: Balanced. 6 parts at a time, ..." while building, or NULL */
@@ -1393,15 +1410,17 @@ typedef struct {
 typedef struct {
     const PlayerUiTitle *title;
     const char *inbox_folder; /* The destination for a missing package. */
+    bool inbox_folder_shown;  /* Developer mode: the page draws that path (#5509). */
     /* The Android inbox notice (#4498), in drawing order; NULL lines are not drawn. */
     const char *android_inbox_state;
     const char *android_inbox_plays;
     const char *android_inbox_reason;
-    const char *android_inbox_before;
-    const char *android_inbox_steps;
-    /* The exported file (#4212): the page offers Choose exported file beside the inbox folder
-       line. While a copy runs, android_file_working is its one line ("... 42%") and the button
-       is not drawn. */
+    /* What Replace and play does (#4498); the page draws that button under it. */
+    const char *android_inbox_replace;
+    /* The exported file (#4212): the page offers Choose exported file, for a game with no
+       package and for one whose package a newer file replaces (#5524). While a copy runs,
+       android_file_working is its one line ("... 42%") and the button is not drawn. */
+    bool android_file_offered;
     const char *android_file_working;
     size_t title_index;
     const char *achievements_status; /* the signed-in game's achievement status, or NULL */
@@ -1446,6 +1465,9 @@ typedef struct {
     PlayerUiInputGuide input_guide;
     NkHostKind host;        /* as PlayerUiLibraryModel.host */
     bool build_unavailable;
+    /* The game has a compatibility record and its rating is Won't boot. An unrecorded game
+       can show that tier from its status alone, which nobody has tried (#5355). */
+    bool recorded_no_start;
 } PlayerUiTitleModel;
 
 typedef struct {
@@ -1475,6 +1497,7 @@ enum {
     PLAYER_UI_ID_BUILD_ACTION = 0x4001u,
     PLAYER_UI_ID_JOB_KEEP = 0x4002u,
     PLAYER_UI_ID_JOB_CANCEL = 0x4003u,
+    PLAYER_UI_ID_BUILD_DETAILS = 0x4004u,
     PLAYER_UI_ID_PREREQ_ACCEPT = 0x4101u,
     PLAYER_UI_ID_PREREQ_CANCEL = 0x4102u,
     PLAYER_UI_ID_ERROR_RECOVER = 0x4201u,
@@ -1519,6 +1542,11 @@ enum {
     PLAYER_UI_ID_REMOVE_DISC_COPY = 0x4404u,
     PLAYER_UI_ID_STOP_KEEP = 0x4411u,
     PLAYER_UI_ID_STOP_CONFIRM = 0x4412u,
+    PLAYER_UI_ID_LEAVE_CANCEL = 0x4413u,
+    PLAYER_UI_ID_LEAVE_FULL_SCREEN = 0x4414u,
+    PLAYER_UI_ID_LEAVE_QUIT = 0x4415u,
+    PLAYER_UI_ID_ADD_BUILD_CANCEL = 0x4416u,
+    PLAYER_UI_ID_ADD_BUILD_ADD = 0x4417u,
     PLAYER_UI_ID_SAVES_BACK_UP = 0x4421u,
     PLAYER_UI_ID_SAVES_ADD = 0x4422u,
     PLAYER_UI_ID_SAVES_OPEN_FOLDER = 0x4423u,
@@ -1534,6 +1562,7 @@ enum {
     PLAYER_UI_ID_STEAM_ACCOUNT_BASE = 0x4450u,      /* + the account's row, up to 16 */
     PLAYER_UI_ID_TITLE_ANDROID = 0x2024u,           /* Build for Android (#3956) */
     PLAYER_UI_ID_TITLE_ANDROID_FILE = 0x2025u,      /* Choose exported file (#4212) */
+    PLAYER_UI_ID_TITLE_INBOX_REPLACE = 0x2030u,     /* the inbox notice's Replace and play (#4498) */
     PLAYER_UI_ID_ANDROID_CHOOSE = 0x4481u,
     PLAYER_UI_ID_ANDROID_BUILD = 0x4482u,
     PLAYER_UI_ID_ANDROID_BACK = 0x4483u,
@@ -1826,6 +1855,9 @@ bool player_ui_title_offer_seen(const NkUi *ui, const NkUiDrawList *list, bool w
    state, whether it has its icon slot, and whether a part was clipped (scr_title.c). */
 void player_ui_title_report_achievement_rows(const NkUiDrawList *list, size_t count,
                                              const PlayerUiAchievementRow *rows);
+/* The same, each time it changes: how far the page is scrolled, whether the game's title was
+   drawn whole, and the focused control (#5337). */
+void player_ui_title_report_scroll(const NkUi *ui, const NkUiDrawList *list);
 #endif
 PlayerUiAction player_ui_screen_build(NkUi *ui, const PlayerUiBuildModel *model);
 
@@ -1876,6 +1908,29 @@ typedef struct {
 
 PlayerUiAction player_ui_screen_stop(NkUi *ui, const PlayerUiStopModel *model);
 
+/* Back at the library, where there is no page to go back to (#5343): leave full
+   screen, quit, or CANCEL, which holds focus first and is Back. A launcher in a
+   window, and Android, have no full screen to leave: CANCEL and QUIT only. */
+typedef struct {
+    bool full_screen;
+    const char *running_game;   /* what quitting does to the game that runs, or NULL */
+    float logical_width;
+    float logical_height;
+} PlayerUiLeaveModel;
+
+PlayerUiAction player_ui_screen_leave(NkUi *ui, const PlayerUiLeaveModel *model);
+
+/* "Add this game build?", before a build from the Android inbox is installed. CANCEL holds focus
+   first and is Back; a press and release beside the card is Cancel too
+   (player_ui_beside_flow_card, on the last frame's layout). */
+typedef struct {
+    float logical_width;
+    float logical_height;
+} PlayerUiAddBuildModel;
+
+PlayerUiAction player_ui_screen_add_build(NkUi *ui, const PlayerUiAddBuildModel *model);
+bool player_ui_beside_flow_card(const NkUi *ui, float x, float y);
+
 /* Saves (#1883, #2744): back up, restore and add saves, open the save folder,
    or confirm bringing in an older player's save on a READY shared stick.
    Restore and Add back up first. Bring in publishes without overwriting. */
@@ -1912,6 +1967,7 @@ typedef struct {
     size_t ask_row;             /* the row Restore asks about, on this page */
     const char *ask_name;       /* the save Add a save would replace */
     const char *bring_in_name;  /* the next legacy save offered, or NULL */
+    const char *bring_in_question; /* the question with the save's date (#4585), or NULL */
     const char *bring_in_note;  /* where the offered save will go */
     const char *bring_in_problem; /* why an older save could not be inspected */
     const char *const *units;   /* on a READY shared stick, the game's saves there, one line
@@ -2222,9 +2278,14 @@ size_t player_ui_nk_shown_titles(const PlayerUiNk *player, int *out, size_t cap)
 const PlayerUiTitle *player_ui_nk_test_title(const PlayerUiNk *player, size_t index);
 /* Test only: the route the next UI shows, or 0 when it has none. */
 int player_ui_nk_test_route(const PlayerUiNk *player);
+/* Regression builds: the title page's model says the game is recorded as not starting. */
+bool player_ui_nk_test_no_start_note(const PlayerUiNk *player);
 /* Test only: what the last frame's build screen drew: 1 a written package
    ("Package built", Back to library), 0 a build running, -1 no build screen. */
 int player_ui_nk_test_build_built(const PlayerUiNk *player);
+/* The same for whether that card said the build is being checked, and showed its lines. */
+int player_ui_nk_test_build_checking(const PlayerUiNk *player);
+int player_ui_nk_test_build_details(const PlayerUiNk *player);
 /* Test only: the control the next UI focuses, or 0. */
 unsigned player_ui_nk_test_focus(const PlayerUiNk *player);
 /* Test only: where that control is by the last layout, in logical px; false when nothing

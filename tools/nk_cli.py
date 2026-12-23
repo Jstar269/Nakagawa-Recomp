@@ -5017,13 +5017,11 @@ def _announce_android_export(target_dir: Path, reporter: Any) -> None:
             reporter.log(skipped)
         if written is not None:
             message = (f"ANDROID_EXPORT: {written} is the whole export in one file: copy it to "
-                       "your device and choose it on the game's page in the Nakagawa app. "
-                       f"Or copy {root}/packages and title-input-identities into the app's "
-                       "files/package-import/ folder")
+                       "your device and choose it on the game's page in the Nakagawa app")
         else:
             message = (f"ANDROID_EXPORT: {root} holds packages/ and "
-                       "title-input-identities/; copy both into the Nakagawa app's "
-                       "files/package-import/ folder")
+                       "title-input-identities/; adb can push both into the Nakagawa app's "
+                       "files/package-import/ folder (docs/ANDROID_DEVELOPMENT.md), a copy over USB cannot")
         if not reporter.is_json_stdout:
             print(message)
         reporter.log(message)

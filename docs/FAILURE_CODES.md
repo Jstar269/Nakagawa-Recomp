@@ -93,7 +93,7 @@ The **Where** column of each table names the places a code can appear:
 | `PBP_OFFSETS_INVALID` | report, route, disc, player | The PBP's section offsets are out of order or outside the file. |
 | `PBP_PACKAGE_UNSUPPORTED` | report, route, disc, player | The PBP is neither a PSN release of a UMD game nor homebrew, the only kinds Nakagawa converts. A package whose program is encrypted and whose `DATA.PSAR` holds data that is not a disc image is refused this way before any key is read ([Encrypted executables](SETUP.md#encrypted-executables)). |
 | `PBP_SFO_INVALID` | report, route, disc, player | The PBP's title information (`PARAM.SFO`) cannot be read. |
-| `SOURCE_NOT_FOUND` | player | The game's source file is no longer where the library recorded it. |
+| `SOURCE_NOT_FOUND` | player | The file chosen to add is not there: it may have been moved or deleted. |
 
 ## decrypt
 
@@ -102,6 +102,8 @@ This explicit action reports `PSAR_FONT_OK` for all 18 fonts and `PSAR_FONT_PART
 Both include the count. `PSAR_FONT_INSTALLED_WITH_WARNING` means the cache already contains the
 reported fonts, but saving the firmware copy, syncing or cleanup needs attention. These three
 outcomes exit zero. A refusal reports zero committed fonts and exits nonzero from `nk_decrypt psar-fonts`.
+The player's **Get fonts from a game disc** (Settings > PSP fonts) shows a refusal as a next step, then its
+message and code, and puts both in the developer log.
 
 | Code | Where | Meaning |
 | --- | --- | --- |
@@ -115,19 +117,19 @@ outcomes exit zero. A refusal reports zero committed fonts and exits nonzero fro
 | `KEY_REQUIRED` | decrypt, player | The file needs a key the built-in table does not carry; `nk_decrypt` names the entry. |
 | `MALFORMED_INPUT` | decrypt, player | The encrypted container is malformed. |
 | `OUTPUT_EXISTS` | decrypt, player | A file is already where the decrypted copy would go. |
-| `PSAR_FONT_CACHE_CONFLICT` | decrypt | The existing cache is invalid or a slot contains different bytes. Check existing imports before retrying. |
-| `PSAR_FONT_DECODE` | decrypt | An encrypted block failed authentication, uses an unsupported recipe or the font stream is invalid. |
-| `PSAR_FONT_FIRMWARE_CONFLICT` | decrypt | A prior firmware folder at this version does not have matching copies of the requested fonts. |
-| `PSAR_FONT_FORMAT` | decrypt | A disc directory record, PBP, archive, record or declared size is malformed, truncated or outside the supported bounds. |
-| `PSAR_FONT_LAYOUT` | decrypt | The updater does not give direct paths. The reader will not try other payloads as file lists. |
-| `PSAR_FONT_MEMORY` | decrypt | The reader could not allocate space for a bounded record. |
-| `PSAR_FONT_NAME` | decrypt | A record name is unsafe, ambiguous, duplicated or resembles a system font without matching it exactly. |
-| `PSAR_FONT_NONE` | decrypt | No named font passed both the PGF and script checks. |
-| `PSAR_FONT_NO_UPDATER` | decrypt | The disc lookup found no updater file at the required path. |
-| `PSAR_FONT_READ_FAILED` | decrypt | The selected file could not be opened or sized. |
-| `PSAR_FONT_RECOVERY_REQUIRED` | decrypt | No new fonts were committed. Retry the import to recover unlisted files. If recovery still fails, check the cache and its pending record. |
-| `PSAR_FONT_VERSION` | decrypt | The archive revision or declared updater version is missing, unsafe or unsupported. |
-| `PSAR_FONT_WRITE_FAILED` | decrypt | A folder, lock, recovery, staging or publication step failed before the cache manifest was committed. Check the message before retrying. |
+| `PSAR_FONT_CACHE_CONFLICT` | decrypt, player | The existing cache is invalid or a slot contains different bytes. Check existing imports before retrying. |
+| `PSAR_FONT_DECODE` | decrypt, player | An encrypted block failed authentication, uses an unsupported recipe or the font stream is invalid. |
+| `PSAR_FONT_FIRMWARE_CONFLICT` | decrypt, player | A prior firmware folder at this version does not have matching copies of the requested fonts. |
+| `PSAR_FONT_FORMAT` | decrypt, player | A disc directory record, PBP, archive, record or declared size is malformed, truncated or outside the supported bounds. |
+| `PSAR_FONT_LAYOUT` | decrypt, player | The updater does not give direct paths. The reader will not try other payloads as file lists. |
+| `PSAR_FONT_MEMORY` | decrypt, player | The reader could not allocate space for a bounded record. |
+| `PSAR_FONT_NAME` | decrypt, player | A record name is unsafe, ambiguous, duplicated or resembles a system font without matching it exactly. |
+| `PSAR_FONT_NONE` | decrypt, player | No named font passed both the PGF and script checks. |
+| `PSAR_FONT_NO_UPDATER` | decrypt, player | The disc lookup found no updater file at the required path. |
+| `PSAR_FONT_READ_FAILED` | decrypt, player | The selected file could not be opened or sized. |
+| `PSAR_FONT_RECOVERY_REQUIRED` | decrypt, player | No new fonts were committed. Retry the import to recover unlisted files. If recovery still fails, check the cache and its pending record. |
+| `PSAR_FONT_VERSION` | decrypt, player | The archive revision or declared updater version is missing, unsafe or unsupported. The import reads updaters up to version 3.52; try a disc with version 3.52 or older. |
+| `PSAR_FONT_WRITE_FAILED` | decrypt, player | A folder, lock, recovery, staging or publication step failed before the cache manifest was committed. Check the message before retrying. |
 | `PSONE_CLASSIC_UNSUPPORTED` | decrypt, disc, player | The package is a PSOne Classic, a PlayStation game for the PSP's emulator, which Nakagawa does not support yet. |
 | `RESOURCE_LIMIT` | decrypt, player | The file on the disc is empty or over the decryption size limit, or memory for it could not be allocated. |
 | `UNSUPPORTED_SCHEME` | decrypt, player | The file uses an encryption form Nakagawa does not cover. |
@@ -402,8 +404,8 @@ Do not rename, remove or rewrite modules in the original image.
 | `ANDROID_SDL3_HEADERS_MISSING` | player | Build for Android: SDL3's headers were not found beside the build tools. |
 | `BUILD_LIBRARIES_MISSING` | route | A Linux package build was asked for on a system without SDL3's or Vulkan's development files (headers and link libraries), which a game is compiled and linked against. The message names each missing piece and the package that provides it. When the check of Vulkan's files could not give an answer (no Make or compiler, a Makefile or `LIBS` that Make or the shell cannot read, or a link that reports neither a definition nor an unresolved reference of the loader's entry point `vkGetInstanceProcAddr`), the message says so and why; a check with no answer never passes. Nothing was generated or compiled. `nk_cli.py build-package` reports it as a failed `preflight`, which the player shows as "Build not started". |
 | `BUILD_TOOLCHAIN_MISSING` | player | The build tools are not installed. |
-| `BUILD_TOOLS_BLOCKED` | player | Build, or Settings > Notices, found something in the downloaded build tools folder that downloading the tools again cannot replace: a folder where a tool's file belongs, a file where a folder belongs, or a link or junction inside the folder (the whole folder may be moved and replaced by a link or junction; a link to a folder that cannot be found is reported here too). No download was offered and nothing was changed. The card names the folder and the path; moving that item away, or Remove build tools in Settings, clears it. |
-| `BUILD_TOOLS_UNCHECKED` | player | Build, or Settings > Notices, could not finish checking the downloaded build tools: a file or folder in the build tools folder could not be read (access denied, a disconnected drive), or `installed.json` lists more files than the player checks or a GCC version it cannot read. Nothing was downloaded or changed. The card names the folder and what stopped the check, and Build offers Try again. |
+| `BUILD_TOOLS_BLOCKED` | player | Build, or Settings > Notices, found something in the downloaded build tools folder that downloading the tools again cannot replace: a folder where a tool's file belongs, a file where a folder belongs, or a link or junction inside the folder (the whole folder may be moved and replaced by a link or junction; a link to a folder that cannot be found is reported here too). No download was offered and nothing was changed. The card names the folder and the path; moving that item away, or Remove build tools in Settings, clears it. For a link to a folder that cannot be found, the card leads with connecting the drive the folder is on, then Try again where the card offers it (a build for this PC), and names Remove build tools for a folder that is gone (#4562). |
+| `BUILD_TOOLS_UNCHECKED` | player | Build, or Settings > Notices, could not finish checking the downloaded build tools: a file or folder in the build tools folder could not be read (access denied, a disconnected drive), or `installed.json` lists more files than the player checks or a GCC version it cannot read. Nothing was downloaded or changed. The card names the folder and what stopped the check, and Build offers Try again; for a record past the player's limits, which every check finds again, the card points to Remove build tools instead and offers no Try again (#4562). |
 | `CACHE_CLEAR_FAILED` | player | Some files in the shared-library cache could not be removed. |
 | `CANCELLED` | decrypt, disc, player | The operation was cancelled; nothing was kept. |
 | `CHEAT_DB_BAD_ARGUMENT` | player | A cheat database step was given no pinned source, file or transport. |
@@ -422,13 +424,13 @@ Do not rename, remove or rewrite modules in the original image.
 | `CHEAT_DB_TOO_LARGE` | player | The cheat database or its list of sources is larger than allowed. |
 | `CHEAT_DB_TRUNCATED` | player | The cheat database download broke off before its end. |
 | `CLI_NOT_FOUND` | player | The player couldn't find the project's build script. For the Windows release, check that the complete ZIP was extracted and that `source` is beside `bin`. Installing a compiler alone does not replace the script. |
-| `DATA_DIR_UNAVAILABLE` | route, player | Nakagawa's data folder is not available. |
+| `DATA_DIR_UNAVAILABLE` | route, player | Nakagawa's data folder is not available, or its logs folder could not be made; the code does not say why. |
 | `DESTINATION_WRITE_FAILED` | player | A verified download could not be moved into place, or its downloads folder could not be prepared. |
 | `DISC_IMPORT_FAILED` | player | The launcher could not copy the picked Android document into its library. The message names the cause. |
 | `DISC_PATH_TOO_LONG` | player | The disc image picked in the file picker, or dropped alone on the window, is in a folder too deep to read, so it was not added. |
 | `DISC_PICKER_FAILED` | player | The file picker for a disc image could not open, whichever button or key opened it (such as **Choose a disc image** or **Choose an .iso file**). The card's details give the system's reason. Nothing was added. |
-| `DISK_FULL` | player | The disk is full. |
-| `DISK_WRITE_FAILED` | player | The Python runtime's staging folder could not be prepared, or its files could not be moved into app data. |
+| `DISK_FULL` | player | The system reported that the disk is full while a file or folder was being saved. |
+| `DISK_WRITE_FAILED` | player | A folder or file for the build tools could not be made or written, or the Python runtime could not be prepared or moved into app data. When the system gave a reason, the message includes it. |
 | `ERROR_UNKNOWN` | player | The player raised an error without a code. This is a defect in the player. |
 | `FACTORY_RESET_BUSY` | player | Factory reset has to wait for a running operation. |
 | `FACTORY_RESET_FAILED` | player | Factory reset did not finish. |
@@ -438,6 +440,7 @@ Do not rename, remove or rewrite modules in the original image.
 | `HOMEBREW_KEPT_COPY_NOT_DELETED` | player | **Delete kept copy** could not remove a homebrew program's kept copy; the message says why. |
 | `INSTALL_CANCELLED` | player | The prerequisite install was cancelled. |
 | `INTERNAL_ERROR` | decrypt, disc, player | A C engine returned a result it has no name for. This is a defect in Nakagawa. |
+| `LIBRARY_TITLE_NOT_FOUND` | player | A disc's add to the library reported success, but its title could not be found there afterward, so the game was not started. |
 | `LIBRARY_WRITE_FAILED` | player | The library could not be saved. |
 | `LINK_OPEN_FAILED` | player | A web link could not be opened in the browser. |
 | `MANIFEST_INVALID` | player | A prerequisite's pinned download entry (URL, size or SHA-256) is invalid. |
@@ -473,6 +476,7 @@ Do not rename, remove or rewrite modules in the original image.
 | `SWEEP_ROUTE_FAILED` | library | A sweep run wrote no report. |
 | `SWEEP_TIME_BUDGET` | library | A sweep run ended at its time budget. |
 | `TEXTURE_PACK_PICKER_FAILED` | player | The folder picker for choosing a game's texture pack could not open, or returned a folder too deep to read. |
+| `TITLE_SETTINGS_FULL` | player | A game's play setting was not saved: the list of per-game settings is full, even after the settings of discs no longer in the library were dropped. Nothing was changed. |
 | `TITLE_TIME_BUDGET` | library | A library build ended at the title's time budget; `failed_stage` names the stage that was running. |
 | `TOOLS_IN_USE` | player | The build tools are in use and cannot be removed now. |
 | `TOOLS_REMOVE_FAILED` | player | The downloaded build tools could not be removed. |
@@ -486,11 +490,12 @@ Do not rename, remove or rewrite modules in the original image.
 | `UPDATE_CHECKSUM_WRONG_FILE` | player | The release's checksum file is for another file than this system's download. |
 | `UPDATE_DOWNLOAD_CANCELLED` | player | The update download was cancelled. |
 | `UPDATE_DOWNLOAD_REMOVED` | player | The checked download is no longer in its folder. |
-| `UPDATE_HASH_MISMATCH` | player | The download did not match the release's SHA-256. |
+| `UPDATE_HASH_MISMATCH` | player | The download did not match the release's SHA-256, when it arrived or when it was checked again at Install. Nakagawa deletes it; when it cannot, the message does not say so. Nothing is installed. |
 | `UPDATE_INCOMPLETE_DOWNLOAD` | player | The download is not the size the release lists. |
 | `UPDATE_INSTALLED_BY_SETUP` | player | This copy was installed with Setup, so it updates by running the new release's Setup. |
+| `UPDATE_INSTALL_ARCHIVE_UNVERIFIED` | player | The downloaded file could not be read again before unpacking, for example because another program was writing it, or on Linux no sealed copy of it could be made. Nothing is installed. Download the new version again. |
 | `UPDATE_INSTALL_EXISTS` | player | The new version is already unpacked. |
-| `UPDATE_INSTALL_INCOMPLETE` | player | Unpacking the new version did not finish. |
+| `UPDATE_INSTALL_INCOMPLETE` | player | What was unpacked is not a whole release, so Nakagawa removed it: a file the release's `SHA256SUMS.txt` lists, or the player itself, is missing, or there is no `SHA256SUMS.txt`. On Linux also a link, a special file or an entry outside the archive's one folder, or a player that is not marked as a program. The download was checked before, so on Windows a missing file means unpacking lost it, often to Windows Security. |
 | `UPDATE_INSTALL_LEFTOVER` | player | A folder Nakagawa did not make is where the new version unpacks. (Nakagawa's own unpack left by an interrupted install is removed on the next try.) |
 | `UPDATE_INSTALL_LEFTOVER_IN_USE` | player | An interrupted install's unpack folder could not be removed; something has it open. |
 | `UPDATE_INSTALL_MOVE_FAILED` | player | The new version could not be moved into place. |
@@ -500,7 +505,7 @@ Do not rename, remove or rewrite modules in the original image.
 | `UPDATE_NO_SIGNING_KEY` | player | This build does not carry both update signing keys, so it fetches no update. |
 | `UPDATE_NO_WINDOWS_ZIP` | player | The release has no download for this system (the Windows ZIP, or the Linux archive; the code keeps its first name). |
 | `UPDATE_OFFLINE` | player | GitHub could not be reached. |
-| `UPDATE_PLATFORM_UNSUPPORTED` | player | This step of updating is not built for this system: the check and the download work on Windows and Linux, Install on Windows only. |
+| `UPDATE_PLATFORM_UNSUPPORTED` | player | This step of updating is not built for this system: the check and the download work on Windows and Linux, Install on Windows and Linux x86-64. |
 | `UPDATE_REDIRECT_REJECTED` | player | GitHub redirected to a host the updater does not use. |
 | `UPDATE_SAVE_FAILED` | player | The download could not be saved. |
 | `UPDATE_SIGNATURE_INVALID` | player | The release's signature does not match its checksum file. |
@@ -509,8 +514,8 @@ Do not rename, remove or rewrite modules in the original image.
 | `UPDATE_SIGNATURE_UNREADABLE` | player | The release's signature file is not in the expected form. |
 | `UPDATE_START_FAILED` | player | An update step could not start. |
 | `UPDATE_TRANSPORT_MISSING` | player | The Linux player cannot use libcurl. The system library is missing or incomplete, or a libcurl file was found beside the executable. |
-| `UPDATE_UNPACK_FAILED` | player | Windows' archive tool did not start. |
-| `UPDATE_UNPACK_UNAVAILABLE` | player | Windows' archive tool was not found. |
+| `UPDATE_UNPACK_FAILED` | player | The archive tool (Windows' `tar.exe`, or on Linux the system's tar) did not start, or stopped with an error while unpacking. The message names its output file only when the player kept one. The download is left in place, and **Open folder** shows it, to unpack by hand. |
+| `UPDATE_UNPACK_UNAVAILABLE` | player | The archive tool was not found: Windows' `tar.exe`, or on Linux the system's tar in `/usr/bin` or `/bin`. |
 | `UPDATE_VERSION_UNKNOWN` | player | This build carries no version to compare. |
 | `ARCHIVE_INVALID` | player | A verified build-tool archive has a file entry with no readable payload. Keep the archive unchanged and report the tool name and reviewed error; retrying the same pinned archive may repeat the failure. |
 | `ARCHIVE_LINK_REJECTED` | player | A link in the tool archive is not safe to install. Leave the archive unchanged and report the reviewed error. |
@@ -552,6 +557,7 @@ name is written as `BOOT_EVENT phase=stop reason=semantic-boundary boundary=<nam
 | `target-not-executable` | 118 | The game jumped to an address outside executable code. |
 | `unsupported-import-<name>` | 308 | The game called the system function `<name>`, which Nakagawa does not provide. The runtime's stop line and boot event cite 1139 instead for a `sceNetAdhoc` function, and 4323 for another `sceNet`, `sceHttp` or `sceSsl` function. |
 | `unsupported-interpreter-form` | 118 | The interpreter met an instruction form it does not run. |
+| `window-unavailable` | 5083 | No presenter could open the game window: the Vulkan window did not start (no display, or no Vulkan driver or loader, for example) and no GDI window could take its place, or a frame copy could not be allocated. The player sets `SR_WINDOW_REQUIRED=1` for the games it starts, and `0` for a headless acceptance launch. A launch with `1` stops before the game starts, with status 2, and the runtime prints `WINDOW_UNAVAILABLE` after the line that says what failed. The launcher's card says the game window couldn't open, what to check and where the log is. A window launch without `SR_WINDOW_REQUIRED` keeps running with no window, as before. |
 
 ## Adding a code
 

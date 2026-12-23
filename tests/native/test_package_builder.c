@@ -29,6 +29,7 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <sys/file.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
@@ -1875,16 +1876,19 @@ static void test_pinned_prerequisite_manifest(void) {
     assert(package_builder_find_cli(".", cli_path, sizeof(cli_path)));
     assert(package_builder_load_prerequisites(cli_path, &list, error, sizeof(error)));
     assert(list.count == 35);
-    assert(list.total_bytes == UINT64_C(101892265));
+    uint64_t artifact_bytes = 0;
+    for (size_t i = 0; i < list.count; i++) {
+        artifact_bytes += list.items[i].size_bytes;
+    }
+    assert(list.total_bytes == artifact_bytes);
     assert(strcmp(list.items[0].id, "cpython-embed-amd64") == 0);
     assert(strcmp(list.items[0].host, "www.python.org") == 0);
-    assert(strcmp(list.items[0].version, "3.15.2") == 0);
+    assert(strcmp(list.items[0].version, "3.15.3") == 0);
     assert(strcmp(list.items[0].license, "PSF-2.0") == 0);
     assert(strcmp(list.items[0].sha256,
-                  "d012f3aa29cf07436dae8aea1fec0fd195c2612a0b059b1f915ae0afb9ad1f62") == 0);
+                  "7a81e95e5d28752c0a22b3eb6511738ce22749c78d58785bcd41678477b1be50") == 0);
 }
 
-#if defined(_WIN32) || defined(_WIN64)
 typedef struct {
     const unsigned char *body;
     size_t body_size;
@@ -1935,6 +1939,286 @@ static bool fake_download_transport(void *context, const char *url,
     return ok;
 }
 
+#if defined(__linux__) && defined(__GLIBC__)
+/* This program's own mkdir, in place of the C library's: a test can have a folder (every
+   folder when s_mkdir_refused is NULL) fail the way a full disk does. */
+static int s_mkdir_errno = 0;
+static const char *s_mkdir_refused = NULL;
+int mkdir(const char *path, mode_t mode) {
+    if (s_mkdir_errno != 0 && (!s_mkdir_refused || strcmp(path, s_mkdir_refused) == 0)) {
+        errno = s_mkdir_errno;
+        return -1;
+    }
+    return mkdirat(AT_FDCWD, path, mode);
+}
+#define NK_TB_HAS_MKDIR_FAULT 1
+#endif
+
+/* The three things a build tools card may say about storage (#5411), each only when the system
+   reported it. */
+#if defined(__linux__)
+static void assert_says_disk_full(const char *code, const char *message, const char *action) {
+    char expected[512];
+    snprintf(expected, sizeof(expected),
+             "The disk is full, so Nakagawa couldn't %s. Free some disk space, then try again.",
+             action);
+    assert(strcmp(code, "DISK_FULL") == 0);
+    assert(strcmp(message, expected) == 0);
+}
+#endif
+
+static void assert_says_path_too_long(const char *code, const char *message) {
+    assert(strcmp(code, "PATH_TOO_LONG") == 0);
+    assert(strcmp(message, "The path to Nakagawa's data folder is too long for the build tools. "
+                           "Use a shorter data folder location, then try again.") == 0);
+}
+
+/* `reason` is the system's own text, or NULL where it differs between systems. */
+static void assert_says_not_written(const char *code, const char *expected_code,
+                                    const char *message, const char *action,
+                                    const char *reason) {
+    char prefix[256];
+    static const char advice[] =
+        ". Check that Nakagawa can write to its data folder, then try again.";
+    snprintf(prefix, sizeof(prefix), "Nakagawa couldn't %s: %s", action, reason ? reason : "");
+    assert(strcmp(code, expected_code) == 0);
+    assert(strncmp(message, prefix, strlen(prefix)) == 0);
+    assert(strlen(message) > strlen(prefix) + (reason ? 0u : sizeof(advice)));
+    assert(strcmp(message + strlen(message) - (sizeof(advice) - 1u), advice) == 0);
+    assert(!strstr(message, "..") && !strstr(message, "disk space") && !strstr(message, "full"));
+}
+
+static void storage_download(const PackagePrerequisite *item, const unsigned char *body,
+                             const char *destination, char *code, size_t code_size,
+                             char *message, size_t message_size) {
+    FakeDownload fake = { body, (size_t)item->size_bytes, (size_t)item->size_bytes, 0, item->url,
+                          item->size_bytes, 0 };
+    code[0] = '\0';
+    message[0] = '\0';
+    assert(!package_builder_download_verified(item, destination, fake_download_transport, &fake,
+                                              NULL, NULL, code, code_size, message,
+                                              message_size));
+}
+
+/* #5411: a download that could not be saved says the disk is full, or the path too long, only
+ * when the system reported that. Failing before: a .part file that could not be opened, written
+ * or flushed was DISK_FULL whatever the cause, a move into place that failed asked for free
+ * disk space, and a path too long for its buffer had no sentence. */
+static void test_download_storage_failure_names_its_cause(void) {
+    printf("[PACKAGE_BUILDER_TEST] Subtest: a download that cannot be saved names its cause\n");
+    static const char action[] = "save the downloaded tools";
+    static const unsigned char hello[] = "hello";
+    char sep = nk_platform_path_separator();
+    char root[NK_MAX_PATH], dest[NK_MAX_PATH], partial[NK_MAX_PATH + 8], inside[NK_MAX_PATH + 32];
+    char code[64], message[512];
+    int n = snprintf(root, sizeof(root), "%s%cstorage-cause-5411", native_test_get_root(), sep);
+    assert(n > 0 && (size_t)n < sizeof(root));
+    assert(nk_platform_mkdir_p(root));
+    n = snprintf(dest, sizeof(dest), "%s%ctool.zip", root, sep);
+    assert(n > 0 && (size_t)n < sizeof(dest));
+    snprintf(partial, sizeof(partial), "%s.part", dest);
+
+    PackagePrerequisite item;
+    memset(&item, 0, sizeof(item));
+    snprintf(item.id, sizeof(item.id), "synthetic-test");
+    snprintf(item.name, sizeof(item.name), "Synthetic test payload");
+    snprintf(item.url, sizeof(item.url), "https://www.python.org/test.zip");
+    snprintf(item.host, sizeof(item.host), "www.python.org");
+    snprintf(item.allowed_hosts, sizeof(item.allowed_hosts), "www.python.org");
+    snprintf(item.sha256, sizeof(item.sha256),
+             "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824");
+    item.size_bytes = sizeof(hello) - 1;
+
+    /* A folder stands where the .part file belongs: it cannot be opened. */
+    assert(nk_platform_mkdir_p(partial));
+    storage_download(&item, hello, dest, code, sizeof(code), message, sizeof(message));
+#if defined(_WIN32) || defined(_WIN64)
+    assert_says_not_written(code, "DISK_WRITE_FAILED", message, action, NULL);
+#else
+    assert_says_not_written(code, "DISK_WRITE_FAILED", message, action, strerror(EISDIR));
+#endif
+    assert(nk_platform_remove_empty_dir(partial));
+
+    /* A folder that holds a file stands where the finished download belongs: the move fails. */
+    assert(nk_platform_mkdir_p(dest));
+    snprintf(inside, sizeof(inside), "%s%ckeep.txt", dest, sep);
+    FILE *file = nk_fopen_utf8(inside, "wb");
+    assert(file != NULL);
+    assert(fclose(file) == 0);
+    storage_download(&item, hello, dest, code, sizeof(code), message, sizeof(message));
+    assert_says_not_written(code, "DESTINATION_WRITE_FAILED", message, action, NULL);
+    assert(nk_platform_file_exists(inside));
+    assert(nk_remove_utf8(inside) == 0);
+    assert(nk_platform_remove_empty_dir(dest));
+
+    /* No room for ".part" in the path's buffer. */
+    {
+        char long_dest[NK_MAX_PATH];
+        memset(long_dest, 'x', sizeof(long_dest) - 1u);
+        long_dest[sizeof(long_dest) - 1u] = '\0';
+        storage_download(&item, hello, long_dest, code, sizeof(code), message, sizeof(message));
+        assert_says_path_too_long(code, message);
+    }
+
+#if !defined(_WIN32) && !defined(_WIN64)
+    {
+        /* The path fits, but the system refuses a name this long. */
+        char long_name[NK_MAX_PATH];
+        char name[300];
+        memset(name, 'x', sizeof(name) - 1u);
+        name[sizeof(name) - 1u] = '\0';
+        n = snprintf(long_name, sizeof(long_name), "/tmp/%s", name);
+        assert(n > 0 && (size_t)n < sizeof(long_name));
+        storage_download(&item, hello, long_name, code, sizeof(code), message, sizeof(message));
+        assert_says_path_too_long(code, message);
+    }
+    {
+        /* A file size limit stops the write part way: not a full disk. Five bytes wait in the
+           stream until the flush; the large body is refused by the write itself. */
+        static unsigned char large[256u * 1024u];
+        PackagePrerequisite big = item;
+        struct rlimit saved, small;
+        void (*saved_handler)(int) = signal(SIGXFSZ, SIG_IGN);
+        big.size_bytes = sizeof(large);
+        assert(getrlimit(RLIMIT_FSIZE, &saved) == 0);
+        small = saved;
+        small.rlim_cur = 1;
+        assert(fflush(NULL) == 0);
+        assert(setrlimit(RLIMIT_FSIZE, &small) == 0);
+        char big_code[64], big_message[512];
+        storage_download(&item, hello, dest, code, sizeof(code), message, sizeof(message));
+        storage_download(&big, large, dest, big_code, sizeof(big_code), big_message,
+                         sizeof(big_message));
+        assert(setrlimit(RLIMIT_FSIZE, &saved) == 0);
+        (void)signal(SIGXFSZ, saved_handler);
+        assert_says_not_written(code, "DISK_WRITE_FAILED", message, action, strerror(EFBIG));
+        assert_says_not_written(big_code, "DISK_WRITE_FAILED", big_message, action,
+                                strerror(EFBIG));
+#if defined(__linux__)
+        /* /dev/full answers every write as a full disk does. */
+        if (access("/dev/full", W_OK) == 0) {
+            assert(symlink("/dev/full", partial) == 0);
+            storage_download(&item, hello, dest, code, sizeof(code), message, sizeof(message));
+            assert_says_disk_full(code, message, action);
+            assert(symlink("/dev/full", partial) == 0);
+            storage_download(&big, large, dest, code, sizeof(code), message, sizeof(message));
+            assert_says_disk_full(code, message, action);
+        } else {
+            printf("[PACKAGE_BUILDER_TEST] SKIP: no /dev/full for the full-disk writes\n");
+        }
+#endif
+    }
+#endif
+    assert(!nk_platform_file_exists(partial));
+    assert(!nk_platform_file_exists(dest));
+    assert(native_test_remove_tree(root));
+}
+
+/* #5411: the same for the folder the build tools go in. Failing before: every one of these was
+ * DISK_FULL with "Free some disk space". */
+static void test_build_tools_folder_failure_names_its_cause(void) {
+    printf("[PACKAGE_BUILDER_TEST] Subtest: a build tools folder that cannot be made names its cause\n");
+    static const char action[] = "make a folder for the build tools";
+    char sep = nk_platform_path_separator();
+    char cli[NK_MAX_PATH], root[NK_MAX_PATH], blocker[NK_MAX_PATH + 16];
+    PackageBuildSession session;
+    assert(package_builder_find_cli(".", cli, sizeof(cli)));
+    int n = snprintf(root, sizeof(root), "%s%cfolder-cause-5411", native_test_get_root(), sep);
+    assert(n > 0 && (size_t)n < sizeof(root));
+    assert(nk_platform_mkdir_p(root));
+    snprintf(blocker, sizeof(blocker), "%s%cprerequisites", root, sep);
+    FILE *file = nk_fopen_utf8(blocker, "wb");
+    assert(file != NULL);
+    assert(fclose(file) == 0);
+    package_builder_init_session(&session, "TEST80012", "Folder Cause Fixture");
+
+    /* A file stands where the folder belongs. */
+    assert(package_builder_start_prerequisite_fetch(&session, "missing-python", cli, root, "",
+                                                    false) == NK_ERROR_IO);
+#if defined(_WIN32) || defined(_WIN64)
+    assert_says_not_written(session.failure_code, "DISK_WRITE_FAILED", session.failure_boundary,
+                            action, NULL);
+#else
+    assert_says_not_written(session.failure_code, "DISK_WRITE_FAILED", session.failure_boundary,
+                            action, strerror(EEXIST));
+#endif
+    /* A file stands where one of its parents belongs: the reason is that parent's. */
+    assert(package_builder_start_prerequisite_fetch(&session, "missing-python", cli, blocker, "",
+                                                    false) == NK_ERROR_IO);
+#if defined(_WIN32) || defined(_WIN64)
+    assert_says_not_written(session.failure_code, "DISK_WRITE_FAILED", session.failure_boundary,
+                            action, NULL);
+#else
+    assert_says_not_written(session.failure_code, "DISK_WRITE_FAILED", session.failure_boundary,
+                            action, strerror(ENOTDIR));
+#endif
+#if defined(_WIN32) || defined(_WIN64)
+    {
+        /* The extended form of the same path starts with a prefix that is no folder, as a
+           network path does. The reason is still the file in the way. */
+        char absolute[NK_MAX_PATH], below[NK_MAX_PATH + 32], extended[NK_MAX_PATH + 40];
+        assert(nk_platform_absolute_path(blocker, absolute, sizeof(absolute)));
+        snprintf(below, sizeof(below), "%s\\below", absolute);
+        snprintf(extended, sizeof(extended), "\\\\?\\%s", below);
+        assert(!nk_platform_mkdir_p(below));
+        int plain_error = nk_platform_last_os_error();
+        assert(!nk_platform_mkdir_p(extended));
+        assert(plain_error != 0 && nk_platform_last_os_error() == plain_error);
+    }
+#endif
+    assert(nk_remove_utf8(blocker) == 0);
+
+    /* The folder's path does not fit its buffer. */
+    {
+        char long_root[NK_MAX_PATH];
+        memset(long_root, 'x', sizeof(long_root) - 1u);
+        long_root[sizeof(long_root) - 1u] = '\0';
+        assert(package_builder_start_prerequisite_fetch(&session, "missing-python", cli,
+                                                        long_root, "", false) == NK_ERROR_IO);
+        assert_says_path_too_long(session.failure_code, session.failure_boundary);
+    }
+#if !defined(_WIN32) && !defined(_WIN64)
+    {
+        /* The path fits, but the system refuses a name this long. */
+        char long_root[NK_MAX_PATH];
+        memset(long_root, 'x', sizeof(long_root));
+        memcpy(long_root, "/tmp/", 5u);
+        long_root[305] = '\0';
+        assert(package_builder_start_prerequisite_fetch(&session, "missing-python", cli,
+                                                        long_root, "", false) == NK_ERROR_IO);
+        assert_says_path_too_long(session.failure_code, session.failure_boundary);
+    }
+#endif
+#if defined(NK_TB_HAS_MKDIR_FAULT)
+    s_mkdir_errno = ENOSPC;
+    NkResult full = package_builder_start_prerequisite_fetch(&session, "missing-python", cli,
+                                                             root, "", false);
+    s_mkdir_errno = EACCES;
+    PackageBuildSession refused = session;
+    NkResult denied = package_builder_start_prerequisite_fetch(&refused, "missing-python", cli,
+                                                               root, "", false);
+    /* Only the highest of three missing folders is refused; the two below it then fail because
+       it is missing. The card gives the refusal, not that. */
+    char refused_parent[NK_MAX_PATH + 16], deep_root[NK_MAX_PATH + 32];
+    snprintf(refused_parent, sizeof(refused_parent), "%s%crefused", root, sep);
+    snprintf(deep_root, sizeof(deep_root), "%s%cbelow", refused_parent, sep);
+    s_mkdir_refused = refused_parent;
+    PackageBuildSession deep = session;
+    NkResult deep_denied = package_builder_start_prerequisite_fetch(&deep, "missing-python", cli,
+                                                                    deep_root, "", false);
+    s_mkdir_refused = NULL;
+    s_mkdir_errno = 0;
+    assert(full == NK_ERROR_IO && denied == NK_ERROR_IO && deep_denied == NK_ERROR_IO);
+    assert_says_not_written(deep.failure_code, "DISK_WRITE_FAILED", deep.failure_boundary,
+                            action, strerror(EACCES));
+    assert_says_disk_full(session.failure_code, session.failure_boundary, action);
+    assert_says_not_written(refused.failure_code, "DISK_WRITE_FAILED", refused.failure_boundary,
+                            action, strerror(EACCES));
+#endif
+    assert(native_test_remove_tree(root));
+}
+
+#if defined(_WIN32) || defined(_WIN64)
 static void assert_download_failure(PackagePrerequisite *item,
                                    FakeDownload *fake, const char *destination,
                                    const char *expected_code) {
@@ -2061,6 +2345,14 @@ static void test_remove_downloaded_tools_preserves_other_app_data(void) {
     assert(error_code[0] == '\0');
     assert(error_message[0] == '\0');
     assert(!nk_platform_dir_exists(prerequisites_root));
+    assert(nk_platform_file_exists(retained_file));
+    /* #4798: removing again finds no download folder. That is no failure, and the code says
+       nothing was there to remove, so the player does not report tools removed. */
+    assert(package_builder_remove_downloaded_tools(
+        data_root, error_code, sizeof(error_code),
+        error_message, sizeof(error_message)));
+    assert(strcmp(error_code, "TOOLS_NOT_DOWNLOADED") == 0);
+    assert(error_message[0] == '\0');
     assert(nk_platform_file_exists(retained_file));
     assert(nk_remove_utf8(retained_file) == 0);
     assert(native_test_remove_tree(data_root));
@@ -2600,12 +2892,13 @@ static void test_release_install_runs_only_its_own_python(void) {
 }
 #endif
 
-/* The last check's problem line (package_builder_per_user_tools_status). */
+/* The last check's problem line and its likely cause (package_builder_per_user_tools_status). */
 static char g_tools_problem[PACKAGE_TOOLS_PROBLEM_MAX];
+static PackageToolsCause g_tools_cause;
 
 static PackageToolsStatus tools_status(const char *cli_path, const char *data_root) {
     return package_builder_per_user_tools_status(cli_path, data_root, g_tools_problem,
-                                                 sizeof(g_tools_problem));
+                                                 sizeof(g_tools_problem), &g_tools_cause);
 }
 
 static bool tools_problem_says(const char *text) {
@@ -2785,9 +3078,12 @@ static void test_prereq_package_record_required(void) {
     tools_test_link(prereqs_root, gone);
     assert(tools_status(fx.cli_path, data_root) == PACKAGE_TOOLS_BLOCKED);
     assert(tools_problem_says("cannot be found"));
+    /* #4562: its likely cause is a drive that is not connected, and the card leads with it. */
+    assert(g_tools_cause == PACKAGE_TOOLS_CAUSE_LINK_TARGET_MISSING);
     assert(nk_platform_remove_tree(prereqs_root, NULL));
     assert(rename(moved, prereqs_root) == 0);
     assert(tools_status(fx.cli_path, data_root) == PACKAGE_TOOLS_OK);
+    assert(g_tools_cause == PACKAGE_TOOLS_CAUSE_NONE);
 
     /* The GCC folder is named for the version without an MSYS2 epoch or package release,
        and a version the player cannot read is no reason to download the same one again. */
@@ -2803,6 +3099,8 @@ static void test_prereq_package_record_required(void) {
         "\"package\":{\"dlls\":{}}}}}");
     assert(tools_status(fx.cli_path, data_root) == PACKAGE_TOOLS_UNCHECKED);
     assert(tools_problem_says("GCC version 16.2.0rc1-6"));
+    /* #4562: checking again finds the same record, so only removing the tools helps. */
+    assert(g_tools_cause == PACKAGE_TOOLS_CAUSE_RECORD_UNCHECKABLE);
 
     /* #5224: a record with sizes finds a file cut short, which the presence check passes,
        and offers the download; the size of a program a build runs can come from another
@@ -2885,6 +3183,7 @@ static void test_prereq_package_record_required(void) {
        writes the same record again, so it is not offered. */
     assert(tools_status(fx.cli_path, data_root) == PACKAGE_TOOLS_UNCHECKED);
     assert(tools_problem_says("more files than the player checks"));
+    assert(g_tools_cause == PACKAGE_TOOLS_CAUSE_RECORD_UNCHECKABLE);
 
     char target[NATIVE_TEST_PATH_MAX];
     bundle_test_path(target, sizeof(target), prereqs_root, "notices/other");
@@ -4089,13 +4388,11 @@ static void test_remove_tools_refuses_a_build_lock_held_elsewhere(void) {
        is shortened. Failing before: the path came mid-sentence, so a long one cut off the
        instruction, and a folder could be shown as "that file". */
     static const char file_text[] =
-        "Nakagawa could not test a build lock, so it cannot tell whether a package build is "
-        "running. No files were removed. If no build is running, delete this lock file, then "
-        "try again: ";
+        "Nakagawa couldn't check a build lock, so no files were removed. If no build is "
+        "running, delete this lock file, then try again: ";
     static const char folder_text[] =
-        "Nakagawa could not test a lock file in this folder, so it cannot tell whether a "
-        "package build is running. No files were removed. If no build is running, delete the "
-        "build-package lock files in it, then try again: ";
+        "Nakagawa couldn't check a build lock in this folder, so no files were removed. If no "
+        "build is running, delete the build-package lock files in it, then try again: ";
     char expected[sizeof(message)];
     char fitting[sizeof(message)];
     char short_by_one[sizeof(message)];
@@ -4267,8 +4564,13 @@ static void test_remove_tools_lock_scan_sees_every_entry(void) {
         assert(unlinked && !removed && marker_kept);
         assert(strcmp(code, "TOOLS_REMOVE_FAILED") == 0);
         assert(strstr(message, entry) != NULL);
-        assert(strstr(message, "It may be a link, which Nakagawa does not follow") != NULL);
-        assert(strstr(message, "No files were removed.") != NULL);
+        assert(strstr(message, "no files were removed") != NULL);
+        /* One step (#5056) that works for a link and for a folder that can't be searched
+           alike, since the scan can't tell them apart: check the folder, then delete the
+           lock. The card does not ask the player to work out which it was. */
+        assert(strstr(message, "Check that you can open its folder.") != NULL);
+        assert(strstr(message, "delete this lock file and try again") != NULL);
+        assert(strstr(message, "link") == NULL && strstr(message, "permission") == NULL);
     } else {
         printf("[PACKAGE_BUILDER_TEST] a build lock that is a link refuses the removal SKIP "
                "(this host made no junction)\n");
@@ -4294,7 +4596,7 @@ static void test_remove_tools_lock_scan_sees_every_entry(void) {
     assert(DeleteFileW(wide_entry));
     assert(!removed && marker_kept);
     assert(strcmp(code, "TOOLS_REMOVE_FAILED") == 0);
-    assert(strstr(message, "could not read the list of build locks") != NULL);
+    assert(strstr(message, "couldn't read the list of build locks") != NULL);
     assert(strstr(message, locks_dir) != NULL);
 #else
     n = snprintf(entry, sizeof(entry), "%s%cbuild-package-TEST80016.lock", locks_dir, sep);
@@ -4313,7 +4615,13 @@ static void test_remove_tools_lock_scan_sees_every_entry(void) {
     if (searchable_only_by_root) {
         assert(!removed && marker_kept);
         assert(strcmp(code, "TOOLS_REMOVE_FAILED") == 0);
-        assert(strstr(message, "could not look at a build lock") != NULL);
+        assert(strstr(message, "couldn't check a build lock") != NULL);
+        /* No file can be deleted from a folder the account can't search, so the step that
+           works, opening the folder, comes before the delete. Failing before (#5258 review):
+           the card's only step was to delete a lock file the player could not reach. */
+        const char *folder_step = strstr(message, "Check that you can open its folder.");
+        const char *delete_step = strstr(message, "delete this lock file");
+        assert(folder_step != NULL && delete_step != NULL && folder_step < delete_step);
         assert(strstr(message, entry) != NULL);
     } else {
         printf("[PACKAGE_BUILDER_TEST] an unsearchable locks folder refuses the removal SKIP "
@@ -4347,8 +4655,11 @@ static void test_remove_tools_lock_scan_sees_every_entry(void) {
     assert(vanish.removed && !removed && marker_kept);
     assert(not_made_again && !probe_free && probe_failure == NK_FILE_LOCK_IO && still_missing);
     assert(strcmp(code, "TOOLS_REMOVE_FAILED") == 0);
-    assert(strstr(message, "Nakagawa could not test a build lock") == message);
+    assert(strstr(message, "Nakagawa couldn't check a build lock") == message);
     assert(strstr(message, entry) != NULL);
+    /* The scan reached this lock's folder, so the step is the delete alone. */
+    assert(strstr(message, "delete this lock file, then try again") != NULL);
+    assert(strstr(message, "open its folder") == NULL);
 
     /* 5. A listed lock that is a link when probed (#4493): the probe tests the entry itself, not
           the free file the link leads to. Failing before on Windows: the probe followed the
@@ -4372,7 +4683,7 @@ static void test_remove_tools_lock_scan_sees_every_entry(void) {
         assert(remove(entry) == 0);
         assert(!removed && marker_kept);
         assert(strcmp(code, "TOOLS_REMOVE_FAILED") == 0);
-        assert(strstr(message, "Nakagawa could not test a build lock") == message);
+        assert(strstr(message, "Nakagawa couldn't check a build lock") == message);
         assert(strstr(message, entry) != NULL);
     } else {
         printf("[PACKAGE_BUILDER_TEST] a build lock swapped for a link refuses the removal SKIP "
@@ -5068,6 +5379,8 @@ int main(int argc, char *argv[]) {
     test_late_pass_keeps_the_failure_message();
     test_allowed_hosts_overflow_is_named();
     test_prerequisite_fetch_refuses_a_running_session();
+    test_download_storage_failure_names_its_cause();
+    test_build_tools_folder_failure_names_its_cause();
 #if defined(_WIN32) || defined(_WIN64)
     test_bootstrap_start_refuses_a_running_worker();
 #endif
