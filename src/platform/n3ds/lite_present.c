@@ -140,6 +140,12 @@ int nk_lite_gfx_active(void) { return s_gfx; }
 /* Lite has no presenter for host utility dialogs. */
 int gui_dialog_host(void) { return 0; }
 
+/* Nor for the runtime's own in-game messages (recomp.h): each is said on stderr instead. */
+void gui_toast(const char *head, const char *text) {
+    fprintf(stderr, "TOAST: not shown (this window draws no in-game message): %s: %s\n",
+            head ? head : "", text ? text : "");
+}
+
 void nk_lite_poll_pad(void) {
     if (!s_ready || s_quit) return;
     hidScanInput();
@@ -185,6 +191,8 @@ void gui_pump(void) {
 int gui_on(void) { return s_ready; }
 /* The 3DS screen is always one the presenter draws into: no display is refused (#4545). */
 int gui_display_refused(void) { return 0; }
+/* The 3DS screen is always there to draw into: no window is refused (#5083). */
+int gui_window_refused(void) { return 0; }
 int gui_interactive(void) { return s_ready; }
 int gui_quit_requested(void) { return s_quit; }
 int gui_stop_requested(void) { return s_quit && (s_immediate || sr_exit_request_stop_due()); }

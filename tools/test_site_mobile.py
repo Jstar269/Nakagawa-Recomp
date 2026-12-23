@@ -8,7 +8,8 @@ itself, such as the share-card image), check that the canonical, ``og:url`` and 
 site's case-sensitive address as Pages serves it, that in-page anchors resolve, that the served HTML loads nothing from
 another host on load (the showcase video's YouTube player ``VIDEO_EMBED`` appears only in the inline click handler,
 behind a local poster image with alt text and a plain link to ``VIDEO_LINK``), that the
-two copies of the dark colour tokens agree, and that the page keeps the owner's content decisions (``FORBIDDEN``).
+two copies of the dark colour tokens agree, that the video poster's play triangle keeps 3:1 against its button on
+hover and keyboard focus in both themes, and that the page keeps the owner's content decisions (``FORBIDDEN``).
 
 The browser checks render the page in headless Chromium through Playwright, at three phone sizes and one desktop
 size, in four theme states: Auto with a light system, Auto with a dark system, Light picked on a dark system and
@@ -180,6 +181,27 @@ def _declarations(block: str) -> dict[str, str]:
     }
 
 
+def _css_value(css: str, selector: str, prop: str) -> str | None:
+    """The value the last rule naming ``selector`` (whitespace-normalised) gives ``prop``, or None."""
+    wanted = " ".join(selector.split())
+    found = None
+    for selectors, body in re.findall(r"([^{}]+)\{([^{}]*)\}", re.sub(r"/\*.*?\*/", "", css, flags=re.S)):
+        if wanted in (" ".join(part.split()) for part in selectors.split(",")):
+            match = re.search(rf"(?:^|;)\s*{re.escape(prop)}\s*:\s*([^;]+)", body)
+            if match:
+                found = " ".join(match.group(1).split())
+    return found
+
+
+def _wcag_luminance(hex_colour: str) -> float:
+    def channel(value: int) -> float:
+        c = value / 255
+        return c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
+
+    r, g, b = (int(hex_colour[i : i + 2], 16) for i in (1, 3, 5))
+    return 0.2126 * channel(r) + 0.7152 * channel(g) + 0.0722 * channel(b)
+
+
 class SiteStaticTests(unittest.TestCase):
     """Checks that need no browser."""
 
@@ -301,6 +323,39 @@ class SiteStaticTests(unittest.TestCase):
         self.assertEqual(auto_tokens.get("color-scheme"), "dark")
         missing = sorted(set(auto_tokens) - set(_declarations(light.group(1))))
         self.assertEqual(missing, [], "dark tokens with no light value")
+
+    def test_play_triangle_reads_on_its_button_on_hover_and_focus(self) -> None:
+        # #5033: hovering or focusing the video poster fills the play button with the accent; the triangle on it is a
+        # graphic a visitor needs, so it keeps WCAG's 3:1 for non-text contrast in both themes.
+        css = "\n".join(_parsed().styles)
+        light = re.search(r":root\s*\{(.*?)\}", css, re.S)
+        dark = re.search(r":root\[data-theme=\"dark\"\]\s*\{(.*?)\}", css, re.S)
+        assert light and dark, "no light or dark token block"
+        themes = {"light": _declarations(light.group(1))}
+        themes["dark"] = {**themes["light"], **_declarations(dark.group(1))}
+
+        def resolve(value: str, tokens: dict[str, str]) -> str:
+            match = re.fullmatch(r"var\((--[\w-]+)\)", value)
+            colour = tokens.get(match.group(1), "") if match else value
+            self.assertRegex(colour, r"^#[0-9a-fA-F]{6}$", f"{value} is not an opaque #rrggbb colour")
+            return colour
+
+        short = []
+        for state in ("hover", "focus-visible"):
+            button = _css_value(css, f".video:{state} .play rect", "fill")
+            self.assertIsNotNone(button, f"no fill for the play button on {state}")
+            assert button
+            triangle = _css_value(css, f".video:{state} .play polygon", "fill") or _css_value(
+                css, ".video .play polygon", "fill"
+            )
+            self.assertIsNotNone(triangle, "no fill for the play triangle")
+            assert triangle
+            for theme, tokens in themes.items():
+                a, b = (_wcag_luminance(resolve(v, tokens)) for v in (triangle, button))
+                got = (max(a, b) + 0.05) / (min(a, b) + 0.05)
+                if got < 3:
+                    short.append(f"{state}, {theme}: {triangle} on {button} is {got:.2f}:1")
+        self.assertEqual(short, [], "the play triangle needs 3:1 against its button")
 
     def test_download_rows_give_their_date_and_size_once_per_layout(self) -> None:
         # A phone shows a row's date and size in the version cell's meta line instead of their own columns, so
@@ -861,11 +916,15 @@ class SiteBrowserTests(unittest.TestCase):
                 poster = page.locator("a.video")
                 self.assertEqual(poster.count(), 1)
                 self.assertEqual(poster.get_attribute("href"), VIDEO_LINK)
-                if trigger == "click":
-                    poster.click()
-                else:
-                    poster.focus()
-                    page.keyboard.press("Space")
+                # The player's request can arrive after the click returns on a loaded runner: wait
+                # for it before the request list is read (#5034).
+                with page.expect_request(lambda request: request.url == VIDEO_EMBED_AUTOPLAY) as player:
+                    if trigger == "click":
+                        poster.click()
+                    else:
+                        poster.focus()
+                        page.keyboard.press("Space")
+                self.assertEqual(player.value.url, VIDEO_EMBED_AUTOPLAY)
                 frame = page.locator("iframe.video")
                 self.assertEqual(frame.count(), 1)
                 self.assertEqual(page.locator("a.video").count(), 0)

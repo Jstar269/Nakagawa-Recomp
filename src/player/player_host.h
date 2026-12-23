@@ -55,9 +55,10 @@ PlayerSaveSelection player_host_save_folder(uint64_t request, PlayerSaveOperatio
                                              char *path, size_t capacity);
 
 /* Ask the host's file manager to show the folder at path. False when it could
- * not be asked; SDL_GetError() then says why, when it knows. Windows hands the
- * folder to its shell, which reports its own failures; elsewhere SDL opens a
- * file:// URL (xdg-open on Linux). */
+ * not be asked; SDL_GetError() then says why, when it knows. Windows hands an
+ * existing folder to its shell, which reports its own failures, and refuses a
+ * missing one or a file the same way; under SR_WINDOW_HIDDEN it only prints the
+ * folder. Elsewhere SDL opens a file:// URL (xdg-open on Linux). */
 bool player_host_open_folder(const char *path);
 
 /* Whether this run was asked to put nothing on the desktop: SR_WINDOW_HIDDEN set, non-empty
@@ -105,6 +106,23 @@ bool player_host_import_content_uri(const char *uri, const char *dest_dir, bool 
                                     char *out_path, size_t out_path_size, char out_sha256[65],
                                     char *out_name, size_t out_name_size,
                                     char *error, size_t error_size);
+
+/* A package build started, moved or ended (#5103; package_builder_host_state says what each
+ * value is). Android keeps the build going in a foreground service, with a partial wake lock,
+ * while the screen is off or another app is in front, and shows the title and percent in its
+ * notification; the first start asks for notifications, and a refusal leaves the build running
+ * without one. Called only when something changed. Other hosts do nothing. */
+void player_host_build_state(bool running, const char *title, int percent, int process_id);
+
+/* Local play was turned on (#5103): ask the host for what Local play's sockets need. Android 17
+ * and later, for an app that targets it, block TCP and UDP to the home network unless the user
+ * allows Nearby devices (ACCESS_LOCAL_NETWORK); the app asks, with one sentence why, and Local
+ * play stays on either way. Other hosts, and Android before 17, need nothing. */
+void player_host_ask_local_network(void);
+
+/* Whether Local play's sockets may reach the home network. False only on Android 17 and later
+ * while ACCESS_LOCAL_NETWORK is refused. */
+bool player_host_local_network_allowed(void);
 
 #ifdef __cplusplus
 }

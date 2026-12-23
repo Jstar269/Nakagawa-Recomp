@@ -1523,9 +1523,24 @@ class LinuxInstallTests(unittest.TestCase):
         self.assertEqual(desktop_exec_words(section["Exec"]), [str(player)])
         self.assertEqual(desktop_string(section["TryExec"]), str(player))
         self.assertEqual(desktop_string(section["Path"]), str(dest / "bin"))
-        # The layers, spelled out for one backslash: the quoting doubles it, the string rule doubles each.
-        self.assertIn('back\\\\\\\\slash and \\\\"quote\\\\" \\\\$HOME \\\\`tick\\\\`', section["Exec"])
-        self.assertIn("back\\\\slash and \"quote\" $HOME `tick`", section["TryExec"])
+        # The entry writes each value through the two escaping layers below, whatever the host's
+        # path separator: Exec is the string rule over the quoted command line, TryExec the
+        # string rule alone.
+        self.assertEqual(section["Exec"], stage_install._entry_string(stage_install._exec_quote(str(player))))
+        self.assertEqual(section["TryExec"], stage_install._entry_string(str(player)))
+        # The layers, spelled out for one backslash, on a literal path every interpreter keeps
+        # as written (#5348): on Windows the path above holds a separator where the backslash
+        # was, and MSYS2's Python writes that separator as "/". The quoting doubles the
+        # backslash, the string rule doubles each.
+        literal = '/opt/back\\slash and "quote" $HOME `tick`/bin/nakagawa_player'
+        self.assertEqual(stage_install._entry_string(stage_install._exec_quote(literal)),
+                         '"/opt/back\\\\\\\\slash and \\\\"quote\\\\" \\\\$HOME \\\\`tick\\\\`'
+                         '/bin/nakagawa_player"')
+        self.assertEqual(stage_install._entry_string(literal),
+                         "/opt/back\\\\slash and \"quote\" $HOME `tick`/bin/nakagawa_player")
+        self.assertEqual(desktop_exec_words(stage_install._entry_string(stage_install._exec_quote(literal))),
+                         [literal])
+        self.assertEqual(desktop_string(stage_install._entry_string(literal)), literal)
 
     def test_arguments_follow_the_player_and_spaces_at_the_ends_survive(self):
         dest = self.root / "install "
@@ -2963,7 +2978,7 @@ class ReleaseDocsTests(unittest.TestCase):
         self.source = self.layout / "source"
         docs = self.source / "docs"
         docs.mkdir(parents=True)
-        for name in ("PREVIEW_RELEASE", "SETUP", "SMOKE_TEST"):
+        for name in ("PREVIEW_RELEASE", "SETUP", "SMOKE_TEST", "FAILURE_CODES", "COMPATIBILITY"):
             (docs / f"{name}.md").write_text("[help](HELP.md)\n", encoding="utf-8")
         (docs / "HELP.md").write_text("# Help\n", encoding="utf-8")
         (self.layout / "README.md").write_text(
@@ -3004,6 +3019,22 @@ class ReleaseDocsTests(unittest.TestCase):
         self.assertIn("[![badge](https://example.org)](source/docs/HELP.md)", readme)
         self.assertIn('href="source/docs/HELP.md"', readme)
         self.assertEqual(self.notes.read_bytes(), original)
+
+    def test_every_page_the_players_text_names_is_in_the_package_docs(self):
+        # A card such as "docs/FAILURE_CODES.md, MIGRATION_PATH_TOO_LONG, has the steps" sends the
+        # player to the ZIP's own docs folder, so each page it names is there, not only in source/.
+        header = (TOOLS.parent / "src/ui/nk_ui_text.h").read_text(encoding="utf-8")
+        literals = [token[1:-1] for token in re.findall(r'"(?:[^"\\\n]|\\.)*"|//[^\n]*|/\*.*?\*/', header, re.S)
+                    if token.startswith('"')]
+        named = sorted({name for text in literals for name in re.findall(r"\bdocs/([A-Za-z0-9_]+\.md)\b", text)})
+        self.assertIn("FAILURE_CODES.md", named)
+        for name in named:
+            page = self.source / "docs" / name
+            if not page.exists():
+                page.write_text(f"# {name}\n", encoding="utf-8")
+        self.assertEqual(self.stage(), (0, ""))
+        missing = [name for name in named if not (self.layout / "docs" / name).is_file()]
+        self.assertEqual(missing, [], "the player's text names these pages, but the ZIP's docs folder lacks them")
 
     def test_no_fallback_to_another_versions_notes(self):
         code, error = self.stage("2.3.5")

@@ -988,6 +988,12 @@ have_image:;
         driver_run_teardown();
         return driver_run_end(2, "the display offers no picture mode the game window can use");
     }
+    /* No presenter could open the game window and the launch needs one (SR_WINDOW_REQUIRED,
+     * #5083): gui_init named the stop, so the run ends here too, before the game starts. */
+    if (gui_requested && gui_window_refused()) {
+        driver_run_teardown();
+        return driver_run_end(2, "no presenter could open the game window");
+    }
     /* An acceptance launch ends the scheduler once its requested frames were presented; a
      * quit or a finished GE capture ends it the same way, at a scheduler boundary. */
     if (use_sched) {
