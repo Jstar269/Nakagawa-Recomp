@@ -12289,6 +12289,37 @@ class NativePlayerUiTests(unittest.TestCase):
                          ("error", "REMOVE_PLAN_FAILED"), "the press opens a named error card")
         self.assertEqual(frames[-1]["games"], frames[0]["games"], "nothing is removed")
 
+    def test_remove_card_total_counts_an_imported_disc_copy(self) -> None:
+        """#5412: the Remove card of a game whose disc is an imported copy names the copy, and
+        its total is the copy's size, as nothing was built. Failing before: the launcher gave
+        the card no size for the copy, so the card named it and showed no total."""
+        with tempfile.TemporaryDirectory(prefix=".player-ui-test-", dir=ROOT) as tmp:
+            base = Path(tmp)
+            data = base / "Nakagawa" / "data"
+            copy = data / "imports" / "Import.iso"
+            write_large_library(base, data, 1, first_fields={"iso_path": str(copy)})
+            copy.parent.mkdir()
+            shutil.copyfile(base / "large-library" / "SCAL00000.iso", copy)
+            # The import's own record (stage_import_save_digest) makes the copy the player's.
+            content, info = copy.read_bytes(), copy.stat()
+            # Windows: the player reads the 32-bit volume serial, Python 3.12+ the 64-bit one.
+            volume = info.st_dev & 0xFFFFFFFF if os.name == "nt" else info.st_dev
+            (copy.parent / ".Import.iso.sha256").write_bytes(
+                f"NKIMPORT1 {len(content)} {volume} {info.st_ino} "
+                f"{hashlib.sha256(content).hexdigest()}\n{copy.name}\n".encode())
+            run = self.next_ui_run(
+                "library", (*self.OPEN_FIRST, "MOUSE_WHEEL=-8", "WAIT_MS=200", "WAIT_LAID_OUT=5000",
+                            f"MOUSE_ON={self.TITLE_REMOVE}", "MOUSE_DOWN", "MOUSE_UP",
+                            "WAIT_MS=200"),
+                wait_background=True,
+                env_extra={"LOCALAPPDATA": str(base), "XDG_DATA_HOME": str(base),
+                           "NK_UI_TEST_PAGE_TEXT": "1"})
+        cards = [line for line in str(run["stdout"]).splitlines()
+                 if line.startswith("[PLAYER_UI_TEST] page_text ")
+                 and "Imported disc copy to delete: Import.iso" in line]
+        self.assertTrue(cards, run["stdout"])
+        self.assertIn(f"FREES {len(content) / 1024:.1f} KB ", cards[-1])
+
     def test_removing_the_last_tile_focuses_the_add_card(self) -> None:
         """#1304: with no tile after the removed one, focus goes to the add card."""
         frames = self.remove_run(("WAIT_MS=300", self.SECOND_TILE, "MOUSE_DOWN", "MOUSE_UP",
