@@ -259,8 +259,8 @@ static void ge_timing_charge_run(void) {
  *     path does all of it.
  *   - Memory: every CPU access to VRAM waits for the thread first (ge_thread_gate), as do cache
  *     maintenance, a VBLANK's host work and a present. Main RAM has no such check: a guest that
- *     rewrites vertices, texels or list words of a list it has not synced with races the GE here
- *     as it does on a PSP. A list held at a SIGNAL for its handler has drawn only up to there
+ *     rewrites vertices, texels or list words of a list it has not synced with races the GE here,
+ *     as it presumably does on a PSP (inferred, UNMEASURED). A list held at a SIGNAL for its handler has drawn only up to there
  *     when such a wait ends.
  * What differs from the synchronous path is when a finish callback runs: after the call that
  * enqueued the list, not inside it. So only a paced run uses the thread; the turbo and
@@ -271,7 +271,7 @@ static struct {
     uint64_t order;        /* its enqueue, which outlives a reused slot */
     uint32_t gp;           /* $gp of the context that ran it: its callbacks get it, as inline */
     uint32_t import_nid;   /* the import that ran it, which a named stop names */
-    int interrupt;         /* its completion is being delivered as the GE interrupt */
+    int interrupt;         /* the scheduler is collecting: its callbacks are the GE interrupt's */
 } s_ge_async;
 
 /* How the thread is used: off, by a paced run, or by the selftest (see sr_hle_test_ge_thread). */
@@ -358,14 +358,16 @@ static void ge_async_collect(CpuState *s, int interrupt);
 
 /* Bring the table up to date: wait for the GE thread and collect, until nothing is in flight. A
  * stronger thread whose deadline comes meanwhile runs first, as it does during a list run here
- * (ge_list_run); it may collect the list itself, or start another. */
+ * (ge_list_run); it may collect the list itself, or start another. Inside a collection (the stall
+ * addresses it hands on, ge_async_collect) this one belongs to it: what the scheduler collects is
+ * the GE interrupt's to the last handler. */
 static void ge_async_settle(CpuState *s, GeThreadWait why) {
     while (s_ge_async.active) {
         if (!ge_thread_wait_step(why)) {
             if (atomic_load_explicit(&sr_preempt_due, memory_order_relaxed)) sched_preempt_point();
             continue;
         }
-        ge_async_collect(s, 0);
+        ge_async_collect(s, s_ge_async.interrupt);
     }
 }
 
@@ -461,14 +463,20 @@ static unsigned s_ge_late_stall_ignored;
 /* What another thread does while a list is stopped for it: runs between the chunks of a list. */
 static void (*s_ge_test_preempt_hook)(uint32_t list_id);
 void sr_hle_test_ge_preempt_hook(void (*hook)(uint32_t list_id)) { s_ge_test_preempt_hook = hook; }
+/* Runs before each stall address a collection hands on: a test that waits for the thread here has
+ * the list closed again by then, which otherwise only a fast thread does. */
+static void (*s_ge_test_left_hook)(void);
+void sr_hle_test_ge_left_hook(void (*hook)(void)) { s_ge_test_left_hook = hook; }
 /* Use the GE thread on the selftest's virtual clock (#4276). 0: off. 1, eager: each list is
  * collected before the call that ran it returns, so a test written for the synchronous path must
  * pass unchanged. 2, boundary: a list stays in flight until a call collects it or the scheduler
- * reaches a boundary, which waits for the thread. Returns 0 when there is no thread. */
+ * reaches a boundary, which waits for the thread. 3: as a paced run, where a boundary does not
+ * wait. Returns 0 when there is no thread. */
 int sr_hle_test_ge_thread(int mode) {
     if (mode && !ge_thread_start()) return 0;
     ge_async_drop();
-    s_ge_async_mode = mode == 1 ? GE_ASYNC_TEST_EAGER : mode == 2 ? GE_ASYNC_TEST_BOUNDARY : GE_ASYNC_OFF;
+    s_ge_async_mode = mode == 1 ? GE_ASYNC_TEST_EAGER : mode == 2 ? GE_ASYNC_TEST_BOUNDARY
+                    : mode == 3 ? GE_ASYNC_PACED : GE_ASYNC_OFF;
     return 1;
 }
 int sr_hle_test_ge_in_flight(void) { return s_ge_async.active; }
@@ -709,8 +717,12 @@ static void ge_async_collect(CpuState *s, int interrupt) {
     } else if (after == GE_RUN_AS_RETURNED) {
         ge_list_ran(s, slot, r.run.next);
     }
-    for (unsigned i = 0; i < r.left && l->order == order; i++)
+    for (unsigned i = 0; i < r.left && l->order == order; i++) {
+#ifdef SR_HLE_THREAD_SELFTEST
+        if (s_ge_test_left_hook) s_ge_test_left_hook();
+#endif
         (void)ge_stall_update(s, uid, r.left_stall[i]);
+    }
     s->r[28] = gp_saved;
     s_ge_async.interrupt = interrupt_saved;
 }
@@ -830,13 +842,25 @@ static uint32_t h_GeListUpdateStallAddr(CpuState *s) {
 
 static uint32_t ge_stall_update(CpuState *s, uint32_t list_id, uint32_t new_stall) {
     if (s_ge_async.active && s_ge_lists[s_ge_async.slot].uid == list_id) {
+        const GeListInfo *l = &s_ge_lists[s_ge_async.slot];
+        const uint64_t order = s_ge_async.order;
         const GeThreadFence fence = ge_async_fence(new_stall);
-        if (ge_thread_fence(&fence)) {
-            s_ge_lists[s_ge_async.slot].stall_addr = new_stall;
-            return 0;
+        while (s_ge_async.active && s_ge_async.order == order) {
+            const int joined = ge_thread_fence(&fence);
+            if (joined > 0) {
+                s_ge_lists[s_ge_async.slot].stall_addr = new_stall;
+                return 0;
+            }
+            if (joined == 0) break;
+            /* The thread's queue is full: a stronger thread runs meanwhile, as in ge_async_settle. */
+            if (!ge_thread_wait_room_step(GE_THREAD_WAIT_QUEUE) &&
+                atomic_load_explicit(&sr_preempt_due, memory_order_relaxed))
+                sched_preempt_point();
         }
-        /* The list ended, or a signal handler comes first: the table decides below. */
+        /* The list ended, or a signal handler comes first: the table decides below, unless a new
+         * list has the slot and with it the id. */
         ge_async_settle(s, GE_THREAD_WAIT_QUEUE);
+        if (l->order != order) return 0;
     }
 
     /* A list the GE already ran to its END is found too: the stall address that follows its

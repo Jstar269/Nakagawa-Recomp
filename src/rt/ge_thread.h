@@ -72,7 +72,7 @@ typedef struct GeThreadStats {
     unsigned long long lists;    /* lists, or later parts of one, handed over */
     unsigned long long runs;     /* ge_run_list_until calls made */
     unsigned long long run_ns;   /* host time inside them */
-    unsigned long long waits[GE_THREAD_WAIT_COUNT];     /* times the runtime thread waited */
+    unsigned long long waits[GE_THREAD_WAIT_COUNT];     /* waits of the runtime thread */
     unsigned long long wait_ns[GE_THREAD_WAIT_COUNT];   /* and for how long */
 } GeThreadStats;
 
@@ -80,7 +80,8 @@ typedef struct GeThreadStats {
 int  ge_thread_start(void);
 /* Hand a list over. None may be open. */
 void ge_thread_open(const GeThreadList *list);
-/* Hand the open list its next stall address. 0: the list closed first; take its result. */
+/* Hand the open list its next stall address: 1. 0: the list closed first; take its result. -1: the
+ * queue of GE_THREAD_FENCES is full; wait for room (ge_thread_wait_room_step). Never waits. */
 int  ge_thread_fence(const GeThreadFence *fence);
 /* The open list closed: its result waits to be taken. Never waits. */
 int  ge_thread_closed(void);
@@ -91,6 +92,8 @@ int  ge_thread_quiet(void);
 void ge_thread_wait(GeThreadWait why);
 /* ge_thread_wait for at most about a millisecond; returns ge_thread_quiet. */
 int  ge_thread_wait_step(GeThreadWait why);
+/* As ge_thread_wait_step, but until the queue has room for a stall address or the list closed. */
+int  ge_thread_wait_room_step(GeThreadWait why);
 /* Wait, give the list's result and close it. */
 void ge_thread_take(GeThreadResult *out);
 

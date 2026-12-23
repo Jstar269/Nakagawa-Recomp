@@ -46,6 +46,7 @@ static GeThreadResult s_result;
 static atomic_int_least32_t s_closed;   /* the open list closed */
 static atomic_int_least32_t s_quiet = 1;
 static GeThreadStats s_stats;
+static int s_stepping;               /* the last wait step ended early: the next goes on with it */
 
 /* No one asks a run on this thread to stop early: the guest's stronger threads run beside it. The
  * flag still lets a run past ge.c's slice of commands stop and go on (ge_run_list_until). */
@@ -203,54 +204,60 @@ static void thread_took_back(int fatal) {
     if (g_ge_thread_busy) ge_thread_set_busy(0);
 }
 
+static int thread_room_locked(void) {
+    return thread_quiet_locked() || s_fence_count < GE_THREAD_FENCES;
+}
+
 int ge_thread_fence(const GeThreadFence *fence) {
     /* The flag may only change while the thread is stopped, so it is taken back and handed over
      * again only when the thread had nothing left to do. */
     if (atomic_load_explicit(&s_closed, memory_order_acquire)) return 0;
     if (!g_ge_thread_busy) ge_thread_set_busy(1);
     SDL_LockMutex(s_mutex);
-    while (s_fence_count == GE_THREAD_FENCES && !atomic_load_explicit(&s_closed, memory_order_relaxed))
-        SDL_WaitCondition(s_change, s_mutex);
-    const int closed = atomic_load_explicit(&s_closed, memory_order_relaxed) != 0;
-    if (!closed) {
+    const int joined = atomic_load_explicit(&s_closed, memory_order_relaxed) ? 0
+                     : s_fence_count == GE_THREAD_FENCES ? -1 : 1;
+    if (joined > 0) {
         s_fence[(s_fence_head + s_fence_count) % GE_THREAD_FENCES] = *fence;
         s_fence_count++;
         thread_publish_locked();
         SDL_SignalCondition(s_work);
     }
     SDL_UnlockMutex(s_mutex);
-    return !closed;
+    return joined;
 }
 
 int ge_thread_closed(void) { return atomic_load_explicit(&s_closed, memory_order_acquire) != 0; }
 int ge_thread_quiet(void) { return atomic_load_explicit(&s_quiet, memory_order_acquire) != 0; }
 
-static int thread_wait(GeThreadWait why, int step) {
+/* Wait until `done`; a step gives up after about a millisecond, however often the thread reports a
+ * change meanwhile. The steps of one wait count as one. */
+static int thread_wait(GeThreadWait why, int step, int (*done)(void)) {
     if (s_state <= 0) return 1;
-    int quiet = 1, fatal;
     SDL_LockMutex(s_mutex);
-    if (!thread_quiet_locked()) {
+    int is_done = done();
+    if (!is_done) {
         const uint64_t from = SDL_GetTicksNS();
         do {
-            if (step) {
-                if (!SDL_WaitConditionTimeout(s_change, s_mutex, 1)) break;
-            } else {
-                SDL_WaitCondition(s_change, s_mutex);
-            }
-        } while (!thread_quiet_locked());
-        quiet = thread_quiet_locked();
-        s_stats.waits[why]++;
+            if (!step) SDL_WaitCondition(s_change, s_mutex);
+            else if (SDL_GetTicksNS() - from >= 1000000u ||
+                     !SDL_WaitConditionTimeout(s_change, s_mutex, 1)) break;
+        } while (!done());
+        is_done = done();
+        if (!s_stepping) s_stats.waits[why]++;
         s_stats.wait_ns[why] += SDL_GetTicksNS() - from;
     }
-    fatal = s_fatal;
+    s_stepping = !is_done;
+    const int quiet = thread_quiet_locked();
+    const int fatal = s_fatal;
     s_fatal = 0;   /* reported once: the exit handlers pass gates of their own */
     SDL_UnlockMutex(s_mutex);
     if (quiet) thread_took_back(fatal);
-    return quiet;
+    return is_done;
 }
 
-void ge_thread_wait(GeThreadWait why) { (void)thread_wait(why, 0); }
-int ge_thread_wait_step(GeThreadWait why) { return thread_wait(why, 1); }
+void ge_thread_wait(GeThreadWait why) { (void)thread_wait(why, 0, thread_quiet_locked); }
+int ge_thread_wait_step(GeThreadWait why) { return thread_wait(why, 1, thread_quiet_locked); }
+int ge_thread_wait_room_step(GeThreadWait why) { return thread_wait(why, 1, thread_room_locked); }
 
 void ge_thread_take(GeThreadResult *out) {
     ge_thread_wait(GE_THREAD_WAIT_QUEUE);
@@ -293,6 +300,7 @@ int  ge_thread_closed(void) { return 0; }
 int  ge_thread_quiet(void) { return 1; }
 void ge_thread_wait(GeThreadWait why) { (void)why; }
 int  ge_thread_wait_step(GeThreadWait why) { (void)why; return 1; }
+int  ge_thread_wait_room_step(GeThreadWait why) { (void)why; return 1; }
 void ge_thread_take(GeThreadResult *out) { memset(out, 0, sizeof(*out)); }
 void ge_thread_stats(GeThreadStats *out) { memset(out, 0, sizeof(*out)); }
 
