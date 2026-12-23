@@ -1180,7 +1180,8 @@ bool nk_platform_harden_library_search(void);
    terminal's console when there is one, else to `fallback_log_name` in the NK_PATH_LOGS
    folder, rewritten each run, or added to while another process still writes to it (#5590).
    Both streams are then unbuffered, since the Windows CRT has no line buffering (#1303).
-   POSIX streams already reach the terminal or the launcher's log: nothing changes, except on Android, where they reach only the system log
+   POSIX streams already reach the terminal or the launcher's log: nothing changes, except on
+   Android, where they reach only the system log
    (nk_platform_host_startup): a process there that the launcher gave no run log (the launcher
    itself) also copies them to `fallback_log_name` in the NK_PATH_LOGS folder, keeping the
    earlier runs' files beside it (nk_platform_rotate_log_files) and setting the file aside
