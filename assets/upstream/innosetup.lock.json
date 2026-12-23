@@ -2,14 +2,14 @@
   "schema_version": 1,
   "name": "Inno Setup",
   "role": "Build tool for the Windows installer (tools/build_installer.py). Nothing of it is vendored or committed; a generated Setup.exe embeds its loader.",
-  "version": "6.7.3",
+  "version": "7.1.1",
   "installer": {
-    "file": "innosetup-6.7.3.exe",
-    "url": "https://github.com/jrsoftware/issrc/releases/download/is-6_7_3/innosetup-6.7.3.exe",
-    "sha256": "9c73c3bae7ed48d44112a0f48e66742c00090bdb5bef71d9d3c056c66e97b732",
-    "size_bytes": 10592232,
-    "verified_against": "winget manifest JRSoftware.InnoSetup 6.7.3 and the file downloaded on 2026-11-06 (same SHA-256)",
-    "silent_per_user_install": "innosetup-6.7.3.exe /VERYSILENT /SUPPRESSMSGBOXES /CURRENTUSER /NORESTART /SP- /DIR=\"%LOCALAPPDATA%\\Programs\\Inno Setup 6\""
+    "file": "innosetup-7.1.1-x64.exe",
+    "url": "https://github.com/jrsoftware/issrc/releases/download/is-7_1_1/innosetup-7.1.1-x64.exe",
+    "sha256": "8a5a6711c3766a6e5fb74f280ba0e3551e719ce94538d901fdbd1f8f9920b3f0",
+    "size_bytes": 14336568,
+    "verified_against": "file downloaded from jrsoftware/issrc release on 2026-12-18; locally recomputed SHA-256 on 2026-12-19",
+    "silent_per_user_install": "innosetup-7.1.1-x64.exe /VERYSILENT /SUPPRESSMSGBOXES /CURRENTUSER /NORESTART /SP- /DIR=\"%LOCALAPPDATA%\\Programs\\Inno Setup 7.1.1\""
   },
   "license": {
     "name": "Inno Setup License",
@@ -18,18 +18,18 @@
     "copyright": "Copyright (C) 1997-2026 Jordan Russell; portions Copyright (C) 2000-2026 Martijn Laan"
   },
   "files": {
-    "Default.isl": "42a5f6f7dbbddf26cc278f67db5d894235ce1d126a6856702e31bd02023a1316",
-    "ISCC.exe": "0a8757031b33777e4c9cbffee40f11a5062b36d25cbe144c1db73b6102b80ad7",
-    "ISCmplr.dll": "85a1e3090d3a5b85319f001b7c8f9ecfad45f37eff030a67bbe29ef58b7aa2c3",
-    "ISPP.dll": "bde04be7f4a55ca56afb6b06600d7cbe8326fac468ac3f2885b80eefb3ed2a7a",
-    "ISPPBuiltins.iss": "bc765e1121a95dc602ca1248b484418cecc6db9d4b6f4dae58e9a2c35262527c",
-    "Setup.e32": "a80d75ba8d8c336050c37f7707de8bb017cc93597329e0ea18d474156b3e0da5",
-    "SetupCustomStyle.e32": "9675a2a5c78c66b691cc80270031da42bebad5725fbf60853cb4e5f90251bd5e",
-    "SetupLdr.e32": "5475964893adbb33ccc420ad4d88bbdff27dfaaca7580cd6058ea2798893490d",
-    "SetupLdr.e64": "e38f2140e6bfd86c6ddc69c98f46475080c75fd5ee4be701ceff9c842c6c5019",
-    "islzma.dll": "8af307ce3738ab1d37cc7e76b2f76615e2045597d4367c3e40d52b5f2fbd353d",
-    "islzma32.exe": "fd977c3ac44c56997d2b4fd6647e97e2457c43991a6ae26a4b2252c0eabdfebb",
-    "islzma64.exe": "87a50495aff580b78cad57906a765d3cf28ca508cfa95c24c1247c286ddf71b2",
-    "iszlib.dll": "14c0d4a2a41572384f8309cdf03de5c6e7ed46bef64cce70d989b2665eff1a47"
+    "Default.isl": "f2bbf8236200fd41919ac9cfde05841066ae4194deb36d06dc9445fdef99883b",
+    "ISCC.exe": "e0f9f1dc32032650c6629f6dee41eb6d20ba140e4e3c07c25d8a24f9ba781644",
+    "ISCmplr.dll": "7bf5943088e20ab95863a640d99c0234cf98e57850af82cdb465589f994d87de",
+    "ISPP.dll": "fef3c09323ffbcead73c306aa2626fc7dd1e316bf1a55d541d925286e5366015",
+    "ISPPBuiltins.iss": "cf7e509e2f0356b06f302d0e748bc8694a20114e5c00d7a0654183d5fe7f15a7",
+    "Setup.e32": "0bddcbb0d3a739a54a9e89341b4543b2df8c01ce3f93e76f6adf2388b1c59468",
+    "Setup.e64": "db68b336a2fdebd91850880ab51d7dd3b7a2e9e161be19e8f568a6802ad43a73",
+    "SetupCustomStyle.e32": "a7ecaaf4414e4b37c4fb8c52e5afc2f38dbcfd8cfe581966e10133c769377cfa",
+    "SetupCustomStyle.e64": "365c27c84ca49f23709e72768001ccdb27d25894a6566159e52df715c88edd51",
+    "SetupLdr.e32": "3c6c29ff87a2f3bcc0f9d36a3465f39de4cdc7fbb8086b7a053c5f6d84f709f8",
+    "SetupLdr.e64": "9d58cb13add71e36c2057ab49549c5d1ad5005495cac93d2eb951c5d3004c9da",
+    "islzma-x64.dll": "40ff69ac37464035cec3338637f360f035f69beff8263c47f5913cbac8813158",
+    "iszlib-x64.dll": "098ab5ab0d642c75f5266d603df394d76c5e4bc29354a8328d348d87e824bace"
   }
 }

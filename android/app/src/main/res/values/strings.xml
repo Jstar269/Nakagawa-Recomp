@@ -7,7 +7,7 @@
     <string name="app_name">Nakagawa Recomp</string>
     <string name="launcher_label">Nakagawa</string>
     <!-- The application's description (android:description), longer than its label. -->
-    <string name="app_description">Nakagawa Recomp (Experimental on Android) runs PSP games you own as native programs compiled ahead of time and includes no game data.</string>
+    <string name="app_description">Nakagawa Recomp (Experimental on Android) runs PSP games you own as natively recompiled programs.</string>
     <!-- LauncherActivity, while the on-device toolchain is unpacked on the first start. -->
     <string name="toolchain_unpack_title">Unpacking the build tools</string>
     <string name="toolchain_unpack_counting">Reading the archives</string>
@@ -21,4 +21,17 @@
     <string name="bundled_files_failed">The app\'s fonts and bundled titles couldn\'t be unpacked: %1$s. Some may be missing until the next start tries again.</string>
     <string name="bundled_files_continue">Continue</string>
     <string name="bundled_files_close">Close</string>
+    <!-- BuildService (#5103): a package build on the device, while the screen is off or another
+         app is in front. -->
+    <string name="build_channel_name">Game builds</string>
+    <string name="build_channel_description">A game build\'s progress while Nakagawa is in the background.</string>
+    <string name="build_notification_title">Building %1$s</string>
+    <string name="build_notification_untitled">Building a game</string>
+    <string name="build_ended_title">The build has ended</string>
+    <string name="build_ended_text">Open Nakagawa to see how it went.</string>
+    <!-- LauncherActivity, before Android's own prompt, at the moment the feature needs it. -->
+    <string name="ask_notifications">Allow notifications to see the build\'s progress while Nakagawa is in the background; the build keeps going either way.</string>
+    <string name="ask_local_network">Local play connects to devices on your home network, which Android asks you to allow.</string>
+    <string name="ask_continue">Continue</string>
+    <string name="ask_not_now">Not now</string>
 </resources>

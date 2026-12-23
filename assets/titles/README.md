@@ -186,7 +186,7 @@ executable locally and writes the result to `build.json` in the title's private 
 
 The same check runs where the build happens and where the user looks:
 
-- `build-package` (and the player's BUILD PACKAGE) hashes the disc's executable again. A `known-bad`
+- `build-package` (and the player's BUILD GAME) hashes the disc's executable again. A `known-bad`
   build stops the build with its reason. An unlisted build is built without the manifest's
   `runtime_bindings` and `required_runtime_bindings` (`tools/nk_cli.py` `_apply_executable_build`),
   with a warning that names the supported

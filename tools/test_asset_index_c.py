@@ -364,6 +364,11 @@ class TestProjectFontAssetCopy(unittest.TestCase):
                 expected,
             )
 
+    def test_the_script_stages_exactly_the_outputs(self):
+        script = (ROOT / "tools" / "copy_build_assets.ps1").read_text(encoding="utf-8")
+        self.assertEqual(sorted(re.findall(r"'(nk\w+(?:\.pgf|\.json|-OFL\.txt))'", script)),
+                         sorted(self.OUTPUTS))
+
     def test_explicit_msys_path_supplies_sdl3_when_gcc_is_not_on_path(self):
         with tempfile.TemporaryDirectory(prefix="project-font-msys-path-") as tmp:
             root = Path(tmp)
@@ -746,6 +751,69 @@ class TestProjectFontAssetCopy(unittest.TestCase):
         self.assertIn("lookup refused before preparation reached a",
                       hle,
                       "a non-terminal observation fails closed with one bounded diagnostic")
+
+
+class TestPosixAssetCopyStep(unittest.TestCase):
+    """The ``compile`` recipe's own copy step (ASSET_COPY_STEP), as Make expands it.
+
+    ``OS=`` clears Windows' own variable, so the Makefile derives a POSIX build on every host.
+    """
+
+    MAKE = shutil.which("mingw32-make") or shutil.which("make")
+    OUTPUTS = TestProjectFontAssetCopy.OUTPUTS
+
+    def setUp(self) -> None:
+        if not self.MAKE:
+            self.skipTest("GNU Make is required")
+        folder = tempfile.TemporaryDirectory(prefix="project-font-posix-")
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name)
+        self.build = self.root / "title"
+
+    def _make(self, recipe: str, *variables: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [str(self.MAKE), "--no-print-directory", "NK_INFO_ONLY=1", "GAME_NAME=probe",
+             f"PYTHON={Path(sys.executable).as_posix()}", f"BUILD_ROOT={self.root.as_posix()}",
+             f"BUILD_DIR={self.build.as_posix()}", *variables,
+             "--eval", f"nkprobe: ; {recipe}", "nkprobe"],
+            cwd=ROOT, capture_output=True, text=True, check=False)
+
+    def _step(self, *variables: str) -> str:
+        result = self._make("$(info STEP=[$(ASSET_COPY_STEP)])@echo done", *variables)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        match = re.search(r"STEP=\[(.*)\]", result.stdout)
+        assert match is not None, result.stdout
+        return match.group(1)
+
+    def test_a_posix_build_copies_the_files_the_windows_step_copies(self):
+        generated = (self.root / "project-font").as_posix()
+        step = self._step("OS=", "HOST_KIND=Linux")
+        self.assertEqual(sorted(re.findall(rf'"{re.escape(generated)}/([^"]+)"', step)),
+                         sorted(self.OUTPUTS))
+        self.assertTrue(step.endswith(f'"{self.build.as_posix()}/font/"'), step)
+
+    def test_an_android_build_copies_nothing(self):
+        # The APK unpacks its own copy of the fonts (android/app/build.gradle.kts).
+        self.assertEqual(self._step("NK_TARGET=android"), "")
+
+    @unittest.skipIf(os.name == "nt", "the POSIX step runs in a POSIX shell")
+    def test_the_step_fills_font_beside_the_executable_or_fails_the_build(self):
+        generated = self.root / "project-font"
+        generated.mkdir()
+        self.build.mkdir()
+        for name in self.OUTPUTS:
+            (generated / name).write_bytes(f"synthetic project asset: {name}\n".encode("ascii"))
+        for run in ("first build", "rebuild"):
+            with self.subTest(run=run):
+                result = self._make("$(ASSET_COPY_STEP)")
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(
+                    {path.name: path.read_bytes() for path in (self.build / "font").iterdir()},
+                    {name: (generated / name).read_bytes() for name in self.OUTPUTS})
+        (generated / "nkkr.pgf").unlink()
+        result = self._make("$(ASSET_COPY_STEP)")
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("nkkr.pgf", result.stderr)
 
 
 class TestHleFontSpecTable(unittest.TestCase):

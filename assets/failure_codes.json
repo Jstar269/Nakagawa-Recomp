@@ -297,12 +297,6 @@
         "player"
       ]
     },
-    "PBP_ENCRYPTED_EXECUTABLE_UNSUPPORTED": {
-      "stage": "inspect",
-      "in": [
-        "player"
-      ]
-    },
     "PBP_PACKAGE_UNSUPPORTED": {
       "stage": "inspect",
       "in": [
@@ -400,79 +394,92 @@
     "PSAR_FONT_CACHE_CONFLICT": {
       "stage": "decrypt",
       "in": [
-        "decrypt"
+        "decrypt",
+        "player"
       ]
     },
     "PSAR_FONT_DECODE": {
       "stage": "decrypt",
       "in": [
-        "decrypt"
+        "decrypt",
+        "player"
       ]
     },
     "PSAR_FONT_FIRMWARE_CONFLICT": {
       "stage": "decrypt",
       "in": [
-        "decrypt"
+        "decrypt",
+        "player"
       ]
     },
     "PSAR_FONT_FORMAT": {
       "stage": "decrypt",
       "in": [
-        "decrypt"
+        "decrypt",
+        "player"
       ]
     },
     "PSAR_FONT_LAYOUT": {
       "stage": "decrypt",
       "in": [
-        "decrypt"
+        "decrypt",
+        "player"
       ]
     },
     "PSAR_FONT_MEMORY": {
       "stage": "decrypt",
       "in": [
-        "decrypt"
+        "decrypt",
+        "player"
       ]
     },
     "PSAR_FONT_NAME": {
       "stage": "decrypt",
       "in": [
-        "decrypt"
+        "decrypt",
+        "player"
       ]
     },
     "PSAR_FONT_NONE": {
       "stage": "decrypt",
       "in": [
-        "decrypt"
+        "decrypt",
+        "player"
       ]
     },
     "PSAR_FONT_NO_UPDATER": {
       "stage": "decrypt",
       "in": [
-        "decrypt"
+        "decrypt",
+        "player"
       ]
     },
     "PSAR_FONT_READ_FAILED": {
       "stage": "decrypt",
       "in": [
-        "decrypt"
+        "decrypt",
+        "player"
       ]
     },
     "PSAR_FONT_RECOVERY_REQUIRED": {
       "stage": "decrypt",
       "in": [
-        "decrypt"
+        "decrypt",
+        "player"
       ]
     },
     "PSAR_FONT_VERSION": {
       "stage": "decrypt",
       "in": [
-        "decrypt"
+        "decrypt",
+        "player"
       ]
     },
     "PSAR_FONT_WRITE_FAILED": {
       "stage": "decrypt",
       "in": [
-        "decrypt"
+        "decrypt",
+        "player"
       ]
     },
     "PSONE_CLASSIC_UNSUPPORTED": {
@@ -1720,6 +1727,12 @@
         "player"
       ]
     },
+    "DISC_PICKER_FAILED": {
+      "stage": "host",
+      "in": [
+        "player"
+      ]
+    },
     "DISK_FULL": {
       "stage": "host",
       "in": [
@@ -1785,6 +1798,12 @@
       "in": [
         "decrypt",
         "disc",
+        "player"
+      ]
+    },
+    "LIBRARY_TITLE_NOT_FOUND": {
+      "stage": "host",
+      "in": [
         "player"
       ]
     },
@@ -2010,6 +2029,12 @@
         "library"
       ]
     },
+    "TITLE_SETTINGS_FULL": {
+      "stage": "host",
+      "in": [
+        "player"
+      ]
+    },
     "TITLE_TIME_BUDGET": {
       "stage": "host",
       "in": [
@@ -2101,6 +2126,12 @@
       ]
     },
     "UPDATE_INSTALLED_BY_SETUP": {
+      "stage": "host",
+      "in": [
+        "player"
+      ]
+    },
+    "UPDATE_INSTALL_ARCHIVE_UNVERIFIED": {
       "stage": "host",
       "in": [
         "player"
@@ -2215,6 +2246,12 @@
       ]
     },
     "UPDATE_START_FAILED": {
+      "stage": "host",
+      "in": [
+        "player"
+      ]
+    },
+    "UPDATE_TRANSPORT_MISSING": {
       "stage": "host",
       "in": [
         "player"
@@ -2441,7 +2478,8 @@
     "ANALYSIS_FAILED": "never emitted",
     "ANALYZER_FAILURE_UNCLASSIFIED": "replaced by named analyze-stage codes and ANALYZER_INTERNAL_ERROR",
     "ANALYZER_VARIABLE_IMPORTS_UNSUPPORTED": "variable imports are linked at run time (#308)",
-    "HASH_UNAVAILABLE": "a download's SHA-256 is the project's own, which cannot fail to start (#5102)"
+    "HASH_UNAVAILABLE": "a download's SHA-256 is the project's own, which cannot fail to start (#5102)",
+    "PBP_ENCRYPTED_EXECUTABLE_UNSUPPORTED": "an encrypted program in a package is decrypted; one that can't be stops with the decryption result's code (#5125)"
   },
   "stop_boundaries": {
     "names": {
@@ -2495,6 +2533,9 @@
       },
       "unsupported-interpreter-form": {
         "issue": 118
+      },
+      "window-unavailable": {
+        "issue": 5083
       }
     },
     "prefixes": {

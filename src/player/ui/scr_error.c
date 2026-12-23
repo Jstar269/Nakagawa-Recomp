@@ -36,8 +36,9 @@ static bool error_details_scroll(NkUi *ui, NkUiId scroller) {
 
 /* The most the Details text may take: what the card, at most the room between the bars
    (scr_flow_begin), leaves after its other lines and buttons, as the last layout measured them
-   (the card's content less the text's own height). Before a first layout, half the card; never
-   under three lines, so a window too small for that scrolls the card too. */
+   (the card's content, its padding included, less the text's own height). Before a first
+   layout, half the card; never under three lines, so a window too small for that scrolls the
+   card too. */
 static float error_details_max(NkUi *ui, NkUiId text, float height) {
     const NkUiTextStyle data = nk_ui_type(NK_UI_TYPE_DATA, 0u);
     const float least = 3.0f * nk_ui_line_height(ui, &data);
@@ -48,8 +49,7 @@ static float error_details_max(NkUi *ui, NkUiId text, float height) {
     float room = card * 0.5f;
     if (nk_ui_scroll_state(ui, FLOW_ID_CARD, &card_state) &&
         nk_ui_scroll_state(ui, text, &text_state)) {
-        room = card - NK_UI_DIALOG_PAD_TOP - NK_UI_DIALOG_PAD_BOTTOM -
-               (card_state.viewport + card_state.max_offset - text_state.viewport);
+        room = card - (card_state.viewport + card_state.max_offset - text_state.viewport);
     }
     return room > least ? floorf(room) : least;
 }
@@ -79,7 +79,10 @@ PlayerUiAction player_ui_screen_error(NkUi *ui, const PlayerUiErrorModel *model)
         nk_ui_status_pill(ui, FLOW_ID_STAGES, FLOW_MARK_TRIANGLE, stage, theme->warning);
     }
     if (model->message != NULL && model->message[0] != '\0') {
-        nk_ui_text_role(ui, FLOW_ID_MESSAGE, model->message, NK_UI_TYPE_BODY, theme->muted);
+        /* The sentence can end with a path, such as the lock file to delete: one wider than the
+           card is broken across lines, as in Details below (#5404). */
+        const NkUiTextStyle body = nk_ui_type(NK_UI_TYPE_BODY, theme->muted);
+        nk_ui_text(ui, FLOW_ID_MESSAGE, nk_ui_text_break(ui, model->message, &body, inner), &body);
     }
     if ((model->details != NULL && model->details[0] != '\0') ||
         (model->log_path != NULL && model->log_path[0] != '\0')) {
@@ -172,11 +175,19 @@ PlayerUiAction player_ui_screen_error(NkUi *ui, const PlayerUiErrorModel *model)
             nk_ui_end_container(ui);
         }
     }
-    scr_flow_end(ui, model->report_available
-                     ? NK_UI_STR(ERROR_REPORT_AND_COPY_HINT)
-                 : model->copy_available
-                     ? NK_UI_STR(ERROR_COPY_HINT)
-                     : "",
-             prompts, 2u);
+    {
+        const char *hint = model->report_available ? NK_UI_STR(ERROR_REPORT_AND_COPY_HINT)
+                           : model->copy_available ? NK_UI_STR(ERROR_COPY_HINT)
+                                                   : "";
+        /* A hint the prompt bar would cut short (a larger text size) wraps on the card under
+           the buttons instead, so its whole sentence shows (#5002). */
+        if (!nk_ui_prompt_bar_hint_fits(ui, hint, prompts, 2u)) {
+            NkUiTextStyle caption = nk_ui_type(NK_UI_TYPE_CAPTION, theme->muted);
+            caption.wrap = true;
+            nk_ui_text(ui, FLOW_ID_DETAILS + 6u, hint, &caption);
+            hint = "";
+        }
+        scr_flow_end(ui, hint, prompts, 2u);
+    }
     return result;
 }

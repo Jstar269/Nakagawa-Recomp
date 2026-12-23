@@ -68,14 +68,14 @@
       "status": "implemented",
       "hardware_evidence": "MEASURED",
       "evidence_ref": "docs/HARDWARE_ORACLE.md#measured-to-date-index-exact-cells-only-do-not-generalize",
-      "evidence_cases": ["sceDmacMemcpy", "sceDmacTryMemcpy", "invalid-tail-s0-a-memcpy", "invalid-tail-s0-b-memcpy", "invalid-tail-s0-c-memcpy", "invalid-tail-s0-d-memcpy", "invalid-tail-s0-a-try", "invalid-tail-s0-b-try", "invalid-tail-s0-c-try", "invalid-tail-s0-d-try", "invalid-tail-b1-delta-0001", "invalid-tail-b1-delta-0004", "invalid-tail-b1-delta-1000", "invalid-tail-b1-delta-2000", "invalid-tail-b2-delta-0001", "invalid-tail-b2-delta-0004", "invalid-tail-b2-delta-1000", "invalid-tail-b2-delta-2000", "invalid-tail-b3-delta-0001", "invalid-tail-b3-delta-0004", "invalid-tail-b3-delta-1000", "invalid-tail-b3-delta-2000", "invalid-tail-b4-delta-0001", "invalid-tail-b4-delta-0004", "invalid-tail-b4-delta-1000", "invalid-tail-b4-delta-2000"],
+      "evidence_cases": ["sceDmacMemcpy", "sceDmacTryMemcpy", "invalid-tail-s0-a-memcpy", "invalid-tail-s0-b-memcpy", "invalid-tail-s0-c-memcpy", "invalid-tail-s0-d-memcpy", "invalid-tail-s0-a-try", "invalid-tail-s0-b-try", "invalid-tail-s0-c-try", "invalid-tail-s0-d-try", "invalid-tail-b1-delta-0001", "invalid-tail-b1-delta-0004", "invalid-tail-b1-delta-1000", "invalid-tail-b1-delta-2000", "invalid-tail-b2-delta-0001", "invalid-tail-b2-delta-0004", "invalid-tail-b2-delta-1000", "invalid-tail-b2-delta-2000", "invalid-tail-b3-delta-0001", "invalid-tail-b3-delta-0004", "invalid-tail-b3-delta-1000", "invalid-tail-b3-delta-2000", "invalid-tail-b4-delta-0001", "invalid-tail-b4-delta-0004", "invalid-tail-b4-delta-1000", "invalid-tail-b4-delta-2000", "size-matrix-memcpy-0x00800000", "size-matrix-try-0x00800000"],
       "uncited_cases": ["concurrent-memcpy-try", "concurrent-try-try", "concurrent-try-memcpy", "size-matrix-memcpy-0x0000bfff", "size-matrix-memcpy-0x0000c000", "size-matrix-memcpy-0x0000c001", "size-matrix-memcpy-0x0000d000", "size-matrix-memcpy-0x0000f000", "size-matrix-memcpy-0x0000ffff", "size-matrix-memcpy-0x00010000", "size-matrix-memcpy-0x00100000", "size-matrix-try-0x0000bfff", "size-matrix-try-0x0000c000", "size-matrix-try-0x0000c001", "size-matrix-try-0x0000d000", "size-matrix-try-0x0000f000", "size-matrix-try-0x0000ffff", "size-matrix-try-0x00010000", "size-matrix-try-0x00100000"],
-      "measurement_note": "The citation covers the three dma-concurrency combinations (concurrent-memcpy-try, concurrent-try-try, concurrent-try-memcpy): 64/64 BUSY from a second-context sceDmacTryMemcpy while the first transfer was pending, and 64/64 zero from a concurrent blocking sceDmacMemcpy, on the qualified PSP-3000-series / 6.61 / ARK-5.1.0 route on 2026-08-27. The 2026-10-01 valid-span size matrix recorded 16/16 full-length copies through 1 MiB for both APIs with no guard mutations. The sixteen Tier B cells (B1-B4, four deltas each) are cited from the 2026-11-06 runs described below; they stay within owned memory and therefore do not distinguish K3 from K4. Tier E across an unmapped edge remains NOT_RUN. The 2026-10-15 requalification run on public commit f2d6c91a re-ran dma-cells (acceptance-eligible; its 93 records are identical to the 2026-10-10 run) and the five dma-invalid-tail cases (every record SKIP, identical to the 2026-10-10 run, so those envelopes were not acceptance-eligible and stay CAPTURED only); the cited cells are unchanged. The three dma-concurrency combinations were re-run on 2026-10-23 on a PSP-3000 / 6.6.1 / PSPLink v3.2.1 (probe c2632954): 64/64 BUSY from a second-thread Try while the first 1 MiB transfer was pending (second call 14 to 90 us), 64/64 zero from a blocking second call (8.73 to 8.88 ms), full 1 MiB destination in every trial. The eight Tier S cells (invalid-tail-s0-a..d for both APIs) are cited from the 2026-11-03 PSP-3000 run (system software 6.61, ARK-5.1.0 (owner); pspver 6.6.0; boot 109) of commit 99a384bb, case dma-invalid-tail-s0 after the transport-write preflight: 8 records and the done record, all PASS, acceptance-eligible with 0 blockers, setup_mask 0x7 (block, page geometry, refused end page). Every cell, a NULL destination, a NULL source, both pointers owned and destination 0xFFFFFFFF, all with size 0, answered 0x80000104 (illegal size) from both sceDmacMemcpy and sceDmacTryMemcpy, and left the scratch block, its guards and the source untouched: the size check comes before the pointer checks. The 2026-11-02 run of this case was all SKIP because its gate also demanded a refused page below the block; the gate now checks only the end, the one boundary a cell can cross. The sixteen Tier B cells (invalid-tail-b1..b4, delta 1, 4, 0x1000 and 0x2000) are cited from the 2026-11-06 PSP-3000 runs (system software 6.61, ARK-5.1.0 (owner); pspver 6.6.0; boots 139 (memcpy-dst), 140 (memcpy-src), 141 (try-dst) and 142 (try-src), XMB context) of commit 8db3ec9d, the cases dma-invalid-tail-memcpy-dst, -memcpy-src, -try-dst and -try-src, each after the transport-write preflight: 4 records and the done record per case, all PASS, acceptance-eligible with 0 blockers, setup_mask 0x7. Every request of 0xc000 + delta bytes, from sceDmacMemcpy and sceDmacTryMemcpy, with the over-long end at the destination or at the source, returned 0 and moved every requested byte: the destination matched the source over the whole request; with the over-long end at the destination the owned post-guard and overflow band changed exactly as far as the request reached and no further, and with it at the source the over-read guard bytes arrived in the destination unchanged; no guard outside the request changed, and the source was intact. Every Tier B request lies inside memory the probe owns; what the PSP does for a span that crosses an unmapped edge is still unmeasured (#303 Tier E, owner review).",
+      "measurement_note": "The citation covers the three dma-concurrency combinations (concurrent-memcpy-try, concurrent-try-try, concurrent-try-memcpy): 64/64 BUSY from a second-context sceDmacTryMemcpy while the first transfer was pending, and 64/64 zero from a concurrent blocking sceDmacMemcpy, on the qualified PSP-3000-series / 6.61 / ARK-5.1.0 route on 2026-08-27. The 2026-10-01 valid-span size matrix recorded 16/16 full-length copies through 1 MiB for both APIs with no guard mutations. The sixteen Tier B cells (B1-B4, four deltas each) are cited from the 2026-11-06 runs described below; they stay within owned memory and therefore do not distinguish K3 from K4. Tier E across an unmapped edge remains NOT_RUN. The 2026-10-15 requalification run on public commit f2d6c91a re-ran dma-cells (acceptance-eligible; its 93 records are identical to the 2026-10-10 run) and the five dma-invalid-tail cases (every record SKIP, identical to the 2026-10-10 run, so those envelopes were not acceptance-eligible and stay CAPTURED only); the cited cells are unchanged. The three dma-concurrency combinations were re-run on 2026-10-23 on a PSP-3000 / 6.6.1 / PSPLink v3.2.1 (probe c2632954): 64/64 BUSY from a second-thread Try while the first 1 MiB transfer was pending (second call 14 to 90 us), 64/64 zero from a blocking second call (8.73 to 8.88 ms), full 1 MiB destination in every trial. The eight Tier S cells (invalid-tail-s0-a..d for both APIs) are cited from the 2026-11-03 PSP-3000 run (system software 6.61, ARK-5.1.0 (owner); pspver 6.6.0; boot 109) of commit 99a384bb, case dma-invalid-tail-s0 after the transport-write preflight: 8 records and the done record, all PASS, acceptance-eligible with 0 blockers, setup_mask 0x7 (block, page geometry, refused end page). Every cell, a NULL destination, a NULL source, both pointers owned and destination 0xFFFFFFFF, all with size 0, answered 0x80000104 (illegal size) from both sceDmacMemcpy and sceDmacTryMemcpy, and left the scratch block, its guards and the source untouched: the size check comes before the pointer checks. The 2026-11-02 run of this case was all SKIP because its gate also demanded a refused page below the block; the gate now checks only the end, the one boundary a cell can cross. The sixteen Tier B cells (invalid-tail-b1..b4, delta 1, 4, 0x1000 and 0x2000) are cited from the 2026-11-06 PSP-3000 runs (system software 6.61, ARK-5.1.0 (owner); pspver 6.6.0; boots 139 (memcpy-dst), 140 (memcpy-src), 141 (try-dst) and 142 (try-src), XMB context) of commit 8db3ec9d, the cases dma-invalid-tail-memcpy-dst, -memcpy-src, -try-dst and -try-src, each after the transport-write preflight: 4 records and the done record per case, all PASS, acceptance-eligible with 0 blockers, setup_mask 0x7. Every request of 0xc000 + delta bytes, from sceDmacMemcpy and sceDmacTryMemcpy, with the over-long end at the destination or at the source, returned 0 and moved every requested byte: the destination matched the source over the whole request; with the over-long end at the destination the owned post-guard and overflow band changed exactly as far as the request reached and no further, and with it at the source the over-read guard bytes arrived in the destination unchanged; no guard outside the request changed, and the source was intact. Every Tier B request lies inside memory the probe owns; what the PSP does for a span that crosses an unmapped edge is still unmeasured (#303 Tier E, owner review). The 2026-12-20 single-size run (PSP-3000, system software 6.61, XMB context, boot 334, probe c25ed74c4) cites size-matrix-memcpy-0x00800000 and size-matrix-try-0x00800000: an 8 MiB copy between two probe-owned partition-2 blocks returned 0 and moved every byte in 3/3 calls for each API with nothing outside the span changed; the slowest call took 54,437 us (Memcpy) and 54,138 us (Try). No other size above 1 MiB and no mean timing are measured.",
       "group": "dmac",
       "source": "tests/fixtures/psp_oracle/probe.c",
       "prx": "nakagawa_psp_oracle.prx",
       "apis": ["sceDmacMemcpy", "sceDmacTryMemcpy", "thread scheduling", "system-memory allocation"],
-      "case_ids": ["concurrent-memcpy-try", "concurrent-try-try", "concurrent-try-memcpy", "invalid-tail-s0-a-memcpy", "invalid-tail-s0-b-memcpy", "invalid-tail-s0-c-memcpy", "invalid-tail-s0-d-memcpy", "invalid-tail-s0-a-try", "invalid-tail-s0-b-try", "invalid-tail-s0-c-try", "invalid-tail-s0-d-try", "invalid-tail-b1-delta-0001", "invalid-tail-b1-delta-0004", "invalid-tail-b1-delta-1000", "invalid-tail-b1-delta-2000", "invalid-tail-b2-delta-0001", "invalid-tail-b2-delta-0004", "invalid-tail-b2-delta-1000", "invalid-tail-b2-delta-2000", "invalid-tail-b3-delta-0001", "invalid-tail-b3-delta-0004", "invalid-tail-b3-delta-1000", "invalid-tail-b3-delta-2000", "invalid-tail-b4-delta-0001", "invalid-tail-b4-delta-0004", "invalid-tail-b4-delta-1000", "invalid-tail-b4-delta-2000", "size-matrix-memcpy-0x0000bfff", "size-matrix-memcpy-0x0000c000", "size-matrix-memcpy-0x0000c001", "size-matrix-memcpy-0x0000d000", "size-matrix-memcpy-0x0000f000", "size-matrix-memcpy-0x0000ffff", "size-matrix-memcpy-0x00010000", "size-matrix-memcpy-0x00100000", "size-matrix-try-0x0000bfff", "size-matrix-try-0x0000c000", "size-matrix-try-0x0000c001", "size-matrix-try-0x0000d000", "size-matrix-try-0x0000f000", "size-matrix-try-0x0000ffff", "size-matrix-try-0x00010000", "size-matrix-try-0x00100000"],
+      "case_ids": ["concurrent-memcpy-try", "concurrent-try-try", "concurrent-try-memcpy", "invalid-tail-s0-a-memcpy", "invalid-tail-s0-b-memcpy", "invalid-tail-s0-c-memcpy", "invalid-tail-s0-d-memcpy", "invalid-tail-s0-a-try", "invalid-tail-s0-b-try", "invalid-tail-s0-c-try", "invalid-tail-s0-d-try", "invalid-tail-b1-delta-0001", "invalid-tail-b1-delta-0004", "invalid-tail-b1-delta-1000", "invalid-tail-b1-delta-2000", "invalid-tail-b2-delta-0001", "invalid-tail-b2-delta-0004", "invalid-tail-b2-delta-1000", "invalid-tail-b2-delta-2000", "invalid-tail-b3-delta-0001", "invalid-tail-b3-delta-0004", "invalid-tail-b3-delta-1000", "invalid-tail-b3-delta-2000", "invalid-tail-b4-delta-0001", "invalid-tail-b4-delta-0004", "invalid-tail-b4-delta-1000", "invalid-tail-b4-delta-2000", "size-matrix-memcpy-0x0000bfff", "size-matrix-memcpy-0x0000c000", "size-matrix-memcpy-0x0000c001", "size-matrix-memcpy-0x0000d000", "size-matrix-memcpy-0x0000f000", "size-matrix-memcpy-0x0000ffff", "size-matrix-memcpy-0x00010000", "size-matrix-memcpy-0x00100000", "size-matrix-try-0x0000bfff", "size-matrix-try-0x0000c000", "size-matrix-try-0x0000c001", "size-matrix-try-0x0000d000", "size-matrix-try-0x0000f000", "size-matrix-try-0x0000ffff", "size-matrix-try-0x00010000", "size-matrix-try-0x00100000", "size-matrix-memcpy-0x00800000", "size-matrix-try-0x00800000"],
       "diagnostic_case_ids": ["dma-cells", "dma-invalid-tail-s0", "dma-invalid-tail-memcpy-dst", "dma-invalid-tail-memcpy-src", "dma-invalid-tail-try-dst", "dma-invalid-tail-try-src"],
       "invariant": "Tier S tests size-zero pointer validation; the measured Tier B cells record bounded K+delta behavior inside one owned partition-2 scratch block with pre/tail guards; Tier E spans remain NOT_RUN",
       "issues": [23, 303],
@@ -4760,6 +4760,94 @@
         "reset": "one PRX launch; PSPLink soft reset before the next launch"
       },
       {
+        "id": "PSP-KERNEL-PARTITION-002",
+        "status": "implemented",
+        "hardware_evidence": "MEASURED",
+        "evidence_ref": "docs/HARDWARE_ORACLE.md#measured-to-date-index-exact-cells-only-do-not-generalize",
+        "evidence_cases": [
+          "pf-free-start",
+          "pf-low-fit",
+          "pf-low-aligned-skip",
+          "pf-free-end",
+          "partition-frag-done"
+        ],
+        "uncited_cases": [
+          "pf-high-fit",
+          "pf-high-aligned-skip"
+        ],
+        "measurement_note": "Measured by three 2026-12-22 PSP-3000 launches (system software 6.61, PSPLink, pspver reported as 6.6.0 in the XMB context, boots 341, 343 and 345, one launch per boot after the transport-write preflight, each boot a Nakagawa Link restart) of commit e51849dfe, case partition-frag: 7 records (6 rows and the done record), all PASS, acceptance-eligible with 0 blockers each time. The free layout can differ between boots; the per-boot values are in docs/HARDWARE_ORACLE.md. Partition 2, every request 0x90000 bytes. pf-low-fit: with a 0xc0000-byte free range h1 below a 0xa0000-byte one h2, Low and LowAligned at 0x100 lie at the start of h1 and LowAligned at 0x10000 at the first such address in h1: the first range in address order that holds the block, not the best fit. pf-low-aligned-skip: with h1 (0x97000 bytes, holding the block only unaligned at 0x10000) below h2 (0xc0000 bytes), LowAligned at 0x10000 lies at the start of h2 and Low then at the start of h1. pf-high-fit and pf-high-aligned-skip made no request in any run (layout word 0): the partition already held a second free range above the largest one, so their layout did not form; PSP-KERNEL-PARTITION-003 measures the High side. The free sizes were the same before and after each run. The 2026-12-09 launch on boot 311 is captured only: no completion contract was registered then, so the runner classed it UNQUALIFIED_CAPTURE. The raw streams stay in the private run directory.",
+        "group": "kernel",
+        "source": "tests/fixtures/psp_oracle/probe_kernel_semantics.c",
+        "prx": "partition_frag.prx",
+        "apis": [
+          "sceKernelAllocPartitionMemory",
+          "sceKernelGetBlockHeadAddr",
+          "sceKernelFreePartitionMemory",
+          "sceKernelMaxFreeMemSize",
+          "sceKernelTotalFreeMemSize"
+        ],
+        "diagnostic_case_ids": [
+          "partition-frag"
+        ],
+        "case_ids": [
+          "pf-free-start",
+          "pf-low-fit",
+          "pf-low-aligned-skip",
+          "pf-high-fit",
+          "pf-high-aligned-skip",
+          "pf-free-end",
+          "partition-frag-done"
+        ],
+        "invariant": "Raw results of #4050's fragmented-placement rows in the user partition (2), with no expected value compared: each row allocates a layout of blocks one after another, frees two of them as holes h1 and h2 beside held 0x1000 spacers, records the layout's addresses and whether every block lay where the row puts it, and only then asks for 0x90000-byte blocks of the types named (uid and address of each), freeing each before the next: Low, LowAligned at 0x100 and at 0x10000 over a larger lower hole and a smaller higher one; LowAligned at 0x10000 then Low over a lower hole that holds the block only unaligned; the High mirrors of both under the top of the highest free range; and the free sizes before and after.",
+        "issues": [
+          4050
+        ],
+        "risk": "low; memory calls only, every block named nkpf in the user partition and freed; no device, file (except the host0 log), dialog, GE or radio call, no handler installed",
+        "reset": "one PRX launch; a Nakagawa Link restart before the next launch"
+      },
+      {
+        "id": "PSP-KERNEL-PARTITION-003",
+        "status": "implemented",
+        "hardware_evidence": "MEASURED",
+        "evidence_ref": "docs/HARDWARE_ORACLE.md#measured-to-date-index-exact-cells-only-do-not-generalize",
+        "evidence_cases": [
+          "pf3-free-start",
+          "pf3-layout",
+          "pf3-high-fit",
+          "pf3-high-aligned-skip",
+          "pf3-free-end",
+          "partition-high-frag-done"
+        ],
+        "measurement_note": "Measured by three 2026-12-22 PSP-3000 launches (system software 6.61, PSPLink, pspver reported as 6.6.0 in the XMB context, boots 342, 344 and 346, one launch per boot after the transport-write preflight, each boot a Nakagawa Link restart) of commit e51849dfe, case partition-high-frag: 6 records (5 rows and the done record), all PASS, acceptance-eligible with 0 blockers each time. The free layout can differ between boots; the per-boot values are in docs/HARDWARE_ORACLE.md. pf3-layout: above the largest free range lie a range T (0x41600 bytes) and one more of 0x40000 bytes, together the whole of total minus max. pf3-high-fit: with a hole 0x100 bytes smaller than T at the largest range's top, High and HighAligned at 0x100 lie at T's top (the highest range that holds the block, not the best-fit hole), and HighAligned at 0x10000, which T does not hold aligned, in the hole. pf3-high-aligned-skip: HighAligned 0x40100 passes over T at the smallest alignment T cannot hold and lies in the largest range, lies in T at half that alignment, and High lies at T's top. The free sizes were the same before and after each run. The 2026-12-09 launch on boot 313 is captured only: no completion contract was registered then, so the runner classed it UNQUALIFIED_CAPTURE. The raw streams stay in the private run directory.",
+        "group": "kernel",
+        "source": "tests/fixtures/psp_oracle/probe_kernel_semantics.c",
+        "prx": "partition_high_frag.prx",
+        "apis": [
+          "sceKernelAllocPartitionMemory",
+          "sceKernelGetBlockHeadAddr",
+          "sceKernelFreePartitionMemory",
+          "sceKernelMaxFreeMemSize",
+          "sceKernelTotalFreeMemSize"
+        ],
+        "diagnostic_case_ids": [
+          "partition-high-frag"
+        ],
+        "case_ids": [
+          "pf3-free-start",
+          "pf3-layout",
+          "pf3-high-fit",
+          "pf3-high-aligned-skip",
+          "pf3-free-end",
+          "partition-high-frag-done"
+        ],
+        "invariant": "Raw results of #4050's High and HighAligned placement with two or more free ranges in the user partition (2), sized from the layout the probe finds first: the largest free range's end (a High block of MaxFreeMemSize), then by binary search of High blocks (at most 24 allocations each, each freed at once) the largest and next largest free ranges above it; High and HighAligned at 0x100 and 0x10000 of a size those ranges and a smaller hole cut at the largest range's top hold; HighAligned at the smallest alignment the top range cannot hold, and at half of it, and High; and the free sizes before and after, the end row failing unless they match.",
+        "issues": [
+          4050
+        ],
+        "risk": "low; memory calls only, every block named nkpf3 in the user partition and freed; bounded searches; no device, file (except the host0 log), dialog, GE or radio call, no handler installed",
+        "reset": "one PRX launch; a Nakagawa Link restart before the next launch"
+      },
+      {
         "id": "PSP-HLE-UTILITY-NONE-001",
         "status": "implemented",
         "hardware_evidence": "MEASURED",
@@ -8869,6 +8957,42 @@
       "issues": [1380],
       "risk": "low; read-only on flash0:, writes only the probe-owned ms0:/NKIOSK02 it creates when absent and removes; every async wait bounded",
       "reset": "one PRX launch; PSPLink soft reset before the next launch"
+    },
+    {
+      "id": "PSP-HLE-IO-OPEN-001",
+      "status": "implemented",
+      "hardware_evidence": "MEASURED",
+      "evidence_ref": "docs/HARDWARE_ORACLE.md#measured-to-date-index-exact-cells-only-do-not-generalize",
+      "evidence_cases": ["io-open-*", "io-seek-*", "io-ioctl-ms-*", "io-write-async-*", "io-flash-*", "io-host-*"],
+      "measurement_note": "Measured by three 2026-12-22 PSP-3000 launches (system software 6.61, pspver recorded as 6.6.0; custom firmware ARK-5 5.2.0, operator-declared; PSPLink built from pspdev/psplinkusb 7a0035d9; boots 335, 337 and 339, XMB context, one launch per boot after the transport-write preflight) of commits f9cb9ff68 (the first two) and cd8d0a20f (the third), case hle-io-open-cells: 82 records and the done record, with the same return values and positions in the three runs (the poll counts of io-flash-async-* differ and are not cited), all PASS, COMPLETE PASS, acceptance-eligible with 0 blockers each time. ms0: and fatms0: read-only creates with PSP_O_APPEND or PSP_O_TRUNC are 0x80010016 on an existing and a missing file; with PSP_O_EXCL 0x80010011 existing, 0x80010016 missing, 0x80010002 under a missing directory. PSP_O_RDONLY | PSP_O_TRUNC and, on ms0:, PSP_O_RDWR | PSP_O_TRUNC | PSP_O_APPEND on an existing file are 0x80010016 with the file uncut. Seeks to 0x100000000 or beyond on read-only ms0: and fatms0: descriptors are 0x80010016 with the position unchanged. The 17 sceIoIoctl calls on an ms0: file are 0x80020325. sceIoWriteAsync on read-only fatms0: and host0: descriptors is 0x80020323 and queues nothing. flash0: async seeks complete with the direct call's answer, and ltn8.pgf, jpn0.pgf and kr0.pgf refuse out-of-range seeks as ltn0.pgf does.",
+      "group": "system",
+      "source": "tests/fixtures/psp_oracle/probe_hle_measure.c",
+      "prx": "hle_io_open_cells.prx",
+      "apis": ["sceIoOpen", "sceIoLseek", "sceIoLseek32", "sceIoLseekAsync", "sceIoLseek32Async", "sceIoIoctl", "sceIoWriteAsync", "sceIoPollAsync", "sceIoGetstat"],
+      "diagnostic_case_ids": ["hle-io-open-cells"],
+      "case_ids": ["io-open-*", "io-seek-*", "io-ioctl-ms-*", "io-write-async-*", "io-flash-*", "io-host-*"],
+      "invariant": "Each open, seek, ioctl and async call has a fixed-shape record of return values and positions; no file byte of flash0: is recorded, no write is attempted there, no disc0: call is made, every async poll is bounded, and the only writes are to a probe-owned ms0: directory and host0: file the probe removes.",
+      "issues": [2811],
+      "risk": "low; read-only on flash0:, writes only the probe-owned ms0:/NKIOSK03 it creates when absent and removes, and one host0: file; async polls bounded",
+      "reset": "one PRX launch; a Nakagawa Link restart before the next launch"
+    },
+    {
+      "id": "PSP-CPU-EDGES-001",
+      "status": "implemented",
+      "hardware_evidence": "MEASURED",
+      "evidence_ref": "docs/HARDWARE_ORACLE.md#measured-to-date-index-exact-cells-only-do-not-generalize",
+      "evidence_cases": ["div-*", "divu-*", "llsc-*", "mtic-*", "count-rate-*", "registry-close*"],
+      "measurement_note": "Measured by three 2026-12-22 PSP-3000 launches (system software 6.61, pspver recorded as 6.6.0; custom firmware ARK-5 5.2.0, operator-declared; PSPLink built from pspdev/psplinkusb 7a0035d9; boots 336, 338 and 340, XMB context, one launch per boot after the transport-write preflight) of commits f9cb9ff68 (the first two) and cd8d0a20f (the third), case cpu-edges: 37 records and the done record, identical in the three runs except the measured Count windows, all PASS, COMPLETE PASS, acceptance-eligible with 0 blockers each time. div by zero leaves HI = rs and LO 1 (rs negative) or 0xffffffff; divu by zero leaves HI = rs and LO 0xffff up to rs 0xffff, 0xffffffff from 0x10000; 0x80000000 / -1 leaves LO 0x80000000, HI 0. sc writes 1 after a store to the same or the next word and 0 after a syscall or a thread switch, 8 of 8 trials each. mtic 0 clears Status.IE by the next instruction and mfic then reads 0. COP0 Count advances once per CPU cycle at 222 and 333 MHz. sceRegCloseRegistry returns 0x80082715 for a closed and for a forged handle.",
+      "group": "cpu",
+      "source": "tests/fixtures/psp_oracle/probe_hle_issues.c",
+      "prx": "cpu_edges.prx",
+      "apis": ["kuKernelCall", "sceKernelCpuSuspendIntr", "sceKernelCpuResumeIntr", "sceKernelGetThreadId", "sceKernelDelayThread", "scePowerSetClockFrequency", "sceRegOpenRegistry", "sceRegCloseRegistry"],
+      "diagnostic_case_ids": ["cpu-edges"],
+      "case_ids": ["div-*", "divu-*", "llsc-*", "mtic-*", "count-rate-*", "registry-close*"],
+      "invariant": "Fixed-shape records; kernel mode reads COP0 and writes only the interrupt-enable word, restored within the same few instructions; the registry is opened in mode 1 and closed, never written; the CPU clock is restored.",
+      "issues": [3915],
+      "risk": "low; no hardware register, flash or registry write; no interrupt handler is installed",
+      "reset": "one PRX launch; a Nakagawa Link restart before the next launch"
     },
     {
       "id": "PSP-HLE-NICKNAME-001",

@@ -7,15 +7,19 @@
 // Derived from PPSSPP (https://github.com/hrydgard/ppsspp), GPL-2.0-or-later
 // Copyright (c) 2012- PPSSPP Project and contributors
 
-/* NP DRM: the sceNpDrm licensee key. Extracted from hle.c on 2026-10-31 (#307). */
+/* NP DRM: the sceNpDrm licensee key. Extracted from hle.c on 2026-10-31 (#307). Since
+ * 2026-12-19 (#5124) the PSP-EDAT data calls too: sceNpDrmEdataSetupKey and
+ * sceNpDrmEdataGetDataSize follow PPSSPP Core/HLE/scePspNpDrm_user.cpp at
+ * 101ac681742a484f8b0afdd6759d75af9040c27a (PPSSPP-derived, not PSP-measured). */
 
 #include "hle_internal.h"
 
 /* sceNpDrmSetLicenseeKey(const u8 key[16]) records the title's 16-byte licensee key for a later
  * sceNpDrmEdataSetupKey and returns 0; sceNpDrmClearLicenseeKey(void) forgets it and returns 0.
- * Recording the key is the whole contract of both calls: no key material ships with this project
- * and nothing here decrypts, so EdataSetupKey stays refused below. An unreadable key pointer
- * returns SCE_NPDRM_ERROR_INVALID_FILE (0x80550902), PPSSPP's choice, not measured. */
+ * An encrypted EDAT needs the key to have been set, as in PPSSPP; the data's own version key
+ * comes from the file (hle_io_edata_setup), so the recorded bytes are not used to decrypt. An
+ * unreadable key pointer returns SCE_NPDRM_ERROR_INVALID_FILE (0x80550902), PPSSPP's choice,
+ * not measured. */
 #define SR_NPDRM_LICENSEE_KEY_BYTES 16u
 static uint8_t s_npdrm_licensee_key[SR_NPDRM_LICENSEE_KEY_BYTES];
 static uint32_t s_npdrm_licensee_key_set = 0u;
@@ -31,6 +35,16 @@ static uint32_t h_NpDrmClearLicenseeKey(CpuState *s) {
     s_npdrm_licensee_key_set = 0u;
     return 0;
 }
+/* sceNpDrmEdataSetupKey(SceUID fd): decrypt the PSP-EDAT file open on fd in memory
+ * (hle_data.c, hle_io_edata_setup). A plain file is left as it is and returns 0. */
+static uint32_t h_NpDrmEdataSetupKey(CpuState *s) {
+    return hle_io_edata_setup(hle_io_guest_fd(A0), s_npdrm_licensee_key_set != 0u);
+}
+/* sceNpDrmEdataGetDataSize(SceUID fd): the size of the decrypted data, or of the file when it
+ * is plain, through sceIoIoctl's 0x04100010 as PPSSPP does. */
+static uint32_t h_NpDrmEdataGetDataSize(CpuState *s) {
+    return h_io_ioctl_args(hle_io_guest_fd(A0), 0x04100010u, 0u, 0u, 0u, 0u);
+}
 #ifdef SR_HLE_THREAD_SELFTEST
 uint32_t sr_hle_test_npdrm_licensee_key(uint8_t out[16]) {
     memcpy(out, s_npdrm_licensee_key, sizeof(s_npdrm_licensee_key));
@@ -45,8 +59,6 @@ uint32_t sr_hle_test_npdrm_licensee_key(uint8_t out[16]) {
 void hle_register_kernel_module_npdrm(void) {
     sr_hle_register(0xa1336091u, "sceNpDrmSetLicenseeKey", h_NpDrmSetLicenseeKey);
     sr_hle_register(0x9b745542u, "sceNpDrmClearLicenseeKey", h_NpDrmClearLicenseeKey);
-    /* No NP DRM key material is part of this project, so the edata key setup is refused. The
-     * module-from-buffer loader is not implemented, so its USB/WLAN variant is refused too. Both use
-     * SCE_KERNEL_ERROR_NOTIMP, the runtime's controlled refusal for kernel functions it does not provide. */
-    sr_hle_register_unsupported(0x08d98894u, "sceNpDrmEdataSetupKey", 0x80020002u);
+    sr_hle_register(0x08d98894u, "sceNpDrmEdataSetupKey", h_NpDrmEdataSetupKey);
+    sr_hle_register(0x219ef5ccu, "sceNpDrmEdataGetDataSize", h_NpDrmEdataGetDataSize);
 }

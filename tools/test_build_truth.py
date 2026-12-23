@@ -645,6 +645,26 @@ class Sdl3vkLinkDependencyTests(unittest.TestCase):
             definition = re.compile(rf"^\w[\w \t*]*\b{symbol}\s*\(", re.MULTILINE)
             self.assertRegex(service, definition, msg=symbol)
 
+    def test_the_dialog_renderer_selftest_links_the_movie_upscaler(self) -> None:
+        """#5115: gui.c calls the Anime4K pass (anime4k_create, _record, _stages_for, _destroy,
+        _parse_movie_mode). Its present selftest stubs them, but its dialog renderer build defines
+        no stubs, and SDL3VK_SRCS does not carry anime4k_pass.c, so the dialog selftest linked
+        only where --gc-sections dropped every caller (Linux) and failed on Windows. Its own
+        source list carries the pass, as RT_SRCS does."""
+        gui = (ROOT / "src" / "rt" / "gui.c").read_text(encoding="utf-8")
+        called = sorted(set(re.findall(r"\b(anime4k_\w+)\s*\(", gui)))
+        self.assertIn("anime4k_create", called)
+        dialog = gui[gui.index("#ifdef SR_GUI_DIALOG_RENDER_SELFTEST"):]
+        dialog = dialog[:dialog.index("#elif defined(SR_GUI_PRESENT_SELFTEST)")]
+        stubbed = [name for name in called if re.search(rf"^\w[\w \t*]*\b{name}\s*\([^;]*\{{", dialog, re.M)]
+        sources = [text for _, text in self.lines if re.match(r"\s*HLE_DIALOG_RENDER_SOURCES\s*:?=", text)]
+        self.assertEqual(len(sources), 1, sources)
+        if len(stubbed) != len(called):
+            self.assertIn("src/rt/gpu_sdl3vk/anime4k_pass.c", sources[0])
+        pass_source = (ROOT / "src" / "rt" / "gpu_sdl3vk" / "anime4k_pass.c").read_text(encoding="utf-8")
+        for name in called:
+            self.assertRegex(pass_source, rf"(?m)^\w[\w \t*]*\b{name}\s*\(", name)
+
     def test_sdl3vk_srcs_bundles_the_backend_with_its_policy(self) -> None:
         definitions = [
             text for _, text in self.lines if re.match(r"\s*SDL3VK_SRCS\s*:?=", text)

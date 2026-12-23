@@ -51,8 +51,14 @@
       they write; CMD4/CMD7 and kirk4/kirk7 share one CBC routine each.
     - 2026-11-19: CMD10 refuses an input shorter than the 0x90-byte CMD1
       header (KIRK_INVALID_SIZE) before it reads any header field.
+    - 2026-12-20 (#5126): kirk5 and kirk8, raw passes under the per-console
+      key of KIRK commands 5 and 8, derived from the user's own Fuse ID
+      (kirk_individual_key, seed 1, from PPSSPP v2.0's kirk_engine.c). With
+      no Fuse ID of the user's they refuse as CONTEXT_REQUIRED; the dispatch
+      still does not take commands 5 and 8.
 */
 
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -382,6 +388,100 @@ int kirk4(NkPspCtx *ctx, u8 *outbuff, const u8 *inbuff, size_t size, int keyId)
 int kirk7(NkPspCtx *ctx, u8 *outbuff, const u8 *inbuff, size_t size, int keyId)
 {
     return kirk_cbc_pass(ctx, outbuff, inbuff, size, keyId, 0);
+}
+
+/* The per-console key KIRK derives from the Fuse ID (#5126). Adapted from
+ * kirk_individual_key in PPSSPP v2.0's ext/libkirk/kirk_engine.c (the key mesh of
+ * psdevwiki's Kirk page): the Fuse ID, as eight big-endian bytes repeated to
+ * one block, is encrypted three times and decrypted three times under
+ * kirk.cmd16.key; the first result keys three rounds of three encryptions of
+ * the second, which make the mesh. Seed 1 (commands 5 and 8) is the mesh's
+ * second block encrypted once under its third. */
+int kirk_console_value_present(const NkPspCtx *ctx)
+{
+    const uint8_t *value = NULL;
+    size_t len = 0;
+    return ctx != NULL && ctx->ks != NULL &&
+           nk_keystore_get(ctx->ks, NK_PSP_CONSOLE_FUSE_ID, &value, &len) == 0 &&
+           len == NK_PSP_CONSOLE_FUSE_ID_BYTES;
+}
+
+static int kirk_console_key(NkPspCtx *ctx, u8 key_out[16])
+{
+    const uint8_t *fuse = NULL, *seed_key = NULL;
+    size_t fuse_len = 0, seed_len = 0;
+    u8 subkey_1[16], subkey_2[16], mesh[0x30];
+    AES_ctx aes;
+    int i, k;
+
+    if (ctx == NULL || ctx->ks == NULL ||
+        nk_keystore_get(ctx->ks, NK_PSP_CONSOLE_FUSE_ID, &fuse, &fuse_len) != 0) {
+        return nk_psp_fail(ctx, NK_PSP_ERR_CONTEXT, NULL,
+                           "KIRK commands 5 and 8 use the console's own key, "
+                           "which comes from its fuse ID; no Fuse ID of your "
+                           "own PSP is loaded, and Nakagawa never uses a default");
+    }
+    if (fuse_len != NK_PSP_CONSOLE_FUSE_ID_BYTES) {
+        return nk_psp_fail(ctx, NK_PSP_ERR_KEYFILE, NK_PSP_CONSOLE_FUSE_ID,
+                           "the console's Fuse ID must be %d bytes",
+                           NK_PSP_CONSOLE_FUSE_ID_BYTES);
+    }
+    int rc = nk_psp_need(ctx, "kirk.cmd16.key", &seed_key, &seed_len);
+    if (rc != NK_PSP_OK) return rc;
+    if (seed_len != 16) {
+        return nk_psp_fail(ctx, NK_PSP_ERR_KEYFILE, "kirk.cmd16.key",
+                           "key entry kirk.cmd16.key must be 16 bytes");
+    }
+    for (i = 0; i < 16; i++) subkey_1[i] = subkey_2[i] = fuse[i % 8];
+    AES_set_key(&aes, seed_key, 128);
+    for (i = 0; i < 3; i++) {
+        AES_encrypt(&aes, subkey_1, subkey_1);
+        AES_decrypt(&aes, subkey_2, subkey_2);
+    }
+    AES_set_key(&aes, subkey_1, 128);
+    for (i = 0; i < 3; i++) {
+        for (k = 0; k < 3; k++) AES_encrypt(&aes, subkey_2, subkey_2);
+        memcpy(mesh + i * 16, subkey_2, 16);
+    }
+    AES_set_key(&aes, mesh + 0x20, 128);
+    AES_encrypt(&aes, mesh + 0x10, key_out);
+    nk_secure_zero(subkey_1, sizeof(subkey_1));
+    nk_secure_zero(subkey_2, sizeof(subkey_2));
+    nk_secure_zero(mesh, sizeof(mesh));
+    nk_secure_zero(&aes, sizeof(aes));
+    return NK_PSP_OK;
+}
+
+static int kirk_console_pass(NkPspCtx *ctx, u8 *outbuff, const u8 *inbuff,
+                             size_t size, int encrypt)
+{
+    u8 key[16];
+    AES_ctx aesKey;
+    if (size == 0 || (size & 15u) != 0 || size > INT_MAX) {
+        return nk_psp_fail(ctx, NK_PSP_ERR_INTERNAL, NULL,
+                           "empty or unaligned KIRK pass (%u bytes)", (unsigned)size);
+    }
+    int rc = kirk_console_key(ctx, key);
+    if (rc != NK_PSP_OK) return rc;
+    AES_set_key(&aesKey, key, 128);
+    if (encrypt) {
+        AES_cbc_encrypt(&aesKey, inbuff, outbuff, (int)size);
+    } else {
+        AES_cbc_decrypt(&aesKey, inbuff, outbuff, (int)size);
+    }
+    nk_secure_zero(key, sizeof(key));
+    nk_secure_zero(&aesKey, sizeof(aesKey));
+    return NK_PSP_OK;
+}
+
+int kirk5(NkPspCtx *ctx, u8 *outbuff, const u8 *inbuff, size_t size)
+{
+    return kirk_console_pass(ctx, outbuff, inbuff, size, 1);
+}
+
+int kirk8(NkPspCtx *ctx, u8 *outbuff, const u8 *inbuff, size_t size)
+{
+    return kirk_console_pass(ctx, outbuff, inbuff, size, 0);
 }
 
 /* KIRK command 0x0B: SHA-1 over the payload following the 4-byte header;

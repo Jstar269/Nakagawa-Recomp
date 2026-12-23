@@ -14,6 +14,10 @@
  *   - ext/libkirk/amctrl.c (amctrl.prx reverse engineering by tpu, shipped
  *     in PPSSPP without its own notice): the loc_1CD4, loc_1CE4 and loc_1CF4
  *     constants for PSN UMD images and PGD, and dnas_key1A90 for PGD flag 2.
+ * Added 2026-12-20 (#5126) from PPSSPP v2.0
+ * (30ac244e064748164c2ea4a135a597761aa1ab63), ext/libkirk/kirk_engine.c: kirk16_key
+ * and keyvault row 0x3A, which console-bound DRM BB (MAC and cipher type 2) needs with
+ * the user's own Fuse ID. No console value is in this file.
  * Modified for this project: written as C data in one table, recipes that
  * share a tag merged into one entry, and these entries left out (each named
  * in src/core/PROVENANCE.md):
@@ -37,8 +41,7 @@
  *   - the type-3 DRM BB patch tag, the SPRX decrypt-mode pad and the KIRK
  *     command-2 results, which need the installing console's context;
  *   - from the game tables, every KIRK value no game recipe or the
- *     amctrl subset uses (curve 2,
- *     the signing key, the remaining keyvault rows), and amctrl's fixed-key
+ *     amctrl subset uses (curve 2, the remaining keyvault rows), and amctrl's fixed-key
  *     tables for sceNpDrmGetFixedKey (key_357C, key_363C) and PGD flag 1
  *     (dnas_key1AA0), which the disc reader never selects.
  */
@@ -224,6 +227,11 @@ static const u32 g_key_GAMESHARE2xx[] = {
 static const u8 kirk1_key[] = {
     0x98, 0xC9, 0x40, 0x97, 0x5C, 0x1D, 0x10, 0xE8, 0x7F, 0xE6, 0x0E, 0xA3, 0xFD, 0x03, 0xA8, 0xBA,
 };
+/* KIRK's per-console key seed (kirk16_key, PPSSPP v2.0's kirk_engine.c): with the
+ * user's own Fuse ID it gives the key of KIRK commands 5 and 8 (#5126). */
+static const u8 kirk16_key[] = {
+    0x47, 0x5E, 0x09, 0xF4, 0xA2, 0x37, 0xDA, 0x9B, 0xEF, 0xFF, 0x3B, 0xC0, 0x77, 0x14, 0x3D, 0x8A,
+};
 static const u8 ec_p[] = {
     0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x01, 0xFF, 0xFF, 0xFF, 0xFF,
     0xFF, 0xFF, 0xFF, 0xFF,
@@ -261,6 +269,10 @@ static const u8 keyvault_38[] = {
 };
 static const u8 keyvault_39[] = {
     0xC4, 0x3B, 0xB6, 0xD6, 0x53, 0xEE, 0x67, 0x49, 0x3E, 0xA9, 0x5F, 0xBC, 0x0C, 0xED, 0x6F, 0x8A,
+};
+/* Row 0x3A: the DRM BB MAC of type 2 (#5126, PPSSPP v2.0's kirk_engine.c). */
+static const u8 keyvault_3A[] = {
+    0x2C, 0xC3, 0xCF, 0x8C, 0x28, 0x78, 0xA5, 0xA6, 0x63, 0xE2, 0xAF, 0x2D, 0x71, 0x5E, 0x86, 0xBA,
 };
 static const u8 keyvault_40[] = {
     0x28, 0x24, 0xF9, 0x10, 0x1B, 0x8D, 0x0F, 0x7B, 0x6E, 0xB2, 0x63, 0xB5, 0xB5, 0x5B, 0x2E, 0xBB,
@@ -426,6 +438,7 @@ const size_t nk_psp_disc_library_tag_count =
 
 const NkPspBuiltinValue nk_psp_builtin_values[] = {
     {"kirk.cmd1.key", kirk1_key, sizeof(kirk1_key)},
+    {"kirk.cmd16.key", kirk16_key, sizeof(kirk16_key)},
     {"kirk.ecdsa.p", ec_p, sizeof(ec_p)},
     {"kirk.ecdsa.a", ec_a, sizeof(ec_a)},
     {"kirk.ecdsa.b1", ec_b1, sizeof(ec_b1)},
@@ -436,6 +449,7 @@ const NkPspBuiltinValue nk_psp_builtin_values[] = {
     {"kirk.ecdsa.py1", Py1, sizeof(Py1)},
     {"kirk.keyvault.56", keyvault_38, sizeof(keyvault_38)},
     {"kirk.keyvault.57", keyvault_39, sizeof(keyvault_39)},
+    {"kirk.keyvault.58", keyvault_3A, sizeof(keyvault_3A)},
     {"kirk.keyvault.64", keyvault_40, sizeof(keyvault_40)},
     {"kirk.keyvault.66", keyvault_42, sizeof(keyvault_42)},
     {"kirk.keyvault.67", keyvault_43, sizeof(keyvault_43)},

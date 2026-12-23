@@ -220,9 +220,16 @@ format-portability-check:
 # Only the flight recorder embeds the reproducible build identity. A stamp named
 # after the identity makes flight_recorder.o rebuild when the commit or
 # SOURCE_DATE_EPOCH changes, without touching the other runtime objects.
-FLIGHT_IDENTITY_STAMP := $(BUILD_DIR)/.flight-identity-$(or $(SR_SOURCE_COMMIT),none)-$(or $(SR_SOURCE_DATE_EPOCH),none)
-$(FLIGHT_IDENTITY_STAMP):
-	@"$(PYTHON)" -c "from pathlib import Path; p = Path(r'$@'); p.parent.mkdir(parents=True, exist_ok=True); [s.unlink() for s in p.parent.glob('.flight-identity-*') if s != p]; p.touch()"
+# The stamp is one of the profile stamps that mk/housekeeping.mk includes as a
+# generated makefile, and a new identity's stamp deletes both recorder objects
+# (#4889). As a plain prerequisite it did nothing: `.SECONDARY:` with no names
+# (mk/public_targets.mk) makes a missing prerequisite with no prerequisites of
+# its own count as made, so an incremental build kept the recorder of the last
+# identity.
+FLIGHT_IDENTITY := $(or $(SR_SOURCE_COMMIT),none)-$(or $(SR_SOURCE_DATE_EPOCH),none)
+FLIGHT_IDENTITY_STAMP := $(BUILD_DIR)/.flight-identity-$(FLIGHT_IDENTITY)
+$(FLIGHT_IDENTITY_STAMP): $(BUILD_PROFILE_TOOL)
+	"$(PYTHON)" $(BUILD_PROFILE_TOOL) stamp --output "$@" --stale-glob ".flight-identity-*" --value "$(FLIGHT_IDENTITY)" --invalidate "$(BUILD_DIR)/flight_recorder.o" --invalidate "$(PORTABLE_CORE_DIR)/flight_recorder.o"
 
 # Explicit rules (not target-specific variables, which would also leak into the
 # runtime-profile stamp prerequisite and record a different CFLAGS than it hashes).
@@ -505,6 +512,12 @@ $(PLAYER_UI_TEST_EXE): $(PLAYER_SRCS) $(PLAYER_UI_TEST_OBJS) $(PLAYER_UI_TEST_DE
 	$(file >$(PLAYER_UI_TEST_LINK_RSP),$(subst \,/,$(PLAYER_UI_TEST_OBJS) $(PLAYER_LINK_SRCS)))
 	$(CC) $(RUNTIME_OPT) -Wall -Wextra -DNK_PLAYER_UI_REGRESSION_TEST $(PLAYER_NK_UI_DEFS) \
 		$(PLAYER_UI_TEST_LINK_FLAGS) @$(PLAYER_UI_TEST_LINK_RSP) $(PLAYER_UI_TEST_SUPPORT) $(REPRODUCIBLE_LINK_FLAG) -o $@
+# The build-tools tests run this player with an empty PATH to hide the host's tools, so on
+# Windows it finds SDL3 and its closure only in its own folder: stage them there, as the player
+# target does (#5295). Elsewhere the system loader finds them without PATH.
+ifeq ($(OS),Windows_NT)
+	"$(PYTHON)" tools/stage_runtime_dlls.py --target $(patsubst %/,%,$(dir $@)) --include-ui-fonts --refresh
+endif
 
 $(PLAYER_UI_PSEUDO_CATALOG): src/ui/nk_ui_text.h tests/native/test_player_ui.py
 	"$(PYTHON)" tests/native/test_player_ui.py --write-pseudo-catalog "$@"

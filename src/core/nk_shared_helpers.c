@@ -679,6 +679,24 @@ static int savedata_event_hex(char c) {
     return -1;
 }
 
+static bool local_play_room_event_is(const char *line, const char *event) {
+    const size_t n = strlen(event);
+    if (strncmp(line, event, n) != 0) return false;
+    const char *rest = line + n;
+    if (!*rest) return true;
+    if (strncmp(rest, " t_ns=", 6u) != 0) return false;
+    rest += 6u;
+    const size_t digits = strspn(rest, "0123456789");
+    return digits > 0u && !rest[digits];
+}
+
+int nk_local_play_room_event_parse(const char *line) {
+    if (!line) return -1;
+    if (local_play_room_event_is(line, NK_LOCAL_PLAY_ROOM_OPEN_EVENT)) return 1;
+    if (local_play_room_event_is(line, NK_LOCAL_PLAY_ROOM_CLOSED_EVENT)) return 0;
+    return -1;
+}
+
 size_t nk_savedata_event_format(NkSavedataEvent kind, const char *name, unsigned long refused,
                                 char *out, size_t out_size) {
     static const char hex[] = "0123456789ABCDEF";

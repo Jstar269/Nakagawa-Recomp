@@ -143,6 +143,7 @@ class PinTests(unittest.TestCase):
             self.assertFalse(cfg.src.exists())
 
     def test_the_pin_names_one_release(self) -> None:
+        self.assertEqual(toolchain.LLVM_TARBALL, "llvm-project-23.1.8.src.tar.xz")
         self.assertRegex(toolchain.LLVM_SHA256, r"^[0-9a-f]{64}$")
         self.assertIn(f"llvmorg-{toolchain.LLVM_VERSION}/", toolchain.LLVM_URL)
         self.assertTrue(toolchain.LLVM_URL.endswith(toolchain.LLVM_TARBALL))
@@ -347,8 +348,8 @@ def _python_release(path: Path, *, extra: dict[str, bytes] | None = None, link: 
 class PythonTests(unittest.TestCase):
     def test_python_is_the_pinned_official_release(self) -> None:
         self.assertRegex(toolchain.PYTHON_SHA256, r"^[0-9a-f]{64}$")
-        self.assertEqual(toolchain.PYTHON_URL, "https://www.python.org/ftp/python/3.15.2/"
-                         "python-3.15.2-aarch64-linux-android.tar.gz")
+        self.assertEqual(toolchain.PYTHON_URL, "https://www.python.org/ftp/python/3.15.3/"
+                         "python-3.15.3-aarch64-linux-android.tar.gz")
         for _name, digest, url in toolchain.PYTHON_NOTICES:
             self.assertRegex(digest, r"^[0-9a-f]{64}$")
             self.assertTrue(url.startswith("https://"))

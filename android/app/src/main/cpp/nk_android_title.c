@@ -34,6 +34,12 @@
  * See nk_platform_spawn_process in src/core/nk_platform_posix.c for the launcher side.
  */
 
+#if !defined(_WIN32)
+/* setenv(), O_NOFOLLOW and O_CLOEXEC are POSIX.1-2008: a strict -std=c11 compile on Linux, as
+   contrib-check's, declares them only with this. */
+#define _POSIX_C_SOURCE 200809L
+#endif
+
 #include "nk_platform.h"
 
 #if defined(__ANDROID__)
@@ -87,10 +93,17 @@ static void write_number_file(const char *env_name, long value) {
     if (!path || !path[0]) return;
     int length = snprintf(text, sizeof(text), "%ld\n", value);
     if (length <= 0) return;
-    /* Written to a temporary name and renamed, so the launcher never reads half a number. */
+    /* Written to a temporary name and renamed, so the launcher never reads half a number. The
+       temporary file is always a new one: a link or file left at its name is removed first, and
+       O_EXCL with O_NOFOLLOW never writes through one put there meanwhile. */
     char temp[1024];
     if (snprintf(temp, sizeof(temp), "%s.tmp", path) >= (int)sizeof(temp)) return;
-    int fd = open(temp, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    (void)unlink(temp);
+    int flags = O_WRONLY | O_CREAT | O_EXCL;
+#if !defined(_WIN32)
+    flags |= O_NOFOLLOW | O_CLOEXEC;   /* MinGW, which the strict syntax check also uses, has neither */
+#endif
+    int fd = open(temp, flags, 0600);
     if (fd < 0) return;
     ssize_t written = write(fd, text, (size_t)length);
     close(fd);
@@ -121,6 +134,24 @@ static void set_project_font_default(void) {
         return;
     }
     set_env_default("SR_FONTDIR", font_dir);
+}
+
+/* The performance counters (SR_PERF, src/rt/perf.c) for a title started from the app (#5088). In-app
+   Play names a fixed set of variables (nk_launch.c), so only a title started through adb with
+   SR_PERF could print the PERF lines. A file named perf-counters in the app's data folder
+   (NK_ANDROID_DATA_DIR, files/Nakagawa) turns them on for every title started while it is there;
+   a debug build lets adb create it (docs/ANDROID_DEVELOPMENT.md). The counters go where the title's
+   other output goes, the system log and the run log. Off without the file, and a value the launch
+   or the process set is kept, so SR_PERF=0 turns them off for one run. Called once the log is open,
+   so the log says why they are on. */
+static void set_perf_counters_default(void) {
+    const char *data_dir = getenv("NK_ANDROID_DATA_DIR");
+    char marker[1100];
+    if (!data_dir || !data_dir[0] || getenv("SR_PERF")) return;
+    int written = snprintf(marker, sizeof(marker), "%s/perf-counters", data_dir);
+    if (written <= 0 || (size_t)written >= sizeof(marker) || access(marker, F_OK) != 0) return;
+    set_env_default("SR_PERF", "1");
+    fprintf(stderr, "nk_android_title: performance counters on (SR_PERF=1): %s is there\n", marker);
 }
 
 /* The last step before the process ends: the log is drained first, so the launcher, which takes
@@ -191,5 +222,6 @@ __attribute__((visibility("default"))) int nk_android_title_main(int argc, char 
     set_env_default("SR_GPU_GE", NK_PLAY_GPU_GE);
     set_project_font_default();
     (void)nk_platform_host_startup("nakagawa-title");
+    set_perf_counters_default();
     __wrap_exit(main(argc, argv));
 }

@@ -18,6 +18,9 @@
 #define _FILE_OFFSET_BITS 64
 
 #include "nk_platform.h"
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+#include "nk_launch.h"
+#endif
 #include "nk_data_migrate.h"
 #include "nk_types.h"
 #include <errno.h>
@@ -136,6 +139,11 @@ bool nk_platform_dir_exists(const char *path) {
     return S_ISDIR(st.st_mode);
 }
 
+bool nk_platform_dir_usable(const char *path) {
+    return nk_platform_dir_exists(path) &&
+           (access(path, R_OK | W_OK | X_OK) == 0 || errno != EACCES);
+}
+
 bool nk_platform_path_missing(const char *path) {
     struct stat st;
     if (!path || !*path) return false;
@@ -170,28 +178,6 @@ NkEntryKind nk_platform_inspect_entry(const char *path, uint64_t *size) {
 
 NkEntryKind nk_platform_inspect_target(const char *path, uint64_t *size) {
     return inspect_entry_posix(path, size, true);
-}
-
-static bool tree_size_posix(const char *path, uint64_t *bytes) {
-    uint64_t size;
-    NkEntryKind kind = nk_platform_inspect_entry(path, &size);
-    if (kind == NK_ENTRY_FILE) *bytes += size;
-    if (kind != NK_ENTRY_DIRECTORY) return kind != NK_ENTRY_UNKNOWN;
-    DIR *dir = opendir(path);
-    if (!dir) return false;
-    struct dirent *ent;
-    bool ok = true;
-    while ((ent = readdir(dir)) != NULL) {
-        if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
-        char child[4096];
-        int n = snprintf(child, sizeof(child), "%s/%s", path, ent->d_name);
-        if (n < 0 || (size_t)n >= sizeof(child) || !tree_size_posix(child, bytes)) {
-            ok = false;
-            break;
-        }
-    }
-    closedir(dir);
-    return ok;
 }
 
 static bool remove_tree_posix(const char *path) {
@@ -250,19 +236,149 @@ static bool tree_walk_top(const char *path, const char *skip_child,
     return ok;
 }
 
-static bool tree_size_step(const char *path, void *ctx) {
-    return tree_size_posix(path, (uint64_t *)ctx);
-}
-
 static bool remove_tree_step(const char *path, void *ctx) {
     (void)ctx;
     return remove_tree_posix(path);
 }
 
+/* One walk of nk_platform_tree_tally: the folder it is in, one path cut back
+   after each level. */
+typedef struct {
+    NkTreeTally *tally;
+    char path[4096];
+    size_t top_length;
+    const char *skip_child;
+    uint32_t walk;
+    bool ok;
+} TreeTallyWalk;
+
+static bool tree_tally_add(NkTreeTally *tally, const NkTreeName *name) {
+    if (tally->count == tally->capacity) {
+        size_t capacity = tally->capacity ? tally->capacity * 2u : 256u;
+        NkTreeName *grown = (NkTreeName *)realloc(tally->names, capacity * sizeof(*grown));
+        if (!grown) return false;
+        tally->names = grown;
+        tally->capacity = capacity;
+    }
+    tally->names[tally->count++] = *name;
+    tally->name_bytes += name->bytes;
+    return true;
+}
+
+/* An entry the listing cannot size counts as nothing. */
+static bool tree_tally_skipped(const char *name, void *ctx) {
+    (void)name;
+    (void)ctx;
+    return true;
+}
+
+static bool tree_tally_entry(const NkDirSizedEntry *entry, void *ctx) {
+    TreeTallyWalk *w = (TreeTallyWalk *)ctx;
+    size_t length = strlen(w->path);
+    int n;
+    if (entry->kind == NK_DIR_ENTRY_LINK ||
+        (length == w->top_length && w->skip_child && strcmp(entry->name, w->skip_child) == 0))
+        return true;
+    if (entry->kind == NK_DIR_ENTRY_FILE) {
+        NkTreeName name = {entry->volume, entry->id_high, entry->id_low, entry->bytes,
+                           entry->links, w->walk};
+        w->ok = tree_tally_add(w->tally, &name);
+        return w->ok;
+    }
+    n = snprintf(w->path + length, sizeof(w->path) - length, "/%s", entry->name);
+    w->ok = n > 0 && (size_t)n < sizeof(w->path) - length &&
+            nk_platform_list_dir_sized(w->path, tree_tally_entry, tree_tally_skipped, w) && w->ok;
+    w->path[length] = '\0';
+    return w->ok;
+}
+
+bool nk_platform_tree_tally(NkTreeTally *tally, const char *path, const char *skip_child,
+                            uint32_t walk) {
+    uint64_t size = 0u;
+    NkEntryKind kind;
+    size_t count;
+    uint64_t name_bytes;
+    bool ok;
+    if (!tally || !path || !*path || walk >= 32u) return false;
+    count = tally->count;
+    name_bytes = tally->name_bytes;
+    kind = nk_platform_inspect_entry(path, &size);
+    if (kind == NK_ENTRY_FILE) {
+        NkTreeName name = {0u, 0u, 0u, size, 0u, walk};
+        ok = tree_tally_add(tally, &name);
+    } else if (kind == NK_ENTRY_DIRECTORY) {
+        TreeTallyWalk w;
+        int n = snprintf(w.path, sizeof(w.path), "%s", path);
+        w.tally = tally;
+        w.top_length = n > 0 ? (size_t)n : 0u;
+        w.skip_child = skip_child;
+        w.walk = walk;
+        w.ok = true;
+        ok = n > 0 && (size_t)n < sizeof(w.path) &&
+             nk_platform_list_dir_sized(w.path, tree_tally_entry, tree_tally_skipped, &w) && w.ok;
+    } else {
+        ok = kind != NK_ENTRY_UNKNOWN;
+    }
+    if (!ok) {
+        tally->count = count;
+        tally->name_bytes = name_bytes;
+    }
+    return ok;
+}
+
+static bool tree_name_identified(const NkTreeName *name) {
+    return (name->volume | name->id_high | name->id_low) != 0u;
+}
+
+static int tree_name_order(const void *a, const void *b) {
+    const NkTreeName *x = (const NkTreeName *)a, *y = (const NkTreeName *)b;
+    if (x->volume != y->volume) return x->volume < y->volume ? -1 : 1;
+    if (x->id_high != y->id_high) return x->id_high < y->id_high ? -1 : 1;
+    if (x->id_low != y->id_low) return x->id_low < y->id_low ? -1 : 1;
+    return 0;
+}
+
+/* The names of one file sort next to each other. A name with no identity is a
+   file of its own. */
+void nk_platform_tree_tally_files(NkTreeTally *tally, NkTreeFileFn fn, void *ctx) {
+    if (!tally || !fn) return;
+    if (tally->count > 1u) qsort(tally->names, tally->count, sizeof(*tally->names), tree_name_order);
+    for (size_t i = 0u; i < tally->count;) {
+        const NkTreeName *file = &tally->names[i];
+        uint32_t walks = 0u, names = 0u, links = 0u;
+        do {
+            walks |= 1u << tally->names[i].walk;
+            if (tally->names[i].links > links) links = tally->names[i].links;
+            ++names;
+            ++i;
+        } while (i < tally->count && tree_name_identified(file) &&
+                 tree_name_order(file, &tally->names[i]) == 0);
+        fn(file->bytes, walks, links == 0u || names >= links, ctx);
+    }
+}
+
+void nk_platform_tree_tally_free(NkTreeTally *tally) {
+    if (!tally) return;
+    free(tally->names);
+    memset(tally, 0, sizeof(*tally));
+}
+
+static void tree_size_file(uint64_t bytes, uint32_t walks, bool every_name, void *ctx) {
+    (void)walks;
+    (void)every_name;
+    *(uint64_t *)ctx += bytes;
+}
+
 bool nk_platform_tree_size(const char *path, const char *skip_child, uint64_t *out_bytes) {
+    NkTreeTally tally;
+    bool ok;
     if (!out_bytes) return false;
     *out_bytes = 0;
-    return tree_walk_top(path, skip_child, tree_size_step, out_bytes, NULL);
+    memset(&tally, 0, sizeof(tally));
+    ok = nk_platform_tree_tally(&tally, path, skip_child, 0u);
+    if (ok) nk_platform_tree_tally_files(&tally, tree_size_file, out_bytes);
+    nk_platform_tree_tally_free(&tally);
+    return ok;
 }
 
 bool nk_platform_remove_tree(const char *path, const char *skip_child) {
@@ -373,6 +489,7 @@ bool nk_platform_list_dir_sized(const char *dir, NkDirSizedFn fn, NkDirFileFn sk
             entry.bytes = st.st_size > 0 ? (uint64_t)st.st_size : 0u;
             entry.volume = (uint64_t)st.st_dev;
             entry.id_low = (uint64_t)st.st_ino;
+            entry.links = st.st_nlink > UINT32_MAX ? UINT32_MAX : (uint32_t)st.st_nlink;
         } else if (sized && S_ISDIR(st.st_mode)) {
             entry.kind = NK_DIR_ENTRY_DIR;
         } else if (sized && S_ISLNK(st.st_mode)) {
@@ -459,22 +576,28 @@ bool nk_platform_mkdir_p(const char *dir_path) {
     if (!dir_path || !*dir_path) return false;
     char tmp[1024];
     size_t len = strlen(dir_path);
-    if (len >= sizeof(tmp)) return false;
+    if (len >= sizeof(tmp)) {
+        errno = ENAMETOOLONG;
+        return false;
+    }
     memcpy(tmp, dir_path, len + 1);
 
+    /* The first missing folder that could not be made is why the rest could not. */
+    int cause = 0;
     for (char *p = tmp + 1; *p; p++) {
         if (*p == '/') {
             *p = '\0';
-            if (mkdir(tmp, 0755) != 0 && errno != EEXIST) {
-                /* Ignore error if directory already exists */
+            if (mkdir(tmp, 0755) != 0 && errno != EEXIST && cause == 0) {
+                int failed = errno;
+                if (!nk_platform_dir_exists(tmp)) cause = failed;
             }
             *p = '/';
         }
     }
-    if (mkdir(tmp, 0755) != 0 && errno != EEXIST) {
-        /* check exists */
-    }
-    return nk_platform_dir_exists(dir_path);
+    if (mkdir(tmp, 0755) != 0 && cause == 0) cause = errno;
+    if (nk_platform_dir_exists(dir_path)) return true;
+    if (cause != 0) errno = cause;
+    return false;
 }
 
 bool nk_platform_mkdir_p_private(const char *dir_path) {
@@ -1317,17 +1440,48 @@ bool nk_platform_get_personal_dir(NkPersonalDir which, char *out_path, size_t ma
  * (nk_platform_spawn_tool), are ordinary forked children; these posix_child_* functions are the
  * one implementation of starting, polling, waiting for, ending and closing them. */
 
+/* A descriptor the forked child keeps or moves onto standard input, output or error must not
+ * itself be one of them. A player started with any of the three closed gets 0, 1 or 2 back
+ * for the next file it opens, and the child's dup2 onto one of them would then replace a
+ * descriptor it still needs: the unpacker's verified archive on 2, say, overwritten by the
+ * log before it became standard input, or the log closed again after it was moved onto 2.
+ * The parent therefore moves each such descriptor to 3 or above before fork. The copy is
+ * close-on-exec from the same call, so no other thread's child inherits it. A descriptor
+ * this file opened (owned) is closed once copied; the caller's own stays open. Returns
+ * false with errno set. */
+static bool posix_fd_above_standard(int fd, int *out_fd, bool owned) {
+    *out_fd = fd;
+    if (fd < 0 || fd > STDERR_FILENO) return true;
+    int copy = fcntl(fd, F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
+    if (copy < 0) return false;
+    if (owned) close(fd);
+    *out_fd = copy;
+    return true;
+}
+
 /* The pipe a forked child reports a failed set-up or exec through. Both ends close on exec,
  * so the parent's read sees end-of-file once the program has started. On Linux and Android
  * pipe2 sets that in the same call, so no other thread's child can inherit the write end
- * and hold the parent's read open; elsewhere (macOS) the flag is set right after. */
+ * and hold the parent's read open; elsewhere (macOS) the flag is set right after. Both ends
+ * sit above the standard descriptors, out of reach of the child's redirection. */
 static int posix_status_pipe(int fds[2]) {
+    bool made = false;
 #if defined(__linux__) && defined(SYS_pipe2)
-    if (syscall(SYS_pipe2, fds, O_CLOEXEC) == 0) return 0;
-    if (errno != ENOSYS) return -1;
+    if (syscall(SYS_pipe2, fds, O_CLOEXEC) == 0) made = true;
+    else if (errno != ENOSYS) return -1;
 #endif
-    if (pipe(fds) != 0) return -1;
-    if (fcntl(fds[0], F_SETFD, FD_CLOEXEC) != 0 || fcntl(fds[1], F_SETFD, FD_CLOEXEC) != 0) {
+    if (!made) {
+        if (pipe(fds) != 0) return -1;
+        if (fcntl(fds[0], F_SETFD, FD_CLOEXEC) != 0 || fcntl(fds[1], F_SETFD, FD_CLOEXEC) != 0) {
+            int saved = errno;
+            close(fds[0]);
+            close(fds[1]);
+            errno = saved;
+            return -1;
+        }
+    }
+    if (!posix_fd_above_standard(fds[0], &fds[0], true) ||
+        !posix_fd_above_standard(fds[1], &fds[1], true)) {
         int saved = errno;
         close(fds[0]);
         close(fds[1]);
@@ -1355,24 +1509,36 @@ static bool posix_child_spawn(
     const char *output_log_path,
     NkProcessPriority priority,
     int inherited_lock_fd,
+    int input_fd,
     NkProcessHandle *out_process
 ) {
     if (!executable_path || !out_process) return false;
     memset(out_process, 0, sizeof(*out_process));
 
+    /* The log, the input and the status pipe all reach the child above the standard
+       descriptors (posix_fd_above_standard), so moving one onto 0, 1 or 2 never replaces
+       another. child_input is input_fd, or this call's own copy of it. */
     int output_fd = -1;
     if (output_log_path && output_log_path[0]) {
-        output_fd = open(output_log_path, O_WRONLY | O_CREAT | O_APPEND, 0600);
-        if (output_fd < 0) {
+        int opened = open(output_log_path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
+        if (opened < 0 || !posix_fd_above_standard(opened, &output_fd, true)) {
             out_process->spawn_error = errno;
+            if (opened >= 0) close(opened);
             return false;
         }
+    }
+    int child_input = -1;
+    if (input_fd >= 0 && !posix_fd_above_standard(input_fd, &child_input, false)) {
+        out_process->spawn_error = errno;
+        if (output_fd >= 0) close(output_fd);
+        return false;
     }
 
     int status_pipe[2];
     if (posix_status_pipe(status_pipe) != 0) {
         out_process->spawn_error = errno;
         if (output_fd >= 0) close(output_fd);
+        if (child_input != input_fd) close(child_input);
         return false;
     }
 
@@ -1380,6 +1546,7 @@ static bool posix_child_spawn(
     if (pid < 0) {
         out_process->spawn_error = errno;
         if (output_fd >= 0) close(output_fd);
+        if (child_input != input_fd) close(child_input);
         close(status_pipe[0]);
         close(status_pipe[1]);
         return false;
@@ -1434,6 +1601,16 @@ static bool posix_child_spawn(
             }
         }
 
+        char * const default_argv[] = { (char *)executable_path, NULL };
+        char * const *exec_argv = argv ? (char * const *)argv : default_argv;
+        if (child_input >= 0) {
+            if (dup2(child_input, STDIN_FILENO) < 0 || fcntl(STDIN_FILENO, F_SETFD, 0) < 0) {
+                posix_child_fail(status_pipe[1]);
+            }
+            execve(executable_path, exec_argv, (char *const *)envp);
+            posix_child_fail(status_pipe[1]);
+        }
+
         /* If custom envp provided, apply it. The entries are const (callers pass
          * string literals), so the name is copied out rather than split in place. */
         if (envp) {
@@ -1455,15 +1632,13 @@ static bool posix_child_spawn(
             }
         }
 
-        char * const default_argv[] = { (char *)executable_path, NULL };
-        char * const *exec_argv = argv ? (char * const *)argv : default_argv;
-
         execv(executable_path, exec_argv);
         posix_child_fail(status_pipe[1]);
     }
 
     close(status_pipe[1]);
     if (output_fd >= 0) close(output_fd);
+    if (child_input != input_fd) close(child_input);
 
     /* Parent process: close race by setting child's process group */
     (void)setpgid(pid, pid);
@@ -1650,8 +1825,13 @@ static void posix_child_terminate(NkProcessHandle *process) {
     if (!process->is_active && kill(-pid, 0) != 0) return;
 
     if (kill(-pid, SIGTERM) != 0 && errno != ESRCH) {
-        /* Not ours to signal; there is nothing useful left to do. */
-        process->is_active = false;
+        /* The host refused the signal (EPERM from a sandbox or a policy), so the child was
+           not seen to end. is_active stays as it was, as a timeout leaves it: clearing it
+           here reported a build that may still be running as ended, and its caller dropped
+           the handle and the guard on the build tools with it (#4613). */
+        int saved = errno;
+        fprintf(stderr, "[PLATFORM] PROCESS_STOP_REFUSED: process %ld was not stopped: %s\n",
+                (long)pid, strerror(saved));
         return;
     }
 
@@ -1711,7 +1891,7 @@ bool nk_platform_spawn_process(const char *executable_path, const char * const *
                                const char * const *envp, const char *working_directory,
                                const char *output_log_path, NkProcessHandle *out_process) {
     return posix_child_spawn(executable_path, argv, envp, working_directory, output_log_path,
-                             NK_PROCESS_PRIORITY_NORMAL, -1, out_process);
+                             NK_PROCESS_PRIORITY_NORMAL, -1, -1, out_process);
 }
 
 bool nk_platform_spawn_locked_process(const char *executable_path,
@@ -1720,7 +1900,7 @@ bool nk_platform_spawn_locked_process(const char *executable_path,
                                       const NkFileLock *lock, NkProcessHandle *out_process) {
     if (!lock || !lock->held || lock->fd < 0) return false;
     return posix_child_spawn(executable_path, argv, envp, working_directory, output_log_path,
-                             NK_PROCESS_PRIORITY_NORMAL, lock->fd, out_process);
+                             NK_PROCESS_PRIORITY_NORMAL, lock->fd, -1, out_process);
 }
 
 /* The child keeps a duplicate of the locked descriptor across exec (nk_platform.h). */
@@ -1735,23 +1915,46 @@ bool nk_platform_spawn_process_at_priority(const char *executable_path, const ch
                                            NkProcessPriority priority,
                                            NkProcessHandle *out_process) {
     return posix_child_spawn(executable_path, argv, envp, working_directory, output_log_path,
-                             priority, -1, out_process);
+                             priority, -1, -1, out_process);
 }
 
 /* Every desktop program is an ordinary child, a tool included (nk_platform.h). */
 bool nk_platform_spawn_tool(const char *executable_path, const char * const *argv,
                             const char * const *envp, const char *working_directory,
                             const char *output_log_path, NkProcessHandle *out_process) {
-    return posix_child_spawn(executable_path, argv, envp, working_directory, output_log_path,
-                             NK_PROCESS_PRIORITY_NORMAL, -1, out_process);
+    return nk_platform_spawn_tool_at_priority(executable_path, argv, envp, working_directory,
+                                              output_log_path, NK_PROCESS_PRIORITY_NORMAL,
+                                              out_process);
+}
+
+bool nk_platform_spawn_tool_with_input(const char *executable_path, const char *const *argv,
+                                       const char *const *environment, int input_fd,
+                                       const char *output_log_path, NkProcessHandle *out_process) {
+    if (!environment || input_fd < 0) return false;
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+    if (executable_path && out_process && !nk_launch_test_spawn_allowed(executable_path)) {
+        memset(out_process, 0, sizeof(*out_process));
+        out_process->spawn_error = EACCES;
+        return false;
+    }
+#endif
+    return posix_child_spawn(executable_path, argv, environment, NULL, output_log_path,
+                             NK_PROCESS_PRIORITY_NORMAL, -1, input_fd, out_process);
 }
 
 bool nk_platform_spawn_tool_at_priority(const char *executable_path, const char * const *argv,
                                         const char * const *envp, const char *working_directory,
                                         const char *output_log_path, NkProcessPriority priority,
                                         NkProcessHandle *out_process) {
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+    if (executable_path && out_process && !nk_launch_test_spawn_allowed(executable_path)) {
+        memset(out_process, 0, sizeof(*out_process));
+        out_process->spawn_error = EACCES;
+        return false;
+    }
+#endif
     return posix_child_spawn(executable_path, argv, envp, working_directory, output_log_path,
-                             priority, -1, out_process);
+                             priority, -1, -1, out_process);
 }
 
 bool nk_platform_process_priority(const NkProcessHandle *process, NkProcessPriority *out) {
@@ -1845,6 +2048,12 @@ bool nk_platform_spawn_tool_at_priority(const char *executable_path, const char 
                                         NkProcessHandle *out_process) {
     if (!executable_path || !out_process) return false;
     memset(out_process, 0, sizeof(*out_process));
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+    if (!nk_launch_test_spawn_allowed(executable_path)) {
+        out_process->spawn_error = EACCES;
+        return false;
+    }
+#endif
     char tool_dir[NK_MAX_PATH];
     if (!nk_platform_get_tool_dir(tool_dir, sizeof(tool_dir)) ||
         !nk_platform_path_is_tool_in_dir(tool_dir, executable_path)) {
@@ -1852,7 +2061,7 @@ bool nk_platform_spawn_tool_at_priority(const char *executable_path, const char 
         return false;
     }
     if (!posix_child_spawn(executable_path, argv, envp, working_directory, output_log_path,
-                           priority, -1, out_process)) {
+                           priority, -1, -1, out_process)) {
         return false;
     }
     out_process->tool_child = true;
@@ -2497,6 +2706,32 @@ bool nk_platform_can_front_process_windows(void) {
     return false;
 }
 
+/* The first line of a small /sys file, or "" (#5109). */
+static const char *device_sys_line(const char *path, char *out, size_t size) {
+    out[0] = '\0';
+    FILE *file = fopen(path, "rb");
+    if (!file) return out;
+    if (!fgets(out, (int)size, file)) out[0] = '\0';
+    fclose(file);
+    return out;
+}
+
+NkDeviceForm nk_platform_device_form(void) {
+    static int form = -1;
+    if (form < 0) {
+        char vendor[64], product[64];
+        NkDeviceFacts facts = {
+            nk_platform_host_kind(),
+            device_sys_line("/sys/devices/virtual/dmi/id/board_vendor", vendor, sizeof(vendor)),
+            device_sys_line("/sys/devices/virtual/dmi/id/product_name", product, sizeof(product)),
+            getenv("SteamDeck"),
+            getenv("NK_ANDROID_DEVICE_FORM"),
+        };
+        form = nk_device_form_from(&facts);
+    }
+    return (NkDeviceForm)form;
+}
+
 NkHostKind nk_platform_host_kind(void) {
 #if defined(__ANDROID__)   /* before __linux__, which Android also defines */
     return NK_HOST_ANDROID;
@@ -2607,6 +2842,19 @@ int nk_platform_env_utf8(const char *name, char *out, size_t cap) {
     return 1;
 }
 
+bool nk_platform_machine_name_utf8(char *out, size_t cap) {
+    char name[256];
+    if (!out || cap == 0) return false;
+    out[0] = '\0';
+    /* POSIX leaves a name cut at the buffer's end without its terminator. */
+    if (gethostname(name, sizeof(name)) != 0 || memchr(name, '\0', sizeof(name)) == NULL)
+        return false;
+    const size_t n = strlen(name);
+    if (n == 0 || n >= cap) return false;
+    memcpy(out, name, n + 1u);
+    return true;
+}
+
 unsigned long nk_platform_process_id(void) {
     return (unsigned long)getpid();
 }
@@ -2647,6 +2895,22 @@ void nk_platform_local_pipe_close(NkLocalPipe *pipe) {
 
 int nk_platform_last_os_error(void) {
     return errno;
+}
+
+void nk_platform_clear_stream_error(void) {
+    errno = 0;
+}
+
+int nk_platform_last_stream_error(void) {
+    return errno;
+}
+
+bool nk_platform_os_error_is_disk_full(int os_error) {
+    return os_error == ENOSPC;
+}
+
+bool nk_platform_os_error_is_path_too_long(int os_error) {
+    return os_error == ENAMETOOLONG;
 }
 
 bool nk_platform_find_system_ui_font(char *out_path, size_t out_len) {

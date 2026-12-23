@@ -32,6 +32,8 @@ extern "C" {
 #define NK_COVER_ART_HOST "thumbnails.libretro.com"
 #define NK_COVER_ART_BOXARTS_URL_PREFIX \
     "https://" NK_COVER_ART_HOST "/Sony%20-%20PlayStation%20Portable/Named_Boxarts/"
+/* The client name the native transport sends with each request (resolve_transport). */
+#define NK_COVER_ART_USER_AGENT "NakagawaRecomp/CoverArt"
 
 #define NK_COVER_ART_MAX_BYTES (8u * 1024u * 1024u)
 #define NK_COVER_ART_MAX_SIDE 2048u
