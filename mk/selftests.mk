@@ -2663,16 +2663,17 @@ ge-thread-replay-selftest: ge-replay
 			for side in one two; do \
 				out=$(GE_THREAD_REPLAY_DIR)/$$kind-$$backend-$$side; result=0; \
 				if test $$side = two; then thread=--ge-thread; else thread=; fi; \
-				$(BUILD_DIR)/ge_replay.exe $(GE_THREAD_REPLAY_DIR)/$$kind.ngef --backend $$backend --repeat 3 --runs --digest $$thread \
-					--output $$out.ppm > $$out.log 2>&1 || result=$$?; \
+				$(BUILD_DIR)/ge_replay.exe $(GE_THREAD_REPLAY_DIR)/$$kind.ngef --backend $$backend --repeat 3 --runs $$thread \
+					--output $$out.ppm --vram $$out.vram > $$out.log 2>&1 || result=$$?; \
 				if test $$result -eq 2 && test $$backend = vulkan && grep -Fq "Vulkan initialization failed" $$out.log; then \
 					cat $$out.log; echo "SKIP ge-thread-replay-selftest vulkan (no Vulkan device); the software half passed"; exit $(GE_FBD_SKIP_STATUS); fi; \
-				if test $$result -ne 0 || test "$$(grep -c '^GE_REPLAY_DIGEST ' $$out.log)" -ne 1; then \
+				if test $$result -ne 0 || ! test -s $$out.vram; then \
 					cat $$out.log; echo "FAIL ge-thread-replay-selftest: $$kind did not replay on $$backend (side $$side, exit $$result)" >&2; exit 1; fi; \
-				grep -E '^GE_REPLAY_(RUN|DIGEST|STALLED) ' $$out.log > $$out.facts; \
+				grep -E '^GE_REPLAY_(RUN|STALLED) ' $$out.log > $$out.facts; \
 			done; \
 			base=$(GE_THREAD_REPLAY_DIR)/$$kind-$$backend; \
-			if ! cmp $$base-one.facts $$base-two.facts || ! cmp $$base-one.ppm $$base-two.ppm; then \
+			if ! cmp $$base-one.facts $$base-two.facts || ! cmp $$base-one.ppm $$base-two.ppm || \
+			   ! cmp $$base-one.vram $$base-two.vram; then \
 				echo "FAIL ge-thread-replay-selftest: $$kind differs on $$backend with its lists on the GE thread" >&2; exit 1; fi; \
 		done; \
 		echo "ge-thread-replay-selftest: $(words $(GE_THREAD_REPLAY_KINDS)) captures leave the same runs, frame and VRAM on $$backend"; \

@@ -117,11 +117,16 @@ static int write_ppm(const char *path, const GeState *state) {
     return ok;
 }
 
-/* 64-bit FNV-1a of the 2 MiB of VRAM as a CPU reads it. */
-static uint64_t vram_digest(void) {
-    uint64_t h = 14695981039346656037ull;
-    for (uint32_t a = 0; a < 0x00200000u; a += 2u) h = (h ^ sr_r16(0x04000000u + a)) * 1099511628211ull;
-    return h;
+/* The 2 MiB of VRAM as a CPU reads it, depth surfaces included. */
+static int write_vram(const char *path) {
+    enum { VRAM_BYTES = 0x00200000 };
+    uint8_t *bytes = (uint8_t *)malloc(VRAM_BYTES);
+    FILE *file = bytes ? fopen(path, "wb") : NULL;
+    int ok = file && sr_guest_copy_in(bytes, 0x04000000u, VRAM_BYTES) &&
+             fwrite(bytes, 1, VRAM_BYTES, file) == VRAM_BYTES;
+    if (file && fclose(file) != 0) ok = 0;
+    free(bytes);
+    return ok;
 }
 
 /* A whole decimal count: digits only, nothing after them, inside unsigned long. strtoul alone
@@ -138,7 +143,7 @@ static int replay_parse_count(const char *text, unsigned long *out) {
 
 static void usage(const char *exe) {
     fprintf(stderr, "usage: %s <fixture.ngef> [--backend software|vulkan] [--repeat N] [--output frame.ppm] [--runs]\n"
-                    "         [--digest] [--ge-thread]\n"
+                    "         [--vram vram.bin] [--ge-thread]\n"
                     "       %s <fixture.ngef> --first-bad-draw [--mode auto|linear|bisect] [--report PREFIX]\n"
                     "         (either Vulkan form also takes --dst-read snapshot|interlock: SR_GPU_DST_READ)\n"
                     "       %s --write-synthetic <fixture.ngef> [basic|overlap|wide|past|narrow|empty|many|deep|stall]\n"
@@ -1314,7 +1319,8 @@ int main(int argc, char **argv) {
     const char *fbd_report = NULL;
     const char *dst_read = NULL;
     unsigned long repeat = 1;
-    int show_runs = 0, show_digest = 0;
+    const char *vram_output = NULL;
+    int show_runs = 0;
     for (int i = 2; i < argc; i++) {
         if (strcmp(argv[i], "--backend") == 0 && i + 1 < argc) backend = argv[++i];
         else if (strcmp(argv[i], "--repeat") == 0 && i + 1 < argc) {
@@ -1322,7 +1328,7 @@ int main(int argc, char **argv) {
         }
         else if (strcmp(argv[i], "--output") == 0 && i + 1 < argc) output = argv[++i];
         else if (strcmp(argv[i], "--runs") == 0) show_runs = 1;
-        else if (strcmp(argv[i], "--digest") == 0) show_digest = 1;
+        else if (strcmp(argv[i], "--vram") == 0 && i + 1 < argc) vram_output = argv[++i];
         else if (strcmp(argv[i], "--ge-thread") == 0) s_replay_on_thread = 1;
         else if (strcmp(argv[i], "--first-bad-draw") == 0) { if (!fbd_mode) fbd_mode = "auto"; }
         else if (strcmp(argv[i], "--mode") == 0 && i + 1 < argc) fbd_mode = argv[++i];
@@ -1433,7 +1439,10 @@ int main(int argc, char **argv) {
         fprintf(stderr, "ge_replay: could not write %s\n", output);
         return 3;
     }
-    if (show_digest) printf("GE_REPLAY_DIGEST vram=%016llx\n", (unsigned long long)vram_digest());
+    if (vram_output && !write_vram(vram_output)) {
+        fprintf(stderr, "ge_replay: could not write %s\n", vram_output);
+        return 3;
+    }
     GeGpuReplayStats stats;
     memset(&stats, 0, sizeof(stats));
     if (vulkan) REPLAY_RENDERER(replay_stats_get)(&stats);
