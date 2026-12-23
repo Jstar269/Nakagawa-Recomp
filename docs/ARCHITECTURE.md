@@ -1133,7 +1133,7 @@ does not establish speculative callback timeout policy or Message Pipe argument-
 `sceKernelLoadExec` accepts only a `ms0:/`, `disc0:/` or `umd0:/` guest path that matches a
 required, runtime-placed guest program in the running package's validated module manifest, without
 regard to letter case. `disc0:` and `umd0:` name the same disc. The build declares a game's own
-relocatable user-mode programs under their disc paths, as it does every guest module on the disc.
+relocatable user-mode programs under their disc paths.
 The package's module directory supplies the corresponding project-built image; the loader does not
 resolve an arbitrary host path. The parameter block's argument bytes are copied before the current guest
 thread exits. The driver then resets guest RAM, executable-span ownership, scheduler threads and
