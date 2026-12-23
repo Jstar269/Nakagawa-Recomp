@@ -1411,7 +1411,7 @@ static void player_ui_fill_enhanced(PlayerUiNk *player, const PlayerApp *app,
             /* The title's own render scale (#3391), kept from its pause menu too. */
             char scale[16];
             bool own = false;
-            snprintf(scale, sizeof(scale), "%dx",
+            snprintf(scale, sizeof(scale), NK_UI_STR(ADAPTER_RENDER_SCALE_VALUE),
                      player_settings_title_render_scale(settings, game->disc_id, &own));
             snprintf(player->title_render_scale, sizeof(player->title_render_scale),
                      own ? "%s" : NK_UI_STR(ADAPTER_MODE_LIBRARY_VALUE), scale);

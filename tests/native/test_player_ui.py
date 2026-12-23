@@ -5285,6 +5285,7 @@ class NativePlayerUiTests(unittest.TestCase):
         "enhanced_on_screen": str((0x63 << 24) + 0x510),
         "enhanced_advanced": str((0x63 << 24) + 0x514),
         "pacing": str(0x4502), "texpack_choose": str(0x455A),
+        "title_render_scale": str(0x4535),
         "texpack_remove": str(0x455B),
         "launcher_music": str(0x4557), "music_volume_down": str(0x4558),
         "music_volume_up": str(0x4559),
@@ -12810,12 +12811,13 @@ class NativePlayerUiTests(unittest.TestCase):
 
     def enhanced_tab_rows(self, tab: int, own_page: bool) -> list[str]:
         """One tab's rows as the page lists them, top to bottom: its parts, then Frame pacing
-        on Motion and, on a game's own page, the Texture pack folder row on Picture."""
+        on Motion and, on a game's own page, the Render scale and Texture pack folder rows
+        on Picture."""
         rows = [self.enhanced_row_focus(part) for part in self.ENHANCED_GROUPS[tab][1]]
         if tab == 1:
             rows.append(self.SETTINGS_FOCUS["pacing"])
         if tab == 0 and own_page:
-            rows.append(self.SETTINGS_FOCUS["texpack_choose"])
+            rows += [self.SETTINGS_FOCUS["title_render_scale"], self.SETTINGS_FOCUS["texpack_choose"]]
         return rows
     @staticmethod
     def enhanced_layouts(run: dict[str, object]) -> list[dict[str, str]]:
