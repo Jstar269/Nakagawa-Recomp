@@ -1071,6 +1071,43 @@ Not built yet, each a separate change under #2172:
 A capture that meets any of them refuses and names it. A resumed thread that parks again is
 described from its rebuilt records like any other.
 
+#### What a direct state has to hold
+
+Every piece of state below decides something a guest can observe later, and none of it is in guest memory except the
+first row. File and line name the state as it stood at commit `350b94389`; the symbol is what to search for later. The
+last column is the plan for the first direct state (#2146), which nothing writes yet: **held** (a segment carries it),
+**refused** (a capture names it and writes nothing) or **host only** (rebuilt, never part of a state).
+
+| State | Where | First direct state |
+| --- | --- | --- |
+| Guest memory: RAM, VRAM, scratchpad, one arena | `g_mem`, `src/rt/recomp.c:45`; `SR_GUEST_ARENA_SIZE`, `src/rt/recomp.h:1242` | held (`PAGE`) |
+| Registers of each thread, and the live register file | `TCB.saved`, `src/rt/sched.c:211`; `s_cpu`, `src/rt/sched.c:453` | held (`CPU`) |
+| Host frames of each thread, as resume frames | `TCB.coro` and `TCB.aot_return_boundary_stack`, `src/rt/sched.c:198` and `:215`; `sr_resume_describe`, `src/rt/recomp.c:3572` | held (`FRMS`); a thread parked anywhere else is refused |
+| Threads: states, waits, deadlines, wake results, joins, stacks | `s_tcb`, `src/rt/sched.c:278` | held (`SCHD`) |
+| Guest clock, VBLANK deadline and owed episodes, dispatch count | `src/rt/sched.c:446`, `:664`, `:1545` to `:1556`, `:1692` to `:1705`, `:2181` | held (`SCHD`) |
+| Interrupt and dispatch masks, rotation cursor, stack arena | `src/rt/sched.c:431`, `:438`, `:460` to `:463` | held (`SCHD`) |
+| Alarms, DMA channel, semantic waits (message pipes) | `s_alarms`, `src/rt/sched.c:2817`; `s_xfer_obj`, `:3854`; `s_wait_invocations`, `:424` | refused |
+| Nested host-to-guest calls | `s_frames`, `src/rt/nested_frames.c:52` | refused |
+| Object identifiers and the user partition | `s_uid`, `src/rt/hle.c:335`; `s_heap`, `:353`; `s_blocks`, `:424`; `s_free_blocks`, `:467` | held (`KERN`) |
+| Semaphores, event flags, mutexes, lightweight mutexes, mailboxes, message pipes | `s_sync_chunks`, `src/rt/hle.c:4247`; `s_mbx_table`, `:4181`; `s_mutexes`, `:4309`; `s_msg_pipes`, `:4146`; waiters, `src/rt/hle_kernel_sync.c:1329`, `:1799` | refused |
+| Memory pools and blocks, thread-local pools, the volatile lock | `s_fpl_table`, `src/rt/hle.c:2476`; `s_memory_blocks`, `src/rt/hle_kernel_memory.c:15`; `s_tlspls`, `:1172`; `s_volatile_locked`, `:1448` | refused |
+| Callbacks, VTimers, interrupt handlers | `s_callbacks`, `src/rt/hle.c:3179`; `s_vtimers`, `:3395`; `g_vbl`, `src/rt/hle_kernel_interrupt.c:109` | refused |
+| Loaded modules, their images and export links | `s_loaded_modules`, `src/rt/hle.c:2622`; `s_late_imports`, `:156` | refused |
+| Open files, folders, asynchronous operations, the disc drive's timing | `s_fds`, `src/rt/hle.c:3722`; `s_dirfds`, `:3723`; `s_io_disc_fetches`, `src/rt/hle_io.c:721` | refused |
+| Display: scanout, pending latch, VCOUNT | `s_display_active`, `src/rt/hle_display.c:60`; `s_vcount`, `src/rt/hle_route.c:1751` | held (`DISP`) |
+| GE registers, matrices, palette memory, immediate-mode window, depth surface | `ge`, `src/rt/ge.c:211`; `s_ge_command`, `:220`; `s_zbuf`, `:1140`; `s_imm_win`, `:8508` | held (`GE`), software renderer only |
+| GE list queue and callbacks | `s_ge_lists`, `src/rt/hle_route.c:2758`; `s_ge_cb`, `:2247` | held (`GELQ`) with no list in flight; a live list is refused |
+| Pad: sample ring, latch cursor, sampling mode and cycle | `s_ctrl_ring`, `src/rt/hle_input.c:167` to `:187` | held (`CTRL`) |
+| Audio channels, SAS voices and noise seed | `s_audio_len`, `src/rt/hle_audio.c:44`; `s_vq_frames`, `:199`; `s_sasv`, `:1080` | refused |
+| ATRAC and MP3 decoders, with their history | `s_atrac`, `src/rt/hle_audio_codec.c:57`; `s_mp3`, `:1939`; `Atrac3pBridge`, `src/rt/atrac3p_bridge.c:24`; `Mp3Bridge`, `src/rt/mp3_bridge.c:29` | refused |
+| Video decoders and players | `s_mpeg`, `src/rt/mpeg.c:236`; `s_psmf_players`, `src/rt/hle_mpeg.c:56`; `s_vc`, `src/rt/hle_videocodec.c:295`; `s_ff`, `src/rt/h264_ffmpeg.c:58` | refused |
+| Utility dialogs, savedata, on-screen keyboard | `s_utility_slot`, `src/rt/hle.c:3082`; `s_list_open`, `src/rt/savedata.c:3735`; `s_session`, `src/rt/osk_overlay.c:351` | refused |
+| Fonts, network, power, clock (RTC), UMD, registry, DRM | `s_fontlibs`, `src/rt/hle_font.c:213`; `s_adhocctl`, `src/rt/hle_network.c:784`; `s_pll_freq`, `src/rt/hle_power.c:66`; `s_rtc_epoch_tick`, `src/rt/hle.c:3517`; `s_umd_drive_stat`, `src/rt/hle_umd.c:34`; `s_sreg_nodes`, `src/rt/hle.c:1489`; `s_npdrm_licensee_key`, `src/rt/hle_npdrm.c:24` | refused |
+| Vulkan GE renderer: targets, depth and caches the GPU owns | `s_gpu`, `src/rt/ge.c:799`; `src/rt/gpu_sdl3vk/ge_gpu.c` | refused |
+| Ace Mode's canvases, twin and statistics | `s_wide_slot`, `src/rt/ge.c:826`; `s_twin_slot`, `:3581` | refused |
+| Memory Stick contents and settings | host files | host input, not in a state |
+| Presenter, texture replacement, audio device queue, performance counters, logs | host | host only |
+
 ### HLE boundary
 
 At a PSP import/HLE boundary:
