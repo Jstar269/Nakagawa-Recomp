@@ -6363,6 +6363,25 @@ static int sp_late_frame(int id, int eos, const SrH264FrameTarget *target, SrH26
 static const SrH264Backend s_sp_late_backend = {"one-late", sp_late_create, sp_destroy, sp_late_reset,
                                                 sp_late_submit, sp_late_frame};
 
+/* The platform's backend, giving nothing in its first `idle` calls, no picture for the one numbered
+ * `lost` (-1: none lost), and with `unnamed` no picture's time.  For one decoder at a time. */
+static struct { int idle, lost, unnamed, given; } s_sp_odd;
+static int sp_odd_frame(int id, int eos, const SrH264FrameTarget *target, SrH264FrameInfo *info) {
+    if (s_sp_odd.idle > 0) {
+        s_sp_odd.idle--;
+        return 0;
+    }
+    const int r = s_sp_platform->frame(id, eos, target, info);
+    if (r <= 0) return r;
+    if (s_sp_odd.given++ == s_sp_odd.lost) return 0;
+    if (s_sp_odd.unnamed && info) {
+        info->has_pts = 0;
+        info->pts = -1;
+    }
+    return r;
+}
+static const SrH264Backend s_sp_odd_backend = {"odd", sp_create, sp_destroy, sp_reset, sp_submit, sp_odd_frame};
+
 /* Back to the backend that was selected before a test backend: "automatic" is Media Foundation
  * on Windows, so a build with FFmpeg selects it again, as main does, and the name is checked. */
 static void sp_backend_restore(const char *before) {
@@ -7675,9 +7694,9 @@ static void mt_fill_callback_body(CpuState *s) {
     s->r[2] = give;
     SR_AOT_RETURN_CAPTURE(s, s->r[31]);
 }
-/* Movie 0 is the plain fixture.  Movie 1 starts with audio, splits each audio frame over two
+/* Movie 0 is the fixture in the given layout.  Movie 1 is always AV_LAYOUT_SPLIT, starts with audio, splits each audio frame over two
  * packets, and has other colours and longer audio frames, so no unit of one passes for the other's. */
-static int mt_open_sources(void) {
+static int mt_open_sources(int layout) {
     static int registered;
     if (!registered) {
         registered = 1;
@@ -7696,7 +7715,7 @@ static int mt_open_sources(void) {
             s_av_variant.audio_split = 1;
             s_av_audio_b3 = 0x10u;
         }
-        s_mt_source[i].image = build_psmf_av(&size, AV_LAYOUT_SPLIT);
+        s_mt_source[i].image = build_psmf_av(&size, i ? AV_LAYOUT_SPLIT : layout);
         memset(&s_av_variant, 0, sizeof(s_av_variant));
         s_av_audio_b3 = b3;
         s_mt_source[i].next = 0u;
@@ -7820,8 +7839,8 @@ static void mt_check_end(MtPlay *m, const char *what) {
 /* Two movies at once: each context hands out exactly the pictures, blocks and times it hands out
  * when it plays alone, writes only its own buffers, and ends on its own; deleting one in mid-movie
  * leaves the other as it was.  late: the decoder gives each picture a unit late, as Media Foundation
- * does. */
-static void test_mpeg_two_movies_at_once(int late) {
+ * does.  layout is movie 0's: in AV_LAYOUT_REORDER a picture comes out in another unit's call. */
+static void test_mpeg_two_movies_at_once(int late, int layout) {
     static MtPlay alone[MT_MOVIES], both[MT_MOVIES];
     const int guard_rounds = 4 * (AV_PICTURES + AV_AUDIO_BLOCKS);
     if (!sr_h264_backend_available()) {
@@ -7831,7 +7850,7 @@ static void test_mpeg_two_movies_at_once(int late) {
     mpeg_finish();
     const char *before = sr_h264_selected_backend();
     if (late) CHECK(sr_h264_select_backend_object(&s_sp_late_backend), "two-movies: the late decoder is selected");
-    if (!mt_open_sources()) {
+    if (!mt_open_sources(layout)) {
         CHECK(0, "two-movies: both containers build");
         goto done;
     }
@@ -7845,7 +7864,8 @@ static void test_mpeg_two_movies_at_once(int late) {
         int timed = 1;
         for (int k = 0; k < AV_PICTURES; k++)
             timed &= alone[i].picture_pts[k] == FIX_BASE + av_video_pts(k) &&
-                     alone[i].unit_pts[k] == FIX_BASE + av_video_pts(k);
+                     alone[i].unit_pts[k] == FIX_BASE + av_video_pts(!i && layout == AV_LAYOUT_REORDER
+                                                                         ? reorder_display_index(k, AV_PICTURES) : k);
         for (int k = 0; k < AV_AUDIO_BLOCKS; k++) timed &= alone[i].block_pts[k] == FIX_BASE + (int64_t)k * audioTimestampStep;
         CHECK(timed, "two-movies: pictures and blocks are timed from the movie's start, those whose "
                      "packet carries no timestamp included");
@@ -7899,6 +7919,64 @@ done:
     if (late) sp_backend_restore(before);
 }
 
+#ifdef SR_SDL3VK   /* the guard of mpeg_unit_time_take */
+/* A movie that starts over without a flush: the last picture's named time takes none of the new
+ * round's times, which are earlier but were taken after it. */
+static void test_mpeg_named_time_keeps_later_units(void) {
+    static Mpeg ctx;
+    SrH264FrameInfo info;
+    memset(&ctx, 0, sizeof(ctx));
+    memset(&info, 0, sizeof(info));
+    const int64_t times[4] = { 88, 89, 0, 1 };
+    for (int i = 0; i < 4; i++) {
+        ctx.h264Units++;
+        mpeg_unit_time_push(&ctx, times[i]);
+    }
+    info.has_pts = 1;
+    info.pts = 89;
+    CHECK(mpeg_unit_time_take(&ctx, &info) == 89 && ctx.unitPtsCount == 2 && ctx.unitPts[0] == 0 &&
+              ctx.unitPts[1] == 1, "picture-times: a named time drops only the times taken before it");
+}
+#endif
+
+/* A picture's time when the decoder is not one picture to one unit (#279).  lost: no picture comes
+ * for one unit just before a timed one, and every picture after it has its own time, the untimed
+ * ones included.  Otherwise the decoder runs two calls behind a movie with B-frames and names no
+ * picture's time, so each time is the earliest one owed. */
+static void test_mpeg_picture_times(int lost) {
+    static MtPlay m;
+    const int missing = lost ? 3 * AV_VIDEO_ANCHOR - 1 : AV_PICTURES;
+    if (!sr_h264_backend_available()) {
+        media_skip("picture times need a real H.264 backend\n");
+        return;
+    }
+    mpeg_finish();
+    const char *before = sr_h264_selected_backend();
+    s_sp_odd.idle = lost ? 0 : 2;
+    s_sp_odd.lost = lost ? missing : -1;
+    s_sp_odd.unnamed = !lost;
+    s_sp_odd.given = 0;
+    CHECK(sr_h264_select_backend_object(&s_sp_odd_backend), "picture-times: the odd decoder is selected");
+    if (!mt_open_sources(lost ? AV_LAYOUT_SPLIT : AV_LAYOUT_REORDER) || !mt_open(&m, 0)) {
+        CHECK(0, "picture-times: the movie opens");
+    } else {
+        const int want = AV_PICTURES - (lost ? 1 : 0);
+        for (int round = 0; round < 2 * AV_PICTURES && m.pictures < want; round++) mt_step(&m);
+        CHECK(m.pictures == want, "picture-times: every picture the decoder gives comes out");
+        int wrong = -1;
+        for (int i = m.pictures - 1; i >= 0; i--)
+            if (m.picture_pts[i] != FIX_BASE + av_video_pts(i < missing ? i : i + 1)) wrong = i;
+        CHECK(wrong < 0, lost ? "picture-times: a unit without a picture does not shift the later pictures' times"
+                              : "picture-times: a late decoder that names no time gives the earliest one owed");
+        if (wrong >= 0)
+            fprintf(stderr, "picture-times: lost %d: picture %d has %lld\n", lost, wrong,
+                    (long long)(m.picture_pts[wrong] - FIX_BASE));
+    }
+    mpeg_finish();
+    mt_close_sources();
+    sp_backend_restore(before);
+}
+
 /* Movie 0's packets from the start of the PES that begins picture k: 0 when it is not found. */
 static int mt_seek_source(int k) {
     uint8_t *d = s_mt_source[0].data;
@@ -7920,9 +7998,16 @@ static int mt_seek_source(int k) {
 /* #279: sceMpegFlushAllStream in mid-movie, then a refill from picture k (0: the start).  The audio
  * is timed from that picture, whichever getter is called first; when its packet carries no time,
  * from the first unit on that has one.  The tally of the position that ends is complete in its line
- * and starts over after it. */
+ * and starts over after it.  A second flush goes further into the movie in the same way.  header: the
+ * title asks sceMpegQueryStreamOffset for the same header again, FLUSH_HEADER_AFTER the flush or
+ * FLUSH_HEADER_BEFORE it. */
+enum { FLUSH_HEADER_NONE = 0, FLUSH_HEADER_AFTER = 1, FLUSH_HEADER_BEFORE = 2 };
+#define FLUSH_SECOND_STEP (2 * AV_VIDEO_ANCHOR)
+static int mt_query_header(const MtPlay *m) {
+    return mt_import(m, NID_MPEG_QUERY_STREAM_OFFSET, m->at + MT_HDR, m->at + MT_OFF, 0u, 0u) == 0u;
+}
 const char *sr_mpeg_test_last_picture_line(void);
-static void test_mpeg_flush_to_another_position(int k, int audio_first) {
+static void test_mpeg_flush_to_another_position(int k, int audio_first, int header) {
     const int own_time = k % AV_VIDEO_ANCHOR == 0;
     static MtPlay m;
     if (!sr_h264_backend_available()) {
@@ -7930,7 +8015,7 @@ static void test_mpeg_flush_to_another_position(int k, int audio_first) {
         return;
     }
     mpeg_finish();
-    if (!mt_open_sources() || !mt_open(&m, 0)) {
+    if (!mt_open_sources(AV_LAYOUT_SPLIT) || !mt_open(&m, 0)) {
         CHECK(0, "flush-position: the movie opens");
         mpeg_finish();
         mt_close_sources();
@@ -7945,6 +8030,7 @@ static void test_mpeg_flush_to_another_position(int k, int audio_first) {
         char want[48];
         ctx->unitsNoPicture = 1;   /* as after a unit the decoder gave no picture for */
         snprintf(want, sizeof(want), " audio_flushed=0 audio_queued=%u\n", (unsigned)queued);
+        if (header == FLUSH_HEADER_BEFORE) CHECK(mt_query_header(&m), "flush-position: the header is read again");
         sr_hle_test_psmf_av_enable(1);
         CHECK(queued > 0u && mpeg_flush_all_stream(m.at + MT_DESC) == 0u &&
                   strstr(sr_mpeg_test_last_picture_line(), "reason=flush ") != NULL &&
@@ -7955,29 +8041,44 @@ static void test_mpeg_flush_to_another_position(int k, int audio_first) {
         CHECK(ctx->unitsNoPicture == 0 && ctx->audioFlushed == 0u && ctx->audioAusOut == 0u &&
                   ctx->videoPts == 0 && ctx->audioPts == 0,
               "flush-position: the tally and both clocks start over");
-        CHECK(mt_seek_source(k), "flush-position: the source goes to the picture");
-        m.pictures = m.blocks = m.refused = m.units = m.late = 0;
-        if (audio_first) {
-            const uint32_t room = guest_mpeg_import(NID_MPEG_RINGBUFFER_AVAIL, m.at + MT_RING, 0u, 0u, 0u, 0u);
-            (void)guest_mpeg_import(NID_MPEG_RINGBUFFER_PUT, m.at + MT_RING, room, room, 0u, 0u);
-            CHECK(mt_import(&m, NID_MPEG_GET_ATRAC_AU, m.atrac, m.at + MT_AAU, m.at + MT_ATTR, 0u) == 0u &&
-                      au_read_pts(m.at + MT_AAU) == FIX_BASE + (own_time ? av_video_pts(k) : 0),
-                  "flush-position: an audio unit taken before any video unit has the time of the queued one");
+        for (int seek = 0; seek < 2; seek++) {
+            const int at = k + (seek ? FLUSH_SECOND_STEP : 0);
+            if (seek) {
+                if (header == FLUSH_HEADER_BEFORE) CHECK(mt_query_header(&m), "flush-position: the header is read again");
+                CHECK(mpeg_flush_all_stream(m.at + MT_DESC) == 0u, "flush-position: a second flush");
+            }
+            if (header == FLUSH_HEADER_AFTER) CHECK(mt_query_header(&m), "flush-position: the header is read again");
+            CHECK(mt_seek_source(seek ? FLUSH_SECOND_STEP : k), "flush-position: the source goes to the picture");
+            m.pictures = m.blocks = m.refused = m.units = m.late = 0;
+            if (audio_first) {
+                const uint32_t room = guest_mpeg_import(NID_MPEG_RINGBUFFER_AVAIL, m.at + MT_RING, 0u, 0u, 0u, 0u);
+                (void)guest_mpeg_import(NID_MPEG_RINGBUFFER_PUT, m.at + MT_RING, room, room, 0u, 0u);
+                CHECK(mt_import(&m, NID_MPEG_GET_ATRAC_AU, m.atrac, m.at + MT_AAU, m.at + MT_ATTR, 0u) == 0u &&
+                          au_read_pts(m.at + MT_AAU) == FIX_BASE + (own_time ? av_video_pts(at) : 0),
+                      "flush-position: an audio unit taken before any video unit has the time of the queued one");
+            }
+            for (int round = 0; round < AV_PICTURES / 3; round++) mt_step(&m);
+            /* Only the movie's first unit carries the parameter sets, so past it the units' times are
+             * checked and no picture is expected. */
+            int timed = own_time ? m.unit_pts[0] == FIX_BASE + av_video_pts(at) : 1, blocks = 0;
+            for (int i = own_time ? 0 : AV_VIDEO_ANCHOR; i < m.blocks; i++, blocks++)
+                timed &= m.block_pts[i] == FIX_BASE + av_video_pts(at) + (int64_t)i * audioTimestampStep;
+            for (int i = own_time ? 0 : AV_VIDEO_ANCHOR; i < m.units; i++)
+                timed &= m.unit_pts[i] == FIX_BASE + av_video_pts(at + i);
+            CHECK(m.units > AV_VIDEO_ANCHOR && blocks > AV_VIDEO_ANCHOR && !m.refused,
+                  "flush-position: the movie plays on from the new position");
+            CHECK(timed, "flush-position: video units and blocks are timed from the new position's first picture");
+            if (!timed)
+                fprintf(stderr, "flush-position: picture %d, audio_first %d, header %d: video %lld, audio %lld\n",
+                        at, audio_first, header, (long long)(m.unit_pts[0] - FIX_BASE), (long long)(m.block_pts[0] - FIX_BASE));
         }
-        for (int round = 0; round < AV_PICTURES / 3; round++) mt_step(&m);
-        /* Only the movie's first unit carries the parameter sets, so past it the units' times are
-         * checked and no picture is expected. */
-        int timed = own_time ? m.unit_pts[0] == FIX_BASE + av_video_pts(k) : 1, blocks = 0;
-        for (int i = own_time ? 0 : AV_VIDEO_ANCHOR; i < m.blocks; i++, blocks++)
-            timed &= m.block_pts[i] == FIX_BASE + av_video_pts(k) + (int64_t)i * audioTimestampStep;
-        for (int i = own_time ? 0 : AV_VIDEO_ANCHOR; i < m.units; i++)
-            timed &= m.unit_pts[i] == FIX_BASE + av_video_pts(k + i);
-        CHECK(m.units > AV_VIDEO_ANCHOR && blocks > AV_VIDEO_ANCHOR && !m.refused,
-              "flush-position: the movie plays on from the new position");
-        CHECK(timed, "flush-position: video units and blocks are timed from the new position's first picture");
-        if (!timed)
-            fprintf(stderr, "flush-position: picture %d, audio_first %d: video %lld, audio %lld\n", k, audio_first,
-                    (long long)(m.unit_pts[0] - FIX_BASE), (long long)(m.block_pts[0] - FIX_BASE));
+        if (header == FLUSH_HEADER_AFTER) {
+            CHECK(mpeg_flush_all_stream(m.at + MT_DESC) == 0u && ctx->audioFollowsVideo && ctx->videoStartPts,
+                  "flush-position: a flush waits for the new position's video time");
+            be48_at((uint8_t *)SR_HOST(m.at + MT_HDR + PSMF_LAST_TIMESTAMP_OFFSET), FIX_BASE + av_video_pts(1));
+            CHECK(mt_query_header(&m) && !ctx->audioFollowsVideo && !ctx->videoStartPts,
+                  "flush-position: another movie's header starts that movie's audio at its own start");
+        }
         ctx->ycbcrCarry = (uint8_t *)malloc(16u);   /* sceMpegFinish frees it: the leak check sees it */
     }
     mpeg_finish();
@@ -8146,7 +8247,7 @@ static void test_guest_player_module_over_sce_mpeg(void) {
         return;
     }
     mpeg_finish();
-    if (!mt_open_sources() || !gp_write_module()) {
+    if (!mt_open_sources(AV_LAYOUT_SPLIT) || !gp_write_module()) {
         CHECK(0, "guest-player: the movie and the module are written");
         mt_close_sources();
         return;
@@ -8221,7 +8322,7 @@ unsigned sr_mpeg_test_picture_lines(void);
 static void test_mpeg_audio_units_add_up(void) {
     static MtPlay m;
     mpeg_finish();
-    if (!mt_open_sources() || !mt_open(&m, 1)) {
+    if (!mt_open_sources(AV_LAYOUT_SPLIT) || !mt_open(&m, 1)) {
         CHECK(0, "audio-units: the movie opens");
         mt_close_sources();
         return;
@@ -9089,12 +9190,21 @@ int main(int argc, char **argv) {
     test_mpeg_atrac_untaken_backlog_is_bounded();
     test_mpeg_atrac_failure_named_per_context();
     test_mpeg_flush_restarts_the_video();
-    test_mpeg_two_movies_at_once(0);
-    test_mpeg_two_movies_at_once(1);
+    for (int late = 0; late < 2; late++) {
+        test_mpeg_two_movies_at_once(late, AV_LAYOUT_SPLIT);
+        test_mpeg_two_movies_at_once(late, AV_LAYOUT_REORDER);
+    }
+#ifdef SR_SDL3VK
+    test_mpeg_named_time_keeps_later_units();
+#endif
+    test_mpeg_picture_times(1);
+    test_mpeg_picture_times(0);
     for (int audio_first = 0; audio_first < 2; audio_first++) {
-        test_mpeg_flush_to_another_position(0, audio_first);
-        test_mpeg_flush_to_another_position(48, audio_first);
-        test_mpeg_flush_to_another_position(49, audio_first);
+        test_mpeg_flush_to_another_position(0, audio_first, FLUSH_HEADER_NONE);
+        test_mpeg_flush_to_another_position(48, audio_first, FLUSH_HEADER_NONE);
+        test_mpeg_flush_to_another_position(49, audio_first, FLUSH_HEADER_NONE);
+        test_mpeg_flush_to_another_position(48, audio_first, FLUSH_HEADER_AFTER);
+        test_mpeg_flush_to_another_position(48, audio_first, FLUSH_HEADER_BEFORE);
     }
     test_mpeg_audio_units_add_up();
     snprintf(s_gp_path, sizeof(s_gp_path), "%s.guest_player.prx", argv[0]);

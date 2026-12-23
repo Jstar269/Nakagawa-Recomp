@@ -649,6 +649,14 @@ static int getMpegVersion(uint32_t raw) {
 
 /* AnalyzeMpeg: parse the PSMF header at bufferAddr into the context. */
 static void analyze(uint32_t buffer, Mpeg *ctx) {
+    /* The same header again is the same movie: a title that seeks can ask for it on either side of
+     * its flush, and the audio still follows the video from the movie's start (#279). */
+    const int sameMovie = ctx->magic == MEM_R32(buffer) &&
+        ctx->rawVersion == MEM_R32(buffer + PSMF_STREAM_VERSION_OFFSET) &&
+        ctx->offset == be32(buffer + PSMF_STREAM_OFFSET_OFFSET) &&
+        ctx->streamSize == be32(buffer + PSMF_STREAM_SIZE_OFFSET) &&
+        ctx->firstTimestamp == mpeg_ts(buffer + PSMF_FIRST_TIMESTAMP_OFFSET) &&
+        ctx->lastTimestamp == mpeg_ts(buffer + PSMF_LAST_TIMESTAMP_OFFSET);
     /* magic is stored little-endian in memory but compared as PSMF_MAGIC ('PSMF' LE) */
     ctx->magic = MEM_R32(buffer);
     ctx->rawVersion = MEM_R32(buffer + PSMF_STREAM_VERSION_OFFSET);
@@ -658,7 +666,7 @@ static void analyze(uint32_t buffer, Mpeg *ctx) {
     ctx->firstTimestamp = mpeg_ts(buffer + PSMF_FIRST_TIMESTAMP_OFFSET);
     ctx->lastTimestamp = mpeg_ts(buffer + PSMF_LAST_TIMESTAMP_OFFSET);
     ctx->videoPts = 0; ctx->audioPts = 0; ctx->videoEnd = 0;
-    ctx->videoStartPts = 0; ctx->audioFollowsVideo = 0;
+    if (!sameMovie) { ctx->videoStartPts = 0; ctx->audioFollowsVideo = 0; }
     ctx->streamWidth = 0; ctx->streamHeight = 0;
     if (sr_guest_span_readable(buffer, PSMF_AVC_HEIGHT_OFFSET + 1u)) {
         uint32_t macroblocksWide = MEM_R8(buffer + PSMF_AVC_WIDTH_OFFSET);
@@ -1355,12 +1363,26 @@ static void mpeg_audio_follow_video(Mpeg *ctx, int64_t pts) {
 #endif
 
 #ifdef SR_SDL3VK
-/* The time of the picture sceMpegAvcDecode is about to count in h264Frames.  A host decoder can
- * give a picture calls after its unit went in (Media Foundation keeps one until more input
- * arrives), so the time of the unit passed to that call is not the picture's.  Pictures come out in
- * presentation order: the picture's time is the earliest one still owed.  -1 when none is known. */
-static int64_t mpeg_unit_time_take(Mpeg *ctx) {
+/* The time of the picture sceMpegAvcDecode is about to count in h264Frames.  The time of the unit
+ * passed to that call is not the picture's: the decoder is fed from the ring ahead of the units the
+ * game takes, so in a movie with B-frames it gives a picture whose own unit is still to be taken,
+ * and a host decoder can also give a picture calls after its unit (Media Foundation keeps one until
+ * more input arrives).  The decoder names the picture's unit when that unit had a time of its own
+ * (SrH264FrameInfo.pts), and that is the picture's time.  Pictures come out in presentation order,
+ * so an earlier time taken before that unit belongs to a unit that gives no picture and goes too.
+ * Without a named time the picture's is the earliest one still owed; -1 when none is known. */
+static int64_t mpeg_unit_time_take(Mpeg *ctx, const SrH264FrameInfo *info) {
     mpeg_unit_times_trim(ctx, ctx->h264Units - ctx->h264Frames);
+    if (info->has_pts && info->pts >= 0) {
+        int kept = 0, reached = 0;
+        for (int i = 0; i < ctx->unitPtsCount; i++) {
+            const int64_t pts = ctx->unitPts[i];
+            if (reached || pts > info->pts) ctx->unitPts[kept++] = pts;
+            else reached = pts == info->pts;
+        }
+        ctx->unitPtsCount = kept;
+        return info->pts;
+    }
     if (!ctx->unitPtsCount) return -1;
     int at = 0;
     for (int i = 1; i < ctx->unitPtsCount; i++) if (ctx->unitPts[i] < ctx->unitPts[at]) at = i;
@@ -1618,7 +1640,7 @@ uint32_t mpeg_avc_decode(uint32_t mpegAddr, uint32_t auAddr, uint32_t frameWidth
         target.pixel_mode = ctx->pixelMode;
         gotFrame = sr_h264_frame_ex(ctx->h264, eos, &target, &info);
         if (gotFrame > 0) {
-            picPts = mpeg_unit_time_take(ctx);
+            picPts = mpeg_unit_time_take(ctx, &info);
             ctx->h264Frames++;
             ctx->picDelivered++;
         }
@@ -2700,8 +2722,8 @@ uint32_t mpeg_flush_all_stream(uint32_t mpegAddr) {
     if ((ctx->videoPts || ctx->audioPts) && !clocks_reported) {
         clocks_reported = 1;
         fprintf(stderr, "MPEG_FLUSH: sceMpegFlushAllStream in mid-movie starts the video and audio clocks "
-                        "over, the audio from the new position's first video time (PPSSPP-derived, not "
-                        "PSP-measured)\n");
+                        "over (PPSSPP-derived, not PSP-measured); the audio starts from the new position's "
+                        "first video time (this project's own model, not measured)\n");
     }
     ctx->audioFollowsVideo = ctx->videoStartPts != 0;
     ctx->videoPts = ctx->audioPts = 0;
