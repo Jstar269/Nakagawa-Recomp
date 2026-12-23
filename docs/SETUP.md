@@ -541,7 +541,9 @@ the data folder includes the config folder. Nakagawa stops with `FACTORY_RESET_U
 folder in place. On desktop, you can start with a fresh profile by closing the player and launching it with
 `--user-data-root` set to a new empty folder.
 
-**Saves and a real PSP.** Saves made in Nakagawa are plain, unencrypted files, not in the form a real PSP reads.
+**Saves and a real PSP.** Nakagawa can't read an encrypted PSP save yet
+([#2577](https://github.com/Jstar269/nakagawa-recomp/issues/2577)): **Add a save** refuses it and leaves your saves as
+they are. Saves made in Nakagawa are plain, unencrypted files, not in the form a real PSP reads.
 PPSSPP reads unencrypted saves, but no save-exchange check has been run for each title. Don't copy Nakagawa's saves
 over the save folder on your PSP's Memory Stick. Before you copy anything onto that card, keep a backup of your PSP's
 saves on your PC.

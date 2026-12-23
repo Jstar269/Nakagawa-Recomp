@@ -3847,7 +3847,7 @@ static void player_ui_nk_apply_action(PlayerRun *run, PlayerApp *app,
     } else if (action->kind == PLAYER_UI_ACTION_REMOVE_CONFIRM) {
         /* Remove from library (#1304): what Nakagawa built goes with it, the
            saves and the disc copy (#2003) only when the dialog's box was ticked. */
-        char reason[NK_MAX_PATH + 96];
+        char reason[PLAYER_ERROR_DETAILS_MAX];
         unsigned picked = (unsigned)action->primary;
         unsigned also = ((picked & PLAYER_UI_REMOVE_ALSO_SAVES) ? PLAYER_REMOVE_ALSO_SAVES : 0u) |
                         ((picked & PLAYER_UI_REMOVE_ALSO_DISC_COPY) ? PLAYER_REMOVE_ALSO_DISC_COPY
