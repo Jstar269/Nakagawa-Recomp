@@ -9484,27 +9484,73 @@ static int gpu_state_unsupported_reason(void) {
 
 /* psp.frag runs the color test on the colour ge.c's would be: under the test it computes the
  * texture function in integers as ge.c shade() does, and, where TEXFILTER is linear both ways,
- * filters the texel as ge.c sample_level_f does, in integers from the four texels (#3283). Three
- * inputs it cannot reproduce exactly stay on ge.c: a Gouraud-interpolated triangle colour (ge.c
- * interpolates it in its own float arithmetic and truncates), the fog factor of transform mode
- * (interpolated the same way), and a filter ge.c chooses per pixel: mip levels, or one TEXFILTER
- * field linear and the other nearest, which ge.c picks between by the texel footprint. The colour
- * key turns a colour 1 away into a pixel kept or dropped, so those draws stay on ge.c.
+ * filters the texel as ge.c sample_level_f does, in integers from the four texels (#3283). With one
+ * TEXFILTER field linear and the other nearest, ge.c picks between them by the texel footprint: where
+ * every pixel of a primitive has one footprint, the hook takes ge.c's pick and gives psp.frag that
+ * filter (ctest_filter_pick). Inputs it cannot reproduce exactly stay on ge.c: a Gouraud-interpolated
+ * triangle colour (ge.c interpolates it in its own float arithmetic and truncates), a fog factor that
+ * changes across the primitive (interpolated the same way), mip levels, and a mixed filter on a
+ * primitive whose footprint changes from pixel to pixel. The colour key turns a colour 1 away into a
+ * pixel kept or dropped, so those draws stay on ge.c.
  * `interp`: the primitive's vertex colours differ, so Gouraud shading interpolates them (a
  * triangle: tri_colours_vary; T&L, whose colours the vertex shader computes: always);
- * `persp`: transform mode. Returns the first cause that applies (GEGPU_CTEST_*, in their order),
- * or -1 when psp.frag draws the colour exactly. */
-static int color_test_colour_inexact(int interp, int persp) {
+ * `fog_varies`: transform mode, and the vertices' fog factors differ (a sprite, a line pixel and a
+ * point have one factor); `footprint_varies`: transform mode, and the vertices' 1/w differ (a
+ * sprite's texel step is one for all its pixels). Returns the first cause that applies
+ * (GEGPU_CTEST_*, in their order), or -1 when psp.frag draws the colour exactly. */
+static int color_test_colour_inexact(int interp, int fog_varies, int footprint_varies) {
     const GeState *g = s_ge;
     if (!color_test_active(g)) return -1;
     if (interp && g->shade_gouraud) return GEGPU_CTEST_GOURAUD;
-    if (persp && g->fog_enable) return GEGPU_CTEST_FOG;
+    if (fog_varies && g->fog_enable) return GEGPU_CTEST_FOG;
     if (g->tex_enable && g->tex_addr) {
         if (ge_tex_mip_active(g)) return GEGPU_CTEST_MIPS;
         const unsigned filter = tex_filter_variant(g->tex_filter);
-        if (filter == 1u || filter == 2u) return GEGPU_CTEST_FILTER;
+        if (footprint_varies && (filter == 1u || filter == 2u)) return GEGPU_CTEST_FILTER;
     }
     return -1;
+}
+
+/* Under the color test a primitive with one TEXFILTER field linear and the other nearest, and one
+ * footprint for all its pixels, takes the filter ge.c shade() picks for it: `minified` is ge.c's
+ * tex_footprint_rho2 above 1. psp.frag's exact texel then reads that filter alone (F_NEAREST). */
+static int ctest_filter_mixed(void) {
+    const GeState *g = s_ge;
+    const unsigned filter = tex_filter_variant(g->tex_filter);
+    return color_test_active(g) && g->tex_enable && g->tex_addr && (filter == 1u || filter == 2u);
+}
+
+static void ctest_filter_pick(Batch *b, int minified) {
+    const int linear = (int)((s_ge->tex_filter >> (minified ? 0 : 8)) & 1u);
+    const uint32_t bit = (uint32_t)F_NEAREST << 8;
+    b->pc.cfg[0] = (int32_t)(linear ? (uint32_t)b->pc.cfg[0] & ~bit : (uint32_t)b->pc.cfg[0] | bit);
+}
+
+/* ge.c raster_tri's footprint verdict for a triangle whose vertices share one 1/w (1 in through
+ * mode), which is one for all its pixels: its float expressions, on its 28.4 vertices, in its order. */
+static int tri_minified(const GeVtx *A, const GeVtx *B, const GeVtx *C, int persp) {
+    long long ax = (long long)floorf(A->x * 16.0f + 0.375f), ay = (long long)floorf(A->y * 16.0f + 0.375f);
+    long long bx = (long long)floorf(B->x * 16.0f + 0.375f), by = (long long)floorf(B->y * 16.0f + 0.375f);
+    long long cx = (long long)floorf(C->x * 16.0f + 0.375f), cy = (long long)floorf(C->y * 16.0f + 0.375f);
+    long long area2 = (bx - ax) * (cy - ay) - (cx - ax) * (by - ay);
+    if (area2 == 0) return 0;                            /* it covers no pixel */
+    if (area2 < 0) {
+        const GeVtx *v = B; B = C; C = v;
+        long long s = bx; bx = cx; cx = s;
+        s = by; by = cy; cy = s;
+        area2 = -area2;
+    }
+    const float inv = 1.0f / (float)area2;
+    const float u_ac = A->u - C->u, u_bc = B->u - C->u, v_ac = A->v - C->v, v_bc = B->v - C->v;
+    const float w0_dx = -(float)(cy - by) * 16.0f * inv, w1_dx = -(float)(ay - cy) * 16.0f * inv;
+    const float w0_dy = (float)(cx - bx) * 16.0f * inv, w1_dy = (float)(ax - cx) * 16.0f * inv;
+    float u_dx = w0_dx * u_ac + w1_dx * u_bc, v_dx = w0_dx * v_ac + w1_dx * v_bc;
+    float u_dy = w0_dy * u_ac + w1_dy * u_bc, v_dy = w0_dy * v_ac + w1_dy * v_bc;
+    if (persp) {
+        const float inv_rw = C->rw != 0.0f ? 1.0f / C->rw : 1.0f;
+        u_dx *= inv_rw; v_dx *= inv_rw; u_dy *= inv_rw; v_dy *= inv_rw;
+    }
+    return fmaxf(u_dx * u_dx + v_dx * v_dx, u_dy * u_dy + v_dy * v_dy) > 1.0f;
 }
 
 /* Whether a primitive under the color test goes to ge.c: one whose colour psp.frag cannot
@@ -9515,9 +9561,9 @@ static int color_test_colour_inexact(int interp, int persp) {
  * otherwise hand the target back and forth, one readback per switch. A primitive the GPU draws
  * ends the run, so a run of exact draws stays on the GPU. Returns the cause (GEGPU_CTEST_*, RUN
  * for the run), or -1 when the GPU draws the primitive. */
-static int color_test_soft(int interp, int persp) {
+static int color_test_soft(int interp, int fog_varies, int footprint_varies) {
     if (!color_test_active(s_ge)) return -1;
-    const int cause = color_test_colour_inexact(interp, persp);
+    const int cause = color_test_colour_inexact(interp, fog_varies, footprint_varies);
     if (cause >= 0) return cause;
     return s_soft_last.on && s_soft_last.fbp == s_ge->fbp ? GEGPU_CTEST_RUN : -1;
 }
@@ -9872,8 +9918,10 @@ static int hook_tri(const GeVtx *A, const GeVtx *B, const GeVtx *C, int persp) {
      * it is judged by exactness alone. */
     const int ctest_on = __builtin_expect(s_ge->color_test_enable != 0, 0);
     const int vary = ctest_on && tri_colours_vary(A, B, C);
-    const int ctest_cause = !ctest_on ? -1 : s_wing_dst ? color_test_colour_inexact(vary, persp)
-                                                        : color_test_soft(vary, persp);
+    const int fog_varies = ctest_on && persp && (A->fog != C->fog || B->fog != C->fog);
+    const int rw_varies = ctest_on && persp && (A->rw != C->rw || B->rw != C->rw);
+    const int ctest_cause = !ctest_on ? -1 : s_wing_dst ? color_test_colour_inexact(vary, fog_varies, rw_varies)
+                                                        : color_test_soft(vary, fog_varies, rw_varies);
     const int soft_ctest = ctest_cause >= 0;
     if (__builtin_expect(s_wing_dst != NULL, 0)) {
         if (!wing_state(persp, 0, soft_ctest, &b)) return cpu_profile_hook_leave(1);
@@ -9897,6 +9945,7 @@ static int hook_tri(const GeVtx *A, const GeVtx *B, const GeVtx *C, int persp) {
         s_tri_state.target = s_cur;
         s_tri_state.batch = b;
     }
+    if (ctest_on && ctest_filter_mixed()) ctest_filter_pick(&b, tri_minified(A, B, C, persp));
     const int movie = movie_draw_samples(&b);   /* before smart 2D or a 1:1 draw rebinds the set */
     int onetoone = -1;   /* tri_onetoone's verdict, taken once: unknown until a candidate needs it */
     if (hm_level0_candidate(&b)) {
@@ -10005,7 +10054,7 @@ static int hook_tnl_prim(const GeTnlPrim *p) {
         return 0;
     }
     cpu_profile_hook_enter();
-    const int ctest_cause = color_test_soft(1, 1);
+    const int ctest_cause = color_test_soft(1, 1, 1);
     const int fb = fallback_hook_result(software_fallback_begin_counted(
         ctest_cause >= 0 ? GEGPU_FALLBACK_COLOR_TEST : -1, ctest_cause, 0));
     if (fb >= 0) return cpu_profile_hook_leave(fb);
@@ -10038,6 +10087,8 @@ static int hook_tnl_prim(const GeTnlPrim *p) {
     return cpu_profile_hook_leave(1);
 }
 
+static float line_clamp01(float v) { return v < 0.0f ? 0.0f : v > 1.0f ? 1.0f : v; }
+
 /* One axis of a nearest-filtered sprite above 1x, from coordinate *a at its first pixel edge to
  * *b at its last, over `span` pixels. At one texel per pixel, either direction, the PSP samples
  * texel T = floor(a + 0.5 * w) at the first pixel's centre and T + k * w at pixel k
@@ -10060,9 +10111,9 @@ static int hook_sprite(const GeVtx *p0, const GeVtx *p1, int persp) {
       if (!hook_finite(vv, 2)) return cpu_profile_hook_leave(1); }
     Batch b;
     if (__builtin_expect(s_wing_dst != NULL, 0)) {
-        if (!wing_state(persp, 1, color_test_colour_inexact(0, persp) >= 0, &b)) return cpu_profile_hook_leave(1);
+        if (!wing_state(persp, 1, color_test_colour_inexact(0, 0, 0) >= 0, &b)) return cpu_profile_hook_leave(1);
     } else {
-        const int fb = fallback_hook_result(software_fallback_begin_ctest(color_test_soft(0, persp)));
+        const int fb = fallback_hook_result(software_fallback_begin_ctest(color_test_soft(0, 0, 0)));
         if (fb >= 0) return cpu_profile_hook_leave(fb);
         state_get(persp, 1, &b);
         if (!begin_target()) return cpu_profile_hook_leave(target_failed_fallback());
@@ -10117,6 +10168,10 @@ static int hook_sprite(const GeVtx *p0, const GeVtx *p1, int persp) {
     float ul = (p0->x <= p1->x) ? u0 : u1, ur = (p0->x <= p1->x) ? u1 : u0;
     float vt = (p0->y <= p1->y) ? v0 : v1, vbm = (p0->y <= p1->y) ? v1 : v0;
     if (!persp) { ul = thru_u[0]; ur = thru_u[1]; vt = thru_v[0]; vbm = thru_v[1]; }
+    if (guest_span && ctest_filter_mixed()) {       /* ge.c fill_sprite's texel step, squared */
+        const float u_dir = (ur - ul) / (xb - xa), v_dir = (vbm - vt) / (yb - ya);
+        ctest_filter_pick(&b, fmaxf(u_dir * u_dir, v_dir * v_dir) > 1.0f);
+    }
     const int movie = movie_draw_samples(&b);   /* before smart 2D, a 1:1 draw or a glyph rebinds the set */
     if (guest_span && hm_level0_candidate(&b) &&
         (nk_smart2d_sprite(xa, ya, xb, yb, ul, vt, ur, vbm) ||
@@ -10144,6 +10199,10 @@ static int hook_sprite(const GeVtx *p0, const GeVtx *p1, int persp) {
     }
 
     float z = p1->z, fog = p1->fog;
+    /* One factor for the whole sprite: under the color test, the middle of its 1/256 step, which
+     * psp.frag truncates back whatever the interpolation adds (as a line's pixels carry it). */
+    if (persp && s_ge->fog_enable && color_test_active(s_ge))
+        fog = ((float)(int)(line_clamp01(fog) * 256.0f) + 0.5f) / 256.0f;
     int r = p1->r, g = p1->g, bb_ = p1->b, a = p1->a;
 
     ensure_room(6);
@@ -10236,8 +10295,6 @@ static int hook_sprite(const GeVtx *p0, const GeVtx *p1, int persp) {
 
 static int dst_batch_place(Batch *b, const uint32_t *px, int n);
 static void point_batch_note(const Batch *b);
-
-static float line_clamp01(float v) { return v < 0.0f ? 0.0f : v > 1.0f ? 1.0f : v; }
 
 typedef struct LinePx { int x, y, r, g, b, a; float z, fog, u, v; } LinePx;
 
@@ -10566,7 +10623,9 @@ static void point_batch_note(const Batch *b) {
  * its depth is the one ge.c stores (clamp_z) and its fog factor ge.c's, as for lines. A point has
  * no footprint (ge.c samples it with rho2 0), so its texture is sampled at one coordinate with the
  * magnification filter at level 0, which psp.frag gets from a constant coordinate: the CPU divides
- * it by rw as ge.c does and places it with point_texel_axis. Two kinds stay on ge.c
+ * it by rw as ge.c does and places it with point_texel_axis, and batch_exact_texel has psp.frag
+ * filter it and run the texture function in integers, as for a line. The color test keeps no point:
+ * its colour, fog included, is ge.c's. Two kinds stay on ge.c
  * (GEGPU_FALLBACK_POINT): a point in clear mode, which ge.c draws with its tests and without
  * touching alpha (draw_point_vtx has no clear branch) where the GPU path's clear state is a
  * sprite's; and a textured point with mip levels, whose level comes from ge.c's level of detail,
@@ -10580,14 +10639,13 @@ static int hook_point(const GeVtx *A, int persp) {
     /* ge.c zrange_ok, checked after a declining hook: the point draws nothing on either side. */
     if (persp && ((int)A->z < (int)s_ge->minz || (int)A->z > (int)s_ge->maxz)) return cpu_profile_hook_leave(1);
     const int textured = s_ge->tex_enable && !s_ge->clear && s_ge->tex_addr;
-    const int ctest_cause = color_test_colour_inexact(0, persp);
-    const int forced = s_ge->clear || (textured && ge_tex_mip_active(s_ge)) ? GEGPU_FALLBACK_POINT
-                     : ctest_cause >= 0 ? GEGPU_FALLBACK_COLOR_TEST : -1;
-    const int fb = fallback_hook_result(software_fallback_begin_counted(forced, ctest_cause, 1));
+    const int forced = s_ge->clear || (textured && ge_tex_mip_active(s_ge)) ? GEGPU_FALLBACK_POINT : -1;
+    const int fb = fallback_hook_result(software_fallback_begin(forced));
     if (fb >= 0) return cpu_profile_hook_leave(fb);
     Batch b;
     state_get(persp, 1, &b);              /* sprite semantics: no culling */
     if (!begin_target()) return cpu_profile_hook_leave(target_failed_fallback());
+    if (textured) batch_exact_texel(&b);
     const float x0 = truncf(A->x), y0 = truncf(A->y);   /* ge.c: (int)A->x, (int)A->y */
     const float z = A->z < 0.0f ? 0.0f : A->z > 65535.0f ? 65535.0f : (float)(uint16_t)A->z;
     const int use_fog = persp && s_ge->fog_enable;

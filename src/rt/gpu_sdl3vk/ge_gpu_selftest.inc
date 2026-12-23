@@ -6291,6 +6291,12 @@ static int coherence_run_stencil_constant(void) {
  *    coordinate before the filter would take the next weight or texel; two run an alpha test on
  *    the texture function's alpha (modulate doubled, whose alpha is not doubled, and decal, whose
  *    alpha is the vertex alpha);
+ *  - mixed (8888): the linear list's texture with one TEXFILTER field linear and the other nearest,
+ *    each way round, magnified, minified and at exactly one texel per pixel (which is magnified), as
+ *    sprites and as pairs of flat triangles, clamped and repeated: each primitive has one footprint,
+ *    so ge.c's filter pick is the hook's (ctest_filter_pick) and this list stays on the GPU;
+ *  - transform (8888): the same mixed filters in transform mode under fog, as sprites and as pairs of
+ *    triangles whose vertices share one depth: one fog factor and one 1/w each, so exact too;
  *  - render target (8888): six of those cells sampling the same texels at a sub-rect of a GPU
  *    target, bound directly (stride 512, offset (40, 24)), the rest of the target hashed;
  *  - routing (8888): seven sprites routed by color_test_soft: one inexact (ge.c), the exact one
@@ -6303,7 +6309,7 @@ static int coherence_run_stencil_constant(void) {
  * A table of states then checks color_test_colour_inexact() directly, including the Gouraud
  * triangle and transform-mode fog cases these sprite lists cannot reach, and tri_colours_vary(). */
 enum { CTP_FLAT_8888, CTP_FLAT_5650, CTP_FLAT_5551, CTP_FLAT_4444, CTP_BLEND_8888,
-       CTP_TEX_8888, CTP_TEXDBL_8888, CTP_TEXMOD_8888, CTP_TEXLIN_8888, CTP_RTT_8888,
+       CTP_TEX_8888, CTP_TEXDBL_8888, CTP_TEXMOD_8888, CTP_TEXLIN_8888, CTP_TEXMIXED_8888, CTP_XFORM_8888, CTP_RTT_8888,
        CTP_ROUTE_8888, CTP_KINDS };
 #define CTP_TEX 0x08100000u                      /* 16x16 8888 texture in main RAM */
 #define CTP_TEXLIN 0x08104000u                   /* the linear list's 16x16 8888 texture */
@@ -6352,6 +6358,65 @@ static uint32_t ctp_func_rgb(uint32_t tfunc, uint32_t t, uint32_t vc, uint32_t e
         out |= (uint32_t)(r > 255 ? 255 : r) << (8 * c);
     }
     return out;
+}
+
+static void ptp_transform_setup(StpList *l, int outside);
+
+/* The mixed and transform lists' cells: 24 rectangles of 24 x 24 pixels over ctp_lin_texel's texture. */
+static void ctp_mixed_cells(StpList *l, uint32_t *vaddr, int transform) {
+    static const uint32_t tfunc[3] = { 0x003u, 0x100u, 0x101u };       /* replace, modulate, decal */
+    /* Texels over 24 pixels. One texel per pixel puts every pixel of a transform-mode triangle on a
+     * 1/16 weight step, where psp.frag's interpolation and ge.c's may fall on either side
+     * (psp.frag ct_snap), so the transform list magnifies a little instead. */
+    const float span[3] = { 16.0f, 48.0f, transform ? 21.7f : 24.0f };
+    const uint32_t vcol = 0xD0B06A3Du;
+    uint32_t *tex = (uint32_t *)SR_HOST(CTP_TEXLIN);
+    for (uint32_t i = 0; i < 16u * 16u; i++) tex[i] = ctp_lin_texel(i);
+    stp_emit(l, 0xA0, CTP_TEXLIN & 0x00FFFFFFu);
+    stp_emit(l, 0xA8, 16u | ((CTP_TEXLIN & 0xFF000000u) >> 8));
+    stp_emit(l, 0xB8, 4u | (4u << 8));
+    stp_emit(l, 0xC0, 0); stp_emit(l, 0xC2, 0); stp_emit(l, 0xC3, 3);
+    stp_emit(l, 0xCB, 0);
+    stp_emit(l, 0x1E, 1);
+    stp_emit(l, 0x21, 0);
+    if (transform) ptp_transform_setup(l, 0);
+    stp_emit(l, 0x12, 3u | (7u << 2) | (3u << 7) | (transform ? 0u : (1u << 23)));
+    for (uint32_t c = 0; c < 24u; c++) {
+        const uint32_t tri = (c / 6u) & 1u, tf = tfunc[(c / 2u + c / 6u) % 3u];
+        const float x0 = (float)(STP_ORIGIN + 28u * (c % 12u)), y0 = (float)(STP_ORIGIN + 28u * (c / 12u));
+        /* Minified two texels a pixel from 1.31, every other linear tap pair straddles two blocks. */
+        const float s = span[(c / 2u) % 3u], u0 = s == 24.0f ? 0.25f : s == 48.0f ? 1.31f : 0.31f;
+        const float mz = (float)((int)(c * 61u % 1601u) - 800) / 1000.0f, w = transform ? 0.5f * mz + 2.0f : 1.0f;
+        CtpTexVtx q[4];
+        for (uint32_t k = 0; k < 4u; k++) {                /* the corners, left to right, top to bottom */
+            float x = x0 + 24.0f * (float)(k & 1u), y = y0 + 24.0f * (float)(k >> 1);
+            float u = u0 + s * (float)(k & 1u), tv = (s == 48.0f ? u0 : 0.5f * u0) + s * (float)(k >> 1);
+            if (transform) {
+                x = ((x - 240.0f) / 240.0f) * w; y = ((136.0f - y) / 136.0f) * w;
+                u /= 16.0f; tv /= 16.0f;                   /* TEXSCALE 1: u times the texture width */
+            }
+            q[k] = (CtpTexVtx){ u, tv, vcol, x, y, transform ? mz : 0.0f };
+        }
+        static const uint8_t order[2][6] = { { 0, 3, 0, 0, 0, 0 }, { 0, 1, 2, 2, 1, 3 } };
+        const uint32_t n = tri ? 6u : 2u;
+        CtpTexVtx *v = (CtpTexVtx *)SR_HOST(*vaddr);
+        for (uint32_t k = 0; k < n; k++) v[k] = q[order[tri][k]];
+        stp_emit(l, 0xC6, (c & 1u) ? 0x100u : 0x001u);
+        stp_emit(l, 0xC7, c >= 12u ? 0x101u : 0u);
+        stp_emit(l, 0xC9, tf);
+        /* Not equal: the key texel under the function, or, where fog and w change the colour, a red
+         * below 128. */
+        stp_emit(l, 0xD8, 3u);
+        stp_emit(l, 0xD9, transform ? 0u : ctp_func_rgb(tf, CTP_LIN_KEY, vcol, CTP_LIN_ENV));
+        stp_emit(l, 0xDA, transform ? 0x000080u : 0xFFFFFFu);
+        stp_emit(l, 0x01, *vaddr & 0x00FFFFFFu);
+        stp_emit(l, 0x04, ((tri ? 3u : 6u) << 16) | n);
+        *vaddr += n * (uint32_t)sizeof(CtpTexVtx);
+    }
+    stp_emit(l, 0xC6, 0); stp_emit(l, 0xC7, 0);
+    stp_emit(l, 0x1E, 0); stp_emit(l, 0x1F, 0);
+    stp_emit(l, 0xD6, 0); stp_emit(l, 0xD7, 0xFFFFu);
+    stp_emit(l, 0x12, (7u << 2) | (3u << 7) | (1u << 23));
 }
 
 /* The list of `kind`, with the color test enabled (`on`) or left off. */
@@ -6431,10 +6496,12 @@ static uint32_t ctp_list(uint32_t base, int kind, int on) {
         stp_emit(&l, 0xC6, 0); stp_emit(&l, 0xC7, 0);
         stp_emit(&l, 0x1E, 0);
         stp_emit(&l, 0x12, (7u << 2) | (3u << 7) | (1u << 23));
+    } else if (kind == CTP_TEXMIXED_8888 || kind == CTP_XFORM_8888) {
+        ctp_mixed_cells(&l, &vaddr, kind == CTP_XFORM_8888);
     } else if (kind == CTP_ROUTE_8888) {
         /* Sprites of CTP_TEX under the color test NOTEQUAL its key, MODULATE by white (exact on
          * the GPU with the test on or off), routed by color_test_soft: S1 exact (GPU); S2
-         * TEXFILTER linear for minification only (inexact: ge.c, one readback); S3 exact, after
+         * with mip levels (inexact: ge.c, one readback); S3 exact, after
          * ge.c drew S2 into this buffer (ge.c); S4 exact into another colour buffer, CTP_ROUTE_B
          * at stride 64 (GPU: the rule is per buffer); S5 exact back in this buffer (GPU: S4 was
          * drawn on the GPU), in S4's state but for the buffer, so its scissor must not keep S4's
@@ -6457,7 +6524,8 @@ static uint32_t ctp_list(uint32_t base, int kind, int on) {
             CtpTexVtx *v = (CtpTexVtx *)SR_HOST(vaddr);
             v[0] = (CtpTexVtx){ 0.0f, 0.0f, 0xFFFFFFFFu, x, y, 0.0f };
             v[1] = (CtpTexVtx){ 16.0f, 16.0f, 0xFFFFFFFFu, x + 16.0f, y + 16.0f, 0.0f };
-            stp_emit(&l, 0xC6, k == 1u ? 1u : 0u);
+            stp_emit(&l, 0xC6, k == 1u ? 4u : 0u);
+            stp_emit(&l, 0xC2, k == 1u ? 1u << 16 : 0u);
             stp_emit(&l, 0x27, on && k != 5u ? 1u : 0u);
             stp_emit(&l, 0x9C, fb & 0x00FFFFFFu);
             stp_emit(&l, 0x9D, (k == 3u ? 64u : 512u) | ((fb & 0xFF000000u) >> 8));
@@ -6646,7 +6714,7 @@ static int ctp_causes_ok(const char *name, const unsigned long long sw0[GEGPU_CT
 static int coherence_run_color_test(void) {
     static const char *const names[CTP_KINDS] = { "flat-8888", "flat-5650", "flat-5551",
                                                   "flat-4444", "blended-8888", "textured-8888",
-                                                  "doubled-8888", "modulated-8888", "linear-8888",
+                                                  "doubled-8888", "modulated-8888", "linear-8888", "mixed-8888", "transform-8888",
                                                   "render-target-8888", "routing-8888" };
     const uint32_t base = 0x04000000u | 0x00140000u, bytes = FB_W * FB_H * 4u;
     uint8_t *gpu_out = (uint8_t *)malloc(bytes), *sw_out = (uint8_t *)malloc(bytes);
@@ -6681,12 +6749,12 @@ static int coherence_run_color_test(void) {
                     fell, readbacks, want_fell, want_rb);
             ok = 0;
         }
-        /* By cause: the routing list's inexact sprite has one TEXFILTER field linear (FILTER, with
-         * the readback), and the exact one after it in the same buffer follows it (RUN). */
+        /* By cause: the routing list's inexact sprite has mip levels (MIPS, with the
+         * readback), and the exact one after it in the same buffer follows it (RUN). */
         unsigned want_csw[GEGPU_CTEST_CAUSES] = { 0 }, want_crb[GEGPU_CTEST_CAUSES] = { 0 };
         if (kind == CTP_ROUTE_8888) {
-            want_csw[GEGPU_CTEST_FILTER] = 1u;
-            want_crb[GEGPU_CTEST_FILTER] = 1u;
+            want_csw[GEGPU_CTEST_MIPS] = 1u;
+            want_crb[GEGPU_CTEST_MIPS] = 1u;
             want_csw[GEGPU_CTEST_RUN] = 1u;
         }
         if (!ctp_causes_ok(name, cause0, &before, &after, want_csw, want_crb)) ok = 0;
@@ -6812,7 +6880,7 @@ static int coherence_run_color_test(void) {
             ok = 0;
         }
     }
-    /* color_test_colour_inexact(interp, persp) under Gouraud shading, fog, a texture function
+    /* color_test_colour_inexact(interp, persp, persp), a primitive whose fog and 1/w vary, under Gouraud shading, fog, a texture function
      * (0xFFFF: untextured; bit 8 texture alpha, bit 16 colour doubling), a filter and a
      * texture format (3 8888, 0 5650, 2 4444, 5 CLUT8), and `levels` mip levels past level 0: the
      * cause it names (GEGPU_CTEST_*, the first that applies, #3283), or -1 for exact. */
@@ -6833,12 +6901,14 @@ static int coherence_run_color_test(void) {
         { 0, 0, 0, 0, 0x102u, 0u, CX, 3u, 0u },       /* blend */
         { 0, 0, 0, 0, 0x104u, 0u, CX, 3u, 0u },       /* add */
         /* and filters as ge.c does where TEXFILTER is linear both ways; where only one field is,
-         * ge.c picks by the footprint, which psp.frag does not compute: ge.c draws it */
+         * ge.c picks by the footprint: exact where that is one for the primitive, else ge.c draws it */
         { 0, 0, 0, 0, 0x103u, 0x101u, CX, 3u, 0u },   /* replace, linear both ways */
         { 0, 0, 0, 0, 0x100u, 0x101u, CX, 3u, 0u },   /* modulate, linear both ways */
         { 0, 0, 0, 0, 0x100u, 0x105u, CX, 3u, 0u },   /* modulate, linear (minification field 5, no levels) */
-        { 0, 0, 0, 0, 0x103u, 0x001u, CL, 3u, 0u },   /* replace, linear minification only */
-        { 0, 0, 0, 0, 0x103u, 0x100u, CL, 3u, 0u },   /* replace, linear magnification only */
+        { 0, 0, 0, 0, 0x103u, 0x001u, CX, 3u, 0u },   /* replace, linear minification only */
+        { 0, 0, 0, 0, 0x103u, 0x100u, CX, 3u, 0u },   /* replace, linear magnification only */
+        { 0, 1, 0, 0, 0x103u, 0x001u, CL, 3u, 0u },   /* the same where the footprint varies */
+        { 0, 1, 0, 0, 0x103u, 0x100u, CL, 3u, 0u },
         { 0, 1, 1, 0, 0x100u, 0x101u, CX, 3u, 0u },   /* transform mode, flat colour, no fog */
         { 1, 0, 1, 0, 0x100u, 0x101u, CG, 3u, 0u },   /* filtered, but Gouraud colours that differ */
         { 0, 0, 0, 0, 0x10103u, 0u, CX, 3u, 0u }, /* replace, colour doubled: whole texels doubled and clamped */
@@ -6863,7 +6933,7 @@ static int coherence_run_color_test(void) {
         s_ge->tex_func = cx[i].tfunc & 0x101FFu; s_ge->tex_filter = cx[i].filter;
         s_ge->tex_fmt = cx[i].fmt;
         s_ge->tex_max_level = cx[i].levels;
-        const int got = color_test_colour_inexact(cx[i].interp, cx[i].persp);
+        const int got = color_test_colour_inexact(cx[i].interp, cx[i].persp, cx[i].persp);
         if (got != cx[i].want) {
             fprintf(stderr, "gpu coherence selftest [color-test]: colour-exactness cell %u gave %d, want %d\n",
                     i, got, cx[i].want);
@@ -7323,20 +7393,17 @@ static int coherence_run_lines(void) {
  * batch reads the destination from before it, so point_batch_place must split on a repeated pixel.
  * Stencil on 4444 (increment on pass, zero on fail) also revisits each position, but stencil's
  * own self-dependency rule already separates overlapping draws on the snapshot route.
- * Exact kinds must equal ge.c bit for bit. Linear REPLACE allows one step per channel, alpha
- * included, for filtering where ge.c truncates. Only the modulated, blended kind allows another
- * step for the product and doubling and PARITY_FF_BOUND more for blending. The alpha test is not
- * run on a modulated alpha here: a float alpha one step from ge.c's crosses the reference at some texels,
- * which is the fragment stage's, not the point's. */
+ * Every kind must equal ge.c bit for bit, filtered and modulated ones too (batch_exact_texel), but
+ * for the modulated, blended one: the fixed-function blend may differ by PARITY_FF_BOUND. The
+ * textured color-test kind is modulated, linear and fogged in transform mode. */
 enum { PTP_FLAT_8888, PTP_FLAT_5650, PTP_FLAT_4444, PTP_DEPTH_8888, PTP_CTEST_8888, PTP_TEXN_8888,
        PTP_TEXL_8888, PTP_ABSDIFF_8888, PTP_MODBLEND_8888, PTP_TRANSFORM_8888, PTP_DITHBLEND_8888,
        PTP_CLUT_5551, PTP_CLAMP_8888, PTP_MINLIN_8888, PTP_MAGLIN_8888, PTP_STENCIL_4444, PTP_MASK_8888,
-       PTP_ZRANGE_8888, PTP_MIP_8888, PTP_CLEAR_8888, PTP_DENSE_8888, PTP_KINDS };
+       PTP_ZRANGE_8888, PTP_CTESTTEX_8888, PTP_MIP_8888, PTP_CLEAR_8888, PTP_DENSE_8888, PTP_KINDS };
 #define PTP_POINTS 2048u
 #define PTP_STRIPE_WIDTH 4u
 #define PTP_DENSE_SIDE 8u
 #define PTP_DENSE_PIXELS (PTP_DENSE_SIDE * PTP_DENSE_SIDE)
-#define PTP_FLOAT_BOUND (2 + PARITY_FF_BOUND)
 #define PTP_CLUT (CTP_TEX + 0x800u)                     /* 256 8888 entries after the texture */
 
 static uint32_t ptp_fmt(int kind) {
@@ -7345,8 +7412,7 @@ static uint32_t ptp_fmt(int kind) {
 }
 
 static int ptp_bound(int kind) {
-    if (kind == PTP_MODBLEND_8888) return PTP_FLOAT_BOUND;
-    return kind == PTP_TEXL_8888 || kind == PTP_MAGLIN_8888 ? 1 : 0;
+    return kind == PTP_MODBLEND_8888 ? PARITY_FF_BOUND : 0;
 }
 
 /* The kinds whose every pixel two points of the list draw, the second over the first. */
@@ -7355,7 +7421,7 @@ static int ptp_twice(int kind) {
 }
 
 static int ptp_transform(int kind) {
-    return kind == PTP_TRANSFORM_8888 || kind == PTP_ZRANGE_8888;
+    return kind == PTP_TRANSFORM_8888 || kind == PTP_ZRANGE_8888 || kind == PTP_CTESTTEX_8888;
 }
 
 static int ptp_depth(int kind) {
@@ -7423,7 +7489,7 @@ static void ptp_texture(StpList *l, int kind) {
     }
     /* TEXFILTER: minification in bits 0-2, magnification in bit 8. */
     stp_emit(l, 0xC6, mips ? (4u | (1u << 8)) : linear ? (1u | (1u << 8)) : kind == PTP_MINLIN_8888 ? 1u
-                     : kind == PTP_MAGLIN_8888 ? (1u << 8) : 0u);
+                     : kind == PTP_MAGLIN_8888 || kind == PTP_CTESTTEX_8888 ? (1u << 8) : 0u);
     stp_emit(l, 0xC7, kind == PTP_CLAMP_8888 ? (1u | (1u << 8)) : 0u);   /* clamp, or repeat both ways */
     stp_emit(l, 0xC8, 0);                                /* TEXLEVEL: automatic, no bias */
     stp_emit(l, 0xC9, 3u | (1u << 8));                   /* REPLACE, texel alpha */
@@ -7454,7 +7520,7 @@ static uint32_t ptp_list(uint32_t base, int kind) {
     }
     if (kind == PTP_CLEAR_8888 || kind == PTP_ZRANGE_8888)
         stp_emit(&l, 0xD3, 1u | 0x700u);                 /* clear colour, alpha and depth */
-    if (kind == PTP_CTEST_8888) {
+    if (kind == PTP_CTEST_8888 || kind == PTP_CTESTTEX_8888) {
         stp_emit(&l, 0x27, 1);
         stp_emit(&l, 0xD8, 3u);                          /* not equal under the mask */
         stp_emit(&l, 0xD9, 0x000080u);
@@ -7483,6 +7549,7 @@ static uint32_t ptp_list(uint32_t base, int kind) {
         stp_emit(&l, 0x22, 1);
         stp_emit(&l, 0xDB, 6u | (0x7Fu << 8) | (0xFFu << 16));   /* alpha > 127 */
     }
+    if (kind == PTP_CTESTTEX_8888) stp_emit(&l, 0xC9, 1u << 8);   /* MODULATE, texel alpha */
     if (kind == PTP_MODBLEND_8888)
         stp_emit(&l, 0xC9, 0u | (1u << 8) | (1u << 16)); /* MODULATE, texel alpha, colour doubled */
     if (transform) ptp_transform_setup(&l, kind == PTP_ZRANGE_8888);   /* depth 17768 .. 42768: all below minz */
@@ -7579,7 +7646,7 @@ static int coherence_run_points(void) {
                                                   "abs-diff-8888", "modulate-blend-8888", "transform-8888",
                                                   "dither-blend-8888", "clut8-5551", "clamp-8888",
                                                   "min-linear-8888", "mag-linear-8888", "stencil-4444",
-                                                  "color-mask-8888", "depth-range-clear-8888", "mips-8888",
+                                                  "color-mask-8888", "depth-range-clear-8888", "color-test-tex-8888", "mips-8888",
                                                   "clear-8888", "dense-8888" };
     if (dro_interlock_refused()) {
         printf("gpu coherence selftest: SKIP points (SR_GPU_DST_READ=interlock was refused; the reason "
@@ -7591,7 +7658,7 @@ static int coherence_run_points(void) {
     uint16_t *gpu_z = (uint16_t *)malloc(FB_W * FB_H * 2u);
     if (!gpu_out || !sw_out || !gpu_z) { free(gpu_out); free(sw_out); free(gpu_z); return 0; }
     GeState saved = *s_ge;
-    int ok = 1, max_linear = 0, max_modulated = 0;
+    int ok = 1, max_modulated = 0;
     unsigned differing = 0, min_drawn = UINT32_MAX, clear_writes = 0;
     for (int kind = 0; kind < PTP_KINDS && ok; kind++) {
         const uint32_t fmt = ptp_fmt(kind), bpp = fmt == 3u ? 4u : 2u;
@@ -7701,7 +7768,7 @@ static int coherence_run_points(void) {
             if (i % FB_W >= 480u || g == w) continue;
             int bad = 1;
             if (bound) {
-                int *max_delta = kind == PTP_MODBLEND_8888 ? &max_modulated : &max_linear;
+                int *max_delta = &max_modulated;
                 bad = 0;
                 for (int c = 0; c < 4; c++) {
                     int d = (int)((g >> (8 * c)) & 0xFFu) - (int)((w >> (8 * c)) & 0xFFu);
@@ -7738,8 +7805,8 @@ static int coherence_run_points(void) {
     }
     printf("gpu coherence selftest: PASS %-22s lists=%d of %u points: no fallback or fallback readback "
            "except mips and clear (all points on ge.c); depth exact including clear (%u writes); colour exact except "
-           "linear max=%d/1 and modulated-blended max=%d/%d; non-dense min drawn=%u; batch identity OK\n",
-           "points", PTP_KINDS, PTP_POINTS, clear_writes, max_linear, max_modulated, PTP_FLOAT_BOUND, min_drawn);
+           "modulated-blended max=%d/%d; non-dense min drawn=%u; batch identity OK\n",
+           "points", PTP_KINDS, PTP_POINTS, clear_writes, max_modulated, PARITY_FF_BOUND, min_drawn);
     return 1;
 }
 
@@ -8030,10 +8097,10 @@ static int fallback_counts_scene(int r, GeGpuFallbackCounts c[3]) {
     case GEGPU_FALLBACK_STENCIL:      /* agreeing ops, textured from the framebuffer, alpha-tested */
         coherence_stencil_fallback_state(1);
         break;
-    case GEGPU_FALLBACK_COLOR_TEST:    /* linear minification only: ge.c picks the filter per pixel */
+    case GEGPU_FALLBACK_COLOR_TEST:    /* mip levels: the level is ge.c's */
         s_ge->color_test_enable = 1; s_ge->color_test = 2u;
         s_ge->tex_enable = 1; s_ge->tex_addr = 0x04180000u; s_ge->tex_w = s_ge->tex_h = 8;
-        s_ge->tex_func = 0x100u; s_ge->tex_filter = 1u; s_ge->tex_max_level = 0u;
+        s_ge->tex_func = 0x100u; s_ge->tex_filter = 4u; s_ge->tex_max_level = 1u;
         break;
     case GEGPU_FALLBACK_WRITE_MASK: s_ge->mask_rgb = 0x0000F0u; break;   /* half of red */
     case GEGPU_FALLBACK_RAM_FB: s_ge->fbp = 0x08000000u; break;
