@@ -23,6 +23,8 @@ from io import StringIO
 import json
 import os
 from pathlib import Path
+import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -204,6 +206,66 @@ class ContribRefreshEqualsRealRefreshTests(unittest.TestCase):
         self.assertEqual(self.fixture.controls(), before)
         self.assertIn(PATH_A, buffer.getvalue())
         self.assertIn("wrote nothing", buffer.getvalue())
+
+
+class ContribRefreshMakeTargetTests(unittest.TestCase):
+    """``make contrib-refresh`` on a branch behind ``origin/main``, the usual state of a pull request (#4536)."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.fixture = TrustedLedgerRepository(self._tmp.name)
+        self.root = self.fixture.root
+        _git(self.root, "checkout", "-q", "-b", "topic")
+        self.fixture._write({PATH_B: BETA_EDITED})
+        self.fixture._commit("edit beta on the branch")
+        _git(self.root, "checkout", "-q", "main")
+        self.fixture._write({PATH_A: b"# alpha\n\nmain moved on\n"})
+        self.main_tip = self.fixture._commit("edit alpha on main")
+        _git(self.root, "update-ref", "refs/remotes/origin/main", self.main_tip)
+        _git(self.root, "checkout", "-q", "topic")
+
+    def _target_arguments(self, base: str | None = None) -> list[str]:
+        """The arguments the real target gives the tool, from a dry run of the Makefile."""
+        make = shutil.which("mingw32-make") or shutil.which("make")
+        if not make:
+            self.skipTest("GNU Make is required for the contrib-refresh dry run")
+        env = {name: value for name, value in os.environ.items()
+               if name not in ("CONTRIB_BASE", "CONTRIB_REFRESH_CHECK", "MAKEFLAGS", "MFLAGS")}
+        if base is not None:
+            env["CONTRIB_BASE"] = base
+        proc = subprocess.run(
+            [make, "-n", "--no-print-directory", "contrib-refresh",
+             f"BUILD_ROOT={(Path(self._tmp.name) / 'make-build').as_posix()}"],
+            cwd=contrib_refresh.ROOT, env=env, capture_output=True, text=True, timeout=120,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        lines = [line for line in proc.stdout.splitlines() if "tools/contrib_refresh.py" in line]
+        self.assertEqual(len(lines), 1, proc.stdout)
+        words = shlex.split(lines[0])
+        return words[words.index("tools/contrib_refresh.py") + 1:]
+
+    def _run(self, arguments: list[str]) -> tuple[int, str]:
+        buffer = StringIO()
+        with redirect_stdout(buffer), redirect_stderr(buffer):
+            rc = contrib_refresh.main(["--repo", str(self.root), *arguments])
+        return rc, buffer.getvalue()
+
+    def test_the_target_refreshes_a_branch_behind_origin_main(self) -> None:
+        rc, output = self._run(self._target_arguments())
+        self.assertEqual(rc, 0, output)
+        # Measured from the merge base: the branch's own edit, not the one main made since.
+        self.assertIn(f"claim kept {PATH_B}", output)
+        self.assertNotIn(PATH_A, output)
+
+    def test_a_base_the_caller_sets_must_still_be_an_ancestor(self) -> None:
+        for base in ("origin/main", ""):
+            with self.subTest(base=base):
+                arguments = self._target_arguments(base)
+                self.assertEqual(arguments, ["--base", base])
+                rc, output = self._run(arguments)
+                self.assertEqual(rc, 1, output)
+                self.assertIn("TRUSTED_BASE_", output)
 
 
 class ContribRefreshRefusalTests(unittest.TestCase):

@@ -7931,6 +7931,36 @@ class TestPublishedPackages(_SynthTimingElfFixture):
         schema = {"assets/enhancement_package.schema.json": (SCHEMA_PATH.read_bytes(), None)}
         self.assertEqual(publish_audit.check_enhancement_packages(schema), [])
 
+    def test_publication_gate_names_a_package_it_cannot_decode(self) -> None:
+        """Nesting past the decoder's stack (#4277) and an integer past Python's digit limit (#5473) are a
+        finding on the file, not a traceback, also outside the folder, where the file may still be a package."""
+        import publish_audit
+
+        def package_with(value: str) -> bytes:
+            return ('{"schema_version": 1, "sites": ' + value + "}\n").encode("utf-8")
+
+        def nested(depth: int) -> str:
+            return "[" * depth + "]" * depth
+
+        limit = enhancement_package.MAX_JSON_NESTING
+        in_folder = "assets/enhancements/ulus99999-60hz.json"
+        texts = {
+            "nested 200000 deep": (nested(200000), "deeper than 64 levels"),
+            # The root object is level 1.
+            "nested one past the bound": (nested(limit), "deeper than 64 levels"),
+            "integer of 5000 digits": ("9" * 5000, "integer string conversion"),
+        }
+        for label, (value, reason) in texts.items():
+            for path in (in_folder, "docs/synth-60hz.json"):
+                with self.subTest(label, path=path):
+                    findings = publish_audit.check_enhancement_packages({path: (package_with(value), None)})
+                    self.assertEqual([(f.code, f.path) for f in findings], [("ENHANCEMENT_PACKAGE_UNREADABLE", path)])
+                    self.assertIn(reason, findings[0].detail)
+        # At the bound the file is decoded and judged as before.
+        at_bound = {"docs/synth-60hz.json": (package_with(nested(limit - 1)), None)}
+        self.assertEqual([f.code for f in publish_audit.check_enhancement_packages(at_bound)],
+                         ["ENHANCEMENT_PACKAGE_OUTSIDE_DIR"])
+
     def test_publication_gate_checks_every_string_and_every_file_in_the_folder(self) -> None:
         import publish_audit
 
