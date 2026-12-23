@@ -1374,7 +1374,7 @@ Wi-Fi multicast, which #5103 also names, are not declared: nothing uses them yet
   [#4017](https://github.com/Jstar269/Nakagawa-Recomp/issues/4017) gives it), and
   `images/icon.png` (512 px, drawn by `tools/make_app_icon.py` as the Windows icon is) and
   `images/featureGraphic.png` (1024 x 500, the mark and the wordmark of
-  `docs/images/brand/og-card-2.png`).
+  the website's share card before v0.1.0).
 
 ## Limits
 

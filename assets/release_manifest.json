@@ -774,19 +774,19 @@
       "comment": "Project-authored app icon drawn from docs/images/brand/nakagawa-mark-dark.svg by tools/make_app_icon.py; linked into the Windows executables through assets/brand/nakagawa.rc."
     },
     {
-      "id": "site-og-card-2",
+      "id": "site-og-card-3",
       "name": "Website share card (Open Graph image)",
       "type": "asset",
       "relationship": "CONTAINS",
       "presence": "required",
-      "source_path": "docs/images/brand/og-card-2.png",
+      "source_path": "docs/images/brand/og-card-3.png",
       "license": "GPL-3.0-or-later",
       "notice_path": "NOTICE.md",
       "disposition": "approved_binary",
       "public_scope_included": true,
       "optional": false,
       "hashes": {
-        "sha256": "11b2a12b5a4196cf278439e48696fa5be8f02a1cfccb68ea51c2cabb6363f89a"
+        "sha256": "cf23444b4a951a4df17143e4d83b32cc29633284025bb3d78bbab7bae19126c1"
       },
       "comment": "Project-authored link preview: the N1 mark, a short MIPS listing written for the card, and text in Chakra Petch, Geist and Geist Mono (OFL-1.1). No game imagery or game code."
     },
@@ -822,7 +822,7 @@
       "hashes": {
         "sha256": "4c4ea8961bc4064d527282c027b596313ed64da12cf8537cf528c242c0514feb"
       },
-      "comment": "Project-authored 1024 x 500 banner: the N1 mark drawn from docs/images/brand/nakagawa-mark-dark.svg and the NAKAGAWA RECOMP wordmark of docs/images/brand/og-card-2.png (lettered in that card's OFL-1.1 fonts) on that card's background colour. No game imagery or game code. Owner admission 2026-12-08."
+      "comment": "Project-authored 1024 x 500 banner: the N1 mark drawn from docs/images/brand/nakagawa-mark-dark.svg and the NAKAGAWA RECOMP wordmark of the website's share card before v0.1.0, og-card-2.png (lettered in that card's OFL-1.1 fonts) on that card's background colour. No game imagery or game code. Owner admission 2026-12-08."
     },
     {
       "id": "readme-showcase-ge-scene-animation",
@@ -898,16 +898,16 @@
       "type": "asset",
       "relationship": "CONTAINS",
       "presence": "required",
-      "source_path": "docs/media/launcher-library.png",
+      "source_path": "docs/media/launcher-library-2.png",
       "license": "NOASSERTION",
       "notice_path": "NOTICE.md",
       "disposition": "approved_binary",
       "public_scope_included": true,
       "optional": false,
       "hashes": {
-        "sha256": "0e40d1d521ca853bb711cf8fc369f6aba0f7666576d4665ef4f2a3b7898596ac"
+        "sha256": "962b6d1fc3a6674641ab80709fc083aa8c6398a40a1be8770b9a5687ac267bf5"
       },
-      "comment": "Presentation screenshot of the Nakagawa player from the v0.0.1 release build, approved by the maintainer on 2026-10-27. Game art and names shown belong to their publishers; not licensed under this repository. Published with its notice under the presentation-media rule (AGENTS.md section 5)."
+      "comment": "Presentation screenshot of the Nakagawa launcher toward v0.1.0, with the disc art of Hot Shots Tennis: Get a Grip and God of War: Chains of Olympus. The games belong to their publishers; not licensed under this repository. Published with its notice under the presentation-media rule (AGENTS.md section 5)."
     },
     {
       "id": "site-launcher-building",
@@ -915,16 +915,16 @@
       "type": "asset",
       "relationship": "CONTAINS",
       "presence": "required",
-      "source_path": "docs/media/launcher-building.png",
+      "source_path": "docs/media/launcher-building-2.png",
       "license": "NOASSERTION",
       "notice_path": "NOTICE.md",
       "disposition": "approved_binary",
       "public_scope_included": true,
       "optional": false,
       "hashes": {
-        "sha256": "1f1706c9a8aa1c11e7a3b44f3c9eb9cc8edbad059233f51fc7e6e6eea91c40db"
+        "sha256": "a6b189eac20513d87774b4a503a9ada2df796db27bf9e9ac46ca52db431a96bf"
       },
-      "comment": "Presentation screenshot of the Nakagawa player from the v0.0.1 release build, approved by the maintainer on 2026-10-27. Game art and names shown belong to their publishers; not licensed under this repository. Published with its notice under the presentation-media rule (AGENTS.md section 5)."
+      "comment": "Presentation screenshot of the Nakagawa launcher toward v0.1.0. It is the launcher's own test view with sample progress for the project's Breakout demo, and shows no game. Published with its notice under the presentation-media rule (AGENTS.md section 5)."
     },
     {
       "id": "docs-launcher-first-start",

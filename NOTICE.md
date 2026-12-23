@@ -409,12 +409,13 @@ game. Both files are listed with the SHA-256 of their exact bytes in assets/rele
 
 ## Launcher screenshots
 
-The PNG files docs/media/launcher-library.png and docs/media/launcher-building.png are presentation
-screenshots of the Nakagawa player from the v0.0.1 release build. The library shows the disc art of Hot Shots
-Tennis: Get a Grip and LocoRoco, and the build screen names Hot Shots Tennis; those games, their art and
-names belong to their publishers and are shown only to identify them. The repository contains no game data
-files, and users need their own copy of a game. Both files are listed with the SHA-256 of their exact bytes in
-assets/release_manifest.json.
+The PNG files docs/media/launcher-library-2.png and docs/media/launcher-building-2.png are presentation screenshots of
+the Nakagawa launcher built from the development line toward v0.1.0. The library shows the disc art of Hot Shots
+Tennis: Get a Grip and God of War: Chains of Olympus. Those games, their art and names belong to their publishers, are
+not licensed under this repository's GPL-3.0-or-later declaration and are shown only to identify the games. The build
+screen is the launcher's own test view with sample progress for the project's Breakout demo, and shows no game. The
+repository contains no game data files, and users need their own copy of each game. Both files are listed with the
+SHA-256 of their exact bytes in assets/release_manifest.json.
 
 ## Pictures in the first-game guide
 
@@ -447,7 +448,7 @@ of its exact bytes in assets/release_manifest.json.
 
 ## Project website share card
 
-The PNG file docs/images/brand/og-card-2.png is the project-authored link-preview image of the project website:
+The PNG file docs/images/brand/og-card-3.png is the project-authored link-preview image of the project website:
 the N1 mark, a short MIPS listing written for the card, and text set in Chakra Petch, Geist and Geist Mono
 (SIL Open Font License 1.1, assets/fonts/ui/chakra-petch/OFL.txt, assets/fonts/ui/geist/OFL.txt and
 assets/fonts/ui/geist-mono/OFL.txt). It shows no game imagery and no game code. It is distributed under GPL-3.0-or-later and
