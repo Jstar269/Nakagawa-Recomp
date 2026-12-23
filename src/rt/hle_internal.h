@@ -1655,6 +1655,11 @@ void hle_register_ctrl_sampling_handlers(void);
 void hle_register_gpi_gpo_handlers(void);
 void hle_register_std_handle_handlers(void);
 void hle_register_mpeg_shared_handlers(void);
+void hle_mp4_guest_reset(void);
+#ifdef SR_HLE_THREAD_SELFTEST
+void sr_hle_test_mp4_reset(void);
+int sr_hle_test_mp4_is_inited(void);
+#endif
 void hle_register_mpeg_avc_decode_handler(void);
 void hle_register_mpeg_userdata_handlers(void);
 void hle_register_mpeg_ycbcr_handlers(void);

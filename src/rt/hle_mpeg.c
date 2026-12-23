@@ -6,6 +6,7 @@
 // See NOTICE.md for upstream lineage and modification provenance.
 // Derived from PPSSPP (https://github.com/hrydgard/ppsspp), GPL-2.0-or-later
 // Copyright (c) 2012- PPSSPP Project and contributors
+// Modified by Nakagawa Recomp contributors, 2026-12-20: added PPSSPP-derived sceMp4Init and sceMp4Finish lifecycle handlers.
 
 /* Video: sceMpeg and scePsmf (the PSMF player). Extracted from hle.c on 2026-10-31 (#307). */
 
@@ -1410,12 +1411,69 @@ static uint32_t h_MpegAvcDecodeFlush(CpuState *s) {
     return 0;
 #endif
 }
+/* ---- sceMp4 lifecycle (PPSSPP-derived, not PSP-measured) ----
+ * derived-translated from PPSSPP commit 22ceb12c0afa96a801a48feb4f9f69bcbb986d19
+ * (Core/HLE/sceMp4.cpp, sceMp4Init and sceMp4Finish, GPL-2.0-or-later,
+ * Copyright (c) 2012- PPSSPP Project and contributors).
+ * Cross-checked against JPCSP commit 00ac4d6daedd89c0492093ae83fb0d3d819af414
+ * (src/jpcsp/HLE/modules/sceMp4.java, sceMp4Init / sceMp4Finish, GPL-3.0-or-later):
+ * PPSSPP takes void and JPCSP takes (boolean unk1, boolean unk2) without rejecting
+ * values, and both return 0.
+ * Only lifecycle init/finish state is tracked here; other sceMp4* demux/decode NIDs
+ * remain unregistered visible stops (full sceMp4 playback belongs to firmware LLE
+ * #4143 or PSP-measured work). */
+static int s_mp4_inited = 0;
+static int s_mp4_init_noted = 0;
+static int s_mp4_finish_noted = 0;
+
+static void mp4_note_first_use(int *noted, const char *api) {
+    if (*noted) return;
+    *noted = 1;
+    fprintf(stderr, "HLE: PPSSPP-derived, not PSP-measured: %s (hrydgard/ppsspp 22ceb12c0afa, "
+                    "Core/HLE/sceMp4.cpp)\n", api);
+}
+
+/* PPSSPP-derived, not PSP-measured (hrydgard/ppsspp 22ceb12c0afa, Core/HLE/sceMp4.cpp). */
+static uint32_t h_Mp4Init(CpuState *s) {
+    (void)s;
+    mp4_note_first_use(&s_mp4_init_noted, "sceMp4Init");
+    s_mp4_inited = 1;
+    return 0;
+}
+
+/* PPSSPP-derived, not PSP-measured (hrydgard/ppsspp 22ceb12c0afa, Core/HLE/sceMp4.cpp). */
+static uint32_t h_Mp4Finish(CpuState *s) {
+    (void)s;
+    mp4_note_first_use(&s_mp4_finish_noted, "sceMp4Finish");
+    s_mp4_inited = 0;
+    return 0;
+}
+
+void hle_mp4_guest_reset(void) {
+    s_mp4_inited = 0;
+}
+
+#ifdef SR_HLE_THREAD_SELFTEST
+void sr_hle_test_mp4_reset(void) {
+    s_mp4_inited = 0;
+    s_mp4_init_noted = 0;
+    s_mp4_finish_noted = 0;
+}
+
+int sr_hle_test_mp4_is_inited(void) {
+    return s_mp4_inited;
+}
+#endif
+
 void hle_register_mpeg_shared_handlers(void) {
     /* MPEG flush/destruct family: shared between selftest harness and production. */
     sr_hle_register(0x13407f13, "sceMpegRingbufferDestruct", h_MpegRingbufferDestruct);
     sr_hle_register(0x707b7629, "sceMpegFlushAllStream", h_MpegFlushAllStream);
     sr_hle_register(0x500f0429, "sceMpegFlushStream", h_MpegFlushStream);
     sr_hle_register(0x4571cc64, "sceMpegAvcDecodeFlush", h_MpegAvcDecodeFlush);
+    /* sceMp4 lifecycle init/finish: shared between selftest harness and production. */
+    sr_hle_register(0x68651cbcu, "sceMp4Init", h_Mp4Init);
+    sr_hle_register(0x9042b257u, "sceMp4Finish", h_Mp4Finish);
 }
 
 #ifndef SR_HLE_THREAD_SELFTEST
