@@ -15388,6 +15388,76 @@ static size_t saves_test_backups(PlayerApp *app) {
     return total;
 }
 
+/* The folder a backup is about to read goes aside, as another program would take it. */
+static char s_saves_test_taken[NK_MAX_PATH * 2];
+static unsigned s_saves_test_taken_calls;
+static void saves_test_take_folder(const char *folder) {
+    if (s_saves_test_taken_calls++ != 0u) return;
+    snprintf(s_saves_test_taken, sizeof(s_saves_test_taken), "%s-taken", folder);
+    assert(nk_rename_utf8(folder, s_saves_test_taken) == 0);
+}
+
+/* The same, but an empty folder stays in its place. */
+static void saves_test_empty_folder(const char *folder) {
+    saves_test_take_folder(folder);
+    assert(nk_platform_mkdir_p(folder));
+}
+
+/* #4946: the saves go between the restore's look at them and its backup, whose answer is then
+   "nothing to back up". The restore stops and says so. An empty save folder, seen as empty from
+   the start, still needs no backup.
+   Failing before: the restore of the emptied folder answered DONE, with no before-restore
+   backup, and moved the emptied folder aside as the old saves. */
+static void test_saves_restore_stops_when_the_backup_finds_nothing(void) {
+    RemovalFixture f;
+    PlayerApp *app;
+    char error[NK_MAX_PATH + 512];
+    char good[NK_MAX_PATH];
+    char kept[NK_MAX_PATH];
+    char save_dir[NK_MAX_PATH * 2];
+    char data_bin[NK_MAX_PATH * 3];
+    static void (*const change[])(const char *) = {saves_test_empty_folder,
+                                                   saves_test_take_folder};
+    static const char *const stamps[] = {"20261223-100100", "20261223-100200"};
+    removal_fixture_make(&f, "SVN04946");
+    app = removal_test_app(&f, "SVN04946");
+    saves_test_make_save(f.saves, "original bytes");
+    removal_test_path(save_dir, sizeof(save_dir), f.saves, "PSP", "SAVEDATA", "SVB01883DATA00");
+    removal_test_path(data_bin, sizeof(data_bin), save_dir, "DATA.BIN", NULL, NULL);
+    assert(player_app_back_up_saves(app, 0, "20261223-100000", PLAYER_SAVE_BACKUP_MANUAL, good,
+                                    sizeof(good), error, sizeof(error)) == PLAYER_SAVES_DONE);
+    write_text_file(data_bin, "changed bytes");
+    for (size_t i = 0; i < sizeof(change) / sizeof(change[0]); ++i) {
+        s_saves_test_taken_calls = 0u;
+        g_player_saves_test_before_backup = change[i];
+        PlayerSavesResult result = player_app_restore_saves(app, 0, good, stamps[i], kept,
+                                                            sizeof(kept), error, sizeof(error));
+        g_player_saves_test_before_backup = NULL;
+        assert(s_saves_test_taken_calls == 1u);
+        assert(result == PLAYER_SAVES_FAILED);
+        assert(strstr(error, "Your saves changed while they were being backed up, so nothing was "
+                             "restored.") != NULL);
+        assert(kept[0] == '\0');
+        assert(!nk_platform_file_exists(data_bin));
+        assert(saves_test_entries_named(f.saves_root, ".SVN04946-restore-") == 0u);
+        assert(saves_test_entries_named(f.saves_root, "SVN04946-backup-") == 0u);
+        assert(saves_test_backups(app) == 1u);
+        (void)nk_platform_remove_tree(f.saves, NULL);
+        assert(nk_rename_utf8(s_saves_test_taken, f.saves) == 0);
+        assert(saves_test_has_text(data_bin, "changed bytes"));
+    }
+    /* A save folder that is empty when the restore looks holds nothing to back up. */
+    assert(nk_platform_remove_tree(f.saves, NULL) && nk_platform_mkdir_p(f.saves));
+    assert(player_app_restore_saves(app, 0, good, "20261223-100300", kept, sizeof(kept), error,
+                                    sizeof(error)) == PLAYER_SAVES_DONE);
+    assert(error[0] == '\0' && kept[0] == '\0');
+    assert(saves_test_has_text(data_bin, "original bytes"));
+    assert(saves_test_backups(app) == 1u);
+    remove(app->library.library_path);
+    free(app);
+    printf("PASS: saves: a restore stops when its backup finds the saves gone\n");
+}
+
 /* #2098 review B1, S2 and S3, through the fault seams (NK_SAVES_TEST_SEAMS): nothing is
    replaced or deleted without a backup that holds every entry and is on the disk; a
    refused rename is undone; a restore that fails part way changes nothing. */
@@ -16379,6 +16449,44 @@ static void test_saves_interrupted_swaps(void) {
         stick_fixture_free(&s);
     }
     assert(failed == 0u);
+}
+
+/* #4946 on a READY shared stick: the units the restore read are gone when its backup looks, so
+   the restore stops and says so, and writes no unit.
+   Failing before: the restore went on with a new, empty stick folder and stopped at its first
+   save, naming the newest backup for the saves from before, which had never been made. */
+static void test_saves_ready_stick_restore_needs_its_backup(void) {
+    StickFixture s;
+    char error[NK_MAX_PATH * 2 + 512];
+    char crafted[NK_MAX_PATH * 2];
+    char kept[NK_MAX_PATH];
+    char source[NK_MAX_PATH * 2];
+    char own_data[96];
+    stick_fixture_make(&s, "SVN02744");
+    snprintf(own_data, sizeof(own_data), "%s/DATA.BIN", s.own);
+    removal_test_path(source, sizeof(source), native_test_get_root(), "stickn2744src", NULL,
+                      NULL);
+    stick_test_file(source, own_data, "restored own");
+    {
+        const char *const parts[] = {s.own};
+        stick_test_backup(&s, source, parts, 1u, "20261223-110000", crafted, sizeof(crafted));
+    }
+    s_saves_test_taken_calls = 0u;
+    g_player_saves_test_before_backup = saves_test_take_folder;
+    PlayerSavesResult result = player_app_restore_saves(s.app, 0, crafted, "20261223-110100", kept,
+                                                        sizeof(kept), error, sizeof(error));
+    g_player_saves_test_before_backup = NULL;
+    assert(s_saves_test_taken_calls == 1u);
+    assert(result == PLAYER_SAVES_FAILED);
+    assert(strstr(error, "Your saves changed while they were being backed up") != NULL);
+    assert(kept[0] == '\0' && nk_platform_path_missing(s.paths.stick));
+    assert(saves_test_entries_named(s.f.saves_root, ".SVN02744-restore-") == 0u);
+    assert(nk_rename_utf8(s_saves_test_taken, s.paths.stick) == 0);
+    assert(stick_test_has_text(s.paths.stick, own_data, "own old"));
+    (void)nk_platform_remove_tree(source, NULL);
+    stick_fixture_free(&s);
+    printf("PASS: saves: a restore onto the shared stick stops when its backup finds the saves "
+           "gone\n");
 }
 
 /* #2744: a restore onto the shared stick whose rename fails part way. A refused rename of a
@@ -33294,6 +33402,7 @@ int main(int argc, char **argv) {
 #endif
     test_saves_backup_refuses_what_it_cannot_hold();
 #if defined(NK_SAVES_TEST_SEAMS)
+    test_saves_restore_stops_when_the_backup_finds_nothing();
     test_saves_change_nothing_without_a_whole_backup();
 #endif
     test_saves_on_a_ready_shared_stick();
@@ -33304,6 +33413,7 @@ int main(int argc, char **argv) {
     test_saves_shared_folder_not_made_names_a_step();
 #if defined(NK_SAVES_TEST_SEAMS)
     test_saves_interrupted_swaps();
+    test_saves_ready_stick_restore_needs_its_backup();
     test_saves_ready_stick_restore_stops_part_way();
 #endif
     test_older_saves_after_move();

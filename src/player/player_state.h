@@ -2018,6 +2018,9 @@ void player_saves_test_fail_renames_from(unsigned nth);
 /* The same for the folder syncs the saves code makes (not nk_zip's own): the nth from now
    fails, as a folder that cannot be put on the disk would; 0 turns it off. */
 void player_saves_test_fail_sync_dir(unsigned nth);
+/* Called with the folder at the start of every backup, before the writer looks at it, so a test
+   can change the saves between an action's own look at them and the backup (#4946). */
+extern void (*g_player_saves_test_before_backup)(const char *folder);
 #endif
 
 struct NkKeystore;
@@ -2101,7 +2104,8 @@ PlayerSavesResult player_app_back_up_saves(PlayerApp *app, int game_index, const
 size_t player_app_list_save_backups(const PlayerApp *app, int game_index, PlayerSaveBackup *out,
                                     size_t cap, size_t *out_total);
 /* Restores one of the title's backups. The archive is checked whole first (nk_zip.h); the
- * current saves are backed up (BEFORE_RESTORE); the backup goes into a new folder beside the
+ * current saves are backed up (BEFORE_RESTORE), and a restore over saves that the backup then
+ * does not find stops (#4946); the backup goes into a new folder beside the
  * save folder; only then is the save folder renamed to "<folder>-backup-<stamp>" (its path
  * in `kept`, empty when there were no saves) and the new one put in its place. Any failure
  * before that swap deletes the new folder and leaves the saves as they were; a failed swap

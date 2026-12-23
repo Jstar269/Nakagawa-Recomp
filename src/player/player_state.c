@@ -12420,6 +12420,8 @@ static int player_saves_move(const char *from, const char *to, bool replace) {
 #define player_saves_rename(from, to) player_saves_move(from, to, false)
 #define player_saves_publish(from, to) player_saves_move(from, to, true)
 
+void (*g_player_saves_test_before_backup)(const char *folder);
+
 static unsigned s_saves_sync_dir_calls;
 static unsigned s_saves_sync_dir_fail_at;
 
@@ -12801,6 +12803,9 @@ static PlayerSavesResult player_saves_zip_into(PlayerApp *app, const GameRecord 
     size_t entries = 0;
     uint64_t bytes = 0;
     if (out_path && out_size) out_path[0] = '\0';
+#if defined(NK_SAVES_TEST_SEAMS)
+    if (g_player_saves_test_before_backup) g_player_saves_test_before_backup(folder);
+#endif
     if (!nk_platform_dir_exists(folder) ||
         (paths ? path_count == 0u : !player_saves_folder_has_entries(folder))) {
         return PLAYER_SAVES_NOTHING;
@@ -13092,6 +13097,21 @@ PlayerSavesResult player_app_back_up_saves(PlayerApp *app, int game_index, const
                             out_path_size, error, error_size);
 }
 
+/* Why a restore stops when the saves it would replace have no backup. The caller saw saves
+   there, so NOTHING means they went between that look and the backup (#4946). */
+static void player_saves_restore_no_backup(PlayerSavesResult result, const char *reason,
+                                           char *error, size_t error_size) {
+    if (result == PLAYER_SAVES_NOTHING) {
+        player_saves_error(error, error_size,
+                           "Your saves changed while they were being backed up, so nothing was "
+                           "restored. Try again.");
+        return;
+    }
+    player_saves_error(error, error_size,
+                       "Your saves could not be backed up first, so nothing was restored. %s",
+                       reason);
+}
+
 static PlayerSavesResult player_saves_restore_held(PlayerApp *app, int game_index,
                                                    const char *backup_path, const char *stamp,
                                                    char *kept, size_t kept_size, char *error,
@@ -13172,14 +13192,15 @@ static PlayerSavesResult player_saves_restore_held(PlayerApp *app, int game_inde
     }
     had = nk_platform_dir_exists(folder);
     full = had && player_saves_folder_has_entries(folder);
-    if (full &&
-        player_saves_zip(app, game, folder, stamp, PLAYER_SAVE_BACKUP_BEFORE_RESTORE, 1u, NULL, 0,
-                         sub, sizeof(sub)) == PLAYER_SAVES_FAILED) {
-        nk_zip_reader_close(reader);
-        player_saves_error(error, error_size,
-                           "Your saves could not be backed up first, so nothing was restored. %s",
-                           sub);
-        return PLAYER_SAVES_FAILED;
+    if (full) {
+        PlayerSavesResult backed_up =
+            player_saves_zip(app, game, folder, stamp, PLAYER_SAVE_BACKUP_BEFORE_RESTORE, 1u, NULL,
+                             0, sub, sizeof(sub));
+        if (backed_up != PLAYER_SAVES_DONE) {
+            nk_zip_reader_close(reader);
+            player_saves_restore_no_backup(backed_up, sub, error, error_size);
+            return PLAYER_SAVES_FAILED;
+        }
     }
     /* A new folder beside the save folder, on the same disk, so the swap is two renames. */
     snprintf(base, sizeof(base), "%s%c.%s-restore-%s", parent, nk_platform_path_separator(),
@@ -14678,12 +14699,15 @@ static PlayerSavesResult player_saves_restore_stick(PlayerApp *app, int game_ind
         }
         goto done;
     }
-    if (player_saves_zip_stick(app, game, &stick, stamp, PLAYER_SAVE_BACKUP_BEFORE_RESTORE, NULL,
-                               0u, sub, sizeof(sub)) == PLAYER_SAVES_FAILED) {
-        player_saves_error(error, error_size,
-                           "Your saves could not be backed up first, so nothing was restored. %s",
-                           sub);
-        goto done;
+    /* A title with no units on the stick has nothing to back up. */
+    if (stick.units.unit_count > 0u) {
+        PlayerSavesResult backed_up =
+            player_saves_zip_stick(app, game, &stick, stamp, PLAYER_SAVE_BACKUP_BEFORE_RESTORE,
+                                   NULL, 0u, sub, sizeof(sub));
+        if (backed_up != PLAYER_SAVES_DONE) {
+            player_saves_restore_no_backup(backed_up, sub, error, error_size);
+            goto done;
+        }
     }
     /* The archive unpacks outside the stick, where no game lists it, on the same disk, so each
        unit goes in by a rename. */

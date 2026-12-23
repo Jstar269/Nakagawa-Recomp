@@ -664,7 +664,8 @@ ADD A SAVE asks for a folder picker, but the on-device round trip is not verifie
 already there asks "A save named *name* is already here. Replace it?" with CANCEL (first focus) and REPLACE
 (`DANGER`). Back answers a question with Cancel; with no question up, Back closes the card.
 
-Restore and Add a save back the saves up first. A restore checks the whole backup before it touches anything, writes it into
+Restore and Add a save back the saves up first. A restore whose backup finds that the saves have gone since it looked at
+them stops, and nothing is restored (#4946). A restore checks the whole backup before it touches anything, writes it into
 a new folder beside the save folder, and only then renames the save folder to `<folder>-backup-<date>` and puts the
 new one in its place; any failure before that swap leaves the saves as they were, and a failed swap puts the old
 folder back. A failure shows the error card ("Your saves were not backed up", "Your saves were not restored" or "The
