@@ -8084,6 +8084,107 @@ class CodeqlOneCopyTests(unittest.TestCase):
         self.assertIn("stale/nk_old.c", left)
 
 
+class CodeqlReadSourcesTests(unittest.TestCase):
+    """Each source leg names the files of the candidate's copy that CodeQL did not read (#5827).
+
+    The status page's file count leaves out files of 1,000,000 bytes or more although CodeQL
+    analyses them, so it can neither show nor rule out a skipped file. The step compares the
+    copy with the read files the SARIF result lists: a missing source fails the leg, a missing
+    header or fragment is a named warning unless it is known to be unread.
+    """
+
+    STEP = "Require one complete SARIF result for this language"
+
+    def _run(self, language: str, copy: Sequence[str], read: Sequence[str], *,
+             query: str) -> subprocess.CompletedProcess[str]:
+        """Run the step's own script on a copy of ``copy`` and a result that lists ``read`` under ``query``."""
+        bash, reason = _step_bash()
+        if bash is None:
+            self.skipTest(reason)
+        step = _ci_step(_workflow_job_blocks("codeql.yml")["analyze"], self.STEP)
+        assert step is not None
+
+        def listed(descriptor: str, uri: str) -> dict[str, object]:
+            location = {"physicalLocation": {"artifactLocation": {"uri": uri, "uriBaseId": "%SRCROOT%"}}}
+            return {"descriptor": {"id": descriptor}, "locations": [location]}
+
+        # The status page's own list names every file here: the step must not take it for the read files.
+        notifications = [listed("cpp/baseline/expected-extracted-files", path) for path in copy]
+        notifications += [listed(query, uri) for uri in read]
+        document = {"version": "2.1.0", "runs": [
+            {"results": [], "invocations": [{"toolExecutionNotifications": notifications}]}]}
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "work"
+            for relative in copy:
+                target = root / "codeql-source" / relative
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text("x\n", encoding="utf-8")
+            results = Path(temporary) / "sarif"
+            results.mkdir()
+            (results / "result.sarif").write_text(json.dumps(document), encoding="utf-8")
+            script = Path(temporary) / "step.sh"
+            script.write_text(_step_script("\n".join(step)), encoding="utf-8", newline="\n")
+            env = {**os.environ, "SARIF_DIR": str(results), "LANGUAGE": language}
+            done = subprocess.run([bash, _bash_path(script)], cwd=root, env=env, capture_output=True, text=True,
+                                  encoding="utf-8", timeout=120, check=False)
+            written = json.loads((root / "codeql-sarif" / f"{language}.sarif").read_text(encoding="utf-8"))
+            self.assertEqual(written["runs"][0]["automationDetails"]["id"], f"/language:{language}/")
+            return done
+
+    LEGS = (
+        ("c-cpp", "cpp/diagnostics/successfully-extracted-files", ("src/a.c", "src/b.cpp")),
+        ("java-kotlin", "java/diagnostics/successfully-extracted-files", ("android/A.java", "android/B.java")),
+        ("python", "py/diagnostics/successfully-extracted-files", ("tools/a.py", "tools/b.py")),
+    )
+
+    def test_a_result_that_read_every_source_passes(self) -> None:
+        for language, query, sources in self.LEGS:
+            with self.subTest(language=language):
+                # A file of another language is not this leg's business.
+                done = self._run(language, [*sources, "README.md", "src/x.S"], sources, query=query)
+                self.assertEqual(done.returncode, 0, done.stderr)
+                self.assertIn("CodeQL read all 2 sources", done.stdout)
+                self.assertNotIn("::warning", done.stdout)
+
+    def test_a_source_that_was_not_read_fails_the_leg_by_name(self) -> None:
+        for language, query, sources in self.LEGS:
+            with self.subTest(language=language):
+                done = self._run(language, sources, sources[:1], query=query)
+                self.assertNotEqual(done.returncode, 0)
+                self.assertIn(f"CodeQL did not read these sources:\n  '{sources[1]}'", done.stderr)
+                self.assertNotIn(sources[0], done.stderr)
+
+    def test_a_result_without_the_list_of_read_files_fails_the_leg(self) -> None:
+        for language, _, sources in self.LEGS:
+            with self.subTest(language=language):
+                done = self._run(language, sources, sources, query="other/diagnostics/renamed")
+                self.assertNotEqual(done.returncode, 0)
+                self.assertIn("does not list the files CodeQL read", done.stderr)
+
+    def test_an_unread_header_is_a_named_warning_unless_it_is_known(self) -> None:
+        query = self.LEGS[0][1]
+        copy = ["src/a.c", "src/a.h", "src/new.h", "src/new.inc", "src/rt/env_registry.h", "third_party/x/gpu.h"]
+        done = self._run("c-cpp", copy, ["src/a.c", "src/a.h"], query=query)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        warned = re.findall(r"(?m)^::warning [^:]*::'([^']+)'", done.stdout)
+        self.assertEqual(warned, ["src/new.h", "src/new.inc"])
+        for known in ("src/rt/env_registry.h", "third_party/x/gpu.h"):
+            self.assertIn(f"not read, as expected: '{known}'", done.stdout)
+
+    def test_names_are_compared_after_uri_decoding(self) -> None:
+        # CodeQL writes "a b%.c" as "a%20b%25.c".
+        done = self._run("c-cpp", ["src/a b%.c"], ["src/a%20b%25.c"], query=self.LEGS[0][1])
+        self.assertEqual(done.returncode, 0, done.stderr)
+
+    def test_a_java_file_without_a_class_is_not_required(self) -> None:
+        done = self._run("java-kotlin", ["p/A.java", "p/package-info.java"], ["p/A.java"], query=self.LEGS[1][1])
+        self.assertEqual(done.returncode, 0, done.stderr)
+
+    def test_the_actions_leg_has_no_source_to_compare(self) -> None:
+        done = self._run("actions", ["src/a.c"], [], query="actions/diagnostics/successfully-extracted-files")
+        self.assertEqual(done.returncode, 0, done.stderr)
+
+
 class ClusterFuzzLiteWiringTests(unittest.TestCase):
     """The one fuzz target runs on a pull request only when its inputs change, and nightly."""
 

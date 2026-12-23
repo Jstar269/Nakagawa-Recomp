@@ -500,6 +500,7 @@ jobs:
           import os
           import shutil
           from pathlib import Path
+          from urllib.parse import unquote
 
           sarif_dir = Path(os.environ["SARIF_DIR"])
           results = sorted(sarif_dir.rglob("*.sarif"))
@@ -517,6 +518,62 @@ jobs:
               run.setdefault("automationDetails", {})["id"] = category
           with destination.open("w", encoding="utf-8") as handle:
               json.dump(document, handle, indent=2)
+
+          # Name every source of the candidate's copy that this analysis did not read (#5827).
+          # The comparison uses the list of read files that CodeQL's own diagnostic query puts in
+          # the result. The status page counts against another list, which leaves out files of
+          # 1,000,000 bytes or 40,000 lines and more although they are analysed (docs/CI.md,
+          # "Files the scan reads"). The actions leg analyses no source of the copy.
+          sources, included, query = {
+              "c-cpp": ((".c", ".cc", ".cpp", ".cxx"), (".h", ".hh", ".hpp", ".hxx", ".inc"), "cpp"),
+              "java-kotlin": ((".java",), (), "java"),
+              "python": ((".py",), (), "py"),
+          }.get(language, ((), (), ""))
+          if not sources:
+              raise SystemExit(0)
+          # A header or fragment is read only through a source that includes it. These are known to
+          # be unread; any other one is a warning.
+          known_unread = (
+              "third_party/",  # GPU shader headers, and library headers nothing here includes
+              "src/rt/env_registry.h",  # a table of names that only the Python tools read
+              "src/rt/gpu_sdl3vk/ge_gpu_selftest.inc",  # these four: only with SR_GPU_COHERENCE_SELFTEST
+              "src/rt/gpu_sdl3vk/glyph_gpu_selftest.inc",
+              "src/rt/gpu_sdl3vk/tex_mips_gpu_selftest.inc",
+              "src/rt/gpu_sdl3vk/tex_scale_gpu_selftest.inc",
+              "src/rt/h264_ffmpeg_sub/libavutil/wchar_filename.h",  # included on Windows only
+              "src/rt/h264_ffmpeg_sub/nk_h264_symbols.h",  # renames only, given to the compiler by -include
+              "src/rt/xr/openxr/openxr_platform.h",  # no source includes it
+              "src/ui/shaders/waves_frag.inc",  # shader words, no code
+              "tests/fixtures/psp_oracle/hle_vfpu_cells.h",  # these two: only in a PSP build of one probe case
+              "tests/fixtures/psp_oracle/insn_trace_fixtures.h",
+          )
+          # A Java file with no class in it gets no entry of its own.
+          no_class = ("module-info.java", "package-info.java")
+          read = {
+              unquote(location["physicalLocation"]["artifactLocation"]["uri"])
+              for run in document.get("runs", [])
+              for invocation in run.get("invocations", [])
+              for notification in invocation.get("toolExecutionNotifications", [])
+              if notification.get("descriptor", {}).get("id") == f"{query}/diagnostics/successfully-extracted-files"
+              for location in notification.get("locations", [])
+          }
+          copy = Path("codeql-source")
+          tracked = sorted(path.relative_to(copy).as_posix() for path in copy.rglob("*") if path.is_file())
+          wanted = [path for path in tracked if path.lower().endswith(sources) and not path.endswith(no_class)]
+          if not wanted:
+              raise SystemExit("the materialized copy holds no source of this language")
+          if not read:
+              raise SystemExit("the SARIF result does not list the files CodeQL read")
+          unread = [path for path in tracked if path.lower().endswith(included) and path not in read]
+          for path in unread:
+              if path.startswith(known_unread):
+                  print(f"not read, as expected: {path!r}")
+              else:
+                  print(f"::warning title=CodeQL did not read a file::{path!r} is included by no source CodeQL read")
+          missing = [path for path in wanted if path not in read]
+          if missing:
+              raise SystemExit("CodeQL did not read these sources:\n" + "\n".join(f"  {path!r}" for path in missing))
+          print(f"CodeQL read all {len(wanted)} sources; {len(unread)} headers and fragments were not read")
           PY
 
       - name: Retain this language result for one atomic upload
