@@ -1018,11 +1018,12 @@ static bool followed_response(PackageHttpFollowed *followed, PackageHttpResponse
     return true;
 }
 
-/* The rule of package_http_open_following (follow) and of package_http_open_once. */
+/* The rule of package_http_open_following (follow, and 200 required), of
+   package_http_open_following_any (follow) and of package_http_open_once. */
 static bool http_open_hops(PackageHttpGetOnce get_once, void *get_context,
                            const PackageHttpOptions *options, const char *url,
                            const char *allowed_hosts, PackageHttpResponse *response,
-                           bool follow) {
+                           bool follow, bool require_success) {
     static const char k_default_user_agent[] = "NakagawaRecomp/PrerequisiteBootstrap";
     const char *user_agent = options && options->user_agent ? options->user_agent
                                                             : k_default_user_agent;
@@ -1074,7 +1075,7 @@ static bool http_open_hops(PackageHttpGetOnce get_once, void *get_context,
             hop_close(hop);
             continue;
         }
-        if (status != 200) {
+        if (status != 200 && require_success) {
             hop_close(hop);
             break;
         }
@@ -1090,13 +1091,22 @@ static bool http_open_hops(PackageHttpGetOnce get_once, void *get_context,
 bool package_http_open_following(PackageHttpGetOnce get_once, void *get_context,
                                  const PackageHttpOptions *options, const char *url,
                                  const char *allowed_hosts, PackageHttpResponse *response) {
-    return http_open_hops(get_once, get_context, options, url, allowed_hosts, response, true);
+    return http_open_hops(get_once, get_context, options, url, allowed_hosts, response, true,
+                          true);
+}
+
+bool package_http_open_following_any(PackageHttpGetOnce get_once, void *get_context,
+                                     const PackageHttpOptions *options, const char *url,
+                                     const char *allowed_hosts, PackageHttpResponse *response) {
+    return http_open_hops(get_once, get_context, options, url, allowed_hosts, response, true,
+                          false);
 }
 
 bool package_http_open_once(PackageHttpGetOnce get_once, void *get_context,
                             const PackageHttpOptions *options, const char *url,
                             const char *allowed_hosts, PackageHttpResponse *response) {
-    return http_open_hops(get_once, get_context, options, url, allowed_hosts, response, false);
+    return http_open_hops(get_once, get_context, options, url, allowed_hosts, response, false,
+                          false);
 }
 
 static const char k_request_cancelled[] = "refused: the request was canceled";
@@ -2104,7 +2114,7 @@ static const PackageHttpOpen k_native_open = winhttp_open;
 static const PackageNativeRequest k_native_request = winhttp_open_request;
 #elif PACKAGE_HTTP_SYSTEM_CURL
 static bool curl_native(void *context, const char *url, const char *allowed_hosts,
-                        PackageHttpResponse *response, bool follow) {
+                        PackageHttpResponse *response, bool follow, bool require_success) {
     const PackageHttpOptions *options = (const PackageHttpOptions *)context;
     PackageCurlClient client;
     bool sidecar;
@@ -2116,19 +2126,18 @@ static bool curl_native(void *context, const char *url, const char *allowed_host
         response->refused = PACKAGE_HTTP_REFUSED_LOCAL_CURL;
         return false;
     }
-    return follow ? package_http_open_following(package_http_curl_get_once, &client, options,
-                                                url, allowed_hosts, response)
-                  : package_http_open_once(package_http_curl_get_once, &client, options, url,
-                                           allowed_hosts, response);
+    return http_open_hops(package_http_curl_get_once, &client, options, url, allowed_hosts,
+                          response, follow, require_success);
 }
 
 static bool curl_open(void *context, const char *url, const char *allowed_hosts,
                       PackageHttpResponse *response) {
-    return curl_native(context, url, allowed_hosts, response, true);
+    return curl_native(context, url, allowed_hosts, response, true, true);
 }
 
-/* GET only, in the two shapes its callers use: followed and 200 (the download transport), or
-   one request whose answer comes back whatever its status. Anything else sends nothing. */
+/* GET only, in the shapes its callers use: redirects followed, or one request, and the answer
+   comes back whatever its status. One request that must answer 200 has no caller, and sends
+   nothing, like any other method. */
 static bool curl_open_request(void *context, const char *url, const char *allowed_hosts,
                               PackageHttpResponse *response, const char *method,
                               const char *content_type, const void *body, size_t body_size,
@@ -2138,10 +2147,10 @@ static bool curl_open_request(void *context, const char *url, const char *allowe
     if (!response) return false;
     memset(response, 0, sizeof(*response));
     if (!method || strcmp(method, "GET") != 0 || body_size != 0u ||
-        follow_redirects != require_success) {
+        (require_success && !follow_redirects)) {
         return false;
     }
-    return curl_native(context, url, allowed_hosts, response, follow_redirects);
+    return curl_native(context, url, allowed_hosts, response, follow_redirects, require_success);
 }
 
 static const PackageHttpOpen k_native_open = curl_open;
