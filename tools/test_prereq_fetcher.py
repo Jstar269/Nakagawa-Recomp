@@ -2691,9 +2691,18 @@ class TestNetworkEgressAllowlist(unittest.TestCase):
         state = (REPO_ROOT / "src" / "player" / "player_state.c").read_text(encoding="utf-8")
         self.assertIn("settings->achievements_enabled = false;", state)
         self.assertNotRegex(state, r"achievements_enabled\s*=\s*true")
-        # Cheats and the 60 FPS game-logic package turn it off for the launch, with the reason.
+        # Cheats, the 60 FPS game-logic package and a game loaded elsewhere turn it off for the
+        # launch, with the reason.
         main = (REPO_ROOT / "src" / "player" / "main.c").read_text(encoding="utf-8")
         self.assertIn("player_launch_achievements_block(work)", main)
+        # That answer ends the launch's part here: nothing about the game is identified or asked
+        # for before it, and the branch that refuses returns (#5659).
+        launch = main.split("player_achievements_prepare_launch(PlayerRun *run, PlayerLaunchWork *work) {", 1)[1].split("\n}\n", 1)[0]
+        refused = launch.index("if (blocked) {")
+        for call in ("nk_ach_psp_hash_iso(", "nk_platform_guest_memory_channel_create(", "nk_ach_begin_load_game("):
+            self.assertLess(refused, launch.index(call), call)
+        branch = launch[refused:].split("\n    }\n", 1)[0]
+        self.assertRegex(branch, r"\n        return;$", "a refused launch goes no further")
         ui = (REPO_ROOT / "src" / "player" / "ui" / "player_ui_nk.c").read_text(encoding="utf-8")
         self.assertEqual(ui.count("player_app_achievements_block(app, "), 2)
         # Switching it off stops every request: the bridge goes offline.
