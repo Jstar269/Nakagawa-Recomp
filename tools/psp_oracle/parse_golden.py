@@ -3708,7 +3708,9 @@ GE_FAMILY_CELLS = (
     "tx-dxt5-b", "al-dxt1", "al-dxt3", "al-dxt5-a", "al-dxt5-b", "gb-in", "gb-last", "gb-edge",
     "gb-over", "gb-under", "nf-near1", "nf-near3", "nf-far1", "nf-far3", "nf-near1-c", "nf-near3-c",
     "nf-far1-c", "nf-far3-c", "nf-near1-z", "nf-far1-z", "nf-near1-zc",
-    "nf-far1-zc",
+    "nf-far1-zc", "ma-ad-lit", "ma-da-lit", "ma-ad-unlit", "ma-da-unlit", "ma-upd-none", "ma-upd-col",
+    "sp-one", "sp-two", "sp-two-replace", "sp-one-notex", "sp-two-notex", "zb-end", "zb-room",
+    "ln-long", "ln-long-back", "ln-long-slope", "eq-dxt1", "eq-dxt3", "eq-dxt5", "al-eq-dxt1",
 )
 GE_FAMILY_CASES = tuple(case for cell in GE_FAMILY_CELLS
                         for case in (f"{cell}-draw", *(f"{cell}-r{y}" for y in GE_RASTER_ROWS)))

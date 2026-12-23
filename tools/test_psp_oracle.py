@@ -20274,11 +20274,19 @@ class GeFamilyProbeTests(unittest.TestCase):
         run = _c_function_bodies(code)["hle_run"]
         self.assertLess(run.index("s_gf_save[i] = fb[i];"), run.index("gf_draw("))
         self.assertLess(run.index("gf_draw("), run.index("fb[i] = s_gf_save[i];"))
-        # No cell turns on the depth test or depth writes: the depth pointer is never used.
+        # Depth writes are off in the base state and no cell overrides that; the two cells that turn
+        # on the depth test (always passing) read 256 rows of 256 inside video memory.
         for word in ("GF_W(0xe7, 1);", "GF_W(0xde, 1);"):
             self.assertIn(word, code)
         overrides = re.findall(r"0x([0-9a-f]{2})[0-9a-f]{6}u", code[code.index("gf_cells["):code.index("gf_bands[")])
-        self.assertEqual(set(overrides), {"1d", "9b", "d4", "d5", "16", "15", "c2", "c5", "21", "df", "1c"})
+        self.assertEqual(set(overrides), {
+            "1d", "9b", "d4", "d5", "16", "15", "c2", "c5", "21", "df", "1c",     # the first 75 cells
+            "17", "18", "53", "55", "56", "57", "5c", "5e", "5f", "c9",           # material and highlight
+            "9e", "9f", "23", "45", "4c"})                                        # depth buffer, lines
+        depth = re.findall(r"\{0x9e([0-9a-f]{6})u, 0x9f040100u, 0x23000001u\}", code)
+        self.assertEqual(depth, ["1e0000", "1c0000"])
+        self.assertEqual(code.count("0x23000001u"), 2)
+        self.assertLessEqual(max(int(offset, 16) for offset in depth) + 256 * 256 * 2, 0x200000)
 
 
 class GeOverlapProbeTests(unittest.TestCase):

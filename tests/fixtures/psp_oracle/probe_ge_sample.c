@@ -6136,7 +6136,10 @@ static int hle_run(void)
  * or written. The families are the ones PSP-GE-RASTER-001 leaves out: back-face culling, the
  * scissor and region rectangles inside the surface, 8-bit and 16-bit index buffers and what a
  * PRIM leaves in the vertex and index addresses, vertex formats, swizzled, 16-bit and 32-bit
- * index and DXT textures, the drawing area's edge and the near and far planes. */
+ * index and DXT textures, the drawing area's edge and the near and far planes. The last twenty
+ * cells are material colours (#5669), highlights beside the texture (#5671), a depth buffer that
+ * ends where video memory ends (#5670; it is read and never written), lines longer than 2048
+ * pixels (#5674) and DXT blocks with equal colours (#5608). */
 
 #define GF_FB_OFFSET 0x00100000u   /* VRAM-relative colour buffer, stride 64, 32 rows */
 #define GF_ZB_OFFSET 0x00110000u   /* set, but never read or written */
@@ -6147,7 +6150,7 @@ static int hle_run(void)
 #define GF_WW 16u
 #define GF_WH 4u
 #define GF_N 64u
-#define GF_LIST_WORDS 256u
+#define GF_LIST_WORDS 320u
 #define GF_VTX_BYTES 4096u
 #define GF_IDX_BYTES 64u
 #define GF_TEX_BYTES 512u
@@ -6156,10 +6159,13 @@ static int hle_run(void)
 /* GF_K_PAIR: a red and a green triangle of opposite winding. GF_K_STRIP and GF_K_FAN: one
    primitive whose last triangle winds the other way. GF_K_SPRITE: the textured window.
    GF_K_DOTS: 64 sprites of one pixel. GF_K_INDEX: eight coloured columns, drawn in part.
-   GF_K_BAND: one triangle over the window with a far vertex. */
-enum { GF_K_PAIR, GF_K_STRIP, GF_K_FAN, GF_K_SPRITE, GF_K_DOTS, GF_K_INDEX, GF_K_BAND };
-/* Transform mode; textured; white window; the viewport maps z -1..1 to 0..65535, not to 32768. */
-enum { GF_XF = 1, GF_TEX = 2, GF_WHITE = 4, GF_ZMAP = 8 };
+   GF_K_BAND: one triangle over the window with a far vertex. GF_K_QUAD: two triangles over the
+   window that face the viewer. GF_K_LINE: one line through the window. */
+enum { GF_K_PAIR, GF_K_STRIP, GF_K_FAN, GF_K_SPRITE, GF_K_DOTS, GF_K_INDEX, GF_K_BAND, GF_K_QUAD,
+       GF_K_LINE };
+/* Transform mode; textured; white window; the viewport maps z -1..1 to 0..65535, not to 32768;
+   the material and lamp 0 are set; the texture is gf_blocks() and not a stream. */
+enum { GF_XF = 1, GF_TEX = 2, GF_WHITE = 4, GF_ZMAP = 8, GF_LIT = 16, GF_BLK = 32 };
 enum { GF_I_8 = 1, GF_I_16, GF_I_8ODD, GF_I_16ODD, GF_I_8TWICE, GF_I_NONETWICE, GF_I_8THENNONE };
 
 /* arg: the texture's first row (GF_K_SPRITE), the GF_I_* form or the gf_bands row; vt: the
@@ -6169,12 +6175,15 @@ struct gf_cell {
     const char *name;
     uint8_t kind, flags, arg, tfmt, seed;
     uint16_t vt;
-    uint32_t w[4];
+    uint32_t w[8];
 };
 
 #define GF_VC 0x19cu               /* 8888 colour, float position */
 #define GF_VT 0x183u               /* float u, v and position */
-#define GF_CELL_COUNT 75u
+#define GF_VN 0x1e0u               /* float normal and position, no colour */
+#define GF_VNC 0x1fcu              /* 8888 colour, float normal and position */
+#define GF_VTN 0x1e3u              /* float u, v, normal and position */
+#define GF_CELL_COUNT 95u
 static const struct gf_cell gf_cells[GF_CELL_COUNT] = {
     {"cu-thr-f0", GF_K_PAIR, 0, 0, 0, 0, GF_VC, {0x1d000001u, 0x9b000000u}},
     {"cu-thr-f1", GF_K_PAIR, 0, 0, 0, 0, GF_VC, {0x1d000001u, 0x9b000001u}},
@@ -6252,6 +6261,37 @@ static const struct gf_cell gf_cells[GF_CELL_COUNT] = {
     {"nf-far1-z", GF_K_BAND, GF_XF | GF_ZMAP, 7, 0, 0, GF_VC, {0}},
     {"nf-near1-zc", GF_K_BAND, GF_XF | GF_ZMAP, 5, 0, 0, GF_VC, {0x1c000001u}},
     {"nf-far1-zc", GF_K_BAND, GF_XF | GF_ZMAP, 7, 0, 0, GF_VC, {0x1c000001u}},
+    /* 0x55 ambient, 0x56 diffuse, 0x53 colours taken from the vertex, 0x5c the scene's light. */
+    {"ma-ad-lit", GF_K_QUAD, GF_XF | GF_LIT, 0, 0, 0, GF_VN, {0x5cffffffu, 0x550000ffu, 0x5600ff00u}},
+    {"ma-da-lit", GF_K_QUAD, GF_XF | GF_LIT, 0, 0, 0, GF_VN, {0x5cffffffu, 0x5600ff00u, 0x550000ffu}},
+    {"ma-ad-unlit", GF_K_QUAD, GF_XF | GF_LIT, 0, 0, 0, GF_VN, {0x17000000u, 0x550000ffu, 0x5600ff00u}},
+    {"ma-da-unlit", GF_K_QUAD, GF_XF | GF_LIT, 0, 0, 0, GF_VN, {0x17000000u, 0x5600ff00u, 0x550000ffu}},
+    {"ma-upd-none", GF_K_QUAD, GF_XF | GF_LIT, 0, 0, 0, GF_VN,
+     {0x5c404040u, 0x18000001u, 0x53000007u, 0x550000ffu, 0x5600ff00u}},
+    {"ma-upd-col", GF_K_QUAD, GF_XF | GF_LIT, 0, 0, 0, GF_VNC,
+     {0x5c404040u, 0x18000001u, 0x53000007u, 0x550000ffu, 0x5600ff00u}},
+    /* 0x5e: the highlight in a colour of its own. 0xc9: MODULATE or REPLACE. */
+    {"sp-one", GF_K_QUAD, GF_XF | GF_LIT | GF_TEX, 0, 3, 1, GF_VTN,
+     {0x18000001u, 0x5f000001u, 0x56404040u, 0x57606060u, 0xc9000100u}},
+    {"sp-two", GF_K_QUAD, GF_XF | GF_LIT | GF_TEX, 0, 3, 1, GF_VTN,
+     {0x18000001u, 0x5f000001u, 0x56404040u, 0x57606060u, 0xc9000100u, 0x5e000001u}},
+    {"sp-two-replace", GF_K_QUAD, GF_XF | GF_LIT | GF_TEX, 0, 3, 1, GF_VTN,
+     {0x18000001u, 0x5f000001u, 0x56404040u, 0x57606060u, 0x5e000001u}},
+    {"sp-one-notex", GF_K_QUAD, GF_XF | GF_LIT, 0, 0, 0, GF_VN,
+     {0x18000001u, 0x5f000001u, 0x56404040u, 0x57606060u}},
+    {"sp-two-notex", GF_K_QUAD, GF_XF | GF_LIT, 0, 0, 0, GF_VN,
+     {0x18000001u, 0x5f000001u, 0x56404040u, 0x57606060u, 0x5e000001u}},
+    /* Depth test ALWAYS with depth writes off: the 256 rows of 256 end with video memory, or there is room. */
+    {"zb-end", GF_K_PAIR, GF_XF, 0, 0, 0, GF_VC, {0x9e1e0000u, 0x9f040100u, 0x23000001u}},
+    {"zb-room", GF_K_PAIR, GF_XF, 0, 0, 0, GF_VC, {0x9e1c0000u, 0x9f040100u, 0x23000001u}},
+    /* The buffer starts at x 3800 of the drawing area. */
+    {"ln-long", GF_K_LINE, GF_XF, 0, 0, 0, GF_VC, {0x45456f80u, 0x4c00ed80u}},
+    {"ln-long-back", GF_K_LINE, GF_XF, 1, 0, 0, GF_VC, {0x45456f80u, 0x4c00ed80u}},
+    {"ln-long-slope", GF_K_LINE, GF_XF, 2, 0, 0, GF_VC, {0x45456f80u, 0x4c00ed80u}},
+    {"eq-dxt1", GF_K_SPRITE, GF_TEX | GF_BLK, 0, 8, 0, GF_VT, {0}},
+    {"eq-dxt3", GF_K_SPRITE, GF_TEX | GF_BLK, 0, 9, 0, GF_VT, {0}},
+    {"eq-dxt5", GF_K_SPRITE, GF_TEX | GF_BLK, 0, 10, 0, GF_VT, {0}},
+    {"al-eq-dxt1", GF_K_SPRITE, GF_TEX | GF_BLK | GF_WHITE, 0, 8, 0, GF_VT, {0x21000001u, 0xdf00002au}},
 };
 
 /* GF_K_BAND: x of the far vertex and of the two left ones, in window-buffer pixels, then the
@@ -6261,6 +6301,11 @@ static const float gf_bands[9][4] = {
     {2000.0f, -100.0f, 0.0f, 0.0f}, {2079.0f, -100.0f, 0.0f, 0.0f}, {2080.0f, -100.0f, 0.0f, 0.0f},
     {2200.0f, -100.0f, 0.0f, 0.0f}, {2000.0f, -2100.0f, 0.0f, 0.0f}, {64.0f, 8.0f, -2.0f, 0.0f},
     {64.0f, 8.0f, -2.0f, -2.0f}, {64.0f, 8.0f, 2.0f, 0.0f}, {64.0f, 8.0f, 2.0f, 2.0f},
+};
+
+/* GF_K_LINE: x and y of the first and the last point, in window-buffer pixels. */
+static const float gf_lines[3][4] = {
+    {-3700.0f, 9.5f, 60.0f, 9.5f}, {60.0f, 9.5f, -3700.0f, 9.5f}, {-3700.0f, -64.5f, 60.0f, 10.7f},
 };
 
 /* Generated byte `i` of stream `seed`: a fixed integer hash. */
@@ -6280,6 +6325,22 @@ static void gf_bytes(uint32_t seed, uint8_t *out, uint32_t count)
 {
     for (uint32_t i = 0; i < count; i++) {
         out[i] = gf_byte(seed, i);
+    }
+}
+
+/* Four DXT blocks whose rows use the indices 0, 1, 2, 3: equal colours, the first smaller, the
+   first greater, both zero. The format's 8 alpha bytes, all 0xff, follow the colours. */
+static void gf_blocks(uint32_t tfmt, uint8_t *out)
+{
+    static const uint16_t colours[4][2] = {{0x8410u, 0x8410u}, {0x1234u, 0xe7a1u},
+                                           {0xe7a1u, 0x1234u}, {0u, 0u}};
+    const uint32_t size = tfmt == 8u ? 8u : 16u;
+    memset(out, 0xff, 4u * 16u);
+    for (uint32_t k = 0; k < 4u; k++) {
+        memset(out + k * size, 0xe4, 4u);
+        for (uint32_t b = 0; b < 4u; b++) {
+            out[k * size + 4u + b] = (uint8_t)(colours[k][b / 2u] >> (8u * (b & 1u)));
+        }
     }
 }
 
@@ -6321,6 +6382,9 @@ static uint32_t gf_vertex(const struct gf_cell *c, uint8_t *out, uint32_t at, fl
     }
     if (cf != 0u) {
         at = gf_put(out, at, col, cf == 7u ? 4u : 2u);
+    }
+    for (uint32_t k = 0; k < 3u && (c->vt & 0x60u) != 0u; k++) {
+        at = gf_put(out, at, gf_fbits(k == 2u ? 1.0f : 0.0f), 4u);     /* towards the viewer */
     }
     for (uint32_t k = 0; k < 3u; k++) {
         const float unit = !xf ? 1.0f : pf == 1u ? 128.0f : 32768.0f;
@@ -6372,6 +6436,16 @@ static uint32_t gf_vertices(const struct gf_cell *c, uint8_t *out)
             at = gf_vertex(c, out, at, 0.0f, 0.0f, gf_col(k), x, y0, 0.0f);
             at = gf_vertex(c, out, at, 0.0f, 0.0f, gf_col(k), x + 2.0f, y0 + 4.0f, 0.0f);
         }
+    } else if (c->kind == GF_K_QUAD) {
+        static const uint8_t corner[6] = {0u, 1u, 2u, 2u, 1u, 3u};
+        for (uint32_t k = 0; k < 6u; k++) {
+            const float u = (corner[k] & 1u) != 0u ? 16.0f : 0.0f, v = corner[k] >= 2u ? 4.0f : 0.0f;
+            at = gf_vertex(c, out, at, u, v, gf_col(6), x0 + u, y0 + v, 0.0f);
+        }
+    } else if (c->kind == GF_K_LINE) {
+        const float *l = gf_lines[c->arg];
+        at = gf_vertex(c, out, at, 0.0f, 0.0f, gf_col(6), l[0], l[1], 0.0f);
+        at = gf_vertex(c, out, at, 0.0f, 0.0f, gf_col(6), l[2], l[3], 0.0f);
     } else {
         const float *b = gf_bands[c->arg];
         at = gf_vertex(c, out, at, 0.0f, 0.0f, gf_col(0), b[1], -100.0f, b[3]);
@@ -6487,7 +6561,29 @@ static uint32_t gf_list(const struct gf_cell *c, uint32_t vtx, uint32_t idx, uin
         GF_W(0x4c, 0);
         GF_W(0x4d, 0);
     }
-    for (uint32_t i = 0; i < 4u && c->w[i] != 0u; i++) {
+    if ((c->flags & GF_LIT) != 0u) {
+        GF_W(0x17, 1);
+        GF_W(0x18, 0);          /* lamp 0, the only one used, is off until the cell sets it */
+        GF_W(0x19, 0);
+        GF_W(0x1a, 0);
+        GF_W(0x1b, 0);
+        for (uint32_t i = 0x53u; i <= 0x57u; i++) {
+            GF_W(i, 0);         /* no colour from the vertex; no material colours */
+        }
+        GF_W(0x58, 0xffu);
+        GF_W(0x5b, gf_fbits(1.0f) >> 8);
+        GF_W(0x5c, 0);
+        GF_W(0x5d, 0xffu);
+        GF_W(0x5e, 0);
+        GF_W(0x5f, 0);          /* directional, diffuse only */
+        GF_W(0x63, 0);
+        GF_W(0x64, 0);
+        GF_W(0x65, gf_fbits(1.0f) >> 8);
+        GF_W(0x8f, 0);
+        GF_W(0x90, 0xffffffu);
+        GF_W(0x91, 0xffffffu);
+    }
+    for (uint32_t i = 0; i < 8u && c->w[i] != 0u; i++) {
         out[n++] = c->w[i];
     }
     GF_BASE(vtx);
@@ -6519,6 +6615,10 @@ static uint32_t gf_list(const struct gf_cell *c, uint32_t vtx, uint32_t idx, uin
         GF_W(0x04, (5u << 16) | 6u);
     } else if (c->kind == GF_K_BAND) {
         GF_W(0x04, (3u << 16) | 3u);
+    } else if (c->kind == GF_K_QUAD) {
+        GF_W(0x04, (3u << 16) | 6u);
+    } else if (c->kind == GF_K_LINE) {
+        GF_W(0x04, (1u << 16) | 2u);
     } else {
         GF_W(0x04, (6u << 16) | (c->kind == GF_K_DOTS ? 2u * GF_N : 2u));
     }
@@ -6659,6 +6759,9 @@ static int gf_draw(const struct gf_cell *c)
         gf_indices(c, s_gf_idx);
     }
     gf_bytes(c->seed, s_gf_tex, GF_TEX_BYTES);
+    if ((c->flags & GF_BLK) != 0u) {
+        gf_blocks(c->tfmt, s_gf_tex);
+    }
     const uint32_t words = gf_list(c, gf_phys(s_gf_vtx), gf_phys(s_gf_idx), gf_phys(s_gf_tex),
                                    gf_phys(s_gf_clut), s_gf_list);
     do {
