@@ -3076,8 +3076,8 @@ retail title is private: keep it out of the repository and every upload.
    Limits: the probe runs only while the GUI is on and its first probe is at
    vblank 300, so a run shorter than that whose first frame was black has no `first_content` event and still
    fails as `frame-content-unvalidated`. A game that stays dark for the whole capture fails the same way.
-7. The shared event writer (`nk_shared_boot_event_vwrite`) writes each `BOOT_EVENT` line, its ` t_ns=`
-   and its line end in one write, so another thread's or process's output cannot land inside it. An event
+7. The shared event writer (`nk_shared_boot_event_vwrite`) writes each `BOOT_EVENT` line, its
+   `t_ns=` field and its line end in one write, so another thread's or process's output cannot land inside it. An event
    longer than 1023 bytes is not cut: the line is then
    `BOOT_EVENT phase=event_not_written reason=too_long bytes=<n> limit=1023 event=<its first 96 bytes>`.
 
