@@ -1816,6 +1816,7 @@ gpu-coherence-selftest: $(GPU_COHERENCE_BIN)
 	$(GPU_COHERENCE_RUN) --dst-read interlock --scale 4 --case write-mask
 	$(GPU_COHERENCE_RUN) --depth 32 --case write-mask
 	$(GPU_COHERENCE_RUN) --twin native --dst-read snapshot --case write-mask
+	$(GPU_COHERENCE_RUN) --validation --twin native --dst-read snapshot --case write-mask
 	$(GPU_COHERENCE_RUN) --twin native --dst-read interlock --case write-mask
 	$(GPU_COHERENCE_RUN) --twin native --dst-read snapshot --case dst-read
 	$(GPU_COHERENCE_RUN) --validation --twin native --dst-read snapshot --case dst-read

@@ -409,17 +409,20 @@ void main() {
             bool rgba  = (flags & 2) != 0;
             float dscl = ((flags & 4) != 0) ? 2.0 : 1.0;
             vec3 rgb; float al;
-            if ((flags & 1048576) != 0) {
+            bool ctest = (flags & 1048576) != 0;
+            if (ctest || ((pc.bl.x >> 29) & 1) != 0) {
                 /* Under the color test the colour it sees is ge.c's own (ge_gpu.c
                  * color_test_colour_inexact): the texel, read at the coordinate ct_snap keeps
                  * (nearest) or filtered there as ge.c sample_level_f filters it (TEXFILTER linear
                  * both ways), and ge.c shade()'s texture function, in integers. A texture bound at
                  * another size than the guest's (a replacement) and a render target read through
-                 * its palette keep the sampler's texel. */
+                 * its palette keep the sampler's texel. A partial write mask (bit 29 of bl.x)
+                 * takes the function in integers too, over the sampler's texel: a colour 1 away
+                 * from ge.c's would differ from it by the highest bit the mask lets through. */
                 ivec4 ti = ivec4(t + vec4(0.5));
                 ivec2 isz = rtt_box ? ivec2(pc.texenv.a, pc.fogcol.a) : ivec2(pc.texsize.xy);
                 bool pal = rtt_box && ((pc.cfg.y >> 28) & 1) != 0;
-                if (!pal && (rtt_box || textureSize(u_tex, 0) == isz)) {
+                if (ctest && !pal && (rtt_box || textureSize(u_tex, 0) == isz)) {
                     bvec2 cm = bvec2(((pc.cfg.y >> 24) & 1) != 0, ((pc.cfg.y >> 25) & 1) != 0);
                     ivec2 off = rtt_box ? ivec2(pc.texsize.zw) : ivec2(0);
                     int sc = rtt_box ? rscale : 1;

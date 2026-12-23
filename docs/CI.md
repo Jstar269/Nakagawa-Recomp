@@ -1007,9 +1007,9 @@ texture cache, per-draw state template, filtering and blend cases against the so
 run's exit 77 also fails it, and so does a `dst-read mutant N: SKIP` line in its log (audit
 2026-11-17 F-1cbdad44). The recipe passes two kinds of SKIP with the step still green: the
 gpu-timestamps legs (its own and the twin's) and `ge-first-bad-draw-selftest` (`GE_FBD_SKIP_STATUS=0`).
-Ten of its legs (`--validation`: rtt-vram-view, rtt-depth-alias at scales 1 and 4, snapshot rtt-palette, the 4x
-snapshot points leg, submit-batch at scale 1 and with the native twin at 4x (#3559), the dst-read and logic-op
-cells on the snapshot path with the native twin, and target-image-fail for #3783) run under the
+Eleven of its legs (`--validation`: rtt-vram-view, rtt-depth-alias at scales 1 and 4, snapshot rtt-palette, the 4x
+snapshot points leg, submit-batch at scale 1 and with the native twin at 4x (#3559), the dst-read, logic-op and
+write-mask cells on the snapshot path with the native twin, and target-image-fail for #3783) run under the
 validation layer with synchronization validation, and an error the layer reports fails the leg (#3479). They would print a SKIP line without the layer, but the capture selftest's step before
 this one fails without it. The submit-batch leg with the native twin fails unless the case records twin ops, and on a
 device that refuses the twin it prints a SKIP line and checks nothing, so it never passes as an authentic-only run.
@@ -1059,7 +1059,7 @@ each framebuffer format, and four clear-mode cells with XOR on, must equal the s
 `logic_op` fallback; their primitives must split where they meet on the snapshot path and share an ordered batch
 on the interlock path. `write-mask` (#3294) runs alone at scales 1 and 4 on both paths, with `--depth 32` and with
 the native twin on both: write masks that keep some bits of a channel, plain, blended, dithered, under a logic
-operation, under stencil states and in clear mode, must equal the software GE bit for bit in each framebuffer
+operation, under stencil states and in clear mode, and with every texture function, must equal the software GE bit for bit in each framebuffer
 format with no software fallback. `tnl-parity` runs alone on both paths, because a GPU T&L primitive whose
 stencil state reads its own writes is taken only where the interlock orders its triangles (#3297); lavapipe has no
 GPU T&L stage, so there the leg checks that decision on states it builds, not drawn pixels. `stencil-own-texture` (#3282) runs

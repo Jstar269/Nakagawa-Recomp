@@ -89,8 +89,13 @@ Enabled with `SR_GPU_GE=1`. Implementation:
   `psp.frag`, as the last step of the pixel, from the destination it reads (`BL_WMASK`); the
   Vulkan colour write mask takes the channels that are kept or written whole, judged on the bits
   the framebuffer format stores. Blended primitives of such a state split where they meet on the
-  snapshot path; unblended ones share a batch, because none of them changes a kept bit. The
-  `write-mask` cell of `gpu-coherence-selftest` compares it with `ge.c` bit for bit.
+  snapshot path; unblended ones share a batch, because none of them changes a kept bit.
+  Under such a mask the texture function runs in `ge.c`'s integers, because a colour one step away
+  before the merge can differ in the highest bit the mask lets through. The `write-mask` cell of
+  `gpu-coherence-selftest` compares it with `ge.c` bit for bit, for flat colours and for every
+  texture function over a flat colour and a nearest-filtered texture. A linear-filtered or mipmapped
+  texel, an interpolated vertex colour and a fog factor can still be a step away, and the mask can
+  then show that as a larger difference.
 - Ordered dithering is reproduced: `psp.frag` adds the GE's 4x4 matrix (the `dith` push
   constant, enabled by flag bit 512) at the guest pixel position, after the shader blend and
   before the 16-bit store quantization, as `ge.c` does. Fixed-function
