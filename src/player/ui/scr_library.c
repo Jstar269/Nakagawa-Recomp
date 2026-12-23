@@ -430,8 +430,8 @@ static PlayerUiAction library_find_box(NkUi *ui, const PlayerUiLibraryModel *mod
 
 /* The empty library: one card that says what to do, with the one action. It
    leaves out its icon when TEST THIS PC needs the room below it. */
-static PlayerUiAction library_empty(NkUi *ui, bool with_icon, NkHostKind host) {
-    const bool pc = player_ui_host_is_pc(host);
+static PlayerUiAction library_empty(NkUi *ui, bool with_icon, const PlayerUiLibraryModel *model) {
+    const bool pc = player_ui_host_is_pc(model->host);
     static const NkUiShape disc[] = {
         {NK_UI_SHAPE_CIRCLE, 0x6B9FF0FFu, 0.0f, 0u, {32.0f, 32.0f, 16.5f}},
         {NK_UI_SHAPE_CIRCLE, 0x18202BFFu, 0.0f, 0u, {32.0f, 32.0f, 13.5f}},
@@ -464,8 +464,8 @@ static PlayerUiAction library_empty(NkUi *ui, bool with_icon, NkHostKind host) {
         nk_ui_text_role(ui, LIBRARY_ID_EMPTY_TITLE, NK_UI_STR(LIBRARY_EMPTY_TITLE),
                         NK_UI_TYPE_TITLE, theme->paper);
         nk_ui_text_role(ui, LIBRARY_ID_EMPTY_TEXT,
-                        pc ? NK_UI_STR(LIBRARY_EMPTY_SETUP_HELP)
-                           : NK_UI_STR(LIBRARY_EMPTY_SETUP_HELP_DEVICE),
+                        model->build_unavailable ? NK_UI_STR(LIBRARY_EMPTY_SETUP_HELP_DEVICE)
+                                                 : NK_UI_STR(LIBRARY_EMPTY_SETUP_HELP),
                         NK_UI_TYPE_BODY, theme->muted);
         {
             NkUiLayout actions = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(),
@@ -981,8 +981,7 @@ PlayerUiAction player_ui_screen_library(NkUi *ui,
                          library_heading_row_height(nk_ui_text_scale(ui)) - NK_UI_SPACE_4 -
                          (has_notice ? LIBRARY_NOTICE_ROW_HEIGHT : 0.0f) -
                          library_demos_height(demo_count, columns, nk_ui_text_scale(ui));
-            PlayerUiAction empty = library_empty(ui, room >= LIBRARY_EMPTY_CARD_HEIGHT,
-                                                  model->host);
+            PlayerUiAction empty = library_empty(ui, room >= LIBRARY_EMPTY_CARD_HEIGHT, model);
             if (empty.kind != PLAYER_UI_ACTION_NONE) result = empty;
         } else {
             start = model->page_index > SIZE_MAX / page_size

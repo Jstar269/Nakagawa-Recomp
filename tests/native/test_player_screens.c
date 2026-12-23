@@ -20424,6 +20424,66 @@ static void test_host_words_on_android(void) {
     }
 }
 
+/* #5528: where games can't be built, the wizard's first step names the computer before a disc is
+   picked and copied, and the empty library does not promise a game ready to play. Where they can,
+   both read as before. The added line keeps every button on the screen at the smallest window and
+   the largest text.
+   Failing before: neither named a computer; the disc check, after the copy, was the first to. */
+static void test_setup_names_the_computer_before_the_copy(void) {
+    static const int sizes[][2] = {{960, 540}, {1280, 720}, {1280, 800}};
+    static const int text_sizes[] = {100, 125, 150};
+    NkUiTextBackend text = screen_test_text_backend();
+    NkUiConfig config;
+    static char dump[CASE_DUMP_CAP];
+    memset(&config, 0, sizeof(config));
+    config.host = NK_UI_HOST_LAUNCHER;
+    config.text = &text;
+    for (size_t i = 0; i < 2u * 3u * 3u; ++i) {
+        const bool can_build = i % 2u == 0u;
+        const int width = sizes[i / 2u % 3u][0], height = sizes[i / 2u % 3u][1];
+        NkUiViewport viewport = launcher_viewport(width, height, 1.0f);
+        NkUiScale scale = nk_ui_scale_for_viewport(&viewport);
+        const NkUiDrawList *draw = NULL;
+        PlayerUiWizardModel wizard = {0};
+        PlayerUiLibraryModel library = {0};
+        NkUi *ui = screen_ui_create(&config);
+        CHECK(ui != NULL, "create a UI for the first setup step");
+        if (ui == NULL) return;
+        viewport.text_size_pct = text_sizes[i / 6u];
+        nk_ui_set_viewport(ui, &viewport);
+        wizard.host = library.host = NK_HOST_ANDROID;
+        wizard.form = library.form = NK_DEVICE_PHONE_OR_TABLET;
+        wizard.build_unavailable = library.build_unavailable = !can_build;
+        wizard.logical_width = library.logical_width = scale.logical_w;
+        wizard.logical_height = library.logical_height = scale.logical_h;
+        for (int frame = 0; frame < 2; ++frame) {
+            nk_ui_begin(ui, 0.0);
+            (void)player_ui_screen_wizard(ui, &wizard);
+            draw = end_frame(ui);
+        }
+        CHECK(draw_button_on_screen(draw, PLAYER_UI_ID_WIZARD_PRIMARY, width, height) &&
+                  draw_button_on_screen(draw, PLAYER_UI_ID_WIZARD_CANCEL, width, height),
+              "the first step's buttons stay on the screen");
+        (void)dump_frame(ui, dump, sizeof(dump));
+        CHECK(dump_says(dump, "A computer with Nakagawa, to build the game") == !can_build,
+              "the first step names a computer only where games can't be built");
+
+        (void)library_frame_dump(ui, &library, NULL);
+        const char *frame = library_frame_dump(ui, &library, NULL);
+        CHECK(dump_says(frame, NK_UI_EN_LIBRARY_EMPTY_SETUP_HELP) == can_build &&
+                  dump_says(frame, "To play it here, build the game with Nakagawa on a computer.") ==
+                      !can_build,
+              "the empty library promises a game ready to play only where one can be built");
+        nk_ui_begin(ui, 0.0);
+        (void)player_ui_screen_library(ui, &library);
+        draw = end_frame(ui);
+        CHECK(draw_button_on_screen(draw, PLAYER_UI_ID_LIBRARY_EMPTY_WIZARD, width, height) &&
+                  draw_button_on_screen(draw, PLAYER_UI_ID_LIBRARY_EMPTY_ADD, width, height),
+              "the empty library's buttons stay on the screen");
+        nk_ui_destroy(ui);
+    }
+}
+
 /* #5109: a Steam Deck is a Linux PC to the host kind, but the person holds a handheld. Every line
    that says "this PC" on a desktop says "this device" there, while what the host can do (build, take
    a dropped file, look for a PSP by USB) stays. An unknown form reads as before.
@@ -22280,6 +22340,7 @@ int main(int argc, char **argv) {
     test_android_inbox_folder_needs_developer_mode();
     test_host_words_on_android();
     test_device_words_by_form();
+    test_setup_names_the_computer_before_the_copy();
     test_android_fonts_offer_no_psp_search();
     test_safe_area_pixel_rect();
     test_library_touch_prompts();

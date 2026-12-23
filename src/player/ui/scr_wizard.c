@@ -142,6 +142,11 @@ PlayerUiAction player_ui_screen_wizard(NkUi *ui, const PlayerUiWizardModel *mode
             nk_ui_eyebrow(ui, WIZ_ID_TEXT + 2u, NK_UI_STR(WIZARD_REQUIREMENTS_HEADING));
             wizard_text(ui, 3u, NK_UI_STR(WIZARD_DISC_REQUIREMENT), NK_UI_TYPE_BODY_S,
                         theme->paper);
+            /* Said before the disc is picked and copied, not after it (#5528). */
+            if (!can_build) {
+                wizard_text(ui, 7u, NK_UI_STR(WIZARD_COMPUTER_REQUIREMENT), NK_UI_TYPE_BODY_S,
+                            theme->paper);
+            }
             wizard_text(ui, 4u,
                         says_pc ? NK_UI_STR(WIZARD_GRAPHICS_REQUIREMENT)
                            : NK_UI_STR(WIZARD_GRAPHICS_REQUIREMENT_DEVICE),

@@ -526,6 +526,7 @@ typedef struct {
        words for the machine (nk_device_is_pc, #5109). */
     NkHostKind host;
     NkDeviceForm form;
+    bool build_unavailable;     /* no games are built here (title_page_can_build_here) */
     /* For each title index, when another card has its disc ID (#4415): the end of its
        image's path that tells the two apart (player_app_image_labels), which its card shows
        in place of the disc ID; else NULL. A NULL array shows every disc ID. */

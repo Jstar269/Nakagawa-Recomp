@@ -5236,6 +5236,7 @@ static PlayerUiLibraryModel player_ui_library_view(const PlayerUiNk *player, siz
     view.grid_count = player->library_grid_count;
     view.host = nk_platform_host_kind();
     view.form = nk_platform_device_form();
+    view.build_unavailable = !title_page_can_build_here(view.host);
     view.image_labels = player->image_labels;
     return view;
 }
