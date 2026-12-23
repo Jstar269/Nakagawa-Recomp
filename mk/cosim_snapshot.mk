@@ -223,7 +223,7 @@ snapshot-selftest-run: $(GENERIC_TITLE_CONFIG_HEADER) $(CHUNK_OBJS) $(LIBRARY_OB
 # rs differs from rt. Between the two, the public harness must refuse malformed plans (a
 # base register outside the register file, a scratch window outside guest RAM) as input
 # errors. FORM_SWEEP_STATES and FORM_SWEEP_CAP size a deeper run
-# (`form-sweep-deep`); the pull request defaults are small and the seed is fixed.
+# (`form-sweep-deep`); the defaults are small enough for the nightly CI run and the seed is fixed.
 FORM_SWEEP_SEED   ?= 1844
 FORM_SWEEP_CAP    ?= 40
 FORM_SWEEP_STATES ?= 64

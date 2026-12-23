@@ -2096,6 +2096,26 @@ jobs:
         if: matrix.part == 'translation'
         run: python3 tests/fixtures/cosim/mutate.py --build-dir build/cosim --jobs 4
 
+      # Nightly only (#5732): a player's game is translated code at -O1 on a runtime at -O2
+      # (tools/nk_core/package_cache.py, PACKAGE_RECOMP_OPT and PACKAGE_RUNTIME_OPT), and the steps
+      # above compile both at -O0. An optimizer changes only optimised code, so these three repeat the
+      # cosimulation, sweep every scalar instruction form over its register and immediate mixes
+      # (#1844), and run the scheduler and HLE thread selftests, at a package's levels. Each has a
+      # build folder of its own.
+      - name: Run Linux AOT/interpreter cosimulation at the package level (nightly)
+        if: matrix.part == 'translation' && github.event_name == 'schedule'
+        run: make CC=gcc -j4 cosim-selftest-opt
+
+      - name: Run the Linux instruction form sweep at the package level (nightly)
+        if: matrix.part == 'translation' && github.event_name == 'schedule'
+        run: make CC=gcc -j4 RECOMP_OPT=-O1 form-sweep-selftest
+
+      - name: Run the Linux scheduler and HLE thread selftests at the package level (nightly)
+        if: matrix.part == 'translation' && github.event_name == 'schedule'
+        run: |
+          make CC=gcc -j4 RUNTIME_OPT=-O2 BUILD_DIR=build/package-runtime sched-selftest
+          make CC=gcc -j4 RUNTIME_OPT=-O2 BUILD_DIR=build/package-runtime hle-thread-selftest
+
       - name: Run Linux GPU snapshot sync selftest
         if: matrix.part == 'gpu'
         run: |

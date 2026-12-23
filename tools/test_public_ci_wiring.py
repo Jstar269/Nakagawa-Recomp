@@ -2011,8 +2011,18 @@ _AUDIO_STEP = "Build and run the SDL3 audio output selftest"
 _WINDOWS_AUDIO_STEP = "Build and run the SDL3 audio output selftest on Windows"
 _SHOWCASE_MOVED_STEP = "Run the built showcase demos from another folder"
 _SLOW_SDL3_PYTHON_STEP = "Run the slow Python tests that need SDL3 (nightly)"
+#: The gates that compile translated code and the runtime as a package does (#5732), and their commands.
+_PACKAGE_LEVEL_STEPS = {
+    "Run Linux AOT/interpreter cosimulation at the package level (nightly)": "run: make CC=gcc -j4 cosim-selftest-opt",
+    "Run the Linux instruction form sweep at the package level (nightly)":
+        "run: make CC=gcc -j4 RECOMP_OPT=-O1 form-sweep-selftest",
+    "Run the Linux scheduler and HLE thread selftests at the package level (nightly)":
+        "make CC=gcc -j4 RUNTIME_OPT=-O2 BUILD_DIR=build/package-runtime sched-selftest\n"
+        "make CC=gcc -j4 RUNTIME_OPT=-O2 BUILD_DIR=build/package-runtime hle-thread-selftest",
+}
 #: native_tools steps that run only on the nightly schedule.
-_NIGHTLY_STEPS = frozenset({_NIGHTLY_REPEAT_STEP, _GPU_TWIN_MUTANTS_STEP, _SLOW_SDL3_PYTHON_STEP})
+_NIGHTLY_STEPS = frozenset({_NIGHTLY_REPEAT_STEP, _GPU_TWIN_MUTANTS_STEP, _SLOW_SDL3_PYTHON_STEP,
+                            *_PACKAGE_LEVEL_STEPS})
 
 
 def _listed_tests_command(job: str, step: str) -> str:
@@ -2053,6 +2063,7 @@ _NATIVE_SERIAL_GATES = {
     "Run Linux verify selftest": "run: make CC=gcc verify-selftest",
     "Run Linux cosimulation mutation corpus":
         "run: python3 tests/fixtures/cosim/mutate.py --build-dir build/cosim --jobs 4",
+    **_PACKAGE_LEVEL_STEPS,
     "Run Linux GPU snapshot sync selftest":
         'xvfb-run -a -s "-screen 0 1280x800x24" env SDL_VIDEODRIVER=x11 make CC=gcc -j4 gpu-snapsync-selftest',
     "Run host present pacing selftest (links SDL3)": "run: make CC=gcc gui-present-selftest",
@@ -4259,6 +4270,7 @@ class CoverageWiringTests(unittest.TestCase):
                              "(SR_GUI_DIALOG_RENDER_SELFTEST); the HLE step measures it without",
         _GL_PRESENT_STEP: "a Python presenter harness that compiles in a temporary directory",
         "Run Linux cosimulation mutation corpus": "mutants",
+        **dict.fromkeys(_PACKAGE_LEVEL_STEPS, "optimised builds; the same gates are measured at -O0"),
         "Reproduce the FSR 3 shaders with the pinned DXC": "shader bytes, no C",
         "Reproduce the GLSL shaders with the pinned glslc": "shader bytes, no C",
         "Run the parser mutation fuzzers under ASan and UBSan":
@@ -6686,7 +6698,7 @@ class MergeQueueTriggerWiringTests(unittest.TestCase):
         native_tools = "\n".join(blocks["native_tools"])
         self.assertEqual(native_tools.count("github.event_name"), len(_NIGHTLY_STEPS))
         nightly_parts = {_NIGHTLY_REPEAT_STEP: "translation", _GPU_TWIN_MUTANTS_STEP: "gpu",
-                         _SLOW_SDL3_PYTHON_STEP: "routes"}
+                         _SLOW_SDL3_PYTHON_STEP: "routes", **dict.fromkeys(_PACKAGE_LEVEL_STEPS, "translation")}
         self.assertEqual(set(nightly_parts), _NIGHTLY_STEPS)
         for name, part in nightly_parts.items():
             with self.subTest(nightly=name):
@@ -6726,6 +6738,17 @@ class MergeQueueTriggerWiringTests(unittest.TestCase):
         self.assertIn("hle_thread_selftest.exe", exes)
         recipe = makefile[start:makefile.index("\n\n", start)]
         self.assertIn("FAILED on iteration $$i of $(SELFTEST_REPEAT)", recipe)
+
+    def test_the_package_level_steps_compile_at_the_levels_a_package_uses(self) -> None:
+        """#5732: every comparison of translated code with the interpreter ran at -O0, a level no player's
+        game is built at. The steps' levels must follow the package's own."""
+        from nk_core import package_cache
+        steps = "\n".join(_PACKAGE_LEVEL_STEPS.values())
+        self.assertEqual(re.findall(r"RECOMP_OPT=(\S+)", steps), [package_cache.PACKAGE_RECOMP_OPT])
+        self.assertEqual(re.findall(r"RUNTIME_OPT=(\S+)", steps), [package_cache.PACKAGE_RUNTIME_OPT] * 2)
+        makefile = read_makefile(ROOT)
+        self.assertIn(f"\nCOSIM_OPT_LEVEL ?= {package_cache.PACKAGE_RECOMP_OPT}\n", makefile)
+        self.assertIn("COSIM_DIR=$(BUILD_ROOT)/cosim-opt RECOMP_OPT=$(COSIM_OPT_LEVEL)", makefile)
 
     def test_scheduled_and_manual_events_force_full_matrix_and_full_python_tier(self) -> None:
         for event_name in ("schedule", "workflow_dispatch"):

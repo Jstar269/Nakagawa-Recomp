@@ -611,6 +611,11 @@ gate runs in exactly one part with the command it had in the serial job:
   and `hle_thread_selftest` they built `SELFTEST_REPEAT` times (default 20), stops at the
   first failure and prints the iteration and binary that failed (#1846). Pull requests, pushes,
   merge groups and manual runs skip it, so their time is unchanged.
+  Also nightly only, three steps compile as a player's package does, translated code at `-O1` and the
+  runtime at `-O2`, where every other step here uses `-O0`
+  ([#5732](https://github.com/Jstar269/nakagawa-recomp/issues/5732)): the cosimulation
+  (`cosim-selftest-opt`, 15 seconds on a four-core Linux container), the scalar instruction form sweep
+  (`form-sweep-selftest`, 20 seconds) and the scheduler and HLE thread selftests (about 2.5 minutes).
 - `gpu`: the GPU selftests on lavapipe: the snapshot sync selftest, the lavapipe check and the
   capture selftest, the coherence and VRAM view identity selftests, texture scaling, the Ace
   and mip chain selftests and their mutants, the utility dialog renderer selftest
