@@ -4054,6 +4054,65 @@ static void test_runtime_placed_modules(void) {
         remove(nostart_path);
     }
 
+    /* Two resident modules export one NID (#5333). The running one keeps it while the other is
+     * only loaded, when the other's start fails, and once the other is gone. The rival's image
+     * declares a module_start its translation has no body for, so its start is refused by name.
+     * Which of two started modules a PSP links is not measured: the newer one answers here. */
+    {
+        static const char rival_guest[] = "disc0:/PSP_GAME/USRDIR/rt-nostart.prx";
+        char rival_path[1024];
+        CpuState cpu;
+        uint32_t owner_base = 0, rival_base = 0;
+        runtime_module_path(rival_path, sizeof(rival_path), "rt-nostart.prx");
+        expect(write_runtime_module_prx_entry(rival_path, 6u, 1, RT_EXPORT_NID) &&
+                   runtime_module_identity(rival_path, &s_rt_nostart_code),
+               "two providers: the rival module fixture is written");
+        const uint32_t owner = rt_load(alpha_guest, 0u);
+        expect(rt_lifecycle(sr_hle_test_start_module, owner, 0u, 0u, 0u) == owner &&
+                   sr_module_code_is_bound(&s_rt_alpha_code, &owner_base) &&
+                   sr_hle_test_started_export(RT_EXPORT_NID) == owner_base + RT_QUERY,
+               "two providers: the first module starts and owns the export");
+        uint32_t rival = rt_load(rival_guest, 0u);
+        expect((int32_t)rival > 0 && rival != owner &&
+                   sr_module_code_is_bound(&s_rt_nostart_code, &rival_base) &&
+                   rival_base != owner_base &&
+                   sr_hle_test_started_export(RT_EXPORT_NID) == owner_base + RT_QUERY,
+               "two providers: loading a second module leaves the running one's export linked");
+        rt_capture_begin();
+        refused = rt_lifecycle(sr_hle_test_start_module, rival, 0u, 0u, 0u);
+        out = rt_capture_end();
+        memset(&cpu, 0, sizeof(cpu));
+        cpu.r[4] = 9u;
+        expect(refused == SCE_KERNEL_ERROR_NOT_IMPLEMENTED &&
+                   strstr(out, "guest-module-start-untranslated module=rt-nostart.prx") != NULL &&
+                   sr_hle_test_started_export(RT_EXPORT_NID) == owner_base + RT_QUERY &&
+                   sr_syscall(&cpu, RT_EXPORT_NID) == 9u + RT_START_MARK,
+               "two providers: a failed start leaves the running module serving the import");
+        expect(rt_lifecycle(sr_hle_test_unload_module, rival, 0u, 0u, 0u) == 0u &&
+                   sr_hle_test_started_export(RT_EXPORT_NID) == owner_base + RT_QUERY &&
+                   sr_hle_resolve_late_import(RT_EXPORT_NID) == owner_base + RT_QUERY,
+               "two providers: unloading the failed module keeps the running one's export");
+
+        expect(write_runtime_module_prx_entry(rival_path, 6u, 0, RT_EXPORT_NID) &&
+                   runtime_module_identity(rival_path, &s_rt_nostart_code),
+               "two providers: a rival that can start is written");
+        rival = rt_load(rival_guest, 0u);
+        expect(rt_lifecycle(sr_hle_test_start_module, rival, 0u, 0u, 0u) == rival &&
+                   sr_module_code_is_bound(&s_rt_nostart_code, &rival_base) &&
+                   sr_hle_test_started_export(RT_EXPORT_NID) == rival_base + RT_QUERY,
+               "two providers: a second module that starts answers the import");
+        expect(rt_lifecycle(sr_hle_test_stop_module, rival, 0u, 0u, 0u) == 0u &&
+                   rt_lifecycle(sr_hle_test_unload_module, rival, 0u, 0u, 0u) == 0u &&
+                   sr_hle_test_started_export(RT_EXPORT_NID) == owner_base + RT_QUERY,
+               "two providers: its unload hands the import back to the module still running");
+        expect(rt_lifecycle(sr_hle_test_stop_module, owner, 0u, 0u, 0u) == 0u &&
+                   rt_lifecycle(sr_hle_test_unload_module, owner, 0u, 0u, 0u) == 0u &&
+                   sr_hle_resolve_late_import(RT_EXPORT_NID) == 0u &&
+                   sr_hle_test_module_count() == 0u,
+               "two providers: the last unload leaves the NID with no provider");
+        remove(rival_path);
+    }
+
     /* The scePsmfPlayer library build is the module_sdk_version its module exports, read
      * where the image was placed (#279): a module of another name leaves it alone, and a
      * player module without the export clears it. */
@@ -75399,6 +75458,279 @@ static void test_guest_player_unload_leaves_no_threads_or_queues(void) {
     sr_hle_test_module_reset();
 }
 
+/* ---- #5333, #5334: a provider's timers and callbacks across stop, unload and reload ----
+ *
+ * Synthetic modules only: they stand for a system library's lifetime and hold no firmware
+ * behaviour. A PSP's own unload keeps a callback (#1106), and nothing measures what it does to
+ * an alarm or a VTimer the module left armed, so neither test has the runtime cancel anything
+ * by itself: the module's own module_stop does, as the guest player above deletes its own
+ * threads. */
+#define PROVIDER_BASE           0x09400000u
+#define PROVIDER_ALARM_OFF      0x90u          /* handlers inside the module's image */
+#define PROVIDER_VTIMER_OFF     0x98u
+#define PROVIDER_CALLBACK_OFF   0xa0u
+#define PROVIDER_RUNNER_ENTRY   0x08ffdd80u
+#define PROVIDER_NAME           FIXTURE_LOW_RAM(0x00251500u)
+#define PROVIDER_SYSCLOCK       FIXTURE_LOW_RAM(0x00251540u)
+#define PROVIDER_DUE_US         5000u          /* the module's timers are due this long after start */
+#define PROVIDER_SETTLE_US      20000u         /* long past them */
+#define NID_PROVIDER_CHECK_CB   0x349d6d6cu    /* sceKernelCheckCallback */
+#define NID_PROVIDER_CANCEL_CB  0xba4051d6u    /* sceKernelCancelCallback */
+#define NID_PROVIDER_COUNT_CB   0x2a3d44ffu    /* sceKernelGetCallbackCount */
+#define PROVIDER_UNKNOWN_CBID   0x800201a1u
+
+typedef struct {
+    uint32_t alarm, vtimer, callback;
+    unsigned alarm_runs, vtimer_runs, callback_runs;
+} ProviderLife;
+static ProviderLife s_provider[2];
+static unsigned s_provider_life;            /* which load of the module is current */
+static const char *s_provider_path;
+static int s_provider_done;
+
+static void provider_start(CpuState *s) {
+    ProviderLife *p = &s_provider[s_provider_life];
+    p->alarm = late_obj_guest_call(s, NID_SCE_KERNEL_SET_ALARM, PROVIDER_DUE_US,
+                                   PROVIDER_BASE + PROVIDER_ALARM_OFF, s_provider_life, 0u, 0u, 0u);
+    p->vtimer = late_obj_guest_call(s, 0x20fff560u /* CreateVTimer */, PROVIDER_NAME,
+                                    0u, 0u, 0u, 0u, 0u);
+    MEM_W32(PROVIDER_SYSCLOCK, PROVIDER_DUE_US);
+    MEM_W32(PROVIDER_SYSCLOCK + 4u, 0u);
+    (void)late_obj_guest_call(s, 0xd8b299aeu /* SetVTimerHandler */, p->vtimer, PROVIDER_SYSCLOCK,
+                              PROVIDER_BASE + PROVIDER_VTIMER_OFF, s_provider_life, 0u, 0u);
+    (void)late_obj_guest_call(s, 0xc68d9437u /* StartVTimer */, p->vtimer, 0u, 0u, 0u, 0u, 0u);
+    s->r[2] = 0u;
+}
+
+static void provider_stop(CpuState *s) {
+    const ProviderLife *p = &s_provider[s_provider_life];
+    (void)late_obj_guest_call(s, NID_SCE_KERNEL_CANCEL_ALARM, p->alarm, 0u, 0u, 0u, 0u, 0u);
+    (void)late_obj_guest_call(s, 0x328f9e52u /* DeleteVTimer */, p->vtimer, 0u, 0u, 0u, 0u, 0u);
+    (void)late_obj_guest_call(s, LATE_OBJ_DELETE_CB, p->callback, 0u, 0u, 0u, 0u, 0u);
+    s->r[2] = 0u;
+}
+
+/* The handler's common argument names the load that armed it. */
+static void provider_alarm(CpuState *s) {
+    if (s->r[4] < 2u) s_provider[s->r[4]].alarm_runs++;
+    s->r[2] = 0u;                                       /* once */
+}
+static void provider_vtimer(CpuState *s) {
+    if (s->r[7] < 2u) s_provider[s->r[7]].vtimer_runs++;
+    s->r[2] = 0u;                                       /* once */
+}
+static void provider_callback(CpuState *s) {
+    if (s->r[6] < 2u) s_provider[s->r[6]].callback_runs++;
+    s->r[2] = 0u;
+}
+
+static void provider_runner(CpuState *s) {
+    for (s_provider_life = 0u; s_provider_life < 2u; s_provider_life++) {
+        ProviderLife *p = &s_provider[s_provider_life];
+        const uint32_t uid = sr_hle_test_load_prx_image(s_provider_path, PROVIDER_BASE,
+                                                        LATE_OBJ_EXPORT, LIFECYCLE_PATCH_OFF_A_1);
+        expect(uid != 0u && late_obj_guest_call(s, LATE_OBJ_START_NID, uid, 0u, 0u, 0u, 0u, 0u) ==
+                                uid,
+               "provider timers: the module loads and starts");
+        if (uid == 0u) break;
+        /* The callback belongs to the thread that polls it, not to the start thread. */
+        p->callback = late_obj_guest_call(s, LATE_OBJ_CREATE_CB, PROVIDER_NAME,
+                                          PROVIDER_BASE + PROVIDER_CALLBACK_OFF, s_provider_life,
+                                          0u, 0u, 0u);
+        expect((int32_t)p->alarm > 0 && (int32_t)p->vtimer > 0 && (int32_t)p->callback > 0 &&
+                   late_obj_guest_call(s, NID_WSV_NOTIFY_CALLBACK, p->callback, 7u, 0u, 0u, 0u,
+                                       0u) == 0u,
+               "provider timers: its alarm, VTimer and callback are armed");
+        if (s_provider_life == 1u) {
+            /* The current load's work runs, and only once. */
+            (void)late_obj_guest_call(s, NID_SCE_KERNEL_DELAY_THREAD, PROVIDER_SETTLE_US,
+                                      0u, 0u, 0u, 0u, 0u);
+            (void)late_obj_guest_call(s, NID_PROVIDER_CHECK_CB, 0u, 0u, 0u, 0u, 0u, 0u);
+            (void)late_obj_guest_call(s, NID_PROVIDER_CHECK_CB, 0u, 0u, 0u, 0u, 0u, 0u);
+            expect(p->alarm_runs == 1u && p->vtimer_runs == 1u && p->callback_runs == 1u,
+                   "provider timers: the reloaded module's work each runs once");
+        }
+        expect(late_obj_guest_call(s, LATE_OBJ_STOP_NID, uid, 0u, 0u, 0u, 0u, 0u) == 0u &&
+                   late_obj_guest_call(s, LATE_OBJ_UNLOAD_NID, uid, 0u, 0u, 0u, 0u, 0u) == 0u &&
+                   sr_hle_test_image_count() == 0u,
+               "provider timers: the module stops and unloads");
+        s_provider_done++;
+    }
+    (void)late_obj_guest_call(s, NID_SCE_KERNEL_DELAY_THREAD, PROVIDER_SETTLE_US, 0u, 0u, 0u, 0u, 0u);
+    (void)late_obj_guest_call(s, NID_PROVIDER_CHECK_CB, 0u, 0u, 0u, 0u, 0u, 0u);
+    s->r[2] = 0u;
+}
+
+static void test_provider_unload_leaves_no_timer_or_callback_work(void) {
+    const char *path = HLE_BUILD_ROOT "/hle_provider_timers.prx";
+    reset_fixture();
+    sr_hle_init();
+    sr_test_guest_fn_reset();
+    sr_hle_test_module_reset();
+    hle_test_setenv("SR_REAL_MODULE_START", "1");
+
+    expect(write_lifecycle_prx(path, 0x5333aaaau), "provider timers: synthetic module image written");
+    s_provider_path = path;
+    s_provider_done = 0;
+    memset(s_provider, 0, sizeof s_provider);
+    sr_test_register_guest_fn(PROVIDER_BASE + LIFECYCLE_START_OFF, provider_start);
+    sr_test_register_guest_fn(PROVIDER_BASE + LIFECYCLE_STOP_OFF, provider_stop);
+    sr_test_register_guest_fn(PROVIDER_BASE + PROVIDER_ALARM_OFF, provider_alarm);
+    sr_test_register_guest_fn(PROVIDER_BASE + PROVIDER_VTIMER_OFF, provider_vtimer);
+    sr_test_register_guest_fn(PROVIDER_BASE + PROVIDER_CALLBACK_OFF, provider_callback);
+    sr_test_register_guest_fn(PROVIDER_RUNNER_ENTRY, provider_runner);
+    title_hle_write_cstr(PROVIDER_NAME, "synthetic-provider");
+
+    sched_run(PROVIDER_RUNNER_ENTRY, 0u, 0u);
+    expect(s_provider_done == 2, "provider timers: both load-to-unload cycles ran to the end");
+    expect(s_provider[0].alarm_runs == 0u && s_provider[0].vtimer_runs == 0u &&
+               s_provider[0].callback_runs == 0u,
+           "provider timers: work the first load canceled in module_stop never runs, not even "
+           "in the reloaded image");
+    expect(s_provider[1].alarm != s_provider[0].alarm &&
+               s_provider[1].vtimer != s_provider[0].vtimer &&
+               s_provider[1].callback != s_provider[0].callback,
+           "provider timers: the reload's objects have fresh identities");
+
+    s_cur = -1;
+    remove(path);
+    hle_test_setenv("SR_REAL_MODULE_START", "0");
+    sr_test_guest_fn_reset();
+    sr_hle_test_module_reset();
+}
+
+/* #5334: host HLE has no sceRtcRegisterCallback or sceRtcUnregisterCallback, so without a
+ * provider module either import stops the run by name. This synthetic provider exports the two
+ * NIDs and keeps one callback UID, checked with sceKernelGetCallbackCount. It says nothing
+ * about the real library: the alarm that notifies the callback, a second registration and the
+ * real library's own error codes stay unmeasured. What the test does hold is the runtime's
+ * side: the provider's result reaches the caller, and a pending notification belongs to the
+ * callback, so it outlives the registration and the provider's unload until its owner polls. */
+#define NID_RTC_REGISTER_CB     0xfb3b18cdu
+#define NID_RTC_UNREGISTER_CB   0x6a676d2du
+#define RTC_PROVIDER_REG_OFF    LIFECYCLE_PATCH_OFF_A_1
+#define RTC_PROVIDER_UNREG_OFF  LIFECYCLE_PATCH_OFF_A_2
+
+static uint32_t s_rtc_provider_slot;
+static int s_rtc_provider_clears;           /* the wrong provider: unregister drops the event */
+static unsigned s_rtc_provider_runs, s_rtc_provider_last_count;
+static uint32_t s_rtc_provider_last_arg, s_rtc_provider_ran_on;
+static int s_rtc_provider_done;
+
+static void rtc_provider_register(CpuState *s) {
+    const uint32_t cb = s->r[4];
+    const uint32_t count = late_obj_guest_call(s, NID_PROVIDER_COUNT_CB, cb, 0u, 0u, 0u, 0u, 0u);
+    if ((int32_t)count >= 0) s_rtc_provider_slot = cb;
+    s->r[2] = (int32_t)count < 0 ? count : 0u;
+}
+static void rtc_provider_unregister(CpuState *s) {
+    const uint32_t cb = s->r[4];
+    if (cb == 0u || cb != s_rtc_provider_slot) { s->r[2] = PROVIDER_UNKNOWN_CBID; return; }
+    s_rtc_provider_slot = 0u;
+    if (s_rtc_provider_clears)
+        (void)late_obj_guest_call(s, NID_PROVIDER_CANCEL_CB, cb, 0u, 0u, 0u, 0u, 0u);
+    s->r[2] = 0u;
+}
+static void rtc_provider_callback(CpuState *s) {
+    s_rtc_provider_runs++;
+    s_rtc_provider_last_count = s->r[4];
+    s_rtc_provider_last_arg = s->r[5];
+    s_rtc_provider_ran_on = sched_current_uid();
+    s->r[2] = 0u;
+}
+
+static void rtc_provider_runner(CpuState *s) {
+    const uint32_t uid = sr_hle_test_load_prx_image(s_provider_path, PROVIDER_BASE,
+                                                    NID_RTC_REGISTER_CB, RTC_PROVIDER_REG_OFF);
+    expect(uid != 0u, "rtc provider: the synthetic module loads");
+    if (uid == 0u) return;
+    sr_hle_register_late_import(NID_RTC_UNREGISTER_CB, PROVIDER_BASE + RTC_PROVIDER_UNREG_OFF);
+    expect(late_obj_guest_call(s, LATE_OBJ_START_NID, uid, 0u, 0u, 0u, 0u, 0u) == uid,
+           "rtc provider: the synthetic module starts");
+    const uint32_t self = sched_current_uid();
+    const uint32_t cb = late_obj_guest_call(s, LATE_OBJ_CREATE_CB, PROVIDER_NAME,
+                                            PROVIDER_RUNNER_ENTRY + 8u, 0x55u, 0u, 0u, 0u);
+
+    expect(late_obj_guest_call(s, NID_RTC_REGISTER_CB, cb + 0x1000u, 0u, 0u, 0u, 0u, 0u) ==
+                   PROVIDER_UNKNOWN_CBID && s_rtc_provider_slot == 0u,
+           "rtc provider: a refused registration returns the provider's error and holds nothing");
+    expect(late_obj_guest_call(s, NID_RTC_UNREGISTER_CB, cb, 0u, 0u, 0u, 0u, 0u) ==
+               PROVIDER_UNKNOWN_CBID,
+           "rtc provider: a refused removal returns the provider's error");
+    expect(late_obj_guest_call(s, NID_RTC_REGISTER_CB, cb, 0u, 0u, 0u, 0u, 0u) == 0u &&
+               s_rtc_provider_slot == cb &&
+               late_obj_guest_call(s, NID_PROVIDER_COUNT_CB, cb, 0u, 0u, 0u, 0u, 0u) == 0u,
+           "rtc provider: a registration holds the callback and notifies nothing");
+    (void)late_obj_guest_call(s, NID_WSV_NOTIFY_CALLBACK, cb, 0x11u, 0u, 0u, 0u, 0u);
+    (void)late_obj_guest_call(s, NID_WSV_NOTIFY_CALLBACK, cb, 0x22u, 0u, 0u, 0u, 0u);
+    expect(late_obj_guest_call(s, NID_RTC_UNREGISTER_CB, cb, 0u, 0u, 0u, 0u, 0u) == 0u &&
+               s_rtc_provider_slot == 0u,
+           "rtc provider: the removal succeeds");
+    const uint32_t pending = s_rtc_provider_clears ? 0u : 2u;
+    expect(late_obj_guest_call(s, NID_PROVIDER_COUNT_CB, cb, 0u, 0u, 0u, 0u, 0u) == pending,
+           s_rtc_provider_clears
+               ? "rtc provider: a removal that clears the notification shows in the count"
+               : "rtc provider: the removal leaves both pending notifications");
+    expect(late_obj_guest_call(s, LATE_OBJ_STOP_NID, uid, 0u, 0u, 0u, 0u, 0u) == 0u &&
+               late_obj_guest_call(s, LATE_OBJ_UNLOAD_NID, uid, 0u, 0u, 0u, 0u, 0u) == 0u &&
+               sr_hle_resolve_late_import(NID_RTC_REGISTER_CB) == 0u &&
+               sr_hle_resolve_late_import(NID_RTC_UNREGISTER_CB) == 0u,
+           "rtc provider: after the unload neither import has a provider");
+    expect(late_obj_guest_call(s, NID_PROVIDER_COUNT_CB, cb, 0u, 0u, 0u, 0u, 0u) == pending &&
+               s_rtc_provider_runs == 0u,
+           "rtc provider: the unload leaves the callback and its count");
+    (void)late_obj_guest_call(s, NID_PROVIDER_CHECK_CB, 0u, 0u, 0u, 0u, 0u, 0u);
+    (void)late_obj_guest_call(s, NID_PROVIDER_CHECK_CB, 0u, 0u, 0u, 0u, 0u, 0u);
+    expect(s_rtc_provider_clears
+               ? s_rtc_provider_runs == 0u
+               : s_rtc_provider_runs == 1u && s_rtc_provider_last_count == 2u &&
+                     s_rtc_provider_last_arg == 0x22u && s_rtc_provider_ran_on == self,
+           "rtc provider: its owner's poll delivers what was pending, once and on that thread");
+    expect(late_obj_guest_call(s, LATE_OBJ_DELETE_CB, cb, 0u, 0u, 0u, 0u, 0u) == 0u,
+           "rtc provider: the callback is the caller's to delete");
+    s_rtc_provider_done++;
+    s->r[2] = 0u;
+}
+
+static void test_rtc_callback_provider_keeps_pending_notification(void) {
+    const char *path = HLE_BUILD_ROOT "/hle_provider_rtc.prx";
+    s_rtc_provider_done = 0;
+    for (s_rtc_provider_clears = 0; s_rtc_provider_clears < 2; s_rtc_provider_clears++) {
+        reset_fixture();
+        sr_hle_init();
+        sr_test_guest_fn_reset();
+        sr_hle_test_module_reset();
+        hle_test_setenv("SR_REAL_MODULE_START", "1");
+        expect(!sr_hle_test_is_registered(NID_RTC_REGISTER_CB) &&
+                   !sr_hle_test_is_registered(NID_RTC_UNREGISTER_CB) &&
+                   sr_hle_resolve_late_import(NID_RTC_REGISTER_CB) == 0u &&
+                   sr_hle_resolve_late_import(NID_RTC_UNREGISTER_CB) == 0u,
+               "rtc provider: without a provider neither import has a handler to fake it");
+        expect(write_lifecycle_prx(path, 0x5334aaaau), "rtc provider: synthetic image written");
+        s_provider_path = path;
+        s_rtc_provider_slot = 0u;
+        s_rtc_provider_runs = s_rtc_provider_last_count = 0u;
+        s_rtc_provider_last_arg = s_rtc_provider_ran_on = 0u;
+        sr_test_register_guest_fn(PROVIDER_BASE + LIFECYCLE_START_OFF, lifecycle_start_fn);
+        sr_test_register_guest_fn(PROVIDER_BASE + LIFECYCLE_STOP_OFF, lifecycle_stop_fn);
+        sr_test_register_guest_fn(PROVIDER_BASE + RTC_PROVIDER_REG_OFF, rtc_provider_register);
+        sr_test_register_guest_fn(PROVIDER_BASE + RTC_PROVIDER_UNREG_OFF, rtc_provider_unregister);
+        sr_test_register_guest_fn(PROVIDER_RUNNER_ENTRY, rtc_provider_runner);
+        sr_test_register_guest_fn(PROVIDER_RUNNER_ENTRY + 8u, rtc_provider_callback);
+        title_hle_write_cstr(PROVIDER_NAME, "synthetic-rtc-callback");
+        sched_run(PROVIDER_RUNNER_ENTRY, 0u, 0u);
+        s_cur = -1;
+        remove(path);
+        /* A failed run can stop before unload: keep its exports from reaching later tests. */
+        sr_hle_test_unregister_late_imports(PROVIDER_BASE, PROVIDER_BASE + LIFECYCLE_IMAGE_SIZE);
+        hle_test_setenv("SR_REAL_MODULE_START", "0");
+        sr_test_guest_fn_reset();
+        sr_hle_test_module_reset();
+    }
+    s_rtc_provider_clears = 0;
+    expect(s_rtc_provider_done == 2, "rtc provider: both runs reached the end");
+}
+
 /* ---- scePowerUnregisterCallback: release a slot scePowerRegisterCallback filled ----
  *
  * Measured on PSP-3000, firmware 6.6.1, 2026-10-22 (merged PR #1153):
@@ -85890,6 +86222,8 @@ static int hle_selftest_main(int argc, char **argv) {
     test_volatile_partition_allocator();
     test_late_prx_unload_keeps_module_owned_objects();
     test_guest_player_unload_leaves_no_threads_or_queues();
+    test_provider_unload_leaves_no_timer_or_callback_work();
+    test_rtc_callback_provider_keeps_pending_notification();
     test_power_unregister_callback_slots();
     test_wc_power_register_callback_errors();
     test_wc_volatile_unlock_mode();
