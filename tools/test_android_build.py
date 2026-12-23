@@ -2155,6 +2155,7 @@ class Cursor implements AutoCloseable {
     private final String[] columns;
     private final String[][] rows;
     private int row = -1;
+    Runnable closing = () -> { };
     Cursor(String[] columns, String[]... rows) { this.columns = columns; this.rows = rows; }
     int getCount() { return rows.length; }
     boolean moveToFirst() { row = 0; return rows.length > 0; }
@@ -2170,7 +2171,7 @@ class Cursor implements AutoCloseable {
     int getInt(int column) { return Integer.parseInt(rows[row][column]); }
     long getLong(int column) { return Long.parseLong(rows[row][column]); }
     Bundle getExtras() { return new Bundle(); }
-    public void close() { }
+    public void close() { closing.run(); }
 }
 
 class AssetFileDescriptor {
@@ -2184,6 +2185,16 @@ class AssetFileDescriptor {
 /** The document provider. A tree is one save folder, named for the tree, whose files say its name. */
 class ContentResolver {
     static java.util.concurrent.CountDownLatch blockedRead;
+    /** Runs on the copy's worker once the save's own folder, its last, is copied. */
+    static Runnable folderCopied = () -> { };
+
+    static void hold(java.util.concurrent.CountDownLatch until) {
+        try {
+            if (!until.await(30, TimeUnit.SECONDS)) throw new IllegalStateException("never let go");
+        } catch (InterruptedException e) {
+            throw new IllegalStateException(e);
+        }
+    }
 
     static byte[] contents(String tree, String id) { return (tree + " " + id).getBytes(StandardCharsets.UTF_8); }
 
@@ -2198,8 +2209,10 @@ class ContentResolver {
 
     Cursor query(Uri uri, String[] columns, String a, String[] b, String c, CancellationSignal signal) {
         if (!uri.children) return new Cursor(columns, row(uri.tree, uri.id));
-        return uri.id.equals("root") ? new Cursor(columns, row(uri.tree, "param"), row(uri.tree, "nested"))
-                                     : new Cursor(columns, row(uri.tree, "data"));
+        if (!uri.id.equals("root")) return new Cursor(columns, row(uri.tree, "data"));
+        Cursor files = new Cursor(columns, row(uri.tree, "param"), row(uri.tree, "nested"));
+        files.closing = folderCopied;
+        return files;
     }
 
     AssetFileDescriptor openAssetFileDescriptor(Uri uri, String mode, CancellationSignal signal) {
@@ -2214,11 +2227,7 @@ class ContentResolver {
             java.util.concurrent.CountDownLatch began = blockedRead;
             if (began != null) {
                 began.countDown();
-                try {
-                    if (!closed.await(30, TimeUnit.SECONDS)) throw new IllegalStateException("never closed");
-                } catch (InterruptedException e) {
-                    throw new IllegalStateException(e);
-                }
+                hold(closed);
             }
             return super.read(out, offset, length);
         }
@@ -2395,6 +2404,18 @@ public class SaveRoute extends SDLActivity {
                 check(ContentResolver.blockedRead.await(30, TimeUnit.SECONDS), "the copy began");
                 check(staged().length == 1, "the copy is under way");
                 openCard(0);
+                expectDropped();
+            }
+            case "finishing" -> {
+                // The card changes after the last file is copied and before the copy is handed over.
+                java.util.concurrent.CountDownLatch last = new java.util.concurrent.CountDownLatch(1),
+                        changed = new java.util.concurrent.CountDownLatch(1);
+                ContentResolver.folderCopied = () -> { last.countDown(); ContentResolver.hold(changed); };
+                answer(openPicker(), SLOT);
+                check(last.await(30, TimeUnit.SECONDS), "the last file's copy");
+                openCard(0);
+                frame(this);
+                changed.countDown();
                 expectDropped();
             }
             case "copied" -> {
@@ -2668,7 +2689,7 @@ class AndroidAddSaveRouteTests(unittest.TestCase):
         """A picked folder ends in the question for that game over its staged copy. A cancelled one,
         and one answered or copied after the card changed, ask nothing and leave nothing staged."""
         classes = self._classes("shipped")
-        for scenario in ("pick", "cancel", "late", "copying", "copied"):
+        for scenario in ("pick", "cancel", "late", "copying", "finishing", "copied"):
             with self.subTest(scenario=scenario):
                 ran = self._run(classes, scenario)
                 self.assertEqual(ran.returncode, 0, ran.stdout + ran.stderr)
