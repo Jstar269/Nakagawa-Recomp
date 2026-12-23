@@ -3096,6 +3096,18 @@ static bool move_recover_promoted(const NkMemstickPaths *paths, const NkMemstick
     return nk_platform_sync_dir(paths->saves);
 }
 
+/* move_match_inventory_with_stick stops at the first folder that differs, so a changed one can
+   hide one that can't be read. */
+static bool move_sources_readable(const NkMemstickPaths *paths, const NkMemstickSavePlan *plan) {
+    NkMemstickSavePlan current;
+    if (!move_rescan(paths, plan, &current)) return false;
+    bool readable = true;
+    for (size_t i = 0; readable && i < current.source_count; ++i)
+        readable = current.sources[i].status != NK_MEMSTICK_PLAN_SOURCE_UNREADABLE;
+    nk_memstick_save_plan_free(&current);
+    return readable;
+}
+
 static bool move_promote(const NkMemstickPaths *paths, const NkMemstickSavePlan *plan,
                           const char *directory, const char *hash, NkMemstickLayout *layout,
                           char *err, size_t err_size) {
@@ -3107,11 +3119,12 @@ static bool move_promote(const NkMemstickPaths *paths, const NkMemstickSavePlan 
             return false;
         }
         /* A stop after the rename, and the stick is whole. An old folder that changed since is an
-           older player's later save, as after a finished move: it is found by its time and offered
-           for Bring In. Refusing here left no way on, since the stick is in place (#5572). */
+           older player's later save, as after a finished move: Bring In offers it. Refusing here
+           left no way on, since the stick is in place (#5572). */
         NkMemstickCollisionResult inventory = move_match_inventory_with_stick(paths, plan, true);
         if (inventory != NK_MEMSTICK_COLLISION_COPIED &&
-            inventory != NK_MEMSTICK_COLLISION_SOURCE_CHANGING) {
+            (inventory != NK_MEMSTICK_COLLISION_SOURCE_CHANGING ||
+             !move_sources_readable(paths, plan))) {
             layout_error(err, err_size, "MIGRATION_SOURCE_UNREADABLE");
             return false;
         }
