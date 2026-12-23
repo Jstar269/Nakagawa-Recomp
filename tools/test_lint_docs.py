@@ -403,11 +403,11 @@ class TestPlayerGuideReview(unittest.TestCase):
         assert label is not None
         self.assertIn(f"**{label[1]}**, and choose **Nickname**", guide)
 
-    def test_first_game_distinguishes_release_and_main_cancellation(self) -> None:
+    def test_first_game_says_cancel_build_asks_first(self) -> None:
         guide = (self.root / "docs/FIRST_GAME.md").read_text(encoding="utf-8")
-        cancel = next(p for p in guide.split("\n\n") if p.startswith("While a build runs"))
-        self.assertRegex(" ".join(cancel.split()), r"In the v0\.0\.4 ZIP, .*cancels immediately")
-        self.assertRegex(" ".join(cancel.split()), r"On main, .*\*\*Cancel the build\?\*\*.*\*\*Keep building\*\*")
+        cancel = " ".join(next(p for p in guide.split("\n\n") if p.startswith("While a build runs")).split())
+        self.assertRegex(cancel, r"\*\*Cancel build\*\*\. It asks \*\*Cancel the build\?\*\* first\..*\*\*Keep building\*\*")
+        self.assertNotIn("cancels immediately", cancel, "only v0.0.4 and older cancelled without asking")
 
     def test_first_game_retries_only_a_failed_update_check(self) -> None:
         guide = (self.root / "docs/FIRST_GAME.md").read_text(encoding="utf-8")

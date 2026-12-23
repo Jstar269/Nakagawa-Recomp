@@ -133,7 +133,7 @@ In the release commit, update every page that names the latest release (keep dow
 - `.github/ISSUE_TEMPLATE/smoke_test_report.yml`: update the example version and placeholder in the `Version` field.
 - `docs/STATUS.md`: update the latest release name and its release-notes link.
 - `docs/RELEASE_NOTES_v0.1.0.md`: change `Status: CURRENT` to `Status: HISTORICAL` and link the new release notes.
-- `docs/RELEASE_NOTES_v0.0.1.md` to `docs/RELEASE_NOTES_v0.0.4.md`: update the header's "The current release is ..." line and notes link.
+- `docs/RELEASE_NOTES_v0.0.1.md`, `docs/RELEASE_NOTES_v0.0.2.md`, `docs/RELEASE_NOTES_v0.0.3.md`, `docs/RELEASE_NOTES_v0.0.4.md`: update the header's "The current release is ..." line and notes link.
 
 After the release is published, follow the release-day steps in [`PUBLISHING.md`](PUBLISHING.md#release-day) for
 every listing outside GitHub.
