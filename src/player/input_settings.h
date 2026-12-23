@@ -231,6 +231,11 @@ void input_settings_open_for_disc(InputSettingsState *state, const char *disc_id
  */
 bool input_settings_toggle_scope(InputSettingsState *state, const char *disc_id);
 
+/* Shows the global mapping to look at or change, or from there `disc_id`'s own again. Unlike
+   input_settings_toggle_scope it neither drops nor makes a mapping, so `disc_id` still launches
+   on its own (#5648). False when there is no other mapping to show. */
+bool input_settings_show_other_mapping(InputSettingsState *state, const char *disc_id);
+
 /* Whether as many games have their own mapping as the document holds (NK_INPUT_MAX_PER_TITLE). */
 bool input_settings_title_mappings_full(const InputSettingsState *state);
 

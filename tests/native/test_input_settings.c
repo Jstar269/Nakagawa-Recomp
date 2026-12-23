@@ -1310,6 +1310,24 @@ static void test_per_title_scope_and_atomic_save(void) {
         assert(input_settings_drop_title_mapping(&full, "TEST90000") && full.dirty);
         assert(input_settings_toggle_scope(&full, "TEST80001"));
         assert(strcmp(full.editing_disc_id, "TEST80001") == 0 && full.note[0] == '\0');
+
+        /* The global mapping can be looked at and changed from a game with its own, which
+         * keeps it (#5648): the only way there used to be to drop the game's own. */
+        input_settings_set_deadzone(&full, NK_PSP_AXIS_ANALOG_X, 5000);
+        assert(input_settings_show_other_mapping(&full, "TEST80001"));
+        assert(!input_settings_is_title_scope(&full));
+        assert(full.file.title_count == NK_INPUT_MAX_PER_TITLE);
+        input_settings_set_deadzone(&full, NK_PSP_AXIS_ANALOG_X, 6000);
+        assert(input_settings_show_other_mapping(&full, "TEST80001"));
+        assert(strcmp(full.editing_disc_id, "TEST80001") == 0);
+        assert(full.profile.axes[NK_PSP_AXIS_ANALOG_X].deadzone_inner == 5000);
+        assert(full.file.global.axes[NK_PSP_AXIS_ANALOG_X].deadzone_inner == 6000);
+        /* A game without its own has no other mapping to show, and none is made. */
+        assert(input_settings_show_other_mapping(&full, "TEST80001"));
+        assert(!input_settings_show_other_mapping(&full, "TEST90000"));
+        assert(!input_settings_show_other_mapping(&full, NULL));
+        assert(!input_settings_is_title_scope(&full));
+        assert(full.file.title_count == NK_INPUT_MAX_PER_TITLE);
     }
 
     /* Saving writes both mappings: the global one the user edited before, and

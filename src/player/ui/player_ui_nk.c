@@ -2212,6 +2212,7 @@ static PlayerUiAction player_ui_render_controller(PlayerUiNk *player, PlayerApp 
     }
     model.scope_title = input_settings_is_title_scope(input);
     model.offer_scope = player_app_selected_disc_id(app) != NULL;
+    model.has_own = input_settings_has_title_mapping(input, player_app_selected_disc_id(app));
     model.offer_touch_pad = nk_platform_host_kind() == NK_HOST_ANDROID;
     model.touch_pad_on = !input->profile.touch_pad_off;
     if (model.scope_title) {

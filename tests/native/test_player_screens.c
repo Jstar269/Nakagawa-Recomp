@@ -1075,6 +1075,8 @@ static const PlayerUiBindingGlyph k_stick_key_glyphs[PLAYER_UI_CONTROLLER_STICK_
 /* The Android touch pad button on the Controls page (#4239): -1 not offered (a desktop host),
    0 offered and Off, 1 offered and On. */
 static int g_flow_touch_pad = -1;
+/* FLOW_CONTROLLER_GAME while it edits the global mapping, the game keeping its own (#5648). */
+static bool g_flow_pad_global = false;
 
 static PlayerUiAction draw_controller_case(NkUi *ui, FlowCase which) {
     PlayerUiControllerModel pad;
@@ -1127,18 +1129,24 @@ static PlayerUiAction draw_controller_case(NkUi *ui, FlowCase which) {
         pad.scope = "TEST00005 only";
         pad.scope_title = true;
         pad.offer_scope = true;
+        pad.has_own = true;
         pad.capturing = 10;
         pad.conflicted[8] = true;
         pad.conflicted[11] = true;
         pad.status = "Conflict: PSP Triangle and Square both use Y (Triangle)";
         pad.status_error = true;
         if (g_flow_pad_status) pad.status = g_flow_pad_status;
+        if (g_flow_pad_global) {
+            pad.scope = "global mapping";
+            pad.scope_title = false;
+        }
     } else if (which == FLOW_CONTROLLER_KEYS) {
         /* The keyboard keys of a game's own mapping, with Start waiting for a key. */
         pad.keyboard = true;
         pad.scope = "TEST00005 only";
         pad.scope_title = true;
         pad.offer_scope = true;
+        pad.has_own = true;
         pad.capturing = 1;
         pad.status = "Press the key for Start. 5 s left; Esc stops.";
     } else if (which == FLOW_CONTROLLER_KEYS_AIM_ON) {
@@ -7251,6 +7259,24 @@ static void test_controller_and_developer_log_pages(void) {
     CHECK(activate_flow_button(PLAYER_UI_ID_CONTROLLER_SCOPE, FLOW_CONTROLLER).kind ==
               PLAYER_UI_ACTION_NONE,
           "with no game selected there is no mapping choice");
+    /* #5648: from a game's own mapping to the global one and back, dropping neither. */
+    CHECK(activate_flow_button(PLAYER_UI_ID_CONTROLLER_OTHER_MAPPING, FLOW_CONTROLLER).kind ==
+              PLAYER_UI_ACTION_NONE,
+          "with no mapping of a game's own there is no other one to edit");
+    for (int global = 0; global <= 1; ++global) {
+        g_flow_pad_global = global != 0;
+        CHECK(controller_op_is(activate_flow_button(PLAYER_UI_ID_CONTROLLER_OTHER_MAPPING,
+                                                    FLOW_CONTROLLER_GAME),
+                               PLAYER_UI_CONTROLLER_SHOW_OTHER_MAPPING, 0u),
+              "a game with its own mapping offers the other mapping to edit");
+        CHECK(flow_case_fits(FLOW_CONTROLLER_GAME, 960, 540, dump, sizeof(dump)) &&
+                  (strstr(dump, "\"EDIT GLOBAL MAPPING\"") != NULL) == !global &&
+                  (strstr(dump, "\"USE THE GLOBAL MAPPING\"") != NULL) == !global &&
+                  (strstr(dump, "\"EDIT THIS GAME'S MAPPING\"") != NULL) == (global != 0) &&
+                  strstr(dump, "\"USE THIS GAME'S OWN MAPPING\"") == NULL,
+              "the button names the mapping it opens, and only the game's own can be dropped");
+    }
+    g_flow_pad_global = false;
     CHECK(activate_flow_button(PLAYER_UI_ID_CONTROLLER_CALIBRATION_PRIMARY,
                                FLOW_CALIBRATE_REST).kind == PLAYER_UI_ACTION_NONE,
           "the resting step only offers Cancel");

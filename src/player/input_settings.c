@@ -691,6 +691,12 @@ bool input_settings_toggle_scope(InputSettingsState *state, const char *disc_id)
     return true;
 }
 
+bool input_settings_show_other_mapping(InputSettingsState *state, const char *disc_id) {
+    if (input_settings_is_title_scope(state)) return input_settings_set_scope(state, NULL);
+    if (!input_settings_has_title_mapping(state, disc_id)) return false;
+    return input_settings_set_scope(state, disc_id);
+}
+
 bool input_settings_title_mappings_full(const InputSettingsState *state) {
     return state && state->file.title_count >= NK_INPUT_MAX_PER_TITLE;
 }

@@ -3490,6 +3490,9 @@ static void player_ui_controller_apply(PlayerApp *app, PlayerUiControllerOp op,
         case PLAYER_UI_CONTROLLER_TOGGLE_SCOPE:
             player_app_toggle_controls_scope(app);
             break;
+        case PLAYER_UI_CONTROLLER_SHOW_OTHER_MAPPING:
+            (void)input_settings_show_other_mapping(input, player_app_selected_disc_id(app));
+            break;
         case PLAYER_UI_CONTROLLER_TOGGLE_TOUCH_PAD:
             input_settings_toggle_touch_pad(input);
             break;
