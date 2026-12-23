@@ -17148,6 +17148,91 @@ static int coherence_run_psp_raster(void) {
     return ok;
 }
 
+/* The measured DXT windows of PSP-GE-FAMILY-001 (#5608; hle_thread_selftest.c s_dxt_psp has the same
+ * rows for ge.c alone): generated blocks drawn 1:1, or over white with blend factors FIX 0 and
+ * source alpha, which shows the alpha. ge.c gives the PSP's window; the GPU gives it too, or for
+ * the blended rows stays within the raster cells' rounding. */
+static uint8_t dxt_byte(uint32_t seed, uint32_t i) {
+    uint32_t x = seed * 0x9e3779b9u + i * 0x85ebca6bu + 0x165667b1u;
+    x ^= x >> 15;
+    x *= 0x2c1b3c6du;
+    x ^= x >> 12;
+    x *= 0x297a2d39u;
+    x ^= x >> 15;
+    return (uint8_t)(x >> 24);
+}
+
+static int coherence_run_psp_dxt(void) {
+    static const struct {
+        const char *name;
+        uint8_t seed, first, format, alpha;
+        uint64_t psp;
+    } k_rows[] = {
+        {"tx-dxt1-a", 9u, 0u, 8u, 0u, 0xc43ada65116a9c75ull},
+        {"tx-dxt1-b", 9u, 32u, 8u, 0u, 0x3ffee2f5d6575d99ull},
+        {"tx-dxt3-a", 10u, 0u, 9u, 0u, 0x4eec09a3c9e9d173ull},
+        {"tx-dxt3-b", 10u, 64u, 9u, 0u, 0x68a371e9a5fb1053ull},
+        {"tx-dxt5-a", 11u, 0u, 10u, 0u, 0x9c62d144234fbb7aull},
+        {"tx-dxt5-b", 11u, 64u, 10u, 0u, 0x25c591f7a8f6c0daull},
+        {"al-dxt1", 9u, 0u, 8u, 1u, 0x2590af3457808025ull},
+        {"al-dxt3", 10u, 0u, 9u, 1u, 0x871bd92e5f98d045ull},
+        {"al-dxt5-a", 11u, 0u, 10u, 1u, 0x0eeb6795f3aaa03aull},
+        {"al-dxt5-b", 11u, 64u, 10u, 1u, 0x24276e2096927959ull},
+    };
+    if (s_scale != 1) {
+        fprintf(stderr, "gpu coherence selftest [psp-dxt]: compares PSP pixels, so it runs only at render "
+                        "scale 1, not %d\n", s_scale);
+        return 0;
+    }
+    const uint32_t blocks = 0x08610000u;
+    uint32_t tex[GR_T_COUNT];
+    for (uint32_t t = 0; t < GR_T_COUNT; t++) tex[t] = blocks;
+    GeState saved = *s_ge;
+    int ok = 1;
+    for (size_t k = 0; k < sizeof(k_rows) / sizeof(k_rows[0]); k++) {
+        struct gr_cell c = {.name = k_rows[k].name, .kind = GR_K_SPRITE, .psm = 3u, .tex = GR_T_8888,
+                            .dst = GR_D_WHITE};
+        uint32_t px[GR_N], ref[GR_N], delta = 0;
+        unsigned long long fell = 0, ref_fell = 0;
+        int sync = 0, ref_sync = 0;
+        c.w[0] = 0xc3000000u | k_rows[k].format;
+        if (k_rows[k].alpha) {
+            c.w[1] = 0x21000001u;
+            c.w[2] = 0xdf00002au;
+        }
+        for (uint32_t i = 0; i < 64u; i++)
+            sr_w8(blocks + i, dxt_byte(k_rows[k].seed, k_rows[k].first + i));
+        const int done = gr_vk_draw(&c, 0, tex, 0u, ref, &ref_fell, &ref_sync) &&
+                         gr_vk_draw(&c, 1, tex, 0u, px, &fell, &sync);
+        for (uint32_t i = 0; i < GR_N; i++) {
+            /* The window's alpha byte is the stencil it held before the draw: 0 in the PSP's
+             * colour rows, white here. */
+            if (!k_rows[k].alpha) {
+                px[i] &= 0x00ffffffu;
+                ref[i] &= 0x00ffffffu;
+            }
+            const uint32_t d = gr_vk_channel_delta(3u, px[i], ref[i]);
+            if (d > delta) delta = d;
+        }
+        const int pass = done && sync == GEGPU_SYNC_OK && fell == 0u && gr_digest(ref) == k_rows[k].psp &&
+                         delta <= (k_rows[k].alpha ? GR_VK_DIVERGENT_MAX_DELTA : 0u);
+        if (pass) continue;
+        ok = 0;
+        fprintf(stderr, "gpu coherence selftest [psp-dxt/%s]: %s, fell %llu, sync %d, ge.c 0x%016llx, GPU "
+                        "0x%016llx, PSP 0x%016llx, largest field difference %u; first pixels ge.c %08x GPU %08x\n",
+                c.name, done ? "drawn" : "the list did not reach its END", fell, sync,
+                (unsigned long long)gr_digest(ref), (unsigned long long)gr_digest(px),
+                (unsigned long long)k_rows[k].psp, (unsigned)delta, (unsigned)ref[0], (unsigned)px[0]);
+    }
+    *s_ge = saved;
+    coherence_reset_targets();
+    ge_set_gpu_hooks(&k_hooks);
+    if (ok)
+        printf("gpu coherence selftest: PASS %-22s %u DXT windows equal the PSP's in ge.c and on the GPU\n",
+               "psp-dxt", (unsigned)(sizeof(k_rows) / sizeof(k_rows[0])));
+    return ok;
+}
+
 /* ---- host-depth: the 32-bit host depth buffer (Ace depth=32, #2051) ----------------------------
  *
  * Runs with the key off (`--case host-depth`) and on (`--depth 32 --case host-depth`), at the
@@ -21392,6 +21477,7 @@ static int coherence_selftest_cases(void) {
         if (strcmp(only, "movie-target") == 0) return coherence_run_movie_target();
         if (strcmp(only, "movie-strip-coverage") == 0) return coherence_run_movie_strip_coverage();
         if (strcmp(only, "psp-raster") == 0) return coherence_run_psp_raster();
+        if (strcmp(only, "psp-dxt") == 0) return coherence_run_psp_dxt();
         if (strcmp(only, "clear-masks") == 0) return coherence_run_clear_masks();
         if (strcmp(only, "soft-shadow") == 0) return coherence_run_soft_shadow();
         if (strcmp(only, "tex-evict-bound") == 0) return coherence_run_tex_evict_bound();
@@ -21520,6 +21606,7 @@ static int coherence_selftest_cases(void) {
     if (!coherence_run_mip_levels()) ok = 0;
     if (!coherence_run_psp_sample_points()) ok = 0;
     if (!coherence_run_psp_raster()) ok = 0;
+    if (!coherence_run_psp_dxt()) ok = 0;
     if (!coherence_run_clear_masks()) ok = 0;
     if (!coherence_run_sprite_scaled()) ok = 0;
     if (!coherence_run_uv_edge_clamp()) ok = 0;
