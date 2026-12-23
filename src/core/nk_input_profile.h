@@ -88,7 +88,9 @@ static inline bool nk_pad_hold_due(NkPadHold *hold, uint32_t selected_id, uint64
  * Schema 7 adds the optional "touch_pad" member to every mapping: false turns the Android
  * on-screen touch pad off (#4239). A schema 1 to 6 file still loads with the pad on, and
  * cannot carry "touch_pad": an older build would ignore it silently, and the newer
- * schema_version keeps that build from saving over the file and dropping the choice. */
+ * schema_version keeps that build from saving over the file and dropping the choice.
+ * A document that turns no pad off is written as schema 6, which says all of it, so a game
+ * built by v0.0.3 or v0.0.4 still reads it (#5727): nk_input_profile_file_needs_schema. */
 #define NK_INPUT_PROFILE_SCHEMA_VERSION 7
 #define NK_INPUT_PROFILE_MIN_SCHEMA_VERSION 1
 /* The schema that introduced each optional member. */
@@ -595,6 +597,12 @@ NkResult nk_input_profile_file_parse_json(
     char *diag_buf,
     size_t diag_buf_sz
 );
+
+/**
+ * The schema_version a save writes `doc` with: NK_INPUT_PROFILE_TOUCH_PAD_SCHEMA_VERSION when a
+ * mapping turns the touch pad off, else NK_INPUT_PROFILE_MOUSE_BUTTONS_SCHEMA_VERSION.
+ */
+int nk_input_profile_file_needs_schema(const NkInputProfileFile *doc);
 
 /**
  * @brief Save a whole profile document atomically (write to .tmp then rename).

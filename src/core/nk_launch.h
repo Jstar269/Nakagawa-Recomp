@@ -463,6 +463,9 @@ bool nk_launch_runtime_reads_cheats(const char *executable_path);
 /* The same for the Cheats panel's saved choices: false for a package built before them, which
  * nk_launch_start refuses to start with cheats on and choices saved for the title. */
 bool nk_launch_runtime_reads_cheat_choices(const char *executable_path);
+/* The same for the picture shape on the SR_ACE line (wideshape=, #4966): a runtime built before it
+ * refuses the whole line, so its game would run with no Enhanced option at all (#5727). */
+bool nk_launch_runtime_reads_wide_shape(const char *executable_path);
 /* The cheat file a launch with cheats on reads for a title when the session names none:
  * <user_data_root>/cheats/<DISC>.ini, or cheats/cheat.db when the title has no file of its own
  * and a database is there. The path of the title's own file is given when neither exists.
