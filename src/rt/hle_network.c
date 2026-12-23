@@ -2050,7 +2050,10 @@ static uint32_t h_NetGetLocalEtherAddr(CpuState *s) {
 #define ADHOC_MAX_SOCKETS 255
 #define ADHOC_SOCK_PDP 1
 #define ADHOC_SOCK_PTP 2
-#define ADHOC_PDP_QUEUE_SLOTS 64
+/* PSP-measured (#4859: a PSP-3000, case 207): a PDP socket holds at most 50 datagrams, whatever its
+ * buffer (1,024 or 4,096 bytes) and their length (1, 4 or 8 bytes). It keeps the first 50 and drops
+ * the rest, and each send still returns 0. */
+#define ADHOC_PDP_QUEUE_SLOTS 50
 
 typedef struct AdhocDgram {
     uint8_t src_mac[6];
@@ -2466,7 +2469,13 @@ static uint32_t h_NetAdhocPdpCreate(CpuState *s) {
         return SCE_NET_ADHOC_ERROR_INVALID_ARG;
     uint8_t req_mac[6];
     for (uint32_t i = 0u; i < 6u; i++) req_mac[i] = MEM_R8(mac_ptr + i);
-    if (!s_adhocctl.inited || is_zero_mac(req_mac) || (req_mac[0] & 1u) != 0u)
+    /* An address that is not the console's own is refused and makes no socket: pspautotests
+     * 70e72391 net/adhoc/pdp.expected, "Other mac", and a PSP-3000 (#4859). PPSSPP takes any on
+     * purpose. What a PSP answers for its own address with only byte 0 changed is UNMEASURED, so
+     * that is accepted, as everywhere here (is_mac_match). */
+    uint8_t self_mac[6];
+    if (!s_adhocctl.inited || is_zero_mac(req_mac) || (req_mac[0] & 1u) != 0u ||
+        (adhoc_local_mac(self_mac) && !is_mac_match(self_mac, req_mac)))
         return SCE_NET_ADHOC_ERROR_INVALID_ADDR;
     if (port == 0xffff) return SCE_NET_ADHOC_ERROR_INVALID_PORT;
     if (port != 0 && adhoc_pdp_port_in_use((uint16_t)port)) return SCE_NET_ADHOC_ERROR_PORT_IN_USE;

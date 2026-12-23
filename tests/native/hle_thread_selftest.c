@@ -13733,6 +13733,52 @@ static void adh_p2_loop_main_fn(CpuState *cpu) {
     expect(adh(0x7f27bb5eu /* PdpDelete */, (uint32_t)pdp_id, 0u, 0u) == 0u,
            "adhoc loopnet: PdpDelete succeeds");
 
+    /* #4859: PdpCreate refuses an address that is not the console's own, and makes no socket. */
+    {
+        char msg[160];
+        const uint32_t other_rc = adh(0x6f92741bu /* PdpCreate */, ADH_P2_PEER_MAC, 0x3004u, 1024u);
+        MEM_W32(ADH_P2_LEN, 0xffu);
+        const uint32_t stat_rc = adh(0xc7c1fc57u /* GetPdpStat */, ADH_P2_LEN, 0u, 0u);
+        snprintf(msg, sizeof(msg), "adhoc PDP: PdpCreate on another console's address answers INVALID_ADDR "
+                 "and makes no socket (got 0x%08x, GetPdpStat 0x%08x, %u bytes)", other_rc, stat_rc,
+                 MEM_R32(ADH_P2_LEN));
+        expect(other_rc == 0x80410702u && stat_rc == 0u && MEM_R32(ADH_P2_LEN) == 0u, msg);
+    }
+
+    /* #4859: a PDP socket keeps the first 50 datagrams, however small they are, and drops the rest;
+     * every send returns 0. The console sends to its own address, as the PSP measurement did. */
+    {
+        extern int sr_hle_test_adhoc_pdp_counts(int id, uint32_t *arrived, uint32_t *drop_full,
+                                                uint32_t *drop_slots);
+        char msg[160];
+        const int32_t sid = (int32_t)adh(0x6f92741bu /* PdpCreate */, ADH_P2_SELF_MAC, 0x3005u, 1024u);
+        expect(sid > 0, "adhoc PDP slots: PdpCreate with a 1024-byte buffer succeeds");
+        unsigned sent = 0u, kept = 0u;
+        for (uint32_t k = 0u; k < 80u; k++) {
+            MEM_W32(ADH_P2_BUF, k);
+            if (adh_call_full(0xabed3790u /* PdpSend */, cpu->r[29], (uint32_t)sid, ADH_P2_SELF_MAC,
+                              0x3005u, ADH_P2_BUF, 4u, 0u, 1u, 0u) == 0u)
+                sent++;
+        }
+        uint32_t arrived = 0u, drop_full = 0u, drop_slots = 0u;
+        const int counted = sr_hle_test_adhoc_pdp_counts(sid, &arrived, &drop_full, &drop_slots);
+        for (;;) {
+            MEM_W32(ADH_P2_LEN, 64u);
+            if (adh_call_full(0xdfe53e03u /* PdpRecv */, cpu->r[29], (uint32_t)sid, ADH_P2_BUF + 64u,
+                              ADH_P2_PORT, ADH_P2_BUF, ADH_P2_LEN, 0u, 1u /* NONBLOCK */, 0u) != 0u ||
+                MEM_R32(ADH_P2_LEN) != 4u || MEM_R32(ADH_P2_BUF) != kept)
+                break;
+            kept++;
+        }
+        snprintf(msg, sizeof(msg), "adhoc PDP slots: 80 sends of 4 bytes return 0 and the first 50 are kept "
+                 "in order (sent %u, kept %u, arrived %u, dropped %u + %u)", sent, kept, arrived, drop_full,
+                 drop_slots);
+        expect(sent == 80u && kept == 50u && counted && arrived == 80u && drop_full == 0u &&
+                   drop_slots == 30u, msg);
+        expect(adh(0x7f27bb5eu /* PdpDelete */, (uint32_t)sid, 0u, 0u) == 0u,
+               "adhoc PDP slots: PdpDelete succeeds");
+    }
+
     /* #4740: a PDP socket holds the bytes the game asked for in PdpCreate, drops the rest as a PSP
      * and PPSSPP do, and counts every drop: five 484-byte datagrams into a 1444-byte socket
      * leave two (968 bytes; a third would make 1452) and three dropped, repeated over five
@@ -13782,7 +13828,7 @@ static void adh_p2_loop_main_fn(CpuState *cpu) {
                        strstr(drop_log, "has dropped 10 datagram(s) of 18 so far") != NULL,
                    "adhoc PDP drops: the log names the first drop and the tenth, not every one");
             expect(strstr(drop_log, "HLE: PDP socket port 12291 closed: 15 of 25 received datagram(s) "
-                                    "dropped (15 did not fit its 1444-byte buffer, 0 found all 64 queue "
+                                    "dropped (15 did not fit its 1444-byte buffer, 0 found all 50 queue "
                                     "slots in use)") != NULL,
                    "adhoc PDP drops: closing the socket logs the total");
         }
@@ -14430,24 +14476,24 @@ static void adh_u02_main_fn(CpuState *cpu) {
     adh_audit_delay(cpu, 50000u);
     expect(s_u02_events[12] == 1, "adhoc audit u02: the send after the abort gets its DATA_ACK");
 
-    /* F-995596b0: a full event queue reports each event it cannot hold. 64 DATA packets wait at
-     * the first delivery (32 already moved to the socket's queue by GetPtpStat's pump, 32 in the
-     * medium); the first DATA delivery has peer 0 send 32 more, which meet a queue with one free
-     * slot. */
+    /* F-995596b0: a full event queue reports each event it cannot hold. 50 DATA packets, what
+     * a PDP socket holds, wait at the first delivery (25 already moved to the socket's queue by
+     * GetPtpStat's pump, 25 in the medium); the first DATA delivery has peer 0 send 32 more, which
+     * meet a queue with 15 free slots. */
     const int data0 = s_u02_events[11];
-    u02_peer_send_bulk(32);
+    u02_peer_send_bulk(25);
     MEM_W32(ADH_P2_LEN, 0u);
     (void)adh(0xb9685118u /* GetPtpStat */, ADH_P2_LEN, 0u, 0u);
-    u02_peer_send_bulk(32);
+    u02_peer_send_bulk(25);
     s_u02_flood = 32;
     for (int w = 0; w < 10; w++) adh_audit_delay(cpu, 20000u);
     {
         const int delivered = s_u02_events[11] - data0;
         const uint32_t dropped = sr_hle_test_match_events_dropped();
         char msg[192];
-        snprintf(msg, sizeof(msg), "adhoc audit u02: 96 DATA events, each delivered or counted as dropped "
+        snprintf(msg, sizeof(msg), "adhoc audit u02: 82 DATA events, each delivered or counted as dropped "
                  "(delivered %d, dropped %u)", delivered, dropped);
-        expect(s_u02_flood == 0 && dropped > 0u && delivered + (int)dropped == 96, msg);
+        expect(s_u02_flood == 0 && dropped > 0u && delivered + (int)dropped == 82, msg);
     }
 
     /* F-05efa617: once peer 0 has left the group a send waits for its timeout; AbortSendData ends
