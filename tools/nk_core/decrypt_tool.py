@@ -5,10 +5,10 @@
 
 Compiles the portable C99 decryption engine under ``src/core`` into a
 cached helper binary under ``build/`` that the Python tooling and the
-test suite invoke.  The binary decrypts with the built-in game tables
-; a test may replace them with a key file of
-synthetic keys.  A missing entry fails closed naming the exact entry the
-container needs, and the firmware refusal runs before any key lookup.
+test suite invoke. Game decryption refuses firmware before any key lookup.
+Tests may replace the built-in game tables with a synthetic key file.
+The separate Experimental psar-fonts command needs the native font reader
+and the platform's private storage routines. It accepts no key file.
 """
 
 from __future__ import annotations
@@ -41,6 +41,18 @@ SOURCES = (
     "src/core/nk_decrypt_main.c",
 )
 
+CLI_SOURCES = SOURCES + (
+    "src/core/nk_psp_psar_fonts.c",
+    "src/core/nk_font.c",
+    "src/rt/pgf_public.c",
+    "src/core/nk_pgf_host.c",
+    "src/core/nk_platform_win32.c" if os.name == "nt" else "src/core/nk_platform_posix.c",
+)
+
+HOST_LIBS = (
+    ("-lshell32", "-lole32", "-luuid", "-lwinhttp", "-lbcrypt") if os.name == "nt" else ("-lm", "-pthread")
+)
+
 
 def _compiler() -> Optional[str]:
     return os.environ.get("CC") or shutil.which("gcc") or shutil.which("cc")
@@ -58,11 +70,14 @@ def find_or_build_tool(root: Union[Path, str]) -> Path:
 
     digest = hashlib.sha256()
     digest.update(cc.encode("utf-8"))
-    for rel in SOURCES:
+    digest.update(repr(HOST_LIBS).encode("utf-8"))
+    for rel in CLI_SOURCES:
         source = root / rel
         digest.update(rel.encode("utf-8"))
         digest.update(source.read_bytes())
-    for header in sorted((root / "src" / "core").rglob("*.h")):
+    headers = list((root / "src" / "core").rglob("*.h"))
+    headers.extend((root / "src" / "rt").glob("*.h"))
+    for header in sorted(headers):
         rel = header.relative_to(root).as_posix()
         digest.update(rel.encode("utf-8"))
         digest.update(header.read_bytes())
@@ -73,11 +88,8 @@ def find_or_build_tool(root: Union[Path, str]) -> Path:
 
     out.parent.mkdir(parents=True, exist_ok=True)
     cmd = [cc, "-std=c99", "-O2", "-Wall", "-Wextra", "-I", str(root / "src" / "core")]
-    cmd.extend(str(root / rel) for rel in SOURCES)
-    if os.name == "nt":
-        # CommandLineToArgvW: nk_decrypt rebuilds its arguments as UTF-8 from the wide
-        # command line, so a non-ASCII profile path reaches it intact.
-        cmd.append("-lshell32")
+    cmd.extend(str(root / rel) for rel in CLI_SOURCES)
+    cmd.extend(HOST_LIBS)
     cmd.extend(["-o", str(out)])
     proc = subprocess.run(cmd, capture_output=True, text=True)
     if proc.returncode != 0:
@@ -134,7 +146,7 @@ def _run_tool_member(tool: Path, iso: Path, member: str, destination: Path) -> t
 
 
 def decrypt_disc(iso_path: Union[Path, str], user_data_root: Union[Path, str], disc_id: str,
-                 tool: Union[Path, str, None] = None, *,
+                 tool: Union[Path, str, Callable[[], Path], None] = None, *,
                  runner: Optional[Callable[[Path, Path], tuple[int, str]]] = None) -> list[dict]:
     """Decrypt a disc's encrypted executable and guest modules into its per-title folder.
 
@@ -143,14 +155,18 @@ def decrypt_disc(iso_path: Union[Path, str], user_data_root: Union[Path, str], d
     keeps its own name there, where ``inspect_compatibility_preflight`` and the bring-up look
     for them. A decrypted copy already there is kept. Returns one row per encrypted file: the
     disc member, the name written, the engine's exit status (0 for a kept copy), its decrypt
-    code (``status_code``; None on success) and its last message line. A file the engine
+    code (``status_code``; None on success) and its last message line. A kept copy's row also
+    has ``kept`` set to True, so a caller can tell it from a file decrypted now. A file the engine
     refuses (a firmware refusal included) stays encrypted and the bring-up names that
     boundary. A member gone from the image after discovery is a row with status -1 and code
     ``DISC_DECRYPT_MEMBER_MISSING``; the other members are still decrypted.
 
     With ``tool``, the engine reads each member out of the image itself (``nk_decrypt
-    disc-member``), so no encrypted copy is written anywhere. A ``runner`` (the tests' seam)
-    is instead handed a staged copy of the member under the per-title folder.
+    disc-member``), so no encrypted copy is written anywhere. ``tool`` may be a function that
+    returns the tool's path (``find_or_build_tool``): it is called only when a file has to be
+    decrypted, so a plain disc, or one whose decrypted copies are all there, needs no compiler.
+    A ``runner`` (the tests' seam) is instead handed a staged copy of the member under the
+    per-title folder.
     """
     from . import iso_inspect as ii
 
@@ -164,11 +180,14 @@ def decrypt_disc(iso_path: Union[Path, str], user_data_root: Union[Path, str], d
     if runner is None:
         if tool is None:
             raise ValueError("decrypt_disc needs the nk_decrypt tool or a runner")
-        tool_path = Path(tool)
+        resolved: list[Path] = []
+        engine = tool
 
         def decrypt_member(member: str, _blob: Optional[bytes], _encrypted: Path,
                            destination: Path) -> tuple[int, str]:
-            return _run_tool_member(tool_path, iso, member, destination)
+            if not resolved:
+                resolved.append(Path(engine() if callable(engine) else engine))
+            return _run_tool_member(resolved[0], iso, member, destination)
     else:
         staged_runner = runner
 
@@ -209,7 +228,7 @@ def decrypt_disc(iso_path: Union[Path, str], user_data_root: Union[Path, str], d
             if destination.is_file() and \
                     ii._classify_decrypted_elf_file(destination, module=(name != "EBOOT.elf")) == \
                     "PLAIN_MIPS_ELF32":
-                rows.append({**row, "status": 0, "code": None,
+                rows.append({**row, "status": 0, "code": None, "kept": True,
                              "message": "kept the decrypted copy already there"})
                 continue
             with iso.open("rb") as stream:

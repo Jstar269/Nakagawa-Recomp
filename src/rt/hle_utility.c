@@ -418,7 +418,7 @@ static uint32_t h_SavedataInitStart(CpuState *s) {
         char gn[16], sn[24];
         if (!guest_cstr(p+0x3c, gn, sizeof(gn))) gn[0] = '\0';
         if (!guest_cstr(p+0x4c, sn, sizeof(sn))) sn[0] = '\0';
-        fprintf(stderr, "SavedataInitStart param=0x%08x size=%u mode=%d gameName='%s' saveName='%s' result=0x%08x\n",
+        nk_guest_log("SavedataInitStart param=0x%08x size=%u mode=%d gameName='%s' saveName='%s' result=0x%08x\n",
             p, MEM_R32(p+0), (int)MEM_R32(p+0x30), gn, sn, s_dlg_result);
     }
     return 0;
@@ -843,12 +843,13 @@ static void netconf_group_text(uint32_t addr, char out[9]) {
 /* The first Update of a netconf dialog (outside dialog_lock). Returns 1 when an ad hoc action
  * runs on the online tier and later Updates follow it (*action and *group set), 0 when the dialog
  * finishes with *result. Nakagawa has no infrastructure network (docs/ONLINE_FEATURES.md, "Never"),
- * so an access point action never connects; an ad hoc action connects only while Online play is
- * on, through the ad hoc control library the game started (hle_net_netconf_adhoc_step). Every
- * refusal is named on stderr and finishes the dialog the way a person backing out of it does,
- * CANCEL, never 0, which a caller reads as a connection that was made. A PSP with no access point
- * kept the dialog RUNNING until the person acted (PSP-HLE-UTILITY-DIALOG-001 captures, not
- * acceptance-eligible); the result it then writes is UNMEASURED. */
+ * so an access point action never connects; an ad hoc action connects only while Online play or
+ * Local play is on, through the ad hoc control library the game started
+ * (hle_net_netconf_adhoc_step). Every refusal is named on stderr and finishes the dialog the way a
+ * person backing out of it does, CANCEL, never 0, which a caller reads as a connection that was
+ * made. A PSP with no access point kept the dialog RUNNING until the person acted
+ * (PSP-HLE-UTILITY-DIALOG-001 captures, not acceptance-eligible); the result it then writes is
+ * UNMEASURED. */
 static int netconf_begin(uint32_t param, uint32_t *result, int *action_out, uint32_t *group_out) {
     const uint32_t action = MEM_R32(param + NETCONF_ACTION_OFFSET);
     const uint32_t adhoc = MEM_R32(param + NETCONF_ADHOC_OFFSET);
@@ -867,9 +868,9 @@ static int netconf_begin(uint32_t param, uint32_t *result, int *action_out, uint
     char group[9];
     netconf_group_text(readable ? adhoc : 0u, group);
     if (!hle_net_online_play()) {
-        fprintf(stderr, "sceUtilityNetconf: ad hoc %s of group \"%s\" refused: Online play is off; "
-                "the dialog finishes CANCELLED (result %u, UNMEASURED)\n", what, group,
-                (unsigned)*result);
+        fprintf(stderr, "sceUtilityNetconf: ad hoc %s of group \"%s\" refused: "
+                "Online play and Local play are both off; the dialog finishes CANCELLED "
+                "(result %u, UNMEASURED)\n", what, group, (unsigned)*result);
         return 0;
     }
     if (!readable) {
@@ -1494,7 +1495,7 @@ static int osk_collect(void) {
         }
         MEM_W32(f + 0x2c, ok ? 2u : 1u);                   /* result: CHANGED / CANCELLED */
         if (getenv("SR_DLGLOG"))
-            fprintf(stderr, "osk: field %d desc='%ls' in='%ls' -> %s '%ls'\n",
+            nk_guest_log("osk: field %d desc='%ls' in='%ls' -> %s '%ls'\n",
                     i, desc, intext, ok ? "ok" : "cancel", ok ? out : intext);
     }
     MEM_W32(p + 0x1c, 0);                                  /* common result */
@@ -1645,6 +1646,9 @@ void hle_register_impose_handlers(void) {
 }
 
 void sr_hle_loadexec_reset_guest_state(void) {
+    /* The host presenter survives LoadExec, but the registered update boundary belongs
+     * to the retired image. A runtime-placed replacement has no primary startup. */
+    sr_enhancement_register_updates(NULL);
     /* The replacement program is a module record of its own; the old main module's record
      * and module-start thread parameters no longer apply. */
     s_main_module_record = NULL;

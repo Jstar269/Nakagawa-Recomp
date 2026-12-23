@@ -24,6 +24,7 @@ sys.path.insert(0, str(ROOT / "tools"))
 import title_codegen_plan
 import title_manifest
 import test_public_title_isolation
+from test_build_truth import _make_safe_temp_dir
 from test_ci_test_shards import _posix_sh_env
 from test_codegen_runtime_modules import OVERLAY_LINK, basic_code_overlay
 from test_import_name_safety import build_synthetic_import_prx
@@ -65,10 +66,8 @@ class AceDeclarationSnapshotTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
             reused = root / "reused"
-            if title_codegen_plan._make_unsafe(reused.as_posix()) or (
-                os.name == "nt" and len(reused.as_posix()) + 85 >= 260
-            ):
-                self.skipTest("requires a Make-safe temporary output path")
+            make_root = _make_safe_temp_dir("nk-ace-")
+            self.addCleanup(shutil.rmtree, make_root)
             elf = root / "fixture.elf"
             elf.write_bytes(b"synthetic executable")
             declaration = root / "timing.json"
@@ -92,7 +91,8 @@ class AceDeclarationSnapshotTests(unittest.TestCase):
                 raise StopAtCacheOptions
 
             with (
-                mock.patch.dict(os.environ, {"CC": "gcc"}, clear=True),
+                mock.patch.dict(os.environ, {"CC": "gcc", "NK_BUILD_ROOT": str(make_root),
+                                            "PATH": os.environ.get("PATH", "")}, clear=True),
                 mock.patch.object(title_codegen_plan, "_make_input_images",
                                   return_value=([], {}, [], [])),
                 mock.patch.object(title_codegen_plan, "_version_identity",
@@ -130,10 +130,8 @@ class AceDeclarationSnapshotTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
             output = root / "out"
-            if title_codegen_plan._make_unsafe(output.as_posix()) or (
-                os.name == "nt" and len(output.as_posix()) + 85 >= 260
-            ):
-                self.skipTest("requires a Make-safe temporary output path")
+            make_root = _make_safe_temp_dir("nk-ace-")
+            self.addCleanup(shutil.rmtree, make_root)
             elf = root / "fixture.elf"
             elf.write_bytes(b"synthetic executable")
             declaration = root / "timing.json"
@@ -166,7 +164,11 @@ class AceDeclarationSnapshotTests(unittest.TestCase):
                 self.assertNotIn("enhancement_symbol_map_sha256", options)
                 return {}, options, {}
 
+            run = subprocess.run
+
             def inspect_make(command, **kwargs):
+                if "pipeline" not in command:
+                    return run(command, **kwargs)
                 snapshot, = snapshots
                 self.assertNotEqual(snapshot, guest_map)
                 self.assertEqual(snapshot.read_bytes(), original)
@@ -179,7 +181,9 @@ class AceDeclarationSnapshotTests(unittest.TestCase):
 
             with (
                 mock.patch.dict(os.environ, {"CC": "gcc", "SYMBOL_MAP": "ignored.map",
-                                            "CODEGEN_USER_ARGS": arguments}, clear=True),
+                                            "CODEGEN_USER_ARGS": arguments,
+                                            "NK_BUILD_ROOT": str(make_root),
+                                            "PATH": os.environ.get("PATH", "")}, clear=True),
                 mock.patch.object(title_codegen_plan, "_version_identity",
                                   return_value=("tool", "tool 1")),
                 mock.patch.object(title_codegen_plan.shutil, "which", return_value="tool"),
@@ -211,7 +215,8 @@ class AceDeclarationSnapshotTests(unittest.TestCase):
                                            wraps=title_codegen_plan.shutil.copyfile) as copy:
                         staged = title_codegen_plan._stage_ace_declaration(
                             source, root / "stage", name, read_symbol_map=read_map)
-                    copy.assert_called_once_with(source, staged)
+                    # Staging resolves the source even when TEMP uses an 8.3 alias.
+                    copy.assert_called_once_with(source.resolve(), staged)
                     self.assertFalse(staged.with_suffix(".symbols.json").exists())
 
 
@@ -420,11 +425,11 @@ class TitleCodegenPlanTests(unittest.TestCase):
     def test_planned_compile_objects_reads_a_make_dry_run(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             cwd = Path(temp)
-            absolute = (cwd / "abs").as_posix()
+            absolute = (cwd / "absolute path").as_posix()
             listing = "\n".join((
                 '"python" tools/shader_embed.py verify',
                 "gcc -O2 -MMD -MP -c src/rt/hle.c -o build/x/hle.o",
-                f"gcc -O2 -I{absolute} -c {absolute}/game_recomp_0.c -o {absolute}/game_recomp_0.o",
+                f'gcc -O2 -I"{absolute}" -c "{absolute}/game_recomp_0.c" -o "{absolute}/game_recomp_0.o"',
                 "gcc -O2 -c src/rt/hle.c -o build/x/hle.o",  # repeated: counted once
                 "gcc -O2 -o build/x/game.exe @build/x/link-objects.rsp -lm",  # the link
                 "gcc -c src/rt/ge.c -o \"build/x/ge.o\"",
@@ -514,6 +519,429 @@ class TitleCodegenPlanTests(unittest.TestCase):
         self.assertEqual(returncode, 0)
         self.assertEqual(first, {"completed": 0, "total": 1, "jobs": 2, "cpus": 24,
                                  "limit": "memory", "speed": "balanced", "free_gb": 4.0})
+
+    def test_make_with_progress_survives_removed_progress_folder(self) -> None:
+        # Removing the temporary progress folder mid-compile (or before the first line)
+        # must not fail the build or abandon Make: drop unwritable lines, report once in
+        # the build log, wait for Make to finish, and return Make's real exit code.
+        for label, remove_before, expected_exit in (
+            ("removed_after_first_line_ok", False, 0),
+            ("removed_after_first_line_fail", False, 7),
+            ("removed_before_first_line_ok", True, 0),
+        ):
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                progress_dir = root / "nk-compile-progress"
+                progress_dir.mkdir()
+                progress = progress_dir / "compile-progress.jsonl"
+                objects = [root / f"part{index}.o" for index in range(3)]
+                done_marker = root / "make_finished.txt"
+                if remove_before:
+                    shutil.rmtree(progress_dir)
+                script = (
+                    "from pathlib import Path\n"
+                    "import shutil, sys, time\n"
+                    "progress_dir = Path(sys.argv[1])\n"
+                    "progress_file = Path(sys.argv[2])\n"
+                    "done_marker = Path(sys.argv[3])\n"
+                    "exit_code = int(sys.argv[4])\n"
+                    "objects = [Path(p) for p in sys.argv[5:]]\n"
+                    "if progress_dir.exists():\n"
+                    "    assert progress_file.is_file()\n"
+                    "    assert progress_file.read_text(encoding='utf-8').splitlines()\n"
+                    "    shutil.rmtree(progress_dir)\n"
+                    "for path in objects:\n"
+                    "    path.write_bytes(b'obj')\n"
+                    "    time.sleep(0.15)\n"
+                    "done_marker.write_text('finished', encoding='utf-8')\n"
+                    "sys.exit(exit_code)\n"
+                )
+                build_log = io.StringIO()
+                with contextlib.redirect_stdout(build_log):
+                    returncode = title_codegen_plan._run_make_with_progress(
+                        [
+                            sys.executable, "-c", script,
+                            str(progress_dir), str(progress), str(done_marker),
+                            str(expected_exit), *map(str, objects),
+                        ],
+                        cwd=root,
+                        env=os.environ.copy(),
+                        counter=title_codegen_plan.CompileProgressCounter(objects),
+                        progress_file=progress,
+                        jobs=4,
+                        cpus=24,
+                        poll_seconds=0.05,
+                    )
+                self.assertEqual(returncode, expected_exit)
+                self.assertEqual(done_marker.read_text(encoding="utf-8"), "finished")
+                self.assertFalse(progress_dir.exists())
+                notices = [
+                    line for line in build_log.getvalue().splitlines()
+                    if line.startswith("COMPILE_PROGRESS:")
+                ]
+                self.assertEqual(
+                    notices,
+                    ["COMPILE_PROGRESS: progress updates stopped (FileNotFoundError)."],
+                    build_log.getvalue(),
+                )
+                self.assertNotIn(str(progress_dir), notices[0])
+
+    def test_make_with_progress_handles_broken_stdout_and_non_ascii_path(self) -> None:
+        # Printing the progress warning must never fail the build or abandon Make:
+        # a non-ASCII temp path with strict ASCII stdout prints a fixed path-free ASCII
+        # warning, a stdout that raises on write or flush is tolerated, and any other
+        # post-start loop failure still waits for Make before propagating.
+        make_script = (
+            "from pathlib import Path\n"
+            "import shutil, sys, time\n"
+            "progress_dir = Path(sys.argv[1])\n"
+            "done_marker = Path(sys.argv[2])\n"
+            "exit_code = int(sys.argv[3])\n"
+            "objects = [Path(p) for p in sys.argv[4:]]\n"
+            "if progress_dir.exists():\n"
+            "    shutil.rmtree(progress_dir)\n"
+            "for path in objects:\n"
+            "    path.write_bytes(b'obj')\n"
+            "    time.sleep(0.12)\n"
+            "done_marker.write_text('finished', encoding='utf-8')\n"
+            "sys.exit(exit_code)\n"
+        )
+
+        # 1. Non-ASCII folder path + strict ASCII stdout (before Make and mid-compile, exit 0 and 7).
+        for label, remove_before, expected_exit in (
+            ("non_ascii_before_make_ok", True, 0),
+            ("non_ascii_before_make_fail", True, 7),
+            ("non_ascii_mid_compile_ok", False, 0),
+            ("non_ascii_mid_compile_fail", False, 7),
+        ):
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                progress_dir = root / "caf\u00e9-progress"
+                progress_dir.mkdir()
+                progress = progress_dir / "compile-progress.jsonl"
+                objects = [root / f"part{index}.o" for index in range(2)]
+                done_marker = root / "make_finished.txt"
+                if remove_before:
+                    shutil.rmtree(progress_dir)
+                raw_out = io.BytesIO()
+                strict_ascii = io.TextIOWrapper(raw_out, encoding="ascii", errors="strict")
+                with contextlib.redirect_stdout(strict_ascii):
+                    returncode = title_codegen_plan._run_make_with_progress(
+                        [
+                            sys.executable, "-c", make_script,
+                            str(progress_dir), str(done_marker), str(expected_exit),
+                            *map(str, objects),
+                        ],
+                        cwd=root,
+                        env=os.environ.copy(),
+                        counter=title_codegen_plan.CompileProgressCounter(objects),
+                        progress_file=progress,
+                        jobs=4,
+                        cpus=24,
+                        poll_seconds=0.05,
+                    )
+                strict_ascii.flush()
+                captured = raw_out.getvalue().decode("ascii")
+                self.assertEqual(returncode, expected_exit)
+                self.assertEqual(done_marker.read_text(encoding="utf-8"), "finished")
+                self.assertEqual(
+                    captured.splitlines(),
+                    ["COMPILE_PROGRESS: progress updates stopped (FileNotFoundError)."],
+                )
+                self.assertNotIn("caf", captured)
+                self.assertNotIn(str(root), captured)
+
+        # 2. Stdout raising OSError on write or ValueError on flush (before Make and mid-compile).
+        class BrokenStdout:
+            def __init__(self, *, write_exc: BaseException | None = None,
+                         flush_exc: BaseException | None = None) -> None:
+                self._write_exc = write_exc
+                self._flush_exc = flush_exc
+
+            def write(self, _text: str) -> int:
+                if self._write_exc is not None:
+                    raise self._write_exc
+                return 0
+
+            def flush(self) -> None:
+                if self._flush_exc is not None:
+                    raise self._flush_exc
+
+        for label, remove_before, expected_exit, stream in (
+            ("broken_stdout_before_make_ok", True, 0, BrokenStdout(write_exc=OSError("broken pipe"))),
+            ("broken_stdout_before_make_fail", True, 7, BrokenStdout(write_exc=OSError("broken pipe"))),
+            ("broken_stdout_mid_compile_ok", False, 0, BrokenStdout(write_exc=OSError("broken pipe"))),
+            ("broken_stdout_mid_compile_fail", False, 7, BrokenStdout(write_exc=OSError("broken pipe"))),
+            ("closed_stdout_flush_mid_fail", False, 7, BrokenStdout(flush_exc=ValueError("closed"))),
+        ):
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                progress_dir = root / "nk-compile-progress"
+                progress_dir.mkdir()
+                progress = progress_dir / "compile-progress.jsonl"
+                objects = [root / f"part{index}.o" for index in range(2)]
+                done_marker = root / "make_finished.txt"
+                if remove_before:
+                    shutil.rmtree(progress_dir)
+                with contextlib.redirect_stdout(stream):  # type: ignore[type-var]
+                    returncode = title_codegen_plan._run_make_with_progress(
+                        [
+                            sys.executable, "-c", make_script,
+                            str(progress_dir), str(done_marker), str(expected_exit),
+                            *map(str, objects),
+                        ],
+                        cwd=root,
+                        env=os.environ.copy(),
+                        counter=title_codegen_plan.CompileProgressCounter(objects),
+                        progress_file=progress,
+                        jobs=4,
+                        cpus=24,
+                        poll_seconds=0.05,
+                    )
+                self.assertEqual(returncode, expected_exit)
+                self.assertEqual(done_marker.read_text(encoding="utf-8"), "finished")
+                self.assertFalse(progress_dir.exists())
+
+        # 3. Any unexpected post-start loop failure still reaps Make before propagating.
+        class FailingCounter(title_codegen_plan.CompileProgressCounter):
+            def completed(self) -> int:
+                raise RuntimeError("counter boom")
+
+        with self.subTest(case="post_start_loop_error_reaps_make"), tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            progress = root / "compile-progress.jsonl"
+            done_marker = root / "make_finished.txt"
+            slow_make = (
+                "from pathlib import Path\n"
+                "import sys, time\n"
+                "time.sleep(0.25)\n"
+                "Path(sys.argv[1]).write_text('finished', encoding='utf-8')\n"
+            )
+            with self.assertRaisesRegex(RuntimeError, "counter boom"):
+                title_codegen_plan._run_make_with_progress(
+                    [sys.executable, "-c", slow_make, str(done_marker)],
+                    cwd=root,
+                    env=os.environ.copy(),
+                    counter=FailingCounter([root / "part0.o"]),
+                    progress_file=progress,
+                    jobs=2,
+                    cpus=8,
+                    poll_seconds=0.05,
+                )
+            self.assertEqual(done_marker.read_text(encoding="utf-8"), "finished")
+
+    def test_make_with_progress_stops_writing_after_first_failure_even_if_dir_recreated(self) -> None:
+        # Once a progress write fails, stop writing progress for the rest of the run so
+        # recreating a folder at the same path while Make is still running never receives
+        # a compile-progress file.
+        real_write = title_codegen_plan._write_compile_progress
+
+        for label, expected_exit in (("recreated_dir_ok", 0), ("recreated_dir_fail", 7)):
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                progress_dir = root / "nk-compile-progress"
+                progress_dir.mkdir()
+                progress = progress_dir / "compile-progress.jsonl"
+                objects = [root / f"part{index}.o" for index in range(3)]
+                failed_marker = root / "write_failed.txt"
+                done_marker = root / "make_finished.txt"
+
+                def observe_write(
+                    progress_file: Path,
+                    completed: int,
+                    total: int,
+                    load: dict[str, object],
+                    _marker: Path = failed_marker,
+                ) -> OSError | None:
+                    exc: OSError | None = real_write(progress_file, completed, total, load)
+                    if exc is not None and not _marker.exists():
+                        _marker.write_text("failed", encoding="utf-8")
+                    return exc
+
+                script = (
+                    "from pathlib import Path\n"
+                    "import shutil, sys, time\n"
+                    "progress_dir = Path(sys.argv[1])\n"
+                    "progress_file = Path(sys.argv[2])\n"
+                    "failed_marker = Path(sys.argv[3])\n"
+                    "done_marker = Path(sys.argv[4])\n"
+                    "exit_code = int(sys.argv[5])\n"
+                    "objects = [Path(p) for p in sys.argv[6:]]\n"
+                    "assert progress_file.is_file()\n"
+                    "assert progress_file.read_text(encoding='utf-8').splitlines()\n"
+                    "shutil.rmtree(progress_dir)\n"
+                    "objects[0].write_bytes(b'obj0')\n"
+                    "deadline = time.monotonic() + 5.0\n"
+                    "while not failed_marker.is_file() and time.monotonic() < deadline:\n"
+                    "    time.sleep(0.02)\n"
+                    "assert failed_marker.is_file(), 'expected first progress write failure before recreating dir'\n"
+                    "progress_dir.mkdir()\n"
+                    "for path in objects[1:]:\n"
+                    "    path.write_bytes(b'obj')\n"
+                    "    time.sleep(0.15)\n"
+                    "done_marker.write_text('finished', encoding='utf-8')\n"
+                    "sys.exit(exit_code)\n"
+                )
+                build_log = io.StringIO()
+                with (
+                    mock.patch.object(
+                        title_codegen_plan,
+                        "_write_compile_progress",
+                        side_effect=observe_write,
+                    ),
+                    contextlib.redirect_stdout(build_log),
+                ):
+                    returncode = title_codegen_plan._run_make_with_progress(
+                        [
+                            sys.executable, "-c", script,
+                            str(progress_dir), str(progress), str(failed_marker),
+                            str(done_marker), str(expected_exit), *map(str, objects),
+                        ],
+                        cwd=root,
+                        env=os.environ.copy(),
+                        counter=title_codegen_plan.CompileProgressCounter(objects),
+                        progress_file=progress,
+                        jobs=4,
+                        cpus=24,
+                        poll_seconds=0.02,
+                    )
+                self.assertEqual(returncode, expected_exit)
+                self.assertEqual(done_marker.read_text(encoding="utf-8"), "finished")
+                self.assertTrue(progress_dir.is_dir())
+                self.assertFalse(progress.exists())
+                self.assertEqual(list(progress_dir.iterdir()), [])
+                notices = [
+                    line for line in build_log.getvalue().splitlines()
+                    if line.startswith("COMPILE_PROGRESS:")
+                ]
+                self.assertEqual(
+                    notices,
+                    ["COMPILE_PROGRESS: progress updates stopped (FileNotFoundError)."],
+                    build_log.getvalue(),
+                )
+
+    def test_make_with_progress_defers_notice_until_after_make_exits(self) -> None:
+        # The progress-stopped notice must never interleave with Make or child stdout:
+        # a child writing a diagnostic in two flushed halves with the progress folder
+        # removed between them keeps its line unbroken, and the fixed notice is printed
+        # once on its own line after Make exits on both failing and succeeding runs.
+        planner_dir = str(Path(title_codegen_plan.__file__).resolve().parent)
+        tools_dir = str(ROOT / "tools")
+        planner_driver = (
+            "from pathlib import Path\n"
+            "import os, sys\n"
+            "sys.path.insert(0, sys.argv[2])\n"
+            "sys.path.insert(0, sys.argv[1])\n"
+            "import title_codegen_plan\n"
+            "root = Path(sys.argv[3])\n"
+            "make_path = sys.argv[4]\n"
+            "progress_file = Path(sys.argv[5])\n"
+            "failed_marker = Path(sys.argv[6])\n"
+            "done_marker = Path(sys.argv[7])\n"
+            "expected_exit = sys.argv[8]\n"
+            "first_half = sys.argv[9]\n"
+            "second_half = sys.argv[10]\n"
+            "objects = [root / 'part0.o', root / 'part1.o']\n"
+            "real_write = title_codegen_plan._write_compile_progress\n"
+            "def observe_write(path, completed, total, load):\n"
+            "    exc = real_write(path, completed, total, load)\n"
+            "    if exc is not None and not failed_marker.exists():\n"
+            "        failed_marker.write_text('failed', encoding='utf-8')\n"
+            "    return exc\n"
+            "title_codegen_plan._write_compile_progress = observe_write\n"
+            "rc = title_codegen_plan._run_make_with_progress(\n"
+            "    [\n"
+            "        sys.executable, make_path,\n"
+            "        str(progress_file.parent), str(progress_file),\n"
+            "        str(failed_marker), str(done_marker),\n"
+            "        expected_exit, first_half, second_half,\n"
+            "        *map(str, objects),\n"
+            "    ],\n"
+            "    cwd=root,\n"
+            "    env=os.environ.copy(),\n"
+            "    counter=title_codegen_plan.CompileProgressCounter(objects),\n"
+            "    progress_file=progress_file,\n"
+            "    jobs=2,\n"
+            "    cpus=8,\n"
+            "    poll_seconds=0.02,\n"
+            ")\n"
+            "sys.exit(rc)\n"
+        )
+        fake_make_source = (
+            "from pathlib import Path\n"
+            "import shutil, sys, time\n"
+            "progress_dir = Path(sys.argv[1])\n"
+            "progress_file = Path(sys.argv[2])\n"
+            "failed_marker = Path(sys.argv[3])\n"
+            "done_marker = Path(sys.argv[4])\n"
+            "exit_code = int(sys.argv[5])\n"
+            "first_half = sys.argv[6]\n"
+            "second_half = sys.argv[7]\n"
+            "objects = [Path(p) for p in sys.argv[8:]]\n"
+            "assert progress_file.is_file()\n"
+            "assert progress_file.read_text(encoding='utf-8').splitlines()\n"
+            "sys.stdout.write(first_half)\n"
+            "sys.stdout.flush()\n"
+            "shutil.rmtree(progress_dir)\n"
+            "objects[0].write_bytes(b'obj0')\n"
+            "deadline = time.monotonic() + 5.0\n"
+            "while not failed_marker.is_file() and time.monotonic() < deadline:\n"
+            "    time.sleep(0.02)\n"
+            "assert failed_marker.is_file(), 'expected progress write failure while child ran'\n"
+            "time.sleep(0.1)\n"
+            "sys.stdout.write(second_half + '\\n')\n"
+            "sys.stdout.flush()\n"
+            "done_marker.write_text('finished', encoding='utf-8')\n"
+            "sys.exit(exit_code)\n"
+        )
+        first_half = "part.c:1: err"
+        second_half = "or: real compiler diagnostic"
+        expected_line = first_half + second_half
+        expected_notice = "COMPILE_PROGRESS: progress updates stopped (FileNotFoundError)."
+
+        for label, expected_exit in (("split_diagnostic_exit_7", 7), ("split_diagnostic_exit_0", 0)):
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                progress_dir = root / "nk-compile-progress"
+                progress_dir.mkdir()
+                progress = progress_dir / "compile-progress.jsonl"
+                failed_marker = root / "write_failed.txt"
+                done_marker = root / "make_finished.txt"
+                driver = root / "planner.py"
+                driver.write_text(planner_driver, encoding="utf-8")
+                fake_make = root / "fake_make.py"
+                fake_make.write_text(fake_make_source, encoding="utf-8")
+
+                proc = subprocess.run(
+                    [
+                        sys.executable, str(driver), planner_dir, tools_dir,
+                        str(root), str(fake_make), str(progress),
+                        str(failed_marker), str(done_marker), str(expected_exit),
+                        first_half, second_half,
+                    ],
+                    cwd=root,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                output = proc.stdout
+                lines = output.splitlines()
+                self.assertEqual(proc.returncode, expected_exit, proc.stderr)
+                self.assertEqual(done_marker.read_text(encoding="utf-8"), "finished")
+                self.assertIn(expected_line, lines, output)
+                notices = [line for line in lines if line.startswith("COMPILE_PROGRESS:")]
+                self.assertEqual(notices, [expected_notice], output)
+                child_end = output.index(expected_line) + len(expected_line)
+                notice_start = output.index(expected_notice)
+                self.assertGreater(notice_start, child_end, output)
+                self.assertEqual(lines[-1], expected_notice, output)
+                if expected_exit != 0:
+                    self.assertEqual(nk_cli._first_build_diagnostic(output), expected_line)
+                    failure_message = nk_cli._package_build_failure_message(
+                        output, expected_exit, None,
+                    )
+                    self.assertIn(expected_line, failure_message)
+                    self.assertNotIn(f"build exited with code {expected_exit}", failure_message)
 
     def test_each_build_speed_sets_the_job_count(self) -> None:
         # Settings > Build speed: Background at most two jobs, Balanced #2286's sizing
@@ -689,19 +1117,28 @@ class TitleCodegenPlanTests(unittest.TestCase):
             compile_calls.append(kwargs)
             raise Stop
 
+        run = subprocess.run
+
+        def generate(command, **kwargs):
+            if "pipeline" not in command:
+                return run(command, **kwargs)
+            # Make may generate into a workspace separate from the package output.
+            build = Path(kwargs["env"]["BUILD_DIR"])
+            (build / "synthetic_recomp_0.c").write_bytes(b"x" * 9_000_000)
+            return subprocess.CompletedProcess(command, 0)
+
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             (root / "manifest.json").write_text("{}", encoding="utf-8")
             (root / "game.elf").write_bytes(b"ELF")
             out = root / "out"
             out.mkdir()
-            (out / "synthetic_recomp_0.c").write_bytes(b"x" * 9_000_000)
             environment = {"CHUNK_TARGET_BYTES": "4000000",
                            title_codegen_plan.COMPILE_PROGRESS_FILE_ENV: str(root / "progress.jsonl")}
             captured = io.StringIO()
             with mock.patch.dict(os.environ, environment),                     mock.patch.object(title_codegen_plan, "_make_input_images",
-                                      return_value=({}, {}, [], [])),                     mock.patch.object(title_codegen_plan, "_make_build_targets",
-                                      return_value=("compile",)),                     mock.patch.object(title_codegen_plan, "_cache_key_for_build",
+                                      return_value=({}, {}, [], [])),                     mock.patch.object(title_codegen_plan.subprocess, "run",
+                                      side_effect=generate),                     mock.patch.object(title_codegen_plan, "_cache_key_for_build",
                                       return_value=({"key": "synthetic"}, {}, {})),                     mock.patch.object(title_codegen_plan, "_version_identity",
                                       return_value=("tool", "tool 1")),                     mock.patch.object(title_codegen_plan.shutil, "which",
                                       side_effect=lambda name: name),                     mock.patch.object(title_codegen_plan, "available_physical_memory",
@@ -1472,14 +1909,21 @@ class TitleCodegenPlanTests(unittest.TestCase):
             self.assertFalse(out_c.exists())
 
     def test_resolve_make_safe_build_root_priority(self) -> None:
-        with tempfile.TemporaryDirectory() as temp:
+        with tempfile.TemporaryDirectory(prefix="build root ") as temp:
             temp_path = Path(temp)
             spaced_dest = temp_path / "spaced folder" / "output_package"
             spaced_dest.parent.mkdir(parents=True)
-            safe_env_root = temp_path / "safe_env_root"
-            safe_env_root.mkdir()
-            short_mock = temp_path / "SHORTP~1"
-            short_mock.mkdir()
+
+            # TEMP itself can contain spaces, even behind an 8.3 alias. The
+            # selector only reads these two candidates, so use the drive root
+            # (or /) and a mock alias independent of the temporary directory.
+            safe_env_root = Path(Path.cwd().anchor)
+
+            class ShortAlias(Path):
+                def resolve(self, strict: bool = False):
+                    return spaced_dest.parent
+
+            short_mock = ShortAlias(safe_env_root / "SHORTP~1")
 
             # Priority 1: NK_BUILD_ROOT wins when set and safe
             with mock.patch.dict(os.environ, {"NK_BUILD_ROOT": str(safe_env_root)}):
@@ -1492,14 +1936,14 @@ class TitleCodegenPlanTests(unittest.TestCase):
             with mock.patch.dict(os.environ, {"NK_BUILD_ROOT": str(unsafe_env_root)}):
                 with mock.patch("title_codegen_plan._windows_short_path", return_value=short_mock):
                     res = title_codegen_plan._resolve_make_safe_build_root(spaced_dest)
-                    self.assertEqual(res, short_mock.resolve())
+                    self.assertEqual(res, short_mock)
 
             # Priority 3: When NK_BUILD_ROOT is unset, short_path wins
             with mock.patch.dict(os.environ, {}, clear=False):
                 os.environ.pop("NK_BUILD_ROOT", None)
                 with mock.patch("title_codegen_plan._windows_short_path", return_value=short_mock):
                     res = title_codegen_plan._resolve_make_safe_build_root(spaced_dest)
-                    self.assertEqual(res, short_mock.resolve())
+                    self.assertEqual(res, short_mock)
 
             # Priority 4: When neither is available, fails with actionable PACKAGE_UNSUPPORTED_PATH
             with mock.patch.dict(os.environ, {}, clear=False):
@@ -1544,9 +1988,8 @@ class CompileObjectReuseTests(unittest.TestCase):
             self.skipTest("POSIX_SH_MISSING: no POSIX sh on PATH or in the Git for Windows install; "
                           "the compile-phase recipes use mkdir -p (docs/SETUP.md PATH order)")
         assert self.make is not None
-        scratch = tempfile.TemporaryDirectory(prefix="nk-object-reuse-")
-        self.addCleanup(scratch.cleanup)
-        self.root = Path(scratch.name)
+        self.root = _make_safe_temp_dir("nk-object-reuse-")
+        self.addCleanup(shutil.rmtree, self.root)
         (self.root / "Makefile").write_text(self.MAKEFILE, encoding="utf-8", newline="\n")
         (self.root / "shared.h").write_text("#define VALUE 1\n", encoding="utf-8")
         (self.root / "a.c").write_text('#include "shared.h"\nint a(void) { return VALUE; }\n',
@@ -1695,7 +2138,7 @@ class CompileObjectReuseTests(unittest.TestCase):
         build.mkdir()
 
         def write(text: str) -> Path:
-            path = build / "probe_opt.mk"
+            path: Path = build / "probe_opt.mk"
             path.write_text(text, encoding="ascii")
             return path
         for name in ("g_recomp_0.c", "g_recomp_1.c", f"{stem}.c", "g_recomp_funcs.h"):
@@ -1758,10 +2201,15 @@ class CompileObjectReuseTests(unittest.TestCase):
         self.assertEqual(raised.exception.code, "PACKAGE_INVALID_CODEGEN_REPORT")
         self.assertIn("unreadable", str(raised.exception))
 
+
+class GeneratedUnitTests(unittest.TestCase):
+    """Copy and name checks need neither Make nor a Make-safe temporary path."""
+
     def test_a_reused_copy_leaves_no_earlier_generated_unit_behind(self) -> None:
         # #1730: a package can build in its output folder; an earlier build's single library
         # unit beside the copy's cut units would define the module's bodies twice.
-        source, destination = self.root / "source", self.root / "destination"
+        root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="reused copy ")))
+        source, destination = root / "source", root / "destination"
         source.mkdir()
         destination.mkdir()
         for name in title_codegen_plan._aot_required_outputs("g") | {

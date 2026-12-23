@@ -135,12 +135,13 @@ static inline NkPortableState nk_portable_apply(NkPortableResolution *out) {
     return out->state;
 }
 
-/* Whether this process runs in portable mode: the marker sits beside the executable
- * and the platform's data folder is the portable root. Answers the About page. */
-static inline bool nk_portable_in_use(void) {
+/* Whether this process keeps its data in the portable folder beside the executable:
+ * the data folder it resolved is <executable folder>/data. The root is chosen once, at
+ * start, so this answers for the whole session even if portable.txt is moved or
+ * removed while it runs (#4583), which nk_portable_in_use below would not. */
+static inline bool nk_portable_root_in_effect(void) {
     char exe[NK_MAX_PATH];
     char root[NK_MAX_PATH];
-    char marker[NK_MAX_PATH];
     char data[NK_MAX_PATH];
     size_t folder_length;
     if (!nk_platform_get_executable_path(exe, sizeof(exe)) ||
@@ -150,18 +151,28 @@ static inline bool nk_portable_in_use(void) {
     folder_length = nk_portable_folder_length(exe);
     if (folder_length == 0u || folder_length >= sizeof(root)) return false;
     memcpy(root, exe, folder_length);
-    root[folder_length] = '\0';
-    if (snprintf(marker, sizeof(marker), "%s%c%s", root, nk_platform_path_separator(),
-                 NK_PORTABLE_MARKER) >= (int)sizeof(marker) ||
-        !nk_platform_file_exists(marker)) {
-        return false;
-    }
     if (snprintf(root + folder_length, sizeof(root) - folder_length, "%c%s",
                  nk_platform_path_separator(), NK_PORTABLE_DATA_LEAF) >=
         (int)(sizeof(root) - folder_length)) {
         return false;
     }
     return strcmp(root, data) == 0;
+}
+
+/* Whether this process runs in portable mode: the marker sits beside the executable
+ * and the platform's data folder is the portable root. Answers the About page. */
+static inline bool nk_portable_in_use(void) {
+    char exe[NK_MAX_PATH];
+    char marker[NK_MAX_PATH];
+    size_t folder_length;
+    if (!nk_portable_root_in_effect() || !nk_platform_get_executable_path(exe, sizeof(exe))) {
+        return false;
+    }
+    folder_length = nk_portable_folder_length(exe);
+    if (folder_length == 0u || folder_length >= sizeof(marker)) return false;
+    return snprintf(marker, sizeof(marker), "%.*s%c%s", (int)folder_length, exe,
+                    nk_platform_path_separator(), NK_PORTABLE_MARKER) < (int)sizeof(marker) &&
+           nk_platform_file_exists(marker);
 }
 
 #endif /* NK_PORTABLE_H */

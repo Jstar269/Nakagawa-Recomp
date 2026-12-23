@@ -133,7 +133,8 @@ class CiPathClassificationTests(unittest.TestCase):
                     self.assertEqual(result["run_native"], "true")
                     self.assertEqual(result["run_windows"], "true")
                     self.assertEqual(result["run_installer"], "true")
-                    self.assertEqual(result["run_python"], "false")
+                    # tools/test_lint_docs.py reads this document too, so its edits run the Python shards.
+                    self.assertEqual(result["run_python"], "true")
         self.assertFalse(ci_paths_module._is_native_test_read_doc("docs/unnamed-by-any-tool.md"))
 
     def test_an_unreadable_native_test_tree_routes_every_document_to_native_and_windows(self) -> None:
@@ -226,6 +227,8 @@ class CiPathClassificationTests(unittest.TestCase):
                     self.assertEqual(after["run_windows"], "true")
                     self.assertEqual(after["run_installer"], "true")
                     self.assertEqual(after["docs_only"], "true")
+                    # No tools module names it, so it does not start the Python shards.
+                    self.assertEqual(after["run_python"], "false")
             finally:
                 clear_caches()
 
@@ -2146,7 +2149,7 @@ class CodeqlWorkflowCategoryTests(unittest.TestCase):
 
         # Verify matrix languages
         matrix_langs = re.findall(r"-\s+language:\s*([a-zA-Z0-9_-]+)", content)
-        self.assertEqual(sorted(matrix_langs), ["actions", "c-cpp", "python"])
+        self.assertEqual(sorted(matrix_langs), ["actions", "c-cpp", "java-kotlin", "python"])
 
         # Verify category input is passed to analyze. GitHub stores a run under the
         # part of automationDetails.id before its last "/", so the trailing slash is
@@ -2251,33 +2254,41 @@ class CodeqlWorkflowCategoryTests(unittest.TestCase):
             self.assertIn(message, result["failures"][0])
             self.assertEqual(result["calls"], [], "a refused upload still reached the API")
 
-        # Positive case: three distinct categories pass every check and reach the API.
+        # Positive case: four distinct categories pass every check and reach the API.
         valid = run({f"{language}.sarif": [sarif_run(f"/language:{language}/")]
-                     for language in ("actions", "c-cpp", "python")})
+                     for language in ("actions", "c-cpp", "java-kotlin", "python")})
         self.assertEqual(valid["failures"], [])
         self.assertEqual(valid["calls"], ["github.rest.pulls.get"])
 
         # A run labelled with another language's category.
         refused(run({"actions.sarif": [sarif_run("/language:python/")],
                      "c-cpp.sarif": [sarif_run("/language:c-cpp/")],
+                     "java-kotlin.sarif": [sarif_run("/language:java-kotlin/")],
                      "python.sarif": [sarif_run("/language:python/")]}),
                 'actions.sarif would be stored under SARIF category "/language:python"')
 
         # Two runs of one language share a category.
         refused(run({"actions.sarif": [sarif_run("/language:actions/")],
                      "c-cpp.sarif": [sarif_run("/language:c-cpp/")],
+                     "java-kotlin.sarif": [sarif_run("/language:java-kotlin/")],
                      "python.sarif": [sarif_run("/language:python/"), sarif_run("/language:python/")]}),
                 "duplicate SARIF analysis category: /language:python")
 
         # The pre-fix shape: no trailing slash, so every run lands in the empty category.
         refused(run({f"{language}.sarif": [sarif_run(f"/language:{language}")]
-                     for language in ("actions", "c-cpp", "python")}),
+                     for language in ("actions", "c-cpp", "java-kotlin", "python")}),
                 'would be stored under SARIF category ""')
 
         # A missing language is refused before any category is read.
         refused(run({"actions.sarif": [sarif_run("/language:actions/")],
+                     "java-kotlin.sarif": [sarif_run("/language:java-kotlin/")],
                      "python.sarif": [sarif_run("/language:python/")]}),
-                "expected SARIF for actions, c-cpp, python")
+                "expected SARIF for actions, c-cpp, java-kotlin, python")
+
+        # The three languages analysed before Java was added are no longer a complete result.
+        refused(run({f"{language}.sarif": [sarif_run(f"/language:{language}/")]
+                     for language in ("actions", "c-cpp", "python")}),
+                "expected SARIF for actions, c-cpp, java-kotlin, python")
 
     def test_codeql_starts_from_the_wake_workflow_and_not_from_ci(self) -> None:
         """The trusted analysis starts at push time (codeql-wake.yml), not after all of CI."""
@@ -2818,12 +2829,30 @@ class CodeqlScopeTests(unittest.TestCase):
             "src/gegpu/x.cpp",
             "tools/codegen.py",
             "tools/test_ci_paths.py",
+            "android/app/src/main/java/io/github/jstar269/nakagawa/TitleActivity.java",
+            "tools/ghidra_scripts/ListRefsTo.java",
+            "android/app/src/main/AndroidManifest.xml",
+            "android/app/src/debug/AndroidManifest.xml",
             ".github/workflows/ci.yml",
             ".github/actions/setup/action.yml",
             "action.yaml",
         ):
             with self.subTest(path=path):
                 self.assertTrue(self.needed([path]))
+
+    def test_files_the_java_analysis_never_reads_skip_it(self) -> None:
+        """The Java leg's copy of the tree holds Java sources and Android manifests only
+        (codeql.yml removes the rest), so a build definition, a resource or a Kotlin file
+        cannot change its result."""
+        self.assertFalse(self.needed([
+            "android/build.gradle.kts",
+            "android/settings.gradle.kts",
+            "android/app/build.gradle.kts",
+            "android/gradle/verification-metadata.xml",
+            "android/gradle/wrapper/gradle-wrapper.properties",
+            "android/app/src/main/res/values/strings.xml",
+            "android/app/src/main/kotlin/Main.kt",
+        ]))
 
     def test_a_deleted_or_renamed_source_still_runs_it(self) -> None:
         paths = ci_paths_module._parse_changed_paths("D\tsrc/rt/removed.c\nR100\tsrc/rt/old.c\tdocs/new.md\n")
@@ -3014,6 +3043,63 @@ class WindowsOnlyTestRoutingTests(unittest.TestCase):
     def test_a_failing_planner_import_reads_as_unreadable(self) -> None:
         with patch.dict(sys.modules, {"ci_test_shards": None}):
             self.assertIsNone(ci_paths_module._windows_only_test_modules())
+
+
+class QuickTierRoutingTests(unittest.TestCase):
+    """The routed quick jobs' flags (docs/CI.md, "Quick and full checks"): ``run_quick_c`` starts the
+    Linux C compile and ``run_quick_player_ui`` the player UI tests on a light run."""
+
+    def flags(self, paths: list[str]) -> tuple[str, str]:
+        outputs = classify(paths)
+        return outputs["run_quick_c"], outputs["run_quick_player_ui"]
+
+    def test_c_and_cmake_inputs_route_the_c_compile(self) -> None:
+        for path in ("src/rt/driver.c", "src/core/nk_json.h", "tests/native/test_update_check.c",
+                     "src/rt/vfpu_ops.inc", "tools/gate_stub.c", "CMakeLists.txt", "cmake/Toolchain.cmake",
+                     "third_party/clay/clay.h", "src/player/main.c"):
+            with self.subTest(path=path):
+                self.assertEqual(self.flags([path])[0], "true")
+        for path in ("tools/codegen.py", "docs/CI.md", "Makefile", "mk/native_ui_tests.mk",
+                     ".github/workflows/ci.yml"):
+            with self.subTest(path=path):
+                self.assertEqual(self.flags([path])[0], "false")
+
+    def test_the_player_ui_and_its_tests_route_the_player_ui_job(self) -> None:
+        for path in ("src/player/player_state.c", "src/player/ui/launcher_secret.c", "src/ui/nk_ui.h",
+                     *sorted(ci_paths_module.QUICK_PLAYER_UI_TEST_FILES), "docs/PLAYER_UI_DESIGN.md"):
+            with self.subTest(path=path):
+                self.assertEqual(self.flags([path])[1], "true")
+        for path in ("src/rt/driver.c", "src/core/nk_json.c", "tests/native/test_update_check.c",
+                     "tools/codegen.py", "docs/CI.md", ".github/workflows/ci.yml"):
+            with self.subTest(path=path):
+                self.assertEqual(self.flags([path])[1], "false")
+
+    def test_a_documentation_only_change_routes_no_quick_job(self) -> None:
+        # A document no tools module names (the name is joined so that this module does not name it).
+        outputs = classify(["docs/UNROUTED_DOCUMENT" + ".md"])
+        self.assertEqual((outputs["run_quick_c"], outputs["run_quick_player_ui"], outputs["run_python"]),
+                         ("false", "false", "false"))
+
+    def test_an_unreadable_change_routes_every_quick_job(self) -> None:
+        for paths in ([], ["<history-unavailable>"], ["unrecognised/path.xyz"]):
+            with self.subTest(paths=paths):
+                self.assertEqual(self.flags(paths), ("true", "true"))
+
+    def test_the_ui_test_files_are_the_ones_the_ui_targets_build(self) -> None:
+        """Every tests/native file the player UI make targets name is listed, and nothing else:
+        ``player-ui-tests`` and its prerequisite selftests (mk/native_ui_tests.mk) and the
+        ``player-ui-regressions`` driver."""
+        text = read_makefile(ROOT)
+        prerequisites = re.search(r"^player-ui-tests:([^\n]*)$", text, re.M)
+        assert prerequisites is not None
+        targets = ["player-ui-tests", *prerequisites.group(1).split()]
+        named: set[str] = set()
+        for target in targets:
+            for match in re.finditer(rf"^{re.escape(target)}:[^\n]*\n((?:\t[^\n]*\n|[ \t]*\n)*)", text, re.M):
+                named.update(re.findall(r"tests/native/[\w./-]+\.(?:c|h|py)", match.group(1)))
+        self.assertIn('-p "test_player_ui.py"', text)
+        named.add("tests/native/test_player_ui.py")
+        self.assertEqual(named, set(ci_paths_module.QUICK_PLAYER_UI_TEST_FILES))
 
 
 if __name__ == "__main__":

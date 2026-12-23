@@ -71,6 +71,7 @@ PlayerUiAction player_ui_screen_about(NkUi *ui, const PlayerUiAboutModel *model)
     layout.padding_top = NK_UI_SPACE_8;
     layout.padding_left = layout.padding_right = NK_UI_GUTTER;
     layout.scroll = SCR_PAGE_BODY_SCROLLS;
+    layout.scroll_bar = SCR_PAGE_BODY_SCROLLS;
     if (nk_ui_begin_container(ui, ABOUT_ID_BODY, &layout, NULL)) {
         float column = width - 2.0f * NK_UI_GUTTER;
         if (column > 880.0f) column = 880.0f;
@@ -98,13 +99,19 @@ PlayerUiAction player_ui_screen_about(NkUi *ui, const PlayerUiAboutModel *model)
             nk_ui_text_role(ui, ABOUT_ID_LEAD,
                             NK_UI_STR(ABOUT_INTRO),
                             NK_UI_TYPE_BODY_L, theme->muted);
+            if (model->news_on) {
+                PlayerUiAction news = player_ui_news_card(ui, model, column);
+                if (news.kind != PLAYER_UI_ACTION_NONE) result = news;
+            }
             row = layout_make(NK_UI_LAYOUT_ROW, sizing_grow(), sizing_fit(), NK_UI_SPACE_4);
             if (nk_ui_begin_container(ui, ABOUT_ID_CARDS, &row, NULL)) {
-                /* 300 px, or wide enough for its button at a larger text size. */
+                /* Each card is as tall as its own words, so neither is left half empty beside the
+                   other at any text size. 300 px wide, or wide enough for its button at a
+                   larger text size. */
                 float licence = nk_ui_button_width(ui, NK_UI_STR(ABOUT_NOTICES), 0u) +
                                 2.0f * NK_UI_SPACE_5;
                 if (licence < 300.0f) licence = 300.0f;
-                if (nk_ui_card_begin(ui, ABOUT_ID_LICENSE, sizing_fixed(licence), sizing_grow(),
+                if (nk_ui_card_begin(ui, ABOUT_ID_LICENSE, sizing_fixed(licence), sizing_fit(),
                                      NK_UI_SPACE_3)) {
                     nk_ui_eyebrow(ui, 0x50000200u, NK_UI_STR(ABOUT_LICENCE_HEADING));
                     nk_ui_text_role(ui, 0x50000201u, NK_UI_STR(ABOUT_LICENCE_VERSION),
@@ -122,7 +129,7 @@ PlayerUiAction player_ui_screen_about(NkUi *ui, const PlayerUiAboutModel *model)
                     }
                     nk_ui_end_container(ui);
                 }
-                if (nk_ui_card_begin(ui, ABOUT_ID_CREDITS, sizing_grow(), sizing_grow(),
+                if (nk_ui_card_begin(ui, ABOUT_ID_CREDITS, sizing_grow(), sizing_fit(),
                                      NK_UI_SPACE_2)) {
                     nk_ui_eyebrow(ui, 0x50000300u, NK_UI_STR(ABOUT_CREDITS_HEADING));
                     about_lines(ui, 0x50000310u, credits,
@@ -130,7 +137,7 @@ PlayerUiAction player_ui_screen_about(NkUi *ui, const PlayerUiAboutModel *model)
                                 theme->paper);
                     nk_ui_text_role(ui, 0x500003F0u,
                                     NK_UI_STR(ABOUT_CREDITS_FILES),
-                                    NK_UI_TYPE_FOOTNOTE, theme->dim);
+                                    NK_UI_TYPE_FOOTNOTE, theme->muted);
                     nk_ui_end_container(ui);
                 }
                 nk_ui_end_container(ui);
@@ -149,13 +156,13 @@ PlayerUiAction player_ui_screen_about(NkUi *ui, const PlayerUiAboutModel *model)
                     char build[64];
                     (void)snprintf(build, sizeof(build), NK_UI_STR(ABOUT_SOURCE_COMMIT_FORMAT),
                                    model->build_commit);
-                    nk_ui_text_role(ui, ABOUT_ID_BUILD, build, NK_UI_TYPE_FOOTNOTE, theme->dim);
+                    nk_ui_text_role(ui, ABOUT_ID_BUILD, build, NK_UI_TYPE_FOOTNOTE, theme->muted);
                 }
                 nk_ui_end_container(ui);
             }
             if (model->data_root_line != NULL && model->data_root_line[0] != '\0') {
                 nk_ui_text_role(ui, ABOUT_ID_DATA_ROOT, model->data_root_line,
-                                NK_UI_TYPE_FOOTNOTE, theme->dim);
+                                NK_UI_TYPE_FOOTNOTE, theme->muted);
             }
             nk_ui_end_container(ui);
         }

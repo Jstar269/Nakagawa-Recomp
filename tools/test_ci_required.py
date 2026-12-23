@@ -768,18 +768,29 @@ class TierTests(unittest.TestCase):
 
 
 def _quick_env(**overrides: str) -> dict[str, str]:
-    """A light run whose quick jobs all passed."""
+    """A light run whose quick jobs all passed; its change routed none of the routed quick jobs."""
 
     env = {
         "CLASSIFY_RESULT": "success",
         "HYGIENE_RESULT": "success",
         "PUBLIC_EXPORT_RESULT": "success",
         "QUICK_CHECKS_RESULT": "success",
+        "QUICK_C_RESULT": "skipped",
+        "QUICK_PYTHON_RESULT": "skipped",
+        "QUICK_PLAYER_UI_RESULT": "skipped",
+        "RUN_QUICK_C": "false",
+        "RUN_PYTHON": "false",
+        "RUN_QUICK_PLAYER_UI": "false",
         "TIER": "light",
         "DRAFT": "false",
     }
     env.update(overrides)
     return env
+
+
+#: Each routed quick job's result variable and the run flag that routes it.
+_ROUTED = (("QUICK_C_RESULT", "RUN_QUICK_C"), ("QUICK_PYTHON_RESULT", "RUN_PYTHON"),
+           ("QUICK_PLAYER_UI_RESULT", "RUN_QUICK_PLAYER_UI"))
 
 
 class QuickAggregateTests(unittest.TestCase):
@@ -810,12 +821,47 @@ class QuickAggregateTests(unittest.TestCase):
 
     def test_a_green_quick_run_is_not_a_green_ci_required(self) -> None:
         """The two aggregates never agree on a light run: this one passes, CI required fails."""
-        light = _tier_env(TIER="light", ALLOW_SUBSTANTIVE="false", QUICK_CHECKS_RESULT="success")
+        light = _tier_env(TIER="light", ALLOW_SUBSTANTIVE="false", QUICK_CHECKS_RESULT="success",
+                          QUICK_C_RESULT="success", QUICK_PYTHON_RESULT="success",
+                          QUICK_PLAYER_UI_RESULT="success", RUN_QUICK_C="true", RUN_QUICK_PLAYER_UI="true")
         self.assertTrue(ci_required.quick_checks_pass(light))
         self.assertFalse(evaluate_environment(light))
         full = _tier_env(QUICK_CHECKS_RESULT="skipped")
         self.assertFalse(ci_required.quick_checks_pass(full))
         self.assertTrue(evaluate_environment(full))
+
+    def test_a_routed_quick_job_must_succeed(self) -> None:
+        """A routed quick job (tools/ci_paths.py run_quick_c, run_python, run_quick_player_ui) holds the
+        quick verdict until it succeeds: failed, cancelled, skipped or missing fails it."""
+        routed_all = _quick_env(**{key: "success" for key, _flag in _ROUTED}, **{flag: "true" for _key, flag in _ROUTED})
+        self.assertTrue(ci_required.quick_checks_pass(routed_all))
+        for key, flag in _ROUTED:
+            routed = _quick_env(**{key: "success", flag: "true"})
+            self.assertTrue(ci_required.quick_checks_pass(routed), key)
+            for value in ("failure", "cancelled", "skipped", "", "garbage"):
+                with self.subTest(key=key, value=value):
+                    self.assertFalse(ci_required.quick_checks_pass(dict(routed, **{key: value})))
+                    self.assertFalse(ci_required.quick_checks_pass(dict(routed_all, **{key: value})))
+            env = dict(routed)
+            del env[key]
+            self.assertFalse(ci_required.quick_checks_pass(env))
+
+    def test_an_unrouted_quick_job_must_be_skipped(self) -> None:
+        """A job its flag does not route was skipped by its own condition. A result other than skipped
+        means the condition and the flag disagree, which fails the verdict rather than passing it."""
+        for key, _flag in _ROUTED:
+            for value in ("success", "failure", "cancelled", ""):
+                with self.subTest(key=key, value=value):
+                    self.assertFalse(ci_required.quick_checks_pass(_quick_env(**{key: value})))
+
+    def test_a_quick_run_flag_must_be_an_explicit_boolean(self) -> None:
+        for _key, flag in _ROUTED:
+            for value in ("", "yes", "1", "skipped"):
+                with self.subTest(flag=flag, value=value):
+                    self.assertFalse(ci_required.quick_checks_pass(_quick_env(**{flag: value})))
+            env = _quick_env()
+            del env[flag]
+            self.assertFalse(ci_required.quick_checks_pass(env))
 
     def _quick_main(self, env: dict[str, str]) -> tuple[int, str, str]:
         stdout, stderr = io.StringIO(), io.StringIO()
@@ -845,6 +891,9 @@ class QuickAggregateTests(unittest.TestCase):
         code, _stdout, stderr = self._quick_main(_quick_env(QUICK_CHECKS_RESULT="failure"))
         self.assertEqual(code, 1)
         self.assertIn("quick-checks failure", stderr)
+        code, _stdout, stderr = self._quick_main(_quick_env(RUN_PYTHON="true", QUICK_PYTHON_RESULT="failure"))
+        self.assertEqual(code, 1)
+        self.assertIn("quick-python failure (run_python=true)", stderr)
         code, _stdout, stderr = self._quick_main(_quick_env(TIER="full"))
         self.assertEqual(code, 1)
         self.assertIn("tier full", stderr)
@@ -886,6 +935,7 @@ class ProcessExitTests(unittest.TestCase):
         self.assertEqual(self._exit_status(_quick_env(), "--quick"), 0)
         for name, env in (
             ("a failed quick job", _quick_env(QUICK_CHECKS_RESULT="failure")),
+            ("a failed routed quick job", _quick_env(RUN_QUICK_C="true", QUICK_C_RESULT="failure")),
             ("a full run", _quick_env(TIER="full")),
         ):
             with self.subTest(name=name):

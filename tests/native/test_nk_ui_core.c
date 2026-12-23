@@ -319,7 +319,9 @@ static const NkUiDrawList *wrapped_lines_frame(NkUi *ui, const char *text, float
    Each paragraph is wrapped at every width from 150 to 420 px. No line may measure wider than
    the column, the lines together are the paragraph, and the paragraph takes as many lines as
    nk_ui_text_clamp, which measures each line whole, says it needs (one more is allowed where
-   a word fits a line only without the space after it, which the layout counts). The last
+   a word fits a line only without the space after it, which the layout counts). Two are the
+   live input of the Controls page, whose columns several spaces in a row set apart: each of
+   those spaces dropped its fraction, and the box cut the line's last letter (#5354). The last
    paragraph is longer than the layout measures a word in (256 bytes of its line): there each
    128-byte step of that context may shift the sum by a pixel either way, so its lines get
    2 px, its line count one either way, and its one-line box a pixel a step. */
@@ -329,8 +331,10 @@ static int test_wrapped_lines_fit_their_box(void) {
         "Applies to every game in Enhanced and Ace, not in Authentic. A game's own part choices "
         "come first.",
         "Rounder curved surfaces. Slower. Save pictures show it too.",
-        "Ultra is used in Enhanced and Ace, with crisp text, FSR 1 and full 32-bit colour on. "
-        "Authentic uses your settings. This build smooths only 30 FPS games. The choice here "
+        "Stick       0,      0",
+        "PSP    128, 128  in dead zone",
+        "Ultra is used in Enhanced and Ace, with crisp text, FSR 1 and full 32-bit color on. "
+        "Authentic uses your settings. This version smooths only 30 FPS games. The choice here "
         "applies when this game's 60 FPS game logic is off. Shows more 3D space; the HUD keeps "
         "its shape. Some objects pop in. It is still the same game, if a little wider than it was.",
     };
@@ -1405,6 +1409,106 @@ static int test_pointer_hover_and_press(void) {
     return 1;
 }
 
+/* What a frame draws of switch 40: its knob's left edge (-1 for none), and the knob's, the
+   track's and the track edge's colours (0 for no edge). */
+typedef struct {
+    float knob;
+    uint32_t dot;
+    uint32_t track;
+    uint32_t edge;
+} SwitchLook;
+
+static SwitchLook switch_look(const NkUiDrawList *draw, NkUiId id) {
+    const NkUiId track = nk_ui_child_id(id, 4u);
+    SwitchLook look = {-1.0f, 0u, 0u, 0u};
+    for (uint32_t i = 0u; draw != NULL && i < draw->ncmd; ++i) {
+        const NkUiDrawCmd *cmd = &draw->cmd[i];
+        if (cmd->element_id == nk_ui_child_id(track, 1u) && cmd->kind == NK_UI_DRAW_RECTANGLE) {
+            look.knob = cmd->bounds[0];
+            look.dot = cmd->rgba_pm;
+        } else if (cmd->element_id == track) {
+            if (cmd->kind == NK_UI_DRAW_RECTANGLE) look.track = cmd->rgba_pm;
+            if (cmd->kind == NK_UI_DRAW_BORDER) look.edge = cmd->rgba_pm;
+        }
+    }
+    return look;
+}
+
+/* Switch 40, its state `on`, drawn at `now`; shown false draws a frame without it. */
+static SwitchLook draw_switch(NkUi *ui, double now, bool on, bool shown) {
+    nk_ui_begin(ui, now);
+    if (shown) (void)nk_ui_toggle(ui, 40u, NULL, on, 0u);
+    return switch_look(nk_ui_end(ui), 40u);
+}
+
+static float draw_switch_knob(NkUi *ui, double now, bool on) {
+    return draw_switch(ui, now, on, true).knob;
+}
+
+/* #5338: a switch's knob slides to its new end over NK_UI_MOTION_FAST instead of jumping, and
+   the colours follow it; a switch that first appears, one that stands for something else, and
+   any under Reduce motion, is at its end at once. */
+static int test_switch_slides(void) {
+    NkUiTextBackend fixed = nk_ui_text_fixed();
+    NkUiConfig config;
+    NkUiPrefs prefs;
+    NkUi *ui;
+    SwitchLook off;
+    SwitchLook on;
+    SwitchLook half;
+    float before;
+    memset(&config, 0, sizeof(config));
+    config.host = NK_UI_HOST_LAUNCHER;
+    config.text = &fixed;
+    ui = nk_ui_create(&config);
+    CHECK(ui != NULL, "create switch context");
+    set_test_window(ui);
+    (void)draw_switch(ui, 10.0, false, true);
+    off = draw_switch(ui, 10.01, false, true);
+    CHECK(off.knob >= 0.0f && off.edge != 0u && !nk_ui_in_motion(ui), "an Off switch rests at its start");
+    CHECK(draw_switch_knob(ui, 10.02, true) == off.knob && nk_ui_in_motion(ui),
+          "turned On, the knob starts from where it was");
+    half = draw_switch(ui, 10.02 + NK_UI_MOTION_FAST / 2.0, true, true);
+    CHECK(half.knob > off.knob && nk_ui_in_motion(ui), "half way, the knob is on its way");
+    on = draw_switch(ui, 10.02 + NK_UI_MOTION_FAST * 2.0, true, true);
+    CHECK(on.knob > half.knob && on.edge == 0u && !nk_ui_in_motion(ui), "then it rests at the On end");
+    CHECK(fabsf(half.knob - (off.knob + (on.knob - off.knob) * 0.875f)) <= 0.5f,
+          "half the time takes it seven eighths of the way: Clay's ease-out");
+    CHECK(half.dot != off.dot && half.dot != on.dot, "half way, the knob's colour is between its ends'");
+    CHECK(half.track != off.track && half.track != on.track,
+          "half way, the track's colour is between its ends'");
+    CHECK(half.edge != 0u && half.edge != off.edge && half.edge != half.track,
+          "half way, the track's edge is between its own colour and the track's");
+    /* Turned back in mid-slide, the knob turns from where it is. */
+    (void)draw_switch(ui, 11.0, false, true);
+    before = draw_switch_knob(ui, 11.0 + NK_UI_MOTION_FAST * 0.2, false);
+    CHECK(before > off.knob && before < on.knob, "turned Off, it slides back");
+    CHECK(draw_switch_knob(ui, 11.0 + NK_UI_MOTION_FAST * 0.2, true) == before && nk_ui_in_motion(ui),
+          "turned On again in mid-slide, it starts from where it was");
+    CHECK(draw_switch_knob(ui, 12.0, true) == on.knob && !nk_ui_in_motion(ui), "and rests at On");
+    CHECK(draw_switch_knob(ui, 12.5, false) == on.knob && draw_switch_knob(ui, 12.5, true) == on.knob,
+          "changed and changed back at one time, it stays where it was");
+    CHECK(draw_switch_knob(ui, 13.0, true) == on.knob && !nk_ui_in_motion(ui), "and rests there");
+    /* Off the page for a frame, then back in the other state. */
+    (void)draw_switch(ui, 13.1, false, false);
+    CHECK(draw_switch_knob(ui, 13.2, false) == off.knob && !nk_ui_in_motion(ui),
+          "a switch that comes back is at its end at once");
+    memset(&prefs, 0, sizeof(prefs));
+    prefs.reduce_motion = true;
+    nk_ui_set_prefs(ui, &prefs);
+    CHECK(draw_switch_knob(ui, 14.0, true) == on.knob && !nk_ui_in_motion(ui),
+          "Reduce motion: the knob is at its new end in the first frame");
+    nk_ui_destroy(ui);
+    /* A switch that first appears On is drawn at its end. */
+    ui = nk_ui_create(&config);
+    CHECK(ui != NULL, "create a second switch context");
+    set_test_window(ui);
+    CHECK(draw_switch_knob(ui, 20.0, true) == on.knob && !nk_ui_in_motion(ui),
+          "a switch that first appears On is at its end at once");
+    nk_ui_destroy(ui);
+    return 1;
+}
+
 /* A button's hover fill eases in over NK_UI_MOTION_FAST: half way through it
    is neither the resting fill nor the hover fill, and nk_ui says it is still
    moving; then it is the hover fill and still. Reduce motion cuts it. */
@@ -1520,8 +1624,11 @@ static int drawn_text_top(NkUi *ui, NkUiId id) {
     return y0;
 }
 
-/* The draw list of the last scroll-list frame. */
+/* When the scroll-list frames are drawn, and the draw list of the last one. */
+static double g_scroll_now = 37.0;
 static const NkUiDrawList *g_scroll_list;
+/* Whether those frames float a modal card with one button (71) over the list. */
+static bool g_scroll_card;
 
 /* Ten 44 px rows (ids 40 to 49) in a 100 px scroll container (id 30) at the
    window's top left. Returns the row activated this frame, or 0. */
@@ -1540,13 +1647,18 @@ static NkUiId draw_scroll_list(NkUi *ui, bool *wheel_left) {
     list.height = (NkUiSizing){NK_UI_SIZE_FIXED, 100.0f, 0.0f, 0.0f};
     list.direction = NK_UI_LAYOUT_COLUMN;
     list.scroll = true;
-    nk_ui_begin(ui, 37.0);
+    nk_ui_begin(ui, g_scroll_now);
     if (wheel_left != NULL) *wheel_left = nk_ui_take_event(ui, NK_UI_EV_WHEEL, &dir);
     if (nk_ui_begin_container(ui, 1u, &root, NULL)) {
         if (nk_ui_begin_container(ui, 30u, &list, NULL)) {
             for (id = 40u; id < 50u; ++id) {
-                if (nk_ui_button(ui, id, "Row", NK_UI_BUTTON_GROW)) activated = id;
+                if (nk_ui_button(ui, id, "Row", NK_UI_BUTTON_GROW |
+                                 (g_scroll_card ? NK_UI_BUTTON_DISABLED : 0u))) activated = id;
             }
+            nk_ui_end_container(ui);
+        }
+        if (g_scroll_card && nk_ui_dialog_begin(ui, 70u, 200.0f)) {
+            if (nk_ui_button(ui, 71u, "Card", 0u)) activated = 71u;
             nk_ui_end_container(ui);
         }
         nk_ui_end_container(ui);
@@ -1601,8 +1713,17 @@ static int test_scroll_container(void) {
     CHECK(!wheel_left && scroll_offset(ui) == 48.0f && nk_ui_scroll_in_motion(ui),
           "a wheel notch over the list scrolls it 48 px and is not left for the screen");
     CHECK(drawn_text_top(ui, 45u) == top - 48, "the rows are drawn 48 px higher");
+    CHECK(nk_ui_scrolled_by_player(ui, 30u) && !nk_ui_scrolled_by_player(ui, 1u),
+          "the wheel's move is the player's, and only for the list it moved");
     (void)draw_scroll_list(ui, NULL);
     CHECK(scroll_offset(ui) == 48.0f && !nk_ui_scroll_in_motion(ui), "and stay there");
+    CHECK(!nk_ui_scrolled_by_player(ui, 30u), "a frame with no input moved nothing of the player's");
+    nk_ui_scroll_to(ui, 30u, 96.0f);
+    (void)draw_scroll_list(ui, NULL);
+    CHECK(scroll_offset(ui) == 96.0f && !nk_ui_scrolled_by_player(ui, 30u),
+          "nk_ui_scroll_to moves the list, and that is not the player's scrolling");
+    nk_ui_scroll_to(ui, 30u, 48.0f);
+    (void)draw_scroll_list(ui, NULL);
     push_wheel(ui, 400.0f, 300.0f, NK_UI_DIR_DOWN);
     (void)draw_scroll_list(ui, &wheel_left);
     CHECK(wheel_left && scroll_offset(ui) == 48.0f, "a wheel elsewhere stays for the screen");
@@ -1654,6 +1775,227 @@ static int test_scroll_container(void) {
     (void)draw_scroll_list(ui, NULL);
     CHECK(drawn_text_top(ui, 45u) == top - 200 && scroll_offset(ui) == 200.0f,
           "a container starts where nk_ui_scroll_to asked");
+    nk_ui_destroy(ui);
+    return 1;
+}
+
+static void push_stick(NkUi *ui, float push) {
+    NkUiEvent event;
+    memset(&event, 0, sizeof(event));
+    event.type = NK_UI_EV_SCROLL;
+    event.y = push;
+    nk_ui_push_event(ui, &event);
+}
+
+/* A scroll-list frame dt seconds after the last. */
+static float stick_frame(NkUi *ui, double dt) {
+    g_scroll_now += dt;
+    (void)draw_scroll_list(ui, NULL);
+    return scroll_offset(ui);
+}
+
+/* #5337: the right stick scrolls the list, faster the further it is pushed, for as long as it
+   is held, and moves no focus; the next move brings the focused row back into view. */
+static int test_right_stick_scrolls(void) {
+    NkUiTextBackend fixed = nk_ui_text_fixed();
+    NkUiConfig config;
+    NkUi *ui;
+    float at;
+    int frame;
+    memset(&config, 0, sizeof(config));
+    config.host = NK_UI_HOST_LAUNCHER;
+    config.text = &fixed;
+    ui = nk_ui_create(&config);
+    CHECK(ui != NULL, "create stick context");
+    set_test_window(ui);
+    g_scroll_now = 100.0;
+    for (frame = 0; frame < 3; ++frame) (void)stick_frame(ui, 0.01);
+    CHECK(nk_ui_focused(ui) == 40u, "the first row starts focused");
+    push_stick(ui, 1.0f);
+    at = stick_frame(ui, 0.01);
+    CHECK(at > 11.5f && at < 12.5f && nk_ui_scroll_in_motion(ui) &&
+              nk_ui_scrolled_by_player(ui, 30u),
+          "a full push scrolls 1200 px a second, and that is the player's scrolling");
+    at = stick_frame(ui, 0.01);
+    CHECK(at > 23.5f && at < 24.5f, "and goes on while the stick is held");
+    push_stick(ui, 0.5f);
+    at = stick_frame(ui, 0.01);
+    CHECK(at > 29.5f && at < 30.5f, "half a push scrolls half as fast");
+    at = stick_frame(ui, 0.0);
+    CHECK(at < 30.5f && nk_ui_scroll_in_motion(ui),
+          "a held stick asks for the next frame even when no time passed");
+    push_stick(ui, 0.0f);
+    at = stick_frame(ui, 0.01);
+    CHECK(at < 30.5f && !nk_ui_scroll_in_motion(ui), "at rest it scrolls nothing");
+    push_stick(ui, 1.0f);
+    at = stick_frame(ui, 30.0);
+    CHECK(at > 89.0f && at < 91.0f, "the frame after an idle wait does not jump");
+    for (frame = 0; frame < 40; ++frame) at = stick_frame(ui, 0.01);
+    CHECK(at == 340.0f && !nk_ui_scroll_in_motion(ui), "it stops at the end of the list");
+    CHECK(nk_ui_focused(ui) == 40u, "the stick moved no focus");
+    push_stick(ui, 0.0f);
+    push_nav(ui, NK_UI_DIR_DOWN);
+    (void)stick_frame(ui, 0.01);
+    CHECK(nk_ui_focused(ui) == 41u && scroll_offset(ui) <= 44.0f,
+          "the next move brings the focused row back into view");
+
+    /* A card over the list has the stick: the page behind it stays. */
+    g_scroll_card = true;
+    for (frame = 0; frame < 3; ++frame) at = stick_frame(ui, 0.01);
+    CHECK(nk_ui_focused(ui) == 71u, "the card has the focus");
+    push_stick(ui, 1.0f);
+    for (frame = 0; frame < 3; ++frame) (void)stick_frame(ui, 0.01);
+    CHECK(scroll_offset(ui) == at, "the stick scrolls no page behind a card");
+    g_scroll_card = false;
+    g_scroll_now = 37.0;
+    nk_ui_destroy(ui);
+    return 1;
+}
+
+/* A tab (20), a short scrolling box (32) and a scrolling page (31) that holds a scrolling list
+   (30) and more buttons. */
+static void stick_page_frame(NkUi *ui) {
+    static const struct { NkUiId id; float height; NkUiId first; NkUiId count; } box[3] = {
+        {32u, 50.0f, 80u, 4u}, {31u, 200.0f, 60u, 6u}, {30u, 100.0f, 40u, 5u}};
+    NkUiLayout layout;
+    NkUiId id;
+    int i;
+    memset(&layout, 0, sizeof(layout));
+    layout.width = (NkUiSizing){NK_UI_SIZE_GROW, 0.0f, 0.0f, 0.0f};
+    layout.height = (NkUiSizing){NK_UI_SIZE_GROW, 0.0f, 0.0f, 0.0f};
+    layout.direction = NK_UI_LAYOUT_COLUMN;
+    g_scroll_now += 0.01;
+    nk_ui_begin(ui, g_scroll_now);
+    if (nk_ui_begin_container(ui, 1u, &layout, NULL)) {
+        (void)nk_ui_button(ui, 20u, "Tab", 0u);
+        layout.scroll = true;
+        for (i = 0; i < 3; ++i) {
+            layout.height = (NkUiSizing){NK_UI_SIZE_FIXED, box[i].height, 0.0f, 0.0f};
+            if (!nk_ui_begin_container(ui, box[i].id, &layout, NULL)) break;
+            if (box[i].id == 31u) continue; /* the list is inside the page */
+            for (id = 0u; id < box[i].count; ++id) {
+                (void)nk_ui_button(ui, box[i].first + id, "Row", NK_UI_BUTTON_GROW);
+            }
+            nk_ui_end_container(ui);
+        }
+        for (id = 0u; id < box[1].count; ++id) {
+            (void)nk_ui_button(ui, box[1].first + id, "Row", NK_UI_BUTTON_GROW);
+        }
+        nk_ui_end_container(ui);
+        nk_ui_end_container(ui);
+    }
+    (void)nk_ui_end(ui);
+}
+
+static float offset_of(const NkUi *ui, NkUiId id, float *max) {
+    NkUiScrollState state = {0.0f, 0.0f, 0.0f};
+    (void)nk_ui_scroll_state(ui, id, &state);
+    if (max != NULL) *max = state.max_offset;
+    return state.offset;
+}
+
+/* #5337: what the right stick scrolls: the list around the focus, then the page around that
+   list; with the focus in neither, the largest container. Dropped input lets it go. */
+static int test_right_stick_picks_its_container(void) {
+    NkUiTextBackend fixed = nk_ui_text_fixed();
+    NkUiConfig config;
+    NkUi *ui;
+    float list_max;
+    float page_max;
+    float page;
+    int frame;
+    memset(&config, 0, sizeof(config));
+    config.host = NK_UI_HOST_LAUNCHER;
+    config.text = &fixed;
+    ui = nk_ui_create(&config);
+    CHECK(ui != NULL, "create stick page context");
+    set_test_window(ui);
+    g_scroll_now = 200.0;
+    for (frame = 0; frame < 3; ++frame) stick_page_frame(ui);
+    nk_ui_focus(ui, 40u);
+    for (frame = 0; frame < 3; ++frame) stick_page_frame(ui);
+    (void)offset_of(ui, 30u, &list_max);
+    (void)offset_of(ui, 31u, &page_max);
+    CHECK(nk_ui_focused(ui) == 40u && list_max > 50.0f && page_max > 50.0f,
+          "focus in a list inside a page, both longer than their room");
+    push_stick(ui, 1.0f);
+    stick_page_frame(ui);
+    stick_page_frame(ui);
+    CHECK(offset_of(ui, 30u, NULL) > 0.0f && offset_of(ui, 31u, NULL) == 0.0f,
+          "the list around the focus scrolls first");
+    for (frame = 0; frame < 100; ++frame) stick_page_frame(ui);
+    CHECK(offset_of(ui, 30u, NULL) == list_max && offset_of(ui, 31u, NULL) == page_max,
+          "at its end it hands on to the page");
+    push_stick(ui, 0.0f);
+    nk_ui_focus(ui, 20u);
+    for (frame = 0; frame < 3; ++frame) stick_page_frame(ui);
+    push_stick(ui, -1.0f);
+    stick_page_frame(ui);
+    stick_page_frame(ui);
+    page = offset_of(ui, 31u, NULL);
+    CHECK(nk_ui_focused(ui) == 20u && page < page_max && page > 0.0f &&
+              offset_of(ui, 32u, NULL) == 0.0f && offset_of(ui, 30u, NULL) == list_max,
+          "with the focus on the tab, the largest container scrolls");
+    push_stick(ui, 1.0f);
+    nk_ui_drop_input(ui);
+    stick_page_frame(ui);
+    CHECK(offset_of(ui, 31u, NULL) == page, "dropped input lets the stick go");
+    g_scroll_now = 37.0;
+    nk_ui_destroy(ui);
+    return 1;
+}
+
+/* The owner's Online and developer page: a click on BACK, held for a normal 200 ms or more,
+   did nothing, because the press focused BACK and its focus ring (a few px past the card's
+   edge) scrolled the page, and that scrolling counted as a drag that cancels the click. Only
+   the pointer's own travel past the slop is a drag, so a held
+   click fires on its release. */
+static int test_held_click_is_not_a_drag(void) {
+    NkUiTextBackend fixed = nk_ui_text_fixed();
+    NkUiConfig config;
+    NkUi *ui;
+    NkUiId activated = 0u;
+    int frame;
+    memset(&config, 0, sizeof(config));
+    config.host = NK_UI_HOST_LAUNCHER;
+    config.text = &fixed;
+    ui = nk_ui_create(&config);
+    CHECK(ui != NULL, "create held-click context");
+    set_test_window(ui);
+    for (frame = 0; frame < 3; ++frame) (void)draw_scroll_list(ui, NULL);
+    /* Row 46 sits exactly at the list's top: its focus ring is cut there. */
+    nk_ui_scroll_to(ui, 30u, 264.0f);
+    for (frame = 0; frame < 3; ++frame) (void)draw_scroll_list(ui, NULL);
+    CHECK(scroll_offset(ui) == 264.0f, "row 46 starts at the top of the list");
+    push_pointer(ui, 50.0f, 10.0f, true);
+    for (frame = 0; frame < 30; ++frame) {
+        activated = draw_scroll_list(ui, NULL);
+        CHECK(activated == 0u, "a press alone activates nothing");
+    }
+    CHECK(nk_ui_focused(ui) == 46u, "the press focused row 46");
+    push_pointer(ui, 50.0f, 10.0f, false);
+    for (frame = 0; frame < 3 && activated == 0u; ++frame) activated = draw_scroll_list(ui, NULL);
+    CHECK(activated == 46u, "a click held for 30 frames still fires on its release");
+
+    /* A few px of the hand's own jitter while held is still a click; past the slop it is a drag. */
+    push_pointer(ui, 50.0f, 10.0f, true);
+    (void)draw_scroll_list(ui, NULL);
+    push_pointer(ui, 52.0f, 13.0f, true);
+    (void)draw_scroll_list(ui, NULL);
+    push_pointer(ui, 52.0f, 13.0f, false);
+    activated = 0u;
+    for (frame = 0; frame < 3 && activated == 0u; ++frame) activated = draw_scroll_list(ui, NULL);
+    CHECK(activated == 46u, "a click that moved a few px while held still fires");
+    push_pointer(ui, 50.0f, 10.0f, true);
+    (void)draw_scroll_list(ui, NULL);
+    push_pointer(ui, 50.0f, 22.0f, true);
+    (void)draw_scroll_list(ui, NULL);
+    push_pointer(ui, 50.0f, 10.0f, true);
+    (void)draw_scroll_list(ui, NULL);
+    push_pointer(ui, 50.0f, 10.0f, false);
+    activated = 0u;
+    for (frame = 0; frame < 3 && activated == 0u; ++frame) activated = draw_scroll_list(ui, NULL);
+    CHECK(activated == 0u, "a pointer that went past the slop while held was a drag, no click");
     nk_ui_destroy(ui);
     return 1;
 }
@@ -1714,6 +2056,64 @@ static int test_modal_card_floats(void) {
     push_pointer(ui, 600.0f, 20.0f, false);
     (void)draw_modal_page(ui, true);
     CHECK(nk_ui_hovered(ui, 60u), "the page beside the card is still the pointer's");
+    nk_ui_destroy(ui);
+    return 1;
+}
+
+/* A 100 px scrolling column (80) of ten rows that opts in to the page scroll bar, with a
+   dialog card (70) as wide as the window floating over it. */
+static const NkUiDrawList *draw_scroll_bar_page(NkUi *ui) {
+    NkUiLayout layout;
+    memset(&layout, 0, sizeof(layout));
+    layout.width = (NkUiSizing){NK_UI_SIZE_GROW, 0.0f, 0.0f, 0.0f};
+    layout.height = (NkUiSizing){NK_UI_SIZE_FIXED, 100.0f, 0.0f, 0.0f};
+    layout.direction = NK_UI_LAYOUT_COLUMN;
+    layout.scroll = true;
+    layout.scroll_bar = true;
+    nk_ui_begin(ui, 37.0);
+    if (nk_ui_begin_container(ui, 80u, &layout, NULL)) {
+        for (NkUiId id = 81u; id < 91u; ++id) (void)nk_ui_button(ui, id, "Row", NK_UI_BUTTON_GROW);
+        if (nk_ui_dialog_begin(ui, 70u, 640.0f)) {
+            (void)nk_ui_button(ui, 71u, "Card", 0u);
+            nk_ui_end_container(ui);
+        }
+        nk_ui_end_container(ui);
+    }
+    return nk_ui_end(ui);
+}
+
+/* #5006: a dialog draws over a page's scroll bar. The bar is painted as its container's
+   scissor closes, so it sits on its own page and under every floating card. */
+static int test_dialog_draws_over_page_scroll_bar(void) {
+    NkUiTextBackend fixed = nk_ui_text_fixed();
+    NkUiConfig config;
+    NkUi *ui;
+    const NkUiDrawList *draw = NULL;
+    const NkUiId thumb = nk_ui_child_id(80u, NK_UI_SCROLLBAR_THUMB_PART);
+    uint32_t thumb_at = UINT32_MAX;
+    uint32_t card_at = UINT32_MAX;
+    memset(&config, 0, sizeof(config));
+    config.host = NK_UI_HOST_LAUNCHER;
+    config.text = &fixed;
+    ui = nk_ui_create(&config);
+    CHECK(ui != NULL, "create scroll bar context");
+    set_test_window(ui);
+    for (int frame = 0; frame < 3; ++frame) draw = draw_scroll_bar_page(ui);
+    CHECK(draw != NULL, "scroll bar page drawn");
+    for (uint32_t i = 0u; i < draw->ncmd; ++i) {
+        const NkUiDrawCmd *cmd = &draw->cmd[i];
+        if (cmd->kind != NK_UI_DRAW_RECTANGLE) continue;
+        if (cmd->element_id == thumb && thumb_at == UINT32_MAX) thumb_at = i;
+        if (cmd->element_id == 70u && card_at == UINT32_MAX) card_at = i;
+    }
+    CHECK(thumb_at != UINT32_MAX && card_at != UINT32_MAX,
+          "the page draws its scroll bar thumb and the dialog its card");
+    CHECK(card_at > thumb_at, "the dialog's card is drawn after the scroll bar, over it");
+    CHECK(draw->cmd[card_at].bounds[0] < draw->cmd[thumb_at].bounds[2] &&
+              draw->cmd[card_at].bounds[2] > draw->cmd[thumb_at].bounds[0] &&
+              draw->cmd[card_at].bounds[1] < draw->cmd[thumb_at].bounds[3] &&
+              draw->cmd[card_at].bounds[3] > draw->cmd[thumb_at].bounds[1],
+          "the card covers the bar");
     nk_ui_destroy(ui);
     return 1;
 }
@@ -3670,11 +4070,14 @@ int main(int argc, char **argv) {
         !test_draw_list_digest() || !test_app_icon() ||
         !test_display_text_rules() || !test_list_lines() || !test_layout_error_kinds() ||
         !test_layout_errors_reported() || !test_pointer_hover_and_press() ||
-        !test_pointer_respects_clip() || !test_scroll_container() ||
+        !test_pointer_respects_clip() || !test_scroll_container() || !test_right_stick_scrolls() ||
+        !test_right_stick_picks_its_container() ||
+        !test_held_click_is_not_a_drag() ||
         !test_draw_clips_nest() || !test_draw_text_runs_reused() ||
-        !test_modal_card_floats() || !test_focus_ring_floats() ||
+        !test_modal_card_floats() || !test_dialog_draws_over_page_scroll_bar() ||
+        !test_focus_ring_floats() ||
         !test_focus_ring_moves() || !test_focus_ring_waits_for_keys_after_touch() ||
-        !test_prompt_bar_is_tappable_in_touch_mode() || !test_hover_fill_eases() || !test_tab_rule_slides() ||
+        !test_prompt_bar_is_tappable_in_touch_mode() || !test_hover_fill_eases() || !test_switch_slides() || !test_tab_rule_slides() ||
         !test_wait_follows_motion() || !test_art_fades_in() ||
         !test_backdrop_rests_and_fades() ||
         !test_layout_debug() || !test_pointer_state_once_a_frame() ||

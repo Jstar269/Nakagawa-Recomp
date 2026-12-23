@@ -105,6 +105,16 @@ typedef struct {
 typedef bool (*NkUiClayPaint)(void *user, void *data, NkUiRect rect, float density,
                               uint32_t element_id);
 
+/* Called when a scroll container's clip closes, with its viewport rect
+   (logical px), right before the scissor ends. */
+typedef bool (*NkUiClayScissorEnd)(void *user, NkUiId id, NkUiRect viewport,
+                                   float density);
+
+/* A 64-bit digest of what one command draws, wherever it stands in its list: its kind, box,
+   clip and colour, its own vertices, and its text, image or waves as nk_ui_draw_list_digest
+   counts them. `list` must be valid (nk_ui_draw_list_valid) and `index` inside it. */
+uint64_t nk_ui_draw_command_digest(const NkUiDrawList *list, uint32_t index);
+
 void nk_ui_draw_buffer_reset(NkUiDrawBuffer *buffer);
 void nk_ui_draw_buffer_destroy(NkUiDrawBuffer *buffer);
 bool nk_ui_draw_add_rect(NkUiDrawBuffer *buffer, NkUiRect rect, float density,

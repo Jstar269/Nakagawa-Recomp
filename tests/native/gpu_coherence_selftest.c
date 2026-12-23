@@ -567,7 +567,7 @@ int main(int argc, char **argv) {
 #endif
 #if !defined(SR_GPU_ACE_SELFTEST) && !defined(SR_GPU_TEXSCALE_SELFTEST) && !defined(SR_GPU_MIPS_SELFTEST)
     /* Ace Mode off (A2, src/rt/ace.h): every cell above ran with no anisotropic sampler,
-     * and the texture pool kept its MAX_TEX sets. */
+     * and the texture pool kept one set per cache entry. */
     {
         GeGpuAceStats ace;
         gegpu_ace_stats(&ace);
@@ -582,6 +582,15 @@ int main(int argc, char **argv) {
     }
 #endif
     gegpu_shutdown();
+#ifdef SR_GPU_COHERENCE_SELFTEST
+    {
+        const int held = gegpu_selftest_init_left();
+        if (held) {
+            fprintf(stderr, "gpu coherence selftest: FAIL %d objects are still held after gegpu_shutdown\n", held);
+            ok = 0;
+        }
+    }
+#endif
     sdl3vk_shutdown();
     free(arena);
     if (!validation_clean()) ok = 0;

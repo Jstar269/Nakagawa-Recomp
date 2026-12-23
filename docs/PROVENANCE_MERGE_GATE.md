@@ -532,10 +532,13 @@ that does not execute a single byte of candidate code.
 
 **3. Required status check — do not add it.**
 
-The gate ships in **observation mode**. It runs on every pull request, fails
-closed, and publishes its findings, but it is deliberately **not** a required
-status check and must not be described as enforcement. It runs in the upstream
-repository only (matched by its ID or name, `tools/provenance_mode.py`); a fork,
+The gate's context is deliberately **not** a required status check. It runs on
+every pull request, fails closed, and publishes its findings. A failed
+attestation still blocks the merge: the ruleset requires the Trusted CI verdict,
+which passes only when this job succeeded at the exact head (below). Against an
+author who attacks the check itself that is not yet tamper-proof
+([what must not be claimed](#what-may-safely-merge-now-and-what-must-not-be-claimed)).
+It runs in the upstream repository only (matched by its ID or name, `tools/provenance_mode.py`); a fork,
 which has no access to the private authority, runs the `Fork provenance check`
 job of the same workflow instead ([FORKING.md](FORKING.md)).
 

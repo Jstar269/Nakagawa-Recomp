@@ -1,0 +1,109 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 the Nakagawa Recomp authors
+
+#ifndef ISO_INTERNAL_H
+#define ISO_INTERNAL_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "iso.h"
+
+#ifndef ISO_PUBLIC_IMPL
+#include "../core/nk_types.h"
+
+#ifndef SECTOR_SIZE
+#define SECTOR_SIZE 2048
+#endif
+#ifndef NK_ISO_MAX_DIR_BYTES
+#define NK_ISO_MAX_DIR_BYTES (512u * 1024u)
+#endif
+
+static inline uint32_t read_le32(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static inline uint32_t read_be32(const uint8_t *p) {
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+}
+
+typedef struct NkIsoReader {
+    FILE *f;
+    uint64_t file_size;
+    uint32_t root_lba;
+    uint32_t root_size;
+    uint16_t volume_sequence;
+    char volume_id[33];
+    uint64_t directory_bytes_read;
+} NkIsoReader;
+
+typedef struct {
+    uint32_t lba, size;
+} NkIsoExtent;
+
+typedef struct {
+    char name[256];
+    size_t len;
+    bool more_name, link, more_link, more_component;
+} NkIsoRockRidge;
+#endif
+
+/* An entry owns its sections until a successful lookup takes a copy for
+ * an open file. The first LBA stays physical for directory stat callers. */
+typedef struct {
+    IsoDirEntry info;
+    char original[256];
+    char alternate[256];
+    NkIsoExtent child, joliet_child;
+    NkIsoExtent *sections;
+    size_t count, capacity;
+    bool rr_name, supplementary;
+} IsoMember;
+
+typedef struct {
+    IsoMember *members;
+    size_t count, capacity;
+} IsoDirectory;
+
+typedef struct {
+    NkIsoExtent *sections;
+    size_t count;
+    uint32_t size;
+} IsoMap;
+
+void iso_lock(void);
+void iso_unlock(void);
+#define ISO_LOCK()   iso_lock()
+#define ISO_UNLOCK() iso_unlock()
+
+extern NkIsoReader *iso_reader;
+#define s_reader iso_reader
+
+IsoMember *iso_append(IsoDirectory *dir);
+const IsoMap *iso_map(uint32_t token);
+bool iso_system_use(const uint8_t *r, bool root_dot, bool dot, NkIsoRockRidge *rr);
+bool iso_add_section(IsoMember *m, NkIsoExtent part, bool more);
+void iso_primary_name(const char *original, char *out);
+
+uint16_t iso_volume_sequence(const uint8_t *p);
+bool iso_refuse(const char *reason);
+bool iso_span(const NkIsoReader *reader, NkIsoExtent extent);
+bool iso_joliet_name(const uint8_t *p, size_t bytes, char *out, size_t cap);
+NkResult iso_read_directory(NkIsoReader *reader, uint32_t dir_lba, uint32_t dir_size,
+                            uint8_t **out_buf);
+
+#ifndef ISO_PUBLIC_IMPL
+#define nk_iso_volume_sequence iso_volume_sequence
+#define nk_iso_refuse iso_refuse
+#define nk_iso_span iso_span
+#define nk_iso_joliet_name iso_joliet_name
+#define nk_iso_read_directory iso_read_directory
+#endif
+
+bool iso_load_tree(IsoDirectory *dir, NkIsoExtent extent, bool joliet, const char *path);
+
+#endif

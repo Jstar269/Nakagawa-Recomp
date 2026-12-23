@@ -283,6 +283,14 @@ void     sr_perf_ge_frontend_profile(SrPerfGeFrontendStage stage, uint64_t sampl
 void     sr_perf_present_submit(void);
 void     sr_perf_present_wait(uint64_t started_ns);
 void     sr_perf_present_done(uint64_t started_ns, int result);
+/* The parts of a present (#4815), each from a sr_perf_now_ns() stamp taken before the call:
+ * the swapchain acquire and vkQueuePresentKHR. The fence waits are sr_perf_present_wait. They
+ * only add to the PERF_PACING line; the present's total above is unchanged. */
+void     sr_perf_present_acquire(uint64_t started_ns);
+void     sr_perf_present_queue(uint64_t started_ns);
+/* One VBLANK wait that blocked (#4656): owed_episodes is how many VBLANKs its own service point
+ * delivered before the thread registered (0 when none was owed). Counts only. */
+void     sr_perf_vblank_wait(uint32_t owed_episodes);
 void     sr_perf_present_skip(void);
 /* A game frame the presenter returned not shown because the presentation engine could not take it
  * without waiting (SDL3VK_PRESENT_DISPLAY_BUSY); kept apart from the output-cap skips above. */
@@ -407,6 +415,12 @@ void     sr_perf_get_hud_metrics(double *out_fps, double *out_frame_ms, double *
 /* New game frames per second and the mean VBLANKs from one new frame to the next (0 until two
  * new frames were seen); out_fps above counts every present, re-presents included. */
 void     sr_perf_get_hud_frames(double *out_game_fps, double *out_vblanks_per_frame);
+#if defined(SR_SDL3VK) || defined(SR_PROFILER_SELFTEST) || defined(SR_PERF_HUD_CLIENT)
+/* Guest thread publishes the timing package's cumulative count, kept wider than its 32-bit
+ * counter; the HUD samples it with host time. */
+void     sr_perf_hud_publish_updates(int active, uint64_t count);
+int      sr_perf_hud_updates_text(char *out, size_t cap);
+#endif
 
 #ifdef __cplusplus
 }

@@ -208,7 +208,7 @@ nothing here speaks to the correctness of the artwork pixels themselves.
 1. **Rejection of Premature HLE**:
    - No wholesale substitution of `libfont.prx` with stb_truetype.
    - Authentic Sony PGF fonts (`jpn0.pgf`) and guest module execution remain the primary path.
-   - PGD / console key material remains isolated from public checkouts.
+   - Console-bound key material remains isolated from public checkouts; a disc's PGD key comes from the game at run time.
 2. **Separation of Concerns**:
    - `src/player/`: Native SDL3 player application.
    - `tools/nk_core/`: Portable Python core orchestration library.

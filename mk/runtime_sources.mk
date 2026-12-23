@@ -37,7 +37,7 @@ endif
 ifeq ($(NK_TARGET_OS),windows)
 PLAYER_PLATFORM_SRC := src/core/nk_platform_win32.c
 PLAYER_PLATFORM_LIBS := -lshell32 -lole32 -luuid -ladvapi32
-PLAYER_EXTRA_LIBS   := $(PLAYER_PLATFORM_LIBS) -lwinhttp -lbcrypt
+PLAYER_EXTRA_LIBS   := $(PLAYER_PLATFORM_LIBS) -lwinhttp -lbcrypt -lws2_32
 PLAYER_PLAT_SOURCES := $(PLAYER_PLATFORM_SRC)
 # The Windows player is a GUI-subsystem program (-mwindows) so a double-click opens no console window;
 # main.c attaches to a parent terminal console or logs to the logs folder. The UI test binary keeps
@@ -70,12 +70,12 @@ TITLE_ICON_OBJ      = $(BUILD_DIR)/nakagawa_icon.o
 PLAYER_VULKAN_INC   := -I"$(VULKAN_SDK)/Include" -I"$(VULKAN_SDK)/include"
 PLAYER_VULKAN_LIB   :=
 EXE_EXT             := .exe
-# Post-link asset copy for the runtime `compile` link. On Windows this is the
-# existing PowerShell step, so the Windows link line stays byte-identical. On
-# Linux there is no SDL3.dll to stage and the runtime resolves font/ through
-# its own executable-anchored root, so the step is absent rather than emulated
-# by a second copy script. A missing asset is reported by the runtime itself
-# (font_load / data walk), never silently ignored here.
+# Post-link asset copy for the runtime `compile` link, which both `make compile` and a
+# player's package build run. On Windows this is the PowerShell step: the runtime DLLs and
+# the project fonts. A POSIX build has no DLL to stage, so its step copies only the project
+# fonts (PROJECT_FONT_FILES, mk/housekeeping.mk) into the build's font/ folder, where the
+# runtime looks for them beside its executable; a file missing from the generated set fails
+# the build. An Android library takes them from the APK (android/app/build.gradle.kts).
 ASSET_COPY_STEP     = $(POWERSHELL) -NoProfile -ExecutionPolicy Bypass -File tools/copy_build_assets.ps1 -BuildDir "$(BUILD_DIR)" -ProjectFontDir "$(PROJECT_FONT_GENERATED_DIR)" -Sdl3DllPath "$(SDL3_DLL)" $(ASSET_COPY_ARGS)
 else
 PLAYER_PLATFORM_SRC := src/core/nk_platform_posix.c
@@ -84,12 +84,14 @@ PLAYER_GUI_LDFLAGS  :=
 PLAYER_ICON_OBJ     :=
 TITLE_ICON_OBJ      :=
 # The nk_ui draw and wave code calls libm (exp, sinf); glibc keeps it out of libc.
-PLAYER_EXTRA_LIBS   := -lm
+# package_builder.c looks for the system's libcurl at run time (dlopen): libdl, which an
+# older glibc keeps apart too. Nothing links libcurl itself.
+PLAYER_EXTRA_LIBS   := -lm -ldl
 PLAYER_PLAT_SOURCES := $(PLAYER_PLATFORM_SRC)
 PLAYER_VULKAN_INC   := $(VULKAN_INC_FLAGS)
 PLAYER_VULKAN_LIB   :=
 EXE_EXT             :=
-ASSET_COPY_STEP     =
+ASSET_COPY_STEP     = $(if $(filter posix,$(NK_TARGET_OS)),mkdir -p "$(BUILD_DIR)/font" && cp $(foreach file,$(PROJECT_FONT_FILES),"$(PROJECT_FONT_GENERATED_DIR)/$(file)") "$(BUILD_DIR)/font/")
 endif
 
 RT_GE_O    := $(BUILD_DIR)/ge.o
@@ -144,11 +146,12 @@ RT_SRCS    := src/rt/recomp.c \
               src/core/nk_adhoc_relay.c \
               src/core/nk_adhoc_net.c \
               src/core/nk_adhoc_relay_client.c \
+              src/core/nk_adhoc_lan_host.c \
               src/rt/prx_loader.c \
               src/rt/sched.c \
               src/rt/sr_coro.c \
               $(ISO_BACKEND_SRC) \
-              $(PGD_BACKEND_SRC) \
+              $(PGD_BACKEND_SRC) $(PGD_CRYPTO_SRCS) \
               src/rt/mpeg.c \
               src/rt/psmf_producer.c \
               $(PGF_BACKEND_SRC) \

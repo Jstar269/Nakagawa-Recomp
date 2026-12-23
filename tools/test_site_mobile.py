@@ -5,9 +5,11 @@ The static checks need nothing but Python. They hold the site's reference rule, 
 the assembled site (every local
 ``src``, ``srcset`` or ``href`` names a file the site publishes, and so does every absolute link to the site
 itself, such as the share-card image), check that the canonical, ``og:url`` and ``og:image`` addresses spell the
-site's case-sensitive address as Pages serves it, that in-page anchors resolve, that the page loads nothing from
-another host but the showcase video's player (``VIDEO_EMBED``, embedded once at exactly that address), that the
-two copies of the dark colour tokens agree, and that the page keeps the owner's content decisions (``FORBIDDEN``).
+site's case-sensitive address as Pages serves it, that in-page anchors resolve, that the served HTML loads nothing from
+another host on load (the showcase video's YouTube player ``VIDEO_EMBED`` appears only in the inline click handler,
+behind a local poster image with alt text and a plain link to ``VIDEO_LINK``), that the
+two copies of the dark colour tokens agree, that the video poster's play triangle keeps 3:1 against its button on
+hover and keyboard focus in both themes, and that the page keeps the owner's content decisions (``FORBIDDEN``).
 
 The browser checks render the page in headless Chromium through Playwright, at three phone sizes and one desktop
 size, in four theme states: Auto with a light system, Auto with a dark system, Light picked on a dark system and
@@ -21,13 +23,14 @@ Dark picked on a light system. For each they check that
   button text on the accent included;
 - on phones, every control is at least 44 px tall, except links inside a sentence (the WCAG 2.5.8 inline
   exception);
-- every image loads and the page requests nothing outside its own site except the showcase video's YouTube player
-  (``VIDEO_EMBED``), which the tests block like everything else outside the site: tests never touch the internet.
+- every image loads and the page requests nothing outside its own site on load; clicking or activating the video
+  poster swaps in YouTube's player (``VIDEO_EMBED_AUTOPLAY``), which the tests block like everything else outside the
+  site: tests never touch the internet.
 
 Further tests drive the picker (it switches the whole page and is remembered), check that a remembered theme is in
 place before the first paint, that blocked storage falls back to Auto without errors, that reduced motion
-stops every animation and smooth scrolling, and that every keyboard focus stop draws a visible outline, apart from
-the video's player, which must be exactly one stop.
+stops every animation and smooth scrolling, that clicking or pressing Space on the video poster swaps in the player,
+and that every keyboard focus stop draws a visible outline.
 
 Without Playwright for Python or its Chromium, the browser tests SKIP; they never pass. The Pages workflow sets
 ``NK_SITE_TEST_REQUIRED=1``, which turns a missing tool into a failure.
@@ -89,9 +92,11 @@ EXCEPTIONS = (BAR, ".btn", '.theme button[aria-pressed="true"]', ".skip")
 # Content rules for this page: no hst-decomp mention, no "PSN download" wording, no
 # Hot Shots Tennis screenshot, and no review-draft text.
 FORBIDDEN = ("hst-decomp", "PSN", "hst-title-screen", "Draft for review")
-# The page's one embed from another site: the showcase video's player, embedded once in the opening section at
-# exactly this address (no other video, and no options such as autoplay).
+# The showcase video: the page links plainly to VIDEO_LINK and shows a local poster on load; clicking or activating
+# the poster swaps in YouTube's player at VIDEO_EMBED_AUTOPLAY.
+VIDEO_LINK = "https://youtu.be/mddOVOH1U6g"
 VIDEO_EMBED = "https://www.youtube-nocookie.com/embed/mddOVOH1U6g"
+VIDEO_EMBED_AUTOPLAY = VIDEO_EMBED + "?autoplay=1"
 # A region's background must be clearly of its theme (WCAG relative luminance).
 LIGHT_MIN_LUMINANCE = 0.6
 DARK_MAX_LUMINANCE = 0.05
@@ -119,12 +124,25 @@ class _Collector(html.parser.HTMLParser):
         self._capture: str | None = None
         self.head_order: list[str] = []
         self._in_head = False
+        self.poster_links: list[dict[str, str | None]] = []
+        self.poster_imgs: list[dict[str, str | None]] = []
+        self.plain_video_links: list[dict[str, str | None]] = []
+        self._in_video_link = False
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         attributes = dict(attrs)
         self.tags.append((tag, attributes))
         if attributes.get("id"):
             self.ids.add(str(attributes["id"]))
+        if tag == "a" and attributes.get("href") == VIDEO_LINK:
+            classes = str(attributes.get("class") or "").split()
+            if "video" in classes:
+                self.poster_links.append(attributes)
+                self._in_video_link = True
+            else:
+                self.plain_video_links.append(attributes)
+        elif tag == "img" and self._in_video_link:
+            self.poster_imgs.append(attributes)
         if tag == "head":
             self._in_head = True
         elif tag == "body":
@@ -136,6 +154,8 @@ class _Collector(html.parser.HTMLParser):
             (self.styles if tag == "style" else self.scripts).append("")
 
     def handle_endtag(self, tag: str) -> None:
+        if tag == "a":
+            self._in_video_link = False
         if tag == "head":
             self._in_head = False
         if tag == self._capture:
@@ -159,6 +179,27 @@ def _declarations(block: str) -> dict[str, str]:
     return {
         name: " ".join(value.split()) for name, value in re.findall(r"(--[\w-]+|color-scheme)\s*:\s*([^;]+);", block)
     }
+
+
+def _css_value(css: str, selector: str, prop: str) -> str | None:
+    """The value the last rule naming ``selector`` (whitespace-normalised) gives ``prop``, or None."""
+    wanted = " ".join(selector.split())
+    found = None
+    for selectors, body in re.findall(r"([^{}]+)\{([^{}]*)\}", re.sub(r"/\*.*?\*/", "", css, flags=re.S)):
+        if wanted in (" ".join(part.split()) for part in selectors.split(",")):
+            match = re.search(rf"(?:^|;)\s*{re.escape(prop)}\s*:\s*([^;]+)", body)
+            if match:
+                found = " ".join(match.group(1).split())
+    return found
+
+
+def _wcag_luminance(hex_colour: str) -> float:
+    def channel(value: int) -> float:
+        c = value / 255
+        return c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
+
+    r, g, b = (int(hex_colour[i : i + 2], 16) for i in (1, 3, 5))
+    return 0.2126 * channel(r) + 0.7152 * channel(g) + 0.0722 * channel(b)
 
 
 class SiteStaticTests(unittest.TestCase):
@@ -203,15 +244,14 @@ class SiteStaticTests(unittest.TestCase):
     def test_page_loads_nothing_from_another_host_but_the_video(self) -> None:
         collector = _parsed()
         problems = []
-        embeds: list[str] = []
         for tag, attrs in collector.tags:
             # srcdoc would replace the player, sandbox would break it for visitors (the tests block it, so they
             # can't see that), and ping sends a request to another host when a link is followed.
             for key in ("srcdoc", "sandbox", "ping"):
                 if key in attrs:
                     problems.append(f"<{tag} {key}>")
-            if tag == "iframe" and attrs.get("src") == VIDEO_EMBED and not str(attrs.get("title") or "").strip():
-                problems.append("the video's <iframe> has no title")
+            if tag == "iframe":
+                problems.append(f"unexpected <iframe> in served HTML: src={attrs.get('src')!r}")
             if tag == "script" and attrs.get("src"):
                 problems.append(f"external script {attrs['src']}")
             if tag == "link":
@@ -225,11 +265,11 @@ class SiteStaticTests(unittest.TestCase):
             if tag in ("img", "source", "iframe", "video", "audio", "embed", "object"):
                 for key in ("src", "srcset", "data"):
                     value = str(attrs.get(key) or "")
-                    if tag == "iframe" and key == "src" and value == VIDEO_EMBED:
-                        embeds.append(value)
-                        continue
                     if "://" in value or value.startswith("//"):
                         problems.append(f"<{tag} {key}={value!r}>")
+            for attr_key, attr_value in attrs.items():
+                if VIDEO_EMBED in str(attr_value or ""):
+                    problems.append(f"<{tag} {attr_key}> embeds {VIDEO_EMBED} in served HTML")
         css = "\n".join(collector.styles + [str(attrs.get("style") or "") for _tag, attrs in collector.tags])
         if "@import" in css or "@font-face" in css:
             problems.append("CSS @import or @font-face")
@@ -239,7 +279,22 @@ class SiteStaticTests(unittest.TestCase):
             if "://" in url or url.startswith("//")
         ]
         self.assertEqual(problems, [])
-        self.assertEqual(len(embeds), 1, "the showcase video's player, embedded exactly once")
+        scripts_text = "\n".join(collector.scripts)
+        self.assertIn(VIDEO_EMBED_AUTOPLAY, scripts_text, "the YouTube player address must be in the click handler")
+        allow_match = re.search(r'\bframe\.allow\s*=\s*"([^"]+)"', scripts_text)
+        self.assertIsNotNone(allow_match, "the click handler must set frame.allow")
+        assert allow_match
+        allow_tokens = [part.strip() for part in allow_match.group(1).split(";")]
+        self.assertIn("autoplay", allow_tokens, "the click handler's frame.allow must permit autoplay")
+        text_without_scripts = re.sub(r"<script\b[^>]*>.*?</script\b[^>]*>", "", _page_text(), flags=re.S | re.I)
+        self.assertNotIn(VIDEO_EMBED, text_without_scripts, "YouTube player address must appear only in the click handler")
+        self.assertEqual(len(collector.poster_links), 1, f"expected one video poster link to {VIDEO_LINK}")
+        self.assertGreaterEqual(len(collector.plain_video_links), 1, f"expected a plain link to {VIDEO_LINK}")
+        self.assertEqual(len(collector.poster_imgs), 1, "expected one local poster <img> inside the video poster link")
+        poster_img = collector.poster_imgs[0]
+        poster_src = str(poster_img.get("src") or "")
+        self.assertTrue(poster_src and "://" not in poster_src and not poster_src.startswith("//"), poster_src)
+        self.assertTrue(str(poster_img.get("alt") or "").strip(), "the video poster <img> must have alt text")
 
     def test_theme_script_runs_before_any_style(self) -> None:
         collector = _parsed()
@@ -269,6 +324,39 @@ class SiteStaticTests(unittest.TestCase):
         missing = sorted(set(auto_tokens) - set(_declarations(light.group(1))))
         self.assertEqual(missing, [], "dark tokens with no light value")
 
+    def test_play_triangle_reads_on_its_button_on_hover_and_focus(self) -> None:
+        # #5033: hovering or focusing the video poster fills the play button with the accent; the triangle on it is a
+        # graphic a visitor needs, so it keeps WCAG's 3:1 for non-text contrast in both themes.
+        css = "\n".join(_parsed().styles)
+        light = re.search(r":root\s*\{(.*?)\}", css, re.S)
+        dark = re.search(r":root\[data-theme=\"dark\"\]\s*\{(.*?)\}", css, re.S)
+        assert light and dark, "no light or dark token block"
+        themes = {"light": _declarations(light.group(1))}
+        themes["dark"] = {**themes["light"], **_declarations(dark.group(1))}
+
+        def resolve(value: str, tokens: dict[str, str]) -> str:
+            match = re.fullmatch(r"var\((--[\w-]+)\)", value)
+            colour = tokens.get(match.group(1), "") if match else value
+            self.assertRegex(colour, r"^#[0-9a-fA-F]{6}$", f"{value} is not an opaque #rrggbb colour")
+            return colour
+
+        short = []
+        for state in ("hover", "focus-visible"):
+            button = _css_value(css, f".video:{state} .play rect", "fill")
+            self.assertIsNotNone(button, f"no fill for the play button on {state}")
+            assert button
+            triangle = _css_value(css, f".video:{state} .play polygon", "fill") or _css_value(
+                css, ".video .play polygon", "fill"
+            )
+            self.assertIsNotNone(triangle, "no fill for the play triangle")
+            assert triangle
+            for theme, tokens in themes.items():
+                a, b = (_wcag_luminance(resolve(v, tokens)) for v in (triangle, button))
+                got = (max(a, b) + 0.05) / (min(a, b) + 0.05)
+                if got < 3:
+                    short.append(f"{state}, {theme}: {triangle} on {button} is {got:.2f}:1")
+        self.assertEqual(short, [], "the play triangle needs 3:1 against its button")
+
     def test_download_rows_give_their_date_and_size_once_per_layout(self) -> None:
         # A phone shows a row's date and size in the version cell's meta line instead of their own columns, so
         # the two copies must agree.
@@ -284,6 +372,30 @@ class SiteStaticTests(unittest.TestCase):
             }
             self.assertEqual(sorted(cells), ["meta", "rel", "size"], row)
             self.assertEqual(cells["meta"], f"{cells['rel']} · {cells['size']}", row)
+
+    def test_status_line_has_no_hardcoded_version(self) -> None:
+        match = re.search(r'<p class="status">(.*?)</p>', _page_text(), re.S)
+        self.assertIsNotNone(match, 'no <p class="status"> element')
+        assert match
+        status_text = " ".join(re.sub(r"<[^>]+>", "", match.group(1)).split())
+        self.assertTrue(status_text, "the status line is empty")
+        self.assertNotRegex(
+            status_text, r"(?i)\bv?\d+\.\d+(?:\.\d+)?\b", f"hardcoded version in status line: {status_text!r}"
+        )
+
+    def test_meta_description_matches_intro_first_sentence(self) -> None:
+        intro_match = re.search(r'<p class="intro">(.*?)</p>', _page_text(), re.S)
+        self.assertIsNotNone(intro_match, 'no <p class="intro"> element')
+        assert intro_match
+        intro_text = " ".join(re.sub(r"<[^>]+>", "", intro_match.group(1)).split())
+        first_sentence = intro_text.split(".", 1)[0].strip() + "."
+        descriptions = [
+            str(attrs.get("content") or "")
+            for tag, attrs in _parsed().tags
+            if tag == "meta" and attrs.get("name") == "description"
+        ]
+        self.assertEqual(len(descriptions), 1, "expected one <meta name='description'>")
+        self.assertEqual(" ".join(descriptions[0].split()), first_sentence)
 
 
 # ---- Browser checks ----
@@ -567,10 +679,8 @@ class SiteBrowserTests(unittest.TestCase):
             if url.startswith(self.origin + "/"):
                 route.continue_()
                 return
-            # Tests never touch the internet: the video's player is blocked too, but it is the one outside
-            # request the page is allowed to make.
-            if url != VIDEO_EMBED:
-                foreign.append(url)
+            # Tests never touch the internet: every outside request is blocked and recorded.
+            foreign.append(url)
             route.abort()
 
         context.route("**/*", guard)
@@ -767,10 +877,7 @@ class SiteBrowserTests(unittest.TestCase):
         self.assertEqual(errors, [])
 
     def test_keyboard_focus_is_visible(self) -> None:
-        # Tab through the whole page in both themes; every stop must draw an outline of at least 2 px. The video's
-        # player is the exception: with focus inside a frame, Chromium matches neither :focus, :focus-visible nor a
-        # wrapper's :focus-within on the frame, so no page style can ring it, and the ring inside is the player's own.
-        # It must still be reached, exactly once.
+        # Tab through the whole page in both themes; every stop must draw an outline of at least 2 px.
         outline = r"""
           () => {
             let el = document.activeElement;
@@ -796,8 +903,38 @@ class SiteBrowserTests(unittest.TestCase):
                     if stop["style"] == "none" or stop["width"] < 2:
                         problems.append(f"{stop['name']}: outline {stop['style']} {stop['width']}px")
                 self.assertGreater(seen, 10, "too few focus stops: is the page reachable by keyboard?")
-                self.assertEqual(frames, 1, "the video's player should be one keyboard stop")
+                self.assertEqual(frames, 0, "no <iframe> should be present before the poster is activated")
                 self.assertEqual(problems, [])
+                self.assertEqual(errors, [])
+
+    def test_video_poster_loads_player_on_click(self) -> None:
+        for trigger in ("click", "space"):
+            with self.subTest(trigger=trigger):
+                page, foreign, errors = self._open(DESKTOP, "light")
+                self.assertEqual(foreign, [], "nothing from YouTube may load before the poster is activated")
+                self.assertEqual(page.locator("iframe").count(), 0)
+                poster = page.locator("a.video")
+                self.assertEqual(poster.count(), 1)
+                self.assertEqual(poster.get_attribute("href"), VIDEO_LINK)
+                # The player's request can arrive after the click returns on a loaded runner: wait
+                # for it before the request list is read (#5034).
+                with page.expect_request(lambda request: request.url == VIDEO_EMBED_AUTOPLAY) as player:
+                    if trigger == "click":
+                        poster.click()
+                    else:
+                        poster.focus()
+                        page.keyboard.press("Space")
+                self.assertEqual(player.value.url, VIDEO_EMBED_AUTOPLAY)
+                frame = page.locator("iframe.video")
+                self.assertEqual(frame.count(), 1)
+                self.assertEqual(page.locator("a.video").count(), 0)
+                self.assertEqual(frame.get_attribute("src"), VIDEO_EMBED_AUTOPLAY)
+                self.assertTrue((frame.get_attribute("title") or "").strip())
+                allow_tokens = [part.strip() for part in (frame.get_attribute("allow") or "").split(";")]
+                self.assertIn("autoplay", allow_tokens)
+                self.assertEqual(frame.get_attribute("referrerpolicy"), "strict-origin-when-cross-origin")
+                self.assertIsNotNone(frame.get_attribute("allowfullscreen"))
+                self.assertEqual(foreign, [VIDEO_EMBED_AUTOPLAY])
                 self.assertEqual(errors, [])
 
 

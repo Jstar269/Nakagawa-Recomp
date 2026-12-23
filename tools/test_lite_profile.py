@@ -79,21 +79,22 @@ LAUNCHER_AUTHENTIC_EXPORTS = (
 LEFT_ALONE = {
     # How this host shows and sounds the game, not how it plays: the player's own choices.
     "host preferences": ("SR_FULLSCREEN", "SR_LAUNCHER_DISPLAY_BOUNDS", "SR_MASTER_VOLUME",
-                         "SR_PRESENT_SCALING", "SR_REDUCE_MOTION", "SR_VSYNC"),
+                         "SR_HIGH_CONTRAST_FOCUS", "SR_PRESENT_SCALING", "SR_REDUCE_MOTION", "SR_VSYNC"),
     # What a PSP's owner sets on the console itself.
     "console settings": ("SR_HOST_TIME_ZONE", "SR_NICKNAME"),
     # Inert while the table fixes SR_ADHOC_ENABLED=0 and SR_CHEATS=0.
     "online-play and cheat details": ("SR_ADHOC_OFF_FILE", "SR_ADHOC_PORT_OFFSET", "SR_ADHOC_SERVER",
-                                      "SR_CHEATS_CHOICES", "SR_CHEATS_FILE"),
+                                      "SR_CHEATS_CHOICES", "SR_CHEATS_FILE", "SR_LOCAL_PLAY_HOST"),
     # The game a Lite build is, and the folders and files it runs from and writes to.
     "the game and its paths": ("SR_BOOT_EVENT_FILE", "SR_BOOT_PATH", "SR_CODE_CAPTURE", "SR_DATAROOT",
                                "SR_DISC_ID", "SR_FONTDIR", "SR_FSDIR", "SR_GAME_TITLE",
                                "SR_LOOSE_CONTENT_ROOTS", "SR_MEMSTICK", "SR_MODULE_DIR",
                                "SR_SAVES_CLAIMS", "SR_UI_ROOT", "SR_USER_DATA_ROOT"),
-    # Routes only a launcher has: the benchmark's logging, headless acceptance, and the player's
-    # guest-memory channel (a name no player serves is refused by name, gui.c).
+    # Routes only a launcher has: the benchmark's logging, headless acceptance, the player's
+    # guest-memory channel (a name no player serves is refused by name, gui.c), and the stop when
+    # no window opens for a game the player started (#5083).
     "launcher-only routes": ("SR_DEBUG", "SR_GUEST_MEMORY_CHANNEL", "SR_HEADLESS_ACCEPT_PRESENTED_FRAMES",
-                             "SR_VIDEO"),
+                             "SR_VIDEO", "SR_WINDOW_REQUIRED"),
 }
 
 # Fixed although the launcher never writes it: the runtime reads SR_GPU_SCALE before

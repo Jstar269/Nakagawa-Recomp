@@ -309,7 +309,7 @@ NkOverlayAction nk_overlay_page_controls(NkUi *ui, NkOverlayState *state,
         controls_table(ui, CONTROLS_ID_TABLE, model->controls, count, row_height, inner);
     }
     {
-        NkUiTextStyle foot = nk_ui_type(NK_UI_TYPE_FOOTNOTE, theme->dim);
+        NkUiTextStyle foot = nk_ui_type(NK_UI_TYPE_FOOTNOTE, theme->muted);
         foot.wrap = true;
         nk_ui_text(ui, CONTROLS_ID_FOOT, NK_UI_STR(OVERLAY_CONTROLS_FOOT), &foot);
     }

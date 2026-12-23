@@ -76,6 +76,21 @@ typedef struct {
 #define OSK_OVERLAY_ROWS  7
 #define OSK_OVERLAY_CELLS 65
 
+/* Key caps in the coordinate system of the painter that drew them. A zero
+ * rectangle is empty. Shared edges belong to the key on the right or below. */
+typedef struct OskHitMap {
+    uint64_t field; /* the text request that was drawn */
+    int cell[OSK_OVERLAY_CELLS][4]; /* left, top, exclusive right, exclusive bottom */
+} OskHitMap;
+
+static inline int osk_hit_cell(const OskHitMap *hits, double x, double y) {
+    for (int i = 0; i < OSK_OVERLAY_CELLS; i++) {
+        const int *r = hits->cell[i];
+        if (x >= r[0] && x < r[2] && y >= r[1] && y < r[3]) return i;
+    }
+    return -1;
+}
+
 typedef enum {
     OSK_OVERLAY_IDLE,      /* no request */
     OSK_OVERLAY_OPEN,      /* waiting for the person */
@@ -85,6 +100,7 @@ typedef enum {
 
 typedef struct {
     OskOverlayStatus status;
+    uint64_t field; /* changes even between adjacent fields in one OSK request */
     int      cap;                            /* the guest buffer, units incl. terminator */
     uint32_t input_type;                     /* SceUtilityOskData.inputtype */
     uint16_t desc[OSK_OVERLAY_DESC_MAX];     /* the guest's description, UTF-16 */
@@ -155,6 +171,7 @@ int  sr_osk_overlay_active(void);
  * still tracks its held state). */
 void sr_osk_overlay_pad(uint32_t scripted, uint32_t pulses);
 void sr_osk_overlay_key(OskKey key);
+void sr_osk_overlay_tap(uint64_t field, int index);
 void sr_osk_overlay_type(uint32_t codepoint);
 
 /* The session as the presenter draws it. */

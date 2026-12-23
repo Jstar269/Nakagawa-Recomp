@@ -30,7 +30,7 @@ static uint32_t h_ModuleStreamWrite(CpuState *s) {
             temp[i] = c;
         }
         temp[i] = '\0';
-        fprintf(stderr, "MODULE_LOG: %s\n", temp);
+        nk_guest_log("MODULE_LOG: %s\n", temp);
         fflush(stderr);
     }
     return s->r[6];
@@ -96,7 +96,7 @@ static uint32_t h_KernelPrintf(CpuState *s) {
      * return value. */
     char line[1024];
     int written = sr_guest_format_host(s, A0, 5u, line, (int)sizeof(line));
-    fprintf(stderr, "GAMELOG: %s\n", line);
+    nk_guest_log("GAMELOG: %s\n", line);
     return (uint32_t)written;
 }
 
@@ -173,23 +173,19 @@ void hle_register_bulk_memory_kernel_utils(void) {
 }
 
 #ifndef SR_MPEG_MEDIA_SELFTEST
-#ifndef SR_HLE_THREAD_SELFTEST
 /* From sr_hle_init(). */
 void hle_register_init_kernel_utils_1(void) {
     sr_hle_register(0x00061e74u, "newlibModuleStreamWrite", h_ModuleStreamWrite);
 }
 #endif
-#endif
 
 #ifndef SR_MPEG_MEDIA_SELFTEST
-#ifndef SR_HLE_THREAD_SELFTEST
 /* From sr_hle_init(). */
 void hle_register_init_kernel_utils_2(void) {
     sr_hle_register(0x13a5abef, "sceKernelPrintf", h_KernelPrintf);
     sr_hle_register(0xcab439df, "printf", h_KernelPrintf);
     hle_register_std_handle_handlers();
 }
-#endif
 #endif
 
 #ifndef SR_MPEG_MEDIA_SELFTEST

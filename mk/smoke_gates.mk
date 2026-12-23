@@ -108,6 +108,7 @@ display-smoke-run: display-smoke
 	$(MAKE) display-smoke-timing-package
 	$(MAKE) display-smoke-cheats-base0
 	$(MAKE) display-smoke-twin-refusal-run
+	$(MAKE) display-smoke-display-refusal-run
 
 # display-smoke-twin-refusal (#2150) links the display-smoke title's runtime objects, driver.c's
 # main included, with a C guest in place of the recompiled one (generate.py twin-refusal-title), and
@@ -138,6 +139,37 @@ endif
 display-smoke-twin-refusal-link: $(RT_GE_O) $(RT_OBJS) $(ATRAC3P_OBJS) $(BUILD_DIR)/atrac3p_bridge.o
 	$(CC) $(CFLAGS) $(LDFLAGS) $(RUNTIME_RUNPATH_FLAGS) $(GPU_COHERENCE_WRAP_CALLOC_LDFLAGS) -o $(BUILD_DIR)/twin-refusal-title$(EXE_EXT) \
 		$(BUILD_DIR)/twin-refusal-title.c $(RT_GE_O) $(RT_OBJS) $(ATRAC3P_OBJS) $(BUILD_DIR)/atrac3p_bridge.o $(LIBS)
+
+# display-smoke-display-refusal (#4545) links the display-smoke title's runtime objects, driver.c's
+# main included, with a C guest (generate.py display-refusal-title) and wraps
+# vkGetPhysicalDeviceSurfaceFormatsKHR so the game window's surface format list grows on every
+# read, and starts it in a window as the player does: the launch must end with status 2 and one
+# display-unsupported stop event before the game's first instruction, never in the GDI window or
+# with no window. It needs a Vulkan device and a window (NOT_RUN without them, as on hosted CI's
+# display-smoke legs); Apple's ld64 has no --wrap, so there it prints a named SKIP.
+# display-smoke-run ends with it.
+DISPLAY_SMOKE_DISPLAY_REFUSAL_TITLE = $(DISPLAY_SMOKE_DIR)/display-refusal-title
+ifeq ($(NK_TARGET_OS)-$(HOST_KIND),posix-Darwin)
+DISPLAY_SMOKE_SURFACE_FORMATS_WRAP_LDFLAGS :=
+else
+DISPLAY_SMOKE_SURFACE_FORMATS_WRAP_LDFLAGS := -Wl,--wrap=vkGetPhysicalDeviceSurfaceFormatsKHR
+endif
+display-smoke-display-refusal: display-smoke
+	$(MAKE) display-smoke-display-refusal-run
+
+display-smoke-display-refusal-run:
+ifeq ($(NK_TARGET_OS)-$(HOST_KIND),posix-Darwin)
+	@echo "DISPLAY_SMOKE_DISPLAY_REFUSAL status=SKIP reason=no_link_wrap (Apple's ld64 has no --wrap)"
+else
+	"$(PYTHON)" $(DISPLAY_SMOKE_GENERATOR) display-refusal-title --out $(DISPLAY_SMOKE_DISPLAY_REFUSAL_TITLE).c
+	$(MAKE) $(DISPLAY_SMOKE_TITLE_ARGS) display-smoke-display-refusal-link
+	"$(PYTHON)" $(DISPLAY_SMOKE_GENERATOR) display-refusal --build-dir $(DISPLAY_SMOKE_DIR)
+endif
+
+# Only display-smoke-display-refusal-run calls it, with the display-smoke title's arguments.
+display-smoke-display-refusal-link: $(RT_GE_O) $(RT_OBJS) $(ATRAC3P_OBJS) $(BUILD_DIR)/atrac3p_bridge.o
+	$(CC) $(CFLAGS) $(LDFLAGS) $(RUNTIME_RUNPATH_FLAGS) $(DISPLAY_SMOKE_SURFACE_FORMATS_WRAP_LDFLAGS) -o $(BUILD_DIR)/display-refusal-title$(EXE_EXT) \
+		$(BUILD_DIR)/display-refusal-title.c $(RT_GE_O) $(RT_OBJS) $(ATRAC3P_OBJS) $(BUILD_DIR)/atrac3p_bridge.o $(LIBS)
 
 # display-smoke-timing-package builds the same guest with a synthetic timing package (category
 # timing_frame_presentation) and runs the full runtime on the no-window presenter (#3946). A run
@@ -529,13 +561,6 @@ override RECOMP_FLAGS += -DSR_VERIFY
 endif
 export NK_RUNTIME_PROFILE_ENTRIES := CFLAGS=$(CFLAGS)$(NEWLINE)GE_CFLAGS=$(GE_CFLAGS)$(NEWLINE)TITLE_CONFIG_DIGEST=$(TITLE_CONFIG_DIGEST)$(NEWLINE)SDL3_PROVIDER=$(SDL3_PROVIDER)$(NEWLINE)SDL3_VERSION=$(SDL3_VERSION)$(NEWLINE)SDL3_DIR=$(SDL3_DIR)$(NEWLINE)SDL3_TTF=$(SDL3_TTF_AVAILABLE)$(NEWLINE)SDL3_TTF_CFLAGS=$(SDL3_TTF_CFLAGS)$(NEWLINE)PERF_AOT_INSTRUCTIONS=$(PERF_AOT_INSTRUCTIONS)
 
-# profile_hash(ENTRIES_VAR, COMPILER): the parse-time hash of a build profile whose
-# entries are the newline-separated value of the exported ENTRIES_VAR, read from the
-# environment (--entries-env). Only a parse that creates no build directory (a clean
-# preview or an info-only parse) calls it; a build parse hashes every profile at once
-# below.
-profile_hash = $(shell "$(PYTHON)" $(BUILD_PROFILE_TOOL) hash --compiler "$(2)" --entries-env $(1) --file "$(CPU_STATE_ABI_HEADER)")
-
 # The codegen profile's entries never travel on a command line: EXTRA_ELF_ARGS names
 # every guest module, and a title with a hundred modules under a long private path
 # overruns the command line a shell will accept. The entries and their order are the
@@ -554,8 +579,6 @@ _PROFILE_HASHES := $(shell "$(PYTHON)" $(BUILD_PROFILE_TOOL) hash-profiles --cod
 CODEGEN_PROFILE_HASH := $(word 1,$(_PROFILE_HASHES))
 RUNTIME_PROFILE_HASH := $(word 2,$(_PROFILE_HASHES))
 RECOMP_PROFILE_HASH := $(word 3,$(_PROFILE_HASHES))
-else
-CODEGEN_PROFILE_HASH := $(call profile_hash,NK_CODEGEN_PROFILE_ENTRIES,$(PYTHON))
 endif
 CODEGEN_PROFILE_STAMP := $(BUILD_DIR)/.codegen-profile-$(CODEGEN_PROFILE_HASH)
 

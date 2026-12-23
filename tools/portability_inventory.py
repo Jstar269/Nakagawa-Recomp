@@ -64,11 +64,11 @@ CORE_HEADERS = {
     # otherwise the src/rt fallback below would file their Win32 use as backend.
     *(Path(path).name for path in hle_sources.HLE_PRIVATE_HEADERS),
 }
-BACKEND_HEADERS = {"pgd_api.h", "pgf_api.h"}
+BACKEND_HEADERS = {"pgd_api.h", "pgf_api.h", "iso_internal.h"}
 BACKEND_FILES = {
     "gui.c", "osk_win.c", "h264_mf.c", "h264_null.c", "driver.c",
-    "iso_unavailable.c", "iso_public.c", "pgf_public.c",
-    "pgd_unavailable.c", "audio_sdl3.c",
+    "iso_unavailable.c", "iso_public.c", "iso_dir_walk.c", "pgf_public.c",
+    "audio_sdl3.c",
     "fbcap_policy.c", "ge_capture.c", "atrac3p_bridge.c",
 }
 TEST_FILES_RE = re.compile(r"selftest|_selftest\.c$")

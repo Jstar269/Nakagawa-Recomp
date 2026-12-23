@@ -361,11 +361,14 @@ class Fsr3ShaderSetTests(unittest.TestCase):
             self.assertTrue(any("no include closure recorded" in error for error in errors), errors)
 
     def test_only_the_pinned_dxc_regenerates_or_reproduces(self) -> None:
-        self.assertTrue(shader_embed.dxc_is_pinned("dxcompiler.dll: 1.9(5512-01b62ad4)(1.9.2609.5) - 1.9.2609.5 (01b62ad47)"))
-        self.assertTrue(shader_embed.dxc_is_pinned("libdxcompiler.so: 1.9(5512-01b62ad4)(1.9.2609.5)"))
+        self.assertTrue(shader_embed.dxc_is_pinned(
+            "dxcompiler.dll: 1.10(5607-b6a4228f)(1.10.2611.19) - 1.10.2611.19 (b6a4228f9)"
+        ))
+        self.assertTrue(shader_embed.dxc_is_pinned("libdxcompiler.so: 1.10(5607-b6a4228f)(1.10.2611.19)"))
         self.assertFalse(shader_embed.dxc_is_pinned("dxcompiler.dll: 1.8 - 1.8.2505.1 (b9b7f4e3c)"))
-        self.assertFalse(shader_embed.dxc_is_pinned("libdxcompiler.so: 1.9(5512-01b62ad4)(1.9.2610.1)"))
-        self.assertFalse(shader_embed.dxc_is_pinned("libdxcompiler.so: 1.9(5512-0badc0de)(1.9.2609.5)"))
+        self.assertFalse(shader_embed.dxc_is_pinned("libdxcompiler.so: 1.9(5512-01b62ad4)(1.9.2609.5)"))
+        self.assertFalse(shader_embed.dxc_is_pinned("libdxcompiler.so: 1.10(5607-b6a4228f)(1.10.2611.18)"))
+        self.assertFalse(shader_embed.dxc_is_pinned("libdxcompiler.so: 1.10(5607-0badc0de)(1.10.2611.19)"))
         real = shader_embed.dxc_version
         shader_embed.dxc_version = lambda dxc: "dxcompiler.dll: 1.8 - 1.8.2505.1 (b9b7f4e3c)"
         try:
@@ -392,7 +395,7 @@ class Fsr3ShaderSetTests(unittest.TestCase):
     def test_an_include_outside_the_repository_is_a_named_error(self) -> None:
         # Under --recompile with the pinned DXC, a #line marker that resolves
         # outside the repository is a named verification error, not a traceback.
-        pinned = "libdxcompiler.so: 1.9(5512-01b62ad4)(1.9.2609.5)"
+        pinned = "libdxcompiler.so: 1.10(5607-b6a4228f)(1.10.2611.19)"
         with tempfile.TemporaryDirectory(prefix="nakagawa-fsr3-test-") as temp:
             root = Path(temp) / "repo"
             root.mkdir()

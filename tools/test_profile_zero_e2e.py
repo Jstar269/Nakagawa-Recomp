@@ -8,6 +8,7 @@ from __future__ import annotations
 import contextlib
 import csv
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -106,25 +107,29 @@ def _pspdev_backend() -> tuple[str, str | None] | None:
     wsl = _wsl_executable()
     if not wsl:
         return None
-    check = subprocess.run(
-        [
-            wsl,
-            "-d",
-            "Ubuntu",
-            "--",
-            "bash",
-            "-lc",
-            "test -x /usr/local/pspdev/bin/psp-config && "
-            "test -x /usr/local/pspdev/bin/psp-gcc && "
-            "test -x /usr/local/pspdev/bin/psp-prxgen && "
-            "test -x /usr/local/pspdev/bin/pack-pbp && "
-            "test -f \"$(/usr/local/pspdev/bin/psp-config --pspsdk-path)/lib/build.mak\"",
-        ],
-        capture_output=True,
-        text=True,
-        timeout=20,
-        check=False,
-    )
+    try:
+        check = subprocess.run(
+            [
+                wsl,
+                "-d",
+                "Ubuntu",
+                "--",
+                "bash",
+                "-lc",
+                "test -x /usr/local/pspdev/bin/psp-config && "
+                "test -x /usr/local/pspdev/bin/psp-gcc && "
+                "test -x /usr/local/pspdev/bin/psp-prxgen && "
+                "test -x /usr/local/pspdev/bin/pack-pbp && "
+                "test -f \"$(/usr/local/pspdev/bin/psp-config --pspsdk-path)/lib/build.mak\"",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as error:
+        print(f"PSPDEV probe in WSL timed out after {error.timeout}s", file=sys.stderr)
+        return None
     return ("wsl", wsl) if check.returncode == 0 else None
 
 
@@ -899,6 +904,19 @@ class ProfileZeroManifestTests(unittest.TestCase):
                 )
         self.assertEqual(calls, ["digests", "check"])
 
+    def test_pspdev_wsl_probe_timeout_leaves_the_backend_unavailable_for_this_call(self) -> None:
+        with (
+            mock.patch.object(shutil, "which", side_effect={"wsl.exe": "wsl.exe"}.get),
+            mock.patch.object(subprocess, "run", side_effect=[
+                subprocess.TimeoutExpired("wsl.exe", 20),
+                subprocess.CompletedProcess("wsl.exe", 0),
+            ]),
+            contextlib.redirect_stderr(io.StringIO()) as diagnostics,
+        ):
+            self.assertIsNone(_pspdev_backend())
+            self.assertIn("PSPDEV probe in WSL timed out", diagnostics.getvalue())
+            self.assertEqual(_pspdev_backend(), ("wsl", "wsl.exe"))
+
     def test_required_route_fails_a_skip_raised_inside_a_manifest_subtest(self) -> None:
         """NK_PROFILE_ZERO_REQUIRED=1 turns a per-manifest SKIP into a failure.
 
@@ -1010,7 +1028,7 @@ class ProfileZeroManifestTests(unittest.TestCase):
         backend = _pspdev_backend()
         if backend is None:
             print(
-                "profile-zero-e2e: PSPDEV/PSPSDK is absent; the route runs on the "
+                "profile-zero-e2e: PSPDEV/PSPSDK is unavailable; the route runs on the "
                 "fixture bytes staged in tests/fixtures/profile_zero/prebuilt (the CI artifact "
                 "built from source), checked against the pinned digests",
                 file=sys.stderr,

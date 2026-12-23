@@ -873,6 +873,11 @@ class Flash0FontDirRefusalNativeTests(unittest.TestCase):
         self.assertEqual(result["project"], "")
         self.assertEqual(self.named(result["stderr"], FONT_DIR_UNREADABLE), 1, result["stderr"])
 
+    def test_unset_font_dir_is_the_folder_beside_the_executable(self) -> None:
+        """A package keeps its fonts in font/ beside its executable, on every host."""
+        result = self.run_case(self.tmp, None)
+        self.assertEqual(result["project"], str(self.exe.resolve().parent / "font"), result["stderr"])
+
     def test_absolute_font_dir_is_served_without_a_refusal(self) -> None:
         project = self.tmp / "project"
         project.mkdir(parents=True, exist_ok=True)
@@ -886,6 +891,28 @@ class Flash0FontDirRefusalNativeTests(unittest.TestCase):
 
 
 class Flash0FontDeviceTests(unittest.TestCase):
+    build_scratch: scratch_dir.TemporaryDirectory | None = None
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        if cls.build_scratch is not None:
+            cls.build_scratch.cleanup()
+            cls.build_scratch = None
+
+    @classmethod
+    def selftest_build(cls) -> tuple[Path, Path]:
+        """(BUILD_ROOT, BUILD_DIR) of the class's one HLE selftest build, beneath its own scratch tree.
+
+        Both native cases link the same executable from the same sources and defines, so they share one
+        build root: the second case's make finds the executable current and links nothing
+        (mk/selftests.mk), where a root per case linked the 81k-line harness twice.
+        """
+        if cls.build_scratch is None:
+            cls.build_scratch = scratch_dir.TemporaryDirectory(prefix="flash0-font-build-")
+        # Build beneath the scratch tree, never the checkout's build/.
+        build_root = Path(cls.build_scratch.name) / "build"
+        return build_root, build_root / "flash0-font"
+
     def test_windows_include_detector(self) -> None:
         """The skip below is decided by this reader, so it must tell a guarded include apart."""
         cases = {
@@ -950,9 +977,7 @@ class Flash0FontDeviceTests(unittest.TestCase):
             raise unittest.SkipTest(f"{prefix}{make_tool} is not available")
         with scratch_dir.TemporaryDirectory(prefix="flash0-font-") as tmp:
             tmp_root = Path(tmp)
-            # Build beneath the scratch tree, never the checkout's build/.
-            build_root = tmp_root / "build"
-            build_dir = build_root / "flash0-font"
+            build_root, build_dir = self.selftest_build()
             build = subprocess.run(
                 [make, "--no-print-directory", f"BUILD_ROOT={build_root.as_posix()}",
                  f"BUILD_DIR={build_dir.as_posix()}", "hle-thread-selftest-build"],
@@ -1012,8 +1037,7 @@ class Flash0FontDeviceTests(unittest.TestCase):
             raise unittest.SkipTest(f"{prefix}{make_tool} is not available")
         with scratch_dir.TemporaryDirectory(prefix="flash0-font-index-") as tmp:
             tmp_root = Path(tmp)
-            build_root = tmp_root / "build"
-            build_dir = build_root / "flash0-font-index"
+            build_root, build_dir = self.selftest_build()
             build = subprocess.run(
                 [make, "--no-print-directory", f"BUILD_ROOT={build_root.as_posix()}",
                  f"BUILD_DIR={build_dir.as_posix()}", "hle-thread-selftest-build"],

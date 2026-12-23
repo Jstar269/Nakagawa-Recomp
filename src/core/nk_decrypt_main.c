@@ -28,6 +28,10 @@
  *          PSP_GAME/USRDIR of a game disc image; PSP_GAME/SYSDIR/UPDATE is
  *          FIRMWARE_OUT_OF_SCOPE by path.  No option tells decrypt where a
  *          loose file came from.
+ *   psar-fonts (--in EBOOT.PBP | --iso IMAGE) [--user-data-root DIR]
+ *     Experimental explicit updater font import. Prints a named result and
+ *     returns zero only when at least one font was imported.
+ *
  *   npumdimg [--key-file FILE] --in EBOOT.PBP --out FILE.iso
  *          Turn a PSN release of a UMD game (a PBP whose DATA.PSAR is an
  *          NPUMDIMG image) back into its ISO: written beside FILE.iso,
@@ -37,8 +41,8 @@
  *          before any key lookup; console-bound DRM prints CONTEXT_REQUIRED.
  */
 
-/* This program has no platform layer (tools/nk_core/decrypt_tool.py builds it
- * from the crypto sources alone), so the host calls it needs are local: the
+/* The font importer links the platform backend. Game commands retain their
+ * original local host calls for the
  * UTF-8 command line on Windows, and the removal, replacing rename and private
  * open of the output file. POSIX needs the feature-test macro before any
  * system header, as strict -std=c99 hides open() flags and fdopen(). */
@@ -62,6 +66,7 @@
 #include "nk_psp_crypto.h"
 #include "nk_psp_keystore.h"
 #include "nk_psp_npumdimg.h"
+#include "nk_psp_psar_fonts.h"
 #include "nk_psp_sha1.h"
 #include "nk_shared_helpers.h"
 
@@ -588,6 +593,7 @@ static void usage(void)
             "       nk_decrypt probe --in FILE [--key-file FILE]\n"
             "       nk_decrypt decrypt [--key-file FILE] --in FILE --out FILE\n"
             "       nk_decrypt disc-member [--key-file FILE] --iso IMAGE --member PATH --out FILE\n"
+            "       nk_decrypt psar-fonts (--in EBOOT.PBP | --iso IMAGE) [--user-data-root DIR] (Experimental)\n"
             "       nk_decrypt npumdimg [--key-file FILE] --in EBOOT.PBP --out FILE.iso\n");
 }
 
@@ -600,6 +606,7 @@ static int run(int argc, char **argv)
     const char *key_path = NULL;
     const char *iso_path = NULL;
     const char *member_path = NULL;
+    const char *root = NULL;
     int i;
 
     if (argc < 2) {
@@ -618,6 +625,8 @@ static int run(int argc, char **argv)
             key_path = argv[++i];
         } else if (strcmp(argv[i], "--iso") == 0 && i + 1 < argc) {
             iso_path = argv[++i];
+        } else if (!strcmp(cmd, "psar-fonts") && !strcmp(argv[i], "--user-data-root") && i + 1 < argc) {
+            root = argv[++i];
         } else if (strcmp(argv[i], "--member") == 0 && i + 1 < argc) {
             member_path = argv[++i];
         } else {
@@ -627,6 +636,20 @@ static int run(int argc, char **argv)
         }
     }
 
+    if (!strcmp(cmd, "psar-fonts")) {
+        NkPsarFontResult result;
+        if (((iso_path == NULL) == (in_path == NULL)) || key_path || member_path || vector || out_path ||
+            argc != (root ? 6 : 4)) {
+            usage();
+            return 2;
+        }
+        bool ok = nk_psp_import_fonts(iso_path ? iso_path : in_path, iso_path != NULL, root, &result);
+#ifdef NK_PSAR_FONT_TEST
+        fprintf(stderr, "import count=%u\n", result.count);
+#endif
+        fprintf(stderr, "%s: %s\n", result.status, result.message);
+        return ok ? 0 : 1;
+    }
     if (strcmp(cmd, "kat") == 0) return cmd_kat(vector);
     if (strcmp(cmd, "probe") == 0) return cmd_probe(in_path, key_path);
     if (strcmp(cmd, "decrypt") == 0)

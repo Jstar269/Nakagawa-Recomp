@@ -27,7 +27,7 @@ native-core-objects-player:
 define PLAYER_STATE_TEST_BIN_CMD
 $(CC) -std=c99 -Wall -Wextra -DNK_TITLE_MANIFEST_TEST_SEAMS -DNK_SAVES_TEST_SEAMS -DNK_PLAYER_STATE_TEST_SEAMS -Isrc/core -Isrc/core/generated -Isrc/rt -Isrc/player -DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" \
 	$(PLAYER_CORE_SOURCES) $(PLAYER_PLAT_SOURCES) src/player/input_settings.c src/player/player_state.c src/player/discord_presence.c src/player/cover_art.c src/player/iso_reader.c src/player/package_builder.c src/player/setup_staging.c \
-	tests/native/native_test_isolation.c tests/native/test_player_state.c $(PLAYER_EXTRA_LIBS) -o $(BUILD_ROOT)/test_player_state$(EXE_EXT)
+	src/core/nk_adhoc_lan_host.c tests/native/native_test_isolation.c tests/native/test_player_state.c $(PLAYER_EXTRA_LIBS) -o $(BUILD_ROOT)/test_player_state$(EXE_EXT)
 endef
 
 define INPUT_SETTINGS_TEST_BIN_CMD
@@ -37,7 +37,7 @@ endef
 
 define PACKAGE_BUILDER_TEST_BIN_CMD
 $(CC) $(NC_CFLAGS_PLAYER) -DNK_PLAYER_UI_REGRESSION_TEST -DPYTHON_VERSION_PROBE_TIMEOUT_MS=3000 -DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" $(NC_OBJS_PLAYER) src/player/package_builder.c \
-	tests/native/native_test_isolation.c tests/native/test_package_builder.c $(PLAYER_EXTRA_LIBS) -o $(BUILD_ROOT)/test_package_builder$(EXE_EXT)
+	tests/native/native_test_isolation.c tests/native/test_package_builder.c $(PLAYER_EXTRA_LIBS) $(PACKAGE_BUILDER_WRAP_KILL) -o $(BUILD_ROOT)/test_package_builder$(EXE_EXT)
 endef
 
 # Check for updates: answers from a fake transport and the recorded Releases API fixture,
@@ -59,17 +59,34 @@ $(CC) $(NC_CFLAGS_CORE) -O2 -DNK_SIG_TEST_SIGNER -Ithird_party/monocypher -c src
 	tests/native/native_test_isolation.c tests/native/test_update_check.c $(PLAYER_EXTRA_LIBS) -o $(BUILD_ROOT)/test_update_check$(EXE_EXT)
 endef
 
+# The route tests of the opt-in online features run a server of their own on 127.0.0.1 (#4757);
+# Windows needs Winsock for it, Linux nothing more.
+LOOPBACK_TEST_LIBS := $(if $(filter windows,$(NK_TARGET_OS)),-lws2_32,)
+
+# The cover art route test decodes the cover it installed with the library page's own PNG
+# decoder (src/ui/nk_ui_image.c, #4776).
 define COVER_ART_TEST_BIN_CMD
-$(CC) $(NC_CFLAGS_PLAYER) -DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" $(NC_OBJS_PLAYER) src/player/package_builder.c src/player/cover_art.c \
-	tests/native/native_test_isolation.c tests/native/test_cover_art.c $(PLAYER_EXTRA_LIBS) -o $(BUILD_ROOT)/test_cover_art$(EXE_EXT)
+$(CC) $(NC_CFLAGS_PLAYER) -DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" $(NC_OBJS_PLAYER) src/player/package_builder.c src/player/cover_art.c -Isrc/ui src/ui/nk_ui_image.c \
+	tests/native/native_test_isolation.c tests/native/test_cover_art.c $(PLAYER_EXTRA_LIBS) $(LOOPBACK_TEST_LIBS) -o $(BUILD_ROOT)/test_cover_art$(EXE_EXT)
 endef
+
+define NEWS_TEST_BIN_CMD
+$(CC) $(NC_CFLAGS_PLAYER) -DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" $(NC_OBJS_PLAYER) src/player/package_builder.c src/player/news.c \
+	tests/native/native_test_isolation.c tests/native/test_news.c $(PLAYER_EXTRA_LIBS) $(LOOPBACK_TEST_LIBS) -o $(BUILD_ROOT)/test_news$(EXE_EXT)
+endef
+
+.PHONY: news-selftest
+news-selftest: native-core-objects-player
+	@$(call nk_mkdir,$(BUILD_ROOT))
+	$(call NEWS_TEST_BIN_CMD)
+	$(BUILD_ROOT_RUN)/test_news$(EXE_EXT)
 
 # The Online play server list (src/player/adhoc_servers.c, #1139): fetched only with Online play
 # on, and checked as untrusted input. The transport is an in-process fake; nothing goes online.
 # The console ID cases (New console ID) write a synthetic registry file in a temporary root.
 define ADHOC_SERVERS_TEST_BIN_CMD
 $(CC) $(NC_CFLAGS_PLAYER) -DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" $(NC_OBJS_PLAYER) src/player/package_builder.c src/player/adhoc_servers.c \
-	tests/native/native_test_isolation.c tests/native/test_adhoc_servers.c $(PLAYER_EXTRA_LIBS) -o $(BUILD_ROOT)/test_adhoc_servers$(EXE_EXT)
+	tests/native/native_test_isolation.c tests/native/test_adhoc_servers.c $(PLAYER_EXTRA_LIBS) $(LOOPBACK_TEST_LIBS) -o $(BUILD_ROOT)/test_adhoc_servers$(EXE_EXT)
 endef
 
 .PHONY: adhoc-servers-selftest
@@ -139,7 +156,7 @@ nk-ui-player-screens-capture: export SDL_VIDEODRIVER := dummy
 nk-ui-player-screens-capture: export SDL_RENDER_DRIVER := software
 nk-ui-player-screens-capture:
 	@$(call nk_mkdir,$(BUILD_ROOT))
-	$(CC) -std=c99 -Wall -Wextra -Wpedantic -Werror -DNK_UI_WITH_SDL -DNK_UI_WITH_SDL_TTF -DNK_UI_SCREEN_CAPTURE \
+	$(CC) -std=c99 $(NK_UI_OPT) -Wall -Wextra -Wpedantic -Werror -DNK_UI_WITH_SDL -DNK_UI_WITH_SDL_TTF -DNK_UI_SCREEN_CAPTURE \
 		-Isrc/core -Isrc/player -Isrc/ui -Isrc/player/ui -Ithird_party/clay $(SDL3_TTF_CFLAGS) \
 		-DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" \
 		$(NK_UI_CORE_SRCS) src/ui/nk_ui_ttf.c src/ui/backend/nk_ui_sdlr.c \
@@ -219,6 +236,15 @@ define RELAY_CLIENT_SELFTEST_CMD
 	$(BUILD_ROOT_RUN)/test_nk_adhoc_relay_client$(EXE_EXT)
 endef
 
+# Local play's LAN host (src/core/nk_adhoc_lan_host.c, #4085): the lobby and data relay served on
+# 127.0.0.1 with system-picked ports, against the real relay client and hostile raw sockets.
+LAN_HOST_SELFTEST_SRCS := src/core/nk_adhoc_lan_host.c src/core/nk_adhoc_relay_client.c src/core/nk_adhoc_net.c src/core/nk_adhoc_relay.c tests/native/test_nk_adhoc_lan_host.c
+define LAN_HOST_SELFTEST_CMD
+	$(CC) -std=c99 -Wall -Wextra -Wpedantic -Werror -DNK_LAN_HOST_TEST_HOOKS -Isrc/core $(LAN_HOST_SELFTEST_SRCS) \
+		$(RELAY_CLIENT_SELFTEST_LIBS) -o $(BUILD_ROOT)/test_nk_adhoc_lan_host$(EXE_EXT)
+	$(BUILD_ROOT_RUN)/test_nk_adhoc_lan_host$(EXE_EXT)
+endef
+
 .PHONY: adhoc-net-selftest
 adhoc-net-selftest:
 	@$(call nk_mkdir,$(BUILD_ROOT))
@@ -233,6 +259,11 @@ relay-codec-selftest:
 relay-client-selftest:
 	@$(call nk_mkdir,$(BUILD_ROOT))
 	$(call RELAY_CLIENT_SELFTEST_CMD)
+
+.PHONY: lan-host-selftest
+lan-host-selftest:
+	@$(call nk_mkdir,$(BUILD_ROOT))
+	$(call LAN_HOST_SELFTEST_CMD)
 # The console nickname rule (#2197, src/core/nk_nickname.h) that the player's Nickname setting
 # and the runtime's SR_NICKNAME share: the default, the 32-byte cap and the refused values.
 define NK_NICKNAME_SELFTEST_CMD
@@ -263,11 +294,14 @@ nk-cheats-selftest:
 # The RetroAchievements bridge (src/core/nk_achievements.c, #1316) on the vendored rcheevos
 # rc_client, against an in-process fake server: login, game load, a softcore unlock on synthetic
 # guest memory, the PSP memory map's bounds and the retroachievements.org-only request gate.
-# No socket and no network. Its runtime needs libm (fmod). Strict c99 as the core: rcheevos calls
+# No network: its route test runs a server of its own on 127.0.0.1 (LOOPBACK_TEST_LIBS). Its
+# runtime needs libm (fmod). Strict c99 as the core: rcheevos calls
 # strdup, strcasecmp and strncasecmp, which glibc declares only outside strict ISO mode, so Linux
 # gets _DEFAULT_SOURCE and <strings.h> as CMakeLists.txt gives the player (MinGW declares them).
 # An implicit declaration is an error here on every compiler: one that only warns (GCC 13) would
 # take strdup to return int and cut its pointer on 64-bit hosts.
+# The guest-memory channel exists only on Windows: elsewhere its cases print NOT_RUN and the test
+# exits 77, which this recipe reports as SKIP, never as a pass (#4973).
 ifeq ($(OS),Windows_NT)
 ACHIEVEMENTS_SELFTEST_LIBC_FLAGS :=
 else
@@ -280,19 +314,22 @@ define ACHIEVEMENTS_SELFTEST_CMD
 	$(CC) $(NC_CFLAGS_CORE) -Werror=implicit-function-declaration $(ACHIEVEMENTS_SELFTEST_LIBC_FLAGS) \
 		-Isrc/core -Ithird_party/rcheevos/include -Ithird_party/rcheevos/src \
 		-DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" $(ACHIEVEMENTS_SELFTEST_SRCS) $(NC_OBJS_CORE) \
-		-lm $(PLAYER_PLATFORM_LIBS) -o $(BUILD_ROOT)/test_nk_achievements$(EXE_EXT)
-	$(BUILD_ROOT_RUN)/test_nk_achievements$(EXE_EXT)
+		-lm $(PLAYER_PLATFORM_LIBS) $(LOOPBACK_TEST_LIBS) -o $(BUILD_ROOT)/test_nk_achievements$(EXE_EXT)
+	rc=0; $(BUILD_ROOT_RUN)/test_nk_achievements$(EXE_EXT) || rc=$$?; \
+	if [ $$rc -eq 77 ]; then echo "SKIP achievements-selftest guest-memory channel cases (exit 77: NOT_RUN on this host; each is named above; every other case passed)"; \
+	elif [ $$rc -ne 0 ]; then echo "FAIL achievements-selftest (exit $$rc)"; exit $$rc; fi
 endef
 
 .PHONY: achievements-selftest
 achievements-selftest: native-core-objects-core
+	$(NK_REQUIRE_POSIX_SHELL)
 	@$(call nk_mkdir,$(BUILD_ROOT))
 	$(call ACHIEVEMENTS_SELFTEST_CMD)
 
 .PHONY: nk-ui-core-selftest
 nk-ui-core-selftest:
 	@$(call nk_mkdir,$(BUILD_ROOT))
-	$(CC) -std=c99 -Wall -Wextra -Wpedantic -Werror -Isrc/ui -Ithird_party/clay \
+	$(CC) -std=c99 $(NK_UI_OPT) -Wall -Wextra -Wpedantic -Werror -Isrc/ui -Ithird_party/clay \
 		-DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" \
 		$(NK_UI_NATIVE_CORE_SRCS) tests/native/test_nk_ui_core.c -lm \
 		-o $(BUILD_ROOT)/test_nk_ui_core$(EXE_EXT)
@@ -301,7 +338,7 @@ nk-ui-core-selftest:
 .PHONY: nk-ui-player-screens-selftest
 nk-ui-player-screens-selftest:
 	@$(call nk_mkdir,$(BUILD_ROOT))
-	$(CC) -std=c99 -Wall -Wextra -Wpedantic -Werror \
+	$(CC) -std=c99 $(NK_UI_OPT) -Wall -Wextra -Wpedantic -Werror \
 		-Isrc/core -Isrc/player -Isrc/ui -Isrc/player/ui -Ithird_party/clay \
 		-DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" \
 		$(NK_UI_CORE_SRCS) $(filter-out src/player/ui/player_ui_nk.c,$(NK_UI_PLAYER_C5_SRCS)) \
@@ -310,7 +347,7 @@ nk-ui-player-screens-selftest:
 
 # Generate a temporary pseudo catalog and run the same launcher models through
 # the screen and widget layout. English snapshots use the separate target above.
-NK_UI_PSEUDO_LAYOUT_COMPILE = $(CC) -std=c99 -Wall -Wextra -Wpedantic -Werror \
+NK_UI_PSEUDO_LAYOUT_COMPILE = $(CC) -std=c99 $(NK_UI_OPT) -Wall -Wextra -Wpedantic -Werror \
 	-I"$(BUILD_ROOT)" -Isrc/core -Isrc/player -Isrc/ui -Isrc/player/ui -Ithird_party/clay \
 	-DNK_UI_PSEUDO_LAYOUT_TEST -include nk_ui_pseudo_text.h -DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" \
 	$(NK_UI_CORE_SRCS) $(filter-out src/player/ui/player_ui_nk.c,$(NK_UI_PLAYER_C5_SRCS)) \
@@ -331,7 +368,7 @@ nk-ui-player-pseudo-selftest:
 .PHONY: launcher-secret-selftest
 launcher-secret-selftest:
 	@$(call nk_mkdir,$(BUILD_ROOT))
-	$(CC) -std=c99 -Wall -Wextra -Wpedantic -Werror \
+	$(CC) -std=c99 $(NK_UI_OPT) -Wall -Wextra -Wpedantic -Werror \
 		-Isrc/core -Isrc/player -Isrc/ui -Isrc/player/ui -Ithird_party/clay \
 		-DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" \
 		$(NK_UI_CORE_SRCS) src/player/ui/launcher_secret.c src/player/ui/launcher_themes.c \
@@ -344,7 +381,7 @@ launcher-secret-selftest:
 .PHONY: nk-ui-overlay-screens-selftest
 nk-ui-overlay-screens-selftest:
 	@$(call nk_mkdir,$(BUILD_ROOT))
-	$(CC) -std=c99 -Wall -Wextra -Wpedantic -Werror -Isrc/ui -Isrc/rt/overlay -Isrc/core -Ithird_party/clay \
+	$(CC) -std=c99 $(NK_UI_OPT) -Wall -Wextra -Wpedantic -Werror -Isrc/ui -Isrc/rt/overlay -Isrc/core -Ithird_party/clay \
 		-DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" \
 		$(NK_UI_CORE_SRCS) $(NK_UI_OVERLAY_C9C_SRCS) $(NK_UI_OVERLAY_CORE_SRCS) \
 		tests/native/test_overlay_screens.c $(PLAYER_PLATFORM_LIBS) -lm \
@@ -363,7 +400,7 @@ nk-ui-overlay-screens-capture: export SDL_VIDEODRIVER := dummy
 nk-ui-overlay-screens-capture: export SDL_RENDER_DRIVER := software
 nk-ui-overlay-screens-capture:
 	@$(call nk_mkdir,$(BUILD_ROOT))
-	$(CC) -std=c99 -Wall -Wextra -Wpedantic -Werror -DNK_UI_WITH_SDL -DNK_UI_WITH_SDL_TTF -DNK_UI_SCREEN_CAPTURE \
+	$(CC) -std=c99 $(NK_UI_OPT) -Wall -Wextra -Wpedantic -Werror -DNK_UI_WITH_SDL -DNK_UI_WITH_SDL_TTF -DNK_UI_SCREEN_CAPTURE \
 		-Isrc/ui -Isrc/rt/overlay -Isrc/core -Ithird_party/clay $(SDL3_TTF_CFLAGS) \
 		-DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" \
 		$(NK_UI_CORE_SRCS) src/ui/nk_ui_ttf.c src/ui/backend/nk_ui_sdlr.c \
@@ -397,7 +434,7 @@ nk-ui-overlay-host-selftest:
 	else \
 		echo "nk-ui-overlay-host-selftest: SDL3 or SDL3_ttf headers not found; building the SKIP variant"; \
 	fi; \
-	$(CC) -std=c99 -Wall -Wextra -Wpedantic -Werror -Isrc/ui -Isrc/rt/overlay -Isrc/core -Ithird_party/clay \
+	$(CC) -std=c99 $(NK_UI_OPT) -Wall -Wextra -Wpedantic -Werror -Isrc/ui -Isrc/rt/overlay -Isrc/core -Ithird_party/clay \
 		-DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" \
 		$(SDL3_INC_FLAGS) $$sdl_defs $$host_srcs tests/native/test_overlay_host.c \
 		$$sdl_libs $(PLAYER_PLATFORM_LIBS) -lm -o $(BUILD_ROOT)/overlay-host/test_overlay_host$(EXE_EXT) || exit 1; \
@@ -421,7 +458,7 @@ nk-ui-sdlr-selftest:
 	else \
 		echo "nk-ui-sdlr-selftest: SDL3 or SDL3_ttf headers not found; building the SKIP variant"; \
 	fi; \
-	$(CC) -std=c99 -Wall -Wextra -Wpedantic -Werror -Isrc/ui -Ithird_party/clay $(SDL3_INC_FLAGS) $$sdl_defs \
+	$(CC) -std=c99 $(NK_UI_OPT) -Wall -Wextra -Wpedantic -Werror -Isrc/ui -Ithird_party/clay $(SDL3_INC_FLAGS) $$sdl_defs \
 		-DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" \
 		$(NK_UI_CORE_SRCS) src/ui/nk_ui_ttf.c src/ui/backend/nk_ui_sdlr.c tests/native/test_nk_ui_sdlr.c \
 		$$sdl_libs -lm -o $(BUILD_ROOT)/test_nk_ui_sdlr$(EXE_EXT) || exit 1; \
@@ -449,7 +486,7 @@ nk-ui-vk-selftest:
 	else \
 		echo "nk-ui-vk-selftest: Vulkan headers not found; building the SKIP variant"; \
 	fi; \
-	$(CC) -std=c99 -Wall -Wextra -Wpedantic -Werror -Isrc/ui -Ithird_party/clay $(VULKAN_INC_FLAGS) $$vk_defs \
+	$(CC) -std=c99 $(NK_UI_OPT) -Wall -Wextra -Wpedantic -Werror -Isrc/ui -Ithird_party/clay $(VULKAN_INC_FLAGS) $$vk_defs \
 		-DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" \
 		$(NK_UI_CORE_SRCS) src/ui/backend/nk_ui_vk.c tests/native/test_nk_ui_vk.c \
 		-lm $(NK_UI_VK_SELFTEST_LIBS) -o $(BUILD_ROOT)/test_nk_ui_vk$(EXE_EXT) || exit 1; \
@@ -547,7 +584,7 @@ anime4k-selftest: shader-verify
 # the pictures and that layout use the launcher's fonts: a font that does not load from the folder
 # fails, and an SDL3_ttf library that cannot be loaded at run time is a SKIP (exit 77). No Vulkan
 # headers, loader or device: SKIP (exit 77), visible in the log; NK_UI_VK_REQUIRE=1 makes a skip fail.
-ACE_UI_SELFTEST_BUILD = $(CC) -std=c99 -Wall -Wextra -Wpedantic -Werror -Isrc/ui -Isrc/rt -Isrc/rt/gpu_sdl3vk -Ithird_party/clay \
+ACE_UI_SELFTEST_BUILD = $(CC) -std=c99 $(NK_UI_OPT) -Wall -Wextra -Wpedantic -Werror -Isrc/ui -Isrc/rt -Isrc/rt/gpu_sdl3vk -Ithird_party/clay \
 	$(VULKAN_INC_FLAGS) $(SDL3_INC_FLAGS) -DNK_UI_WITH_VULKAN $$ttf_defs \
 	$(NK_UI_CORE_SRCS) src/ui/backend/nk_ui_vk.c $$ttf_srcs src/rt/osk_overlay.c \
 	src/rt/msgdialog_overlay.c src/rt/dialog_ui.c \
@@ -586,12 +623,12 @@ NK_UI_FOCUS_SDL_LIBS := $(if $(NK_UI_FOCUS_SDL_READY),$(SDL3_LDFLAGS) -lSDL3,)
 nk-ui-focus-selftest:
 	$(NK_REQUIRE_POSIX_SHELL)
 	@$(call nk_mkdir,$(BUILD_ROOT))
-	$(CC) -std=c99 -Wall -Wextra -Wpedantic -Werror -Isrc/ui -Ithird_party/clay \
+	$(CC) -std=c99 $(NK_UI_OPT) -Wall -Wextra -Wpedantic -Werror -Isrc/ui -Ithird_party/clay \
 		-DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" \
 		$(NK_UI_CORE_SRCS) src/ui/nk_ui_sdl_input.c tests/native/test_nk_ui_focus.c -lm \
 		-o $(BUILD_ROOT)/test_nk_ui_focus$(EXE_EXT)
 	$(BUILD_ROOT_RUN)/test_nk_ui_focus$(EXE_EXT)
-	$(CC) -std=c99 -Wall -Wextra -Wpedantic -Werror -Isrc/ui -Ithird_party/clay $(NK_UI_FOCUS_SDL_CFLAGS) \
+	$(CC) -std=c99 $(NK_UI_OPT) -Wall -Wextra -Wpedantic -Werror -Isrc/ui -Ithird_party/clay $(NK_UI_FOCUS_SDL_CFLAGS) \
 		-DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" \
 		$(NK_UI_CORE_SRCS) src/ui/nk_ui_sdl_input.c tests/native/test_nk_ui_focus.c -lm \
 		$(NK_UI_FOCUS_SDL_LIBS) -o $(BUILD_ROOT)/test_nk_ui_focus_sdl$(EXE_EXT)
@@ -611,6 +648,7 @@ shared-helpers-selftest:
 
 native-core-tests: cpu-lle-selftest domain-mode-selftest nkstate-selftest native-core-objects-core native-core-objects-player $(LIBCHDR_LIB) clay-layout-selftest nk-ui-core-selftest nk-ui-player-screens-selftest nk-ui-overlay-screens-selftest nk-ui-overlay-host-selftest nk-ui-sdlr-selftest nk-ui-vk-selftest nk-ui-focus-selftest shared-helpers-selftest
 	$(NK_REQUIRE_POSIX_SHELL)
+	@$(if $(NATIVE_CORE_NO_SDL3),echo "native-core-tests (Linux no-SDL3 subset): SKIP psmf-media-focused-selftest (SDL3 not found by build discovery)")
 	$(CC) -std=c99 -Wall -Wextra -Isrc/rt -DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" -DPGF_COUNT_RANGE_STEPS \
 		src/rt/pgf_public.c tests/native/test_pgf_public.c -o $(BUILD_ROOT)/test_pgf_public$(EXE_EXT)
 	$(BUILD_ROOT_RUN)/test_pgf_public$(EXE_EXT)
@@ -623,7 +661,8 @@ native-core-tests: cpu-lle-selftest domain-mode-selftest nkstate-selftest native
 	$(CC) $(NC_CFLAGS_CORE) -DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" $(NC_OBJS_CORE) \
 		tests/native/test_manifest_parser.c $(PLAYER_PLATFORM_LIBS) -o $(BUILD_ROOT)/test_manifest_parser$(EXE_EXT)
 	$(BUILD_ROOT_RUN)/test_manifest_parser$(EXE_EXT) --check
-	$(CC) $(NC_CFLAGS_CORE) -DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" $(NC_OBJS_CORE) \
+	$(CC) $(NC_CFLAGS_CORE) -DNK_LAUNCH_TEST_SEAMS -c src/core/nk_launch.c -o $(BUILD_ROOT)/nk_launch_test_seams.o
+	$(CC) $(NC_CFLAGS_CORE) -DNK_LAUNCH_TEST_SEAMS -DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" $(filter-out $(NC_OBJ_DIR)/core/nk_launch.o,$(NC_OBJS_CORE)) $(BUILD_ROOT)/nk_launch_test_seams.o \
 		tests/native/native_test_isolation.c tests/native/test_launch_resolution.c $(PLAYER_PLATFORM_LIBS) -o $(BUILD_ROOT)/test_launch_resolution$(EXE_EXT)
 	$(BUILD_ROOT_RUN)/test_launch_resolution$(EXE_EXT); rc=$$?; \
 	if [ $$rc -eq 77 ]; then echo "SKIP test_launch_resolution (exit 77: a leg NOT_RUN on this host; each is named above)"; \
@@ -642,12 +681,14 @@ native-core-tests: cpu-lle-selftest domain-mode-selftest nkstate-selftest native
 	$(BUILD_ROOT_RUN)/test_update_check$(EXE_EXT); rc=$$?; \
 		if [ "$$rc" = 77 ]; then echo "SKIP test_update_check link-safety case (exit 77; the reason is printed above)"; \
 		elif [ "$$rc" != 0 ]; then exit "$$rc"; fi
+	$(call NEWS_TEST_BIN_CMD)
+	$(BUILD_ROOT_RUN)/test_news$(EXE_EXT)
 	$(call COVER_ART_TEST_BIN_CMD)
 	$(BUILD_ROOT_RUN)/test_cover_art$(EXE_EXT)
 	$(call ADHOC_SERVERS_TEST_BIN_CMD)
 	$(BUILD_ROOT_RUN)/test_adhoc_servers$(EXE_EXT)
 	$(CC) $(NC_CFLAGS_PLAYER) -DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" $(NC_OBJS_PLAYER) src/player/package_builder.c src/player/cheat_db.c \
-		tests/native/native_test_isolation.c tests/native/test_cheat_db.c $(PLAYER_EXTRA_LIBS) -o $(BUILD_ROOT)/test_cheat_db$(EXE_EXT)
+		tests/native/native_test_isolation.c tests/native/test_cheat_db.c $(PLAYER_EXTRA_LIBS) $(LOOPBACK_TEST_LIBS) -o $(BUILD_ROOT)/test_cheat_db$(EXE_EXT)
 	$(BUILD_ROOT_RUN)/test_cheat_db$(EXE_EXT)
 	$(call DISCORD_PRESENCE_TEST_BIN_CMD)
 	$(BUILD_ROOT_RUN)/test_discord_presence$(EXE_EXT)
@@ -675,7 +716,7 @@ native-core-tests: cpu-lle-selftest domain-mode-selftest nkstate-selftest native
 		tests/native/pcm_wav_dump.c tests/native/test_pcm_wav_dump.c -o $(BUILD_ROOT)/test_pcm_wav_dump$(EXE_EXT)
 	$(BUILD_ROOT_RUN)/test_pcm_wav_dump$(EXE_EXT)
 	$(CC) $(NC_CFLAGS_CORE) -DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" $(NC_OBJS_CORE) \
-		src/rt/prx_loader.c src/rt/archive_vfs.c \
+		src/rt/prx_loader.c src/rt/archive_vfs.c src/rt/pgd.c \
 		tests/native/test_fuzz_parsers.c $(PLAYER_PLATFORM_LIBS) -o $(BUILD_ROOT)/test_fuzz_parsers$(EXE_EXT)
 	$(BUILD_ROOT_RUN)/test_fuzz_parsers$(EXE_EXT) --iters 100
 	$(call PSMF_PRODUCER_SELFTEST_CMD,100)
@@ -686,6 +727,7 @@ native-core-tests: cpu-lle-selftest domain-mode-selftest nkstate-selftest native
 	$(call RELAY_CODEC_SELFTEST_CMD)
 	$(call ADHOC_NET_SELFTEST_CMD)
 	$(call RELAY_CLIENT_SELFTEST_CMD)
+	$(call LAN_HOST_SELFTEST_CMD)
 	$(call ACHIEVEMENTS_SELFTEST_CMD)
 	$(CC) $(NC_CFLAGS_CORE) -DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" $(NC_OBJS_CORE) \
 		tests/native/native_test_isolation.c tests/native/test_portable_mode.c $(PLAYER_PLATFORM_LIBS) -o $(BUILD_ROOT)/test_portable_mode$(EXE_EXT)
@@ -717,7 +759,7 @@ DISC_EXPAND_UBSAN_FLAGS := -fsanitize=undefined -fno-sanitize-recover=all
 fuzz-parsers:
 	@$(call nk_mkdir,$(BUILD_ROOT))
 	$(CC) -std=c99 -Wall -Wextra $(FUZZ_SAN_FLAGS) -Isrc/core -Isrc/core/generated -Isrc/rt -DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" \
-		$(PLAYER_CORE_SOURCES) $(PLAYER_PLAT_SOURCES) src/rt/prx_loader.c src/rt/archive_vfs.c \
+		$(PLAYER_CORE_SOURCES) $(PLAYER_PLAT_SOURCES) src/rt/prx_loader.c src/rt/archive_vfs.c src/rt/pgd.c \
 		tests/native/test_fuzz_parsers.c $(PLAYER_PLATFORM_LIBS) -o $(BUILD_ROOT)/test_fuzz_parsers$(EXE_EXT)
 	$(BUILD_ROOT_RUN)/test_fuzz_parsers$(EXE_EXT) --iters $(FUZZ_ITERS)
 	$(MAKE) --no-print-directory psmf-producer-selftest \

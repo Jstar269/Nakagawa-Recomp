@@ -3757,8 +3757,9 @@ int main(int argc, char **argv) {
         self.assertNotIn("automatic decryption is in the works", cli_executable["message"].lower())
         self.assertNotRegex(cli_executable["message"], r"#[0-9]+")
 
-        decrypted_dir.mkdir(parents=True)
         eboot = decrypted_dir / "EBOOT.elf"
+        self.assertFalse(eboot.exists())
+        decrypted_dir.mkdir(parents=True, exist_ok=True)
         eboot.write_bytes(b"not an ELF")
         invalid = inspect_compatibility_preflight(
             iso_file, metadata=metadata, runtime_root=user_root
@@ -4064,7 +4065,8 @@ int main(int argc, char **argv) {
 
     def test_experimental_build_uses_the_disc_checks_decrypted_module(self) -> None:
         # An encrypted disc module resolves to the plain copy the player's disc check
-        # decrypted into the per-title folder; without one the build stops by name.
+        # decrypted into the per-title folder. If the disc check refuses the
+        # module, the build stops by name before invoking the planner.
         disc_id = "TEST00072"
         plain = build_plain_mips_elf(e_type=0xFFA0, vaddr=0, memsz=0x1000)
         result, user_root, command, stderr = self._experimental_module_build(
@@ -4077,11 +4079,19 @@ int main(int argc, char **argv) {
         self.assertEqual((module_dir / "libfont.prx").read_bytes(), plain)
 
         disc_id = "TEST00073"
-        result, user_root, command, stderr = self._experimental_module_build(
-            disc_id, {"libfont.prx": build_psp_container()},
-        )
+        with (
+            patch.object(nk_cli.decrypt_tool, "find_or_build_tool", return_value=Path("nk_decrypt")),
+            patch.object(nk_cli.decrypt_tool, "_run_tool_member",
+                         return_value=(4, "synthetic malformed module")) as decrypt,
+        ):
+            result, user_root, command, stderr = self._experimental_module_build(
+                disc_id, {"libfont.prx": build_psp_container()},
+            )
+        decrypt.assert_called_once()
+        self.assertEqual(decrypt.call_args.args[2], "PSP_GAME/USRDIR/libfont.prx")
         self.assertEqual(result, 1)
         self.assertEqual(command, [])
+        self.assertIn("MALFORMED_INPUT", stderr)
         self.assertIn("still encrypted", stderr)
         self.assertNotIn("TEST_STOP_AFTER_MODULE_INTAKE", stderr)
         profile = json.loads(
@@ -5722,7 +5732,7 @@ class PackageBuildFailureMessageTests(unittest.TestCase):
     _LIBRARIES_MISSING = (
         "BUILD_LIBRARIES_MISSING: building a game needs SDL3's development files (its headers "
         "and libSDL3.so), which this system does not have. For SDL3, install libsdl3-dev where "
-        "your distribution has it; Ubuntu 24.04 has none: build SDL3 as "
+        "available or SDL3-devel on Fedora. Ubuntu 24.04 has none: build SDL3 as "
         "docs/LINUX_DEVELOPMENT.md shows."
     )
 
@@ -5912,6 +5922,29 @@ class PackageBuildFailureMessageTests(unittest.TestCase):
                          "b.c:2:3: error: bad")
         self.assertIsNone(first("make: *** [Makefile:1: all] Error 2\nwarning: nothing\n"))
         self.assertEqual(len(first("x.c:1:1: error: " + "y" * 1000)), 300)
+
+    def test_longest_failure_message_fits_the_players_event(self) -> None:
+        """#4530: the player read a build's reason into 511 bytes, so a compiler message in
+        multi-byte text lost its end, and its cut could split a character. The longest reason
+        this writes (a 300-character diagnostic in four-byte characters, the lowest exit code
+        and a log path as long as the player's) fits PACKAGE_BUILD_MESSAGE_LEN whole."""
+        header = (ROOT / "src" / "player" / "package_builder.h").read_text(encoding="utf-8")
+        found = re.search(r"#define PACKAGE_BUILD_MESSAGE_LEN (\d+)", header)
+        self.assertIsNotNone(found)
+        room = int(cast(re.Match[str], found).group(1)) - 1
+        types = (ROOT / "src" / "core" / "nk_types.h").read_text(encoding="utf-8")
+        found = re.search(r"#define NK_MAX_PATH (\d+)", types)
+        self.assertIsNotNone(found)
+        path_bytes = int(cast(re.Match[str], found).group(1)) - 1
+        diagnostic = "x.c:1:1: error: " + "\U0001D11E" * 400 + "TAIL"
+        log_file = Path("logs") / ("é" * ((path_bytes - 30) // 2) + ".log")
+        while len(str(log_file).encode("utf-8")) < path_bytes:
+            log_file = log_file.with_name("x" + log_file.name)
+        self.assertEqual(len(str(log_file).encode("utf-8")), path_bytes)
+        message = nk_cli._package_build_failure_message(diagnostic, -2147483648, log_file)
+        self.assertIn("error: " + "\U0001D11E", message)
+        self.assertTrue(message.endswith(f"(exit code -2147483648; full log: {log_file})"))
+        self.assertLessEqual(len(message.encode("utf-8")), room)
 
     def test_fallback_names_log_file_when_one_was_requested(self) -> None:
         rc, message, log_file = self._build_with_failing_compile(

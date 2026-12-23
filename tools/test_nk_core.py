@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import argparse
 import ast
 import dataclasses
 import json
@@ -336,13 +337,15 @@ class NkCoreTests(unittest.TestCase):
             text: str = nk_cli._bringup_human_summary(report)
             return text
 
-        self.assertIn("--user-data-root", summary("EXECUTABLE_UNSUPPORTED"))
         decrypt = summary("GUEST_MODULE_DECRYPTION_REQUIRED")
         self.assertNotIn("does not decrypt", decrypt)
-        self.assertIn("--user-data-root", decrypt)
-        # Both name the flag that runs the disc check here, so the player is not needed.
-        self.assertIn("--decrypt-with-disc-check", summary("EXECUTABLE_UNSUPPORTED"))
-        self.assertIn("--decrypt-with-disc-check", decrypt)
+        # The disc check runs on every bring-up (#5127): neither asks for a switch or for the
+        # player, and both point at the refusal named above.
+        for text in (summary("EXECUTABLE_UNSUPPORTED"), decrypt):
+            self.assertNotIn("--decrypt-with-disc-check", text)
+            self.assertNotIn("open this disc in the player", text)
+            self.assertIn("named above", text)
+            self.assertIn("--user-data-root", text)
         running = summary("LAUNCH_TIMEOUT", reached_stage="launch",
                           presentation={"frame_submissions": 310})
         self.assertIn("still running", running)
@@ -1006,6 +1009,41 @@ class NkCoreTests(unittest.TestCase):
         self.assertEqual(plan.call_args.kwargs["user_data_root"], custom_root.resolve())
         self.assertIn(f"SR_USER_DATA_ROOT: {custom_root}", out.getvalue())
         self.assertIn(f"SR_FONTDIR: {project_font}", out.getvalue())
+
+    def test_every_cli_option_says_what_it_does(self) -> None:
+        """#5078: each option of each nk_cli.py command, nested ones included, has a help sentence
+        (or is hidden on purpose with argparse.SUPPRESS), and `launch --profile` says what each
+        profile changes. Failing before: `launch --profile` listed its four profiles and said
+        nothing about them."""
+
+        class Built(Exception):
+            pass
+
+        def stop(parser: argparse.ArgumentParser, *_args: object, **_kwargs: object) -> None:
+            raise Built(parser)
+
+        with patch.object(sys, "argv", ["nk_cli.py"]), \
+                patch.object(argparse.ArgumentParser, "parse_args", stop), \
+                self.assertRaises(Built) as built:
+            nk_cli.main()
+        pending = [("nk_cli.py", built.exception.args[0])]
+        options: dict[str, argparse.Action] = {}
+        while pending:
+            command, parser = pending.pop()
+            for action in parser._actions:
+                if isinstance(action, argparse._SubParsersAction):
+                    pending.extend((f"{command} {name}", sub) for name, sub in action.choices.items())
+                elif not isinstance(action, argparse._HelpAction):
+                    options[f"{command} {action.dest}"] = action
+        self.assertIn("nk_cli.py fonts import folder", options)
+        for name, action in options.items():
+            with self.subTest(option=name):
+                self.assertTrue(action.help, "no help sentence")
+        profile = options["nk_cli.py launch profile"]
+        assert profile.choices is not None and profile.help is not None
+        self.assertEqual(len(list(profile.choices)), 4)
+        for choice in profile.choices:
+            self.assertIn(str(choice), profile.help)
 
     def test_bringup_child_environment_names_its_own_user_data_root(self) -> None:
         """The bring-up's own runtime launch names the root it built under, not an inherited
@@ -2090,6 +2128,7 @@ int main(int argc, char **argv) {
                 if sys.platform == "win32"
                 else REPO_ROOT / "src" / "core" / "nk_platform_posix.c"
             )
+            assert self.gcc is not None  # setUp skips the test without gcc
             cc = [
                 self.gcc, "-std=c99", "-Wall", "-Wextra",
                 "-I", str(src_dir),

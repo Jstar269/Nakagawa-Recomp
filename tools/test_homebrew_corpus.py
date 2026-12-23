@@ -211,6 +211,30 @@ class CorpusPinTests(unittest.TestCase):
         refused(lambda c: c["programs"][0]["files"][0].update(upstream_path="src/samples/../../x.c"),
                 "under src/samples/")
 
+    def test_ids_and_pins_must_match_the_whole_value(self) -> None:
+        broken = copy.deepcopy(self.corpus)
+        source = broken["source"]
+        program = broken["programs"][0]
+        for entry, field, message in (
+            (source, "commit", "exact 40-hex revision"),
+            (source, "license_blob_sha1", "license_blob_sha1"),
+            (source["delivery"], "archive_sha256", "archive_sha256"),
+            (program, "id", "malformed or repeated"),
+            (program["files"][0], "git_blob_sha1", "40-hex git_blob_sha1"),
+        ):
+            with self.subTest(field=field), patch.dict(entry, {field: entry[field] + "\n"}):
+                with self.assertRaisesRegex(homebrew_corpus.CorpusError, message):
+                    homebrew_corpus.validate(broken)
+
+    def test_non_string_program_ids_are_refused(self) -> None:
+        invalid_ids: tuple[object, ...] = (None, 7, [])
+        for value in invalid_ids:
+            with self.subTest(value=value):
+                broken = copy.deepcopy(self.corpus)
+                broken["programs"][0]["id"] = value
+                with self.assertRaisesRegex(homebrew_corpus.CorpusError, "malformed or repeated"):
+                    homebrew_corpus.validate(broken)
+
     def test_a_result_without_backing_evidence_is_refused(self) -> None:
         def refused(**expected: object) -> None:
             broken = copy.deepcopy(self.corpus)
@@ -636,6 +660,10 @@ class CorpusRuntimeSmokeTests(unittest.TestCase):
     def test_phase_cleanup_keeps_session_after_early_exit_and_interrupt(self) -> None:
         with self.subTest(mode="early-exit"):
             self.check_phase_cleanup("early-exit", AssertionError, "fixture phase exited with live session members")
+        # A shell can start its background jobs (CI's quick test lanes) with SIGINT ignored, and this
+        # process inherits that. The interrupt needs the handler a terminal gives.
+        previous = signal.signal(signal.SIGINT, signal.default_int_handler)
+        self.addCleanup(signal.signal, signal.SIGINT, previous)
         with self.subTest(mode="interrupt"):
             self.check_phase_cleanup("interrupt", KeyboardInterrupt, "")
 
@@ -839,6 +867,7 @@ else:
                 "SR_DETERMINISTIC_CLOCK": "1",
                 "SR_FBSNAP": "8",
                 "SR_FBSNAP_WINDOWS": "28-130",
+                "SR_PAUSE_SCRIPT": "50:1500",
             }
             launched = self.run_phase(
                 "play through the real Vulkan presenter",
@@ -849,12 +878,37 @@ else:
             )
             self.assertIn(f"PLAY NOW available for {disc_id}", launched)
             self.assertIn(f"HEADLESS_ACCEPTANCE status=PASS presented_frames={CUBE_PRESENTS} child_exit=42", launched)
-            boot_path, = (user / "cache").glob("player-boot-*.events")
-            boot = boot_path.read_text(encoding="utf-8", errors="replace")
+            # The run's output is kept as the title's last log once the child ends (#4201).
+            self.assertEqual(list((user / "cache").glob("player-boot-*.events")), [])
+            boot = (user / "logs" / f"game-{disc_id}-last.txt").read_text(encoding="utf-8", errors="replace")
             self.assertIn("phase=render_path presenter=vulkan ge=gpu ", boot)
             self.assertIn("COMPAT_PATCH_REPORT: fired=0 none", boot)
+            entered = re.search(r"^SR_PAUSE: entered source=script vcount=(\d+) vbl=(\d+) "
+                                r"vtime_us=(\d+) ", boot, re.M)
+            resumed = re.search(r"^SR_PAUSE: resumed vcount=(\d+) vbl=(\d+) vtime_us=(\d+) "
+                                r"paused_ms=(\d+) ", boot, re.M)
+            self.assertIsNotNone(entered, "the running guest never entered the pause menu")
+            self.assertIsNotNone(resumed, "the running guest never resumed")
+            assert entered is not None and resumed is not None
+            self.assertEqual(entered.groups(), resumed.groups()[:3],
+                             "guest VBlank or virtual time advanced during the pause")
+            self.assertGreaterEqual(int(resumed[4]), 1500)
+            self.assertNotIn("the overlay pages are unavailable", boot)
+            self.assertNotIn("the overlay image", boot)
+            stats = re.search(r"^SR_PAUSE: stats canvas=(\d+)x(\d+) [^\n]* presents=(\d+) [^\n]* "
+                              r"menu_pixels=(\d+)$", boot[entered.end():resumed.start()], re.M)
+            self.assertIsNotNone(stats, "the pause logged no stats line")
+            assert stats is not None
+            width, height, presents, menu_pixels = map(int, stats.groups())
+            self.assertGreater(presents, 0, "the pause presented no frame")
+            # The frozen frame under the menu is presented even when the pages draw nothing, so
+            # presents alone prove no page. The menu's panel covers far more than a twentieth.
+            self.assertGreater(menu_pixels, width * height // 20,
+                               "the pause menu drew no page over the frozen frame")
             captures = re.findall(r"FBSNAP f=(\d+) swapchain capture -> frame_v\1\.ppm \(result=(-?\d+)\)", boot)
             self.assertTrue(captures and all(result == "1" for _, result in captures), captures)
+            self.assertTrue(any(int(vcount) < int(entered[1]) for vcount, _ in captures), captures)
+            self.assertTrue(any(int(vcount) > int(resumed[1]) for vcount, _ in captures), captures)
             frames = sorted(package.glob("frame_v*.ppm"))
             self.assertEqual({frame.name for frame in frames}, {f"frame_v{vcount}.ppm" for vcount, _ in captures})
             textured, motion, faces = check_cube_frames(frames)

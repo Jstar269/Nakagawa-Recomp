@@ -66,6 +66,15 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[3]
 
+#: The suffix the Makefile gives a title executable (EXE_EXT in mk/runtime_sources.mk): ".exe" on
+#: Windows and none elsewhere, so a Linux build writes pl_zero, not pl_zero.exe (#5243).
+EXE_SUFFIX = ".exe" if os.name == "nt" else ""
+
+
+def executable_path(build_dir: Path, stem: str) -> Path:
+    """The title executable the build writes for *stem* in *build_dir*."""
+    return build_dir / f"{stem}{EXE_SUFFIX}"
+
 R_MIPS_32 = 2
 R_MIPS_26 = 4
 R_MIPS_HI16 = 5
@@ -2761,7 +2770,7 @@ def verify(build_dir: Path, workload: str) -> int:
             raise RuntimeError("title2 memory-cell address contract drifted")
 
     image_path = build_dir / f"{stem}_image.bin"
-    executable = build_dir / f"{stem}.exe"
+    executable = executable_path(build_dir, stem)
     main_c = build_dir / f"{stem}_recomp.c"
     funcs_h = build_dir / f"{stem}_recomp_funcs.h"
     imports_toml = build_dir / f"{stem}_imports.toml"
@@ -2879,7 +2888,8 @@ def validate_title2_negative_output(completed) -> None:
         )
     required = (
         "HLE: unimplemented nid 0xdead2f02 (unknown) (thread uid 0x",
-        '-> add a handler in src/rt/hle.c: sr_hle_register(0xdead2f02u, "sceUnknown", h_...);',
+        '-> add a handler in its subsystem\'s src/rt/hle_<subsystem>.c: '
+        'sr_hle_register(0xdead2f02u, "sceUnknown", h_...);',
     )
     missing = [marker for marker in required if marker not in combined]
     if missing:
@@ -2930,7 +2940,7 @@ def run(build_dir: Path, workload: str, negative: bool = False) -> int:
     # The runtime is spawned with cwd=ROOT, so every path handed to the child is
     # absolute: a relative program path is resolved by CreateProcess against THIS
     # process's cwd, which is not the frame the child runs in.
-    executable = (build_dir / f"{stem}.exe").resolve()
+    executable = executable_path(build_dir, stem).resolve()
     image_path = (build_dir / f"{stem}_image.bin").resolve()
 
     if workload == "ladder-title2-negative":

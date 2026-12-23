@@ -101,7 +101,7 @@ LITE_RT := $(PORTABLE_CORE_SRCS) $(HLE_SRCS) \
 	src/rt/nkstate.c src/rt/msgdialog_overlay.c src/rt/dialog_ui.c
 LITE_CORE := nk_platform_n3ds nk_shared_helpers nk_input_profile nk_font nk_json \
 	nk_xb nk_zip nk_psp_inflate nk_cheats nk_adhoc_net nk_adhoc_relay
-LITE_SRCS := $(sort $(LITE_RT) $(addprefix src/core/,$(addsuffix .c,$(LITE_CORE))) \
+LITE_SRCS := $(sort $(LITE_RT) $(PGD_CRYPTO_SRCS) $(addprefix src/core/,$(addsuffix .c,$(LITE_CORE))) \
 	src/platform/n3ds/lite_main.c src/platform/n3ds/lite_present.c)
 LITE_OBJS := $(LITE_SRCS:%.c=$(LITE_OUT)/arm/%.o)
 LITE_GENERATED := $(wildcard $(BUILD_DIR)/$(GAME_NAME)_recomp*.c)

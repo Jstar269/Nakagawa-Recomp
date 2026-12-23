@@ -391,6 +391,22 @@ class EnvRegistryTests(unittest.TestCase):
                 self.assertEqual(test_only, name in classes["Compile-gated test options"],
                                  "option class disagrees with NK_PLAYER_UI_REGRESSION_TEST")
 
+    def test_player_option_help_names_no_host_kind(self):
+        """#5078: the player's --help is the same on every host, so an option's help says "this
+        device", never "this PC". Failing before: --prepare built the game "for this PC"."""
+        table = CLI_TABLE_RE.search(PLAYER.read_text(encoding="utf-8"))
+        self.assertIsNotNone(table)
+        assert table is not None
+        helps = {}
+        for token in CLI_TOKEN_RE.finditer(table.group(1)):
+            if token["option"] and token["help"] != "NULL":
+                helps[token["option"]] = "".join(re.findall(r'"((?:[^"\\\n]|\\.)*)"',
+                                                            token["help"]))
+        self.assertIn("--prepare", helps)
+        for name, text in helps.items():
+            with self.subTest(option=name):
+                self.assertNotRegex(text, r"\bPCs?\b")
+
     def test_documented_environment_has_explicit_stability_classes(self):
         classes = stability_classes(STABILITY.read_text(encoding="utf-8"), "Variables")
         self.assertEqual(set(classes), ENV_CLASSES, "environment stability class headings changed")

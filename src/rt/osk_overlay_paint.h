@@ -22,6 +22,7 @@ int osk_overlay_paint_available(void);
 /* Draw the keyboard over a w x h frame of little-endian XRGB words ((r << 16) | (g << 8) | b),
  * in place. Draws nothing when SDL cannot draw. */
 void osk_overlay_paint(const OskOverlay *o, uint32_t *px, int w, int h);
+void osk_overlay_paint_with_hits(const OskOverlay *o, uint32_t *px, int w, int h, OskHitMap *hits);
 
 /* Where osk_overlay_paint puts the rows of keys: the first at frame row OSK_PAINT_GRID_Y, one
  * every OSK_PAINT_ROW_H rows. */

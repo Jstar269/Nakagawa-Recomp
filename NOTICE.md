@@ -165,14 +165,20 @@ We aim to respond promptly and will remove material where appropriate.
   links `src/rt/audio_sdl3.c` instead.
 - **Vulkan** — Apache-2.0 loader/header ecosystem; this repository does not
   redistribute a Vulkan SDK or loader binary.
+- **Windows embedded CPython prerequisites (#1285)** — the optional Windows build-tool
+  bundle stages the official CPython 3.15.3 AMD64 embeddable package (PSF-2.0). It keeps
+  the package's `LICENSE.txt`, including the Microsoft runtime redistribution terms, and
+  copies pinned library notices from the corresponding source archives. The
+  [bundled prerequisite licensing policy](docs/PREVIEW_RELEASE.md#bundled-prerequisite-licensing-policy)
+  lists the CPython build inputs and the files they provide.
 - **Android on-device C toolchain (#360)** — nothing vendored; the repository holds the
   pins, the build tools and their tests ([`android/toolchain/PROVENANCE.md`](android/toolchain/PROVENANCE.md)).
   `tools/android_toolchain.py` builds clang, lld, compiler-rt builtins, libunwind,
-  libc++abi and libc++ from the LLVM 21.1.8 release tarball (Apache-2.0 WITH
+  libc++abi and libc++ from the LLVM 23.1.8 release tarball (Apache-2.0 WITH
   LLVM-exception), and `tools/android_sysroot.py` builds the sysroot from AOSP
-  `android-16.0.0_r4` (bionic: BSD-style and Apache-2.0, its kernel uapi headers
+  `android-17.0.0_r2` (bionic: BSD-style and Apache-2.0, its kernel uapi headers
   GPL-2.0-only WITH Linux-syscall-note; liblog, libandroid and libvulkan symbol files
-  and `android/log.h`: Apache-2.0) and Khronos Vulkan-Headers v1.4.363 (Apache-2.0 OR
+  and `android/log.h`: Apache-2.0) and Khronos Vulkan-Headers v1.4.372 (Apache-2.0 OR
   MIT). Every input is checked by commit or SHA-256. The sysroot archive ships each of
   those licence texts under `NOTICES/`, including the GPL-2.0-only and
   Linux-syscall-note texts. No Android NDK file is shipped. The toolchain assets ship
@@ -185,10 +191,10 @@ We aim to respond promptly and will remove material where appropriate.
   tarball, its SHA-256 and the build scripts' commit; a release that ships the APK
   carries that tarball, and `tools/android_toolchain.py` at the release's revision
   (it holds make's configure and build settings), as make's corresponding source.
-  It also stages the official CPython 3.15.2 Android release unchanged (PSF-2.0,
-  with OpenSSL 3.5.9 under Apache-2.0 and SQLite 3.53.4 in the public domain), with
+  It also stages the official CPython 3.15.3 Android release unchanged (PSF-2.0,
+  with OpenSSL 3.5.10 under Apache-2.0 and SQLite 3.53.4 in the public domain), with
   the release's `LICENSE.txt`, CPython's `Doc/license.rst`, and the licence files
-  of OpenSSL 3.5.9, bzip2 1.0.8, XZ Utils 5.4.6 and Zstandard 1.5.7.
+  of OpenSSL 3.5.10, bzip2 1.0.8, XZ Utils 5.4.6 and Zstandard 1.6.0.
 - **Opt-in LLVM IR backend toolchain (#330)** — nothing vendored, linked or shipped.
   `CODEGEN_BACKEND=llvm` runs the developer's own `clang` and `llvm-link` (MSYS2 UCRT64
   `mingw-w64-ucrt-x86_64-clang` and `mingw-w64-ucrt-x86_64-llvm-tools`, which MSYS2's
@@ -319,7 +325,7 @@ License choices and combination notes:
   three into `libfreetype-6.dll` but installs only `FTL.TXT`, so the package
   ships `src/bdf/README` and `src/pcf/README` from upstream at the packaged tag,
   and its notices repeat `fthash.c`'s copyright lines.
-- **SDL3** is zlib, but `SDL3.dll` also compiles `src/video/yuv2rgb`
+- **SDL3 3.4.22** uses the zlib licence. Its Windows DLL also compiles `src/video/yuv2rgb`
   (BSD-3-Clause, Adrien Descamps) and, on Windows, HIDAPI, which may be used
   under GPL-3.0, a BSD-style licence or its original licence; this distribution
   uses the **BSD-style** option. Both binary clauses ask for the text in the
@@ -328,7 +334,7 @@ License choices and combination notes:
   from upstream at the packaged tag.
 - **Graphite2** is granted under four licenses (LGPL-2.1+, MPL-2.0, GPL-2.0+,
   or MIT) by its upstream `LICENSE`; this distribution uses the **MIT** option.
-- **HarfBuzz**'s `COPYING` refers readers to `COPYING` files in subdirectories.
+- **HarfBuzz 15.2.0**'s `COPYING` refers readers to `COPYING` files in subdirectories.
   At the packaged tag, `src/ms-use/COPYING` (MIT, Microsoft Corporation) is the
   licence of the data from which the Universal Shaping Engine and vowel-constraint
   tables compiled into `libharfbuzz-0.dll` are generated, so the package ships it
@@ -350,8 +356,10 @@ package, which is what lets a user modify and relink it (issue #421).
 ## Public-safe exclusions
 
 The public source profile excludes the legacy PGF parser, all firmware font data
-and any PGD implementation; the project-authored PGF reader `src/rt/pgf_public.c`
-is public and reads only fonts the user supplies. It also excludes the sal063-
+and the retired private PGD backend; the project-authored PGF reader `src/rt/pgf_public.c`
+is public and reads only fonts the user supplies, and the disc PGD reader `src/rt/pgd.c`,
+adapted from PPSSPP (`src/core/PROVENANCE.md`), is public and takes its key from the
+game at run time. It also excludes the sal063-
 derived ISO/VFS and SDL audio implementations until their separate public review
 is complete. These exclusions are enforced by
 `assets/public_source_profile.json`, not by a disclaimer. The unavailable seams
@@ -417,6 +425,15 @@ only to identify the game. docs/media/hst-title-screen-960.png is the same captu
 pixels for the project website, under the same terms. The repository contains no game data files, and
 users need their own copy of the game. Both files are listed with the SHA-256 of their exact bytes in
 assets/release_manifest.json.
+
+## Presentation screenshot of four games
+
+The PNG file docs/media/readme-four-games-960.png is a presentation screenshot, 960 by 544 pixels, of four games
+running in Nakagawa Recomp: Hot Shots Tennis: Get a Grip, God of War: Chains of Olympus, LittleBigPlanet and Guilty
+Gear XX Accent Core Plus. The games, their logos, artwork and on-screen text belong to their publishers and are not
+licensed under this repository's GPL-3.0-or-later declaration; the image is shown only to identify the games. The
+repository contains no game data files, and users need their own copy of each game. The file is listed with the SHA-256
+of its exact bytes in assets/release_manifest.json.
 
 ## Project website share card
 

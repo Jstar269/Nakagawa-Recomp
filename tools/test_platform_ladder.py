@@ -45,6 +45,12 @@ from ci_test_shards import nightly_tier  # noqa: E402
 import hle_sources  # noqa: E402
 
 
+# The name the Makefile gives a title executable on this host: $(GAME_NAME)$(EXE_EXT), and EXE_EXT
+# is ".exe" on Windows and empty elsewhere (mk/runtime_sources.mk, #5243). Spelled out here, not
+# read from the generator, so a generator that asks for the wrong name fails.
+HOST_EXE = ".exe" if os.name == "nt" else ""
+
+
 EXPECTED_PRX_SHA256 = {
     "ladder-zero": "36767dfb9c9f600d2dee63aa53acf2579cd2cbf4e46318a0778322ed782b8318",
     "ladder-reloc": "7ea700a4af56737e6f6f61dd3c211d402118d3a6db40726395db72d4ba6513a2",
@@ -326,6 +332,24 @@ class LadderGapEncodingTests(unittest.TestCase):
         self.assertEqual(effective, plan.base + plan.data_seg_vaddr + 0x390)
 
 
+class ExecutableNameTests(unittest.TestCase):
+    """#5243: verify names the executable the build writes on this host, so a Linux build's
+    pl_zero is not reported missing as pl_zero.exe."""
+
+    def test_verify_finds_the_executable_the_build_writes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            build_dir = Path(tmp)
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(generator.generate(build_dir / "fixture", "ladder-zero"), 0)
+            for name in (f"pl_zero{HOST_EXE}", "pl_zero_image.bin", "pl_zero_recomp.c",
+                         "pl_zero_recomp_funcs.h", "pl_zero_imports.toml"):
+                (build_dir / name).write_bytes(b"")
+            # Every file the build writes is there, so verify goes past its missing-file check
+            # and stops at the first check of their contents.
+            with self.assertRaisesRegex(RuntimeError, "^no generated chunk sources found$"):
+                generator.verify(build_dir, "ladder-zero")
+
+
 class FixturePinTests(unittest.TestCase):
     def test_generation_is_pinned_and_churn_free(self):
         for workload, expected in EXPECTED_PRX_SHA256.items():
@@ -470,7 +494,7 @@ class HostileEnvironmentTests(unittest.TestCase):
     @nightly_tier
     def test_zero_runs_with_empty_dataroot_and_wrong_cwd(self):
         workloads_dir = WORKLOADS / "ladder-zero"
-        exe = workloads_dir / "pl_zero.exe"
+        exe = workloads_dir / f"pl_zero{HOST_EXE}"
         image = workloads_dir / "pl_zero_image.bin"
         _ensure_workload(self, "platform-ladder-zero", lambda: exe.is_file() and image.is_file())
         plan = generator.PLANS["ladder-zero"]
@@ -494,7 +518,7 @@ class HostileEnvironmentTests(unittest.TestCase):
     @nightly_tier
     def test_generator_ignores_ambient_runtime_output_controls(self):
         workloads_dir = WORKLOADS / "ladder-zero"
-        exe = workloads_dir / "pl_zero.exe"
+        exe = workloads_dir / f"pl_zero{HOST_EXE}"
         image = workloads_dir / "pl_zero_image.bin"
         _ensure_workload(self, "platform-ladder-zero", lambda: exe.is_file() and image.is_file())
 
@@ -553,7 +577,7 @@ class ChildEnvironmentContractTests(unittest.TestCase):
                     7,
                     stdout=(
                         f"HLE: unimplemented nid {unsupported} (unknown) (thread uid 0x133)\n"
-                        f"     -> add a handler in src/rt/hle.c: "
+                        f"     -> add a handler in its subsystem's src/rt/hle_<subsystem>.c: "
                         f'sr_hle_register({unsupported}u, "sceUnknown", h_...);\n'
                     ),
                     stderr="",
@@ -666,7 +690,7 @@ class SpawnPathContractTests(unittest.TestCase):
             os.chdir(previous_cwd)
         self.assertTrue(os.path.isabs(captured["command"][0]))
         self.assertEqual(
-            Path(captured["command"][0]).resolve(), (build_dir / "pl_fs.exe").resolve()
+            Path(captured["command"][0]).resolve(), (build_dir / f"pl_fs{HOST_EXE}").resolve()
         )
         image_arg = captured["command"][2]
         self.assertTrue(os.path.isabs(image_arg))
@@ -685,14 +709,14 @@ class MutationKillTests(unittest.TestCase):
         cls.workloads = WORKLOADS
 
     def _exe_ready(self, name: str) -> bool:
-        returned: bool = (self.workloads / name / f"{name.split('/')[-1]}.exe").is_file()
+        returned: bool = (self.workloads / name / f"{name.split('/')[-1]}{HOST_EXE}").is_file()
         return returned
 
     @nightly_tier
     def test_m9_flipping_expected_result_kills_fpu_word_gate(self):
         """M9-adjacent: ignoring guest RM would change words 2/6/7; prove the
         gate detects ANY single-word drift by flipping one expectation."""
-        exe = self.workloads / "ladder-fpu" / "pl_fpu.exe"
+        exe = self.workloads / "ladder-fpu" / f"pl_fpu{HOST_EXE}"
         image = self.workloads / "ladder-fpu" / "pl_fpu_image.bin"
         _ensure_workload(self, "platform-ladder-fpu", lambda: exe.is_file() and image.is_file())
         results = generator.l4_results()
@@ -726,14 +750,14 @@ class MutationKillTests(unittest.TestCase):
         self.assertEqual(len(nids), 6)
         self.assertEqual(len(set(nids)), len(nids))
         built = self.workloads / "ladder-sched"
-        exe = built / "pl_sched.exe"
+        exe = built / f"pl_sched{HOST_EXE}"
         _ensure_workload(self, "platform-ladder-sched", lambda: exe.is_file())
 
         scratch = Path(tempfile.mkdtemp(prefix="pl_m7_"))
         self.addCleanup(shutil.rmtree, scratch, ignore_errors=True)
         shutil.copytree(built / "fixture", scratch / "fixture")
         chunks = sorted(built.glob("pl_sched_recomp_[0-9]*.c"))
-        for name in ("pl_sched.exe", "pl_sched_image.bin", "pl_sched_recomp.c",
+        for name in (f"pl_sched{HOST_EXE}", "pl_sched_image.bin", "pl_sched_recomp.c",
                      "pl_sched_recomp_funcs.h", "pl_sched_imports.toml"):
             shutil.copy2(built / name, scratch / name)
         for chunk in chunks:
@@ -759,7 +783,7 @@ class MutationKillTests(unittest.TestCase):
     @nightly_tier
     def test_m3_generic_workload_does_not_require_dataroot(self):
         """M3/M2: unset SR_DATAROOT entirely; ladder-zero still passes."""
-        exe = self.workloads / "ladder-zero" / "pl_zero.exe"
+        exe = self.workloads / "ladder-zero" / f"pl_zero{HOST_EXE}"
         image = self.workloads / "ladder-zero" / "pl_zero_image.bin"
         _ensure_workload(self, "platform-ladder-zero", lambda: exe.is_file() and image.is_file())
         plan = generator.PLANS["ladder-zero"]
@@ -920,7 +944,8 @@ class Title2ContractTests(unittest.TestCase):
         nid = f"0x{generator.TITLE2_UNSUPPORTED_NID:08x}"
         stop = (
             f"HLE: unimplemented nid {nid} (unknown) (thread uid 0x133)\n"
-            f'     -> add a handler in src/rt/hle.c: sr_hle_register({nid}u, "sceUnknown", h_...);\n'
+            "     -> add a handler in its subsystem's src/rt/hle_<subsystem>.c: "
+            f'sr_hle_register({nid}u, "sceUnknown", h_...);\n'
         )
 
         def output(returncode: int, stdout: str) -> subprocess.CompletedProcess:

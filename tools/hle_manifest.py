@@ -38,6 +38,8 @@ from __future__ import annotations
 import argparse
 import bisect
 from collections.abc import Collection, Mapping
+from dataclasses import dataclass
+import functools
 from itertools import pairwise
 import json
 from pathlib import Path, PurePosixPath
@@ -1188,8 +1190,9 @@ _C_ASSIGNMENT_RE = re.compile(r"(?<![\w.>])(?P<sym>[A-Za-z_][A-Za-z0-9_]*)[ \t]*
 #: `name[...] = {` -- an array declaration with an initializer.
 _C_TABLE_DECL_RE = re.compile(r"\b(?P<sym>[A-Za-z_][A-Za-z0-9_]*)[ \t]*\[[^\]\[;{}]*\][ \t\r\n]*=[ \t\r\n]*\{")
 #: `table[i]` or `table[i].nid` -- one element (or one member of one row) of an initializer table.
+_C_INT_LITERAL_RE = re.compile(r"(?:0[xX][0-9A-Fa-f]+|[0-9]+)[uUlL]*")
 _SELFTEST_TABLE_ELEMENT_RE = re.compile(
-    r"(?P<table>[A-Za-z_][A-Za-z0-9_]*)\s*\[[^\[\]]+\](?:\s*\.\s*(?P<field>[A-Za-z_][A-Za-z0-9_]*))?"
+    r"(?P<table>[A-Za-z_][A-Za-z0-9_]*)\s*\[(?P<index>[^\[\]]+)\](?:\s*\.\s*(?P<field>[A-Za-z_][A-Za-z0-9_]*))?"
 )
 
 
@@ -1337,39 +1340,119 @@ def selftest_dispatched_nids(selftest_text: str) -> set[int]:
     ``sr_syscall`` or to another dispatch helper as the NID, found to a fixed
     point. Naming a constant anywhere else (``sr_hle_test_is_registered``, a
     comment, a string, a table no dispatch reads) is not a dispatch and credits
-    nothing.
+    nothing. :func:`selftest_dispatches` gives each dispatch with its place.
     """
-    nids: set[int] = set()
-    text = _selftest_source(selftest_text)
-    for m in _SELFTEST_LITERAL_DISPATCH_RE.finditer(text):
-        nids.add(int(m.group("nid"), 16))
+    return {nid for dispatch in selftest_dispatches(selftest_text) for nid in dispatch.nids}
 
-    # Function spans, so an enum or const local to one test resolves only inside it.
-    spans: list[tuple[int, int, str, list[str]]] = []
+
+@dataclass(frozen=True)
+class SelftestFunction:
+    """One function definition of a selftest: its name and its span in :func:`selftest_code`."""
+
+    name: str
+    start: int
+    end: int
+    params: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class SelftestDispatch:
+    """One call of a selftest that enters HLE by NID (:func:`selftest_dispatched_nids`).
+
+    ``start`` and ``end`` bound the call in :func:`selftest_code` (its name to just past its
+    closing parenthesis), ``function`` is the definition it sits in (``None`` at file scope) and
+    ``nids`` the NIDs it can enter. ``callee`` is what it calls (``sr_syscall`` or a dispatch
+    helper) and ``exact`` the NIDs it enters for certain: ``nids`` unless the NID is read from a
+    table element, where only a literal index names one row and any other index names none.
+    """
+
+    function: str | None
+    start: int
+    end: int
+    nids: frozenset[int]
+    callee: str = "sr_syscall"
+    exact: frozenset[int] | None = None
+
+    def __post_init__(self) -> None:
+        if self.exact is None:
+            object.__setattr__(self, "exact", self.nids)
+
+
+def selftest_code(selftest_text: str) -> str:
+    """``selftest_text`` as the dispatch reader reads it.
+
+    Comments, string and character literals and impossible ``#if 0`` branches are blanked;
+    every offset is kept, so an offset into this text is an offset into the source.
+    """
+    return _selftest_source(selftest_text)
+
+
+def selftest_functions(code: str) -> list[SelftestFunction]:
+    """Every top-level function definition of ``code`` (a :func:`selftest_code` text), in order."""
+    functions: list[SelftestFunction] = []
     pos = 0
     while True:
-        head = _SELFTEST_FUNC_HEAD_RE.search(text, pos)
+        head = _SELFTEST_FUNC_HEAD_RE.search(code, pos)
         if not head:
             break
         if head.group("name") in _C_NOT_A_FUNCTION:
             pos = head.end()
             continue
-        depth, end = 0, len(text)
-        for i in range(head.end() - 1, len(text)):
-            if text[i] == "{":
+        depth, end = 0, len(code)
+        for i in range(head.end() - 1, len(code)):
+            if code[i] == "{":
                 depth += 1
-            elif text[i] == "}":
+            elif code[i] == "}":
                 depth -= 1
                 if depth == 0:
                     end = i + 1
                     break
-        spans.append((head.start(), end, head["name"], _selftest_parameter_names(head["params"])))
+        functions.append(
+            SelftestFunction(head["name"], head.start(), end, tuple(_selftest_parameter_names(head["params"])))
+        )
         pos = end
+    return functions
+
+
+def selftest_call_end(text: str, open_paren: int) -> int:
+    """The offset just past the parenthesis that closes the one at ``open_paren``."""
+    depth = 0
+    for i in range(open_paren, len(text)):
+        if text[i] in "([{":
+            depth += 1
+        elif text[i] in ")]}":
+            depth -= 1
+            if depth == 0:
+                return i + 1
+    return len(text)
+
+
+@functools.lru_cache(maxsize=8)
+def selftest_dispatches(selftest_text: str) -> tuple[SelftestDispatch, ...]:
+    """Each call of ``selftest_text`` that enters HLE by NID, by the rules of :func:`selftest_dispatched_nids`.
+
+    The result is cached by text: the evidence chain and the verification ledger read the same
+    selftest, and reading the HLE thread selftest takes seconds.
+    """
+    sites: list[SelftestDispatch] = []
+    text = _selftest_source(selftest_text)
+
+    # Function spans, so an enum or const local to one test resolves only inside it.
+    spans: list[tuple[int, int, str, list[str]]] = [
+        (f.start, f.end, f.name, list(f.params)) for f in selftest_functions(text)
+    ]
     starts = [s[0] for s in spans]
 
     def owner(offset: int) -> int | None:
         i = bisect.bisect_right(starts, offset) - 1
         return i if i >= 0 and offset < spans[i][1] else None
+
+    def owner_name(offset: int) -> str | None:
+        fn = owner(offset)
+        return None if fn is None else spans[fn][2]
+
+    for m in _SELFTEST_LITERAL_DISPATCH_RE.finditer(text):
+        sites.append(SelftestDispatch(owner_name(m.start()), m.start(), m.end(), frozenset({int(m.group("nid"), 16)})))
 
     consts: dict[int | None, dict[str, set[int]]] = {}
 
@@ -1461,7 +1544,9 @@ def selftest_dispatched_nids(selftest_text: str) -> set[int]:
             out |= resolve(where, assigned, seen | {(scope, value)})
         return out
 
-    def table_column(fn: int | None, offset: int, table: str, field: str | None) -> set[int]:
+    def table_column(
+        fn: int | None, offset: int, table: str, field: str | None, index: int | None = None
+    ) -> set[int]:
         """The NIDs one column of the initializer table ``table`` holds.
 
         The table is the array declaration with an initializer in the dispatching
@@ -1479,6 +1564,8 @@ def selftest_dispatched_nids(selftest_text: str) -> set[int]:
         if found is None:
             return set()
         rows = _split_call_args(text, found.end() - 1)
+        if index is not None:
+            rows = rows[index : index + 1] if 0 <= index < len(rows) else []
         scope = owner(found.start())
         if field is None:
             return set().union(*(resolve(scope, row) for row in rows)) if rows else set()
@@ -1531,6 +1618,8 @@ def selftest_dispatched_nids(selftest_text: str) -> set[int]:
 
     for offset, name, args in find_calls():
         fn = owner(offset)
+        nids: set[int] = set()
+        exact: set[int] = set()
         for index in dispatch[name]:
             if index >= len(args):
                 continue
@@ -1538,9 +1627,21 @@ def selftest_dispatched_nids(selftest_text: str) -> set[int]:
             subscript = _SELFTEST_TABLE_ELEMENT_RE.fullmatch(arg)
             if subscript:
                 nids |= table_column(fn, offset, subscript.group("table"), subscript.group("field"))
+                literal = _C_INT_LITERAL_RE.fullmatch(subscript.group("index").strip())
+                if literal:
+                    try:
+                        row = int(literal.group(0).rstrip("uUlL"), 0)
+                    except ValueError:   # an octal-looking literal: not resolved, no credit
+                        row = -1
+                    exact |= table_column(fn, offset, subscript.group("table"), subscript.group("field"), row)
             else:
-                nids |= resolve(fn, arg)
-    return nids
+                resolved = resolve(fn, arg)
+                nids |= resolved
+                exact |= resolved
+        if nids:
+            end = selftest_call_end(text, text.index("(", offset))
+            sites.append(SelftestDispatch(owner_name(offset), offset, end, frozenset(nids), name, frozenset(exact)))
+    return tuple(sites)
 
 
 _HEADING_RE = re.compile(r"^#{1,6}\s+(.*?)\s*#*\s*$")

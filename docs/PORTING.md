@@ -4,8 +4,9 @@ This guide walks through adapting the recompiler for a different PSP title.
 
 ## Overview
 
-The code generator and much of the runtime are reusable, but this repository still contains
-HST-specific addresses, module bases, HLE coverage, and manager defaults. Porting another title
+The code generator and much of the runtime are reusable, but this repository still carries
+HST-specific addresses and module bases (in its manifest, `assets/titles/hst-ucus98701.json`),
+an `hst` codegen profile and manager adapter, and HLE coverage shaped by that title. Porting another title
 is engineering work, not a supported one-command workflow. The main title-specific inputs are:
 
 1. **Input files** — the decrypted ELF/PRX and ISO
@@ -104,9 +105,10 @@ chunk-size default; the matching Make, manager, and codegen fallbacks must agree
 with it rather than define it. Without `-TitleManifest`, `tools/nk_manager.ps1` selects
 `assets/titles/synthetic.json`.
 
-`assets/titles/pspdev-phase5.json` is one of four materially different
-source-owned fixtures (with `synthetic.json`, `synthetic-title2.json`, and `display-smoke.json`)
-(`tests/fixtures/pspdev_phase5`, a standard PSPDEV/PSPSDK `BUILD_PRX=1` module).
+`assets/titles/pspdev-phase5.json` is one of six source-owned synthetic fixtures (with
+`synthetic.json`, `synthetic-title2.json`, `display-smoke.json`, `showcase-breakout.json`, and
+`showcase-scene.json`); its program is `tests/fixtures/pspdev_phase5`, a standard PSPDEV/PSPSDK
+`BUILD_PRX=1` module.
 It proves the planner is genuinely multi-title: a different load base, no guest
 modules, and a different feature surface flow through the same manifest → plan →
 codegen path.
@@ -147,7 +149,8 @@ readelf -h place_game_here/EBOOT.elf | grep "Entry point"
 2. Check the ImageBase and the entry function address
 
 **From PPSSPP source:**
-Some games have their base/entry in `Core/Load/PSPELF.cpp` or game-specific config files.
+In PPSSPP 2.0, see `ElfReader::LoadInto` in `Core/ELF/ElfReader.cpp` for how the loader reads the
+ELF entry point and adjusts it when relocating the image.
 
 ## Step 4: Check for extra PRXs
 
@@ -156,8 +159,9 @@ Some games load additional modules (libraries). HST loads 3 extra PRXs from `pla
 Check the game's `MODULE.SYS` and the disc's directory listing to identify the PRXs it loads.
 
 If your game has extra PRXs, declare them in the manifest. Keep the decrypted
-module directory as a local private binding. Do not edit HST Makefile constants
-to configure a new title. Each module entry names the decrypted file, the path
+module directory as a local private binding. Do not edit the Makefile to
+configure a new title: it keeps only generic defaults, and a title's values come
+from its manifest. Each module entry names the decrypted file, the path
 the game loads it by (`guest_path`), and its placement:
 
 - `"placement": "runtime"` (no `load_address`): the module is translated once,
@@ -178,10 +182,11 @@ No memory is reserved for modules at build time and no two modules need to fit
 at once. A main image must lie inside user memory (below `0x0a000000`); whatever
 it and the game's own allocations leave is what the guest allocator has to give,
 and a module load that finds no room fails at run time with
-`SCE_KERNEL_ERROR_NO_MEMORY` and a `GUEST_MODULE_LOAD_NO_MEMORY` line. One known
-difference from the PSP remains: the runtime's thread stacks and nested-call
-frames sit in a fixed region near the top of user memory instead of being taken
-from the partition, so the allocator neither counts nor avoids them. A fixed-address
+`SCE_KERNEL_ERROR_NO_MEMORY` and a `GUEST_MODULE_LOAD_NO_MEMORY` line. Thread stacks
+come out of the same user partition, from its top, as on a PSP, and the free
+space the allocator reports ends at the first live stack. The runtime's own
+VBLANK interrupt stack and nested-call frames sit in kernel RAM, outside the
+user partition (see C-4 and C-6). A fixed-address
 module (ELF type 2) must lie inside user memory without overlapping the main image.
 
 What the runtime cannot yet reproduce faithfully fails closed with
@@ -190,8 +195,11 @@ build did not translate (`guest-module-untranslated`), a staged file that is not
 the one that was translated (`guest-module-identity-mismatch`), a module codegen
 could not translate, for example one with GPREL16 relocations
 (`guest-module-translation-unsupported`), a second live instance of one module
-(`guest-module-second-instance`), and a load option asking for another partition
-or for High placement. These are not supported.
+(`guest-module-second-instance`), a load option asking for another partition
+(`guest-module-partition-unsupported`), and a load option asking for a placement
+other than Low or High, or for High placement of a relocatable module in a
+partition based below the runtime's stacks (an image linked low)
+(`guest-module-placement-unsupported`). These are not supported.
 
 ## Step 5: Build
 
@@ -340,7 +348,8 @@ No Newlib master or guest thread-table address remains: the HST reent bindings w
 retired under [#363](https://github.com/Jstar269/nakagawa-recomp/issues/363), and the
 runtime writes nothing into a title's own per-thread reent table.
 
-By bucket (live `hle.c` only):
+By bucket (live HLE sources only: `src/rt/hle.c` and the subsystem files split from it, as
+`tools/hle_sources.py` lists them):
 
 - `GENERIC_PSP_SEMANTIC`: 0 (generic PSP constants are exempted only through
   the narrow, explicit site rules in `HLE_GENERIC_SITE_RULES`: an exact
@@ -349,10 +358,10 @@ By bucket (live `hle.c` only):
   There is no blanket numeric ceiling and no whole-region VRAM exemption: a
   direct `MEM_R`/`MEM_W` at an arbitrary VRAM address (`0x04000000`..
   `0x041fffff`) is inventoried like any other absolute guest address.
-- `PROFILE_OWNED_CONFIGURATION`: 0 inside the live `hle.c` gate (the retired title-configured
+- `PROFILE_OWNED_CONFIGURATION`: 0 inside the live HLE-source gate (the retired title-configured
   addresses stay only in `HLE_TITLE_CONFIGURED_COMPAT`); two documented build/profile
   couplings below (C-2, C-3) are retired.
-- `EXPLICIT_COMPATIBILITY_OVERRIDE`: 0 in live `hle.c` (migrated).
+- `EXPLICIT_COMPATIBILITY_OVERRIDE`: 0 in the live HLE sources (migrated).
 - `DIAGNOSTIC_ONLY`: 0 live; 30 addresses / 36 historical sites retired.
 - `PRIVATE_ACCEPTANCE_ONLY`: 0.
 - `FALSE_POSITIVE`: 0 (a deliberately injected generic constant never flags; the
@@ -369,7 +378,8 @@ Retired title-configured compat (formerly `PROFILE_OWNED_CONFIGURATION` via `run
 
 **Why these no longer block title #2.** `sceDisplaySetMode`, `sceKernelLoadModule` and
 `sr_vblank_tick` perform no title guest calls, writes or callback installs for any profile:
-`h_DisplaySetMode` logs the requested mode and size and returns success, and only a title's
+`h_DisplaySetMode` (now in `src/rt/hle_display.c`) logs and accepts only mode 0 at 480x272, and
+returns the PSP's errors for any other mode (`0x80000107`) or size (`0x80000104`); only a title's
 own GE finish callback advances its counters. The `HLE_TITLE_CONFIGURED_COMPAT` inventory
 keeps the retired addresses auditable, and `test_hle_title_isolation.py` proves no generic
 source or header carries them.
@@ -379,20 +389,21 @@ source or header carries them.
 1. HST dispatch hooks and diagnostic probes (C-1, #361, #362) — **RETIRED**:
    exact trace hooks, target-pattern swallowing, and HST-address diagnostics were
    removed. A synthetic resource-shaped call now fails at the named
-   `not-executable` boundary; title-configured HST Newlib bindings remain available
-   to the flagship. The second-title bring-up landed under [#285](https://github.com/Jstar269/nakagawa-recomp/issues/285), and its
+   `not-executable` boundary, and the HST Newlib reent bindings were retired too
+   ([#363](https://github.com/Jstar269/nakagawa-recomp/issues/363)). The second-title bring-up landed under [#285](https://github.com/Jstar269/nakagawa-recomp/issues/285), and its
    follow-on milestone, a second title that saves, closes and resumes, was met and closed as [#1126](https://github.com/Jstar269/nakagawa-recomp/issues/1126) (2026-10-28).
 
 The former blocker #1, one shared scratch stack for every nested guest call, is
 retired: see C-4.
 
-`SR_DATA_EXPECTED_COUNT` (former blocker #1) is now retired: see C-2.
+`SR_DATA_EXPECTED_COUNT`, another former blocker, is now retired: see C-2.
 
-The `runtime_bindings` manifest section now carries the four retired groups by role —
-allocator, vblank-device creator, render-context initialiser, frame-ready counter,
-runtime sync config — so the handlers stay generic and consult the profile, or report
-an unsupported boundary when the profile is silent. This slice retires the 16
-addresses from generic core; the remaining blockers are tracked separately.
+The `runtime_bindings` manifest section no longer carries the retired groups. It accepts only
+`fallback_entry`, `worker_thread_entry`, `launcher_thread_entry` and
+`expected_data_file_count`; a manifest that still names a retired field is refused with a
+migration message (`HLE_TITLE_ASSIST_RETIRED` for the three host assists above). The 16
+addresses of the four former groups are retired from generic core; the remaining blockers are
+tracked separately.
 
 ### C-2 — `SR_DATA_EXPECTED_COUNT` in the build driver
 
@@ -400,10 +411,11 @@ addresses from generic core; the remaining blockers are tracked separately.
 the count is owned by the validated title manifest (`runtime_bindings`
 `expected_data_file_count`) and flows through `tools/title_runtime_config.py`
 into `src/rt/title_config.c` (`SR_TITLE_CFG_EXPECTED_DATA_FILE_COUNT`,
-`SR_TITLE_CONFIG_EXPECTED_DATA_FILE_COUNT`). `src/rt/hle.c` now consults
+`SR_TITLE_CONFIG_EXPECTED_DATA_FILE_COUNT`). `src/rt/hle_data.c` now consults
 `sr_title_config_expected_data_file_count()` (0 = disabled). A generic build
-therefore has no census and enumerates no HST tree; a title-configured HST
-build asserts the expected 56,672-file census through the manifest.
+therefore has no census and enumerates no HST tree. A title-configured build
+asserts a census only when its manifest sets `expected_data_file_count`; the
+checked-in HST manifest sets none, so a build from it asserts no census either.
 `PROFILE_OWNED_CONFIGURATION` — retired for this census (true typed
 title configuration; see `tools/test_hle_title_isolation.py` and
 `tools/test_title_runtime_config.py`).
@@ -413,7 +425,8 @@ title configuration; see `tools/test_hle_title_isolation.py` and
 The former HST doctor core previously defined `EXPECTED_DISC_ID = "UCUS98701"` independently
 of `manifest.disc.id`. The second source of truth has been retired: `tools/nk_doctor.py`
 and `tools/nk_doctor_checks.py` take disc identity from validated title configuration
-(`--title-manifest`, `TITLE_MANIFEST`, or `assets/titles/hst-ucus98701.json`).
+(`--title-manifest` or the `TITLE_MANIFEST` environment variable). Without
+`--title-manifest`, `tools/nk_doctor.py` loads `assets/titles/synthetic.json`, which names no disc.
 When no manifest is supplied, the doctor operates in generic mode, performing ISO9660
 format validation without title-specific disc ID confirmation.
 `PROFILE_OWNED_CONFIGURATION` — retired for this surface.
@@ -443,7 +456,7 @@ exits (`sched_unwind_current` and the `g_hle_jmp` HLE boundary).
 What did **not** change: the register-seeding convention of a nested call (zeroed
 `CpuState`, `$gp` inherited from the caller, `$ra = 0`, `0xe4` VFPU prefix seeds,
 byte-exact caller restore), PSP callback dispatch on the interrupted thread's live
-stack (`sr_callback_dispatch_one`), and the VBLANK interrupt stack at `0x09df0000`.
+stack (`sr_callback_dispatch_one`), and the VBLANK interrupt stack, then at `0x09df0000` (C-6 has since moved it to kernel RAM).
 
 The PSP's real nested-call contract remains `NOT_ESTABLISHED` — what stack hardware
 hands a GE or MPEG callback still needs a probe. This change makes the runtime's own

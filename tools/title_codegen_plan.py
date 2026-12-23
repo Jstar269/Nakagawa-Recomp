@@ -474,10 +474,20 @@ class CompileProgressCounter:
 
 def _write_compile_progress(
     progress_file: Path, completed: int, total: int, load: dict[str, Any]
-) -> None:
+) -> OSError | None:
     row = {"completed": completed, "total": total, **load}
-    with progress_file.open("a", encoding="utf-8") as stream:
-        stream.write(json.dumps(row) + "\n")
+    try:
+        with progress_file.open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps(row) + "\n")
+    except OSError as exc:
+        return exc
+    return None
+
+
+def _compile_progress_warning(exc: OSError) -> str:
+    """Fixed ASCII warning with no path and no compiler/linker diagnostic tokens."""
+    kind = type(exc).__name__.encode("ascii", "replace").decode("ascii")
+    return f"COMPILE_PROGRESS: progress updates stopped ({kind})."
 
 
 def _run_make_with_progress(
@@ -496,7 +506,10 @@ def _run_make_with_progress(
 
     Each line also carries the job count and the logical CPUs, and, from ``plan``, the
     build speed, what bound the job count (``limit``) and the free memory then, so the
-    player can say how much of the PC the build is using and why.
+    player can say how much of the PC the build is using and why. After the first
+    progress write fails, progress updates stop for the rest of the run, Make is
+    always waited for, and one fixed path-free ASCII notice is written after Make
+    exits without letting stdout errors fail the build.
     """
     load: dict[str, Any] = {"jobs": jobs, "cpus": cpus}
     if plan is not None:
@@ -505,19 +518,47 @@ def _run_make_with_progress(
         if plan.available_bytes is not None:
             load["free_gb"] = round(plan.available_bytes / 1024**3, 1)
     last = 0
-    _write_compile_progress(progress_file, 0, counter.total, load)
-    process = subprocess.Popen(command, cwd=cwd, env=env)
-    while True:
+    progress_warning: str | None = None
+
+    def record_progress(completed: int) -> None:
+        nonlocal progress_warning
+        if progress_warning is not None:
+            return
+        exc = _write_compile_progress(progress_file, completed, counter.total, load)
+        if exc is not None:
+            progress_warning = _compile_progress_warning(exc)
+
+    def emit_progress_warning() -> None:
+        if progress_warning is None:
+            return
         try:
-            returncode = process.wait(timeout=poll_seconds)
-        except subprocess.TimeoutExpired:
-            returncode = None
-        completed = counter.completed()
-        if completed != last:
-            last = completed
-            _write_compile_progress(progress_file, completed, counter.total, load)
-        if returncode is not None:
-            return returncode
+            print(progress_warning, flush=True)
+        except (OSError, ValueError):
+            pass
+
+    record_progress(0)
+    process = subprocess.Popen(command, cwd=cwd, env=env)
+    returncode: int | None = None
+    try:
+        while True:
+            if progress_warning is not None:
+                returncode = process.wait()
+                break
+            try:
+                returncode = process.wait(timeout=poll_seconds)
+            except subprocess.TimeoutExpired:
+                returncode = None
+            completed = counter.completed()
+            if completed != last:
+                last = completed
+                record_progress(completed)
+            if returncode is not None:
+                break
+    finally:
+        if returncode is None:
+            process.wait()
+    emit_progress_warning()
+    return returncode
 
 
 def _object_path(text: str, cwd: Path) -> Path:
@@ -1913,7 +1954,7 @@ def _cache_codegen_options(
     options.update(package_cache.llvm_backend_options(os.environ, repository_root=ROOT))
     # Named only when the build translates code captures (#4010): the package's cache metadata,
     # build-report.json included, then says how many.
-    options.update(package_cache.code_capture_options(options["codegen_user_args"]))
+    options.update(package_cache.code_capture_options(options["codegen_user_args"], repository_root=ROOT))
     return options
 
 
@@ -2619,6 +2660,8 @@ def build_package(
                 staged_symbol_map=staged_symbol_map,
                 target=target,
             )
+        except package_cache.CodeCaptureCacheError as exc:
+            raise PackageRouteError("PACKAGE_CODE_CAPTURE_INVALID", str(exc)) from exc
         except package_cache.PackageCacheError as exc:
             raise PackageRouteError("PACKAGE_INVALID_ENHANCEMENT", str(exc)) from exc
         if reuse_aot_from is not None:

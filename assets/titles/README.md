@@ -6,6 +6,7 @@ They must not contain:
 
 - retail executable or asset bytes;
 - hashes or inventories derived from private game inputs;
+- `executable_sha256` build digests (`disc.builds` is for local manifests only);
 - keys, decrypted output, local absolute paths, or private workspace bindings;
 - decompiler output, recovered source, oracle traces, savedata, screenshots, or route evidence.
 
@@ -105,12 +106,12 @@ Titles that omit the key are unaffected.
 
 - `display-smoke.json` is a fourth source-owned fixture, and the only one whose
   runtime is *built* under the layout `src/core/nk_launch.c` resolves
-  (`build/<title_id>/<title_id>`), which is what makes it the one public title
-  the native player can launch. Its guest is emitted by
+  (`build/<title_id>/<title_id>`), which lets the native player launch it with no
+  PSPDEV toolchain (the showcase demos below launch in the player too, from their own package folder). Its guest is emitted by
   `tests/fixtures/display_smoke/generate.py` as hand-assembled MIPS -- no PSPDEV
   toolchain -- and it fills the PSP framebuffer and flips it through
-  `sceDisplaySetFrameBuf` once per frame, so it is also the only public fixture
-  that exercises the display/vblank/present path at all. Its address family
+  `sceDisplaySetFrameBuf` once per frame, so it exercises the display/vblank/present path
+  without PSPDEV (the showcase demos exercise it with larger, PSPDEV-built programs). Its address family
   (`0x0881xxxx`) is distinct from the other synthetics and from HST.
   Publication-safe and deterministic.
 - `showcase-scene.json` (TEST00007) and `showcase-breakout.json` (TEST00008) are
@@ -155,12 +156,13 @@ them private.
 
 ## Recording executable builds
 
-A disc ID names a release, not an executable: a reprint, a budget re-release or a patched copy can
-carry a different `EBOOT.BIN` under the same ID, and a title's `runtime_bindings` are addresses
-inside one exact executable. A retail manifest may therefore list the builds it knows in
-`disc.builds`, each named by the SHA-256 of the executable file exactly as the disc image holds it
-(an encrypted executable stays encrypted, so no key is involved). Like a redump checksum, a digest
-names a build and is not game data.
+Reprints and patched copies can carry different versions of `EBOOT.BIN` under the same disc ID.
+A title's `runtime_bindings` refer to addresses in one exact executable. To identify that build,
+use the SHA-256 of the executable file exactly as the disc image holds it. If the file is encrypted,
+hash it without decrypting it.
+
+This example shows the optional `builds` list inside the `disc` object of a **local manifest**.
+Replace each placeholder with the digest of the corresponding build.
 
 ```json
 "builds": [
@@ -184,7 +186,7 @@ executable locally and writes the result to `build.json` in the title's private 
 
 The same check runs where the build happens and where the user looks:
 
-- `build-package` (and the player's BUILD PACKAGE) hashes the disc's executable again. A `known-bad`
+- `build-package` (and the player's BUILD GAME) hashes the disc's executable again. A `known-bad`
   build stops the build with its reason. An unlisted build is built without the manifest's
   `runtime_bindings` and `required_runtime_bindings` (`tools/nk_cli.py` `_apply_executable_build`),
   with a warning that names the supported
@@ -193,9 +195,8 @@ The same check runs where the build happens and where the user looks:
   `nk_title_manifest_identify_build`): Ready with the build's label, "Not recorded" for an unlisted
   build, and "Can't use" (it blocks Play) for a known-bad one. A title that lists no builds gets no row.
 
-For an unlisted build, `tools/binding_carry.py` (above) can propose bindings for review; once they
-are reviewed, the build becomes a new entry. Adding the entry for a title the maintainer owns is a
-private step.
+For an unlisted build, `tools/binding_carry.py` (above) can propose bindings for review.
+After reviewing them, you can add the build to your local manifest.
 
 ## Qualification
 

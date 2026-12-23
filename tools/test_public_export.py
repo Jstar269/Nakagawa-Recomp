@@ -320,7 +320,6 @@ class TestPublicExport(unittest.TestCase):
             "font/ltn8.pgf",
             "src/rt/pgf.c",
             "src/rt/pgf.h",
-            "src/rt/pgd.c",
             "src/rt/pgd.h",
             "tools/pgd_decrypt.py",
             "tools/pgd_e2e_harness.c",
@@ -328,6 +327,8 @@ class TestPublicExport(unittest.TestCase):
             "tools/test_pgd_decrypt.py",
         ):
             self.assertFalse((target_path / rel).exists(), f"{rel} must be excluded")
+        # The disc PGD reader is public under the name a retired private backend once had.
+        self.assertTrue((target_path / "src" / "rt" / "pgd.c").is_file())
         # Provenance metadata records the profile, source commit, and exclusions.
         metadata_path = target_path / "PUBLIC_EXPORT.json"
         self.assertTrue(metadata_path.is_file())
@@ -339,7 +340,9 @@ class TestPublicExport(unittest.TestCase):
         )
         self.assertGreater(len(metadata["excluded_paths"]), 0)
         self.assertIn("font/*.pgf", metadata["excluded_globs"])
-        self.assertIn("src/rt/pgd.c", metadata["excluded_paths"])
+        self.assertIn("src/rt/pgd.h", metadata["excluded_paths"])
+        self.assertIn("src/rt/pgf.c", metadata["excluded_paths"])
+        self.assertNotIn("src/rt/pgd.c", metadata["excluded_paths"])
         self.assertTrue(metadata.get("source_tree"))
 
     def test_public_safe_export_audits_in_public_scope_in_its_own_pre_commit(self):
@@ -365,10 +368,11 @@ class TestPublicExport(unittest.TestCase):
         for rel in (
             "font/jpn0.pgf",
             "src/rt/pgf.c",
-            "src/rt/pgd.c",
+            "src/rt/pgd.h",
             "tools/pgd_decrypt.py",
         ):
             self.assertTrue(public_candidate.is_excluded(rel, profile), rel)
+        self.assertFalse(public_candidate.is_excluded("src/rt/pgd.c", profile))
 
     def test_audit_detects_stale_export_when_synthetic_index_content_changes(self):
         # Issue #364: Use a minimal synthetic index where included content changes after export digest calculation.
@@ -423,6 +427,84 @@ class TestPublicExport(unittest.TestCase):
             output = res.stdout + res.stderr
             self.assertIn("POLICY_EXPORT_STALE", output)
             self.assertIn("included-content digest does not match the audited bytes", output)
+
+
+class TestExportStaging(unittest.TestCase):
+    def test_missing_index_entry_stops_before_audit_and_promotion(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            source = Path(tmpdir) / "source"
+            source.mkdir()
+            _git(["init", "-q"], source)
+            (source / ".gitignore").write_bytes(b"ignored.txt\n")
+            (source / "ignored.txt").write_bytes(b"tracked in source\n")
+            _git(["add", "-f", ".gitignore", "ignored.txt"], source)
+            target = Path(tmpdir) / "export"
+            errors = io.StringIO()
+            audit = mock.Mock(return_value=GateResult("candidate", True, "ok"))
+            with mock.patch.object(build_public_export, "ROOT", source), contextlib.redirect_stderr(errors):
+                self.assertFalse(export_sanitized_public_tree(target, audit_candidate=audit))
+            audit.assert_not_called()
+            self.assertFalse(target.exists())
+            self.assertIn("missing", errors.getvalue())
+            self.assertIn("ignored.txt", errors.getvalue())
+
+    def test_deep_release_layouts_keep_the_same_tree_and_executable(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            source = root / "source"
+            source.mkdir()
+            _git(["init", "-q"], source)
+            rel = "tools/" + "nested/" * 15 + "sample-script.sh"
+            script = source / rel
+            script.parent.mkdir(parents=True)
+            script.write_bytes(b"#!/bin/sh\nexit 0\n")
+            _git(["-c", "core.longpaths=true", "add", "."], source)
+            _git(["-c", "core.longpaths=true", "update-index", "--chmod=+x", "--", rel], source)
+            expected = run_git(["write-tree"], cwd=source, check=True, capture_output=True).stdout
+
+            artifacts = root / ("a" * max(1, 125 - len(str(root))))
+            with mock.patch.object(build_public_export, "ROOT", source):
+                for layout in ("expected-windows-layout", "nakagawa-recomp-0.1.0-windows-x64"):
+                    with self.subTest(layout=layout):
+                        target = artifacts / layout / "source"
+                        self.assertGreater(len(str(target / rel)), 260)
+                        self.assertTrue(export_sanitized_public_tree(target))
+                        actual = run_git(["rev-parse", "HEAD^{tree}"], cwd=target,
+                                         check=True, capture_output=True).stdout
+                        self.assertEqual(actual, expected)
+                        self.assertEqual((target / rel).read_bytes(), script.read_bytes())
+                        self.assertEqual(run_git(["config", "--local", "--get", "core.longpaths"],
+                                                 cwd=target, capture_output=True).returncode, 1)
+
+    def test_failed_add_reports_the_git_reason_and_never_promotes(self):
+        def fail_add(args, **kwargs):
+            if "add" in args:
+                raise subprocess.CalledProcessError(
+                    128, ["git", *args],
+                    stderr=b"warning: exporter-account\nfatal: unable to stat 'sample.h': Filename too long\n",
+                )
+            return run_git(args, **kwargs)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            source = Path(tmpdir) / "source"
+            source.mkdir()
+            _git(["init", "-q"], source)
+            (source / "sample.h").write_bytes(b"/* sample */\n")
+            _git(["add", "."], source)
+            target = Path(tmpdir) / "release"
+            audit = mock.Mock()
+            errors = io.StringIO()
+            with mock.patch.object(build_public_export, "ROOT", source), \
+                    mock.patch.object(build_public_export, "run_git", side_effect=fail_add), \
+                    mock.patch.dict(os.environ, USERNAME="exporter-account"), \
+                    contextlib.redirect_stderr(errors):
+                self.assertFalse(export_sanitized_public_tree(target, audit_candidate=audit))
+            audit.assert_not_called()
+            self.assertFalse(target.exists())
+            self.assertFalse(list(target.parent.glob(".release.staging-*")))
+            self.assertIn("Filename too long", errors.getvalue())
+            self.assertIn("128", errors.getvalue())
+            self.assertNotIn("exporter-account", errors.getvalue())
 
 
 class TestCandidateImmutability293(unittest.TestCase):

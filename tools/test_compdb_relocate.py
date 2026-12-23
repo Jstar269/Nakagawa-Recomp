@@ -150,6 +150,22 @@ class RelocateTests(unittest.TestCase):
         (out,) = compdb_relocate.relocate([entry], OLD, "/n")
         self.assertEqual(out["arguments"], ["gcc", "-I.", "."])
 
+    def test_trailing_root_separators_keep_the_option_operand(self) -> None:
+        sibling = OLD + "-other/"
+        entry = {
+            "directory": OLD,
+            "arguments": ["gcc", "-I" + OLD + "/", "-c", "a.c", "-isystem", OLD + BS,
+                          "--sysroot=" + OLD + "//", "-I" + OLD + "/inc/", "-I" + sibling, sibling],
+        }
+        (out,) = compdb_relocate.relocate([entry], OLD, "/n")
+        self.assertEqual(out["arguments"], ["gcc", "-I.", "-c", "a.c", "-isystem", ".",
+                                            "--sysroot=.", "-Iinc/", "-I" + sibling, sibling])
+
+    def test_quoted_root_with_trailing_slash_in_command(self) -> None:
+        entry = {"directory": OLD, "command": f'gcc -I"{OLD}/" -isystem "{OLD}/" -c a.c'}
+        (out,) = compdb_relocate.relocate([entry], OLD, "/n")
+        self.assertEqual(out["command"], "gcc -I. -isystem . -c a.c")
+
     def test_non_flag_substring_and_unrelated_backslash_paths_stay_untouched(self) -> None:
         """Paths that contain the old root after a non-flag prefix or live outside it stay verbatim."""
         external_inc = "-I" + "D:" + BS + "sdk" + BS + "inc"

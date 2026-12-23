@@ -11,6 +11,7 @@ as a test failure rather than accepted as a kill.
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import os
 import re
@@ -19,7 +20,10 @@ import signal
 import struct
 import subprocess
 import sys
+import threading
 import unittest
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest import mock
 
@@ -161,10 +165,7 @@ def _build_and_run_stack_census(
                 newline="\n",
             )
 
-        config = subprocess.run(
-            [sys.executable, str(TITLE_CONFIG_TOOL), "--output", str(work / "sr_title_config.h")],
-            cwd=ROOT, capture_output=True, text=True,
-        )
+        config = _SHARED_OBJECTS.title_config(work)
         if config.returncode != 0:
             return config.returncode, config.stderr + config.stdout, 1, ""
 
@@ -1524,6 +1525,9 @@ _DEPTH_PROBE_HARNESS = r"""
 #undef sr_yield
 #include <stdio.h>
 extern void sr_register_all(void);
+/* The fixture's words, from the build's probe_image.c (_PROBE_IMAGE). */
+extern const uint32_t probe_image[];
+extern const size_t probe_image_words;
 
 /* How many guest instructions the interpreter floor ran, printed at exit on its own line
  * (a named stop exits without a DEPTH_PROBE line): a call into a body codegen translated
@@ -1636,10 +1640,11 @@ int main(int argc, char **argv) {
     atexit(probe_report_interp);
     sr_mem_init();
     /* The loader's job: the interpreter tier executes guest memory, so the image
-     * must be there, exactly as the translated bodies were generated from it. */
-    static const uint32_t image[] = { PROBE_WORDS };
-    for (size_t i = 0; i < sizeof image / sizeof image[0]; i++)
-        MEM_W32(PROBE_BASE + 4u * (uint32_t)i, image[i]);
+     * must be there, exactly as the translated bodies were generated from it. The
+     * fixture's words come from probe_image.c, so this harness is the same for every
+     * fixture and is compiled once per run and flag set (#3932). */
+    for (size_t i = 0; i < probe_image_words; i++)
+        MEM_W32(PROBE_BASE + 4u * (uint32_t)i, probe_image[i]);
     sr_register_all();
 #ifdef PROBE_VECTOR
     sr_cpu_lle_set_vectors(PROBE_VECTOR, PROBE_VECTOR, PROBE_VECTOR);
@@ -1741,6 +1746,14 @@ int main(int argc, char **argv) {
 }
 """
 
+#: The fixture's words, written per build beside the harness: the loader copies them into guest
+#: memory before the bodies generated from them run (the harness's ``probe_image``).
+_PROBE_IMAGE = """#include <stddef.h>
+#include <stdint.h>
+const uint32_t probe_image[] = { PROBE_WORDS };
+const size_t probe_image_words = sizeof probe_image / sizeof probe_image[0];
+"""
+
 
 def _mutated_copy(source: Path, work: Path, mutation: tuple[str, str] | None) -> Path:
     """A scratch copy of ``source`` with one exact replacement, or the source itself."""
@@ -1770,56 +1783,380 @@ _RUNTIME_UNITS = frozenset({
 #: The one file of a build's scratch folder an unmutated runtime unit reads: title_config.c's
 #: generated ``sr_title_config.h``. A shared object is keyed on its bytes.
 _WORK_HEADER = "sr_title_config.h"
+#: The harnesses a build writes into its scratch folder (``_build_and_run``'s is its copy of
+#: dispatch_isolation_selftest.c). An unmutated one is compiled once per run, text and flag set
+#: and linked as an object (#3932).
+_HARNESSES = frozenset({"depth_probe_harness.c", "stack_census_harness.c", SELFTEST.name})
+#: The sources a harness reaches through quoted includes (harness -> dispatch_isolation_selftest.c
+#: -> recomp.c -> recomp.h), which search the including file's own folder first: a copy of one in
+#: the build's folder is what the harness reads. A build whose copy differs from the source (a
+#: mutation) compiles its harness itself; an unmutated copy is copied beside the shared compile.
+_HARNESS_SOURCES = {SELFTEST.name: SELFTEST, RECOMP.name: RECOMP, RECOMP_H.name: RECOMP_H}
+#: What ``title_runtime_config.py`` reads to write the generic header: itself and the manifest
+#: module it imports. The builds run it with no manifest, so these are its only inputs.
+_TITLE_CONFIG_INPUTS = (TITLE_CONFIG_TOOL, ROOT / "tools" / "title_manifest.py")
 #: Every compiler command line this module runs, in order (read by the tests below).
 _GCC_COMMANDS: list[list[str]] = []
 
 
+def _digest(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
 class _SharedObjects:
-    """Objects of the unmutated runtime units, in one scratch folder outside the checkout.
+    """What every build would otherwise redo from the same input, made once per run in one
+    scratch folder outside the checkout (#3932): the objects of the unmutated runtime units and
+    harnesses, and the generated ``sr_title_config.h``.
 
     An object is compiled with the build's own flags, word for word, with the build's scratch
-    folder replaced by a folder holding the same ``sr_title_config.h`` bytes, plus ``-c`` and
-    ``-o``. It is keyed on those flags, the unit's path and bytes, and that header's bytes, so a
-    build reuses an object only when it would have compiled the same unit from the same input
-    the same way. The folder is removed at the end of the module (``tearDownModule``).
+    folder replaced by a folder holding the same ``sr_title_config.h`` bytes (and, for a harness,
+    the same harness text and the same unmutated copies of ``_HARNESS_SOURCES``), plus ``-c`` and
+    ``-o``. It is keyed on those flags, the unit's bytes, that header's bytes and, for a harness,
+    which copies the build's folder holds and the bytes of the sources they copy, so a build
+    reuses an object only when it would have compiled the same unit from the same input the same
+    way. The folder is removed at the end of the module (``tearDownModule``). A lock makes the
+    cache safe for the builds a test runs at once.
     """
 
     def __init__(self) -> None:
         self._folder: scratch_dir.TemporaryDirectory | None = None
-        self._objects: dict[tuple[object, ...], Path] = {}
+        #: key -> (object, its record, or None when its compile left none that can be trusted)
+        self._objects: dict[tuple[object, ...], tuple[Path, _ObjectRecord | None]] = {}
+        self._sets = 0
+        self._config: tuple[tuple[str, ...], subprocess.CompletedProcess[str], bytes] | None = None
+        self._lock = threading.Lock()
 
     def cleanup(self) -> None:
         if self._folder is not None:
             self._folder.cleanup()
         self._folder = None
         self._objects.clear()
+        self._config = None
+
+    def _new_folder(self) -> Path:
+        if self._folder is None:
+            self._folder = scratch_dir.TemporaryDirectory(prefix="dispatch_call_boundary_objects_")
+        folder = Path(self._folder.name) / f"set{self._sets}"
+        self._sets += 1
+        folder.mkdir()
+        return folder
+
+    def title_config(self, work: Path) -> subprocess.CompletedProcess[str]:
+        """Write the generic ``sr_title_config.h`` into *work*, as
+        ``title_runtime_config.py --output work/sr_title_config.h`` does, and return that run.
+
+        The generator runs once per run of its inputs (``_TITLE_CONFIG_INPUTS``) and its bytes
+        are copied into each build. A failed run is not kept, so every build reports it."""
+        key = tuple(_digest(path.read_bytes()) for path in _TITLE_CONFIG_INPUTS)
+        with self._lock:
+            if self._config is None or self._config[0] != key:
+                folder = self._new_folder()
+                result = subprocess.run(
+                    [sys.executable, str(TITLE_CONFIG_TOOL), "--output", str(folder / _WORK_HEADER)],
+                    cwd=ROOT, capture_output=True, text=True,
+                )
+                if result.returncode != 0:
+                    return result
+                self._config = (key, result, (folder / _WORK_HEADER).read_bytes())
+            _key, result, header = self._config
+        (work / _WORK_HEADER).write_bytes(header)
+        return result
 
     def object_for(self, unit: Path, flags: list[str], work: Path) -> Path | None:
         """The object of *unit* built with *flags* (which name *work*), or None to compile it."""
-        if unit not in _RUNTIME_UNITS:
+        copies: dict[str, bytes] = {}
+        if unit in _RUNTIME_UNITS:
+            label: object = unit
+            sources = ""
+        elif unit.parent == work and unit.name in _HARNESSES:
+            copies = {name: (work / name).read_bytes() for name in sorted(_HARNESS_SOURCES)
+                      if (work / name).is_file()}
+            originals = {name: path.read_bytes() for name, path in _HARNESS_SOURCES.items()}
+            if any(data != originals[name] for name, data in copies.items()):
+                return None   # a mutated copy: the build compiles its harness from it itself
+            label = unit.name
+            sources = "".join(_digest(originals[name]) for name in sorted(originals))
+        else:
             return None
         header = (work / _WORK_HEADER).read_bytes()
         source = unit.read_bytes()
         keyed = tuple("<work>" if flag == str(work) else flag for flag in flags)
-        key = (unit, keyed, hashlib.sha256(source).hexdigest(), hashlib.sha256(header).hexdigest())
-        found = self._objects.get(key)
-        if found is not None:
-            return found
-        if self._folder is None:
-            self._folder = scratch_dir.TemporaryDirectory(prefix="dispatch_call_boundary_objects_")
-        folder = Path(self._folder.name) / f"set{len(self._objects)}"
-        folder.mkdir()
-        (folder / _WORK_HEADER).write_bytes(header)
-        obj = folder / (unit.stem + ".o")
-        shared_flags = [str(folder) if flag == "<work>" else flag for flag in keyed]
-        result = _gcc([CC or "gcc", *shared_flags, "-c", str(unit), "-o", str(obj)])
-        if result.returncode != 0 or not obj.is_file():
-            return None   # the build compiles the unit itself and reports the compiler's error
-        self._objects[key] = obj
-        return obj
+        key = (label, keyed, _digest(source), _digest(header), tuple(copies), sources)
+        with self._lock:
+            found = self._objects.get(key)
+            if found is not None and found[1] is not None:
+                record = found[1]
+                expected = _object_command(_shared_flags(keyed, record.obj.parent), record.depfile,
+                                           record.unit, record.obj)
+                if _record_trusted(record, expected):
+                    return found[0]
+            # No object yet, or its record is not one to trust (see ``_record_trusted``): compile it.
+            folder = self._new_folder()
+            (folder / _WORK_HEADER).write_bytes(header)
+            compiled = unit
+            if unit not in _RUNTIME_UNITS:
+                for name, data in copies.items():
+                    (folder / name).write_bytes(data)
+                compiled = folder / unit.name
+                compiled.write_bytes(source)
+            obj = folder / (unit.stem + ".o")
+            depfile = folder / (unit.stem + ".d")
+            command = _object_command(_shared_flags(keyed, folder), depfile, compiled, obj)
+            result = _gcc(command)
+            if result.returncode != 0 or not obj.is_file():
+                return None   # the build compiles the unit itself and reports the compiler's error
+            # A compile whose record cannot be trusted still yields its object for this build, but
+            # nothing is kept that a later build could take for current.
+            self._objects[key] = (obj, _record_object(obj, compiled, command, depfile))
+            return obj
 
 
 _SHARED_OBJECTS = _SharedObjects()
+
+
+def _make_words(text: str) -> list[str] | None:
+    """The words of a make rule as gcc writes it with ``-MD``, each with gcc's escapes undone.
+
+    gcc escapes a prerequisite's name for make: a space or tab gets a backslash (and each backslash
+    before it is doubled), a ``#`` gets a backslash, a ``$`` is doubled, and a rule continues past
+    a backslash at the end of a line. Anything else, a drive letter's colon included, is written as
+    it is. Text that holds something gcc does not write (a ``#`` or ``$`` outside those escapes) is
+    not read at all: None, so the caller does not trust the list."""
+    words: list[str] = []
+    word: list[str] = []
+    started = False
+
+    def end_word() -> None:
+        nonlocal started
+        if started:
+            words.append("".join(word))
+            word.clear()
+            started = False
+
+    index, size = 0, len(text)
+    while index < size:
+        char = text[index]
+        if char == "\\":
+            end = index
+            while end < size and text[end] == "\\":
+                end += 1
+            run, following = end - index, (text[end] if end < size else "")
+            if following in "\r\n" and following and run == 1:
+                end_word()   # a continuation line
+                index = end
+                while index < size and text[index] in "\r\n":
+                    index += 1
+                continue
+            if following in " \t" and following and run % 2 == 1:
+                word.append("\\" * ((run - 1) // 2) + following)   # an escaped space or tab
+                started = True
+                index = end + 1
+            elif following == "#":
+                word.append("\\" * (run - 1) + "#")   # an escaped `#`: the last backslash is the escape
+                started = True
+                index = end + 1
+            else:
+                word.append("\\" * run)
+                started = True
+                index = end
+        elif char == "$":
+            if text[index + 1:index + 2] != "$":
+                return None
+            word.append("$")
+            started = True
+            index += 2
+        elif char == "#":
+            return None
+        elif char in " \t\r\n":
+            end_word()
+            index += 1
+        else:
+            word.append(char)
+            started = True
+            index += 1
+    end_word()
+    return words
+
+
+def _shared_flags(keyed: tuple[str, ...], folder: Path) -> list[str]:
+    """The build's flags with its scratch folder replaced by the shared object's own folder."""
+    return [str(folder) if flag == "<work>" else flag for flag in keyed]
+
+
+def _object_command(shared_flags: list[str], depfile: Path, compiled: Path, obj: Path) -> list[str]:
+    """The one compiler command line that makes a shared object and its dependency record."""
+    return [CC or "gcc", *shared_flags, "-MD", "-MF", str(depfile), "-c", str(compiled), "-o", str(obj)]
+
+
+#: Environment variables that change what a compiler driver reads or runs without appearing on its command
+#: line (the include and library search paths, where its own programs live, the SDK root, option overrides).
+#: Their values are part of the identity, so a build under another value never reuses an object.
+_DRIVER_ENVIRONMENT = ("CPATH", "C_INCLUDE_PATH", "CPLUS_INCLUDE_PATH", "OBJC_INCLUDE_PATH", "LIBRARY_PATH",
+                       "GCC_EXEC_PREFIX", "COMPILER_PATH", "SDKROOT", "CCC_OVERRIDE_OPTIONS")
+#: (command, resolved driver, size, mtime_ns) -> (``--version`` text digest, the driver's own cc1 path):
+#: asked of the compiler again only when the file the command resolves to changes.
+_DRIVER_FACTS: dict[tuple[str, str, int, int], tuple[str, str]] = {}
+
+
+def _compiler_identity() -> str:
+    """Which compiler this run uses, derived from the live driver each time it is asked.
+
+    The command is resolved to the file it runs now (``shutil.which`` then ``realpath``, so a symlink
+    follows to its target). Its size and modification time key what ``--version`` and ``-print-prog-name=cc1``
+    said, which are asked again only when that key changes; the identity also holds the size, time and (for a
+    wrapper script or a driver, however large) the content digest of the driver file read now, the size and time
+    of the ``cc1`` it names,
+    and the values of ``_DRIVER_ENVIRONMENT``. Out of scope: what a wrapper dispatches to by its own
+    environment or by a file it reads (``--version`` is asked when the wrapper itself changes, not when
+    that changes), and a compiler installation changed in place under unchanged driver and ``cc1`` files."""
+    cc = CC or "gcc"
+    found = shutil.which(cc)
+    if found is None:
+        return f"no-compiler|{cc}"
+    driver = os.path.realpath(found)
+    stat = Path(driver).stat()
+    key = (cc, driver, stat.st_size, stat.st_mtime_ns)
+    if key not in _DRIVER_FACTS:
+        version = subprocess.run([cc, "--version"], capture_output=True, text=True)
+        prog = subprocess.run([cc, "-print-prog-name=cc1"], capture_output=True, text=True).stdout.strip()
+        _DRIVER_FACTS[key] = (_digest((version.stdout + version.stderr).encode("utf-8")), prog)
+    version_digest, prog = _DRIVER_FACTS[key]
+    own = _digest(Path(driver).read_bytes())   # never keyed on size and time alone: an edit may keep both
+    cc1 = ""
+    if prog and Path(prog).is_file():
+        cc1_stat = Path(prog).stat()
+        cc1 = f"{os.path.realpath(prog)}:{cc1_stat.st_size}:{cc1_stat.st_mtime_ns}"
+    environment = ";".join(f"{name}={os.environ.get(name, '')}" for name in _DRIVER_ENVIRONMENT)
+    return "|".join((driver, str(stat.st_size), str(stat.st_mtime_ns), own, version_digest, cc1, environment))
+
+
+_INCLUDE_FLAGS = ("-I", "-isystem", "-iquote", "-idirafter")
+_INCLUDE_ENVIRONMENT = ("CPATH", "C_INCLUDE_PATH", "CPLUS_INCLUDE_PATH", "OBJC_INCLUDE_PATH")
+
+
+def _include_directories(flags: list[str] | tuple[str, ...]) -> list[str]:
+    """The directories a compile with *flags* searches for headers, in command-line order, then the
+    environment's (``<work>``, a build's own scratch folder, is not one: its files are the build's)."""
+    found: list[str] = []
+    words = iter(flags)
+    for word in words:
+        if word in _INCLUDE_FLAGS:
+            word = next(words, "")
+            if word:
+                found.append(word)
+        elif word.startswith("-I") and len(word) > 2:
+            found.append(word[2:])
+        elif word.startswith("-isystem") and len(word) > 8:
+            found.append(word[8:])
+    for name in _INCLUDE_ENVIRONMENT:
+        found.extend(entry for entry in os.environ.get(name, "").split(os.pathsep) if entry)
+    return [entry for entry in found if entry != "<work>"]
+
+
+def _search_state(flags: list[str] | tuple[str, ...], listed: tuple[str, ...] = ()) -> str:
+    """What decides which file each ``#include`` resolves to, beyond the files a compile read: every file
+    name beneath each include directory (a header added to an earlier directory shadows the one found in
+    a later one) and the names beside each file the compile listed (a quoted include looks beside the
+    including file first). Digested, so a record holds one string."""
+    parts: list[str] = []
+    for directory in _include_directories(flags):
+        names = sorted(
+            os.path.relpath(os.path.join(base, name), directory)
+            for base, _folders, files in os.walk(directory) for name in files
+        )
+        parts.append(f"{directory}|{'/'.join(names)}")
+    for parent in sorted({os.path.dirname(os.path.abspath(name)) for name in listed}):
+        try:
+            names = sorted(entry.name for entry in os.scandir(parent) if entry.is_file())
+        except OSError:
+            names = ["unreadable"]
+        parts.append(f"{parent}|{'/'.join(names)}")
+    return _digest("\n".join(parts).encode("utf-8"))
+
+
+@dataclasses.dataclass(frozen=True)
+class _ObjectRecord:
+    """What a shared object was made from, kept beside it (#3932): trusted only while all of it holds."""
+
+    obj: Path
+    unit: Path                              # the translation unit the compile read
+    depfile: Path
+    command: tuple[str, ...]                # the exact command line of the compile that made it
+    compiler: str                           # that compile's compiler (``_compiler_identity``)
+    obj_digest: str                         # the object's own bytes
+    files: tuple[tuple[str, str], ...]      # every file the compile listed, with its digest then
+    search: str                             # ``_search_state`` of its flags and listed files then
+
+
+def _dependency_rule(depfile: Path, check_exist: bool = True) -> tuple[str, tuple[str, ...]] | None:
+    """(target, prerequisites) of the one make rule ``-MD -MF`` wrote, or None when that file cannot
+    be read completely: it is missing, not UTF-8, empty, cut off (no final newline, or a line that
+    continues into nothing), holds make syntax gcc does not write, is not one ``target:`` rule, or
+    (``check_exist``) names a file that is not there after a compile that succeeded."""
+    try:
+        text = depfile.read_bytes().decode("utf-8")
+    except (OSError, UnicodeDecodeError):
+        return None
+    if not text.endswith("\n") or re.search(r"\\\r?\n\Z", text):
+        return None
+    words = _make_words(text)
+    if not words:
+        return None
+    if words[0].endswith(":") and len(words[0]) > 1:
+        target, prerequisites = words[0][:-1], words[1:]
+    elif len(words) > 2 and words[1] == ":":
+        target, prerequisites = words[0], words[2:]
+    else:
+        return None
+    if check_exist and not all(Path(name).is_file() for name in prerequisites):
+        return None
+    return target, tuple(sorted(set(prerequisites)))
+
+
+def _dependency_files(depfile: Path, check_exist: bool = True) -> tuple[str, ...] | None:
+    """The files a compile read, or None when the record is unreadable or lists none."""
+    rule = _dependency_rule(depfile, check_exist)
+    return rule[1] if rule is not None and rule[1] else None
+
+
+def _record_object(obj: Path, unit: Path, command: list[str], depfile: Path) -> _ObjectRecord | None:
+    """The record of a compile that just succeeded, or None if its dependency file cannot vouch for it.
+
+    It must parse completely, name exactly *obj* as its target, list at least one file and the
+    translation unit itself (compared as resolved paths), and every listed file must exist."""
+    rule = _dependency_rule(depfile)
+    if rule is None:
+        return None
+    target, prerequisites = rule
+    if Path(target).resolve() != obj.resolve():
+        return None
+    if not prerequisites or unit.resolve() not in {Path(name).resolve() for name in prerequisites}:
+        return None
+    return _ObjectRecord(
+        obj=obj, unit=unit, depfile=depfile, command=tuple(command), compiler=_compiler_identity(),
+        obj_digest=_digest(obj.read_bytes()),
+        files=tuple((name, _digest(Path(name).read_bytes())) for name in prerequisites),
+        search=_search_state(command, prerequisites),
+    )
+
+
+def _record_trusted(record: _ObjectRecord, command: list[str]) -> bool:
+    """THE validation: whether a shared object is still what the same compile would make from what is on disk
+    now. The only artefact this module keeps across builds is an object (``_SharedObjects.object_for``), and
+    it is served only through this function. There is no finished-build cache above it: a build links its
+    shared objects with the units it compiles itself, every time, so nothing above this function can answer
+    from an input it did not validate.
+
+    The same command and the live compiler (``_compiler_identity``, derived now); the object unchanged byte
+    for byte; every file its compile listed present with the digest it had; the include search state
+    unchanged (a header that now shadows another). Anything else compiles again."""
+    if record.command != tuple(command) or record.compiler != _compiler_identity():
+        return False
+    if not record.obj.is_file() or _digest(record.obj.read_bytes()) != record.obj_digest:
+        return False
+    if not all(Path(name).is_file() and _digest(Path(name).read_bytes()) == digest for name, digest in record.files):
+        return False
+    return _search_state(command, tuple(name for name, _digest_ in record.files)) == record.search
 
 
 def tearDownModule() -> None:  # noqa: N802 -- unittest's hook name
@@ -1833,9 +2170,9 @@ def _gcc(command: list[str]) -> subprocess.CompletedProcess[str]:
 
 def _compile_and_link(flags: list[str], inputs: list[Path], exe: Path, work: Path
                       ) -> subprocess.CompletedProcess[str]:
-    """``CC flags inputs -lm -o exe``, as one call, with each unmutated runtime unit in *inputs*
-    replaced in place by its shared object. Everything else (the harness, the generated code, a
-    mutated copy) is compiled here exactly as before."""
+    """``CC flags inputs -lm -o exe``, as one call, with each unmutated runtime unit and harness
+    in *inputs* replaced in place by its shared object. Everything else (the generated code, the
+    fixture's words, a mutated copy, a harness that reads one) is compiled here exactly as before."""
     linked = [_SHARED_OBJECTS.object_for(path, flags, work) or path for path in inputs]
     return _gcc([CC or "gcc", *flags, *(str(path) for path in linked), "-lm", "-o", str(exe)])
 
@@ -1889,16 +2226,17 @@ def _build_depth_probe(
     )
     if codegen.returncode != 0:
         return None, codegen.stderr + codegen.stdout
-    config = subprocess.run(
-        [sys.executable, str(TITLE_CONFIG_TOOL), "--output", str(work / "sr_title_config.h")],
-        cwd=ROOT, capture_output=True, text=True,
-    )
+    config = _SHARED_OBJECTS.title_config(work)
     if config.returncode != 0:
         return None, config.stderr + config.stdout
     harness = work / "depth_probe_harness.c"
+    image = work / "probe_image.c"
+    image.write_text(
+        _PROBE_IMAGE.replace("PROBE_WORDS", ", ".join(f"0x{w & 0xFFFFFFFF:08x}u" for w in words)),
+        encoding="utf-8", newline="\n",
+    )
     fixture = (_DEPTH_PROBE_HARNESS.replace("PROBE_SP", f"0x{_PROBE_SP:08x}u")
-               .replace("PROBE_BASE", f"0x{_PROBE_BASE:08x}u")
-               .replace("PROBE_WORDS", ", ".join(f"0x{w & 0xFFFFFFFF:08x}u" for w in words)))
+               .replace("PROBE_BASE", f"0x{_PROBE_BASE:08x}u"))
     if runtime_module is not None:
         offset, target, module_words = runtime_module
         fixture = (f"#define PROBE_RUNTIME_MODULE\n#define PROBE_MODULE_OFFSET {offset}u\n"
@@ -1923,16 +2261,17 @@ def _build_depth_probe(
     guest_interp = _mutated_copy(GUEST_INTERP, work, mutate.get("guest_interp.c"))
     sr_coro = _mutated_copy(SR_CORO, work, mutate.get("sr_coro.c"))
     exe = work / "depth_probe.exe"
+    flags = [
+        "-std=c11", "-O0", "-fno-strict-aliasing",
+        "-Wall", "-Wextra", "-DSR_SDL3VK", "-D_CRT_SECURE_NO_WARNINGS",
+        *(("-DSR_STACK_CENSUS_ENABLED",) if "--stack-census" in codegen_args else ()),
+        *((f"-DPROBE_VECTOR=0x{vector:08x}u",) if vector is not None else ()),
+        "-I", str(work), "-I", str(ROOT / "src" / "rt"), "-I", str(ROOT / "tests" / "native"),
+    ]
     compile_result = _compile_and_link(
+        flags,
         [
-            "-std=c11", "-O0", "-fno-strict-aliasing",
-            "-Wall", "-Wextra", "-DSR_SDL3VK", "-D_CRT_SECURE_NO_WARNINGS",
-            *(("-DSR_STACK_CENSUS_ENABLED",) if "--stack-census" in codegen_args else ()),
-            *((f"-DPROBE_VECTOR=0x{vector:08x}u",) if vector is not None else ()),
-            "-I", str(work), "-I", str(ROOT / "src" / "rt"), "-I", str(ROOT / "tests" / "native"),
-        ],
-        [
-            harness, generated, work / "probe_0.c",
+            harness, image, generated, work / "probe_0.c",
             *sorted(work.glob("nk_lib_*.c")),
             guest_interp, PERF,
             sr_coro,
@@ -1989,10 +2328,7 @@ def _build_and_run(mutated_recomp: str | None = None,
             else GUEST_INTERP.read_text(encoding="utf-8"),
             encoding="utf-8", newline="\n",
         )
-        config = subprocess.run(
-            [sys.executable, str(TITLE_CONFIG_TOOL), "--output", str(work / "sr_title_config.h")],
-            cwd=ROOT, capture_output=True, text=True,
-        )
+        config = _SHARED_OBJECTS.title_config(work)
         if config.returncode != 0:
             return config.returncode, config.stderr + config.stdout, 1, ""
 
@@ -3049,6 +3385,37 @@ class GeneratedCallDepthTests(unittest.TestCase):
                                              vector=vector)
             self.assertIsNotNone(exe, f"{name}: MUTANT_BUILD_FAILED (not a semantic kill)\n{output}")
             results = [_run_depth_probe(exe, n, timeout=timeout) for n in iterations]
+        self._judge_mutant(name, results, check, may_end)
+
+    def _assert_mutants_fail_at_once(self, *mutants):
+        """``_assert_mutant_fails`` for each mutant (a dict of its arguments), with every build
+        and run of them under way at the same time, then each judged in order exactly as
+        ``_assert_mutant_fails`` judges it. For mutants whose kill is a run that never stops,
+        each waited out for its whole timeout (#3932)."""
+        for mutant in mutants:
+            unknown = set(mutant.get("may_end", ())) - {"hang", "crash"}
+            if unknown:
+                raise AssertionError(f"unsupported mutant ending(s): {sorted(unknown)}")
+
+        def build_and_run(mutant):
+            with scratch_dir.TemporaryDirectory(prefix="depth_mutant_") as tmp:
+                exe, output = _build_depth_probe(
+                    mutant["words"], Path(tmp), mutate=mutant["mutate"],
+                    codegen_args=mutant.get("codegen_args", ()), vector=mutant.get("vector"))
+                if exe is None:
+                    return output, None
+                return output, [_run_depth_probe(exe, n, timeout=mutant.get("timeout", 120))
+                                for n in mutant["iterations"]]
+
+        with ThreadPoolExecutor(max_workers=len(mutants)) as pool:
+            outcomes = list(pool.map(build_and_run, mutants))
+        for mutant, (output, results) in zip(mutants, outcomes, strict=True):
+            name = mutant["name"]
+            self.assertIsNotNone(results, f"{name}: MUTANT_BUILD_FAILED (not a semantic kill)\n{output}")
+            self._judge_mutant(name, results, mutant["check"], mutant.get("may_end", frozenset()))
+
+    def _judge_mutant(self, name, results, check, may_end):
+        """The kill rule of ``_assert_mutant_fails``, over one mutant's finished runs."""
         for rc, run_output, _fields in results:
             hung = rc == -1 and run_output.startswith("PROBE_NO_STOP")
             if rc in (0, 1) or (hung and "hang" in may_end):
@@ -3235,24 +3602,28 @@ class GeneratedCallDepthTests(unittest.TestCase):
                 self.assertEqual(fields.get("v0"), 0x107, output)
                 self.assertEqual(fields.get("v1"), _PROBE_SP, output)
                 self.assertGreater(fields.get("unwinds", 0), 0, output)
-        # L1: the interpreter runs on past its call, as before: the run never stops.
-        self._assert_mutant_fails(
-            "L1-interpreted-return-past-its-call-runs-on", _longjmp_into_live_frame(), (0,),
-            {"guest_interp.c": ("    return sr_aot_return_boundary_encloses_resume(s, target, sp);",
-                                "    return 0;")},
-            lambda r: r[0][0] == -1 and r[0][1].startswith("PROBE_NO_STOP"),
-            codegen_args=interpreted_longjmp, timeout=30, may_end={"hang"},
-        )
-        # L2: only the innermost live call counts. The entry's call to F lies below the site
-        # boundary G's call begins, so F's return is not seen and the interpreter runs on
-        # as in L1: the run never stops.
-        self._assert_mutant_fails(
-            "L2-only-the-innermost-call-is-searched", _longjmp_into_live_frame(), (0,),
-            {"recomp.c": ("        if (enclosing->has_resume_pc && enclosing->resume_pc == target &&",
-                          "        if (index == sr_aot_return_boundary_depth && enclosing->has_resume_pc &&"
-                          " enclosing->resume_pc == target &&")},
-            lambda r: r[0][0] == -1 and r[0][1].startswith("PROBE_NO_STOP"),
-            codegen_args=interpreted_longjmp, timeout=30, may_end={"hang"},
+        # Both mutants' kill is a run that never stops, each waited out for its 30 s, so they
+        # build and run at the same time.
+        self._assert_mutants_fail_at_once(
+            # L1: the interpreter runs on past its call, as before: the run never stops.
+            dict(name="L1-interpreted-return-past-its-call-runs-on",
+                 words=_longjmp_into_live_frame(), iterations=(0,),
+                 mutate={"guest_interp.c": (
+                     "    return sr_aot_return_boundary_encloses_resume(s, target, sp);",
+                     "    return 0;")},
+                 check=lambda r: r[0][0] == -1 and r[0][1].startswith("PROBE_NO_STOP"),
+                 codegen_args=interpreted_longjmp, timeout=30, may_end={"hang"}),
+            # L2: only the innermost live call counts. The entry's call to F lies below the site
+            # boundary G's call begins, so F's return is not seen and the interpreter runs on
+            # as in L1: the run never stops.
+            dict(name="L2-only-the-innermost-call-is-searched",
+                 words=_longjmp_into_live_frame(), iterations=(0,),
+                 mutate={"recomp.c": (
+                     "        if (enclosing->has_resume_pc && enclosing->resume_pc == target &&",
+                     "        if (index == sr_aot_return_boundary_depth && enclosing->has_resume_pc &&"
+                     " enclosing->resume_pc == target &&")},
+                 check=lambda r: r[0][0] == -1 and r[0][1].startswith("PROBE_NO_STOP"),
+                 codegen_args=interpreted_longjmp, timeout=30, may_end={"hang"}),
         )
 
     def test_a_frameless_interpreted_body_returns_from_its_own_inline_call(self):
@@ -4321,13 +4692,36 @@ class GeneratedCallDepthTests(unittest.TestCase):
         )
 
 
+def _make_escaped(name: str) -> str:
+    """A file name as gcc writes it into a make rule: ``$`` doubled, ``#`` and spaces escaped."""
+    return name.replace("$", "$$").replace("#", "\\#").replace(" ", "\\ ")
+
+
+def _make_rule(target: Path, *names: Path | str) -> str:
+    """The text of a dependency file: ``target: name ...`` on one line, as gcc writes it."""
+    escaped = (_make_escaped(name.as_posix() if isinstance(name, Path) else name) for name in names)
+    return f"{_make_escaped(target.as_posix())}: {' '.join(escaped)}\n"
+
+
+def _fake_compile(command: list[str], extra: tuple[Path, ...] = ()) -> subprocess.CompletedProcess[str]:
+    """A stand-in compiler run: the object, and the dependency file a successful ``gcc -MD -MF`` writes
+    (the object as its target, then the translation unit and any *extra* file it read)."""
+    obj = Path(command[command.index("-o") + 1])
+    obj.write_bytes(b"object")
+    unit = Path(command[command.index("-c") + 1])
+    Path(command[command.index("-MF") + 1]).write_text(_make_rule(obj, unit, *extra), encoding="utf-8")
+    return subprocess.CompletedProcess(command, 0, "", "")
+
+
 @unittest.skipUnless(CC, "TOOLCHAIN_MISSING: gcc is required for the shared runtime objects")
 class SharedRuntimeObjectTests(unittest.TestCase):
-    """#3932: the unmutated runtime units are compiled once per run and linked as objects. A
-    build must still compile every unit it mutates from its mutated copy, and each shared
-    object must be the one the build's own one-call compile would have produced."""
+    """#3932: the unmutated runtime units and harnesses are compiled once per run and linked as
+    objects, and the generic title header is generated once. A build must still compile every
+    unit it mutates from its mutated copy (and a harness that reads one), and each shared object
+    must be the one the build's own one-call compile would have produced."""
 
     _MARK = '#include "guest_interp.h"'
+    _HARNESS = "depth_probe_harness.c"
 
     def setUp(self) -> None:
         # A fresh set of shared objects and a fresh command record for each test.
@@ -4363,18 +4757,46 @@ class SharedRuntimeObjectTests(unittest.TestCase):
             for unit in _RUNTIME_UNITS - {GUEST_INTERP}:
                 self.assertNotIn(str(unit), link)
                 self.assertEqual(len([arg for arg in link if arg.endswith(f"{unit.stem}.o")]), 1, unit.name)
+            # The harness reads no mutated copy here, so the first build's object stands in for it.
+            self.assertEqual(len([arg for arg in link if arg.endswith("depth_probe_harness.o")]), 1)
+            # A mutated recomp.c (or recomp.h) is read through the harness: that build compiles
+            # its own harness, from its own folder, so it reads the mutated copy.
+            for name in ("recomp.c", "recomp.h"):
+                with self.subTest(mutated=name):
+                    harness_dir = work / f"mutated_{name.replace('.', '_')}"
+                    harness_dir.mkdir()
+                    mark = self._MARK if name == "recomp.c" else "#define PSP_RECOMP_RT_H"
+                    link, objects = self.build(harness_dir, mutate={
+                        name: (mark, mark + "\n/* #3932 mutated copy */"),
+                    })
+                    self.assertNotEqual((harness_dir / name).read_bytes(), _HARNESS_SOURCES[name].read_bytes())
+                    self.assertIn(str(harness_dir / self._HARNESS), link,
+                                  "the harness that reads the mutated copy was not compiled by its build")
+                    self.assertFalse([arg for arg in link if arg.endswith("depth_probe_harness.o")],
+                                     "a shared harness object stood in for one that reads a mutated copy")
+                    self.assertEqual(objects, [], "the build compiled shared objects again")
 
     def test_each_shared_object_is_compiled_with_the_builds_own_flags(self) -> None:
         with scratch_dir.TemporaryDirectory(prefix="shared_objects_") as tmp:
             work = Path(tmp)
             link, objects = self.build(work, codegen_args=("--stack-census",))
-            self.assertEqual(len(objects), len(_RUNTIME_UNITS))
+            # Every runtime unit, and the harness.
+            self.assertEqual(len(objects), len(_RUNTIME_UNITS) + 1)
             compiled = set()
+            harnesses = []
             for command in objects:
                 self.assertEqual(command[-4:-2][0], "-c")
                 unit, obj = Path(command[-3]), Path(command[-1])
-                compiled.add(unit)
-                shared_flags = command[1:-4]
+                if unit in _RUNTIME_UNITS:
+                    compiled.add(unit)
+                else:
+                    # The harness is compiled from the same text, beside the same header.
+                    harnesses.append(unit)
+                    self.assertEqual(unit, obj.parent / self._HARNESS)
+                    self.assertEqual(unit.read_bytes(), (work / self._HARNESS).read_bytes())
+                # The compile also lists the files it read (-MD -MF), which decide the object's reuse.
+                self.assertEqual(command[-7:-5], ["-MD", "-MF"])
+                shared_flags = command[1:-7]
                 self.assertEqual(command[0], link[0])
                 build_flags = link[1:1 + len(shared_flags)]
                 self.assertEqual(len(shared_flags), len(build_flags))
@@ -4389,10 +4811,16 @@ class SharedRuntimeObjectTests(unittest.TestCase):
                 self.assertIn("-DSR_STACK_CENSUS_ENABLED", shared_flags)
                 self.assertIn(str(obj), link)
             self.assertEqual(compiled, set(_RUNTIME_UNITS))
+            self.assertEqual(len(harnesses), 1)
             # The link keeps today's input order, each unit in its own place.
             order = [Path(arg).stem for arg in link if arg.endswith((".c", ".o"))]
             self.assertEqual(order[-8:], ["guest_interp", "perf", "sr_coro", "cpu_lle", "domain_mode",
                                           "stale_code", "title_config", "vfpu_tables"])
+            # The harness leads, and the fixture's words follow it, compiled by this build.
+            self.assertEqual(order[:2], ["depth_probe_harness", "probe_image"])
+            self.assertIn(str(work / "probe_image.c"), link)
+            image = (work / "probe_image.c").read_text(encoding="utf-8")
+            self.assertIn(", ".join(f"0x{w & 0xFFFFFFFF:08x}u" for w in _linked_recursion()), image)
 
     def test_the_units_read_only_the_generated_header_from_the_build_folder(self) -> None:
         """A shared object is keyed on sr_title_config.h alone; any other per-build input it
@@ -4414,10 +4842,644 @@ class SharedRuntimeObjectTests(unittest.TestCase):
             # The scan does see the build folder: title_config.c reads its generated header there.
             self.assertEqual(seen, {_WORK_HEADER})
 
-    def test_an_object_is_reused_only_for_the_same_unit_flags_and_header(self) -> None:
+    def test_each_harness_reads_only_its_header_and_source_copies_from_the_build_folder(self) -> None:
+        """A shared harness object is keyed on its text, sr_title_config.h and the source copies
+        the build's folder holds; any other per-build input it read (the generated code, the
+        fixture's words) would make it stale for the next build. Scanned in each builder's own
+        folder, as the build compiles it."""
+        scans: dict[str, set[str]] = {}
+        real = self.objects.object_for
+
+        def scan(unit: Path, flags: list[str], work: Path) -> Path | None:
+            if unit.name in _HARNESSES and unit.parent == work:
+                deps = subprocess.run([CC or "gcc", *flags, "-MM", str(unit)], cwd=ROOT,
+                                      capture_output=True, text=True)
+                self.assertEqual(deps.returncode, 0, deps.stderr)
+                scans[unit.name] = {Path(word).name for word in deps.stdout.replace("\\\n", " ").split()
+                                    if word.startswith(str(work)) or word.startswith(work.as_posix())}
+            return real(unit, flags, work)
+
+        with mock.patch.object(self.objects, "object_for", side_effect=scan):
+            with scratch_dir.TemporaryDirectory(prefix="shared_objects_") as tmp:
+                self.build(Path(tmp))
+            compile_rc, output, _run_rc, _run_output = _build_and_run()
+            self.assertEqual(compile_rc, 0, output)
+            compile_rc, output, _run_rc, _run_output = _build_and_run_stack_census(
+                (0x03E00008, 0x00000000), "SR_STACK_CENSUS_COMPLETE")
+            self.assertEqual(compile_rc, 0, output)
+        self.assertEqual(set(scans), set(_HARNESSES))
+        for name, inside in scans.items():
+            self.assertLessEqual(inside, {name, _WORK_HEADER, *_HARNESS_SOURCES}, f"{name} reads {inside}")
+            # The scan does see the build folder: the harness itself is there.
+            self.assertIn(name, inside, f"the scan of {name} did not see the build folder")
+        # _build_and_run's harness reads its folder's recomp.c copy, which the key names.
+        self.assertIn(RECOMP.name, scans[SELFTEST.name])
+
+    def test_a_harness_object_is_reused_only_for_the_same_text_copies_flags_and_header(self) -> None:
+        fake_gcc = _fake_compile
+
+        with scratch_dir.TemporaryDirectory(prefix="shared_objects_") as tmp, \
+                mock.patch(f"{__name__}._gcc", side_effect=fake_gcc) as gcc:
+            work, other = Path(tmp) / "a", Path(tmp) / "b"
+            for folder in (work, other):
+                folder.mkdir()
+                (folder / _WORK_HEADER).write_text("#define A 1\n", encoding="utf-8")
+                (folder / self._HARNESS).write_text("int harness;\n", encoding="utf-8")
+
+            def flags(folder: Path) -> list[str]:
+                return ["-O0", "-I", str(folder)]
+
+            first = self.objects.object_for(work / self._HARNESS, flags(work), work)
+            self.assertIsNotNone(first)
+            assert first is not None
+            self.assertEqual((first.parent / self._HARNESS).read_text(encoding="utf-8"), "int harness;\n")
+            # Another build (another fixture: its words are not in the harness) shares the object.
+            self.assertEqual(self.objects.object_for(other / self._HARNESS, flags(other), other), first)
+            self.assertEqual(gcc.call_count, 1)
+            self.assertNotEqual(self.objects.object_for(other / self._HARNESS, ["-DX", *flags(other)], other),
+                                first)
+            (other / _WORK_HEADER).write_text("#define A 2\n", encoding="utf-8")
+            self.assertNotEqual(self.objects.object_for(other / self._HARNESS, flags(other), other), first)
+            # Another text (a runtime module's defines) is another object.
+            (work / self._HARNESS).write_text("#define PROBE_RUNTIME_MODULE\nint harness;\n", encoding="utf-8")
+            self.assertNotEqual(self.objects.object_for(work / self._HARNESS, flags(work), work), first)
+            self.assertEqual(gcc.call_count, 4)
+            # An unmutated copy of a harness source is another object, compiled beside that copy.
+            (work / self._HARNESS).write_text("int harness;\n", encoding="utf-8")
+            (work / RECOMP.name).write_bytes(RECOMP.read_bytes())
+            with_copy = self.objects.object_for(work / self._HARNESS, flags(work), work)
+            self.assertIsNotNone(with_copy)
+            assert with_copy is not None
+            self.assertNotEqual(with_copy, first)
+            self.assertEqual((with_copy.parent / RECOMP.name).read_bytes(), RECOMP.read_bytes())
+            self.assertEqual(gcc.call_count, 5)
+            # A mutated copy: the build compiles its harness itself.
+            (work / RECOMP.name).write_bytes(RECOMP.read_bytes() + b"\n/* #3932 mutated copy */\n")
+            self.assertIsNone(self.objects.object_for(work / self._HARNESS, flags(work), work))
+            # Generated code, and a harness outside the build's own folder, are never shared.
+            self.assertIsNone(self.objects.object_for(work / "probe.c", flags(work), work))
+            self.assertIsNone(self.objects.object_for(other / self._HARNESS, flags(work), work))
+            self.assertEqual(gcc.call_count, 5)
+
+    def test_the_title_header_is_generated_once_and_copied_into_each_build(self) -> None:
+        with scratch_dir.TemporaryDirectory(prefix="shared_objects_") as tmp:
+            first, second, fresh = (Path(tmp) / name for name in ("first", "second", "fresh"))
+            for folder in (first, second, fresh):
+                folder.mkdir()
+            with mock.patch(f"{__name__}.subprocess.run", wraps=subprocess.run) as run:
+                for folder in (first, second):
+                    result = self.objects.title_config(folder)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(len([call for call in run.call_args_list
+                                  if str(TITLE_CONFIG_TOOL) in call.args[0]]), 1)
+            # Each build holds the bytes the generator writes for it, as it did when each ran it.
+            direct = subprocess.run(
+                [sys.executable, str(TITLE_CONFIG_TOOL), "--output", str(fresh / _WORK_HEADER)],
+                cwd=ROOT, capture_output=True, text=True,
+            )
+            self.assertEqual(direct.returncode, 0, direct.stderr)
+            for folder in (first, second):
+                self.assertEqual((folder / _WORK_HEADER).read_bytes(), (fresh / _WORK_HEADER).read_bytes())
+
+    def test_a_failed_title_header_run_is_reported_to_every_build(self) -> None:
+        failed = subprocess.CompletedProcess([], 2, "", "ERROR: #3932 generator failure\n")
+        with scratch_dir.TemporaryDirectory(prefix="shared_objects_") as tmp, \
+                mock.patch(f"{__name__}.subprocess.run", return_value=failed) as run:
+            work = Path(tmp)
+            for _build in range(2):
+                result = self.objects.title_config(work)
+                self.assertEqual(result.returncode, 2)
+                self.assertIn("#3932 generator failure", result.stderr)
+            self.assertEqual(run.call_count, 2, "a failed run must not stand in for the next build's")
+            self.assertFalse((work / _WORK_HEADER).exists())
+
+    def test_a_harness_object_is_rebuilt_when_a_header_it_reads_changes(self) -> None:
+        """A header the harness includes through its own includes is not in the object's key, so the
+        compile's own dependency list decides: another content, even at the same size and time,
+        compiles again, and an unchanged header does not."""
         def fake_gcc(command: list[str]) -> subprocess.CompletedProcess[str]:
-            Path(command[-1]).write_bytes(b"object")
-            return subprocess.CompletedProcess(command, 0, "", "")
+            return _fake_compile(command, extra=(transitive,))
+
+        with scratch_dir.TemporaryDirectory(prefix="shared_objects_") as tmp, \
+                mock.patch(f"{__name__}._gcc", side_effect=fake_gcc) as gcc:
+            root = Path(tmp)
+            work = root / "work"
+            work.mkdir()
+            transitive = root / "include" / "sr_coro.h"
+            transitive.parent.mkdir()
+            transitive.write_text("#define STARTUP_MARK 'A'\n", encoding="utf-8")
+            stat = transitive.stat()
+            (work / _WORK_HEADER).write_text("#define A 1\n", encoding="utf-8")
+            (work / self._HARNESS).write_text('#include "sr_coro.h"\nint harness;\n', encoding="utf-8")
+            flags = ["-O0", "-I", str(work), "-I", str(transitive.parent)]
+            first = self.objects.object_for(work / self._HARNESS, flags, work)
+            self.assertIsNotNone(first)
+            self.assertEqual(self.objects.object_for(work / self._HARNESS, flags, work), first)
+            self.assertEqual(gcc.call_count, 1, "an unchanged header must not compile again")
+            transitive.write_text("#define STARTUP_MARK 'B'\n", encoding="utf-8")
+            os.utime(transitive, ns=(stat.st_atime_ns, stat.st_mtime_ns))   # the same size and time
+            second = self.objects.object_for(work / self._HARNESS, flags, work)
+            self.assertIsNotNone(second)
+            self.assertNotEqual(second, first, "the object built from the old header was reused")
+            self.assertEqual(gcc.call_count, 2)
+            self.assertEqual(self.objects.object_for(work / self._HARNESS, flags, work), second)
+            self.assertEqual(gcc.call_count, 2)
+
+    def test_the_dependency_list_reader_undoes_every_make_escape(self) -> None:
+        def parsed(text: str) -> tuple[str, ...] | None:
+            depfile = Path(tmp) / "unit.d"
+            depfile.write_bytes(text.encode("utf-8"))
+            return _dependency_files(depfile, check_exist=False)
+
+        with scratch_dir.TemporaryDirectory(prefix="shared_objects_") as tmp:
+            self.assertEqual(parsed("t.o: a.h b.h\n"), ("a.h", "b.h"))
+            self.assertEqual(parsed("t.o: dir\\#x/a.h\n"), ("dir#x/a.h",))
+            self.assertEqual(parsed("t.o: sp\\ ace/a.h\n"), ("sp ace/a.h",))
+            self.assertEqual(parsed("t.o: d$$/a.h\n"), ("d$/a.h",))
+            backslash = chr(92)   # the continuation lines are built, not spelled, so no escape reads as a path
+            self.assertEqual(parsed(f"t.o: a.h {backslash}\n b.h {backslash}\r\n c.h\n"), ("a.h", "b.h", "c.h"))
+            self.assertEqual(parsed("C:/x/t.o: C:/x/a.h C:/y/b.h\n"), ("C:/x/a.h", "C:/y/b.h"))
+            windows_name = f"C:{backslash}dir{backslash}a.h"
+            self.assertEqual(parsed(f"t.o: {windows_name}\n"), (windows_name,))
+            # A backslash before a space is doubled and the space escaped (three in all); before a
+            # `#` the `#` is escaped (two in all); before `$$` it stays as it is.
+            self.assertEqual(parsed("t.o: a\\\\\\ b.h\n"), ("a\\ b.h",))
+            self.assertEqual(parsed("t.o: dir\\\\#x.h\n"), ("dir\\#x.h",))
+            self.assertEqual(parsed("t.o: a\\$$b.h\n"), ("a\\$b.h",))
+            self.assertIsNone(parsed("t.o: a\\$b.h\n"), "a backslash before `$` is not an escape make writes")
+            # What it cannot read with certainty is not a list at all.
+            for text in ("", "no colon here\n", "t.o: a$b.h\n", "t.o: a#b.h\n", "t.o: a$\n"):
+                self.assertIsNone(parsed(text), text)
+
+    def test_a_harness_object_rebuilds_for_a_changed_header_under_any_directory_name(self) -> None:
+        """Real compiler: the dependency list names the header under a path with characters make
+        escapes or the reader could misread, and a replacement of the same size and time rebuilds
+        the object (it does not fall back on a header it believes absent)."""
+        names = ["plain", "hash#dir", "sp ace", "dollar$dir", "pct%dir", "eq=dir", "caf\u00e9", "a #$%= \u00e9 z"]
+        for name in names:
+            with self.subTest(directory=name), scratch_dir.TemporaryDirectory(prefix="shared_objects_") as tmp:
+                root = Path(tmp)
+                work = root / "work"
+                work.mkdir()
+                include = root / name / "inc"
+                include.mkdir(parents=True)
+                header = include / "sr_coro.h"
+                header.write_text("#define STARTUP_MARK 1\n", encoding="utf-8")
+                stat = header.stat()
+                (work / _WORK_HEADER).write_text("#define A 1\n", encoding="utf-8")
+                (work / self._HARNESS).write_text('#include "sr_coro.h"\nint harness_mark = STARTUP_MARK;\n',
+                                                  encoding="utf-8")
+                flags = ["-O0", "-I", str(work), "-I", str(include)]
+                first = self.objects.object_for(work / self._HARNESS, flags, work)
+                self.assertIsNotNone(first)
+                header.write_text("#define STARTUP_MARK 2\n", encoding="utf-8")   # the same size
+                os.utime(header, ns=(stat.st_atime_ns, stat.st_mtime_ns))        # and the same time
+                second = self.objects.object_for(work / self._HARNESS, flags, work)
+                self.assertIsNotNone(second)
+                self.assertNotEqual(second, first, f"the object built from the old header under {name!r} was reused")
+
+    _MARKER_MAIN = '#include <stdio.h>\nint harness_mark(void);\nint main(void) { printf("%d\\n", harness_mark()); return 0; }\n'
+
+    def _marker_run(self, obj: Path, work: Path) -> str:
+        """Link *obj* with a main that prints the harness's marker and run it, as the builds do: the
+        program's output, or what went wrong."""
+        main = work / "main.c"
+        main.write_text(self._MARKER_MAIN, encoding="utf-8")
+        exe = work / "marker.exe"
+        link = subprocess.run([CC or "gcc", str(obj), str(main), "-o", str(exe)], capture_output=True, text=True)
+        if link.returncode != 0:
+            return "LINK FAILED"
+        return subprocess.run([str(exe)], capture_output=True, text=True).stdout.strip()
+
+    def _real_case(
+        self,
+        depfile_edit: Callable[[Path, Path, Path, Path], None] | None = None,
+        record_edit: Callable[[_SharedObjects, tuple[object, ...], Path], None] | None = None,
+        header_changes: bool = True,
+    ) -> tuple[list[str], list[int]]:
+        """One real compile, link and run of a harness whose header is then replaced by other bytes of the
+        same size and modification time: (the programs' outputs, the compiles each object_for made).
+
+        ``depfile_edit(depfile, unit, obj, header)`` rewrites the dependency file after the first compile
+        (what a damaged record looks like); ``record_edit(objects, key, obj)`` damages the kept record."""
+        real_gcc = _gcc
+        compiles: list[int] = []
+
+        def gcc(command: list[str]) -> subprocess.CompletedProcess[str]:
+            compiles.append(1)
+            result = real_gcc(command)
+            if depfile_edit is not None and len(compiles) == 1 and result.returncode == 0:
+                depfile_edit(Path(command[command.index("-MF") + 1]), Path(command[command.index("-c") + 1]),
+                             Path(command[-1]), header)
+            return result
+
+        with scratch_dir.TemporaryDirectory(prefix="shared_objects_") as tmp:
+            root = Path(tmp)
+            work, include = root / "work", root / "include"
+            work.mkdir()
+            include.mkdir()
+            header = include / "sr_coro.h"
+            header.write_text("#define STARTUP_MARK 1\n", encoding="utf-8")
+            stat = header.stat()
+            (work / _WORK_HEADER).write_text("#define A 1\n", encoding="utf-8")
+            (work / self._HARNESS).write_text('#include "sr_coro.h"\nint harness_mark(void) { return STARTUP_MARK; }\n',
+                                              encoding="utf-8")
+            flags = ["-O0", "-I", str(work), "-I", str(include)]
+            objects = _SharedObjects()
+            self.addCleanup(objects.cleanup)
+            outputs: list[str] = []
+            counts: list[int] = []
+            with mock.patch(f"{__name__}._gcc", side_effect=gcc):
+                first = objects.object_for(work / self._HARNESS, flags, work)
+                self.assertIsNotNone(first)
+                assert first is not None
+                outputs.append(self._marker_run(first, work))
+                counts.append(len(compiles))
+                if record_edit is not None:
+                    record_edit(objects, next(iter(objects._objects)), first)
+                if header_changes:
+                    header.write_text("#define STARTUP_MARK 2\n", encoding="utf-8")   # the same size
+                    os.utime(header, ns=(stat.st_atime_ns, stat.st_mtime_ns))        # and the same time
+                second = objects.object_for(work / self._HARNESS, flags, work)
+                self.assertIsNotNone(second)
+                assert second is not None
+                outputs.append(self._marker_run(second, work))
+                counts.append(len(compiles))
+        return outputs, counts
+
+    _SWITCH_HARNESS = (
+        "int harness_mark(void) {\n#ifdef __clang__\n    return 20;\n#elif defined(NK_CC_MARK)\n"
+        "    return NK_CC_MARK;\n#else\n    return 10;\n#endif\n}\n"
+    )
+
+    @staticmethod
+    def _write_driver(path: Path, real: str, *flags: str, pad: int = 0) -> None:
+        """A one-line driver at *path* that runs the compiler *real* with *flags* first, then *pad* bytes
+        of comment lines it never reaches (a driver far larger than a wrapper script)."""
+        line = " ".join(flags)
+        filler = "".join(f"{'rem' if os.name == 'nt' else '#'} {'x' * 90}\n" for _ in range(pad // 95))
+        if os.name == "nt":
+            text = f'@"{real}" {line} %*\r\n' + ("@exit /b %ERRORLEVEL%\r\n" if pad else "")
+            path.write_text(text + filler.replace("\n", "\r\n"), encoding="utf-8", newline="")
+        else:
+            path.write_text(f"#!/bin/sh\nexec '{real}' {line} \"$@\"\n" + filler, encoding="utf-8", newline="")
+            path.chmod(0o755)
+
+    def _switched_driver(self, second: tuple[str, ...], same_stamp: bool, pad: int = 0
+                         ) -> tuple[list[str], list[int]]:
+        """One process, one ``_SharedObjects``, one driver path: compile and run a harness whose result is a
+        compiler's predefined macro, replace the driver's file by another compiler (or other flags), compile
+        and run it again: (the programs' outputs, the compiles made after each step: first, second, third)."""
+        real_gcc = _gcc
+        compiles: list[int] = []
+
+        def counting(command: list[str]) -> subprocess.CompletedProcess[str]:
+            compiles.append(1)
+            return real_gcc(command)
+
+        with scratch_dir.TemporaryDirectory(prefix="shared_objects_") as tmp:
+            root = Path(tmp)
+            work = root / "work"
+            work.mkdir()
+            (work / _WORK_HEADER).write_text("#define A 1\n", encoding="utf-8")
+            (work / self._HARNESS).write_text(self._SWITCH_HARNESS, encoding="utf-8")
+            driver = root / ("cc.cmd" if os.name == "nt" else "cc")
+            gcc = shutil.which("gcc")
+            assert gcc is not None
+            self._write_driver(driver, gcc, "-DNK_CC_MARK=1", pad=pad)
+            objects = _SharedObjects()
+            self.addCleanup(objects.cleanup)
+            flags = ["-O0", "-I", str(work)]
+            outputs: list[str] = []
+            counts: list[int] = []
+            with mock.patch(f"{__name__}.CC", str(driver)), mock.patch(f"{__name__}._gcc", side_effect=counting):
+                first = objects.object_for(work / self._HARNESS, flags, work)
+                self.assertIsNotNone(first)
+                assert first is not None
+                outputs.append(self._marker_run(first, work))
+                counts.append(len(compiles))
+                stat = driver.stat()
+                real = second[0] if second[0] != "gcc" else gcc
+                self._write_driver(driver, real, *second[1:], pad=pad)
+                if same_stamp:
+                    os.utime(driver, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+                    self.assertEqual(driver.stat().st_size, stat.st_size, "the case needs a same-size driver")
+                else:
+                    os.utime(driver, ns=(stat.st_atime_ns, stat.st_mtime_ns + 2_000_000_000))
+                after = objects.object_for(work / self._HARNESS, flags, work)
+                self.assertIsNotNone(after)
+                assert after is not None
+                outputs.append(self._marker_run(after, work))
+                counts.append(len(compiles))
+                objects.object_for(work / self._HARNESS, flags, work)
+                counts.append(len(compiles))
+        return outputs, counts
+
+    def test_a_driver_larger_than_a_wrapper_script_is_still_validated_by_its_content(self) -> None:
+        """No size threshold: a 70 KB driver edited to other flags at the same size and time compiles again."""
+        outputs, counts = self._switched_driver(("gcc", "-DNK_CC_MARK=2"), same_stamp=True, pad=70_000)
+        self.assertGreater(len(self._SWITCH_HARNESS), 0)
+        self.assertEqual(outputs, ["1", "2"])
+        self.assertEqual(counts, [1, 2, 2])
+
+    def _include_order_case(self) -> tuple[list[str], list[int]]:
+        """Two include directories, the selected header first present only in the second; then in the first too."""
+        real_gcc = _gcc
+        compiles: list[int] = []
+
+        def counting(command: list[str]) -> subprocess.CompletedProcess[str]:
+            compiles.append(1)
+            return real_gcc(command)
+
+        with scratch_dir.TemporaryDirectory(prefix="shared_objects_") as tmp, \
+                mock.patch(f"{__name__}._gcc", side_effect=counting):
+            root = Path(tmp)
+            work = root / "work"
+            work.mkdir()
+            first, second = root / "first", root / "second"
+            first.mkdir()
+            second.mkdir()
+            (second / "selected.h").write_text("#define SELECTED 1\n", encoding="utf-8")
+            (work / _WORK_HEADER).write_text("#define A 1\n", encoding="utf-8")
+            (work / self._HARNESS).write_text(
+                "#include <selected.h>\nint harness_mark(void) { return SELECTED; }\n", encoding="utf-8")
+            flags = ["-O0", "-I", str(work), "-I", str(first), "-I", str(second)]
+            outputs: list[str] = []
+            counts: list[int] = []
+
+            def run() -> str:
+                obj = self.objects.object_for(work / self._HARNESS, flags, work)
+                assert obj is not None
+                return self._marker_run(obj, work)
+
+            outputs.append(run())
+            counts.append(len(compiles))
+            (first / "selected.h").write_text("#define SELECTED 2\n", encoding="utf-8")
+            outputs.append(run())
+            counts.append(len(compiles))
+            outputs.append(run())
+            counts.append(len(compiles))
+        return outputs, counts
+
+    def test_a_header_added_to_an_earlier_include_directory_compiles_again(self) -> None:
+        """Object level: the compile's own dependency list names the header from the second directory, and
+        nothing it names changed, but another file is now the one the compiler selects."""
+        outputs, counts = self._include_order_case()
+        self.assertEqual(outputs, ["1", "2", "2"])
+        self.assertEqual(counts, [1, 2, 2])
+
+    _DIRECT_MAIN = ('#include <stdio.h>\n#include <selected.h>\n'
+                    'int main(void) { printf("%d\\n", SELECTED); return 0; }\n')
+
+    def _direct_unit_case(self, edit: Callable[[Path, Path], None]) -> tuple[list[str], list[int]]:
+        """A unit compiled and linked in one command (no separate object, so no record of its own), built three
+        times with real gcc, *edit(first, second)* made to its include directories before the second:
+        (the programs' outputs, the compiler calls made so far after each build)."""
+        real_gcc = _gcc
+        compiles: list[int] = []
+
+        def counting(command: list[str]) -> subprocess.CompletedProcess[str]:
+            compiles.append(1)
+            return real_gcc(command)
+
+        with scratch_dir.TemporaryDirectory(prefix="shared_objects_") as tmp, \
+                mock.patch(f"{__name__}._gcc", side_effect=counting):
+            root = Path(tmp)
+            work = root / "work"
+            work.mkdir()
+            first, second = root / "first", root / "second"
+            first.mkdir()
+            second.mkdir()
+            (second / "selected.h").write_text("#define SELECTED 1\n", encoding="utf-8")
+            (work / "main.c").write_text(self._DIRECT_MAIN, encoding="utf-8")
+            flags = ["-O0", "-I", str(work), "-I", str(first), "-I", str(second)]
+            outputs: list[str] = []
+            counts: list[int] = []
+            for step in range(3):
+                if step == 1:
+                    edit(first, second)
+                exe = work / "direct.exe"
+                result = _compile_and_link(flags, [work / "main.c"], exe, work)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                outputs.append(subprocess.run([str(exe)], capture_output=True, text=True).stdout.strip())
+                counts.append(len(compiles))
+        return outputs, counts
+
+    def test_a_header_added_to_an_earlier_include_directory_is_seen_by_a_directly_compiled_unit(self) -> None:
+        def edit(first: Path, second: Path) -> None:
+            (first / "selected.h").write_text("#define SELECTED 2\n", encoding="utf-8")
+
+        outputs, counts = self._direct_unit_case(edit)
+        self.assertEqual(outputs, ["1", "2", "2"])
+        self.assertEqual(counts, [1, 2, 3], "nothing above the compiler answers for a unit it compiles itself")
+
+    def test_a_header_edited_in_place_is_seen_by_a_directly_compiled_unit(self) -> None:
+        """The reviewed case (round 6): the already selected header edited in place, at the same size and time."""
+        def edit(first: Path, second: Path) -> None:
+            header = second / "selected.h"
+            stat = header.stat()
+            header.write_text("#define SELECTED 2\n", encoding="utf-8")
+            os.utime(header, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+
+        outputs, counts = self._direct_unit_case(edit)
+        self.assertEqual(outputs, ["1", "2", "2"])
+        self.assertEqual(counts, [1, 2, 3])
+
+    @staticmethod
+    def _link_commands(commands: list[list[str]]) -> list[list[str]]:
+        """The compiler commands that link an executable (an ``-o`` and no ``-c``): what really ran."""
+        return [command for command in commands if "-o" in command and "-c" not in command]
+
+    def test_every_entry_point_that_builds_links_a_real_executable_each_time_it_is_called(self) -> None:
+        """Every function of this module that builds something (``_build_depth_probe``, ``_build_and_run_stack_census``,
+        ``_build_and_run``) runs the compiler's link command on every call: two identical calls make two real
+        gcc link invocations (counted at ``_gcc``, below ``_compile_and_link``, so a helper that returns an
+        earlier executable before calling gcc is seen), and each call's build succeeded."""
+        entries: dict[str, Callable[[Path], bool]] = {
+            "_build_depth_probe": lambda work: _build_depth_probe(_linked_recursion(), work)[0] is not None,
+            "_build_and_run_stack_census": lambda work: _build_and_run_stack_census(
+                (0x03E00008, 0x00000000), "SR_STACK_CENSUS_COMPLETE")[0] == 0,
+            "_build_and_run": lambda work: _build_and_run()[0] == 0,
+        }
+        real_gcc = _gcc
+        for name, call in entries.items():
+            commands: list[list[str]] = []
+
+            def recording(command: list[str], log: list[list[str]] = commands) -> subprocess.CompletedProcess[str]:
+                log.append(list(command))
+                return real_gcc(command)
+
+            with self.subTest(entry=name), mock.patch(f"{__name__}._gcc", side_effect=recording):
+                for _ in range(2):
+                    with scratch_dir.TemporaryDirectory(prefix="shared_objects_") as tmp:
+                        self.assertTrue(call(Path(tmp)), f"{name}: the build did not succeed")
+                links = self._link_commands(commands)
+                self.assertEqual(len(links), 2, f"{name}: gcc linked {len(links)} times for two builds")
+
+    def test_a_changed_shared_object_is_relinked_into_the_executable(self) -> None:
+        """The link helper's own decision, with a shared object among its inputs: after the object is compiled
+        again (the compiler behind the command changed), the executable is linked again and prints the new
+        marker; an unchanged object is still linked again (nothing is served from an earlier link)."""
+        gcc = shutil.which("gcc")
+        assert gcc is not None
+        real_gcc = _gcc
+        commands: list[list[str]] = []
+
+        def recording(command: list[str]) -> subprocess.CompletedProcess[str]:
+            commands.append(list(command))
+            return real_gcc(command)
+
+        with scratch_dir.TemporaryDirectory(prefix="shared_objects_") as tmp, \
+                mock.patch(f"{__name__}._gcc", side_effect=recording):
+            root = Path(tmp)
+            work = root / "work"
+            work.mkdir()
+            (work / _WORK_HEADER).write_text("#define A 1\n", encoding="utf-8")
+            (work / self._HARNESS).write_text(self._SWITCH_HARNESS, encoding="utf-8")
+            (work / "main.c").write_text(self._MARKER_MAIN, encoding="utf-8")
+            driver = root / ("cc.cmd" if os.name == "nt" else "cc")
+            self._write_driver(driver, gcc, "-DNK_CC_MARK=1")
+            flags = ["-O0", "-I", str(work)]
+            exe = work / "linked.exe"
+            outputs: list[str] = []
+            with mock.patch(f"{__name__}.CC", str(driver)):
+                for step in range(3):
+                    if step == 1:
+                        stat = driver.stat()
+                        self._write_driver(driver, gcc, "-DNK_CC_MARK=2")
+                        os.utime(driver, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+                    result = _compile_and_link(flags, [work / self._HARNESS, work / "main.c"], exe, work)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    outputs.append(subprocess.run([str(exe)], capture_output=True, text=True).stdout.strip())
+            self.assertEqual(outputs, ["1", "2", "2"])
+            self.assertEqual(len(self._link_commands(commands)), 3, "each build must run gcc's link command")
+
+    def test_a_driver_replaced_at_the_same_path_compiles_again_in_one_process(self) -> None:
+        """The compiler behind one command changes inside a run: its record no longer vouches for the object."""
+        outputs, counts = self._switched_driver(("gcc", "-DNK_CC_MARK=2"), same_stamp=False)
+        self.assertEqual(outputs, ["1", "2"])
+        self.assertEqual(counts, [1, 2, 2], "the changed driver compiled again once; an unchanged one reuses")
+
+    def test_a_driver_replaced_by_a_same_size_edit_at_the_same_time_compiles_again(self) -> None:
+        outputs, counts = self._switched_driver(("gcc", "-DNK_CC_MARK=2"), same_stamp=True)
+        self.assertEqual(outputs, ["1", "2"])
+        self.assertEqual(counts, [1, 2, 2])
+
+    def test_gcc_replaced_by_clang_at_the_same_path_compiles_again(self) -> None:
+        clang = shutil.which("clang")
+        if clang is None:
+            raise unittest.SkipTest("no clang on this host: the wrapper cases above cover the switch")
+        outputs, counts = self._switched_driver((clang, "-DNK_CC_MARK=1"), same_stamp=False)
+        self.assertEqual(outputs, ["1", "20"], "clang's own predefined macro must reach the object")
+        self.assertEqual(counts, [1, 2, 2])
+
+    def test_a_changed_driver_environment_compiles_again(self) -> None:
+        """CPATH and its kin change what the compiler reads without touching its command line."""
+        real_gcc = _gcc
+        compiles: list[int] = []
+
+        def counting(command: list[str]) -> subprocess.CompletedProcess[str]:
+            compiles.append(1)
+            return real_gcc(command)
+
+        with scratch_dir.TemporaryDirectory(prefix="shared_objects_") as tmp:
+            work = Path(tmp) / "work"
+            work.mkdir()
+            (work / _WORK_HEADER).write_text("#define A 1\n", encoding="utf-8")
+            (work / self._HARNESS).write_text(self._SWITCH_HARNESS, encoding="utf-8")
+            objects = _SharedObjects()
+            self.addCleanup(objects.cleanup)
+            flags = ["-O0", "-I", str(work)]
+            with mock.patch(f"{__name__}._gcc", side_effect=counting):
+                with mock.patch.dict(os.environ, {"CPATH": ""}):
+                    self.assertIsNotNone(objects.object_for(work / self._HARNESS, flags, work))
+                    self.assertIsNotNone(objects.object_for(work / self._HARNESS, flags, work))
+                    self.assertEqual(len(compiles), 1, "an unchanged environment reuses the object")
+                with mock.patch.dict(os.environ, {"CPATH": str(work)}):
+                    self.assertIsNotNone(objects.object_for(work / self._HARNESS, flags, work))
+                    self.assertEqual(len(compiles), 2, "another CPATH must compile again")
+
+    def test_an_untouched_tree_reuses_its_object_in_a_real_compile_link_and_run(self) -> None:
+        outputs, counts = self._real_case(header_changes=False)
+        self.assertEqual(outputs, ["1", "1"])
+        self.assertEqual(counts, [1, 1], "an untouched tree compiled its harness object again")
+
+    def test_every_way_a_dependency_record_can_be_wrong_compiles_again_in_a_real_run(self) -> None:
+        """Each case damages the record of the real compile in one way (the dependency file it wrote, or
+        the kept record), and the next build, after the header is replaced by the same size and time, must
+        compile again and run the new header: a damaged record never stands in for a good one."""
+        def write(text: str) -> Callable[[Path, Path, Path, Path], None]:
+            def edit(depfile: Path, unit: Path, obj: Path, header: Path) -> None:
+                depfile.write_text(text, encoding="utf-8", newline="")
+            return edit
+
+        def rule(*names: str) -> Callable[[Path, Path, Path, Path], None]:
+            """A rule for the real target, naming 'unit', 'header', 'work header' or a literal word, in order."""
+            def edit(depfile: Path, unit: Path, obj: Path, header: Path) -> None:
+                known = {"unit": unit, "header": header, "work header": unit.with_name(_WORK_HEADER)}
+                words = [known.get(name, name) for name in names]
+                depfile.write_text(_make_rule(obj, *words), encoding="utf-8", newline="")
+            return edit
+
+        def other_target(depfile: Path, unit: Path, obj: Path, header: Path) -> None:
+            depfile.write_text(_make_rule(obj.with_name("other.o"), unit), encoding="utf-8", newline="")
+
+        def truncated(depfile: Path, unit: Path, obj: Path, header: Path) -> None:
+            backslash = chr(92)
+            depfile.write_text(f"{_make_escaped(obj.as_posix())}: {_make_escaped(unit.as_posix())} {backslash}\n",
+                               encoding="utf-8", newline="")
+
+        def cut_off(depfile: Path, unit: Path, obj: Path, header: Path) -> None:
+            depfile.write_text(_make_rule(obj, unit).rstrip("\n"), encoding="utf-8", newline="")
+
+        def unknown_syntax(depfile: Path, unit: Path, obj: Path, header: Path) -> None:
+            depfile.write_text(_make_rule(obj, unit).rstrip("\n") + " # the header is not listed\n",
+                               encoding="utf-8", newline="")
+
+        def missing_file(depfile: Path, unit: Path, obj: Path, header: Path) -> None:
+            depfile.write_text(_make_rule(obj, unit, header.with_name("gone.h")), encoding="utf-8", newline="")
+
+        def other_command(objects: _SharedObjects, key: tuple[object, ...], obj: Path) -> None:
+            kept, record = objects._objects[key]
+            assert record is not None
+            objects._objects[key] = (kept, dataclasses.replace(record, command=(*record.command, "-DNK_OTHER")))
+
+        def other_compiler(objects: _SharedObjects, key: tuple[object, ...], obj: Path) -> None:
+            kept, record = objects._objects[key]
+            assert record is not None
+            objects._objects[key] = (kept, dataclasses.replace(record, compiler="another compiler"))
+
+        def replaced_object(objects: _SharedObjects, key: tuple[object, ...], obj: Path) -> None:
+            obj.write_bytes(b"not the object the compile wrote")
+
+        depfile_cases = {
+            "empty": write(""),
+            "target only": rule(),
+            "wrong target": other_target,
+            "source missing from the list": rule("work header"),
+            "extra unknown syntax": unknown_syntax,
+            "truncated mid-line": truncated,
+            "cut off before the newline": cut_off,
+            "a listed file missing": missing_file,
+        }
+        for label, edit in depfile_cases.items():
+            with self.subTest(record=label):
+                outputs, counts = self._real_case(depfile_edit=edit)
+                self.assertEqual(outputs, ["1", "2"], f"{label}: the stale harness ran")
+                self.assertEqual(counts, [1, 2], f"{label}: the object was reused")
+        # A good record, a header that changed: its digest no longer matches.
+        outputs, counts = self._real_case()
+        self.assertEqual((outputs, counts), (["1", "2"], [1, 2]), "digest mismatch")
+        # A good record that no longer describes what is on disk or how it was made.
+        for label, record_edit in {"another command line": other_command, "another compiler": other_compiler,
+                                   "object replaced after the record": replaced_object}.items():
+            with self.subTest(record=label):
+                outputs, counts = self._real_case(record_edit=record_edit, header_changes=False)
+                self.assertEqual(outputs, ["1", "1"], f"{label}: the wrong object ran")
+                self.assertEqual(counts, [1, 2], f"{label}: the object was reused")
+
+    def test_an_object_is_reused_only_for_the_same_unit_flags_and_header(self) -> None:
+        fake_gcc = _fake_compile
 
         with scratch_dir.TemporaryDirectory(prefix="shared_objects_") as tmp, \
                 mock.patch(f"{__name__}._gcc", side_effect=fake_gcc) as gcc:

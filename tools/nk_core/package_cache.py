@@ -74,6 +74,9 @@ LOCAL_IDENTITIES_DIR = "title-input-identities"
 class PackageCacheError(ValueError):
     """Named failure in the private package cache contract."""
 
+class CodeCaptureCacheError(PackageCacheError):
+    """The cache key could not identify a code capture."""
+
 
 @dataclass(frozen=True)
 class CacheDecision:
@@ -1052,7 +1055,8 @@ def _compiler_executable(
 # executable: the compiler proper, the assembler and the linker. A toolchain update can
 # replace any one of them without changing the driver (binutils updates replace as and
 # ld alone), so each is named in the identity by its own content hash.
-COMPILER_PROGRAMS: tuple[str, ...] = ("cc1", "as", "ld")
+OBJECT_COMPILER_PROGRAMS: tuple[str, ...] = ("cc1", "as")
+COMPILER_PROGRAMS: tuple[str, ...] = (*OBJECT_COMPILER_PROGRAMS, "ld")
 
 
 def _compiler_query(executable: str, argument: str, env: Mapping[str, str]) -> str | None:
@@ -1071,19 +1075,19 @@ def _compiler_query(executable: str, argument: str, env: Mapping[str, str]) -> s
     return answer if completed.returncode == 0 and answer else None
 
 
-def _compiler_program(executable: str, program: str, env: Mapping[str, str]) -> str:
-    """``name:sha256`` of the program the driver runs for ``program``, or ``program:unavailable``.
+def _compiler_program(executable: str, program: str, env: Mapping[str, str]) -> str | None:
+    """``name:sha256`` of the program the driver runs for ``program``, or None if unavailable.
 
     The driver names the file it would run (``-print-prog-name``); a bare name back means
     it searches ``PATH``, as it would when compiling.
     """
     named = _compiler_query(executable, f"-print-prog-name={program}", env)
     if named is None:
-        return f"{program}:unavailable"
+        return None
     candidate = Path(named)
     resolved = str(candidate) if candidate.is_absolute() else shutil.which(named, path=env.get("PATH"))
     if resolved is None or not Path(resolved).is_file():
-        return f"{program}:unavailable"
+        return None
     return f"{Path(resolved).name}:{sha256_file(Path(resolved))}"
 
 
@@ -1111,7 +1115,8 @@ def compiler_identity(
         return f"{selected}:unavailable"
     version = _compiler_query(executable, "-dumpfullversion", env) or "unavailable"
     parts = [f"{path.name}:{sha256_file(path)}", f"version={version}"]
-    parts.extend(_compiler_program(executable, program, env) for program in COMPILER_PROGRAMS)
+    parts.extend(_compiler_program(executable, program, env) or f"{program}:unavailable"
+                 for program in COMPILER_PROGRAMS)
     return "|".join(parts)
 
 
@@ -1470,15 +1475,42 @@ def package_codegen_user_args(environment: Mapping[str, str]) -> str:
     return _package_make_variable(environment, "CODEGEN_USER_ARGS")
 
 
-def code_capture_options(codegen_user_args: str) -> dict[str, int]:
-    """``code_captures``: how many ``--code-capture`` options a build's codegen arguments carry.
+def code_capture_options(codegen_user_args: str, *, repository_root: Path) -> dict[str, str | int]:
+    """Project capture arguments onto content digests for the cache and package metadata."""
+    if "--code-capture" not in codegen_user_args:
+        return {}
 
-    Each names one recorded code capture the build translates (#1933, #4010). The options are
-    part of the package's cache metadata, so build-report.json says how many captures the
-    package was built with. Named only when there is one, so a build without captures keeps
-    its codegen options and cache key byte for byte."""
-    count = sum(1 for token in codegen_user_args.split() if token.startswith("--code-capture="))
-    return {"code_captures": count} if count else {}
+    import code_capture
+
+    lexer = shlex.shlex(codegen_user_args, posix=True)
+    lexer.whitespace_split = True
+    lexer.commenters = ""
+    if os.name == "nt":
+        lexer.escape = ""
+
+    args: list[str] = []
+    count = 0
+    try:
+        for token in lexer:
+            if token == "--code-capture":
+                capture_path = next(lexer)
+            elif token.startswith("--code-capture="):
+                capture_path = token.partition("=")[2]
+            else:
+                args.append(token)
+                continue
+            if not capture_path or capture_path.startswith("--"):
+                raise ValueError("missing capture path")
+            captures = code_capture.read_captures([repository_root / capture_path])
+            digests = [sha256_bytes(code_capture.capture_bytes(capture)) for capture in captures]
+            args.append(f"--code-capture-sha256={_digest(digests)}")
+            count += 1
+    except (OSError, ValueError, StopIteration) as exc:
+        raise CodeCaptureCacheError("Could not read a code capture named in the build options.") from exc
+
+    if not count:
+        return {}
+    return {"codegen_user_args": shlex.join(args), "code_captures": count}
 
 
 def explicit_symbol_map_path(environment: Mapping[str, str]) -> Path | None:
@@ -1612,6 +1644,14 @@ def _normal_modules(value: Any) -> list[dict[str, Any]]:
     return result
 
 
+def _metadata_flags(flags: str) -> str:
+    # Flag values can embed paths in quotes, compiler definitions or linker arguments.
+    # Digest the full value when it has a path separator to retain its cache identity.
+    if "/" in flags or "\\" in flags or flags.startswith("sha256:"):
+        return "sha256:" + sha256_bytes(flags.encode("utf-8"))
+    return flags
+
+
 def build_cache_key(
     *,
     input_hashes: Mapping[str, Any],
@@ -1671,8 +1711,8 @@ def build_cache_key(
         "compiler_identity": compiler,
         "compiler_target": target,
         "runtime_source_digest": runtime_source_digest,
-        "compile_flags": compile_flags,
-        "link_flags": link_flags,
+        "compile_flags": _metadata_flags(compile_flags),
+        "link_flags": _metadata_flags(link_flags),
         "runtime_abi_epoch": int(runtime_abi_epoch),
     }
     if sdl3_library_sha256 is not None:
@@ -1742,8 +1782,8 @@ def _key_from_document(value: Mapping[str, Any] | None) -> Mapping[str, Any] | N
         returned: Mapping[str, Any] | None = cache["key"]
         return returned
     if isinstance(value.get("key"), Mapping) and "aot" not in value:
-        returned = value["key"]
-        return returned
+        key: Mapping[str, Any] | None = value["key"]
+        return key
     if "aot" in value and "native" in value:
         return value
     return None
@@ -2349,7 +2389,7 @@ SHARED_LIBRARY_CACHE_ROOT_PARTS = ("cache", "shared-libraries")
 SHARED_LIBRARY_CACHE_DIR_ENV = "NK_SHARED_LIBRARY_CACHE_DIR"
 OBJECT_CACHE_LIMIT_ENV = "NK_OBJECT_CACHE_MAX_BYTES"
 DEFAULT_OBJECT_CACHE_MAX_BYTES = 2 * 1024**3
-OBJECT_CACHE_KEY_EPOCH = "nakagawa-object-cache-v1"
+OBJECT_CACHE_KEY_EPOCH = "nakagawa-object-cache-v2"
 _OBJECT_CACHE_SHARD_RE = re.compile(r"[0-9a-f]{2}")
 _OBJECT_CACHE_ENTRY_RE = re.compile(r"[0-9a-f]{64}\.o")
 _BUILD_DIR_PLACEHOLDER = "<BUILD_DIR>"
@@ -2460,7 +2500,7 @@ def preprocess_command(command: CompileCommand) -> list[str]:
 def object_compiler_identity(
     compiler: str, *, environment: Mapping[str, str] | None = None
 ) -> str | None:
-    """The driver's hash plus its ``-v`` report (version, target and configuration)."""
+    """The driver's hash and ``-v`` report plus the hashes of the programs used by ``-c``."""
     env = dict(os.environ if environment is None else environment)
     executable = shutil.which(compiler, path=env.get("PATH"))
     if executable is None:
@@ -2473,7 +2513,13 @@ def object_compiler_identity(
         return None
     if completed.returncode != 0:
         return None
-    return f"{Path(executable).name}:{sha256_file(Path(executable))}\n{completed.stderr.strip()}"
+    parts = [f"{Path(executable).name}:{sha256_file(Path(executable))}", completed.stderr.strip()]
+    for program in OBJECT_COMPILER_PROGRAMS:
+        identity = _compiler_program(executable, program, env)
+        if identity is None:
+            return None
+        parts.append(identity)
+    return "\n".join(parts)
 
 
 def object_cache_key(

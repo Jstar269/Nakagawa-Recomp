@@ -349,6 +349,7 @@ int osk_overlay_cells(const OskOverlay *o, OskCell *out, int max) {
  * One keyboard per process, like the other runtime services. Scheduler thread only. */
 
 static OskOverlay s_session;
+static uint64_t s_field;
 static int s_host;
 
 /* Return the session to IDLE but keep the held pad state, which tracks the pad whether or not
@@ -397,6 +398,7 @@ int sr_osk_overlay_poll(const wchar_t *desc, const wchar_t *initial, wchar_t *ou
         wide_to_u16(desc, d, OSK_OVERLAY_DESC_MAX);
         wide_to_u16(initial, t, OSK_OVERLAY_TEXT_MAX);
         osk_overlay_open(&s_session, d, t, cap, input_type);
+        s_session.field = ++s_field;
         return SR_OSK_TEXT_PENDING;
     }
     }
@@ -411,6 +413,16 @@ void sr_osk_overlay_pad(uint32_t scripted, uint32_t pulses) {
 }
 
 void sr_osk_overlay_key(OskKey key) { (void)osk_overlay_press(&s_session, key); }
+
+void sr_osk_overlay_tap(uint64_t field, int index) {
+    /* A guest can collect one answer and open its next field without ever
+     * giving up the input claim. Ignore taps queued for the previous picture. */
+    if (!sr_osk_overlay_active() || field != s_session.field ||
+        index < 0 || index >= OSK_OVERLAY_CELLS ||
+        !cell_enabled(&s_session, index)) return;
+    s_session.cursor = index;
+    sr_osk_overlay_key(OSK_KEY_SELECT);
+}
 
 void sr_osk_overlay_type(uint32_t codepoint) { (void)osk_overlay_type(&s_session, codepoint); }
 

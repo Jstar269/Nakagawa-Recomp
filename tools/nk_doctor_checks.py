@@ -1422,7 +1422,7 @@ def linux_build_library_gaps(
     if sdl3_missing:
         missing.append("SDL3's development files (its headers and libSDL3.so)")
         fixes.append(
-            "For SDL3, install libsdl3-dev where your distribution has it; Ubuntu 24.04 has "
+            "For SDL3, install libsdl3-dev where available or SDL3-devel on Fedora. Ubuntu 24.04 has "
             "none: build SDL3 as docs/LINUX_DEVELOPMENT.md shows."
         )
     if not header or not library:

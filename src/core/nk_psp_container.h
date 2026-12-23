@@ -91,6 +91,11 @@ int nk_container_decrypt(NkPspCtx *ctx, const uint8_t *data, size_t size,
 /* The largest program file the boundary reads out of a disc image. */
 #define NK_DISC_MEMBER_MAX_SIZE (64u * 1024u * 1024u)
 
+/* Metadata only. Locate the fixed updater extent without reading its contents
+ * or admitting the path to disc-member decryption. */
+int nk_disc_updater_extent(NkPspCtx *ctx, const NkPsarSource *disc,
+                           uint64_t *offset, uint32_t *length);
+
 /*
  * The same boundary for one file of a disc image, which this call reads
  * itself: member_path is the file's path inside the image, '/'-separated,

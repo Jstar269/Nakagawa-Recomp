@@ -277,7 +277,7 @@ static void vram_picture(NkUi *ui, const NkOverlayVram *vram, float width) {
         (void)nk_ui_image_art(ui, DEV_ID_IMAGE, nk_overlay_grow(), nk_overlay_grow(), &art);
     } else {
         /* One line, so the box centres it (a wrapping run would fill the box's width). */
-        NkUiTextStyle empty = nk_ui_type(NK_UI_TYPE_CAPTION, theme->dim);
+        NkUiTextStyle empty = nk_ui_type(NK_UI_TYPE_CAPTION, theme->muted);
         empty.wrap = false;
         nk_ui_text(ui, DEV_ID_EMPTY, NK_UI_STR(OVERLAY_VRAM_EMPTY), &empty);
     }
@@ -424,7 +424,7 @@ NkOverlayAction nk_overlay_page_vram(NkUi *ui, NkOverlayState *state, const NkOv
         }
     }
     {
-        NkUiTextStyle foot = nk_ui_type(NK_UI_TYPE_FOOTNOTE, theme->dim);
+        NkUiTextStyle foot = nk_ui_type(NK_UI_TYPE_FOOTNOTE, theme->muted);
         foot.wrap = true;
         nk_ui_text(ui, DEV_ID_FOOT,
                    view->capture > 0
@@ -543,7 +543,7 @@ NkOverlayAction nk_overlay_page_profile(NkUi *ui, NkOverlayState *state,
                         NK_UI_TYPE_CAPTION, theme->muted);
     }
     if (profile != NULL && profile->note != NULL && profile->note[0] != '\0') {
-        NkUiTextStyle note = nk_ui_type(NK_UI_TYPE_FOOTNOTE, theme->dim);
+        NkUiTextStyle note = nk_ui_type(NK_UI_TYPE_FOOTNOTE, theme->muted);
         note.wrap = true;
         nk_ui_text(ui, PROFILE_ID_NOTE, profile->note, &note);
     }

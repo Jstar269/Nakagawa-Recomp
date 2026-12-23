@@ -1084,6 +1084,7 @@ static int s_sas_max_voices = SAS_VOICES;
  * name (#2807). As with s_audio_output_refusal_noted, a guest reset does not clear the flags: a
  * program started by sceKernelLoadExec in the same process does not repeat a note. */
 static int s_sas_withmix_raw_noted, s_sas_withmix_gain_noted;
+static int s_sas_reverb_noted;   /* likewise, once per process */
 /* The noise voices' shared generator. A guest reset starts it again, so a program's noise does not
  * depend on how much noise the program before it mixed (audit 2026-11-17). */
 #define SAS_NOISE_SEED 0x12345678u
@@ -1173,6 +1174,7 @@ void hle_sas_guest_reset(void) {
 void sr_hle_test_sas_reset(void) {
     hle_sas_guest_reset();
     s_sas_withmix_raw_noted = s_sas_withmix_gain_noted = 0;   /* observe the once-per-process notes */
+    s_sas_reverb_noted = 0;
 }
 #endif
 
@@ -1858,6 +1860,21 @@ static uint32_t h_SasGetGrain(CpuState *s) {
     return e ? e : (uint32_t)s_sas_core.grain;
 }
 
+/* Any of the three effect setters below can complete an effect request (an effect type, the
+ * wet switch on and a wet volume above 0), in either output mode (#4575): the mixer models no
+ * reverb, and four-channel output hands the game its effect sends unprocessed (#3413). */
+static void sas_report_missing_reverb(void) {
+    const SasCoreState *core = &s_sas_core;
+    if (s_sas_reverb_noted || core->effect_type == -1 || !core->effect_wet ||
+        (core->effect_l == 0 && core->effect_r == 0)) return;
+    s_sas_reverb_noted = 1;
+    fputs(core->output_mode == 0
+              ? "HLE: SAS_REVERB_UNMODELED: SAS reverb is not played yet. You hear the original sound.\n"
+              : "HLE: SAS_REVERB_UNMODELED: SAS reverb is not played yet. Four-channel output gives "
+                "the game its effect sends without reverb.\n",
+          stderr);
+}
+
 static uint32_t h_SasSetOutputmode(CpuState *s) {
     uint32_t e = sas_require_core(A0);
     if (e) return e;
@@ -1875,7 +1892,9 @@ static uint32_t h_SasRevType(CpuState *s) {
     int32_t type = (int32_t)A1;
     if (e) return e;
     if (type < -1 || type > 8) return SAS_ERROR_FX_TYPE;
-    s_sas_core.effect_type = type; return 0;
+    s_sas_core.effect_type = type;
+    sas_report_missing_reverb();
+    return 0;
 }
 
 static uint32_t h_SasRevParam(CpuState *s) {
@@ -1892,13 +1911,17 @@ static uint32_t h_SasRevEVOL(CpuState *s) {
     int32_t l = (int32_t)A1, r = (int32_t)A2;
     if (e) return e;
     if (l < 0 || l > SAS_VOLUME_MAX || r < 0 || r > SAS_VOLUME_MAX) return SAS_ERROR_FX_VOLUME_VAL;
-    s_sas_core.effect_l = l; s_sas_core.effect_r = r; return 0;
+    s_sas_core.effect_l = l; s_sas_core.effect_r = r;
+    sas_report_missing_reverb();
+    return 0;
 }
 
 static uint32_t h_SasRevVON(CpuState *s) {
     uint32_t e = sas_require_core(A0);
     if (e) return e;
-    s_sas_core.effect_dry = A1 != 0; s_sas_core.effect_wet = A2 != 0; return 0;
+    s_sas_core.effect_dry = A1 != 0; s_sas_core.effect_wet = A2 != 0;
+    sas_report_missing_reverb();
+    return 0;
 }
 
 static uint32_t h_SasCore(CpuState *s) {

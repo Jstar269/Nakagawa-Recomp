@@ -656,20 +656,29 @@ def export_sanitized_public_tree(
         for path in excluded_paths:
             print(f"EXCLUDED: {path}")
 
-        # Initialize clean single-commit Git repository
-        run_git(["init"], cwd=staging, check=True, capture_output=True)
-        run_git(["add", "."], cwd=staging, check=True, capture_output=True)
+        # The staging prefix can push tracked paths past MAX_PATH. Keep this
+        # setting local to each Git process, including the executable-bit fixup.
+        options = ["-c", "core.longpaths=true"] if os.name == "nt" else []
+        run_git([*options, "init"], cwd=staging, check=True, capture_output=True)
+        run_git([*options, "add", "."], cwd=staging, check=True, capture_output=True)
         # On a filesystem without an executable bit (NTFS) `git init` sets
         # core.filemode=false and `git add` records every file as 100644, so the
         # snapshot's 100755 entries are set in the index explicitly and checked.
         if executable_paths:
-            run_git(["update-index", "--chmod=+x", "--", *executable_paths], cwd=staging,
+            run_git([*options, "update-index", "--chmod=+x", "--", *executable_paths], cwd=staging,
                     check=True, capture_output=True)
         staged_modes = {
             record.split("\t", 1)[1]: record.split(" ", 1)[0]
-            for record in run_git(["ls-files", "-s", "-z"], cwd=staging, check=True,
+            for record in run_git([*options, "ls-files", "-s", "-z"], cwd=staging, check=True,
                                   capture_output=True, text=True).stdout.split("\0") if record
         }
+        # Git can skip a directory with a warning and still exit zero.
+        expected = set(exported_paths)
+        if profile is not None:
+            expected.add(PUBLIC_EXPORT_MANIFEST)
+        missing = sorted(expected.difference(staged_modes))
+        if missing:
+            raise RuntimeError(f"export index is missing {len(missing)} path(s): {', '.join(missing[:5])}")
         wrong_modes = sorted(rel for rel, mode, _blob in snapshot
                              if rel in staged_modes and staged_modes[rel] != mode)
         if wrong_modes:
@@ -680,6 +689,7 @@ def export_sanitized_public_tree(
         subprocess.run(
             [
                 "git",
+                *options,
                 "commit",
                 "-m",
                 "Initial sanitized public release export of Nakagawa Recomp",
@@ -730,6 +740,22 @@ def export_sanitized_public_tree(
             export_dir.rmdir()
         staging.rename(export_dir)
         print(f"Successfully generated single-commit public export in '{export_dir}'!")
+    except subprocess.CalledProcessError as exc:
+        # Git can include local paths and account details in both stderr and
+        # argv. Report the operation and known causes without echoing either.
+        operations = ("init", "add", "update-index", "ls-files", "commit")
+        args = exc.cmd if isinstance(exc.cmd, (tuple, list)) else ()
+        operation = next((arg for arg in args if arg in operations), "command")
+        detail = exc.stderr or ""
+        if isinstance(detail, bytes):
+            detail = detail.decode("utf-8", errors="replace")
+        causes = ("Filename too long", "File name too long", "Permission denied",
+                  "No space left on device", "No such file or directory", "Author identity unknown")
+        reason = next((cause for cause in causes if cause.lower() in detail.lower()), None)
+        suffix = f": {reason}" if reason else ""
+        print(f"ERROR: Export generation failed: git {operation} exited {exc.returncode}{suffix}",
+              file=sys.stderr)
+        return False
     except Exception as exc:
         print(f"ERROR: Export generation failed: {exc}", file=sys.stderr)
         return False
@@ -769,7 +795,7 @@ def main() -> int:
 
     args = parser.parse_args()
 
-    print("=== Nakagawa Recomp Public-Export Gate Verifier ===")
+    print("=== Nakagawa Recomp Public-Export Gate Verifier ===", flush=True)
     results = run_all_publication_gates(public_safe_profile=args.public_safe_profile)
 
     all_passed = True

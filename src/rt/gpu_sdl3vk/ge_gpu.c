@@ -13,8 +13,8 @@
  * Architecture: ge.c keeps doing vertex decode + T&L + clipping + primitive acceptance
  * (the parts validated against PPSSPP), then hands SCREEN-SPACE primitives to this
  * backend through the GeGpuHooks seam. Primitives render on the GPU, except the states it
- * cannot draw exactly (gpu_state_unsupported_reason, textured lines, clear-mode points, textured
- * points with mip levels): those go to
+ * cannot draw exactly (gpu_state_unsupported_reason, textured lines, clear-mode lines and points,
+ * textured points with mip levels): those go to
  * ge.c's software rasterizer, counted by reason (GEGPU_FALLBACK_*); unmappable blend modes
  * are approximated (see build_state). GE framebuffers are PERSISTENT GPU images (color RGBA8 + shared D16
  * depth keyed by zbp): no guest-VRAM upload/readback per flush. Guest VRAM is read only
@@ -97,7 +97,7 @@
  *  - Lines: a line runs ge.c draw_line_vtx's DDA here and draws its pixels as one-pixel
  *    quads (hook_line), a textured one at the texel each pixel samples in ge.c. A point is a
  *    one-pixel quad with ge.c's values (hook_point). Lines whose filter pick is linear,
- *    textures with mip levels on a line or a point, and clear-mode points fall back to ge.c.
+ *    textures with mip levels on a line or a point, and clear-mode lines and points fall back to ge.c.
  *  - Render scale (default 1): SR_RESOLUTION_SCALE carries the player's Settings >
  *    Internal Render Resolution choice (1..4); SR_GPU_SCALE overrides it as an
  *    explicit diagnostic (sr_parse_render_scale in ge_gpu.h). Targets/depth/snapshot images are
@@ -1103,6 +1103,10 @@ static unsigned long s_cnt_image_failed = 0;
 static uint32_t s_image_failed_said[IMAGE_FAILED_SAID];   /* surfaces said: depth << 24 | VRAM offset */
 static int s_image_failed_said_n = 0;
 static int s_image_failed_said_other = 0;                 /* an image of another kind was said */
+/* A render target or depth surface whose image could not be made for want of memory since
+ * gegpu_init (#3783): the window then says so once (gui.c, the memory notice). Set on the GE's
+ * thread, read on the presenter's; gegpu_release clears it. */
+static atomic_int s_target_memory_failed;
 /* Primitives handed to ge.c because their scissor reaches past the rows a target near the end of
  * VRAM holds (target_rows_cover_scissor): a choice, not a failure, so counted apart. */
 static unsigned long s_cnt_past_vram_end = 0;
@@ -1348,6 +1352,8 @@ static int make_image_levels(uint32_t w, uint32_t h, uint32_t levels, VkFormat f
  * counted only. */
 static void target_image_failed(int depth, uint32_t off, const ImageFail *fail) {
     s_cnt_image_failed++;
+    if (fail->vr == VK_ERROR_OUT_OF_DEVICE_MEMORY || fail->vr == VK_ERROR_OUT_OF_HOST_MEMORY)
+        atomic_store_explicit(&s_target_memory_failed, 1, memory_order_release);
     const uint32_t key = (depth ? 1u << 24 : 0u) | off;
     for (int i = 0; i < s_image_failed_said_n; i++)
         if (s_image_failed_said[i] == key) return;
@@ -1706,7 +1712,7 @@ static int cmd_wait_slot(SubmitSlot *slot, GeGpuReplayBoundaryKind boundary) {
     return 1;
 }
 
-static int cmd_drain(GeGpuReplayBoundaryKind boundary) {
+static int cmd_drain_slots(GeGpuReplayBoundaryKind boundary) {
     if (!cmd_batch_flush()) return 0;
     VkFence fences[SUBMIT_FRAMES];
     int slots[SUBMIT_FRAMES];
@@ -1759,6 +1765,14 @@ static int cmd_drain(GeGpuReplayBoundaryKind boundary) {
     return 1;
 }
 
+/* Submit the open recording and wait for everything. Nothing is open or in flight then, so every
+ * number is over, one an abandoned recording took (cmd_abandon_recording) included. */
+static int cmd_drain(GeGpuReplayBoundaryKind boundary) {
+    if (!cmd_drain_slots(boundary)) return 0;
+    s_submit_done = s_submit_serial;
+    return 1;
+}
+
 /* Note, without waiting, the recordings whose fences have signalled (s_submit_done). The slots
  * stay as they are: cmd_wait_slot and cmd_drain still reset them. */
 static void submit_poll_done(void) {
@@ -1805,13 +1819,15 @@ static int cmd_begin_fresh(void) {
 
 /* A recording that could not be ended or submitted is dropped: nothing in it reaches the GPU.
  * The open recording is closed (s_cmd_slot, s_cmd) so no caller records into it or ends it again,
- * and s_cmd_failed stops every later recording. */
+ * and s_cmd_failed stops every later recording. It still takes the number it would have been
+ * submitted under: objects retired behind it wait for that number (tex_evict_lru, tex_xs_retire). */
 static int cmd_abandon_recording(const char *what, VkResult vr) {
     fprintf(stderr, "gegpu: %s failed: %d: the GE recording is dropped and no further GPU work is "
             "recorded this run\n", what, (int)vr);
     s_cmd_slot = NULL;
     s_cmd = VK_NULL_HANDLE;
     s_cmd_failed = 1;
+    s_submit_serial++;
     return 0;
 }
 
@@ -1857,6 +1873,17 @@ static int cmd_batch_flush(void) {
     for (unsigned i = 0; i < SR_PERF_GE_REASON_COUNT; i++)
         if (s_cmd_slot->reason_mask == (1u << i)) { reason = (SrPerfGeReason)i; break; }
     return cmd_finish_submit(reason, s_async_submit);
+}
+
+/* Wait until every recording numbered up to `serial` has finished, submitting the open one first
+ * when it is among them. Later recordings stay in flight. Returns 0 when a submit or wait failed. */
+static int cmd_wait_serial(uint64_t serial, GeGpuReplayBoundaryKind boundary) {
+    if (serial > s_submit_serial && !cmd_batch_flush()) return 0;
+    for (int i = 0; i < SUBMIT_FRAMES; i++)
+        if (s_submit[i].in_flight && s_submit[i].serial <= serial && !cmd_wait_slot(&s_submit[i], boundary))
+            return 0;
+    if (s_submit_done < serial) s_submit_done = serial;   /* `serial` may be an abandoned number, in no slot */
+    return 1;
 }
 
 /* CPU upload/readback operations and other callers of cmd_begin are boundaries. Submit
@@ -5640,8 +5667,6 @@ static void tex_xs_budget_wait(TexEnt *e) {
     s_cnt_xs_budget_short++;
 }
 
-/* Evict the least-recently-used quarter of the cache (the working set survives; the
- * old full-clear rebuilt EVERY texture every frame once a scene exceeded the cap). */
 static void tex_gl_free(TexEnt *e);   /* glyph_gpu.inc */
 
 /* GPU memory of an entry's levels 1.. (the chain beside level 0). */
@@ -5709,7 +5734,13 @@ static TexEnt *tex_index_find(uint64_t key, const TexMipKey *mip) {
 
 /* Every object a cache entry holds, released once the GPU's work is retired (eviction, shutdown).
  * A handle the entry never made is skipped. */
+#ifdef SR_GPU_COHERENCE_SELFTEST
+static unsigned long s_selftest_tex_freed = 0;   /* tex_entry_free calls: the tex-evict cells' bound */
+#endif
 static void tex_entry_free(TexEnt *e) {
+#ifdef SR_GPU_COHERENCE_SELFTEST
+    s_selftest_tex_freed++;
+#endif
     tex_shadow_release(e);
     if (e->set) vkFreeDescriptorSets(s_dev, s_dpool_tex, 1, &e->set);
     if (e->smp) vkDestroySampler(s_dev, e->smp, NULL);
@@ -5723,44 +5754,85 @@ static void tex_entry_free(TexEnt *e) {
     tex_gl_free(e);
 }
 
-/* qsort order for tex_evict_lru: cache slots by their use stamp, oldest first. */
-static int tex_lru_order(const void *a, const void *b) {
-    const uint64_t la = s_tex[*(const int *)a].lru, lb = s_tex[*(const int *)b].lru;
-    return la < lb ? -1 : la > lb;
-}
-
 #ifdef SR_GPU_COHERENCE_SELFTEST
-/* The coherence selftest's tex-evict-fail cell: the next eviction's drain reports a failure. */
+/* The coherence selftest's tex-evict-fail cell: the next eviction finds the retired list full and
+ * the wait for the GPU fails. */
 static int s_selftest_tex_evict_drain_fail = 0;
 #endif
 
-/* Returns 0, having evicted nothing, when the GPU's work could not be retired: the entries
- * may still be in use, so none of them can be freed. */
-static int tex_evict_lru(void) {
-    /* The caller submits batches before eviction.  Texture uploads and render submits
-     * use the scoped GE fence, so there is no device-wide lifetime dependency here. */
-    int drained = cmd_drain(GEGPU_BOUNDARY_LIFETIME);
+/* Eviction in small steps (#1296). A texture has a device allocation of its own, and destroying
+ * one blocks this thread in the driver. A list runs on the scheduler thread and can stop for a
+ * stronger guest thread only between two commands, so freeing a quarter of the full cache at one
+ * draw, behind a wait for the GPU, held the game's sound thread past its queued audio.
+ *
+ * So a miss that finds the cache full takes the TEX_EVICT_STEP least recently used entries out of
+ * it, and their objects wait here until every recording that may sample them has finished on the
+ * GPU, as the retired scaled copies do. The list takes and gives back whole steps, so one eviction
+ * destroys at most one. */
+#define TEX_EVICT_STEP 8
+#define TEX_RETIRE_MAX (8 * TEX_EVICT_STEP)
+typedef struct { uint64_t after; TexEnt e; } TexRetired;
+static TexRetired s_tex_retired[TEX_RETIRE_MAX];   /* oldest first: `after` never falls */
+static int s_tex_retired_n;
+
+/* Destroy the oldest retired step, if no recording can still sample it, and return how many
+ * textures went. Nothing waits. */
+static int tex_retire_collect(void) {
+    if (!s_tex_retired_n) return 0;
+    submit_poll_done();
+    int n = 0;
+    while (n < TEX_EVICT_STEP && n < s_tex_retired_n && s_tex_retired[n].after <= s_submit_done)
+        tex_entry_free(&s_tex_retired[n++].e);
+    s_tex_retired_n -= n;
+    if (n) memmove(s_tex_retired, s_tex_retired + n, (size_t)s_tex_retired_n * sizeof(s_tex_retired[0]));
+    return n;
+}
+
+/* Room in the retired list for one more step, or 0. Only a list the GPU has not caught up with
+ * waits, and only for the recordings its oldest step needs. */
+static int tex_retire_room(void) {
+    (void)tex_retire_collect();
 #ifdef SR_GPU_COHERENCE_SELFTEST
-    if (s_selftest_tex_evict_drain_fail) { s_selftest_tex_evict_drain_fail = 0; drained = 0; }
+    if (s_selftest_tex_evict_drain_fail) { s_selftest_tex_evict_drain_fail = 0; return 0; }
 #endif
-    if (!drained) return 0;
-    /* The MAX_TEX/4 least recently used entries go, oldest first, each swap-removed (the last
-     * entry moves into its slot). The stamps are unique (s_texlru++), so one sort picks the
-     * victims, in the order, and leaves the array, that a minimum scan per victim would. */
-    static int order[MAX_TEX], slot_rank[MAX_TEX], rank_slot[MAX_TEX / 4];
-    const int k = s_tex_n < MAX_TEX / 4 ? s_tex_n : MAX_TEX / 4;
-    for (int i = 0; i < s_tex_n; i++) { order[i] = i; slot_rank[i] = -1; }
-    qsort(order, (size_t)s_tex_n, sizeof(order[0]), tex_lru_order);
-    for (int r = 0; r < k; r++) { rank_slot[r] = order[r]; slot_rank[order[r]] = r; }
+    if (s_tex_retired_n <= TEX_RETIRE_MAX - TEX_EVICT_STEP) return 1;
+    return cmd_wait_serial(s_tex_retired[TEX_EVICT_STEP - 1].after, GEGPU_BOUNDARY_LIFETIME) &&
+           tex_retire_collect() == TEX_EVICT_STEP;
+}
+
+/* Take the TEX_EVICT_STEP least recently used entries out of the cache. The caller submits the
+ * batches first, so the recordings submitted or open now are the last that can name them. Returns
+ * 0, having evicted nothing, when the retired list is full and the GPU's work could not be
+ * retired. */
+static int tex_evict_lru(void) {
+    if (!tex_retire_room()) return 0;
+    /* The oldest entries, oldest first (the use stamps are unique), each swap-removed: the last
+     * entry moves into its slot. */
+    int victim[TEX_EVICT_STEP], k = 0;
+    for (int i = 0; i < s_tex_n; i++) {
+        const uint64_t lru = s_tex[i].lru;
+        if (k == TEX_EVICT_STEP && lru > s_tex[victim[k - 1]].lru) continue;
+        int at = k < TEX_EVICT_STEP ? k++ : k - 1;
+        for (; at > 0 && s_tex[victim[at - 1]].lru > lru; at--) victim[at] = victim[at - 1];
+        victim[at] = i;
+    }
     for (int r = 0; r < k; r++) {
-        const int v = rank_slot[r], last = s_tex_n - 1;
-        tex_entry_free(&s_tex[v]);
+        const int v = victim[r], last = s_tex_n - 1;
+        tex_shadow_release(&s_tex[v]);   /* host memory: no recording reads it */
+        TexRetired *t = &s_tex_retired[s_tex_retired_n++];
+        t->after = s_submit_serial + (s_cmd_slot ? 1u : 0u);   /* the open recording is submitted next */
+        t->e = s_tex[v];
         s_tex[v] = s_tex[last];
-        slot_rank[v] = slot_rank[last];
-        if (slot_rank[v] >= 0) rank_slot[slot_rank[v]] = v;   /* a later victim moved into the slot */
+        for (int q = r + 1; q < k; q++)
+            if (victim[q] == last) victim[q] = v;   /* a later victim moved into the slot */
         s_tex_n--;
     }
     tex_index_rebuild();
+    /* A recording that holds back half the list goes to the GPU now, without a wait, so that it is
+     * finished by the time its step is wanted. */
+    if (s_tex_retired_n >= TEX_RETIRE_MAX / 2 &&
+        s_tex_retired[s_tex_retired_n - TEX_RETIRE_MAX / 2].after > s_submit_serial)
+        (void)cmd_batch_flush();   /* a failure is reported there, and the upload that follows fails */
     return 1;
 }
 
@@ -9993,7 +10065,34 @@ static int hook_sprite(const GeVtx *p0, const GeVtx *p1, int persp) {
     }
     float xa = floorf(fminf(p0->x, p1->x)), xb = floorf(fmaxf(p0->x, p1->x));
     float ya = floorf(fminf(p0->y, p1->y)), yb = floorf(fmaxf(p0->y, p1->y));
-    if (xb <= xa || yb <= ya) return cpu_profile_hook_leave(1);
+    /* A through-mode sprite covers the pixel centres inside its 28.4 corners, with the coordinates
+     * at those pixels' edges (ge_sprite_axis, shared with ge.c, #1300). With a corner off the pixel
+     * grid (frac) the quad goes on the snapped corners themselves with their own coordinates, so at
+     * 1x Vulkan's pixel-centre, top-left coverage gives the same pixels and, above 1x, each device
+     * pixel is covered and sampled where it lies, as a strip's are. */
+    float thru_u[2] = { 0.0f, 0.0f }, thru_v[2] = { 0.0f, 0.0f };
+    int frac = 0;
+    float qx[2] = { 0.0f, 0.0f }, qy[2] = { 0.0f, 0.0f }, qu[2] = { 0.0f, 0.0f }, qv[2] = { 0.0f, 0.0f };
+    if (!persp) {
+        int ixa, ixb, iya, iyb;
+        ge_sprite_axis(p0->x, p1->x, p0->u, p1->u, &ixa, &ixb, &thru_u[0], &thru_u[1]);
+        ge_sprite_axis(p0->y, p1->y, p0->v, p1->v, &iya, &iyb, &thru_v[0], &thru_v[1]);
+        xa = (float)ixa; xb = (float)ixb; ya = (float)iya; yb = (float)iyb;
+        const int xl = p0->x <= p1->x ? 0 : 1, yt = p0->y <= p1->y ? 0 : 1;
+        const GeVtx *pv[2] = { p0, p1 };
+        qx[0] = ge_sprite_snap(pv[xl]->x); qx[1] = ge_sprite_snap(pv[1 - xl]->x);
+        qy[0] = ge_sprite_snap(pv[yt]->y); qy[1] = ge_sprite_snap(pv[1 - yt]->y);
+        qu[0] = pv[xl]->u; qu[1] = pv[1 - xl]->u;
+        qv[0] = pv[yt]->v; qv[1] = pv[1 - yt]->v;
+        frac = qx[0] != xa || qx[1] != xb || qy[0] != ya || qy[1] != yb;
+    }
+    /* The draw can cover device samples even when an axis spans no guest pixel centre.
+     * Cull on the quad's extent, including when the twin renders above the guest target's scale. */
+    const float sx0 = frac ? qx[0] : xa, sx1 = frac ? qx[1] : xb;
+    const float sy0 = frac ? qy[0] : ya, sy1 = frac ? qy[1] : yb;
+    if (sx1 <= sx0 || sy1 <= sy0) return cpu_profile_hook_leave(1);
+    const int guest_span = xb > xa && yb > ya;
+    if (!guest_span && s_tscale == 1) return cpu_profile_hook_leave(1);
 
     float u0 = p0->u, v0 = p0->v, u1 = p1->u, v1 = p1->v;
     if (persp) {
@@ -10013,8 +10112,9 @@ static int hook_sprite(const GeVtx *p0, const GeVtx *p1, int persp) {
      * pixel (sprite_nearest_axis), so its readback stays exact whatever its origin. */
     float ul = (p0->x <= p1->x) ? u0 : u1, ur = (p0->x <= p1->x) ? u1 : u0;
     float vt = (p0->y <= p1->y) ? v0 : v1, vbm = (p0->y <= p1->y) ? v1 : v0;
+    if (!persp) { ul = thru_u[0]; ur = thru_u[1]; vt = thru_v[0]; vbm = thru_v[1]; }
     const int movie = movie_draw_samples(&b);   /* before smart 2D, a 1:1 draw or a glyph rebinds the set */
-    if (hm_level0_candidate(&b) &&
+    if (guest_span && hm_level0_candidate(&b) &&
         (nk_smart2d_sprite(xa, ya, xb, yb, ul, vt, ur, vbm) ||
          (fabsf(ur - ul) <= fabsf(xb - xa) && fabsf(vbm - vt) <= fabsf(yb - ya))))
         hm_level0_apply(&b);
@@ -10034,7 +10134,7 @@ static int hook_sprite(const GeVtx *p0, const GeVtx *p1, int persp) {
         nk_smart2d_sprite(xa, ya, xb, yb, ul, vt, ur, vbm))
         glyph_bound = glyph_apply(&b, s_tex_cur, ul, ur, vt, vbm);
     float ua = ul, ub = ur, va = vt, vb = vbm;
-    if (s_scale > 1 && s_ge->tex_enable && !(s_ge->tex_filter & 0x100u)) {   /* nearest mag */
+    if (!frac && s_scale > 1 && s_ge->tex_enable && !(s_ge->tex_filter & 0x100u)) {   /* nearest mag */
         sprite_nearest_axis(&ua, &ub, xb - xa);
         sprite_nearest_axis(&va, &vb, yb - ya);
     }
@@ -10051,16 +10151,17 @@ static int hook_sprite(const GeVtx *p0, const GeVtx *p1, int persp) {
         uv_edge_axis(xa, xb, ua, ub, &s_uv_box[0], &s_uv_box[2]);
         uv_edge_axis(ya, yb, va, vb, &s_uv_box[1], &s_uv_box[3]);
     }
-    put_vert(xa, ya, z, 1.0f, ua, va, fog, r, g, bb_, a);
-    put_vert(xb, ya, z, 1.0f, ub, va, fog, r, g, bb_, a);
-    put_vert(xa, yb, z, 1.0f, ua, vb, fog, r, g, bb_, a);
-    put_vert(xb, ya, z, 1.0f, ub, va, fog, r, g, bb_, a);
-    put_vert(xb, yb, z, 1.0f, ub, vb, fog, r, g, bb_, a);
-    put_vert(xa, yb, z, 1.0f, ua, vb, fog, r, g, bb_, a);
+    if (frac) { ua = qu[0]; ub = qu[1]; va = qv[0]; vb = qv[1]; }
+    put_vert(sx0, sy0, z, 1.0f, ua, va, fog, r, g, bb_, a);
+    put_vert(sx1, sy0, z, 1.0f, ub, va, fog, r, g, bb_, a);
+    put_vert(sx0, sy1, z, 1.0f, ua, vb, fog, r, g, bb_, a);
+    put_vert(sx1, sy0, z, 1.0f, ub, va, fog, r, g, bb_, a);
+    put_vert(sx1, sy1, z, 1.0f, ub, vb, fog, r, g, bb_, a);
+    put_vert(sx0, sy1, z, 1.0f, ua, vb, fog, r, g, bb_, a);
     memcpy(s_uv_box, k_uv_box_free, sizeof s_uv_box);
     if (s_tvcpu) {   /* the twin's vertices draw above 1x: the alignment and range above, for them */
         float tua = ul, tub = ur, tva = vt, tvb = vbm, box[4];
-        if (s_ge->tex_enable && !(s_ge->tex_filter & 0x100u)) {
+        if (!frac && s_ge->tex_enable && !(s_ge->tex_filter & 0x100u)) {
             sprite_nearest_axis(&tua, &tub, xb - xa);
             sprite_nearest_axis(&tva, &tvb, yb - ya);
         }
@@ -10069,6 +10170,7 @@ static int hook_sprite(const GeVtx *p0, const GeVtx *p1, int persp) {
             uv_edge_axis(xa, xb, tua, tub, &box[0], &box[2]);
             uv_edge_axis(ya, yb, tva, tvb, &box[1], &box[3]);
         }
+        if (frac) { tua = qu[0]; tub = qu[1]; tva = qv[0]; tvb = qv[1]; }
         const float tu[6] = { tua, tub, tua, tub, tub, tua }, tv[6] = { tva, tva, tvb, tva, tvb, tvb };
         for (uint32_t i = 0; i < 6u; i++) {
             GpuVert *o = &s_tvcpu[first + i];
@@ -10080,9 +10182,9 @@ static int hook_sprite(const GeVtx *p0, const GeVtx *p1, int persp) {
     cpu_profile_vertex_done(vertex_started, 6);
     append(&b, first, 6);
     if (!s_wing_dst) {
-        movie_note_write(s_cur, movie, 1, xa, ya, xb, yb);
+        movie_note_write(s_cur, movie, 1, sx0, sy0, sx1, sy1);
         s_cnt_spr++;
-        if (g_ace_hud_on) ace_hud_draw(&b, xa, ya, xb, yb);
+        if (g_ace_hud_on) ace_hud_draw(&b, sx0, sy0, sx1, sy1);
     }
     return cpu_profile_hook_leave(1);
 }
@@ -10090,9 +10192,9 @@ static int hook_sprite(const GeVtx *p0, const GeVtx *p1, int persp) {
 /* Lines draw ge.c draw_line_vtx's pixels exactly: its DDA runs here, and each pixel becomes a
  * one-pixel quad carrying the values ge.c gives that pixel, constant across it (a run of pixels
  * on one row or column with equal values shares one quad). The PSP steps the major axis one
- * pixel at a time from the first endpoint's pixel, leaves the last endpoint's pixel out, and
- * takes the minor coordinate at the centre of each major-axis pixel, truncated
- * (PSP-GE-RASTER-001 e-line0..2); colour, depth and fog are interpolated at that centre with the
+ * pixel at a time over the pixels whose diamond the segment leaves (ge_line_span, fitted to the
+ * measurements on #3340), and takes the minor coordinate at the centre of each major-axis pixel,
+ * truncated (PSP-GE-RASTER-001 e-line0..3); colour, depth and fog are interpolated at that centre with the
  * parameter clamped to the segment and truncated; a pixel outside the depth range is dropped.
  * psp.frag then runs the same fragment stage as for any primitive.
  *
@@ -10110,15 +10212,15 @@ static int hook_sprite(const GeVtx *p0, const GeVtx *p1, int persp) {
  * (line_tex_reads_own_fb), which ge.c samples in guest VRAM as the primitive's earlier lines left it
  * and, past the target's last row, as whatever VRAM holds there, where the GPU path samples a
  * snapshot of the target image; and a colour test on a texel colour psp.frag cannot reproduce
- * exactly (color_test_colour_inexact). An antialiased line, textured or not, stays on ge.c too
- * (line_forced).
+ * exactly (color_test_colour_inexact). An antialiased line, textured or not, stays on ge.c too, and
+ * so does a line in clear mode (line_forced).
  *
  * Outside clear mode a line whose state reads the destination opens a new batch when it lands on a
  * pixel an earlier line of its batch drew (dst_batch_place), as a point does. These claims are
  * parity with ge.c, not PSP measurements: the PSP's texture coordinate along a line is unmeasured. */
 
-/* SR_GPU_LINE_MUTANT (gpu-line-mutants in mk/selftests.mk) breaks the textured line path one way
- * per value, each of which the lines case must catch; 0, the default, is the real code. */
+/* SR_GPU_LINE_MUTANT (gpu-line-mutants in mk/selftests.mk) breaks the line path one way per value,
+ * each of which the lines or fallback-reasons case must catch; 0, the default, is the real code. */
 #ifndef SR_GPU_LINE_MUTANT
 #define SR_GPU_LINE_MUTANT 0
 #endif
@@ -10148,23 +10250,23 @@ static int line_same(const LinePx *a, const LinePx *b) {
 }
 
 /* ge.c draw_line_vtx's DDA for one line: the major axis, its first pixel and direction, and the
- * pixel count. */
+ * pixel count, which ge_line_span (ge_shared.h) takes from the PSP's diamond-exit rule (#3340): the
+ * first and the last major-axis pixel can be left out, and a segment can draw no pixel. */
 typedef struct LineDda { float len, a_major, d_major, a_minor, d_minor; int steps, xmajor, p0, dir; } LineDda;
 
 static void line_dda(const GeVtx *A, const GeVtx *B, LineDda *d) {
     const float dx = B->x - A->x, dy = B->y - A->y;
     d->len = fmaxf(fabsf(dx), fabsf(dy));
-    d->steps = (int)d->len;
-    if (d->steps < 1) d->steps = 1;
-    if (d->steps > 2048) d->steps = 2048;
 #if SR_GPU_LINE_MUTANT == 4
-    d->xmajor = s_ge->tex_enable ? fabsf(dx) > fabsf(dy) * 1.5f : fabsf(dx) >= fabsf(dy);
+    d->xmajor = s_ge->tex_enable ? fabsf(dx) > fabsf(dy) * 1.5f : ge_line_xmajor(A->x, A->y, B->x, B->y);
 #else
-    d->xmajor = fabsf(dx) >= fabsf(dy);
+    d->xmajor = ge_line_xmajor(A->x, A->y, B->x, B->y);
 #endif
     d->a_major = d->xmajor ? A->x : A->y; d->d_major = d->xmajor ? dx : dy;
     d->a_minor = d->xmajor ? A->y : A->x; d->d_minor = d->xmajor ? dy : dx;
-    d->p0 = (int)floorf(d->a_major); d->dir = d->d_major < 0.0f ? -1 : 1;
+    d->dir = d->d_major < 0.0f ? -1 : 1;
+    ge_line_span(A->x, A->y, B->x, B->y, d->xmajor, &d->p0, &d->steps);
+    if (d->steps > 2048) d->steps = 2048;
 }
 
 /* The unclamped parameter of the centre of major-axis pixel `p`. */
@@ -10269,10 +10371,17 @@ static int line_tex_forced(const GeVtx *A, const GeVtx *B, int persp) {
     return line_ctest_cause(persp) >= 0 ? GEGPU_FALLBACK_COLOR_TEST : -1;
 }
 
-/* Why a line stays on ge.c, or -1 when the GPU draws it exactly. An antialiased line
- * (ANTIALIASENABLE outside clear mode, ge.c line_aa_on) replaces its alpha with its coverage and
- * samples a texel point of its own (PSP-GE-AALINE-001, #3325), which only ge.c draws. */
+/* Why a line stays on ge.c, or -1 when the GPU draws it exactly. A line in clear mode stays on ge.c
+ * (#3249): ge.c draws it with its depth, stencil, alpha and colour tests and its ordinary writes
+ * (draw_line_vtx has no clear branch), where the GPU path's clear state is a sprite's (no tests,
+ * the CLEAR bits choosing what it writes). Which of the two a PSP does is unmeasured, so the line
+ * keeps ge.c's picture until a PSP cell decides. An antialiased line (ANTIALIASENABLE outside clear
+ * mode, ge.c line_aa_on) replaces its alpha with its coverage and samples a texel point of its own
+ * (PSP-GE-AALINE-001, #3325), which only ge.c draws. */
 static int line_forced(const GeVtx *A, const GeVtx *B, int persp) {
+#if SR_GPU_LINE_MUTANT != 15
+    if (s_ge->clear) return GEGPU_FALLBACK_LINE;
+#endif
 #if SR_GPU_LINE_MUTANT != 13
     if (s_ge->line_aa && !s_ge->clear) return GEGPU_FALLBACK_LINE;
 #endif
@@ -10408,8 +10517,8 @@ static float point_texel_axis(float u, int linear) {
  * differs, so batch_extends keeps them apart), and submit_list copies the destination for it where
  * the copy is stale. A point's quad covers one guest pixel at every render scale. s_point_stamp
  * marks the pixels of the open batch; s_point_open says which batch that is, and any other batch
- * last in the list (another primitive, a flush) opens a new one. A widescreen wing canvas draws
- * from s_wbatch, which s_point_open does not follow: there each such point is a batch of its own.
+ * last in the list (another primitive, a flush) opens a new one. Points and lines draw only on the
+ * main canvas (the wing hooks record triangles and sprites), so the open batch is always in s_batch.
  * Lines outside clear mode follow the same rule by the pixels they draw (dst_batch_place): a line
  * never draws one pixel twice, and one that lands on a pixel an earlier line of the batch drew
  * opens the next batch. */
@@ -10819,6 +10928,10 @@ void gegpu_fallback_counts(GeGpuFallbackCounts *out) {
     }
 }
 
+int gegpu_target_memory_failed(void) {
+    return atomic_load_explicit(&s_target_memory_failed, memory_order_acquire);
+}
+
 void gegpu_color_test_counts(GeGpuColorTestCounts *out) {
     if (!out) return;
     memset(out, 0, sizeof(*out));
@@ -11064,6 +11177,7 @@ int gegpu_present(uint32_t fbaddr, int fmt, uint32_t stride) {
     readback_poll();
     tex_dump_collect();   /* the texture dump's finished files, counted (no wait; nothing when none is out) */
     tex_xs_retire_collect();   /* retired scaled copies the GPU is done with (no wait; nothing when none) */
+    (void)tex_retire_collect();   /* and a step of the textures evicted from the cache */
     /* Fill keeps a canvas for each of the last two display buffers (no effect while it is off). */
     ge_wide_note_display(fbaddr);
     /* Display buffers in main RAM (movie frames, CPU-composed screens) are never
@@ -11707,11 +11821,11 @@ static int gegpu_init_parts(void) {
     }
     tex_hm_init();
     /* Per entry: its set (and the anisotropic one), a scaled copy's set (and its anisotropic one), a glyph
-     * image's, and a host chain's; with scaled copies, also the sets of the retired ones the GPU may
-     * still read (tex_xs_retire). */
+     * image's, and a host chain's. Entries evicted but not yet destroyed (tex_evict_lru) keep theirs;
+     * with scaled copies, so do the retired ones the GPU may still read (tex_xs_retire). */
     const uint32_t per_entry = (s_ace_af ? 2u : 1u) + (xs_enabled() ? (s_ace_af ? 2u : 1u) : 0u) + (s_glyphs ? 1u : 0u) +
                                (s_hm ? 1u : 0u);
-    const uint32_t tex_sets = MAX_TEX * per_entry + (xs_enabled() ? XS_RETIRE_MAX * (s_ace_af ? 2u : 1u) : 0u);
+    const uint32_t tex_sets = (MAX_TEX + TEX_RETIRE_MAX) * per_entry + (xs_enabled() ? XS_RETIRE_MAX * (s_ace_af ? 2u : 1u) : 0u);
     s_tex_pool_sets = tex_sets;
     VkDescriptorPoolSize dps = { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, tex_sets };
     VkDescriptorPoolCreateInfo dpc = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
@@ -12006,6 +12120,7 @@ static void gegpu_release(void) {
     s_cnt_tex_evict_failed = s_cnt_target_kept = s_cnt_fallback_refused = s_cnt_target_failed = 0;
     s_cnt_past_vram_end = s_cnt_image_failed = 0;
     s_image_failed_said_n = s_image_failed_said_other = 0;
+    atomic_store_explicit(&s_target_memory_failed, 0, memory_order_release);
     wide_image_free(0);
     for (int i = 0; i < MAX_TGT; i++) target_destroy(&s_tgts[i]);
     depth_slots_release();
@@ -12013,6 +12128,8 @@ static void gegpu_release(void) {
     s_tex_n = 0;
     tex_left_destroy();
     tex_index_rebuild();
+    for (int i = 0; i < s_tex_retired_n; i++) tex_entry_free(&s_tex_retired[i].e);
+    s_tex_retired_n = 0;
     s_submit_done = s_submit_serial;   /* the device is idle: every retired copy can go */
     tex_xs_retire_collect();
     tex_hm_shutdown();

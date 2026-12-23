@@ -87,6 +87,7 @@ def _parse_d(path: Path) -> dict[str, list[str]]:
 
 
 def _categorize(prereq: str, build_dir: str, game: str) -> str:
+    prereq = prereq.replace("\\", "/")
     if prereq.startswith(build_dir):
         if "atrac3p" in prereq or "portable-core" in prereq:
             return "build_generated_or_objdir"
@@ -136,23 +137,29 @@ def snapshot(build_dir: Path, game: str) -> dict:
                 continue
             seen_objs.add(target_rel)
             obj = ROOT / target_rel
+            # Keep the original empty buckets and retain any additional family
+            # the classifier encounters, such as build_generated_or_objdir.
+            families: dict[str, set[str]] = {
+                cat: set()
+                for cat in ("runtime_source", "runtime_header", "generated_source_or_header",
+                            "build_artifact", "profile_stamp", "data_or_fixture", "other", "other_header")
+            }
+            for prereq in prereqs:
+                cat = _categorize(prereq, bd_norm, game)
+                families.setdefault(cat, set()).add(prereq.replace("\\", "/"))
             units.append(
                 {
                     "object": target_rel,
                     "object_exists": obj.exists(),
                     "prereq_count": len(prereqs),
-                    "prereqs": {
-                        cat: sorted({p.replace("\\", "/") for p in prereqs if _categorize(p, bd_norm, game) == cat})
-                        for cat in ("runtime_source", "runtime_header", "generated_source_or_header",
-                                    "build_artifact", "profile_stamp", "data_or_fixture", "other", "other_header")
-                    },
+                    "prereqs": {cat: sorted(paths) for cat, paths in families.items()},
                 }
             )
 
     gen_sources = sorted(build_dir.glob(f"{game}_recomp*.c"))
     gen_objs = sorted(build_dir.glob(f"{game}_recomp*.o"))
     exe = build_dir / f"{game}.exe"
-    obj_bytes = sum(p.stat().st_size for p in build_dir.rglob("*.o") if p.is_file())
+    objects = [p for p in build_dir.rglob("*.o") if p.is_file()]
     gen_bytes = sum(p.stat().st_size for p in gen_sources)
 
     return {
@@ -169,8 +176,8 @@ def snapshot(build_dir: Path, game: str) -> dict:
         "outputs": {
             "exe": str(exe.relative_to(build_dir)).replace("\\", "/") if exe.exists() else None,
             "exe_bytes": exe.stat().st_size if exe.exists() else None,
-            "object_bytes": obj_bytes,
-            "object_count": sum(1 for _ in build_dir.rglob("*.o")),
+            "object_bytes": sum(p.stat().st_size for p in objects),
+            "object_count": len(objects),
         },
         "units": units,
         "method": "read-only scan of build artifacts (.d dependency files, profile JSONs, objects); no build state mutated",

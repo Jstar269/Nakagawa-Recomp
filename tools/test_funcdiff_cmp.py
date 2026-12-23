@@ -296,6 +296,8 @@ class TestFuncdiffCmpFailClosed(unittest.TestCase):
         rc, out = run_tool([oracle, mine, "0"])
         self.assertEqual(rc, 1, out)
         self.assertIn("DIVERGENCE at my step 0 (oracle step 0):", out)
+        self.assertIn("  oracle: pc=0x00000100 op=0x00000021 writes=['r1=0x00000001']", out.splitlines())
+        self.assertIn("  recomp: pc=0x00000100 op=0x00000025 writes=['r1=0x00000001']", out.splitlines())
 
     def test_divergence_at_nonzero_entry_reports_oracle_offset_and_side_values(self):
         """A divergence at a nonzero entry-step must report oracle step entry+i and attribute each side's values."""

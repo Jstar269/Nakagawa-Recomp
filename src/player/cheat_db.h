@@ -13,7 +13,7 @@
  * differs from them is refused by name and nothing is written.
  *
  * Nothing here opens a connection on its own and nothing here names a network API: the caller
- * passes the transport (the player passes the native WinHTTP one, from a click), and both
+ * passes the transport (the player passes the host's native one, from a click), and both
  * requests go to NK_CHEAT_DB_HOST only. The list and the database are untrusted input: each is
  * read under a size cap, the list by a bounded JSON reader, the database by the project's
  * CWCheat reader (src/core/nk_cheats.h) before it may replace anything. */
@@ -71,7 +71,8 @@ typedef struct {
     NkCheatDbSource sources[NK_CHEAT_DB_MAX_SOURCES];
 } NkCheatDbSources;
 
-/* What a checked database holds: games (its _S lines) and cheats (its _C lines). */
+/* What a checked database holds: games with at least one cheat (a game named by two sections, or
+ * by a section with no cheat, counts as one or none) and cheats (its _C lines). */
 typedef struct {
     uint32_t games;
     uint32_t cheats;
@@ -116,9 +117,20 @@ NkCheatDbStatus nk_cheat_db_fetch_sources(PackageHttpOpen transport, void *trans
 /* Whether text is a cheat database the player may use as cheats/cheat.db: within
  * NK_CHEATS_MAX_FILE_BYTES, accepted by the CWCheat reader, with at least one game and every
  * cheat under a game's _S line (a cheat outside one would apply to every game).
- * Every database entry must start off (_C0). The user's per-disc files are separate. */
+ * Every database entry must start off (_C0): text that has an enabled one is refused here, which
+ * is why a download and an import call nk_cheat_db_turn_off first. The user's per-disc files
+ * are separate. */
 NkCheatDbStatus nk_cheat_db_check_text(const char *text, size_t size, NkCheatDbCounts *counts,
                                        char *error, size_t error_size);
+
+/* Reads every cheat of a database as off, in place: the state character of each cheat line (a _C
+ * line of five characters or more) that is not '0' becomes '0', one byte each, and the count is
+ * returned. '1' to '9' meant on; anything else (a database in the wild has "_CO" with a letter O)
+ * is not a reason to refuse the file either. Nothing in a database starts enabled: the download
+ * and the import call this first, and what they write to disk is the text it has changed. A cheat
+ * line with no blank after its state character ("_C0Oops") stays what the reader makes of it, a
+ * cheat that cannot run and is never applied. */
+size_t nk_cheat_db_turn_off(char *text, size_t size);
 
 /* Downloads source, checks its size, SHA-256 and text, and only then writes it to dest_path
  * (through a temporary file, renamed into place). An existing dest_path is replaced only with
@@ -134,6 +146,18 @@ NkCheatDbStatus nk_cheat_db_download(PackageHttpOpen transport, void *transport_
 NkCheatDbStatus nk_cheat_db_import_file(const char *source_path, const char *dest_path,
                                         bool overwrite, NkCheatDbCounts *counts,
                                         char *error, size_t error_size);
+
+/* ---- What the Settings page says ---- */
+
+/* The day, as YYYY-MM-DD in local time, the cheat database at path was last written. False
+ * (out empty) when there is no such file. */
+bool nk_cheat_db_installed_on(const char *path, char *out, size_t out_size);
+
+/* The page's result line in plain words (src/ui/nk_ui_text.h), from what a download or an
+ * import ended with. For NK_CHEAT_DB_OK it names the games (counts->games) and says all start
+ * off; every refusal says that nothing was changed. The status's name stays a detail. */
+void nk_cheat_db_result_text(NkCheatDbStatus status, const NkCheatDbCounts *counts, char *out,
+                             size_t out_size);
 
 /* ---- The Cheats panel (#2639) ----------------------------------------------------------------
  *

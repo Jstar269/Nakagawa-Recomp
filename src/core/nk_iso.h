@@ -21,7 +21,8 @@
 extern "C" {
 #endif
 
-/* Low-level / VFS ISO reader interface */
+/* Physical primary-volume reader used by inspection and staging. Runtime
+ * names and logical multi-extent tokens belong to the iso.h interface. */
 typedef struct NkIsoReader NkIsoReader;
 
 typedef struct {

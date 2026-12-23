@@ -853,7 +853,7 @@ static void test_schema_one_migration(void) {
     size_t rb = fread(readback, 1, sizeof(readback) - 1, f);
     fclose(f);
     readback[rb] = '\0';
-    assert(strstr(readback, "\"schema_version\": 6") != NULL);
+    assert(strstr(readback, "\"schema_version\": 7") != NULL);
     assert(strstr(readback, "\"per_title\"") != NULL);
 
     NkInputProfileFile reloaded;
@@ -2508,7 +2508,7 @@ static void test_keyboard_bindings(void) {
     size_t rb = fread(readback, 1, sizeof(readback) - 1, f);
     fclose(f);
     readback[rb] = '\0';
-    assert(strstr(readback, "\"schema_version\": 6") != NULL);
+    assert(strstr(readback, "\"schema_version\": 7") != NULL);
     assert(strstr(readback, "\"keyboard_bindings\"") != NULL);
     assert(strstr(readback, "\"kp_2\"") != NULL);
 
@@ -2675,9 +2675,9 @@ static void test_stick_keys(void) {
     nk_input_profile_init_default(&def);
 
     /* The schema this adds, and the version it first appears in. */
-    assert(NK_INPUT_PROFILE_SCHEMA_VERSION == 6);
+    assert(NK_INPUT_PROFILE_SCHEMA_VERSION == 7);
     assert(NK_INPUT_PROFILE_STICK_KEYS_SCHEMA_VERSION == 4);
-    assert(def.schema_version == 6);
+    assert(def.schema_version == NK_INPUT_PROFILE_SCHEMA_VERSION);
 
     /* Names: stable, case-insensitive, distinct from the button names. */
     static const char *const kDirNames[NK_PSP_STICK_DIR_COUNT] = {
@@ -2736,7 +2736,7 @@ static void test_stick_keys(void) {
     size_t rb = fread(readback, 1, sizeof(readback) - 1, f);
     fclose(f);
     readback[rb] = '\0';
-    assert(strstr(readback, "\"schema_version\": 6") != NULL);
+    assert(strstr(readback, "\"schema_version\": 7") != NULL);
     {
         /* psp_bindings also names "hold", so look from the keyboard list on. */
         const char *kb = strstr(readback, "\"keyboard_bindings\"");
@@ -3133,6 +3133,10 @@ static void versioned_profile_case(const char *fixture, int version, int title_c
     assert(doc.schema_version == NK_INPUT_PROFILE_SCHEMA_VERSION);
     assert(doc.global.trigger_threshold == 12000);
     assert(doc.title_count == title_count);
+    /* Every file older than the touch_pad member keeps the Android touch pad on (#4239). */
+    assert(version < NK_INPUT_PROFILE_TOUCH_PAD_SCHEMA_VERSION);
+    assert(!doc.global.touch_pad_off);
+    for (int i = 0; i < title_count; i++) assert(!doc.title[i].touch_pad_off);
     if (version >= NK_INPUT_PROFILE_AIM_SCHEMA_VERSION) {
         const bool mouse_buttons = version >= NK_INPUT_PROFILE_MOUSE_BUTTONS_SCHEMA_VERSION;
         assert(doc.global.axes[NK_PSP_AXIS_ANALOG_X].deadzone_inner == 3100);
@@ -3326,10 +3330,10 @@ static void test_mouse_aim(void) {
     /* A schema 4 file cannot carry aim (an older build would ignore it), and one with no
      * aim loads with aiming off. */
     {
-        const char *at = strstr(saved, "\"schema_version\": 6");
+        const char *at = strstr(saved, "\"schema_version\": 7");
         assert(at != NULL);
         snprintf(text, sizeof(text), "%.*s\"schema_version\": 4%s", (int)(at - saved), saved,
-                 at + strlen("\"schema_version\": 6"));
+                 at + strlen("\"schema_version\": 7"));
         assert(nk_input_profile_parse_json(&parsed, text, strlen(text), diag, sizeof(diag)) !=
                NK_OK);
         assert(strstr(diag, "aim") != NULL);
@@ -3563,7 +3567,7 @@ static void test_mouse_buttons(void) {
     fclose(file);
     saved[size] = '\0';
     remove(path);
-    assert(strstr(saved, "\"schema_version\": 6") != NULL);
+    assert(strstr(saved, "\"schema_version\": 7") != NULL);
     assert(strstr(saved, "\"mouse:left\"") != NULL && strstr(saved, "\"mouse:x1\"") != NULL);
     assert(nk_input_profile_parse_json(&parsed, saved, size, diag, sizeof(diag)) == NK_OK);
     assert(memcmp(parsed.psp_keys, profile.psp_keys, sizeof(profile.psp_keys)) == 0);
@@ -3572,15 +3576,15 @@ static void test_mouse_buttons(void) {
     /* A schema 5 file cannot name a mouse button: a build that knows none would refuse the
      * whole profile, so the button only exists from the schema that writes it. */
     {
-        const char *at = strstr(saved, "\"schema_version\": 6");
+        const char *at = strstr(saved, "\"schema_version\": 7");
         snprintf(text, sizeof(text), "%.*s\"schema_version\": 5%s", (int)(at - saved), saved,
-                 at + strlen("\"schema_version\": 6"));
+                 at + strlen("\"schema_version\": 7"));
         assert(nk_input_profile_parse_json(&parsed, text, strlen(text), diag, sizeof(diag)) !=
                NK_OK);
         assert(strstr(diag, "cannot carry mouse buttons (introduced in 6)") != NULL);
     }
     /* A schema 5 file that names no mouse button (aiming on) still loads, as the same
-     * mapping the schema 6 copy of it is. */
+     * mapping the current schema's copy of it is. */
     {
         NkInputProfile five = def;
         NkInputProfile from_six;
@@ -3594,10 +3598,10 @@ static void test_mouse_buttons(void) {
         saved[size] = '\0';
         remove(path);
         assert(nk_input_profile_parse_json(&from_six, saved, size, diag, sizeof(diag)) == NK_OK);
-        const char *at = strstr(saved, "\"schema_version\": 6");
+        const char *at = strstr(saved, "\"schema_version\": 7");
         assert(at != NULL);
         snprintf(text, sizeof(text), "%.*s\"schema_version\": 5%s", (int)(at - saved), saved,
-                 at + strlen("\"schema_version\": 6"));
+                 at + strlen("\"schema_version\": 7"));
         assert(nk_input_profile_parse_json(&parsed, text, strlen(text), diag, sizeof(diag)) == NK_OK);
         assert(memcmp(parsed.psp_keys, from_six.psp_keys, sizeof(parsed.psp_keys)) == 0);
         assert(memcmp(parsed.stick_keys, from_six.stick_keys, sizeof(parsed.stick_keys)) == 0);
@@ -3614,6 +3618,58 @@ static void test_mouse_buttons(void) {
         assert(strstr(diag, "mouse source 'mouse:+x@4' is not supported") != NULL);
     }
     printf("[INPUT_PROFILE_TEST] Subtest 19 PASSED!\n");
+}
+
+/* Schema 7 (#4239): "touch_pad": false turns the Android touch pad off. It round-trips, a
+ * mapping that leaves it on writes no member, a schema 6 file cannot carry it, and (the
+ * header's rule) a schema 6 build will not save over a schema 7 file, so it cannot drop it. */
+static void test_touch_pad_schema(void) {
+    printf("[INPUT_PROFILE_TEST] Subtest 20: the touch pad (schema 7, #4239)...\n");
+    const char *path = SR_SELFTEST_BUILD_ROOT "/test_touch_pad.json";
+    char diag[NK_INPUT_DIAGNOSTIC_MAX_LEN];
+    static char saved[65536];
+    static char text[65536];
+    NkInputProfile def;
+    NkInputProfile off;
+    NkInputProfile parsed;
+    nk_input_profile_init_default(&def);
+    assert(!def.touch_pad_off);
+    assert(nk_input_profile_save(&def, path, diag, sizeof(diag)) == NK_OK);
+    char *on_text = versioned_read(path);
+    assert(on_text != NULL && strstr(on_text, "\"touch_pad\"") == NULL);
+    free(on_text);
+
+    off = def;
+    off.touch_pad_off = true;
+    assert(nk_input_profile_save(&off, path, diag, sizeof(diag)) == NK_OK);
+    FILE *file = fopen(path, "rb");
+    assert(file != NULL);
+    size_t size = fread(saved, 1, sizeof(saved) - 1, file);
+    fclose(file);
+    saved[size] = '\0';
+    assert(strstr(saved, "\"schema_version\": 7,") != NULL);
+    assert(strstr(saved, "\"touch_pad\": false") != NULL);
+    assert(nk_input_profile_load(&parsed, path, diag, sizeof(diag)) == NK_OK);
+    assert(parsed.touch_pad_off);
+    assert(memcmp(&parsed, &off, sizeof(off)) == 0);
+
+    /* A schema 6 document cannot carry it: an older build would ignore it silently. */
+    const char *at = strstr(saved, "\"schema_version\": 7");
+    snprintf(text, sizeof(text), "%.*s\"schema_version\": 6%s", (int)(at - saved), saved,
+             at + strlen("\"schema_version\": 7"));
+    assert(nk_input_profile_parse_json(&parsed, text, strlen(text), diag, sizeof(diag)) != NK_OK);
+    assert(strstr(diag, "cannot carry touch_pad (introduced in 7)") != NULL);
+    assert(!parsed.touch_pad_off);
+
+    /* A schema 6 build's writer refuses to replace the schema 7 file it cannot read. */
+    long found = 0;
+    assert(nk_user_data_prepare_replace(path, NK_INPUT_PROFILE_TOUCH_PAD_SCHEMA_VERSION - 1,
+                                        NK_INPUT_PROFILE_MAX_FILE_BYTES, &found) ==
+           NK_ERROR_NEWER_SCHEMA);
+    assert(found == NK_INPUT_PROFILE_TOUCH_PAD_SCHEMA_VERSION);
+    assert(versioned_bytes_equal(path, saved, size));
+    remove(path);
+    printf("[INPUT_PROFILE_TEST] Subtest 20 PASSED!\n");
 }
 
 static void test_versioned_profile_files(void) {
@@ -3634,7 +3690,7 @@ static void test_versioned_profile_files(void) {
 
     /* Schema 5 -> 6 on disk: a schema 5 profile (this writer's output with no mouse button,
      * labelled 5, the members a schema 5 player wrote) loads as the same mapping, and the
-     * first save keeps it byte for byte as .v5.bak and writes schema 6. */
+     * first save keeps it byte for byte as .v5.bak and writes the current schema. */
     {
         static NkInputProfileFile doc;
         static NkInputProfileFile reloaded;
@@ -3651,7 +3707,7 @@ static void test_versioned_profile_files(void) {
         size_t text_size;
         char *text = versioned_read_contents(path, &text_size);
         assert(text != NULL);
-        char *version = strstr(text, "\"schema_version\": 6,");
+        char *version = strstr(text, "\"schema_version\": 7,");
         assert(version != NULL);
         version[strlen("\"schema_version\": ")] = '5';
         versioned_write_bytes(path, text, text_size);
@@ -3665,7 +3721,7 @@ static void test_versioned_profile_files(void) {
         assert(nk_input_profile_file_save(&doc, path, diag, sizeof(diag)) == NK_OK);
         assert(versioned_bytes_equal(backup, text, text_size));
         char *saved = versioned_read(path);
-        assert(saved != NULL && strstr(saved, "\"schema_version\": 6,") != NULL);
+        assert(saved != NULL && strstr(saved, "\"schema_version\": 7,") != NULL);
         assert(nk_input_profile_file_load(&reloaded, path, diag, sizeof(diag)) == NK_OK);
         assert(memcmp(&reloaded.global, &doc.global, sizeof(doc.global)) == 0);
         free(text);
@@ -3734,7 +3790,7 @@ static void test_versioned_profile_files(void) {
         assert(nk_input_profile_file_save(&doc, large_path, diag, sizeof(diag)) == NK_OK);
         assert(versioned_bytes_equal(large_backup, large, strlen(large)));
         char *replaced = versioned_read(large_path);
-        assert(replaced != NULL && strstr(replaced, "\"schema_version\": 6,") != NULL);
+        assert(replaced != NULL && strstr(replaced, "\"schema_version\": 7,") != NULL);
         free(replaced);
         free(large);
         remove(large_backup);
@@ -3839,6 +3895,34 @@ static void test_saved_strings_read_back(void) {
     printf("[INPUT_PROFILE_TEST] Saved bindings and device strings read back PASSED!\n");
 }
 
+/* Both SDL consumers use this policy, including when scanning surviving devices. */
+static void test_pad_selection(void) {
+    const NkPadCandidate none = {0};
+    const NkPadCandidate remote = {1, 0, 0}, single = {2, 1, 0};
+    const NkPadCandidate stick = {3, 2, 0}, hat = {4, 0, 1};
+    const NkPadCandidate invalid = {0, 6, 1};
+    assert(!nk_pad_is_controller(invalid));
+    assert(!nk_pad_should_select(none, invalid));
+    assert(nk_pad_should_select(none, remote));
+    assert(!nk_pad_should_select(remote, single));
+    assert(nk_pad_should_select(single, stick));
+    assert(nk_pad_should_select(remote, hat));
+    assert(!nk_pad_should_select(remote, invalid));
+    assert(!nk_pad_should_select(stick, remote));
+    assert(!nk_pad_should_select(hat, stick));
+    assert(!nk_pad_should_select(stick, hat));
+    assert(!nk_pad_should_select(remote, (NkPadCandidate){remote.id, 2, 0}));
+
+    /* A press queued by the remote after the controller took over is stale (#4517); the
+     * controller's own press, and one that names no device, are not. With no pad selected,
+     * every real device's press is stale. */
+    assert(nk_pad_event_is_stale(stick.id, remote.id));
+    assert(!nk_pad_event_is_stale(stick.id, stick.id));
+    assert(!nk_pad_event_is_stale(stick.id, 0));
+    assert(nk_pad_event_is_stale(none.id, remote.id));
+    assert(!nk_pad_event_is_stale(none.id, 0));
+}
+
 int main(void) {
     /* Unbuffered: a failing case names itself on stdout, and the harness reads
      * that line even when the run aborts on the assert that follows. */
@@ -3848,6 +3932,7 @@ int main(void) {
     printf("Starting Nakagawa Host Input Profile & Calibration Test Suite\n");
     printf("=================================================================\n");
 
+    test_pad_selection();
     test_default_equals_current_mapping();
     test_deadzone_and_inversion_vectors();
     test_stick_byte_rounding_is_symmetric();
@@ -3868,6 +3953,7 @@ int main(void) {
     test_source_thresholds();
     test_mouse_aim();
     test_mouse_buttons();
+    test_touch_pad_schema();
     test_versioned_profile_files();
     test_saved_strings_read_back();
 

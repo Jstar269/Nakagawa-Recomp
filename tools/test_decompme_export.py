@@ -119,6 +119,20 @@ class TestMinMipsElfObject(unittest.TestCase):
 
 
 class TestHashAndGitProvenance(unittest.TestCase):
+    def test_file_digest_rejects_nonpositive_chunks_before_opening(self):
+        for size in (0, -1):
+            with self.subTest(size=size), \
+                    mock.patch.object(Path, "open", return_value=BytesIO(b"nonempty")) as opened:
+                with self.assertRaisesRegex(ValueError, "chunk_bytes"):
+                    dx.sha256_file_hex("synthetic.elf", chunk_bytes=size)
+                opened.assert_not_called()
+
+    def test_file_digest_accepts_one_byte_chunks(self):
+        body = b"abc"
+        with mock.patch.object(Path, "open", return_value=BytesIO(body)):
+            self.assertEqual(dx.sha256_file_hex("synthetic.elf", chunk_bytes=1),
+                             hashlib.sha256(body).hexdigest())
+
     def test_file_digest_honors_explicit_read_size(self):
         """A caller with a tighter read budget gets the full digest in bounded reads."""
         body = b"0123456789"
@@ -591,6 +605,24 @@ class TestExportBundle(unittest.TestCase):
                       (self.outdir / "target.s.note").read_text())
         self.assertTrue((self.outdir / "target.o").is_file())
 
+    def test_cli_privacy_warning_follows_resolved_output_directory(self):
+        build = self.root / "build"
+        build.mkdir()
+        for output, outside in ((build / "local", False), (build / ".." / "build-copy", True)):
+            with self.subTest(output=output), mock.patch.object(dx, "REPO", self.root), \
+                    mock.patch.object(dx, "git_commit", return_value=None), \
+                    mock.patch("sys.stdout", new_callable=StringIO), \
+                    mock.patch("sys.stderr", new_callable=StringIO) as stderr:
+                self.assertEqual(dx.main([
+                    str(self.elf_path), "--function", "0x1000", "--output", str(output),
+                ]), 0)
+                self.assertTrue((output / "function.bin").is_file())
+                warning = stderr.getvalue()
+                self.assertIn(str(output.resolve()), warning)
+                self.assertIn("NOT uploaded", warning)
+                self.assertEqual("outside the repository's build/" in warning, outside)
+                self.assertEqual("gitignored build/" in warning, not outside)
+
     def test_cli_uses_game_directory_address_symbol_and_requested_objdump(self):
         """A CLI caller can locate the named target and request assembly in the same bundle."""
         outdir = self.root / "build" / "synthetic" / "decompme" / "f_00001000"
@@ -600,12 +632,14 @@ class TestExportBundle(unittest.TestCase):
                 mock.patch.object(dx, "git_commit", return_value=None), \
                 mock.patch.object(dx.subprocess, "run", return_value=result) as run, \
                 mock.patch("sys.stdout", new_callable=StringIO) as stdout, \
-                mock.patch("sys.stderr", new_callable=StringIO):
+                mock.patch("sys.stderr", new_callable=StringIO) as stderr:
             self.assertEqual(dx.main([
                 str(self.elf_path), "--function", "0x1000", "--game", "synthetic",
                 "--objdump", "synthetic-objdump",
             ]), 0)
         self.assertIn(str(outdir), stdout.getvalue())
+        self.assertIn(str(outdir.resolve()), stderr.getvalue())
+        self.assertIn("gitignored", stderr.getvalue())
         target = outdir / "target.o"
         self.assertEqual(_parse_min_obj(target.read_bytes())["symname"], "f_00001000")
         self.assertEqual((outdir / "target.s").read_text(), listing)

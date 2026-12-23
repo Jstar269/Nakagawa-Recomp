@@ -71,6 +71,7 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT / "tools") not in sys.path:
     sys.path.insert(0, str(ROOT / "tools"))
 
+import lint_docs  # noqa: E402
 import package_notices  # noqa: E402
 
 #: Files staged beside the player and into built packages, as
@@ -383,6 +384,15 @@ def _files_equal(first: Path, second: Path) -> bool:
         return False
 
 
+def _link_bin_notices(target_dir: Path) -> None:
+    """Set the links before attestation. The release cannot edit bin/ later."""
+    if target_dir.name == "bin":
+        for name in package_notices.PROJECT_NOTICE_FILES:
+            page = target_dir / name
+            text = page.read_text(encoding="utf-8")
+            page.write_text(lint_docs.relocate_doc_links(text, "../source"), encoding="utf-8", newline="\n")
+
+
 def stage_runtime_dlls(
     target_dir: Path,
     *,
@@ -486,6 +496,8 @@ def stage_runtime_dlls(
         package_notices.generate_package_notices(
             target_dir, repo_root=repo_root, toolchain_root=toolchain_root
         )
+        if runtime_manifest:
+            _link_bin_notices(target_dir)
     if runtime_manifest:
         write_runtime_manifest(target_dir, imports_of=cached_imports, is_system=is_system)
     return sorted(staged)
@@ -792,6 +804,8 @@ def stage_linux_runtime_libraries(
         staged.update(redump)
     if notices:
         package_notices.generate_package_notices(target_dir, repo_root=repo_root)
+        if runtime_manifest:
+            _link_bin_notices(target_dir)
     if runtime_manifest:
         write_runtime_manifest(target_dir)
     return sorted(staged)

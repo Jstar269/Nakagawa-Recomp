@@ -114,7 +114,7 @@ scaling.
 | `glyph-too-large` | A raster exceeds the writer's 7-bit record fields (127 px). |
 | `composite-too-deep` / `composite-too-many-components` | Composite expansion bounds. |
 | `metric-targets-invalid` / `metric-target-unreachable` | Policy document is malformed / no size satisfies it. |
-| `conflicting-parameters` | `--ppem` together with `--metric-targets`; `--fallback-pin` without `--fallback`; only one of `--pin` and `--fallback-pin` when a fallback is given; or only one of `--horizontal-metrics` and `--horizontal-metrics-slot`. (`--codes`, `--codepoints`, `--jis-x-0208-japanese`, `--japanese-text`, `--latin-1-text`, `--latin-cyrillic-text`, and `--ks-x-1001-korean` are mutually exclusive at the CLI.) |
+| `conflicting-parameters` | `--ppem` together with `--metric-targets`, `--fallback-pin` without `--fallback`, only one of `--pin` and `--fallback-pin` when a fallback is given, only one of `--horizontal-metrics` and `--horizontal-metrics-slot`, or `--balance-edges` without both the `ltn8` table slot and Regular style. (`--codes`, `--codepoints`, `--jis-x-0208-japanese`, `--japanese-text`, `--latin-1-text`, `--latin-cyrillic-text`, and `--ks-x-1001-korean` are mutually exclusive at the CLI.) |
 | `pin-invalid` / `pin-digest-mismatch` / `pin-size-mismatch` / `pin-license-mismatch` | Source pin does not bind the exact input and licence bytes. |
 | `reserved-font-name` / `camouflage-font-name` | Output name policy violation (section 6). |
 | writer reasons (`font-field-invalid`, `nominal-size-out-of-range`, `metric-table-overflow`, ...) | Re-raised unchanged from `pgf_writer.py`. |
@@ -516,6 +516,33 @@ manifest in memory first and writes only after every stage succeeds.
     in every character and the image width in 96 % (the rest is listed in
     the manifest); the line widths of the measured strings are within one
     pixel.
+19. **Lighter trailing edges** (`--balance-edges`, off by default, Regular style
+    and `ltn8` only). When glyph boxes touch, a dark last column can make a
+    word gap hard to see (#4284). Keep rule 18's metrics and try redrawing
+    the outline within the box. Only consider exact, unpadded images at least
+    four columns wide with measured left zero and advance less than one pixel
+    away from the width. The first column must peak below 8 and the last at
+    8 or above, on the 0–15 coverage scale.
+    - First aim for a last column below 4, trying the given horizontal
+      emboldening through three more sub-samples. If that pass fails, try
+      below 8 with up to two more. Cap both at rule 10's maximum of 8.
+    - For each strength, binary search from 750 up to but excluding rule
+      18's `k`. Advance the lower bound past a midpoint if the image is
+      empty, narrower, or the right width with its last column below the
+      threshold. Otherwise lower the upper bound to the midpoint. Try the
+      factor just below the final bound if it is at least 750.
+    - Require the same trimmed box, a first column below 8, the target
+      trailing edge and a change of at most 2% in the sum of all samples.
+      Choose the smallest absolute change, breaking ties by lower strength.
+      Accept the pass only if its winner preserves the number of runs at
+      half coverage in each row and which runs touch between consecutive
+      rows, counting diagonal contact. If both passes fail, keep rule 18's
+      image, factor and strength.
+    - These thresholds are design choices for the stand-in. The option
+      adds `balanced_embolden_x` to the manifest's `parameters.horizontal_metrics`
+      (section 7), mapping each accepted code to its horizontal strength in
+      sub-samples. The existing `width_factors` records the final factors.
+      Omitting the option preserves both the PGF and manifest bytes.
 
 Same pinned input plus same parameters plus same converter version therefore
 produce byte-identical `.pgf` and manifest output on every supported host,

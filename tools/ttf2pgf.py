@@ -2303,6 +2303,83 @@ def _meet_width(
     return image if found_image is None else found_image
 
 
+def _stroke_runs(pixels: tuple[int, ...], width: int) -> list[tuple[int, list[tuple[int, int]]]]:
+    """Runs at half coverage in each row and which runs touch across rows (including diagonals)."""
+    result = []
+    previous: list[tuple[int, int]] = []
+    for pos in range(0, len(pixels), width):
+        spans: list[tuple[int, int]] = []
+        for x, sample in enumerate(pixels[pos:pos + width]):
+            if sample >= 8:
+                if spans and spans[-1][1] == x - 1:
+                    spans[-1] = (spans[-1][0], x)
+                else:
+                    spans.append((x, x))
+        joins = [(i, j) for i, (a, b) in enumerate(previous) for j, (c, d) in enumerate(spans)
+                 if a <= d + 1 and c <= b + 1]
+        result.append((len(spans), joins))
+        previous = spans
+    return result
+
+
+def _balance_edges(
+    planner: _Planner, code: int, ppem: int, embolden_x: int, embolden_y: int, image: _GlyphImage,
+    strengths: dict[str, int],
+) -> _GlyphImage:
+    """Try to leave a light edge between abutting measured boxes without thinning the letter."""
+    left, top, width, height, samples = image
+    if width < 4 or max(samples[::width]) >= 8 or max(samples[width - 1::width]) < 8:
+        return image
+
+    original = int(planner.width_factor.get(code, 1) * 1000)
+    ink = sum(samples)
+    # Share probe rasters between the two passes for this glyph only.
+    cache: dict[tuple[int, int], _GlyphImage | None] = {}
+
+    def at(factor: int, strength: int) -> _GlyphImage | None:
+        if (factor, strength) not in cache:
+            planner.set_width_factor(code, Fraction(factor, 1000))
+            cache[factor, strength] = _glyph_image(planner, code, ppem, strength, embolden_y)
+        return cache[factor, strength]
+
+    # Try a faint trailing edge first, then a half-coverage limit with less
+    # emboldening. The least change in ink wins, with ties going to the lighter stroke.
+    for threshold, allowance in ((4, 3), (8, 2)):
+        best = image
+        best_factor, best_strength = original, embolden_x
+        error = ink
+        for strength in range(embolden_x, min(embolden_x + allowance, MAX_EMBOLDEN) + 1):
+            # Search below the rule 18 factor for the transition from a light
+            # edge to a dark or wider one. Check the actual raster at the boundary.
+            low, high = WIDTH_FACTOR_MIN, original
+            while low < high:
+                mid = (low + high) // 2
+                probe = at(mid, strength)
+                if probe is None or probe[2] < width or (
+                    probe[2] == width and max(probe[4][width - 1::width]) < threshold
+                ):
+                    low = mid + 1
+                else:
+                    high = mid
+            if low == WIDTH_FACTOR_MIN:
+                continue
+            candidate = at(low - 1, strength)
+            if candidate is None or candidate[:4] != (left, top, width, height):
+                continue
+            pixels = candidate[4]
+            delta = abs(sum(pixels) - ink)
+            if (delta < error and delta * 50 <= ink and max(pixels[::width]) < 8
+                    and max(pixels[width - 1::width]) < threshold):
+                best, error = candidate, delta
+                best_factor, best_strength = low - 1, strength
+        if best is not image and _stroke_runs(best[4], width) == _stroke_runs(samples, width):
+            planner.set_width_factor(code, Fraction(best_factor, 1000))
+            strengths[f"U+{code:04X}"] = best_strength
+            return best
+    planner.set_width_factor(code, Fraction(original, 1000))
+    return image
+
+
 def convert(
     data: bytes,
     *,
@@ -2334,6 +2411,7 @@ def convert(
     vertical_origin: int | None = None,
     fit_em: bool = False,
     horizontal_metrics: HorizontalMetrics | None = None,
+    balance_edges: bool = False,
 ) -> Conversion:
     """Convert one pinned TrueType font into a PGF image plus its manifest.
 
@@ -2348,7 +2426,8 @@ def convert(
     (rule 14). ``vertical_advance`` and ``vertical_origin`` set the vertical metrics (rule 16), in
     thousandths of the em the header declares. ``fit_em`` narrows each glyph wider than the em to
     the em (rule 17). ``horizontal_metrics`` gives the codes it lists their measured advance, image
-    width and left, drawing each with its own outline (rule 18). Every stage
+    width and left, drawing each with its own outline (rule 18). For small regular Latin boxes
+    that nearly abut, ``balance_edges`` tries a lighter trailing edge (rule 19). Every stage
     validates before the next runs; the returned bytes are final. Raises
     :class:`TtfConvertError` naming the refusal on any malformed, unsupported, or
     policy-violating input.
@@ -2416,6 +2495,10 @@ def convert(
                 "vertical-metric-out-of-range",
                 f"{label} {value!r} is outside {MIN_VERTICAL}..{MAX_VERTICAL} thousandths of the em",
             )
+    if not isinstance(balance_edges, bool) or (
+        balance_edges and (horizontal_metrics is None or horizontal_metrics.slot != "ltn8" or font_type != "Regular")
+    ):
+        raise _refuse("conflicting-parameters", "--balance-edges requires Regular style and the ltn8 metrics slot")
     if not isinstance(fit_em, bool):
         raise _refuse("conflicting-parameters", f"fit_em must be a boolean, not {fit_em!r}")
     if (fallback_data is None) != (fallback_path is None):
@@ -2472,6 +2555,7 @@ def convert(
     measured = {} if horizontal_metrics is None else {
         code: values for code, values in horizontal_metrics.values.items() if code in planner.gids
     }
+    edge_strengths: dict[str, int] = {}
     inexact: list[int] = []
     padded: list[int] = []
     for code in planner.codes:
@@ -2486,6 +2570,10 @@ def convert(
                     padded.append(code)
                 elif glyph_image[2] > target[1]:
                     inexact.append(code)
+                elif balance_edges and target[2] == 0 and abs(advance_x - target[1] * 64) < 64:
+                    glyph_image = _balance_edges(
+                        planner, code, ppem, embolden_x, embolden_y, glyph_image, edge_strengths,
+                    )
                 glyph_image = (target[2], *glyph_image[1:])
         else:
             if digit_advance_26_6 is not None and code in DIGIT_CODES:
@@ -2571,6 +2659,7 @@ def convert(
         vertical=(vertical_advance, vertical_origin),
         fit_em=fit_em,
         horizontal_metrics=None if horizontal_metrics is None else {
+            "edge_strengths": edge_strengths if balance_edges else None,
             "table": horizontal_metrics, "applied": len(measured), "inexact": inexact, "padded": padded,
         },
         fallback=None if fallback is None else {
@@ -2742,7 +2831,7 @@ def _build_manifest(
     # Added in converter 0.10.0, likewise only when given: the measured table rule 18 applied.
     if horizontal_metrics is not None:
         table: HorizontalMetrics = horizontal_metrics["table"]
-        parameters["horizontal_metrics"] = {
+        metrics: dict[str, object] = {
             "path": table.file_name,
             "sha256": table.sha256,
             "slot": table.slot,
@@ -2756,6 +2845,9 @@ def _build_manifest(
                 f"U+{code:04X}": int(factor * 1000) for code, factor in sorted(planner.width_factor.items())
             },
         }
+        if horizontal_metrics["edge_strengths"] is not None:
+            metrics["balanced_embolden_x"] = horizontal_metrics["edge_strengths"]
+        parameters["horizontal_metrics"] = metrics
     manifest = {
         "converter": {
             "name": CONVERTER_NAME,
@@ -2976,6 +3068,10 @@ def _main(argv: list[str]) -> int:
         help=f"{HORIZONTAL_METRICS_SCHEMA} table: give each code it lists that advance, image width and "
         "left, keeping the font's own outline (spec section 3, rule 18); needs --horizontal-metrics-slot",
     )
+    parser.add_argument(
+        "--balance-edges", action="store_true",
+        help="lighten trailing edges inside measured small regular Latin boxes (ltn8 only, spec section 3 rule 19)",
+    )
     parser.add_argument("--horizontal-metrics-slot", help="the table's slot to apply (for example ltn0)")
     parser.add_argument("--fallback", type=Path, help="second .ttf drawing only the code points the input lacks")
     parser.add_argument("--fallback-pin", type=Path, help="font-pin/v1 JSON for --fallback")
@@ -3087,6 +3183,7 @@ def _main(argv: list[str]) -> int:
             vertical_origin=args.vertical_origin,
             fit_em=args.fit_em,
             horizontal_metrics=horizontal,
+            balance_edges=args.balance_edges,
         )
         manifest = manifest_bytes(conversion.manifest)
     except TtfConvertError as exc:

@@ -136,10 +136,10 @@ enum {
  *
  * LIMITATION (#1387): the *SECURE modes store and read the same unencrypted files as their
  * ordinary twins, and PARAM.SFO's SAVEDATA_PARAMS stays zero, which marks the save as not
- * encrypted. The game's key (offset 0x5dc) is not applied: savedata encryption needs keys only
- * the PSP's firmware holds, which this project never carries. So a save written here loads here
- * and in PPSSPP but not on a PSP, and a save a PSP (or PPSSPP, with a key) encrypted is refused
- * rather than handed back as ciphertext (savedata_encrypted). */
+ * encrypted. This project does not implement save encryption, so it does not use the game's
+ * key at offset 0x5dc. If the save is encrypted, savedata_encrypted refuses the operation
+ * and leaves the save unchanged.
+ */
 enum { SD_AUTOLOAD=0, SD_AUTOSAVE=1, SD_LOAD=2, SD_SAVE=3, SD_LISTLOAD=4, SD_LISTSAVE=5,
        SD_LISTDELETE=6, SD_LISTALLDELETE=7, SD_SIZES=8, SD_AUTODELETE=9, SD_DELETE=10,
        SD_LIST=11, SD_FILES=12, SD_MAKEDATASECURE=13, SD_MAKEDATA=14, SD_READDATASECURE=15,
@@ -887,7 +887,7 @@ static int is_system_file(const char *n);  /* below, with FILES */
  * btrfs). FAT32/exFAT, network shares and 9p/drvfs do not order metadata: in-process failures
  * are still all or nothing there, and the content checks keep recovery from destroying data,
  * but a power loss can leave a directory that recovery refuses (every file kept) instead of
- * one it repairs.
+ * one it repairs. The run names such a directory to the player ("a refused save directory").
  *
  * The Win32 renames go through the file's own verified handle (SetFileInformationByHandle),
  * never a path-based MoveFileExW, which would resolve the names again. MOVEFILE_WRITE_THROUGH
@@ -1617,10 +1617,13 @@ static int sd_roll_forward(SavedataDir *d, const SdRecord *r, int *leftover) {
 }
 
 /* Put one save directory back to a whole save (see "the SAVE transaction"). require_empty: the
- * caller is about to SAVE, so no record, P or S may remain under a live name. */
-static int sd_recover(SavedataDir *d, int require_empty) {
+ * caller is about to SAVE, so no record, P or S may remain under a live name. *unfinished: 1
+ * when a usable directory still holds bookkeeping this recovery could not finish (leftover),
+ * which a later recovery retries and a SAVE refuses. */
+static int sd_recover_verdict(SavedataDir *d, int require_empty, int *unfinished) {
     SdRecord jr, cr;
     int leftover = 0, result = SD_RECOVER_CLEAN;
+    *unfinished = 0;
     const int jst = sd_record_read(d, SAVEDATA_JOURNAL_NAME, &jr);
     const int cst = sd_record_read(d, SAVEDATA_COMMIT_NAME, &cr);
     if (jst == SD_REC_ERROR || cst == SD_REC_ERROR) {
@@ -1695,7 +1698,127 @@ static int sd_recover(SavedataDir *d, int require_empty) {
             return SD_RECOVER_FAILED;
         }
     }
+    *unfinished = require_empty ? 0 : leftover;   /* require_empty found nothing left */
     return result;
+}
+
+/* ---- a refused save directory, for the player (#4584) -------------------------------------
+ * A directory recovery refuses keeps every file, and every later SAVE, LOAD, DELETE and SIZES of
+ * it fails with an access error until it is repaired, so the game can only report a broken save.
+ * The run names it in its boot events (nk_savedata_event_format), by the save's own folder name
+ * and never by its host path, so the player can say after the run which save it is, that its
+ * files were kept and what to do. One line when a directory is first refused in the run, one
+ * when a later recovery finishes it; the stderr lines above keep the details. A recovery for a
+ * LOAD tolerates bookkeeping it could not finish (its leftover), which a SAVE refuses
+ * (require_empty), so a LOAD that works with a leftover is no proof that saving works again.
+ * This adds no host operation, so the fault and directory-read seams count the same steps.
+ *
+ * The table of refused directories grows with the run, so every one of them can be named as
+ * recovered. Each line carries how many are refused after it, which the player keeps to say how
+ * many remain past the names it shows. Only when no memory is left to hold a name is a directory
+ * counted without one (s_sd_refused_lost): it is named at each refusal and counted each time,
+ * never named as recovered, so the count can only stay too high, never fall short. */
+static char (*s_sd_refused)[NK_SAVEDATA_EVENT_NAME_MAX];
+static size_t s_sd_refused_count, s_sd_refused_cap;
+static unsigned long s_sd_refused_lost;
+
+static void sd_boot_event(const char *format, ...) {
+    va_list args;
+    va_start(args, format);
+    nk_shared_boot_event_vwrite(stderr, 0u, format, args);
+    va_end(args);
+}
+
+/* save_dir's last component: the save's folder, <gameName><saveName>. */
+static const char *sd_leaf(const char *dir) {
+    const char *leaf = dir;
+    for (const char *p = dir; *p; p++)
+        if (*p == '/' || *p == '\\') leaf = p + 1;
+    return leaf;
+}
+
+/* ---- a refused save, said in the game (#4850, #4948) ----------------------------------------
+ * The game only gets an error, which it may show as a broken save. So the person is also told,
+ * in a short toast (gui_toast), by the save's folder name as the boot event names it: when
+ * recovery first refuses a folder (sd_note_verdict), and the first time in the run a folder is
+ * refused as an encrypted save or one whose PARAM.SFO cannot be read (savedata_encrypted). The
+ * stderr lines keep the details. */
+#define SD_TOAST_HEAD "Save refused"
+static char (*s_sd_toasted_encrypted)[NK_SAVEDATA_EVENT_NAME_MAX];
+static size_t s_sd_toasted_encrypted_count, s_sd_toasted_encrypted_cap;
+
+static void sd_toast_encrypted(const char *dir) {
+    const char *leaf = sd_leaf(dir);
+    const size_t leaf_len = strlen(leaf);
+    if (leaf_len >= NK_SAVEDATA_EVENT_NAME_MAX) return;   /* no save a game can ask for */
+    for (size_t i = 0; i < s_sd_toasted_encrypted_count; i++)
+        if (strcmp(s_sd_toasted_encrypted[i], leaf) == 0) return;
+    if (s_sd_toasted_encrypted_count == s_sd_toasted_encrypted_cap) {
+        const size_t cap = s_sd_toasted_encrypted_cap ? s_sd_toasted_encrypted_cap * 2u : 8u;
+        void *grown = cap > SIZE_MAX / sizeof(*s_sd_toasted_encrypted)
+            ? NULL : realloc(s_sd_toasted_encrypted, cap * sizeof(*s_sd_toasted_encrypted));
+        if (grown) {
+            s_sd_toasted_encrypted = (char (*)[NK_SAVEDATA_EVENT_NAME_MAX])grown;
+            s_sd_toasted_encrypted_cap = cap;
+        }
+    }
+    /* With no memory left to remember it, the folder is said again at its next refusal. */
+    if (s_sd_toasted_encrypted_count < s_sd_toasted_encrypted_cap)
+        memcpy(s_sd_toasted_encrypted[s_sd_toasted_encrypted_count++], leaf, leaf_len + 1u);
+    char text[NK_SAVEDATA_EVENT_NAME_MAX + 96u];
+    snprintf(text, sizeof text, "%s is a PSP save Nakagawa can't read yet. It was left unchanged.",
+             leaf);
+    gui_toast(SD_TOAST_HEAD, text);
+}
+
+static void sd_note_verdict(const SavedataDir *d, int refused, int unfinished) {
+    /* The save's folder, which save_leaf bounds to fewer than NK_SAVEDATA_EVENT_NAME_MAX bytes.
+     * A longer name is no save a game can ask for (save_dir refuses it), only a folder a listing
+     * came across, so its SAVE and LOAD cannot fail; its stderr line is the record. */
+    const char *leaf = sd_leaf(d->dir);
+    const size_t leaf_len = strlen(leaf);
+    if (leaf_len >= NK_SAVEDATA_EVENT_NAME_MAX) return;
+    size_t i = 0;
+    while (i < s_sd_refused_count && strcmp(s_sd_refused[i], leaf) != 0) i++;
+    if (refused == (i < s_sd_refused_count)) return;   /* no change since the last verdict */
+    /* A refused directory a LOAD's recovery can use is recovered only once nothing is left
+     * that a SAVE would refuse. */
+    if (!refused && unfinished) return;
+    if (refused) {
+        if (s_sd_refused_count == s_sd_refused_cap) {
+            const size_t cap = s_sd_refused_cap ? s_sd_refused_cap * 2u : 8u;
+            void *grown = cap > SIZE_MAX / sizeof(*s_sd_refused)
+                ? NULL : realloc(s_sd_refused, cap * sizeof(*s_sd_refused));
+            if (grown) {
+                s_sd_refused = (char (*)[NK_SAVEDATA_EVENT_NAME_MAX])grown;
+                s_sd_refused_cap = cap;
+            }
+        }
+        if (s_sd_refused_count < s_sd_refused_cap)
+            memcpy(s_sd_refused[s_sd_refused_count++], leaf, leaf_len + 1u);
+        else
+            s_sd_refused_lost++;
+    } else if (i != --s_sd_refused_count) {
+        memcpy(s_sd_refused[i], s_sd_refused[s_sd_refused_count], NK_SAVEDATA_EVENT_NAME_MAX);
+    }
+    char line[NK_SAVEDATA_EVENT_LINE_MAX];
+    if (nk_savedata_event_format(refused ? NK_SAVEDATA_EVENT_REFUSED : NK_SAVEDATA_EVENT_RECOVERED,
+                                 leaf, (unsigned long)s_sd_refused_count + s_sd_refused_lost,
+                                 line, sizeof(line)))
+        sd_boot_event("%s", line);
+    if (refused) {
+        char text[NK_SAVEDATA_EVENT_NAME_MAX + 96u];
+        snprintf(text, sizeof text, "The game couldn't load or save %s. Nakagawa kept every "
+                 "file. Details after you quit.", leaf);
+        gui_toast(SD_TOAST_HEAD, text);
+    }
+}
+
+static int sd_recover(SavedataDir *d, int require_empty) {
+    int unfinished;
+    const int r = sd_recover_verdict(d, require_empty, &unfinished);
+    sd_note_verdict(d, r == SD_RECOVER_FAILED, unfinished);
+    return r;
 }
 
 /* Recover the save directory `dir` for a read or a delete. 1 when it holds a whole save (or no
@@ -2161,12 +2284,14 @@ static int savedata_encrypted(const char *dir, const char *what) {
     if (!known) {
         fprintf(stderr, "savedata: %s refused: %s has a PARAM.SFO that cannot be read, so the save "
                 "may be encrypted; it is left exactly as it is\n", what, dir);
+        sd_toast_encrypted(dir);
         return SD_CRYPT_REFUSED;
     }
     if (!mode) return SD_CRYPT_PLAIN;
     fprintf(stderr, "savedata: %s refused: %s is an encrypted save (SAVEDATA_PARAMS mode 0x%02x); "
-            "decrypting it needs keys only the PSP's firmware holds, which this runtime does not "
-            "carry, so it is left exactly as it is\n", what, dir, (unsigned)mode);
+            "this project does not implement save encryption, so the save is "
+            "left unchanged\n", what, dir, (unsigned)mode);
+    sd_toast_encrypted(dir);
     return SD_CRYPT_REFUSED;
 }
 
@@ -2345,7 +2470,7 @@ static uint32_t do_save(uint32_t param, const char *game, const char *save, int 
         return ERR_SAVE_PARAM_UNMEASURED;
     }
     if (!save_dir(dir, sizeof(dir), game, save)) {
-        fprintf(stderr, "savedata: SAVE refused: '%s%s' cannot name a save directory\n", game, save);
+        nk_guest_log("savedata: SAVE refused: '%s%s' cannot name a save directory\n", game, save);
         return ERR_SAVE_PARAM_UNMEASURED;
     }
 
@@ -2483,31 +2608,32 @@ static int dir_exists(const char *dir) {
 #endif
 }
 
-/* The state of the save directory `dir`: 1 it exists, 0 it is absent, -1 not known. Absent
- * means only that the host reports nothing at that name (file or path not found); a file, a
- * link, a junction, an unreadable directory or any other error is not known, never absent, so
- * that "cannot tell" is never answered as "no save". The name itself is looked at, not what a
- * link there points to. */
-static int save_dir_state(const char *dir) {
+/* 1 for a contained directory, 0 for a missing name, -1 for an unknown state.
+ * Only LIST can also omit a confirmed regular file or a rejected link. Use the
+ * same lookup of the name itself so a retry cannot hide a lookup error. */
+static int save_dir_lookup(const char *dir, int list_entry) {
     if (dir_exists(dir)) return 1;
 #ifdef _WIN32
-    int need = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, dir, -1, NULL, 0);
-    if (need <= 0) return -1;
-    wchar_t *wpath = (wchar_t *)malloc((size_t)need * sizeof(wchar_t));
+    wchar_t *wpath = sr_vfs_utf8_to_wide_slashes(dir, NULL);
     if (!wpath) return -1;
-    MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, dir, -1, wpath, need);
-    for (wchar_t *p = wpath; *p; p++) if (*p == L'/') *p = L'\\';
     const DWORD attrs = GetFileAttributesW(wpath);
     const DWORD err = attrs == INVALID_FILE_ATTRIBUTES ? GetLastError() : 0;
     free(wpath);
-    return attrs == INVALID_FILE_ATTRIBUTES &&
-                   (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND)
-               ? 0
-               : -1;
+    if (attrs == INVALID_FILE_ATTRIBUTES)
+        return err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND ? 0 : -1;
+    if (list_entry && ((attrs & FILE_ATTRIBUTE_REPARSE_POINT) ||
+                       !(attrs & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_DEVICE)))) return 0;
 #else
     struct stat st;
-    return lstat(dir, &st) != 0 && errno == ENOENT ? 0 : -1;
+    if (lstat(dir, &st) != 0) return errno == ENOENT ? 0 : -1;
+    if (list_entry && (S_ISLNK(st.st_mode) || S_ISREG(st.st_mode))) return 0;
 #endif
+    return -1;
+}
+
+/* For a named save or the save root, an occupied path is never absent. */
+static int save_dir_state(const char *dir) {
+    return save_dir_lookup(dir, 0);
 }
 
 /* Read a host file into a guest PspUtilitySavedataFileData block {buf, bufSize, size, unk}.
@@ -2546,9 +2672,20 @@ static uint32_t do_load(uint32_t param, const char *game, const char *save, int 
         return ERR_LOAD_NO_DATA;
     }
 
-    if (!save_dir(dir, sizeof(dir), game, save) || !dir_exists(dir)) {
-        if (sdlog()) fprintf(stderr, "savedata: LOAD %s%s -> no data\n", game, save);
+    if (!save_dir(dir, sizeof(dir), game, save)) return ERR_LOAD_NO_DATA;
+    const int state = save_dir_state(dir);
+    if (state == 0) {
+        if (sdlog()) nk_guest_log("savedata: LOAD %s%s -> no data\n", game, save);
         return ERR_LOAD_NO_DATA;
+    }
+    if (state < 0) {
+        const uint32_t mode = MEM_R32(param + SDP_mode);
+        const char *name = mode == SD_AUTOLOAD ? "AUTOLOAD" : mode == SD_LISTLOAD ? "LISTLOAD"
+                         : mode == SD_READDATA ? "READDATA" : mode == SD_READDATASECURE
+                           ? "READDATASECURE" : "LOAD";
+        nk_guest_log("savedata: LOAD %s PSP/SAVEDATA/%s%s lookup failed; "
+                "the save is left exactly as it is\n", name, game, save);
+        return ERR_LOAD_ACCESS_ERROR_UNMEASURED;
     }
     /* An unfinished SAVE is settled before anything is read: no read ever sees half of one. */
     if (!savedata_recover(dir)) return ERR_LOAD_ACCESS_ERROR_UNMEASURED;
@@ -2761,7 +2898,20 @@ static uint32_t do_list(uint32_t param, uint32_t size, const char *game) {
 #ifdef _WIN32
     wchar_t canonical_root[MAX_PATH * 2];
     if (!ms_canonical_root(canonical_root, sizeof(canonical_root)/sizeof(wchar_t)) ||
-        !sr_vfs_dir_is_contained(root, canonical_root)) {
+        !sd_host_is_dir(ms_root())) {
+        fprintf(stderr, "savedata: LIST refused: could not resolve the Memory Stick folder\n");
+        return ERR_LOAD_ACCESS_ERROR_UNMEASURED;
+    }
+    if (!sr_vfs_dir_is_contained(root, canonical_root)) {
+        /* Windows also reports PATH_NOT_FOUND below a regular file. Only a
+         * missing PSP directory or a missing child of a real PSP directory
+         * means there are no saves. */
+        char psp[PATH_MAX];
+        if (!path_join(psp, sizeof(psp), ms_root(), "PSP") ||
+            save_dir_state(psp) < 0 || save_dir_state(root) != 0) {
+            fprintf(stderr, "savedata: LIST refused: could not resolve the save folder\n");
+            return ERR_LOAD_ACCESS_ERROR_UNMEASURED;
+        }
         MEM_W32(idList + 4, 0);
         return 0;
     }
@@ -2796,9 +2946,16 @@ static uint32_t do_list(uint32_t param, uint32_t size, const char *game) {
          * component rules apply before anything is opened or listed. */
         if (!path_sanitize(name)) continue;
         if (!path_join(path, sizeof(path), root, name)) continue;
-        /* Contained on every host: a link to a folder outside the Memory Stick is no save, so
-         * it is not listed and its target's time is never read (savedata_save_time). */
-        if (!dir_exists(path)) continue;
+        /* A plain file or a rejected link is no save. An unknown entry may be
+         * one, so refuse the entire list before writing any guest output. */
+        const int state = save_dir_lookup(path, 1);
+        if (state < 0) {
+            fprintf(stderr, "savedata: LIST refused: PSP/SAVEDATA/%s lookup failed; the list is "
+                    "not reported without it\n", name);
+            free(rows); free(times); free_names(names, name_count);
+            return ERR_LOAD_ACCESS_ERROR_UNMEASURED;
+        }
+        if (!state) continue;
         (void)savedata_recover(path);     /* settle an unfinished SAVE before its time is read */
         rows[found] = name;
         times[found] = savedata_save_time(path);
@@ -2975,6 +3132,22 @@ static uint32_t do_sizes(uint32_t param, uint32_t size, const char *game) {
                 msFree, msData, ud);
         return ERR_SIZES_PARAM_UNMEASURED;
     }
+    /* The save msData names, looked up before any block is written: one that cannot be looked
+     * up is an access error, never SIZES_NO_DATA, which tells the game it may create the save
+     * (#4164). */
+    char game2[16], save2[24], dir[PATH_MAX];
+    int data_state = 0;
+    if (msData) {
+        rd_cstr(msData + 0, game2, 14);
+        rd_cstr(msData + 16, save2, 21);
+        const char *owner = game2[0] ? game2 : game;
+        data_state = save_dir(dir, sizeof(dir), owner, save2) ? save_dir_state(dir) : 0;
+        if (data_state < 0) {
+            fprintf(stderr, "savedata: SIZES PSP/SAVEDATA/%s%s lookup failed; no size is "
+                    "reported for it\n", owner, save2);
+            return ERR_SIZES_ACCESS_ERROR_UNMEASURED;
+        }
+    }
     if (msFree) {
         SavedataFree fr;
         if (!savedata_free_space(&fr)) return ERR_SIZES_ACCESS_ERROR_UNMEASURED;
@@ -2986,10 +3159,7 @@ static uint32_t do_sizes(uint32_t param, uint32_t size, const char *game) {
     int sizes_no_data = 0;
     if (msData) {
         /* info block at +36: used clusters/KB of the named save (0 if absent) */
-        char game2[16], save2[24], dir[PATH_MAX];
-        rd_cstr(msData + 0, game2, 14);
-        rd_cstr(msData + 16, save2, 21);
-        if (save_dir(dir, sizeof(dir), game2[0] ? game2 : game, save2) && dir_exists(dir)) {
+        if (data_state > 0) {
             if (!savedata_recover(dir)) return ERR_SIZES_ACCESS_ERROR_UNMEASURED;
             uint64_t used = 0;
             char **names = NULL;
@@ -3153,9 +3323,16 @@ static uint32_t do_getsize(uint32_t param, uint32_t size, const char *game, cons
     (void)secSpan;
     (void)normSpan;
     char dir[PATH_MAX];
-    if (save_dir(dir, sizeof(dir), game, save) && !savedata_recover(dir))
+    /* A save that cannot be looked up is not reported as RW_NO_DATA, "no save yet": the
+     * family's access error, and sizeInfo is left as the game wrote it (#4164). */
+    const int state = save_dir(dir, sizeof(dir), game, save) ? save_dir_state(dir) : 0;
+    if (state < 0) {
+        fprintf(stderr, "savedata: GETSIZE PSP/SAVEDATA/%s%s lookup failed; sizeInfo is left as "
+                "it is\n", game, save);
         return ERR_RW_NO_MEMSTICK_UNMEASURED;
-    const int exists = dir[0] && dir_exists(dir);
+    }
+    if (state > 0 && !savedata_recover(dir)) return ERR_RW_NO_MEMSTICK_UNMEASURED;
+    const int exists = state > 0;
     const uint32_t result = exists ? 0u : ERR_RW_NO_DATA;
     uint64_t write_bytes = 0, overwrite_bytes = 0;
     if (!getsize_sum_entries(nSec, pSec, 0x10u, dir, &write_bytes, &overwrite_bytes) ||
@@ -3199,29 +3376,42 @@ enum { FOCUS_NAME = 0, FOCUS_FIRSTLIST = 1, FOCUS_LASTLIST = 2, FOCUS_LATEST = 3
 
 typedef struct {
     char name[24];
-    int exists;
+    int exists;             /* save_dir_state: 1 a save, 0 none, -1 cannot be looked up */
     int64_t time;
 } SaveListRow;
 
-static int save_list_has(const SaveListRow *rows, size_t count, const char *name) {
+static const SaveListRow *save_list_find(const SaveListRow *rows, size_t count, const char *name) {
     for (size_t i = 0; i < count; i++)
-        if (!strcmp(rows[i].name, name)) return 1;
-    return 0;
+        if (!strcmp(rows[i].name, name)) return &rows[i];
+    return NULL;
 }
 
 /* One row: whether this game's save of that name exists, and its time ("save times"). An
- * unfinished SAVE in it is settled first, so a half-written save is never judged. */
+ * unfinished SAVE in it is settled first, so a half-written save is never judged. A row that
+ * cannot be looked up may hold a save, so it is never treated as empty (#4164). */
 static void save_list_add(SaveListRow *row, const char *game, const char *name) {
     char dir[PATH_MAX];
     snprintf(row->name, sizeof(row->name), "%s", name);
-    row->exists = save_dir(dir, sizeof(dir), game, name) && dir_exists(dir);
-    if (row->exists) (void)savedata_recover(dir);
-    row->time = row->exists ? savedata_save_time(dir) : 0;
+    row->exists = save_dir(dir, sizeof(dir), game, name) ? save_dir_state(dir) : 0;
+    if (row->exists > 0) (void)savedata_recover(dir);
+    row->time = row->exists > 0 ? savedata_save_time(dir) : 0;
+    if (row->exists < 0)
+        fprintf(stderr, "savedata: list row PSP/SAVEDATA/%s%s lookup failed\n", game, name);
+}
+
+/* A save that cannot be looked up stays on the list as unavailable. A choice of that row
+ * cannot authorize deleting a save that became accessible after the list opened (#4362).
+ * For a row that was available, do_delete still checks the directory at deletion time. */
+static uint32_t save_list_choice_error(uint32_t mode, const char *game, const SaveListRow *row) {
+    if (mode != SD_LISTDELETE || row->exists >= 0) return 0;
+    fprintf(stderr, "savedata: LISTDELETE refused: PSP/SAVEDATA/%s%s was unavailable\n", game, row->name);
+    return ERR_DELETE_ACCESS_ERROR_UNMEASURED;
 }
 
 /* The row the cursor starts on (PPSSPP PSPSaveDialog::Init). LATEST and OLDEST compare the
  * save times of rows that hold a save, earliest row on a tie; every rule falls back to row 0
- * when nothing matches, and so does an unknown focus, as there. */
+ * when nothing matches, and so does an unknown focus, as there. A row that cannot be looked up
+ * is neither data nor empty to any rule. */
 static size_t save_list_focus(const SaveListRow *rows, size_t count, uint32_t focus,
                               const char *save_name) {
     size_t pick = 0;
@@ -3239,7 +3429,7 @@ static size_t save_list_focus(const SaveListRow *rows, size_t count, uint32_t fo
         case FOCUS_LATEST:
         case FOCUS_OLDEST:
             for (size_t i = 0; i < count; i++) {
-                if (!rows[i].exists) continue;
+                if (rows[i].exists <= 0) continue;
                 int better = focus == FOCUS_LATEST ? rows[i].time > rows[pick].time
                                                    : rows[i].time < rows[pick].time;
                 if (!found || better) { pick = i; found = 1; }
@@ -3306,15 +3496,20 @@ static uint32_t save_list_rows(uint32_t list, uint32_t mode, const char *game, S
                 if (strncmp(name, game, gl) != 0 || !path_sanitize(name)) continue;
                 if (!path_join(path, sizeof(path), root, name)) continue;
                 if (!sd_host_is_dir(path)) continue;
-                if (strlen(name + gl) > 20u || save_list_has(rows, count, name + gl)) continue;
+                if (strlen(name + gl) > 20u || save_list_find(rows, count, name + gl)) continue;
                 save_list_add(&rows[count], game, name + gl);
-                if (rows[count].exists) count++;
+                if (rows[count].exists != 0) count++;
                 break;
             }
             continue;
         }
-        save_list_add(&rows[count], game, ent);
-        if (rows[count].exists || mode == SD_LISTSAVE) count++;
+        /* Both the window and the selector identify a choice by name alone. Keep repeated
+         * LISTDELETE rows in place, but never let a second lookup make an unavailable
+         * choice deletable while building the same list. */
+        const SaveListRow *prior = mode == SD_LISTDELETE ? save_list_find(rows, count, ent) : NULL;
+        if (prior) rows[count] = *prior;
+        else save_list_add(&rows[count], game, ent);
+        if (rows[count].exists != 0 || mode == SD_LISTSAVE) count++;
     }
     free_names(names, name_count);
     *count_out = count;
@@ -3335,14 +3530,14 @@ static uint32_t save_list_rows(uint32_t list, uint32_t mode, const char *game, S
  * (sr_savedata_execute_list_choice, below). Here SR_SAVEDATA_LIST_SELECT picks: a saveName
  * chooses that row, CANCEL (or a name that is not a row) cancels. Without it:
  *  - LISTLOAD loads the focus row, as a person pressing X at once would;
- *  - LISTSAVE saves to the focus row, and when that row already holds a save, the version it
- *    replaces is kept (SaveChoice.keep_previous), because nobody chose to overwrite it;
+ *  - LISTSAVE saves to the focus row, and when that row already holds a save, or cannot be
+ *    looked up and may hold one, the version it replaces is kept (SaveChoice.keep_previous),
+ *    because nobody chose to overwrite it;
  *  - LISTDELETE cancels: no save is deleted that nobody chose.
  * Every selection is logged. LISTLOAD or LISTSAVE whose list is absent or empty, or a LISTSAVE
  * list that yields no row, uses saveName. A LISTDELETE whose list is absent or empty lists
- * saveName's save as its one row, so it too cancels unless SR_SAVEDATA_LIST_SELECT names that
- * save. Returns 0 or a result code: LISTLOAD/LISTDELETE with no listed save (the dialog's "There
- * is no data"), or an unreadable list. */
+ * saveName's save as its one row. With no selector, that fallback still reports an access
+ * error if the lookup failed, or cancels if the save exists (#3473). */
 static uint32_t resolve_save(uint32_t param, uint32_t size, uint32_t mode, const char *game,
                              char *save, int cap, SaveChoice *choice) {
     memset(choice, 0, sizeof(*choice));
@@ -3367,7 +3562,7 @@ static uint32_t resolve_save(uint32_t param, uint32_t size, uint32_t mode, const
          * shows it (sr_savedata_list_rows), and the rules below decide it like any listed row
          * (#3473). With no save directory there, the delete runs and finds nothing to delete. */
         save_list_add(&rows[0], game, save);
-        if (!rows[0].exists) return 0;
+        if (rows[0].exists == 0) return 0;
         count = 1;
     }
 
@@ -3396,18 +3591,19 @@ static uint32_t resolve_save(uint32_t param, uint32_t size, uint32_t mode, const
         }
         pick = chosen;
     } else if (mode == SD_LISTDELETE) {
+        if (!entries && rows[0].exists < 0) return save_list_choice_error(mode, game, &rows[0]);
         fprintf(stderr, "savedata: LISTDELETE of %zu rows cancelled: there is no list UI and no save "
                 "is deleted that nobody chose (SR_SAVEDATA_LIST_SELECT=<saveName> chooses one)\n", count);
         choice->cancel = 1;
         return 0;
-    } else if (mode == SD_LISTSAVE && rows[pick].exists) {
+    } else if (mode == SD_LISTSAVE && rows[pick].exists != 0) {
         choice->keep_previous = 1;
     }
     snprintf(save, (size_t)cap, "%s", rows[pick].name);
     fprintf(stderr, "savedata: %s list of %zu rows, focus %" PRIu32 ": %s row %zu '%s'%s\n",
             mode_name, count, focus, select && *select ? "SR_SAVEDATA_LIST_SELECT chose" : "selects",
             pick, save, choice->keep_previous ? "; the save it replaces is kept" : "");
-    return 0;
+    return save_list_choice_error(mode, game, &rows[pick]);
 }
 
 /* The access-error result of each mode family, for a busy lock or a directory recovery left
@@ -3554,8 +3750,8 @@ static int save_list_unchanged(const SaveListSnapshot *snap) {
  * the same rows, in the same order, with the cursor on the same row as the operation itself
  * would use (resolve_save). A list dialog whose saveNameList is absent or empty would act on
  * saveName; with a person at the window it shows that one save as its only row, so a delete or
- * an overwrite there is asked about like any other (LISTLOAD and LISTDELETE only when the save
- * exists). Returns the number of rows written to `out` (at most `max`), with the mode in
+ * an overwrite there is asked about like any other (LISTLOAD and LISTDELETE omit a known
+ * absent save). Returns the number of rows written to `out` (at most `max`), with the mode in
  * *mode_out (4 LISTLOAD, 5 LISTSAVE, 6 LISTDELETE) and the focus row in *focus_out, and keeps
  * the snapshot the choice will act on. 0 when there is nothing to choose and the operation
  * should simply run: another mode, no row, an unreadable block or list, SR_SAVEDATA_LIST_SELECT
@@ -3583,7 +3779,7 @@ int sr_savedata_list_rows(uint32_t param, uint32_t size, uint32_t *mode_out, Sav
     if (!refused && !entries) {
         /* No list: the one save the operation would act on is the list. */
         save_list_add(&snap->rows[0], game, save);
-        count = snap->rows[0].exists || mode == SD_LISTSAVE ? 1u : 0u;
+        count = snap->rows[0].exists != 0 || mode == SD_LISTSAVE ? 1u : 0u;
     }
     if (refused || !count) {
         savedata_unlock(lock);
@@ -3595,8 +3791,12 @@ int sr_savedata_list_rows(uint32_t param, uint32_t size, uint32_t *mode_out, Sav
         SaveListEntry *e = &out[i];
         memset(e, 0, sizeof(*e));
         snprintf(e->name, sizeof(e->name), "%s", snap->rows[i].name);
-        e->exists = snap->rows[i].exists;
-        if (!e->exists || !save_dir(dir, sizeof(dir), game, snap->rows[i].name)) continue;
+        /* A row that cannot be looked up may hold a save: it is shown by its name as
+         * unavailable, never as an empty row, and saving to it asks before an overwrite. */
+        e->exists = snap->rows[i].exists != 0;
+        if (snap->rows[i].exists < 0) snprintf(e->when, sizeof(e->when), "Unavailable");
+        if (snap->rows[i].exists <= 0 || !save_dir(dir, sizeof(dir), game, snap->rows[i].name))
+            continue;
         save_list_title(dir, e->title, sizeof(e->title));
         SdCivilTime c;
         sd_civil_time(snap->rows[i].time, &c);
@@ -3657,15 +3857,15 @@ static uint32_t savedata_run(uint32_t param, uint32_t size, uint32_t mode, const
         memset(&choice, 0, sizeof(choice));
         snprintf(save, sizeof(save), "%s", chosen);
         /* The person confirmed an overwrite only for a row that showed a save. A row that was
-         * empty then and holds one now was filled behind the list: the version this save
-         * replaces is kept, as for a save nobody was asked about. */
+         * empty then and holds one now, or may (it cannot be looked up), was filled behind the
+         * list: the version this save replaces is kept, as for a save nobody was asked about. */
         if (mode == SD_LISTSAVE && !chosen_held_save && save_dir(dir, sizeof(dir), game, save) &&
-            dir_exists(dir))
+            save_dir_state(dir) != 0)
             choice.keep_previous = 1;
     } else {
         r = resolve_save(param, size, mode, game, save, 21, &choice);
     }
-    if (sdlog()) fprintf(stderr, "savedata: mode=%" PRIu32 " game='%s' save='%s'\n", mode, game, save);
+    if (sdlog()) nk_guest_log("savedata: mode=%" PRIu32 " game='%s' save='%s'\n", mode, game, save);
     if (!r) r = choice.cancel ? SAVEDATA_DIALOG_RESULT_CANCEL
                               : savedata_dispatch(param, size, mode, game, save, &choice);
     memset(&s_sd_flight, 0, sizeof(s_sd_flight));
@@ -3734,6 +3934,8 @@ uint32_t sr_savedata_execute_list_choice(uint32_t param, uint32_t size, const ch
             snap.count, chosen, snap.rows[chosen].name,
             snap.mode == SD_LISTSAVE && snap.rows[chosen].exists ? " and confirmed the overwrite"
                 : snap.mode == SD_LISTDELETE ? " and confirmed the delete" : "");
+    const uint32_t refused = save_list_choice_error(snap.mode, snap.game, &snap.rows[chosen]);
+    if (refused) return refused;
     /* The operation can hand the CPU to another thread (savedata_preempt_point): it works on
      * its own copies, not on the static snapshot. */
     char game[16], save[24];

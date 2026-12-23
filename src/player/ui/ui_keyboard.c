@@ -86,10 +86,14 @@ bool ui_keyboard_can_type(const UiKeyboard *keyboard, uint32_t codepoint) {
     return keyboard->accept == NULL || keyboard->accept(codepoint, keyboard->user);
 }
 
-bool ui_keyboard_type(UiKeyboard *keyboard, const char *utf8) {
+/* Types `utf8` a character at a time (ui_keyboard_type's rules); *left_out is set when any
+   of it was not typed: a byte that is not a character, a character the filter refuses, or
+   the first character that does not fit and everything after it. */
+static bool type_run(UiKeyboard *keyboard, const char *utf8, bool *left_out) {
     bool typed = false;
     size_t length;
     const char *end;
+    *left_out = false;
     if (keyboard == NULL || keyboard->text == NULL || utf8 == NULL) return false;
     length = strlen(keyboard->text);
     end = utf8 + strlen(utf8);
@@ -98,13 +102,18 @@ bool ui_keyboard_type(UiKeyboard *keyboard, const char *utf8) {
         size_t n = utf8_read(utf8 + i, end, &cp);
         if (n == 0u) {
             ++i; /* not a character: left out */
+            *left_out = true;
             continue;
         }
         if (keyboard->accept != NULL && !keyboard->accept(cp, keyboard->user)) {
             i += n; /* refused by the filter: left out */
+            *left_out = true;
             continue;
         }
-        if (length + n > keyboard->cap) break;
+        if (length + n > keyboard->cap) {
+            *left_out = true; /* no room: never half a character */
+            break;
+        }
         memcpy(keyboard->text + length, utf8 + i, n);
         length += n;
         keyboard->text[length] = '\0';
@@ -112,6 +121,17 @@ bool ui_keyboard_type(UiKeyboard *keyboard, const char *utf8) {
         i += n;
     }
     return typed;
+}
+
+bool ui_keyboard_type(UiKeyboard *keyboard, const char *utf8) {
+    bool left_out;
+    return type_run(keyboard, utf8, &left_out);
+}
+
+UiKeyboardPaste ui_keyboard_paste(UiKeyboard *keyboard, const char *utf8) {
+    bool left_out;
+    if (!type_run(keyboard, utf8, &left_out)) return UI_KEYBOARD_PASTE_NOTHING;
+    return left_out ? UI_KEYBOARD_PASTE_PART : UI_KEYBOARD_PASTE_WHOLE;
 }
 
 bool ui_keyboard_delete(UiKeyboard *keyboard) {
@@ -302,6 +322,12 @@ UiKeyboardResult ui_keyboard_draw(NkUi *ui, UiKeyboard *keyboard, const UiKeyboa
                              NK_UI_STR(SHARED_KEYBOARD_DELETE), flags) &&
                 ui_keyboard_delete(keyboard)) {
                 result = UI_KEYBOARD_EDITED;
+            }
+            /* The keyboard never reads the clipboard: the caller does, and types it
+               with ui_keyboard_paste. */
+            if (nk_ui_button(ui, view->key_base + UI_KEYBOARD_KEY_PASTE,
+                             NK_UI_STR(SHARED_KEYBOARD_PASTE), flags)) {
+                result = UI_KEYBOARD_PASTE;
             }
             if (nk_ui_button(ui, view->cancel_id,
                              view->cancel_label != NULL ? view->cancel_label

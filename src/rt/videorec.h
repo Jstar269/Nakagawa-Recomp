@@ -136,7 +136,7 @@ void sr_videorec_resolve_pending(void);
 void sr_videorec_frame_keep(void);
 
 /* One serviced VBLANK at guest time guest_us: write this VBLANK's frame and the audio before it.
- * VCOUNT steps the guest skipped (a late host) are written as repeats and counted. */
+ * VCOUNT steps the guest skipped (a late host) are written as gap frames and counted. */
 void sr_videorec_vblank(uint32_t vcount, uint64_t guest_us);
 
 /* A guest audio hand-off of nframes stereo frames on channel ch at volumes volL, volR (0x8000 is

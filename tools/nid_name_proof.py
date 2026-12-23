@@ -60,6 +60,7 @@ ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_HEADER = ROOT / "src" / "rt" / "nid_names.h"
 
 ENTRY_RE = re.compile(r'\{\s*0x(?P<nid>[0-9a-fA-F]{8})u\s*,\s*"(?P<name>[^"]+)"\s*\}')
+COMMENT_OR_STRING_RE = re.compile(r'//[^\n]*|/\*.*?\*/|(?P<string>"(?:\\.|[^"\\])*")', re.DOTALL)
 
 #: ``<LibraryName>_<8 hex digits>`` where the hex digits are the entry's own NID.
 #: The export name is unknown; the entry still records which library owns the NID.
@@ -96,6 +97,10 @@ def nid_of(name: str) -> int:
 
 
 def parse_header(text: str) -> list[tuple[int, str]]:
+    # C splices lines before recognizing comments. Each comment separates tokens,
+    # while comment markers inside a quoted name are part of the name.
+    text = re.sub(r"\\\r?\n", "", text)
+    text = COMMENT_OR_STRING_RE.sub(lambda m: m["string"] or " ", text)
     return [(int(m["nid"], 16), m["name"]) for m in ENTRY_RE.finditer(text)]
 
 

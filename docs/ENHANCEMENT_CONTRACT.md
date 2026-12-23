@@ -302,7 +302,7 @@ The declaration schema is kept lean and focused on core metadata and capability 
 
 - **Required root properties:** `schema_version` (must be 1; 2 is the rescale format of section 9.11, which has its own fields), `id` (package identifier), `display_name`, `version` (semver), `category` (one of the 6 recognized categories), `target_title_id` (title ID or `*`), and `capabilities` (non-empty array of symbolic capability names).
 - **Optional root properties:** `experimental` (`true` or `false`; a package without it is experimental, section 9.10), `min_runtime_version` (semver), `hooks` (array of hook objects with `symbol` and `type` only), and—for declarative frame-rate rescale packages (category `timing_frame_presentation`, and the `game_version`, `executable_sha256` and `sites` of a `guest_memory_code_hook` package, section 11.3.6)—`game_version` (exact title version string), `executable_sha256` (64-char lowercase hex SHA-256 of the stock guest ELF), `rng_policy` (`mode` and `reason`), and `sites` (non-empty array of symbolic instruction-site transform descriptors).
-- **Symbolic site descriptors (`sites`):** Each site entry declares `id` (site identifier), `function` (symbolic function name, never a raw hex address or `FUN_`/`sub_`/`loc_`/`func_` stem), `insn_offset` (non-negative 4-byte-aligned byte offset inside the function), `stock_digest` (64-char lowercase hex SHA-256 of the expected little-endian stock MIPS instruction word or words), optional `word_count` (an integer from 1 to 16, default `1`, the number of words `stock_digest` covers; only `1` has a defined rewrite, so a larger value refuses the package), and `transform` (one of the site transforms of section 9.2). A `gate_30hz_alt` site also declares `alternates`, a list of 1 to 4 distinct function symbols; every other transform refuses that field. A `clip_x_widen` site (category `guest_memory_code_hook`, section 11.3.6) also declares `clip_register` (`v0` or `v1`) and `clip_offsets` (1 to 4 distinct 16-byte-aligned byte offsets from 0 to 65536); no other transform takes them, and a `guest_memory_code_hook` package takes no other transform and carries only `game_version`, `executable_sha256` and `sites` of the timing fields.
+- **Symbolic site descriptors (`sites`):** Each site entry declares `id` (site identifier), `function` (symbolic function name, never a raw hex address or `FUN_`/`sub_`/`loc_`/`func_` stem), `insn_offset` (non-negative 4-byte-aligned byte offset inside the function), `stock_digest` (64-char lowercase hex SHA-256 of the expected little-endian stock MIPS instruction word or words), optional `word_count` (the number of words `stock_digest` covers, either `1` (the default) or `2` for a `lui`/`ori` float pair supported by the transform), and `transform` (one of the site transforms of section 9.2). A `gate_30hz_alt` site also declares `alternates`, a list of 1 to 4 distinct function symbols; every other transform refuses that field. A `clip_x_widen` site (category `guest_memory_code_hook`, section 11.3.6) also declares `clip_register` (`v0` or `v1`) and `clip_offsets` (1 to 4 distinct 16-byte-aligned byte offsets from 0 to 65536); no other transform takes them, and a `guest_memory_code_hook` package takes no other transform and carries only `game_version`, `executable_sha256` and `sites` of the timing fields.
 - **Published packages (section 5.1):** a published package adds `published_package` (must be 1), `disc_id`, `disc_version`, `digest_scheme` (`hmac-sha256-executable-key-v1`) and `site_map` (each symbolic name the package uses and its `0x%08x` address, and no other: 4-byte aligned for a name a code site, alternate, ace part site, update boundary or hook uses, otherwise aligned to the largest element type of the data sites that use it), and requires `executable_sha256`. Its stock digests (`stock_digest`, `low_stock_digest`, a data site's `stock_digest`, a data file's `sha256`) are HMAC-SHA-256 under `published_digest_key()`, SHA-256 of a fixed tag and the whole executable. It may not declare `stock_values`: a store site declares `stock_value_digests` instead, the keyed digests (`keyed_stock_value_digest()`) of the tag `stock value`, the site id and each stock value's 32 bits. Codegen embeds the key in the user's own build, and the store-site check (`nk_enh_store`) digests each value the game stores, compares it, and scales the observed value as the builder scales a stock value; a mismatch, or a result outside the f32 or s32 range, stops the run with `ENHANCEMENT_DATA_MISMATCH`, naming the site. `python tools/enhancement_package.py --publish <package> --elf <selected.elf> --base <hex> --disc-id <ID> --disc-version <n.nn> --out <disc_id>-<kind>.json` writes one from a private package and its `.symbols.json`, after checking that it resolves back to the same declaration. Its names come only from that symbol map, and it refuses any name the executable's own symbol table holds. A function without a decompilation name may carry a project-assigned name ending in its own address (`hst_fn_0001ea64`); a name whose 8-hex suffix differs from its site-map address is refused. A published package's `version` has no build metadata and a pre-release tag of at most 16 characters, and its `rng_policy.reason` is at most 1024 characters. Codegen resolves a published package only through `resolve_published_package()`, which refuses `modified_executable` and `site_mismatch`; build-package refuses `other_disc`, `other_revision` and `modified_executable` first, from the disc's PARAM.SFO. `tools/publish_audit.py` (`check_enhancement_packages`) refuses any package outside `assets/enhancements/`, any `.symbols.json`, and any file there, whatever its extension, that is not a valid published package named `<disc id, lowercase>-<kind>.json`. It also refuses a package in which any string or key, outside the digest slots and the site map's addresses, holds an address literal, an 8-hex-digit token delimited by anything but a letter or digit (an instruction word, or an address; a site-map name's own-address suffix is the one exception), a run of more than 8 hex digits, a base64-like run of 32 or more characters, an escaped byte or a control character. A regular-expression gate cannot stop text encoded on purpose: shorter base64 runs, or hex in chunks of 7 digits or fewer, pass it. Bounded fields (`rng_policy.reason` at 1024 characters) limit that, and review covers the rest. The audit checks only a digest's shape: it cannot tell a keyed digest from 32 raw bytes without the executable, so the export command, which computes every digest from the executable, is what makes it a digest.
 - **No speculative payloads:** Unimplemented category payloads (`assets`, `presentation`, `timing`, `camera`, `save_data`) remain forbidden in the schema until their respective runtime loaders land.
 
@@ -362,8 +362,9 @@ The enhancement subsystem was built in phases, each keeping fidelity intact:
 Many PSP titles run a 30 Hz game-logic loop by waiting two VBLANK intervals per update and tune frame-counted durations, steps, decays and per-update probabilities for $\Delta t = 1/30\text{ s}$. A frame-rate rescale package lists the instruction sites that make the loop wait two VBLANKs and the sites whose constants assume $1/30\text{ s}$, so the same logic can run once per VBLANK.
 
 1. **Authentic mode is untouched.** Without `--enhancement-package` (the default), `tools/codegen.py` output and the codegen options in the AOT cache key are byte-identical to a build without this feature. A package build records `enhancement_package_epoch` (`aot-enhancement-package-v1`), the package id and digest in its codegen options, and `nk_cli.py build-package` writes it to its own directory (`packages/<disc_id>-enhanced-<pkg_id>`), never over the authentic package. `build-package` applies a package only when its command names one; it refuses to build while the environment names one on its own (`ENHANCEMENT_PACKAGE`, also through `MAKEFLAGS`, or `--enhancement-package` in `CODEGEN_USER_ARGS`), because the Makefile would apply it.
-2. **Off at run time unless opted in.** Every rewritten site is emitted twice: the stock statement and its rewrite. The rewrite runs only when the process starts with `SR_EXPERIMENTAL_60HZ=1`; any other value runs the stock statements, so a package build with the toggle off executes the authentic instruction stream. The player sets it per title: "60 FPS game logic" on the title page, shown only for a title with a usable enhancement package, is off by default and saved as the list `enhancement_60hz_discs` in the player's settings file (no other key turns it on). A title with it on launches its enhanced package with `SR_EXPERIMENTAL_60HZ=1`; with it off, the player launches the authentic `packages/<disc_id>` with `SR_EXPERIMENTAL_60HZ=0`, even when an enhanced package exists. Started with `--experimental-60hz`, the player turns it on for every title that has an enhancement package and does not resolve to Authentic (section 10.5), for that session only; the flag is never written to the settings file.
+2. **Off at run time unless opted in.** Every rewritten site is emitted twice: the stock statement and its rewrite. The rewrite runs only when the process starts with `SR_EXPERIMENTAL_60HZ=1`; any other value runs the stock statements, so a package build with the toggle off executes the authentic instruction stream. The player sets it per title through Ace (section 10.5): a title whose mode is `ace` runs its 60 FPS game logic unless its `"title_play"` entry carries `"logic_60": "off"` (section 10.9), and no other mode and no library setting turns it on, so it is off by default. "60 FPS game logic" on the title page, shown for a title that resolves to Ace (or to Enhanced under the session flag below) and has a usable enhancement package or the part saved on, sets the title's mode to `ace` with the part on; turned off, it keeps Ace selected and writes `"logic_60": "off"`. A title that runs it launches its enhanced package with `SR_EXPERIMENTAL_60HZ=1`. A title whose saved part is on while its package is missing or not valid is not launched in its place: its build and launch are refused (`ENHANCEMENT_UNAVAILABLE`) until the player turns the part off on the title's page or puts the package back. Otherwise the player launches it with `SR_EXPERIMENTAL_60HZ=0` and without the enhanced timing build, even when one exists: the authentic `packages/<disc_id>`, or the title's culling package alone when Wider culling asks for one (section 11.3.6). Started with `--experimental-60hz`, the player turns it on for every title that has an enhancement package and does not resolve to Authentic (section 10.5), for that session only; the flag is never written to the settings file. The `enhancement_60hz_discs` list of earlier development builds is only migration input, read when `"enhanced"` is absent (section 10.9).
 3. **No faster guest clock.** System time, RTC and audio sample clocks are untouched. Only the sites the package lists change.
+4. **The target rate.** "60" is the nominal label. The guest VBLANK clock is 60000/1001 Hz (`src/rt/sched.c` carries the rational remainder, so the period does not drift) and a package changes how many VBLANKs one main update waits, from two to one (`vblank_wait_2_to_1`). At normal speed the target is therefore one main update per guest VBLANK: 60000/1001, about 59.94 updates per real second, against 30000/1001, about 29.97, for the stock game. These are arithmetic from the clock ratio, not measurements. The rate achieved depends on the host keeping up (item 4 of section 9.5), and the measured figures of section 9.10 are results, not this target.
 
 The build snapshots the selected declaration before computing its package key and generating code.
 An enhanced package records a versioned source fingerprint alongside its validated declaration
@@ -388,6 +389,7 @@ Each `sites` entry names a symbolic `function`, a 4-byte-aligned `insn_offset`, 
 | Transform | Instructions with a defined rewrite | Rewrite |
 | --- | --- | --- |
 | `vblank_wait_2_to_1` | `addi`/`addiu`/`slti`/`sltiu`/`ori` with immediate 2 | immediate 2 becomes 1 |
+| `vblank_wait_test_first` | `jal` to the `sceDisplayWaitVblankStart` import stub, with `counter_site` naming the `vblank_wait_2_to_1` site of the same loop, in a package that declares `update_boundary` | the title's wait loop tests its own compare before its wait, not only after it (section 11.3.2.8). When waits are permitted and the title already counts a delivered VBLANK that satisfies the rewritten compare, the call is skipped, `$v0` is 0, the thread blocks for 1 us so that ready threads of any priority run, as the Ace load part's skip does (section 9.8), and the loop leaves as it would after the wait. Otherwise, and on a second visit in the same logic update (counted at `update_boundary`), the call runs. If waiting is forbidden it returns `CAN_NOT_WAIT` without blocking. The counter is read through the guest accessors. The resolver refuses the site unless, in address order: the delay slot is not a control transfer; the compare follows the `jal` in the same function within 16 words, with no branch, jump or call between the delay slot and the compare; the compare is a `slti` or `sltiu` whose source register is last written in that straight-line code by an `lw` from an absolute address (a `lui` of its base register); the next word is a `beq` or `beql` of the compare's result against `$zero` to a target after it; a branch between that word and its target goes back to the `jal`; and on the taken exit a `sw $zero` clears the same address in the delay slot or within 32 words of the target, before any control transfer. Codegen refuses a `jal` that reaches any other import. The site's evidence shows the rest: that the counter is raised by the title's VBLANK handler and by nothing else, so that each skip uses a VBLANK of its own and the loop never runs more than one update per VBLANK |
 | `gate_30hz` | `jal`; accumulating `addiu rt, rt, imm`, `addu`/`subu`/`add`/`sub` with the destination as a source, `add.s`/`sub.s` likewise | the statement runs only on even logic updates (§9.5), so every instance runs on the same alternate updates |
 | `gate_30hz_hold` | `jal` | the call runs only on even logic updates, as `gate_30hz`; on a skipped update `f0` takes the value of `f12`. It is for a helper that returns its first float argument advanced by one update (an ease toward a target): a skipped update holds the value, so each 30 Hz value shows for two updates. The resolver refuses the site unless the callee, read from its entry to its `jr $ra` and that delay slot, makes no call, jump or trap, writes no memory, `$ra`, `$sp` or FPU control register, branches only to words up to that `jr $ra`, reads `f12` before it writes it, and writes `f0`: skipping it then drops nothing but its result. The check reads the body in address order, not along each path, and does not look at VFPU registers. The site's evidence shows the rest: that the result is stored back as the value the call advances, and that nothing reads the helper's other outputs |
 | `gate_30hz_alt` | `jal`, with `alternates` naming 1 to 4 functions | the gated call keeps its stock instants, and on the updates it skips the named functions run in its place, so work the gated function does every update (a model's pose tick) runs at 60 Hz while the rest of it keeps its 30 Hz cadence. The site keeps its own phase: it makes its alternates only in an update right after one in which it made the stock call, and otherwise the stock call, so the gated function always runs first when it is reached again. On an alternate update each alternate is called in list order with `$a0` as it was at the site after its delay slot and `$ra` set to the site + 8; nothing else is set up. The resolver refuses the site unless: the gated function calls each alternate directly, exactly once on every path that returns, in list order, and passes it its own entry `$a0` (read along every path of its graph; a table switch, `sltiu`, `beq`/`beql` to the out-of-range case, then a `lui`/`addiu` table address loaded with `lw` and `jr`, is followed, and any other jump through a register refuses); after the site, no path of the caller reads `$v0`, `$v1`, `f0`-`f3`, HI or LO before writing it, up to its next call, and a return counts as reading `$v0`, `$v1` and `f0`; no alternate reads `$a1`-`$a3`, `$t0`-`$t3`, `f12`-`f15` or the FPU condition flag as its caller left them, read along every path of the alternate and of each function it calls while one of them may still hold that value, three calls deep, and an alternate that calls through a register while one may refuses; and no function an alternate reaches through direct calls is the gated function, the caller, or a function that holds another gated site. Limits of the check: below the alternate's own body, a call through a register, and a call more than three deep, are taken to read only the arguments their caller set (the PSP ABI); the re-entry check does not follow calls through a register; VFPU registers are not tracked. The site's evidence shows the rest: that the alternates touch no state the skipped work reads or writes in a way that depends on the order (no random rolls, no shared counters), and that the state they read is what the gated function left for them |
@@ -473,7 +475,7 @@ A gated statement (a `gate_30hz`, `gate_30hz_hold` or `gate_30hz_store` site, an
 1. **Required when anything gates.** The validator refuses a package with a `gate_30hz`, `gate_30hz_hold`, `gate_30hz_alt` or `gate_30hz_store` site and no `update_boundary`, and codegen refuses one whose planned rewrites include any gate without it.
 2. **Verified like a site.** The boundary's function resolves and its stock word is checked against `stock_digest` the same way, fail-closed. It may not be a control transfer or a rewritten site, and a package whose boundary is never emitted is refused like an unemitted site.
 3. **Correct under frame drops.** The count advances once per update however many display VBLANKs that update takes, so gated statements keep alternating when an update overruns a VBLANK or a stock two-VBLANK wait still runs. `tools/test_enhancement_package.py` compiles the generated gate and runs updates of one to three VBLANKs to check it.
-4. **Slowdown is reported.** An update that takes longer than one VBLANK of host time is followed by the title's own wait for the next VBLANK, so the logic runs below 60 updates per second while every per-update step stays halved: the game plays slower than the original. The generated start-up hands `nk_enhancement_updates` to the runtime (`sr_enhancement_register_updates()`), which compares it once a second. Logic that runs but stays under 57 updates per second for three seconds in a row is logged as `ENHANCEMENT_LOGIC_SLOWED` and shown in the game window as a red `60 FPS logic: <n>/s - SLOWED` line, with or without the F3 HUD. A second with no update at all (a load or a pause) clears the count.
+4. **Slowdown is reported.** When logic runs below 60 updates per second, each per-update step stays halved and the game plays slower than the original. For example, in Hot Shots Tennis a 17 ms update starting at a VBLANK crosses one edge. Waiting before testing the counter takes it to the second edge (about 33.4 ms). Package 16.0.0-pre1 tests first (`vblank_wait_test_first`, section 9.2). With waits permitted, it skips the wait if the title's counter already shows the edge. If delivery is pending and the counter is zero, the ordinary wait takes it to the second edge (section 11.3.2.8). The generated start-up hands `nk_enhancement_updates` to the runtime (`sr_enhancement_register_updates()`), which compares it once a second. Logic that runs but stays under 57 updates per second for three seconds in a row is logged as `ENHANCEMENT_LOGIC_SLOWED` and shown in the game window as a red `60 FPS logic: <n>/s - SLOWED` line, with or without the F3 HUD. A second with no update at all (a load or a pause) clears the count.
 5. **Why it is declared, not inferred.** A `vblank_wait_2_to_1` site is the compare inside a title's wait loop, which can run several times in one update, so it does not mark where an update begins. The package names the boundary explicitly.
 
 **Checklist: replays.** A title's own replay (a race or a match re-run from recorded input) is checked before a package that gates its logic is released:
@@ -486,7 +488,7 @@ A gated statement (a `gate_30hz`, `gate_30hz_hold` or `gate_30hz_store` site, an
 **Checklist: logic rates above 60 Hz.** This section declares one rate: one logic update per VBLANK, twice the stock rate. A proposal for more updates per second (for a display above 60 Hz) is a new package format, not a new package (another stock rate is format version 2, section 9.11), and answers each of these first:
 
 - Every transform of section 9.2 scales by a ratio of two (`count_x2`, `step_x0.5`, $\sqrt{m}$, $\kappa$ and $q$ from a two-update image), and a gate runs one update in two (the parity of the count). Another ratio needs its own transforms and a gate that runs one update in $N$.
-- `vblank_wait_2_to_1` makes the title wait one VBLANK per update; more than one update per VBLANK needs a new pacing rule.
+- `vblank_wait_2_to_1` makes the title wait one VBLANK per update; more than one update per VBLANK needs a new pacing rule. `vblank_wait_test_first` does not change that: it skips a wait only when a VBLANK has already come since the counter was last cleared.
 - Item 4's slowdown threshold (57 updates per second) is written for 60, and so is the HUD line.
 - Smooth motion (section 10.6) presents in-between pictures and changes no logic, so it is not a way to a higher logic rate.
 
@@ -660,8 +662,9 @@ declares.
 
 - **Status.** Released from package 14.0.0-pre1 by the owner's decision of 2026-11-12 (#1732), with the known
   limits below. The release carries to package 15.0.0-pre1 (#2547), which adds four sites to 14.0.0-pre1 and
-  changes no other; the coordinator recorded this on 2026-11-13. It is short of the goal #1732 sets, true 60 logic
-  updates a second in menus, the title screen and matches.
+  changes no other; the coordinator recorded this on 2026-11-13. It carries to package 16.0.0-pre1 (#4274), which
+  adds one site to 15.0.0-pre1 and changes no other. It is short of the goal #1732 sets, true 60 logic updates a
+  second in menus, the title screen and matches.
 - **Measured, 14.0.0-pre1** (the side-by-side check of section 9.7, recorded in #2362). Package 14.0.0-pre1
   against the authentic game on a private full-match route (title screen, menus and one full match): 57.2 logic
   updates per game second in the menus (with the boot), 59.9 on the title screen and 57.1 in a match. In that run
@@ -697,8 +700,35 @@ declares.
   is an artifact of the private test route, not of the package: the route as it was reproduces it (52 vertical
   blanks in the authentic game, 288 to 292 at 60 Hz), and the same route with a 12-vertical-blank delay after its
   menu checkpoint takes 0.88 s in the authentic game and 0.82 s at 60 Hz.
-- **Not run.** A run on a fully idle host; a side-by-side check of 15.0.0-pre1 itself; and a measurement of
-  whether 15.0.0-pre1 costs more per update than 13.0.0-pre1.
+- **Side-by-side comparison, 15.0.0-pre1.** The [November 14 report in #1732][hst-pre1-comparison] records
+  three pairs of authentic and 60 Hz runs on the shipped package, on the side-serve route. The 60 Hz runs
+  measured 58.99 to 59.20 logic updates per second on a host with 14 to 20 % background load. None of the
+  compared events differed, but the tool returned exit code 1 because it could not resolve 74 to 76
+  random-number generator steps in each pair. The comparison ran; it did not pass.
+- **Package 16.0.0-pre1** (#4274) adds one site to 15.0.0-pre1 and changes no other: P001_first, the
+  `vblank_wait_test_first` site (section 11.3.2.8) of the title's flip wait, whose compare is P001. The rate the
+  60 Hz logic can reach is one update per VBLANK, 60000/1001 = 59.94 updates a second; the 57.1 above is measured
+  against that. In 15.0.0-pre1 the flip wait is a do-while that waits before it tests the title's VBLANK count, so
+  even an update that crossed a VBLANK waits for the next edge. In the 14.0.0-pre1 run above 3.4 % of the match's
+  updates took longer than one VBLANK of host time. If each of them cost exactly one extra period, they alone would
+  hold the match at about 57.97 updates a second (59.94 / 1.034). The 57.1 measured needs about 5.0 % of updates to
+  cost one (59.94 / 57.1 = 1.050), so those waits are part of the shortfall, not all of it.
+- **Measured, 16.0.0-pre1** (recorded in #4278). Loaded-host figures: private runs of one match route (the
+  maintainer's copy) on a host loaded by other builds, a different load in each run, so not a same-load comparison:
+  without the site 31.20 to 34.52 logic updates a second in the match (3 runs), with it 41.90 to 54.47 (3 runs). Every
+  run with the site is above every run without it. On a quiet PC (one run, 2026-12-18, `main` at e3a4d3d17,
+  the side-serve route) the match ran at a median 59.94 logic updates a second, 59.80 averaged after its first 3 s
+  ([measurements](https://github.com/Jstar269/Nakagawa-Recomp/issues/1732#issuecomment-7841694021)). The runs do not show where the rest of the shortfall goes. The site skips the wait only when
+  the title's count already shows the VBLANK, that is, once the runtime has delivered it: its VBLANK handler runs at
+  a scheduler service point. A VBLANK whose time has passed but that still waits for service is not in the count
+  yet. The update then waits, the wait delivers that VBLANK before the thread registers, and the thread waits for
+  the next one (`sched_vblank_block`, PSP-DISPLAY-002), as before the site. The runs do not
+  separate those updates from updates whose own guest and GE work overran the period; putting the rest down to
+  either needs a measurement that counts each case.
+- **Not run.** A run on a fully idle host, a measurement of whether 15.0.0-pre1 costs more per update
+  than 13.0.0-pre1, and the side-by-side check of section 9.7 on 16.0.0-pre1.
+
+[hst-pre1-comparison]: https://github.com/Jstar269/Nakagawa-Recomp/issues/1732#issuecomment-6883247775
 
 #### 9.10.2. *LittleBigPlanet* (UCUS98744): `lbp.timing.native_60hz`
 
@@ -1015,8 +1045,10 @@ have no environment variable, so an authentic run prints nothing for them. Nor h
 
 The render notice (section 10.24) is the one thing an authentic run may draw over the picture, and only when the run
 started on a slower drawing path than it asked for. It is drawn on the swapchain image or the GDI window, never on
-guest memory, a capture, a recording or the frame a test reads, and such a run prints its `RENDER_NOTICE:` lines. An
-authentic run with nothing to say makes no UI, registers no pass and prints none of them.
+guest memory, a capture, a recording or the frame a test reads, and such a run prints its `RENDER_NOTICE:` lines. A
+refusal the game is told about only by a PSP error (a refused save, a protected disc file the runtime could not read)
+is also said in a short toast for 3 s (`gui_toast`, #4850, #4948, #4939), drawn the same way, and such a run prints
+its `TOAST:` lines. An authentic run with nothing to say makes no UI, registers no pass and prints none of them.
 
 One device feature setting outside Ace applies to every run, Authentic included, because it is a correctness fix and not an
 enhancement: the destination-read path of shader blends and the stencil test (#2109,
@@ -1110,22 +1142,23 @@ changes the library's default or a title that follows it. The player offers Ace 
 build then checks the disc's revision and its executable against the package, and a disc they do not match is
 refused there, with nothing built and nothing launched in its place.
 
-A title's 60 FPS game logic and smooth motion may be on together (owner decision of 2026-11-04, replacing the earlier
-rule that refused the pair, #1272): the package keeps the game's logic at 60 Hz, and interpolation presents
-in-between frames above that rate. The two are separate switches. Smooth motion keeps its own key (`smooth`) and its
-own library and title settings, is off by default, and stays off by default until the "nothing worse" evidence of
-section 11.2, item 4 exists for the 60 FPS package together with the 60 Hz interpolator. The 60 FPS
-package's own switch does not turn it on or off.
+A launch with a timing package has smooth motion off (#4292). Whenever a title runs its 60 FPS game logic, through
+Ace or the session flag below, the player runs it as Ace and its launch line carries `smooth=off`, whatever the library
+and title settings say (`player_play_apply_logic_60` in `src/player/player_state.c`). Its page shows smooth motion as
+off, says that this version smooths only 30 FPS games, and names the choice the settings keep for when its 60 FPS game
+logic is off. The two stay separate switches: smooth motion keeps its own key (`smooth`) and its own library and title
+settings, and is off by default. The 60 FPS package's own switch never changes that setting, only what its launch
+carries. Smooth motion acts only on a title the detector holds at 30 (section 10.6); a title running 60 FPS game logic
+is presented frame by frame as it comes, as without the feature.
+
+Interpolating a 60 Hz source, presenting in-between frames above 60 Hz up to the display's rate, is #5196. It is its
+own item, with its own key, entry and evidence: a host-only feature under section 10.6 unless it changes something
+section 11.1 lists, in which case it is a section 11 item. Until that item lands, with the "nothing worse" evidence of
+section 11.2, item 4 for the 60 FPS package together with its interpolator, a timing package and smooth motion are
+never on in one launch. This replaces the earlier text that let the pair be on together (#1272).
 
 What stays refused is a second interpolator: one interpolation mode runs at a time, so `smooth=match` and `smooth=x2`
 are never both on, and a launch line that names a mode this build does not carry is refused whole (section 10.1).
-
-This build does not interpolate above 30 Hz. Smooth motion acts only on a title the detector holds at 30 (section
-10.6); a title running 60 FPS game logic is presented frame by frame as it comes, as without the feature. The
-interpolator for a 60 Hz source is its own item, with its own key, entry and evidence: a host-only feature under
-section 10.6 unless it changes something section 11.1 lists, in which case it is a section 11 item. The
-player turns smooth motion off for a launch of the enhanced 60 FPS build, and the title page says so. That is a
-limit of this build, not a rule of the contract.
 
 The session flag `--experimental-60hz` makes every title with a usable package that resolves to Enhanced or Ace run as
 Ace for that session, with its 60 FPS game logic and `tier=ace`; a title that resolves to Authentic stays Authentic.
@@ -1321,9 +1354,11 @@ the Vulkan picture), `src/rt/gui.c` (the setting, the wing width and the softwar
   keeps its wings. `ge_wide_drawn` is true only when a wing primitive was really drawn since that clear; the
   presenter shows black wings otherwise.
 - **Presentation.** With `wide=fill` (Settings > Enhanced > Widescreen, off by default and never in Authentic), each
-  present sets the wing width from the window's shape and shows one (480 + 2D) x 272 picture: the left wing, the frame
+  present sets the wing width from the window's shape (Adaptive, the default) or from a chosen fixed shape
+  (`wideshape=16:9`, `21:9` or `32:9`, #4966) and shows one (480 + 2D) x 272 picture: the left wing, the frame
   and the right wing. The Vulkan renderer composes it on the GPU (`gegpu_present`), the software renderer in
-  `src/rt/gui.c`, and the window fits it by its own shape, so the upscaler and window captures see one picture. Only
+  `src/rt/gui.c`, and the window fits it by its own shape (pillarboxed with black side bars when the window is
+  wider, letterboxed when narrower, never cropped), so the upscaler and window captures see one picture. Only
   the SDL3/Vulkan presenter shows wings; the headless sink shows the frame alone. In this build Fill and Smooth motion
   (section 10.6) are exclusive: Smooth motion's HUD mask and depth are sized to the 480-wide frame, so with both on,
   Fill reports itself unavailable (`ACE_MODE: wide unavailable (...)`) and the run has Smooth motion only.
@@ -1397,7 +1432,9 @@ its FONTS card, [`docs/SETUP.md`](SETUP.md#verification-and-player-status)), at 
 member that is not a disc ID is skipped.
 
 A title's `mode` is `library`, `authentic`, `enhanced` or `ace`; a part it does not name follows the library; its
-`"logic_60": "off"` turns Ace's 60 FPS game logic off. An entry that follows the library everywhere is not written.
+`"logic_60": "off"` turns Ace's 60 FPS game logic off. After the first successful play with an available Ace package,
+`"ace_offer": "pending"` keeps the offer until the game's page can show it. The value then changes to
+`"shown"`. A title that follows the library everywhere and has no offer record needs no entry.
 Reading never makes a choice more permissive: in an `"enhanced"` block, a part it does not name or a word this build
 does not know is off, and a default other than `enhanced` is Authentic; a title's unknown mode follows the library,
 and an unknown part value is off. A file with no `"enhanced"` block starts from the fresh defaults: Authentic, with
@@ -1676,12 +1713,15 @@ memory, no network; ZIP packs through the project's own `src/core/nk_zip.c` and 
     read (a later one is noted). `[options]` takes `hash = quick | xxh32 | xxh64` (required), `ignoreAddress`,
     `reduceHash`, `skipLastDXT1Blocks128x64`, `skipLastDXT1Blocks128x128`, `ignoreMipmap` (which PPSSPP uses only
     when dumping) and `version`; the first line of each counts, and a value that is not a bool or a number leaves
-    the option at its default, as PPSSPP's reader does, with a note. `[hashranges]` (`addr,w,h = newW,newH`; a
-    range larger than its texture or empty is not read) and `[reducehashranges]` (`w,h = fraction`; 0 or a value
-    that is not a finite number is not read) are read as PPSSPP read them at the revision `texrepl.c` was translated
-    from (PPSSPP 2.0's later range rules are not followed: *PPSSPP 2.0's `[hashranges]` rules*, below), a later
-    line for the same texture replacing an earlier one. The lines are sorted once at open and looked up by binary
-    search, so any number the 4 MiB `textures.ini` holds is read.
+    the option at its default, as PPSSPP's reader does, with a note. The two skip counts are held to the number
+    of 4x4 blocks of the texture (512 and 1024), and a skip that would take all of the hashed bytes is not
+    applied, as in PPSSPP 2.0. `[hashranges]` (`addr,w,h = newW,newH`; a range larger than its texture or empty
+    is not read, nor is one whose source is larger than 1024 in either direction, with a note) and
+    `[reducehashranges]` (`w,h = fraction`; 0 or a value that is not a finite number is not read) are read as
+    PPSSPP reads them, a later line for the same texture replacing an earlier one. With `ignoreAddress`, a range
+    at address 0 applies to every texture of that size that has no range at its own address, as in PPSSPP 2.0;
+    without it only the texture's own address is looked up. The lines are sorted once at open and looked up by
+    binary search, so any number the 4 MiB `textures.ini` holds is read.
   - *`[hashes]` keys* are read as PPSSPP reads them, with the C library's `sscanf("%16llx%8x_%d")` and at least
     its first field matched: up to 16 hex digits of key, up to 8 of data hash, then `_<level>`; a field not
     matched is 0. So every form PPSSPP takes is taken: the full `<16><8>` name, `<16><8>_<level>`, a 16-digit
@@ -1727,8 +1767,8 @@ memory, no network; ZIP packs through the project's own `src/core/nk_zip.c` and 
   - *`[hashranges]` images.* The range changes the hash as in PPSSPP, but the image must still be a whole factor of
     the whole texture (`nk_texrepl_factor` on the texture's own size): an image drawn for the range only, which
     PPSSPP stretches over the range, is counted `bad_factor` and not drawn.
-  - *Image size.* PPSSPP draws an image of any size; here it must be 2 to 6 times the texture on both axes and at
-    most 2048 texels a side. Same-size images (factor 1), larger factors and uneven ones are not drawn.
+  - *Image size.* PPSSPP draws an image of any scale or aspect ratio (PPSSPP 2.0 refuses an empty image or a side
+    over 8192 texels); here it must be 2 to 6 times the texture on both axes and at most 2048 texels a side. Same-size images (factor 1), larger factors and uneven ones are not drawn.
   - *Mipmapped textures.* A guest texture with more than one level is never replaced, even by a pack that lists
     its levels: the reader gives the levels, but the renderer does not use them yet.
   - *Image formats.* DDS, KTX2 and ZIM files match but are not decoded, so their textures are drawn as the game
@@ -1742,15 +1782,18 @@ memory, no network; ZIP packs through the project's own `src/core/nk_zip.c` and 
     loads them at the same address, so on the same disc version and with the same memory layout; this project's
     HLE allocator has not been checked against PPSSPP's placement, so a pack made in PPSSPP without
     `ignoreAddress` may miss textures here that PPSSPP finds.
-  - *PPSSPP 2.0's `[hashranges]` rules.* `texrepl.c` follows PPSSPP at the revision it was translated from, not the
-    range rules PPSSPP 2.0 added. With `ignoreAddress`, PPSSPP 2.0 applies a range at address 0 to every texture of
-    that size that has no range of its own; `find_range` looks up the texture's own address only, so such a range is
-    not applied here and the texture is hashed whole. The issue also lists PPSSPP 2.0's new checks on malformed
-    ranges, aliases and `skipLastDXT1Blocks` values
+  - *PPSSPP 2.0's `[hashranges]` rules.* `texrepl.c` follows the range rules PPSSPP 2.0 added: with `ignoreAddress`,
+    a range at address 0 applies to every texture of that size that has no range of its own (not under a quick
+    hash, where 2.0 clears `ignoreAddress`); a range whose source is larger than 1024 in either direction is not
+    read; and the two `skipLastDXT1Blocks` counts are held to the texture's block count and applied only when they
+    leave bytes to hash. What is not followed is 2.0's refusal of a `|` in a `[hashes]` value, which names several
+    mip levels here as in the PPSSPP this reader was translated from. That is decided: the line keeps working, it is a
+    superset of what 2.0 accepts, and the pack-path check still runs on every level's file
     ([#4137](https://github.com/Jstar269/nakagawa-recomp/issues/4137)).
   - *Render targets and unreadable sources.* A texture the game renders to, or whose bytes the renderer cannot
     read directly (`tex_source_ptr`), is never hashed or replaced.
-  - *Case in a folder.* PPSSPP's folder reader ignores case on every system; this reader opens a folder pack's
+  - *Case in a folder.* PPSSPP 2.0's folder reader ignores case on every system, except for a pack reached through
+    an Android content URI, where it leaves case to that storage, which already ignores it; this reader opens a folder pack's
     files by their exact name, so on a case-sensitive file system (Linux, Android) a `[hashes]` value whose case
     differs from the file's does not load. ZIP packs ignore case everywhere.
   - *Refused here, loaded there.* Lines PPSSPP keeps as comments refuse the pack here: a line with no `=` or
@@ -1857,11 +1900,19 @@ memory, no network; ZIP packs through the project's own `src/core/nk_zip.c` and 
   noted at its first use, when it is found, not only counted), and at exit `TEX_REPLACE: exit
   (lookups=, hits=, misses=, left_alone=, queued=, bound_draws=, loaded=, load_failed=, skipped=, over_budget=, evicted=,
   bad_factor=, cache_peak_mb=, decode_ms=)`. Section 10.4 applies: the run is an Ace run.
-- **Not yet.** Decoding a PNG (and unpacking it from a ZIP) runs on the renderer thread the first time an image is
-  needed (a worker thread, as scaling has, and DDS or KTX2 files come after); the tallest row a game draws is not
-  tracked, so a 512-high texture is hashed whole; the renderer's use of mip levels, same-size, larger or uneven
-  images and a `[hashranges]` image drawn over its range, `[filtering]`, `[indexed]` images, `[games]` overrides,
-  and choosing a ZIP file itself in the player (a folder that holds a `textures.zip` works) are not done.
+- **Current limits.** When the Vulkan renderer first needs a replacement PNG, it loads and decodes it on the
+  same thread that draws the game. If the PNG is in a ZIP, that thread unpacks it too. DDS and KTX2 replacements
+  are not supported.
+  For a texture 512 pixels tall, Nakagawa does not use the rows the game draws to decide how much to hash.
+  A matching `[hashranges]` entry can limit which pixels go into the hash. Nakagawa first looks for the texture's
+  address and size. If there is no match and `ignoreAddress` is on, it tries address `0` for the same size.
+  This fallback works with `xxh32` and `xxh64`, not with `quick`. The range affects how Nakagawa identifies the
+  texture. The replacement image is still sized from the full texture.
+  The width and height must each be 2 to 6 times the original, with the same whole-number multiplier and no
+  side over 2,048 pixels. Textures that use more than one mip level and textures marked `[indexed]` are not
+  replaced. The renderer does not apply `[filtering]` settings or load per-game settings files named in
+  `[games]`. The player picks a texture-pack folder, not a ZIP file. If your pack has a `textures.zip`, choose
+  the folder containing it.
 - **Dump.** A player who wants a pack for their own game makes it from the game itself: in an Enhanced or Ace run
   on the Vulkan renderer, the pause menu's **Settings > Dump textures** (`gegpu_texdump_start`, started from
   `gui.c`) writes every texture the Vulkan renderer's texture cache takes from then on (not one drawn only by the
@@ -2858,6 +2909,16 @@ or off: it is a host-window fact, and it changes no guest byte, no capture and n
   `render_fallback` event) is named on the game's page in the player, not over the picture: the in-game UI is made
   at start so that no present pays for it, an authentic run with nothing to say at start makes none, and the notice
   could name no action for the person to take.
+- **Out of graphics memory.** One fact met while the game runs is said over the picture (the owner's decisions of
+  2026-12-07 and 2026-12-20, [#3783](https://github.com/Jstar269/Nakagawa-Recomp/issues/3783)): a render target's or
+  depth surface's image the GPU renderer could not make for want of memory (`gegpu_target_memory_failed`), whose
+  primitives then go to the software rasterizer. From the next accepted present, once per run, the same chip says
+  "Out of graphics memory", what it costs and what may help (a lower render scale), until any pause hides it; the
+  start-up notice keeps the chip while it shows. The in-game UI is made then if it was not made at start. The
+  renderer's own log line and the exit line's counts stay as they were. Such a run prints
+  `RENDER_NOTICE: gpu_memory is shown over the picture until hidden`, or that it is not shown because the in-game UI
+  is unavailable, and `RENDER_NOTICE: gpu_memory hidden for the rest of this run` when the person hides it. The GDI
+  window has no GPU renderer, so it never shows it.
 - **Where it is drawn.** On the Vulkan presenter, a chip at the bottom left of the window, drawn by the presenter's
   UI pass on the swapchain image after the frame blit, through the in-game UI
   ([`src/rt/gpu_sdl3vk/ace_ui.h`](../src/rt/gpu_sdl3vk/ace_ui.h)). The UI is made at start when the notice is due,
@@ -2882,7 +2943,9 @@ or off: it is a host-window fact, and it changes no guest byte, no capture and n
 - **Tests.** `gui-present-selftest` checks the words, when the notice shows, that the person's pause request hides
   it through the input path every present runs and that the pad going away does not, that a present whose UI pass
   drew nothing says so once by name while one that drew it says nothing (the rule the UI pass calls, not a failing
-  Vulkan pass), and, on Windows, the GDI frame:
+  Vulkan pass), that the memory notice becomes due after the GPU renderer's latch and is drawn, yields to the
+  keyboard and the start-up notice, and hides at a pause (`gpu-coherence-selftest`'s `target-image-fail` checks that
+  a render target's failure sets the latch and a texture's does not), and, on Windows, the GDI frame:
   byte for byte the earlier `StretchDIBits` call with nothing to say or after hiding, and only the band differing
   while it shows, at six window sizes. `ace-ui-selftest` lays the chip out at thirteen window sizes and display
   scales, alone and beside Ace Mode's chips, and draws it on a Vulkan device, where every pixel outside the chip
@@ -3109,12 +3172,15 @@ Every section 9 transform rewrites guest code, so what the guest computes differ
 first section 9 transforms admitted under this section; a later section 9 transform is admitted the same way, with
 its own entry.
 
-- **Key.** The title's "60 FPS game logic" setting of section 9.1, item 2: the player's
-  `enhancement_60hz_discs` list (or `--experimental-60hz` for the session), which launches the title's enhanced
-  package with `SR_EXPERIMENTAL_60HZ=1`. A transform acts only at the sites the title's package names with it, so
-  each title's package is that title's switch for each transform.
-- **Off switch.** The same setting, per title: turning a title's 60 FPS game logic off launches its authentic
-  package with `SR_EXPERIMENTAL_60HZ=0`, and any value other than `1` runs every stock statement. This switch is
+- **Key.** The title's "60 FPS game logic" of section 9.1, item 2, for a title that does not resolve to Authentic:
+  Ace selected for it without `"logic_60": "off"` in its `"title_play"` entry (section 10.9), or
+  `--experimental-60hz` for the session when its package is usable, which launches the title's enhanced package
+  with `SR_EXPERIMENTAL_60HZ=1`. A transform acts only at the sites the title's package names with it, so each
+  title's package is that title's switch for each transform.
+- **Off switch.** The same setting, per title: turning a title's 60 FPS game logic off keeps Ace selected and
+  writes `"logic_60": "off"`, and without the session flag the title launches without the enhanced timing build,
+  with `SR_EXPERIMENTAL_60HZ=0`; the session flag still runs it for that session. Authentic turns it off on both
+  paths. Any value other than `1` runs every stock statement. This switch is
   coarser than section 11.2, item 2 asks: it turns off every section 9 transform of the title's package together,
   not these two alone, and there is no launch-line key or library setting for them alone. A package leaves either
   transform out for its title by not naming it (the site keeps its stock instruction, or names `count_x2` or
@@ -3402,6 +3468,55 @@ copy changes only the factor.
   `fd` is the mapped factor and `fs` keeps its stock bits.
 - **Sampled checking.** As section 11.3.2.
 - **"Nothing worse".** As section 11.3.2.4.
+
+##### 11.3.2.8. The 60 FPS logic transform `vblank_wait_test_first`
+
+A section 9 transform admitted under this section by its own entry, as section 11.3.2 asks (#4274).
+
+- **Key and off switch.** Those of section 11.3.2: the title's "60 FPS game logic" setting, which launches the
+  enhanced package with `SR_EXPERIMENTAL_60HZ=1`, and per title the same setting off, which runs every stock statement.
+  A package leaves the transform out for its title by not naming it; its wait loop then waits before every test, as
+  before.
+- **What it changes.** At the `jal` of a title's frame-pacing wait, a do-while loop around `sceDisplayWaitVblankStart`
+  whose compare is a `vblank_wait_2_to_1` site, the compare is tested before the wait as well as after it. On the
+  first visit with waits permitted, a delivered VBLANK in the title's counter lets the loop skip the wait. If the
+  edge has elapsed but delivery is pending and the counter is still zero, the ordinary wait runs.
+  `sched_vblank_block` delivers pending edges before registering the thread, so it waits for the next edge.
+  For example, starting at a VBLANK, 17 ms of work overruns one period and the ordinary wait takes the update to
+  the second edge (about 33.4 ms). With 35 ms of work it takes the update to the third edge (about 50.1 ms).
+  If dispatch or interrupts are disabled, the stock call returns `CAN_NOT_WAIT` without blocking.
+- **What does not change.** Never more than one update per VBLANK, and so never more than 59.94 updates a second: a
+  skip needs the title's own VBLANK count to have reached 1 since the loop last cleared it, and a second visit in the
+  same logic update always waits. Each update still advances the game by the 60 Hz step, so game time per update is
+  unchanged; what changes is how many updates fit in a second of wall time when updates are late. Game time is counted
+  in updates (the package's transforms rescale per-update steps; section 9.1, item 3: no guest clock runs faster), so
+  over a stretch of play the game runs at (updates per second) / 59.94 of its true speed. The system clock, RTC,
+  audio sample clocks and the VBLANK count the title keeps are untouched.
+- **What the guest can observe.**
+  - Guest registers and memory: at a skipped call `$v0` is 0, as the call returns. No memory is written; the counter is
+    only read.
+  - VRAM bytes: the transform writes no VRAM. After a skip, drawing can start before the next VBLANK.
+    The effect on visible frame pacing in a retail match remains unverified.
+  - Readbacks: unchanged.
+  - Timing the guest can measure: on a skipped wait the thread blocks for 1 us instead of until the next VBLANK start,
+    and ready threads of any priority run first, as during the wait. A lock the title releases just before the wait
+    (*Hot Shots Tennis* signals a semaphore there) is therefore still taken by a thread that waits on it. The update
+    after a skip begins part-way through a VBLANK interval, not at its start; sound threads, which run on their own
+    timing, are not moved.
+  - I/O speed: unchanged.
+- **Tier and default.** Ace, off by default, as section 11.3.2.
+- **Authentic stays byte-identical.** As section 11.3.2: without `--enhancement-package` codegen output is unchanged,
+  and with the package built in and the toggle off the site runs its stock call.
+  `test_a_late_update_starts_at_once_and_never_more_than_one_per_vblank` in `tools/test_enhancement_package.py`
+  builds a fixture with the package and without it, checks that the Authentic call statement is the toggle-off branch
+  of the site, compiles both into a fake-clock harness (a VBLANK every 16.683 ms raises the loop's counter, the wait
+  blocks to the next VBLANK, each update costs a set time) and checks: toggle off, the two builds give the same
+  updates and waits with no skip; toggle on, updates of 17 ms run at 588 or more per 600 VBLANKs where the stock call
+  gives 300, an update never begins before a VBLANK of its own has come, and a second visit in one update waits.
+- **Sampled checking.** A skipped call starts no check; a made call is checked as the stock call.
+- **"Nothing worse".** Not shown here: the private comparison runs of section 11.2, item 4 come with the pull request
+  that turns a title's 60 FPS game logic on by default. The loaded-host measurements of the pull request of #4274
+  compare the same route with and without the site.
 
 #### 11.3.3. Texture Scaling and the Smart 2D Filter (`texscale`, `smart2d`)
 
@@ -3737,8 +3852,15 @@ so the pad sample it reads is younger when its frame reaches the screen.
 - **Mechanism.** The package's `update_boundary` (section 9.5) calls `sr_enhancement_update_begin()` on every update
   while 60 FPS game logic is on. Only in a run whose line carries `pad=late` does the call do anything: the runtime
   keeps the host cost of the last 64 updates, measured from the end of the update's hold (its boundary when it was not
-  held) to its next display wait (`sched_vblank_block`), and may hold an update. Once 30 updates in a row were
-  measured, an update reaching the boundary with more than its reserve left before the next VBLANK deadline waits there.
+  held) to its next display wait, and may hold an update. A display wait ends the update whether it blocks
+  (`sched_vblank_block`) or not: a `sceDisplayWaitVblank` inside the VBLANK interval, a callback wait whose callback
+  ran across a VBLANK, and a wait the runtime skips (`vblank_wait_test_first`, section 11.3.2.8, and `load=fast`,
+  section 11.3.10) end it too. The first flip wait ends measurement even when the stock
+  `sceDisplayWaitVblankStart` rejects it with `CAN_NOT_WAIT` (no block). An accepted skip ends measurement
+  before its 1 µs block lets another thread run. Both preserve the update's own cost and late verdict
+  (`test_a_skipped_wait_ends_the_late_pad_update_with_its_verdict` in `tools/test_enhancement_package.py`).
+  After 30 consecutive measurements, an update that reaches the boundary with more than its reserve left before
+  the next VBLANK deadline waits there.
   The reserve is the largest of those costs, a quarter of it again, and a 2 ms margin. The deadline is the next VBLANK
   on the host clock: the paced time left until it, moved to the host clock at the current speed, so it stays exact after
   a fast-forward span has put the paced clock ahead of the host's. It is never later than one VBLANK period after the
@@ -3786,10 +3908,12 @@ so the pad sample it reads is younger when its frame reaches the screen.
   sample when no guest call has been handed it yet. A refreshed sample's content is up to one hold newer than its
   `TimeStamp`: stamps stay monotonic, but a stamp no longer says when its content was polled. While no hold overruns,
   the guest computes the same update from the input it reads, and the number of updates, the number of controller
-  samples and every sample's timestamp are those of a run without it. A hold whose update then overruns its deadline
-  changes both counts: the next VBLANK latches its sample during the update's work, after the hold, so the update's
-  next read of two or more buffers returns two samples where a run without it returns one (a read of one buffer
-  returns the newest), and the update waits for the VBLANK after, so one update (and its frame) is lost.
+  samples and every sample's timestamp are those of a run without it. If another VBLANK latches input before the
+  next read, a read of two or more buffers can return an extra sample (a read of one returns the newest).
+  The planner judges lateness by the deadline alone. In package 16.0.0-pre1 a held overrun can skip the flip wait
+  when the counter shows a delivered edge. With delivery still pending and the counter zero, a permitted wait
+  blocks until the following edge (section 11.3.2.8). Both can be late. The verdict alone cannot establish
+  whether an update or a displayed frame was lost.
 - **VRAM bytes:** unchanged for the same input. A frame can show input from up to one period later than without it.
 - **Readbacks:** unchanged.
 - **Timing:** differs. A held update starts later in its period, by the hold, so the guest's system time read at its

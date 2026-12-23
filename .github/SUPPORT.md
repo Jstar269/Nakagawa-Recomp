@@ -1,7 +1,8 @@
 # Getting help
 
 Nakagawa Recomp is a small, early project run by one maintainer. This page tells you where to take each kind of
-question. Please don't share game files, decrypted files, private paths or personal data anywhere public.
+question. If a report or log is needed, review it and paste only the relevant, sanitized lines. Do not post
+full reports, full logs, saves, game files, decrypted files, private paths or personal data.
 
 ## Ask the community
 
@@ -11,7 +12,7 @@ question. Please don't share game files, decrypted files, private paths or perso
 | Category | Use it to |
 | --- | --- |
 | [Help](https://github.com/Jstar269/nakagawa-recomp/discussions/categories/help) | Ask a question when you're stuck setting up the player or building a game. Mark the answer that fixed it. |
-| [Compatibility reports](https://github.com/Jstar269/nakagawa-recomp/discussions/categories/compatibility-reports) | Say how far a game gets in the player and what goes wrong. One thread per game. |
+| [Compatibility reports](https://github.com/Jstar269/nakagawa-recomp/discussions/categories/compatibility-reports) | Talk about a game with other players. To report how far it gets, use the [game report form](https://github.com/Jstar269/Nakagawa-Recomp/issues/new?template=game_report.yml). |
 | [Ideas](https://github.com/Jstar269/nakagawa-recomp/discussions/categories/ideas) | Pitch an idea for the player or a feature you'd like to see. |
 | [Show and tell](https://github.com/Jstar269/nakagawa-recomp/discussions/categories/show-and-tell) | Share screenshots, clips and setups running in Nakagawa. |
 
@@ -20,7 +21,8 @@ question. Please don't share game files, decrypted files, private paths or perso
 | You want to | Go to |
 | --- | --- |
 | Set the player up or build it | [`docs/SETUP.md`](../docs/SETUP.md) and [`docs/YOUR_OWN_GAMES.md`](../docs/YOUR_OWN_GAMES.md), then [Help](https://github.com/Jstar269/nakagawa-recomp/discussions/categories/help) if you're still stuck |
-| Know whether a game works | [`docs/COMPATIBILITY.md`](../docs/COMPATIBILITY.md) and [Compatibility reports](https://github.com/Jstar269/nakagawa-recomp/discussions/categories/compatibility-reports) |
+| Know whether a game works | [`docs/COMPATIBILITY.md`](../docs/COMPATIBILITY.md) and [player conversations in Discussions](https://github.com/Jstar269/nakagawa-recomp/discussions/categories/compatibility-reports) |
+| Report how far a game gets | [Game report form](https://github.com/Jstar269/Nakagawa-Recomp/issues/new?template=game_report.yml), after searching [open issues](https://github.com/Jstar269/nakagawa-recomp/issues) for the game |
 | Fix a Windows build problem | [Windows host pitfalls](../docs/SETUP.md#windows-host-pitfalls) |
 | Find a barrier, or say something is hard to use | [Accessibility barrier form](https://github.com/Jstar269/nakagawa-recomp/issues/new?template=accessibility.yml), and [`ACCESSIBILITY.md`](../ACCESSIBILITY.md) |
 | Report a bug | [Bug report form](https://github.com/Jstar269/nakagawa-recomp/issues/new?template=bug_report.yml), after searching [open issues](https://github.com/Jstar269/nakagawa-recomp/issues) |

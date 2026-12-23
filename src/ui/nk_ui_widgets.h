@@ -26,6 +26,14 @@ void nk_ui_register_button(NkUi *ui, NkUiId id, uint32_t flags);
    disabled, pointer-only or in another focus scope. */
 void nk_ui_register_button_between(NkUi *ui, NkUiId id, uint32_t flags, NkUiId up,
                                    NkUiId down);
+/* After `id` registers this frame, names where a left and a right move from it land (0: the
+   nearest control that way, as usual), on the same terms as up and down above: two columns
+   of rows pair a row with the one beside it even where a wrapped name sets them unevenly. */
+void nk_ui_focus_beside(NkUi *ui, NkUiId id, NkUiId left, NkUiId right);
+/* After `id` registers this frame, names an element around it, such as its card, that focus
+   moved to `id` brings into view with it: the whole element where the window allows, else `id`
+   and as much of the element above it as fits (#4521). A click shows `id` alone. */
+void nk_ui_focus_shows(NkUi *ui, NkUiId id, NkUiId context);
 bool nk_ui_button_focused(const NkUi *ui, NkUiId id);
 /* The pointer is over control `id` and was the last input (a key or a pad button
    hides hover until the pointer moves). A control under a dialog, or a disabled
@@ -58,6 +66,19 @@ void nk_ui_button_configuration(const NkUi *ui, uint32_t flags,
    it fits its label (no NK_UI_BUTTON_GROW room), at the current text size. A
    screen that gives buttons a fixed column sizes the column from it. */
 float nk_ui_button_width(NkUi *ui, const char *label, uint32_t flags);
+
+/* The label ends in the state word. Pass NULL for just ON or OFF. Rows that
+   already own focus and activation add only the contents, never a second stop. */
+#define NK_UI_TOGGLE_WIDTH 46.0f
+float nk_ui_toggle_width(NkUi *ui, const char *label);
+void nk_ui_toggle_content(NkUi *ui, NkUiId id, const char *label, bool on, bool disabled);
+bool nk_ui_toggle(NkUi *ui, NkUiId id, const char *label, bool on, uint32_t flags);
+bool nk_ui_toggle_between(NkUi *ui, NkUiId id, const char *label, bool on, uint32_t flags,
+                          NkUiId up, NkUiId down);
+/* Names what switch id stands for, just before the switch in every frame, where one id serves
+   several things (a row of a paged list). When the subject changes the switch is drawn at its
+   end at once: another cheat's state is not a change to slide to. */
+void nk_ui_toggle_subject(NkUi *ui, NkUiId id, uint32_t subject);
 
 /* A stable child id for the k-th part of component `id`. */
 NkUiId nk_ui_child_id(NkUiId id, uint32_t k);
@@ -227,6 +248,11 @@ typedef struct {
    instead, and a tap on it does what the action's key does (nk_ui_prompt_tap). */
 void nk_ui_prompt_bar(NkUi *ui, NkUiId id, const char *hint,
                       const NkUiPromptItem *items, size_t count);
+/* Whether `hint` fits on the prompt bar's one line beside these prompts, at the current text
+   size and window. A screen whose hint would end in an ellipsis there can show it on its own
+   page instead (#5002). An empty hint fits. */
+bool nk_ui_prompt_bar_hint_fits(NkUi *ui, const char *hint, const NkUiPromptItem *items,
+                                size_t count);
 
 /* The input chip text for the current prompt style. */
 const char *nk_ui_input_label(NkUiPromptStyle style);

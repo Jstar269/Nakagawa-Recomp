@@ -86,9 +86,12 @@ cited section has the rest of the rule.
 - One branch per pull request, named for its topic (`docs/...`, `fix/...`, `lle/...`, `oracle/...`) with a date or issue
   suffix. Leave other people's unmerged work alone.
 - By default, stop and report after a bounded implementation, its tests, or its pull request.
-- Honor existing claims. Open `good first issue` tasks are reserved for contributors. A maintainer's agent takes an
-  unclaimed one only when the maintainer names that specific task in the current turn. For a tracker with several
-  tasks, the maintainer names the individual line.
+- Honor existing claims: an issue with a comment taking it, an assignee or a linked pull request is never taken. Open
+  `good first issue` tasks are reserved for contributors. A maintainer's agent takes an unclaimed one only when the
+  maintainer names that specific task in the current turn. For a tracker with several tasks, the maintainer names the
+  individual line. Exception: from 7 days before a milestone's release date, which is the milestone's due date on
+  GitHub, the maintainer's agents may take an unclaimed one on that milestone without the maintainer naming it. A
+  milestone with no due date has no such window.
 - **Approval.** An approval covers an action only when the maintainer names it, or says yes to a list in the message
   being answered that named it. It covers the actions the maintainer accepted and nothing else. Generic requests to
   finish, ship, publish, integrate or do everything approve nothing and expand no mission authority.

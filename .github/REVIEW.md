@@ -69,7 +69,7 @@ runtime, an interpreter floor, and HLE, moving toward low-level emulation.
 - Missing `Signed-off-by:` on any commit. A DCO sign-off is optional for every contributor
   (`docs/DCO_POLICY.md` section 4); an unticked template box is a question for the author, not a finding.
 - Merge commits from `main` into a PR branch; shared branches are not rebased or force-pushed.
-- Fail-closed public stubs such as `iso_unavailable.c` and `pgd_unavailable.c`. Do not infer behavior from a filename: `src/rt/audio_sdl3.c` is the active public-safe SDL3 host-audio
+- Fail-closed public stubs such as `iso_unavailable.c`. Do not infer behavior from a filename: `src/rt/audio_sdl3.c` is the active public-safe SDL3 host-audio
   backend, not a stub.
 - Formatting-only differences already enforced by `.clang-format`, Ruff, or markdownlint.
 - Edits to generated `build/<game>/*_recomp_*.c`; those files are never committed. Flag
@@ -107,7 +107,7 @@ Authors, human or agent, check these before requesting review; reviewers flag th
 - **Linux native builds.** Native code and selftests build and link on hosted Linux with and without SDL3: no
   Windows-only library, and `-lm` wherever `<math.h>` is used (`native-core-tests`, `portable-core-objects`).
 - **Markdown tables.** A blank line before and after, and one column style in every row, such as `| a | b |` over
-  `| --- | --- |` (markdownlint MD058 and MD060; `npx --yes markdownlint-cli2@0.24.1 <file>`).
+  `| --- | --- |` (markdownlint MD058 and MD060; `npx --yes markdownlint-cli2@0.25.0 <file>`).
 - **Local-path words.** `tools/publish_audit.py` reports `LOCAL_PATH` for user-profile and temporary-directory
   paths and for the cloud-folder product name anywhere in tracked text, docstrings and comments included. Describe
   them in words, or split the literal the way `publish_audit.py` does.

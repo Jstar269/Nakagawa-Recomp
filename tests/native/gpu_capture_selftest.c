@@ -209,7 +209,8 @@ int main(void) {
     }
     /* Surface-format pick (issue #884): VK_INCOMPLETE (5) is a success code, so the first 32
      * formats of a 40-format surface still count; BGRA8 UNORM (44) wins when present, then
-     * RGBA8 UNORM (37), else entry 0; zero formats, NULL lists and failed queries are refused. */
+     * RGBA8 UNORM (37), then the sRGB ones (#4545); zero formats, NULL lists and failed queries
+     * are refused. */
     {
         enum { FMT_R8G8B8A8_UNORM = 37, FMT_BGRA8_UNORM = 44 };
         enum { RES_SUCCESS = 0, RES_INCOMPLETE = 5, RES_OUT_OF_HOST_MEMORY = -1 };
@@ -233,12 +234,217 @@ int main(void) {
         assert(sdl3vk_pick_surface_format(RES_SUCCESS, 2, srgb_first) == 1);
         assert(sdl3vk_pick_surface_format(RES_SUCCESS, 3, wide_first) == 2);
         assert(sdl3vk_pick_surface_format(RES_SUCCESS, 4, wide_first) == 3);
-        assert(sdl3vk_pick_surface_format(RES_SUCCESS, 2, no_8bit_unorm) == 0);
+        /* #4545: the half float the presenter cannot draw the HUD or pause menu into is never
+         * taken; B8G8R8A8_SRGB is (it was entry 0 before). */
+        assert(sdl3vk_pick_surface_format(RES_SUCCESS, 2, no_8bit_unorm) == 1);
         assert(sdl3vk_pick_surface_format(RES_INCOMPLETE, 2, no_bgra) == 0);
         assert(sdl3vk_pick_surface_format(RES_SUCCESS, 0, two_bgra) == -1); /* zero count */
         assert(sdl3vk_pick_surface_format(RES_INCOMPLETE, 0, two_bgra) == -1);
         assert(sdl3vk_pick_surface_format(RES_SUCCESS, 2, NULL) == -1);
         assert(sdl3vk_pick_surface_format(RES_OUT_OF_HOST_MEMORY, 4, two_bgra) == -1);
+    }
+    /* The swapchain pair (issue #4545): only the four 8-bit formats the frame blit, the HUD and
+     * pause-overlay copies and the UI pass draw into, with their channel order, in the sRGB
+     * non-linear colour space, with BLIT_DST, TRANSFER_SRC/DST and COLOR_ATTACHMENT. UNORM before
+     * sRGB, BGRA before RGBA; anything else (10-bit, float, single-channel, integer, unknown, a
+     * wide-gamut or HDR colour space, missing features) is never taken, and with nothing usable
+     * the pick is -2. Every entry is read. */
+    {
+        enum { F_R8 = 9, F_R8_SRGB = 15, F_RGBA8 = 37, F_RGBA8_UINT = 41, F_RGBA8_SRGB = 43,
+               F_BGRA8 = 44, F_BGRA8_SRGB = 50, F_A8B8G8R8 = 51, F_A2R10 = 58, F_A2B10 = 64,
+               F_RGBA16 = 91, F_RGBA16F = 97, F_422 = 1000156000 };
+        enum { CS_SRGB = 0, CS_P3 = 1000104001, CS_EXT_LINEAR = 1000104002,
+               CS_HDR10 = 1000104008 };
+        const unsigned ALL = SDL3VK_SWAP_FORMAT_FEATURES;
+        assert(ALL == (0x800u | 0x8000u | 0x4000u | 0x80u));
+        int rgba = -1, srgb = -1;
+        assert(sdl3vk_swap_format_order(F_BGRA8, &rgba, &srgb) == 1 && rgba == 0 && srgb == 0);
+        assert(sdl3vk_swap_format_order(F_RGBA8, &rgba, &srgb) == 1 && rgba == 1 && srgb == 0);
+        assert(sdl3vk_swap_format_order(F_BGRA8_SRGB, &rgba, &srgb) == 1 && rgba == 0 && srgb == 1);
+        assert(sdl3vk_swap_format_order(F_RGBA8_SRGB, &rgba, &srgb) == 1 && rgba == 1 && srgb == 1);
+        assert(sdl3vk_swap_format_order(F_BGRA8, NULL, NULL) == 1);
+        static const int never[] = { 0, -1, F_R8, F_R8_SRGB, F_RGBA8_UINT, F_A8B8G8R8, F_A2R10,
+                                     F_A2B10, F_RGBA16, F_RGBA16F, F_422, 84, 1000156001 };
+        for (size_t i = 0; i < sizeof never / sizeof never[0]; i++) {
+            rgba = srgb = -1;
+            assert(sdl3vk_swap_format_order(never[i], &rgba, &srgb) == 0);
+            assert(rgba == -1 && srgb == -1);
+        }
+
+        int cs[48];
+        unsigned feat[48];
+        for (int i = 0; i < 48; i++) { cs[i] = CS_SRGB; feat[i] = ALL; }
+        /* Only sRGB formats: B8G8R8A8_SRGB, before R8G8B8A8_SRGB wherever it is listed. */
+        static const int only_srgb[] = { F_BGRA8_SRGB, F_RGBA8_SRGB };
+        static const int only_srgb_rgba_first[] = { F_RGBA8_SRGB, F_BGRA8_SRGB };
+        assert(sdl3vk_pick_surface_pair(0, 2, only_srgb, cs, feat) == 0);
+        assert(sdl3vk_pick_surface_pair(0, 2, only_srgb_rgba_first, cs, feat) == 1);
+        assert(sdl3vk_pick_surface_pair(0, 1, only_srgb_rgba_first, cs, feat) == 0);
+        /* Only a 10-bit format, or only wide ones: nothing the presenter can draw into. */
+        static const int only_10bit[] = { F_A2B10 };
+        static const int only_wide[] = { F_A2B10, F_A2R10, F_RGBA16F, F_RGBA16 };
+        assert(sdl3vk_pick_surface_pair(0, 1, only_10bit, cs, feat) == -2);
+        assert(sdl3vk_pick_surface_pair(0, 4, only_wide, cs, feat) == -2);
+        /* A 10-bit or float UNORM never wins over an sRGB format the overlay can be copied into
+         * (the review's [50,64] and [50,97]). */
+        static const int srgb_then_10bit[] = { F_BGRA8_SRGB, F_A2B10 };
+        static const int srgb_then_float[] = { F_BGRA8_SRGB, F_RGBA16F };
+        assert(sdl3vk_pick_surface_pair(0, 2, srgb_then_10bit, cs, feat) == 0);
+        assert(sdl3vk_pick_surface_pair(0, 2, srgb_then_float, cs, feat) == 0);
+        /* BGRA before RGBA, UNORM before sRGB. */
+        static const int rgba_then_bgra[] = { F_RGBA8, F_BGRA8 };
+        static const int rgba_unorm_then_bgra_srgb[] = { F_BGRA8_SRGB, F_RGBA8 };
+        assert(sdl3vk_pick_surface_pair(0, 2, rgba_then_bgra, cs, feat) == 1);
+        assert(sdl3vk_pick_surface_pair(0, 2, rgba_unorm_then_bgra_srgb, cs, feat) == 1);
+        /* Unknown, single-channel and integer formats listed first are passed over (the review's
+         * [50,9], [50,15], [50,41], [97,84]). */
+        static const int unknown_first[] = { F_422, F_R8, F_RGBA8_UINT, F_R8_SRGB, F_BGRA8_SRGB };
+        static const int srgb_then_r8[] = { F_BGRA8_SRGB, F_R8 };
+        static const int srgb_then_r8_srgb[] = { F_BGRA8_SRGB, F_R8_SRGB };
+        static const int srgb_then_uint[] = { F_BGRA8_SRGB, F_RGBA8_UINT };
+        static const int float_then_unknown[] = { F_RGBA16F, 84 };
+        assert(sdl3vk_pick_surface_pair(0, 5, unknown_first, cs, feat) == 4);
+        assert(sdl3vk_pick_surface_pair(0, 4, unknown_first, cs, feat) == -2);
+        assert(sdl3vk_pick_surface_pair(0, 2, srgb_then_r8, cs, feat) == 0);
+        assert(sdl3vk_pick_surface_pair(0, 2, srgb_then_r8_srgb, cs, feat) == 0);
+        assert(sdl3vk_pick_surface_pair(0, 2, srgb_then_uint, cs, feat) == 0);
+        assert(sdl3vk_pick_surface_pair(0, 2, float_then_unknown, cs, feat) == -2);
+        /* The colour-space half of the pair: the same format in a wide-gamut, linear or HDR
+         * colour space is passed over for SRGB_NONLINEAR, even an sRGB format's. */
+        static const int same_three[] = { F_BGRA8, F_BGRA8, F_BGRA8_SRGB };
+        int wide_cs[3] = { CS_EXT_LINEAR, CS_HDR10, CS_SRGB };
+        assert(sdl3vk_pick_surface_pair(0, 3, same_three, wide_cs, feat) == 2);
+        int p3_then_srgb[3] = { CS_P3, CS_SRGB, CS_SRGB };
+        assert(sdl3vk_pick_surface_pair(0, 3, same_three, p3_then_srgb, feat) == 1);
+        int all_hdr[3] = { CS_HDR10, CS_HDR10, CS_P3 };
+        assert(sdl3vk_pick_surface_pair(0, 3, same_three, all_hdr, feat) == -2);
+        /* The features: each required bit missing passes the entry over; extra bits do not. */
+        static const unsigned need[] = { 0x800u, 0x8000u, 0x4000u, 0x80u };
+        static const int bgra_then_rgba[] = { F_BGRA8, F_RGBA8 };
+        for (size_t k = 0; k < sizeof need / sizeof need[0]; k++) {
+            unsigned lacking[2] = { ALL & ~need[k], ALL };
+            assert(sdl3vk_pick_surface_pair(0, 2, bgra_then_rgba, cs, lacking) == 1);
+            unsigned only_lacking[1] = { (ALL & ~need[k]) | 0x1u };
+            assert(sdl3vk_pick_surface_pair(0, 1, bgra_then_rgba, cs, only_lacking) == -2);
+        }
+        unsigned extra[1] = { 0xFFFFFFFFu };
+        assert(sdl3vk_pick_surface_pair(0, 1, bgra_then_rgba, cs, extra) == 0);
+        /* Every entry is read: a usable entry past 32 is found. */
+        int big[48];
+        for (int i = 0; i < 48; i++) big[i] = F_A2B10;
+        big[45] = F_BGRA8;
+        assert(sdl3vk_pick_surface_pair(5, 48, big, cs, feat) == 45);
+        /* Part of a longer list (VK_INCOMPLETE, 5): a usable UNORM pair in it is taken, BGRA
+         * before RGBA, and before an sRGB pair listed first; the sRGB fallback and the refusal
+         * are never decided from it (-3), since an unread entry may be a UNORM pair (the
+         * review's [50] of [50,44] and [64] of [64,44]). The same lists whole (0) decide them. */
+        static const int srgb_then_rgba[] = { F_BGRA8_SRGB, F_RGBA8, F_BGRA8 };
+        assert(sdl3vk_pick_surface_pair(5, 2, srgb_then_rgba, cs, feat) == 1);
+        assert(sdl3vk_pick_surface_pair(5, 3, srgb_then_rgba, cs, feat) == 2);
+        assert(sdl3vk_pick_surface_pair(5, 2, srgb_then_float, cs, feat) == -3);
+        assert(sdl3vk_pick_surface_pair(5, 2, only_srgb, cs, feat) == -3);
+        assert(sdl3vk_pick_surface_pair(5, 1, only_10bit, cs, feat) == -3);
+        assert(sdl3vk_pick_surface_pair(0, 1, only_10bit, cs, feat) == -2);
+        assert(sdl3vk_pick_surface_pair(5, 3, same_three, all_hdr, feat) == -3);
+        {
+            /* A UNORM pair the presenter cannot use (a missing feature) is not a UNORM pick. */
+            unsigned lacking_unorm[2] = { ALL & ~0x800u, ALL };
+            static const int unorm_then_srgb[] = { F_BGRA8, F_BGRA8_SRGB };
+            assert(sdl3vk_pick_surface_pair(5, 2, unorm_then_srgb, cs, lacking_unorm) == -3);
+            assert(sdl3vk_pick_surface_pair(0, 2, unorm_then_srgb, cs, lacking_unorm) == 1);
+        }
+        /* The image usages the swapchain is made with: TRANSFER_DST and COLOR_ATTACHMENT. */
+        assert(SDL3VK_SWAP_IMAGE_USAGE == (0x2u | 0x10u));
+        /* Refusals. */
+        assert(sdl3vk_pick_surface_pair(-1, 2, only_srgb, cs, feat) == -1);
+        assert(sdl3vk_pick_surface_pair(0, 0, only_srgb, cs, feat) == -1);
+        assert(sdl3vk_pick_surface_pair(0, 2, NULL, cs, feat) == -1);
+        assert(sdl3vk_pick_surface_pair(0, 2, only_srgb, NULL, feat) == -1);
+        assert(sdl3vk_pick_surface_pair(0, 2, only_srgb, cs, NULL) == -1);
+
+        assert(strcmp(sdl3vk_surface_format_name(F_BGRA8), "B8G8R8A8_UNORM") == 0);
+        assert(strcmp(sdl3vk_surface_format_name(F_422), "G8B8G8R8_422_UNORM") == 0);
+        assert(sdl3vk_surface_format_name(84) == NULL);
+        assert(strcmp(sdl3vk_surface_color_space_name(CS_HDR10), "HDR10_ST2084") == 0);
+        assert(sdl3vk_surface_color_space_name(777) == NULL);
+
+        /* The line: none for a UNORM pick or a failed query. */
+        char line[2048];
+        assert(sdl3vk_surface_format_line(rgba_then_bgra, cs, feat, 2, 1, 1, 0, line,
+                                          sizeof(line)) == 0 && line[0] == '\0');
+        assert(sdl3vk_surface_format_line(rgba_then_bgra, cs, feat, 2, 1, 0, 0, line,
+                                          sizeof(line)) == 0 && line[0] == '\0');
+        assert(sdl3vk_surface_format_line(only_srgb, cs, feat, 2, 1, -1, 0, line,
+                                          sizeof(line)) == 0);
+        assert(sdl3vk_surface_format_line(only_srgb, cs, feat, 2, 1, 2, 0, line,
+                                          sizeof(line)) == 0);
+        assert(sdl3vk_surface_format_line(NULL, cs, feat, 2, 1, 0, 0, line, sizeof(line)) == 0);
+        /* An sRGB pick: what was taken, and every pair offered with why it was not. */
+        static const int mixed[] = { F_A2B10, F_BGRA8_SRGB, F_BGRA8, F_RGBA8_SRGB };
+        int mixed_cs[4] = { CS_SRGB, CS_SRGB, CS_HDR10, CS_SRGB };
+        int n = sdl3vk_surface_format_line(mixed, mixed_cs, feat, 4, 1, 1, 0, line, sizeof(line));
+        assert(n == (int)strlen(line));
+        assert(strcmp(line, "sdl3vk: swapchain created with B8G8R8A8_SRGB/SRGB_NONLINEAR (entry 2): "
+                            "no surface entry is a B8G8R8A8_UNORM or R8G8B8A8_UNORM the presenter "
+                            "can draw into, so the game picture and the in-game UI drawn over it "
+                            "(dialogs, notices) are sRGB-encoded twice and look too light; the "
+                            "pause menu and the HUD look as drawn; the surface offers 4: "
+                            "A2B10G10R10_UNORM_PACK32/"
+                            "SRGB_NONLINEAR (format not drawable), B8G8R8A8_SRGB/SRGB_NONLINEAR "
+                            "(taken), B8G8R8A8_UNORM/HDR10_ST2084 (colour space), "
+                            "R8G8B8A8_SRGB/SRGB_NONLINEAR") == 0);
+        n = sdl3vk_surface_format_line(only_srgb, cs, feat, 2, 1, 0, 1, line, sizeof(line));
+        {
+            const char *head = "sdl3vk: swapchain recreated with B8G8R8A8_SRGB/SRGB_NONLINEAR "
+                               "(entry 1): ";
+            assert(n == (int)strlen(line) && strncmp(line, head, strlen(head)) == 0);
+            assert(strstr(line, "; the surface offers 2: B8G8R8A8_SRGB/SRGB_NONLINEAR (taken), "
+                                "R8G8B8A8_SRGB/SRGB_NONLINEAR") != NULL);
+        }
+        /* No usable pair, from a list that grew while it was read. */
+        static const int refused[] = { F_422, F_RGBA8, F_A2B10, 12345 };
+        int refused_cs[4] = { CS_SRGB, CS_SRGB, CS_SRGB, 777 };
+        unsigned refused_feat[4] = { 0, ALL & ~0x800u, 0, 0 };
+        n = sdl3vk_surface_format_line(refused, refused_cs, refused_feat, 4, 0, -2, 1, line,
+                                       sizeof(line));
+        assert(n == (int)strlen(line));
+        assert(strcmp(line, "sdl3vk: no swapchain: no surface entry read is a format the presenter "
+                            "can draw the game, the pause menu and the HUD into (B8G8R8A8 or "
+                            "R8G8B8A8, UNORM or SRGB, in SRGB_NONLINEAR, with blit, copy and "
+                            "colour-attachment features); the first 4 entries of more the surface "
+                            "offers: G8B8G8R8_422_UNORM/SRGB_NONLINEAR (format not drawable), "
+                            "R8G8B8A8_UNORM/SRGB_NONLINEAR (missing features 0x800), "
+                            "A2B10G10R10_UNORM_PACK32/SRGB_NONLINEAR (format not drawable), "
+                            "VkFormat12345/VkColorSpaceKHR777 (format not drawable)") == 0);
+        /* A list that kept growing and holds no UNORM pair in the part read: no pick from it. */
+        static const int partial[] = { F_BGRA8_SRGB, F_A2B10 };
+        assert(sdl3vk_pick_surface_pair(5, 2, partial, cs, feat) == -3);
+        n = sdl3vk_surface_format_line(partial, cs, feat, 2, 0, -3, 1, line, sizeof(line));
+        assert(n == (int)strlen(line));
+        assert(strcmp(line, "sdl3vk: no swapchain: the surface's format list grew while it was "
+                            "read, and no entry read is a B8G8R8A8_UNORM or R8G8B8A8_UNORM the "
+                            "presenter can draw into; an sRGB fallback or a refusal is not decided "
+                            "from part of the list; the first 2 entries of more the surface "
+                            "offers: B8G8R8A8_SRGB/SRGB_NONLINEAR, A2B10G10R10_UNORM_PACK32/"
+                            "SRGB_NONLINEAR (format not drawable)") == 0);
+        /* The review's long list: 32 sRGB entries and a 10-bit one. The whole line is sized
+         * and written; a short buffer gets a NUL-terminated prefix and the whole length. */
+        int long_list[33];
+        for (int i = 0; i < 32; i++) long_list[i] = F_BGRA8_SRGB;
+        long_list[32] = F_A2B10;
+        assert(sdl3vk_pick_surface_pair(0, 33, long_list, cs, feat) == 0);
+        assert(sdl3vk_pick_surface_pair(5, 33, long_list, cs, feat) == -3);
+        const int want = sdl3vk_surface_format_line(long_list, cs, feat, 33, 1, 0, 0, NULL, 0);
+        assert(want > 1000 && want < (int)sizeof(line));
+        n = sdl3vk_surface_format_line(long_list, cs, feat, 33, 1, 0, 0, line, sizeof(line));
+        assert(n == want && (int)strlen(line) == want);
+        assert(strstr(line, "; the surface offers 33: B8G8R8A8_SRGB/SRGB_NONLINEAR (taken), "
+                            "B8G8R8A8_SRGB/SRGB_NONLINEAR, ") != NULL);
+        const char *tail = ", A2B10G10R10_UNORM_PACK32/SRGB_NONLINEAR (format not drawable)";
+        assert(strcmp(line + want - strlen(tail), tail) == 0);
+        char tiny[16];
+        n = sdl3vk_surface_format_line(long_list, cs, feat, 33, 1, 0, 0, tiny, sizeof(tiny));
+        assert(n == want && strlen(tiny) == 15 && strncmp(tiny, line, 15) == 0);
     }
     /* F3 (#314): off, the performance HUD, off again; developer mode adds the profile HUD
      * between them, and a profile mode outside developer mode goes off. */
@@ -345,6 +551,38 @@ int main(void) {
         assert(PLAN_IS(p, 14, 0, 3811, 1080, 4, 0));
         p = sdl3vk_present_plan(INTEGER, 960, 272, 3840, 1080, 4096);
         assert(PLAN_IS(p, 480, 132, 2880, 816, 1, 1));
+        /* A display cutout (#4038): the picture is fitted beside the strip and kept off it.
+         * 1920x1080 with an 80-pixel strip at one short edge: Sharp fits 1840x1042 against it
+         * (prescale 4x), at either edge; Integer's 1440x816 already clears it and stays centred. */
+        const Sdl3VkInsets none = { 0, 0, 0, 0 }, left80 = { 80, 0, 0, 0 }, right80 = { 0, 0, 80, 0 };
+        p = sdl3vk_present_plan_inset(SHARP, 480, 272, 1920, 1080, left80, 4096);
+        assert(PLAN_IS(p, 80, 19, 1840, 1042, 4, 0));
+        p = sdl3vk_present_plan_inset(SHARP, 480, 272, 1920, 1080, right80, 4096);
+        assert(PLAN_IS(p, 0, 19, 1840, 1042, 4, 0));
+        p = sdl3vk_present_plan_inset(INTEGER, 480, 272, 1920, 1080, left80, 4096);
+        assert(PLAN_IS(p, 240, 132, 1440, 816, 1, 1));
+        /* 21:9 (2520x1080) with a 90-pixel strip: the 632-column Fill picture, 2509 wide without
+         * it, is 2430x1045 beside it. */
+        p = sdl3vk_present_plan_inset(BILINEAR, 632, 272, 2520, 1080,
+                                      (Sdl3VkInsets){ 90, 0, 0, 0 }, 4096);
+        assert(PLAN_IS(p, 90, 17, 2430, 1045, 1, 0));
+        /* A strip along a long edge: the picture shrinks to the height left and clears it. */
+        p = sdl3vk_present_plan_inset(SHARP, 480, 272, 1920, 1080, (Sdl3VkInsets){ 0, 60, 0, 0 }, 4096);
+        assert(p.y >= 60 && p.y + p.h <= 1080 && p.h == 1020 && p.w == 1800);
+        /* No strip, and negative strips, place it as before; so do strips that leave no area. */
+        const Sdl3VkInsets kept[] = { none, { -5, -5, -5, -5 } };
+        for (size_t i = 0; i < sizeof kept / sizeof kept[0]; i++)
+            for (int m = 0; m < 3; m++)
+                for (int dw = 1; dw <= 4000; dw += 97)
+                    for (int dh = 1; dh <= 2400; dh += 89) {
+                        const Sdl3VkPresentPlan a = sdl3vk_present_plan(modes[m], 632, 272, dw, dh, 4096);
+                        p = sdl3vk_present_plan_inset(modes[m], 632, 272, dw, dh, kept[i], 4096);
+                        assert(PLAN_IS(p, a.x, a.y, a.w, a.h, a.prescale, a.nearest));
+                    }
+        p = sdl3vk_present_plan_inset(SHARP, 480, 272, 1920, 1080, (Sdl3VkInsets){ 960, 0, 960, 0 }, 4096);
+        assert(PLAN_IS(p, 7, 0, 1905, 1080, 4, 0));
+        p = sdl3vk_present_plan_inset(SHARP, 480, 272, 1920, 1080, (Sdl3VkInsets){ 0, 700, 0, 400 }, 4096);
+        assert(PLAN_IS(p, 7, 0, 1905, 1080, 4, 0));
         /* The rows a system screen keyboard must leave in view (#4003), as a window rectangle:
          * frame rows 224 to 272 of a 2400x1080 landscape picture (1905x1080 at x 247) are
          * window rows 889 to 1080 across the picture; at two pixels per point, half of that,

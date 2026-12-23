@@ -1030,5 +1030,476 @@ class CliBoundaryPinTests(unittest.TestCase):
         self.assertEqual(exc.format_boundary(""), "ANALYZER_IMPORT_TABLE_INVALID: : bad table")
 
 
+class _HighSegmentImage(_RelativePointerImage):
+    """A relative-pointer image that also maps the window at 0x10000000."""
+
+    def read_at_vaddr(self, address: int, size: int):
+        if 0x10000000 <= address < 0x10000000 + len(self.data):
+            return super().read_at_vaddr(address - 0x10000000 + self.base, size)
+        return super().read_at_vaddr(address, size)
+
+    def read_mapped_span(self, address: int, size: int):
+        if 0x10000000 <= address < 0x10000000 + len(self.data):
+            return super().read_at_vaddr(address - 0x10000000 + self.base, size)
+        return super().read_at_vaddr(address, size)
+
+
+class VariableExportEdgePinTests(unittest.TestCase):
+    def test_a_negative_read_size_is_unmapped_without_asking_the_image(self) -> None:
+        class AskingImage:
+            called = False
+
+            def read_at_vaddr(self, address: int, size: int) -> bytes:
+                AskingImage.called = True
+                return bytes(size) if size >= 0 else b""
+
+        self.assertIsNone(imports._read_mapped(AskingImage(), 0x1000, -1))
+        self.assertFalse(AskingImage.called)
+        self.assertFalse(imports._mapped_span(AskingImage(), 0x1000, -1))
+
+    def test_a_span_past_the_guest_space_is_unmapped_without_asking_the_image(self) -> None:
+        class AskingImage:
+            called = False
+
+            def read_at_vaddr(self, address: int, size: int) -> bytes:
+                AskingImage.called = True
+                return bytes(size)
+
+        self.assertIsNone(imports._read_mapped(AskingImage(), 0xFFFFFFF0, 0x20))
+        self.assertFalse(AskingImage.called)
+
+    def test_an_image_with_only_the_span_reader_is_used(self) -> None:
+        class SpanOnlyImage:
+            def read_mapped_span(self, address: int, size: int) -> bytes:
+                return b"SynthBytes"[:size]
+
+        self.assertEqual(imports._read_mapped(SpanOnlyImage(), 0x1000, 4), b"Synt")
+
+    def test_the_span_reader_wins_over_the_start_reader(self) -> None:
+        class BothReadersImage:
+            def read_mapped_span(self, address: int, size: int) -> bytes:
+                return b"SynthBytes"[:size]
+
+            def read_at_vaddr(self, address: int, size: int) -> bytes:
+                return b"WrongBytes"[:size]
+
+        self.assertEqual(imports._read_mapped(BothReadersImage(), 0x1000, 4), b"Synt")
+
+    def test_a_bytearray_read_is_returned_as_bytes(self) -> None:
+        class BytearrayImage:
+            def read_at_vaddr(self, address: int, size: int) -> bytearray:
+                return bytearray(b"SynthBytes"[:size])
+
+        result = imports._read_mapped(BytearrayImage(), 0x1000, 4)
+        self.assertIsInstance(result, bytes)
+        self.assertEqual(result, b"Synt")
+
+    def test_a_short_variable_entry_record_is_refused(self) -> None:
+        image = _variable_image([(2, 0x8000)])
+        with self.assertRaises(ValueError) as raised:
+            imports._variable_import_table(image, 0x40, bytes(20), 6, "SynthVariables", 1, lambda v: v)
+        self.assertTrue(str(raised.exception).startswith("truncated import stub entry at 0x00000040"))
+
+    def test_an_export_record_with_no_counts_is_skipped(self) -> None:
+        base, offset, table = 0x08800000, 0x100, 0x340
+        data = bytearray(0x1000)
+        struct.pack_into("<IHHBBHI", data, offset, base + 0x300, 0x0101, 0, 4, 0, 0, 0)
+        struct.pack_into("<IHHBBHI", data, offset + 16, base + 0x300, 0x0101, 0, 4, 0, 1, base + table)
+        data[0x300:0x309] = b"SynthLib\x00"
+        struct.pack_into("<II", data, table, 0x1001, 0x40)
+        image = _SectionImage(bytes(data), ".lib.ent", offset, 32)
+        self.assertEqual(imports.function_exports(image, {}), ((0x1001, 0x40),))
+
+    def test_an_export_table_pointer_of_zero_is_refused(self) -> None:
+        base, offset = 0x08800000, 0x100
+        data = bytearray(0x1000)
+        struct.pack_into("<IHHBBHI", data, offset, base + 0x300, 0x0101, 0, 4, 0, 1, 0)
+        data[0x300:0x309] = b"SynthLib\x00"
+
+        class ZeroMappingImage(_SectionImage):
+            def read_at_vaddr(self, address: int, size: int):
+                if address == 0:
+                    return bytes(size)
+                return super().read_at_vaddr(address, size)
+
+            def read_mapped_span(self, address: int, size: int):
+                if address == 0:
+                    return bytes(size)
+                return super().read_at_vaddr(address, size)
+
+        image = ZeroMappingImage(bytes(data), ".lib.ent", offset, 16)
+        with self.assertRaises(imports.ImportTableError) as raised:
+            imports.function_exports(image, {})
+        self.assertEqual(raised.exception.code, "ANALYZER_IMPORT_TABLE_INVALID")
+        self.assertEqual(str(raised.exception), "SynthLib export table at 0x00000000 leaves mapped input")
+
+    def test_a_lib_ent_section_without_size_yields_no_exports(self) -> None:
+        class NoSizeImage:
+            def sec(self, name: str):
+                return {"addr": 0x08800100} if name == ".lib.ent" else None
+
+            def read_at_vaddr(self, address: int, size: int):
+                return bytes(size)
+
+            def read_mapped_span(self, address: int, size: int):
+                return bytes(size)
+
+        self.assertEqual(imports.function_exports(NoSizeImage(), {}), ())
+        self.assertEqual(imports.variable_exports(NoSizeImage()), ())
+
+    def test_export_records_advance_by_the_declared_size(self) -> None:
+        base, offset, table1, table2 = 0x08800000, 0x100, 0x340, 0x380
+        data = bytearray(0x1000)
+        struct.pack_into("<IHHBBHI", data, offset, base + 0x300, 0x0101, 0, 6, 0, 1, base + table1)
+        struct.pack_into("<IHHBBHI", data, offset + 24, base + 0x300, 0x0101, 0, 4, 0, 1, base + table2)
+        data[0x300:0x309] = b"SynthLib\x00"
+        struct.pack_into("<II", data, table1, 0x1001, 0x40)
+        struct.pack_into("<II", data, table2, 0x2002, 0x80)
+        image = _SectionImage(bytes(data), ".lib.ent", offset, 40)
+        self.assertEqual(imports.function_exports(image, {}), ((0x1001, 0x40), (0x2002, 0x80)))
+
+    def test_export_trailing_partial_record_is_ignored(self) -> None:
+        base, offset, table = 0x08800000, 0x100, 0x340
+        data = bytearray(0x1000)
+        struct.pack_into("<IHHBBHI", data, offset, base + 0x300, 0x0101, 0, 4, 0, 1, base + table)
+        data[0x300:0x309] = b"SynthLib\x00"
+        struct.pack_into("<II", data, table, 0x1001, 0x40)
+        image = _SectionImage(bytes(data), ".lib.ent", offset, 24)
+        self.assertEqual(imports.function_exports(image, {}), ((0x1001, 0x40),))
+
+    def test_a_variable_reference_list_at_zero_is_refused(self) -> None:
+        data = bytearray(_variable_image([(2, 0x8000)]).data)
+        struct.pack_into("<I", data, 0x200, 0)
+
+        class ZeroMappingImage(_RelativePointerImage):
+            def read_at_vaddr(self, address: int, size: int):
+                if address < self.base:
+                    return bytes(size)
+                return super().read_at_vaddr(address, size)
+
+            def read_mapped_span(self, address: int, size: int):
+                if address < self.base:
+                    return bytes(size)
+                return super().read_at_vaddr(address, size)
+
+        image = ZeroMappingImage(bytes(data))
+        with self.assertRaises(imports.ImportTableError) as raised:
+            imports.variable_imports(image)
+        self.assertEqual(raised.exception.code, "ANALYZER_IMPORT_TABLE_INVALID")
+        self.assertEqual(str(raised.exception),
+                         "SynthVariables variable 0x51000001: reference list at 0x00000000 leaves mapped input")
+
+    def test_second_variable_stub_pair_uses_the_eight_byte_stride(self) -> None:
+        data = bytearray(_variable_image([(2, 0x8000)], num_variables=2).data)
+        struct.pack_into("<II", data, 0x208, 0x380, 0x51000002)
+        struct.pack_into("<II", data, 0x380, (2 << 26) | (0x8004 >> 2), 0)
+        image = _RelativePointerImage(bytes(data))
+        imported = imports.variable_imports(image)
+        self.assertEqual([(item.nid, item.references) for item in imported],
+                         [(0x51000001, (("word32", 0x08808000),)), (0x51000002, (("word32", 0x08808004),))])
+
+    def test_a_reference_site_keeps_the_reference_list_segment(self) -> None:
+        data = bytearray(_variable_image([(2, 0x8000)]).data)
+        struct.pack_into("<I", data, 0x200, 0x10000300)
+        image = _HighSegmentImage(bytes(data))
+        (imported,) = imports.variable_imports(image)
+        self.assertEqual(imported.references, (("word32", 0x10008000),))
+
+    def test_encode_name_refuses_non_bytes(self) -> None:
+        with self.assertRaises(TypeError) as raised:
+            imports._encode_import_library_name("SynthLib")
+        self.assertTrue(str(raised.exception).startswith("raw import-library name must be bytes"))
+
+    def test_guest_cstr_refuses_address_outside_guest_space(self) -> None:
+        class EndlessImage:
+            def read_at_vaddr(self, address: int, size: int) -> bytes:
+                return b"A" * size
+
+        with self.assertRaises(ValueError) as raised:
+            imports._read_guest_cstr(EndlessImage(), 0x100000000)
+        self.assertTrue(str(raised.exception).startswith("invalid guest string address:"))
+        with self.assertRaises(ValueError) as non_int:
+            imports._read_guest_cstr(EndlessImage(), "0x1000")
+        self.assertTrue(str(non_int.exception).startswith("invalid guest string address:"))
+
+    def test_guest_cstr_refuses_negative_max_bytes(self) -> None:
+        class EndlessImage:
+            def read_at_vaddr(self, address: int, size: int) -> bytes:
+                return b"A" * size
+
+        with self.assertRaises(ValueError) as raised:
+            imports._read_guest_cstr(EndlessImage(), 0x1000, max_bytes=-1)
+        self.assertTrue(str(raised.exception).startswith("max_bytes must be positive"))
+
+    def test_guest_cstr_refuses_a_wrapping_address(self) -> None:
+        class EndlessImage:
+            def read_at_vaddr(self, address: int, size: int) -> bytes:
+                return b"A" * size
+
+        with self.assertRaises(ValueError) as raised:
+            imports._read_guest_cstr(EndlessImage(), 0xFFFFFFFE, max_bytes=8)
+        self.assertTrue(str(raised.exception).startswith("guest string address wraps 32-bit address space"))
+
+    def test_toml_basic_string_refuses_non_string(self) -> None:
+        with self.assertRaises(TypeError) as raised:
+            imports._toml_basic_string(b"SynthLib")
+        self.assertTrue(str(raised.exception).startswith("TOML string value must be str"))
+
+    def test_toml_basic_string_escapes_non_ascii_and_quotes(self) -> None:
+        self.assertEqual(imports._toml_basic_string("caf\u00e9"), "\"caf\\u00e9\"")
+        self.assertEqual(imports._toml_basic_string('Synth"Lib'), "\"Synth\\\"Lib\"")
+
+    def test_decoder_reads_lowercase_percent_escapes(self) -> None:
+        self.assertEqual(imports.decode_import_library_name("Synth%2f%2a"), b"Synth/*")
+class _ModuleInfoImage:
+    """One mapped SceModuleInfo record and an optional libstub span, at a fixed base."""
+
+    def __init__(self, libstub, libstubend, span=b"", short_module_info=False, drop_entry_reads=0):
+        self.base = 0x08800000
+        self.libstub = libstub
+        self.libstubend = libstubend
+        self.span = span
+        self.short_module_info = short_module_info
+        self.drop_entry_reads = drop_entry_reads
+        self.entry_reads = 0
+
+    def sec(self, name):
+        if name == ".rodata.sceModuleInfo":
+            return {"addr": self.base, "size": 52}
+        return None
+
+    def read_at_vaddr(self, address, size):
+        if address == self.base:
+            if self.short_module_info:
+                return bytes(20)
+            record = bytes(44) + struct.pack("<2I", self.libstub, self.libstubend)
+            return record[:size]
+        start = address - (self.base + self.libstub)
+        if start == 0 and self.drop_entry_reads:
+            self.entry_reads += 1
+            if self.entry_reads > self.drop_entry_reads:
+                return None
+        if 0 <= start and start + size <= len(self.span):
+            return self.span[start:start + size]
+        return None
+
+    def read_mapped_span(self, address, size):
+        return self.read_at_vaddr(address, size)
+
+
+class _RelativeSectionImage(_RelativePointerImage):
+    """Section addresses stored relative to the base, like the entry pointers."""
+
+    def sec(self, name):
+        if name == ".rodata.sceModuleInfo":
+            return {"addr": self.base, "size": 52}
+        if name == ".sceStub.text":
+            return {"addr": 0x200, "size": 8}
+        if name == ".rodata.sceNid":
+            return {"addr": 0x300, "size": 4}
+        return None
+
+
+def _relative_section_image():
+    data = bytearray(0x10000)
+    entry, name, nid, stub = 0x40, 0x100, 0x300, 0x200
+    struct.pack_into("<HH28sI4I", data, 0, 0, 0x0101, b"SynthRel", 0x8000, 0, 0, entry, entry + 20)
+    struct.pack_into("<IHHBBHII", data, entry, name, 0x0101, 0x0009, 5, 0, 1, nid, stub)
+    data[name:name + 9] = b"SynthRel\0"
+    struct.pack_into("<I", data, nid, 0x22000001)
+    return _RelativeSectionImage(bytes(data))
+
+
+class WalkImportWindowsPinTests(unittest.TestCase):
+    """_walk_import_windows boundaries the layouts above never reach."""
+
+    def test_a_short_module_info_record_is_refused(self) -> None:
+        image = _ModuleInfoImage(0, 0, short_module_info=True)
+        with self.assertRaises(ValueError) as raised:
+            imports._walk_import_windows(image)
+        self.assertIn("truncated .rodata.sceModuleInfo", str(raised.exception))
+
+    def test_a_reversed_libstub_range_is_refused(self) -> None:
+        image = _ModuleInfoImage(0x60, 0x40)
+        with self.assertRaises(imports.ImportTableError) as raised:
+            imports._walk_import_windows(image)
+        self.assertEqual(raised.exception.code, "ANALYZER_IMPORT_TABLE_INVALID")
+        self.assertIn("libstub range 0x08800060..0x08800040 is reversed or unmapped", str(raised.exception))
+
+    def test_a_libstub_span_shorter_than_one_header_is_refused(self) -> None:
+        image = _ModuleInfoImage(0x40, 0x4A, bytes(10))
+        with self.assertRaises(imports.ImportTableError) as raised:
+            imports._walk_import_windows(image)
+        self.assertEqual(raised.exception.code, "ANALYZER_IMPORT_TABLE_INVALID")
+        self.assertIn("truncated import stub entry header at 0x08800040", str(raised.exception))
+
+    def test_an_unreadable_entry_span_is_refused(self) -> None:
+        entry = struct.pack("<IHHBBHII", 0x100, 0x0101, 9, 5, 0, 0, 0, 0)
+        image = _ModuleInfoImage(0x40, 0x54, entry, drop_entry_reads=1)
+        with self.assertRaises(ValueError) as raised:
+            imports._walk_import_windows(image)
+        self.assertIn("truncated import stub entry at 0x08800040", str(raised.exception))
+
+    def test_a_function_window_without_a_library_name_is_refused(self) -> None:
+        blob = build_import_elf([("SynthAlpha", [0x22000001])])
+        blob = _patch_entry_word(blob, 0, 0, "<I", 0)
+        with self.assertRaises(imports.ImportTableError) as raised:
+            imports.parse_imports(Elf(blob, base=0))
+        self.assertEqual(raised.exception.code, "ANALYZER_IMPORT_LIBRARY_NAME_UNMAPPED")
+        self.assertIn("has imports but a null library-name pointer", str(raised.exception))
+
+    def test_a_wrapping_nid_table_reads_as_address_arithmetic(self) -> None:
+        blob = build_import_elf([("SynthAlpha", [0x22000001])])
+        blob = _patch_entry_word(blob, 0, 12, "<I", 0xFFFFFFFC)
+        with self.assertRaises(imports.ImportTableError) as raised:
+            imports.parse_imports(Elf(blob, base=0))
+        self.assertEqual(raised.exception.code, "ANALYZER_IMPORT_TABLE_INVALID")
+        self.assertIn("import table address arithmetic exceeds 32-bit guest space", str(raised.exception))
+
+    def test_an_unmapped_nid_table_is_refused(self) -> None:
+        blob = build_import_elf([("SynthAlpha", [0x22000001])])
+        blob = _patch_entry_word(blob, 0, 12, "<I", 0x00100000)
+        with self.assertRaises(imports.ImportTableError) as raised:
+            imports.parse_imports(Elf(blob, base=0))
+        self.assertEqual(raised.exception.code, "ANALYZER_IMPORT_TABLE_INVALID")
+        self.assertIn("NID table at 0x00100000 (1 functions) leaves mapped input", str(raised.exception))
+
+    def test_a_misaligned_stub_span_is_refused(self) -> None:
+        blob = build_import_elf([("SynthAlpha", [0x22000001])])
+        first_sym = struct.unpack_from("<I", blob, _stub_entry_offset(blob, 0) + 16)[0]
+        blob = _patch_entry_word(blob, 0, 16, "<I", first_sym + 2)
+        with self.assertRaises(imports.ImportTableError) as raised:
+            imports.parse_imports(Elf(blob, base=0))
+        self.assertEqual(raised.exception.code, "ANALYZER_IMPORT_TABLE_INVALID")
+        self.assertIn("function stub span at 0x", str(raised.exception))
+        self.assertIn("(1 functions) is misaligned or leaves mapped input", str(raised.exception))
+
+
+class FunctionWindowsPinTests(unittest.TestCase):
+    """function_import_windows returns every window and a tuple of variable tables."""
+
+    def test_windows_come_back_in_table_order_with_a_tuple_of_tables(self) -> None:
+        blob = build_import_elf(PRIMARY)
+        windows, tables = imports.function_import_windows(Elf(blob, base=0))
+        self.assertIsInstance(windows, list)
+        self.assertIsInstance(tables, tuple)
+        self.assertEqual([window.library for window in windows], ["SynthAlpha", "SynthBeta", "SynthGamma"])
+        self.assertEqual([window.count for window in windows], [3, 1, 2])
+        self.assertEqual(tables, ())
+
+    def test_an_empty_window_keeps_its_null_placeholder_name(self) -> None:
+        nid = 0x11000001
+        blob = bytearray(build_interleaved_import_elf([("UnusedLibrary", 0, 0), ("SynthAlpha", 0, 1)], [nid]))
+        elf = Elf(bytes(blob), base=0)
+        header = elf.read_at_vaddr(elf.sec(".rodata.sceModuleInfo")["addr"], 52)
+        libstub = struct.unpack("<I", header[44:48])[0]
+        entry_offset = DATA_FILE_OFF + (libstub - BASE_VADDR)
+        struct.pack_into("<B", blob, entry_offset + 9, 0)
+        struct.pack_into("<I", blob, entry_offset, 0x00100000)
+        windows, _tables = imports.function_import_windows(Elf(bytes(blob), base=0))
+        self.assertEqual([(window.library, window.count) for window in windows],
+                         [("(null)", 0), ("SynthAlpha", 1)])
+
+    def test_relative_section_addresses_are_rebased_before_pairing(self) -> None:
+        stubs = imports.parse_imports(_relative_section_image())
+        self.assertEqual(stubs, {0x08800000 + 0x200: ("SynthRel", 0x22000001)})
+
+
+class VariableOnlySectionPinTests(unittest.TestCase):
+    """A variable-only table with section content still goes through the layout model."""
+
+    def test_a_variable_only_table_with_section_content_is_refused_by_the_layout(self) -> None:
+        class NonemptySectionImage(_RelativePointerImage):
+            def sec(self, name):
+                if name == ".sceStub.text":
+                    return {"addr": self.base + 0x40, "size": 8}
+                if name == ".rodata.sceNid":
+                    return {"addr": self.base + 0x40, "size": 4}
+                return super().sec(name)
+
+        image = NonemptySectionImage(_variable_image([(2, 0x8000)]).data)
+        with self.assertRaises(psp_import_table.ImportTableError) as raised:
+            imports.function_import_model(image)
+        self.assertEqual(raised.exception.code, "ANALYZER_IMPORT_TABLE_INVALID")
+        self.assertIn("import stub table has no function windows", str(raised.exception))
+
+
+class CliOutputPinTests(unittest.TestCase):
+    """main() prints sorted libraries and notes, and writes a sorted TOML map."""
+
+    def test_libraries_print_sorted_with_the_stub_and_library_counts(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="imports-cli-") as tmp:
+            path = Path(tmp) / "fixture.elf"
+            libs = [("SynthZeta", [0x22000009, 0x2200000A]), ("SynthAlpha", [0x22000001])]
+            path.write_bytes(build_import_elf(libs))
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+                rc = imports.main(["imports.py", str(path), "0x0"])
+            self.assertEqual(rc, 0)
+            lines = out.getvalue().splitlines()
+            self.assertEqual(lines, ["imports: 3 stubs across 2 libraries", "  SynthAlpha: 1", "  SynthZeta: 2"])
+            self.assertLess(out.getvalue().index("SynthAlpha"), out.getvalue().index("SynthZeta"))
+
+    def test_findings_print_as_notes(self) -> None:
+        blob, _expected = build_import_layout_elf(PRIMARY, nid_tail_words=1)
+        with tempfile.TemporaryDirectory(prefix="imports-cli-") as tmp:
+            path = Path(tmp) / "fixture.elf"
+            path.write_bytes(blob)
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+                rc = imports.main(["imports.py", str(path), "0x0"])
+            self.assertEqual(rc, 0)
+            self.assertIn("note: .rodata.sceNid has an unreferenced tail of 1 NID word", out.getvalue())
+
+    def test_the_toml_map_is_headered_quoted_and_sorted_by_stub(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="imports-cli-") as tmp:
+            path = Path(tmp) / "fixture.elf"
+            detached = [("SynthModuleTwo", [0x33000003]), ("SynthModuleOne", [0x33000001, 0x33000002])]
+            blob, _expected = build_import_layout_elf(PRIMARY, detached=detached)
+            path.write_bytes(blob)
+            toml_path = Path(tmp) / "out.toml"
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                rc = imports.main(["imports.py", str(path), "0x0", f"--toml={toml_path}"])
+            self.assertEqual(rc, 0)
+            lines = toml_path.read_text(encoding="ascii").splitlines()
+            self.assertEqual(lines[0], "# Import map emitted by tools/imports.py: stub address -> (library, NID).")
+            self.assertIn('lib = "SynthAlpha"', lines)
+            self.assertIn('lib = "SynthModuleOne"', lines)
+            stub_lines = [line for line in lines if line.startswith("stub = ")]
+            self.assertEqual(stub_lines, sorted(stub_lines))
+            _stubs, _findings = imports._import_model(Elf(blob, base=0))
+            stub_libs = [f'lib = "{_stubs[addr][0]}"' for addr in sorted(_stubs)]
+            self.assertEqual([line for line in lines if line.startswith("lib = ")], stub_libs)
+
+    def test_an_invalid_base_address_is_refused_with_the_project_prefix(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="imports-cli-") as tmp:
+            path = Path(tmp) / "fixture.elf"
+            path.write_bytes(build_import_elf([("SynthAlpha", [0x22000001])]))
+            err = io.StringIO()
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+                rc = imports.main(["imports.py", str(path), "0xZZ"])
+            self.assertEqual(rc, 2)
+            self.assertIn("imports: invalid base address: 0xZZ", err.getvalue())
+
+    def test_an_env_elf_request_without_the_environment_is_refused(self) -> None:
+        err = io.StringIO()
+        with unittest.mock.patch.dict(os.environ, {}, clear=True):
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+                rc = imports.main(["imports.py", "--env-elf", "0x0"])
+            self.assertEqual(rc, 2)
+        self.assertIn("imports: --env-elf was requested but GAME_ELF is not set", err.getvalue())
+
+    def test_a_refused_import_table_is_refused_with_the_project_prefix(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="imports-cli-") as tmp:
+            path = Path(tmp) / "fixture.elf"
+            path.write_bytes(build_import_elf([("SynthAlpha", [0x22000001])], corrupt="null_nid_table"))
+            err = io.StringIO()
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+                rc = imports.main(["imports.py", str(path), "0x0"])
+            self.assertEqual(rc, 2)
+            self.assertIn("imports: import entry at 0x", err.getvalue())
+            self.assertIn("functions but null NID table pointer", err.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main()

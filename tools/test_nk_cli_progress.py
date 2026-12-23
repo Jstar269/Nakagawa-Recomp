@@ -12,6 +12,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
 import struct
 import subprocess
 import sys
@@ -250,6 +251,29 @@ class NkCliProgressTests(unittest.TestCase):
         )
         self.assertEqual(rows[1]["message"], "Compiling part 3 of 4")
         self.assertEqual(rows[2]["message"], "Linking the package (4 of 4 parts compiled)")
+
+    def test_compile_progress_relay_survives_removed_progress_folder(self) -> None:
+        import nk_cli
+
+        with tempfile.TemporaryDirectory(prefix="nk_cli_compile_progress_") as temp:
+            events_path = Path(temp) / "events.jsonl"
+            progress_dir = Path(temp) / "nk-compile-progress"
+            progress_dir.mkdir()
+            progress_path = progress_dir / "compile-progress.jsonl"
+            reporter = nk_cli._BuildProgressReporter(events_path)
+            relay = nk_cli._CompileProgressRelay(reporter, progress_path, poll_seconds=0.01)
+            progress_path.write_text('{"completed": 0, "total": 4}\n', encoding="utf-8")
+            relay.drain()
+            shutil.rmtree(progress_dir)
+            relay.drain()
+            with relay:
+                pass
+            reporter.close()
+            rows = [json.loads(line) for line in events_path.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(
+            [(row["stage"], row["status"], row["completed"], row["total"]) for row in rows],
+            [("compile", "RUNNING", 0, 4)],
+        )
 
     def test_compile_load_notice_scales_with_the_share_of_the_pc(self) -> None:
         import nk_cli
@@ -509,6 +533,57 @@ class NkCliProgressTests(unittest.TestCase):
             row = json.loads(events_path.read_text(encoding="utf-8"))
         self.assertEqual(set(row), {"stage", "status", "message"})
 
+    def test_compile_output_reaches_each_destination_once(self) -> None:
+        # The player redirects both streams to --log-file. A CLI caller may
+        # redirect just one, or keep both separate from the build log.
+        cases = ((True, True, 0), (True, True, 7), (True, False, 7), (False, True, 7), (False, False, 7))
+        for out_to_log, err_to_log, code in cases:
+            with self.subTest(stdout=out_to_log, stderr=err_to_log, code=code), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                log, progress = root / "build.log", root / "progress.jsonl"
+                child = root / "planner.py"
+                child.write_text(
+                    "import os, sys\n"
+                    "with open(os.environ['NK_COMPILE_PROGRESS_FILE'], 'w') as f:\n"
+                    "    print('{\"completed\": 1, \"total\": 2}', file=f)\n"
+                    "print('building')\n"
+                    "print('building')\n"
+                    "if int(sys.argv[1]):\n"
+                    "    print('compiler error: bad input', file=sys.stderr)\n"
+                    "sys.exit(int(sys.argv[1]))\n",
+                    encoding="utf-8",
+                )
+                out, err = root / "stdout.txt", io.StringIO()
+                reporter = nk_cli._BuildProgressReporter(progress, log)
+                with (
+                    contextlib.closing(reporter),
+                    log.open("a", encoding="utf-8") as redirected,
+                    out.open("a", encoding="utf-8") as separate,
+                    contextlib.redirect_stdout(redirected if out_to_log else separate),
+                    contextlib.redirect_stderr(redirected if err_to_log else err),
+                ):
+                    st = nk_cli._PackageBuild(
+                        args=argparse.Namespace(), stage_observer=None, reporter=reporter,
+                        entry={}, entry_root=root, entry_package=root / "package", user_root=root,
+                    )
+                    nk_cli._package_codegen(st)
+                    st.command = [sys.executable, str(child), str(code)]
+                    self.assertEqual(nk_cli._package_compile(st), code or None)
+                lines = log.read_text(encoding="utf-8").splitlines()
+                counts = (sum(line.startswith("COMMAND: ") for line in lines),
+                          lines.count("building"), lines.count("compiler error: bad input"))
+                self.assertEqual(counts, (1, 2, 1 if code else 0))
+                console = out.read_text(encoding="utf-8").splitlines()
+                self.assertEqual(console.count("building"), 0 if out_to_log else 2)
+                self.assertEqual(sum(line.startswith("COMMAND: ") for line in console), int(not out_to_log))
+                self.assertEqual(err.getvalue(), "" if err_to_log else "compiler error: bad input\n")
+                events = [json.loads(line) for line in progress.read_text(encoding="utf-8").splitlines()]
+                expected = ["START", "RUNNING"] + (["FAIL"] if code else [])
+                self.assertEqual([event["status"] for event in events], expected)
+                self.assertEqual(events[1]["completed"], 1)
+                if code:
+                    self.assertIn("compiler error: bad input", events[-1]["message"])
+
     def test_package_build_passes_the_progress_file_to_the_planner(self) -> None:
         # The planner reads its progress destination from the environment, under the
         # name both modules use.
@@ -520,6 +595,345 @@ class NkCliProgressTests(unittest.TestCase):
         source = Path(nk_cli.__file__).read_text(encoding="utf-8")
         self.assertIn("compile_environment[_COMPILE_PROGRESS_FILE_ENV] = str(progress_path)", source)
         self.assertIn("with _CompileProgressRelay(reporter, progress_path):", source)
+
+    def test_package_compile_survives_removed_progress_folder_and_cleanup_error(self) -> None:
+        # Cleaning up the temporary progress folder at the end of _package_compile must
+        # not fail the build when the folder is already gone or hits a cleanup OSError,
+        # while a real non-zero planner exit still fails the build.
+        cases = (
+            ("removed_ok", False, 0),
+            ("replaced_cleanup_error_ok", True, 0),
+            ("removed_real_failure", False, 7),
+        )
+        for label, replace_with_file, code in cases:
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                log, progress = root / "build.log", root / "progress.jsonl"
+                recorded_dir = root / "recorded_progress_dir.txt"
+                child = root / "planner.py"
+                child.write_text(
+                    "from pathlib import Path\n"
+                    "import os, shutil, sys\n"
+                    "progress_file = Path(os.environ['NK_COMPILE_PROGRESS_FILE'])\n"
+                    "progress_dir = progress_file.parent\n"
+                    "Path(sys.argv[1]).write_text(str(progress_dir), encoding='utf-8')\n"
+                    "progress_file.write_text('{\"completed\": 1, \"total\": 2}\\n', encoding='utf-8')\n"
+                    "shutil.rmtree(progress_dir)\n"
+                    "if sys.argv[2] == '1':\n"
+                    "    progress_dir.write_text('not a directory', encoding='utf-8')\n"
+                    "print('building')\n"
+                    "sys.exit(int(sys.argv[3]))\n",
+                    encoding="utf-8",
+                )
+                reporter = nk_cli._BuildProgressReporter(progress, log)
+                try:
+                    with (
+                        contextlib.closing(reporter),
+                        log.open("a", encoding="utf-8") as redirected,
+                        contextlib.redirect_stdout(redirected),
+                        contextlib.redirect_stderr(redirected),
+                    ):
+                        st = nk_cli._PackageBuild(
+                            args=argparse.Namespace(), stage_observer=None, reporter=reporter,
+                            entry={}, entry_root=root, entry_package=root / "package", user_root=root,
+                        )
+                        nk_cli._package_codegen(st)
+                        st.command = [
+                            sys.executable, str(child),
+                            str(recorded_dir), "1" if replace_with_file else "0", str(code),
+                        ]
+                        result = nk_cli._package_compile(st)
+                    self.assertEqual(result, code or None)
+                    self.assertIn("building", log.read_text(encoding="utf-8").splitlines())
+                finally:
+                    if recorded_dir.is_file():
+                        temp_path = Path(recorded_dir.read_text(encoding="utf-8").strip())
+                        if temp_path.is_file():
+                            temp_path.unlink()
+                        elif temp_path.is_dir():
+                            shutil.rmtree(temp_path)
+
+    def test_progress_warning_never_displaces_build_failure_diagnostic(self) -> None:
+        # When the progress folder disappears and Make exits non-zero, the path-free
+        # progress warning must never match the CLI, sweep, or compiler-compare failure
+        # scanners or trigger PACKAGE_UNSUPPORTED_PATH even if the temp folder name
+        # contains those tokens.
+        import compiler_compare
+        import library_sweep
+
+        planner_driver = (
+            "from pathlib import Path\n"
+            "import os, sys\n"
+            "sys.path.insert(0, sys.argv[1])\n"
+            "import title_codegen_plan\n"
+            "root = Path(sys.argv[2])\n"
+            "make_path = sys.argv[3]\n"
+            "progress_file = Path(os.environ['NK_COMPILE_PROGRESS_FILE'])\n"
+            "objects = [root / 'part0.o', root / 'part1.o']\n"
+            "rc = title_codegen_plan._run_make_with_progress(\n"
+            "    [sys.executable, make_path, str(progress_file.parent), *map(str, objects)],\n"
+            "    cwd=root,\n"
+            "    env=os.environ.copy(),\n"
+            "    counter=title_codegen_plan.CompileProgressCounter(objects),\n"
+            "    progress_file=progress_file,\n"
+            "    jobs=2,\n"
+            "    cpus=8,\n"
+            "    poll_seconds=0.02,\n"
+            ")\n"
+            "sys.exit(rc)\n"
+        )
+        compiler_error = "part0.c:12:5: error: expected ';' before '}' token"
+        make_error = "mingw32-make: *** [Makefile:10: part0.o] Error 1"
+        cases = (
+            ("cannot_find_dir_compiler_and_make_error", "cannot find", True, compiler_error),
+            ("cannot_find_dir_make_error_only", "cannot find", False, None),
+            (
+                "unsupported_path_token_in_temp_dir",
+                "PACKAGE_UNSUPPORTED_PATH",
+                True,
+                compiler_error,
+            ),
+        )
+        real_tempdir: Any = tempfile.TemporaryDirectory
+        for label, folder_name, emit_compiler_error, expected_diag in cases:
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                custom_temp = root / folder_name
+                custom_temp.mkdir()
+                work = root / "work"
+                work.mkdir()
+                log, progress = root / "build.log", root / "progress.jsonl"
+                child = root / "planner.py"
+                child.write_text(planner_driver, encoding="utf-8")
+                error_lines = ([compiler_error] if emit_compiler_error else []) + [make_error]
+                fake_make = root / "fake_make.py"
+                fake_make.write_text(
+                    "from pathlib import Path\n"
+                    "import shutil, sys, time\n"
+                    "progress_dir = Path(sys.argv[1])\n"
+                    "objects = [Path(p) for p in sys.argv[2:]]\n"
+                    "shutil.rmtree(progress_dir)\n"
+                    "objects[0].write_bytes(b'obj0')\n"
+                    "time.sleep(0.15)\n"
+                    f"for line in {error_lines!r}:\n"
+                    "    print(line, flush=True)\n"
+                    "sys.exit(7)\n",
+                    encoding="utf-8",
+                )
+                reporter = nk_cli._BuildProgressReporter(progress, log)
+                with (
+                    contextlib.closing(reporter),
+                    log.open("a", encoding="utf-8") as redirected,
+                    contextlib.redirect_stdout(redirected),
+                    contextlib.redirect_stderr(redirected),
+                    patch.object(
+                        nk_cli.tempfile,
+                        "TemporaryDirectory",
+                        side_effect=lambda *a, _dir=str(custom_temp), **kw: real_tempdir(
+                            *a, dir=_dir, **kw
+                        ),
+                    ),
+                ):
+                    st = nk_cli._PackageBuild(
+                        args=argparse.Namespace(), stage_observer=None, reporter=reporter,
+                        entry={}, entry_root=root, entry_package=root / "package", user_root=root,
+                    )
+                    nk_cli._package_codegen(st)
+                    st.command = [
+                        sys.executable, str(child), str(ROOT / "tools"), str(work), str(fake_make),
+                    ]
+                    result = nk_cli._package_compile(st)
+
+                self.assertEqual(result, 7)
+                events = [
+                    json.loads(line)
+                    for line in progress.read_text(encoding="utf-8").splitlines()
+                    if line.strip()
+                ]
+                fail_events = [
+                    ev for ev in events if ev.get("stage") == "compile" and ev.get("status") == "FAIL"
+                ]
+                self.assertEqual(len(fail_events), 1, events)
+                fail_message = fail_events[0]["message"]
+                self.assertNotIn("COMPILE_PROGRESS", fail_message)
+                self.assertNotIn(folder_name, fail_message)
+                if expected_diag is not None:
+                    self.assertIn(expected_diag, fail_message)
+                else:
+                    self.assertTrue(
+                        fail_message.startswith("PACKAGE_BUILD_FAILED: build exited with code 7"),
+                        fail_message,
+                    )
+
+                log_text = log.read_text(encoding="utf-8")
+                self.assertIn(
+                    "COMPILE_PROGRESS: progress updates stopped (FileNotFoundError).",
+                    log_text.splitlines(),
+                )
+                self.assertEqual(library_sweep._first_build_diagnostic(log), expected_diag)
+                self.assertEqual(
+                    compiler_compare._first_error(log_text),
+                    expected_diag or make_error,
+                )
+
+    def test_package_compile_preserves_split_diagnostic_when_progress_stops(self) -> None:
+        # When a child writes a diagnostic in two flushed halves with the progress folder
+        # removed between them, deferring the progress notice until after Make exits keeps
+        # the diagnostic unbroken so _package_compile reports the compiler's line instead
+        # of only the exit code, and on exit 0 the notice is the last line with success.
+        import title_codegen_plan
+
+        planner_dir = str(Path(title_codegen_plan.__file__).resolve().parent)
+        tools_dir = str(ROOT / "tools")
+        planner_driver = (
+            "from pathlib import Path\n"
+            "import os, sys\n"
+            "sys.path.insert(0, sys.argv[2])\n"
+            "sys.path.insert(0, sys.argv[1])\n"
+            "import title_codegen_plan\n"
+            "root = Path(sys.argv[3])\n"
+            "make_path = sys.argv[4]\n"
+            "failed_marker = Path(sys.argv[5])\n"
+            "expected_exit = sys.argv[6]\n"
+            "first_half = sys.argv[7]\n"
+            "second_half = sys.argv[8]\n"
+            "progress_file = Path(os.environ['NK_COMPILE_PROGRESS_FILE'])\n"
+            "objects = [root / 'part0.o', root / 'part1.o']\n"
+            "real_write = title_codegen_plan._write_compile_progress\n"
+            "def observe_write(path, completed, total, load):\n"
+            "    exc = real_write(path, completed, total, load)\n"
+            "    if exc is not None and not failed_marker.exists():\n"
+            "        failed_marker.write_text('failed', encoding='utf-8')\n"
+            "    return exc\n"
+            "title_codegen_plan._write_compile_progress = observe_write\n"
+            "rc = title_codegen_plan._run_make_with_progress(\n"
+            "    [\n"
+            "        sys.executable, make_path,\n"
+            "        str(progress_file.parent), str(progress_file),\n"
+            "        str(failed_marker), expected_exit, first_half, second_half,\n"
+            "        *map(str, objects),\n"
+            "    ],\n"
+            "    cwd=root,\n"
+            "    env=os.environ.copy(),\n"
+            "    counter=title_codegen_plan.CompileProgressCounter(objects),\n"
+            "    progress_file=progress_file,\n"
+            "    jobs=2,\n"
+            "    cpus=8,\n"
+            "    poll_seconds=0.02,\n"
+            ")\n"
+            "sys.exit(rc)\n"
+        )
+        fake_make_source = (
+            "from pathlib import Path\n"
+            "import shutil, sys, time\n"
+            "progress_dir = Path(sys.argv[1])\n"
+            "progress_file = Path(sys.argv[2])\n"
+            "failed_marker = Path(sys.argv[3])\n"
+            "exit_code = int(sys.argv[4])\n"
+            "first_half = sys.argv[5]\n"
+            "second_half = sys.argv[6]\n"
+            "objects = [Path(p) for p in sys.argv[7:]]\n"
+            "assert progress_file.is_file()\n"
+            "assert progress_file.read_text(encoding='utf-8').splitlines()\n"
+            "sys.stdout.write(first_half)\n"
+            "sys.stdout.flush()\n"
+            "shutil.rmtree(progress_dir)\n"
+            "objects[0].write_bytes(b'obj0')\n"
+            "deadline = time.monotonic() + 5.0\n"
+            "while not failed_marker.is_file() and time.monotonic() < deadline:\n"
+            "    time.sleep(0.02)\n"
+            "assert failed_marker.is_file(), 'expected progress write failure while child ran'\n"
+            "time.sleep(0.1)\n"
+            "sys.stdout.write(second_half + '\\n')\n"
+            "sys.stdout.flush()\n"
+            "sys.exit(exit_code)\n"
+        )
+        first_half = "part.c:1: err"
+        second_half = "or: real compiler diagnostic"
+        expected_line = first_half + second_half
+        expected_notice = "COMPILE_PROGRESS: progress updates stopped (FileNotFoundError)."
+
+        for label, expected_exit in (("split_diagnostic_exit_7", 7), ("split_diagnostic_exit_0", 0)):
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                work = root / "work"
+                work.mkdir()
+                log, progress = root / "build.log", root / "progress.jsonl"
+                failed_marker = root / "write_failed.txt"
+                child = root / "planner.py"
+                child.write_text(planner_driver, encoding="utf-8")
+                fake_make = root / "fake_make.py"
+                fake_make.write_text(fake_make_source, encoding="utf-8")
+                stages: list[tuple[str, str]] = []
+                out, err = io.StringIO(), io.StringIO()
+                reporter = nk_cli._BuildProgressReporter(progress, log)
+                with (
+                    contextlib.closing(reporter),
+                    contextlib.redirect_stdout(out),
+                    contextlib.redirect_stderr(err),
+                ):
+                    st = nk_cli._PackageBuild(
+                        args=argparse.Namespace(),
+                        stage_observer=lambda stage, status, _ms, _stages=stages: _stages.append(
+                            (stage, status),
+                        ),
+                        reporter=reporter,
+                        entry={},
+                        entry_root=root,
+                        entry_package=root / "package",
+                        user_root=root,
+                    )
+                    nk_cli._package_codegen(st)
+                    st.command = [
+                        sys.executable, str(child), planner_dir, tools_dir,
+                        str(work), str(fake_make), str(failed_marker),
+                        str(expected_exit), first_half, second_half,
+                    ]
+                    result = nk_cli._package_compile(st)
+
+                self.assertEqual(result, expected_exit or None, err.getvalue())
+                out_text = out.getvalue()
+                out_lines = out_text.splitlines()
+                log_text = log.read_text(encoding="utf-8")
+                log_lines = log_text.splitlines()
+
+                self.assertIn(expected_line, out_lines, out_text)
+                self.assertIn(expected_line, log_lines, log_text)
+                out_notices = [line for line in out_lines if line.startswith("COMPILE_PROGRESS:")]
+                log_notices = [line for line in log_lines if line.startswith("COMPILE_PROGRESS:")]
+                self.assertEqual(out_notices, [expected_notice], out_text)
+                self.assertEqual(log_notices, [expected_notice], log_text)
+                self.assertGreater(
+                    out_text.index(expected_notice),
+                    out_text.index(expected_line) + len(expected_line),
+                    out_text,
+                )
+                self.assertGreater(
+                    log_text.index(expected_notice),
+                    log_text.index(expected_line) + len(expected_line),
+                    log_text,
+                )
+                self.assertEqual(out_lines[-1], expected_notice, out_text)
+
+                events = [
+                    json.loads(line)
+                    for line in progress.read_text(encoding="utf-8").splitlines()
+                    if line.strip()
+                ]
+                fail_events = [
+                    ev for ev in events if ev.get("stage") == "compile" and ev.get("status") == "FAIL"
+                ]
+                if expected_exit != 0:
+                    self.assertEqual(len(fail_events), 1, events)
+                    fail_message = fail_events[0]["message"]
+                    self.assertIn(expected_line, fail_message)
+                    self.assertNotIn(f"build exited with code {expected_exit}", fail_message)
+                    self.assertNotIn("COMPILE_PROGRESS", fail_message)
+                    self.assertIn(("compile", "FAIL"), stages)
+                else:
+                    self.assertEqual(fail_events, [], events)
+                    self.assertIn(("compile", "PASS"), stages)
+                    self.assertEqual(log_lines[-1], expected_notice, log_text)
 
     def test_progress_json_invalid_disc_id(self) -> None:
         """Verify --progress-json reports failure for an invalid disc ID format."""
@@ -561,6 +975,75 @@ class NkCliProgressTests(unittest.TestCase):
             self.assertEqual(events[0]["stage"], "preflight")
             self.assertEqual(events[-1]["status"], "FAIL")
             self.assertIn("stage", events[-1])
+
+    def _build_from_a_one_record_library(self, iso_path_argument: str | None) -> tuple[int, str]:
+        """build-package for a disc ID with one library record whose image is gone: the exit
+        status and the message of the last progress event. Nothing here is a real disc image."""
+        with tempfile.TemporaryDirectory(prefix="nk_cli_iso_path_test_") as tmpdir:
+            user_root = Path(tmpdir)
+            recorded = user_root / "old-drive" / "recorded.iso"
+            other = user_root / "new-drive" / "other.iso"
+            other.parent.mkdir()
+            other.write_bytes(b"not a disc image")
+            (user_root / "library.json").write_text(json.dumps({
+                "schema_version": 1,
+                "games": [{
+                    "disc_id": "TEST70001",
+                    "title_id": "experimental-test70001",
+                    "iso_path": str(recorded),
+                    "selected_executable": "EBOOT.BIN",
+                    "is_experimental": True,
+                }],
+            }), encoding="utf-8")
+            progress = user_root / "progress.jsonl"
+            iso_path = {None: None, "recorded": recorded, "other": other}.get(
+                iso_path_argument, iso_path_argument)
+            args = argparse.Namespace(disc_id="TEST70001", user_data_root=user_root,
+                                      iso_path=iso_path, progress_json=str(progress),
+                                      log_file=None)
+            with contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
+                status = nk_cli.cmd_build_package(args)
+            events = [json.loads(line) for line in progress.read_text(encoding="utf-8").splitlines()]
+            self.assertEqual([(event["stage"], event["status"]) for event in events],
+                             [("preflight", "START"), ("preflight", "FAIL")])
+            return status, str(events[-1]["message"])
+
+    def test_iso_path_naming_an_image_the_library_lacks_stops_the_build(self) -> None:
+        """#4581: with one record for the disc ID, --iso-path used to be dropped without a
+        word and the recorded path opened instead. An image the library does not hold now
+        stops the build before any work, with the way to fix it."""
+        status, message = self._build_from_a_one_record_library("other")
+        self.assertEqual(status, 1)
+        self.assertIn("--iso-path names", message)
+        self.assertIn("other.iso", message)
+        self.assertIn("recorded.iso", message)
+        self.assertIn("Nothing was built", message)
+        self.assertIn("Add a game", message)
+        self.assertNotIn("unavailable", message)
+
+    def test_iso_path_starting_with_a_tilde_without_a_home_folder_is_a_named_stop(self) -> None:
+        """#4581 review: a name that starts with ~ when no home folder can be found is a
+        stop with a message and a terminal FAIL event, never a traceback."""
+        no_home = {name: "" for name in ("HOME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH")}
+        with patch.dict(os.environ, no_home):
+            for name in ("HOME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH"):
+                os.environ.pop(name)
+            status, message = self._build_from_a_one_record_library("~other.iso")
+        self.assertEqual(status, 1)
+        self.assertIn("starts with ~", message)
+        self.assertIn("full path", message)
+
+    def test_a_moved_library_image_says_how_to_point_the_library_at_it(self) -> None:
+        """#4581: the recorded image is gone (its drive has another letter): the message
+        names the recorded path and what to do, with or without --iso-path naming it."""
+        for argument in (None, "recorded"):
+            with self.subTest(iso_path=argument):
+                status, message = self._build_from_a_one_record_library(argument)
+                self.assertEqual(status, 1)
+                self.assertIn("The library source ISO is unavailable at", message)
+                self.assertIn("recorded.iso", message)
+                self.assertIn("Add a game", message)
+                self.assertNotIn("--iso-path names", message)
 
     def test_missing_linux_libraries_do_not_hide_what_is_wrong_with_the_game(self) -> None:
         """#4053: a refusal about the game itself comes first. On a Linux PC with no SDL3,
@@ -670,7 +1153,7 @@ class NkCliProgressTests(unittest.TestCase):
         self.assertEqual(stderr, refusal + "\n")
         self.assertTrue(refusal.startswith("BUILD_LIBRARIES_MISSING: "), refusal)
         for words in ("SDL3's development files", "Vulkan's headers (vulkan/vulkan.h)",
-                      "libvulkan-dev", "libsdl3-dev", "Ubuntu 24.04 has none",
+                      "libvulkan-dev", "libsdl3-dev", "SDL3-devel on Fedora", "Ubuntu 24.04 has none",
                       "docs/LINUX_DEVELOPMENT.md"):
             self.assertIn(words, refusal)
         self.assertNotIn("loader library", refusal)

@@ -73,6 +73,15 @@ size_t nk_ui_sdl_input_translate(NkUiSdlInput *state, const union SDL_Event *eve
     return 0u;
 }
 
+size_t nk_ui_sdl_input_host_press(NkUiSdlInput *state, const union SDL_Event *event,
+                                  NkUiEvent *out, size_t cap) {
+    (void)state;
+    (void)event;
+    (void)out;
+    (void)cap;
+    return 0u;
+}
+
 #else
 
 NkUiButtonLabel nk_ui_sdl_button_label(int label) {
@@ -255,6 +264,11 @@ size_t nk_ui_sdl_input_translate(NkUiSdlInput *state, const union SDL_Event *eve
             event->gaxis.axis == SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) {
             return nk_ui_sdl_trigger(state, &event->gaxis, now_s, out, cap);
         }
+        if (event->gaxis.axis == SDL_GAMEPAD_AXIS_RIGHTY) {
+            return nk_ui_input_scroll(&state->input, nk_ui_sdl_axis(event->gaxis.value),
+                                      (int)event->gaxis.which,
+                                      nk_ui_sdl_family(event->gaxis.which), out, cap);
+        }
         if (event->gaxis.axis != SDL_GAMEPAD_AXIS_LEFTX &&
             event->gaxis.axis != SDL_GAMEPAD_AXIS_LEFTY) {
             return 0u;
@@ -286,6 +300,8 @@ size_t nk_ui_sdl_input_translate(NkUiSdlInput *state, const union SDL_Event *eve
                                    ? nk_ui_input_last_family(&state->input)
                                    : NK_UI_PAD_NEUTRAL;
         int side;
+        /* A pad pulled out with its right stick held stops scrolling. */
+        size_t used = nk_ui_input_scroll(&state->input, 0.0f, device, family, out, cap);
         if (nk_ui_input_last_device(&state->input) == device) {
             nk_ui_input_reset(&state->input);
             state->stick_x = 0.0f;
@@ -315,7 +331,8 @@ size_t nk_ui_sdl_input_translate(NkUiSdlInput *state, const union SDL_Event *eve
                 }
             }
         }
-        return nk_ui_input_device_change(&state->input, device, family, false, out, cap);
+        return used + nk_ui_input_device_change(&state->input, device, family, false,
+                                                out + used, cap - used);
     }
     case SDL_EVENT_MOUSE_MOTION:
         return nk_ui_input_pointer(&state->input, nk_ui_sdl_x(state, event->motion.x),
@@ -365,6 +382,23 @@ size_t nk_ui_sdl_input_translate(NkUiSdlInput *state, const union SDL_Event *eve
     default:
         return 0u;
     }
+}
+
+size_t nk_ui_sdl_input_host_press(NkUiSdlInput *state, const union SDL_Event *event,
+                                  NkUiEvent *out, size_t cap) {
+    if (state == NULL || event == NULL) {
+        return 0u;
+    }
+    if (event->type == SDL_EVENT_KEY_DOWN && !event->key.repeat &&
+        event->key.key != SDLK_AC_BACK && event->key.scancode != SDL_SCANCODE_AC_BACK) {
+        return nk_ui_input_host_press(&state->input, NK_UI_DEVICE_KEYBOARD_MOUSE,
+                                      NK_UI_PAD_KEYBOARD, out, cap);
+    }
+    if (event->type == SDL_EVENT_GAMEPAD_BUTTON_DOWN) {
+        return nk_ui_input_host_press(&state->input, (int)event->gbutton.which,
+                                      nk_ui_sdl_family(event->gbutton.which), out, cap);
+    }
+    return 0u;
 }
 
 #endif /* NK_UI_WITH_SDL3 */

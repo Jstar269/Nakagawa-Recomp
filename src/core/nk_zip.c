@@ -100,7 +100,7 @@ static const struct {
     {"ZIP_NAME_CONFLICT", "A file in it has the name of a folder in it."},
     {"ZIP_EXISTS", "A file it would write is there already."},
     {"ZIP_LEFT_OUT", "A file or folder could not be put in the backup: a link, a junction, a "
-                     "cloud file that is not on this computer, or one that cannot be read."},
+                     "cloud file that is not on this device, or one that cannot be read."},
     {"ZIP_INFLATE", "A compressed file in it is damaged: it does not unpack."},
 };
 
@@ -1075,7 +1075,7 @@ static bool zip_sync_file(FILE *f) {
 }
 
 /* Each folder from path's own up to and including `top` keeps its new entry
-   on the disk (POSIX fsync on the folder; nothing to do on Win32). */
+   on the disk (nk_platform_sync_dir). */
 static bool zip_sync_folders(const char *path, size_t top_length) {
     char folder[NK_ZIP_MAX_NAME_BYTES + 4096];
     size_t n = strlen(path);

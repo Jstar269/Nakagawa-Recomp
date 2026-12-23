@@ -1310,5 +1310,84 @@ class PosixShEnvTests(unittest.TestCase):
             self.assertIsNone(_posix_sh_env({"PATH": tmp}, roots=[Path(tmp) / "Git"]))
 
 
+class QuickSelectionTests(unittest.TestCase):
+    """``--quick``: the quick tier's selected tests (docs/CI.md, "Quick and full checks")."""
+
+    LIMIT = ci_test_shards.QUICK_UNIT_LIMIT_SECONDS
+    BUDGET = ci_test_shards.QUICK_LANE_BUDGET_SECONDS
+
+    def select(self, entries: list[str]):
+        return lambda _paths: list(entries)
+
+    def test_every_selected_unit_runs_once_with_the_tools_prefix_dropped(self) -> None:
+        data = _data({"test_a": 10.0, "test_b": 20.0, "test_c.Only": 5.0})
+        quick = ci_test_shards.quick_selection(
+            ["tools/a.py"], data, TOOLS, select=self.select(["tools.test_a", "tools.test_b", "tools.test_c.Only"]))
+        planned = sorted(unit for lane in quick.plan.shards for unit in lane)
+        self.assertEqual(planned, ["test_a", "test_b", "test_c.Only"])
+        self.assertEqual(len(quick.plan.shards), ci_test_shards.QUICK_LANES)
+        self.assertEqual(quick.left, ())
+
+    def test_a_unit_over_the_limit_is_left_to_the_full_tier(self) -> None:
+        data = _data({"test_slow": self.LIMIT + 1, "test_fast": 3.0})
+        quick = ci_test_shards.quick_selection(
+            [], data, TOOLS, select=self.select(["tools.test_slow", "tools.test_fast"]))
+        self.assertEqual(quick.left, ("test_slow",))
+        self.assertEqual([unit for lane in quick.plan.shards for unit in lane], ["test_fast"])
+
+    def test_the_heaviest_units_beyond_the_lane_budget_are_left_out(self) -> None:
+        # Twelve units at the limit: four lanes can take only BUDGET // LIMIT each.
+        weights = {f"test_m{index:02d}": self.LIMIT for index in range(12)}
+        weights["test_small"] = 1.0
+        quick = ci_test_shards.quick_selection(
+            [], _data(weights), TOOLS, select=self.select([f"tools.{name}" for name in weights]))
+        self.assertLessEqual(max(quick.plan.loads), self.BUDGET)
+        planned = {unit for lane in quick.plan.shards for unit in lane}
+        self.assertIn("test_small", planned)
+        self.assertEqual(planned | set(quick.left), set(weights))
+        self.assertFalse(planned & set(quick.left))
+        # Deterministic: the same input leaves the same units out.
+        again = ci_test_shards.quick_selection(
+            [], _data(weights), TOOLS, select=self.select([f"tools.{name}" for name in weights]))
+        self.assertEqual(again, quick)
+
+    def test_a_split_module_is_planned_by_class(self) -> None:
+        data = ci_test_shards.load_weight_data()
+        self.assertIn("test_production_smoke", data.split)
+        quick = ci_test_shards.quick_selection(
+            [], data, TOOLS, select=self.select(["tools.test_production_smoke"]))
+        units = {unit for lane in quick.plan.shards for unit in lane} | set(quick.left)
+        self.assertNotIn("test_production_smoke", units)
+        self.assertIn("test_production_smoke.TestSanitizedBringup", quick.left)
+        self.assertTrue(all(unit.startswith("test_production_smoke.") for unit in units))
+
+    def test_the_live_selection_reaches_the_gate_driver_tests(self) -> None:
+        """Through contrib_check: a change to the gate's C stub selects the modules that link it (#4071)."""
+        quick = ci_test_shards.quick_selection(["tools/gate_stub.c"], ci_test_shards.load_weight_data())
+        units = {unit for lane in quick.plan.shards for unit in lane} | set(quick.left)
+        self.assertIn("test_native_gate_stub_link", units)
+
+    def test_the_cli_prints_lanes_and_names_what_it_leaves_out(self) -> None:
+        with tempfile.TemporaryDirectory() as scratch:
+            changed = Path(scratch) / "changed.txt"
+            changed.write_text("tools/test_production_smoke.py\n", encoding="utf-8")
+            done = _run_cli("--quick", str(changed))
+            self.assertEqual(done.returncode, 0, done.stderr)
+            lines = done.stdout.splitlines()
+            self.assertTrue(lines)
+            for line in lines:
+                lane, unit = line.split("\t")
+                self.assertIn(int(lane), range(ci_test_shards.QUICK_LANES))
+                self.assertTrue(unit.startswith("test_"), unit)
+            self.assertIn("left to the full tier", done.stderr)
+            self.assertIn("test_production_smoke.TestSanitizedBringup", done.stderr)
+            empty = Path(scratch) / "empty.txt"
+            empty.write_text("docs/UNROUTED_DOCUMENT" + ".md\n", encoding="utf-8")
+            done = _run_cli("--quick", str(empty))
+            self.assertEqual((done.returncode, done.stdout), (0, ""), done.stderr)
+            missing = _run_cli("--quick", str(Path(scratch) / "absent.txt"))
+            self.assertEqual((missing.returncode, missing.stdout), (2, ""))
+
+
 if __name__ == "__main__":
     unittest.main()

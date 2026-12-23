@@ -23,11 +23,22 @@ Nakagawa has since substantially extended and modified that codebase. This repos
   `b4386554795949491a26e51b7d74082bb9b2470f` (`Core/ELF/PrxDecrypter.cpp`, GPL-2.0-or-later, and
   `ext/libkirk/kirk_engine.c`, KIRK-ENGINE by Draan, GPL-3.0-or-later), with no key for the kernel, VSH,
   updater, Media Engine or system-menu tags on Nakagawa's refusal list.
+- **PPSSPP updater font reader — PPSSPP Project and Draan** — the Experimental
+  [fonts-only reader and its two tables](src/core/PROVENANCE.md) adapt PPSSPP revision
+  `22ceb12c0afa96a801a48feb4f9f69bcbb986d19`. The record and package formats follow
+  `docs/PsarFileFormat.md`, `Core/Util/PSARUnpack.cpp` (Copyright (c) 2026- PPSSPP Project) and
+  `Core/ELF/PBPReader.h` (Copyright (c) 2013- PPSSPP Project). The block recipe
+  `psar_updater_key` comes from `Core/ELF/PrxDecrypter.cpp` (all GPL-2.0-or-later).
+  The header table `psar_demangle_key` comes from Draan and contributors' KIRK-ENGINE
+  in `ext/libkirk/kirk_engine.c` (GPL-3.0-or-later).
 - **PPSSPP PSN image reader** — the PSN UMD image (NPUMDIMG) reader in [`src/core/`](src/core/PROVENANCE.md) is
   adapted from PPSSPP at `b4386554795949491a26e51b7d74082bb9b2470f`: the DRM BB MAC and cipher from
   `ext/libkirk/amctrl.c` (amctrl.prx reverse engineering by tpu), the LZRC decoder from
   `Core/FileSystems/tlzrc.cpp` (based on benhur's code, rewritten by tpu; Copyright (c) 2012- PPSSPP Project,
   GPL-2.0-or-later) and the block reader from `Core/FileSystems/BlockDevices.cpp` (GPL-2.0-or-later).
+- **PPSSPP disc PGD reader** — [the reader and header checks](src/core/PROVENANCE.md) adapt tpu's
+  `ext/libkirk/amctrl.c` and `amctrl.h` in PPSSPP at `9e430c9729d2c0db6aeb0563d662a6f2c5a7a209`
+  (GPL-2.0-or-later, adapted under GPL-3.0-or-later).
 - **PPSSPP SAS envelope** — the sceSasCore voice envelope (ADSR) model in [`src/rt/sas_envelope.h`](src/rt/PROVENANCE.md) is adapted from PPSSPP at `3bc60270eae3069f13dfbfdb7292a7e1375de6f6` (`Core/HW/SasAudio.cpp`, `Core/HW/SasAudio.h` and `Core/HLE/sceSas.cpp`, Copyright (c) 2012- PPSSPP Project, GPL-2.0-or-later).
 - **PPSSPP ATRAC3+ refill behavior** — the `sceAtracDecodeData` refill result in [`src/rt/hle_audio_codec.c`](src/rt/PROVENANCE.md) follows PPSSPP at `3bc60270eae3069f13dfbfdb7292a7e1375de6f6` (`Core/HLE/AtracCtx2.cpp`, `Core/HLE/sceAtrac.cpp` and `Core/HLE/ErrorCodes.h`, GPL-2.0-or-later). The refill result is PPSSPP-derived, not PSP-measured.
 - **PPSSPP sceAtrac output channels** — the stereo output of a mono track set without a `sceAtracSetMOut*` call in [`src/rt/hle_audio_codec.c`](src/rt/PROVENANCE.md) follows PPSSPP at `22ceb12c0afa96a801a48feb4f9f69bcbb986d19` (`Core/HLE/sceAtrac.cpp`, `Core/HLE/AtracCtx2.cpp` and `Core/HW/Atrac3Standalone.cpp`, Copyright (c) 2012- PPSSPP Project, GPL-2.0-or-later). It is PPSSPP-derived, not PSP-measured.
@@ -39,7 +50,7 @@ Nakagawa has since substantially extended and modified that codebase. This repos
 - **JPCSP — the jpcsp authors** — GPL-3.0-or-later. The Media Engine video boundary (sceVideocodec, sceMpegbase) in [`src/rt/hle_videocodec.c`](src/rt/PROVENANCE.md) is adapted from JPCSP at `00ac4d6daedd89c0492093ae83fb0d3d819af414` (`sceVideocodec.java`, `sceMpegbase.java`, `SceMp4AvcCscStruct.java`, `mediaengine/MEMemory.java` and `mediaengine/MEEmulator.java`); none of JPCSP's Media Engine code emulation is used. The sceAudiocodec handlers in the same file also take the ATRAC3plus work-area words from JPCSP's `sceMeAudio.java` and `sceAudiocodec.java`.
 - **uOFW — the uOFW team** — MIT. The sceAudiocodec wrapper checks in [`src/rt/hle_videocodec.c`](src/rt/PROVENANCE.md) (codec range, EDRAM words and error codes, the output-size rule) are adapted from uOFW at `28306bb5bd4fcdcc0c1d469bf1f3bdb885dde3e9` (`src/kd/avcodec/audiocodec.c`, Copyright (c) 2011, 2012 The uOFW team).
 - **PPSSPP texture replacement** — the quick texture hash and the replacement-pack key and lookup order in [`src/rt/texrepl.c`](src/rt/texrepl.c) are translated from PPSSPP at `3bc60270eae3069f13dfbfdb7292a7e1375de6f6` (`GPU/Common/TextureDecoder.cpp`, `GPU/Common/TextureReplacer.cpp` and `GPU/Common/TextureCacheCommon.cpp`, Copyright (c) 2012- PPSSPP Project, GPL-2.0-or-later); the texture pack layout is PPSSPP's.
-- **PPSSPP ad hoc server** — the lobby of the in-process ad hoc medium in [`src/core/nk_adhoc_net.c`](src/core/PROVENANCE.md) is translated from PPSSPP at `3bc60270eae3069f13dfbfdb7292a7e1375de6f6` (`Core/HLE/proAdhocServer.cpp`, Copyright (c) 2014- PPSSPP Project, GPL-2.0-or-later; PPSSPP's port of Coldbird's aemu ad hoc server), and the relay codec's login checks and port offset in `src/core/nk_adhoc_relay.c` come from the same file and `Core/HLE/sceNetAdhoc.cpp` (Copyright (c) 2013- PPSSPP Project) at that revision.
+- **PPSSPP ad hoc server** — the lobby of the in-process ad hoc medium in [`src/core/nk_adhoc_net.c`](src/core/PROVENANCE.md) and the lobby of Local play's LAN host in `src/core/nk_adhoc_lan_host.c` are translated from PPSSPP at `3bc60270eae3069f13dfbfdb7292a7e1375de6f6` (`Core/HLE/proAdhocServer.cpp`, Copyright (c) 2014- PPSSPP Project, GPL-2.0-or-later; PPSSPP's port of Coldbird's aemu ad hoc server), and the relay codec's login checks and port offset in `src/core/nk_adhoc_relay.c` come from the same file and `Core/HLE/sceNetAdhoc.cpp` (Copyright (c) 2013- PPSSPP Project) at that revision.
 - **PPSSPP online ad hoc HLE** — the opt-in online `sceNetAdhoc*`, `sceNetAdhocMatching*`, and `sceNetAdhocctlJoin`/`GetAddrByName`/`GetNameByAddr` tier in [`src/rt/hle_network.c`](src/rt/PROVENANCE.md) is adapted (`derived-translated`, conveyed as GPL-3.0-or-later) from PPSSPP at `3bc60270eae3069f13dfbfdb7292a7e1375de6f6` (`Core/HLE/{ErrorCodes.h,NetAdhocCommon.h,proAdhoc.h,proAdhoc.cpp,sceNetAdhoc.h,sceNetAdhoc.cpp,sceNetAdhocMatching.h,sceNetAdhocMatching.cpp,AdhocTransportRelay.cpp}`, GPL-2.0-or-later), keeping PPSSPP's upstream credit to Coldbird's aemu code (`http://code.google.com/p/aemu/`).
 - **PPSSPP ad hoc relay transport and default server** — [`src/core/nk_adhoc_relay_client.c`](src/core/PROVENANCE.md) (`derived-translated`, conveyed as GPL-3.0-or-later) adapts the eager PTP listener backlog (`RelayBacklog`, `fillRelayBacklog`, `closeRelayBacklog`) and three-way connect state (`RelayTransport::PtpConnect`, `RelayTransport::PtpConnectPoll`) from PPSSPP `Core/HLE/AdhocTransportRelay.cpp` (Copyright (c) 2012- PPSSPP Project, GPL-2.0-or-later) at `3bc60270eae3069f13dfbfdb7292a7e1375de6f6`, without using any `aemu_postoffice` source code; the shipped server `socom.cc` in `src/core/nk_adhoc_relay.c` is PPSSPP's default ad hoc server (`Core/Config.cpp`, and the first entry of `assets/adhoc-servers.json`) at the same revision. The Online play server picker reads PPSSPP's public ad hoc server list in its `assets/adhoc-servers.json` form, and the copy shipped in `src/player/adhoc_servers.c` is the name, host, location and `data_mode` of that file's relay entries at the same revision; offering only `data_mode` `AemuPostoffice` servers is a reading of PPSSPP's `Core/HLE/sceNetAdhoc.cpp` (PPSSPP-derived, not PSP-measured).
 - **PPSSPP CWCheat engine** — the cheat file reader, the decode of each code form and the applier in [`src/core/nk_cheats.c`](src/core/PROVENANCE.md) and `src/core/nk_cheats.h` are translated from PPSSPP at `c437463bc5cb78a0236312ad23f9c3b56fb9ae67` (`Core/CwCheat.cpp` and `Core/CwCheat.h`, GPL-2.0-or-later; neither carries a notice of its own, so the files here carry the notice of PPSSPP's source files, Copyright (c) 2012- PPSSPP Project, as `Core/Core.cpp` has it at that revision). Their behaviour is PPSSPP-derived, not PSP-measured. The check made when a file is read, the refusal of writes into translated code and the whole-or-nothing apply are this project's own.
@@ -112,25 +123,25 @@ Nakagawa has since substantially extended and modified that codebase. This repos
   `c719d09ba78c58c8a2083f0967c23fafb2e088bc`, in
   `gen-val/json-files/SLH-DSA-{keyGen,sigGen,sigVer}-FIPS205/internalProjection.json`. Changed 2026-12-07: a subset of cases is kept, most signatures only as their
   SHA-256 and a modified signature as the one byte NIST changed. Nothing of it is in the player.
-- **Inno Setup 6.7.3 — Jordan Russell and Martijn Laan** — the Inno Setup License (a permissive, no-copyleft licence; text pinned by hash in [`assets/upstream/innosetup.lock.json`](assets/upstream/innosetup.lock.json)). A build tool for the Windows installer, not vendored: `tools/build_installer.py` runs the user's own pinned copy. The installer's `Setup.exe` embeds Inno's unmodified loader, whose copyright notice and web addresses stay intact.
-- **LLVM 21.1.8 — the LLVM Project** — Apache-2.0 WITH LLVM-exception. clang, lld, compiler-rt builtins, libunwind,
+- **Inno Setup 7.1.1 — Jordan Russell and Martijn Laan** — the Inno Setup License (a permissive, no-copyleft licence; text pinned by hash in [`assets/upstream/innosetup.lock.json`](assets/upstream/innosetup.lock.json)). A build tool for the Windows installer, not vendored: `tools/build_installer.py` runs the user's own pinned copy. The installer's `Setup.exe` embeds Inno's unmodified loader, whose copyright notice and web addresses stay intact.
+- **LLVM 23.1.8 — the LLVM Project** — Apache-2.0 WITH LLVM-exception. clang, lld, compiler-rt builtins, libunwind,
   libc++abi and libc++, built by `tools/android_toolchain.py` from the pinned release tarball for the on-device C
   toolchain of the Android build ([`android/toolchain/`](android/toolchain/PROVENANCE.md)). Not vendored.
 - **GNU make 4.4.1 — the Free Software Foundation** — GPL-3.0-or-later. Built by `tools/android_toolchain.py` from the
   pinned release tarball for the same toolchain. Not vendored.
-- **CPython 3.15.2 — the Python Software Foundation** — PSF-2.0. The official Android release's `libpython3.15.so`,
-  its bundled OpenSSL 3.5.9 (Apache-2.0) and SQLite 3.53.4 (public domain) libraries, the bzip2 1.0.8 (bzip2-1.0.6
-  licence), XZ Utils 5.4.6 (liblzma, public domain) and Zstandard 1.5.7 (BSD-3-Clause) code in its `_bz2`, `_lzma` and
+- **CPython 3.15.3 — the Python Software Foundation** — PSF-2.0. The official Android release's `libpython3.15.so`,
+  its bundled OpenSSL 3.5.10 (Apache-2.0) and SQLite 3.53.4 (public domain) libraries, the bzip2 1.0.8 (bzip2-1.0.6
+  licence), XZ Utils 5.4.6 (liblzma, public domain) and Zstandard 1.6.0 (BSD-3-Clause) code in its `_bz2`, `_lzma` and
   `_zstd` modules, and its standard library, shipped unchanged in the Android build's toolchain, with the licences listed in
   [`android/toolchain/PROVENANCE.md`](android/toolchain/PROVENANCE.md). Not vendored.
 - **LLVM, MSYS2 UCRT64 build — the LLVM Project** — Apache-2.0 WITH LLVM-exception in MSYS2's metadata. The opt-in
   LLVM IR backend (`CODEGEN_BACKEND=llvm`, [#330](https://github.com/Jstar269/nakagawa-recomp/issues/330)) runs the
   developer's own `clang` and `llvm-link`; nothing from LLVM is vendored, linked or shipped
   ([`docs/LLVM_BACKEND.md`](docs/LLVM_BACKEND.md#third-party-toolchain-licence-provenance-and-security)).
-- **Android Open Source Project, `android-16.0.0_r4`** — bionic's headers, crt sources and symbol files (BSD-style
+- **Android Open Source Project, `android-17.0.0_r2`** — bionic's headers, crt sources and symbol files (BSD-style
   and Apache-2.0; the kernel uapi headers GPL-2.0-only WITH Linux-syscall-note), and the liblog, libandroid and
   libvulkan symbol files and `android/log.h` (Apache-2.0), read by `tools/android_sysroot.py` to build that
-  toolchain's sysroot. **Khronos Vulkan-Headers v1.4.363** — Apache-2.0 OR MIT, the sysroot's Vulkan headers. None is
+  toolchain's sysroot. **Khronos Vulkan-Headers v1.4.372** — Apache-2.0 OR MIT, the sysroot's Vulkan headers. None is
   vendored; the pins and SHA-256 values are in [`android/toolchain/`](android/toolchain/PROVENANCE.md).
 - **Font fixtures** — Gudea (Agustina Mingote), Gowun Dodum (The Gowun Dodum Project Authors), M+ 1p (The M+ Project Authors) and Liberation Sans and Liberation Serif 2.1.5 (Google Corporation and Red Hat, Inc.; Reserved Font Names Arimo, Tinos, Cousine and Liberation), all SIL Open Font License 1.1 ([`tests/fixtures/fonts/`](tests/fixtures/fonts/)). The build converts Geist Regular and SemiBold (the project UI font below, `google/fonts` at `45e3d5269e4a17d823f6d84470bc084dc5ae46f6`; it reserves no font name) with Liberation Sans (regular and bold sans-serif Latin), Liberation (the other Latin faces), Gowun Dodum (Korean) and Noto Sans JP with M+ 1p (Japanese) into the project's stand-in PSP fonts; Gudea is used only by tests.
 

@@ -155,8 +155,8 @@ def main(argv):
     for i in range(len(my)):
         if my[i] != cur[i]:
             print(f"DIVERGENCE at my step {i} (oracle step {entry+i}):")
-            print(f"  oracle: pc={cur[i][0]} op={cur[i][1]} writes={sorted(cur[i][2])}")
-            print(f"  recomp: pc={my[i][0]} op={my[i][1]} writes={sorted(my[i][2])}")
+            print(f"  oracle: {cur[i][0]} {cur[i][1]} writes={sorted(cur[i][2])}")
+            print(f"  recomp: {my[i][0]} {my[i][1]} writes={sorted(my[i][2])}")
             return 1
 
     print(f"MATCH: {len(my)} steps identical (recomp ran {len(my)} steps from oracle step {entry})")

@@ -34,7 +34,7 @@ import build_profile
 import codegen
 import hle_sources
 import title_codegen_plan
-from makefile_text import read_makefile  # noqa: E402
+from makefile_text import read_makefile, selftest_object_rules  # noqa: E402
 
 
 _MTIME_MARGIN_NS = 2_000_000_000
@@ -555,7 +555,7 @@ def _logical_lines(makefile: str) -> list[tuple[int, str]]:
 
 #: A link that names a response file (`@$(BUILD_DIR)/x.rsp`) and the `$(file >...)` statement
 #: that writes it.
-_RESPONSE_FILE_REF = re.compile(r"@\$\(BUILD_DIR\)/([\w.-]+\.rsp)\b")
+_RESPONSE_FILE_REF = re.compile(r"@\$\(BUILD_DIR\)/([\w.-]+\.rsp)")
 _RESPONSE_FILE_WRITE = re.compile(r"^\$\(file >\$\(BUILD_DIR\)/([\w.-]+\.rsp),(.*)\)\s*$")
 
 
@@ -566,15 +566,27 @@ def _with_response_file_inputs(logical: list[tuple[int, str]]) -> list[tuple[int
     earlier `$(file >$(BUILD_DIR)/x.rsp,<words>)` statement: a long BUILD_ROOT would push the
     list past the shell's line limit. The link's inputs are those words, so these scans read
     them as part of the link statement. The checks themselves are unchanged.
+
+    A per-object selftest's link reads `@<folder>/link.rsp`, which its rule set's compile record
+    writes from the objects of the set's inputs (tools/makefile_text.py, #4169). Its words are
+    those inputs, with the variables that name them expanded as `_expanded` does: the inputs are
+    a variable (`$(HLE_THREAD_SELFTEST_INPUTS)`), and the words it stands for are what the link
+    links, `$(HLE_SRCS)` among them.
     """
     written: dict[str, str] = {}
     for _, text in logical:
         match = _RESPONSE_FILE_WRITE.match(text.strip())
         if match:
             written[match.group(1)] = match.group(2)
+    joined = "\n".join(text for _, text in logical)
+    selftest_rules = selftest_object_rules(joined)
+    variables = _make_variables(joined) if selftest_rules else {}
     result: list[tuple[int, str]] = []
     for number, text in logical:
-        words = [written[name] for name in _RESPONSE_FILE_REF.findall(text) if name in written]
+        operands = text.split()
+        references = (_RESPONSE_FILE_REF.fullmatch(operand) for operand in operands)
+        words = [written[match[1]] for match in references if match is not None and match[1] in written]
+        words += [_expanded(rule.inputs, variables) for rule in selftest_rules if rule.response_file in operands]
         result.append((number, " ".join([text, *words])))
     return result
 
@@ -632,6 +644,26 @@ class Sdl3vkLinkDependencyTests(unittest.TestCase):
         for symbol in called:
             definition = re.compile(rf"^\w[\w \t*]*\b{symbol}\s*\(", re.MULTILINE)
             self.assertRegex(service, definition, msg=symbol)
+
+    def test_the_dialog_renderer_selftest_links_the_movie_upscaler(self) -> None:
+        """#5115: gui.c calls the Anime4K pass (anime4k_create, _record, _stages_for, _destroy,
+        _parse_movie_mode). Its present selftest stubs them, but its dialog renderer build defines
+        no stubs, and SDL3VK_SRCS does not carry anime4k_pass.c, so the dialog selftest linked
+        only where --gc-sections dropped every caller (Linux) and failed on Windows. Its own
+        source list carries the pass, as RT_SRCS does."""
+        gui = (ROOT / "src" / "rt" / "gui.c").read_text(encoding="utf-8")
+        called = sorted(set(re.findall(r"\b(anime4k_\w+)\s*\(", gui)))
+        self.assertIn("anime4k_create", called)
+        dialog = gui[gui.index("#ifdef SR_GUI_DIALOG_RENDER_SELFTEST"):]
+        dialog = dialog[:dialog.index("#elif defined(SR_GUI_PRESENT_SELFTEST)")]
+        stubbed = [name for name in called if re.search(rf"^\w[\w \t*]*\b{name}\s*\([^;]*\{{", dialog, re.M)]
+        sources = [text for _, text in self.lines if re.match(r"\s*HLE_DIALOG_RENDER_SOURCES\s*:?=", text)]
+        self.assertEqual(len(sources), 1, sources)
+        if len(stubbed) != len(called):
+            self.assertIn("src/rt/gpu_sdl3vk/anime4k_pass.c", sources[0])
+        pass_source = (ROOT / "src" / "rt" / "gpu_sdl3vk" / "anime4k_pass.c").read_text(encoding="utf-8")
+        for name in called:
+            self.assertRegex(pass_source, rf"(?m)^\w[\w \t*]*\b{name}\s*\(", name)
 
     def test_sdl3vk_srcs_bundles_the_backend_with_its_policy(self) -> None:
         definitions = [
@@ -1006,16 +1038,21 @@ def _hle_link_supplies_h264_backends(link: str, makefile: str) -> bool:
     return True
 
 
-def _hle_link_h264_offenders(makefile: str) -> list[str]:
-    """Find Makefile link commands that compile HLE without its PSMF backends."""
+def _hle_links(makefile: str) -> list[tuple[int, str]]:
+    """(line, statement) for each Makefile link command that links a runtime HLE source."""
     logical = _with_response_file_inputs(_logical_lines(makefile))
     variables = _make_variables(makefile)
-    hle_links = [
+    return [
         (number, text)
         for number, text in logical
         if _is_link_statement(text)
         and any(source in _expanded(text, variables) for source in hle_sources.RUNTIME_HLE_SOURCES)
     ]
+
+
+def _hle_link_h264_offenders(makefile: str) -> list[str]:
+    """Find Makefile link commands that compile HLE without its PSMF backends."""
+    hle_links = _hle_links(makefile)
     if not hle_links:
         return ["Makefile has no link command containing a runtime HLE source"]
     return [
@@ -1030,6 +1067,22 @@ class HlePsmfPlayerBackendLinkDependencyTests(unittest.TestCase):
 
     def setUp(self) -> None:
         self.makefile = read_makefile(ROOT)
+
+    def test_response_file_inputs_require_the_complete_operand(self) -> None:
+        response = "@$(HLE_TITLE_SELFTEST_OBJ_DIR)/link.rsp"
+        logical = _logical_lines(self.makefile)
+        [(number, link)] = [
+            (number, text) for number, text in logical
+            if _is_link_statement(text) and "$(HLE_TITLE_SELFTEST_EXE)" in text
+        ]
+        self.assertIn(response, link.split())
+        edited = link.replace(response, response + ".bak")
+        statements = [(n, edited if n == number else text) for n, text in logical]
+        self.assertEqual(dict(_with_response_file_inputs(statements))[number], edited)
+
+        writer = "$(file >$(BUILD_DIR)/objects.rsp,src/rt/audio_resample.o)"
+        other_link = "$(CC) -o output @$(BUILD_DIR)/objects.rsp.bak"
+        self.assertEqual(_with_response_file_inputs([(1, writer), (2, other_link)])[1], (2, other_link))
 
     def test_runtime_sources_keep_both_h264_backends(self) -> None:
         sources = _rt_runtime_sources(self.makefile)
@@ -1056,10 +1109,14 @@ class HlePsmfPlayerBackendLinkDependencyTests(unittest.TestCase):
     def test_guard_rejects_direct_and_filtered_out_backend_regressions(self) -> None:
         """The source guard catches both selftest link shapes that #616 repaired."""
         direct_pattern = "src/rt/h264_mf.c src/rt/h264_null.c"
-        self.assertEqual(self.makefile.count(direct_pattern), 3)
+        # The two production-HLE selftests spell the pair once, in the input list they share, and
+        # link it through their response files (#4169), so count the links that name it.
+        direct_links = [number for number, text in _hle_links(self.makefile) if direct_pattern in text]
+        self.assertEqual(len(direct_links), 3)
         direct_regression = self.makefile.replace(direct_pattern, "")
         direct_offenders = _hle_link_h264_offenders(direct_regression)
-        self.assertEqual(len(direct_offenders), 3, "all three direct HLE links must be guarded")
+        self.assertEqual([int(offender.split(":")[1]) for offender in direct_offenders], direct_links,
+                         "all three direct HLE links must be guarded")
 
         filter_pattern = "$(BUILD_DIR)/psmf_producer.o,$(RT_OBJS)"
         self.assertEqual(self.makefile.count(filter_pattern), 1)
@@ -1214,7 +1271,11 @@ class PortableCoreSdl3AuditTests(unittest.TestCase):
                          r"(?m)^portable-core-objects: portable-core-sdl3-audit \$\(PORTABLE_CORE_OBJS\)$")
         proc = self._audit()
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-        count = len(PortableCoreSourceSetTests.EXPECTED_PORTABLE_SRCS)
+        # $(ISO_BACKEND_SRC) is one entry that expands to the reader and its directory walk.
+        iso_backend = re.search(r"(?m)^ISO_BACKEND_SRC := (.+)$", read_makefile(ROOT))
+        if iso_backend is None:
+            self.fail("the Makefile defines no ISO_BACKEND_SRC")
+        count = len(PortableCoreSourceSetTests.EXPECTED_PORTABLE_SRCS) - 1 + len(iso_backend.group(1).split())
         self.assertIn(f"portable-core-sdl3-audit: PASS: {count} no-SDL3 sources reach no SDL3 header",
                       proc.stdout)
 
@@ -1366,6 +1427,28 @@ class BuildIdentityTests(unittest.TestCase):
                          if re.match(rf"^\S*/{exe}(\.exe)?:(?!=)", line)]
                 self.assertTrue(any("/.player-identity-0123456-1700000000" in line for line in rules),
                                 f"{exe} does not relink when the commit or date it embeds changes")
+
+    def test_a_commit_only_change_relinks_the_player_once(self) -> None:
+        # Stand in for the two files left by a link. Ask for the real player goal:
+        # requesting the missing stamp directly hides Make's .SECONDARY behavior.
+        self.build_root.mkdir(parents=True, exist_ok=True)
+        player = self.build_root / "nakagawa_player"
+        stamp = self.build_root / ".player-identity-aaaaaaa-1700000000"
+        stamp.touch()
+        player.touch()
+
+        def link_planned(commit: str) -> bool:
+            proc = _run_scratch_make(
+                cast(str, self.make), "-n", "-o", "player-vulkan-check", "-o", "sdl3-check",
+                "GAME_NAME=probe", f"PLAYER_EXE={player.as_posix()}", "SOURCE_DATE_EPOCH=1700000000",
+                f"SR_SOURCE_COMMIT={commit}", "player",
+                build_root=self.build_root, log_dir=self.build_root.parent / "logs",
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            return f"@{self.build_root.as_posix()}/player-link.rsp" in proc.stdout
+
+        self.assertFalse(link_planned("aaaaaaa1"), "the unchanged player would relink")
+        self.assertTrue(link_planned("bbbbbbb2"), "the player would still report aaaaaaa")
 
     def test_the_identity_stamp_replaces_the_previous_one(self) -> None:
         for commit in ("aaaaaaa1", "bbbbbbb2"):
@@ -5082,6 +5165,8 @@ _C_KEPT_BUILD_LITERALS: dict[tuple[str, str], str] = {
         "directory, never the checkout's build/",
     ("tests/native/test_launch_resolution.c", "build"):
         "strstr() over the product's resolved executable path: a string read, nothing is written",
+    ("tests/native/test_package_builder.c", "build"):
+        "a build-log stage name the parser must not accept: a string compare, nothing is written",
 }
 
 

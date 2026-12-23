@@ -7,7 +7,9 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import shutil
 import sys
+import tempfile
 import unittest
 from unittest import mock
 from typing import Any, ClassVar
@@ -16,6 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import hle_manifest  # noqa: E402
 import verification_ledger as ledger_mod  # noqa: E402
 import hle_sources  # noqa: E402
+import makefile_text  # noqa: E402
 
 ROOT = ledger_mod.ROOT
 FIVE = ("hardware-measured", "ppsspp-derived", "game-route", "synthetic", "unverified")
@@ -97,6 +100,12 @@ class LedgerTests(unittest.TestCase):
         expected = sorted(int(r["nid"], 16) for r in self.ledger["hle"] if r["class"] == "unverified")
         self.assertEqual(listed, expected)
         self.assertIn(f"#define SR_HLE_UNVERIFIED_NID_COUNT {len(expected)}u", text)
+
+    def test_the_underscored_lwmutex_alias_keeps_its_warning(self) -> None:
+        # #4591 review finding 2: the alias NID has no test of its own, so the player still warns.
+        rows = {r["nid"]: r for r in self.ledger["hle"]}
+        self.assertEqual(rows["0x7cff8cf3"]["class"], "unverified")
+        self.assertEqual(rows["0xbea46419"]["class"], "synthetic")
 
     def test_vfpu_rows_cover_every_executed_census_form(self) -> None:
         refused = self.ledger["summary"]["vfpu_refused_forms"]
@@ -321,6 +330,306 @@ class RuntimeLogTests(unittest.TestCase):
         self.assertIn('#include "hle_evidence.h"', source)
         self.assertIn("HLE: unverified: %s (NID 0x%08x) has no recorded evidence (docs/HLE_COVERAGE.md)", source)
         self.assertIn("hle_note_unverified(e);", source)
+
+
+#: A synthetic selftest for the entry rules: each test function enters its NID a different way.
+_CALLS_FIXTURE = """\
+#define NID_CALL_ONLY 0x11111111u
+#define NID_ASSERTED 0x22222222u
+#define NID_STORED 0x33333333u
+#define NID_HELPER 0x44444444u
+#define NID_TABLE 0x55555555u
+static int failures;
+static void expect(int ok, const char *what) { if (!ok) failures++; (void)what; }
+static void expect_word(uint32_t got, uint32_t want, const char *what) { expect(got == want, what); }
+static uint32_t call(uint32_t nid) { CpuState cpu; return sr_syscall(&cpu, nid); }
+static const uint32_t s_table[] = { NID_TABLE };
+static void test_call_only(void) { call(NID_CALL_ONLY); }
+static void test_message_only(void) { expect(1, call(NID_CALL_ONLY) ? "a" : "b"); }
+static void test_table(void) { expect(s_table[0] == NID_TABLE, "the table holds the NID"); }
+static void test_asserted(void) { expect(call(NID_ASSERTED) == 0u, "returns 0"); }
+static void test_stored(void) { uint32_t r = call(NID_STORED); expect(r == 0u, "returns 0"); }
+static void test_helper(void) { expect_word(call(NID_HELPER), 0u, "returns 0"); }
+static void test_never_run(void) { expect(call(NID_TABLE) == 0u, "main never calls this"); }
+int main(void) {
+    test_call_only(); test_message_only(); test_table(); test_asserted(); test_stored(); test_helper();
+    return failures != 0;
+}
+"""
+
+#: Synthetic selftests that look asserted and are not (review of 5a6f7af3a).
+_LOOKALIKE_FIXTURE = """\
+#define NID_OVERWRITTEN 0x61111111u
+#define NID_OTHER 0x62222222u
+#define NID_DISCARDED 0x63333333u
+#define NID_UNCALLED 0x64444444u
+#define NID_INDEX0 0x65555555u
+#define NID_INDEX1 0x66666666u
+#define NID_LOOPED 0x67777777u
+#define NID_CHECKED 0x68888888u
+#define NID_CLOBBERED 0x69999999u
+static int failures;
+static void expect(int ok, const char *what) { if (!ok) failures++; (void)what; }
+static uint32_t call(uint32_t nid) { CpuState cpu; return sr_syscall(&cpu, nid); }
+static uint32_t discard(uint32_t nid) { CpuState cpu; (void)sr_syscall(&cpu, nid); return 0u; }
+static uint32_t keep(uint32_t nid) { CpuState cpu; uint32_t r = sr_syscall(&cpu, nid); return r; }
+static uint32_t clobber(uint32_t nid) { CpuState cpu; uint32_t r = sr_syscall(&cpu, nid); r = 0u; return r; }
+static const uint32_t s_ids[] = { NID_INDEX0, NID_INDEX1 };
+static const uint32_t s_loop[] = { NID_LOOPED };
+static void test_overwritten(void) { uint32_t r = call(NID_OVERWRITTEN); r = call(NID_OTHER); expect(r == 0u, "x"); }
+static void test_discarded(void) { expect(discard(NID_DISCARDED) == 0u, "x"); }
+static void test_uncalled(void) { expect(call(NID_UNCALLED) == 0u, "x"); }
+static void test_const_index(void) { expect(call(s_ids[0]) == 0u, "x"); }
+static void test_loop_index(void) { for (int i = 0; i < 1; i++) expect(call(s_loop[i]) == 0u, "x"); }
+static void test_checked(void) { expect(keep(NID_CHECKED) == 0u, "x"); }
+static void test_clobbered(void) { expect(clobber(NID_CLOBBERED) == 0u, "x"); }
+int main(void) {
+    (void)test_uncalled;
+    test_overwritten(); test_discarded(); test_const_index(); test_loop_index(); test_checked(); test_clobbered();
+    return failures != 0;
+}
+"""
+
+#: A synthetic selftest that asserts the results of three runtime test entries.
+_FORWARDERS_FIXTURE = """\
+static int failures;
+static void expect(int ok, const char *what) { if (!ok) failures++; (void)what; }
+static void test_forwarders(void) {
+    CpuState cpu;
+    expect(sr_hle_test_sole(&cpu) == 0u, "sole");
+    expect(sr_hle_test_shared(&cpu) == 0u, "shared");
+    expect(sr_hle_test_logs(&cpu) == 0u, "logs");
+}
+int main(void) { test_forwarders(); return failures != 0; }
+"""
+
+
+class RegistrySelftestCitationTests(unittest.TestCase):
+    """A `tests/native` citation earns `synthetic` only for a NID its test function enters in an
+    asserted call, in a file a selftest target builds (#4591)."""
+
+    VIDEOCODEC = "tests/native/videocodec_selftest.c"
+    SET_MEMORY = ("0x745a7b7a", "h_VideocodecSetMemory")
+    SAS_REV_PARAM = ("0x267a6dd2", "h_SasRevParam")
+    FIXTURE = "tests/native/fixture_selftest.c"
+
+    @staticmethod
+    def _rows(routes: list[tuple[str, str]], evidence: dict[str, list[str]], native: Any = None) -> dict[str, dict]:
+        """`routes` ((NID, handler) pairs) classified with `evidence` as the registry's notes."""
+        chain = {
+            "_manifest": {"registrations": [{"nid": nid, "subsystem": "kernel"} for nid, _ in routes]},
+            "entries": [{
+                "nid": nid, "canonical_name": f"sceExample_{nid}", "evidence_tier": "NOT_EVIDENCE",
+                "exercised": {"conformance_cells": [], "hle_selftest_dispatch": False, "psp_oracle_probes": []},
+                "registration": {"handler": handler, "classification": "implemented"},
+            } for nid, handler in routes],
+        }
+        with mock.patch.object(ledger_mod.meta, "HANDLER_EVIDENCE", evidence):
+            rows = ledger_mod.classify_hle(chain, {}, {}) if native is None else ledger_mod.classify_hle(chain, {}, {}, native)
+        return {row["nid"]: row for row in rows}
+
+    def _set_memory(self, citations: list[str]) -> dict:
+        return self._rows([self.SET_MEMORY], {self.SET_MEMORY[1]: citations})[self.SET_MEMORY[0]]
+
+    # The production videocodec selftest, read through the generator's default path.
+
+    def test_a_function_that_asserts_the_nid_earns_synthetic(self) -> None:
+        # test_context_words checks sceVideocodecSetMemory's return value and the context it leaves.
+        citation = f"{self.VIDEOCODEC}:test_context_words"
+        row = self._set_memory([citation])
+        self.assertEqual((row["class"], row["basis"]), ("synthetic", f"registry evidence `{citation}`"))
+
+    def test_a_registration_only_citation_earns_nothing(self) -> None:
+        # Review of 4b84e89c6, finding 1: test_registration checks the names and the count the codec
+        # module registers and enters no NID.
+        row = self._set_memory([f"{self.VIDEOCODEC}:test_registration"])
+        self.assertEqual((row["class"], row["basis"]), ("unverified", "no recorded evidence"))
+
+    def test_an_unrelated_citation_earns_nothing(self) -> None:
+        # Finding 1: a codec test cited for __sceSasRevParam, which no codec test enters.
+        for function in ("test_registration", "test_context_words"):
+            with self.subTest(function=function):
+                rows = self._rows([self.SAS_REV_PARAM], {self.SAS_REV_PARAM[1]: [f"{self.VIDEOCODEC}:{function}"]})
+                self.assertEqual(rows[self.SAS_REV_PARAM[0]]["class"], "unverified")
+
+    def test_a_citation_that_names_no_function_earns_nothing(self) -> None:
+        self.assertEqual(self._set_memory([self.VIDEOCODEC])["class"], "unverified")
+
+    def test_a_citation_of_a_missing_native_selftest_earns_nothing(self) -> None:
+        missing = "tests/native/no_such_selftest.c"
+        self.assertFalse((ROOT / missing).exists())
+        row = self._set_memory([missing + ":test_context_words"])
+        self.assertEqual((row["class"], row["basis"]), ("unverified", "no recorded evidence"))
+
+    def test_the_old_src_rt_location_earns_nothing(self) -> None:
+        # The selftests left src/rt in 78fcae49a; a citation there names no file a build compiles.
+        self.assertEqual(self._set_memory(["src/rt/videocodec_selftest.c:test_context_words"])["class"], "unverified")
+
+    def test_a_test_of_one_nid_does_not_credit_another_nid_of_its_handler(self) -> None:
+        # Finding 2: _sceKernelLockLwMutex (0x7cff8cf3) shares h_LockLwMutex with sceKernelLockLwMutex
+        # (0xbea46419). test_lwmutex_hardware_codes asserts only the latter, and no registry rule
+        # declares the two aliases.
+        citation = "tests/native/hle_thread_selftest.c:test_lwmutex_hardware_codes"
+        rows = self._rows([("0xbea46419", "h_LockLwMutex"), ("0x7cff8cf3", "h_LockLwMutex")],
+                          {"h_LockLwMutex": [citation]})
+        self.assertEqual(rows["0xbea46419"]["class"], "synthetic")
+        self.assertEqual((rows["0x7cff8cf3"]["class"], rows["0x7cff8cf3"]["basis"]),
+                         ("unverified", "no recorded evidence"))
+
+    # The build rule.
+
+    def test_an_unused_variable_is_not_a_build_rule(self) -> None:
+        # Finding 3: the production build text with the videocodec-selftest rule replaced by a
+        # variable that no rule reads.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for path in makefile_text.makefile_paths():
+                copy = root / path.relative_to(ROOT)
+                copy.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(path, copy)
+            (root / self.VIDEOCODEC).parent.mkdir(parents=True)
+            shutil.copyfile(ROOT / self.VIDEOCODEC, root / self.VIDEOCODEC)
+            self.assertIn(self.VIDEOCODEC, ledger_mod.built_native_selftests(root))
+            fragment = root / "mk" / "selftests.mk"
+            lines = fragment.read_text(encoding="utf-8").split("\n")
+            start = next(i for i, line in enumerate(lines) if line.startswith("videocodec-selftest:"))
+            end = start + 1
+            while end < len(lines) and lines[end].startswith("\t"):
+                end += 1
+            lines[start:end] = [f"UNUSED_SOURCE := {self.VIDEOCODEC}"]
+            fragment.write_text("\n".join(lines), encoding="utf-8")
+            self.assertNotIn(self.VIDEOCODEC, ledger_mod.built_native_selftests(root))
+
+    def test_only_a_rule_a_selftest_target_reaches_builds_a_selftest(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "tests" / "native").mkdir(parents=True)
+            for name in ("direct", "var", "chain", "unused", "commented", "orphan", "norecipe"):
+                (root / "tests" / "native" / f"{name}_selftest.c").write_text("int main(void) { return 0; }\n",
+                                                                              encoding="utf-8")
+            (root / "Makefile").write_text(
+                "# tests/native/commented_selftest.c is named only in this comment\n"
+                "UNUSED_SOURCE := tests/native/unused_selftest.c\n"
+                "VAR_SOURCE := tests/native/var_selftest.c\n"
+                "CHAIN_SOURCE := tests/native/chain_selftest.c\n"
+                "CHAIN_OBJS = $(patsubst %.c,$(BUILD_DIR)/%.o,$(CHAIN_SOURCE))\n"
+                "CHAIN_BIN := $(BUILD_DIR)/chain_selftest.exe\n"
+                "direct-selftest:\n"
+                "\t$(CC) -o $(BUILD_DIR)/direct_selftest.exe tests/native/direct_selftest.c\n"
+                "\t$(BUILD_DIR)/direct_selftest.exe\n"
+                "var-selftest:\n"
+                "\t$(CC) -o $(BUILD_DIR)/var_selftest.exe $(VAR_SOURCE) && $(BUILD_DIR)/var_selftest.exe\n"
+                "chain-selftest: chain-build\n"
+                "\t$(CHAIN_BIN)\n"
+                "chain-build: $(CHAIN_BIN)\n"
+                "$(CHAIN_BIN): $(CHAIN_OBJS)\n"
+                "\t$(CC) -o $@ $^\n"
+                "orphan-build:\n"
+                "\t$(CC) -o $(BUILD_DIR)/orphan_selftest.exe tests/native/orphan_selftest.c\n"
+                "norecipe-selftest: tests/native/norecipe_selftest.c\n"
+                "gone-selftest:\n"
+                "\t$(CC) -o $(BUILD_DIR)/gone_selftest.exe tests/native/gone_selftest.c\n",
+                encoding="utf-8",
+            )
+            built = ledger_mod.built_native_selftests(root)
+        self.assertEqual(built, frozenset(f"tests/native/{name}_selftest.c" for name in ("direct", "var", "chain")))
+
+    def test_every_cited_selftest_a_selftest_target_builds_is_read(self) -> None:
+        # If the selftests move or their rules change shape, this fails until the reader follows them.
+        built = ledger_mod.built_native_selftests()
+        for path in ("tests/native/hle_thread_selftest.c", self.VIDEOCODEC, "tests/native/sched_selftest.c",
+                     "tests/native/psmf_media_selftest.c"):
+            with self.subTest(path=path):
+                self.assertIn(path, built)
+        # tools/test_sdkver_c.py compiles and runs this one; its own citation is the evidence.
+        self.assertNotIn("tests/native/sdkver_selftest.c", built)
+
+    # The entry rules, on synthetic selftests.
+
+    def _fixture_native(self, source: str, sources: list[tuple[str, str]] | None = None) -> Any:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "tests" / "native").mkdir(parents=True)
+            (root / self.FIXTURE).write_text(source, encoding="utf-8")
+            (root / "Makefile").write_text(
+                f"fixture-selftest:\n\t$(CC) -o fixture.exe {self.FIXTURE}\n\t./fixture.exe\n", encoding="utf-8"
+            )
+            return ledger_mod.native_selftest_evidence(root, sources=sources or [], cited={self.FIXTURE})
+
+    def test_only_an_asserted_call_enters_its_nid(self) -> None:
+        native = self._fixture_native(_CALLS_FIXTURE)
+        for function, nid, cls in (
+            ("test_call_only", 0x11111111, "unverified"),
+            ("test_message_only", 0x11111111, "unverified"),
+            ("test_table", 0x55555555, "unverified"),
+            ("test_never_run", 0x55555555, "unverified"),
+            ("test_asserted", 0x22222222, "synthetic"),
+            ("test_stored", 0x33333333, "synthetic"),
+            ("test_helper", 0x44444444, "synthetic"),
+        ):
+            with self.subTest(function=function):
+                key = f"0x{nid:08x}"
+                rows = self._rows([(key, "h_fixture")], {"h_fixture": [f"{self.FIXTURE}:{function}"]}, native)
+                self.assertEqual(rows[key]["class"], cls)
+
+    def test_a_result_that_is_not_the_operations_earns_nothing(self) -> None:
+        # Review of 5a6f7af3a: a result overwritten before the assertion, a dispatch helper that
+        # drops the result, a test `main` only mentions, and a table index the reader cannot
+        # resolve all passed as asserted. The constant index and the forwarding helper still do.
+        native = self._fixture_native(_LOOKALIKE_FIXTURE)
+        for function, nid, cls in (
+            ("test_overwritten", 0x61111111, "unverified"),
+            ("test_overwritten", 0x62222222, "synthetic"),
+            ("test_discarded", 0x63333333, "unverified"),
+            ("test_uncalled", 0x64444444, "unverified"),
+            ("test_const_index", 0x65555555, "synthetic"),
+            ("test_const_index", 0x66666666, "unverified"),
+            ("test_loop_index", 0x67777777, "unverified"),
+            ("test_checked", 0x68888888, "synthetic"),
+            ("test_clobbered", 0x69999999, "unverified"),
+        ):
+            with self.subTest(function=function, nid=hex(nid)):
+                key = f"0x{nid:08x}"
+                rows = self._rows([(key, "h_fixture")], {"h_fixture": [f"{self.FIXTURE}:{function}"]}, native)
+                self.assertEqual(rows[key]["class"], cls)
+
+    def test_a_recipe_that_skips_the_compile_builds_nothing(self) -> None:
+        # Review of 5a6f7af3a: the source is a prerequisite and the recipe only echoes.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "tests" / "native").mkdir(parents=True)
+            for name in ("skip", "echo", "build"):
+                (root / "tests" / "native" / f"{name}_selftest.c").write_text("int main(void) { return 0; }\n",
+                                                                              encoding="utf-8")
+            (root / "Makefile").write_text(
+                "COMPILE = $(CC) -o $@\n"
+                "skip-selftest: tests/native/skip_selftest.c\n"
+                "\t@echo SKIP compiler unavailable\n"
+                "echo-selftest: tests/native/echo_selftest.c\n"
+                "\t@echo SKIP gcc unavailable, not running $(CC)\n"
+                "build-selftest: tests/native/build_selftest.c\n"
+                "\t$(COMPILE) $<\n",
+                encoding="utf-8",
+            )
+            built = ledger_mod.built_native_selftests(root)
+        self.assertEqual(built, frozenset({"tests/native/build_selftest.c"}))
+
+    def test_a_forwarder_counts_only_for_the_one_nid_of_its_handler(self) -> None:
+        runtime = [("runtime_fixture.c",
+                    "uint32_t sr_hle_test_sole(CpuState *s) { return h_Sole(s); }\n"
+                    "uint32_t sr_hle_test_shared(CpuState *s) {\n    return h_Shared(s);\n}\n"
+                    "uint32_t sr_hle_test_logs(CpuState *s) { note(s); return h_Logs(s); }\n")]
+        native = self._fixture_native(_FORWARDERS_FIXTURE, runtime)
+        citation = [f"{self.FIXTURE}:test_forwarders"]
+        rows = self._rows(
+            [("0x00000011", "h_Sole"), ("0x00000021", "h_Shared"), ("0x00000022", "h_Shared"), ("0x00000031", "h_Logs")],
+            {"h_Sole": citation, "h_Shared": citation, "h_Logs": citation},
+            native,
+        )
+        self.assertEqual({nid: row["class"] for nid, row in rows.items()}, {
+            "0x00000011": "synthetic", "0x00000021": "unverified", "0x00000022": "unverified",
+            "0x00000031": "unverified",
+        })
 
 
 if __name__ == "__main__":

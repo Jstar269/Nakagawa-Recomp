@@ -58,6 +58,17 @@ writing, and generated AOT per-instruction hooks are disabled. Runtime seams use
 entirely. The benchmark command measures the remaining runtime branch cost rather than assuming a
 zero-cost binary.
 
+With `SR_PERF=1` each second also writes a `PERF_PACING` line (#4815, #4656), counters only: it
+splits the present into `acquire_ms` (the swapchain acquire), `fence_ms` (the frame's and the
+swapchain image's fence waits) and `queue_ms` (`vkQueuePresentKHR`), each with its longest single
+call (`max_`), beside `present_ms` and `presents`. It also counts the VBLANK waits that blocked
+(`vblank_waits`, any guest thread), the ones whose own service point first delivered a VBLANK
+that was due and not yet delivered (`owed_waits`, with `owed_episodes` delivered and `owed_multi`
+that delivered two or more), and, on Android, the host core the guest thread was on (`cpu`, -1
+elsewhere). An owed wait is an update that reached its wait a period or more after the VBLANK it
+follows, whatever made it late; the existing `PERF_ATTRIB vblank_late` lines say which phase the
+late latches were in. Nothing here changes when a VBLANK is delivered.
+
 The CSV's `fps` and `present_submits` columns count presents, re-presents of one finished frame
 included. `new_frames` counts new game frames as the overlay does: a present of a framebuffer other
 than the previous present's, or of one the GE drew to (a clear-only draw counts), blitted into or the
@@ -294,6 +305,107 @@ Quiet-host evidence here is an operator observation. The runtime's guest idle
 counter measures guest scheduling. Keep the evidence JSON and raw captures local for owned
 titles. Compare repeated matched windows before claiming a speed difference.
 
+For the [release baseline](COMPATIBILITY.md#release-performance-baselines), also set
+`SR_PRESENT_TRACE=1` and `SR_PERF_FRAMES=frames.csv` during the paced run. Add
+`--flip-baseline frames.csv` to the strict command above. At capture time, record the lowercase
+SHA-256 hashes of the complete stderr log and CSV in the evidence JSON as `present_trace_sha256`
+and `perf_frames_sha256`. These detect later file changes. The CSV has no run ID and a dropped
+log line may leave no counter discrepancy. Verify the capture is complete, all files came from
+the same run and both route landmarks were reached.
+
+The tool counts address changes between the logged start and end records, including the
+first present of the run if it falls inside. When a present and an edge share a VBlank,
+log order decides. If the first observed present follows the start record in that same VBlank,
+the tool refuses the run because a missing earlier line could hide a repeat.
+FPS uses the full guarded wall time. The median and nearest-rank
+p95 use the milliseconds between successive flips in that window, including time spent on
+same-address redraws. The tool checks the CSV against the summary's frame counters and the
+ordered presents. It exits with status 2 and prints no report if the guard fails, pacing changes,
+the records disagree, a redraw cannot be matched uniquely or a window has no complete interval.
+It also refuses a run started with cheats on.
+
+#### The release baseline in one command (#2750)
+
+`--release-baseline` launches the runs, records their evidence and prints the finished table rows:
+
+```powershell
+python tools/perf_attribution.py --release-baseline <private plan.json> --candidate <full commit>   # checks only
+python tools/perf_attribution.py --release-baseline <private plan.json> --candidate <full commit> `
+    --baseline-out <private folder>
+```
+
+The first form launches nothing. It checks the plan, each package's commit, executable, game and disc, and that
+the route, the seed and every absolute or `{package}` path the plan names exist. It cannot tell whether the route
+works. The second form runs each arm, a title in one mode, until the planned number of runs is accepted, in at most
+twice as many attempts. One unmeasured run comes first, so the caches are warm. It reads the processor load, the
+driver and the display from Windows, so it accepts no run on another system.
+
+Keep one output folder for a candidate. Every launch is recorded in its `launches.jsonl` before it starts and stays
+in the count, whatever becomes of it. After an interruption, the same command goes on with the same baseline. A
+changed plan, route, package or seed starts another baseline in a folder of its own, and its row says how many
+runs were made under other plans. A run folder that `launches.jsonl` does not name stops the job. Runs in another
+output folder are not known to the tool.
+
+The plan is private JSON. A package runs in its own folder, as the player starts it, so an `env` value needs an
+absolute path or a placeholder. The plan's own relative paths start at the plan's folder. In `arguments` and
+`env`, `{package}` is the package folder and `{run}` the run's own folder, which starts as a copy of `seed`:
+
+```json
+{
+  "release": "v0.1.0",
+  "runs": 5,
+  "arms": [{
+    "game": "Hot Shots Tennis: Get a Grip (UCUS98701)", "disc": "UCUS-98701 1.01",
+    "mode": "Authentic", "route": "fixed exhibition, first serve to third point",
+    "package": "packages/UCUS98701", "pad": "hst.route", "window": [12, 48],
+    "seed": "hst-start", "exit_at_vblank": 18000,
+    "arguments": ["--image", "{package}/<name>_image.bin", "<base>", "<run entry>", "none", "none", "--sched", "--gui"],
+    "env": {"PSP_ISO": "...", "SR_DATAROOT": "...", "SR_MEMSTICK": "{run}/memstick", "SR_GPU_GE": "1"},
+    "timeout_seconds": 900
+  }]
+}
+```
+
+- `game` and `disc` must be the ones `package.json` records.
+- An `Ace` arm also names its `timing_package`. The tool turns the package on for that arm and off for `Authentic`.
+  With other Ace features, `ace` holds the whole launch line as the run prints it in `ACE_MODE: exit (<line>; ...)`.
+- `window` is the route's first and last landmark, as step ordinals. Each must be a step that proves the landmark.
+- `exit_at_vblank` ends the run, because a finished route leaves the game running. Choose a VBlank safely after the
+  route's `ROUTE_OK` line. A route still running then is refused.
+- No run starts from what another one wrote. `SR_MEMSTICK` is required and is a folder below `{run}/`. So is every
+  other path in `env`, except the ones a run only reads: the disc image, the data, font, module, table, texture pack
+  and UI folders, and the keyboard script. The tool gives each run its own data folder, registry and `SR_FSDIR`. The
+  runs of an arm hand on one thing, the GPU renderer's pipeline cache.
+- The row publishes `release`, `game`, `disc`, `mode`, `route`, `timing_package`, `ace` and every `env` value
+  without a slash, which marks a path. The rest of the plan stays private.
+- The row's PC and settings come from Windows and from the run: processor, GPU, driver, Windows build, the primary
+  display's mode, window size, render scale and present mode. The plan cannot state them.
+- No inherited `SR_` or `NK_` variable reaches the run. The tool sets the measurement, pacing, cheat, replay and route
+  switches itself and refuses a plan that names one.
+
+A refused run is named on stderr and in `baseline.json`, and no number includes it. An arm without its planned
+runs gets no row, and the exit status is 1. The refusals:
+
+| Name | The run is refused because |
+| --- | --- |
+| `WRONG_GAME`, `WRONG_BUILD` | The package is for another game or disc version, or was not built from the candidate commit by the candidate's own installed player, or a file is not the one its `completion-manifest.json` records. Checked before anything starts and again before each launch. |
+| `CHEATS_ON` | It was started with cheats on, even if none applied. |
+| `WRONG_MODE`, `RENDER_FALLBACK` | Its log reports another timing package or Ace line than planned, an Ace feature that did not start, or a fallback renderer. |
+| `SETTINGS_UNKNOWN`, `SETTINGS_CHANGED` | A setting the row needs is missing, or changed during the run. |
+| `CACHE_COLD` | The GPU renderer did not start with a saved pipeline cache. |
+| `TRACE_INCOMPLETE` | The log or the frame file is cut short, malformed, or disagrees with the run's summary. |
+| `CLOCK_AMBIGUOUS` | Pacing changed, the clocks contradict each other, or a flip cannot be placed in the window. |
+| `HOST_NOT_IDLE` | Other programs used over 5% of the processor in a 5-second sample of the window, or it was not measured. The message gives the load. |
+| `ROUTE_FAILED`, `WRONG_ROUTE`, `RUN_FAILED`, `PAUSED`, `NO_INTERVAL` | The route, the exit, a pause or the window itself disqualifies it. |
+| `INPUT_CHANGED` | The package, the route or the seed changed since the job started, or the run's folder is not a copy of the seed. Nothing was launched. |
+| `CAPTURE_CHANGED`, `NOT_COMPARABLE` | A saved run was edited or replaced, or its settings differ from the accepted runs. |
+| `MEASUREMENT_REFUSED` | Another guard above failed. The message says which. |
+
+`PLAN_INVALID` stops the job before it starts, and `OUTPUT_FAILED` when the output folder cannot be written.
+
+The 5% limit is a share of the whole processor: on a PC with 24 threads it is a little more than one busy thread.
+GPU work of other programs is not measured, so close whatever draws or plays video.
+
 ### Measured overhead of the perf counters (#282)
 
 Two switches exist. `SR_PERF=1` turns the counters and one-second telemetry on at run time, and
@@ -513,7 +625,7 @@ repository ignores `*.nkcap`, and a capture is never committed or published.
 The player's launcher sets `SR_CODE_CAPTURE` for every title it starts, to the title's own folder
 `<user data>/cache/bringup/<DISC_ID>/captures` (created on launch, removed with the title's build
 cache). A value you set yourself is kept, and an empty one turns the capture off where the platform
-keeps empty variables. The player's BUILD PACKAGE and REBUILD PACKAGE (`nk_cli.py build-package`)
+keeps empty variables. The player's BUILD GAME and REBUILD GAME (`nk_cli.py build-package`)
 translate every capture that folder holds, so a rebuild takes the call the last run stopped at
 (#4010). This translation in the player's build is Experimental: it is shown on synthetic captures
 only, not yet measured on a retail title (#1933). Each capture must parse and carry the name the
@@ -690,8 +802,8 @@ observations.
 | `HLE: controlled refusal: <name> (NID 0x<nid>) returned 0x<code>; in the works (#341)` | `hle_note_unsupported()` (`src/rt/hle.c`) | Once per NID. The handler is registered only to answer a fixed error code (`0x8...`), because the function is not modelled yet. The game gets that error, not an invented success. Find the handler with the "Find an HLE handler" recipe in [Quick recipes](#quick-recipes). |
 | `HLE: compatibility exception: <name> (NID 0x<nid>) keeps result 0; semantics in the works (<issue>)` | `hle_note_success_exception()` (`src/rt/hle.c`) | Once per NID, after the handler ran. The handler returns 0 so the game can go on, but the real semantics are not modelled; `<issue>` is the tracking issue. If the game misbehaves near this call, start from that issue. |
 | `HLE unimplemented summary: <name> (NID 0x<nid>) -> 0x<code>; in the works (#341)` or `HLE unimplemented summary: <name> (NID 0x<nid>) kept compatibility result 0; in the works (<issue>)` | `hle_unsupported_summary()` (`src/rt/hle.c`), registered by `hle_register_unsupported_summary()` | Printed once at process exit (registered with `atexit`), one line for each NID that earlier printed a controlled refusal or a compatibility exception. It is the same information gathered at the end of the log. A run that ends with `_Exit`, such as the stop below, does not print it. |
-| `UNSUPPORTED_IMPORT: <name> <detail>; the run stops here (#308)` | `hle_unmodelled_stop()` (`src/rt/hle.c`) | A handler met an argument shape the runtime does not model. Under the scheduler the run exits with code 7 and the player shows an `unsupported-import-<name>` stop card. See `UNSUPPORTED_IMPORT` in [`FAILURE_CODES.md`](FAILURE_CODES.md). Fix or model the case; do not work around the stop. |
-| `HLE: unimplemented nid 0x<nid> (<name>) (thread uid 0x<uid>)`, then an indented line `-> add a handler in src/rt/hle.c: sr_hle_register(0x<nid>u, "<name>", h_...);` | `sr_syscall()` (`src/rt/hle.c`) | The game called an import with no handler at all (`<name>` is `unknown` if the NID is not in the name table). The run stops: exit code 7 under the scheduler, an HLE-miss stop otherwise. Add a handler, or an unsupported registration, for that NID. |
+| `UNSUPPORTED_IMPORT: <name> <detail>; the run stops here (#<issue>)` | `hle_unmodelled_stop()` (`src/rt/hle.c`) | A handler met an argument shape the runtime does not model. `<issue>` is 1139 for a `sceNetAdhoc` import, 4323 for another `sceNet`, `sceHttp` or `sceSsl` import, and 308 for any other (`hle_import_stop_issue()`). Under the scheduler the run exits with code 7 and the player shows an `unsupported-import-<name>` stop card. See `UNSUPPORTED_IMPORT` in [`FAILURE_CODES.md`](FAILURE_CODES.md). Fix or model the case; do not work around the stop. |
+| `HLE: unimplemented nid 0x<nid> (<name>) (thread uid 0x<uid>)`, then an indented line `-> add a handler in its subsystem's src/rt/hle_<subsystem>.c: sr_hle_register(0x<nid>u, "<regname>", h_...);` | `sr_syscall()` (`src/rt/hle.c`) | The game called an import with no handler at all. Both names come from the NID name table; for a NID not in it, `<name>` is `unknown` and `<regname>` is `sceUnknown`. The run stops: exit code 7 under the scheduler, an HLE-miss stop otherwise. Add a handler, or an unsupported registration, for that NID. |
 
 Two more lines come from registration and mean a build problem, not a game problem:
 `HLE: duplicate NID 0x<nid> (<name>) rejected; first was <name>` (`sr_hle_register_entry()` in
@@ -982,11 +1094,15 @@ Cross or Enter types the highlighted key, Circle or Esc cancels, Start or Tab co
 L/R switch letter case. A physical keyboard also types directly, and Backspace deletes. The
 field's maximum length and its inputtype (`SceUtilityOskData` at +0x10, PSPSDK layout) limit
 what it accepts. While it is open the title's pad reads nothing, including the sample whose
-press confirms or cancels it, and guest time keeps running.
+press confirms or cancels it, and guest time keeps running. A button still held when the
+keyboard closes stays out of the title's pad until it is released, so the press that closed it
+never reaches the title as a new press.
 
 A route answers the in-window keyboard with ordinary `PRESS` steps. The keyboard reads every
 controller sample while it is open, as the system keyboard polls the pad on a PSP, so a press
-it takes counts as read by the route. `SR_OSK_TEXT` and `SR_OSK_SCRIPT` are not needed for it.
+it takes counts as read by the route. What is left of that `PRESS` after the keyboard closes does not
+reach the title: give the title a `PRESS` of its own, after a `DELAY` when it is the same button (two
+`PRESS` steps in a row are one hold). `SR_OSK_TEXT` and `SR_OSK_SCRIPT` are not needed for it.
 `SR_WINDOW_HIDDEN=1` runs the same presenter with a hidden window, so a headless route keeps the
 window's keyboard and its frame capture without a visible window. The GDI window (`SR_VIDEO=gdi`)
 is made hidden too, but it draws no keyboard. The GPU selftest make targets (`HIDDEN_WINDOW_TARGETS` in
@@ -996,7 +1112,8 @@ environment, shows it. The player honours it too: under `SR_WINDOW_HIDDEN=1` it 
 (a refused `--launch-title`, the quit confirmation, a launcher that cannot start). It writes the box's
 title and text to stderr on one `[PLAYER] DIALOG_HIDDEN` line and goes on as if the box had been
 dismissed, with its Escape answer (Cancel for the quit confirmation, OK for the others), which the
-line names. Under the offscreen presenter, and in a hidden window that draws no keyboard,
+line names. On Windows, Open folder opens no window either: it writes the folder on one
+`[PLAYER] FOLDER_HIDDEN` line. Under the offscreen presenter, and in a hidden window that draws no keyboard,
 the overlay is not drawn and no input box opens. Without a configured script, the field stays open
 while the title continues.
 Otherwise Windows uses its native input box when the presenter cannot draw the keyboard. On a host without
@@ -1034,7 +1151,8 @@ for the drawing), and a person answers them:
   saved or deleted; stderr names it. A cancel is always a cancel.
 
 While a dialog is open the game's pad reads nothing and guest time keeps running, as under the
-keyboard, and Esc answers the dialog instead of opening the pause menu.
+keyboard, and a button still held when the dialog closes stays out of the game's pad until it is
+released. Esc answers the dialog instead of opening the pause menu.
 
 A run that nobody is watching is answered at the dialog's first update, so no test or route
 waits: a hidden window (`SR_WINDOW_HIDDEN`), a headless or offscreen presenter, and a run with
@@ -1864,7 +1982,8 @@ pulls of WASAPI and the 1024-frame pulls of DirectSound on the reference PC, a 1
 2048-frame channel holds nothing back, and a 256-frame one holds 665 or 1248 frames. A channel
 the device has played dry (a pull came while its stream had nothing to give) gets the hold as
 silence ahead of its next push; when that push is a counted dropout, `starved_ms` includes the
-silence. The start-up line
+silence. The time the device stood stopped while a window move or resize held the game is not
+silence and is left out, a refused restart and its retry included. The start-up line
 `audio: the host device takes N frames at R Hz per pull (T ms, M mixer frames)` gives SDL's chunk
 size at the device's rate and the same in 44.1 kHz mixer frames; the hold uses the mixer-frame
 figure, or the larger pull the device was measured to take: the widest single pull since the
@@ -1900,6 +2019,12 @@ them to the audit's own patterns, so renaming a field in C fails a test instead 
 `mingw32-make audio-selftest` checks the arithmetic the per-channel mixer publishes it from,
 and the HLE selftest's `test_audio_drift_window_reports_the_pacing_value` covers the window the
 runtime's own line prints.
+
+The log names the device the sound plays on when the output opens,
+`audio: playing on "NAME" (the system's default output)`, and again when the system moves the
+output to another device, as it can when a controller with a speaker is plugged in:
+`audio: the system's default output changed: now playing on "NEW" (was "OLD")`. The name is read
+again after each second of audio the device plays.
 
 The seconds before the guest owns its first frame are the runtime's own index
 scan: they are excluded from `presenting` and never counted as a stall.
@@ -1991,7 +2116,7 @@ capture.
 | `SR_PARTITION_TOP=HEX` | Override partition top |
 | `SR_CALLCOUNT=1` | Enable call counting |
 | `SR_CBLOG=1` | Log callback create/register/notify/dispatch to stderr |
-| `SR_PGD_KEYS=PATH` | Not read by public runtime builds: PGD-protected data is unsupported and the PGD backend is excluded; broader ISO-to-Play support is not available ([#308](https://github.com/Jstar269/nakagawa-recomp/issues/308)) |
+| `SR_PGD_KEYS=PATH` | Not read by any build: the disc PGD reader (`src/rt/pgd.c`, always on) takes the per-file key from the game at run time, never from a file. Only the private backend that was retired on 2026-10-25 read this variable. Console-bound PGD is unsupported ([#308](https://github.com/Jstar269/nakagawa-recomp/issues/308)) |
 
 There is no `SR_HLE_CONTINUE` switch. In a scheduled game run, an unimplemented NID is fatal;
 returning zero would turn an unknown operation into phantom success. Register the NID with real
@@ -2650,13 +2775,26 @@ The Vulkan runtime (`src/rt/gpu_sdl3vk/`) includes an opt-in in-game performance
     the game's frame rate. It used to be the overlay's "FPS" line.
   - **VBlank Rate**: Cadence of the scheduler's VBlank ticks in Hertz.
   - **Audio Status**: Whether the host audio stream is actively producing output (`Active` vs. `Inactive`).
+  - **Updates begun** (active Ace timing package): `Updates begun 1234  20.567 s` pairs the cumulative number of
+    logic updates started at the package's update boundary with elapsed host seconds since the run began. The line
+    appears only after the first observed update start. Data-only packages without an update boundary never show it.
+    The count never decreases within one program: it is kept wider than the package's 32-bit counter, so the
+    counter's wrap after 4294967295 updates adds one like any other update. A real reset to zero after counting
+    starts stays visible. The clock keeps running through pauses and loads. Toggling F3 resets neither value. To
+    measure updates per real second in a clip, subtract the first count from the second and divide by the difference
+    in seconds. Use two samples from the same run without a counter reset between them. A load alone does not reset
+    the displayed count.
   - **60 FPS logic** (enhancement builds only): when a 60 Hz logic package runs below 57 updates per second for
     three seconds, a red `60 FPS logic: <n>/s - SLOWED` line appears, also with the HUD off: then as a chip under
     Ace Mode's speed readout when the in-game UI is up, or in a box of its own at the top left without it
     ([ENHANCEMENT_CONTRACT.md section 9.5](ENHANCEMENT_CONTRACT.md#95-update-boundary-gating-counts-logic-updates)).
 - **Timing and Performance Guarantees**:
   - Reuses the low-overhead counters already tracked by `SR_PERF`; no parallel measurement system or polling thread is introduced.
-  - When disabled, overhead is a single branch check (`if (s_hud_enabled && ...)`), executing zero extra Vulkan commands and performing zero extra GPU work.
+  - When disabled, the presenter's overhead is a single branch check (`if (s_hud_enabled && ...)`), executing zero extra Vulkan commands and performing zero extra GPU work.
+  - The update count is published continuously, also while the HUD is off, so it is current the moment F3 opens:
+    with an active timing package that has an update boundary, every update start costs one comparison, one
+    increment and one atomic 64-bit store on the guest thread, F3 on or off. Its share of a real game frame is
+    unmeasured. Without such a package an update start publishes nothing.
   - When enabled, host-side drawing renders text onto an SDL3 surface after the guest frame is composed and copies it directly into the swapchain staging buffer, guaranteeing zero impact on guest-visible timing or emulation clocks.
   - Snapshot captures (`SR_FBSNAP` / visual evidence capture) capture the pristine guest framebuffer before the presentation blit, keeping automated tests and snapshots free of HUD artifacts.
 
@@ -2708,8 +2846,8 @@ player and game behave as they do for everyone ([#314](https://github.com/Jstar2
   (`SR_PADSCRIPT`) and `SR_EXIT_AT_VBLANK`; `record.json` says `PASS` and `recording.mkv` holds picture
   and sound ([Recording a video of a run](#recording-a-video-of-a-run)).
 - **Find the first GE draw where Vulkan departs from the software GE.** Build with
-  `mingw32-make ge-replay`, then run `build/ge_replay.exe <capture.ngef> --first-bad-draw` on a GE
-  capture. It replays draw prefixes through both renderers in one process and compares every colour
+  `mingw32-make ge-replay`, then run `build/<game>/ge_replay.exe <capture.ngef> --first-bad-draw` on a
+  GE capture. It replays draw prefixes through both renderers in one process and compares every colour
   target, depth buffer and block-transfer destination the prefix used. It prints
   `GE_FIRST_BAD_DRAW result=NO_DIFFERENCE`, or `result=FIRST_BAD_DRAW index=N` followed by a
   `GE_FBD_DRAW` line with that draw's command-list address and GE state, one `GE_FBD_REGION` line
@@ -2731,7 +2869,8 @@ player and game behave as they do for everyone ([#314](https://github.com/Jstar2
   executed Vulkan mutants and the overlapping-blend capture (#2109): a known difference on the
   snapshot destination-read path, `NO_DIFFERENCE` on the interlock path. `--dst-read
   snapshot|interlock` picks the path for a replay (`SR_GPU_DST_READ`, `src/rt/gpu_sdl3vk/README.md`).
-  `ge_replay --write-synthetic <path> [basic|overlap|wide|past|empty|many|deep|stall]` writes those captures.
+  `ge_replay --write-synthetic <path> [basic|overlap|wide|past|narrow|empty|many|deep|stall]` writes those
+  captures.
   The selftest also replays the `stall` capture with the software GE, which needs no Vulkan device: a
   list that stops at a stall address, goes on when the address moves and is left stalled in front of
   stale words must replay as the same two runs and the frame the live GE drew.
@@ -2803,25 +2942,25 @@ rebuild its images ([#2138](https://github.com/Jstar269/nakagawa-recomp/issues/2
 `gpu-capture-selftest` checks a 960x544 recording against a separate FSR 1 pass's output, byte for
 byte). As in the window, FSR 1 only enlarges: a recording no larger than the picture uses the
 scaling mode. `record.json` names the scaling that made each picture, not the setting that asked
-for it: `"filter"` is `anime4k` for a CPU-presented frame the movie upscaler
-(`SR_MOVIE_UPSCALE=anime4k`) doubled once or twice, then FSR 1 took it to the recording's size unless the
-doubled picture was already that size; `fsr1`; `sharp` (a nearest prescale to a whole multiple, then a linear
-shrink); `nearest` (one nearest-neighbour blit, which is what any mode draws at an exact multiple
-such as 960x544, and what `integer` draws when a multiple fits); `linear` (one linear blit, as
+for it: `"filter"` is `anime4k` for a CPU-presented frame, or a GE frame showing a decoded movie, that the
+movie upscaler (`SR_MOVIE_UPSCALE=anime4k`) doubled once or twice, then FSR 1 took it to the recording's size
+unless the doubled picture was already that size; `fsr1`; `sharp` (a nearest prescale to a whole multiple,
+then a linear shrink); `nearest` (one nearest-neighbour blit, which is what any mode draws at an exact
+multiple such as 960x544, and what `integer` draws when a multiple fits); `linear` (one linear blit, as
 `bilinear` draws at other sizes and every mode draws when the recording is smaller than the
 picture); `none` (a picture at its own size, as the CPU presenters record); or `mixed` when the
 written frames were made in more than one way. `"filter_frames"` counts the written frames by
 filter. When the recording's FSR 1 pass cannot be made, the log says so once and each frame is
-named by the scaling mode's blits. `gpu-capture-selftest` checks the name at 960x544, at a
-letterboxed 1000x600 and at a shrinking 320x180, in each mode. It is a clean capture:
-no host overlay reaches it, neither the HUD and its frame-rate readout nor the player's notices nor
-the pause overlay. `SR_VIDEOREC_SIZE=3840x2160` records 4K whatever the window's size. The CPU
+named by the scaling mode's blits. `gpu-capture-selftest` checks the name in each mode at 960x544 and at
+a letterboxed 1000x600, and with `sharp`, `integer` and FSR 1 at a shrinking 320x180. It is a clean
+capture: no host overlay reaches it, neither the HUD and its frame-rate readout nor the player's notices
+nor the pause overlay. `SR_VIDEOREC_SIZE=3840x2160` records 4K whatever the window's size. The CPU
 presenters (GDI, offscreen) record their 480x272 frame.
 
 The game's own frame rate is kept beside the picture instead, so footage of a 60 Hz presentation
 still says how many frames the game drew: `frames.csv` gives each video frame's count of guest flips
 (`sceDisplaySetFrameBuf` changes; Ace Mode's in-between pictures are not flips), `logic.srt` gives
-one subtitle per 60 frames (`game 29.9 fps (30 frames)`), and `record.json` gives the total.
+one subtitle per 60 frames (`game 30.0 fps (30 frames)`), and `record.json` gives the total.
 
 The folder receives `video.mkv` (FFV1, piped to FFmpeg's standard input), `audio.wav`, `frames.csv`
 (one row per frame: VBLANK, guest time, whether it is a `new` picture, a `repeat` or a `gap`, and its
@@ -2943,7 +3082,14 @@ retail title is private: keep it out of the repository and every upload.
    pass draws nothing, and
    `RENDER_NOTICE: hidden for the rest of this run` when the person hides it; no capture or recording holds the
    notice. Primitives the GPU renderer hands to the software rasterizer during a frame (`GEGPU_FALLBACK_*`) are
-   not part of this line and are not named over the picture.
+   not part of this line and are not named over the picture, except when a render target's or depth surface's image
+   could not be made for want of memory: the same chip then says "Out of graphics memory" once per run, and the run
+   prints `RENDER_NOTICE: gpu_memory is shown over the picture until hidden` (#3783).
+   The runtime also says some refusals the game is told about only by a PSP error (a refused save, a protected
+   disc file it could not read) in a short message in the game window's top-right toast, for 3 s (`gui_toast`,
+   #4850, #4948, #4939). Each prints `TOAST: shown: <caption>: <text>`, or
+   `TOAST: not shown (<reason>): <caption>: <text>` in a window that draws no in-game message (GDI, offscreen) or
+   cannot make the in-game UI.
 5. Check what the GPU renderer hands to the software rasterizer: while the GPU GE runs, `gegpu_fallback_counts`
    counts each primitive drawn by `ge.c` instead, and each synchronous readback that took, by reason, always.
    After each accepted present `gui_present` steps the rule in `src/core/nk_shared_helpers.h`

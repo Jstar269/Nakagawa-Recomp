@@ -130,6 +130,10 @@ class ImportTable:
     funcs: list[ImportedFunc] = field(default_factory=list)
     libraries: list[str] = field(default_factory=list)
     findings: list[str] = field(default_factory=list)
+    # (library, count) for each stub entry that declares variable imports. Their NIDs
+    # are not decoded here (imports.variable_imports models them); a gate that pins a
+    # whole import list uses this to refuse any variable import it cannot pin.
+    variables: list[tuple[str, int]] = field(default_factory=list)
     # SceModuleInfo.attribute (the first u16 of the module info record). The
     # PSP_MODULE_KERNEL bit (0x1000) marks a kernel-mode module; every other
     # module runs in user mode and may import only user (syscall) libraries.
@@ -898,6 +902,8 @@ def parse_import_table(data: bytes) -> ImportTable:
                     f"{what} declares {num_vars} variables but its variable-stub table "
                     f"pointer 0x{vstub_table:08x} is null or misaligned", code=CODE_TABLE_INVALID)
             _read_guest(data, gmap, vstub_table, 4, f"{what} variable-stub table")
+            assert libname is not None  # read above for any window that imports something
+            table.variables.append((libname, num_vars))
         if num_funcs:
             # Per-window pointer validation. The stub span check (first_sym ..
             # first_sym + num_funcs*8) requires 4-byte alignment, no 32-bit

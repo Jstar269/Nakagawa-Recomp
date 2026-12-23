@@ -199,6 +199,8 @@ class TestPadScript(unittest.TestCase):
             with self.assertRaises(pr.RefError, msg=text) as cm:
                 pr.parse_padscript(text)
             self.assertIn(why, str(cm.exception), text)
+            if why == "route program":
+                self.assertIn("driver cannot evaluate route conditions", str(cm.exception))
 
     def test_states_follow_the_runtime_rule(self):
         rows = [pr.PadRow(10, 0x4000, 5, None), pr.PadRow(12, 0x8, 1, (200, 100)),
@@ -344,11 +346,15 @@ class TestDrive(unittest.TestCase):
             self.drive(FakePPSSPP(pid="\u00b2"))
 
     def test_an_old_ppsspp_is_not_run(self):
-        for fake in (FakePPSSPP(version_has_pid=False), FakePPSSPP(has_run_until=False),
-                     FakePPSSPP(has_us=False)):
-            with self.assertRaises(pr.NotRun) as cm:
-                self.drive(fake)
-            self.assertEqual(cm.exception.reason, "ppsspp-too-old")
+        for fake, missing in ((FakePPSSPP(version_has_pid=False), "process id"),
+                              (FakePPSSPP(has_run_until=False), "cpu.runUntilTime"),
+                              (FakePPSSPP(has_us=False), "cpu.status")):
+            with self.subTest(missing=missing):
+                with self.assertRaises(pr.NotRun) as cm:
+                    self.drive(fake)
+                self.assertEqual(cm.exception.reason, "ppsspp-too-old")
+                self.assertIn(missing, cm.exception.detail)
+                self.assertIn("PPSSPP 2.0 or later", cm.exception.detail)
 
     def test_another_process_on_the_port_fails(self):
         with self.assertRaisesRegex(pr.CaptureFailed, "not the PPSSPP the driver started"):

@@ -88,6 +88,14 @@
 #define ACE_HAS_SMART2D 1       /* smart2d=on: nearest sampling for 1:1 2D draws above 1x (10.10, 11.3.3) */
 
 typedef enum { ACE_WIDE_OFF = 0, ACE_WIDE_FILL = 1 } AceWide;
+/* Widescreen Fill picture shape (#4966, contract 10.8): 0 adaptive (follow the window),
+ * 1 = 16:9, 2 = 21:9, 3 = 32:9. Carried as optional wideshape=<shape> only when fixed. */
+typedef enum {
+    ACE_WIDE_SHAPE_ADAPTIVE = 0,
+    ACE_WIDE_SHAPE_16_9 = 1,
+    ACE_WIDE_SHAPE_21_9 = 2,
+    ACE_WIDE_SHAPE_32_9 = 3
+} AceWideShape;
 typedef enum { ACE_SMOOTH_OFF = 0, ACE_SMOOTH_MATCH = 1, ACE_SMOOTH_X2 = 2 } AceSmooth;
 /* Widescreen Fill has no effective output while Smooth motion owns the HUD mask and depth.
  * Keep this rule shared by the presenter and the player's effective-settings row. */
@@ -134,6 +142,7 @@ typedef struct {
                         guest textures by (guest-visible, 10.10 and 11.3.3) */
     int smart2d;     /* smart2d=on: a textured draw that maps one texel to one pixel samples nearest at a
                         render scale above 1x (guest-visible, 10.10 and 11.3.3) */
+    int wide_shape;  /* AceWideShape (#4966): 0 adaptive (follow the window), else 16:9, 21:9 or 32:9 */
 } AceConfig;
 
 typedef enum {
@@ -427,6 +436,13 @@ int ace_det_flip(AceDetector *d, uint32_t vcount, int new_frame);
  * comes two VBLANKs after the one before it is held again. */
 int ace_det_holds(const AceDetector *d);
 const char *ace_rate_name(AceRate rate);   /* "60 Hz", "30 Hz", ..., "static", "variable" */
+/* The frame rate in Hz a presenter asks a display that takes a request for (#4815): the class's
+ * rate on the guest's VBLANK clock (59.94, 29.97, 19.98, 14.985), except that a 30 Hz class with
+ * smooth motion on shows an in-between on the VBLANK after each frame (gui_ace_vblank), so the
+ * screen gets 59.94 pictures a second and that is what is asked. NONE, STATIC and VARIABLE, and
+ * every title with Ace off (the detector reads NONE), get the VBLANK clock's own 59.94: the
+ * most a title can show, which is what the system chose for it anyway. */
+float ace_display_rate_hz(AceRate rate, int smooth);
 
 /* ---- observation: the speed readout --------------------------------------------------------- */
 
@@ -753,9 +769,11 @@ void ace_smooth_aux_report(const AceSmoothAuxStats *s);
  * shortly before the next VBLANK deadline, and the newest pad sample, which the guest has not
  * read yet, is refreshed from the host's input when the hold ends. The update computes what it
  * would have computed with that input, and the VBLANK schedule is unchanged: the hold only moves
- * the update's start later inside its own period. A hold whose update then overruns its
- * deadline lets the next VBLANK's sample in first (the next read returns one sample more) and
- * costs that update's frame (the contract's Timing item). The refreshed sample is built as a
+ * the update's start later inside its own period. A late verdict alone says nothing about
+ * frame loss. A VBLANK delivered before the next read can add a sample. At a test-first
+ * flip wait a delivered edge can save the wait. With the counter still zero and an edge pending,
+ * a permitted wait blocks until the following edge (for example, 17 ms from a VBLANK becomes
+ * 33.4 ms including the wait). The refreshed sample is built as a
  * VBLANK latch of the same host input would be (hle_route.c, ctrl_host_sample: buttons, stick
  * and stick=<counts> remap). It keeps every press the sample carried (a pulse, a button down in
  * it and up in the sample before, an unread earlier sample's press still down), so a press that
@@ -764,8 +782,9 @@ void ace_smooth_aux_report(const AceSmoothAuxStats *s);
  * (hle_input.c) leaves it as it was.
  *
  * The plan decides how long to hold. An update's work is the time from the end of its hold to
- * its thread's first VBLANK wait. The hold leaves room for the longest work of the last
- * ACE_PAD_COSTS updates, a quarter of it again and ACE_PAD_MARGIN_NS, and holds only once
+ * its thread's first VBLANK wait. A flip wait ends measurement even if skipped or rejected
+ * with CAN_NOT_WAIT (sr_enhancement_update_waits). The hold leaves room for the longest
+ * work of the last ACE_PAD_COSTS updates, a quarter of it again and ACE_PAD_MARGIN_NS, and holds only once
  * ACE_PAD_WARM updates in a row were measured. An update whose work ends after the deadline it
  * was held for is late: holding stops for ACE_PAD_BACKOFF_UPDATES updates and the margin grows
  * by ACE_PAD_MARGIN_STEP_NS, the added part up to ACE_PAD_MARGIN_MAX_NS. An update whose
@@ -856,7 +875,7 @@ int ace_pad_requested(void);
  * characters, is about 6 KB; ace_selftest's cell_report_worst checks that it fits with room for
  * eight more features of its average size. The player reads the report into a buffer of this size
  * (player_ace_last_session_line) and refuses a longer file. */
-#define ACE_REPORT_MAX 12288u
+#define ACE_REPORT_MAX 16384u
 /* The report's JSON for the run so far; 0 when it would not fit. */
 size_t ace_report_json(char *out, size_t cap);
 /* Settles the features that never ran (ace_confirm), then writes the report (SR_ACE_REPORT,
