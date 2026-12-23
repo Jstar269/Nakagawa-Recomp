@@ -865,6 +865,8 @@ static void unopened_error(const PackageHttpResponse *response, NkUpdateError *e
     offline_error(error);
     if (error && response->failure) {
         snprintf(error->detail, sizeof(error->detail), "%s", response->failure);
+    } else if (error && response->http_status == 407) {
+        snprintf(error->detail, sizeof(error->detail), "HTTP 407 (proxy sign-in)");
     }
 }
 
@@ -1139,6 +1141,9 @@ bool nk_update_download(PackageHttpOpen transport, void *transport_context,
             github_refused_error(download.failed_status, error);
         } else {
             download_error(code, message, downloads_dir, error);
+            if (error && download.failed_status == 407) {
+                snprintf(error->detail, sizeof(error->detail), "HTTP 407 (proxy sign-in)");
+            }
         }
         return false;
     }

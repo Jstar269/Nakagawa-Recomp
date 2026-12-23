@@ -1658,6 +1658,7 @@ static void test_download(void) {
     assert(!nk_update_download(fake_open, &net, &release, &signer.keys, downloads, NULL, NULL,
                                zip, sizeof(zip), NULL, &error));
     assert(strcmp(error.code, "UPDATE_OFFLINE") == 0 && zip[0] == '\0');
+    assert(strcmp(error.detail, "HTTP 407 (proxy sign-in)") == 0);
     assert_nothing_left(expected_zip);
     /* The four failures after which the player offers no release page, and no other. */
     assert(nk_update_error_distrusts_release("UPDATE_SIGNATURE_INVALID"));
@@ -2814,6 +2815,7 @@ static void test_latest_release_choice(void) {
         script_hop(&script, 407, NULL, "proxy");
         assert(!nk_update_check(&k_windows, following_open, &script, "0.0.1", &result, &error));
         assert(strcmp(error.code, "UPDATE_OFFLINE") == 0);
+        assert(strcmp(error.detail, "HTTP 407 (proxy sign-in)") == 0);
         assert(script.requests == 1 && script.opened == 1 && script.closed == 1);
     }
     printf("[UPDATE_CHECK_TEST] latest full release: PASS\n");
