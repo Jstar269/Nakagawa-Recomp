@@ -5894,7 +5894,7 @@ static void motion_tap_sprite_through(int i, const Vtx *p0, const Vtx *p1) {
     s_motion_tap->sprite(s_motion_tap->user, pos, v, 2, GE_MOTION_DRAW);
 }
 
-/* The corners transform_vtx_3d computed for the transform-mode sprite being assembled (its
+/* The corners project_point_vtx was given for the transform-mode sprite being assembled (its
  * Vtx result is already projected). A PRIM starts with none; a sprite uses up its own. */
 static GeMotionVtx s_motion_corner[2];
 static unsigned s_motion_corners;
@@ -5905,33 +5905,37 @@ static void motion_tap_sprite_clip(int i, int decision) {
     s_motion_corners = 0;
 }
 
-/* Compatibility wrapper for points/lines/sprites: reject behind-camera vertices. */
-static int transform_vtx_3d(uint32_t addr, const VFmt *vf, Vtx *o) {
-    CVtx c;
-    transform_vtx_clip(addr, vf, &c);
-    if (s_motion_tap) motion_tap_cvtx(&c, &s_motion_corner[s_motion_corners++ & 1u]);
+/* A point or a sprite corner: project it, or reject it when it is behind the camera (returns 0). */
+static int project_point_vtx(const CVtx *c, Vtx *o) {
+    if (s_motion_tap) motion_tap_cvtx(c, &s_motion_corner[s_motion_corners++ & 1u]);
     /* Fail closed on a non-finite position (see CVtx::nf): the tests below all compare false
      * against NaN, so a NaN point or sprite corner would project to a NaN rect. */
-    if (c.nf) {
+    if (c->nf) {
         if (s_primitive_profile_counting) s_cpu_profile_stats.primitive_profile_vertex_rejects++;
         s_stat.nonfinite++; return 0;
     }
-    if (c.cw <= NEAR_W) {
+    if (c->cw <= NEAR_W) {
         if (s_primitive_profile_counting) s_cpu_profile_stats.primitive_profile_vertex_rejects++;
         s_stat.nearclip++; return 0;
     }
     /* PSP point/sprite acceptance: out-of-range or out-of-z vertices are dropped whole
      * (PPSSPP Clipper::ProcessRect / ProcessPoint; rects do not clip against any plane). */
-    if (c.oor) {
+    if (c->oor) {
         if (s_primitive_profile_counting) s_cpu_profile_stats.primitive_profile_vertex_rejects++;
         s_stat.nearclip++; return 0;
     }
-    if (!ge.depth_clip && (c.ozp || c.ozn)) {
+    if (!ge.depth_clip && (c->ozp || c->ozn)) {
         if (s_primitive_profile_counting) s_cpu_profile_stats.primitive_profile_vertex_rejects++;
         s_stat.nearclip++; return 0;
     }
-    project_cvtx(&c, o);
+    project_cvtx(c, o);
     return 1;
+}
+
+static int transform_vtx_3d(uint32_t addr, const VFmt *vf, Vtx *o) {
+    CVtx c;
+    transform_vtx_clip(addr, vf, &c);
+    return project_point_vtx(&c, o);
 }
 
 /* BOUNDINGBOX (0x07): does the box submitted in the current vertex format possibly reach
@@ -7805,6 +7809,14 @@ static void primitive_profile_note_draw(int type, int count, const VFmt *vf) {
         s_cpu_profile_stats.primitive_profile_eligible[GE_PRIM_PROFILE_CLIPPING_ACCEPTANCE] += triangles;
 }
 
+/* A vertex an earlier PRIM left for one of type 7, as that PRIM transformed it (prim_keep_tail). */
+typedef struct {
+    CVtx clip;                     /* a through-mode vertex: w 1, inside every plane */
+    Vtx screen;                    /* where it was drawn; not set when clip was behind the eye */
+    float hx, hy;                  /* the drawing position times clip.cw, which any w has */
+    int through;                   /* read in through mode */
+} PrimKept;
+
 /* What one PRIM command decoded to: the values every stage of draw_prim reads. */
 typedef struct {
     int type, count, idxfmt;
@@ -7817,30 +7829,68 @@ typedef struct {
      * all from 0. `odd` is set when a strip's vertex 0 here was an odd one of the whole strip, whose
      * triangles alternate their winding. Every other PRIM has npend 0 and odd 0. */
     int npend, total, odd;
-    uint32_t pend_addr[2], pend_vtype[2];
-    VFmt pend_vf[2];
+    PrimKept pend[2];
 } DrawPrimCtx;
 
 /* What the last PRIM left for one of type 7 to go on with, as ge_imm_vertex keeps it for VAP's type 7:
  * its type, and the vertices the next primitive still needs (the open part of a line, triangle or
  * sprite, a strip's last two, a fan's first and last). PSP recording: pspautotests
  * gpu/primitives/continue (every type, in through and transform mode, with VADDR sent again and with
- * VADDR left to go on; #5672). The vertices are kept by address and transformed again, which costs
- * the PRIMs nobody continues nothing. That gives the same vertices while the transform state and
- * their memory stay as they were, all the recording covers; prim_resume names a change of state. */
+ * VADDR left to go on; #5672).
+ *
+ * The vertices are kept transformed: a state change before the type 7 reaches its new vertices only.
+ * Measured on a PSP-3000 (6.61, #5776): the world and view matrix, the viewport centre, the offset, the
+ * texture scale, the vertex format and the end of the list. It also goes on from transform to through
+ * mode and back as if nothing had changed, and a strip that began flat stays flat.
+ *
+ * Not measured:
+ * - the other matrices, the viewport scale and the texture offset and map mode follow the same rule;
+ * - a light, material or fog command: the kept vertex has its colour and fog already (prim_resume says so);
+ * - a texture size: a kept transform-mode coordinate is a fraction of the new size, as a new one is;
+ * - a strip that began smooth takes flat shading from the state at the type 7;
+ * - a type 7 before any PRIM, or in through mode after a vertex with no place on the screen: not drawn. */
 static struct {
     int type;                      /* 0 to 6, or -1 before the first PRIM */
     int n, odd;
-    uint32_t addr[2], vtype[2];
-    uint32_t transform_serial;     /* s_transform_serial when they were drawn */
+    int flat;                      /* the primitive began with flat shading */
+    PrimKept v[2];
+    /* The state the vertices were kept under. */
+    uint32_t viewport_raw[6], offsetx, offsety;
+    int tex_w, tex_h;
+    int fog_enable;
+    float fog[2];
+    uint32_t light_serial;
 } s_prim_tail = { .type = -1 };
-static uint32_t s_transform_serial;   /* bumped by every matrix, viewport, offset and light command */
+static uint32_t s_prim_light_serial;   /* bumped by every light and material command */
+
+/* The two vertices a strip or fan of this PRIM would leave, as its loop transformed them. */
+static struct { int n; CVtx clip[2]; Vtx vtx[2]; } s_prim_last;
 
 static void prim_resume_note(unsigned bit, const char *what) {
     static unsigned noted;         /* each kind once per run */
     if (noted & bit) return;
     noted |= bit;
     fprintf(stderr, "GE: PRIM type 7 (go on with the last primitive): %s\n", what);
+}
+
+static float prim_kept_axis(float h, float cw, uint32_t scale, uint32_t centre, float off) {
+    const float s = decode_float24(scale);
+    return s != 0.0f ? (h - (decode_float24(centre) - off) * cw) / s : 0.0f;
+}
+
+/* Give a kept vertex the clip position that the viewport and offset of now put where it was drawn.
+ * A triangle across the near plane is cut in clip space, and a motion tap projects from there. */
+static void prim_kept_rebase(PrimKept *k) {
+    const float offx = (float)(ge.offsetx & 0xFFFF) / 16.0f, offy = (float)(ge.offsety & 0xFFFF) / 16.0f;
+    CVtx *c = &k->clip;
+    c->cx = prim_kept_axis(k->hx, c->cw, ge.viewport_raw[0], ge.viewport_raw[3], offx);
+    c->cy = prim_kept_axis(k->hy, c->cw, ge.viewport_raw[1], ge.viewport_raw[4], offy);
+    if (k->through) {   /* it is never cut itself, so its depth stays between the near and far planes */
+        const float z = prim_kept_axis(k->screen.z, 1.0f, ge.viewport_raw[2], ge.viewport_raw[5], 0.0f);
+        c->cz = z < -1.0f ? -1.0f : z > 1.0f ? 1.0f : z;
+        c->sz = k->screen.z;
+    }
+    if (c->cw != 0.0f) { c->sx = k->hx / c->cw + offx; c->sy = k->hy / c->cw + offy; }
 }
 
 /* Fill in a PRIM's npend, total and odd. For type 7 that also gives c->type the type it goes on with;
@@ -7853,18 +7903,33 @@ static int prim_resume(DrawPrimCtx *c) {
         prim_resume_note(1u, "no PRIM came before it; not drawn");
         return 0;
     }
+    const int moved = memcmp(s_prim_tail.viewport_raw, ge.viewport_raw, sizeof s_prim_tail.viewport_raw) != 0 ||
+                      s_prim_tail.offsetx != ge.offsetx || s_prim_tail.offsety != ge.offsety;
+    const int resized = s_prim_tail.tex_w != ge.tex_w || s_prim_tail.tex_h != ge.tex_h;
+    const float fog[2] = { ge.fog_end, ge.fog_slope };
+    const int relit = s_prim_tail.light_serial != s_prim_light_serial || s_prim_tail.fog_enable != ge.fog_enable ||
+                      memcmp(s_prim_tail.fog, fog, sizeof fog) != 0;
     for (int i = 0; i < s_prim_tail.n; i++) {
-        c->pend_addr[i] = s_prim_tail.addr[i];
-        c->pend_vtype[i] = s_prim_tail.vtype[i];
-        decode_vtype(s_prim_tail.vtype[i], &c->pend_vf[i]);
-        if (c->pend_vf[i].through != c->vf.through) {
-            prim_resume_note(2u, "it changes between through and transform mode, which is not measured; not drawn");
+        PrimKept *k = &c->pend[i];
+        *k = s_prim_tail.v[i];
+        const CVtx *v = &k->clip;
+        if (c->vf.through && !k->through &&
+            (v->nf || v->cw <= NEAR_W || v->oor || (!ge.depth_clip && (v->ozp || v->ozn)))) {
+            prim_resume_note(2u, "it goes on in through mode after a vertex with no place on the screen, which is "
+                                 "not measured; not drawn");
             return 0;
         }
+        if (moved || k->through) prim_kept_rebase(k);
+        if (k->through) continue;
+        if (resized && s_prim_tail.tex_w > 0 && s_prim_tail.tex_h > 0) {
+            const float ru = (float)ge.tex_w / (float)s_prim_tail.tex_w, rv = (float)ge.tex_h / (float)s_prim_tail.tex_h;
+            k->clip.u *= ru; k->screen.u *= ru;
+            k->clip.v *= rv; k->screen.v *= rv;
+        }
+        if (relit || resized)
+            prim_resume_note(4u, "a light, material, fog or texture size command came between, which is not measured; "
+                                 "the earlier vertices keep their colour, their fog and their place in the texture");
     }
-    if (s_prim_tail.n && !c->vf.through && s_prim_tail.transform_serial != s_transform_serial)
-        prim_resume_note(4u, "a matrix, viewport or light command came between; the earlier vertices are "
-                             "transformed again with the new state, which is not measured");
     c->type = s_prim_tail.type;
     c->npend = s_prim_tail.n;
     c->total += c->npend;
@@ -7872,14 +7937,35 @@ static int prim_resume(DrawPrimCtx *c) {
     return 1;
 }
 
-/* Keep what a PRIM of type 7 after this one would go on with. */
+static void prim_kept_from_clip(PrimKept *k, const CVtx *v) {
+    k->clip = *v;
+    k->through = 0;
+    k->hx = v->cx * decode_float24(ge.viewport_raw[0]) +
+            (decode_float24(ge.viewport_raw[3]) - (float)(ge.offsetx & 0xFFFF) / 16.0f) * v->cw;
+    k->hy = v->cy * decode_float24(ge.viewport_raw[1]) +
+            (decode_float24(ge.viewport_raw[4]) - (float)(ge.offsety & 0xFFFF) / 16.0f) * v->cw;
+    if (v->cw > NEAR_W) project_cvtx(v, &k->screen);
+}
+
+static void prim_kept_from_vtx(PrimKept *k, const Vtx *v) {
+    memset(&k->clip, 0, sizeof k->clip);
+    k->clip.cw = 1.0f;
+    k->clip.u = v->u; k->clip.v = v->v;
+    k->clip.fog = k->clip.fog_arg = v->fog;
+    k->clip.r = v->r; k->clip.g = v->g; k->clip.b = v->b; k->clip.a = v->a;
+    k->through = 1;
+    k->hx = v->x; k->hy = v->y;
+    k->screen = *v;
+}
+
+/* Keep what a PRIM of type 7 after this one would go on with. Runs after the draw and before any other
+ * command, so the state is still the draw's. */
 static void prim_keep_tail(const DrawPrimCtx *c) {
     const int t = c->total;
     int keep[2], n = 0;
     s_prim_tail.type = c->type;
     s_prim_tail.odd = c->odd;
     s_prim_tail.n = 0;
-    s_prim_tail.transform_serial = s_transform_serial;
     switch (c->type) {
         case 1: case 6: if (t & 1) keep[n++] = t - 1; break;
         case 2: if (t > 0) keep[n++] = t - 1; break;
@@ -7891,13 +7977,11 @@ static void prim_keep_tail(const DrawPrimCtx *c) {
         case 5: if (t > 0) keep[n++] = 0; if (t > 1) keep[n++] = t - 1; break;
         default: break;                                              /* points leave nothing */
     }
+    if (!n) return;
     for (int k = 0; k < n; k++) {
+        PrimKept *o = &s_prim_tail.v[k];
         const int i = keep[k] - c->npend;
-        if (i < 0) {
-            s_prim_tail.addr[k] = c->pend_addr[keep[k]];
-            s_prim_tail.vtype[k] = c->pend_vtype[keep[k]];
-            continue;
-        }
+        if (i < 0) { *o = c->pend[keep[k]]; continue; }
         uint32_t vi = (uint32_t)i;
         if (c->idxfmt) {
             /* A list whose indices end outside guest memory leaves nothing to go on with. */
@@ -7905,44 +7989,89 @@ static void prim_keep_tail(const DrawPrimCtx *c) {
             if (!sr_inrange_n(c->ibase + vi * size, size)) return;
             vi = index_value(c->ibase, c->idxfmt, i);
         }
-        s_prim_tail.addr[k] = c->vbase + vi * (uint32_t)c->vf.stride;
-        s_prim_tail.vtype[k] = ge.vtype;
+        const uint32_t addr = c->vbase + vi * (uint32_t)c->vf.stride;
+        if (!sr_inrange_n(addr, (uint32_t)c->vf.stride)) return;     /* nor does a vertex out there */
+        if (c->vf.through) {
+            Vtx v;
+            if (!s_prim_last.n) load_vtx(addr, &c->vf, &v);
+            prim_kept_from_vtx(o, s_prim_last.n ? &s_prim_last.vtx[k] : &v);
+        } else {
+            CVtx v;
+            if (!s_prim_last.n) transform_vtx_clip(addr, &c->vf, &v);
+            prim_kept_from_clip(o, s_prim_last.n ? &s_prim_last.clip[k] : &v);
+        }
     }
     s_prim_tail.n = n;
+    memcpy(s_prim_tail.viewport_raw, ge.viewport_raw, sizeof s_prim_tail.viewport_raw);
+    s_prim_tail.offsetx = ge.offsetx; s_prim_tail.offsety = ge.offsety;
+    s_prim_tail.tex_w = ge.tex_w; s_prim_tail.tex_h = ge.tex_h;
+    s_prim_tail.fog_enable = ge.fog_enable;
+    s_prim_tail.fog[0] = ge.fog_end; s_prim_tail.fog[1] = ge.fog_slope;
+    s_prim_tail.light_serial = s_prim_light_serial;
 }
 
-/* Vertex i of the primitive: its address, and its format in *vf. */
-static uint32_t prim_vertex(const DrawPrimCtx *c, int i, const VFmt **vf) {
-    if (__builtin_expect(i < c->npend, 0)) {
-        primitive_profile_begin_vertex();
-        *vf = &c->pend_vf[i];
-        return c->pend_addr[i];
+/* The profiles count every vertex use of a draw as a decode (primitive_profile_note_draw,
+ * draw_prim_note_profile). A kept vertex is a use that decodes nothing: take it out again. */
+static void prim_note_kept_use(const DrawPrimCtx *c) {
+    GeCpuProfileStats *s = &s_cpu_profile_stats;
+    if (s_cpu_profile) s->vertex_decode_uses--;
+    if (!s_primitive_profile_counting) return;
+    s->primitive_profile_vertices--;
+    s->primitive_profile_eligible[GE_PRIM_PROFILE_VERTEX_FETCH_DECODE]--;
+    if (c->type >= 3 && c->type <= 5) s->primitive_profile_triangle_vertex_uses--;
+    else                              s->primitive_profile_non_triangle_vertex_uses--;
+    if (c->vf.through) {
+        s->primitive_profile_through_vertex_uses--;
+    } else {
+        s->primitive_profile_transform_vertices--;
+        s->primitive_profile_transform_vertex_uses--;
+        s->primitive_profile_eligible[GE_PRIM_PROFILE_TRANSFORM]--;
+        if (ge.lighting_enable) s->primitive_profile_eligible[GE_PRIM_PROFILE_LIGHTING]--;
     }
-    *vf = &c->vf;
+}
+
+/* The address of vertex i of the primitive, one of this command's own (i >= npend). */
+static uint32_t prim_vertex(const DrawPrimCtx *c, int i) {
     return prim_vtx_addr(c->vbase, c->ibase, c->idxfmt, i - c->npend, c->vf.stride);
 }
 
+/* Kept vertex i for a through-mode draw, whose coordinates are not over w. */
+static void prim_kept_through(const DrawPrimCtx *c, int i, Vtx *o) {
+    prim_note_kept_use(c);
+    *o = c->pend[i].screen;
+    o->u = c->pend[i].clip.u; o->v = c->pend[i].clip.v;
+    o->rw = 1.0f; o->fog = 1.0f;
+}
+
 static void prim_load_vtx(const DrawPrimCtx *c, int i, Vtx *o) {
-    const VFmt *vf;
-    const uint32_t addr = prim_vertex(c, i, &vf);
-    load_vtx(addr, vf, o);
+    if (__builtin_expect(i < c->npend, 0)) { prim_kept_through(c, i, o); return; }
+    load_vtx(prim_vertex(c, i), &c->vf, o);
 }
 
 static void prim_transform_clip(const DrawPrimCtx *c, int i, CVtx *o) {
-    const VFmt *vf;
-    const uint32_t addr = prim_vertex(c, i, &vf);
-    transform_vtx_clip(addr, vf, o);
+    if (__builtin_expect(i < c->npend, 0)) { prim_note_kept_use(c); *o = c->pend[i].clip; return; }
+    transform_vtx_clip(prim_vertex(c, i), &c->vf, o);
 }
 
 static void prim_transform_clip_cached(const DrawPrimCtx *c, int i, CVtx *o) {
-    if (__builtin_expect(i < c->npend, 0)) { prim_transform_clip(c, i, o); return; }
+    if (__builtin_expect(i < c->npend, 0)) { prim_note_kept_use(c); *o = c->pend[i].clip; return; }
     transform_vtx_clip_cached(c->vbase, c->ibase, c->idxfmt, i - c->npend, &c->vf, o);
 }
 
+/* project_cvtx of vertex i, which no plane cut: a kept one stays where it was drawn. */
+static void prim_project(const DrawPrimCtx *c, int i, const CVtx *v, Vtx *o) {
+    if (__builtin_expect(i < c->npend, 0)) *o = c->pend[i].screen;
+    else project_cvtx(v, o);
+}
+
 static int prim_transform_vtx(const DrawPrimCtx *c, int i, Vtx *o) {
-    const VFmt *vf;
-    const uint32_t addr = prim_vertex(c, i, &vf);
-    return transform_vtx_3d(addr, vf, o);
+    if (__builtin_expect(i < c->npend, 0)) {
+        prim_note_kept_use(c);
+        if (!project_point_vtx(&c->pend[i].clip, o)) return 0;
+        *o = c->pend[i].screen;
+        return 1;
+    }
+    return transform_vtx_3d(prim_vertex(c, i), &c->vf, o);
 }
 
 /* Profiling counters for one PRIM: vertex uses by primitive type (s_cpu_profile only). */
@@ -8016,6 +8145,11 @@ static void draw_prim_through(const DrawPrimCtx *cx) {
                 prim_load_vtx(cx, i1, &b);
                 prim_load_vtx(cx, i2, &c);
             }
+            if (type != 3 && i == count - 1) {   /* what a type 7 goes on with */
+                s_prim_last.n = 2;
+                s_prim_last.vtx[0] = type == 5 ? a : b;
+                s_prim_last.vtx[1] = c;
+            }
             uint64_t assembly_started = tri_profile_slot == 1 ? SDL_GetTicksNS() : 0;
             /* Same submission-order culling as transform mode (the GE culls in through
              * mode too); strips alternate, provoking vertex stays last. */
@@ -8035,11 +8169,13 @@ static void draw_prim_through(const DrawPrimCtx *cx) {
     } else if (type == 6) {   /* sprites */
         for (int i = 1; i < count; i += 2) {
             Vtx p0, p1;
-            const VFmt *vf0, *vf1;
-            uint32_t va0 = prim_vertex(cx, i - 1, &vf0);
-            uint32_t va1 = prim_vertex(cx, i, &vf1);
-            load_vtx(va0, vf0, &p0);
-            load_vtx(va1, vf1, &p1);
+            const VFmt *vf = &cx->vf;
+            const int kept = i - 1 < cx->npend;
+            uint32_t va0 = kept ? 0u : prim_vertex(cx, i - 1);
+            uint32_t va1 = prim_vertex(cx, i);
+            if (kept) { prim_kept_through(cx, i - 1, &p0); va0 = va1; }   /* it has no address any more */
+            else load_vtx(va0, vf, &p0);
+            load_vtx(va1, vf, &p1);
             if (watch_now) {
                 int xa=(int)fminf(p0.x,p1.x), xb=(int)fmaxf(p0.x,p1.x);
                 int ya=(int)fminf(p0.y,p1.y), yb=(int)fmaxf(p0.y,p1.y);
@@ -8061,11 +8197,11 @@ static void draw_prim_through(const DrawPrimCtx *cx) {
             {
                 int xa=(int)fminf(p0.x,p1.x), xb=(int)fmaxf(p0.x,p1.x);
                 int ya=(int)fminf(p0.y,p1.y), yb=(int)fmaxf(p0.y,p1.y);
-                uint32_t xwidth = vf1->pos_fmt == 3 ? 4u :
-                                  (vf1->pos_fmt == 2 ? 2u : 1u);
+                uint32_t xwidth = vf->pos_fmt == 3 ? 4u :
+                                  (vf->pos_fmt == 2 ? 2u : 1u);
                 ge_arm_rect_maybe(xa,ya,xb,yb,va0,va1,
-                                  (uint32_t)vf1->stride,
-                                  (uint32_t)vf1->pos_off, xwidth);
+                                  (uint32_t)vf->stride,
+                                  (uint32_t)vf->pos_off, xwidth);
             }
             if (s_gelog&&(ge.tex_enable&&!ge.clear)) { static int sn=0; if(sn++<12)
                 fprintf(stderr,"  texspr (%.0f,%.0f)-(%.0f,%.0f) uv(%.0f,%.0f)-(%.0f,%.0f) tex=0x%08" PRIx32 " %dx%d fmt=%" PRIu32 " bufw=%" PRIu32 "\n",
@@ -8234,10 +8370,9 @@ static void draw_prim_xform_lines(const DrawPrimCtx *c) {
             s_stat.nearclip++;
             CVtx both[2]; both[0] = ca; both[1] = cb;
             s_primitive_profile_counting = 0;
-            const VFmt *dump_vf;
-            uint32_t dump_addr = prim_vertex(c, i - 1, &dump_vf);
+            uint32_t dump_addr = prim_vertex(c, i - 1 < c->npend ? i : i - 1);
             s_primitive_profile_counting = s_primitive_profile;
-            near_dump("line", dump_addr, dump_vf, both, 2);
+            near_dump("line", dump_addr, &c->vf, both, 2);
             continue;
         }
         if (da < 0.0f)       { CVtx t; clip_lerp_cvtx(&ca,&cb, da/(da-db2), &t); ca=t; }
@@ -8247,7 +8382,9 @@ static void draw_prim_xform_lines(const DrawPrimCtx *c) {
         /* PPSSPP ProcessLine: clip-created endpoints outside the screen grid kill the line. */
         if (clip_vtx_out_of_range(&ca) || clip_vtx_out_of_range(&cb)) { s_stat.nearclip++; continue; }
         Vtx a, b;
-        project_cvtx(&ca,&a); project_cvtx(&cb,&b);
+        if (da < 0.0f) project_cvtx(&ca,&a);   /* cut: not vertex i - 1 any more */
+        else prim_project(c, i - 1, &ca, &a);
+        project_cvtx(&cb,&b);
         draw_line_vtx(&a,&b,1);
     }
 }
@@ -8315,6 +8452,11 @@ static void draw_prim_xform_triangles(const DrawPrimCtx *cx, int rt) {
             prim_transform_clip_cached(cx, i1, &cv[1]);
             prim_transform_clip_cached(cx, i2, &cv[2]);
         }
+        if (type != 3 && i == count - 1) {   /* what a type 7 goes on with */
+            s_prim_last.n = 2;
+            s_prim_last.clip[0] = cv[type == 5 ? 0 : 1];
+            s_prim_last.clip[1] = cv[2];
+        }
 
         uint64_t acceptance_started = tri_profile_slot == 0 ? SDL_GetTicksNS() : 0;
 
@@ -8325,8 +8467,9 @@ static void draw_prim_xform_triangles(const DrawPrimCtx *cx, int rt) {
          * every second strip triangle is culled wrongly and back faces leak through —
          * meshes dissolve into scattered triangles. The last vertex (provoking, used
          * for flat shading) stays in place. */
+        int flip = 0;
         if (ge.cull_enable && !ge.clear) {
-            int flip = ((ge.cull & 1) == 0) ^ ((type == 4) ? ((i + cx->odd) & 1) : 0);
+            flip = ((ge.cull & 1) == 0) ^ ((type == 4) ? ((i + cx->odd) & 1) : 0);
             if (flip) { CVtx t = cv[0]; cv[0] = cv[1]; cv[1] = t; }
         }
 
@@ -8419,7 +8562,9 @@ static void draw_prim_xform_triangles(const DrawPrimCtx *cx, int rt) {
 #ifdef SR_GE_FRONTEND_PROFILE
             primitive_profile_note_assembly();
 #endif
-            project_cvtx(&cv[0],&a); project_cvtx(&cv[1],&b); project_cvtx(&cv[2],&c);
+            prim_project(cx, flip ? i1 : i0, &cv[0], &a);
+            prim_project(cx, flip ? i0 : i1, &cv[1], &b);
+            prim_project(cx, i2, &cv[2], &c);
             if (assembly_started)
                 primitive_profile_end(GE_PRIM_PROFILE_ASSEMBLY, assembly_started);
             primitive_profile_finish_total();
@@ -8547,6 +8692,32 @@ static void motion_tap_prim(const DrawPrimCtx *c, uint32_t list_addr, uint32_t c
     s_motion_tap->prim(s_motion_tap->user, &p);
 }
 
+/* Transform-mode PRIM (3D, full T&L). */
+static void draw_prim_transform(const DrawPrimCtx *c) {
+    const int type = c->type;
+    /* Diagnostics below may inspect vertices without submitting them; keep
+     * those reads out of the sparse event population. */
+    s_primitive_profile_counting = 0;
+    primitive_profile_clear_pending();
+    int rt = draw_prim_trace_transform(c);
+
+    s_primitive_profile_counting = s_primitive_profile;
+    if (type == 0) {           /* points */
+        draw_prim_xform_points(c);
+    } else if (type == 1 || type == 2) {   /* lines / line strip */
+        draw_prim_xform_lines(c);
+    } else if ((type == 3 || type == 4 || type == 5) &&
+               !c->npend && ge_tnl_try_prim(type, c->count, &c->vf, c->vbase, c->ibase, c->idxfmt)) {
+        /* Transformed, lit and drawn by the backend's GPU T&L (#318). */
+    } else if (type == 3 || type == 4 || type == 5) {
+        draw_prim_xform_triangles(c, rt);
+    } else if (type == 6) {
+        draw_prim_xform_sprites(c);
+    }
+    s_primitive_profile_counting = 0;
+    primitive_profile_clear_pending();
+}
+
 static void draw_prim(uint32_t op, unsigned long prim_index, uint32_t list_addr, uint32_t cmd_addr) {
     g_frame_prims++;
     s_primitive_profile_counting = 0;
@@ -8560,6 +8731,9 @@ static void draw_prim(uint32_t op, unsigned long prim_index, uint32_t list_addr,
     const int resumed = prim_resume(&c);     /* type 7: the type and the vertices it goes on with */
     const int type = c.type;
     const VFmt vf = c.vf;
+    const int gouraud = ge.shade_gouraud;
+    if (op_type != 7) s_prim_tail.flat = !gouraud;
+    else if (resumed && s_prim_tail.flat) ge.shade_gouraud = 0;   /* restored below, as ge_imm_draw does */
     draw_prim_note_profile(type, c.total);
     primitive_profile_note_draw(type, c.total, &vf);
     draw_prim_count_list(type, count, c.total, &vf);
@@ -8597,7 +8771,7 @@ static void draw_prim(uint32_t op, unsigned long prim_index, uint32_t list_addr,
     ge_note_mip_draw();
 
     if (sr_perf_enabled) sr_perf_note_render(ge.fbp, 1u);   /* the picture a present of fbp shows */
-    if (resumed) prim_keep_tail(&c);
+    s_prim_last.n = 0;
     /* ---- THROUGH-MODE (2D, screen coords) ---- */
 #ifdef SR_GE_FRONTEND_PROFILE
     primitive_profile_draw_setup_end(draw_setup_started);
@@ -8605,33 +8779,10 @@ static void draw_prim(uint32_t op, unsigned long prim_index, uint32_t list_addr,
     if (s_motion_tap) motion_tap_prim(&c, list_addr, cmd_addr);
     s_primitive_profile_through = vf.through;
     s_primitive_profile_counting = s_primitive_profile;
-    if (vf.through) {
-        draw_prim_through(&c);
-        return;
-    }
-
-    /* ---- TRANSFORM-MODE (3D, full T&L) ---- */
-    /* Diagnostics below may inspect vertices without submitting them; keep
-     * those reads out of the sparse event population. */
-    s_primitive_profile_counting = 0;
-    primitive_profile_clear_pending();
-    int rt = draw_prim_trace_transform(&c);
-
-    s_primitive_profile_counting = s_primitive_profile;
-    if (type == 0) {           /* points */
-        draw_prim_xform_points(&c);
-    } else if (type == 1 || type == 2) {   /* lines / line strip */
-        draw_prim_xform_lines(&c);
-    } else if ((type == 3 || type == 4 || type == 5) &&
-               !c.npend && ge_tnl_try_prim(type, count, &vf, vbase, ibase, idxfmt)) {
-        /* Transformed, lit and drawn by the backend's GPU T&L (#318). */
-    } else if (type == 3 || type == 4 || type == 5) {
-        draw_prim_xform_triangles(&c, rt);
-    } else if (type == 6) {
-        draw_prim_xform_sprites(&c);
-    }
-    s_primitive_profile_counting = 0;
-    primitive_profile_clear_pending();
+    if (vf.through) draw_prim_through(&c);
+    else draw_prim_transform(&c);
+    if (resumed) prim_keep_tail(&c);
+    ge.shade_gouraud = gouraud;
 }
 
 /* Immediate-mode vertex submission (GE commands 0xF0-0xF9). These commands are
@@ -9493,8 +9644,9 @@ static int ge_cmd_blend_transfer(uint32_t cmd, uint32_t data) {
 /* Every register-write command of the list; 0 when `cmd` is none of them. */
 static int ge_exec_state_cmd(uint32_t cmd, uint32_t data, uint32_t addr) {
     if (ge_cmd_pipeline_state(cmd, data, addr)) return 1;
-    if (ge_cmd_matrices_viewport(cmd, data) || ge_cmd_lighting(cmd, data)) {
-        s_transform_serial++;
+    if (ge_cmd_matrices_viewport(cmd, data)) return 1;
+    if (ge_cmd_lighting(cmd, data)) {
+        if (cmd != GE_SHADEMODE) s_prim_light_serial++;
         return 1;
     }
     return ge_cmd_texture(cmd, data) ||

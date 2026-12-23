@@ -7252,7 +7252,11 @@ static int coherence_run_lines(void) {
  *   box-then-draw   a sprite after a BOUNDINGBOX, with the vertex address set once, is drawn from the
  *                   vertices after the box's (#5690, pspautotests gpu/bounding/vertexaddr.expected);
  *   prim-continue   40x40 squares whose first corner is one PRIM and whose others are a PRIM of type 7
- *                   (#5672, pspautotests gpu/primitives/continue). */
+ *                   (#5672, pspautotests gpu/primitives/continue);
+ *   continue-state  a strip, a fan and a sprite cut in two by a change of the world or view matrix, the
+ *                   viewport centre, the offset, the texture scale, the vertex format, the shading or the
+ *                   mode: the vertices before it stay as they were transformed (#5776, measured);
+ *   continue-list   the same strip with its first vertices in the list before (#5776, measured). */
 #define PRI_VERTS 0x08060000u
 #define PRI_VT (3u | (7u << 2) | (3u << 7))      /* float texcoord, 8888 colour, float position: CtpTexVtx */
 #define PRI_SPAN(n) ((uint32_t)(n) * (uint32_t)sizeof(CtpTexVtx))
@@ -7266,13 +7270,9 @@ static void pri_vtx(PriList *p, uint32_t rgba, float u, float v, float x, float 
 }
 
 /* In transform mode identity matrices and a 1:1 viewport put a vertex where through mode does. */
-static void pri_begin(PriList *p, uint32_t base, int transform) {
-    p->transform = transform;
-    p->vaddr = PRI_VERTS;
+static void pri_state(PriList *p) {
     StpList *l = &p->l;
-    stp_begin(l, base, 3u, 0);
-    stp_emit(l, 0x21, 0); stp_emit(l, 0x24, 0);
-    stp_emit(l, 0x17, 0); stp_emit(l, 0x1C, 1);
+    const int transform = p->transform;
     stp_emit(l, 0x50, 1);
     for (uint32_t m = 0; m < 3u; m++) {           /* WORLD and VIEW 4x3, PROJ 4x4 */
         const int rows = m == 2u ? 4 : 3;
@@ -7286,6 +7286,16 @@ static void pri_begin(PriList *p, uint32_t base, int transform) {
     stp_emit(l, 0x4A, 0); stp_emit(l, 0x4B, 0);
     stp_emit(l, 0xD6, 0); stp_emit(l, 0xD7, 0xFFFFu);
     stp_emit(l, 0x12, PRI_VT | (transform ? 0u : 1u << 23));
+}
+
+static void pri_begin(PriList *p, uint32_t base, int transform) {
+    p->transform = transform;
+    p->vaddr = PRI_VERTS;
+    StpList *l = &p->l;
+    stp_begin(l, base, 3u, 0);
+    stp_emit(l, 0x21, 0); stp_emit(l, 0x24, 0);
+    stp_emit(l, 0x17, 0); stp_emit(l, 0x1C, 1);
+    pri_state(p);
 }
 
 static void pri_prim(PriList *p, uint32_t type, uint32_t count, uint32_t vaddr) {
@@ -7390,12 +7400,106 @@ static int pri_scene_prim_continue(PriList *p, PriMark *m) {
     return n;
 }
 
+/* Strips, fans and sprites, a row each, one column per change. The first command ends at column x + 8 and
+ * the second goes on to x + 16, or x + 32 where the change moves it 16 pixels to the right. The columns
+ * marked lie in the first part, in the first of the second part's pixels, and at its end. */
+enum { PST_WORLD, PST_VIEW, PST_CENTRE, PST_OFFSET, PST_TEXSCALE, PST_FORMAT, PST_SMOOTH, PST_MODE, PST_CASES };
+
+static void pri_change(PriList *p, int kind) {
+    StpList *l = &p->l;
+    const uint32_t through = p->transform ? 0u : 1u << 23;
+    switch (kind) {
+        case PST_WORLD: case PST_VIEW:            /* element 9 is the x translation */
+            stp_emit(l, 0x3A + 2u * (uint32_t)kind, 9); stp_emit(l, 0x3B + 2u * (uint32_t)kind, tfz_f24(16.0f)); break;
+        case PST_CENTRE:   stp_emit(l, 0x45, tfz_f24(2064.0f)); break;
+        case PST_OFFSET:   stp_emit(l, 0x4C, 2032u << 4); break;
+        case PST_TEXSCALE: stp_emit(l, 0x48, tfz_f24(0.5f)); break;
+        case PST_FORMAT:   stp_emit(l, 0x12, 3u | (4u << 2) | (3u << 7) | through); break;
+        case PST_SMOOTH:   stp_emit(l, 0x50, 1); break;
+        default:           stp_emit(l, 0x12, PRI_VT | (through ^ 1u << 23)); break;
+    }
+}
+
+static int pri_scene_continue_state(PriList *p, PriMark *m) {
+    /* Left half red, right half green; only the texture scale column draws it. */
+    static const uint32_t tex[4] = { 0x0000FFu, 0x0000FFu, 0x00FF00u, 0x00FF00u };
+    StpList *l = &p->l;
+    for (int i = 0; i < 4; i++) memcpy((uint32_t *)SR_HOST(CTP_TEX) + 4 * i, tex, sizeof tex);
+    stp_emit(l, 0xA0, CTP_TEX & 0x00FFFFFFu); stp_emit(l, 0xA8, 4u | ((CTP_TEX & 0xFF000000u) >> 8));
+    stp_emit(l, 0xB8, 2u | (2u << 8));
+    stp_emit(l, 0xC0, 0); stp_emit(l, 0xC2, 0); stp_emit(l, 0xC3, 3);
+    stp_emit(l, 0xC6, 0); stp_emit(l, 0xC7, 0x101u); stp_emit(l, 0xC8, 0);
+    stp_emit(l, 0xC9, 3u);
+    stp_emit(l, 0xCB, 0);
+    int n = 0;
+    for (int kind = 0; kind < PST_CASES; kind++) {
+        const int moves = p->transform && kind <= PST_OFFSET;
+        if (!p->transform && kind == PST_TEXSCALE) continue;          /* no scale in through mode */
+        for (int row = 0; row < 3; row++) {                           /* strip, fan, sprite */
+            const uint32_t at = p->vaddr, type = row == 0 ? 4u : row == 1 ? 5u : 6u;
+            const int x = 10 + 50 * kind, y = 10 + 30 * row, first = row == 2 ? 1 : 4, count = row == 2 ? 2 : 6;
+            /* The fan's hub is its bottom left corner; its last edge runs along the top, then down. */
+            static const float strip[6][2] = { { 0, 0 }, { 0, 20 }, { 8, 0 }, { 8, 20 }, { 16, 0 }, { 16, 20 } };
+            static const float fan[6][2] = { { 0, 20 }, { 0, 0 }, { 4, 0 }, { 8, 0 }, { 16, 0 }, { 16, 20 } };
+            static const float sprite[2][2] = { { 0, 0 }, { 16, 20 } };
+            for (int i = 0; i < count; i++) {
+                const float *c = row == 0 ? strip[i] : row == 1 ? fan[i] : sprite[i];
+                const int late = i >= first;
+                const uint32_t rgba = kind == PST_SMOOTH && i != count - 1 ? 0xFF0000FFu : 0xFFFFFF00u;
+                const uint32_t v = p->vaddr;
+                /* Texels, once the scale is halved: 2, where green starts, to 4. The earlier vertices taken
+                 * again would start at 1, in the red. */
+                pri_vtx(p, rgba, late ? 2.0f : 0.5f, 0.5f, (float)x + c[0], (float)y + c[1]);
+                if (late && kind == PST_FORMAT) { const uint16_t c565 = 0xFFE0u; memcpy(SR_HOST(v + 8u), &c565, 2); }
+            }
+            pri_state(p);
+            stp_emit(l, 0x1E, kind == PST_TEXSCALE);
+            if (kind == PST_SMOOTH) stp_emit(l, 0x50, 0);
+            pri_prim(p, type, (uint32_t)first, at);
+            pri_change(p, kind);
+            stp_emit(l, 0x04, (7u << 16) | (uint32_t)(count - first));
+            /* Rows near the top: a moved fan or strip covers all of them. */
+            const int end = x + (moves ? 32 : 16);
+            const uint32_t lit = kind == PST_TEXSCALE ? 0x00FF00u : 0xFFFF00u;
+            const int smooth = kind == PST_SMOOTH;
+            m[n++] = (PriMark){ x + 2, y + 1, row == 2 || !smooth ? lit : 0x0000FFu };
+            m[n++] = (PriMark){ x + 9, y + 1, smooth && row != 2 ? 0x0000FFu : lit };
+            m[n++] = (PriMark){ end - 1, y + 17, lit };
+            m[n++] = (PriMark){ end + 1, y + 10, PRI_BG };
+        }
+    }
+    pri_state(p);
+    stp_emit(l, 0x1E, 0);
+    return n;
+}
+
+static void pri_strip_part(PriList *p, int from) {
+    for (int i = from; i < from + 2; i++)
+        for (int j = 0; j < 2; j++) pri_vtx(p, 0xFFFFFF00u, 0.0f, 0.0f, 100.0f + 20.0f * (float)i, 50.0f + 40.0f * (float)j);
+}
+static int pri_before_continue_list(PriList *p) {
+    pri_strip_part(p, 0);
+    pri_prim(p, 4u, 4u, PRI_VERTS);
+    return 1;
+}
+static int pri_scene_continue_list(PriList *p, PriMark *m) {
+    pri_strip_part(p, 2);                         /* over the first list's vertices */
+    stp_emit(&p->l, 0x01, PRI_VERTS & 0x00FFFFFFu);
+    stp_emit(&p->l, 0x04, (7u << 16) | 4u);
+    m[0] = (PriMark){ 110, 60, PRI_BG };          /* the first list's picture was painted over */
+    m[1] = (PriMark){ 122, 60, 0xFFFF00u };
+    m[2] = (PriMark){ 158, 60, 0xFFFF00u };
+    return 3;
+}
+
 static int coherence_run_primitives(void) {
-    static const struct { const char *name; int (*build)(PriList *p, PriMark *m); } scenes[] = {
-        { "sprite-corners", pri_scene_sprite_corners },
-        { "long-lines", pri_scene_long_lines },
-        { "box-then-draw", pri_scene_box_then_draw },
-        { "prim-continue", pri_scene_prim_continue },
+    static const struct { const char *name; int (*build)(PriList *p, PriMark *m); int (*before)(PriList *p); } scenes[] = {
+        { "sprite-corners", pri_scene_sprite_corners, NULL },
+        { "long-lines", pri_scene_long_lines, NULL },
+        { "box-then-draw", pri_scene_box_then_draw, NULL },
+        { "prim-continue", pri_scene_prim_continue, NULL },
+        { "continue-state", pri_scene_continue_state, NULL },
+        { "continue-list", pri_scene_continue_list, pri_before_continue_list },
     };
     const uint32_t base = 0x04000000u | 0x00140000u, bytes = FB_W * FB_H * 4u;
     uint8_t *out[2] = { (uint8_t *)malloc(bytes), (uint8_t *)malloc(bytes) };   /* ge.c's, the GPU's */
@@ -7404,10 +7508,16 @@ static int coherence_run_primitives(void) {
     unsigned lists = 0, marks = 0;
     for (unsigned c = 0; ok && c < 2u * (unsigned)(sizeof scenes / sizeof scenes[0]); c++) {
         const char *name = scenes[c / 2u].name, *mode = c & 1u ? "transform" : "through";
-        PriMark m[64];
+        PriMark m[128];
         int n = 0;
         for (int gpu = 0; gpu < 2; gpu++) {
             PriList p;
+            if (scenes[c / 2u].before) {          /* a list of its own, whose picture ctp_run paints over */
+                pri_begin(&p, base, (int)(c & 1u));
+                scenes[c / 2u].before(&p);
+                stp_end(&p.l);
+                ge_run_list(0x08040000u, 0);
+            }
             pri_begin(&p, base, (int)(c & 1u));
             n = scenes[c / 2u].build(&p, m);
             stp_end(&p.l);
