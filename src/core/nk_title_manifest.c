@@ -6971,6 +6971,7 @@ NkAndroidInboxComparison nk_title_manifest_compare_android_package(
     const NkAndroidInboxReport *previous, NkAndroidInboxReport *out) {
     char disc[10], relative[32], paths[2][NK_MAX_PATH * 2];
     char inbox_before[65], inbox_after[65], stamp_after[65], reason[1024];
+    char files[65], inbox_completion[65] = "";
     bool image_after = false;
     NkAndroidInboxComparison result;
     NkAndroidInboxDoubt doubt = NK_ANDROID_INBOX_DOUBT_READ;
@@ -7028,8 +7029,12 @@ NkAndroidInboxComparison nk_title_manifest_compare_android_package(
         selected_executable, disc_version, iso_path, player_abi_version,
         NK_SOURCE_MEDIA_DISPLAY, &packages[1], &snapshots[1], reason, sizeof(reason));
     if (manifest_cancelled()) goto cancelled;
-    if (check == PACKAGE_IMPORT_INVALID) result = NK_ANDROID_INBOX_UNUSABLE;
-    else if (check == PACKAGE_IMPORT_IDENTITY_CONFLICT) result = NK_ANDROID_INBOX_BLOCKED;
+    if (check == PACKAGE_IMPORT_INVALID) {
+        result = NK_ANDROID_INBOX_UNUSABLE;
+        /* The refusal may have come before the check read the completion record, so its digest
+           is taken from the record's own bytes. The stamp below covers them. */
+        if (!package_completion_identity(paths[1], files, inbox_completion)) inbox_completion[0] = '\0';
+    } else if (check == PACKAGE_IMPORT_IDENTITY_CONFLICT) result = NK_ANDROID_INBOX_BLOCKED;
     else if (out->installed_plays)
         result = package_comparison_equal(&snapshots[0], &snapshots[1])
             ? NK_ANDROID_INBOX_SAME : NK_ANDROID_INBOX_DIFFERENT;
@@ -7063,8 +7068,13 @@ NkAndroidInboxComparison nk_title_manifest_compare_android_package(
          !package_comparison_still_current(&snapshots[0], root, disc, &packages[0]))) goto done;
     out->result = result;
     out->doubt = doubt;
-    out->inbox_imported = result == NK_ANDROID_INBOX_DIFFERENT && out->installed_plays &&
-                          android_import_record_names(root, disc, packages[1].completion_digest);
+    if (result == NK_ANDROID_INBOX_DIFFERENT)
+        snprintf(inbox_completion, sizeof(inbox_completion), "%s", packages[1].completion_digest);
+    /* A refused copy that the record names is the old one too, for example after an app update
+       (#5423). Its files may really be damaged under an intact completion record: it is still a
+       copy this app imported once and no longer needs, so it is not reported as a problem. */
+    out->inbox_imported = out->installed_plays && inbox_completion[0] &&
+                          android_import_record_names(root, disc, inbox_completion);
     goto done;
 cancelled:
 done:

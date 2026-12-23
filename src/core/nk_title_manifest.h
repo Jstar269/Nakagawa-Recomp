@@ -416,9 +416,10 @@ typedef struct {
     NkAndroidInboxDoubt doubt; /* for UNKNOWN */
     bool installed_plays; /* the installed package passed the launch validator */
     bool library_shared;  /* the player's: the library file holds another image of the disc */
-    /* DIFFERENT, with an installed package that plays: the inbox copy is the one Import last
-       installed (its import record, imported-packages/<DISC>.json), so the installed build
-       has replaced it since (#4942). */
+    /* DIFFERENT or UNUSABLE, with an installed package that plays: the inbox copy is the one
+       Import last installed (its import record, imported-packages/<DISC>.json), so it is not
+       needed: the installed build has replaced it since (#4942), or this version of the app
+       refuses the copy and not the installed build (#5423). */
     bool inbox_imported;
     bool stamp_ok;
     char stamp[65];       /* file metadata of both trees and the disc image */

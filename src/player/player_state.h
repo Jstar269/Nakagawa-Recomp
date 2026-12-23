@@ -3155,7 +3155,8 @@ bool player_android_inbox_same_game(const GameRecord *checked, const GameRecord 
    DIFFERENT, where no other entry shares the disc ID in this window (`disc_id_shared`) or
    in the library file (the report's `library_shared`): they share the package. An inbox
    copy Import or Replace installed before, which the installed build has since replaced
-   (the report's `inbox_imported`), gets its state line alone (#4942). */
+   (the report's `inbox_imported`), gets its state line alone (#4942), also when this version
+   of the app refuses the copy (#5423). */
 typedef struct {
     const char *state;
     const char *plays;

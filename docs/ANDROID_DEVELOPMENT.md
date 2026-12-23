@@ -706,14 +706,16 @@ not confirm" notice, which offers nothing.
   install a package: `imported-packages/<DISC>.json` in the player's data folder holds the SHA-256 of the
   package's completion record, and **Remove from library** deletes it with the installed build. Nothing else
   reads it, and a package imported before the record existed gets the other notices instead
-  ([#4942](https://github.com/Jstar269/nakagawa-recomp/issues/4942)).
+  ([#4942](https://github.com/Jstar269/nakagawa-recomp/issues/4942)). The page says the same of a recorded copy
+  that this version of the app refuses, for example after an app update, while the installed build passes its
+  checks ([#5423](https://github.com/Jstar269/nakagawa-recomp/issues/5423)).
 - **A build is waiting, but it cannot replace the installed one from here.** Either its record of your disc
   does not match the one the app keeps, even only in formatting (Import keeps the record already in the app),
   or another library entry uses the same disc ID, in this app's library or in the library file the check
   reads (the two entries share the package). Nothing is offered.
 - **Some files are missing or still changing.** The copy is incomplete or still arriving. The page looks again
   every two seconds while it is open.
-- **It cannot be used.** The copy did not change while it was checked but fails the checks: it may be damaged
+- **It cannot be used.** The import record does not name the copy. It did not change while it was checked but fails the checks: it may be damaged
   or cut short, made from a different dump of the disc, built for another device, or built by a different
   Nakagawa version. Copy it again, or build it again on the PC from this disc with the matching version.
 - **The app could not confirm that it can replace the installed build.** Nothing is offered, and a second

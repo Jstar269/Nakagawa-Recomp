@@ -9079,6 +9079,40 @@ static void test_android_inbox_imported_copy_is_older(void) {
     android_inbox_rebuild_image(installed, 2u);
     report = assert_android_inbox_probe(inbox, destination, &game, save, NK_ANDROID_INBOX_DIFFERENT);
     assert(report.inbox_imported);
+
+    /* An app update (#5423): the inbox holds a build for an earlier runtime, which this app
+       refuses, and the installed build plays. A copy the record names is the old one; any other
+       keeps the notice that it can't be used. A recorded copy whose files are damaged as well is
+       still the old one. Failing before: the recorded copy read as possibly damaged. */
+    assert(nk_platform_remove_tree(package, NULL));
+    write_runtime_package_fixture_with_source_media(
+        inbox, disc, title->id, SR_CPUSTATE_ABI_VERSION - 1, ANDROID_DEMO_LIBRARY, FIXTURE_SHA256,
+        seed, media);
+    snprintf(from, sizeof(from), "%s/%s.exe", package, title->id);
+    snprintf(to, sizeof(to), "%s/%s", package, ANDROID_DEMO_LIBRARY);
+    assert(nk_rename_utf8(from, to) == 0);
+    snprintf(from, sizeof(from), "%s/%s_image.bin", package, title->id);
+    snprintf(to, sizeof(to), "%s/%s", package, ANDROID_DEMO_IMAGE);
+    assert(nk_rename_utf8(from, to) == 0);
+    android_inbox_build(package, inbox_build);
+    report = assert_android_inbox_probe(inbox, destination, &game, save, NK_ANDROID_INBOX_UNUSABLE);
+    assert(report.installed_plays && !report.inbox_imported);
+    snprintf(record_text, sizeof(record_text),
+             "{\"schema_version\":1,\"completion_sha256\":\"%s\"}\n", inbox_build[0]);
+    write_text_file(record, record_text);
+    for (int damaged = 0; damaged < 2; ++damaged) {
+        if (damaged) write_text_file(to, "damaged");
+        report = assert_android_inbox_probe(inbox, destination, &game, save, NK_ANDROID_INBOX_UNUSABLE);
+        assert(report.installed_plays && report.inbox_imported);
+        assert(player_android_inbox_notice(&game, &game, &report, false, &notice) &&
+               strcmp(notice.state, NK_UI_EN_TITLE_INBOX_IMPORTED) == 0 && !notice.replace);
+        assert(player_android_inbox_pending(&report) && !report.inbox_imported);
+    }
+    /* The installed build no longer plays: the copy is not called unneeded. */
+    snprintf(from, sizeof(from), "%s/%s", installed, ANDROID_DEMO_LIBRARY);
+    write_text_file(from, "damaged");
+    report = assert_android_inbox_probe(inbox, destination, &game, save, NK_ANDROID_INBOX_UNUSABLE);
+    assert(!report.installed_plays && !report.inbox_imported);
     puts("[PLAYER_STATE_TEST] Android inbox copy this app already imported reads as older PASS");
     assert(nk_platform_remove_tree(inbox, NULL));
     assert(nk_platform_remove_tree(destination, NULL));

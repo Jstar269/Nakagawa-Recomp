@@ -8776,8 +8776,8 @@ bool player_android_inbox_notice(const GameRecord *checked, const GameRecord *sh
     if (!player_android_inbox_same_game(checked, shown)) return false;
     /* The inbox copy is the build Import or Replace installed before, and the installed build
        that plays has replaced it (#4942): it is older and not needed. One line, and no offer of
-       Replace and play, which would switch back to it. The comparison sets this only for a
-       DIFFERENT result. */
+       Replace and play, which would switch back to it. The comparison sets this for a DIFFERENT
+       result, and for a copy this app now refuses (#5423), which no longer reads as damaged. */
     if (report->inbox_imported && report->installed_plays) {
         out->state = NK_UI_STR(TITLE_INBOX_IMPORTED);
         return true;
