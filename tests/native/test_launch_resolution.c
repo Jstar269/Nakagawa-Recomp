@@ -3139,19 +3139,22 @@ static bool relay_test_exists(const char *path) {
     return true;
 }
 
+/* The most a test root can hold, as main() declares it: the paths below add a folder and a file name. */
+enum { RELAY_TEST_ROOT_MAX = 800 };
+
 /* A later start removes what an ended launcher left in the cache folder, never a file a live
    launcher holds, never through a link (#3750). */
 static void test_left_behind_run_files(const char *root, char sep, int dead_pid) {
-    char dir[NK_MAX_PATH];
-    char path[NK_MAX_PATH + 64];
-    char held_path[NK_MAX_PATH + 64];
-    char own_path[NK_MAX_PATH + 64];
-    char other_path[NK_MAX_PATH + 64];
-    char target[NK_MAX_PATH + 64];
-    char link_path[NK_MAX_PATH + 64];
-    char folder_path[NK_MAX_PATH + 64];
-    char folder_link[NK_MAX_PATH + 64];
-    char companion[NK_MAX_PATH + 64];
+    char dir[RELAY_TEST_ROOT_MAX + 16];
+    char path[RELAY_TEST_ROOT_MAX + 80];
+    char held_path[RELAY_TEST_ROOT_MAX + 80];
+    char own_path[RELAY_TEST_ROOT_MAX + 80];
+    char other_path[RELAY_TEST_ROOT_MAX + 80];
+    char target[RELAY_TEST_ROOT_MAX + 80];
+    char link_path[RELAY_TEST_ROOT_MAX + 80];
+    char folder_path[RELAY_TEST_ROOT_MAX + 80];
+    char folder_link[RELAY_TEST_ROOT_MAX + 80];
+    char companion[RELAY_TEST_ROOT_MAX + 80];
     int own = (int)nk_platform_process_id();
     unsigned removed = 0u, in_use = 0u, failed = 0u;
     snprintf(dir, sizeof(dir), "%s%cleft-behind", root, sep);
