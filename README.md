@@ -33,7 +33,7 @@
 - **Higher resolution and widescreen.** Any mode can draw a game at a higher resolution. Enhanced mode draws it
   sharper, takes texture packs (Experimental), and can show more of a 3D scene on an ultrawide screen
   ([options and limits](docs/YOUR_OWN_GAMES.md#graphics-presets)).
-- **Faster loading.** Games are compiled before you play, and an optional setting fast-forwards silent disc loads.
+- **Loading speed.** Games are compiled before you play, and an optional setting fast-forwards silent disc loads.
   Experimental, and not measured yet ([the setting](docs/YOUR_OWN_GAMES.md#graphics-presets)).
 
 Games start in Authentic mode, as released, until you choose Enhanced or Ace
