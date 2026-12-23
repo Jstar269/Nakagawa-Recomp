@@ -994,7 +994,7 @@ NkHostKind nk_platform_host_kind(void);
 
 /* Whether nobody can write to this folder because its file system is read-only, rather than
    for want of permission: true for /usr on a Linux system that is updated as one image, where
-   the distribution's packages cannot be added. False when the folder is missing or the host
+   the usual package install does not work. False when the folder is missing or the host
    does not say (Windows). */
 bool nk_platform_folder_is_read_only(const char *path);
 
