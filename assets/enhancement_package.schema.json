@@ -429,6 +429,20 @@
                 },
                 "description": "gate_30hz_alt only: the functions called in place of the gated call on the updates it skips, in the order the gated function calls them (contract section 9.2)."
               },
+              "follows_gate": {
+                "const": true,
+                "description": "gate_30hz_alt only: the gated call is made on the updates a gate_30hz runs on, so gates inside the gated function run with it; without it the site keeps its own phase (contract section 9.2)."
+              },
+              "runs_on_press": {
+                "const": true,
+                "description": "gate_30hz on a jal, or gate_30hz_alt: the call is also made on an update the gate would skip when that update handed the title a new button press, so the gated function sees a press the title shows for one update only (contract section 9.2)."
+              },
+              "press_flag_offset": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 65536,
+                "description": "With runs_on_press only: byte offset from the call's $a0 of a flag the title sets for one update when its own button repeat fires; the call is also made while that byte is not zero (contract section 9.2)."
+              },
               "stock_value_digests": {
                 "type": "array",
                 "minItems": 1,

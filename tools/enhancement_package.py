@@ -139,6 +139,10 @@ SITE_OPERANDS = frozenset({
     "f64_high",
 })
 
+# The gated calls that may carry runs_on_press (contract section 9.2): the call is also made on an
+# update the gate would skip when that update handed the title a new button press.
+PRESS_GATE_TRANSFORMS = frozenset({"gate_30hz", "gate_30hz_alt"})
+
 # The registers that carry a function's first eight arguments (MIPS EABI): the
 # caller rebuilds them for each call, so an argument_x2 site may double them.
 # The registers that carry a call's result (MIPS EABI): a clip_x_widen site reads the guest
@@ -343,6 +347,9 @@ SITE_KEYS = frozenset({
     "stock_value_digests",
     "requires",
     "alternates",
+    "follows_gate",
+    "runs_on_press",
+    "press_flag_offset",
     "clip_register",
     "clip_offsets",
     "phase_time",
@@ -1247,6 +1254,25 @@ def _validate_site_extras(site: Mapping[str, Any], path: str) -> None:
             fail(f"{path}.word_count", "gate_30hz_alt names one jal (word_count 1)")
     elif "alternates" in site:
         fail(f"{path}.alternates", "alternates belongs only to gate_30hz_alt")
+    if "follows_gate" in site:
+        if transform != "gate_30hz_alt":
+            fail(f"{path}.follows_gate", "follows_gate belongs only to gate_30hz_alt")
+        if site["follows_gate"] is not True:
+            fail(f"{path}.follows_gate", "follows_gate must be true; leave it out for a site with its own phase")
+    if "runs_on_press" in site:
+        if transform not in PRESS_GATE_TRANSFORMS:
+            fail(f"{path}.runs_on_press",
+                 f"runs_on_press belongs only to {', '.join(sorted(PRESS_GATE_TRANSFORMS))}")
+        if site["runs_on_press"] is not True:
+            fail(f"{path}.runs_on_press", "runs_on_press must be true; leave it out for a plain gate")
+        if site["word_count"] != 1:
+            fail(f"{path}.word_count", "a gate with runs_on_press names one jal (word_count 1)")
+    if "press_flag_offset" in site:
+        offset = site["press_flag_offset"]
+        if "runs_on_press" not in site:
+            fail(f"{path}.press_flag_offset", "press_flag_offset belongs only to a site with runs_on_press")
+        if not _is_int(offset) or not 0 <= offset <= 65536:
+            fail(f"{path}.press_flag_offset", "press_flag_offset must be a byte offset in [0, 65536]")
     if transform == "gate_30hz_store" and site["word_count"] != 1:
         fail(f"{path}.word_count", "gate_30hz_store names one store (word_count 1)")
 
@@ -1594,7 +1620,8 @@ _V2_SITE_ONLY_KEYS = frozenset({
     "intervals", "stock_intervals", "gate_phase", "split", "bound", "field_type", "order", "role", "unit",
     "rounding", "note",
 })
-V2_SITE_KEYS = ((SITE_KEYS - {"clip_register", "clip_offsets", "odd_phase_condition", "counter_site"})
+V2_SITE_KEYS = ((SITE_KEYS - {"clip_register", "clip_offsets", "odd_phase_condition", "counter_site",
+                              "follows_gate", "runs_on_press", "press_flag_offset"})
                 | _V2_SITE_ONLY_KEYS | {"off_phase_condition"})
 _V2_DATA_SITE_ONLY_KEYS = frozenset({"intervals", "bound", "role", "unit", "rounding", "note"})
 V2_DATA_SITE_KEYS = DATA_SITE_KEYS | _V2_DATA_SITE_ONLY_KEYS
@@ -4492,6 +4519,10 @@ def verify_and_resolve_sites(
             resolved_entry["stock_words"] = [stock_words[word_index]]
             if "requires" in site:
                 rewrite = dict(rewrite, requires=list(site["requires"]))
+            if "runs_on_press" in site:
+                rewrite = dict(rewrite, press=True)
+                if "press_flag_offset" in site:
+                    rewrite["press_flag"] = int(site["press_flag_offset"])
             resolved_entry["rewrite"] = rewrite
             resolved_by_addr[word_addr] = resolved_entry
 
@@ -5315,7 +5346,10 @@ def _plan_word_rewrite(site: Mapping[str, Any], w: int,
         # A call skipped on odd updates, with the calls named by ``alternates`` made in its
         # place; the resolver adds their addresses after checking them (section 9.2).
         if is_jal:
-            return {"kind": "gate", "alternates": []}
+            plan: dict[str, Any] = {"kind": "gate", "alternates": []}
+            if "follows_gate" in site:
+                plan["follows_gate"] = True
+            return plan
         _refuse(site, w, "gate_30hz_alt takes a jal")
 
     if tf == "count_x2_even":
@@ -5398,6 +5432,8 @@ def _plan_word_rewrite(site: Mapping[str, Any], w: int,
         _refuse(site, w, "velocity_source_x_kappa takes an lwc1, an lv.s, an lv.q or a swc1")
 
     if tf == "gate_30hz":
+        if "runs_on_press" in site and not is_jal:
+            _refuse(site, w, "a gate_30hz site with runs_on_press takes a jal")
         if is_jal or is_jalr:
             return {"kind": "gate"}
         if op in (0x08, 0x09) and rt != 0 and rt == rs:
