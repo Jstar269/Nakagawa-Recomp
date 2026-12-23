@@ -68,17 +68,18 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* The decoder's own types and code tables, to write codes with (put_code). Upstream's headers are
+ * not clean under this file's warnings, and most of the tables stay unused here. */
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-const-variable"
+#pragma GCC diagnostic ignored "-Wunused-parameter"
+#pragma GCC diagnostic ignored "-Wunused-variable"
 #include "atrac3p/libavcodec/atrac3plus.h"
+#include "atrac3p/libavcodec/atrac3plus_data.h"
+#pragma GCC diagnostic pop
 #include "atrac3p/atrac3p_api.h"
 #include "atrac3p/libavutil/log.h"
 #include "vfpu_tables.h"
-
-/* The code tables, to write codes with (put_code). Most of the file's tables stay unused here. */
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wunused-const-variable"
-#pragma GCC diagnostic ignored "-Wunused-variable"
-#include "atrac3p/libavcodec/atrac3plus_data.h"
-#pragma GCC diagnostic pop
 
 static int g_checks = 0;
 static int g_failures = 0;
