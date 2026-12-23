@@ -3098,7 +3098,7 @@ retail title is private: keep it out of the repository and every upload.
    windows of 120 presents in a row is reported once per run as
    `BOOT_EVENT phase=render_fallback reason=<name> frames=<n> sw_prims=<n> gpu_prims=<n> readbacks=<n> share_pm=<n>`
    (`nk_render_fallback_event_format` in `src/core/nk_shared_helpers.c`; the names are `stencil`, `color_test`,
-   `logic_op`, `write_mask`, `ram_fb`, `wide_stride`, `mips`, `line`, `point`). The native player names those
+   `logic_op`, `write_mask`, `ram_fb`, `wide_stride`, `mips`, `line`, `point`, `texture`). The native player names those
    effects on the game's page ("Partly drawn in software"); Hide hides them for that game and those effects for
    the rest of its session. With `SR_GPU_STATS=1` each accepted present that handed anything to the software
    rasterizer also prints `GEGPU_FALLBACK present gpu=<n> <name>=<software primitives>/<readbacks>...` for the

@@ -71,8 +71,8 @@ typedef char player_screens_enhanced_layout_complete[
 static const char k_render_effects_all[] =
     "Some of this game's drawing is done in software because the GPU renderer cannot draw "
     "it: stencil effects, color-test effects, logic operations, partial color writes, "
-    "pictures drawn in main memory, wide frame buffers, mipmapped textures, lines and "
-    "points. The game may run slower.";
+    "pictures drawn in main memory, wide frame buffers, mipmapped textures, lines, "
+    "points and texture effects. The game may run slower.";
 
 /* Each part's words, as player_state.c's k_enhanced_parts gives them. */
 static const char *const k_enhanced_af_labels[] = {"16x", "8x", "4x", "2x", "Off"};

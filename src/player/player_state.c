@@ -9940,7 +9940,7 @@ bool player_render_notice_text(NkRenderFallback fallback, const char **heading,
 static const char *const player_render_effect_words[NK_RENDER_EFFECT_COUNT] = {
     "stencil effects", "color-test effects", "logic operations", "partial color writes",
     "pictures drawn in main memory", "wide frame buffers", "mipmapped textures", "lines",
-    "points"
+    "points", "texture effects"
 };
 
 bool player_render_effects_text(uint16_t effects, char *out, size_t out_capacity) {

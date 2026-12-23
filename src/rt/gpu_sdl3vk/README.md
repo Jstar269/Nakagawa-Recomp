@@ -163,6 +163,12 @@ Enabled with `SR_GPU_GE=1`. Implementation:
   works because texturing from VRAM forces a flush+writeback first, then the hash
   sees the new pixels.
 
+- A projected texture coordinate (texture map mode 1) is divided by its q at every pixel (#5673). `ge.c`
+  hands over s, t and q undivided (`GeVtx.proj`, `rq`), and `hook_tri` puts q/w where the shader expects
+  1/w. Where q is zero or below, a PSP shows the texture's last texel (public pspautotests recording, not
+  a measurement of this project): a triangle all behind the projection gets that texel here, and one that
+  q = 0 crosses goes to `ge.c` for the `texture` reason, as does a slope level of detail, which reads 1/w.
+
 ### Phase 3 — full GE on GPU / cleanup
 
 - T&L in the vertex shader (#318), opt-in with `SR_GPU_TNL=1`. ge.c decodes the vertices of a

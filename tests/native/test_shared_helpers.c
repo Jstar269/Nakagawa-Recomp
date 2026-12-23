@@ -670,7 +670,7 @@ static void test_render_missing_features(void) {
 static void test_render_fallback_event(void) {
     static const char *const names[NK_RENDER_EFFECT_COUNT] = {
         "stencil", "color_test", "logic_op", "write_mask", "ram_fb", "wide_stride", "mips",
-        "line", "point"
+        "line", "point", "texture"
     };
     static const char *const refused[] = {
         "BOOT_EVENT phase=render_path presenter=vulkan ge=gpu fallback=none",

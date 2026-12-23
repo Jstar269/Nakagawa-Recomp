@@ -9831,9 +9831,10 @@ static void wing_drop(int cause) {
 
 /* The state of a wing primitive: the one its own draw used, with the canvas columns for the
  * scissor's and the scissor's rows. A state this backend would hand to the software
- * rasterizer is dropped here instead, with no flush or readback: the wings lack that draw. */
-static int wing_state(int persp, int sprite, int soft_ctest, Batch *b) {
-    const int reason = soft_ctest ? GEGPU_FALLBACK_COLOR_TEST : gpu_state_unsupported_reason();
+ * rasterizer, or a primitive it would (`forced`, a GEGPU_FALLBACK_* reason or -1), is dropped here
+ * instead, with no flush or readback: the wings lack that draw. */
+static int wing_state(int persp, int sprite, int forced, Batch *b) {
+    const int reason = forced >= 0 ? forced : gpu_state_unsupported_reason();
     if (reason >= 0) { wing_drop(reason); return 0; }
     state_get(persp, sprite, b);
     if (!begin_target()) { wing_drop(-1); return 0; }
@@ -9852,8 +9853,39 @@ static int wing_state(int persp, int sprite, int soft_ctest, Batch *b) {
 static int tri_onetoone(const GeVtx *A, const GeVtx *B, const GeVtx *C) {
     const float x[3] = { A->x, B->x, C->x }, y[3] = { A->y, B->y, C->y };
     const float u[3] = { A->u, B->u, C->u }, v[3] = { A->v, B->v, C->v };
-    const float rw[3] = { A->rw, B->rw, C->rw };
+    const float rw[3] = { A->proj ? A->rq : A->rw, B->proj ? B->rq : B->rw, C->proj ? C->rq : C->rw };
     return nk_smart2d_triangle(x, y, u, v, rw);
+}
+
+/* A projected texture coordinate (GeVtx.proj, texture map mode 1, #5673). psp.frag divides the
+ * interpolated u and v by the interpolated v_rw at each pixel and reads v_rw nowhere else than for
+ * the texture, so q over w in its place gives ge.c's per-pixel division: `in` is replaced by `out`
+ * with rw = rq. Behind the projection, where q <= 0, ge.c takes the texture's last texel: a
+ * triangle all behind it gets that coordinate at its vertices, and one that q = 0 crosses stays on
+ * ge.c, as does a slope level of detail, which reads 1/w (tex_detail16) and not q/w. Returns the
+ * GEGPU_FALLBACK_* reason of a triangle ge.c draws, or -1. */
+static int tri_project(const GeVtx *in[3], GeVtx out[3]) {
+    int front = 0, behind = 0, plain = 1;
+    for (int i = 0; i < 3; i++) {
+        if (in[i]->rq > 0.0f) front++;
+        else behind++;
+        plain = plain && in[i]->rq == in[i]->rw;
+    }
+    if (plain) return -1;
+    if (front && behind) return GEGPU_FALLBACK_TEXTURE;
+    if (ge_tex_mip_active(s_ge) && s_ge->tex_level_mode == 2u) return GEGPU_FALLBACK_TEXTURE;
+    for (int i = 0; i < 3; i++) {
+        out[i] = *in[i];
+        out[i].proj = 0;
+        if (front) {
+            out[i].rw = in[i]->rq;
+        } else {
+            ge_tex_divide(1, in[i]->rq, s_ge->tex_w, s_ge->tex_h, &out[i].u, &out[i].v);
+            out[i].rw = 1.0f;
+        }
+        in[i] = &out[i];
+    }
+    return -1;
 }
 
 static int hook_tri(const GeVtx *A, const GeVtx *B, const GeVtx *C, int persp) {
@@ -9861,6 +9893,13 @@ static int hook_tri(const GeVtx *A, const GeVtx *B, const GeVtx *C, int persp) {
     cpu_profile_hook_enter();
     { const GeVtx *vv[3] = { A, B, C };
       if (!hook_finite(vv, 3)) return cpu_profile_hook_leave(1); }
+    int proj_reason = -1;
+    GeVtx proj[3];
+    if (__builtin_expect(C->proj, 0) && persp && s_ge->tex_enable && !s_ge->clear && s_ge->tex_addr) {
+        const GeVtx *in[3] = { A, B, C };
+        proj_reason = tri_project(in, proj);
+        A = in[0]; B = in[1]; C = in[2];
+    }
     Batch b;
     /* Under the color test the verdict depends on this triangle's vertex colours (and on where the
      * last primitive went: color_test_soft), so the cached state serves only a triangle the test
@@ -9872,14 +9911,15 @@ static int hook_tri(const GeVtx *A, const GeVtx *B, const GeVtx *C, int persp) {
                                                         : color_test_soft(vary, persp);
     const int soft_ctest = ctest_cause >= 0;
     if (__builtin_expect(s_wing_dst != NULL, 0)) {
-        if (!wing_state(persp, 0, soft_ctest, &b)) return cpu_profile_hook_leave(1);
-    } else if (!soft_ctest && s_tri_state.valid && s_tri_state.persp == persp && s_cur &&
+        if (!wing_state(persp, 0, soft_ctest ? GEGPU_FALLBACK_COLOR_TEST : proj_reason, &b)) return cpu_profile_hook_leave(1);
+    } else if (!soft_ctest && proj_reason < 0 && s_tri_state.valid && s_tri_state.persp == persp && s_cur &&
         s_tri_state.target == s_cur && s_tri_state.serial == ge_state_serial() &&
         s_tri_state.flushgen == s_flushgen) {
         b = s_tri_state.batch;
     } else {
         s_tri_state.valid = 0;
-        const int fb = fallback_hook_result(software_fallback_begin_ctest(ctest_cause));
+        const int fb = fallback_hook_result(software_fallback_begin_counted(
+            soft_ctest ? GEGPU_FALLBACK_COLOR_TEST : proj_reason, ctest_cause, 1));
         if (fb >= 0) return cpu_profile_hook_leave(fb);
         static int nocull = -1;
         if (nocull < 0) nocull = getenv("SR_NOCULL") ? 1 : 0;
@@ -10056,7 +10096,7 @@ static int hook_sprite(const GeVtx *p0, const GeVtx *p1, int persp) {
       if (!hook_finite(vv, 2)) return cpu_profile_hook_leave(1); }
     Batch b;
     if (__builtin_expect(s_wing_dst != NULL, 0)) {
-        if (!wing_state(persp, 1, color_test_colour_inexact(0, persp) >= 0, &b)) return cpu_profile_hook_leave(1);
+        if (!wing_state(persp, 1, color_test_colour_inexact(0, persp) >= 0 ? GEGPU_FALLBACK_COLOR_TEST : -1, &b)) return cpu_profile_hook_leave(1);
     } else {
         const int fb = fallback_hook_result(software_fallback_begin_ctest(color_test_soft(0, persp)));
         if (fb >= 0) return cpu_profile_hook_leave(fb);
@@ -10096,10 +10136,9 @@ static int hook_sprite(const GeVtx *p0, const GeVtx *p1, int persp) {
 
     float u0 = p0->u, v0 = p0->v, u1 = p1->u, v1 = p1->v;
     if (persp) {
-        u0 = p0->u / (p0->rw != 0.0f ? p0->rw : 1.0f);
-        v0 = p0->v / (p0->rw != 0.0f ? p0->rw : 1.0f);
-        u1 = p1->u / (p1->rw != 0.0f ? p1->rw : 1.0f);
-        v1 = p1->v / (p1->rw != 0.0f ? p1->rw : 1.0f);
+        const float d0 = ge_vtx_corner_div(p0), d1 = ge_vtx_corner_div(p1);
+        u0 = p0->u / d0; v0 = p0->v / d0;
+        u1 = p1->u / d1; v1 = p1->v / d1;
     }
     /* The coordinate is linear across the rectangle, from the u of the vertex on the left
      * edge to the u of the one on the right (likewise v), and the PSP samples it at each
@@ -10282,12 +10321,14 @@ static int line_texel(const GeVtx *A, const GeVtx *B, int persp, float t, float 
     float u = A->u + du_dt * t;
     float v = A->v + dv_dt * t;
     if (persp) {
-        const float rw = A->rw + (B->rw - A->rw) * t;
-        if (rw != 0.0f) {
-            const float drw_dt = B->rw - A->rw;
-            u /= rw; v /= rw;
-            du_dt = (du_dt - u * drw_dt) / rw;
-            dv_dt = (dv_dt - v * drw_dt) / rw;
+        const float da = A->proj ? A->rq : A->rw, db = A->proj ? B->rq : B->rw;
+        const float d = da + (db - da) * t;
+        ge_tex_divide(A->proj, d, s_ge->tex_w, s_ge->tex_h, &u, &v);
+        if (A->proj && !(d > 0.0f)) {
+            du_dt = dv_dt = 0.0f;
+        } else if (d != 0.0f) {
+            du_dt = (du_dt - u * (db - da)) / d;
+            dv_dt = (dv_dt - v * (db - da)) / d;
         }
     }
     const float inv_len = 1.0f / (len > 0.0f ? len : 1.0f);
@@ -10601,7 +10642,7 @@ static int hook_point(const GeVtx *A, int persp) {
     float u = 0.0f, v = 0.0f;
     if (textured) {
         u = A->u; v = A->v;
-        if (persp && A->rw != 0.0f) { u /= A->rw; v /= A->rw; }
+        if (persp) ge_tex_divide(A->proj, A->proj ? A->rq : A->rw, s_ge->tex_w, s_ge->tex_h, &u, &v);
         const int linear = (s_ge->tex_filter >> 8) & 1u;   /* no footprint: magnification */
         u = point_texel_axis(u, linear);
         v = point_texel_axis(v, linear);

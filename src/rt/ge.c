@@ -3932,6 +3932,7 @@ static void load_vtx(uint32_t addr, const VFmt *vf, Vtx *o) {
     vtx_linear_begin(addr, vf);
     float pz; read_pos(addr, vf, &o->x, &o->y, &pz);
     o->z = pz; o->rw = 1.0f; o->fog = 1.0f;
+    o->proj = 0; o->rq = 1.0f;
     read_tc(addr, vf, &o->u, &o->v);
     read_color(addr, vf, &o->r, &o->g, &o->b, &o->a);
     vtx_linear_end();
@@ -4516,6 +4517,10 @@ static void raster_tri(const Vtx *A, const Vtx *B, const Vtx *C, int persp) {
 #define AT_SETUP(n, f) float n##_ac=(VA->f)-(VC->f), n##_bc=(VB->f)-(VC->f)
 #define AT_PIX(n, f)   float n=(VC->f)+w0f*n##_ac+w1f*n##_bc
     AT_SETUP(iu, u); AT_SETUP(iv, v); AT_SETUP(irw, rw); AT_SETUP(iz, z); AT_SETUP(ifog, fog);
+    /* What u and v are divided by at each pixel: q/w of a projected coordinate, else 1/w. */
+    const int proj = persp && VC->proj;
+    const float div_c = proj ? VC->rq : VC->rw;
+    const float div_ac = proj ? VA->rq - VC->rq : irw_ac, div_bc = proj ? VB->rq - VC->rq : irw_bc;
     AT_SETUP(ir, r); AT_SETUP(ig, g); AT_SETUP(ib, b); AT_SETUP(ia, a);
 
     /* Edge functions at pixel centres: e0 along VA->VB (weights VC), e1 along VB->VC
@@ -4544,7 +4549,8 @@ static void raster_tri(const Vtx *A, const Vtx *B, const Vtx *C, int persp) {
      * slope mode's, with rho the largest |screen gradient| of u * q and v * q (the planes the
      * triangle interpolates, in level-0 texels) and q the 1/w at the reference pixel; the
      * slope mode reads that q too. A per-fragment, perspective-correct footprint does not
-     * match those two cells. */
+     * match those two cells. A projected coordinate (GeVtx.proj) was not measured: the automatic
+     * mode takes what its u and v are divided by, q/w, and the slope mode keeps 1/w. */
     int lod_rho16 = 0;
     if (textured) {
         float su_dx = w0_dx * iu_ac + w1_dx * iu_bc, su_dy = w0_dy * iu_ac + w1_dy * iu_bc;
@@ -4596,16 +4602,21 @@ static void raster_tri(const Vtx *A, const Vtx *B, const Vtx *C, int persp) {
                 long long d = (long long)(span_ref - x);
                 float rw0 = (float)(e1 - dy1 * 16 * d) * inv, rw1 = (float)(e2 - dy2 * 16 * d) * inv;
                 lod_q = VC->rw + rw0 * irw_ac + rw1 * irw_bc;
-                auto16 = lod_rho16 - ge_lod_log16(lod_q);
+                const float lod_div = proj ? div_c + rw0 * div_ac + rw1 * div_bc : lod_q;
+                auto16 = lod_div > 0.0f || !proj ? lod_rho16 - ge_lod_log16(lod_div) : ge_lod_log16(0.0f);
                 AT_PIX(iu, u); AT_PIX(iv, v);
                 float iu_dx = w0_dx * iu_ac + w1_dx * iu_bc;
                 float iv_dx = w0_dx * iv_ac + w1_dx * iv_bc;
                 float iu_dy = w0_dy * iu_ac + w1_dy * iu_bc;
                 float iv_dy = w0_dy * iv_ac + w1_dy * iv_bc;
-                if (persp) {
-                    float inv_rw = (irw != 0.0f) ? 1.0f / irw : 1.0f;
-                    float irw_dx = w0_dx * irw_ac + w1_dx * irw_bc;
-                    float irw_dy = w0_dy * irw_ac + w1_dy * irw_bc;
+                const float idiv = div_c + w0f * div_ac + w1f * div_bc;
+                if (proj && !(idiv > 0.0f)) {   /* behind the projection: one texel, no footprint */
+                    ge_tex_divide(1, idiv, ge.tex_w, ge.tex_h, &u, &fv);
+                    iu_dx = iv_dx = iu_dy = iv_dy = 0.0f;
+                } else if (persp) {
+                    float inv_rw = (idiv != 0.0f) ? 1.0f / idiv : 1.0f;
+                    float irw_dx = w0_dx * div_ac + w1_dx * div_bc;
+                    float irw_dy = w0_dy * div_ac + w1_dy * div_bc;
                     u = iu * inv_rw; fv = iv * inv_rw;
                     iu_dx = (iu_dx - u * irw_dx) * inv_rw;
                     iv_dx = (iv_dx - fv * irw_dx) * inv_rw;
@@ -4849,13 +4860,15 @@ static void draw_line_vtx(const Vtx *A, const Vtx *B, int persp) {
             u  = A->u + du_dt*t;
             fv = A->v + dv_dt*t;
             if (persp) {
-                float rw = A->rw + (B->rw - A->rw)*t;
-                lq = rw;
-                if (rw != 0.0f) {
-                    float drw_dt = B->rw - A->rw;
-                    u /= rw; fv /= rw;
-                    du_dt = (du_dt - u * drw_dt) / rw;
-                    dv_dt = (dv_dt - fv * drw_dt) / rw;
+                lq = A->rw + (B->rw - A->rw)*t;
+                const float da = A->proj ? A->rq : A->rw, db = A->proj ? B->rq : B->rw;
+                const float d = da + (db - da)*t;
+                ge_tex_divide(A->proj, d, ge.tex_w, ge.tex_h, &u, &fv);
+                if (A->proj && !(d > 0.0f)) {
+                    du_dt = dv_dt = 0.0f;
+                } else if (d != 0.0f) {
+                    du_dt = (du_dt - u * (db - da)) / d;
+                    dv_dt = (dv_dt - fv * (db - da)) / d;
                 }
             }
             float inv_len = 1.0f / (len > 0.0f ? len : 1.0f);
@@ -4908,7 +4921,7 @@ static void draw_point_vtx(const Vtx *A, int persp) {
     float u=0, fv=0;
     if (textured) {
         u=A->u; fv=A->v;
-        if (persp && A->rw != 0.0f) { u/=A->rw; fv/=A->rw; }
+        if (persp) ge_tex_divide(A->proj, A->proj ? A->rq : A->rw, ge.tex_w, ge.tex_h, &u, &fv);
     }
     int fog = (persp && ge.fog_enable && !ge.clear) ? (int)(clampf01(A->fog)*256.0f) : 256;
     s_in3d = persp;
@@ -5462,6 +5475,9 @@ static void decode_model_vtx(uint32_t addr, const VFmt *vf, ModelVtx *m) {
  * scenes (the hangar floor/aircraft) that erased whole models. */
 typedef struct {
     float cx, cy, cz, cw; float u, v; float fog; int r, g, b, a;
+    /* Texture q and whether the coordinate is a projected one (GeVtx.proj): u and v are then not
+     * divided by q yet. 1 and 0 otherwise. */
+    float q; int proj;
     /* PSP primitive-acceptance flags (PPSSPP Clipper::ProcessTriangle / ClipToScreenInternal):
      * oor = projected screen coords outside the GE's 4096-grid; ozp/ozn = z/w beyond +-1. */
     int oor, ozp, ozn;
@@ -5554,6 +5570,8 @@ static void transform_model_vtx_clip(const ModelVtx *m, CVtx *o) {
      * Mode 2: environment map from two light directions. Result is in texel units;
      * the 1/w premultiply for perspective-correct interpolation happens at projection. */
     float u, fv;
+    o->q = 1.0f;
+    o->proj = 0;
     uint32_t tmm = ge.tex_map_mode & 3;
     if (tmm == 1) {
         float sx, sy, sz2;
@@ -5571,9 +5589,20 @@ static void transform_model_vtx_clip(const ModelVtx *m, CVtx *o) {
         }
         float ts, tt, tq;
         mat43_mul(ge.tgen, sx, sy, sz2, &ts, &tt, &tq);
-        if (tq == 0.0f) tq = 1.0f;   /* affine texgen has q==... (z row unused) */
-        u  = (ts / tq) * (float)ge.tex_w;
-        fv = (tt / tq) * (float)ge.tex_h;
+        /* q changes across a triangle, so s and t stay undivided here and each pixel divides them
+         * (ge_tex_divide, #5673). A matrix whose q row gives 0 for every vertex keeps q = 1, as an
+         * affine map that leaves the row unused: what a PSP draws then is unmeasured. An infinite or
+         * NaN q (a game may force a constant s and t with one) is divided out here, since it cannot
+         * be interpolated. */
+        const int no_q = ge.tgen[2] == 0.0f && ge.tgen[5] == 0.0f && ge.tgen[11] == 0.0f &&
+                         (((ge.tex_map_mode >> 8) & 3) == 1 || ge.tgen[8] == 0.0f);
+        if (!no_q) {
+            o->proj = 1;
+            if (isfinite(tq)) o->q = tq;
+            else { ts /= tq; tt /= tq; }
+        }
+        u  = ts * (float)ge.tex_w;
+        fv = tt * (float)ge.tex_h;
     } else if (tmm == 2) {
         /* env map: s/t = (1 + dot(normalize(lightpos[lsN]), worldnormal)) / 2 */
         float nx2, ny2, nz2, wnx2, wny2, wnz2;
@@ -5832,6 +5861,8 @@ static void project_cvtx(const CVtx *c, Vtx *o) {
     o->rw = inv_w;          /* 1/clipw for perspective-correct UV interpolation */
     o->u  = c->u * inv_w;
     o->v  = c->v * inv_w;
+    o->proj = c->proj;
+    o->rq = c->q * inv_w;
     o->fog = c->fog;
     o->r = c->r; o->g = c->g; o->b = c->b; o->a = c->a;
 }
@@ -6009,6 +6040,8 @@ static void clip_lerp_cvtx(const CVtx *a, const CVtx *b, float t, CVtx *o) {
     o->cw = a->cw + (b->cw - a->cw) * t;
     o->u  = a->u + (b->u - a->u) * t;
     o->v  = a->v + (b->v - a->v) * t;
+    o->q  = a->q + (b->q - a->q) * t;
+    o->proj = a->proj;
     o->fog = a->fog + (b->fog - a->fog) * t;
     o->r = a->r + (int)((float)(b->r - a->r) * t);
     o->g = a->g + (int)((float)(b->g - a->g) * t);
@@ -6298,10 +6331,9 @@ static void fill_sprite(const Vtx *p0, const Vtx *p1, int persp) {
 
     float u0=p0->u, v0=p0->v, u1=p1->u, v1=p1->v;
     if (persp) {  /* UV stored over w; recover texel coords */
-        u0 = p0->u / (p0->rw != 0.0f ? p0->rw : 1.0f);
-        v0 = p0->v / (p0->rw != 0.0f ? p0->rw : 1.0f);
-        u1 = p1->u / (p1->rw != 0.0f ? p1->rw : 1.0f);
-        v1 = p1->v / (p1->rw != 0.0f ? p1->rw : 1.0f);
+        const float d0 = ge_vtx_corner_div(p0), d1 = ge_vtx_corner_div(p1);
+        u0 = p0->u / d0; v0 = p0->v / d0;
+        u1 = p1->u / d1; v1 = p1->v / d1;
     }
     if (!zrange_ok(p1->z, persp)) { if (s_stat_on > 0) s_stat.zrange++; return; }
     uint16_t pz = clamp_z(p1->z);
@@ -6795,7 +6827,7 @@ static int model_to_through(const ModelVtx *m,Vtx *v){
     if(!(isfinite(m->x)&&isfinite(m->y)&&isfinite(m->z))){
         s_stat.nonfinite++;return 0;
     }
-    v->x=m->x;v->y=m->y;v->z=m->z;v->rw=1;v->u=m->u;v->v=m->v;v->fog=1;
+    v->x=m->x;v->y=m->y;v->z=m->z;v->rw=1;v->u=m->u;v->v=m->v;v->fog=1;v->proj=0;v->rq=1;
     v->r=m->r;v->g=m->g;v->b=m->b;v->a=m->a;
     return 1;
 }
@@ -8579,6 +8611,7 @@ static int ge_imm_vertex(uint32_t data) {
     }
     v.z = (float)(s_ge_command[GE_VSCZ] & 0xFFFFu);
     v.rw = 1.0f;
+    v.proj = 0; v.rq = 1.0f;
     /* VTCS/VTCT are normalized coordinates; the through-mode raster path takes texels,
      * so scale by the level-0 size as PPSSPP's DispatchSubmitImm does. */
     v.u = decode_float24(s_ge_command[GE_VTCS]) * (float)ge.tex_w;

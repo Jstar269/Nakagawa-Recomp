@@ -41457,7 +41457,8 @@ int main(int argc, char **argv) {
                 "Some of this game's drawing is done in software because the GPU renderer "
                 "cannot draw it: stencil effects, color-test effects, logic operations, "
                 "partial color writes, pictures drawn in main memory, wide frame buffers, "
-                "mipmapped textures, lines and points. The game may run slower.";
+                "mipmapped textures, lines, points and texture effects. The game may run "
+                "slower.";
             static const char two_effects[] =
                 "Some of this game's drawing is done in software because the GPU renderer "
                 "cannot draw it: stencil effects and lines. The game may run slower.";
@@ -41471,10 +41472,10 @@ int main(int argc, char **argv) {
             NkRenderPath gpu_path = nk_render_path_from_init(true, true, true, true, false);
             NkRenderPath soft_path = nk_render_path_from_init(true, true, true, false, false);
             assert(rep->game_count > 1);
-            assert(player_render_effects_text(0x1FFu, words, sizeof(words)) &&
+            assert(player_render_effects_text(0x3FFu, words, sizeof(words)) &&
                    strcmp(words, all_effects) == 0);
             assert(!player_render_effects_text(0u, words, sizeof(words)) && words[0] == '\0');
-            assert(!player_render_effects_text(0x1FFu, words, 64u) && words[0] == '\0');
+            assert(!player_render_effects_text(0x3FFu, words, 64u) && words[0] == '\0');
             for (int pass = 0; pass < 4 && effects_ok; ++pass) {
                 const char *heading = "unset";
                 const char *text = "unset";
