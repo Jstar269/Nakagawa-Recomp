@@ -1098,7 +1098,8 @@ static uint32_t utility_dialog_shutdown(UtilityDialog *d) {
  * held by no message dialog (WRONG_TYPE) and every other state but RUNNING is INVALID_STATUS.
  * That Abort came well after the 8th Update. A later capture, tests/utility/dialog/abort.expected (added in
  * 5c8d925c), shows that an early Abort finishes at the dialog's 8th Update, with 0 in the message
- * dialog's own result word (+0x30) and buttonPressed unchanged. This model differs: it finishes on
+ * dialog's own result word (+0x30) and buttonPressed unchanged. That is with one Update per vblank:
+ * with one every other vblank the test's author saw 6, so it is not a plain count. This model differs: it finishes on
  * the next Update at any time, does not write +0x30, and keeps an answer it already wrote at the
  * first Update (the default button, utility_dialog_update).
  * Neither capture prints the common result (+0x1c), so it is UNMEASURED. This model writes 2, which

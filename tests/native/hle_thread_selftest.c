@@ -19350,7 +19350,8 @@ static int msg_dialog_run_to_finished(CpuState *cpu, uint32_t param) {
 }
 
 /* sceUtilityMsgDialogAbort against pspautotests tests/utility/msgdialog/abort.expected (2ed7c9c5,
- * recorded on a PSP). Before this handler the NID was unknown and the title stopped on it. */
+ * recorded on a PSP). Before this handler the NID was unknown and the title stopped on it. That
+ * capture aborts at frame 60; finishing on the next Update this early is this model's behaviour. */
 #define NID_MSG_DIALOG_ABORT 0x4928bd96u
 static void test_msg_dialog_abort_sequence(void) {
     CpuState cpu;
@@ -19383,7 +19384,8 @@ static void test_msg_dialog_abort_sequence(void) {
 }
 
 /* From PR #1607 (superseded by this change): the same abort.expected sequence driven without an
- * Update before the first Abort, so the RUNNING check does not depend on a prior Update. */
+ * Update before the first Abort, so the RUNNING check does not depend on a prior Update. A PSP
+ * takes 8 Updates to finish then; one is this model's behaviour. */
 static void test_msg_dialog_abort_without_update(void) {
     CpuState cpu;
     sr_hle_test_osk_slot_reset();

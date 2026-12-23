@@ -491,9 +491,9 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "tests/native/hle_thread_selftest.c:test_msg_dialog_abort_sequence",
             "tests/native/hle_thread_selftest.c:test_msg_dialog_abort_without_update",
             "PSPAutotests tests/utility/msgdialog/abort.expected (2ed7c9c5, recorded on a PSP): the return codes and status sequence before init, during init, while visible, after the next Update and through shutdown",
-            "PSPAutotests tests/utility/dialog/abort.expected (5c8d925c): an Abort before the 8th Update finishes at the 8th, a later one on the next Update, with the dialog's own result word 0 and buttonPressed unchanged",
+            "PSPAutotests tests/utility/dialog/abort.expected (5c8d925c): an Abort before the 8th Update finishes at the 8th when Update is called once per vblank (with one every other vblank the test's author saw 6, so it is not a plain count), a later one on the next Update, with the dialog's own result word 0 and buttonPressed unchanged",
         ],
-        "limitation": "return codes and the RUNNING to FINISHED step after the 8th Update are pspautotests-recorded; an earlier Abort finishes on the next Update here, not at the 8th, and the dialog's own result word (+0x30) is not written; the common result written (2, SCE_UTILITY_DIALOG_RESULT_ABORT in PPSSPP's PSPDialog.h) is this model's choice, not PSP-measured and queued for the next PSP matrix run: PPSSPP's message dialog writes no common result on an abort (3bc60270 and v2.0), and a button answer the model wrote at the first Update stays, where a PSP leaves buttonPressed unchanged",
+        "limitation": "return codes and the RUNNING to FINISHED step after the 8th Update are pspautotests-recorded; an earlier Abort finishes on the next Update here, not at the 8th (which holds for one Update per vblank only), and the dialog's own result word (+0x30) is not written; the common result written (2, SCE_UTILITY_DIALOG_RESULT_ABORT in PPSSPP's PSPDialog.h) is this model's choice, not PSP-measured and queued for the next PSP matrix run: PPSSPP's message dialog writes no common result on an abort (3bc60270 and v2.0), and a button answer the model wrote at the first Update stays, where a PSP leaves buttonPressed unchanged",
     },
     "h_FontGetFontList": {
         "status": "partial",
