@@ -776,7 +776,9 @@ def _play(host: SmokeHost, program: dict[str, Any], folder: Path) -> RunEvidence
                            f"the run {'hung' if launch.timed_out else f'ended with status {launch.returncode}'} ({seen})")
     if "BOOT_EVENT phase=first_frame " not in log:
         raise SmokeFailure("first_frame", runtime_boundary(log) or "NO_FRAME", f"no frame was presented ({seen})")
-    if f"BOOT_EVENT phase=exit_at_vblank vblanks={vblanks} " not in log:
+    # On a loaded host the runtime can see its limit a VBlank or more late, and says how late.
+    end = re.search(rf"^BOOT_EVENT phase=exit_at_vblank vblanks=(\d+) \(SR_EXIT_AT_VBLANK={vblanks}\)$", log, re.M)
+    if end is None or int(end[1]) < vblanks:
         raise SmokeFailure("first_frame", runtime_boundary(log) or "ENDED_EARLY",
                            f"the program ended before VBlank {vblanks} ({seen})")
     if smoke.get("pad") and "ROUTE_OK: " not in log:

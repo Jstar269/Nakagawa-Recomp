@@ -937,13 +937,18 @@ class SmokePlayTests(unittest.TestCase):
         evidence = self.play(self.FRAME + self.ROUTE + self.END)
         self.assertEqual((evidence.log, evidence.frames), (self.FRAME + self.ROUTE + self.END, {2: picture(300)}))
 
+    def test_a_limit_seen_late_still_ends_the_run(self) -> None:
+        late = self.FRAME + self.ROUTE + self.END.replace("vblanks=240", "vblanks=241")
+        self.assertEqual(self.play(late).log, late)
+
     def test_a_run_that_did_not_finish_is_no_evidence(self) -> None:
         stop = "BOOT_EVENT phase=stop reason=semantic-boundary boundary=window-unavailable\n"
         good = self.FRAME + self.ROUTE + self.END
         cases: tuple[tuple[str, str, dict[str, int], str, str], ...] = (
             ("no frame", self.ROUTE + self.END, {}, "first_frame", "NO_FRAME"),
             ("ended early", self.FRAME + self.ROUTE, {}, "first_frame", "ENDED_EARLY"),
-            ("another length", good.replace("vblanks=240", "vblanks=24"), {}, "first_frame", "ENDED_EARLY"),
+            ("another length", good.replace("240", "24"), {}, "first_frame", "ENDED_EARLY"),
+            ("under its limit", good.replace("vblanks=240", "vblanks=239"), {}, "first_frame", "ENDED_EARLY"),
             ("pad steps left", self.FRAME + self.END, {}, "scripted_input", "ROUTE_INCOMPLETE"),
             ("launch status", good, {"launch": 1}, "first_frame", "RUN_FAILED"),
             ("no log", "", {}, "first_frame", "RUN_FAILED"),
