@@ -1843,7 +1843,8 @@ typedef enum {
 } PlayerRemovalKind;
 
 /* The fixed paths (eleven folders and the import record, twelve at most) and the
-   title's enhanced builds, one folder per variant left in packages/. */
+   title's enhanced builds, one folder per variant left in packages/. The copies stopped
+   builds left there take what room remains. */
 #define PLAYER_REMOVAL_PATH_CAP 32
 
 typedef struct {

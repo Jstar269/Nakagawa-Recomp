@@ -627,6 +627,10 @@ build of that package moves it back before anything else
 (`_restore_interrupted_swap`). Every package of a disc (the authentic one, an
 enhanced one, a code-hook one) shares that cache folder, so a backup is named
 for its own package folder and is only ever moved back into it.
+A stopped build also leaves the folders it worked in, a few hundred MB each. The
+next build of the same disc removes them once it holds the disc's build lock
+(`_remove_stopped_build_folders`), and removing the game removes the copies in
+`packages/` with it.
 Saves live outside the package and are not touched, and the cache keeps its
 reuse: when only the runtime changed, the generated C is kept and only the
 native objects are rebuilt.
