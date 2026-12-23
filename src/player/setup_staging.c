@@ -2181,7 +2181,7 @@ bool player_stage_import_stream_verified(PlayerStageReadFn read_fn, void *read_c
             /* The consumer's result stands: what it added stays added when only the copy it
              * read cannot be cleared (#5575). The next import into this folder sweeps it. */
             bool removed = nk_remove_utf8(final) == 0;
-            bool synced = nk_platform_sync_dir(dest_dir);
+            bool synced = stage_import_sync_allowed() && nk_platform_sync_dir(dest_dir);
             if (!removed || !synced) {
                 fprintf(stderr, "[STAGE_IMPORT_LEFTOVER] The temporary copy of %s %s; the "
                                 "next import tries again.\n", filename,

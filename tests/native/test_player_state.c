@@ -29709,6 +29709,12 @@ static void test_android_file_job(void) {
     /* #5575: a copy that cannot be removed afterwards changes neither result. Failing before:
        the unpacked file was refused with "could not clear the temporary font copy", and a refused
        one lost its own sentence to it. */
+    char log_path[NK_MAX_PATH];
+    test_content_uri_path(log_path, root, "leftover.log");
+    FILE *log = nk_fopen_utf8(log_path, "wb");
+    assert(log && fflush(stderr) == 0);
+    const int console = test_dup(test_fileno(stderr));
+    assert(console >= 0 && test_dup2(test_fileno(log), test_fileno(stderr)) >= 0);
     for (int refused = 0; refused < 2; ++refused) {
         char held[NK_MAX_PATH];
         job.disc_id = refused ? "STICKS0002" : "STICKS0001";
@@ -29724,6 +29730,30 @@ static void test_android_file_job(void) {
         test_content_uri_path(held, t.path, "held");
         assert(nk_remove_utf8(held) == 0 && nk_platform_remove_empty_dir(t.path));
     }
+#ifdef NK_PLAYER_STATE_TEST_SEAMS
+    /* The same when the copy is gone but its folder cannot be synced: the third sync, after the
+       copy's own and the one that put it in place. */
+    job.disc_id = "STICKS0003";
+    memset(&t, 0, sizeof(t));
+    t.claim_bytes = -1;
+    player_stage_import_test_fail_sync(3);
+    bool unsynced = player_android_file_run(&job, error, sizeof(error));
+    player_stage_import_test_fail_sync(0);
+#endif
+    assert(fflush(stderr) == 0 && test_dup2(console, test_fileno(stderr)) >= 0);
+    assert(test_close(console) == 0 && fclose(log) == 0);
+    /* The player is told nothing, so the log is where a leftover copy shows. */
+    char *leftover_log = read_text_file(log_path);
+    assert(leftover_log);
+    const char *first = strstr(leftover_log, "[STAGE_IMPORT_LEFTOVER] The temporary copy of "
+                                             "TEST.nkandroid could not be removed");
+    assert(first && strstr(first + 1, "TEST.nkandroid could not be removed"));
+#ifdef NK_PLAYER_STATE_TEST_SEAMS
+    assert(unsynced && error[0] == '\0' && test_android_file_inbox_has("STICKS0003"));
+    assert(test_android_file_left_over(dest) == 0u);
+    assert(strstr(leftover_log, "TEST.nkandroid was removed, but its folder could not be synced"));
+#endif
+    free(leftover_log);
     job.disc_id = "TEST12345";
 
     /* A file over the size cap is refused before the unpacker is called. */
