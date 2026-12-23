@@ -149,21 +149,9 @@ static uint32_t ge_vram_cli_read32(uint32_t addr) {
 #define MEM_W16(a, v) ((void)(a), (void)(v))
 #define MEM_W32(a, v) ((void)(a), (void)(v))
 #else
-static inline uint8_t ge_mem_r8(uint32_t addr) {
-    ge_ram_read_prepare(addr, 1u);
-    return g_ge_capture_active ? ge_capture_r8(addr) : sr_r8(addr);
-}
-static inline uint16_t ge_mem_r16(uint32_t addr) {
-    ge_ram_read_prepare(addr, 2u);
-    return g_ge_capture_active ? ge_capture_r16(addr) : sr_r16(addr);
-}
-static inline uint32_t ge_mem_r32(uint32_t addr) {
-    ge_ram_read_prepare(addr, 4u);
-    return g_ge_capture_active ? ge_capture_r32(addr) : ge_r32(addr);
-}
-#define MEM_R8(a) ge_mem_r8((a))
-#define MEM_R16(a) ge_mem_r16((a))
-#define MEM_R32(a) ge_mem_r32((a))
+#define MEM_R8(a) (ge_ram_read_prepare((a), 1u), g_ge_capture_active ? ge_capture_r8((a)) : sr_r8((a)))
+#define MEM_R16(a) (ge_ram_read_prepare((a), 2u), g_ge_capture_active ? ge_capture_r16((a)) : sr_r16((a)))
+#define MEM_R32(a) (ge_ram_read_prepare((a), 4u), g_ge_capture_active ? ge_capture_r32((a)) : ge_r32((a)))
 #define MEM_W16(a, v) (g_ge_capture_active ? ge_capture_w16((a), (uint16_t)(v)) : sr_w16((a), (uint16_t)(v)))
 #define MEM_W32(a, v) (g_ge_capture_active ? ge_capture_w32((a), (uint32_t)(v)) : sr_w32((a), (uint32_t)(v)))
 #endif
@@ -8792,8 +8780,8 @@ uint32_t ge_run_list(uint32_t addr, int resume) {
     const int rt_phase_saved = sr_rt_phase;
     sr_rt_phase = SR_RT_PHASE_GE;
     uint32_t next_addr = ge_run_list_inner(addr, resume);
-    ge_ram_target_release();   /* guest code runs next, and its RAM accesses call no hook */
     if (g_ge_capture_active) ge_capture_note_run_end(next_addr, g_ge_list_commands);
+    ge_ram_target_release();   /* guest code runs next, and its RAM accesses call no hook */
     sr_rt_phase = rt_phase_saved;
     if (perf_started) sr_perf_ge_cpu(perf_started);
     if (sr_perf_enabled && s_cpu_profile) {
