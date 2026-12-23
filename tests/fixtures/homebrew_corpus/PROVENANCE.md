@@ -9,7 +9,7 @@ The public PSP homebrew corpus (#2144) lists open-source PSPSDK sample programs 
 - Pin: commit `687501d09733390ad75d855f73d69a0672b93a12` (the commit `assets/upstream/pspdev.lock.json` records for `pspsdk`)
 - License: BSD-3-Clause. The root `LICENSE` (Git blob `6a7c199bb9063529bbb70c1387122adf88c96c42`) is a 3-clause BSD grant; every sample file carries the header "Licensed under the BSD license, see LICENSE in PSPSDK root for details". The BSD licence is GPL-3.0-or-later compatible (AGENTS.md Section 4). The separately GPL-3.0-only `tools/PrxEncrypter` is not part of the corpus.
 - Delivery: PSPDEV release `v20261101`, asset `pspdev-ubuntu-latest-x86_64.tar.gz`, SHA-256 `5dc9d785a5fd490ee9d5204b90f715efb6c46940ba3944036bbef9c993c17713`, installed under `psp/sdk/samples`.
-- Verification: the nine files of these three programs were checked byte-identical to the pinned PSPSDK commit by comparing the Git blob ID of the installed file with the blob ID GitHub reports for `src/samples/...` at that commit (2026-11-08). An installed sample `Makefile` is upstream's `Makefile.sample`.
+- Verification: all nine files below were checked byte-identical to the pinned PSPSDK commit by comparing the Git blob ID of the installed file with the blob ID GitHub reports for `src/samples/...` at that commit (2026-11-08). An installed sample `Makefile` is upstream's `Makefile.sample`.
 
 ## Git source `pspsdk-git`
 
