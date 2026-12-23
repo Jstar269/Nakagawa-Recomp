@@ -8230,7 +8230,7 @@ static int coherence_run_fallback_notice(void) {
  * GPU T&L on, through the backend with it off (ge.c's T&L, then hook_tri), and in software.
  * The first two must leave byte-identical colour and depth, and the T&L run must count every
  * transform PRIM as drawn by psp_tnl.vert, or, for a cell whose state ge.c declines (a
- * near-plane crossing, specular light, texgen, flat shading) or hook_tnl_prim declines (a fan
+ * near-plane crossing, texgen, flat shading) or hook_tnl_prim declines (a fan
  * whose triangles meet in a state drawn as stencil passes, #3282), as declined: a run that
  * silently took the other route would prove nothing. The software run is reported, not asserted: the
  * Vulkan rasterizer's own tolerances against ge.c are the blend and sample-point fixtures'. On a
@@ -8242,11 +8242,8 @@ enum {
     TNLC_MORPH2, TNLC_SKIN1, TNLC_SKIN2_U8, TNLC_SKIN4_U16, TNLC_SKIN8_F, TNLC_LIGHT_DIR,
     TNLC_LIGHT_POINT, TNLC_LIGHT4_MATUPD, TNLC_LIGHT_SKIN, TNLC_OFFSET_VIEWPORT,
     TNLC_NEAR_CROSS, TNLC_SPECULAR, TNLC_FLAT, TNLC_TEXGEN, TNLC_LIGHT_SUBNORMAL,
-    TNLC_SPECULAR_EXACT, TNLC_LIGHT4_POW, TNLC_STENCIL_FAN,
+    TNLC_SPECULAR_FRACTION, TNLC_LIGHT4_POW, TNLC_STENCIL_FAN,
 };
-
-/* The cells whose specular and powered-diffuse power is ge_powf on both routes. */
-static int tnlc_pow_exact(int kind) { return kind == TNLC_SPECULAR_EXACT || kind == TNLC_LIGHT4_POW; }
 
 typedef struct TnlCell {
     const char *name;
@@ -8526,7 +8523,7 @@ static uint32_t tnlp_build(const TnlCell *c) {
     /* Lighting. */
     int lit = c->kind == TNLC_LIGHT_DIR || c->kind == TNLC_LIGHT_POINT ||
               c->kind == TNLC_LIGHT4_MATUPD || c->kind == TNLC_LIGHT_SKIN || c->kind == TNLC_SPECULAR ||
-              c->kind == TNLC_LIGHT_SUBNORMAL || tnlc_pow_exact(c->kind);
+              c->kind == TNLC_LIGHT_SUBNORMAL || c->kind == TNLC_SPECULAR_FRACTION || c->kind == TNLC_LIGHT4_POW;
     if (lit) {
         TNLP_W(&L, 0x17, 1);
         TNLP_W(&L, 0x53, c->kind == TNLC_LIGHT4_MATUPD ? 3u : c->kind == TNLC_LIGHT4_POW ? 7u : 0u);
@@ -8535,10 +8532,8 @@ static uint32_t tnlp_build(const TnlCell *c) {
         TNLP_W(&L, 0x56, 0x00c0a0e0u);
         TNLP_W(&L, 0x57, 0x00ffffffu);
         TNLP_W(&L, 0x58, 0xb0);
-        /* A positive power where the cell means to decline (the C library's powf) or to run
-           ge_powf on both routes; the powered-diffuse light of the matupdate cell then lights
-           as plain diffuse. A fractional power exercises the whole of ge_powf. */
-        TNLP_W(&L, 0x5B, tnlp_f24(c->kind == TNLC_SPECULAR ? 8.0f : c->kind == TNLC_SPECULAR_EXACT ? 10.5f :
+        /* The matupdate cell's exponent of 0 gives its powered-diffuse light full strength. */
+        TNLP_W(&L, 0x5B, tnlp_f24(c->kind == TNLC_SPECULAR ? 8.0f : c->kind == TNLC_SPECULAR_FRACTION ? 10.5f :
                                   c->kind == TNLC_LIGHT4_POW ? 3.25f : 0.0f));
         TNLP_W(&L, 0x5C, 0x00303030u);
         TNLP_W(&L, 0x5D, 0xc0);
@@ -8546,9 +8541,9 @@ static uint32_t tnlp_build(const TnlCell *c) {
         int nl = four ? 4 : 1;
         for (int i = 0; i < nl; i++) {
             int point = c->kind == TNLC_LIGHT_POINT || (four && (i & 1));
-            /* The ge_powf four-light cell: specular, powered diffuse, specular, diffuse. */
+            /* The four-light power cell: specular, powered diffuse, specular, diffuse. */
             static const uint32_t pow_comps[4] = { 1u, 2u, 3u, 0u };
-            uint32_t comp = c->kind == TNLC_SPECULAR || c->kind == TNLC_SPECULAR_EXACT ? 1u :
+            uint32_t comp = c->kind == TNLC_SPECULAR || c->kind == TNLC_SPECULAR_FRACTION ? 1u :
                             c->kind == TNLC_LIGHT4_POW ? pow_comps[i] :
                             (c->kind == TNLC_LIGHT4_MATUPD && i == 2 ? 2u : 0u);
             TNLP_W(&L, 0x18 + (uint32_t)i, 1);
@@ -8696,7 +8691,6 @@ static int tnlp_run(const TnlCell *c, int mode, TnlpOut *out, unsigned long long
     sr_gpu_vram_dirty(fb, TNLP_STRIDE * FB_H * 4u);
     sr_gpu_vram_dirty(zb, TNLP_STRIDE * FB_H * 2u);
     uint32_t list = tnlp_build(c);
-    ge_pow_set_exact(tnlc_pow_exact(c->kind));
     ge_tnl_set_enabled(mode == 2);
     ge_tnl_counts(NULL, NULL, 1);
     ge_set_gpu_hooks(mode ? &k_hooks : NULL);
@@ -8704,7 +8698,6 @@ static int tnlp_run(const TnlCell *c, int mode, TnlpOut *out, unsigned long long
     ge_set_gpu_hooks(&k_hooks);
     ge_tnl_counts(taken, NULL, 0);
     ge_tnl_set_enabled(-1);
-    ge_pow_set_exact(0);
     if (mode) {
         GeGpuFbDescriptor desc = { .addr = fb, .format = 3, .stride = TNLP_STRIDE, .width = 480, .height = FB_H };
         if (gegpu_sync_guest_fb(&desc) != GEGPU_SYNC_OK) return 0;
@@ -8746,12 +8739,12 @@ static int coherence_run_tnl_parity(void) {
         { "light-skinned", TNLC_LIGHT_SKIN, 1 },
         { "offset-viewport", TNLC_OFFSET_VIEWPORT, 1 },
         { "near-crossing", TNLC_NEAR_CROSS, 0 },
-        { "specular", TNLC_SPECULAR, 0 },
+        { "specular", TNLC_SPECULAR, 1 },
         { "flat", TNLC_FLAT, 0 },
         { "texgen", TNLC_TEXGEN, 0 },
         { "light-subnormal-length", TNLC_LIGHT_SUBNORMAL, 1 },
-        { "specular-ge-powf", TNLC_SPECULAR_EXACT, 1 },
-        { "light-4-ge-powf", TNLC_LIGHT4_POW, 1 },
+        { "specular-fraction", TNLC_SPECULAR_FRACTION, 1 },
+        { "light-4-power", TNLC_LIGHT4_POW, 1 },
         { "stencil-passes-fan", TNLC_STENCIL_FAN, 0 },
     };
     const size_t px = (size_t)TNLP_STRIDE * FB_H;
@@ -8948,6 +8941,22 @@ static int coherence_run_lighting(void) {
           { 0, 0, 1 }, 0, 0, 0x00FF40u, 0, 0 },
         { "update-with-colour", { 0x53000007u, 0x5C404040u, 0x550000FFu, 0x5600FF00u, 0x18000001u, 0x90FFFFFFu },
           { 0, 0, 1 }, 0xFF4080C0u, 0, 0x50A0F0u, 0, 0 },
+        /* Highlights, from pspautotests gpu/lighting/specular (a PSP recording in steps of four:
+         * the middle of each step). The cameras turned by 30 degrees are #5687. */
+        { "specular-e4", { 0x57FFFFFFu, 0x18000001u, 0x5F000001u, 0x91FFFFFFu, 0x5B408000u },
+          { 0.29552022f, 0, 0.95533651f }, 0, 0, 0xD2D2D2u, 2, 0 },
+        { "specular-e16", { 0x57FFFFFFu, 0x18000001u, 0x5F000001u, 0x91FFFFFFu, 0x5B418000u },
+          { 0.29858342f, 0, 0.95438355f }, 0, 0, 0x626262u, 2, 0 },
+        { "specular-e5.1", { 0x57FFFFFFu, 0x18000001u, 0x5F000001u, 0x91FFFFFFu, 0x5B40A333u },
+          { 0.47942555f, 0, 0.87758255f }, 0, 0, 0x727272u, 2, 0 },
+        { "specular-e4-turned-left", { 0x57FFFFFFu, 0x18000001u, 0x5F000001u, 0x91FFFFFFu, 0x5B408000u },
+          { -0.56464249f, 0, 0.82533562f }, 0, 0, 0xC6C6C6u, 2, 30 },
+        { "specular-e4-turned", { 0x57FFFFFFu, 0x18000001u, 0x5F000001u, 0x91FFFFFFu, 0x5B408000u },
+          { 0.0094234198f, 0, 0.99995559f }, 0, 0, 0xDADADAu, 2, 30 },
+        { "specular-e4-turned-right", { 0x57FFFFFFu, 0x18000001u, 0x5F000001u, 0x91FFFFFFu, 0x5B408000u },
+          { 0.3050825f, 0, 0.95232594f }, 0, 0, 0x6E6E6Eu, 2, 30 },
+        { "powered-diffuse-e4", { 0x56FFFFFFu, 0x18000001u, 0x5F000002u, 0x90FFFFFFu, 0x5B408000u, 0x633F3504u, 0x653F3504u },
+          { 0.2080922f, 0, 0.97810924f }, 0, 0, 0x6E6E6Eu, 2, 0 },
     };
     static const char *const route[3] = { "software", "backend", "GPU T&L" };
     const uint32_t fb = 0x04000000u | TNLP_FBA;

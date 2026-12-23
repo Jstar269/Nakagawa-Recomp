@@ -567,9 +567,8 @@ typedef struct GeGpuHooks {
  *
  * Opt-in with SR_GPU_TNL=1. ge.c stays the arbiter: it hands a transform-mode triangle PRIM to
  * the backend only when the result is provably the one its own T&L gives through the same
- * rasterizer. The state is a subset of transform_model_vtx_clip's (no specular or powered
- * diffuse light while light_vertex uses the C library's powf: the shader has only ge_powf, which
- * ge_pow_set_exact selects on both routes; texture map mode 0; gouraud shading; not clear mode),
+ * rasterizer. The state is a subset of transform_model_vtx_clip's (texture map mode 0; gouraud
+ * shading; not clear mode),
  * every float input is 0 or a normal number of magnitude 2^-40..2^40, and a clip-space bound of
  * the PRIM's vertices shows that no vertex is non-finite, out of the screen grid or the depth
  * range, or near the near plane, so every triangle is drawn whole. The vertex shader
@@ -615,7 +614,7 @@ typedef struct GeTnlParams {
     uint32_t amb_alpha;                    /* scene ambient alpha */
     float mat_amb[3], mat_dif[3], emissive[3], amb[3];
     float mat_spe[3];                      /* material specular colour */
-    float spec_coef;                       /* the specular power, as GeState */
+    float spec_exp;                        /* the specular power, as light_vertex uses it */
     GeTnlLight light[GE_TNL_LIGHTS];
 } GeTnlParams;
 
@@ -855,7 +854,6 @@ typedef enum GeTnlReason {
     GE_TNL_WHY_VIEWPORT_RANGE,  /* a viewport scale or centre outside that range */
     GE_TNL_WHY_TEXCOORD_RANGE,  /* the texture scale or offset, or a vertex UV, outside it */
     GE_TNL_WHY_FOG_RANGE,       /* a finite fog end or slope outside it */
-    GE_TNL_WHY_SPECULAR_POW,    /* a specular or powered-diffuse light while ge_pow is inexact */
     GE_TNL_WHY_LIGHT_RANGE,     /* a light position or attenuation outside that range */
     GE_TNL_WHY_ALLOC,           /* the vertex or triangle buffer could not grow */
     GE_TNL_WHY_VERTEX_RANGE,    /* a position, normal or weight outside that range */
@@ -881,13 +879,8 @@ void      ge_patch_tess_exit_report(void);
 /* Patch draws (BEZIER, SPLINE) that drew nothing because their working buffers could not be
  * allocated, since the run started; ge.c names the first. */
 unsigned long long ge_patch_alloc_failures(void);
-/* The specular and powered-diffuse power light_vertex uses: 0 (the default) the C library's
- * powf, 1 ge_powf, the integer power psp_tnl.vert repeats bit for bit, which also lets the GPU
- * T&L take those lights. The selftest seams give ge_powf and its 64 x 64-bit high product
- * (out: C's, then the shader's limb form, each high word first). */
-void      ge_pow_set_exact(int on);
-float     ge_pow_selftest_powf(float x, float y);
-void      ge_pow_selftest_mul(const uint32_t a[2], const uint32_t b[2], uint32_t out[4]);
+/* Test seam: the power of the lighting's specular and powered-diffuse terms (ge.c). */
+float     ge_light_pow_for_test(float x, float e);
 /* Post-write notification for CPU-side writes that may alias GPU-cached framebuffers
  * (movie decode, DMA memcpy). No-op when no GPU backend is registered. */
 void      sr_gpu_vram_dirty(uint32_t addr, uint32_t bytes);

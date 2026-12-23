@@ -281,7 +281,7 @@ static const Scenario k_scenarios[] = {
     { "viewport", GE_TNL_WHY_VIEWPORT_RANGE, st_viewport, -0.4f, -5.0f, 0, 0u },
     { "texcoord", GE_TNL_WHY_TEXCOORD_RANGE, st_texcoord, -0.4f, -5.0f, 0, 1u },
     { "fog", GE_TNL_WHY_FOG_RANGE, st_fog, -0.4f, -5.0f, 0, 1u },
-    { "specular", GE_TNL_WHY_SPECULAR_POW, st_specular, -0.4f, -5.0f, 0, 1u },
+    { "specular", SC_TAKEN, st_specular, -0.4f, -5.0f, 0, 1u },
     { "light", GE_TNL_WHY_LIGHT_RANGE, st_light, -0.4f, -5.0f, 0, 1u },
     { "vertex", GE_TNL_WHY_VERTEX_RANGE, st_none, BIG, -5.0f, 0, 0u },
     { "clip", GE_TNL_WHY_CLIP, st_none, -0.4f, 1.0f, 0, 2u },
@@ -487,14 +487,14 @@ int main(void) {
      * nothing from the PRIM drawn with the switch off. The second holds only its own two PRIMs. */
     ge_tnl_set_enabled(1);
     expect_window_line(60u, "window-1",
-        "GESTAT-TNL f=60 taken=1 cpu=12: clear=1 flat=1 diagnostic=0 texgen=1 matrix=1 viewport=1"
-        " texcoord=1 fog=1 specular=1 light=1 alloc=0 vertex=1 clip=1 backend=1");
+        "GESTAT-TNL f=60 taken=2 cpu=11: clear=1 flat=1 diagnostic=0 texgen=1 matrix=1 viewport=1"
+        " texcoord=1 fog=1 light=1 alloc=0 vertex=1 clip=1 backend=1");
     run_scenario(&k_scenarios[0], 0);   /* eligible */
     run_scenario(&k_scenarios[3], 1);   /* texgen */
     s_clock_ns = 2000000000u;           /* window 2 closes at 2 s on the monotonic clock */
     expect_window_line(120u, "window-2",
         "GESTAT-TNL f=120 taken=1 cpu=1: clear=0 flat=0 diagnostic=0 texgen=1 matrix=0 viewport=0"
-        " texcoord=0 fog=0 specular=0 light=0 alloc=0 vertex=0 clip=0 backend=0");
+        " texcoord=0 fog=0 light=0 alloc=0 vertex=0 clip=0 backend=0");
     /* GESTAT's wall= is the monotonic clock's time across the window, here 5 s with no CPU
      * spent. Before, it was clock(): CPU time over all threads on glibc, and on any host it
      * did not follow the clock the runtime paces frames by, so this window read 0 ms. */
