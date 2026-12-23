@@ -76,11 +76,17 @@ enum {
     PLAYER_UI_TEST_ACTION_CLIPBOARD = -20261216,
     PLAYER_UI_TEST_ACTION_OTHER_PACKAGE_BUILD = -20261217,
     PLAYER_UI_TEST_ACTION_JOB_RESULT = -20261218,
+    PLAYER_UI_TEST_ACTION_CARD_BUILD = -20261226,
+    PLAYER_UI_TEST_ACTION_ASK_ADD_BUILD = -20261227,
+    PLAYER_UI_TEST_ACTION_CARD_OVER_QUESTION = -20261229,
     PLAYER_UI_TEST_ACTION_WAIT_NEWS = -20261219,
     PLAYER_UI_TEST_ACTION_ENHANCEMENT_ARRIVES = -20261220,
     PLAYER_UI_TEST_ACTION_WINDOW_MINIMIZED = -20261221,
     PLAYER_UI_TEST_ACTION_PRESENT_FAILS = -20261222,
-    PLAYER_UI_TEST_ACTION_WAIT_DISC_CHECK = -20261223
+    PLAYER_UI_TEST_ACTION_WAIT_DISC_CHECK = -20261223,
+    PLAYER_UI_TEST_ACTION_QUEUE_BEHIND_BUILD_CHECK = -20261224,
+    PLAYER_UI_TEST_ACTION_SYNC_DURING_BUILD_CHECK = -20261225,
+    PLAYER_UI_TEST_ACTION_BUILD_RUNNING_CARD = -20261228
 };
 
 #define UI_TEST_MAX_PACKAGE_STATUS_THREAD_CREATE_FAILURES 8
@@ -226,6 +232,11 @@ bool player_ui_test_drop_worker_event(void);
 
 /* The package-status worker. */
 void player_ui_test_delay_package_status_worker(bool (*closing)(void *user));
+void player_ui_test_package_gate_wait(const GameRecord *game);
+void player_ui_test_package_gate_release(void);
+void player_ui_test_package_gate_destroy(void);
+void player_ui_test_report_build_check_start(const PlayerApp *app, const PlayerUiNk *ui,
+                                             int index, bool forced);
 void player_ui_test_catalog_begin(PlayerUiTestCatalog *c);
 void player_ui_test_catalog_run_worker(PlayerUiTestCatalog *c, const GameRecord *game,
                                        NkRuntimePackageStatus status, const char *root);
@@ -252,8 +263,9 @@ void player_ui_test_slow_start(const PlayerUiTestLaunch *launch);
 /* The launch worker starts: whether the launcher held no music stream then. */
 void player_ui_test_report_launch_worker(bool launcher_audio_closed);
 /* The frame loop dropped a UI action the expose redraw held, because its game or page was
-   gone (#4555): the disc ID it named, empty when none. */
-void player_ui_test_report_held_action_dropped(const char *disc_id);
+   gone (#4555): the disc ID it named, empty when none, and the developer log's newest line,
+   the one the drop wrote (#4782). */
+void player_ui_test_report_held_action_dropped(const PlayerApp *app, const char *disc_id);
 
 /* Hooks where the UI-test build reports or answers instead of acting. */
 void player_ui_test_report_quit_dialog(const SDL_MessageBoxData *dialog);
@@ -264,6 +276,7 @@ void player_ui_test_report_copied_details(bool copied, const char *report);
 PackageHttpOpen player_ui_test_update_transport(void);
 PackageHttpOpen player_ui_test_cover_art_transport(void);
 PackageHttpOpen player_ui_test_adhoc_list_transport(void);
+bool player_ui_test_adhoc_list_no_transport(void);
 PackageHttpOpen player_ui_test_cheat_db_transport(void);
 PackageHttpOpen player_ui_test_news_transport(void);
 /* RetroAchievements (#4760): every request answered from NK_UI_TEST_ACH_DIR's files, never
@@ -353,6 +366,14 @@ static inline void player_ui_test_delay_package_status_worker(bool (*closing)(vo
     (void)closing;
 }
 static inline void player_ui_test_catalog_begin(PlayerUiTestCatalog *c) { (void)c; }
+static inline void player_ui_test_package_gate_wait(const GameRecord *game) { (void)game; }
+static inline void player_ui_test_package_gate_release(void) {}
+static inline void player_ui_test_package_gate_destroy(void) {}
+static inline void player_ui_test_report_build_check_start(const PlayerApp *app,
+                                                           const PlayerUiNk *ui,
+                                                           int index, bool forced) {
+    (void)app; (void)ui; (void)index; (void)forced;
+}
 static inline void player_ui_test_catalog_run_worker(PlayerUiTestCatalog *c,
                                                      const GameRecord *game,
                                                      NkRuntimePackageStatus status,
@@ -396,7 +417,9 @@ static inline void player_ui_test_slow_start(const PlayerUiTestLaunch *launch) {
 static inline void player_ui_test_report_launch_worker(bool launcher_audio_closed) {
     (void)launcher_audio_closed;
 }
-static inline void player_ui_test_report_held_action_dropped(const char *disc_id) {
+static inline void player_ui_test_report_held_action_dropped(const PlayerApp *app,
+                                                             const char *disc_id) {
+    (void)app;
     (void)disc_id;
 }
 static inline void player_ui_test_report_quit_dialog(const SDL_MessageBoxData *dialog) {
@@ -411,6 +434,7 @@ static inline void player_ui_test_report_copied_details(bool copied, const char 
 static inline PackageHttpOpen player_ui_test_update_transport(void) { return NULL; }
 static inline PackageHttpOpen player_ui_test_cover_art_transport(void) { return NULL; }
 static inline PackageHttpOpen player_ui_test_adhoc_list_transport(void) { return NULL; }
+static inline bool player_ui_test_adhoc_list_no_transport(void) { return false; }
 static inline PackageHttpOpen player_ui_test_cheat_db_transport(void) { return NULL; }
 static inline PackageHttpOpen player_ui_test_news_transport(void) { return NULL; }
 static inline PlayerUiTestHttpRequest player_ui_test_achievements_transport(void) {

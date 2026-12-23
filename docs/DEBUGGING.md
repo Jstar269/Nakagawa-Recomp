@@ -322,6 +322,89 @@ p95 use the milliseconds between successive flips in that window, including time
 same-address redraws. The tool checks the CSV against the summary's frame counters and the
 ordered presents. It exits with status 2 and prints no report if the guard fails, pacing changes,
 the records disagree, a redraw cannot be matched uniquely or a window has no complete interval.
+It also refuses a run started with cheats on.
+
+#### The release baseline in one command (#2750)
+
+`--release-baseline` launches the runs, records their evidence and prints the finished table rows:
+
+```powershell
+python tools/perf_attribution.py --release-baseline <private plan.json> --candidate <full commit>   # checks only
+python tools/perf_attribution.py --release-baseline <private plan.json> --candidate <full commit> `
+    --baseline-out <private folder>
+```
+
+The first form launches nothing. It checks the plan, each package's commit, executable, game and disc, and that
+the route, the seed and every absolute or `{package}` path the plan names exist. It cannot tell whether the route
+works. The second form runs each arm, a title in one mode, until the planned number of runs is accepted, in at most
+twice as many attempts. One unmeasured run comes first, so the caches are warm. It reads the processor load, the
+driver and the display from Windows, so it accepts no run on another system.
+
+Keep one output folder for a candidate. Every launch is recorded in its `launches.jsonl` before it starts and stays
+in the count, whatever becomes of it. After an interruption, the same command goes on with the same baseline. A
+changed plan, route, package or seed starts another baseline in a folder of its own, and its row says how many
+runs were made under other plans. A run folder that `launches.jsonl` does not name stops the job. Runs in another
+output folder are not known to the tool.
+
+The plan is private JSON. A package runs in its own folder, as the player starts it, so an `env` value needs an
+absolute path or a placeholder. The plan's own relative paths start at the plan's folder. In `arguments` and
+`env`, `{package}` is the package folder and `{run}` the run's own folder, which starts as a copy of `seed`:
+
+```json
+{
+  "release": "v0.1.0",
+  "runs": 5,
+  "arms": [{
+    "game": "Hot Shots Tennis: Get a Grip (UCUS98701)", "disc": "UCUS-98701 1.01",
+    "mode": "Authentic", "route": "fixed exhibition, first serve to third point",
+    "package": "packages/UCUS98701", "pad": "hst.route", "window": [12, 48],
+    "seed": "hst-start", "exit_at_vblank": 18000,
+    "arguments": ["--image", "{package}/<name>_image.bin", "<base>", "<run entry>", "none", "none", "--sched", "--gui"],
+    "env": {"PSP_ISO": "...", "SR_DATAROOT": "...", "SR_MEMSTICK": "{run}/memstick", "SR_GPU_GE": "1"},
+    "timeout_seconds": 900
+  }]
+}
+```
+
+- `game` and `disc` must be the ones `package.json` records.
+- An `Ace` arm also names its `timing_package`. The tool turns the package on for that arm and off for `Authentic`.
+  With other Ace features, `ace` holds the whole launch line as the run prints it in `ACE_MODE: exit (<line>; ...)`.
+- `window` is the route's first and last landmark, as step ordinals. Each must be a step that proves the landmark.
+- `exit_at_vblank` ends the run, because a finished route leaves the game running. Choose a VBlank safely after the
+  route's `ROUTE_OK` line. A route still running then is refused.
+- No run starts from what another one wrote. `SR_MEMSTICK` is required and is a folder below `{run}/`. So is every
+  other path in `env`, except the ones a run only reads: the disc image, the data, font, module, table, texture pack
+  and UI folders, and the keyboard script. The tool gives each run its own data folder, registry and `SR_FSDIR`. The
+  runs of an arm hand on one thing, the GPU renderer's pipeline cache.
+- The row publishes `release`, `game`, `disc`, `mode`, `route`, `timing_package`, `ace` and every `env` value
+  without a slash, which marks a path. The rest of the plan stays private.
+- The row's PC and settings come from Windows and from the run: processor, GPU, driver, Windows build, the primary
+  display's mode, window size, render scale and present mode. The plan cannot state them.
+- No inherited `SR_` or `NK_` variable reaches the run. The tool sets the measurement, pacing, cheat, replay and route
+  switches itself and refuses a plan that names one.
+
+A refused run is named on stderr and in `baseline.json`, and no number includes it. An arm without its planned
+runs gets no row, and the exit status is 1. The refusals:
+
+| Name | The run is refused because |
+| --- | --- |
+| `WRONG_GAME`, `WRONG_BUILD` | The package is for another game or disc version, or was not built from the candidate commit by the candidate's own installed player, or a file is not the one its `completion-manifest.json` records. Checked before anything starts and again before each launch. |
+| `CHEATS_ON` | It was started with cheats on, even if none applied. |
+| `WRONG_MODE`, `RENDER_FALLBACK` | Its log reports another timing package or Ace line than planned, an Ace feature that did not start, or a fallback renderer. |
+| `SETTINGS_UNKNOWN`, `SETTINGS_CHANGED` | A setting the row needs is missing, or changed during the run. |
+| `CACHE_COLD` | The GPU renderer did not start with a saved pipeline cache. |
+| `TRACE_INCOMPLETE` | The log or the frame file is cut short, malformed, or disagrees with the run's summary. |
+| `CLOCK_AMBIGUOUS` | Pacing changed, the clocks contradict each other, or a flip cannot be placed in the window. |
+| `HOST_NOT_IDLE` | Other programs used over 5% of the processor in a 5-second sample of the window, or it was not measured. The message gives the load. |
+| `ROUTE_FAILED`, `WRONG_ROUTE`, `RUN_FAILED`, `PAUSED`, `NO_INTERVAL` | The route, the exit, a pause or the window itself disqualifies it. |
+| `INPUT_CHANGED` | The package, the route or the seed changed since the job started, or the run's folder is not a copy of the seed. Nothing was launched. |
+| `CAPTURE_CHANGED`, `NOT_COMPARABLE` | A saved run was edited or replaced, or its settings differ from the accepted runs. |
+| `MEASUREMENT_REFUSED` | Another guard above failed. The message says which. |
+
+`PLAN_INVALID` stops the job before it starts, and `OUTPUT_FAILED` when the output folder cannot be written.
+
+The 5% limit is a share of the whole processor: on a PC with 24 threads it is a little more than one busy thread.
+GPU work of other programs is not measured, so close whatever draws or plays video.
 
 ### Measured overhead of the perf counters (#282)
 
@@ -1011,11 +1094,15 @@ Cross or Enter types the highlighted key, Circle or Esc cancels, Start or Tab co
 L/R switch letter case. A physical keyboard also types directly, and Backspace deletes. The
 field's maximum length and its inputtype (`SceUtilityOskData` at +0x10, PSPSDK layout) limit
 what it accepts. While it is open the title's pad reads nothing, including the sample whose
-press confirms or cancels it, and guest time keeps running.
+press confirms or cancels it, and guest time keeps running. A button still held when the
+keyboard closes stays out of the title's pad until it is released, so the press that closed it
+never reaches the title as a new press.
 
 A route answers the in-window keyboard with ordinary `PRESS` steps. The keyboard reads every
 controller sample while it is open, as the system keyboard polls the pad on a PSP, so a press
-it takes counts as read by the route. `SR_OSK_TEXT` and `SR_OSK_SCRIPT` are not needed for it.
+it takes counts as read by the route. What is left of that `PRESS` after the keyboard closes does not
+reach the title: give the title a `PRESS` of its own, after a `DELAY` when it is the same button (two
+`PRESS` steps in a row are one hold). `SR_OSK_TEXT` and `SR_OSK_SCRIPT` are not needed for it.
 `SR_WINDOW_HIDDEN=1` runs the same presenter with a hidden window, so a headless route keeps the
 window's keyboard and its frame capture without a visible window. The GDI window (`SR_VIDEO=gdi`)
 is made hidden too, but it draws no keyboard. The GPU selftest make targets (`HIDDEN_WINDOW_TARGETS` in
@@ -1025,7 +1112,8 @@ environment, shows it. The player honours it too: under `SR_WINDOW_HIDDEN=1` it 
 (a refused `--launch-title`, the quit confirmation, a launcher that cannot start). It writes the box's
 title and text to stderr on one `[PLAYER] DIALOG_HIDDEN` line and goes on as if the box had been
 dismissed, with its Escape answer (Cancel for the quit confirmation, OK for the others), which the
-line names. Under the offscreen presenter, and in a hidden window that draws no keyboard,
+line names. On Windows, Open folder opens no window either: it writes the folder on one
+`[PLAYER] FOLDER_HIDDEN` line. Under the offscreen presenter, and in a hidden window that draws no keyboard,
 the overlay is not drawn and no input box opens. Without a configured script, the field stays open
 while the title continues.
 Otherwise Windows uses its native input box when the presenter cannot draw the keyboard. On a host without
@@ -1063,7 +1151,8 @@ for the drawing), and a person answers them:
   saved or deleted; stderr names it. A cancel is always a cancel.
 
 While a dialog is open the game's pad reads nothing and guest time keeps running, as under the
-keyboard, and Esc answers the dialog instead of opening the pause menu.
+keyboard, and a button still held when the dialog closes stays out of the game's pad until it is
+released. Esc answers the dialog instead of opening the pause menu.
 
 A run that nobody is watching is answered at the dialog's first update, so no test or route
 waits: a hidden window (`SR_WINDOW_HIDDEN`), a headless or offscreen presenter, and a run with
@@ -1893,7 +1982,8 @@ pulls of WASAPI and the 1024-frame pulls of DirectSound on the reference PC, a 1
 2048-frame channel holds nothing back, and a 256-frame one holds 665 or 1248 frames. A channel
 the device has played dry (a pull came while its stream had nothing to give) gets the hold as
 silence ahead of its next push; when that push is a counted dropout, `starved_ms` includes the
-silence. The start-up line
+silence. The time the device stood stopped while a window move or resize held the game is not
+silence and is left out, a refused restart and its retry included. The start-up line
 `audio: the host device takes N frames at R Hz per pull (T ms, M mixer frames)` gives SDL's chunk
 size at the device's rate and the same in 44.1 kHz mixer frames; the hold uses the mixer-frame
 figure, or the larger pull the device was measured to take: the widest single pull since the
@@ -1929,6 +2019,12 @@ them to the audit's own patterns, so renaming a field in C fails a test instead 
 `mingw32-make audio-selftest` checks the arithmetic the per-channel mixer publishes it from,
 and the HLE selftest's `test_audio_drift_window_reports_the_pacing_value` covers the window the
 runtime's own line prints.
+
+The log names the device the sound plays on when the output opens,
+`audio: playing on "NAME" (the system's default output)`, and again when the system moves the
+output to another device, as it can when a controller with a speaker is plugged in:
+`audio: the system's default output changed: now playing on "NEW" (was "OLD")`. The name is read
+again after each second of audio the device plays.
 
 The seconds before the guest owns its first frame are the runtime's own index
 scan: they are excluded from `presenting` and never counted as a stall.
@@ -2986,7 +3082,14 @@ retail title is private: keep it out of the repository and every upload.
    pass draws nothing, and
    `RENDER_NOTICE: hidden for the rest of this run` when the person hides it; no capture or recording holds the
    notice. Primitives the GPU renderer hands to the software rasterizer during a frame (`GEGPU_FALLBACK_*`) are
-   not part of this line and are not named over the picture.
+   not part of this line and are not named over the picture, except when a render target's or depth surface's image
+   could not be made for want of memory: the same chip then says "Out of graphics memory" once per run, and the run
+   prints `RENDER_NOTICE: gpu_memory is shown over the picture until hidden` (#3783).
+   The runtime also says some refusals the game is told about only by a PSP error (a refused save, a protected
+   disc file it could not read) in a short message in the game window's top-right toast, for 3 s (`gui_toast`,
+   #4850, #4948, #4939). Each prints `TOAST: shown: <caption>: <text>`, or
+   `TOAST: not shown (<reason>): <caption>: <text>` in a window that draws no in-game message (GDI, offscreen) or
+   cannot make the in-game UI.
 5. Check what the GPU renderer hands to the software rasterizer: while the GPU GE runs, `gegpu_fallback_counts`
    counts each primitive drawn by `ge.c` instead, and each synchronous readback that took, by reason, always.
    After each accepted present `gui_present` steps the rule in `src/core/nk_shared_helpers.h`

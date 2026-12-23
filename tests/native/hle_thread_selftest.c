@@ -820,6 +820,16 @@ int gui_interactive(void) { return s_test_gui_interactive; }
  * every dialog is answered at its first Update, as before there was a dialog UI. */
 static int s_test_dialog_host;
 int gui_dialog_host(void) { return s_test_dialog_host; }
+/* The runtime's own in-game messages (gui.c gui_toast; #4850, #4948, #4939): how many came and
+ * the newest, which the PGD and savedata tests read. The dialog renderer's fixture, which links
+ * gui.c, leaves gui_toast to this one too. */
+static unsigned s_test_toasts;
+static char s_test_toast_head[64], s_test_toast_text[256];
+void gui_toast(const char *head, const char *text) {
+    s_test_toasts++;
+    snprintf(s_test_toast_head, sizeof s_test_toast_head, "%s", head ? head : "");
+    snprintf(s_test_toast_text, sizeof s_test_toast_text, "%s", text ? text : "");
+}
 /* The live pad: the keyboard tests hold a button on it for one frame; zero elsewhere. The pulse
  * is sdl3vk's: presses since the last VBLANK sample, in gui_buttons() until consumed. */
 static uint32_t s_test_gui_buttons;
@@ -1156,6 +1166,9 @@ static int s_umd_io_synthetic_enabled;
 static const uint32_t s_pgd_fixture_lba = 47u;
 static uint8_t s_pgd_fixture[0x90 + 80];
 static uint32_t s_pgd_size = sizeof(s_pgd_fixture);
+/* A read of the PGD member at or past this offset fails as a host I/O error (#4939); none does
+ * while it is UINT32_MAX. */
+static uint32_t s_pgd_fail_offset = UINT32_MAX;
 /* #5124: a synthetic PSP-EDAT disc member, "disc0:/synthetic.edat", in the next sector. */
 static const uint32_t s_edata_fixture_lba = 48u;
 static uint8_t s_edata_fixture[0x120 + 80];
@@ -1262,6 +1275,7 @@ int iso_sector_count(uint32_t *out_sectors) {
 int iso_read(uint32_t lba, uint32_t offset, void *dst, uint32_t bytes) {
     if (s_umd_io_synthetic_enabled && dst) {
         if (lba == UINT32_MAX) return -1; /* synthetic split file has a host I/O failure */
+        if (lba == s_pgd_fixture_lba && offset >= s_pgd_fail_offset) return -1;
         atomic_fetch_add(&s_umd_synthetic_reads, 1u);
         if (atomic_load(&s_umd_synthetic_gate) == 1) {
             int waited_ms = 0;
@@ -5636,10 +5650,13 @@ static void test_io_memory_stick_cells_through_syscall(void) {
     expect(ms_cell_path_call(MS_CELL_GETSTAT, missing_guest, 0u) == MS_ENOENT &&
                !ms_cell_host_exists(missing_guest),
            "the refused read-only create creates nothing");
-    expect(ms_cell_refused_open(missing_parent_guest, 0x0a01u) == 0x80010086u &&
-               ms_cell_refused_open(missing_parent_guest, 0x0601u) == 0x80010086u &&
+    expect(ms_cell_refused_open(missing_parent_guest, 0x0a01u) == MS_ENOENT &&
                !ms_cell_host_exists(missing_parent_guest),
-           "read-only create EXCL or TRUNC under a missing parent stays at its named boundary");
+           "a read-only exclusive create under a missing directory is 0x80010002");
+    expect(ms_cell_refused_open(missing_parent_guest, 0x0601u) == 0x80010086u &&
+               ms_cell_refused_open(missing_parent_guest, 0x0301u) == 0x80010086u &&
+               !ms_cell_host_exists(missing_parent_guest),
+           "read-only create TRUNC or APPEND under a missing directory stays at its named boundary");
     fd_host_path(host, sizeof(host), missing_guest);
     nk_remove_utf8(host);
 
@@ -5651,7 +5668,7 @@ static void test_io_memory_stick_cells_through_syscall(void) {
     char ms0_umd_host[512];
     fd_host_path(ms0_umd_host, sizeof(ms0_umd_host), ms0_umd_guest);
     nk_remove_utf8(ms0_umd_host);
-    expect(ms_cell_refused_open(ms0_umd_guest, 0x0601u) == 0x80010086u &&
+    expect(ms_cell_refused_open(ms0_umd_guest, 0x0601u) == MS_EINVAL &&
                !ms_cell_host_exists(ms0_umd_guest),
            "read-only CREAT|TRUNC does not fall through to a same-named ISO file when ms0 is missing");
     expect(ms_cell_refused_open(ms0_umd_guest, 0x0a01u) == 0x80010016u &&
@@ -5668,9 +5685,9 @@ static void test_io_memory_stick_cells_through_syscall(void) {
     expect(ms_cell_refused_open(ms0_umd_guest, 0x0601u) == 0x80010016u &&
                fd_host_bytes_equal(ms0_umd_host, ms0_umd_bytes, sizeof(ms0_umd_bytes)),
            "read-only CREAT|TRUNC on the Memory Stick file refuses without truncating the ISO alias");
-    expect(ms_cell_refused_open(ms0_umd_guest, 0x0a01u) == 0x80010086u &&
+    expect(ms_cell_refused_open(ms0_umd_guest, 0x0a01u) == MS_EEXIST &&
                fd_host_bytes_equal(ms0_umd_host, ms0_umd_bytes, sizeof(ms0_umd_bytes)),
-           "read-only CREAT|EXCL on an existing Memory Stick file stays at its unmeasured boundary");
+           "read-only CREAT|EXCL on an existing Memory Stick file is 0x80010011");
     /* A plain read-only open of the same name is a Memory Stick open too: it reads the
      * Memory Stick file, and a missing one is not found, whatever the disc holds. */
     memset(SR_HOST_LINEAR(MS_CELL_BACK), 0, 64u);
@@ -5763,27 +5780,40 @@ static void test_io_memory_stick_cells_through_syscall(void) {
         }
         expect(fd_host_bytes_equal(host, pattern, MS_SIZE),
                "measured Memory Stick file ioctls leave the file bytes unchanged");
-        MEM_W32(MS_CELL_IOCTL_OUT, 0xa5a5a5a5u);
-        expect(ms_cell_fd_call(MS_CELL_LSEEK32, fd, 8u, 0u) == 8u &&
-                   ms_cell_ioctl(fd, 0x01020004u, 0u, 0u, MS_CELL_IOCTL_OUT, 2u) ==
-                       0x80010086u &&
-                   MEM_R32(MS_CELL_IOCTL_OUT) == 0xa5a5a5a5u &&
-                   ms_cell_fd_call(MS_CELL_LSEEK32, fd, 0u, 1u) == 8u,
-               "an ioctl query with an undersized output stays at the named boundary");
-        MEM_W32(MS_CELL_IOCTL_OUT, 0xa5a5a5a5u);
-        MEM_W32(MS_CELL_IOCTL_IN, 0u);
-        MEM_W32(MS_CELL_IOCTL_IN + 4u, 0u);
-        MEM_W32(MS_CELL_IOCTL_IN + 8u, 0u);
-        MEM_W32(MS_CELL_IOCTL_IN + 12u, 1u);  /* SEEK_CUR: not a measured form */
-        expect(ms_cell_ioctl(fd, 0x01010005u, MS_CELL_IOCTL_IN, 16u, 0u, 0u) == 0x80010086u &&
-                   ms_cell_fd_call(MS_CELL_LSEEK32, fd, 0u, 1u) == 8u,
-               "a Memory Stick file ioctl seek from SEEK_CUR stays at the named boundary");
-        expect(ms_cell_ioctl(fd, 0x01020004u, MS_CELL_IOCTL_IN, 4u, MS_CELL_IOCTL_OUT, 8u) ==
-                   0x80010086u && MEM_R32(MS_CELL_IOCTL_OUT) == 0xa5a5a5a5u,
-               "a Memory Stick file ioctl query with an input buffer stays at the named boundary");
-        expect(ms_cell_ioctl(fd, 0x01d20001u, 0u, 0u, MS_CELL_IOCTL_OUT, 4u) == 0u &&
-                   MEM_R32(MS_CELL_IOCTL_OUT) == 8u,
-               "a Memory Stick file ioctl command no cell measured keeps the plain-file answer");
+        /* PSP-HLE-IO-OPEN-001 io-ioctl-ms-*: other whences, a reserved word, short or missing
+         * buffers and more of the UMD driver's commands answer the same. */
+        static const struct { uint32_t cmd, inlen, outlen, in[4]; } ioctl_forms[] = {
+            {0x01010005u, 16u, 0u, {4u, 0u, 0u, 1u}},
+            {0x01010005u, 16u, 0u, {0xfffffffcu, 0xffffffffu, 0u, 2u}},
+            {0x01010005u, 16u, 0u, {8u, 0u, 1u, 0u}},
+            {0x01010005u, 12u, 0u, {8u, 0u, 0u, 0u}},
+            {0x01010005u, 0u, 0u, {0u, 0u, 0u, 0u}},
+            {0x01020004u, 0u, 2u, {0u, 0u, 0u, 0u}},
+            {0x01020004u, 4u, 4u, {0u, 0u, 0u, 0u}},
+            {0x01020007u, 0u, 4u, {0u, 0u, 0u, 0u}},
+            {0x01030008u, 4u, 64u, {4u, 0u, 0u, 0u}},
+            {0x01020001u, 0u, 64u, {0u, 0u, 0u, 0u}},
+            {0x01020002u, 0u, 64u, {0u, 0u, 0u, 0u}},
+            {0x01d20001u, 0u, 4u, {0u, 0u, 0u, 0u}},
+            {0x01f30003u, 4u, 64u, {16u, 0u, 0u, 0u}},
+            {0x01f100a6u, 16u, 0u, {8u, 0u, 0u, 0u}},
+        };
+        for (size_t i = 0; i < sizeof(ioctl_forms) / sizeof(ioctl_forms[0]); i++) {
+            char msg[128];
+            for (uint32_t w = 0; w < 4u; w++) MEM_W32(MS_CELL_IOCTL_IN + 4u * w, ioctl_forms[i].in[w]);
+            MEM_W32(MS_CELL_IOCTL_OUT, 0xa5a5a5a5u);
+            snprintf(msg, sizeof(msg), "Memory Stick ioctl form %u (0x%08x) is 0x80020325, unchanged",
+                     (unsigned)i, ioctl_forms[i].cmd);
+            expect(ms_cell_fd_call(MS_CELL_LSEEK32, fd, 8u, 0u) == 8u &&
+                       ms_cell_ioctl(fd, ioctl_forms[i].cmd,
+                                     ioctl_forms[i].inlen ? MS_CELL_IOCTL_IN : 0u,
+                                     ioctl_forms[i].inlen,
+                                     ioctl_forms[i].outlen ? MS_CELL_IOCTL_OUT : 0u,
+                                     ioctl_forms[i].outlen) == MS_IOCTL_INVALID &&
+                       MEM_R32(MS_CELL_IOCTL_OUT) == 0xa5a5a5a5u &&
+                       ms_cell_fd_call(MS_CELL_LSEEK32, fd, 0u, 1u) == 8u,
+                   msg);
+        }
 
         MEM_W32(MS_CELL_IOCTL_OUT, 0xa5a5a5a5u);
         MEM_W32(MS_CELL_IOCTL_OUT + 4u, 0xa5a5a5a5u);
@@ -5810,9 +5840,9 @@ static void test_io_memory_stick_cells_through_syscall(void) {
         ioctl_async_submit = ms_cell_ioctl_async(fd, 0x01020004u, 0u, 0u, MS_CELL_IOCTL_OUT, 2u);
         ioctl_async_wait = ms_cell_wait_async(fd, MS_CELL_STAT);
         expect(ioctl_async_submit == 0u && ioctl_async_wait == 0u &&
-                   MEM_R32(MS_CELL_STAT) == 0x80010086u &&
+                   MEM_R32(MS_CELL_STAT) == MS_IOCTL_INVALID &&
                    MEM_R32(MS_CELL_IOCTL_OUT) == 0xa5a5a5a5u,
-               "an async Memory Stick file ioctl in an unmeasured form completes at the named boundary");
+               "an async Memory Stick file ioctl with a short buffer completes with 0x80020325");
         expect(ms_cell_fd_call(MS_CELL_CLOSE, fd, 0u, 0u) == 0u,
                "the ioctl test closes the probe file");
     }
@@ -5829,14 +5859,67 @@ static void test_io_memory_stick_cells_through_syscall(void) {
     expect(ms_cell_refused_open(file_guest, 0x0601u) == MS_EINVAL &&
                fd_host_bytes_equal(host, pattern, MS_SIZE),
            "PSP_O_RDONLY | PSP_O_CREAT | PSP_O_TRUNC is 0x80010016 without truncating");
-    expect(ms_cell_refused_open(file_guest, 0x0A01u) == 0x80010086u &&
+    /* PSP-HLE-IO-OPEN-001: the same flags through ms0: and fatms0:, the same card, in every form a
+     * path can name it. The lowercase forms with a slash are measured, the others inferred. */
+#define MS_FORM(prefix) {prefix, prefix "NAKAGAWA_IO_1380.BIN", prefix "NAKAGAWA_IO_1380_MISSING.BIN", \
+                         prefix "NAKAGAWA_IO_1380_NO_PARENT/item.bin"}
+    static const struct { const char *name, *file, *missing, *no_dir; } devices[] = {
+        MS_FORM("ms0:/"), MS_FORM("fatms0:/"), MS_FORM("MS0:/"), MS_FORM("FATMS0:/"),
+        MS_FORM("ms0:"), MS_FORM("fatms0:"),
+    };
+#undef MS_FORM
+    for (size_t i = 0; i < sizeof(devices) / sizeof(devices[0]); i++) {
+        const char *device = devices[i].name;
+        char msg[160];
+        fd = ms_cell_path_call(MS_CELL_OPEN, devices[i].file, 0x0201u);
+        snprintf(msg, sizeof(msg), "%s PSP_O_RDONLY | PSP_O_CREAT opens an existing file", device);
+        expect(fd >= 3u && fd < 64u && ms_cell_fd_call(MS_CELL_CLOSE, fd, 0u, 0u) == 0u, msg);
+        snprintf(msg, sizeof(msg), "%s read-only create APPEND, TRUNC and plain TRUNC refuse an existing "
+                 "file with 0x80010016, EXCL with 0x80010011, and keep its bytes", device);
+        expect(ms_cell_refused_open(devices[i].file, 0x0301u) == MS_EINVAL &&
+                   ms_cell_refused_open(devices[i].file, 0x0601u) == MS_EINVAL &&
+                   ms_cell_refused_open(devices[i].file, 0x0401u) == MS_EINVAL &&
+                   ms_cell_refused_open(devices[i].file, 0x0A01u) == MS_EEXIST &&
+                   fd_host_bytes_equal(host, pattern, MS_SIZE), msg);
+        snprintf(msg, sizeof(msg), "%s read-only creates of a missing file are 0x80010016 and make nothing",
+                 device);
+        expect(ms_cell_refused_open(devices[i].missing, 0x0201u) == MS_EINVAL &&
+                   ms_cell_refused_open(devices[i].missing, 0x0301u) == MS_EINVAL &&
+                   ms_cell_refused_open(devices[i].missing, 0x0601u) == MS_EINVAL &&
+                   ms_cell_refused_open(devices[i].missing, 0x0A01u) == MS_EINVAL &&
+                   !ms_cell_host_exists(missing_guest), msg);
+        snprintf(msg, sizeof(msg), "%s read-only exclusive create under a missing directory is 0x80010002",
+                 device);
+        expect(ms_cell_refused_open(devices[i].no_dir, 0x0A01u) == MS_ENOENT, msg);
+        /* 64-bit seeks outside the file's reach on a read-only descriptor. */
+        fd = ms_cell_path_call(MS_CELL_OPEN, devices[i].file, 0x0001u);
+        static const struct { int64_t offset; uint32_t whence; } far_seeks[] = {
+            {0x100000000ll, 0u}, {0x100000001ll, 0u}, {0x200000000ll, 0u}, {INT64_MAX, 0u}, {-1, 0u},
+            {0x100000000ll - 8, 1u}, {0x100000000ll - MS_SIZE, 2u},
+        };
+        for (size_t k = 0; k < sizeof(far_seeks) / sizeof(far_seeks[0]); k++) {
+            snprintf(msg, sizeof(msg), "%s far seek %u is 0x80010016:ffffffff at position 8", device,
+                     (unsigned)k);
+            expect(ms_cell_fd_call(MS_CELL_LSEEK32, fd, 8u, 0u) == 8u &&
+                       ms_cell_seek64(fd, far_seeks[k].offset, far_seeks[k].whence, &high) ==
+                           MS_EINVAL && high == 0xffffffffu &&
+                       ms_cell_fd_call(MS_CELL_LSEEK32, fd, 0u, 1u) == 8u, msg);
+        }
+        snprintf(msg, sizeof(msg), "%s sceIoWriteAsync on a read-only descriptor is 0x80020323 at once",
+                 device);
+        expect(ms_cell_fd_call(MS_CELL_WRITE_ASYNC, fd, MS_CELL_BACK, 4u) == MS_BADF &&
+                   ms_cell_fd_call(MS_CELL_CLOSE, fd, 0u, 0u) == 0u &&
+                   fd_host_bytes_equal(host, pattern, MS_SIZE), msg);
+    }
+    expect(ms_cell_refused_open(file_guest, 0x0503u) == MS_EINVAL &&
                fd_host_bytes_equal(host, pattern, MS_SIZE),
-           "PSP_O_RDONLY | PSP_O_CREAT | PSP_O_EXCL on an existing file remains unmeasured");
-    expect(ms_cell_refused_open(missing_guest, 0x0A01u) == MS_EINVAL &&
-               ms_cell_refused_open(missing_guest, 0x0301u) == 0x80010086u &&
-               ms_cell_refused_open(missing_guest, 0x0601u) == 0x80010086u &&
-               !ms_cell_host_exists(missing_guest),
-           "read-only create EXCL on a missing file is 0x80010016; APPEND and TRUNC stay bounded");
+           "PSP_O_RDWR | PSP_O_TRUNC | PSP_O_APPEND on an existing ms0: file is 0x80010016, uncut");
+    expect(ms_cell_refused_open("fatms0:/NAKAGAWA_IO_1380.BIN", 0x0503u) == 0x80010086u &&
+               ms_cell_refused_open(file_guest, 0x0502u) == 0x80010086u &&
+               ms_cell_refused_open(missing_guest, 0x0401u) == 0x80010086u &&
+               ms_cell_refused_open(file_guest, 0x0E01u) == 0x80010086u &&
+               !ms_cell_host_exists(missing_guest) && fd_host_bytes_equal(host, pattern, MS_SIZE),
+           "the Memory Stick open flags no cell measures keep their named boundaries");
 
     /* io-seek-ms-write-rdonly: a write through a PSP_O_RDONLY descriptor. */
     fd = ms_cell_path_call(MS_CELL_OPEN, file_guest, 0x0001u);
@@ -6105,6 +6188,90 @@ finish:
     nk_keystore_free(ks);
     (void)ms_cell_fd_call(MS_CELL_CLOSE, fd, 0, 0);
     (void)ms_cell_path_call(MS_CELL_REMOVE, "ms0:/PGDTEST.BIN", 0);
+    s_umd_io_synthetic_enabled = 0;
+}
+
+/* #4939: a setup that fails on a file already open as protected drops its earlier view (the
+ * member reads as plain bytes from offset 0) and a block that cannot be read in the middle of a
+ * read fails the whole read; both give the game its error and say so once, by name in the log
+ * and on screen. */
+static void test_io_pgd_resetup_and_block_failure(void) {
+    sr_hle_init();
+    sr_hle_test_register_iofilemgr();
+    s_umd_io_synthetic_enabled = 1;
+    s_pgd_size = sizeof(s_pgd_fixture);
+    const uint32_t invalid = 0x80510204u, io_error = 0x80010005u;
+    uint32_t fd = pgd_open_fixture(), high;
+    uint8_t key[16];
+    for (unsigned i = 0; i < sizeof(key); i++) key[i] = (uint8_t)(5 * i + 1);
+    fd_guest_copy(MS_CELL_IOCTL_IN, key, sizeof(key));
+    NkKeystore *ks = nk_keystore_create();
+    NkPspCtx ctx;
+    char err[160];
+    int loaded = ks && !nk_keystore_load_builtin(ks, err, sizeof(err));
+    expect(loaded, "PGD re-setup: built-in KeyStore loads");
+    if (!loaded) goto finish;
+    nk_psp_ctx_init(&ctx, ks);
+    expect(pgd_fixture_make(&ctx, 1, 32, key) && !pgd_setup_call(fd, MS_CELL_IOCTL_IN, 16),
+           "PGD re-setup: the first setup opens the protected view");
+    expect(ms_cell_fd_call(MS_CELL_IOCTL, fd, 0x04100010u, 0) == 69 &&
+           ms_cell_seek64(fd, 29, 0, &high) == 29, "PGD re-setup: the view is read at 29");
+
+    /* A second setup with a wrong key: the error, the view dropped, said once. */
+    unsigned toasts = s_test_toasts;
+    FILE *capture = NULL;
+    int saved = -1;
+    char output[4096] = "";
+    int capturing = hle_data_stderr_capture_begin(&capture, &saved);
+    MEM_W8(MS_CELL_IOCTL_IN, key[0] ^ 1);
+    const uint32_t first = pgd_setup_call(fd, MS_CELL_IOCTL_IN, 16);
+    const uint32_t second = pgd_setup_call(fd, MS_CELL_IOCTL_IN, 16);
+    MEM_W8(MS_CELL_IOCTL_IN, key[0]);
+    if (capturing) hle_data_stderr_capture_end(capture, saved, output, sizeof(output));
+    const char *dropped = strstr(output, "SEMANTIC_BOUNDARY: PGD_RESETUP_FAILED: sceIoIoctl ");
+    expect(first == invalid && second == invalid, "PGD re-setup: a failed one returns 0x80510204");
+    expect(dropped && strstr(dropped, "(0x80510204)") &&
+           count_occurrences(output, "PGD_RESETUP_FAILED") == 1,
+           "PGD re-setup: the dropped view is named once in the log");
+    expect(s_test_toasts == toasts + 1u && strcmp(s_test_toast_head, "Disc read error") == 0 &&
+           strstr(s_test_toast_text, "protected file") != NULL,
+           "PGD re-setup: the dropped view is said once on screen");
+    expect(ms_cell_fd_call(MS_CELL_IOCTL, fd, 0x04100010u, 0) == sizeof(s_pgd_fixture) &&
+           ms_cell_seek64(fd, 0, 1, &high) == 0,
+           "PGD re-setup: the member is plain again, at offset 0");
+    expect(ms_cell_fd_call(MS_CELL_READ, fd, MS_CELL_BACK, 4) == 4 && MEM_R8(MS_CELL_BACK) == 0 &&
+           MEM_R8(MS_CELL_BACK + 1) == 'P' && MEM_R8(MS_CELL_BACK + 3) == 'D',
+           "PGD re-setup: a read after it gets the member's own bytes");
+    expect(!pgd_setup_call(fd, MS_CELL_IOCTL_IN, 16) &&
+           ms_cell_fd_call(MS_CELL_IOCTL, fd, 0x04100010u, 0) == 69,
+           "PGD re-setup: the right key opens the view again");
+
+    /* Block 1 cannot be read: a read across it fails whole, the position stays, said once. */
+    expect(ms_cell_seek64(fd, 0, 0, &high) == 0, "PGD block failure: read from 0");
+    toasts = s_test_toasts;
+    output[0] = '\0';
+    s_pgd_fail_offset = 0x90u + 32u;
+    capturing = hle_data_stderr_capture_begin(&capture, &saved);
+    const uint32_t across = ms_cell_fd_call(MS_CELL_READ, fd, MS_CELL_BACK, 40);
+    const uint32_t again = ms_cell_fd_call(MS_CELL_READ, fd, MS_CELL_BACK, 40);
+    if (capturing) hle_data_stderr_capture_end(capture, saved, output, sizeof(output));
+    s_pgd_fail_offset = UINT32_MAX;
+    const char *failed = strstr(output, "SEMANTIC_BOUNDARY: PGD_BLOCK_READ_FAILED: sceIoRead (0x80010005)");
+    expect(across == io_error && again == io_error,
+           "PGD block failure: the read returns 0x80010005, not a partial count");
+    expect(ms_cell_seek64(fd, 0, 1, &high) == 0, "PGD block failure: the position stays");
+    expect(failed && count_occurrences(output, "PGD_BLOCK_READ_FAILED") == 1,
+           "PGD block failure: named once in the log");
+    expect(s_test_toasts == toasts + 1u && strcmp(s_test_toast_head, "Disc read error") == 0 &&
+           strstr(s_test_toast_text, "protected file") != NULL,
+           "PGD block failure: said once on screen");
+    int same = ms_cell_fd_call(MS_CELL_READ, fd, MS_CELL_BACK, 40) == 40;
+    for (unsigned i = 0; same && i < 40; i++)
+        if (MEM_R8(MS_CELL_BACK + i) != (uint8_t)(3 * i + 7)) same = 0;
+    expect(same, "PGD block failure: the same read succeeds once the block reads");
+finish:
+    nk_keystore_free(ks);
+    (void)ms_cell_fd_call(MS_CELL_CLOSE, fd, 0, 0);
     s_umd_io_synthetic_enabled = 0;
 }
 
@@ -7086,9 +7253,10 @@ static void test_fd_namespace(void) {
                    fd_host_bytes_equal(flags_host, (const uint8_t *)"", 0u),
                "TRUNC with no write ends at an empty file");
 
-        /* PSP_O_TRUNC without write access (PSP_O_RDONLY | PSP_O_TRUNC), or with PSP_O_APPEND,
-         * is no measured cell: it stops at the named boundary before any host open, and the
-         * existing file keeps its bytes instead of being emptied through a host truncation. */
+        /* PSP_O_TRUNC without write access (PSP_O_RDONLY | PSP_O_TRUNC), or with PSP_O_APPEND:
+         * the two measured cells answer 0x80010016 (PSP-HLE-IO-OPEN-001), the others stop at the
+         * named boundary before any host open. Either way the existing file keeps its bytes
+         * instead of being emptied through a host truncation. */
         fd_set_path(&cpu, path_addr, flags_guest);
         uint32_t keep_fd = sr_hle_test_io_open(&cpu);
         fd_guest_copy(payload_addr, "keep", 4u);
@@ -7098,21 +7266,25 @@ static void test_fd_namespace(void) {
         memset(&cpu, 0, sizeof(cpu));
         cpu.r[4] = keep_fd;
         (void)sr_hle_test_io_close(&cpu);
-        static const uint32_t unmeasured_trunc[] = {
-            0x0401u, 0x0502u, 0x0503u, 0x0702u  /* RDONLY|TRUNC, WRONLY|APPEND|TRUNC, RDWR, +CREAT */
+        static const struct { uint32_t flags, answer; } refused_trunc[] = {
+            {0x0401u, 0x80010016u},  /* RDONLY|TRUNC, measured */
+            {0x0503u, 0x80010016u},  /* RDWR|APPEND|TRUNC, measured on ms0: */
+            {0x0502u, 0x80010086u},  /* WRONLY|APPEND|TRUNC */
+            {0x0702u, 0x80010086u},  /* WRONLY|APPEND|TRUNC|CREAT */
         };
-        for (size_t i = 0; i < sizeof(unmeasured_trunc) / sizeof(unmeasured_trunc[0]); i++) {
+        for (size_t i = 0; i < sizeof(refused_trunc) / sizeof(refused_trunc[0]); i++) {
             fd_set_path(&cpu, path_addr, flags_guest);
-            cpu.r[5] = unmeasured_trunc[i];
+            cpu.r[5] = refused_trunc[i].flags;
             uint32_t rc = sr_hle_test_io_open(&cpu);
             if (rc < 64u) {
                 memset(&cpu, 0, sizeof(cpu));
                 cpu.r[4] = rc;
                 (void)sr_hle_test_io_close(&cpu);
             }
-            expect(rc == 0x80010086u &&
+            expect(rc == refused_trunc[i].answer &&
                        fd_host_bytes_equal(flags_host, (const uint8_t *)"keep", 4u),
-                   "unmeasured PSP_O_TRUNC stops at the named boundary and leaves the file intact");
+                   "PSP_O_TRUNC without write access or with PSP_O_APPEND gives the measured "
+                   "refusal or the named stop, and leaves the file intact");
         }
         remove(flags_host);
     }
@@ -7737,6 +7909,7 @@ static void test_fd_namespace(void) {
     test_io_memory_stick_cells_through_syscall();
     test_io_ioctl_disc0_seek_range_and_position();
     test_io_ioctl_pgd();
+    test_io_pgd_resetup_and_block_failure();
     test_npdrm_edata_setup();
     test_io_open_async_notifies_later_callback();
     test_io_enhancement_data_file();
@@ -10329,6 +10502,7 @@ static void test_npdrm_licensee_key(void) {
 #define SYSREG_E_NOT_FOUND 0x8008271du  /* measured */
 #define SYSREG_E_IO 0x80010005u
 #define SYSREG_E_BAD_HANDLE 0x8008272eu /* measured */
+#define SYSREG_E_CLOSE_HANDLE 0x80082715u /* measured: sceRegCloseRegistry */
 #define SYSREG_E_NOMEM 0x8001000cu
 #define SYSREG_E_ACCES 0x8001000du
 #define SYSREG_E_EXIST 0x80010011u
@@ -11008,7 +11182,8 @@ static void test_sysreg_virtual_registry(void) {
         for (uint32_t i = 0; i < opened; i++) (void)sysreg_call(NID_SCE_REG_CLOSE_CATEGORY, held[i], 0u, 0u, 0u, 0u);
     }
     expect(sysreg_call(NID_SCE_REG_CLOSE_REGISTRY, reg, 0u, 0u, 0u, 0u) == 0u, "sceRegCloseRegistry closes the registry");
-    expect(sysreg_call(NID_SCE_REG_CLOSE_REGISTRY, reg, 0u, 0u, 0u, 0u) == SYSREG_E_BAD_HANDLE,
+    expect(sysreg_call(NID_SCE_REG_CLOSE_REGISTRY, reg, 0u, 0u, 0u, 0u) == SYSREG_E_CLOSE_HANDLE &&
+               sysreg_call(NID_SCE_REG_CLOSE_REGISTRY, 0xffffffffu, 0u, 0u, 0u, 0u) == SYSREG_E_CLOSE_HANDLE,
            "a closed registry handle is refused");
     {
         static uint32_t handles[513];
@@ -11030,7 +11205,7 @@ static void test_sysreg_virtual_registry(void) {
         expect(r == 0u && old_cat != 0u, "LoadExec fixture: the old program opens /CONFIG/SYSTEM");
         sr_hle_loadexec_reset_guest_state();
         expect(sysreg_call(NID_SCE_REG_CLOSE_CATEGORY, old_cat, 0u, 0u, 0u, 0u) == SYSREG_E_BAD_HANDLE &&
-                   sysreg_call(NID_SCE_REG_CLOSE_REGISTRY, old_reg, 0u, 0u, 0u, 0u) == SYSREG_E_BAD_HANDLE,
+                   sysreg_call(NID_SCE_REG_CLOSE_REGISTRY, old_reg, 0u, 0u, 0u, 0u) == SYSREG_E_CLOSE_HANDLE,
                "after LoadExec the old program's registry and category handles are refused");
         const uint32_t next_reg = sysreg_open_registry(1u, &r);
         const uint32_t next_cat = next_reg ? sysreg_open_category(next_reg, "/CONFIG/SYSTEM", 1u, &r) : 0u;
@@ -18403,15 +18578,53 @@ static void test_osk_overlay_closing_press_stays_with_keyboard(void) {
            "the held START confirms the keyboard");
     expect(osk_latched_buttons(&cpu) == 0u,
            "the START that closed the keyboard does not reach the title's controller ring");
+
+    /* START is still held on the next frame: a route's PRESS holds it for several samples and a
+     * person's tap lasts about six frames. The keyboard is closed now, but the title read nothing
+     * while it was open, so the held START would reach it as a new press (#5246). */
+    s_osk_test_pulse = 0u;
+    sr_ctrl_sample();
+    expect(osk_latched_buttons(&cpu) == 0u,
+           "a START still held after the keyboard closed does not reach the title as a new press");
+    /* A late refresh (contract 11.3.9) reads the same held START from the host. Only a sample
+     * that no guest call was handed is refreshed, so each case takes a new sample first. */
+    sr_ctrl_sample();
+    expect(ctrl_refresh_allowed() &&
+               ctrl_refresh_newest(NK_PSP_BTN_START_BIT, 128u, 128u, 2u, 0u) == 1,
+           "the sample after the keyboard closed takes a late refresh");
+    expect(osk_latched_buttons(&cpu) == 0u,
+           "a late refresh does not hand the title the START still held from the keyboard");
+    /* A pulse of the held START that a refresh consumed is carried to the next sample while
+     * this one stays unread (ctrl_unread_refresh_taps): it stays out as well. */
+    sr_ctrl_sample();
+    expect(ctrl_refresh_newest(NK_PSP_BTN_START_BIT, 128u, 128u, 3u, NK_PSP_BTN_START_BIT) == 1,
+           "a refresh that consumed the held START's pulse");
+    sr_ctrl_sample();
+    expect(osk_latched_buttons(&cpu) == 0u,
+           "the held START's pulse from a late refresh does not reach the next sample");
+    /* A refresh sees the release too: START let go and pressed again between two VBLANKs is a
+     * new press, and the title gets it. */
+    sr_ctrl_sample();
+    expect(ctrl_refresh_newest(0u, 128u, 128u, 4u, 0u) == 1 &&
+               ctrl_refresh_newest(NK_PSP_BTN_START_BIT, 128u, 128u, 5u, NK_PSP_BTN_START_BIT) == 1 &&
+               osk_latched_buttons(&cpu) == NK_PSP_BTN_START_BIT,
+           "a START released and pressed again under late refreshes reaches the title");
     s_test_gui_buttons = 0u;
     s_test_gui_on = 0;
 
-    /* The next frame is the title's again. */
-    s_osk_test_pulse = 0u;
+    /* Released, the pad is the title's again. */
     sr_ctrl_sample();
     expect(osk_latched_buttons(&cpu) == 0u, "a released pad latches nothing on the next frame");
     expect(sr_syscall(&cpu, NID_OSK_SHUTDOWN) == 0u && osk_poll(&cpu) == 4u && osk_poll(&cpu) == 0u,
            "the confirmed keyboard shuts down");
+    s_test_gui_on = 1;
+    s_test_gui_buttons = NK_PSP_BTN_START_BIT;
+    sr_ctrl_sample();
+    expect(osk_latched_buttons(&cpu) == NK_PSP_BTN_START_BIT,
+           "a new START press after the release reaches the title");
+    s_test_gui_buttons = 0u;
+    s_test_gui_on = 0;
+    sr_ctrl_sample();
     sr_ctrl_test_reset_live_input();
     s_osk_overlay_mode = 0;
 }
@@ -18846,13 +19059,14 @@ static void test_game_sharing_dialog_refused(void) {
 /* ---- sceUtilityNetconf's ad hoc actions (#3365). Hot Shots Tennis opens the network dialog with
  * action 2 (connect ad hoc) and an ad hoc parameter naming its group; a PSP's dialog then runs the
  * ad hoc control library itself and finishes once the console is in that group. With Online play
- * on, the dialog connects (2), creates (4) or scans and joins (5) through the library the game
- * started, the game's handler gets the library's event, and the dialog finishes with result 0
- * (PPSSPP-derived, not PSP-measured: PPSSPP rev 3bc60270 Core/Dialog/PSPNetconfDialog.cpp). With
- * Online play off, and for an access point action, it is refused by name: CANCEL (1), nothing
- * started. Before #3365 every netconf dialog finished CANCEL, so a game could not get online
- * through it. The group names are synthetic and laid out as the game lays out its own: 8 bytes
- * with no NUL, a second name right behind the first. */
+ * or Local play on, the dialog connects (2), creates (4) or scans and joins (5) through the
+ * library the game started, the game's handler gets the library's event, and the dialog finishes
+ * with result 0 (PPSSPP-derived, not PSP-measured: PPSSPP rev 3bc60270
+ * Core/Dialog/PSPNetconfDialog.cpp). With Online play and Local play both off, and for an access
+ * point action, it is refused by name: CANCEL (1), nothing started. Before #3365 every netconf
+ * dialog finished CANCEL, so a game could not get online through it. The group names are synthetic
+ * and laid out as the game lays out its own: 8 bytes with no NUL, a second name right behind the
+ * first. */
 enum {
     NCF_MAIN = 0x089e5000u,
     NCF_ADHOC = 0x089e5100u,       /* name[8] "NCFGRP00", timeout, then "NCFGRP01" right after */
@@ -19024,8 +19238,8 @@ static void ncf_online_main_fn(CpuState *cpu) {
     s_ncf_done = 1;
 }
 
-/* Online play off: the lone-console library is up, and an ad hoc netconf is still refused by
- * name. Nothing starts: no request, no event, the state stays 0. */
+/* Online play and Local play both off: the lone-console library is up, and an ad hoc netconf is
+ * still refused by name. Nothing starts: no request, no event, the state stays 0. */
 static void ncf_offline_main_fn(CpuState *cpu) {
     expect(adh_startup(), "netconf ad hoc offline: sceNetInit, AdhocctlInit and AddHandler");
     ncf_adhoc_param(NCF_ADHOC, "NCFGRP00", 0u);
@@ -19035,7 +19249,7 @@ static void ncf_offline_main_fn(CpuState *cpu) {
     (void)sr_syscall(cpu, NID_SCE_KERNEL_DELAY_THREAD);
     expect(st == 3u && MEM_R32(UTILITY_OTHER_PARAM_ADDR + 0x1cu) == 1u && adh_state() == 0u &&
                s_adh_events == events,
-           "netconf ad hoc with Online play off: CANCEL (1), no connect, no event");
+           "netconf ad hoc with Online play and Local play both off: CANCEL (1), no connect, no event");
     expect(ncf_shutdown(), "netconf ad hoc offline: ShutdownStart, then NONE");
     expect(adh(ADH_NID_TERM, 0u, 0u, 0u) == 0u &&
                net_call(ADH_NID_NET_TERM, 0u, 0u, 0u, 0u, 0u) == 0u,
@@ -19045,8 +19259,9 @@ static void ncf_offline_main_fn(CpuState *cpu) {
 
 static void test_netconf_adhoc_dialog(void) {
     extern void sr_hle_test_set_adhoc_transport(NkAdhocTransport *t);
-    /* Online play off, even with a stale server. A numeric address would open the lobby
-     * socket during AdhocctlInit without waiting for a DNS worker. */
+    /* Online play and Local play both off (SR_ADHOC_ENABLED=0), even with a stale server. A
+     * numeric address would open the lobby socket during AdhocctlInit without waiting for a DNS
+     * worker. */
     uint32_t loaded_end = adh_fixture_begin();
     hle_test_setenv("SR_ADHOC_ENABLED", "0");
     hle_test_setenv("SR_ADHOC_SERVER", "127.0.0.1:27312");
@@ -19054,10 +19269,22 @@ static void test_netconf_adhoc_dialog(void) {
     sr_hle_test_osk_slot_reset();
     s_ncf_done = 0;
     const unsigned before = nk_relay_client_socket_attempts_for_test();
+    char log[4096];
+    FILE *capture = NULL;
+    int saved_fd = -1;
+    const int capturing = hle_data_stderr_capture_begin(&capture, &saved_fd);
     adh_run(NCF_MAIN, ncf_offline_main_fn);
+    log[0] = '\0';
+    if (capturing) hle_data_stderr_capture_end(capture, saved_fd, log, sizeof(log));
+    fputs(log, stderr);   /* the run log keeps the fixture's own lines, a FAIL among them */
     expect(s_ncf_done, "netconf ad hoc offline: the fixture ran to its end");
+    /* Either switch sets SR_ADHOC_ENABLED=1, so the refusal names both (#5400). */
+    expect(capturing && strstr(log, "sceUtilityNetconf: ad hoc connect of group \"NCFGRP00\" refused: "
+                                    "Online play and Local play are both off; the dialog finishes "
+                                    "CANCELLED (result 1, UNMEASURED)") != NULL,
+           "netconf ad hoc offline: the refusal on stderr names Online play and Local play");
     expect(nk_relay_client_socket_attempts_for_test() == before,
-           "netconf ad hoc offline: Online play off never attempts a relay socket");
+           "netconf ad hoc offline: Online play and Local play both off never attempts a relay socket");
     hle_test_setenv("SR_ADHOC_SERVER", NULL);
     hle_test_setenv("SR_ADHOC_ENABLED", NULL);
     sr_hle_test_osk_slot_reset();
@@ -19396,6 +19623,8 @@ static void test_msg_dialog_in_window(void) {
     expect(msg_ui_frame(&cpu, NK_PSP_BTN_RIGHT_BIT) == 2u && view->cursor == 1, "Right moves the cursor to No");
     expect(osk_latched_buttons(&cpu) == 0u,
            "while the dialog is open the title's pad reads nothing (the press went to the dialog)");
+    s_test_gui_on = 1;
+    s_test_gui_buttons = NK_PSP_BTN_CROSS_BIT;                /* held past the answer */
     expect(msg_ui_frame(&cpu, NK_PSP_BTN_CROSS_BIT) == 2u && !sr_msgdialog_overlay_active() &&
                msg_ui_pressed() == 2u,
            "Cross on No answers No: buttonPressed (+0x240) is 2");
@@ -19403,6 +19632,18 @@ static void test_msg_dialog_in_window(void) {
     expect(msg_ui_frame(&cpu, 0u) == 3u && MEM_R32(UTILITY_MSG_PARAM_ADDR + 0x1cu) == 0u &&
                MEM_R32(UTILITY_MSG_PARAM_ADDR + 0x23cu) == 0x10u,
            "the answered dialog is FINISHED with result 0 and its options word as written");
+    expect(osk_latched_buttons(&cpu) == 0u,
+           "a Cross still held after it answered the dialog does not reach the title (#5246)");
+    s_test_gui_buttons = 0u;
+    sr_ctrl_sample();
+    s_test_gui_buttons = NK_PSP_BTN_CROSS_BIT;
+    sr_ctrl_sample();
+    expect(osk_latched_buttons(&cpu) == NK_PSP_BTN_CROSS_BIT,
+           "a new Cross press after the release reaches the title");
+    s_test_gui_buttons = 0u;
+    s_test_gui_on = 0;
+    sr_ctrl_sample();
+    sr_ctrl_test_reset_live_input();
     sr_hle_test_osk_slot_reset();
 
     /* 2. Default No puts the cursor on No, and Circle answers No. */
@@ -21277,6 +21518,14 @@ static void test_dialog_draw_failure_releases_pad_and_pause(void) {
     expect(sched_pause_request(SR_PAUSE_SRC_SCRIPT) == SR_PAUSE_ACCEPTED,
            "draw-fail: pause is accepted once the undrawable message dialog is abandoned");
     dialog_draw_fail_clear_pause();
+    /* The START held while the dialog owned the pad stays out of the title until it is
+     * released (#5246); the next press is the title's. */
+    sr_ctrl_sample();
+    expect(osk_latched_buttons(&cpu) == 0u,
+           "draw-fail: a START held since the message dialog was open stays out of the title");
+    s_test_gui_buttons = 0u;
+    sr_ctrl_sample();
+    s_test_gui_buttons = NK_PSP_BTN_START_BIT;
     sr_ctrl_sample();
     expect((osk_latched_buttons(&cpu) & NK_PSP_BTN_START_BIT) != 0u,
            "draw-fail: pad reaches the title again after message dialog draw failure");
@@ -21323,6 +21572,14 @@ static void test_dialog_draw_failure_releases_pad_and_pause(void) {
     expect(sched_pause_request(SR_PAUSE_SRC_SCRIPT) == SR_PAUSE_ACCEPTED,
            "draw-fail: pause is accepted once the undrawable save list is abandoned");
     dialog_draw_fail_clear_pause();
+    /* The START held while the dialog owned the pad stays out of the title until it is
+     * released (#5246); the next press is the title's. */
+    sr_ctrl_sample();
+    expect(osk_latched_buttons(&cpu) == 0u,
+           "draw-fail: a START held since the save list was open stays out of the title");
+    s_test_gui_buttons = 0u;
+    sr_ctrl_sample();
+    s_test_gui_buttons = NK_PSP_BTN_START_BIT;
     sr_ctrl_sample();
     expect((osk_latched_buttons(&cpu) & NK_PSP_BTN_START_BIT) != 0u,
            "draw-fail: pad reaches the title again after save list draw failure");
@@ -21577,9 +21834,19 @@ static int test_dialog_renderer(const char *which) {
                "renderer dialog: losing the confirmation abandons the dialog");
         expect(gui_pause_busy_reason() == (terminal ? SR_PAUSE_REFUSED_STOPPING : 0),
                "renderer dialog: pause reports the renderer stop after terminal loss");
+        /* START went down in the dialog, so it stays the dialog's until released (#5246). A button
+         * pressed after the dialog is gone reaches the title at once. */
+        s_test_gui_buttons = NK_PSP_BTN_START_BIT | NK_PSP_BTN_CROSS_BIT;
+        sr_ctrl_sample();
+        expect(osk_latched_buttons(&cpu) == NK_PSP_BTN_CROSS_BIT,
+               "renderer dialog: abandoned confirmation gives the pad back, without the button it held");
+        s_test_gui_buttons = 0u;
+        sr_ctrl_sample();
+        (void)osk_latched_buttons(&cpu);
+        s_test_gui_buttons = NK_PSP_BTN_START_BIT;
         sr_ctrl_sample();
         expect((osk_latched_buttons(&cpu) & NK_PSP_BTN_START_BIT) != 0u,
-               "renderer dialog: abandoned confirmation gives the pad back");
+               "renderer dialog: the held button works again once released");
     }
     expect(sd_ui_frame(&cpu, 0u) == 2u && sd_ui_frame(&cpu, 0u) == 3u,
            "renderer dialog: following Updates finish");
@@ -22047,6 +22314,7 @@ static void test_savedata_encrypted_save_refused(void) {
     char path[600], text[64], dir[512];
     sr_hle_init();
     sr_hle_test_register_iofilemgr();
+    const unsigned toasts = s_test_toasts;
     expect(sdt_plant_sfo(root, "NKSECURESLOT", 0x41u) &&
                sdt_plant(root, "NKSECURESLOT", "DATA.BIN", "CIPHER") &&
                sdt_plant_sfo(root, "NKPLAINSLOT", 0u) && sdt_plant(root, "NKPLAINSLOT", "DATA.BIN", "PLAIN"),
@@ -22080,6 +22348,14 @@ static void test_savedata_encrypted_save_refused(void) {
     sdt_param(2u, "NKPLAIN", "SLOT", "DATA.BIN");
     expect(sr_savedata_execute(SDT_PARAM) == 0u && !strcmp(sdt_loaded(), "PLAIN"),
            "a save whose SAVEDATA_PARAMS marks it unencrypted loads");
+    /* #4948: the person is told once in the game, by the save's folder name, never its path.
+     * MUTANT: savedata_encrypted does not call sd_toast_encrypted -- no toast.
+     * MUTANT: sd_toast_encrypted remembers no folder -- one toast per refusal (six). */
+    expect(s_test_toasts == toasts + 1u && strcmp(s_test_toast_head, "Save refused") == 0 &&
+               strstr(s_test_toast_text, "NKSECURESLOT is a PSP save") != NULL &&
+               strstr(s_test_toast_text, "left unchanged") != NULL &&
+               strstr(s_test_toast_text, "hle_savedata_secure") == NULL,
+           "an encrypted save's refusals are said once in the game, by its folder name");
 
     /* A PARAM.SFO that cannot be parsed proves nothing about the data beside it: the save may
      * be encrypted, so it is refused and kept like one. */
@@ -22106,6 +22382,9 @@ static void test_savedata_encrypted_save_refused(void) {
         sdt_param(20u /* ERASE */, "NKDAMAGED", "SLOT", "DATA.BIN");
         expect(sr_savedata_execute(SDT_PARAM) == 0x80110321u && nk_platform_file_exists(path),
                "an ERASE in a save with an unreadable PARAM.SFO is refused");
+        expect(s_test_toasts == toasts + 2u &&
+                   strstr(s_test_toast_text, "NKDAMAGEDSLOT is a PSP save") != NULL,
+               "a save with an unreadable PARAM.SFO is said once in the game too");
     }
     (void)dir;
     sdt_root_end(root, old);
@@ -22910,6 +23189,9 @@ static void test_savedata_recovery_refused_named(void) {
     /* The power loss on the slot under test, with the run's boot-event file set from the start:
      * the SAVE stops at the cut, then the file system loses the journal's directory entry. */
     hle_test_setenv("SR_BOOT_EVENT_FILE", events);
+    /* Toasts counted over the same span as the boot events: a host that refuses the stopped
+     * SAVE's own clean-up refuses the slot already inside that SAVE, before the LOAD below. */
+    const unsigned toasts = s_test_toasts;
     expect(sdt_full_save_as("NKREFUSE", "SLOT", "OLDSAVE") == 0u && sdt_all(slot, 1) &&
                sdt_load_as("NKREFUSE", "SLOT") == 0u && !strcmp(sdt_loaded(), "OLDSAVE-DATA.BIN"),
            "the slot's previous SAVE and its LOAD succeed");
@@ -22929,6 +23211,17 @@ static void test_savedata_recovery_refused_named(void) {
     const uint32_t load1 = sdt_load_as("NKREFUSE", "SLOT");
     const uint32_t save1 = sdt_full_save_as("NKREFUSE", "SLOT", "NEWSAVE");
     const uint32_t load2 = sdt_load_as("NKREFUSE", "SLOT");
+    /* #4850: the person is told in the game when it happens, once in the run, by the save's
+     * folder name.
+     * MUTANT: sd_note_verdict calls no gui_toast -- nothing is said during play.
+     * MUTANT: the toast names d->dir -- it carries the host path. */
+    snprintf(what, sizeof(what), "the refusal is said once in the game, by the folder name "
+             "(%u toasts: %s: %s)", s_test_toasts - toasts, s_test_toast_head, s_test_toast_text);
+    expect(s_test_toasts == toasts + 1u && strcmp(s_test_toast_head, "Save refused") == 0 &&
+               strstr(s_test_toast_text, "couldn't load or save NKREFUSESLOT.") != NULL &&
+               strstr(s_test_toast_text, "kept every file") != NULL &&
+               strstr(s_test_toast_text, "hle_savedata_refused") == NULL,
+           what);
     snprintf(what, sizeof(what), "every LOAD of the refused slot fails closed (0x%08x, 0x%08x) and "
              "a SAVE over it is refused (0x%08x)", (unsigned)load1, (unsigned)load2, (unsigned)save1);
     expect(load1 == 0x80110305u && load2 == 0x80110305u && save1 == 0x80110385u, what);
@@ -31409,6 +31702,8 @@ static void test_archive_discovery_parallel_open_keeps_order(void) {
         { 4, 0, 0, 1, PARALLEL_ARCHIVES, "4 threads, no helper started" },
         { 4, 10, 0, 0, PARALLEL_ARCHIVES - 1u + 55u, "4 threads, open 10 failed" },
         { 4, 0, 10, 0, PARALLEL_ARCHIVES * 2u, "4 threads, mount 10 failed" },
+        /* The 17th adopt reserves beyond the 16-slot mount array before its name copy. */
+        { 4, 0, 17, 0, PARALLEL_ARCHIVES * 2u, "4 threads, mount 17 failed after reserve grew" },
     };
     for (size_t m = 0; m < sizeof modes / sizeof modes[0]; m++) {
         char what[160];
@@ -52033,8 +52328,33 @@ static uint32_t td1096_decode(uint32_t id, uint32_t pcm, uint32_t outN,
     return sr_syscall(&cpu, NID_SCE_ATRAC_DECODE_DATA);
 }
 
-/* A mono AT3 track of `frames` synthetic silent 96-byte frames (unit id 0x28, the frame the
- * bridge selftest decodes): one channel, one sound unit per channel, frame factor 1. */
+/* Writes the low `bits` bits of `value`, most significant first, at bit `*pos` of a zeroed frame. */
+static void td_put_bits(uint8_t *frame, uint32_t *pos, uint32_t value, uint32_t bits) {
+    for (uint32_t i = bits; i-- > 0u; (*pos)++)
+        if ((value >> i) & 1u) frame[*pos >> 3] |= (uint8_t)(0x80u >> (*pos & 7u));
+}
+
+/* One synthetic mono sound unit that is not silent (#3988), in the order the AT3 decoder reads
+ * it (src/rt/atrac3p/libavcodec/atrac3.c, decode_channel_sound_unit): unit id 0x28, one coded QMF
+ * band, no gain points, no tonal components, then one coded subband (spectral lines 0-7) in
+ * constant-length codes with selector 2 (3-bit signed mantissas), scale factor index 39 and every
+ * mantissa 3: a low tone at a level well inside 16 bits. */
+static void td_put_at3_mono_tone(uint8_t *frame) {
+    uint32_t pos = 0u;
+    td_put_bits(frame, &pos, 0x28u, 6u);   /* sound unit id */
+    td_put_bits(frame, &pos, 0u, 2u);      /* coded QMF bands - 1 */
+    td_put_bits(frame, &pos, 0u, 3u);      /* gain points in band 0 */
+    td_put_bits(frame, &pos, 0u, 5u);      /* tonal components */
+    td_put_bits(frame, &pos, 0u, 5u);      /* coded subbands - 1 */
+    td_put_bits(frame, &pos, 1u, 1u);      /* constant-length codes */
+    td_put_bits(frame, &pos, 2u, 3u);      /* subband 0's selector */
+    td_put_bits(frame, &pos, 39u, 6u);     /* subband 0's scale factor index */
+    for (int line = 0; line < 8; line++)
+        td_put_bits(frame, &pos, 3u, 3u);  /* mantissa 3 on each of lines 0-7 */
+}
+
+/* A mono AT3 track of `frames` synthetic 96-byte frames, each td_put_at3_mono_tone's: one
+ * channel, one sound unit per channel, frame factor 1. */
 enum { TD_MONO_FRAME = 96u };
 static uint32_t td_build_at3_mono(uint32_t base, uint32_t frames) {
     const uint32_t file_size = TD1096_HEADER + frames * TD_MONO_FRAME;
@@ -52050,7 +52370,7 @@ static uint32_t td_build_at3_mono(uint32_t base, uint32_t frames) {
     for (uint32_t f = 0; f < frames; f++) {
         uint32_t frame = base - 0x08000000u + TD1096_HEADER + f * TD_MONO_FRAME;
         memset(&g_mem[frame], 0, TD_MONO_FRAME);
-        g_mem[frame] = 0xa0u;
+        td_put_at3_mono_tone(&g_mem[frame]);
     }
     return file_size;
 }
@@ -52058,7 +52378,9 @@ static uint32_t td_build_at3_mono(uint32_t base, uint32_t frames) {
 /* A mono track set without a MOut call decodes to stereo: sceAtracDecodeData writes each sample
  * on both channels, two words a sample, and sceAtracGetOutputChannel says 2. A MOut call keeps
  * the output mono (PPSSPP-derived, not PSP-measured; atrac_output_channels). Writing the mono
- * track mono filled half of a buffer the game plays as stereo, an octave high. */
+ * track mono filled half of a buffer the game plays as stereo, an octave high. The track is a
+ * synthetic tone, so the two channels can be told apart (#3988).
+ * MUTANT: atrac_decode_frame writes the right channel of a mono track as 0 -- the pairs differ. */
 static void test_atrac_mono_track_decodes_stereo(void) {
     enum {
         TRACK = 0x08002000u,
@@ -52117,11 +52439,17 @@ static void test_atrac_mono_track_decodes_stereo(void) {
         expect(all_written && past_untouched,
                mout ? "mono AT3: after a MOut call DecodeData writes one word a sample and no more"
                     : "mono AT3: without a MOut call DecodeData writes two words a sample and no more");
+        /* The track is a tone (#3988): a silent decode could not tell one channel from the other. */
+        uint32_t audible = 0u;
+        for (uint32_t w = 0; w < written; w++)
+            if (MEM_R16(PCM_OUT + w * 2u) != 0u) audible++;
+        expect(audible > 0u, "mono AT3: the synthetic tone decodes to audible samples");
         if (!mout) {
             int pairs_equal = 1;
             for (uint32_t i = 0; i < n; i++)
                 if (MEM_R16(PCM_OUT + i * 4u) != MEM_R16(PCM_OUT + i * 4u + 2u)) pairs_equal = 0;
-            expect(pairs_equal, "mono AT3: each stereo frame carries the mono sample on both channels");
+            expect(pairs_equal && audible > 0u,
+                   "mono AT3: each stereo frame carries the same audible mono sample on both channels");
             note_capturing = hle_data_stderr_capture_begin(&note_capture, &note_saved_fd);
             const uint32_t rc2 = td1096_decode(id, PCM_OUT, OUT_N, OUT_END, OUT_REMAIN);
             note_log[0] = '\0';
@@ -55184,6 +55512,25 @@ static void test_sas_reverb_first_active_request(void) {
                           "SAS reverb: four-channel output reports the missing reverb");
     sas_check_reverb_call(&cpu, core, NID_SAS_SET_OUTPUTMODE, 0, 0, 0, 0, "SAS reverb: switching to stereo stays quiet");
     sas_check_reverb_call(&cpu, core, NID_SAS_REV_TYPE, 3, 0, 0, 0, "SAS reverb: stereo after the note stays quiet");
+
+    /* RevVON and RevEVOL complete the request in four-channel output as they do in stereo
+     * (#4727), with the four-channel text.
+     * MUTANT: h_SasRevVON or h_SasRevEVOL report only in stereo output -- no note here. */
+    static const char four_channel_text[] = "Four-channel output gives the game its effect sends without reverb.";
+    sas_test_init(&cpu, core, 1);
+    sas_check_reverb_call(&cpu, core, NID_SAS_REV_VON, 1, 0, 0, 0, "SAS reverb: four-channel dry only");
+    sas_check_reverb_call(&cpu, core, NID_SAS_REV_TYPE, 8, 0, 0, 0, "SAS reverb: four-channel wet disabled stays quiet");
+    sas_check_reverb_text(&cpu, core, NID_SAS_REV_VON, 0, 1, 0, 1, four_channel_text,
+                          "SAS reverb: RevVON activates wet only in four-channel output");
+
+    sas_test_init(&cpu, core, 1);
+    sas_check_reverb_call(&cpu, core, NID_SAS_REV_EVOL, 0, 0, 0, 0, "SAS reverb: four-channel mute both sides");
+    sas_check_reverb_call(&cpu, core, NID_SAS_REV_TYPE, 1, 0, 0, 0,
+                          "SAS reverb: four-channel zero wet volumes stay quiet");
+    sas_check_reverb_call(&cpu, core, NID_SAS_REV_EVOL, 1, 0x1001, 0x80420023u, 0,
+                          "SAS reverb: four-channel invalid wet volume rejected without a note");
+    sas_check_reverb_text(&cpu, core, NID_SAS_REV_EVOL, 0, 1, 0, 1, four_channel_text,
+                          "SAS reverb: RevEVOL activates right only in four-channel output");
     sr_hle_test_sas_reset();
 }
 
@@ -63874,9 +64221,11 @@ static void test_psp_measured_partition_place_20261208(void) {
     sr_hle_test_partition_reset();
 }
 
-/* The partition-placement rules PSP-KERNEL-PARTITION-001 did not measure, which the runtime infers
- * (src/rt/hle.c alloc_block_low_aligned, src/rt/sched.c sched_partition_alloc_high_aligned):
- * replayed through the production NID so a change to them is seen. Each message says "inferred". */
+/* The partition-placement rules PSP-KERNEL-PARTITION-001 did not measure (src/rt/hle.c
+ * alloc_block_low_aligned, src/rt/sched.c sched_partition_alloc_high_aligned), replayed through the
+ * production NID so a change to them is seen. Which free range a block takes when free memory is
+ * fragmented was measured later by PSP-KERNEL-PARTITION-002 and -003, and those messages say so;
+ * the rest say "inferred". */
 static void test_partition_place_inferred_rules(void) {
     extern void sr_hle_test_partition_reset(void);
     const uint32_t loaded_end = s_fixture_loaded_end;
@@ -63908,24 +64257,24 @@ static void test_partition_place_inferred_rules(void) {
              "block under it (head 0x%08x, that block [0x%08x, 0x%08x))", hh, c_lo, x);
     expect(h < 0x80000000u && hh != 0u && !(hh < x && hh + 0x1000u > c_lo), msg);
     snprintf(msg, sizeof msg,
-             "partition-place inferred, not measured: a HighAligned block the highest free range holds "
-             "only unaligned goes to the next lower range (head 0x%08x, want 0x%08x)",
+             "partition-high-frag pf3-high-aligned-skip (measured): a HighAligned block the highest free "
+             "range holds only unaligned goes to the next lower range (head 0x%08x, want 0x%08x)",
              hh, (c_lo - 0x1000u) & ~0xffffu);
     expect(hh == ((c_lo - 0x1000u) & ~0xffffu), msg);
     const uint32_t hole = pp_alloc(1u, 0x2000u, 0u);
     expect(pp_head(hole) == x,
-           "partition-place inferred: the passed-over range stays free for a High block that fits it");
+           "partition-place: the passed-over range stays free for a High block that fits it");
     pp_release(hole); pp_release(h); pp_release(c); pp_release(a);
 
     /* LowAligned exact fit: a freed Low block of exactly the size is taken (first fit in address
-     * order, inferred). */
+     * order, measured by PSP-KERNEL-PARTITION-002 pf-low-fit). */
     const uint32_t f = pp_alloc(0u, 0x1000u, 0u), g = pp_alloc(0u, 0x100u, 0u);
     const uint32_t hf = pp_head(f);
     pp_release(f);
     const uint32_t la = pp_alloc(3u, 0x1000u, 0x100u);
     snprintf(msg, sizeof msg,
-             "partition-place inferred, not measured: LowAligned 0x1000 takes a freed block of exactly "
-             "0x1000 bytes (head 0x%08x, want 0x%08x)", pp_head(la), hf);
+             "partition-frag pf-low-fit (measured, first fit): LowAligned 0x1000 takes a freed block of "
+             "exactly 0x1000 bytes (head 0x%08x, want 0x%08x)", pp_head(la), hf);
     expect(f < 0x80000000u && g < 0x80000000u && hf != 0u && pp_head(la) == hf, msg);
     pp_release(la);
 
@@ -63989,8 +64338,8 @@ static void test_partition_place_inferred_rules(void) {
      * 0x800 under its top, so the arena holds no range, and two freed blocks [ya, ya + 0x2000) and
      * [yb, yb + 0x2000), ya and yb on 64 KiB, each hold a 0x1000 block at alignment 0x10000. The
      * head is (the free block's top - 0x1000) rounded down to 0x10000, the measured HighAligned rule
-     * (PSP-KERNEL-PARTITION-001 pp-high-aligned-10000), which is ya or yb. That the higher block is
-     * the one taken is inferred, not measured (the PSP run had one free range). */
+     * (PSP-KERNEL-PARTITION-001 pp-high-aligned-10000), which is ya or yb. The higher block is the one
+     * taken: the highest free range that holds the aligned block (PSP-KERNEL-PARTITION-003). */
     reset_fixture();
     s_fixture_loaded_end = 0x08a00000u;
     sr_hle_test_partition_reset();
@@ -64019,15 +64368,15 @@ static void test_partition_place_inferred_rules(void) {
              "0x%08x or 0x%08x)", h3_head, ya, yb);
     expect(h3 < 0x80000000u && (h3_head == ya || h3_head == yb), msg);
     snprintf(msg, sizeof msg,
-             "partition-place inferred, not measured: of two freed blocks that hold a HighAligned block, "
-             "the higher one is taken (head 0x%08x, want 0x%08x)", h3_head, yb);
+             "partition-high-frag pf3-high-fit (measured): of two freed blocks that hold a HighAligned "
+             "block, the higher one is taken (head 0x%08x, want 0x%08x)", h3_head, yb);
     expect(h3_head == yb, msg);
     pp_release(h3); pp_release(n3); pp_release(jb); pp_release(q);
 
     /* LowAligned with fragmented free memory: two freed Low blocks of 0x1000 bytes, each above a live
      * Low block, both hold a LowAligned 0x1000 block. The lower one is taken: first fit in address
      * order, as "the lowest free address rounded up" (pp-low-aligned-10000) reads with more than one
-     * free range. Inferred, not measured (the PSP run had one free range). */
+     * free range (measured by PSP-KERNEL-PARTITION-002 pf-low-fit). */
     reset_fixture();
     s_fixture_loaded_end = 0x08a00000u;
     sr_hle_test_partition_reset();
@@ -64040,10 +64389,122 @@ static void test_partition_place_inferred_rules(void) {
     pp_release(f1); pp_release(f2);
     const uint32_t la2 = pp_alloc(3u, 0x1000u, 0x100u);
     snprintf(msg, sizeof msg,
-             "partition-place inferred, not measured: of two freed blocks that hold LowAligned 0x1000, "
+             "partition-frag pf-low-fit (measured): of two freed blocks that hold LowAligned 0x1000, "
              "the lower one is taken (first fit; head 0x%08x, want 0x%08x)", pp_head(la2), hf1);
     expect(la2 < 0x80000000u && pp_head(la2) == hf1, msg);
     pp_release(la2); pp_release(g2); pp_release(g1);
+
+    s_fixture_loaded_end = loaded_end;
+    sr_hle_test_partition_reset();
+}
+
+/* PSP-KERNEL-PARTITION-002 and -003 (docs/HARDWARE_ORACLE.md, 2026-12-22 UTC, PSP-3000 6.61, XMB
+ * context): which free range a block takes when two or more hold it, replayed in the runtime's own
+ * partition through the production NID, with the free ranges built the way the probes built them.
+ *   Low side (pf-low-fit, pf-low-aligned-skip): a larger free range below a smaller one. Low and
+ *   LowAligned take the lower (first fit, not best fit); LowAligned at 0x10000 passes over a lower
+ *   range that holds the block only unaligned, and a plain Low block then takes that range's start.
+ *   High side (pf3-high-fit, pf3-high-aligned-skip): a larger free range above a smaller one. High
+ *   and HighAligned take the higher (the highest range that holds the block, not best fit), at its
+ *   top rounded down to the alignment; HighAligned passes over a range that holds the block only
+ *   unaligned. */
+static void test_psp_measured_partition_frag(void) {
+    extern void sr_hle_test_partition_reset(void);
+    const uint32_t loaded_end = s_fixture_loaded_end;
+    char msg[256];
+
+    /* Low side. h1 = [lo, ya - 0x100) is larger and lower, h2 = [ya, ya + 0x1000) smaller and
+     * higher; ya lies on 64 KiB and h1 holds no 64 KiB-aligned 0x1000 block. */
+    reset_fixture();
+    s_fixture_loaded_end = 0x08a00000u;
+    sr_hle_test_partition_reset();
+    sr_hle_init();
+    const uint32_t lprobe = pp_alloc(0u, 0x100u, 0u);
+    uint32_t lo = pp_head(lprobe);
+    pp_release(lprobe);
+    uint32_t pad = 0xFFFFFFFFu;
+    uint32_t ya = (lo + 0xffffu) & ~0xffffu;
+    if (ya - lo < 0x2100u) {           /* lo on 64 KiB, or too close below the next boundary */
+        pad = pp_alloc(0u, ya - lo + 0x100u, 0u);
+        lo = ya + 0x100u;
+        ya += 0x10000u;
+    }
+    const uint32_t l1 = pp_alloc(0u, ya - 0x100u - lo, 0u);   /* [lo, ya - 0x100) */
+    const uint32_t s1 = pp_alloc(0u, 0x100u, 0u);             /* [ya - 0x100, ya) */
+    const uint32_t l2 = pp_alloc(0u, 0x1000u, 0u);            /* [ya, ya + 0x1000) */
+    const uint32_t s2 = pp_alloc(0u, 0x100u, 0u);
+    expect(pp_head(l1) == lo && pp_head(s1) == ya - 0x100u && pp_head(l2) == ya &&
+               pp_head(s2) == ya + 0x1000u,
+           "partition-frag: four Low blocks lie packed from the lowest free address");
+    pp_release(l1); pp_release(l2);
+    const uint32_t low = pp_alloc(0u, 0x800u, 0u);
+    const uint32_t low_head = pp_head(low);
+    pp_release(low);
+    const uint32_t la1 = pp_alloc(3u, 0x800u, 0x100u);
+    const uint32_t la1_head = pp_head(la1);
+    pp_release(la1);
+    snprintf(msg, sizeof msg,
+             "partition-frag pf-low-fit (measured): Low and LowAligned 0x800 at 0x100 take the larger "
+             "lower free range, not the smaller one above it (heads 0x%08x, 0x%08x, want 0x%08x)",
+             low_head, la1_head, lo);
+    expect(low_head == lo && la1_head == lo, msg);
+    const uint32_t la2 = pp_alloc(3u, 0x1000u, 0x10000u);
+    const uint32_t la2_head = pp_head(la2);
+    const uint32_t low2 = pp_alloc(0u, 0x1000u, 0u);
+    const uint32_t low2_head = pp_head(low2);
+    snprintf(msg, sizeof msg,
+             "partition-frag pf-low-aligned-skip (measured): LowAligned 0x1000 at 0x10000 passes over "
+             "the lower range that holds it only unaligned (head 0x%08x, want 0x%08x), and Low 0x1000 "
+             "then takes that range's start (head 0x%08x, want 0x%08x)", la2_head, ya, low2_head, lo);
+    expect(la2_head == ya && low2_head == lo, msg);
+    pp_release(low2); pp_release(la2); pp_release(s2); pp_release(s1);
+    if (pad < 0x80000000u) pp_release(pad);
+
+    /* High side, under the partition's top: t = [top - 0x4000, top) larger and higher, a =
+     * [top - 0x8000, top - 0x5000) smaller and lower, main below top - 0x9000. */
+    reset_fixture();
+    s_fixture_loaded_end = 0x08a00000u;
+    sr_hle_test_partition_reset();
+    sr_hle_init();
+    const uint32_t hprobe = pp_alloc(1u, 0x100u, 0u);
+    const uint32_t top = pp_head(hprobe) + 0x100u;
+    pp_release(hprobe);
+    const uint32_t x1 = pp_alloc(1u, 0x4000u, 0u), x2 = pp_alloc(1u, 0x1000u, 0u);
+    const uint32_t x3 = pp_alloc(1u, 0x3000u, 0u), x4 = pp_alloc(1u, 0x1000u, 0u);
+    expect(pp_head(x1) == top - 0x4000u && pp_head(x2) == top - 0x5000u &&
+               pp_head(x3) == top - 0x8000u && pp_head(x4) == top - 0x9000u,
+           "partition-high-frag: four High blocks lie packed below the top");
+    pp_release(x1); pp_release(x3);
+    const uint32_t h = pp_alloc(1u, 0x2000u, 0u);
+    const uint32_t h_head = pp_head(h);
+    pp_release(h);
+    const uint32_t ha = pp_alloc(4u, 0x2000u, 0x100u);
+    const uint32_t ha_head = pp_head(ha);
+    pp_release(ha);
+    snprintf(msg, sizeof msg,
+             "partition-high-frag pf3-high-fit (measured): High and HighAligned 0x2000 at 0x100 take the "
+             "top of the larger higher range, not the best-fit lower one (heads 0x%08x, 0x%08x, want "
+             "0x%08x)", h_head, ha_head, top - 0x2000u);
+    expect(h_head == top - 0x2000u && ha_head == top - 0x2000u, msg);
+    /* The smallest alignment at which t cannot hold 0x1000 aligned; the block goes to the highest
+     * lower range that holds it aligned, at its top rounded down. */
+    uint32_t al = 0x200u;
+    while (((top - 0x1000u) & ~(al - 1u)) >= top - 0x4000u) al <<= 1;
+    const uint32_t a_fit = ((top - 0x5000u - 0x1000u) & ~(al - 1u));
+    const uint32_t want = a_fit >= top - 0x8000u ? a_fit : ((top - 0x9000u - 0x1000u) & ~(al - 1u));
+    const uint32_t hs = pp_alloc(4u, 0x1000u, al);
+    const uint32_t hs_head = pp_head(hs);
+    pp_release(hs);
+    const uint32_t hs2 = pp_alloc(4u, 0x1000u, al >> 1);
+    const uint32_t hs2_head = pp_head(hs2);
+    pp_release(hs2);
+    snprintf(msg, sizeof msg,
+             "partition-high-frag pf3-high-aligned-skip (measured): HighAligned 0x1000 at 0x%x passes over "
+             "the higher range that holds it only unaligned (head 0x%08x, want 0x%08x); at 0x%x it lies "
+             "in that range (head 0x%08x, want 0x%08x)", al, hs_head, want, al >> 1, hs2_head,
+             (top - 0x1000u) & ~((al >> 1) - 1u));
+    expect(hs_head == want && hs2_head == ((top - 0x1000u) & ~((al >> 1) - 1u)), msg);
+    pp_release(x4); pp_release(x2);
 
     s_fixture_loaded_end = loaded_end;
     sr_hle_test_partition_reset();
@@ -77975,31 +78436,40 @@ static void test_flash0_font_device(void) {
                    "the measured flash0 32-bit SEEK_CUR past EOF refuses and keeps position");
 
             const uint32_t seek_size = ms_cell_fd_call(MS_CELL_LSEEK32, syscall_fd, 0u, 2u);
-            uint32_t submit = 0u, low = 0u, high = 0u;
-            expect(ms_cell_fd_call(MS_CELL_LSEEK32, syscall_fd, 8u, 0u) == 8u &&
-                       ms_cell_seek32_async(syscall_fd, -9, 1u, &submit, &low, &high) == 0u &&
-                       submit == 0u && low == 0xffffffffu && high == 0xffffffffu &&
-                       ms_cell_fd_call(MS_CELL_LSEEK32, syscall_fd, 0u, 1u) == 8u,
-                   "unmeasured flash0 sceIoLseek32Async keeps its prior -1 result and position");
-            expect(ms_cell_fd_call(MS_CELL_LSEEK32, syscall_fd, 8u, 0u) == 8u &&
-                       ms_cell_seek32_async(syscall_fd, (int32_t)(seek_size + 8u), 1u,
-                                            &submit, &low, &high) == 0u &&
-                       submit == 0u && low == seek_size + 16u && high == 0u &&
-                       ms_cell_seek32_async(syscall_fd, 0, 1u, &submit, &low, &high) == 0u &&
-                       low == seek_size + 16u,
-                   "unmeasured flash0 sceIoLseek32Async keeps its prior past-EOF result");
-            expect(ms_cell_fd_call(MS_CELL_LSEEK32, syscall_fd, 8u, 0u) == 8u &&
-                       ms_cell_seek64_async(syscall_fd, -9, 1u, &submit, &low, &high) == 0u &&
-                       submit == 0u && low == 0xffffffffu && high == 0xffffffffu &&
-                       ms_cell_fd_call(MS_CELL_LSEEK32, syscall_fd, 0u, 1u) == 8u,
-                   "unmeasured flash0 sceIoLseekAsync keeps its prior -1 result and position");
-            expect(ms_cell_fd_call(MS_CELL_LSEEK32, syscall_fd, 8u, 0u) == 8u &&
-                       ms_cell_seek64_async(syscall_fd, (int64_t)seek_size + 8, 1u,
-                                            &submit, &low, &high) == 0u &&
-                       submit == 0u && low == seek_size + 16u && high == 0u &&
-                       ms_cell_seek32_async(syscall_fd, 0, 1u, &submit, &low, &high) == 0u &&
-                       low == seek_size + 16u,
-                   "unmeasured flash0 sceIoLseekAsync keeps its prior past-EOF result");
+            /* PSP-HLE-IO-OPEN-001 io-flash-async-*: the completions answer as the direct calls. */
+            const struct {
+                const char *name;
+                int wide;
+                int64_t offset;
+                uint32_t whence, low, high, position;
+            } async_seeks[] = {
+                {"64 SET 16", 1, 16, 0u, 16u, 0u, 16u},
+                {"64 SET size + 16", 1, (int64_t)seek_size + 16, 0u, 0x80010016u, 0xffffffffu, 8u},
+                {"64 SET -1", 1, -1, 0u, 0x80010016u, 0xffffffffu, 8u},
+                {"64 SET 0x100000000", 1, 0x100000000ll, 0u, 0x80010016u, 0u, 8u},
+                {"64 CUR -9", 1, -9, 1u, 0x80010016u, 0xffffffffu, 8u},
+                {"64 END 16", 1, 16, 2u, 0x80010016u, 0xffffffffu, 8u},
+                {"32 SET 16", 0, 16, 0u, 16u, 0u, 16u},
+                {"32 SET size + 16", 0, (int64_t)seek_size + 16, 0u, 0x80010016u, 0xffffffffu, 8u},
+                {"32 SET -1", 0, -1, 0u, 0x80010016u, 0xffffffffu, 8u},
+            };
+            for (size_t i = 0; i < sizeof(async_seeks) / sizeof(async_seeks[0]); i++) {
+                char msg[128];
+                uint32_t submit = 1u, low = 0u, high = 0u;
+                expect(ms_cell_fd_call(MS_CELL_LSEEK32, syscall_fd, 8u, 0u) == 8u,
+                       "the asynchronous flash0 seek starts at position 8");
+                const uint32_t waited = async_seeks[i].wide
+                    ? ms_cell_seek64_async(syscall_fd, async_seeks[i].offset, async_seeks[i].whence,
+                                           &submit, &low, &high)
+                    : ms_cell_seek32_async(syscall_fd, (int32_t)async_seeks[i].offset,
+                                           async_seeks[i].whence, &submit, &low, &high);
+                snprintf(msg, sizeof(msg), "flash0 async seek %s completes as measured (0x%08x:%08x)",
+                         async_seeks[i].name, high, low);
+                expect(waited == 0u && submit == 0u && low == async_seeks[i].low &&
+                           high == async_seeks[i].high &&
+                           ms_cell_fd_call(MS_CELL_LSEEK32, syscall_fd, 0u, 1u) ==
+                               async_seeks[i].position, msg);
+            }
             expect(ms_cell_fd_call(MS_CELL_CLOSE, syscall_fd, 0u, 0u) == 0u,
                    "the syscall flash0 descriptor closes");
         }
@@ -78952,11 +79422,15 @@ enum {
     ADH2P_ROLE_OFFLINE = 3,
     ADH2P_WAIT_MS = 20000,    /* host time either child waits for the other at each meeting point */
     ADH2P_CHILD_MS = 90000,   /* host time the parent gives each child before stopping it */
+    ADH2P_PORTS_TAKEN = 75,   /* a hosting child's exit status: another program bound a port it was given */
+    ADH2P_PORT_TRIES = 3,     /* fresh port pairs the Local play fixture tries before it fails */
     ADH2P_PDP_PORT = 0x3100u,
     ADH2P_MATCH_PORT = 0x5101u
 };
 static int s_adh2p_role;
 static int s_adh2p_done;
+static int s_adh2p_ports_taken;
+static const char *s_adh2p_local_ready;
 
 static const char *adh2p_nick(int role) { return role == ADH2P_ROLE_HOST ? "NkHost" : "NkJoin"; }
 
@@ -79030,6 +79504,8 @@ static int adh2p_pdp_exchanged(int role) {
 
 static void adh2p_main_fn(CpuState *cpu) {
     const int role = s_adh2p_role;
+    const bool local_host = s_adh2p_local_ready && role == ADH2P_ROLE_HOST;
+    const unsigned listeners_before = nk_lan_host_listeners_opened();
     const char *tag = role == ADH2P_ROLE_HOST ? "two-process host" : "two-process join";
     char msg[240];
     const char product[9] = {'T', 'E', 'S', 'T', '0', '0', '0', '0', '1'};
@@ -79037,18 +79513,38 @@ static void adh2p_main_fn(CpuState *cpu) {
     for (uint32_t i = 0u; i < 9u; i++) MEM_W8(ADH_ID + 4u + i, (uint8_t)product[i]);
     s_adh_events = 0u;
     snprintf(msg, sizeof(msg), "%s: sceNetInit, sceWlanGetEtherAddr, AdhocctlInit and AddHandler return 0", tag);
-    expect(net_call(ADH_NID_NET_INIT, 0x20000u, 0x20u, 0x1000u, 0x20u, 0x1000u) == 0u &&
-               adh(0x0c622081u /* sceWlanGetEtherAddr */, ADH_P2_SELF_MAC, 0u, 0u) == 0u &&
-               adh_init(0x2000u, 0x30u, ADH_ID) == 0u && adh(ADH_NID_ADD_HANDLER, ADH_HANDLER, 0u, 0u) == 0u,
-           msg);
-    snprintf(msg, sizeof(msg), "%s: Connect(NKTWOPRC) returns 0", tag);
-    expect(adh(ADH_NID_CONNECT, adh_name(0, "NKTWOPRC"), 0u, 0u) == 0u, msg);
+    const bool net_up = net_call(ADH_NID_NET_INIT, 0x20000u, 0x20u, 0x1000u, 0x20u, 0x1000u) == 0u &&
+                        adh(0x0c622081u /* sceWlanGetEtherAddr */, ADH_P2_SELF_MAC, 0u, 0u) == 0u;
+    const uint32_t init_rc = net_up ? adh_init(0x2000u, 0x30u, ADH_ID) : 0xffffffffu;
+    /* AdhocctlInit starts this runtime's Local play host. When it opened a listener and still
+     * answers SCE_NET_ERROR_INTERNAL (0x80410002), the host could not bind a port the parent found
+     * free: another program took it first, and the parent tries fresh ports. */
+    if (local_host && net_up && init_rc == 0x80410002u && nk_lan_host_listeners_opened() != listeners_before) {
+        s_adh2p_ports_taken = 1;
+        return;
+    }
+    expect(net_up && init_rc == 0u && adh(ADH_NID_ADD_HANDLER, ADH_HANDLER, 0u, 0u) == 0u, msg);
+    snprintf(msg, sizeof(msg), "%s: %s(NKTWOPRC) returns 0", tag, local_host ? "Create" : "Connect");
+    expect(adh(local_host ? ADH_NID_CREATE : ADH_NID_CONNECT, adh_name(0, "NKTWOPRC"), 0u, 0u) == 0u, msg);
     const int connected = adh2p_wait(cpu, adh2p_connected, 0);
     snprintf(msg, sizeof(msg), "%s: the handler gets CONNECT (1) with error 0 and the state is CONNECTED "
              "(state=%u events=%u event=%d error=0x%08x)", tag, adh_state(), s_adh_events,
              s_adh_events ? ADH_AT(0).event : -1, s_adh_events ? ADH_AT(0).error : 0u);
     expect(connected && ADH_AT(0).event == 1 && ADH_AT(0).error == 0u, msg);
     if (!connected) return;
+    if (s_adh2p_local_ready) {
+        const bool owns_listeners = nk_lan_host_listeners_opened() == listeners_before + (local_host ? 2u : 0u);
+        expect(owns_listeners, local_host ? "local play host: this runtime opened both relay listeners" :
+                                          "local play join: this runtime opened no relay listeners");
+        if (!owns_listeners) return;
+        if (local_host) {
+            /* The joiner starts after the host receives the group's CONNECT event. */
+            FILE *ready = nk_fopen_utf8(s_adh2p_local_ready, "wb");
+            const bool published = ready && fclose(ready) == 0;
+            expect(published, "local play host: publish group readiness for the second process");
+            if (!published) return;
+        }
+    }
     const int listed = adh2p_wait(cpu, adh2p_peer_listed, 0);
     char nick[16] = {0};
     for (uint32_t i = 0u; i < 15u; i++) nick[i] = (char)MEM_R8(ADH_P2_BUF + 4u + i);
@@ -79168,14 +79664,19 @@ static void adh2p_offline_fn(CpuState *cpu) {
 
 /* The child: its own registry overlay under the scratch root, then one guest run. Its exit status
  * is 0 only when every check passed and the flow reached its end. */
-static int run_adhoc_two_process_child(int role) {
+static int run_adhoc_two_process_child(int role, bool local) {
     char root[MAX_PATH], reg[MAX_PATH];
     if (!hle_scratch_root(root, sizeof(root))) return 96;
-    const int n = snprintf(reg, sizeof(reg), "%s/adhoc_two_process_%d.json", root, role);
+    const int n = snprintf(reg, sizeof(reg), "%s/adhoc_%s_%d.json", root, local ? "local_play" : "two_process", role);
     if (n <= 0 || (size_t)n >= sizeof(reg)) return 96;
+    char *ready = local ? hle_test_env_save("NK_HLE_LOCAL_PLAY_READY") : NULL;
+    if (local && !ready) return 96;
 #ifdef _WIN32
     WSADATA wsa;
-    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return 96;
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
+        free(ready);
+        return 96;
+    }
 #endif
     const uint32_t loaded_end = adh_fixture_begin();
     (void)loaded_end;
@@ -79185,11 +79686,17 @@ static int run_adhoc_two_process_child(int role) {
     sysreg_restart();
     s_adh2p_role = role;
     s_adh2p_done = 0;
+    s_adh2p_ports_taken = 0;
+    s_adh2p_local_ready = ready;
     adh_run(ADH_P2_MAIN, role == ADH2P_ROLE_OFFLINE ? adh2p_offline_fn : adh2p_main_fn);
+    s_adh2p_local_ready = NULL;
+    free(ready);
     hle_net_reset();
     nk_remove_utf8(reg);
-    fprintf(stderr, "two-process child %d: %d checks, %d failures, flow %s\n", role, s_checks, s_failures,
-            s_adh2p_done ? "completed" : "stopped early");
+    const char *flow = s_adh2p_done ? "completed" : "stopped early";
+    if (!s_adh2p_done && s_adh2p_ports_taken) flow = "stopped: another program bound a port it was given";
+    fprintf(stderr, "two-process child %d: %d checks, %d failures, flow %s\n", role, s_checks, s_failures, flow);
+    if (s_adh2p_ports_taken && s_failures == 0) return ADH2P_PORTS_TAKEN;
     return (s_failures == 0 && s_adh2p_done) ? 0 : 1;
 }
 
@@ -79200,6 +79707,8 @@ typedef struct {
     pid_t pid;
 #endif
     int started;
+    int exited; /* adh2p_exited saw it end, with status rc */
+    int rc;
 } Adh2pChild;
 
 static void adh2p_spawn(Adh2pChild *c, const char *self, const char *mode) {
@@ -79246,6 +79755,7 @@ static int adh2p_reap(Adh2pChild *c, unsigned ms) {
     CloseHandle(c->proc);
     return rc;
 #else
+    if (c->exited) return c->rc; /* adh2p_exited has collected it */
     const uint64_t deadline = sr_host_monotonic_ms() + ms;
     int status = 0;
     for (;;) {
@@ -79258,6 +79768,24 @@ static int adh2p_reap(Adh2pChild *c, unsigned ms) {
     (void)waitpid(c->pid, &status, 0);
     return -1;
 #endif
+}
+
+/* Whether the child has ended, without waiting or stopping it. Its status is kept in rc, which
+ * adh2p_reap then returns. */
+static bool adh2p_exited(Adh2pChild *c) {
+    if (!c->started) return false;
+    if (c->exited) return true;
+#ifdef _WIN32
+    DWORD status = 0;
+    if (WaitForSingleObject(c->proc, 0u) != WAIT_OBJECT_0 || !GetExitCodeProcess(c->proc, &status)) return false;
+    c->rc = (int)status;
+#else
+    int status = 0;
+    if (waitpid(c->pid, &status, WNOHANG) != c->pid) return false;
+    c->rc = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+#endif
+    c->exited = 1;
+    return true;
 }
 
 static void test_adhoc_two_process_loopback(const char *self) {
@@ -79318,6 +79846,85 @@ static void test_adhoc_two_process_loopback(const char *self) {
     hle_test_setenv("SR_ADHOC_SERVER", NULL);
     hle_test_env_restore("SR_ADHOC_OFF_FILE", saved_off_file);
     mr_stop(&relay);
+}
+
+/* Two free loopback ports: each bound to port 0, read back and closed. Another program can bind
+ * one before the hosting child does. */
+static bool adh2p_free_ports(uint16_t *lobby, uint16_t *data) {
+#ifdef _WIN32
+    WSADATA wsa;
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return false;
+#endif
+    const adh_p2_sock_t lobby_socket = lp_listen(lobby);
+    const adh_p2_sock_t data_socket = lp_listen(data);
+    const bool found = lobby_socket != ADH_P2_BAD_SOCK && data_socket != ADH_P2_BAD_SOCK;
+    if (lobby_socket != ADH_P2_BAD_SOCK) adh_p2_close_sock(lobby_socket);
+    if (data_socket != ADH_P2_BAD_SOCK) adh_p2_close_sock(data_socket);
+#ifdef _WIN32
+    WSACleanup();
+#endif
+    return found;
+}
+
+/* The first process hosts Local play on two free loopback ports and the second joins it. When
+ * another program binds one of those ports before the host does, the host exits with
+ * ADH2P_PORTS_TAKEN and the test starts it again on fresh ports, at most ADH2P_PORT_TRIES times. */
+static void test_local_play_two_process(const char *self) {
+    char root[MAX_PATH], marker[MAX_PATH], server[64];
+    const int n = hle_scratch_root(root, sizeof(root)) ?
+                  snprintf(marker, sizeof(marker), "%s/local_play_ready_%lu", root, (unsigned long)getpid()) : -1;
+    expect(self && n > 0 && (size_t)n < sizeof(marker), "local play two-process: fixture paths");
+    if (!self || n <= 0 || (size_t)n >= sizeof(marker)) return;
+    const char *const env[] = {"SR_ADHOC_ENABLED", "SR_ADHOC_SERVER", "SR_ADHOC_OFF_FILE",
+                               "SR_ADHOC_PORT_OFFSET", "SR_LOCAL_PLAY_HOST", "NK_HLE_LOCAL_PLAY_READY"};
+    char *saved[sizeof(env) / sizeof(env[0])];
+    for (size_t i = 0; i < sizeof(env) / sizeof(env[0]); i++) saved[i] = hle_test_env_save(env[i]);
+    Adh2pChild host = {0}, join = {0};
+    bool found = false, group_ready = false;
+    int tries = 0, taken = 0;
+    for (;;) {
+        uint16_t lobby = 0u, data = 0u;
+        tries++;
+        found = adh2p_free_ports(&lobby, &data);
+        if (!found) break;
+        snprintf(server, sizeof(server), "127.0.0.1:%u,%u", (unsigned)lobby, (unsigned)data);
+        const char *const values[] = {"1", server, NULL, NULL, "127.0.0.1/8", marker};
+        for (size_t i = 0; i < sizeof(env) / sizeof(env[0]); i++)
+            expect(hle_test_setenv(env[i], values[i]), "local play two-process: set child environment");
+        nk_remove_utf8(marker);
+        adh2p_spawn(&host, self, "--local-play-two-process-host");
+        const uint64_t deadline = sr_host_monotonic_ms() + ADH2P_WAIT_MS;
+        while (host.started && !nk_platform_file_exists(marker) && !adh2p_exited(&host) &&
+               sr_host_monotonic_ms() < deadline)
+#ifdef _WIN32
+            Sleep(5u);
+#else
+            adh_p2_usleep(5000ul);
+#endif
+        group_ready = host.started && nk_platform_file_exists(marker);
+        if (group_ready || !adh2p_exited(&host) || host.rc != ADH2P_PORTS_TAKEN) break;
+        taken++;
+        fprintf(stderr, "local play two-process: another program bound a port first (try %d of %d)\n", tries,
+                ADH2P_PORT_TRIES);
+        if (tries >= ADH2P_PORT_TRIES) break;
+        (void)adh2p_reap(&host, ADH2P_CHILD_MS);
+        memset(&host, 0, sizeof(host));
+    }
+    expect(found, "local play two-process: find two free loopback ports");
+    char msg[160];
+    snprintf(msg, sizeof(msg), "local play two-process: the host process created the group "
+             "(another program took a port on %d of %d tries)", taken, tries);
+    expect(group_ready, msg);
+    if (group_ready && hle_test_setenv("SR_LOCAL_PLAY_HOST", NULL))
+        adh2p_spawn(&join, self, "--local-play-two-process-join");
+    for (size_t i = 0; i < sizeof(env) / sizeof(env[0]); i++) hle_test_env_restore(env[i], saved[i]);
+    const int host_rc = adh2p_reap(&host, ADH2P_CHILD_MS);
+    const int join_rc = adh2p_reap(&join, ADH2P_CHILD_MS);
+    snprintf(msg, sizeof(msg), "local play two-process: the hosting runtime passes all guest checks (exit %d)", host_rc);
+    expect(host_rc == 0, msg);
+    snprintf(msg, sizeof(msg), "local play two-process: the joining runtime passes all guest checks (exit %d)", join_rc);
+    expect(join_rc == 0, msg);
+    nk_remove_utf8(marker);
 }
 
 #ifdef SR_HLE_AOT_BOUNDARY_TEST
@@ -83387,6 +83994,13 @@ static int hle_selftest_main(int argc, char **argv) {
         return s_failures ? 1 : 0;
     }
 
+    if (argc > 1 && strcmp(argv[1], "--parallel-archive-discovery") == 0) {
+        test_archive_discovery_parallel_open_keeps_order();
+        fprintf(stderr, "parallel-archive-discovery: %d checks, %d failures\n", s_checks, s_failures);
+        free(g_mem_base);
+        return s_failures ? 1 : 0;
+    }
+
     if (argc > 1 && strcmp(argv[1], "--display-static-scanout") == 0) {
         test_display_static_scanout();
         test_display_static_scanout_clean_batch();
@@ -83394,6 +84008,13 @@ static int hle_selftest_main(int argc, char **argv) {
         test_display_static_scanout_transient_interrupt();
         test_display_gpu_scanout_cpu_writes();
         fprintf(stderr, "display-static-scanout: %d checks, %d failures\n", s_checks, s_failures);
+        free(g_mem_base);
+        return s_failures ? 1 : 0;
+    }
+
+    if (argc > 1 && strcmp(argv[1], "--savedata-encrypted") == 0) {
+        test_savedata_encrypted_save_refused();
+        fprintf(stderr, "savedata-encrypted: %d checks, %d failures\n", s_checks, s_failures);
         free(g_mem_base);
         return s_failures ? 1 : 0;
     }
@@ -83440,13 +84061,24 @@ static int hle_selftest_main(int argc, char **argv) {
     if (argc > 1 && strcmp(argv[1], "--adhocctl-handler-fault-child") == 0)
         return run_adhocctl_handler_fault_child();
     if (argc > 1 && strcmp(argv[1], "--adhoc-two-process-host") == 0)
-        return run_adhoc_two_process_child(ADH2P_ROLE_HOST);
+        return run_adhoc_two_process_child(ADH2P_ROLE_HOST, false);
     if (argc > 1 && strcmp(argv[1], "--adhoc-two-process-join") == 0)
-        return run_adhoc_two_process_child(ADH2P_ROLE_JOIN);
+        return run_adhoc_two_process_child(ADH2P_ROLE_JOIN, false);
     if (argc > 1 && strcmp(argv[1], "--adhoc-two-process-offline") == 0)
-        return run_adhoc_two_process_child(ADH2P_ROLE_OFFLINE);
+        return run_adhoc_two_process_child(ADH2P_ROLE_OFFLINE, false);
+    if (argc > 1 && strcmp(argv[1], "--local-play-two-process-host") == 0)
+        return run_adhoc_two_process_child(ADH2P_ROLE_HOST, true);
+    if (argc > 1 && strcmp(argv[1], "--local-play-two-process-join") == 0)
+        return run_adhoc_two_process_child(ADH2P_ROLE_JOIN, true);
+    if (argc > 1 && strcmp(argv[1], "--local-play-two-process") == 0) {
+        test_local_play_two_process(argv[0]);
+        fprintf(stderr, "local-play-two-process: %d checks, %d failures\n", s_checks, s_failures);
+        free(g_mem_base);
+        return s_failures ? 1 : 0;
+    }
     if (argc > 1 && strcmp(argv[1], "--adhoc-two-process") == 0) {
         test_adhoc_two_process_loopback(argv[0]);
+        test_local_play_two_process(argv[0]);
         fprintf(stderr, "adhoc-two-process: %d checks, %d failures\n", s_checks, s_failures);
         free(g_mem_base);
         return s_failures ? 1 : 0;
@@ -83503,6 +84135,7 @@ static int hle_selftest_main(int argc, char **argv) {
         test_adhoc_d8_d9_regressions();
         test_adhoc_online_all_39_handlers_real_tcp();
         test_adhoc_two_process_loopback(argv[0]);
+        test_local_play_two_process(argv[0]);
         fprintf(stderr, "adhocctl: %d checks, %d failures\n", s_checks, s_failures);
         free(g_mem_base);
         return s_failures ? 1 : 0;
@@ -83559,6 +84192,7 @@ static int hle_selftest_main(int argc, char **argv) {
         nk_platform_mkdir_p(HLE_BUILD_ROOT "/hle_fd_namespace_ms");
         hle_test_setenv("SR_MEMSTICK", HLE_BUILD_ROOT "/hle_fd_namespace_ms");
         test_io_ioctl_pgd();
+        test_io_pgd_resetup_and_block_failure();
         test_io_pgd_read_checks();
         test_npdrm_edata_setup();
         fprintf(stderr, "io-pgd: %d checks, %d failures\n", s_checks, s_failures);
@@ -83749,6 +84383,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_adhoc_d8_d9_regressions();
     test_adhoc_online_all_39_handlers_real_tcp();
     test_adhoc_two_process_loopback(argv[0]);
+    test_local_play_two_process(argv[0]);
     test_unregistered_batch_profiler_refer_null();
     test_kernel_import_sweep_ge_head();
     test_ge_blocking_sync_waits_for_stalled_list();
@@ -84211,6 +84846,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_partition_alloc_size_zero_refused();
     test_psp_measured_partition_place_20261208();
     test_partition_place_inferred_rules();
+    test_psp_measured_partition_frag();
     test_partition_low_refused_when_block_records_full();
     test_partition_low_from_unaligned_free_block_is_aligned();
     test_partition_alloc_guard_off_still_refuses();

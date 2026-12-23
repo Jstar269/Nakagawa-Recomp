@@ -81,13 +81,31 @@ bool player_host_open_folder(const char *path) {
 #if defined(_WIN32) || defined(_WIN64)
     /* The path is UTF-8: the ANSI ShellExecuteA would misread a non-ASCII one.
        A folder the shell cannot open is reported, so the player can say so
-       (audit 2026-11-17). */
-    WCHAR wide[NK_MAX_PATH];
-    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, wide,
-                            (int)(sizeof(wide) / sizeof(wide[0]))) <= 0) {
+       (audit 2026-11-17). Only an existing folder is passed on, with a separator at
+       its end to mark the path as a folder's; a missing one or a file is reported
+       the same way. */
+    WCHAR wide[NK_MAX_PATH + 1u];
+    int length = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, wide, NK_MAX_PATH);
+    if (length <= 0) {
         return SDL_SetError("The folder path is not valid UTF-8 or is too long.");
     }
-    INT_PTR shell = (INT_PTR)ShellExecuteW(NULL, L"open", wide, NULL, NULL, SW_SHOWNORMAL);
+    if (length >= 2 && wide[length - 2] != L'\\' && wide[length - 2] != L'/') {
+        wide[length - 1] = L'\\';
+        wide[length] = L'\0';
+    }
+    INT_PTR shell = SE_ERR_PNF;
+    if (nk_platform_dir_exists(path)) {
+        if (player_host_dialogs_hidden()) {
+            /* A test or agent run: no window opens on the owner's desktop. */
+            char shown[NK_MAX_PATH * 3u];
+            if (WideCharToMultiByte(CP_UTF8, 0, wide, -1, shown, (int)sizeof(shown), NULL,
+                                    NULL) <= 0) shown[0] = '\0';
+            fprintf(stderr, "[PLAYER] FOLDER_HIDDEN (SR_WINDOW_HIDDEN is set, so no window "
+                            "opened): %s\n", shown);
+            return true;
+        }
+        shell = (INT_PTR)ShellExecuteW(NULL, L"open", wide, NULL, NULL, SW_SHOWNORMAL);
+    }
     if (shell <= 32) {
         return SDL_SetError("Windows could not open the folder (shell error %d).", (int)shell);
     }
@@ -358,4 +376,87 @@ bool player_host_import_content_uri(const char *uri, const char *dest_dir, bool 
                                                   out_sha256, error, error_size);
     SDL_CloseIO(io);
     return ok;
+}
+
+#if defined(__ANDROID__)
+/* The launcher activity's method `name`, in a local frame of `capacity` references the caller
+ * pops; NULL (with no frame left open) when there is no activity or no such method. */
+static jmethodID player_host_launcher_method(JNIEnv *env, jint capacity, const char *name,
+                                             const char *signature, jobject *activity) {
+    if (!env || (*env)->PushLocalFrame(env, capacity) != JNI_OK) {
+        if (env) (*env)->ExceptionClear(env);
+        return NULL;
+    }
+    *activity = (jobject)SDL_GetAndroidActivity();
+    jclass cls = *activity ? (*env)->GetObjectClass(env, *activity) : NULL;
+    jmethodID method = cls ? (*env)->GetMethodID(env, cls, name, signature) : NULL;
+    if (!method) {
+        if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+        (*env)->PopLocalFrame(env, NULL);
+    }
+    return method;
+}
+#endif
+
+void player_host_build_state(bool running, const char *title, int percent, int process_id) {
+#if defined(__ANDROID__)
+    /* The title goes as UTF-8 bytes: a disc's title need not be valid modified UTF-8, which
+       NewStringUTF requires. */
+    JNIEnv *env = (JNIEnv *)SDL_GetAndroidJNIEnv();
+    jobject activity = NULL;
+    jmethodID method = player_host_launcher_method(env, 4, "buildState", "(Z[BII)V", &activity);
+    if (!method) {
+        fprintf(stderr, "[PLAYER] BUILD_SERVICE_UNAVAILABLE: the launcher has no buildState\n");
+        return;
+    }
+    const size_t length = title ? strlen(title) : 0u;
+    jbyteArray bytes = (*env)->NewByteArray(env, (jsize)length);
+    if (bytes) {
+        if (length) (*env)->SetByteArrayRegion(env, bytes, 0, (jsize)length, (const jbyte *)title);
+        (*env)->CallVoidMethod(env, activity, method, (jboolean)running, bytes, (jint)percent,
+                               (jint)process_id);
+    }
+    if ((*env)->ExceptionCheck(env)) {
+        (*env)->ExceptionClear(env);
+        fprintf(stderr, "[PLAYER] BUILD_SERVICE_UNAVAILABLE: buildState failed\n");
+    }
+    (*env)->PopLocalFrame(env, NULL);
+#else
+    (void)running;
+    (void)title;
+    (void)percent;
+    (void)process_id;
+#endif
+}
+
+void player_host_ask_local_network(void) {
+#if defined(__ANDROID__)
+    JNIEnv *env = (JNIEnv *)SDL_GetAndroidJNIEnv();
+    jobject activity = NULL;
+    jmethodID method = player_host_launcher_method(env, 2, "askLocalNetwork", "()V", &activity);
+    if (!method) return;
+    (*env)->CallVoidMethod(env, activity, method);
+    if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+    (*env)->PopLocalFrame(env, NULL);
+#endif
+}
+
+bool player_host_local_network_allowed(void) {
+#if defined(__ANDROID__)
+    JNIEnv *env = (JNIEnv *)SDL_GetAndroidJNIEnv();
+    jobject activity = NULL;
+    jmethodID method = player_host_launcher_method(env, 2, "localNetworkAllowed", "()Z", &activity);
+    /* No launcher to ask is no refusal: the sockets then say for themselves what failed. */
+    if (!method) return true;
+    jboolean allowed = (*env)->CallBooleanMethod(env, activity, method);
+    if ((*env)->ExceptionCheck(env)) {
+        (*env)->ExceptionClear(env);
+        fprintf(stderr, "[PLAYER] LOCAL_NETWORK_UNKNOWN: localNetworkAllowed failed\n");
+        allowed = JNI_TRUE;
+    }
+    (*env)->PopLocalFrame(env, NULL);
+    return allowed == JNI_TRUE;
+#else
+    return true;
+#endif
 }

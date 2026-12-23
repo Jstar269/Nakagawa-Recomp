@@ -119,6 +119,8 @@ import os
 from pathlib import Path, PurePosixPath
 import shutil
 import re
+import secrets
+import stat
 import subprocess
 import sys
 import tempfile
@@ -588,25 +590,84 @@ def _refuse_entry_links(base: Path, target: Path) -> None:
         current = current.parent
 
 
+#: Whether this host can open a folder relative to another one, never through a link, and make,
+#: replace and remove names relative to it (POSIX). Without it the entry is written by path.
+#: ``os.supports_dir_fd`` lists ``os.rename`` for the call ``os.replace`` makes too.
+ENTRY_FOLDER_HANDLES = (hasattr(os, "O_DIRECTORY") and hasattr(os, "O_NOFOLLOW")
+                        and {os.open, os.mkdir, os.rename, os.unlink, os.stat} <= os.supports_dir_fd)
+
+
+def _open_entry_folder(base: Path, folder: Path) -> int:
+    """Open ``folder`` under ``base`` one name at a time, making the folders that are missing.
+
+    Each name is opened relative to the folder opened before it and never through a link, so a
+    folder swapped for a link after ``_refuse_entry_links`` looked at it is refused, not
+    followed (#4348). ``base`` itself is opened as it is, a link included, as the check allows.
+    """
+    cloexec = getattr(os, "O_CLOEXEC", 0)
+    base.mkdir(parents=True, exist_ok=True)
+    handle = os.open(base, os.O_RDONLY | os.O_DIRECTORY | cloexec)
+    try:
+        for name in folder.relative_to(base).parts:
+            with contextlib.suppress(FileExistsError):
+                os.mkdir(name, dir_fd=handle)
+            try:
+                child = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | cloexec, dir_fd=handle)
+            except OSError:
+                if stat.S_ISLNK(os.stat(name, dir_fd=handle, follow_symlinks=False).st_mode):
+                    raise InstallError(
+                        f"INSTALL_DESKTOP_ENTRY_LINK: a folder on the way to {folder} became a "
+                        f"symbolic link ({name}) while the entry was being written; nothing was "
+                        "written. Remove the link and try again"
+                    ) from None
+                raise
+            os.close(handle)
+            handle = child
+    except BaseException:
+        os.close(handle)
+        raise
+    return handle
+
+
 def _write_entry_file(base: Path, target: Path, data: bytes) -> None:
     """Write ``target`` whole or not at all, never through a link.
 
     The bytes go to a new file in the same folder, which then takes the target's name:
     a reader sees the old file or the new one, and a link that appears at the name in
-    between is replaced as a name, not followed.
+    between is replaced as a name, not followed. Where the host allows it, the folder is
+    opened once and the file is made and renamed in that open folder, so the folder that was
+    checked is the folder that is written (#4348); elsewhere the steps go by path.
     """
     _refuse_entry_links(base, target)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    handle, name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=target.parent)
+    if not ENTRY_FOLDER_HANDLES:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        handle, name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=target.parent)
+        try:
+            with os.fdopen(handle, "wb") as stream:
+                stream.write(data)
+            os.chmod(name, 0o644)
+            os.replace(name, target)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.unlink(name)
+            raise
+        return
+    folder = _open_entry_folder(base, target.parent)
     try:
-        with os.fdopen(handle, "wb") as stream:
-            stream.write(data)
-        os.chmod(name, 0o644)
-        os.replace(name, target)
-    except BaseException:
-        with contextlib.suppress(OSError):
-            os.unlink(name)
-        raise
+        temporary = f".{target.name}.{secrets.token_hex(8)}.tmp"
+        handle = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+                         | getattr(os, "O_CLOEXEC", 0), 0o600, dir_fd=folder)
+        try:
+            with os.fdopen(handle, "wb") as stream:
+                stream.write(data)
+                os.fchmod(stream.fileno(), 0o644)
+            os.replace(temporary, target.name, src_dir_fd=folder, dst_dir_fd=folder)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.unlink(temporary, dir_fd=folder)
+            raise
+    finally:
+        os.close(folder)
 
 
 def write_desktop_entry(dest: Path, arguments: str = DEFAULT_ARGUMENTS,
@@ -1428,6 +1489,12 @@ _ARCHIVE_SUFFIXES = (".zip", ".7z", ".tar", ".tar.gz", ".tgz", ".tar.xz", ".tar.
                      ".appimage", ".deb", ".rpm")
 
 
+#: The pages the Windows ZIP carries in its own ``docs/`` folder, beside the release notes. Player
+#: text (``src/ui/nk_ui_text.h``) that names ``docs/<page>`` sends the reader here, so each page it
+#: names is listed; every other page is only under ``source/docs/``.
+RELEASE_DOCS = ("PREVIEW_RELEASE.md", "SETUP.md", "SMOKE_TEST.md", "FAILURE_CODES.md", "COMPATIBILITY.md")
+
+
 def stage_release_docs(layout: Path, version: str) -> None:
     """Stage the Windows ZIP's reader pages and check their links before either layout is sealed."""
     if not re.fullmatch(_VERSION, version):
@@ -1438,7 +1505,7 @@ def stage_release_docs(layout: Path, version: str) -> None:
     docs = layout / "docs"
     docs.mkdir(exist_ok=True)
     notes = f"RELEASE_NOTES_v{version}.md"
-    for name in ("PREVIEW_RELEASE.md", "SETUP.md", "SMOKE_TEST.md", notes):
+    for name in (*RELEASE_DOCS, notes):
         shutil.copyfile(source / "docs" / name, docs / name)
     copies = [*layout.glob("*.md"), *docs.rglob("*.md")]
     for page in copies:
