@@ -18691,6 +18691,13 @@ static int coherence_run_ngef_ram(const char *name) {
     }
     const uint32_t changed = NC_TEXTURE + 5u * 4u; /* in a sampled-hash gap */
     if (c->stale) sr_w32(changed, NC_CHANGED);
+    if (c->stale || c->palette_change) {
+        /* The draw keeps the old texels, or the old palette under an equal hash, only in a frame
+         * that has spent its repeated comparisons (tex_source_rewritten, #5676). The capture must
+         * then still hold the bytes that were drawn, or be dropped. */
+        s_tex_recheck_frame = xs_now();
+        s_tex_recheck_bytes = TEX_RECHECK_FRAME_BYTES;
+    }
     const unsigned long before_draw = s_cnt_texup;
     const unsigned long long before_fallback = s_replay_stats.fallback_prims;
     ngef_ram_list(c, NC_TARGET);
