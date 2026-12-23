@@ -455,6 +455,10 @@ typedef struct {
     /* BUILD FOR ANDROID (EXPERIMENTAL) is offered (#3956): one of the user's own games, on
        a PC. Last, so positional fixture lists stay valid. */
     bool can_build_for_android;
+    /* The ENHANCEMENTS card's line about package files for this game that are not used
+       (player_app_title_package_notice); NULL or "" for none. Last, so positional fixture
+       lists stay valid. */
+    const char *package_notice;
 } PlayerUiTitle;
 
 /* The adapter and state share this decision. When the on-device builder

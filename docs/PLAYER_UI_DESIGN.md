@@ -580,7 +580,8 @@ LOGIC: ON or OFF (the Settings switch, never the default focus, disabled while a
 package builds), then a `BODY_S` line saying it is an optional enhancement made for this game and that off plays the
 original game as released ([ENHANCEMENT_CONTRACT.md](ENHANCEMENT_CONTRACT.md#9-declarative-frame-rate-rescale-packages-60-hz-logic)
 section 9). When the switch is saved on but the package is gone, the card stays and says why in `error`, and the
-primary action reads ENHANCEMENT UNAVAILABLE. Under the cards, one row that wraps at a larger text size: ADD TO
+primary action reads ENHANCEMENT UNAVAILABLE. A package file for this game that is not used has one `BODY_S` `warning`
+line at the end of the card, which says why; it never blocks the game (#4965). Under the cards, one row that wraps at a larger text size: ADD TO
 STEAM (the [Add to Steam](#add-to-steam-built) dialog), BUILD FOR ANDROID (EXPERIMENTAL) (the
 [Build for Android](#build-for-android-built) dialog, on a PC), REPORT A PROBLEM, and REMOVE FROM LIBRARY (a `DANGER`
 button). ADD TO STEAM, BUILD FOR ANDROID and REMOVE FROM LIBRARY are for a disc the user added and are left off the showcase demos;
@@ -905,7 +906,8 @@ existing global FRAME PACING control. SOUND contains CLEAN PITCHED SOUND and UNC
 STICK DEAD ZONE. ON-SCREEN contains SPEED READOUT and GAME BADGE. ADVANCED contains FINER PATCHES, WIDER CULLING,
 LOADING SPEED, LATE PAD SAMPLING and SOFT SHADOWS. Loading speed offers Automatic, Short waits (Ace) and Off.
 Automatic works in Enhanced or Ace without an Ace package. Older game packages need rebuilding to use Automatic.
-Short waits requires Ace and a package with declared loading waits. On a game's page TEXTURE PACK FOLDER (EXPERIMENTAL) and, with a folder chosen,
+Short waits requires Ace and a package with declared loading waits. On the page of a game in Ace, WIDER CULLING and
+SOFT SHADOWS stay listed when that game's own package has none, and the row's sentence says so (#4964). On a game's page TEXTURE PACK FOLDER (EXPERIMENTAL) and, with a folder chosen,
 REMOVE TEXTURE PACK are the last rows of Picture.
 Each option has one focus stop and its name on the left, with an ACE ONLY tag where it applies. An Experimental
 option (LOADING SPEED and TEXTURE PACK, #5067) carries an EXPERIMENTAL tag the same way, and the panel repeats it. A library

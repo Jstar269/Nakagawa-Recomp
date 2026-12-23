@@ -326,6 +326,18 @@ typedef struct {
     char cull_package_id[NK_MAX_ENHANCEMENT_PACKAGE_ID];
     bool cull_shipped;
     char cull_problem[160];
+    /* Both packages are usable, but not together: a culling site has the id or the
+       instruction of one of the timing package's sites, which the package build refuses
+       (section 9.9). Each still works without the other. */
+    bool cull_conflict;
+    /* The named switches the timing package declares (section 9.8, "ace_parts"): a game's
+       page offers Short waits and Soft shadows only where its own package has them. */
+    bool has_load_waits;
+    bool has_soft_shadows;
+    /* Files in the user's enhancements folder named for this disc that Nakagawa does not
+       read: how many, and the first by name (cut to fit). */
+    int unread_count;
+    char unread_file[96];
 } PlayerTitleEnhancement;
 
 /* The three play modes (docs/ENHANCEMENT_CONTRACT.md section 10, #2055). Authentic is the
@@ -2658,7 +2670,8 @@ const char *player_library_sort_label(PlayerLibrarySort sort);
  * source tree's assets/enhancements folder, NULL for none), as tools/nk_cli.py
  * build-package --experimental-60hz does. A file in the user's data folder comes
  * first, even when it cannot be used. Returns out->available. A showcase demo, a
- * test program or a disc ID that is not a PSP disc ID has none. */
+ * test program or a disc ID that is not a PSP disc ID has none. The folder itself is not
+ * listed: unread_count is set by player_app_refresh_title_enhancements. */
 bool player_read_title_enhancement(const char *user_root, const char *shipped_root,
                                    const GameRecord *game, PlayerTitleEnhancement *out);
 /* The folder of published packages the source tree beside this player ships
@@ -2697,9 +2710,19 @@ bool player_app_set_cheats_session(PlayerApp *app, const char *file);
    usable one (PlayerTitleEnhancement.cull_available). Authentic and Enhanced never. */
 bool player_app_title_cull_on(const PlayerApp *app, int game_index);
 /* Why the title's culling package cannot be used while player_app_title_cull_on asks for it
-   (PlayerTitleEnhancement.cull_problem), so the title page names it; "" when the part is off,
-   the package is usable, or the title has no culling package file. */
+   (PlayerTitleEnhancement.cull_problem, or cull_conflict while the 60 FPS game logic is on
+   too), so the title page names it; "" when the part is off, the package is usable, or the
+   title has no culling package file. */
 const char *player_app_title_cull_problem(const PlayerApp *app, int game_index);
+/* What the title page says about package files for this game that are not used and that no
+   other line there names: a package that cannot be used, or a file Nakagawa does not read.
+   Empty when there is nothing to say. PLAYER_PACKAGE_NOTICE_CAP holds the longest. */
+#define PLAYER_PACKAGE_NOTICE_CAP 900
+void player_app_title_package_notice(const PlayerApp *app, int game_index, char *out, size_t cap);
+/* Why an Ace-only switch does nothing in this game although it is in Ace with a usable
+   package: the game's own package does not declare it. "" when the switch works, is not a
+   package's, or the game is not in Ace. */
+const char *player_app_title_part_missing(const PlayerApp *app, int game_index, int part);
 /* The title's selected build carries its timing package, so its launch runs with the 60 FPS
    game logic (player_play_config_session's logic_60_package): an enhanced build that is not
    the culling package alone (GameRecord.enhancement_hook_only). */
@@ -2845,8 +2868,8 @@ void player_app_cycle_title_part(PlayerApp *app, int game_index, int part);
 void player_app_enhanced_page_set_part(PlayerApp *app, int part, int value_index);
 /* The title's own value for a part: -1 follows the library. */
 int player_app_title_part(const PlayerApp *app, int game_index, int part);
-/* The package-wait choice is offered when this title is in Ace with a usable package.
-   Only waits declared by the built package can be shortened. */
+/* The package-wait choice is offered when this title is in Ace with a usable package that
+   declares loading waits: only those can be shortened. */
 bool player_app_title_can_choose_short_waits(const PlayerApp *app, int game_index);
 /* The title's "Last session" line from the report under the user data folder; false, with
  * out empty, when there is none. */
