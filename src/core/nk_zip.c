@@ -2004,6 +2004,40 @@ NkZipStatus nk_zip_write_paths(const char *folder, const char *const *paths, siz
     return NK_ZIP_OK;
 }
 
+typedef struct {
+    size_t entries;
+    uint64_t bytes;
+} ZipTreeMeasure;
+
+static NkZipStatus zip_measure_tree_entry(void *ctx, const char *name, const char *path,
+                                          bool folder, NkZipError *err) {
+    ZipTreeMeasure *tree = (ZipTreeMeasure *)ctx;
+    if (++tree->entries > NK_ZIP_MAX_ENTRIES) {
+        return zip_fail(err, NK_ZIP_ERR_TOO_MANY_ENTRIES, name, strlen(name));
+    }
+    if (folder) return NK_ZIP_OK;
+    int64_t size = nk_platform_get_file_size(path);
+    if (size < 0) return zip_fail(err, NK_ZIP_ERR_IO, name, strlen(name));
+    if ((uint64_t)size > NK_ZIP_MAX_TOTAL_BYTES - tree->bytes) {
+        return zip_fail(err, NK_ZIP_ERR_TOO_LARGE, name, strlen(name));
+    }
+    tree->bytes += (uint64_t)size;
+    return NK_ZIP_OK;
+}
+
+NkZipStatus nk_zip_measure_paths(const char *folder, const char *const *paths, size_t count,
+                                 size_t *out_entries, uint64_t *out_bytes, NkZipError *err) {
+    ZipTreeMeasure tree = {0};
+    if (out_entries) *out_entries = 0;
+    if (out_bytes) *out_bytes = 0;
+    if (!zip_paths_ok(folder, paths, count)) return zip_fail(err, NK_ZIP_ERR_ARGUMENT, NULL, 0);
+    NkZipStatus status = zip_visit_paths(folder, paths, count, zip_measure_tree_entry, &tree, err);
+    if (status != NK_ZIP_OK) return status;
+    if (out_entries) *out_entries = tree.entries;
+    if (out_bytes) *out_bytes = tree.bytes;
+    return zip_ok(err);
+}
+
 NkZipStatus nk_zip_paths_digest(const char *folder, const char *const *paths, size_t count,
                                 uint8_t out[32], NkZipError *err) {
     if (!zip_paths_ok(folder, paths, count) || !out) {

@@ -256,6 +256,12 @@ NkZipStatus nk_zip_write_paths(const char *folder, const char *const *paths, siz
                                const char *zip_path, uint16_t dos_date, uint16_t dos_time,
                                size_t *out_entries, uint64_t *out_bytes, NkZipError *err);
 
+/* What nk_zip_write_paths would archive, from the listings and file sizes alone: no file is read
+   and nothing is written. TOO_MANY_ENTRIES or TOO_LARGE, naming the entry that passed the cap,
+   when it would not fit. */
+NkZipStatus nk_zip_measure_paths(const char *folder, const char *const *paths, size_t count,
+                                 size_t *out_entries, uint64_t *out_bytes, NkZipError *err);
+
 /* SHA-256 over the relative paths and contents in writer order, with archive
  * CRC verification. A folder and its archive from nk_zip_write_folder match,
  * and so do the same paths of a folder and their archive from

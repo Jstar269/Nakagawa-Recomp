@@ -650,7 +650,8 @@ SAVES on the title page opens a flow card, 640 px wide, over it (#1883). The eye
 from a folder you pick." One row of buttons follows, wrapping at a larger text size: BACK UP SAVES (`PRIMARY`, off
 with no saves), ADD A SAVE, OPEN SAVE FOLDER on desktop and BACK. Android keeps saves in app-private
 storage, so it omits OPEN SAVE FOLDER. Pressing Right from ADD A SAVE goes straight to BACK. A `BODY_S` line
-under them says what the last action did, in `ready` when it worked. A `LABEL_S` `muted` line counts the backups
+under them says what the last action did, in `ready` when it worked, or in `warning` when a backup left out a
+`PSP/GAME` folder that was too big for it, which the line names (#5625). A `LABEL_S` `muted` line counts the backups
 ("BACKUPS 1-4 OF 9, NEWEST FIRST", or NO BACKUPS YET), then a box lists four at a time, each row its date and time in
 `paper`, what made it (Backed up, Before a restore, Before adding a save, Before a removal, Before play) and its size in `DATA`
 `muted`, and a small RESTORE button that is never the default focus. NEWER and OLDER under the box turn the page.

@@ -3726,8 +3726,10 @@ static void player_ui_saves_op(PlayerUiNk *player, PlayerApp *app, int index, un
         player->saves_first = 0u;
         player_ui_saves_reload(player, app, index);
         if (result == PLAYER_SAVES_DONE) {
-            player_ui_saves_status(player, PLAYER_UI_NOTE_DONE,
-                                   NK_UI_STR(ADAPTER_SAVES_BACKUP_SUCCESS));
+            (void)snprintf(text, sizeof(text), "%s%s%s", NK_UI_STR(ADAPTER_SAVES_BACKUP_SUCCESS),
+                           error[0] != '\0' ? " " : "", error);
+            player_ui_saves_status(player, error[0] != '\0' ? PLAYER_UI_NOTE_WARNING
+                                                             : PLAYER_UI_NOTE_DONE, text);
         } else if (result == PLAYER_SAVES_NOTHING) {
             player_ui_saves_status(player, PLAYER_UI_NOTE_NEUTRAL,
                                    NK_UI_STR(ADAPTER_SAVES_NONE_TO_BACK_UP));

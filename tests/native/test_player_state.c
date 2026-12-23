@@ -16107,6 +16107,107 @@ static void test_saves_restore_keeps_each_date(void) {
     printf("PASS: saves: a restore keeps the date of each save, and an older backup restores\n");
 }
 
+/* Records that the game wrote `path` on the stick, as the runtime does. */
+static void stick_test_claim(const NkMemstickPaths *paths, const char *disc, const char *path) {
+    char file[NK_MAX_PATH];
+    NkMemstickClaims claims;
+    bool added = false;
+    int os_error = 0;
+    assert(nk_memstick_claims_file(paths->saves, disc, file));
+    if (nk_memstick_claims_read_file(file, &claims, NULL, 0u) != NK_MEMSTICK_CLAIMS_OK) {
+        assert(nk_memstick_claims_init(&claims, disc));
+    }
+    assert(nk_memstick_claims_add_path(&claims, path, &added) == NK_MEMSTICK_CLAIMS_OK && added);
+    assert(nk_memstick_claims_write_file(file, &claims, &os_error) == NK_MEMSTICK_CLAIMS_OK);
+    nk_memstick_claims_free(&claims);
+}
+
+/* A file one byte longer than a backup may hold, written at its end alone, so a file system with
+   sparse files stores next to nothing. */
+static void stick_test_big_file(const char *root, const char *relative) {
+    char path[NK_MAX_PATH * 3];
+    stick_test_file(root, relative, "");
+    stick_test_path(path, sizeof(path), root, relative);
+    FILE *file = nk_fopen_utf8(path, "rb+");
+    assert(file && nk_fseek64(file, (int64_t)NK_ZIP_MAX_TOTAL_BYTES, SEEK_SET) == 0 &&
+           fputc('x', file) == 'x' && fclose(file) == 0);
+}
+
+/* #5625: a data install of more than 512 MB in PSP/GAME stopped every backup of the game, its
+   small saves included, and with it Restore, a replacing Add a save and Remove with saves. Now the
+   saves are backed up, and what doesn't fit is left out, named and never deleted. */
+static void test_saves_beside_a_big_install(void) {
+    StickFixture s;
+    PlayerApp *app;
+    char save[96], backup[NK_MAX_PATH], small[NK_MAX_PATH], kept[NK_MAX_PATH];
+    char error[NK_MAX_PATH * 2 + 512], expected[256];
+    static const char *const installed = "PSP/GAME/SVG05625INST/DATA.BIN";
+    static const char *const addon = "PSP/GAME/SVG05625ADD/ADD.BIN";
+    stick_fixture_make(&s, "SVG05625");
+    app = s.app;
+    snprintf(save, sizeof(save), "%s/DATA.BIN", s.own);
+    stick_test_file(s.paths.stick, addon, "small add-on");
+    stick_test_claim(&s.paths, "SVG05625", "PSP/GAME/SVG05625ADD");
+    stick_test_file(s.paths.stick, installed, "small install");
+    stick_test_claim(&s.paths, "SVG05625", "PSP/GAME/SVG05625INST");
+
+    /* What fits goes along, as before. */
+    assert(player_app_back_up_saves(app, 0, "20261223-110000", PLAYER_SAVE_BACKUP_MANUAL, small,
+                                    sizeof(small), error, sizeof(error)) == PLAYER_SAVES_DONE);
+    assert(error[0] == '\0' && stick_test_zip_text(small, installed, "small install"));
+
+    stick_test_big_file(s.paths.stick, installed);
+    snprintf(expected, sizeof(expected), NK_UI_STR(ADAPTER_SAVES_LEFT_OUT_FORMAT),
+             "PSP/GAME/SVG05625INST");
+    PlayerSavesResult result = player_app_back_up_saves(
+        app, 0, "20261223-110100", PLAYER_SAVE_BACKUP_MANUAL, backup, sizeof(backup), error,
+        sizeof(error));
+    if (result != PLAYER_SAVES_DONE) fprintf(stderr, "big install: %s\n", error);
+    assert(result == PLAYER_SAVES_DONE && strcmp(error, expected) == 0);
+    assert(stick_test_zip_text(backup, save, "own old"));
+    assert(stick_test_zip_text(backup, addon, "small add-on"));
+    assert(stick_test_zip_count(backup, "PSP/GAME/SVG05625INST") == 0u);
+
+    /* Restore puts the save back and leaves the install where it is. */
+    stick_test_file(s.paths.stick, save, "changed");
+    assert(player_app_restore_saves(app, 0, backup, "20261223-110200", kept, sizeof(kept), error,
+                                    sizeof(error)) == PLAYER_SAVES_DONE);
+    assert(stick_test_has_text(s.paths.stick, save, "own old"));
+    assert(!stick_test_missing(s.paths.stick, installed));
+    /* A backup that holds the install replaces it: the big one goes to Kept copies, whole. */
+    assert(player_app_restore_saves(app, 0, small, "20261223-110300", kept, sizeof(kept), error,
+                                    sizeof(error)) == PLAYER_SAVES_DONE);
+    assert(stick_test_has_text(s.paths.stick, installed, "small install"));
+    assert(!stick_test_missing(kept, installed));
+
+    /* Saves that are too big themselves: refused, naming the save and what to do. */
+    char big_save[96];
+    snprintf(big_save, sizeof(big_save), "%s/BIG.BIN", s.own_new);
+    stick_test_big_file(s.paths.stick, big_save);
+    assert(player_app_back_up_saves(app, 0, "20261223-110400", PLAYER_SAVE_BACKUP_MANUAL, backup,
+                                    sizeof(backup), error, sizeof(error)) == PLAYER_SAVES_FAILED);
+    snprintf(expected, sizeof(expected), NK_UI_STR(ADAPTER_SAVES_TOO_BIG_FORMAT), s.own_new);
+    assert(strcmp(error, expected) == 0 && backup[0] == '\0');
+    assert(!player_app_remove_game_and_data(app, 0, PLAYER_REMOVE_ALSO_SAVES, error,
+                                            sizeof(error)));
+    assert(strstr(error, expected) != NULL && !stick_test_missing(s.paths.stick, big_save));
+    stick_test_file(s.paths.stick, big_save, "small again");
+
+    /* Remove with saves: what the backup holds goes, the big install stays and is named. */
+    stick_test_big_file(s.paths.stick, installed);
+    assert(player_app_remove_game_and_data(app, 0, PLAYER_REMOVE_ALSO_SAVES, error,
+                                           sizeof(error)));
+    assert(app->game_count == 1);
+    assert(stick_test_missing(s.paths.stick, s.own) && stick_test_missing(s.paths.stick, s.own_new));
+    assert(stick_test_missing(s.paths.stick, "PSP/GAME/SVG05625ADD"));
+    assert(!stick_test_missing(s.paths.stick, installed));
+    snprintf(expected, sizeof(expected), NK_UI_STR(REMOVE_SAVES_STICK_TOO_BIG_FORMAT),
+             "PSP/GAME/SVG05625INST");
+    assert(strstr(app->library_notice, expected) != NULL && strstr(error, expected) != NULL);
+    stick_fixture_free(&s);
+    printf("PASS: saves: a game with a big install is backed up, restored and removed\n");
+}
+
 /* #3511: another game's own save stays even when there are no shared or unclaimed
    saves to report. Use a separate title for each case so its backups start empty. */
 static void test_remove_stick_notice(const char *disc, bool shared, bool unclaimed) {
@@ -32747,12 +32848,26 @@ static void test_automatic_launch_save_backups_shared_stick(const char *self) {
     assert(saves_test_entries_containing(backups, "-before-launch") == 2u);
     puts("AUTO_SAVE_BACKUP shared stick: unchanged units and another game's change PASS");
 
+    /* #5625: a data install the game made, however it changes, never makes or fills a snapshot. */
+    stick_test_file(paths.stick, "PSP/GAME/AUTOINST/DATA.BIN", "installed from the disc");
+    stick_test_claim(&paths, entry.disc_id, "PSP/GAME/AUTOINST");
+    {
+        PlayerSaveUnitSummary units;
+        (void)player_app_list_save_units(app, index, NULL, 0u, &units);
+        assert(units.unit_count == 2u);
+    }
+    saves_test_launch(app, paths.stick);
+    assert(!app->save_backup_failed);
+    assert(saves_test_entries_containing(backups, "-before-launch") == 2u);
+    puts("AUTO_SAVE_BACKUP shared stick: a data install makes no snapshot PASS");
+
     /* A changed unit again makes one, and the snapshot restores through the Saves page. */
     stick_test_file(paths.stick, own_file, "third");
     saves_test_launch(app, paths.stick);
     assert(!app->save_backup_failed);
     assert(saves_test_entries_containing(backups, "-before-launch") == 3u);
     assert(player_app_list_save_backups(app, index, list, 4, NULL) == 3u);
+    assert(stick_test_zip_count(list[0].path, "PSP/GAME") == 0u);
     stick_test_file(paths.stick, own_file, "after the launch");
     char kept[NK_MAX_PATH], error[384];
     assert(player_app_restore_saves(app, index, list[0].path, "20260101-000003", kept,
@@ -33350,6 +33465,7 @@ int main(int argc, char **argv) {
 #endif
     test_saves_on_a_ready_shared_stick();
     test_saves_restore_keeps_each_date();
+    test_saves_beside_a_big_install();
     test_remove_stick_notice("SVS03511", true, false);
     test_remove_stick_notice("SVU03511", false, true);
     test_remove_stick_notice("SVZ03511", false, false);
