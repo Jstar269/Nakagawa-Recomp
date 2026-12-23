@@ -275,6 +275,8 @@ struct PlayerUiNk {
     char reset_folders[PLAYER_UI_RESET_FOLDERS][NK_MAX_PATH];
     size_t reset_folder_count;
     bool reset_folders_ready;
+    char reset_size[32];
+    char reset_extra_size[32];
     /* Bundled project licence documents present on disk, cached while on VIEW_PREREQ_ABOUT. */
     bool bundled_license_docs[PLAYER_UI_LICENSE_DOC_COUNT];
     bool bundled_license_docs_ready;
@@ -1703,7 +1705,22 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
         case VIEW_UPDATES: model.page = PLAYER_UI_SETTINGS_PAGE_UPDATES; break;
         case VIEW_PROBLEM_REPORT: model.page = PLAYER_UI_SETTINGS_PAGE_PROBLEM_REPORT; break;
         case VIEW_CONFIRM_FACTORY_RESET:
-            model.page = PLAYER_UI_SETTINGS_PAGE_FACTORY_RESET;
+            model.page = app->factory_delete_asked ? PLAYER_UI_SETTINGS_PAGE_FACTORY_DELETE
+                                                   : PLAYER_UI_SETTINGS_PAGE_FACTORY_RESET;
+            model.factory_delete_extra = app->factory_delete_extra;
+            model.factory_delete_size = model.factory_delete_extra_size =
+                app->factory_delete_size == PLAYER_FACTORY_DELETE_MEASURING
+                    ? NK_UI_STR(SETTINGS_MEASURING) : NK_UI_STR(SETTINGS_UNKNOWN);
+            if (app->factory_delete_size == PLAYER_FACTORY_DELETE_MEASURED) {
+                scr_flow_bytes(player->reset_size, sizeof(player->reset_size),
+                               app->factory_delete_bytes +
+                                   (app->factory_delete_extra ? app->factory_delete_extra_bytes
+                                                              : 0u));
+                scr_flow_bytes(player->reset_extra_size, sizeof(player->reset_extra_size),
+                               app->factory_delete_extra_bytes);
+                model.factory_delete_size = player->reset_size;
+                model.factory_delete_extra_size = player->reset_extra_size;
+            }
             if (!player->reset_folders_ready) {
                 player->reset_folder_count = player_app_factory_reset_folders(
                     app, player->reset_folders, PLAYER_UI_RESET_FOLDERS);
@@ -2739,6 +2756,8 @@ static unsigned player_ui_flow_screen(const PlayerApp *app) {
                     : (unsigned)CALIBRATION_STAGE_INACTIVE;
             break;
         case VIEW_UPDATES: screen += (unsigned)app->update.phase; break;
+        /* The second question opens with the focus on Back, never on the button under it. */
+        case VIEW_CONFIRM_FACTORY_RESET: screen += app->factory_delete_asked ? 1u : 0u; break;
         case VIEW_PROBLEM_REPORT: screen += (unsigned)app->report.phase; break;
         default: break;
     }

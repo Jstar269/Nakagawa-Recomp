@@ -711,6 +711,7 @@ typedef enum {
     PLAYER_UI_SETTINGS_PAGE_FONTS,
     PLAYER_UI_SETTINGS_PAGE_UPDATES,      /* VIEW_UPDATES: check for updates */
     PLAYER_UI_SETTINGS_PAGE_FACTORY_RESET, /* VIEW_CONFIRM_FACTORY_RESET */
+    PLAYER_UI_SETTINGS_PAGE_FACTORY_DELETE, /* the same view, asking the second question */
     PLAYER_UI_SETTINGS_PAGE_ACCESSIBILITY, /* VIEW_ACCESSIBILITY_SETTINGS */
     PLAYER_UI_SETTINGS_PAGE_ACE,           /* VIEW_ACE_SETTINGS */
     PLAYER_UI_SETTINGS_PAGE_PROBLEM_REPORT, /* VIEW_PROBLEM_REPORT */
@@ -776,6 +777,9 @@ typedef enum {
     PLAYER_UI_SETTINGS_OPEN_RELEASE_PAGE,  /* the release page, in the browser */
     PLAYER_UI_SETTINGS_OPEN_FACTORY_RESET, /* the factory reset check */
     PLAYER_UI_SETTINGS_FACTORY_RESET,      /* move the user data aside and start afresh */
+    PLAYER_UI_SETTINGS_OPEN_FACTORY_DELETE,  /* the second question: delete it instead (#4318) */
+    PLAYER_UI_SETTINGS_TOGGLE_FACTORY_DELETE_EXTRA, /* its box: logs and disc images too */
+    PLAYER_UI_SETTINGS_FACTORY_DELETE,       /* its answer: delete the user data, start afresh */
     PLAYER_UI_SETTINGS_PSP_FONTS,          /* find a connected PSP's fonts and import them */
     PLAYER_UI_SETTINGS_OPEN_ACCESSIBILITY,
     PLAYER_UI_SETTINGS_CYCLE_INTERFACE_SIZE, /* Automatic, 100, 125, 150, 200% */
@@ -1141,9 +1145,15 @@ typedef struct {
     size_t font_line_count;
     const char *font_message;
     PlayerUiNoteKind font_message_kind;
-    /* Factory reset (VIEW_CONFIRM_FACTORY_RESET): the folders that move aside */
+    /* Factory reset (VIEW_CONFIRM_FACTORY_RESET): the folders that move aside, or that the
+       second question deletes */
     const char *reset_folders[PLAYER_UI_RESET_FOLDERS];
     size_t reset_folder_count;
+    /* The second question: its box, what the reset frees and what the box adds. The sizes are
+       words ("Measuring…") while they are not known. */
+    bool factory_delete_extra;
+    const char *factory_delete_size;
+    const char *factory_delete_extra_size;
     int font_own_count;
     const char *font_disc_title;    /* the selected added disc, or NULL */
     bool font_details;
@@ -1645,7 +1655,7 @@ enum {
     PLAYER_UI_ID_QUEUE_DOWN_BASE = 0x4A20u,           /* + the row on this page */
     PLAYER_UI_ID_QUEUE_REMOVE_BASE = 0x4A30u,         /* + the row on this page */
     PLAYER_UI_ID_SETTINGS_FACTORY_RESET = 0x4529u,    /* Settings: opens the check */
-    PLAYER_UI_ID_SETTINGS_CONFIRM_RESET = 0x452Au,    /* the check's Reset button */
+    PLAYER_UI_ID_SETTINGS_CONFIRM_RESET = 0x452Au,    /* the check's Reset and keep a backup */
     PLAYER_UI_ID_SETTINGS_PSP_FONTS = 0x452Bu,        /* Settings > PSP fonts: from a PSP */
     PLAYER_UI_ID_SETTINGS_ACCESSIBILITY = 0x452Cu,    /* Settings: opens Accessibility */
     PLAYER_UI_ID_SETTINGS_INTERFACE_SIZE = 0x452Du,
@@ -1713,6 +1723,9 @@ enum {
     PLAYER_UI_ID_SETTINGS_DOC_LICENSE = 0x45BEu,      /* notices: open bundled LICENSE (#4642) */
     PLAYER_UI_ID_SETTINGS_DOC_NOTICE = 0x45BFu,       /* notices: open bundled NOTICE.md */
     PLAYER_UI_ID_SETTINGS_DOC_CREDITS = 0x45C1u,      /* notices: open bundled CREDITS.md */
+    PLAYER_UI_ID_SETTINGS_FACTORY_DELETE = 0x45C2u,   /* the check's Reset and delete everything */
+    PLAYER_UI_ID_SETTINGS_DELETE_EXTRA = 0x45C3u,     /* the second question's box */
+    PLAYER_UI_ID_SETTINGS_CONFIRM_DELETE = 0x45C4u,   /* the second question's Delete everything */
     PLAYER_UI_ID_CONTROLLER_BUTTON_BASE = 0x4600u,   /* + the control, 0-18 */
     PLAYER_UI_ID_CONTROLLER_DEADZONE_DOWN = 0x4621u,
     PLAYER_UI_ID_CONTROLLER_DEADZONE_UP = 0x4622u,

@@ -1444,6 +1444,10 @@ static void player_go_back(PlayerApp *app, SDL_Window *window, bool *running,
         player_app_back_from_build(app);
     } else if (app->active_view == VIEW_CONFIRM_REMOVE_TOOLS) {
         player_app_set_view(app, VIEW_BUILD_CACHE);
+    } else if (app->active_view == VIEW_CONFIRM_FACTORY_RESET) {
+        /* From the second question, back to the choice. */
+        player_app_set_view(app, app->factory_delete_asked ? VIEW_CONFIRM_FACTORY_RESET
+                                                           : VIEW_SETTINGS);
     } else if (app->active_view == VIEW_CHEAT_DB || app->active_view == VIEW_CHEAT_DB_BUSY ||
                app->active_view == VIEW_CHEAT_DB_CONFIRM) {
         player_cheat_db_close(app);
@@ -1462,7 +1466,6 @@ static void player_go_back(PlayerApp *app, SDL_Window *window, bool *running,
     } else if (app->active_view == VIEW_PREREQ_ABOUT ||
                app->active_view == VIEW_BUILD_CACHE ||
                app->active_view == VIEW_UPDATES ||
-               app->active_view == VIEW_CONFIRM_FACTORY_RESET ||
                app->active_view == VIEW_ONLINE_SETTINGS ||
                app->active_view == VIEW_ACCESSIBILITY_SETTINGS ||
                app->active_view == VIEW_PROBLEM_REPORT) {
@@ -3274,6 +3277,8 @@ static void player_ui_settings_apply(PlayerApp *app, PlayerUiSettingsOp op, size
                 player_app_close_achievements_sign_in(app);
             } else if (app->active_view == VIEW_PREREQ_ABOUT && app->license_doc.open) {
                 player_app_close_license_document(app);
+            } else if (app->active_view == VIEW_CONFIRM_FACTORY_RESET && app->factory_delete_asked) {
+                player_app_set_view(app, VIEW_CONFIRM_FACTORY_RESET);
             } else player_app_set_view(app, VIEW_SETTINGS);
             break;
         case PLAYER_UI_SETTINGS_OPEN_ONLINE_PLAY: player_online_play_open_page(app); break;
@@ -3342,6 +3347,13 @@ static void player_ui_settings_apply(PlayerApp *app, PlayerUiSettingsOp op, size
             break;
         /* The event loop runs the reset: it owns the background jobs. */
         case PLAYER_UI_SETTINGS_FACTORY_RESET: app->request_factory_reset = true; break;
+        case PLAYER_UI_SETTINGS_OPEN_FACTORY_DELETE: player_app_open_factory_delete(app); break;
+        case PLAYER_UI_SETTINGS_TOGGLE_FACTORY_DELETE_EXTRA:
+            player_app_toggle_factory_delete_extra(app);
+            break;
+        case PLAYER_UI_SETTINGS_FACTORY_DELETE:
+            app->request_factory_delete = app->factory_delete_asked;
+            break;
         case PLAYER_UI_SETTINGS_OPEN_BUILD_CACHE: player_app_set_view(app, VIEW_BUILD_CACHE); break;
         case PLAYER_UI_SETTINGS_TOGGLE_SHARE_LIBRARIES:
             player_app_toggle_share_system_libraries(app);
@@ -4934,6 +4946,10 @@ typedef struct {
     char runtime_root[NK_MAX_PATH];
     bool build, covers;
     char shared_size[32], tools_size[32], cover_size[32];
+    /* The factory reset's second question (#4318): its folders, NULL for the other sizes. */
+    PlayerFactoryDeletePlan *plan;
+    bool plan_measured;
+    uint64_t plan_bytes, plan_extra_bytes;
 } PlayerStorageJob;
 
 typedef struct {
@@ -5068,6 +5084,10 @@ static void player_storage_measure(PlayerStorageJob *job, const char *root, cons
     nk_cover_art_format_size(walk.bytes, label, 32);
 }
 
+static bool player_storage_cancelled(void *context) {
+    return SDL_GetAtomicInt((SDL_AtomicInt *)context) != 0;
+}
+
 static int SDLCALL player_storage_worker(void *context) {
     PlayerStorageJob *job = context;
     char data[NK_MAX_PATH], root[NK_MAX_PATH];
@@ -5082,17 +5102,46 @@ static int SDLCALL player_storage_worker(void *context) {
         player_storage_measure(job, root, "cache/shared-libraries", job->shared_size);
         player_storage_measure(job, root, "prerequisites", job->tools_size);
     }
+    if (job->plan) {
+        job->plan_measured = player_factory_delete_plan_measure(
+            job->plan, player_storage_cancelled, &job->cancel, &job->plan_bytes,
+            &job->plan_extra_bytes);
+    }
     SDL_SetAtomicInt(&job->done, 1);
     return 0;
 }
 
-/* One worker, with requests coalesced separately for cover downloads and
-   builds. A new request invalidates that part of an in-flight measurement. */
+/* Stops the measurement and waits for it: it lists the folders a reset moves, and Windows
+   refuses to move a folder that is being listed. */
+static void player_storage_stop(PlayerStorageJob *job) {
+    if (job->thread) {
+        SDL_SetAtomicInt(&job->cancel, 1);
+        SDL_WaitThread(job->thread, NULL);
+        job->thread = NULL;
+    }
+    player_factory_delete_plan_free(job->plan);
+    job->plan = NULL;
+}
+
+/* One worker, with requests coalesced separately for cover downloads,
+   builds and the factory reset. A new request invalidates that part of an
+   in-flight measurement. */
 static void player_storage_tick(PlayerApp *app, PlayerStorageJob *job) {
     if (job->thread) {
+        /* The question it was for is closed, or asked again. */
+        if (job->plan && (!app->factory_delete_asked || app->measure_factory_delete))
+            SDL_SetAtomicInt(&job->cancel, 1);
         if (!SDL_GetAtomicInt(&job->done)) return;
         SDL_WaitThread(job->thread, NULL);
         job->thread = NULL;
+        if (job->plan && app->factory_delete_asked && !app->measure_factory_delete) {
+            app->factory_delete_size = job->plan_measured ? PLAYER_FACTORY_DELETE_MEASURED
+                                                          : PLAYER_FACTORY_DELETE_UNKNOWN;
+            app->factory_delete_bytes = job->plan_bytes;
+            app->factory_delete_extra_bytes = job->plan_extra_bytes;
+        }
+        player_factory_delete_plan_free(job->plan);
+        job->plan = NULL;
         if (job->build && !app->measure_build_storage) {
             memcpy(app->shared_cache_size_label, job->shared_size, sizeof(job->shared_size));
             memcpy(app->tools_size_label, job->tools_size, sizeof(job->tools_size));
@@ -5103,12 +5152,23 @@ static void player_storage_tick(PlayerApp *app, PlayerStorageJob *job) {
             app->cover_storage_measuring = false;
         }
     }
-    if (app->active_view != VIEW_BUILD_CACHE ||
-        (!app->measure_build_storage && !app->measure_cover_storage)) return;
+    bool reset_sizes = app->factory_delete_asked && app->measure_factory_delete;
+    if (!reset_sizes &&
+        (app->active_view != VIEW_BUILD_CACHE ||
+         (!app->measure_build_storage && !app->measure_cover_storage))) return;
     memset(job, 0, sizeof(*job));
-    job->build = app->measure_build_storage;
-    job->covers = app->measure_cover_storage;
-    app->measure_build_storage = app->measure_cover_storage = false;
+    if (reset_sizes) {
+        app->measure_factory_delete = false;
+        job->plan = player_app_factory_delete_plan(app);
+        if (!job->plan) {
+            app->factory_delete_size = PLAYER_FACTORY_DELETE_UNKNOWN;
+            return;
+        }
+    } else {
+        job->build = app->measure_build_storage;
+        job->covers = app->measure_cover_storage;
+        app->measure_build_storage = app->measure_cover_storage = false;
+    }
     memcpy(job->runtime_root, app->runtime_root, sizeof(job->runtime_root));
     job->thread = SDL_CreateThread(player_storage_worker, "nakagawa-storage", job);
     if (!job->thread) {
@@ -5119,6 +5179,11 @@ static void player_storage_tick(PlayerApp *app, PlayerStorageJob *job) {
         if (job->covers) {
             app->cover_art_cache_size_label[0] = '\0';
             app->cover_storage_measuring = false;
+        }
+        if (job->plan) {
+            app->factory_delete_size = PLAYER_FACTORY_DELETE_UNKNOWN;
+            player_factory_delete_plan_free(job->plan);
+            job->plan = NULL;
         }
     }
 }
@@ -10244,8 +10309,10 @@ static void player_frame_render(PlayerRun *run) {
         /* The inline fallback can fail before launch_begin takes the choices. */
         player_app_discard_launch_request(app);
     }
-    if (app->request_factory_reset) {
-        app->request_factory_reset = false;
+    if (app->request_factory_reset || app->request_factory_delete) {
+        const bool deletes = app->request_factory_delete;
+        app->request_factory_reset = app->request_factory_delete = false;
+        player_storage_stop(&run->storage);
         /* Cancelled, never joined here; a batch still writing its last PNG
            holds the cache mutex, and the reset waits for it like any worker. */
         player_cover_art_retire(&run->cover_art);
@@ -10259,9 +10326,10 @@ static void player_frame_render(PlayerRun *run) {
             (run->psn_job && !run->psn_job->completion_handled)) {
             /* A worker may still have a file in the user data open. */
             player_app_set_error(app, "FACTORY_RESET_BUSY", "Factory reset has to wait",
-                                 "Nakagawa Recomp is still checking or setting up a "
-                                 "game, or writing a problem report. Wait a moment, "
-                                 "then reset again. Nothing was moved.",
+                                 deletes ? NK_UI_STR(ERROR_FACTORY_DELETE_WORKING_MESSAGE)
+                                         : "Nakagawa Recomp is still checking or setting up a "
+                                           "game, or writing a problem report. Wait a moment, "
+                                           "then reset again. Nothing was moved.",
                                  "Back to settings", VIEW_SETTINGS);
         } else {
             char stamp[32];
@@ -10270,8 +10338,19 @@ static void player_frame_render(PlayerRun *run) {
             if (!local || strftime(stamp, sizeof(stamp), "%Y%m%d-%H%M%S", local) == 0) {
                 snprintf(stamp, sizeof(stamp), "%lld", (long long)now);
             }
-            if (player_app_factory_reset(app, stamp) &&
-                nk_platform_credential_store_available() && !player_ach_credential_delete()) {
+            const bool reset = deletes
+                ? player_app_factory_delete(app, stamp, app->factory_delete_extra)
+                : player_app_factory_reset(app, stamp);
+            if (reset && app->factory_reset_leftover[0] && run->interactive_window &&
+                !app->launch_headless && !player_ui_test_active(&run->ui_test)) {
+                char left[sizeof(app->factory_reset_leftover) + 256];
+                snprintf(left, sizeof(left), NK_UI_STR(ERROR_FACTORY_DELETE_LEFTOVER_FORMAT),
+                         app->factory_reset_leftover);
+                player_host_show_simple_message_box(SDL_MESSAGEBOX_WARNING, "Factory reset", left,
+                                                    run->window);
+            }
+            if (reset && nk_platform_credential_store_available() &&
+                !player_ach_credential_delete()) {
                 const char *message = "Your RetroAchievements sign-in token could not be removed.";
                 fprintf(stderr, "[PLAYER] Factory reset: %s\n", message);
                 if (run->interactive_window && !app->launch_headless &&
@@ -10374,10 +10453,7 @@ static int player_shutdown(PlayerRun *run) {
     player_release_save_folder();
     player_app_finish_content_import(app, false);
     destroy_disc_check_job(&run->disc_check_job);
-    if (run->storage.thread) {
-        SDL_SetAtomicInt(&run->storage.cancel, 1);
-        SDL_WaitThread(run->storage.thread, NULL);
-    }
+    player_storage_stop(&run->storage);
     player_cover_art_shutdown(&run->cover_art);
     if (run->package_status_job) {
         if (run->package_status_job->thread) {
@@ -10442,7 +10518,7 @@ int main(int argc, char *argv[]) {
     nk_disc_chd_register();
     /* Windows (a GUI-subsystem program): the parent console, or player-output.txt in the
        logs folder, unbuffered (#1303). Nothing to do elsewhere. */
-    nk_platform_setup_standard_streams("player-output.txt");
+    nk_platform_setup_standard_streams(PLAYER_OUTPUT_LOG_NAME);
     if (!library_search_hardened) {
         fprintf(stderr, "[PLAYER] Windows refused to limit where DLLs are loaded from "
                         "(SetDefaultDllDirectories); the current folder and PATH may still be "

@@ -6478,6 +6478,10 @@ void player_app_set_view(PlayerApp *app, PlayerView view) {
         app->fonts_page_from_title = false;
         app->fonts_page_details = false;
     }
+    /* The second question, and its tick, are asked afresh each time (#4318). */
+    app->factory_delete_asked = false;
+    app->factory_delete_extra = false;
+    app->measure_factory_delete = false;
     if (view == VIEW_BUILD_CACHE) player_app_request_storage_sizes(app, true, true);
     /* What an action on Build tools and cache reported is for that page and shown once: it goes
        when the player leaves. The removal card hands its result to the page it returns to. */
@@ -12276,35 +12280,343 @@ size_t player_app_factory_reset_folders(const PlayerApp *app, char out[][NK_MAX_
     return kept < cap ? kept : cap;
 }
 
-bool player_app_factory_reset(PlayerApp *app, const char *stamp) {
-    if (!app || !stamp || !stamp[0]) return false;
-    /* A problem report reads and writes in the user data, and a package age scan reads
-       the packages there: either would run on into the moved or the fresh folders. */
-    if (app->is_game_running || app->launch_pending || app->build_session.is_building ||
-        app->prerequisite_job_started || app->prerequisite_fetcher_started ||
-        app->update.phase == PLAYER_UPDATE_CHECKING ||
-        app->update.phase == PLAYER_UPDATE_DOWNLOADING ||
-        app->update.phase == PLAYER_UPDATE_INSTALLING ||
-        app->report.phase == PLAYER_REPORT_PREVIEWING ||
-        app->report.phase == PLAYER_REPORT_CREATING || app->outdated.scan_running) {
-        player_app_set_error(app, "FACTORY_RESET_BUSY", "Factory reset has to wait",
-                             "Stop the game, and let any build, tool download, update or "
-                             "problem report finish, then reset again. Nothing was moved.",
-                             "Back to settings", VIEW_SETTINGS);
-        return false;
-    }
-    if (!player_factory_reset_check_root(app)) return false;
+/* What a reset that deletes leaves where it is, unless the user ticks the box (#4318): the
+   logs, the discs/ and imports/ folders and any other disc image of the library that lies in
+   a folder the reset deletes. `tail` is its path below folders[folder], as it is on disk. */
+typedef struct {
+    size_t folder;
+    char tail[NK_MAX_PATH];
+} PlayerResetStay;
+
+struct PlayerFactoryDeletePlan {
     char folders[PLAYER_FACTORY_RESET_FOLDERS][NK_MAX_PATH];
-    char moved[PLAYER_FACTORY_RESET_FOLDERS][NK_MAX_PATH + 64];
+    size_t folder_count;
+    char logs[NK_MAX_PATH]; /* the logs folder when it is in none of the folders, else "" */
+    PlayerResetStay *stays;
+    size_t stay_count, stay_capacity;
+};
+
+void player_factory_delete_plan_free(PlayerFactoryDeletePlan *plan) {
+    if (!plan) return;
+    free(plan->stays);
+    free(plan);
+}
+
+static size_t player_reset_trimmed_length(const char *path) {
+    size_t n = strlen(path);
+    while (n > 0u && player_report_is_sep(path[n - 1u])) --n;
+    return n;
+}
+
+/* Adds `path` when it lies in one of the folders (real[] holds where each really is) and no
+   stay holds it already. A path elsewhere, or that does not exist, needs nothing. False when
+   out of memory. */
+static bool player_reset_add_stay(PlayerFactoryDeletePlan *plan, char real[][NK_MAX_PATH],
+                                  const char *path) {
+    char actual[NK_MAX_PATH];
+    if (!path[0] || !nk_platform_real_path(path, actual, sizeof(actual))) return true;
+    for (size_t i = 0; i < plan->folder_count; ++i) {
+        if (!player_path_within(actual, real[i]) || player_path_within(real[i], actual)) continue;
+        const char *tail = actual + player_reset_trimmed_length(real[i]);
+        for (size_t j = 0; j < plan->stay_count; ++j) {
+            if (plan->stays[j].folder == i && player_path_within(tail, plan->stays[j].tail))
+                return true;
+        }
+        if (plan->stay_count == plan->stay_capacity) {
+            size_t capacity = plan->stay_capacity ? plan->stay_capacity * 2u : 8u;
+            PlayerResetStay *grown =
+                (PlayerResetStay *)realloc(plan->stays, capacity * sizeof(*grown));
+            if (!grown) return false;
+            plan->stays = grown;
+            plan->stay_capacity = capacity;
+        }
+        PlayerResetStay *stay = &plan->stays[plan->stay_count++];
+        stay->folder = i;
+        snprintf(stay->tail, sizeof(stay->tail), "%s", tail);
+        return true;
+    }
+    return true;
+}
+
+PlayerFactoryDeletePlan *player_app_factory_delete_plan(const PlayerApp *app) {
+    if (!app) return NULL;
+    PlayerFactoryDeletePlan *plan = (PlayerFactoryDeletePlan *)calloc(1, sizeof(*plan));
+    if (!plan) return NULL;
+    char real[PLAYER_FACTORY_RESET_FOLDERS][NK_MAX_PATH];
+    char data[NK_MAX_PATH];
+    char logs[NK_MAX_PATH];
+    bool ok = true;
+    plan->folder_count =
+        player_app_factory_reset_folders(app, plan->folders, PLAYER_FACTORY_RESET_FOLDERS);
+    for (size_t i = 0; i < plan->folder_count && ok; ++i) {
+        ok = nk_platform_real_path(plan->folders[i], real[i], sizeof(real[i]));
+    }
+    if (ok && nk_platform_resolve_path(NK_PATH_LOGS, logs, sizeof(logs))) {
+        size_t before = plan->stay_count;
+        bool holds_folder = false;
+        ok = player_reset_add_stay(plan, real, logs);
+        for (size_t i = 0; i < plan->folder_count; ++i) {
+            if (player_path_within(plan->folders[i], logs)) holds_folder = true;
+        }
+        if (plan->stay_count == before && !holds_folder)
+            snprintf(plan->logs, sizeof(plan->logs), "%s", logs);
+    }
+    if (ok && nk_platform_resolve_app_data_dir(data, sizeof(data))) {
+        static const char *const image_folders[] = {"discs", "imports"};
+        for (size_t i = 0; i < sizeof(image_folders) / sizeof(image_folders[0]) && ok; ++i) {
+            char path[NK_MAX_PATH + 16];
+            snprintf(path, sizeof(path), "%s%c%s", data, nk_platform_path_separator(),
+                     image_folders[i]);
+            ok = player_reset_add_stay(plan, real, path);
+        }
+    }
+    for (int i = 0; i < app->game_count && ok; ++i) {
+        ok = player_reset_add_stay(plan, real, app->games[i].iso_path) &&
+             player_reset_add_stay(plan, real, app->games[i].source_image_path);
+    }
+    if (ok) return plan;
+    player_factory_delete_plan_free(plan);
+    return NULL;
+}
+
+typedef struct {
+    const PlayerFactoryDeletePlan *plan;
+    size_t folder;
+    size_t root_length;
+    char path[NK_MAX_PATH * 2];
+    unsigned depth;
+    NkTreeTally tally;
+    bool (*cancelled)(void *context);
+    void *context;
+} PlayerResetMeasure;
+
+static bool player_reset_measure_entry(const char *name, bool is_dir, void *ctx);
+
+/* Walk 0 is what the reset deletes, walk 1 what stays unless the box is ticked. A folder is
+   listed here down to one folder per game, and further on the way to a stay, so a walk can be
+   cancelled between games. A file met in this listing counts whole, whatever other names it
+   has: hard links are made only inside a game's folder. */
+static bool player_reset_measure_at(PlayerResetMeasure *m, bool is_dir) {
+    const char *tail = m->path + m->root_length;
+    bool holds_stay = false;
+    if (m->cancelled && m->cancelled(m->context)) return false;
+    for (size_t i = 0; i < m->plan->stay_count; ++i) {
+        const PlayerResetStay *stay = &m->plan->stays[i];
+        if (stay->folder != m->folder) continue;
+        if (tail[0] && player_path_within(tail, stay->tail))
+            return nk_platform_tree_tally(&m->tally, m->path, NULL, 1u);
+        if (!tail[0] || player_path_within(stay->tail, tail)) holds_stay = true;
+    }
+    if (is_dir && (m->depth < 2u || holds_stay)) {
+        ++m->depth;
+        bool ok = nk_platform_list_dir(m->path, player_reset_measure_entry, m) &&
+                  !(m->cancelled && m->cancelled(m->context));
+        --m->depth;
+        return ok;
+    }
+    return nk_platform_tree_tally(&m->tally, m->path, NULL, 0u);
+}
+
+static bool player_reset_measure_entry(const char *name, bool is_dir, void *ctx) {
+    PlayerResetMeasure *m = (PlayerResetMeasure *)ctx;
+    size_t length = strlen(m->path);
+    int n = snprintf(m->path + length, sizeof(m->path) - length, "%c%s",
+                     nk_platform_path_separator(), name);
+    bool ok = n > 0 && (size_t)n < sizeof(m->path) - length && player_reset_measure_at(m, is_dir);
+    m->path[length] = '\0';
+    return ok;
+}
+
+/* A file whose other name is outside the walks (the user's own disc image) frees nothing, and
+   one that also stays frees nothing until the box is ticked. */
+static void player_reset_measure_file(uint64_t bytes, uint32_t walks, bool every_name, void *ctx) {
+    uint64_t *totals = (uint64_t *)ctx;
+    if (every_name) totals[(walks & 2u) ? 1u : 0u] += bytes;
+}
+
+bool player_factory_delete_plan_measure(const PlayerFactoryDeletePlan *plan,
+                                        bool (*cancelled)(void *context), void *context,
+                                        uint64_t *bytes, uint64_t *extra_bytes) {
+    if (!plan || !bytes || !extra_bytes) return false;
+    PlayerResetMeasure *m = (PlayerResetMeasure *)calloc(1, sizeof(*m));
+    if (!m) return false;
+    uint64_t totals[2] = {0u, 0u};
+    bool ok = true;
+    m->plan = plan;
+    m->cancelled = cancelled;
+    m->context = context;
+    m->tally.want_links = true;
+    for (size_t i = 0; i < plan->folder_count && ok; ++i) {
+        m->folder = i;
+        m->root_length = player_reset_trimmed_length(plan->folders[i]);
+        snprintf(m->path, sizeof(m->path), "%.*s", (int)m->root_length, plan->folders[i]);
+        ok = player_reset_measure_at(m, true);
+    }
+    if (ok && plan->logs[0]) ok = nk_platform_tree_tally(&m->tally, plan->logs, NULL, 1u);
+    if (ok) {
+        nk_platform_tree_tally_files(&m->tally, player_reset_measure_file, totals);
+        *bytes = totals[0];
+        *extra_bytes = totals[1];
+    }
+    nk_platform_tree_tally_free(&m->tally);
+    free(m);
+    return ok;
+}
+
+/* Renaming or deleting a link leaves what it leads to, so a reset that deletes refuses one. */
+static bool player_factory_delete_check_links(PlayerApp *app) {
+    char folders[PLAYER_FACTORY_RESET_FOLDERS][NK_MAX_PATH];
     size_t count = player_app_factory_reset_folders(app, folders, PLAYER_FACTORY_RESET_FOLDERS);
     for (size_t i = 0; i < count; ++i) {
-        /* A backup from an earlier reset in the same second keeps its name. */
-        int written = snprintf(moved[i], sizeof(moved[i]), "%s-backup-%s", folders[i], stamp);
+        uint64_t size = 0u;
+        if (nk_platform_inspect_entry(folders[i], &size) == NK_ENTRY_DIRECTORY) continue;
+        char details[NK_MAX_PATH + 32];
+        snprintf(details, sizeof(details), NK_UI_STR(ERROR_FACTORY_RESET_FOLDER_FORMAT),
+                 folders[i]);
+        player_app_set_error_with_details(app, "FACTORY_RESET_UNVERIFIED_ROOT",
+                                          NK_UI_STR(ERROR_FACTORY_DELETE_LINK_TITLE),
+                                          NK_UI_STR(ERROR_FACTORY_DELETE_LINK_MESSAGE),
+                                          details, "Back to settings", VIEW_SETTINGS);
+        return false;
+    }
+    return true;
+}
+
+void player_app_open_factory_delete(PlayerApp *app) {
+    if (!app || !player_factory_reset_check_root(app) || !player_factory_delete_check_links(app))
+        return;
+    player_app_set_view(app, VIEW_CONFIRM_FACTORY_RESET);
+    app->factory_delete_asked = true;
+    app->measure_factory_delete = true;
+    app->factory_delete_size = PLAYER_FACTORY_DELETE_MEASURING;
+}
+
+void player_app_toggle_factory_delete_extra(PlayerApp *app) {
+    if (app && app->factory_delete_asked) app->factory_delete_extra = !app->factory_delete_extra;
+}
+
+/* Names something the reset could not delete, one path a line. */
+static void player_factory_reset_leftover(PlayerApp *app, const char *path) {
+    size_t used = strlen(app->factory_reset_leftover);
+    snprintf(app->factory_reset_leftover + used, sizeof(app->factory_reset_leftover) - used,
+             "%s%s", used ? "\n" : "", path);
+    player_dev_log_add(app, "settings", "factory reset: could not delete %s", path);
+    fprintf(stderr, "[PLAYER] Factory reset: could not delete %s\n", path);
+}
+
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+static unsigned s_factory_reset_fail_delete_at;
+static unsigned s_factory_reset_fail_stay_at;
+
+void player_factory_reset_test_fail(unsigned delete_nth, unsigned stay_nth) {
+    s_factory_reset_fail_delete_at = delete_nth;
+    s_factory_reset_fail_stay_at = stay_nth;
+}
+
+static bool player_factory_reset_remove_tree(const char *path) {
+    if (s_factory_reset_fail_delete_at != 0u && --s_factory_reset_fail_delete_at == 0u) return false;
+    return nk_platform_remove_tree(path, NULL);
+}
+
+static bool player_factory_reset_put_back(const char *from, const char *to) {
+    if (s_factory_reset_fail_stay_at != 0u && --s_factory_reset_fail_stay_at == 0u) return false;
+    return nk_platform_path_missing(to) && nk_rename_utf8(from, to) == 0;
+}
+#else
+static bool player_factory_reset_remove_tree(const char *path) {
+    return nk_platform_remove_tree(path, NULL);
+}
+
+static bool player_factory_reset_put_back(const char *from, const char *to) {
+    return nk_platform_path_missing(to) && nk_rename_utf8(from, to) == 0;
+}
+#endif
+
+typedef struct {
+    PlayerApp *app;
+    const char *folder;
+} PlayerResetLogs;
+
+/* One entry of the logs folder. The player's own output file can still be open (Windows): the
+   fresh copy starts it empty. */
+static bool player_factory_reset_delete_log(const char *name, void *ctx) {
+    PlayerResetLogs *logs = (PlayerResetLogs *)ctx;
+    char path[NK_MAX_PATH * 2];
+    int n = snprintf(path, sizeof(path), "%s%c%s", logs->folder, nk_platform_path_separator(), name);
+    if ((n <= 0 || (size_t)n >= sizeof(path) || !player_factory_reset_remove_tree(path)) &&
+        strcmp(name, PLAYER_OUTPUT_LOG_NAME) != 0) {
+        player_factory_reset_leftover(logs->app, path);
+    }
+    return true;
+}
+
+static bool player_factory_reset_delete_log_entry(const char *name, bool is_dir, void *ctx) {
+    (void)is_dir;
+    return player_factory_reset_delete_log(name, ctx);
+}
+
+/* Deletes the folders the reset moved to `moved`, once everything that stays is back in its
+   place. A folder that something could not be put back from is not deleted. */
+static void player_factory_reset_delete_moved(PlayerApp *app, const PlayerFactoryDeletePlan *plan,
+                                              char moved[][NK_MAX_PATH + 64], bool extra) {
+    bool holds_stay[PLAYER_FACTORY_RESET_FOLDERS] = {false};
+    for (size_t i = 0; i < plan->stay_count && !extra; ++i) {
+        const PlayerResetStay *stay = &plan->stays[i];
+        char from[NK_MAX_PATH * 2 + 64];
+        char to[NK_MAX_PATH * 2];
+        char parent[NK_MAX_PATH * 2];
+        snprintf(from, sizeof(from), "%s%s", moved[stay->folder], stay->tail);
+        snprintf(to, sizeof(to), "%.*s%s",
+                 (int)player_reset_trimmed_length(plan->folders[stay->folder]),
+                 plan->folders[stay->folder], stay->tail);
+        if (nk_platform_path_missing(from)) continue;
+        if (!player_path_parent_folder(to, parent, sizeof(parent)) ||
+            !nk_platform_mkdir_p(parent) || !player_factory_reset_put_back(from, to)) {
+            holds_stay[stay->folder] = true;
+            fprintf(stderr, "[PLAYER] Factory reset: could not put back %s\n", to);
+        }
+    }
+    for (size_t i = 0; i < plan->folder_count; ++i) {
+        if (holds_stay[i] || !player_factory_reset_remove_tree(moved[i])) {
+            player_factory_reset_leftover(app, moved[i]);
+        } else {
+            printf("[PLAYER] Factory reset: deleted %s\n", plan->folders[i]);
+        }
+    }
+    uint64_t size = 0u;
+    if (extra && plan->logs[0] &&
+        nk_platform_inspect_entry(plan->logs, &size) == NK_ENTRY_DIRECTORY) {
+        PlayerResetLogs logs = {app, plan->logs};
+        if (!nk_platform_list_dir_report_skipped(plan->logs, player_factory_reset_delete_log_entry,
+                                                 player_factory_reset_delete_log, &logs)) {
+            player_factory_reset_leftover(app, plan->logs);
+        }
+        (void)nk_platform_remove_empty_dir(plan->logs);
+    }
+}
+
+/* The one reset behind both choices: the folders move aside together or not at all, and only
+   then does a reset with `plan` delete them. */
+static bool player_factory_reset_run(PlayerApp *app, const char *stamp,
+                                     const PlayerFactoryDeletePlan *plan, bool extra) {
+    const char *kind = plan ? "deleting" : "backup";
+    char folders[PLAYER_FACTORY_RESET_FOLDERS][NK_MAX_PATH];
+    char moved[PLAYER_FACTORY_RESET_FOLDERS][NK_MAX_PATH + 64];
+    size_t count;
+    if (plan) {
+        count = plan->folder_count;
+        memcpy(folders, plan->folders, sizeof(folders));
+    } else {
+        count = player_app_factory_reset_folders(app, folders, PLAYER_FACTORY_RESET_FOLDERS);
+    }
+    for (size_t i = 0; i < count; ++i) {
+        /* A folder an earlier reset left in the same second keeps its name. */
+        int written = snprintf(moved[i], sizeof(moved[i]), "%s-%s-%s", folders[i], kind, stamp);
         for (int n = 2; written > 0 && (size_t)written < sizeof(moved[i]) && n < 100 &&
                         (nk_platform_dir_exists(moved[i]) || nk_platform_file_exists(moved[i]));
              ++n) {
-            written = snprintf(moved[i], sizeof(moved[i]), "%s-backup-%s-%d", folders[i],
-                               stamp, n);
+            written = snprintf(moved[i], sizeof(moved[i]), "%s-%s-%s-%d", folders[i],
+                               kind, stamp, n);
         }
         bool renamed = written > 0 && (size_t)written < sizeof(moved[i]) &&
                        !nk_platform_dir_exists(moved[i]) &&
@@ -12323,7 +12635,9 @@ bool player_app_factory_reset(PlayerApp *app, const char *stamp) {
                      "%s could not be moved aside%s%s. A program may be using a file in it: "
                      "close it and reset again. %s",
                      folders[i], reason[0] ? ": " : "", reason,
-                     restored ? "Nothing was moved."
+                     restored ? (plan ? "Nothing was deleted." : "Nothing was moved.")
+                     : plan   ? "Nothing was deleted, but some folders could not be put back; "
+                                "their names end in \"-deleting-\" and the date."
                               : "Some folders could not be put back; their names end in "
                                 "\"-backup-\" and the date.");
             player_dev_log_add(app, "settings", "factory reset stopped at %s (%s)", folders[i],
@@ -12334,10 +12648,12 @@ bool player_app_factory_reset(PlayerApp *app, const char *stamp) {
         }
         printf("[PLAYER] Factory reset: moved %s to %s\n", folders[i], moved[i]);
     }
-    /* Logs stay where they are. If they were inside a folder that moved, put them back.
-       If that fails, the logs are in the backup and both stderr and the developer log say so. */
+    /* A backup leaves the logs where they are. If they were inside a folder that moved, put
+       them back. If that fails, the logs are in the backup and both stderr and the developer log say so. */
     char logs[NK_MAX_PATH];
-    if (nk_platform_resolve_path(NK_PATH_LOGS, logs, sizeof(logs))) {
+    if (plan) {
+        player_factory_reset_delete_moved(app, plan, moved, extra);
+    } else if (nk_platform_resolve_path(NK_PATH_LOGS, logs, sizeof(logs))) {
         for (size_t i = 0; i < count; ++i) {
             if (!player_path_within(logs, folders[i]) || player_path_within(folders[i], logs))
                 continue;
@@ -12363,6 +12679,53 @@ bool player_app_factory_reset(PlayerApp *app, const char *stamp) {
     app->factory_reset_done = true;
     app->should_quit = true;
     return true;
+}
+
+/* Whether nothing is at work in the user data; else the card that says to wait. */
+static bool player_factory_reset_idle(PlayerApp *app, bool deletes) {
+    /* A problem report reads and writes in the user data, and a package age scan reads
+       the packages there: either would run on into the moved or the fresh folders. */
+    if (app->is_game_running || app->launch_pending || app->build_session.is_building ||
+        app->prerequisite_job_started || app->prerequisite_fetcher_started ||
+        app->update.phase == PLAYER_UPDATE_CHECKING ||
+        app->update.phase == PLAYER_UPDATE_DOWNLOADING ||
+        app->update.phase == PLAYER_UPDATE_INSTALLING ||
+        app->report.phase == PLAYER_REPORT_PREVIEWING ||
+        app->report.phase == PLAYER_REPORT_CREATING || app->outdated.scan_running ||
+        /* A cancelled build that has not stopped still writes into the folders. */
+        (deletes && app->build_session.stop_pending)) {
+        player_app_set_error(app, "FACTORY_RESET_BUSY", "Factory reset has to wait",
+                             deletes ? NK_UI_STR(ERROR_FACTORY_DELETE_BUSY_MESSAGE)
+                                     : "Stop the game, and let any build, tool download, update or "
+                                       "problem report finish, then reset again. Nothing was moved.",
+                             "Back to settings", VIEW_SETTINGS);
+        return false;
+    }
+    return true;
+}
+
+bool player_app_factory_reset(PlayerApp *app, const char *stamp) {
+    if (!app || !stamp || !stamp[0]) return false;
+    if (!player_factory_reset_idle(app, false) || !player_factory_reset_check_root(app)) return false;
+    return player_factory_reset_run(app, stamp, NULL, false);
+}
+
+bool player_app_factory_delete(PlayerApp *app, const char *stamp, bool extra) {
+    if (!app || !stamp || !stamp[0]) return false;
+    if (!player_factory_reset_idle(app, true) || !player_factory_reset_check_root(app) ||
+        !player_factory_delete_check_links(app)) {
+        return false;
+    }
+    PlayerFactoryDeletePlan *plan = player_app_factory_delete_plan(app);
+    if (!plan) {
+        player_app_set_error(app, "FACTORY_RESET_FAILED", "Factory reset didn't finish",
+                             NK_UI_STR(ERROR_FACTORY_DELETE_PLAN_MESSAGE), "Back to settings",
+                             VIEW_SETTINGS);
+        return false;
+    }
+    bool done = player_factory_reset_run(app, stamp, plan, extra);
+    player_factory_delete_plan_free(plan);
+    return done;
 }
 
 /* ---- Saves: back up, restore, add a save (#1883; player_state.h) ---- */

@@ -185,6 +185,19 @@ typedef enum {
     VIEW_CHEAT_DB_BUSY          /* Last value; the UI harness's view mask has 32 bits. */
 } PlayerView;
 
+/* The most folders a factory reset moves (player_app_factory_reset_folders). */
+#define PLAYER_FACTORY_RESET_FOLDERS 5
+
+/* The player's own output file in the logs folder (nk_platform_setup_standard_streams). */
+#define PLAYER_OUTPUT_LOG_NAME "player-output.txt"
+
+/* What the factory reset's second question knows of the space it frees. */
+typedef enum {
+    PLAYER_FACTORY_DELETE_MEASURING = 0,
+    PLAYER_FACTORY_DELETE_UNKNOWN,
+    PLAYER_FACTORY_DELETE_MEASURED
+} PlayerFactoryDeleteSize;
+
 /* "255.255.255.255/32" and its terminator. */
 #define PLAYER_LOCAL_PLAY_ADDRESS_MAX 20u
 
@@ -1536,9 +1549,24 @@ struct PlayerApp {
     /* Factory reset's Reset button asked for the reset. The event loop runs
        it, because only it knows which background jobs are still working. */
     bool request_factory_reset;
+    /* The same for Delete everything, the second question's button (#4318). */
+    bool request_factory_delete;
+    /* VIEW_CONFIRM_FACTORY_RESET shows that second question, and its box (off until the user
+       ticks it): also delete the logs and the disc images in the folders. Both are off again
+       whenever the view changes. */
+    bool factory_delete_asked;
+    bool factory_delete_extra;
+    /* What the second question's reset frees, and what the box adds; the storage worker
+       measures both when measure_factory_delete asks. */
+    bool measure_factory_delete;
+    PlayerFactoryDeleteSize factory_delete_size;
+    uint64_t factory_delete_bytes;
+    uint64_t factory_delete_extra_bytes;
     /* The reset moved the user data aside: the player quits without saving
        anything and starts a fresh copy of itself, which opens on a first run. */
     bool factory_reset_done;
+    /* What that reset could not delete, one path a line; empty when nothing is left. */
+    char factory_reset_leftover[(PLAYER_FACTORY_RESET_FOLDERS + 1) * (NK_MAX_PATH + 66)];
     /* A launch is checking the package or starting the process on that
        worker; `launch_pending_disc_id` names the game. The UI keeps drawing
        and shows the game as starting until the worker hands back. */
@@ -2006,6 +2034,9 @@ extern void (*g_player_state_test_after_live_read)(PlayerApp *app);
 /* Test seam: the first move's step callback of a start whose caller sets none (a start
    through player_app_launch_game), so a test can change an old folder during the copy. */
 extern bool (*g_player_state_test_stick_move_step)(void *context, size_t done, size_t total);
+/* Test seam: the nth deletion, and the nth put-back, a factory reset makes from now fail, as
+   one refused by the system would; 0 turns either off. */
+void player_factory_reset_test_fail(unsigned delete_nth, unsigned stay_nth);
 #endif
 
 #if defined(NK_SAVES_TEST_SEAMS)
@@ -3881,7 +3912,8 @@ bool player_app_request_user_folder(PlayerApp *app, NkPathType kind);
 void player_app_remove_prerequisites(PlayerApp *app);
 
 /* Factory reset: the player goes back to a first run by
- * moving its user data aside, never by deleting it. The folders that move are
+ * moving its user data aside, or by deleting it when the user chooses that and confirms it a
+ * second time (#4318, below). The folders that move are
  * the config, data, cache and saves folders (library, settings, saves,
  * imported PSP fonts, keys, built games and downloaded build tools); a folder
  * inside another one moves with it. A runtime root (--runtime-root) does not
@@ -3900,13 +3932,39 @@ void player_app_remove_prerequisites(PlayerApp *app);
  * fails it moves the earlier ones back and raises FACTORY_RESET_FAILED naming
  * the folder. On success it sets factory_reset_done and should_quit. `stamp`
  * is the backup suffix (YYYYMMDD-HHMMSS). */
-#define PLAYER_FACTORY_RESET_FOLDERS 5
 void player_app_open_factory_reset(PlayerApp *app);
 /* The FACTORY_RESET_UNVERIFIED_ROOT card's text; folders_named: its details name a folder. */
 const char *player_factory_reset_unverified_text(NkHostKind host, bool folders_named);
 size_t player_app_factory_reset_folders(const PlayerApp *app, char out[][NK_MAX_PATH],
                                         size_t cap);
 bool player_app_factory_reset(PlayerApp *app, const char *stamp);
+
+/* Reset and delete everything (#4318): the same folders, deleted instead of kept. The logs
+ * and the disc images in those folders (discs/, imports/ and any other image of the library)
+ * stay in their places unless `extra` is set; a disc image outside the folders is never
+ * touched.
+ *
+ * player_app_open_factory_delete opens the second question. It refuses what
+ * player_app_open_factory_reset refuses, and a folder that is a link, whose contents
+ * would stay. player_app_factory_delete renames every folder to "<folder>-deleting-<stamp>"
+ * first; when one rename fails it moves the earlier ones back, deletes nothing and raises
+ * FACTORY_RESET_FAILED. Then it puts what stays back and deletes the renamed folders. A
+ * folder it could not delete, or put something back from, is left whole or in part under
+ * that name and listed in factory_reset_leftover; the reset is done all the same. */
+void player_app_open_factory_delete(PlayerApp *app);
+void player_app_toggle_factory_delete_extra(PlayerApp *app);
+bool player_app_factory_delete(PlayerApp *app, const char *stamp, bool extra);
+/* The folders and what stays, read once on the UI thread so a worker can measure them; NULL
+ * when out of memory or a folder's place cannot be read. Free it with
+ * player_factory_delete_plan_free. */
+typedef struct PlayerFactoryDeletePlan PlayerFactoryDeletePlan;
+PlayerFactoryDeletePlan *player_app_factory_delete_plan(const PlayerApp *app);
+void player_factory_delete_plan_free(PlayerFactoryDeletePlan *plan);
+/* What the reset frees, and what `extra` adds. False when a part could not be read, or
+ * `cancelled` (NULL for none) said to stop. */
+bool player_factory_delete_plan_measure(const PlayerFactoryDeletePlan *plan,
+                                        bool (*cancelled)(void *context), void *context,
+                                        uint64_t *bytes, uint64_t *extra_bytes);
 /* Settings > Build tools and cache: delete the shared library cache and say so. */
 void player_app_clear_shared_library_cache(PlayerApp *app);
 /* Ask the storage worker for new sizes: build for the shared library cache and the

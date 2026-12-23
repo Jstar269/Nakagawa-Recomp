@@ -18,40 +18,6 @@
 #include <math.h>
 #include <stdio.h>
 
-/* English retains the existing control. A translated choice that needs more
-   room grows vertically and keeps its original action and focus ID. */
-static bool remove_choice_button(NkUi *ui, NkUiId id, const char *label, float width) {
-    NkUiLayout layout;
-    NkUiStyle style;
-    const NkUiTheme *theme = nk_ui_theme(ui);
-    NkUiTextStyle text = nk_ui_type(nk_ui_button_role(0u), nk_ui_button_text_rgba(ui, 0u));
-    bool focused;
-    float min_height;
-    if (!NK_UI_ALTERNATE_CATALOG || nk_ui_button_width(ui, label, 0u) <= width) {
-        return nk_ui_button(ui, id, label, 0u);
-    }
-    nk_ui_button_configuration(ui, 0u, &layout, &style);
-    min_height = layout.height.value;
-    layout.width = sizing_fixed(width);
-    layout.height = sizing_fit();
-    layout.height.min = min_height;
-    layout.padding_top = layout.padding_bottom = NK_UI_SPACE_2;
-    layout.align_x = NK_UI_ALIGN_START;
-    nk_ui_register_button(ui, id, 0u);
-    focused = nk_ui_button_focused(ui, id);
-    if (nk_ui_pressed(ui, id)) style.fill_rgba = theme->pressed;
-    else if (focused || nk_ui_hovered(ui, id)) style.fill_rgba = theme->surface_high;
-    style.transition = NK_UI_TRANSITION_COLOR;
-    style.transition_s = (float)NK_UI_MOTION_FAST;
-    if (!nk_ui_begin_container(ui, id, &layout, &style)) return false;
-    if (focused) nk_ui_focus_ring(ui, id, NK_UI_RADIUS_CONTROL);
-    text.wrap = true;
-    nk_ui_text(ui, id, nk_ui_text_break(ui, nk_ui_caps(ui, label), &text,
-                                       width - layout.padding_left - layout.padding_right), &text);
-    nk_ui_end_container(ui);
-    return nk_ui_take_activation(ui, id);
-}
-
 PlayerUiAction player_ui_screen_remove(NkUi *ui, const PlayerUiRemoveModel *model) {
     static const NkUiPromptItem prompts[] = {
         {NK_UI_PROMPT_ACT_MOVE, NK_UI_STR(REMOVE_MOVE)}, {NK_UI_PROMPT_ACT_CONFIRM, NK_UI_STR(REMOVE_SELECT)},
@@ -142,7 +108,7 @@ PlayerUiAction player_ui_screen_remove(NkUi *ui, const PlayerUiRemoveModel *mode
         scr_flow_bytes(size, sizeof(size), model->saves_bytes);
         (void)snprintf(text, sizeof(text), NK_UI_STR(REMOVE_INCLUDE_SAVES_FORMAT),
                        model->delete_saves ? FLOW_MARK_CHECK : "", size);
-        if (remove_choice_button(ui, PLAYER_UI_ID_REMOVE_SAVES, text, inner)) {
+        if (scr_choice_button(ui, PLAYER_UI_ID_REMOVE_SAVES, text, inner)) {
             result = action(PLAYER_UI_ACTION_REMOVE_TOGGLE_SAVES, model->title_index,
                             PLAYER_UI_PRIMARY_NONE);
         }
@@ -160,7 +126,7 @@ PlayerUiAction player_ui_screen_remove(NkUi *ui, const PlayerUiRemoveModel *mode
         (void)snprintf(text, sizeof(text),
                        NK_UI_STR(REMOVE_INCLUDE_DISC_COPY_FORMAT),
                        model->delete_disc_copy ? FLOW_MARK_CHECK : "", size);
-        if (remove_choice_button(ui, PLAYER_UI_ID_REMOVE_DISC_COPY, text, inner)) {
+        if (scr_choice_button(ui, PLAYER_UI_ID_REMOVE_DISC_COPY, text, inner)) {
             result = action(PLAYER_UI_ACTION_REMOVE_TOGGLE_DISC_COPY, model->title_index,
                             PLAYER_UI_PRIMARY_NONE);
         }

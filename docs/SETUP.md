@@ -490,7 +490,7 @@ can clear the shared library cache at `<data root>/cache/shared-libraries/`.
 
 | Folder | Holds | To remove it |
 | --- | --- | --- |
-| `data/` | the library, built games and their build cache, expanded or converted discs and decrypted files (`discs\<DISC_ID>`, `titles\<DISC_ID>`), imported fonts, downloaded build tools | **Remove from library** on a game removes what Nakagawa built for it; its disc copy and decrypted files go only when you tick them, and the size is shown first. **Settings > Factory reset** moves the folders aside instead of deleting them. |
+| `data/` | the library, built games and their build cache, expanded or converted discs and decrypted files (`discs\<DISC_ID>`, `titles\<DISC_ID>`), imported fonts, downloaded build tools | **Remove from library** on a game removes what Nakagawa built for it; its disc copy and decrypted files go only when you tick them, and the size is shown first. **Settings > Factory reset** moves the folders aside, or deletes them if you choose that ([below](#factory-reset)). |
 | `cache/` | the platform cache folder | Close the player and delete the folder |
 | `saves/` | the shared `Memory Stick`, the older per-game folders, `Kept copies` and the layout record ([what each is](#your-saves-the-shared-memory-stick)) | **Remove from library** keeps a game's saves unless you tick them; then it backs them up first and deletes only the game's own saves on the shared stick. Otherwise delete the folder by hand |
 | `config/` | `settings.json` | **Factory reset**, or delete the folder |
@@ -520,22 +520,40 @@ want, and delete the rest by hand:
 - **A portable copy's data:** `bin\data` in that copy's folder.
 - **A data folder you chose** with `--user-data-root`.
 - **A Memory Stick folder you chose** with `SR_MEMSTICK`. It can hold saves that are nowhere else.
-- **Factory reset backups:** a `-backup-<time>` copy of each folder the reset moved, next to where the folder was.
+- **Factory reset backups:** a `-backup-<time>` copy of each folder the reset moved, next to where the folder was. A
+  reset that couldn't delete everything leaves a `-deleting-<time>` folder there.
 - **The folder old versions used:** `%USERPROFILE%\Nakagawa\data`. Nakagawa never moves or deletes it.
 - **A data folder that is a junction or symbolic link.** The link and the folder it points to both stay.
 - **Steam:** the shortcut and pictures **Add to Steam** made, and the `shortcuts.vdf.nakagawa-backup-<time>` copies
   next to Steam's `shortcuts.vdf`. Remove the shortcut in Steam.
+
+**Saves and a real PSP.** Saves made in Nakagawa are plain, unencrypted files, not in the form a real PSP reads.
+PPSSPP reads unencrypted saves, but no save-exchange check has been run for each title. Don't copy Nakagawa's saves
+over the save folder on your PSP's Memory Stick. Before you copy anything onto that card, keep a backup of your PSP's
+saves on your PC.
+
+### Factory reset
+
+**Settings > Factory reset** takes Nakagawa back to a first run. The card
+names the folders on your system and offers two ways:
+
+- **Reset and keep a backup** adds `-backup-<time>` to the names of the config, data, cache and saves folders. To undo
+  it, close Nakagawa, move any new folders aside and rename the backups to their old names. Logs stay where they are;
+  disc images inside those folders move with them.
+- **Reset and delete everything** asks a second time. That card says what is lost, your saves and save backups included,
+  and how much space it frees. You can't undo it. Logs and the disc images inside those folders (`discs`, `imports` and
+  any other image in your library) stay, unless you choose **Also delete logs and disc images**, which is off each time.
+
+A disc image anywhere else is never touched, in either case. If a folder can't be moved, because a program has a file in
+it open, the reset stops and nothing is deleted. If a moved folder can't be deleted completely, Nakagawa names it: look
+in it for anything you want to keep, then delete it yourself. A folder that is a link to another place can be reset only
+with a backup.
 
 Factory reset supports separate config and data folders. A legacy Linux profile can also be reset when config and
 data name the same existing Nakagawa folder directly. In portable mode, with `--user-data-root`, or on Android,
 the data folder includes the config folder. Nakagawa stops with `FACTORY_RESET_UNVERIFIED_ROOT` and leaves the
 folder in place. On desktop, you can start with a fresh profile by closing the player and launching it with
 `--user-data-root` set to a new empty folder.
-
-**Saves and a real PSP.** Saves made in Nakagawa are plain, unencrypted files, not in the form a real PSP reads.
-PPSSPP reads unencrypted saves, but no save-exchange check has been run for each title. Don't copy Nakagawa's saves
-over the save folder on your PSP's Memory Stick. Before you copy anything onto that card, keep a backup of your PSP's
-saves on your PC.
 
 ## Linux x64 archive (Experimental)
 

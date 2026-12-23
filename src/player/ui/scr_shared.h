@@ -194,6 +194,8 @@ float scr_flow_begin(NkUi *ui, float width, float height, float card_width);
 void scr_flow_end(NkUi *ui, const char *hint, const NkUiPromptItem *prompts, size_t count);
 void scr_flow_eyebrow(NkUi *ui, const char *marker, const char *text, uint32_t rgba);
 NkUiStyle scr_flow_box_style(const NkUiTheme *theme, uint32_t fill);
+/* A box to tick, as one button across the card: remove's and factory reset's. */
+bool scr_choice_button(NkUi *ui, NkUiId id, const char *label, float width);
 void scr_flow_bytes(char *out, size_t cap, unsigned long long bytes);
 bool scr_input_guide_present(const PlayerUiInputGuide *guide);
 void scr_input_guide_box(NkUi *ui, NkUiId base, const PlayerUiInputGuide *guide, float width,

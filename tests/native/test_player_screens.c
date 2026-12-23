@@ -408,6 +408,9 @@ typedef enum { FLOW_NONE = 0, FLOW_BUILD, FLOW_BUILT, FLOW_BUILD_PARTS, FLOW_CON
                FLOW_SETTINGS_ONLINE_DISCORD_ON, FLOW_SETTINGS_ONLINE_NO_DISCORD,
                FLOW_SETTINGS_NOTICES,
                FLOW_SETTINGS_REMOVE, FLOW_SETTINGS_BUILD_CACHE, FLOW_SETTINGS_FONTS,
+               /* Factory reset, and its second question with the box off and on (#4318). */
+               FLOW_SETTINGS_FACTORY_RESET, FLOW_SETTINGS_FACTORY_DELETE,
+               FLOW_SETTINGS_FACTORY_DELETE_EXTRA,
                /* PSP fonts on Android (#4031). */
                FLOW_SETTINGS_FONTS_DEVICE,
                FLOW_SETTINGS_UPDATES, FLOW_SETTINGS_UPDATE_FAILED,
@@ -697,6 +700,9 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
         : which == FLOW_SETTINGS_NOTICES ? PLAYER_UI_SETTINGS_PAGE_NOTICES
         : which == FLOW_SETTINGS_REMOVE ? PLAYER_UI_SETTINGS_PAGE_REMOVE_TOOLS
         : which == FLOW_SETTINGS_BUILD_CACHE ? PLAYER_UI_SETTINGS_PAGE_BUILD_CACHE
+        : which == FLOW_SETTINGS_FACTORY_RESET ? PLAYER_UI_SETTINGS_PAGE_FACTORY_RESET
+        : which == FLOW_SETTINGS_FACTORY_DELETE || which == FLOW_SETTINGS_FACTORY_DELETE_EXTRA
+            ? PLAYER_UI_SETTINGS_PAGE_FACTORY_DELETE
         : which == FLOW_SETTINGS_FONTS || which == FLOW_SETTINGS_FONTS_DEVICE
             ? PLAYER_UI_SETTINGS_PAGE_FONTS
         : which == FLOW_SETTINGS_ACCESSIBILITY ? PLAYER_UI_SETTINGS_PAGE_ACCESSIBILITY
@@ -854,6 +860,15 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
     settings.shared_cache_size = g_storage_measuring ? NK_UI_STR(SETTINGS_MEASURING) : "42.5 MB";
     settings.tools_size = g_storage_measuring ? NK_UI_STR(SETTINGS_MEASURING) : "12.3 GB";
     settings.cover_art_cache_size = g_storage_measuring ? NK_UI_STR(SETTINGS_MEASURING) : "1.4 MB";
+    settings.reset_folders[0] = "C:/synthetic/Nakagawa/config";
+    settings.reset_folders[1] = "C:/synthetic/Nakagawa/data";
+    settings.reset_folders[2] = "C:/synthetic/Nakagawa/cache";
+    settings.reset_folders[3] = "C:/synthetic/Nakagawa/saves";
+    settings.reset_folder_count = 4u;
+    settings.factory_delete_extra = which == FLOW_SETTINGS_FACTORY_DELETE_EXTRA;
+    settings.factory_delete_size = g_storage_measuring ? NK_UI_STR(SETTINGS_MEASURING) : "23.4 GB";
+    settings.factory_delete_extra_size =
+        g_storage_measuring ? NK_UI_STR(SETTINGS_MEASURING) : "1.7 GB";
     settings.developer_mode = true;
     settings.online_play = which == FLOW_SETTINGS_ONLINE_PLAY_SERVERS && !g_online_play_picker_off;
     settings.online_play_row_value = "Off";
@@ -5310,10 +5325,24 @@ static void test_settings_pages(void) {
         {FLOW_SETTINGS_REMOVE, PLAYER_UI_ID_SETTINGS_CONFIRM_REMOVE,
          PLAYER_UI_SETTINGS_REMOVE_TOOLS, "Remove tools removes them"},
         {FLOW_SETTINGS_REMOVE, PLAYER_UI_ID_SETTINGS_BACK, PLAYER_UI_SETTINGS_KEEP_TOOLS,
-         "Keep them leaves the tools alone and returns to build tools and cache"}
+         "Keep them leaves the tools alone and returns to build tools and cache"},
+        {FLOW_SETTINGS_FACTORY_RESET, PLAYER_UI_ID_SETTINGS_BACK, PLAYER_UI_SETTINGS_BACK,
+         "Keep everything leaves the factory reset card"},
+        {FLOW_SETTINGS_FACTORY_RESET, PLAYER_UI_ID_SETTINGS_CONFIRM_RESET,
+         PLAYER_UI_SETTINGS_FACTORY_RESET, "Reset and keep a backup resets"},
+        {FLOW_SETTINGS_FACTORY_RESET, PLAYER_UI_ID_SETTINGS_FACTORY_DELETE,
+         PLAYER_UI_SETTINGS_OPEN_FACTORY_DELETE, "Reset and delete everything only asks again"},
+        {FLOW_SETTINGS_FACTORY_DELETE, PLAYER_UI_ID_SETTINGS_BACK, PLAYER_UI_SETTINGS_BACK,
+         "Back leaves the second question"},
+        {FLOW_SETTINGS_FACTORY_DELETE, PLAYER_UI_ID_SETTINGS_DELETE_EXTRA,
+         PLAYER_UI_SETTINGS_TOGGLE_FACTORY_DELETE_EXTRA, "the box for logs and disc images toggles"},
+        {FLOW_SETTINGS_FACTORY_DELETE, PLAYER_UI_ID_SETTINGS_CONFIRM_DELETE,
+         PLAYER_UI_SETTINGS_FACTORY_DELETE, "Delete everything deletes"}
     };
     static const FlowCase pages[] = {FLOW_SETTINGS, FLOW_SETTINGS_ONLINE, FLOW_SETTINGS_NOTICES,
                                      FLOW_SETTINGS_REMOVE, FLOW_SETTINGS_BUILD_CACHE,
+                                     FLOW_SETTINGS_FACTORY_RESET, FLOW_SETTINGS_FACTORY_DELETE,
+                                     FLOW_SETTINGS_FACTORY_DELETE_EXTRA,
                                      FLOW_SETTINGS_UPDATES, FLOW_SETTINGS_UPDATE_FAILED,
                                      FLOW_SETTINGS_UPDATE_NO_KEY, FLOW_SETTINGS_UPDATE_REFUSED,
                                      FLOW_SETTINGS_UPDATE_DISTRUSTED,
@@ -5324,6 +5353,17 @@ static void test_settings_pages(void) {
         CHECK(settings_op_is(activate_flow_button(cases[i].id, cases[i].which), cases[i].op),
               cases[i].what);
     }
+    /* The second question says what is lost, that it is final and what it frees; the box says
+       what stays while it is off (#4318). */
+    CHECK(flow_case_fits(FLOW_SETTINGS_FACTORY_DELETE, 960, 540, dump, sizeof(dump)) &&
+              strstr(dump, "saves and save backups") != NULL &&
+              strstr(dump, "You can't undo it.") != NULL && strstr(dump, "23.4 GB") != NULL &&
+              strstr(dump, "Logs and the disc images in these folders stay.") != NULL,
+          "Factory reset's second question names what is lost, the size and what stays");
+    CHECK(flow_case_fits(FLOW_SETTINGS_FACTORY_DELETE_EXTRA, 960, 540, dump, sizeof(dump)) &&
+              strstr(dump, "are deleted too.") != NULL &&
+              strstr(dump, "in these folders stay.") == NULL,
+          "with the box ticked, the second question says which disc images still stay");
     CHECK(activate_flow_button(PLAYER_UI_ID_TAB_LIBRARY, FLOW_SETTINGS).kind ==
               PLAYER_UI_ACTION_OPEN_LIBRARY,
           "the LIBRARY tab on Settings opens the library");
@@ -16155,6 +16195,10 @@ static int capture_screens(const char *directory) {
              PLAYER_UI_ID_ONLINE_PLAY_SERVER_BASE},
             {FLOW_SETTINGS_NOTICES, "settings-notices", PLAYER_UI_ID_SETTINGS_BACK},
             {FLOW_SETTINGS_REMOVE, "settings-remove-tools", PLAYER_UI_ID_SETTINGS_BACK},
+            {FLOW_SETTINGS_FACTORY_RESET, "settings-factory-reset", PLAYER_UI_ID_SETTINGS_BACK},
+            {FLOW_SETTINGS_FACTORY_DELETE, "settings-factory-delete", PLAYER_UI_ID_SETTINGS_BACK},
+            {FLOW_SETTINGS_FACTORY_DELETE_EXTRA, "settings-factory-delete-extra",
+             PLAYER_UI_ID_SETTINGS_DELETE_EXTRA},
             {FLOW_SETTINGS_BUILD_CACHE, "settings-build-cache",
              PLAYER_UI_ID_SETTINGS_SHARE_LIBRARIES},
             {FLOW_SETTINGS_UPDATES, "settings-updates", PLAYER_UI_ID_UPDATE_DOWNLOAD},

@@ -563,6 +563,19 @@ static void settings_shorten_words(NkUi *ui, const char *in, char *out, size_t c
     out[used < cap ? used : cap - 1u] = '\0';
 }
 
+/* The folders a factory reset moves or deletes. They differ at their ends (config,
+   data, cache, saves), so a long one keeps its end and loses its middle. */
+static void settings_reset_folders(NkUi *ui, const PlayerUiSettingsModel *model, float inner) {
+    NkUiTextStyle data = nk_ui_type(NK_UI_TYPE_DATA, nk_ui_theme(ui)->paper);
+    for (size_t i = 0u; i < model->reset_folder_count && i < PLAYER_UI_RESET_FOLDERS; ++i) {
+        char folder[600];
+        settings_shorten_words(ui, safe_text(model->reset_folders[i], ""), folder, sizeof(folder),
+                               72u);
+        nk_ui_text(ui, (NkUiId)(SET_ID_TEXT + 0x201u + (NkUiId)i),
+                   nk_ui_text_clamp(ui, folder, &data, inner - 32.0f, 1), &data);
+    }
+}
+
 /* Preserve the shipped English layout. Longer translations can wrap inside the
    card and extend its vertical scroll range. */
 static void settings_update_text(NkUi *ui, NkUiId id, const char *content, NkUiTextStyle style,
@@ -3036,6 +3049,11 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
         {NK_UI_PROMPT_ACT_MOVE, NK_UI_STR(SETTINGS_MOVE)}, {NK_UI_PROMPT_ACT_CONFIRM, NK_UI_STR(SETTINGS_SELECT)},
         {NK_UI_PROMPT_ACT_BACK, NK_UI_STR(SETTINGS_BACK_TO_SETTINGS)}
     };
+    /* The factory reset's second question goes back to the choice, not to Settings. */
+    static const NkUiPromptItem step_prompts[] = {
+        {NK_UI_PROMPT_ACT_MOVE, NK_UI_STR(SETTINGS_MOVE)}, {NK_UI_PROMPT_ACT_CONFIRM, NK_UI_STR(SETTINGS_SELECT)},
+        {NK_UI_PROMPT_ACT_BACK, NK_UI_STR(SETTINGS_BACK)}
+    };
     static const NkUiPromptItem enhanced_prompts[] = {
         {NK_UI_PROMPT_ACT_MOVE, NK_UI_STR(SETTINGS_MOVE)}, {NK_UI_PROMPT_ACT_TAB_PREV, NK_UI_STR(SETTINGS_PREV_TAB)},
         {NK_UI_PROMPT_ACT_TAB_NEXT, NK_UI_STR(SETTINGS_NEXT_TAB)},
@@ -4460,8 +4478,8 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
         break;
     }
     case PLAYER_UI_SETTINGS_PAGE_FACTORY_RESET:
-        /* Factory reset: back to a first run, with the user data moved
-           aside (player_app_factory_reset), never deleted. */
+        /* Factory reset: back to a first run, with the user data moved aside
+           (player_app_factory_reset), or deleted after the second question. */
         scr_flow_eyebrow(ui, FLOW_MARK_TRIANGLE, NK_UI_STR(SETTINGS_FACTORY_RESET), theme->warning);
         nk_ui_text_role(ui, FLOW_ID_TITLE, NK_UI_STR(SETTINGS_FACTORY_RESET_TITLE),
                         NK_UI_TYPE_TITLE, theme->paper);
@@ -4469,22 +4487,12 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                         NK_UI_STR(SETTINGS_FACTORY_RESET_LEAD),
                         NK_UI_TYPE_BODY, theme->muted);
         if (scr_wizard_box_begin(ui, 0u)) {
-            NkUiTextStyle data = nk_ui_type(NK_UI_TYPE_DATA, theme->paper);
             nk_ui_text_role(ui, SET_ID_TEXT + 0x200u,
                             model->reset_folder_count > 0u
                                 ? NK_UI_STR(SETTINGS_FACTORY_RESET_BACKUP_FOLDERS)
                                 : NK_UI_STR(SETTINGS_FACTORY_RESET_NO_USER_DATA),
                             NK_UI_TYPE_BODY_S, theme->muted);
-            for (size_t i = 0u; i < model->reset_folder_count && i < PLAYER_UI_RESET_FOLDERS;
-                 ++i) {
-                /* The folders differ at their ends (config, data, cache,
-                   saves), so a long one keeps its end and loses its middle. */
-                char folder[600];
-                settings_shorten_words(ui, safe_text(model->reset_folders[i], ""), folder,
-                                       sizeof(folder), 72u);
-                nk_ui_text(ui, (NkUiId)(SET_ID_TEXT + 0x201u + (NkUiId)i),
-                           nk_ui_text_clamp(ui, folder, &data, inner - 32.0f, 1), &data);
-            }
+            settings_reset_folders(ui, model, inner);
             if (model->reset_folder_count > 0u) {
                 nk_ui_text_role(ui, SET_ID_TEXT + 0x20Fu,
                                 NK_UI_STR(SETTINGS_FACTORY_RESET_UNDO),
@@ -4493,23 +4501,79 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
             nk_ui_end_container(ui);
         }
         {
+            static const struct {
+                NkUiId id;
+                const char *label;
+                uint32_t flags;
+                PlayerUiSettingsOp op;
+            } actions[] = {
+                {PLAYER_UI_ID_SETTINGS_BACK, NK_UI_STR(SETTINGS_KEEP_EVERYTHING),
+                 NK_UI_BUTTON_PRIMARY, PLAYER_UI_SETTINGS_BACK},
+                {PLAYER_UI_ID_SETTINGS_CONFIRM_RESET, NK_UI_STR(SETTINGS_FACTORY_RESET_BACKUP),
+                 NK_UI_BUTTON_DANGER, PLAYER_UI_SETTINGS_FACTORY_RESET},
+                {PLAYER_UI_ID_SETTINGS_FACTORY_DELETE, NK_UI_STR(SETTINGS_FACTORY_DELETE_OPEN),
+                 NK_UI_BUTTON_DANGER, PLAYER_UI_SETTINGS_OPEN_FACTORY_DELETE}
+            };
+            size_t shown = model->reset_folder_count > 0u ? sizeof(actions) / sizeof(actions[0]) : 1u;
             NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(),
                                          NK_UI_SPACE_3);
+            NkUiFlowRow flow;
             row.padding_top = NK_UI_SPACE_1;
-            if (nk_ui_begin_container(ui, FLOW_ID_ACTIONS, &row, NULL)) {
-                if (nk_ui_button(ui, PLAYER_UI_ID_SETTINGS_BACK, NK_UI_STR(SETTINGS_KEEP_EVERYTHING),
-                                 NK_UI_BUTTON_PRIMARY)) {
-                    *result = settings_op(PLAYER_UI_SETTINGS_BACK);
+            if (nk_ui_flow_begin(ui, &flow, FLOW_ID_ACTIONS, &row, inner)) {
+                for (size_t i = 0u; i < shown; ++i) {
+                    nk_ui_flow_item(ui, &flow,
+                                    nk_ui_button_width(ui, actions[i].label, actions[i].flags));
+                    if (nk_ui_button(ui, actions[i].id, actions[i].label, actions[i].flags))
+                        *result = settings_op(actions[i].op);
                 }
-                if (model->reset_folder_count > 0u &&
-                    nk_ui_button(ui, PLAYER_UI_ID_SETTINGS_CONFIRM_RESET, NK_UI_STR(SETTINGS_RESET),
-                                 NK_UI_BUTTON_DANGER)) {
-                    *result = settings_op(PLAYER_UI_SETTINGS_FACTORY_RESET);
-                }
-                nk_ui_end_container(ui);
+                nk_ui_flow_end(ui, &flow);
             }
         }
         break;
+    case PLAYER_UI_SETTINGS_PAGE_FACTORY_DELETE: {
+        /* The second question (#4318): what is lost, that it cannot be undone and the space
+           it frees. Back holds the focus. */
+        char text[160];
+        scr_flow_eyebrow(ui, FLOW_MARK_TRIANGLE, NK_UI_STR(SETTINGS_FACTORY_RESET), theme->warning);
+        nk_ui_text_role(ui, FLOW_ID_TITLE, NK_UI_STR(SETTINGS_FACTORY_DELETE_TITLE),
+                        NK_UI_TYPE_TITLE, theme->paper);
+        nk_ui_text_role(ui, FLOW_ID_LEAD, NK_UI_STR(SETTINGS_FACTORY_DELETE_LEAD),
+                        NK_UI_TYPE_BODY, theme->paper);
+        if (scr_wizard_box_begin(ui, 0u)) {
+            nk_ui_text_role(ui, SET_ID_TEXT + 0x200u, NK_UI_STR(SETTINGS_FACTORY_DELETE_FOLDERS),
+                            NK_UI_TYPE_BODY_S, theme->muted);
+            settings_reset_folders(ui, model, inner);
+            (void)snprintf(text, sizeof(text), NK_UI_STR(REMOVE_FREED_SPACE_FORMAT),
+                           safe_text(model->factory_delete_size, NK_UI_STR(SETTINGS_UNKNOWN)));
+            nk_ui_text_role(ui, FLOW_ID_TOTAL, nk_ui_caps(ui, text), NK_UI_TYPE_LABEL_S,
+                            theme->warning);
+            nk_ui_end_container(ui);
+        }
+        (void)snprintf(text, sizeof(text), NK_UI_STR(SETTINGS_FACTORY_DELETE_EXTRA_FORMAT),
+                       model->factory_delete_extra ? FLOW_MARK_CHECK : "",
+                       safe_text(model->factory_delete_extra_size, NK_UI_STR(SETTINGS_UNKNOWN)));
+        if (scr_choice_button(ui, PLAYER_UI_ID_SETTINGS_DELETE_EXTRA, text, inner))
+            *result = settings_op(PLAYER_UI_SETTINGS_TOGGLE_FACTORY_DELETE_EXTRA);
+        nk_ui_text_role(ui, FLOW_ID_NOTICE,
+                        model->factory_delete_extra ? NK_UI_STR(SETTINGS_FACTORY_DELETE_EXTRA_ON)
+                                                    : NK_UI_STR(SETTINGS_FACTORY_DELETE_EXTRA_OFF),
+                        NK_UI_TYPE_BODY_S,
+                        model->factory_delete_extra ? theme->error : theme->muted);
+        NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(), NK_UI_SPACE_3);
+        row.padding_top = NK_UI_SPACE_1;
+        if (nk_ui_begin_container(ui, FLOW_ID_ACTIONS, &row, NULL)) {
+            if (nk_ui_button(ui, PLAYER_UI_ID_SETTINGS_BACK, NK_UI_STR(SETTINGS_BACK),
+                             NK_UI_BUTTON_PRIMARY)) {
+                *result = settings_op(PLAYER_UI_SETTINGS_BACK);
+            }
+            if (nk_ui_button(ui, PLAYER_UI_ID_SETTINGS_CONFIRM_DELETE,
+                             NK_UI_STR(SETTINGS_FACTORY_DELETE), NK_UI_BUTTON_DANGER)) {
+                *result = settings_op(PLAYER_UI_SETTINGS_FACTORY_DELETE);
+            }
+            nk_ui_end_container(ui);
+        }
+        break;
+    }
     case PLAYER_UI_SETTINGS_PAGE_REMOVE_TOOLS:
     default:
         scr_flow_eyebrow(ui, FLOW_MARK_TRIANGLE, NK_UI_STR(SETTINGS_REMOVE_BUILD_TOOLS), theme->warning);
@@ -4539,6 +4603,8 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
     if (model->page == PLAYER_UI_SETTINGS_PAGE_ACE) {
         scr_flow_end(ui, "", enhanced_prompts,
                      sizeof(enhanced_prompts) / sizeof(enhanced_prompts[0]));
+    } else if (model->page == PLAYER_UI_SETTINGS_PAGE_FACTORY_DELETE) {
+        scr_flow_end(ui, "", step_prompts, sizeof(step_prompts) / sizeof(step_prompts[0]));
     } else {
         scr_flow_end(ui, "", prompts, sizeof(prompts) / sizeof(prompts[0]));
     }

@@ -265,8 +265,8 @@ release date. [RetroAchievements announcement, December 6, 2026](https://retroac
   while another is on its way (a game started while a saved unlock is being sent) waits its turn, in
   order, instead of failing. When the player closes, the request on its way is ended at once instead
   of waiting out the connection's timeouts; an unlock it carried stays in the queue for the next run.
-- **After a factory reset** the player writes no unlock queue before it closes, so the moved-aside data
-  folder is not made again. The reset also deletes the token from Windows Credential Manager; when that
+- **After a factory reset** the player writes no unlock queue before it closes, so the data folder it
+  moved aside or deleted is not made again. The reset also deletes the token from Windows Credential Manager; when that
   fails, the player says so.
 - **The queue belongs to one account.** It names that account by a tag, the MD5 of a fixed label and the
   account name in lower case: the name itself and the token are not in the file. Only that account's

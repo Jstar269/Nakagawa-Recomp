@@ -4485,6 +4485,37 @@ class NativePlayerUiTests(unittest.TestCase):
                          "the token is deleted once, from the run's own store, where the PC "
                          "has a credential store")
 
+    def test_settings_factory_reset_deletes_only_after_a_second_question(self) -> None:
+        """#4318: Reset and delete everything opens a second question with Back focused.
+
+        Enter there goes back to the choice and Esc too, with nothing touched. Only Delete
+        everything deletes this run's scratch folders; no "-deleting-" folder is left.
+
+        Failing before: the check had one way to reset, which kept every folder."""
+        ask = ("WAIT_MS=100", "KEY_RIGHT", "WAIT_MS=50", "KEY_RIGHT", "WAIT_MS=50", "KEY_RETURN",
+               "WAIT_MS=200")
+        for leave in ("KEY_RETURN", "KEY_ESCAPE"):
+            with self.subTest(leave=leave):
+                back = self.run_player("factory-reset", (*ask, leave, "WAIT_MS=100"))
+                self.assertIn(str(0x45C2), self.focus_trail(back), "Right reaches the choice")
+                self.assertEqual(self.focus_trail(back)[-1], str(0x4517), "the safe answer")
+                self.assertEqual(self.screens(back)[-1][0], "confirm_factory_reset")
+                self.assertNotIn("Factory reset: ", str(back["stdout"]))
+
+        gone = self.run_player("factory-reset",
+                               (*ask, "KEY_DOWN", "WAIT_MS=50", "KEY_RIGHT", "WAIT_MS=50",
+                                "KEY_RETURN", "WAIT_MS=300"))
+        stdout = str(gone["stdout"])
+        self.assertIn(str(0x45C4), self.focus_trail(gone), "Delete everything is reached")
+        moved = re.findall(r"\[PLAYER\] Factory reset: moved (.+) to (.+)$", stdout, re.M)
+        deleted = re.findall(r"\[PLAYER\] Factory reset: deleted (.+)$", stdout, re.M)
+        self.assertTrue(deleted, stdout)
+        self.assertEqual([before for before, _after in moved], deleted)
+        for _before, after in moved:
+            self.assertRegex(after, r"-deleting-\d{8}-\d{6}(-\d+)?$")
+        self.assertNotIn("Factory reset: could not", str(gone["stderr"]))
+        self.assertIn("[PLAYER_UI_TEST] factory_reset restart=skipped", stdout)
+
     def test_factory_reset_view_refuses_an_explicit_data_root(self) -> None:
         refused = self.run_player("factory-reset", dedicated_data_root=True)
         frames = refused["frames"]
