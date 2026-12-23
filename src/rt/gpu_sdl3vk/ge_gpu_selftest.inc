@@ -20954,8 +20954,8 @@ static int coherence_run_tile_chain_cached(void) {
  * VRAM first and the next use seeds from them, so every frame's boxes stay, and a guest read sees
  * each target's last box. Targets 0x10000 apart (32 rows of a 512-pixel 8888 stride) overlap as
  * LittleBigPlanet's do, and their boxes do not. An eviction reuses the slot (#3752): no target is made
- * once the cache is full, none waits for the GPU to retire an object, and no more targets are written
- * back than were drawn. With `two_depths` neighbouring targets draw with different depth surfaces, so
+ * once the cache is full, none waits for the GPU to retire an object, and only the
+ * evicted targets are written back, once each. With `two_depths` neighbouring targets draw with different depth surfaces, so
  * each eviction also moves its slot to the other one and makes its framebuffer again. Failing before:
  * each eviction drained the GPU and made a target, image and all. */
 static int coherence_run_tile_chain_evict(int two_depths) {
@@ -20993,8 +20993,8 @@ static int coherence_run_tile_chain_evict(int two_depths) {
     *s_ge = saved;
     coherence_reset_targets();
     coherence_reset_depths();
-    if (!ok || made != (unsigned long)MAX_TGT || evicted != want_evicted || waits || !readbacks ||
-        readbacks > n * frames) {
+    if (!ok || made != (unsigned long)MAX_TGT || evicted != want_evicted || waits ||
+        readbacks != evicted) {
         if (!ok && bad_f < frames)
             fprintf(stderr, "gpu coherence selftest [%s]: FAIL frame %u target %u: the GPU did not draw it\n",
                     name, bad_f, bad_k);
@@ -21004,14 +21004,59 @@ static int coherence_run_tile_chain_evict(int two_depths) {
                     bad_f - frames, at, got, want);
         else
             fprintf(stderr, "gpu coherence selftest [%s]: FAIL %u targets over %u frames: made %lu, evicted in "
-                    "place %lu, waits to retire objects %llu, write-backs %lu (want %d, %lu, 0, 1 to %u)%s\n", name,
-                    n, frames, made, evicted, (unsigned long long)waits, readbacks, MAX_TGT, want_evicted, n * frames,
+                    "place %lu, waits to retire objects %llu, write-backs %lu (want %d, %lu, 0, %lu)%s\n", name,
+                    n, frames, made, evicted, (unsigned long long)waits, readbacks, MAX_TGT, want_evicted, want_evicted,
                     made > (unsigned long)MAX_TGT ? " -- an eviction frees its target and makes another" : "");
         return 0;
     }
     printf("gpu coherence selftest: PASS %s %u targets over %u frames took %lu slots in place (made %lu, "
            "write-backs %lu, no wait to retire an object) and every frame's box reached guest VRAM\n", name, n,
            frames, evicted, made, readbacks);
+    return 1;
+}
+
+/* fb-retire-full (#3752): one target moves between two depth surfaces at every draw, and nothing reads it,
+ * so its framebuffers are given up while the recording that uses them is open or on the GPU. The retired
+ * list fills before that recording is full (SUBMIT_BATCH_MAX ops), and then waits: only then, not at each
+ * move, and every box is drawn. Under the validation layer a framebuffer destroyed too early, by a list
+ * that does not wait or does not count the open recording, fails the leg. */
+static int coherence_run_fb_retire_full(void) {
+    const char *name = "fb-retire-full";
+    const uint32_t moves = 200u, per_row = 40u;
+    coherence_reset_targets();
+    coherence_reset_depths();
+    memset(SR_HOST(0x04000000u), 0, GEGPU_VRAM_BYTES);
+    GeState saved = *s_ge;
+    const uint64_t waits0 = s_replay_stats.boundary[GEGPU_BOUNDARY_LIFETIME].waits;
+    int ok = 1, held = 0;
+    uint32_t bad = 0, got = 0;
+    for (uint32_t i = 0; ok && i < moves; i++) {
+        s_tch_zbp = i & 1u ? TCH_ZBP2 : TCH_ZBP;
+        ok = tch_draw(0u, 479, 271, 10 + 11 * (int)(i % per_row), 10 + 11 * (int)(i / per_row), tch_colour(i, i), ~0u);
+        bad = i;
+        if (s_fb_retired_n > held) held = s_fb_retired_n;
+    }
+    ok = ok && submit_pending();
+    s_tch_zbp = TCH_ZBP;
+    const uint64_t waits = s_replay_stats.boundary[GEGPU_BOUNDARY_LIFETIME].waits - waits0;
+    const int drawn = ok;
+    for (uint32_t i = 0; ok && i < moves; i++) {
+        got = MEM_R32(0x04000000u + ((14u + 11u * (i / per_row)) * 512u + 14u + 11u * (i % per_row)) * 4u);
+        bad = i;
+        ok = got == tch_colour(i, i);
+    }
+    *s_ge = saved;
+    coherence_reset_targets();
+    coherence_reset_depths();
+    if (!ok || held <= FB_RETIRE_MAX - 4 || held > FB_RETIRE_MAX || !waits || waits > moves / 8u) {
+        fprintf(stderr, "gpu coherence selftest [%s]: FAIL %s box %u (pixel 0x%08x, want 0x%08x); at most %d of %d "
+                "framebuffers retired at once (want more than %d), %llu waits (want 1 to %u)\n", name,
+                !drawn ? "not drawn:" : !ok ? "wrong:" : "last", bad, got, tch_colour(bad, bad), held, FB_RETIRE_MAX,
+                FB_RETIRE_MAX - 4, (unsigned long long)waits, moves / 8u);
+        return 0;
+    }
+    printf("gpu coherence selftest: PASS %s %u moves between depth surfaces held up to %d framebuffers, waited %llu "
+           "times and drew every box\n", name, moves, held, (unsigned long long)waits);
     return 1;
 }
 
@@ -21514,6 +21559,7 @@ static int coherence_selftest_cases(void) {
         if (strcmp(only, "tile-chain-cached") == 0) return coherence_run_tile_chain_cached();
         if (strcmp(only, "tile-chain-evict") == 0) return coherence_run_tile_chain_evict(0);
         if (strcmp(only, "tile-chain-evict-depths") == 0) return coherence_run_tile_chain_evict(1);
+        if (strcmp(only, "fb-retire-full") == 0) return coherence_run_fb_retire_full();
         if (strcmp(only, "target-evict-source") == 0) return coherence_run_target_evict_source();
         if (strcmp(only, "tile-box-margin") == 0) return coherence_run_tile_box_margin();
         if (strcmp(only, "tile-present-commit") == 0) return coherence_run_tile_present_commit();
@@ -21604,6 +21650,7 @@ static int coherence_selftest_cases(void) {
     if (!coherence_run_tile_chain_cached()) ok = 0;
     if (!coherence_run_tile_chain_evict(0)) ok = 0;
     if (!coherence_run_tile_chain_evict(1)) ok = 0;
+    if (!coherence_run_fb_retire_full()) ok = 0;
     if (!coherence_run_target_evict_source()) ok = 0;
     if (!coherence_run_tile_box_margin()) ok = 0;
     if (!coherence_run_tile_present_commit()) ok = 0;
@@ -21959,6 +22006,65 @@ static int coherence_run_ace_hud(void) {
     return ok;
 }
 
+/* An evicted target's slot keeps the depth surface it drew with (#3752), and Ace smooth motion must not
+ * take it as the depth of the next target there. The cache is full of targets drawn with depth writes; a
+ * picture only the CPU wrote is presented, which takes a slot without a GE draw: no depth is handed on.
+ * The frame the depth belongs to is presented next and gets it, and so does the slot's new target once a
+ * draw at its address writes depth. Failing before: the CPU's picture took the depth, and that frame
+ * then had none. */
+static int coherence_run_ace_hud_evicted(void) {
+    const uint32_t zbp = 0x041A0000u, cpu = 0x04000000u | (uint32_t)MAX_TGT * 0x10000u;
+    const uint32_t last = cpu - 0x10000u;
+    coherence_reset_targets();
+    coherence_reset_depths();
+    memset(SR_HOST(0x04000000u), 0, GEGPU_VRAM_BYTES);
+    sr_gpu_vram_dirty(0x04000000u, GEGPU_VRAM_BYTES);
+    ace_hud_enable(1);
+    sdl3vk_set_show_pass(ace_hud_cell_show);
+    int ok = g_ace_hud_on;
+    for (uint32_t k = 0; ok && k < (uint32_t)MAX_TGT; k++) {
+        ahc_state(0x04000000u | k * 0x10000u, zbp, 1);
+        s_ge->clear = 1;
+        s_ge->clear_mode = 0x501u;              /* colour and depth */
+        ok = ahc_sprite(10.0f, 10.0f, 20.0f, 20.0f, 0xFF332211u) && submit_pending();
+    }
+    const Target *t = target_find_by_fba(last & 0x00FFFFFFu);
+    const VkImage depth = t && t->dep ? t->dep->img : VK_NULL_HANDLE;
+    ok = ok && depth;
+    coherence_fill_raw(SR_HOST(cpu), 512u * FB_H, 4u, coherence_g1(3u));
+    sr_gpu_vram_dirty(cpu, 512u * FB_H * 4u);
+    const unsigned long evicted0 = s_cnt_target_evicted;
+    int pr = ok ? gegpu_present(cpu, 3, 512u) : -1;   /* ahc_present needs the target held before */
+    ok = ok && pr == GEGPU_PRESENT_SHOWN && s_cnt_target_evicted == evicted0 + 1u;
+    const int taken = s_ahc.depth != VK_NULL_HANDLE;
+    AceSmoothAuxStats st;
+    memset(&st, 0, sizeof(st));
+    ace_hud_stats(&st);
+    ok = ok && ahc_present(last, "the last frame drawn");
+    const int kept = s_ahc.depth == depth;
+    ahc_state(cpu, zbp, 1);
+    s_ge->clear = 1;
+    s_ge->clear_mode = 0x501u;
+    ok = ok && ahc_sprite(10.0f, 10.0f, 20.0f, 20.0f, 0xFF332211u) && submit_pending();
+    s_ge->clear = 0;
+    s_ge->clear_mode = 0;
+    ok = ok && ahc_present(cpu, "the evicted slot, drawn");
+    const int drawn = s_ahc.depth == depth;
+    if (!ok || taken || st.frames_depth || st.frames_depth_none != 1u || !kept || !drawn) {
+        fprintf(stderr, "gpu snapshot sync selftest [ace-hud-evicted]: ran=%d present %d; a picture the CPU wrote "
+                        "took a depth=%d (frames with depth %llu, with none %llu; want 0, 0, 1); its own frame "
+                        "got it=%d, a frame drawn in the slot got it=%d (want 1, 1)\n", ok, pr, taken,
+                (unsigned long long)st.frames_depth, (unsigned long long)st.frames_depth_none, kept, drawn);
+        ok = 0;
+    }
+    sdl3vk_set_show_pass(NULL);
+    ace_hud_enable(0);
+    coherence_reset_targets();
+    coherence_reset_depths();
+    if (ok) printf("gpu snapshot sync selftest: ace_hud_no_depth_from_an_evicted_target\n");
+    return ok;
+}
+
 int gegpu_snapshot_sync_selftest(void) {
     const uint32_t fba = 0x00140000u;
     const uint32_t base = 0x04000000u | fba;
@@ -22139,7 +22245,7 @@ int gegpu_snapshot_sync_selftest(void) {
     }
     printf("gpu snapshot sync selftest: present_shown_stays_1\n");
     coherence_reset_targets();
-    return coherence_run_ace_hud();
+    return coherence_run_ace_hud() && coherence_run_ace_hud_evicted();
 }
 
 /* With the host twin on (#2050), every case above also checks it: no twin may have been found

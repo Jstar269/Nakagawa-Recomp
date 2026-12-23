@@ -457,6 +457,9 @@ typedef struct Target {
     VkImageLayout layout;
     VkDescriptorSet set[TEX_FILTER_VARIANTS]; /* sampled by TFLT min/mag pair for RTT + blit src */
     DepthEnt *dep;
+    /* A draw at this address has taken `dep`. An evicted slot keeps `dep`, for its framebuffers, but until
+     * then it is the depth of the target it held before (gegpu_present). */
+    int dep_drawn;
     VkFramebuffer fb;                      /* for (this color, this->dep) */
     /* The interlock path (#2109, s_dst_interlock only): the image as set 2 of the RMW pipelines
      * (a storage image in GENERAL), and a depth-only framebuffer for (this->dep). */
@@ -4869,6 +4872,7 @@ static void target_rekey(Target *t, uint32_t fba, uint32_t stride, uint32_t fmt)
     if (s_snap_src == t) s_snap_src = NULL;
     if (s_tsnap_src == t) s_tsnap_src = NULL;
     s_flushgen++;                          /* the state template may name the image as its texture */
+    if (t->fba != fba) t->dep_drawn = 0;   /* `dep` holds another picture's depth until a draw takes one */
     t->fba = fba;
     t->stride = stride;
     t->fmt = fmt;
@@ -5268,6 +5272,7 @@ static Target *target_acquire(void) {
             if (!made) twin_off_for_run("a twin framebuffer");
         }
     }
+    t->dep_drawn = 1;
     t->lru = s_lru++;
     return t;
 }
@@ -11280,10 +11285,12 @@ int gegpu_present(uint32_t fbaddr, int fmt, uint32_t stride) {
     /* Keyed by the shown image: gui.c takes the HUD mask by the image it shows, which is the
      * twin (or its supersampling resolve) while the twin is shown. The authentic depth matches it:
      * the shown image is at the render scale (s_tscale == s_scale without supersampling). */
-    if (g_ace_hud_on)
-        ace_hud_present((int)(t - s_tgts), shown, t->dep ? t->dep->img : VK_NULL_HANDLE,
-                        t->dep ? t->dep->layout : VK_IMAGE_LAYOUT_UNDEFINED, (int)SCL_W, (int)SCL_H,
-                        t->dep ? t->dep->hud_zgen : 0u);
+    if (g_ace_hud_on) {
+        const DepthEnt *dep = t->dep_drawn ? t->dep : NULL;
+        ace_hud_present((int)(t - s_tgts), shown, dep ? dep->img : VK_NULL_HANDLE,
+                        dep ? dep->layout : VK_IMAGE_LAYOUT_UNDEFINED, (int)SCL_W, (int)SCL_H,
+                        dep ? dep->hud_zgen : 0u);
+    }
     int show_w = DRAW_W * present_scale(t), show_h = FB_H * present_scale(t);
     VkImage wide = wide_compose(t, fbaddr, &show_w, &show_h);
     int pr = sdl3vk_present_image_ex((void *)(wide ? wide : shown), show_w, show_h);

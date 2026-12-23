@@ -91,7 +91,9 @@ Enabled with `SR_GPU_GE=1`. Implementation:
   the GPU, because the seed is recorded on the queue after all earlier work that uses the image. The
   write-back itself still waits for its copy. A framebuffer a target gives up for another depth surface
   is destroyed once the GPU has finished with it. The `tile-chain-evict`, `tile-chain-evict-depths` and
-  `target-evict-source` cells check the pixels, and that no target is made and no wait retires an object.
+  `target-evict-source` cells check the pixels, and that no target is made and no wait retires an object;
+  `fb-retire-full` replaces framebuffers until their list is full. The slot keeps its last depth surface
+  for its framebuffers, but Ace smooth motion gets no depth for the new address until a draw there.
 - Ordered dithering is reproduced: `psp.frag` adds the GE's 4x4 matrix (the `dith` push
   constant, enabled by flag bit 512) at the guest pixel position, after the shader blend and
   before the 16-bit store quantization, as `ge.c` does. Fixed-function
