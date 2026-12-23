@@ -3044,8 +3044,15 @@ static void attach_standard_streams(const char *fallback_log_name) {
        lines interleave in order instead of overwriting each other. */
     WCHAR wpath[NK_MAX_PATH];
     if (!utf8_to_wide(path, wpath, sizeof(wpath) / sizeof(wpath[0]))) return;
-    HANDLE fresh = CreateFileW(wpath, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL,
-                               CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    HANDLE fresh = INVALID_HANDLE_VALUE;
+    for (int attempt = 0; attempt < 2; attempt++) {
+        /* Refused, the file may be held by another start that is only just here, whose handle
+           would also refuse the append below: it is gone a moment later. */
+        if (attempt) Sleep(50);
+        fresh = CreateFileW(wpath, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL,
+                            CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (fresh != INVALID_HANDLE_VALUE || GetLastError() != ERROR_SHARING_VIOLATION) break;
+    }
     if (fresh != INVALID_HANDLE_VALUE) CloseHandle(fresh);
     else if (GetLastError() != ERROR_SHARING_VIOLATION) return;
     if (!_wfreopen(wpath, L"ab", stdout)) return;
