@@ -47,6 +47,8 @@ const LoveAllCredit g_love_all_credits[] = {
      "the uOFW team"},
     {LOVE_ALL_ENTRY, "PPSSPP texture replacement",
      NULL},
+    {LOVE_ALL_ENTRY, "Ace Combat X Recompilation",
+     "sal063"},
     {LOVE_ALL_ENTRY, "PPSSPP ad hoc server",
      NULL},
     {LOVE_ALL_ENTRY, "PPSSPP online ad hoc HLE",

@@ -68,6 +68,7 @@ set(CORE_SOURCES
     src/core/nk_pgf_host.c
     src/rt/pgf_public.c
     src/rt/texrepl.c
+    src/rt/texrepl_dds.c
     src/core/nk_iso.c
     src/core/nk_library.c
     src/core/nk_launch.c
@@ -1475,6 +1476,7 @@ set(NK_RUNTIME_SOURCES
     src/rt/gpu_sdl3vk/tex_scale.c
     src/rt/gpu_sdl3vk/glyph_recon.c
     src/rt/texrepl.c
+    src/rt/texrepl_dds.c
     src/core/nk_zip.c
     src/core/nk_psp_inflate.c
     third_party/xbrz/xbrz.c

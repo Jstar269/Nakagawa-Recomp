@@ -1654,7 +1654,7 @@ packs do. It is guest-visible (section 11.1) and admitted under section 11.2, of
 its entry, and this section says how it draws. It remains **Experimental**: performance and the absence of
 regressions with a real title and pack have not been measured (section 11.3.4). The code is `src/rt/texrepl.c` (the pack reader and the hashes: no GPU, no guest
 memory, no network; ZIP packs through the project's own `src/core/nk_zip.c` and its inflater
-`src/core/nk_psp_inflate.c`) and its hook in `ge_gpu.c`'s scaled-copy path (`tex_xs_offer`, section 10.10).
+`src/core/nk_psp_inflate.c`, DDS images through `src/rt/texrepl_dds.c`) and its hook in `ge_gpu.c`'s scaled-copy path (`tex_xs_offer`, section 10.10).
 
 - **Settings.** A game's Enhanced page (section 10.5) has a **Texture pack folder** row: the player picks the pack's
   folder (one that holds a `textures.zip` is read from that ZIP, below), and the row shows the folder's name and how
@@ -1675,7 +1675,7 @@ memory, no network; ZIP packs through the project's own `src/core/nk_zip.c` and 
   and the C1 range, raw or in UTF-8), which a pack could use to send its own escape sequences to the terminal, is
   printed as `?`; the run goes on unreplaced without waiting on the pack. One image that
   cannot be used (missing, gone since the pack opened, not a regular file, outside the pack folder, over 64 MiB, a
-  bad PNG, the wrong size for its level, over the budget) is skipped: its texture is drawn as the game made it, a
+  bad PNG or DDS, the wrong size for its level, over the budget) is skipped: its texture is drawn as the game made it, a
   note says why, and the exit line's `skipped=` counts it once. That is the whole rule: the pack is used whole or not
   at all only for what is read at open (the folder or ZIP listing and `textures.ini`); images are read later, one
   at a time, and each fails alone. The player reads the pack the same way when it is chosen and again before each
@@ -1731,15 +1731,23 @@ memory, no network; ZIP packs through the project's own `src/core/nk_zip.c` and 
     part is zero is a wildcard (see **Identity**). A value is a file under
     the pack's root; an empty value marks a texture to leave alone; a value that leaves the root is not read.
   - *Hash-named files* in the root need no ini line: a name of 24 characters, or 26 to 27 with `_` as the 25th,
-    before `.png`, `.dds`, `.ktx2` or `.zim`, read with the same `sscanf`. DDS, KTX2 and ZIM files are listed
+    before `.png`, `.dds`, `.ktx2` or `.zim`, read with the same `sscanf`. KTX2 and ZIM files are listed
     (so a texture they name matches and no wildcard is tried for it) but not decoded: one note counts them, and
     the texture is drawn as the game made it. A `[hashes]` line for the same key and level replaces a file.
+  - *Images.* An image is a PNG or a DDS, told apart by its bytes, not its name. A DDS (`src/rt/texrepl_dds.c`,
+    written from Microsoft's published format description, #2580) is one 2D image, with its mip chain if it has one,
+    in DXT1, DXT3 or DXT5 (BC1 to BC3), or in 24 or 32-bit RGB whose channels are whole bytes (BGRA, BGRX, RGBA and
+    so on), named by the old header or by a DX10 one; an sRGB format is read as its plain one, since a PNG carries no
+    transfer curve to the renderer either. Everything else is skipped by name: another format, premultiplied alpha,
+    a cube map, a volume, an array, a side of 0 or over 2048, more levels than the size has, or data that ends before
+    the last level does. The sizes in the header are checked before any memory is allocated from them.
   - *Mip levels.* The lines and files of one key make its mip chain as PPSSPP's alias map does: the last entry
     for each level counts; levels are taken from 0 up while they follow one another (a gap ends the chain, with
     a note); a value holding `|` names several levels, since PPSSPP joins and splits the names with `|`; a blank
     name ends the chain; at most 12 levels. A key whose entries do not start at level 0 (a negative level sorts
-    first), or whose level 0 is blank, has no chain: the texture is left alone. A level counts only when every
-    level below it is a readable PNG and level *n* is level 0's size halved *n* times (at least 1), as PPSSPP
+    first), or whose level 0 is blank, has no chain: the texture is left alone. When level 0's file is a DDS with
+    levels of its own, those are the whole chain and the files listed for other levels are not read, with a note.
+    Otherwise a level counts only when every level below it is a readable image and level *n* is level 0's size halved *n* times (at least 1), as PPSSPP
     loads a chain. `nk_texrepl_lookup_level` gives each level to the renderer; the renderer draws level 0 only.
   - *Reported, not applied:* `[filtering]` (the game's own filtering is kept), `[games]`' per-game ini
     overrides (its list of disc IDs is read, as **Settings** says), `saveIndexed`, and any key or section this reader does not know, one `TEX_REPLACE: note:` line
@@ -1756,8 +1764,8 @@ memory, no network; ZIP packs through the project's own `src/core/nk_zip.c` and 
   address is zeroed first and the steps that keep it are skipped.
 - **Which textures.** One level (no mip chain), not a render target, whose guest bytes the renderer can read
   directly. The image must be a whole factor from 2 to 6 of the texture, the same on both axes, and no side may
-  pass 2048 texels; any other image is counted (`bad_factor`) and the texture is drawn as the game made it. Only PNG
-  is decoded, and the renderer draws only level 0.
+  pass 2048 texels; any other image is counted (`bad_factor`) and the texture is drawn as the game made it. PNG and
+  DDS are decoded, and the renderer draws only level 0.
 - **Where an emulator pack cannot match, and why.** Each of these was checked in this build's code; a pack that
   depends on one replaces less here than in PPSSPP, or is refused.
   - *512-high textures.* PPSSPP hashes a texture 512 texels high only down to the tallest row the game has drawn
@@ -1771,8 +1779,8 @@ memory, no network; ZIP packs through the project's own `src/core/nk_zip.c` and 
     over 8192 texels); here it must be 2 to 6 times the texture on both axes and at most 2048 texels a side. Same-size images (factor 1), larger factors and uneven ones are not drawn.
   - *Mipmapped textures.* A guest texture with more than one level is never replaced, even by a pack that lists
     its levels: the reader gives the levels, but the renderer does not use them yet.
-  - *Image formats.* DDS, KTX2 and ZIM files match but are not decoded, so their textures are drawn as the game
-    made them; PPSSPP uploads them.
+  - *Image formats.* KTX2 and ZIM files, and DDS formats not named above, match but are not decoded, so their
+    textures are drawn as the game made them; PPSSPP uploads them.
   - *`[indexed]` and `[filtering]`.* An indexed texture is not replaced (above); a `[filtering]` line's filter
     is not applied.
   - *`[games]` overrides.* A pack that keeps per-game settings in a second ini named by `[games]` is read with its
@@ -1900,8 +1908,8 @@ memory, no network; ZIP packs through the project's own `src/core/nk_zip.c` and 
   noted at its first use, when it is found, not only counted), and at exit `TEX_REPLACE: exit
   (lookups=, hits=, misses=, left_alone=, queued=, bound_draws=, loaded=, load_failed=, skipped=, over_budget=, evicted=,
   bad_factor=, cache_peak_mb=, decode_ms=)`. Section 10.4 applies: the run is an Ace run.
-- **Current limits.** When the Vulkan renderer first needs a replacement PNG, it loads and decodes it on the
-  same thread that draws the game. If the PNG is in a ZIP, that thread unpacks it too. DDS and KTX2 replacements
+- **Current limits.** When the Vulkan renderer first needs a replacement image, it loads and decodes it on the
+  same thread that draws the game. If the image is in a ZIP, that thread unpacks it too. KTX2 replacements
   are not supported.
   For a texture 512 pixels tall, Nakagawa does not use the rows the game draws to decide how much to hash.
   A matching `[hashranges]` entry can limit which pixels go into the hash. Nakagawa first looks for the texture's
@@ -2043,7 +2051,9 @@ memory, no network; ZIP packs through the project's own `src/core/nk_zip.c` and 
   refused, and 60,000 seeded mutations of those seeds must be refused by both or decoded alike. PNGs with their
   CRCs and Adler-32 right meet each of the decoder's own checks (a palette index past `PLTE`, filter type 5, a
   wrong Adler-32, a `PLTE` of 4 bytes or 257 entries, an RGB `tRNS` of 4 bytes, a second `PLTE`, a chunk between two `IDAT`s) and
-  are refused for that reason, and a 4-bit palette image with 256 `PLTE` entries and a grey image with a `PLTE`
+  are refused for that reason (DDS files have cells of their own: exact texels of each format worked out by hand, a
+  file cut at every length, each header field wrong in turn, 20,000 seeded header changes, and a pack whose DDS holds
+  its texture's chain), and a 4-bit palette image with 256 `PLTE` entries and a grey image with a `PLTE`
   decode as stb_image decodes them. A 1x1 PNG whose
   data unpacks to 64 MiB, listed under 81 wildcard keys, is skipped 81 times within the time bound, nothing cached,
   `decode_peak` within the file's size and 4 KiB, the file read and refused once (its data, over R + R/8 + 70
@@ -3601,7 +3611,7 @@ The feature of section 10.12 (#1880). Its presentation is described there; this 
 - **VRAM bytes:** differ in those frames, at those draws' pixels.
 - **Readbacks:** differ the same way, for a GE or display readback, save picture or screenshot that covers them.
   Texture readbacks and render-to-texture results are unchanged: a render target is never replaced.
-- **Timing:** differs. The first use of an image reads it (from a ZIP, unpacking it) and decodes its PNG on the
+- **Timing:** differs. The first use of an image reads it (from a ZIP, unpacking it) and decodes it on the
   renderer thread, the thread the guest runs on, and storing the image is an upload there (section 10.10, "Never waited on", bounds it to 8 MiB per present
   for scaled copies; a replacement is normally stored in the draw that finds it, so a pack of large images can
   lengthen the frames that first draw them). Not measured on a title. The VBLANK schedule, the GE timing model and the media

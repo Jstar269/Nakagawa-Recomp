@@ -23,6 +23,8 @@
  *     trailing dots, links and junctions out of the pack, FIFOs (POSIX) and a textures.ini over 4 MiB;
  *   - the reader's own PNG decoder against stb_image on every pixel format, Adam7, tRNS, Huffman and
  *     several IDAT chunks, and image data that unpacks past the image (a 64 MiB bomb under 81 keys);
+ *   - DDS images: exact texels of DXT1, DXT3, DXT5, BGRA, BGRX, RGB and DX10 files worked out by hand,
+ *     a mip chain inside one file, every cut length and every bad header field refused by name;
  *   - the project sort on McIlroy's adversary, with packs in the order that costs qsort most;
  *   - [hashranges] indexed and capped; DEFLATE padding refused. With ignoreAddress (PPSSPP 2.0, #4137),
  *     a hash range at address 0 applies to every texture of that size with no range of its own; without
@@ -35,6 +37,7 @@
 #define _XOPEN_SOURCE 700   /* mkfifo, symlink, realpath */
 #endif
 #include "texrepl.h"
+#include "texrepl_dds.h"
 
 #include "nk_platform.h"
 #include "nk_psp_inflate.h"
@@ -347,8 +350,8 @@ static void test_ini_less_pack(void) {
     free(px);
     pack_path(path, sizeof(path), "texrepl_pack_plain", "0880400000000101b1b2b3b4.png");
     write_text(path, "not a png at all");
-    pack_path(path, sizeof(path), "texrepl_pack_plain", "0880400000000101c1c2c3c4.dds");
-    write_text(path, "DDS ");
+    pack_path(path, sizeof(path), "texrepl_pack_plain", "0880400000000101c1c2c3c4.ktx2");
+    write_text(path, "KTX ");
     pack_path(path, sizeof(path), "texrepl_pack_plain", "0880400000000101d1d2d3d4_1.png");
     write_text(path, "x");
     NkTexRepl *p = nk_texrepl_open(dir, 0, err, sizeof(err));
@@ -361,11 +364,11 @@ static void test_ini_less_pack(void) {
     id.hash = 0xb1b2b3b4u;
     CHECK(nk_texrepl_lookup(p, &id, &hit) == 0, "a file that is not a PNG replaced a texture");
     CHECK(has_diag(p, "b1b2b3b4.png: not a PNG"), "undecodable PNG not reported");
-    /* A DDS file is listed, as PPSSPP lists one, so it matches; this build does not decode it. */
-    CHECK(has_diag(p, "1 hash-named DDS, KTX2 or ZIM files listed"), "listed DDS not reported at open");
+    /* A KTX2 file is listed, as PPSSPP lists one, so it matches; this build does not decode it. */
+    CHECK(has_diag(p, "1 hash-named KTX2 or ZIM files listed"), "listed KTX2 not reported at open");
     id.hash = 0xc1c2c3c4u;
-    CHECK(nk_texrepl_lookup(p, &id, &hit) == 0, "a DDS file replaced a texture");
-    CHECK(has_diag(p, "c1c2c3c4.dds") && has_diag(p, "only PNG"), "DDS not reported");
+    CHECK(nk_texrepl_lookup(p, &id, &hit) == 0, "a KTX2 file replaced a texture");
+    CHECK(has_diag(p, "c1c2c3c4.ktx2") && has_diag(p, "only PNG and DDS"), "KTX2 not reported");
     /* A level 1 file with no level 0: PPSSPP leaves that texture alone. */
     id.hash = 0xd1d2d3d4u;
     NkTexReplStats st;
@@ -2571,6 +2574,325 @@ static int lookup_unpin(NkTexRepl *p, NkTexReplId id, int level) {
     return 1;
 }
 
+/* ------------------------------------------------------------------------------- DDS images */
+
+/* A DDS file as Microsoft's description lays it out: a FourCC format, or `bits` per texel with the
+ * four masks, or a DX10 header naming `dxgi`. The caller gives the levels' data. */
+typedef struct {
+    uint32_t w, h, mips;
+    const char *fourcc;    /* NULL: an RGB format */
+    uint32_t bits, mask[4], dxgi;
+} DdsSpec;
+
+static uint8_t *dds_build(const DdsSpec *sp, const uint8_t *data, size_t data_n, size_t *out_n) {
+    const size_t head = sp->dxgi ? 148u : 128u;
+    uint8_t *f = (uint8_t *)calloc(1, head + data_n);
+    memcpy(f, "DDS ", 4);
+    le32(f + 4, 124);
+    le32(f + 8, 0x1007u | (sp->mips > 1u ? 0x20000u : 0u));
+    le32(f + 12, sp->h);
+    le32(f + 16, sp->w);
+    le32(f + 28, sp->mips);
+    le32(f + 76, 32);
+    if (sp->fourcc) {
+        le32(f + 80, 0x4u);
+        memcpy(f + 84, sp->fourcc, 4);
+    } else {
+        le32(f + 80, 0x40u | (sp->mask[3] ? 1u : 0u));
+        le32(f + 88, sp->bits);
+        for (int k = 0; k < 4; k++) le32(f + 92 + 4 * k, sp->mask[k]);
+    }
+    le32(f + 108, 0x1000u);
+    if (sp->dxgi) {
+        le32(f + 128, sp->dxgi);
+        le32(f + 132, 3);
+        le32(f + 140, 1);
+    }
+    if (data_n) memcpy(f + head, data, data_n);
+    *out_n = head + data_n;
+    return f;
+}
+
+/* Checks and decodes a file, and compares every texel with `want` (`n` texels, R in the low byte). */
+static void dds_expect(const char *what, const DdsSpec *sp, const uint8_t *data, size_t data_n, const uint32_t *want,
+                       size_t n) {
+    size_t fn = 0;
+    uint8_t *f = dds_build(sp, data, data_n, &fn);
+    NkDdsInfo g;
+    char why[96] = "";
+    const int ok = nk_dds_check(f, fn, NK_TEXREPL_MAX_DIM, &g, why, sizeof(why));
+    CHECK(ok, "dds %s: refused (%s)", what, why);
+    if (ok) {
+        CHECK(nk_dds_texels(&g) == n && g.w == (int)sp->w && g.h == (int)sp->h, "dds %s: %dx%d, %zu texels", what,
+              g.w, g.h, nk_dds_texels(&g));
+        uint32_t *px = (uint32_t *)malloc(n * 4u);
+        if (nk_dds_texels(&g) == n) {
+            nk_dds_decode(f, &g, px);
+            for (size_t i = 0; i < n; i++)
+                if (px[i] != want[i]) {
+                    CHECK(0, "dds %s: texel %zu is %08x, not %08x", what, i, px[i], want[i]);
+                    break;
+                }
+        }
+        free(px);
+    }
+    free(f);
+}
+
+/* One DXT1 block, red (F800) then blue (001F), its indices 0, 1, 2, 3 along every row: the first
+ * colour is the greater, so the two between them are thirds, (2 * 255 + 1) / 3 = 170 and
+ * (255 + 1) / 3 = 85. The same colours the other way round give their half and transparent black. */
+static const uint8_t kDxt1[8] = { 0x00, 0xF8, 0x1F, 0x00, 0xE4, 0xE4, 0xE4, 0xE4 };
+static const uint8_t kDxt1Key[8] = { 0x1F, 0x00, 0x00, 0xF8, 0xE4, 0xE4, 0xE4, 0xE4 };
+static const uint32_t kDxt1Row[4] = { 0xff0000ffu, 0xffff0000u, 0xff5500aau, 0xffaa0055u };
+static const uint32_t kDxt1KeyRow[4] = { 0xffff0000u, 0xff0000ffu, 0xff7f007fu, 0x00000000u };
+
+static void test_dds_formats(void) {
+    uint32_t want[16];
+    const DdsSpec dxt1 = { 4, 4, 0, "DXT1", 0, { 0, 0, 0, 0 }, 0 };
+    for (int i = 0; i < 16; i++) want[i] = kDxt1Row[i & 3];
+    dds_expect("DXT1", &dxt1, kDxt1, 8, want, 16);
+    for (int i = 0; i < 16; i++) want[i] = kDxt1KeyRow[i & 3];
+    dds_expect("DXT1 with transparent texels", &dxt1, kDxt1Key, 8, want, 16);
+    const DdsSpec bc1 = { 4, 4, 1, "DX10", 0, { 0, 0, 0, 0 }, 71 };
+    dds_expect("DX10 BC1", &bc1, kDxt1Key, 8, want, 16);
+
+    /* DXT5: alpha 200 then 60, six more in sevenths; the indices 0 to 7 twice. The colour block keeps
+     * its four colours whichever of the two is the greater. */
+    static const uint32_t a_down[8] = { 200, 60, 180, 160, 140, 120, 100, 80 };
+    static const uint32_t a_up[8] = { 60, 200, 88, 116, 144, 172, 0, 255 };
+    static const uint32_t four[4] = { 0x00ff0000u, 0x000000ffu, 0x00aa0055u, 0x005500aau };
+    uint8_t bc3[16] = { 200, 60, 0x88, 0xC6, 0xFA, 0x88, 0xC6, 0xFA };
+    memcpy(bc3 + 8, kDxt1Key, 8);
+    const DdsSpec dxt5 = { 4, 4, 0, "DXT5", 0, { 0, 0, 0, 0 }, 0 }, dx10_5 = { 4, 4, 1, "DX10", 0, { 0, 0, 0, 0 }, 78 };
+    for (int i = 0; i < 16; i++) want[i] = four[i & 3] | a_down[i & 7] << 24;
+    dds_expect("DXT5", &dxt5, bc3, 16, want, 16);
+    dds_expect("DX10 BC3 sRGB", &dx10_5, bc3, 16, want, 16);
+    bc3[0] = 60;
+    bc3[1] = 200;
+    for (int i = 0; i < 16; i++) want[i] = four[i & 3] | a_up[i & 7] << 24;
+    dds_expect("DXT5 with 0 and 255", &dxt5, bc3, 16, want, 16);
+
+    /* DXT3: 4 bits of alpha a texel, the low half of a byte first. */
+    uint8_t bc2[16] = { 0x10, 0x32, 0x54, 0x76, 0x98, 0xBA, 0xDC, 0xFE };
+    memcpy(bc2 + 8, kDxt1Key, 8);
+    const DdsSpec dxt3 = { 4, 4, 0, "DXT3", 0, { 0, 0, 0, 0 }, 0 };
+    for (int i = 0; i < 16; i++) want[i] = four[i & 3] | (uint32_t)(i * 17) << 24;
+    dds_expect("DXT3", &dxt3, bc2, 16, want, 16);
+
+    /* Two blocks for 5x3: the texels outside the level are not written. */
+    uint8_t two[16];
+    memcpy(two, kDxt1, 8);
+    memcpy(two + 8, kDxt1Key, 8);
+    const DdsSpec cut = { 5, 3, 0, "DXT1", 0, { 0, 0, 0, 0 }, 0 };
+    for (int y = 0; y < 3; y++) {
+        for (int x = 0; x < 4; x++) want[y * 5 + x] = kDxt1Row[x];
+        want[y * 5 + 4] = kDxt1KeyRow[0];
+    }
+    dds_expect("DXT1 5x3", &cut, two, 16, want, 15);
+
+    /* Uncompressed texels, the bytes in the order the masks name; without an alpha mask they are opaque. */
+    static const uint8_t bytes[16] = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 };
+    const DdsSpec bgra = { 2, 2, 0, NULL, 32, { 0xff0000u, 0xff00u, 0xffu, 0xff000000u }, 0 };
+    static const uint32_t w_bgra[4] = { 0x04010203u, 0x08050607u, 0x0c090a0bu, 0x100d0e0fu };
+    dds_expect("BGRA", &bgra, bytes, 16, w_bgra, 4);
+    const DdsSpec dx10_bgra = { 2, 2, 1, "DX10", 0, { 0, 0, 0, 0 }, 87 };
+    dds_expect("DX10 BGRA", &dx10_bgra, bytes, 16, w_bgra, 4);
+    const DdsSpec bgrx = { 2, 2, 0, NULL, 32, { 0xff0000u, 0xff00u, 0xffu, 0 }, 0 };
+    static const uint32_t w_bgrx[4] = { 0xff010203u, 0xff050607u, 0xff090a0bu, 0xff0d0e0fu };
+    dds_expect("BGRX", &bgrx, bytes, 16, w_bgrx, 4);
+    const DdsSpec dx10_rgba = { 2, 2, 1, "DX10", 0, { 0, 0, 0, 0 }, 28 };
+    static const uint32_t w_rgba[4] = { 0x04030201u, 0x08070605u, 0x0c0b0a09u, 0x100f0e0du };
+    dds_expect("DX10 RGBA", &dx10_rgba, bytes, 16, w_rgba, 4);
+    const DdsSpec bgr = { 2, 2, 0, NULL, 24, { 0xff0000u, 0xff00u, 0xffu, 0 }, 0 };
+    static const uint32_t w_bgr[4] = { 0xff010203u, 0xff040506u, 0xff070809u, 0xff0a0b0cu };
+    dds_expect("BGR", &bgr, bytes, 12, w_bgr, 4);
+}
+
+static void dds_refused(const char *what, const uint8_t *f, size_t n, const char *reason) {
+    NkDdsInfo g;
+    char why[96] = "";
+    CHECK(!nk_dds_check(f, n, NK_TEXREPL_MAX_DIM, &g, why, sizeof(why)) && strstr(why, reason),
+          "dds %s: not refused for \"%s\" (\"%s\")", what, reason, why);
+}
+
+/* Every header field that sizes or shapes the data, one wrong value at a time, and every cut length. */
+static void test_dds_refusals(void) {
+    uint8_t data[32];
+    for (size_t i = 0; i < sizeof(data); i += 8) memcpy(data + i, kDxt1, 8);
+    const DdsSpec sp = { 8, 4, 3, "DXT1", 0, { 0, 0, 0, 0 }, 0 };   /* 8x4, 4x2 and 2x1: 2 + 1 + 1 blocks */
+    size_t n = 0;
+    uint8_t *f = dds_build(&sp, data, 32, &n);
+    NkDdsInfo g;
+    char why[96] = "";
+    CHECK(nk_dds_check(f, n, NK_TEXREPL_MAX_DIM, &g, why, sizeof(why)) && g.levels == 3 && g.data_bytes == 32 &&
+          nk_dds_texels(&g) == 32u + 8u + 2u, "dds chain: %s", why);
+    for (size_t cut = 0; cut < n; cut++) {
+        uint8_t *part = (uint8_t *)malloc(cut ? cut : 1u);   /* its own block, so a read past the cut is found */
+        memcpy(part, f, cut);
+        dds_refused("cut short", part, cut, cut < 4 ? "no DDS signature" : cut < 128 ? "cut short in its DDS header" : "cut short: ");
+        free(part);
+    }
+    static const struct { const char *what; int at; uint32_t v; const char *reason; } kBad[] = {
+        { "a header size of 0", 4, 0, "sizes 124 and 32" },
+        { "a pixel format size of 24", 76, 24, "sizes 124 and 32" },
+        { "a height of 0", 12, 0, "8x0 is not 1 to 2048" },
+        { "a width of 0", 16, 0, "0x4 is not 1 to 2048" },
+        { "a width of 4096", 16, 4096, "4096x4 is not 1 to 2048" },
+        { "a height of 2^32 - 1", 12, 0xffffffffu, "8x4294967295 is not 1 to 2048" },
+        { "5 levels", 28, 5, "5 DDS mip levels, more than 8x4 has" },
+        { "2^32 - 1 levels", 28, 0xffffffffu, "4294967295 DDS mip levels" },
+        { "a larger size", 16, 16, "cut short: 32 bytes of" },
+        { "a cube map", 112, 0x200u, "cube map" },
+        { "a volume", 112, 0x200000u, "volume" },
+        { "no pixel format", 80, 0, "neither RGB nor block-compressed" },
+        { "DXT2", 84, 0x32545844u, "premultiplied" },
+        { "ATI2", 84, 0x32495441u, "format ATI2 is not read" },
+        { "a half-float format number", 84, 113u, "format number 113 is not read" },
+        { "a DX10 header it does not hold", 84, 0x30315844u, "one 2D image" },
+    };
+    for (size_t i = 0; i < sizeof(kBad) / sizeof(kBad[0]); i++) {
+        uint8_t save[4];
+        memcpy(save, f + kBad[i].at, 4);
+        le32(f + kBad[i].at, kBad[i].v);
+        dds_refused(kBad[i].what, f, n, kBad[i].reason);
+        memcpy(f + kBad[i].at, save, 4);
+    }
+    le32(f + 8, 0x801007u);   /* DDSD_DEPTH */
+    le32(f + 24, 2);
+    dds_refused("a depth of 2", f, n, "volume");
+    free(f);
+
+    static const struct { const char *what; int at; uint32_t v; const char *reason; } kBad10[] = {
+        { "BC5", 128, 83, "DXGI format 83 is not read" },
+        { "a 3D resource", 132, 4, "not one 2D image" },
+        { "a cube flag", 136, 4, "not one 2D image" },
+        { "an array of 6", 140, 6, "not one 2D image" },
+        { "premultiplied alpha", 144, 2, "premultiplied" },
+    };
+    const DdsSpec dx10 = { 4, 4, 1, "DX10", 0, { 0, 0, 0, 0 }, 71 };
+    f = dds_build(&dx10, kDxt1, 8, &n);
+    dds_refused("a cut DX10 header", f, 147, "cut short in its DX10 header");
+    for (size_t i = 0; i < sizeof(kBad10) / sizeof(kBad10[0]); i++) {
+        uint8_t save[4];
+        memcpy(save, f + kBad10[i].at, 4);
+        le32(f + kBad10[i].at, kBad10[i].v);
+        dds_refused(kBad10[i].what, f, n, kBad10[i].reason);
+        memcpy(f + kBad10[i].at, save, 4);
+    }
+    free(f);
+
+    static const DdsSpec kMasks[] = {
+        { 1, 1, 0, NULL, 16, { 0xf800u, 0x7e0u, 0x1fu, 0 }, 0 },
+        { 1, 1, 0, NULL, 32, { 0xff0000u, 0xff0000u, 0xffu, 0 }, 0 },
+        { 1, 1, 0, NULL, 32, { 0x3ff00000u, 0xffc00u, 0x3ffu, 0 }, 0 },
+        { 1, 1, 0, NULL, 24, { 0xff0000u, 0xff00u, 0xffu, 0xff000000u }, 0 },
+        { 1, 1, 0, NULL, 0, { 0, 0, 0, 0 }, 0 },
+    };
+    for (size_t i = 0; i < sizeof(kMasks) / sizeof(kMasks[0]); i++) {
+        f = dds_build(&kMasks[i], data, 4, &n);
+        dds_refused("channel masks", f, n, "masks are not whole bytes");
+        free(f);
+    }
+
+    /* Seeded changes of 1 to 4 header bytes: each file is refused, or decodes inside its own size. */
+    uint32_t seed = 0x2580u, decoded = 0;
+    for (int round = 0; round < 20000; round++) {
+        const DdsSpec *base = round & 1 ? &sp : &dx10;
+        f = dds_build(base, data, base == &sp ? 32 : 8, &n);
+        for (uint32_t k = t_rand(&seed) % 4u + 1u; k; k--) f[4u + t_rand(&seed) % (n - 4u)] = (uint8_t)t_rand(&seed);
+        if (nk_dds_check(f, n, 64, &g, why, sizeof(why))) {
+            uint32_t *px = (uint32_t *)malloc(nk_dds_texels(&g) * 4u);
+            nk_dds_decode(f, &g, px);
+            free(px);
+            decoded++;
+        }
+        free(f);
+    }
+    CHECK(decoded > 1000 && decoded < 19000, "seeded DDS headers: %u of 20000 decoded", decoded);
+}
+
+/* DDS files in a pack: one named by its hash, one a [hashes] line names .png, a chain inside one file,
+ * which wins over the file listed for level 1, and what the chain takes of the budget. */
+static void test_dds_pack(void) {
+    char dir[512], path[600], err[256] = "";
+    make_pack(dir, sizeof(dir), "texrepl_dds");
+    uint8_t blocks[24];
+    memcpy(blocks, kDxt1, 8);
+    memcpy(blocks + 8, kDxt1Key, 8);
+    memcpy(blocks + 16, kDxt1, 8);
+    const DdsSpec one = { 4, 4, 0, "DXT1", 0, { 0, 0, 0, 0 }, 0 }, chain = { 4, 4, 3, "DXT1", 0, { 0, 0, 0, 0 }, 0 };
+    size_t n = 0;
+    uint8_t *f = dds_build(&one, blocks, 8, &n);
+    pack_path(path, sizeof(path), "texrepl_dds", "0880e0000000010100000001.dds");
+    file_save(path, f, n);
+    pack_path(path, sizeof(path), "texrepl_dds", "named.png");
+    file_save(path, f, n);
+    pack_path(path, sizeof(path), "texrepl_dds", "cut.dds");
+    file_save(path, f, n - 1u);
+    free(f);
+    f = dds_build(&chain, blocks, 24, &n);
+    pack_path(path, sizeof(path), "texrepl_dds", "chain.dds");
+    file_save(path, f, n);
+    free(f);
+    save_png_spec("texrepl_dds", "half.png", 2, 2, 0x301u);
+    save_png_spec("texrepl_dds", "text.dds", 2, 2, 0x302u);   /* a PNG under a .dds name */
+    pack_path(path, sizeof(path), "texrepl_dds", "bad.dds");
+    write_text(path, "not a picture");
+    pack_path(path, sizeof(path), "texrepl_dds", "textures.ini");
+    write_text(path, "[options]\nhash = quick\n[hashes]\n0880e0000000010100000002 = named.png\n"
+                     "0880e0000000010100000003 = chain.dds\n0880e0000000010100000003_1 = half.png\n"
+                     "0880e0000000010100000004 = cut.dds\n0880e0000000010100000005 = bad.dds\n"
+                     "0880e0000000010100000006 = text.dds\n");
+    NkTexRepl *p = nk_texrepl_open(dir, 0, err, sizeof(err));
+    CHECK(p != NULL, "the DDS pack: %s", err);
+    if (!p) return;
+    CHECK(!has_diag(p, "hash-named"), "a hash-named DDS file reported as not decoded");
+    NkTexReplId id = { 0x0880e000u, 3u, 0x0101u, 0u, 1u };
+    NkTexReplHit hit;
+    for (uint32_t k = 1; k <= 2u; k++) {
+        id.hash = k;
+        CHECK(nk_texrepl_lookup(p, &id, &hit) == 1 && hit.w == 4 && hit.h == 4 && !memcmp(hit.rgba, kDxt1Row, 16) &&
+              !memcmp(hit.rgba + 12, kDxt1Row, 16), "DDS image %u not drawn as its texels", k);
+        nk_texrepl_unpin(p, &hit);
+    }
+    NkTexReplStats s0, s1;
+    nk_texrepl_stats(p, &s0);
+    id.hash = 3u;
+    static const int side[4] = { 4, 2, 1, 0 };
+    static const uint32_t first[3] = { 0xff0000ffu, 0xffff0000u, 0xff0000ffu };
+    for (int l = 3; l >= 0; l--) {   /* the last level first: nothing below it was decoded before */
+        const int got = nk_texrepl_lookup_level(p, &id, l, &hit);
+        CHECK(got == (l < 3) && (!got || (hit.w == side[l] && hit.h == side[l] && hit.rgba[0] == first[l])),
+              "level %d of a DDS chain: %d, %dx%d", l, got, hit.w, hit.h);
+        nk_texrepl_unpin(p, &hit);
+    }
+    nk_texrepl_stats(p, &s1);
+    CHECK(s1.loaded == s0.loaded + 1u && s1.cache_bytes - s0.cache_bytes == (16u + 4u + 1u) * 4u,
+          "a DDS chain: %llu decodes, %llu bytes held", (unsigned long long)(s1.loaded - s0.loaded),
+          (unsigned long long)(s1.cache_bytes - s0.cache_bytes));
+    CHECK(has_diag(p, "chain.dds: holds 3 mip levels of its own"), "the file listed for level 1 is not said to be unread");
+    id.hash = 4u;
+    CHECK(!nk_texrepl_lookup(p, &id, &hit) && has_diag(p, "cut.dds: not a DDS image this module decodes (its DDS data is cut short"),
+          "a cut DDS not refused by name");
+    id.hash = 5u;
+    CHECK(!nk_texrepl_lookup(p, &id, &hit) && has_diag(p, "bad.dds: not a DDS image this module decodes (no "),
+          "a .dds file with other bytes not refused by name");
+    id.hash = 6u;
+    CHECK(nk_texrepl_lookup(p, &id, &hit) == 1 && hit.w == 2, "a PNG under a .dds name");
+    nk_texrepl_unpin(p, &hit);
+    nk_texrepl_close(p);
+
+    /* The budget counts every level: 84 bytes hold the chain, 80 (level 0 alone and one more) do not. */
+    for (uint64_t budget = 80; budget <= 84u; budget += 4u) {
+        p = nk_texrepl_open(dir, budget, err, sizeof(err));
+        id.hash = 3u;
+        CHECK(p && lookup_unpin(p, id, 0) == (budget == 84u), "a chain of 84 bytes under a budget of %llu",
+              (unsigned long long)budget);
+        nk_texrepl_close(p);
+    }
+}
+
 /* The shared images' guards. A full budget: an image the budget cannot hold now is not read again
  * on each lookup while the held ones stay pinned. A mip level whose image is the wrong size is not
  * decoded, nor read again once its size is known. A chain whose level 0 image proved unusable
@@ -3923,6 +4245,9 @@ int main(int argc, char **argv) {
     test_png_seeds();
     test_png_plte_lenient();
     test_png_checks_pinned();
+    test_dds_formats();
+    test_dds_refusals();
+    test_dds_pack();
     test_image_guards();
     test_png_bomb();
     test_png_work();

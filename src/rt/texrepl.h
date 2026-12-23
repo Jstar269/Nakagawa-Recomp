@@ -26,8 +26,10 @@
  *   [reducehashranges] w,h = fraction          (with reduceHash)
  *   and hash-named files in the root (24 characters, or 26-27 with "_<level>"; .png, .dds, .ktx2,
  *   .zim), which need no ini line. Only the first section of each name is read, as in PPSSPP.
+ * An image is a PNG or a DDS (texrepl_dds.h), told apart by its bytes. A DDS that holds mip levels is
+ * its texture's whole chain; files listed for the other levels are then not read.
  * What is not applied is reported, never silently ignored: [filtering], [games], saveIndexed,
- * DDS/KTX2/ZIM images (listed, so they match, but not decoded), a texture [indexed] marks (its
+ * KTX2/ZIM images (listed, so they match, but not decoded), a texture [indexed] marks (its
  * image holds palette indices, so it is not replaced), and any key or section this module does not
  * know each add a line to nk_texrepl_diag.
  *
@@ -35,7 +37,7 @@
  * cannot be read or is malformed: a line that is no comment, section or key = value, an unfinished
  * or indented section header, a line before any section, no hash type or an unknown one, a
  * textures.ini over 4 MiB, a damaged ZIP or one with an unsafe name. One image that cannot be used
- * (missing, not a regular file, outside the pack folder, over 64 MiB, a bad PNG, the wrong size for
+ * (missing, not a regular file, outside the pack folder, over 64 MiB, a bad PNG or DDS, the wrong size for
  * its level, over the budget) is skipped: its texture is drawn as the game draws it, a line goes to
  * nk_texrepl_diag and stats.skipped counts it.
  *
@@ -159,15 +161,16 @@ typedef struct NkTexReplHit {
 
 /* The replacement for a texture, or none. Returns 1 and fills `out` (the image stays in memory
  * until nk_texrepl_unpin), or 0: no entry, a "leave alone" entry, an unsupported or unreadable file,
- * or an image the budget cannot hold. The first lookup of an entry decodes its PNG on the calling
+ * or an image the budget cannot hold. The first lookup of an entry decodes its file on the calling
  * thread. The same as nk_texrepl_lookup_level with level 0. */
 int nk_texrepl_lookup(NkTexRepl *pack, const NkTexReplId *id, NkTexReplHit *out);
 /* How many mip levels the pack lists for the texture (0 to NK_TEXREPL_MAX_LEVELS; 0 when it lists
  * none or leaves the texture alone). Listed is not usable: see nk_texrepl_lookup_level. */
 int nk_texrepl_level_count(const NkTexRepl *pack, const NkTexReplId *id);
-/* Mip level `level` of the texture's replacement, as PPSSPP loads a chain: it counts only when
- * every level from 0 up to it is a readable PNG and level n is level 0's size halved n times (at
- * least 1), so a chain stops at its first unusable level. Returns 1 and fills `out` as
+/* Mip level `level` of the texture's replacement, as PPSSPP loads a chain. When level 0's file is a DDS
+ * with mip levels of its own, they are the chain. Otherwise a level counts only when every level from
+ * 0 up to it is a readable image and level n is level 0's size halved n times (at least 1), so a
+ * chain stops at its first unusable level. Returns 1 and fills `out` as
  * nk_texrepl_lookup does, or 0. The renderer does not draw levels above 0 yet. */
 int nk_texrepl_lookup_level(NkTexRepl *pack, const NkTexReplId *id, int level, NkTexReplHit *out);
 /* The cache key a file of this pack names texture `id` by first: nk_texrepl_cache_key, with the

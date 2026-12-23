@@ -20,8 +20,8 @@
  * The hashes must match PPSSPP's bit for bit, since a pack's file names depend on them; the
  * selftest checks them against fixed quick-hash vectors taken from PPSSPP's own code and published
  * xxHash vectors (XXH32 and XXH64 are the public algorithms). The ini parser, the PNG decoder (written
- * from the PNG specification, its image data unpacked by src/core/nk_psp_inflate.c), the cache and
- * the budget are this project's own. The ini line rules, the texture-name and mip-chain
+ * from the PNG specification, its image data unpacked by src/core/nk_psp_inflate.c), the DDS decoder
+ * (texrepl_dds.c), the cache and the budget are this project's own. The ini line rules, the texture-name and mip-chain
  * rules and the ZIP pack rules follow the behaviour of PPSSPP's IniFile.cpp and TextureReplacer.cpp
  * at the same revision, read as reference and written here in this project's own code; ZIP packs are
  * read in place through the project's own reader (src/core/nk_zip.h).
@@ -30,6 +30,7 @@
 #define _XOPEN_SOURCE 700   /* realpath, O_CLOEXEC and O_NOCTTY under -std=c99 */
 #endif
 #include "texrepl.h"
+#include "texrepl_dds.h"
 
 #include "nk_platform.h"
 #include "nk_zip.h"
@@ -287,8 +288,9 @@ static uint64_t now_ns(void) {
  * counts against the budget once. */
 typedef struct {
     char *file;            /* under the pack's root, '/' between folders */
-    uint32_t *rgba;        /* decoded image while state is 1 */
+    uint32_t *rgba;        /* decoded image while state is 1: its levels, one after another */
     int w, h;              /* known while state is 1 or 3 */
+    int levels;            /* known with them: the mip levels the file itself holds (a DDS; a PNG has 1) */
     uint8_t state;         /* 0 not read yet, 1 decoded, 2 cannot be used, 3 size known, image not held */
     uint32_t pins;
     uint32_t lru_prev, lru_next; /* the held (state 1) images, most recently used first: 1 + row, 0 none */
@@ -310,7 +312,8 @@ typedef struct {
     uint64_t cachekey;
     uint32_t hash;
     uint32_t level_n;
-    uint32_t indexed_noted;
+    uint8_t indexed_noted;
+    uint8_t own_noted;     /* its level 0 file holds a chain, so its other levels' files are not read: noted */
     Level *levels;
 } Alias;
 
@@ -355,7 +358,7 @@ struct NkTexRepl {
     size_t record_n, record_cap;
     IndexedKey *indexed;
     size_t indexed_n, indexed_cap;
-    size_t nonpng_listed;
+    size_t undecoded_listed;   /* hash-named files of a kind this module does not decode */
     Alias *aliases;
     size_t alias_n;
     Image *images;             /* every file the levels name, once (images_build) */
@@ -1479,17 +1482,20 @@ static int ends_with_ci(const char *s, const char *suffix) {
     return a >= b && ci_equal(s + a - b, suffix);
 }
 
+/* Whether a file of this name is one this module decodes. */
+static int image_name_decoded(const char *name) { return ends_with_ci(name, ".png") || ends_with_ci(name, ".dds"); }
+
 /* A file in the pack's root named for a texture, as PPSSPP's ScanForHashNamedFiles takes one: a
  * name of 24 characters, or 26 to 27 with '_' at the 25th, before a .png, .dds, .ktx2 or .zim
- * extension, and not starting with '.'. Each is listed; only PNG is decoded. */
+ * extension, and not starting with '.'. Each is listed; only PNG and DDS are decoded. */
 static int scan_name(NkTexRepl *p, const char *name) {
     if (!name || !*name || name[0] == '.') return 1;
     const char *dot = strrchr(name, '.');
     if (!dot) return 1;
     size_t stem = (size_t)(dot - name);
     if (!(stem == 24 || (stem >= 26 && stem <= 27 && name[24] == '_'))) return 1;
-    int png = ends_with_ci(name, ".png");
-    if (!png && !ends_with_ci(name, ".dds") && !ends_with_ci(name, ".ktx2") && !ends_with_ci(name, ".zim")) return 1;
+    const int decoded = image_name_decoded(name);
+    if (!decoded && !ends_with_ci(name, ".ktx2") && !ends_with_ci(name, ".zim")) return 1;
     char base[40];
     memcpy(base, name, stem);
     base[stem] = '\0';
@@ -1497,7 +1503,7 @@ static int scan_name(NkTexRepl *p, const char *name) {
     uint32_t h;
     int level;
     if (!parse_hash_name(base, &ck, &h, &level)) return 1;
-    if (!png) p->nonpng_listed++;
+    if (!decoded) p->undecoded_listed++;
     return record_push(p, ck, h, level, name);
 }
 
@@ -1718,9 +1724,9 @@ static NkTexRepl *texrepl_open(const char *path, uint64_t budget_bytes, char *er
     if (!aliases_build(p) || !images_build(p)) { snprintf(err, err_cap, "out of memory"); return open_fail(p); }
     indexed_finish(p);
     ranges_finish(p);
-    if (p->nonpng_listed)
-        diag_add(p, "%zu hash-named DDS, KTX2 or ZIM files listed; only PNG replacements are decoded in this version",
-                 p->nonpng_listed);
+    if (p->undecoded_listed)
+        diag_add(p, "%zu hash-named KTX2 or ZIM files listed; only PNG and DDS replacements are decoded in this version",
+                 p->undecoded_listed);
     p->stats.open_ns = now_ns() - t0;
     p->stats.index_bytes = index_bytes(p);
     return p;
@@ -1902,6 +1908,19 @@ static void lru_push_front(NkTexRepl *p, Image *im) {
     p->lru_head = row;
 }
 
+/* The size of mip level `level` of a side, at least 1. */
+static int side_at(int side, uint32_t level) { return side >> level > 0 ? side >> level : 1; }
+
+/* The texels before level `level` in an image that holds its levels one after another. */
+static size_t image_level_at(const Image *im, uint32_t level) {
+    size_t n = 0;
+    for (uint32_t l = 0; l < level; l++) n += (size_t)side_at(im->w, l) * (size_t)side_at(im->h, l);
+    return n;
+}
+
+/* What an image's decoded levels take in memory. */
+static uint64_t image_bytes(const Image *im) { return (uint64_t)image_level_at(im, (uint32_t)im->levels) * 4u; }
+
 /* Drops the least recently used images nobody holds a pin on until `need` more bytes fit, or none
  * is left to drop. Each step looks at one held image. */
 static void evict_for(NkTexRepl *p, uint64_t need) {
@@ -1914,7 +1933,7 @@ static void evict_for(NkTexRepl *p, uint64_t need) {
         free(v->rgba);
         v->rgba = NULL;
         v->state = 3;   /* its size stays known */
-        p->used -= (uint64_t)v->w * (uint64_t)v->h * 4u;
+        p->used -= image_bytes(v);
         p->stats.evicted++;
     }
 }
@@ -2303,13 +2322,13 @@ static int image_load(NkTexRepl *p, Image *im, int decode, int want_w, int want_
         return 0;
     }
     if (im->state == 3) {   /* its size is known: make room before reading the file again */
-        const uint64_t known = (uint64_t)im->w * (uint64_t)im->h * 4u;
+        const uint64_t known = image_bytes(im);
         evict_for(p, known);
         if (p->used + known > p->budget) { p->stats.over_budget++; return 0; }
     }
     if (!path_inside_pack(im->file)) return skip_image(p, im);
-    if (!ends_with_ci(im->file, ".png")) {
-        diag_add(p, "%s: only PNG replacements are read in this version; not used", im->file);
+    if (!image_name_decoded(im->file)) {
+        diag_add(p, "%s: only PNG and DDS replacements are read in this version; not used", im->file);
         return skip_image(p, im);
     }
     /* The ZIP reader's name rules, for a folder's file too: no device name (CON, COM1), no trailing
@@ -2360,25 +2379,31 @@ static int image_load(NkTexRepl *p, Image *im, int decode, int want_w, int want_
         return skip_image(p, im);
     }
     PngInfo g;
+    NkDdsInfo dds;
     char bad[96];
-    if (!png_check(file, size, &g, bad, sizeof(bad))) {
+    /* The bytes say which of the two it is, as in PPSSPP: a pack may name a DDS file .png. */
+    const int is_dds = nk_dds_signature(file, size);
+    const char *const kind = is_dds || ends_with_ci(im->file, ".dds") ? "DDS image" : "PNG";
+    if (!(is_dds ? nk_dds_check(file, size, NK_TEXREPL_MAX_DIM, &dds, bad, sizeof(bad))
+                 : png_check(file, size, &g, bad, sizeof(bad)))) {
         free(file);
-        diag_add(p, "%s: not a PNG this module decodes (%s); not used", im->file, bad);
+        diag_add(p, "%s: not a %s this module decodes (%s); not used", im->file, kind, bad);
         return skip_image(p, im);
     }
-    im->w = g.w;
-    im->h = g.h;
+    im->w = is_dds ? dds.w : g.w;
+    im->h = is_dds ? dds.h : g.h;
+    im->levels = is_dds ? dds.levels : 1;
     im->state = 3;
-    const uint64_t bytes = (uint64_t)g.w * (uint64_t)g.h * 4u;
+    const uint64_t bytes = image_bytes(im);
     if (bytes > p->budget) {
         free(file);
-        diag_add(p, "%s: %dx%d needs %llu KiB, more than the %llu KiB texture budget; not used", im->file, g.w, g.h,
+        diag_add(p, "%s: %dx%d needs %llu KiB, more than the %llu KiB texture budget; not used", im->file, im->w, im->h,
                  (unsigned long long)(bytes >> 10), (unsigned long long)(p->budget >> 10));
         p->stats.over_budget++;
         im->state = 2;
         return 0;
     }
-    if (!decode || (want_w && (g.w != want_w || g.h != want_h))) { free(file); return !decode; }
+    if (!decode || (want_w && (im->w != want_w || im->h != want_h))) { free(file); return !decode; }
     evict_for(p, bytes);
     if (p->used + bytes > p->budget) {
         /* Everything held is in use: draw this texture unreplaced now, and try again on a later lookup. */
@@ -2387,12 +2412,19 @@ static int image_load(NkTexRepl *p, Image *im, int decode, int want_w, int want_
         return 0;
     }
     uint64_t scratch = 0;
-    im->rgba = png_decode(file, size, &g, &scratch, bad, sizeof(bad));
+    if (is_dds) {   /* decoded straight into the result */
+        scratch = bytes;
+        im->rgba = (uint32_t *)malloc((size_t)bytes);
+        if (im->rgba) nk_dds_decode(file, &dds, im->rgba);
+        else snprintf(bad, sizeof(bad), "out of memory");
+    } else {
+        im->rgba = png_decode(file, size, &g, &scratch, bad, sizeof(bad));
+    }
     scratch += size;   /* the file was held throughout */
     if (scratch > p->stats.decode_peak) p->stats.decode_peak = scratch;
     free(file);
     if (!im->rgba) {
-        diag_add(p, "%s: not a PNG this module decodes (%s); not used", im->file, bad);
+        diag_add(p, "%s: not a %s this module decodes (%s); not used", im->file, kind, bad);
         return skip_image(p, im);
     }
     im->state = 1;
@@ -2427,8 +2459,8 @@ static int load_level(NkTexRepl *p, Alias *a, uint32_t level, int decode) {
     int want_w = 0, want_h = 0;
     if (level) {
         const Image *l0 = image_of(p, &a->levels[0]);
-        want_w = l0->w >> level > 0 ? l0->w >> level : 1;
-        want_h = l0->h >> level > 0 ? l0->h >> level : 1;
+        want_w = side_at(l0->w, level);
+        want_h = side_at(l0->h, level);
     }
     const int r = image_load(p, image_of(p, v), decode, want_w, want_h);
     Image *im = image_of(p, v);   /* image_load may have found the file under another name */
@@ -2443,6 +2475,22 @@ static int load_level(NkTexRepl *p, Alias *a, uint32_t level, int decode) {
         v->state = 1;
     }
     return r;
+}
+
+/* The mip levels a texture's level 0 file itself holds: above 1, a DDS chain, which is then the
+ * texture's whole chain, as in PPSSPP (files listed for its other levels are not read). 0 when the
+ * file cannot be used. */
+static int own_levels(NkTexRepl *p, Alias *a) {
+    Level *v = &a->levels[0];
+    if (v->state == 0) load_level(p, a, 0, 0);
+    const Image *im = image_of(p, v);
+    if (v->state != 1 || im->state == 2) return 0;
+    if (im->levels > 1 && a->level_n > 1u && !a->own_noted) {
+        a->own_noted = 1;
+        diag_add(p, "%s: holds %d mip levels of its own; the files listed for its texture's other levels are not read",
+                 im->file, im->levels);
+    }
+    return im->levels;
 }
 
 int nk_texrepl_level_count(const NkTexRepl *p, const NkTexReplId *id) {
@@ -2468,7 +2516,13 @@ int nk_texrepl_lookup_level(NkTexRepl *p, const NkTexReplId *id, int level, NkTe
         p->stats.misses++;
         return 0;
     }
-    if (level < 0 || (uint32_t)level >= a->level_n) { p->stats.misses++; return 0; }
+    if (level < 0 || level >= NK_TEXREPL_MAX_LEVELS) { p->stats.misses++; return 0; }
+    uint32_t inside = 0;   /* the level of the image that is this texture's level */
+    if (level > 0) {
+        const int own = own_levels(p, a);
+        if (own > level) { inside = (uint32_t)level; level = 0; }
+        else if (own > 1 || (uint32_t)level >= a->level_n) { p->stats.misses++; return 0; }
+    }
     /* PPSSPP loads the levels in order and stops at the first it cannot use: every level below this
      * one must be readable, and each the size of level 0 halved, before this one counts. */
     for (uint32_t j = 0; j < (uint32_t)level; j++) {
@@ -2488,9 +2542,9 @@ int nk_texrepl_lookup_level(NkTexRepl *p, const NkTexReplId *id, int level, NkTe
     lru_unlink(p, im);
     lru_push_front(p, im);
     p->stats.hits++;
-    out->rgba = im->rgba;
-    out->w = im->w;
-    out->h = im->h;
+    out->rgba = im->rgba + image_level_at(im, inside);
+    out->w = side_at(im->w, inside);
+    out->h = side_at(im->h, inside);
     out->pin = im;
     return 1;
 }
