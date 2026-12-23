@@ -180,14 +180,14 @@ so use the table to find the key. On a PlayStation-style pad the face buttons ar
 Triangle, and the shoulders L1 and R1. The touchpad click and the Mic button do nothing in a game unless you bind them
 in **Controller and keyboard**.
 
-On Windows, an Xbox pad's **Share** button and an Xbox Elite's paddles do not reach Nakagawa, so you cannot choose them
-in **Controller and keyboard**. To use the paddles of an Elite Series 2, give each one a job in Microsoft's Xbox
+On Windows, an Xbox pad's **Share** button does not reach Nakagawa, and neither do an Xbox Elite Series 2's paddles as
+buttons of their own, so you cannot choose them in **Controller and keyboard**. To use the paddles of an Elite Series 2, give each one a job in Microsoft's Xbox
 Accessories app, in a profile you switch to with the pad's Profile button:
 
 - Give the paddle another controller button. Nakagawa then sees that button.
-- To keep the paddle apart from the other buttons, give it a keyboard key, such as **Q** for L. Microsoft says this
-  works on a PC only over the USB cable or the Xbox Wireless Adapter. For a key that is not in the table, choose it in
-  **Controller and keyboard** under **Keyboard**.
+- Give the paddle a keyboard key, such as **Q**, which is the PSP's L button by default. For a job of its own, use a key
+  that is not in the table and choose it in **Controller and keyboard** under **Keyboard**. Microsoft says keys work on
+  a PC only over the USB cable or the Xbox Wireless Adapter.
 
 Microsoft's [Elite Series 2 page](https://support.xbox.com/en-US/help/hardware-network/controller/get-to-know-elite-series-2)
 has the steps. Neither way has been tried with an Elite in Nakagawa yet.
