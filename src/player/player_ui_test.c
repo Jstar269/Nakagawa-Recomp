@@ -2003,6 +2003,22 @@ void player_ui_test_report_update_phase(const PlayerUiTest *t, const PlayerApp *
                app->update.zip_path[0] ? app->update.zip_path : "none",
                app->update.install_dir[0] ? app->update.install_dir : "none");
         fflush(stdout);
+        /* NK_UI_TEST_UPDATE_CHANGE_ZIP=append or remove: what happens to the downloaded file
+           between its check and Install. */
+        const char *change = getenv("NK_UI_TEST_UPDATE_CHANGE_ZIP");
+        if (change != NULL && app->update.phase == PLAYER_UPDATE_DOWNLOADED) {
+            bool changed;
+            if (strcmp(change, "remove") == 0) {
+                changed = nk_remove_utf8(app->update.zip_path) == 0;
+            } else {
+                FILE *zip = nk_fopen_utf8(app->update.zip_path, "ab");
+                changed = zip != NULL && fputc('x', zip) == 'x';
+                if (zip != NULL && fclose(zip) != 0) changed = false;
+            }
+            if (!changed) {
+                fprintf(stderr, "[PLAYER_UI_TEST] the downloaded update could not be changed\n");
+            }
+        }
     }
 }
 

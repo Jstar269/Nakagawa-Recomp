@@ -1029,7 +1029,7 @@ static void test_signatures(void) {
         assert(!nk_update_expected_sha256(&release, &key, k_good_checksum, good_length, other,
                                           strlen(other), minisig2, minisig2_length, sha, &error));
         assert(strcmp(error.code, "UPDATE_SIGNATURE_UNKNOWN_KEY") == 0);
-        assert(strstr(error.message, "release page") != NULL);
+        assert(strstr(error.message, "release page") == NULL);
         /* The .minisig2 alone from another key: refused the same way. */
         other2 = sign_minisig2(&stranger, k_good_checksum, good_length, TEST_TRUSTED_COMMENT);
         assert(!nk_update_expected_sha256(&release, &key, k_good_checksum, good_length, minisig,
@@ -1607,6 +1607,20 @@ static void test_download(void) {
     assert(!nk_update_download(fake_open, &net, &release, &signer.keys, downloads, NULL, NULL,
                                zip, sizeof(zip), NULL, &error));
     assert(strcmp(error.code, "UPDATE_OFFLINE") == 0);
+    /* The three failures whose text says not to download by hand, and no other. */
+    assert(nk_update_error_distrusts_release("UPDATE_SIGNATURE_INVALID"));
+    assert(nk_update_error_distrusts_release("UPDATE_SIGNATURE_UNKNOWN_KEY"));
+    assert(nk_update_error_distrusts_release("UPDATE_HASH_MISMATCH"));
+    assert(!nk_update_error_distrusts_release("UPDATE_CHECKSUM_WRONG_FILE"));
+    assert(!nk_update_error_distrusts_release("UPDATE_SIGNATURE_UNREADABLE"));
+    assert(!nk_update_error_distrusts_release("UPDATE_OFFLINE"));
+    assert(!nk_update_error_distrusts_release("") && !nk_update_error_distrusts_release(NULL));
+    /* Only a download that was checked again is one to unpack by hand. */
+    assert(nk_update_error_leaves_checked_download("UPDATE_UNPACK_FAILED"));
+    assert(nk_update_error_leaves_checked_download("UPDATE_INSTALL_INCOMPLETE"));
+    assert(!nk_update_error_leaves_checked_download("UPDATE_HASH_MISMATCH"));
+    assert(!nk_update_error_leaves_checked_download("UPDATE_DOWNLOAD_REMOVED"));
+    assert(!nk_update_error_leaves_checked_download("UPDATE_INSTALL_ARCHIVE_UNVERIFIED"));
     printf("[UPDATE_CHECK_TEST] download verification: PASS\n");
 }
 
@@ -3513,12 +3527,15 @@ static void test_interrupted_install_staging(void) {
                  native_test_get_root(), sep);
         snprintf(log_path, sizeof(log_path), "%s%cinstall-retry.log", native_test_get_root(), sep);
         assert(nk_update_claim_staging(staging, &error));
+        NkUpdateArchiveIdentity identity;
+        memset(&identity, 0, sizeof(identity));
+        memset(identity.sha256, 'a', sizeof(identity.sha256) - 1);
+        identity.size_bytes = 1;
+        assert(!nk_update_install("missing.zip", target, log_path, &identity, &error));
+        assert(strcmp(error.code, "UPDATE_DOWNLOAD_REMOVED") == 0);
+        /* Nothing to compare it with: refused, whatever the file is. */
         assert(!nk_update_install("missing.zip", target, log_path, NULL, &error));
-#if defined(__linux__) && !defined(__ANDROID__)
         assert(strcmp(error.code, "UPDATE_INSTALL_ARCHIVE_UNVERIFIED") == 0);
-#else
-        assert(strcmp(error.code, "UPDATE_UNPACK_FAILED") == 0);
-#endif
         assert(nk_platform_path_missing(staging));
         assert(nk_platform_path_missing(target));
         /* An unmarked folder still stops it, untouched. */
@@ -3532,6 +3549,39 @@ static void test_interrupted_install_staging(void) {
 #endif
     printf("[UPDATE_CHECK_TEST] interrupted install staging: PASS\n");
 }
+
+#if defined(_WIN32) || defined(_WIN64) || (defined(__linux__) && !defined(__ANDROID__))
+static bool fixture_archive_identity(const char *path, NkUpdateArchiveIdentity *identity) {
+    FILE *file = nk_fopen_utf8(path, "rb");
+    NkSha256 hash;
+    unsigned char buffer[4096];
+    unsigned char bytes[32];
+    size_t count;
+    bool ok;
+    if (!file) return false;
+    identity->size_bytes = 0;
+    nk_sha256_init(&hash);
+    while ((count = fread(buffer, 1, sizeof(buffer), file)) != 0) {
+        identity->size_bytes += count;
+        nk_sha256_update(&hash, buffer, count);
+    }
+    ok = !ferror(file);
+    fclose(file);
+    nk_sha256_finish(&hash, bytes);
+    for (size_t i = 0; i < sizeof(bytes); i++) {
+        snprintf(identity->sha256 + i * 2, 3, "%02x", (unsigned)bytes[i]);
+    }
+    return ok;
+}
+
+/* Existing extraction fixtures supply the digest of their own synthetic input. */
+static bool install_fixture(const char *archive, const char *target, const char *log_path,
+                            NkUpdateError *error) {
+    NkUpdateArchiveIdentity identity;
+    assert(fixture_archive_identity(archive, &identity));
+    return nk_update_install(archive, target, log_path, &identity, error);
+}
+#endif
 
 #if defined(_WIN32) || defined(_WIN64)
 /* One file of a synthetic ustar archive (Windows' tar.exe reads it whatever the
@@ -3581,6 +3631,64 @@ static void write_release_archive(const char *path, const char *extra_line) {
     fclose(archive);
 }
 
+/* The ZIP is hashed again at Install: one that changed since its download was verified is
+   deleted and nothing is unpacked; one another program is still writing is refused and
+   kept. nk_platform_open_read_deny_writes, which the install holds it open with, lets
+   Windows' tar.exe read it (test_install_listed_names installs through it) and lets nobody
+   write or delete it. */
+static void test_install_checks_the_zip_again(void) {
+    char sep = nk_platform_path_separator();
+    char archive[NATIVE_TEST_PATH_MAX + 32];
+    char target[NATIVE_TEST_PATH_MAX + 48];
+    char log_path[NATIVE_TEST_PATH_MAX + 24];
+    NkUpdateArchiveIdentity identity;
+    NkUpdateError error;
+    FILE *file;
+    bool shared = true;
+    snprintf(archive, sizeof(archive), "%s%cchanged.zip", native_test_get_root(), sep);
+    snprintf(target, sizeof(target), "%s%cnakagawa-recomp-0.4.0-windows-x64",
+             native_test_get_root(), sep);
+    snprintf(log_path, sizeof(log_path), "%s%cinstall-changed.log", native_test_get_root(), sep);
+    write_release_archive(archive, NULL);
+    assert(fixture_archive_identity(archive, &identity));
+
+    file = nk_fopen_utf8(archive, "ab");
+    assert(file);
+    assert(!nk_update_install(archive, target, log_path, &identity, &error));
+    assert(strcmp(error.code, "UPDATE_INSTALL_ARCHIVE_UNVERIFIED") == 0);
+    assert(strstr(error.message, "could not be checked") != NULL);
+    assert(nk_platform_file_exists(archive) && nk_platform_path_missing(target));
+    fclose(file);
+
+    file = nk_platform_open_read_deny_writes(archive, &shared);
+    assert(file && !shared);
+    assert(nk_fopen_utf8(archive, "ab") == NULL && nk_remove_utf8(archive) != 0);
+    fclose(file);
+
+    /* Another release archive, valid in itself. */
+    write_release_archive(archive, "\r\n");
+    assert(!nk_update_install(archive, target, log_path, &identity, &error));
+    assert(strcmp(error.code, "UPDATE_HASH_MISMATCH") == 0);
+    assert(nk_platform_path_missing(archive) && nk_platform_path_missing(target));
+    assert(strstr(error.message, "Nakagawa deleted it") != NULL);
+
+    /* One that cannot be deleted either: refused the same way, and not called deleted. */
+    write_release_archive(archive, "\r\n");
+    assert(SetFileAttributesA(archive, FILE_ATTRIBUTE_READONLY));
+    assert(!nk_update_install(archive, target, log_path, &identity, &error));
+    assert(strcmp(error.code, "UPDATE_HASH_MISMATCH") == 0);
+    assert(strstr(error.message, "deleted") == NULL);
+    assert(strstr(error.message, "Don't download it by hand") != NULL);
+    assert(nk_platform_file_exists(archive) && nk_platform_path_missing(target));
+    assert(SetFileAttributesA(archive, FILE_ATTRIBUTE_NORMAL));
+    assert(nk_remove_utf8(archive) == 0);
+
+    assert(!nk_update_install(archive, target, log_path, &identity, &error));
+    assert(strcmp(error.code, "UPDATE_DOWNLOAD_REMOVED") == 0);
+    assert(!nk_platform_file_exists(log_path));   /* tar.exe never ran */
+    printf("[UPDATE_CHECK_TEST] install checks the ZIP again: PASS\n");
+}
+
 /* SHA256SUMS.txt names are read as paths: dots inside a file name are a name, a
    component of dots alone is refused, and a line too long for the buffer is a path
    too long for the folder, never a file the unpack left out. */
@@ -3599,7 +3707,7 @@ static void test_install_listed_names(void) {
     snprintf(log_path, sizeof(log_path), "%s%cinstall-names.log", native_test_get_root(), sep);
 
     write_release_archive(archive, NULL);
-    assert(nk_update_install(archive, target, log_path, NULL, &error));
+    assert(install_fixture(archive, target, log_path, &error));
     assert(error.code[0] == '\0');
     assert(nk_platform_file_exists(notes));
     assert(nk_platform_remove_tree(target, NULL));
@@ -3607,7 +3715,7 @@ static void test_install_listed_names(void) {
     write_release_archive(archive,
                           "0000000000000000000000000000000000000000000000000000000000000000"
                           "  licenses/../SHA256SUMS.txt\r\n");
-    assert(!nk_update_install(archive, target, log_path, NULL, &error));
+    assert(!install_fixture(archive, target, log_path, &error));
     assert(strcmp(error.code, "UPDATE_INSTALL_INCOMPLETE") == 0);
     assert(strstr(error.message, "licenses/../SHA256SUMS.txt") != NULL);
     assert(nk_platform_path_missing(target));
@@ -3616,7 +3724,7 @@ static void test_install_listed_names(void) {
     memcpy(long_line, "0000000000000000000000000000000000000000000000000000000000000000  ", 66);
     memcpy(long_line + sizeof(long_line) - 3, "\r\n", 3);
     write_release_archive(archive, long_line);
-    assert(!nk_update_install(archive, target, log_path, NULL, &error));
+    assert(!install_fixture(archive, target, log_path, &error));
     assert(strcmp(error.code, "UPDATE_INSTALL_PATH") == 0);
     assert(strstr(error.message, "too long") != NULL);
     assert(strstr(error.message, "SHA256SUMS.txt") == NULL);
@@ -3645,7 +3753,7 @@ static void test_install_unpack_failures(void) {
     assert(fputs("this is not an archive\n", not_a_zip) >= 0);
     fclose(not_a_zip);
 
-    assert(!nk_update_install(archive, target, log_path, NULL, &error));
+    assert(!install_fixture(archive, target, log_path, &error));
     assert(strcmp(error.code, "UPDATE_UNPACK_FAILED") == 0);
     assert(strstr(error.message, "stopped with code") != NULL);
     assert(strstr(error.message, log_path) != NULL);
@@ -3653,7 +3761,7 @@ static void test_install_unpack_failures(void) {
     assert(nk_platform_file_exists(log_path));
     assert(nk_platform_path_missing(target));
 
-    assert(!nk_update_install(archive, target, NULL, NULL, &error));
+    assert(!install_fixture(archive, target, NULL, &error));
     assert(strcmp(error.code, "UPDATE_UNPACK_FAILED") == 0);
     assert(strstr(error.message, "stopped with code") != NULL);
     assert(strstr(error.message, "output") == NULL);
@@ -3674,7 +3782,7 @@ static void test_install_unpack_failures(void) {
         assert(fwrite(end, 1, sizeof(end), rewrite) == sizeof(end));
         fclose(rewrite);
     }
-    assert(!nk_update_install(archive, target, log_path, NULL, &error));
+    assert(!install_fixture(archive, target, log_path, &error));
     assert(strcmp(error.code, "UPDATE_INSTALL_INCOMPLETE") == 0);
     assert(strstr(error.message, "bin/nakagawa_player.exe") != NULL);
     assert(nk_platform_path_missing(target));
@@ -3852,37 +3960,6 @@ static void tar_release(TarBuffer *tar, const char *player_mode, const char *ext
     tar_entry(tar, LINUX_TOP "/SHA256SUMS.txt", '0', "0000644", sums, NULL);
 }
 
-static bool fixture_archive_identity(const char *path, NkUpdateArchiveIdentity *identity) {
-    FILE *file = nk_fopen_utf8(path, "rb");
-    NkSha256 hash;
-    unsigned char buffer[4096];
-    unsigned char bytes[32];
-    size_t count;
-    bool ok;
-    if (!file) return false;
-    identity->size_bytes = 0;
-    nk_sha256_init(&hash);
-    while ((count = fread(buffer, 1, sizeof(buffer), file)) != 0) {
-        identity->size_bytes += count;
-        nk_sha256_update(&hash, buffer, count);
-    }
-    ok = !ferror(file);
-    fclose(file);
-    nk_sha256_finish(&hash, bytes);
-    for (size_t i = 0; i < sizeof(bytes); i++) {
-        snprintf(identity->sha256 + i * 2, 3, "%02x", (unsigned)bytes[i]);
-    }
-    return ok;
-}
-
-/* Existing extraction fixtures supply the digest of their own synthetic input. */
-static bool install_fixture(const char *archive, const char *target, const char *log_path,
-                            NkUpdateError *error) {
-    NkUpdateArchiveIdentity identity;
-    assert(fixture_archive_identity(archive, &identity));
-    return nk_update_install(archive, target, log_path, &identity, error);
-}
-
 /* Installs in a child whose standard descriptors from first_closed through 2 are closed,
    as a player started without them runs; the test keeps its own output. Exit status: 0
    installed, 1 UPDATE_UNPACK_FAILED, 2 any other refusal, 3 no set-up. */
@@ -3979,9 +4056,49 @@ static void test_linux_install_findings(void) {
     assert(fixture_archive_identity(archive, &other));
     assert(other.size_bytes == identity.size_bytes && strcmp(other.sha256, identity.sha256) != 0);
     identity_ok = !nk_update_install(archive, target, log, &identity, &error) &&
-                  strcmp(error.code, "UPDATE_INSTALL_ARCHIVE_UNVERIFIED") == 0 &&
+                  strcmp(error.code, "UPDATE_HASH_MISMATCH") == 0 &&
+                  strstr(error.message, "Nakagawa deleted it") != NULL &&
+                  nk_platform_path_missing(archive) &&
                   nk_platform_path_missing(log) && nk_platform_path_missing(target) &&
                   nk_platform_path_missing(staging);
+    /* Gone. */
+    identity_ok = identity_ok && !nk_update_install(archive, target, log, &identity, &error) &&
+                  strcmp(error.code, "UPDATE_DOWNLOAD_REMOVED") == 0;
+    /* Another size. */
+    file = nk_fopen_utf8(archive, "wb");
+    assert(file && fputs("short", file) >= 0 && fclose(file) == 0);
+    identity_ok = identity_ok && !nk_update_install(archive, target, log, &identity, &error) &&
+                  strcmp(error.code, "UPDATE_HASH_MISMATCH") == 0 && nk_platform_path_missing(archive);
+    /* Not a file: nothing to read, so nothing is said about its bytes. */
+    assert(nk_platform_mkdir_p(archive));
+    identity_ok = identity_ok && !nk_update_install(archive, target, log, &identity, &error) &&
+                  strcmp(error.code, "UPDATE_INSTALL_ARCHIVE_UNVERIFIED") == 0 &&
+                  nk_platform_dir_exists(archive);
+    assert(rmdir(archive) == 0);
+    /* Changed, in a folder nothing can be deleted from: refused the same way, and not called
+       deleted. Root may delete there, so the leg needs another account. */
+    if (geteuid() != 0) {
+        char kept_folder[NATIVE_TEST_PATH_MAX + 48];
+        char kept[NATIVE_TEST_PATH_MAX + 64];
+        int folder;
+        snprintf(kept_folder, sizeof(kept_folder), "%s/kept", root);
+        snprintf(kept, sizeof(kept), "%s/verified.tar.gz", kept_folder);
+        assert(nk_platform_mkdir_p(kept_folder));
+        tar_release(&tar, "0000751", NULL);
+        tar_write_gzip(&tar, kept);
+        folder = open(kept_folder, O_RDONLY | O_DIRECTORY);
+        assert(folder >= 0 && fchmod(folder, 0555) == 0);
+        identity_ok = identity_ok && !nk_update_install(kept, target, log, &identity, &error) &&
+                      strcmp(error.code, "UPDATE_HASH_MISMATCH") == 0 &&
+                      strstr(error.message, "deleted") == NULL && nk_platform_file_exists(kept);
+        assert(fchmod(folder, 0755) == 0 && close(folder) == 0);
+        assert(nk_platform_remove_tree(kept_folder, NULL));
+    } else {
+        printf("[UPDATE_CHECK_TEST] SKIP a changed download that cannot be deleted: running as root\n");
+        g_skipped++;
+    }
+    tar_release(&tar, "0000751", NULL);
+    tar_write_gzip(&tar, archive);
     printf("[UPDATE_CHECK_TEST] install archive identity: %s\n", identity_ok ? "PASS" : "FAIL");
     if (!nk_platform_path_missing(target)) assert(nk_platform_remove_tree(target, NULL));
     if (!nk_platform_path_missing(log)) assert(nk_remove_utf8(log) == 0);
@@ -4503,6 +4620,7 @@ int main(int argc, char **argv) {
     test_interrupted_install_staging();
 #if defined(_WIN32) || defined(_WIN64)
     test_install_listed_names();
+    test_install_checks_the_zip_again();
     test_install_unpack_failures();
 #endif
     test_unpack_argv();

@@ -249,6 +249,16 @@ bool nk_update_download(PackageHttpOpen transport, void *transport_context,
                         void *progress_context, char *out_zip_path, size_t out_zip_path_size,
                         NkUpdateArchiveIdentity *out_identity, NkUpdateError *error);
 
+/* Whether code (NkUpdateError.code) says the release's files may not be the project's own:
+   UPDATE_SIGNATURE_INVALID, UPDATE_SIGNATURE_UNKNOWN_KEY or UPDATE_HASH_MISMATCH. Its text
+   tells the player not to download it by hand, so the player offers no release page then. */
+bool nk_update_error_distrusts_release(const char *code);
+
+/* Whether an install that failed with code leaves a download that was checked again, so the
+   player may show its folder to unpack by hand. False when the file changed, is gone
+   (UPDATE_DOWNLOAD_REMOVED) or could not be read (UPDATE_INSTALL_ARCHIVE_UNVERIFIED). */
+bool nk_update_error_leaves_checked_download(const char *code);
+
 /* The folder Install unpacks zip_name into: beside the running version's folder
    when the player runs from a release folder's bin folder (exe_dir: <install>/bin, with
    the Windows ZIP's START HERE.txt in <install>, or on Linux the SHA256SUMS.txt every
@@ -284,8 +294,14 @@ bool nk_update_claim_staging(const char *staging, NkUpdateError *error);
    release's SHA256SUMS.txt lists arrived, then renames it into place. Until that rename
    the running version's folder is untouched, so an interrupted install leaves it working.
    A nonempty log_path takes the unpacker's output.
-   Windows: Windows' own tar.exe (System32) unpacks the ZIP; the staging folder, its mark
-   removed, becomes target_dir.
+   The file is hashed again first and compared with identity (nk_update_download's), and what
+   was hashed is what is unpacked. One that no longer matches is refused with
+   UPDATE_HASH_MISMATCH and deleted; when it cannot be deleted the message says only that it
+   may have been tampered with. A missing one is UPDATE_DOWNLOAD_REMOVED, one that cannot be
+   read UPDATE_INSTALL_ARCHIVE_UNVERIFIED.
+   Windows: Windows' own tar.exe (System32) unpacks the ZIP, which is held open
+   so that nothing can change it meanwhile; the staging folder, its mark removed, becomes
+   target_dir.
    Linux (#5102): the system's tar (/usr/bin/tar, then /bin/tar; never a PATH lookup)
    unpacks a sealed snapshot that matches the download's identity, using a fixed environment.
    The archive's files sit under one folder named like target_dir's last

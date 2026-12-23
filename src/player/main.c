@@ -2180,6 +2180,12 @@ static void player_update_poll(PlayerApp *app) {
             app->update.phase = PLAYER_UPDATE_IDLE;
         } else {
             app->update.error = job->error;
+            /* A download that changed, is gone or could not be checked is not one to unpack by
+               hand: the page then has no folder to open. */
+            if (job->kind == PLAYER_UPDATE_JOB_INSTALL &&
+                !nk_update_error_leaves_checked_download(job->error.code)) {
+                app->update.zip_path[0] = '\0';
+            }
             app->update.failed_step = job->kind == PLAYER_UPDATE_JOB_CHECK
                 ? PLAYER_UPDATE_CHECKING
                 : job->kind == PLAYER_UPDATE_JOB_DOWNLOAD ? PLAYER_UPDATE_DOWNLOADING
@@ -2805,6 +2811,10 @@ static void player_online_play_open_servers(PlayerApp *app) {
 
 static void player_update_open_release_page(PlayerApp *app) {
     const char *url = app->update.check.newest.page_url;
+    if (app->update.phase == PLAYER_UPDATE_FAILED &&
+        nk_update_error_distrusts_release(app->update.error.code)) {
+        return;   /* the page offers no such button then */
+    }
     /* Only this repository's release pages, as the check verified. */
     if (!nk_update_is_release_page(url)) {
         return;

@@ -1029,7 +1029,8 @@ environment, shows it. The player honours it too: under `SR_WINDOW_HIDDEN=1` it 
 (a refused `--launch-title`, the quit confirmation, a launcher that cannot start). It writes the box's
 title and text to stderr on one `[PLAYER] DIALOG_HIDDEN` line and goes on as if the box had been
 dismissed, with its Escape answer (Cancel for the quit confirmation, OK for the others), which the
-line names. Under the offscreen presenter, and in a hidden window that draws no keyboard,
+line names. On Windows, Open folder opens no window either: it writes the folder on one
+`[PLAYER] FOLDER_HIDDEN` line. Under the offscreen presenter, and in a hidden window that draws no keyboard,
 the overlay is not drawn and no input box opens. Without a configured script, the field stays open
 while the title continues.
 Otherwise Windows uses its native input box when the presenter cannot draw the keyboard. On a host without
