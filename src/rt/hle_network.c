@@ -4631,8 +4631,8 @@ static uint32_t h_NetAdhocMatchingGetPoolStat(CpuState *s) {
  * success; sceHttpsDisableOption is in neither, so its one argument is PPSSPP's as well. sceSslInit, sceHttpsInit, the certificate, option and cookie calls only prepare what a
  * connection would use, and none is ever made, so nothing a game sees later depends on them.
  *
- * The rest of both libraries, the errors of a send among them (sceHttpGetNetworkErrno), has no handler
- * and stops the run by name. */
+ * sceHttpGetNetworkPspError stays a registered refusal. The rest of both libraries has no handler and stops
+ * the run by name. */
 #define HTTP_INVALID_ID 0x80431100u
 #define HTTP_NOT_FOUND 0x80431025u
 #define HTTP_BEFORE_SEND 0x80431065u

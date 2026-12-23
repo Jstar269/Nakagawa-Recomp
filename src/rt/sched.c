@@ -5534,6 +5534,13 @@ int sched_wake_one_object_waiter_with_result(uint32_t thread_uid, uint32_t resul
     return 0;
 }
 
+/* The same, but only for a thread parked on `obj` itself: a CB waiter that is still queued on a pool can
+ * be parked on another object from inside its callback, and that wait is not the pool's to end. */
+int sched_wake_waiter_of_object_with_result(uint32_t obj, uint32_t thread_uid, uint32_t result) {
+    const TCB *t = tcb_by_uid(thread_uid);
+    return t && t->wait_obj == obj && sched_wake_one_object_waiter_with_result(thread_uid, result);
+}
+
 uint64_t sched_vtime_us(void) {
     return s_vtime_us;
 }

@@ -67213,6 +67213,47 @@ static void destroy_vpl_fixture_waiter(TCB *thread) {
     thread->coro = NULL;
 }
 
+/* sceKernelCancelFpl while a queued CB waiter is parked on a semaphore inside its callback: the
+ * semaphore wait is not the pool's to end. Synthetic interleave, not a PSP measurement. */
+static void test_fpl_cancel_leaves_a_callbacks_own_wait(void) {
+    extern void sr_hle_test_partition_reset(void);
+    reset_fixture();
+    sr_hle_test_partition_reset();
+    sr_hle_init();
+    TCB *owner = fixture_thread(0x6a40u, TH_RUNNING, 32), *thread = fixture_thread(0x6a41u, TH_READY, 40);
+    owner->started = thread->started = 1;
+    s_cur = (int)(owner - s_tcb);
+    const uint32_t held = FIXTURE_LOW_RAM(0x00271200u), count = held + 8u;
+    const uint32_t pool = selftest_fpl_create(64u, 1u);
+    expect(selftest_fpl_try_allocate(pool, held) == 0u, "FPL cancel in a callback: the owner takes the only block");
+    CpuState cpu = {0};
+    cpu.r[7] = 1u;
+    s_vpl_inner_sema = sr_syscall(&cpu, NID_CNW_CREATE_SEMA);
+    s_vpl_inner_returned = 0;
+    SelftestPoolWaiterCtx w = { .uid = thread->uid, .tcb = thread, .pool_uid = pool, .outptr = held + 4u, .is_cb = 1 };
+    thread->coro = sr_coro_create(selftest_fpl_waiter_fiber_body, &w, (size_t)4 << 20);
+    kernel_nested_resume(thread);
+    s_oracle_mode = 1;
+    s_kernel_nested_callback = vpl_wait_on_semaphore_callback;
+    s_cur = (int)(thread - s_tcb);
+    const uint32_t callback = issue339_create_pending_callback();
+    kernel_nested_resume(thread);
+    expect(!w.returned && thread->state == TH_WAIT_OBJ && thread->wait_obj == s_vpl_inner_sema,
+           "FPL cancel in a callback: the waiter is parked on its callback's semaphore");
+    s_cur = (int)(owner - s_tcb);
+    expect(td24b_dispatch4(0xa8aa591fu, pool, count, 0u, 0u) == 0u && MEM_R32(count) == 0u &&
+               thread->state == TH_WAIT_OBJ && !s_vpl_inner_returned,
+           "FPL cancel in a callback: the semaphore wait goes on and is not counted");
+    memset(&cpu, 0, sizeof cpu); cpu.r[4] = callback;
+    (void)sr_syscall(&cpu, NID_SCE_KERNEL_DELETE_CALLBACK);
+    s_kernel_nested_callback = NULL;
+    s_oracle_mode = 0;
+    destroy_vpl_fixture_waiter(thread);
+    s_cur = (int)(owner - s_tcb);
+    (void)selftest_fpl_delete(pool);
+    s_cur = -1;
+}
+
 /* Synthetic scheduler interleave, not a PSP callback ordering measurement. */
 static void test_vpl_free_serves_waiter_behind_parked_callback(void) {
     extern void sr_hle_test_partition_reset(void);
@@ -85526,6 +85567,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_fpl_create_size_product_does_not_wrap();
     test_pool_released_waiter_leaves_queue();
     test_vpl_free_serves_every_waiter_that_fits();
+    test_fpl_cancel_leaves_a_callbacks_own_wait();
     test_vpl_free_serves_waiter_behind_parked_callback();
     test_vpl_priority_reserves_blocks_before_waiters_run();
     test_vpl_whole_pool_priority_arrival();

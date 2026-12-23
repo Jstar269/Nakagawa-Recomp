@@ -727,11 +727,11 @@ static uint32_t h_CancelFpl(CpuState *s) {
     uint32_t cancelled = 0u;
     for (int i = 0; i < p->nwaiters;) {
         const uint32_t thread = p->waiters[i].thread_uid;
-        if (sched_wake_one_object_waiter_with_result(thread, SCE_KERNEL_ERROR_WAIT_CANCEL)) {
+        if (sched_wake_waiter_of_object_with_result(uid, thread, SCE_KERNEL_ERROR_WAIT_CANCEL)) {
             fpl_remove_waiter(p, thread);
             cancelled++;
         } else {
-            i++;   /* running its callbacks, not parked: it keeps its place, as with a cancelled semaphore */
+            i++;   /* in a callback, not parked on the pool: it keeps its place (not measured) */
         }
     }
     if (nump) MEM_W32(nump, cancelled);
