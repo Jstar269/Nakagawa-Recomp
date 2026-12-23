@@ -25942,11 +25942,70 @@ static void test_audio_src_matches_the_measured_contract(void) {
     expect(audio_dispatch(&cpu, NID_SCE_AUDIO_SRC_CH_RELEASE, 0u, 0u, 0u) == 0u,
            "the fresh 48000 Hz reservation releases");
 
-    /* A rate the runtime does not model is refused in the open, not accepted. */
-    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_SRC_CH_RESERVE, 1024u, 22050u, 2u) == 0x80000003u,
-           "an unmodelled rate is refused, and nothing is reserved");
+    /* A rate the SRC channel does not have is refused, not accepted. */
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_SRC_CH_RESERVE, 1024u, 36000u, 2u) == 0x8026000au,
+           "a rate the SRC channel does not have is refused, and nothing is reserved");
     expect(audio_dispatch(&cpu, NID_SCE_AUDIO_SRC_CH_RELEASE, 0u, 0u, 0u) == 0x80260008u,
            "the refused reserve left the slot free");
+    sr_hle_test_audio_reset();
+    audio_fixture_reset();
+}
+
+/* The SRC channel's sample rates (#5650). PSPAutotests tests/audio/output2/{reserve,frequency}.expected
+ * at 49ed32cd5890d3817d18d253fa7ea95b7faa8279 (recorded on a PSP; corroborative here) accept 8000,
+ * 11025, 12000, 16000, 22050, 24000, 32000, 44100 and 48000 Hz and 0, refuse every other rate tried
+ * with 0x8026000a, and play rate 0 at 44100 Hz right after a 48000 Hz reservation. The longest
+ * block (4111 samples) at each rate reaches the mixer whole, with a 1000 Hz tone still at 1000 Hz
+ * and full level.
+ *
+ * MUTANT: size the converted buffer for 4111 frames again -- every rate below 44100 Hz comes up short.
+ * MUTANT: take rate 0 as the rate before it -- 4111 samples become 3776 frames. */
+static void test_audio_src_plays_every_psp_rate(void) {
+    enum { RATE_BUF = 0x08a00000u, BLOCK = 4111u, TONE_HZ = 1000u, LEVEL = 8000 };
+    static const uint32_t rates[] = {8000u, 11025u, 12000u, 16000u, 22050u, 24000u, 32000u, 44100u, 48000u, 0u};
+    static const uint32_t refused[] = {1u, 4000u, 36000u, 40000u, 64000u, 88200u, 0xffffffffu, 0x8000ac44u};
+    const double tau = 6.283185307179586476925286766559;
+    CpuState cpu;
+    char msg[128];
+    reset_fixture();
+    sr_hle_init();
+    sr_hle_test_audio_reset();
+    audio_fixture_reset();
+    for (unsigned i = 0; i < sizeof(rates) / sizeof(rates[0]); i++) {
+        const uint32_t hz = rates[i] ? rates[i] : 44100u;
+        uint64_t pushed = 0u;
+        audio_fixture_reset();
+        snprintf(msg, sizeof msg, "SRC reserves 4111 samples at %u Hz", rates[i]);
+        expect(audio_dispatch(&cpu, NID_SCE_AUDIO_SRC_CH_RESERVE, BLOCK, rates[i], 2u) == 0u, msg);
+        for (uint32_t block = 0; block < 2u; block++) {
+            for (uint32_t f = 0; f < BLOCK; f++) {
+                const double at = (double)(block * BLOCK + f) * (double)TONE_HZ / (double)hz;
+                const int16_t v = (int16_t)lround(sin(tau * at) * (double)LEVEL);
+                MEM_W16(RATE_BUF + f * 4u, (uint16_t)v);
+                MEM_W16(RATE_BUF + f * 4u + 2u, (uint16_t)v);
+            }
+            snprintf(msg, sizeof msg, "an SRC output at %u Hz returns the sample count", rates[i]);
+            expect(audio_dispatch(&cpu, NID_SCE_AUDIO_SRC_OUTPUT_BLOCKING, 0x8000u, RATE_BUF, 0u) == BLOCK, msg);
+            pushed += (uint64_t)s_audio_push_frames;
+            snprintf(msg, sizeof msg, "every sample of a %u Hz block reaches the 44100 Hz mixer", rates[i]);
+            expect(s_audio_push_calls == block + 1u &&
+                       pushed == (uint64_t)(block + 1u) * BLOCK * 44100u / hz, msg);
+        }
+        /* The second block has no start-up in it. */
+        const size_t end = s_audio_push_capture_frames;
+        const unsigned want = (unsigned)((uint64_t)end * TONE_HZ / 44100u);
+        const unsigned got = audio_resampler_positive_crossings(s_audio_push_capture, 0u, end);
+        const double level = audio_resampler_rms_amplitude(s_audio_push_capture, 0u, end);
+        snprintf(msg, sizeof msg, "a 1000 Hz tone at %u Hz keeps its pitch and level", rates[i]);
+        expect(got + 1u >= want && got <= want + 1u && level > 0.97 * LEVEL && level < 1.03 * LEVEL, msg);
+        expect(audio_dispatch(&cpu, NID_SCE_AUDIO_SRC_CH_RELEASE, 0u, 0u, 0u) == 0u, "the rate releases");
+    }
+    for (unsigned i = 0; i < sizeof(refused) / sizeof(refused[0]); i++) {
+        snprintf(msg, sizeof msg, "SRC refuses %u Hz with 0x8026000a", refused[i]);
+        expect(audio_dispatch(&cpu, NID_SCE_AUDIO_SRC_CH_RESERVE, 64u, refused[i], 2u) == 0x8026000au, msg);
+    }
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_SRC_CH_RELEASE, 0u, 0u, 0u) == 0x80260008u,
+           "a refused rate reserves nothing");
     sr_hle_test_audio_reset();
     audio_fixture_reset();
 }
@@ -26016,13 +26075,14 @@ static void test_vaudio_plays_through_the_src_slot(void) {
     } shapes[] = {
         {256u,  44100u, 2u, 0u},
         {576u,  44100u, 2u, 0u},
-        {1024u, 48000u, 2u, 0u},            /* the SRC converter's other rate */
-        {2048u, 0u,     2u, 0u},            /* rate 0: taken as 44100 Hz */
+        {1024u, 48000u, 2u, 0u},
+        {2048u, 0u,     2u, 0u},            /* rate 0 plays at 44100 Hz */
         {1000u, 44100u, 2u, 0x80000104u},   /* not one of the five sample counts */
         {0u,    44100u, 2u, 0x80000104u},
         {1152u, 44100u, 0u, 0x80000108u},   /* format 0 */
         {1152u, 44100u, 1u, 0x80000108u},   /* format 1 */
-        {1152u, 22050u, 2u, 0x80000003u},   /* a rate the SRC converter does not model */
+        {1152u, 22050u, 2u, 0u},
+        {1152u, 64000u, 2u, 0x8026000au},   /* not a rate of the SRC channel */
     };
     for (unsigned i = 0; i < sizeof(shapes) / sizeof(shapes[0]); i++) {
         const uint32_t got = audio_dispatch(&cpu, NID_SCE_VAUDIO_CH_RESERVE, shapes[i].samples,
@@ -84624,6 +84684,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_audio_output2_change_length();
     test_audio_resampler_quality_and_streaming();
     test_audio_src_matches_the_measured_contract();
+    test_audio_src_plays_every_psp_rate();
     test_audio_output2_and_src_accept_volumes_to_0xfffff();
     test_vaudio_plays_through_the_src_slot();
     test_audio_drift_window_reports_the_pacing_value();

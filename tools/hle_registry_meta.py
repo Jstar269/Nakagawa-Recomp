@@ -1370,7 +1370,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
     # accepted and refused reserve shapes listed in docs/HARDWARE_ORACLE.md.
     "h_AudioSRCChReserve": {
         "status": "partial",
-        "limitation": "the returns for an unreserved slot, a held slot (0x80268002, including Output2 holding it), sample counts 0 (0x80000104), 65 and 4096 (accepted), 48000 Hz (accepted) and channel counts 1 (0x80000104) and 4 (0x80000003) are measured (PSP-HLE-AUDIO-SRC-001); the upper sample-count bound reuses the Output2 range 17..4111, channel counts other than 1, 2 and 4 take the code measured for 4, and rates other than 44100 and 48000 are refused with that same code and a message, all unmeasured (#339)",
+        "limitation": "the returns for an unreserved slot, a held slot (0x80268002, including Output2 holding it), sample counts 0 (0x80000104), 65 and 4096 (accepted), 48000 Hz (accepted) and channel counts 1 (0x80000104) and 4 (0x80000003) are measured (PSP-HLE-AUDIO-SRC-001); the upper sample-count bound reuses the Output2 range 17..4111, channel counts other than 1, 2 and 4 take the code measured for 4, both unmeasured (#339); the nine sample rates from 8000 to 48000 Hz, 0 as 44100 Hz, and 0x8026000a for any other rate follow PSPAutotests tests/audio/output2/reserve.expected and frequency.expected (49ed32cd, corroboration only) (#5650)",
     },
     "h_AudioSRCChRelease": {
         "status": "partial",
@@ -1378,13 +1378,13 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
     },
     "h_AudioSRCOutputBlocking": {
         "status": "partial",
-        "limitation": "returns 0x80260008 with nothing reserved and the reserved sample count after a reserve (0x400), both measured (PSP-HLE-AUDIO-SRC-001); the volume bound 0xFFFFF (shared with Output2, from PPSSPP caa91b54b535 Core/HLE/sceAudio.cpp) and the NULL or unreadable buffer result, which follows the regular output, are both unmeasured; the host mixer runs at 44100 Hz, so a 48000 Hz block passes through a band-limited converter and keeps its source-rate pacing (#339)",
+        "limitation": "returns 0x80260008 with nothing reserved and the reserved sample count after a reserve (0x400), both measured (PSP-HLE-AUDIO-SRC-001); the volume bound 0xFFFFF (shared with Output2, from PPSSPP caa91b54b535 Core/HLE/sceAudio.cpp) and the NULL or unreadable buffer result, which follows the regular output, are both unmeasured; the host mixer runs at 44100 Hz, so a block at any other rate passes through a band-limited converter and keeps its source-rate pacing (#339)",
     },
     # sceVaudio* (#286): played through the SRC slot above. No PSP measurement; the
     # behaviour follows the public reference named at h_VaudioChReserve.
     "h_VaudioChReserve": {
         "status": "partial",
-        "limitation": "reserves the SRC slot with the SRC reserve's exclusion (0x80268002) and rates (44100 and 48000 Hz; a rate of 0 is taken as 44100 Hz); the sample counts 256, 576, 1024, 1152 and 2048 (others 0x80000104), stereo format 2 only (others 0x80000108) and the second-reserve word 0x80000021 follow the public reference and are unmeasured on a PSP",
+        "limitation": "reserves the SRC slot with the SRC reserve's exclusion (0x80268002) and its rates (0 plays at 44100 Hz; others than the PSP's nine 0x8026000a); the sample counts 256, 576, 1024, 1152 and 2048 (others 0x80000104), stereo format 2 only (others 0x80000108) and the second-reserve word 0x80000021 follow the public reference and are unmeasured on a PSP",
         "evidence": ["tests/native/hle_thread_selftest.c:test_vaudio_plays_through_the_src_slot"],
     },
     "h_VaudioChRelease": {

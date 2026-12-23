@@ -81,6 +81,7 @@ void hle_audio_release_thread(uint32_t thread_uid) {
 #define SCE_AUDIO_ERROR_INVALID_SIZE    0x80260006u
 #define SCE_AUDIO_ERROR_INVALID_FORMAT  0x80260007u
 #define SCE_AUDIO_ERROR_NOT_RESERVED    0x80260008u
+#define SCE_AUDIO_ERROR_INVALID_FREQ    0x8026000au
 #define SCE_AUDIO_ERROR_INVALID_VOL     0x8026000bu
 /* The largest volume the Output2/SRC channel's blocking output accepts. PPSSPP-derived and
  * UNMEASURED on a PSP (#1986): hrydgard/ppsspp caa91b54b535, Core/HLE/sceAudio.cpp,
@@ -849,22 +850,44 @@ static uint32_t h_AudioOutput2Rest(CpuState *s) {
  * of 48000 Hz are accepted; and Output2 and SRC refuse each other's Reserve with 0x80268002 in
  * both orders.
  *
+ * The rates are 8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100 and 48000 Hz; any other is
+ * refused with 0x8026000a, and a rate of 0 plays at 44100 Hz (#5650). PSPAutotests
+ * tests/audio/output2/{reserve,frequency}.expected at 49ed32cd5890d3817d18d253fa7ea95b7faa8279
+ * (recorded on a PSP; corroborative, not measured by this project) records these words, and 2048
+ * samples at rate 0 taking 46 ms right after a 48000 Hz reservation was released.
+ *
  * Not measured, so held to what is already modelled or refused in the open: the upper
  * sample-count bound (the Output2 range 17..4111 is reused), channel counts other than 1, 2
  * and 4 (refused with the code measured for 4), the volume bound (SCE_AUDIO_OUTPUT2_VOLUME_MAX,
- * shared with Output2), and rates other than 44100 and 48000 (refused with the code measured for an
- * unsupported channel count, and a message). The host mixer runs at 44100 Hz; 48000 Hz SRC
- * blocks pass through a streaming band-limited converter, and their blocking output paces against
- * the mixer queue as audio_output does, a period counted in mixer frames (audio_mixer_period). */
+ * shared with Output2), and which refusal a call that fails several checks gets. The host mixer
+ * runs at 44100 Hz; blocks at any other rate pass through a streaming band-limited converter, and
+ * their blocking output paces against the mixer queue as audio_output does, a period counted in
+ * mixer frames (audio_mixer_period). */
+#define AUDIO_SRC_SAMPLES_MAX 4111u
+#define AUDIO_SRC_RATE_MIN    8000u
+/* The most mixer frames one block becomes: the longest one at the lowest rate, rounded up, and
+ * one more for the converter's carried phase. */
+#define AUDIO_SRC_CONVERTED_MAX \
+    ((AUDIO_SRC_SAMPLES_MAX * SR_AUDIO_RESAMPLER_OUTPUT_RATE + AUDIO_SRC_RATE_MIN - 1u) / AUDIO_SRC_RATE_MIN + 1u)
+
+static int audio_src_rate_valid(uint32_t freq) {
+    static const uint32_t rates[] = {AUDIO_SRC_RATE_MIN, 11025u, 12000u, 16000u, 22050u,
+                                     24000u, 32000u, 44100u, 48000u};
+    for (size_t i = 0; i < sizeof(rates) / sizeof(rates[0]); i++)
+        if (freq == rates[i]) return 1;
+    return 0;
+}
+
 static uint32_t audio_src_reserve(int owner, uint32_t samples, uint32_t freq, uint32_t channels) {
     if (s_audio_ch[AUDIO_OUTPUT2_CHANNEL]) return SCE_AUDIO_ERROR_OUTPUT2_BUSY;
-    if (samples < 17u || samples > 4111u) return SCE_AUDIO_ERROR_SRC_INVALID_SIZE;
+    if (samples < 17u || samples > AUDIO_SRC_SAMPLES_MAX) return SCE_AUDIO_ERROR_SRC_INVALID_SIZE;
     if (channels == 1u) return SCE_AUDIO_ERROR_SRC_INVALID_SIZE;
     if (channels != 2u) return SCE_AUDIO_ERROR_SRC_INVALID_CHANNELS;
-    if (freq != 44100u && freq != 48000u) {
-        fprintf(stderr, "AUDIOSRC+ unsupported sample rate %u Hz: only 44100 and 48000 Hz are "
-                "modelled, the reservation is refused\n", freq);
-        return SCE_AUDIO_ERROR_SRC_INVALID_CHANNELS;
+    if (freq == 0u) freq = 44100u;
+    if (!audio_src_rate_valid(freq)) {
+        fprintf(stderr, "AUDIOSRC+ %u Hz is not a sample rate of the PSP's SRC channel: the "
+                "reservation is refused\n", freq);
+        return SCE_AUDIO_ERROR_INVALID_FREQ;
     }
     sr_audio_resampler_destroy(&s_audio_src_resampler);
     if (freq != SR_AUDIO_RESAMPLER_OUTPUT_RATE && !sr_audio_resampler_init(&s_audio_src_resampler, freq))
@@ -904,7 +927,7 @@ static uint32_t audio_src_output(CpuState *s, int owner, uint32_t vol, uint32_t 
     /* Forward converted frames to the 44100 Hz mixer and pace against its queue as audio_output
      * does, one period being the reserved samples in mixer frames (audit 2026-11-17: an
      * open-loop sleep here drifted behind the device). The reserve contract limits n to 4111
-     * stereo frames. */
+     * stereo frames (AUDIO_SRC_SAMPLES_MAX). */
     const uint32_t n = s_audio_len[AUDIO_OUTPUT2_CHANNEL];
     const uint32_t period = audio_mixer_period(AUDIO_OUTPUT2_CHANNEL);
     size_t converted_frames = 0u;
@@ -919,8 +942,8 @@ static uint32_t audio_src_output(CpuState *s, int owner, uint32_t vol, uint32_t 
     if (buf && n > 0u) {
         /* Shared scratch is safe: the SRC slot has one owner, and nothing between filling
          * these buffers and handing the frames to the mixer can yield to another thread. */
-        static int16_t input[4111u * 2u];
-        static int16_t converted[4111u * 2u];
+        static int16_t input[AUDIO_SRC_SAMPLES_MAX * 2u];
+        static int16_t converted[AUDIO_SRC_CONVERTED_MAX * 2u];
         for (uint32_t i = 0; i < n; i++) {
             input[i * 2u] = (int16_t)MEM_R16(buf + i * 4u);
             input[i * 2u + 1u] = (int16_t)MEM_R16(buf + i * 4u + 2u);
@@ -928,7 +951,8 @@ static uint32_t audio_src_output(CpuState *s, int owner, uint32_t vol, uint32_t 
         if (!sr_audio_resampler_push(&s_audio_src_resampler, input, n))
             return HLE_KERNEL_ERROR_NO_MEMORY;
         psmf_av_audio_submit(AUDIO_OUTPUT2_CHANNEL, buf, bytes, 4u, s_audio_src_freq);
-        converted_frames = sr_audio_resampler_pull(&s_audio_src_resampler, converted, 4111u);
+        converted_frames = sr_audio_resampler_pull(&s_audio_src_resampler, converted,
+                                                   AUDIO_SRC_CONVERTED_MAX);
         if (converted_frames > 0u) {
             audio_auto_load_output(AUDIO_OUTPUT2_CHANNEL, converted, NULL, (uint32_t)converted_frames,
                                    (int)vol, (int)vol);
@@ -965,11 +989,11 @@ static uint32_t h_AudioSRCOutputBlocking(CpuState *s) {
  * sceVaudioChRelease(), the voice-audio output of the av_vaudio utility module (#286: a title's
  * own PSMF player route reserves 1152 samples at 44100 Hz, format 2, before its movie). The
  * public behaviour reference, PPSSPP Core/HLE/sceVaudio.cpp, plays it through the SRC channel;
- * so does this model, with the SRC reserve's measured exclusion and rates. UNMEASURED on a PSP,
+ * so does this model, with the SRC reserve's measured exclusion and its rates. UNMEASURED on a PSP,
  * taken from that reference: the sample counts 256, 576, 1024, 1152 and 2048 (others return
  * 0x80000104), stereo format 2 only (others 0x80000108) and a second reserve returning
- * 0x80000021. A rate of 0, which that reference leaves at the converter's current rate, is taken
- * as 44100 Hz here (an assumption, also unmeasured). That reference checks no output volume;
+ * 0x80000021. PSPAutotests tests/audio/sceaudio/reserve.expected (49ed32cd, recorded on a PSP)
+ * takes the SRC rates and 0 for Vaudio too and refuses 64000 Hz with 0x8026000a. That reference checks no output volume;
  * this model refuses one above SCE_AUDIO_OUTPUT2_VOLUME_MAX, by analogy with the SRC output it
  * shares (also unmeasured). That reference marks a reservation
  * before its later checks and releases any SRC reservation; here a refused reserve marks
@@ -982,7 +1006,7 @@ static uint32_t h_VaudioChReserve(CpuState *s) {
         return SCE_AUDIO_ERROR_SRC_INVALID_SIZE;
     if (format != PSP_VAUDIO_FORMAT_STEREO) return SCE_KERNEL_ERROR_INVALID_FORMAT;
     if (s_audio_src_owned == AUDIO_SRC_BY_VAUDIO) return SCE_KERNEL_ERROR_BUSY;
-    return audio_src_reserve(AUDIO_SRC_BY_VAUDIO, samples, freq ? freq : 44100u, 2u);
+    return audio_src_reserve(AUDIO_SRC_BY_VAUDIO, samples, freq, 2u);
 }
 static uint32_t h_VaudioChRelease(CpuState *s) {
     (void)s;
