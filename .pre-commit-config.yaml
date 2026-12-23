@@ -47,7 +47,7 @@ repos:
         args: [--maxkb=25600]
 
   - repo: https://github.com/astral-sh/ruff-pre-commit
-    rev: 9026c9127e153371d7a78dfcb0c45ae2046a3d10 # v0.17.6
+    rev: 580f4ecf88124e8226fb96231fe92f115d14b339 # v0.17.8
     hooks:
       - id: ruff-check
 
@@ -80,7 +80,7 @@ repos:
         name: mypy clean tools scope
         entry: python tools/mypy_baseline.py --scope issue-1391
         language: python
-        additional_dependencies: ["mypy==2.4.1"]
+        additional_dependencies: ["mypy==2.5.0"]
         files: ^tools/.*\.py$
         pass_filenames: false
       - id: staged-whitespace-check

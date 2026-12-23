@@ -397,6 +397,13 @@ static void test_fetch_sources(void) {
     assert(nk_cheat_db_fetch_sources(fake_open, &net, &sources, error, sizeof(error)) ==
            NK_CHEAT_DB_REDIRECT_REFUSED);
     assert(net.closes == 1);
+    /* #5244: an answer a transport followed to another address on the same host is taken. */
+    memset(&net, 0, sizeof(net));
+    add_answer(&net, NK_CHEAT_DB_SOURCES_URL, list, n)->final_url =
+        "https://" NK_CHEAT_DB_HOST "/Jstar269/nakagawa-recomp/main/assets/moved_sources.json";
+    assert(nk_cheat_db_fetch_sources(fake_open, &net, &sources, error, sizeof(error)) ==
+           NK_CHEAT_DB_OK);
+    assert(sources.count == 1u && net.closes == 1);
     /* No answer, and an answer that is not 200. */
     memset(&net, 0, sizeof(net));
     assert(nk_cheat_db_fetch_sources(fake_open, &net, &sources, error, sizeof(error)) ==
@@ -925,10 +932,10 @@ static void lb_nonblocking(LbSock sock) {
    that lives in this process and listens on 127.0.0.1 at a port the system picks, so nothing
    leaves the machine. Every https:// host the code under test names is mapped to that one server;
    the server records the request it was sent and answers from a table written for the test. The
-   transport is the one the Cheat database page uses (player_cheat_db_native_get in
-   src/player/main.c, over package_builder_native_transport_request): one GET with the host and
-   the page's client name, no redirect followed, and the answer's status passed on, whatever it
-   is, for cheat_db.c to refuse. The server is pumped from the client's own reads, so no thread,
+   transport keeps the rules of the one the Cheat database page uses (player_cheat_db_native_get in
+   src/player/main.c, over package_builder_native_transport_get_following): a GET with the host and
+   the page's client name, a redirect within the host followed, one to another host handed back
+   unfollowed for cheat_db.c to refuse (#5244). The server is pumped from the client's own reads, so no thread,
    sleep or fixed port is needed. The Content-Type header is sent as a real server sends it, and
    nothing passes it on: the player's transport does not read it either, so the bytes decide. */
 
@@ -948,7 +955,8 @@ typedef struct {
     size_t reply_count;
     size_t served;                   /* connections the server accepted */
     char requests[4][512];           /* the request text the server read, per connection */
-    char final_url[512];             /* the URL the answer is reported from */
+    char location[512];              /* the Location header of the answer being read */
+    char final_url[512];             /* lb_open_once: the URL the answer is reported from */
     LbSock client;
     LbSock conn;
     unsigned char *out;
@@ -1140,27 +1148,18 @@ static void lb_close_response(void *context) {
     lb_drop_connection(srv);
 }
 
-/* The page's transport over a real connection to the test's server: one GET with the host and
-   the page's client name (NK_CHEAT_DB_USER_AGENT, which the page's job gives its transport) and
-   nothing more, refused before sending for any host but NK_CHEAT_DB_HOST, as
-   player_cheat_db_native_get does. The answer comes back whatever its status, with no redirect
-   followed and the request URL as where it came from, as the single-request native transport
-   returns it. False, with nothing open, when the host does not answer (the server stopped
+/* One GET over a real connection to the test's server, with the host and the client name and
+   nothing more. False, with nothing open, when the host does not answer (the server stopped
    listening) or the connection ends before the answer's headers do. */
-static bool lb_open(void *context, const char *url, const char *allowed_host,
-                    PackageHttpResponse *response) {
+static bool lb_get_once(void *context, const char *url, const char *user_agent,
+                        PackageHttpHop *hop) {
     LbServer *srv = (LbServer *)context;
     char host[256], path[512], request[700];
     unsigned char block[8192];
     struct sockaddr_in addr;
     size_t used = 0u, request_size;
-    char *end, *length;
-    memset(response, 0, sizeof(*response));
-    if (!allowed_host || strcmp(allowed_host, NK_CHEAT_DB_HOST) != 0 ||
-        !package_builder_url_allowed(url, allowed_host) ||
-        !lb_split_url(url, host, sizeof(host), path, sizeof(path))) {
-        return false;
-    }
+    char *end, *where, *length;
+    if (!lb_split_url(url, host, sizeof(host), path, sizeof(path))) return false;
     srv->client = socket(AF_INET, SOCK_STREAM, 0);
     LB_REQUIRE(srv->client != LB_INVALID);
     memset(&addr, 0, sizeof(addr));
@@ -1174,7 +1173,7 @@ static bool lb_open(void *context, const char *url, const char *allowed_host,
     request_size = (size_t)snprintf(request, sizeof(request),
                                     "GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: %s\r\n"
                                     "Connection: close\r\n\r\n",
-                                    path, host, NK_CHEAT_DB_USER_AGENT);
+                                    path, host, user_agent);
     LB_REQUIRE(request_size < sizeof(request));
     LB_REQUIRE(send(srv->client, request, (int)request_size, LB_SEND_FLAGS) ==
                (int)request_size);
@@ -1195,21 +1194,63 @@ static bool lb_open(void *context, const char *url, const char *allowed_host,
     }
     block[used] = 0;
     end = strstr((char *)block, "\r\n\r\n") + 4;
-    response->http_status = atoi((const char *)block + 9);
-    length = strstr((char *)block, "\r\nContent-Length: ");
-    response->has_content_length = length != NULL && length < end;
-    if (response->has_content_length) {
-        response->content_length = (uint64_t)strtoull(length + 18, NULL, 10);
+    memset(hop, 0, sizeof(*hop));
+    hop->status = atoi((const char *)block + 9);
+    where = strstr((char *)block, "\r\nLocation: ");
+    if (where != NULL && where < end) {
+        where += 12;
+        snprintf(srv->location, sizeof(srv->location), "%.*s",
+                 (int)(strstr(where, "\r\n") - where), where);
+        hop->location = srv->location;
     }
+    length = strstr((char *)block, "\r\nContent-Length: ");
+    hop->has_content_length = length != NULL && length < end;
+    if (hop->has_content_length) hop->content_length = (uint64_t)strtoull(length + 18, NULL, 10);
     srv->lead_size = used - (size_t)(end - (char *)block);
     srv->lead_pos = 0u;
     LB_REQUIRE(srv->lead_size <= sizeof(srv->lead));
     memcpy(srv->lead, end, srv->lead_size);
+    hop->context = srv;
+    hop->read = lb_read;
+    hop->close = lb_close_response;
+    return true;
+}
+
+/* The stand-in for the page's transport, refused before sending for any host but
+   NK_CHEAT_DB_HOST, as player_cheat_db_native_get does: the native sender's redirect rule
+   (package_http_open_following) over lb_get_once, with the client name the page's job gives its
+   transport. Unlike the native sender, that function fails on any status but 200 or a redirect;
+   lb_open_once below stands in for those. */
+static bool lb_open(void *context, const char *url, const char *allowed_host,
+                    PackageHttpResponse *response) {
+    const PackageHttpOptions options = {NK_CHEAT_DB_USER_AGENT, NULL};
+    if (!allowed_host || strcmp(allowed_host, NK_CHEAT_DB_HOST) != 0) {
+        memset(response, 0, sizeof(*response));
+        return false;
+    }
+    return package_http_open_following(lb_get_once, context, &options, url, allowed_host, response);
+}
+
+/* The same for an answer that is not a redirect, handed back whatever its status. */
+static bool lb_open_once(void *context, const char *url, const char *allowed_host,
+                         PackageHttpResponse *response) {
+    LbServer *srv = (LbServer *)context;
+    PackageHttpHop hop;
+    memset(response, 0, sizeof(*response));
+    if (!allowed_host || strcmp(allowed_host, NK_CHEAT_DB_HOST) != 0 ||
+        !package_builder_url_allowed(url, allowed_host) ||
+        !lb_get_once(context, url, NK_CHEAT_DB_USER_AGENT, &hop)) {
+        return false;
+    }
+    assert(hop.location == NULL);
     snprintf(srv->final_url, sizeof(srv->final_url), "%s", url);
     response->final_url = srv->final_url;
-    response->context = srv;
-    response->read = lb_read;
-    response->close = lb_close_response;
+    response->http_status = hop.status;
+    response->has_content_length = hop.has_content_length;
+    response->content_length = hop.content_length;
+    response->context = hop.context;
+    response->read = hop.read;
+    response->close = hop.close;
     return true;
 }
 
@@ -1227,7 +1268,7 @@ static bool lb_open(void *context, const char *url, const char *allowed_host,
    - both served as text/plain, as raw.githubusercontent.com labels them.
    Each failure runs with that database installed, which must stay byte for byte as it was, and
    gives the sentence the page shows (nk_cheat_db_result_text): the host unreachable, a 404, a
-   redirect to another host (not followed: no second request goes anywhere), a download cut short,
+   redirect to another host (refused by name: no second request goes anywhere), a download cut short,
    one that announces or sends more than the pinned size, a page where the database should be, and
    a file of the pinned size that is not the pinned file. The page has no switch: nothing is
    requested until a button is pressed, and the second button asks before it replaces a database
@@ -1355,6 +1396,14 @@ static void test_route_over_loopback(const char *root) {
     static const char kExpectedDbRequest[] =
         "GET /example-keeper/example-cheat-db/" ROUTE_COMMIT "/cheat.db HTTP/1.1\r\nHost: "
         NK_CHEAT_DB_HOST "\r\nUser-Agent: " NK_CHEAT_DB_USER_AGENT "\r\nConnection: close\r\n\r\n";
+    static const char kMovedList[] = "https://" NK_CHEAT_DB_HOST "/moved/sources.json";
+    static const char kMovedDb[] = "https://" NK_CHEAT_DB_HOST "/moved/cheat.db";
+    static const char kExpectedMovedList[] =
+        "GET /moved/sources.json HTTP/1.1\r\nHost: "
+        NK_CHEAT_DB_HOST "\r\nUser-Agent: " NK_CHEAT_DB_USER_AGENT "\r\nConnection: close\r\n\r\n";
+    static const char kExpectedMovedDb[] =
+        "GET /moved/cheat.db HTTP/1.1\r\nHost: "
+        NK_CHEAT_DB_HOST "\r\nUser-Agent: " NK_CHEAT_DB_USER_AGENT "\r\nConnection: close\r\n\r\n";
     static const char kNotReached[] = "Couldn't download from GitHub. Nothing was changed.";
     static const char kNotExpected[] =
         "The download wasn't the file the source list names. Nothing was changed.";
@@ -1468,6 +1517,35 @@ static void test_route_over_loopback(const char *root) {
         lb_finish(&srv);
     }
 
+    /* #5244: a list or a database that moved within the host still arrives. The second request is
+       the same but for its path, and the database is still checked against its pin. */
+    {
+        const LbReply list[2] = {{301, kMovedList, "text/html", NULL, 0u, -1},
+                                 {200, NULL, "text/plain; charset=utf-8",
+                                  (const unsigned char *)list_text, list_size, -1}};
+        const LbReply database[2] = {{302, kMovedDb, "text/html", NULL, 0u, -1},
+                                     {200, NULL, "text/plain; charset=utf-8",
+                                      (const unsigned char *)db.served, db.size, -1}};
+        NkCheatDbSources moved;
+        lb_start(&srv, list, 2u);
+        assert(nk_cheat_db_fetch_sources(lb_open, &srv, &moved, error, sizeof(error)) ==
+               NK_CHEAT_DB_OK);
+        assert(moved.count == 1u && strcmp(moved.sources[0].url, ROUTE_DB_URL) == 0);
+        assert(srv.served == 2u && strcmp(srv.requests[0], kExpectedListRequest) == 0 &&
+               strcmp(srv.requests[1], kExpectedMovedList) == 0);
+        assert(srv.responses_closed == 2);
+        lb_finish(&srv);
+        assert(remove(dest) == 0);
+        lb_start(&srv, database, 2u);
+        assert(nk_cheat_db_download(lb_open, &srv, &sources.sources[0], dest, false, NULL, NULL,
+                                    &counts, error, sizeof(error)) == NK_CHEAT_DB_OK);
+        assert(srv.served == 2u && strcmp(srv.requests[0], kExpectedDbRequest) == 0 &&
+               strcmp(srv.requests[1], kExpectedMovedDb) == 0);
+        assert(srv.responses_closed == 2);
+        assert(route_file_is(dest, db.installed, db.size));
+        lb_finish(&srv);
+    }
+
     /* Each refusal, confirmed to replace: the installed database stays byte for byte, the page
        says why, and one request at most was sent. */
     {
@@ -1511,7 +1589,7 @@ static void test_route_over_loopback(const char *root) {
             {"no such file", gone, 1u, true, &sources.sources[0], NK_CHEAT_DB_HTTP_STATUS, 1u,
              kNotReached},
             {"redirect to another host", elsewhere, 2u, true, &sources.sources[0],
-             NK_CHEAT_DB_HTTP_STATUS, 1u, kNotReached},
+             NK_CHEAT_DB_REDIRECT_REFUSED, 1u, kNotReached},
             {"cut short", cut, 1u, true, &sources.sources[0], NK_CHEAT_DB_TRUNCATED, 1u,
              "The download stopped early. Nothing was changed."},
             {"announces more than the pinned size", announced, 1u, true, &sources.sources[0],
@@ -1529,8 +1607,9 @@ static void test_route_over_loopback(const char *root) {
             NkCheatDbStatus status;
             lb_start(&srv, cases[i].replies, cases[i].count);
             if (!cases[i].listening) lb_stop_listening(&srv);
-            status = nk_cheat_db_download(lb_open, &srv, cases[i].source, dest, true, NULL, NULL,
-                                          &counts, error, sizeof(error));
+            status = nk_cheat_db_download(cases[i].replies == gone ? lb_open_once : lb_open, &srv,
+                                          cases[i].source, dest, true, NULL, NULL, &counts, error,
+                                          sizeof(error));
             nk_cheat_db_result_text(status, &counts, said, sizeof(said));
             printf("[CHEAT_DB_TEST] route %s: %s (%s), %lu request(s); the page says \"%s\"\n",
                    cases[i].name, nk_cheat_db_status_name(status), error,
@@ -1560,6 +1639,16 @@ static void test_route_over_loopback(const char *root) {
         nk_cheat_db_result_text(NK_CHEAT_DB_LIST_INVALID, &counts, said, sizeof(said));
         assert(strcmp(said, "The list of sources can't be used. Nothing was changed.") == 0);
         lb_finish(&srv);
+        {
+            const LbReply elsewhere[2] = {
+                {301, "https://example.com/list.json", "text/html", NULL, 0u, -1},
+                {200, NULL, "text/plain", (const unsigned char *)list_text, list_size, -1}};
+            lb_start(&srv, elsewhere, 2u);
+            assert(nk_cheat_db_fetch_sources(lb_open, &srv, &sources, error, sizeof(error)) ==
+                   NK_CHEAT_DB_REDIRECT_REFUSED);
+            assert(srv.served == 1u && srv.responses_closed == 1);
+            lb_finish(&srv);
+        }
         lb_start(&srv, page, 1u);
         lb_stop_listening(&srv);
         assert(nk_cheat_db_fetch_sources(lb_open, &srv, &sources, error, sizeof(error)) ==

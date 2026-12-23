@@ -45,12 +45,13 @@ def _code(text: str) -> str:
     return "\n".join(line for line in text.splitlines() if not line.lstrip().startswith(";"))
 
 
-_PROBE_BLOCK = re.compile(r"^#ifdef TestProbe\n.*?^#endif\n?", re.MULTILINE | re.DOTALL)
+_PROBE_BLOCK = re.compile(r"^#ifdef TestProbe\n(.*?)(?:^#else\n(.*?))?^#endif\n?",
+                          re.MULTILINE | re.DOTALL)
 
 
 def _release(text: str) -> str:
-    """The script as a release build compiles it: without the test-only ``#ifdef TestProbe`` block."""
-    return _PROBE_BLOCK.sub("", text)
+    """Keep only the release side of each test seam."""
+    return _PROBE_BLOCK.sub(lambda match: match[2] or "", text)
 
 
 def _section(text: str, name: str) -> str:
@@ -127,12 +128,10 @@ class InstallerScriptTests(unittest.TestCase):
         self.assertIn("Tasks: desktopicon", icons[1])
         self.assertIn("Flags: unchecked", _section(self.text, "Tasks"))
 
-    def test_the_only_run_entry_is_the_optional_launch_and_never_silent(self):
-        entries = [line for line in _section(self.text, "Run").splitlines() if line.strip()]
-        self.assertEqual(len(entries), 1)
-        self.assertIn("postinstall", entries[0])
-        self.assertIn("skipifsilent", entries[0])
-        self.assertIn("runasoriginaluser", entries[0])
+    def test_setup_never_launches_the_player(self):
+        script = _code(self.text)
+        self.assertIsNone(re.search(r"(?im)^\s*\[run\]", script), "Setup must have no [Run] section")
+        self.assertIsNone(re.search(r"(?i)\bpostinstall\b", script), "Setup must have no postinstall flag")
 
     def test_the_files_are_the_package_and_get_deterministic_times(self):
         files = [line for line in _section(self.text, "Files").splitlines() if line.strip()]
@@ -173,7 +172,9 @@ class InstallerScriptTests(unittest.TestCase):
         self.assertIn("CompareText(LongPathName(RemoveBackslashUnlessRoot(ExpandFileName(A))),", same)
         self.assertIn("LongPathName(RemoveBackslashUnlessRoot(ExpandFileName(B)))) = 0", same)
         self.assertIn("external 'GetLongPathNameW@kernel32.dll stdcall'", self.text)
-        self.assertEqual(re.findall(r"external\s+'([^']*)'", self.text), ["GetLongPathNameW@kernel32.dll stdcall"])
+        self.assertEqual(re.findall(r"external\s+'([^']*)'", self.text),
+                         ["GetLongPathNameW@kernel32.dll stdcall",
+                          "CredDeleteW@advapi32.dll stdcall"])
         located = self.text[self.text.index("function IsSetupInstallIn"):self.text.index("procedure CurStepChanged")]
         self.assertIn("Result := SamePath(Location, Dir);", located)
 
@@ -218,28 +219,65 @@ class UninstallRuleTests(unittest.TestCase):
 
     def test_the_delete_is_reached_only_from_the_unchecked_box_and_never_when_silent(self):
         release = _release(self.text)
-        self.assertEqual(len(re.findall(r"\bRemoveUserData\b", release)), 2)  # the procedure and its one call
-        self.assertEqual(len(re.findall(r"\bRemoveUserDataIn\b", release)), 2)  # its body and the one caller
+        self.assertEqual(len(re.findall(r"\bFinishUninstall\b", release)), 2)
+        self.assertEqual(len(re.findall(r"\bRemoveUserDataIn\b", release)), 2)
         self.assertIn("Box.Checked := False;", self.text)
         call = re.search(r"CurUninstallStepChanged.*?end;\s*\Z", release, re.DOTALL)
-        self.assertIsNotNone(call)
-        self.assertIn("DeleteUserData and (not UninstallSilent)", call.group(0))
+        assert call is not None
+        self.assertIn("FinishUninstall(CurUninstallStep, DeleteUserData, UninstallSilent, UserDataRoot);",
+                      call.group(0))
+        self.assertIn("(Step = usPostUninstall) and Confirmed and (not Silent)", release)
         init = self.text[self.text.index("function InitializeUninstall"):]
         # Silent returns before any form is built, with the flag still False.
         self.assertLess(init.index("if UninstallSilent then"), init.index("CreateCustomForm"))
         self.assertLess(init.index("DeleteUserData := False;"), init.index("if UninstallSilent then"))
 
+    def test_credential_identity_follows_the_build(self):
+        for env, compact in (
+            ({}, "NakagawaRecomp"),
+            ({"NK_APP_NAME": "Probe Player", "NK_APP_ID": "Probe.Player"}, "ProbePlayer"),
+        ):
+            with self.subTest(compact=compact), unittest.mock.patch.dict(os.environ, env, clear=True):
+                self.assertEqual(build_installer.identity_defines().get("AppCompactId"), compact)
+        self.assertIn("'{#AppCompactId}/RetroAchievements'", self.text)
+
+    def test_credential_delete_failure_is_visible(self):
+        credential = self.text[self.text.index("procedure RemoveAchievementsCredential"):
+                               self.text.index("{ True while the player")]
+        self.assertRegex(credential, r"if ErrorCode <> NK_CRED_ERROR_NOT_FOUND then\s+begin")
+        self.assertIn("MsgBox(Message, mbError, MB_OK)", credential)
+
+    def test_opted_in_uninstall_deletes_the_generic_achievements_credential(self):
+        release = _release(self.text)
+        step = release[release.index("function FinishUninstall"):release.index("procedure CurUninstallStepChanged")]
+        self.assertIn("(Step = usPostUninstall) and Confirmed and (not Silent)", step)
+        self.assertRegex(step, r"begin\s+Result := RemoveUserDataIn\(Root\);\s+RemoveAchievementsCredential;\s+end;")
+        credential = release[release.index("function DeleteCredential"):release.index("{ True while the player")]
+        self.assertIn("DeleteCredential('{#AppCompactId}/RetroAchievements', NK_CRED_TYPE_GENERIC, 0)", credential)
+        self.assertIn("if CredDelete(Target, CredentialType, Flags) then", credential)
+        self.assertIn("Result := DLLGetLastError;", credential)
+        self.assertIn("ErrorCode <> NK_CRED_ERROR_NOT_FOUND", credential)
+        self.assertIn("NK_CRED_TYPE_GENERIC = 1", release)
+        self.assertIn("NK_CRED_ERROR_NOT_FOUND = 1168", release)
+
     def test_the_incomplete_delete_message_is_logged_and_shown_once_after_confirmation(self):
         release = _release(self.text)
+        finish = release[release.index("function FinishUninstall"):
+                         release.index("procedure CurUninstallStepChanged")]
+        self.assertRegex(
+            finish,
+            r"(?s)Result := '';\s+if \(Step = usPostUninstall\) and Confirmed and \(not Silent\) then\s+"
+            r"begin\s+Result := RemoveUserDataIn\(Root\);",
+        )
         callback = release[release.index("procedure CurUninstallStepChanged"):]
         self.assertRegex(
             callback,
-            r"(?s)if \(CurUninstallStep = usPostUninstall\) and DeleteUserData and \(not UninstallSilent\) then\s+"
-            r"begin\s+Message := RemoveUserData;\s+if Message <> '' then\s+begin\s+"
+            r"(?s)Message := FinishUninstall\(CurUninstallStep, DeleteUserData, UninstallSilent, "
+            r"UserDataRoot\);\s+if Message <> '' then\s+begin\s+"
             r"Log\(Message\);\s+MsgBox\(Message, mbInformation, MB_OK\);",
         )
         self.assertEqual(callback.count("MsgBox("), 1)
-        self.assertEqual(release.count("Log(Message)"), 1)
+        self.assertEqual(callback.count("Log(Message)"), 1)
 
     def test_the_delete_follows_no_link_and_names_only_the_per_user_root(self):
         body = self.text[self.text.index("function DeleteTreeNoLinks"):self.text.index("{ True while the player")]
@@ -282,14 +320,16 @@ class TestProbeHookTests(unittest.TestCase):
     def setUpClass(cls):
         cls.text = SCRIPT.read_text(encoding="utf-8")
 
-    def test_the_probe_is_one_ifdef_block_at_the_end_and_the_only_initialize_setup(self):
-        blocks = _PROBE_BLOCK.findall(self.text)
+    def test_the_probe_entry_is_at_the_end_and_the_only_initialize_setup(self):
+        blocks = [match for match in _PROBE_BLOCK.finditer(self.text) if "InitializeSetup" in match[1]]
         self.assertEqual(len(blocks), 1)
-        self.assertTrue(self.text.rstrip().endswith(blocks[0].rstrip()))
-        self.assertIn("function InitializeSetup", blocks[0])
-        self.assertNotIn("InitializeSetup", _release(self.text))
+        self.assertTrue(self.text.rstrip().endswith(blocks[0][0].rstrip()))
+        self.assertIn("function InitializeSetup", blocks[0][1])
+        release = _release(self.text)
+        self.assertNotIn("InitializeSetup", release)
+        self.assertNotIn("ProbeCredential", release)
         # Unknown or missing /PROBE= does nothing and Setup still exits before its wizard.
-        self.assertLess(blocks[0].index("Result := False;"), blocks[0].index("Probe := "))
+        self.assertLess(blocks[0][1].index("Result := False;"), blocks[0][1].index("Probe := "))
 
     def test_a_release_build_never_defines_it(self):
         command = build_installer.compiler_command(Path("ISCC.exe"), Path("p"), "0.0.2", Path("o"), 1793900000)
@@ -950,10 +990,10 @@ class RealProbeTests(unittest.TestCase):
         self.outside = self.root / "outside"
         self.outside.mkdir()
 
-    def run_probe(self, probe: str, **params: Path) -> None:
+    def run_probe(self, probe: str, *, installer: Path | None = None, **params: Path | str) -> None:
         done = self.root / f"done-{probe}.txt"
         done.unlink(missing_ok=True)
-        command = [str(self.probe), f"/PROBE={probe}", *(f"/{name}={value}" for name, value in params.items()),
+        command = [str(installer or self.probe), f"/PROBE={probe}", *(f"/{name}={value}" for name, value in params.items()),
                    f"/DONE={done}"]
         process = subprocess.Popen(command)
         try:
@@ -962,6 +1002,43 @@ class RealProbeTests(unittest.TestCase):
             subprocess.run(["taskkill", "/T", "/F", "/PID", str(process.pid)], capture_output=True, check=False)
             self.fail("the probe did not exit: Setup was built without its TestProbe hook (nothing was installed)")
         self.assertEqual(done.read_text(encoding="utf-8"), probe)  # the routine ran; not a vacuous pass
+
+    def test_uninstall_credential_probe_uses_consent_identity_and_error(self):
+        for name, post, confirmed, silent, code in (
+            ("wrong-step", "0", "1", "0", "0"),
+            ("unchecked", "1", "0", "0", "0"),
+            ("silent", "1", "1", "1", "0"),
+            ("removed", "1", "1", "0", "0"),
+            ("already-absent", "1", "1", "0", "1168"),
+            ("failed", "1", "1", "0", "5"),
+        ):
+            with self.subTest(case=name):
+                root = self.root / name
+                (root / "config").mkdir(parents=True)
+                out = self.root / f"{name}.txt"
+                self.run_probe("credential", ROOT=root, OUT=out, POST=post, CONFIRMED=confirmed,
+                               SILENTCASE=silent, CODE=code)
+                removed = post == confirmed == "1" and silent == "0"
+                self.assertEqual((root / "config").exists(), not removed)
+                self.assertEqual(out.exists(), removed)
+                if removed:
+                    lines = ["NakagawaRecomp/RetroAchievements 1 0"]
+                    if code == "5":
+                        lines.append("Could not remove the RetroAchievements credential (Windows error 5).")
+                    self.assertEqual(out.read_text(encoding="utf-8").splitlines(), lines)
+
+        renamed = self.root / "renamed-package"
+        _player_package(renamed)
+        with unittest.mock.patch.dict(os.environ, {"NK_APP_NAME": "Probe Player", "NK_APP_ID": "Probe.Player"}):
+            summary = build_installer.build_installer(
+                renamed, "0.0.2", self.root / "renamed-out", source_date_epoch=1793900000,
+                verify_runtime=lambda _bin: None, extra_defines={"TestProbe": "1"})
+        data = self.root / "renamed-data"
+        (data / "config").mkdir(parents=True)
+        out = self.root / "renamed.txt"
+        self.run_probe("credential", installer=Path(summary["installer"]), ROOT=data, OUT=out)
+        self.assertFalse((data / "config").exists())
+        self.assertEqual(out.read_text(encoding="utf-8").splitlines(), ["ProbePlayer/RetroAchievements 1 0"])
 
     def same_path(self, a: str, b: str) -> str:
         out = self.root / "samepath.txt"
@@ -1002,6 +1079,8 @@ class RealProbeTests(unittest.TestCase):
         (base / "data" / "library" / "deep" / "save.bin").write_bytes(b"save")
         (base / "other").mkdir()
         (base / "other" / "untouched.txt").write_text("not a data folder", encoding="utf-8")
+        (base / "saves-backup-20261222-101112").mkdir()  # what a factory reset leaves beside the folder it moved
+        (base / "saves-backup-20261222-101112" / "save.bin").write_bytes(b"backup")
         return base
 
     def test_the_data_delete_removes_junctions_as_links_and_read_only_files(self):
@@ -1015,6 +1094,9 @@ class RealProbeTests(unittest.TestCase):
         read_only = base / "saves" / "slot.bin"
         read_only.write_bytes(b"slot")
         os.chmod(read_only, 0o444)
+        portable = self.root / "local" / "Nakagawa portable" / "bin" / "data" / "saves" / "save.bin"
+        portable.parent.mkdir(parents=True)  # a data root of its own, beside the default one
+        portable.write_bytes(b"portable")
         self.run_probe("userdata", ROOT=base)
         for name in ("config", "data", "logs", "saves"):
             with self.subTest(name):
@@ -1023,6 +1105,8 @@ class RealProbeTests(unittest.TestCase):
         self.assertEqual(cache_kept.read_text(encoding="utf-8"), "keep me")
         self.assertEqual(kept.read_text(encoding="utf-8"), "keep me")
         self.assertEqual((base / "other" / "untouched.txt").read_text(encoding="utf-8"), "not a data folder")
+        self.assertEqual((base / "saves-backup-20261222-101112" / "save.bin").read_bytes(), b"backup")
+        self.assertEqual(portable.read_bytes(), b"portable")
 
     def test_the_data_delete_removes_symbolic_links_as_links(self):
         base = self._data_root()

@@ -271,6 +271,10 @@ CASE_ID = 162
 # open-flag and async-write cells on a probe-owned file (probe_hle_measure.c, PSP-HLE-IO-SEEK-002).
 else ifeq ($(CASE),hle-io-seek-edges)
 CASE_ID = 186
+# 208: #2811's cells those two left open: ms0:/fatms0: open flags, seeks past 4 GiB off flash0:,
+# flash0: async seeks and other fonts, ioctl forms (probe_hle_measure.c, PSP-HLE-IO-OPEN-001).
+else ifeq ($(CASE),hle-io-open-cells)
+CASE_ID = 208
 # 164: W-NET-1's nickname limit: owner_name key info and the system-parameter string length
 # refusals, read-only (probe_hle_measure.c, PSP-HLE-NICKNAME-001).
 else ifeq ($(CASE),hle-nickname-limit)
@@ -473,6 +477,10 @@ CASE_ID = 135
 # interrupt-enable word read in kernel mode across a suspended VBLANK.
 else ifeq ($(CASE),intr-cause)
 CASE_ID = 120
+# 209: #3915's CPU edges (probe_hle_issues.c): div/divu, ll/sc across events, mtic, Count rate
+# and sceRegCloseRegistry on a closed or forged handle.
+else ifeq ($(CASE),cpu-edges)
+CASE_ID = 209
 # 124: the module_start thread cell (probe_module_start.c): does the kernel delete the thread
 # that ran module_start, and free its stack, once module_start returns.
 else ifeq ($(CASE),module-start)
@@ -499,6 +507,14 @@ CASE_ID = 141
 # LowAligned and HighAligned blocks land in the user partition, and the refused alignments.
 else ifeq ($(CASE),partition-place)
 CASE_ID = 200
+# 202: the follow-up to #3908 (probe_kernel_semantics.c): which free range Low, High, LowAligned
+# and HighAligned blocks take when the user partition's free memory is fragmented.
+else ifeq ($(CASE),partition-frag)
+CASE_ID = 202
+# 203: the High and HighAligned rows partition-frag could not make, sized from the free layout
+# the probe reads first (probe_kernel_semantics.c).
+else ifeq ($(CASE),partition-high-frag)
+CASE_ID = 203
 # 128: #1375 P1 plus non-invoking P2 registrations; 129/130 are separately guarded NULL invokes.
 else ifeq ($(CASE),null-code-registration)
 CASE_ID = 128
@@ -773,6 +789,9 @@ OBJS = $(BUILD_DIR)/probe_hle_measure.o $(BUILD_DIR)/threadman_user_imports.o
 else ifeq ($(CASE),hle-io-seek-edges)
 TARGET = $(BUILD_DIR)/hle_io_seek_edges
 OBJS = $(BUILD_DIR)/probe_hle_measure.o $(BUILD_DIR)/threadman_user_imports.o
+else ifeq ($(CASE),hle-io-open-cells)
+TARGET = $(BUILD_DIR)/hle_io_open_cells
+OBJS = $(BUILD_DIR)/probe_hle_measure.o $(BUILD_DIR)/threadman_user_imports.o
 else ifeq ($(CASE),hle-nickname-limit)
 TARGET = $(BUILD_DIR)/hle_nickname_limit
 OBJS = $(BUILD_DIR)/probe_hle_measure.o $(BUILD_DIR)/threadman_user_imports.o $(BUILD_DIR)/hle_utility_imports.o
@@ -790,6 +809,9 @@ TARGET = $(BUILD_DIR)/vfpu_forms
 OBJS = $(BUILD_DIR)/probe_hle_issues.o $(BUILD_DIR)/threadman_user_imports.o
 else ifeq ($(CASE),intr-cause)
 TARGET = $(BUILD_DIR)/intr_cause
+OBJS = $(BUILD_DIR)/probe_hle_issues.o $(BUILD_DIR)/threadman_user_imports.o
+else ifeq ($(CASE),cpu-edges)
+TARGET = $(BUILD_DIR)/cpu_edges
 OBJS = $(BUILD_DIR)/probe_hle_issues.o $(BUILD_DIR)/threadman_user_imports.o
 else ifeq ($(CASE),vfpu-funnel)
 TARGET = $(BUILD_DIR)/vfpu_funnel
@@ -852,6 +874,12 @@ TARGET = $(BUILD_DIR)/kernel_semantics
 OBJS = $(BUILD_DIR)/probe_kernel_semantics.o $(BUILD_DIR)/threadman_user_imports.o
 else ifeq ($(CASE),partition-place)
 TARGET = $(BUILD_DIR)/partition_place
+OBJS = $(BUILD_DIR)/probe_kernel_semantics.o $(BUILD_DIR)/threadman_user_imports.o
+else ifeq ($(CASE),partition-frag)
+TARGET = $(BUILD_DIR)/partition_frag
+OBJS = $(BUILD_DIR)/probe_kernel_semantics.o $(BUILD_DIR)/threadman_user_imports.o
+else ifeq ($(CASE),partition-high-frag)
+TARGET = $(BUILD_DIR)/partition_high_frag
 OBJS = $(BUILD_DIR)/probe_kernel_semantics.o $(BUILD_DIR)/threadman_user_imports.o
 else ifeq ($(CASE),io-seek-eof)
 TARGET = $(BUILD_DIR)/io_seek_eof
@@ -1067,9 +1095,9 @@ USER_MODE_IMPORT_GATE_ARGS += --exact-library sceSuspendForUser=0x3E0271D3,0xA14
 USER_MODE_IMPORT_GATE_ARGS += --exact-library sceWlanDrv=0xD7763699,0x93440B11
 USER_MODE_IMPORT_GATE_ARGS += --forbid-library sceOpenPSID --forbid-library KUBridge --forbid-library SystemCtrlForUser
 endif
-# partition-place: memory and file calls only; none of kernel-semantics' interrupt, controller,
-# suspend or WLAN imports, nothing from the bridge.
-ifeq ($(CASE),partition-place)
+# partition-place, partition-frag, partition-high-frag: memory and file calls only; none of
+# kernel-semantics' interrupt, controller, suspend or WLAN imports, nothing from the bridge.
+ifneq ($(filter $(CASE),partition-place partition-frag partition-high-frag),)
 USER_MODE_IMPORT_GATE_ARGS += --forbid-library InterruptManager --forbid-library sceCtrl
 USER_MODE_IMPORT_GATE_ARGS += --forbid-library sceSuspendForUser --forbid-library sceWlanDrv
 USER_MODE_IMPORT_GATE_ARGS += --forbid-library sceOpenPSID --forbid-library KUBridge --forbid-library SystemCtrlForUser
@@ -1120,6 +1148,16 @@ ifeq ($(CASE),intr-cause)
 LIBS += -lpspkubridge
 USER_MODE_IMPORT_GATE_ARGS += --exact-library KUBridge=0x9060F69D
 USER_MODE_IMPORT_GATE_ARGS += --exact-library sceDisplay=0x984C27E7,0x9C6EAAD7
+USER_MODE_IMPORT_GATE_ARGS += --exact-library Kernel_Library=0x092968F4,0x5F10D406,0xBEA46419,0x15B6446B
+USER_MODE_IMPORT_GATE_ARGS += --forbid-library InterruptManager --forbid-library SystemCtrlForUser
+endif
+# cpu-edges: kuKernelCall, the registry's open and close only, the clock set and its two getters,
+# and from Kernel_Library the same four calls as intr-cause.
+ifeq ($(CASE),cpu-edges)
+LIBS += -lpspkubridge -lpspreg -lpsppower
+USER_MODE_IMPORT_GATE_ARGS += --exact-library KUBridge=0x9060F69D
+USER_MODE_IMPORT_GATE_ARGS += --exact-library sceReg=0x92E41280,0xFA8A5739
+USER_MODE_IMPORT_GATE_ARGS += --exact-library scePower=0x737486F2,0xFDB5BFE9,0xBD681969
 USER_MODE_IMPORT_GATE_ARGS += --exact-library Kernel_Library=0x092968F4,0x5F10D406,0xBEA46419,0x15B6446B
 USER_MODE_IMPORT_GATE_ARGS += --forbid-library InterruptManager --forbid-library SystemCtrlForUser
 endif

@@ -21,10 +21,11 @@
  *
  * This file also holds the first transport: an in-process medium (NkAdhocLoopNet) that up to
  * NK_LOOPNET_CONSOLES consoles share. One console alone on it is a PSP with no peers in range, the
- * default with Online play off. Several on it are a simulation for tests, labelled as such: they
- * share one process, and no host socket or network API is used. Its lobby is translated from
- * PPSSPP's ad hoc server (Core/HLE/proAdhocServer.cpp at 3bc60270; see nk_adhoc_net.c), which
- * speaks the same lobby protocol as the relay, so a game meets the same rules on both:
+ * default with Online play and Local play both off. Several on it are a simulation for tests,
+ * labelled as such: they share one process, and no host socket or network API is used. Its lobby is
+ * translated from PPSSPP's ad hoc server (Core/HLE/proAdhocServer.cpp at 3bc60270; see
+ * nk_adhoc_net.c), which speaks the same lobby protocol as the relay, so a game meets the same rules
+ * on both:
  *   - groups belong to one product code (disc ID) and are found by name;
  *   - a join: for each member already in the group, newest member first, the member hears of the
  *     newcomer and then the newcomer of the member (CONNECT); last the newcomer gets CONNECT_BSSID

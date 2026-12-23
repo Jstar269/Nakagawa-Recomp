@@ -459,6 +459,14 @@ static const char *launch_memstick_verdict_reason(NkMemstickRootVerdict verdict)
     }
 }
 
+#if defined(NK_LAUNCH_TEST_SEAMS) || defined(NK_PLAYER_STATE_TEST_SEAMS)
+static const char *s_test_memstick_volume_root;
+
+void nk_launch_test_set_memstick_volume_root(const char *path) {
+    s_test_memstick_volume_root = path;
+}
+#endif
+
 /* Applies nk_launch_memstick_root_verdict to a Memory Stick root candidate before anything is
  * created or written through it (#3739). A candidate that does not exist yet is judged by its
  * nearest existing folder, resolved through links, junctions and subst drives. On refusal
@@ -480,6 +488,14 @@ static bool launch_memstick_root_allowed(NkLaunchSession *session, const char *c
         probe[length] = '\0';
     }
     while (probe[0] != '\0') {
+#if defined(NK_LAUNCH_TEST_SEAMS) || defined(NK_PLAYER_STATE_TEST_SEAMS)
+        if (s_test_memstick_volume_root && strcmp(probe, s_test_memstick_volume_root) == 0) {
+            found = is_root = true;
+            kind = NK_VOLUME_FIXED;
+            safe_copy_path(resolved, sizeof(resolved), probe);
+            break;
+        }
+#endif
         if (nk_platform_volume_info(probe, &kind, &is_root, resolved, sizeof(resolved))) {
             found = true;
             break;
@@ -1317,8 +1333,9 @@ bool nk_launch_package_dir_name(const NkGameEntry *game, char *out, size_t out_s
                                               out, out_size);
 }
 
-bool nk_launch_import_android_package(const char *inbox, const char *user_data_root,
-                                      const NkGameEntry *game, char *reason, size_t reason_size) {
+static bool launch_android_package(const char *inbox, const char *user_data_root,
+                                   const NkGameEntry *game, bool replace, char *reason,
+                                   size_t reason_size) {
     if (!game || !memchr(game->iso_path, '\0', sizeof(game->iso_path)) ||
         nk_platform_path_is_device(game->iso_path) || game->enhancement_package_id[0] ||
         game->is_sample || game->is_showcase_package) {
@@ -1326,10 +1343,21 @@ bool nk_launch_import_android_package(const char *inbox, const char *user_data_r
             "An Android package requires a stock library disc with a valid source path.");
         return false;
     }
-    return nk_title_manifest_import_android_package(
+    return (replace ? nk_title_manifest_replace_android_package
+                    : nk_title_manifest_import_android_package)(
         inbox, user_data_root, game->disc_id, game->title_id, game->is_experimental,
         game->selected_executable, game->disc_version, game->iso_path,
         SR_CPUSTATE_ABI_VERSION, reason, reason_size);
+}
+
+bool nk_launch_import_android_package(const char *inbox, const char *user_data_root,
+                                      const NkGameEntry *game, char *reason, size_t reason_size) {
+    return launch_android_package(inbox, user_data_root, game, false, reason, reason_size);
+}
+
+bool nk_launch_replace_android_package(const char *inbox, const char *user_data_root,
+                                       const NkGameEntry *game, char *reason, size_t reason_size) {
+    return launch_android_package(inbox, user_data_root, game, true, reason, reason_size);
 }
 
 NkRuntimePackageStatus nk_launch_validate_runtime_package(
@@ -2792,6 +2820,12 @@ static NkResult launch_start_child(NkLaunchSession *session) {
     envp[env_count++] = env_vsync;
     envp[env_count++] = env_fs;
     envp[env_count++] = env_fullscreen;
+    /* A game the player starts needs its window: with no presenter to open one, the runtime
+       stops by name before the game starts (#5083) rather than run with nothing on screen. A
+       headless acceptance launch keeps its own refusal. Always exported, so an inherited value
+       cannot change it. */
+    envp[env_count++] = session->config.headless_accept_presented_frames > 0u
+        ? "SR_WINDOW_REQUIRED=0" : "SR_WINDOW_REQUIRED=1";
     /* The display the game window opens on, windowed or fullscreen: the one that
        holds the launcher window. Always exported, so an inherited value cannot
        move the window; empty when the launcher does not know its display. */
@@ -3336,15 +3370,15 @@ static bool launch_run_log_disc_id_ok(const char *disc_id) {
 #if defined(NK_LAUNCH_TEST_SEAMS)
 static NkLaunchRunLogCheckpointFn s_run_log_checkpoint = NULL;
 static void *s_run_log_checkpoint_ctx = NULL;
-static bool s_run_log_identity_unreadable = false;
+static unsigned s_run_log_identity_failures;
 
 void nk_launch_test_set_run_log_checkpoint(NkLaunchRunLogCheckpointFn fn, void *ctx) {
     s_run_log_checkpoint = fn;
     s_run_log_checkpoint_ctx = ctx;
 }
 
-void nk_launch_test_set_run_log_identity_unreadable(bool unreadable) {
-    s_run_log_identity_unreadable = unreadable;
+void nk_launch_test_fail_run_log_identity_reads(unsigned mask) {
+    s_run_log_identity_failures = mask;
 }
 
 static void launch_run_log_checkpoint(NkLaunchRunLogPoint point, const char *staged_path) {
@@ -3362,7 +3396,9 @@ static void launch_run_log_identity(const char *path, uint64_t *volume, uint64_t
     *volume = 0;
     *file_id = 0;
 #if defined(NK_LAUNCH_TEST_SEAMS)
-    if (s_run_log_identity_unreadable) return; /* as a lookup that fails */
+    bool fail_read = (s_run_log_identity_failures & 1u) != 0;
+    s_run_log_identity_failures >>= 1;
+    if (fail_read) return;
 #endif
     nk_platform_file_change_identity(path, &changed, volume, file_id);
 }

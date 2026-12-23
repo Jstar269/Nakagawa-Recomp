@@ -394,79 +394,92 @@
     "PSAR_FONT_CACHE_CONFLICT": {
       "stage": "decrypt",
       "in": [
-        "decrypt"
+        "decrypt",
+        "player"
       ]
     },
     "PSAR_FONT_DECODE": {
       "stage": "decrypt",
       "in": [
-        "decrypt"
+        "decrypt",
+        "player"
       ]
     },
     "PSAR_FONT_FIRMWARE_CONFLICT": {
       "stage": "decrypt",
       "in": [
-        "decrypt"
+        "decrypt",
+        "player"
       ]
     },
     "PSAR_FONT_FORMAT": {
       "stage": "decrypt",
       "in": [
-        "decrypt"
+        "decrypt",
+        "player"
       ]
     },
     "PSAR_FONT_LAYOUT": {
       "stage": "decrypt",
       "in": [
-        "decrypt"
+        "decrypt",
+        "player"
       ]
     },
     "PSAR_FONT_MEMORY": {
       "stage": "decrypt",
       "in": [
-        "decrypt"
+        "decrypt",
+        "player"
       ]
     },
     "PSAR_FONT_NAME": {
       "stage": "decrypt",
       "in": [
-        "decrypt"
+        "decrypt",
+        "player"
       ]
     },
     "PSAR_FONT_NONE": {
       "stage": "decrypt",
       "in": [
-        "decrypt"
+        "decrypt",
+        "player"
       ]
     },
     "PSAR_FONT_NO_UPDATER": {
       "stage": "decrypt",
       "in": [
-        "decrypt"
+        "decrypt",
+        "player"
       ]
     },
     "PSAR_FONT_READ_FAILED": {
       "stage": "decrypt",
       "in": [
-        "decrypt"
+        "decrypt",
+        "player"
       ]
     },
     "PSAR_FONT_RECOVERY_REQUIRED": {
       "stage": "decrypt",
       "in": [
-        "decrypt"
+        "decrypt",
+        "player"
       ]
     },
     "PSAR_FONT_VERSION": {
       "stage": "decrypt",
       "in": [
-        "decrypt"
+        "decrypt",
+        "player"
       ]
     },
     "PSAR_FONT_WRITE_FAILED": {
       "stage": "decrypt",
       "in": [
-        "decrypt"
+        "decrypt",
+        "player"
       ]
     },
     "PSONE_CLASSIC_UNSUPPORTED": {
@@ -1714,6 +1727,12 @@
         "player"
       ]
     },
+    "DISC_PICKER_FAILED": {
+      "stage": "host",
+      "in": [
+        "player"
+      ]
+    },
     "DISK_FULL": {
       "stage": "host",
       "in": [
@@ -1779,6 +1798,12 @@
       "in": [
         "decrypt",
         "disc",
+        "player"
+      ]
+    },
+    "LIBRARY_TITLE_NOT_FOUND": {
+      "stage": "host",
+      "in": [
         "player"
       ]
     },
@@ -2004,6 +2029,12 @@
         "library"
       ]
     },
+    "TITLE_SETTINGS_FULL": {
+      "stage": "host",
+      "in": [
+        "player"
+      ]
+    },
     "TITLE_TIME_BUDGET": {
       "stage": "host",
       "in": [
@@ -2095,6 +2126,12 @@
       ]
     },
     "UPDATE_INSTALLED_BY_SETUP": {
+      "stage": "host",
+      "in": [
+        "player"
+      ]
+    },
+    "UPDATE_INSTALL_ARCHIVE_UNVERIFIED": {
       "stage": "host",
       "in": [
         "player"
@@ -2209,6 +2246,12 @@
       ]
     },
     "UPDATE_START_FAILED": {
+      "stage": "host",
+      "in": [
+        "player"
+      ]
+    },
+    "UPDATE_TRANSPORT_MISSING": {
       "stage": "host",
       "in": [
         "player"
@@ -2490,6 +2533,9 @@
       },
       "unsupported-interpreter-form": {
         "issue": 118
+      },
+      "window-unavailable": {
+        "issue": 5083
       }
     },
     "prefixes": {

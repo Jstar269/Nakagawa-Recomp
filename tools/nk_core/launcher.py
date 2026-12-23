@@ -406,7 +406,7 @@ class RuntimeLauncher:
         if profile == "Performance":
             env["SR_DEBUG"] = "0"
         elif profile == "Benchmark":
-            env["SR_DEBUG"] = "0x20"  # perf telemetry
+            env["SR_DEBUG"] = "0x20"  # SR_DBG_FS: file and I/O logging (src/rt/debug.h)
         elif profile == "Diagnostics":
             env["SR_DEBUG"] = "0xFF"
 

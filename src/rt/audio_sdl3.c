@@ -97,6 +97,8 @@ typedef struct {
 #define SR_AUDIO_RESTART_GAP_NS 1000000000ull
 
 static AudioPushMark s_push_marks[SR_AUDIO_CHANNELS];
+static int s_host_hold_paused;
+static uint64_t s_host_hold_since_ns;   /* when the hold stopped the device, for the dropout report */
 
 static uint64_t audio_starved_ns(const AudioPushMark *mark, uint64_t now_ns,
                                  int queued_frames, int *underrun) {
@@ -107,6 +109,21 @@ static uint64_t audio_starved_ns(const AudioPushMark *mark, uint64_t now_ns,
     uint64_t starved = now_ns > dry_ns ? now_ns - dry_ns : 0;
     *underrun = starved < SR_AUDIO_RESTART_GAP_NS;
     return starved;
+}
+
+/* A device the window hold stopped (sr_audio_host_hold) from `since_ns` until `now_ns` played
+ * nothing in that time, so each channel's queue runs dry that much later than its last push
+ * dated it, and the silence the next push measures leaves the stop out (#4611). That holds for a
+ * channel already dry before the stop too: its silence is the time before the stop and the time
+ * after it. A push made while the device was still stopped, after a refused restart, moves by
+ * the time since that push. A channel never pushed has no mark to move. */
+static void audio_push_marks_skip_stop(AudioPushMark *marks, int channels, uint64_t since_ns,
+                                       uint64_t now_ns) {
+    for (int i = 0; i < channels; i++) {
+        if (!marks[i].push_ns) continue;
+        const uint64_t from = marks[i].push_ns > since_ns ? marks[i].push_ns : since_ns;
+        if (now_ns > from) marks[i].push_ns += now_ns - from;
+    }
 }
 static int s_reported_unavailable = 0;
 static int s_reported_init = 0;
@@ -329,6 +346,9 @@ static int s_test_pause_failure_messages;
 static int s_test_device_open_attempts;   /* times sr_audio_init went on to open the device */
 static int s_test_fail_stream_create;     /* 1 + the channel whose stream creation fails; 0 for none */
 static int s_test_fail_pause_leave_put;   /* 1 + the channel whose fade-in put fails once; 0 for none */
+static int s_test_fail_host_resume;       /* the hold's next restart is refused once */
+static uint64_t s_test_last_starved_ns;   /* what the last push reported to SR_PERF */
+static int s_test_last_underrun;
 #endif
 
 /* SR_AUDIOSTAT gate, matching the other backend: the queue/drift fields are diagnostics and
@@ -1244,12 +1264,19 @@ static void sr_audio_push_frames(int ch, const int16_t *lr, const int32_t *wide,
     s_stats.channel_pushed_frames[ch] += (uint64_t)nframes;
 
     const uint64_t now_ns = SDL_GetTicksNS();
+    /* A push before a refused restart is retried can report silence up to the
+     * stop. Date the new mark at the real push so release can shift it as usual. */
+    const uint64_t playback_ns = s_host_hold_paused ? s_host_hold_since_ns : now_ns;
     int underrun;
-    uint64_t starved_ns = audio_starved_ns(&s_push_marks[ch], now_ns, found_frames, &underrun);
+    uint64_t starved_ns = audio_starved_ns(&s_push_marks[ch], playback_ns, found_frames, &underrun);
     /* A dropout is silent until this push is heard: the gap the device padded, and the hold
      * queued as silence ahead of the push. */
     if (underrun) starved_ns += (uint64_t)primed_frames * 1000000000ull / SR_AUDIO_SAMPLE_RATE;
     sr_perf_audio_queue(ch, (uint32_t)found_frames, starved_ns, underrun);
+#ifdef SR_AUDIO_SELFTEST
+    s_test_last_starved_ns = starved_ns;
+    s_test_last_underrun = underrun;
+#endif
     s_push_marks[ch].push_ns = now_ns;
     s_push_marks[ch].queued_frames = (uint32_t)(cur_queued_frames + nframes);
 
@@ -1270,8 +1297,6 @@ static void sr_audio_push_frames(int ch, const int16_t *lr, const int32_t *wide,
  * only the device's own lock, which the device thread holds while it pulls, and the pull callback
  * (sr_audio_pull_callback) takes no lock of the runtime's. A device already paused (the pause's
  * fallback, a test) is left as it is and not resumed here. */
-static int s_host_hold_paused;
-
 /* 1: the device is stopped by the hold (now, or still from a hold whose restart failed); 0: it
  * was not stopped (no active output, a device someone else paused, or SDL refused). */
 int sr_audio_host_hold(void) {
@@ -1279,6 +1304,7 @@ int sr_audio_host_hold(void) {
     if (s_audio_state != AUDIO_STATE_ACTIVE || SDL_AudioDevicePaused(s_device_id)) return 0;
     if (SDL_PauseAudioDevice(s_device_id)) {
         s_host_hold_paused = 1;
+        s_host_hold_since_ns = SDL_GetTicksNS();
         return 1;
     }
     static int reported;
@@ -1290,6 +1316,16 @@ int sr_audio_host_hold(void) {
     return 0;
 }
 
+static bool audio_host_resume_device(void) {
+#ifdef SR_AUDIO_SELFTEST
+    if (s_test_fail_host_resume) {
+        s_test_fail_host_resume = 0;
+        return SDL_SetError("selftest: restart refused");
+    }
+#endif
+    return SDL_ResumeAudioDevice(s_device_id);
+}
+
 /* 1: the device runs again (or was never stopped by a hold); 0: SDL refused the restart, and the
  * hold's stop stands until the next try (the scheduler tries once more, sched_host_audio_restart). */
 int sr_audio_host_release(void) {
@@ -1298,10 +1334,12 @@ int sr_audio_host_release(void) {
         s_host_hold_paused = 0;
         return 1;
     }
-    if (!SDL_ResumeAudioDevice(s_device_id)) {
+    if (!audio_host_resume_device()) {
         fprintf(stderr, "audio: the output could not restart after the window was held: %s\n", SDL_GetError());
         return 0;
     }
+    /* The stop ends here, a refused restart and its retry included. */
+    audio_push_marks_skip_stop(s_push_marks, SR_AUDIO_CHANNELS, s_host_hold_since_ns, SDL_GetTicksNS());
     s_host_hold_paused = 0;
     return 1;
 }
@@ -1795,6 +1833,11 @@ static void test_reset(void) {
     s_audio_opened = 0;
     memset(&s_stats, 0, sizeof(s_stats));
     memset(s_push_marks, 0, sizeof(s_push_marks));
+    s_host_hold_paused = 0;
+    s_host_hold_since_ns = 0;
+    s_test_fail_host_resume = 0;
+    s_test_last_starved_ns = 0;
+    s_test_last_underrun = 0;
     s_tpl_on = 0;
     sr_audio_tpl_reset();
     set_test_env("SR_MASTER_VOLUME", "");
@@ -2406,6 +2449,100 @@ static void test_underrun_classification(void) {
     /* The first push a channel ever gets is not an underrun. */
     assert(audio_starved_ns(&none, 1030000000ull, 0, &underrun) == 0 && underrun == 0);
     printf("test_underrun_classification: PASS\n");
+}
+
+/* #4611, pure: the window hold's stop moves each push mark on by the time the device stood after
+ * that push, so the silence a later push measures leaves the stop out, on both sides of the
+ * one-second restart classification. A 441-frame mark is 10 ms of play.
+ * MUTANT: audio_push_marks_skip_stop moves every mark by the whole stop -- mark 1 reads 2.0 s.
+ * MUTANT: it moves nothing -- the 0.5 s stop reads 525 ms starved, the 1.5 s one a restart. */
+static void test_host_hold_moves_push_marks(void) {
+    AudioPushMark marks[4] = {
+        { 1000000000ull, 441u },   /* pushed before the stop */
+        { 1400000000ull, 441u },   /* pushed while the device still stood (a refused restart) */
+        { 0u, 0u },                /* never pushed */
+        { 1700000000ull, 441u },   /* pushed as the device started again */
+    };
+    audio_push_marks_skip_stop(marks, 4, 1200000000ull, 1700000000ull);
+    assert(marks[0].push_ns == 1500000000ull && marks[1].push_ns == 1700000000ull);
+    assert(marks[2].push_ns == 0u && marks[3].push_ns == 1700000000ull);
+    assert(marks[0].queued_frames == 441u && marks[1].queued_frames == 441u);
+    /* 25 ms of real silence after a 0.5 s and a 1.5 s stop: a dropout of 25 ms each time. */
+    static const uint64_t stops_ns[2] = { 500000000ull, 1500000000ull };
+    for (int i = 0; i < 2; i++) {
+        AudioPushMark mark = { 1000000000ull, 441u };
+        const uint64_t since = 1005000000ull, until = since + stops_ns[i];
+        audio_push_marks_skip_stop(&mark, 1, since, until);
+        int underrun = 0;
+        const uint64_t starved = audio_starved_ns(&mark, until + 5000000ull + 25000000ull, 0, &underrun);
+        assert(underrun == 1 && starved == 25000000ull);
+    }
+    printf("test_host_hold_moves_push_marks: PASS\n");
+}
+
+/* #4611, on the dummy device: 100 ms queued, the window hold stops the device for 0.5 s (with one
+ * refused restart in the middle) or for 1.5 s, the queue plays out, and the next push comes 25 ms
+ * after the device found the channel dry. Both report one dropout, and its silence is the time
+ * after the queue ran out, not the stop: before the fix the 0.5 s hold read about 525 ms starved
+ * and the 1.5 s one read as a stream that stopped (no dropout at all). 250 ms leaves room for the
+ * dummy device's pull size and a busy host. */
+static void test_host_hold_is_not_starvation(void) {
+    static int16_t block[4410 * 2];
+    for (int i = 0; i < 4410 * 2; i++) block[i] = (int16_t)(1000 + (i & 63));
+    static const Uint32 holds_ms[2] = { 500u, 1500u };
+    for (int k = 0; k < 2; k++) {
+        test_reset();
+        SDL_SetHintWithPriority(SDL_HINT_AUDIO_DRIVER, "dummy", SDL_HINT_OVERRIDE);
+        assert(sr_audio_init() == 0);
+        sr_audio_push(0, block, 4410, 0x8000, 0x8000);
+        assert(sr_audio_host_hold() == 1);
+        SDL_Delay(holds_ms[k] / 2u);
+        if (k == 0) {
+            s_test_fail_host_resume = 1;
+            assert(sr_audio_host_release() == 0 && sr_audio_host_hold() == 1);
+        }
+        SDL_Delay(holds_ms[k] - holds_ms[k] / 2u);
+        assert(sr_audio_host_release() == 1);
+        const Uint64 deadline = SDL_GetTicks() + 5000;
+        while (!sr_audio_played_dry(0) && SDL_GetTicks() < deadline) SDL_Delay(1);
+        assert(sr_audio_played_dry(0));
+        SDL_Delay(25);
+        sr_audio_push(0, block, 441, 0x8000, 0x8000);
+        printf("  hold %u ms: underrun=%d starved_ms=%.3f\n", (unsigned)holds_ms[k], s_test_last_underrun,
+               (double)s_test_last_starved_ns / 1e6);
+        assert(s_test_last_underrun == 1 && s_test_last_starved_ns > 0u &&
+               s_test_last_starved_ns < 250000000ull);
+    }
+    test_reset();
+    printf("test_host_hold_is_not_starvation: PASS\n");
+}
+
+static void test_push_during_refused_host_restart(void) {
+    static int16_t block[4410 * 2];
+    test_reset();
+    SDL_SetHintWithPriority(SDL_HINT_AUDIO_DRIVER, "dummy", SDL_HINT_OVERRIDE);
+    assert(sr_audio_init() == 0);
+    sr_audio_push(0, block, 4410, 0x8000, 0x8000);
+    const Uint64 deadline = SDL_GetTicks() + 5000;
+    while (!sr_audio_played_dry(0) && SDL_GetTicks() < deadline) SDL_Delay(1);
+    assert(sr_audio_played_dry(0));
+    SDL_Delay(25);
+    assert(sr_audio_host_hold() == 1);
+    const uint64_t hold_start = s_host_hold_since_ns;
+    int expected_underrun;
+    const uint64_t expected = audio_starved_ns(&s_push_marks[0], hold_start, 0, &expected_underrun);
+    assert(expected_underrun == 1 && expected > 0u);
+    s_test_fail_host_resume = 1;
+    assert(sr_audio_host_release() == 0);
+    SDL_Delay(400);
+    sr_audio_push(0, block, 441, 0x8000, 0x8000);
+    printf("  push before retry: underrun=%d starved_ns=%llu expected=%llu\n",
+           s_test_last_underrun, (unsigned long long)s_test_last_starved_ns,
+           (unsigned long long)expected);
+    assert(s_test_last_underrun == 1 && s_test_last_starved_ns == expected);
+    assert(sr_audio_host_release() == 1);
+    test_reset();
+    printf("test_push_during_refused_host_restart: PASS\n");
 }
 
 static void set_test_env(const char *key, const char *value) {
@@ -3308,6 +3445,9 @@ int main(int argc, char **argv) {
     test_device_named_at_open_and_on_change();
     test_master_volume_gain();
     test_underrun_classification();
+    test_host_hold_moves_push_marks();
+    test_host_hold_is_not_starvation();
+    test_push_during_refused_host_restart();
     test_dummy_mixer_handoff();
     test_pause_queue_hold_and_fades();
     test_pause_master_gain_applied_once();

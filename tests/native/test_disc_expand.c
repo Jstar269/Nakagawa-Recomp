@@ -1590,6 +1590,71 @@ static void test_chd_unknown_codec(void) {
     free(image.data);
 }
 
+/* #4886: a CHD refusal and a failed create end with what the player can do. Failing
+   before: they said what Nakagawa can't read, or that the file could not be made, and
+   stopped. */
+static void expect_refused_step(const char *label, const uint8_t *data, size_t len,
+                                const char *code, const char *step) {
+    char src[NATIVE_TEST_PATH_MAX];
+    char dst[NATIVE_TEST_PATH_MAX];
+    char name[64];
+    NkDiscExpandStatus status;
+    uint64_t bytes = 0;
+    snprintf(name, sizeof(name), "step-%s.img", label);
+    path_in(src, sizeof(src), name);
+    snprintf(name, sizeof(name), "step-%s.iso", label);
+    path_in(dst, sizeof(dst), name);
+    write_bytes(src, data, len);
+    CHECK(!nk_disc_expand_file(src, dst, NULL, &bytes, &status));
+    if (strcmp(status.code, code) != 0 || strstr(status.message, step) == NULL) {
+        fprintf(stderr, "%s: expected %s naming \"%s\", got %s: %s\n", label, code, step,
+                status.code, status.message);
+        CHECK(false);
+    }
+    printf("PASS refuse %s -> %s with a step\n", label, code);
+}
+
+static void test_refusals_name_a_step(void) {
+    Buf image = { NULL, 0, 0 };
+    char src[NATIVE_TEST_PATH_MAX];
+    char dst[NATIVE_TEST_PATH_MAX];
+    NkDiscExpandStatus status;
+    uint64_t bytes = 0;
+    /* A parent-linked image: a parent SHA-1 in the v5 header. */
+    build_chd(&image, g_iso, ISO_BYTES, CHD_MAP_UNCOMPRESSED, CHD_TAG('D', 'V', 'D', ' '));
+    memset(image.data + 104, 0x5A, 20u);
+    expect_refused_step("chd-parent", image.data, image.len, NK_DISC_CHD_UNSUPPORTED,
+                        "Add a complete CHD image or the game's .iso instead.");
+    /* A codec this libchdr lacks. */
+    build_chd(&image, g_iso, ISO_BYTES, CHD_MAP_COMPRESSED, CHD_TAG('D', 'V', 'D', ' '));
+    put_be32(image.data + 16, CHD_TAG('n', 'k', 'x', 'x'));
+    expect_refused_step("chd-codec", image.data, image.len, NK_DISC_CHD_UNSUPPORTED,
+                        "Add the game's .iso instead.");
+    /* A header version after the ones libchdr knows. */
+    build_chd(&image, g_iso, ISO_BYTES, CHD_MAP_UNCOMPRESSED, CHD_TAG('D', 'V', 'D', ' '));
+    put_be32(image.data + 12, 6u);
+    expect_refused_step("chd-version", image.data, image.len, NK_DISC_CHD_UNSUPPORTED,
+                        "format version Nakagawa can't read. Add the game's .iso instead.");
+    /* The expanded image can't be made: a folder stands where its partial file goes. */
+    build_chd(&image, g_iso, ISO_BYTES, CHD_MAP_UNCOMPRESSED, CHD_TAG('D', 'V', 'D', ' '));
+    path_in(src, sizeof(src), "step-create.chd");
+    path_in(dst, sizeof(dst), "step-create.iso.part");
+    write_bytes(src, image.data, image.len);
+    CHECK(nk_platform_mkdir_p(dst));
+    path_in(dst, sizeof(dst), "step-create.iso");
+    CHECK(!nk_disc_expand_file(src, dst, NULL, &bytes, &status));
+    if (strcmp(status.code, NK_DISC_WRITE_FAILED) != 0 ||
+        strstr(status.message, "Check that the drive has enough free space") == NULL) {
+        fprintf(stderr, "step-create: got %s: %s\n", status.code, status.message);
+        CHECK(false);
+    }
+    CHECK(nk_platform_path_missing(dst));
+    path_in(dst, sizeof(dst), "step-create.iso.part");
+    CHECK(nk_platform_remove_tree(dst, NULL));
+    free(image.data);
+    printf("PASS a failed create names a step\n");
+}
+
 /* Two different images of one disc ID (say a retail dump and a fan
    translation) keep two expansions: neither import replaces the other. The
    two files here have one write time, so what keeps them apart is their
@@ -3542,6 +3607,7 @@ int main(void) {
     test_chd_raw_sha1();
     test_chd_header_caps();
     test_chd_unknown_codec();
+    test_refusals_name_a_step();
     test_import_same_disc_id();
     test_import_full_content_identity();
     test_import_upgrades_sampled_record();

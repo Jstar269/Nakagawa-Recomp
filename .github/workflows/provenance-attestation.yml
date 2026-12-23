@@ -270,7 +270,7 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.15.2"
+          python-version: "3.15.3"
 
       # Which pull request, head and base this run attests. A pull_request_target
       # event names all three. A workflow_run names only the head its CI run was
@@ -808,7 +808,7 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.15.2"
+          python-version: "3.15.3"
 
       # A second guard behind the job condition: the trusted tool refuses to run
       # the fork check for the upstream repository, by ID or by name.
@@ -955,7 +955,7 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.15.2"
+          python-version: "3.15.3"
 
       - name: Install PSPDEV from the checked-in lock
         run: |
@@ -1064,15 +1064,15 @@ jobs:
               throw "Checked-out commit $checkedOutSha does not match the dispatched commit $env:GITHUB_SHA."
           }
 
-      - name: Set up Windows CPython 3.15.2
+      - name: Set up Windows CPython 3.15.3
         id: windows-cpython
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.15.2"
+          python-version: "3.15.3"
           architecture: x64
 
       - name: Set up MSYS2 UCRT64
-        uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c # v2.34.0
+        uses: msys2/setup-msys2@44f5200f40cc9c28b5d3fdc83540783f92d61f5e # v2.35.0
         with:
           msystem: UCRT64
           update: false
@@ -1084,18 +1084,18 @@ jobs:
             mingw-w64-ucrt-x86_64-vulkan-headers
             mingw-w64-ucrt-x86_64-vulkan-loader
 
-      # MSYS2 still ships Python 3.14.8; the release manifest's toolchain policy
+      # MSYS2 still ships Python 3.14.11; the release manifest's toolchain policy
       # is Python 3.15. As in the CI Windows job, repository tools and Make recipes
-      # use the separately installed Windows CPython 3.15.2 through PYTHON, and the
+      # use the separately installed Windows CPython 3.15.3 through PYTHON, and the
       # toolchain record names that interpreter.
-      - name: Pin the Windows Python toolchain (CPython 3.15.2)
+      - name: Pin the Windows Python toolchain (CPython 3.15.3)
         shell: pwsh
         env:
           PYTHON_EXE: ${{ steps.windows-cpython.outputs.python-path }}
         run: |
           $version = & $env:PYTHON_EXE -c "import sys; print('.'.join(map(str, sys.version_info[:3])))"
-          if ($LASTEXITCODE -ne 0 -or $version -ne "3.15.2") {
-            throw "Expected Windows CPython 3.15.2, got '$version'"
+          if ($LASTEXITCODE -ne 0 -or $version -ne "3.15.3") {
+            throw "Expected Windows CPython 3.15.3, got '$version'"
           }
           $pythonPath = $env:PYTHON_EXE.Replace('\', '/')
           $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
@@ -1348,10 +1348,10 @@ jobs:
             exit 1
           fi
 
-      - name: Set up CPython 3.15.2
+      - name: Set up CPython 3.15.3
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.15.2"
+          python-version: "3.15.3"
 
       # The development packages decide which backends the SDL3 built below gets:
       # SDL3 opens X11, Wayland, PipeWire, PulseAudio, ALSA, udev and D-Bus at run
