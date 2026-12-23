@@ -420,7 +420,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "PSPAutotests tests/net/http/http.expected (49ed32cd, recorded on a PSP)",
             "PPSSPP Core/HLE/sceHttp.cpp (6711a8bba8c5b0f33b1d25eb3bb8e8ee0bab2655)",
         ],
-        "limitation": "0 after sceNetInit is recorded; a second Init is PPSSPP-derived; Init without core Net, or with a size below 1, stops by name; no memory is taken",
+        "limitation": "0 after sceNetInit is recorded; a second Init is PPSSPP-derived; Init without core Net, or with a size below 1, stops by name; no memory is taken; unloading its module without an End ends the library too (assumed, not measured)",
     },
     "h_HttpEnd": {
         "status": "partial",
@@ -703,7 +703,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "PPSSPP Core/HLE/sceSsl.cpp (6711a8bba8c5b0f33b1d25eb3bb8e8ee0bab2655)",
             "public PSPSDK contract (pspssl.h: 0 on success)",
         ],
-        "limitation": "PPSSPP-derived, not PSP-measured, errors included, and logged once; tracks only whether the library is started; no memory is taken",
+        "limitation": "PPSSPP-derived, not PSP-measured, errors included, and logged once; tracks only whether the library is started; no memory is taken; unloading its module without an End ends the library too (assumed, not measured)",
     },
     "h_SslEnd": {
         "status": "partial",
@@ -1106,8 +1106,9 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         "evidence": [
             "tests/native/hle_thread_selftest.c:test_utility_av_module_state",
             "tests/native/hle_thread_selftest.c:test_utility_module_table",
+            "tests/native/hle_thread_selftest.c:test_http_without_network",
         ],
-        "limitation": "records utility module state only; unloading COMMON or INET while Inet is active stops by name; other module dependencies are not checked on unload (PPSSPP does not either); not measured on this project's PSP",
+        "limitation": "records utility module state only; unloading COMMON or INET while Inet is active stops by name; other module dependencies are not checked on unload (PPSSPP does not either); not measured on this project's PSP; unloading the HTTP or SSL module ends that library, which is assumed, not measured, and logged",
     },
     "h_UtilityLoadNetModule": {
         "status": "partial",
@@ -1122,8 +1123,9 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         "evidence": [
             "tests/native/hle_thread_selftest.c:test_utility_av_module_state",
             "tests/native/hle_thread_selftest.c:test_utility_module_table",
+            "tests/native/hle_thread_selftest.c:test_http_without_network",
         ],
-        "limitation": "maps net-module numbers 1..7 onto utility IDs 0x100..0x106; the status codes for a bad number or a module that is not loaded are the generic module ones, unmeasured on a PSP; unloading COMMON or INET while Inet is active stops by name",
+        "limitation": "maps net-module numbers 1..7 onto utility IDs 0x100..0x106; the status codes for a bad number or a module that is not loaded are the generic module ones, unmeasured on a PSP; unloading COMMON or INET while Inet is active stops by name; unloading the HTTP or SSL module ends that library, which is assumed, not measured, and logged",
     },
     # scePsmfPlayerGetPsmfInfo reports the opened PSMF's header as SetPsmfCB parsed it.
     # Checks, their order and the one-picture duration offset follow PPSSPP

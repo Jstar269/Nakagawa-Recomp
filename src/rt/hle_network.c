@@ -4913,6 +4913,22 @@ static uint32_t h_SslEnd(CpuState *s) {
     return 0u;
 }
 
+/* sceHttp and sceSsl live in the utility modules 0x105 and 0x106. Assumed, not PSP-measured: a module that
+ * is unloaded without its End takes its state and ids with it, so the next load starts it afresh (#5679).
+ * A started library ended this way is logged. */
+void hle_net_module_unloaded(uint32_t module) {
+    const char *ended = NULL;
+    if (module == UTILITY_NET_HTTP) {
+        if (s_http_inited) ended = "sceHttp";
+        http_reset();
+    } else if (module == UTILITY_NET_SSL) {
+        if (s_ssl_inited) ended = "sceSsl";
+        s_ssl_inited = 0;
+    }
+    if (ended)
+        fprintf(stderr, "HLE: assumed, not PSP-measured: %s ends when its module is unloaded without an End\n", ended);
+}
+
 /* A new program (LoadExec) starts with the libraries uninitialized. The sceNet pool lives in the
  * user partition, which the same reset rebuilds, and the scheduler reset retires the ad hoc
  * control thread, so nothing is freed here. */

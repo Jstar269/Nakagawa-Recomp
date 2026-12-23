@@ -12559,6 +12559,7 @@ static void test_http_without_network(void) {
         BAD = HTTP_BAD_ID, NONE = 0x80431025u, UNSENT = 0x80431065u,
         NID_SSL_INIT = 0x957ecbe2u, NID_SSL_END = 0x191cdeffu, NID_HTTPS_INIT = 0xe4d21302u, NID_HTTPS_END = 0xf9d8eb63u,
         NID_HTTPS_CERT = 0x87797bddu, NID_HTTPS_OPTION = 0xb3faf831u, NID_HTTP_COOKIES = 0xf1657b22u,
+        NID_LOAD_NET = 0x1579a159u, NID_UNLOAD_NET = 0x64d50c56u,
     };
     extern void sr_hle_test_partition_reset(void);
     const uint32_t loaded_end = s_fixture_loaded_end;
@@ -12677,10 +12678,34 @@ static void test_http_without_network(void) {
     expect(net_call(NID_HTTP_END, 0, 0, 0, 0, 0) == 0u && net_call(NID_HTTP_INIT, 20000u, 0, 0, 0, 0) == 0u &&
                net_call(NID_HTTP_TMPL, HTTP_NAME, 1u, 0, 0, 0) == 1u,
            "Http: End drops every id, and the next Init counts from 1 again");
+    expect(net_call(NID_SSL_INIT, 0x28000u, 0, 0, 0, 0) == 0u, "Http: sceSsl is started before the new program");
     sr_hle_loadexec_reset_guest_state();
     expect(resolver_test_start_inet_stack() && net_call(NID_HTTP_INIT, 20000u, 0, 0, 0, 0) == 0u &&
                net_call(NID_SSL_INIT, 0x28000u, 0, 0, 0, 0) == 0u,
            "Http: a new program starts with both libraries ended");
+
+    /* A game that unloads the modules without an End and loads them again starts afresh (#5679; assumed,
+     * not PSP-measured). Each module ends only its own library. */
+    sr_hle_loadexec_reset_guest_state();
+    int modules = resolver_test_start_inet_stack();
+    for (uint32_t number = 4u; number <= 7u; number++) modules &= net_call(NID_LOAD_NET, number, 0, 0, 0, 0) == 0u;
+    expect(modules && net_call(NID_SSL_INIT, 0x28000u, 0, 0, 0, 0) == 0u && net_call(NID_HTTP_INIT, 20000u, 0, 0, 0, 0) == 0u &&
+               net_call(NID_HTTP_TMPL, HTTP_NAME, 1u, 0, 0, 0) == 1u,
+           "Http: both libraries start with their modules loaded");
+    rt_capture_begin();
+    const int ssl_only = net_call(NID_UNLOAD_NET, 7u, 0, 0, 0, 0) == 0u && net_call(NID_LOAD_NET, 7u, 0, 0, 0, 0) == 0u &&
+                         net_call(NID_HTTP_INIT, 20000u, 0, 0, 0, 0) == 0x80431020u &&
+                         net_call(NID_SSL_INIT, 0x28000u, 0, 0, 0, 0) == 0u;
+    const int http_only = net_call(NID_UNLOAD_NET, 6u, 0, 0, 0, 0) == 0u && net_call(NID_LOAD_NET, 6u, 0, 0, 0, 0) == 0u &&
+                          net_call(NID_SSL_INIT, 0x28000u, 0, 0, 0, 0) == 0x80435020u &&
+                          net_call(NID_HTTP_INIT, 20000u, 0, 0, 0, 0) == 0u;
+    const char *unload_log = rt_capture_end();
+    const int logged = strstr(unload_log, "not PSP-measured: sceSsl ends when its module") != NULL &&
+                       strstr(unload_log, "not PSP-measured: sceHttp ends when its module") != NULL;
+    expect(ssl_only, "Http: unloading the SSL module ends sceSsl alone");
+    expect(http_only && net_call(NID_HTTP_TMPL, HTTP_NAME, 1u, 0, 0, 0) == 1u,
+           "Http: unloading the HTTP module ends sceHttp alone and drops its ids");
+    expect(logged, "Http: a library ended by its module's unload is logged");
     sr_hle_loadexec_reset_guest_state();
     s_fixture_loaded_end = loaded_end;
     sr_hle_test_partition_reset();
@@ -27728,6 +27753,11 @@ static void test_rtc_date_conversions_autotest(void) {
     expect(td24b_dispatch4(NID_GET_DOS, RTCT_DATE, RTCT_OUT, 0u, 0u) == 0u && MEM_R32(RTCT_OUT) == 4281057280u &&
                MEM_R32(RTCT_OUT + 4u) == 0xdeadbeefu,
            "sceRtcGetDosTime writes 4281057280 as one word for 2107-09-11 24:00:00");
+    /* No row has a second; the MS-DOS format counts them in twos. */
+    rtct_date(2005u, 12u, 1u, 13u, 1u, 59u, 0u);
+    expect(td24b_dispatch4(NID_GET_DOS, RTCT_DATE, RTCT_OUT, 0u, 0u) == 0u &&
+               MEM_R32(RTCT_OUT) == ((25u << 25) | (12u << 21) | (1u << 16) | (13u << 11) | (1u << 5) | 29u),
+           "sceRtcGetDosTime stores second 59 as 29 two-second units");
     MEM_W16(RTCT_DATE, 1979u);
     expect(td24b_dispatch4(NID_GET_DOS, RTCT_DATE, RTCT_OUT, 0u, 0u) == 0xffffffffu, "sceRtcGetDosTime is -1 for 1979");
     MEM_W16(RTCT_DATE, 2108u);
@@ -63733,31 +63763,39 @@ static void test_fpl_blocking_waits(void) {
     expect(selftest_fpl_free(pool, addr1) == 0, "FPL: free block");
     expect(selftest_fpl_delete(pool) == 0, "FPL: DeleteFpl succeeds");
 
-    /* ---- 4. DeleteFpl wakes waiter with WAIT_DELETE (0x800201b5) ---- */
-    pool = selftest_fpl_create(64, 1);
-    expect(selftest_fpl_allocate(pool, out1, 0) == 0, "FPL: allocate exhausts pool for delete test");
+    /* ---- 4. DeleteFpl wakes waiter with WAIT_DELETE (0x800201b5); a timed one keeps the
+     * time it had left (pspautotests tests/threads/fpl/delete.expected, 49ed32cd, recorded on a PSP) ---- */
+    for (int timed = 0; timed < 2; timed++) {
+        pool = selftest_fpl_create(64, 1);
+        expect(selftest_fpl_allocate(pool, out1, 0) == 0, "FPL: allocate exhausts pool for delete test");
 
-    SelftestPoolWaiterCtx w_del; memset(&w_del, 0, sizeof w_del);
-    w_del.uid = 0x135u;
-    w_del.tcb = fixture_thread(w_del.uid, TH_READY, 32);
-    w_del.tcb->started = 1;
-    w_del.pool_uid = pool;
-    w_del.outptr = out2;
-    MEM_W32(out2, 0xfeedfaceu);
-    w_del.tcb->coro = sr_coro_create(selftest_fpl_waiter_fiber_body, &w_del, (size_t)4 << 20);
+        SelftestPoolWaiterCtx w_del; memset(&w_del, 0, sizeof w_del);
+        w_del.uid = 0x135u;
+        w_del.tcb = fixture_thread(w_del.uid, TH_READY, 32);
+        w_del.tcb->started = 1;
+        w_del.pool_uid = pool;
+        w_del.outptr = out2;
+        w_del.toptr = timed ? toptr_exp : 0u;
+        MEM_W32(toptr_exp, 10000u);
+        MEM_W32(out2, 0xfeedfaceu);
+        w_del.tcb->coro = sr_coro_create(selftest_fpl_waiter_fiber_body, &w_del, (size_t)4 << 20);
 
-    s_cur = (int)(w_del.tcb - s_tcb); sr_coro_switch(w_del.tcb->coro);
-    expect(w_del.returned == 0 && w_del.tcb->state == TH_WAIT_OBJ, "FPL: waiter blocked on pool");
+        s_cur = (int)(w_del.tcb - s_tcb); sr_coro_switch(w_del.tcb->coro);
+        expect(w_del.returned == 0 && w_del.tcb->state == TH_WAIT_OBJ, "FPL: waiter blocked on pool");
 
-    s_cur = (int)(cur - s_tcb);
-    expect(selftest_fpl_delete(pool) == 0, "FPL: DeleteFpl succeeded while waiter blocked");
-    expect(w_del.tcb->state == TH_READY, "FPL: waiter woke to TH_READY on delete");
+        s_cur = (int)(cur - s_tcb);
+        s_vtime_us += 1500u;
+        expect(selftest_fpl_delete(pool) == 0, "FPL: DeleteFpl succeeded while waiter blocked");
+        expect(w_del.tcb->state == TH_READY, "FPL: waiter woke to TH_READY on delete");
 
-    s_cur = (int)(w_del.tcb - s_tcb); sr_coro_switch(w_del.tcb->coro);
-    expect(w_del.returned == 1 && w_del.ret == 0x800201b5u, "FPL: waiter returned WAIT_DELETE (0x800201b5)");
-    expect(MEM_R32(out2) == 0xfeedfaceu, "FPL: deleted pool writes no output pointer");
-    sr_coro_destroy(w_del.tcb->coro); w_del.tcb->coro = NULL;
-    s_cur = (int)(cur - s_tcb);
+        s_cur = (int)(w_del.tcb - s_tcb); sr_coro_switch(w_del.tcb->coro);
+        expect(w_del.returned == 1 && w_del.ret == 0x800201b5u, "FPL: waiter returned WAIT_DELETE (0x800201b5)");
+        expect(MEM_R32(out2) == 0xfeedfaceu, "FPL: deleted pool writes no output pointer");
+        expect(timed ? MEM_R32(toptr_exp) / 1000u == 8u : MEM_R32(toptr_exp) == 10000u,
+               "FPL: a 10000 us wait ended by the delete has 8 ms left; an untimed one writes no time");
+        sr_coro_destroy(w_del.tcb->coro); w_del.tcb->coro = NULL;
+        s_cur = (int)(cur - s_tcb);
+    }
 }
 
 /* sceKernelCancelFpl and sceKernelCancelVpl against pspautotests tests/threads/{fpl,vpl}/cancel.expected
@@ -63767,7 +63805,7 @@ static void test_pool_cancel_autotest(void) {
     extern void sr_hle_test_partition_reset(void);
     enum { NID_FPL_CANCEL = 0xa8aa591fu, NID_VPL_CANCEL = 0x1d371b8au, CANCELLED = 0x800201a9u, PRESET = 0xfeedfaceu };
     const uint32_t held = FIXTURE_LOW_RAM(0x00271010u), count = FIXTURE_LOW_RAM(0x00271014u);
-    const uint32_t out = FIXTURE_LOW_RAM(0x00271018u), timeout = FIXTURE_LOW_RAM(0x00271020u);
+    const uint32_t out = FIXTURE_LOW_RAM(0x00271018u), timeout = FIXTURE_LOW_RAM(0x00271030u);
     for (int vpl = 0; vpl < 2; vpl++) {
         const uint32_t nid = vpl ? NID_VPL_CANCEL : NID_FPL_CANCEL;
         const uint32_t unknown = vpl ? VPL_UNKNOWN_ID_ERR : FPL_UNKNOWN_ID_ERR;
@@ -63792,16 +63830,16 @@ static void test_pool_cancel_autotest(void) {
         expect((vpl ? selftest_vpl_allocate(pool, 0x8000u, held, 0u) : selftest_fpl_allocate(pool, held, 0u)) == 0u,
                "pool cancel: the main thread takes the pool");
 
-        SelftestPoolWaiterCtx w[2];
+        SelftestPoolWaiterCtx w[3];   /* the third queues after the cancel */
         memset(w, 0, sizeof w);
-        for (int i = 0; i < 2; i++) {
+        for (int i = 0; i < 3; i++) {
             w[i].uid = 0x130u + (uint32_t)i;
             w[i].tcb = fixture_thread(w[i].uid, TH_READY, 32);
             w[i].tcb->started = 1;
             w[i].pool_uid = pool;
             w[i].req_size = 0xc000u;
             w[i].outptr = out + 4u * (uint32_t)i;
-            w[i].toptr = i ? timeout : 0u;
+            w[i].toptr = i == 1 ? timeout : 0u;
             MEM_W32(w[i].outptr, PRESET);
             w[i].tcb->coro = sr_coro_create(vpl ? selftest_vpl_waiter_fiber_body : selftest_fpl_waiter_fiber_body,
                                             &w[i], (size_t)4 << 20);
@@ -63817,20 +63855,31 @@ static void test_pool_cancel_autotest(void) {
         MEM_W32(count, 1337u);
         expect(td24b_dispatch4(nid, pool, count, 0u, 0u) == 0u && MEM_R32(count) == 0u,
                "pool cancel: the pool has no waiter left before the threads run");
-        /* The held block comes back before a cancelled thread runs: it stays free. */
+        /* The held block comes back before a cancelled thread runs: it goes to the new waiter, not to one
+         * the cancel already ended. */
+        s_cur = (int)(w[2].tcb - s_tcb);
+        sr_coro_switch(w[2].tcb->coro);
+        expect(w[2].tcb->state == TH_WAIT_OBJ, "pool cancel: a new waiter queues on the pool");
+        s_cur = (int)(cur - s_tcb);
         expect((vpl ? selftest_vpl_free(pool, MEM_R32(held)) : selftest_fpl_free(pool, MEM_R32(held))) == 0u,
                "pool cancel: the allocation is still there to free");
-        for (int i = 0; i < 2; i++) {
+        expect(w[2].tcb->state == TH_READY, "pool cancel: the freed block wakes the new waiter");
+        for (int i = 0; i < 3; i++) {
             s_cur = (int)(w[i].tcb - s_tcb);
             sr_coro_switch(w[i].tcb->coro);
-            expect(w[i].returned == 1 && w[i].ret == CANCELLED && MEM_R32(w[i].outptr) == PRESET,
-                   "pool cancel: a waiter returns WAIT_CANCEL and writes no address");
+            if (i == 2)
+                expect(w[2].returned == 1 && w[2].ret == 0u && MEM_R32(w[2].outptr) != PRESET,
+                       "pool cancel: the new waiter gets the block");
+            else
+                expect(w[i].returned == 1 && w[i].ret == CANCELLED && MEM_R32(w[i].outptr) == PRESET,
+                       "pool cancel: a waiter returns WAIT_CANCEL and writes no address");
             sr_coro_destroy(w[i].tcb->coro);
             w[i].tcb->coro = NULL;
         }
         if (!vpl)
             expect(MEM_R32(timeout) / 1000u == 8u, "FPL cancel: a 10000 us wait has 8 ms left, as recorded");
         s_cur = (int)(cur - s_tcb);
+        (void)(vpl ? selftest_vpl_free(pool, MEM_R32(w[2].outptr)) : selftest_fpl_free(pool, MEM_R32(w[2].outptr)));
         expect((vpl ? selftest_vpl_allocate(pool, 0xc000u, held, 0u) : selftest_fpl_allocate(pool, held, 0u)) == 0u,
                "pool cancel: the pool serves the next allocation");
         const uint32_t stops = sr_hle_test_unmodelled_stops();
@@ -63896,15 +63945,19 @@ static void test_utils_hash_autotest(void) {
         "ut labore et dolore magna aliqua. Ut enim ad minim veniam, quis nostrud exercitation.";
     static const struct {
         const char *name, *whole, *half;
+        const char *edge[2];   /* of the first 55 and 56 bytes, the padding's two cases (Python's hashlib) */
         uint32_t digest, init, update, result, digest_bytes;
         uint32_t words[3][8];
     } fn[2] = {
         { "MD5", "5c2cb4d92a89056f07e6ddda4e0e2120", "b08792c1ed6c9b29e05b1c5be22c7cd9",
+          { "689d284716e8bca2e7b5c2c7848a6e6d", "1a16b08270f1994e35ee1d6a42478f13" },
           0xc8186a58u, 0x9e5c5086u, 0x61e1e525u, 0xb8d24e78u, 16u,
           { { 0x67452301u, 0xefcdab89u, 0x98badcfeu, 0x10325476u, 0xccccccccu, 0u, 0u, 0u },
             { 0x632d18d4u, 0xcd1caeb8u, 0x858dcfd6u, 0x0a939a01u, 0xccccccccu, 0u, 0x40u, 0u },
             { 0x632d18d4u, 0xcd1caeb8u, 0x858dcfd6u, 0x0a939a01u, 0xccccccccu, 5u, 0x45u, 0u } } },
         { "SHA-1", "1d826d475c52e3168a5a738ca89e08088c054fab", "83619475ec2d75a697e1196b3bb6c3a7e32be92f",
+          { "0ac3c12f949dcf439271c8cc4ccbd66245537fcb",
+            "b71d554ddfdf8e6a2518b4eacc93dcb06952ee5e" },
           0x840259f1u, 0xf8fcd5bau, 0x346f6da8u, 0x585f1c09u, 20u,
           { { 0x67452301u, 0xefcdab89u, 0x98badcfeu, 0x10325476u, 0xc3d2e1f0u, 0u, 0u, 0u },
             { 0x2de4077eu, 0x7f8b726bu, 0xdab000dbu, 0x4331928cu, 0x5f7e11bdu, 0u, 0x40u, 0u },
@@ -63921,6 +63974,9 @@ static void test_utils_hash_autotest(void) {
         for (uint32_t i = 0; i < 0x100u; i++) { MEM_W8(out + i, 0xccu); MEM_W8(a + i, 0xccu); MEM_W8(b + i, 0xccu); }
         HASH_EXPECT(td24b_dispatch4(fn[f].digest, data, len, out, 0u) == 0u && utils_hash_is(out, fn[f].whole) &&
                         MEM_R8(out + fn[f].digest_bytes) == 0xccu, "the one-shot digest is the recorded one");
+        for (uint32_t i = 0; i < 2u; i++)
+            HASH_EXPECT(td24b_dispatch4(fn[f].digest, data, 55u + i, out, 0u) == 0u && utils_hash_is(out, fn[f].edge[i]),
+                        i ? "56 bytes need a second padding block" : "55 bytes and the padding fill one block");
         HASH_EXPECT(td24b_dispatch4(fn[f].init, a, 0u, 0u, 0u) == 0u && utils_words_are(a, fn[f].words[0]) &&
                         MEM_R32(a + 32u) == 0xccccccccu, "BlockInit writes the first 32 bytes as recorded");
         (void)td24b_dispatch4(fn[f].update, a, data, 64u, 0u);
@@ -65591,6 +65647,7 @@ static void test_fpl_aligned_pool_wakes_waiter_with_aligned_block(void) {
 typedef struct {
     TCB *tcb;
     int vpl;
+    int cancel;
     uint32_t pool;
     uint32_t ret;
     int returned;
@@ -65598,7 +65655,8 @@ typedef struct {
 
 static void pool_deleter_body(void *arg) {
     PoolDeleterCtx *c = (PoolDeleterCtx *)arg;
-    c->ret = c->vpl ? selftest_vpl_delete(c->pool) : selftest_fpl_delete(c->pool);
+    if (c->cancel) c->ret = td24b_dispatch4(c->vpl ? 0x1d371b8au : 0xa8aa591fu, c->pool, 0u, 0u, 0u);
+    else c->ret = c->vpl ? selftest_vpl_delete(c->pool) : selftest_fpl_delete(c->pool);
     c->returned = 1;
     s_pool_parks++;
     selftest_park_on_scheduler();
@@ -65607,11 +65665,15 @@ static void pool_deleter_body(void *arg) {
 /* Audit 2026-11-17 (F-ec89dc05): DeleteFpl and DeleteVpl woke their waiters and preempted to a
  * stronger one while the pool was still live, and tore it down only when the deleter ran again.
  * A woken waiter that allocated again then queued on the doomed pool and was never woken. The
- * pool must already be unknown when the waiter runs. */
+ * pool must already be unknown when the waiter runs.
+ * A cancel yields the same way (pspautotests tests/threads/vpl/cancel.expected, 49ed32cd, recorded on a
+ * PSP), but leaves the pool: the waiter's next allocate queues again. */
 static void test_pool_delete_tears_down_before_waking(void) {
     extern void sr_hle_test_partition_reset(void);
-    for (int vpl = 0; vpl < 2; vpl++) {
-        const char *k = vpl ? "VPL" : "FPL";
+    static const char *const kinds[4] = { "FPL delete", "VPL delete", "FPL cancel", "VPL cancel" };
+    for (int run = 0; run < 4; run++) {
+        const int vpl = run & 1, cancel = run >> 1;
+        const char *k = kinds[run];
         char msg[192];
         reset_fixture();
         sr_hle_test_partition_reset();
@@ -65622,7 +65684,7 @@ static void test_pool_delete_tears_down_before_waking(void) {
         const uint32_t out1 = FIXTURE_LOW_RAM(0x00271480u), out2 = FIXTURE_LOW_RAM(0x00271484u);
         const uint32_t pool = vpl ? selftest_vpl_create(256u) : selftest_fpl_create(64u, 1u);
         const uint32_t rc = vpl ? selftest_vpl_allocate(pool, 216u, out1, 0u) : selftest_fpl_allocate(pool, out1, 0u);
-        snprintf(msg, sizeof msg, "%s delete order: the owner exhausts a new pool", k);
+        snprintf(msg, sizeof msg, "%s order: the owner exhausts a new pool", k);
         expect(pool != 0u && pool < 0x80000000u && rc == 0u, msg);
 
         PoolRetryCtx a;
@@ -65635,7 +65697,7 @@ static void test_pool_delete_tears_down_before_waking(void) {
         a.tcb->coro = sr_coro_create(pool_retry_waiter_body, &a, (size_t)4 << 20);
         s_cur = (int)(a.tcb - s_tcb);
         sr_coro_switch(a.tcb->coro);
-        snprintf(msg, sizeof msg, "%s delete order: the stronger waiter blocks", k);
+        snprintf(msg, sizeof msg, "%s order: the stronger waiter blocks", k);
         expect(a.returned == 0 && a.tcb->state == TH_WAIT_OBJ, msg);
 
         PoolDeleterCtx b;
@@ -65643,28 +65705,39 @@ static void test_pool_delete_tears_down_before_waking(void) {
         b.tcb = fixture_thread(0x13bu, TH_READY, 32);
         b.tcb->started = 1;
         b.vpl = vpl;
+        b.cancel = cancel;
         b.pool = pool;
         b.tcb->coro = sr_coro_create(pool_deleter_body, &b, (size_t)4 << 20);
         s_cur = (int)(b.tcb - s_tcb);
         b.tcb->state = TH_RUNNING;
         sr_coro_switch(b.tcb->coro);
-        snprintf(msg, sizeof msg, "%s delete order: the delete wakes the stronger waiter and yields to it", k);
+        snprintf(msg, sizeof msg, "%s order: the call wakes the stronger waiter and yields to it", k);
         expect(b.returned == 0 && a.tcb->state == TH_READY, msg);
 
         s_cur = (int)(a.tcb - s_tcb);
         a.tcb->state = TH_RUNNING;
         sr_coro_switch(a.tcb->coro);
-        snprintf(msg, sizeof msg, "%s delete order: the waiter returns WAIT_DELETE (ret 0x%08x)", k, a.ret[0]);
-        expect(a.returned >= 1 && a.ret[0] == 0x800201b5u, msg);
-        snprintf(msg, sizeof msg, "%s delete order: its next allocate finds the pool unknown at once "
+        snprintf(msg, sizeof msg, "%s order: the waiter returns WAIT_DELETE or WAIT_CANCEL (ret 0x%08x)", k, a.ret[0]);
+        expect(a.returned >= 1 && a.ret[0] == (cancel ? 0x800201a9u : 0x800201b5u), msg);
+        snprintf(msg, sizeof msg, "%s order: its next allocate finds a deleted pool unknown at once and queues on a cancelled one "
                  "(returned %d, ret 0x%08x)", k, a.returned, a.ret[1]);
-        expect(a.returned == 2 && a.ret[1] == (vpl ? 0x8002019cu : FPL_UNKNOWN_ID_ERR), msg);
+        expect(cancel ? a.returned == 1 && a.tcb->state == TH_WAIT_OBJ
+                      : a.returned == 2 && a.ret[1] == (vpl ? 0x8002019cu : FPL_UNKNOWN_ID_ERR), msg);
 
         s_cur = (int)(b.tcb - s_tcb);
         b.tcb->state = TH_RUNNING;
         sr_coro_switch(b.tcb->coro);
-        snprintf(msg, sizeof msg, "%s delete order: the delete returns 0", k);
+        snprintf(msg, sizeof msg, "%s order: the call returns 0", k);
         expect(b.returned == 1 && b.ret == 0u, msg);
+        if (cancel) {
+            s_cur = (int)(cur - s_tcb);
+            (void)(vpl ? selftest_vpl_delete(pool) : selftest_fpl_delete(pool));
+            s_cur = (int)(a.tcb - s_tcb);
+            a.tcb->state = TH_RUNNING;
+            sr_coro_switch(a.tcb->coro);
+            snprintf(msg, sizeof msg, "%s order: a later delete ends the second wait", k);
+            expect(a.returned == 2 && a.ret[1] == 0x800201b5u, msg);
+        }
 
         sr_coro_destroy(a.tcb->coro);
         a.tcb->coro = NULL;

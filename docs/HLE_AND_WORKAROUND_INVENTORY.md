@@ -546,7 +546,7 @@ Semantic handler census: **739** handlers across **33** API families, covering *
   - Evidence: PSPAutotests tests/net/http/ids.expected (49ed32cd, recorded on a PSP)
   - Evidence: PSPAutotests tests/net/http/http.expected (49ed32cd, recorded on a PSP)
 - **`h_HttpInit`** (`sceHttp`): `sceHttpInit` (0xab1abe07)
-  - Limitation: 0 after sceNetInit is recorded; a second Init is PPSSPP-derived; Init without core Net, or with a size below 1, stops by name; no memory is taken
+  - Limitation: 0 after sceNetInit is recorded; a second Init is PPSSPP-derived; Init without core Net, or with a size below 1, stops by name; no memory is taken; unloading its module without an End ends the library too (assumed, not measured)
   - Evidence: tests/native/hle_thread_selftest.c:test_http_without_network
   - Evidence: PSPAutotests tests/net/http/ids.expected (49ed32cd, recorded on a PSP)
   - Evidence: PSPAutotests tests/net/http/http.expected (49ed32cd, recorded on a PSP)
@@ -2033,7 +2033,7 @@ Semantic handler census: **739** handlers across **33** API families, covering *
   - Evidence: PPSSPP Core/HLE/sceSsl.cpp (6711a8bba8c5b0f33b1d25eb3bb8e8ee0bab2655)
   - Evidence: public PSPSDK contract (pspssl.h: 0 on success)
 - **`h_SslInit`** (`sceSsl`): `sceSslInit` (0x957ecbe2)
-  - Limitation: PPSSPP-derived, not PSP-measured, errors included, and logged once; tracks only whether the library is started; no memory is taken
+  - Limitation: PPSSPP-derived, not PSP-measured, errors included, and logged once; tracks only whether the library is started; no memory is taken; unloading its module without an End ends the library too (assumed, not measured)
   - Evidence: tests/native/hle_thread_selftest.c:test_http_without_network
   - Evidence: PPSSPP Core/HLE/sceSsl.cpp (6711a8bba8c5b0f33b1d25eb3bb8e8ee0bab2655)
   - Evidence: public PSPSDK contract (pspssl.h: 0 on success)
@@ -2180,13 +2180,15 @@ Semantic handler census: **739** handlers across **33** API families, covering *
   - Evidence: tests/native/hle_thread_selftest.c:test_utility_av_module_state
   - Evidence: tests/native/hle_thread_selftest.c:test_utility_module_table
 - **`h_UtilityUnloadModule`** (`sceUtility`): `sceUtilityUnloadModule` (0xe49bfe92)
-  - Limitation: records utility module state only; unloading COMMON or INET while Inet is active stops by name; other module dependencies are not checked on unload (PPSSPP does not either); not measured on this project's PSP
+  - Limitation: records utility module state only; unloading COMMON or INET while Inet is active stops by name; other module dependencies are not checked on unload (PPSSPP does not either); not measured on this project's PSP; unloading the HTTP or SSL module ends that library, which is assumed, not measured, and logged
   - Evidence: tests/native/hle_thread_selftest.c:test_utility_av_module_state
   - Evidence: tests/native/hle_thread_selftest.c:test_utility_module_table
+  - Evidence: tests/native/hle_thread_selftest.c:test_http_without_network
 - **`h_UtilityUnloadNetModule`** (`sceUtility`): `sceUtilityUnloadNetModule` (0x64d50c56)
-  - Limitation: maps net-module numbers 1..7 onto utility IDs 0x100..0x106; the status codes for a bad number or a module that is not loaded are the generic module ones, unmeasured on a PSP; unloading COMMON or INET while Inet is active stops by name
+  - Limitation: maps net-module numbers 1..7 onto utility IDs 0x100..0x106; the status codes for a bad number or a module that is not loaded are the generic module ones, unmeasured on a PSP; unloading COMMON or INET while Inet is active stops by name; unloading the HTTP or SSL module ends that library, which is assumed, not measured, and logged
   - Evidence: tests/native/hle_thread_selftest.c:test_utility_av_module_state
   - Evidence: tests/native/hle_thread_selftest.c:test_utility_module_table
+  - Evidence: tests/native/hle_thread_selftest.c:test_http_without_network
 - **`h_VaudioChRelease`** (`sceVaudio`): `sceVaudioChRelease` (0x67585dfd)
   - Limitation: releases only a Vaudio reservation (0x80260008 otherwise, so an SRC reservation stays); whether a release waits for queued samples, and whether it frees an SRC reservation as the public reference does, are unmeasured
   - Evidence: tests/native/hle_thread_selftest.c:test_vaudio_plays_through_the_src_slot
