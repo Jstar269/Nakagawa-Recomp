@@ -3690,7 +3690,7 @@ static void gui_pause_texdump(int on) {
     if (unavailable) {
         snprintf(err, sizeof err, "%s", unavailable);
     } else if (!sr_texdump_folder_for_run(dir, sizeof dir)) {
-        snprintf(err, sizeof err, "this run has no user data folder or disc ID");
+        snprintf(err, sizeof err, "%s", NK_UI_STR(RUNTIME_TEXDUMP_NO_FOLDER));
     } else if (gegpu_texdump_start(dir, err, sizeof err)) {
         return;
     }

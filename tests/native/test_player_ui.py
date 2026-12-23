@@ -15821,9 +15821,11 @@ class PlayerUiStringSourceTests(unittest.TestCase):
     # three files write little but such words, so the whole file is swept.
     RUNTIME_SWEPT = ("src/rt/gpu_sdl3vk/ace_ui.c", "src/rt/dialog_ui.c", "src/rt/osk_overlay_paint.c")
     # The others are runtime code that also draws: only what they hand to the window is checked.
-    # Each file names the text buffers it draws from.
+    # Each file names the text buffers it draws from. Not checked yet: the texture dump's reasons,
+    # which src/rt/gpu_sdl3vk/ge_gpu.c and sr_texdump_folder_problem write in English and the Dump
+    # textures row draws inside a catalog sentence.
     RUNTIME_BUFFERS: ClassVar[dict[str, str]] = {
-        "src/rt/gui.c": r"s_host_toast_detail|s_pause_texdump_note",
+        "src/rt/gui.c": r"s_host_toast_detail|s_pause_texdump_note|err",
         "src/rt/ace.c": r"v\.text(?:\s*\+\s*len)?|af|xs|tess",
         "src/rt/perf.c": r"row->\w+",
         "src/rt/cheats.c": r"words",
@@ -16195,7 +16197,7 @@ class PlayerUiStringSourceTests(unittest.TestCase):
             'snprintf(s_host_toast_detail, sizeof s_host_toast_detail, "%u %s", points, word);\n'
         )
         problems = self.runtime_problems("src/rt/gui.c", source)
-        self.assertEqual([p.split(":")[1] for p in problems], ["1", "2", "3", "4", "5", "6"])
+        self.assertEqual([p.split(":")[1] for p in problems], ["1", "2", "3", "4", "5", "6", "7"])
         source = (
             'const char *ace_tier_name(void) { return ace ? "Ace" : NK_UI_STR(RUNTIME_TIER_ENHANCED); }\n'
             'used = words_add(out, cap, used, "ultrawide");\n'

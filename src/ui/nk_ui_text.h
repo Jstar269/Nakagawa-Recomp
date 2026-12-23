@@ -1735,6 +1735,7 @@ NkUiTextBackend nk_ui_text_fixed(void);
 #define NK_UI_EN_RUNTIME_PROFILE_NOTE_WAIT "Resume for a second: the counters close an interval each second."
 #define NK_UI_EN_RUNTIME_PROFILE_NOTE_START "The counters start now. Resume the game, then pause again."
 #define NK_UI_EN_RUNTIME_TEXDUMP_REFUSED "Not started: %s."
+#define NK_UI_EN_RUNTIME_TEXDUMP_NO_FOLDER "this run has no user data folder or disc ID"
 
 /* Notices and messages over the running game (src/rt/gui.c and the parts that report to it). */
 #define NK_UI_EN_RUNTIME_MEMORY_NOTICE_HEAD "Out of graphics memory"
