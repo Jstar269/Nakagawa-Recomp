@@ -97,6 +97,58 @@ def compile_shader(
     return output.read_bytes()
 
 
+# The GE shaders as OpenGL source (#3493). OpenGL ES 3.0 takes no SPIR-V, so an OpenGL renderer
+# compiles GLSL text at run time. psp.vert and psp.frag need five kinds of rewrite, each applied to
+# whole declarations or one expression, for GLSL 3.30 core and GLSL ES 3.00 alike:
+#  - the version line, and GLSL ES's default precisions (it has none for a fragment float, and
+#    mediump ints there may hold 16 bits, too few for the packed state words);
+#  - varyings match by name, without a location, and without `noperspective`, which GLSL ES 3.00
+#    lacks: psp.vert writes w = 1, for which it changes nothing;
+#  - descriptor sets become plain samplers, and the push constants a std140 uniform block of the
+#    same 128 bytes (every member is a 16-byte vector);
+#  - clip-space depth runs from -1 to 1, and `precise` goes: neither language has it, and the
+#    vertex route it keeps in step with (psp_tnl.vert) is the Vulkan renderer's;
+#  - dFdxFine and dFdyFine become dFdx and dFdy, whose precision the driver chooses.
+# Each rewrite must apply exactly as often as it says, so an edit to a shader that needs another
+# rewrite is refused here by name, not by a driver.
+GL_PREAMBLES = {
+    "gl-3.3": "#version 330 core\n",
+    "gles-3.0": "#version 300 es\nprecision highp float;\nprecision highp int;\n"
+                "precision highp sampler2D;\n",
+}
+GL_REWRITES: dict[str, tuple[tuple[str, str, int], ...]] = {
+    "vert": (
+        (r"^#version 450\n", "", 1),
+        (r"^layout\(location = \d+\) (?:noperspective )?(flat )?out ", r"\1out ", 5),
+        (r"^precise gl_Position;\n", "", 1),
+        (r"in_pos\.z \* \(1\.0 / 65535\.0\)", "in_pos.z * (2.0 / 65535.0) - 1.0", 1),
+    ),
+    "frag": (
+        (r"^#version 450\n", "", 1),
+        (r"^layout\(location = \d+\) (?:noperspective )?(flat )?in ", r"\1in ", 5),
+        (r"^layout\(set = \d+, binding = \d+\) uniform sampler2D ", "uniform sampler2D ", 3),
+        (r"^layout\(push_constant\) uniform ", "layout(std140) uniform ", 1),
+        (r"\bdFd([xy])Fine\(", r"dFd\1(", 4),
+    ),
+}
+
+
+def gl_shader_source(stage: str, api: str, source: str | None = None) -> str:
+    """psp.vert or psp.frag (`stage`) as GLSL for `api`, a GL_PREAMBLES key.
+
+    The interlock variant's `#ifdef SR_DST_INTERLOCK` blocks stay in the text, undefined.
+    """
+    text = source
+    if text is None:
+        text = (GPU_DIR / "shaders" / f"psp.{stage}").read_text(encoding="utf-8")
+    for pattern, replacement, expected in GL_REWRITES[stage]:
+        text, applied = re.subn(pattern, replacement, text, flags=re.MULTILINE)
+        if applied != expected:
+            raise ValueError(f"psp.{stage}: the OpenGL rewrite of {pattern!r} applied {applied} "
+                             f"time(s), not {expected}")
+    return GL_PREAMBLES[api] + text
+
+
 def regenerate(
     gpu_dir: Path, manifest_path: Path, glslc: str,
     shaders: tuple[tuple[str, Path, Path], ...] = SHADERS,

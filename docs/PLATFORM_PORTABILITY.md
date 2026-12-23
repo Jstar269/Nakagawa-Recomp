@@ -294,7 +294,9 @@ build is Experimental and slow; speed is not a gate.
 `NK_GE_RENDERER_SEAM` for CMake; [#3532](https://github.com/Jstar269/nakagawa-recomp/pull/3532)),
 and the OpenGL presenter of stage 1 exists as a unit with its own tests but no caller
 (`src/rt/gpu_gl/gl_present.c`, [#3600](https://github.com/Jstar269/nakagawa-recomp/pull/3600)).
-R1, R2 and the later OpenGL stages are design.** This section describes the Vulkan
+The Vulkan renderer's GE shader also draws the software GE's pixels on OpenGL in a test
+([OpenGL stages](#opengl-and-fixed-function-stages)). R1, R2 and the later OpenGL stages are
+design.** This section describes the Vulkan
 implementation as it stood when the plan was written, and the sequence for adding a second
 renderer. Its code citations name functions, not line numbers, so they stay findable as the
 files change. The Vulkan route is the compatibility reference for
@@ -501,6 +503,26 @@ That adds a pass on the synchronization path. A synchronous transfer is sufficie
 first proof. A later asynchronous transfer must preserve the same generations. See
 [OpenGL ES 3.0.6, sections 2.12, 4.1.9 and 4.3][es-spec] and
 [GLSL ES 3.00, section 4.5][glsl-spec].
+
+**Measured: the GE shader needs no OpenGL version of its own.** `gl_shader_source` in
+`tools/shader_embed.py` rewrites the declarations of the Vulkan renderer's `psp.vert` and `psp.frag`
+into GLSL 3.30 core and GLSL ES 3.00; no line of the GE's arithmetic changes. `GeShaderOnGlTests` in
+`tools/test_gl_present.py` runs 55 display-list cells on each API, through the software GE and
+through `GeGpuHooks` into OpenGL, and compares every colour and depth pixel. On Mesa llvmpipe:
+
+- 46 cells match exactly: coverage on the 1/16 grid with its edge ties, culling, all 968 factor and
+  equation states, ordered overlap, the sixteen logic operations, the stencil tests and operations,
+  dither, alpha and color test, nearest textures and clear mode, in all four pixel formats, and the
+  depth test and fog in 8888.
+- Interpolated colours and depths differ by one code, a modulate, decal or blend texture function by up
+  to two, and a perspective-correct nearest texture takes the neighbouring texel at 12 of 41,169 pixels.
+- All 65,536 depth values pass OpenGL's -1 to 1 clip space into a D16 image and back, and OpenGL ES 3.0
+  reads them through a pass that packs them into RGBA8. `EXT_clip_control` is not needed for them.
+
+A triangle that leaves the target may be clipped by the driver, and the moved edge can then miss or
+take a pixel centre that lies exactly on it. The cells leave that case out. They also leave out
+fixed-function blending, mip levels, render targets as textures, partial write masks, lines, points
+and render scales above 1, and no graphics card's driver has run them.
 
 ### Collision and admission boundaries
 
