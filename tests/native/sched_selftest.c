@@ -68,8 +68,12 @@ static bool sched_selftest_set_priority(SDL_ThreadPriority priority) {
 #include <sys/wait.h>
 #endif
 
+/* The PC sleeps for this long inside the next host delay, on a clock that counts on (S21). */
+static uint64_t g_test_delay_sleep_ns;
 static void sched_selftest_delay_precise(uint64_t ns) {
     if (s_host_ns_fn == test_host_ns) {
+        ns += g_test_delay_sleep_ns;
+        g_test_delay_sleep_ns = 0u;
         g_test_host_ns = ns > UINT64_MAX - g_test_host_ns
             ? UINT64_MAX : g_test_host_ns + ns;
     } else {
@@ -8031,6 +8035,122 @@ static void test_pause_s20_reads_that_move_the_floor(void) {
     s20_end();
 }
 
+/* S21 (#5658): the PC sleeps for eight hours with a game running, on a host clock that counts on
+ * through a sleep, as Windows' does. Wherever the sleep falls, the guest goes on where it stood:
+ * no time passes, no VBLANK is owed, no delay or alarm comes due, and there is one hold.
+ *
+ * MUTANT: drop the sched_host_sleep_take call in host_now_ns -- vblank_pace moves the next paced
+ *   VBLANK over the sleep, the hold moves it again, and the IN_IDLE_WAIT case finds it eight
+ *   hours ahead.
+ * MUTANT: drop sched_host_sleep_take altogether -- 1.7 million VBLANKs are owed.
+ * MUTANT: drop the call in sched_host_pump_enter -- a held pump's exit hides the sleep before it,
+ *   and the BEFORE_HELD_PUMP case owes the night.
+ * MUTANT: leave the floor alone in sched_pause_end -- a long pause is taken out twice, and the
+ *   guest clock stands still for the first minute after it. */
+static void test_pause_s21_pc_sleep_is_a_pause(void) {
+    enum { BETWEEN_SLICES, IN_IDLE_WAIT, IN_SLOW_PUMP, BEFORE_HELD_PUMP, CASES };
+    static const char *const names[CASES] = { "between two guest slices", "in the idle wait",
+                                             "in an event pump", "before a held pump" };
+    const uint64_t MS = 1000000ull, NIGHT = 8ull * 3600ull * 1000ull * MS;
+    char message[160];
+    for (int c = 0; c < CASES; c++) {
+        hold_test_reset();
+        sr_sched_pause_host = &s_pause_test_host;
+        s_host_pump_valid = 0;
+        s_away_floor_ns = 0u;
+        vtime_refresh();
+        const uint64_t start_us = s_vtime_us, vcount = g_test_vcount, epoch = s_clock_epoch_ns;
+        s_vbl_next_ns = g_test_host_ns + 10u * MS;
+        s_vbl_next_us = start_us + 16683u;
+        int sleeper = mk(0x1191u, TH_WAIT_DELAY, 20);
+        s_tcb[sleeper].wake = start_us + 30000u;
+        s_alarms[0].uid = 0x79u;
+        s_alarms[0].handler = 0x6600u;
+        s_alarms[0].deadline = start_us + 20000u;
+        s_alarms[0].seq = 1u;
+        s_alarm_live = 1;
+        s_alarm_seq = 1u;
+        g_test_body = pause_test_alarm_body;
+        switch (c) {
+        case BETWEEN_SLICES: g_test_host_ns += NIGHT; break;
+        case IN_IDLE_WAIT:
+            g_test_delay_sleep_ns = NIGHT;
+            vblank_pace();
+            break;
+        case IN_SLOW_PUMP:
+            g_test_pump_block_ns = NIGHT;
+            sched_pump_host_window();
+            break;
+        default:
+            g_test_host_ns += NIGHT;
+            sched_host_pump_enter();
+            sched_host_pump_held();
+            g_test_host_ns += 2000u * MS;
+            sched_host_pump_leave();
+            break;
+        }
+        vtime_refresh();
+        scheduler_service_pending();
+        (void)snprintf(message, sizeof message, "S21 a sleep %s owes no VBLANK and runs no alarm", names[c]);
+        expect(s_vtime_us == start_us && g_test_vcount == vcount && !s_pending_vblanks &&
+               !g_pause_test_alarm_calls, message);
+        const uint64_t count = sched_pause_count();
+        (void)snprintf(message, sizeof message, "S21 a sleep %s is one hold", names[c]);
+        expect(sched_pause_pending() && sched_pause_run() == SR_PAUSE_EXIT_RESUME &&
+               sched_pause_count() == count + 1u && !sched_pause_pending() &&
+               s_clock_epoch_ns - epoch >= NIGHT, message);
+        (void)snprintf(message, sizeof message,
+                       "S21 after a sleep %s the next paced VBLANK is close", names[c]);
+        /* The rest of the wait the sleep cut short, and a period. */
+        expect(s_vbl_next_ns <= g_test_host_ns + 10u * MS + 16683334u, message);
+        vtime_refresh();
+        scheduler_service_pending();
+        const uint64_t resumed_us = s_vtime_us;
+        g_test_host_ns += 17u * MS;
+        vtime_refresh();
+        scheduler_service_pending();
+        (void)snprintf(message, sizeof message, "S21 after a sleep %s one period gives one VBLANK", names[c]);
+        expect(resumed_us == start_us && s_vtime_us == start_us + 17000u && g_test_vcount == vcount + 1u &&
+               !g_pause_test_alarm_calls, message);
+        g_test_host_ns += 3u * MS;
+        vtime_refresh();
+        scheduler_service_pending();
+        (void)snprintf(message, sizeof message, "S21 after a sleep %s the alarm keeps its remainder", names[c]);
+        expect(g_pause_test_alarm_calls == 1 && s_tcb[sleeper].state == TH_WAIT_DELAY, message);
+        hold_test_done();
+        sr_sched_pause_host = NULL;
+    }
+
+    /* Nine seconds without a guest read is a slow PC, not a sleep: caught up as before. */
+    hold_test_reset();
+    s_away_floor_ns = 0u;
+    disable_vblank_sources();
+    vtime_refresh();
+    uint64_t before_us = s_vtime_us;
+    g_test_host_ns += 9000u * MS;
+    vtime_refresh();
+    expect(s_vtime_us == before_us + 9000000u && !sched_pause_pending(), "S21 nine seconds stay guest time");
+    hold_test_done();
+
+    /* A minute in the pause menu is the pause's own time and is not taken out again. */
+    hold_test_reset();
+    sr_sched_pause_host = &s_pause_test_host;
+    s_away_floor_ns = 0u;
+    disable_vblank_sources();
+    vtime_refresh();
+    before_us = s_vtime_us;
+    g_pause_test_frame_advance_ns = 60000u * MS;
+    g_pause_test_resume_after = 1u;
+    expect(sched_pause_request(SR_PAUSE_SRC_USER) == SR_PAUSE_ACCEPTED &&
+           sched_pause_run() == SR_PAUSE_EXIT_RESUME, "S21 a one-minute pause runs");
+    g_test_host_ns += 5u * MS;
+    vtime_refresh();
+    expect(!sched_pause_pending() && s_vtime_us == before_us + 5000u,
+           "S21 a long pause is not taken for a sleep");
+    hold_test_done();
+    sr_sched_pause_host = NULL;
+}
+
 /* #5007: a presenter that reports fewer periods than the scheduler's buffer holds. The scheduler
  * reads only the periods the callback says it wrote; the rest of the buffer, which this callback
  * fills with periods it does not report, takes nothing out.
@@ -9146,6 +9266,7 @@ int main(int argc, char **argv) {
     test_pause_s18_away_and_held_pump_overlap();
     test_pause_s20_away_never_takes_back_a_read_clock();
     test_pause_s20_reads_that_move_the_floor();
+    test_pause_s21_pc_sleep_is_a_pause();
     test_pause_away_reads_only_the_reported_periods();
     test_loadexec_retires_scheduler_world();
     test_paced_host_threads_ask_for_high_priority();   /* last: leaves a parked timer thread */
