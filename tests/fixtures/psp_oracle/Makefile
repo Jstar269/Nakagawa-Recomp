@@ -175,6 +175,16 @@ else ifeq ($(CASE),kernel-misc)
 CASE_ID = 67
 else ifeq ($(CASE),sysclock-null)
 CASE_ID = 195
+# 214: #3429's NULL-output cells over more clocks (probe.c, run_sysclock_more).
+else ifeq ($(CASE),sysclock-more)
+CASE_ID = 214
+# 215: WARNING: HANGS THE PSP at its ptr-both-null call (#3429, boot 292). It is refused below
+# without SYSCLOCK_RISK_HANGS_PSP=1; never add it to a group of cases.
+else ifeq ($(CASE),sysclock-risk)
+CASE_ID = 215
+# 216: #3363's Memory Stick size and free space (probe.c, run_ms_free), read-only.
+else ifeq ($(CASE),ms-free)
+CASE_ID = 216
 else ifeq ($(CASE),vfpu-compare)
 CASE_ID = 68
 else ifeq ($(CASE),vfpu-transcendental-corpus)
@@ -535,6 +545,11 @@ ifeq ($(CASE),hle-stoponly-helper)
 CFLAGS += -DNK_HELPER_WITH_STOP=1
 else ifeq ($(CASE),hle-nostart-lib-helper)
 CFLAGS += -DNK_HELPER_LIBRARY=1
+endif
+ifeq ($(CASE),sysclock-risk)
+ifneq ($(SYSCLOCK_RISK_HANGS_PSP),1)
+$(error CASE=sysclock-risk hangs the PSP (issue 3429, boot 292); its other results are measured. To build it anyway, set SYSCLOCK_RISK_HANGS_PSP=1)
+endif
 endif
 ifeq ($(CASE),dma-size-matrix-cell)
 ifeq ($(strip $(DMAC_SIZE_REQUEST)),)

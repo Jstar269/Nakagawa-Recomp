@@ -1589,6 +1589,26 @@ _register_campaign_probe(
         "ptr-1234567890", "ptr-2pow32", "ptr-hibit", "ptr-allones", "wide-2pow32", "wide-hibit",
         "wide-allones", "ptr-alias", "ptr-null-usec", "ptr-null-sec", "wide-null-usec", "wide-null-sec")},
 )
+# sysclock-more and sysclock-risk: the same two calls with a NULL output over more clocks (#3429).
+# sysclock-risk hung the PSP at ptr-both-null, so its stream has never been complete.
+_register_campaign_probe(
+    "sysclock-more", "PSP-KERNEL-SYSCLOCK-002",
+    {f"{form}-{null}-{clock}": 4
+     for null, clocks in (("nsec", ("0", "1", "999999", "1000000", "ffffffff")),
+                          ("nusec", ("0", "1", "999999", "1000000", "ffffffff", "2pow32", "hibit",
+                                     "allones")))
+     for form in ("ptr", "wide") for clock in clocks},
+)
+_register_campaign_probe(
+    "sysclock-risk", "PSP-KERNEL-SYSCLOCK-002",
+    {cell: 4 for cell in (
+        "ptr-nsec-2pow32", "wide-nsec-2pow32", "ptr-nsec-hibit", "wide-nsec-hibit", "ptr-nsec-allones",
+        "wide-nsec-allones", "ptr-both-null", "wide-both-null", "ptr-null-clock")},
+)
+_register_campaign_probe(
+    "ms-free", "PSP-MS-FREE-001",
+    {"ms0-2425818": 9, "fatms0-2425818": 9, "mscmhc0-2025806": 1},
+)
 # vfpu-compare: 15 operand pairs for each of vscmp.s, vsge.s and vslt.s, emitted
 # op-major (every vscmp.s cell, then vsge.s, then vslt.s), each with three
 # words: the model word, then the two operands. PASS means the compare wrote its

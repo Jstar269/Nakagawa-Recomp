@@ -93,7 +93,8 @@ DEFAULT_RESULTS = ROOT / "oracle" / "hardware-results"
 DEFAULT_GE_CORPUS = ROOT / "tests" / "fixtures" / "psp_oracle" / "ge_corpus.json"
 DEFAULT_GE_CORPUS_SCHEMA = ROOT / "assets" / "ge_corpus.schema.json"
 TERMINAL_OUTCOMES = frozenset({"HANG", "RESET"})
-RETIRED_CAMPAIGN_CASES = frozenset({"hle-null-out-pointers"})
+# Cases that stopped or hung the PSP; no campaign or matrix may schedule them (sysclock-risk: #3429, boot 292).
+RETIRED_CAMPAIGN_CASES = frozenset({"hle-null-out-pointers", "sysclock-risk"})
 _TEST_RECORD_RE = re.compile(
     r"^NAKAGAWA_PSP_TEST\b.*\bstatus=([A-Z]+)\b", re.MULTILINE
 )

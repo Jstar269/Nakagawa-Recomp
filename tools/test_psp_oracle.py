@@ -4060,6 +4060,7 @@ class PspOracleBuildRouteTests(unittest.TestCase):
                          | {128, 129, 130, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 200, 201, 202, 203}
                          | {150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, 163, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173, 174, 175, 176, 177, 181, 182, 183, 184, 185, 186, 187, 188, 189, 190, 191, 192, 193, 194, 195}
                          | {196, 197, 198, 199}
+                         | {214, 215, 216}
                          | {204, 206, 207, 208, 209, 213},
                          set(ids))
         self.assertNotIn("psp_b1_imports.S", self.makefile)
@@ -4089,6 +4090,37 @@ class PspOracleBuildRouteTests(unittest.TestCase):
         self.assertEqual(routes.get("sas-adsr"), "152")
         self.assertEqual(routes.get("sas-mix"), "155")
         self.assertEqual(routes.get("vcodec-words"), "160")
+        self.assertEqual(routes.get("sysclock-more"), "214")
+        self.assertEqual(routes.get("sysclock-risk"), "215")
+        self.assertEqual(routes.get("ms-free"), "216")
+
+    def test_sysclock_and_ms_free_parsers_follow_the_probe_cells_in_order(self) -> None:
+        # #3429, #3363: the parser's cells are the probe's, in the order the probe writes them.
+        probe = (self.root / "tests" / "fixtures" / "psp_oracle" / "probe.c").read_text(encoding="utf-8")
+        tables = re.findall(r"scm_cells\[\] = \{\n(.*?)\n\};", probe, re.DOTALL)
+        self.assertEqual(len(tables), 2)
+        ms_free = probe[probe.index("static void run_ms_free("):]
+        ms_free = ms_free[:ms_free.index("\n}\n")]
+        cells = {
+            "sysclock-more": re.findall(r'\{"([^"]+)"', tables[0]),
+            "sysclock-risk": re.findall(r'\{"([^"]+)"', tables[1]),
+            "ms-free": re.findall(r'"((?:ms0|fatms0|mscmhc0)-\d+)"', ms_free),
+        }
+        self.assertEqual([len(names) for names in cells.values()], [26, 9, 3])
+        for case, names in cells.items():
+            with self.subTest(case=case):
+                spec, _counts = CAMPAIGN_PROBE_CASES[case]
+                self.assertEqual(list(spec.ordered_cases), [*names, f"{case}-done"])
+
+    def test_sysclock_risk_hangs_the_psp_so_nothing_builds_or_schedules_it_by_default(self) -> None:
+        # #3429, boot 292: sceKernelSysClock2USec(&clock, NULL, NULL) never returned.
+        fixture = self.root / "tests" / "fixtures" / "psp_oracle"
+        self.assertNotIn("sysclock-risk", CAMPAIGN_QUEUE_CASES)
+        for source in (self.makefile, (fixture / "probe.c").read_text(encoding="utf-8"),
+                       (fixture / "README.md").read_text(encoding="utf-8")):
+            self.assertRegex(source, r"WARNING: (?:sysclock-risk )?HANGS THE PSP")
+        guard = self.makefile[self.makefile.index("ifneq ($(SYSCLOCK_RISK_HANGS_PSP),1)\n"):]
+        self.assertTrue(guard.splitlines()[1].startswith("$(error CASE=sysclock-risk hangs the PSP"))
 
     def test_mpeg_ycbcr_modes_2_and_3_cells_follow_the_mode_1_cells(self) -> None:
         # #302: each mode starts from a fresh ringbuffer, MPEG context and registered stream after
@@ -9097,29 +9129,32 @@ class HleSingleLaunchProbeTests(unittest.TestCase):
                     self.assertNotIn("high:", other["risk"])
                 self.assertNotIn("NULL is the only invalid pointer", other["risk"])
 
-    def test_manual_campaign_refuses_retired_null_out_case(self) -> None:
+    def test_manual_campaign_refuses_retired_cases(self) -> None:
         build_root = self.h.fixture / "build"
         build_root.mkdir(exist_ok=True)
-        with tempfile.TemporaryDirectory(prefix="retired-case-", dir=build_root) as scratch:
-            completed = subprocess.run(
-                [
-                    sys.executable,
-                    str(self.h.root / "tools" / "psp_oracle" / "run_psplink.py"),
-                    "--campaign-case", f"{self.NULL_CASE}=not-present.prx",
-                    "--source-commit", "0" * 40,
-                    "--model", "PSP-3000",
-                    "--firmware", "6.6.1",
-                    "--host0-root", scratch,
-                    "--session-id", "test-retired-case",
-                ],
-                cwd=self.h.root,
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-        self.assertNotEqual(completed.returncode, 0)
-        self.assertIn("retired and cannot be scheduled", completed.stderr)
-        self.assertNotIn("campaign PRX is missing", completed.stderr)
+        # sysclock-risk hung the PSP on boot 292 (#3429).
+        for case in (self.NULL_CASE, "sysclock-risk"):
+            with (self.subTest(case=case),
+                  tempfile.TemporaryDirectory(prefix="retired-case-", dir=build_root) as scratch):
+                completed = subprocess.run(
+                    [
+                        sys.executable,
+                        str(self.h.root / "tools" / "psp_oracle" / "run_psplink.py"),
+                        "--campaign-case", f"{case}=not-present.prx",
+                        "--source-commit", "0" * 40,
+                        "--model", "PSP-3000",
+                        "--firmware", "6.6.1",
+                        "--host0-root", scratch,
+                        "--session-id", "test-retired-case",
+                    ],
+                    cwd=self.h.root,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertNotEqual(completed.returncode, 0)
+                self.assertIn("retired and cannot be scheduled", completed.stderr)
+                self.assertNotIn("campaign PRX is missing", completed.stderr)
 
     def test_docs_list_each_case_with_its_outcome_outside_the_queue(self) -> None:
         hardware = (self.h.root / "docs" / "HARDWARE_ORACLE.md").read_text(encoding="utf-8")
