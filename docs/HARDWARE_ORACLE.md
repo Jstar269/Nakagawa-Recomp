@@ -1916,6 +1916,51 @@ One console is one data point; see §11. Nothing here closes issue #70
 
   The values are listed under [PSP-SAS-003 capture 2026-11-07](#psp-sas-003-capture-2026-11-07).
 
+- **PSP-3000 run of `sas-atrac3` (2026-12-23 UTC)**: one PSP-3000, game context (entered from the XMB by one nkctl
+  game-context soft reset, with the owner's approval), one launch on its own boot (boot 366) after the
+  `transport-write` preflight (PSP-TRANSPORT-001 is not re-cited). System software 6.61 (operator-declared; PSPLink
+  `pspver` reports 6.6.1 in the game context), PSPLink v3.2.1, custom firmware ARK-5 5.2.0 (operator-declared), case 214
+  in `tests/fixtures/psp_oracle/probe.c` at `b68586701` (`nakagawa_psp_oracle.prx` sha256
+  `2664bea02db328f377f7698b2a728cf5cd83409b0a7e736db829cb4cdb8f79ef`): 379 records and the done record, all PASS,
+  acceptance-eligible with 0 blockers. The case unloaded its three AV modules, and the PSP was idle afterwards. The raw
+  envelope and host0 log stay in the private run directory.
+
+  | Evidence id | Cells cited | Not cited | Outcome (2026-12-23) |
+  | --- | --- | --- | --- |
+  | `PSP-SAS-004` | `sas-at3-*` (boot 366) | a null or unaligned context, frames that do not decode (the public recordings have those), the sound of a stereo track, other grains and voices, the XMB context | MEASURED: 379 records and the done record, all PASS |
+
+  What it establishes (#322), beyond the public recordings pspautotests `audio/atrac/sas` and `sasstream`:
+  - *Answers.* A voice index of -1 or 32 gives `0x80420010` from all three calls. A bind on a voice that has an ATRAC3
+    source gives `0x80420040`, with the same or with another context; so do `__sceSasSetVoice` and
+    `__sceSasSetVoicePCM`. One context may be bound to two voices. `__sceSasSetNoise` returns 0 on such a voice and takes
+    its source away. `__sceSasConcatenateATRAC3` and `__sceSasUnsetATRAC3` on a voice without an ATRAC3 source give
+    `0x80420041`, on a VAG voice too. A bind over a VAG voice, playing or not, returns 0.
+  - *`__sceSasConcatenateATRAC3`* writes the address and the size into the context (secondBuffer, secondBufferByte) and
+    returns `0x80420042` while an address is waiting there. It takes sizes 0 and -1, an unaligned address, and a buffer
+    for a track that is all in memory: each returns 0.
+  - *`__sceSasSetVoiceATRAC3`* checks neither the context's state nor its channels: state 2 and a stereo track return 0.
+    It changes no word of the context. The first `__sceSasCore` sets buffer to 0 and nothing else, seven more change
+    nothing, and `__sceSasUnsetATRAC3` changes nothing.
+  - *sceAtrac calls on an ID in state 0x10.* `sceAtracDecodeData`, `sceAtracGetRemainFrame` and `sceAtracGetNextSample`
+    return `0x80630040` and write nothing. `sceAtracSetData` returns 0 and sets the state again.
+  - *`__sceSasInit`* unbinds a voice.
+  - *Samples.* At pitch 0x1000 and full volume the left output is 33 zeros and then exactly the samples that
+    `sceAtracDecodeData` gives for the same track, left and right alike. It starts inside the first frame at sample
+    (firstValidSample - 1) mod 1024: sample 68 for a fact delay of 0, 1023 for 955. The 33 zeros are there at pitch 0x800
+    and 0x1800 too. Every second output sample is then exactly one of the plain run's, one source sample further at
+    0x800 and three further at 0x1800.
+  - *The end.* All frames are played, whatever the fact chunk's sample count. After the last one the voice is silent,
+    stays on at its height, and its end flag stays 0. `__sceSasSetKeyOn` then returns `0x80420016`, as while it plays.
+  - *Key-off and pause.* After a key-off the release runs out, the height is 0 and the end flag 1. A key-on after that
+    returns 0, but the voice stays silent and ended. The first grain of a pause still has sound, the next ones have none,
+    and after it the voice goes on with the very samples the pause held back.
+  - *A track in two parts,* the cut in the middle of a frame. Setting the first part makes sceAtrac step over frame 0, so
+    the voice starts with frame 1. From the fifth grain on every grain is that of the track in one part, across the cut:
+    no sample is lost or repeated. If the second part comes only after the first has run out, the voice is silent and
+    then plays all remaining frames, but the samples are no longer in step with the grains of the undivided run.
+
+  The runtime still refuses these three calls (`h_SasUnsupportedVoice`). Nothing in it changes with this record.
+
 - **PSP-3000 single-case run of `sas-adsr` (2026-11-13 UTC)**: one PSP-3000, game context (entered from the XMB by
   one `nkctl --owner-present game-context` soft reset, the owner at the console), one launch on its own boot (boot 208)
   after the `transport-write` preflight (PSP-TRANSPORT-001 is not re-cited). Firmware identity: console PSP-3000;
@@ -4561,7 +4606,7 @@ not expected PSP values.
 | `hle-audio-rest` | `PSP-HLE-AUDIO-REST-001` | `MEASURED` (2026-11-06, PSP-3000, boot 138, `8db3ec9d`; 102 records) | RestLen and RestLength after 32 blocking-output calls at 1024, 2048 and 4096 frames. |
 | `sas-adsr` | `PSP-SAS-002` | `MEASURED` (2026-11-13 UTC, PSP-3000, boot 208, game context, `06a6c942c`; 696 records and the done record, all PASS, acceptance-eligible; captured earlier on boot 185 with the same records) | The SAS envelope for #1296; every record repeats the 2026-11-05 values. See [PSP-SAS-002 capture 2026-11-10](#psp-sas-002-capture-2026-11-10). |
 | `sas-mix` | `PSP-SAS-003` | `MEASURED` (2026-11-12, PSP-3000, boot 197, game context, `3872796c`; 205 records, all PASS, acceptance-eligible; captured earlier on boots 146 and 191 with the same records) | Synthetic volume, WithMix and pitch cells for #2135 and #2054. See [PSP-SAS-003 capture 2026-11-07](#psp-sas-003-capture-2026-11-07). |
-| `sas-atrac3` | `PSP-SAS-004` | `NOT_RUN` | Built SAS ATRAC3 voice cells over synthetic frames (#322); no hardware result is claimed. |
+| `sas-atrac3` | `PSP-SAS-004` | `MEASURED` (2026-12-23 UTC, PSP-3000, boot 366, game context, `b68586701`; 380 records, all PASS, acceptance-eligible) | #322: ATRAC3 voices in SAS over synthetic frames: answers, context words and samples. |
 | `vcodec-words` | `PSP-VCODEC-001` | `NOT_RUN` | Built Media Engine boundary-word cells over synthetic AVC access units; no hardware result is claimed. |
 | `hle-self-stop-unload` | `PSP-HLE-SELFSTOP-001` | `MEASURED` (2026-11-08, PSP-3000, boot 165, `935f225d`; 6 records) | #341: sceKernelSelfStopUnloadModule from a helper PRX's own thread: the call does not return, module_stop runs once and the module is unloaded. |
 | `hle-module-nostart` | `PSP-HLE-MODULE-NOSTART-001` | `MEASURED` (2026-12-08, PSP-3000 6.61 measurement, boot 302, XMB context, `ef9efd3df`; 18 records and the done record, all PASS) | #3939: modules with no `module_start` (one with no `module_stop` either, one with a library export, one with only a `module_stop`): the start returns the UID, an unload of a started module is refused with `0x80020138` until it is stopped, a stop returns 0, a second start returns `0x80020001`, and a second load of a loaded module succeeds. |

@@ -8651,8 +8651,10 @@
     {
       "id": "PSP-SAS-004",
       "status": "implemented",
-      "hardware_evidence": "NOT_RUN",
-      "evidence_note": "Built as the fixed-shape case 214 stream over synthetic ATRAC3 frames. No hardware run is cited; it needs the game context.",
+      "hardware_evidence": "MEASURED",
+      "evidence_ref": "docs/HARDWARE_ORACLE.md#measured-to-date-index-exact-cells-only-do-not-generalize",
+      "evidence_cases": ["sas-at3-*"],
+      "measurement_note": "Measured by one 2026-12-23 (UTC) PSP-3000 launch (system software 6.61, pspver recorded as 6.6.1 in the game context; custom firmware ARK-5 5.2.0, operator-declared; PSPLink v3.2.1; boot 366, game context entered by one nkctl game-context soft reset, one launch after the transport-write preflight) of commit b68586701, case sas-atrac3: 379 records and the done record, all PASS, acceptance-eligible with 0 blockers.",
       "group": "audio",
       "source": "tests/fixtures/psp_oracle/probe.c",
       "prx": "nakagawa_psp_oracle.prx",
