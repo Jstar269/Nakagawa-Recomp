@@ -952,6 +952,9 @@ PlayerUiAction player_ui_screen_library(NkUi *ui,
         /* A library.json a newer Nakagawa saved is kept as it is, not shown as an
            empty library without a word: the notice says why no games are listed. */
         bool has_notice = model->library_notice != NULL && model->library_notice[0] != '\0';
+        if (scr_import_line(ui, model->import_line, width - 2.0f * gutter)) {
+            result = action(PLAYER_UI_ACTION_CANCEL_IMPORT, 0u, PLAYER_UI_PRIMARY_NONE);
+        }
         if (has_notice) {
             /* A file name in it may have no space to wrap at (a dragged file the command line
                named), so a word wider than the page breaks rather than widen the page. */
@@ -980,6 +983,7 @@ PlayerUiAction player_ui_screen_library(NkUi *ui,
                          NK_UI_BODY_PAD_TOP - NK_UI_BODY_PAD_BOTTOM -
                          library_heading_row_height(nk_ui_text_scale(ui)) - NK_UI_SPACE_4 -
                          (has_notice ? LIBRARY_NOTICE_ROW_HEIGHT : 0.0f) -
+                         (model->import_line != NULL ? LIBRARY_NOTICE_ROW_HEIGHT : 0.0f) -
                          library_demos_height(demo_count, columns, nk_ui_text_scale(ui));
             PlayerUiAction empty = library_empty(ui, room >= LIBRARY_EMPTY_CARD_HEIGHT,
                                                   model->host);

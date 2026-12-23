@@ -24678,7 +24678,7 @@ static void test_save_recovery_refused_notice(void) {
            !strstr(notice, ".nakagawa"));
     player_app_set_view(app, VIEW_LIBRARY);
     assert(app->save_refused_notice_visible);
-    static char joined[sizeof(app->content_import_notice) + sizeof(app->data_folder_notice) +
+    static char joined[sizeof(app->data_folder_notice) +
                        sizeof(app->library_notice) + sizeof(app->drop_notice) +
                        sizeof(app->cli_notice) + sizeof(app->kept_copies_notice) +
                        sizeof(app->save_refused_notice) + 512u];
@@ -28998,12 +28998,27 @@ static void test_content_uri_flow(void) {
     app->wizard.step = WIZARD_STEP_SELECT_GAME;
     unsigned serial = app->content_flow_serial;
     player_app_content_import_progress(app, false, 42);
-    assert(strcmp(app->wizard.status_message, app->content_import_notice) == 0);
+    assert(strstr(app->content_import_notice, "42%"));
     player_app_wizard_back(app);
     assert(!player_app_content_flow_current(app, VIEW_SETUP_WIZARD, WIZARD_STEP_SELECT_GAME, serial));
     player_app_wizard_next(app);
     assert(app->wizard.step == WIZARD_STEP_SELECT_GAME);
     assert(!player_app_content_flow_current(app, VIEW_SETUP_WIZARD, WIZARD_STEP_SELECT_GAME, serial));
+    /* #4917: a cancelled copy takes its line with it. A disc card whose own disc went when the
+       new pick began has nothing left to show, so it gives way to the library; one that still
+       has its disc stays, and so does a card whose copy ended by itself. */
+    app->active_view = VIEW_EXPERIMENTAL_TITLE;
+    player_app_content_import_progress(app, false, -1);
+    assert(strcmp(app->content_import_notice, "Copying the picked file...") == 0);
+    player_app_content_import_end(app, false);
+    assert(!app->content_import_notice[0] && app->active_view == VIEW_EXPERIMENTAL_TITLE);
+    snprintf(app->inspecting_game.disc_id, sizeof(app->inspecting_game.disc_id), "TEST04917");
+    player_app_content_import_progress(app, false, 7);
+    player_app_content_import_end(app, true);
+    assert(!app->content_import_notice[0] && app->active_view == VIEW_EXPERIMENTAL_TITLE);
+    app->inspecting_game.disc_id[0] = '\0';
+    player_app_content_import_end(app, true);
+    assert(app->active_view == VIEW_LIBRARY);
     free(app);
 }
 
@@ -30726,7 +30741,6 @@ static void test_library_notices_all_fit(void) {
     static char joined[PLAYER_LIBRARY_NOTICES_MAX];
     assert(app != NULL);
 #define FILL_NOTICE(field, letter) memset(app->field, letter, sizeof(app->field) - 1u)
-    FILL_NOTICE(content_import_notice, 'a');
     FILL_NOTICE(data_folder_notice, 'b');
     FILL_NOTICE(library_notice, 'c');
     FILL_NOTICE(drop_notice, 'd');
@@ -31599,8 +31613,7 @@ static void test_memstick_stock_restart(const char *self) {
        (cli_notice): both, the command line's first and the kept copies' last, one space apart. */
     snprintf(app->cli_notice, sizeof(app->cli_notice), "%s",
              "Nakagawa ignored on its command line: --not-an-option.");
-    static char joined[sizeof(app->content_import_notice) + sizeof(app->data_folder_notice) +
-                       sizeof(app->library_notice) +
+    static char joined[sizeof(app->data_folder_notice) + sizeof(app->library_notice) +
                        sizeof(app->drop_notice) + sizeof(app->cli_notice) +
                        sizeof(app->kept_copies_notice)];
     player_app_library_notices_join(app, joined, sizeof(joined));
@@ -34124,6 +34137,13 @@ int main(int argc, char **argv) {
         assert(wiz->game_count == 1);
         assert(player_app_find_game_by_disc_id(wiz, "UCUS98701") == 0);
         assert(wiz->games[0].extracted_asset_count == 4);
+        assert(wiz->active_view == PLAYER_VIEW_READY_LIBRARY);
+        /* The setup wizard's own copy ends on the library; a copy that Add to library on the
+           disc card started opens the game's page (#4917). */
+        assert(!wiz->open_added_title);
+        wiz->wizard.from_disc_card = true;
+        assert(player_app_register_staged_game(wiz) && wiz->game_count == 1);
+        assert(wiz->open_added_title && strcmp(wiz->added_title.disc_id, "UCUS98701") == 0);
         assert(wiz->active_view == PLAYER_VIEW_READY_LIBRARY);
         static NkLibrary persisted;  /* too large for the stack (NK_MAX_GAMES) */
         assert(nk_library_load(&persisted, staged_library_path) == NK_OK);
@@ -42416,6 +42436,7 @@ int main(int argc, char **argv) {
         assert(probe->active_view == VIEW_SETUP_WIZARD);
         assert(probe->wizard.step == WIZARD_STEP_INSPECT_VERIFY);
         assert(probe->wizard.is_extracting && probe->wizard.extraction_requested);
+        assert(probe->wizard.from_disc_card);
         assert(player_app_find_game_by_disc_id(probe, "TEST90021") < 0);
 
         /* Files already staged for this disc: nothing to set up again. */
@@ -42442,6 +42463,10 @@ int main(int argc, char **argv) {
         assert(player_app_add_inspected_game(probe));
         assert(probe->active_view == VIEW_LIBRARY);
         assert(player_app_find_game_by_disc_id(probe, "TEST90022") >= 0);
+        /* #4917: and its page is the one to open, whichever page the card came from. */
+        assert(probe->open_added_title && strcmp(probe->added_title.disc_id, "TEST90022") == 0 &&
+               strcmp(probe->added_title.iso_path, inspected->iso_path) == 0);
+        assert(player_app_resolve_game(probe, &probe->added_title) == probe->selected_game_index);
         free(probe);
         printf("[PLAYER_STATE_TEST] ADD TO LIBRARY staging decision PASSED\n");
     }

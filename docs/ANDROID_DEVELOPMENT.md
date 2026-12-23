@@ -26,8 +26,9 @@ title screen measured ran at about 12 frames per second; gameplay speed remains 
    **Player**, or enter one and choose **Done**. The library opens with no games until you add one.
 2. **Add your disc on both copies.** Keep the same disc image on your PC and a copy your handheld can read.
    Choose **Choose a disc image**: the button on an empty library, or the line on **Add a disc image you own**
-   once the library lists games. Pick the image and wait for the disc check. Check the title and disc ID,
-   then choose **Add to library** if offered, and let any copying finish. A supported disc that is ready to
+   once the library lists games. Pick the image; the page shows how far its copy is, with **Cancel copying**,
+   and then checks the disc. Check the title and disc ID, then choose **Add to library** if offered: the
+   game's page opens. Let any copying finish. A supported disc that is ready to
    add shows **Game found**. An untested disc can show **Not tested yet** and still offer **Add to library**.
    If the card shows **Needs your files**, that disc cannot be added on Android yet because its folder is
    inside the app's private storage ([#4871](https://github.com/Jstar269/nakagawa-recomp/issues/4871)). A

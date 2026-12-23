@@ -1056,6 +1056,10 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                 nk_ui_text_role(ui, TITLE_ID_COMPAT_UNKNOWN, NK_UI_STR(TITLE_COMPATIBILITY_NO_RESULTS),
                                 NK_UI_TYPE_BODY_S, theme->muted);
             }
+            if (scr_import_line(ui, model->import_line,
+                                width - 2.0f * gutter - NK_UI_DETAIL_GAP - aside)) {
+                result = action(PLAYER_UI_ACTION_CANCEL_IMPORT, model->title_index, PLAYER_UI_PRIMARY_NONE);
+            }
             if (!player_ui_host_is_pc(model->host)) {
                 /* The page asks for the exported file, not for this folder, so only Developer
                    mode shows its path (#5509). */

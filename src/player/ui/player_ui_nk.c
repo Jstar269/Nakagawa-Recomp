@@ -1057,6 +1057,11 @@ static const char *player_ui_controller_label(const PlayerSettings *settings) {
 
 static bool player_ui_unrecorded_experimental(const GameRecord *game);
 
+/* The running copy of a picked file (#4917), or NULL. */
+static const char *player_ui_import_line(const PlayerApp *app) {
+    return app->content_import_notice[0] != '\0' ? app->content_import_notice : NULL;
+}
+
 /* The setup wizard's model, from the player's wizard state. */
 static PlayerUiAction player_ui_render_wizard(PlayerUiNk *player, PlayerApp *app,
                                               NkUiScale scale) {
@@ -1073,6 +1078,7 @@ static PlayerUiAction player_ui_render_wizard(PlayerUiNk *player, PlayerApp *app
     model.disc_id = game->disc_id;
     model.title_name = game->title_name;
     model.developer_mode = app->settings.developer_mode;
+    model.import_line = player_ui_import_line(app);
     switch (app->wizard.step) {
         case WIZARD_STEP_SELECT_GAME:
             model.has_iso = game->iso_path[0] != '\0';
@@ -1182,6 +1188,9 @@ static PlayerUiAction player_ui_render_disc(PlayerUiNk *player, PlayerApp *app,
         case VIEW_UNSUPPORTED_TITLE:
         default: model.kind = PLAYER_UI_DISC_UNSUPPORTED; break;
     }
+    model.import_line = player_ui_import_line(app);
+    /* Choose another disc: the card's own disc went when the new pick began. */
+    if (model.import_line != NULL && game->disc_id[0] == '\0') model.kind = PLAYER_UI_DISC_CHECKING;
     model.title_name = game->title_name;
     model.disc_id = game->disc_id;
     /* While a font is not the user's own, a card that offers Add to library points to
@@ -5743,6 +5752,20 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             (void)nk_ui_router_push(player->router, PLAYER_UI_ROUTE_TITLE);
         }
     }
+    /* Add to library ended (#4917): the new game's page, whichever page its card came from. */
+    if (app->open_added_title && !player_ui_nk_flow_view(app->active_view)) {
+        app->open_added_title = false;
+        int index = player_app_resolve_game(app, &app->added_title);
+        if (index >= 0) {
+            app->selected_game_index = index;
+            player->title_game = app->added_title;
+            (void)nk_ui_router_replace(player->router, PLAYER_UI_ROUTE_LIBRARY);
+            nk_ui_router_set_focus(player->router, PLAYER_UI_ID_LIBRARY_ITEM(index));
+            (void)nk_ui_router_push(player->router, PLAYER_UI_ROUTE_TITLE);
+            player->title_primary_refocus = true;
+            player->title_primary_fallback = 0u;
+        }
+    }
     /* Back to build while Android's build runs (#5427): its game's page with the Build for
        Android dialog over it, or the library when that game is gone. A view that opened before
        this frame takes its place, so leaving that view later does not open the dialog. The game
@@ -6162,11 +6185,12 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                      NK_UI_STR(ADAPTER_LIBRARY_UPDATE_NOTICE), app->update.check.newest.version);
             model.update_notice = player->update_notice;
         }
-        /* The content import notice first, then a failed automatic save backup (#3405), the
-           data folder notice (#324), the library file's notice, the one summary of files
-           dropped together (#2007), what the command line had that was ignored, the first move's
-           kept copies (#2744), the saves the last run's recovery refused (#4584) and the last
-           cancel (#4884), in that order (player_state.c). */
+        model.import_line = player_ui_import_line(app);
+        /* A failed automatic save backup (#3405) first, then the data folder notice (#324), the
+           library file's notice, the one summary of files dropped together (#2007), what the
+           command line had that was ignored, the first move's kept copies (#2744), the saves the
+           last run's recovery refused (#4584) and the last cancel (#4884), in that order
+           (player_state.c). */
         player_app_library_notices_join(app, player->library_notice, sizeof(player->library_notice));
         if (player->library_notice[0] != '\0') model.library_notice = player->library_notice;
         if (player_app_rebuild_banner_visible(app)) {
@@ -6294,6 +6318,7 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                 model.inbox_folder = "Android/data/test/files/package-import";
 #endif
             model.inbox_folder_shown = app->settings.developer_mode;
+            model.import_line = player_ui_import_line(app);
             /* A game with a package keeps the button, or a newer build could never come in
                (#5524): the file goes to the inbox, whose notice then offers Replace and play. */
             {

@@ -192,6 +192,7 @@ typedef enum {
     PLAYER_UI_ACTION_BUILD_FOR_ANDROID, /* the title page's Build for Android (#3956) */
     PLAYER_UI_ACTION_ANDROID,           /* a Build for Android dialog control; .primary carries
                                            the op (PlayerUiAndroidOp) */
+    PLAYER_UI_ACTION_CANCEL_IMPORT,     /* the copied file's line: Cancel copying (#4917) */
     PLAYER_UI_ACTION_FONT_NOTE_CHOOSE_FONTS /* the title page's font note on a device that is
                                                not a PC: Choose font files, which opens
                                                Settings > PSP fonts and its font picker (#4034) */
@@ -504,6 +505,8 @@ typedef struct {
     /* Why no saved games are listed although a library file exists (a newer
        Nakagawa wrote it, and it is kept as it is), or NULL. */
     const char *library_notice;
+    /* A picked file being copied (#4917): its line, drawn with Cancel; NULL when none is. */
+    const char *import_line;
     /* Games an older Nakagawa built: "3 games were built by an older
        Nakagawa." with Rebuild all and Hide, or "Rebuilding 2 of 5" while the
        queue runs (no Rebuild all). NULL draws nothing. */
@@ -591,6 +594,8 @@ typedef struct {
     const char *iso_path;
     const char *iso_detail;         /* "Size: ... · Disc ID: ..." */
     const char *status_message;
+    /* A picked file being copied (#4917): its line, drawn with Cancel; NULL when none is. */
+    const char *import_line;
     /* Verify */
     bool extracting;
     /* The progress is a PSN package turning back into its disc image (#295). */
@@ -683,6 +688,8 @@ typedef struct {
        line pointing to Settings, PSP fonts (#4031). */
     bool fonts_hint;
     bool build_unavailable;
+    /* A picked file being copied (#4917): its line, drawn with Cancel; NULL when none is. */
+    const char *import_line;
 } PlayerUiDiscModel;
 
 /* One server the Online play picker offers (#1139): its name, its host[:ports], where it is
@@ -1422,6 +1429,8 @@ typedef struct {
        android_file_working is its one line ("... 42%") and the button is not drawn. */
     bool android_file_offered;
     const char *android_file_working;
+    /* A picked file being copied (#4917): its line, drawn with Cancel; NULL when none is. */
+    const char *import_line;
     size_t title_index;
     const char *achievements_status; /* the signed-in game's achievement status, or NULL */
     /* Why nothing is earned now (cheats on, the 60 FPS game-logic package), or NULL: the card
@@ -1590,6 +1599,7 @@ enum {
     PLAYER_UI_ID_DISC_PRIMARY = 0x4801u,
     PLAYER_UI_ID_DISC_SECOND = 0x4802u,
     PLAYER_UI_ID_DISC_OPEN_FOLDER = 0x4803u,
+    PLAYER_UI_ID_IMPORT_CANCEL = 0x4804u,            /* Cancel copying, on every page (#4917) */
     PLAYER_UI_ID_DISC_VERIFY_BASE = 0x4900u,         /* reserved: disc verification's controls */
     PLAYER_UI_ID_SETTINGS_RESOLUTION = 0x4501u,
     PLAYER_UI_ID_SETTINGS_PACING = 0x4502u,           /* Frame pacing, on Enhanced's Motion tab */

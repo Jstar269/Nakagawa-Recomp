@@ -549,18 +549,20 @@ static void content_import_poll(PlayerApp *app) {
     if (!job) return;
     bool current = player_app_content_flow_current(app, job->origin, job->wizard_step,
                                                   job->flow_serial);
-    if (!current) SDL_SetAtomicInt(&job->cancelled, 1);
+    const bool cancel = app->content_import_cancel_requested;
+    app->content_import_cancel_requested = false;
+    if (!current || cancel) SDL_SetAtomicInt(&job->cancelled, 1);
     if (SDL_GetAtomicInt(&job->state) != CONTENT_IMPORT_DONE) {
-        if (current && !content_import_cancelled(job)) {
+        if (!content_import_cancelled(job)) {
             player_app_content_import_progress(app, job->font, SDL_GetAtomicInt(&job->percent));
         } else {
-            app->content_import_notice[0] = '\0';
+            player_app_content_import_end(app, cancel);
         }
         return;
     }
     SDL_WaitThread(job->thread, NULL);
     s_content_import = NULL;
-    app->content_import_notice[0] = '\0';
+    player_app_content_import_end(app, cancel);
     if (current && !content_import_cancelled(job)) {
         if (job->font) {
             player_ui_test_report_pick_taken("fonts");
@@ -1849,7 +1851,7 @@ static void player_ui_wizard_apply(PlayerApp *app, PlayerUiWizardOp op) {
             break;
         case PLAYER_UI_WIZARD_ADD_EXPERIMENTAL:
             if (player_app_add_game(app, &app->inspecting_game)) {
-                player_app_set_view(app, VIEW_LIBRARY);
+                player_app_show_added_game(app);
             } else {
                 player_app_set_library_write_error(app);
             }
@@ -1981,7 +1983,7 @@ static void player_ui_disc_apply(PlayerApp *app, PlayerUiDiscOp op) {
             } else if (app->active_view == VIEW_EXPERIMENTAL_TITLE &&
                        player_preflight_blocking_check(&app->wizard.preflight) == NULL) {
                 if (player_app_add_game(app, &app->inspecting_game)) {
-                    player_app_set_view(app, VIEW_LIBRARY);
+                    player_app_show_added_game(app);
                 } else {
                     player_app_set_library_write_error(app);
                 }
@@ -3756,6 +3758,10 @@ static void player_ui_nk_apply_action(PlayerRun *run, PlayerApp *app,
             (void)nk_platform_mkdir_p_private(path);
             (void)player_app_request_open_folder(app, path);
         }
+        return;
+    }
+    if (action->kind == PLAYER_UI_ACTION_CANCEL_IMPORT) {
+        app->content_import_cancel_requested = true;
         return;
     }
     if (action->kind == PLAYER_UI_ACTION_ADD_DISC) {

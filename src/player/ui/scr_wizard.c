@@ -203,7 +203,11 @@ PlayerUiAction player_ui_screen_wizard(NkUi *ui, const PlayerUiWizardModel *mode
            conversion clears iso_selected but leaves the last disc's path. */
         bool chosen = model->has_iso && model->iso_selected;
         if (scr_wizard_box_begin(ui, chosen ? theme->ready : 0u)) {
-            if (chosen) {
+            if (model->import_line != NULL) {
+                if (scr_import_line(ui, model->import_line, inner - 32.0f)) {
+                    result = action(PLAYER_UI_ACTION_CANCEL_IMPORT, 0u, PLAYER_UI_PRIMARY_NONE);
+                }
+            } else if (chosen) {
                 nk_ui_status_pill(ui, WIZ_ID_TEXT + 2u, FLOW_MARK_DOT, NK_UI_STR(WIZARD_DISC_CHOSEN),
                                   theme->ready);
                 wizard_text(ui, 3u, model->iso_detail, NK_UI_TYPE_DATA, theme->muted);

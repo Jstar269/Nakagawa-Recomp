@@ -1051,6 +1051,7 @@ typedef struct {
     bool extraction_complete;
     bool extraction_failed;
     bool extraction_requested;
+    bool from_disc_card;  /* the card's Add to library started it: the game's page opens after */
     bool extraction_cancel_requested;
     NkResult extraction_result;
     char extraction_current_file[MAX_PATH_LEN];
@@ -1478,7 +1479,14 @@ struct PlayerApp {
     unsigned pick_serial;
     PlayerStageImportLease *pending_content_import;
     char pending_content_path[NK_MAX_PATH];
+    /* The running copy of a picked file, on every page the picker opens from (#4917):
+       "Copying the picked file (42%)...", empty while none runs. The line's Cancel sets
+       content_import_cancel_requested, which main.c's job takes. */
     char content_import_notice[96];
+    bool content_import_cancel_requested;
+    /* Add to library ended: the UI opens this game's page once (player_app_show_added_game). */
+    bool open_added_title;
+    PlayerGameIdentity added_title;
     /* The Fonts & System step requests the host folder dialog for PSP font import through
        this flag; the event loop in main.c opens it. */
     bool request_font_folder_picker;
@@ -2199,7 +2207,7 @@ void player_app_drop_show_refusal(PlayerApp *app);
 /* Ignores the files of a drop, queue and summary both, and logs why (the player cannot take
    a new disc image while a worker owns the current game's files). */
 void player_app_drop_discard(PlayerApp *app, const char *reason);
-/* The Library screen's one notice line into out: the content import notice, a failed automatic
+/* The Library screen's one notice line into out: a failed automatic
    save backup before the latest Play (save_backup_failed, #3405), the data folder notice, the
    library file's notice, the drop summary, what the command line had that was ignored
    (cli_notice), the first move's kept copies (#2744), the saves the last run's recovery
@@ -2209,7 +2217,6 @@ void player_app_drop_discard(PlayerApp *app, const char *reason);
    PLAYER_LIBRARY_NOTICES_MAX bytes never does. */
 #define PLAYER_LIBRARY_NOTICES_MAX \
     (sizeof(NK_UI_STR(ADAPTER_SAVE_BACKUP_FAILED)) + \
-     sizeof(((PlayerApp *)0)->content_import_notice) + \
      sizeof(((PlayerApp *)0)->data_folder_notice) + sizeof(((PlayerApp *)0)->library_notice) + \
      sizeof(((PlayerApp *)0)->drop_notice) + sizeof(((PlayerApp *)0)->cli_notice) + \
      sizeof(((PlayerApp *)0)->kept_copies_notice) + \
@@ -3259,8 +3266,12 @@ bool player_app_inspected_game_needs_staging(const PlayerApp *app);
  * disc goes through the setup wizard's staging worker first (the same
  * progress, cancel, retry and messages); the worker saves the game to the
  * library once its files are in place. Any other title is saved directly and
- * the library is shown. Returns false only when saving directly failed. */
+ * its page is shown. Returns false only when saving directly failed. */
 bool player_app_add_inspected_game(PlayerApp *app);
+
+/* The inspected disc was just added: back to the library, on that game's page, whichever page
+ * its card was opened from (#4917). The UI takes open_added_title; Back goes to the library. */
+void player_app_show_added_game(PlayerApp *app);
 
 /* Start the wizard's staging worker for the inspected disc. */
 void player_app_wizard_begin_extraction(PlayerApp *app);
@@ -3411,6 +3422,9 @@ bool player_app_disc_copy_info(const PlayerApp *app, const GameRecord *game,
 void player_app_finish_content_import(PlayerApp *app, bool committed);
 void player_app_content_import_inspected(PlayerApp *app);
 void player_app_content_import_progress(PlayerApp *app, bool font, int percent);
+/* The copy ended: its line goes. One that was cancelled leaves the disc card when the disc that
+   card was for went with the new pick, as there is nothing left on it to add. */
+void player_app_content_import_end(PlayerApp *app, bool cancelled);
 void player_app_wizard_back(PlayerApp *app);
 void player_app_wizard_cancel(PlayerApp *app);
 void player_app_wizard_reset_extraction(PlayerApp *app);

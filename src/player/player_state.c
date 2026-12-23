@@ -9092,8 +9092,7 @@ void player_app_library_notices_join(const PlayerApp *app, char *out, size_t out
     if (!out || out_size == 0u) return;
     out[0] = '\0';
     if (!app) return;
-    const char *notices[] = {app->content_import_notice,
-                             app->save_backup_failed ? NK_UI_STR(ADAPTER_SAVE_BACKUP_FAILED) : "",
+    const char *notices[] = {app->save_backup_failed ? NK_UI_STR(ADAPTER_SAVE_BACKUP_FAILED) : "",
                              app->data_folder_notice, app->library_notice, app->drop_notice,
                              app->cli_notice, app->kept_copies_notice, app->save_refused_notice,
                              app->cancel_notice, app->older_saves_notice};
@@ -9645,12 +9644,23 @@ bool player_app_add_inspected_game(PlayerApp *app) {
     if (!app) return false;
     if (player_app_inspected_game_needs_staging(app)) {
         player_app_start_setup_wizard(app);
+        app->wizard.from_disc_card = true;
         player_app_wizard_begin_extraction(app);
         return true;
     }
     if (!player_app_add_game(app, &app->inspecting_game)) return false;
-    player_app_set_view(app, VIEW_LIBRARY);
+    player_app_show_added_game(app);
     return true;
+}
+
+void player_app_show_added_game(PlayerApp *app) {
+    if (!app) return;
+    int index = player_app_find_added_game(app, &app->inspecting_game);
+    player_app_set_view(app, VIEW_LIBRARY);
+    if (index < 0) return;
+    app->selected_game_index = index;
+    app->added_title = player_game_identity(&app->games[index]);
+    app->open_added_title = true;
 }
 
 bool player_app_register_staged_game(PlayerApp *app) {
@@ -9662,6 +9672,7 @@ bool player_app_register_staged_game(PlayerApp *app) {
     int index = player_app_find_added_game(app, &app->inspecting_game);
     if (index < 0) return false;
     app->selected_game_index = index;
+    if (app->wizard.from_disc_card) player_app_show_added_game(app);
     app->wizard.step = WIZARD_STEP_READY_LAUNCH;
     app->active_view = PLAYER_VIEW_READY_LIBRARY;
     return true;
@@ -15793,13 +15804,20 @@ void player_app_content_import_progress(PlayerApp *app, bool font, int percent) 
         status = app->wizard.font_message;
         size = sizeof(app->wizard.font_message);
         app->wizard.font_message_kind = PLAYER_NOTE_NEUTRAL;
-    } else if (app->active_view == VIEW_SETUP_WIZARD) {
-        status = app->wizard.status_message;
-        size = sizeof(app->wizard.status_message);
     }
     if (percent == 100) snprintf(status, size, "Checking the copied file...");
     else if (percent >= 0) snprintf(status, size, "Copying the picked file (%d%%)...", percent);
     else snprintf(status, size, "Copying the picked file...");
+}
+
+void player_app_content_import_end(PlayerApp *app, bool cancelled) {
+    if (!app) return;
+    app->content_import_notice[0] = '\0';
+    if (cancelled && !app->inspecting_game.disc_id[0] &&
+        (app->active_view == VIEW_SUPPORTED_TITLE || app->active_view == VIEW_EXPERIMENTAL_TITLE ||
+         app->active_view == VIEW_UNSUPPORTED_TITLE)) {
+        player_app_set_view(app, VIEW_LIBRARY);
+    }
 }
 
 bool player_app_content_import_matches(const PlayerApp *app, const char *path) {

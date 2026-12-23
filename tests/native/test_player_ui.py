@@ -12723,6 +12723,73 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual((frames[-1]["next_route"], frames[-1]["view"]), ("2", "library"),
                          "the game's page stays as it was")
 
+    # A game's page, then an error card over it whose Choose another disc opens the picker (#4917).
+    PICK_FROM_GAME_PAGE = ("WAIT_MS=1000", "KEY_RETURN", "WAIT_MS=300", "DROP_FILE=gone.iso",
+                           "WAIT_VIEW=error,5000", "WAIT_LAID_OUT=5000", "KEY_RETURN", "WAIT_MS=200")
+    IMPORT_CANCEL = str(0x4804)
+
+    def content_env(self, scratch: Path, **extra: str) -> dict[str, str]:
+        """Android's document provider for a regression run: the files in `scratch`, by name."""
+        return {"NK_UI_TEST_ANDROID_TITLE": "1", "NK_UI_TEST_CONTENT_DIR": str(scratch),
+                "NK_UI_TEST_PAGE_TEXT": "1", **extra}
+
+    @staticmethod
+    def page_texts(run: dict[str, object]) -> list[str]:
+        return [" ".join(text.split()) for text in re.findall(
+            r"^\[PLAYER_UI_TEST\] page_text (.*)$", str(run["stdout"]), re.MULTILINE)]
+
+    def test_a_copy_started_from_a_games_page_shows_there_and_can_be_canceled(self) -> None:
+        """#4917: the picker opened over a game's page copies the picked document; that page says
+        so while it runs, with Cancel copying, which ends it and stays on the page.
+        Failing before: the page showed nothing until the copy ended."""
+        with tempfile.TemporaryDirectory(prefix=".picked-document-", dir=ROOT) as tmp:
+            scratch = Path(tmp)
+            (scratch / "hold").write_bytes(b"")
+            (scratch / "new.iso").write_bytes(b"synthetic")
+            run = self.run_player(
+                "library", (*self.PICK_FROM_GAME_PAGE,
+                            "PICK_FILE=content://nk.test/document/new.iso", "WAIT_MS=300",
+                            "WAIT_LAID_OUT=5000", "KEY_DOWN", "WAIT_MS=100", "KEY_RETURN",
+                            "WAIT_MS=300", "WAIT_LAID_OUT=5000"),
+                wait_background=True, library_titles=1, timeout=120.0,
+                env_extra=self.content_env(scratch, NK_UI_TEST_CONTENT_HOLD=str(scratch / "hold")))
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        texts = self.page_texts(run)
+        self.assertTrue(any("Copying the picked file..." in text and "CANCEL COPYING" in text.upper()
+                            for text in texts), texts[-3:])
+        self.assertIn(("2", self.IMPORT_CANCEL),
+                      [(frame["next_route"], frame["next_focus"]) for frame in frames])
+        self.assertEqual((frames[-1]["view"], frames[-1]["next_route"]), ("library", "2"))
+        self.assertNotIn("Copying the picked file", texts[-1], "Cancel copying ends the copy")
+
+    def test_add_to_library_opens_the_new_games_page(self) -> None:
+        """#4917: a disc picked over another game's page is added from its card; the new game's page
+        opens, and Back goes to the library. Back on the card returns to the page it came from.
+        Failing before: Add to library went back to the other game's page."""
+        sys.path.insert(0, str(ROOT / "tools"))
+        from test_iso_parity import create_test_iso
+
+        with tempfile.TemporaryDirectory(prefix=".picked-document-", dir=ROOT) as tmp:
+            scratch = Path(tmp)
+            create_test_iso(scratch / "new.iso", disc_id="TEST00002", title="New Game",
+                            volume_id="TEST00001")
+            picked = (*self.PICK_FROM_GAME_PAGE, "PICK_FILE=content://nk.test/document/new.iso",
+                      "WAIT_VIEW=supported,15000", "WAIT_LAID_OUT=5000")
+            for answer, expected in ((("KEY_RETURN",), ("2", "TEST00002")),
+                                     (("KEY_RETURN", "WAIT_MS=300", "WAIT_LAID_OUT=5000",
+                                       "KEY_ESCAPE"), ("1", "TEST00002")),
+                                     (("KEY_ESCAPE",), ("2", "SCAL00000"))):
+                with self.subTest(answer=answer):
+                    run = self.run_player(
+                        "library", (*picked, *answer, "WAIT_MS=300", "WAIT_LAID_OUT=5000"),
+                        wait_background=True, library_titles=1, timeout=120.0,
+                        env_extra=self.content_env(scratch))
+                    frames = run["frames"]
+                    assert isinstance(frames, list)
+                    self.assertEqual((frames[-1]["next_route"], frames[-1]["selected_disc"]),
+                                     expected, run["stderr"])
+
     # The title page's ENHANCEMENTS card (player_ui_nk.h), as the frame records print them.
     TITLE_PLAY_MODE = str(0x200A)
     TITLE_PLAY_OPTIONS = str(0x200B)

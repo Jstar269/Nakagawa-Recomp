@@ -131,7 +131,7 @@ On an empty library, use the setup wizard:
 **If the library already lists games**, open **Add a disc image you own** and choose **Choose a disc image**.
 On an empty library you can use the **Choose a disc image** button instead. You can also drop the `.iso` onto either
 library view. On **Game found**, check the title and **UCUS98701**, then choose **Add to library**. On a fresh copy
-of this supported disc the player opens **Copying the game's files**, then returns to the library.
+of this supported disc the player opens **Copying the game's files** first. Then the game's page opens.
 
 The player finds the game from the disc's `PARAM.SFO` and decrypts the game's encrypted program files from your own
 disc, on your PC. You do not need to extract the ISO or supply an `EBOOT.elf` for this disc. If it names a file it
@@ -141,7 +141,8 @@ ZIP checksum in section 2.
 
 ## 6. Build, play and use the controls
 
-1. Open the game's card. If the button reads **Checking build**, wait for the check to finish.
+1. Open the game's page: choose its card, if the page isn't open yet. If the button reads **Checking build**,
+   wait for the check to finish.
 2. Choose **Build game** or **Rebuild game**, whichever the game's page offers. If it already offers **Play**,
    skip the build.
 3. If you started a build, wait for it to finish. Choose **Play** when available.

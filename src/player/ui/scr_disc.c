@@ -114,7 +114,7 @@ PlayerUiAction player_ui_screen_disc(NkUi *ui, const PlayerUiDiscModel *model) {
             marker = FLOW_MARK_DIAMOND;
             badge = NK_UI_STR(DISC_CHECKING_BADGE);
             tone = theme->accent_dark;
-            lead = NK_UI_STR(DISC_CHECKING_DETAILS);
+            if (model->import_line == NULL) lead = NK_UI_STR(DISC_CHECKING_DETAILS);
             break;
         case PLAYER_UI_DISC_SUPPORTED:
             lead = model->build_unavailable ? NK_UI_STR(DISC_SUPPORTED_DETAILS_DEVICE)
@@ -210,6 +210,9 @@ PlayerUiAction player_ui_screen_disc(NkUi *ui, const PlayerUiDiscModel *model) {
            gives the room to its reason there. */
         disc_rows(ui, model, inner, height >= 680.0f ? 2 : 1);
     }
+    if (scr_import_line(ui, model->import_line, inner)) {
+        result = action(PLAYER_UI_ACTION_CANCEL_IMPORT, 0u, PLAYER_UI_PRIMARY_NONE);
+    }
     const char *note = "";
     char copy_note[192];
     if (model->kind == PLAYER_UI_DISC_SUPPORTED || model->kind == PLAYER_UI_DISC_UNTESTED) {
@@ -233,7 +236,9 @@ PlayerUiAction player_ui_screen_disc(NkUi *ui, const PlayerUiDiscModel *model) {
         if (nk_ui_begin_container(ui, DISC_ID_TEXT + 0x40u, &row, NULL)) {
             switch (model->kind) {
                 case PLAYER_UI_DISC_CHECKING:
-                    if (nk_ui_button(ui, PLAYER_UI_ID_DISC_PRIMARY, NK_UI_STR(DISC_CANCEL), 0u)) {
+                    /* A copy has its own Cancel, on its line. */
+                    if (model->import_line == NULL &&
+                        nk_ui_button(ui, PLAYER_UI_ID_DISC_PRIMARY, NK_UI_STR(DISC_CANCEL), 0u)) {
                         result = disc_op(PLAYER_UI_DISC_BACK);
                     }
                     break;

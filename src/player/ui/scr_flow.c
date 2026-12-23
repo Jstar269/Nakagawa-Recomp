@@ -21,6 +21,27 @@
 
 #define INPUT_GUIDE_LEAD NK_UI_STR(FLOW_INPUT_GUIDE_LEAD)
 
+/* A picked file being copied (#4917): its progress and Cancel, the same on every page the picker
+   opens from; true when Cancel was chosen. Never the default focus, so a second Enter from the
+   picker does not stop the copy. */
+bool scr_import_line(NkUi *ui, const char *line, float width) {
+    NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(), NK_UI_SPACE_3);
+    NkUiTextStyle text = nk_ui_type(NK_UI_TYPE_BODY_S, nk_ui_theme(ui)->paper);
+    const char *label = NK_UI_STR(WIZARD_CANCEL_COPY);
+    const uint32_t flags = NK_UI_BUTTON_SMALL | NK_UI_BUTTON_NOT_DEFAULT;
+    bool chosen;
+    if (line == NULL || line[0] == '\0') return false;
+    row.align_y = NK_UI_ALIGN_CENTER;
+    if (!nk_ui_begin_container(ui, FLOW_ID_IMPORT, &row, NULL)) return false;
+    nk_ui_text(ui, FLOW_ID_IMPORT_TEXT,
+               nk_ui_text_clamp(ui, line, &text,
+                                width - nk_ui_button_width(ui, label, flags) - NK_UI_SPACE_3, 2),
+               &text);
+    chosen = nk_ui_button(ui, PLAYER_UI_ID_IMPORT_CANCEL, label, flags);
+    nk_ui_end_container(ui);
+    return chosen;
+}
+
 bool scr_input_guide_present(const PlayerUiInputGuide *guide) {
     return guide != NULL && guide->file_count > 0u;
 }

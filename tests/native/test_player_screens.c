@@ -483,6 +483,7 @@ static NkHostKind g_notices_host = NK_HOST_WINDOWS;
 /* The window size the game-found and Settings cases lay out for. */
 static float g_flow_width = 1280.0f;
 static float g_flow_height = 800.0f;
+static const char *g_flow_import_line; /* a picked file's running copy (#4917) */
 /* The text size flow_case_layout lays a case out at (NkUiViewport.text_size_pct). */
 static int g_flow_text_size_pct = 100;
 /* FLOW_PAGE_TITLE_ACE with Play mode in its ENHANCEMENTS card instead of beside PLAY, as
@@ -578,6 +579,7 @@ static PlayerUiAction draw_disc_case(NkUi *ui, FlowCase which) {
     disc.iso_path = "C:/synthetic/Showcase/TEST00007.iso";
     disc.logical_width = g_flow_width;
     disc.logical_height = g_flow_height;
+    disc.import_line = g_flow_import_line;
     switch (which) {
         case FLOW_DISC_CHECKING: disc.kind = PLAYER_UI_DISC_CHECKING; count = 0u; break;
         case FLOW_DISC_SUPPORTED:
@@ -1223,6 +1225,7 @@ static PlayerUiAction draw_wizard_case(NkUi *ui, FlowCase which) {
     wizard.logical_height = g_flow_height;
     wizard.disc_id = "TEST00007";
     wizard.title_name = "Synthetic Showcase Scene";
+    wizard.import_line = g_flow_import_line;
     switch (which) {
         case FLOW_WIZ_CHOOSE:
             wizard.step = 2;
@@ -4555,6 +4558,73 @@ static void test_input_guides(void) {
                   "with no files listed the page keeps its refusal and Open folder");
             nk_ui_destroy(ui);
         }
+    }
+}
+
+/* #4917: a picked file's copy says the same on every page the picker opens from, with a Cancel
+   that is never the default focus: a second Enter from the picker must not stop the copy. */
+static void test_picked_file_copy_line(void) {
+    static char dump[CASE_DUMP_CAP];
+    static const char line[] = "Copying the picked file (42%)...";
+    static const FlowCase pages[] = {FLOW_DISC_CHECKING, FLOW_DISC_UNSUPPORTED, FLOW_DISC_BLOCKED,
+                                     FLOW_WIZ_CHOOSE, FLOW_WIZ_CHOSEN};
+    PlayerUiTitle titles[1] = {k_titles[1]};
+    PlayerUiLibraryModel library;
+    PlayerUiTitleModel title;
+    g_flow_import_line = line;
+    for (size_t i = 0u; i < sizeof(pages) / sizeof(pages[0]); ++i) {
+        CHECK(activate_flow_button(PLAYER_UI_ID_IMPORT_CANCEL, pages[i]).kind ==
+                  PLAYER_UI_ACTION_CANCEL_IMPORT, "Cancel copying stops the copy");
+        CHECK(flow_case_fits(pages[i], 960, 540, dump, sizeof(dump)) && strstr(dump, line) != NULL &&
+                  strstr(dump, "\"CANCEL COPYING\"") != NULL,
+              "the card shows the copy and its Cancel at 960 x 540");
+    }
+    CHECK(dump_flow_case(FLOW_DISC_CHECKING, dump, sizeof(dump)) &&
+              strstr(dump, "\"CANCEL\"") == NULL,
+          "a card that waits for the copy has one Cancel");
+    g_flow_import_line = NULL;
+    CHECK(activate_flow_button(PLAYER_UI_ID_IMPORT_CANCEL, FLOW_DISC_UNSUPPORTED).kind ==
+              PLAYER_UI_ACTION_NONE, "with no copy there is no Cancel copying");
+    memset(&library, 0, sizeof(library));
+    library.titles = titles;
+    library.title_count = 1u;
+    library.columns = 4u;
+    library.page_size = 8u;
+    library.logical_width = 1280.0f;
+    library.logical_height = 800.0f;
+    library.import_line = line;
+    CHECK(activate_library_button(PLAYER_UI_ID_IMPORT_CANCEL, &library).kind ==
+              PLAYER_UI_ACTION_CANCEL_IMPORT, "the library's Cancel copying");
+    memset(&title, 0, sizeof(title));
+    title.title = &titles[0];
+    title.logical_width = 1280.0f;
+    title.logical_height = 800.0f;
+    title.import_line = line;
+    CHECK(activate_title_button(PLAYER_UI_ID_IMPORT_CANCEL, &title).kind ==
+              PLAYER_UI_ACTION_CANCEL_IMPORT, "a game's page has Cancel copying");
+    for (int page = 0; page < 2; ++page) {
+        NkUiConfig config;
+        NkUiTextBackend text = screen_test_text_backend();
+        NkUi *ui;
+        memset(&config, 0, sizeof(config));
+        config.host = NK_UI_HOST_LAUNCHER;
+        config.text = &text;
+        ui = screen_ui_create(&config);
+        CHECK(ui != NULL, "create the page with a copy");
+        if (ui == NULL) return;
+        set_test_viewport(ui, 1280, 800);
+        for (int frame = 0; frame < 2; ++frame) {
+            nk_ui_begin(ui, 0.0);
+            if (page == 0) (void)player_ui_screen_library(ui, &library);
+            else (void)player_ui_screen_title(ui, &title);
+            (void)end_frame(ui);
+        }
+        (void)dump_frame(ui, dump, sizeof(dump));
+        CHECK(strstr(dump, line) != NULL && strstr(dump, "\"CANCEL COPYING\"") != NULL,
+              page == 0 ? "the library shows the copy" : "a game's page shows the copy");
+        CHECK(nk_ui_focused(ui) != PLAYER_UI_ID_IMPORT_CANCEL,
+              "Cancel copying is not the default focus");
+        nk_ui_destroy(ui);
     }
 }
 
@@ -22122,6 +22192,7 @@ int main(int argc, char **argv) {
     test_plain_cards();
     test_disc_cards();
     test_input_guides();
+    test_picked_file_copy_line();
     test_settings_pages();
     test_settings_notice_on_every_page();
     test_cheat_db_page_draws_its_status();
