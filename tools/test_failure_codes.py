@@ -128,6 +128,16 @@ def _c_function(relative: str, name: str) -> str:
     return _c_body((ROOT / relative).read_text(encoding="utf-8"), name, relative)
 
 
+def _c_block(text: str, start: int) -> str:
+    """The braced block that opens at or after ``start``."""
+    depth = 0
+    for index in range(text.index("{", start), len(text)):
+        depth += {"{": 1, "}": -1}.get(text[index], 0)
+        if depth == 0:
+            return text[start:index + 1]
+    raise AssertionError("unbalanced block")
+
+
 def _c_body(text: str, name: str, relative: str) -> str:
     start = re.search(rf"^[A-Za-z_][\w \t*]*\b{re.escape(name)}\s*\([^;{{]*\)\s*\{{", text, re.M)
     assert start, f"{name} not found in {relative}"
@@ -1177,6 +1187,34 @@ class StopBoundaryTests(unittest.TestCase):
         for name, issue in recorded.items():
             self.assertEqual(boundaries["names"][name]["issue"], int(issue), name)
         self.assertEqual(prefixes, set(boundaries["prefixes"]))
+
+
+class BuildToolsStorageTests(unittest.TestCase):
+    """#5411: the build tools download calls the disk full only when the system said so."""
+
+    SOURCE = "src/player/package_builder.c"
+
+    def test_disk_full_is_raised_only_from_the_systems_own_error(self) -> None:
+        text = (ROOT / self.SOURCE).read_text(encoding="utf-8")
+        helper = _c_function(self.SOURCE, "prereq_storage_failure")
+        self.assertRegex(helper, r'if \(nk_platform_os_error_is_disk_full\(os_error\)\) \{\s*'
+                                 r'if \(code && code_size\) snprintf\(code, code_size, "DISK_FULL"\);')
+        self.assertEqual(helper.count('"DISK_FULL"'), 1)
+        self.assertEqual(text.count('"DISK_FULL"'), 1,
+                         "every other branch hands its OS error to prereq_storage_failure")
+
+    def test_every_save_and_folder_failure_hands_over_its_os_error(self) -> None:
+        # The close failure and the Windows Python folders are not reached by the Linux tests.
+        download = _c_function(self.SOURCE, "package_builder_download_verified")
+        for call in ('nk_fopen_utf8(partial_path, "wb");', "if (fwrite(",
+                     "if (fflush(partial_file) != 0)", "if (fclose(partial_file) != 0)"):
+            with self.subTest(call=call):
+                self.assertRegex(download, r"nk_platform_clear_stream_error\(\);\s*(?:partial_file = )?"
+                                           + re.escape(call))
+        self.assertEqual(download.count("nk_platform_last_stream_error()"), 4)
+        text = (ROOT / self.SOURCE).read_text(encoding="utf-8")
+        start = text.index("static DWORD WINAPI bootstrap_python_thread(")
+        self.assertEqual(_c_block(text, start).count("prereq_make_folder("), 3)
 
 
 class LiveCodeTests(unittest.TestCase):

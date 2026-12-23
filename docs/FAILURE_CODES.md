@@ -429,8 +429,8 @@ Do not rename, remove or rewrite modules in the original image.
 | `DISC_IMPORT_FAILED` | player | The launcher could not copy the picked Android document into its library. The message names the cause. |
 | `DISC_PATH_TOO_LONG` | player | The disc image picked in the file picker, or dropped alone on the window, is in a folder too deep to read, so it was not added. |
 | `DISC_PICKER_FAILED` | player | The file picker for a disc image could not open, whichever button or key opened it (such as **Choose a disc image** or **Choose an .iso file**). The card's details give the system's reason. Nothing was added. |
-| `DISK_FULL` | player | The disk is full. |
-| `DISK_WRITE_FAILED` | player | The Python runtime's staging folder could not be prepared, or its files could not be moved into app data. |
+| `DISK_FULL` | player | The system reported that the disk is full while a file or folder was being saved. |
+| `DISK_WRITE_FAILED` | player | A folder or file for the build tools could not be made or written, or the Python runtime could not be prepared or moved into app data. When the system gave a reason, the message includes it. |
 | `ERROR_UNKNOWN` | player | The player raised an error without a code. This is a defect in the player. |
 | `FACTORY_RESET_BUSY` | player | Factory reset has to wait for a running operation. |
 | `FACTORY_RESET_FAILED` | player | Factory reset did not finish. |
