@@ -133,8 +133,8 @@ int nk_rename_noreplace_utf8(const char *from, const char *to) {
     /* A file system without hard links (FAT, some network shares): the kernel's no-replace rename. */
     if (syscall(SYS_renameat2, AT_FDCWD, from, AT_FDCWD, to, NK_RENAME_NOREPLACE) == 0) return 0;
     if (errno == EEXIST) return 1;
-    /* A kernel or file system without the flag answers with one of these (network and shared
-       folders, 9p, some of Android's storage); any other refusal is about the names (#5565). */
+    /* A kernel or file system without the flag answers with one of these (NFS, 9p, some FUSE file
+       systems and some of Android's storage); any other refusal is about the names (#5565). */
     if (errno != EINVAL && errno != ENOSYS && errno != EOPNOTSUPP) return -1;
 #endif
     return rename_folder_noreplace(from, to);
