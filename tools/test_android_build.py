@@ -640,8 +640,12 @@ _SAVE_TREE_PROBE = r"""
         }
         public SaveTree.OpenFile open(String id) throws IOException {
             if (id.equals("a")) return new SaveTree.OpenFile(new java.io.ByteArrayInputStream(new byte[]{1, 2}), 2);
-            if (id.equals("b")) return new SaveTree.OpenFile(new java.io.ByteArrayInputStream(new byte[0]), 0);
-            if (mode.equals("denied")) throw new SecurityException("unavailable");
+            if (id.equals("b") || id.equals("e")) {
+                return new SaveTree.OpenFile(new java.io.ByteArrayInputStream(new byte[0]), 0);
+            }
+            if (mode.equals("denied")) {
+                throw new SecurityException("Permission Denial: opening content://docs/tree/primary%3AJane%20Doe/x");
+            }
             assert id.equals("opaque:123/456");
             byte[] contents = mode.equals("changed") ? new byte[]{3, 4, 5, 6} : new byte[]{3, 4, 5};
             InputStream input = new java.io.ByteArrayInputStream(contents) {
@@ -668,7 +672,32 @@ _SAVE_TREE_PROBE = r"""
         }
     }
 
+    static final class Log {
+        static final java.util.List<String> lines = new java.util.ArrayList<>();
+        static synchronized void w(String tag, String text) { lines.add(text); }
+    }
+
+    // Which check refused the save, as the player's card reads it (#4872).
+    static String check(String mode) {
+        switch (mode) {
+            case "root": return "folder-name";
+            case "missing": return "param-sfo";
+            case "invalid": return "file-name";
+            case "depth": case "count": case "bytes": return "too-large";
+            case "short": case "long": case "descriptor": case "conflict": case "changed": return "changed";
+            default: return "read";
+        }
+    }
+
     public static void main(String[] args) throws Exception {
+        // The log keeps why, never a picked document's address or folders.
+        assert NakagawaHost.reason(new IOException("Missing PARAM.SFO")).equals("IOException: Missing PARAM.SFO");
+        assert NakagawaHost.reason(new IOException()).equals("IOException");
+        for (String address : new String[]{"content://docs/tree/primary%3AJane%20Doe", "primary:Jane Doe/save",
+                                           "/storage/emulated/0/Jane Doe", "Jane%20Doe"}) {
+            String logged = NakagawaHost.reason(new IOException("Missing file for " + address + " at x"));
+            assert logged.equals("IOException: Missing file for (address left out)") : logged;
+        }
         Cursor cursor = new Cursor();
         for (long size : new long[]{3, -1}) {
             cursor.flags = 0;
@@ -684,7 +713,8 @@ _SAVE_TREE_PROBE = r"""
         for (String mode : new String[]{"root", "missing", "listing", "duplicate", "invalid", "cycle",
                                        "short", "long", "denied", "close", "depth", "count", "bytes",
                                        "descriptor", "conflict", "changed", "cancel", "late", "ok"}) {
-            SaveTree tree = new SaveTree(mode.equals("depth") ? 1 : 2, mode.equals("count") ? 3 : 4,
+            SaveTree tree = new SaveTree(mode.equals("depth") ? 1 : 2, mode.equals("count") ? 3
+                                         : mode.matches("duplicate|invalid|cycle") ? 5 : 4,
                                          mode.equals("bytes") ? 4 : mode.equals("ok") ? 5 : 6);
             assert tree.poll() == null;
             tree.prepare(new Provider(mode, tree), inbox);
@@ -704,7 +734,10 @@ _SAVE_TREE_PROBE = r"""
             } else if (mode.equals("cancel") || mode.equals("late")) {
                 assert tree.poll() == null : mode;
             } else {
-                assert "unreadable".equals(tree.poll()) : mode;
+                assert ("unreadable:" + check(mode)).equals(tree.poll()) : mode + " " + tree.poll();
+                String logged = Log.lines.get(Log.lines.size() - 1);
+                assert logged.startsWith("SAVE_NOT_COPIED check=" + check(mode) + " ") : logged;
+                assert !logged.contains("Jane") && !logged.contains("content:") : logged;
             }
             assert tree.cancel() == null : mode;
             assert !inbox.exists() || inbox.list().length == 0 : mode;
@@ -1499,6 +1532,33 @@ class AndroidAppContractTests(unittest.TestCase):
         self.assertIn('"saveFolder"', host)
         self.assertIn("NK_ZIP_MAX_TOTAL_BYTES", host)
 
+    def test_android_failures_reach_the_log_and_the_player(self) -> None:
+        """#4872: the data folder's failure is logged with its exception, the launcher asks Android
+        for Vulkan 1.1 before the native library reads its variables, and the player knows every
+        check Add a save can name and both exit codes of the title's process."""
+        java = ANDROID / "app/src/main/java/io/github/jstar269/nakagawa"
+        host = (java / "NakagawaHost.java").read_text(encoding="utf-8")
+        launcher = (java / "LauncherActivity.java").read_text(encoding="utf-8")
+        title = (java / "TitleActivity.java").read_text(encoding="utf-8")
+        state = (ROOT / "src/player/player_state.c").read_text(encoding="utf-8")
+        self.assertIn('Log.e(TAG, "DATA_FOLDER_NOT_CREATED " + data, e);', host)
+        manifest = (ANDROID / "app/src/main/AndroidManifest.xml").read_text(encoding="utf-8")
+        version = re.search(r"VULKAN_1_1 = (0x[0-9a-f]+);", host)
+        assert version is not None
+        self.assertIn(f'android.hardware.vulkan.version" android:version="{version.group(1)}"', manifest)
+        name = "NK_ANDROID_VULKAN_1_1"
+        self.assertLess(launcher.index(f'NakagawaHost.setenv("{name}", NakagawaHost.vulkanAnswer(this));'),
+                        launcher.index("super.onCreate(savedInstanceState);"))
+        self.assertIn(f'getenv("{name}")', (ROOT / "src/player/main.c").read_text(encoding="utf-8"))
+        checks = set(re.findall(r'Refused\("([a-z-]+)"', launcher))
+        checks |= set(re.findall(r'failed\("unreadable:([a-z-]+)"\)', launcher)) - {"read"}
+        body = state[state.index("void player_app_save_copy_failed("):]
+        known = set(re.findall(r'\{"([a-z-]+)", NK_UI_STR\(', body[:body.index("\n}")]))
+        self.assertEqual(checks, known)
+        for constant, code in (("EXIT_REFUSED", "126"), ("EXIT_NOT_STARTED", "127")):
+            self.assertIn(f"static final int {constant} = {code};", title)
+            self.assertIn(f"exit_code == {code} ? NK_UI_STR(ERROR_EXIT_", state)
+
     def test_save_tree_staging_and_cancellation(self) -> None:
         """Run the launcher's actual copy worker with an offline, opaque-ID document provider."""
         home = os.environ.get("JAVA_HOME", "")
@@ -1516,7 +1576,14 @@ class AndroidAppContractTests(unittest.TestCase):
         entry = launcher[entry_start:launcher.index("\n        }", entry_start) + 10]
         pool_start = launcher.index("    private static ExecutorService saveWorkers()")
         pool = launcher[pool_start:launcher.index("\n    }", pool_start) + 6]
-        probe = "\n".join(imports) + "\nclass SaveProbe {\n" + worker + entry + pool + _SAVE_TREE_PROBE
+        host = (ANDROID / "app/src/main/java/io/github/jstar269/nakagawa/NakagawaHost.java"
+                ).read_text(encoding="utf-8")
+        address = re.search(r"    private static final Pattern ADDRESS = .*;\n", host)
+        assert address is not None
+        stub = ("    static final class NakagawaHost {\n    static final String TAG = \"test\";\n" + address.group(0)
+                + _java_method(host, "    static String reason(Throwable failure)") + "\n    }\n")
+        imports += ["import java.util.regex.Matcher;", "import java.util.regex.Pattern;"]
+        probe = "\n".join(imports) + "\nclass SaveProbe {\n" + worker + entry + pool + stub + _SAVE_TREE_PROBE
         with tempfile.TemporaryDirectory(prefix="save-tree-") as directory:
             source = Path(directory) / "SaveProbe.java"
             source.write_text(probe, encoding="utf-8")
@@ -3904,12 +3971,14 @@ public final class TitleLibraryProbe {
             return;
         }
         if (args[0].equals("--write-status")) {
-            boolean recorded = TitleLibrary.writeStatus(args[1], Integer.parseInt(args[2]));
+            boolean recorded = TitleLibrary.writeStatus(args[1], Integer.parseInt(args[2]),
+                e -> System.out.println(e.getClass().getSimpleName()));
             System.out.println(recorded ? "RECORDED" : "FAILED");
             return;
         }
         for (int i = 2; i < args.length; i++) {
-            TitleLibrary.Choice choice = TitleLibrary.resolve(args[i], args[0], args[1]);
+            TitleLibrary.Choice choice = TitleLibrary.resolve(args[i], args[0], args[1],
+                e -> System.err.println("FAILURE " + e.getClass().getSimpleName() + " " + e.getMessage()));
             System.out.println(choice == null ? "REFUSED" : choice.path + "|" + choice.bundledName);
         }
     }
@@ -3992,6 +4061,17 @@ class AndroidTitleLibraryTests(unittest.TestCase):
         self.assertEqual(self._resolve("nk_title_demo", "libnk_title_demo.so",
                                        (self.lib / "libnk_title_demo.so").as_posix()),
                          [bundled, bundled, bundled])
+
+    def test_a_library_that_cannot_be_looked_at_says_why(self) -> None:
+        """#4872: the exception behind a refusal reaches the caller, which logs it.
+        Failing before: resolve dropped it, and the log had only that the library was refused."""
+        missing = self.files / "Nakagawa" / "packages" / "gone" / "libgone.so"
+        run = subprocess.run([*self.java, self.lib.as_posix(), self.files.as_posix(), missing.as_posix(),
+                              "nk_title_demo"], check=True, capture_output=True, text=True, timeout=120)
+        self.assertEqual(run.stdout.splitlines()[0], "REFUSED")
+        failures = [line for line in run.stderr.splitlines() if line.startswith("FAILURE ")]
+        self.assertEqual(len(failures), 1, run.stderr)
+        self.assertRegex(failures[0], r"^FAILURE \w+Exception .*libgone\.so")
 
     def test_a_built_title_loads_by_its_path_in_the_files_folder(self) -> None:
         built = self.files / "Nakagawa" / "packages" / "ULUS00000" / "libULUS00000.so"
@@ -4233,7 +4313,7 @@ class AndroidTitleLibraryTests(unittest.TestCase):
         self.assertEqual(left.read_text(encoding="ascii"), "7\n")
         bad = folder / "title-launch-1-2.exit"
         (folder / "title-launch-1-2.exit.tmp").mkdir()   # the temporary file cannot be written
-        self.assertEqual(self._probe("--write-status", str(bad), "126"), ["FAILED"])
+        self.assertEqual(self._probe("--write-status", str(bad), "126"), ["FileAlreadyExistsException", "FAILED"])
         self.assertFalse(os.path.lexists(bad), "a failed write must not be renamed into place")
 
     def test_a_status_is_never_written_through_a_link(self) -> None:
@@ -4256,7 +4336,8 @@ class AndroidTitleLibraryTests(unittest.TestCase):
         source = (ANDROID / "app" / "src" / "main" / "java" / "io" / "github" / "jstar269" /
                   "nakagawa" / "TitleActivity.java").read_text(encoding="utf-8")
         self.assertIn("TitleLibrary.resolve(\n                    library, "
-                      "getApplicationInfo().nativeLibraryDir, getFilesDir().getPath());", source)
+                      "getApplicationInfo().nativeLibraryDir, getFilesDir().getPath(),\n"
+                      "                    e -> Log.e(NakagawaHost.TAG, ", source)
         self.assertRegex(source, r"if \(choice == null\) \{[^}]*endProcess\(EXIT_REFUSED\);")
         self.assertIn("static final int EXIT_REFUSED = 126;", source)
         self.assertIn("Process.killProcess(Process.myPid());", source)
@@ -4294,7 +4375,7 @@ class AndroidTitleLibraryTests(unittest.TestCase):
         self.assertLess(source.index("TitleLibrary.bootEventsFile(log, cache) == null"), logged)
         self.assertIn('String cache = new File(NakagawaHost.dataDir(this), "cache").getPath();', source)
         # The exit status is written only through TitleLibrary.writeStatus.
-        self.assertIn("TitleLibrary.writeStatus(mExitFile, status)", source)
+        self.assertIn("TitleLibrary.writeStatus(mExitFile, status,", source)
         self.assertNotIn("renameTo(", source)
 
     def test_a_start_that_ends_early_is_not_started_again(self) -> None:
@@ -4305,7 +4386,7 @@ class AndroidTitleLibraryTests(unittest.TestCase):
         source = (ANDROID / "app" / "src" / "main" / "java" / "io" / "github" / "jstar269" / "nakagawa"
                   / "TitleActivity.java").read_text(encoding="utf-8")
         body = _java_method(source, "    private void endProcess(int status)")
-        steps = [body.index(step) for step in ("TitleLibrary.writeStatus(mExitFile, status)", "\n        finish();",
+        steps = [body.index(step) for step in ("TitleLibrary.writeStatus(mExitFile, status,", "\n        finish();",
                                                "Process.killProcess(Process.myPid());", "System.exit(status);")]
         self.assertEqual(steps, sorted(steps))
         for call in ("Process.killProcess(", "System.exit("):

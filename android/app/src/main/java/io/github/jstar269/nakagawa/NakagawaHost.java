@@ -34,11 +34,14 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.RandomAccessFile;
 import java.nio.channels.FileChannel;
+import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * What the native code needs from Android before it starts, shared by both activities.
@@ -257,6 +260,40 @@ final class NakagawaHost {
                 });
     }
 
+    /** The start of an address or a path: a word with a colon inside it, a slash or an escape. */
+    private static final Pattern ADDRESS = Pattern.compile("\\S*(?::\\S|[/\\\\%])");
+
+    /**
+     * Why something failed, for the log (#4872): the exception's kind and its message, cut before
+     * the first address or path. A document provider's message can name the picked document, whose
+     * address and folders can hold a person's name.
+     */
+    static String reason(Throwable failure) {
+        String kind = failure.getClass().getSimpleName();
+        String message = failure.getMessage();
+        if (message == null) return kind;
+        Matcher address = ADDRESS.matcher(message);
+        return kind + ": " + (address.find()
+            ? message.substring(0, address.start()) + "(address left out)" : message);
+    }
+
+    /** Vulkan 1.1.0 as android.hardware.vulkan.version gives it (AndroidManifest.xml). */
+    private static final int VULKAN_1_1 = 0x401000;
+
+    /**
+     * NK_ANDROID_VULKAN_1_1 for the player (#4872): "1" when Android lists Vulkan 1.1 or newer, "0"
+     * when it does not, "" when it gives no answer, which the player says nothing about.
+     */
+    static String vulkanAnswer(Context context) {
+        try {
+            return context.getPackageManager().hasSystemFeature(
+                PackageManager.FEATURE_VULKAN_HARDWARE_VERSION, VULKAN_1_1) ? "1" : "0";
+        } catch (RuntimeException e) {
+            Log.w(TAG, "VULKAN_VERSION_UNKNOWN", e);
+            return "";
+        }
+    }
+
     /** The user data folder. Every host names it Nakagawa, with the same layout inside. */
     static File dataDir(Context context) {
         return new File(context.getFilesDir(), "Nakagawa");
@@ -303,7 +340,14 @@ final class NakagawaHost {
     static void prepare(Context context) {
         File data = dataDir(context);
         File app = appDir(context);
-        if (!data.isDirectory() && !data.mkdirs()) Log.e(TAG, "cannot create " + data);
+        if (!data.isDirectory()) {
+            try {
+                Files.createDirectories(data.toPath());
+            } catch (IOException | RuntimeException e) {
+                // The app's own folder, never a document's address.
+                Log.e(TAG, "DATA_FOLDER_NOT_CREATED " + data, e);
+            }
+        }
         setenv("NK_ANDROID_DATA_DIR", data.getAbsolutePath());
         setenv("NK_ANDROID_APP_DIR", app.getAbsolutePath());
         setenv("NK_ANDROID_NATIVE_LIB_DIR", context.getApplicationInfo().nativeLibraryDir);

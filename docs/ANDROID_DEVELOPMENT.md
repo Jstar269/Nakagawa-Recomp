@@ -140,7 +140,7 @@ title screen measured ran at about 12 frames per second; gameplay speed remains 
   folder (`TitleLibrary.java`); it refuses any other library, and its process ends with exit
   status 126. A library that does not start (SDL cannot load it, or it has no
   `nk_android_title_main`) ends the process with exit status 127, so the player never waits for
-  a run that did not begin.
+  a run that did not begin. The card's details name both codes (`player_early_exit_details`).
 
 ## Online play (Experimental)
 
@@ -1361,7 +1361,9 @@ Wi-Fi multicast, which #5103 also names, are not declared: nothing uses them yet
   (`src/rt/gpu_sdl3vk/sdl3vk.c`) and its shaders are SPIR-V 1.3 (`tools/shader_embed.py`), and
   outside Windows `gui_init` (`src/rt/gui.c`) has no other presenter. Without Vulkan 1.1 the
   launcher, drawn by SDL's renderer, still opens, but a game it starts stops before it runs, named
-  `window-unavailable` ([`FAILURE_CODES.md`](FAILURE_CODES.md)); a title started straight through
+  `window-unavailable` ([`FAILURE_CODES.md`](FAILURE_CODES.md)). `LauncherActivity` asks Android for
+  the feature (`NK_ANDROID_VULKAN_1_1`), so the game's page and that stop's card can say that the
+  device has no Vulkan 1.1 (#4872); a title started straight through
   `TitleActivity`, without the launcher's `SR_WINDOW_REQUIRED=1`, runs with no picture. Android does
   not check `uses-feature` when an APK is installed directly; a store that filters by features,
   such as Google Play, does not offer the app to a device without hardware Vulkan 1.1. No

@@ -103,7 +103,8 @@ public class LauncherActivity extends SDLActivity {
                 }
             }
         } catch (RuntimeException failure) {
-            Log.w(NakagawaHost.TAG, "Optional document metadata is unavailable");
+            Log.w(NakagawaHost.TAG, "Optional document metadata is unavailable: "
+                    + NakagawaHost.reason(failure));
         }
         return metadata;
     }
@@ -123,6 +124,17 @@ public class LauncherActivity extends SDLActivity {
             OpenFile(InputStream stream, long length) {
                 super(stream);
                 this.length = length;
+            }
+        }
+
+        /** A check that refused the save, by the word the player's card goes by
+         * (player_app_save_copy_failed in src/player/player_state.c). Any other failure is "read". */
+        static final class Refused extends IOException {
+            final String check;
+
+            Refused(String check, String message) {
+                super(message);
+                this.check = check;
             }
         }
 
@@ -200,14 +212,20 @@ public class LauncherActivity extends SDLActivity {
                 check();
                 Entry root = source.root();
                 if (!root.directory || root.name == null || !root.name.matches("[A-Za-z0-9_-]{1,64}")) {
-                    throw new IOException("Select one save folder");
+                    throw new Refused("folder-name", "Select one save folder");
                 }
                 seen.add(root.id);
-                Files.createDirectories(inbox.toPath());
-                work = Files.createTempDirectory(inbox.toPath(), "pick-").toFile();
+                try {
+                    Files.createDirectories(inbox.toPath());
+                    work = Files.createTempDirectory(inbox.toPath(), "pick-").toFile();
+                } catch (IOException e) {
+                    throw storage(e);
+                }
                 File save = new File(work, root.name);
                 copyDirectory(source, root, save, 1);
-                if (!new File(save, "PARAM.SFO").isFile()) throw new IOException("Missing PARAM.SFO");
+                if (!new File(save, "PARAM.SFO").isFile()) {
+                    throw new Refused("param-sfo", "Missing PARAM.SFO");
+                }
                 synchronized (this) {
                     check();
                     prepared = work;
@@ -215,23 +233,37 @@ public class LauncherActivity extends SDLActivity {
                     work = null;
                 }
             } catch (IOException | RuntimeException e) {
-                failed("unreadable");
+                if (!cancelled) {
+                    String check = e instanceof Refused ? ((Refused) e).check : "read";
+                    Log.w(NakagawaHost.TAG, "SAVE_NOT_COPIED check=" + check + " "
+                            + NakagawaHost.reason(e));
+                    failed("unreadable:" + check);
+                }
             } finally {
                 if (work != null) remove(work);
             }
         }
 
+        private static Refused storage(IOException e) {
+            Refused refused = new Refused("storage", "Cannot write the copy: " + e.getMessage());
+            refused.initCause(e);
+            return refused;
+        }
+
         private void copyDirectory(Source source, Entry parent, File folder, int depth) throws IOException {
             check();
-            if (depth > maxDepth || !folder.mkdir()) throw new IOException("Cannot create save folder");
+            if (depth > maxDepth) throw new Refused("too-large", "Too many folders in one another");
+            if (!folder.mkdir()) throw new Refused("storage", "Cannot create save folder");
             source.children(parent.id, entry -> {
                 check();
                 String name = entry.name;
-                if (--remainingEntries < 0 || !seen.add(entry.id) || name == null || name.isEmpty()
+                if (--remainingEntries < 0) throw new Refused("too-large", "Too many save entries");
+                if (!seen.add(entry.id)) throw new IOException("Save entry listed twice");
+                if (name == null || name.isEmpty()
                         || name.equals(".") || name.equals("..") || name.indexOf('/') >= 0
                         || name.indexOf('\\') >= 0 || name.indexOf('\0') >= 0
                         || !StandardCharsets.UTF_8.newEncoder().canEncode(name)) {
-                    throw new IOException("Invalid save entry");
+                    throw new Refused("file-name", "Invalid save entry");
                 }
                 File child = new File(folder, name);
                 if (entry.directory) copyDirectory(source, entry, child, depth + 1);
@@ -240,7 +272,7 @@ public class LauncherActivity extends SDLActivity {
         }
 
         private void copyFile(Source source, Entry entry, File file) throws IOException {
-            if (entry.size > remainingBytes) throw new IOException("Save too large");
+            if (entry.size > remainingBytes) throw new Refused("too-large", "Save too large");
             MessageDigest digest;
             try {
                 digest = MessageDigest.getInstance("SHA-256");
@@ -252,23 +284,28 @@ public class LauncherActivity extends SDLActivity {
                  OutputStream out = Files.newOutputStream(file.toPath(), StandardOpenOption.CREATE_NEW)) {
                 if (in == null) throw new IOException("Cannot open document");
                 if (in.length >= 0 && entry.size >= 0 && in.length != entry.size) {
-                    throw new IOException("Document length changed");
+                    throw new Refused("changed", "Document length changed");
                 }
                 long expected = in.length >= 0 ? in.length : entry.size;
-                if (expected > remainingBytes) throw new IOException("Save too large");
+                if (expected > remainingBytes) throw new Refused("too-large", "Save too large");
                 reading = in;
                 check();
                 for (int n; (n = in.read(buffer)) != -1;) {
                     check();
-                    if (n <= 0 || n > remainingBytes || (expected >= 0 && n > expected - count)) {
-                        throw new IOException("Unexpected save size");
+                    if (n > remainingBytes) throw new Refused("too-large", "Save too large");
+                    if (n <= 0 || (expected >= 0 && n > expected - count)) {
+                        throw new Refused("changed", "Unexpected save size");
                     }
                     count += n;
                     remainingBytes -= n;
-                    out.write(buffer, 0, n);
+                    try {
+                        out.write(buffer, 0, n);
+                    } catch (IOException e) {
+                        throw storage(e);
+                    }
                     digest.update(buffer, 0, n);
                 }
-                if (expected >= 0 && expected != count) throw new IOException("Incomplete document");
+                if (expected >= 0 && expected != count) throw new Refused("changed", "Incomplete document");
             } finally {
                 reading = null;
             }
@@ -279,7 +316,7 @@ public class LauncherActivity extends SDLActivity {
                     digest.update(buffer, 0, n);
                 }
             }
-            if (!MessageDigest.isEqual(received, digest.digest())) throw new IOException("Incomplete save copy");
+            if (!MessageDigest.isEqual(received, digest.digest())) throw new Refused("storage", "Incomplete save copy");
             // The save's date, which the game's list shows and sorts by (#5559).
             if (entry.modified > 0) file.setLastModified(entry.modified);
         }
@@ -323,7 +360,7 @@ public class LauncherActivity extends SDLActivity {
             String mime = cursor.getString(cursor.getColumnIndexOrThrow(Document.COLUMN_MIME_TYPE));
             int flags = cursor.getColumnIndexOrThrow(Document.COLUMN_FLAGS);
             if (cursor.isNull(flags) || (cursor.getInt(flags) & Document.FLAG_PARTIAL) != 0) {
-                throw new IOException("Document is not complete");
+                throw new SaveTree.Refused("changed", "Document is not complete");
             }
             if (id == null || id.isEmpty() || mime == null || mime.isEmpty()) {
                 throw new IOException("Missing document metadata");
@@ -426,7 +463,8 @@ public class LauncherActivity extends SDLActivity {
                         signal.cancel();
                     });
                 } catch (RejectedExecutionException busy) {
-                    Log.w(NakagawaHost.TAG, "Save providers are still cancelling");
+                    Log.w(NakagawaHost.TAG, "Save providers are still cancelling: "
+                            + NakagawaHost.reason(busy));
                 }
             }
         }
@@ -449,6 +487,7 @@ public class LauncherActivity extends SDLActivity {
                 request.awaitingResult = true;
                 startActivityForResult(pick, request.code);
             } catch (RuntimeException failure) {
+                Log.w(NakagawaHost.TAG, "SAVE_PICKER_FAILED " + NakagawaHost.reason(failure));
                 request.awaitingResult = false;
                 request.copy.failed("unavailable");
             }
@@ -485,7 +524,8 @@ public class LauncherActivity extends SDLActivity {
                 if (resultCode == RESULT_CANCELED || sCurrent != this) {
                     request.copy.failed("cancelled");
                 } else if (resultCode != RESULT_OK || data == null || data.getData() == null) {
-                    request.copy.failed("unreadable");
+                    Log.w(NakagawaHost.TAG, "SAVE_PICKER_NO_FOLDER result=" + resultCode);
+                    request.copy.failed("unreadable:read");
                 } else {
                     SaveDocuments documents = new SaveDocuments(getApplicationContext().getContentResolver(),
                             data.getData(), request.signal);
@@ -494,7 +534,8 @@ public class LauncherActivity extends SDLActivity {
                         sSaveCopies.execute(() -> request.copy.prepare(documents, inbox));
                         request.copying = true;
                     } catch (RejectedExecutionException busy) {
-                        request.copy.failed("unreadable");
+                        Log.w(NakagawaHost.TAG, "SAVE_COPY_BUSY " + NakagawaHost.reason(busy));
+                        request.copy.failed("unreadable:busy");
                     }
                 }
                 return;
@@ -650,6 +691,7 @@ public class LauncherActivity extends SDLActivity {
         File packageInbox = getExternalFilesDir("package-import");
         NakagawaHost.setenv("NK_ANDROID_PACKAGE_INBOX",
                 packageInbox == null ? "" : packageInbox.getAbsolutePath());
+        NakagawaHost.setenv("NK_ANDROID_VULKAN_1_1", NakagawaHost.vulkanAnswer(this));
         // SDL's onCreate reports the path of the start's data as a dropped file, and the player would
         // open it. A file comes in through the launcher's own pickers only (onActivityResult), so the
         // data is dropped first. SDL reads it nowhere else.

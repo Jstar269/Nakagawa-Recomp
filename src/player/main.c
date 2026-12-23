@@ -1159,6 +1159,9 @@ static void player_poll_save_tree(PlayerUiNk *ui, PlayerApp *app) {
         s_save_prepared = true;
         return;
     }
+    char check[32];
+    (void)snprintf(check, sizeof(check), "%.31s",
+                   result == PLAYER_SAVE_UNREADABLE ? app->saves_picked : "");
     player_release_save_folder();
     player_ui_nk_cancel_save_pick(ui, app);
     if (result == PLAYER_SAVE_UNAVAILABLE) {
@@ -1166,10 +1169,7 @@ static void player_poll_save_tree(PlayerUiNk *ui, PlayerApp *app) {
                              "Android couldn't open the folder picker. Choose Back and try "
                              "Add a save again. No save was added.", "Back", app->active_view);
     } else if (result == PLAYER_SAVE_UNREADABLE) {
-        player_app_set_error(app, "SAVES_ADD_FAILED", "Save not added",
-                             "Nakagawa couldn't read the whole save. Choose Back and pick one "
-                             "save folder that contains PARAM.SFO. Check that its files are "
-                             "available and that there's room to copy them.", "Back", app->active_view);
+        player_app_save_copy_failed(app, check);
     }
 }
 
@@ -8093,6 +8093,8 @@ static void player_note_data_layout(PlayerApp *app) {
 static void player_run_init(PlayerRun *run) {
     memset(run, 0, sizeof(*run));
     player_app_init(&run->app);
+    run->app.vulkan_missing =
+        player_vulkan_missing(nk_platform_host_kind(), getenv("NK_ANDROID_VULKAN_1_1"));
     run->app.news_available = player_ui_test_news_transport() != NULL ||
                               package_builder_native_transport() != NULL;
     snprintf(run->app.player_version, sizeof(run->app.player_version), "%s", NK_PLAYER_VERSION);

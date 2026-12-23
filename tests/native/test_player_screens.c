@@ -20362,6 +20362,14 @@ static void test_host_words_on_android(void) {
     CHECK(strstr(dump, "Built for this device and ready to play.") != NULL &&
               strstr(dump, "this PC") == NULL,
           "on Android a ready package is built for this device");
+    CHECK(!dump_says(dump, "Vulkan"), "a game's page says nothing about Vulkan unless Android did");
+    /* #4872: no Vulkan 1.1. The page says so and PLAY stays. */
+    title.vulkan_missing = true;
+    (void)android_fonts_frame(ui, &title, NULL, 0u, dump, sizeof(dump));
+    CHECK(dump_says(dump, "This device can't run games yet: it needs Vulkan 1.1.") &&
+              strstr(dump, "\"PLAY\"") != NULL,
+          "a game's page says that the device has no Vulkan 1.1");
+    title.vulkan_missing = false;
     title.host = NK_HOST_WINDOWS;
     nk_ui_begin(ui, 0.0);
     (void)player_ui_screen_title(ui, &title);

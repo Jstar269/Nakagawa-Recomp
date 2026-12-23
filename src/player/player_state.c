@@ -8009,6 +8009,22 @@ const char *player_runtime_stop_feature(const char *boundary) {
     return "a system feature";
 }
 
+bool player_vulkan_missing(NkHostKind host, const char *answer) {
+    return host == NK_HOST_ANDROID && answer && strcmp(answer, "0") == 0;
+}
+
+void player_early_exit_details(NkHostKind host, int exit_code, uint64_t elapsed_ms, char *out,
+                               size_t out_size) {
+    /* Elsewhere a program's own 126 and 127 mean nothing the player knows. */
+    const char *meaning = host != NK_HOST_ANDROID ? ""
+                          : exit_code == 126 ? NK_UI_STR(ERROR_EXIT_FILES_REFUSED)
+                          : exit_code == 127 ? NK_UI_STR(ERROR_EXIT_LIBRARY_NOT_LOADED)
+                                             : "";
+    if (!out || out_size == 0u) return;
+    snprintf(out, out_size, "%s%sExit code %d after %llu ms.", meaning, meaning[0] ? " " : "",
+             exit_code, (unsigned long long)elapsed_ms);
+}
+
 void player_app_set_game_stop_error(PlayerApp *app, const char *code,
                                     const char *boundary, unsigned int issue,
                                     int exit_code, uint64_t elapsed_ms,
@@ -8057,7 +8073,8 @@ void player_app_set_game_stop_error(PlayerApp *app, const char *code,
            gui_window_unavailable_stop). The card says what to check; the cause is in the log,
            whose path the card shows. */
         player_app_set_error(app, code, NK_UI_STR(ERROR_WINDOW_UNAVAILABLE_TITLE),
-                             NK_UI_STR(ERROR_WINDOW_UNAVAILABLE_MESSAGE),
+                             app->vulkan_missing ? NK_UI_STR(ERROR_NO_VULKAN)
+                                                 : NK_UI_STR(ERROR_WINDOW_UNAVAILABLE_MESSAGE),
                              NK_UI_STR(ERROR_BACK_TO_LIBRARY), VIEW_LIBRARY);
         snprintf(app->last_error.boundary_text, sizeof(app->last_error.boundary_text),
                  NK_UI_STR(ERROR_WINDOW_UNAVAILABLE_REASON_FORMAT), where);
@@ -8123,8 +8140,8 @@ void player_app_set_game_stop_error(PlayerApp *app, const char *code,
                              "again. If it keeps happening, use Copy details and include the "
                              "report when you ask for help.",
                              "Back to library", VIEW_LIBRARY);
-        snprintf(app->last_error.details, sizeof(app->last_error.details),
-                 "Exit code %d after %llu ms.", exit_code, (unsigned long long)elapsed_ms);
+        player_early_exit_details(nk_platform_host_kind(), exit_code, elapsed_ms,
+                                  app->last_error.details, sizeof(app->last_error.details));
     } else if (strcmp(code, "RUNTIME_START_TIMEOUT") == 0) {
         player_app_set_error(app, code, "Game couldn't start",
                              "The game didn't start, so it was stopped. Press Restart game to "
@@ -15646,6 +15663,33 @@ void player_app_disc_picker_failed(PlayerApp *app, const char *reason) {
     fprintf(stderr, "[PLAYER] DISC_PICKER_FAILED: the file picker could not open: %s\n", why);
     player_app_set_error_with_details(app, "DISC_PICKER_FAILED", NK_UI_STR(DISC_PICKER_FAILED_TITLE),
                                       NK_UI_STR(DISC_PICKER_FAILED_BODY), why, "Back",
+                                      app->active_view == VIEW_ERROR ? VIEW_LIBRARY
+                                                                     : app->active_view);
+}
+
+void player_app_save_copy_failed(PlayerApp *app, const char *check) {
+    static const struct { const char *check; const char *message; } reasons[] = {
+        {"folder-name", NK_UI_STR(ERROR_SAVE_FOLDER)},
+        {"param-sfo", NK_UI_STR(ERROR_SAVE_NO_PARAM_SFO)},
+        {"too-large", NK_UI_STR(ERROR_SAVE_TOO_LARGE)},
+        {"file-name", NK_UI_STR(ERROR_SAVE_FILE_NAME)},
+        {"changed", NK_UI_STR(ERROR_SAVE_CHANGED)},
+        {"storage", NK_UI_STR(ERROR_SAVE_NO_ROOM)},
+        {"busy", NK_UI_STR(ERROR_SAVE_BUSY)},
+    };
+    const char *message = NK_UI_STR(ERROR_SAVE_UNREADABLE);
+    const char *known = "read";
+    char details[64];
+    if (!app) return;
+    for (size_t i = 0; check && i < sizeof(reasons) / sizeof(reasons[0]); ++i) {
+        if (strcmp(check, reasons[i].check) == 0) {
+            message = reasons[i].message;
+            known = reasons[i].check;
+        }
+    }
+    snprintf(details, sizeof(details), "Failed check: %s.", known);
+    player_app_set_error_with_details(app, "SAVES_ADD_FAILED", NK_UI_STR(ERROR_SAVE_NOT_ADDED),
+                                      message, details, "Back",
                                       app->active_view == VIEW_ERROR ? VIEW_LIBRARY
                                                                      : app->active_view);
 }

@@ -1632,6 +1632,7 @@ struct PlayerApp {
      * player wrote it), or an empty string. Shown on the Library screen. */
     char library_notice[192];
     bool save_backup_failed;   /* one library notice for the latest launch */
+    bool vulkan_missing;       /* Android says it has no Vulkan 1.1 (player_vulkan_missing) */
     /* The earlier data folders of a Linux or macOS install are in use and the new one exists too
      * (#324, nk_data_layout_notice): both named, for the whole run, or an empty string. Shown on
      * the Library screen. */
@@ -2349,6 +2350,14 @@ const char *player_runtime_stop_feature(const char *boundary);
    launcher stopped a child that wrote no boot event in time; elapsed_ms is how
    long it waited). The raw boundary and the exit code go into the details,
    never the headline. */
+/* True when Android answered that it has no Vulkan 1.1, which every game needs there (#4872).
+   `answer` is NK_ANDROID_VULKAN_1_1 from the launcher: "1", "0", or empty or NULL when the device
+   gave no answer, which says nothing. */
+bool player_vulkan_missing(NkHostKind host, const char *answer);
+/* The details of a game that ended while it started: its exit code, and on Android what the
+   title's process meant by it (EXIT_REFUSED and EXIT_NOT_STARTED in TitleActivity.java). */
+void player_early_exit_details(NkHostKind host, int exit_code, uint64_t elapsed_ms, char *out,
+                               size_t out_size);
 void player_app_set_game_stop_error(PlayerApp *app, const char *code,
                                     const char *boundary, unsigned int issue,
                                     int exit_code, uint64_t elapsed_ms,
@@ -3357,6 +3366,10 @@ void player_app_pick_dropped(PlayerApp *app, PlayerPickKind kind, const char *wh
 /* The disc picker could not open (#5055): a card says so, with `reason` (SDL's error, or empty)
    in its details, and returns to the screen that asked. */
 void player_app_disc_picker_failed(PlayerApp *app, const char *reason);
+/* Add a save on Android copied no save (#4872): a card says which check refused it. `check` is the
+   launcher's word for it (SaveTree in LauncherActivity.java), named in the details too; an empty
+   or unknown one says that the save could not be read. */
+void player_app_save_copy_failed(PlayerApp *app, const char *check);
 /* A request began: whatever an older one left is dropped, and only `serial` may answer. True when
    a held reply was dropped by it (the caller reports that with player_app_pick_dropped). */
 bool player_pick_reply_begin(PlayerPickReply *reply, unsigned serial);

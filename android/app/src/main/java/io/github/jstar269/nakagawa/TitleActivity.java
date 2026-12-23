@@ -91,7 +91,8 @@ public class TitleActivity extends SDLActivity {
         }
         if (library != null) {
             TitleLibrary.Choice choice = TitleLibrary.resolve(
-                    library, getApplicationInfo().nativeLibraryDir, getFilesDir().getPath());
+                    library, getApplicationInfo().nativeLibraryDir, getFilesDir().getPath(),
+                    e -> Log.e(NakagawaHost.TAG, "TITLE_ACTIVITY could not read library " + library, e));
             if (choice == null) {
                 Log.e(NakagawaHost.TAG, "TITLE_ACTIVITY refused library " + library
                         + ": not a library the APK ships nor one built in the app's files folder");
@@ -220,7 +221,8 @@ public class TitleActivity extends SDLActivity {
      * would only refuse again, without end, over the launcher and its message (#5484).
      */
     private void endProcess(int status) {
-        if (mExitFile != null && !TitleLibrary.writeStatus(mExitFile, status)) {
+        if (mExitFile != null && !TitleLibrary.writeStatus(mExitFile, status,
+                e -> Log.e(NakagawaHost.TAG, "TITLE_ACTIVITY could not write " + mExitFile, e))) {
             Log.e(NakagawaHost.TAG, "TITLE_ACTIVITY could not record the exit status " + status
                     + " in " + mExitFile);
         }

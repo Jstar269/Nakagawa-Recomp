@@ -14777,6 +14777,61 @@ static void test_disc_picker_failure_shows_a_card(void) {
     free(app);
 }
 
+/* #4872: Add a save on Android says which check refused the folder, in its sentence and its details,
+ * and goes back to the screen that asked. A word this player does not know, or none, reads as a save
+ * that could not be read, and is not shown.
+ *
+ * Failing before: one card for every cause (player_app_save_copy_failed did not exist). */
+static void test_save_copy_failure_names_its_check(void) {
+    printf("[PLAYER_STATE_TEST] Subtest: Add a save says which check refused the folder\n");
+    fflush(stdout);
+    static const struct { const char *check; const char *says; const char *known; } cases[] = {
+        {"folder-name", "folder of one save", "folder-name"},
+        {"param-sfo", "no PARAM.SFO", "param-sfo"},
+        {"too-large", "more than Nakagawa can copy", "too-large"},
+        {"file-name", "has a name Nakagawa can't use", "file-name"},
+        {"changed", "wasn't complete", "changed"},
+        {"storage", "free space", "storage"},
+        {"busy", "earlier copy", "busy"},
+        {"read", "couldn't read the whole save", "read"},
+        {"", "couldn't read the whole save", "read"},
+        {"content://someone", "couldn't read the whole save", "read"},
+        {NULL, "couldn't read the whole save", "read"},
+    };
+    PlayerApp *app = (PlayerApp *)calloc(1, sizeof(PlayerApp));
+    assert(app != NULL);
+    for (size_t i = 0u; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        char details[64];
+        app->active_view = VIEW_LIBRARY;
+        player_app_save_copy_failed(app, cases[i].check);
+        assert(app->active_view == VIEW_ERROR && app->last_error.return_view == VIEW_LIBRARY);
+        assert(strcmp(app->last_error.error_code, "SAVES_ADD_FAILED") == 0);
+        assert(strcmp(app->last_error.title, "Save not added") == 0);
+        assert(strstr(app->last_error.message, cases[i].says) != NULL);
+        snprintf(details, sizeof(details), "Failed check: %s.", cases[i].known);
+        assert(strcmp(app->last_error.details, details) == 0);
+    }
+    free(app);
+}
+
+/* #4872: the exit codes the title's process gives on Android are named in the details; another
+ * system's 126 and 127, and any other code, stay a number.
+ *
+ * Failing before: the details had the number only (player_early_exit_details did not exist). */
+static void test_early_exit_details_name_android_codes(void) {
+    printf("[PLAYER_STATE_TEST] Subtest: an early exit's details name Android's codes\n");
+    fflush(stdout);
+    char out[128];
+    player_early_exit_details(NK_HOST_ANDROID, 126, 300u, out, sizeof(out));
+    assert(strcmp(out, "The game's files were refused. Exit code 126 after 300 ms.") == 0);
+    player_early_exit_details(NK_HOST_ANDROID, 127, 300u, out, sizeof(out));
+    assert(strcmp(out, "The game's library didn't load. Exit code 127 after 300 ms.") == 0);
+    player_early_exit_details(NK_HOST_ANDROID, 1, 300u, out, sizeof(out));
+    assert(strcmp(out, "Exit code 1 after 300 ms.") == 0);
+    player_early_exit_details(NK_HOST_LINUX, 127, 300u, out, sizeof(out));
+    assert(strcmp(out, "Exit code 127 after 300 ms.") == 0);
+}
+
 /* #3781: a stray argument or an unknown option the launcher ignores is named in the Library's
  * notice and the log. A control or bidirectional character in it is shown as '?': an escape
  * sequence cannot recolour the console, and a right-to-left override cannot make "exe.iso" read
@@ -19210,6 +19265,20 @@ static void test_homebrew_stop_cards_name_their_limit(void) {
     assert(strcmp(app->last_error.stop_boundary, "window-unavailable") == 0);
     assert(app->last_error.retry == PLAYER_ERROR_RETRY_RESTART_GAME);
     assert(player_error_offers_report(&app->last_error));
+
+    /* #4872: where Android says it has no Vulkan 1.1 the same stop names that. Only Android's own
+       "no" counts: no answer says nothing, and no other system is asked. */
+    assert(player_vulkan_missing(NK_HOST_ANDROID, "0"));
+    assert(!player_vulkan_missing(NK_HOST_ANDROID, "1"));
+    assert(!player_vulkan_missing(NK_HOST_ANDROID, ""));
+    assert(!player_vulkan_missing(NK_HOST_ANDROID, NULL));
+    assert(!player_vulkan_missing(NK_HOST_LINUX, "0"));
+    app->vulkan_missing = true;
+    player_app_set_game_stop_error(app, "RUNTIME_SEMANTIC_BOUNDARY", "window-unavailable", 0u,
+                                   2, 300u, "ULUS10041", NULL);
+    assert(strcmp(app->last_error.message,
+                  "This device can't run games yet: it needs Vulkan 1.1.") == 0);
+    assert(strcmp(app->last_error.stop_boundary, "window-unavailable") == 0);
     free(app);
 }
 
@@ -28741,7 +28810,22 @@ static void test_content_uri_bounds(void) {
 
     options.max_bytes = 2;
     assert(!test_content_uri_copy(dir, "Too big.iso", &stream, &options, path, sha, error));
-    assert(strstr(error, "supported import limit"));
+    assert(strcmp(error, "That file is over 2 bytes. Nakagawa can't copy files that big. "
+                         "Choose a smaller one.") == 0);
+    /* #4872: a size the provider gives is refused before a byte is read, and the card names the
+       limit from the import's own maximum.
+       Failing before: "larger than the supported import limit", with no number. */
+    static const struct { uint64_t max; const char *limit; } limits[] = {
+        {2ULL * 1024 * 1024 * 1024, "over 2 GB."}, {64ULL * 1024 * 1024, "over 64 MB."},
+        {1536ULL * 1024 * 1024, "over 1536 MB."}, {2ULL * 1024 * 1024 + 512u * 1024, "over 2.50 MB."},
+    };
+    for (size_t i = 0; i < sizeof(limits) / sizeof(limits[0]); ++i) {
+        PlayerStageImportOptions known = { .max_bytes = limits[i].max,
+                                           .expected_bytes = (int64_t)limits[i].max + 1 };
+        stream.pos = 0;
+        assert(!test_content_uri_copy(dir, "Known.iso", &stream, &known, path, sha, error));
+        assert(stream.pos == 0 && strstr(error, limits[i].limit) && strstr(error, "Choose a smaller"));
+    }
     stream.pos = stream.len;
     assert(!test_content_uri_copy(dir, "Empty.iso", &stream, &options, path, sha, error));
     assert(strstr(error, "empty"));
@@ -33327,6 +33411,8 @@ int main(int argc, char **argv) {
     test_library_notices_all_fit();
     test_single_instance_per_data_folder();
     test_disc_picker_failure_shows_a_card();
+    test_save_copy_failure_names_its_check();
+    test_early_exit_details_name_android_codes();
     test_ignored_argument_text_is_shown_visibly();
     test_second_start_says_what_it_did_not_do();
     test_build_identity_matches_the_python_digest();

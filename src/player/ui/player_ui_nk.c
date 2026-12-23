@@ -6264,6 +6264,7 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
 #endif
             const bool can_build = title_page_can_build_here(model.host);
             model.build_unavailable = !can_build;
+            model.vulkan_missing = app->vulkan_missing;
             /* The page plays this game's own startup clip (player_ui_snd0.h). */
             player->snd0_index = (size_t)index;
             if (can_build && !app->launch_pending && !app->is_game_running &&
