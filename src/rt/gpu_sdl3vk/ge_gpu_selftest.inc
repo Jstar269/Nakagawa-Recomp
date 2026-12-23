@@ -7672,7 +7672,7 @@ static int coherence_run_points(void) {
  * compares the pictures; `fell` is how many primitives the GPU path must hand to ge.c for `reason`,
  * and it may hand over no others. ge.c's own picture is checked against the PSP's rule in
  * ge-cpu-profile-validate-selftest (projected_texture, declared_size). */
-#define TXC_TEX   0x08800000u
+#define TXC_TEX   0x08400000u
 #define TXC_CLUT  0x08300000u
 #define TXC_VERTS 0x08310000u
 #define TXC_FB    0x04140000u
@@ -7770,7 +7770,7 @@ static int txc_cell(const char *name, const TxcCell *c, uint8_t *gpu, uint8_t *s
     const uint32_t bytes = FB_W * FB_H * 4u;
     unsigned long long fell[GEGPU_FALLBACK_REASONS], other = 0, mine = 0;
     txc_texture(c);
-    sr_gpu_vram_dirty(TXC_TEX, 4u << 20);
+    sr_gpu_vram_dirty(TXC_TEX, 1u << 20);
     memcpy(fell, s_fallback_sw_prims, sizeof fell);
     if (ctp_run(TXC_FB, 3u, txc_list(c), 1, gpu) == GEGPU_SYNC_FAILED) return 0;
     for (int r = 0; r < GEGPU_FALLBACK_REASONS; r++) {
