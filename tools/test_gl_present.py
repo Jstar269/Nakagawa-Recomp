@@ -370,6 +370,54 @@ GE_SHADER_HARNESS = r'''/* ---- the GL side: the GE's own shader on a 512 x 272 
 #define FB_ADDR 0x04044000u
 #define ZB_ADDR 0x04110000u
 
+/* The GL values the harness uses, the same in OpenGL 3.3 core and OpenGL ES 3.0. */
+#define GE_GL_TRIANGLES 0x0004u
+#define GE_GL_NEVER 0x0200u
+#define GE_GL_LESS 0x0201u
+#define GE_GL_EQUAL 0x0202u
+#define GE_GL_LEQUAL 0x0203u
+#define GE_GL_GREATER 0x0204u
+#define GE_GL_NOTEQUAL 0x0205u
+#define GE_GL_GEQUAL 0x0206u
+#define GE_GL_ALWAYS 0x0207u
+#define GE_GL_CULL_FACE 0x0B44u
+#define GE_GL_DEPTH_TEST 0x0B71u
+#define GE_GL_DITHER 0x0BD0u
+#define GE_GL_SCISSOR_TEST 0x0C11u
+#define GE_GL_UNPACK_ALIGNMENT 0x0CF5u
+#define GE_GL_PACK_ALIGNMENT 0x0D05u
+#define GE_GL_TEXTURE_2D 0x0DE1u
+#define GE_GL_UNSIGNED_BYTE 0x1401u
+#define GE_GL_UNSIGNED_SHORT 0x1403u
+#define GE_GL_FLOAT 0x1406u
+#define GE_GL_DEPTH_COMPONENT 0x1902u
+#define GE_GL_RGBA 0x1908u
+#define GE_GL_RENDERER 0x1F01u
+#define GE_GL_VERSION 0x1F02u
+#define GE_GL_NEAREST 0x2600u
+#define GE_GL_LINEAR 0x2601u
+#define GE_GL_TEXTURE_MAG_FILTER 0x2800u
+#define GE_GL_TEXTURE_MIN_FILTER 0x2801u
+#define GE_GL_TEXTURE_WRAP_S 0x2802u
+#define GE_GL_TEXTURE_WRAP_T 0x2803u
+#define GE_GL_REPEAT 0x2901u
+#define GE_GL_RGBA8 0x8058u
+#define GE_GL_CLAMP_TO_EDGE 0x812Fu
+#define GE_GL_DEPTH_COMPONENT16 0x81A5u
+#define GE_GL_TEXTURE0 0x84C0u
+#define GE_GL_TEXTURE2 0x84C2u
+#define GE_GL_ARRAY_BUFFER 0x8892u
+#define GE_GL_STREAM_DRAW 0x88E0u
+#define GE_GL_UNIFORM_BUFFER 0x8A11u
+#define GE_GL_FRAGMENT_SHADER 0x8B30u
+#define GE_GL_VERTEX_SHADER 0x8B31u
+#define GE_GL_COMPILE_STATUS 0x8B81u
+#define GE_GL_LINK_STATUS 0x8B82u
+#define GE_GL_FRAMEBUFFER_COMPLETE 0x8CD5u
+#define GE_GL_COLOR_ATTACHMENT0 0x8CE0u
+#define GE_GL_DEPTH_ATTACHMENT 0x8D00u
+#define GE_GL_FRAMEBUFFER 0x8D40u
+
 #define GL_LIST(X) \
     X(const unsigned char *, glGetString, (unsigned)) X(unsigned, glGetError, (void)) \
     X(void, glEnable, (unsigned)) X(void, glDisable, (unsigned)) X(void, glViewport, (int, int, int, int)) \
@@ -411,15 +459,15 @@ static unsigned program(const char *vs, const char *fs) {
     int ok = 0;
     char log[1024];
     for (int i = 0; i < 2; i++) {
-        unsigned s = glCreateShader(i ? 0x8B30u : 0x8B31u);
+        unsigned s = glCreateShader(i ? GE_GL_FRAGMENT_SHADER : GE_GL_VERTEX_SHADER);
         glShaderSource(s, 1, &src[i], NULL);
         glCompileShader(s);
-        glGetShaderiv(s, 0x8B81u, &ok);
+        glGetShaderiv(s, GE_GL_COMPILE_STATUS, &ok);
         if (!ok) { log[0] = 0; glGetShaderInfoLog(s, sizeof log, NULL, log); printf("FAIL %s shader: %s\n", i ? "fragment" : "vertex", log); return 0; }
         glAttachShader(p, s);
     }
     glLinkProgram(p);
-    glGetProgramiv(p, 0x8B82u, &ok);
+    glGetProgramiv(p, GE_GL_LINK_STATUS, &ok);
     if (!ok) { log[0] = 0; glGetProgramInfoLog(p, sizeof log, NULL, log); printf("FAIL link: %s\n", log); return 0; }
     return p;
 }
@@ -427,12 +475,12 @@ static unsigned program(const char *vs, const char *fs) {
 static unsigned texture(int internal, int w, int h, unsigned fmt, unsigned type) {
     unsigned t;
     glGenTextures(1, &t);
-    glBindTexture(0x0DE1u, t);
-    glTexImage2D(0x0DE1u, 0, internal, w, h, 0, fmt, type, NULL);
-    glTexParameteri(0x0DE1u, 0x2801u, 0x2600);
-    glTexParameteri(0x0DE1u, 0x2800u, 0x2600);
-    glTexParameteri(0x0DE1u, 0x2802u, 0x812F);
-    glTexParameteri(0x0DE1u, 0x2803u, 0x812F);
+    glBindTexture(GE_GL_TEXTURE_2D, t);
+    glTexImage2D(GE_GL_TEXTURE_2D, 0, internal, w, h, 0, fmt, type, NULL);
+    glTexParameteri(GE_GL_TEXTURE_2D, GE_GL_TEXTURE_MIN_FILTER, GE_GL_NEAREST);
+    glTexParameteri(GE_GL_TEXTURE_2D, GE_GL_TEXTURE_MAG_FILTER, GE_GL_NEAREST);
+    glTexParameteri(GE_GL_TEXTURE_2D, GE_GL_TEXTURE_WRAP_S, GE_GL_CLAMP_TO_EDGE);
+    glTexParameteri(GE_GL_TEXTURE_2D, GE_GL_TEXTURE_WRAP_T, GE_GL_CLAMP_TO_EDGE);
     return t;
 }
 
@@ -441,8 +489,8 @@ static int gl_setup(const char *vs, const char *fs, const char *pvs, const char 
     GL_LIST(X)
 #undef X
     if (!(s_prog = program(vs, fs)) || !(s_pack = program(pvs, pfs))) return 0;
-    glPixelStorei(0x0CF5u, 1);
-    glPixelStorei(0x0D05u, 1);
+    glPixelStorei(GE_GL_UNPACK_ALIGNMENT, 1);
+    glPixelStorei(GE_GL_PACK_ALIGNMENT, 1);
     glUseProgram(s_pack);
     glUniform1i(glGetUniformLocation(s_pack, "depth"), 0);
     glUseProgram(s_prog);
@@ -454,29 +502,29 @@ static int gl_setup(const char *vs, const char *fs, const char *pvs, const char 
     glGenBuffers(1, &s_vbo);
     glGenVertexArrays(1, &s_vao);
     glBindVertexArray(s_vao);
-    glBindBuffer(0x8892u, s_vbo);
+    glBindBuffer(GE_GL_ARRAY_BUFFER, s_vbo);
     static const struct { int n; unsigned type; int norm, off; } at[5] = {
-        { 4, 0x1406u, 0, 0 }, { 2, 0x1406u, 0, 16 }, { 1, 0x1406u, 0, 24 }, { 4, 0x1401u, 1, 28 }, { 4, 0x1406u, 0, 32 } };
+        { 4, GE_GL_FLOAT, 0, 0 }, { 2, GE_GL_FLOAT, 0, 16 }, { 1, GE_GL_FLOAT, 0, 24 }, { 4, GE_GL_UNSIGNED_BYTE, 1, 28 }, { 4, GE_GL_FLOAT, 0, 32 } };
     for (unsigned i = 0; i < 5; i++) {
         glEnableVertexAttribArray(i);
         glVertexAttribPointer(i, at[i].n, at[i].type, (unsigned char)at[i].norm, 48, (const void *)(uintptr_t)at[i].off);
     }
-    glActiveTexture(0x84C0u);
-    s_col = texture(0x8058, FB_W, FB_H, 0x1908u, 0x1401u);
-    s_dep = texture(0x81A5, FB_W, FB_H, 0x1902u, 0x1403u);
-    s_snap = texture(0x8058, FB_W, FB_H, 0x1908u, 0x1401u);
-    s_packed = texture(0x8058, FB_W, FB_H, 0x1908u, 0x1401u);
-    s_tex = texture(0x8058, 1, 1, 0x1908u, 0x1401u);
+    glActiveTexture(GE_GL_TEXTURE0);
+    s_col = texture(GE_GL_RGBA8, FB_W, FB_H, GE_GL_RGBA, GE_GL_UNSIGNED_BYTE);
+    s_dep = texture(GE_GL_DEPTH_COMPONENT16, FB_W, FB_H, GE_GL_DEPTH_COMPONENT, GE_GL_UNSIGNED_SHORT);
+    s_snap = texture(GE_GL_RGBA8, FB_W, FB_H, GE_GL_RGBA, GE_GL_UNSIGNED_BYTE);
+    s_packed = texture(GE_GL_RGBA8, FB_W, FB_H, GE_GL_RGBA, GE_GL_UNSIGNED_BYTE);
+    s_tex = texture(GE_GL_RGBA8, 1, 1, GE_GL_RGBA, GE_GL_UNSIGNED_BYTE);
     glGenFramebuffers(1, &s_fbo_pack);
-    glBindFramebuffer(0x8D40u, s_fbo_pack);
-    glFramebufferTexture2D(0x8D40u, 0x8CE0u, 0x0DE1u, s_packed, 0);
-    if (glCheckFramebufferStatus(0x8D40u) != 0x8CD5u) { printf("FAIL pack framebuffer\n"); return 0; }
+    glBindFramebuffer(GE_GL_FRAMEBUFFER, s_fbo_pack);
+    glFramebufferTexture2D(GE_GL_FRAMEBUFFER, GE_GL_COLOR_ATTACHMENT0, GE_GL_TEXTURE_2D, s_packed, 0);
+    if (glCheckFramebufferStatus(GE_GL_FRAMEBUFFER) != GE_GL_FRAMEBUFFER_COMPLETE) { printf("FAIL pack framebuffer\n"); return 0; }
     glGenFramebuffers(1, &s_fbo);
-    glBindFramebuffer(0x8D40u, s_fbo);
-    glFramebufferTexture2D(0x8D40u, 0x8CE0u, 0x0DE1u, s_col, 0);
-    glFramebufferTexture2D(0x8D40u, 0x8D00u, 0x0DE1u, s_dep, 0);
-    if (glCheckFramebufferStatus(0x8D40u) != 0x8CD5u) { printf("FAIL RGBA8 + D16 framebuffer\n"); return 0; }
-    glDisable(0x0BD0u);                 /* DITHER is on by default */
+    glBindFramebuffer(GE_GL_FRAMEBUFFER, s_fbo);
+    glFramebufferTexture2D(GE_GL_FRAMEBUFFER, GE_GL_COLOR_ATTACHMENT0, GE_GL_TEXTURE_2D, s_col, 0);
+    glFramebufferTexture2D(GE_GL_FRAMEBUFFER, GE_GL_DEPTH_ATTACHMENT, GE_GL_TEXTURE_2D, s_dep, 0);
+    if (glCheckFramebufferStatus(GE_GL_FRAMEBUFFER) != GE_GL_FRAMEBUFFER_COMPLETE) { printf("FAIL RGBA8 + D16 framebuffer\n"); return 0; }
+    glDisable(GE_GL_DITHER);            /* on by default */
     glViewport(0, 0, FB_W, FB_H);       /* row 0 of the image is guest row 0: nothing flips */
     return glGetError() == 0u;
 }
@@ -525,13 +573,13 @@ static void draw(const GlVert *v, int n, int persp, int sprite) {
     pc.bl[2] = (int32_t)(g->stencil_test & 0xFFFFFFu);
     pc.bl[3] = (int32_t)((g->stencil_op & 0x070707u) | ((uint32_t)g->mask_alpha & 0xFFu) << 24);
 
-    glBindBuffer(0x8892u, s_vbo);
-    glBufferData(0x8892u, (ptrdiff_t)n * 48, v, 0x88E0u);
-    glBindBufferBase(0x8A11u, 0, s_ubo);
-    glBufferData(0x8A11u, sizeof pc, &pc, 0x88E0u);
+    glBindBuffer(GE_GL_ARRAY_BUFFER, s_vbo);
+    glBufferData(GE_GL_ARRAY_BUFFER, (ptrdiff_t)n * 48, v, GE_GL_STREAM_DRAW);
+    glBindBufferBase(GE_GL_UNIFORM_BUFFER, 0, s_ubo);
+    glBufferData(GE_GL_UNIFORM_BUFFER, sizeof pc, &pc, GE_GL_STREAM_DRAW);
     if (blend || stencil || logic) {
-        glActiveTexture(0x84C2u);
-        glBindTexture(0x0DE1u, s_snap);
+        glActiveTexture(GE_GL_TEXTURE2);
+        glBindTexture(GE_GL_TEXTURE_2D, s_snap);
         /* only the rows and columns the primitive can reach are read back */
         float x0 = v[0].x, y0 = v[0].y, x1 = x0, y1 = y0;
         for (int i = 1; i < n; i++) {
@@ -539,34 +587,34 @@ static void draw(const GlVert *v, int n, int persp, int sprite) {
         }
         const int ix = (int)fmaxf(x0, 0.0f), iy = (int)fmaxf(y0, 0.0f);
         const int ex = (int)fminf(x1 + 1.0f, (float)FB_W), ey = (int)fminf(y1 + 1.0f, (float)FB_H);
-        if (ex > ix && ey > iy) glCopyTexSubImage2D(0x0DE1u, 0, ix, iy, ix, iy, ex - ix, ey - iy);
+        if (ex > ix && ey > iy) glCopyTexSubImage2D(GE_GL_TEXTURE_2D, 0, ix, iy, ix, iy, ex - ix, ey - iy);
     }
-    glActiveTexture(0x84C0u);
-    glBindTexture(0x0DE1u, s_tex);
+    glActiveTexture(GE_GL_TEXTURE0);
+    glBindTexture(GE_GL_TEXTURE_2D, s_tex);
     if (tex) {
         uint32_t *px = (uint32_t *)malloc((size_t)g->tex_w * (size_t)g->tex_h * 4u);
         ge_decode_tex_rgba(px);
-        glTexImage2D(0x0DE1u, 0, 0x8058, g->tex_w, g->tex_h, 0, 0x1908u, 0x1401u, px);
+        glTexImage2D(GE_GL_TEXTURE_2D, 0, GE_GL_RGBA8, g->tex_w, g->tex_h, 0, GE_GL_RGBA, GE_GL_UNSIGNED_BYTE, px);
         free(px);
-        glTexParameteri(0x0DE1u, 0x2801u, nearest ? 0x2600 : 0x2601);
-        glTexParameteri(0x0DE1u, 0x2800u, nearest ? 0x2600 : 0x2601);
-        glTexParameteri(0x0DE1u, 0x2802u, (g->tex_wrap & 1u) ? 0x812F : 0x2901);
-        glTexParameteri(0x0DE1u, 0x2803u, ((g->tex_wrap >> 8) & 1u) ? 0x812F : 0x2901);
+        glTexParameteri(GE_GL_TEXTURE_2D, GE_GL_TEXTURE_MIN_FILTER, nearest ? GE_GL_NEAREST : GE_GL_LINEAR);
+        glTexParameteri(GE_GL_TEXTURE_2D, GE_GL_TEXTURE_MAG_FILTER, nearest ? GE_GL_NEAREST : GE_GL_LINEAR);
+        glTexParameteri(GE_GL_TEXTURE_2D, GE_GL_TEXTURE_WRAP_S, (g->tex_wrap & 1u) ? GE_GL_CLAMP_TO_EDGE : GE_GL_REPEAT);
+        glTexParameteri(GE_GL_TEXTURE_2D, GE_GL_TEXTURE_WRAP_T, ((g->tex_wrap >> 8) & 1u) ? GE_GL_CLAMP_TO_EDGE : GE_GL_REPEAT);
     }
-    static const unsigned zf[8] = { 0x200u, 0x207u, 0x202u, 0x205u, 0x201u, 0x203u, 0x204u, 0x206u };
+    static const unsigned zf[8] = { GE_GL_NEVER, GE_GL_ALWAYS, GE_GL_EQUAL, GE_GL_NOTEQUAL, GE_GL_LESS, GE_GL_LEQUAL, GE_GL_GREATER, GE_GL_GEQUAL };
     const int zclear = clear && (g->clear_mode & 0x400u) != 0u, ztest = clear ? zclear : g->ztest_enable;
-    if (ztest) glEnable(0x0B71u); else glDisable(0x0B71u);
-    glDepthFunc(clear ? 0x207u : zf[g->ztest & 7u]);
+    if (ztest) glEnable(GE_GL_DEPTH_TEST); else glDisable(GE_GL_DEPTH_TEST);
+    glDepthFunc(clear ? GE_GL_ALWAYS : zf[g->ztest & 7u]);
     glDepthMask((unsigned char)(zclear || (!clear && g->ztest_enable && !g->zwrite_disable)));
     /* ge.c keeps the triangles whose y-down cross product is positive. Row 0 is GL's y = 0, so that
      * is GL's counterclockwise, its default front face. */
-    if (!sprite && g->cull_enable && !clear) glEnable(0x0B44u); else glDisable(0x0B44u);
+    if (!sprite && g->cull_enable && !clear) glEnable(GE_GL_CULL_FACE); else glDisable(GE_GL_CULL_FACE);
     const unsigned char rgb = !clear || (g->clear_mode & 0x100u);
     glColorMask(rgb && !(g->mask_rgb & 0x80u), rgb && !(g->mask_rgb & 0x8000u), rgb && !(g->mask_rgb & 0x800000u),
                 clear ? (g->clear_mode & 0x200u) != 0u : stencil);
-    glEnable(0x0C11u);
+    glEnable(GE_GL_SCISSOR_TEST);
     glScissor(g->scis_x1, g->scis_y1, g->scis_x2 - g->scis_x1 + 1, g->scis_y2 - g->scis_y1 + 1);
-    glDrawArrays(4u, 0, n);
+    glDrawArrays(GE_GL_TRIANGLES, 0, n);
     s_taken++;
 }
 
@@ -661,27 +709,27 @@ static uint32_t s_px[FB_W * FB_H], s_want[FB_W * FB_H], s_wantz[FB_W * FB_H], s_
 static uint16_t s_z[FB_W * FB_H];
 
 static void read_depth(uint32_t *out) {
-    glBindFramebuffer(0x8D40u, s_fbo_pack);
-    glDisable(0x0B71u); glDisable(0x0B44u); glDisable(0x0C11u);
+    glBindFramebuffer(GE_GL_FRAMEBUFFER, s_fbo_pack);
+    glDisable(GE_GL_DEPTH_TEST); glDisable(GE_GL_CULL_FACE); glDisable(GE_GL_SCISSOR_TEST);
     glColorMask(1, 1, 1, 1);
-    glActiveTexture(0x84C0u);
-    glBindTexture(0x0DE1u, s_dep);
+    glActiveTexture(GE_GL_TEXTURE0);
+    glBindTexture(GE_GL_TEXTURE_2D, s_dep);
     glUseProgram(s_pack);
-    glDrawArrays(4u, 0, 3);
+    glDrawArrays(GE_GL_TRIANGLES, 0, 3);
     glUseProgram(s_prog);
-    glReadPixels(0, 0, FB_W, FB_H, 0x1908u, 0x1401u, out);
-    glBindFramebuffer(0x8D40u, s_fbo);
+    glReadPixels(0, 0, FB_W, FB_H, GE_GL_RGBA, GE_GL_UNSIGNED_BYTE, out);
+    glBindFramebuffer(GE_GL_FRAMEBUFFER, s_fbo);
     for (int i = 0; i < FB_W * FB_H; i++) out[i] &= 0xFFFFu;
 }
 static void load_target(void) {
     for (int y = 0; y < FB_H; y++) for (int x = 0; x < FB_W; x++) s_px[y * FB_W + x] = unpack(guest_px(x, y), s_fmt);
     const uint16_t *z = ge_zbuf_ptr();      /* guest depth is not stored row by row: ge.c reads it */
     if (z) memcpy(s_z, z, sizeof s_z);
-    glActiveTexture(0x84C0u);
-    glBindTexture(0x0DE1u, s_col);
-    glTexImage2D(0x0DE1u, 0, 0x8058, FB_W, FB_H, 0, 0x1908u, 0x1401u, s_px);
-    glBindTexture(0x0DE1u, s_dep);
-    glTexImage2D(0x0DE1u, 0, 0x81A5, FB_W, FB_H, 0, 0x1902u, 0x1403u, s_z);
+    glActiveTexture(GE_GL_TEXTURE0);
+    glBindTexture(GE_GL_TEXTURE_2D, s_col);
+    glTexImage2D(GE_GL_TEXTURE_2D, 0, GE_GL_RGBA8, FB_W, FB_H, 0, GE_GL_RGBA, GE_GL_UNSIGNED_BYTE, s_px);
+    glBindTexture(GE_GL_TEXTURE_2D, s_dep);
+    glTexImage2D(GE_GL_TEXTURE_2D, 0, GE_GL_DEPTH_COMPONENT16, FB_W, FB_H, 0, GE_GL_DEPTH_COMPONENT, GE_GL_UNSIGNED_SHORT, s_z);
 }
 static void run_list(void) {
     if (ge_run_list(LIST1, 0) != 0) { printf("FAIL the list did not end\n"); s_fail++; }
@@ -708,7 +756,7 @@ static void cell(const char *api, const char *name, uint32_t salt) {
     s_taken = 0;
     run_list();
     ge_set_gpu_hooks(NULL);
-    glReadPixels(0, 0, FB_W, FB_H, 0x1908u, 0x1401u, s_got);
+    glReadPixels(0, 0, FB_W, FB_H, GE_GL_RGBA, GE_GL_UNSIGNED_BYTE, s_got);
     long changed = 0, differ = 0, zdiffer = 0;
     int most = 0, zmost = 0, first = -1;
     for (int i = 0; i < FB_W * FB_H; i++) {
@@ -938,7 +986,7 @@ int main(int argc, char **argv) {
         for (int i = 0; i < 4; i++) src[i] = slurp(argv[a + 1 + i]);
         ran++;
         if (src[0] && src[1] && src[2] && src[3] && gl_setup(src[0], src[1], src[2], src[3])) {
-            printf("API %s version=[%s] renderer=[%s]\n", argv[a], (const char *)glGetString(0x1F02u), (const char *)glGetString(0x1F01u));
+            printf("API %s version=[%s] renderer=[%s]\n", argv[a], (const char *)glGetString(GE_GL_VERSION), (const char *)glGetString(GE_GL_RENDERER));
             all_cells(argv[a]);
         } else { printf("FAIL %s setup\n", argv[a]); s_fail++; }
         for (int i = 0; i < 4; i++) free(src[i]);
