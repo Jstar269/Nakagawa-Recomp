@@ -8,6 +8,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import copy
+import dataclasses
 from dataclasses import replace
 import hashlib
 import importlib.util
@@ -3108,6 +3109,25 @@ class TestPresenterContract(unittest.TestCase):
             with mock.patch.object(display_generator, "movie_scene", scene(missing, calls)):
                 self.assertEqual(display_generator.movie_scene_mutant(build), 0)
             self.assertIn("DISPLAY_SMOKE_MOVIE_MUTANT status=NOT_RUN", out.getvalue())
+
+    def test_the_display_generator_loads_without_a_sys_modules_entry(self):
+        """Its loaders run it unregistered. Python 3.14's dataclass looks its class's module up in
+        sys.modules and stops when it is not there; 3.15's does not, so the lookup is made here."""
+        real = dataclasses.dataclass
+
+        def strict(cls=None, /, **options):
+            if cls is None:
+                return lambda wrapped: strict(wrapped, **options)
+            self.assertTrue(cls.__module__ in sys.modules,
+                            f"{cls.__qualname__} is a dataclass of an unregistered module")
+            return real(cls, **options)
+
+        spec = importlib.util.spec_from_file_location("display_smoke_unregistered", DISPLAY_GENERATOR_PATH)
+        module = importlib.util.module_from_spec(spec)
+        with mock.patch.object(dataclasses, "dataclass", strict):
+            spec.loader.exec_module(module)
+        self.assertNotIn("display_smoke_unregistered", sys.modules)
+        self.assertEqual(module.ARTIFACT_STEM, display_generator.ARTIFACT_STEM)
 
     def test_ge_scene_judgement_names_each_thing_a_feature_may_not_change(self):
         """What the guest saw, the readbacks, a register or RAM digest, the VBLANK count, a flight event:

@@ -52,7 +52,6 @@ from __future__ import annotations
 import argparse
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
 import ctypes
 import hashlib
 import json
@@ -65,6 +64,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from typing import NamedTuple
 import zlib
 
 
@@ -2016,9 +2016,9 @@ class _NoVulkanGe(RuntimeError):
     """This host has no Vulkan device or window for the GPU GE: the route is NOT_RUN."""
 
 
-@dataclass(frozen=True)
-class _GeSceneRun:
-    """What one run of the GE scene title left."""
+class _GeSceneRun(NamedTuple):
+    """What one run of the GE scene title left. Not a dataclass: this file is loaded without a
+    sys.modules entry, which a dataclass needs on Python 3.14."""
 
     guest: str                    # calls, guest clock and CpuState digest
     picture: str                  # the hash of both framebuffers

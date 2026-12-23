@@ -4446,8 +4446,8 @@ static void test_movie_provenance_psmf_player(void) {
 /* Movie provenance (#2111) on sceMpegAvcCsc: an 8888 conversion notes the w x h picture at the
  * destination, with the context's handle; four conversions of 16 rows that are the picture, each
  * below the last in the decoded planes and at the destination, make one note; rows put elsewhere,
- * the top rows again, another column or another buffer are notes of their own; a 16-bit conversion,
- * whose 32-pixel blocks lie 64 pixels apart, notes nothing; overwriting one pixel of the picture ends its note; sceMpegDelete forgets
+ * the top rows again, another column (its next rows too) or another buffer are notes of their own;
+ * a 16-bit conversion, whose 32-pixel blocks lie 64 pixels apart, notes nothing; overwriting one pixel of the picture ends its note; sceMpegDelete forgets
  * the context's pictures. */
 static void test_movie_provenance_mpeg_csc(void) {
     enum {
@@ -4560,6 +4560,27 @@ static void test_movie_provenance_mpeg_csc(void) {
               sr_movie_find_pixel(MC_DEST, 128u, 3u, &pic, NULL, NULL) && pic.height == height &&
               sr_movie_find_pixel(MC_BELOW, 128u, 3u, &pic, NULL, NULL) && pic.height == height,
           "movie-csc: a note never grows past the decoded picture's rows");
+    /* The next rows of another column, right below in memory, are not the strip that follows: column 32
+     * is another place of the same plane, column 16 another plane. The same column's next rows are. */
+    static const struct { uint32_t x, next, height; } columns[] = {
+        { 0u, 32u, MC_STRIP }, { 0u, 16u, MC_STRIP }, { 32u, 32u, 2u * MC_STRIP }, { 16u, 16u, 2u * MC_STRIP },
+    };
+    MEM_W32(MC_RANGE + 8u, 16u); MEM_W32(MC_RANGE + 12u, MC_STRIP);
+    for (size_t c = 0; c < sizeof(columns) / sizeof(columns[0]); c++) {
+        MEM_W32(MC_RANGE, columns[c].x);
+        CHECK(guest_mpeg_import(0x31bd0272u, MC_DESC, MC_YCBCR, MC_RANGE, 128u, MC_DEST) == 0,
+              "movie-csc: a column's top rows convert");
+        for (int i = 0; i < 8; i++)
+            MEM_W32(MC_YCBCR + 16u + 4u * (uint32_t)i, planes[i] + MC_STRIP * (i < 4 ? 8u : 4u));
+        MEM_W32(MC_RANGE, columns[c].next);
+        CHECK(guest_mpeg_import(0x31bd0272u, MC_DESC, MC_YCBCR, MC_RANGE, 128u, MC_DEST + MC_STRIP * MC_PITCH) == 0,
+              "movie-csc: a column's next rows convert");
+        for (int i = 0; i < 8; i++) MEM_W32(MC_YCBCR + 16u + 4u * (uint32_t)i, planes[i]);
+        CHECK(sr_movie_find_pixel(MC_DEST, 128u, 3u, &pic, NULL, NULL) && pic.height == columns[c].height,
+              columns[c].x == columns[c].next ? "movie-csc: the next rows of the same column extend its note"
+                                              : "movie-csc: the next rows of another column are a note of their own");
+    }
+    MEM_W32(MC_RANGE + 12u, height);
     /* Two buffers one after the other, a whole picture in each. */
     MEM_W32(MC_RANGE, 0u); MEM_W32(MC_RANGE + 8u, width);
     CHECK(guest_mpeg_import(0x31bd0272u, MC_DESC, MC_YCBCR, MC_RANGE, 128u, MC_DEST) == 0 &&
