@@ -4089,7 +4089,7 @@ static void test_runtime_placed_modules(void) {
                    sr_hle_test_started_export(RT_EXPORT_NID) == owner_base + RT_QUERY &&
                    sr_syscall(&cpu, RT_EXPORT_NID) == 9u + RT_START_MARK,
                "two providers: a failed start leaves the running module serving the import");
-        expect(rt_lifecycle(sr_hle_test_unload_module, rival, 0u, 0u, 0u) == 0u &&
+        expect(rt_lifecycle(sr_hle_test_unload_module, rival, 0u, 0u, 0u) == rival &&
                    sr_hle_test_started_export(RT_EXPORT_NID) == owner_base + RT_QUERY &&
                    sr_hle_resolve_late_import(RT_EXPORT_NID) == owner_base + RT_QUERY,
                "two providers: unloading the failed module keeps the running one's export");
@@ -4103,11 +4103,11 @@ static void test_runtime_placed_modules(void) {
                    sr_hle_test_started_export(RT_EXPORT_NID) == rival_base + RT_QUERY,
                "two providers: a second module that starts answers the import");
         expect(rt_lifecycle(sr_hle_test_stop_module, rival, 0u, 0u, 0u) == 0u &&
-                   rt_lifecycle(sr_hle_test_unload_module, rival, 0u, 0u, 0u) == 0u &&
+                   rt_lifecycle(sr_hle_test_unload_module, rival, 0u, 0u, 0u) == rival &&
                    sr_hle_test_started_export(RT_EXPORT_NID) == owner_base + RT_QUERY,
                "two providers: its unload hands the import back to the module still running");
         expect(rt_lifecycle(sr_hle_test_stop_module, owner, 0u, 0u, 0u) == 0u &&
-                   rt_lifecycle(sr_hle_test_unload_module, owner, 0u, 0u, 0u) == 0u &&
+                   rt_lifecycle(sr_hle_test_unload_module, owner, 0u, 0u, 0u) == owner &&
                    sr_hle_resolve_late_import(RT_EXPORT_NID) == 0u &&
                    sr_hle_test_module_count() == 0u,
                "two providers: the last unload leaves the NID with no provider");
