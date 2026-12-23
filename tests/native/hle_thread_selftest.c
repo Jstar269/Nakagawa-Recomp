@@ -24061,6 +24061,8 @@ static void reset_fixture(void) {
     sr_sched_pause_host = NULL;
     s_pace_on = 0;
     s_host_ns_fn = NULL;   /* deterministic timeline: no host clock in this fixture */
+    s_away_floor_ns = 0u;  /* a reading of the clock the test before installed */
+    s_away_pending_ns = 0u;
     sr_nested_frame_reset();
     sr_hle_test_audio_reset();
     audio_fixture_reset();
