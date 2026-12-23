@@ -5002,7 +5002,8 @@ bool player_app_achievements_unsupported(const PlayerApp *app, int game_index) {
 }
 
 uint32_t player_ach_unsupported_wait_ms(uint32_t last_ms, uint64_t failed_read_ms) {
-    if (last_ms == 0u || failed_read_ms <= 1000u) return 30000u;
+    if (failed_read_ms <= 1000u) return 0u;
+    if (last_ms == 0u) return 30000u;
     return last_ms >= 300000u ? 600000u : last_ms * 2u;
 }
 

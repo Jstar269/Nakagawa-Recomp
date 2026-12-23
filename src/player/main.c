@@ -7492,10 +7492,9 @@ static void player_achievements_report_dropped_events(PlayerRun *run) {
 
 /* v0.0.4 read the wrong memory in a game that achievements don't work in (#5659), so an unlock it
    saved for one was not earned: it leaves the queue unsent (#5693). A game whose disc image cannot
-   be read now has no hash to find its unlocks by; it is tried again while any unlock waits. */
+   be read now has no hash to find its unlocks by; it is tried again before the next send. */
 static void player_achievements_drop_unsupported(PlayerRun *run, uint64_t now_ms) {
-    if (now_ms < run->achievements_unsupported_check_ms ||
-        nk_ach_pending_unlock_count(run->achievements) == 0u) return;
+    if (now_ms < run->achievements_unsupported_check_ms) return;
     uint64_t slowest_failure_ms = 0u;
     for (int i = 0; i < run->app.game_count; i++) {
         if (!player_app_achievements_unsupported(&run->app, i)) continue;
@@ -7524,10 +7523,11 @@ static void player_achievements_drop_unsupported(PlayerRun *run, uint64_t now_ms
     run->achievements_unsupported_check_ms = now_ms + run->achievements_unsupported_wait_ms;
 }
 
-/* Sends the saved unlocks that are due. One time for both steps, so an unlock due again is looked
-   at first, unless the last look took so long that the next one waits. */
+/* Sends the saved unlock that is due. The look comes right before each send, on whatever schedule
+   the sends are, unless the last look took so long that the next one waits. */
 static void player_achievements_replay_saved(PlayerRun *run) {
     const uint64_t now_ms = SDL_GetTicks();
+    if (!nk_ach_replay_due(run->achievements, now_ms)) return;
     player_achievements_drop_unsupported(run, now_ms);
     nk_ach_replay_pending_unlocks(run->achievements, now_ms);
 }

@@ -1561,24 +1561,37 @@ static void RC_CCONV ach_pending_replay_done(const NkAchResponse *response, void
     ach_leave(ach);
 }
 
-static void ach_replay_pending_unlocks(NkAch *ach, uint64_t now_ms) {
+/* The record that is sent now, and the account that sends it; SIZE_MAX when none is due. */
+static size_t ach_replay_due_index(NkAch *ach, uint64_t now_ms, const rc_client_user_t **sender) {
     if (!ach->transport || ach->offline || ach->pending_replay_current ||
-        ach->pending_replay_blocked || now_ms < ach->pending_replay_after_ms) return;
+        ach->pending_replay_blocked || now_ms < ach->pending_replay_after_ms) return SIZE_MAX;
     const rc_client_user_t *user = rc_client_get_user_info(ach->client);
-    if (!user || !user->username || !user->token) return;
+    if (!user || !user->username || !user->token) return SIZE_MAX;
     /* Only the account the records belong to sends them. */
     char tag[NK_ACH_ACCOUNT_TAG_SIZE];
     if (ach->pending_unlock_count == 0u || !nk_ach_account_tag(user->username, tag) ||
-        strcmp(tag, ach->pending_owner) != 0) return;
-
+        strcmp(tag, ach->pending_owner) != 0) return SIZE_MAX;
+    *sender = user;
     /* A record rc_client is sending itself waits: its answer settles the record (ach_done). */
-    size_t index = SIZE_MAX;
     for (size_t i = 0u; i < ach->pending_unlock_count; i++) {
-        if (ach->pending_unlocks[i].restored && !ach->pending_unlocks[i].client_award_inflight) {
-            index = i;
-            break;
-        }
+        if (ach->pending_unlocks[i].restored && !ach->pending_unlocks[i].client_award_inflight)
+            return i;
     }
+    return SIZE_MAX;
+}
+
+bool nk_ach_replay_due(NkAch *ach, uint64_t now_ms) {
+    if (!ach) return false;
+    const rc_client_user_t *user = NULL;
+    ach_enter(ach);
+    const bool due = ach_replay_due_index(ach, now_ms, &user) != SIZE_MAX;
+    ach_leave(ach);
+    return due;
+}
+
+static void ach_replay_pending_unlocks(NkAch *ach, uint64_t now_ms) {
+    const rc_client_user_t *user = NULL;
+    const size_t index = ach_replay_due_index(ach, now_ms, &user);
     if (index == SIZE_MAX) return;
 
     const NkAchPendingUnlock unlock = ach->pending_unlocks[index].unlock;

@@ -968,6 +968,54 @@ static void test_saved_unlocks_of_one_game_are_dropped(uint8_t *ram) {
     nk_ach_destroy(ach);
 }
 
+/* The player looks at the records right before each send (#5693), so nk_ach_replay_due has to be
+ * true whenever one goes out: at once after a definite answer, and at once when the last answer took
+ * longer than the 30 seconds between two tries. */
+static void test_saved_unlock_due_whenever_one_is_sent(uint8_t *ram) {
+    Fake fake;
+    memset(&fake, 0, sizeof fake);
+    fake.award_status = 200;
+    const NkAchMemory mem = {ram, USER_RAM, USER_RAM_SIZE};
+    NkAch *ach = nk_ach_create(&mem, fake_transport, &fake);
+    CHECK(ach != NULL, "create");
+    if (!ach) return;
+    const NkAchPendingUnlock good = saved_unlock(5501u);
+    NkAchPendingUnlock wrong = saved_unlock(7001u);
+    snprintf(wrong.game_hash, sizeof wrong.game_hash, "%s", HASH2);
+    CHECK(!nk_ach_replay_due(NULL, 1000u) && !nk_ach_replay_due(ach, 1000u), "nothing waits");
+    CHECK(nk_ach_restore_pending_unlock(ach, &good, player_tag()) &&
+              nk_ach_restore_pending_unlock(ach, &wrong, player_tag()), "restore two records");
+    CHECK(!nk_ach_replay_due(ach, 1000u), "nobody is signed in");
+    CHECK(nk_ach_begin_login(ach, "Player", "TOKEN"), "login starts");
+
+    CHECK(nk_ach_replay_due(ach, 1000u) && nk_ach_replay_due(ach, 1000u) &&
+              count_requests(&fake, "r=awardachievement&") == 0, "due, and asking sends nothing");
+    nk_ach_replay_pending_unlocks(ach, 1000u);
+    CHECK(count_requests(&fake, "r=awardachievement&") == 1 && nk_ach_replay_due(ach, 1001u),
+          "after an award the next record is due at once");
+    fake.award_status = 503;
+    fake.award_body = "";
+    nk_ach_replay_pending_unlocks(ach, 10000u);
+    CHECK(count_requests(&fake, "r=awardachievement&") == 2 && !nk_ach_replay_due(ach, 39999u) &&
+              nk_ach_replay_due(ach, 40000u), "with no definite answer it is due 30 s later");
+
+    fake.defer = true;
+    nk_ach_replay_pending_unlocks(ach, 40000u);
+    NkAchDone done = fake.deferred_done;
+    fake.deferred_done = NULL;
+    fake.defer = false;
+    CHECK(done != NULL && !nk_ach_replay_due(ach, 85000u), "one on its way: no other is due");
+    const NkAchResponse busy = {"", 0u, 503};
+    if (done) done(&busy, fake.deferred_ctx);
+    CHECK(nk_ach_replay_due(ach, 85000u), "an answer after 45 s: due at once");
+    CHECK(nk_ach_drop_pending_game(ach, HASH2) == 1u && !nk_ach_replay_due(ach, 85000u),
+          "looked at and dropped, nothing is left to send");
+    const int sent = count_requests(&fake, "r=awardachievement&");
+    nk_ach_replay_pending_unlocks(ach, 85000u);
+    CHECK(count_requests(&fake, "r=awardachievement&") == sent, "and nothing is sent");
+    nk_ach_destroy(ach);
+}
+
 /* No definite answer: the record waits 30 seconds. A refused account: every record waits for
  * the next sign-in, and nothing is sent until then. */
 static void test_saved_unlock_waits_for_the_server_and_the_account(uint8_t *ram) {
@@ -1544,6 +1592,7 @@ static void test_every_entry_takes_the_lock(uint8_t *ram) {
     ENTERS((void)nk_ach_save_queue_file(ach, path), "nk_ach_save_queue_file");
     fake.defer = true;
     ENTERS(nk_ach_replay_pending_unlocks(ach, 1000u), "nk_ach_replay_pending_unlocks");
+    ENTERS((void)nk_ach_replay_due(ach, 1000u), "nk_ach_replay_due");
     done = fake.deferred_done;
     fake.deferred_done = NULL;
     fake.defer = false;
@@ -5156,6 +5205,7 @@ int main(int argc, char **argv) {
     RUN_RAM(test_sign_out_discards_saved_unlocks);
     RUN_RAM(test_refused_saved_unlock_does_not_hold_the_queue);
     RUN_RAM(test_saved_unlocks_of_one_game_are_dropped);
+    RUN_RAM(test_saved_unlock_due_whenever_one_is_sent);
     RUN_RAM(test_saved_unlock_waits_for_the_server_and_the_account);
     RUN_RAM(test_saved_unlocks_go_only_to_their_account);
     RUN_RAM(test_queue_file_names_its_account);

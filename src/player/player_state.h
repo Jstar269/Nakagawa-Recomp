@@ -3968,11 +3968,10 @@ const char *player_app_achievements_block(const PlayerApp *app, int game_index);
 const char *player_launch_achievements_block(const PlayerLaunchWork *work);
 /* Whether the reason is the game itself (#5659), so nothing the user does would load a set. */
 bool player_app_achievements_unsupported(const PlayerApp *app, int game_index);
-/* How long until the library is looked through again for such games while saved unlocks wait
-   (#5693): 30 seconds, as long as an unlock waits before it is sent again, so each one is looked
-   at first. Only after a look in which a disc image took more than a second to fail
-   (failed_read_ms), on a drive that does not answer, is it twice the last wait (last_ms, 0 before
-   the first look), up to 10 minutes, because each try holds the player up. */
+/* How long no saved unlock is looked at after a look for such games (#5693). None, so the next
+   send is looked at too, unless a disc image took more than a second to fail (failed_read_ms), on
+   a drive that does not answer: then 30 seconds, and twice the last wait (last_ms) up to 10
+   minutes while that goes on, because each try holds the player up. */
 uint32_t player_ach_unsupported_wait_ms(uint32_t last_ms, uint64_t failed_read_ms);
 /* What Discord shows now: the running game's title, play mode and start time. False when no
    game runs or nothing can be shown. It ignores the setting; player_app_discord_tick checks

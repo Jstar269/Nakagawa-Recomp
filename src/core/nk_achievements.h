@@ -305,7 +305,11 @@ bool nk_ach_restore_pending_unlock(NkAch *ach, const NkAchPendingUnlock *unlock,
 size_t nk_ach_drop_pending_game(NkAch *ach, const char *game_hash);
 /* The tag of the account the waiting records belong to; false when none waits. */
 bool nk_ach_copy_pending_owner(const NkAch *ach, char out[NK_ACH_ACCOUNT_TAG_SIZE]);
+/* Sends the first waiting record that is due, one at a time. */
 void nk_ach_replay_pending_unlocks(NkAch *ach, uint64_t now_ms);
+/* Whether nk_ach_replay_pending_unlocks would send a record now, for a caller that has to look at
+ * the records first (#5693). */
+bool nk_ach_replay_due(NkAch *ach, uint64_t now_ms);
 
 /* The queue file. All integers are little-endian.
  *   0   8 bytes  "NKRAQ001"
