@@ -932,7 +932,6 @@ uint32_t player_ui_nk_wait_ms(const PlayerUiNk *player, uint32_t idle_ms) {
     if (player == NULL) {
         return idle_ms;
     }
-    /* Rounded up: a frame drawn a millisecond early would find nothing due. */
     wait_s = nk_ui_wait_s(player->ui, now_s, (double)idle_ms / 1000.0);
     /* A rest still under way wakes the loop when it ends. Once it has ended the
        picture's read is the art worker's: the loop polls about once a frame only
@@ -943,7 +942,12 @@ uint32_t player_ui_nk_wait_ms(const PlayerUiNk *player, uint32_t idle_ms) {
         if (rest_s > 0.0 && rest_s < wait_s) wait_s = rest_s;
     }
     /* The hidden moment and Love All's roll move every frame. */
-    if (player->secret_animating && wait_s > NK_UI_MOTION_FRAME) wait_s = NK_UI_MOTION_FRAME;
+    const double frame_s = nk_ui_frame_wait_s(player->ui, now_s);
+    if (player->secret_animating && wait_s > frame_s) wait_s = frame_s;
+    /* Rounded up: a frame drawn a millisecond early would find nothing due. A motion always has
+       something due, and rounding it up would draw it below the display's rate. */
+    if ((nk_ui_in_motion(player->ui) || player->secret_animating) && wait_s == frame_s)
+        wait_s = floor(wait_s * 1000.0 + 0.5) / 1000.0;
     /* A game page's clip: a frame while it loads or fades. */
     {
         uint32_t snd0_ms = player_ui_snd0_wait_ms(player->snd0, (uint32_t)ceil(wait_s * 1000.0));
@@ -5765,6 +5769,8 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
     if (player->job_screen && !app->asking_cancel &&
         player_ui_flow_screen(app) != player->job_screen)
         nk_ui_drop_input(player->ui);
+    const double refresh_hz = player_ui_display_refresh_hz(window);
+    nk_ui_set_frame_period(player->ui, refresh_hz > 0.0 ? 1.0 / refresh_hz : 0.0);
     nk_ui_begin(player->ui, now_s);
     player->shown_count = 0u;
     {

@@ -209,8 +209,9 @@ The pad's right stick scrolls without moving focus, up to 1200 px a second in pr
 (`NK_UI_EV_SCROLL`): the innermost container around the focused control that has room that way, or the largest one on
 the screen when the focus is in none that scrolls, and never a page behind a card. The next move brings the focus back
 into view, one with nowhere to go too.
-The launcher draws at 60 Hz while a list, or anything else, still moves (`player_ui_nk_wait_ms`) and waits for input
-again once it settles. A wheel over anything else is
+While a list, or anything else, still moves, the launcher draws at the display's own rate: after a frame it waits only
+for what is left of the display's frame (`nk_ui_frame_wait_s`; 60 Hz where the rate is not known), then for input again
+once everything has settled (`player_ui_nk_wait_ms`). A wheel over anything else is
 the screen's own: the library turns its page with it. Only the lines a long list shows are laid out, with spacers
 for the rest, so its length costs nothing (`test_scroll_container` in `tests/native/test_nk_ui_core.c`).
 
@@ -1624,7 +1625,7 @@ In `pairs`, `kind` `text` lists the type `roles` drawn there; `focus` and `edge`
     {"name": "NK_UI_MOTION_MUSIC_FADE_IN", "source": "src/ui/nk_ui_theme.h", "value": 1.0, "role": "reserved: preview music fade in, s"},
     {"name": "NK_UI_MOTION_MUSIC_FADE_OUT", "source": "src/ui/nk_ui_theme.h", "value": 0.45, "role": "reserved: preview music fade out, s"},
     {"name": "NK_UI_MOTION_WAVE_FRAME", "source": "src/ui/nk_ui_theme.h", "value": "1.0 / 30.0", "role": "the waves step at most at 30 Hz, s"},
-    {"name": "NK_UI_MOTION_FRAME", "source": "src/ui/nk_ui_theme.h", "value": "1.0 / 60.0", "role": "one 60 Hz frame given to a transition that starts after an idle frame, s"},
+    {"name": "NK_UI_MOTION_FRAME", "source": "src/ui/nk_ui_theme.h", "value": "1.0 / 60.0", "role": "one 60 Hz frame given to a transition that starts after an idle frame, and a motion's frame where the display's rate is not known, s"},
     {"name": "NK_UI_WAVES_RIBBON_COUNT", "source": "src/ui/nk_ui_waves.h", "value": 4, "role": "ribbons behind the launcher"},
     {"name": "NK_UI_WAVES_TINT_COUNT", "source": "src/ui/nk_ui_waves.h", "value": 12, "role": "month tints"},
     {"name": "NK_UI_WAVES_ALPHA_CAP_MAX", "source": "src/ui/nk_ui_waves.h", "value": 0.24, "role": "most alpha a ribbon may have"},

@@ -9691,7 +9691,7 @@ static void player_frame_events(PlayerRun *run) {
     bool close_request_handled_in_batch = false;
     SDL_Event event;
     /* Anything still moving (a scroll's momentum, an easing ring, rule
-       or fill) draws at 60 Hz until it settles, and the waves at their
+       or fill) draws at the display's rate until it settles, and the waves at their
        30 Hz; otherwise the loop wakes for input or every 50 ms. A launcher
        behind a running game or out of sight wakes no more than every
        PLAYER_LAUNCHER_AWAY_WAIT_MS (player_run_pace). */

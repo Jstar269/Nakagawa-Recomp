@@ -601,8 +601,13 @@ const NkUiDrawList *nk_ui_end(NkUi *ui);
    0 for NULL. */
 uint64_t nk_ui_draw_list_digest(const NkUiDrawList *list);
 bool nk_ui_next_wake(const NkUi *ui, double *at_s);
+/* The display's own frame in seconds, which a motion is drawn at; 0 (the start) is
+   NK_UI_MOTION_FRAME. nk_ui_frame_wait_s is what is left of it at now_s, counted from the start
+   of the last frame (nk_ui_begin's now_s), so the time spent drawing is not waited again. */
+void nk_ui_set_frame_period(NkUi *ui, double period_s);
+double nk_ui_frame_wait_s(const NkUi *ui, double now_s);
 /* How long a host may wait for input before it draws the next frame, at most
-   idle_s: one display frame (NK_UI_MOTION_FRAME) while something moves
+   idle_s: the rest of the display's frame (nk_ui_frame_wait_s) while something moves
    (nk_ui_in_motion), until the waves' next step (nk_ui_next_wake) while they
    play, none while a tapped prompt waits for the next frame, else idle_s. now_s
    is on the clock the frames are drawn with. */

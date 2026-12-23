@@ -2504,7 +2504,22 @@ static int test_wait_follows_motion(void) {
     (void)draw_ring_pair(ui, 41.05);
     (void)draw_ring_pair(ui, 41.06);
     CHECK(nk_ui_in_motion(ui) && nk_ui_wait_s(ui, 41.06, 0.05) == NK_UI_MOTION_FRAME,
-          "a ring still moving: one display frame");
+          "a ring still moving: one display frame, 60 Hz while the display's rate is not known");
+    {
+        /* The last frame began at 41.06: the wait is what drawing left of the display's frame. */
+        static const double rate[] = {60.0, 120.0};
+        size_t i;
+        for (i = 0; i < 2u; ++i) {
+            const double period = 1.0 / rate[i];
+            nk_ui_set_frame_period(ui, period);
+            CHECK(fabs(nk_ui_wait_s(ui, 41.06, 0.05) - period) < 1e-9, "a whole frame at its start");
+            CHECK(fabs(nk_ui_wait_s(ui, 41.065, 0.05) - (period - 0.005)) < 1e-9,
+                  "drawing took 5 ms: only the rest of the frame");
+            CHECK(nk_ui_wait_s(ui, 41.08, 0.05) == 0.0, "drawing took longer than a frame: no wait");
+        }
+        nk_ui_set_frame_period(ui, 0.0);
+        CHECK(nk_ui_wait_s(ui, 41.06, 0.05) == NK_UI_MOTION_FRAME, "an unknown rate is 60 Hz");
+    }
     nk_ui_destroy(ui);
     return 1;
 }

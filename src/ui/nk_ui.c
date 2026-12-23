@@ -210,6 +210,7 @@ struct NkUi {
     } backdrop;
     double now_s;
     double frame_delta_s;       /* seconds since the previous frame; 0 on the first */
+    double frame_period_s;      /* the display's own frame (nk_ui_set_frame_period); 0 unset */
     bool frame_clock_started;
     unsigned container_depth;
     uint32_t text_color_stack[64];
@@ -2622,6 +2623,18 @@ bool nk_ui_next_wake(const NkUi *ui, double *at_s) {
     return true;
 }
 
+void nk_ui_set_frame_period(NkUi *ui, double period_s) {
+    if (ui != NULL) ui->frame_period_s = isfinite(period_s) && period_s > 0.0 ? period_s : 0.0;
+}
+
+double nk_ui_frame_wait_s(const NkUi *ui, double now_s) {
+    double period, wait;
+    if (ui == NULL) return NK_UI_MOTION_FRAME;
+    period = ui->frame_period_s > 0.0 ? ui->frame_period_s : NK_UI_MOTION_FRAME;
+    wait = period - (now_s - ui->now_s);
+    return !(wait > 0.0) ? 0.0 : wait < period ? wait : period;
+}
+
 double nk_ui_wait_s(const NkUi *ui, double now_s, double idle_s) {
     double wake;
     double wait = idle_s;
@@ -2631,7 +2644,7 @@ double nk_ui_wait_s(const NkUi *ui, double now_s, double idle_s) {
     if (ui->taps_queued) {
         wait = 0.0;
     } else if (nk_ui_in_motion(ui)) {
-        wait = NK_UI_MOTION_FRAME;
+        wait = nk_ui_frame_wait_s(ui, now_s);
     } else if (isfinite(now_s) && nk_ui_next_wake(ui, &wake)) {
         wait = wake - now_s;
     }
