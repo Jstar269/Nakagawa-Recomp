@@ -8245,7 +8245,7 @@ enum {
     TNLC_MORPH2, TNLC_SKIN1, TNLC_SKIN2_U8, TNLC_SKIN4_U16, TNLC_SKIN8_F, TNLC_LIGHT_DIR,
     TNLC_LIGHT_POINT, TNLC_LIGHT4_MATUPD, TNLC_LIGHT_SKIN, TNLC_OFFSET_VIEWPORT,
     TNLC_NEAR_CROSS, TNLC_SPECULAR, TNLC_FLAT, TNLC_TEXGEN, TNLC_LIGHT_SUBNORMAL,
-    TNLC_SPECULAR_EXACT, TNLC_LIGHT4_POW, TNLC_STENCIL_FAN,
+    TNLC_SPECULAR_EXACT, TNLC_LIGHT4_POW, TNLC_STENCIL_FAN, TNLC_STENCIL_OWN_FAN,
 };
 
 /* The cells whose specular and powered-diffuse power is ge_powf on both routes. */
@@ -8366,6 +8366,7 @@ static void tnlp_rot(float *m, float ax, float ay, float az, float ang, float tx
 static uint32_t tnlp_build(const TnlCell *c) {
     TnlpList L = { (uint32_t *)SR_HOST(TNLP_LIST), 0 };
     s_tnlp_seed = 0x1234567u + (uint32_t)c->kind * 7919u;
+    const int stencil_fan = c->kind == TNLC_STENCIL_FAN || c->kind == TNLC_STENCIL_OWN_FAN;
     const uint32_t fb = 0x04000000u | TNLP_FBA;
     TNLP_W(&L, 0x10, 0);
     TNLP_W(&L, 0x9C, fb & 0x00FFFFFFu);
@@ -8489,7 +8490,7 @@ static uint32_t tnlp_build(const TnlCell *c) {
         }
     }
 
-    if (c->kind == TNLC_DEPTH || c->kind == TNLC_STATIC || c->kind == TNLC_STENCIL_FAN) {
+    if (c->kind == TNLC_DEPTH || c->kind == TNLC_STATIC || stencil_fan) {
         TNLP_W(&L, 0x23, 1);
         TNLP_W(&L, 0xDE, c->kind == TNLC_DEPTH ? 4u : 6u);   /* LESS / GREATER */
     }
@@ -8502,6 +8503,13 @@ static uint32_t tnlp_build(const TnlCell *c) {
         TNLP_W(&L, 0x24, 1);
         TNLP_W(&L, 0xDC, 4u | (0xFDu << 8) | (0xFFu << 16));
         TNLP_W(&L, 0xDD, 4u | (3u << 8) | (5u << 16));
+    }
+    if (c->kind == TNLC_STENCIL_OWN_FAN) {
+        /* The same test with DECR on a pass and KEEP otherwise: one batch, whose later triangles read
+         * the stencil the earlier ones left (#3297). A pixel passes twice (0xFF, 0xFE), then no more. */
+        TNLP_W(&L, 0x24, 1);
+        TNLP_W(&L, 0xDC, 4u | (0xFDu << 8) | (0xFFu << 16));
+        TNLP_W(&L, 0xDD, 5u << 16);
     }
     if (c->kind == TNLC_STRIP_CULL0 || c->kind == TNLC_STRIP_CULL1) {
         TNLP_W(&L, 0x1D, 1);
@@ -8612,16 +8620,16 @@ static uint32_t tnlp_build(const TnlCell *c) {
     uint32_t vt_idx = 0;
     uint32_t prim = 0, count = 0;
     TNLP_W(&L, 0x10, (TNLP_VTX >> 8) & 0x000F0000u);
-    if (c->kind == TNLC_FAN_IDX16 || c->kind == TNLC_STENCIL_FAN || c->kind == TNLC_LIST_IDX8) {
+    if (c->kind == TNLC_FAN_IDX16 || stencil_fan || c->kind == TNLC_LIST_IDX8) {
         /* An index buffer over the grid's vertices. */
         uint8_t *ib = (uint8_t *)SR_HOST(TNLP_IDX);
         uint32_t ni = 0;
-        if (c->kind == TNLC_FAN_IDX16 || c->kind == TNLC_STENCIL_FAN) {
+        if (c->kind == TNLC_FAN_IDX16 || stencil_fan) {
             /* A fan around the grid's centre through a ring of vertices. The stencil cell's ring
              * goes round three times, each turn on a smaller or larger ring, so the triangles of
              * one PRIM cover each other. */
             static const float rx[3] = { 5.0f, 4.0f, 3.0f }, ry[3] = { 3.0f, 2.0f, 3.0f };
-            const int turns = c->kind == TNLC_STENCIL_FAN ? 3 : 1;
+            const int turns = stencil_fan ? 3 : 1;
             uint16_t centre = (uint16_t)((gh / 2) * (gw + 1) + gw / 2);
             memcpy(ib + 2u * ni++, &centre, 2);
             for (int k = 0; k <= 16 * turns; k++) {
@@ -8726,7 +8734,7 @@ static int tnlp_run(const TnlCell *c, int mode, TnlpOut *out, unsigned long long
 }
 
 static int coherence_run_tnl_parity(void) {
-    static const TnlCell cells[] = {
+    const TnlCell cells[] = {
         { "static-list-ztest", TNLC_STATIC, 1 },
         { "strip-cull0", TNLC_STRIP_CULL0, 1 },
         { "strip-cull1", TNLC_STRIP_CULL1, 1 },
@@ -8756,6 +8764,8 @@ static int coherence_run_tnl_parity(void) {
         { "specular-ge-powf", TNLC_SPECULAR_EXACT, 1 },
         { "light-4-ge-powf", TNLC_LIGHT4_POW, 1 },
         { "stencil-passes-fan", TNLC_STENCIL_FAN, 0 },
+        /* its depth writes under a stencil-fail KEEP keep it off the interlock with depth=32 */
+        { "stencil-own-writes-fan", TNLC_STENCIL_OWN_FAN, s_dst_interlock && !s_depth32 },
     };
     const size_t px = (size_t)TNLP_STRIDE * FB_H;
     TnlpOut sw = { (uint32_t *)malloc(px * 4u), (uint16_t *)malloc(px * 2u) };
@@ -8812,36 +8822,75 @@ static int coherence_run_tnl_parity(void) {
     free(sw.color); free(sw.depth); free(cpu.color); free(cpu.depth); free(gpu.color); free(gpu.depth);
     /* hook_tnl_prim's decision for the stencil states (tnl_prim_declined), on every device: one
      * without fp32 subnormal preservation has no T&L stage and never reaches it, so the cells above
-     * show that the stencil-passes-fan cell is declined only where GPU T&L runs. A batch of
-     * each state as build_state leaves it: the stencil flag, test and ops, a depth test. */
-    static const struct { const char *what; uint32_t test, ops; uint8_t zfunc; uint32_t ntri; int want; } dec[] = {
+     * show that the stencil fans are declined only where GPU T&L runs. A batch of each state as
+     * build_state leaves it: the stencil flag, test and ops, a depth test, and 5551 blending in the
+     * shader (`shblend`). `want` is the verdict on the snapshot path, `ordered` on the interlock
+     * path (#3297), for a target that has its interlock objects. */
+    static const struct {
+        const char *what; uint32_t test, ops; uint8_t zfunc; uint32_t ntri; int want, ordered, shblend;
+    } dec[] = {
         { "the fan's stencil passes", 4u | (0xFDu << 8) | (0xFFu << 16), 4u | (3u << 8) | (5u << 16),
-          VK_COMPARE_OP_GREATER, 48u, 1 },
+          VK_COMPARE_OP_GREATER, 48u, 1, 1, 0 },
         { "the fan's state, one triangle", 4u | (0xFDu << 8) | (0xFFu << 16), 4u | (3u << 8) | (5u << 16),
-          VK_COMPARE_OP_GREATER, 1u, 0 },
+          VK_COMPARE_OP_GREATER, 1u, 0, 0, 0 },
         { "ALWAYS, depth-fail REPLACE, GEQUAL", 1u | (0x80u << 8) | (0x80u << 16), 1u | (2u << 8) | (1u << 16),
-          VK_COMPARE_OP_GREATER_OR_EQUAL, 2u, 1 },
+          VK_COMPARE_OP_GREATER_OR_EQUAL, 2u, 1, 1, 0 },
         { "depth-blind INCR", 1u | (0x80u << 8) | (0xFFu << 16), 4u | (4u << 8) | (4u << 16),
-          VK_COMPARE_OP_GREATER, 2u, 1 },
-        { "depth-blind REPLACE", 1u | (0x80u << 8) | (0xFFu << 16), 0x020202u, VK_COMPARE_OP_GREATER, 2u, 0 },
-        { "stencil-fail and depth-fail KEEP", 4u | (0xFDu << 8) | (0xFFu << 16), 5u << 16,
-          VK_COMPARE_OP_GREATER, 48u, 0 },
+          VK_COMPARE_OP_GREATER, 2u, 1, 1, 0 },
+        { "depth-blind REPLACE", 1u | (0x80u << 8) | (0xFFu << 16), 0x020202u, VK_COMPARE_OP_GREATER, 2u, 0, 0, 0 },
+        { "LESS, stencil-fail and depth-fail KEEP, DECR", 4u | (0xFDu << 8) | (0xFFu << 16), 5u << 16,
+          VK_COMPARE_OP_GREATER, 48u, 1, 0, 0 },
+        { "LESS, KEEP, KEEP, DECR, one triangle", 4u | (0xFDu << 8) | (0xFFu << 16), 5u << 16,
+          VK_COMPARE_OP_GREATER, 1u, 0, 0, 0 },
+        { "ALWAYS, every op KEEP, blended in the shader", 1u | (0x80u << 8) | (0x80u << 16), 0u,
+          VK_COMPARE_OP_GREATER_OR_EQUAL, 48u, 1, 0, 1 },
+        { "ALWAYS, REPLACE", 1u | (0x80u << 8) | (0xFFu << 16), 2u << 16, VK_COMPARE_OP_ALWAYS, 48u, 0, 0, 0 },
     };
+    /* interlock_orders asks the current target for its interlock objects. */
+    GeState saved = *s_ge;
+    coherence_reset_targets();
+    if (!coherence_queue_g1_batch(0x04100000u, 512u, 3u) || !s_cur) {
+        fprintf(stderr, "gpu coherence selftest [tnl-parity]: the decisions' target was not made\n");
+        ok = 0;
+    }
     for (size_t i = 0; i < sizeof dec / sizeof dec[0]; i++) {
         Batch b;
         memset(&b, 0, sizeof b);
-        b.pc.cfg[0] = (int32_t)((uint32_t)F_STENCIL << 8);
+        b.pc.cfg[0] = (int32_t)((uint32_t)(F_STENCIL | (dec[i].shblend ? F_SHBLEND : 0)) << 8);
         b.pc.bl[2] = (int32_t)dec[i].test;
         b.pc.bl[3] = (int32_t)dec[i].ops;
         b.key.ztest = 1;
         b.key.zfunc = dec[i].zfunc;
         b.key.tnl = 1;
-        if (tnl_prim_declined(&b, dec[i].ntri) != dec[i].want) {
-            fprintf(stderr, "gpu coherence selftest [tnl-parity]: %s, %u triangles: hook_tnl_prim %s it, want %s\n",
-                    dec[i].what, dec[i].ntri, dec[i].want ? "takes" : "declines", dec[i].want ? "declined" : "taken");
+        const int want = s_dst_interlock ? dec[i].ordered : dec[i].want;
+        if (tnl_prim_declined(&b, dec[i].ntri) != want) {
+            fprintf(stderr, "gpu coherence selftest [tnl-parity]: %s, %u triangles, %s path: hook_tnl_prim %s it, "
+                            "want %s\n", dec[i].what, dec[i].ntri, s_dst_interlock ? "interlock" : "snapshot",
+                    want ? "takes" : "declines", want ? "declined" : "taken");
             ok = 0;
         }
     }
+    /* A T&L primitive the interlock takes names its batch as one that must take it (Batch.ordered),
+     * so submit_list keeps it off a snapshot op that a refused batch of the same list needs. One
+     * triangle needs no order. */
+    for (uint32_t tris = 1; ok && s_dst_interlock && tris <= 2u; tris++) {
+        Batch b;
+        memset(&b, 0, sizeof b);
+        b.sw = (int32_t)FB_W; b.sh = (int32_t)FB_H;
+        b.pc.cfg[0] = (int32_t)((uint32_t)F_STENCIL << 8);
+        b.pc.bl[2] = (int32_t)(4u | (0xFDu << 8) | (0xFFu << 16));
+        b.pc.bl[3] = (int32_t)(5u << 16);
+        b.key.tnl = 1;
+        append(&b, 0u, 3u * tris);
+        if (s_batch[s_nbatch - 1u].ordered != (tris > 1u)) {
+            fprintf(stderr, "gpu coherence selftest [tnl-parity]: a T&L primitive of %u triangle(s) that reads its "
+                            "own writes: its batch %s the interlock, want the opposite\n", tris,
+                    s_batch[s_nbatch - 1u].ordered ? "requires" : "does not require");
+            ok = 0;
+        }
+    }
+    *s_ge = saved;
+    coherence_reset_targets();
     if (ok)
         printf("gpu coherence selftest: PASS %-22s cells=%zu gpu_tnl_cells=%u%s\n", "tnl-parity",
                sizeof(cells) / sizeof(cells[0]), taken_cells,

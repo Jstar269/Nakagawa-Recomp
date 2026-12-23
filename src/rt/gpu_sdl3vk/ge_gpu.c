@@ -304,9 +304,9 @@ typedef struct {
     /* 1: a write-once stencil state (stencil_write_once). Primitives that overlap share the batch,
      * and the snapshot path draws its triangles last to first (submit_range). */
     uint8_t once;
-    /* 1: primitives whose boxes meet share this stencil batch that reads its own writes, because
-     * the interlock orders its fragments (interlock_orders). Its op must take the interlock
-     * (submit_list). */
+    /* 1: primitives whose boxes meet, or the triangles of one T&L primitive, share this stencil batch
+     * that reads its own writes, because the interlock orders its fragments (interlock_orders). Its
+     * op must take the interlock (submit_list). */
     uint8_t ordered;
     /* With a scaled copy bound (tex_scale.h): the entry's unscaled set, which a draw that maps one
      * texel to one pixel binds instead (xs_onetoone_plain). VK_NULL_HANDLE otherwise. */
@@ -9389,7 +9389,9 @@ static void append(Batch *b, uint32_t first, uint32_t count) {
     const int self_dep = passes || (!(b->once && !b->key.tnl) && stencil_reads_own_writes(b));
     SnapRect prim = !self_dep ? k_snap_rect_empty
                   : b->key.tnl ? tnl_rect(b, first, count) : verts_rect(b, first, count);
-    b->ordered = 0;
+    /* A T&L primitive of several triangles that reads its own writes is here only because the
+     * interlock orders them (tnl_prim_declined), so its batch must take it, whatever it meets. */
+    b->ordered = (uint8_t)(self_dep && b->key.tnl && count > 3u);
     if (passes) {
         append_stencil_passes(b, first, count, &prim);
         return;
@@ -9410,6 +9412,7 @@ static void append(Batch *b, uint32_t first, uint32_t count) {
             if (!meets || interlock_orders(b)) {
                 last->count += count;
                 if (self_dep) snap_rect_union(&s_tail_prims, &prim);
+                last->ordered |= b->ordered;
                 if (meets) { last->ordered = 1; s_cnt_ordered_merges++; }
                 if (s_cpu_profile) s_cpu_profile_stats.append_merges++;
                 return;
@@ -9986,14 +9989,18 @@ static int tnl_alloc(void) {
     return 1;
 }
 
-/* Does hook_tnl_prim decline a GPU T&L primitive of `ntri` triangles in state `b`? A depth-blind
- * state whose stencil reads its own writes (append_depth_blind) splits primitives that meet, but a
- * T&L primitive is one append: its colour batch would test every triangle against the stencil from
- * before the primitive. A set of stencil passes (append_stencil_passes) splits every pair of
- * primitives that meet, so its triangles must reach append one by one too. Declined, ge.c's T&L
- * sends each triangle to hook_tri, which splits them. */
+/* Does hook_tnl_prim decline a GPU T&L primitive of `ntri` triangles in state `b`, for the target
+ * begin_target made current? A T&L primitive is one append, and append splits only between appends:
+ * where the state reads its own writes (stencil_reads_own_writes), each triangle would read the
+ * destination from before the primitive, not what an earlier triangle of it stored (#3297). Only
+ * the interlock orders the triangles inside one batch (interlock_orders), and not in a depth-blind
+ * pair, whose colour batch draws every triangle before the stencil batch writes, nor in a set of
+ * stencil passes, which splits every pair of primitives that meet. Declined, ge.c's T&L sends each
+ * triangle to hook_tri, which splits them. */
 static int tnl_prim_declined(const Batch *b, uint32_t ntri) {
-    return ntri > 1u && ((stencil_depth_blind(b) && stencil_reads_own_writes(b)) || stencil_passes(b));
+    if (ntri <= 1u) return 0;
+    return stencil_passes(b) ||
+           (stencil_reads_own_writes(b) && (stencil_depth_blind(b) || !interlock_orders(b)));
 }
 
 /* ge.c proved the PRIM's triangles reach the rasterizer from psp_tnl.vert with the bits its
@@ -10031,10 +10038,10 @@ static int hook_tnl_prim(const GeTnlPrim *p) {
     state_get(1, 0, &b);
     if (nocull) b.key.cull = VK_CULL_MODE_NONE;
     b.key.tnl = 1;
-    if (tnl_prim_declined(&b, p->ntri)) return cpu_profile_hook_leave(0);
     /* Without a target, decline: ge.c's own T&L then reaches hook_tri, which decides the
      * draw exactly as it does when GPU T&L is off. */
     if (!begin_target()) return cpu_profile_hook_leave(0);
+    if (tnl_prim_declined(&b, p->ntri)) return cpu_profile_hook_leave(0);
     /* Room for the batches one append adds: three for a set of stencil passes. */
     if (s_ntnl + nv > MAX_TNL_VERTS || s_ntnlp >= MAX_TNL_PARAMS || s_nbatch >= MAX_BATCH - 2)
         submit_pending();
