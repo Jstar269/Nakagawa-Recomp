@@ -30,9 +30,9 @@ A second source of seeds is the symbol table a few discs leave in their executab
 
     miss_seeds.py symbols --out SEEDS --elf ELF [--base HEX]
 
-It writes the function symbols that pass every check of ``symbol_evidence`` as a seed list
-(``run=elf-symbols``) and prints how many it left out, by reason. The build judges these seeds
-like any other.
+It adds the function symbols that pass every check of ``symbol_evidence`` to the seed list
+(``run=elf-symbols``), keeps the seeds the list already holds, and prints how many symbols it left
+out, by reason. The build judges these seeds like any other.
 """
 
 from __future__ import annotations
@@ -177,8 +177,10 @@ class SymbolEvidence:
     accepted: dict[int, int] = field(default_factory=dict)         # function start to its end
     rejected: dict[str, int] = field(default_factory=dict)         # reason to symbol count
     #: Code addresses the image's relocations name that no accepted function starts at. They are
-    #: only listed: a relocated address can be a jump-table arm or a label.
-    relocation_candidates: frozenset[int] = frozenset()
+    #: only listed: a relocated address can be a jump-table arm or a label. None when the image has
+    #: relocations this reader cannot resolve, which is not the same as naming no such address.
+    relocation_candidates: frozenset[int] | None = frozenset()
+    relocations_unread: str = ""                                   # why, when that is None
 
 
 def _table_bytes(elf, section, what):
@@ -249,25 +251,96 @@ def symbol_evidence(elf):
             if extents[start, end] > 1:
                 reject(DUPLICATE, extents[start, end] - 1)
         reached = max(reached, end)
-    evidence.relocation_candidates = _relocation_candidates(elf, evidence.accepted)
+    try:
+        evidence.relocation_candidates = _relocation_candidates(elf, evidence.accepted)
+    except SymbolEvidenceError as exc:   # the count is a report, so it costs no accepted symbol
+        evidence.relocation_candidates, evidence.relocations_unread = None, str(exc)
     return evidence
 
 
-def _relocation_candidates(elf, accepted):
-    import analyze
+#: The field each standard MIPS relocation type rewrites, for the types that can name an address.
+_STANDARD_FIELDS = {2: "word32", 4: "jump26", 5: "hi16", 6: "lo16"}
+_STANDARD_TABLES = {9: 8, 4: 12}                   # SHT_REL and SHT_RELA to their entry size
+_PSP_TABLES = (0x700000A0, 0x700000A1)
 
+
+def _standard_relocations(elf):
+    """{word address: field} from the standard relocation tables a linker keeps (``-Wl,-q``).
+
+    Only a table for an allocated section counts, so debug data is left out. A record of another
+    type, or against an undefined symbol or none, names no address of this image; its field is None.
+    """
+    bias = elf.base if elf.reloc is not None else 0
+    found = {}
+    for table in elf.sections:
+        entry_size = _STANDARD_TABLES.get(table["typ"])
+        if entry_size is None or not table["size"]:
+            continue
+        if table["info"] >= len(elf.sections) or not elf.sections[table["info"]]["flags"] & 2:   # SHF_ALLOC
+            continue
+        if table["link"] >= len(elf.sections):
+            raise SymbolEvidenceError("a relocation table names no symbol table")
+        blob = _table_bytes(elf, table, "a relocation table")
+        symbols = _table_bytes(elf, elf.sections[table["link"]], "a relocation table's symbol table")
+        if len(blob) % entry_size:
+            raise SymbolEvidenceError(f"a relocation table has {len(blob)} bytes in entries of {entry_size}")
+        for position in range(0, len(blob), entry_size):
+            offset, info = struct.unpack_from("<II", blob, position)
+            symbol, kind = info >> 8, _STANDARD_FIELDS.get(info & 0xFF)
+            if (symbol + 1) * 16 > len(symbols):
+                raise SymbolEvidenceError("a relocation names a symbol its table does not have")
+            defined = struct.unpack_from("<H", symbols, symbol * 16 + 14)[0]
+            found[offset + bias] = kind if defined else None
+    return found
+
+
+def _relocation_candidates(elf, accepted):
+    """The code addresses the relocated words name and ``accepted`` lacks.
+
+    ``prxload`` applies the PSP tables, so those words hold guest addresses. The words of a standard
+    table hold link addresses, which the linker already resolved, except in an ET_REL file. A LO16
+    counts only as the record right after a run of HI16 records, the pairing both formats define, and
+    only with the one that loads its base register. Any looser pairing invents addresses.
+    """
+    standard = any(s["typ"] in _STANDARD_TABLES and s["size"] for s in elf.sections)
+    psp = (any(s["typ"] in _PSP_TABLES and s["size"] for s in elf.sections)
+           or any(s["type"] in _PSP_TABLES and s["filesz"] for s in elf.segments))
+    if psp and elf.reloc is None:
+        raise SymbolEvidenceError("the PSP relocations are applied only at a load base (--base)")
+    if standard and struct.unpack_from("<H", elf.data, 16)[0] == 1:
+        raise SymbolEvidenceError("the relocations of an ET_REL file are not linked")
     code = [(section["addr"], section["addr"] + section["size"]) for section in elf.sections
             if section["typ"] == 1 and section["flags"] & 6 == 6]
+    applied = getattr(elf.reloc, "relocated", None) or {}
+    bias = elf.base if elf.reloc is not None else 0
+    linked = {address: kind for address, kind in _standard_relocations(elf).items() if address not in applied}
     found = set()
-    for address, kind in (getattr(elf.reloc, "relocated", None) or {}).items():
-        raw = elf.read_at_vaddr(address, 4)
-        if raw is None or len(raw) != 4 or kind not in ("word32", "jump26"):
-            continue
-        word = int.from_bytes(raw, "little")
-        target = word if kind == "word32" else analyze.jump_target(address, word)
-        if target & 3 == 0 and target not in accepted and any(lo <= target < hi for lo, hi in code):
-            found.add(target)
+    for fields, shift in ((applied, 0), (linked, bias)):
+        found |= {target for target in _named_addresses(elf, fields, shift)
+                  if target & 3 == 0 and target not in accepted and any(lo <= target < hi for lo, hi in code)}
     return frozenset(found)
+
+
+def _named_addresses(elf, fields, shift):
+    """Each address the words of ``fields`` name, moved up by ``shift``."""
+    import analyze
+
+    upper: dict[int, int] = {}                     # the HI16 run: register to the high half it loads
+    for address, kind in fields.items():
+        raw = elf.read_at_vaddr(address, 4)
+        word = int.from_bytes(raw or b"", "little")
+        run, upper = upper, (upper if kind == "hi16" else {})
+        if kind is None or raw is None or len(raw) != 4:
+            continue
+        if kind == "word32":
+            yield word + shift & 0xFFFFFFFF
+        elif kind == "jump26":
+            yield analyze.jump_target(address - shift, word) + shift & 0xFFFFFFFF
+        elif kind == "hi16":
+            upper[word >> 16 & 31] = (word & 0xFFFF) << 16
+        elif word >> 21 & 31 in run:
+            low = (word & 0xFFFF) - ((word & 0x8000) << 1)
+            yield run[word >> 21 & 31] + low + shift & 0xFFFFFFFF
 
 
 def dwarf_frame_ranges(elf):
@@ -336,9 +409,9 @@ def _build_parser():
                               help="the image the runs executed: drop targets that are already function entries")
     merge_parser.add_argument("--base", metavar="HEX", type=lambda text: int(text, 16),
                               default=None, help="load base of a relocatable image, in hex")
-    symbols_parser = sub.add_parser("symbols", help="write an executable's checked function symbols "
-                                                    "as a seed list")
-    symbols_parser.add_argument("--out", required=True, metavar="SEEDS", help="the seed list to write")
+    symbols_parser = sub.add_parser("symbols", help="add an executable's checked function symbols "
+                                                    "to a seed list")
+    symbols_parser.add_argument("--out", required=True, metavar="SEEDS", help="the seed list to create or extend")
     symbols_parser.add_argument("--elf", required=True, metavar="ELF", help="the image to read")
     symbols_parser.add_argument("--base", metavar="HEX", type=lambda text: int(text, 16),
                                 default=None, help="load base of a relocatable image, in hex")
@@ -349,30 +422,47 @@ def _counts(counts):
     return " ".join(f"{name}={count}" for name, count in sorted(counts.items()))
 
 
+def _write_list(out_path, seeds, overflow):
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(format_seed_file(seeds, overflow), encoding="ascii", newline="\n")
+
+
 def symbols_command(args) -> int:
     import analyze
 
+    out_path = Path(args.out)
     elf = analyze.Elf(args.elf, base=args.base)
     try:
+        existing = read_seed_file(out_path) if out_path.exists() else SeedFile()
         evidence = symbol_evidence(elf)
-        ranges = dwarf_frame_ranges(elf)
-    except SymbolEvidenceError as exc:
+    except (SeedFileError, SymbolEvidenceError) as exc:
         sys.stderr.write(f"miss_seeds: {exc}\n")
         return 1
     if evidence is None:
         sys.stderr.write("miss_seeds: the image has no .symtab section\n")
         return 1
-    out_path = Path(args.out)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(format_seed_file(dict.fromkeys(evidence.accepted, SYMBOL_RUN)),
-                        encoding="ascii", newline="\n")
+    # The DWARF comparison is a report about the symbols, so a form it cannot read costs no seed.
+    unread = None
+    try:
+        ranges = dwarf_frame_ranges(elf)
+    except SymbolEvidenceError as exc:
+        ranges, unread = None, exc
+    seeds, added, _dropped, overflow = merge(existing, [SeedFile(evidence.accepted)], SYMBOL_RUN)
+    _write_list(out_path, seeds, overflow)
+    candidates = evidence.relocation_candidates
     print(f"SYMBOL_SEEDS total={evidence.total} accepted={len(evidence.accepted)} "
           f"rejected={sum(evidence.rejected.values())} "
-          f"relocation_candidates={len(evidence.relocation_candidates)} out={out_path.name}")
+          f"relocation_candidates={'not-read' if candidates is None else len(candidates)}")
+    if candidates is None:
+        sys.stderr.write(f"miss_seeds: the relocations were not read: {evidence.relocations_unread}\n")
     if evidence.rejected:
         print(f"SYMBOL_SEEDS rejected {_counts(evidence.rejected)}")
     if ranges is not None:
         print(f"SYMBOL_SEEDS debug_frame {_counts(compare_dwarf(evidence.accepted, ranges))}")
+    elif unread is not None:
+        print("SYMBOL_SEEDS debug_frame not-read")
+        sys.stderr.write(f"miss_seeds: the DWARF ranges were not compared: {unread}\n")
+    print(f"SYMBOL_SEEDS merged added={len(added)} total={len(seeds)} out={out_path.name}")
     return 0
 
 
@@ -397,8 +487,7 @@ def main(argv=None) -> int:
         elf = analyze.Elf(args.elf, base=args.base)
         known = frozenset(known_entries(elf, analyze.resolve_extra_spans(None)))
     seeds, added, dropped, overflow = merge(existing, miss_files, args.run, known)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(format_seed_file(seeds, overflow), encoding="ascii", newline="\n")
+    _write_list(out_path, seeds, overflow)
     print(f"MISS_SEEDS merged added={len(added)} dropped_known={len(dropped)} "
           f"total={len(seeds)} out={out_path.name}")
     if overflow:

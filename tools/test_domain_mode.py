@@ -245,9 +245,14 @@ def uncontrolled_matches(text: str) -> list[str]:
     """The functions of a C file that accept a COSIM MATCH without the wrong-result controls.
 
     Only ``cosim_expect_match`` may accept one, and only while it also requires a wrong return
-    value and a wrong store to be reported and prints that they were (#3911).
+    value and a wrong store to be reported and prints that they were (#3911). A function accepts one
+    when it names the MATCH outcome or the empty difference kind, tests for "not a DIFF", or reads a
+    counter other than to require no match or a stated number of differences.
     """
-    accepts = re.compile(r"[!=]=\s*SR_COSIM_OUTCOME_MATCH\b|sr_domain_cosim_match_count\(\)\s*(?!==\s*0u?\b)\S")
+    accepts = re.compile(r"\bSR_COSIM_OUTCOME_MATCH\b|\bSR_COSIM_DIFF_NONE\b"
+                         r"|!=\s*SR_COSIM_OUTCOME_DIFF\b|\bSR_COSIM_OUTCOME_DIFF\s*!="
+                         r"|\bsr_domain_cosim_match_count\(\)\s*(?!==\s*0u?\b)\S"
+                         r"|\bsr_domain_cosim_diff_count\(\)\s*(?!==\s*[1-9])\S")
     controls = ("SR_COSIM_DIFF_V0", "SR_COSIM_DIFF_MEMORY", "cosim control %s: wrong return value caught")
     found = []
     for function in re.finditer(r"(?ms)^\w[\w \t*]*?\b(\w+)\([^;{}]*\)\s*\{\n(.*?)^\}", text):
@@ -268,19 +273,23 @@ class CosimControlTests(unittest.TestCase):
                 if path.suffix not in (".c", ".h", ".inc", ".cpp") or path in (DOMAIN_C, DOMAIN_H):
                     continue
                 text = path.read_text(encoding="utf-8", errors="replace")
-                if "SR_COSIM_OUTCOME_MATCH" in text or "sr_domain_cosim_match_count" in text:
+                if re.search(r"\bSR_COSIM_(?:OUTCOME|DIFF)_|\bSrCosimResult\b|\bsr_domain_cosim_", text):
                     users.append(path)
                     self.assertEqual(uncontrolled_matches(text), [], path.name)
         self.assertEqual(users, [SELFTEST])
 
     def test_the_lint_refuses_a_match_without_controls(self):
         text = SELFTEST.read_text(encoding="utf-8")
-        added = "    CHECK(r.outcome == SR_COSIM_OUTCOME_MATCH, \"new case\");\n"
         anchor = "    sr_domain_cosim_release();\n}\n"
         self.assertEqual(text.count(anchor), 1)
-        self.assertEqual(uncontrolled_matches(text.replace(anchor, added + anchor)), ["test_cosim_dual_run"])
-        counted = "    CHECK(sr_domain_cosim_match_count() == 1u, \"new case\");\n"
-        self.assertEqual(uncontrolled_matches(text.replace(anchor, counted + anchor)), ["test_cosim_dual_run"])
+        for condition in ("r.outcome == SR_COSIM_OUTCOME_MATCH", "SR_COSIM_OUTCOME_MATCH == r.outcome",
+                          "r.outcome != SR_COSIM_OUTCOME_DIFF", "SR_COSIM_OUTCOME_DIFF != r.outcome",
+                          "r.first_kind == SR_COSIM_DIFF_NONE && r.diff_bytes == 0u",
+                          "sr_domain_cosim_match_count() == 1u", "1u == sr_domain_cosim_match_count()",
+                          "sr_domain_cosim_diff_count() == 0u", "!sr_domain_cosim_diff_count()"):
+            with self.subTest(condition=condition):
+                added = f"    CHECK({condition}, \"new case\");\n"
+                self.assertEqual(uncontrolled_matches(text.replace(anchor, added + anchor)), ["test_cosim_dual_run"])
         self.assertEqual(uncontrolled_matches(text.replace("SR_COSIM_DIFF_MEMORY", "SR_COSIM_DIFF_V0")),
                          ["cosim_expect_match"])
 

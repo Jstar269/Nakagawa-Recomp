@@ -13,7 +13,8 @@ checked against the table alone.
 
 ``RoutinePairTests`` runs three routines of the C library kind (memcpy, strlen, strtol) the
 same way, over all guest RAM, and against an independent MIPS implementation when the
-``unicorn`` Python package is installed. The test prints which evidence each lane is.
+``unicorn`` Python package is installed. Hosted CI does not install it, so that comparison runs
+only on a host that has it. The test prints which evidence each lane is.
 """
 
 from __future__ import annotations
@@ -615,7 +616,7 @@ class RoutinePairTests(unittest.TestCase):
                     **{f"m{at:08x}": byte for at, byte in run.writes.items() if byte}} for run in self.runs]
         self.assertEqual(self._differences(self.native, defined), [])
 
-    @unittest.skipUnless(unicorn, "TOOLCHAIN_MISSING: the unicorn Python package is the independent MIPS core")
+    @unittest.skipUnless(unicorn, "NOT_RUN: the unicorn Python package, the independent MIPS core, is not installed")
     def test_routines_match_an_independent_mips_core(self):
         assert unicorn is not None
         reference = _reference_lane(self.fixture.image.read_bytes(), self.data, self.plan)

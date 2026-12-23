@@ -952,29 +952,34 @@ class AnalysisSeedTests(_Fixture):
 FUNC, OBJECT = 2, 1
 
 
-def _with_sections(blob, symbols=(), debug_frame=None, relocations=None, entry_size=16):
+def _with_sections(blob, symbols=(), debug_frame=None, relocations=None, entry_size=16, standard=None):
     """``_synthetic_elf`` bytes with a ``.symtab`` of (value, size, type, section index) added,
-    and a ``.debug_frame`` and PSP relocations of (offset, type) when given."""
+    and a ``.debug_frame`` and PSP relocations of (offset, type) when given. ``standard`` maps a
+    section index to the (offset, type, symbol index) records of an SHT_REL table for it."""
     out = bytearray(blob)
     shoff, = struct.unpack_from("<I", out, 32)
     count, names_index = struct.unpack_from("<HH", out, 48)
     headers = [list(struct.unpack_from("<10I", out, shoff + 40 * i)) for i in range(count)]
     names = bytes(out[headers[names_index][4]:headers[names_index][4] + headers[names_index][5]])
 
-    def add(name, kind, data, entry=0, link=0):
+    def add(name, kind, data, entry=0, link=0, info=0):
         nonlocal names
         out.extend(b"\0" * (-len(out) % 4))
-        headers.append([len(names), kind, 0, 0, len(out), len(data), link, 0, 4, entry])
+        headers.append([len(names), kind, 0, 0, len(out), len(data), link, info, 4, entry])
         names += name + b"\0"
         out.extend(data)
 
     table = bytes(16) + b"".join(struct.pack("<IIIBBH", 0, value, size, kind, 0, index)
                                  for value, size, kind, index in symbols)
     add(b".symtab", 2, table, entry_size)
+    symtab_index = len(headers) - 1
     if debug_frame is not None:
         add(b".debug_frame", 1, debug_frame)
     if relocations is not None:
         add(b".rel.data", 0x700000A0, b"".join(struct.pack("<II", *item) for item in relocations), 8)
+    for section, records in (standard or {}).items():
+        add(b".rel", 9, b"".join(struct.pack("<II", offset, symbol << 8 | kind)
+                                 for offset, kind, symbol in records), 8, symtab_index, section)
     headers[names_index][4:6] = [len(out), len(names)]
     out.extend(names + b"\0" * (-len(names) % 4))
     struct.pack_into("<I", out, 32, len(out))
@@ -1032,6 +1037,48 @@ class SymbolSeedTests(_Fixture):
         self.assertEqual(evidence.accepted, {base: base + 32, base + TARGET - ENTRY: base + TARGET - ENTRY + 12})
         self.assertEqual(evidence.relocation_candidates, {base + interior})
         self.assertNotIn(base + interior, evidence.accepted)
+        # Without a load base the PSP relocations are not applied, which is no count of zero.
+        unread = miss_seeds.symbol_evidence(analyze.Elf(elf.data))
+        self.assertEqual(set(unread.accepted), {0, TARGET - ENTRY})
+        self.assertIsNone(unread.relocation_candidates)
+        self.assertIn("--base", unread.relocations_unread)
+
+    #: jal 12; lui t1, 0; lui t0, 1; addiu t0, t0, -0x7fec, which names 0x8014 from the run of two;
+    #: and an addiu of t1 whose record follows no HI16, so nothing says which address it completes.
+    NAMING = {16: 0x0C000000 | (12 >> 2), 32: 0x3C090000, 36: 0x3C080001, 40: 0x25088014, 44: 0x25290018}
+
+    def test_every_relocation_kind_that_names_code_is_counted(self):
+        words = {address: 0 for address in range(0, 0x8020, 4)} | self.NAMING
+        symbols = [(0, 8, FUNC, 1), (0, 0, FUNC, 0)]        # one function, one undefined symbol
+        named = {8, 12, 0x8014}                              # by pointer, jal and the pair
+        text = [(16, 4), (32, 5), (36, 5), (40, 6), (44, 6)]
+        base, data = 0x08804000, 0x8100
+        pointers = (8, 0, 4, data, 0x10)
+        image = _synthetic_elf(words, 0, pointers=pointers, e_type=analyze.ET_SCE_PRX)
+        evidence = miss_seeds.symbol_evidence(analyze.Elf(_with_sections(
+            image, symbols, relocations=[*text, (data, 2), (data + 4, 2), (data + 12, 2)]), base=base))
+        self.assertEqual(evidence.relocation_candidates, {base + target for target in named})
+        # The tables a -Wl,-q link keeps. A record against the undefined symbol or no symbol names
+        # nothing, and neither does a table for a section that is not loaded (here .shstrtab).
+        standard = {1: [(*record, 1) for record in text],
+                    2: [(data, 2, 1), (data + 4, 2, 1), (data + 8, 2, 2), (data + 12, 2, 1), (data + 16, 2, 0)],
+                    3: [(data + 16, 2, 1)]}
+        linked = _with_sections(_synthetic_elf(words, 0, pointers=pointers), symbols, standard=standard)
+        for load, shift in ((None, 0), (base, base)):
+            with self.subTest(base=load):
+                evidence = miss_seeds.symbol_evidence(analyze.Elf(linked, base=load))
+                self.assertEqual(evidence.accepted, {shift: shift + 8})
+                self.assertEqual(evidence.relocation_candidates, {shift + target for target in named})
+
+    def test_relocations_that_cannot_be_read_are_not_a_count_and_cost_no_seed(self):
+        for e_type, record, message in ((1, (ENTRY, 2, 1), "not linked"), (2, (ENTRY, 2, 9), "names a symbol")):
+            with self.subTest(message=message):
+                symbols = [(0 if e_type == 1 else ENTRY, 32, FUNC, 1)]
+                evidence = miss_seeds.symbol_evidence(analyze.Elf(_with_sections(
+                    _synthetic_elf(WORDS, ENTRY, e_type=e_type), symbols, standard={1: [record]})))
+                self.assertEqual(evidence.accepted, {ENTRY: ENTRY + 32})
+                self.assertIsNone(evidence.relocation_candidates)
+                self.assertIn(message, evidence.relocations_unread)
 
     def test_each_bad_symbol_is_counted_under_its_own_reason(self):
         text_end = max(WORDS) + 4
@@ -1066,6 +1113,23 @@ class SymbolSeedTests(_Fixture):
         # A segment that is not executable holds no function either.
         struct.pack_into("<I", image, 52 + 24, 6)
         self.assertEqual(self.evidence(self.GOOD, blob=bytes(image)).rejected[miss_seeds.OUTSIDE_SEGMENT], 2)
+
+    def test_a_symbol_inside_two_executable_segments_is_refused(self):
+        image = bytearray(_synthetic_elf(WORDS, ENTRY))
+        image[84:116] = image[52:84]                         # a second PT_LOAD over the same bytes
+        struct.pack_into("<H", image, 44, 2)                 # e_phnum
+        struct.pack_into("<I", image, 84 + 16, 32)           # p_filesz: the entry function alone
+        evidence = self.evidence(self.GOOD, blob=bytes(image))
+        self.assertEqual(evidence.accepted, {TARGET: TARGET + 12})
+        self.assertEqual(evidence.rejected[miss_seeds.OUTSIDE_SEGMENT], 1)
+
+    def test_a_symbol_in_a_loaded_section_that_is_not_executable_is_refused(self):
+        image = bytearray(_synthetic_elf(WORDS, ENTRY, pointers=(0,) * 4))
+        data = 0x00010100                                    # .data, inside the executable segment
+        self.assertEqual(self.evidence([(data, 16, FUNC, 2)], blob=bytes(image)).rejected.get(miss_seeds.OUTSIDE_SECTION), 1)
+        shoff, = struct.unpack_from("<I", image, 32)
+        struct.pack_into("<I", image, shoff + 2 * 40 + 8, 6)   # the same section, now executable
+        self.assertEqual(self.evidence([(data, 16, FUNC, 2)], blob=bytes(image)).accepted, {data: data + 16})
 
     def test_overlapping_extents_are_all_refused_and_an_alias_counts_once(self):
         inner = (ENTRY + 8, 8, FUNC, 1)
@@ -1125,6 +1189,14 @@ class SymbolSeedTests(_Fixture):
                 counts = miss_seeds.compare_dwarf(accepted, found)
                 self.assertEqual({name: count for name, count in counts.items() if count}, expected)
 
+    def test_the_dwarf_ranges_of_a_rebased_module_are_guest_addresses(self):
+        words = {address - ENTRY: word for address, word in WORDS.items()}
+        image = _synthetic_elf(words, 0, e_type=analyze.ET_SCE_PRX)
+        symbols = [(value - ENTRY, size, kind, index) for value, size, kind, index in self.GOOD]
+        frames = _debug_frame([(value, size) for value, size, _kind, _index in symbols])
+        elf = analyze.Elf(_with_sections(image, symbols, frames), base=0x08804000)
+        self.assertEqual(miss_seeds.dwarf_frame_ranges(elf), miss_seeds.symbol_evidence(elf).accepted)
+
     def test_a_dwarf_form_the_reader_does_not_know_is_refused_by_name(self):
         good = _debug_frame(((ENTRY, 32),))
         for blob, message in ((_debug_frame((), version=9), "unknown version"),
@@ -1145,32 +1217,68 @@ class SymbolSeedTests(_Fixture):
         with contextlib.redirect_stdout(io.StringIO()) as output:
             self.assertEqual(miss_seeds.main(["symbols", f"--elf={elf}", f"--out={seeds}"]), 0)
         self.assertEqual(output.getvalue().splitlines(), [
-            "SYMBOL_SEEDS total=3 accepted=2 rejected=1 relocation_candidates=0 out=symbol_seeds.txt",
+            "SYMBOL_SEEDS total=3 accepted=2 rejected=1 relocation_candidates=0",
             "SYMBOL_SEEDS rejected not-a-function=1",
-            "SYMBOL_SEEDS debug_frame different-end=0 dwarf-only=0 equal=1 symbol-only=1"])
+            "SYMBOL_SEEDS debug_frame different-end=0 dwarf-only=0 equal=1 symbol-only=1",
+            "SYMBOL_SEEDS merged added=2 total=2 out=symbol_seeds.txt"])
         result = subprocess.run([sys.executable, str(ROOT / "tools" / "analyze.py"), str(elf),
                                  f"--miss-seeds={seeds}", "--quiet"], cwd=ROOT, capture_output=True, text=True)
         self.assertIn("MISS_SEEDS_APPLIED seeds=2 applied=1 known=1 ignored=0", result.stdout)
+        # A list that already holds seeds keeps them, with their runs and the overflow note.
+        found = "0x08900050 run=night1\n"
+        seeds.write_text(f"{miss_seeds.HEADER}\n# entry_points_overflow=3\n"
+                         f"0x{TARGET:08x} run=night2\n{found}", encoding="ascii")
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(miss_seeds.main(["symbols", f"--elf={elf}", f"--out={seeds}"]), 0)
+        self.assertIn("merged added=1 total=3", output.getvalue())
+        self.assertEqual(seeds.read_text(encoding="ascii"),
+                         f"{miss_seeds.HEADER}\n# entry_points_overflow=3\n0x{ENTRY:08x} run=elf-symbols\n"
+                         f"0x{TARGET:08x} run=night2\n{found}")
+        # A file that is no seed list is refused and left as it is.
+        other = self.work / "other.txt"
+        other.write_text("not seeds\n", encoding="ascii")
+        with contextlib.redirect_stderr(io.StringIO()) as errors:
+            self.assertEqual(miss_seeds.main(["symbols", f"--elf={elf}", f"--out={other}"]), 1)
+        self.assertIn("not a seed record", errors.getvalue())
+        self.assertEqual(other.read_text(encoding="ascii"), "not seeds\n")
         # An image without a table writes nothing.
         with contextlib.redirect_stderr(io.StringIO()) as errors:
             self.assertEqual(miss_seeds.main(["symbols", f"--elf={self.elf_path}", f"--out={seeds}.none"]), 1)
         self.assertIn("no .symtab", errors.getvalue())
         self.assertFalse(Path(f"{seeds}.none").exists())
 
+    def test_unreadable_dwarf_or_relocations_do_not_cost_the_seeds(self):
+        elf, seeds = self.work / "odd.elf", self.work / "odd_seeds.txt"
+        elf.write_bytes(_with_sections(self.elf_path.read_bytes(), self.GOOD,
+                                       _debug_frame(((ENTRY, 32),), augmentation=b"zR\0"),
+                                       standard={1: [(ENTRY, 2, 9)]}))
+        with contextlib.redirect_stdout(io.StringIO()) as output, \
+                contextlib.redirect_stderr(io.StringIO()) as errors:
+            self.assertEqual(miss_seeds.main(["symbols", f"--elf={elf}", f"--out={seeds}"]), 0)
+        self.assertEqual(set(miss_seeds.read_seed_file(seeds).seeds), {ENTRY, TARGET})
+        self.assertIn("relocation_candidates=not-read", output.getvalue())
+        self.assertIn("SYMBOL_SEEDS debug_frame not-read", output.getvalue())
+        self.assertIn("unknown version or augmentation", errors.getvalue())
+        self.assertIn("names a symbol", errors.getvalue())
+
     @unittest.skipUnless(shutil.which("mipsel-linux-gnu-gcc"),
-                         "TOOLCHAIN_MISSING: mipsel-linux-gnu-gcc is required to build a real symbol table")
+                         "NOT_RUN: mipsel-linux-gnu-gcc, which builds a real symbol table, is not installed")
     def test_a_compiled_image_gives_the_same_extents_twice(self):
         source, elf = self.work / "real.c", self.work / "real.elf"
         source.write_text("int leaf(int a) { return a * 3; }\n"
                           "int (*volatile table[1])(int) = { leaf };\n"
                           "int __start(void) { return table[0](1); }\n", encoding="ascii")
         subprocess.run(["mipsel-linux-gnu-gcc", "-g", "-O1", "-march=mips2", "-mabi=32", "-mno-abicalls", "-fno-pic",
-                        "-G0", "-nostdlib", "-static", "-Ttext=0x08900000", "-o", str(elf), str(source)], check=True)
+                        "-G0", "-nostdlib", "-static", "-Wl,-q", "-Ttext=0x08900000", "-o", str(elf), str(source)], check=True)
         image = analyze.Elf(str(elf))
         evidence, ranges = miss_seeds.symbol_evidence(image), miss_seeds.dwarf_frame_ranges(image)
         self.assertEqual(len(evidence.accepted), 2)
         self.assertEqual(set(evidence.rejected), {miss_seeds.NOT_A_FUNCTION})
         self.assertEqual(ranges, evidence.accepted)
+        # Its kept relocations name only the two functions; without leaf's symbol, one is a candidate.
+        self.assertEqual(evidence.relocation_candidates, frozenset())
+        leaf = min(evidence.accepted)
+        self.assertEqual(miss_seeds._relocation_candidates(image, {}), {leaf})
 
 
 class MergeCommandTests(_Fixture):
