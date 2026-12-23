@@ -1019,7 +1019,9 @@ class LibraryBuildTests(unittest.TestCase):
         folder = self.data / "titles" / "TEST70065" / "decrypted"
         self.assertEqual((folder / "libfont.prx").read_bytes(), library)
         self.assertEqual((folder / "EBOOT.elf").read_bytes(), program)
-        self.assertEqual(sorted(p.name for p in folder.iterdir()), ["EBOOT.elf", "libfont.prx"])
+        # Each program has a note beside it that says which encrypted file it came from (#5583).
+        self.assertEqual(sorted(p.name for p in folder.iterdir()),
+                         ["EBOOT.elf", "EBOOT.elf.source", "libfont.prx", "libfont.prx.source"])
         self.assertEqual(staged, [], "the engine reads the image; no encrypted copy is staged")
 
     def test_the_default_job_count_follows_the_cpus(self) -> None:
