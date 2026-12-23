@@ -1213,17 +1213,18 @@ One console is one data point; see §11. Nothing here closes issue #70
     23 bits of the word `vrndi.s` would return. From the thread-entry RCX the first draws are `0x3F894E24` and
     `0x40094E24`. C000 lanes 1-3 kept their values.
 
-  Prefix cells, recorded but not implemented: under a negate-all S prefix `vh2f`, `vuc2i` and `vwbn` flipped the
+  Prefix cells: under a negate-all S prefix `vh2f`, `vuc2i` and `vwbn` flipped the
   raw sign bit of each source word, NaN words included. Under the `wzyx` swizzle with lanes 0 and 2 negated,
   `vh2f` read +0 (then negated) for a lane outside the width, while `vuc2i` kept the source word and applied only
   the negation. `vsocp` ignored both S prefixes. The generated code and `sr_vfpu_interp` implement these forms
-  under identity S, T and D prefixes only (`sr_vfpu_h2f`, `sr_vfpu_uc2i`, `sr_vfpu_socp`, `sr_vfpu_wbn` and
+  (`sr_vfpu_h2f`, `sr_vfpu_uc2i`, `sr_vfpu_socp`, `sr_vfpu_wbn` and
   `sr_vfpu_rndf_step` in `src/rt/recomp.h`), at the measured widths `vh2f.s/.p`, `vuc2i.s`, `vsocp.s/.p`,
   `vwbn.s` and `vrndf1.s/vrndf2.s`. Before this entry both lanes refused every one of them.
   `check_vfpu_forms_measured` in `tests/native/vfpu_interp_selftest.c` pins every no-prefix word above in both lanes.
+  Both lanes take the S prefixes above for `vh2f`, `vwbn` and `vsocp`, and for `vuc2i` the prefixes pspautotests
+  records ([below](#vfpu-prefixes-pspautotests-records)).
   `vwbn.s` applies the rule at every exponent; only the eight listed have cells. Unmeasured, and failing closed in
-  both lanes: a pending prefix (the T and D prefixes were never set), the other widths, `vf2h`, `vrnds`, and
-  `vc2i`. `vus2i.s/.p` are implemented in both lanes from the recorded PSP read `PSP-VFPU-VUS2I-001` (probe case
+  both lanes: every other pending prefix (this run never set the T and D prefixes) and the other widths. `vus2i.s/.p` are implemented in both lanes from the recorded PSP read `PSP-VFPU-VUS2I-001` (probe case
   `vfpu-vus2i` on a PSP-3000, 2026-11-08, which also read `vs2i`). The exact identity-prefix `vus2i.t` word `0xd03a8008` uses
   the later `PSP-VFPU-RESERVED-001` result. Other `.t` operand encodings and `.q` still stop.
   `vuc2i` and `vc2i` with `.q` size bits (a source register field with neither the transpose nor the offset bit)
@@ -4450,6 +4451,46 @@ gt-gu-teardown
 gt-done
 ge-timing-done
 ```
+
+### VFPU prefixes pspautotests records
+
+Not a run of this project's probes, so no evidence id: the `.expected` files of pspautotests `49ed32cd`
+`tests/cpu/vfpu`, recorded on a PSP (issue #5706). `check_pspautotests_prefixes` in
+`tests/native/vfpu_interp_selftest.c` pins their rows, and both lanes share the rules in `src/rt/recomp.h`.
+S, T and D are the words `vpfxs`, `vpfxt` and `vpfxd` leave pending.
+
+| Form | Rule the rows fix | Rows |
+| --- | --- | --- |
+| `vrcp`, `vrsq`, `vsin`, `vcos`, `vexp2`, `vlog2`, `vsqrt`, `vasin`, `vnrcp`, `vnsin`, `vrexp2`, `vdiv` | A prefix acts on the last lane only, by the fields of lane 0, as on `.s` | `prefix_sat`, `prefix_consume` |
+| `vadd.s/.p/.t` and the last lane above | A swizzle that names a lane past the width writes +0 | `prefix_ctrl`, `prefix_sat` |
+| `vscl` | T applies, with every lane's swizzle read as `x`, a constant's index too | `prefix_consume`, `prefixes` |
+| `vcrs.t` | The S swizzle is ignored and the negate applies | `prefix_consume` |
+| `vneg`, `vabs` | A negated lane stays negated; `vabs` takes the absolute value under the negate | `prefix_consume` |
+| `vone`, `vidt` | The S negate applies to the constant | `prefix_consume` |
+| `vsat1` | Its own [-1:1] replaces the D saturation | `prefix_consume` |
+| `vbfy1` | T applies under the form's own swizzle | `prefix_consume` |
+| `vdot`, `vhdp`, `vfad`, `vavg` | A constant pair in a lane past the width joins the sum; `vfad` and `vavg` keep T's abs bits and take D | `prefix_lanes`, `prefix_consume` |
+| `vuc2i.s`, `vc2i.s`, `vus2i`, `vs2i`, `vh2f`, `vf2h` | S acts on the raw word, T changes nothing, D saturates each result word as a float | `prefix_unpack`, `prefix_consume` |
+
+Three rules without a prefix come from the same files. `vrot` with the angle in a destination register writes the
+sine and zero lanes first and takes the cosine of what that register then holds (`vrot`). `vcrsp.t` whose
+destination overlaps S writes z, then y, then x, each reading S as it is by then (`overlap_vcrsp`). A product
+below the smallest normal is a zero of its sign even where rounding would reach the smallest normal (`fcr31`).
+
+Refused by name in both lanes, because one line per form does not fix a rule. These need a PSP read:
+
+- `vcrsp.t`, `vqmul.q`, `vtfm` and `vhtfm` under any prefix (only the last result lane changes);
+- `vmmov` under an S or D prefix and `vmscl` under any prefix (the first column is unchanged, the others are not recorded);
+- `vrot` under an S prefix (the sine lanes change, the cosine does not);
+- lane 0's write mask on a last-lane form wider than `.s`;
+- an integer unpack whose S swizzle leaves the width (it replays an earlier word of the prefix unit);
+- `vcrsp.t` with its destination on T.
+
+Extended by rule and not recorded: the +0 lane for `vsub`, `vmul` and `vscl`; `vcrs.t` with a constant or a
+partly negated operand; a T negate on `vfad`, `vavg` and `vbfy`; the T prefix of `vbfy2`, whose one row fits
+either reading. Unchanged and not recorded: a swizzle past the width on `vmin`, `vmax`, the compares, `vmov` and
+the dot forms, a swizzle in a lane past the width, `vzero` under a negate, and `vmmul`, `vmidt`, `vmzero` and
+`vmone` under a prefix past the first column.
 
 ## Pending PSP-3000 measurement campaign
 

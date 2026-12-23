@@ -77,6 +77,27 @@ VFIM_HALVES: tuple[int, ...] = (
 VFIM_PREFIX_HALVES: tuple[int, ...] = (0x0000, 0x3C00, 0xC000, 0x7C00, 0x7C01, 0x8000, 0x0400, 0x7BFF)
 
 
+# The words check_pspautotests_prefixes() runs through both lanes: every directly emitted
+# instruction of its rows (pspautotests 49ed32cd tests/cpu/vfpu, recorded on a PSP, issue #5706).
+PREFIX_RECORDED_WORDS: tuple[int, ...] = (
+    0x60050400, 0x60050480, 0x60058400, 0x60058480, 0x60858480, 0x61050400, 0x63858480, 0x64058480, 0x64858480,
+    0x64880400, 0x64880480, 0x64888400, 0x64888480, 0x65058480, 0x66058480, 0x66088400, 0x66858400, 0x67080480,
+    0x6C058482, 0x6D058480, 0x6D858480, 0x6F058480, 0x6F858480, 0xD0008480, 0xD0018480, 0xD0028480, 0xD0038080,
+    0xD0048480, 0xD0058480, 0xD0068080, 0xD0078080, 0xD0100400, 0xD0100480, 0xD0108400, 0xD0108480, 0xD0118480,
+    0xD0128480, 0xD0138480, 0xD0148480, 0xD0158480, 0xD0168480, 0xD0178480, 0xD0188480, 0xD01A8480, 0xD01C8480,
+    0xD0330480, 0xD0380400, 0xD03A0480, 0xD03B0480, 0xD03C8480, 0xD03D8480, 0xD03E8480, 0xD03F8480, 0xD0448480,
+    0xD0450480, 0xD0698080, 0xD2028480, 0xD2208480, 0xD2808480, 0xD30A0400, 0xF004A480, 0xF1058400, 0xF1858400,
+    0xF1858480, 0xF2058480, 0xF2848000, 0xF2848040, 0xF284C000, 0xF2858400, 0xF2858480, 0xF3808480, 0xF3838080,
+    0xF3868080, 0xF3A00080, 0xF3A02080, 0xF3A08000, 0xF3A08080, 0xF3A08480, 0xF3A0A000, 0xF3A0A080, 0xF3A0C000,
+    0xF3A0C080, 0xF3A0E080, 0xF3A40080, 0xF3A42080, 0xF3A48000, 0xF3A48080, 0xF3A4A000, 0xF3A4A080, 0xF3A4C000,
+    0xF3A4C080, 0xF3A4E080, 0xF3A50080, 0xF3A52080, 0xF3A58000, 0xF3A58080, 0xF3A5A000, 0xF3A5A080, 0xF3A5C000,
+    0xF3A5C080, 0xF3A5E080, 0xF3AA0080, 0xF3AA2080, 0xF3AA8000, 0xF3AA8080, 0xF3AAA000, 0xF3AAA080, 0xF3AAC000,
+    0xF3AAC080, 0xF3AAE080, 0xF3B20080, 0xF3B22080, 0xF3B28000, 0xF3B28080, 0xF3B2A000, 0xF3B2A080, 0xF3B2C000,
+    0xF3B2C080, 0xF3B2E080, 0xF3B70080, 0xF3B72080, 0xF3B78000, 0xF3B78080, 0xF3B7A000, 0xF3B7A080, 0xF3B7C000,
+    0xF3B7C080, 0xF3B7E080,
+)
+
+
 def census_gap_size(word: int) -> int:
     """Vector size 1..4 from bit 7 (low) and bit 15 (high)."""
     return int(_decode_size_independent(word))
@@ -249,6 +270,9 @@ def build_cases() -> tuple[list[tuple[int, str, int]], int, tuple[int, int]]:
     for w in CENSUS_GAP_WORDS:
         cases.append((w, f"census-{w:08x}", census_gap_size(w)))
 
+    for w in PREFIX_RECORDED_WORDS:
+        cases.append((w, f"prefix-{w:08x}", census_gap_size(w)))
+
     # Finite distinct-bank inputs, split encodings and nonzero destination lanes.
     cases.extend((
         (0xD2A50884, "vcmovt-p-cc5-set", 2),
@@ -260,8 +284,8 @@ def build_cases() -> tuple[list[tuple[int, str, int]], int, tuple[int, int]]:
         (0xD03D8883, "vi2c-q-byte-order", 4),
         (0xD03E8884, "vi2us-q-clamp", 4),
         (0xD03F8884, "vi2s-q-two-words", 4),
-        (_bin_word(0x3C, 4, 2, 4, 8, 12), "vmscl-p-last-row-prefix", 2),
-        (_matrix1_word(0, 2, 4, 8), "vmmov-p-last-row-prefix", 2),
+        (_bin_word(0x3C, 4, 2, 4, 8, 12), "vmscl-p-split-encoding", 2),
+        (_matrix1_word(0, 2, 4, 8), "vmmov-p-split-encoding", 2),
     ))
     for mode, name in enumerate(("vf2in", "vf2iz", "vf2iu", "vf2id")):
         word = (0x34 << 26) | ((0x10 + mode) << 21) | (7 << 16) | (8 << 8) | 4

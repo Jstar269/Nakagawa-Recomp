@@ -245,7 +245,7 @@ class TestEmissionShape(unittest.TestCase):
          0x0000BEEF, "vrcp.s", ['SR_NAN_TRAP_V(0x0000beefu,"vrcp.s",3u,_d,1,_s,1)']),
         ("vscl.s", lambda options=None: codegen.effect(0x0000BEEF,
                                           vfpu_lane(0x19, 2, 1, 2, 3, 2), options=options)[0],
-         0x0000BEEF, "vscl.s", ['SR_NAN_TRAP_V2(0x0000beefu,"vscl.s",3u,_d,2,_s,2,(&_sc),1)']),
+         0x0000BEEF, "vscl.s", ['SR_NAN_TRAP_V2(0x0000beefu,"vscl.s",3u,_d,2,_s,2,_t,2)']),
     ]
 
     def test_option_off_emits_no_check_at_all(self):
@@ -827,6 +827,8 @@ void sr_vwrite(CpuState *s, const uint8_t *idx, float *d, int n, uint32_t dprefi
     (void)dprefix;
     for (int i = 0; i < n; i++) s->v[idx[i]] = d[i];
 }
+/* A form that refuses a pending prefix stops through this; the fixtures set none. */
+void sr_unimplemented(uint32_t addr, const char *what) { (void)addr; (void)what; abort(); }
 float sr_vfpu_rcp(float x) { return x == 0.0f ? 1.0f / x : 1.0f / x; }
 float sr_vfpu_rsqrt(float x) { return 1.0f / x; }
 float sr_vfpu_sqrt(float x) { return (float)__builtin_sqrt((double)x); }
@@ -1177,6 +1179,7 @@ class TestVtfmTrap(TrapHarness):
 int main(void) {{
     CpuState st; CpuState *s = &st;
     memset(s, 0, sizeof *s);
+    s->vfpuCtrl[0] = s->vfpuCtrl[1] = 0xe4u;  /* no prefix pending: vtfm refuses one */
     {loads}
     body(s);
     {lane_reads(self.dest)}
@@ -1190,6 +1193,7 @@ int main(void) {{
     CpuState st; CpuState *s = &st;
     memset(s, 0, sizeof *s);
     s->pc = 0x{self.PC:08x}u;
+    s->vfpuCtrl[0] = s->vfpuCtrl[1] = 0xe4u;
     {loads}
     int rc = sr_vfpu_interp(s, 0x{self.word:08x}u);
     printf("RC=%d\\n", rc);

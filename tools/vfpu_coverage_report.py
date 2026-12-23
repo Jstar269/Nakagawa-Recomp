@@ -586,6 +586,14 @@ def overlap_diff_words() -> frozenset[int]:
     return frozenset(word for word, _, _ in cases)
 
 
+@lru_cache(maxsize=1)
+def _prefix_recorded_words() -> frozenset[int]:
+    """Words check_pspautotests_prefixes pins in both lanes (issue #5706)."""
+    import vfpu_overlap_diff_gen
+
+    return frozenset(vfpu_overlap_diff_gen.PREFIX_RECORDED_WORDS)
+
+
 def sweep_words() -> frozenset[int]:
     """Words vfpu_interp_selftest runs through check_alias_edge_sweep (AOT body vs sr_vfpu_interp
     over register-overlap instances, edge-value lanes and drawn S/T/D prefixes)."""
@@ -630,9 +638,11 @@ def _differential_tests(record: Record, synthetic_words: set[int]) -> list[str]:
 
 def _pspautotests_selftests(word: int, op: int, size: object) -> list[str]:
     """Selftests that pin a form to result words of pspautotests e37443a6 (recorded on a PSP,
-    not a docs/HARDWARE_ORACLE.md row, so tools/verification_ledger.py does not count them as
-    hardware-measured): vdet.p/.t/.q, vsbn.s, vt5551.q/vt5650.q and the vc2i/vuc2i words
-    with .q size bits."""
+    not an evidence row of docs/HARDWARE_ORACLE.md, so tools/verification_ledger.py does not count
+    them as hardware-measured): vdet.p/.t/.q, vsbn.s, vt5551.q/vt5650.q, the vc2i/vuc2i words
+    with .q size bits and the words recorded under a prefix."""
+    if word in _prefix_recorded_words():
+        return ["vfpu-interp-selftest:check_pspautotests_prefixes"]
     sub3, jump, sel = (word >> 23) & 7, (word >> 21) & 0x1F, (word >> 16) & 0x1F
     if (op, sub3) == (0x19, 6) and size in {2, 3, 4}:
         return ["vfpu-interp-selftest:check_pspautotests_vdet"]
