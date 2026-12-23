@@ -2525,11 +2525,8 @@ static uint32_t h_SynthReal(CpuState *s) {
         self.assertEqual(
             unsupported,
             {
-                "0x0282a3bd": ("sceHttpGetContentLength", "0x80010086"),
-                "0x03d9526f": ("sceHttpSetResolveRetry", "0x80010086"),
                 "0x0c116e1b": ("sceAtracLowLevelDecode", "0x80630004"),
                 "0x1575d64b": ("sceAtracLowLevelInitDecoder", "0x80630004"),
-                "0x1f0fc3e3": ("sceHttpSetRecvTimeOut", "0x80010086"),
                 "0x2255551e": ("sceHttpGetNetworkPspError", "0x80010086"),
                 # The net stack's thread and pool bookkeeping and adhoc discovery stop (offline).
                 "0x50647530": ("sceNetFreeThreadinfo", "0x80010086"),
@@ -2541,18 +2538,13 @@ static uint32_t h_SynthReal(CpuState *s) {
                 "0xf7d13214": ("sceNetAdhocDiscoverStop", "0x80010086"),
                 "0xa2246614": ("sceNetAdhocDiscoverTerm", "0x80010086"),
                 "0x011f03c1": ("sceRtcGetAccumulativeTime", "0x80020002"),
-                "0x191cdeff": ("sceSslEnd", "0x80010086"),
                 # sceNetApctlDelHandler left this list once the offline Apctl handlers were
                 # modelled from PSPAutotests net/inet/offline (#4317).
-                "0xf9d8eb63": ("sceHttpsEnd", "0x80010086"),
-                "0x3eaba285": ("sceHttpAddExtraHeader", "0x80010086"),
                 "0x438a385a": ("sceGeSaveContext", "0x80020002"),
                 "0x0bf608fb": ("sceGeRestoreContext", "0x80020002"),
                 "0xf9275d98": ("sceKernelLoadModuleBufferUsbWlan", "0x80020002"),
                 "0x72189c48": ("sceImposeSetUMDPopup", "0x80010086"),
                 "0x8c943191": ("sceImposeGetBatteryIconStatus", "0x80010086"),
-                "0xab1abe07": ("sceHttpInit", "0x80010086"),
-                "0xd1c8945e": ("sceHttpEnd", "0x80010086"),
                 "0xd1f59fdb": ("sceAtracStartEntry", "0x80630004"),
                 # sceMp3 entry points whose contracts are not established are refused by name.
                 "0x8ab81558": ("sceMp3StartEntry", "0x80010086"),

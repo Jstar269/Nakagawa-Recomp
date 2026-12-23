@@ -466,11 +466,13 @@ default 10000).
     refused by name whatever either switch says: its dialog finishes cancelled and `sceNetAdhocctlInit` with its
     system id (type 2) stops the run, since it would send a program from the game disc to another console
     ([#3365](https://github.com/Jstar269/nakagawa-recomp/issues/3365)).
-    The ad hoc game-mode and discovery calls (`sceNetAdhocGameMode*`, `sceNetAdhocDiscover*`) and a few HTTP and
-    SSL calls (`sceHttpInit`, `sceHttpEnd`, `sceSslEnd` and others) are registered refusals: they return
-    `0x80010086` to the game and log one line naming the call. `sceNetApctlInit`, `Term`, `GetState`,
-    `AddHandler` and `DelHandler` run the access-point library with no access point. A network import with no
-    handler (most `sceHttp*` and `sceSsl*` calls among them) stops the run by name (`unsupported-import-<name>`),
+    The ad hoc game-mode and discovery calls (`sceNetAdhocGameMode*`, `sceNetAdhocDiscover*`) are registered
+    refusals: they return `0x80010086` to the game and log one line naming the call. `sceNetApctlInit`, `Term`,
+    `GetState`, `AddHandler` and `DelHandler` run the access-point library with no access point. `sceHttp` keeps a
+    game's templates, connections and requests as on a PSP; a send fails at the host lookup and nothing is sent.
+    `sceSslInit`, `sceHttpsInit` and the calls around them succeed and do nothing, since no connection is ever
+    made ([#5679](https://github.com/Jstar269/nakagawa-recomp/issues/5679)). A network import with no
+    handler (the `sceNetInet` sockets among them) stops the run by name (`unsupported-import-<name>`),
     and so does a call with a handler that reaches a state no recording covers.
   - **Transport:** the services talk to peers through `src/core/nk_adhoc_net.h` (`NkAdhocTransportOps`: lobby,
     PDP sockets, PTP listeners/streams). `src/core/nk_adhoc_net.c` provides the in-process medium (`NkAdhocLoopNet`)

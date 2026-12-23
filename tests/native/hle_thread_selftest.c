@@ -11384,12 +11384,8 @@ static void test_named_refusals(void) {
     static const uint8_t mac[6] = {0x01u, 0x23u, 0x45u, 0x67u, 0x89u, 0xabu};
     reset_fixture();
     sr_hle_init();
-    expect(refuse_call(0xf9d8eb63u) == REFUSE_NET_CODE,
-           "sceHttpsEnd refuses with the offline HTTP code 0x80010086, as sceHttpEnd does");
     expect(refuse_call(0x011f03c1u) == REFUSE_UNSUPPORTED_CODE,
            "sceRtcGetAccumulativeTime is a named refusal (0x80020002): not in the PSPSDK RTC header");
-    expect(refuse_call(0x191cdeffu) == REFUSE_NET_CODE,
-           "sceSslEnd refuses with the offline network code 0x80010086 (no SSL or network stack)");
     /* Ad hoc discovery has no peers to find offline: all six calls refuse with the code Stop
      * already used, instead of stopping the run at an unknown NID (#3402). */
     expect(refuse_call(0x941b3877u) == REFUSE_NET_CODE &&
@@ -12367,6 +12363,174 @@ static void test_net_apctl_lifecycle_without_network(void) {
     sr_hle_test_partition_reset();
 }
 
+/* #5679: sceHttp, sceHttps and sceSsl with no access point. The rows are PSPAutotests
+ * tests/net/http/ids.expected and http.expected (49ed32cd, recorded on a PSP); the set-up calls around a
+ * secure connection are PPSSPP-derived and say so. Before this, sceHttpInit answered 0x80010086 and
+ * LittleBigPlanet's online start ended at sceSslInit, which had no handler. */
+enum {
+    NID_HTTP_INIT = 0xab1abe07u, NID_HTTP_END = 0xd1c8945eu, NID_HTTP_TMPL = 0x9b1f1f36u,
+    NID_HTTP_DEL_TMPL = 0xfcf8c055u, NID_HTTP_CONN = 0x8eefd953u, NID_HTTP_CONN_URL = 0xcdf8ecb9u,
+    NID_HTTP_DEL_CONN = 0x5152773bu, NID_HTTP_REQ = 0x47347b50u, NID_HTTP_REQ_URL = 0xb509b09eu,
+    NID_HTTP_DEL_REQ = 0xa5512e01u, NID_HTTP_ADD_HEADER = 0x3eaba285u, NID_HTTP_DEL_HEADER = 0x15540184u,
+    NID_HTTP_SEND = 0xbb70706fu, NID_HTTP_LENGTH = 0x0282a3bdu,
+    HTTP_NAME = 0x08943000u, HTTP_HOST = 0x08943040u, HTTP_SCHEME = 0x08943080u, HTTP_PATH = 0x089430c0u,
+    HTTP_URL = 0x08943100u, HTTP_NUMBER = 0x08943180u, HTTP_OUT = 0x089431c0u, HTTP_BAD_ID = 0x80431100u,
+};
+static uint32_t http_test_connection(uint32_t tmpl) { return net_call(NID_HTTP_CONN, tmpl, HTTP_HOST, HTTP_SCHEME, 80u, 0); }
+static uint32_t http_test_request(uint32_t conn) { return net_call(NID_HTTP_REQ, conn, 0, HTTP_PATH, 0, 0); }
+
+/* ids.c testCalls: the fourteen results for one id, in the test's order. */
+static void http_test_calls(const char *title, uint32_t id, const uint32_t want[14]) {
+    static const struct { uint32_t nid, a1, a2; } calls[12] = {
+        { 0x47940436u, 1000000u, 0u }, { 0x03d9526fu, 2u, 0u }, { 0x8acd1f73u, 1000000u, 0u },
+        { 0x9988172du, 1000000u, 0u }, { 0x1f0fc3e3u, 1000000u, 0u }, { NID_HTTP_ADD_HEADER, HTTP_NAME, HTTP_SCHEME },
+        { NID_HTTP_DEL_HEADER, HTTP_NAME, 0u }, { NID_HTTP_DEL_HEADER, HTTP_NAME, 0u }, { 0x4cc7d78fu, HTTP_OUT, 0u },
+        { NID_HTTP_LENGTH, HTTP_OUT, 0u }, { 0xdb266ccfu, HTTP_OUT, HTTP_OUT + 4u }, { 0xedeeb999u, HTTP_OUT, 16u },
+    };
+    char what[96];
+    for (size_t i = 0; i < 12u; i++) {
+        snprintf(what, sizeof what, "Http: %s, call %u returns the recorded 0x%08x", title, (unsigned)i, (unsigned)want[i]);
+        expect(net_call(calls[i].nid, id, calls[i].a1, calls[i].a2, 0, 0) == want[i], what);
+    }
+    const uint32_t conn = http_test_connection(id), req = http_test_request(id);
+    snprintf(what, sizeof what, "Http: %s creates only what it can hold", title);
+    expect(conn == want[12] && req == want[13], what);
+    if (conn < 0x80000000u) (void)net_call(NID_HTTP_DEL_CONN, conn, 0, 0, 0, 0);
+    if (req < 0x80000000u) (void)net_call(NID_HTTP_DEL_REQ, req, 0, 0, 0, 0);
+}
+
+static void test_http_without_network(void) {
+    enum {
+        BAD = HTTP_BAD_ID, NONE = 0x80431025u, UNSENT = 0x80431065u,
+        NID_SSL_INIT = 0x957ecbe2u, NID_SSL_END = 0x191cdeffu, NID_HTTPS_INIT = 0xe4d21302u, NID_HTTPS_END = 0xf9d8eb63u,
+        NID_HTTPS_CERT = 0x87797bddu, NID_HTTPS_OPTION = 0xb3faf831u, NID_HTTP_COOKIES = 0xf1657b22u,
+    };
+    extern void sr_hle_test_partition_reset(void);
+    const uint32_t loaded_end = s_fixture_loaded_end;
+    reset_fixture();
+    s_fixture_loaded_end = 0x08a00000u;
+    sr_hle_test_partition_reset();
+    sr_hle_init();
+    sr_hle_loadexec_reset_guest_state();
+    fd_guest_copy(HTTP_NAME, "X-Test", 7u);
+    fd_guest_copy(HTTP_HOST, "localhost", 10u);
+    fd_guest_copy(HTTP_SCHEME, "http", 5u);
+    fd_guest_copy(HTTP_PATH, "/test.txt", 10u);
+    fd_guest_copy(HTTP_URL, "http://www.ppsspp.org", 22u);
+    fd_guest_copy(HTTP_NUMBER, "http://10.1.2.3/", 17u);
+    uint32_t stops = sr_hle_test_unmodelled_stops();
+    expect(net_call(NID_HTTP_INIT, 0x40000u, 0, 0, 0, 0) == SCE_KERNEL_ERROR_NOT_IMPLEMENTED &&
+               net_call(NID_HTTP_TMPL, HTTP_NAME, 1u, 0, 0, 0) == SCE_KERNEL_ERROR_NOT_IMPLEMENTED &&
+               sr_hle_test_unmodelled_stops() == stops + 2u,
+           "Http: Init before sceNetInit and a call before Init stop by name");
+
+    /* LittleBigPlanet's order (#5679), twice: every call succeeds, and End lets the next start succeed. */
+    expect(resolver_test_start_inet_stack(), "Http: the offline Net and Inet start");
+    stops = sr_hle_test_unmodelled_stops();
+    for (int attempt = 0; attempt < 2; attempt++) {
+        static char log[4096];
+        FILE *capture;
+        int saved_fd;
+        const int capturing = hle_data_stderr_capture_begin(&capture, &saved_fd);
+        const int started = net_call(NID_SSL_INIT, 0x28000u, 0, 0, 0, 0) == 0u && net_call(NID_HTTP_INIT, 0x40000u, 0, 0, 0, 0) == 0u &&
+                            net_call(NID_HTTPS_INIT, 0, 0, 0, 0, 0) == 0u && net_call(NID_HTTPS_CERT, 0, 0, 0, 0, 0) == 0u &&
+                            net_call(NID_HTTPS_OPTION, 1u, 0, 0, 0, 0) == 0u && net_call(NID_HTTP_COOKIES, 0, 0, 0, 0, 0) == 0u;
+        const int again = net_call(NID_SSL_INIT, 0x28000u, 0, 0, 0, 0) == 0x80435020u &&
+                          net_call(NID_HTTP_INIT, 0x40000u, 0, 0, 0, 0) == 0x80431020u;
+        const int ended = net_call(NID_HTTPS_END, 0, 0, 0, 0, 0) == 0u && net_call(NID_HTTP_END, 0, 0, 0, 0, 0) == 0u &&
+                          net_call(NID_SSL_END, 0, 0, 0, 0, 0) == 0u;
+        log[0] = '\0';
+        if (capturing) hle_data_stderr_capture_end(capture, saved_fd, log, sizeof log);
+        expect(started && again && ended, "Http: SSL, HTTP and HTTPS start, refuse a second start and end");
+        expect(attempt || (capturing && strstr(log, "PPSSPP-derived, not PSP-measured: sceSslInit") != NULL &&
+                           strstr(log, "PPSSPP-derived, not PSP-measured: sceHttpsInit") != NULL),
+               "Http: the calls no PSP recording covers say so once");
+    }
+    expect(net_call(NID_SSL_END, 0, 0, 0, 0, 0) == 0x80435001u && net_call(NID_SSL_INIT, 0, 0, 0, 0, 0) == 0x804351feu,
+           "Http: sceSslEnd without Init and sceSslInit with size 0 return PPSSPP's errors");
+
+    /* ids.expected */
+    expect(net_call(NID_HTTP_INIT, 0x40000u, 0, 0, 0, 0) == 0u, "Http: sceHttpInit returns 0");
+    uint32_t t[4], c[4], q[4];
+    for (uint32_t i = 0; i < 4u; i++) t[i] = net_call(NID_HTTP_TMPL, HTTP_NAME, 1u, 0, 0, 0);
+    expect(t[0] == 1u && t[1] == 2u && t[2] == 3u && t[3] == 4u, "Http: templates are 1 to 4");
+    expect(net_call(NID_HTTP_DEL_TMPL, t[1], 0, 0, 0, 0) == 0u && net_call(NID_HTTP_DEL_TMPL, t[1], 0, 0, 0, 0) == BAD &&
+               net_call(NID_HTTP_DEL_TMPL, t[3], 0, 0, 0, 0) == 0u &&
+               net_call(NID_HTTP_TMPL, HTTP_NAME, 1u, 0, 0, 0) == 2u && net_call(NID_HTTP_TMPL, HTTP_NAME, 1u, 0, 0, 0) == 4u &&
+               net_call(NID_HTTP_TMPL, HTTP_NAME, 1u, 0, 0, 0) == 5u,
+           "Http: a deleted template is invalid, and the lowest free number comes next");
+    for (uint32_t id = 2u; id <= 5u; id++) if (id != 3u) (void)net_call(NID_HTTP_DEL_TMPL, id, 0, 0, 0, 0);
+    for (uint32_t i = 0; i < 4u; i++) c[i] = http_test_connection(t[i < 2u ? 0u : 2u]);
+    expect(c[0] == 0x01000001u && c[3] == 0x01000004u && net_call(NID_HTTP_DEL_CONN, c[1], 0, 0, 0, 0) == 0u &&
+               net_call(NID_HTTP_DEL_CONN, c[3], 0, 0, 0, 0) == 0u,
+           "Http: connections are 0x01000001 to 0x01000004");
+    const uint32_t cu = net_call(NID_HTTP_CONN_URL, t[0], HTTP_URL, 0, 0, 0);
+    expect(cu == 0x01000002u, "Http: a connection from a URL takes the lowest free number");
+    for (uint32_t i = 0; i < 4u; i++) q[i] = http_test_request(c[i < 2u ? 0u : 2u]);
+    expect(q[0] == 0x02000001u && q[3] == 0x02000004u && net_call(NID_HTTP_DEL_REQ, q[1], 0, 0, 0, 0) == 0u &&
+               net_call(NID_HTTP_DEL_REQ, q[3], 0, 0, 0, 0) == 0u,
+           "Http: requests are 0x02000001 to 0x02000004");
+    const uint32_t qu = net_call(NID_HTTP_REQ_URL, cu, 0, HTTP_PATH, 0, 0);
+    expect(qu == 0x02000002u && net_call(NID_HTTP_REQ, c[0], 0xffffffffu, HTTP_PATH, 0, 0) == 0x02000004u &&
+               net_call(NID_HTTP_DEL_REQ, 0x02000004u, 0, 0, 0, 0) == 0u,
+           "Http: a request from a URL, and one with method -1, are created");
+
+    static const uint32_t want_template[14] = { 0, 0, 0, 0, 0, 0, 0, NONE, BAD, BAD, BAD, BAD, 0x01000004u, BAD };
+    static const uint32_t want_connection[14] = { BAD, BAD, 0, 0, 0, 0, 0, NONE, BAD, BAD, BAD, BAD, BAD, 0x02000004u };
+    static const uint32_t want_request[14] = { BAD, BAD, BAD, BAD, BAD, 0, 0, NONE, UNSENT, UNSENT, UNSENT, UNSENT, BAD, BAD };
+    static const uint32_t want_bad[14] = { BAD, BAD, BAD, BAD, BAD, BAD, BAD, BAD, BAD, BAD, BAD, BAD, BAD, BAD };
+    http_test_calls("a template", t[0], want_template);
+    http_test_calls("a connection", c[0], want_connection);
+    http_test_calls("a request", q[0], want_request);
+    static const uint32_t bad_ids[] = { 0u, 0xffffffffu, 0x10u, 0x01000010u, 0x02000010u, 0x03000001u, 0x80000001u };
+    for (size_t i = 0; i < sizeof bad_ids / sizeof bad_ids[0]; i++) http_test_calls("an id never given", bad_ids[i], want_bad);
+    expect(net_call(NID_HTTP_DEL_CONN, q[2], 0, 0, 0, 0) == BAD && net_call(NID_HTTP_DEL_TMPL, c[2], 0, 0, 0, 0) == BAD &&
+               net_call(NID_HTTP_DEL_REQ, t[2], 0, 0, 0, 0) == BAD,
+           "Http: a delete call refuses an id of another kind");
+    expect(net_call(NID_HTTP_DEL_CONN, c[2], 0, 0, 0, 0) == 0x80431067u && net_call(NID_HTTP_DEL_REQ, q[2], 0, 0, 0, 0) == 0u &&
+               net_call(NID_HTTP_DEL_CONN, c[2], 0, 0, 0, 0) == 0u,
+           "Http: a connection with a request is not deleted until the request is");
+    expect(net_call(NID_HTTP_DEL_TMPL, t[0], 0, 0, 0, 0) == 0u && http_test_request(c[0]) == 0x02000003u &&
+               net_call(NID_HTTP_DEL_REQ, 0x02000003u, 0, 0, 0, 0) == 0u,
+           "Http: a deleted template leaves its connection usable");
+    expect(sr_hle_test_unmodelled_stops() == stops, "Http: no recorded call stops the run");
+
+    /* http.expected: the send fails at the host lookup, and the request stays unsent. */
+    char log[1024] = {0};
+    FILE *capture;
+    int saved_fd;
+    const int capturing = hle_data_stderr_capture_begin(&capture, &saved_fd);
+    const uint32_t sent = net_call(NID_HTTP_SEND, qu, 0, 0, 0, 0);
+    if (capturing) hle_data_stderr_capture_end(capture, saved_fd, log, sizeof log);
+    expect(sent == 0x80410402u && net_call(NID_HTTP_LENGTH, qu, HTTP_OUT, 0, 0, 0) == UNSENT,
+           "Http: a send with no network returns 0x80410402, and the length 0x80431065");
+    expect(capturing && strstr(log, "sceHttpSendRequest: no network") != NULL, "Http: the failed send is logged");
+    expect(net_call(NID_HTTP_SEND, 0x02000010u, 0, 0, 0, 0) == BAD, "Http: a send on an id never given is invalid");
+
+    const uint32_t t9 = net_call(NID_HTTP_TMPL, HTTP_NAME, 1u, 0, 0, 0);
+    const uint32_t numbered = net_call(NID_HTTP_REQ_URL, net_call(NID_HTTP_CONN_URL, t9, HTTP_NUMBER, 0, 0, 0), 0, HTTP_PATH, 0, 0);
+    expect(net_call(0x0dafa58fu, t9, 0, 0, 0, 0) == 0u && net_call(0x1a0ebb69u, c[0], 0, 0, 0, 0) == 0u,
+           "Http: EnableCookie on a template and DisableRedirect on a connection return 0");
+    stops = sr_hle_test_unmodelled_stops();
+    (void)net_call(NID_HTTP_SEND, numbered, 0, 0, 0, 0);
+    (void)net_call(0x0dafa58fu, numbered, 0, 0, 0, 0);
+    (void)net_call(NID_HTTP_CONN_URL, t9, HTTP_PATH, 0, 0, 0);
+    (void)net_call(NID_HTTP_CONN, t9, 0, HTTP_SCHEME, 80u, 0);
+    (void)net_call(NID_HTTP_REQ, c[0], 0, 0, 0, 0);
+    (void)net_call(NID_HTTP_ADD_HEADER, t9, 0, HTTP_SCHEME, 0, 0);
+    expect(sr_hle_test_unmodelled_stops() == stops + 6u, "Http: what no recording covers stops by name");
+    expect(net_call(NID_HTTP_END, 0, 0, 0, 0, 0) == 0u && net_call(NID_HTTP_INIT, 20000u, 0, 0, 0, 0) == 0u &&
+               net_call(NID_HTTP_TMPL, HTTP_NAME, 1u, 0, 0, 0) == 1u,
+           "Http: End drops every id, and the next Init counts from 1 again");
+    sr_hle_loadexec_reset_guest_state();
+    expect(resolver_test_start_inet_stack() && net_call(NID_HTTP_INIT, 20000u, 0, 0, 0, 0) == 0u &&
+               net_call(NID_SSL_INIT, 0x28000u, 0, 0, 0, 0) == 0u,
+           "Http: a new program starts with both libraries ended");
+    sr_hle_loadexec_reset_guest_state();
+    s_fixture_loaded_end = loaded_end;
+    sr_hle_test_partition_reset();
+}
+
 static void test_net_core_without_network(void) {
     enum {
         NID_NET_INIT = 0x39af39a6u, NID_NET_TERM = 0x281928a9u,
@@ -12519,13 +12683,9 @@ static void test_unregistered_batch_refusals(void) {
          * test_display_set_hold_mode covers it. */
         {0x72189c48u, 0x80010086u, "sceImposeSetUMDPopup"},
         {0x8c943191u, 0x80010086u, "sceImposeGetBatteryIconStatus"},
-        {0x0282a3bdu, 0x80010086u, "sceHttpGetContentLength"},
-        {0x03d9526fu, 0x80010086u, "sceHttpSetResolveRetry"},
-        {0x1f0fc3e3u, 0x80010086u, "sceHttpSetRecvTimeOut"},
         {0x2255551eu, 0x80010086u, "sceHttpGetNetworkPspError"},
-        {0x3eaba285u, 0x80010086u, "sceHttpAddExtraHeader"},
-        {0xab1abe07u, 0x80010086u, "sceHttpInit"},
-        {0xd1c8945eu, 0x80010086u, "sceHttpEnd"},
+        /* The other sceHttp calls left this list when the offline library was modelled (#5679);
+         * test_http_without_network covers them. */
         /* sceAudiocodec's four calls left this list when hle_videocodec.c made them live
          * (#286); videocodec_selftest.c covers them. */
     };
@@ -84713,6 +84873,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_sysparam_nickname_from_launcher();
     test_ge_edram_addr_translation();
     test_named_refusals();
+    test_http_without_network();
     test_net_core_without_network();
     test_net_inet_lifecycle_without_network(0);
     test_net_resolver_lifecycle_without_network(0);

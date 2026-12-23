@@ -46,13 +46,13 @@ names #341 on every entry and only shrinks: reviewing a handler retires its entr
 <!-- BEGIN GENERATED HLE STATUS CENSUS -->
 ### HLE Semantic Status Census
 
-Registered NIDs: **758** (dedicated **710**, fake_success **3**, controlled_unsupported **45**).
-Semantic handler census: **685** handlers across **30** API families, covering **717** handler-associated NID registrations.
+Registered NIDs: **785** (dedicated **745**, fake_success **3**, controlled_unsupported **37**).
+Semantic handler census: **720** handlers across **33** API families, covering **752** handler-associated NID registrations.
 
 | Semantic Status | Handlers | NID Registrations |
 | :--- | :---: | :---: |
 | `complete` | 14 | 25 |
-| `partial` | 458 | 471 |
+| `partial` | 493 | 506 |
 | `compatibility` | 1 | 1 |
 | `controlled_unsupported` | 3 | 7 |
 | `unreviewed` | 209 | 213 |
@@ -70,6 +70,8 @@ Semantic handler census: **685** handlers across **30** API families, covering *
 | `sceFont` | 0 | 7 | 0 | 0 | 11 | 18 | 18 |
 | `sceGe` | 2 | 11 | 0 | 0 | 1 | 14 | 14 |
 | `sceHprm` | 0 | 3 | 0 | 0 | 0 | 3 | 3 |
+| `sceHttp` | 0 | 29 | 0 | 0 | 0 | 29 | 29 |
+| `sceHttps` | 0 | 4 | 0 | 0 | 0 | 4 | 4 |
 | `sceImpose` | 0 | 0 | 0 | 0 | 2 | 2 | 2 |
 | `sceIo` | 2 | 29 | 0 | 0 | 3 | 34 | 34 |
 | `sceKernel` | 3 | 162 | 0 | 0 | 39 | 204 | 224 |
@@ -84,12 +86,13 @@ Semantic handler census: **685** handlers across **30** API families, covering *
 | `sceReg` | 0 | 15 | 0 | 0 | 0 | 15 | 15 |
 | `sceRtc` | 5 | 28 | 0 | 0 | 1 | 34 | 34 |
 | `sceSas` | 0 | 5 | 0 | 1 | 22 | 28 | 32 |
+| `sceSsl` | 0 | 2 | 0 | 0 | 0 | 2 | 2 |
 | `sceUmd` | 0 | 11 | 1 | 0 | 2 | 14 | 14 |
 | `sceUtility` | 0 | 25 | 0 | 0 | 12 | 37 | 37 |
 | `sceVaudio` | 0 | 3 | 0 | 0 | 0 | 3 | 3 |
 | `sceVideocodec` | 0 | 10 | 0 | 0 | 0 | 10 | 10 |
 | `sceWlan` | 0 | 1 | 0 | 0 | 1 | 2 | 3 |
-| **Total** | **14** | **458** | **1** | **3** | **209** | **685** | **717** |
+| **Total** | **14** | **493** | **1** | **3** | **209** | **720** | **752** |
 
 #### Complete Handlers (Evidence-Backed)
 
@@ -448,6 +451,158 @@ Semantic handler census: **685** handlers across **30** API families, covering *
   - Limitation: reports the modeled accessory state, 0 by default as measured twice on the oracle console; the accessory state during that run was not recorded, so the value with a remote attached is not measured
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-HPRM-001: hprm-remote-first, hprm-remote-second)
   - Evidence: tests/native/hle_thread_selftest.c:test_td24b_cheap_hle_batch
+- **`h_HttpAddExtraHeader`** (`sceHttp`): `sceHttpAddExtraHeader` (0x3eaba285)
+  - Limitation: offline only; calls before sceHttpInit stop by name; adding a name that is already there stops, because what the mode argument does is not measured
+  - Evidence: tests/native/hle_thread_selftest.c:test_http_without_network
+  - Evidence: PSPAutotests tests/net/http/ids.expected (49ed32cd, recorded on a PSP)
+- **`h_HttpCreateConnection`** (`sceHttp`): `sceHttpCreateConnection` (0x8eefd953)
+  - Limitation: offline only; calls before sceHttpInit stop by name; an unreadable or empty host stops
+  - Evidence: tests/native/hle_thread_selftest.c:test_http_without_network
+  - Evidence: PSPAutotests tests/net/http/ids.expected (49ed32cd, recorded on a PSP)
+- **`h_HttpCreateConnectionWithURL`** (`sceHttp`): `sceHttpCreateConnectionWithURL` (0xcdf8ecb9)
+  - Limitation: offline only; calls before sceHttpInit stop by name; a URL without a scheme stops
+  - Evidence: tests/native/hle_thread_selftest.c:test_http_without_network
+  - Evidence: PSPAutotests tests/net/http/ids.expected (49ed32cd, recorded on a PSP)
+  - Evidence: PSPAutotests tests/net/http/http.expected (49ed32cd, recorded on a PSP)
+- **`h_HttpCreateRequest`** (`sceHttp`): `sceHttpCreateRequest` (0x47347b50)
+  - Limitation: offline only; calls before sceHttpInit stop by name; any method is accepted (recorded); an unreadable path stops
+  - Evidence: tests/native/hle_thread_selftest.c:test_http_without_network
+  - Evidence: PSPAutotests tests/net/http/ids.expected (49ed32cd, recorded on a PSP)
+  - Evidence: PSPAutotests tests/net/http/http.expected (49ed32cd, recorded on a PSP)
+- **`h_HttpCreateRequestWithURL`** (`sceHttp`): `sceHttpCreateRequestWithURL` (0xb509b09e)
+  - Limitation: offline only; calls before sceHttpInit stop by name; any method is accepted (recorded); an unreadable path stops
+  - Evidence: tests/native/hle_thread_selftest.c:test_http_without_network
+  - Evidence: PSPAutotests tests/net/http/ids.expected (49ed32cd, recorded on a PSP)
+  - Evidence: PSPAutotests tests/net/http/http.expected (49ed32cd, recorded on a PSP)
+- **`h_HttpCreateTemplate`** (`sceHttp`): `sceHttpCreateTemplate` (0x9b1f1f36)
+  - Limitation: offline only; calls before sceHttpInit stop by name; a NULL agent is PPSSPP-derived; the PSP's limit on templates is not measured and the 65th stops
+  - Evidence: tests/native/hle_thread_selftest.c:test_http_without_network
+  - Evidence: PSPAutotests tests/net/http/ids.expected (49ed32cd, recorded on a PSP)
+  - Evidence: PPSSPP Core/HLE/sceHttp.cpp (6711a8bba8c5b0f33b1d25eb3bb8e8ee0bab2655)
+- **`h_HttpDeleteConnection`** (`sceHttp`): `sceHttpDeleteConnection` (0x5152773b)
+  - Limitation: offline only; calls before sceHttpInit stop by name
+  - Evidence: tests/native/hle_thread_selftest.c:test_http_without_network
+  - Evidence: PSPAutotests tests/net/http/ids.expected (49ed32cd, recorded on a PSP)
+- **`h_HttpDeleteHeader`** (`sceHttp`): `sceHttpDeleteHeader` (0x15540184)
+  - Limitation: offline only; calls before sceHttpInit stop by name
+  - Evidence: tests/native/hle_thread_selftest.c:test_http_without_network
+  - Evidence: PSPAutotests tests/net/http/ids.expected (49ed32cd, recorded on a PSP)
+- **`h_HttpDeleteRequest`** (`sceHttp`): `sceHttpDeleteRequest` (0xa5512e01)
+  - Limitation: offline only; calls before sceHttpInit stop by name
+  - Evidence: tests/native/hle_thread_selftest.c:test_http_without_network
+  - Evidence: PSPAutotests tests/net/http/ids.expected (49ed32cd, recorded on a PSP)
+- **`h_HttpDeleteTemplate`** (`sceHttp`): `sceHttpDeleteTemplate` (0xfcf8c055)
+  - Limitation: offline only; calls before sceHttpInit stop by name
+  - Evidence: tests/native/hle_thread_selftest.c:test_http_without_network
+  - Evidence: PSPAutotests tests/net/http/ids.expected (49ed32cd, recorded on a PSP)
+- **`h_HttpDisableCookie`** (`sceHttp`): `sceHttpDisableCookie` (0x0b12abfb)
+  - Limitation: PPSSPP-derived, not PSP-measured, and logged once: 0 for a live template or connection; any other id stops by name
+  - Evidence: tests/native/hle_thread_selftest.c:test_http_without_network
+  - Evidence: PPSSPP Core/HLE/sceHttp.cpp (6711a8bba8c5b0f33b1d25eb3bb8e8ee0bab2655)
+  - Evidence: public PSPSDK contract (psphttp.h: 0 on success)
+- **`h_HttpDisableKeepAlive`** (`sceHttp`): `sceHttpDisableKeepAlive` (0xc7ef2559)
+  - Limitation: PPSSPP-derived, not PSP-measured, and logged once: 0 for a live template or connection; any other id stops by name
+  - Evidence: tests/native/hle_thread_selftest.c:test_http_without_network
+  - Evidence: PPSSPP Core/HLE/sceHttp.cpp (6711a8bba8c5b0f33b1d25eb3bb8e8ee0bab2655)
+  - Evidence: public PSPSDK contract (psphttp.h: 0 on success)
+- **`h_HttpDisableRedirect`** (`sceHttp`): `sceHttpDisableRedirect` (0x1a0ebb69)
+  - Limitation: PPSSPP-derived, not PSP-measured, and logged once: 0 for a live template or connection; any other id stops by name
+  - Evidence: tests/native/hle_thread_selftest.c:test_http_without_network
+  - Evidence: PPSSPP Core/HLE/sceHttp.cpp (6711a8bba8c5b0f33b1d25eb3bb8e8ee0bab2655)
+  - Evidence: public PSPSDK contract (psphttp.h: 0 on success)
+- **`h_HttpEnableCookie`** (`sceHttp`): `sceHttpEnableCookie` (0x0dafa58f)
+  - Limitation: PPSSPP-derived, not PSP-measured, and logged once: 0 for a live template or connection; any other id stops by name
+  - Evidence: tests/native/hle_thread_selftest.c:test_http_without_network
+  - Evidence: PPSSPP Core/HLE/sceHttp.cpp (6711a8bba8c5b0f33b1d25eb3bb8e8ee0bab2655)
+  - Evidence: public PSPSDK contract (psphttp.h: 0 on success)
+- **`h_HttpEnableKeepAlive`** (`sceHttp`): `sceHttpEnableKeepAlive` (0x78a0d3ec)
+  - Limitation: PPSSPP-derived, not PSP-measured, and logged once: 0 for a live template or connection; any other id stops by name
+  - Evidence: tests/native/hle_thread_selftest.c:test_http_without_network
+  - Evidence: PPSSPP Core/HLE/sceHttp.cpp (6711a8bba8c5b0f33b1d25eb3bb8e8ee0bab2655)
+  - Evidence: public PSPSDK contract (psphttp.h: 0 on success)
+- **`h_HttpEnableRedirect`** (`sceHttp`): `sceHttpEnableRedirect` (0x0809c831)
+  - Limitation: PPSSPP-derived, not PSP-measured, and logged once: 0 for a live template or connection; any other id stops by name
+  - Evidence: tests/native/hle_thread_selftest.c:test_http_without_network
+  - Evidence: PPSSPP Core/HLE/sceHttp.cpp (6711a8bba8c5b0f33b1d25eb3bb8e8ee0bab2655)
+  - Evidence: public PSPSDK contract (psphttp.h: 0 on success)
+- **`h_HttpEnd`** (`sceHttp`): `sceHttpEnd` (0xd1c8945e)
+  - Limitation: 0 with every id deleted is recorded; End without Init or with an id alive is PPSSPP-derived and logged once
+  - Evidence: tests/native/hle_thread_selftest.c:test_http_without_network
+  - Evidence: PSPAutotests tests/net/http/ids.expected (49ed32cd, recorded on a PSP)
+  - Evidence: PPSSPP Core/HLE/sceHttp.cpp (6711a8bba8c5b0f33b1d25eb3bb8e8ee0bab2655)
+- **`h_HttpGetAllHeader`** (`sceHttp`): `sceHttpGetAllHeader` (0xdb266ccf)
+  - Limitation: offline only; calls before sceHttpInit stop by name; no request is ever sent, so a live one is 0x80431065; after a failed send only GetContentLength is recorded
+  - Evidence: tests/native/hle_thread_selftest.c:test_http_without_network
+  - Evidence: PSPAutotests tests/net/http/ids.expected (49ed32cd, recorded on a PSP)
+  - Evidence: PSPAutotests tests/net/http/http.expected (49ed32cd, recorded on a PSP)
+- **`h_HttpGetContentLength`** (`sceHttp`): `sceHttpGetContentLength` (0x0282a3bd)
+  - Limitation: offline only; calls before sceHttpInit stop by name; no request is ever sent, so a live one is 0x80431065; after a failed send only GetContentLength is recorded
+  - Evidence: tests/native/hle_thread_selftest.c:test_http_without_network
+  - Evidence: PSPAutotests tests/net/http/ids.expected (49ed32cd, recorded on a PSP)
+  - Evidence: PSPAutotests tests/net/http/http.expected (49ed32cd, recorded on a PSP)
+- **`h_HttpGetStatusCode`** (`sceHttp`): `sceHttpGetStatusCode` (0x4cc7d78f)
+  - Limitation: offline only; calls before sceHttpInit stop by name; no request is ever sent, so a live one is 0x80431065; after a failed send only GetContentLength is recorded
+  - Evidence: tests/native/hle_thread_selftest.c:test_http_without_network
+  - Evidence: PSPAutotests tests/net/http/ids.expected (49ed32cd, recorded on a PSP)
+  - Evidence: PSPAutotests tests/net/http/http.expected (49ed32cd, recorded on a PSP)
+- **`h_HttpInit`** (`sceHttp`): `sceHttpInit` (0xab1abe07)
+  - Limitation: 0 after sceNetInit is recorded; a second Init is PPSSPP-derived; Init without core Net, or with a size below 1, stops by name; no memory is taken
+  - Evidence: tests/native/hle_thread_selftest.c:test_http_without_network
+  - Evidence: PSPAutotests tests/net/http/ids.expected (49ed32cd, recorded on a PSP)
+  - Evidence: PSPAutotests tests/net/http/http.expected (49ed32cd, recorded on a PSP)
+  - Evidence: PPSSPP Core/HLE/sceHttp.cpp (6711a8bba8c5b0f33b1d25eb3bb8e8ee0bab2655)
+- **`h_HttpLoadSystemCookie`** (`sceHttp`): `sceHttpLoadSystemCookie` (0xf1657b22)
+  - Limitation: PPSSPP-derived, not PSP-measured, and logged once: 0; no certificate or cookie is loaded, because no connection is ever made
+  - Evidence: tests/native/hle_thread_selftest.c:test_http_without_network
+  - Evidence: PPSSPP Core/HLE/sceHttp.cpp (6711a8bba8c5b0f33b1d25eb3bb8e8ee0bab2655)
+  - Evidence: public PSPSDK contract (psphttp.h: 0 on success)
+- **`h_HttpReadData`** (`sceHttp`): `sceHttpReadData` (0xedeeb999)
+  - Limitation: offline only; calls before sceHttpInit stop by name; no request is ever sent, so a live one is 0x80431065
+  - Evidence: tests/native/hle_thread_selftest.c:test_http_without_network
+  - Evidence: PSPAutotests tests/net/http/ids.expected (49ed32cd, recorded on a PSP)
+- **`h_HttpSendRequest`** (`sceHttp`): `sceHttpSendRequest` (0xbb70706f)
+  - Limitation: always 0x80410402 and never sent, logged each time; recorded with http and a host name; a numeric host stops by name
+  - Evidence: tests/native/hle_thread_selftest.c:test_http_without_network
+  - Evidence: PSPAutotests tests/net/http/http.expected (49ed32cd, recorded on a PSP)
+- **`h_HttpSetConnectTimeOut`** (`sceHttp`): `sceHttpSetConnectTimeOut` (0x8acd1f73)
+  - Limitation: offline only; calls before sceHttpInit stop by name; the value has no effect, because a send fails at the host lookup
+  - Evidence: tests/native/hle_thread_selftest.c:test_http_without_network
+  - Evidence: PSPAutotests tests/net/http/ids.expected (49ed32cd, recorded on a PSP)
+- **`h_HttpSetRecvTimeOut`** (`sceHttp`): `sceHttpSetRecvTimeOut` (0x1f0fc3e3)
+  - Limitation: offline only; calls before sceHttpInit stop by name; the value has no effect, because a send fails at the host lookup
+  - Evidence: tests/native/hle_thread_selftest.c:test_http_without_network
+  - Evidence: PSPAutotests tests/net/http/ids.expected (49ed32cd, recorded on a PSP)
+- **`h_HttpSetResolveRetry`** (`sceHttp`): `sceHttpSetResolveRetry` (0x03d9526f)
+  - Limitation: offline only; calls before sceHttpInit stop by name; the value has no effect, because a send fails at the host lookup
+  - Evidence: tests/native/hle_thread_selftest.c:test_http_without_network
+  - Evidence: PSPAutotests tests/net/http/ids.expected (49ed32cd, recorded on a PSP)
+- **`h_HttpSetResolveTimeOut`** (`sceHttp`): `sceHttpSetResolveTimeOut` (0x47940436)
+  - Limitation: offline only; calls before sceHttpInit stop by name; the value has no effect, because a send fails at the host lookup
+  - Evidence: tests/native/hle_thread_selftest.c:test_http_without_network
+  - Evidence: PSPAutotests tests/net/http/ids.expected (49ed32cd, recorded on a PSP)
+- **`h_HttpSetSendTimeOut`** (`sceHttp`): `sceHttpSetSendTimeOut` (0x9988172d)
+  - Limitation: offline only; calls before sceHttpInit stop by name; the value has no effect, because a send fails at the host lookup
+  - Evidence: tests/native/hle_thread_selftest.c:test_http_without_network
+  - Evidence: PSPAutotests tests/net/http/ids.expected (49ed32cd, recorded on a PSP)
+- **`h_HttpsDisableOption`** (`sceHttps`): `sceHttpsDisableOption` (0xb3faf831)
+  - Limitation: PPSSPP-derived, not PSP-measured, its argument included, and logged once: 0; no connection is ever made
+  - Evidence: tests/native/hle_thread_selftest.c:test_http_without_network
+  - Evidence: PPSSPP Core/HLE/sceHttp.cpp (6711a8bba8c5b0f33b1d25eb3bb8e8ee0bab2655)
+- **`h_HttpsEnd`** (`sceHttps`): `sceHttpsEnd` (0xf9d8eb63)
+  - Limitation: PPSSPP-derived, not PSP-measured, and logged once: 0; no certificate or cookie is loaded, because no connection is ever made
+  - Evidence: tests/native/hle_thread_selftest.c:test_http_without_network
+  - Evidence: PPSSPP Core/HLE/sceHttp.cpp (6711a8bba8c5b0f33b1d25eb3bb8e8ee0bab2655)
+  - Evidence: public PSPSDK contract (psphttp.h: 0 on success)
+- **`h_HttpsInit`** (`sceHttps`): `sceHttpsInit` (0xe4d21302)
+  - Limitation: PPSSPP-derived, not PSP-measured, and logged once: 0; no certificate or cookie is loaded, because no connection is ever made
+  - Evidence: tests/native/hle_thread_selftest.c:test_http_without_network
+  - Evidence: PPSSPP Core/HLE/sceHttp.cpp (6711a8bba8c5b0f33b1d25eb3bb8e8ee0bab2655)
+  - Evidence: public PSPSDK contract (psphttp.h: 0 on success)
+- **`h_HttpsLoadDefaultCert`** (`sceHttps`): `sceHttpsLoadDefaultCert` (0x87797bdd)
+  - Limitation: PPSSPP-derived, not PSP-measured, and logged once: 0; no certificate or cookie is loaded, because no connection is ever made
+  - Evidence: tests/native/hle_thread_selftest.c:test_http_without_network
+  - Evidence: PPSSPP Core/HLE/sceHttp.cpp (6711a8bba8c5b0f33b1d25eb3bb8e8ee0bab2655)
+  - Evidence: public PSPSDK contract (psphttp.h: 0 on success)
 - **`h_IoChangeAsyncPriority`** (`sceIo`): `sceIoChangeAsyncPriority` (0xb293727f)
   - Limitation: priority selects queued host requests, but PSP priority ordering and its interaction with callbacks are not hardware-measured
   - Evidence: tests/native/hle_thread_selftest.c:test_io_async_and_path_imports
@@ -1795,6 +1950,16 @@ Semantic handler census: **685** handlers across **30** API families, covering *
   - Limitation: this status covers the measured cells only: in PSP-SAS-003 (one acceptance-eligible launch on a PSP-3000, system software 6.61, game context, of the probe built from 3872796c) __sceSasSetVolume sets voice 0 of a fresh core of grain 256, which plays a flat VAG held at the envelope's top, and the probe reads the grain after four warm-up grains; the selftest replays those calls and asserts the published words: with no volume set after the core's init every plane peaks at 0x06fe (output mode 0 and raw mode 1), 0 on all four sides is silent, 0x800 gives 0x037f, (0, 0, 0x1000, 0x1000) in raw mode leaves the dry planes 0 and the send planes at 0x06fe, -0x1000 on any side returns 0 and plays that side inverted, +0x1001 and -0x1001 on any side return 0x80420018 and keep the previous volume (0x800, so 0x037f on every plane), and a second init of the core after it restores 0x06fe; the handler already answered all of these, so #2807 changes no code here; the inverted value is not claimed: the PSP plays 0xf901 and this runtime 0xf902, because its mixer (__sceSasCore, unreviewed) applies the envelope to the sample before the volume; other volumes, the core and voice-index refusals, a call on a sounding voice, the XMB context and other consoles are unmeasured and not reviewed here (#2807)
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-SAS-003: sas-mix-*)
   - Evidence: tests/native/hle_thread_selftest.c:test_sas_mix_psp_sas_003_volume_cells
+- **`h_SslEnd`** (`sceSsl`): `sceSslEnd` (0x191cdeff)
+  - Limitation: PPSSPP-derived, not PSP-measured, errors included, and logged once; tracks only whether the library is started; no memory is taken
+  - Evidence: tests/native/hle_thread_selftest.c:test_http_without_network
+  - Evidence: PPSSPP Core/HLE/sceSsl.cpp (6711a8bba8c5b0f33b1d25eb3bb8e8ee0bab2655)
+  - Evidence: public PSPSDK contract (pspssl.h: 0 on success)
+- **`h_SslInit`** (`sceSsl`): `sceSslInit` (0x957ecbe2)
+  - Limitation: PPSSPP-derived, not PSP-measured, errors included, and logged once; tracks only whether the library is started; no memory is taken
+  - Evidence: tests/native/hle_thread_selftest.c:test_http_without_network
+  - Evidence: PPSSPP Core/HLE/sceSsl.cpp (6711a8bba8c5b0f33b1d25eb3bb8e8ee0bab2655)
+  - Evidence: public PSPSDK contract (pspssl.h: 0 on success)
 - **`h_UmdActivate`** (`sceUmd`): `sceUmdActivate` (0xc6183d47)
   - Limitation: the callback argument follows PPSSPP (0x22 when no compiled SDK version is set, 0x32 otherwise) and is host-selftested, not hardware measured; the activation result and argument checks are not hardware measured either
   - Evidence: tests/native/hle_thread_selftest.c:test_umd_unregister_callback

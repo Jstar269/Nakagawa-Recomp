@@ -412,6 +412,308 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         ],
         "limitation": "clears active Inet state before core Net teardown; early or repeated Term and Term while Resolver is active stop by name; LoadExec clears Inet with the process's core Net and module state",
     },
+    "h_HttpInit": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_http_without_network",
+            "PSPAutotests tests/net/http/ids.expected (49ed32cd, recorded on a PSP)",
+            "PSPAutotests tests/net/http/http.expected (49ed32cd, recorded on a PSP)",
+            "PPSSPP Core/HLE/sceHttp.cpp (6711a8bba8c5b0f33b1d25eb3bb8e8ee0bab2655)",
+        ],
+        "limitation": "0 after sceNetInit is recorded; a second Init is PPSSPP-derived; Init without core Net, or with a size below 1, stops by name; no memory is taken",
+    },
+    "h_HttpEnd": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_http_without_network",
+            "PSPAutotests tests/net/http/ids.expected (49ed32cd, recorded on a PSP)",
+            "PPSSPP Core/HLE/sceHttp.cpp (6711a8bba8c5b0f33b1d25eb3bb8e8ee0bab2655)",
+        ],
+        "limitation": "0 with every id deleted is recorded; End without Init or with an id alive is PPSSPP-derived and logged once",
+    },
+    "h_HttpCreateTemplate": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_http_without_network",
+            "PSPAutotests tests/net/http/ids.expected (49ed32cd, recorded on a PSP)",
+            "PPSSPP Core/HLE/sceHttp.cpp (6711a8bba8c5b0f33b1d25eb3bb8e8ee0bab2655)",
+        ],
+        "limitation": "offline only; calls before sceHttpInit stop by name; a NULL agent is PPSSPP-derived; the PSP's limit on templates is not measured and the 65th stops",
+    },
+    "h_HttpCreateConnection": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_http_without_network",
+            "PSPAutotests tests/net/http/ids.expected (49ed32cd, recorded on a PSP)",
+        ],
+        "limitation": "offline only; calls before sceHttpInit stop by name; an unreadable or empty host stops",
+    },
+    "h_HttpCreateConnectionWithURL": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_http_without_network",
+            "PSPAutotests tests/net/http/ids.expected (49ed32cd, recorded on a PSP)",
+            "PSPAutotests tests/net/http/http.expected (49ed32cd, recorded on a PSP)",
+        ],
+        "limitation": "offline only; calls before sceHttpInit stop by name; a URL without a scheme stops",
+    },
+    "h_HttpCreateRequest": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_http_without_network",
+            "PSPAutotests tests/net/http/ids.expected (49ed32cd, recorded on a PSP)",
+            "PSPAutotests tests/net/http/http.expected (49ed32cd, recorded on a PSP)",
+        ],
+        "limitation": "offline only; calls before sceHttpInit stop by name; any method is accepted (recorded); an unreadable path stops",
+    },
+    "h_HttpCreateRequestWithURL": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_http_without_network",
+            "PSPAutotests tests/net/http/ids.expected (49ed32cd, recorded on a PSP)",
+            "PSPAutotests tests/net/http/http.expected (49ed32cd, recorded on a PSP)",
+        ],
+        "limitation": "offline only; calls before sceHttpInit stop by name; any method is accepted (recorded); an unreadable path stops",
+    },
+    "h_HttpDeleteTemplate": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_http_without_network",
+            "PSPAutotests tests/net/http/ids.expected (49ed32cd, recorded on a PSP)",
+        ],
+        "limitation": "offline only; calls before sceHttpInit stop by name",
+    },
+    "h_HttpDeleteConnection": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_http_without_network",
+            "PSPAutotests tests/net/http/ids.expected (49ed32cd, recorded on a PSP)",
+        ],
+        "limitation": "offline only; calls before sceHttpInit stop by name",
+    },
+    "h_HttpDeleteRequest": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_http_without_network",
+            "PSPAutotests tests/net/http/ids.expected (49ed32cd, recorded on a PSP)",
+        ],
+        "limitation": "offline only; calls before sceHttpInit stop by name",
+    },
+    "h_HttpSetResolveTimeOut": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_http_without_network",
+            "PSPAutotests tests/net/http/ids.expected (49ed32cd, recorded on a PSP)",
+        ],
+        "limitation": "offline only; calls before sceHttpInit stop by name; the value has no effect, because a send fails at the host lookup",
+    },
+    "h_HttpSetResolveRetry": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_http_without_network",
+            "PSPAutotests tests/net/http/ids.expected (49ed32cd, recorded on a PSP)",
+        ],
+        "limitation": "offline only; calls before sceHttpInit stop by name; the value has no effect, because a send fails at the host lookup",
+    },
+    "h_HttpSetConnectTimeOut": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_http_without_network",
+            "PSPAutotests tests/net/http/ids.expected (49ed32cd, recorded on a PSP)",
+        ],
+        "limitation": "offline only; calls before sceHttpInit stop by name; the value has no effect, because a send fails at the host lookup",
+    },
+    "h_HttpSetSendTimeOut": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_http_without_network",
+            "PSPAutotests tests/net/http/ids.expected (49ed32cd, recorded on a PSP)",
+        ],
+        "limitation": "offline only; calls before sceHttpInit stop by name; the value has no effect, because a send fails at the host lookup",
+    },
+    "h_HttpSetRecvTimeOut": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_http_without_network",
+            "PSPAutotests tests/net/http/ids.expected (49ed32cd, recorded on a PSP)",
+        ],
+        "limitation": "offline only; calls before sceHttpInit stop by name; the value has no effect, because a send fails at the host lookup",
+    },
+    "h_HttpAddExtraHeader": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_http_without_network",
+            "PSPAutotests tests/net/http/ids.expected (49ed32cd, recorded on a PSP)",
+        ],
+        "limitation": "offline only; calls before sceHttpInit stop by name; adding a name that is already there stops, because what the mode argument does is not measured",
+    },
+    "h_HttpDeleteHeader": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_http_without_network",
+            "PSPAutotests tests/net/http/ids.expected (49ed32cd, recorded on a PSP)",
+        ],
+        "limitation": "offline only; calls before sceHttpInit stop by name",
+    },
+    "h_HttpSendRequest": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_http_without_network",
+            "PSPAutotests tests/net/http/http.expected (49ed32cd, recorded on a PSP)",
+        ],
+        "limitation": "always 0x80410402 and never sent, logged each time; recorded with http and a host name; a numeric host stops by name",
+    },
+    "h_HttpGetStatusCode": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_http_without_network",
+            "PSPAutotests tests/net/http/ids.expected (49ed32cd, recorded on a PSP)",
+            "PSPAutotests tests/net/http/http.expected (49ed32cd, recorded on a PSP)",
+        ],
+        "limitation": "offline only; calls before sceHttpInit stop by name; no request is ever sent, so a live one is 0x80431065; after a failed send only GetContentLength is recorded",
+    },
+    "h_HttpGetContentLength": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_http_without_network",
+            "PSPAutotests tests/net/http/ids.expected (49ed32cd, recorded on a PSP)",
+            "PSPAutotests tests/net/http/http.expected (49ed32cd, recorded on a PSP)",
+        ],
+        "limitation": "offline only; calls before sceHttpInit stop by name; no request is ever sent, so a live one is 0x80431065; after a failed send only GetContentLength is recorded",
+    },
+    "h_HttpGetAllHeader": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_http_without_network",
+            "PSPAutotests tests/net/http/ids.expected (49ed32cd, recorded on a PSP)",
+            "PSPAutotests tests/net/http/http.expected (49ed32cd, recorded on a PSP)",
+        ],
+        "limitation": "offline only; calls before sceHttpInit stop by name; no request is ever sent, so a live one is 0x80431065; after a failed send only GetContentLength is recorded",
+    },
+    "h_HttpReadData": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_http_without_network",
+            "PSPAutotests tests/net/http/ids.expected (49ed32cd, recorded on a PSP)",
+        ],
+        "limitation": "offline only; calls before sceHttpInit stop by name; no request is ever sent, so a live one is 0x80431065",
+    },
+    "h_HttpEnableCookie": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_http_without_network",
+            "PPSSPP Core/HLE/sceHttp.cpp (6711a8bba8c5b0f33b1d25eb3bb8e8ee0bab2655)",
+            "public PSPSDK contract (psphttp.h: 0 on success)",
+        ],
+        "limitation": "PPSSPP-derived, not PSP-measured, and logged once: 0 for a live template or connection; any other id stops by name",
+    },
+    "h_HttpDisableCookie": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_http_without_network",
+            "PPSSPP Core/HLE/sceHttp.cpp (6711a8bba8c5b0f33b1d25eb3bb8e8ee0bab2655)",
+            "public PSPSDK contract (psphttp.h: 0 on success)",
+        ],
+        "limitation": "PPSSPP-derived, not PSP-measured, and logged once: 0 for a live template or connection; any other id stops by name",
+    },
+    "h_HttpEnableKeepAlive": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_http_without_network",
+            "PPSSPP Core/HLE/sceHttp.cpp (6711a8bba8c5b0f33b1d25eb3bb8e8ee0bab2655)",
+            "public PSPSDK contract (psphttp.h: 0 on success)",
+        ],
+        "limitation": "PPSSPP-derived, not PSP-measured, and logged once: 0 for a live template or connection; any other id stops by name",
+    },
+    "h_HttpDisableKeepAlive": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_http_without_network",
+            "PPSSPP Core/HLE/sceHttp.cpp (6711a8bba8c5b0f33b1d25eb3bb8e8ee0bab2655)",
+            "public PSPSDK contract (psphttp.h: 0 on success)",
+        ],
+        "limitation": "PPSSPP-derived, not PSP-measured, and logged once: 0 for a live template or connection; any other id stops by name",
+    },
+    "h_HttpEnableRedirect": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_http_without_network",
+            "PPSSPP Core/HLE/sceHttp.cpp (6711a8bba8c5b0f33b1d25eb3bb8e8ee0bab2655)",
+            "public PSPSDK contract (psphttp.h: 0 on success)",
+        ],
+        "limitation": "PPSSPP-derived, not PSP-measured, and logged once: 0 for a live template or connection; any other id stops by name",
+    },
+    "h_HttpDisableRedirect": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_http_without_network",
+            "PPSSPP Core/HLE/sceHttp.cpp (6711a8bba8c5b0f33b1d25eb3bb8e8ee0bab2655)",
+            "public PSPSDK contract (psphttp.h: 0 on success)",
+        ],
+        "limitation": "PPSSPP-derived, not PSP-measured, and logged once: 0 for a live template or connection; any other id stops by name",
+    },
+    "h_HttpsInit": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_http_without_network",
+            "PPSSPP Core/HLE/sceHttp.cpp (6711a8bba8c5b0f33b1d25eb3bb8e8ee0bab2655)",
+            "public PSPSDK contract (psphttp.h: 0 on success)",
+        ],
+        "limitation": "PPSSPP-derived, not PSP-measured, and logged once: 0; no certificate or cookie is loaded, because no connection is ever made",
+    },
+    "h_HttpsEnd": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_http_without_network",
+            "PPSSPP Core/HLE/sceHttp.cpp (6711a8bba8c5b0f33b1d25eb3bb8e8ee0bab2655)",
+            "public PSPSDK contract (psphttp.h: 0 on success)",
+        ],
+        "limitation": "PPSSPP-derived, not PSP-measured, and logged once: 0; no certificate or cookie is loaded, because no connection is ever made",
+    },
+    "h_HttpsLoadDefaultCert": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_http_without_network",
+            "PPSSPP Core/HLE/sceHttp.cpp (6711a8bba8c5b0f33b1d25eb3bb8e8ee0bab2655)",
+            "public PSPSDK contract (psphttp.h: 0 on success)",
+        ],
+        "limitation": "PPSSPP-derived, not PSP-measured, and logged once: 0; no certificate or cookie is loaded, because no connection is ever made",
+    },
+    "h_HttpLoadSystemCookie": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_http_without_network",
+            "PPSSPP Core/HLE/sceHttp.cpp (6711a8bba8c5b0f33b1d25eb3bb8e8ee0bab2655)",
+            "public PSPSDK contract (psphttp.h: 0 on success)",
+        ],
+        "limitation": "PPSSPP-derived, not PSP-measured, and logged once: 0; no certificate or cookie is loaded, because no connection is ever made",
+    },
+    "h_HttpsDisableOption": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_http_without_network",
+            "PPSSPP Core/HLE/sceHttp.cpp (6711a8bba8c5b0f33b1d25eb3bb8e8ee0bab2655)",
+        ],
+        "limitation": "PPSSPP-derived, not PSP-measured, its argument included, and logged once: 0; no connection is ever made",
+    },
+    "h_SslInit": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_http_without_network",
+            "PPSSPP Core/HLE/sceSsl.cpp (6711a8bba8c5b0f33b1d25eb3bb8e8ee0bab2655)",
+            "public PSPSDK contract (pspssl.h: 0 on success)",
+        ],
+        "limitation": "PPSSPP-derived, not PSP-measured, errors included, and logged once; tracks only whether the library is started; no memory is taken",
+    },
+    "h_SslEnd": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_http_without_network",
+            "PPSSPP Core/HLE/sceSsl.cpp (6711a8bba8c5b0f33b1d25eb3bb8e8ee0bab2655)",
+            "public PSPSDK contract (pspssl.h: 0 on success)",
+        ],
+        "limitation": "PPSSPP-derived, not PSP-measured, errors included, and logged once; tracks only whether the library is started; no memory is taken",
+    },
     "h_NetResolverInit": {
         "status": "partial",
         "evidence": [

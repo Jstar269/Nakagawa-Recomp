@@ -4327,10 +4327,315 @@ static uint32_t h_NetAdhocMatchingGetPoolStat(CpuState *s) {
     return 0u;
 }
 
+/* ---- sceHttp, sceHttps and sceSsl with no network (#5679). The console never has an access point here,
+ * so a game can set its requests up and the host lookup of a send fails. Nothing resolves a name or
+ * opens a connection (AGENTS.md section 5); each send logs the refusal.
+ *
+ * PSPAutotests 49ed32cd5890d3817d18d253fa7ea95b7faa8279, recorded on a PSP after sceNetInit:
+ * tests/net/http/ids: Init and End return 0. Templates, connections and requests get the lowest free
+ * number from 1, with 0, 0x01000000 or 0x02000000 added. An id of the wrong kind, a deleted one or one
+ * never given is 0x80431100 (HTTP_INVALID_ID in every call below). The resolve settings take a template,
+ * the other time-outs a template or a connection, the headers all three; a header that is not there is
+ * 0x80431025. Reading the answer of a request that was not sent is 0x80431065. Deleting a connection
+ * that has a request is 0x80431067; deleting a template leaves its connections usable. Any method is
+ * accepted.
+ * tests/net/http/http, in the same state and with no resolver: sceHttpSendRequest to a host name returns
+ * 0x80410402, and sceHttpGetContentLength then still returns 0x80431065.
+ *
+ * PPSSPP-derived, not PSP-measured (hrydgard/ppsspp 6711a8bba8c5b0f33b1d25eb3bb8e8ee0bab2655,
+ * Core/HLE/sceHttp.cpp and sceSsl.cpp, the function of the same name): the calls that report through
+ * http_derived_note. The public headers psphttp.h and pspssl.h give their arguments and document 0 as
+ * success; sceHttpsDisableOption is in neither, so its one argument is PPSSPP's as well. sceSslInit, sceHttpsInit, the certificate, option and cookie calls only prepare what a
+ * connection would use, and none is ever made, so nothing a game sees later depends on them.
+ *
+ * The rest of both libraries, the errors of a send among them (sceHttpGetNetworkErrno), has no handler
+ * and stops the run by name. */
+#define HTTP_INVALID_ID 0x80431100u
+#define HTTP_NOT_FOUND 0x80431025u
+#define HTTP_BEFORE_SEND 0x80431065u
+#define HTTP_CONNECTION_HAS_REQUESTS 0x80431067u
+#define HTTP_ALREADY_INITED 0x80431020u
+#define HTTP_KINDS 3u
+#define HTTP_OBJECTS 64u        /* of each kind; the PSP's own limit is not measured */
+#define HTTP_TEXT 256u
+enum { HTTP_TEMPLATE, HTTP_CONNECTION, HTTP_REQUEST };
+enum { HTTP_TAKES_TEMPLATE = 1, HTTP_TAKES_CONNECTION = 2, HTTP_TAKES_REQUEST = 4 };
+
+typedef struct HttpHeader {
+    struct HttpHeader *next;
+    char name[HTTP_TEXT];
+} HttpHeader;
+typedef struct {
+    int used;
+    uint32_t parent;            /* a request's connection id */
+    int named_host;             /* a connection: the host is a name, not a number */
+    HttpHeader *headers;
+} HttpObject;
+static HttpObject s_http[HTTP_KINDS][HTTP_OBJECTS];
+static int s_http_inited, s_ssl_inited;
+
+static void http_derived_note(const char *name) {
+    static const char *noted[32];
+    size_t i = 0;
+    while (i < sizeof noted / sizeof noted[0] && noted[i]) if (noted[i++] == name) return;
+    if (i < sizeof noted / sizeof noted[0]) noted[i] = name;
+    fprintf(stderr, "HLE: PPSSPP-derived, not PSP-measured: %s with no network\n", name);
+}
+
+static void http_free_object(HttpObject *obj) {
+    while (obj->headers) {
+        HttpHeader *next = obj->headers->next;
+        free(obj->headers);
+        obj->headers = next;
+    }
+    memset(obj, 0, sizeof *obj);
+}
+
+static void http_reset(void) {
+    for (uint32_t kind = 0; kind < HTTP_KINDS; kind++)
+        for (uint32_t i = 0; i < HTTP_OBJECTS; i++) http_free_object(&s_http[kind][i]);
+    s_http_inited = 0;
+}
+
+/* The live object an id names when its kind is one `takes` allows. */
+static HttpObject *http_object(uint32_t id, unsigned takes) {
+    const uint32_t kind = id >> 24, number = id & 0x00ffffffu;
+    if (kind >= HTTP_KINDS || !(takes & (1u << kind)) || number < 1u || number > HTTP_OBJECTS) return NULL;
+    HttpObject *obj = &s_http[kind][number - 1u];
+    return obj->used ? obj : NULL;
+}
+
+static uint32_t http_create(const char *name, uint32_t kind, uint32_t parent, HttpObject **out) {
+    for (uint32_t i = 0; i < HTTP_OBJECTS; i++) {
+        HttpObject *obj = &s_http[kind][i];
+        if (obj->used) continue;
+        obj->used = 1;
+        obj->parent = parent;
+        if (out) *out = obj;
+        return (kind << 24) | (i + 1u);
+    }
+    return hle_unmodelled_stop(name, "with %u objects of this kind alive is not measured", (unsigned)HTTP_OBJECTS);
+}
+
+static uint32_t http_before_init(const char *name) {
+    return hle_unmodelled_stop(name, "before sceHttpInit is not measured");
+}
+
+static uint32_t h_HttpInit(CpuState *s) {
+    if (s_http_inited) {
+        http_derived_note("sceHttpInit again");
+        return HTTP_ALREADY_INITED;
+    }
+    if (!s_netlib.inited || A0 == 0u || A0 > (uint32_t)INT32_MAX)
+        return hle_unmodelled_stop("sceHttpInit", "with pool size 0x%x, core Net %s, is not measured", A0,
+                                   s_netlib.inited ? "ready" : "not initialized");
+    s_http_inited = 1;
+    return 0u;
+}
+
+static uint32_t h_HttpEnd(CpuState *s) {
+    (void)s;
+    int live = !s_http_inited;
+    for (uint32_t kind = 0; kind < HTTP_KINDS; kind++)
+        for (uint32_t i = 0; i < HTTP_OBJECTS; i++) live |= s_http[kind][i].used;
+    if (live) http_derived_note("sceHttpEnd before sceHttpInit or with an id still alive");
+    http_reset();
+    return 0u;
+}
+
+static uint32_t h_HttpCreateTemplate(CpuState *s) {
+    static const char name[] = "sceHttpCreateTemplate";
+    char agent[HTTP_TEXT];
+    if (!s_http_inited) return http_before_init(name);
+    if (!A0) http_derived_note("sceHttpCreateTemplate with a NULL agent");
+    else if (!guest_cstr(A0, agent, sizeof agent))
+        return hle_unmodelled_stop(name, "with an unreadable or long agent 0x%08x is not measured", A0);
+    return http_create(name, HTTP_TEMPLATE, 0u, NULL);
+}
+
+/* A send to a numeric host is not recorded, so the connection remembers which kind it has. */
+static int http_host_is_name(const char *host, size_t length) {
+    for (size_t i = 0; i < length; i++)
+        if (!(host[i] >= '0' && host[i] <= '9') && host[i] != '.') return 1;
+    return 0;
+}
+
+static uint32_t http_create_connection(const char *name, uint32_t parent, const char *host, size_t length) {
+    HttpObject *obj = NULL;
+    if (length == 0u) return hle_unmodelled_stop(name, "with an empty host is not measured");
+    const uint32_t id = http_create(name, HTTP_CONNECTION, parent, &obj);
+    if (obj) obj->named_host = http_host_is_name(host, length);
+    return id;
+}
+
+/* sceHttpCreateConnection(template, host, scheme, port, keepAlive) */
+static uint32_t h_HttpCreateConnection(CpuState *s) {
+    static const char name[] = "sceHttpCreateConnection";
+    char host[HTTP_TEXT], scheme[HTTP_TEXT];
+    if (!s_http_inited) return http_before_init(name);
+    if (!http_object(A0, HTTP_TAKES_TEMPLATE)) return HTTP_INVALID_ID;
+    if (!guest_cstr(A1, host, sizeof host) || !guest_cstr(A2, scheme, sizeof scheme))
+        return hle_unmodelled_stop(name, "with an unreadable or long host 0x%08x or scheme 0x%08x is not measured", A1, A2);
+    return http_create_connection(name, A0, host, strlen(host));
+}
+
+/* sceHttpCreateConnectionWithURL(template, url, keepAlive) */
+static uint32_t h_HttpCreateConnectionWithURL(CpuState *s) {
+    static const char name[] = "sceHttpCreateConnectionWithURL";
+    char url[1024];
+    if (!s_http_inited) return http_before_init(name);
+    if (!http_object(A0, HTTP_TAKES_TEMPLATE)) return HTTP_INVALID_ID;
+    const char *host = guest_cstr(A1, url, sizeof url) ? strstr(url, "://") : NULL;
+    if (!host) return hle_unmodelled_stop(name, "with a URL at 0x%08x that has no scheme is not measured", A1);
+    host += 3;
+    return http_create_connection(name, A0, host, strcspn(host, ":/?#"));
+}
+
+/* sceHttpCreateRequest(connection, method, path, contentLength) and ...WithURL: the recordings pass a path
+ * to both, and any method. */
+static uint32_t http_create_request(CpuState *s, const char *name) {
+    char path[1024];
+    if (!s_http_inited) return http_before_init(name);
+    if (!http_object(A0, HTTP_TAKES_CONNECTION)) return HTTP_INVALID_ID;
+    if (!guest_cstr(A2, path, sizeof path))
+        return hle_unmodelled_stop(name, "with an unreadable or long path 0x%08x is not measured", A2);
+    return http_create(name, HTTP_REQUEST, A0, NULL);
+}
+static uint32_t h_HttpCreateRequest(CpuState *s) { return http_create_request(s, "sceHttpCreateRequest"); }
+static uint32_t h_HttpCreateRequestWithURL(CpuState *s) { return http_create_request(s, "sceHttpCreateRequestWithURL"); }
+
+static uint32_t http_delete(CpuState *s, const char *name, unsigned takes) {
+    if (!s_http_inited) return http_before_init(name);
+    HttpObject *obj = http_object(A0, takes);
+    if (!obj) return HTTP_INVALID_ID;
+    if (takes == HTTP_TAKES_CONNECTION)
+        for (uint32_t i = 0; i < HTTP_OBJECTS; i++)
+            if (s_http[HTTP_REQUEST][i].used && s_http[HTTP_REQUEST][i].parent == A0) return HTTP_CONNECTION_HAS_REQUESTS;
+    http_free_object(obj);
+    return 0u;
+}
+static uint32_t h_HttpDeleteTemplate(CpuState *s) { return http_delete(s, "sceHttpDeleteTemplate", HTTP_TAKES_TEMPLATE); }
+static uint32_t h_HttpDeleteConnection(CpuState *s) { return http_delete(s, "sceHttpDeleteConnection", HTTP_TAKES_CONNECTION); }
+static uint32_t h_HttpDeleteRequest(CpuState *s) { return http_delete(s, "sceHttpDeleteRequest", HTTP_TAKES_REQUEST); }
+
+/* The time-outs and the retry count: a send fails at the host lookup, before any of them counts. */
+static uint32_t http_setting(CpuState *s, const char *name, unsigned takes) {
+    if (!s_http_inited) return http_before_init(name);
+    return http_object(A0, takes) ? 0u : HTTP_INVALID_ID;
+}
+static uint32_t h_HttpSetResolveTimeOut(CpuState *s) { return http_setting(s, "sceHttpSetResolveTimeOut", HTTP_TAKES_TEMPLATE); }
+static uint32_t h_HttpSetResolveRetry(CpuState *s) { return http_setting(s, "sceHttpSetResolveRetry", HTTP_TAKES_TEMPLATE); }
+static uint32_t h_HttpSetConnectTimeOut(CpuState *s) {
+    return http_setting(s, "sceHttpSetConnectTimeOut", HTTP_TAKES_TEMPLATE | HTTP_TAKES_CONNECTION);
+}
+static uint32_t h_HttpSetSendTimeOut(CpuState *s) {
+    return http_setting(s, "sceHttpSetSendTimeOut", HTTP_TAKES_TEMPLATE | HTTP_TAKES_CONNECTION);
+}
+static uint32_t h_HttpSetRecvTimeOut(CpuState *s) {
+    return http_setting(s, "sceHttpSetRecvTimeOut", HTTP_TAKES_TEMPLATE | HTTP_TAKES_CONNECTION);
+}
+
+/* sceHttpAddExtraHeader(id, name, value, mode) and sceHttpDeleteHeader(id, name). What the mode does with
+ * a name that is already there is not measured, so a second add of one stops. */
+static uint32_t http_header(CpuState *s, const char *call, int add) {
+    char name[HTTP_TEXT];
+    if (!s_http_inited) return http_before_init(call);
+    HttpObject *obj = http_object(A0, HTTP_TAKES_TEMPLATE | HTTP_TAKES_CONNECTION | HTTP_TAKES_REQUEST);
+    if (!obj) return HTTP_INVALID_ID;
+    if (!guest_cstr(A1, name, sizeof name) || (add && (!A2 || !sr_guest_span_readable(A2, 1u))))
+        return hle_unmodelled_stop(call, "with an unreadable or long header 0x%08x is not measured", A1);
+    HttpHeader **link = &obj->headers;
+    while (*link && strcmp((*link)->name, name) != 0) link = &(*link)->next;
+    HttpHeader *found = *link;
+    if (!add) {
+        if (!found) return HTTP_NOT_FOUND;
+        *link = found->next;
+        free(found);
+        return 0u;
+    }
+    if (found) return hle_unmodelled_stop(call, "with a header name that is already there is not measured");
+    HttpHeader *header = (HttpHeader *)calloc(1u, sizeof *header);
+    if (!header) return hle_unmodelled_stop(call, "has no host memory for the header");
+    memcpy(header->name, name, sizeof name);
+    *link = header;
+    return 0u;
+}
+static uint32_t h_HttpAddExtraHeader(CpuState *s) { return http_header(s, "sceHttpAddExtraHeader", 1); }
+static uint32_t h_HttpDeleteHeader(CpuState *s) { return http_header(s, "sceHttpDeleteHeader", 0); }
+
+static uint32_t h_HttpSendRequest(CpuState *s) {
+    static const char name[] = "sceHttpSendRequest";
+    if (!s_http_inited) return http_before_init(name);
+    const HttpObject *request = http_object(A0, HTTP_TAKES_REQUEST);
+    if (!request) return HTTP_INVALID_ID;
+    const HttpObject *connection = http_object(request->parent, HTTP_TAKES_CONNECTION);
+    if (!connection || !connection->named_host)
+        return hle_unmodelled_stop(name, "to a numeric host with no network is not measured");
+    fprintf(stderr, "HLE: sceHttpSendRequest: no network, so the host lookup returns 0x80410402; nothing was sent\n");
+    return 0x80410402u;
+}
+
+/* sceHttpGetStatusCode, GetContentLength, GetAllHeader and ReadData: no request is ever sent, so each
+ * answers as for one that was not. After a failed send only GetContentLength is recorded. */
+static uint32_t http_answer(CpuState *s, const char *name) {
+    if (!s_http_inited) return http_before_init(name);
+    return http_object(A0, HTTP_TAKES_REQUEST) ? HTTP_BEFORE_SEND : HTTP_INVALID_ID;
+}
+static uint32_t h_HttpGetStatusCode(CpuState *s) { return http_answer(s, "sceHttpGetStatusCode"); }
+static uint32_t h_HttpGetContentLength(CpuState *s) { return http_answer(s, "sceHttpGetContentLength"); }
+static uint32_t h_HttpGetAllHeader(CpuState *s) { return http_answer(s, "sceHttpGetAllHeader"); }
+static uint32_t h_HttpReadData(CpuState *s) { return http_answer(s, "sceHttpReadData"); }
+
+/* The switches psphttp.h documents for a template or a connection. PPSSPP-derived, not PSP-measured
+ * (http_derived_note): 0 for a live id. Any other id is not measured and stops the run by name. */
+static uint32_t http_switch(CpuState *s, const char *name) {
+    if (!s_http_inited) return http_before_init(name);
+    if (!http_object(A0, HTTP_TAKES_TEMPLATE | HTTP_TAKES_CONNECTION))
+        return hle_unmodelled_stop(name, "with id 0x%08x is not measured", A0);
+    http_derived_note(name);
+    return 0u;
+}
+static uint32_t h_HttpEnableCookie(CpuState *s) { return http_switch(s, "sceHttpEnableCookie"); }
+static uint32_t h_HttpDisableCookie(CpuState *s) { return http_switch(s, "sceHttpDisableCookie"); }
+static uint32_t h_HttpEnableKeepAlive(CpuState *s) { return http_switch(s, "sceHttpEnableKeepAlive"); }
+static uint32_t h_HttpDisableKeepAlive(CpuState *s) { return http_switch(s, "sceHttpDisableKeepAlive"); }
+static uint32_t h_HttpEnableRedirect(CpuState *s) { return http_switch(s, "sceHttpEnableRedirect"); }
+static uint32_t h_HttpDisableRedirect(CpuState *s) { return http_switch(s, "sceHttpDisableRedirect"); }
+
+/* The set-up calls around a secure connection. PPSSPP-derived, not PSP-measured (http_derived_note): 0. */
+static uint32_t http_prepare(const char *name) {
+    http_derived_note(name);
+    return 0u;
+}
+static uint32_t h_HttpsInit(CpuState *s) { (void)s; return http_prepare("sceHttpsInit"); }
+static uint32_t h_HttpsEnd(CpuState *s) { (void)s; return http_prepare("sceHttpsEnd"); }
+static uint32_t h_HttpsLoadDefaultCert(CpuState *s) { (void)s; return http_prepare("sceHttpsLoadDefaultCert"); }
+static uint32_t h_HttpsDisableOption(CpuState *s) { (void)s; return http_prepare("sceHttpsDisableOption"); }
+static uint32_t h_HttpLoadSystemCookie(CpuState *s) { (void)s; return http_prepare("sceHttpLoadSystemCookie"); }
+
+/* sceSslInit(int poolSize) and sceSslEnd(void). PPSSPP-derived, not PSP-measured (http_derived_note): 0;
+ * Init again 0x80435020, with a size below 1 0x804351fe, End without Init 0x80435001. */
+static uint32_t h_SslInit(CpuState *s) {
+    http_derived_note("sceSslInit");
+    if (s_ssl_inited) return 0x80435020u;
+    if ((int32_t)A0 <= 0) return 0x804351feu;
+    s_ssl_inited = 1;
+    return 0u;
+}
+static uint32_t h_SslEnd(CpuState *s) {
+    (void)s;
+    http_derived_note("sceSslEnd");
+    if (!s_ssl_inited) return 0x80435001u;
+    s_ssl_inited = 0;
+    return 0u;
+}
+
 /* A new program (LoadExec) starts with the libraries uninitialized. The sceNet pool lives in the
  * user partition, which the same reset rebuilds, and the scheduler reset retires the ad hoc
  * control thread, so nothing is freed here. */
 void hle_net_reset(void) {
+    http_reset();
+    s_ssl_inited = 0;
     s_netinet_inited = 0;
     s_netresolver_state = NET_RESOLVER_UNSTARTED;
     s_netapctl_state = NET_APCTL_UNSTARTED;
@@ -4412,11 +4717,8 @@ void hle_register_unregistered_import_network_1(void) {
     sr_hle_register_unsupported(0xa423a21bu, "sceNetAdhocDiscoverRequestSuspend", 0x80010086u);
     sr_hle_register_unsupported(0xf7d13214u, "sceNetAdhocDiscoverStop", 0x80010086u);
     sr_hle_register_unsupported(0xa2246614u, "sceNetAdhocDiscoverTerm", 0x80010086u);
-    /* sceHttpsEnd follows the offline HTTP policy of sceHttpEnd and sceHttpInit: no network stack. */
-    sr_hle_register_unsupported(0xf9d8eb63u, "sceHttpsEnd", 0x80010086u);
-    /* The SSL library has no handler in this runtime, which has no network stack. sceSslEnd follows
-     * the same offline policy as the HTTP family (0x80010086); the other SSL calls are not modelled. */
-    sr_hle_register_unsupported(0x191cdeffu, "sceSslEnd", 0x80010086u);
+    sr_hle_register(0x957ecbe2u, "sceSslInit", h_SslInit);
+    sr_hle_register(0x191cdeffu, "sceSslEnd", h_SslEnd);
     /* The public ad hoc libraries (#1139 phase 0) sit above sceNet: the PSPSDK prototypes in
      * pspnet_adhoc.h (22), pspnet_adhocctl.h (21) and pspnet_adhocmatching.h (16), each NID
      * sha1(name) as tools/nid_corpus.json records for its pspsdk-sourced names. With no network
@@ -4492,11 +4794,38 @@ void hle_register_unregistered_import_network_1(void) {
 
 /* From hle_register_unregistered_import_batch(). */
 void hle_register_unregistered_import_network_2(void) {
-    sr_hle_register_unsupported(0x0282a3bdu, "sceHttpGetContentLength", 0x80010086u);
-    sr_hle_register_unsupported(0x03d9526fu, "sceHttpSetResolveRetry", 0x80010086u);
-    sr_hle_register_unsupported(0x1f0fc3e3u, "sceHttpSetRecvTimeOut", 0x80010086u);
+    sr_hle_register(0xab1abe07u, "sceHttpInit", h_HttpInit);
+    sr_hle_register(0xd1c8945eu, "sceHttpEnd", h_HttpEnd);
+    sr_hle_register(0x9b1f1f36u, "sceHttpCreateTemplate", h_HttpCreateTemplate);
+    sr_hle_register(0xfcf8c055u, "sceHttpDeleteTemplate", h_HttpDeleteTemplate);
+    sr_hle_register(0x8eefd953u, "sceHttpCreateConnection", h_HttpCreateConnection);
+    sr_hle_register(0xcdf8ecb9u, "sceHttpCreateConnectionWithURL", h_HttpCreateConnectionWithURL);
+    sr_hle_register(0x5152773bu, "sceHttpDeleteConnection", h_HttpDeleteConnection);
+    sr_hle_register(0x47347b50u, "sceHttpCreateRequest", h_HttpCreateRequest);
+    sr_hle_register(0xb509b09eu, "sceHttpCreateRequestWithURL", h_HttpCreateRequestWithURL);
+    sr_hle_register(0xa5512e01u, "sceHttpDeleteRequest", h_HttpDeleteRequest);
+    sr_hle_register(0x47940436u, "sceHttpSetResolveTimeOut", h_HttpSetResolveTimeOut);
+    sr_hle_register(0x03d9526fu, "sceHttpSetResolveRetry", h_HttpSetResolveRetry);
+    sr_hle_register(0x8acd1f73u, "sceHttpSetConnectTimeOut", h_HttpSetConnectTimeOut);
+    sr_hle_register(0x9988172du, "sceHttpSetSendTimeOut", h_HttpSetSendTimeOut);
+    sr_hle_register(0x1f0fc3e3u, "sceHttpSetRecvTimeOut", h_HttpSetRecvTimeOut);
+    sr_hle_register(0x3eaba285u, "sceHttpAddExtraHeader", h_HttpAddExtraHeader);
+    sr_hle_register(0x15540184u, "sceHttpDeleteHeader", h_HttpDeleteHeader);
+    sr_hle_register(0xbb70706fu, "sceHttpSendRequest", h_HttpSendRequest);
+    sr_hle_register(0x4cc7d78fu, "sceHttpGetStatusCode", h_HttpGetStatusCode);
+    sr_hle_register(0x0282a3bdu, "sceHttpGetContentLength", h_HttpGetContentLength);
+    sr_hle_register(0xdb266ccfu, "sceHttpGetAllHeader", h_HttpGetAllHeader);
+    sr_hle_register(0xedeeb999u, "sceHttpReadData", h_HttpReadData);
+    sr_hle_register(0x0dafa58fu, "sceHttpEnableCookie", h_HttpEnableCookie);
+    sr_hle_register(0x0b12abfbu, "sceHttpDisableCookie", h_HttpDisableCookie);
+    sr_hle_register(0x78a0d3ecu, "sceHttpEnableKeepAlive", h_HttpEnableKeepAlive);
+    sr_hle_register(0xc7ef2559u, "sceHttpDisableKeepAlive", h_HttpDisableKeepAlive);
+    sr_hle_register(0x0809c831u, "sceHttpEnableRedirect", h_HttpEnableRedirect);
+    sr_hle_register(0x1a0ebb69u, "sceHttpDisableRedirect", h_HttpDisableRedirect);
+    sr_hle_register(0xf1657b22u, "sceHttpLoadSystemCookie", h_HttpLoadSystemCookie);
+    sr_hle_register(0xe4d21302u, "sceHttpsInit", h_HttpsInit);
+    sr_hle_register(0xf9d8eb63u, "sceHttpsEnd", h_HttpsEnd);
+    sr_hle_register(0x87797bddu, "sceHttpsLoadDefaultCert", h_HttpsLoadDefaultCert);
+    sr_hle_register(0xb3faf831u, "sceHttpsDisableOption", h_HttpsDisableOption);
     sr_hle_register_unsupported(0x2255551eu, "sceHttpGetNetworkPspError", 0x80010086u);
-    sr_hle_register_unsupported(0x3eaba285u, "sceHttpAddExtraHeader", 0x80010086u);
-    sr_hle_register_unsupported(0xab1abe07u, "sceHttpInit", 0x80010086u);
-    sr_hle_register_unsupported(0xd1c8945eu, "sceHttpEnd", 0x80010086u);
 }
