@@ -34080,9 +34080,23 @@ int main(int argc, char **argv) {
             snprintf(id, sizeof(id), "OWN0000%d", i);
             assert(input_settings_has_title_mapping(input, id) == (i != 3));
         }
-        /* The same button goes back to the global mapping, and no game selected is a no-op. */
+        /* A game that can't have its own mapping takes no removed game's place. */
+        assert(nk_library_remove(&own->library, "OWN00005") == NK_OK);
+        assert(nk_library_save(&own->library, NULL) == NK_OK);
+        player_app_sync_library(own);
+        own->selected_game_index = player_app_find_game_by_disc_id(own, "OWN00008");
+        assert(own->selected_game_index >= 0);
+        strcpy(own->games[own->selected_game_index].disc_id, "OWN/0009");
+        player_app_toggle_controls_scope(own);
+        assert(strstr(input->note, "This game can't have its own mapping.") == input->note);
+        assert(input_settings_has_title_mapping(input, "OWN00005"));
+        strcpy(own->games[own->selected_game_index].disc_id, "OWN00008");
+        input_settings_open_for_disc(input, "OWN00008");
+        /* The same button goes back to the global mapping, which needs no place either, and no
+           game selected is a no-op. */
         player_app_toggle_controls_scope(own);
         assert(!input_settings_has_title_mapping(input, "OWN00008"));
+        assert(input_settings_has_title_mapping(input, "OWN00005"));
         own->selected_game_index = -1;
         player_app_toggle_controls_scope(own);
         player_app_toggle_controls_scope(NULL);

@@ -675,6 +675,7 @@ bool input_settings_toggle_scope(InputSettingsState *state, const char *disc_id)
     if (!input_settings_set_scope(state, disc_id)) {
         clear_note(state);
         if (input_settings_title_mappings_full(state) &&
+            nk_input_profile_disc_id_safe(disc_id) &&
             !input_settings_has_title_mapping(state, disc_id)) {
             snprintf(state->note, sizeof(state->note),
                      "Only %d games can have their own mapping. "

@@ -6248,7 +6248,8 @@ static PlayerLibraryFileImages player_library_file_other_image(const PlayerApp *
 
 /* Drops the own mapping of one game that is neither in this window's library nor in the
    library file, which another player or a bring-up may have added to. A file that can't be
-   read can't say which games were removed: nothing is dropped. */
+   read can't say which games were removed: nothing is dropped. When only its backup can be
+   read, that older list decides. */
 static bool player_controls_drop_removed_game(PlayerApp *app) {
     InputSettingsState *input = &app->input_settings;
     NkLibrary *disk = (NkLibrary *)malloc(sizeof(*disk));
@@ -6276,7 +6277,8 @@ void player_app_toggle_controls_scope(PlayerApp *app) {
     const char *disc_id = player_app_selected_disc_id(app);
     if (!disc_id) return;
     if (input_settings_title_mappings_full(&app->input_settings) &&
-        !input_settings_has_title_mapping(&app->input_settings, disc_id)) {
+        !input_settings_has_title_mapping(&app->input_settings, disc_id) &&
+        nk_input_profile_disc_id_safe(disc_id)) {
         (void)player_controls_drop_removed_game(app);
     }
     /* A refusal leaves its reason in the page's status line. */
