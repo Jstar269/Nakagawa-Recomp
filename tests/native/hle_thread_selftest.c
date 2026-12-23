@@ -41182,6 +41182,77 @@ static void test_ctrl_peek_latch_keeps_the_latch(void) {
     sr_hle_test_ctrl_latch_reset();
 }
 
+/* #5600: a gated call with runs_on_press (docs/ENHANCEMENT_CONTRACT.md section 9.2) asks, in every
+ * logic update, whether that update handed the title a new button press. The production read, peek
+ * and latch handlers answer it from the samples they hand over. */
+#define PRESS_READ_BUF FIXTURE_LOW_RAM(0x00241e00u)
+#define NID_CTRL_READ_BUFFER_POSITIVE 0x1f803938u
+#define NID_CTRL_PEEK_BUFFER_POSITIVE 0x3a622550u
+extern void sr_hle_test_ctrl_ring_reset(void);
+static void test_ctrl_new_press_marks_its_logic_update(void) {
+    static uint32_t updates;
+    reset_fixture();
+    sr_hle_init();
+    sr_hle_test_ctrl_ring_reset();
+    sr_enhancement_register_updates(NULL);
+    sr_hle_test_ctrl_push_sample(PSP_CTRL_CROSS_BIT);
+    expect(td24b_dispatch4(NID_CTRL_READ_BUFFER_POSITIVE, PRESS_READ_BUF, 1u, 0u, 0u) == 1u &&
+               !sr_enhancement_pad_press(),
+           "press gate: without a 60 FPS package a press marks nothing");
+
+    sr_hle_test_ctrl_ring_reset();
+    updates = 6u;
+    sr_enhancement_register_updates(&updates);
+    expect(!sr_enhancement_pad_press(), "press gate: no press before the first read");
+    int seen[6];
+    const uint32_t held[6] = { 0u, PSP_CTRL_CROSS_BIT, PSP_CTRL_CROSS_BIT,
+                               PSP_CTRL_CROSS_BIT | PSP_CTRL_CIRCLE_BIT, 0u, PSP_CTRL_CROSS_BIT };
+    for (int i = 0; i < 6; i++) {
+        updates++;
+        sr_hle_test_ctrl_push_sample(held[i]);
+        (void)td24b_dispatch4(NID_CTRL_READ_BUFFER_POSITIVE, PRESS_READ_BUF, 1u, 0u, 0u);
+        seen[i] = sr_enhancement_pad_press() != 0;
+    }
+    expect(!seen[0] && seen[1] && !seen[2] && seen[3] && !seen[4] && seen[5],
+           "press gate: a press, a second button and a press after a release each mark their own update; "
+           "a held button and a release mark none");
+    updates++;
+    expect(!sr_enhancement_pad_press(), "press gate: the mark ends with its update");
+
+    /* A peek hands the press over first; the read of the same sample is no second press. */
+    sr_hle_test_ctrl_push_sample(0u);
+    (void)td24b_dispatch4(NID_CTRL_READ_BUFFER_POSITIVE, PRESS_READ_BUF, 1u, 0u, 0u);
+    sr_hle_test_ctrl_push_sample(PSP_CTRL_CROSS_BIT);
+    updates++;
+    (void)td24b_dispatch4(NID_CTRL_PEEK_BUFFER_POSITIVE, PRESS_READ_BUF, 1u, 0u, 0u);
+    expect(sr_enhancement_pad_press(), "press gate: a peek that hands over a press marks its update");
+    updates++;
+    (void)td24b_dispatch4(NID_CTRL_READ_BUFFER_POSITIVE, PRESS_READ_BUF, 1u, 0u, 0u);
+    expect(!sr_enhancement_pad_press(), "press gate: reading the peeked sample is not a new press");
+
+    /* A tap between two reads that take several samples: down and up again. */
+    sr_hle_test_ctrl_push_sample(0u);
+    sr_hle_test_ctrl_push_sample(PSP_CTRL_CIRCLE_BIT);
+    sr_hle_test_ctrl_push_sample(0u);
+    updates++;
+    (void)td24b_dispatch4(NID_CTRL_READ_BUFFER_POSITIVE, PRESS_READ_BUF, 4u, 0u, 0u);
+    expect(sr_enhancement_pad_press(), "press gate: a tap inside one read of several samples marks its update");
+
+    /* The latch reports transitions itself. */
+    sr_hle_test_ctrl_latch_reset();
+    updates++;
+    (void)ctrl_read_latch(CTRL_LATCH_OUT);
+    expect(!sr_enhancement_pad_press(), "press gate: a latch read with no transition marks none");
+    sr_hle_test_ctrl_push_sample(PSP_CTRL_CROSS_BIT);
+    updates++;
+    (void)ctrl_read_latch(CTRL_LATCH_OUT);
+    expect(sr_enhancement_pad_press(), "press gate: a latch read that reports a press marks its update");
+    sr_enhancement_register_updates(NULL);
+    expect(!sr_enhancement_pad_press(), "press gate: a program with no counter has no mark left");
+    sr_hle_test_ctrl_ring_reset();
+    sr_hle_test_ctrl_latch_reset();
+}
+
 /* sceKernelDevkitVersion (0x3fc9ae6a): PSP-3000 6.61 oracle 2026-10-15, record PSP-SYSTEM-001 (case
  * model-profile), measured word 0x06060110. The literal here is the measurement; the handler returns
  * SR_PSP_FIRMWARE_DEVKIT_VERSION from src/rt/sdkver.h, so a drift in either one fails this test. */
@@ -84316,6 +84387,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_refer_system_status();
     test_ctrl_read_latch();
     test_ctrl_peek_latch_keeps_the_latch();
+    test_ctrl_new_press_marks_its_logic_update();
     test_sysreg_persistence_round_trip();
     test_sysreg_corrupt_overlay();
     test_deterministic_identity_is_never_flushed_to_the_overlay();
