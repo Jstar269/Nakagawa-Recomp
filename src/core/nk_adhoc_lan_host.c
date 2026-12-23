@@ -23,10 +23,10 @@
  *     no status log. Each connection's bytes are queued, bounded, and written as the peer reads.
  *   - Refused where PPSSPP accepts: a source outside loopback and the served subnet (before any
  *     byte is read); a connection over the bounds of nk_adhoc_lan_host.h; a MAC already logged in,
- *     bytes 1 to 5 compared (PPSSPP logs it and accepts it); a group-address (multicast) MAC; a nickname with a control
- *     byte (below 0x20, or 0x7F) before its first zero byte; a client that sends more lobby
- *     packets per second than the limit. Each closes the connection, as PPSSPP's logout_user
- *     closes the stream for the requests it refuses.
+ *     bytes 1 to 5 compared (PPSSPP logs it and accepts it); a group-address (multicast) MAC; a
+ *     nickname with a control byte (below 0x20, or 0x7F) before its first zero byte; a client that
+ *     sends more lobby packets per second than the limit. Each closes the connection, as PPSSPP's
+ *     logout_user closes the stream for the requests it refuses.
  *   - The peer id in CONNECT and DISCONNECT is a number the host gives each login (never 0, never
  *     two live players alike) where PPSSPP sends the client's IP address, which several consoles
  *     on one device share.
