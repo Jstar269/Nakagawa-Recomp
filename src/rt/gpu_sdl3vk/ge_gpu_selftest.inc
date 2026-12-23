@@ -18291,8 +18291,8 @@ static uint32_t ngef_mip_addr(const NgefRamCase *c) {
     return c->mip_address ? c->mip_address : NC_MIP;
 }
 
-/* PSP DXT1 stores indices first, then its 565 endpoints. All select solid red. */
-static const uint8_t ngef_dxt1_red[8] = {0, 0, 0, 0, 0x1F, 0, 0, 0};
+/* PSP DXT1 stores indices first, then its 565 endpoints, red in the high bits. All select red. */
+static const uint8_t ngef_dxt1_red[8] = {0, 0, 0, 0, 0, 0xF8, 0, 0};
 
 static uint32_t ngef_clut_index(uint32_t x, uint32_t y) {
     return 0x40u + ((3u * x + 5u * y) & 31u);
@@ -18381,7 +18381,7 @@ static unsigned ngef_diff_pixels(const NgefRamCase *c) {
     for (uint32_t y = 0; y < h; y++)
         for (uint32_t x = 0; x < w; x++) {
             const uint32_t want = c->indexed ? ngef_clut_colour(ngef_clut_index(x, y))
-                                           : c->mip ? NC_LEVEL1 : c->dxt1 ? 0xFF0000FFu : NC_COLOUR;
+                                           : c->mip ? NC_LEVEL1 : c->dxt1 ? 0xFF0000F8u : NC_COLOUR;
             const uint32_t got = sr_r32(NC_TARGET + ((y + 8u) * 512u + x + 8u) * 4u);
             diff += (got & 0xFFFFFFu) != (want & 0xFFFFFFu);
         }

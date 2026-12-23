@@ -343,6 +343,10 @@ CASE_ID = 192
 # context only; each cell's window saved and restored, every 256-byte granule checksummed.
 else ifeq ($(CASE),ge-transfer-mirror)
 CASE_ID = 201
+# 210: #2808's GE family cells (probe_ge_sample.c): culling, scissor, index buffers, vertex
+# formats, swizzled, wide-index and DXT textures, the drawing area's edge and the depth planes.
+else ifeq ($(CASE),ge-family)
+CASE_ID = 210
 # 194: #3325's antialiased-line cells (probe_ge_aa_line.c, PSP-GE-AALINE-001): the coverage alpha
 # of an antialiased line pixel and where an antialiased textured line takes its texel from.
 else ifeq ($(CASE),ge-aa-line)
@@ -929,6 +933,10 @@ OBJS = $(BUILD_DIR)/probe_ge_sample.o $(BUILD_DIR)/threadman_user_imports.o
 # The GE overlap cells: the same source as the sample-point cells, case 153.
 else ifeq ($(CASE),ge-overlap)
 TARGET = $(BUILD_DIR)/ge_overlap
+OBJS = $(BUILD_DIR)/probe_ge_sample.o $(BUILD_DIR)/threadman_user_imports.o
+# The GE family cells: the same source as the sample-point cells, case 210.
+else ifeq ($(CASE),ge-family)
+TARGET = $(BUILD_DIR)/ge_family
 OBJS = $(BUILD_DIR)/probe_ge_sample.o $(BUILD_DIR)/threadman_user_imports.o
 # The GE multi-CLUT mip cells: the same source as the sample-point cells, case 154.
 else ifeq ($(CASE),ge-clut-mip)

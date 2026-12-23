@@ -3693,6 +3693,30 @@ _register_campaign_probe(
     "ge-overlap", "PSP-GE-OVERLAP-001", {case: (9 if case.endswith("-draw") else 16) for case in GE_OVERLAP_CASES},
 )
 
+# ge-family (210, probe_ge_sample.c): the #2808 GE family cells. Per cell of the gf_cells table,
+# in order, one `-draw` record (14 words) and one record per window row y 0..3; then
+# `vram-restore` (2 words).
+GE_FAMILY_CELLS = (
+    "cu-thr-f0", "cu-thr-f1", "cu-xf-f0", "cu-xf-f1", "cu-strip-thr-f0", "cu-strip-thr-f1",
+    "cu-strip-xf-f0", "cu-strip-xf-f1", "cu-fan-xf-f0", "cu-fan-xf-f1", "cu-spr-thr-f0",
+    "cu-spr-thr-f1", "cu-spr-xf-f0", "cu-spr-xf-f1", "sc-sub", "sc-1px", "sc-inv-x", "rg-end",
+    "rg-start", "ix-8", "ix-16", "ix-8-odd", "ix-16-odd", "ix-8-twice", "ix-none-twice",
+    "ix-8-then-none", "vf-c565", "vf-c5551", "vf-c4444", "vf-xf-p8", "vf-xf-p16", "vf-thr-p8",
+    "vf-xf-t8", "vf-xf-t16", "vf-xf-t8-c565-p16", "tx-8888", "tx-sw-8888", "tx-sw-565", "tx-sw-c4",
+    "tx-sw-c8", "tx-sw-c16", "tx-sw-c32", "tx-c16", "tx-c16-s8", "tx-c32", "tx-c32-s8",
+    "tx-c32-s16", "tx-c32-s24", "tx-dxt1-a", "tx-dxt1-b", "tx-dxt3-a", "tx-dxt3-b", "tx-dxt5-a",
+    "tx-dxt5-b", "al-dxt1", "al-dxt3", "al-dxt5-a", "al-dxt5-b", "gb-in", "gb-last", "gb-edge",
+    "gb-over", "gb-under", "nf-near1", "nf-near3", "nf-far1", "nf-far3", "nf-near1-c", "nf-near3-c",
+    "nf-far1-c", "nf-far3-c", "nf-near1-z", "nf-far1-z", "nf-near1-zc",
+    "nf-far1-zc",
+)
+GE_FAMILY_CASES = tuple(case for cell in GE_FAMILY_CELLS
+                        for case in (f"{cell}-draw", *(f"{cell}-r{y}" for y in GE_RASTER_ROWS)))
+_register_campaign_probe(
+    "ge-family", "PSP-GE-FAMILY-001",
+    {**{case: (14 if case.endswith("-draw") else 16) for case in GE_FAMILY_CASES}, "vram-restore": 2},
+)
+
 # ge-clut-mip (154, probe_ge_sample.c): the #2031 GE multi-CLUT mip cells. Per cell of the
 # gc_cells table, in order: one `-draw` record (9 words) and the window's first row (`-r0`).
 GE_CLUT_MIP_FAMILIES = ("t8-off", "t8-on", "t8-on-b40", "t4-off", "t4-on", "t4-on-small",
