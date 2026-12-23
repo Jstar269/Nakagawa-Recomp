@@ -3038,15 +3038,13 @@ static uint32_t h_IoGetstat(CpuState *s) {
         const SrAssetIndexEntry *entry = host_data_lookup(path);
         if (entry) {
             free(key);
-            FILE *probe = sr_fopen_utf8(entry->host, L"rb");
             uint32_t actual_size = 0;
-            if (!probe || !sr_stream_size_u32(probe, &actual_size)) {
-                if (probe) fclose(probe);
+            int refused = 0;
+            if (!data_indexed_file_open(entry, NULL, &actual_size, &refused)) {
                 nk_guest_log("host_data: indexed asset stat failed for %s (errno=%d)\n",
                         path, errno);
-                return 0x80010002;
+                return refused ? 0x80010005 : 0x80010002;
             }
-            fclose(probe);
             if (io_statlog_on())
                 nk_guest_log("Getstat(%s) -> data-root %s size=0x%x\n", path,
                         entry->host, (unsigned)actual_size);

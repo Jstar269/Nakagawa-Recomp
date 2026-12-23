@@ -30015,24 +30015,26 @@ static void test_direct_xb_read_precedence_and_listing(void) {
     hle_archive_fixture_remove(root);
 }
 
-/* #3744: a loose read on Windows judges the opened handle's final path, not only the last part of
- * the name. A junction planted in a middle folder of the loose data root after the index is built
- * leads to a file outside the root; the read is refused on the loose-override error path
+/* #3744, #4465: a loose read judges the opened file, not only the last part of its name: Windows by
+ * the handle's final path, POSIX by opening the path one part at a time without following a link.
+ * A link (a junction on Windows) planted in a middle folder of the loose data root after the index
+ * is built leads to a file outside the root; the read is refused on the loose-override error path
  * (0x80010005) and the outside bytes never reach the guest, while an ordinary nested loose file
  * still reads. The outside folder is a sibling whose name starts with the root's name (<root>2), so
  * only the separator after the root's last part tells them apart. A data root given in another
  * case, and one reached through a junction, keep working. A final path that cannot be read is
- * refused as unverified, not as outside. The POSIX leg is unchanged by this fix, so the case is
- * Windows-only and reports a named skip elsewhere. */
+ * refused as unverified, not as outside (Windows: POSIX asks for none). A regular file that stands
+ * where the path needs a folder is a missing loose file, so the archive member still opens. */
+#define SR_DATA_TEST_LOOSE_REFUSED_NOT_REGULAR 1
 #define SR_DATA_TEST_LOOSE_REFUSED_UNVERIFIED 2
 #define SR_DATA_TEST_LOOSE_REFUSED_OUTSIDE    3
-#ifdef _WIN32
 static int hle_loose_fits(int written, size_t capacity) {
     return written >= 0 && (size_t)written < capacity;
 }
 
 /* 1 made, 0 when mklink /J fails (a host capability), -1 when the command does not fit. */
 static int hle_loose_junction(const char *link, const char *target) {
+#ifdef _WIN32
     char l[MAX_PATH], t[MAX_PATH], cmd[3 * MAX_PATH];
     if (!hle_loose_fits(snprintf(l, sizeof(l), "%s", link), sizeof(l)) ||
         !hle_loose_fits(snprintf(t, sizeof(t), "%s", target), sizeof(t))) return -1;
@@ -30041,6 +30043,19 @@ static int hle_loose_junction(const char *link, const char *target) {
     if (!hle_loose_fits(snprintf(cmd, sizeof(cmd), "cmd /c mklink /J \"%s\" \"%s\" >nul 2>&1", l, t),
                         sizeof(cmd))) return -1;
     return system(cmd) == 0 && !nk_platform_path_missing(link);
+#else
+    return symlink(target, link) == 0;
+#endif
+}
+
+/* Removes the link itself, never its target. */
+static void hle_loose_unlink(const char *link) {
+#ifdef _WIN32
+    rmdir(link);
+#else
+    struct stat st;
+    if (lstat(link, &st) == 0 && S_ISLNK(st.st_mode)) unlink(link);
+#endif
 }
 
 static int hle_loose_write(const char *path, const char *text) {
@@ -30064,10 +30079,8 @@ static uint32_t hle_loose_read(CpuState *cpu, const char *guest, char *out, size
     sr_hle_test_io_close(cpu);
     return fd;
 }
-#endif
 
 static void test_direct_xb_loose_read_refuses_mid_root_junction(void) {
-#ifdef _WIN32
     static const char *const nested_guest = "disc0:/PSP_GAME/USRDIR/data/sound/theme.bin";
     static const char *const planted_guest = "disc0:/PSP_GAME/USRDIR/data/menu/nested/child.bin";
     CpuState cpu;
@@ -30109,6 +30122,9 @@ static void test_direct_xb_loose_read_refuses_mid_root_junction(void) {
         "a nested loose file reads under a data root reached through a junction"
     };
     for (int pass = 0; pass < 3; pass++) {
+#ifndef _WIN32
+        if (pass == 1) continue; /* another case names another folder here */
+#endif
         const char *data_root = pass == 0 ? root : pass == 1 ? other_case : alias;
         if (pass == 2 && hle_loose_junction(alias, root) != 1) {
             expect(0, "the root junction was made (the host made the mid-root one)");
@@ -30140,7 +30156,13 @@ static void test_direct_xb_loose_read_refuses_mid_root_junction(void) {
         expect(got[0] == '\0', "no byte of the <root>2 file reaches the guest");
         expect(sr_hle_test_data_loose_refusal() == SR_DATA_TEST_LOOSE_REFUSED_OUTSIDE,
                "the <root>2 file is refused as outside the root");
-        rmdir(link);
+        hle_loose_unlink(link);
+        expect(hle_loose_write(link, "file"), "a file stands where the member's folder would");
+        fd = hle_loose_read(&cpu, planted_guest, got, sizeof(got));
+        expect(fd >= 3u && fd < 64u && strcmp(got, "archive-child") == 0,
+               "a file in a folder's place is no loose override; the archive member opens");
+        nk_remove_utf8(link);
+#ifdef _WIN32
         /* A final path that cannot be read is a refusal of its own, with the same guest result. */
         sr_hle_test_data_fail_final_path(1);
         fd = hle_loose_read(&cpu, nested_guest, got, sizeof(got));
@@ -30149,6 +30171,16 @@ static void test_direct_xb_loose_read_refuses_mid_root_junction(void) {
                "a loose read whose final path cannot be read is refused");
         expect(sr_hle_test_data_loose_refusal() == SR_DATA_TEST_LOOSE_REFUSED_UNVERIFIED,
                "a final path that cannot be read is refused as unverified, not as outside");
+#else
+        /* A FIFO in the file's place is refused at once; the open does not wait for a writer. */
+        expect(nk_remove_utf8(sound) == 0 && mkfifo(sound, 0600) == 0, "the planted FIFO was made");
+        fd = hle_loose_read(&cpu, nested_guest, got, sizeof(got));
+        expect(fd == 0x80010005u &&
+                   sr_hle_test_data_loose_refusal() == SR_DATA_TEST_LOOSE_REFUSED_NOT_REGULAR,
+               "a FIFO in a loose file's place is refused as not a regular file");
+        expect(unlink(sound) == 0 && hle_loose_write(sound, "loose-sound"),
+               "the nested loose file was put back");
+#endif
         expect(!nk_platform_path_missing(sibling_file), "the <root>2 file is left in place");
         fd = hle_loose_read(&cpu, nested_guest, got, sizeof(got));
         expect(fd >= 3u && fd < 64u && strcmp(got, "loose-sound") == 0,
@@ -30159,15 +30191,111 @@ static void test_direct_xb_loose_read_refuses_mid_root_junction(void) {
 cleanup:
     hle_test_setenv("SR_DATAROOT", NULL);
     sr_hle_test_data_reset(0);
-    if (link[0]) rmdir(link);
-    if (alias[0]) rmdir(alias);
+    if (link[0]) hle_loose_unlink(link);
+    if (alias[0]) hle_loose_unlink(alias);
     if (sibling_file[0]) nk_remove_utf8(sibling_file);
     if (sibling[0]) rmdir(sibling);
     if (sound[0]) nk_remove_utf8(sound);
     if (made_root) hle_archive_fixture_remove(root);
-#else
-    fprintf(stderr, "SKIP: LOOSE_DATA_MID_JUNCTION: Windows final-path check (#3744); POSIX leg unchanged\n");
-#endif
+}
+
+static char *hle_archive_route_env_copy(const char *value);
+static void hle_archive_route_set_env(const char *name, const char *value);
+static uint32_t hle_archive_route_stat_result(const char *path, uint32_t *size_out);
+
+/* #4465: a file served from the index is opened by the same rule. The index is built over an
+ * extracted tree (a primary root and a loose-content root above it); then a folder of each is moved
+ * away and a link to a folder outside, with a file of the same name, takes its place. Neither the
+ * open nor the stat may reach the outside file, and the real folder works again once it is back. */
+static void test_indexed_read_refuses_link_planted_after_index(void) {
+    static const struct { const char *folder, *guest, *text, *what; } cases[2] = {
+        { "primary/data/sound", "disc0:/PSP_GAME/USRDIR/data/sound/theme.bin", "primary-sound",
+          "an indexed file of the primary root" },
+        { "data/music", "disc0:/PSP_GAME/USRDIR/data/music/theme.bin", "content-music",
+          "an indexed file of a loose-content root" },
+    };
+    CpuState cpu;
+    char scratch[MAX_PATH] = "", base[MAX_PATH] = "", root[MAX_PATH] = "", outside[MAX_PATH] = "";
+    char primary[MAX_PATH] = "", binding[MAX_PATH + 16] = "", outside_file[MAX_PATH] = "", got[80];
+    char folder[2][MAX_PATH] = { "", "" }, moved[2][MAX_PATH] = { "", "" }, file[2][MAX_PATH] = { "", "" };
+    const char *old_value = getenv("SR_LOOSE_CONTENT_ROOTS");
+    char *old_loose = hle_archive_route_env_copy(old_value);
+    reset_fixture();
+    sr_hle_init();
+    int ok = hle_scratch_root(scratch, sizeof(scratch)) &&
+        hle_loose_fits(snprintf(base, sizeof(base), "%s/indexed_link_%lu", scratch,
+                                (unsigned long)getpid()), sizeof(base)) &&
+        hle_loose_fits(snprintf(root, sizeof(root), "%s/USRDIR", base), sizeof(root)) &&
+        hle_loose_fits(snprintf(primary, sizeof(primary), "%s/primary", root), sizeof(primary)) &&
+        hle_loose_fits(snprintf(outside, sizeof(outside), "%s/outside", base), sizeof(outside)) &&
+        hle_loose_fits(snprintf(outside_file, sizeof(outside_file), "%s/theme.bin", outside),
+                       sizeof(outside_file)) &&
+        hle_loose_fits(snprintf(binding, sizeof(binding), "%s\t\t10\n", root), sizeof(binding)) &&
+        hle_make_directory(outside) && hle_loose_write(outside_file, "outside-bytes");
+    for (int i = 0; ok && i < 2; i++) {
+        ok = hle_loose_fits(snprintf(folder[i], sizeof(folder[i]), "%s/%s", root, cases[i].folder),
+                            sizeof(folder[i])) &&
+             hle_loose_fits(snprintf(moved[i], sizeof(moved[i]), "%s/moved%d", base, i),
+                            sizeof(moved[i])) &&
+             hle_loose_fits(snprintf(file[i], sizeof(file[i]), "%s/theme.bin", folder[i]),
+                            sizeof(file[i])) &&
+             hle_make_directory(folder[i]) && hle_loose_write(file[i], cases[i].text);
+    }
+    expect(ok, "the indexed-link fixture paths fit and were created");
+    if (ok) {
+        hle_test_setenv("SR_DATAROOT", primary);
+        hle_test_setenv("SR_LOOSE_CONTENT_ROOTS", binding);
+        sr_hle_test_data_reset(0);
+        expect(sr_host_data_prepare() == SR_DATA_TEST_STATE_READY,
+               "the extracted tree and its loose-content root reach READY");
+    }
+    for (int i = 0; ok && i < 2; i++) {
+        uint32_t size = 0;
+        uint32_t fd = hle_loose_read(&cpu, cases[i].guest, got, sizeof(got));
+        expect(fd >= 3u && fd < 64u && strcmp(got, cases[i].text) == 0, cases[i].what);
+        expect(hle_archive_route_stat_result(cases[i].guest, &size) == 0u &&
+                   size == strlen(cases[i].text), "an indexed file's stat gives its size");
+        expect(nk_rename_utf8(folder[i], moved[i]) == 0, "the indexed folder was moved away");
+        int planted = hle_loose_junction(folder[i], outside);
+        if (planted == 0 && i == 0) {
+            fprintf(stderr, "SKIP: INDEXED_DATA_MID_JUNCTION: this host cannot make a junction (mklink /J)\n");
+            expect(nk_rename_utf8(moved[i], folder[i]) == 0, "the indexed folder was moved back");
+            break;
+        }
+        expect(planted == 1, "the link took the indexed folder's place");
+        fd = hle_loose_read(&cpu, cases[i].guest, got, sizeof(got));
+        expect(fd == 0x80010005u && got[0] == '\0',
+               "an indexed read through a planted link is refused and gives no outside byte");
+        expect(sr_hle_test_data_loose_refusal() == SR_DATA_TEST_LOOSE_REFUSED_OUTSIDE,
+               "the indexed read is refused as outside the root");
+        expect(hle_archive_route_stat_result(cases[i].guest, &size) == 0x80010005u,
+               "an indexed stat through a planted link is refused");
+        hle_loose_unlink(folder[i]);
+        fd = hle_loose_read(&cpu, cases[i].guest, got, sizeof(got));
+        expect(fd == 0x80010002u, "an indexed file whose folder is gone is still a missing file");
+        expect(nk_rename_utf8(moved[i], folder[i]) == 0, "the indexed folder was moved back");
+        fd = hle_loose_read(&cpu, cases[i].guest, got, sizeof(got));
+        expect(fd >= 3u && fd < 64u && strcmp(got, cases[i].text) == 0,
+               "the indexed file reads again once its folder is back");
+    }
+    hle_test_setenv("SR_DATAROOT", NULL);
+    hle_archive_route_set_env("SR_LOOSE_CONTENT_ROOTS", old_loose);
+    free(old_loose);
+    sr_hle_test_data_reset(0);
+    for (int i = 0; i < 2; i++) {
+        if (file[i][0]) nk_remove_utf8(file[i]);
+        if (folder[i][0]) rmdir(folder[i]);
+    }
+    static const char *const left[] = { "/USRDIR/primary/data", "/USRDIR/primary", "/USRDIR/data",
+                                        "/USRDIR" };
+    if (outside_file[0]) nk_remove_utf8(outside_file);
+    if (outside[0]) rmdir(outside);
+    for (size_t i = 0; base[0] && i < sizeof(left) / sizeof(left[0]); i++) {
+        char path[MAX_PATH + 32];
+        snprintf(path, sizeof(path), "%s%s", base, left[i]);
+        rmdir(path);
+    }
+    if (base[0]) rmdir(base);
 }
 
 /* #3744: the containment rule on two final paths, as GetFinalPathNameByHandleW gives them (both
@@ -30193,7 +30321,7 @@ static void test_loose_final_path_containment_rule(void) {
         expect(sr_hle_test_data_final_path_inside(cases[i].root, cases[i].final) == cases[i].inside,
                cases[i].what);
 #else
-    fprintf(stderr, "SKIP: LOOSE_DATA_CONTAINMENT_RULE: Windows final-path check (#3744); POSIX leg unchanged\n");
+    fprintf(stderr, "SKIP: LOOSE_DATA_CONTAINMENT_RULE: Windows final-path check (#3744); POSIX compares no path\n");
 #endif
 }
 
@@ -84613,6 +84741,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_primary_extracted_archive_duplicates_match_main();
     test_direct_xb_read_precedence_and_listing();
     test_direct_xb_loose_read_refuses_mid_root_junction();
+    test_indexed_read_refuses_link_planted_after_index();
     test_loose_final_path_containment_rule();
     test_direct_xb_malformed_archive_fails_closed();
     test_direct_xb_many_members_skip_loose_walk();
