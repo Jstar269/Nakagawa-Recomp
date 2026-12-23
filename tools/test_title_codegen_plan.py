@@ -2009,7 +2009,9 @@ class PlainNamesTests(unittest.TestCase):
                     made.mkdir()
                 (source / "main.c").write_text("int main(void) { return 0; }\n", encoding="ascii")
                 (source / "Makefile").write_text("$(OUT)/x.exe: main.c\n\tgcc $< -o $@\n", encoding="ascii")
-                tools = Path(compiler).parent
+                # Make's folder has the compiler too. The one found first can be a cache's stand-in,
+                # alone in a folder of its own, as in hosted CI.
+                tools = Path(make).parent
                 _junction(tools.parent, base / "tools")
                 system = os.path.join(os.environ["SystemRoot"], "System32")
                 here = {"PATH": os.pathsep.join([str(base / "tools" / tools.name), system]),

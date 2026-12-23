@@ -3035,7 +3035,7 @@ class TestPlayerPackageRoute(unittest.TestCase):
         temporary = str(folder / "tmp")
         # The tools were checked above. The route's own check builds in the temporary folder with
         # Make itself, which can't read this one, and would skip the test.
-        with patch.dict(os.environ, {"TMP": temporary, "TEMP": temporary}), \
+        with patch.dict(os.environ, {"TMPDIR": temporary, "TMP": temporary, "TEMP": temporary}), \
                 patch.object(self, "skip_if_toolchain_unavailable"):
             self._assert_sealed_disc_route("iso")
         # The builder notes its folders of names here, and a folder's note goes with it.
