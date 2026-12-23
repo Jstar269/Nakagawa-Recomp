@@ -65,10 +65,9 @@ title screen measured ran at about 12 frames per second; gameplay speed remains 
    **Game data missing** means the title still needs its own data files. Don't remove the app or its saves to
    make a different package install.
 
-   **If a package is already installed:** copy the newer `packages` and `title-input-identities` folders to
-   the inbox as in step 4 (**Choose exported file** shows only while no package is installed). If the game is
-   running, save in the game, wait for the save to finish, then quit to the library. Open the game's page.
-   Once the new build passes the checks, the page offers **Replace and play**, which checks it again, swaps
+   **If a package is already installed:** if the game is running, save in the game, wait for the save to finish,
+   then quit to the library. Open the game's page, choose **Choose exported file** and pick the newer
+   `<DISC_ID>.nkandroid`. Once the new build passes the checks, the page offers **Replace and play**, which checks it again, swaps
    it in and starts the game. If that check fails, the installed build stays as it was. Saves are never
    touched. If the library has two entries for the same disc ID, they share the package and the page offers
    no replacement ([below](#import-a-pc-package-for-a-disc-in-the-library)).

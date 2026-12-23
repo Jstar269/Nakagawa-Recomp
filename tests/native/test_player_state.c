@@ -8669,6 +8669,141 @@ static void assert_android_inbox_build(const char *package, char expected[2][65]
     assert(strcmp(now[0], expected[0]) == 0 && strcmp(now[1], expected[1]) == 0);
 }
 
+/* #5524: a build that came in as an exported file is replaced by a newer exported file. The
+   page still offers Choose exported file, the second file takes the first one's place in the
+   inbox, Replace and play is offered and installs it, and the save is untouched.
+   Failing before: the page asked for a file only while no package was installed. */
+static void android_exported_file_put(const char *pc, const char *disc, const char *file,
+                                      const char *inbox) {
+    char error[256];
+    size_t size;
+    uint8_t *buf = bundle_test_pack(pc, disc, &size);
+    write_binary_file(file, buf, size);
+    free(buf);
+    bool unpacked = nk_title_manifest_unpack_android_file(file, disc, inbox, error, sizeof(error));
+    if (!unpacked) fprintf(stderr, "exported file: %s\n", error);
+    assert(unpacked);
+}
+
+static void test_android_exported_file_replaces_an_installed_build(void) {
+    const char *disc = "ULUS99996", *title = "experimental-ulus99996";
+    char root[NK_MAX_PATH], pc[NK_MAX_PATH], inbox[NK_MAX_PATH], destination[NK_MAX_PATH];
+    char iso[NK_MAX_PATH], seed[NK_MAX_PATH], file[NK_MAX_PATH], built[NK_MAX_PATH * 2];
+    char installed[NK_MAX_PATH * 2], save[NK_MAX_PATH * 2], hash[65], media[256], reason[1024];
+    char first[65], second[65], now[65], save_before[65], save_after[65];
+    assert(nk_platform_get_path(NK_PATH_CACHE, root, sizeof(root)));
+    assert(snprintf(pc, sizeof(pc), "%s/exported-pc", root) < (int)sizeof(pc));
+    assert(snprintf(inbox, sizeof(inbox), "%s/exported-inbox", root) < (int)sizeof(inbox));
+    assert(snprintf(destination, sizeof(destination), "%s/exported-library", root) < (int)sizeof(destination));
+    assert(snprintf(iso, sizeof(iso), "%s/exported.iso", root) < (int)sizeof(iso));
+    assert(snprintf(seed, sizeof(seed), "%s/exported.seed", root) < (int)sizeof(seed));
+    assert(snprintf(file, sizeof(file), "%s/exported.nkandroid", root) < (int)sizeof(file));
+    android_inbox_library(root, "exported");
+    assert(nk_platform_remove_tree(inbox, NULL));
+    unsigned char arm64_elf[64] = {0x7f, 'E', 'L', 'F', 2, 1, 1};
+    arm64_elf[16] = 3;
+    arm64_elf[18] = 183;
+    write_binary_file(seed, arm64_elf, sizeof(arm64_elf));
+    write_player_package_preflight_iso(iso, disc, "Generic import fixture", true);
+    unsigned char eboot[0x100] = {0};
+    memcpy(eboot, "~PSP", 4);
+    eboot[0x27] = 1;
+    eboot[0x55] = 0x10;
+    fixture_sha_bytes(eboot, sizeof(eboot), hash);
+    snprintf(media, sizeof(media),
+        "{\"executable\":{\"path\":\"PSP_GAME/SYSDIR/EBOOT.BIN\",\"sha256\":\"%s\"},\"modules\":[]}", hash);
+    NkGameEntry entry = {0};
+    snprintf(entry.disc_id, sizeof(entry.disc_id), "%s", disc);
+    snprintf(entry.title_id, sizeof(entry.title_id), "%s", title);
+    snprintf(entry.iso_path, sizeof(entry.iso_path), "%s", iso);
+    snprintf(entry.selected_executable, sizeof(entry.selected_executable), "EBOOT.BIN");
+    entry.is_experimental = true;
+    GameRecord game = {0};
+    snprintf(game.disc_id, sizeof(game.disc_id), "%s", disc);
+    snprintf(game.title_id, sizeof(game.title_id), "%s", title);
+    snprintf(game.iso_path, sizeof(game.iso_path), "%s", iso);
+    snprintf(game.selected_executable, sizeof(game.selected_executable), "EBOOT.BIN");
+    game.is_experimental = true;
+    snprintf(built, sizeof(built), "%s/packages/%s", pc, disc);
+    snprintf(installed, sizeof(installed), "%s/packages/%s", destination, disc);
+    snprintf(save, sizeof(save), "%s/save.bin", destination);
+
+    /* The first build: made on the PC, exported, chosen, imported. The fixture imports its own
+       copy, which goes, so what is installed came through the file. */
+    android_staged_fixture(pc, destination, iso, seed, media, hash, &entry);
+    assert(nk_platform_remove_tree(installed, NULL));
+    android_exported_file_put(pc, disc, file, inbox);
+    bool imported = nk_launch_import_android_package(inbox, destination, &entry, reason, sizeof(reason));
+    if (!imported) fprintf(stderr, "exported file import: %s\n", reason);
+    assert(imported);
+    write_text_file(save, "synthetic saved game");
+    fixture_sha_file(save, save_before);
+    bundle_test_tree_digest(installed, first);
+    (void)assert_android_inbox_probe(inbox, destination, &game, save, NK_ANDROID_INBOX_SAME);
+
+    /* The page of the installed game still asks for a file, but not while the game or another
+       one runs or starts, nor while it is being built; a demo has no file to choose. */
+    PlayerApp *app = calloc(1u, sizeof(*app));
+    assert(app);
+    app->game_count = 1;
+    app->games[0] = game;
+    assert(player_app_android_file_can_replace(app, 0));
+    assert(!player_app_android_file_can_replace(app, 1) && !player_app_android_file_can_replace(app, -1));
+    assert(!player_app_android_file_can_replace(NULL, 0));
+    for (int busy = 0; busy < 3; ++busy) {
+        app->is_game_running = busy == 0;
+        app->launch_pending = busy == 1;
+        app->build_session.is_building = busy == 2;
+        snprintf(app->build_session.disc_id, sizeof(app->build_session.disc_id), "%s", disc);
+        assert(!player_app_android_file_can_replace(app, 0));
+    }
+    app->build_session.is_building = false;
+    player_app_android_file_begin(app); /* another file is being added */
+    assert(!player_app_android_file_can_replace(app, 0));
+    player_app_android_file_end(app, false);
+    assert(player_app_android_file_can_replace(app, 0));
+    app->games[0].is_sample = true;
+    assert(!player_app_android_file_can_replace(app, 0));
+    app->games[0] = game;
+    snprintf(app->games[0].enhancement_package_id, sizeof(app->games[0].enhancement_package_id), "x");
+    assert(!player_app_android_file_can_replace(app, 0));
+    app->games[0] = game;
+    app->games[0].iso_path[0] = '\0';
+    assert(!player_app_android_file_can_replace(app, 0));
+    app->games[0] = game;
+    assert(player_app_android_file_ask(app, 0) && app->android_file.request_picker);
+    free(app);
+
+    /* The second build takes the first one's place in the inbox, and the page offers it. */
+    android_inbox_rebuild_image(built, 1u);
+    bundle_test_tree_digest(built, second);
+    assert(strcmp(first, second) != 0);
+    android_exported_file_put(pc, disc, file, inbox);
+    bundle_test_tree_digest(installed, now);
+    assert(strcmp(now, first) == 0); /* choosing a file installs nothing yet */
+    NkAndroidInboxReport report = assert_android_inbox_probe(inbox, destination, &game, save,
+                                                             NK_ANDROID_INBOX_DIFFERENT);
+    PlayerAndroidInboxNotice notice;
+    assert(player_android_inbox_notice(&game, &game, &report, false, &notice) && notice.replace);
+    bool replaced = nk_launch_replace_android_package(inbox, destination, &entry, reason, sizeof(reason));
+    if (!replaced) fprintf(stderr, "exported file replace: %s\n", reason);
+    assert(replaced);
+    bundle_test_tree_digest(installed, now);
+    assert(strcmp(now, second) == 0);
+    fixture_sha_file(save, save_after);
+    assert(strcmp(save_before, save_after) == 0);
+
+    /* The installed build's own file chosen once more: nothing to replace, no notice. */
+    android_exported_file_put(pc, disc, file, inbox);
+    report = assert_android_inbox_probe(inbox, destination, &game, save, NK_ANDROID_INBOX_SAME);
+    assert(!player_android_inbox_notice(&game, &game, &report, false, &notice));
+    puts("[PLAYER_STATE_TEST] A newer exported file replaces the installed build PASS");
+    assert(nk_platform_remove_tree(pc, NULL));
+    assert(nk_platform_remove_tree(inbox, NULL));
+    assert(nk_platform_remove_tree(destination, NULL));
+    assert(nk_remove_utf8(file) == 0 && nk_remove_utf8(iso) == 0 && nk_remove_utf8(seed) == 0);
+}
+
 /* #4942: a package built on the PC is imported and stays in the inbox; the game is then
    built again on the device. The inbox copy is the older build this app already imported:
    the page says so in one line, with no offer to switch back to it, and a build it never
@@ -32710,6 +32845,7 @@ int main(int argc, char **argv) {
         test_android_inbox_reads_the_staged_package();
         test_android_inbox_results_hold_only_while_read();
         test_android_inbox_replace_and_play();
+        test_android_exported_file_replaces_an_installed_build();
         test_android_inbox_imported_copy_is_older();
         return 0;
     }
@@ -32870,6 +33006,7 @@ int main(int argc, char **argv) {
     test_android_inbox_reads_the_staged_package();
     test_android_inbox_results_hold_only_while_read();
     test_android_inbox_replace_and_play();
+    test_android_exported_file_replaces_an_installed_build();
     test_android_inbox_imported_copy_is_older();
     test_cancel_after_package_pass();
     test_download_cancel_question();
