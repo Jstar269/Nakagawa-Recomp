@@ -1643,8 +1643,8 @@ character Make cannot take, the route uses its 8.3 short form on Windows, and st
 `PACKAGE_UNSUPPORTED_PATH` naming the data root when no short form exists (a volume with 8.3 names
 turned off, or any other platform). `NK_BUILD_ROOT` does not help there; move the data root to a
 location without such characters.
-On Windows, a folder with a letter outside plain ASCII, or with an apostrophe, a comma or another character Make
-takes for something else, gets a plain name for the build: `José`, `O'Brien` or `Łukasz`, for example
+On Windows, a folder with a letter outside plain ASCII, or with an apostrophe, a bracket or another character Make
+or cmd.exe takes for something else, gets a plain name for the build: `José`, `O'Brien` or `Łukasz`, for example
 ([#5618](https://github.com/Jstar269/Nakagawa-Recomp/issues/5618)). That is its 8.3 short name where it is plain,
 otherwise a junction in a new private folder `nakagawa-build-<process>-<random>` in `C:\ProgramData`, which goes at
 the end of the build. This covers the build tools, the source, the temporary folder and the output. If no other

@@ -48,7 +48,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Mapping
 
 # The Windows embeddable Python runtime uses a fixed ``._pth`` search path and
 # may omit the directory containing this script. Keep sibling tool imports
@@ -755,6 +755,17 @@ def _object_cache_from_environment(env: dict[str, str], name: str) -> Any:
     return package_cache.ObjectCache(root) if root else None
 
 
+def _text_engine_not_used(listing: str, env: Mapping[str, str]) -> Path | None:
+    """The toolchain whose SDL3_ttf a Windows build leaves out, although it is there (#5682)."""
+    if sys.platform != "win32" or "-DNK_UI_WITH_SDL3" not in listing or "-DNK_UI_WITH_SDL_TTF" in listing:
+        return None
+    compiler = shutil.which("gcc", path=env.get("PATH"))
+    if compiler is None:
+        return None
+    toolchain = Path(os.path.realpath(compiler)).parent.parent
+    return toolchain if (toolchain / "include" / "SDL3_ttf" / "SDL_ttf.h").is_file() else None
+
+
 def _run_compile_phase(
     make_executable: str,
     *,
@@ -794,6 +805,10 @@ def _run_compile_phase(
         check=False,
     )
     listing = planned.stdout if planned.returncode == 0 else ""
+    text_engine = _text_engine_not_used(listing, env)
+    if text_engine is not None:
+        print(f"BUILD_OPTION_MISSING: SDL3_ttf is installed in {text_engine}, but Make did not find it "
+              "there. This game is built without the text of its pause menu and messages.", flush=True)
     objects = planned_compile_objects(listing, cwd)
     reuse = None
     if object_cache is not None and listing:
@@ -2657,7 +2672,6 @@ def build_package(
             raise PackageRouteError(
                 "PACKAGE_TOOLCHAIN_MISSING", f"CC={cc_name!r} is not available on PATH"
             )
-        cc_executable = _plain_program(cc_executable)
         if target == "android":
             # The title library links the APK's libSDL3.so, which the cache key names.
             try:

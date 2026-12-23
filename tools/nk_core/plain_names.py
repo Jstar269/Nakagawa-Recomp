@@ -15,6 +15,7 @@ import ctypes
 import os
 from pathlib import Path
 import re
+import shutil
 import sys
 import tempfile
 
@@ -25,7 +26,7 @@ class PlainNameError(RuntimeError):
 
 #: What Make, the shell it starts and the compiler's options take for something else than a name. A
 #: space is not here: each route quotes it or names the folder by its 8.3 form itself.
-_SPECIAL = frozenset("$%#&|<>^',;`")
+_SPECIAL = frozenset("$%#&|<>^',;`()=[]{}*?")
 
 
 def needs_plain_name(rendered: str) -> bool:
@@ -77,16 +78,23 @@ class PlainNames:
         self._links = 0
 
     def name(self, path: Path) -> Path:
-        """``path`` under a plain name, itself when it has one. PlainNameError when there is none."""
+        """``path`` under a plain name, itself when it has one. PlainNameError when there is none.
+
+        The folder that gets the name is the last one whose own is not plain. What is below it keeps
+        its place, so a tool still finds ``../include`` beside its ``bin``.
+        """
         if not needs_plain_name(path.as_posix()):
             return path
-        key = os.path.normcase(os.path.abspath(path))
+        parts = Path(os.path.abspath(path)).parts
+        last = max(index for index, part in enumerate(parts) if needs_plain_name(part) or " " in part)
+        folder = Path(*parts[:last + 1])
+        key = os.path.normcase(folder)
         if key not in self._names:
-            short = windows_short_path(path)
-            if short is None or needs_plain_name(short.as_posix()):
-                short = self._junction(path)
+            short = windows_short_path(folder)
+            if short is None or needs_plain_name(short.as_posix()) or " " in str(short):
+                short = self._junction(folder)
             self._names[key] = short
-        return self._names[key]
+        return self._names[key].joinpath(*parts[last + 1:])
 
     def _junction(self, path: Path) -> Path:
         if sys.platform != "win32":
@@ -256,25 +264,61 @@ def real_names(text: str) -> str:
                   target, text)
 
 
+def name_in_use(path: Path) -> Path:
+    """``path`` by the plain name that this build's environment has for it, if there is one.
+
+    Make asks helper programs for folders, and one that resolves a folder gets its own name back.
+    """
+    if not needs_plain_name(path.as_posix()):
+        return path
+    for variable in ("PATH", *_FOLDER_VARIABLES):
+        for entry in os.environ.get(variable, "").split(os.pathsep):
+            if not entry or needs_plain_name(entry):
+                continue
+            plain, real = Path(entry), Path(os.path.realpath(entry))
+            while plain != plain.parent:
+                if path.is_relative_to(real):
+                    named = plain / path.relative_to(real)
+                    if not needs_plain_name(named.as_posix()):
+                        return named
+                if plain.name.lower() != real.name.lower():
+                    break  # the folder that has the plain name; those above it differ
+                plain, real = plain.parent, real.parent
+    return path
+
+
+_FOLDER_VARIABLES = ("MSYS_PATH", "VULKAN_SDK", "SDL3_DIR", "SDL3_PATH")
+
+
 def use_for_tools() -> None:
     """Name the tool folders and the temporary folder so that Make and binutils can read them."""
     path = os.environ.get("PATH", "")
+    # Windows' own folder for 32-bit programs has brackets on every PC, and no build tool is in it.
+    programs = os.path.normcase(os.environ.get("ProgramFiles(x86)", ""))
     if needs_plain_name(path):
         folders = path.split(os.pathsep)
         for index, folder in enumerate(folders):
+            if programs and os.path.normcase(folder).startswith(programs):
+                continue
             if needs_plain_name(folder) and os.path.isdir(folder):
                 try:
                     folders[index] = str(NAMES.name(Path(folder)))
                 except PlainNameError:
                     pass  # not every folder on PATH holds a tool; a tool in this one is refused by name
         os.environ["PATH"] = os.pathsep.join(folders)
-    for variable in ("TMP", "TEMP", "TMPDIR", "MSYS_PATH"):
+    for variable in ("TMP", "TEMP", "TMPDIR", *_FOLDER_VARIABLES):
         value = os.environ.get(variable, "")
         if needs_plain_name(value) and os.path.isdir(value):
             os.environ[variable] = str(NAMES.name(Path(value)))
     compiler = os.environ.get("CC", "")
     if os.path.isfile(compiler):
         os.environ["CC"] = program(compiler)
+    # GCC resolves its own folder and hands the linker that name, unless it is told where its parts are.
+    found = shutil.which(os.environ.get("CC") or "gcc")
+    if found is not None and "GCC_EXEC_PREFIX" not in os.environ and needs_plain_name(os.path.realpath(found)):
+        parts = Path(found).parent.parent / "lib" / "gcc"
+        if parts.is_dir():
+            os.environ["GCC_EXEC_PREFIX"] = parts.as_posix() + "/"
 
 
 def program(command: str) -> str:

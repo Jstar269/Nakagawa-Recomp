@@ -36,6 +36,7 @@ from nk_doctor_core import (
     _validate_iso,
     _validate_pe_x64,
 )
+from nk_core import plain_names
 from vulkan_sdk import VulkanSdkError, discover_vulkan_sdk
 
 
@@ -1486,10 +1487,11 @@ def sdl3_make_fragment(
     except Sdl3ProviderError as exc:
         values["SDL3_ERROR"] = str(exc)
     else:
-        values["SDL3_DIR"] = p.root_dir.as_posix()
+        values["SDL3_DIR"] = plain_names.name_in_use(p.root_dir).as_posix()
         values["SDL3_PROVIDER"] = p.provider
         values["SDL3_VERSION"] = p.version
-        values["SDL3_DLL"] = p.runtime_dll.as_posix() if p.runtime_dll else ""
+        values["SDL3_DLL"] = (plain_names.name_in_use(p.runtime_dll).as_posix()
+                              if p.runtime_dll else "")
         mismatch = _compiler_toolchain_mismatch(p, compiler)
         if mismatch:
             # Adding this provider's -I/-L to a different MinGW links its C runtime
@@ -1500,8 +1502,8 @@ def sdl3_make_fragment(
             values["SDL3_LDFLAGS"] = " ".join(
                 f for f in _pkg_config_flags("--libs-only-L").split())
         else:
-            inc = p.include_dir.as_posix()
-            lib = p.import_lib.parent.as_posix()
+            inc = plain_names.name_in_use(p.include_dir).as_posix()
+            lib = plain_names.name_in_use(p.import_lib.parent).as_posix()
             if inc not in _DEFAULT_SYSTEM_INCLUDE_DIRS:
                 values["SDL3_INC_FLAGS"] = f'-I"{inc}"'
             if not lib.startswith(("/usr/lib", "/lib")):
@@ -1556,7 +1558,7 @@ def build_discovery_make_fragment(
         vulkan_sdk = vulkan_sdk.replace("\\", "/")
     elif discover_vulkan:
         try:
-            vulkan_sdk = discover_vulkan_sdk().as_posix()
+            vulkan_sdk = plain_names.name_in_use(discover_vulkan_sdk()).as_posix()
         except VulkanSdkError:
             # Match Make's existing behavior: missing Vulkan discovery leaves
             # the variable empty; the player target reports the actionable error.
