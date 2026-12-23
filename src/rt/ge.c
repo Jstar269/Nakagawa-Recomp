@@ -8564,7 +8564,7 @@ static void draw_prim_xform_triangles(const DrawPrimCtx *cx, int rt) {
 #endif
             prim_project(cx, flip ? i1 : i0, &cv[0], &a);
             prim_project(cx, flip ? i0 : i1, &cv[1], &b);
-            prim_project(cx, i2, &cv[2], &c);
+            project_cvtx(&cv[2], &c);   /* i2 is 2 or more, so never a kept vertex */
             if (assembly_started)
                 primitive_profile_end(GE_PRIM_PROFILE_ASSEMBLY, assembly_started);
             primitive_profile_finish_total();
