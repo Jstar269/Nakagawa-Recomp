@@ -7,6 +7,7 @@ from __future__ import annotations
 import atexit
 from contextlib import contextmanager, nullcontext
 import os
+import platform
 import hashlib
 import hmac
 import itertools
@@ -4336,6 +4337,29 @@ class NativePlayerUiTests(unittest.TestCase):
         stdout = str(run["stdout"])
         self.assertIn("[PLAYER_UI_TEST] open_folder ok=0 ", stdout)
         self.assertIn("Windows could not open the folder (shell error", stdout)
+
+    @unittest.skipUnless(sys.platform == "win32", "the Windows shell's Open folder (player_host.c)")
+    def test_open_folder_hands_the_shell_folders_only(self) -> None:
+        """Open folder passes an existing folder on as a folder, its path ending in a separator.
+        A file is refused as a missing folder is. SR_WINDOW_HIDDEN=1: the host prints what it would open and opens nothing."""
+        with tempfile.TemporaryDirectory(prefix=".open-folder-", dir=ROOT) as tmp:
+            folder = Path(tmp) / "update-0.2.0"
+            folder.mkdir()
+            program = Path(tmp) / "update-0.2.0.exe"
+            program.write_bytes(b"synthetic, not a program\n")
+            for target, opened in ((str(folder), True), (str(folder) + "\\", True),
+                                   (str(program), False), (str(program)[:-4] + "-gone", False)):
+                with self.subTest(target=Path(target).name, opened=opened):
+                    run = self.run_player(
+                        "library", ("WAIT_MS=50",),
+                        env_extra={"NK_UI_TEST_OPEN_FOLDER": target, "SR_WINDOW_HIDDEN": "1"})
+                    output = str(run["stdout"]) + str(run["stderr"])
+                    self.assertIn(f"[PLAYER_UI_TEST] open_folder ok={int(opened)} ", output)
+                    if opened:
+                        self.assertIn(f"no window opened): {folder}\\\n", output)
+                    else:
+                        self.assertNotIn("FOLDER_HIDDEN", output)
+                        self.assertIn("Windows could not open the folder (shell error", output)
 
     def test_picked_disc_and_fonts_are_taken_on_the_main_thread(self) -> None:
         """Audit 2026-11-17: SDL may call a file picker's callback on a thread of its own
@@ -9687,10 +9711,25 @@ class NativePlayerUiTests(unittest.TestCase):
         assert isinstance(frames, list)
         self.assertEqual(frames[-1]["view"], "updates")
 
+    # After a refused download: a frame with its focus, then the control beside the focused one.
+    UPDATE_NO_PAGE = ("WAIT_MS=200", "KEY_RIGHT", "KEY_RETURN", "WAIT_MS=200")
+
+    def assert_no_release_page(self, run: dict[str, object]) -> None:
+        """An update that may not be the project's: focus is on Check again, the control beside it
+        is Back, which leaves the page, and nothing opens the release page."""
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        focus = [frame["next_focus"] for frame in frames if frame["view"] == "updates"]
+        self.assertIn(str(0x4521), focus, "Check again (PLAYER_UI_ID_UPDATE_CHECK)")
+        self.assertNotIn(str(0x4527), focus, "Open release page (PLAYER_UI_ID_UPDATE_PAGE)")
+        self.assertNotEqual(frames[-1]["view"], "updates", "Back leaves the page")
+        self.assertNotIn("open_url=", str(run["stdout"]))
+
     def test_update_download_that_does_not_match_its_checksum_is_refused(self) -> None:
-        _, steps, _ = self.update_run(
-            "updates", self.UPDATE_TO_DOWNLOAD + (f"WAIT_UPDATE=failed,{UPDATE_STEP_TIMEOUT_MS}",),
-            {"wrong_checksum": True})
+        run, steps, _ = self.update_run(
+            "updates", self.UPDATE_TO_DOWNLOAD + (f"WAIT_UPDATE=failed,{UPDATE_STEP_TIMEOUT_MS}",)
+            + self.UPDATE_NO_PAGE, {"wrong_checksum": True})
+        self.assert_no_release_page(run)
         self.assertEqual(steps[-1]["update"], "failed", steps)
         self.assertEqual(steps[-1]["error"], "UPDATE_HASH_MISMATCH")
         self.assertEqual(steps[-1]["zip"], "none", "nothing is kept or offered to install")
@@ -9701,9 +9740,10 @@ class NativePlayerUiTests(unittest.TestCase):
         the ZIP is asked for."""
         for fixture in ({"bad_signature": True}, {"bad_signature_pq": True}):
             with self.subTest(fixture=fixture):
-                _, steps, requests = self.update_run(
-                    "updates", self.UPDATE_TO_DOWNLOAD + (f"WAIT_UPDATE=failed,{UPDATE_STEP_TIMEOUT_MS}",),
-                    fixture)
+                run, steps, requests = self.update_run(
+                    "updates", self.UPDATE_TO_DOWNLOAD + (f"WAIT_UPDATE=failed,{UPDATE_STEP_TIMEOUT_MS}",)
+                    + self.UPDATE_NO_PAGE, fixture)
+                self.assert_no_release_page(run)
                 self.assertEqual(steps[-1]["update"], "failed", steps)
                 self.assertEqual(steps[-1]["error"], "UPDATE_SIGNATURE_INVALID")
                 self.assertEqual(steps[-1]["zip"], "none", "nothing is kept or offered to install")
@@ -9713,6 +9753,24 @@ class NativePlayerUiTests(unittest.TestCase):
                      UPDATE_DOWNLOAD_PREFIX + f"v{UPDATE_NEWER_VERSION}/{UPDATE_PLATFORM_FILE}.sha256.minisig",
                      UPDATE_DOWNLOAD_PREFIX + f"v{UPDATE_NEWER_VERSION}/{UPDATE_PLATFORM_FILE}.sha256.minisig2"],
                     "the release file is never requested")
+
+    def test_update_install_checks_the_download_again(self) -> None:
+        """A download that changed after it was checked is refused as one that never matched: no
+        release page, and no folder to unpack it from by hand. One that is gone says so. Neither
+        is unpacked."""
+        if sys.platform != "win32" and not (sys.platform == "linux" and platform.machine() == "x86_64"):
+            self.skipTest("the update install runs on Windows and Linux x86-64 only")
+        for change, code in (("append", "UPDATE_HASH_MISMATCH"), ("remove", "UPDATE_DOWNLOAD_REMOVED")):
+            with self.subTest(change=change):
+                run, steps, _ = self.update_run(
+                    "updates",
+                    self.UPDATE_TO_DOWNLOAD + (f"WAIT_UPDATE=downloaded,{UPDATE_STEP_TIMEOUT_MS}",
+                                               "KEY_RETURN", f"WAIT_UPDATE=failed,{UPDATE_STEP_TIMEOUT_MS}")
+                    + self.UPDATE_NO_PAGE, {}, env_extra={"NK_UI_TEST_UPDATE_CHANGE_ZIP": change})
+                self.assertEqual([step["update"] for step in steps], ["available", "downloaded", "failed"])
+                self.assertEqual(steps[-1]["error"], code)
+                self.assertEqual((steps[-1]["zip"], steps[-1]["install"]), ("none", "none"))
+                self.assert_no_release_page(run)
 
     def test_update_without_a_signing_key_or_signature_offers_only_the_release_page(self) -> None:
         """A build without both update-signing keys, or a release without both
