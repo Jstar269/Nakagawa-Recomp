@@ -2516,7 +2516,8 @@ One console is one data point; see §11. Nothing here closes issue #70
   `vfpu-unmodeled` (#326): no instruction raised an exception and every form executed; the two passes agree.
   `vcrs.s`, `vcrs.p` and `vcrs.q` execute and write one, two and four words (lane 3 of `vcrs.q` is 0; VFPU_CC is
   unchanged). `vcmov` with imm3 7 (`0xd2a70000`, `0xd2a701ff`, `0xd2a7808f`) changed no register word at VFPU_CC
-  `0x00`, `0x3f` or `0x15`, and `0xd2bfff00` moved three lanes unconditionally at all three. `mfvc` of control 255
+  `0x00`, `0x3f` or `0x15`, and `0xd2bfff00` moved three lanes unconditionally at all three: condition 7 is always
+  clear, and both lanes read it so (`check_vcmov_condition_seven`). `mfvc` of control 255
   returns 0, and `mtvc` to control 255 changes none of controls 0-15. `vsgn.q`, `vt4444.p`/`.t`, `vbfy1.s`/`.t` and
   `vbfy2.p` write result words with and without a negate-all S prefix. After the launch the PSP did not answer
   PSPLink and needed its watchdog to recover; the last words run were the control-255 `mtvc`, so those words stay

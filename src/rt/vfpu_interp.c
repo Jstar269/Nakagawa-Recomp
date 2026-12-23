@@ -495,14 +495,17 @@ int sr_vfpu_interp(CpuState *s, uint32_t w) {
         }
         if (sub21 == 21) {  /* vcmov: conditional move on the VFPU CC register */
             int tf = (w >> 19) & 1, imm3 = (w >> 16) & 7;
-            if (imm3 == 7) return SR_VFPU_OTHER;
             float sv[4], d[4];
             vreg_idx(vs, n, si); vreg_idx(vd, n, di);
             sr_vread(sv, s, si, n, s->vfpuCtrl[0]);
             sr_vread(d, s, di, n, s->vfpuCtrl[1]);  /* vd is read as T */
             uint32_t cc = s->vfpuCtrl[3];
-            if (imm3 < 6) {
-                if ((int)((cc >> imm3) & 1) == !tf)
+            if (imm3 != 6) {
+                /* Condition 7 is always clear: vcmovt never moves and vcmovf always does, at any
+                 * VFPU_CC (PSP-VFPU-UNMODELED-001 at .s, .p and .q and vcmovf.t; pspautotests
+                 * 49ed32cd tests/cpu/vfpu/undefined.expected, recorded on a PSP, at .q). */
+                const int bit = imm3 == 7 ? 0 : (int)((cc >> imm3) & 1);
+                if (bit == !tf)
                     for (int i = 0; i < n; i++) d[i] = sv[i];
             } else {
                 for (int i = 0; i < n; i++)

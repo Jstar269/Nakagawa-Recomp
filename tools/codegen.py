@@ -3249,11 +3249,17 @@ def _vfpu4_vcmov_lane_bits(n, imm3, tf):
             f"if (((s->vfpuCtrl[3] >> _i) & 1u) == {1 - tf}u) _d[_i]=_s[_i]; ")
 
 
+def _vfpu4_vcmov_clear_bit(n, imm3, tf):
+    # Condition 7 is always clear, whatever VFPU_CC holds: vcmovt never moves and vcmovf always
+    # does (PSP-VFPU-UNMODELED-001; pspautotests 49ed32cd tests/cpu/vfpu/undefined.expected).
+    return f"for(int _i=0;_i<{n};_i++) _d[_i]=_s[_i]; " if tf else ""
+
+
 _VFPU4_VCMOV_IMM_FORMS = {
     0: _vfpu4_vcmov_control_bit, 1: _vfpu4_vcmov_control_bit,
     2: _vfpu4_vcmov_control_bit, 3: _vfpu4_vcmov_control_bit,
     4: _vfpu4_vcmov_control_bit, 5: _vfpu4_vcmov_control_bit,
-    6: _vfpu4_vcmov_lane_bits,
+    6: _vfpu4_vcmov_lane_bits, 7: _vfpu4_vcmov_clear_bit,
 }
 
 # vocp

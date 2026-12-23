@@ -277,6 +277,13 @@ def build_cases() -> tuple[list[tuple[int, str, int]], int, tuple[int, int]]:
     cases.extend((
         (0xD2A50884, "vcmovt-p-cc5-set", 2),
         (0xD2A50884, "vcmovt-p-cc5-clear", 2),
+        # vcmov with condition 7: check_vcmov_condition_seven() finds these by name.
+        (0xD2A70004, "vcmovt-s-cc7", 1),
+        (0xD2A70481, "vcmovt-p-cc7", 2),
+        (0xD2A78480, "vcmovt-q-cc7", 4),
+        (0xD2AF8480, "vcmovf-q-cc7", 4),
+        (0xD2BF8480, "vcmovf-q-cc7-bit20", 4),
+        (0xD2BF8400, "vcmovf-t-cc7-bit20", 3),
         (_vv2_word(6, 4, 4, 0), "vzero-q-masked", 4),
         (_vv2_word(7, 4, 4, 0), "vone-q-masked", 4),
         (_vv2_word(3, 4, 2, 0), "vidt-q-lane2", 4),

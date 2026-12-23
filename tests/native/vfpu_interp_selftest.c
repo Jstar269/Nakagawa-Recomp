@@ -1108,21 +1108,38 @@ static int check_vf2i_conversions(void) {
     return 0;
 }
 
-static int check_reserved_cmov_form(void) {
-    /* vcmov is VFPU4 (jump 21); imm3 7 is its reserved selector and must fail closed.
-     * Major 0x1b sub-ops 6 and 7 are not vcmov forms (see check_vfpu3_compare_forms). */
-    CpuState s;
-    const uint32_t word = (0x34u << 26) | (21u << 21) | (7u << 16);
+static int check_vcmov_condition_seven(void) {
+    /* vcmov is VFPU4 (jump 21); its condition 7 is always clear. PSP-VFPU-UNMODELED-001 (PSP-3000,
+     * 2026-11-08): vcmovt at .s, .p and .q changed no register at VFPU_CC 0x00, 0x3f and 0x15, and
+     * vcmovf.t moved its three lanes at all three. pspautotests 49ed32cd undefined.expected
+     * (recorded on a PSP): vcmovt.q changes nothing and vcmovf.q, bit 20 set or not, moves all four
+     * lanes at VFPU_CC 0x25 and 0x1a. Major 0x1b sub-ops 6 and 7 are not vcmov forms (see
+     * check_vfpu3_compare_forms). */
+    static const struct { const char *form; int moves; } rows[] = {
+        {"vcmovt-s-cc7", 0}, {"vcmovt-p-cc7", 0}, {"vcmovt-q-cc7", 0},
+        {"vcmovf-q-cc7", 4}, {"vcmovf-q-cc7-bit20", 4}, {"vcmovf-t-cc7-bit20", 3},
+    };
+    static const uint32_t cc[5] = {0x00u, 0x3fu, 0x15u, 0x25u, 0x1au};
     int bad = 0;
-    setup_state(&s);
-    const CpuState before = s;
-    int kind = sr_vfpu_interp(&s, word);
-    if (kind != SR_VFPU_OTHER) {
-        fprintf(stderr, "reserved vcmov word=0x%08x imm=%u kind=%d\n",
-                word, (word >> 16) & 7, kind);
-    }
-    CHECK(kind == SR_VFPU_OTHER, "reserved vcmov imm3 fails closed");
-    CHECK(memcmp(&s, &before, sizeof(s)) == 0, "reserved vcmov imm3 leaves state unchanged");
+    for (size_t r = 0; r < sizeof(rows) / sizeof(rows[0]); r++)
+        for (int k = 0; k < 5; k++) {
+            const int c = find_overlap_diff_case(rows[r].form);
+            CpuState before, expect, aot, interp;
+            uint8_t si[4], di[4];
+            setup_identity_compute(&before);
+            for (int i = 0; i < 128; i++) before.vi[i] = 0x3f800000u | ((uint32_t)i << 16);
+            before.vfpuCtrl[3] = cc[k];
+            expect = before;
+            vreg_idx(0x04, 4, si);
+            vreg_idx(0x00, 4, di);
+            for (int i = 0; i < rows[r].moves; i++) expect.vi[di[i]] = before.vi[si[i]];
+            aot = interp = before;
+            const int kind = c >= 0 ? sr_vfpu_interp(&interp, overlap_diff_cases[c].w) : -1;
+            if (c >= 0) overlap_diff_run_codegen(&aot, c);
+            CHECKB(bad, kind == SR_VFPU_COMPUTE && memcmp(&interp, &expect, sizeof(expect)) == 0 &&
+                            memcmp(&aot, &expect, sizeof(expect)) == 0,
+                   "vcmov with condition 7 reads it as clear in both lanes");
+        }
     return bad;
 }
 
@@ -5647,7 +5664,7 @@ int main(void) {
     bad |= check_vfpu_compare_measured_words();
     bad |= check_vscmp_hle_issues_cells();
     bad |= check_vrexp2_measured_words();
-    bad |= check_reserved_cmov_form();
+    bad |= check_vcmov_condition_seven();
     bad |= check_vfpu3_compare_forms();
     bad |= check_mfvc_zero_is_noop();
     bad |= check_vrot_overlap();
