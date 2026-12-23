@@ -27,9 +27,9 @@ that an HLE NID routed to a generic success handler is always `unverified`.
 | `hardware-measured` | 64 | 77 |
 | `ppsspp-derived` | 203 | 88 |
 | `game-route` | 0 | 0 |
-| `synthetic` | 434 | 187 |
+| `synthetic` | 435 | 187 |
 | `unverified` | 29 | 22 |
-| total | 730 | 374 |
+| total | 731 | 374 |
 
 The VFPU census also lists 301 forms the runtime refuses at the
 issue #326 boundary (`unsupported-encoding` and `supported-opcode-form-unmodeled`). No path executes
@@ -171,6 +171,7 @@ a title that translates none has generated code unchanged.
 | `0x17c1684e` | `sceKernelReferThreadStatus` | kernel_thread | `synthetic` | HLE selftest dispatch |
 | `0x18260574` | `sceKernelReceiveMbx` | kernel_sync | `hardware-measured` | PSP oracle PSP-KERNEL-001 |
 | `0x1839852a` | `sceKernelMemcpy` | kernel_utils | `synthetic` | HLE selftest dispatch |
+| `0x1910b327` | `sceHprmPeekCurrentKey` | input | `synthetic` | HLE selftest dispatch; unlinked hardware note |
 | `0x191cdeff` | `sceSslEnd` | network | `synthetic` | HLE selftest dispatch |
 | `0x19cff145` | `sceKernelCreateLwMutex` | kernel_sync | `synthetic` | HLE selftest dispatch; unlinked hardware note |
 | `0x1b385d8f` | `sceIoLseek32Async` | io | `synthetic` | HLE selftest dispatch; unlinked hardware note |

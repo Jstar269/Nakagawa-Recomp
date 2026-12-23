@@ -80,6 +80,17 @@ static uint32_t h_HprmIsMicrophoneExist(CpuState *s) {
 void sr_hle_test_hprm_set_microphone(int attached) { s_hprm_microphone_attached = attached != 0; }
 #endif
 
+/* sceHprmPeekCurrentKey(u32 *key): the key held on the headphone cable's remote (PSPSDK psphprm.h).
+ * MEASURED on a PSP-3000 with no remote plugged in (PSP-HLE-HPRM-002, 2026-12-23): returns 0 and
+ * writes one word, 0. The runtime has no remote, so that is always the answer. An output that cannot
+ * be written is refused, UNMEASURED: no bad pointer was passed on the PSP. SDL's event thread calls
+ * this about 60 times a second once its screen is open (#5678). */
+static uint32_t h_HprmPeekCurrentKey(CpuState *s) {
+    if (!A0 || !sr_guest_span_writable(A0, 4u)) return HLE_KERNEL_ERROR_ILLEGAL_ADDR;
+    MEM_W32(A0, 0u);
+    return 0u;
+}
+
 /* sceCtrlGetIdleCancelThreshold(int *idlereset, int *idleback): report the
  * stored thresholds (power-on default: both "disabled", -1). */
 static uint32_t h_CtrlGetIdleCancelThreshold(CpuState *s) {
@@ -564,6 +575,7 @@ void hle_register_ctrl_sampling_handlers(void) {
     sr_hle_register(0x208db1bd, "sceHprmIsRemoteExist", h_HprmIsRemoteExist);
     sr_hle_register(0x7e69eda4, "sceHprmIsHeadphoneExist", h_HprmIsHeadphoneExist);
     sr_hle_register(0x219c58f1, "sceHprmIsMicrophoneExist", h_HprmIsMicrophoneExist);
+    sr_hle_register(0x1910b327, "sceHprmPeekCurrentKey", h_HprmPeekCurrentKey);
     sr_hle_register(0x1f4011e6, "sceCtrlSetSamplingMode", h_CtrlSetSamplingMode);
     sr_hle_register(0x6a2774f3, "sceCtrlSetSamplingCycle", h_CtrlSetSamplingCycle);
     sr_hle_register(0xa7144800, "sceCtrlSetIdleCancelThreshold", h_CtrlSetIdleCancelThreshold);

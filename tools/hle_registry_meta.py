@@ -2304,6 +2304,14 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         ],
         "limitation": "reports the modeled state, 1 by default as measured twice on the PSP-3000 oracle console; other models (without a built-in microphone) are not measured",
     },
+    "h_HprmPeekCurrentKey": {
+        "status": "partial",
+        "evidence": [
+            "docs/HARDWARE_ORACLE.md (PSP-HLE-HPRM-002: hk-key-*)",
+            "tests/native/hle_thread_selftest.c:test_hprm_current_key",
+        ],
+        "limitation": "measured with no remote plugged in, the only state the runtime has; the answer to an output that cannot be written is not measured",
+    },
     "h_PowerGetPllClockFrequencyInt": {
         "status": "partial",
         "evidence": [
