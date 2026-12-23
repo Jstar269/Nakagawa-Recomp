@@ -703,17 +703,43 @@ jobs:
               return;
             }
 
+            // A target that moved while it was analysed is never uploaded: the result no longer
+            // describes it. That is not an error, so the run says what moved and ends without one
+            // (#4742). Only an upload creates the required "CodeQL" check, so the target still has
+            // none and cannot merge on this run.
+            async function nothingUploaded(moved, next) {
+              const reason = `${moved.join("; ")}. The analysis of ${targetSha} is stale and was not uploaded.`;
+              core.notice(`${reason} ${next}`, { title: "Trusted CodeQL: nothing uploaded" });
+              await core.summary
+                .addHeading("Trusted CodeQL: nothing uploaded, the target moved")
+                .addRaw(`${reason} ${next}`, true)
+                .write();
+            }
+
             if (kind === "pull-request") {
               if (!/^[0-9]+$/.test(process.env.PR_NUMBER || "")) {
                 core.setFailed("pull request number is not numeric");
                 return;
               }
+              if (![process.env.BASE_SHA, process.env.HEAD_SHA].every((sha) => /^[0-9a-f]{40}$/.test(sha || ""))) {
+                core.setFailed("pull request base or head SHA is malformed");
+                return;
+              }
               const { data: pr } = await withRetry("Reading the pull request", () => github.rest.pulls.get({
                 owner, repo, pull_number: Number(process.env.PR_NUMBER),
               }));
-              if (pr.state !== "open" || pr.base.sha !== process.env.BASE_SHA ||
-                  pr.head.sha !== process.env.HEAD_SHA || pr.merge_commit_sha !== targetSha) {
-                core.setFailed("PR base, head, or merge ref changed during CodeQL analysis; refusing a stale upload");
+              const moved = [];
+              if (pr.state !== "open") moved.push("The pull request is no longer open");
+              for (const [name, before, now] of [
+                ["head", process.env.HEAD_SHA, pr.head.sha],
+                ["base", process.env.BASE_SHA, pr.base.sha],
+                ["merge commit", targetSha, pr.merge_commit_sha],
+              ]) {
+                if (now !== before) moved.push(`The pull request's ${name} moved from ${before} to ${now || "none"}`);
+              }
+              if (moved.length > 0) {
+                await nothingUploaded(moved, "A new push to a batch/ branch is analysed by its own run. " +
+                  `To analyse the pull request as it is now: gh workflow run codeql.yml -f pull_request_number=${process.env.PR_NUMBER}`);
                 return;
               }
             } else if (kind === "merge-group") {
@@ -721,9 +747,13 @@ jobs:
               // ref means this group is no longer the commit that was analysed.
               const { data: queued } = await withRetry("Reading the merge group ref", () => github.request("GET /repos/{owner}/{repo}/git/ref/{+ref}", {
                 owner, repo, ref: targetRef.slice("refs/".length),
-              }));
+              })).catch((error) => {
+                if (error.cause?.status !== 404) throw error;
+                return { data: { object: { sha: "none (the ref is deleted)" } } };
+              });
               if (queued.object.sha !== targetSha) {
-                core.setFailed("merge group ref moved during CodeQL analysis; refusing a stale upload");
+                await nothingUploaded([`The merge group's ref moved from ${targetSha} to ${queued.object.sha}`],
+                  "The queue starts a run for each new group.");
                 return;
               }
             } else {
@@ -732,7 +762,8 @@ jobs:
                 owner, repo, ref: `heads/${defaultBranch}`,
               }));
               if (ref.object.sha !== targetSha) {
-                core.setFailed("default branch moved during CodeQL analysis; refusing a stale upload");
+                await nothingUploaded([`${defaultBranch} moved from ${targetSha} to ${ref.object.sha}`],
+                  `Each push to ${defaultBranch} is analysed by its own run.`);
                 return;
               }
             }
