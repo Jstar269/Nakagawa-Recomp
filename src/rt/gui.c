@@ -2948,20 +2948,33 @@ int gui_stop_requested(void) {
     return 1;
 }
 
+#endif /* !SR_GUI_PRESENT_SELFTEST */
+
+#if defined(SR_SDL3VK) && !defined(SR_GUI_DIALOG_RENDER_SELFTEST)
+/* gui_pump with the SDL3 presenter. */
+static void gui_pump_sdl3(void) {
+    /* The scheduler also pumps while away and once after Resume, with
+     * the overlay still claiming input. Don't feed the game or its OSK. */
+    if (sdl3vk_app_backgrounded() || sdl3vk_input_claimed()) {
+        if (sdl3vk_app_backgrounded()) sdl3vk_wait_events(100u);
+        if (!sdl3vk_poll()) gui_quit_request();
+        return;
+    }
+    /* Claimed before the poll, as before every present: a key this poll reads is the keyboard's
+     * from the moment the game opened it, never the game's (#5722). */
+    if (sr_osk_overlay_active()) gui_claim_keyboard();
+    if (!sdl3vk_poll()) gui_quit_request();
+    sync_sdl_input();
+}
+#endif
+
+#ifndef SR_GUI_PRESENT_SELFTEST
 void gui_pump(void) {
     if (!s_on) return;
     if (s_offscreen) return;
 #ifdef SR_SDL3VK
     if (s_sdl3) {
-        /* The scheduler also pumps while away and once after Resume, with
-         * the overlay still claiming input. Don't feed the game or its OSK. */
-        if (sdl3vk_app_backgrounded() || sdl3vk_input_claimed()) {
-            if (sdl3vk_app_backgrounded()) sdl3vk_wait_events(100u);
-            if (!sdl3vk_poll()) gui_quit_request();
-            return;
-        }
-        if (!sdl3vk_poll()) gui_quit_request();
-        sync_sdl_input();
+        gui_pump_sdl3();
         return;
     }
 #endif
@@ -6253,7 +6266,24 @@ static char s_stub_ace_ui_last_toast_head[64], s_stub_ace_ui_last_toast[256];
 
 int sr_msgdialog_overlay_active(void) { return s_stub_msg_active; }
 int sr_dialog_ui_msg_awaiting_draw(void) { return 0; }
-int sdl3vk_poll(void) { return 1; }
+/* Keys waiting for the next poll, which hands them out as sdl3vk's does: to the keyboard while the
+ * text input is claimed, and to the game's buttons (START for each) when it is not. */
+static int s_stub_waiting_keys[4];
+static int s_stub_waiting_key_count;
+static int s_stub_input_claimed;
+int sdl3vk_poll(void) {
+    for (int i = 0; i < s_stub_waiting_key_count; i++) {
+        if (s_stub_text_claim)
+            s_stub_keys[s_stub_key_count++] = (Sdl3VkKeyEvent){ s_stub_waiting_keys[i], 0u, 0 };
+        else if (!s_stub_input_claimed)
+            s_stub_pulse |= 0x8u;
+    }
+    s_stub_waiting_key_count = 0;
+    return 1;
+}
+int sdl3vk_app_backgrounded(void) { return 0; }
+int sdl3vk_input_claimed(void) { return s_stub_input_claimed; }
+void sdl3vk_wait_events(uint32_t timeout_ms) { (void)timeout_ms; selftest_unexpected("sdl3vk_wait_events"); }
 uint32_t sdl3vk_take_pad_pulses(void) { return 0u; }
 const MsgDialogOverlay *sr_msgdialog_overlay_view(void) { return &s_stub_msg_view; }
 int sr_savelist_overlay_active(void) { return s_stub_list_active; }
@@ -6351,6 +6381,43 @@ static void selftest_screen_keyboard_enter_finishes(void) {
     assert(s_stub_text_claim == 0);
     s_stub_keys_expected = 0;
     s_stub_text_claim_expected = 0;
+}
+
+/* #5722: a key pressed after the in-window keyboard opened reaches it in the first pump that
+ * reads the key, and is no button of the game's. With no keyboard open the key is the game's,
+ * and the pause overlay's own pump claims nothing for the keyboard. */
+static void selftest_pump_gives_the_first_keys_to_the_keyboard(void) {
+    static const struct { int key; OskKey osk; } answers[] = {
+        { SDL3VK_KEY_TAB, OSK_KEY_CONFIRM }, { SDL3VK_KEY_ESCAPE, OSK_KEY_CANCEL },
+    };
+    s_stub_pulse = 0u;
+    for (int i = 0; i < 2; i++) {
+        s_stub_waiting_keys[0] = answers[i].key;
+        s_stub_waiting_key_count = 1;
+        gui_pump_sdl3();
+        assert(s_stub_text_claim == 0 && s_stub_pulse == 0x8u);
+        s_stub_pulse = 0u;
+
+        s_stub_osk_active = 1;
+        s_stub_input_claimed = 1;
+        gui_pump_sdl3();
+        assert(s_stub_text_claim == 0);
+        s_stub_input_claimed = 0;
+
+        s_stub_text_claim_expected = s_stub_keys_expected = 1;
+        s_stub_osk_key_count = 0;
+        s_stub_waiting_keys[0] = SDL3VK_KEY_DOWN;
+        s_stub_waiting_keys[1] = answers[i].key;
+        s_stub_waiting_key_count = 2;
+        gui_pump_sdl3();
+        assert(s_stub_pulse == 0u && s_stub_osk_key_count == 2);
+        assert(s_stub_osk_keys[0] == OSK_KEY_DOWN && s_stub_osk_keys[1] == (int)answers[i].osk);
+
+        s_stub_osk_active = 0;
+        gui_pump_sdl3();
+        assert(s_stub_text_claim == 0);
+        s_stub_text_claim_expected = s_stub_keys_expected = 0;
+    }
 }
 #endif
 
@@ -7022,6 +7089,7 @@ int main(int argc, char **argv) {
     selftest_render_fallback_line();
     selftest_render_notice_pause_request_hides();
     selftest_screen_keyboard_enter_finishes();
+    selftest_pump_gives_the_first_keys_to_the_keyboard();
     selftest_memory_notice();
     selftest_runtime_toast();
 #endif
