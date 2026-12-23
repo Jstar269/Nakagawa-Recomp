@@ -69348,13 +69348,14 @@ static void test_route_press_until_import_repeats_the_press_until_the_guest_call
     sr_route_reset();
 }
 
-/* PRESS_UNTIL_NID does not depend on how many imports the guest makes between two route ticks.
- * The ring that WAIT_NID reads holds 64 dispatches (ROUTE_NID_RING in hle.c), so a burst of more
- * than that after the awaited call evicts it before the next tick. Pinned here: the step completes
- * on the next tick after a burst of 80 distinct imports; a second PRESS_UNTIL_NID for the same
+/* WAIT_NID and PRESS_UNTIL_NID do not depend on how many imports the guest makes between two route
+ * ticks. WAIT_NID used to look back over the last 64 dispatches at each tick, so a longer burst
+ * after the awaited call hid it and the route gave up on a call the guest had made. Pinned here:
+ * each step completes on the next tick after a burst of 80 distinct imports; a call made before a
+ * WAIT_NID began does not complete it; a second PRESS_UNTIL_NID for the same
  * import is not completed by the call that finished the first, because arming it clears the flag;
  * and a call made while an earlier WAIT_NID waits does not complete the PRESS_UNTIL_NID after it. */
-static void test_route_press_until_import_completes_after_an_import_burst(void) {
+static void test_route_import_waits_complete_after_an_import_burst(void) {
     uint8_t sigA[576];
     rt_sig(sigA, 0x20);
     const uint32_t open_nid = sr_route_test_nid("sceIoOpen");
@@ -69368,7 +69369,25 @@ static void test_route_press_until_import_completes_after_an_import_burst(void) 
     for (uint32_t i = 0; i < 80u; i++) sr_route_test_import(0x40000000u + i);
     expect(rt_frame(1, sigA) == 0u, "the step completes on the tick after a burst of 80 imports");
     expect(sr_route_status() == RT_DONE,
-           "a call that left the import ring before the next tick still completes PRESS_UNTIL_NID");
+           "a call followed by more than 64 imports before the next tick still completes PRESS_UNTIL_NID");
+    remove(RT_PATH);
+
+    sr_route_reset();
+    rt_write("DELAY 2\nWAIT_NID sceIoOpen 400\nWAIT_NID sceIoOpen 400\nEND\n");
+    expect(sr_route_load(RT_PATH) == 1, "two WAIT_NIDs load for the burst case");
+    (void)rt_frame(0, sigA);
+    sr_route_test_import(open_nid);
+    for (uint32_t v = 1; v < 8; v++) (void)rt_frame(v, sigA);
+    expect(sr_route_status() == RT_RUNNING, "a call made before the WAIT_NID began does not complete it");
+    sr_route_test_import(open_nid);
+    for (uint32_t i = 0; i < 80u; i++) sr_route_test_import(0x40000000u + i);
+    for (uint32_t v = 8; v < 12; v++) (void)rt_frame(v, sigA);
+    expect(sr_route_status() == RT_RUNNING, "one call completes one WAIT_NID, not the one after it");
+    sr_route_test_import(open_nid);
+    for (uint32_t i = 0; i < 80u; i++) sr_route_test_import(0x40000000u + i);
+    (void)rt_frame(12, sigA);
+    expect(sr_route_status() == RT_DONE,
+           "a WAIT_NID completes on the tick after a burst of 80 imports that followed its call");
     remove(RT_PATH);
 
     sr_route_reset();
@@ -84914,7 +84933,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_route_names_the_buttons_it_presses();
     test_route_gates_on_a_guest_event_not_a_signature();
     test_route_press_until_import_repeats_the_press_until_the_guest_calls_it();
-    test_route_press_until_import_completes_after_an_import_burst();
+    test_route_import_waits_complete_after_an_import_burst();
     test_route_widths_units_parse_and_name_their_refusals();
     test_route_read_widths_match_vblanks_for_a_guest_that_polls_every_vblank();
 
