@@ -469,12 +469,14 @@ first targets together: a stage is finished when its cells pass on both, on Wind
 context and on Linux in a core GL and a separately requested ES context. Require explicit
 renderer selection until parity is measured. No bundled ANGLE or PPSSPP imports are needed
 for these stages. Android and applicable boards need their own EGL/device results. Switch
-and web need separate host work. PS Vita stays a candidate for this route, and nobody has checked it:
-the GE shader needs 32-bit integers, `texelFetch`, `textureGrad`, screen derivatives, flat varyings
-and a uniform block, and the renderer an RGBA8 target with 16-bit depth. Until a Vita graphics library
-is shown to offer those, or another plan for its missing parts exists, the Vita port starts on the
-software GE. The New 3DS fixed-function renderer follows separately, after the neutral seam. Its software SDL presentation and
-emulated software cube exercise a different rendering path.
+and web need separate host work. PS Vita stays a candidate for this route, not yet a target. The GE
+shader needs 32-bit integers, `texelFetch`, `textureGrad`, screen derivatives, flat varyings and a
+uniform block, and the renderer an RGBA8 target with 16-bit depth. The public pages of the two Vita
+graphics libraries that the design draft on [#3493](https://github.com/Jstar269/nakagawa-recomp/issues/3493)
+read describe less than OpenGL ES 3.0; no device has been tried. Until one of them is shown to offer
+those features, or a plan covers the missing ones, the Vita port starts on the software GE. The
+New 3DS fixed-function renderer follows separately, after the neutral seam. Its software SDL
+presentation and emulated software cube exercise a different rendering path.
 
 | Order | Scope and gating dependency |
 | --- | --- |
