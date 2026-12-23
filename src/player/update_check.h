@@ -259,7 +259,7 @@ bool nk_update_download(PackageHttpOpen transport, void *transport_context,
 bool nk_update_error_distrusts_release(const char *code);
 
 /* Whether an install that failed with code leaves a download that was checked again, so the
-   player may show its folder to unpack by hand. False when the file changed, is gone
+   player may install it again or show its folder to unpack by hand. False when the file changed, is gone
    (UPDATE_DOWNLOAD_REMOVED) or could not be read (UPDATE_INSTALL_ARCHIVE_UNVERIFIED). */
 bool nk_update_error_leaves_checked_download(const char *code);
 

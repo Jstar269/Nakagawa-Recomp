@@ -1647,6 +1647,18 @@ static void test_download(void) {
         assert(net.request_count == refused + 1u && zip[0] == '\0');
         assert_nothing_left(expected_zip);
     }
+    /* The release file behind a proxy that asks for a sign-in: the offline card. */
+    memset(&net, 0, sizeof(net));
+    add_answer(&net, release.checksum_url, k_good_checksum, strlen(k_good_checksum));
+    add_answer(&net, release.signature_url, good_sig, strlen(good_sig));
+    add_answer(&net, release.signature_pq_url, good_sig2, strlen(good_sig2));
+    add_answer(&net, release.zip_url, "hello", 5);
+    net.answers[3].reachable = false;
+    net.answers[3].http_status = 407;
+    assert(!nk_update_download(fake_open, &net, &release, &signer.keys, downloads, NULL, NULL,
+                               zip, sizeof(zip), NULL, &error));
+    assert(strcmp(error.code, "UPDATE_OFFLINE") == 0 && zip[0] == '\0');
+    assert_nothing_left(expected_zip);
     /* The four failures after which the player offers no release page, and no other. */
     assert(nk_update_error_distrusts_release("UPDATE_SIGNATURE_INVALID"));
     assert(nk_update_error_distrusts_release("UPDATE_SIGNATURE_UNKNOWN_KEY"));
@@ -2797,6 +2809,12 @@ static void test_latest_release_choice(void) {
             }
             assert(script.requests == 1 && script.opened == 1 && script.closed == 1);
         }
+        /* A proxy that asks for a sign-in answers in GitHub's place: that is not reaching it. */
+        memset(&script, 0, sizeof(script));
+        script_hop(&script, 407, NULL, "proxy");
+        assert(!nk_update_check(&k_windows, following_open, &script, "0.0.1", &result, &error));
+        assert(strcmp(error.code, "UPDATE_OFFLINE") == 0);
+        assert(script.requests == 1 && script.opened == 1 && script.closed == 1);
     }
     printf("[UPDATE_CHECK_TEST] latest full release: PASS\n");
 }

@@ -839,7 +839,10 @@ static void github_refused_error(int status, NkUpdateError *error) {
     if (error) snprintf(error->detail, sizeof(error->detail), "HTTP %d", status);
 }
 
-static bool answered_refusal(int status) { return status != 0 && status != 200; }
+/* 407 is a proxy on the way asking for a sign-in: GitHub was not reached. */
+static bool answered_refusal(int status) {
+    return status != 0 && status != 200 && status != 407;
+}
 
 /* A request the transport did not open: the host has no HTTPS client to send it with
    (PACKAGE_HTTP_REFUSED_NO_CLIENT), GitHub refused it, or GitHub was not reached. The
