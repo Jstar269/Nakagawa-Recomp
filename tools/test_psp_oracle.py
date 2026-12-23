@@ -18086,8 +18086,14 @@ class HleIntrOrderProbeTests(unittest.TestCase):
         self.assertEqual(counts["hold-alarm-alarm-p2"], 42)
         self.assertIn("#define IO_LOG 12u\n#define IO_PASSES 3u\n", self.section)
         for name, fields in cells:
-            window = int(fields.split(",")[4].strip().rstrip("u"))
-            self.assertLessEqual(window, 20000, name)
+            values = [field.strip().rstrip("u") for field in fields.split(",")]
+            self.assertLessEqual(int(values[4]), 20000, name)
+            # The thread wakes up to 3.4 ms after its VBLANK: an earlier due time has passed by then
+            # (boot 362: a wrapped delay, and a pass with no alarm call).
+            for due in values[:3]:
+                self.assertTrue(due.startswith("IO_FRAME_US") or due == "0" or int(due) >= 4000, name)
+        self.assertIn('hle_record(name, w[5] == armed ? "PASS" : "FAIL", entries, w, IO_WORDS);', self.section)
+        self.assertEqual(self.section.count("sceKernelSetAlarm("), 1)  # through io_left
         self.assertEqual(re.findall(r"= 3000u;", self.section), ["= 3000u;"])  # the only hold
 
     def test_a_pass_removes_what_it_installs(self) -> None:

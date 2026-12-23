@@ -6345,25 +6345,33 @@ static const struct io_cell k_io_cells[] = {
     {"mask-alarms-late-first", 8000u, 4000u, 0u, 0u, 12000u, 0u, 1u},
     {"mask-vtimer-alarm", 8000u, 0u, 4000u, 0u, 12000u, 0u, 0u},
     {"mask-alarm-vtimer", 4000u, 0u, 8000u, 0u, 12000u, 0u, 0u},
-    {"mask-alarm-again", 3000u, 0u, 0u, 5u, 12000u, 0u, 0u},          /* due at 3, 5, 7, 9, 11, 13 ms */
+    {"mask-alarm-again", 5000u, 0u, 0u, 5u, 12000u, 0u, 0u},          /* due at 5, 7, 9, 11, 13, 15 ms */
     {"hold-vbl-alarm", IO_FRAME_US + 1000u, 0u, 0u, 0u, 0u, IO_VBL, 0u},
     {"hold-alarm-vbl", IO_FRAME_US - 1000u, 0u, 0u, 0u, 0u, IO_ALARM_A, 0u},
     {"hold-alarm-alarm", 4000u, 5000u, 0u, 0u, 0u, IO_ALARM_A, 0u},
 };
 #define IO_CELL_COUNT (sizeof(k_io_cells) / sizeof(k_io_cells[0]))
 
-/* An alarm `due` microseconds after `from`, or -1 when the cell has none. */
+/* What is left until `due` microseconds after `from`, or 0 when that is less than 100 us away: the
+   thread wakes up to 3.4 ms after the VBLANK it waited for, and a due time that has passed would
+   wrap into a delay of over an hour. */
+static uint32_t io_left(uint32_t from, uint32_t due)
+{
+    const uint32_t gone = sceKernelGetSystemTimeLow() - from;
+    return gone + 100u < due ? due - gone : 0u;
+}
+
+/* An alarm `due` microseconds after `from`; -1 when the cell has none or it is too late for it. */
 static SceUID io_alarm(uint32_t from, uint32_t due, SceKernelAlarmHandler handler)
 {
-    if (due == 0u) {
-        return -1;
-    }
-    return sceKernelSetAlarm(due - (sceKernelGetSystemTimeLow() - from), handler, NULL);
+    const uint32_t left = io_left(from, due);
+    return left != 0u ? sceKernelSetAlarm(left, handler, NULL) : -1;
 }
 
 /* Record <name>-p<pass>: result = the handler entries; out0..5 = the suspension's start and end after
    the pass's VBLANK entry, the entries seen before the resume, the time right after it, the
-   suspend word and the two alarms' answers (bit 0 A, bit 1 B: a UID); out6..47 = up to IO_LOG entries
+   suspend word and what is armed (bit 0 alarm A, bit 1 alarm B, bit 2 the VTimer); FAIL when the pass
+   started too late to arm all the cell names; out6..41 = up to IO_LOG entries
    of source << 8 | step, entry and exit time, from the same VBLANK entry. Steps: 1 the wait or the
    window, 2 the statement after the resume, 3 the time after that was read. */
 static void io_pass(const struct io_cell *c, uint32_t pass)
@@ -6393,9 +6401,10 @@ static void io_pass(const struct io_cell *c, uint32_t pass)
         sceKernelDelayThread(100);
     }
     const uint32_t t0 = s_io_vbl_at;
-    if (vt >= 0) {
+    const uint32_t vt_left = vt >= 0 ? io_left(t0, c->vtimer) : 0u;
+    if (vt_left != 0u) {
         SceKernelSysClock due;
-        due.low = c->vtimer - (sceKernelGetSystemTimeLow() - t0);
+        due.low = vt_left;
         due.hi = 0u;
         (void)sceKernelSetVTimerHandler(vt, &due, io_vtimer, NULL);
         (void)sceKernelStartVTimer(vt);
@@ -6443,13 +6452,15 @@ static void io_pass(const struct io_cell *c, uint32_t pass)
     w[2] = before;
     w[3] = after - t0;
     w[4] = flags;
-    w[5] = (a >= 0 ? 1u : 0u) | (b >= 0 ? 2u : 0u) | (vt >= 0 ? 4u : 0u);
+    w[5] = (a >= 0 ? 1u : 0u) | (b >= 0 ? 2u : 0u) | (vt_left != 0u ? 4u : 0u);
+    const uint32_t armed = (c->alarm_a != 0u ? 1u : 0u) | (c->alarm_b != 0u ? 2u : 0u) |
+                           (c->vtimer != 0u ? 4u : 0u);
     for (uint32_t i = 0; i < n; i++) {
         w[6u + 3u * i] = (s_io_log[i].source << 8) | s_io_log[i].step;
         w[7u + 3u * i] = s_io_log[i].in - t0;
         w[8u + 3u * i] = s_io_log[i].out - t0;
     }
-    hle_record(name, "PASS", entries, w, IO_WORDS);
+    hle_record(name, w[5] == armed ? "PASS" : "FAIL", entries, w, IO_WORDS);
 }
 
 static int hle_run(void)
