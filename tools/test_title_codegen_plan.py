@@ -2122,6 +2122,19 @@ class PlainNamesTests(unittest.TestCase):
         line = f'gcc -I"{plain.as_posix()}/include" -c x.c -o build/x.o'
         self.assertIs(plain_names.real_names(line), line)
 
+    def test_only_the_32_bit_programs_keep_their_brackets(self) -> None:
+        programs, beside = self.root / "Programs (x86)", self.root / "Programs (x86) Tools"
+        for folder in (programs / "Tool", beside):
+            folder.mkdir(parents=True)
+        here = {"PATH": os.pathsep.join(map(str, (programs, programs / "Tool", beside))),
+                "ProgramFiles(x86)": str(programs)}
+        with mock.patch.dict(os.environ, here), mock.patch.object(plain_names, "NAMES", self.names):
+            plain_names.use_for_tools()
+            path = os.environ["PATH"].split(os.pathsep)
+        self.assertEqual(path[:2], [str(programs), str(programs / "Tool")])
+        self.assertFalse(plain_names.needs_plain_name(path[2]), path[2])
+        self.assertTrue(os.path.samefile(path[2], beside))
+
     def test_a_cached_object_is_found_again_under_the_next_name(self) -> None:
         folder = self.root / self.folders[0]
         keys, lines = [], []
@@ -2173,7 +2186,8 @@ class PlainNamesTests(unittest.TestCase):
         return process.pid
 
     def test_a_stopped_build_leaves_nothing_for_long(self) -> None:
-        with mock.patch.object(tempfile, "gettempdir", return_value=str(self.root)), \
+        with mock.patch.dict(os.environ, {"ProgramData": str(self.root / "Lukas")}), \
+                mock.patch.object(tempfile, "gettempdir", return_value=str(self.root)), \
                 mock.patch.object(plain_names, "windows_short_path", return_value=None):
             left = self.noted(f"{self.names.PREFIX}{self.ended()}-abc")
             running = self.noted(f"{self.names.PREFIX}{os.getpid()}-abc")
@@ -2196,7 +2210,8 @@ class PlainNamesTests(unittest.TestCase):
         kept = self.root / "kept"
         kept.mkdir()
         _junction(self.root / "Lukas", kept / "link")
-        with mock.patch.object(tempfile, "gettempdir", return_value=str(self.root)):
+        with mock.patch.dict(os.environ, {"ProgramData": str(self.root / "Lukas")}), \
+                mock.patch.object(tempfile, "gettempdir", return_value=str(self.root)):
             unnoted = self.noted(f"{self.names.PREFIX}{self.ended()}-unnoted")
             (self.root / "nakagawa-build-names" / unnoted.name).unlink()
             linked = self.noted(f"{self.names.PREFIX}{self.ended()}-linked", make=False)
@@ -2204,6 +2219,15 @@ class PlainNamesTests(unittest.TestCase):
             for name in ("99999999999999999999-x", "²-x", "4294967296-x", "x"):
                 self.noted(f"{self.names.PREFIX}{name}", make=False)
             self.assertEqual(plain_names.left_over(), [linked])
+            name = f"{self.names.PREFIX}{self.ended()}-moved"
+            note = self.root / "nakagawa-build-names" / name
+            for place in (kept / name, self.root / "Lukas" / "other", self.root / "Lukas" / "x" / ".." / name,
+                          Path(name)):
+                note.write_text(str(place), encoding="utf-8")
+                self.assertEqual(plain_names.left_over(), [linked], place)
+            note.write_text(str(self.root / "Lukas" / name), encoding="utf-8")
+            self.assertIn(self.root / "Lukas" / name, plain_names.left_over())
+            note.unlink()
             for folder in plain_names.left_over():
                 plain_names._remove(folder)
             self.assertTrue((unnoted / "0").exists())
@@ -2251,6 +2275,19 @@ class FolderNamesTests(unittest.TestCase):
             self.assertEqual(title_codegen_plan._run_compile_phase(
                 "make", env=dict(os.environ), jobs=1, progress_file=None, object_cache=None,
                 build_dir="build", cwd=ROOT), 0)
+
+    def test_the_log_says_when_sdl3_ttf_is_left_out(self) -> None:
+        listing = [sys.executable, "-c", "print('gcc -DNK_UI_WITH_SDL3 -c x.c -o build/x.o')"]
+        for toolchain in (Path("toolchain"), None):
+            output = io.StringIO()
+            with mock.patch.object(title_codegen_plan, "_make_build_command", return_value=listing), \
+                    mock.patch.object(title_codegen_plan, "_text_engine_not_used", return_value=toolchain), \
+                    contextlib.redirect_stdout(output):
+                self.assertEqual(title_codegen_plan._run_compile_phase(
+                    "make", env=dict(os.environ), jobs=1, progress_file=None, object_cache=None,
+                    build_dir="build", cwd=ROOT), 0)
+            self.assertEqual("BUILD_OPTION_MISSING: SDL3_ttf is installed in toolchain" in output.getvalue(),
+                             toolchain is not None)
 
     def test_other_systems_keep_every_name(self) -> None:
         if sys.platform == "win32":

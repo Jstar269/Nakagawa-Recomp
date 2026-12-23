@@ -102,7 +102,7 @@ class PlainNames:
         import _winapi
         import atexit
 
-        parent = Path(os.environ.get("ProgramData") or "C:/ProgramData")
+        parent = _names_parent()
         try:
             if self._folder is None:
                 if needs_plain_name(parent.as_posix()):
@@ -138,14 +138,22 @@ class PlainNames:
 NAMES = PlainNames()
 
 
+def _names_parent() -> Path:
+    return Path(os.environ.get("ProgramData") or "C:/ProgramData")
+
+
 def _notes() -> Path:
     # By its own name: the temporary folder can have one of ours, which goes first.
     return Path(os.path.realpath(tempfile.gettempdir())) / "nakagawa-build-names"
 
 
 def left_over() -> list[Path]:
-    """The noted folders whose build has ended without removing them."""
+    """The noted folders whose build has ended without removing them.
+
+    A note counts only for a folder directly in ProgramData that has the note's own name.
+    """
     folders = []
+    parent = os.path.normcase(_names_parent())
     try:
         noted = sorted(_notes().iterdir())
     except OSError:
@@ -156,7 +164,8 @@ def left_over() -> list[Path]:
             folder = Path(note.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             continue
-        if match and folder.name == note.name and int(match[1]) < 1 << 32 and \
+        if match and folder.name == note.name and os.path.normcase(folder.parent) == parent and \
+                int(match[1]) < 1 << 32 and \
                 not _process_runs(int(match[1])):
             folders.append(folder)
     return folders
@@ -298,7 +307,7 @@ def use_for_tools() -> None:
     if needs_plain_name(path):
         folders = path.split(os.pathsep)
         for index, folder in enumerate(folders):
-            if programs and os.path.normcase(folder).startswith(programs):
+            if programs and (os.path.normcase(folder) + os.sep).startswith(programs + os.sep):
                 continue
             if needs_plain_name(folder) and os.path.isdir(folder):
                 try:
