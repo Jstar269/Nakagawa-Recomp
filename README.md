@@ -8,7 +8,7 @@
 
 # Nakagawa Recomp
 
-**A new, recompiled life for your PSP games. Natively higher frame rates, faster loading times, and unlocked visuals beyond emulation. Play Hot Shots Tennis: Get a Grip today; LittleBigPlanet is Experimental.**
+**A new, recompiled life for your PSP games. Hot Shots Tennis: Get a Grip plays today, with 60 FPS in Ace mode. LittleBigPlanet is Experimental.**
 
 **[Download](https://github.com/Jstar269/Nakagawa-Recomp/releases/tag/v0.1.0) · [Your first game](docs/FIRST_GAME.md) · [How it works](#how-it-works) · [Which games work](docs/COMPATIBILITY.md) · [Website](https://jstar269.github.io/Nakagawa-Recomp/) · [Discussions](https://github.com/Jstar269/Nakagawa-Recomp/discussions)**
 

@@ -80,8 +80,8 @@ Tennis.
 - **Fast forward:** in Enhanced and Ace, hold Tab or press F9.
 - **Cheats** (Experimental) come from a CWCheat file you supply, or from a community database you choose to download
   ([how](SETUP.md#cheats-cwcheat-files)).
-- **Online play** lets games use the PSP's ad hoc multiplayer over the internet through a community server. The
-  connection is not encrypted ([how](ONLINE_FEATURES.md#online-play)).
+- **Online play** (Experimental) lets games use the PSP's ad hoc multiplayer over the internet through a community
+  server. The connection is not encrypted ([how](ONLINE_FEATURES.md#online-play)).
 - **Local play** (Experimental) joins devices on one home network, with no internet server
   ([how](ONLINE_FEATURES.md#local-play)).
 
