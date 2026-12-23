@@ -291,7 +291,8 @@ class TestFatalStopsFinishRecording(unittest.TestCase):
         self.assertIsNotNone(dump, "the run end does not finish a texture dump (sr_texdump_exit_finish)")
         self.assertLess(dump.start(), code.index("sr_videorec_finish_status"),
                         "the texture dump is finished before the recording")
-        for step in ("sr_trace_close();", "hle_exit_audio_stats();", "hle_exit_close_audio_dump();",
+        for step in ("sr_trace_close();", "sched_host_thread_end();",
+                     "hle_exit_audio_stats();", "hle_exit_close_audio_dump();",
                      "sr_dump_calls();", "psmf_av_final(label);", "ge_scene_dump_finish();",
                      "sr_compat_report();", "gui_shutdown();", "sr_perf_shutdown();",
                      "sr_profile_dump_final();", "SR_VERIFY_REPORT_NOW();",
