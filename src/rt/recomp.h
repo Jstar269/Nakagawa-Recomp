@@ -1324,7 +1324,7 @@ static inline float sr_vfpu_sop(const float *fa, const float *fb, int n) {
 
 /* VFPU prefix rules beyond sr_vread/sr_vwrite, shared by the generated code and sr_vfpu_interp
  * (issue #5706). The words are pspautotests 49ed32cd tests/cpu/vfpu, recorded on a PSP;
- * check_pspautotests_prefix_* in tests/native/vfpu_interp_selftest.c pins them. A prefix keeps
+ * check_pspautotests_prefixes in tests/native/vfpu_interp_selftest.c pins them. A prefix keeps
  * lane i's swizzle in bits 2i..2i+1, abs in bit 8+i, constant in 12+i and negate in 16+i. */
 #define SR_VFPU_PFX_ID    0xe4u
 #define SR_VFPU_PFX_CONST 0xf000u
@@ -1349,14 +1349,16 @@ static inline void sr_vfpu_zero_outside(float *d, int n, uint32_t sp, uint32_t t
 
 /* vrcp, vrsq, vsin, vcos, vexp2, vlog2, vsqrt, vasin, their negated forms, and vdiv: a prefix
  * reaches only the last lane, by the fields of lane 0 and the rule of .s (prefix_sat.expected,
- * prefix_consume.expected). The other lanes read and write as with no prefix. */
+ * prefix_consume.expected). The other lanes read and write as with no prefix. The caller applies
+ * sr_vfpu_last_lane_zero before the NaN trap, so a report shows the lane as it is written. */
 static inline void sr_vfpu_last_lane_read(float *r, const CpuState *s, const uint8_t *idx, int n, uint32_t prefix) {
     sr_vread(r, s, idx, n, SR_VFPU_PFX_ID);
     if (prefix != SR_VFPU_PFX_ID) sr_vread(r + n - 1, s, idx + n - 1, 1, prefix);
 }
-static inline void sr_vfpu_last_lane_write(CpuState *s, const uint8_t *idx, float *d, int n,
-                                           uint32_t sp, uint32_t tp, uint32_t dprefix) {
+static inline void sr_vfpu_last_lane_zero(float *d, int n, uint32_t sp, uint32_t tp) {
     sr_vfpu_zero_outside(d + n - 1, 1, sp, tp);
+}
+static inline void sr_vfpu_last_lane_write(CpuState *s, const uint8_t *idx, float *d, int n, uint32_t dprefix) {
     sr_vwrite(s, idx, d, n - 1, 0u);
     sr_vwrite(s, idx + n - 1, d + n - 1, 1, dprefix);
 }

@@ -3116,8 +3116,8 @@ _VCRSP_TERMS = (
 )
 
 
-def _vf_chain(terms):
-    sa = ",".join(f"{'-' if sign < 0 else ''}_s[{i}]" for sign, i, _ in terms)
+def _vf_chain(terms, s_lanes=("_s[0]", "_s[1]", "_s[2]", "_s[3]")):
+    sa = ",".join(f"{'-' if sign < 0 else ''}{s_lanes[i]}" for sign, i, _ in terms)
     sb = ",".join(f"_t[{j}]" for _, _, j in terms)
     return f"sr_vfpu_sop((const float[]){{{sa}}},(const float[]){{{sb}}},{len(terms)})"
 
@@ -3493,9 +3493,10 @@ def _vfpu4_vv2op_transcendental(addr, w, options, delay_branch_pc):
     body = (_vfpu_last_lane_stop(addr, w, _TRANS_NAME[optype], n)
             + f"float _s[4],_d[4]; sr_vfpu_last_lane_read(_s,s,{_arr(si)},{n},s->vfpuCtrl[0]); "
             f"for(int _i=0;_i<{n};_i++) _d[_i]={trans[optype]}; "
+            f"sr_vfpu_last_lane_zero(_d,{n},s->vfpuCtrl[0],0xe4u); "
             + _nanv(addr, _TRANS_NAME[optype], vd, "_d", n, "_s", n,
                     options=options)
-            + f"sr_vfpu_last_lane_write(s,{_arr(di)},_d,{n},s->vfpuCtrl[0],0xe4u,s->vfpuCtrl[2]);{_EAT}")
+            + f"sr_vfpu_last_lane_write(s,{_arr(di)},_d,{n},s->vfpuCtrl[2]);{_EAT}")
     return "{ " + body + " }", None, 0
 
 
@@ -3900,11 +3901,13 @@ def _vfpu_vcrsp_triple(addr, w, options, delay_branch_pc):
     # destination overlaps S). Its one word with the destination on T follows no rule read here.
     if set(di) & set(ti):
         raise Unsupported(f"vcrsp.t with its destination on T at 0x{addr:08x}")
-    overlap = bool(set(di) & set(si))
-    lanes = "".join(
-        f"_d[{lane}]={_vf_chain(_VCRSP_TERMS[lane])}; "
-        + (f"s->v[{di[lane]}]=_d[{lane}]; sr_vread(_s,s,{_arr(si)},3,0xe4u); " if overlap and lane else "")
-        for lane in (2, 1, 0))
+    # _s keeps S as first read: the NaN trap reports it, as sr_vfpu_interp does.
+    if set(di) & set(si):
+        live = [f"s->v[{i}]" for i in si]
+        lanes = "".join(f"_d[{lane}]={_vf_chain(_VCRSP_TERMS[lane], live)}; s->v[{di[lane]}]=_d[{lane}]; "
+                        for lane in (2, 1, 0))
+    else:
+        lanes = "".join(f"_d[{lane}]={_vf_chain(_VCRSP_TERMS[lane])}; " for lane in (2, 1, 0))
     body = (_vfpu_prefix_stop(addr, w, "vcrsp.t")
             + f"float _s[4],_t[4],_d[4]; sr_vread(_s,s,{_arr(si)},3,0xe4u); "
             f"sr_vread(_t,s,{_arr(ti)},3,0xe4u); "
@@ -3960,15 +3963,16 @@ def _vfpu_binary_arithmetic(addr, w, options, delay_branch_pc):
             (0x19, 0): "sr_vfpu_mul("}[(op, sub)]
     stop, read = "", "sr_vread("
     write = f"sr_vwrite(s,{_arr(di)},_d,{n},s->vfpuCtrl[2]);"
-    if n < 4:  # a swizzle past the width makes the lane +0
-        write = f"sr_vfpu_zero_outside(_d,{n},s->vfpuCtrl[0],s->vfpuCtrl[1]); " + write
+    # A swizzle past the width makes the lane +0, ahead of the NaN trap: it reports what is written.
+    zero = f"sr_vfpu_zero_outside(_d,{n},s->vfpuCtrl[0],s->vfpuCtrl[1]); " if n < 4 else ""
     if sub == 7:  # vdiv: the prefixes reach the last lane only
         stop, read = _vfpu_last_lane_stop(addr, w, "vdiv", n), "sr_vfpu_last_lane_read("
-        write = f"sr_vfpu_last_lane_write(s,{_arr(di)},_d,{n},s->vfpuCtrl[0],s->vfpuCtrl[1],s->vfpuCtrl[2]);"
+        zero = f"sr_vfpu_last_lane_zero(_d,{n},s->vfpuCtrl[0],s->vfpuCtrl[1]); "
+        write = f"sr_vfpu_last_lane_write(s,{_arr(di)},_d,{n},s->vfpuCtrl[2]);"
     body = (f"{stop}float _s[4],_t[4],_d[4]; "
             f"{read}_s,s,{_arr(si)},{n},s->vfpuCtrl[0]); "
             f"{read}_t,s,{_arr(ti)},{n},s->vfpuCtrl[1]); "
-            f"for(int _i=0;_i<{n};_i++) _d[_i]={call}_s[_i],_t[_i]); "
+            f"for(int _i=0;_i<{n};_i++) _d[_i]={call}_s[_i],_t[_i]); {zero}"
             + _nanv(addr, _BINOP_NAME[(op, sub)], vd, "_d", n, "_s", n, "_t", n,
                     options=options)
             + f"{write}{_EAT}")
@@ -4118,9 +4122,9 @@ def _vfpu_scale_effect(addr, w, options, delay_branch_pc):
     zero = f"sr_vfpu_zero_outside(_d,{n},s->vfpuCtrl[0],0xe4u); " if n < 4 else ""
     body = (f"float _s[4],_t[4],_d[4]; sr_vread(_s,s,{_arr(si)},{n},s->vfpuCtrl[0]); "
             f"sr_vfpu_scalar_read(_t,s,{scalar},{n},s->vfpuCtrl[1]); "
-            f"for(int _i=0;_i<{n};_i++) _d[_i]=sr_vfpu_mul(_s[_i],_t[_i]); "
+            f"for(int _i=0;_i<{n};_i++) _d[_i]=sr_vfpu_mul(_s[_i],_t[_i]); {zero}"
             + _nanv(addr, "vscl.s", vd, "_d", n, "_s", n, "_t", n, options=options)
-            + f"{zero}sr_vwrite(s,{_arr(di)},_d,{n},s->vfpuCtrl[2]);{_EAT}")
+            + f"sr_vwrite(s,{_arr(di)},_d,{n},s->vfpuCtrl[2]);{_EAT}")
     return "{ " + body + " }", None, 0
 def _vfpu_matrix_scale_effect(addr, w, options, delay_branch_pc):
     n = vec_size(w)

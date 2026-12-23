@@ -36,9 +36,9 @@ does not make this file stale. `--details` prints them to stdout.
 
 ## Summary
 
-- helpers: **594** (declared in `recomp.h`: 509)
-- reach class: emitter-reached 108, production-runtime-only 443, selftest-only 0, address-only 8, none 35
-- provenance class of the home definition: declared-only 1, project_authored_attested 85, upstream_derived 508
+- helpers: **595** (declared in `recomp.h`: 510)
+- reach class: emitter-reached 109, production-runtime-only 443, selftest-only 0, address-only 8, none 35
+- provenance class of the home definition: declared-only 1, project_authored_attested 85, upstream_derived 509
 
 ## Helpers
 
@@ -591,6 +591,7 @@ does not make this file stale. `--details` prints them to stdout.
 | `sr_vfpu_last_lane_read` | `rt/recomp.h` | yes | emitter-reached (direct) | `rt/recomp.h`: upstream_derived |
 | `sr_vfpu_last_lane_unrecorded` | `rt/recomp.h` | yes | emitter-reached (direct) | `rt/recomp.h`: upstream_derived |
 | `sr_vfpu_last_lane_write` | `rt/recomp.h` | yes | emitter-reached (direct) | `rt/recomp.h`: upstream_derived |
+| `sr_vfpu_last_lane_zero` | `rt/recomp.h` | yes | emitter-reached (direct) | `rt/recomp.h`: upstream_derived |
 | `sr_vfpu_log2` | `rt/recomp.c` | yes | emitter-reached (direct) | `rt/recomp.c`: upstream_derived |
 | `sr_vfpu_mul` | `rt/recomp.h` | yes | emitter-reached (direct) | `rt/recomp.h`: upstream_derived |
 | `sr_vfpu_nan_signed` | `rt/recomp.h` | yes | production-runtime-only | `rt/recomp.h`: upstream_derived |

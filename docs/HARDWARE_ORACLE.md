@@ -4487,11 +4487,12 @@ Refused by name in both lanes, because one line per form does not fix a rule. Th
 - an integer unpack whose S swizzle leaves the width (it replays an earlier word of the prefix unit);
 - `vcrsp.t` with its destination on T.
 
-Extended by rule and not recorded: the +0 lane for `vsub`, `vmul` and `vscl`; `vcrs.t` with a constant or a
-partly negated operand; a T negate on `vfad`, `vavg` and `vbfy`; the T prefix of `vbfy2`, whose one row fits
-either reading. Unchanged and not recorded: a swizzle past the width on `vmin`, `vmax`, the compares, `vmov` and
-the dot forms, a swizzle in a lane past the width, `vzero` under a negate, and `vmmul`, `vmidt`, `vmzero` and
-`vmone` under a prefix past the first column.
+Extended by rule and not recorded: the +0 lane for `vsub`, `vmul` and `vscl`; `vcrs.t` with a constant or a partly
+negated operand; a T negate on `vfad`, `vavg` and `vbfy`; the T prefix of `vbfy2`, whose one row fits either reading;
+an absolute value or a constant in S on `vc2i.s`, `vus2i` and `vs2i` (recorded on `vuc2i.s` only); a constant lane
+under `vabs`, which keeps its own abs bit; the D write mask on `vsat1`. Unchanged and not recorded: a swizzle past the
+width on `vmin`, `vmax`, the compares, `vmov` and the dot forms, a swizzle in a lane past the width, `vzero` under a
+negate, and `vmmul`, `vmidt`, `vmzero` and `vmone` under a prefix past the first column.
 
 ## Pending PSP-3000 measurement campaign
 

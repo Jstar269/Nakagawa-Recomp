@@ -4113,6 +4113,35 @@ typedef struct {
     uint32_t want[4];
 } PrefixRow;
 
+/* Two results docs/HARDWARE_ORACLE.md lists as extended by rule, not recorded: vsat1 keeps the D
+ * prefix's write mask, and vabs leaves a constant lane's abs bit as given (0 stays 0 and 1/3 stays
+ * 1/3; the bit set or cleared would select 3 or 1). C000 before, C100 = S, C000 after. */
+static int check_prefixes_extended_by_rule(void) {
+    static const uint32_t src[4] = {0x40200000u, 0xc0200000u, 0xbf000000u, 0xc0900000u};
+    static const struct { const char *form; uint32_t sp, dp, want[4]; } rows[2] = {
+        {"prefix-d0058480", 0xe4u, 0xa00u, {0x3f800000u, 0x42000000u, 0xbf000000u, 0x42000000u}}, /* vsat1.q */
+        {"prefix-d0018480", 0x32e4u, 0u, {0x00000000u, 0x3eaaaaabu, 0x3f000000u, 0x40900000u}},   /* vabs.q */
+    };
+    int bad = 0;
+    for (int r = 0; r < 2; r++) {
+        uint8_t di[4], si[4];
+        CpuState before, expect;
+        setup_identity_compute(&before);
+        vreg_idx(0x00, 4, di);
+        vreg_idx(0x04, 4, si);
+        for (int i = 0; i < 4; i++) {
+            before.vi[di[i]] = 0x42000000u;
+            before.vi[si[i]] = src[i];
+        }
+        expect = before;
+        for (int i = 0; i < 4; i++) expect.vi[di[i]] = rows[r].want[i];
+        before.vfpuCtrl[0] = rows[r].sp;
+        before.vfpuCtrl[2] = rows[r].dp;
+        bad |= psp_autotest_cell("prefix rule, not recorded", rows[r].form, 0u, &before, &expect);
+    }
+    return bad;
+}
+
 static int check_pspautotests_prefixes(void) {
     /* C000, C100, C110, C200 before the instruction. */
     static const uint32_t in[17][4][4] = {
@@ -4749,6 +4778,12 @@ static int check_pspautotests_prefixes(void) {
                 row->want[3], interp.vi[lane[0]], interp.vi[lane[1]], interp.vi[lane[2]], interp.vi[lane[3]],
                 aot.vi[lane[0]], aot.vi[lane[1]], aot.vi[lane[2]], aot.vi[lane[3]]);
     }
+    /* No record shows lane 0's write mask on a last-lane form wider than .s. */
+    bad |= psp_autotest_refused("vrcp.p under lane 0's write mask", 0xd0100480u, 0xe4u, 0xe4u, 0x100u);
+    bad |= psp_autotest_refused("vrcp.t under lane 0's write mask", 0xd0108400u, 0xe4u, 0xe4u, 0x100u);
+    bad |= psp_autotest_refused("vrcp.q under lane 0's write mask", 0xd0108480u, 0xe4u, 0xe4u, 0x100u);
+    bad |= psp_autotest_refused("vdiv.q under lane 0's write mask", 0x63858480u, 0xe4u, 0xe4u, 0x100u);
+    bad |= check_prefixes_extended_by_rule();
     return bad;
 }
 

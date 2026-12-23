@@ -948,8 +948,9 @@ int sr_vfpu_interp(CpuState *s, uint32_t w) {
                 default: return SR_VFPU_OTHER;
             }
         }
+        if (optype >= 16) sr_vfpu_last_lane_zero(d, n, sp, SR_VFPU_PFX_ID);
         VFPU_NAN1(optype <= 5 ? "vv2op.s" : "vtrig.s", d, n, v, n);
-        if (optype >= 16) sr_vfpu_last_lane_write(s, di, d, n, sp, SR_VFPU_PFX_ID, dp);
+        if (optype >= 16) sr_vfpu_last_lane_write(s, di, d, n, dp);
         else sr_vwrite(s, di, d, n, optype == 5 ? dp & 0xf00u : dp); /* vsat1's own [-1:1] replaces D's */
         eat_prefix(s); return SR_VFPU_COMPUTE;
     }
@@ -972,14 +973,12 @@ int sr_vfpu_interp(CpuState *s, uint32_t w) {
         for (int i = 0; i < n; i++)
             d[i] = op == 0x19 ? sr_vfpu_mul(a[i], b[i])
                   : sub == 0 ? sr_vfpu_add(a[i], b[i]) : sub == 1 ? sr_vfpu_sub(a[i], b[i]) : sr_vfpu_div(a[i], b[i]);
+        if (vdiv) sr_vfpu_last_lane_zero(d, n, sp, tp);
+        else sr_vfpu_zero_outside(d, n, sp, tp);
         VFPU_NAN(op == 0x19 ? "vmul.s" : sub == 0 ? "vadd.s"
                  : sub == 1 ? "vsub.s" : "vdiv.s", d, n, a, n, b, n);
-        if (vdiv) {
-            sr_vfpu_last_lane_write(s, di, d, n, sp, tp, dp);
-        } else {
-            sr_vfpu_zero_outside(d, n, sp, tp);
-            sr_vwrite(s, di, d, n, dp);
-        }
+        if (vdiv) sr_vfpu_last_lane_write(s, di, d, n, dp);
+        else sr_vwrite(s, di, d, n, dp);
         eat_prefix(s); return SR_VFPU_COMPUTE;
     }
     if (op == 0x19 && sub == 1) {  /* vdot */
@@ -1051,8 +1050,8 @@ int sr_vfpu_interp(CpuState *s, uint32_t w) {
         sr_vread(a, s, si, n, s->vfpuCtrl[0]);
         sr_vfpu_scalar_read(b, s, sc[0], n, s->vfpuCtrl[1]);
         for (int i = 0; i < n; i++) d[i] = sr_vfpu_mul(a[i], b[i]);
-        VFPU_NAN("vscl.s", d, n, a, n, b, n);
         sr_vfpu_zero_outside(d, n, s->vfpuCtrl[0], SR_VFPU_PFX_ID);
+        VFPU_NAN("vscl.s", d, n, a, n, b, n);
         sr_vwrite(s, di, d, n, s->vfpuCtrl[2]); eat_prefix(s); return SR_VFPU_COMPUTE;
     }
 
