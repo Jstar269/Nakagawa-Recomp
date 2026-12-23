@@ -1008,6 +1008,40 @@ class LinuxInstallTests(unittest.TestCase):
                                     r"libSDL3\.so\.0 staging collision: libSDL3\.so\.0 is a directory"):
             stage()
 
+    def test_a_libcurl_beside_the_player_is_refused(self):
+        """#5169: the player's $ORIGIN run path finds a libcurl in bin/ before the host's, so neither the
+        manifest written at staging nor the release check (--verify-runtime-manifest) accepts one, whatever
+        it holds. A closure cannot reach one either: libcurl has no licence record to stage it under."""
+        dest = self.root / "install"
+        stage_install.stage_install(dest, self.player, repo=self.repo)
+        bin_dir = dest / "bin"
+        stage_runtime_dlls.verify_runtime_manifest(bin_dir)
+        curl = synthetic_elf(soname="libcurl.so.4", needed=("libc.so.6",))
+        for name, data in (("libcurl.so.4", curl), ("libcurl-gnutls.so.4", curl),
+                           ("libcurl.so.4.8.0", curl), ("LIBCURL.SO.4", b"not a library")):
+            with self.subTest(name=name):
+                (bin_dir / name).write_bytes(data)
+                for check in (stage_runtime_dlls.verify_runtime_manifest, stage_runtime_dlls.write_runtime_manifest):
+                    with self.assertRaisesRegex(stage_runtime_dlls.RuntimeManifestError,
+                                                rf"RUNTIME_HOST_ONLY_LIBRARY: {re.escape(name)} is in "):
+                        check(bin_dir)
+                (bin_dir / name).unlink()
+        self._link(bin_dir / "libcurl.so.4", self.libs / self.sdl3_file)
+        with self.assertRaisesRegex(stage_runtime_dlls.RuntimeManifestError, "RUNTIME_HOST_ONLY_LIBRARY"):
+            stage_runtime_dlls.verify_runtime_manifest(bin_dir)
+        (bin_dir / "libcurl.so.4").unlink()
+        # A companion whose name only starts like the library's is another file: a notice or a
+        # debug file is not a runtime binary, so both steps accept it as before.
+        for name in ("libcurl.so.4.LICENSE", "libcurl.so.txt", "libcurl.so.debug", "libcurl.software"):
+            with self.subTest(companion=name):
+                (bin_dir / name).write_text("companion\n", encoding="utf-8")
+                try:
+                    stage_runtime_dlls.write_runtime_manifest(bin_dir)
+                    stage_runtime_dlls.verify_runtime_manifest(bin_dir)
+                finally:
+                    (bin_dir / name).unlink()
+        stage_runtime_dlls.verify_runtime_manifest(bin_dir)
+
     def test_the_manifest_records_each_elf_file_by_its_own_kind(self):
         """Verification checks an ELF entry's recorded kind against the file's DT_SONAME, refuses a kind no
         binary has, and a damaged ELF file is a named manifest error."""
