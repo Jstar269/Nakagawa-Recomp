@@ -601,6 +601,9 @@ typedef struct UtilityDialog {
     unsigned work_started : 1;
     unsigned work_done : 1;
     unsigned aborted : 1;     /* sceUtilityMsgDialogAbort was accepted while visible */
+    unsigned default_answered : 1; /* message: buttonPressed holds the runtime's own answer */
+    uint32_t button_before;   /* what buttonPressed held before that answer */
+    unsigned updates;         /* Updates while RUNNING, counted up to UTILITY_ABORT_UPDATES */
     unsigned adhoc_pending : 1; /* netconf: an ad hoc action still runs (hle_net_netconf_adhoc_step) */
     int adhoc_action;         /* that action, and the step's phase */
     int adhoc_phase;

@@ -19352,6 +19352,17 @@ static int msg_dialog_run_to_finished(CpuState *cpu, uint32_t param) {
 /* sceUtilityMsgDialogAbort against pspautotests tests/utility/msgdialog/abort.expected (2ed7c9c5,
  * recorded on a PSP). Before this handler the NID was unknown and the title stopped on it. */
 #define NID_MSG_DIALOG_ABORT 0x4928bd96u
+/* Updates until the dialog leaves RUNNING for FINISHED; 0 when it does not within 20. */
+static unsigned msg_dialog_updates_to_finish(CpuState *cpu) {
+    for (unsigned n = 1u; n <= 20u; n++) {
+        if (utility_call(cpu, NID_MSG_DIALOG_UPDATE, 1u) != 0u) return 0u;
+        const uint32_t status = utility_status(cpu, NID_MSG_DIALOG_STATUS);
+        if (status == 3u) return n;
+        if (status != 2u) return 0u;
+    }
+    return 0u;
+}
+
 static void test_msg_dialog_abort_sequence(void) {
     CpuState cpu;
     sr_hle_init();
@@ -19359,6 +19370,7 @@ static void test_msg_dialog_abort_sequence(void) {
     expect(sr_hle_test_is_registered(NID_MSG_DIALOG_ABORT), "sceUtilityMsgDialogAbort is registered");
     expect(utility_call(&cpu, NID_MSG_DIALOG_ABORT, 0u) == 0x80110005u, "Before init: 80110005");
     utility_param_block(UTILITY_MSG_PARAM_ADDR, 0x2c4u);
+    MEM_W32(UTILITY_MSG_PARAM_ADDR + 0x240u, 0x1337u);
     expect(utility_call(&cpu, NID_MSG_DIALOG_INIT, UTILITY_MSG_PARAM_ADDR) == 0u, "InitStart: 0");
     expect(utility_call(&cpu, NID_MSG_DIALOG_ABORT, 0u) == 0x80110001u, "During init: 80110001");
     expect(utility_status(&cpu, NID_MSG_DIALOG_STATUS) == 1u &&
@@ -19368,10 +19380,12 @@ static void test_msg_dialog_abort_sequence(void) {
     expect(utility_call(&cpu, NID_MSG_DIALOG_ABORT, 0u) == 0u, "Abort: 0");
     expect(utility_call(&cpu, NID_MSG_DIALOG_ABORT, 0u) == 0u, "Twice: 0");
     expect(utility_status(&cpu, NID_MSG_DIALOG_STATUS) == 2u, "GetStatus after Abort: 2");
-    expect(utility_call(&cpu, NID_MSG_DIALOG_UPDATE, 1u) == 0u, "Update after Abort: 0");
-    expect(utility_status(&cpu, NID_MSG_DIALOG_STATUS) == 3u, "GetStatus after that Update: 3");
+    expect(MEM_R32(UTILITY_MSG_PARAM_ADDR + 0x240u) == 0x1337u,
+           "Abort takes back the answer the runtime gave for nobody at the window");
+    expect(msg_dialog_updates_to_finish(&cpu) == 7u, "Updates after Abort: FINISHED at the dialog's 8th");
+    expect(MEM_R32(UTILITY_MSG_PARAM_ADDR + 0x240u) == 0x1337u, "no answer is written after the Abort");
     expect(MEM_R32(UTILITY_MSG_PARAM_ADDR + 0x1cu) == 2u,
-           "the aborted dialog finishes with result 2 (the PPSSPP reference value)");
+           "the aborted dialog finishes with common result 2 (this model's value, not PSP-measured)");
     expect(utility_call(&cpu, NID_MSG_DIALOG_ABORT, 0u) == 0x80110001u, "Third abort: 80110001");
     expect(utility_call(&cpu, NID_MSG_DIALOG_SHUTDOWN, 0u) == 0u, "ShutdownStart: 0");
     expect(utility_call(&cpu, NID_MSG_DIALOG_ABORT, 0u) == 0x80110001u, "During shutdown: 80110001");
@@ -19395,8 +19409,7 @@ static void test_msg_dialog_abort_without_update(void) {
     expect(utility_call(&cpu, NID_MSG_DIALOG_ABORT, 0) == 0u && utility_call(&cpu, NID_MSG_DIALOG_ABORT, 0) == 0u,
            "repeated abort accepted while running");
     expect(utility_status(&cpu, NID_MSG_DIALOG_STATUS) == 2u &&
-           utility_call(&cpu, NID_MSG_DIALOG_UPDATE, 0) == 0u &&
-           utility_status(&cpu, NID_MSG_DIALOG_STATUS) == 3u, "update completes aborted dialog");
+           msg_dialog_updates_to_finish(&cpu) == 8u, "the 8th Update completes a dialog aborted before its first");
     expect(utility_call(&cpu, NID_MSG_DIALOG_ABORT, 0) == 0x80110001u, "abort after finish refused");
     expect(utility_call(&cpu, NID_MSG_DIALOG_SHUTDOWN, 0) == 0u &&
            utility_call(&cpu, NID_MSG_DIALOG_ABORT, 0) == 0x80110001u &&
@@ -19695,9 +19708,40 @@ static void test_msg_dialog_in_window(void) {
     expect(msg_ui_open(&cpu) == 2u && sr_msgdialog_overlay_active() &&
                utility_call(&cpu, NID_MSG_DIALOG_ABORT, 0u) == 0u && !sr_msgdialog_overlay_active(),
            "Abort closes the dialog the window shows");
-    expect(msg_ui_frame(&cpu, NK_PSP_BTN_CROSS_BIT) == 3u &&
+    expect(msg_ui_frame(&cpu, NK_PSP_BTN_CROSS_BIT) == 2u && !sr_msgdialog_overlay_active() &&
+               msg_dialog_updates_to_finish(&cpu) == 6u &&
                MEM_R32(UTILITY_MSG_PARAM_ADDR + 0x1cu) == 2u && msg_ui_pressed() == 0x5a5a5a5au,
            "the aborted dialog finishes with RESULT_ABORT and no answer, whatever is pressed after");
+    sr_hle_test_osk_slot_reset();
+
+    /* The rows of pspautotests tests/utility/dialog/abort.expected (5c8d925c). */
+    static const struct { unsigned before, after; } aborts[] = { {0u, 8u}, {2u, 6u}, {5u, 3u}, {10u, 1u} };
+    for (size_t i = 0; i < sizeof(aborts) / sizeof(aborts[0]); i++) {
+        char what[128];
+        msg_ui_block(0x2c4u, 0u, "Abort me.");
+        MEM_W32(UTILITY_MSG_PARAM_ADDR + 0x30u, 0x1337u);
+        int ready = utility_call(&cpu, NID_MSG_DIALOG_INIT, UTILITY_MSG_PARAM_ADDR) == 0u;
+        for (int frame = 0; frame < 4; frame++)
+            if (utility_status(&cpu, NID_MSG_DIALOG_STATUS) == 2u) break;
+        for (unsigned n = 0u; n < aborts[i].before; n++)
+            ready = ready && utility_call(&cpu, NID_MSG_DIALOG_UPDATE, 1u) == 0u;
+        snprintf(what, sizeof(what), "abort after %u Updates: FINISHED after %u more, result 0, button unchanged",
+                 aborts[i].before, aborts[i].after);
+        expect(ready && utility_call(&cpu, NID_MSG_DIALOG_ABORT, 0u) == 0u &&
+                   utility_status(&cpu, NID_MSG_DIALOG_STATUS) == 2u &&
+                   msg_dialog_updates_to_finish(&cpu) == aborts[i].after &&
+                   MEM_R32(UTILITY_MSG_PARAM_ADDR + 0x30u) == 0u && msg_ui_pressed() == 0x5a5a5a5au,
+               what);
+        sr_hle_test_osk_slot_reset();
+    }
+
+    /* A person's own answer stays when the title aborts before the Update that finishes. */
+    msg_ui_block(0x2c4u, 0x10u, "Keep mine.");
+    expect(msg_ui_open(&cpu) == 2u, "the question opens");
+    sr_dialog_ui_drawn(1);
+    expect(msg_ui_frame(&cpu, NK_PSP_BTN_CROSS_BIT) == 2u && msg_ui_pressed() == 1u &&
+               utility_call(&cpu, NID_MSG_DIALOG_ABORT, 0u) == 0u && msg_ui_pressed() == 1u,
+           "Abort keeps the answer a person already gave");
     sr_hle_test_osk_slot_reset();
 
     /* 9. A hidden, headless or automated run has nobody to ask: the default button answers at
@@ -69916,7 +69960,16 @@ static void test_scripted_input_reaches_a_starved_guest(void) {
     (void)starve_guest_read(&cpu);
     uint32_t v1 = starve_vcount(&cpu);
     uint32_t boundary = (v1 / 240u + 1u) * 240u;
-    if (boundary - v1 > 2u) starve_batch(boundary - 2u - v1);
+    if (boundary - v1 <= 2u) {
+        /* Too close to read a new sample before it: let this pulse come and go, then use the next. */
+        starve_batch(10u);
+        (void)starve_guest_read(&cpu);
+        starve_batch(1u);
+        (void)starve_guest_read(&cpu);
+        v1 = starve_vcount(&cpu);
+        boundary += 240u;
+    }
+    starve_batch(boundary - 2u - v1);
     (void)starve_guest_read(&cpu);
     starve_batch(10u);   /* VCOUNT boundary-2 -> boundary+8: vcount % 240 < 4 is never a tick */
     expect((starve_guest_read(&cpu) & CTRL_BTN_START) != 0u,

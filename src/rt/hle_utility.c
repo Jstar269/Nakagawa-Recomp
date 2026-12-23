@@ -609,9 +609,11 @@ static uint32_t h_DlgShutdown(CpuState *s) {
     if (getenv("SR_DLGLOG")) fprintf(stderr, "DlgShutdownStart\n");
     return 0;
 }
-/* The common-block result an aborted dialog finishes with (see utility_dialog_abort): UNMEASURED,
- * PPSSPP's value. */
+/* The common-block result an aborted dialog finishes with (see utility_dialog_abort): UNMEASURED.
+ * The name and number are from PPSSPP's Core/Dialog/PSPDialog.h. */
 #define UTILITY_DIALOG_RESULT_ABORT 2u
+/* The first Update at which an aborted message dialog can finish (see utility_dialog_abort). */
+#define UTILITY_ABORT_UPDATES 8u
 /* The common-block result of a dialog that ended without an answer (PSPSDK
  * PSP_UTILITY_DIALOG_RESULT_CANCEL). The OSK writes it for a parameter block it cannot use
  * (osk_collect); that a PSP answers such a block this way is UNMEASURED. */
@@ -640,6 +642,8 @@ static uint32_t utility_dialog_init(UtilityDialog *d, uint32_t param) {
     d->generation++;
     d->status = 1;
     d->work_started = d->work_done = d->aborted = d->adhoc_pending = 0;
+    d->default_answered = 0;
+    d->updates = 0;
     s_utility_step_vcount = sr_display_vcount();
     MEM_W32(param + 0x1c, 0);
     dialog_unlock();
@@ -724,6 +728,19 @@ static uint32_t msg_dialog_unshown_answer(uint32_t param, uint32_t param_size) {
         return 2u;
     }
     return msg_dialog_default_answer(options);
+}
+
+/* Write the answer nobody gave, and keep what the word held: an Abort takes the answer back. */
+static void msg_dialog_answer_unshown(UtilityDialog *d, uint32_t param, uint32_t param_size,
+                                      uint32_t generation) {
+    const uint32_t answer = msg_dialog_unshown_answer(param, param_size);
+    dialog_lock();
+    if (generation == d->generation && !d->aborted) {
+        d->button_before = MEM_R32(param + 0x240);
+        d->default_answered = 1;
+        MEM_W32(param + 0x240, answer);
+    }
+    dialog_unlock();
 }
 
 static int msg_dialog_open_session(uint32_t param, uint32_t param_size) {
@@ -940,10 +957,16 @@ static uint32_t utility_dialog_update(UtilityDialog *d) {
         dialog_unlock();
         return SCE_ERROR_UTILITY_INVALID_STATUS;
     }
+    if (d->status == 2 && d->updates < UTILITY_ABORT_UPDATES) d->updates++;
     if (d->status == 2 && d->aborted) {
-        /* An aborted dialog finishes on the next Update (sceUtilityMsgDialogAbort). */
-        d->status = 3;
-        if (d->param) MEM_W32(d->param + 0x1c, UTILITY_DIALOG_RESULT_ABORT);
+        /* It stays RUNNING, with no work and no answer, until its 8th Update. */
+        if (d->updates >= UTILITY_ABORT_UPDATES) {
+            d->status = 3;
+            if (d->param) {
+                MEM_W32(d->param + 0x1c, UTILITY_DIALOG_RESULT_ABORT);
+                MEM_W32(d->param + 0x30, 0);     /* the message dialog's own result word */
+            }
+        }
     } else if (d->status == 2 && !d->work_started) {
         d->work_started = 1;
         param = d->param;
@@ -987,8 +1010,10 @@ static uint32_t utility_dialog_update(UtilityDialog *d) {
         /* The gamedata notice has no answer to hand over: it finishes CANCELLED, nothing
          * installed, however it was closed. Its block has no buttonPressed. */
         const int notice = kind == UTILITY_GAMEDATA;
-        if (!notice && param_size >= 0x244u)
-            MEM_W32(param + 0x240, answer ? (uint32_t)answer : msg_dialog_unshown_answer(param, param_size));
+        if (!notice && param_size >= 0x244u) {
+            if (answer) MEM_W32(param + 0x240, (uint32_t)answer);
+            else msg_dialog_answer_unshown(d, param, param_size, generation);
+        }
         dialog_lock();
         if (generation == d->generation) {
             d->result = notice ? UTILITY_DIALOG_RESULT_CANCEL : 0u;
@@ -1031,7 +1056,7 @@ static uint32_t utility_dialog_update(UtilityDialog *d) {
             /* With a person at the window the dialog opens there and stays RUNNING: its answer
              * lands on a later Update (above). Otherwise the fallback answers now. */
             if (msg_dialog_open_session(param, param_size)) msg_waiting = 1;
-            else if (param_size >= 0x244u) MEM_W32(param + 0x240, msg_dialog_unshown_answer(param, param_size));
+            else if (param_size >= 0x244u) msg_dialog_answer_unshown(d, param, param_size, generation);
         }
     }
     if (param || adhoc) {
@@ -1096,10 +1121,15 @@ static uint32_t utility_dialog_shutdown(UtilityDialog *d) {
  * Abort, one during or after ShutdownStart, and one after the dialog is back to NONE all return
  * 0x80110001. Here the slot keeps its last type after a shutdown, so "never started" is the slot
  * held by no message dialog (WRONG_TYPE) and every other state but RUNNING is INVALID_STATUS.
- * The result an aborted dialog writes to the common block is not in the capture: it is
- * SCE_UTILITY_DIALOG_RESULT_ABORT (2) as PPSSPP Core/Dialog writes it (a behaviour reference, not
- * a PSP measurement). An answer this model already wrote at the dialog's first Update (the default
- * button, utility_dialog_update) stays; what buttonPressed holds after an abort is not measured.
+ * tests/utility/dialog/abort.expected (5c8d925c) adds when it finishes: at the dialog's 8th Update
+ * when the Abort came earlier, on the next Update when it came later, with 0 in the dialog's own
+ * result word (+0x30) and buttonPressed unchanged. (Its source notes 6 Updates, not 8, with an
+ * Update only every other vblank; that is not recorded and not modelled.) So an answer the runtime
+ * wrote for nobody at the window (msg_dialog_answer_unshown) is taken back; one a person gave
+ * before the Abort stays, which is UNMEASURED.
+ * Neither capture prints the common result (+0x1c), so it is UNMEASURED. This model writes 2, which
+ * PPSSPP's Core/Dialog/PSPDialog.h names SCE_UTILITY_DIALOG_RESULT_ABORT; PPSSPP's message dialog
+ * sets no common result on an abort (PSPMsgDialog.cpp, the same at 3bc60270 and v2.0).
  * An abort while the window shows the dialog closes it there and writes no answer (#3389). */
 static uint32_t utility_dialog_abort(UtilityDialog *d) {
     dialog_lock();
@@ -1113,8 +1143,12 @@ static uint32_t utility_dialog_abort(UtilityDialog *d) {
         return SCE_ERROR_UTILITY_INVALID_STATUS;
     }
     d->aborted = 1;
+    if (d->default_answered) {
+        d->default_answered = 0;
+        MEM_W32(d->param + 0x240, d->button_before);
+    }
     dialog_unlock();
-    /* The aborted dialog finishes on its next Update; the request a person was answering is
+    /* The aborted dialog finishes on a later Update; the request a person was answering is
      * closed now, so its answer is discarded. */
     if (d->kind == UTILITY_MSG) sr_msgdialog_overlay_abandon();
     return 0;
