@@ -900,6 +900,7 @@ class BundleTests(unittest.TestCase):
         self.assertEqual(read(1, 8, 80), "plugged in, 80% charged")
         self.assertEqual(read(0, 1, 54), "on battery, 54% charged")
         self.assertEqual(read(1, 128, 255), "plugged in")       # a desktop has no battery
+        self.assertEqual(read(1, 128, 0), "plugged in")         # and its percentage says nothing
         self.assertEqual(read(0, 255, 255), "on battery")
         self.assertEqual(read(255, 255, 255), "unknown")
         self.assertEqual(read(1, 8, 80, answered=0), "unknown")
@@ -919,6 +920,19 @@ class BundleTests(unittest.TestCase):
                               BAT0={**battery, "status": "Charging"}), "plugged in, 54% charged")
         self.assertEqual(read(BAT0=battery), "on battery, 54% charged")
         self.assertEqual(read(mouse={**battery, "scope": "Device"}), "unknown")
+        # A desktop's empty USB-C port is an offline supply, and that proves no battery.
+        port = {"type": "USB", "online": "0"}
+        self.assertEqual(read(ucsi=port), "unknown")
+        self.assertEqual(read(ucsi=port, mouse={**battery, "scope": "Device"}), "unknown")
+        self.assertEqual(read(ucsi=port, BAT0={**battery, "status": "Full"}), "unknown")
+        self.assertEqual(read(ucsi=port, BAT0={**battery, "status": "Charging"}), "plugged in, 54% charged")
+        self.assertEqual(read(AC={"type": "Mains", "online": "1"}, ucsi=port, BAT0=battery),
+                         "plugged in, 54% charged")
+        self.assertEqual(read(BAT0={**battery, "status": "Full"}), "plugged in, 54% charged")
+        self.assertEqual(read(BAT0={**battery, "status": "Unknown"}), "unknown")
+        # Two batteries, used one after the other.
+        self.assertEqual(read(BAT0={**battery, "status": "Not charging"}, BAT1=battery),
+                         "on battery, 54% charged")
         self.assertEqual(read(), "unknown")
 
     def test_windows_refresh_rates_read_the_documented_structures(self) -> None:

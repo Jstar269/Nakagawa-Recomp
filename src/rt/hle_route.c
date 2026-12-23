@@ -2258,6 +2258,7 @@ static const char *debug_watch(char **tokens, int count) {
         return "expected watch <address> <length>";
     int moved = sr_watch_repoint(address, length);
     if (moved == 0) return "no watch is armed: start the run with SR_WATCH";
+    if (moved == -2) return "SR_FLIGHT records the watch, and a recording holds one range";
     if (moved < 0) return "the watch cannot hold that range";
     fprintf(s_debug_cmd.log, "  the watch covers 0x%08x to 0x%08llx\n", (unsigned)address,
             (unsigned long long)address + length);

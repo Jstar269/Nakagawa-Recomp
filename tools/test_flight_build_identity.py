@@ -877,6 +877,12 @@ int main(int argc, char **argv) {
         draw(0x08900000u, 5u);
         sr_flight_record(SR_FLIGHT_CLASS_PRESENT, SR_FLIGHT_KIND_PRESENT_SET_FRAMEBUF,
                          0x04000000u, 3u, 512u, 1u);
+    } else if (strcmp(scenario, "repoint") == 0) {
+        /* While the watch class records, the watch stays where it was. */
+        int moved = sr_watch_repoint(0x08a00100u, 8u);
+        watch(0x08800100u, 0x08a00000u, 0x11u, 1u, 0u, 1);
+        watch(0x08800104u, 0x08a00100u, 0x22u, 1u, 0u, 1);
+        printf("moved=%d\n", moved);
     } else if (strcmp(scenario, "watch") == 0) {
         watch(0x08800100u, 0x08a00000u, 0x11223344u, 4u, 0u, 1); /* first write */
         watch(0x08800104u, 0x08a00000u, 0x11223344u, 4u, 0x11223344u, 1); /* same bytes: nothing */
@@ -939,7 +945,7 @@ class RecorderTriggerModeTests(unittest.TestCase):
         cls._scratch.cleanup()
 
     def _run(self, scenario, flight, trigger=None, watch=None, *, name="baseline",
-             tag=None):
+             tag=None, output=None):
         bundle_path = self.tmp / f"{tag or scenario}-{name}.json"
         if bundle_path.exists():
             bundle_path.unlink()
@@ -953,6 +959,8 @@ class RecorderTriggerModeTests(unittest.TestCase):
         result = subprocess.run([str(self.executables[name]), scenario], cwd=self.tmp, env=env,
                                 capture_output=True, text=True, timeout=RUN_TIMEOUT_S, check=False)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        if output is not None:
+            self.assertEqual(result.stdout, output)
         bundle = (json.loads(bundle_path.read_text(encoding="utf-8"))
                   if bundle_path.exists() else None)
         return bundle, bundle_path, result.stderr
@@ -1015,6 +1023,14 @@ class RecorderTriggerModeTests(unittest.TestCase):
         self.assertEqual(lines[3],
                          "SR_WATCH: pc=0x08800110 addr=0x08a00006 val=0xaabbccdd width=4 vblank=0"
                          " ra=none sp=none thread=0x00000000 old=0x00000000")
+
+    def test_a_recorded_watch_does_not_move(self):
+        """A bundle names one range for all its watch events (#2809)."""
+        bundle, _, _ = self._run("repoint", "watch;16", watch="0x08a00000:8", output="moved=-2\n")
+        flight_diff.validate_bundle(bundle)
+        self.assertEqual(bundle["recorder"]["watch_range"], {"address": 0x08A00000, "length": 8})
+        self.assertEqual([event["arg0"] for event in bundle["events"]], [0x08800100])
+        self._run("repoint", "hle;16", watch="0x08a00000:8", output="moved=1\n")
 
     def test_watch_mode_fires_at_the_first_change_and_checkpoint_at_a_later_one(self):
         first, _, _ = self._run("watch", "watch;16", "watch", "0x08a00000:8", tag="watch-first")

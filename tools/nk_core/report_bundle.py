@@ -586,22 +586,26 @@ def _linux_power(supplies: Path) -> str:
             return ""
 
     online: list[bool] = []
-    discharging: list[bool] = []
+    batteries: set[str] = set()
     percent: int | None = None
     for supply in sorted(supplies.iterdir()):
         if value(supply, "scope") == "Device":
             continue
         kind = value(supply, "type")
         if kind == "Battery":
-            discharging.append(value(supply, "status") == "Discharging")
+            batteries.add(value(supply, "status"))
             capacity = value(supply, "capacity")
             if percent is None and capacity.isdecimal() and int(capacity) <= 100:
                 percent = int(capacity)
         elif kind in ("Mains", "USB") and value(supply, "online") in ("0", "1"):
             online.append(value(supply, "online") != "0")
-    if online:
-        return _power_text(any(online), percent)
-    return _power_text(not any(discharging) if discharging else None, percent)
+    # A supply that is offline proves no battery: a desktop's empty USB-C port is one too.
+    if any(online):
+        return _power_text(True, percent)
+    if "Discharging" in batteries:
+        return _power_text(False, percent)
+    charged = {"Charging"} if online else {"Charging", "Full", "Not charging"}
+    return _power_text(True if batteries & charged else None, percent)
 
 
 def _power_state() -> str:

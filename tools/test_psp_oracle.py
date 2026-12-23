@@ -5916,6 +5916,65 @@ class ProbeInspectionTests(unittest.TestCase):
                 problems = self.refused(self.module((*self.CODE[:-2], *extra, *self.CODE[-2:])))
                 self.assertIn(f"absolute stores: {address}: reviewed 0, found 1", problems)
 
+    def test_an_extra_store_is_found_on_every_path(self) -> None:
+        """The constant is set before a branch, and the store stands after code that left early."""
+        base = 0x100 + 4 * len(self.CODE[:-2])
+
+        def absolute(target: int) -> int:
+            return 0x08000000 | base + 4 * target >> 2
+
+        for name, extra in (
+            ("after an early return",
+             (0x14800003, 0x3C02BC10,              # bnez a0, +4; lui v0, 0xbc10 (delay slot)
+              0x03E00008, 0x00000000,              # jr ra; nop
+              0xAC450050)),                        # sw a1, 0x50(v0)
+            ("in an else",
+             (0x3C02BC10, 0x10800003, 0x00000000,  # lui v0; beqz a0, +5
+              absolute(6), 0x00000000,             # j +6; nop
+              0xAC450050)),                        # sw a1, 0x50(v0)
+            ("where only one of two paths sets it",
+             (0x8C820000, 0x10800002, 0x00000000,  # lw v0, 0(a0); beqz a0, +4
+              0x3C02BC10,                          # lui v0, 0xbc10
+              0xAC450050)),                        # sw a1, 0x50(v0)
+            ("in a loop whose test stands below it",
+             (0x3C02BC10, absolute(4), 0x00000000,  # lui v0; j +4
+              0xAC450050,                          # sw a1, 0x50(v0)
+              0x1480FFFE, 0x00000000)),            # bnez a0, +3
+            ("before the delay slot of a branch likely changes it",
+             (0x3C02BC10, 0x50800002, 0x3C020000,  # lui v0; beqzl a0, +4; lui v0, 0 (only when taken)
+              0xAC450050)),                        # sw a1, 0x50(v0)
+            ("by a conditional move",
+             (0x8C820000, 0x3C03BC10, 0x0064100B,  # lw v0, 0(a0); lui v1; movn v0, v1, a0
+              0xAC450050)),                        # sw a1, 0x50(v0)
+        ):
+            with self.subTest(name):
+                problems = self.refused(self.module((*self.CODE[:-2], *extra, *self.CODE[-2:])))
+                self.assertIn("absolute stores: 4@0xbc100050: reviewed 0, found 1", problems)
+
+    def test_a_switch_keeps_what_its_function_set(self) -> None:
+        """The module's data names the case after ``jr v1``; the next function is out of reach."""
+        case = (0x3C02BC10, 0x00600008, 0x00000000,   # lui v0, 0xbc10; jr v1; nop
+                0xAC450050, 0x03E00008, 0x00000000)   # sw a1, 0x50(v0); jr ra; nop
+        code = dict(zip(range(0x100, 0x200, 4), case, strict=False))
+        stores = user_mode_imports._absolute_stores
+        self.assertEqual(stores(code, set(), {0x10C}), ["4@0xbc100050"])
+        self.assertEqual(stores(code, set(), set()), [])
+        called = {**code, 0x118: 0x0C000043, 0x11C: 0}   # jal 0x10c: another function starts there
+        self.assertEqual(stores(called, set(), {0x10C}), [])
+
+    def test_a_jump_table_is_read_from_the_relocations(self) -> None:
+        sections = [(1, 2, 0x18000, struct.pack("<2I", 7, 0x10C)),
+                    (0x700000A0, 0, 0, struct.pack("<6I", 0x18004, 2, 0x100, 5, 0x104, 6))]
+        self.assertEqual(user_mode_imports._relocations(sections), ({0x100, 0x104}, {0x10C}))
+
+    def test_a_pointer_that_walks_in_a_loop_ends_as_more(self) -> None:
+        loop = (0x3C02BC10, 0xAC450000, 0x1480FFFE, 0x24420004)   # sw a1, 0(v0); bnez a0; addiu v0, 4
+        stores = user_mode_imports._absolute_stores(dict(zip(range(0x100, 0x110, 4), loop, strict=True)),
+                                                    set(), set())
+        self.assertIn("4@0xbc100000", stores)
+        self.assertIn("4@more", stores)
+        self.assertLessEqual(len(stores), user_mode_imports.MAX_CONSTANTS + 1)
+
     def test_a_register_that_a_call_may_change_is_no_known_address(self) -> None:
         code = (*self.CODE[:-2], 0x3C084400, 0x0C000040, 0x00000000, 0xAD090020, *self.CODE[-2:])
         self.assertEqual(self.refused(self.module(code)), [])
@@ -5942,6 +6001,16 @@ class ProbeInspectionTests(unittest.TestCase):
     def test_a_stale_build_and_a_cut_module_are_refused(self) -> None:
         self.assertEqual(self.refused(self.module(), "b" * 40),
                          [f"it was built from commit {self.COMMIT}, not {'b' * 40}"])
+        log, record, _commit = self.STRINGS
+        for stamp, problem in (
+            ("0" * 40, "it does not name the commit it was built from"),
+            ("no commit", "it does not name the commit it was built from"),
+            ("b" * 8, f"it was built from commit {'b' * 8}, not {self.COMMIT}"),
+            (self.COMMIT[:8], None),              # the older probes hold the short form
+        ):
+            with self.subTest(stamp=stamp):
+                self.assertEqual(self.refused(self.module(strings=(log, record, stamp))),
+                                 [problem] if problem else [])
         data = self.module()
         for size in (0, 40, len(data) // 2, len(data) - 1):
             with self.subTest(size=size):

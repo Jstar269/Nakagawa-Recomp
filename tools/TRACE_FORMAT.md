@@ -159,6 +159,13 @@ return. One that nobody wrote holds an old value, which differs between two corr
 does not say how many arguments a function takes, so a scratch write to an argument register just
 before a call is still reported: read the function before calling it a fault.
 
+A call that one side runs in the host has no step inside the function: the trace goes on at the
+instruction after the call. Its entry is still compared, with the address taken from the call. What
+the other side entered inside that call has no counterpart, so it is passed over up to the return
+and counted on a `NOT COMPARED` line. This needs the host side to leave no steps at all: when its
+routine calls back into guest code, that callback is reported as a different function. A call
+through a register that the trace never showed is compared without its address.
+
 `--ignore` leaves out registers that differ by design, such as `r29` when the two sides place the
 stack differently. Values that one trace never showed are counted on a `NOT COMPARED` line. The exit
 status is 0 when every entry agrees, 1 at the first difference, and 2 for a malformed trace or a

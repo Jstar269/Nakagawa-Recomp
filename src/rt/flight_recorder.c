@@ -818,10 +818,9 @@ int sr_flight_replay_divergence(SrFlightMark *at) {
 int sr_watch_repoint(uint32_t addr, uint32_t length) {
     if (!g_sr_watch_enabled) return 0;
     if (length == 0u || (uint64_t)addr + length > UINT32_MAX + 1ULL) return -1;
-    if ((s_flight_classes & SR_FLIGHT_CLASS_WATCH) && length > SR_FLIGHT_WATCH_SHADOW_MAX) return -1;
+    if (s_flight_classes & SR_FLIGHT_CLASS_WATCH) return -2;
     s_watch_start = addr;
     s_watch_end = s_watch_start + length;
-    memset(s_watch_known, 0, sizeof s_watch_known);   /* the shadow described the old range */
     fprintf(stderr, "SR_WATCH: armed addr=0x%08" PRIx32 " len=0x%" PRIx32 "\n", addr, length);
     return 1;
 }

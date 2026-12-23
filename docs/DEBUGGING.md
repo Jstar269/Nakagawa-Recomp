@@ -2251,7 +2251,7 @@ $env:SR_DEBUG_COMMANDS = 'debug-commands.txt'
 | `compare <same, changed, less, greater or value>` | Reads the last find's range again and keeps only the matches that did that since the last `find` or `compare`, or that now equal the value. |
 | `peek <type> <address> [<count>]` | Shows up to 256 values. |
 | `dump <address> <length> <name>` | Writes the bytes to `logs/debug-<name>.bin`. An existing dump is never overwritten. |
-| `watch <address> <length>` | Moves an armed `SR_WATCH` to another range. It does not arm one: start the run with `SR_WATCH`. |
+| `watch <address> <length>` | Moves an armed `SR_WATCH` to another range. It does not arm one: start the run with `SR_WATCH`. While `SR_FLIGHT` records its `watch` class the range stays, because a recording holds one range. |
 
 The types are those of the sampler above, and `#` starts a comment. So a counter that nobody has an
 address for takes a `find u16 any ...`, then a `compare greater` after each time it went up, until few

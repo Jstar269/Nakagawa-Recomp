@@ -2448,8 +2448,14 @@ class PsplinkCampaignRunner:
                 _validate_model_code_expectation(device_model_raw_value, self.model_code)
                 canonical = _canonicalize_psp(host0_record_text, metadata_args)
                 canonical_parsed = parse_case_records(canonical)
+                # The canonical line leaves out ``fixture``, so the first reader's own view of the
+                # record answers for it.
+                read_metadata = canonical_parsed.metadata_dict()
+                read_fixture = host0_parsed.metadata_dict().get("fixture")
+                if read_fixture is not None:
+                    read_metadata.setdefault("fixture", read_fixture)
                 for problem in raw_record_disagreements(
-                    host0_record_text, canonical_parsed.metadata, canonical_parsed.results
+                    host0_record_text, read_metadata.items(), canonical_parsed.results
                 ):
                     disqualify(f"the second reader of the raw record disagrees: {problem}")
                 parsed_ok = bool(canonical_parsed.results) and all(

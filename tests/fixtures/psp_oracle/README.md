@@ -75,8 +75,8 @@ A probe is reviewed as source, but the PSP runs the PRX the toolchain made from 
 without running it and compares its imports, unusual instructions, stores to constant addresses
 outside the module, device paths and record lines with a reviewed build (`probe_inspections` in
 [`manifest.json`](../../../tools/psp_oracle/manifest.json)). `run_psplink.py` does this for every campaign
-PRX before it connects to the PSP and refuses the whole campaign when one differs, is cut short or
-was built from another commit. Its report names each case's result under `probe_inspections`:
+PRX before it connects to the PSP and refuses the whole campaign when one differs, is cut short, was
+built from another commit or names none. Its report names each case's result under `probe_inspections`:
 `MATCHED`, or `NOT_RUN` for a case with no reviewed build yet, which loads as before.
 
 To add a case, or after a change that is meant to alter one, build it, record it and read the
@@ -87,8 +87,11 @@ python tools/psp_oracle/user_mode_imports.py --inspect <case> --write <path to t
 git diff tools/psp_oracle/manifest.json
 ```
 
-It follows constant addresses only. A store through a pointer from memory, or a path put together at
-run time, is not seen, so the import list and the source review still matter. A helper PRX that a
+It follows constant addresses along every path through a function. The small ones it lists
+(`4@0x00000008`) come from the C library, where a register holds NULL or a number on one path and a
+pointer on another; `more` stands for a pointer that takes more values than are listed, as in a loop.
+A store through a pointer from memory or from a caller, or a path put together at run time, is not
+seen, so the import list and the source review still matter. A helper PRX that a
 probe loads by itself is not checked.
 
 After a run, the runner reads the raw host0 record a second time (`raw_record_disagreements` in

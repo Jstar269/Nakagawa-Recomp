@@ -4863,6 +4863,10 @@ static void test_debug_commands(void) {
     /* A shorter file was replaced: it is read from its start. */
     debug_commands_add(path, "wb", "peek u32 0x09018704\n");
     sr_hle_test_debug_commands_vblank(9u);
+    /* In a game the vblank tick reads the file. */
+    debug_commands_add(path, "ab", "peek u32 0x09018710\n");
+    sr_display_advance_vcount(1u);
+    sr_vblank_tick();
     sr_hle_test_debug_commands_reset();
     hle_test_setenv("SR_DEBUG_COMMANDS", "");
     sr_hle_test_debug_commands_vblank(10u);          /* off again: reads and writes nothing */
@@ -4895,6 +4899,7 @@ static void test_debug_commands(void) {
         "  error: unknown command; expected find, compare, peek, dump or watch\n",
         "vblank 7: a line was not run\n  error: it is longer than 255 characters or not plain ASCII text\n"
         "vblank 9: peek u32 0x09018704\n  0x09018704 u32 100 0x00000064\n",
+        ": peek u32 0x09018710\n  0x09018710 u32 4.2949672e+09 0xffffff9c\n",
     };
     for (size_t i = 0; i < sizeof expected / sizeof expected[0]; i++)
         if (!strstr(text, expected[i])) {

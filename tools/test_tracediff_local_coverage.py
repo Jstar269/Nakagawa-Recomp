@@ -272,6 +272,88 @@ class FunctionEntryDiffTests(unittest.TestCase):
         self.assertIn("function entry 1", output)
         self.assertIn("r4 A=0x00000063 B=0x00000001", output)
 
+    def test_a_rewrite_that_neither_trace_lists_still_counts(self):
+        """The callee left another scratch value in $a0 on each side, and both sides then wrote $a0
+        its own value again. Neither trace lists a change, so only the instruction word tells."""
+        def side(scratch):
+            steps = self.changed(3, "r4=0x00000063", f"r4=0x{scratch:08x}")
+            steps[7] = "pc=0x08900010 op=0x8fa40000"   # lw a0, 0(sp)
+            return steps
+
+        rc, output = self.run_pair(side(0x63), side(0x64))
+        self.assertEqual(rc, 1, output)
+        self.assertIn("function entry 1", output)
+        self.assertIn("r4 A=0x00000063 B=0x00000064", output)
+
+    # The same calls, with the first callee calling 0x08900300 and then itself once.
+    NESTED = (
+        *STEPS[:3],
+        "pc=0x08900100 op=0x0e2400c0 r31=0x08900108",   # jal 0x08900300
+        "pc=0x08900104 op=0x24120009 r18=0x00000009",   # addiu s2, zero, 9 (delay slot)
+        "pc=0x08900300 op=0x03e00008",
+        "pc=0x08900304 op=0x00000000",
+        "pc=0x08900108 op=0x0e240040 r31=0x08900110",   # jal 0x08900100
+        "pc=0x0890010c op=0x00000000",
+        "pc=0x08900100 op=0x03e00008",
+        "pc=0x08900104 op=0x24120005 r18=0x00000005",
+        "pc=0x08900110 op=0x03e00008 r31=0x0890000c",
+        "pc=0x08900114 op=0x00000000",
+        *STEPS[6:],
+    )
+    HOSTED = (*STEPS[:3], *STEPS[6:])   # the host runs the first call: no step inside it
+
+    def test_a_call_that_one_side_runs_in_the_host_is_compared_at_its_entry(self):
+        for a, b in ((self.NESTED, self.HOSTED), (self.HOSTED, self.NESTED)):
+            rc, output = self.run_pair(a, b)
+            self.assertEqual((rc, output), (
+                0, "NOT COMPARED: what ran inside 1 call(s) that only one trace stepped into\n"
+                   "OK: 2 function entries agree\n"))
+        # Both in the host: still an entry on each side.
+        rc, output = self.run_pair(self.HOSTED, self.HOSTED)
+        self.assertEqual((rc, output), (0, "OK: 2 function entries agree\n"))
+
+    def test_a_fault_at_or_after_a_hosted_call_is_reported(self):
+        hosted = list(self.HOSTED)
+        hosted[2] = hosted[2].replace("r4=0x00000007", "r4=0x00000008")
+        rc, output = self.run_pair(self.NESTED, hosted)
+        self.assertEqual(rc, 1, output)
+        self.assertIn("function entry 0 (A step 3, B step 3), pc 0x08900100: "
+                      "r4 A=0x00000007 B=0x00000008", output)
+        # The host returned with another $s2, which the next function sees.
+        hosted = list(self.HOSTED)
+        hosted[3] += " r18=0x00000006"
+        rc, output = self.run_pair(self.NESTED, hosted)
+        self.assertEqual(rc, 1, output)
+        self.assertIn("function entry 1 (A step 15, B step 5), pc 0x08900100: "
+                      "r18 A=0x00000005 B=0x00000006", output)
+        # A different function was called.
+        hosted = list(self.HOSTED)
+        hosted[1] = hosted[1].replace("0x0e240040", "0x0e240080")
+        rc, output = self.run_pair(self.NESTED, hosted)
+        self.assertEqual(rc, 1, output)
+        self.assertIn("A enters 0x08900100, B enters 0x08900200", output)
+
+    def test_a_hosted_call_through_a_register_takes_its_address_from_the_trace(self):
+        def through_t9(steps, shown):
+            steps = list(steps)
+            steps[1] = "pc=0x08900004 op=0x0320f809 r31=0x0890000c" + shown   # jalr t9
+            return steps
+
+        stepped = through_t9(self.STEPS, "")
+        for shown, wanted in (("", 0), (" r25=0x08900100", 0), (" r25=0x08900200", 1)):
+            hosted = through_t9(self.HOSTED, "")
+            hosted[0] += shown
+            rc, output = self.run_pair(stepped, hosted)
+            self.assertEqual(rc, wanted, output)
+        self.assertIn("B enters 0x08900200", output)
+
+    def test_a_conditional_call_that_is_not_taken_enters_nothing(self):
+        steps = list(self.STEPS)
+        steps[0:0] = ["pc=0x088ffff8 op=0x04500041 r31=0x08900000",   # bltzal v0, not taken
+                      "pc=0x088ffffc op=0x00000000"]
+        rc, output = self.run_pair(steps, steps)
+        self.assertEqual((rc, output), (0, "OK: 2 function entries agree\n"))
+
     def test_a_different_callee_and_a_short_trace_are_reported(self):
         other = self.changed(8, "pc=0x08900100", "pc=0x08900200")
         rc, output = self.run_pair(self.STEPS, other)

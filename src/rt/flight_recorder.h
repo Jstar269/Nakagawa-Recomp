@@ -330,8 +330,9 @@ int sr_watch_last_hit(SrWatchHit *out);
 typedef uint32_t (*SrWatchThreadSource)(void);
 void sr_watch_set_thread_source(SrWatchThreadSource source);
 /* Moves an armed SR_WATCH to another range (SR_DEBUG_COMMANDS, #2809). Returns 1, 0 when no
- * watch is armed, or -1 when the range is empty, leaves the 32-bit address space, or is longer
- * than a recording watch class can hold; the watch then stays where it was. */
+ * watch is armed, -1 when the range is empty or leaves the 32-bit address space, or -2 when the
+ * SR_FLIGHT watch class records it, because a bundle names one range for all its events. The
+ * watch stays where it was unless the result is 1. */
 int sr_watch_repoint(uint32_t addr, uint32_t length);
 
 void sr_flight_init(void);

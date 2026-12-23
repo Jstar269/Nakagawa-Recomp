@@ -23,6 +23,7 @@
 
 import re
 import sys
+from typing import NamedTuple
 
 
 HARDWARE_TRACE_MAX_STEPS = 1_000_000
@@ -705,22 +706,46 @@ def _written_register(op):
     return f"r{number}" if number else None
 
 
+def _branch_and_link(op):
+    return op >> 26 == 1 and op >> 16 & 31 in (16, 17, 18, 19)
+
+
 def _is_call(op):
-    return (op >> 26 == 3 or (op >> 26 == 0 and op & 63 == 9)
-            or (op >> 26 == 1 and op >> 16 & 31 in (16, 17, 18, 19)))
+    return op >> 26 == 3 or (op >> 26 == 0 and op & 63 == 9) or _branch_and_link(op)
+
+
+def _call_target(pc, op, values):
+    """The address a call at ``pc`` enters, or None when the trace never showed its register."""
+    if op >> 26 == 3:
+        return (pc + 4) & 0xF0000000 | (op & 0x03FFFFFF) << 2
+    if op >> 26 == 0:
+        shown = values.get(f"r{op >> 21 & 31}")
+        return None if shown is None else int(shown, 16)
+    return (pc + 4 + (((op & 0xFFFF) ^ 0x8000) - 0x8000) * 4) & 0xFFFFFFFF
+
+
+class FunctionEntry(NamedTuple):
+    step: int
+    pc: int | None      # None: a hosted call through a register the trace never showed
+    values: dict[str, str]
+    written: frozenset[str]
+    depth: int          # how many calls the trace is inside
+    hosted: bool        # the host ran the call: the next step is the one after it
 
 
 def function_entries(path):
-    """Yield (step, pc, values, written) for each function a trace's calls enter.
+    """Yield a FunctionEntry for each function a trace's calls enter.
 
     ``values`` holds the registers the trace has shown so far, ``written`` the registers written
     since the last call or return. The trace is read as a stream, so its length costs no memory.
-    An instruction that a call reaches at its own return address reads the PC and enters nothing.
+    A call whose own target is its return address reads the PC and enters nothing, and neither does
+    a conditional one that is not taken.
     """
     values = {}
     written = set()
+    returns = []     # the return address of each call the trace is inside
     header = False
-    transfer = None  # (pc of the jump, whether it is a call), until its delay slot has run
+    transfer = None  # (pc, op, a call's target) of the last jump, until its delay slot has run
     try:
         handle = open(path, "r", encoding="utf-8")
     except OSError as exc:
@@ -740,11 +765,21 @@ def function_entries(path):
             except ValueError:
                 _local_error(path, lineno, "pc and op must be hexadecimal words")
             if transfer is not None and pc != transfer[0] + 4:
-                source, is_call = transfer
+                source, jump, target = transfer
                 transfer = None
-                if is_call and pc != source + 8:
-                    yield step, pc, dict(values), frozenset(written)
-                if not is_call or pc != source + 8:
+                if not _is_call(jump):
+                    if pc in returns:
+                        while returns.pop() != pc:
+                            pass
+                        written.clear()
+                    elif jump == JR_RA:
+                        written.clear()
+                elif pc != source + 8:
+                    yield FunctionEntry(step, pc, dict(values), frozenset(written), len(returns), False)
+                    returns.append(source + 8)
+                    written.clear()
+                elif target != pc and (not _branch_and_link(jump) or jump >> 16 == 0x0411):
+                    yield FunctionEntry(step, target, dict(values), frozenset(written), len(returns), True)
                     written.clear()
             values.update((name, value.lower()) for name, value in writes.items()
                           if not name.startswith("m"))
@@ -752,50 +787,67 @@ def function_entries(path):
             register = _written_register(op)
             if register is not None:
                 written.add(register)
-            if _is_call(op) or op == JR_RA:
-                transfer = (pc, op != JR_RA)
+            if _is_call(op):
+                transfer = (pc, op, _call_target(pc, op, values))
+            elif op >> 26 == 0 and op & 63 == 8:
+                transfer = (pc, op, None)
     if not header:
         _local_error(path, None, "missing required '# psp-recomp trace' identity header")
+
+
+def _after_call(entries, call):
+    """The first entry after ``call`` returned."""
+    return next((entry for entry in entries if entry.depth <= call.depth), None)
 
 
 def function_entry_diff(path_a, path_b, ignore=()):
     """Compare two traces at their function entries only (#2809).
 
-    Returns (entries, unshown, detail): the number of entries that agreed, the number of register
-    values that could not be compared because one trace never showed them, and the first
-    difference or None. A preserved register is always compared. An argument register is compared
-    only when either trace wrote it since the last call or return: a caller leaves the ones its
-    call does not use as they were, so a difference there is stale and says nothing.
+    Returns (entries, unshown, hosted, detail): the number of entries that agreed, the number of
+    register values that could not be compared because one trace never showed them, the number of
+    calls that only one trace stepped into, and the first difference or None. A preserved register
+    is always compared. An argument register is compared only when either trace wrote it since the
+    last call or return: a caller leaves the ones its call does not use as they were, so a
+    difference there is stale and says nothing. When one side ran a call in the host, what the
+    other side entered inside that call has nothing to be compared with and is passed over.
     """
+    def name_of(entry):
+        return "an address the trace does not show" if entry.pc is None else f"0x{entry.pc:08x}"
+
     entries_a, entries_b = function_entries(path_a), function_entries(path_b)
-    count = unshown = 0
+    a, b = next(entries_a, None), next(entries_b, None)
+    count = unshown = hosted = 0
     while True:
-        a, b = next(entries_a, None), next(entries_b, None)
         if a is None and b is None:
             if not count:
                 _local_error(path_a, None, "neither trace enters a function through a call")
-            return count, unshown, None
+            return count, unshown, hosted, None
         if a is None or b is None:
-            step, pc = (a or b)[:2]
             ended, other = ("A", "B") if a is None else ("B", "A")
-            return count, unshown, (f"{ended} ends after {count} function entries; {other} enters "
-                                    f"0x{pc:08x} at step {step}")
-        where = f"function entry {count} (A step {a[0]}, B step {b[0]})"
-        if a[1] != b[1]:
-            return count, unshown, f"{where}: A enters 0x{a[1]:08x}, B enters 0x{b[1]:08x}"
+            return count, unshown, hosted, (
+                f"{ended} ends after {count} function entries; {other} enters "
+                f"{name_of(a or b)} at step {(a or b).step}")
+        where = f"function entry {count} (A step {a.step}, B step {b.step})"
+        if a.pc != b.pc and None not in (a.pc, b.pc):
+            return count, unshown, hosted, f"{where}: A enters {name_of(a)}, B enters {name_of(b)}"
         differences = []
         for name in ENTRY_PRESERVED + ENTRY_ARGUMENTS:
             if name in ignore or (name in ENTRY_ARGUMENTS
-                                  and name not in a[3] and name not in b[3]):
+                                  and name not in a.written and name not in b.written):
                 continue
-            value_a, value_b = a[2].get(name), b[2].get(name)
+            value_a, value_b = a.values.get(name), b.values.get(name)
             if value_a is None or value_b is None:
                 unshown += value_a is not value_b
             elif value_a != value_b:
                 differences.append(f"{name} A={value_a} B={value_b}")
         if differences:
-            return count, unshown, f"{where}, pc 0x{a[1]:08x}: " + ", ".join(differences)
+            entered = name_of(b if a.pc is None else a)
+            return count, unshown, hosted, f"{where}, pc {entered}: " + ", ".join(differences)
         count += 1
+        only_one = a.hosted != b.hosted
+        hosted += only_one
+        a, b = (_after_call(entries_a, a) if only_one and b.hosted else next(entries_a, None),
+                _after_call(entries_b, b) if only_one and a.hosted else next(entries_b, None))
 
 
 def _main_function_entries(args):
@@ -812,12 +864,14 @@ def _main_function_entries(args):
                          "[--ignore r29,r31]\n")
         return 2
     try:
-        count, unshown, detail = function_entry_diff(args[0], args[1], ignore)
+        count, unshown, hosted, detail = function_entry_diff(args[0], args[1], ignore)
     except LocalTraceError as exc:
         print(f"REJECTED: {exc}", file=sys.stderr)
         return 2
     if unshown:
         print(f"NOT COMPARED: {unshown} register values that one trace never showed")
+    if hosted:
+        print(f"NOT COMPARED: what ran inside {hosted} call(s) that only one trace stepped into")
     if detail is None:
         print(f"OK: {count} function entries agree")
         return 0

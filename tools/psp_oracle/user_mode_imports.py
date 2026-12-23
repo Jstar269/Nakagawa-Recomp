@@ -53,12 +53,13 @@ loaded (#3914). It compares what it finds with the inspection of a reviewed buil
 * every import, by library and NID;
 * every instruction that is not an ordinary user-mode one, with its count, and every word that
   is no known Allegrex instruction;
-* every store to a constant address outside the module, which is how code reaches hardware
-  registers, VRAM or another module's memory;
+* every store whose address may be a constant outside the module, which is how code reaches
+  hardware registers, VRAM or another module's memory. Where paths meet, a register may hold what
+  it held on either, so the C library's NULL and small numbers show up as addresses too;
 * every device path the module holds, so its one ``host0:`` log and nothing more;
 * every ``NAKAGAWA_PSP_`` line it can print, so the fields and size of its records.
 
-A module that is cut short or was built from another commit is refused as well, and so is an
+A module that is cut short, was built from another commit or names none is refused as well, and so is an
 unknown word in a case with no recorded inspection. ``run_psplink.py`` calls :func:`refusals` for
 each campaign PRX before it opens the connection to the PSP.
 
@@ -75,8 +76,10 @@ Exit status: 0 when the module matches, 1 when it is refused or its case has no 
 from __future__ import annotations
 
 import argparse
+import bisect
 from collections import Counter
 from dataclasses import dataclass
+import heapq
 import json
 from pathlib import Path
 import re
@@ -308,13 +311,14 @@ MANIFEST = Path(__file__).with_name("manifest.json")
 SHT_NOBITS = 8
 SHT_PRXREL = 0x700000A0
 SHF_ALLOC, SHF_EXECINSTR = 2, 4
-R_MIPS_HI16, R_MIPS_LO16 = 5, 6
+R_MIPS_32, R_MIPS_HI16, R_MIPS_LO16 = 2, 5, 6
 
 DEVICE_PATH_RE = re.compile(
     r"\b(?:host|ms|fatms|flash|lflash|flashfat|disc|umd|isofs|ef|fatef|msstor|mscmhc|irda)\d+(?:p\d+)?:",
     re.IGNORECASE)
 STRING_RE = re.compile(rb"[\x09\x0a\x0d\x20-\x7e]{4,}(?=\x00)")
 COMMIT_RE = re.compile(r"(?<![0-9a-f])[0-9a-f]{40}(?![0-9a-f])")
+SHORT_COMMIT_RE = re.compile(r"[0-9a-f]{7,12}")   # the older probes hold the short form as a string
 RECORD_PREFIX = "NAKAGAWA_PSP_"
 
 # Allegrex instructions a user-mode module runs without touching anything but its own registers
@@ -375,65 +379,174 @@ def _sections(data: bytes) -> list[tuple[int, int, int, bytes]]:
     return sections
 
 
-def _relocated_words(sections: list[tuple[int, int, int, bytes]]) -> set[int]:
-    """The addresses whose immediate the loader changes: they name the module's own memory."""
-    relocated: set[int] = set()
+def _relocations(sections: list[tuple[int, int, int, bytes]]) -> tuple[set[int], set[int]]:
+    """The addresses whose immediate the loader changes, because they name the module's own memory,
+    and the addresses that a word in the module's data names, such as a jump table's entries."""
+    immediates: set[int] = set()
+    named: set[int] = set()
     for kind, _flags, _address, content in sections:
         if kind != SHT_PRXREL:
             continue
         for offset, info in struct.iter_unpack("<II", content[:len(content) & ~7]):
             if info & 0xFF in (R_MIPS_HI16, R_MIPS_LO16):
-                relocated.add(offset)
-    return relocated
+                immediates.add(offset)
+            elif info & 0xFF == R_MIPS_32:
+                named.update(struct.unpack_from("<I", held, offset - start)[0]
+                             for _kind, flags, start, held in sections
+                             if flags & SHF_ALLOC and start <= offset <= start + len(held) - 4)
+    return immediates, named
 
 
-def _absolute_stores(address: int, words: tuple[int, ...], relocated: set[int]) -> list[str]:
-    """Stores whose address is a constant the loader does not relocate, as ``width@address``.
+#: What each register may hold: constants, and None for more of them than are followed one by one.
+Constants = dict[int, frozenset[int | None]]
+MAX_CONSTANTS = 8
+CALL_SAVED = frozenset((*range(16, 24), 30))
 
-    Constants are followed along the code in address order. They survive a branch target, which
-    can name a store too many but not too few, and end at a write to their register, at a jump
-    that does not come back, and for the registers a call may change, at a call.
+
+def _transfer(pc: int, word: int) -> tuple[str, int]:
+    """How an instruction leaves the straight line, and where to when the word says so.
+
+    ``likely`` is a branch that runs its delay slot only when taken, ``computed`` a jump through a
+    register other than $ra, and ``""`` no transfer.
     """
-    constants: dict[int, int] = {0: 0}
-    stores = []
-    pending = ""   # what the previous word's transfer does once this delay slot has run
-    for index, word in enumerate(words):
-        pc = address + index * 4
-        major, rs, rt, rd = word >> 26, word >> 21 & 31, word >> 16 & 31, word >> 11 & 31
-        immediate = (word & 0xFFFF) - (0x10000 if word & 0x8000 else 0)
-        ending, pending = pending, ""
-        if major in STORE_WIDTHS:
-            offset = immediate & ~3 if major in (58, 61, 62) else immediate
-            if rs in constants and pc not in relocated:
-                stores.append(f"{STORE_WIDTHS[major]}@0x{constants[rs] + offset & 0xFFFFFFFF:08x}")
-        written, value = None, None
-        if major == 15:
-            written, value = rt, (word & 0xFFFF) << 16
-        elif major in (8, 9, 13):
-            written = rt
-            if rs in constants:
-                value = (constants[rs] | word & 0xFFFF) if major == 13 else constants[rs] + immediate
-        elif major == 0 and word & 63 in (33, 37) and rs in constants and rt in constants:
-            written, value = rd, constants[rs] + constants[rt]   # a move has $zero as one operand
-        elif major in (0, 28):
-            written = rd
-        elif 10 <= major <= 14 or 32 <= major <= 38 or major in (31, 48, 56):
-            written = rd if major == 31 and word & 63 == 32 else rt
-        elif major in (17, 18) and rs in (0, 2, 3):
-            written = rt
-        if written:
-            constants.pop(written, None)
-            if value is not None and pc not in relocated:
-                constants[written] = value & 0xFFFFFFFF
-        if ending == "call":
-            constants = {reg: known for reg, known in constants.items() if reg == 0 or 16 <= reg <= 23 or reg == 30}
-        elif ending == "jump":
-            constants = {0: 0}
-        if major == 3 or (major == 0 and word & 63 == 9) or (major == 1 and rt >= 16):
-            pending = "call"
-        elif major == 2 or (major == 0 and word & 63 == 8) or (major == 4 and rs == rt):
-            pending = "jump"
-    return stores
+    major, rs, rt = word >> 26, word >> 21 & 31, word >> 16 & 31
+    near = pc + 4 + (((word & 0xFFFF) - (0x10000 if word & 0x8000 else 0)) << 2)
+    far = (pc + 4) & 0xF0000000 | (word & 0x3FFFFFF) << 2
+    if major in (2, 3):
+        return ("jump" if major == 2 else "call"), far
+    if major == 0 and word & 63 in (8, 9):
+        return ("call" if word & 63 == 9 else "return" if rs == 31 else "computed"), 0
+    if major == 1 and rt in (0, 1, 2, 3, 16, 17, 18, 19):
+        if rt == 17 and rs == 0:
+            return "call", near
+        return ("likely" if rt & 2 else "branch"), near
+    if major in (4, 5, 6, 7):
+        return ("jump" if major == 4 and rs == rt else "branch"), near
+    if major in (20, 21, 22, 23):
+        return "likely", near
+    if major in (17, 18) and rs == 8:
+        return ("likely" if rt & 2 else "branch"), near
+    return "", 0
+
+
+def _run_constants(known: Constants, word: int, relocated: bool) -> None:
+    """Apply one instruction to the constants the registers may hold."""
+    major, rs, rt, rd = word >> 26, word >> 21 & 31, word >> 16 & 31, word >> 11 & 31
+    funct, low = word & 63, word & 0xFFFF
+    immediate = low - (0x10000 if low & 0x8000 else 0)
+    nothing: frozenset[int | None] = frozenset()
+    left, right = (known.get(register, nothing) if register else frozenset((0,)) for register in (rs, rt))
+    written, values = 0, set(nothing)
+    if major == 15:
+        written, values = rt, {low << 16}
+    elif major in (8, 9, 13):
+        written = rt
+        values = {None if value is None else value | low if major == 13 else value + immediate for value in left}
+    elif major == 0 and funct in (32, 33, 37):   # a move has $zero as one operand
+        written = rd
+        values = {None if one is None or two is None else one | two if funct == 37 else one + two
+                  for one in left for two in right}
+    elif major == 0 and funct in (10, 11):   # movz and movn may leave the old value
+        written, values = rd, set(left | known.get(rd, nothing))
+    elif major == 0:
+        written = rd
+    elif major == 28:
+        written = rt if funct == 0x24 else 0
+    elif 10 <= major <= 14 or 32 <= major <= 38 or major in (31, 48, 56):
+        written = rd if major == 31 and funct == 32 else rt
+    elif major in (16, 17, 18) and rs in (0, 2, 3):
+        written = rt
+    if written:
+        known.pop(written, None)
+        if values and not relocated:
+            whole = {None if value is None else value & 0xFFFFFFFF for value in values}
+            known[written] = frozenset(whole) if len(whole) <= MAX_CONSTANTS else frozenset(
+                (None, *sorted(value for value in whole if value is not None)[:MAX_CONSTANTS]))
+
+
+def _absolute_stores(code: dict[int, int], relocated: set[int], named: set[int]) -> list[str]:
+    """Stores whose address may be a constant the loader does not relocate, as ``width@address``.
+
+    ``code`` maps each address to its word. Constants are followed along every path through a
+    function, and where paths meet a register may hold what it held on any of them. That can name a
+    store too many, but not one too few whose address the function builds with ``lui``, ``addiu``,
+    ``ori``, ``addu``, ``or`` and moves. A jump through a register may reach each address in its function that the module's data names. A
+    register that takes more than ``MAX_CONSTANTS`` values, as a pointer in a loop does, adds
+    ``width@more``. A call keeps only the registers a callee must preserve, and what a caller
+    passes to a function is not followed into it.
+    """
+    transfers = {pc: found for pc, word in code.items() if (found := _transfer(pc, word))[0]}
+    entries = sorted({target for kind, target in transfers.values() if kind == "call" and target in code})
+    starts = {pc for pc in code if pc - 4 not in code}
+    starts.update(target for _kind, target in transfers.values() if target in code)
+    starts.update(pc + 8 for pc in transfers if pc + 8 in code)
+    starts.update(target for target in named if target in code)
+    before: dict[int, Constants] = {start: {} for start in starts}
+    stores: set[tuple[int, str]] = set()
+
+    def run(pc: int, known: Constants) -> None:
+        word = code[pc]
+        major, base = word >> 26, word >> 21 & 31
+        if major in STORE_WIDTHS and pc not in relocated:
+            offset = (word & 0xFFFF) - (0x10000 if word & 0x8000 else 0)
+            if major in (58, 61, 62):
+                offset &= ~3
+            for value in known.get(base, ()) if base else (0,):
+                where = "more" if value is None else f"0x{value + offset & 0xFFFFFFFF:08x}"
+                stores.add((pc, f"{STORE_WIDTHS[major]}@{where}"))
+        _run_constants(known, word, pc in relocated)
+
+    waiting = sorted(starts)
+    queued = set(starts)
+
+    def reach(target: int, known: Constants) -> None:
+        """Add what the registers may hold on one more way to ``target``."""
+        if target not in before:
+            return
+        held = before[target]
+        changed = False
+        for register, values in known.items():
+            old = held.get(register, frozenset())
+            merged = old | values
+            if len(merged - {None}) > MAX_CONSTANTS:
+                merged = old | {None}
+            if merged != old:
+                held[register] = merged
+                changed = True
+        if changed and target not in queued:
+            heapq.heappush(waiting, target)
+            queued.add(target)
+
+    while waiting:
+        pc = heapq.heappop(waiting)
+        queued.remove(pc)
+        known = dict(before[pc])
+        while pc not in transfers:
+            run(pc, known)
+            pc += 4
+            if pc in before or pc not in code:
+                reach(pc, known)
+                break
+        else:
+            kind, target = transfers[pc]
+            if kind == "likely":
+                reach(pc + 8, known)
+            if pc + 4 in code:
+                run(pc + 4, known)
+            if kind in ("branch", "likely", "jump"):
+                reach(target, known)
+            if kind == "branch":
+                reach(pc + 8, known)
+            elif kind == "call":
+                reach(pc + 8, {register: values for register, values in known.items() if register in CALL_SAVED})
+            elif kind == "computed":
+                index = bisect.bisect_right(entries, pc)
+                first = entries[index - 1] if index else 0
+                last = entries[index] if index < len(entries) else 1 << 32
+                for address in named:
+                    if first <= address < last:
+                        reach(address, known)
+    return [text for _pc, text in stores]
 
 
 def inspect(data: bytes) -> dict[str, Any]:
@@ -447,12 +560,11 @@ def inspect(data: bytes) -> dict[str, Any]:
     for func in table.funcs:
         imports.setdefault(func.library, []).append(f"0x{func.nid:08x}")
     stubs = {func.stub_addr + offset for func in table.funcs for offset in (0, 4)}
-    relocated = _relocated_words(sections)
+    relocated, named = _relocations(sections)
     special: Counter[str] = Counter()
     unknown: Counter[str] = Counter()
-    stores: Counter[str] = Counter()
     strings: list[str] = []
-    code = 0
+    code: dict[int, int] = {}
     for _kind, flags, address, content in sections:
         if not flags & SHF_ALLOC or not content:
             continue
@@ -460,8 +572,8 @@ def inspect(data: bytes) -> dict[str, Any]:
             strings += [match.group().decode("ascii") for match in STRING_RE.finditer(content)]
             continue
         words = struct.unpack(f"<{len(content) // 4}I", content[:len(content) & ~3])
-        code += len(words)
         for index, word in enumerate(words):
+            code[address + index * 4] = word
             if address + index * 4 in stubs:   # the loader writes these; the imports name them
                 continue
             kind_name = instruction_kind(word)
@@ -469,19 +581,20 @@ def inspect(data: bytes) -> dict[str, Any]:
                 unknown[f"0x{word:08x}"] += 1
             elif kind_name:
                 special[kind_name] += 1
-        stores.update(_absolute_stores(address, words, relocated))
     if not code:
         raise InspectionError("it holds no code")
+    commits = ({commit for text in strings for commit in COMMIT_RE.findall(text) if commit.strip("0")}
+               or {text for text in strings if SHORT_COMMIT_RE.fullmatch(text) and text.strip("0")})
     return {
         "module_attributes": f"0x{table.module_attributes:04x}",
         "imports": {library: sorted(nids) for library, nids in sorted(imports.items())},
         "imported_variables": {library: count for library, count in sorted(table.variables)},
         "special_instructions": dict(sorted(special.items())),
-        "absolute_stores": dict(sorted(stores.items())),
+        "absolute_stores": dict(sorted(Counter(_absolute_stores(code, relocated, named)).items())),
         "device_paths": sorted({text for text in strings if DEVICE_PATH_RE.search(text)}),
         "record_lines": sorted({COMMIT_RE.sub("<commit>", text) for text in strings if RECORD_PREFIX in text}),
         "unknown_instructions": dict(sorted(unknown.items())),
-        "commits": sorted({commit for text in strings for commit in COMMIT_RE.findall(text) if commit.strip("0")}),
+        "commits": sorted(commits),
     }
 
 
@@ -540,7 +653,9 @@ def refusals(data: bytes, case_id: str, source_commit: str | None = None,
     commits = found.pop("commits")
     if source_commit:
         problems += [f"it was built from commit {commit}, not {source_commit.lower()}"
-                     for commit in commits if commit != source_commit.lower()]
+                     for commit in commits if not source_commit.lower().startswith(commit)]
+        if not commits:
+            problems.append("it does not name the commit it was built from")
     if reviewed is None:
         problems += [f"unknown instruction {word}" for word in found["unknown_instructions"]]
     else:
