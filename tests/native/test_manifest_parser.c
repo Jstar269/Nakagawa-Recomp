@@ -1231,6 +1231,21 @@ int main(int argc, char *argv[]) {
         printf("%s|%s|%s|%s\n", names[id.status], id.label, id.sha256, text);
         return 0;
     }
+    if (argc >= 3 && strcmp(argv[1], "--load-dir") == 0) {
+        /* --load-dir <folder> <disc id>...: load the folder as the player does at startup, then
+           print the count and "<disc id>=<title id>" for each disc (no id: not known). */
+        static char report[16384];
+        printf("LOADED=%d\n", nk_title_manifest_load_overlay_dir(argv[2], report, sizeof(report)));
+        for (int i = 3; i < argc; i++) {
+            NkTitleEntrySnapshot snapshot;
+            memset(&snapshot, 0, sizeof(snapshot));
+            bool found = nk_title_catalog_find_by_disc_id(argv[i], &snapshot);
+            printf("%s=%s\n", argv[i], found ? snapshot.entry.id : "");
+            if (found) nk_title_catalog_snapshot_release(&snapshot);
+        }
+        fputs(report, stderr);
+        return 0;
+    }
     if (argc >= 3 && strcmp(argv[1], "--check") == 0) {
         const char *manifest_path = argv[2];
         char err_buf[512] = {0};

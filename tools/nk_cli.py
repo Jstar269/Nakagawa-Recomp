@@ -1430,7 +1430,9 @@ def _load_library_entry(user_root: Path, disc_id: str, iso_path: Path | None = N
         )
     matches = [game for game in games if isinstance(game, dict) and str(game.get("disc_id", "")).upper() == disc_id]
     if not matches:
-        raise PackageBuildError(f"Library entry {disc_id} was not found.")
+        add_it = ("" if iso_path is None else
+                  f" Add {iso_path} to the library first (Add a game in the player).")
+        raise PackageBuildError(f"Library entry {disc_id} was not found.{add_it}")
     entry = matches[0]
     named = []
     if iso_path is not None:
@@ -4531,9 +4533,11 @@ def _package_compile(st):
         if completed.stderr:
             reporter.log_output(completed.stderr, sys.stderr)
         _report_planner_library_refusal(completed.stderr or "", reporter)
-        if "PUBLIC_SAFE=0 requires the private PGF and PGD backends" in (
-            completed.stderr + completed.stdout
-        ):
+        # A refusal is a line that starts with its marker. Compiler output may quote the
+        # same words inside another message, and that is an ordinary failed build (#4571).
+        output_lines = [*completed.stderr.splitlines(), *completed.stdout.splitlines()]
+        if any(line.startswith("PUBLIC_SAFE=0 requires the private PGF and PGD backends")
+               for line in output_lines):
             boundary_err = (
                 "This checkout lacks the production PGF/PGD runtime backends required "
                 "for a private-backend build."
@@ -4541,13 +4545,10 @@ def _package_compile(st):
             reporter.report("compile", "FAIL", boundary_err)
             reporter.close()
             raise PackageBuildError(boundary_err, status=completed.returncode)
-        if "PACKAGE_UNSUPPORTED_PATH" in completed.stderr or "PACKAGE_UNSUPPORTED_PATH" in completed.stdout:
-            output = completed.stderr + completed.stdout
-            path_err = None
-            for line in output.splitlines():
-                if "PACKAGE_UNSUPPORTED_PATH:" in line:
-                    path_err = line.split("PACKAGE_UNSUPPORTED_PATH:", 1)[1].strip()
-                    break
+        path_refusal = next(
+            (line for line in output_lines if line.startswith("PACKAGE_UNSUPPORTED_PATH:")), None)
+        if path_refusal is not None:
+            path_err = path_refusal.removeprefix("PACKAGE_UNSUPPORTED_PATH:").strip()
             if not path_err:
                 path_err = (
                     "A build path contains spaces and 8.3 short names are unavailable on this volume; "
@@ -5495,9 +5496,14 @@ def cmd_prepare(args: argparse.Namespace) -> int:
 def cmd_launch(args: argparse.Namespace) -> int:
     # The CLI's runtime assets belong to its checkout, even when the command is
     # invoked from another working directory.
-    launcher = RuntimeLauncher(repo_root=ROOT)
     try:
         user_root = _user_data_root(args.user_data_root)
+        # The titles the player knows: the built-in manifests and the user's own.
+        from nk_core.title_registry import TitleRegistry
+
+        registry = TitleRegistry(include_defaults=True)
+        registry.load_local_manifests(user_root / "manifests")
+        launcher = RuntimeLauncher(repo_root=ROOT, registry=registry)
         cmd, env = launcher.build_launch_plan(
             args.game_dir,
             profile=args.profile,
