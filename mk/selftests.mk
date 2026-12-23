@@ -1538,7 +1538,8 @@ $(HIDDEN_WINDOW_TARGETS): export SR_WINDOW_HIDDEN ?= 1
 # part is set up: the Ace report must find no part confirmed by the failed init.
 # Selected legs run under the Khronos validation layer with synchronization validation on
 # (`--validation`, #3479), where an error the layer reports fails the leg: rtt-vram-view (a target
-# read back while draws that bind its image are queued), and the dst-read and logic-op cells on
+# read back while draws that bind its image are queued), rtt-below-rows (#3311: a target read back for
+# the rows below another, then bound directly again), and the dst-read and logic-op cells on
 # the snapshot path with the native twin (the selftest reads the twin's depth there), sampling a
 # finished target in rtt-depth-alias (scales 1 and 4) and snapshot rtt-palette (the colour pass's
 # final layout transition), the 4x snapshot points leg, whose destination snapshot copies the
@@ -1679,6 +1680,7 @@ gpu-coherence-selftest: $(GPU_COHERENCE_BIN)
 	$(GPU_COHERENCE_RUN) --scale 2 --case rtt-vram-view
 	$(GPU_COHERENCE_RUN) --scale 4 --case rtt-vram-view
 	$(GPU_COHERENCE_RUN) --validation --case rtt-vram-view
+	$(GPU_COHERENCE_RUN) --validation --case rtt-below-rows
 	$(GPU_COHERENCE_RUN) --validation --case rtt-depth-alias
 	$(GPU_COHERENCE_RUN) --validation --scale 4 --case rtt-depth-alias
 	$(GPU_COHERENCE_RUN) --validation --dst-read snapshot --case rtt-palette

@@ -536,8 +536,7 @@ into one target and read it back as a texture keep the scale in these cases:
     `ge.c` does. With different minification and magnification filters the shader fetches every
     sample itself (for nearest the device texel at the guest texel's centre, as below; for linear
     the four taps), since a Vulkan sampler may judge the footprint another way. A linear tap pair that straddles a repeated texture's seam is
-    fetched and blended in the shader, wrapped in device texels. Rows of the texture below the
-    target's 272 rows read the image's last row.
+    fetched and blended in the shader, wrapped in device texels.
   - A texture that starts inside the target, at a pixel-aligned offset, is read through that
     offset (`texsize.zw`): `rtt-scale-offset` runs the bloom-like pass with its buffer as a
     sub-rectangle of a 512-wide target.
@@ -575,8 +574,20 @@ the effect shows 1x detail at any render scale. Those reads include:
 - a swizzled read;
 - a read with mipmapping active;
 - a read with another buffer width;
+- a draw that samples rows below the target's 272 (below);
 - a read through the 0x04200000 or 0x04600000 view of VRAM (below);
 - a read of a target whose CPU writes could not be copied into its image.
+
+A texture may declare more rows than the target's image holds: a 512 x 512 texture at a 272-row frame
+buffer has another frame buffer, a depth buffer or other data in rows 272 to 511, and `ge.c` reads
+those bytes (#3311). Many titles declare 512 rows and read only the 272 they drew, so `ge_gpu.c`
+judges each primitive by the texel rows its pixel centres sample (`tex_reads_below`). One that stays on
+the target's rows keeps the direct bind. One that reaches below them gets the whole texture decoded
+from guest VRAM at 1x, after the pixels and depth the GPU holds there are written back
+(`tex_bind_span`; `rtt_span` in the `SR_GPU_STATS` line counts them). It goes to `ge.c` instead, for
+the `texture` reason, when the texture overlaps the draw's own colour target or a depth buffer it
+writes, or runs past the end of VRAM. `rtt-below-rows` in `gpu-coherence-selftest` compares all of
+these with `ge.c`; no PSP measurement is involved.
 
 The PSP maps its 2 MiB of VRAM four times. Measured with CPU loads and stores
 (`docs/HARDWARE_ORACLE.md`, `PSP-VRAM-MIRROR-001`): the 0x04000000 and 0x04400000 views read each
