@@ -2599,9 +2599,10 @@ class TestPlayerPackageRoute(unittest.TestCase):
         """The player, or on a host with MSYS2 in its default folder a build of it that does
         not look there (#5505). The player finds tools in that folder whatever PATH says
         (#5236), and has no setting that hides it, so only its own build can leave it out."""
+        default: Path = self.player
         if not MSYS2_DEFAULT_GCC.is_file():
-            return self.player
-        player = self.binary_dir / "no-default-msys2" / self.player.name
+            return default
+        player: Path = self.binary_dir / "no-default-msys2" / default.name
         if not player.is_file():
             player.parent.mkdir(exist_ok=True)
             built = subprocess.run(
