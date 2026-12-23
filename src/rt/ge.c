@@ -4817,7 +4817,12 @@ static void draw_line_vtx(const Vtx *A, const Vtx *B, int persp) {
     int p0, steps;
     ge_line_span(A->x, A->y, B->x, B->y, xmajor, &p0, &steps);
 #endif
-    if (steps>2048) steps=2048;
+    /* Only the pixels pixel_in_bounds can accept: a long line is never cut short (#5674). */
+    {
+        const int far = xmajor ? raster_columns() - 1 : 271;
+        const int s1 = xmajor ? ge.scis_x1 : ge.scis_y1, s2 = xmajor ? ge.scis_x2 : ge.scis_y2;
+        ge_line_clip_span(dir, s1 > 0 ? s1 : 0, s2 < far ? s2 : far, &p0, &steps);
+    }
     /* The antialiased line on the 1/16 grid (line_aa_dist). */
     const long long g_amaj = line_aa_grid(a_major), g_amin = line_aa_grid(a_minor);
     const long long g_dmaj = line_aa_grid(xmajor ? B->x : B->y) - g_amaj;

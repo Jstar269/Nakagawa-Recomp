@@ -404,6 +404,19 @@ static inline void ge_line_span(float ax, float ay, float bx, float by, int xmaj
     *count = (int)((hi - lo) * dir + 1);
 }
 
+/* Keep of ge_line_span's pixels those whose major index lies in [lo, hi], the pixels the target and the
+ * scissor can take. Each pixel's values come from its own position on the segment, so a line that starts
+ * or ends far off the screen draws the same pixels on it, whatever its length (#5674). A PSP draws such
+ * a line to its end (measured, #5674). */
+static inline void ge_line_clip_span(int dir, int lo, int hi, int *first, int *count) {
+    int64_t a = *first, b = a + ((int64_t)*count - 1) * dir;
+    if (dir > 0) { if (a < lo) a = lo; if (b > hi) b = hi; }
+    else         { if (a > hi) a = hi; if (b < lo) b = lo; }
+    const int64_t n = (b - a) * dir + 1;
+    *first = (int)a;
+    *count = *count > 0 && n > 0 ? (int)n : 0;
+}
+
 typedef enum GeCpuPhase {
     GE_CPU_LIST_TOTAL = 0,       /* inclusive; remaining phases partition this total */
     GE_CPU_COMMAND_DISPATCH,

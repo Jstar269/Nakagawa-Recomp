@@ -10271,7 +10271,9 @@ static int line_same(const LinePx *a, const LinePx *b) {
 
 /* ge.c draw_line_vtx's DDA for one line: the major axis, its first pixel and direction, and the
  * pixel count, which ge_line_span (ge_shared.h) takes from the PSP's diamond-exit rule (#3340): the
- * first and the last major-axis pixel can be left out, and a segment can draw no pixel. */
+ * first and the last major-axis pixel can be left out, and a segment can draw no pixel. Of those only
+ * the pixels inside the scissor and the target are kept (ge_line_clip_span, #5674), so there are at
+ * most FB_W. */
 typedef struct LineDda { float len, a_major, d_major, a_minor, d_minor; int steps, xmajor, p0, dir; } LineDda;
 
 static void line_dda(const GeVtx *A, const GeVtx *B, LineDda *d) {
@@ -10286,7 +10288,9 @@ static void line_dda(const GeVtx *A, const GeVtx *B, LineDda *d) {
     d->a_minor = d->xmajor ? A->y : A->x; d->d_minor = d->xmajor ? dy : dx;
     d->dir = d->d_major < 0.0f ? -1 : 1;
     ge_line_span(A->x, A->y, B->x, B->y, d->xmajor, &d->p0, &d->steps);
-    if (d->steps > 2048) d->steps = 2048;
+    const int far = d->xmajor ? (int)FB_W - 1 : (int)FB_H - 1;
+    const int s1 = d->xmajor ? s_ge->scis_x1 : s_ge->scis_y1, s2 = d->xmajor ? s_ge->scis_x2 : s_ge->scis_y2;
+    ge_line_clip_span(d->dir, s1 > 0 ? s1 : 0, s2 < far ? s2 : far, &d->p0, &d->steps);
 }
 
 /* The unclamped parameter of the centre of major-axis pixel `p`. */
@@ -10441,9 +10445,9 @@ static int hook_line(const GeVtx *A, const GeVtx *B, int persp) {
     /* Every pixel first, so that a state reading the destination can place the line's batch by
      * the pixels it draws (dst_batch_place) before any of them is queued. */
     uint64_t vertex_started = cpu_profile_now();
-    static LinePx s_px[2049];
-    static int s_major[2049], s_minor[2049];
-    static uint32_t s_at[2049];
+    static LinePx s_px[FB_W + 1];   /* line_dda's most, and the one SR_GPU_LINE_MUTANT 1 adds */
+    static int s_major[FB_W + 1], s_minor[FB_W + 1];
+    static uint32_t s_at[FB_W + 1];
     int n = 0, nat = 0;
     memcpy(s_uv_box, k_uv_box_free, sizeof s_uv_box);
     for (int i = 0; i < steps; i++) {

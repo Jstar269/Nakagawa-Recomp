@@ -7247,7 +7247,8 @@ static int coherence_run_lines(void) {
  * the GPU path and by ge.c, in through and in transform mode; both must show the recorded pixels, their
  * pictures must be the same, and nothing may take the software fallback.
  *   sprite-corners  a 2x2 picture on one sprite per order of corners: from the top right or the bottom
- *                   left corner it is turned by 90 degrees (#5668, pspautotests gpu/textures/rotate.expected). */
+ *                   left corner it is turned by 90 degrees (#5668, pspautotests gpu/textures/rotate.expected);
+ *   long-lines      lines that start or end far off the screen reach their ends on it (#5674, measured). */
 #define PRI_VERTS 0x08060000u
 #define PRI_VT (3u | (7u << 2) | (3u << 7))      /* float texcoord, 8888 colour, float position: CtpTexVtx */
 #define PRI_SPAN(n) ((uint32_t)(n) * (uint32_t)sizeof(CtpTexVtx))
@@ -7319,9 +7320,37 @@ static int pri_scene_sprite_corners(PriList *p, PriMark *m) {
     return n;
 }
 
+/* Red at the line's first vertex and green at its last, so a pixel's colour is its place on the line too:
+ * the pictures of the two paths must agree on it. Only the marks' columns and rows are recorded facts;
+ * their colour is checked as lit (PRI_LIT) or as the background (PRI_BG). */
+#define PRI_LIT 0xFFFFFFFFu
+#define PRI_BG  0xFFFFFFFEu
+static int pri_scene_long_lines(PriList *p, PriMark *m) {
+    static const struct { float x0, y0, x1, y1; int x[3], y[3]; } lines[] = {   /* first, last, one past */
+        { -1790.0f, 20.5f, 410.0f, 20.5f, { 0, 409, 410 }, { 20, 20, 20 } },
+        { 410.0f, 30.5f, -1790.0f, 30.5f, { 0, 409, 411 }, { 30, 30, 30 } },
+        { -2040.0f, 40.5f, 2040.0f, 40.5f, { 0, 258, 479 }, { 40, 40, 40 } },
+        { 2040.0f, 50.5f, -2040.0f, 50.5f, { 0, 258, 479 }, { 50, 50, 50 } },
+        { 430.5f, -2040.0f, 430.5f, 250.0f, { 430, 430, 430 }, { 0, 249, 250 } },
+        { 440.5f, 2040.0f, 440.5f, 60.0f, { 440, 440, 440 }, { 61, 271, 60 } },
+        { -2040.0f, 100.25f, 420.0f, 180.75f, { 0, 419, 421 }, { 167, 180, 180 } },
+    };
+    int n = 0;
+    for (size_t i = 0; i < sizeof lines / sizeof lines[0]; i++) {
+        const uint32_t at = p->vaddr;
+        pri_vtx(p, 0xFF0000FFu, 0.0f, 0.0f, lines[i].x0, lines[i].y0);
+        pri_vtx(p, 0xFF00FF00u, 0.0f, 0.0f, lines[i].x1, lines[i].y1);
+        pri_prim(p, 1u, 2u, at);
+        for (int k = 0; k < 3; k++)
+            m[n++] = (PriMark){ lines[i].x[k], lines[i].y[k], k == 2 && lines[i].x[k] != 479 ? PRI_BG : PRI_LIT };
+    }
+    return n;
+}
+
 static int coherence_run_primitives(void) {
     static const struct { const char *name; int (*build)(PriList *p, PriMark *m); } scenes[] = {
         { "sprite-corners", pri_scene_sprite_corners },
+        { "long-lines", pri_scene_long_lines },
     };
     const uint32_t base = 0x04000000u | 0x00140000u, bytes = FB_W * FB_H * 4u;
     uint8_t *out[2] = { (uint8_t *)malloc(bytes), (uint8_t *)malloc(bytes) };   /* ge.c's, the GPU's */
@@ -7348,7 +7377,11 @@ static int coherence_run_primitives(void) {
                 const uint32_t at = (uint32_t)m[i].y * FB_W + (uint32_t)m[i].x;
                 uint32_t got;
                 memcpy(&got, out[gpu] + at * 4u, 4);
-                if ((got & 0x00FFFFFFu) != m[i].want) {
+                /* A line's blue is 0; the hashed background's is not where a mark lies. */
+                const int bad = m[i].want == PRI_LIT ? (got & 0x00FF0000u) != 0u
+                              : m[i].want == PRI_BG  ? (got ^ wrap_hash(0x3C1u + at * 40503u)) != 0u
+                                                     : (got & 0x00FFFFFFu) != m[i].want;
+                if (bad) {
                     fprintf(stderr, "gpu coherence selftest [primitives]: %s %s %s: pixel (%d,%d) = %06x, want %06x\n",
                             name, mode, gpu ? "gpu" : "ge.c", m[i].x, m[i].y, got & 0x00FFFFFFu, m[i].want);
                     ok = 0;

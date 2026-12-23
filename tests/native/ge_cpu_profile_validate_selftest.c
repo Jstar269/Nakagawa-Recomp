@@ -2679,6 +2679,55 @@ static void test_ge_line_pixels(void) {
         for (int aa = 0; aa < 2; aa++) test_ge_line_pixels_mode(transform, aa);
 }
 
+/* #5674: a line that starts or ends far off the screen is drawn on it to its end. A PSP drew all 16
+ * columns of a window more than 3,700 pixels from one end of such a line and close to the other, from
+ * either direction and on a slightly sloped line too. Each case is one line and the pixels along its
+ * major axis that must be lit, inside a scissor of columns 100 to 399 where it has one; the pixels
+ * beside them stay black. */
+static void test_ge_long_lines(void) {
+    static const struct { const char *name; float x0, y0, x1, y1; int scissor, lo, hi; } cases[] = {
+        {"to-the-right", -1790.0f, 100.5f, 410.0f, 100.5f, 0, 0, 409},
+        {"to-the-left", 410.0f, 100.5f, -1790.0f, 100.5f, 0, 0, 409},
+        {"across", -2040.0f, 100.5f, 2040.0f, 100.5f, 0, 0, 511},
+        {"across-to-the-left", 2040.0f, 100.5f, -2040.0f, 100.5f, 0, 0, 511},
+        {"sloped", -2040.0f, 60.25f, 480.0f, 110.75f, 0, 0, 479},
+        {"down", 200.5f, -2040.0f, 200.5f, 250.0f, 0, 0, 249},
+        {"up", 200.5f, 2040.0f, 200.5f, 20.0f, 0, 21, 271},   /* ends before it leaves pixel 20's diamond (#3340) */
+        {"scissor", -2040.0f, 100.5f, 2040.0f, 100.5f, 1, 100, 399},
+        {"off-screen", -2040.0f, 100.5f, -3.0f, 100.5f, 0, 0, -1},
+    };
+    for (int transform = 0; transform < 2; transform++) {
+        s_aal_transform = transform;
+        for (int aa = 0; aa < 2; aa++) {
+            for (size_t k = 0; k < sizeof cases / sizeof cases[0]; k++) {
+                char name[64];
+                snprintf(name, sizeof name, "long_line[%s-%s%s]", cases[k].name, transform ? "transform" : "through",
+                         aa ? "-aa" : "");
+                const int xmajor = fabsf(cases[k].x1 - cases[k].x0) > fabsf(cases[k].y1 - cases[k].y0);
+                const int n = xmajor ? 512 : 272;
+                aal_fill(aal_black, 272);
+                aal_begin(aa);
+                if (cases[k].scissor) { W(0xD4, 100u); W(0xD5, (271u << 10) | 399u); }
+                aal_line(0xFFFFFFFFu, cases[k].x0, cases[k].y0, cases[k].x1, cases[k].y1);
+                aal_end(name);
+                for (int p = 0; p < n; p++) {
+                    int lit = 0;
+                    for (int q = 0; q < (xmajor ? 272 : 512); q++)
+                        lit += (xmajor ? aal_px(p, q) : aal_px(q, p)) != 0u;
+                    const int want = p >= cases[k].lo && p <= cases[k].hi;
+                    if (lit != want) {
+                        fprintf(stderr, "%s: %s %d has %d pixels, want %d\n", name, xmajor ? "column" : "row", p, lit,
+                                want);
+                        expect(0, name, "a long line is not drawn to its end");
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    s_aal_transform = 0;
+}
+
 /* #5668: which way a sprite's texture lies, by the corners its two vertices name. Texels 1 to 4 are a
  * 2x2 picture, row by row; each row below is one 2x2 sprite from its first vertex, texel (0, 0), to its
  * second, texel (2, 2), as a PSP drew it (pspautotests gpu/textures/rotate.expected, the same in through
@@ -6257,6 +6306,7 @@ int main(int argc, char **argv) {
     test_ge_wide_raster_timing();
     test_ge_raster_stride_bounds();
     test_ge_sprite_corner_orders();
+    test_ge_long_lines();
     test_ge_aa_lines();
     build_lists();
     expect_api_contract();
