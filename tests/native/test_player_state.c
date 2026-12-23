@@ -13428,7 +13428,8 @@ static void test_git_snapshot_sees_a_second_change(void) {
     printf("[PLAYER_STATE_TEST] the git-clean snapshot sees a change to a dirty file PASS\n");
 }
 
-#if !defined(_WIN32) && !defined(_WIN64) && !defined(__ANDROID__)
+#if defined(NK_PLAYER_STATE_TEST_SEAMS) && !defined(_WIN32) && !defined(_WIN64) && \
+    !defined(__ANDROID__)
 static bool folder_is_writable(const char *path) {
     (void)path;
     return false;
@@ -13683,7 +13684,9 @@ static void test_package_build_lifecycle(const char *self_executable) {
     /* gcc alone: the card names make and the package that provides it, and says
        nothing is downloaded here. It used to say only that Linux build-tool
        installation was in the works, even with every tool installed. */
+#ifdef NK_PLAYER_STATE_TEST_SEAMS
     package_builder_folder_read_only = folder_is_writable;
+#endif
     assert(!player_app_rebuild_package(rebuild_app, 0));
     assert(rebuild_app->active_view == VIEW_ERROR);
     assert(strcmp(rebuild_app->last_error.error_code, "BUILD_TOOLCHAIN_MISSING") == 0);
@@ -13694,6 +13697,7 @@ static void test_package_build_lifecycle(const char *self_executable) {
     assert(strstr(rebuild_app->last_error.details, "downloads build tools only on Windows") != NULL);
     assert(strstr(rebuild_app->last_error.message, "in the works") == NULL);
     assert(!rebuild_app->build_session.is_building);
+#ifdef NK_PLAYER_STATE_TEST_SEAMS
 #if defined(__linux__)
     /* #4057: where the system's own files are read-only (SteamOS, Fedora Silverblue) the
        card sends the person to a container, not to packages they cannot install. */
@@ -13708,6 +13712,7 @@ static void test_package_build_lifecycle(const char *self_executable) {
     assert(!rebuild_app->build_session.is_building);
 #endif
     package_builder_folder_read_only = nk_platform_folder_is_read_only;
+#endif
     snprintf(tool_path, sizeof(tool_path), "%s%cmake", host_tools, sep);
     write_text_file(tool_path, "fixture\n");
     rebuild_app->last_error.error_code[0] = '\0';
