@@ -16102,6 +16102,11 @@ static const PlayerNoBackup k_saves_test_no_backup[] = {
     PLAYER_NO_BACKUP_DRIVE_FULL, PLAYER_NO_BACKUP_TOO_BIG, PLAYER_NO_BACKUP_FOLDER,
     PLAYER_NO_BACKUP_UNCHECKED
 };
+/* The approved line for each of them. */
+static const char *const k_saves_test_no_backup_text[] = {
+    "There isn't enough free space.", "The saves are too big to back up.",
+    "Nakagawa can't write to the backup folder.", "The backup couldn't be checked."
+};
 #define SAVES_TEST_NO_BACKUPS (sizeof(k_saves_test_no_backup) / sizeof(k_saves_test_no_backup[0]))
 
 /* #5807 with the saves in the game's own folder: a backup that cannot be made removes nothing and
@@ -16128,7 +16133,7 @@ static void test_saves_removal_asks_when_no_backup_can_be_made(void) {
         assert(!player_app_remove_game_and_data(app, 0, also, error, sizeof(error)));
         assert(app->remove_ask.why == why && app->remove_ask.also == also);
         assert(player_app_resolve_game(app, &app->remove_ask.game) == 0);
-        assert(player_no_backup_text(why)[0] != '\0');
+        assert(strcmp(player_no_backup_text(why), k_saves_test_no_backup_text[i]) == 0);
         assert(strstr(error, "Your saves could not be backed up first, so nothing was removed.") !=
                NULL);
         assert(app->game_count == 2 && nk_platform_dir_exists(f.package));

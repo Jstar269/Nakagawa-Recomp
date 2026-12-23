@@ -18978,7 +18978,7 @@ static void test_remove_no_backup_question(void) {
     CHECK(dump_flow_case(FLOW_PAGE_REMOVE_NO_BACKUP, dump, sizeof(dump)) &&
               dump_says(dump, "The saves couldn't be backed up.") &&
               dump_says(dump, "Delete them anyway? This can't be undone.") &&
-              dump_says(dump, NK_UI_STR(REMOVE_NO_BACKUP_NAME)),
+              dump_says(dump, "One save has a name that can't be backed up."),
           "the question says what failed, why, and what deleting means");
     CHECK(strstr(dump, "\"BACK\"") != NULL &&
               strstr(dump, "\"BACK\"") < strstr(dump, "\"DELETE WITHOUT A BACKUP\""),

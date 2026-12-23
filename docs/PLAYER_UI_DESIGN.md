@@ -628,10 +628,10 @@ per-user save folder. They get their own box, unticked every time the dialog ope
 `muted`, or in `error` once the box is ticked, "Your saves for this game will be deleted too. A backup of them is
 kept first: Saves can restore it if you add the game again." REMOVE backs those folders up before it deletes
 anything, into the backup folder [Saves](#saves-built) lists, which a removal leaves alone. When that backup can't be
-made (not enough free space, saves past what one backup holds or with a name it can't hold, a backup folder that can't
-be written to, or a backup that can't be checked), nothing is removed and the card asks instead (#5807): the title "The
-saves couldn't be backed up.", why in `muted`, "Delete them anyway? This can't be undone.", then BACK (first focus) and
-DELETE WITHOUT A BACKUP (`DANGER`). Back returns to the card with its boxes as they were. The question comes every
+made (not enough free space, saves that are too big or too many, a name that can't be backed up, a backup folder
+Nakagawa can't write to, or a backup that couldn't be checked), nothing is removed and the card asks instead (#5807):
+the title "The saves couldn't be backed up.", why in `muted`, "Delete them anyway? This can't be undone.", then BACK
+(first focus) and DELETE WITHOUT A BACKUP (`DANGER`). Back returns to the card with its boxes as they were. The question comes every
 time, and no setting answers it. A save that can't be read, or a Memory Stick in use, is no such case: nothing is
 removed and the error card says why. The saves go together or not at all (#4947): they move aside
 first, and when one can't, because a program has a file in it open, the others go back and nothing is removed. If a
