@@ -18713,7 +18713,7 @@ static int coherence_run_movie_texture(void) {
 /* Notes `height` rows from row `first` of a 272-row decoded picture, as sceMpegAvcCsc does when the
  * YCbCr header's plane pointers name those rows: 8 bytes of a luma plane a row (mpeg.c). */
 static void mvc_note_rows(uint32_t owner, uint32_t addr, uint32_t width, uint32_t height, uint32_t first) {
-    enum { MVC_LUMA = 0x08C00000u };
+    enum { MVC_LUMA = MVC_PIC + 0x200000u };   /* a key: nothing reads it */
     const SrMovieRows rows = { MVC_LUMA + first * 8u, MVC_LUMA + (first + height) * 8u, FB_H };
     sr_movie_note_strip(owner, addr, 512u, 3u, width, height, &rows);
 }
