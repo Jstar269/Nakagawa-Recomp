@@ -72897,7 +72897,9 @@ static void test_ctrl_late_refresh(void) {
  *   the first read below fails.
  * MUTANT: age the taps in every episode of a catch-up -- the tap is gone after six of the 24, and
  *   the same read fails.
- * MUTANT: never age them -- the tap made while nothing read the pad acts seconds later. */
+ * MUTANT: never age them -- the tap made while nothing read the pad acts seconds later.
+ * MUTANT: drop ctrl_taps_drop() from sr_ctrl_sample -- the tap from before a keyboard opened is
+ *   added after the keyboard's mask, and the title reads CROSS under it. */
 static void tap_catch_up(uint32_t episodes) {
     s_vtime_us += episodes * 16683u;
     s_pending_vblanks = episodes;
@@ -72962,6 +72964,33 @@ static void test_ctrl_tap_survives_a_stutter(void) {
     expect(ctrlc_call(CTRLC_NID_READ_LATCH, CTRL_LATCH_OUT, 0u) == 1u &&
                MEM_R32(CTRL_LATCH_OUT) == 0u && MEM_R32(CTRL_LATCH_OUT + 4u) == NK_PSP_BTN_CROSS_BIT,
            "stutter tap: then its release");
+
+    /* A system dialog that opens takes the pad: a tap the title had not read by then does not
+     * reach it under the dialog, nor after it closes. */
+    (void)tap_read_one();
+    s_test_gui_pulse = NK_PSP_BTN_CROSS_BIT;
+    tap_catch_up(1u);
+    s_osk_overlay_mode = 1;
+    osk_env("SR_OSK_SCRIPT", NULL);
+    osk_env("SR_OSK_TEXT", NULL);
+    osk_person_reset();
+    sr_osk_overlay_abandon();
+    osk_overlay_field(4u, 0u, 1);
+    CpuState osk;
+    memset(&osk, 0, sizeof(osk));
+    osk.r[4] = OSK_PARAM_ADDR;
+    expect(sr_syscall(&osk, NID_OSK_INIT) == 0u && osk_poll(&osk) == 1u && osk_frame(&osk, 0u) == 2u &&
+               sr_osk_overlay_active(), "stutter tap: a keyboard opens with the tap unread");
+    tap_catch_up(1u);
+    expect(sr_osk_overlay_active() && tap_read_one() == 0u,
+           "stutter tap: an open keyboard's title does not read a tap from before it");
+    expect(osk_frame(&osk, NK_PSP_BTN_START_BIT) == 2u && osk_poll(&osk) == 3u &&
+               sr_syscall(&osk, NID_OSK_SHUTDOWN) == 0u && osk_poll(&osk) == 4u &&
+               osk_poll(&osk) == 0u && !sr_osk_overlay_active(),
+           "stutter tap: START closes the keyboard");
+    s_osk_overlay_mode = 0;
+    tap_catch_up(1u);
+    expect(tap_read_one() == 0u, "stutter tap: nor does it once the keyboard is gone");
 
     /* With a sampling cycle the VBLANK stores no sample itself: the next cycle sample has it. */
     (void)tap_read_one();
