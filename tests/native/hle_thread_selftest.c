@@ -19384,8 +19384,8 @@ static void test_msg_dialog_abort_sequence(void) {
 }
 
 /* From PR #1607 (superseded by this change): the same abort.expected sequence driven without an
- * Update before the first Abort, so the RUNNING check does not depend on a prior Update. A PSP
- * takes 8 Updates to finish then; one is this model's behaviour. */
+ * Update before the first Abort, so the RUNNING check does not depend on a prior Update. With
+ * one Update per vblank a PSP takes 8 Updates to finish then; one is this model's behaviour. */
 static void test_msg_dialog_abort_without_update(void) {
     CpuState cpu;
     sr_hle_test_osk_slot_reset();
