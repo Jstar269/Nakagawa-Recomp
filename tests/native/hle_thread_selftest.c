@@ -60470,10 +60470,8 @@ static void test_memory_blocks_past_256_live(void) {
         if (uids[i] && memblock_free(uids[i]) != 0u) freed = 0;
     expect(freed && sr_hle_test_partition_bump_top() == top_before,
            "freeing the 600 blocks gives the partition back");
-    /* The accounting tail follows the table's high-water mark, as it always did, but is never
-     * more than the 64 KiB it could reach while the table held 256 blocks. */
-    expect(sr_syscall(&free_cpu, NID_TOTAL_FREE) >= total_before - 0x10000u,
-           "freeing the 600 blocks leaves sceKernelTotalFreeMemSize within 64 KiB of its start");
+    expect(sr_syscall(&free_cpu, NID_TOTAL_FREE) == total_before,
+           "freeing the 600 blocks gives sceKernelTotalFreeMemSize its first value back");
 
     /* Fill the host table with 0x100-byte High blocks, then ask for one more. */
     static uint32_t fill[8192];
@@ -60510,8 +60508,8 @@ static void test_memory_blocks_past_256_live(void) {
         if (memblock_free(fill[i]) != 0u) freed = 0;
     expect(freed && sr_hle_test_partition_bump_top() == top_before,
            "freeing the full table gives the partition back");
-    expect(sr_syscall(&free_cpu, NID_TOTAL_FREE) >= total_before - 0x10000u,
-           "freeing the 4096 blocks leaves sceKernelTotalFreeMemSize within 64 KiB of its start");
+    expect(sr_syscall(&free_cpu, NID_TOTAL_FREE) == total_before,
+           "freeing the 4096 blocks gives sceKernelTotalFreeMemSize its first value back");
 
     /* The partition table filling first, through sceKernelAllocPartitionMemory, stops the next
      * memory block by name as well: the two tables fill separately. */
@@ -60538,6 +60536,72 @@ static void test_memory_blocks_past_256_live(void) {
     }
     expect(freed && sr_hle_test_partition_bump_top() == top_before,
            "freeing the partition blocks gives the partition back");
+    s_fixture_loaded_end = FIXTURE_LOW_RAM(0x00400000u);
+    sr_hle_test_partition_reset();
+}
+
+/* The free sizes count live blocks only (#4728): pspautotests tests/sysmem/freesize.expected at
+ * 49ed32cd5890d3817d18d253fa7ea95b7faa8279, recorded on a PSP, line by line. Eight 0x8000-byte Low
+ * blocks lower both sizes by 262144; freeing the sixth raises the total by its 0x8000 and leaves the
+ * largest range alone; freeing the rest restores both; and a block of exactly the largest size
+ * allocates while one 0x100 larger is 0x800200D9. The last cell is tls/create.expected line 39: four
+ * 1-byte thread-local blocks cost the partition 256 bytes, a whole slot.
+ *
+ * MUTANT: h_TotalFreeMemSize subtracts 0x100 per block table entry, as before -- the total is 0x800
+ *   too low with the blocks live and after they are freed. */
+static void test_free_sizes_follow_live_blocks(void) {
+    extern void sr_hle_test_partition_reset(void);
+    enum { NBLOCKS = 8, BLOCK = 0x8000 };
+    const uint32_t name = FIXTURE_LOW_RAM(0x00280010u);
+    uint32_t uids[NBLOCKS];
+    CpuState cpu;
+    reset_fixture();
+    s_fixture_loaded_end = 0x08a00000u;   /* a main image in user RAM, as a game's is */
+    sr_hle_test_partition_reset();
+    sr_hle_init();
+    title_hle_write_cstr(name, "test");
+#define FREE_SIZE(nid) (memset(&cpu, 0, sizeof(cpu)), sr_syscall(&cpu, (nid)))
+    const uint32_t TOTAL = 0xf919f628u, MAX = 0xa291f107u;
+    const uint32_t total = FREE_SIZE(TOTAL), max = FREE_SIZE(MAX);
+    int ok = 1;
+    for (int i = 0; i < NBLOCKS; i++) {
+        uids[i] = memblock_alloc(name, 0u, BLOCK, 0u);
+        if (uids[i] >= 0x80000000u) ok = 0;
+    }
+    expect(ok && max - FREE_SIZE(MAX) == 262144u && total - FREE_SIZE(TOTAL) == 262144u,
+           "free sizes: eight 0x8000-byte blocks lower the total and the largest by exactly 262144");
+    expect(memblock_free(uids[5]) == 0u && max - FREE_SIZE(MAX) == 262144u &&
+               total - FREE_SIZE(TOTAL) == 229376u,
+           "free sizes: freeing the sixth block raises the total by its own size only");
+    for (int i = 0; i < NBLOCKS; i++)
+        if (i != 5 && memblock_free(uids[i]) != 0u) ok = 0;
+    expect(ok && FREE_SIZE(MAX) == max && FREE_SIZE(TOTAL) == total,
+           "free sizes: freeing every block restores both sizes");
+
+    /* A block that ends inside its slot costs the whole slot, and the largest size it leaves is one
+     * that allocates. */
+    const uint32_t part = memblock_alloc(name, 0u, 0x101u, 0u);
+    const uint32_t left = FREE_SIZE(MAX);
+    expect(part < 0x80000000u && total - FREE_SIZE(TOTAL) == 0x200u && max - left == 0x200u,
+           "free sizes: a 0x101-byte block costs its two 0x100-byte slots");
+    expect(memblock_alloc(name, 0u, left + 0x100u, 0u) == 0x800200d9u,
+           "free sizes: a block 0x100 larger than the largest free size is refused");
+    const uint32_t whole = memblock_alloc(name, 0u, left, 0u);
+    expect(whole < 0x80000000u && FREE_SIZE(MAX) == 0u && FREE_SIZE(TOTAL) == 0u &&
+               memblock_free(whole) == 0u && memblock_free(part) == 0u && FREE_SIZE(TOTAL) == total,
+           "free sizes: a block of the largest free size allocates and takes all of it");
+
+    memset(&cpu, 0, sizeof(cpu));
+    cpu.r[4] = name; cpu.r[5] = 2u; cpu.r[7] = 1u; cpu.r[8] = 4u;
+    const uint32_t pool = sr_syscall(&cpu, NID_TLSPL_CREATE);
+    const uint32_t taken = total - FREE_SIZE(TOTAL);
+    memset(&cpu, 0, sizeof(cpu));
+    cpu.r[4] = pool;
+    const uint32_t deleted = sr_syscall(&cpu, NID_TLSPL_DELETE);
+    expect(pool != 0u && pool < 0x80000000u && taken == 256u && deleted == 0u &&
+               FREE_SIZE(TOTAL) == total,
+           "free sizes: a thread-local pool of four 1-byte blocks takes 256 bytes");
+#undef FREE_SIZE
     s_fixture_loaded_end = FIXTURE_LOW_RAM(0x00400000u);
     sr_hle_test_partition_reset();
 }
@@ -61676,7 +61740,7 @@ static void test_alloc_block_at_fixed_address(void) {
            "bump pointer skips over the reserved range");
     memset(&cpu, 0, sizeof(cpu));
     uint32_t f1 = sr_syscall(&cpu, NID_TOTAL_FREE);
-    expect(f0 - f1 == RSZ + 0x100u, "reservation counts against free size (+one block tail)");
+    expect(f0 - f1 == RSZ, "reservation counts against free size, with nothing added per block");
     memset(&cpu, 0, sizeof(cpu));
     uint32_t m1 = sr_syscall(&cpu, NID_MAX_FREE);
     expect(m0 - m1 == 0x11000u, "max-free shrinks by reservation plus skipped gap");
@@ -61684,8 +61748,7 @@ static void test_alloc_block_at_fixed_address(void) {
     expect(sr_syscall(&cpu, NID_FREE_PART) == 0u,
            "fixed reservation frees via the existing free path");
     memset(&cpu, 0, sizeof(cpu));
-    expect(sr_syscall(&cpu, NID_TOTAL_FREE) == f0 - 0x100u,
-           "freeing restores free size up to the block tail");
+    expect(sr_syscall(&cpu, NID_TOTAL_FREE) == f0, "freeing restores the whole free size");
 
     /* Phase B: Low allocations skip reservations; interior carve; overlap fails. */
     reset_fixture();
@@ -62754,11 +62817,9 @@ static void test_wb_tlspl_vpl_cells(void) {
  * partition is still PPSSPP-derived, not PSP-measured (h_CreateTlspl), and the handler says so once
  * per run.
  *
- * The free total carries a 0x100 tail for every partition block slot ever used
- * (h_TotalFreeMemSize), so the slots the case uses are opened first; the recorded cell also runs
- * after other pools came and went. In the low-based layout the free total measures the bump
- * region, which ends below the runtime stacks and so below these pools: there only the leak is
- * checked. */
+ * The recorded cell also runs after other pools came and went. In the low-based layout the free
+ * total measures the bump region, which ends below the runtime stacks and so below these pools:
+ * there only the leak is checked. */
 static uint32_t tlspl_total_free(void) {
     CpuState cpu;
     memset(&cpu, 0, sizeof cpu);
@@ -84775,6 +84836,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_td23_guest_pointer_validation();
     test_kernel_import_sweep_memory_blocks_and_sdk_alias();
     test_memory_blocks_past_256_live();
+    test_free_sizes_follow_live_blocks();
     test_memory_block_high_in_low_based_partition();
     test_td28_partition_free_reuse();
     test_alloc_block_at_fixed_address();

@@ -290,33 +290,33 @@ static uint32_t h_FreeMemoryBlock(CpuState *s) {
     return result;
 }
 
-static uint32_t partition_free(void) {
+/* The free bytes above the bump pointer. A block takes whole 256-byte slots, so the count starts at
+ * the next slot after the last block, whatever size that block asked for. */
+static uint32_t partition_top_free(void) {
     user_partition_init();
-    uint32_t top = user_partition_top();
-    uint32_t f = s_heap < top ? top - s_heap : 0u;
-    for (int i = 0; i < s_nfree_blocks; i++) {
-        f += s_free_blocks[i].size;
-    }
-    return f;
+    const uint32_t top = user_partition_top();
+    const uint32_t start = (s_heap + 0xffu) & ~0xffu;
+    return start < top ? top - start : 0u;
 }
-/* A small accounting tail (the kernel keeps block headers per allocation) so the figure is not
- * the exact arithmetic free; PPSSPP reports e.g. 0x1a0b00 with several blocks live. */
+/* sceKernelTotalFreeMemSize: every free byte of the partition. A block costs its size rounded up
+ * to 256 bytes and nothing more, and freeing it gives all of that back. pspautotests
+ * tests/sysmem/freesize.expected at 49ed32cd5890d3817d18d253fa7ea95b7faa8279 (recorded on a PSP):
+ * eight 0x8000-byte Low blocks lower the total by exactly 0x40000, freeing one of them raises it by
+ * 0x8000, and freeing the rest restores the first value; tests/threads/tls/create.expected there: a
+ * pool of four 1-byte blocks takes 256 bytes. PSP-SAFE-SCALAR-001 and PSP-KERNEL-PARTITION-001
+ * (docs/HARDWARE_ORACLE.md) agree: two 0x100 blocks cost 0x200, and the sizes end where they began. */
 static uint32_t h_TotalFreeMemSize(CpuState *s) {
     (void)s;
-    uint32_t f = partition_free();
-    /* s_nblocks is the table's high-water mark. The tail was always at most 256 blocks' worth
-     * while the table held 256; the larger table (#4614) must not make a game that once held
-     * thousands of blocks see a megabyte less free memory for the rest of the run. */
-    const uint32_t tail_blocks = s_nblocks > 256 ? 256u : (uint32_t)s_nblocks;
-    return f > tail_blocks * 0x100u ? f - tail_blocks * 0x100u : f;
+    uint32_t f = partition_top_free();
+    for (int i = 0; i < s_nfree_blocks; i++) f += s_free_blocks[i].size;
+    return f;
 }
-/* sceKernelMaxFreeMemSize: returns the largest contiguous free block across both the unallocated
- * space (from current s_heap to s_part_top) and the host-side free list blocks. */
+/* sceKernelMaxFreeMemSize: the largest contiguous free range, above the bump pointer or in the
+ * free list. A Low block of exactly this size allocates and one 0x100 larger does not
+ * (freesize.expected, "Allocate near limits"). */
 static uint32_t h_MaxFreeMemSize(CpuState *s) {
     (void)s;
-    user_partition_init();
-    uint32_t top = user_partition_top();
-    uint32_t max_free = s_heap < top ? top - s_heap : 0u;
+    uint32_t max_free = partition_top_free();
     for (int i = 0; i < s_nfree_blocks; i++) {
         if (s_free_blocks[i].size > max_free) {
             max_free = s_free_blocks[i].size;

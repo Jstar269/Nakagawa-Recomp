@@ -2457,6 +2457,16 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         ],
         "limitation": "a live block is freed once and coalesced, and a freed, zero or unknown UID returns 0x800200CB as recorded; freeing during a reschedule and the kernel's per-block header accounting are not modeled",
     },
+    "h_TotalFreeMemSize": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/sysmem/freesize.expected (49ed32cd5890d3817d18d253fa7ea95b7faa8279, recorded on a PSP): eight 0x8000-byte Low blocks lower the total by exactly 262144, a freed one raises it by its size, and freeing them all restores it",
+            "docs/HARDWARE_ORACLE.md (PSP-SAFE-SCALAR-001: tls-brackets, tls-create-normal, tls-create-high, tls-cleanup: two 0x100 blocks cost 0x200, a pool of four 0x100-byte blocks 0x400, and the total ends where it began)",
+            "tests/native/hle_thread_selftest.c:test_free_sizes_follow_live_blocks",
+            "tests/native/hle_thread_selftest.c:test_memory_blocks_past_256_live",
+        ],
+        "limitation": "the changes a block or a pool makes are reproduced; the absolute value at boot is not measured, free ranges inside the thread stack arena are not counted, and in a partition based below the runtime stacks neither are High blocks (#2640, #341)",
+    },
     "h_MaxFreeMemSize": {
         "status": "partial",
         "evidence": [
@@ -2464,8 +2474,10 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "tests/native/hle_thread_selftest.c:test_partition_ends_at_lowest_live_stack",
             "tests/native/hle_thread_selftest.c:test_max_free_unchanged_after_top_stack_deleted",
             "tests/native/hle_thread_selftest.c:test_partition_spans_the_whole_user_partition",
+            "PSPAutotests tests/sysmem/freesize.expected (49ed32cd5890d3817d18d253fa7ea95b7faa8279, recorded on a PSP): live Low blocks lower the value by exactly their size, a smaller freed block leaves it alone, and a block of the value allocates while one 0x100 larger does not",
+            "tests/native/hle_thread_selftest.c:test_free_sizes_follow_live_blocks",
         ],
-        "limitation": "the result is the larger of the span below the lowest live thread stack and the biggest freed block; only the unchanged-after-stack-free case is measured, so the absolute value at boot, the kernel's block-header and alignment accounting, and the value with several free blocks are not measured (#341)",
+        "limitation": "the result is the larger of the span below the lowest live thread stack and the biggest freed block; the recorded changes are reproduced, and the absolute value at boot is not measured (#341)",
     },
     "h_GeSetCallback": {
         "status": "partial",
@@ -3210,7 +3222,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "docs/HARDWARE_ORACLE.md (PSP-SAFE-SCALAR-001: tls-create-normal, tls-place-normal, tls-addr-normal, tls-create-high, tls-place-high, tls-addr-high, tls-create-high-2, tls-addr-high-2: in partition 2 a pool of four 0x100-byte blocks with NULL options lies at the low end of the free memory without attribute 0x4000 and at the high end with it, a second such pool below the first)",
             "tests/native/hle_thread_selftest.c:test_psp_measured_safe_scalar_tls_20261117",
         ],
-        "limitation": "the recorded arguments are reproduced; where an attribute 0x4000 pool lies is PSP-measured for one pool shape only (PSP-SAFE-SCALAR-001: partition 2, attribute exactly 0x4000, four 0x100-byte blocks, NULL options): the top of the partition; for every other attribute 0x4000 pool (another block size or count, an options block, another attribute bit beside 0x4000, partition 6) the top of the partition is PPSSPP-derived, not PSP-measured (hrydgard/ppsspp 65181eea1deb7361beb3be6062ea98e8427f2786, Core/HLE/sceKernelMemory.cpp sceKernelCreateTlspl; jpcsp/jpcsp 00ac4d6daedd89c0492093ae83fb0d3d819af414 SceKernelTls agrees) and is logged once per run; the measured free-size words are not reproduced exactly: the free total carries a 0x100 tail per block slot, and in a partition based below the runtime stacks the free sizes do not count such a pool, which lies above the bump region they measure (#2640); partitions 5 and 11 and above and alignments above 0x10000 keep a refusal the cells do not record (#341)",
+        "limitation": "the recorded arguments are reproduced; where an attribute 0x4000 pool lies is PSP-measured for one pool shape only (PSP-SAFE-SCALAR-001: partition 2, attribute exactly 0x4000, four 0x100-byte blocks, NULL options): the top of the partition; for every other attribute 0x4000 pool (another block size or count, an options block, another attribute bit beside 0x4000, partition 6) the top of the partition is PPSSPP-derived, not PSP-measured (hrydgard/ppsspp 65181eea1deb7361beb3be6062ea98e8427f2786, Core/HLE/sceKernelMemory.cpp sceKernelCreateTlspl; jpcsp/jpcsp 00ac4d6daedd89c0492093ae83fb0d3d819af414 SceKernelTls agrees) and is logged once per run; in a partition based below the runtime stacks the measured free-size words are not reproduced: the free sizes there do not count such a pool, which lies above the bump region they measure (#2640); partitions 5 and 11 and above and alignments above 0x10000 keep a refusal the cells do not record (#341)",
     },
     "h_DeleteTlspl": {
         "status": "partial",

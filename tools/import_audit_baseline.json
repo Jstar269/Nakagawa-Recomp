@@ -4298,7 +4298,7 @@
     "classification": "dedicated",
     "handler": "h_TotalFreeMemSize",
     "name": "sceKernelTotalFreeMemSize",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0xf9275d98": {
     "classification": "controlled_unsupported",
