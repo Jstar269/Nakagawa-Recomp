@@ -105,6 +105,7 @@ size_t nk_ui_dump_draw_list(const NkUiDrawList *list, char *out, size_t cap) {
 
 /* FNV-1a over 32-bit words: a list is hashed every frame the launcher wakes, so a word
    at a time, not a byte. */
+#define NK_UI_DIGEST_BASIS UINT64_C(1469598103934665603)
 #define NK_UI_DIGEST_PRIME UINT64_C(1099511628211)
 
 static uint64_t nk_ui_digest_u32(uint64_t hash, uint32_t value) {
@@ -179,8 +180,35 @@ static uint64_t nk_ui_digest_custom(uint64_t hash, const NkUiDrawCmd *command) {
     return hash;
 }
 
+static uint64_t nk_ui_digest_vertex(uint64_t hash, const NkUiVertex *vertex) {
+    hash = nk_ui_digest_float(hash, vertex->x);
+    hash = nk_ui_digest_float(hash, vertex->y);
+    hash = nk_ui_digest_float(hash, vertex->u);
+    hash = nk_ui_digest_float(hash, vertex->v);
+    return nk_ui_digest_u32(hash, vertex->rgba_pm);
+}
+
+uint64_t nk_ui_draw_command_digest(const NkUiDrawList *list, uint32_t index) {
+    const NkUiDrawCmd *command = &list->cmd[index];
+    uint64_t hash = NK_UI_DIGEST_BASIS;
+    uint32_t i;
+    hash = nk_ui_digest_u32(hash, (uint32_t)command->kind);
+    hash = nk_ui_digest_u32(hash, command->texture);
+    for (i = 0u; i < 4u; ++i) hash = nk_ui_digest_u32(hash, (uint32_t)command->clip[i]);
+    hash = nk_ui_digest_u32(hash, command->custom_kind);
+    for (i = 0u; i < 4u; ++i) hash = nk_ui_digest_u32(hash, (uint32_t)command->bounds[i]);
+    hash = nk_ui_digest_u32(hash, command->rgba_pm);
+    if (command->kind == NK_UI_DRAW_RECTANGLE || command->kind == NK_UI_DRAW_BORDER) {
+        hash = nk_ui_digest_u32(hash, command->count);
+        for (i = 0u; i < command->count; ++i) {
+            hash = nk_ui_digest_vertex(hash, &list->v[list->idx[command->first + i]]);
+        }
+    }
+    return nk_ui_digest_custom(hash, command);
+}
+
 uint64_t nk_ui_draw_list_digest(const NkUiDrawList *list) {
-    uint64_t hash = UINT64_C(1469598103934665603);
+    uint64_t hash = NK_UI_DIGEST_BASIS;
     uint32_t i;
     if (list == NULL) return 0u;
     hash = nk_ui_digest_u32(hash, list->ncmd);
@@ -201,12 +229,7 @@ uint64_t nk_ui_draw_list_digest(const NkUiDrawList *list) {
         hash = nk_ui_digest_custom(hash, command);
     }
     for (i = 0u; i < list->nv; ++i) {
-        const NkUiVertex *vertex = &list->v[i];
-        hash = nk_ui_digest_float(hash, vertex->x);
-        hash = nk_ui_digest_float(hash, vertex->y);
-        hash = nk_ui_digest_float(hash, vertex->u);
-        hash = nk_ui_digest_float(hash, vertex->v);
-        hash = nk_ui_digest_u32(hash, vertex->rgba_pm);
+        hash = nk_ui_digest_vertex(hash, &list->v[i]);
     }
     for (i = 0u; i < list->ni; ++i) hash = nk_ui_digest_u32(hash, list->idx[i]);
     return hash;

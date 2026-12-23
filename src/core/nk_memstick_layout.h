@@ -42,7 +42,8 @@
  *   stick; "record" names the per-source record under .nakagawa-migration/), "pending" (not moved
  *   yet; "reason" is the named code), "left-by-choice" (the user chose to start without it),
  *   "changed-after-move" (an older player wrote to it after the move; "record" names the record
- *   of the move) or "not-a-slot" (not a game's save folder, left as it is). Slot names are unique
+ *   of the move; nk_memstick_mark_changed_after_move sets it, and sets "moved" back once no such
+ *   save is left to bring in) or "not-a-slot" (not a game's save folder, left as it is). Slot names are unique
  *   without ASCII case ("ulus99999" and "ULUS99999" are one folder on NTFS and APFS), and each is
  *   a name every platform can make: none of < > : " / \ | ? * or a control byte, no trailing dot
  *   or space, and no Windows device name (CON, PRN, AUX, NUL, COM1-9, LPT1-9, with or without an
@@ -332,6 +333,44 @@ NkMemstickCollisionResult nk_memstick_savedata_bring_in(const char *saves_root,
                                                        const char *slot,
                                                        const NkMemstickPlanUnit *offer);
 const char *nk_memstick_bring_in_result_code(NkMemstickCollisionResult result);
+
+/* When the offered save and the shared stick's save of the same name were last written, in
+ * Unix seconds, so the Bring In question can say which is the later one (#4585). *stick_at is 0
+ * when the stick has no save of that name. Reads only. */
+NkMemstickCollisionResult nk_memstick_bring_in_times(const char *saves_root,
+                                                     const NkMemstickPlanUnit *offer,
+                                                     int64_t *offered_at, int64_t *stick_at);
+
+/* An old per-game folder that an older Nakagawa (v0.0.1 to v0.0.4, which still save there)
+ * wrote to after the first move (#4585). */
+typedef struct {
+    char slot[NK_MAX_PATH];
+    char name[NK_MAX_PATH]; /* the latest such save, PSP/SAVEDATA/<name> */
+    int64_t saved_at;       /* when it was last written, in Unix seconds */
+    size_t count;           /* how many such saves the folder holds */
+} NkMemstickChangedSource;
+
+/* Every folder of a READY layout whose status is "moved" or "changed-after-move" and that holds
+ * a save written after the move: a PSP/SAVEDATA folder the move did not copy (its bytes are in
+ * no unit of the frozen plan) and Bring In has not taken (no receipt), whose latest file is
+ * newer than the record of the move (the file the source's "record" names, which the move
+ * writes once). Other bytes with an older time, or a newer time on bytes the move copied, are
+ * not such a save. Reads only. COPIED with *out (free it) and *count set, possibly to none;
+ * LAYOUT_BLOCKED when there is no READY stick; any other result names what could not be read,
+ * with *out empty. *record_current, when given, says whether the record's statuses already
+ * match: false means nk_memstick_mark_changed_after_move would change it. */
+NkMemstickCollisionResult nk_memstick_find_changed_after_move(const char *saves_root,
+                                                              NkMemstickChangedSource **out,
+                                                              size_t *count,
+                                                              bool *record_current);
+/* Write the finding into the layout record, with the caller holding the stick lock: each
+ * "moved" or "changed-after-move" source is "changed-after-move" when `changed` lists its slot
+ * and "moved" otherwise, with its record kept. Nothing is written when no status changes, and
+ * no save is moved or deleted. NK_MEMSTICK_LAYOUT_INVALID when the stick is not READY. */
+NkMemstickLayoutResult nk_memstick_mark_changed_after_move(const char *saves_root,
+                                                           const NkMemstickChangedSource *changed,
+                                                           size_t count, char *err,
+                                                           size_t err_size);
 
 /* Open, finish or recover the full first migration with the stick lock held.
  * A missing immutable plan needs a complete legacy plan from the caller.
