@@ -6389,8 +6389,11 @@ static void player_cli_print_usage(void) {
  * manifests, packages and staged games in <folder>, the same meaning as
  * nk_cli's --user-data-root, and its settings, cache, logs and saves in the
  * folder's config, cache, logs and saves folders (nk_platform_set_app_data_dir_
- * override). It must apply before anything resolves a per-user folder. */
-static bool player_apply_user_data_root(int argc, char *argv[]) {
+ * override). It must apply before anything resolves a per-user folder, so before the output
+ * streams exist: a refused folder's reason goes into `refusal`, for
+ * player_user_data_root_refused to report once they do. */
+static bool player_apply_user_data_root(int argc, char *argv[], char *refusal,
+                                        size_t refusal_size) {
     static const char prefix[] = "--user-data-root=";
     bool explicit_root = false;
     for (int i = 1; i < argc; i++) {
@@ -6420,14 +6423,34 @@ static bool player_apply_user_data_root(int argc, char *argv[]) {
             !nk_platform_absolute_path(requested, absolute, sizeof(absolute)) ||
             strlen(absolute) + 64u >= NK_MAX_PATH ||
             !nk_platform_set_app_data_dir_override(absolute)) {
-            fprintf(stderr,
-                    "[PLAYER] The data folder given with --user-data-root could not be "
-                    "used: '%s'. Choose a short folder path you can write to and try again.\n",
-                    requested);
+            char shown[NK_MAX_PATH];
+            (void)player_visible_text(requested, strlen(requested), shown, sizeof(shown));
+            snprintf(refusal, refusal_size,
+                     "The data folder given with --user-data-root could not be used: '%s'. "
+                     "Choose a short folder path you can write to and try again.", shown);
             return false;
         }
     }
     return true;
+}
+
+/* A refused --user-data-root (#5591). A start from a shortcut has no console to read, so the
+   reason goes to a message box as well as to the log, which is the default profile's: the folder
+   asked for cannot hold one. A run that shows no window only logs it, so that no script waits
+   for a click. */
+static void player_user_data_root_refused(const PlayerCli *cli, const char *message) {
+    static const char *const windowless[] = {
+        "--stage-only", "--prepare", "--screenshot=", "--headless-launch",
+    };
+    fprintf(stderr, "[PLAYER] %s\n", message);
+    if (cli->help || cli->version) return;
+    for (int i = 1; i < cli->argc; i++) {
+        for (size_t k = 0; k < sizeof(windowless) / sizeof(windowless[0]); k++) {
+            if (strncmp(cli->argv[i], windowless[k], strlen(windowless[k])) == 0) return;
+        }
+    }
+    player_host_show_simple_message_box(SDL_MESSAGEBOX_ERROR, "Nakagawa Recomp can't start",
+                                        message, NULL);
 }
 
 static bool player_prerequisite_data_root(const PlayerApp *app,
@@ -10473,10 +10496,15 @@ int main(int argc, char *argv[]) {
        canonical result. A refusal is printed below, once the output streams exist. */
     PlayerCli cli;
     const bool cli_good = player_cli_normalize(&cli, argc, argv);
+    char data_root_refusal[NK_MAX_PATH + 160] = "";
     if (cli_good) {
         argc = cli.argc;
         argv = cli.argv;
-        if (!player_apply_user_data_root(argc, argv)) return 2;
+        if (!player_apply_user_data_root(argc, argv, data_root_refusal,
+                                         sizeof(data_root_refusal)) &&
+            !data_root_refusal[0]) {
+            return 2; /* portable mode, which has said why in its own box */
+        }
     }
     /* Compressed disc images: CHD is read through the vendored libchdr. */
     nk_disc_chd_register();
@@ -10493,6 +10521,10 @@ int main(int argc, char *argv[]) {
     if (!cli_good) {
         fprintf(stderr, "[PLAYER] %s Run nakagawa_player --help to list the options.\n",
                 cli.error);
+        return 2;
+    }
+    if (data_root_refusal[0]) {
+        player_user_data_root_refused(&cli, data_root_refusal);
         return 2;
     }
     if (cli.help || cli.version) {

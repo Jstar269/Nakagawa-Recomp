@@ -1346,7 +1346,10 @@ for supported contracts and how changes are announced.
   spelling works; a value cannot itself start with `--`.
 - **Nothing is ignored in silence.** An option missing its value, or a value given to a switch, is refused: the
   player names the problem on standard error (and in `player-output.txt` in the logs folder when it has no
-  console), shows no window and exits with code 2. An unknown option or a game path without `--iso` is refused the
+  console), shows no window and exits with code 2. A `--user-data-root` folder that cannot be used is refused with
+  the same exit code; the reason is in the default profile's `player-output.txt` when there is no console, and in a
+  message box too unless the run is one without a window (`--stage-only`, `--prepare`, `--screenshot`,
+  `--headless-launch`, `--help` or `--version`). An unknown option or a game path without `--iso` is refused the
   same way beside an option that runs without the launcher window (`--launch-now`, `--launch-title`,
   `--launch-index`, `--stage-only`, `--prepare`, `--expect-disc`, `--screenshot`, the `--headless-*` options,
   `--help` and `--version`), so a front-end template with a typo fails loudly. Otherwise, as when a disc image is

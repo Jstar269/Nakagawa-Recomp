@@ -3112,6 +3112,46 @@ class NativePlayerUiTests(unittest.TestCase):
             self.assertTrue(read().startswith("Nakagawa Recomp "), read())
             self.assertNotIn(drawn, read())
 
+    @unittest.skipUnless(sys.platform == "win32", "player-output.txt is the Windows GUI player's console stand-in")
+    def test_a_refused_data_folder_is_said_without_a_console(self) -> None:
+        """#5591: a --user-data-root that can't be used (here a file stands in its place) is named
+        in the default profile's player-output.txt and in a box, and the player exits 2. A run
+        without a window only logs it: nobody is there to close a box. Failing before: the reason
+        was printed before the output file was open, so nothing was said at all."""
+        with tempfile.TemporaryDirectory(prefix=".player-ui-test-", dir=ROOT) as tmp:
+            scratch = Path(tmp)
+            env = {**os.environ, "SDL_VIDEODRIVER": "dummy", "SDL_AUDIO_DRIVER": "dummy",
+                   "SR_WINDOW_HIDDEN": "1"}
+            for name in ("APPDATA", "LOCALAPPDATA", "USERPROFILE"):
+                folder = scratch / name.lower()
+                folder.mkdir()
+                env[name] = str(folder)
+            taken = scratch / "taken"
+            taken.write_bytes(b"a file")
+            reason = (f"The data folder given with --user-data-root could not be used: '{taken}'. "
+                      "Choose a short folder path you can write to and try again.")
+            for args, boxed in (((), True), (("--launch-title=TEST00007",), True),
+                                (("--launch-now",), True), (("--stage-only",), False),
+                                (("--prepare",), False), (("--screenshot=never.bmp",), False),
+                                (("--launch-title=TEST00007", "--headless-launch"), False),
+                                (("--version",), False)):
+                with self.subTest(args=args):
+                    completed = subprocess.run(
+                        [sys.executable, "-I", "-c", CONSOLE_LESS_LAUNCHER, str(PLAYER_EXE),
+                         f"--user-data-root={taken}", *args],
+                        cwd=ROOT, env=env, creationflags=subprocess.DETACHED_PROCESS,
+                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL, timeout=90, check=False)
+                    self.assertEqual(completed.returncode, 2)
+                    outputs = list(scratch.rglob("player-output.txt"))
+                    self.assertEqual(len(outputs), 1, outputs)
+                    text = outputs[0].read_text(encoding="utf-8", errors="replace")
+                    self.assertIn(f"[PLAYER] {reason}\n", text)
+                    box = f"no box opened): Nakagawa Recomp can't start: {reason} [answered: OK]"
+                    self.assertEqual(box in text, boxed, text)
+                    self.assertEqual("DIALOG_HIDDEN" in text, boxed, text)
+            self.assertEqual(taken.read_bytes(), b"a file")
+
     @unittest.skipUnless(sys.platform == "win32", "the console-less launcher is Windows-only")
     def test_console_less_launcher_ends_a_child_that_outlives_its_wait(self) -> None:
         """A child still running when the console-less launcher's wait ends is a hang: the
