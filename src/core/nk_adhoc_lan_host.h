@@ -127,7 +127,9 @@ typedef struct NkLanHost NkLanHost;
 /* Starts serving. Returns NULL, with a reason in err (if not NULL), when the configuration is
  * refused (no socket is opened then) or a port cannot be bound. */
 NkLanHost *nk_lan_host_start(const NkLanHostConfig *cfg, char *err, size_t err_cap);
-/* Closes every connection and both listeners, then frees the host. NULL is ignored. */
+/* Relays what the players have sent, sends what is queued, closes every connection and both
+ * listeners, then frees the host (#5894). It returns at once when nobody is connected, and waits at
+ * most about 250 ms in all for the others to close. NULL is ignored. */
 void nk_lan_host_stop(NkLanHost *host);
 /* Accepts, reads, relays, times out and writes, without blocking. */
 void nk_lan_host_pump(NkLanHost *host);

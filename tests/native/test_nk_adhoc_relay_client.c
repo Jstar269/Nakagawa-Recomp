@@ -708,6 +708,75 @@ static void test_bad_server_frames_fail_closed(void) {
     nk_relay_client_destroy(c);
 }
 
+/* Accepts one connection from the client, non-blocking; T_INV after a second. */
+static TSock accept_from(TSock listener, NkAdhocTransport *t) {
+    TSock s = T_INV;
+    for (int i = 0; i < 200 && s == T_INV; i++) {
+        s = accept(listener, NULL, NULL);
+        t->ops->pump(t);
+        if (s == T_INV) test_sleep_ms(5u);
+    }
+    if (s != T_INV) t_nonblock(s);
+    return s;
+}
+
+/* A socket closed with more queued than the system takes at once still sends all of it (#5894),
+ * whether the game goes on (`leave` false) or leaves. */
+static void test_close_sends_what_waits(bool leave) {
+    const char *what = leave ? "close and leave" : "close";
+    uint16_t lp = 0u, dp = 0u;
+    TSock ls = t_listen_loopback(&lp);
+    TSock ds = t_listen_loopback(&dp);
+    /* A small window: the client's own buffers have to hold the rest. */
+    int small = 4096;
+    (void)setsockopt(ds, SOL_SOCKET, SO_RCVBUF, (const char *)&small, sizeof small);
+    NkAdhocRelayConfig cfg = {"127.0.0.1", lp, dp, NK_RELAY_PORT_OFFSET};
+    NkAdhocRelayClient *c = nk_relay_client_create(&cfg);
+    CHECK(c != NULL, "%s: client", what);
+    NkAdhocTransport *t = nk_relay_client_transport(c);
+    static const uint8_t mac[6] = {0x02, 1, 2, 3, 4, 5};
+    static const uint8_t to[6] = {0x02, 1, 2, 3, 4, 6};
+    CHECK(t->ops->login(t, mac, "Tester", "ULUS10000") == NK_NET_OK, "%s: login", what);
+    TSock lobby = accept_from(ls, t);
+    const int pdp = t->ops->pdp_open(t, 0x1000u);
+    TSock data = accept_from(ds, t);
+    CHECK(lobby != T_INV && data != T_INV && pdp >= 0, "%s: connected", what);
+    if (data != T_INV && pdp >= 0) {
+        static uint8_t block[NK_RELAY_PDP_MAX];
+        size_t want = NK_RELAY_INIT_SIZE;
+        /* Until the client itself holds a full buffer; when leaving, a few blocks at once. */
+        const unsigned most = leave ? 40u : 4096u;
+        for (unsigned i = 0u; i < most; i++) {
+            if (t->ops->pdp_send(t, pdp, to, 0x1000u, block, sizeof block) != NK_NET_OK) break;
+            want += NK_RELAY_PDP_HEADER_SIZE + sizeof block;
+        }
+        /* Something the game never reads is on the socket too: a plain close would be a reset. */
+        uint8_t unread[NK_RELAY_PDP_HEADER_SIZE];
+        (void)nk_relay_pdp_header(unread, to, 0x1000u, 0u);
+        t_send_all(data, unread, sizeof unread);
+        CHECK(t->ops->pdp_close(t, pdp) == NK_NET_OK, "%s: closed at once", what);
+        if (leave) CHECK(t->ops->logout(t) == NK_NET_OK, "%s: left at once", what);
+        CHECK(leave || t->ops->pdp_open(t, 0x1000u) >= 0, "%s: the port is free again", what);
+        static uint8_t sink[65536];
+        size_t got = 0u;
+        int closed = 0;
+        const uint64_t end = test_now_ms() + 1500u;
+        while (!closed && test_now_ms() < end) {
+            const size_t n = t_drain(data, sink, 0u, sizeof sink, &closed);
+            got += n;
+            t->ops->pump(t);
+            if (n == 0u) test_sleep_ms(1u);
+        }
+        CHECK(closed && got == want, "%s: the server gets everything, then the end (%u of %u bytes)", what,
+              (unsigned)got, (unsigned)want);
+    }
+    t_close(data);
+    t_close(lobby);
+    t_close(ls);
+    t_close(ds);
+    nk_relay_client_destroy(c);
+}
+
 /* Turning Online play off while a game runs (#1139): shutdown ends the lobby and every data
  * stream at once, the server sees each connection close, and nothing connects again. */
 static void test_shutdown_ends_every_connection(void) {
@@ -1358,6 +1427,8 @@ int main(void) {
 #endif
     test_two_clients_loopback();
     test_bad_server_frames_fail_closed();
+    test_close_sends_what_waits(false);
+    test_close_sends_what_waits(true);
     test_shutdown_ends_every_connection();
     test_ptp_accept_waits_for_free_slot();
     test_lobby_burst_waits_for_queue_room();
