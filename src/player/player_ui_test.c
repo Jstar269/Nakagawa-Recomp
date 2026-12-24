@@ -3430,6 +3430,14 @@ bool player_ui_test_cover_art_no_transport(void) {
     return getenv("NK_UI_TEST_COVER_ART_NO_TRANSPORT") != NULL;
 }
 
+/* NK_UI_TEST_ONLINE_ROWS_ALL: Settings > Online and developer lays out the rows a Windows build
+   offers, Discord status and Achievements both available, on any host. Only the page's model
+   says so: nothing connects and no credential is read. */
+bool player_ui_test_online_rows_all(void);
+bool player_ui_test_online_rows_all(void) {
+    return getenv("NK_UI_TEST_ONLINE_ROWS_ALL") != NULL;
+}
+
 /* The Online play list (#1139): NK_UI_TEST_ADHOC_LIST names the file served for PPSSPP's list
    URL. Without it the download fails, as one that cannot reach the server; nothing goes online. */
 static bool player_adhoc_list_test_open(void *context, const char *url, const char *allowed_hosts,

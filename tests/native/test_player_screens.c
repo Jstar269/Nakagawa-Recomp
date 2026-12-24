@@ -5890,7 +5890,8 @@ static void test_settings_pages(void) {
                                    NK_UI_EN_ADAPTER_MODE_ENHANCED_DESCRIPTION, NULL, true),
           "a game's Enhanced page says whose it is, what each part follows and why it has no Ace");
     g_enhanced_focus_id = 0u;
-    CHECK(flow_case_shows(FLOW_SETTINGS_ONLINE, 1280, 800, "SHOW NEWS: OFF"),
+    /* The rows scroll; 900 high shows them all in the test font, wider than the shipped one. */
+    CHECK(flow_case_shows(FLOW_SETTINGS_ONLINE, 1280, 900, "SHOW NEWS: OFF"),
           "Show news is off by default");
     /* #2007, #4834: the options step and the Online and developer page offer no Online mode
        switch or Reports button. #4259: their one line tells the player to turn on online
@@ -5992,19 +5993,10 @@ static void test_settings_pages(void) {
        a build that cannot; and a stored On there keeps its row so it can be turned off. */
     CHECK(flow_case_fits(FLOW_SETTINGS_ONLINE, 960, 540, dump, sizeof(dump)) &&
               strstr(dump, "\"DISCORD STATUS: OFF\"") != NULL &&
-              strstr(dump, "long in Discord, through the Discord") != NULL &&
+              dump_says(dump, NK_UI_STR(SHARED_DISCORD_DESCRIPTION)) &&
               strstr(dump, "\"DOWNLOAD COVER ART: OFF\"") != NULL &&
               strstr(dump, "thumbnails.libretro.com") != NULL,
           "Online and developer offers Discord status and opt-in cover art, off by default");
-    {
-        /* At 100% text the row's two lines may cut the sentence; larger text shows it whole. */
-        const int saved_pct = g_flow_text_size_pct;
-        g_flow_text_size_pct = 125;
-        CHECK(flow_case_fits(FLOW_SETTINGS_ONLINE, 960, 540, dump, sizeof(dump)) &&
-                  dump_says(dump, NK_UI_STR(SHARED_DISCORD_DESCRIPTION)),
-              "at 125% text Discord status says all it does");
-        g_flow_text_size_pct = saved_pct;
-    }
     CHECK(dump_flow_case(FLOW_SETTINGS_ONLINE, dump, sizeof(dump)) &&
               strstr(dump, "\"LOCAL PLAY: OFF\"") != NULL &&
               dump_says(dump, "Off: nothing listens or connects."),
@@ -6070,7 +6062,7 @@ static void test_settings_pages(void) {
         NkUi *ui = screen_ui_create(&config);
         CHECK(ui != NULL, "create UI for the populated Online and developer layout");
         if (ui != NULL) {
-            set_test_viewport(ui, 1280, 800);
+            set_test_viewport(ui, 1280, 960);
             memset(&six, 0, sizeof(six));
             six.page = PLAYER_UI_SETTINGS_PAGE_ONLINE;
             six.developer_mode = true;
@@ -6084,7 +6076,7 @@ static void test_settings_pages(void) {
             six.online_news = true;
             six.news_available = true;
             six.logical_width = 1280.0f;
-            six.logical_height = 800.0f;
+            six.logical_height = 960.0f;
             for (int frame = 0; frame < 2; ++frame) {
                 nk_ui_begin(ui, 0.0);
                 (void)player_ui_screen_settings(ui, &six);
@@ -12382,10 +12374,10 @@ static void test_news_card(void) {
         static char dump[262144];
         NkUi *ui = NULL;
         g_news_unavailable = true;
-        CHECK(!flow_case_shows(FLOW_SETTINGS_ONLINE, 1280, 800, "SHOW NEWS") &&
+        CHECK(!flow_case_shows(FLOW_SETTINGS_ONLINE, 1280, 900, "SHOW NEWS") &&
                   activate_flow_button(PLAYER_UI_ID_SETTINGS_NEWS, FLOW_SETTINGS_ONLINE).kind ==
                       PLAYER_UI_ACTION_NONE &&
-                  flow_case_shows(FLOW_SETTINGS_ONLINE, 1280, 800, "CHEATS: OFF"),
+                  flow_case_shows(FLOW_SETTINGS_ONLINE, 1280, 900, "CHEATS: OFF"),
               "a build with no news transport hides the Show news row");
         (void)flow_case_layout(FLOW_SETTINGS_ONLINE, 1280, 800, &ui);
         if (ui != NULL) {
@@ -12413,6 +12405,87 @@ static void test_news_card(void) {
               "the stored-On Show news row can be turned off");
         g_news_stored_on = false;
         g_news_unavailable = false;
+    }
+}
+
+/* #5833: with Discord status and Achievements both on offer, as in a Windows build, every sentence
+   beside the longer name is laid out whole at 100% text, on two lines or more. */
+static void test_online_page_sentences_are_whole(void) {
+    static char dump[262144];
+    static const char *const says[] = {
+        NK_UI_STR(SHARED_DISCORD_DESCRIPTION), NK_UI_STR(SETTINGS_LOCAL_PLAY_OFF_SENTENCE),
+        NK_UI_STR(SETTINGS_COVER_ART_EXPLANATION), NK_UI_STR(SETTINGS_CHEATS_EXPLANATION),
+    };
+    NkUiConfig config;
+    NkUiTextBackend text = screen_test_text_backend();
+    PlayerUiSettingsModel model;
+    NkUi *ui;
+    memset(&config, 0, sizeof(config));
+    config.host = NK_UI_HOST_LAUNCHER;
+    config.text = &text;
+    ui = screen_ui_create(&config);
+    CHECK(ui != NULL, "create UI for the rows of a Windows build");
+    if (ui == NULL) return;
+    /* Tall enough to show every row: the button column's width is that of 1280 x 720. */
+    set_test_viewport(ui, 1280, 1200);
+    memset(&model, 0, sizeof(model));
+    model.page = PLAYER_UI_SETTINGS_PAGE_ONLINE;
+    model.host = NK_HOST_WINDOWS;
+    model.discord_available = true;
+    model.achievements_available = true;
+    model.cover_art_available = true;
+    model.news_available = true;
+    model.nickname = "Player";
+    model.logical_width = 1280.0f;
+    model.logical_height = 1200.0f;
+    for (int frame = 0; frame < 2; ++frame) {
+        nk_ui_begin(ui, 0.0);
+        (void)player_ui_screen_settings(ui, &model);
+        (void)nk_ui_end(ui);
+    }
+    CHECK(nk_ui_dump(ui, dump, sizeof(dump)) > 0u &&
+              strstr(dump, "\"ACHIEVEMENTS: OFF\"") != NULL, "the Achievements row is in view");
+    for (size_t i = 0u; i < sizeof(says) / sizeof(says[0]); ++i) {
+        CHECK(dump_says(dump, says[i]), says[i]);
+    }
+    CHECK(strstr(dump, "\xE2\x80\xA6\"") == NULL, "no text on the page ends in an ellipsis");
+    nk_ui_destroy(ui);
+}
+
+/* #5833: the Other server and Port offset forms carry the same name above their titles. */
+static void test_online_play_forms_say_experimental(void) {
+    static char dump[262144];
+    for (int port = 0; port < 2; ++port) {
+        char typed[NK_NICKNAME_MAX_BYTES + 1u] = "";
+        UiKeyboard keyboard;
+        NkUiConfig config;
+        NkUiTextBackend text = screen_test_text_backend();
+        PlayerUiNicknameModel form;
+        NkUi *ui;
+        memset(&config, 0, sizeof(config));
+        config.host = NK_UI_HOST_LAUNCHER;
+        config.text = &text;
+        ui = screen_ui_create(&config);
+        CHECK(ui != NULL, "create UI for the Online play forms");
+        if (ui == NULL) return;
+        set_test_viewport(ui, 1280, 800);
+        ui_keyboard_init(&keyboard, typed, NK_NICKNAME_MAX_BYTES, player_ui_nickname_accepts, NULL);
+        memset(&form, 0, sizeof(form));
+        form.keyboard = &keyboard;
+        form.server_mode = port == 0;
+        form.port_mode = port != 0;
+        form.logical_width = 1280.0f;
+        form.logical_height = 800.0f;
+        for (int frame = 0; frame < 2; ++frame) {
+            nk_ui_begin(ui, 0.0);
+            (void)player_ui_screen_nickname(ui, &form);
+            (void)nk_ui_end(ui);
+        }
+        CHECK(nk_ui_dump(ui, dump, sizeof(dump)) > 0u &&
+                  strstr(dump, "ONLINE PLAY (EXPERIMENTAL)\"") != NULL,
+              port ? "the Port offset form says Online play is Experimental"
+                   : "the Other server form says Online play is Experimental");
+        nk_ui_destroy(ui);
     }
 }
 
@@ -14382,7 +14455,8 @@ typedef struct { FlowCase which; int tab, w, h, pct; NkUiId id; int x0, y0, x1, 
 static const SwitchPagePlace k_switch_page_places[] = {
 /* SWITCH_PAGE_PLACES_BEGIN (generated by the probe of origin/main) */
 /* The Online page rows were measured again for #5833: "Online play (Experimental)" widens the
-   button column, so at 100 % text the sentences beside the buttons wrap sooner. */
+   button column, and a sentence beside its button wraps to all its lines instead of losing its
+   end after two, so at 100 % text the rows below it sit lower. */
 /* The Online page rows 0x455C, 0x4563 and 0x4565 sit one row lower than before the Local play
    switch (#4085), a row above them; 0x455C and 0x4565 sit lower again than on origin/main: the
    news switch (#4897) is a new row above them. Enhanced tab 0's rows 0x4544, 0x454C, 0x454F,
@@ -14395,10 +14469,10 @@ static const SwitchPagePlace k_switch_page_places[] = {
     {FLOW_WIZ_OPTIONS, -1, 1280, 720, 100, 0x004308u, 254, 361, 474, 405},
     {FLOW_WIZ_OPTIONS, -1, 1280, 720, 100, 0x60000021u, 210, 193, 1070, 536},
     {FLOW_SETTINGS_ONLINE, -1, 1280, 720, 100, 0x004515u, 304, 225, 609, 269},
-    {FLOW_SETTINGS_ONLINE, -1, 1280, 720, 100, 0x004556u, 304, 275, 609, 319},
-    {FLOW_SETTINGS_ONLINE, -1, 1280, 720, 100, 0x004563u, 304, 475, 609, 519},
-    {FLOW_SETTINGS_ONLINE, -1, 1280, 720, 100, 0x004565u, 304, 633, 609, 677},
-    {FLOW_SETTINGS_ONLINE, -1, 1280, 720, 100, 0x00455Cu, 304, 683, 609, 727},
+    {FLOW_SETTINGS_ONLINE, -1, 1280, 720, 100, 0x004556u, 304, 295, 609, 339},
+    {FLOW_SETTINGS_ONLINE, -1, 1280, 720, 100, 0x004563u, 304, 582, 609, 626},
+    {FLOW_SETTINGS_ONLINE, -1, 1280, 720, 100, 0x004565u, 304, 759, 609, 803},
+    {FLOW_SETTINGS_ONLINE, -1, 1280, 720, 100, 0x00455Cu, 304, 818, 609, 862},
     {FLOW_SETTINGS_ONLINE, -1, 1280, 720, 100, 0x60000021u, 260, 80, 1020, 648},
     {FLOW_SETTINGS_ONLINE_PLAY, -1, 1280, 720, 100, 0x00456Du, 304, 246, 524, 290},
     {FLOW_SETTINGS_ONLINE_PLAY, -1, 1280, 720, 100, 0x60000021u, 260, 80, 1020, 648},
@@ -14448,10 +14522,10 @@ static const SwitchPagePlace k_switch_page_places[] = {
     {FLOW_WIZ_OPTIONS, -1, 960, 540, 100, 0x004308u, 191, 270, 356, 303},
     {FLOW_WIZ_OPTIONS, -1, 960, 540, 100, 0x60000021u, 158, 144, 803, 402},
     {FLOW_SETTINGS_ONLINE, -1, 960, 540, 100, 0x004515u, 228, 176, 459, 209},
-    {FLOW_SETTINGS_ONLINE, -1, 960, 540, 100, 0x004556u, 228, 221, 459, 254},
-    {FLOW_SETTINGS_ONLINE, -1, 960, 540, 100, 0x004563u, 228, 371, 459, 404},
-    {FLOW_SETTINGS_ONLINE, -1, 960, 540, 100, 0x004565u, 228, 489, 459, 522},
-    {FLOW_SETTINGS_ONLINE, -1, 960, 540, 100, 0x00455Cu, 228, 527, 459, 560},
+    {FLOW_SETTINGS_ONLINE, -1, 960, 540, 100, 0x004556u, 228, 236, 459, 269},
+    {FLOW_SETTINGS_ONLINE, -1, 960, 540, 100, 0x004563u, 228, 450, 459, 483},
+    {FLOW_SETTINGS_ONLINE, -1, 960, 540, 100, 0x004565u, 228, 583, 459, 616},
+    {FLOW_SETTINGS_ONLINE, -1, 960, 540, 100, 0x00455Cu, 228, 635, 459, 668},
     {FLOW_SETTINGS_ONLINE, -1, 960, 540, 100, 0x60000021u, 195, 60, 765, 486},
     {FLOW_SETTINGS_ONLINE_PLAY, -1, 960, 540, 100, 0x00456Du, 228, 185, 393, 218},
     {FLOW_SETTINGS_ONLINE_PLAY, -1, 960, 540, 100, 0x60000021u, 195, 60, 765, 486},
@@ -22246,6 +22320,8 @@ int main(int argc, char **argv) {
     test_cheat_db_page_draws_its_status();
     test_online_play_row_measures_its_own_name();
     test_online_play_says_experimental_whole();
+    test_online_page_sentences_are_whole();
+    test_online_play_forms_say_experimental();
     test_display_settings_reach_the_design_system();
     test_accessibility_settings_reach_the_design_system();
     test_controller_back_prompt();

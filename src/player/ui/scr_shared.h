@@ -147,6 +147,7 @@ typedef struct {
 typedef struct {
     float cell;
     bool stacked;
+    bool whole; /* a sentence beside its button wraps to all its lines, not to two and an ellipsis */
     NkUiId down; /* 0, or the control a down move from the row's button lands on, for a page
                     whose rows scroll in a box: the nearest control down the screen can be a
                     button under the box, past rows the box has clipped away */

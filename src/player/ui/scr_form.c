@@ -88,7 +88,7 @@ static const char *scr_wizard_label(NkUi *ui, char *out, size_t cap, const char 
 WizardColumn scr_wizard_column(NkUi *ui, const WizardRow *rows, size_t count, float width,
                               bool stack_at_design_size) {
     NkUiTextStyle text = nk_ui_type(NK_UI_TYPE_BODY_S, 0u);
-    WizardColumn column = {WIZARD_VALUE_CELL, false, 0u};
+    WizardColumn column = {WIZARD_VALUE_CELL, false, false, 0u};
     char label[SCR_WIZARD_LABEL_MAX];
     float room;
     for (size_t i = 0u; i < count; ++i) {
@@ -184,10 +184,12 @@ bool scr_wizard_value_state(NkUi *ui, NkUiId id, NkUiId text_id, const char *nam
         }
     }
     /* Under its button the sentence has the full width and wraps whole: the rows stack so
-       that no sentence is cut, and it says what the setting does nowhere else. */
+       that no sentence is cut, and it says what the setting does nowhere else. Beside it, a
+       column marked whole does the same and its row grows; any other keeps to two lines. */
     {
         const char *shown =
-            column->stacked ? sentence : nk_ui_text_clamp(ui, sentence, &text, room, 2);
+            column->stacked || column->whole
+                ? sentence : nk_ui_text_clamp(ui, sentence, &text, room, 2);
         nk_ui_text(ui, text_id + 2u, shown, &text);
 #ifdef NK_PLAYER_UI_REGRESSION_TEST
         scr_wizard_report_cut(text_id, name, text_was_cut(label, buffer),

@@ -1652,6 +1652,11 @@ static void player_ui_local_play_fill(PlayerUiNk *player, const PlayerApp *app,
 }
 
 /* The Settings pages' model, from the player's settings. */
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+/* NK_UI_TEST_ONLINE_ROWS_ALL (player_ui_test.c): Discord status and Achievements both on offer. */
+bool player_ui_test_online_rows_all(void);
+#endif
+
 static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *app,
                                                 NkUiScale scale) {
     PlayerUiSettingsModel model;
@@ -1879,6 +1884,12 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
     /* RetroAchievements (#1316) is on the Online and developer page. */
     model.achievements_enabled = app->settings.achievements_enabled;
     model.achievements_available = app->achievements_store_available;
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+    if (player_ui_test_online_rows_all()) {
+        model.discord_available = true;
+        model.achievements_available = true;
+    }
+#endif
     model.achievements_signed_in = app->achievements_signed_in;
     model.achievements_account = app->achievements_account[0] ? app->achievements_account : NULL;
     model.achievements_status = app->achievements_status[0] ? app->achievements_status : NULL;

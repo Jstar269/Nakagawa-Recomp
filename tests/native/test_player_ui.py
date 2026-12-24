@@ -6817,6 +6817,39 @@ class NativePlayerUiTests(unittest.TestCase):
             rows[name] = (int(label_cut), int(sentence_cut))
         return rows
 
+    # Windows of the Online and developer page at 100 % text; at the first three Discord status's
+    # sentence was whole beside the bare name "Online play" (#5833).
+    ONLINE_PAGE_WINDOWS = ((1280, 720), (1280, 800), (1920, 1080), (1366, 705), (960, 540))
+
+    def test_next_ui_online_page_cuts_no_sentence_beside_the_experimental_name(self) -> None:
+        """#5833: with every row a Windows build offers and each switch Off, the longer name
+        "Online play (Experimental)" cuts no row's sentence at 100% text, in the shipped font.
+        Failing before: Discord status lost the end of "Nakagawa itself connects to nothing."."""
+        for width, height in self.ONLINE_PAGE_WINDOWS:
+            with self.subTest(window=f"{width}x{height}"):
+                run = self.next_ui_run("settings", self.TO_ONLINE_PAGE + ("WAIT_MS=200",),
+                                       width=width, height=height,
+                                       env_extra={"NK_UI_TEST_ONLINE_ROWS_ALL": "1"})
+                rows = self.wizard_rows(run)
+                for name in ("Discord status", "Online play (Experimental)", "Achievements"):
+                    self.assertIn(name, rows)
+                self.assertEqual([name for name, cut in rows.items() if cut != (0, 0)], [],
+                                 "no row on the page is cut short")
+
+    def test_next_ui_online_page_offers_cover_art_only_with_a_transport(self) -> None:
+        """#5663: the page shows Download cover art as the app's own answer says: with a
+        transport; without one, only while it is stored On."""
+        for no_transport, stored, shown in ((False, False, True), (True, False, False),
+                                            (True, True, True)):
+            with self.subTest(no_transport=no_transport, stored=stored):
+                run = self.next_ui_run(
+                    "settings", self.TO_ONLINE_PAGE + ("WAIT_MS=200",),
+                    settings={"download_cover_art": stored},
+                    env_extra={"NK_UI_TEST_COVER_ART_NO_TRANSPORT": "1"} if no_transport else None)
+                rows = self.wizard_rows(run)
+                self.assertIn("Show news", rows)
+                self.assertEqual("Download cover art" in rows, shown, rows)
+
     def test_next_ui_achievements_rows_and_list_show_whole(self) -> None:
         """#1316: at 960x540 with 150% text and at 1280x720 with 100%, the Achievements switch
         and the RetroAchievements row show their names and sentences whole, signed out

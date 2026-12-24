@@ -3182,6 +3182,10 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
             WizardColumn column = scr_wizard_column(ui, rows, row_count, inner - 32.0f,
                                                     model->achievements_enabled ||
                                                         online_play_host_in_sentence);
+            /* "Online play (Experimental)" widens the column too (#5833). Beside it a sentence
+               takes a third line rather than lose its end: Discord status ends by saying what
+               connects. */
+            column.whole = true;
             SettingsOnlineNav nav = {{0u}, 0u, PLAYER_UI_ID_SETTINGS_BACK};
             if (online_play_host_in_sentence) column.stacked = true;
             if (model->developer_mode) nav.after = PLAYER_UI_ID_SETTINGS_DEVELOPER_LOG;
