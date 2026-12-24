@@ -4,8 +4,10 @@
 from __future__ import annotations
 
 import ast
+import concurrent.futures
 import hashlib
 import json
+import multiprocessing
 import os
 from pathlib import Path
 import re
@@ -14,9 +16,10 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import types
 import unittest
-from typing import Any
+from typing import Any, Callable
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -27,7 +30,7 @@ import publication_policy
 import publish_audit
 import nk_cli
 import title_codegen_plan
-from nk_core import package_cache
+from nk_core import decrypt_tool, disc_expand_tool, package_cache
 from nk_doctor_checks import check_runtime_package_cache
 from nk_doctor_core import Report
 from makefile_text import read_makefile  # noqa: E402
@@ -95,6 +98,62 @@ def _link_folder(link: Path, target: Path) -> None:
         _winapi.CreateJunction(str(target), str(link))
     else:
         link.symlink_to(target, target_is_directory=True)
+
+
+_barrier: Any = None
+
+
+def _use_barrier(barrier: Any) -> None:
+    global _barrier
+    _barrier = barrier
+
+
+def _run_rounds(work: Callable[[Path], None], roots: list[Path]) -> list[str]:
+    errors = []
+    for root in roots:
+        _barrier.wait(60)
+        try:
+            work(root)
+        except Exception as exc:  # The other processes wait for this one's next round.
+            errors.append(f"{root.name}: {type(exc).__name__}: {exc}")
+    return errors
+
+
+def in_four_processes(work: Callable[[Path], None], roots: list[Path]) -> list[str]:
+    """Run ``work``, a function of a module, on each root in four processes at once.
+
+    Returns what went wrong in any of them.
+    """
+    context = multiprocessing.get_context("spawn")
+    with concurrent.futures.ProcessPoolExecutor(
+            4, mp_context=context, initializer=_use_barrier, initargs=(context.Barrier(4),)) as pool:
+        runs = [pool.submit(_run_rounds, work, roots) for _ in range(4)]
+        return [error for run in runs for error in run.result()]
+
+
+TOOL_BYTES = b"synthetic tool " * 4096
+
+
+def _slow_compiler(command: list[str], **_options: Any) -> types.SimpleNamespace:
+    """Write the output a piece at a time, as a compiler does, and link only whole objects."""
+    for argument in command:
+        if argument.endswith(".o") and "-c" not in command and Path(argument).read_bytes() != TOOL_BYTES:
+            return types.SimpleNamespace(returncode=1, stdout="", stderr=f"{argument} is not whole")
+    with open(command[command.index("-o") + 1], "wb", buffering=0) as output:
+        for start in range(0, len(TOOL_BYTES), 1024):
+            output.write(TOOL_BYTES[start:start + 1024])
+    return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+
+
+def _build_both_tools(root: Path) -> None:
+    for module in (decrypt_tool, disc_expand_tool):
+        with mock.patch.object(module, "_compiler", return_value="synthetic-cc"), \
+                mock.patch.object(module.subprocess, "run", side_effect=_slow_compiler):
+            tool = module.find_or_build_tool(root)
+        # Another process that still builds would change the tool under this one's reads.
+        for _ in range(20):
+            if tool.read_bytes() != TOOL_BYTES:
+                raise AssertionError(f"{tool.name} is not whole")
 
 
 class PackageCacheTests(unittest.TestCase):
@@ -2172,6 +2231,112 @@ class PackageCacheTests(unittest.TestCase):
             )
             self.assertEqual(list(cache_dir.glob("previous-ABCD12345-*")), [])
             self.assertEqual([p.name for p in target_dir.parent.iterdir()], ["ABCD12345"])
+
+    def test_a_build_whose_record_write_fails_or_stops_leaves_the_old_game_valid(self) -> None:
+        """#5958: a full disk or Ctrl+C at the record of a new build puts the old package back."""
+        package_cache.write_local_title_input_identity(self.root, self.identity)
+        record = package_cache.local_title_input_identity_path(self.root.resolve(), "TEST00001")
+        old_record = record.read_bytes()
+        target = self.root / "packages" / "TEST00001"
+        target.parent.mkdir()
+        old, key = self._completed_package("old")
+        old.rename(target)
+        old_manifest = (target / "completion-manifest.json").read_bytes()
+        build = self.root / "build"
+        shutil.copytree(target, build)
+        (build / "assets" / "nested.bin").write_bytes(b"new")
+        package_cache.write_completion_manifest(build, key)
+        cache = self.root / "cache" / "packages" / "TEST00001"
+        cache.mkdir(parents=True)
+        state = types.SimpleNamespace(
+            args=types.SimpleNamespace(target="host"), build_dir=build, cache_dir=cache,
+            cache_key=key, disc_id="TEST00001", entry_root=None, native_only=False,
+            package_started=0.0, reporter=mock.Mock(is_json_stdout=True), stage_observer=None,
+            target_dir=target, title_input_identity=self.identity, user_root=self.root)
+        for failure in (OSError(28, "No space left on device"), KeyboardInterrupt()):
+            with self.subTest(failure=type(failure).__name__):
+                with mock.patch.object(package_cache, "_atomic_write", side_effect=failure), \
+                        self.assertRaises(type(failure)):
+                    nk_cli._package_promote(state)
+                self.assertEqual((target / "completion-manifest.json").read_bytes(), old_manifest)
+                self.assertEqual(package_cache.validate_package_cache(target, expected_key=key)[0], True)
+                self.assertEqual(record.read_bytes(), old_record)
+                self.assertEqual(list(cache.iterdir()), [])
+                self.assertEqual([path.name for path in target.parent.iterdir()], ["TEST00001"])
+        self.assertEqual(nk_cli._package_promote(state), 0)
+        self.assertEqual((target / "assets" / "nested.bin").read_bytes(), b"new")
+
+    def test_four_processes_that_build_the_tools_at_once_each_get_a_whole_one(self) -> None:
+        """#5958: no process starts a tool that another one is still writing."""
+        sources = {
+            *decrypt_tool.CLI_SOURCES, *disc_expand_tool.CORE_SOURCES,
+            disc_expand_tool._platform_source(), *disc_expand_tool.CORE_HEADERS,
+            *disc_expand_tool.LIBCHDR_SOURCES,
+        }
+        roots = [self.root / f"round-{index}" for index in range(20)]
+        for root in roots:
+            for relative in sources:
+                path = root / relative
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(relative.encode("utf-8"))
+        self.assertEqual(in_four_processes(_build_both_tools, roots), [])
+        for root in roots:
+            self.assertEqual(sorted(path.name for path in (root / "build").iterdir()),
+                             ["nk_decrypt_tool", "nk_disc_expand_tool"])
+
+    def test_a_folder_in_use_is_kept_when_whole_and_passed_over_when_not(self) -> None:
+        """#5958: Windows refuses to replace a folder or a file that somebody has open."""
+        place = self.root / "cache" / "shared"
+
+        def make(folder: Path) -> None:
+            (folder / "file").write_bytes(b"whole")
+
+        def second(folder: Path) -> None:
+            make(folder)
+            package_cache.make_folder_once(place, make)  # Another process is done first.
+
+        self.assertEqual(package_cache.make_folder_once(place, second), place)
+        self.assertEqual([path.name for path in place.parent.iterdir()], ["shared"])
+
+        (place / "file").write_bytes(b"half")
+        with mock.patch.object(package_cache.os, "replace",
+                               side_effect=PermissionError(13, "Access is denied")):
+            own = package_cache.make_folder_once(place, make)
+        self.assertNotEqual(own, place)
+        self.assertEqual((own / "file").read_bytes(), b"whole")
+        self.assertEqual(sorted(path.name for path in place.iterdir()), [".complete", "file"])
+        # Once nobody has it open it is made whole, and a new key gives it new files.
+        self.assertEqual(package_cache.make_folder_once(place, make), place)
+        self.assertEqual((place / "file").read_bytes(), b"whole")
+        with mock.patch.object(package_cache, "_copy_files_over",
+                               wraps=package_cache._copy_files_over) as copy:
+            self.assertEqual(package_cache.make_folder_once(place, make, "newer"), place)
+        copy.assert_called_once()
+
+    def test_a_stopped_copy_leaves_nothing_and_a_killed_one_goes_a_day_later(self) -> None:
+        """#5958: a work folder goes only when its process has ended and it is a day old."""
+        place = self.root / "cache" / "shared"
+
+        def stopped(folder: Path) -> None:
+            (folder / "file").write_bytes(b"half")
+            raise KeyboardInterrupt
+
+        with self.assertRaises(KeyboardInterrupt):
+            package_cache.make_folder_once(place, stopped)
+        self.assertEqual(list(place.parent.iterdir()), [])
+
+        ended = subprocess.Popen([sys.executable, "-c", ""])
+        ended.wait()
+        day_old = time.time() - 25 * 60 * 60
+        folders = {}
+        for name, pid, when in (("killed", ended.pid, day_old), ("just killed", ended.pid, time.time()),
+                                ("running", os.getpid(), day_old)):
+            folders[name] = place.parent / f".other.{pid}-{name.replace(' ', '_')}.new"
+            folders[name].mkdir()
+            os.utime(folders[name], (when, when))
+        package_cache.make_folder_once(place, lambda folder: None)
+        self.assertEqual({name for name, folder in folders.items() if folder.exists()},
+                         {"just killed", "running"})
 
     def test_reusing_a_cache_entry_writes_the_record_before_the_previous_package_goes(self) -> None:
         """#4660 on the build's own route: _package_cache_check promotes a cache entry

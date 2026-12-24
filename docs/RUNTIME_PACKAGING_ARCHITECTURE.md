@@ -616,7 +616,7 @@ What the player does (it suggests a rebuild and never forces one):
 A rebuild never removes the old package first. The build runs in the
 content-addressed cache entry, is validated, copied next to the package,
 validated again, and only then swapped in, with the old package moved back if
-the swap fails (`_promote_cache_entry` in `tools/nk_cli.py`). It also stays on
+the swap fails (`_promote_staged_package` in `tools/nk_cli.py`). It also stays on
 disk until the title's identity record is written, and goes back if that write
 fails or the build is cancelled during it (a process killed outright cannot run
 this step). A failed or
