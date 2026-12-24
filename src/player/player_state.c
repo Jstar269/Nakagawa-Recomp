@@ -6793,6 +6793,22 @@ void player_app_set_error_with_details(PlayerApp *app, const char *code, const c
              details ? details : "");
 }
 
+const char *player_saves_error_split(const char *error, char *code, size_t code_size) {
+    size_t length = strspn(error, "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_");
+    bool named = memchr(error, '_', length) != NULL && strncmp(error + length, ": ", 2u) == 0;
+    (void)snprintf(code, code_size, "%.*s", named ? (int)length : 0, error);
+    return named ? error + length + 2u : error;
+}
+
+void player_app_set_saves_error(PlayerApp *app, const char *code, const char *title,
+                                const char *error, const char *recovery_label,
+                                PlayerView return_view) {
+    char named[48];
+    const char *message = player_saves_error_split(error, named, sizeof(named));
+    player_app_set_error_with_details(app, code, title, message, named, recovery_label,
+                                      return_view);
+}
+
 void player_app_set_cli_not_found_error(PlayerApp *app,
                                         const char *recovery_label,
                                         PlayerView return_view) {
@@ -8464,8 +8480,8 @@ bool player_app_launch_begin(PlayerApp *app, int game_index, PlayerLaunchWork *w
        stack bytes (#5029). */
     char recovery[PLAYER_ERROR_DETAILS_MAX] = "";
     if (!player_saves_recover(recovery, sizeof(recovery))) {
-        player_app_set_error(app, "SAVES_LAYOUT_IO", "Check your saves", recovery,
-                             "Back to library", VIEW_LIBRARY);
+        player_app_set_saves_error(app, "SAVES_LAYOUT_IO", "Check your saves", recovery,
+                                   "Back to library", VIEW_LIBRARY);
         return false;
     }
     snprintf(work->stick_written_by, sizeof(work->stick_written_by), "%s", app->player_version);
@@ -13502,23 +13518,23 @@ PlayerSavesPlace player_app_saves_place(const char **code) {
 /* Why a Saves action cannot run in this place, ending in `tail` ("Nothing was restored."). */
 static void player_saves_place_refusal(PlayerSavesPlace place, const char *code,
                                        const char *tail, char *error, size_t error_size) {
-    const char *why = "the record of the shared Memory Stick (nakagawa-saves.json) could not be "
+    const char *why = "The record of the shared Memory Stick (nakagawa-saves.json) could not be "
                       "read";
     if (place == PLAYER_SAVES_MOVING) {
         player_saves_error(error, error_size,
-                           "SAVES_NOT_MOVED: the saves are being moved to the shared Memory Stick. "
+                           "SAVES_NOT_MOVED: The saves are being moved to the shared Memory Stick. "
                            "Try again when the move is done. %s", tail);
         return;
     }
     if (code && strcmp(code, nk_memstick_layout_result_code(NK_MEMSTICK_LAYOUT_NEWER)) == 0) {
-        why = "a newer version of Nakagawa set up the shared Memory Stick, so use that version";
+        why = "A newer version of Nakagawa set up the shared Memory Stick, so use that version";
     } else if (code &&
                strcmp(code, nk_memstick_layout_result_code(NK_MEMSTICK_LAYOUT_DAMAGED)) == 0) {
-        why = "the record of the shared Memory Stick (nakagawa-saves.json) is damaged";
+        why = "The record of the shared Memory Stick (nakagawa-saves.json) is damaged";
     }
-    player_saves_error(error, error_size, "%s: %s. %s",
+    player_saves_error(error, error_size, "%s: %s.%s%s",
                        code ? code : nk_memstick_layout_result_code(NK_MEMSTICK_LAYOUT_IO), why,
-                       tail);
+                       tail[0] ? " " : "", tail);
 }
 
 static bool player_homebrew_key_valid(const char *key);
@@ -13595,12 +13611,12 @@ static void player_stick_lock_refusal(bool io, const char *tail, char *error,
                                       size_t error_size) {
     if (io) {
         player_saves_error(error, error_size,
-                           "SAVES_LAYOUT_IO: the lock file of the shared Memory Stick could not "
+                           "SAVES_LAYOUT_IO: The lock file of the shared Memory Stick could not "
                            "be opened.%s%s", tail[0] ? " " : "", tail);
         return;
     }
     player_saves_error(error, error_size,
-                       "STICK_IN_USE: the shared Memory Stick is in use by a game or by another "
+                       "STICK_IN_USE: The shared Memory Stick is in use by a game or by another "
                        "Nakagawa window. Stop the game and try again.%s%s", tail[0] ? " " : "",
                        tail);
 }
@@ -13690,8 +13706,8 @@ static bool player_stick_open_library(PlayerApp *log_app, const PlayerStickLibra
         !nk_memstick_layout_paths(real, &stick->paths)) {
         if (code_out) *code_out = nk_memstick_ownership_result_code(NK_MEMSTICK_OWNERSHIP_NOT_READY);
         player_saves_error(error, error_size,
-                           "SAVES_STICK_NOT_READY: the shared Memory Stick could not be found. %s",
-                           tail);
+                           "SAVES_STICK_NOT_READY: The shared Memory Stick could not be found.%s%s",
+                           tail[0] ? " " : "", tail);
         return false;
     }
     if (lock) {
@@ -13723,7 +13739,8 @@ static bool player_stick_open_library(PlayerApp *log_app, const PlayerStickLibra
         if (code_out) *code_out = nk_memstick_ownership_result_code(read);
         player_saves_error(error, error_size,
                            "%s: Nakagawa could not tell which saves on the shared Memory Stick are "
-                           "this game's. %s", nk_memstick_ownership_result_code(read), tail);
+                           "this game's.%s%s", nk_memstick_ownership_result_code(read),
+                           tail[0] ? " " : "", tail);
         player_stick_close(stick);
         return false;
     }
@@ -13741,8 +13758,9 @@ static bool player_stick_open(PlayerApp *log_app, const PlayerApp *app, int game
         memset(stick, 0, sizeof(*stick));
         if (code_out) *code_out = nk_memstick_ownership_result_code(NK_MEMSTICK_OWNERSHIP_IO);
         player_saves_error(error, error_size,
-                           "SAVES_OWNERSHIP_IO: there was not enough memory to tell which saves "
-                           "on the shared Memory Stick are this game's. %s", tail);
+                           "SAVES_OWNERSHIP_IO: There was not enough memory to tell which saves "
+                           "on the shared Memory Stick are this game's.%s%s",
+                           tail[0] ? " " : "", tail);
         return false;
     }
     opened = player_stick_open_library(log_app, library, count,
@@ -14461,7 +14479,6 @@ size_t player_app_list_save_units(const PlayerApp *app, int game_index, PlayerSa
     PlayerSaveUnitSummary local;
     PlayerStick stick;
     const char *code = NULL;
-    char error[256];
     size_t written = 0u;
     if (!summary) summary = &local;
     memset(summary, 0, sizeof(*summary));
@@ -14474,16 +14491,16 @@ size_t player_app_list_save_units(const PlayerApp *app, int game_index, PlayerSa
     }
     summary->place = player_app_saves_place(&code);
     if (summary->place == PLAYER_SAVES_REFUSED) {
-        snprintf(summary->problem, sizeof(summary->problem), "%s", code ? code : "");
+        player_saves_place_refusal(summary->place, code, "", summary->problem,
+                                   sizeof(summary->problem));
         return 0u;
     }
     if (summary->place != PLAYER_SAVES_SHARED_STICK || !app || game_index < 0 ||
         game_index >= app->game_count) {
         return 0u;
     }
-    if (!player_stick_open(NULL, app, game_index, false, &stick, "", &code, error,
-                           sizeof(error))) {
-        snprintf(summary->problem, sizeof(summary->problem), "%s", code ? code : "");
+    if (!player_stick_open(NULL, app, game_index, false, &stick, "", NULL, summary->problem,
+                           sizeof(summary->problem))) {
         return 0u;
     }
     for (size_t i = 0; i < stick.units.unit_count; ++i) {

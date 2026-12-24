@@ -15852,8 +15852,8 @@ static void test_saves_on_a_ready_shared_stick(void) {
         /* #5029: a launch that finds an interrupted swap and cannot take the lock says so, the
            sentence ending where it ends ("... could not be opened."), with no space after it. */
         char marker[NK_MAX_PATH * 2];
-        static const char *const lock_io = "SAVES_LAYOUT_IO: the lock file of the shared Memory "
-                                           "Stick could not be opened.";
+        static const char *const lock_io = "The lock file of the shared Memory Stick could not be "
+                                           "opened.";
         PlayerLaunchWork *work = (PlayerLaunchWork *)calloc(1, sizeof(*work));
         assert(work);
         stick_test_path(marker, sizeof(marker), s.paths.saves, ".nakagawa-save-swap");
@@ -15865,6 +15865,8 @@ static void test_saves_on_a_ready_shared_stick(void) {
         if (strcmp(app->last_error.message, lock_io) != 0)
             fprintf(stderr, "lock I/O card: \"%s\"\n", app->last_error.message);
         assert(strcmp(app->last_error.message, lock_io) == 0);
+        /* #5918: the code is the details', not the start of the sentence. */
+        assert(strcmp(player_error_card_details(&app->last_error), "SAVES_LAYOUT_IO") == 0);
         assert(nk_remove_utf8(marker) == 0);
         free(work);
     }
@@ -16179,7 +16181,7 @@ static void test_saves_refuse_while_the_stick_is_moving(void) {
     assert(strcmp(folder, f.saves) == 0);
     assert(player_app_restore_saves(app, 0, backup, "20261129-120100", kept, sizeof(kept), error,
                                     sizeof(error)) == PLAYER_SAVES_FAILED);
-    assert(strstr(error, "SAVES_NOT_MOVED: the saves are being moved to the shared Memory Stick") !=
+    assert(strstr(error, "SAVES_NOT_MOVED: The saves are being moved to the shared Memory Stick") !=
            NULL);
     removal_test_path(pick, sizeof(pick), native_test_get_root(), "pickm2744", "SAVEDATA",
                       "SVM02744DATA09");
@@ -16203,6 +16205,23 @@ static void test_saves_refuse_while_the_stick_is_moving(void) {
     assert(!player_app_open_save_folder_path(app, 0, folder, sizeof(folder), error,
                                              sizeof(error)));
     assert(strstr(error, code) != NULL);
+    /* #5918: the card and the page say the sentence; the code is the card's details. */
+    {
+        char named[48];
+        const char *sentence = player_saves_error_split(error, named, sizeof(named));
+        assert(strcmp(named, code) == 0 &&
+               strcmp(sentence, "The record of the shared Memory Stick (nakagawa-saves.json) is "
+                                "damaged. The save folder was not opened.") == 0);
+        player_app_set_saves_error(app, "FOLDER_OPEN_FAILED", "title", error, "Back", VIEW_LIBRARY);
+        assert(strcmp(app->last_error.message, sentence) == 0 &&
+               strcmp(player_error_card_details(&app->last_error), code) == 0);
+        player_app_set_view(app, VIEW_LIBRARY);
+        assert(strcmp(player_saves_error_split("PSP/SAVEDATA: gone.", named, sizeof(named)),
+                      "PSP/SAVEDATA: gone.") == 0 && named[0] == '\0');
+        assert(player_app_list_save_units(app, 0, NULL, 0u, &summary) == 0u &&
+               strcmp(player_saves_error_split(summary.problem, named, sizeof(named)),
+                      "The record of the shared Memory Stick (nakagawa-saves.json) is damaged.") == 0);
+    }
 
     assert(nk_remove_utf8(paths.record) == 0);
     assert(nk_platform_path_missing(paths.record) && nk_platform_path_missing(paths.stick) &&
@@ -16344,7 +16363,10 @@ static void test_saves_interrupted_swaps(void) {
             assert(nk_platform_file_lock_acquire(&other, s.paths.lock, 0u));
             assert(player_app_list_save_units(s.app, 0, NULL, 0u, &summary) == 0u);
             assert(summary.place == PLAYER_SAVES_REFUSED);
-            assert(strstr(summary.problem, "STICK_IN_USE") != NULL);
+            char code[48];
+            assert(strncmp(player_saves_error_split(summary.problem, code, sizeof(code)),
+                           "The shared Memory Stick is in use", 33u) == 0 &&
+                   strcmp(code, "STICK_IN_USE") == 0);
             assert(summary.problem_kind == PLAYER_SAVE_UNITS_PROBLEM_OTHER);
             assert(summary.recovery_path[0] == '\0');
             nk_platform_file_lock_release(&other);

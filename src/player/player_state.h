@@ -2000,7 +2000,7 @@ typedef struct {
     uint64_t bytes;          /* the size of all of them */
     uint64_t own_bytes;      /* the size of its own ones: what Remove with saves deletes */
     size_t unclaimed_count;  /* units on the stick no library game claims */
-    char problem[160];       /* why the units could not be read ("SAVES_CLAIMS_DAMAGED"), or "" */
+    char problem[256];       /* why the units could not be read, "CODE: sentence", or "" */
     PlayerSaveUnitsProblemKind problem_kind;
     char recovery_path[NK_MAX_PATH * 2]; /* the whole path of a failed swap recovery, or "" */
 } PlayerSaveUnitSummary;
@@ -2146,6 +2146,14 @@ void player_app_error_recover(PlayerApp *app);
 void player_app_set_error_with_details(PlayerApp *app, const char *code, const char *title,
                                        const char *msg, const char *details,
                                        const char *recovery_label, PlayerView return_view);
+/* The saves code writes a refusal as "CODE: sentence" (STICK_IN_USE, a SAVES_* code), for the log
+   and Copy details. The player reads the sentence, which this returns; code gets the code, or ""
+   for an error that names none. */
+const char *player_saves_error_split(const char *error, char *code, size_t code_size);
+/* player_app_set_error for such an error: the sentence is the card's, its code the details'. */
+void player_app_set_saves_error(PlayerApp *app, const char *code, const char *title,
+                                const char *error, const char *recovery_label,
+                                PlayerView return_view);
 void player_app_set_cli_not_found_error(PlayerApp *app,
                                         const char *recovery_label,
                                         PlayerView return_view);

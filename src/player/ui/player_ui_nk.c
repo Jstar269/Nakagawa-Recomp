@@ -3138,6 +3138,14 @@ static void player_ui_saves_bytes(char *out, size_t cap, uint64_t bytes) {
     }
 }
 
+/* Why the game's saves are not listed: the page says the sentence, the log keeps its code. */
+static void player_ui_saves_problem(PlayerUiNk *player, const char *problem) {
+    char code[48];
+    (void)snprintf(player->saves_units_problem, sizeof(player->saves_units_problem), "%s",
+                   player_saves_error_split(problem, code, sizeof(code)));
+    fprintf(stderr, "[PLAYER] The Saves page could not list the saves: %s\n", problem);
+}
+
 static void player_ui_saves_reload(PlayerUiNk *player, const PlayerApp *app, int index) {
     static const char *const kinds[PLAYER_SAVE_BACKUP_KIND_COUNT] = {
         NK_UI_STR(ADAPTER_SAVES_BACKUP_REGULAR), NK_UI_STR(ADAPTER_SAVES_BACKUP_BEFORE_RESTORE),
@@ -3179,14 +3187,16 @@ static void player_ui_saves_reload(PlayerUiNk *player, const PlayerApp *app, int
         player->saves_unit_count = listed;
         player->saves_units_more = summary.unit_count > listed ? summary.unit_count - listed : 0u;
         if (summary.unclaimed_count > 0u) {
-            (void)snprintf(player->saves_units_note, sizeof(player->saves_units_note),
-                           NK_UI_STR(REMOVE_SAVES_UNCLAIMED_FORMAT),
-                           (unsigned long)summary.unclaimed_count);
+            if (summary.unclaimed_count == 1u) {
+                (void)snprintf(player->saves_units_note, sizeof(player->saves_units_note), "%s",
+                               NK_UI_STR(REMOVE_SAVES_UNCLAIMED_ONE));
+            } else {
+                (void)snprintf(player->saves_units_note, sizeof(player->saves_units_note),
+                               NK_UI_STR(REMOVE_SAVES_UNCLAIMED_FORMAT),
+                               (unsigned long)summary.unclaimed_count);
+            }
         }
-        if (summary.problem[0] != '\0') {
-            (void)snprintf(player->saves_units_problem, sizeof(player->saves_units_problem),
-                           NK_UI_STR(REMOVE_SAVES_UNITS_PROBLEM_FORMAT), summary.problem);
-        }
+        if (summary.problem[0] != '\0') player_ui_saves_problem(player, summary.problem);
         if (summary.unit_count > 0u) {
             player->saves_has = true;
             player->saves_bytes = summary.bytes;
@@ -3210,8 +3220,7 @@ static void player_ui_saves_reload(PlayerUiNk *player, const PlayerApp *app, int
             (void)snprintf(player->saves_units_problem, sizeof(player->saves_units_problem),
                            format, summary.recovery_path);
         } else {
-            (void)snprintf(player->saves_units_problem, sizeof(player->saves_units_problem),
-                           NK_UI_STR(REMOVE_SAVES_UNITS_PROBLEM_FORMAT), summary.problem);
+            player_ui_saves_problem(player, summary.problem);
         }
     } else if (player_app_save_folder(&app->games[index], folder, sizeof(folder)) &&
                !nk_platform_path_missing(folder) && nk_platform_tree_size(folder, NULL, &bytes) &&
@@ -3655,7 +3664,7 @@ static void player_ui_saves_add(PlayerUiNk *player, PlayerApp *app, int index,
         return;
     }
     player_ui_saves_status(player, PLAYER_UI_NOTE_NEUTRAL, "");
-    player_app_set_error(app, "SAVES_ADD_FAILED", NK_UI_STR(ADAPTER_SAVES_ADD_ERROR_TITLE),
+    player_app_set_saves_error(app, "SAVES_ADD_FAILED", NK_UI_STR(ADAPTER_SAVES_ADD_ERROR_TITLE),
                          error[0] != '\0' ? error : NK_UI_STR(ADAPTER_SAVES_ADD_ERROR),
                          NK_UI_STR(ADAPTER_RECOVERY_BACK),
                          VIEW_LIBRARY);
@@ -3735,7 +3744,7 @@ static void player_ui_saves_op(PlayerUiNk *player, PlayerApp *app, int index, un
                                    NK_UI_STR(ADAPTER_SAVES_NONE_TO_BACK_UP));
         } else {
             player_ui_saves_status(player, PLAYER_UI_NOTE_NEUTRAL, "");
-            player_app_set_error(app, "SAVES_BACKUP_FAILED", NK_UI_STR(ADAPTER_SAVES_BACKUP_ERROR_TITLE),
+            player_app_set_saves_error(app, "SAVES_BACKUP_FAILED", NK_UI_STR(ADAPTER_SAVES_BACKUP_ERROR_TITLE),
                                  error[0] != '\0' ? error
                                                   : NK_UI_STR(ADAPTER_SAVES_BACKUP_ERROR),
                                  NK_UI_STR(ADAPTER_RECOVERY_BACK), VIEW_LIBRARY);
@@ -3806,7 +3815,7 @@ static void player_ui_saves_op(PlayerUiNk *player, PlayerApp *app, int index, un
                                                               : PLAYER_UI_NOTE_DONE, text);
         } else {
             player_ui_saves_status(player, PLAYER_UI_NOTE_NEUTRAL, "");
-            player_app_set_error(app, "SAVES_RESTORE_FAILED", NK_UI_STR(ADAPTER_SAVES_RESTORE_ERROR_TITLE),
+            player_app_set_saves_error(app, "SAVES_RESTORE_FAILED", NK_UI_STR(ADAPTER_SAVES_RESTORE_ERROR_TITLE),
                                  error[0] != '\0' ? error
                                                   : NK_UI_STR(ADAPTER_SAVES_RESTORE_ERROR),
                                  NK_UI_STR(ADAPTER_RECOVERY_BACK), VIEW_LIBRARY);
