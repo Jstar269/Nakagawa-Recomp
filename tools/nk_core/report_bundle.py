@@ -93,16 +93,20 @@ _ESCAPED_CHAR = r"\\[uU][0-9a-fA-F]{4}"
 _APOSTROPHE = r"(?<=[A-Za-z0-9\x80-\U0010ffff])'(?=[A-Za-z\x80-\U0010ffff])"
 # ``\\?\`` or ``\\.\``, also JSON-escaped.
 _DEVICE_PREFIX = r"\\{2,4}[?.]\\{1,2}"
+# In "a user folder to another drive" the name takes the words, but not the drive: without its letter
+# the rest is no path any more. Nor the prefix, which a POSIX name could take for its own letters.
+_NEXT_PATH = r"(?:(?<![A-Za-z0-9])|" + _AFTER_ESCAPE + r")[A-Za-z]:[\\/]|" + _DEVICE_PREFIX
 _USERS_DIR = re.compile(
     r"(?:" + _DEVICE_PREFIX + r"|file:/+)?"
     r"(?:(?:/mnt/[A-Za-z]|[A-Za-z]:))?"
     r"[\\/]+(?:Users|Documents and Settings)[\\/]+"
     # Spaces belong to a profile name; line breaks and tabs end it.
-    r"(?P<name>(?:[^\\/\"'<>|:*?,;(){}\[\]\r\n\t]|" + _ESCAPED_CHAR + r"|" + _APOSTROPHE + r")+)",
+    r"(?P<name>(?:(?!" + _NEXT_PATH + r")(?:[^\\/\"'<>|:*?,;(){}\[\]\r\n\t]|" + _ESCAPED_CHAR + r"|" +
+    _APOSTROPHE + r"))+)",
     re.IGNORECASE)
 _POSIX_HOME = re.compile(
     r"(?:(?<![A-Za-z0-9_.\-])|" + _AFTER_ESCAPE + r")(?:/var)?/(?:home|Users)/"
-    r"(?P<name>(?:[^/\"'<>|:*?,;(){}\[\]\r\n\t]|" + _APOSTROPHE + r")+)"
+    r"(?P<name>(?:(?!" + _NEXT_PATH + r")(?:[^/\"'<>|:*?,;(){}\[\]\r\n\t]|" + _APOSTROPHE + r"))+)"
 )
 # A path outside the profile folder (#4327): a drive (with a ``\\?\``, ``\\.\`` or ``file:///``
 # prefix, or a WSL ``/mnt/x`` mount) or a UNC share (also ``\\?\UNC\``), JSON-escaped or not.
@@ -200,7 +204,7 @@ def _path_regex(path: str) -> re.Pattern[str] | None:
     drive = re.match(r"^([A-Za-z]):[\\/]*", text)
     if drive:
         parts = [p for p in re.split(r"[\\/]+", text[drive.end():]) if p]
-        head = (r"(?:" + _DEVICE_PREFIX + r"|file:/+|/)?(?:/mnt/)?" +
+        head = (r"(?:" + _DEVICE_PREFIX + r"|file:/+|/mnt/|/)?" +
                 re.escape(drive.group(1)) + r":" + (_SEP if parts else ""))
         flags = re.IGNORECASE
     else:
@@ -325,7 +329,12 @@ def redact_text(text: str, identity: Identity) -> str:
             text = pattern.sub("~", text)
 
     def users_dir(match: re.Match[str]) -> str:
-        return match.group(0) if match.group("name").lower() in GENERIC_PROFILE_NAMES else "~"
+        name = match.group("name")
+        if name.lower() in GENERIC_PROFILE_NAMES:
+            return match.group(0)
+        # No folder name ends in these: they part it from the next path. Without one, a share there
+        # would touch the "~" and look like a JSON-escaped folder below it.
+        return "~" + name[-1] if name[-1] in " =" else "~"
 
     text = _USERS_DIR.sub(users_dir, text)
     text = _POSIX_HOME.sub(users_dir, text)

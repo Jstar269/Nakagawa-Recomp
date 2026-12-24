@@ -7474,6 +7474,14 @@ static bool player_report_is_apostrophe(const char *p) {
     return *p == '\'' && (isalnum(before) || before >= 0x80u) && (isalpha(after) || after >= 0x80u);
 }
 
+/* The next path at `at`, inside a match that began at `start`: a drive or a "\\?\" prefix, where a
+   user folder's name ends (report_bundle._NEXT_PATH). */
+static bool player_report_is_next_path(const char *start, const char *at) {
+    if (player_report_match_device_prefix(at) > 0) return true;
+    return isalpha((unsigned char)at[0]) && at[1] == ':' && player_report_is_sep(at[2]) &&
+           (!isalnum((unsigned char)at[-1]) || player_redact_after_escape(start, at));
+}
+
 /* Matches report_bundle._USERS_DIR at p (case-insensitive). */
 static size_t player_report_match_users_dir(const char *p, bool *is_generic_out) {
     const char *cur = p;
@@ -7514,7 +7522,7 @@ static size_t player_report_match_users_dir(const char *p, bool *is_generic_out)
     if (!player_report_is_sep(*cur)) return 0;
     while (player_report_is_sep(*cur)) ++cur;
     const char *name_start = cur;
-    for (;;) {
+    while (!player_report_is_next_path(p, cur)) {
         size_t escaped = player_report_match_escaped_char(cur);
         if (escaped == 0 && !player_report_is_profile_name_char(*cur, false) &&
             !player_report_is_apostrophe(cur)) break;
@@ -7548,7 +7556,8 @@ static size_t player_report_match_posix_home(const char *start, const char *p,
         return 0;
     }
     const char *name_start = cur;
-    while (player_report_is_profile_name_char(*cur, true) || player_report_is_apostrophe(cur))
+    while (!player_report_is_next_path(p, cur) &&
+           (player_report_is_profile_name_char(*cur, true) || player_report_is_apostrophe(cur)))
         ++cur;
     size_t name_len = (size_t)(cur - name_start);
     if (name_len == 0) return 0;
@@ -7719,6 +7728,15 @@ static void player_report_redact_home(const char *in, const char *home, char *ou
     out[used] = '\0';
 }
 
+/* "~" for the user folder that ends at `end`, and the space or "=" its match ends in: no folder name
+   does, so it parts the folder from the next path. Without it, a share there would touch the "~" and
+   look like a JSON-escaped folder below it (users_dir in report_bundle.redact_text). */
+static bool player_report_append_home(char *out, size_t out_size, size_t *used, const char *end) {
+    const char shown[2] = {'~', end[-1]};
+    return player_report_buf_append(out, out_size, used, shown,
+                                    end[-1] == ' ' || end[-1] == '=' ? 2u : 1u);
+}
+
 static void player_report_redact_users_dir(const char *in, char *out, size_t out_size) {
     size_t used = 0;
     const char *p = in;
@@ -7730,7 +7748,7 @@ static void player_report_redact_users_dir(const char *in, char *out, size_t out
             if (is_generic) {
                 if (!player_report_buf_append(out, out_size, &used, p, len)) break;
             } else {
-                if (!player_report_buf_append(out, out_size, &used, "~", 1u)) break;
+                if (!player_report_append_home(out, out_size, &used, p + len)) break;
             }
             p += len;
             continue;
@@ -7752,7 +7770,7 @@ static void player_report_redact_posix_home(const char *in, char *out, size_t ou
             if (is_generic) {
                 if (!player_report_buf_append(out, out_size, &used, p, len)) break;
             } else {
-                if (!player_report_buf_append(out, out_size, &used, "~", 1u)) break;
+                if (!player_report_append_home(out, out_size, &used, p + len)) break;
             }
             p += len;
             continue;

@@ -3106,6 +3106,23 @@ static const struct {
     {"\\\\NASBOX\\homes\\Synth", "Synth", "NASBOX",
      "\"\\\\\\\\NASBOX\\\\homes\\\\Synth\\\\x\" on nasbox",
      "\"~\\\\x\" on <host>"},
+    /* The next path after another account's folder: the words between go with the name. */
+    {"", "", "", "moved C:\\@U\\Morgan to \\\\NASBOX\\Secret\\x", "moved ~ <path>"},
+    {"", "", "", "moved C:\\@U\\Morgan to \\\\?\\D:\\Secret\\x", "moved ~ <path>"},
+    {"", "", "", "C:\\@U\\Public and \\\\NASBOX\\Secret\\x", "~ <path>"},
+    {"C:\\@U\\Synth Example", "Synth Example", "",
+     "C:\\@U\\SYNTHE~1 \\\\NASBOX\\Secret\\x",
+     "~ <path>"},
+    {"", "", "", "C:\\@U\\Morgan=\\\\NASBOX\\Secret\\x", "~=<path>"},
+    {"", "", "",
+     "\"C:\\\\@U\\\\Morgan to \\\\\\\\NASBOX\\\\Secret\\\\x\"",
+     "\"~ <path>\""},
+    {"", "", "", "moved C:\\@U\\Morgan to D:\\Secret\\x", "moved ~ <path>"},
+    {"", "", "", "C:\\@U\\Morgan to D:\\@U\\Secret\\x", "~ ~\\x"},
+    {"", "", "", "/@H/morgan to D:/Secret/x", "~ <path>"},
+    {"", "", "", "/@H/morgan to \\\\?\\D:\\Secret\\x", "~ <path>"},
+    {"", "", "", "\"/@H/morgan\\nD:\\\\Secret\\\\x\"", "\"~<path>\""},
+    {"D:\\Profiles\\Synth", "Synth", "", "//mnt/D:\\Profiles\\Synth\\x", "/~\\x"},
     /* A name with a letter outside ASCII, as it is and as JSON escapes it. */
     {"C:\\@U@BJ\u00f6rn", "J\u00f6rn", "", "C:\\@U@BJ\u00d6RN\\x by j\u00f6rn", "~\\x by <user>"},
     {"C:\\@U@BJ\u00f6rn", "J\u00f6rn", "",
@@ -3127,6 +3144,12 @@ static const struct {
     {"", "", "",
      "\"x\\naudio: playing on \\\"Morgan's\\\" now\"",
      "\"x\\naudio: playing on \\\"<device>\""},
+    /* The sound device goes before the paths: one can hide the "audio:" of its line. */
+    {"", "", "", "D:\\x audio: on \"Morgan's\"", "<path>: on \"<device>\""},
+    /* A lone carriage return ends that line too. */
+    {"", "", "", "audio: off\rsay \"hi\"", "audio: off\rsay \"hi\""},
+    /* An escaped quote ends a path only after a doubled separator. */
+    {"", "", "", "\"D:\\\" is full", "\"<path>\" is full"},
 };
 
 static const char *report_vector_text(const char *text, char *out, size_t out_size) {
