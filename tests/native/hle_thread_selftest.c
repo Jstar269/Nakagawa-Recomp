@@ -4259,6 +4259,20 @@ static void test_guest_module_load_binding(void) {
     } else {
         expect(result != 0u && MEM_R32(base) == 0x285D00D1u,
                "runtime loads PRX bytes at exactly the manifest-declared address");
+        /* sceKernelLoadModule gives a fixed-address module the kernel's record too (#5656). */
+        const uint32_t info = 0x08906100u;
+        TCB *caller = fixture_thread(0x5154u, TH_RUNNING, 32);
+        const int saved_cur = s_cur;
+        caller->started = 1;
+        s_cur = (int)(caller - s_tcb);
+        MEM_W32(info, 96u);
+        memset(&cpu, 0, sizeof(cpu));
+        cpu.r[4] = result;
+        cpu.r[5] = info;
+        expect(sr_syscall(&cpu, 0x748cbed9u) == 0u && MEM_R32(info + 48u) == base &&
+                   memcmp(SR_HOST(info + 68u), "runtime", 8) == 0,
+               "QueryModuleInfo answers a module at its manifest-declared address");
+        s_cur = saved_cur;
     }
     remove(path);
 }
@@ -73105,6 +73119,100 @@ static void test_late_prx_duplicate_base_last_reference(void) {
     sr_hle_test_module_reset();
 }
 
+/* A module the manifest places at a fixed address (#5656): its image declares the start thread
+ * and carries the module info, so the start runs on the declared thread and
+ * sceKernelQueryModuleInfo answers the kernel's record, both as for a guest-placed module (uOFW
+ * src/kd/modulemgr/modulemgr.c, _PrologueModule and _ProcessModuleExportEnt, and queryModule.c).
+ * MUTANT: skip module_start_param_read in load_prx_image -- the thread gets priority 0x20 and a
+ *   0x40000 stack, and the declaration outside the image loads. MUTANT: skip
+ *   module_info_from_image -- the thread and both queries fail. */
+static uint32_t fixed_module_query(uint32_t uid, uint32_t buf) {
+    CpuState cpu;
+    memset(SR_HOST(buf), 0xa5, 96u);
+    MEM_W32(buf, 96u);
+    memset(&cpu, 0, sizeof(cpu));
+    cpu.r[4] = uid;
+    cpu.r[5] = buf;
+    return sr_syscall(&cpu, 0x748cbed9u);   /* sceKernelQueryModuleInfo */
+}
+
+static void test_fixed_module_start_thread_and_info(void) {
+    const char *path = HLE_BUILD_ROOT "/hle_fixed_declared.prx";
+    const uint32_t base = LIFECYCLE_MOD_A_BASE, buf = 0x09200000u;
+    const RtStartParam declared = {RT_START_PARAM_WORD, 0x28u, 0x8000u, 0x00004000u};
+    const RtStartParam outside = {RT_MEM_SPAN, 0x28u, 0x8000u, 0x00004000u};
+    CpuState cpu;
+
+    reset_fixture();
+    sr_hle_init();
+    sr_test_guest_fn_reset();
+    sr_hle_test_module_reset();
+    hle_test_setenv("SR_REAL_MODULE_START", "1");
+    (void)volatile_mem_current_thread(0x5153u, 32);   /* a thread is calling */
+
+    expect(write_runtime_module_prx_full(path, 1u, 1, RT_EXPORT_NID, "rtfixed", 0u, "RtFixedLib",
+                                         &declared),
+           "fixed module: the image declares a module_start_thread_parameter");
+    const uint32_t first = sr_hle_test_load_prx_image(path, base, LIFECYCLE_EXPORT_A,
+                                                      LIFECYCLE_PATCH_OFF_A_1);
+    const uint32_t second = sr_hle_test_load_prx_image(path, base, LIFECYCLE_EXPORT_A,
+                                                       LIFECYCLE_PATCH_OFF_A_1);
+    expect(first != 0u && second != 0u && first != second && sr_hle_test_image_count() == 1u,
+           "fixed module: two handles name the one image");
+    expect(fixed_module_query(first, buf) == 0u && MEM_R8(buf + 4u) == 1u &&
+               MEM_R32(buf + 8u) == base && MEM_R32(buf + 24u) == RT_MEM_SPAN &&
+               MEM_R32(buf + 40u) == base + RT_START && MEM_R32(buf + 44u) == base + RT_GP_LINK &&
+               MEM_R32(buf + 48u) == base && MEM_R32(buf + 52u) == RT_FILE_SPAN &&
+               MEM_R32(buf + 56u) == 0u && MEM_R32(buf + 60u) == RT_MEM_SPAN - RT_FILE_SPAN &&
+               memcmp(SR_HOST(buf + 68u), "rtfixed", 8) == 0,
+           "fixed module: QueryModuleInfo answers the image's segments, $gp, sizes and name");
+    expect(fixed_module_query(second, buf) == 0u && MEM_R32(buf + 48u) == base &&
+               memcmp(SR_HOST(buf + 68u), "rtfixed", 8) == 0,
+           "fixed module: a second handle to the resident image has the same record");
+
+    sr_test_register_guest_fn(base + LIFECYCLE_START_OFF, rt_param_start);
+    sr_test_register_guest_fn(base + LIFECYCLE_STOP_OFF, lifecycle_stop_fn);
+    s_rt_param_start_calls = 0u;
+    s_rt_param_start_info_rc = -1;
+    memset(&cpu, 0, sizeof(cpu));
+    cpu.r[4] = first;
+    expect(sr_syscall(&cpu, 0x50f0c1ecu) == first && s_rt_param_start_calls == 1u &&
+               rt_param_thread_is(0x28u, 0x8000u, 0x80004000u),
+           "fixed module: module_start runs at the declared priority, stack size and attribute");
+    memset(&cpu, 0, sizeof(cpu));
+    cpu.r[4] = first;
+    expect(sr_syscall(&cpu, 0xd1ff982au) == 0u, "fixed module: the started handle stops");
+    memset(&cpu, 0, sizeof(cpu));
+    cpu.r[4] = first;
+    expect(sr_syscall(&cpu, 0x2e0911aau) == 0u, "fixed module: the stopped handle unloads");
+    memset(&cpu, 0, sizeof(cpu));
+    cpu.r[4] = second;
+    expect(sr_syscall(&cpu, 0x2e0911aau) == 0u && sr_hle_test_image_count() == 0u,
+           "fixed module: the last handle unloads the image");
+
+    expect(write_runtime_module_prx_full(path, 1u, 1, RT_EXPORT_NID, "rtfixed", 0u, "RtFixedLib",
+                                         &outside),
+           "fixed module: the image declares its start thread outside itself");
+    rt_capture_begin();
+    const uint32_t refused = sr_hle_test_load_prx_image(path, base, LIFECYCLE_EXPORT_A,
+                                                        LIFECYCLE_PATCH_OFF_A_1);
+    const char *out = rt_capture_end();
+    expect(refused == 0u && sr_hle_test_image_count() == 0u && sr_hle_test_module_count() == 0u &&
+               strstr(out, "GUEST_MODULE_BOUNDARY: guest-module-start-thread-parameter-refused "
+                           "module=lifecycle") != NULL,
+           "fixed module: a declaration outside the image refuses the load by name");
+    const uint32_t freed = sr_alloc_block_at(base, RT_MEM_SPAN, "probe-fixed");
+    expect(freed != 0xFFFFFFFFu, "fixed module: the refused load gives its memory back");
+    memset(&cpu, 0, sizeof(cpu));
+    cpu.r[4] = freed;
+    (void)sr_syscall(&cpu, 0xb6d61d02u);   /* sceKernelFreePartitionMemory */
+
+    remove(path);
+    hle_test_setenv("SR_REAL_MODULE_START", "0");
+    sr_test_guest_fn_reset();
+    sr_hle_test_module_reset();
+}
+
 /* ---- scePsmfPlayer: a rejected stream has to name itself (issue #288) ---------------- */
 
 #define NID_SCE_PSMF_PLAYER_CREATE       0x235d8787u
@@ -85756,6 +85864,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_module_without_entry_runs_no_code();
     test_host_skipped_start_stop_unload_reload();
     test_late_prx_duplicate_base_last_reference();
+    test_fixed_module_start_thread_and_info();
     test_volatile_mem_unlock_states();
     test_volatile_mem_lock_blocks_and_hands_off();
     test_volatile_mem_lock_departures_and_type();

@@ -945,6 +945,64 @@ static void note_psmfplayer_lib_version(const SrPrxImage *img) {
 }
 
 static unsigned char *read_guest_module_file(const char *path, size_t *size_out, int *unreadable);
+static uint32_t guest_module_boundary(const char *boundary, const char *file, const char *detail);
+
+/* The module's start-thread parameters: the system library's first
+ * module_start_thread_parameter variable, {count, priority, stack size, attribute}, as the
+ * module manager reads it (uOFW src/kd/modulemgr/modulemgr.c, _ProcessModuleExportEnt;
+ * tools/codegen.py reads the main module's the same way). The image is in guest memory at
+ * [base, base + span). Returns 0, with *bad_addr the variable's address, when the image does not
+ * hold the declaration; the load is then refused rather than start the module on guessed values. */
+static int module_start_param_read(const SrPrxImage *img, uint32_t base, uint32_t span,
+                                   SrMainModuleRecord *info, uint32_t *bad_addr) {
+    for (uint32_t i = 0; i < img->nexp; i++) {
+        const SrPrxExport *e = &img->exps[i];
+        if (e->is_func || e->lib[0] != '\0' || e->nid != SR_PRX_NID_MODULE_START_THREAD_PARAM)
+            continue;
+        if (e->addr < base || span < 16u || e->addr - base > span - 16u) {
+            *bad_addr = e->addr;
+            return 0;
+        }
+        info->has_start_thread_param = 1u;
+        info->start_thread_priority = MEM_R32(e->addr + 4u);
+        info->start_thread_stack_size = MEM_R32(e->addr + 8u);
+        info->start_thread_attr = MEM_R32(e->addr + 12u);
+        break;
+    }
+    return 1;
+}
+
+/* What sceKernelQueryModuleInfo answers for a module placed at `base`, from the loader's
+ * relocated image and the ELF's section sizes. The start-thread fields are not touched. */
+static void module_info_fill(SrMainModuleRecord *info, const SrPrxImage *img, uint32_t base,
+                             uint32_t text_size, uint32_t data_size, uint32_t bss_size) {
+    info->nsegment = img->nseg;
+    for (uint32_t i = 0; i < img->nseg; i++) {
+        info->segment_addr[i] = img->segs[i].guest_addr;
+        info->segment_size[i] = img->segs[i].mem_size;
+    }
+    info->entry_addr = img->entry;
+    info->gp_value = img->gp;
+    info->text_addr = base;
+    info->text_size = text_size;
+    info->data_size = data_size;
+    info->bss_size = bss_size;
+    info->attribute = img->attr;
+    info->version[0] = img->version[0];
+    info->version[1] = img->version[1];
+    memcpy(info->name, img->modname, sizeof(info->name));
+}
+
+/* Give a module record the kernel's record of the fixed-address image it names. A second load of
+ * a resident image gets the same one. */
+void module_info_from_image(LoadedModule *mod) {
+    for (unsigned i = 0; i < s_prx_image_count; i++) {
+        if (s_prx_images[i].base != mod->image_base) continue;
+        mod->info = s_prx_images[i].info;
+        mod->has_info = s_prx_images[i].has_info;
+        return;
+    }
+}
 
 int load_prx_image(const char *host_path, uint32_t base, const char *name) {
     for (unsigned i = 0; i < s_prx_image_count; i++) {
@@ -978,6 +1036,9 @@ int load_prx_image(const char *host_path, uint32_t base, const char *name) {
     s_prx_staging = 1;
     int rc = sr_prx_load_from_memory(bytes, file_size, base, &img, err, sizeof(err));
     s_prx_staging = 0;
+    uint32_t text_size = 0, data_size = 0, bss_size = 0;
+    const int sized = rc == 0 &&
+                      prx_text_data_bss(bytes, file_size, &text_size, &data_size, &bss_size);
     free(bytes);
     if (rc != 0) {
         fprintf(stderr, "PRX image: %s at 0x%08x: load failed: %s\n", host_path, base, err);
@@ -1005,6 +1066,18 @@ int load_prx_image(const char *host_path, uint32_t base, const char *name) {
     } else {
         memcpy(SR_HOST(base), s_prx_stage, s_prx_stage_len);
         if (size > s_prx_stage_len) memset(SR_HOST(base + s_prx_stage_len), 0, size - s_prx_stage_len);
+        SrMainModuleRecord info;
+        memset(&info, 0, sizeof(info));
+        uint32_t bad_param = 0u;
+        if (!module_start_param_read(&img, base, size, &info, &bad_param)) {
+            char detail[128];
+            snprintf(detail, sizeof(detail), "module_start_thread_parameter at 0x%08x is not "
+                     "inside the image [0x%08x,0x%08x)", bad_param, base, base + size);
+            (void)guest_module_boundary("guest-module-start-thread-parameter-refused", name, detail);
+            free_block(alloc_uid);
+            sr_prx_image_free(&img);
+            return 0;
+        }
         uint32_t bad_site = 0u;
         const SrVarImport *bad = NULL;
         const char *why = var_fixed_imports_link(name, base, &bad_site, &bad);
@@ -1016,7 +1089,11 @@ int load_prx_image(const char *host_path, uint32_t base, const char *name) {
             sr_prx_image_free(&img);
             return 0;
         }
-        s_prx_images[s_prx_image_count++] = (PrxImage){base, base + size, alloc_uid, 0, NULL};
+        const int has_info = sized && img.nseg <= 4u;
+        if (has_info) module_info_fill(&info, &img, base, text_size, data_size, bss_size);
+        s_prx_images[s_prx_image_count] = (PrxImage){base, base + size, alloc_uid, 0, NULL,
+                                                     has_info, info};
+        s_prx_image_count++;
         s_last_prx_base = base;
         note_psmfplayer_lib_version(&img);
         fprintf(stderr, "PRX image: %s -> [0x%08x,0x%08x) %u exports, %u import stubs\n",
@@ -1378,28 +1455,14 @@ static uint32_t load_guest_placed_module(const char *file, int required, uint32_
     memcpy(SR_HOST(image), s_prx_stage, s_prx_stage_len);
     if (span > s_prx_stage_len) memset(SR_HOST(image + s_prx_stage_len), 0, span - s_prx_stage_len);
 
-    /* The module's start-thread parameters: the system library's first
-     * module_start_thread_parameter variable, {count, priority, stack size, attribute}, as the
-     * module manager reads it (uOFW src/kd/modulemgr/modulemgr.c, _ProcessModuleExportEnt;
-     * tools/codegen.py reads the main module's the same way). A declaration the placed image
-     * does not hold refuses the load rather than start the module on guessed values. */
-    int has_start_param = 0;
-    uint32_t start_param[3] = {0u, 0u, 0u};
-    for (uint32_t i = 0; i < img.nexp; i++) {
-        const SrPrxExport *e = &img.exps[i];
-        if (e->is_func || e->lib[0] != '\0' || e->nid != SR_PRX_NID_MODULE_START_THREAD_PARAM)
-            continue;
-        if (e->addr < image || span < 16u || e->addr - image > span - 16u) {
-            snprintf(detail, sizeof(detail), "module_start_thread_parameter at 0x%08x is not "
-                     "inside the image [0x%08x,0x%08x)", e->addr, image, image + span);
-            sr_prx_image_free(&img);
-            free_block(alloc_uid);
-            return guest_module_boundary("guest-module-start-thread-parameter-refused", file,
-                                         detail);
-        }
-        has_start_param = 1;
-        for (uint32_t w = 0; w < 3u; w++) start_param[w] = MEM_R32(e->addr + 4u + 4u * w);
-        break;
+    memset(&mod->info, 0, sizeof(mod->info));
+    uint32_t bad_param = 0u;
+    if (!module_start_param_read(&img, image, span, &mod->info, &bad_param)) {
+        snprintf(detail, sizeof(detail), "module_start_thread_parameter at 0x%08x is not "
+                 "inside the image [0x%08x,0x%08x)", bad_param, image, image + span);
+        sr_prx_image_free(&img);
+        free_block(alloc_uid);
+        return guest_module_boundary("guest-module-start-thread-parameter-refused", file, detail);
     }
 
     /* The module's own variable imports link now, while it loads, and before the bind
@@ -1426,7 +1489,8 @@ static uint32_t load_guest_placed_module(const char *file, int required, uint32_
         free_block(alloc_uid);
         return guest_module_boundary("guest-module-bind-refused", file, detail);
     }
-    s_prx_images[s_prx_image_count++] = (PrxImage){image, image + span, alloc_uid, 0, code};
+    s_prx_images[s_prx_image_count++] = (PrxImage){image, image + span, alloc_uid, 0, code,
+                                                   0, {0}};
     note_psmfplayer_lib_version(&img);
 
     /* Exports: the named libraries' functions become link targets for importers once the
@@ -1472,31 +1536,11 @@ static uint32_t load_guest_placed_module(const char *file, int required, uint32_
     mod->module_stop = module_stop;
     mod->image_base = image;
     mod->image_end = image + span;
-    memset(&mod->info, 0, sizeof(mod->info));
     /* The start-thread fields are kept whether or not the rest of the record is complete
      * (has_info): sceKernelStartModule reads them, sceKernelQueryModuleInfo does not. */
-    mod->info.has_start_thread_param = (uint32_t)has_start_param;
-    mod->info.start_thread_priority = start_param[0];
-    mod->info.start_thread_stack_size = start_param[1];
-    mod->info.start_thread_attr = start_param[2];
     mod->has_info = sized && img.nseg <= 4u;
-    if (mod->has_info) {
-        mod->info.nsegment = img.nseg;
-        for (uint32_t i = 0; i < img.nseg; i++) {
-            mod->info.segment_addr[i] = img.segs[i].guest_addr;
-            mod->info.segment_size[i] = img.segs[i].mem_size;
-        }
-        mod->info.entry_addr = img.entry;
-        mod->info.gp_value = img.gp;
-        mod->info.text_addr = image;
-        mod->info.text_size = text_size;
-        mod->info.data_size = data_size;
-        mod->info.bss_size = bss_size;
-        mod->info.attribute = img.attr;
-        mod->info.version[0] = img.version[0];
-        mod->info.version[1] = img.version[1];
-        memcpy(mod->info.name, img.modname, sizeof(mod->info.name));
-    }
+    if (mod->has_info)
+        module_info_fill(&mod->info, &img, image, text_size, data_size, bss_size);
     sr_flight_prx_load(image, 0u, mod->module_start, img.nimp, exported);
     sr_prx_image_free(&img);
     return 0;
@@ -1543,6 +1587,7 @@ uint32_t load_module_by_guest_path(const char *path, uint32_t option) {
         mod->image_base = s_last_prx_base;
         mod->host_served = s_last_prx_host_served;
         (void)prx_image_bounds(mod->image_base, NULL, &mod->image_end);
+        module_info_from_image(mod);
     }
     uint32_t uid = sr_alloc_uid();
     nk_guest_log("sceKernelLoadModule(\"%s\") -> uid=0x%x\n", path, uid);
@@ -1875,8 +1920,8 @@ static uint32_t h_QueryModuleInfo(CpuState *s) {
             goto answer;
         }
         fprintf(stderr, "SEMANTIC_BOUNDARY: MODULE_INFO_RECORD_UNAVAILABLE: sceKernelQueryModuleInfo "
-                        "uid=0x%x is a module the runtime did not place, whose record holds no segment table, sizes, "
-                        "attribute, version or name; refusing (0x80020002)\n", uid);
+                        "uid=0x%x is a module with no complete record: its image is not loaded, or its headers "
+                        "give no segment table or sizes; refusing (0x80020002)\n", uid);
         return HLE_KERNEL_ERROR_NOT_IMPLEMENTED;
     }
     if (!r) {
@@ -1933,7 +1978,7 @@ static uint32_t h_StopModule_Trace(CpuState *s) {
     fprintf(stderr, "sceKernelStopModule(modid=0x%x, arglen=%u, argp=0x%x)\n", modid, arglen, argp);
 
     if (!mod) {
-        return SCE_KERNEL_ERROR_UNKNOWN_MODULE;
+        return SCE_KERNEL_ERROR_UNKNOWN_MODULE; /* pspautotests startresult.expected */
     }
     switch (mod->state) {
     case MODULE_STATE_STARTED:
@@ -2010,8 +2055,10 @@ static uint32_t h_UnloadModule_Trace(CpuState *s) {
     LoadedModule *mod = find_loaded_module(modid);
     fprintf(stderr, "sceKernelUnloadModule(modid=0x%x)\n", modid);
 
+    /* pspautotests tests/modules/startresult/startresult.expected (recorded on a PSP): a stop
+     * and an unload of a module that is gone both answer 0x8002012e. */
     if (!mod) {
-        return SCE_KERNEL_ERROR_UNKNOWN_MODULE; /* pspautotests startresult.expected */
+        return SCE_KERNEL_ERROR_UNKNOWN_MODULE;
     }
     /* A loaded module that never started, and a stopped one, unload. A started module is
      * refused with NOT_REMOVABLE and stays loaded, with or without a module_stop, which the
@@ -2055,8 +2102,6 @@ static uint32_t h_UnloadModule_Trace(CpuState *s) {
      * be started again, so retiring its exports at stop would be an invented semantic. */
     if (mod->image_base && !another_record_references_image(mod)) {
         unload_prx_image(mod->image_base);
-    /* pspautotests tests/modules/startresult/startresult.expected (recorded on a PSP): a stop
-     * and an unload of a module that is gone both answer 0x8002012e. */
     }
     retire_loaded_module(mod);
     return 0;
