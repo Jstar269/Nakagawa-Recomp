@@ -31061,6 +31061,35 @@ static void test_older_saves_after_move(void) {
     assert(older && older->saved_at == (int64_t)saved);
     assert(player_app_save_date_text(saved, date, sizeof(date)));
     assert(strstr(app->older_saves_notice, "Next Fixture") && strstr(app->older_saves_notice, date));
+
+    /* Beside it, a new folder that cannot be read is named in the log, and only there: the game is
+       announced as before. A file with a game's name is no folder and is not named. */
+    char broken[NK_MAX_PATH * 2], plain[NK_MAX_PATH * 2], broken_psp[NK_MAX_PATH * 3];
+    stick_test_path(broken, sizeof(broken), s.f.saves_root, "TEST05947");
+    assert(nk_platform_mkdir_p(broken));
+    stick_test_path(broken_psp, sizeof(broken_psp), broken, "PSP");
+    write_text_file(broken_psp, "not a folder");
+    stick_test_path(plain, sizeof(plain), s.f.saves_root, "TEST05948");
+    write_text_file(plain, "not a folder");
+    log = nk_fopen_utf8(log_path, "wb");
+    assert(log && fflush(stderr) == 0);
+    const int errors = test_dup(test_fileno(stderr));
+    assert(errors >= 0 && test_dup2(test_fileno(log), test_fileno(stderr)) >= 0);
+    player_app_check_older_saves(app, true);
+    assert(fflush(stderr) == 0 && test_dup2(errors, test_fileno(stderr)) >= 0);
+    assert(test_close(errors) == 0 && fclose(log) == 0);
+    char *skip_log = read_text_file(log_path);
+    assert(skip_log);
+    fputs(skip_log, stdout);
+    assert(strstr(skip_log, "OLDER_SAVES_FOLDER_SKIPPED: BRING_IN_SOURCE_UNREADABLE: the old save "
+                            "folder TEST05947,"));
+    assert(!strstr(skip_log, "TEST05946") && !strstr(skip_log, "TEST05948"));
+    free(skip_log);
+    older = player_app_older_save(app, 1);
+    assert(older && older->saved_at == (int64_t)saved);
+    assert(strstr(app->older_saves_notice, "Next Fixture") && strstr(app->older_saves_notice, date));
+    assert(nk_platform_remove_tree(broken, NULL) && nk_remove_utf8(plain) == 0);
+
     memstick_old_files_unchanged(&first, 1u);
     assert(nk_platform_remove_tree(new_folder, NULL));
 
@@ -31796,6 +31825,27 @@ static void test_memstick_stock_restart(const char *self) {
     }
     assert(player_app_list_kept_copies(app, 0, listed, 4u, &total) == 1u && total == 1u);
     assert(!strcmp(listed[0], "Kept copies/TEST01234/PSP/SAVEDATA/COMMON01"));
+    memstick_old_files_unchanged(equal, 3u);
+    memstick_restart_end(&app->launch_session, &paths);
+    app->is_game_running = false;
+
+    /* The two equal folders are both this game's, its disc ID and its title ID: the notice names
+       each, and the Saves card lists their one copy once. */
+    memstick_restart_fresh(saves, &game, own, retired, sizeof(own), old);
+    char titled[NK_MAX_PATH + 32];
+    memstick_join(titled, sizeof(titled), saves, app->games[0].title_id);
+    memstick_aged_file(&equal[0], own, "PSP/SAVEDATA/COMMON01/DATA.BIN", "the older copy",
+                       1700000000u);
+    memstick_aged_file(&equal[1], other, "PSP/SAVEDATA/COMMON01/DATA.BIN", "the newer copy",
+                       1700005000u);
+    memstick_aged_file(&equal[2], titled, "PSP/SAVEDATA/COMMON01/DATA.BIN", "the older copy",
+                       1700001000u);
+    assert(player_app_launch_game(app, 0));
+    assert(app->launch_session.stick_kept_count == 2u);
+    assert(player_app_list_kept_copies(app, 0, listed, 4u, &total) == 1u && total == 1u);
+    snprintf(expected, sizeof(expected), "Kept copies/%s/PSP/SAVEDATA/COMMON01",
+             app->games[0].title_id);
+    assert(!strcmp(listed[0], expected));
     memstick_old_files_unchanged(equal, 3u);
     memstick_restart_end(&app->launch_session, &paths);
     app->is_game_running = false;

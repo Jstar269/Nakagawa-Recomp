@@ -359,18 +359,20 @@ typedef struct {
     size_t count;           /* how many such saves the folder holds */
 } NkMemstickChangedSource;
 
-/* Every folder of a READY layout whose status is "moved" or "changed-after-move", and every folder
- * in <saves> that has a game's name and that the layout does not list (a game first played in an
- * older Nakagawa after the move), that holds a save written after the move: a PSP/SAVEDATA folder
- * the move did not copy (its bytes are in no unit of the frozen plan) and Bring In has not taken
- * (no receipt), whose latest file is newer than the move (the older write time of the file the
- * source's "record" names, which the move writes once, and of the promotion's marker; for a
- * folder the layout does not list, the marker's). Other bytes with an older time, or a newer time
- * on bytes the move copied, are not such a save. Reads only. COPIED with *out (free it) and
- * *count set, possibly to none; LAYOUT_BLOCKED when there is no READY stick; any other result
- * names what could not be read, with *out empty. *record_current, when given, says whether the
- * record's statuses already match: false means nk_memstick_mark_changed_after_move would change
- * it. A folder the layout does not list is never recorded there. */
+/* Every folder of a READY layout whose status is "moved" or "changed-after-move", and every
+ * folder in <saves> that has a game's name and that the layout does not list (a game first
+ * played in an older Nakagawa after the move), that holds a save written after the move: a
+ * PSP/SAVEDATA folder the move did not copy (its bytes are in no unit of the frozen plan) and
+ * Bring In has not taken (no receipt), whose latest file is newer than the move (the older write
+ * time of the file the source's "record" names, which the move writes once, and of the
+ * promotion's marker; for a folder the layout does not list, the marker's). Other bytes with an
+ * older time, or a newer time on bytes the move copied, are not such a save. Reads only. COPIED
+ * with *out (free it) and *count set, possibly to none; LAYOUT_BLOCKED when there is no READY
+ * stick; any other result names what could not be read, with *out empty. *record_current, when
+ * given, says whether the record's statuses already match: false means
+ * nk_memstick_mark_changed_after_move would change it. A folder the layout does not list is
+ * never recorded there, and one that cannot be read is passed over and named on stderr
+ * (OLDER_SAVES_FOLDER_SKIPPED): it hides no other folder's save. */
 NkMemstickCollisionResult nk_memstick_find_changed_after_move(const char *saves_root,
                                                               NkMemstickChangedSource **out,
                                                               size_t *count,

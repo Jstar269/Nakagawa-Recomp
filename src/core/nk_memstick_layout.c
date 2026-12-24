@@ -4183,6 +4183,15 @@ NkMemstickCollisionResult nk_memstick_find_changed_after_move(const char *saves_
         NkMemstickChangedSource entry;
         bool changed;
         result = changed_source(&paths, source, &history, &entry, &changed);
+        if (result != NK_MEMSTICK_COLLISION_COPIED && changed_folder_is_new(source)) {
+            /* The move read every folder it lists, and never this one: whatever is wrong with it
+               hides no other game's save. */
+            fprintf(stderr, "[nakagawa] OLDER_SAVES_FOLDER_SKIPPED: %s: the old save folder %s, "
+                    "made after the move, could not be checked\n",
+                    nk_memstick_bring_in_result_code(result), source->slot);
+            result = NK_MEMSTICK_COLLISION_COPIED;
+            continue;
+        }
         if (result != NK_MEMSTICK_COLLISION_COPIED) break;
         if (!changed_folder_is_new(source) &&
             changed != (source->status == NK_MEMSTICK_SOURCE_CHANGED_AFTER_MOVE)) current = false;

@@ -2094,7 +2094,8 @@ void player_app_bring_in_words(const NkMemstickPlanUnit *offer, char *question,
  * free, the record is updated ("changed-after-move" or "moved" again); nothing else is written,
  * and no save is moved. With `announce`, older_saves_notice names the library games among
  * them. A stick that is not ready finds none; a check that cannot read the saves keeps none
- * and says so in the output with its named code. */
+ * and says so in the output with its named code. A folder made after the move that cannot be
+ * read is only named there. */
 void player_app_check_older_saves(PlayerApp *app, bool announce);
 /* The game's entry in app->older_saves, or NULL. */
 const PlayerOlderSave *player_app_older_save(const PlayerApp *app, int game_index);

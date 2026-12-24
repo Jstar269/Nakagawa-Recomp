@@ -6206,6 +6206,27 @@ static void test_memstick_bring_in_finishes_without_its_source(const char *base)
                        "SAVES_LAYOUT_IO"));
         assert(nk_platform_path_missing(paths.migration));
         assert(nk_platform_remove_tree(paths.lock, NULL));
+#if !defined(_WIN32) && !defined(_WIN64)
+        /* A link there is not followed: the same reason, and its target stays as it is. */
+        memstick_fixture_path(path, root, "linked-lock");
+        write_file_utf8(path, "another file");
+        assert(symlink(path, paths.lock) == 0);
+        assert(!strcmp(nk_memstick_bring_in_result_code(
+                           nk_memstick_savedata_bring_in(root, slot, &offer)),
+                       "SAVES_LAYOUT_IO"));
+        assert(nk_platform_path_missing(paths.migration));
+        assert_file_text(path, "another file");
+        assert(unlink(paths.lock) == 0);
+        /* A named pipe can be opened and locked, but is no lock file either. */
+        assert(mkfifo(paths.lock, 0600) == 0);
+        assert(!strcmp(nk_memstick_bring_in_result_code(
+                           nk_memstick_savedata_bring_in(root, slot, &offer)),
+                       "SAVES_LAYOUT_IO"));
+        assert(nk_platform_path_missing(paths.migration));
+        assert(unlink(paths.lock) == 0);
+#else
+        puts("[LAUNCH_TEST] NOT_RUN: a link or a pipe in the lock file's place needs a POSIX host");
+#endif
 
         size_t deepest;
         if (!memstick_bring_in_fits(&paths, slot, "A-SAVE", "PARAM.SFO", keep != 0, &deepest)) {
@@ -6698,6 +6719,81 @@ static void test_memstick_changed_new_folder(const char *base) {
                NK_MEMSTICK_COLLISION_COPIED);
         assert(memstick_changed_find(saves, &entry, &current) == 0u && current);
     }
+}
+
+/* An old folder made after the move that cannot be read is named and passed over: the later saves
+   of a moved folder and of another new one beside it are still found (#5946). */
+static void test_memstick_changed_unreadable_new_folder(const char *base) {
+    puts("[LAUNCH_TEST] An unreadable old folder made after the move hides no other game's save");
+    const uint32_t moved = 1765000000u, later = 1765800000u;
+    char saves[NK_MAX_PATH], path[NK_MAX_PATH], file[NK_MAX_PATH], error[512];
+    memstick_fixture_path(saves, base, "ms-new-unreadable");
+    assert(nk_platform_mkdir_p(saves));
+    memstick_bring_test_write(saves, "TEST02301", "OLD00001", "moved", "PSF");
+    NkMemstickPaths paths;
+    NkFileLock lock;
+    NkMemstickSavePlan plan;
+    assert(nk_memstick_layout_paths(saves, &paths));
+    assert(nk_platform_file_lock_acquire(&lock, paths.lock, 0u));
+    assert(nk_memstick_plan_stock_legacy(saves, NULL, 0u, NULL, 0u, &plan));
+    assert(nk_memstick_prepare_shared(saves, &plan, "test", error, sizeof(error)) ==
+           NK_MEMSTICK_SHARED_READY);
+    nk_memstick_save_plan_free(&plan);
+    nk_platform_file_lock_release(&lock);
+    memstick_fixture_path(path, paths.migration, "psp-savedata/promotion.json");
+    char *marker = read_text_file(path);
+    assert(marker);
+    memstick_write_aged_file(path, marker, moved);
+    free(marker);
+
+    static const char *const saved[] = {"TEST02301", "TEST02309"};
+    for (size_t i = 0u; i < 2u; ++i) {
+        char relative[96];
+        snprintf(relative, sizeof(relative), "%s/PSP/SAVEDATA/LATER001", saved[i]);
+        memstick_fixture_path(path, saves, relative);
+        assert(nk_platform_mkdir_p(path));
+        memstick_fixture_path(file, path, "DATA.BIN");
+        memstick_write_aged_file(file, "later save", later);
+    }
+    /* A file where the game's PSP folder belongs. */
+    memstick_fixture_path(path, saves, "TEST02302");
+    assert(nk_platform_mkdir_p(path));
+    memstick_fixture_path(file, path, "PSP");
+    write_file_utf8(file, "not a folder");
+    /* A file where this folder's Bring In journal belongs: not the save folder, but no less
+       unreadable. */
+    memstick_bring_test_write(saves, "TEST02303", "LATER001", "later save", "PSF");
+    memstick_fixture_path(path, paths.migration, "bring-in");
+    assert(nk_platform_mkdir_p(path));
+    memstick_fixture_path(file, path, "test02303");
+    write_file_utf8(file, "not a folder");
+#if !defined(_WIN32) && !defined(_WIN64)
+    /* A link among the saves. */
+    memstick_fixture_path(path, saves, "TEST02304/PSP/SAVEDATA");
+    assert(nk_platform_mkdir_p(path));
+    memstick_fixture_path(file, path, "LINKED01");
+    assert(symlink(saves, file) == 0);
+#endif
+
+    NkMemstickChangedSource *found = NULL;
+    size_t count = 0u;
+    bool current = true;
+    assert(nk_memstick_find_changed_after_move(saves, &found, &count, &current) ==
+           NK_MEMSTICK_COLLISION_COPIED);
+    assert(count == 2u && !current);
+    for (size_t i = 0u; i < count; ++i)
+        assert(!strcmp(found[i].slot, saved[i]) && !strcmp(found[i].name, "LATER001") &&
+               found[i].saved_at == (int64_t)later && found[i].count == 1u);
+    free(found);
+
+    /* A moved folder was readable once, so one that is not still stops the look by name. */
+    memstick_fixture_path(path, saves, "TEST02301");
+    assert(nk_platform_remove_tree(path, NULL) && nk_platform_mkdir_p(path));
+    memstick_fixture_path(file, path, "PSP");
+    write_file_utf8(file, "not a folder");
+    assert(nk_memstick_find_changed_after_move(saves, &found, &count, NULL) ==
+           NK_MEMSTICK_COLLISION_SOURCE_UNREADABLE);
+    assert(!found && count == 0u);
 }
 
 /* A claims record's text with `count` generated entries in one list (#2744). */
@@ -9154,6 +9250,7 @@ int main(int argc, char **argv) {
     test_memstick_bring_in_after_full_move(base);
     test_memstick_changed_after_move(base);
     test_memstick_changed_new_folder(base);
+    test_memstick_changed_unreadable_new_folder(base);
     test_memstick_leave_out_by_choice(base);
     test_memstick_claims_record(base);
     test_memstick_ownership(base);
