@@ -46,34 +46,38 @@ def function_body(name, source=HLE_SOURCE):
 
 # sceUmdWaitDriveStat's handler is a wrapper; the wait itself and its precheck are the
 # functions a drive event would have to come from.
-PLAIN_WAIT_FUNCTIONS = ("h_UmdWaitDriveStat", "umd_wait_drive_stat", "umd_wait_precheck")
+PLAIN_WAIT_FUNCTIONS = ("h_UmdWaitDriveStat", "umd_wait_drive_stat", "umd_wait_precheck", "umd_wait_satisfied")
 
 
 def plain_wait_drive_events(source=HLE_SOURCE):
-    """The plain-wait functions in ``source`` that call sr_umd_signal_ready."""
+    """The plain-wait functions in ``source`` that signal the drive ready or set its state."""
     return [name for name in PLAIN_WAIT_FUNCTIONS
-            if re.search(r"\bsr_umd_signal_ready\s*\(",
+            if re.search(r"\b(?:sr_umd_signal_ready|umd_set_drive_stat)\s*\(",
                          hle_sources.blank_comments_and_literals(function_body(name, source)))]
 
 
 class UmdWakeupIsolationTests(unittest.TestCase):
     def test_ready_signal_only_wakes_umd_waiters_and_notifies_registered_callback(self):
+        # The setter stores the new state before it wakes the drive's waiters, and wakes no one else.
+        setter = function_body("umd_set_drive_stat")
+        self.assertEqual(re.findall(r"\bsched_\w+\s*\([^)]*\)", setter), ["sched_wake(0x554D44u)"])
+        self.assertLess(setter.index("s_umd_drive_stat = stat;"), setter.index("sched_wake(0x554D44u)"))
         body = function_body("sr_umd_signal_ready")
-        self.assertIn("sched_wake(0x554D44u)", body)
+        self.assertNotRegex(body, r"\bsched_\w+\s*\(")
         # The ready signal restores the measured activated drive state (0x32) before it
         # notifies the callback. The callback argument follows the compiled SDK version
         # (0x22 with none set, 0x32 otherwise); hle_thread_selftest checks both values.
         self.assertRegex(HLE_SOURCE, r"\bUMD_STAT_ACTIVE\s*=\s*0x32u\b")
         self.assertRegex(HLE_SOURCE, r"\bUMD_STAT_DEACTIVATED\s*=\s*0x12u\b")
-        self.assertIn("s_umd_drive_stat = UMD_STAT_ACTIVE;", body)
+        self.assertIn("umd_set_drive_stat(UMD_STAT_ACTIVE);", body)
         self.assertIn("g_sdk_version != 0u", body)
         self.assertIn("sr_callback_notify(s_umd_cb_uid, callback_stat)", body)
-        self.assertLess(body.index("s_umd_drive_stat = UMD_STAT_ACTIVE;"),
+        self.assertLess(body.index("umd_set_drive_stat(UMD_STAT_ACTIVE);"),
                         body.index("sr_callback_notify(s_umd_cb_uid, callback_stat)"))
 
     def test_deactivate_notifies_the_deactivated_drive_state(self):
         body = function_body("h_UmdDeactivate")
-        self.assertLess(body.index("s_umd_drive_stat = UMD_STAT_DEACTIVATED;"),
+        self.assertLess(body.index("umd_set_drive_stat(UMD_STAT_DEACTIVATED);"),
                         body.index("sr_callback_notify(s_umd_cb_uid, s_umd_drive_stat)"))
         self.assertNotRegex(body, r"\bsched_thread_wakeup\s*\(")
 
