@@ -6268,15 +6268,20 @@ static void fill_sprite(const Vtx *p0, const Vtx *p1, int persp) {
         if (handled) { s_stat.gpuprim++; return; }
     }
 
-    int xa=(int)fminf(p0->x,p1->x), xb=(int)fmaxf(p0->x,p1->x);
-    int ya=(int)fminf(p0->y,p1->y), yb=(int)fmaxf(p0->y,p1->y);
-    /* A through-mode sprite covers the pixel centres inside its 28.4 corners and samples from
-     * them (ge_sprite_axis, #1300); a transform-mode sprite keeps the truncated corners. */
-    float thru_u[2] = { 0.0f, 0.0f }, thru_v[2] = { 0.0f, 0.0f };
-    if (!persp) {
-        ge_sprite_axis(p0->x, p1->x, p0->u, p1->u, &xa, &xb, &thru_u[0], &thru_u[1]);
-        ge_sprite_axis(p0->y, p1->y, p0->v, p1->v, &ya, &yb, &thru_v[0], &thru_v[1]);
+    float u0=p0->u, v0=p0->v, u1=p1->u, v1=p1->v;
+    if (persp) {  /* UV stored over w; recover texel coords */
+        u0 = p0->u / (p0->rw != 0.0f ? p0->rw : 1.0f);
+        v0 = p0->v / (p0->rw != 0.0f ? p0->rw : 1.0f);
+        u1 = p1->u / (p1->rw != 0.0f ? p1->rw : 1.0f);
+        v1 = p1->v / (p1->rw != 0.0f ? p1->rw : 1.0f);
     }
+    /* A sprite covers the pixel centres inside its 28.4 corners and samples from them, in through
+     * and in transform mode (ge_sprite_axis, #1300, #5938): the coordinates are those at the
+     * covered pixels' edges. The GPU hook takes the same rectangle. */
+    int xa, xb, ya, yb;
+    float u_left, u_right, v_top, v_bottom;
+    ge_sprite_axis(p0->x, p1->x, u0, u1, &xa, &xb, &u_left, &u_right);
+    ge_sprite_axis(p0->y, p1->y, v0, v1, &ya, &yb, &v_top, &v_bottom);
 
     if (ge.clear) {
         /* Clear-mode: bit 10 clears depth (to the sprite's z), bits 8/9 colour/alpha. */
@@ -6305,13 +6310,6 @@ static void fill_sprite(const Vtx *p0, const Vtx *p1, int persp) {
         return;
     }
 
-    float u0=p0->u, v0=p0->v, u1=p1->u, v1=p1->v;
-    if (persp) {  /* UV stored over w; recover texel coords */
-        u0 = p0->u / (p0->rw != 0.0f ? p0->rw : 1.0f);
-        v0 = p0->v / (p0->rw != 0.0f ? p0->rw : 1.0f);
-        u1 = p1->u / (p1->rw != 0.0f ? p1->rw : 1.0f);
-        v1 = p1->v / (p1->rw != 0.0f ? p1->rw : 1.0f);
-    }
     if (!zrange_ok(p1->z, persp)) { if (s_stat_on > 0) s_stat.zrange++; return; }
     uint16_t pz = clamp_z(p1->z);
     int use_z = persp ? ge.ztest_enable : thru_ztest();
@@ -6321,15 +6319,7 @@ static void fill_sprite(const Vtx *p0, const Vtx *p1, int persp) {
     /* The texture coordinate is linear across the rectangle and each pixel samples it at
      * its centre (PSP-GE-SAMPLE-001, the rule sample_level_f documents): u runs from the
      * u of the vertex on the left edge to the u of the vertex on the right edge, whichever
-     * endpoint each is, and likewise v. A through-mode sprite takes its rectangle and edge
-     * coordinates from ge_sprite_axis, as the GPU hook does, so both paths cover and sample
-     * the same pixels; a transform-mode one keeps the truncated corners. */
-    float u_left = (p0->x <= p1->x) ? u0 : u1, u_right = (p0->x <= p1->x) ? u1 : u0;
-    float v_top = (p0->y <= p1->y) ? v0 : v1, v_bottom = (p0->y <= p1->y) ? v1 : v0;
-    if (!persp) {   /* the coordinates at the covered pixels' edges (ge_sprite_axis) */
-        u_left = thru_u[0]; u_right = thru_u[1];
-        v_top = thru_v[0]; v_bottom = thru_v[1];
-    }
+     * endpoint each is, and likewise v (ge_sprite_axis, above). */
     float u_dir = (xb > xa) ? (u_right - u_left) / (float)(xb - xa) : 0.0f;
     float v_dir = (yb > ya) ? (v_bottom - v_top) / (float)(yb - ya) : 0.0f;
     float u_start = u_left + 0.5f * u_dir;
@@ -6506,18 +6496,13 @@ static void wide_sprite(const Vtx *p0, const Vtx *p1, int persp) {
     GeWideSlot *w = wide_target();
     if (!w) return;
     const int d = s_wide_d;
-    /* Floor, not truncation: on a wider screen a corner at x = -10.5 lies at x + D, whose
-     * column is D - 11, and a sprite whose left corner lies in (-1, 0) covers column -1. */
     const int xa = (int)floorf(fminf(p0->x, p1->x)), xb = (int)floorf(fmaxf(p0->x, p1->x));
     const int ya = (int)fminf(p0->y, p1->y), yb = (int)fmaxf(p0->y, p1->y);
     Vtx v[2] = { *p0, *p1 };
     if (persp) {
-        /* fill_sprite's rectangle is its corners truncated toward zero, which a wider
-         * screen would apply to the shifted, non-negative corner. Flooring before the
-         * whole-pixel shift gives that column, keeps the texture span, and leaves an
-         * integer that the software truncation and a GPU backend's floor agree on even
-         * where the canvas x is negative. */
-        const float x0 = floorf(p0->x), x1 = floorf(p1->x);
+        /* Snapped to the 28.4 grid first, as in wide_tri: the whole-pixel shift is then exact, so
+         * the canvas covers and samples the columns a wider screen would (ge_sprite_axis). */
+        const float x0 = ge_sprite_snap(p0->x), x1 = ge_sprite_snap(p1->x);
         if (xa < 0) {
             v[0].x = x0 + (float)d; v[1].x = x1 + (float)d;
             wide_pass(w, 0, d - 1, v, 1, persp);

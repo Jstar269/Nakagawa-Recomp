@@ -10063,29 +10063,28 @@ static int hook_sprite(const GeVtx *p0, const GeVtx *p1, int persp) {
         state_get(persp, 1, &b);
         if (!begin_target()) return cpu_profile_hook_leave(target_failed_fallback());
     }
-    float xa = floorf(fminf(p0->x, p1->x)), xb = floorf(fmaxf(p0->x, p1->x));
-    float ya = floorf(fminf(p0->y, p1->y)), yb = floorf(fmaxf(p0->y, p1->y));
-    /* A through-mode sprite covers the pixel centres inside its 28.4 corners, with the coordinates
-     * at those pixels' edges (ge_sprite_axis, shared with ge.c, #1300). With a corner off the pixel
+    float u0 = p0->u, v0 = p0->v, u1 = p1->u, v1 = p1->v;
+    if (persp) {   /* stored over w; recover the texel coordinates */
+        u0 = p0->u / (p0->rw != 0.0f ? p0->rw : 1.0f);
+        v0 = p0->v / (p0->rw != 0.0f ? p0->rw : 1.0f);
+        u1 = p1->u / (p1->rw != 0.0f ? p1->rw : 1.0f);
+        v1 = p1->v / (p1->rw != 0.0f ? p1->rw : 1.0f);
+    }
+    /* A sprite covers the pixel centres inside its 28.4 corners, with the coordinates at those
+     * pixels' edges, in either mode (ge_sprite_axis, shared with ge.c, #1300, #5938). With a corner off the pixel
      * grid (frac) the quad goes on the snapped corners themselves with their own coordinates, so at
      * 1x Vulkan's pixel-centre, top-left coverage gives the same pixels and, above 1x, each device
      * pixel is covered and sampled where it lies, as a strip's are. */
-    float thru_u[2] = { 0.0f, 0.0f }, thru_v[2] = { 0.0f, 0.0f };
-    int frac = 0;
-    float qx[2] = { 0.0f, 0.0f }, qy[2] = { 0.0f, 0.0f }, qu[2] = { 0.0f, 0.0f }, qv[2] = { 0.0f, 0.0f };
-    if (!persp) {
-        int ixa, ixb, iya, iyb;
-        ge_sprite_axis(p0->x, p1->x, p0->u, p1->u, &ixa, &ixb, &thru_u[0], &thru_u[1]);
-        ge_sprite_axis(p0->y, p1->y, p0->v, p1->v, &iya, &iyb, &thru_v[0], &thru_v[1]);
-        xa = (float)ixa; xb = (float)ixb; ya = (float)iya; yb = (float)iyb;
-        const int xl = p0->x <= p1->x ? 0 : 1, yt = p0->y <= p1->y ? 0 : 1;
-        const GeVtx *pv[2] = { p0, p1 };
-        qx[0] = ge_sprite_snap(pv[xl]->x); qx[1] = ge_sprite_snap(pv[1 - xl]->x);
-        qy[0] = ge_sprite_snap(pv[yt]->y); qy[1] = ge_sprite_snap(pv[1 - yt]->y);
-        qu[0] = pv[xl]->u; qu[1] = pv[1 - xl]->u;
-        qv[0] = pv[yt]->v; qv[1] = pv[1 - yt]->v;
-        frac = qx[0] != xa || qx[1] != xb || qy[0] != ya || qy[1] != yb;
-    }
+    int ixa, ixb, iya, iyb;
+    float ul, ur, vt, vbm;
+    ge_sprite_axis(p0->x, p1->x, u0, u1, &ixa, &ixb, &ul, &ur);
+    ge_sprite_axis(p0->y, p1->y, v0, v1, &iya, &iyb, &vt, &vbm);
+    const float xa = (float)ixa, xb = (float)ixb, ya = (float)iya, yb = (float)iyb;
+    const int xl = p0->x <= p1->x, yt = p0->y <= p1->y;   /* p0 on the left, on the top */
+    const float qx[2] = { ge_sprite_snap(xl ? p0->x : p1->x), ge_sprite_snap(xl ? p1->x : p0->x) };
+    const float qy[2] = { ge_sprite_snap(yt ? p0->y : p1->y), ge_sprite_snap(yt ? p1->y : p0->y) };
+    const float qu[2] = { xl ? u0 : u1, xl ? u1 : u0 }, qv[2] = { yt ? v0 : v1, yt ? v1 : v0 };
+    const int frac = qx[0] != xa || qx[1] != xb || qy[0] != ya || qy[1] != yb;
     /* The draw can cover device samples even when an axis spans no guest pixel centre.
      * Cull on the quad's extent, including when the twin renders above the guest target's scale. */
     const float sx0 = frac ? qx[0] : xa, sx1 = frac ? qx[1] : xb;
@@ -10094,13 +10093,6 @@ static int hook_sprite(const GeVtx *p0, const GeVtx *p1, int persp) {
     const int guest_span = xb > xa && yb > ya;
     if (!guest_span && s_tscale == 1) return cpu_profile_hook_leave(1);
 
-    float u0 = p0->u, v0 = p0->v, u1 = p1->u, v1 = p1->v;
-    if (persp) {
-        u0 = p0->u / (p0->rw != 0.0f ? p0->rw : 1.0f);
-        v0 = p0->v / (p0->rw != 0.0f ? p0->rw : 1.0f);
-        u1 = p1->u / (p1->rw != 0.0f ? p1->rw : 1.0f);
-        v1 = p1->v / (p1->rw != 0.0f ? p1->rw : 1.0f);
-    }
     /* The coordinate is linear across the rectangle, from the u of the vertex on the left
      * edge to the u of the one on the right (likewise v), and the PSP samples it at each
      * pixel's centre (PSP-GE-SAMPLE-001), which is where Vulkan samples a fragment at 1x.
@@ -10110,9 +10102,6 @@ static int hook_sprite(const GeVtx *p0, const GeVtx *p1, int persp) {
      * which split each texel's block and read the neighbouring atlas texels at a sprite's far
      * edges. A nearest-filtered 1:1 axis instead shows the PSP's own texel in every device
      * pixel (sprite_nearest_axis), so its readback stays exact whatever its origin. */
-    float ul = (p0->x <= p1->x) ? u0 : u1, ur = (p0->x <= p1->x) ? u1 : u0;
-    float vt = (p0->y <= p1->y) ? v0 : v1, vbm = (p0->y <= p1->y) ? v1 : v0;
-    if (!persp) { ul = thru_u[0]; ur = thru_u[1]; vt = thru_v[0]; vbm = thru_v[1]; }
     const int movie = movie_draw_samples(&b);   /* before smart 2D, a 1:1 draw or a glyph rebinds the set */
     if (guest_span && hm_level0_candidate(&b) &&
         (nk_smart2d_sprite(xa, ya, xb, yb, ul, vt, ur, vbm) ||

@@ -1364,11 +1364,11 @@ the Vulkan picture), `src/rt/gui.c` (the setting, the wing width and the softwar
   triangles, so with that switch set the picture is drawn by CPU T&L as it is without the switch.
 - **What reaches the wings.** A transform-mode triangle or sprite that leaves the screen while it draws into a display
   framebuffer under a scissor as wide as the screen, shifted by whole pixels so it rasterizes as it would on a wider
-  screen: a triangle after the 28.4 snap, a sprite after flooring its corners, so a corner at x = -10.5 lands in column
-  D - 11. Of the through-mode (2D) draws, only clear-mode sprites that reach a screen edge (`sceGuClear`'s strips) and
-  untextured whole-screen sprites (fades) are stretched across the wings; every other 2D draw stays in the centre. CPU
-  writes (movies), block transfers, lines and points do not reach the wings. On Vulkan a primitive whose state the
-  backend draws in software is dropped from the wings, counted, and named once on stderr (`gegpu: Fill dropped a wing
+  screen: a triangle and a sprite after the 28.4 snap, so each covers the pixel centres inside its corners. Of the
+  through-mode (2D) draws, only clear-mode sprites that reach a screen edge (`sceGuClear`'s strips) and untextured
+  whole-screen sprites (fades) are stretched across the wings; every other 2D draw stays in the centre. CPU writes
+  (movies), block transfers, lines and points do not reach the wings. On Vulkan a primitive whose state the backend
+  draws in software is dropped from the wings, counted, and named once on stderr (`gegpu: Fill dropped a wing
   primitive`).
 - **Never a stale wing.** The first triangle or sprite drawn into a framebuffer after it was shown (`ge_wide_shown`)
   begins a new frame there and clears its canvas, so a canvas holds only the wings of the frame in its framebuffer,

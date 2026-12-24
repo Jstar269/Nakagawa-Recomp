@@ -9732,6 +9732,116 @@ static int wide_frames(const WideBufs *B) {
     return ok_all;
 }
 
+/* Textured transform-mode sprites with corners off the pixel grid (#5938), across each edge of the
+ * screen and inside it: both renderers cover the pixel centres inside the corners and sample there
+ * (ge_sprite_axis), so at render scale 1 guest VRAM is the same byte for byte. Nearest filter; the
+ * texel names its row and column. UNMEASURED on a PSP. */
+static int xform_sprite_corners(void) {
+    static const struct { float x0, x1, y0, y1, u0, u1, v0, v1; } cells[] = {
+        { -0.5f, 20.0f, -0.5f, 20.0f, 0.25f, 20.75f, 0.25f, 20.75f },
+        { -0.9375f, 12.3125f, 30.0f, 50.0f, 0.0f, 32.0f, 0.0f, 32.0f },
+        { 40.3125f, 60.6875f, -7.75f, 9.4375f, 32.0f, 0.0f, 3.0f, 29.0f },
+        { 60.6875f, 90.25f, 40.75f, 70.3125f, 0.0f, 13.0f, 32.0f, 0.0f },
+        { 470.3125f, 481.875f, 100.25f, 120.5f, 1.0f, 31.0f, 1.0f, 31.0f },
+        { 200.5f, 230.5f, 260.5f, 280.5f, 0.3f, 30.3f, 0.3f, 20.3f },
+    };
+    static const float ident43[12] = { 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0 };
+    static const float ident44[16] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
+    const uint32_t tex = WIDE_VTX + 0x1000u, ncells = (uint32_t)(sizeof cells / sizeof cells[0]);
+    if (s_scale != 1) return 1;   /* above 1x a readback is each pixel's top-left device sample */
+    uint32_t *sw = (uint32_t *)malloc(512u * FB_H * 4u);
+    if (!sw) return 0;
+    for (uint32_t i = 0; i < 1024u; i++) {
+        const uint32_t texel = 0xFF000000u | ((i / 32u + 1u) << 8) | (i % 32u + 1u);
+        memcpy(SR_HOST(tex + 4u * i), &texel, 4);
+    }
+    RawSpriteVtx *v = (RawSpriteVtx *)SR_HOST(WIDE_VTX);
+    for (uint32_t i = 0; i < ncells; i++)
+        for (int e = 0; e < 2; e++)
+            v[2u * i + (uint32_t)e] = (RawSpriteVtx){ (e ? cells[i].u1 : cells[i].u0) / 32.0f,
+                (e ? cells[i].v1 : cells[i].v0) / 32.0f, ((e ? cells[i].x1 : cells[i].x0) - 240.0f) / 240.0f,
+                (136.0f - (e ? cells[i].y1 : cells[i].y0)) / 136.0f, 0.0f };
+    TnlpList L = { (uint32_t *)SR_HOST(WIDE_LIST), 0 };
+    TNLP_W(&L, 0x10, 0);
+    TNLP_W(&L, 0x9C, WIDE_FB & 0x00FFFFFFu);
+    TNLP_W(&L, 0x9D, 512u | ((WIDE_FB & 0xFF000000u) >> 8));
+    TNLP_W(&L, 0xD2, 3);
+    TNLP_W(&L, 0xD3, 0);
+    TNLP_W(&L, 0x15, 0);
+    TNLP_W(&L, 0x16, ((FB_H - 1u) << 10) | 479u);
+    TNLP_W(&L, 0xD4, 0);
+    TNLP_W(&L, 0xD5, ((FB_H - 1u) << 10) | 479u);
+    TNLP_W(&L, 0xD6, 0);
+    TNLP_W(&L, 0xD7, 0xFFFF);
+    for (uint32_t cmd = 0x17; cmd <= 0x28; cmd++) TNLP_W(&L, cmd, 0);   /* every unit off */
+    TNLP_W(&L, 0xE8, 0);
+    TNLP_W(&L, 0xE9, 0);
+    tnlp_matrix(&L, 0x3A, ident43, 12);
+    tnlp_matrix(&L, 0x3C, ident43, 12);
+    tnlp_matrix(&L, 0x3E, ident44, 16);
+    TNLP_W(&L, 0x42, tnlp_f24(240.0f));
+    TNLP_W(&L, 0x43, tnlp_f24(-136.0f));
+    TNLP_W(&L, 0x44, tnlp_f24(-32000.0f));
+    TNLP_W(&L, 0x45, tnlp_f24(2048.0f));
+    TNLP_W(&L, 0x46, tnlp_f24(2048.0f));
+    TNLP_W(&L, 0x47, tnlp_f24(32767.5f));
+    TNLP_W(&L, 0x4C, (2048u - 240u) << 4);
+    TNLP_W(&L, 0x4D, (2048u - 136u) << 4);
+    TNLP_W(&L, 0x48, tnlp_f24(1.0f));
+    TNLP_W(&L, 0x49, tnlp_f24(1.0f));
+    TNLP_W(&L, 0x4A, 0);
+    TNLP_W(&L, 0x4B, 0);
+    TNLP_W(&L, 0xA0, tex & 0x00FFFFFFu);
+    TNLP_W(&L, 0xA8, 32u | ((tex & 0xFF000000u) >> 8));
+    TNLP_W(&L, 0xB8, (5u << 8) | 5u);
+    TNLP_W(&L, 0xC0, 0);
+    TNLP_W(&L, 0xC2, 0);
+    TNLP_W(&L, 0xC3, 3);
+    TNLP_W(&L, 0xC6, 0);
+    TNLP_W(&L, 0xC7, 0);
+    TNLP_W(&L, 0xC8, 0);
+    TNLP_W(&L, 0xC9, 3u | (1u << 8));                  /* replace, RGBA */
+    TNLP_W(&L, 0x1E, 1);
+    TNLP_W(&L, 0x12, 3u | (3u << 7));                  /* float UV and position, transform mode */
+    TNLP_W(&L, 0x01, WIDE_VTX);
+    TNLP_W(&L, 0x04, (6u << 16) | (2u * ncells));
+    TNLP_W(&L, 0x1E, 0);
+    TNLP_W(&L, 0x0F, 0);
+    TNLP_W(&L, 0x0C, 0);
+    int ok = 1;
+    for (int gpu = 0; gpu < 2; gpu++) {
+        coherence_reset_targets();
+        memset(SR_HOST(WIDE_VRAM), 0, WIDE_VRAM_SIZE);
+        sr_gpu_vram_dirty(WIDE_VRAM, WIDE_VRAM_SIZE);
+        sr_gpu_vram_dirty(tex, 4096u);
+        ge_set_gpu_hooks(gpu ? &k_hooks : NULL);
+        ge_run_list(WIDE_LIST, 0);
+        ge_set_gpu_hooks(&k_hooks);
+        GeGpuFbDescriptor desc = { .addr = WIDE_FB, .format = 3, .stride = 512, .width = 480, .height = FB_H };
+        if (gpu && gegpu_sync_guest_fb(&desc) != GEGPU_SYNC_OK) ok = 0;
+        if (!gpu) memcpy(sw, SR_HOST(WIDE_FB), 512u * FB_H * 4u);
+    }
+    uint32_t bad = 0, covered = 0;
+    for (uint32_t i = 0; ok && i < 512u * FB_H; i++) {
+        uint32_t got;
+        memcpy(&got, SR_HOST(WIDE_FB + 4u * i), 4);
+        covered += sw[i] != 0u;
+        if (got != sw[i] && !bad++)
+            fprintf(stderr, "gpu coherence selftest [wide-fill]: transform-mode sprite corners: (%u,%u) software=%08x "
+                            "vulkan=%08x\n", i % 512u, i / 512u, (unsigned)sw[i], (unsigned)got);
+    }
+    /* The first cell's own pixels: pixel k samples texel k + 1. */
+    uint32_t first = sw[0], last = sw[19u * 512u + 19u];
+    if (bad || !covered || (first & 0xFFFFFFu) != 0x0202u || (last & 0xFFFFFFu) != 0x1515u) {
+        fprintf(stderr, "gpu coherence selftest [wide-fill]: transform-mode sprite corners: %u pixels differ, first "
+                        "texel %08x, last %08x\n", bad, (unsigned)first, (unsigned)last);
+        ok = 0;
+    }
+    free(sw);
+    if (ok) printf("gpu coherence selftest: PASS %-22s transform-mode sprite corners, %u pixels\n", "wide-fill", covered);
+    return ok;
+}
+
 /* ---- finer Bezier and spline patches (#2053): both renderers -------------------------------
  * draw_patch (ge.c) tessellates for both renderers, so the Vulkan backend receives the same
  * finer triangles as the software rasterizer. Through-mode patches with a colour per control
@@ -9979,6 +10089,7 @@ static int coherence_run_wide_fill(void) {
     ok &= wide_aspect("32:9", 3840, 1080, 240, &B);
     ok &= wide_frames(&B);
     ok &= wide_zstencil(&B);
+    ok &= xform_sprite_corners();
     ok &= wide_present(&B);
     coherence_reset_targets();
     free(buf);

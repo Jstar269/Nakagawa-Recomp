@@ -1740,7 +1740,7 @@ static size_t wide_check_canvas(const char *name, int wing, int flags, const uin
     const uint32_t d = (uint32_t)wing;
     if (!(flags & WF_FADE)) {
         static const struct { int gx, y, shape; } spots[] = {
-            { -40, 10, 0 }, { -12, 45, 2 }, { -1, 60, 3 }, { 520, 215, 4 }, { 491, 250, 6 }, { 480, 263, 7 },
+            { -40, 10, 0 }, { -11, 45, 2 }, { -1, 60, 3 }, { 520, 215, 4 }, { 491, 250, 6 }, { 480, 263, 7 },
         };
         for (size_t i = 0; i < sizeof spots / sizeof spots[0]; i++) {
             const uint32_t x = (uint32_t)(spots[i].gx < 0 ? spots[i].gx + wing : spots[i].gx - 480 + wing);
@@ -1752,9 +1752,9 @@ static size_t wide_check_canvas(const char *name, int wing, int flags, const uin
                 bad++;
             }
         }
-        /* The sprite from -11.25 covers guest column -12, not -13 (floor, not truncation). */
-        if (d >= 13u && !((c[45u * GE_WIDE_CANVAS_W + d - 13u] ^ k_wide_shapes[2].c1) & 0x00FFFFFFu)) {
-            fprintf(stderr, "wide_fill: %s sprite reaches guest column -13\n", name);
+        /* The sprite from -11.25 covers guest column -11, whose centre is inside it, not -12. */
+        if (d >= 12u && !((c[45u * GE_WIDE_CANVAS_W + d - 12u] ^ k_wide_shapes[2].c1) & 0x00FFFFFFu)) {
+            fprintf(stderr, "wide_fill: %s sprite reaches guest column -12\n", name);
             bad++;
         }
     }
@@ -1833,8 +1833,8 @@ static void test_ge_wide_capture(uint8_t *vram) {
     expect(off_grid, "wide_fill", "the capture list has corners off the 28.4 grid");
     expect(s_cap_cols[2][0] == 0 && s_cap_cols[2][1] == d - 1, "wide_fill", "the sprite reaches the left wing");
     for (int i = 0; i < 2; i++)
-        expect(s_cap_wing[2][i].x == floorf(s_cap_auth[2][i].x) + (float)d, "wide_fill",
-               "a transform sprite's corners are floored, then shifted");
+        expect(s_cap_wing[2][i].x == floorf(s_cap_auth[2][i].x * 16.0f + 0.375f) / 16.0f + (float)d, "wide_fill",
+               "a transform sprite's corners are snapped to 28.4, then shifted");
     ge_wide_set_wing(0);
 }
 
@@ -1987,6 +1987,71 @@ static void test_ge_wide_fill(void) {
     test_ge_wide_capture(on);
     free(off);
     free(on);
+}
+
+/* A textured transform-mode sprite with corners off the pixel grid (#5938): it covers the pixel
+ * centres inside its corners and samples there, on both sides of the screen's left and top edge,
+ * the rule a through-mode sprite follows (ge_sprite_axis). From -0.5 to 20 with one texel per pixel
+ * and texel 0.25 at the corner, pixel k samples texel k + 1. UNMEASURED on a PSP. */
+static void test_ge_sprite_transform_corners(void) {
+    enum { N = 32 };
+    static const float ident43[12] = { 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0 };
+    static const float ident44[16] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
+    const uint32_t tex = WIDE_VERTS + 0x1000u;
+    for (uint32_t i = 0; i < N * N; i++) MEM_W32(tex + 4u * i, 0xFF000000u | ((i / N) << 8) | (i % N));
+    memset(SR_HOST(WIDE_VRAM), 0, WIDE_VRAM_SIZE);
+    const float lo = -0.5f, hi = 20.0f;
+    const float v[2][5] = {
+        { 0.25f / N, 0.25f / N, (lo - 240.0f) / 240.0f, (136.0f - lo) / 136.0f, 0.0f },
+        { 20.75f / N, 20.75f / N, (hi - 240.0f) / 240.0f, (136.0f - hi) / 136.0f, 0.0f },
+    };
+    memcpy(SR_HOST(WIDE_VERTS), v, sizeof v);
+    s_pc = LIST_WIDE;
+    W(0x10, 0x080000u);
+    W(0x13, 0u);
+    W(0x9C, WIDE_FB & 0x00FFFFFFu);
+    W(0x9D, 512u);
+    W(0xD2, 3u);
+    W(0xD3, 0u);
+    W(0x15, 0u);
+    W(0x16, (271u << 10) | 479u);
+    W(0xD4, 0u);
+    W(0xD5, (271u << 10) | 479u);
+    W(0xD6, 0u);
+    W(0xD7, 0xFFFFu);
+    for (uint32_t cmd = 0x17; cmd <= 0x28; cmd++) W(cmd, 0u);   /* every unit off */
+    W(0xE8, 0u);
+    W(0xE9, 0u);
+    wide_matrix(0x3A, ident43, 12);
+    wide_matrix(0x3C, ident43, 12);
+    wide_matrix(0x3E, ident44, 16);
+    W(0x42, f24(240.0f)); W(0x43, f24(-136.0f)); W(0x44, f24(-32000.0f));
+    W(0x45, f24(2048.0f)); W(0x46, f24(2048.0f)); W(0x47, f24(32767.5f));
+    W(0x4C, (2048u - 240u) << 4);
+    W(0x4D, (2048u - 136u) << 4);
+    W(0x48, f24(1.0f)); W(0x49, f24(1.0f)); W(0x4A, 0u); W(0x4B, 0u);
+    W(0xA0, tex & 0x00FFFFFFu);
+    W(0xA8, ((tex >> 8) & 0x00FF0000u) | (uint32_t)N);
+    W(0xB8, (5u << 8) | 5u);
+    W(0xC0, 0u); W(0xC2, 0u); W(0xC3, 3u); W(0xC6, 0u); W(0xC7, 0u); W(0xC8, 0u);
+    W(0xC9, 3u | 0x100u);                       /* replace, RGBA */
+    W(0x1E, 1u);
+    W(0x12, 3u | (3u << 7));                    /* float UV and position, transform mode */
+    prim(6u, 2u, WIDE_VERTS);
+    W(0x1E, 0u);
+    W(0x0F, 0u);
+    W(0x0C, 0u);
+    expect(ge_run_list(LIST_WIDE, 0) == 0, "sprite_transform_corners", "list did not reach END");
+    unsigned bad = 0;
+    for (uint32_t y = 0; y < 24u; y++)
+        for (uint32_t x = 0; x < 24u; x++) {
+            const uint32_t got = MEM_R32(WIDE_FB + (y * 512u + x) * 4u);   /* alpha is the stencil: kept, 0 */
+            const uint32_t want = x < 20u && y < 20u ? ((y + 1u) << 8) | (x + 1u) : 0u;
+            if (got != want && !bad++)
+                fprintf(stderr, "sprite_transform_corners: (%u,%u) = %08x, want %08x\n", (unsigned)x, (unsigned)y,
+                        (unsigned)got, (unsigned)want);
+        }
+    expect(bad == 0, "sprite_transform_corners", "a sprite from -0.5 to 20 samples each pixel at its centre");
 }
 
 /* An RGB-only clear (#3492) that touches the screen's left edge, 32 pixels wide and 16 rows
@@ -6211,6 +6276,7 @@ int main(int argc, char **argv) {
     test_ge_immediate_mode();
     test_ge_immediate_stream();
     test_ge_wide_fill();
+    test_ge_sprite_transform_corners();
     test_ge_wide_rgb_clear();
     test_ge_wide_raster_timing();
     test_ge_raster_stride_bounds();
