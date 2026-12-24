@@ -155,6 +155,11 @@ typedef bool (*NkDirSizedFn)(const NkDirSizedEntry *entry, void *ctx);
    entry go to skipped_name (required). */
 bool nk_platform_list_dir_sized(const char *dir, NkDirSizedFn fn, NkDirFileFn skipped_name,
                                 void *ctx);
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+/* Test builds only: from now on, listing any folder of this name stops with a read error after
+ * its first entry. NULL turns it off. */
+void nk_platform_test_break_listing(const char *folder_name);
+#endif
 /* Flush f's buffered bytes and have the operating system put them on the disk
  * (fflush, then FlushFileBuffers or fsync). False when either fails, or when an earlier write
  * or flush of f did. */
@@ -222,13 +227,14 @@ typedef struct {
        file it cannot open keeps 0 (not known) and still counts, instead of failing
        the walk. */
     bool want_links;
-    /* Every name met: what a copy of the trees writes, links not kept. */
+    /* Every name met: what a copy of the trees writes, links not kept. A walk that would
+       take it past 64 bits fails. */
     uint64_t name_bytes;
     NkTreeName *names;
     size_t count, capacity;
 } NkTreeTally;
 /* Adds the regular files under path (path itself when it is a file, which then
- * has no identity), as nk_platform_tree_size walks them, tagged walk (below 32).
+ * has an identity and a number of names only with want_links), as nk_platform_tree_size walks them, tagged walk (below 32).
  * A missing path adds nothing and is true. False when a part could not be read;
  * nothing of this walk is kept then. */
 bool nk_platform_tree_tally(NkTreeTally *tally, const char *path, const char *skip_child,

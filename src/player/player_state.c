@@ -13774,15 +13774,38 @@ static const NkMemstickOwnedUnit *player_stick_find(const NkMemstickOwnedUnit *u
     return NULL;
 }
 
-static uint64_t player_stick_unit_bytes(const char *stick, const NkMemstickOwnedUnit *unit) {
+/* The walks of a title's units in one tally: its own ones, and those another game uses too. */
+enum { PLAYER_STICK_WALK_OWN, PLAYER_STICK_WALK_SHARED };
+
+static void player_stick_unit_file(uint64_t bytes, uint32_t walks, bool every_name, void *ctx) {
+    (void)walks;
+    (void)every_name;
+    *(uint64_t *)ctx += bytes;
+}
+
+/* One file counts once in the totals, however many units name it (#4892). One that a shared
+   unit names too stays when the title's own units go. */
+static void player_stick_total_file(uint64_t bytes, uint32_t walks, bool every_name, void *ctx) {
+    PlayerSaveUnitSummary *summary = (PlayerSaveUnitSummary *)ctx;
+    (void)every_name;
+    summary->bytes += bytes;
+    if (walks == 1u << PLAYER_STICK_WALK_OWN) summary->own_bytes += bytes;
+}
+
+/* Adds the unit's files to the tally and gives its own size, 0 when it cannot be read. */
+static uint64_t player_stick_unit_bytes(const char *stick, const NkMemstickOwnedUnit *unit,
+                                        NkTreeTally *tally) {
     char host[NK_MAX_PATH * 2];
+    const size_t before = tally->count;
+    const uint32_t walk = unit->owner == NK_MEMSTICK_OWNER_SHARED ? PLAYER_STICK_WALK_SHARED
+                                                                  : PLAYER_STICK_WALK_OWN;
     uint64_t bytes = 0u;
-    if (!player_stick_join(stick, unit->path, host, sizeof(host))) return 0u;
-    if (unit->kind == NK_MEMSTICK_UNIT_FILE) {
-        int64_t size = nk_platform_get_file_size(host);
-        return size > 0 ? (uint64_t)size : 0u;
-    }
-    return nk_platform_tree_size(host, NULL, &bytes) ? bytes : 0u;
+    if (!player_stick_join(stick, unit->path, host, sizeof(host)) ||
+        !nk_platform_tree_tally(tally, host, NULL, walk) || tally->count == before) return 0u;
+    /* The names this walk added, as a tally of their own. */
+    NkTreeTally added = {.names = tally->names + before, .count = tally->count - before};
+    nk_platform_tree_tally_files(&added, player_stick_unit_file, &bytes);
+    return bytes;
 }
 
 typedef struct {
@@ -14485,13 +14508,14 @@ size_t player_app_list_save_units(const PlayerApp *app, int game_index, PlayerSa
         snprintf(summary->problem, sizeof(summary->problem), "%s", code ? code : "");
         return 0u;
     }
+    NkTreeTally tally;
+    memset(&tally, 0, sizeof(tally));
+    tally.want_links = true; /* a loose file has an identity only then */
     for (size_t i = 0; i < stick.units.unit_count; ++i) {
         const NkMemstickOwnedUnit *unit = &stick.units.units[i];
-        uint64_t bytes = player_stick_unit_bytes(stick.paths.stick, unit);
+        uint64_t bytes = player_stick_unit_bytes(stick.paths.stick, unit, &tally);
         bool shared = unit->owner == NK_MEMSTICK_OWNER_SHARED;
-        summary->bytes += bytes;
         if (shared) summary->shared_count++;
-        else summary->own_bytes += bytes;
         if (out && written < cap) {
             snprintf(out[written].path, sizeof(out[written].path), "%s", unit->path);
             out[written].bytes = bytes;
@@ -14499,6 +14523,8 @@ size_t player_app_list_save_units(const PlayerApp *app, int game_index, PlayerSa
             ++written;
         }
     }
+    nk_platform_tree_tally_files(&tally, player_stick_total_file, summary);
+    nk_platform_tree_tally_free(&tally);
     summary->unit_count = stick.units.unit_count;
     summary->unclaimed_count = stick.units.unclaimed_count;
     player_stick_close(&stick);

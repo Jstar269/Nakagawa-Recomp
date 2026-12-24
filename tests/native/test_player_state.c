@@ -14568,6 +14568,12 @@ static void test_tree_tally_keeps_what_it_can_read(void) {
     assert(tally.name_bytes == kept_bytes);
     kept_count = tally.count;
 
+    /* #4892: a sum past 64 bits is a failed walk, never a small figure. */
+    tally.name_bytes = UINT64_MAX - kept_bytes + 1u;
+    assert(!nk_platform_tree_tally(&tally, dir, NULL, 1u));
+    assert(tally.count == kept_count && tally.name_bytes == UINT64_MAX - kept_bytes + 1u);
+    tally.name_bytes = kept_bytes;
+
     /* Listing order differs by file system (by name, by a hash of it, as made), so two
        folders hold the same two names with the roles swapped, made in opposite orders:
        in one of them the walk adds the file before it meets the folder it cannot list,
@@ -14614,6 +14620,40 @@ static void test_tree_tally_keeps_what_it_can_read(void) {
     printf("PASS: the tally counts a file it cannot open, and a failed walk keeps nothing%s\n",
            rolled_back ? "" : " (failed-walk case skipped)");
 }
+
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+/* #4892: the build cache's row adds two folders. The second fails after its walk has met another
+   name of a file of the first, whatever order the host lists in and whoever runs the test: that
+   name is taken out again, so the file still has a name outside what was read and counts
+   nothing. */
+static void test_removal_row_with_an_unreadable_folder(void) {
+    char broken[NK_MAX_PATH * 2], first[NK_MAX_PATH * 2], second[NK_MAX_PATH * 3];
+    RemovalFixture f;
+    PlayerRemovalPlan plan;
+    PlayerApp *app;
+    removal_fixture_make(&f, "RMV04892");
+    removal_test_path(first, sizeof(first), f.cache_packages, "objects.bin", NULL, NULL);
+    removal_test_path(broken, sizeof(broken), f.cache_bringup, "broken", NULL, NULL);
+    assert(nk_platform_mkdir_p(broken));
+    removal_test_path(second, sizeof(second), broken, "alias.bin", NULL, NULL);
+    removal_test_link(first, second);
+    app = removal_test_app(&f, "RMV04892");
+    assert(player_app_plan_game_removal(app, 0, &plan));
+    assert(plan.kind_bytes[PLAYER_REMOVAL_BUILD_CACHE] == 300u);
+    nk_platform_test_break_listing("broken");
+    assert(player_app_plan_game_removal(app, 0, &plan));
+    nk_platform_test_break_listing(NULL);
+    assert(plan.kind_bytes[PLAYER_REMOVAL_BUILD_CACHE] == 0u);
+    assert(plan.kind_bytes[PLAYER_REMOVAL_PACKAGE] == 3000u);
+    assert(nk_platform_remove_tree(f.package, NULL) && nk_platform_remove_tree(f.games, NULL) &&
+           nk_platform_remove_tree(f.cache_packages, NULL) &&
+           nk_platform_remove_tree(f.cache_bringup, NULL) &&
+           nk_platform_remove_tree(f.saves, NULL));
+    remove(app->library.library_path);
+    free(app);
+    printf("PASS: a folder that fails part way leaves nothing of itself in its row\n");
+}
+#endif
 
 #if defined(_WIN32) || defined(_WIN64)
 /* Walkthrough blocker #4: Remove from library on a package cache deeper than
@@ -16114,6 +16154,59 @@ static void test_remove_stick_notice(const char *disc, bool shared, bool unclaim
         assert(strcmp(error, NK_UI_STR(REMOVE_SAVES_STICK_DONE)) == 0);
     }
     stick_fixture_free(&s);
+}
+
+/* #4892: a file linked into two of a title's units is on the stick once. Each unit keeps its own
+   size. */
+static void test_stick_totals_count_a_linked_file_once(void) {
+    StickFixture s;
+    PlayerSaveUnit units[8];
+    PlayerSaveUnitSummary summary;
+    PlayerRemovalPlan plan;
+    NkMemstickClaims claims;
+    char relative[64], from[NK_MAX_PATH * 3], to[NK_MAX_PATH * 3], record[NK_MAX_PATH];
+    bool added = false;
+    int os_error = 0;
+    stick_fixture_make(&s, "SVL04892");
+    snprintf(relative, sizeof(relative), "%s/NEW.BIN", s.own_new);
+    stick_test_file(s.paths.stick, relative, "new");
+    /* Own to own. */
+    snprintf(relative, sizeof(relative), "%s/DATA.BIN", s.own);
+    stick_test_path(from, sizeof(from), s.paths.stick, relative);
+    snprintf(relative, sizeof(relative), "%s/LINK.BIN", s.own_new);
+    stick_test_path(to, sizeof(to), s.paths.stick, relative);
+    removal_test_link(from, to);
+    /* Own to a loose file of its own, a unit of one file. */
+    stick_test_path(to, sizeof(to), s.paths.stick, "LOOSE.BIN");
+    removal_test_link(from, to);
+    assert(nk_memstick_claims_init(&claims, "SVL04892"));
+    assert(nk_memstick_claims_add_path(&claims, "LOOSE.BIN", &added) == NK_MEMSTICK_CLAIMS_OK);
+    assert(nk_memstick_claims_file(s.f.saves_root, "SVL04892", record));
+    assert(nk_memstick_claims_write_file(record, &claims, &os_error) == NK_MEMSTICK_CLAIMS_OK);
+    nk_memstick_claims_free(&claims);
+    /* Own to shared: it stays when the title's own units go. */
+    stick_test_path(from, sizeof(from), s.paths.stick, "PSP/SAVEDATA/SHARED01/DATA.BIN");
+    snprintf(relative, sizeof(relative), "%s/SHARED.BIN", s.own_new);
+    stick_test_path(to, sizeof(to), s.paths.stick, relative);
+    removal_test_link(from, to);
+
+    assert(player_app_list_save_units(s.app, 0, units, 8u, &summary) == 4u);
+    assert(!summary.problem[0] && summary.shared_count == 1u);
+    uint64_t each = 0u;
+    for (size_t i = 0; i < 4u; ++i) {
+        const uint64_t expected = units[i].shared ? 6u
+                                  : strcmp(units[i].path, s.own) == 0 ? 12u + 7u
+                                  : strcmp(units[i].path, s.own_new) == 0 ? 3u + 7u + 6u : 7u;
+        assert(units[i].bytes == expected);
+        each += units[i].bytes;
+    }
+    assert(each == 48u);
+    assert(summary.bytes == 12u + 7u + 3u + 6u);
+    assert(summary.own_bytes == 12u + 7u + 3u);
+    /* The Remove card: those, and the 40 bytes of the extracted files' own Memory Stick. */
+    assert(player_app_plan_game_removal(s.app, 0, &plan) && plan.saves_bytes == 22u + 40u);
+    stick_fixture_free(&s);
+    printf("PASS: a file linked into several units counts once in the shared stick's totals\n");
 }
 
 /* #2744: while the saves are being moved (MOVING), Back up and Open save folder still use the
@@ -31410,6 +31503,68 @@ static void memstick_run_notices_changes(const NkGameEntry *game, const char *ro
     memstick_old_files_unchanged(old, 3u);
 }
 
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+static size_t s_break_call;
+static size_t s_break_calls;
+
+static bool memstick_break_step(void *context, size_t done, size_t total) {
+    (void)context;
+    (void)done;
+    (void)total;
+    if (s_break_calls++ == s_break_call) nk_platform_test_break_listing("BROKEN01");
+    return true;
+}
+
+/* #4892: an old save whose folder can't be listed to its end stops the move by name, at the
+   plan, between two groups and at the promotion. It is never moved with files missing. */
+static void memstick_unlistable_save_stops_the_move(const NkGameEntry *game, const char *root,
+                                                    const char *saves,
+                                                    const NkMemstickPaths *paths) {
+    static const struct {
+        size_t call;
+        const char *error;
+    } cases[] = {
+        {SIZE_MAX, "SAVES_NOT_MOVED: MIGRATION_SOURCE_UNREADABLE"}, /* before the plan */
+        {1u, "SAVES_NOT_MOVED: MIGRATION_SOURCE_UNREADABLE"},
+        {4u, "MIGRATION_COPY_INCOMPLETE"}, /* after the last copy */
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        char own[NK_MAX_PATH + 32], retired[NK_MAX_PATH + 32];
+        MemstickOldFile old[3], broken[2];
+        NkLaunchSession session;
+        memstick_restart_fresh(saves, game, own, retired, sizeof(own), old);
+        memstick_old_file(&broken[0], retired, "PSP/SAVEDATA/BROKEN01/DATA.BIN", "first file");
+        memstick_old_file(&broken[1], retired, "PSP/SAVEDATA/BROKEN01/MORE.BIN", "second file");
+        memstick_stock_prepare(&session, game, root);
+        s_break_call = cases[i].call;
+        s_break_calls = 0u;
+        session.stick_move_step = memstick_break_step;
+        if (cases[i].call == SIZE_MAX) nk_platform_test_break_listing("BROKEN01");
+        const NkResult started = nk_launch_start(&session);
+        nk_platform_test_break_listing(NULL);
+        if (started == NK_OK || strcmp(session.last_error, cases[i].error) != 0)
+            fprintf(stderr, "unlistable save %u: %s\n", (unsigned)i, session.last_error);
+        assert(started != NK_OK && strcmp(session.last_error, cases[i].error) == 0);
+        if (i < 2u) assert(strcmp(session.stick_move_folders, "TEST01234") == 0);
+        assert(nk_platform_path_missing(paths->stick) && !session.shared_stick_lock.held);
+        memstick_old_files_unchanged(old, 3u);
+        memstick_old_files_unchanged(broken, 2u);
+
+        /* Readable again: the next start moves every file. */
+        char file[NK_MAX_PATH + 160];
+        memstick_stock_prepare(&session, game, root);
+        memstick_stock_steps(0u);
+        assert(nk_launch_start(&session) == NK_OK);
+        memstick_assert_ready(saves);
+        memstick_join(file, sizeof(file), paths->stick, "PSP/SAVEDATA/BROKEN01/DATA.BIN");
+        assert(run_log_contains(file, "first file"));
+        memstick_join(file, sizeof(file), paths->stick, "PSP/SAVEDATA/BROKEN01/MORE.BIN");
+        assert(run_log_contains(file, "second file"));
+        memstick_restart_end(&session, paths);
+    }
+}
+#endif
+
 #if defined(NK_SAVES_TEST_SEAMS)
 /* #3511: what one start reads of `groups` old saves of 64 KiB each, one folder per save, for
    the whole first move: the plan, the copy and the promotion. */
@@ -31569,6 +31724,9 @@ static void test_memstick_stock_restart(const char *self) {
 
     memstick_start_card_follows_the_move(&game, root, saves, &paths);
     memstick_run_notices_changes(&game, root, saves, &paths);
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+    memstick_unlistable_save_stops_the_move(&game, root, saves, &paths);
+#endif
 #if defined(NK_SAVES_TEST_SEAMS)
     memstick_move_cost_is_linear(&game, root, saves, &paths);
 #endif
@@ -33510,6 +33668,11 @@ int main(int argc, char **argv) {
     test_tree_helpers_walk_a_deep_tree();
     test_hard_links_count_once();
     test_tree_tally_keeps_what_it_can_read();
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+    test_removal_row_with_an_unreadable_folder();
+#else
+    note_case_not_run("a removal row with an unreadable folder needs NK_PLAYER_STATE_TEST_SEAMS");
+#endif
 #if defined(_WIN32) || defined(_WIN64)
     test_remove_tree_deeper_than_max_path();
 #endif
@@ -33541,6 +33704,7 @@ int main(int argc, char **argv) {
     test_remove_stick_notice("SVS03511", true, false);
     test_remove_stick_notice("SVU03511", false, true);
     test_remove_stick_notice("SVZ03511", false, false);
+    test_stick_totals_count_a_linked_file_once();
     test_saves_refuse_while_the_stick_is_moving();
     test_saves_shared_folder_not_made_names_a_step();
 #if defined(NK_SAVES_TEST_SEAMS)

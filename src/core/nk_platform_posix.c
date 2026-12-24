@@ -270,7 +270,9 @@ typedef struct {
     bool ok;
 } TreeTallyWalk;
 
+/* A sum past 64 bits fails the walk: every total made of these names then fits too. */
 static bool tree_tally_add(NkTreeTally *tally, const NkTreeName *name) {
+    if (name->bytes > UINT64_MAX - tally->name_bytes) return false;
     if (tally->count == tally->capacity) {
         size_t capacity = tally->capacity ? tally->capacity * 2u : 256u;
         NkTreeName *grown = (NkTreeName *)realloc(tally->names, capacity * sizeof(*grown));
@@ -323,6 +325,12 @@ bool nk_platform_tree_tally(NkTreeTally *tally, const char *path, const char *sk
     kind = nk_platform_inspect_entry(path, &size);
     if (kind == NK_ENTRY_FILE) {
         NkTreeName name = {0u, 0u, 0u, size, 0u, walk};
+        struct stat st;
+        if (tally->want_links && lstat(path, &st) == 0) {
+            name.volume = (uint64_t)st.st_dev;
+            name.id_low = (uint64_t)st.st_ino;
+            name.links = st.st_nlink > UINT32_MAX ? UINT32_MAX : (uint32_t)st.st_nlink;
+        }
         ok = tree_tally_add(tally, &name);
     } else if (kind == NK_ENTRY_DIRECTORY) {
         TreeTallyWalk w;
@@ -432,6 +440,39 @@ bool nk_platform_list_files(const char *dir, NkDirFileFn fn, void *ctx) {
     return true;
 }
 
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+static char s_test_broken_listing[256];
+
+void nk_platform_test_break_listing(const char *folder_name) {
+    snprintf(s_test_broken_listing, sizeof(s_test_broken_listing), "%s",
+             folder_name ? folder_name : "");
+}
+
+static bool test_listing_breaks(const char *dir, size_t listed) {
+    const char *name = strrchr(dir, '/');
+    return listed && s_test_broken_listing[0] && name && !strcmp(name + 1, s_test_broken_listing);
+}
+#endif
+
+/* The next entry but "." and "..", or NULL: at the end with errno 0, or with the read error. */
+static struct dirent *listing_next(DIR *handle, const char *dir, size_t *listed) {
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+    if (test_listing_breaks(dir, *listed)) {
+        errno = EIO;
+        return NULL;
+    }
+#else
+    (void)dir;
+#endif
+    struct dirent *item;
+    do {
+        errno = 0;
+        item = readdir(handle);
+    } while (item && (strcmp(item->d_name, ".") == 0 || strcmp(item->d_name, "..") == 0));
+    if (item) ++*listed;
+    return item;
+}
+
 /* Count or report skipped entries only for strict walks. */
 static bool posix_list_dir(const char *dir, NkDirEntryFn fn, void *ctx, size_t *skipped,
                           NkDirFileFn skipped_name) {
@@ -440,15 +481,13 @@ static bool posix_list_dir(const char *dir, NkDirEntryFn fn, void *ctx, size_t *
     DIR *handle = opendir(dir);
     if (!handle) return false;
     bool ok = true;
-    struct dirent *item;
+    size_t listed = 0u;
     for (;;) {
-        errno = 0;
-        item = readdir(handle);
+        struct dirent *item = listing_next(handle, dir, &listed);
         if (!item) {
             if ((skipped || skipped_name) && errno != 0) ok = false;
             break;
         }
-        if (strcmp(item->d_name, ".") == 0 || strcmp(item->d_name, "..") == 0) continue;
         char path[4096];
         int written = snprintf(path, sizeof(path), "%s/%s", dir, item->d_name);
         struct stat st;
@@ -491,14 +530,13 @@ bool nk_platform_list_dir_sized(const char *dir, NkDirSizedFn fn, NkDirFileFn sk
     DIR *handle = opendir(dir);
     if (!handle) return false;
     bool ok = true;
+    size_t listed = 0u;
     for (;;) {
-        errno = 0;
-        struct dirent *item = readdir(handle);
+        struct dirent *item = listing_next(handle, dir, &listed);
         if (!item) {
             if (errno != 0) ok = false;
             break;
         }
-        if (strcmp(item->d_name, ".") == 0 || strcmp(item->d_name, "..") == 0) continue;
         char path[4096];
         struct stat st;
         NkDirSizedEntry entry;

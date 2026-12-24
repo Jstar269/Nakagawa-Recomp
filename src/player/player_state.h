@@ -1997,8 +1997,9 @@ typedef struct {
     PlayerSavesPlace place;
     size_t unit_count;       /* the game's units, its own and shared */
     size_t shared_count;     /* of them, the shared ones */
-    uint64_t bytes;          /* the size of all of them */
-    uint64_t own_bytes;      /* the size of its own ones: what Remove with saves deletes */
+    uint64_t bytes;          /* the size of all of them, a file in several units once (#4892) */
+    uint64_t own_bytes;      /* the size of its own ones, without a file a shared one also
+                                names: what Remove with saves deletes */
     size_t unclaimed_count;  /* units on the stick no library game claims */
     char problem[160];       /* why the units could not be read ("SAVES_CLAIMS_DAMAGED"), or "" */
     PlayerSaveUnitsProblemKind problem_kind;
