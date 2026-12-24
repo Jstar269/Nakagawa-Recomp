@@ -614,7 +614,7 @@ the export after a restart, so then Build replaces the folder without that note.
   takes the NDK `--android-ndk` names, else `ANDROID_NDK_HOME` or `ANDROID_NDK_ROOT`, else NDK
   `30.0.16248370`, the version the Gradle build pins, in the Android SDK (`ANDROID_HOME`,
   `ANDROID_SDK_ROOT`, or the SDK manager's default folder). Another NDK version is used only
-  when named.
+  when named, and it builds the package again: the cache key carries the version Clang reports.
 - **SDL3's headers** come from the PC's build tools (the player's toolchain, or the
   distribution's SDL3 development package), found where a build for the PC finds them. In an
   unpacked Linux release on a system without SDL3 they are the ones beside the player. The build copies the `SDL3/` and `SDL3_ttf/`

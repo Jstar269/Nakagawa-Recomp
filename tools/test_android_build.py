@@ -3671,6 +3671,30 @@ class AndroidPackageExportTests(unittest.TestCase):
         self.assertNotIn("sdl3_library_sha256", keys["host"]["native"]["components"])
         self.assertEqual(keys["android"]["aot"], keys["host"]["aot"])
 
+    def test_two_ndks_with_the_same_starter_file_get_different_keys(self) -> None:
+        """#5956: the file that starts the NDK's Clang is the same in two NDKs, so the version
+        that Clang gives itself tells them apart. An NDK that only moved keeps its key."""
+        package_cache = self.nk_cli.package_cache
+        builds = {"old": "clang version 20.0.0 (build 1)", "new": "clang version 21.0.0 (build 2)",
+                  "moved": "clang version 21.0.0 (build 2)"}
+        drivers = {_fake_ndk(self.root / name).as_posix(): name for name in builds}
+
+        def run(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+            driver = Path(argv[0])
+            if argv[1] == "--version":
+                answer = f"{builds[drivers[driver.as_posix()]]}\nInstalledDir: {driver.parent}\n"
+                return subprocess.CompletedProcess(argv, 0, stdout=answer, stderr="")
+            # As Clang answers: it has no -dumpfullversion, and a program it lacks is a bare name.
+            return subprocess.CompletedProcess(argv, 1, stdout="", stderr="no input files")
+
+        with mock.patch.object(package_cache.subprocess, "run", side_effect=run):
+            keys = {name: package_cache.compiler_identity(
+                driver, repository_root=self.root, environment={"PATH": ""})
+                for driver, name in drivers.items()}
+        self.assertNotEqual(keys["old"], keys["new"])
+        self.assertIn("|version=clang version 21.0.0 (build 2)|", keys["new"])
+        self.assertEqual(keys["new"], keys["moved"])
+
     def test_the_overrides_last_only_for_the_build(self) -> None:
         name = "NK_ANDROID_EXPORT_TEST_VALUE"
         with mock.patch.dict(os.environ, {name: "before"}):

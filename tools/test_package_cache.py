@@ -2216,9 +2216,9 @@ class PackageCacheTests(unittest.TestCase):
             )
 
     def test_a_failed_export_message_never_undoes_a_recorded_package(self) -> None:
-        """#4660: telling the player where an Android export is comes after both identity
-        records are written, so a failing log write leaves the new package, whose records
-        are on disk, in place rather than pairing it with the previous package."""
+        """#4660: telling the player where an Android export is comes after its identity
+        record is written, so a failing log write leaves the new package, whose record
+        is on disk, in place rather than pairing it with the previous package."""
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
             cache_dir = root / "cache" / "packages" / "ABCD12345"
@@ -2265,7 +2265,7 @@ class PackageCacheTests(unittest.TestCase):
                 with self.assertRaises(OSError):
                     nk_cli._package_cache_check(state)
             self.assertTrue(reporter.log.call_args.args[0].startswith("ANDROID_EXPORT:"))
-            self.assertEqual(written, [root, nk_cli.android_export_root(root, "ABCD12345")])
+            self.assertEqual(written, [nk_cli.android_export_root(root, "ABCD12345")])
             self.assertEqual(
                 (target_dir / "package.json").read_text(encoding="utf-8"), '{"new": true}'
             )
