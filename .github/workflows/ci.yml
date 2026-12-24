@@ -4620,6 +4620,18 @@ jobs:
           python -B -m unittest -v tools.test_installer
           if ($LASTEXITCODE -ne 0) { throw 'The installer tests failed.' }
 
+      # The disc the installed player stages below (#5733): the source-owned display guest under the
+      # showcase's synthetic TEST00007 identity, as in the player group's staging smoke.
+      - name: Write the synthetic disc for the installed player
+        shell: pwsh
+        run: |
+          python tests/fixtures/showcase/showcase.py stage-iso --out-dir (Join-Path $env:RUNNER_TEMP 'installed-player-disc')
+          if ($LASTEXITCODE -ne 0) { throw 'The synthetic disc could not be written.' }
+
+      # --start-disc: once installed, the player is started without a window, from its install folder
+      # and from a copy below a name with a space and accented letters, with an environment made from
+      # nothing and only Windows' own folders on PATH. A DLL missing from the package ends it with
+      # 0xC0000135, which is printed with its meaning. Then the copy loses SDL3.dll and must fail.
       - name: Build, verify, and compare the installer
         shell: pwsh
         env:
@@ -4637,7 +4649,8 @@ jobs:
           python tools/build_installer.py --package-dir $packageDir --version 0.0.0-ci --out-dir $firstOut
           if ($LASTEXITCODE -ne 0) { throw 'The first installer build failed.' }
           $firstSetup = Join-Path $firstOut 'nakagawa-recomp-0.0.0-ci-windows-x64-setup.exe'
-          python tools/verify_installer.py --installer $firstSetup --package-dir $packageDir
+          $startDisc = Join-Path $env:RUNNER_TEMP 'installed-player-disc\TEST00007.iso'
+          python tools/verify_installer.py --installer $firstSetup --package-dir $packageDir --start-disc $startDisc
           if ($LASTEXITCODE -ne 0) { throw 'The installer verification failed.' }
 
           python tools/build_installer.py --package-dir $packageDir --version 0.0.0-ci --out-dir $secondOut

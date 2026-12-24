@@ -451,6 +451,24 @@ class PublicCiWiringTests(unittest.TestCase):
         self.assertIn("SOURCE_DATE_EPOCH", verify_text)
         self.assertNotIn("LOCALAPPDATA:", verify_text)
 
+    def test_windows_installer_starts_the_installed_player(self) -> None:
+        # #5733: --start-disc is what makes verify_installer.py start the installed player, and the
+        # disc must be there first. A renamed path or a dropped option would leave it unstarted.
+        job = _ci_job_blocks()["windows_installer"]
+        disc_name, verify_name = ("Write the synthetic disc for the installed player",
+                                  "Build, verify, and compare the installer")
+        disc = "\n".join(_required(_ci_step(job, disc_name), f"{disc_name!r} is missing"))
+        verify = "\n".join(_required(_ci_step(job, verify_name), f"{verify_name!r} is missing"))
+        self.assertLess(_ci_step_index(job, disc_name), _ci_step_index(job, verify_name))
+        self.assertIn("showcase.py stage-iso --out-dir (Join-Path $env:RUNNER_TEMP 'installed-player-disc')", disc)
+        self.assertIn("if ($LASTEXITCODE -ne 0) { throw", disc)
+        self.assertIn("$startDisc = Join-Path $env:RUNNER_TEMP 'installed-player-disc\\TEST00007.iso'", verify)
+        self.assertRegex(verify, r"(?m)tools/verify_installer\.py .* --start-disc \$startDisc$")
+        for name in (disc_name, verify_name):
+            fields = _step_fields(_named_step("\n".join(job), name))
+            self.assertNotIn("if", fields)
+            self.assertNotIn("continue-on-error", fields)
+
     def test_showcase_guest_build_uses_pspdev_compiler(self) -> None:
         demo = {"id": "synthetic-test", "folder": "ge_scene", "target": "fixture_app"}
         with tempfile.TemporaryDirectory(prefix="showcase_cc_") as tmp:

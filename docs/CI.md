@@ -200,6 +200,14 @@ The jobs:
   compare on the 8.3 short and long spellings of one folder) fail instead of skipping. It then builds
   `Setup.exe` and runs `tools/verify_installer.py`, which installs, uninstalls and checks an upgrade
   in place over an older synthetic release, then repeats the build and compares both SHA-256 values.
+  With `--start-disc` (a synthetic disc from `showcase.py stage-iso`) that tool also starts the player it
+  installed (#5733): `--version`, `--help` and `--stage-only`, without a window, from the install folder and
+  from a copy below a name with a space and accented letters. The player's environment is made from nothing,
+  with only Windows' own folders on `PATH` and its data under a temporary folder. Every other Windows start
+  in CI has MSYS2 on `PATH`, where a DLL missing from the package goes unnoticed; here it ends the player
+  with 0xC0000135, which the tool prints with its meaning. As a control the copy then loses `SDL3.dll` and
+  must end with exactly that code. These starts open no launcher, so they do not load `SDL3_ttf.dll`, which
+  the package's runtime manifest covers. `--start-only <folder>` runs the starts alone on an unzipped release.
   Each install runs with Setup's `/LOG=`, and a failed one reports Setup's PrepareToInstall message
   (or the log's last lines) beside its exit code. The job requires
   `allow_substantive == true`, so quick runs skip this heavy gate.

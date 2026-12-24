@@ -21,6 +21,13 @@ The check a built installer has to pass before it is a release asset:
    person added or changed: the dropped files and their emptied folder are gone. The upgrade and the
    following silent uninstall both keep the markers byte-identical. The uninstall keeps the person's files.
 
+With ``--start-disc`` (a synthetic disc image), the installed player is also started, before anything of the
+person's is beside it (#5733): ``--version``, ``--help`` and ``--stage-only``, in the install folder and in a copy
+of it below a name with a space and accented letters. Its environment is made from nothing, with only Windows' own
+folders on ``PATH``, so a DLL missing from the package is missing there too. The copy then loses its ``SDL3.dll``
+and must fail to start, which proves that no other folder supplies one. ``--start-only <folder>`` runs that part
+alone on any folder that holds ``bin/``, such as an unzipped release: it installs nothing and touches no user data.
+
 WARNING: it plants and removes marker files in the real ``%LOCALAPPDATA%\\Nakagawa`` folders, and writes the real
 per-user uninstall entry and Start-menu shortcut while it runs, because the installer uses those places and not an
 environment variable. It only adds and removes its own files, but never run it where real Nakagawa data lives: use
@@ -32,11 +39,14 @@ It refuses to run when a shortcut of the name it tests or the installer's uninst
 with an installed copy keeps it. Windows only; nothing here uses the network.
 
     python tools/verify_installer.py --installer <setup.exe> --package-dir <unpacked ZIP> [--iscc <ISCC.exe>]
+        [--start-disc <disc.iso>]
+    python tools/verify_installer.py --start-only <folder holding bin/> --start-disc <disc.iso>
 """
 
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 from pathlib import Path
@@ -318,6 +328,136 @@ def _hold_open(path: Path):
     return lambda: kernel32.CloseHandle(handle)
 
 
+#: Windows' own folders under %SystemRoot%, in Windows' order: all that is on a started player's PATH.
+WINDOWS_PATH_FOLDERS = ("System32", "", "System32\\Wbem", "System32\\WindowsPowerShell\\v1.0")
+#: A folder name as a person's own may be: a space and accented letters.
+ACCENTED_FOLDER = "Ren\u00e9e \u00c9t\u00e9"
+#: The DLL the player imports that the control takes away.
+CONTROL_DLL = "SDL3.dll"
+DLL_NOT_FOUND = 0xC0000135
+#: Exit codes Windows gives a program that never reached its own code, or crashed; it prints nothing for them.
+WINDOWS_EXIT_MEANINGS = {
+    DLL_NOT_FOUND: "STATUS_DLL_NOT_FOUND: a DLL the player needs is neither beside it nor in Windows' own folders",
+    0xC0000139: "STATUS_ENTRYPOINT_NOT_FOUND: a DLL was found but lacks a function the player needs",
+    0xC0000142: "STATUS_DLL_INIT_FAILED: a DLL was found but could not start",
+    0xC000007B: "STATUS_INVALID_IMAGE_FORMAT: a DLL is damaged or for another kind of processor",
+    0xC0000005: "STATUS_ACCESS_VIOLATION: the player crashed",
+    0xC0000409: "STATUS_STACK_BUFFER_OVERRUN: the player stopped itself",
+}
+START_TIMEOUT = 60.0
+
+
+def explain_exit(code: int) -> str:
+    """An exit code in hex, with what it means when it is one of Windows' own."""
+    value = code & 0xFFFFFFFF
+    meaning = WINDOWS_EXIT_MEANINGS.get(value)
+    return f"exit code 0x{value:08X}" + (f" ({meaning})" if meaning else "")
+
+
+def windows_only_environment(system_root: str, home: Path) -> dict[str, str]:
+    """A started player's whole environment: Windows' own folders on ``PATH`` and every user folder under ``home``.
+
+    It is made from nothing, never from this process's environment less an entry, so nothing the build machine
+    sets can reach the player. ``SDL_VIDEODRIVER`` is the no-window driver of the staging smoke."""
+    root = system_root.rstrip("\\")
+    return {
+        "SystemRoot": root,
+        "windir": root,
+        "SystemDrive": root[:2],
+        "ComSpec": f"{root}\\System32\\cmd.exe",
+        "PATH": ";".join(f"{root}\\{name}" if name else root for name in WINDOWS_PATH_FOLDERS),
+        "PATHEXT": ".COM;.EXE;.BAT;.CMD",
+        "USERPROFILE": str(home),
+        "APPDATA": str(home / "AppData" / "Roaming"),
+        "LOCALAPPDATA": str(home / "AppData" / "Local"),
+        "TEMP": str(home / "AppData" / "Local" / "Temp"),
+        "TMP": str(home / "AppData" / "Local" / "Temp"),
+        "SDL_VIDEODRIVER": "offscreen",
+    }
+
+
+@contextlib.contextmanager
+def _no_error_boxes():
+    """Windows: a program started here that cannot load a DLL ends with its code, with no message box to wait for.
+
+    A child process inherits the error mode; without this the box would hold it until the time limit."""
+    if os.name != "nt":
+        yield
+        return
+    import ctypes
+
+    kernel32 = ctypes.WinDLL("kernel32")
+    before = kernel32.SetErrorMode(0x0001 | 0x0002)  # SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX
+    try:
+        yield
+    finally:
+        kernel32.SetErrorMode(before)
+
+
+def _start_player(folder: Path, arguments: list[str], home: Path) -> tuple[int | None, str]:
+    """Start ``folder``'s player outside its folder; its exit code (None past the time limit) and its output."""
+    environment = windows_only_environment(os.environ.get("SystemRoot", "C:\\Windows"), home)
+    Path(environment["TEMP"]).mkdir(parents=True, exist_ok=True)
+    Path(environment["APPDATA"]).mkdir(parents=True, exist_ok=True)
+    try:
+        with _no_error_boxes():
+            done = subprocess.run([str(folder / "bin" / "nakagawa_player.exe"), *arguments], cwd=home,
+                                  env=environment, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                                  encoding="utf-8", errors="replace", timeout=START_TIMEOUT, check=False)
+    except subprocess.TimeoutExpired:
+        return None, ""
+    return done.returncode, done.stdout + done.stderr
+
+
+def start_problems(folder: Path, disc: Path, home: Path) -> list[str]:
+    """What went wrong when ``folder``'s player was started three ways; empty when every start was right."""
+    problems = []
+    for arguments, expected in ((["--version"], "Nakagawa Recomp "), (["--help"], "Usage: nakagawa_player"),
+                                ([f"--iso={disc}", "--stage-only"], "STAGING_RESULT status=PASS")):
+        code, output = _start_player(folder, arguments, home)
+        said = output.strip()[-2000:] or "no output"
+        if code is None:
+            problems.append(f"{arguments[-1]} in {folder} did not end in {START_TIMEOUT:.0f} s")
+        elif code != 0:
+            problems.append(f"{arguments[-1]} in {folder}: {explain_exit(code)}: {said}")
+        elif expected not in output:
+            problems.append(f"{arguments[-1]} in {folder} did not print {expected!r}: {said}")
+    return problems
+
+
+def check_player_starts(folder: Path, disc: Path, temp: Path) -> list[str]:
+    """Start the player in ``folder`` (which holds ``bin/``) and in a copy below ``ACCENTED_FOLDER``, then prove
+    that the check can fail. Return the names of the starts; raise ``InstallerError`` on the first wrong one."""
+    if not disc.is_file():
+        raise build_installer.InstallerError(f"INSTALLER_START_NO_DISC: {disc} does not exist")
+    plain_home = temp / "start-home"
+    accented = temp / ACCENTED_FOLDER
+    accented_home = accented / "home"
+    copy = accented / "Nakagawa Recomp"
+    try:
+        plain_home.mkdir()
+        accented_home.mkdir(parents=True)
+        shutil.copytree(folder, copy)
+        accented_disc = accented / disc.name
+        shutil.copy2(disc, accented_disc)
+        problems = start_problems(folder, disc, plain_home) + start_problems(copy, accented_disc, accented_home)
+        if problems:
+            raise build_installer.InstallerError("INSTALLER_PLAYER_DOES_NOT_START: " + "; ".join(problems))
+        # The control: without one DLL the same start must fail, for that reason. If it does not, the player
+        # finds that DLL outside its folder and the starts above prove nothing about the package.
+        (copy / "bin" / CONTROL_DLL).rename(copy / "bin" / f"{CONTROL_DLL}.away")
+        code, _ = _start_player(copy, ["--version"], accented_home)
+        if code is None or code & 0xFFFFFFFF != DLL_NOT_FOUND:
+            ended = "it did not end in time" if code is None else explain_exit(code)
+            raise build_installer.InstallerError(
+                f"INSTALLER_START_CONTROL_FAILED: without {CONTROL_DLL} the player must end with "
+                f"{explain_exit(DLL_NOT_FOUND)}, but: {ended}")
+    finally:
+        shutil.rmtree(accented, ignore_errors=True)
+        shutil.rmtree(plain_home, ignore_errors=True)
+    return ["installed folder", "accented folder", f"refused without {CONTROL_DLL}"]
+
+
 def _cleanup_installs(folders: tuple[Path, ...], shortcut: Path, silent_uninstall: list[str]) -> list[str]:
     """Remove what the check installed: each folder's install through its own uninstaller, and the Start-menu
     shortcut when it is the one this check made. Returns one reason per step that failed, so the caller still
@@ -352,8 +492,10 @@ def _report_cleanup(failures: list[str], *, raise_error: bool) -> None:
 
 
 def verify_installer(installer: Path, package_dir: Path, *, shortcut_name: str = DEFAULT_SHORTCUT_NAME,
-                     iscc: Path | None = None) -> dict:
+                     iscc: Path | None = None, start_disc: Path | None = None) -> dict:
     """Run the whole check; raise ``InstallerError`` on the first failure. Windows only.
+
+    With ``start_disc`` the installed player is started too (``check_player_starts``).
 
     ``iscc`` is the pinned compiler for the upgrade leg's older installer (default: ``build_installer.find_iscc``)."""
     if os.name != "nt":
@@ -447,6 +589,9 @@ def verify_installer(installer: Path, package_dir: Path, *, shortcut_name: str =
                 fail("INSTALLER_NO_UNINSTALLER", f"{dest} has no unins000.exe")
             check_shortcut_and_entry()
             result["installed_files"] = len(build_installer.files_under(dest))
+            # Before the person's files: bin/portable.txt would move the player's data beside it.
+            if start_disc is not None:
+                result["player_starts"] = check_player_starts(dest, start_disc.resolve(), Path(temp))
 
             # What the person owns beside the program survives the uninstall.
             add_person_files(dest)
@@ -526,15 +671,32 @@ def main(argv: list[str] | None = None) -> int:
                                             "folders and the real per-user uninstall entry and Start-menu shortcut; "
                                             "never run it where real Nakagawa data lives. Use a throwaway Windows "
                                             "user account, Windows Sandbox or a virtual machine.")
-    parser.add_argument("--installer", type=Path, required=True)
-    parser.add_argument("--package-dir", type=Path, required=True)
+    parser.add_argument("--installer", type=Path)
+    parser.add_argument("--package-dir", type=Path)
     parser.add_argument("--shortcut-name", default=DEFAULT_SHORTCUT_NAME,
                         help="the shortcut name the installer was built with (tests build others through the API)")
     parser.add_argument("--iscc", type=Path, default=None,
                         help="the pinned ISCC.exe, for the upgrade leg's older installer (default: as build_installer)")
+    parser.add_argument("--start-disc", type=Path, default=None,
+                        help="also start the installed player, and stage this synthetic disc image with it")
+    parser.add_argument("--start-only", type=Path, default=None, metavar="FOLDER",
+                        help="only start the player in FOLDER/bin (with --start-disc); install nothing")
     args = parser.parse_args(argv)
+    if args.start_only is not None:
+        if args.start_disc is None or args.installer is not None or args.package_dir is not None:
+            parser.error("--start-only takes --start-disc, and no --installer or --package-dir")
+    elif args.installer is None or args.package_dir is None:
+        parser.error("--installer and --package-dir are required")
     try:
-        result = verify_installer(args.installer, args.package_dir, shortcut_name=args.shortcut_name, iscc=args.iscc)
+        if args.start_only is not None:
+            if os.name != "nt":
+                raise build_installer.InstallerError("INSTALLER_VERIFY_UNSUPPORTED: the player starts on Windows only")
+            with tempfile.TemporaryDirectory(prefix="nk-player-start-") as temp:
+                result = {"player_starts": check_player_starts(args.start_only.resolve(), args.start_disc.resolve(),
+                                                               Path(temp)), "status": "PASS"}
+        else:
+            result = verify_installer(args.installer, args.package_dir, shortcut_name=args.shortcut_name,
+                                      iscc=args.iscc, start_disc=args.start_disc)
     except (build_installer.InstallerError, stage_install.InstallError, subprocess.TimeoutExpired) as exc:
         print(str(exc), file=sys.stderr)
         return 1
