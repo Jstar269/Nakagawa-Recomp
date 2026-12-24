@@ -10958,17 +10958,21 @@ static void test_rebuild_package_choice(PlayerApp *app, const char *user_root, c
     assert(player_app_build_queue_resume(app));
 
     /* #4820: a queue the last session left waits for the first scan to say which packages are
-       still outdated: it neither hashes the source tree itself nor drops the entry. */
-    {
+       still outdated: it neither hashes the source tree itself nor drops the entry. In the first
+       frame the scan is only requested (player_loop_start); it runs from the end of that frame. */
+    const bool scan_requested = app->outdated.scan_requested;
+    for (int running = 0; running < 2; ++running) {
         size_t hashed = files_hashed();
         int waiting = queue->count;
         app->outdated.identity_known = false;
-        app->outdated.scan_running = true;
+        app->outdated.scan_requested = running == 0;
+        app->outdated.scan_running = running == 1;
         player_app_rebuild_queue_step(app);
         assert(queue->active && queue->count == waiting && !app->build_session.is_building);
         assert(queue->entries[0].state == PLAYER_REBUILD_PENDING && queue->entries[0].pinned);
         assert(!app->outdated.identity_known && files_hashed() == hashed);
         app->outdated.scan_running = false;
+        app->outdated.scan_requested = scan_requested;
         app->outdated.identity_known = true;
     }
 

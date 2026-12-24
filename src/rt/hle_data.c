@@ -259,7 +259,7 @@ static unsigned long s_data_test_builds_after_guest; /* attempts after guest sta
  * host filesystem and the machine's load, so a load-sensitive scaling bound is a
  * flaky correctness gate rather than a scaling proof. */
 static unsigned long long s_data_test_scan_names;    /* directory entries read */
-static unsigned long long s_data_test_scan_probes;   /* per-file metadata opens */
+static atomic_ullong s_data_test_scan_probes;        /* per-file readability opens, on any thread */
 static int s_data_test_guest_started;
 static int s_data_test_pace_ms;                      /* per-directory pacing hook */
 /* Archive discovery calls this with each directory it is about to open, so a test can
@@ -673,6 +673,7 @@ static void data_probe_one(void *ctx, size_t slot) {
     DataProbeList *list = (DataProbeList *)ctx;
 #ifdef SR_HLE_THREAD_SELFTEST
     data_test_open_enter();
+    atomic_fetch_add_explicit(&s_data_test_scan_probes, 1u, memory_order_relaxed);
 #endif
     HANDLE probe = CreateFileW(list->paths[slot], GENERIC_READ,
                                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
@@ -687,9 +688,6 @@ static void data_probe_one(void *ctx, size_t slot) {
 /* 1 when every listed file opened. */
 static int data_probe_all(DataProbeList *list) {
     if (list->count == 0u) return 1;
-#ifdef SR_HLE_THREAD_SELFTEST
-    s_data_test_scan_probes += list->count;
-#endif
     list->errors = (DWORD *)calloc(list->count, sizeof(*list->errors));
     if (!list->errors) {
         fprintf(stderr, "host_data: readability-check allocation failed\n");
