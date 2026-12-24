@@ -260,5 +260,32 @@ class PlatformSeamTests(unittest.TestCase):
         self.assertEqual(scan(sources), {})
 
 
+class WindowsHeaderNameTests(unittest.TestCase):
+    """windows.h defines ``near`` and ``far`` as empty macros, so a variable of that name in a file that
+    includes it compiles on Linux and not on Windows."""
+
+    COMMENT_OR_LITERAL = re.compile(
+        r"/\*.*?\*/|//[^\n]*|\"(?:\\.|[^\"\\\n])*\"|'(?:\\.|[^'\\\n])*'", re.DOTALL)
+
+    def names_used(self, text: str) -> list[str]:
+        if not re.search(r"^\s*#\s*include\s*<windows\.h>", text, re.MULTILINE | re.IGNORECASE):
+            return []
+        code = self.COMMENT_OR_LITERAL.sub(lambda m: "\n" * m[0].count("\n") + " ", text)
+        return [f"{number}: {line.strip()}" for number, line in enumerate(code.split("\n"), 1)
+                if re.search(r"\b(?:near|far)\b", line)]
+
+    def test_the_check_sees_code_only(self) -> None:
+        include = "#include <windows.h>\n"
+        self.assertEqual(self.names_used(include + "float far = 1.0f;\n"), ["2: float far = 1.0f;"])
+        self.assertEqual(self.names_used(include + '/* far\nnear */ f("near"); // far\nint farther;\n'), [])
+        self.assertEqual(self.names_used("float far = 1.0f;\n"), [])
+
+    def test_no_file_with_windows_h_uses_near_or_far(self) -> None:
+        sources = tree_sources(scopes=("src",))
+        self.assertTrue(any("<windows.h>" in text for text in sources.values()))
+        self.assertEqual([f"{path}:{use}" for path, text in sorted(sources.items())
+                          for use in self.names_used(text)], [])
+
+
 if __name__ == "__main__":
     unittest.main()

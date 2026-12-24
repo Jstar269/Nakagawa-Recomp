@@ -2879,8 +2879,9 @@ static bool touch_lands_on_stick(const NkTouchZone z[NK_TOUCH_ZONE_COUNT], float
 
 /* One stick axis: a drag of the radius from the stick's centre is full deflection, and a longer
  * one stays there. A stick centred close to the screen's edge, `room` away on that side, is
- * fully pushed before the finger runs off the glass. 128 is the middle, so the low side has one
- * step more. */
+ * fully pushed before the finger runs off the glass. Only the axis towards that edge is shortened,
+ * so a slanted drag there leans towards the edge. 128 is the middle, so the low side has one step
+ * more. */
 static uint8_t touch_stick_byte(float delta, float radius, float room) {
     float travel = room - 0.2f * radius;
     if (travel > radius) travel = radius;
@@ -2913,7 +2914,8 @@ static bool touch_stick_claimed(const NkTouchControls *tc) {
 
 /* What a finger at (x, y), in window heights, holds: the stick, whose centre it draws along past
  * the rim, or a button. The rim is where either axis is fully pushed, and the centre moves on the
- * line to the finger, so the direction stays the finger's. */
+ * line to the finger, so the direction stays the finger's, but for a centre so close to the screen's
+ * edge that touch_stick_byte shortens the way there. */
 static void touch_place(NkTouchFinger *f, const NkTouchZone z[NK_TOUCH_ZONE_COUNT], float x, float y,
                         float aspect) {
     if (!f->is_stick) {
@@ -2924,10 +2926,10 @@ static void touch_place(NkTouchFinger *f, const NkTouchZone z[NK_TOUCH_ZONE_COUN
     const float r = z[NK_TOUCH_ZONE_STICK].r;
     const float dx = x - f->cx, dy = y - f->cy;
     const float adx = dx < 0.0f ? -dx : dx, ady = dy < 0.0f ? -dy : dy;
-    const float far = adx > ady ? adx : ady;
-    if (far > r) {
-        f->cx = x - dx * r / far;
-        f->cy = y - dy * r / far;
+    const float reach = adx > ady ? adx : ady;
+    if (reach > r) {
+        f->cx = x - dx * r / reach;
+        f->cy = y - dy * r / reach;
     }
     f->lx = touch_stick_byte(x - f->cx, r, x < f->cx ? f->cx : aspect - f->cx);
     f->ly = touch_stick_byte(y - f->cy, r, y < f->cy ? f->cy : 1.0f - f->cy);

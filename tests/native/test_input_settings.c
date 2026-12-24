@@ -2201,6 +2201,11 @@ static void test_touch_controls(void) {
         nk_touch_controls_finger_up(&tc, 7);
         touch_expect(&tc, 0u, 255, 64, "Cross lifted, the stick still held");
         nk_touch_controls_init(&tc);
+        /* The same with the longer way up: one and a half right and three up. */
+        nk_touch_controls_finger_down(&tc, 6, touch_from_left(wide, 0.26f), 0.78f, wide);
+        nk_touch_controls_finger_motion(&tc, 6, touch_from_left(wide, 0.26f + 1.5f * r), 0.78f - 3.0f * r, wide);
+        touch_expect(&tc, 0u, 192, 0, "a slide past the rim, longer up than right, keeps its direction");
+        nk_touch_controls_init(&tc);
         /* A thumb that lands close to the screen's edge still gets the stick fully pushed that
          * way before it runs off the glass, and past the edge of the zone's room it is no stick. */
         nk_touch_controls_finger_down(&tc, 6, touch_from_left(wide, 0.10f), 0.90f, wide);
@@ -2543,6 +2548,7 @@ static void test_touch_sizes(void) {
         float w, h, left, top, right, bottom, scale;
         float unit_mm;   /* the pad's height the screen gives, in millimetres */
     } screens[] = {
+        {"a very small phone, 45 mm high", 1136.0f, 640.0f, 0.0f, 0.0f, 0.0f, 0.0f, 2.2578f, 50.0f},
         {"a small phone", 1136.0f, 640.0f, 0.0f, 0.0f, 0.0f, 0.0f, 2.0f, 56.0f},
         {"a small phone, cutout", 1280.0f, 720.0f, 60.0f, 0.0f, 0.0f, 0.0f, 2.2f, 56.0f},
         {"a phone", 2400.0f, 1080.0f, 110.0f, 0.0f, 0.0f, 0.0f, 2.75f, 62.35f},
