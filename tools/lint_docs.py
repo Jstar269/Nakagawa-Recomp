@@ -427,7 +427,7 @@ def lint_readme(readme_path: pathlib.Path) -> list[str]:
 
 
 # The packaged README also uses linked badges and a plain HTML image.
-_BADGE_LINK_RE = re.compile(r"(?<=\)\])\(\s*(<[^>]+>|[^)\s]+)")
+_BADGE_LINK_RE = re.compile(r"\[!\[[^\]]*\]\([^)]*\)\]\(\s*(<[^>]+>|[^)\s]+)")
 _HTML_LINK_RE = re.compile(r"""(?i)<[^>]*?\b(?:src|href)\s*=\s*["']([^"']+)["']""")
 
 
