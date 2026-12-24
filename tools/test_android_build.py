@@ -1284,6 +1284,11 @@ class AndroidAppContractTests(unittest.TestCase):
                 with self.subTest(missing=name):
                     self.assertEqual(problems({key: value for key, value in complete.items() if key != name}),
                                      [f"{name}: 0 entries"])
+            # A listed font that is gone altogether is named too, not passed over with its .pgf.
+            self.assertEqual(
+                problems({key: value for key, value in complete.items()
+                          if not re.fullmatch(re.escape(f"{APK_FONT_DIR}nkkr") + r"(\.pgf|\.json|-OFL\.txt)", key)}),
+                [f"{APK_FONT_DIR}nkkr-OFL.txt: 0 entries", f"{APK_FONT_DIR}nkkr.json: 0 entries"])
             two = f"{APK_FONT_DIR}nkltn-OFL.txt"
             geist_ui = f"{APK_UI_FONT_DIR}geist/OFL.txt"
             for changed, expected in (
@@ -1334,6 +1339,14 @@ class AndroidAppContractTests(unittest.TestCase):
             self.assertEqual((len(result.failures), result.errors, result.skipped), (1, [], []))
             self.assertIn(f"{ANDROID_EXPORT_REQUIRED}=1: {ANDROID_DEPS_DIR} names no pinned SDL3_ttf checkout",
                           result.failures[0][1])
+            # An APK with every licence text and no font's still fails, on the fonts (#4645).
+            with zipfile.ZipFile(apk, "w") as archive:
+                for name, text in apk_expected_licence_texts(None).items():
+                    archive.writestr(APK_LICENCE_DIR + name, b"a text" if text is None else text)
+            result, _ = _run_alignment_case(*licence, {ANDROID_EXPORT_APK: str(apk), ANDROID_DEPS_DIR: "",
+                                                       ANDROID_EXPORT_REQUIRED: ""})
+            self.assertEqual((len(result.failures), result.errors, result.skipped), (1, [], []))
+            self.assertIn("nkjpn-OFL.txt: 0 entries", result.failures[0][1])
 
     @staticmethod
     def _sdl_orientation_request(hint: str, resizable: bool) -> str:
@@ -2783,11 +2796,12 @@ class FakeEmulator:
     DISC = "ULUS99998"
 
     def __init__(self, *, boots: bool = True, abis: str = "x86_64,arm64-v8a", installed: bool = False,
-                 tar_loses: str = "", launcher: str = "", title: str = "", deaf_presses: int = 0,
+                 tar_loses: str = "", tar_fails: bool = False, launcher: str = "", title: str = "", deaf_presses: int = 0,
                  covered: bool = False, adb_hangs: bool = False) -> None:
         self.boots, self.abis, self.installed, self.tar_loses = boots, abis, installed, tar_loses
         self.launcher, self.title, self.deaf_presses, self.covered = launcher, title, deaf_presses, covered
-        self.adb_hangs = adb_hangs
+        self.adb_hangs, self.tar_fails = adb_hangs, tar_fails
+        self.late: tuple[float, dict[str, bytes]] = (0.0, {})  # what exec-in was fed, and when it is written
         self.now = 0.0
         self.private: dict[str, bytes] = {}
         self.pushed: list[str] = []
@@ -2869,6 +2883,16 @@ class FakeEmulator:
         status, answer = self.answer(command[1:], kwargs)
         return subprocess.CompletedProcess(command, status, answer.encode() if isinstance(answer, str) else answer, b"")
 
+    def unpacked(self, data: bytes) -> dict[str, bytes]:
+        files = {}
+        with tarfile.open(fileobj=io.BytesIO(data)) as tar:
+            for member in tar.getmembers():
+                stream = tar.extractfile(member)
+                assert stream is not None, member.name
+                if member.name != self.tar_loses:
+                    files[member.name] = stream.read()
+        return files
+
     def answer(self, args: list[str], kwargs: dict[str, Any]) -> tuple[int, str | bytes]:
         if args[0] == "logcat":
             if "-c" in args:
@@ -2887,17 +2911,18 @@ class FakeEmulator:
             self.pushed.append(args[2])
             return 0, ""
         if args[0] == "exec-in":
-            with tarfile.open(fileobj=io.BytesIO(kwargs["input"])) as tar:
-                for member in tar.getmembers():
-                    stream = tar.extractfile(member)
-                    assert stream is not None, member.name
-                    if member.name != self.tar_loses:
-                        self.private[member.name] = stream.read()
+            # adb ends once the input is sent; the device's command goes on and its status is lost.
+            self.late = (self.now + 3, self.unpacked(kwargs["input"]))
             return 0, ""
         if args[0] == "exec-out":
             return 0, b"\x89PNG" if "-p" in args else self.picture(drawn=self.launcher != "flat")
         assert args[0] == "shell" and len(args) == 2, args
         words = args[1].split()
+        if words[:3] == ["run-as", runner.APP_ID, "tar"]:
+            if self.tar_fails:
+                return 1, "tar: write error: No space left on device"
+            self.private.update(self.unpacked(kwargs["input"]))
+            return 0, ""
         if words[0] == "getprop":
             return 0, {"sys.boot_completed": "1" if self.boots else "", "ro.product.cpu.abilist": self.abis}.get(
                 words[1], "17") + "\n"
@@ -2905,6 +2930,8 @@ class FakeEmulator:
             listed = ["package:android"] + ([f"package:{runner.APP_ID}"] if self.installed else [])
             return 0, "\n".join(name for name in listed if words[-1] in name) + "\n"
         if words[:3] == ["run-as", runner.APP_ID, "sha256sum"]:
+            if self.now >= self.late[0]:
+                self.private.update(self.late[1])
             data = self.private.get(words[3].removeprefix("files/"))
             return (1, "") if data is None else (0, f"{hashlib.sha256(data).hexdigest()}  {words[3]}\n")
         if words[0] == "am":
@@ -3080,6 +3107,7 @@ class AndroidDeviceTestRunnerTests(unittest.TestCase):
             ({"abis": "x86_64"}, "this device runs x86_64, not the APK's arm64-v8a"),
             ({"installed": True}, "is already installed"),
             ({"tar_loses": "Nakagawa/game.iso"}, "Nakagawa/game.iso did not reach the app's folder whole"),
+            ({"tar_fails": True}, "failed (1): tar: write error: No space left on device"),
             ({"launcher": "silent"}, "no line of the player in the log within 180 s"),
             ({"launcher": "crash"}, "the app crashed:"),
             ({"launcher": "hang"}, "the app stopped answering:"),

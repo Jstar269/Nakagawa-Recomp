@@ -797,7 +797,8 @@ image runs through its ARM translation layer: a functional check of the arm64 bu
 measurement of a real device. An APK built for arm64-v8a alone, such as the `nk.demos` APK,
 installs with plain `adb install` and runs the same way.
 
-Hosted CI plays a source-owned game this way every night ([Android emulator smoke](CI.md#android-emulator-smoke)).
+A nightly job in hosted CI is written to play a source-owned game this way; it has no green run yet
+([Android emulator smoke](CI.md#android-emulator-smoke)).
 The same check runs locally on an emulator that doesn't have the app yet. The first command, with the NDK
 installed, writes the game and its export; the second installs the app and plays it:
 

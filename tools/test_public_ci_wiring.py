@@ -2640,7 +2640,13 @@ class AndroidBuildWiringTests(unittest.TestCase):
                 self.assertIn(name, step)
                 self.assertIn(f"path: ${{{{ runner.temp }}}}/{path}", step)
                 self.assertIn(argument, text)
+        # Without this rule the runner's user cannot open /dev/kvm, and -accel on stops the emulator.
+        kvm = _named_step(text, "Let the runner's user open KVM")
+        self.assertIn('KERNEL=="kvm", GROUP="kvm", MODE="0666"', kvm)
+        self.assertIn("| sudo tee /etc/udev/rules.d/", kvm)
+        self.assertLess(kvm.index("udevadm control --reload-rules"), kvm.index("udevadm trigger --name-match=kvm"))
         play = _step_script(_named_step(text, "Import and play the test game in the app"))
+        self.assertLess(text.index(kvm), text.index("Import and play the test game in the app"))
         self.assertIn("tools/android_test_runner.py app-smoke", play)
         self.assertIn('exit "$status"', play)
         # The log and the screens are kept from a failed run too.
@@ -2662,7 +2668,9 @@ class AndroidBuildWiringTests(unittest.TestCase):
                 self.assertIn(f"`{folder.replace('/', ';')}` revision {revision}", " ".join(section.split()))
 
     def test_the_emulator_job_warns_about_another_revision_and_goes_on(self) -> None:
-        """The install step run with stand-ins for the SDK's tools."""
+        """The install step run with stand-ins for the SDK's tools, on an image that sets XDG_CONFIG_HOME
+        as GitHub's do. The avdmanager stand-in puts the device where command-line tools 20.0 do, and the
+        next step must get the same folder, or its emulator does not know the device."""
         bash, reason = _step_bash()
         if bash is None:
             self.skipTest(reason)
@@ -2678,16 +2686,26 @@ class AndroidBuildWiringTests(unittest.TestCase):
                         f"Pkg.Desc=x\nPkg.Revision={'99.0' if folder == newer else revision}\n", encoding="utf-8")
                 tools = root / "cmdline-tools" / "latest" / "bin"
                 tools.mkdir(parents=True)
-                for tool in ("sdkmanager", "avdmanager"):
-                    (tools / tool).write_text("#!/bin/sh\nexit 0\n", encoding="utf-8", newline="\n")
+                for tool, body in (("sdkmanager", "exit 0"), ("avdmanager", (
+                        'avds="${XDG_CONFIG_HOME:-$HOME}/.android/avd"\n'
+                        '[ ! -d "${ANDROID_AVD_HOME:-}" ] || avds=$ANDROID_AVD_HOME\n'
+                        'mkdir -p "$avds/nk-smoke.avd"\n'
+                        "printf '%s\\n' hw.lcd.width=320 disk.dataPartition.size=6G abi.type=x86_64 "
+                        '> "$avds/nk-smoke.avd/config.ini"'))):
+                    (tools / tool).write_text(f"#!/bin/sh\n{body}\n", encoding="utf-8", newline="\n")
                     (tools / tool).chmod(0o755)
-                config = root / ".android" / "avd" / "nk-smoke.avd" / "config.ini"
-                config.parent.mkdir(parents=True)
-                config.write_text("hw.lcd.width=320\ndisk.dataPartition.size=6G\nabi.type=x86_64\n", encoding="utf-8")
+                (root / ".config").mkdir()
+                github_env = root / "github_env"
+                github_env.touch()
+                env = {**os.environ, "ANDROID_HOME": _bash_path(tmp), "HOME": _bash_path(tmp),
+                       "XDG_CONFIG_HOME": _bash_path(root / ".config"), "GITHUB_ENV": _bash_path(github_env)}
+                env.pop("ANDROID_AVD_HOME", None)
                 done = subprocess.run([bash, "--noprofile", "--norc", "-e", "-c", script], capture_output=True, text=True,
-                                      env={**os.environ, "ANDROID_HOME": _bash_path(tmp), "HOME": _bash_path(tmp)},
-                                      timeout=60)
+                                      env=env, timeout=60)
                 self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+                [config] = root.rglob("config.ini")
+                self.assertEqual(github_env.read_text(encoding="utf-8").strip(),
+                                 f"ANDROID_AVD_HOME={_bash_path(config.parent.parent)}")
                 self.assertEqual("::warning::" in done.stdout, newer is not None, done.stdout)
                 self.assertEqual(sorted(config.read_text(encoding="utf-8").split()), sorted([
                     "abi.type=x86_64", "hw.lcd.width=1280", "hw.lcd.height=720", "hw.lcd.density=160",

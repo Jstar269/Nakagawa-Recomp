@@ -3806,6 +3806,13 @@ jobs:
           set -euo pipefail
           tools="$ANDROID_HOME/cmdline-tools/latest/bin"
           image="system-images;android-37.2;google_apis;x86_64"
+          # Where the virtual device goes, for avdmanager here and the emulator in the next step.
+          # Without it they follow XDG_CONFIG_HOME or HOME, as their version sees fit; and
+          # avdmanager ignores a folder that does not exist yet.
+          export ANDROID_AVD_HOME="$HOME/.android/avd"
+          mkdir -p "$ANDROID_AVD_HOME"
+          echo "ANDROID_AVD_HOME=$ANDROID_AVD_HOME" >> "$GITHUB_ENV"
+          df -h "$HOME" "$ANDROID_HOME"
           { yes || true; } | "$tools/sdkmanager" --licenses > /dev/null
           "$tools/sdkmanager" --install "platform-tools" "emulator" "$image" > /dev/null
           while read -r folder expected; do
@@ -3822,11 +3829,11 @@ jobs:
           echo no | "$tools/avdmanager" create avd --name nk-smoke --package "$image"
           # A landscape screen the size of the player's own window, and a data partition that fits
           # the runner's disk.
-          config="$HOME/.android/avd/nk-smoke.avd/config.ini"
+          config="$ANDROID_AVD_HOME/nk-smoke.avd/config.ini"
           sed -i -E '/^(hw\.lcd\.(width|height|density)|hw\.keyboard|disk\.dataPartition\.size) *=/d' "$config"
           printf '%s\n' hw.lcd.width=1280 hw.lcd.height=720 hw.lcd.density=160 hw.keyboard=yes \
             disk.dataPartition.size=4G >> "$config"
-          df -h "$HOME"
+          df -h "$HOME" "$ANDROID_HOME"
 
       - name: Import and play the test game in the app
         run: |

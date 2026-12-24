@@ -404,8 +404,9 @@ class AppSmoke:
             for path in files:
                 tar.add(path, arcname=path.relative_to(payload).as_posix(), recursive=False)
         self.shell(f"run-as {APP_ID} mkdir -p files")
-        self.call("exec-in", f"run-as {APP_ID} tar -xf - -C files", data=buffer.getvalue())
-        # exec-in reports no status of the command it feeds, so each file is read back.
+        # adb shell, not exec-in: exec-in returns once its input is sent, before tar has written it all,
+        # and reports no status. Each file is read back all the same.
+        self.call("shell", f"run-as {APP_ID} tar -xf - -C files", data=buffer.getvalue())
         for path in files:
             name = path.relative_to(payload).as_posix()
             found = self.shell(f"run-as {APP_ID} sha256sum {shlex.quote('files/' + name)}", check=False).split()
