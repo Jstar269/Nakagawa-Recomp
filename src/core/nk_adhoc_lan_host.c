@@ -282,13 +282,13 @@ typedef struct Player {
     int state;
     Link link;
     uint8_t rx_store[LAN_HOST_LOBBY_RX];
+    int leaving; /* its lobby connection ended (finish_leaving), at left_ms */
+    uint64_t left_ms;
     uint32_t id;
     uint8_t mac[NK_RELAY_MAC_LEN];
     uint8_t name[NK_RELAY_NICKNAME_LEN];
     char product[NK_RELAY_PRODUCT_LEN + 1u];
     int group; /* index, or -1 */
-    int leaving; /* its lobby connection ended (finish_leaving), at left_ms */
-    uint64_t left_ms;
 } Player;
 
 typedef struct Group {
@@ -877,13 +877,13 @@ static uint32_t new_player_id(NkLanHost *h) {
 /* The same player again, before the host has let the last connection go: its lobby connection has
  * ended, so it makes room now. A MAC matches as in the games' runtime (hle_network.c,
  * is_mac_match). */
-static void end_left_twin(NkLanHost *h, int pi, const uint8_t mac[NK_RELAY_MAC_LEN], uint64_t now) {
+static void end_left_twin(NkLanHost *h, int pi, const uint8_t mac[NK_RELAY_MAC_LEN]) {
     for (unsigned i = 0u; i < NK_LAN_HOST_MAX_LOBBY; i++) {
         Player *o = &h->players[i];
         if ((int)i == pi || o->state != LOBBY_PLAYER || o->link.closing ||
             memcmp(o->mac + 1, mac + 1, NK_RELAY_MAC_LEN - 1u) != 0)
             continue;
-        link_read(h, &o->link, now); /* its end may not have been read yet */
+        link_read(h, &o->link, h->clock_ms); /* its end may not have been read yet */
         if (o->link.eof) link_mark(&o->link, WHY_PEER_CLOSED);
     }
 }
@@ -899,7 +899,7 @@ static int refuse_same_address(Link *l, uint64_t now) {
 /* login_user_data: the product code (nine characters A-Z or 0-9), then the MAC (neither all ones
  * nor all zero), then the nickname, in PPSSPP's order; then this project's rules: no group MAC,
  * no MAC another player holds. A login that fails any closes the connection. */
-static void host_login(NkLanHost *h, int pi, const uint8_t *pkt, uint64_t now) {
+static void host_login(NkLanHost *h, int pi, const uint8_t *pkt) {
     Player *p = &h->players[pi];
     char product[NK_RELAY_PRODUCT_LEN + 1u];
     memcpy(product, pkt + 1 + NK_RELAY_MAC_LEN + NK_RELAY_NICKNAME_LEN, NK_RELAY_PRODUCT_LEN);
@@ -909,7 +909,7 @@ static void host_login(NkLanHost *h, int pi, const uint8_t *pkt, uint64_t now) {
     bool ok = nk_relay_product_ok(product) && nk_relay_mac_ok(mac) && (mac[0] & 1u) == 0u &&
               nickname_field_ok(name);
     const bool valid = ok;
-    if (valid) end_left_twin(h, pi, mac, now);
+    if (valid) end_left_twin(h, pi, mac);
     for (unsigned i = 0u; i < NK_LAN_HOST_MAX_LOBBY && ok; i++) {
         const Player *o = &h->players[i];
         if ((int)i != pi && o->state == LOBBY_PLAYER && !o->link.closing &&
@@ -917,7 +917,7 @@ static void host_login(NkLanHost *h, int pi, const uint8_t *pkt, uint64_t now) {
             ok = false;
     }
     if (!ok) {
-        link_mark(&p->link, valid ? refuse_same_address(&p->link, now) : WHY_BAD_LOGIN);
+        link_mark(&p->link, valid ? refuse_same_address(&p->link, h->clock_ms) : WHY_BAD_LOGIN);
         return;
     }
     memcpy(p->mac, mac, NK_RELAY_MAC_LEN);
@@ -971,7 +971,7 @@ static void lobby_process(NkLanHost *h, int pi, uint64_t now) {
         memcpy(pkt, link_next(l), need);
         link_consume(l, need);
         switch (op) {
-        case NK_LOBBY_LOGIN: host_login(h, pi, pkt, now); break;
+        case NK_LOBBY_LOGIN: host_login(h, pi, pkt); break;
         case NK_LOBBY_PING: break;
         case NK_LOBBY_CHAT: break; /* read and dropped: no chat is relayed */
         case NK_LOBBY_CONNECT:

@@ -48,13 +48,13 @@
  *     packet with an unknown opcode, or a PDP or PTP length above the protocol's largest (10240
  *     and 51200 bytes), ends that stream, and the relay client's last error names it.
  *
+ * The reason a Local play host gives for refusing a login (nk_lobby_login_refusal and
+ * nk_lobby_login_refused; #5896, 2026-12-24) is this project's own use of the CHAT packet.
+ *
  * Local play's address rules at the end of the file (nk_relay_parse_ipv4,
  * nk_relay_parse_ipv4_prefix, nk_relay_lan_address_ok, nk_relay_lan_peer_ok and
  * nk_relay_lan_join_ok; #4085, 2026-12-16) are this project's own: the player, the launcher and the
- * runtime check a Local play address with the same code the host does.
- *
- * The reason a Local play host gives for refusing a login (nk_lobby_login_refusal and
- * nk_lobby_login_refused; #5896, 2026-12-24) is this project's own use of the CHAT packet. */
+ * runtime check a Local play address with the same code the host does. */
 
 #include "nk_adhoc_relay.h"
 
