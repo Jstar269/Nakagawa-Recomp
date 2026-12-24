@@ -687,6 +687,10 @@ typedef struct {
 typedef enum {
     NK_MEMSTICK_OWNER_OWN = 0,   /* only this game claims it */
     NK_MEMSTICK_OWNER_SHARED,    /* this game and another library game claim it */
+    /* Only this game uses it, but it was on the stick with the same bytes before the game's own
+       copy was brought in: another game, one no longer in the library too, may have made it. It is in
+       this game's backup, and a removal never deletes it. */
+    NK_MEMSTICK_OWNER_USED,
     NK_MEMSTICK_OWNER_UNCLAIMED  /* no library game claims it */
 } NkMemstickOwnerClass;
 
@@ -695,6 +699,7 @@ typedef enum {
 #define NK_MEMSTICK_RULE_DISC_PREFIX 2u /* (b) */
 #define NK_MEMSTICK_RULE_CLAIMS 4u      /* (c) */
 #define NK_MEMSTICK_RULE_HOMEBREW 8u    /* (d) */
+#define NK_MEMSTICK_RULE_SAME 16u       /* Bring In found the game's save already on the stick */
 
 /* One unit, as the first move compares them: a PSP/SAVEDATA/<name> folder, a PSP/GAME/<folder>,
    or any other single file. */
@@ -717,6 +722,16 @@ typedef struct {
        rule (b) or (c). */
     char **names;
     size_t name_count;
+    /* The game's claims record names at least one save. Without it (a game built before the
+       record existed never writes one), an unclaimed save may be this game's all the same. */
+    bool names_recorded;
+    /* Entries that are no units: a link or another thing that is no plain file or folder, a name
+       the first move refuses ("notes."), every one of the names that differ only in ASCII case,
+       and a path too long to record. In stick order: the queried game's by the rules above (its
+       saves are then not whole) and the ones no game claims (rules 0); another game's are not
+       listed. The path is text to show, not a path to open. */
+    NkMemstickOwnedUnit *left_out;
+    size_t left_out_count;
 } NkMemstickGameUnits;
 
 typedef enum {
@@ -737,9 +752,10 @@ const char *nk_memstick_ownership_result_code(NkMemstickOwnershipResult result);
 /* Classify the units of the READY stick in saves_root for games[game] among the library's
    `games`. Only reads. Anything that could hide an owner is a refusal, never "no owner": a claims
    record of any library game that is newer, damaged or unreadable, a .nakagawa-claims that is
-   not a plain folder, a plan that is missing or unreadable, and a stick entry the walk cannot
-   read (a link, a name the first move refuses) each return their code, with `err` naming it and
-   the game's claims ID, and leave *out empty. Free a successful result before reusing it. */
+   not a plain folder, a plan that is missing or unreadable, and a stick folder that cannot be
+   listed or an odd entry in place of PSP, PSP/SAVEDATA or PSP/GAME each return their code, with
+   `err` naming it and the game's claims ID or the entry, and leave *out empty. Any other odd
+   entry only goes to left_out. Free a successful result before reusing it. */
 NkMemstickOwnershipResult nk_memstick_read_game_units(const char *saves_root,
                                                       const NkMemstickOwnerGame *games,
                                                       size_t game_count, size_t game,

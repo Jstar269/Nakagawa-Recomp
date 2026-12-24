@@ -702,7 +702,14 @@ On a ready shared stick the other actions work on the title's saves there, the u
 ownership reader gives it (its own and the ones it shares with another game). Under the
 buttons, `BODY_S` `paper` lines list up to four of them, each its path on the stick, its
 size and "shared with another game" when it is, then "and *n* more", and a `muted` line
-counts the saves that belong to no game in the library. BACK UP SAVES archives only the
+counts the saves that belong to no game in the library. When nothing records which saves the
+title made, as with a game built by v0.0.4, that line says that some of them may be this
+game's, and a card without saves says that it can't tell instead of naming none (#5945). An
+entry that can be no save (a link, a name such as `notes.`, names that differ only in
+capitals) is left out: the `muted` line names it, or, when it is one of the title's own saves,
+a `warning` line does, and BACK UP SAVES, RESTORE and Remove with saves refuse for that title
+alone. A save that was already on the stick when BRING IN found the same one in the title's
+folder counts as the title's too, but its removal leaves it. BACK UP SAVES archives only the
 title's units, named as on the stick. RESTORE writes the backup's saves that are the
 title's own, belong to no game or are not on the stick; the ones it replaces go whole to
 `Kept copies/<DISC_ID>-restore-<date>`, and the result names the saves it left because

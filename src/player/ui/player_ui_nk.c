@@ -367,7 +367,8 @@ struct PlayerUiNk {
     const char *saves_units[PLAYER_UI_SAVES_UNIT_CAP];
     size_t saves_unit_count;
     size_t saves_units_more;
-    char saves_units_note[160];
+    char saves_units_note[NK_MAX_PATH + 320];
+    bool saves_unsure;
     char saves_units_problem[NK_MAX_PATH * 2 + 128]; /* holds a whole recovery path */
     char saves_kept_text[PLAYER_UI_SAVES_UNIT_CAP][NK_MAX_PATH]; /* the first move's kept copies */
     const char *saves_kept[PLAYER_UI_SAVES_UNIT_CAP];
@@ -3159,6 +3160,7 @@ static void player_ui_saves_reload(PlayerUiNk *player, const PlayerApp *app, int
     player->saves_unit_count = 0u;
     player->saves_units_more = 0u;
     player->saves_units_note[0] = '\0';
+    player->saves_unsure = false;
     player->saves_units_problem[0] = '\0';
     player->saves_kept_count = 0u;
     player->saves_kept_more = 0u;
@@ -3183,10 +3185,31 @@ static void player_ui_saves_reload(PlayerUiNk *player, const PlayerApp *app, int
         }
         player->saves_unit_count = listed;
         player->saves_units_more = summary.unit_count > listed ? summary.unit_count - listed : 0u;
-        if (summary.unclaimed_count > 0u) {
+        player->saves_unsure = summary.unsure_count > 0u;
+        if (player->saves_unsure) {
+            (void)snprintf(player->saves_units_note, sizeof(player->saves_units_note),
+                           NK_UI_STR(REMOVE_SAVES_UNSURE_FORMAT),
+                           (unsigned long)summary.unsure_count);
+        } else if (summary.unclaimed_count > 0u) {
             (void)snprintf(player->saves_units_note, sizeof(player->saves_units_note),
                            NK_UI_STR(REMOVE_SAVES_UNCLAIMED_FORMAT),
                            (unsigned long)summary.unclaimed_count);
+        }
+        if (summary.left_out_own) {
+            (void)snprintf(player->saves_units_problem, sizeof(player->saves_units_problem),
+                           NK_UI_STR(ADAPTER_SAVES_LEFT_OUT_OWN_FORMAT), summary.left_out);
+        } else if (summary.left_out_count > 0u) {
+            size_t used = strlen(player->saves_units_note);
+            char *at = player->saves_units_note + used;
+            size_t room = sizeof(player->saves_units_note) - used;
+            if (summary.left_out_count == 1u) {
+                (void)snprintf(at, room, NK_UI_STR(REMOVE_SAVES_LEFT_OUT_FORMAT), used ? " " : "",
+                               summary.left_out);
+            } else {
+                (void)snprintf(at, room, NK_UI_STR(REMOVE_SAVES_LEFT_OUT_MORE_FORMAT),
+                               used ? " " : "", summary.left_out,
+                               (unsigned long)(summary.left_out_count - 1u));
+            }
         }
         if (summary.problem[0] != '\0') {
             (void)snprintf(player->saves_units_problem, sizeof(player->saves_units_problem),
@@ -3737,7 +3760,9 @@ static void player_ui_saves_op(PlayerUiNk *player, PlayerApp *app, int index, un
                                    NK_UI_STR(ADAPTER_SAVES_BACKUP_SUCCESS));
         } else if (result == PLAYER_SAVES_NOTHING) {
             player_ui_saves_status(player, PLAYER_UI_NOTE_NEUTRAL,
-                                   NK_UI_STR(ADAPTER_SAVES_NONE_TO_BACK_UP));
+                                   player->saves_unsure
+                                       ? NK_UI_STR(ADAPTER_SAVES_UNSURE_TO_BACK_UP)
+                                       : NK_UI_STR(ADAPTER_SAVES_NONE_TO_BACK_UP));
         } else {
             player_ui_saves_status(player, PLAYER_UI_NOTE_NEUTRAL, "");
             player_app_set_error(app, "SAVES_BACKUP_FAILED", NK_UI_STR(ADAPTER_SAVES_BACKUP_ERROR_TITLE),
@@ -6845,6 +6870,7 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             model.title_index = (size_t)index;
             model.host = nk_platform_host_kind();
             model.has_saves = player->saves_has;
+            model.saves_unsure = player->saves_unsure;
             model.saves_bytes = player->saves_bytes;
             model.rows = player->saves_rows;
             model.row_count = player_ui_saves_page_rows(player);

@@ -232,8 +232,8 @@ void nk_zip_writer_discard(NkZipWriter *writer);
    cannot archive fails the whole archive, never leaves a gap: a link, a
    junction or other reparse point (a cloud placeholder among them), a file a
    cloud service keeps off this computer, an entry that cannot be read, and a
-   folder that cannot be listed whole (NK_ZIP_ERR_LEFT_OUT or NK_ZIP_ERR_IO,
-   with the folder it was in). On failure no file is left at zip_path. When
+   folder that cannot be listed whole (NK_ZIP_ERR_LEFT_OUT with the entry, or
+   NK_ZIP_ERR_IO with the folder). On failure no file is left at zip_path. When
    given, *out_entries and *out_bytes say what went in. */
 NkZipStatus nk_zip_write_folder(const char *folder, const char *zip_path, uint16_t dos_date,
                                 uint16_t dos_time, size_t *out_entries, uint64_t *out_bytes,
