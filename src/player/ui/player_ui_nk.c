@@ -4837,7 +4837,7 @@ void player_ui_nk_update_older_saves(PlayerUiNk *player, PlayerApp *app) {
 #ifdef NK_PLAYER_UI_REGRESSION_TEST
     job->frames = player->presented_count;
 #endif
-    job->thread = SDL_CreateThread(player_ui_older_saves_worker, "nakagawa-old-saves", job);
+    job->thread = SDL_CreateThread(player_ui_older_saves_worker, NULL, job);
     if (!job->thread) {
         /* Without a worker the look runs once here, as it did before the window opened. */
         fprintf(stderr, "[PLAYER] The check for older saves has no worker (%s); checking now.\n",
