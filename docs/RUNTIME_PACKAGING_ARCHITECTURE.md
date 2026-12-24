@@ -442,7 +442,7 @@ entry; a cross-volume promotion copies them. Cleanup protects every cache entry
 named by an installed package variant and retains at most one unreferenced
 previous entry per disc. AOT-stage directories share generated C by its
 generated-code digest and keep the active stages plus at most one previous
-stage. Cleanup never follows symlinks. The completion manifest contains the
+stage. Cleanup never follows symlinks or junctions. The completion manifest contains the
 canonical cache key and a SHA-256 record for every retained package file.
 Because hard-linked package and cache files share bytes, damage to an installed
 artifact also invalidates its cache copy. The next build verifies the AOT stage

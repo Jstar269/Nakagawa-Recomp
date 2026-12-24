@@ -824,7 +824,7 @@ static bool win32_directory_flush_unsupported(DWORD error) {
            error == ERROR_INVALID_PARAMETER;
 }
 
-bool nk_platform_sync_dir(const char *dir) {
+bool nk_platform_win32_sync_dir_with(const char *dir, int (__stdcall *flush)(void *handle)) {
     WCHAR wdir[32768];
     if (!dir || !*dir || !utf8_to_wide(dir, wdir, sizeof(wdir) / sizeof(wdir[0]))) return false;
     /* The directory handle needs write access for FlushFileBuffers. */
@@ -835,10 +835,14 @@ bool nk_platform_sync_dir(const char *dir) {
     BY_HANDLE_FILE_INFORMATION info;
     bool synced = GetFileInformationByHandle(handle, &info) &&
                   (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 &&
-                  (FlushFileBuffers(handle) != 0 ||
+                  (flush(handle) != 0 ||
                    win32_directory_flush_unsupported(GetLastError()));
     CloseHandle(handle);
     return synced;
+}
+
+bool nk_platform_sync_dir(const char *dir) {
+    return nk_platform_win32_sync_dir_with(dir, FlushFileBuffers);
 }
 
 /* Stops a card reader with no card raising a system dialog while the calling thread works on

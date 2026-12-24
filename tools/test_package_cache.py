@@ -4,7 +4,9 @@
 from __future__ import annotations
 
 import ast
+import contextlib
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -16,7 +18,7 @@ import sys
 import tempfile
 import types
 import unittest
-from typing import Any
+from typing import Any, Iterator
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -2668,6 +2670,110 @@ class PackageCacheTests(unittest.TestCase):
         self.assertTrue(entries[5].is_dir(), "the newest unreferenced entry is the one previous build kept")
         self.assertFalse(entries[1].exists())
         self.assertFalse(entries[3].exists())
+
+    @contextlib.contextmanager
+    def _real_link(self, path: Path) -> Iterator[None]:
+        """Path moved away, with a real link in its place: a junction on Windows."""
+        moved = self.root.resolve() / "moved"
+        path.rename(moved)
+        _link_folder(path, moved)
+        try:
+            yield
+        finally:
+            if sys.platform == "win32":
+                path.rmdir()
+            else:
+                path.unlink()
+            moved.rename(path)
+
+    @contextlib.contextmanager
+    def _junction_mark(self, path: Path) -> Iterator[None]:
+        """Path with the mark that Windows gives a junction, which is_symlink() does not know."""
+        lstat = Path.lstat
+
+        def marked(checked: Path) -> Any:
+            if checked == path:
+                return types.SimpleNamespace(st_mode=stat.S_IFDIR, st_reparse_tag=JUNCTION_TAG)
+            return lstat(checked)
+
+        with mock.patch.object(Path, "lstat", marked):
+            yield
+
+    def test_cache_cleanup_leaves_linked_folders_alone(self) -> None:
+        """#5447: a junction is a link too. Nothing is pruned through one."""
+        for link in (self._junction_mark, self._real_link):
+            cache_root = package_cache.cache_root(self.root / link.__name__, "TEST00001")
+            for name, prune, keep_one in (
+                ("entries", package_cache.prune_cache, {"max_entries": 1}),
+                ("aot-stages", package_cache.prune_aot_stages, {"max_previous": 1}),
+            ):
+                parent = cache_root / name
+                folders = [parent / (digit * 16) for digit in "123"]
+                for index, folder in enumerate(folders):
+                    folder.mkdir(parents=True)
+                    os.utime(folder, (index + 1, index + 1))
+                with self.subTest(name, link=link.__name__):
+                    with link(parent):
+                        self.assertEqual(prune(cache_root, **keep_one), (0, 0))
+                    with link(folders[0]):
+                        self.assertEqual(prune(cache_root, **keep_one), (1, 1),
+                                         "a linked folder is not one of the cache's")
+                    self.assertEqual([folder.is_dir() for folder in folders], [True, False, True])
+
+            objects = package_cache.ObjectCache(self.root / link.__name__ / "objects")
+            source = self.root / "a.o"
+            source.write_bytes(b"object bytes")
+            key = "1" * 64
+            self.assertTrue(objects.store(key, source))
+            for folder in (objects.root, objects.path_for(key).parent):
+                with self.subTest(folder.name, link=link.__name__), link(folder):
+                    self.assertEqual(objects.entries(), [])
+                    self.assertEqual((objects.size(), objects.prune(0), objects.clear()), (0, 0, 0))
+            self.assertTrue(objects.path_for(key).is_file())
+
+    def test_title_identity_is_not_written_into_a_linked_folder(self) -> None:
+        for link in (self._junction_mark, self._real_link):
+            user_root = self.root.resolve() / link.__name__
+            path = package_cache.write_local_title_input_identity(user_root, self.identity)
+            path.unlink()
+            for folder in (path.parent, path.parent.parent):
+                with self.subTest(folder.name, link=link.__name__), link(folder):
+                    # Inside the data folder, so only the link check can refuse it.
+                    with self.assertRaisesRegex(package_cache.PackageCacheError, "is a link"):
+                        package_cache.write_local_title_input_identity(user_root, self.identity)
+                self.assertFalse(path.exists())
+
+    def test_installed_packages_behind_a_link_stop_the_cleanup(self) -> None:
+        user_root = self.root.resolve() / "user-data"
+        cache_root = package_cache.cache_root(user_root, "TEST00001")
+        key = self.key()
+        entry = package_cache.cache_entry_root(cache_root, key)
+        entry.mkdir(parents=True)
+        package = user_root / "packages" / "TEST00001"
+        package.mkdir(parents=True)
+        document = package / "package.json"
+        document.write_text(package_cache.canonical_json({
+            "format": "nakagawa-aot-package", "schema_version": 3, "cache": {"key": key},
+        }), encoding="utf-8")
+        stages = {package_cache.aot_stage_cache_key(key)}
+        references = nk_cli._installed_package_cache_references
+        self.assertEqual(references(cache_root), ({entry}, stages))
+        for link in (self._junction_mark, self._real_link):
+            for path in (cache_root, package.parent, package):
+                with self.subTest(path.name, link=link.__name__), link(path):
+                    self.assertIsNone(references(cache_root))
+            with self.subTest("entry", link=link.__name__), link(entry):
+                self.assertEqual(references(cache_root), (set(), stages))
+        with self._junction_mark(document):
+            self.assertIsNone(references(cache_root))
+
+        # A folder that cannot be looked at may be a link: nothing is pruned, and the build goes on.
+        with mock.patch.object(Path, "lstat", side_effect=PermissionError(13, "Permission denied")), \
+                mock.patch.object(package_cache, "prune_cache") as prune, \
+                contextlib.redirect_stdout(io.StringIO()) as output:
+            nk_cli._prune_package_cache(cache_root)
+        prune.assert_not_called()
+        self.assertIn("CACHE_PRUNE_SKIPPED", output.getvalue())
 
     def test_runtime_package_v3_validates_without_generated_objects(self) -> None:
         package_dir, key, cache = self._new_package_dir("runtime-v3")

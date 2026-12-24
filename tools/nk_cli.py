@@ -439,21 +439,8 @@ def _require_child(root: Path, child: Path, label: str) -> Path:
     return resolved
 
 
-# Windows' reparse tags for a symlink and a junction. The stat module names them only on Windows.
-_LINK_REPARSE_TAGS = frozenset({0xA000000C, 0xA0000003})
-
-
-def _is_link_entry(details: os.stat_result) -> bool:
-    """A symlink or a junction. Another reparse point, such as a cloud-synced folder, is not one."""
-    return (stat.S_ISLNK(details.st_mode)
-            or getattr(details, "st_reparse_tag", 0) in _LINK_REPARSE_TAGS)
-
-
-def _is_link(path: Path) -> bool:
-    try:
-        return _is_link_entry(path.lstat())
-    except FileNotFoundError:
-        return False
+_is_link_entry = package_cache.is_link_entry
+_is_link = package_cache.is_link
 
 
 def _require_package_directory(root: Path, child: Path, label: str) -> Path:
@@ -2532,7 +2519,7 @@ def _installed_package_cache_references(
     case pruning is skipped instead of risking an entry the installed package
     still needs for repair.
     """
-    if cache_dir.is_symlink():
+    if _is_link(cache_dir):
         return None
     cache_dir = cache_dir.resolve(strict=False)
     disc_id = cache_dir.name.upper()
@@ -2545,7 +2532,7 @@ def _installed_package_cache_references(
     package_dirs: list[Path] = []
     for packages_root in (user_root / "packages",
                           android_export_root(user_root, disc_id) / "packages"):
-        if packages_root.is_symlink():
+        if _is_link(packages_root):
             return None
         if not packages_root.is_dir():
             continue
@@ -2562,12 +2549,12 @@ def _installed_package_cache_references(
             or package_dir.name.upper().startswith(disc_id + "-")
         ):
             continue
-        if package_dir.is_symlink():
+        if _is_link(package_dir):
             return None
         if not package_dir.is_dir():
             continue
         package_path = package_dir / "package.json"
-        if package_path.is_symlink():
+        if _is_link(package_path):
             return None
         if not package_path.is_file():
             continue
@@ -2588,7 +2575,7 @@ def _installed_package_cache_references(
         if cache_key is None:
             return None
         entry = package_cache.cache_entry_root(cache_dir, cache_key)
-        if entry.is_dir() and not entry.is_symlink():
+        if entry.is_dir() and not _is_link(entry):
             protected_entries.add(entry)
         try:
             protected_stages.add(package_cache.aot_stage_cache_key(cache_key))
@@ -2598,14 +2585,17 @@ def _installed_package_cache_references(
 
 
 def _prune_package_cache(cache_dir: Path, protected_entry: Path | None = None) -> None:
-    references = _installed_package_cache_references(cache_dir)
+    try:
+        references = _installed_package_cache_references(cache_dir)
+    except OSError:
+        references = None
     if references is None:
         print("CACHE_PRUNE_SKIPPED: installed package identity is unreadable; cache entries retained")
         return
     protected_entries, protected_stages = references
     if protected_entry is not None:
         protected_entry = protected_entry.resolve(strict=False)
-        if protected_entry.is_dir() and not protected_entry.is_symlink():
+        if protected_entry.is_dir() and not _is_link(protected_entry):
             protected_entries.add(protected_entry)
     previous_limit = package_cache.cache_entry_limit()
     removed, remaining = package_cache.prune_cache(
