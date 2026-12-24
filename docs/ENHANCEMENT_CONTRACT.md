@@ -838,17 +838,27 @@ declares.
   the first story level, through create mode, or to an emitter, a jetpack or a burning object; disc version
   1.00, which the package refuses.
 
-### 9.11. Format Version 2: Any Stock Rate (Format Only)
+### 9.11. Format Version 2: Any Stock Rate
 
 Sections 9.1 to 9.10 describe format version 1: one stock rate, an update every two VBLANKs. A title that updates
 every three or four VBLANKs (20 or 15 logic updates a second), or at different rates in its menus and in play, needs
 another ratio in every transform, so it needs another format
 ([#3291](https://github.com/Jstar269/Nakagawa-Recomp/issues/3291)). Version 2 is that format.
 
-**Format only: planned transforms land in later pull requests.** This build validates a version 2 declaration and
-publishes it (section 5.1). It does not build one: every resolver refuses a version 2 package with
-`version_2_not_built` before a site is rewritten, and no version 1 rewrite is ever applied to a version 2 site.
-Nothing in this section is measured on a PSP or on a title; it states what a file may say.
+**What can be built.** `tools/enhancement_package.py` validates and publishes a version 2 declaration (section 5.1),
+and `tools/timing_package.py` plans it. A package with one interval is built when each of its sites has a rewrite
+at the package's ratio:
+
+| At | Built |
+| --- | --- |
+| any stock interval from 2 to 8 | `wait_interval`, `count`, `step` (`split` too), `decay`, `retention`, `probability`, `probability_once` and `gate`, on code; the same without the wait and the gate on data sites and in `binary` data files |
+| a stock interval of 2, when every site, data site and file has a version 1 form | every transform with a version 1 name in the table below, `csv` data files and `ace_parts`. The package is resolved as its version 1 form, so its generated code is version 1's |
+
+Everything else is refused by name before a site is rewritten: a package with several intervals
+(`several_intervals`), and a transform or field without a rewrite at the package's ratio (`not_planned`), such as
+`rate_setting` at any ratio or `euler_accel` at a ratio of 4. A resolver of version 1 never reads a version 2 file
+(`version_2_not_built`). Nothing in this section is measured on a PSP or on a title; it states what a file may say
+and what the generated code does with it.
 
 Version 1 is read exactly as before, and a file is one version or the other: `schema_version` 1 takes the names of
 sections 9.2 to 9.8 and refuses every field below, `schema_version` 2 takes the names below and refuses the
@@ -913,8 +923,9 @@ stays a version 1 code-hook transform, and `f32_x3` is a `count` or a `rate_sett
 declared.
 
 A site keeps its version 1 fields (`id`, `function`, `insn_offset`, `stock_digest`, `word_count`, `operand`,
-`arguments`, `acceleration_site`, the pinned low word, `stock_values`, `requires`, `alternates`, `phase_time`,
-`velocity_offset`, `gravity_axis` and the site references), checked by the version 1 rules themselves, and takes:
+`arguments`, `acceleration_site`, the pinned low word, `stock_values`, `requires`, `alternates`, `follows_gate`,
+`runs_on_press`, `press_flag_offset`, `phase_time`, `velocity_offset`, `gravity_axis` and the site references),
+checked by the version 1 rules themselves, and takes:
 
 | Field | On | Meaning |
 | --- | --- | --- |
@@ -932,8 +943,48 @@ A site keeps its version 1 fields (`id`, `function`, `insn_offset`, `stock_diges
 An `interval_select` site needs a selector with a variable, names one store, and declares `stock_values` (the
 stock intervals its store may write, each one an interval of the package) or, published, `stock_value_digests`.
 
-The validator does not read a site's instruction. Whether a `count` on an immediate needs `bound`, whether an image
-fits its field and whether a rate value fits its interval are the planner's checks, which this build does not have.
+The validator does not read a site's instruction. Whether a `count` on an immediate needs `bound` and whether an
+image fits its field are the planner's checks. The `check` command below makes them without a build.
+
+**The images.** For the ratio `R`:
+
+- A `count` of `n` becomes `R n` when the event first holds at `n` (`first_at`), and `R n + R - 1` when it first
+  holds after `n` (`after`), so both happen at the stock instant. A countdown by 1 is a gate.
+- A `step` or a `probability` is divided by `R`. An accumulating integer step that has no exact quotient is a gate,
+  or, with `split`, adds its share in each update of a block: 2 over 3 updates adds 1, 1, 0. Any other integer that
+  does not divide is refused.
+- A `decay` `d` becomes `1 - (1 - d)^(1/R)` and a `retention` `m` becomes `m^(1/R)`; `probability_once` uses the
+  decay form. A constant is computed exactly and rounded to float32 once. A value the title loads is mapped at run
+  time. At 2, 4 and 8 that is repeated square roots, the same on every host. At any other ratio the C library
+  computes it, so two hosts can differ in the last bit.
+- A gate runs one update in `R`. The boundary counts an update's place in its block, 0 to `R - 1`, and a gated site
+  runs in its `gate_phase`. The first update of a run has place 1, as version 1's first update is an odd one, so with
+  the default phase 0 a gated site runs in the last of each `R` updates. With `runs_on_press` the call is also made
+  in an update that hands the title a new button press, as section 9.2 says, and the phase stays.
+- A gate of any kind on an import that reads or drives a clock, the display or audio is refused
+  (`gate_on_clock_import`). A clock behind the title's own wrapper function is not seen; the site's evidence has to
+  show that there is none.
+
+**Writing a package.** Four commands of `tools/timing_package.py` cover the way from an executable to a checked
+package. Each reads the decrypted executable of the author's own copy. Give `--base` with the address the build
+loads it at when the executable can be loaded anywhere.
+
+1. `draft <selected.elf> --title-id <title_id> --out <disc_id>-60hz.json` finds the frame-pacing wait for any
+   interval from 2 to 8 and writes a package with that interval, the wait and, when exactly one function calls the
+   wait, the boundary. It prints what to look at as `review:` lines. When waits of several lengths are found it
+   asks for `--stock-interval`.
+2. `add <package> --elf <selected.elf> --at <name>+<offset> --id <id> --transform <transform>` adds one site: it
+   reads the stock word, fills in its digest and plans the rewrite first, and a site without one is refused and not
+   written. `--address` names a function the package does not know yet, `--words 2` takes a `lui`/`ori` pair, and
+   `--type` with `--count` adds a data site. No command finds a title's frame-counted constants: that is the
+   author's work in the title's code.
+3. `check <package> --elf <selected.elf>` plans every site and says what each one becomes, or lists every problem at
+   once with the site and the reason. It also checks a published package. A build makes the same checks and two more:
+   that each function is one the analyzer knows, and that each site is in code the generator emits.
+4. `rates <package> <stock.csv> <enhanced.csv> --event ...` is the comparison of section 9.7 with the stock rate
+   taken from the package.
+
+Build and publish it as any package (sections 9.4 and 5.1).
 
 **Data.** A data site takes `count`, `step`, `probability`, `probability_once`, `decay`, `retention`,
 `euler_accel` or `rate_setting`, with `note`, `bound`, `intervals`, `role`, `unit` and `rounding` as above. A data
@@ -3574,6 +3625,32 @@ section 11.3.2 asks (#5600).
 - **Sampled checking.** A skipped call starts no check; a made call is checked as the stock call.
 - **"Nothing worse".** The option replaces a plain gate only where that gate loses presses. The runs with and without
   it for the first title are in section 9.10.1.
+
+##### 11.3.2.10. The version 2 transforms at any stock rate
+
+The rate-neutral transforms of section 9.11 at a ratio `R` of 2 to 8. At 2 most of them are the version 1 transforms
+already listed; the split step, the count that ends after its bound, the float set as a whole register and every
+ratio above 2 are new here (#3291).
+
+- **Key and off switch.** Those of section 11.3.2. No shipped package is a version 2 file.
+- **What it changes.** One logic update takes one VBLANK in place of `R`, and each declared site takes its image for
+  `R` updates (section 9.11).
+- **What the guest can observe.**
+  - Guest registers and memory: the values the declared sites compute, and what the logic makes of them. Where a
+    lone `lui` builds a float whose image needs more than 16 bits, the register holds the whole float at once. The
+    update's place in its block is host memory. No transform of this list writes guest memory by itself.
+  - VRAM bytes: no transform writes VRAM; the frames drawn follow the logic.
+  - Readbacks: unchanged.
+  - Timing the guest can measure: no VBLANK, DMA, GE list or media clock changes, and a gate on a clock, display or
+    audio import is refused.
+  - I/O speed: unchanged.
+- **Tier and default.** Ace, off by default, as section 11.3.2.
+- **Authentic stays byte-identical.** As section 11.3.2. A version 1 package's generated code does not change either,
+  and `test_an_r2_package_generates_the_version_1_code` in `tools/test_timing_package.py` compares every file of one
+  title declared in both versions.
+- **"Nothing worse".** `test_k_updates_do_what_one_stock_update_does` compiles the generated update and compares its
+  state with the stock update's at the end of every block, at ratios of 2, 3, 4 and 8. The private comparison runs
+  of section 11.2, item 4 are owed by the first title's package.
 
 #### 11.3.3. Texture Scaling and the Smart 2D Filter (`texscale`, `smart2d`)
 

@@ -25,20 +25,31 @@ This module holds:
 Every condition a formula needs is checked; a site that fails one is refused by a name in
 REFUSALS, with the form that would work where there is one. Nothing here knows a title.
 
+- the author's commands: ``draft`` a package from an executable, ``add`` a site to it, ``check``
+  every site against the executable, and compare the ``rates`` of two sampled runs
+  (docs/ENHANCEMENT_CONTRACT.md section 9.11, "Writing a package").
+
 This module imports the CI-protected ``enhancement_package``; that module never imports this
-one. The version-2 validator and its published form belong to the format pull request
-(stage 1); until it lands, ``check_core_package`` checks only the fields this core reads, and a
-published version-2 package is refused.
+one. What a declaration may say, and its published form, are that module's rules
+(``validate_package``, ``resolve_published_package``); what this core cannot plan yet is refused
+as ``not_planned``.
 """
 
 from __future__ import annotations
 
+import argparse
 from collections.abc import Callable, Mapping, Sequence
+import copy
+import dataclasses
 from fractions import Fraction
 import hashlib
 import json
 import math
+import os
+from pathlib import Path
+import re
 import struct
+import sys
 from typing import Any, NoReturn
 
 import enhancement_package as ep
@@ -47,17 +58,16 @@ import enhancement_package as ep
 #: plan this module produces changes; the tests pin it together with PLAN_CORPUS_DIGEST.
 TIMING_PACKAGE_EPOCH = "aot-enhancement-package-v2"
 
-SCHEMA_VERSION = 2
-TARGET_INTERVAL = 1
+SCHEMA_VERSION = ep.SCHEMA_VERSION_2
+TARGET_INTERVAL = ep.V2_TARGET_INTERVAL
 STOCK_INTERVAL_MIN = 1   # only beside another interval (stage 9); alone it is refused
-STOCK_INTERVAL_MAX = 8
-NOTE_MAX = 160
+STOCK_INTERVAL_MAX = ep.V2_STOCK_INTERVAL_MAX
 
-SITE_TRANSFORMS = ("wait_interval", "count", "step", "decay", "retention", "probability", "gate")
-DATA_TRANSFORMS = ("count", "step", "decay", "retention", "probability")
-COUNT_BOUNDS = ("first_at", "after")
-PROBABILITY_MODELS = ("expected_rate", "one_shot")
-RNG_MODES = ("rescale_probability", "unmodified")
+#: The transforms this module plans itself, at any R. The format's other names
+#: (ep.V2_SITE_TRANSFORMS) are built only at R = 2, through their version-1 form.
+SITE_TRANSFORMS = ("wait_interval", "count", "step", "decay", "retention", "probability", "probability_once", "gate")
+DATA_TRANSFORMS = ("count", "step", "decay", "retention", "probability", "probability_once")
+COUNT_BOUNDS = ep.V2_COUNT_BOUNDS
 
 #: Inclusive ranges of the integer fields a scaled count may be stored in.
 FIELD_TYPES = {
@@ -65,38 +75,8 @@ FIELD_TYPES = {
     "u32": (0, 0xFFFFFFFF), "s32": (-0x80000000, 0x7FFFFFFF),
 }
 
-SITE_KEYS = frozenset({
-    "id", "function", "insn_offset", "word_count", "stock_digest", "transform", "note",
-    "bound", "field_type", "phase", "model", "integer_split",
-})
-DATA_SITE_KEYS = frozenset({
-    "id", "symbol", "offset", "type", "count", "stock_digest", "transform", "note", "bound", "model",
-})
-INTERVAL_KEYS = frozenset({"id", "stock_interval", "boundary", "note"})
-BOUNDARY_KEYS = frozenset({"function", "insn_offset", "stock_digest"})
-
-#: Which site keys each transform may carry beyond the common ones.
-_TRANSFORM_EXTRAS = {
-    "wait_interval": frozenset(),
-    "count": frozenset({"bound", "field_type", "phase"}),
-    "step": frozenset({"phase", "integer_split"}),
-    "decay": frozenset(),
-    "retention": frozenset(),
-    "probability": frozenset({"model"}),
-    "gate": frozenset({"phase"}),
-}
-_COMMON_SITE_KEYS = frozenset({"id", "function", "insn_offset", "word_count", "stock_digest", "transform", "note"})
-
-#: Version-1 transform of each version-2 form at R = 2 (``None``: decided per site).
-V1_FORMS = {
-    "wait_interval": "vblank_wait_2_to_1",
-    "count": "count_x2",
-    "step": "step_x0.5",
-    "decay": "decay_k_to_1-sqrt(1-k)",
-    "retention": "retention_m_to_sqrt(m)",
-    "probability": "probability_per_update_x0.5",
-    "gate": "gate_30hz",
-}
+#: Site fields whose meaning only the version-1 planner has so far.
+_VERSION_1_PLAN_FIELDS = ("operand", "low_insn_offset", "stock_values", "stock_value_digests", "requires")
 
 #: Import calls a gate may never skip: they read or drive a clock, the display or audio.
 GATE_REFUSED_IMPORT_PREFIXES = (
@@ -107,16 +87,10 @@ GATE_REFUSED_IMPORT_PREFIXES = (
 #: Every refusal by name. A test refers to each by its name.
 REFUSALS = frozenset({
     "schema_version",          # not a version-2 declaration
-    "published_v2",            # a published version-2 package: the format pull request reads it
-    "unknown_key",             # a key the core does not define, or one its transform does not take
-    "logic",                   # the logic block is missing or malformed
-    "target_interval",         # the target is not one update per VBLANK
+    "published_v2",            # a published package that was not resolved against its executable first
     "several_intervals",       # more than one interval: stage 9
-    "stock_interval_range",    # k outside 2..8 for a single interval
-    "note_length",             # a note longer than NOTE_MAX characters or not a string
-    "transform",               # a transform name the core does not define
-    "rng_mode",                # an rng_policy mode with no general form
-    "probability_unmodified",  # a probability site under rng_policy unmodified
+    "not_planned",             # a form the format has and this core cannot plan at this rate yet
+    "boundary_missing",        # a rewrite that runs on some updates only, and no boundary to count them
     "phase_range",             # a gate phase outside 0..R-1
     "bound_missing",           # a count whose instruction does not decide its bound
     "field_overflow",          # a scaled count that leaves its declared field type
@@ -133,7 +107,6 @@ REFUSALS = frozenset({
     "lui_completed_by_ori",    # a lone lui whose register an ori completes: declare word_count 2
     "gate_on_clock_import",    # a gate on a clock, RTC, audio or display import call
     "instruction_class",       # an instruction the transform has no rewrite for
-    "word_count",              # a site of other than one word or one lui/ori pair
     "data_type",               # a data transform the element type cannot carry
 })
 
@@ -331,12 +304,11 @@ def _log2(n: int) -> int:
     return n.bit_length() - 1
 
 
-def float_image(transform: str, bits: int, rate: int, where: str, *,
-                bound: str | None = None, model: str = "expected_rate") -> int:
+def float_image(transform: str, bits: int, rate: int, where: str, *, bound: str | None = None) -> int:
     """The image of a float32 constant under a scalar transform, rounded once to float32."""
     if transform in ("decay", "retention"):
         return root_image(transform, bits, rate, where)
-    if transform == "probability" and model == "one_shot":
+    if transform == "probability_once":
         return root_image("decay", bits, rate, where)
     try:
         x = f32_exact(bits)
@@ -380,9 +352,9 @@ def _check_field(site: Mapping[str, Any], value: int, where: str) -> None:
 
 
 def _gate(rate: int, site: Mapping[str, Any], where: str) -> dict[str, Any]:
-    phase = site.get("phase", 0)
+    phase = site.get("gate_phase", 0)
     if not isinstance(phase, int) or isinstance(phase, bool) or not 0 <= phase < rate:
-        refuse("phase_range", where, f"phase {phase!r} is outside 0..{rate - 1}")
+        refuse("phase_range", where, f"gate_phase {phase!r} is outside 0..{rate - 1}")
     return {"kind": "gate", "period": rate, "phase": phase}
 
 
@@ -396,8 +368,7 @@ def _lui_image(site: Mapping[str, Any], w: int, rate: int, where: str) -> dict[s
     rt = (w >> 16) & 0x1F
     if (w >> 21) & 0x1F or rt == 0:
         refuse("instruction_class", where, "a float lui writes a register other than $zero")
-    bits = float_image(site["transform"], (w & 0xFFFF) << 16, rate, where,
-                       bound=site.get("bound"), model=site.get("model", "expected_rate"))
+    bits = float_image(site["transform"], (w & 0xFFFF) << 16, rate, where, bound=site.get("bound"))
     if bits & 0xFFFF == 0:
         return {"kind": "word", "word": _with_imm(w, bits >> 16)}
     return {"kind": "set_gpr", "reg": rt, "value": bits}
@@ -411,7 +382,8 @@ def plan_word(site: Mapping[str, Any], w: int, rate: int, *, pc: int = 0,
       ``word``          execute ``word`` instead of the stock word;
       ``set_gpr``       after a lone float lui, set GPR ``reg`` to the 32 bits ``value``;
       ``gate``          execute the stock word on the updates whose phase counter is ``phase``
-                        (of ``period``);
+                        (of ``period``); a call with ``press`` also runs in an update that hands the
+                        title a new button press, or while the byte at ``press_flag`` from $a0 is set;
       ``split``         execute ``words[p]`` on the update whose phase counter is ``p``;
       ``scale_int_reg`` after the stock load, GPR ``reg`` becomes ``reg * factor + add``;
       ``scale_f_reg``, ``scale_v_reg``  after the stock load, the FPR or VFPU register becomes
@@ -434,7 +406,6 @@ def plan_word(site: Mapping[str, Any], w: int, rate: int, *, pc: int = 0,
     imm16 = w & 0xFFFF
     simm16 = imm16 - 0x10000 if imm16 & 0x8000 else imm16
     is_jal = op == 0x03
-    is_jalr = op == 0x00 and fn == 0x09
     is_fpu_s = op == 0x11 and rs == 0x10
     vt = rt | ((w & 3) << 5)
     accumulating_imm = op in (0x08, 0x09) and rt != 0 and rt == rs
@@ -452,11 +423,20 @@ def plan_word(site: Mapping[str, Any], w: int, rate: int, *, pc: int = 0,
             if name is not None and name.startswith(GATE_REFUSED_IMPORT_PREFIXES):
                 refuse("gate_on_clock_import", where,
                        f"a gate would skip the import call {name}, which reads or drives a clock, the display or audio")
-        if is_jal or is_jalr or accumulating_imm or accumulating_reg or accumulating_f:
-            return _gate(rate, site, where)
-        refuse("instruction_class", where, "a gate takes a call or an accumulating update")
+        if is_jal or (not site.get("runs_on_press")
+                      and (accumulating_imm or accumulating_reg or accumulating_f)):
+            gate = _gate(rate, site, where)
+            if site.get("runs_on_press"):
+                gate["press"] = True
+                if "press_flag_offset" in site:
+                    gate["press_flag"] = int(site["press_flag_offset"])
+            return gate
+        refuse("instruction_class", where,
+               "a gate with runs_on_press takes a jal" if site.get("runs_on_press") else
+               "a gate takes a jal or an accumulating update; a call through a register (jalr) has no gate, "
+               "so gate the calls inside its function instead")
 
-    if tf in ("decay", "retention") or (tf == "probability" and site.get("model") == "one_shot"):
+    if tf in ("decay", "retention", "probability_once"):
         mapping = "retention" if tf == "retention" else "decay"
         if op == 0x0F:
             return _lui_image(site, w, rate, where)
@@ -468,7 +448,7 @@ def plan_word(site: Mapping[str, Any], w: int, rate: int, *, pc: int = 0,
             return {"kind": "map_f_reg", "reg": sa, "map": mapping, "root": rate}
         if mapping == "retention" and is_fpu_s and fn in (0x00, 0x01, 0x02, 0x03):
             return {"kind": "map_f_reg", "reg": sa, "map": mapping, "root": rate}
-        if tf == "probability" and op in _IMM_ARITH_OPS:
+        if tf == "probability_once" and op in _IMM_ARITH_OPS:
             refuse("one_shot_integer", where, "a one-shot probability has no exact image on an integer threshold; "
                                               "gate the roll instead")
         refuse("instruction_class", where, f"{tf} takes the lui of a float, an lwc1, an lv.s or a mov.s")
@@ -523,7 +503,7 @@ def plan_word(site: Mapping[str, Any], w: int, rate: int, *, pc: int = 0,
         if accumulating_imm and tf == "step":
             if simm16 % rate == 0 and simm16 != 0:
                 return {"kind": "word", "word": _with_imm(w, simm16 // rate)}
-            if site.get("integer_split"):
+            if site.get("split"):
                 return {"kind": "split", "period": rate,
                         "words": [_with_imm(w, a) for a in split_step(simm16, rate)]}
             return _gate(rate, site, where)
@@ -573,8 +553,7 @@ def plan_float_pair(site: Mapping[str, Any], w0: int, w1: int, rate: int) -> lis
     tf = site["transform"]
     if tf not in DATA_TRANSFORMS:
         refuse("instruction_class", where, f"a float pair takes a scalar transform, not {tf}")
-    bits = float_image(tf, _pair_value_bits(where, w0, w1), rate, where,
-                       bound=site.get("bound"), model=site.get("model", "expected_rate"))
+    bits = float_image(tf, _pair_value_bits(where, w0, w1), rate, where, bound=site.get("bound"))
     return [{"kind": "word", "word": _with_imm(w0, bits >> 16)},
             {"kind": "word", "word": _with_imm(w1, bits & 0xFFFF)}]
 
@@ -588,7 +567,7 @@ def plan_data_value(site: Mapping[str, Any], raw: bytes, rate: int) -> bytes:
     size, fmt = ep.DATA_TYPES[dtype]
     if dtype == "f32":
         (bits,) = struct.unpack("<I", raw)
-        out = float_image(tf, bits, rate, where, bound=site.get("bound"), model=site.get("model", "expected_rate"))
+        out = float_image(tf, bits, rate, where, bound=site.get("bound"))
         return struct.pack("<I", out)
     (value,) = struct.unpack(fmt, raw)
     if tf == "count":
@@ -604,31 +583,14 @@ def plan_data_value(site: Mapping[str, Any], raw: bytes, rate: int) -> bytes:
         if value % rate:
             refuse("step_not_divisible", where, f"{dtype} {value} has no exact quotient by {rate}")
         return struct.pack(fmt, value // rate)
-    if tf == "probability" and site.get("model", "expected_rate") == "expected_rate":
+    if tf == "probability":
         if value % rate:
             refuse("probability_not_divisible", where, f"{dtype} {value} has no exact quotient by {rate}")
         return struct.pack(fmt, value // rate)
     refuse("data_type", where, f"{tf} needs an f32 element, not {dtype}")
 
 
-# --- the declaration fields the core reads ----------------------------------------------------
-
-def _check_keys(obj: Any, allowed: frozenset[str], required: Sequence[str], where: str) -> None:
-    if not isinstance(obj, dict):
-        refuse("unknown_key", where, "must be an object")
-    unknown = sorted(set(obj) - allowed)
-    if unknown:
-        refuse("unknown_key", where, f"unknown keys {unknown}")
-    missing = [k for k in required if k not in obj]
-    if missing:
-        refuse("unknown_key", where, f"missing keys {missing}")
-
-
-def _check_note(obj: Mapping[str, Any], where: str) -> None:
-    note = obj.get("note")
-    if note is not None and (not isinstance(note, str) or len(note) > NOTE_MAX):
-        refuse("note_length", f"{where}.note", f"a note is a string of at most {NOTE_MAX} characters")
-
+# --- the declaration, as this core reads it ---------------------------------------------------
 
 def stock_interval(data: Mapping[str, Any]) -> int:
     """The one interval's ``k`` of a checked core declaration."""
@@ -636,128 +598,86 @@ def stock_interval(data: Mapping[str, Any]) -> int:
 
 
 def check_core_package(data: Any) -> dict[str, Any]:
-    """Check the fields of a version-2 declaration that this core reads, fail-closed by name.
-
-    This is not the version-2 validator (the format pull request, stage 1): root fields the
-    core does not read (id, names, capabilities, description) are left to it.
-    """
-    if not isinstance(data, dict):
-        refuse("schema_version", "$", "a package is an object")
-    if "published_package" in data:
-        refuse("published_v2", "$", "a published version-2 package is read by the format pull request's resolver")
-    if data.get("schema_version") != SCHEMA_VERSION or isinstance(data.get("schema_version"), bool):
-        refuse("schema_version", "schema_version", f"the core reads schema_version {SCHEMA_VERSION}")
-    logic = data.get("logic")
-    if not isinstance(logic, dict) or not isinstance(logic.get("intervals"), list) or not logic["intervals"]:
-        refuse("logic", "logic", "logic declares target_interval and a list of intervals")
-    _check_keys(logic, frozenset({"target_interval", "intervals"}), ("target_interval", "intervals"), "logic")
-    if logic["target_interval"] != TARGET_INTERVAL or isinstance(logic["target_interval"], bool):
-        refuse("target_interval", "logic.target_interval", "the target is one update per VBLANK (1)")
-    if len(logic["intervals"]) != 1:
-        refuse("several_intervals", "logic.intervals", "several intervals need the selector (a later stage)")
-    interval = logic["intervals"][0]
-    _check_keys(interval, INTERVAL_KEYS, ("id", "stock_interval", "boundary"), "logic.intervals[0]")
-    _check_note(interval, "logic.intervals[0]")
-    k = interval["stock_interval"]
-    if not isinstance(k, int) or isinstance(k, bool) or not 2 <= k <= STOCK_INTERVAL_MAX:
-        refuse("stock_interval_range", "logic.intervals[0].stock_interval",
-               f"a single interval's stock_interval is 2..{STOCK_INTERVAL_MAX} (1 only beside another interval)")
-    _check_keys(interval["boundary"], BOUNDARY_KEYS, tuple(sorted(BOUNDARY_KEYS)), "logic.intervals[0].boundary")
-    policy = data.get("rng_policy")
-    if not isinstance(policy, dict) or policy.get("mode") not in RNG_MODES:
-        refuse("rng_mode", "rng_policy.mode", f"version 2 takes an rng_policy mode of {list(RNG_MODES)}")
-    unmodified = policy["mode"] == "unmodified"
-    seen: set[str] = set()
-    for idx, site in enumerate(data.get("sites", ())):
-        where = f"sites[{idx}]"
-        _check_keys(site, SITE_KEYS, ("id", "function", "insn_offset", "stock_digest", "transform"), where)
-        tf = site["transform"]
-        if tf not in SITE_TRANSFORMS:
-            refuse("transform", f"{where}.transform", f"unknown version-2 transform {tf!r}")
-        extra = sorted(set(site) - _COMMON_SITE_KEYS - _TRANSFORM_EXTRAS[tf])
-        if extra:
-            refuse("unknown_key", where, f"transform {tf} takes no {extra}")
-        _check_site_fields(site, where, unmodified)
-        if site["id"] in seen:
-            refuse("unknown_key", where, f"duplicate site id {site['id']!r}")
-        seen.add(site["id"])
-    for idx, site in enumerate(data.get("data_sites", ())):
-        where = f"data_sites[{idx}]"
-        _check_keys(site, DATA_SITE_KEYS, ("id", "symbol", "offset", "type", "count", "stock_digest", "transform"),
-                    where)
-        if site["transform"] not in DATA_TRANSFORMS:
-            refuse("transform", f"{where}.transform", f"unknown version-2 data transform {site['transform']!r}")
-        if site["type"] not in ep.DATA_TYPES:
-            refuse("data_type", f"{where}.type", f"unknown element type {site['type']!r}")
-        if "bound" in site and site["transform"] != "count":
-            refuse("unknown_key", where, "only a count takes bound")
-        if "model" in site and site["transform"] != "probability":
-            refuse("unknown_key", where, "only a probability takes model")
-        _check_site_fields(site, where, unmodified)
-        if site["id"] in seen:
-            refuse("unknown_key", where, f"duplicate site id {site['id']!r}")
-        seen.add(site["id"])
-    return data
+    """Validate a version-2 declaration (``ep.validate_package``) and check that this core reads
+    its shape: one interval, and stock digests in plain form. ``data`` is not changed."""
+    if not isinstance(data, Mapping) or data.get("schema_version") != SCHEMA_VERSION:
+        refuse("schema_version", "schema_version", f"this planner reads schema_version {SCHEMA_VERSION}")
+    validated: dict[str, Any] = ep.validate_package(copy.deepcopy(dict(data)))
+    if ep.is_published_package(validated):
+        refuse("published_v2", "$", "a published package is resolved against its executable first")
+    if len(validated["logic"]["intervals"]) != 1:
+        refuse("several_intervals", "logic.intervals", "a package with several stock intervals cannot be built yet; "
+                                                       "a package with one interval can")
+    return validated
 
 
-def _check_site_fields(site: Mapping[str, Any], where: str, unmodified: bool) -> None:
-    _check_note(site, where)
-    if "bound" in site and site["bound"] not in COUNT_BOUNDS:
-        refuse("unknown_key", f"{where}.bound", f"bound is one of {list(COUNT_BOUNDS)}")
-    if "field_type" in site and site["field_type"] not in FIELD_TYPES:
-        refuse("unknown_key", f"{where}.field_type", f"field_type is one of {sorted(FIELD_TYPES)}")
-    if "model" in site and site["model"] not in PROBABILITY_MODELS:
-        refuse("unknown_key", f"{where}.model", f"model is one of {list(PROBABILITY_MODELS)}")
-    if "integer_split" in site and not isinstance(site["integer_split"], bool):
-        refuse("unknown_key", f"{where}.integer_split", "integer_split is true or false")
-    if "word_count" in site and site["word_count"] not in (1, 2):
-        refuse("word_count", f"{where}.word_count", "a site is one word or one lui/ori pair")
-    if site["transform"] == "probability" and unmodified:
-        refuse("probability_unmodified", where, "rng_policy unmodified leaves every probability as it is")
+def _has_v1_form(site: Mapping[str, Any]) -> bool:
+    """Whether the declaration of a site, data site or data-file cell says what its version-1 form
+    says at R = 2."""
+    transform = site["transform"]
+    if transform not in ep.V2_RENAMED_TRANSFORMS and transform != "value_reference":
+        return False
+    if site.get("bound") == "after" or site.get("gate_phase", 0) or site.get("split"):
+        return False
+    if site.get("order") == "explicit":
+        return False
+    # The version-1 planner knows no field_type, so only a site this module also plans has it checked.
+    return "field_type" not in site or not _native_gap(site)
+
+
+def _native_gap(site: Mapping[str, Any]) -> str | None:
+    """What keeps this module from planning a code site itself, or ``None``."""
+    if site["transform"] not in SITE_TRANSFORMS:
+        return f"transform {site['transform']}"
+    return next((key for key in _VERSION_1_PLAN_FIELDS if key in site), None)
+
+
+def _refuse_not_planned(where: str, what: str, rate: int, blockers: Sequence[str] = ()) -> NoReturn:
+    if blockers:
+        refuse("not_planned", where, f"{what} can be built only in a package whose every site has a version 1 form; "
+                                     f"{', '.join(blockers)} has none")
+    refuse("not_planned", where, f"{what} cannot be built yet at a stock interval of {rate}")
 
 
 # --- the resolver and the R = 2 delegation ---------------------------------------------------
 
-_V1_ROOT_KEYS = ep.ROOT_KEYS - {"update_boundary", "sites", "data_sites", "data_files", "ace_parts"}
+_V1_ROOT_KEYS = ep.ROOT_KEYS - {"update_boundary", "sites", "data_sites", "data_files"}
 
 
-def _has_v1_form(site: Mapping[str, Any]) -> bool:
-    """Whether a version-2 site's declaration says what its version-1 form says at R = 2."""
-    tf = site["transform"]
-    if tf == "count" and site.get("bound") == "after":
-        return False
-    if tf == "gate" or tf in ("count", "step"):
-        if site.get("phase", 0) != 0:
-            return False
-    if tf == "step" and site.get("integer_split"):
-        return False
-    if tf == "probability" and site.get("model", "expected_rate") != "expected_rate":
-        return False
-    return True
+def _v1_entry(entry: Mapping[str, Any]) -> dict[str, Any]:
+    """A site, data site or data-file cell in version-1 words, without its version-2-only fields."""
+    out = {key: value for key, value in entry.items() if key not in ep._V2_SITE_ONLY_KEYS}
+    out["transform"] = ep.V2_SITE_TRANSFORMS[entry["transform"]]
+    if "off_phase_condition" in out:
+        out["odd_phase_condition"] = out.pop("off_phase_condition")
+    return out
 
 
 def version1_form(data: Mapping[str, Any]) -> dict[str, Any]:
     """The version-1 declaration a delegated R = 2 package is resolved as.
 
-    Version-2-only keys (logic, notes, bound, field_type, model) are dropped, the one
-    interval's boundary becomes update_boundary, and each transform takes its V1_FORMS name.
+    Version-2-only keys (logic, notes, bound, field_type) are dropped, the one interval's boundary
+    becomes update_boundary, and each transform and random-number mode takes its version-1 name.
     """
     out: dict[str, Any] = {key: data[key] for key in sorted(data) if key in _V1_ROOT_KEYS}
     out["schema_version"] = ep.SUPPORTED_SCHEMA_VERSION
-    out["update_boundary"] = dict(data["logic"]["intervals"][0]["boundary"])
-    keep = ("id", "function", "insn_offset", "word_count", "stock_digest")
-    out["sites"] = [dict({k: s[k] for k in keep if k in s}, transform=V1_FORMS[s["transform"]])
-                    for s in data.get("sites", ())]
+    if data["rng_policy"]["mode"] == "subtick":
+        out["rng_policy"] = dict(data["rng_policy"], mode="subtick_30hz")
+    boundary = data["logic"]["intervals"][0].get("boundary")
+    if boundary is not None:
+        out["update_boundary"] = dict(boundary)
+    out["sites"] = [_v1_entry(site) for site in data.get("sites", ())]
     if data.get("data_sites"):
-        dkeep = ("id", "symbol", "offset", "type", "count", "stock_digest")
-        out["data_sites"] = [dict({k: s[k] for k in dkeep}, transform=V1_FORMS[s["transform"]])
-                             for s in data["data_sites"]]
+        out["data_sites"] = [_v1_entry(site) for site in data["data_sites"]]
+    if data.get("data_files"):
+        out["data_files"] = [dict(entry, cells=[_v1_entry(cell) for cell in entry["cells"]])
+                             for entry in data["data_files"]]
     return out
 
 
 def _v1_word_accepts(site: Mapping[str, Any], words: Sequence[int]) -> bool:
     """Whether today's planner has a rewrite for this site's words (its version-1 form exists)."""
-    v1 = dict(site, transform=V1_FORMS[site["transform"]])
+    v1 = _v1_entry(site)
     try:
         if len(words) == 2:
             ep.plan_float_pair_rewrite(v1, words[0], words[1])
@@ -766,6 +686,44 @@ def _v1_word_accepts(site: Mapping[str, Any], words: Sequence[int]) -> bool:
     except ep.EnhancementPackageError:
         return False
     return True
+
+
+def _refuse_clock_gate(site: Mapping[str, Any], w: int, pc: int, imports: Mapping[int, str] | None) -> None:
+    """Refuse a gate of any kind on a call that would skip a clock, the display or audio."""
+    if site["transform"] not in ep.V2_GATE_TRANSFORMS or (w >> 26) != 0x03 or not imports:
+        return
+    name = imports.get(_jal_target(pc, w))
+    if name is not None and name.startswith(GATE_REFUSED_IMPORT_PREFIXES):
+        refuse("gate_on_clock_import", _site_where(site),
+               f"a gate would skip the import call {name}, which reads or drives a clock, the display or audio")
+
+
+def import_names(stubs: Mapping[int, tuple[str, int]]) -> dict[int, str]:
+    """``{stub address: name}`` of an executable's imports (``imports.parse_imports``), for the
+    clock check: the library's own name where that already decides it, else the function's."""
+    import gen_nidnames  # noqa: PLC0415 - only a build and the check command need the table
+
+    corpus = json.loads((Path(__file__).resolve().parent / "nid_corpus.json").read_text(encoding="utf-8"))
+    names = gen_nidnames.nid_names(corpus)
+    return {addr: library if library.startswith(GATE_REFUSED_IMPORT_PREFIXES) else names.get(nid, library)
+            for addr, (library, nid) in stubs.items()}
+
+
+def _plan_site(site: Mapping[str, Any], words: Sequence[int], site_addr: int, rate: int,
+               imports: Mapping[int, str] | None,
+               read_words_fn: Callable[[int, int], Sequence[int] | None]) -> list[dict[str, Any]]:
+    """The native rewrite of each word of a verified site."""
+    if len(words) == 2:
+        return plan_float_pair(site, words[0], words[1], rate)
+    rewrite = plan_word(site, words[0], rate, pc=site_addr, imports=imports)
+    if rewrite["kind"] == "set_gpr":
+        following = read_words_fn(site_addr + 4, 1)
+        reg = rewrite["reg"]
+        if following and ((following[0] >> 26) & 0x3F) == 0x0D and \
+                ((following[0] >> 21) & 0x1F) == reg and ((following[0] >> 16) & 0x1F) == reg:
+            refuse("lui_completed_by_ori", _site_where(site),
+                   "the next ori completes this lui's float: declare word_count 2")
+    return [rewrite]
 
 
 def resolve_package(
@@ -777,6 +735,8 @@ def resolve_package(
     known_functions: Sequence[int] = (),
     imports: Mapping[int, str] | None = None,
     read_data_fn: Callable[[int, int], bytes | None] | None = None,
+    read_const_fn: Callable[[int, int], bytes | None] | None = None,
+    problems: list[str] | None = None,
 ) -> dict[str, Any]:
     """Resolve a single-interval version-2 package against its executable, fail-closed.
 
@@ -787,78 +747,144 @@ def resolve_package(
     that result is returned unchanged: the same code by construction, with the version-1 epoch.
     Otherwise the native plans are returned with TIMING_PACKAGE_EPOCH.
 
-    Returns ``{"epoch", "rate", "delegated", "boundary", "sites", "data_sites"}``; ``sites``
-    maps each rewritten word's address to its entry as the version-1 resolver shapes it.
+    A refusal is raised, unless ``problems`` is a list: then each site's refusal is appended to it
+    and the next site is read, so an author sees them all at once. A result with problems is a
+    report, never something to build.
+
+    Returns ``{"epoch", "rate", "delegated", "version_1", "boundary", "sites", "data_sites"}``;
+    ``sites`` maps each rewritten word's address to its entry as the version-1 resolver shapes it,
+    and ``version_1`` is the delegated declaration, or ``None``.
     """
-    validated = check_core_package(dict(data))
+    def report(exc: ep.EnhancementPackageError) -> None:
+        if problems is None:
+            raise exc
+        problems.append(str(exc))
+
+    validated = check_core_package(data)
     rate = stock_interval(validated)
-    if executable_sha256.strip().lower() != validated.get("executable_sha256"):
+    if executable_sha256.strip().lower() != validated["executable_sha256"]:
         _fail("executable_sha256", "Executable SHA-256 mismatch (fail-closed refusal)")
-    boundary = validated["logic"]["intervals"][0]["boundary"]
-    shim = {"sites": [dict(s, word_count=s.get("word_count", 1)) for s in validated.get("sites", ())],
-            "update_boundary": boundary}
+    boundary = validated["logic"]["intervals"][0].get("boundary")
+    shim: dict[str, Any] = {"sites": validated["sites"]}
     known_set = {int(a) for a in known_functions}
     cache: dict[str, int] = {}
-    b_fn = ep._resolve_function_address(shim, boundary["function"], "logic.intervals[0].boundary",
-                                        symbol_to_addr, read_words_fn, known_functions, cache)
-    b_addr, b_words = ep._read_verified_words(boundary["function"], b_fn, int(boundary["insn_offset"]), 1,
-                                              boundary["stock_digest"], "logic.intervals[0].boundary",
-                                              read_words_fn, known_set)
+    resolved_boundary: dict[str, int] | None = None
+    if boundary is not None:
+        shim["update_boundary"] = boundary
+        try:
+            resolved_boundary = _resolve_boundary(shim, symbol_to_addr, read_words_fn, known_functions, cache)
+        except ep.EnhancementPackageError as exc:
+            report(exc)
     native: dict[int, dict[str, Any]] = {}
-    delegable = rate == 2
-    for idx, site in enumerate(validated.get("sites", ())):
+    v1_only: list[tuple[str, str]] = []   # sites only the version-1 resolver plans
+    blockers: list[str] = []              # sites with no version-1 form
+    for idx, site in enumerate(validated["sites"]):
         path = f"sites[{idx}]({site['id']})"
-        count = int(site.get("word_count", 1))
-        fn_addr = ep._resolve_function_address(shim, site["function"], path, symbol_to_addr, read_words_fn,
-                                               known_functions, cache)
-        site_addr, words = ep._read_verified_words(site["function"], fn_addr, int(site["insn_offset"]), count,
-                                                   site["stock_digest"], path, read_words_fn, known_set)
-        words = [int(w) & 0xFFFFFFFF for w in words]
-        if count == 2:
-            rewrites = plan_float_pair(site, words[0], words[1], rate)
-        else:
-            rewrites = [plan_word(site, words[0], rate, pc=site_addr, imports=imports)]
-            if rewrites[0]["kind"] == "set_gpr":
-                following = read_words_fn(site_addr + 4, 1)
-                reg = rewrites[0]["reg"]
-                if following and ((following[0] >> 26) & 0x3F) == 0x0D and \
-                        ((following[0] >> 21) & 0x1F) == reg and ((following[0] >> 16) & 0x1F) == reg:
-                    refuse("lui_completed_by_ori", _site_where(site),
-                           "the next ori completes this lui's float: declare word_count 2")
-        if delegable and not (_has_v1_form(site) and _v1_word_accepts(site, words)):
-            delegable = False
-        for i, rewrite in enumerate(rewrites):
-            addr = site_addr + 4 * i
-            if addr in native:
-                _fail(path, f"Duplicate resolved instruction address 0x{addr:08x} (fail-closed refusal)")
-            entry = dict(site, fn_addr=fn_addr, site_addr=addr, stock_words=[words[i]], rewrite=rewrite)
-            native[addr] = entry
-    data_native = _resolve_data_sites(validated, rate, symbol_to_addr, read_data_fn)
-    if delegable and any(not _has_v1_form(s) for s in validated.get("data_sites", ())):
-        delegable = False
-    if delegable:
+        try:
+            count = int(site["word_count"])
+            fn_addr = ep._resolve_function_address(shim, site["function"], path, symbol_to_addr, read_words_fn,
+                                                   known_functions, cache)
+            site_addr, read = ep._read_verified_words(site["function"], fn_addr, int(site["insn_offset"]), count,
+                                                      site["stock_digest"], path, read_words_fn, known_set)
+            words = [int(w) & 0xFFFFFFFF for w in read]
+            _refuse_clock_gate(site, words[0], site_addr, imports)
+            gap = _native_gap(site)
+            if gap is not None:
+                if rate != 2:
+                    _refuse_not_planned(_site_where(site), gap, rate)
+                if _has_v1_form(site):
+                    v1_only.append((_site_where(site), gap))
+                else:
+                    blockers.append(site["id"])
+                    _refuse_not_planned(_site_where(site), gap, rate)
+                continue
+            rewrites = _plan_site(site, words, site_addr, rate, imports, read_words_fn)
+            if boundary is None and any(rewrite["kind"] in ("gate", "split") for rewrite in rewrites):
+                refuse("boundary_missing", _site_where(site),
+                       f"this rewrite runs on one update in {rate}: the interval must declare its boundary, "
+                       "where each logic update begins")
+            if not (_has_v1_form(site) and _v1_word_accepts(site, words)):
+                blockers.append(site["id"])
+            for i, rewrite in enumerate(rewrites):
+                addr = site_addr + 4 * i
+                if addr in native:
+                    _fail(path, f"Duplicate resolved instruction address 0x{addr:08x} (fail-closed refusal)")
+                if resolved_boundary is not None and addr == resolved_boundary["site_addr"]:
+                    _fail(path, "the boundary is also a rewritten site (fail-closed refusal)")
+                native[addr] = dict(site, fn_addr=fn_addr, site_addr=addr, stock_words=[words[i]], rewrite=rewrite)
+        except ep.EnhancementPackageError as exc:
+            report(exc)
+    data_native: list[dict[str, Any]] = []
+    try:
+        data_native = _resolve_data_sites(validated, rate, symbol_to_addr, read_data_fn, blockers, v1_only)
+    except ep.EnhancementPackageError as exc:
+        report(exc)
+    for entry in validated.get("data_files", ()):
+        where = f"data file {entry['id']}"
+        if entry["format"] == "binary" or not all(_has_v1_form(cell) for cell in entry["cells"]):
+            blockers.append(entry["id"])
+        if entry["format"] == "csv":
+            v1_only.append((where, "a csv data file"))
+        elif any(cell["transform"] not in DATA_TRANSFORMS for cell in entry["cells"]):
+            v1_only.append((where, "a euler_accel cell"))
+    if "ace_parts" in validated:
+        v1_only.append(("ace_parts", "an Ace part"))
+    if rate == 2 and not blockers and not problems:
         v1 = version1_form(validated)
-        sites = ep.verify_and_resolve_sites(v1, executable_sha256=executable_sha256,
-                                            symbol_to_addr=symbol_to_addr, read_words_fn=read_words_fn,
-                                            known_functions=known_functions)
-        v1_boundary = ep.verify_and_resolve_update_boundary(v1, symbol_to_addr=symbol_to_addr,
-                                                            read_words_fn=read_words_fn,
-                                                            known_functions=known_functions)
-        data_sites: list[dict[str, Any]] = []
-        if v1.get("data_sites"):
-            if read_data_fn is None:
-                _fail("data_sites", "data sites need the executable's data (fail-closed refusal)")
-            data_sites = ep.verify_and_resolve_data_sites(v1, symbol_to_addr=symbol_to_addr,
-                                                          read_data_fn=read_data_fn)
-        return {"epoch": ep.AOT_ENHANCEMENT_PACKAGE_EPOCH, "rate": rate, "delegated": True,
-                "boundary": v1_boundary, "sites": sites, "data_sites": data_sites}
-    return {"epoch": TIMING_PACKAGE_EPOCH, "rate": rate, "delegated": False,
-            "boundary": {"fn_addr": b_fn, "site_addr": b_addr, "stock_word": int(b_words[0]) & 0xFFFFFFFF},
-            "sites": native, "data_sites": data_native}
+        try:
+            return _resolve_as_version_1(v1, executable_sha256=executable_sha256, symbol_to_addr=symbol_to_addr,
+                                         read_words_fn=read_words_fn, known_functions=known_functions,
+                                         read_data_fn=read_data_fn, read_const_fn=read_const_fn)
+        except ep.EnhancementPackageError as exc:
+            report(exc)
+    for where, what in v1_only:
+        if rate != 2 or blockers:
+            try:
+                _refuse_not_planned(where, what, rate, blockers if rate == 2 else ())
+            except TimingRefusal as exc:
+                report(exc)
+    return {"epoch": TIMING_PACKAGE_EPOCH, "rate": rate, "delegated": False, "version_1": None,
+            "boundary": resolved_boundary, "sites": native, "data_sites": data_native}
+
+
+def _resolve_boundary(shim: Mapping[str, Any], symbol_to_addr: Mapping[str, int],
+                      read_words_fn: Callable[[int, int], Sequence[int] | None],
+                      known_functions: Sequence[int], cache: dict[str, int]) -> dict[str, int]:
+    path = "logic.intervals[0].boundary"
+    boundary = shim["update_boundary"]
+    fn_addr = ep._resolve_function_address(shim, boundary["function"], path, symbol_to_addr, read_words_fn,
+                                           known_functions, cache)
+    site_addr, words = ep._read_verified_words(boundary["function"], fn_addr, int(boundary["insn_offset"]), 1,
+                                               boundary["stock_digest"], path, read_words_fn,
+                                               {int(a) for a in known_functions})
+    word = int(words[0]) & 0xFFFFFFFF
+    if _is_control(word, site_addr):
+        _fail(path, "a control transfer cannot begin a logic update (fail-closed refusal)")
+    return {"fn_addr": fn_addr, "site_addr": site_addr, "stock_word": word}
+
+
+def _is_control(word: int, addr: int) -> bool:
+    return ep._is_jump(word) or ep._branch_target(word, addr) is not None
+
+
+def _resolve_as_version_1(v1: Mapping[str, Any], *, executable_sha256: str, symbol_to_addr: Mapping[str, int],
+                          read_words_fn: Any, known_functions: Sequence[int], read_data_fn: Any,
+                          read_const_fn: Any) -> dict[str, Any]:
+    sites = ep.verify_and_resolve_sites(v1, executable_sha256=executable_sha256, symbol_to_addr=symbol_to_addr,
+                                        read_words_fn=read_words_fn, known_functions=known_functions,
+                                        read_const_fn=read_const_fn)
+    boundary = ep.verify_and_resolve_update_boundary(v1, symbol_to_addr=symbol_to_addr, read_words_fn=read_words_fn,
+                                                     known_functions=known_functions)
+    data_sites: list[dict[str, Any]] = []
+    if v1.get("data_sites"):
+        data_sites = ep.verify_and_resolve_data_sites(v1, symbol_to_addr=symbol_to_addr, read_data_fn=read_data_fn)
+    return {"epoch": ep.AOT_ENHANCEMENT_PACKAGE_EPOCH, "rate": 2, "delegated": True, "version_1": v1,
+            "boundary": boundary, "sites": sites, "data_sites": data_sites}
 
 
 def _resolve_data_sites(validated: Mapping[str, Any], rate: int, symbol_to_addr: Mapping[str, int],
-                        read_data_fn: Callable[[int, int], bytes | None] | None) -> list[dict[str, Any]]:
+                        read_data_fn: Callable[[int, int], bytes | None] | None,
+                        blockers: list[str], v1_only: list[tuple[str, str]]) -> list[dict[str, Any]]:
     """Digest-check and rescale every data site at ``R = rate``, as the version-1 resolver shapes them."""
     out: list[dict[str, Any]] = []
     if not validated.get("data_sites"):
@@ -880,6 +906,13 @@ def _resolve_data_sites(validated: Mapping[str, Any], rate: int, symbol_to_addr:
         stock = bytes(stock)
         if hashlib.sha256(stock).hexdigest() != site["stock_digest"]:
             _fail(f"{path}.stock_digest", "Stock data digest mismatch (fail-closed refusal)")
+        if not _has_v1_form(site):
+            blockers.append(site["id"])
+        if site["transform"] not in DATA_TRANSFORMS:
+            if rate != 2 or not _has_v1_form(site):
+                _refuse_not_planned(f"data site {site['id']}", f"transform {site['transform']}", rate)
+            v1_only.append((f"data site {site['id']}", f"transform {site['transform']}"))
+            continue
         scaled = b"".join(plan_data_value(site, stock[i:i + size], rate) for i in range(0, length, size))
         out.append({"id": site["id"], "addr": addr, "stock": stock, "data": scaled})
     out.sort(key=lambda e: e["addr"])
@@ -887,6 +920,35 @@ def _resolve_data_sites(validated: Mapping[str, Any], rate: int, symbol_to_addr:
         if a["addr"] + len(a["stock"]) > b["addr"]:
             _fail("data_sites", f"data sites {a['id']} and {b['id']} overlap (fail-closed refusal)")
     return out
+
+
+def rescale_binary_file(entry: Mapping[str, Any], stock: bytes, rate: int) -> bytes:
+    """Apply a validated ``binary`` data file to the stock bytes of its file, fail-closed: each cell's
+    elements by the rules of a data site."""
+    where = f"data_files({entry['id']})"
+    if hashlib.sha256(stock).hexdigest() != entry["sha256"]:
+        _fail(where, f"{entry['path']} does not match its sha256 (fail-closed refusal)")
+    out = bytearray(stock)
+    for idx, cell in enumerate(entry["cells"]):
+        size = ep.DATA_TYPES[cell["type"]][0]
+        end = int(cell["offset"]) + size * int(cell["count"])
+        if end > len(stock):
+            _fail(where, f"cell {idx} ends at byte {end}, past the end of {entry['path']} (fail-closed refusal)")
+        site = dict(cell, id=f"{entry['id']}.cells[{idx}]")
+        for at in range(int(cell["offset"]), end, size):
+            out[at:at + size] = plan_data_value(site, stock[at:at + size], rate)
+    return bytes(out)
+
+
+def package_symbols(data: Mapping[str, Any], symbols: Mapping[str, int]) -> dict[str, int]:
+    """The names a private package resolves with: ``symbols`` and its own inline ``site_map``.
+    A name the two place at different addresses refuses the package."""
+    inline = {name: int(address, 16) for name, address in data.get("site_map", {}).items()}
+    differing = sorted(name for name, address in inline.items()
+                       if name in symbols and int(symbols[name]) & 0xFFFFFFFF != address)
+    if differing:
+        _fail("site_map", f"the package's site_map and the symbol map give {differing} different addresses")
+    return {**symbols, **inline}
 
 
 # --- the planner epoch -----------------------------------------------------------------------
@@ -904,15 +966,16 @@ PLAN_CORPUS: tuple[tuple[dict[str, Any], int], ...] = (
     ({"id": "C5", "transform": "count", "bound": "first_at"}, 0xC4820008),        # lwc1 f2, 8(a0)
     ({"id": "S1", "transform": "step"}, 0x3C013FC0),                              # lui at, 0x3fc0 (1.5)
     ({"id": "S2", "transform": "step"}, 0x2484000C),                              # addiu a0, a0, 12
-    ({"id": "S3", "transform": "step", "integer_split": True}, 0x24840002),       # addiu a0, a0, 2
+    ({"id": "S3", "transform": "step", "split": True}, 0x24840002),       # addiu a0, a0, 2
     ({"id": "S4", "transform": "step"}, 0xC4820008),
     ({"id": "D1", "transform": "decay"}, 0x3C013E80),                             # lui at, 0x3e80 (0.25)
     ({"id": "D2", "transform": "retention"}, 0x3C013F40),                         # lui at, 0x3f40 (0.75)
     ({"id": "D3", "transform": "retention"}, 0xC4820008),
     ({"id": "P1", "transform": "probability"}, 0x2862000C),                       # slti v0, v1, 12
-    ({"id": "P2", "transform": "probability", "model": "one_shot"}, 0x3C013E00),  # lui at, 0x3e00 (0.125)
+    ({"id": "P2", "transform": "probability_once"}, 0x3C013E00),  # lui at, 0x3e00 (0.125)
     ({"id": "G1", "transform": "gate"}, 0x0C000100),                              # jal
-    ({"id": "G2", "transform": "gate", "phase": 1}, 0x0C000100),
+    ({"id": "G2", "transform": "gate", "gate_phase": 1}, 0x0C000100),
+    ({"id": "G3", "transform": "gate", "runs_on_press": True, "press_flag_offset": 4}, 0x0C000100),
 )
 
 
@@ -926,3 +989,373 @@ def plan_corpus_digest() -> str:
             plans.append([rate, site["id"], plan_word(site, word, rate)])
     blob = json.dumps(plans, sort_keys=True, separators=(",", ":")).encode()
     return hashlib.sha256(blob).hexdigest()
+
+
+# --- the author's commands -------------------------------------------------------------------
+
+@dataclasses.dataclass
+class Executable:
+    """What the commands read of one executable, at the address the build loads it."""
+
+    sha256: str
+    elf: Any
+    symbols: dict[str, int]
+    stubs: dict[int, tuple[str, int]]
+    read_words: Any
+    read_data: Any
+
+
+def _hex(text: str) -> int:
+    return int(text, 16)
+
+
+def load_executable(path: Path, base: int | None) -> Executable:
+    from analyze import Elf  # noqa: PLC0415 - only the commands read an executable
+    from imports import parse_imports  # noqa: PLC0415
+
+    raw = ep._read_executable_bytes(path)
+    if base is None and len(raw) >= 18 and struct.unpack_from("<H", raw, 16)[0] != 2:
+        raise ep.EnhancementPackageError(
+            f"{path.name} can be loaded at any address: give --base, the address the build loads it at "
+            "(08804000 for most games), so that the package's addresses match the build's")
+    try:
+        elf = Elf(raw, base=base)
+        # As codegen's primary_import_map: a fixed image with no module information imports nothing.
+        stubs = {} if elf.reloc is None and elf.sec(".rodata.sceModuleInfo") is None else parse_imports(elf)
+    except ValueError as exc:
+        raise ep.EnhancementPackageError(f"cannot read executable {path.name}: {exc}") from exc
+    read_words, read_data = ep.elf_readers(elf)
+    return Executable(hashlib.sha256(raw).hexdigest(), elf, ep.extract_elf_func_symbols(elf), stubs,
+                      read_words, read_data)
+
+
+def _resolve_for_author(package: Mapping[str, Any], path: Path, exe: Executable, data_root: Path | None,
+                        problems: list[str] | None) -> dict[str, Any]:
+    """resolve_package as a build calls it, except that a build also knows every function entry."""
+    data, symbols = _author_view(package, path, exe, data_root)
+    plan = resolve_package(data, executable_sha256=exe.sha256, symbol_to_addr=symbols, read_words_fn=exe.read_words,
+                           imports=import_names(exe.stubs), read_data_fn=exe.read_data,
+                           read_const_fn=ep.elf_constant_reader(exe.elf), problems=problems)
+    files = plan["version_1"] or data
+    for entry in files.get("data_files", ()):
+        try:
+            if data_root is None:
+                _fail(f"data_files({entry['id']})", "give --data-root, the title's extracted files")
+            stock = ep.find_data_file(entry, data_root)
+            if plan["delegated"]:
+                ep.transform_data_file(entry, stock)
+            elif entry["format"] == "binary":
+                rescale_binary_file(entry, stock, plan["rate"])
+        except ep.EnhancementPackageError as exc:
+            if problems is None:
+                raise
+            problems.append(str(exc))
+    return plan
+
+
+def _author_view(package: Mapping[str, Any], path: Path, exe: Executable,
+                 data_root: Path | None) -> tuple[Mapping[str, Any], dict[str, int]]:
+    """The declaration with plain digests, and the names its sites resolve with."""
+    if ep.is_published_package(package):
+        resolved: tuple[dict[str, Any], dict[str, int]] = ep.resolve_published_package(
+            package, executable=exe.elf.data, read_words_fn=exe.read_words, read_data_fn=exe.read_data,
+            data_root=data_root)
+        return resolved
+    symbols = dict(exe.symbols)
+    sidecar = path.with_suffix(".symbols.json")
+    if sidecar.is_file():
+        symbols.update(ep.load_symbol_map(sidecar))
+    return package, package_symbols(package, symbols)
+
+
+_LOADED = "the loaded value"
+
+
+def describe_rewrite(rewrite: Mapping[str, Any], stock_word: int, rate: int) -> str:
+    """One rewrite in words, for the check command."""
+    kind: str = rewrite["kind"]
+    if kind == "word":
+        old, new = stock_word & 0xFFFF, rewrite["word"] & 0xFFFF
+        if stock_word >> 26 == 0x0F:
+            return f"upper half 0x{old:04x} becomes 0x{new:04x}"
+        if stock_word >> 26 == 0:
+            return f"shift {(stock_word >> 6) & 31} becomes {(rewrite['word'] >> 6) & 31}"
+        if stock_word >> 26 in (0x0C, 0x0D):
+            return f"0x{old:04x} becomes 0x{new:04x}"
+        return f"{ep._sx16(old)} becomes {ep._sx16(new)}"
+    if kind == "set_gpr":
+        return f"float {_f32_double((stock_word & 0xFFFF) << 16):g} becomes {_f32_double(rewrite['value']):g}"
+    if kind == "gate":
+        text = f"runs on 1 update in {rewrite.get('period', 2)}"
+        if rewrite.get("phase"):
+            text += f", phase {rewrite['phase']}"
+        return text + (", and on a button press" if rewrite.get("press") else "")
+    if kind == "split":
+        return "adds " + ", ".join(str(ep._sx16(word & 0xFFFF)) for word in rewrite["words"]) + " in turn"
+    if kind.startswith("scale_") and "add" in rewrite:
+        return f"{_LOADED} times {rewrite['factor']}" + (f" plus {rewrite['add']}" if rewrite["add"] else "")
+    if kind in ("div_f_reg", "div_v_reg"):
+        return f"{_LOADED} divided by {rewrite['divisor']}"
+    if kind == "div_f_addend":
+        return f"the added value divided by {rewrite['divisor']}"
+    if kind in ("map_f_reg", "map_v_reg"):
+        return f"{rewrite['map']} spread over {rate} updates"
+    return kind.replace("_", " ")
+
+
+def _check_main(args: argparse.Namespace) -> int:
+    package = ep.load_package(args.package)
+    ep.validate_package(copy.deepcopy(package))
+    if package["schema_version"] != SCHEMA_VERSION:
+        raise ep.EnhancementPackageError("this command checks schema_version 2 packages; a build checks a "
+                                         "schema_version 1 package against its executable")
+    exe = load_executable(args.elf, args.base)
+    problems: list[str] = []
+    plan = _resolve_for_author(package, args.package, exe, args.data_root, problems)
+    for addr, site in sorted(plan["sites"].items()):
+        print(f"  {site['id']}: {site['transform']} at {site['function']}+0x{addr - site['fn_addr']:x}: "
+              f"{describe_rewrite(site['rewrite'], site['stock_words'][0], plan['rate'])}")
+    for data_site in plan["data_sites"]:
+        print(f"  {data_site['id']}: {len(data_site['data'])} bytes of data rescaled")
+    for problem in problems:
+        print(f"  PROBLEM {problem}", file=sys.stderr)
+    if problems:
+        print(f"check: FAIL: {len(problems)} problem(s) in {args.package.name}", file=sys.stderr)
+        return 1
+    if plan["boundary"] is None:
+        print("  no update boundary: nothing in this package may run on some updates only")
+    print(f"check: OK: {args.package.name}: {60 / plan['rate']:g} updates a second become 60, "
+          f"{len(plan['sites'])} rewritten word(s), {len(plan['data_sites'])} data site(s)")
+    return 0
+
+
+_AT_RE = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)(?:\+(0[xX][0-9A-Fa-f]+|[0-9]+))?\Z")
+
+
+def _write_package(path: Path, package: Mapping[str, Any]) -> None:
+    """Replace the file in one step, so a stopped write never leaves half a package."""
+    temporary = path.with_name(path.name + ".tmp")
+    temporary.write_text(json.dumps(package, indent=2) + "\n", encoding="utf-8", newline="\n")
+    os.replace(temporary, path)
+
+
+def _add_main(args: argparse.Namespace) -> int:
+    package = ep.load_package(args.package)
+    if ep.is_published_package(package):
+        raise ep.EnhancementPackageError("a published package is not edited: add the site to the private package "
+                                         "and publish that again")
+    validated = check_core_package(package)
+    match = _AT_RE.match(args.at)
+    if match is None:
+        raise ep.EnhancementPackageError(f"--at takes NAME+OFFSET, for example unit_move+0x20, got {args.at!r}")
+    name, offset = match.group(1), int(match.group(2) or "0", 0)
+    exe = load_executable(args.elf, args.base)
+    if exe.sha256 != validated["executable_sha256"]:
+        _fail("executable_sha256", f"{args.elf.name} is not the executable this package is for")
+    if args.address is not None:
+        package.setdefault("site_map", {})[name] = f"0x{args.address:08x}"
+    _, symbols = _author_view(package, args.package, exe, None)
+    if name not in symbols:
+        raise ep.EnhancementPackageError(f"no symbol map names {name!r}: give --address, where it starts")
+    start = symbols[name] + offset
+    site: dict[str, Any] = {"id": args.id}
+    if args.type is not None:
+        stock = exe.read_data(start, ep.DATA_TYPES[args.type][0] * args.count)
+        if stock is None:
+            raise ep.EnhancementPackageError(f"{args.at} is not {args.count} {args.type} value(s) of initialised data")
+        site.update(symbol=name, offset=offset, type=args.type, count=args.count,
+                    stock_digest=hashlib.sha256(stock).hexdigest())
+        key = "data_sites"
+    else:
+        words = exe.read_words(start, args.words)
+        if words is None:
+            raise ep.EnhancementPackageError(f"{args.at} is not code of {args.elf.name}")
+        site.update(function=name, insn_offset=offset, stock_digest=ep.compute_stock_words_digest(words))
+        if args.words != 1:
+            site["word_count"] = args.words
+        key = "sites"
+    site["transform"] = args.transform
+    for field in ("bound", "field_type", "gate_phase", "split", "runs_on_press", "press_flag_offset", "note"):
+        value = getattr(args, field)
+        if value is not None and value is not False:
+            site[field] = value
+    package.setdefault(key, []).append(site)
+    ep.validate_package(copy.deepcopy(package))
+    # Plan the new site by itself: a problem of an older site is the check command's to report.
+    alone = {field: value for field, value in package.items() if field not in ("data_files", "ace_parts", "data_sites")}
+    alone.update({"sites": [], key: [site]})
+    plan = _resolve_for_author(alone, args.package, exe, None, None)
+    _write_package(args.package, package)
+    for entry in plan["sites"].values():
+        print(f"add: {args.id}: {describe_rewrite(entry['rewrite'], entry['stock_words'][0], plan['rate'])}")
+    print(f"add: wrote {args.id} to {args.package.name}")
+    return 0
+
+
+def draft_package(words: Mapping[int, int], imports: Mapping[int, int], *, function_starts: Sequence[int] = (),
+                  package_id: str, title_id: str, executable_sha256: str, game_version: str,
+                  interval: int | None = None) -> tuple[dict[str, Any], list[str]]:
+    """A version-2 package with an executable's frame-pacing waits, for any stock interval, and
+    what the author should look at. It holds none of the title's own frame-counted constants."""
+    draft = ep.draft_timing_package(words, imports, function_starts=function_starts,
+                                    stock_intervals=range(2, STOCK_INTERVAL_MAX + 1))
+    review = [f"{wait['api']} called at 0x{wait['call']:08x}: no transform rewrites this wait"
+              for wait in draft["unexplained_waits"]]
+    pacing = draft["pacing_sites"]
+    # A counter no VBLANK handler counts is more likely something else, unless nothing better is there.
+    sure = [site for site in pacing if site["kind"] != "vblank_counter_poll" or site["handler_registered"]]
+    if sure:
+        review += [f"compare with {site['stock_interval']} at 0x{site['address']:08x}: its counter is not counted "
+                   "by a VBLANK handler, so it is left out" for site in pacing if site not in sure]
+        pacing = sure
+    found = sorted({site["stock_interval"] for site in pacing})
+    if not found:
+        raise ep.EnhancementPackageError("No frame-pacing wait was recognised; nothing to draft.")
+    if interval is None:
+        if len(found) != 1:
+            raise ep.EnhancementPackageError(
+                f"waits of {', '.join(map(str, found))} VBLANKs were found: choose the one the game's logic runs at "
+                "with --stock-interval")
+        interval = found[0]
+    chosen = [site for site in pacing if site["stock_interval"] == interval]
+    if not chosen:
+        raise ep.EnhancementPackageError(f"no wait of {interval} VBLANKs was found, only of "
+                                         f"{', '.join(map(str, found))}")
+    review += [f"wait of {site['stock_interval']} VBLANKs at 0x{site['address']:08x} is left out"
+               for site in pacing if site not in chosen]
+    site_map: dict[str, str] = {}
+
+    def name(fn: int) -> str:
+        label = f"draft_fn_{fn:08x}"
+        site_map[label] = f"0x{fn:08x}"
+        return label
+
+    logic_interval: dict[str, Any] = {"id": "game", "stock_interval": interval}
+    package: dict[str, Any] = {
+        "schema_version": SCHEMA_VERSION, "id": package_id, "display_name": "60 FPS game logic (draft)",
+        "version": "0.1.0", "experimental": True, "category": "timing_frame_presentation",
+        "target_title_id": title_id, "capabilities": [ep.V2_CAPABILITY], "game_version": game_version,
+        "executable_sha256": executable_sha256,
+        "logic": {"target_interval": TARGET_INTERVAL, "intervals": [logic_interval]},
+        "rng_policy": {"mode": "rescale_probability",
+                       "reason": "Draft: confirm against the title's per-update random rolls before use."},
+        "site_map": site_map,
+        "sites": [{"id": f"pacing_{i}", "function": name(site["function"]), "insn_offset": site["insn_offset"],
+                   "stock_digest": ep.compute_stock_words_digest([words[site["address"]]]),
+                   "transform": "wait_interval", "note": "Frame pacing wait."}
+                  for i, site in enumerate(chosen, 1)],
+    }
+    waits = {site["function"] for site in chosen}
+    callers = [cand["function"] for cand in draft["boundary_candidates"]
+               if cand["function"] not in waits
+               and any(ep._jal_target(call, words[call]) in waits for call in cand["calls"])]
+    if len(callers) == 1 and callers[0] in words and not _is_control(words[callers[0]], callers[0]):
+        logic_interval["boundary"] = {"function": name(callers[0]), "insn_offset": 0,
+                                      "stock_digest": ep.compute_stock_words_digest([words[callers[0]]])}
+        review.append(f"boundary 0x{callers[0]:08x}: confirm that this function runs once per logic update")
+    else:
+        review.append("boundary not chosen: the wait is called from "
+                      + (", ".join(f"0x{fn:08x}" for fn in callers) or "no direct call")
+                      + "; declare where one logic update begins before adding a gate")
+    ep.validate_package(copy.deepcopy(package))
+    return package, review
+
+
+def _draft_main(args: argparse.Namespace) -> int:
+    from analyze import exec_ranges  # noqa: PLC0415
+
+    if args.out.exists():
+        raise ep.EnhancementPackageError(f"{args.out.name} already exists; a draft never replaces a package")
+    exe = load_executable(args.elf, args.base)
+    words: dict[int, int] = {}
+    for lo, hi in exec_ranges(exe.elf):
+        raw = exe.elf.read_at_vaddr(lo, hi - lo)
+        if raw is not None:
+            words.update((lo + off, int.from_bytes(raw[off:off + 4], "little")) for off in range(0, len(raw) - 3, 4))
+    package, review = draft_package(
+        words, {addr: nid for addr, (_library, nid) in exe.stubs.items()}, function_starts=sorted(exe.symbols.values()),
+        package_id=args.id, title_id=args.title_id, executable_sha256=exe.sha256, game_version=args.game_version,
+        interval=args.stock_interval)
+    _write_package(args.out, package)
+    for line in review:
+        print(f"review: {line}")
+    interval = stock_interval(package)
+    print(f"draft: wrote {args.out.name}: {60 / interval:g} updates a second (one per {interval} VBLANKs), "
+          f"{len(package['sites'])} pacing site(s)")
+    return 0
+
+
+def _rates_main(args: argparse.Namespace, rest: Sequence[str]) -> int:
+    """Section 9.7's comparison with the stock rate the package declares."""
+    package = ep.validate_package(ep.load_package(args.package))
+    if package["category"] != "timing_frame_presentation":
+        _fail("category", "this is not a frame-rate package")
+    rate = stock_interval(check_core_package(package)) if package["schema_version"] == SCHEMA_VERSION else 2
+    result: int = ep.main(["--compare-rates", str(args.stock_csv), str(args.enhanced_csv),
+                           f"--stock-hz={60 / rate!r}", "--enhanced-hz=60", *rest])
+    return result
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Draft, extend and check a 60 FPS logic package for any stock rate.")
+    commands = parser.add_subparsers(dest="command", required=True)
+
+    def executable_options(command: argparse.ArgumentParser) -> None:
+        command.add_argument("--base", type=_hex, metavar="HEX", help="The address the build loads the executable at.")
+
+    draft = commands.add_parser("draft", help="Start a package from the frame-pacing wait of an executable.")
+    draft.add_argument("elf", type=Path, help="The decrypted executable.")
+    executable_options(draft)
+    draft.add_argument("--title-id", required=True, help="The library title_id the package targets.")
+    draft.add_argument("--out", type=Path, required=True, help="The package to write.")
+    draft.add_argument("--id", default="draft-60hz", help="Package id (default draft-60hz).")
+    draft.add_argument("--game-version", default="1.00", help="Game version (default 1.00).")
+    draft.add_argument("--stock-interval", type=int, choices=range(2, STOCK_INTERVAL_MAX + 1),
+                       help="VBLANKs per logic update, when the executable has waits of several lengths.")
+
+    add = commands.add_parser("add", help="Add one site to a private package; it is planned before it is written.")
+    add.add_argument("package", type=Path)
+    add.add_argument("--elf", type=Path, required=True, help="The decrypted executable.")
+    executable_options(add)
+    add.add_argument("--id", required=True, help="The new site's id.")
+    add.add_argument("--at", required=True, metavar="NAME+OFFSET", help="Where the site is.")
+    add.add_argument("--address", type=_hex, metavar="HEX", help="Where NAME starts, when no symbol map names it yet.")
+    add.add_argument("--transform", required=True, choices=SITE_TRANSFORMS)
+    add.add_argument("--words", type=int, default=1, choices=(1, 2), help="2 for a lui/ori float pair.")
+    add.add_argument("--type", choices=sorted(ep.DATA_TYPES), help="Add a data site of this element type.")
+    add.add_argument("--count", type=int, default=1, help="Elements of a data site.")
+    add.add_argument("--bound", choices=COUNT_BOUNDS)
+    add.add_argument("--field-type", choices=sorted(FIELD_TYPES))
+    add.add_argument("--gate-phase", type=int)
+    add.add_argument("--split", action="store_true")
+    add.add_argument("--runs-on-press", action="store_true")
+    add.add_argument("--press-flag-offset", type=int)
+    add.add_argument("--note")
+
+    check = commands.add_parser("check", help="Check every site of a package against the executable.")
+    check.add_argument("package", type=Path)
+    check.add_argument("--elf", type=Path, required=True, help="The decrypted executable.")
+    executable_options(check)
+    check.add_argument("--data-root", type=Path, help="The title's extracted files, for data_files.")
+
+    rates = commands.add_parser("rates", help="Compare a stock and an enhanced run at the package's own stock rate.",
+                                epilog="Further options are those of enhancement_package.py --compare-rates, "
+                                       "such as --event and --phase.")
+    rates.add_argument("package", type=Path)
+    rates.add_argument("stock_csv", type=Path)
+    rates.add_argument("enhanced_csv", type=Path)
+
+    args, rest = parser.parse_known_args(argv)
+    if rest and args.command != "rates":
+        parser.error(f"unrecognized arguments: {' '.join(rest)}")
+    try:
+        if args.command == "rates":
+            return _rates_main(args, rest)
+        return {"draft": _draft_main, "add": _add_main, "check": _check_main}[args.command](args)
+    except ep.EnhancementPackageError as exc:
+        print(f"{args.command}: FAIL: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

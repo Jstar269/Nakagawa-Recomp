@@ -246,6 +246,7 @@ set, so a new subpackage cannot ship undiscoverable either:
 | `title_catalog_codegen.py` | Deterministic C generator for the native public title catalog. |
 | `title_runtime_config.py` | Emit the build-local runtime title configuration consumed by the runtime. |
 | `enhancement_package.py` | Validate and verify enhancement package declarations. |
+| `timing_package.py` | Plan a 60 FPS logic package for any stock rate; draft, extend and check one against an executable. |
 | `stage_runtime_dlls.py` | Stage the host runtime library closure beside a built player or title package. |
 | `make_app_icon.py` | Draw the app icon, `assets/brand/nakagawa.ico`, from the N1 mark SVG at seven sizes; `--check` reports a stale icon. |
 | `stage_install.py` | Stage a runnable player install (bin/, source/, icon) outside the build tree and write its desktop shortcut: a Windows `.lnk`, or on Linux a per-user `.desktop` entry and icon under `$XDG_DATA_HOME`. |
@@ -500,6 +501,7 @@ in issue #317. The measured result snapshot is in
 | `test_public_title_isolation.py` | Regression suite for public and private title isolation. |
 | `test_second_title_ingest.py` | Multi-title scalability: two distinct profiles ingest through one generic path. |
 | `test_showcase.py` | Source-owned showcase art and disc-image regression checks. |
+| `test_timing_package.py` | Version 2 frame-rate packages: exact images, refusals, generated code and the author commands. |
 | `test_title_catalog.py` | Title catalog generation, drift detection and native C lookup parity. |
 | `test_title_codegen_plan.py` | Title codegen plan contract: manifest-driven spans and fail-closed policy. |
 | `test_title_codegen_synthetic.py` | A source-owned manifest uses the generic planning path, deterministically. |

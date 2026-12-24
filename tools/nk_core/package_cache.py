@@ -1311,6 +1311,9 @@ def nan_trap_enabled(environment: Mapping[str, str] | None = None) -> bool:
 
 
 AOT_ENHANCEMENT_PACKAGE_EPOCH = "aot-enhancement-package-v1"
+#: The planner epoch of a version 2 package (timing_package.TIMING_PACKAGE_EPOCH; a test compares the
+#: copies). The planner's own bytes are in no key, so a changed plan has to change this.
+AOT_TIMING_PACKAGE_EPOCH = "aot-enhancement-package-v2"
 AOT_LLVM_BACKEND_EPOCH = "aot-llvm-backend-v1"
 
 #: The sources that decide what the LLVM IR backend (#330) emits and what its IR calls:
@@ -1571,7 +1574,9 @@ def enhancement_package_options(
     except (OSError, ValueError) as exc:
         raise PackageCacheError(f"enhancement package is invalid or unreadable: {exc}") from exc
     result: dict[str, Any] = {
-        "enhancement_package_epoch": AOT_ENHANCEMENT_PACKAGE_EPOCH,
+        "enhancement_package_epoch": (
+            AOT_TIMING_PACKAGE_EPOCH if pkg_data["schema_version"] == enhancement_package.SCHEMA_VERSION_2
+            else AOT_ENHANCEMENT_PACKAGE_EPOCH),
         "enhancement_package_id": pkg_data["id"],
         "enhancement_package_sha256": enhancement_package.compute_package_digest(pkg_data),
         "enhancement_declaration_sha256_v1": declaration_fingerprint,
