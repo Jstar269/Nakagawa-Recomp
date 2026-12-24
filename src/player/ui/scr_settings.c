@@ -2421,7 +2421,8 @@ static void settings_ace(NkUi *ui, const PlayerUiSettingsModel *model, float inn
         /* The focused row scrolls into view flush with the list's edge, which would cut its
            focus ring there: keep the list's own padding between them. Only in the frames
            just after focus enters the row, as the focus graph brings it into view: after
-           that the list stays where the wheel or a drag puts it, focused row or not. */
+           that the list stays where the wheel or a drag puts it, focused row or not. A row
+           a press gave the focus waits for the release (nk_ui_pointer_held). */
         if (placed.focused_place < 0) {
             s_enhanced_pad.row = 0u;
         } else {
@@ -2435,8 +2436,12 @@ static void settings_ace(NkUi *ui, const PlayerUiSettingsModel *model, float inn
                 s_enhanced_pad.row = row;
                 s_enhanced_pad.frames = ENHANCED_PAD_FRAMES;
             }
+            if (nk_ui_pointer_held(ui) && nk_ui_scrolled_by_player(ui, list_id)) {
+                s_enhanced_pad.frames = 0;
+            }
             /* A frame before the list's first layout knows no offset and does not count. */
-            if (s_enhanced_pad.frames > 0 && nk_ui_scroll_state(ui, list_id, &state)) {
+            if (s_enhanced_pad.frames > 0 && !nk_ui_pointer_held(ui) &&
+                nk_ui_scroll_state(ui, list_id, &state)) {
                 --s_enhanced_pad.frames;
             } else {
                 state.max_offset = 0.0f;
@@ -2752,6 +2757,14 @@ static void settings_online_play_reveal_row(NkUi *ui, size_t count) {
         s_online_play_row.focused = focused;
         s_online_play_row.frames = 3;
     }
+    if (nk_ui_pointer_held(ui)) {
+        /* The row shows once the press lets go, unless that was a drag. */
+        if (nk_ui_scrolled_by_player(ui, SET_ID_ONLINE_PLAY_LIST) ||
+            nk_ui_scrolled_by_player(ui, FLOW_ID_CARD)) {
+            s_online_play_row.frames = 0;
+        }
+        return;
+    }
     if (s_online_play_row.frames <= 0) return;
     --s_online_play_row.frames;
     if (!(focused >= PLAYER_UI_ID_ONLINE_PLAY_SERVER_BASE &&
@@ -2792,12 +2805,12 @@ static void settings_online_play_reveal_row(NkUi *ui, size_t count) {
     if (fabsf(offset - state.offset) >= 0.5f) nk_ui_scroll_to(ui, scroller, offset);
 }
 
-/* At rest the list's top edge lies on an item's top: an item the edge would cut is drawn blank
-   (settings_online_play_cut), which would leave a gap there. Once the wheel, a drag or focus
-   has moved the list, it is moved on to the nearest item boundary: up to show the cut item
-   whole, unless that would push the focused control past the foot, else down past it. Scrolled
-   to its end it stays there, where the last item rests whole on the foot. `items` are the ids
-   of everything the list holds, in any order. */
+/* At rest, with no pointer holding it, the list's top edge lies on an item's top: an item the
+   edge would cut is drawn blank (settings_online_play_cut), which would leave a gap there. Once
+   the wheel, a drag or focus has moved the list, it is moved on to the nearest item boundary: up
+   to show the cut item whole, unless that would push the focused control past the foot, else
+   down past it. Scrolled to its end it stays there, where the last item rests whole on the foot.
+   `items` are the ids of everything the list holds, in any order. */
 static void settings_online_play_snap(NkUi *ui, const NkUiId *items, size_t count) {
     const NkUiId focused = nk_ui_focused(ui);
     NkUiScrollState state;
@@ -2806,7 +2819,7 @@ static void settings_online_play_snap(NkUi *ui, const NkUiId *items, size_t coun
     NkUiRect mark;
     float top;
     float offset;
-    if (s_online_play_row.frames > 0 || nk_ui_scroll_in_motion(ui) ||
+    if (s_online_play_row.frames > 0 || nk_ui_scroll_in_motion(ui) || nk_ui_pointer_held(ui) ||
         !nk_ui_scroll_state(ui, SET_ID_ONLINE_PLAY_LIST, &state) || state.max_offset <= 0.5f ||
         state.offset >= state.max_offset - 0.5f ||
         !nk_ui_element_rect(ui, SET_ID_ONLINE_PLAY_LIST, &view)) {

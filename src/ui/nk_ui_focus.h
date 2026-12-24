@@ -145,6 +145,10 @@ bool nk_ui_focus_set(NkUiFocusGraph *graph, NkUiId id);
 /* nk_ui_focus_set for a pointer press or release on id: only id is scrolled into view, not the
    context it names, which would move id from under the pointer and lose the click. */
 bool nk_ui_focus_press(NkUiFocusGraph *graph, NkUiId id);
+/* nk_ui_focus_press for a pointer that goes down on id and is still held: focuses it and scrolls
+   nothing, or an id its container cuts would leave the pointer before the release. Whoever
+   calls it brings id into view with nk_ui_focus_press once the pointer is let go. */
+bool nk_ui_focus_hold(NkUiFocusGraph *graph, NkUiId id);
 /* Directional move within the active scope. Returns the newly focused id, or 0 when
    no move happened (nothing in that direction, or nothing focused). An entry its scroll
    container clips away whole is reached only from inside that container, which a control

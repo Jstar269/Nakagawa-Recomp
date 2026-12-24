@@ -11239,6 +11239,98 @@ static void test_online_play_picker_cut_row_click(void) {
     g_flow_text_size_pct = saved;
 }
 
+/* #5908: the lists that Settings > Enhanced and the server picker scroll by themselves wait while
+   the pointer is down. A press held anywhere on them stays on the control it is on, the row it
+   gave the focus shows whole once it is let go beside the list, and a slow drag, with frames in
+   which the pointer rests, goes as far as the pointer. */
+static void test_settings_lists_wait_for_the_release(void) {
+    static const struct { FlowCase which; int w; int h; float x; } pages[] = {
+        {FLOW_SETTINGS_ACE, 960, 540, 180.0f}, {FLOW_SETTINGS_ONLINE_PLAY_SERVERS, 1280, 800, 340.0f}};
+    const int saved_tab = g_enhanced_tab;
+    g_enhanced_mode_index = -1;
+    g_enhanced_tab = PLAYER_UI_ENHANCED_GROUP_PICTURE;
+    for (size_t i = 0u; i < sizeof(pages) / sizeof(pages[0]); ++i) {
+        const FlowCase which = pages[i].which;
+        const NkUiId list = i == 0u ? ENHANCED_TEST_LIST_ID(g_enhanced_tab) : ONLINE_PLAY_TEST_LIST;
+        NkUiViewport viewport = launcher_viewport(pages[i].w, pages[i].h, 1.0f);
+        NkUiScale scale = nk_ui_scale_for_viewport(&viewport);
+        NkUiScrollState state = {0.0f, 0.0f, 0.0f};
+        NkUiEvent pointer = {0};
+        NkUiRect view = {0.0f, 0.0f, 0.0f, 0.0f};
+        NkUiRect rect;
+        NkUi *ui = NULL;
+        double clock_s = 0.0;
+        int pressed = 0;
+        int cut = 0;
+        char what[160];
+        pointer.type = NK_UI_EV_POINTER;
+        for (float down = 2.0f;; down += 4.0f) {
+            NkUiId id;
+            (void)flow_case_layout(which, pages[i].w, pages[i].h, &ui);
+            CHECK(ui != NULL, "create the settings list");
+            if (ui == NULL) break;
+            (void)enhanced_more_frames(ui, which, &scale, 3, &clock_s);
+            CHECK(nk_ui_element_rect(ui, list, &view), "the list is laid out");
+            if (down >= view.h) {
+                nk_ui_destroy(ui);
+                ui = NULL;
+                break;
+            }
+            pointer.x = pages[i].x;
+            pointer.y = view.y + down;
+            pointer.down = true;
+            nk_ui_push_event(ui, &pointer);
+            (void)enhanced_more_frames(ui, which, &scale, 1, &clock_s);
+            id = nk_ui_focused(ui);
+            if (nk_ui_pressed(ui, id)) {
+                const bool whole = nk_ui_element_rect(ui, id, &rect) && rect_inside(rect, view);
+                ++pressed;
+                (void)enhanced_more_frames(ui, which, &scale, 6, &clock_s);
+                snprintf(what, sizeof(what), "page %u: a press held %.0f px down the list stays on "
+                         "its control", (unsigned)i, (double)down);
+                CHECK(nk_ui_pressed(ui, id), what);
+                pointer.x = 1.0f;
+                pointer.y = 1.0f;
+                pointer.down = false;
+                nk_ui_push_event(ui, &pointer);
+                (void)enhanced_more_frames(ui, which, &scale, 5, &clock_s);
+                if (!whole) {
+                    ++cut;
+                    snprintf(what, sizeof(what), "page %u: the cut row %.0f px down shows whole "
+                             "once let go", (unsigned)i, (double)down);
+                    CHECK(nk_ui_focused(ui) == id && nk_ui_element_rect(ui, id, &rect) &&
+                              nk_ui_element_rect(ui, list, &view) && rect_inside(rect, view), what);
+                }
+            }
+            nk_ui_destroy(ui);
+            ui = NULL;
+        }
+        CHECK(pressed > 10 && cut > 0, "the presses reach the list's rows and one its edge cuts");
+
+        (void)flow_case_layout(which, pages[i].w, pages[i].h, &ui);
+        if (ui == NULL) continue;
+        (void)enhanced_more_frames(ui, which, &scale, 3, &clock_s);
+        pointer.x = pages[i].x;
+        pointer.y = view.y + view.h - 20.0f;
+        pointer.down = true;
+        nk_ui_push_event(ui, &pointer);
+        (void)enhanced_more_frames(ui, which, &scale, 3, &clock_s);
+        CHECK(nk_ui_scroll_state(ui, list, &state) && state.max_offset > 30.0f && state.offset < 0.5f,
+              "the list has room for the drag and starts at its top");
+        for (int step = 0; step < 30; ++step) {
+            pointer.y -= 1.0f;
+            nk_ui_push_event(ui, &pointer);
+            (void)enhanced_more_frames(ui, which, &scale, 3, &clock_s);
+        }
+        (void)nk_ui_scroll_state(ui, list, &state);
+        snprintf(what, sizeof(what), "page %u: a slow drag of 30 px scrolls the list 30 px (%.1f)",
+                 (unsigned)i, (double)state.offset);
+        CHECK(fabsf(state.offset - 30.0f) < 0.5f, what);
+        nk_ui_destroy(ui);
+    }
+    g_enhanced_tab = saved_tab;
+}
+
 /* #5052: a pad reaches Port offset on the picker. With PPSSPP's list shown, Down from the own
    server's row lands on Port offset and Down again on the list's first row, and Up walks back
    the same way, both where Port offset sits beside the row and where it sits under it (a long
@@ -22204,6 +22296,7 @@ int main(int argc, char **argv) {
     test_build_cache_moved_tools_folder_is_whole();
     test_online_play_picker_rows();
     test_online_play_picker_cut_row_click();
+    test_settings_lists_wait_for_the_release();
     test_online_play_port_offset_walk();
     test_online_play_own_server_shown();
     test_online_play_list_heading_gaps();

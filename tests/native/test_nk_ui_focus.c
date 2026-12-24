@@ -1122,6 +1122,28 @@ static int test_press_leaves_the_context(void) {
     return 1;
 }
 
+/* A pointer held on a row the page's edge cuts moves nothing, now or in the layouts after it;
+   the release brings the row into view. */
+static int test_hold_scrolls_at_the_release(void) {
+    NkUiFocusGraph *g = nk_ui_focus_graph_create();
+    NkUiFocusScrollRequest r;
+    int frame;
+    CHECK(g != NULL, "create graph");
+    nested_frame(g, 100.0f, 0.0f, true);
+    CHECK(!nk_ui_focus_hold(g, 999u), "nothing to hold");
+    CHECK(nk_ui_focus_set(g, 24u) && nk_ui_focus_hold(g, 21u) && nk_ui_focus_current(g) == 21u,
+          "the press focuses the first row, its top cut by the page");
+    for (frame = 0; frame < 4; ++frame) {
+        CHECK(!nk_ui_focus_take_scroll(g, &r), "and scrolls nothing while it is held");
+        nested_frame(g, 100.0f, 0.0f, true);
+    }
+    CHECK(nk_ui_focus_press(g, 21u) && nk_ui_focus_take_scroll(g, &r) && r.scroller == 200u &&
+              r.scroll_y == 70.0f,
+          "the release shows the row whole");
+    nk_ui_focus_graph_destroy(g);
+    return 1;
+}
+
 static int test_scroll_into_view(void) {
     NkUiFocusGraph *g = nk_ui_focus_graph_create();
     NkUiFocusScrollRequest r;
@@ -2969,6 +2991,7 @@ int main(int argc, char **argv) {
         !test_pointer_only_and_named_neighbours() || !test_named_beside() ||
         !test_ragged_row() || !test_scroll_into_view() || !test_scroll_into_view_shows_the_ring() ||
         !test_focus_shows_its_context() || !test_press_leaves_the_context() ||
+        !test_hold_scrolls_at_the_release() ||
         !test_place_follows_the_layout() || !test_place_follows_a_moved_focus() ||
         !test_nested_scrollers() || !test_scroller_showing_no_control() ||
         !test_move_to_the_first_control_shows_the_top() ||

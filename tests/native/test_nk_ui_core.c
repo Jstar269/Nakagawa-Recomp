@@ -1880,6 +1880,9 @@ static int test_right_stick_scrolls(void) {
     return 1;
 }
 
+/* How many clicks the rows of the list in stick_page_frame took. */
+static int g_stick_page_clicks;
+
 /* A tab (20), a short scrolling box (32) and a scrolling page (31) that holds a scrolling list
    (30) and more buttons. */
 static void stick_page_frame(NkUi *ui) {
@@ -1902,7 +1905,9 @@ static void stick_page_frame(NkUi *ui) {
             if (!nk_ui_begin_container(ui, box[i].id, &layout, NULL)) break;
             if (box[i].id == 31u) continue; /* the list is inside the page */
             for (id = 0u; id < box[i].count; ++id) {
-                (void)nk_ui_button(ui, box[i].first + id, "Row", NK_UI_BUTTON_GROW);
+                if (nk_ui_button(ui, box[i].first + id, "Row", NK_UI_BUTTON_GROW) && i == 2) {
+                    ++g_stick_page_clicks;
+                }
             }
             nk_ui_end_container(ui);
         }
@@ -2107,6 +2112,211 @@ static int test_only_a_press_that_scrolled_is_a_drag(void) {
     push_pointer(ui, 50.0f, 48.0f, true);
     (void)glide_frame(ui, &clicks);
     CHECK(nk_ui_scrolled_by_player(ui, 30u), "a drag past the slop is the player's scrolling");
+    nk_ui_destroy(ui);
+    return 1;
+}
+
+/* A press at (x, y) held for `held` frames at the same point, let go, and what it activated. */
+static NkUiId still_click(NkUi *ui, float x, float y, int held, int *clicks) {
+    NkUiId acted = 0u;
+    NkUiId activated;
+    int frame;
+    push_pointer(ui, x, y, true);
+    for (frame = 0; frame < held; ++frame) {
+        if (glide_frame(ui, clicks) != 0u) return 0u;
+    }
+    push_pointer(ui, x, y, false);
+    for (frame = 0; frame < 3; ++frame) {
+        activated = glide_frame(ui, clicks);
+        if (activated != 0u) acted = activated;
+    }
+    return acted;
+}
+
+/* #5908: a press on a row the list's edge cuts leaves the list still until it is let go, or the
+   row would leave the pointer and the click with it. The release brings the row into view, on
+   the row or beside it; a drag does not, as the list is then where the player put it. */
+static int test_press_at_the_edge_moves_nothing(void) {
+    static const float heights[] = {1.0f, 5.0f, 9.0f, 50.0f, 91.0f, 95.0f, 99.0f};
+    static const int held[] = {1, 2, 3, 4, 12};
+    NkUiTextBackend fixed = nk_ui_text_fixed();
+    NkUiConfig config;
+    NkUi *ui;
+    int clicks = 0;
+    int offset;
+    int frame;
+    size_t h;
+    size_t k;
+    memset(&config, 0, sizeof(config));
+    config.host = NK_UI_HOST_LAUNCHER;
+    config.text = &fixed;
+    ui = nk_ui_create(&config);
+    CHECK(ui != NULL, "create edge press context");
+    set_test_window(ui);
+    for (frame = 0; frame < 3; ++frame) (void)glide_frame(ui, &clicks);
+
+    /* Row 42 shows its top 12 px at the foot of the list. */
+    push_pointer(ui, 50.0f, 94.0f, true);
+    for (frame = 0; frame < 6; ++frame) {
+        (void)glide_frame(ui, &clicks);
+        CHECK(scroll_offset(ui) == 0.0f, "the press moves nothing while it is held");
+        CHECK(nk_ui_focused(ui) == 42u && nk_ui_pressed(ui, 42u), "and shows on the row it is on");
+    }
+    push_pointer(ui, 50.0f, 94.0f, false);
+    CHECK(glide_frame(ui, &clicks) == 42u, "a click held at the edge acts on its row");
+    for (frame = 0; frame < 3; ++frame) (void)glide_frame(ui, &clicks);
+    CHECK(clicks == 1 && scroll_offset(ui) == 32.0f + NK_UI_FOCUS_RING_OUTSET,
+          "once, and then the row is whole in view");
+
+    for (offset = 0; offset <= 340; offset += 4) {
+        for (h = 0u; h < sizeof(heights) / sizeof(heights[0]); ++h) {
+            for (k = 0u; k < sizeof(held) / sizeof(held[0]); ++k) {
+                const NkUiId row = 40u + (NkUiId)(((float)offset + heights[h]) / 44.0f);
+                nk_ui_scroll_to(ui, 30u, (float)offset);
+                (void)glide_frame(ui, &clicks);
+                clicks = 0;
+                CHECK(still_click(ui, 50.0f, heights[h], held[k], &clicks) == row && clicks == 1,
+                      "a still click acts once, on the row under it, wherever the list is");
+            }
+        }
+    }
+
+    /* Let go beside the list: no click, and the row that took the focus is shown. */
+    nk_ui_scroll_to(ui, 30u, 0.0f);
+    (void)glide_frame(ui, &clicks);
+    clicks = 0;
+    push_pointer(ui, 50.0f, 94.0f, true);
+    for (frame = 0; frame < 4; ++frame) (void)glide_frame(ui, &clicks);
+    push_pointer(ui, 400.0f, 94.0f, false);
+    for (frame = 0; frame < 3; ++frame) (void)glide_frame(ui, &clicks);
+    CHECK(clicks == 0 && nk_ui_focused(ui) == 42u &&
+              scroll_offset(ui) == 32.0f + NK_UI_FOCUS_RING_OUTSET,
+          "a press let go beside its row shows the row and does no more");
+
+    /* A drag from the cut row: the list goes with the pointer and nowhere else. */
+    nk_ui_scroll_to(ui, 30u, 0.0f);
+    (void)glide_frame(ui, &clicks);
+    push_pointer(ui, 50.0f, 94.0f, true);
+    (void)glide_frame(ui, &clicks);
+    push_pointer(ui, 50.0f, 79.0f, true);
+    for (frame = 0; frame < 20; ++frame) {
+        (void)glide_frame(ui, &clicks);
+        CHECK(scroll_offset(ui) == 15.0f, "a drag puts the list where the pointer takes it");
+    }
+    push_pointer(ui, 50.0f, 79.0f, false);
+    for (frame = 0; frame < 3; ++frame) (void)glide_frame(ui, &clicks);
+    CHECK(clicks == 0 && scroll_offset(ui) == 15.0f, "and it stays there when let go");
+
+    /* A key that moves the focus during the press shows the control it reaches. */
+    nk_ui_scroll_to(ui, 30u, 0.0f);
+    (void)glide_frame(ui, &clicks);
+    push_pointer(ui, 50.0f, 94.0f, true);
+    (void)glide_frame(ui, &clicks);
+    push_nav(ui, NK_UI_DIR_DOWN);
+    for (frame = 0; frame < 3; ++frame) (void)glide_frame(ui, &clicks);
+    CHECK(nk_ui_focused(ui) == 43u && scroll_offset(ui) == 76.0f + NK_UI_FOCUS_RING_OUTSET,
+          "a key during the press scrolls to the row it reaches");
+    nk_ui_destroy(ui);
+    return 1;
+}
+
+/* A drag counts from where the pointer went down, whatever fell between two frames. */
+static int test_drag_starts_at_its_press(void) {
+    NkUiTextBackend fixed = nk_ui_text_fixed();
+    NkUiConfig config;
+    NkUi *ui;
+    int clicks = 0;
+    int frame;
+    memset(&config, 0, sizeof(config));
+    config.host = NK_UI_HOST_LAUNCHER;
+    config.text = &fixed;
+    ui = nk_ui_create(&config);
+    CHECK(ui != NULL, "create drag start context");
+    set_test_window(ui);
+    for (frame = 0; frame < 3; ++frame) (void)glide_frame(ui, &clicks);
+
+    /* Pressed and moved before the first frame that saw the press. */
+    push_pointer(ui, 50.0f, 32.0f, true);
+    push_pointer(ui, 50.0f, 20.0f, true);
+    (void)glide_frame(ui, &clicks);
+    CHECK(scroll_offset(ui) == 12.0f && nk_ui_scrolled_by_player(ui, 30u),
+          "the list follows a pointer that moved in the frame of its press");
+    push_pointer(ui, 50.0f, 20.0f, false);
+    for (frame = 0; frame < 3; ++frame) (void)glide_frame(ui, &clicks);
+    CHECK(clicks == 0, "which is no click");
+
+    /* Pulled 30 px past the top, let go and pressed again between two frames: the new drag owes
+       nothing to the old one's pull. */
+    for (frame = 0; frame < 200; ++frame) (void)glide_frame(ui, &clicks);
+    nk_ui_scroll_to(ui, 30u, 0.0f);
+    (void)glide_frame(ui, &clicks);
+    push_pointer(ui, 50.0f, 20.0f, true);
+    (void)glide_frame(ui, &clicks);
+    push_pointer(ui, 50.0f, 50.0f, true);
+    (void)glide_frame(ui, &clicks);
+    CHECK(scroll_offset(ui) == 0.0f, "the list is at its top");
+    push_pointer(ui, 50.0f, 50.0f, false);
+    push_pointer(ui, 50.0f, 50.0f, true);
+    (void)glide_frame(ui, &clicks);
+    push_pointer(ui, 50.0f, 30.0f, true);
+    (void)glide_frame(ui, &clicks);
+    CHECK(scroll_offset(ui) == 20.0f, "a second press drags from where it went down");
+    nk_ui_destroy(ui);
+    return 1;
+}
+
+/* A page and the list in it that open after a screen that had the list alone: Clay keeps them in
+   the order they came, so the one it drags need not be the inner one. The rules hold for the
+   one that moves: what the page scrolls to under a held press stays, and a slide is a drag
+   exactly when it scrolled something. */
+static int test_nested_drag_follows_what_moves(void) {
+    static const float slides[] = {12.0f, -12.0f};
+    NkUiTextBackend fixed = nk_ui_text_fixed();
+    NkUiConfig config;
+    NkUi *ui;
+    NkUiRect row;
+    size_t i;
+    int frame;
+    memset(&config, 0, sizeof(config));
+    config.host = NK_UI_HOST_LAUNCHER;
+    config.text = &fixed;
+    ui = nk_ui_create(&config);
+    CHECK(ui != NULL, "create nested drag context");
+    set_test_window(ui);
+    g_scroll_now = 300.0;
+    for (frame = 0; frame < 3; ++frame) (void)draw_scroll_list(ui, NULL);
+    for (frame = 0; frame < 3; ++frame) stick_page_frame(ui);
+    CHECK(nk_ui_element_rect(ui, 41u, &row), "the list has a second row");
+    push_pointer(ui, row.x + 20.0f, row.y + 20.0f, true);
+    for (frame = 0; frame < 3; ++frame) stick_page_frame(ui);
+    nk_ui_scroll_to(ui, 31u, 10.0f);
+    for (frame = 0; frame < 3; ++frame) stick_page_frame(ui);
+    CHECK(offset_of(ui, 31u, NULL) == 10.0f, "a held pointer leaves the page where it was put");
+    push_pointer(ui, row.x + 20.0f, row.y + 20.0f, false);
+    stick_page_frame(ui);
+
+    for (i = 0u; i < sizeof(slides) / sizeof(slides[0]); ++i) {
+        float list_at;
+        float page_at;
+        bool moved;
+        nk_ui_scroll_to(ui, 31u, 0.0f);
+        nk_ui_scroll_to(ui, 30u, 40.0f);
+        for (frame = 0; frame < 3; ++frame) stick_page_frame(ui);
+        list_at = offset_of(ui, 30u, NULL);
+        page_at = offset_of(ui, 31u, NULL);
+        g_stick_page_clicks = 0;
+        CHECK(nk_ui_element_rect(ui, 41u, &row), "the row is laid out");
+        push_pointer(ui, row.x + 20.0f, row.y + 20.0f, true);
+        stick_page_frame(ui);
+        push_pointer(ui, row.x + 20.0f, row.y + 20.0f + slides[i], true);
+        stick_page_frame(ui);
+        moved = offset_of(ui, 30u, NULL) != list_at || offset_of(ui, 31u, NULL) != page_at;
+        push_pointer(ui, row.x + 20.0f, row.y + 20.0f + slides[i], false);
+        for (frame = 0; frame < 3; ++frame) stick_page_frame(ui);
+        CHECK(g_stick_page_clicks == (moved ? 0 : 1),
+              "a slide is a drag when it scrolled something and a click when it did not");
+    }
+    g_scroll_now = 37.0;
     nk_ui_destroy(ui);
     return 1;
 }
@@ -4261,6 +4471,8 @@ int main(int argc, char **argv) {
         !test_right_stick_picks_its_container() ||
         !test_held_click_is_not_a_drag() ||
         !test_only_a_press_that_scrolled_is_a_drag() ||
+        !test_press_at_the_edge_moves_nothing() || !test_drag_starts_at_its_press() ||
+        !test_nested_drag_follows_what_moves() ||
         !test_press_during_a_glide_only_stops_it() ||
         !test_draw_clips_nest() || !test_draw_text_runs_reused() ||
         !test_modal_card_floats() || !test_dialog_draws_over_page_scroll_bar() ||

@@ -859,16 +859,22 @@ static Clay__ScrollContainerDataInternal *nk_ui_clay_scroll_data(uint32_t id) {
     return NULL;
 }
 
-/* The scroll container Clay's wheel and drag go to in the current context: the innermost one
-   under the pointer. NULL for none. */
+/* The scroll container Clay's wheel and drag go to in the current context: of those under the
+   pointer, the last in Clay's own array (Clay_UpdateScrollContainers). That is the innermost
+   one, unless a container that closed left its slot to a later one. NULL for none. */
 static Clay__ScrollContainerDataInternal *nk_ui_clay_scroll_target(void) {
     Clay_ElementIdArray over = Clay_GetPointerOverIds();
-    Clay__ScrollContainerDataInternal *data = NULL;
+    Clay__ScrollContainerDataInternalArray *all =
+        &Clay_GetCurrentContext()->scrollContainerDatas;
     int32_t i;
-    for (i = over.length - 1; i >= 0 && data == NULL; --i) {
-        data = nk_ui_clay_scroll_data(over.internalArray[i].id);
+    int32_t j;
+    for (i = all->length - 1; i >= 0; --i) {
+        Clay__ScrollContainerDataInternal *data = &all->internalArray[i];
+        for (j = 0; data->layoutElement != NULL && j < over.length; ++j) {
+            if (over.internalArray[j].id == data->elementId) return data;
+        }
     }
-    return data;
+    return NULL;
 }
 
 /* y as Clay clamps a scroll position: inside the last layout's content. */
@@ -922,10 +928,12 @@ bool nk_ui_clay_press(void *opaque_clay) {
     clay->drag_y = clay->context->pointerInfo.position.y;
     clay->drag_moved = 0.0f;
     clay->dragged = false;
-    if (data != NULL && data->pointerScrollActive) {
-        /* Let go and pressed again between two updates: Clay still holds the last drag. */
-        data->scrollOrigin.y = data->scrollPosition.y;
-        data->pointerOrigin.y = clay->drag_y;
+    if (data != NULL) {
+        /* The drag starts here, not where the pointer is at the next update, nor where one let
+           go since the last update started. */
+        data->pointerScrollActive = true;
+        data->scrollOrigin = data->scrollPosition;
+        data->pointerOrigin = clay->context->pointerInfo.position;
         data->momentumTime = 0.0f;
     }
     Clay_SetCurrentContext(restore);
@@ -946,11 +954,9 @@ bool nk_ui_clay_dragged(void *opaque_clay) {
     Clay_SetCurrentContext(clay->context);
     nk_ui_clay_keep_drag(clay);
     data = nk_ui_clay_scroll_target();
-    if (data != NULL && data->elementId == clay->drag_id) {
-        const float y = clay->context->pointerInfo.position.y;
-        const float to = data->pointerScrollActive
-            ? data->scrollOrigin.y + y - data->pointerOrigin.y
-            : data->scrollPosition.y + y - clay->drag_y;
+    if (data != NULL && data->elementId == clay->drag_id && data->pointerScrollActive) {
+        const float to = data->scrollOrigin.y + clay->context->pointerInfo.position.y -
+                         data->pointerOrigin.y;
         const float moves = nk_ui_clay_scroll_clamp(data, to) -
                             nk_ui_clay_scroll_clamp(data, data->scrollPosition.y);
         clay->dragged = fabsf(clay->drag_moved + moves) > NK_UI_CLAY_DRAG_SLOP;

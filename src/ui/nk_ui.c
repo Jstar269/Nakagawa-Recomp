@@ -376,9 +376,10 @@ static void nk_ui_update_focus_from_events(NkUi *ui) {
             }
             nk_ui_consume_event(ui, i);
         } else if (event->type == NK_UI_EV_POINTER) {
-            /* A press focuses the control under it; the release activates it
-               only when it lands on the same control. A pointer that moves
-               while held sends more down events: they are a drag, never a
+            /* A press focuses the control under it and scrolls nothing; the
+               release brings it into view, and activates it only when it lands
+               on the same control. A pointer that moves while held sends more
+               down events: they are a drag, never a
                press, so a click whose first frame swapped the screen cannot
                press the control that took the old one's place. Nor does it
                when the held pointer scrolled something (nk_ui_clay_dragged),
@@ -396,7 +397,7 @@ static void nk_ui_update_focus_from_events(NkUi *ui) {
             if (press) {
                 if (nk_ui_clay_press(ui->clay)) focused = 0u;
                 ui->pointer_press_id = focused;
-                if (focused != 0u && nk_ui_focus_press(ui->focus_graph, focused)) {
+                if (focused != 0u && nk_ui_focus_hold(ui->focus_graph, focused)) {
                     nk_ui_bind_activations(ui, i, focused);
                     ui->focused = focused;
                 }
@@ -418,7 +419,13 @@ static void nk_ui_update_focus_from_events(NkUi *ui) {
                 ++i;
             } else {
                 /* Hover and drags stay separate from focus and activation. */
-                if (release) ui->pointer_press_id = 0u;
+                if (release) {
+                    /* No click, but what took the focus under the press still shows. */
+                    if (ui->pointer_press_id != 0u) {
+                        (void)nk_ui_focus_press(ui->focus_graph, ui->focused);
+                    }
+                    ui->pointer_press_id = 0u;
+                }
                 nk_ui_consume_event(ui, i);
             }
         } else if (event->type == NK_UI_EV_POINTER_LEAVE) {
@@ -2578,7 +2585,9 @@ const NkUiDrawList *nk_ui_end(NkUi *ui) {
         if (ui->focus_request == 0u) {
             /* nk_ui_focus(ui, 0): this frame's scope is entered afresh. */
             nk_ui_focus_clear(ui->focus_graph);
-        } else if (nk_ui_focus_set(ui->focus_graph, ui->focus_request)) {
+        } else if (ui->pointer_press_id != 0u
+                       ? nk_ui_focus_hold(ui->focus_graph, ui->focus_request)
+                       : nk_ui_focus_set(ui->focus_graph, ui->focus_request)) {
             ui->focused = ui->focus_request;
         }
         ui->focus_pending = false;
@@ -2785,6 +2794,10 @@ bool nk_ui_in_motion(const NkUi *ui) {
 
 bool nk_ui_hovered(const NkUi *ui, NkUiId id) {
     return ui != NULL && id != 0u && ui->hover_id == id;
+}
+
+bool nk_ui_pointer_held(const NkUi *ui) {
+    return ui != NULL && ui->pointer_down;
 }
 
 bool nk_ui_pressed(const NkUi *ui, NkUiId id) {

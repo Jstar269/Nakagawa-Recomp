@@ -189,16 +189,19 @@ A list longer than its room is a scroll container (`NkUiLayout.scroll`), scrolle
 (`Clay_UpdateScrollContainers`, every frame, with the time since the last one): a wheel notch over it moves it 48 px,
 three of its 16 px lines; a drag with the mouse held, or a finger, moves it with the pointer and a fling keeps going a
 moment. A press and a release on the same control are a click, however far the pointer went between, unless it scrolled
-something by more than 8 px: that was a drag, and no click. Where nothing can scroll, or the page is already at the end
-the pointer pulls towards, nothing moved, so the click counts: ignored, it would look like a dead button. A press on a
-list a fling still moves stops the list and does nothing else, focus included; a press elsewhere acts as ever. A drag
-goes on from where the page puts itself (focus brought into view, a new line followed), and only the pointer's own
-part, past the same 8 px, is the player's scrolling (`nk_ui_scrolled_by_player`). A control inside it that takes
-focus, by key, pad or pointer, is scrolled fully into view, by the least it takes. Where scroll containers nest (a
-list inside a page that scrolls, up to `NK_UI_FOCUS_SCROLL_DEPTH` deep) every container around the control scrolls,
-the innermost first, each to show what the one inside it shows of the control. A control can name an element around
-it, such as its card (`nk_ui_focus_shows`): focus moved to it then shows the whole element where it fits, else the
-control and as much of the element above it as fits. What lies above a page's first
+something by more than 8 px: that was a drag, and no click. The drag counts from where the pointer went down, and one
+over before a frame could show it counts by what it would have scrolled. Where nothing can scroll, or the page is
+already at the end the pointer pulls towards, nothing moved, so the click counts: ignored, it would look like a dead
+button. A press on a list a fling still moves stops the list and does nothing else, focus included; a press elsewhere
+acts as ever. A drag goes on from where the page puts itself (focus brought into view, a new line followed), and only
+the pointer's own part, past the same 8 px, is the player's scrolling (`nk_ui_scrolled_by_player`). A control inside it
+that takes focus, by key, pad or pointer, is scrolled fully into view, by the least it takes; a pointer's only when it
+is let go (and not after a drag), since a control that scrolled away under a held press would lose its click. A page
+that scrolls a list by itself, to show or to settle a row, waits for the release too (`nk_ui_pointer_held`). Where
+scroll containers nest (a list inside a page that scrolls, up to `NK_UI_FOCUS_SCROLL_DEPTH` deep) every container around
+the control scrolls, the innermost first, each to show what the one inside it shows of the control. A control can name
+an element around it, such as its card (`nk_ui_focus_shows`): focus moved to it then shows the whole element where it
+fits, else the control and as much of the element above it as fits. What lies above a page's first
 control takes no focus, so a move or Tab to that control shows the page's top with it when both fit, and Up from there,
 whether it leaves the page or finds nothing, scrolls the page to its top (#5337). A click shows the control alone, so
 it stays under the pointer. A move is judged on the layout

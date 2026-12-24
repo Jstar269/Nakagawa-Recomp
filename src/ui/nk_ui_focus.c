@@ -874,6 +874,15 @@ bool nk_ui_focus_press(NkUiFocusGraph *graph, NkUiId id) {
     return nk_ui_focus_take(graph, id, 0u);
 }
 
+bool nk_ui_focus_hold(NkUiFocusGraph *graph, NkUiId id) {
+    if (!nk_ui_focus_press(graph, id)) {
+        return false;
+    }
+    graph->scroll_count = 0u;
+    graph->reveal_frames = 0;
+    return true;
+}
+
 bool nk_ui_focus_owns_horizontal(const NkUiFocusGraph *graph) {
     long cur;
     if (graph == NULL) {
