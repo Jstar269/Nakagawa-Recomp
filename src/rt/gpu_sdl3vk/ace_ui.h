@@ -102,7 +102,7 @@ typedef struct {
      * window exactly where a finger presses it, translucent, a zone a finger holds brighter, the
      * face buttons' symbols, the D-pad's arrows, L, R, Select and Start named, and the stick's
      * knob where the stick is. The presenter gives it (sdl3vk_touch_pad_view) only while
-     * fingers reach the game and no controller is open. */
+     * fingers reach the game and no controller was used last. */
     const NkTouchPadView *touch_pad;
 } AceUiFrame;
 

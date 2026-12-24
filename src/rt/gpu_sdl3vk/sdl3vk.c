@@ -2864,11 +2864,11 @@ static void back_key_as_escape(SDL_Event *ev) {
  * the stick on Android only, where the in-game UI draws the pad (sdl3vk_touch_pad_view, #4211).
  * On a desktop a touchscreen or a pen does what it did before (nothing the game reads); the
  * selftests turn the routing on there to test it. The Controls profile or SR_TOUCH_PAD=0 can
- * turn the pad off on Android, routing and drawing both. While a game controller is open the
- * pad is neither drawn nor pressed: a finger held as it connects lets go, and once the last one
- * goes fingers press the pad again at once. Every finger is let go when the window stops getting the
- * touches: a focus loss, the background, the overlay or the on-screen keyboard taking the
- * input. */
+ * turn the pad off on Android, routing and drawing both. With a game controller open, what was
+ * used last decides (#5860): a button or the stick on it hides the pad, which is then neither
+ * drawn nor pressed, and a touch brings the pad back. Every finger is let go when the window
+ * stops getting the touches: a focus loss, the background, the overlay or the on-screen
+ * keyboard taking the input. */
 #if defined(__ANDROID__)
 #define SDL3VK_TOUCH_ROUTED_DEFAULT 1
 #else
@@ -2880,21 +2880,78 @@ static NkTouchControls s_touch;
 /* Test seam, set only by the touch selftest: a window of this many pixels, with the pad in
  * `area`, stands in for the real window and its safe area while w is above 0. */
 static struct { float w, h; NkTouchArea area; } s_touch_test_window;
-/* Whether the open gamepad is a game controller, which takes over from the touch pad (#4211). */
+/* Whether the open gamepad is a game controller, and whether it, not the touch pad, was used last
+ * (#4211, #5860): then the touch pad is hidden and presses nothing. */
+static int             s_touch_pad_controller;
 static int             s_touch_pad_yields;
+/* What tells a controller in use from an idle one: the pad last read and its stick then, where
+ * that stick was when a touch took over, and the buttons its axes (the triggers) held. */
+static SDL_JoystickID  s_pad_read_id;
+static uint8_t         s_pad_stick[2] = {128, 128};
+static uint8_t         s_pad_stick_rest[2] = {128, 128};
+static uint32_t        s_pad_axis_buttons;
+/* How far the stick moves, in the PSP's stick steps, before it counts as used. */
+#define PAD_STICK_USED 16
 
-/* Follows the open gamepad: a game controller turns the touch pad off, letting go of every
- * finger as it does, and its going turns the pad back on. On Android SDL also opens a keyboard
- * with arrow keys or a TV remote as a gamepad (SDL_HINT_TV_REMOTE_AS_JOYSTICK, on by default,
- * and SDLControllerManager.isDeviceSDLJoystick taking any SOURCE_DPAD device); with that hint
- * off SDL's Android joystick driver drops a device with fewer than 2 axes and no hat as "not
+/* The controller has the game now: the touch pad hides and every finger on it lets go. */
+static void touch_pad_controller_used(void) {
+    if (!s_touch_pad_controller || s_touch_pad_yields) return;
+    s_touch_pad_yields = 1;
+    nk_touch_controls_init(&s_touch);
+}
+
+/* Follows the open gamepad: a game controller that connects takes over from the touch pad, letting
+ * go of every finger as it does, and its going turns the pad back on. One that takes the place of
+ * another changes nothing. On Android SDL also opens a keyboard with arrow keys or a TV remote as
+ * a gamepad (SDL_HINT_TV_REMOTE_AS_JOYSTICK, on by default, and
+ * SDLControllerManager.isDeviceSDLJoystick taking any SOURCE_DPAD device); with that hint off
+ * SDL's Android joystick driver drops a device with fewer than 2 axes and no hat as "not
  * actually a controller". The same test here keeps the touch pad for such a device and leaves
  * it the gamepad it is, so a remote still plays as SDL makes it. */
 static void touch_pad_follow_pad(void) {
     /* The same rule picks the pad (nk_pad_is_controller), so selection and touch agree. */
-    const int yields = nk_pad_is_controller(pad_candidate(s_pad));
-    if (yields && !s_touch_pad_yields) nk_touch_controls_init(&s_touch);
-    s_touch_pad_yields = yields;
+    const int was = s_touch_pad_controller;
+    s_touch_pad_controller = nk_pad_is_controller(pad_candidate(s_pad));
+    if (!s_touch_pad_controller) s_touch_pad_yields = 0;
+    else if (!was) touch_pad_controller_used();
+}
+
+/* A finger that goes down while the controller has the game brings the touch pad back. That
+ * finger only shows it: the player could not see what was under it, and Cross, Start or Pause
+ * there would be a press nobody meant. Returns whether it did. */
+static bool touch_pad_finger_used(const SDL_TouchFingerEvent *t) {
+    if (t->touchID == SDL_MOUSE_TOUCHID || t->touchID == SDL_PEN_TOUCHID) return false;
+    if (!s_touch_pad_yields || !sdl3vk_touch_routed() || padscript_active()) return false;
+    s_touch_pad_yields = 0;
+    memcpy(s_pad_stick_rest, s_pad_stick, sizeof s_pad_stick_rest);
+    return true;
+}
+
+/* The controller's sticks and triggers, once a poll: a trigger that goes down is a use, and so is
+ * the stick, past its dead zone (`lx`, `ly` are the PSP's bytes after it), once it moves away from
+ * where it was when the touch took over. A stick that only drifts, or that something in a bag
+ * holds, stays there. Its buttons are events. */
+static void touch_pad_watch_controller(const NkInputProfile *prof, const int16_t *axes,
+                                       uint8_t lx, uint8_t ly) {
+    static const bool no_buttons[NK_HOST_BUTTON_COUNT];
+    const SDL_JoystickID id = SDL_GetGamepadID(s_pad);
+    const uint8_t stick[2] = {lx, ly};
+    uint32_t held = 0;
+    int used = 0;
+    sdl3vk_map_gamepad(prof, no_buttons, axes, &held, NULL, NULL);
+    if (id != s_pad_read_id) {   /* a pad's first reading is where it rests */
+        s_pad_read_id = id;
+        s_pad_axis_buttons = held;
+        memcpy(s_pad_stick_rest, stick, sizeof s_pad_stick_rest);
+    }
+    if (held & ~s_pad_axis_buttons) used = 1;
+    for (int i = 0; i < 2; i++) {
+        if (stick[i] == 128) s_pad_stick_rest[i] = 128;
+        if (abs((int)stick[i] - (int)s_pad_stick_rest[i]) >= PAD_STICK_USED) used = 1;
+    }
+    s_pad_axis_buttons = held;
+    memcpy(s_pad_stick, stick, sizeof s_pad_stick);
+    if (used && !s_app_background) touch_pad_controller_used();
 }
 
 int sdl3vk_touch_pad_setting(const char *value) {
@@ -2959,7 +3016,7 @@ int sdl3vk_touch_pad_view(int pixel_w, int pixel_h, NkTouchPadView *out) {
     float ww = 0.0f, wh = 0.0f;
     NkTouchArea area;
     if (!out || pixel_w <= 0 || pixel_h <= 0) return 0;
-    /* Drawn only where fingers reach the game: not with a controller to play with, nor while
+    /* Drawn only where fingers reach the game: not while a controller was used last, nor while
      * the overlay or the on-screen keyboard has the input, nor in the background. */
     if (!sdl3vk_touch_routed() || s_touch_pad_yields || s_text_claim || s_claim_sink || s_app_background)
         return 0;
@@ -2981,8 +3038,8 @@ int sdl3vk_touch_pad_view(int pixel_w, int pixel_h, NkTouchPadView *out) {
 
 /* One finger event for the touch controls. A touch SDL makes up from a mouse or a pen is not
  * a finger. A finger going down under SR_PADSCRIPT, while the on-screen keyboard has the input
- * or while a controller is open (the pad is not drawn then, #4211) is not tracked, so it is
- * neither a press now nor held later, after the controller goes too; one that goes down for
+ * or while the pad is hidden for a controller (the finger that brings it back too, #5860) is not
+ * tracked, so it is neither a press now nor held later; one that goes down for
  * the game is a press too, so a tap shorter than one poll still reaches the game. */
 static void touch_route(const SDL_TouchFingerEvent *t) {
     if (t->touchID == SDL_MOUSE_TOUCHID || t->touchID == SDL_PEN_TOUCHID) return;
@@ -3219,16 +3276,17 @@ static void poll_input_on_this_stack(void *arg) {
             break;
 #endif
         case SDL_EVENT_GAMEPAD_ADDED:
-            /* Considered even while a remote is open (#4287). A game controller that is
-             * selected takes over from the touch pad: a finger held as it connects lets go,
-             * so no touch button stays held (#4211). */
+            /* Considered even while a remote is open (#4287). A game controller that connects
+             * takes over from the touch pad: a finger held as it does lets go, so no touch
+             * button stays held (#4211). */
             pad_consider(ev.gdevice.which);
             touch_pad_follow_pad();
             break;
         case SDL_EVENT_GAMEPAD_REMOVED:
             if (s_pad && SDL_GetGamepadID(s_pad) == ev.gdevice.which) {
-                /* Remember whether this was a controller while it was still attached. The
-                 * touch flag records that classification even when touch is disabled. */
+                /* Remember whether this was a controller, and the one in use, while it was still
+                 * attached: its going pauses the game, but not a game played by touch (#5860).
+                 * Where touch is off nothing takes over from a controller. */
                 const bool lost_controller = s_touch_pad_yields;
                 SDL_CloseGamepad(s_pad); s_pad = NULL;
                 pad_rescan(ev.gdevice.which);
@@ -3255,6 +3313,13 @@ static void poll_input_on_this_stack(void *arg) {
         /* Keep pumping lifecycle and device events, but never queue background
          * presses for the game, the keyboard or an open menu. */
         if (s_app_background) continue;
+        /* What was used last, the controller or a finger, decides whether the touch pad shows
+         * (#5860), wherever the press goes. */
+        bool finger_shows_pad = false;
+        if (ev.type == SDL_EVENT_FINGER_DOWN) finger_shows_pad = touch_pad_finger_used(&ev.tfinger);
+        else if (ev.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN && s_pad &&
+                 ev.gbutton.which == SDL_GetGamepadID(s_pad))
+            touch_pad_controller_used();
         /* While the overlay has the input every event is its own; nothing reaches the game. */
         if (s_claim_sink) {
             s_claim_sink(&ev, s_claim_user);
@@ -3364,7 +3429,7 @@ static void poll_input_on_this_stack(void *arg) {
                     int cell = keyboard_cell_at(ev.tfinger.x, ev.tfinger.y);
                     if (cell >= 0) key_queue_push(SDL3VK_KEY_CELL, (uint32_t)cell);
                 }
-            } else if (sdl3vk_touch_routed()) touch_route(&ev.tfinger);
+            } else if (sdl3vk_touch_routed() && !finger_shows_pad) touch_route(&ev.tfinger);
             break;
         default: break;
         }
@@ -3410,6 +3475,11 @@ static void poll_input_on_this_stack(void *arg) {
         uint32_t pad_buttons = 0;
         const NkInputProfile *prof = padscript_active() ? NULL : sdl3vk_get_input_profile();
         sdl3vk_map_gamepad(prof, host_buttons, host_axes, &pad_buttons, &lx, &ly);
+        touch_pad_watch_controller(prof, host_axes, lx, ly);
+        /* While a finger is the stick, an idle controller's drift does not take it over. */
+        float stick_x, stick_y;
+        if (s_touch_pad_controller && nk_touch_controls_stick_centre(&s_touch, &stick_x, &stick_y))
+            lx = ly = 128;
         b |= pad_buttons;
     }
     /* The stick's keyboard keys (#1299): an axis with one of its two keys held goes
@@ -3438,8 +3508,8 @@ static void poll_input_on_this_stack(void *arg) {
     }
     /* Touch controls (#3444 stage 5, #360): the buttons every finger holds, and the touch stick
      * when the controller, the stick keys and the aim all leave the nub centred. Never under
-     * SR_PADSCRIPT, nor while a game controller is open (#4211): no finger is tracked then
-     * anyway (touch_pad_follow_pad, touch_route), so this check is a second guard by design. */
+     * SR_PADSCRIPT, nor while the pad is hidden for a controller (#4211): no finger is tracked then
+     * anyway (touch_pad_controller_used, touch_route), so this check is a second guard by design. */
     if (!padscript_active() && !s_touch_pad_yields) {
         uint32_t touch_buttons = 0;
         uint8_t touch_lx = 128, touch_ly = 128;
