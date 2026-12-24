@@ -48,7 +48,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from typing import TYPE_CHECKING, Any, Mapping
+from typing import TYPE_CHECKING, Any, Callable, Mapping
 
 # The Windows embeddable Python runtime uses a fixed ``._pth`` search path and
 # may omit the directory containing this script. Keep sibling tool imports
@@ -401,9 +401,9 @@ def _compile_steps(
     """How long the parts of ``make compile`` took, read from the times of the files it wrote.
 
     Make writes the link's object list when every object and font is there and then links, so that
-    list ends the compiling and the executable ends the link; the copy step follows. A list from an
-    earlier build means that nothing was linked. The second value says how many fonts were made
-    beside the compiling, and when the last one was ready.
+    list ends the compiling and the executable ends the link; the copy step follows, until Make
+    ends (``ended_ns``). A list from an earlier build means that nothing was linked. The second
+    value says how many fonts were made beside the compiling, and when the last one was ready.
     """
     def written(path: Path) -> int:
         try:
@@ -810,8 +810,12 @@ def _run_compile_phase(
     cwd: Path = ROOT,
     plan: PackageBuildPlan | None = None,
     make_overrides: tuple[str, ...] = (),
+    make_ended: Callable[[], None] | None = None,
 ) -> int:
-    """Run ``make compile``, reusing cached objects and counting the ones it compiles."""
+    """Run ``make compile``, reusing cached objects and counting the ones it compiles.
+
+    ``make_ended`` is called when Make has ended, before the new objects are stored in the cache.
+    """
     from nk_core import package_cache
 
     command = _make_build_command(make_executable, "compile", jobs=jobs, make_overrides=make_overrides)
@@ -875,6 +879,8 @@ def _run_compile_phase(
         )
     else:
         returncode = subprocess.run(command, cwd=cwd, env=env, check=False).returncode
+    if make_ended is not None:
+        make_ended()
     if returncode == 0 and reuse is not None:
         stored = reuse.store()
         pruned = 0
@@ -2861,6 +2867,7 @@ def build_package(
             build_environment["SYMBOL_MAP"] = snapshot
             make_overrides = (f"SYMBOL_MAP={snapshot}", f"CODEGEN_USER_ARGS={codegen_args}")
         fonts_made = "no fonts made"
+        make_ends_ns: list[int] = []
         step_ended("analysis")
         for make_target in _make_build_targets(native_only=pregenerated, aot_stage=aot_stage):
             make_began_ns = time.time_ns()
@@ -2896,6 +2903,7 @@ def build_package(
                         plan=job_plan,
                         make_overrides=make_overrides,
                         cwd=make_root,
+                        make_ended=lambda: make_ends_ns.append(time.time_ns()),
                     )
                 else:
                     returncode = subprocess.run(
@@ -2909,11 +2917,15 @@ def build_package(
                 )
             step_ended("translation" if make_target == "pipeline" else make_target)
             if make_target == "compile":
+                phase_ended_ns = time.time_ns()
+                make_ended_ns = make_ends_ns[0] if make_ends_ns else phase_ended_ns
                 parts, fonts_made = _compile_steps(
                     build_workspace, build_workspace / package_executable_name(selected_name, target),
                     make_root / build_environment.get("BUILD_ROOT", "build") / "project-font",
-                    make_began_ns, time.time_ns())
+                    make_began_ns, make_ended_ns)
                 steps.update(parts)
+                if object_cache is not None:
+                    steps["storing objects"] = max(0, phase_ended_ns - make_ended_ns) / 1e9
 
         current_input_hashes = _hash_package_inputs(
             manifest_path, game_elf, selected_modules, module_input_paths, psp_header

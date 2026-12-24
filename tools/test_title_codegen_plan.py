@@ -9,12 +9,14 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import struct
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest import mock
 
@@ -305,6 +307,9 @@ class TitleCodegenPlanTests(unittest.TestCase):
             title_codegen_plan._build_times_line({"analysis": 1.0, **measured}, note, plan),
             "PACKAGE_BUILD_TIMES: analysis 1.0 s, compile 80.0 s, link 15.0 s, copy 5.0 s, total 101.0 s; "
             "2 fonts made beside the compiling, the last after 50.5 s; 8 compile jobs (limit: max)")
+        plan = title_codegen_plan.package_build_plan(cpu_count=3, available_bytes=64 * 1024**3)
+        self.assertTrue(title_codegen_plan._build_times_line(measured, note, plan).endswith(
+            "; 3 compile jobs (limit: cpu)"))
 
     def test_package_build_jobs_follow_memory_and_cpus(self) -> None:
         gib = 1024**3
@@ -1216,7 +1221,7 @@ class TitleCodegenPlanTests(unittest.TestCase):
                 "codegen": "synthetic-codegen",
             }
 
-            def fake_compile(_make_executable, *, build_dir, **_kwargs):
+            def fake_compile(_make_executable, *, build_dir, make_ended, **_kwargs):
                 build = Path(build_dir)
                 (build / "libsynthetic.so").write_bytes(b"synthetic Android library")
                 (build / "synthetic_image.bin").write_bytes(b"synthetic image")
@@ -1225,6 +1230,8 @@ class TitleCodegenPlanTests(unittest.TestCase):
                 (build / "synthetic_recomp_stubs.txt").write_text("", encoding="ascii")
                 (build / "synthetic_recomp_opt.mk").write_text("# synthetic\n", encoding="ascii")
                 (build / "synthetic.map").write_text("synthetic map\n", encoding="ascii")
+                make_ended()
+                time.sleep(0.3)  # The new objects are stored in the cache after Make.
                 return 0
 
             # An Android build links the APK's libSDL3.so from ANDROID_SDL3_LIBDIR, and its
@@ -1236,6 +1243,7 @@ class TitleCodegenPlanTests(unittest.TestCase):
                 "CC": "android-clang",
                 "ANDROID_SDL3_LIBDIR": str(sdl3),
                 title_codegen_plan.COMPILE_PROGRESS_FILE_ENV: str(root / "progress.jsonl"),
+                package_cache.OBJECT_CACHE_DIR_ENV: str(root / "objects"),
             }), \
                     mock.patch.object(title_codegen_plan, "_make_input_images",
                                       return_value=([], {}, [], [])), \
@@ -1276,8 +1284,10 @@ class TitleCodegenPlanTests(unittest.TestCase):
                         make_command="make",
                         target="android",
                     )
-            self.assertRegex(output.getvalue(), r"(?m)^PACKAGE_BUILD_TIMES: analysis \S+ s, compile \S+ s, "
-                             r"checking \S+ s, total \S+ s; .*; \d+ compile jobs \(limit: \w+\)$")
+            times = re.search(r"(?m)^PACKAGE_BUILD_TIMES: analysis \S+ s, compile \S+ s, storing objects (\S+) s, "
+                              r"checking \S+ s, total \S+ s; .*; \d+ compile jobs \(limit: \w+\)$", output.getvalue())
+            assert times is not None, output.getvalue()
+            self.assertGreaterEqual(float(times[1]), 0.3)
             self.assertEqual(package["executable"]["path"], "libsynthetic.so")
             # #3957 hosted Android run: the notices treat the linked title library as the
             # project's output, which the real notice step then accepts without a third-party record.
@@ -2386,7 +2396,7 @@ class CompileObjectReuseTests(unittest.TestCase):
         self.cache = package_cache.ObjectCache(self.root / "cache")
 
     def compile(self, build: str, opt: str = "-O0", *, extra: str = "",
-                library_cache=None, jobs: int = 2) -> tuple[int, str]:
+                library_cache=None, jobs: int = 2, make_ended=None) -> tuple[int, str]:
         build_dir = (self.root / build).as_posix()
         env = dict(self.sh_env, BUILD_DIR=build_dir, OPT=opt,
                    EXTRA=f"{build_dir}/{extra}" if extra else "")
@@ -2401,8 +2411,26 @@ class CompileObjectReuseTests(unittest.TestCase):
                 library_cache=library_cache,
                 build_dir=env["BUILD_DIR"],
                 cwd=self.root,
+                make_ended=make_ended,
             )
         return returncode, output.getvalue()
+
+    def test_make_has_ended_before_the_objects_are_stored(self) -> None:
+        """#4265: the time to store them is not the time of Make's last step."""
+        events: list[str] = []
+        store = title_codegen_plan.CompiledObjectReuse.store
+
+        def recorded_store(reuse) -> int:
+            events.append("store")
+            return store(reuse)
+
+        def make_ended() -> None:
+            events.append("linked" if (self.root / "one" / "out.txt").is_file() else "not linked")
+
+        with mock.patch.object(title_codegen_plan.CompiledObjectReuse, "store", recorded_store):
+            returncode, log = self.compile("one", make_ended=make_ended)
+        self.assertEqual(returncode, 0, log)
+        self.assertEqual(events, ["linked", "store"])
 
     def test_a_fresh_build_folder_reuses_every_unchanged_object(self) -> None:
         returncode, log = self.compile("one")

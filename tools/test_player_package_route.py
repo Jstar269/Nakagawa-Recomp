@@ -3601,7 +3601,8 @@ class TestPlayerPackageRoute(unittest.TestCase):
     def assert_step_times(self, build_log: str) -> None:
         """#4265: the log of one build says where its time went and what bound its jobs."""
         self.assertRegex(build_log, r"(?m)^PACKAGE_BUILD_TIMES: analysis \S+ s, translation \S+ s, "
-                                    r"compile \S+ s, link \S+ s, copy \S+ s, checking \S+ s, total \S+ s; "
+                                    r"compile \S+ s, link \S+ s, copy \S+ s, storing objects \S+ s, "
+                                    r"checking \S+ s, total \S+ s; "
                                     r".*fonts made.*; \d+ compile jobs \(limit: \w+\)$")
         self.assertRegex(build_log, r"(?m)^PACKAGE_CHECK_TIME: \d+\.\d s to copy, check and install the package$")
 
