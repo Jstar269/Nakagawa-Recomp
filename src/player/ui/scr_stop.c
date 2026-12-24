@@ -4,7 +4,8 @@
 /* Stop game: the same question quitting with a game running asks, in a flow
    card. KEEP PLAYING holds focus first; STOP GAME is the danger button. Below it,
    the question Back asks at the library: leave full screen, quit or CANCEL; and
-   the question before a build from the Android inbox is added. */
+   the question before a build from the Android inbox is added; and the one question about
+   newer versions (#5840). */
 
 #include "player_ui_nk.h"
 #include "nk_ui_text.h"
@@ -140,6 +141,50 @@ PlayerUiAction player_ui_screen_add_build(NkUi *ui, const PlayerUiAddBuildModel 
                              NK_UI_BUTTON_NOT_DEFAULT)) {
                 result = action(PLAYER_UI_ACTION_ADD_BUILD, 0u, PLAYER_UI_PRIMARY_NONE);
                 result.choice_index = 1;
+            }
+            nk_ui_flow_end(ui, &flow);
+        }
+    }
+    scr_flow_end(ui, "", prompts, 3u);
+    return result;
+}
+
+PlayerUiAction player_ui_screen_update_question(NkUi *ui,
+                                                const PlayerUiUpdateQuestionModel *model) {
+    static const NkUiPromptItem prompts[] = {
+        {NK_UI_PROMPT_ACT_MOVE, NK_UI_STR(STOP_PROMPT_MOVE)},
+        {NK_UI_PROMPT_ACT_CONFIRM, NK_UI_STR(STOP_PROMPT_SELECT)},
+        {NK_UI_PROMPT_ACT_BACK, NK_UI_STR(UPDATE_QUESTION_NO)}
+    };
+    PlayerUiAction result = action(PLAYER_UI_ACTION_NONE, 0u, PLAYER_UI_PRIMARY_NONE);
+    float inner;
+    if (ui == NULL || model == NULL) return result;
+    inner = scr_flow_begin(ui, model->logical_width > 80.0f ? model->logical_width : 1280.0f,
+                       model->logical_height > 80.0f ? model->logical_height : 800.0f, 640.0f);
+    if (inner <= 0.0f) return result;
+    nk_ui_text_role(ui, FLOW_ID_TITLE, NK_UI_STR(UPDATE_QUESTION_TITLE), NK_UI_TYPE_TITLE,
+                    nk_ui_theme(ui)->paper);
+    nk_ui_text_role(ui, FLOW_ID_LEAD, NK_UI_STR(UPDATE_QUESTION_BODY), NK_UI_TYPE_BODY_S,
+                    nk_ui_theme(ui)->paper);
+    {
+        NkUiFlowRow flow;
+        NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(),
+                                     NK_UI_SPACE_3);
+        row.padding_top = NK_UI_SPACE_1;
+        if (nk_ui_flow_begin(ui, &flow, FLOW_ID_ACTIONS, &row, inner)) {
+            nk_ui_flow_item(ui, &flow, nk_ui_button_width(ui, NK_UI_STR(UPDATE_QUESTION_YES),
+                                                          NK_UI_BUTTON_PRIMARY));
+            if (nk_ui_button(ui, PLAYER_UI_ID_UPDATE_QUESTION_YES, NK_UI_STR(UPDATE_QUESTION_YES),
+                             NK_UI_BUTTON_PRIMARY)) {
+                result = action(PLAYER_UI_ACTION_UPDATE_QUESTION, 0u, PLAYER_UI_PRIMARY_NONE);
+                result.choice_index = 1;
+            }
+            nk_ui_flow_item(ui, &flow, nk_ui_button_width(ui, NK_UI_STR(UPDATE_QUESTION_NO),
+                                                          NK_UI_BUTTON_NOT_DEFAULT));
+            if (nk_ui_button(ui, PLAYER_UI_ID_UPDATE_QUESTION_NO, NK_UI_STR(UPDATE_QUESTION_NO),
+                             NK_UI_BUTTON_NOT_DEFAULT)) {
+                result = action(PLAYER_UI_ACTION_UPDATE_QUESTION, 0u, PLAYER_UI_PRIMARY_NONE);
+                result.choice_index = 0;
             }
             nk_ui_flow_end(ui, &flow);
         }

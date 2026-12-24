@@ -51,7 +51,8 @@ typedef enum {
     PLAYER_UI_ROUTE_CHEATS = 12,   /* a title's cheats: each one on or off (#2639) */
     PLAYER_UI_ROUTE_ANDROID = 13,  /* a title's Build for Android (#3956, Experimental) */
     PLAYER_UI_ROUTE_LEAVE = 14,    /* Back at the library: leave full screen or quit (#5343) */
-    PLAYER_UI_ROUTE_ADD_BUILD = 15 /* "Add this game build?" before a build from the inbox */
+    PLAYER_UI_ROUTE_ADD_BUILD = 15, /* "Add this game build?" before a build from the inbox */
+    PLAYER_UI_ROUTE_UPDATE_QUESTION = 16 /* "Tell me when a newer version is out?" (#5840) */
 } PlayerUiRoute;
 
 /* The player's version: the one place it is written. The About page shows
@@ -188,6 +189,8 @@ typedef enum {
     PLAYER_UI_ACTION_QUIT,              /* the launcher to a window, or closed */
     PLAYER_UI_ACTION_ADD_BUILD,         /* the answer to "Add this game build?": .choice_index is
                                            1 for Add, 0 for Cancel */
+    PLAYER_UI_ACTION_UPDATE_QUESTION,   /* the answer to "Tell me when a newer version is out?":
+                                           .choice_index is 1 for Yes, 0 for No */
     PLAYER_UI_ACTION_CANCEL_SAVES_MOVE, /* the start card's Cancel while the saves move (#2744) */
     PLAYER_UI_ACTION_BUILD_FOR_ANDROID, /* the title page's Build for Android (#3956) */
     PLAYER_UI_ACTION_ANDROID,           /* a Build for Android dialog control; .primary carries
@@ -1547,6 +1550,8 @@ enum {
     PLAYER_UI_ID_LEAVE_QUIT = 0x4415u,
     PLAYER_UI_ID_ADD_BUILD_CANCEL = 0x4416u,
     PLAYER_UI_ID_ADD_BUILD_ADD = 0x4417u,
+    PLAYER_UI_ID_UPDATE_QUESTION_YES = 0x4418u,
+    PLAYER_UI_ID_UPDATE_QUESTION_NO = 0x4419u,
     PLAYER_UI_ID_SAVES_BACK_UP = 0x4421u,
     PLAYER_UI_ID_SAVES_ADD = 0x4422u,
     PLAYER_UI_ID_SAVES_OPEN_FOLDER = 0x4423u,
@@ -1931,6 +1936,15 @@ typedef struct {
 PlayerUiAction player_ui_screen_add_build(NkUi *ui, const PlayerUiAddBuildModel *model);
 bool player_ui_beside_flow_card(const NkUi *ui, float x, float y);
 
+/* "Tell me when a newer version is out?", once after the nickname prompt (#5840). YES holds
+   focus first; Back is NO. */
+typedef struct {
+    float logical_width;
+    float logical_height;
+} PlayerUiUpdateQuestionModel;
+
+PlayerUiAction player_ui_screen_update_question(NkUi *ui, const PlayerUiUpdateQuestionModel *model);
+
 /* Saves (#1883, #2744): back up, restore and add saves, open the save folder,
    or confirm bringing in an older player's save on a READY shared stick.
    Restore and Add back up first. Bring in publishes without overwriting. */
@@ -2261,6 +2275,8 @@ bool player_ui_nk_take_sign_in(PlayerUiNk *player, char *username, size_t userna
                                char *password, size_t password_cap);
 /* True while the nickname editor is open (#2197): the keyboard types into it in the same way. */
 bool player_ui_nk_nickname_open(const PlayerUiNk *player);
+/* True while "Tell me when a newer version is out?" is on screen (#5840). */
+bool player_ui_nk_update_question_open(const PlayerUiNk *player);
 /* True when the next UI shows the Library at the bottom of its stack (Esc
    there asks to quit, as in the existing UI). */
 bool player_ui_nk_at_library_root(const PlayerUiNk *player);

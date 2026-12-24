@@ -1552,6 +1552,10 @@ static bool player_dispatch_ui_event(PlayerApp *app, PlayerUiNk *next_ui,
         if (player_app_close_request_batch_claim(
                 close_request_handled_in_batch) &&
             player_confirm_quit(window, app)) {
+            /* Closing the window on the question about newer versions is No (#5840). */
+            if (player_ui_nk_update_question_open(next_ui)) {
+                player_app_update_question_answer(app, false);
+            }
             *running = false;
         }
         return true;
@@ -3748,6 +3752,16 @@ static void player_ui_nk_apply_action(PlayerRun *run, PlayerApp *app,
     }
     if (action->kind == PLAYER_UI_ACTION_ADD_BUILD) {
         player_app_add_build_answer(app, action->choice_index == 1);
+        return;
+    }
+    if (action->kind == PLAYER_UI_ACTION_UPDATE_QUESTION) {
+        const bool yes = action->choice_index == 1;
+        player_app_update_question_answer(app, yes);
+        /* The check at start, now. A check already made in this run keeps its result. */
+        if (yes && app->update.phase == PLAYER_UPDATE_IDLE) {
+            app->update.from_start = true;
+            player_update_start(app, PLAYER_UPDATE_JOB_CHECK);
+        }
         return;
     }
     if (action->kind == PLAYER_UI_ACTION_OPEN_BUILD_INPUT_FOLDER) {
@@ -8725,9 +8739,11 @@ static void player_apply_test_view(PlayerApp *app, const char *test_view) {
             player_app_set_view(app, VIEW_LIBRARY);
         } else if (strcmp(test_view, "library") == 0) {
             player_app_set_view(app, VIEW_LIBRARY);
-        } else if (strcmp(test_view, "nickname-prompt") == 0) {
+        } else if (strcmp(test_view, "nickname-prompt") == 0 ||
+                   strcmp(test_view, "first-start") == 0) {
             /* The library under the first-launch nickname prompt (#2197), which shows
-               while the settings have not answered it. */
+               while the settings have not answered it; first-start also asks the question
+               about newer versions after it (#5840). */
             player_app_set_view(app, VIEW_LIBRARY);
         } else if (strcmp(test_view, "experimental-library") == 0) {
             /* In-memory synthetic card for rendered UI regression; it is never
@@ -10518,12 +10534,23 @@ int main(int argc, char *argv[]) {
         player_ui_test_apply_motion(&run.ui_test, &run.app);
         /* A --screenshot, --view or scripted run shows the page it names
            (tools/capture_native_screenshots.py), so the first-launch nickname prompt
-           (#2197) stays down for it, in memory only; --view=nickname-prompt asks for it. */
-        if ((run.screenshot_path != NULL || run.test_view != NULL ||
-             player_ui_test_active(&run.ui_test)) &&
+           (#2197) stays down for it, in memory only; --view=nickname-prompt asks for it. So
+           does the question about newer versions (#5840), which --view=first-start asks for
+           after the prompt; a run without a window never asks it, nor does a player that has
+           no way to check (Android). */
+        const bool first_start =
+            run.test_view != NULL && strcmp(run.test_view, "first-start") == 0;
+        const bool named_page = run.screenshot_path != NULL || run.test_view != NULL ||
+                                player_ui_test_active(&run.ui_test);
+        if (named_page && !first_start &&
             !(run.test_view != NULL && strcmp(run.test_view, "nickname-prompt") == 0)) {
             run.app.nickname_prompt_held = true;
         }
+        run.app.update_question_held =
+            (!first_start && (named_page || run.app.launch_headless ||
+                              player_host_dialogs_hidden())) ||
+            package_builder_native_transport() == NULL ||
+            (PLAYER_UI_TEST_BUILD && getenv("NK_UI_TEST_NO_UPDATE_CHECK") != NULL);
         run.app.window_width = run.override_w;
         run.app.window_height = run.override_h;
         player_cli_notice(&cli, run.app.cli_notice, sizeof(run.app.cli_notice));

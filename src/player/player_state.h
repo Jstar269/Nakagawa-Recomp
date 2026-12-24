@@ -589,6 +589,9 @@ typedef struct {
     /* Ask GitHub for a newer version once each time the player starts. Off until
        the user turns it on (AGENTS.md section 5; the button needs no switch). */
     bool check_updates_at_start;
+    /* "Tell me when a newer version is out?" was answered, or the switch above was used
+       (#5840), so the question is asked once. Missing in a file reads as not asked. */
+    bool update_question_asked;
     /* Discord status (#2259): while a game runs, the Discord app on this PC shows its title,
        play mode and elapsed time. Off by default (owner decision 2026-11-08); it cannot be
        turned on while the build has no Discord application ID (nk_discord_available). */
@@ -1628,6 +1631,9 @@ struct PlayerApp {
        or scripted run shows the page it names. Memory only: nickname_asked and settings.json
        are left as they are. */
     bool nickname_prompt_held;
+    /* The same for the question about newer versions (#5840), also where this player cannot
+       check for updates. */
+    bool update_question_held;
     /* Why the library shows no saved games although library.json exists (a newer
      * player wrote it), or an empty string. Shown on the Library screen. */
     char library_notice[192];
@@ -3597,6 +3603,11 @@ void player_app_rebuild_banner_dismiss(PlayerApp *app);
    taken: the answer returns false and the prompt stays. */
 bool player_app_nickname_prompt_visible(const PlayerApp *app);
 bool player_app_nickname_prompt_answer(PlayerApp *app, const char *nickname);
+/* "Tell me when a newer version is out?" (#5840): asked once, on the library, after the
+   nickname prompt; not while a game or a build runs, nor when Check at start is on. Yes turns
+   Check at start on; the caller then starts the check. Anything else leaves it off. */
+bool player_app_update_question_visible(const PlayerApp *app);
+void player_app_update_question_answer(PlayerApp *app, bool yes);
 /* Settings > Nickname: saves a new nickname at once. A value nk_nickname_valid
    refuses changes nothing and returns false, so the old nickname stays. */
 bool player_app_set_nickname(PlayerApp *app, const char *nickname);

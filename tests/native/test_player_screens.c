@@ -453,7 +453,7 @@ typedef enum { FLOW_NONE = 0, FLOW_BUILD, FLOW_BUILT, FLOW_BUILD_PARTS, FLOW_CON
                 FLOW_CONTROLLER_AIM, FLOW_CONTROLLER_AIM_ON, FLOW_CONTROLLER_KEYS_AIM_ON,
                FLOW_PAGE_ACE_OFFER,
                /* The library's Back question (#5343), at its longest. */
-               FLOW_PAGE_LEAVE, FLOW_PAGE_ADD_BUILD,
+               FLOW_PAGE_LEAVE, FLOW_PAGE_ADD_BUILD, FLOW_PAGE_UPDATE_QUESTION,
 #ifdef NK_UI_PSEUDO_LAYOUT_TEST
                FLOW_PAGE_LOVE_ALL,
 #endif
@@ -1960,6 +1960,10 @@ static PlayerUiAction draw_page_case(NkUi *ui, FlowCase which) {
         add.logical_height = g_flow_height;
         return player_ui_screen_add_build(ui, &add);
     }
+    if (which == FLOW_PAGE_UPDATE_QUESTION) {
+        PlayerUiUpdateQuestionModel question = {g_flow_width, g_flow_height};
+        return player_ui_screen_update_question(ui, &question);
+    }
     if (which == FLOW_PAGE_STOP) {
         PlayerUiStopModel stop;
         memset(&stop, 0, sizeof(stop));
@@ -3300,7 +3304,7 @@ static void test_router(void) {
           !nk_ui_router_push(router, (PlayerUiRoute)0) &&
           !nk_ui_router_replace(router, (PlayerUiRoute)(PLAYER_UI_ROUTE_REMOVE + 1)) &&
           !nk_ui_router_push(router, (PlayerUiRoute)(PLAYER_UI_ROUTE_REMOVE + 1)) &&
-          !nk_ui_router_push(router, (PlayerUiRoute)(PLAYER_UI_ROUTE_ADD_BUILD + 1)),
+          !nk_ui_router_push(router, (PlayerUiRoute)(PLAYER_UI_ROUTE_UPDATE_QUESTION + 1)),
           "router refuses routes it does not draw");
     CHECK(nk_ui_router_current(router) == PLAYER_UI_ROUTE_ABOUT &&
           nk_ui_router_depth(router) == 1u, "a refused route leaves the stack alone");
@@ -15789,7 +15793,8 @@ static bool capture_text_size(const char *directory, const NkUiTextBackend *text
         {FLOW_PAGE_TITLE_ANDROID_FILE, "android-file-working", PLAYER_UI_ID_TITLE_SAVES, true},
         {FLOW_PAGE_ANDROID_READY, "android-ready", PLAYER_UI_ID_ANDROID_OPEN_FOLDER, false},
         {FLOW_PAGE_LEAVE, "leave", PLAYER_UI_ID_LEAVE_CANCEL, false},
-        {FLOW_PAGE_ADD_BUILD, "add-build", PLAYER_UI_ID_ADD_BUILD_CANCEL, false}
+        {FLOW_PAGE_ADD_BUILD, "add-build", PLAYER_UI_ID_ADD_BUILD_CANCEL, false},
+        {FLOW_PAGE_UPDATE_QUESTION, "update-question", PLAYER_UI_ID_UPDATE_QUESTION_YES, false}
     };
     SDL_Surface *surface = SDL_CreateSurface(pixel_w, pixel_h, SDL_PIXELFORMAT_RGBA32);
     SDL_Renderer *renderer = surface != NULL ? SDL_CreateSoftwareRenderer(surface) : NULL;
@@ -18877,6 +18882,65 @@ static void test_add_build_asks_first(void) {
         }
         CHECK(flow_case_text_holds(FLOW_PAGE_ADD_BUILD, sizes[i].w, sizes[i].h, FLOW_ID_LEAD, "computer."),
               "its text is there to the last word");
+    }
+    g_flow_text_size_pct = saved;
+}
+
+/* #5840: the owner's words, YES first and in focus, each button's answer; whole in small windows
+   and with big text. */
+static void test_update_question(void) {
+    static char dump[CASE_DUMP_CAP];
+    NkUiTextBackend text = screen_test_text_backend();
+    static const struct { NkUiId press; int answer; } presses[] = {
+        {0u, -1}, {0u, -1}, {PLAYER_UI_ID_UPDATE_QUESTION_YES, 1},
+        {PLAYER_UI_ID_UPDATE_QUESTION_NO, 0}};
+    NkUiConfig config = {0};
+    config.host = NK_UI_HOST_LAUNCHER;
+    config.text = &text;
+    NkUi *ui = screen_ui_create(&config);
+    CHECK(ui != NULL, "create the question about newer versions");
+    if (ui == NULL) return;
+    set_test_viewport(ui, 1280, 800);
+    for (size_t i = 0u; i < sizeof(presses) / sizeof(presses[0]); ++i) {
+        PlayerUiUpdateQuestionModel model = {1280.0f, 800.0f};
+        if (presses[i].press != 0u) {
+            NkUiEvent activate;
+            CHECK(i != 2u || nk_ui_focused(ui) == presses[i].press, "Yes has the first focus");
+            nk_ui_focus(ui, presses[i].press);
+            memset(&activate, 0, sizeof(activate));
+            activate.type = NK_UI_EV_ACTIVATE;
+            activate.down = true;
+            nk_ui_push_event(ui, &activate);
+        }
+        nk_ui_begin(ui, 0.0);
+        PlayerUiAction act = player_ui_screen_update_question(ui, &model);
+        (void)end_frame(ui);
+        (void)dump_frame(ui, dump, sizeof(dump));
+        CHECK(presses[i].answer < 0 ? act.kind == PLAYER_UI_ACTION_NONE
+                                    : act.kind == PLAYER_UI_ACTION_UPDATE_QUESTION &&
+                                          act.choice_index == presses[i].answer,
+              "only a button answers, Yes with 1 and No with 0");
+    }
+    CHECK(dump_says(dump, "Tell me when a newer version is out?"), "the question");
+    CHECK(dump_says(dump, "Nakagawa asks GitHub once each time it starts. You can change this in "
+                          "Settings > Updates."), "and what Yes does");
+    NkUiRect yes, no;
+    CHECK(nk_ui_element_rect(ui, PLAYER_UI_ID_UPDATE_QUESTION_YES, &yes) &&
+              nk_ui_element_rect(ui, PLAYER_UI_ID_UPDATE_QUESTION_NO, &no) &&
+              yes.x + yes.w <= no.x && yes.y == no.y, "Yes, then No beside it");
+    nk_ui_destroy(ui);
+    static const struct { int w, h, pct; } sizes[] = {
+        {1280, 720, 100}, {960, 540, 150}, {640, 480, 100}, {640, 480, 150}, {800, 360, 150}};
+    static const char *const labels[] = {"YES", "NO"};
+    const int saved = g_flow_text_size_pct;
+    for (size_t i = 0u; i < sizeof(sizes) / sizeof(sizes[0]); ++i) {
+        g_flow_text_size_pct = sizes[i].pct;
+        for (size_t b = 0u; b < sizeof(labels) / sizeof(labels[0]); ++b) {
+            CHECK(flow_case_scrolled_shows_whole(FLOW_PAGE_UPDATE_QUESTION, sizes[i].w, sizes[i].h,
+                                                 labels[b]), "the question's buttons are whole");
+        }
+        CHECK(flow_case_text_holds(FLOW_PAGE_UPDATE_QUESTION, sizes[i].w, sizes[i].h, FLOW_ID_LEAD,
+                                   "Updates."), "its text is there to the last word");
     }
     g_flow_text_size_pct = saved;
 }
@@ -22175,6 +22239,7 @@ int main(int argc, char **argv) {
     test_stop_game_asks_first();
     test_leave_asks_first();
     test_add_build_asks_first();
+    test_update_question();
     test_rebuild_prompt_reminder_and_banner();
     test_rebuild_choice_goldens();
     test_build_queue_screens();

@@ -27527,6 +27527,100 @@ static void test_player_nickname(void) {
     free(back);
 }
 
+/* "Tell me when a newer version is out?" (#5840): once, on the library, after the nickname
+ * prompt, for a new player and for an older version's settings, which keep every value; not
+ * while a game or a build runs or another view is open, nor when Check at start is on. */
+static void test_player_update_question(void) {
+    char sep = nk_platform_path_separator();
+    char cache_root[512], root[700], path[800];
+    PlayerApp *app = (PlayerApp *)calloc(1, sizeof(PlayerApp));
+    char *saved;
+    assert(app);
+    assert(nk_platform_get_path(NK_PATH_CACHE, cache_root, sizeof(cache_root)));
+    snprintf(root, sizeof(root), "%s%cupdate_question_probe", cache_root, sep);
+    assert(nk_platform_mkdir_p(root));
+    snprintf(path, sizeof(path), "%s%csettings.json", root, sep);
+
+    /* A new player, and one after a factory reset: no settings.json. The nickname comes first. */
+    nk_remove_utf8(path);
+    player_app_init(app);
+    (void)player_app_load_settings(app, path);
+    app->active_view = VIEW_LIBRARY;
+    assert(player_app_nickname_prompt_visible(app) && !player_app_update_question_visible(app));
+    assert(player_app_nickname_prompt_answer(app, NULL));
+    assert(player_app_update_question_visible(app));
+
+    /* An older version's file: every other value stays, and No is saved, off, and not asked again. */
+    write_text_file(path, "{\"schema_version\": 2, \"nickname\": \"Old name\", "
+                          "\"nickname_asked\": true, \"check_updates_at_start\": false, "
+                          "\"master_volume\": 37}");
+    player_app_init(app);
+    assert(player_app_load_settings(app, path) == NK_OK);
+    app->active_view = VIEW_LIBRARY;
+    assert(player_app_update_question_visible(app));
+    assert(strcmp(app->settings.nickname, "Old name") == 0 && app->settings.master_volume == 37);
+
+    /* What keeps it down, each on its own. */
+    app->active_view = VIEW_SETUP_WIZARD;
+    assert(!player_app_update_question_visible(app));
+    app->active_view = VIEW_ERROR;
+    assert(!player_app_update_question_visible(app));
+    app->active_view = VIEW_LIBRARY;
+    bool *const blockers[] = {
+        &app->is_game_running, &app->launch_pending, &app->build_session.is_building,
+        &app->rebuild_queue.active, &app->wizard.is_extracting, &app->update_question_held,
+        &app->settings_newer_schema, &app->settings_unreadable,
+        &app->settings.check_updates_at_start,
+    };
+    for (size_t i = 0u; i < sizeof(blockers) / sizeof(blockers[0]); i++) {
+        *blockers[i] = true;
+        assert(!player_app_update_question_visible(app));
+        *blockers[i] = false;
+        assert(player_app_update_question_visible(app));
+    }
+
+    player_app_update_question_answer(app, false);
+    assert(!player_app_update_question_visible(app) && !app->settings.check_updates_at_start);
+    saved = read_text_file(path);
+    assert(saved && strstr(saved, "\"update_question_asked\": true") != NULL &&
+           strstr(saved, "\"check_updates_at_start\": false") != NULL);
+    free(saved);
+    player_app_init(app);
+    assert(player_app_load_settings(app, path) == NK_OK);
+    app->active_view = VIEW_LIBRARY;
+    assert(!player_app_update_question_visible(app) && !app->settings.check_updates_at_start);
+    assert(strcmp(app->settings.nickname, "Old name") == 0 && app->settings.master_volume == 37);
+
+    /* Yes is saved too. */
+    app->settings.update_question_asked = false;
+    player_app_update_question_answer(app, true);
+    player_app_init(app);
+    assert(player_app_load_settings(app, path) == NK_OK);
+    assert(app->settings.check_updates_at_start && app->settings.update_question_asked);
+
+    /* Check at start on in an older file, then turned off in Settings: that was the answer. A
+       value that is not a boolean is no answer. */
+    write_text_file(path, "{\"schema_version\": 2, \"nickname_asked\": true, "
+                          "\"check_updates_at_start\": true, \"update_question_asked\": \"yes\"}");
+    player_app_init(app);
+    assert(player_app_load_settings(app, path) == NK_OK);
+    app->active_view = VIEW_LIBRARY;
+    assert(!app->settings.update_question_asked && !player_app_update_question_visible(app));
+    player_app_toggle_update_check_at_start(app);
+    assert(!app->settings.check_updates_at_start && !player_app_update_question_visible(app));
+
+    /* Settings that can't be saved: once in this run. */
+    app->settings.update_question_asked = false;
+    snprintf(app->settings_path, sizeof(app->settings_path), "%.500s", root);
+    assert(player_app_save_settings(app, app->settings_path) != NK_OK);
+    assert(player_app_update_question_visible(app));
+    player_app_update_question_answer(app, false);
+    assert(!player_app_update_question_visible(app));
+
+    nk_remove_utf8(path);
+    free(app);
+}
+
 /* ---- --launch-title and Add to Steam (#2152) ---- */
 
 static void steam_test_game(GameRecord *game, const char *disc, const char *name,
@@ -33411,6 +33505,7 @@ int main(int argc, char **argv) {
     test_play_mode_tess_settings();
     test_play_mode_twin_settings();
     test_player_nickname();
+    test_player_update_question();
     test_graphics_presets();
     test_graphics_preset_fsr1_refusal();
     test_graphics_preset_twin_refusal(NULL);

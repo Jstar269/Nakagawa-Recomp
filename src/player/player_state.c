@@ -1723,6 +1723,7 @@ void player_app_settings_init_default(PlayerSettings *settings) {
     settings->share_system_libraries = true;
     settings->build_speed = PACKAGE_BUILD_SPEED_BALANCED;
     settings->check_updates_at_start = false;
+    settings->update_question_asked = false;
     settings->discord_presence = false;
     settings->achievements_enabled = false;
     settings->download_cover_art = false;
@@ -2566,6 +2567,11 @@ NkResult player_app_load_settings(PlayerApp *app, const char *file_path) {
     if (update_node && nk_json_get_bool(update_node, &update_val)) {
         app->settings.check_updates_at_start = update_val;
     }
+    NkJsonNode *update_asked_node = nk_json_obj_get(root, "update_question_asked");
+    bool update_asked_val = false;
+    if (update_asked_node && nk_json_get_bool(update_asked_node, &update_asked_val)) {
+        app->settings.update_question_asked = update_asked_val;
+    }
 
     /* Discord status: off unless the file says true. A build without a Discord application
        ID keeps the stored choice but never acts on it (player_app_discord_tick). */
@@ -2987,6 +2993,8 @@ NkResult player_app_save_settings(const PlayerApp *app, const char *file_path) {
             package_build_speed_key(app->settings.build_speed));
     fprintf(f, "  \"check_updates_at_start\": %s,\n",
             app->settings.check_updates_at_start ? "true" : "false");
+    fprintf(f, "  \"update_question_asked\": %s,\n",
+            app->settings.update_question_asked ? "true" : "false");
     fprintf(f, "  \"discord_presence\": %s,\n",
             app->settings.discord_presence ? "true" : "false");
     fprintf(f, "  \"achievements_enabled\": %s,\n",
@@ -4876,6 +4884,7 @@ void player_app_enhanced_page_cycle_part(PlayerApp *app, int part) {
 void player_app_toggle_update_check_at_start(PlayerApp *app) {
     if (!app) return;
     app->settings.check_updates_at_start = !app->settings.check_updates_at_start;
+    app->settings.update_question_asked = true;
     player_dev_log_add(app, "settings", "check for updates at start %s",
                        app->settings.check_updates_at_start ? "on" : "off");
     maybe_persist_settings(app);
@@ -21178,6 +21187,25 @@ bool player_app_nickname_prompt_answer(PlayerApp *app, const char *nickname) {
     player_dev_log_add(app, "settings", "nickname prompt answered: %s", nickname ? "Save" : "Skip");
     maybe_persist_settings(app);
     return true;
+}
+
+bool player_app_update_question_visible(const PlayerApp *app) {
+    return app && !app->settings.update_question_asked &&
+           !app->settings.check_updates_at_start && !app->update_question_held &&
+           !app->settings_newer_schema && !app->settings_unreadable &&
+           !player_app_nickname_prompt_visible(app) &&
+           player_view_shows_library(app->active_view) &&
+           !app->is_game_running && !app->launch_pending && !app->build_session.is_building &&
+           !player_rebuild_queue_running(app) && !app->wizard.is_extracting;
+}
+
+void player_app_update_question_answer(PlayerApp *app, bool yes) {
+    if (!app) return;
+    app->settings.update_question_asked = true;
+    if (yes) app->settings.check_updates_at_start = true;
+    player_dev_log_add(app, "settings", "question about newer versions answered: %s",
+                       yes ? "Yes" : "No");
+    maybe_persist_settings(app);
 }
 
 bool player_app_set_nickname(PlayerApp *app, const char *nickname) {

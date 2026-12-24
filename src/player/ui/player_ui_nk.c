@@ -423,6 +423,9 @@ struct PlayerUiNk {
     bool add_build_focus_pending;
     bool pointer_down;
     bool add_build_press_beside;
+    /* "Tell me when a newer version is out?" (PLAYER_UI_ROUTE_UPDATE_QUESTION) is open; Back
+       closing it is No. */
+    bool update_question_pushed;
     /* The older-build prompt or launch reminder (PLAYER_UI_ROUTE_REBUILD) is
        open; Back closing it answers with the second choice. */
     bool rebuild_pushed;
@@ -4012,6 +4015,10 @@ bool player_ui_nk_take_sign_in(PlayerUiNk *player, char *username, size_t userna
                                                     password, password_cap);
 }
 
+bool player_ui_nk_update_question_open(const PlayerUiNk *player) {
+    return player != NULL && player->ready && player->update_question_pushed;
+}
+
 bool player_ui_nk_nickname_open(const PlayerUiNk *player) {
     return player != NULL && player->ready && player->nickname_open;
 }
@@ -5857,6 +5864,34 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
         }
         route = nk_ui_router_current(player->router);
     }
+    /* The question about newer versions (#5840) follows player_state the same way, over the
+       library only. Another view, a game or a build takes it down unanswered. */
+    const bool update_question = player_app_update_question_visible(app);
+    if (player->update_question_pushed && route != PLAYER_UI_ROUTE_UPDATE_QUESTION) {
+        player->update_question_pushed = false;
+        if (update_question) {
+            rebuild_answer.kind = PLAYER_UI_ACTION_UPDATE_QUESTION;
+            rebuild_answer.choice_index = 0;
+        }
+    } else if (update_question && route == PLAYER_UI_ROUTE_LIBRARY &&
+               !player_ui_nk_find_open(player)) {
+        nk_ui_router_set_focus(player->router, nk_ui_focused(player->ui));
+        if (nk_ui_router_push(player->router, PLAYER_UI_ROUTE_UPDATE_QUESTION)) {
+            /* A press made before the question was drawn does not answer it. */
+            nk_ui_drop_input(player->ui);
+            nk_ui_focus(player->ui, PLAYER_UI_ID_UPDATE_QUESTION_YES);
+            player->update_question_pushed = true;
+            route = PLAYER_UI_ROUTE_UPDATE_QUESTION;
+        }
+    } else if (!update_question && route == PLAYER_UI_ROUTE_UPDATE_QUESTION) {
+        (void)nk_ui_router_pop(player->router);
+        /* The focus of a view over the library is that view's own. */
+        if (player_ui_nk_flow_view(app->active_view)) {
+            (void)nk_ui_router_take_focus_restore(player->router);
+        }
+        player->update_question_pushed = false;
+        route = nk_ui_router_current(player->router);
+    }
     if (route != PLAYER_UI_ROUTE_TITLE || player_ui_nk_flow_view(app->active_view)) {
         player->ace_offer_disc[0] = '\0';
         player->ace_build.disc_id[0] = '\0';
@@ -6717,6 +6752,18 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             if (out_action != NULL) *out_action = action;
             (void)nk_ui_router_pop(player->router);
             player->add_build_pushed = false;
+            action.kind = PLAYER_UI_ACTION_NONE;
+        }
+    } else if (route == PLAYER_UI_ROUTE_UPDATE_QUESTION) {
+        PlayerUiUpdateQuestionModel model;
+        memset(&model, 0, sizeof(model));
+        model.logical_width = scale.logical_w;
+        model.logical_height = scale.logical_h;
+        action = player_ui_screen_update_question(player->ui, &model);
+        if (action.kind == PLAYER_UI_ACTION_UPDATE_QUESTION) {
+            if (out_action != NULL) *out_action = action;
+            (void)nk_ui_router_pop(player->router);
+            player->update_question_pushed = false;
             action.kind = PLAYER_UI_ACTION_NONE;
         }
     } else if (route == PLAYER_UI_ROUTE_REMOVE) {
