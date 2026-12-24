@@ -5316,6 +5316,11 @@ void player_app_set_online_play(PlayerApp *app, bool on) {
     maybe_persist_settings(app);
 }
 
+bool player_app_online_counts_allowed(const PlayerApp *app) {
+    return app != NULL && app->online_play_list_downloadable &&
+           player_app_online_play_consented(&app->settings);
+}
+
 bool player_app_online_play_ask_again(PlayerApp *app) {
     if (!app || !app->online_play_ask_again) return false;
     return player_app_open_online_play_card(app, app->settings.online_play_server);
