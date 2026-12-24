@@ -139,6 +139,11 @@ bool nk_launch_runtime_reads_wide_shape(const char *executable_path) {
     return launch_runtime_names(executable_path, "wide" "shape");
 }
 
+/* The runtime's own start line for the part (src/rt/ace.c): the key's name alone is too common a word. */
+bool nk_launch_runtime_reads_smooth_lines(const char *executable_path) {
+    return launch_runtime_names(executable_path, "ACE_MODE: lines " "smooth");
+}
+
 /* The cheat file a launch with cheats on names (#2639): the one the session names, else
    <user_data_root>/cheats/<DISC>.ini with the disc ID as the package folders spell it
    (ULUS12345), or, when that file does not exist, <user_data_root>/cheats/cheat.db if that

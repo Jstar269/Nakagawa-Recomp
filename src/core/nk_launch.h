@@ -470,6 +470,8 @@ bool nk_launch_runtime_reads_cheat_choices(const char *executable_path);
 /* The same for the picture shape on the SR_ACE line (wideshape=, #4966): a runtime built before it
  * refuses the whole line, so its game would run with no Enhanced option at all (#5727). */
 bool nk_launch_runtime_reads_wide_shape(const char *executable_path);
+/* The same for smooth lines (lines=, contract 11.3.14). */
+bool nk_launch_runtime_reads_smooth_lines(const char *executable_path);
 /* The cheat file a launch with cheats on reads for a title when the session names none:
  * <user_data_root>/cheats/<DISC>.ini, or cheats/cheat.db when the title has no file of its own
  * and a database is there. The path of the title's own file is given when neither exists.

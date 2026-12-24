@@ -118,7 +118,8 @@ static const EnhancedWords k_enhanced_words[PLAYER_PART_COUNT] = {
     [PLAYER_PART_TEXSCALE] = ENHANCED_WORDS(k_enhanced_texscale_labels),
     [PLAYER_PART_SMART2D] = ENHANCED_WORDS(k_enhanced_switch_labels),
     [PLAYER_PART_DEPTH] = ENHANCED_WORDS(k_enhanced_switch_labels),
-    [PLAYER_PART_WIDE_SHAPE] = ENHANCED_WORDS(k_enhanced_wideshape_labels)};
+    [PLAYER_PART_WIDE_SHAPE] = ENHANCED_WORDS(k_enhanced_wideshape_labels),
+    [PLAYER_PART_LINES] = ENHANCED_WORDS(k_enhanced_switch_labels)};
 #undef ENHANCED_WORDS
 /* The most words any part has, for the stays-put test's steps. */
 enum { ENHANCED_MAX_WORDS = 6 };
@@ -774,7 +775,7 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
             settings.enhanced_rows[i].tag =
                 part == PLAYER_PART_CULL || part == PLAYER_PART_STICK ||
                 part == PLAYER_PART_PAD ||
-                part == PLAYER_PART_SHADOW ? "Ace only" : NULL;
+                part == PLAYER_PART_SHADOW || part == PLAYER_PART_LINES ? "Ace only" : NULL;
             /* As player_enhanced_part_experimental names them (test_player_state.c pins it). */
             settings.enhanced_rows[i].experimental =
                 part == PLAYER_PART_LOAD || part == PLAYER_PART_TEXPACK;
@@ -4718,9 +4719,9 @@ static const struct {
     {"SOUND", 2, {PLAYER_PART_SAS, PLAYER_PART_PEAK}},
     {"CONTROLS", 1, {PLAYER_PART_STICK}},
     {"ON-SCREEN", 2, {PLAYER_PART_READOUT, PLAYER_PART_NOTICE}},
-    {"ADVANCED", 5,
+    {"ADVANCED", 6,
      {PLAYER_PART_TESS, PLAYER_PART_CULL, PLAYER_PART_LOAD, PLAYER_PART_PAD,
-      PLAYER_PART_SHADOW}}};
+      PLAYER_PART_SHADOW, PLAYER_PART_LINES}}};
 
 /* The tab a part is on, by that table; -1 for a part on none. */
 static int enhanced_tab_of(int part) {
@@ -5568,7 +5569,8 @@ static void test_settings_pages(void) {
               PLAYER_UI_ID_ENHANCED_PART(PLAYER_PART_SMART2D) == 0x4687u &&
               PLAYER_UI_ID_ENHANCED_PART(PLAYER_PART_DEPTH) == 0x4688u &&
               PLAYER_UI_ID_ENHANCED_PART(PLAYER_PART_WIDE_SHAPE) == 0x4689u &&
-              PLAYER_PART_COUNT >= 23,
+              PLAYER_UI_ID_ENHANCED_PART(PLAYER_PART_LINES) == 0x468Au &&
+              PLAYER_PART_COUNT >= 24,
           "the part rows' ids: 13 in the first range, the rest in the second, in part order");
     /* Every part's row, on the tab that shows it: the select button steps the part, Left and
        Right set the value before and after the one marked, and a click on a value sets that

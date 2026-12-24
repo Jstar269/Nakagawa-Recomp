@@ -22474,7 +22474,7 @@ static void test_play_mode_settings(void) {
                                       "\"smooth\": \"off\", \"sas\": \"off\", "
                                       "\"tess\": \"off\", \"cull\": \"off\", \"upscale\": \"off\", "
                                       "\"stick\": \"off\", \"load\": \"off\", \"twin\": \"off\", \"ssaa\": \"off\", "
-                                      "\"mips\": \"off\", \"texpack\": \"off\", \"pad\": \"off\", \"shadow\": \"off\", \"peak\": \"off\", \"texscale\": \"off\", \"smart2d\": \"off\", \"depth\": \"off\", \"wideshape\": \"adaptive\"},") != NULL);
+                                      "\"mips\": \"off\", \"texpack\": \"off\", \"pad\": \"off\", \"shadow\": \"off\", \"peak\": \"off\", \"texscale\": \"off\", \"smart2d\": \"off\", \"depth\": \"off\", \"wideshape\": \"adaptive\", \"lines\": \"off\"},") != NULL);
         assert(strstr(saved, "\"TEST90001\": {\"mode\": \"library\", \"af\": \"8\", "
                              "\"notice\": \"off\"}") != NULL);
         assert(strstr(saved, "\"TEST90002\": {\"mode\": \"library\", \"logic_60\": \"off\"}")
@@ -22839,7 +22839,7 @@ static void test_play_mode_sas_settings(void) {
         assert(saved && strstr(saved, "\"smooth\": \"off\", \"sas\": \"sinc\", "
                                       "\"tess\": \"off\", \"cull\": \"off\", \"upscale\": \"off\", "
                                       "\"stick\": \"off\", \"load\": \"off\", \"twin\": \"off\", \"ssaa\": \"off\", "
-                                      "\"mips\": \"off\", \"texpack\": \"off\", \"pad\": \"off\", \"shadow\": \"off\", \"peak\": \"off\", \"texscale\": \"off\", \"smart2d\": \"off\", \"depth\": \"off\", \"wideshape\": \"adaptive\"}") != NULL);
+                                      "\"mips\": \"off\", \"texpack\": \"off\", \"pad\": \"off\", \"shadow\": \"off\", \"peak\": \"off\", \"texscale\": \"off\", \"smart2d\": \"off\", \"depth\": \"off\", \"wideshape\": \"adaptive\", \"lines\": \"off\"}") != NULL);
         assert(strstr(saved, "\"TEST92001\": {\"mode\": \"library\", \"sas\": \"off\"}") != NULL);
         free(saved);
     }
@@ -22867,7 +22867,7 @@ static void test_play_mode_sas_settings(void) {
         assert(saved && strstr(saved, "\"smooth\": \"off\", \"sas\": \"off\", "
                                       "\"tess\": \"off\", \"cull\": \"off\", \"upscale\": \"off\", "
                                       "\"stick\": \"off\", \"load\": \"off\", \"twin\": \"off\", \"ssaa\": \"off\", "
-                                      "\"mips\": \"off\", \"texpack\": \"off\", \"pad\": \"off\", \"shadow\": \"off\", \"peak\": \"off\", \"texscale\": \"off\", \"smart2d\": \"off\", \"depth\": \"off\", \"wideshape\": \"adaptive\"}") != NULL);
+                                      "\"mips\": \"off\", \"texpack\": \"off\", \"pad\": \"off\", \"shadow\": \"off\", \"peak\": \"off\", \"texscale\": \"off\", \"smart2d\": \"off\", \"depth\": \"off\", \"wideshape\": \"adaptive\", \"lines\": \"off\"}") != NULL);
         assert(strstr(saved, "\"TEST92001\": {\"mode\": \"library\", \"sas\": \"sinc\"}") != NULL);
         free(saved);
     }
@@ -22935,7 +22935,7 @@ static void test_play_mode_cull_settings(void) {
         char *saved = read_text_file(path);
         assert(saved && strstr(saved, "\"cull\": \"on\", \"upscale\": \"off\", "
                                       "\"stick\": \"off\", \"load\": \"off\", \"twin\": \"off\", \"ssaa\": \"off\", "
-                                      "\"mips\": \"off\", \"texpack\": \"off\", \"pad\": \"off\", \"shadow\": \"off\", \"peak\": \"off\", \"texscale\": \"off\", \"smart2d\": \"off\", \"depth\": \"off\", \"wideshape\": \"adaptive\"}") != NULL);
+                                      "\"mips\": \"off\", \"texpack\": \"off\", \"pad\": \"off\", \"shadow\": \"off\", \"peak\": \"off\", \"texscale\": \"off\", \"smart2d\": \"off\", \"depth\": \"off\", \"wideshape\": \"adaptive\", \"lines\": \"off\"}") != NULL);
         free(saved);
     }
     memset(back, 0, sizeof(*back));
@@ -22960,6 +22960,60 @@ static void test_play_mode_cull_settings(void) {
     free(back);
     free(app);
     printf("PASS: wider culling is read, resolved and saved at both levels, and only Ace launches it\n");
+}
+
+/* Smooth lines (contract 11.3.14, 11.2 item 2): off in a fresh file and in every preset, a title's own
+ * value wins over the library's, both survive a save and a load, and only an Ace launch carries
+ * ";lines=smooth" (before cull). */
+static void test_play_mode_lines_settings(void) {
+    char sep = nk_platform_path_separator();
+    char cache_root[512], root[700], path[800], line[ACE_SPEC_MAX];
+    PlayerPlayResolved r;
+    assert(nk_platform_get_path(NK_PATH_CACHE, cache_root, sizeof(cache_root)));
+    snprintf(root, sizeof(root), "%s%cplay_mode_lines_probe", cache_root, sep);
+    assert(nk_platform_mkdir_p(root));
+    snprintf(path, sizeof(path), "%s%csettings.json", root, sep);
+    PlayerApp *app = (PlayerApp *)calloc(1, sizeof(PlayerApp));
+    assert(app);
+
+    const PlayerEnhancedPartInfo *info = player_enhanced_part(PLAYER_PART_LINES);
+    assert(info && strcmp(info->key, "lines") == 0 && info->fresh == 0 && info->ace_only &&
+           strstr(info->sentence, "Ace only") != NULL &&
+           strstr(info->sentence, "Save pictures show it too.") != NULL);
+    player_app_settings_init_default(&app->settings);
+    assert(app->settings.enhanced.part[PLAYER_PART_LINES] == 0);
+    for (int preset = PLAYER_PRESET_CUSTOM + 1; preset < PLAYER_PRESET_COUNT; preset++)
+        assert(player_graphics_preset_row(preset)->part[PLAYER_PART_LINES] == -1);
+
+    write_text_file(path,
+        "{\"schema_version\": 2,"
+        " \"enhanced\": {\"default\": \"enhanced\", \"lines\": \"smooth\"},"
+        " \"title_play\": {\"TEST93001\": {\"mode\": \"ace\", \"lines\": \"off\"},"
+        " \"TEST93002\": {\"mode\": \"ace\", \"cull\": \"on\"}}}");
+    for (int round = 0; round < 2; round++) {                    /* as written, then as saved */
+        memset(app, 0, sizeof(*app));
+        assert(player_app_load_settings(app, path) == NK_OK);
+        assert(app->settings.enhanced.part[PLAYER_PART_LINES] == 1);
+        player_play_resolve(&app->settings, "TEST93001", &r);
+        assert(r.on && r.part[PLAYER_PART_LINES] == 0);
+        assert(player_play_launch_line(&r, line, sizeof(line)) && strstr(line, "lines") == NULL);
+        player_play_resolve(&app->settings, "TEST93002", &r);   /* follows the library */
+        assert(player_play_launch_line(&r, line, sizeof(line)) &&
+               strcmp(line + strlen(line) - 21, ";lines=smooth;cull=on") == 0);
+        player_play_resolve(&app->settings, "TEST93003", &r);   /* Enhanced: read, never launched */
+        assert(r.on && r.mode == PLAYER_PLAY_ENHANCED && r.part[PLAYER_PART_LINES] == 1);
+        assert(player_play_launch_line(&r, line, sizeof(line)) && strstr(line, "lines") == NULL);
+        assert(player_app_save_settings(app, path) == NK_OK);
+    }
+    write_text_file(path, "{\"schema_version\": 2, \"enhanced\": {\"default\": \"enhanced\", \"lines\": \"on\"}}");
+    memset(app, 0, sizeof(*app));
+    assert(player_app_load_settings(app, path) == NK_OK);
+    assert(app->settings.enhanced.part[PLAYER_PART_LINES] == 0);   /* no such word: off */
+
+    remove(path);
+    (void)test_rmdir(root);
+    free(app);
+    printf("[PLAYER_STATE_TEST] smooth lines settings and launch line PASSED\n");
 }
 
 /* Soft shadows (contract 11.3.13, 11.2 item 2): off in a fresh file and in every preset, a library
@@ -23023,7 +23077,7 @@ static void test_play_mode_shadow_settings(void) {
     assert(player_app_save_settings(app, path) == NK_OK);
     {
         char *saved = read_text_file(path);
-        assert(saved && strstr(saved, "\"texpack\": \"off\", \"pad\": \"off\", \"shadow\": \"soft\", \"peak\": \"off\", \"texscale\": \"off\", \"smart2d\": \"off\", \"depth\": \"off\", \"wideshape\": \"adaptive\"}") != NULL);
+        assert(saved && strstr(saved, "\"texpack\": \"off\", \"pad\": \"off\", \"shadow\": \"soft\", \"peak\": \"off\", \"texscale\": \"off\", \"smart2d\": \"off\", \"depth\": \"off\", \"wideshape\": \"adaptive\", \"lines\": \"off\"}") != NULL);
         assert(strstr(saved, "\"TEST93001\": {\"mode\": \"ace\", \"shadow\": \"off\"}") != NULL);
         free(saved);
     }
@@ -23152,7 +23206,7 @@ static void test_play_mode_peak_settings(void) {
     assert(player_app_save_settings(app, path) == NK_OK);
     {
         char *saved = read_text_file(path);
-        assert(saved && strstr(saved, "\"pad\": \"off\", \"shadow\": \"off\", \"peak\": \"limit\", \"texscale\": \"off\", \"smart2d\": \"off\", \"depth\": \"off\", \"wideshape\": \"adaptive\"}") != NULL);
+        assert(saved && strstr(saved, "\"pad\": \"off\", \"shadow\": \"off\", \"peak\": \"limit\", \"texscale\": \"off\", \"smart2d\": \"off\", \"depth\": \"off\", \"wideshape\": \"adaptive\", \"lines\": \"off\"}") != NULL);
         assert(strstr(saved, "\"TEST97001\": {\"mode\": \"library\", \"peak\": \"off\"}") != NULL);
         free(saved);
     }
@@ -23249,7 +23303,7 @@ static void test_play_mode_stick_settings(void) {
         char *saved = read_text_file(path);
         assert(saved && strstr(saved, "\"cull\": \"off\", \"upscale\": \"off\", \"stick\": \"on\", "
                                       "\"load\": \"off\", \"twin\": \"off\", \"ssaa\": \"off\", "
-                                      "\"mips\": \"off\", \"texpack\": \"off\", \"pad\": \"off\", \"shadow\": \"off\", \"peak\": \"off\", \"texscale\": \"off\", \"smart2d\": \"off\", \"depth\": \"off\", \"wideshape\": \"adaptive\"}") != NULL);
+                                      "\"mips\": \"off\", \"texpack\": \"off\", \"pad\": \"off\", \"shadow\": \"off\", \"peak\": \"off\", \"texscale\": \"off\", \"smart2d\": \"off\", \"depth\": \"off\", \"wideshape\": \"adaptive\", \"lines\": \"off\"}") != NULL);
         free(saved);
     }
 
@@ -23413,7 +23467,7 @@ static void test_play_mode_load_settings(void) {
         char *saved = read_text_file(path);
         assert(saved && strstr(saved, "\"cull\": \"off\", \"upscale\": \"off\", \"stick\": \"off\", "
                                       "\"load\": \"fast\", \"twin\": \"off\", \"ssaa\": \"off\", "
-                                      "\"mips\": \"off\", \"texpack\": \"off\", \"pad\": \"off\", \"shadow\": \"off\", \"peak\": \"off\", \"texscale\": \"off\", \"smart2d\": \"off\", \"depth\": \"off\", \"wideshape\": \"adaptive\"}") != NULL);
+                                      "\"mips\": \"off\", \"texpack\": \"off\", \"pad\": \"off\", \"shadow\": \"off\", \"peak\": \"off\", \"texscale\": \"off\", \"smart2d\": \"off\", \"depth\": \"off\", \"wideshape\": \"adaptive\", \"lines\": \"off\"}") != NULL);
         assert(strstr(saved, "\"TEST95001\": {\"mode\": \"ace\", \"load\": \"off\"}") != NULL);
         free(saved);
     }
@@ -23596,7 +23650,7 @@ static void test_play_mode_ssaa_settings(void) {
     assert(player_app_save_settings(app, path) == NK_OK);
     {
         char *saved = read_text_file(path);
-        assert(saved && strstr(saved, "\"load\": \"off\", \"twin\": \"off\", \"ssaa\": \"2\", \"mips\": \"off\", \"texpack\": \"off\", \"pad\": \"off\", \"shadow\": \"off\", \"peak\": \"off\", \"texscale\": \"off\", \"smart2d\": \"off\", \"depth\": \"off\", \"wideshape\": \"adaptive\"}") != NULL);
+        assert(saved && strstr(saved, "\"load\": \"off\", \"twin\": \"off\", \"ssaa\": \"2\", \"mips\": \"off\", \"texpack\": \"off\", \"pad\": \"off\", \"shadow\": \"off\", \"peak\": \"off\", \"texscale\": \"off\", \"smart2d\": \"off\", \"depth\": \"off\", \"wideshape\": \"adaptive\", \"lines\": \"off\"}") != NULL);
         assert(strstr(saved, "\"ssaa\": \"4\"}") != NULL && strstr(saved, "\"ssaa\": \"off\"}") != NULL);
         free(saved);
     }
@@ -23820,7 +23874,7 @@ static void test_play_mode_mips_settings(void) {
         char *saved = read_text_file(path);
         assert(saved && strstr(saved, "\"cull\": \"off\", \"upscale\": \"off\", \"stick\": \"off\", "
                                       "\"load\": \"off\", \"twin\": \"off\", \"ssaa\": \"off\", \"mips\": \"on\", "
-                                      "\"texpack\": \"off\", \"pad\": \"off\", \"shadow\": \"off\", \"peak\": \"off\", \"texscale\": \"off\", \"smart2d\": \"off\", \"depth\": \"off\", \"wideshape\": \"adaptive\"}") != NULL);
+                                      "\"texpack\": \"off\", \"pad\": \"off\", \"shadow\": \"off\", \"peak\": \"off\", \"texscale\": \"off\", \"smart2d\": \"off\", \"depth\": \"off\", \"wideshape\": \"adaptive\", \"lines\": \"off\"}") != NULL);
         assert(strstr(saved, "\"TEST95001\": {\"mode\": \"enhanced\", \"mips\": \"off\"}") != NULL);
         free(saved);
     }
@@ -23988,7 +24042,7 @@ static void test_play_mode_texscale_settings(void) {
     assert(player_app_save_settings(app, path) == NK_OK);
     {
         char *saved = read_text_file(path);
-        assert(saved && strstr(saved, "\"shadow\": \"off\", \"peak\": \"off\", \"texscale\": \"4\", \"smart2d\": \"on\", \"depth\": \"off\", \"wideshape\": \"adaptive\"}") != NULL);
+        assert(saved && strstr(saved, "\"shadow\": \"off\", \"peak\": \"off\", \"texscale\": \"4\", \"smart2d\": \"on\", \"depth\": \"off\", \"wideshape\": \"adaptive\", \"lines\": \"off\"}") != NULL);
         assert(strstr(saved, "\"texscale\": \"6\", \"smart2d\": \"off\"}") != NULL &&
                strstr(saved, "\"texscale\": \"off\", \"smart2d\": \"off\"}") != NULL &&
                strstr(saved, "\"TEST97006\": {\"mode\": \"library\", \"texscale\": \"off\"}") != NULL);
@@ -24185,7 +24239,7 @@ static void test_play_mode_depth_settings(void) {
     assert(player_app_save_settings(app, path) == NK_OK);
     {
         char *saved = read_text_file(path);
-        assert(saved && strstr(saved, "\"texscale\": \"off\", \"smart2d\": \"off\", \"depth\": \"32\", \"wideshape\": \"adaptive\"}") != NULL);
+        assert(saved && strstr(saved, "\"texscale\": \"off\", \"smart2d\": \"off\", \"depth\": \"32\", \"wideshape\": \"adaptive\", \"lines\": \"off\"}") != NULL);
         assert(strstr(saved, "\"TEST98001\": {\"mode\": \"library\", \"depth\": \"off\"}") != NULL);
         free(saved);
     }
@@ -24342,7 +24396,7 @@ static void test_play_mode_pad_settings(void) {
     {
         char *saved = read_text_file(path);
         assert(saved && strstr(saved, "\"mips\": \"off\", \"texpack\": \"off\", \"pad\": \"late\", "
-                                      "\"shadow\": \"off\", \"peak\": \"off\", \"texscale\": \"off\", \"smart2d\": \"off\", \"depth\": \"off\", \"wideshape\": \"adaptive\"}") != NULL);
+                                      "\"shadow\": \"off\", \"peak\": \"off\", \"texscale\": \"off\", \"smart2d\": \"off\", \"depth\": \"off\", \"wideshape\": \"adaptive\", \"lines\": \"off\"}") != NULL);
         assert(strstr(saved, "\"TEST92001\": {\"mode\": \"ace\", \"pad\": \"off\"}") != NULL);
         free(saved);
     }
@@ -24423,7 +24477,7 @@ static void test_play_mode_tess_settings(void) {
         assert(saved && strstr(saved, "\"sas\": \"off\", \"tess\": \"4\", \"cull\": \"off\", "
                                       "\"upscale\": \"off\", \"stick\": \"off\", \"load\": \"off\", "
                                       "\"twin\": \"off\", \"ssaa\": \"off\", "
-                                      "\"mips\": \"off\", \"texpack\": \"off\", \"pad\": \"off\", \"shadow\": \"off\", \"peak\": \"off\", \"texscale\": \"off\", \"smart2d\": \"off\", \"depth\": \"off\", \"wideshape\": \"adaptive\"}") != NULL);
+                                      "\"mips\": \"off\", \"texpack\": \"off\", \"pad\": \"off\", \"shadow\": \"off\", \"peak\": \"off\", \"texscale\": \"off\", \"smart2d\": \"off\", \"depth\": \"off\", \"wideshape\": \"adaptive\", \"lines\": \"off\"}") != NULL);
         assert(strstr(saved, "\"TEST93001\": {\"mode\": \"library\", \"tess\": \"off\"}") != NULL);
         assert(strstr(saved, "\"TEST93002\": {\"mode\": \"ace\", \"tess\": \"2\"}") != NULL);
         free(saved);
@@ -25440,7 +25494,7 @@ static void test_play_mode_twin_settings(void) {
         char *saved = read_text_file(path);
         assert(saved && strstr(saved, "\"upscale\": \"off\", \"stick\": \"off\", "
                                       "\"load\": \"off\", \"twin\": \"on\", \"ssaa\": \"off\", "
-                                      "\"mips\": \"off\", \"texpack\": \"off\", \"pad\": \"off\", \"shadow\": \"off\", \"peak\": \"off\", \"texscale\": \"off\", \"smart2d\": \"off\", \"depth\": \"off\", \"wideshape\": \"adaptive\"}") != NULL);
+                                      "\"mips\": \"off\", \"texpack\": \"off\", \"pad\": \"off\", \"shadow\": \"off\", \"peak\": \"off\", \"texscale\": \"off\", \"smart2d\": \"off\", \"depth\": \"off\", \"wideshape\": \"adaptive\", \"lines\": \"off\"}") != NULL);
         assert(strstr(saved, "\"TEST92001\": {\"mode\": \"library\", \"twin\": \"off\"}") != NULL);
         free(saved);
     }
@@ -25467,7 +25521,7 @@ static void test_play_mode_twin_settings(void) {
         char *saved = read_text_file(path);
         assert(saved && strstr(saved, "\"upscale\": \"off\", \"stick\": \"off\", "
                                       "\"load\": \"off\", \"twin\": \"off\", \"ssaa\": \"off\", "
-                                      "\"mips\": \"off\", \"texpack\": \"off\", \"pad\": \"off\", \"shadow\": \"off\", \"peak\": \"off\", \"texscale\": \"off\", \"smart2d\": \"off\", \"depth\": \"off\", \"wideshape\": \"adaptive\"}") != NULL);
+                                      "\"mips\": \"off\", \"texpack\": \"off\", \"pad\": \"off\", \"shadow\": \"off\", \"peak\": \"off\", \"texscale\": \"off\", \"smart2d\": \"off\", \"depth\": \"off\", \"wideshape\": \"adaptive\", \"lines\": \"off\"}") != NULL);
         assert(strstr(saved, "\"TEST92001\": {\"mode\": \"library\", \"twin\": \"on\"}") != NULL);
         free(saved);
     }
@@ -25697,6 +25751,7 @@ static void expect_line_parses_in_runtime(const PlayerPlayResolved *r) {
                         ? ACE_LOAD_FAST : ACE_LOAD_OFF));
     assert(c.shadow == (r->mode == PLAYER_PLAY_ACE && r->part[PLAYER_PART_SHADOW] == 1
                             ? ACE_SHADOW_SOFT : ACE_SHADOW_OFF));
+    assert(c.lines == (r->mode == PLAYER_PLAY_ACE && r->part[PLAYER_PART_LINES] == 1 ? 1 : 0));
     /* The stick remap is an Ace item that carries the title's declared dead zone, not the part's
        word: off for a title that declares none. */
     assert(c.stick == (r->mode == PLAYER_PLAY_ACE && r->part[PLAYER_PART_STICK] == 1 &&
@@ -25744,7 +25799,7 @@ static void test_play_mode_line_parses_in_runtime(void) {
         /* Every part at its largest value, with a pack stored so texpack is in effect. In Ace every key
            the line can carry is then on, so the line's own key order (ace_format's), not the enum's
            row order, decides where each lands: peak after ssaa, texpack after peak, then pad and shadow (both
-           Ace only), then texscale and smart2d (either tier), and cull last. */
+           Ace only), then texscale and smart2d (either tier), then lines (Ace only), and cull last. */
         settings.title_pack_count = 1;
         memcpy(settings.title_packs[0].key, "TEST93001", sizeof("TEST93001"));
         snprintf(settings.title_packs[0].path, sizeof(settings.title_packs[0].path), "%s",
@@ -25763,7 +25818,8 @@ static void test_play_mode_line_parses_in_runtime(void) {
             assert(player_play_launch_line(&r, line, sizeof(line)));
             const size_t n = strlen(line);
             static const char ace_tail[] =
-                ";ssaa=4;peak=limit;texpack=on;pad=late;shadow=soft;texscale=6;smart2d=on;wideshape=32:9;cull=on";
+                ";ssaa=4;peak=limit;texpack=on;pad=late;shadow=soft;texscale=6;smart2d=on;wideshape=32:9;lines=smooth;"
+                "cull=on";
             static const char enhanced_tail[] =
                 ";ssaa=4;peak=limit;texpack=on;texscale=6;smart2d=on;wideshape=32:9";
             const size_t ace_n = sizeof(ace_tail) - 1u;
@@ -25772,7 +25828,8 @@ static void test_play_mode_line_parses_in_runtime(void) {
                 assert(n > ace_n && strcmp(line + n - ace_n, ace_tail) == 0);
             else
                 assert(n > enhanced_n && strcmp(line + n - enhanced_n, enhanced_tail) == 0 &&
-                       !strstr(line, "cull") && !strstr(line, "pad") && !strstr(line, "shadow"));
+                       !strstr(line, "cull") && !strstr(line, "pad") && !strstr(line, "shadow") &&
+                       !strstr(line, "lines"));
         }
         settings.title_pack_count = 0;
         own->mode = PLAYER_PLAY_AUTHENTIC;                            /* the title's Authentic */
@@ -25877,7 +25934,7 @@ static void test_play_mode_upscale_settings(void) {
         assert(saved && strstr(saved, "\"sas\": \"off\", \"tess\": \"off\", \"cull\": \"off\", "
                                       "\"upscale\": \"fsr1\", \"stick\": \"off\", \"load\": \"off\", "
                                       "\"twin\": \"off\", \"ssaa\": \"off\", "
-                                      "\"mips\": \"off\", \"texpack\": \"off\", \"pad\": \"off\", \"shadow\": \"off\", \"peak\": \"off\", \"texscale\": \"off\", \"smart2d\": \"off\", \"depth\": \"off\", \"wideshape\": \"adaptive\"}") != NULL);
+                                      "\"mips\": \"off\", \"texpack\": \"off\", \"pad\": \"off\", \"shadow\": \"off\", \"peak\": \"off\", \"texscale\": \"off\", \"smart2d\": \"off\", \"depth\": \"off\", \"wideshape\": \"adaptive\", \"lines\": \"off\"}") != NULL);
         assert(strstr(saved, "\"TEST94001\": {\"mode\": \"library\", \"upscale\": \"off\", \"twin\": \"off\"}") != NULL);
         free(saved);
     }
@@ -31930,6 +31987,35 @@ static void test_launch_line_fits_an_older_game(void) {
     }
     /* The choice itself is kept for the rebuilt game. */
     assert(app->settings.enhanced.part[PLAYER_PART_WIDE_SHAPE] == ACE_WIDE_SHAPE_21_9);
+    /* Smooth lines, which only an Ace launch carries: a game built before them keeps its Ace line. */
+    app->settings.enhanced.part[PLAYER_PART_WIDE_SHAPE] = ACE_WIDE_SHAPE_ADAPTIVE;
+    app->settings.enhanced.part[PLAYER_PART_LINES] = 1;
+    PlayerTitlePlay *own = &app->settings.title_play[0];
+    size_t k = 0;
+    memset(own, 0, sizeof(*own));
+    for (const char *id = game.disc_id; *id && k + 1u < sizeof(own->key); id++)
+        if (*id != '-') own->key[k++] = *id;
+    own->mode = PLAYER_PLAY_ACE;
+    for (int p = 0; p < PLAYER_PART_COUNT; p++) own->part[p] = -1;
+    own->logic_60 = 0;
+    app->settings.title_play_count = 1;
+    assert(player_settings_title_play(&app->settings, game.disc_id) == own);
+    for (int newer = 0; newer < 2; newer++) {
+        write_text_file(seed, newer ? "ACE_MODE: lines smooth (" : "lines smooth");
+        write_runtime_package_fixture_with_source_media(
+            root, game.disc_id, game.title_id, SR_CPUSTATE_ABI_VERSION,
+            "synthetic-allegrex-v1.exe", FIXTURE_SHA256, seed, media);
+        memset(work, 0, sizeof(*work));
+        assert(player_app_launch_begin(app, 0, work));
+        g_placeholder_spawns_expected = g_placeholder_spawns_refused + 1;
+        player_launch_work_run(work);
+        g_placeholder_spawns_expected = g_placeholder_spawns_refused;
+        assert(work->failed_step == PLAYER_LAUNCH_STEP_START);
+        const char *line = work->session.config.ace_spec;
+        assert(strstr(line, "tier=ace;") != NULL);
+        assert((strstr(line, ";lines=smooth") != NULL) == (newer != 0));
+        player_launch_work_release(work);
+    }
     free(work);
     free(app);
 }
@@ -33590,6 +33676,7 @@ int main(int argc, char **argv) {
     test_play_mode_sas_settings();
     test_play_mode_cull_settings();
     test_play_mode_shadow_settings();
+    test_play_mode_lines_settings();
     test_play_mode_peak_settings();
     test_play_mode_stick_settings();
     test_play_mode_load_settings();
