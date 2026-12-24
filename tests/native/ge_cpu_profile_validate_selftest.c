@@ -1989,6 +1989,245 @@ static void test_ge_wide_fill(void) {
     free(on);
 }
 
+/* A whole-screen effect drawn in strips (#5870). Each case draws WIDE_BG over the screen, then its
+ * strips. A case with colours must leave each wing as one sprite over the whole screen in that colour
+ * leaves it, blended once; a case with none must leave both wings as the background clear did. */
+#define STRIP_C 0x80c08040u   /* half transparent, so an effect drawn twice shows */
+enum { SM_CLEAR = 1, SM_SHORT = 2, SM_ADD = 4, SM_THEN = 8, SM_TEX = 16 };
+typedef struct { float x0, x1; int s0, s1; uint32_t c; int mode; } WideStrip;   /* s0..s1: its clip columns */
+typedef struct { const char *name; uint32_t left, right; int n; WideStrip s[8]; } WideStripCase;
+static const WideStripCase k_wide_strip_cases[] = {
+    { "eight strips, each with its own clip area",
+      STRIP_C, STRIP_C, 8, {
+      { 0.0f, 64.0f, 0, 63, STRIP_C, 0 },
+      { 64.0f, 128.0f, 64, 127, STRIP_C, 0 },
+      { 128.0f, 192.0f, 128, 191, STRIP_C, 0 },
+      { 192.0f, 256.0f, 192, 255, STRIP_C, 0 },
+      { 256.0f, 320.0f, 256, 319, STRIP_C, 0 },
+      { 320.0f, 384.0f, 320, 383, STRIP_C, 0 },
+      { 384.0f, 448.0f, 384, 447, STRIP_C, 0 },
+      { 448.0f, 512.0f, 448, 479, STRIP_C, 0 } } },
+    { "a whole-screen sprite through eight clip areas",
+      STRIP_C, STRIP_C, 8, {
+      { 0.0f, 480.0f, 0, 63, STRIP_C, 0 },
+      { 0.0f, 480.0f, 64, 127, STRIP_C, 0 },
+      { 0.0f, 480.0f, 128, 191, STRIP_C, 0 },
+      { 0.0f, 480.0f, 192, 255, STRIP_C, 0 },
+      { 0.0f, 480.0f, 256, 319, STRIP_C, 0 },
+      { 0.0f, 480.0f, 320, 383, STRIP_C, 0 },
+      { 0.0f, 480.0f, 384, 447, STRIP_C, 0 },
+      { 0.0f, 480.0f, 448, 479, STRIP_C, 0 } } },
+    { "eight strips under the screen's clip area",
+      STRIP_C, STRIP_C, 8, {
+      { 0.0f, 64.0f, 0, 479, STRIP_C, 0 },
+      { 64.0f, 128.0f, 0, 479, STRIP_C, 0 },
+      { 128.0f, 192.0f, 0, 479, STRIP_C, 0 },
+      { 192.0f, 256.0f, 0, 479, STRIP_C, 0 },
+      { 256.0f, 320.0f, 0, 479, STRIP_C, 0 },
+      { 320.0f, 384.0f, 0, 479, STRIP_C, 0 },
+      { 384.0f, 448.0f, 0, 479, STRIP_C, 0 },
+      { 448.0f, 512.0f, 0, 479, STRIP_C, 0 } } },
+    { "eight strips from right to left",
+      STRIP_C, STRIP_C, 8, {
+      { 448.0f, 512.0f, 448, 479, STRIP_C, 0 },
+      { 384.0f, 448.0f, 384, 447, STRIP_C, 0 },
+      { 320.0f, 384.0f, 320, 383, STRIP_C, 0 },
+      { 256.0f, 320.0f, 256, 319, STRIP_C, 0 },
+      { 192.0f, 256.0f, 192, 255, STRIP_C, 0 },
+      { 128.0f, 192.0f, 128, 191, STRIP_C, 0 },
+      { 64.0f, 128.0f, 64, 127, STRIP_C, 0 },
+      { 0.0f, 64.0f, 0, 63, STRIP_C, 0 } } },
+    { "a gradient of eight strips",
+      0x8010e040u, 0x80b83840u, 8, {
+      { 0.0f, 64.0f, 0, 63, 0x8010e040u, 0 },
+      { 64.0f, 128.0f, 64, 127, 0x8028c840u, 0 },
+      { 128.0f, 192.0f, 128, 191, 0x8040b040u, 0 },
+      { 192.0f, 256.0f, 192, 255, 0x80589840u, 0 },
+      { 256.0f, 320.0f, 256, 319, 0x80708040u, 0 },
+      { 320.0f, 384.0f, 320, 383, 0x80886840u, 0 },
+      { 384.0f, 448.0f, 384, 447, 0x80a05040u, 0 },
+      { 448.0f, 512.0f, 448, 479, 0x80b83840u, 0 } } },
+    { "eight clear-mode strips, each with its own clip area",
+      STRIP_C, STRIP_C, 8, {
+      { 0.0f, 64.0f, 0, 63, STRIP_C, SM_CLEAR },
+      { 64.0f, 128.0f, 64, 127, STRIP_C, SM_CLEAR },
+      { 128.0f, 192.0f, 128, 191, STRIP_C, SM_CLEAR },
+      { 192.0f, 256.0f, 192, 255, STRIP_C, SM_CLEAR },
+      { 256.0f, 320.0f, 256, 319, STRIP_C, SM_CLEAR },
+      { 320.0f, 384.0f, 320, 383, STRIP_C, SM_CLEAR },
+      { 384.0f, 448.0f, 384, 447, STRIP_C, SM_CLEAR },
+      { 448.0f, 512.0f, 448, 479, STRIP_C, SM_CLEAR } } },
+    { "one sprite from half a pixel",
+      STRIP_C, STRIP_C, 1, {
+      { 0.5f, 480.0f, 0, 479, STRIP_C, 0 } } },
+    { "one sprite that ends in the last pixel's far half",
+      STRIP_C, STRIP_C, 1, {
+      { 0.0f, 479.75f, 0, 479, STRIP_C, 0 } } },
+    { "one sprite that starts past the first pixel's centre",
+      0u, 0u, 1, {
+      { 0.75f, 480.0f, 0, 479, STRIP_C, 0 } } },
+    { "a menu's clip area",
+      0u, 0u, 1, {
+      { 0.0f, 480.0f, 100, 163, STRIP_C, SM_SHORT } } },
+    { "a panel over the left edge, full height",
+      0u, 0u, 1, {
+      { 0.0f, 64.0f, 0, 63, STRIP_C, 0 } } },
+    { "one half of a split screen",
+      0u, 0u, 1, {
+      { 0.0f, 480.0f, 0, 239, STRIP_C, 0 } } },
+    { "strips that stop before the right edge",
+      0u, 0u, 7, {
+      { 0.0f, 64.0f, 0, 63, STRIP_C, 0 },
+      { 64.0f, 128.0f, 64, 127, STRIP_C, 0 },
+      { 128.0f, 192.0f, 128, 191, STRIP_C, 0 },
+      { 192.0f, 256.0f, 192, 255, STRIP_C, 0 },
+      { 256.0f, 320.0f, 256, 319, STRIP_C, 0 },
+      { 320.0f, 384.0f, 320, 383, STRIP_C, 0 },
+      { 384.0f, 448.0f, 384, 447, STRIP_C, 0 } } },
+    { "strips with a gap of one pixel",
+      0u, 0u, 8, {
+      { 0.0f, 64.0f, 0, 63, STRIP_C, 0 },
+      { 64.0f, 128.0f, 64, 127, STRIP_C, 0 },
+      { 128.0f, 192.0f, 128, 191, STRIP_C, 0 },
+      { 193.0f, 256.0f, 192, 255, STRIP_C, 0 },
+      { 256.0f, 320.0f, 256, 319, STRIP_C, 0 },
+      { 320.0f, 384.0f, 320, 383, STRIP_C, 0 },
+      { 384.0f, 448.0f, 384, 447, STRIP_C, 0 },
+      { 448.0f, 512.0f, 448, 479, STRIP_C, 0 } } },
+    { "strips that are not full height",
+      0u, 0u, 8, {
+      { 0.0f, 64.0f, 0, 63, STRIP_C, SM_SHORT },
+      { 64.0f, 128.0f, 64, 127, STRIP_C, SM_SHORT },
+      { 128.0f, 192.0f, 128, 191, STRIP_C, SM_SHORT },
+      { 192.0f, 256.0f, 192, 255, STRIP_C, SM_SHORT },
+      { 256.0f, 320.0f, 256, 319, STRIP_C, SM_SHORT },
+      { 320.0f, 384.0f, 320, 383, STRIP_C, SM_SHORT },
+      { 384.0f, 448.0f, 384, 447, STRIP_C, SM_SHORT },
+      { 448.0f, 512.0f, 448, 479, STRIP_C, SM_SHORT } } },
+    { "strips whose blend changes half way",
+      0u, 0u, 8, {
+      { 0.0f, 64.0f, 0, 63, STRIP_C, 0 },
+      { 64.0f, 128.0f, 64, 127, STRIP_C, 0 },
+      { 128.0f, 192.0f, 128, 191, STRIP_C, 0 },
+      { 192.0f, 256.0f, 192, 255, STRIP_C, 0 },
+      { 256.0f, 320.0f, 256, 319, STRIP_C, SM_ADD },
+      { 320.0f, 384.0f, 320, 383, STRIP_C, SM_ADD },
+      { 384.0f, 448.0f, 384, 447, STRIP_C, SM_ADD },
+      { 448.0f, 512.0f, 448, 479, STRIP_C, SM_ADD } } },
+    { "strips with another sprite in between",
+      0u, 0u, 8, {
+      { 0.0f, 64.0f, 0, 63, STRIP_C, 0 },
+      { 64.0f, 128.0f, 64, 127, STRIP_C, 0 },
+      { 128.0f, 192.0f, 128, 191, STRIP_C, 0 },
+      { 192.0f, 256.0f, 192, 255, STRIP_C, SM_THEN },
+      { 256.0f, 320.0f, 256, 319, STRIP_C, 0 },
+      { 320.0f, 384.0f, 320, 383, STRIP_C, 0 },
+      { 384.0f, 448.0f, 384, 447, STRIP_C, 0 },
+      { 448.0f, 512.0f, 448, 479, STRIP_C, 0 } } },
+    { "textured strips",
+      0u, 0u, 8, {
+      { 0.0f, 64.0f, 0, 63, STRIP_C, SM_TEX },
+      { 64.0f, 128.0f, 64, 127, STRIP_C, SM_TEX },
+      { 128.0f, 192.0f, 128, 191, STRIP_C, SM_TEX },
+      { 192.0f, 256.0f, 192, 255, STRIP_C, SM_TEX },
+      { 256.0f, 320.0f, 256, 319, STRIP_C, SM_TEX },
+      { 320.0f, 384.0f, 320, 383, STRIP_C, SM_TEX },
+      { 384.0f, 448.0f, 384, 447, STRIP_C, SM_TEX },
+      { 448.0f, 512.0f, 448, 479, STRIP_C, SM_TEX } } },
+};
+#define WIDE_NSTRIPS (sizeof k_wide_strip_cases / sizeof k_wide_strip_cases[0])
+
+/* Run the strips with wing width `wing`; copy guest VRAM and, with Fill on, the canvas. */
+static void run_wide_strips(int wing, const WideStrip *s, int n, uint8_t *vram, uint32_t *canvas) {
+    memset(SR_HOST(WIDE_VRAM), 0, WIDE_VRAM_SIZE);
+    ge_wide_set_wing(0);   /* no canvas is left from the last run */
+    expect(ge_wide_set_wing(wing) == wing, "wide_strips", "the wing width is taken as given");
+    ge_wide_note_display(WIDE_FB);
+    s_pc = LIST_WIDE;
+    s_wide_vc = WIDE_VERTS;
+    W(0x10, 0x080000u);
+    W(0x13, 0u);
+    W(0x9C, WIDE_FB & 0x00FFFFFFu);
+    W(0x9D, 512u);
+    W(0xD2, 3u);
+    W(0x15, 0u);
+    W(0x16, (271u << 10) | 479u);
+    W(0xD4, 0u);
+    W(0xD5, (271u << 10) | 479u);
+    W(0xD6, 0u);
+    W(0xD7, 0xFFFFu);
+    for (uint32_t cmd = 0x17; cmd <= 0x28; cmd++) W(cmd, 0u);   /* every unit off */
+    W(0x50, 0u);
+    W(0xE8, 0u);
+    W(0xE9, 0u);
+    W(0x12, (7u << 2) | (3u << 7) | (1u << 23));                /* 8888 colour, float position, through */
+    uint32_t at = s_wide_vc;
+    wide_vtx(WIDE_BG, 0.0f, 0.0f);
+    wide_vtx(WIDE_BG, 480.0f, 272.0f);
+    W(0xD3, 0x301u);
+    W(0x01, at & 0x00FFFFFFu);
+    W(0x04, (6u << 16) | 2u);
+    for (int i = 0; i < n; i++) {
+        W(0xD3, (s[i].mode & SM_CLEAR) ? 0x301u : 0u);
+        W(0x21, 1u);
+        W(0xDF, (s[i].mode & SM_ADD) ? 0xA2u : 0x32u);          /* source alpha, then 1 - alpha or FIX */
+        W(0x1E, (s[i].mode & SM_TEX) ? 1u : 0u);
+        W(0xD4, (uint32_t)s[i].s0);
+        W(0xD5, ((s[i].mode & SM_SHORT) ? 200u << 10 : 271u << 10) | (uint32_t)s[i].s1);
+        at = s_wide_vc;
+        wide_vtx(s[i].c, s[i].x0, 0.0f);
+        wide_vtx(s[i].c, s[i].x1, 272.0f);
+        W(0x01, at & 0x00FFFFFFu);
+        W(0x04, (6u << 16) | 2u);
+        if (s[i].mode & SM_THEN) {
+            at = s_wide_vc;
+            wide_vtx(WIDE_BAR, 200.0f, 100.0f);
+            wide_vtx(WIDE_BAR, 210.0f, 110.0f);
+            W(0x01, at & 0x00FFFFFFu);
+            W(0x04, (6u << 16) | 2u);
+        }
+    }
+    W(0xD3, 0u);
+    W(0x21, 0u);
+    W(0x1E, 0u);
+    W(0x0F, 0u);
+    W(0x0C, 0u);
+    expect(ge_run_list(LIST_WIDE, 0) == 0, "wide_strips", "list did not reach END");
+    memcpy(vram, SR_HOST(WIDE_VRAM), WIDE_VRAM_SIZE);
+    const uint32_t *c = ge_wide_canvas(WIDE_FB, NULL);
+    expect((c != NULL) == (wing != 0), "wide_strips", "Fill on draws the canvas, Fill off makes none");
+    if (c && canvas) memcpy(canvas, c, (size_t)GE_WIDE_CANVAS_W * 272u * 4u);
+}
+
+static void test_ge_wide_strips(void) {
+    const size_t px = (size_t)GE_WIDE_CANVAS_W * 272u;
+    uint8_t *off = (uint8_t *)malloc(WIDE_VRAM_SIZE), *on = (uint8_t *)malloc(WIDE_VRAM_SIZE);
+    uint32_t *got = (uint32_t *)malloc(px * 4u), *want[2] = { (uint32_t *)malloc(px * 4u), (uint32_t *)malloc(px * 4u) };
+    for (size_t k = 0; off && on && got && want[0] && want[1] && k < WIDE_NSTRIPS; k++) {
+        const WideStripCase *c = &k_wide_strip_cases[k];
+        for (int side = 0; side < 2; side++) {   /* one sprite over the screen, or the background alone */
+            const uint32_t colour = side ? c->right : c->left;
+            const WideStrip one = { 0.0f, 480.0f, 0, 479, colour, c->s[0].mode };
+            run_wide_strips(WIDE_D, &one, colour ? 1 : 0, on, want[side]);
+        }
+        run_wide_strips(0, c->s, c->n, off, NULL);
+        run_wide_strips(WIDE_D, c->s, c->n, on, got);
+        expect(memcmp(off, on, WIDE_VRAM_SIZE) == 0, "wide_strips", "Fill leaves guest VRAM unchanged");
+        size_t bad = 0;
+        for (size_t i = 0; i < px; i++) {
+            const size_t x = i % GE_WIDE_CANVAS_W;
+            const uint32_t w = want[x >= WIDE_D][i];
+            if (got[i] == w) continue;
+            if (!bad++) fprintf(stderr, "wide_strips: %s: canvas (%zu,%zu) = %08x, want %08x\n", c->name, x,
+                                i / GE_WIDE_CANVAS_W, (unsigned)got[i], (unsigned)w);
+        }
+        expect(bad == 0, "wide_strips", c->name);
+    }
+    expect(off && on && got && want[0] && want[1], "wide_strips", "no memory");
+    ge_wide_set_wing(0);
+    free(off); free(on); free(got); free(want[0]); free(want[1]);
+}
+
 /* A textured transform-mode sprite with corners off the pixel grid (#5938): it covers the pixel
  * centres inside its corners and samples there, on both sides of the screen's left and top edge,
  * the rule a through-mode sprite follows (ge_sprite_axis). From -0.5 to 20 with one texel per pixel
@@ -6276,6 +6515,7 @@ int main(int argc, char **argv) {
     test_ge_immediate_mode();
     test_ge_immediate_stream();
     test_ge_wide_fill();
+    test_ge_wide_strips();
     test_ge_sprite_transform_corners();
     test_ge_wide_rgb_clear();
     test_ge_wide_raster_timing();

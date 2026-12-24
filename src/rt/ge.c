@@ -829,6 +829,25 @@ static int s_wide_last = 0;       /* slot of the display address noted last */
 static uint32_t s_wide_epochs = 0; /* clears so far, the source of GeWideSlot.epoch */
 static GeWideSlot *s_wing = NULL; /* the software canvas a wing pass draws into */
 static int s_wing_x0, s_wing_x1;  /* canvas columns that pass may write, inclusive */
+/* The strips of one whole-screen effect that have landed so far (wide_strip, #5870). */
+typedef struct {
+    uint32_t fb, fbw, fbfmt, zbp, zbw;
+    int clear; uint32_t clear_mode;
+    int blend; uint32_t blend_mode, blend_fixa, blend_fixb;
+    int atest; uint32_t atest_word;
+    int stencil; uint32_t stencil_test, stencil_op;
+    int ztest_on, zwrite_disable; uint32_t ztest, minz, maxz;
+    int ctest; uint32_t ctest_word, ctest_ref, ctest_mask;
+    int logic; uint32_t logic_op;
+    int dither; int8_t dith[4][4];
+    uint32_t mask_rgb; int mask_alpha;
+} GeWideStripState;
+static struct {
+    int open;               /* a run is under way */
+    int x0, x1;             /* screen columns it covers so far, [x0, x1) */
+    GeWideStripState state; /* what every strip of it was drawn with */
+    GeVtx left[2], right[2]; /* the strips at its two ends */
+} s_wide_run;
 #define WING_PX(x, y) ((uint32_t)(y) * GE_WIDE_CANVAS_W + (uint32_t)(x))
 
 volatile int g_sr_vram_read_pending;
@@ -4686,6 +4705,7 @@ static void wide_tri(const Vtx *A, const Vtx *B, const Vtx *C, int persp);
 static void raster_tri_and_wings(const Vtx *A, const Vtx *B, const Vtx *C, int persp) {
     if (__builtin_expect(s_wide_d != 0, 0)) {
         wide_fresh();
+        s_wide_run.open = 0;
         raster_tri(A, B, C, persp);
         if (s_motion_tap) s_motion_tap->rastered(s_motion_tap->user, A, B, C);
         wide_tri(A, B, C, persp);
@@ -6393,6 +6413,7 @@ static GeWideSlot *wide_target(void) {
 }
 
 static void wide_clear_slot(GeWideSlot *w) {
+    s_wide_run.open = 0;   /* a run never crosses into a new frame or wing width */
     w->drawn = 0;
     w->stale = 0;
     w->epoch = ++s_wide_epochs ? s_wide_epochs : ++s_wide_epochs;   /* never 0 */
@@ -6486,23 +6507,109 @@ static void wide_tri(const Vtx *A, const Vtx *B, const Vtx *C, int persp) {
     }
 }
 
+/* A through-mode sprite stretched across one wing: `right` 0 for the left one. */
+static void wide_stretch(GeWideSlot *w, const Vtx *p0, const Vtx *p1, int right) {
+    const int d = s_wide_d, x = right ? d : 0;
+    const int l = p0->x <= p1->x ? 0 : 1;   /* the vertex on the left edge stays there */
+    Vtx v[2] = { *p0, *p1 };
+    v[l].x = (float)x;
+    v[1 - l].x = (float)(x + d);
+    wide_pass(w, x, x + d - 1, v, 1, 0);
+}
+
+static void wide_strip_state(GeWideStripState *k) {
+    memset(k, 0, sizeof *k);   /* unused fields and padding are 0: wide_strip compares with memcmp */
+    k->fb = ge_fb_addr();
+    k->fbw = ge.fbw; k->fbfmt = ge.fbfmt; k->zbp = ge.zbp; k->zbw = ge.zbw;
+    k->clear = ge.clear != 0;
+    k->mask_rgb = ge.mask_rgb;
+    k->mask_alpha = ge.mask_alpha;
+    k->dither = ge.dither_enable;
+    if (k->dither) memcpy(k->dith, ge.dith, sizeof k->dith);
+    if (k->clear) { k->clear_mode = ge.clear_mode; return; }   /* it ignores the rest */
+    k->minz = ge.minz;
+    k->maxz = ge.maxz;
+    k->zwrite_disable = ge.zwrite_disable;
+    if ((k->blend = ge.blend_enable) != 0) {
+        k->blend_mode = ge.blend_mode; k->blend_fixa = ge.blend_fixa; k->blend_fixb = ge.blend_fixb;
+    }
+    if ((k->atest = ge.atest_enable) != 0) k->atest_word = ge.atest;
+    if ((k->stencil = ge.stencil_enable) != 0) {
+        k->stencil_test = ge.stencil_test; k->stencil_op = ge.stencil_op;
+    }
+    if ((k->ztest_on = ge.ztest_enable) != 0) k->ztest = ge.ztest;
+    if ((k->ctest = ge.color_test_enable) != 0) {
+        k->ctest_word = ge.color_test; k->ctest_ref = ge.color_ref; k->ctest_mask = ge.color_test_mask;
+    }
+    if ((k->logic = ge.logic_op_enable) != 0) k->logic_op = ge.logic_op;
+}
+
+/* One strip of a whole-screen effect (#5870): some games draw a fade in strips of 64 pixels, each
+ * with its own clip area, because that is faster on a PSP. Through-mode strips count as one effect
+ * when each covers the screen's full height, all are drawn into the same target with the same
+ * state (the vertex colour may differ), each begins exactly where the run ends on one side, and no
+ * other triangle or sprite is drawn in between. Once they reach from one side of the screen to the
+ * other, each wing gets the effect once, from the strip next to it, so a gradient's wings continue
+ * its two ends.
+ *
+ * Why the wings wait for the last strip: drawing the edge strip into its wing at once would need no
+ * memory of earlier draws, but the first strip of a fade and a full-height panel at the edge are the
+ * same draw. Only the strips that follow tell them apart. What has to be kept is one run: its columns,
+ * its state and the strips at its two ends, never the strips between them.
+ *
+ * [x0, x1) are the columns the sprite covers, before the scissor. */
+static void wide_strip(GeWideSlot *w, const Vtx *p0, const Vtx *p1, int x0, int x1) {
+    if (x0 < (int)ge.scis_x1) x0 = (int)ge.scis_x1;
+    if (x1 > (int)ge.scis_x2 + 1) x1 = (int)ge.scis_x2 + 1;
+    if (x0 < 0) x0 = 0;
+    if (x1 > 480) x1 = 480;
+    if (x0 >= x1) return;   /* nothing on the screen */
+    GeWideStripState state;
+    wide_strip_state(&state);
+    const int same = s_wide_run.open && memcmp(&state, &s_wide_run.state, sizeof state) == 0;
+    if (same && x0 == s_wide_run.x1) {
+        s_wide_run.x1 = x1;
+        s_wide_run.right[0] = *p0; s_wide_run.right[1] = *p1;
+    } else if (same && x1 == s_wide_run.x0) {
+        s_wide_run.x0 = x0;
+        s_wide_run.left[0] = *p0; s_wide_run.left[1] = *p1;
+    } else {
+        s_wide_run.open = 1;
+        s_wide_run.x0 = x0;
+        s_wide_run.x1 = x1;
+        memcpy(&s_wide_run.state, &state, sizeof state);
+        s_wide_run.left[0] = s_wide_run.right[0] = *p0;
+        s_wide_run.left[1] = s_wide_run.right[1] = *p1;
+    }
+    if (s_wide_run.x0 > 0 || s_wide_run.x1 < 480) return;
+    s_wide_run.open = 0;
+    wide_stretch(w, &s_wide_run.left[0], &s_wide_run.left[1], 0);
+    wide_stretch(w, &s_wide_run.right[0], &s_wide_run.right[1], 1);
+}
+
 /* Sprites: a transform-mode sprite that leaves the screen is shifted like a triangle. Two
  * through-mode kinds are stretched across a wing instead, because without them the wings go
  * stale or stay bright through a fade: a clear-mode sprite that reaches that screen edge
- * (sceGuClear's 64-pixel strips reach both), and an untextured sprite over the whole screen
- * (a fade, flash or tint). Every other through-mode sprite stays in the centre. */
+ * (sceGuClear's 64-pixel strips reach both), and an untextured effect over the whole screen
+ * (a fade, flash or tint), in one sprite or in strips (wide_strip). Every other through-mode
+ * sprite stays in the centre, a textured whole-screen one too: a blur or glow samples the
+ * picture it is drawn over, which has no pixels beyond the screen's edges to give a wing.
+ * Which columns and rows a sprite covers is ge_sprite_axis's answer, as in the centre. */
 static void wide_sprite(const Vtx *p0, const Vtx *p1, int persp) {
     if (s_wing || vtx_nonfinite(p0, p1, NULL)) return;
+    int xa, xb, ya, yb;
+    float c[2];
+    ge_sprite_axis(p0->x, p1->x, 0.0f, 0.0f, &xa, &xb, &c[0], &c[1]);
+    ge_sprite_axis(p0->y, p1->y, 0.0f, 0.0f, &ya, &yb, &c[0], &c[1]);
     GeWideSlot *w = wide_target();
-    if (!w) return;
-    const int d = s_wide_d;
-    const int xa = (int)floorf(fminf(p0->x, p1->x)), xb = (int)floorf(fmaxf(p0->x, p1->x));
-    const int ya = (int)fminf(p0->y, p1->y), yb = (int)fmaxf(p0->y, p1->y);
-    Vtx v[2] = { *p0, *p1 };
     if (persp) {
+        s_wide_run.open = 0;
+        if (!w) return;
         /* Snapped to the 28.4 grid first, as in wide_tri: the whole-pixel shift is then exact, so
-         * the canvas covers and samples the columns a wider screen would (ge_sprite_axis). */
+         * the canvas covers and samples the columns a wider screen would. */
+        const int d = s_wide_d;
         const float x0 = ge_sprite_snap(p0->x), x1 = ge_sprite_snap(p1->x);
+        Vtx v[2] = { *p0, *p1 };
         if (xa < 0) {
             v[0].x = x0 + (float)d; v[1].x = x1 + (float)d;
             wide_pass(w, 0, d - 1, v, 1, persp);
@@ -6513,17 +6620,18 @@ static void wide_sprite(const Vtx *p0, const Vtx *p1, int persp) {
         }
         return;
     }
-    const int fade = !ge.clear && !ge.tex_enable && xa <= 0 && xb >= 480 && ya <= 0 && yb >= 272;
-    if (!ge.clear && !fade) return;
-    const int left = p0->x <= p1->x ? 0 : 1;   /* the vertex on the left edge stays there */
-    if (xa <= 0) {
-        v[left].x = 0.0f; v[1 - left].x = (float)d;
-        wide_pass(w, 0, d - 1, v, 1, persp);
+    const int rows = ya <= 0 && yb >= 272;
+    if (w && (ge.clear || (!ge.tex_enable && rows && xa <= 0 && xb >= 480))) {
+        s_wide_run.open = 0;
+        if (xa <= 0) wide_stretch(w, p0, p1, 0);
+        if (xb >= 480) wide_stretch(w, p0, p1, 1);
+        return;
     }
-    if (xb >= 480) {
-        v[left].x = (float)d; v[1 - left].x = (float)(2 * d);
-        wide_pass(w, d, 2 * d - 1, v, 1, persp);
-    }
+    w = wide_slot_for(ge_fb_addr());
+    if (w && rows && ge.scis_y1 <= 0 && ge.scis_y2 >= 271 && (ge.clear || !ge.tex_enable))
+        wide_strip(w, p0, p1, xa, xb);
+    else
+        s_wide_run.open = 0;
 }
 
 int ge_wide_wing_for(int window_w, int window_h) {

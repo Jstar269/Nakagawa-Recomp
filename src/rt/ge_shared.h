@@ -761,7 +761,8 @@ void      ge_motion_tap_set(const GeMotionTap *tap);
  * x [D, 2D). The canvas gets a shifted copy of every transform-mode triangle and sprite that
  * leaves the screen while the target is a display framebuffer and the scissor spans the
  * screen's width, and two through-mode kinds stretched across the wings: clear-mode sprites
- * that reach a screen edge and untextured whole-screen sprites (fades). Other 2D stays in the
+ * that reach a screen edge and untextured whole-screen sprites (fades), in one piece or in
+ * neighbouring strips that may each have a scissor of their own (#5870). Other 2D stays in the
  * centre, and CPU writes and block transfers do not reach the wings. Without a GPU backend the
  * software rasterizer draws the canvases (ge_wide_canvas); with one, its wing hooks do.
  *
