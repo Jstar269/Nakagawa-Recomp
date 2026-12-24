@@ -938,6 +938,174 @@ static void pause_test_allow_pad(SDL_JoystickID id) {
 #define PAUSE_CHECK(cond, ...) do { if (!(cond)) { \
     fprintf(stderr, "pause_input_selftest: " __VA_ARGS__); fputc('\n', stderr); ok = 0; } } while (0)
 
+/* Pause in background (#5865), with made-up focus events, a clock the test moves and a stand-in
+ * for the focus SDL reports now. */
+static uint64_t s_focus_test_now;
+static bool s_focus_test_ours;
+static uint64_t focus_test_clock(void) { return s_focus_test_now; }
+static bool focus_test_ours(void) { return s_focus_test_ours; }
+
+static void focus_test_push(Uint32 type) {
+    SDL_Event ev;
+    SDL_zero(ev);
+    ev.type = type;
+    SDL_PushEvent(&ev);
+}
+
+/* One poll `ms` after the last one; returns the pause request it left. */
+static int focus_test_poll(unsigned ms) {
+    s_focus_test_now += ms * 1000000ull;
+    (void)pause_test_sample();
+    return sdl3vk_take_pause_request();
+}
+
+/* The window gets the focus and loses it, one poll each. */
+static void focus_test_leave(void) {
+    focus_test_push(SDL_EVENT_WINDOW_FOCUS_GAINED);
+    (void)focus_test_poll(16);
+    focus_test_push(SDL_EVENT_WINDOW_FOCUS_LOST);
+    (void)focus_test_poll(16);
+}
+
+static void focus_test_setting(const char *value) {
+    profile_test_setenv("SR_PAUSE_IN_BACKGROUND", value);
+    focus_pause_apply_setting();
+}
+
+static int pause_focus_test(SDL_Joystick *joy, uint32_t cross) {
+    enum { NONE = SDL3VK_PAUSE_REQUEST_NONE, LEFT = SDL3VK_PAUSE_REQUEST_FOCUS_LOST };
+    const int hidden = s_window_hidden, android = s_host_android;
+    const Uint32 lost = SDL_EVENT_WINDOW_FOCUS_LOST, gained = SDL_EVENT_WINDOW_FOCUS_GAINED;
+    PauseTestSink sink = {0};
+    int ok = 1;
+    s_focus_clock_ns = focus_test_clock;
+    s_focus_is_ours = focus_test_ours;
+    s_focus_test_ours = false;
+    s_window_hidden = 0;
+    s_host_android = 0;
+
+    /* Off: unset, empty and 0. A held click and the aim are let go either way. */
+    const char *const off[] = {NULL, "", "0"};
+    for (size_t i = 0; i < sizeof(off) / sizeof(off[0]); i++) {
+        focus_test_setting(off[i]);
+        focus_test_leave();
+        PAUSE_CHECK(focus_test_poll(5000) == NONE, "the setting is off (%zu), yet a loss asked", i);
+    }
+    /* A hidden window and Android never ask. */
+    s_window_hidden = 1;
+    focus_test_setting("1");
+    focus_test_leave();
+    PAUSE_CHECK(focus_test_poll(5000) == NONE, "a hidden window asked for the pause");
+    s_window_hidden = 0;
+    s_host_android = 1;
+    focus_test_setting("1");
+    focus_test_leave();
+    PAUSE_CHECK(focus_test_poll(5000) == NONE, "Android asked for the pause");
+    s_host_android = 0;
+
+    /* A window that never had the focus: its loss is not the player leaving. */
+    focus_test_setting("1");
+    PAUSE_CHECK(focus_test_poll(5000) == NONE, "a game that never had the focus asked");
+    focus_test_push(lost);
+    PAUSE_CHECK(focus_test_poll(16) == NONE && focus_test_poll(5000) == NONE,
+                "a loss without a focus before it asked");
+
+    /* Longer than the moment: asked once, at the moment's end and not before. */
+    focus_test_leave();
+    PAUSE_CHECK(focus_test_poll(383) == NONE, "the pause was asked for before the moment was over");
+    PAUSE_CHECK(focus_test_poll(17) == LEFT, "a loss that lasted did not ask for the pause");
+    PAUSE_CHECK(focus_test_poll(5000) == NONE, "one loss asked twice");
+    focus_test_push(lost);
+    PAUSE_CHECK(focus_test_poll(16) == NONE && focus_test_poll(5000) == NONE,
+                "a second loss event of the same absence asked again");
+    /* Back and away again: a new loss, a new request. */
+    focus_test_leave();
+    PAUSE_CHECK(focus_test_poll(400) == LEFT, "the second loss did not ask");
+
+    /* Back within the moment, also when one late poll sees both. */
+    focus_test_leave();
+    PAUSE_CHECK(focus_test_poll(200) == NONE, "asked after half the moment");
+    focus_test_push(gained);
+    PAUSE_CHECK(focus_test_poll(250) == NONE && focus_test_poll(5000) == NONE, "a short loss asked");
+    focus_test_push(lost);
+    focus_test_push(gained);
+    PAUSE_CHECK(focus_test_poll(5000) == NONE && focus_test_poll(5000) == NONE,
+                "a loss and its return in one late poll asked");
+    /* A dialog that blocked the thread: the return comes a little after the poll that saw the loss. */
+    focus_test_push(lost);
+    PAUSE_CHECK(focus_test_poll(60000) == NONE, "the wait began before the poll that saw the loss");
+    focus_test_push(gained);
+    PAUSE_CHECK(focus_test_poll(100) == NONE && focus_test_poll(5000) == NONE,
+                "the return after a blocking dialog did not cancel the request");
+    /* The focus is in a window of this process: nobody left. */
+    focus_test_leave();
+    s_focus_test_ours = true;
+    PAUSE_CHECK(focus_test_poll(5000) == NONE, "the game's own window counted as another one");
+    s_focus_test_ours = false;
+
+    /* A request not taken yet ends with the return; the player's own stays and wins. */
+    focus_test_leave();
+    s_focus_test_now += 400000000ull;
+    (void)pause_test_sample();
+    focus_test_push(gained);
+    PAUSE_CHECK(focus_test_poll(16) == NONE, "a request outlived the return");
+    focus_test_leave();
+    pause_test_key(SDLK_F1, false);
+    PAUSE_CHECK(focus_test_poll(400) == SDL3VK_PAUSE_REQUEST_USER, "the loss replaced the player's own request");
+    focus_test_leave();
+    pause_request_latch(SDL3VK_PAUSE_REQUEST_PAD_LOST);
+    PAUSE_CHECK(focus_test_poll(400) == SDL3VK_PAUSE_REQUEST_PAD_LOST, "the loss replaced the lost controller's request");
+
+    /* A refused request is asked again while the player is away, and not once they are back. */
+    focus_test_leave();
+    PAUSE_CHECK(focus_test_poll(400) == LEFT, "the loss before the retry did not ask");
+    sdl3vk_retry_focus_pause();
+    PAUSE_CHECK(focus_test_poll(200) == NONE && focus_test_poll(200) == LEFT, "the retry did not wait a moment and ask");
+    focus_test_push(gained);
+    (void)focus_test_poll(16);
+    sdl3vk_retry_focus_pause();
+    PAUSE_CHECK(focus_test_poll(5000) == NONE, "a retry after the return asked");
+
+    /* The menu is open: leaving asks for nothing, nor does resuming while still away. */
+    sdl3vk_set_input_claim(pause_test_sink, &sink);
+    focus_test_push(lost);
+    PAUSE_CHECK(focus_test_poll(5000) == NONE, "leaving with the menu open asked");
+    sdl3vk_set_input_claim(NULL, NULL);
+    PAUSE_CHECK(focus_test_poll(5000) == NONE, "resuming away from the window asked");
+    /* The menu opens within the moment after the loss. */
+    focus_test_leave();
+    sdl3vk_set_input_claim(pause_test_sink, &sink);
+    PAUSE_CHECK(focus_test_poll(100) == NONE, "a menu opened after the loss was asked for again");
+    sdl3vk_set_input_claim(NULL, NULL);
+    PAUSE_CHECK(focus_test_poll(5000) == NONE, "the loss before the menu asked after it");
+
+    /* What is held: a click is let go at the loss with the setting on and off, and a gamepad
+     * button, which SDL still reports, stays the game's until the menu opens. */
+    for (int on = 0; on < 2; on++) {
+        focus_test_setting(on ? "1" : "0");
+        focus_test_push(gained);
+        (void)focus_test_poll(16);
+        SDL_SetJoystickVirtualButton(joy, SDL_GAMEPAD_BUTTON_SOUTH, true);
+        (void)focus_test_poll(16);
+        s_mouse_held = 1u;
+        focus_test_push(lost);
+        (void)focus_test_poll(16);
+        PAUSE_CHECK(s_mouse_held == 0 && (sdl3vk_buttons() & cross),
+                    "a loss changed what is held (setting %d)", on);
+        SDL_SetJoystickVirtualButton(joy, SDL_GAMEPAD_BUTTON_SOUTH, false);
+        (void)focus_test_poll(16);
+    }
+
+    s_window_hidden = hidden;
+    s_host_android = android;
+    focus_test_setting(NULL);
+    s_focus_clock_ns = focus_clock_ns_default;
+    s_focus_is_ours = focus_is_ours_default;
+    s_pause_request = NONE;
+    (void)sdl3vk_take_pad_pulses();
+    return ok;
+}
+
 int sdl3vk_pause_input_selftest(void) {
     int ok = 1;
     if (!SDL_InitSubSystem(SDL_INIT_GAMEPAD)) {
@@ -1177,6 +1345,8 @@ int sdl3vk_pause_input_selftest(void) {
     SDL_SetJoystickVirtualAxis(joy, SDL_GAMEPAD_AXIS_LEFTX, 0);
     (void)pause_test_sample();
     (void)sdl3vk_take_pad_pulses();
+
+    PAUSE_CHECK(pause_focus_test(joy, cross), "the focus cases failed");
 
     /* Losing the open pad asks for the pause, and a pad still connected takes over: it was
      * passed by when it arrived, since one was open then. */

@@ -1273,6 +1273,22 @@ static void sr_gui_feed_keyboard(void) {
     }
 }
 
+/* The player went to another window (#5865). Never in a room, where the others would wait, nor in
+ * a run that something else drives or that is being recorded: those go on as without the setting.
+ * Before the game's first picture (the launcher may be asking about a slow start), and while a
+ * message or the keyboard is open, the pause can't open yet, so it is asked for again. */
+static int s_picture_shown;
+static int gui_dialog_automation(void);
+static void sr_gui_focus_pause(void) {
+    const char *video = getenv("SR_VIDEOREC_DIR");
+    if (gui_dialog_automation() || (video && video[0]) || sr_hle_net_in_room()) return;
+    if (s_picture_shown) {
+        const SrPauseVerdict verdict = sched_pause_request(SR_PAUSE_SRC_FOCUS_LOST);
+        if (verdict != SR_PAUSE_REFUSED_KEYBOARD && verdict != SR_PAUSE_REFUSED_DIALOG) return;
+    }
+    sdl3vk_retry_focus_pause();
+}
+
 /* Esc, F1 or Guide (or the open pad going away) asks the scheduler for a pause. The request
  * only latches: the pause opens at the scheduler's next switch point, and a refused request
  * leaves the game running (sched.c logs why). The person's own request also hides the render
@@ -1281,6 +1297,10 @@ static void sr_gui_take_pause_request(void) {
     int request = sdl3vk_take_pause_request();
     if (request == SDL3VK_PAUSE_REQUEST_USER) gui_render_notice_dismiss();
     if (request == SDL3VK_PAUSE_REQUEST_NONE || !sr_sched_on) return;
+    if (request == SDL3VK_PAUSE_REQUEST_FOCUS_LOST) {
+        sr_gui_focus_pause();
+        return;
+    }
     SrPauseSource source = SR_PAUSE_SRC_USER;
     if (request == SDL3VK_PAUSE_REQUEST_PAD_LOST) source = SR_PAUSE_SRC_PAD_LOST;
     else if (request == SDL3VK_PAUSE_REQUEST_BACKGROUND) source = SR_PAUSE_SRC_BACKGROUND;
@@ -3270,6 +3290,9 @@ pace:
     gui_present_end(accepted, gui_present_busy(gpu_action, cpu_result));
 #endif
     if (accepted) {
+#ifdef SR_SDL3VK
+        s_picture_shown = 1;
+#endif
         s_shown_fb.addr = fbaddr;
         s_shown_fb.fmt = fmt;
         s_shown_fb.stride = stride;
@@ -4690,6 +4713,11 @@ int sdl3vk_take_key_events(Sdl3VkKeyEvent *out, int max) {
 static int s_stub_pause_request = SDL3VK_PAUSE_REQUEST_NONE;
 static int s_stub_sched_pause_expected;
 static unsigned s_stub_sched_pause_calls;
+static SrPauseVerdict s_stub_sched_pause_verdict;
+static unsigned s_stub_focus_retries;
+static int s_stub_in_room;
+void sdl3vk_retry_focus_pause(void) { s_stub_focus_retries++; }
+int sr_hle_net_in_room(void) { return s_stub_in_room; }
 static SrPauseSource s_stub_sched_pause_source;
 int sdl3vk_take_pause_request(void) {
     const int request = s_stub_pause_request;
@@ -4713,7 +4741,7 @@ SrPauseVerdict sched_pause_request(SrPauseSource source) {
     if (!s_stub_sched_pause_expected) selftest_unexpected("sched_pause_request");
     s_stub_sched_pause_calls++;
     s_stub_sched_pause_source = source;
-    return (SrPauseVerdict)0;
+    return s_stub_sched_pause_verdict;
 }
 int sr_exit_request_stop_due(void) { s_stub_stop_due_calls++; return 0; }
 int sr_capture_is_armed(void) { return 0; }
@@ -5966,6 +5994,54 @@ static void selftest_render_notice_pause_request_hides(void) {
     assert(!s_render_notice.dismissed && s_stub_sched_pause_calls == 4u);
     s_stub_sched_pause_expected = 0;
 }
+
+static void selftest_dialog_env(const char *name, const char *value);
+
+/* Pause in background (#5865): the request reaches the scheduler only in a run a person plays, out
+ * of any room. It is asked for again while there is no picture yet or a message or the keyboard is
+ * open, and never otherwise. */
+static void selftest_focus_pause(void) {
+    static const char *const driven[] = { "SR_PADSCRIPT", "SR_PAD", "SR_EXIT_AT_VBLANK", "SR_PAUSE_SCRIPT",
+                                          "SR_RECORD", "SR_REPLAY", "SR_VIDEOREC_DIR" };
+    enum { DRIVEN = sizeof(driven) / sizeof(driven[0]) };
+    const int shown = s_picture_shown;
+    for (size_t i = 0; i < DRIVEN; i++) selftest_dialog_env(driven[i], NULL);
+    s_stub_sched_pause_calls = s_stub_focus_retries = 0;
+
+    s_picture_shown = 1;
+    s_stub_sched_pause_expected = 0;   /* any call to the scheduler fails the test */
+    s_stub_in_room = 1;
+    s_stub_pause_request = SDL3VK_PAUSE_REQUEST_FOCUS_LOST;
+    sync_sdl_input_state();
+    s_stub_in_room = 0;
+    for (size_t i = 0; i < DRIVEN; i++) {
+        selftest_dialog_env(driven[i], "1");
+        s_stub_pause_request = SDL3VK_PAUSE_REQUEST_FOCUS_LOST;
+        sync_sdl_input_state();
+        selftest_dialog_env(driven[i], NULL);
+    }
+    assert(s_stub_focus_retries == 0u);
+    s_picture_shown = 0;
+    s_stub_pause_request = SDL3VK_PAUSE_REQUEST_FOCUS_LOST;
+    sync_sdl_input_state();
+    assert(s_stub_focus_retries == 1u);
+
+    s_picture_shown = 1;
+    s_stub_sched_pause_expected = 1;
+    static const struct { SrPauseVerdict verdict; unsigned retries; } cases[] = {
+        {SR_PAUSE_ACCEPTED, 1u}, {SR_PAUSE_REFUSED_DIALOG, 2u}, {SR_PAUSE_REFUSED_KEYBOARD, 3u},
+        {SR_PAUSE_ALREADY, 3u}, {SR_PAUSE_REFUSED_STOPPING, 3u}, {SR_PAUSE_REFUSED_NO_PRESENTER, 3u}};
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        s_stub_sched_pause_verdict = cases[i].verdict;
+        s_stub_pause_request = SDL3VK_PAUSE_REQUEST_FOCUS_LOST;
+        sync_sdl_input_state();
+        assert(s_stub_sched_pause_calls == i + 1u && s_stub_sched_pause_source == SR_PAUSE_SRC_FOCUS_LOST);
+        assert(s_stub_focus_retries == cases[i].retries);
+    }
+    s_stub_sched_pause_verdict = SR_PAUSE_ACCEPTED;
+    s_stub_sched_pause_expected = 0;
+    s_picture_shown = shown;
+}
 #endif /* SR_SDL3VK */
 
 /* ---- the notice over the picture (#2151) ------------------------------------------------------
@@ -7021,6 +7097,7 @@ int main(int argc, char **argv) {
     selftest_render_path_features();
     selftest_render_fallback_line();
     selftest_render_notice_pause_request_hides();
+    selftest_focus_pause();
     selftest_screen_keyboard_enter_finishes();
     selftest_memory_notice();
     selftest_runtime_toast();

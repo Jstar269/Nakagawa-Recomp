@@ -694,6 +694,7 @@ static int s_swapchain_resize_pending = 0;
  * present replaces it); -1 when the rebuild made the renderer terminal. */
 static int create_swapchain(void);
 static void touch_apply_setting(void);
+static void focus_pause_apply_setting(void);
 static void touch_pad_follow_pad(void);
 static int apply_pending_resize(void) {
     if (!sdl3vk_resize_rebuild_due(s_swapchain_resize_pending, s_swap != VK_NULL_HANDLE,
@@ -2340,6 +2341,7 @@ int sdl3vk_init(const char *title) {
         sdl3vk_hud_set_enabled(1);
     }
     touch_apply_setting();
+    focus_pause_apply_setting();
 
     sdl3vk_init_input_profile();
     pad_rescan(0);
@@ -2555,6 +2557,26 @@ static uint32_t       s_claim_saved_pulse, s_claim_saved_pad_pulse;
 static float          s_mouse_fx, s_mouse_fy;
 static NkAimState     s_aim_state;
 static bool           s_mouse_captured;
+/* Pause in background (#5865, SR_PAUSE_IN_BACKGROUND). SDL reports a focus loss for a volume
+ * popup or a window that opens and closes too, so a loss counts only once it has lasted
+ * FOCUS_LEFT_NS and the focus is still in no window of this process. The wait starts when the poll
+ * sees the loss, not at the event's own time: after a dialog that blocked this thread the window
+ * gets its focus back a little later. Each loss asks once; the next needs the focus back first. */
+#define FOCUS_LEFT_NS 400000000ull
+typedef enum FocusPause {
+    FOCUS_PAUSE_IDLE = 0,   /* never had the focus, or this loss is dealt with */
+    FOCUS_PAUSE_HERE,       /* the window has the focus */
+    FOCUS_PAUSE_WAITING,    /* lost at s_focus_lost_ns; may still be a short loss */
+    FOCUS_PAUSE_ASKED       /* the pause was asked for; the player is still away */
+} FocusPause;
+static bool           s_focus_pause_on;
+static FocusPause     s_focus_pause;
+static uint64_t       s_focus_lost_ns;
+static uint64_t focus_clock_ns_default(void) { return SDL_GetTicksNS(); }
+static bool focus_is_ours_default(void) { return SDL_GetKeyboardFocus() != NULL; }
+/* Test seams: the clock, and whether a window of this process has the focus now. */
+static uint64_t     (*s_focus_clock_ns)(void) = focus_clock_ns_default;
+static bool         (*s_focus_is_ours)(void) = focus_is_ours_default;
 /* The mouse buttons the game has seen pressed (#1791), one bit per NK_HOST_KEY_MOUSE_* key:
  * set by a press the game had the input for, cleared by its release (wherever it went) and by
  * a focus loss, so a click made for a menu or the overlay is never held for the game, and no
@@ -2821,11 +2843,47 @@ static bool aim_poll(const NkAimConfig *cfg, uint8_t *lx, uint8_t *ly) {
 
 static void pause_request_latch(int request) {
     if (s_claim_sink) return;
-    /* Priority: the person's own request > pad-lost > background. */
+    /* Priority: the person's own request > pad-lost > background or focus-lost. */
     if (s_pause_request == SDL3VK_PAUSE_REQUEST_USER) return;
     if (s_pause_request == SDL3VK_PAUSE_REQUEST_PAD_LOST &&
-        request == SDL3VK_PAUSE_REQUEST_BACKGROUND) return;
+        (request == SDL3VK_PAUSE_REQUEST_BACKGROUND ||
+         request == SDL3VK_PAUSE_REQUEST_FOCUS_LOST)) return;
     s_pause_request = request;
+}
+
+/* Read when the window opens. Android pauses by itself when the app is left, and nobody leaves a
+ * window that is never shown. */
+static void focus_pause_apply_setting(void) {
+    const char *value = getenv("SR_PAUSE_IN_BACKGROUND");
+    s_focus_pause_on = value && value[0] && strcmp(value, "0") != 0 && !s_host_android &&
+                       !s_window_hidden;
+    s_focus_pause = FOCUS_PAUSE_IDLE;
+}
+
+static void focus_pause_event(Uint32 type) {
+    if (type == SDL_EVENT_WINDOW_FOCUS_GAINED) {
+        s_focus_pause = FOCUS_PAUSE_HERE;
+        if (s_pause_request == SDL3VK_PAUSE_REQUEST_FOCUS_LOST)
+            s_pause_request = SDL3VK_PAUSE_REQUEST_NONE;
+    } else if (s_claim_sink) {
+        s_focus_pause = FOCUS_PAUSE_IDLE;   /* the menu is open already */
+    } else if (s_focus_pause == FOCUS_PAUSE_HERE) {
+        s_focus_pause = FOCUS_PAUSE_WAITING;
+        s_focus_lost_ns = s_focus_clock_ns();
+    }
+}
+
+/* After a poll has read every event, so a loss and its return in one poll are a short loss
+ * however long the poll was away. */
+static void focus_pause_check(void) {
+    if (!s_focus_pause_on || s_focus_pause != FOCUS_PAUSE_WAITING ||
+        s_focus_clock_ns() - s_focus_lost_ns < FOCUS_LEFT_NS) return;
+    if (s_focus_is_ours()) {
+        s_focus_pause = FOCUS_PAUSE_HERE;
+        return;
+    }
+    s_focus_pause = FOCUS_PAUSE_ASKED;
+    pause_request_latch(SDL3VK_PAUSE_REQUEST_FOCUS_LOST);
 }
 
 /* The profile key of an SDL mouse button, or NK_HOST_KEY_NONE for a button with none. */
@@ -3232,7 +3290,9 @@ static void poll_input_on_this_stack(void *arg) {
             aim_reset();
             nk_touch_controls_init(&s_touch);
             s_mouse_held = 0;
+            focus_pause_event(ev.type);
             break;
+        case SDL_EVENT_WINDOW_FOCUS_GAINED: focus_pause_event(ev.type); break;
         case SDL_EVENT_MOUSE_BUTTON_UP: {
             /* A release counts wherever the press went, so no click stays held. A tap or a pen
              * lifting is not a mouse button letting go. */
@@ -3361,6 +3421,7 @@ static void poll_input_on_this_stack(void *arg) {
         }
     }
     pump_end();
+    focus_pause_check();
 
     int key_count = 0;
     const bool *k = s_key_state_fn ? s_key_state_fn(&key_count) : SDL_GetKeyboardState(&key_count);
@@ -3577,6 +3638,12 @@ int sdl3vk_take_pause_request(void) {
     return request;
 }
 
+void sdl3vk_retry_focus_pause(void) {
+    if (s_focus_pause != FOCUS_PAUSE_ASKED) return;
+    s_focus_pause = FOCUS_PAUSE_WAITING;
+    s_focus_lost_ns = s_focus_clock_ns();
+}
+
 int sdl3vk_app_backgrounded(void) { return s_app_background; }
 
 unsigned sdl3vk_take_away_periods(SrAwayPeriod *out, unsigned cap) {
@@ -3596,6 +3663,7 @@ void sdl3vk_set_input_claim(Sdl3VkInputSink sink, void *user) {
             s_button_pulse = 0;
             s_pad_pulse = 0;
             s_pause_request = SDL3VK_PAUSE_REQUEST_NONE;
+            if (s_focus_pause == FOCUS_PAUSE_WAITING) s_focus_pause = FOCUS_PAUSE_IDLE;
         }
         s_claim_sink = sink;
         s_claim_user = user;

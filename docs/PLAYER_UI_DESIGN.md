@@ -874,8 +874,10 @@ an ON track turns `accent_pressed` and an OFF track's edge turns `muted`; the re
 switch colours and draws the 4 px white focus ring between 2 px black keylines. Touch hides the focus ring.
 Choices with more states, including Automatic, keep their buttons.
 
-The SETTINGS tab (#1302) has two cards. GAME contains Resolution, VSync, Game fullscreen, Scaling, Play mode
-and Auto save backups (Off or 1–20 backups per game). LAUNCHER AND SOUND contains Game volume, Launcher
+The SETTINGS tab (#1302) has two cards. GAME contains Resolution, VSync, Game fullscreen, Scaling, Play mode,
+Auto save backups (Off or 1–20 backups per game) and Pause in background (#5865, `pause_in_background` in
+`settings.json`, off by default, not shown on Android). It opens the pause menu when the player goes to another
+window, one on a second screen included, but never in an Online or Local play room. LAUNCHER AND SOUND contains Game volume, Launcher
 fullscreen, Accessibility, Menu sounds, Controls, Check for updates, Launcher music, Music volume and Game page
 music, then the controller and saves folder captions. CHECK FOR UPDATES opens the Updates card and asks GitHub
 (see [network use](SETUP.md#network-use)). Left and Right go to the row beside in the other card, which each

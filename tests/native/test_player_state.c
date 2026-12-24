@@ -33868,6 +33868,7 @@ int main(int argc, char **argv) {
         applied.present_scaling = NK_PRESENT_SCALING_INTEGER;
         applied.fps_cap = -1;
         applied.vsync = false;
+        applied.pause_in_background = true;
         applied.fullscreen = true;
         applied.master_volume = 55;
         applied.reduce_motion_choice = PLAYER_SYSTEM_CHOICE_ON;
@@ -33881,6 +33882,7 @@ int main(int argc, char **argv) {
         assert(cfg.present_scaling == NK_PRESENT_SCALING_INTEGER);
         assert(cfg.fps_cap == -1);
         assert(cfg.vsync == false);
+        assert(cfg.pause_in_background == true);
         assert(cfg.fullscreen == true);
         assert(cfg.master_volume == 55);
         assert(cfg.developer_mode == true);   /* the runtime's developer pages follow it (#314) */
@@ -37308,6 +37310,7 @@ int main(int argc, char **argv) {
         assert(s_app->settings.present_scaling == NK_PRESENT_SCALING_SHARP);
         assert(s_app->settings.fps_cap == -1);
         assert(s_app->settings.vsync == true);
+        assert(s_app->settings.pause_in_background == false);
         assert(s_app->settings.fullscreen == false);
         assert(s_app->settings.launcher_fullscreen == false);
         assert(s_app->settings.reduce_motion_choice == PLAYER_SYSTEM_CHOICE_AUTO);
@@ -37349,6 +37352,8 @@ int main(int argc, char **argv) {
         assert(s_app->settings.launcher_music_volume == 35);
         player_app_toggle_launcher_game_music(s_app);
         assert(s_app->settings.launcher_game_music == false);
+        player_app_toggle_pause_in_background(s_app);
+        assert(s_app->settings.pause_in_background == true);
         s_app->settings.launcher_window_maximized = true;
         s_app->settings.launcher_window_position_valid = true;
         s_app->settings.launcher_window_x = -1600;
@@ -37377,6 +37382,24 @@ int main(int argc, char **argv) {
         assert(s_app2->settings.launcher_music == true);
         assert(s_app2->settings.launcher_music_volume == 35);
         assert(s_app2->settings.launcher_game_music == false);
+        assert(s_app2->settings.pause_in_background == true);
+        /* A file from before the setting, and one with another kind of value, read as off. */
+        {
+            static const char *const old_files[] = {
+                "{\"schema_version\": 2, \"vsync\": false}",
+                "{\"schema_version\": 2, \"pause_in_background\": \"on\"}"};
+            char old_path[760];
+            snprintf(old_path, sizeof(old_path), "%s.before", test_settings_path);
+            for (size_t i = 0; i < sizeof(old_files) / sizeof(old_files[0]); i++) {
+                PlayerApp *old_app = (PlayerApp *)calloc(1, sizeof(PlayerApp));
+                assert(old_app != NULL);
+                write_text_file(old_path, old_files[i]);
+                assert(player_app_load_settings(old_app, old_path) == NK_OK);
+                assert(old_app->settings.pause_in_background == false);
+                free(old_app);
+            }
+            remove(old_path);
+        }
         assert(s_app2->settings.library_sort == PLAYER_LIBRARY_SORT_PLAYED);
         /* The sort is saved by name; a name this build does not know keeps the default. */
         s_app2->settings.library_sort = PLAYER_LIBRARY_SORT_NAME;

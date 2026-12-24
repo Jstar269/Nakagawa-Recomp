@@ -845,6 +845,17 @@ static void adhoc_fill_nickname(uint8_t out[128]) {
     }
 }
 
+/* recomp.h. A create or a join under way counts: the others see the player arrive before the
+ * lobby's answer reaches the game. */
+int sr_hle_net_in_room(void) {
+#ifndef __3DS__
+    if (s_lan_host) return 1;
+#endif
+    return s_adhocctl.online_active &&
+           (s_adhocctl.state == 1 || s_adhocctl.request == ADHOCCTL_REQ_CREATE ||
+            s_adhocctl.request == ADHOCCTL_REQ_CONNECT);
+}
+
 static void adhoc_close_sockets_and_matching(void);
 static void adhoc_detach_transport_slots(void);
 

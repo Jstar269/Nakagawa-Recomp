@@ -567,15 +567,20 @@ int sdl3vk_touch_pad_setting(const char *value);
 /* ---- in-game pause (#1159) ----------------------------------------------------------
  * Esc, F1 and the pad's Guide button ask for the pause overlay. They are consumed: none of
  * them reaches the game, and Esc no longer closes the window. Losing the open pad asks for
- * a pause too. The request is latched until taken; it is not latched while the input is
+ * a pause too, and so does the player leaving for another window when SR_PAUSE_IN_BACKGROUND
+ * is on (#5865). The request is latched until taken; it is not latched while the input is
  * claimed (the overlay is already open). */
 enum {
     SDL3VK_PAUSE_REQUEST_NONE = 0,
     SDL3VK_PAUSE_REQUEST_USER = 1,      /* Esc, F1 or Guide */
     SDL3VK_PAUSE_REQUEST_PAD_LOST = 2,  /* the open gamepad was disconnected */
-    SDL3VK_PAUSE_REQUEST_BACKGROUND = 3 /* the app moved to the background */
+    SDL3VK_PAUSE_REQUEST_BACKGROUND = 3, /* the app moved to the background */
+    SDL3VK_PAUSE_REQUEST_FOCUS_LOST = 4 /* the player went to another window and stayed there */
 };
 int sdl3vk_take_pause_request(void);
+/* A FOCUS_LOST request that could not open the menu yet: asked again after another moment, for as
+ * long as the player stays away. */
+void sdl3vk_retry_focus_pause(void);
 /* Unlike a pause request, this survives polling and an overlay's input claim. */
 int sdl3vk_app_backgrounded(void);
 /* The periods the app spent away when the background and foreground events came in one poll

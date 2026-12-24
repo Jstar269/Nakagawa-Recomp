@@ -1693,6 +1693,7 @@ void player_app_settings_init_default(PlayerSettings *settings) {
     settings->fullscreen = false;
     settings->launcher_fullscreen = false;
     settings->vsync = true;
+    settings->pause_in_background = false;
     settings->graphics_preset = PLAYER_PRESET_CUSTOM;
     settings->fps_cap = -1;
     settings->master_volume = 80;
@@ -2421,6 +2422,11 @@ NkResult player_app_load_settings(PlayerApp *app, const char *file_path) {
         app->settings.vsync = vsync_val;
     }
 
+    bool background_val = false;
+    if (nk_json_get_bool(nk_json_obj_get(root, "pause_in_background"), &background_val)) {
+        app->settings.pause_in_background = background_val;
+    }
+
     NkJsonNode *fs_node = nk_json_obj_get(root, "fullscreen");
     bool fs_val = false;
     if (fs_node && nk_json_get_bool(fs_node, &fs_val)) {
@@ -2927,6 +2933,8 @@ NkResult player_app_save_settings(const PlayerApp *app, const char *file_path) {
     }
     fprintf(f, "  \"fps_cap\": %d,\n", app->settings.fps_cap);
     fprintf(f, "  \"vsync\": %s,\n", app->settings.vsync ? "true" : "false");
+    fprintf(f, "  \"pause_in_background\": %s,\n",
+            app->settings.pause_in_background ? "true" : "false");
     fprintf(f, "  \"fullscreen\": %s,\n", app->settings.fullscreen ? "true" : "false");
     fprintf(f, "  \"launcher_fullscreen\": %s,\n",
             app->settings.launcher_fullscreen ? "true" : "false");
@@ -3608,6 +3616,12 @@ void player_app_toggle_vsync(PlayerApp *app) {
     if (!app) return;
     app->settings.vsync = !app->settings.vsync;
     graphics_preset_row_edited(app);
+    maybe_persist_settings(app);
+}
+
+void player_app_toggle_pause_in_background(PlayerApp *app) {
+    if (!app) return;
+    app->settings.pause_in_background = !app->settings.pause_in_background;
     maybe_persist_settings(app);
 }
 
@@ -9787,6 +9801,7 @@ void player_app_apply_settings_to_session(const PlayerSettings *settings,
     config->present_scaling = settings->present_scaling;
     config->fps_cap = settings->fps_cap;
     config->vsync = settings->vsync;
+    config->pause_in_background = settings->pause_in_background;
     config->fullscreen = settings->fullscreen;
     config->master_volume = settings->master_volume;
     config->developer_mode = settings->developer_mode;

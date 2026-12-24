@@ -5264,9 +5264,9 @@ class NativePlayerUiTests(unittest.TestCase):
         "music_volume_up": str(0x4559),
         "save_backups_down": str(0x45BA), "save_backups_up": str(0x45BB),
     }
-    # From Resolution, Down passes VSync, fullscreen, scaling, Play mode and Auto save backups
-    # before entering the button row at Third-party notices.
-    TO_SETTINGS_BUTTONS = ("KEY_DOWN",) * 6
+    # From Resolution, Down passes VSync, fullscreen, scaling, Play mode, Auto save backups and
+    # Pause in background before entering the button row at Third-party notices.
+    TO_SETTINGS_BUTTONS = ("KEY_DOWN",) * 7
 
     def focus_trail(self, run: dict[str, object]) -> list[str]:
         """The controls the next UI focused, with repeats collapsed."""

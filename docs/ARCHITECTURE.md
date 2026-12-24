@@ -1238,7 +1238,8 @@ Clock ownership:
   the game left closed never leads them or counts as connected (#4981).
 
   In the SDL3/Vulkan window, `Esc`, `F1` or the controller's Guide button asks for the pause,
-  and so does losing the open controller (`src/rt/gpu_sdl3vk/sdl3vk.c`, `src/rt/gui.c`). On
+  and so does losing the open controller (`src/rt/gpu_sdl3vk/sdl3vk.c`, `src/rt/gui.c`). With
+  `SR_PAUSE_IN_BACKGROUND` on, so does going to another window for 400 ms, but not in a room. On
   Android the system's Back (`SDLK_AC_BACK`) is `Esc`, in the game and in the overlay: the
   runtime traps it, so it never ends `TitleActivity`. On Android 16 and newer,
   `TitleActivity` registers a back callback that sends it to SDL. The

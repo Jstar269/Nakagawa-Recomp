@@ -2722,7 +2722,8 @@ typedef enum {
     SR_PAUSE_SRC_USER = 1,
     SR_PAUSE_SRC_PAD_LOST,
     SR_PAUSE_SRC_SCRIPT,
-    SR_PAUSE_SRC_BACKGROUND
+    SR_PAUSE_SRC_BACKGROUND,
+    SR_PAUSE_SRC_FOCUS_LOST       /* the player went to another window (SR_PAUSE_IN_BACKGROUND) */
 } SrPauseSource;
 /* An interval of host time, [start_ns, end_ns), the app was away (SrPauseHost.take_away_periods). */
 typedef struct SrAwayPeriod {
@@ -2778,6 +2779,9 @@ void         gui_pause_leave(void);
 int      sr_exit_request_quit(void);
 int      sr_exit_request_expired(void);
 int      sr_exit_request_stop_due(void);
+/* 1 while the game is in a room with others over Online play or Local play, is entering one, or
+ * hosts one from this device: a pause would keep the others waiting (src/rt/hle_network.c). */
+int      sr_hle_net_in_room(void);
 SrPauseVerdict sched_pause_request(SrPauseSource source);
 int      sched_pause_active(void);
 /* The source of the pause requested or open now (the presenter opens on the controller
