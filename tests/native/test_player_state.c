@@ -11955,6 +11955,62 @@ static void test_queue_retry_tools_waits_for_running_build(PlayerApp *app) {
            "while the player's own build runs PASS\n");
 }
 
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+/* #4922: with the host answering Android, every request for a build is refused where it is made,
+ * whatever the screens offer, and with this PC's own host the same calls answer. On entry nothing
+ * is queued and two games are outdated, ULUS99998 first; the same is true on return.
+ * Failing before: Add to queue and a rebuild put a game into the queue on Android. */
+static void test_android_host_refuses_build_requests(PlayerApp *app) {
+    const NkHostKind host = nk_platform_host_kind();
+    PlayerRebuildQueue *queue = &app->rebuild_queue;
+    PlayerOutdatedScan *scan = (PlayerOutdatedScan *)calloc(1, sizeof(*scan));
+    PlayerPreflightCheck check = {0};
+    char path[MAX_PATH_LEN];
+    char prompt_version[sizeof(app->settings.rebuild_prompt_version)];
+    assert(scan != NULL && !queue->active && queue->count == 0);
+    assert(player_app_outdated_count(app) == 2);
+    assert(player_app_rebuild_queue_path(app, path, sizeof(path)));
+    snprintf(prompt_version, sizeof(prompt_version), "%s", app->settings.rebuild_prompt_version);
+    strcpy(check.code, "RUNTIME_PACKAGE");
+    check.status = PREFLIGHT_STALE;
+
+    nk_platform_test_set_host_kind(NK_HOST_ANDROID);
+    assert(!player_app_build_queue_add(app, 0));
+    assert(!player_app_rebuild_enqueue(app, "ULUS99998"));
+    assert(!player_app_rebuild_all(app));
+    assert(!player_app_rebuild_packages(app, NULL));
+    assert(!queue->active && queue->count == 0 && !queue_file_exists(app));
+    assert(!player_app_selected_package_outdated(app, &app->games[0]));
+    assert(!player_app_outdated_scan_begin(app, scan) && !app->outdated.scan_running);
+    write_text_file(path,
+        "{\"format\":\"nakagawa-rebuild-queue\",\"schema_version\":1,"
+        "\"titles\":[{\"disc_id\":\"ULUS99998\",\"state\":\"pending\"}]}\n");
+    assert(!player_app_rebuild_queue_load(app) && !queue->active);
+    assert(!player_app_start_package_build(app, 0) && !app->build_session.is_building);
+    assert(strcmp(app->last_error.error_code, "PACKAGE_BUILD_REFUSED") == 0);
+    assert(strcmp(player_preflight_status_word(&check), "Out of date") == 0);
+
+    nk_platform_test_set_host_kind(host);
+    assert(strcmp(player_preflight_status_word(&check), "Build again") == 0);
+    assert(player_app_rebuild_queue_load(app) && queue->active && queue->count == 1);
+    memset(queue, 0, sizeof(*queue));
+    assert(nk_remove_utf8(path) == 0);
+    assert(player_app_selected_package_outdated(app, &app->games[0]));
+    assert(player_app_outdated_scan_begin(app, scan) && app->outdated.scan_running);
+    assert(player_app_build_queue_add(app, 0) && queue->active && queue->count == 1);
+    memset(queue, 0, sizeof(*queue));
+    assert(nk_remove_utf8(path) == 0);
+
+    app->outdated.scan_running = false;
+    snprintf(app->settings.rebuild_prompt_version, sizeof(app->settings.rebuild_prompt_version),
+             "%s", prompt_version);
+    memset(&app->last_error, 0, sizeof(app->last_error));
+    app->active_view = VIEW_LIBRARY;
+    free(scan);
+    printf("[PLAYER_STATE_TEST] an Android host refuses every build request PASS\n");
+}
+#endif
+
 /* Games built by an older Nakagawa (owner decision, 2026-10-29), through the
  * same package-builder child as the rebuild test above. `app` holds one
  * experimental title with a valid package and a disc in place; install_root
@@ -12102,6 +12158,9 @@ static void test_outdated_packages_rebuild(PlayerApp *app, const char *user_root
     player_app_rebuild_banner_dismiss(app);
     assert(!player_app_rebuild_banner_visible(app));
     printf("[PLAYER_STATE_TEST] the rebuild prompt shows once per update, the banner until none remain PASS\n");
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+    test_android_host_refuses_build_requests(app);
+#endif
 
     /* Another image of the same disc cannot take over Play anyway (#4811). */
     app->request_launch = false;
@@ -20885,6 +20944,27 @@ static void test_psn_package_imports_as_its_iso(void) {
 #endif
         free(package_bytes);
     }
+
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+    /* #4922: a package that has gone since it was checked. A PC names its drive; an Android
+       device has none to connect. Failing before: both said to check the drive. */
+    {
+        const NkHostKind host = nk_platform_host_kind();
+        PlayerPsnPackage gone = package;
+        gone.pbp_path[strlen(gone.pbp_path) - 1u] = 'X'; /* no such file */
+        assert(nk_platform_path_missing(gone.pbp_path));
+        assert(!player_psn_package_convert(&gone, NULL, code, sizeof(code), message,
+                                           sizeof(message)));
+        assert(strcmp(code, "DISC_IMAGE_READ_FAILED") == 0);
+        assert(strstr(message, "Check that the drive it is on is connected") != NULL);
+        nk_platform_test_set_host_kind(NK_HOST_ANDROID);
+        assert(!player_psn_package_convert(&gone, NULL, code, sizeof(code), message,
+                                           sizeof(message)));
+        nk_platform_test_set_host_kind(host);
+        assert(strcmp(code, "DISC_IMAGE_READ_FAILED") == 0);
+        assert(strcmp(message, NK_UI_EN_WIZARD_PSN_UNREADABLE_DEVICE) == 0);
+    }
+#endif
 
     /* A package this account may not read is refused as access denied, not as a drive that
        may be gone (review of #2779). The permissions are taken away and given back through

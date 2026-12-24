@@ -2757,7 +2757,18 @@ NkDeviceForm nk_platform_device_form(void) {
     return (NkDeviceForm)form;
 }
 
+#if defined(NK_PLAYER_STATE_TEST_SEAMS) || defined(NK_PLAYER_UI_REGRESSION_TEST)
+static int s_test_host_kind = -1;
+
+void nk_platform_test_set_host_kind(NkHostKind host) {
+    s_test_host_kind = (int)host;
+}
+#endif
+
 NkHostKind nk_platform_host_kind(void) {
+#if defined(NK_PLAYER_STATE_TEST_SEAMS) || defined(NK_PLAYER_UI_REGRESSION_TEST)
+    if (s_test_host_kind >= 0) return (NkHostKind)s_test_host_kind;
+#endif
 #if defined(__ANDROID__)   /* before __linux__, which Android also defines */
     return NK_HOST_ANDROID;
 #elif defined(__APPLE__)

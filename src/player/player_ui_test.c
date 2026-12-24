@@ -1516,6 +1516,7 @@ bool player_ui_test_parse_arg(PlayerUiTest *t, const char *arg) {
 }
 
 void player_ui_test_check_environment(PlayerUiTest *t) {
+    if (t->mode && getenv("NK_UI_TEST_ANDROID_HOST")) nk_platform_test_set_host_kind(NK_HOST_ANDROID);
     s_ui_test_package_gate_disc = t->mode ? getenv("NK_UI_TEST_PACKAGE_GATE_DISC") : NULL;
     if (s_ui_test_package_gate_disc) {
         s_ui_test_package_gate = SDL_CreateSemaphore(0);

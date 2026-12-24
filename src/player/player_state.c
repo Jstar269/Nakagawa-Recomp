@@ -17295,6 +17295,15 @@ static void player_psn_identity_failed(const NkDiscExpandStatus *status, bool im
                       status->message);
 }
 
+/* A package that has gone since it was checked. A PC names the drive it may be on; a phone or a
+   handheld has none to connect (#4922). */
+static void player_psn_unreadable(const char *pc_text, char *code, size_t code_size,
+                                  char *message, size_t message_size) {
+    player_psn_result(code, code_size, NK_DISC_READ_FAILED, message, message_size, "%s",
+                      nk_platform_host_kind() == NK_HOST_ANDROID
+                          ? NK_UI_STR(WIZARD_PSN_UNREADABLE_DEVICE) : pc_text);
+}
+
 /* The retail conversion while the caller holds the package open with writes denied. Its
    stamp is taken before anything reads it; its identity is read whole on the worker on
    every add, and the image in place is used only when its record names this identity
@@ -17321,9 +17330,9 @@ static bool player_psn_retail_convert(const PlayerPsnPackage *package,
     int rc;
     bridge.callbacks = callbacks;
     if (!nk_disc_source_stamp(package->pbp_path, &stamp)) {
-        player_psn_result(code, code_size, NK_DISC_READ_FAILED, message, message_size,
-                          "The package could not be read. Check that the drive it is on is "
-                          "connected, then add it again.");
+        player_psn_unreadable("The package could not be read. Check that the drive it is on is "
+                              "connected, then add it again.", code, code_size, message,
+                              message_size);
         return false;
     }
     if (!nk_disc_file_identity(package->pbp_path, &identity_hooks, identity, NULL,
@@ -17452,13 +17461,16 @@ bool player_psn_package_convert(const PlayerPsnPackage *package,
     errno = 0;
     held = nk_platform_open_read_deny_writes(package->pbp_path, &shared);
     if (held == NULL) {
-        player_psn_result(code, code_size, NK_DISC_READ_FAILED, message, message_size,
-                          errno == EACCES
-                              ? "Access to the package was denied, so it could not be read. "
-                                "Check that your account may read the file (its permissions), "
-                                "then add it again."
-                              : "The package could not be opened for reading. Check that the "
-                                "drive it is on is connected, then add it again.");
+        if (errno == EACCES) {
+            player_psn_result(code, code_size, NK_DISC_READ_FAILED, message, message_size,
+                              "Access to the package was denied, so it could not be read. "
+                              "Check that your account may read the file (its permissions), "
+                              "then add it again.");
+        } else {
+            player_psn_unreadable("The package could not be opened for reading. Check that the "
+                                  "drive it is on is connected, then add it again.", code,
+                                  code_size, message, message_size);
+        }
         return false;
     }
     if (shared) {
@@ -20497,6 +20509,7 @@ static void player_rebuild_queue_drop(PlayerRebuildQueue *queue, int index) {
    (NULL: the first card with the disc ID). */
 static bool player_rebuild_queue_add(PlayerApp *app, const char *disc_id, const char *iso_path,
                                      PlayerQueueKind kind) {
+    if (!title_page_can_build_here(nk_platform_host_kind())) return false;
     PlayerRebuildQueue *queue = &app->rebuild_queue;
     if (!player_rebuild_disc_id_valid(disc_id)) return false;
     int game = iso_path ? player_app_find_game_by_image(app, disc_id, iso_path)

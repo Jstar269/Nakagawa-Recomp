@@ -845,6 +845,7 @@ class AndroidAppContractTests(unittest.TestCase):
             "player_state.c": (
                 "player_app_start_package_build_view", "player_app_outdated_scan_begin",
                 "player_app_selected_package_outdated", "player_app_rebuild_queue_load",
+                "player_rebuild_queue_add",
                 "player_preflight_status_word_for_host", "player_preflight_plain_message_for_host",
             ),
         }

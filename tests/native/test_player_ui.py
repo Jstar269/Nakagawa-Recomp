@@ -12564,6 +12564,42 @@ class NativePlayerUiTests(unittest.TestCase):
 
     TITLE_ANDROID_FILE = str(0x2025)
 
+    def test_an_android_host_offers_no_build_on_any_page(self) -> None:
+        """#4922: the launcher's own models, built with the host set to Android, offer no build,
+        and this PC's do. Each page asks title_page_can_build_here itself, so a page that turned
+        the answer around fails here."""
+        def drawn(run: dict[str, object]) -> str:
+            pages = re.findall(r"\[PLAYER_UI_TEST\] page_text (.*)", str(run["stdout"]))
+            self.assertTrue(pages, run["stdout"])
+            return " ".join(pages[-1].split())
+
+        def title(run: dict[str, object]) -> tuple[str, str]:
+            frames = run["frames"]
+            assert isinstance(frames, list)
+            return frames[-1]["next_primary"], frames[-1]["next_primary_label"]
+
+        for android in (False, True):
+            env = {"NK_UI_TEST_PAGE_TEXT": "1", **({"NK_UI_TEST_ANDROID_HOST": "1"} if android else {})}
+            wait = ("WAIT_MS=300", "WAIT_LAID_OUT=5000")
+            with self.subTest(android=android, page="wizard"):
+                self.assertEqual("gets it ready to build and play" in drawn(
+                    self.next_ui_run("wizard", wait, env_extra=env)), not android)
+            with self.subTest(android=android, page="settings"):
+                self.assertEqual("BUILD TOOLS AND CACHE" in drawn(
+                    self.next_ui_run("settings", wait, env_extra=env)), not android)
+            with self.subTest(android=android, page="game found"):
+                self.assertEqual("then build it there to play" in drawn(
+                    self.next_ui_run("supported", wait, env_extra=env)), not android)
+            with self.subTest(android=android, page="library"):
+                run = self.next_ui_run("library", wait, library_titles=1, wait_background=True,
+                                       env_extra=env)
+                self.assertEqual(title(run), ("0", "disabled:") if android else ("2", "BUILD_GAME"))
+            with self.subTest(android=android, page="title"):
+                run = self.next_ui_run("library", (*wait, "KEY_RETURN", *wait), library_titles=1,
+                                       wait_background=True, env_extra=env)
+                self.assertEqual("BUILD GAME" in drawn(run), not android)
+                self.assertEqual("CHOOSE EXPORTED FILE" in drawn(run), android)
+
     def test_android_title_page_offers_choose_exported_file(self) -> None:
         """#4212: on an Android host a game with no package offers Choose exported file; the button
         takes the focus and opens the picker, and the file picked goes to the job, which here (a PC

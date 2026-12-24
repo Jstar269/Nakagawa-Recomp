@@ -270,6 +270,7 @@ NkUiTextBackend nk_ui_text_fixed(void);
 #define NK_UI_EN_WIZARD_HOMEBREW_DEVICE_FORMAT "Adding %.120s as a disc image on this device…"
 #define NK_UI_EN_WIZARD_PSN_FORMAT "Converting %.120s (%s) to a disc image on this device…"
 #define NK_UI_EN_WIZARD_PSN_DEVICE_FORMAT "Converting %.120s (%s) to a disc image on this device…"
+#define NK_UI_EN_WIZARD_PSN_UNREADABLE_DEVICE "The package couldn't be read. Check that the file is still on this device, then add it again."
 #define NK_UI_EN_WIZARD_DISC_COPYING_NOTE "Copying the disc's files into Nakagawa's data folder."
 #define NK_UI_EN_WIZARD_DISC_NEEDS_FILES_NOTE "This game needs files from your own disc before Nakagawa can use it."
 #define NK_UI_EN_WIZARD_DISC_BLOCKED_NOTE "This game can't be played in this version yet."
