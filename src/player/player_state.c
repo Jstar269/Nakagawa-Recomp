@@ -8661,6 +8661,9 @@ void player_app_ask_add_build(PlayerApp *app, int index, bool replace) {
     app->add_build_ask.game = player_game_identity(&app->games[index]);
     app->add_build_ask.replace = replace;
     app->add_build_ask.visible = true;
+    /* The question shows only on screen: this line tells a log, and the emulator smoke
+       (tools/android_test_runner.py), that the launcher waits for its answer. */
+    printf("[PLAYER] ADD_BUILD_ASKED disc_id=%s replace=%d\n", app->games[index].disc_id, replace);
 }
 
 bool player_app_add_build_ask_first(PlayerApp *app, int index) {

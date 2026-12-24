@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 the Nakagawa Recomp authors
 
-"""Run the native CTest set on an Android device over adb (#360).
+"""Run the native CTest set, or the app itself, on an Android device over adb (#360, #4972).
 
 CMake uses this as ``CMAKE_CROSSCOMPILING_EMULATOR`` when the top-level project is configured with
 the NDK toolchain and ``NK_ANDROID_TEST_DIR`` (docs/ANDROID_DEVELOPMENT.md, "Native tests on a
@@ -10,7 +10,7 @@ device"). Every test executable CTest starts is then pushed to the device and ru
 exit status is the test's result, so ``ctest`` reports the device's PASS, FAIL and SKIP (exit 77)
 and nothing the host did on its behalf.
 
-Two subcommands:
+Three subcommands: ``sync`` and ``run`` serve CTest, and ``app-smoke`` runs the app itself:
 
 ``sync``
     Copies the repository's tracked files (the same set ``git ls-files`` lists, read from the
@@ -26,28 +26,41 @@ Two subcommands:
     either tree are mapped the same way. A working directory outside both trees is refused, so
     a test never runs somewhere its inputs are not.
 
-Every test runs with ``TMPDIR`` set to ``<device dir>/tmp``, so the temporary folders the tests
-make (``native_test_create_root``) are inside the device directory as well; one that a failed
+``app-smoke``
+    Installs a debug APK, puts one source-owned game and its exported package into the app, starts
+    the launcher, imports and plays the game with keys, and requires the game's first frame and a
+    clean end. Each step waits for a state with a bound. A crash of either process fails it
+    (docs/CI.md, "Android emulator smoke").
+
+Every CTest test runs with ``TMPDIR`` set to ``<device dir>/tmp``, so the temporary folders the
+tests make (``native_test_create_root``) are inside the device directory as well; one that a failed
 test leaves behind is removed by the next ``sync``.
 
 adb comes from ``NK_ADB`` or ``PATH``; pick the device with adb's own ``ANDROID_SERIAL``. The
-device directory must be under ``/data/local/tmp``, the shell user's scratch area: nothing else
-on the device is written. The device needs USB debugging; the tool asks for no root and changes
-no setting. This is test tooling only: it never runs in the player or the runtime.
+device directory must be under ``/data/local/tmp``, the shell user's scratch area: ``sync`` and
+``run`` write nothing else on the device. ``app-smoke`` installs the app and writes only its own
+folders, and refuses a device that already has the app, so it never touches a user's data. The
+device needs USB debugging; the tool asks for no root and changes no setting. This is test tooling only: it never runs in the player or the runtime.
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import io
+import json
 import os
 from pathlib import Path, PurePosixPath
+import re
 import shlex
 import shutil
+import struct
 import subprocess
 import sys
 import tarfile
 import tempfile
+import time
+from typing import Callable, NoReturn
 
 DEVICE_SCRATCH_ROOT = PurePosixPath("/data/local/tmp")
 ENV_PREFIXES = ("NK_", "SR_")
@@ -210,6 +223,302 @@ def cmd_run(args: argparse.Namespace) -> int:
     return adb_shell(adb, script)
 
 
+# ---- app-smoke: the app itself on an emulator (#4972) ------------------------------------------
+
+APP_ID = "io.github.jstar269.nakagawa"
+LAUNCHER = f"{APP_ID}/{APP_ID}.LauncherActivity"
+# The app's files folder and its external folder on the primary user, as the app names them.
+APP_FILES = PurePosixPath(f"/data/user/0/{APP_ID}/files")
+APP_EXTERNAL = PurePosixPath(f"/sdcard/Android/data/{APP_ID}/files")
+# The player's data folder below APP_FILES (NakagawaHost.dataDir), and the payload folder for it.
+PLAYER_FOLDER = "Nakagawa"
+INBOX_FOLDER = "package-import"
+SMOKE_RECORD = "smoke.json"
+# What the app writes to the system log, each held to its source by tools/test_android_build.py.
+LOG_TAGS = ("nakagawa", "nakagawa-title")
+PLAYER_LINE = "[PLAYER] "
+QUESTION_LINE = "[PLAYER] ADD_BUILD_ASKED disc_id="
+TITLE_START_LINE = "TITLE_START library="
+EXIT_LINE = "[PLAYER] Game process exited with code "
+FIRST_FRAME = re.compile(r"BOOT_EVENT phase=first_frame source="
+                         r"(?:gpu presented=1|cpu nonzero_pixels=[0-9]+ total_pixels=[0-9]+)")
+# Lines that end the smoke at once: the runtime's named stop, and a title that did not start.
+STOP_LINES = ("BOOT_EVENT phase=stop ", "SEMANTIC_BOUNDARY: ", "TITLE_LIBRARY_LOAD_FAILED ",
+              "TITLE_ACTIVITY refused ", "TITLE_MAIN_NOT_RUN ", "BUNDLED_FILES_UNPACK_FAILED ")
+# Seconds each state may take. The boot and the app's first start (which unpacks its files) are slow
+# under software rendering; the others are far above what a working app needs.
+BOOT_SECONDS = 600
+START_SECONDS = 180
+PRESS_SECONDS = 15
+IMPORT_SECONDS = 180
+FRAME_SECONDS = 180
+END_SECONDS = 120
+POLL_SECONDS = 1.0
+ADB_SECONDS = 120
+INSTALL_SECONDS = 600
+
+
+def write_smoke_payload(out: Path, user_root: Path, export: Path, iso: Path, disc_id: str) -> None:
+    """The folder ``app-smoke`` puts into the app, from a PC data folder and the export that Build
+    for Android wrote for one of its games: ``Nakagawa/`` (the game in the library, its profile and
+    disc image, and settings with the first start's nickname question answered) and
+    ``package-import/`` (the export's two folders, as its user copies them)."""
+    player = out / PLAYER_FOLDER
+    (player / "config").mkdir(parents=True)
+    shutil.copyfile(iso, player / "game.iso")
+    library = json.loads((user_root / "library.json").read_text(encoding="utf-8"))
+    library["games"] = [dict(game, iso_path=str(APP_FILES / PLAYER_FOLDER / "game.iso"))
+                        for game in library["games"] if game["disc_id"] == disc_id]
+    if len(library["games"]) != 1:
+        raise RunnerError(f"{user_root} does not hold {disc_id} once")
+    (player / "library.json").write_text(json.dumps(library), encoding="utf-8")
+    (player / "config" / "settings.json").write_text(
+        json.dumps({"schema_version": 2, "nickname_asked": True}), encoding="utf-8")
+    shutil.copytree(user_root / "experimental" / disc_id, player / "experimental" / disc_id)
+    for folder in ("packages", "title-input-identities"):
+        shutil.copytree(export / folder / disc_id, out / INBOX_FOLDER / folder / disc_id)
+    (out / SMOKE_RECORD).write_text(json.dumps({"disc_id": disc_id}), encoding="utf-8")
+
+
+def say(text: str) -> None:
+    print(f"android-app-smoke: {text}", flush=True)
+
+
+def flat_picture(raw: bytes) -> bool:
+    """Whether a raw ``screencap`` (width, height, format and colour space, then RGBA rows) shows one
+    colour only in its middle half, where no system bar is. A malformed picture is refused."""
+    if len(raw) < 16:
+        raise RunnerError(f"the screen capture holds {len(raw)} bytes")
+    width, height = struct.unpack_from("<II", raw)
+    if width < 4 or height < 4 or len(raw) != 16 + width * height * 4:
+        raise RunnerError(f"the screen capture is not {width}x{height} RGBA: {len(raw)} bytes")
+    seen = set()
+    for y in range(height // 4, height * 3 // 4, max(1, height // 90)):
+        row = raw[16 + (y * width + width // 4) * 4: 16 + (y * width + width * 3 // 4) * 4]
+        seen.update(row[i:i + 3] for i in range(0, len(row), 4))
+        if len(seen) > 1:
+            return False
+    return True
+
+
+class AppSmoke:
+    """One run of the app on a device that does not have it yet."""
+
+    def __init__(self, adb: list[str], artifacts: Path) -> None:
+        self.adb = adb
+        self.artifacts = artifacts
+        self.launcher_pid = ""
+
+    # -- adb ------------------------------------------------------------------------------------
+
+    def call(self, *args: str, data: bytes | None = None, timeout: float = ADB_SECONDS,
+             check: bool = True) -> bytes:
+        try:
+            proc = subprocess.run([*self.adb, *args], check=False, capture_output=True, input=data,
+                                  timeout=timeout)
+        except subprocess.TimeoutExpired as exc:
+            raise RunnerError(f"adb {' '.join(args[:3])} gave no answer in {timeout:.0f} s") from exc
+        if check and proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout).decode("utf-8", "replace").strip()
+            raise RunnerError(f"adb {' '.join(args[:3])} failed ({proc.returncode}): {detail}")
+        return proc.stdout
+
+    def shell(self, command: str, *, check: bool = True) -> str:
+        return self.call("shell", command, check=check).decode("utf-8", "replace").replace("\r\n", "\n")
+
+    def log(self) -> str:
+        """The app's own lines since the smoke cleared the log."""
+        return self.call("logcat", "-d", "-v", "threadtime", "-b", "main",
+                         "-s", *(f"{tag}:V" for tag in LOG_TAGS)).decode("utf-8", "replace")
+
+    # -- states ---------------------------------------------------------------------------------
+
+    def wait(self, what: str, probe: Callable[[], bool], seconds: float) -> None:
+        if not self.reached(probe, seconds):
+            raise RunnerError(f"no {what} within {seconds:.0f} s")
+
+    def reached(self, probe: Callable[[], bool], seconds: float) -> bool:
+        """Whether the state comes in time: probed at once, and again until the bound."""
+        deadline = time.monotonic() + seconds
+        while not probe():
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(POLL_SECONDS)
+        return True
+
+    def check_alive(self) -> None:
+        """Fails on a crash or a hang of either process, and on a launcher that ended."""
+        crash = self.call("logcat", "-d", "-b", "crash").decode("utf-8", "replace")
+        if APP_ID in crash:
+            raise RunnerError(f"the app crashed:\n{crash.strip()}")
+        hangs = self.call("logcat", "-d", "-b", "system", "-s", "ActivityManager:E").decode("utf-8", "replace")
+        if f"ANR in {APP_ID}" in hangs:
+            raise RunnerError(f"the app stopped answering:\n{hangs.strip()}")
+        if self.launcher_pid:
+            now = self.shell(f"pidof {APP_ID}", check=False).split()
+            if self.launcher_pid not in now:
+                raise RunnerError(f"the launcher process {self.launcher_pid} ended")
+
+    def app_log(self) -> str:
+        """The app's log, once nothing in it or in the system's says that the run failed."""
+        self.check_alive()
+        log = self.log()
+        for line in log.splitlines():
+            if any(stop in line for stop in STOP_LINES):
+                raise RunnerError(f"the app stopped by name: {line.strip()}")
+        return log
+
+    def booted(self) -> bool:
+        try:
+            return (self.shell("getprop sys.boot_completed", check=False).strip() == "1"
+                    and "package:android" in self.shell("pm list packages android", check=False).split())
+        except RunnerError:   # adb gave no answer while the device starts
+            return False
+
+    # -- steps ----------------------------------------------------------------------------------
+
+    def screen(self, name: str) -> None:
+        """Keeps the screen as <name>.png beside the logs."""
+        (self.artifacts / f"{name}.png").write_bytes(self.call("exec-out", "screencap", "-p"))
+
+    def key(self, name: str) -> None:
+        self.shell(f"input keyevent KEYCODE_{name}")
+
+    def install(self, apk: Path) -> None:
+        self.wait("started Android", self.booted, BOOT_SECONDS)
+        abis = self.shell("getprop ro.product.cpu.abilist").strip()
+        say(f"Android {self.shell('getprop ro.build.version.release').strip()}, "
+            f"image {self.shell('getprop ro.build.fingerprint').strip()}, runs {abis}")
+        if "arm64-v8a" not in abis.split(","):
+            raise RunnerError(f"this device runs {abis}, not the APK's arm64-v8a")
+        if f"package:{APP_ID}" in self.shell(f"pm list packages {APP_ID}").split():
+            raise RunnerError(f"{APP_ID} is already installed: the smoke runs only where it can lose nothing")
+        self.call("install", str(apk), timeout=INSTALL_SECONDS)
+
+    def add_game(self, payload: Path) -> None:
+        """The game into the app's private folder as the app's user (run-as, which a debuggable APK
+        allows), and its export into the folder a PC copies one to."""
+        files = sorted(path for path in (payload / PLAYER_FOLDER).rglob("*") if path.is_file())
+        buffer = io.BytesIO()
+        with tarfile.open(fileobj=buffer, mode="w", format=tarfile.USTAR_FORMAT) as tar:
+            for path in files:
+                tar.add(path, arcname=path.relative_to(payload).as_posix(), recursive=False)
+        self.shell(f"run-as {APP_ID} mkdir -p files")
+        self.call("exec-in", f"run-as {APP_ID} tar -xf - -C files", data=buffer.getvalue())
+        # exec-in reports no status of the command it feeds, so each file is read back.
+        for path in files:
+            name = path.relative_to(payload).as_posix()
+            found = self.shell(f"run-as {APP_ID} sha256sum {shlex.quote('files/' + name)}", check=False).split()
+            if not found or found[0] != hashlib.sha256(path.read_bytes()).hexdigest():
+                raise RunnerError(f"{name} did not reach the app's folder whole")
+        inbox = APP_EXTERNAL / INBOX_FOLDER
+        for folder in ("packages", "title-input-identities"):
+            self.shell(f"mkdir -p {inbox / folder}")
+            for source in sorted((payload / INBOX_FOLDER / folder).iterdir()):
+                self.call("push", str(source), f"{inbox / folder}/")
+
+    def start_launcher(self) -> None:
+        for buffer in ("main", "system", "crash"):
+            self.call("logcat", "-b", buffer, "-c")
+        started = self.shell(f"am start -W -n {LAUNCHER}")
+        if "Error" in started:
+            raise RunnerError(f"the launcher did not start: {started.strip()}")
+        self.wait("line of the player in the log", lambda: PLAYER_LINE in self.app_log(), START_SECONDS)
+        self.launcher_pid = (self.shell(f"pidof {APP_ID}", check=False).split() or [""])[0]
+        if not self.launcher_pid:
+            raise RunnerError("the launcher has no process")
+
+    def import_and_play(self, disc_id: str) -> None:
+        """Enter opens the library's only game, then asks whether to add its build; the question
+        starts on Cancel, so Tab and Enter answer Add. The launcher's lines say when each is due, so a
+        press that came too early is only made again."""
+        question = QUESTION_LINE + disc_id
+        answered = 0
+        deadline = time.monotonic() + START_SECONDS + IMPORT_SECONDS
+
+        def due() -> bool:
+            log = self.app_log()
+            return TITLE_START_LINE in log or log.count(question) > answered
+
+        while TITLE_START_LINE not in self.app_log():
+            if time.monotonic() >= deadline:
+                raise RunnerError("the launcher did not start the game: "
+                                  + ("the build was not added" if answered else "it never asked to add the build"))
+            asked = self.app_log().count(question)
+            if asked > answered:
+                if not answered:
+                    self.wait("drawn launcher (the screen has one colour)", lambda: not flat_picture(
+                        self.call("exec-out", "screencap")), PRESS_SECONDS)
+                    self.screen("launcher")
+                    say("the launcher drew its screen and asks to add the build")
+                answered = asked
+                self.key("TAB")
+                self.key("ENTER")
+                self.reached(due, IMPORT_SECONDS)
+                continue
+            focus = re.search(r"mCurrentFocus=Window\{[^}]* ([^ }]+)\}", self.shell("dumpsys window"))
+            # Another window over the launcher, such as a system dialog or the file picker, is closed.
+            self.key("ENTER" if focus is None or focus.group(1) == LAUNCHER else "BACK")
+            self.reached(due, PRESS_SECONDS)
+        say("the launcher imported the build and starts the game")
+
+    def see_the_game(self) -> None:
+        self.wait("first frame of the game", lambda: FIRST_FRAME.search(self.app_log()) is not None,
+                  FRAME_SECONDS)
+        say("the game drew its first frame")
+        self.wait("end of the game in the launcher's log", lambda: EXIT_LINE in self.app_log(), END_SECONDS)
+        code = self.app_log().split(EXIT_LINE, 1)[1].split(maxsplit=1)[0]
+        if code != "0":
+            raise RunnerError(f"the game ended with code {code}")
+        self.check_alive()
+        say("PASS: the game ended by itself with code 0 and the launcher runs on")
+
+    def run(self, apk: Path, payload: Path) -> None:
+        disc_id = json.loads((payload / SMOKE_RECORD).read_text(encoding="utf-8"))["disc_id"]
+        self.install(apk)
+        self.add_game(payload)
+        self.start_launcher()
+        self.import_and_play(disc_id)
+        self.see_the_game()
+
+    def keep_evidence(self) -> list[str]:
+        """Writes the whole system log and the screen beside each other, as far as the device still
+        answers, and returns the log's lines."""
+        lines: list[str] = []
+        try:
+            data = self.call("logcat", "-d", "-v", "threadtime", "-b", "main,system,crash")
+            (self.artifacts / "logcat.txt").write_bytes(data)
+            lines = data.decode("utf-8", "replace").splitlines()
+            self.screen("last-screen")
+        except (RunnerError, OSError) as exc:
+            print(f"android-app-smoke: evidence is missing: {exc}", file=sys.stderr)
+        return lines
+
+
+def smoke_failed(smoke: AppSmoke, reason: RunnerError) -> NoReturn:
+    """Prints the last lines that concern the app, then fails with the reason, the last thing read."""
+    lines = smoke.keep_evidence()
+    ours = [line for line in lines if re.search(r"nakagawa|AndroidRuntime|DEBUG  |libc    |SDL", line)]
+    print("\n".join(["android-app-smoke: the last log lines about the app:", *ours[-120:]]), file=sys.stderr)
+    raise reason
+
+
+def cmd_app_smoke(args: argparse.Namespace) -> int:
+    apk, payload, artifacts = Path(args.apk), Path(args.payload), Path(args.artifacts)
+    if not apk.is_file():
+        raise RunnerError(f"no such APK: {apk}")
+    if not (payload / SMOKE_RECORD).is_file():
+        raise RunnerError(f"{payload} is no smoke payload: it holds no {SMOKE_RECORD}")
+    artifacts.mkdir(parents=True, exist_ok=True)
+    smoke = AppSmoke(adb_command(), artifacts)
+    try:
+        smoke.run(apk, payload)
+    except RunnerError as exc:
+        smoke_failed(smoke, exc)
+    smoke.keep_evidence()
+    return 0
+
+
 def parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -221,6 +530,10 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     run.add_argument("--source-root", required=True)
     run.add_argument("--binary-root", required=True)
     run.add_argument("command", nargs=argparse.REMAINDER)
+    smoke = sub.add_parser("app-smoke", help="install the app on an emulator, import a game and play it")
+    smoke.add_argument("--apk", required=True)
+    smoke.add_argument("--payload", required=True, help="the folder write_smoke_payload wrote")
+    smoke.add_argument("--artifacts", required=True, help="where the log and the screens are kept")
     args = parser.parse_args(argv)
     if args.cmd == "run" and args.command[:1] == ["--"]:
         args.command = args.command[1:]
@@ -230,7 +543,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(sys.argv[1:] if argv is None else argv)
     try:
-        return cmd_sync(args) if args.cmd == "sync" else cmd_run(args)
+        return {"sync": cmd_sync, "run": cmd_run, "app-smoke": cmd_app_smoke}[args.cmd](args)
     except RunnerError as exc:
         print(f"android-test-runner: {exc}", file=sys.stderr)
         return 2
