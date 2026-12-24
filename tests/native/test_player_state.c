@@ -2585,6 +2585,8 @@ static void repeat_launch_and_settle(PlayerApp *app, int game_index,
     assert(app->running_play_mode == PLAYER_PLAY_AUTHENTIC ||
            app->running_play_mode == PLAYER_PLAY_ENHANCED ||
            app->running_play_mode == PLAYER_PLAY_ACE);
+    /* #5920: whether it can have a Local play room. */
+    assert(app->running_local_play == player_app_local_play_consented(&app->settings));
     app->launch_time_ms = launch_tick;
     assert(nk_launch_wait(&app->launch_session, 10000) == 0);
     assert(player_app_monitor_game_session(app, settle_tick));
@@ -38486,12 +38488,28 @@ int main(int argc, char **argv) {
                 assert(player_app_local_play_card_join(s_app2, "192.168.1.20"));
                 assert(player_app_local_play_turn_on(s_app2));
                 s_app2->is_game_running = true;
+                s_app2->running_local_play = true;
                 snprintf(s_app2->boot_event_file_path, sizeof(s_app2->boot_event_file_path), "%s",
                          boot_path);
                 player_app_set_local_play(s_app2, false);
                 assert(!s_app2->settings.local_play && s_app2->settings.local_play_consent[0] == '\0');
                 assert(nk_platform_file_exists(off_path));
                 assert(strstr(s_app2->local_play_notice, "left its room") != NULL);
+                /* #5920: Local play turned on while that game runs is for the next one, so turning
+                   it off again, here or with Online play's TURN ON, says nothing of a room. */
+                for (int with_online = 0; with_online < 2; ++with_online) {
+                    assert(player_app_local_play_card_join(s_app2, "192.168.1.20"));
+                    assert(player_app_local_play_turn_on(s_app2));
+                    if (with_online) {
+                        assert(player_app_open_online_play_card(s_app2, "socom.cc"));
+                        assert(player_app_online_play_turn_on(s_app2));
+                    } else {
+                        player_app_set_local_play(s_app2, false);
+                    }
+                    assert(!s_app2->settings.local_play);
+                    assert(strcmp(s_app2->local_play_notice,
+                                  "Local play is off. Nothing listens or connects.") == 0);
+                }
                 s_app2->is_game_running = false;
                 (void)remove(off_path);
             }
@@ -40297,8 +40315,17 @@ int main(int argc, char **argv) {
         assert(dev_log_contains(rep, run_log_name));
 
         /* Launch 2 in the same process: same save root, and the child sees
-           the savedata the first launch wrote. */
+           the savedata the first launch wrote. This one joins a Local play room. */
+        assert(!rep->running_local_play);
+        const PlayerSettings without_room = rep->settings;
+        rep->settings.local_play = true;
+        snprintf(rep->settings.local_play_address, sizeof(rep->settings.local_play_address),
+                 "192.168.1.20");
+        snprintf(rep->settings.local_play_consent, sizeof(rep->settings.local_play_consent),
+                 "192.168.1.20");
         repeat_launch_and_settle(rep, 0, 2000, 2500, memstick1);
+        assert(rep->running_local_play);
+        rep->settings = without_room;
         {
             RepeatLaunchReport report = read_repeat_launch_report(report_path);
             assert(report.valid);

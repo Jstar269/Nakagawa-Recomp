@@ -5502,10 +5502,11 @@ void player_app_set_local_play(PlayerApp *app, bool on) {
     app->settings.local_play_consent[0] = '\0';
     app->local_play_card = false;
     app->local_play_card_address[0] = '\0';
-    if (app->is_game_running) {
+    if (app->is_game_running && app->running_local_play) {
         /* The same file Online play's switch uses: the running game leaves its room, and a
-           hosting game stops serving it. */
+           hosting game stops serving it. A game started without Local play never had one. */
         if (player_online_play_end_running(app)) {
+            app->running_local_play = false;
             snprintf(app->local_play_notice, sizeof(app->local_play_notice), "%s",
                      "Local play is off. The running game has left its room.");
         } else {
@@ -9441,6 +9442,7 @@ bool player_app_launch_finish(PlayerApp *app, PlayerLaunchWork *work) {
     snprintf(app->running_title, sizeof(app->running_title), "%s", work->game.title_name);
     snprintf(app->running_iso_path, sizeof(app->running_iso_path), "%s", work->game.iso_path);
     app->running_play_mode = work->play_mode;
+    app->running_local_play = player_app_local_play_consented(&work->settings);
     if (work->play_mode != PLAYER_PLAY_AUTHENTIC &&
         app->launch_session.config.present_upscale == NK_PRESENT_UPSCALE_FSR1) {
         app->fsr1_session_preset = work->settings.graphics_preset;

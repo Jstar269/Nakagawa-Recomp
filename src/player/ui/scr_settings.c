@@ -3075,7 +3075,7 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
         const char *online_line = model->achievements_enabled ? NULL
             : model->achievements_available
             ? NK_UI_STR(SETTINGS_ACHIEVEMENTS_OFF_PENDING_CONSENT)
-            : SCR_ONLINE_OFF_UNTIL_ON_LINE;
+            : NK_UI_STR(SETTINGS_ONLINE_FEATURES_BELOW);
         if (online_line != NULL) {
             nk_ui_text_role(ui, FLOW_ID_LEAD, online_line, NK_UI_TYPE_BODY_S, theme->warning);
         }
@@ -3616,6 +3616,12 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
             if (compact) {
                 settings_online_play_card_sees(ui, server_line, &line_style, inner - 32.0f,
                                                theme->paper);
+            }
+            /* First in the box, so it shows without scrolling: TURN ON ends something. */
+            if (model->local_play) {
+                nk_ui_text_role(ui, SET_ID_TEXT + 0x793u,
+                                NK_UI_STR(SETTINGS_ONLINE_CONSENT_LOCAL_PLAY_ENDS),
+                                NK_UI_TYPE_BODY_S, theme->warning);
             }
             nk_ui_text_role(ui, SET_ID_TEXT + 0x781u, NK_UI_STR(SETTINGS_ONLINE_CONSENT_DATA_HEADING),
                             NK_UI_TYPE_BODY, theme->paper);

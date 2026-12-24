@@ -5902,6 +5902,35 @@ class NativePlayerUiTests(unittest.TestCase):
                                  picker["stdout"])
                 self.assertEqual(reason in drawn(picker), not transport, drawn(picker))
 
+    def test_next_ui_online_pages_say_what_their_choices_do(self) -> None:
+        """#5920: the Online play card says that TURN ON ends Local play, only while that is on;
+        the server list says that TURN ON saves the choice; and where achievements can't run the
+        page points to its own rows, not to Settings. Failing before: none of it was said."""
+        ends = catalog_text("SETTINGS_ONLINE_CONSENT_LOCAL_PLAY_ENDS")
+        off = {"nickname": "Player", "nickname_asked": True}
+        local = {**off, "local_play": True, "local_play_address": "192.168.1.20",
+                 "local_play_consent": "192.168.1.20"}
+        env = {"NK_UI_TEST_PAGE_TEXT": "1"}
+
+        def drawn(run: dict[str, object]) -> str:
+            return [line for line in str(run["stdout"]).splitlines()
+                    if line.startswith("[PLAYER_UI_TEST] page_text ")][-1]
+
+        for settings, said in ((local, True), (off, False)):
+            with self.subTest(local_play=said):
+                card = self.next_ui_run("online-play-settings",
+                                        ("WAIT_MS=100", "KEY_RETURN", "WAIT_MS=200"),
+                                        settings=settings, env_extra=env)
+                self.assertEqual(self.screens(card)[-1][0], "online_play_card")
+                self.assertEqual(ends in drawn(card), said, drawn(card))
+        servers = self.next_ui_run("online-play-servers", ("WAIT_MS=200",), settings=off,
+                                   env_extra=env)
+        self.assertIn("TURN ON saves it. A game connects when it goes online.", drawn(servers))
+        page = self.next_ui_run("online-settings", ("WAIT_MS=200",), settings=off, env_extra=env)
+        self.assertNotIn("in Settings", drawn(page))
+        if os.name != "nt":
+            self.assertIn(catalog_text("SETTINGS_ONLINE_FEATURES_BELOW"), drawn(page))
+
     def test_next_ui_online_play_list_entry_needs_its_card(self) -> None:
         """#1139, maintainer decision of 2026-11-20: PPSSPP's downloaded server list may name
         any host, and no entry connects by itself. Here the list (the UI-test transport serving

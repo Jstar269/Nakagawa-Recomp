@@ -5889,10 +5889,11 @@ static void test_settings_pages(void) {
     CHECK(flow_case_shows(FLOW_SETTINGS_ONLINE, 1280, 800, "SHOW NEWS: OFF"),
           "Show news is off by default");
     /* #2007, #4834: the options step and the Online and developer page offer no Online mode
-       switch or Reports button. #4259: their one line tells the player to turn on online
-       features in Settings, never that none are built. */
+       switch or Reports button. #4259: the options step's one line tells the player to
+       turn on online features in Settings, never that none are built; the page is in Settings, so
+       it points to its rows (#5920). */
     CHECK(dump_flow_case(FLOW_SETTINGS_ONLINE, dump, sizeof(dump)) &&
-              strstr(dump, "Turn on online features in Settings.") != NULL &&
+              strstr(dump, "Turn on each online feature in its row below.") != NULL &&
               strstr(dump, "aren't built") == NULL &&
               strstr(dump, "ONLINE MODE") == NULL &&
               strstr(dump, "REPORTS:") == NULL && strstr(dump, "\"DEVELOPER MODE: ") != NULL &&
