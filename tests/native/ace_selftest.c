@@ -3290,6 +3290,235 @@ static void cell_step(void) {
     }
 }
 
+/* The rule with more in-betweens: fewer first, none at last, and back up the same way. */
+static void cell_step_levels(void) {
+    AceStep s;
+    uint64_t ns = 0;
+    static const uint32_t down[] = { 5u, 2u, 1u, 0u, 0u }, up[] = { 1u, 2u, 4u, 8u, 11u, 11u };
+    ace_step_reset(&s, 11u, STEP_PAIR);   /* 30 FPS on 360 Hz */
+    CHECK(ace_step_share_ns(&s) == STEP_PAIR / 24u, "eleven in-betweens share %llu ns",
+          (unsigned long long)ace_step_share_ns(&s));
+    for (int i = 0; i < 5; i++) {
+        AceStepWhy why = ACE_STEP_NONE;
+        for (int n = 0; n < 60 && s.now && why == ACE_STEP_NONE; n++, ns += STEP_PAIR)
+            why = ace_step_frame(&s, ns, 1u);
+        CHECK(s.now == down[i], "step %d leaves %u in-betweens, not %u", i + 1, s.now, down[i]);
+    }
+    /* What one in-between may take grows as there are fewer. */
+    ace_step_reset(&s, 5u, STEP_PAIR);
+    const StepDevice four_ms = { 0u, 4000000ull };
+    ns = 0;
+    CHECK(step_run(&s, &ns, 9u, four_ms) == 1u && s.now == 2u && s.steps[ACE_STEP_DEAR] == 1u,
+          "4 ms each: %u of five in-betweens left", s.now);
+    ace_step_reset(&s, 11u, STEP_PAIR);
+    s.now = 0;
+    s.pause_ns = ACE_STEP_PAUSE_NS;
+    for (int i = 0; i < 6; i++) {
+        ns += ACE_STEP_PAUSE_NS;
+        (void)ace_step_frame(&s, ns, 0u);
+        CHECK(s.now == up[i], "try %d makes %u in-betweens, not %u", i + 1, s.now, up[i]);
+    }
+}
+
+/* ---- smooth motion at the display's own rate (contract 10.5) ---------------------------------- */
+
+/* A game and a display on one fake clock, in picoseconds so that no rate is rounded: a new real frame
+ * every `per_frame` VBLANKs of 60000/1001 Hz, and refreshes of `hz_milli` thousandths of a hertz. */
+#define MATCH_VBLANK_PS 16683333333ull
+typedef struct {
+    uint32_t hz_milli, per_frame, betweens;
+    uint64_t phase_ps;                   /* the first refresh after the first frame */
+    uint64_t jitter_ps;                  /* an arrival comes up to this much after its VBLANK */
+    uint64_t late_frame, late_ps;        /* that frame comes this much later still, 0 for none */
+} MatchCase;
+typedef struct {
+    uint64_t reals, betweens, holds, arrivals;
+    uint32_t backward, repeated, order;   /* what must never happen */
+    double delay_ms, delay_max_ms;       /* arrival to the refresh that shows the frame */
+    double step_max;                     /* the longest move between two refreshes in a row, in frames */
+    AceMatch m;
+} MatchRun;
+
+static void match_run(const MatchCase *c, uint32_t secs, MatchRun *r) {
+    static uint64_t came[4096];
+    const uint64_t refresh = 1000000000000000ull / c->hz_milli, pair = MATCH_VBLANK_PS * c->per_frame;
+    const uint64_t end = (uint64_t)secs * 1000000000000ull;
+    uint64_t next = 1u, frame_at = 0;
+    double last = 0.0;
+    int held = 0;
+    memset(r, 0, sizeof(*r));
+    ace_match_reset(&r->m);
+    ace_match_rates(&r->m, refresh / 1000u, pair / 1000u, c->betweens);
+    for (uint64_t t = c->phase_ps; t < end; t += refresh) {
+        while (frame_at <= t && next < 4096u) {
+            came[next++] = frame_at;
+            ace_match_frame(&r->m);
+            r->arrivals++;
+            frame_at = (next - 1u) * pair + (c->jitter_ps ? next * 7919u % 1000u * (c->jitter_ps / 1000u) : 0u) +
+                       (next == c->late_frame ? c->late_ps : 0u);
+        }
+        const AceMatchShow s = ace_match_present(&r->m);
+        if (s.kind == ACE_MATCH_HOLD) { r->holds++; held = 1; continue; }
+        const double at = (double)(s.frame - 1u) + s.at;
+        if (at < last) r->backward++;
+        if (at == last) r->repeated++;
+        if (s.frame > r->arrivals) r->order++;                    /* shown before it was made */
+        if (!held && last > 0.0 && at - last > r->step_max) r->step_max = at - last;
+        held = 0;
+        last = at;
+        if (s.kind == ACE_MATCH_BETWEEN) {
+            r->betweens++;
+            if (!(s.at > 0.0 && s.at < 1.0)) r->order++;
+            continue;
+        }
+        r->reals++;
+        const double delay = (double)(t - came[s.frame]) / 1e9;
+        r->delay_ms += delay;
+        if (delay > r->delay_max_ms) r->delay_max_ms = delay;
+    }
+    if (r->reals) r->delay_ms /= (double)r->reals;
+}
+
+static void cell_match(void) {
+    static const uint32_t k_hz[] = { 59940u, 60000u, 90000u, 120000u, 144000u, 165000u, 240000u, 360000u };
+    MatchRun r;
+    printf("ace-selftest: smooth motion at the display's rate: the delay of a real frame, mean and longest\n");
+    for (uint32_t per = 1u; per <= 2u; per++) {
+        for (size_t i = 0; i < sizeof(k_hz) / sizeof(k_hz[0]); i++) {
+            const double refresh_ms = 1e6 / (double)k_hz[i], pair_ms = 16.683333 * per;
+            const uint32_t most = ace_match_most(1000000000000ull / k_hz[i], MATCH_VBLANK_PS * per / 1000u);
+            for (int phase = 0; phase < 4; phase++) {
+                const MatchCase c = { k_hz[i], per, most, (uint64_t)phase * 1000000000000000ull / k_hz[i] / 4u, 0u, 0u, 0u };
+                match_run(&c, 30u, &r);
+                const double seen = (double)(r.reals + r.betweens) / 30.0;
+                CHECK(!r.backward && !r.repeated && !r.order && !r.m.lost,
+                      "%u FPS on %u mHz: %u backward, %u repeated, %u early, %llu lost", 60u / per, k_hz[i],
+                      r.backward, r.repeated, r.order, (unsigned long long)r.m.lost);
+                CHECK(r.reals + 1u >= r.arrivals && r.reals <= r.arrivals, "%u FPS on %u mHz: %llu of %llu real frames",
+                      60u / per, k_hz[i], (unsigned long long)r.reals, (unsigned long long)r.arrivals);
+                /* A new picture on every refresh. A display a little faster than a multiple of the
+                 * game has that many refreshes too many, and no pace can fill them with a frame
+                 * the game has not made: 360 Hz has 0.36 a second more than 6 times 59.94. */
+                const double multiple = (double)(most + 1u) * 1000.0 / pair_ms;
+                const double drift = (double)k_hz[i] / 1000.0 - multiple;
+                const double extra = drift > 0.0 && drift < multiple * 0.01 ? drift * 30.0 : 0.0;
+                CHECK(most ? (double)r.holds <= extra + 2.0 && r.m.skipped <= 2u : r.betweens == 0u,
+                      "%u FPS on %u mHz: %llu refreshes had no new picture, %llu in-betweens left out", 60u / per,
+                      k_hz[i], (unsigned long long)r.holds, (unsigned long long)r.m.skipped);
+                CHECK(!most || seen > ((double)k_hz[i] / 1000.0 - extra / 30.0) - 0.2, "%u FPS on %u mHz: %.2f pictures a second",
+                      60u / per, k_hz[i], seen);
+                CHECK(r.delay_max_ms < (most ? pair_ms + 1.51 * refresh_ms : refresh_ms * 1.01),
+                      "%u FPS on %u mHz: a real frame came %.2f ms late", 60u / per, k_hz[i], r.delay_max_ms);
+                /* The first refresh after a frame came is half a refresh away here. The rest is the
+                 * delay the in-betweens add: one frame of the game less one refresh. */
+                const double added = r.delay_ms - refresh_ms / 2.0;
+                if (phase == 2)
+                    CHECK(!most || (added > pair_ms - refresh_ms - 1.0 && added < pair_ms - refresh_ms + 1.0),
+                          "%u FPS on %u mHz: %.2f ms added, not %.2f", 60u / per, k_hz[i], added, pair_ms - refresh_ms);
+                if (phase == 2)
+                    printf("ace-selftest:   %u FPS on %7.3f Hz: %2u in-betweens at most, %5.1f ms, %5.1f ms\n",
+                           60u / per, (double)k_hz[i] / 1000.0, most, r.delay_ms, r.delay_max_ms);
+            }
+        }
+    }
+
+    /* 30 FPS on a display at exactly twice its rate is smooth=x2: the middle, then the frame. */
+    AceMatch m;
+    ace_match_reset(&m);
+    ace_match_rates(&m, 16683333u, 33366666u, 1u);
+    ace_match_frame(&m);
+    AceMatchShow s = ace_match_present(&m);
+    CHECK(s.kind == ACE_MATCH_BETWEEN || s.kind == ACE_MATCH_REAL, "the first frame is shown");
+    (void)ace_match_present(&m);
+    for (uint64_t f = 2u; f < 200u; f++) {
+        ace_match_frame(&m);
+        s = ace_match_present(&m);
+        CHECK(s.kind == ACE_MATCH_BETWEEN && s.frame == f && s.at == 0.5, "frame %llu: its flip shows %d at %.3f",
+              (unsigned long long)f, (int)s.kind, s.at);
+        s = ace_match_present(&m);
+        CHECK(s.kind == ACE_MATCH_REAL && s.frame == f, "frame %llu: then the frame", (unsigned long long)f);
+    }
+    /* Three on 120 Hz: the quarters. */
+    ace_match_rates(&m, 8341666u, 33366666u, 3u);
+    for (uint64_t f = 200u; f < 300u; f++) {
+        ace_match_frame(&m);
+        for (int q = 1; q <= 4; q++) {
+            s = ace_match_present(&m);
+            CHECK(s.frame == f && s.kind == (q == 4 ? ACE_MATCH_REAL : ACE_MATCH_BETWEEN) &&
+                      s.at > q * 0.25 - 1e-6 && s.at < q * 0.25 + 1e-6,
+                  "a quarter of the way %d: frame %llu at %.4f", q, (unsigned long long)s.frame, s.at);
+        }
+    }
+
+    /* Arrivals that jitter by up to 3 ms, more than a refresh at 360 Hz: the pictures run a little
+     * later, and the jitter does not show as a hold and a skip for each frame. */
+    static const uint32_t k_jitter_hz[] = { 60000u, 144000u, 360000u };
+    for (size_t i = 0; i < 3u; i++) {
+        const MatchCase c = { k_jitter_hz[i], 2u, 11u, 3000000000ull, 3000000000ull, 0u, 0u };
+        match_run(&c, 30u, &r);
+        CHECK(!r.backward && !r.repeated && !r.order && !r.m.lost && r.reals + 2u >= r.arrivals,
+              "jitter on %u mHz: %u backward, %u repeated, %llu lost", k_jitter_hz[i], r.backward, r.repeated,
+              (unsigned long long)r.m.lost);
+        CHECK(r.holds <= 40u, "jitter on %u mHz: %llu holds in 30 s", k_jitter_hz[i], (unsigned long long)r.holds);
+    }
+
+    /* One frame 25 ms late: the real frame before it stays, nothing runs backward, every real frame is
+     * shown, and the delay it added is worked off by leaving out in-betweens. */
+    for (size_t i = 0; i < sizeof(k_hz) / sizeof(k_hz[0]); i++) {
+        const MatchCase c = { k_hz[i], 2u, 11u, 1000000000ull, 0u, 100u, 25000000000ull };
+        match_run(&c, 30u, &r);
+        CHECK(!r.backward && !r.repeated && !r.order && !r.m.lost && r.reals + 1u >= r.arrivals && r.m.late &&
+                  r.m.skipped, "a late frame on %u mHz: %llu real frames of %llu, %llu left out", k_hz[i],
+              (unsigned long long)r.reals, (unsigned long long)r.arrivals, (unsigned long long)r.m.skipped);
+        const double behind = (double)r.m.newest - r.m.x;
+        CHECK(behind <= 1.0, "a late frame on %u mHz: still %.2f frames behind", k_hz[i], behind);
+    }
+
+    /* A display that changes its rate, a title that goes from 30 to 60 and back before the detector
+     * says so, and a title that is not steady: in order, forward, and every real frame shown. */
+    static const struct { uint64_t refresh, pair; uint32_t betweens, every_refreshes, refreshes; } k_leg[] = {
+        { 6944444u, 33366666u, 4u, 5u, 500u },  { 16666666u, 33366666u, 1u, 2u, 200u },
+        { 2777777u, 33366666u, 11u, 12u, 900u }, { 2777777u, 33366666u, 11u, 6u, 180u },
+        { 2777777u, 16683333u, 5u, 6u, 600u },  { 2777777u, 0u, 5u, 9u, 300u },
+        { 8333333u, 33366666u, 3u, 4u, 300u },  { 8333333u, 33366666u, 0u, 4u, 100u },
+        { 16666666u, 33366666u, 1u, 1u, 40u },  { 8333333u, 33366666u, 3u, 4u, 300u },
+    };
+    ace_match_reset(&m);
+    uint64_t arrived = 0, reals = 0, last_real = 0;
+    double last = 0.0;
+    for (size_t leg = 0; leg < sizeof(k_leg) / sizeof(k_leg[0]); leg++) {
+        ace_match_rates(&m, k_leg[leg].refresh, k_leg[leg].pair, k_leg[leg].betweens);
+        for (uint32_t n = 0; n < k_leg[leg].refreshes; n++) {
+            if (n % k_leg[leg].every_refreshes == 0u) { ace_match_frame(&m); arrived++; }
+            s = ace_match_present(&m);
+            if (s.kind == ACE_MATCH_HOLD) continue;
+            const double at = (double)(s.frame - 1u) + s.at;
+            CHECK(at > last && s.frame <= arrived, "leg %zu, refresh %u: %.3f after %.3f", leg, n, at, last);
+            last = at;
+            if (s.kind != ACE_MATCH_REAL) continue;
+            CHECK(s.frame == last_real + 1u, "leg %zu: frame %llu after %llu", leg, (unsigned long long)s.frame,
+                  (unsigned long long)last_real);
+            last_real = s.frame;
+            reals++;
+        }
+        CHECK((double)arrived - m.x < 2.0, "leg %zu ends %.2f frames behind", leg, (double)arrived - m.x);
+        if (!k_leg[leg].pair) CHECK(m.shown == arrived, "a title that is not steady waits");
+    }
+    CHECK(reals + 1u >= arrived && !m.lost, "%llu of %llu real frames", (unsigned long long)reals,
+          (unsigned long long)arrived);
+
+    /* Fewer in-betweens (AceStep) on 360 Hz: never more than allowed, each real frame once, and
+     * with none the frame is shown at the first refresh after it came. */
+    for (uint32_t allowed = 0; allowed <= 12u; allowed++) {
+        const MatchCase c = { 360000u, 2u, allowed, 1000000000ull, 0u, 0u, 0u };
+        match_run(&c, 30u, &r);
+        CHECK(r.betweens <= (uint64_t)allowed * r.arrivals && r.reals + 1u >= r.arrivals && !r.backward && !r.repeated &&
+                  !r.m.lost && (allowed || r.delay_max_ms < 2.8), "%u allowed: %llu in-betweens for %llu frames",
+              allowed, (unsigned long long)r.betweens, (unsigned long long)r.arrivals);
+        CHECK(allowed == 0u || r.betweens > 0u, "%u allowed: none made", allowed);
+    }
+}
+
 /* The rule in a run: a 30 FPS title whose flips and held presents go through ace_flip. The display
  * misses the held present of every second frame while `slow`, so that frame shows with the next
  * flip, a VBLANK late. */
@@ -3641,6 +3870,8 @@ int main(int argc, char **argv) {
     cell_pad_plan();
     cell_pace();
     cell_step();
+    cell_step_levels();
+    cell_match();
     cell_step_run();
     cell_switch();
     cell_detector();

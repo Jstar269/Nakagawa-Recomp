@@ -1179,6 +1179,38 @@ section 11.1 lists, in which case it is a section 11 item. Until that item lands
 section 11.2, item 4 for the 60 FPS package together with its interpolator, a timing package and smooth motion are
 never on in one launch. This replaces the earlier text that let the pair be on together (#1272).
 
+**In-betweens at the display's own rate: what exists (#5196).** Nothing of it is offered or runs: `smooth=match` is still
+refused (`ACE_HAS_SMOOTH_MATCH` is 0). The first stage is two pure rules in `src/rt/ace.c`, checked by `ace-selftest`
+with a fake clock.
+
+- *Which picture each refresh shows* (`AceMatch`). For any refresh rate it names a real frame, or a pair of real frames
+  and a position between them. Each real frame has one refresh of its own, in the game's order, and the positions between
+  never repeat or run backward. A display within 1% of a multiple of the game's rate counts as that multiple: such a
+  display is a little too fast or too slow, so now and then a refresh has no new picture, or an in-between is left out. A
+  late frame leaves the real frame before it on the screen. A title that holds no steady rate gets its real frames as
+  they come. The tests cover 30 and 60 FPS on 59.94, 60, 90, 120, 144, 165, 240 and 360 Hz.
+- *Fewer in-betweens on a slow device.* The rule that steps aside (section 10.6) halves the number between two real
+  frames at each step, 11, 5, 2, 1, then none, and goes back up the same way.
+
+The delay it adds to a real frame is the time between two of the game's frames less one refresh, because an in-between
+needs the frame after it. A late frame or uneven arrivals add up to a refresh or so for a time. With fewer
+in-betweens the refresh here is the time each picture stays, so the delay falls with them.
+
+| Display | 30 FPS game | 60 FPS game |
+| --- | --- | --- |
+| 60 Hz | 16.7 ms, one VBLANK, as with `smooth=x2` | none, no in-between fits |
+| 90 Hz | 22.3 ms | 5.6 ms |
+| 120 Hz | 25.0 ms | 8.3 ms |
+| 144 Hz | 26.4 ms | 9.7 ms |
+| 165 Hz | 27.3 ms | 10.6 ms |
+| 240 Hz | 29.2 ms | 12.5 ms |
+| 360 Hz | 30.6 ms | 13.9 ms |
+
+Not done: an in-between anywhere but in the middle (the compose pass takes no position yet), several in-betweens from
+one motion search, a third kept frame for a pair that is not the newest, presents at the display's refreshes instead of
+the guest's VBLANKs, reading the display's real refresh rate, the detector's 60 FPS class, the launch line and the
+player's setting, and a run on a real display.
+
 What stays refused is a second interpolator: one interpolation mode runs at a time, so `smooth=match` and `smooth=x2`
 are never both on, and a launch line that names a mode this build does not carry is refused whole (section 10.1).
 

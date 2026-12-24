@@ -1778,6 +1778,106 @@ void ace_step_cost(AceStep *s, uint64_t ns) {
     s->costs++;
 }
 
+/* ---- smooth motion at the display's own rate -------------------------------------------------- */
+
+void ace_match_reset(AceMatch *m) {
+    if (!m) return;
+    memset(m, 0, sizeof(*m));
+    m->step = 1.0;
+    m->every = 1u;
+}
+
+/* The refreshes in one pair, `n` exactly when within 1% of it: a 59.94 Hz title and a 60 Hz display
+ * are not two different rates, and the phase between them is caught up now and then. */
+static double match_refreshes(uint64_t refresh_ns, uint64_t pair_ns) {
+    if (!refresh_ns || !pair_ns) return 1.0;
+    const double r = (double)pair_ns / (double)refresh_ns;
+    const double n = (double)(uint64_t)(r + 0.5);
+    return n >= 1.0 && r > n * 0.99 && r < n * 1.01 ? n : r;
+}
+
+static uint32_t match_ceil(double v) {
+    const uint32_t n = (uint32_t)v;
+    return (double)n < v ? n + 1u : n;
+}
+
+uint32_t ace_match_most(uint64_t refresh_ns, uint64_t pair_ns) {
+    const double r = match_refreshes(refresh_ns, pair_ns);
+    return r <= 1.0 ? 0u : match_ceil(r) - 1u;
+}
+
+static void match_window(AceMatch *m) {
+    m->window = 0;
+    m->spare = 2.0;
+}
+
+void ace_match_rates(AceMatch *m, uint64_t refresh_ns, uint64_t pair_ns, uint32_t betweens) {
+    const double r = match_refreshes(refresh_ns, pair_ns);
+    /* With fewer in-betweens than the display has room for, each picture stays for `every`
+     * refreshes: a display that many times slower. */
+    const uint32_t every = betweens && r > 1.0 ? match_ceil(r / ((double)betweens + 1.0)) : 1u;
+    const double step = betweens && r > 1.0 ? (double)every / r : 1.0;
+    if (step == m->step && every == m->every) return;
+    m->step = step;
+    m->every = every;
+    m->tick = 0;
+    m->skip = 0;
+    match_window(m);
+    if (m->x < (double)m->shown) m->x = (double)m->shown;   /* it was shown a little early */
+}
+
+void ace_match_frame(AceMatch *m) {
+    /* The room this arrival left: how far the newest frame is ahead of x just before it. */
+    const double room = (double)m->newest - m->x;
+    m->newest++;
+    if (room < m->spare) m->spare = room;
+    if (++m->window < ACE_MATCH_WINDOW) return;
+    /* Half a step would do, but would leave no room at all, and the next arrival could be late. */
+    if (m->spare >= m->step * 0.75) m->skip = 1;
+    match_window(m);
+}
+
+static AceMatchShow match_real(AceMatch *m, uint64_t frame, double x) {
+    AceMatchShow s = { ACE_MATCH_REAL, frame, 1.0 };
+    m->lost += frame - m->shown - 1u;
+    m->shown = frame;
+    m->x = x;
+    return s;
+}
+
+AceMatchShow ace_match_present(AceMatch *m) {
+    AceMatchShow s = { ACE_MATCH_HOLD, 0u, 0.0 };
+    const double newest = (double)m->newest, half = m->step * 0.5;
+    if (m->step >= 1.0) return m->newest > m->shown ? match_real(m, m->newest, newest) : s;
+    if (m->tick) {                       /* this picture has more refreshes */
+        m->tick--;
+        return s;
+    }
+    double x = m->x + m->step;
+    if (x > newest + half) {             /* the next frame is not here: asked again at the next refresh */
+        if (m->newest) m->late++;
+        return s;
+    }
+    if (newest - x >= 2.0) {             /* far behind: more frames came than can be kept */
+        m->tick = m->every - 1u;
+        return match_real(m, m->newest, newest);
+    }
+    const double due = (double)(m->shown + 1u);   /* the next real frame to show */
+    if ((m->skip || newest - x > 1.0 + half) && x < due - half) {
+        x += m->step;
+        m->skip = 0;
+        m->skipped++;
+    }
+    m->tick = m->every - 1u;
+    if (x > due + half) x = due;         /* a longer step after a change of rate */
+    if (x >= due - half) return match_real(m, m->shown + 1u, x);
+    m->x = x;
+    s.kind = ACE_MATCH_BETWEEN;
+    s.frame = m->shown + 1u;
+    s.at = x - (double)m->shown;
+    return s;
+}
+
 void ace_smooth_note_dropped(void) {
     if (!g_ace_on) return;
     s_step_stats.dropped++;

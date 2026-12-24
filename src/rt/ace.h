@@ -742,6 +742,62 @@ void ace_step_break(AceStep *s);
 /* What an in-between may take now. */
 uint64_t ace_step_share_ns(const AceStep *s);
 
+/* ---- smooth motion at the display's own rate: which picture each refresh shows (#5196) -------- */
+
+/* The first stage of smooth=match, which no build offers yet (ACE_HAS_SMOOTH_MATCH): the pace alone,
+ * for any refresh rate, tested with a fake clock. Nothing calls it in a run.
+ *
+ * Real frames are numbered from 1 as they arrive. A point x runs through them by the same step at
+ * each refresh: the refresh over the time between two real frames, or 1/n exactly when the display
+ * is within 1% of n times the game (29.97 on 60 is 2, on 90 is 3). x never passes the newest frame,
+ * so nothing is predicted. A refresh whose x is within half a step of a real frame shows that
+ * frame itself, so each real frame has one refresh of its own, in order; any other shows the
+ * in-between at x. When the next frame is late, the screen keeps the real frame it has, and x goes
+ * on from there: the pictures then run one refresh later, which also takes up a jitter of the
+ * arrivals. Once ACE_MATCH_WINDOW frames in a row have come with most of a refresh to spare, or
+ * more than one whole frame waits, an in-between is left out to catch up, never a real frame.
+ *
+ * With one in-between allowed on a 60 Hz display this is what smooth=x2 shows. */
+#define ACE_MATCH_WINDOW 32u
+typedef enum {
+    ACE_MATCH_HOLD = 0,    /* nothing new: the screen keeps its picture */
+    ACE_MATCH_REAL,        /* the real frame `frame` */
+    ACE_MATCH_BETWEEN      /* between `frame` - 1 and `frame`, `at` of the way, 0 < at < 1 */
+} AceMatchKind;
+
+typedef struct {
+    AceMatchKind kind;
+    uint64_t frame;
+    double at;
+} AceMatchShow;
+
+typedef struct {
+    double step;           /* what x moves by; 1 or more: only real frames are shown */
+    uint32_t every;        /* refreshes for each picture, more than 1 with fewer in-betweens */
+    uint32_t tick;
+    uint64_t newest;       /* the newest real frame that arrived */
+    uint64_t shown;        /* the newest one shown */
+    double x;
+    double spare;          /* the least room before an arrival since the window began */
+    uint32_t window;       /* arrivals in it */
+    int skip;              /* leave out one in-between */
+    uint64_t late;         /* refreshes that waited for a late frame */
+    uint64_t skipped;      /* in-betweens left out to catch up */
+    uint64_t lost;         /* real frames never shown: several came within one refresh */
+} AceMatch;
+
+void ace_match_reset(AceMatch *m);
+/* The most in-betweens two real frames `pair_ns` apart have room for on this display. */
+uint32_t ace_match_most(uint64_t refresh_ns, uint64_t pair_ns);
+/* The rates, whenever one changes. pair_ns is 0 while the title holds no steady rate: each real
+ * frame is then shown as it comes. `betweens` is the most in-betweens to make between two real
+ * frames (AceStep.now); 0 shows real frames alone, with no added delay. */
+void ace_match_rates(AceMatch *m, uint64_t refresh_ns, uint64_t pair_ns, uint32_t betweens);
+/* A real frame arrived. */
+void ace_match_frame(AceMatch *m);
+/* One refresh of the display. */
+AceMatchShow ace_match_present(AceMatch *m);
+
 /* The run's rule. It judges only while the scheduler paces the guest to real time and the title
  * holds 30, so a deterministic-clock run keeps every in-between whatever the host's speed. */
 /* The flip's in-between was dropped: the graphics chip had not finished the presents before. */
