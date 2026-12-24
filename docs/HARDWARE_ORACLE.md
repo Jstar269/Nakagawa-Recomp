@@ -1927,7 +1927,7 @@ One console is one data point; see §11. Nothing here closes issue #70
 
   | Evidence id | Cells cited | Not cited | Outcome (2026-12-23) |
   | --- | --- | --- | --- |
-  | `PSP-SAS-004` | `sas-at3-*` (boot 366) | a null or unaligned context, frames that do not decode (the public recordings have those), the sound of a stereo track, other grains and voices, the XMB context | MEASURED: 379 records and the done record, all PASS |
+  | `PSP-SAS-004` | `sas-at3-*` (boot 366) | a null or unaligned context, a null buffer and frames that do not decode (the public recordings have these last two), the PCM buffer and the end flag of `sceAtracDecodeData` in state 0x10, `sceAtracDecodeData` on any track but the plain one, the sound of a stereo track, other grains and voices, the XMB context | MEASURED: 379 records and the done record, all PASS |
 
   What it establishes (#322), beyond the public recordings pspautotests `audio/atrac/sas` and `sasstream`:
   - *Answers.* A voice index of -1 or 32 gives `0x80420010` from all three calls. A bind on a voice that has an ATRAC3
@@ -1942,22 +1942,34 @@ One console is one data point; see §11. Nothing here closes issue #70
     It changes no word of the context. The first `__sceSasCore` sets buffer to 0 and nothing else, seven more change
     nothing, and `__sceSasUnsetATRAC3` changes nothing.
   - *sceAtrac calls on an ID in state 0x10.* `sceAtracDecodeData`, `sceAtracGetRemainFrame` and `sceAtracGetNextSample`
-    return `0x80630040` and write nothing. `sceAtracSetData` returns 0 and sets the state again.
+    return `0x80630040`. The sample count and the next sample keep the -1 they were preset to. So does the word for the
+    remaining frames, but -1 is also a regular value of it, so that does not show that it was left alone. The end flag
+    and the PCM buffer of `sceAtracDecodeData` were not recorded. `sceAtracSetData` returns 0 and sets the state again.
   - *`__sceSasInit`* unbinds a voice.
-  - *Samples.* At pitch 0x1000 and full volume the left output is 33 zeros and then exactly the samples that
-    `sceAtracDecodeData` gives for the same track, left and right alike. It starts inside the first frame at sample
-    (firstValidSample - 1) mod 1024: sample 68 for a fact delay of 0, 1023 for 955. The 33 zeros are there at pitch 0x800
-    and 0x1800 too. Every second output sample is then exactly one of the plain run's, one source sample further at
-    0x800 and three further at 0x1800.
+  - *Samples.* All positions here count from 0. At pitch 0x1000 and full volume the output is 33 zeros and then the
+    decoded samples of the track, left and right alike, from sample (firstValidSample - 1) mod 1024 of the first frame
+    on: 68 for a fact delay of 0, 1023 for 955. That is not where `sceAtracDecodeData` starts: it drops (delay + 69)
+    mod 1024 samples (`PSP-AT3-003`, #3703), so it starts at sample 69 for a delay of 0 and at sample 0 for 955. The
+    case decodes only the plain track (delay 0) with it. There its output is the SAS output from output sample 34 on;
+    output sample 33 is one that it never returns. For a delay of 955 the two starts are 1023 samples apart. The 34
+    follows from the two measured starts; it was not read again from the raw envelope. The 33 zeros are there at pitch
+    0x800 and 0x1800 too. Every second output sample is then exactly one of the plain run's, one source sample further
+    at 0x800 and three further at 0x1800.
   - *The end.* All frames are played, whatever the fact chunk's sample count. After the last one the voice is silent,
     stays on at its height, and its end flag stays 0. `__sceSasSetKeyOn` then returns `0x80420016`, as while it plays.
   - *Key-off and pause.* After a key-off the release runs out, the height is 0 and the end flag 1. A key-on after that
     returns 0, but the voice stays silent and ended. The first grain of a pause still has sound, the next ones have none,
     and after it the voice goes on with the very samples the pause held back.
   - *A track in two parts,* the cut in the middle of a frame. Setting the first part makes sceAtrac step over frame 0, so
-    the voice starts with frame 1. From the fifth grain on every grain is that of the track in one part, across the cut:
-    no sample is lost or repeated. If the second part comes only after the first has run out, the voice is silent and
-    then plays all remaining frames, but the samples are no longer in step with the grains of the undivided run.
+    the voice starts with frame 1 and frame 0 is not heard. That puts it 1024 samples, four grains, ahead of the track
+    in one part: grain g of `stream` stands against grain g + 4 of `whole`, both counted from 0. This shift follows
+    from the two starts; it was not read again from the raw envelope. At that shift the first grains differ and the
+    later ones are equal, also over the cut (inside frame 8, which sounds in grains 27 to 31 of `stream`): no sample
+    is lost or repeated there. Which grain is the first equal one is open. The capture's note says "the fifth"
+    (index 4, against 8 of `whole`); a host model with the project's vendored decoder, started without frame 0,
+    gives index 5, against 9 (emulator-derived, no PSP evidence). The hashes in the raw envelope decide it. If the
+    second part comes only after the first has run out, the voice is silent and then plays all remaining frames, but
+    the samples are no longer in step with the grains of the undivided run.
 
   The runtime still refuses these three calls (`h_SasUnsupportedVoice`). Nothing in it changes with this record.
 
