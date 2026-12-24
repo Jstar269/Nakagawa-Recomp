@@ -6572,6 +6572,12 @@ class NativePlayerUiTests(unittest.TestCase):
         r"allow=retroachievements\.org content_type=application/x-www-form-urlencoded "
         r"user_agent=NakagawaRecomp/\S+ \([^()]+\) rcheevos/\S+ fields=r,u,p")
 
+    # The sign-in form filled in and sent.
+    ACH_FILL_IN_FORM = ("WAIT_VIEW=achievements_sign_in,5000", "WAIT_LAID_OUT=5000",
+                        "KEY_RETURN", "WAIT_MS=100", "TEXT=player_one", "KEY_RETURN",
+                        "WAIT_MS=100", "KEY_DOWN", "WAIT_MS=100", "KEY_RETURN",
+                        "WAIT_MS=100", "TEXT=hunter2", "KEY_RETURN", "WAIT_MS=200", "KEY_RETURN")
+
     @staticmethod
     def achievements_statuses(run: dict[str, object]) -> list[str]:
         """Each RetroAchievements status line a run showed, decoded, in order."""
@@ -6593,11 +6599,7 @@ class NativePlayerUiTests(unittest.TestCase):
         final_url, when given, is where the transport says the answer came from. The run sends
         one request, prints neither the password nor the token, and finds no token stored."""
         steps = self.achievements_switch_steps() + ("KEY_LEFT", "WAIT_MS=100", "KEY_RETURN",
-                             "WAIT_VIEW=achievements_sign_in,5000", "WAIT_LAID_OUT=5000",
-                             "KEY_RETURN", "WAIT_MS=100", "TEXT=player_one", "KEY_RETURN",
-                             "WAIT_MS=100", "KEY_DOWN", "WAIT_MS=100", "KEY_RETURN",
-                             "WAIT_MS=100", "TEXT=hunter2", "KEY_RETURN", "WAIT_MS=200",
-                             "KEY_RETURN", "WAIT_MS=2000")
+                             *self.ACH_FILL_IN_FORM, "WAIT_MS=2000")
         with tempfile.TemporaryDirectory(prefix=".achievements-", dir=ROOT) as tmp:
             folder = Path(tmp)
             if answer is not None:
@@ -6767,6 +6769,40 @@ class NativePlayerUiTests(unittest.TestCase):
                 lines = re.findall(r"next_ui_title_achievements disc=UCUS98701 .* line=(\d)",
                                    str(run["stdout"]))
                 self.assertEqual(set(lines), {"0"}, run["stdout"])
+
+    def test_next_ui_achievements_reason_of_one_start_goes_with_it(self) -> None:
+        """#5729: signed in, a game that earns nothing with cheats on or with its 60 FPS game logic
+        is started and never comes up. Its reason is said meanwhile, and the account's line is back
+        after it. Failing before: the reason stayed on the row in Settings with no game running.
+        The reason of a game loaded elsewhere takes the same way (test_player_state.c)."""
+        steps = ("WAIT_MS=300", "KEY_F1", "WAIT_VIEW=settings,5000",
+                 *self.achievements_switch_steps(), "KEY_LEFT", "WAIT_MS=100", "KEY_RETURN",
+                 *self.ACH_FILL_IN_FORM, "WAIT_VIEW=online_settings,10000",
+                 "KEY_ESCAPE", "WAIT_VIEW=settings,5000", "KEY_ESCAPE", "WAIT_VIEW=library,5000",
+                 "WAIT_MS=300", "KEY_RETURN", "WAIT_MS=300",  # TEST00006's page
+                 "KEY_RETURN", "WAIT_VIEW=error,10000", "WAIT_MS=200",
+                 "KEY_ESCAPE", "WAIT_VIEW=library,5000", "KEY_F1", "WAIT_VIEW=settings,5000",
+                 *self.TO_ONLINE_PAGE, "WAIT_VIEW=online_settings,5000", "WAIT_MS=200")
+        cases: dict[str, dict[str, object]] = {
+            self.ACHIEVEMENTS_CHEATS_REASON: {"settings": {"cheats": True}},
+            self.ACHIEVEMENTS_TIMING_REASON: {
+                "ace_ready": True, "settings": {"title_play": {"TEST00006": {"mode": "ace"}}},
+                "enhancement_packages": {"TEST00006": "display-smoke-v1"}},
+        }
+        for reason, options in cases.items():
+            with self.subTest(reason=reason), \
+                    tempfile.TemporaryDirectory(prefix=".achievements-", dir=ROOT) as tmp:
+                (Path(tmp) / "login2.json").write_bytes(self.ACH_LOGIN_OK)
+                run = self.next_ui_run("ready", steps, post_build_ready=True, wait_background=True,
+                                       env_extra={"NK_UI_TEST_ACH_DIR": tmp}, **options)
+                self.assertEqual(self.achievements_statuses(run),
+                                 ["Sign in to connect.", "Signing in.", "Signed in.", reason, "Signed in."])
+                row = self.achievements_lines(run, "settings")
+                # Settings says that cheats are on for as long as they are.
+                cheats = reason == self.ACHIEVEMENTS_CHEATS_REASON
+                self.assertEqual(row[-1], reason if cheats else "Signed in.", row)
+                if not cheats:
+                    self.assertNotIn(reason, row)
 
     # The smallest window at the largest text size, and the common window at design size.
     ACHIEVEMENTS_WHOLE_WINDOWS = ((960, 540, 150), (1280, 720, 100))

@@ -7433,6 +7433,7 @@ static void player_achievements_pump_badges(PlayerRun *run) {
 static void player_achievements_save_queue_or_report(PlayerRun *run) {
     if (!run || !run->achievements || !player_achievements_queue_saves_allowed(run) ||
         player_achievements_save_queue(run)) return;
+    player_app_set_achievements_start_status(&run->app, NULL);
     snprintf(run->app.achievements_status, sizeof run->app.achievements_status,
              "The offline unlock queue could not be saved to this PC.");
 }
@@ -7480,6 +7481,7 @@ static void player_achievements_report_dropped_events(PlayerRun *run) {
     snprintf(note, sizeof note, "%u RetroAchievements notice%s could not be shown.",
              (unsigned)newly, newly == 1u ? "" : "s");
     const size_t room = sizeof app->achievements_status - strlen(note) - 2u;
+    player_app_set_achievements_start_status(app, NULL);
     snprintf(app->achievements_status, sizeof app->achievements_status, "%.*s%s%s",
              player_utf8_fit(status, room), status, status[0] ? " " : "", note);
 }
@@ -7498,6 +7500,7 @@ static void player_achievements_collect_events(PlayerRun *run) {
             !run->achievements_login_abandoned) {
             run->achievements_login_abandoned = true;
             nk_ach_logout(run->achievements);
+            player_app_set_achievements_start_status(app, NULL);
             snprintf(app->achievements_status, sizeof app->achievements_status,
                      "Sign-in canceled.");
         }
@@ -7508,6 +7511,11 @@ static void player_achievements_collect_events(PlayerRun *run) {
                                        NK_ACH_EVENT_QUEUE)) != 0u) {
         for (size_t i = 0u; i < count; i++) {
             const NkAchEvent *event = &events[i];
+            /* The line this event writes is newer than the start's. A set that loads for a
+               channel stopped meanwhile writes none. */
+            if (event->kind != NK_ACH_EVENT_QUEUE_CHANGED &&
+                (event->kind != NK_ACH_EVENT_GAME_LOADED || run->guest_memory_channel_active))
+                player_app_set_achievements_start_status(app, NULL);
             switch (event->kind) {
             case NK_ACH_EVENT_LOGIN_OK: {
                 run->achievements_login_pending = false;
@@ -7559,10 +7567,10 @@ static void player_achievements_collect_events(PlayerRun *run) {
                     player_app_close_achievements_sign_in(app);
                     nk_ach_display_name(username, app->achievements_account,
                                         sizeof app->achievements_account);
-                    player_achievements_rest_status(
-                        run, app->is_game_running && !run->guest_memory_channel_active
-                                 ? "Signed in. Restart this game to start tracking."
-                                 : "Signed in.");
+                    player_achievements_rest_status(run, "Signed in.");
+                    if (app->is_game_running && !run->guest_memory_channel_active)
+                        player_app_set_achievements_start_status(
+                            app, "Signed in. Restart this game to start tracking.");
                     nk_ach_replay_pending_unlocks(run->achievements, SDL_GetTicks());
                 }
                 nk_secure_zero(username, sizeof username);
@@ -7630,9 +7638,10 @@ static void player_achievements_collect_events(PlayerRun *run) {
                 /* rc_client's own reason: no set for this game, or a server that could not be
                    reached, are different things. */
                 const char *reason = event->message[0] ? event->message : "no reason was given.";
-                snprintf(app->achievements_status, sizeof app->achievements_status,
-                         "The achievement set could not be loaded: %.*s",
+                char status[sizeof app->achievements_start_status];
+                snprintf(status, sizeof status, "The achievement set could not be loaded: %.*s",
                          player_utf8_fit(reason, 150u), reason);
+                player_app_set_achievements_start_status(app, status);
                 break;
             }
             case NK_ACH_EVENT_UNLOCKED: {
@@ -7899,6 +7908,7 @@ static void player_achievements_prepare_launch(PlayerRun *run, PlayerLaunchWork 
     if (!run || !work) return;
     work->guest_memory_channel[0] = '\0';
     player_achievements_clear_list(run);
+    player_app_set_achievements_start_status(&run->app, NULL);
     snprintf(run->achievements_disc_id, sizeof run->achievements_disc_id, "%s",
              work->game.disc_id);
     if (run->guest_memory_channel_active || run->guest_memory_channel.view) {
@@ -7906,23 +7916,22 @@ static void player_achievements_prepare_launch(PlayerRun *run, PlayerLaunchWork 
     }
     if (!run->app.settings.achievements_enabled || !run->app.achievements_signed_in ||
         !run->app.achievements_store_available || !run->achievements ||
-        player_ui_test_active(&run->ui_test)) return;
+        (player_ui_test_active(&run->ui_test) && !player_ui_test_achievements_from_files())) return;
     /* An unlock is earned only in the game as released, read where a PSP has it: with cheats, the
        60 FPS game-logic package or a game loaded elsewhere this launch identifies no disc, asks for
        no set, evaluates no frame and sends nothing, and the status line says why. */
     const char *blocked = player_launch_achievements_block(work);
     if (blocked) {
-        snprintf(run->app.achievements_status, sizeof run->app.achievements_status, "%s",
-                 blocked);
+        player_app_set_achievements_start_status(&run->app, blocked);
         fprintf(stderr, "[PLAYER] RetroAchievements is off for this game: %s\n", blocked);
         return;
     }
 
     char hash[33] = "";
     if (!work->game.iso_path[0] || !nk_ach_psp_hash_iso(work->game.iso_path, hash)) {
-        snprintf(run->app.achievements_status, sizeof run->app.achievements_status,
-                 "RetroAchievements game identification needs a readable ISO containing "
-                 "PARAM.SFO and EBOOT.BIN.");
+        player_app_set_achievements_start_status(
+            &run->app, "RetroAchievements game identification needs a readable ISO containing "
+                       "PARAM.SFO and EBOOT.BIN.");
         return;
     }
     char channel_name[NK_GUEST_MEMORY_CHANNEL_NAME_MAX];
@@ -7935,8 +7944,8 @@ static void player_achievements_prepare_launch(PlayerRun *run, PlayerLaunchWork 
     if (written <= 0 || (size_t)written >= sizeof channel_name ||
         !nk_platform_guest_memory_channel_create(&run->guest_memory_channel, channel_name,
                                                   NK_GUEST_MEMORY_ARENA_SIZE)) {
-        snprintf(run->app.achievements_status, sizeof run->app.achievements_status,
-                 "The local guest-memory channel is unavailable; achievements are off for this run.");
+        player_app_set_achievements_start_status(
+            &run->app, "The local guest-memory channel is unavailable; achievements are off for this run.");
         return;
     }
     /* Every region of rcheevos' PSP map (kernel, user and extended RAM), which the arena holds
@@ -7949,8 +7958,8 @@ static void player_achievements_prepare_launch(PlayerRun *run, PlayerLaunchWork 
     nk_ach_set_memory(run->achievements, &memory);
     if (!nk_ach_begin_load_game(run->achievements, hash)) {
         player_achievements_stop_channel(run);
-        snprintf(run->app.achievements_status, sizeof run->app.achievements_status,
-                 "RetroAchievements refused the game hash; achievements are off for this run.");
+        player_app_set_achievements_start_status(
+            &run->app, "RetroAchievements refused the game hash; achievements are off for this run.");
         return;
     }
     snprintf(work->guest_memory_channel, sizeof work->guest_memory_channel, "%s", channel_name);
@@ -7961,12 +7970,11 @@ static void player_achievements_prepare_launch(PlayerRun *run, PlayerLaunchWork 
                                                 player_ach_serve_frame, run)) {
         player_achievements_stop_channel(run);
         work->guest_memory_channel[0] = '\0';
-        snprintf(run->app.achievements_status, sizeof run->app.achievements_status,
-                 "The local guest-memory service could not start; achievements are off for this run.");
+        player_app_set_achievements_start_status(
+            &run->app, "The local guest-memory service could not start; achievements are off for this run.");
         return;
     }
-    snprintf(run->app.achievements_status, sizeof run->app.achievements_status,
-             "Loading the game's achievement set.");
+    player_app_set_achievements_start_status(&run->app, "Loading the game's achievement set.");
 }
 
 static void player_achievements_sign_out(PlayerRun *run) {
@@ -8009,6 +8017,8 @@ static void player_achievements_settings_action(PlayerRun *run, PlayerUiSettings
         (void)player_app_open_achievements_card(app);
         return;
     }
+    /* What the press answers is newer than what the running game's start said. */
+    player_app_set_achievements_start_status(app, NULL);
     if (player_ui_test_active(&run->ui_test) && !player_ui_test_achievements_from_files()) {
         /* A native UI regression run stays offline and reads no credential: the card's AGREE,
            SIGN IN, the switch's Off and Sign out are refused, and say so. The form's password
@@ -8027,8 +8037,8 @@ static void player_achievements_settings_action(PlayerRun *run, PlayerUiSettings
         return;
     }
     if (app->launch_pending) {
-        snprintf(app->achievements_status, sizeof app->achievements_status,
-                 "Wait for the current launch before changing RetroAchievements.");
+        player_app_set_achievements_start_status(
+            app, "Wait for the current launch before changing RetroAchievements.");
         return;
     }
     switch (op) {
@@ -9543,8 +9553,8 @@ static void player_frame_begin(PlayerRun *run) {
     }
     if (run->guest_memory_channel_active &&
         nk_platform_guest_memory_channel_serving(&run->guest_memory_channel) < 0) {
-        snprintf(app->achievements_status, sizeof app->achievements_status,
-                 "The local guest-memory channel stopped; achievements are off for this run.");
+        player_app_set_achievements_start_status(
+            app, "The local guest-memory channel stopped; achievements are off for this run.");
         player_achievements_release_channel(run);
     }
     /* The runtime opens the channel at its start, before its window exists. A game whose window
@@ -9556,8 +9566,8 @@ static void player_frame_begin(PlayerRun *run) {
         if (!nk_platform_guest_memory_channel_runtime_attached(&run->guest_memory_channel)) {
             fprintf(stderr, "[PLAYER] RetroAchievements: the game's runtime did not open the "
                             "guest-memory channel\n");
-            snprintf(app->achievements_status, sizeof app->achievements_status,
-                     "This game's package does not support achievements; rebuild it to track "
+            player_app_set_achievements_start_status(
+                app, "This game's package does not support achievements; rebuild it to track "
                      "them.");
             player_achievements_stop_channel(run);
         }
@@ -10173,6 +10183,7 @@ static void player_frame_game_session(PlayerRun *run) {
         (run->guest_memory_channel_active || run->guest_memory_channel.view)) {
         player_achievements_stop_channel(run);
     }
+    player_app_achievements_start_over(app);
     /* Discord status (#2259), when the user turned it on: shows the running game and
        clears it once the game has exited. Never waits; quiet when Discord is not running. */
     player_app_discord_tick(app, SDL_GetTicks());

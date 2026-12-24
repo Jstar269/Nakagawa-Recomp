@@ -1880,7 +1880,8 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
     model.achievements_available = app->achievements_store_available;
     model.achievements_signed_in = app->achievements_signed_in;
     model.achievements_account = app->achievements_account[0] ? app->achievements_account : NULL;
-    model.achievements_status = app->achievements_status[0] ? app->achievements_status : NULL;
+    model.achievements_status = player_app_achievements_status_line(app);
+    if (!model.achievements_status[0]) model.achievements_status = NULL;
     model.achievements_username = player->ra_form.username;
     model.achievements_password_chars = player_ui_sign_in_password_chars(&player->ra_form);
     model.achievements_sign_in_pending = app->achievements_sign_in_pending;
@@ -6342,8 +6343,9 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                 static PlayerUiAchievementRow rows[PLAYER_ACHIEVEMENTS_LIST_MAX];
                 if (app->achievements_list_loaded &&
                     strcmp(app->achievements_list_disc_id, game->disc_id) == 0) {
-                    model.achievements_status = app->achievements_status[0]
-                        ? app->achievements_status : NK_UI_STR(ADAPTER_ACHIEVEMENT_SET_READY);
+                    model.achievements_status = player_app_achievements_status_line(app);
+                    if (!model.achievements_status[0])
+                        model.achievements_status = NK_UI_STR(ADAPTER_ACHIEVEMENT_SET_READY);
                     model.achievement_count = app->achievements_list_count <
                             PLAYER_ACHIEVEMENTS_LIST_MAX
                         ? app->achievements_list_count : PLAYER_ACHIEVEMENTS_LIST_MAX;
