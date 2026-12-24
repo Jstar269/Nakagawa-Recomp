@@ -3369,18 +3369,39 @@ class _CompileProgressRelay:
                                  speed=compile_speed_line(speed, jobs, limit, free_gb))
 
 
-_BUILD_DIAGNOSTIC_MARKERS = ("error:", "cannot find", "undefined reference")
+_BUILD_DIAGNOSTIC_MARKERS = (
+    "error:", "cannot find", "undefined reference", "Cannot create temporary file")
+# The planner's word that it could not check for Vulkan's files (#5955). It quotes the tools, and
+# the build that went on after it names its own fault.
+_BUILD_LIBRARIES_UNCHECKED_PREFIX = "BUILD_LIBRARIES_UNCHECKED: "
+# A Makefile that stops before any recipe ("Makefile:270: *** REASON.  Stop."), unlike the line
+# Make adds for a failed recipe ("make: *** [Makefile:88: all] Error 2"), names the fault itself.
+_MAKEFILE_STOP = re.compile(r"\S+:\d+: \*\*\* (.+?)\s*Stop\.")
+_PYTHON_TRACEBACK = re.compile(r"Traceback \(most recent call last\):.*\s(?=[\w.]+(?:Error|Exception): )")
+_PLANNER_TOOL_MISSING = "PACKAGE_TOOLCHAIN_MISSING: "
 
 
 def _first_build_diagnostic(output: str, limit: int = 300) -> str | None:
-    """Return the first compiler/linker diagnostic line, skipping Make noise and warnings."""
+    """Return the first compiler/linker diagnostic line, skipping Make noise and warnings.
+
+    With none, the build stopped before it compiled: return the reason of the Makefile, or of the
+    planner that found no Make or compiler.
+    """
+    stopped: str | None = None
     for raw in output.splitlines():
         line = raw.strip()
+        if line.startswith(_BUILD_LIBRARIES_UNCHECKED_PREFIX):
+            continue
+        if stopped is None:
+            if (stop := _MAKEFILE_STOP.fullmatch(line)) is not None:
+                stopped = _PYTHON_TRACEBACK.sub("", stop.group(1))
+            elif line.startswith(_PLANNER_TOOL_MISSING):
+                stopped = line
         if not line or "***" in line or "warning:" in line:
             continue
         if any(marker in line for marker in _BUILD_DIAGNOSTIC_MARKERS):
             return line[:limit].strip()
-    return None
+    return stopped[:limit].strip() if stopped is not None else None
 
 
 def _package_build_failure_message(output: str, returncode: int, log_file: Path | None) -> str:
