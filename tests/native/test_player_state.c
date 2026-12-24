@@ -18889,6 +18889,21 @@ static void test_unreadable_library_says_so_and_keeps_the_queue(PlayerApp *app) 
  * what they wait for. A newer Nakagawa's library keeps the queue too.
  *
  * Failing before: the step after the add dropped the second game and its place in the file. */
+/* A player started on a damaged library with this queue. */
+static void damaged_library_with_a_queue(PlayerApp *app, const char *path, const char *bak,
+                                         const char *queued, char *queue_path, size_t size) {
+    memset(app, 0, sizeof(*app));
+    player_app_settings_init_default(&app->settings);
+    versioned_path(app->settings_path, sizeof(app->settings_path), "settings.json");
+    assert(player_app_rebuild_queue_path(app, queue_path, size));
+    write_text_file(path, "{\"games\": []}\n");
+    write_text_file(bak, "{\"games\": []}\n");
+    player_app_note_library_load(app, nk_library_load(&app->library, path));
+    assert(app->library_not_loaded);
+    write_text_file(queue_path, queued);
+    assert(player_app_rebuild_queue_load(app) && app->rebuild_queue.count == 2);
+}
+
 static void test_waiting_games_outlive_a_damaged_library(PlayerApp *app) {
     static const char queued[] =
         "{\"format\":\"nakagawa-rebuild-queue\",\"schema_version\":3,\"titles\":["
@@ -18947,6 +18962,32 @@ static void test_waiting_games_outlive_a_damaged_library(PlayerApp *app) {
     player_app_rebuild_queue_step(app);
     assert(!queue->active && queue->count == 2 &&
            queue->entries[1].state == PLAYER_REBUILD_NO_DISC);
+
+    /* The first game comes back from another file than the one that was queued: there is
+       nothing to build for that entry, so it leaves, and its page offers the queue again. */
+    damaged_library_with_a_queue(app, path, bak, queued, queue_path, sizeof(queue_path));
+    app->rebuild_queue.entries[0].image = 1u;
+    seed_entry(&entry, "TEST55841", "Synthetic First");
+    assert(player_app_add_game(app, &entry));
+    player_app_rebuild_queue_step(app);
+    player_app_rebuild_queue_step(app);
+    assert(queue->active && queue->count == 1 &&
+           strcmp(queue->entries[0].disc_id, "TEST55842") == 0 && queue->entries[0].awaits_game);
+
+    /* The second is added again and then removed while the queue is paused: it goes like any
+       removed game, and the first still waits. */
+    damaged_library_with_a_queue(app, path, bak, queued, queue_path, sizeof(queue_path));
+    app->rebuild_queue.paused = true;
+    seed_entry(&entry, "TEST55842", "Synthetic Second");
+    assert(player_app_add_game(app, &entry));
+    int second = player_app_find_game_by_disc_id(app, "TEST55842");
+    assert(second >= 0 && player_app_remove_game(app, second));
+    app->rebuild_queue.paused = false;
+    seed_entry(&entry, "TEST55843", "Synthetic Third");
+    assert(player_app_add_game(app, &entry));
+    player_app_rebuild_queue_step(app);
+    assert(queue->active && queue->count == 1 &&
+           strcmp(queue->entries[0].disc_id, "TEST55841") == 0 && queue->entries[0].awaits_game);
 
     versioned_remove(queue_path);
     versioned_remove(path);

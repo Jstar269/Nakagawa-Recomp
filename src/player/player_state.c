@@ -212,6 +212,7 @@ void player_app_note_library_load(PlayerApp *app, NkResult load_result) {
 
 static bool player_saves_recover(char *error, size_t error_size);
 static void player_rebuild_queue_await_games(PlayerApp *app);
+static void player_rebuild_queue_game_is_back(PlayerApp *app);
 
 void player_app_init(PlayerApp *app) {
     if (!app) return;
@@ -1084,6 +1085,7 @@ bool player_app_add_game(PlayerApp *app, const GameRecord *game) {
             player_app_note_library_load(app, NK_OK);
             player_rebuild_queue_await_games(app);
         }
+        player_rebuild_queue_game_is_back(app);
         if (player_app_content_import_matches(app, game->iso_path) ||
             player_app_content_import_matches(app, game->source_image_path)) {
             player_app_finish_content_import(app, true);
@@ -20083,13 +20085,25 @@ static void player_rebuild_queue_await_games(PlayerApp *app) {
     }
 }
 
+/* A game that is in the library again is waited for no more. When it came back from another
+   file than the one that was queued, the queue has nothing to build for it, and its page
+   offers Add to queue again. */
+static void player_rebuild_queue_game_is_back(PlayerApp *app) {
+    PlayerRebuildQueue *queue = &app->rebuild_queue;
+    for (int i = 0; i < queue->count; i++) {
+        PlayerRebuildEntry *entry = &queue->entries[i];
+        if (entry->awaits_game && player_app_find_game_by_disc_id(app, entry->disc_id) >= 0)
+            entry->awaits_game = false;
+    }
+}
+
 /* Every game that waits is one to add again (awaits_game): there is nothing to build. */
 static bool player_rebuild_queue_awaits_all(const PlayerApp *app) {
     bool awaits = false;
     for (int i = 0; i < app->rebuild_queue.count; i++) {
         const PlayerRebuildEntry *entry = &app->rebuild_queue.entries[i];
         if (entry->state != PLAYER_REBUILD_PENDING) continue;
-        if (!entry->awaits_game || player_rebuild_entry_game(app, entry) >= 0) return false;
+        if (!entry->awaits_game) return false;
         awaits = true;
     }
     return awaits;
@@ -21057,6 +21071,7 @@ void player_app_rebuild_queue_step(PlayerApp *app) {
        drop that check (#4558). A library that did not load can't say which games
        are gone, so none is dropped below (#5584); nor is there anything to do while
        only games to be added again wait. */
+    player_rebuild_queue_game_is_back(app);
     if (queue->paused || queue->held || app->library_not_loaded ||
         player_rebuild_queue_awaits_all(app) ||
         app->build_session.is_building ||
@@ -21073,8 +21088,7 @@ void player_app_rebuild_queue_step(PlayerApp *app) {
         PlayerRebuildEntry *entry = &queue->entries[i];
         if (entry->state != PLAYER_REBUILD_PENDING) continue;
         int index = player_rebuild_entry_game(app, entry);
-        if (index >= 0) entry->awaits_game = false;
-        else if (entry->awaits_game) continue;
+        if (entry->awaits_game) continue;
         bool rebuilt_since = !entry->pinned && entry->kind == PLAYER_QUEUE_REBUILD &&
             app->outdated.scanned && app->outdated.identity_known &&
             index >= 0 && !player_app_game_is_outdated(app, &app->games[index]) &&
