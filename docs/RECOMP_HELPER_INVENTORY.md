@@ -36,9 +36,9 @@ does not make this file stale. `--details` prints them to stdout.
 
 ## Summary
 
-- helpers: **582** (declared in `recomp.h`: 497)
-- reach class: emitter-reached 97, production-runtime-only 442, selftest-only 0, address-only 8, none 35
-- provenance class of the home definition: declared-only 1, project_authored_attested 85, upstream_derived 496
+- helpers: **584** (declared in `recomp.h`: 497)
+- reach class: emitter-reached 97, production-runtime-only 444, selftest-only 0, address-only 8, none 35
+- provenance class of the home definition: declared-only 1, project_authored_attested 85, upstream_derived 498
 
 ## Helpers
 
@@ -299,8 +299,10 @@ does not make this file stale. `--details` prints them to stdout.
 | `sr_aot_return_boundary_discard_to_floor` | `rt/recomp.c` | no | production-runtime-only | `rt/recomp.c`: upstream_derived |
 | `sr_aot_return_boundary_encloses_resume` | `rt/recomp.c` | yes | production-runtime-only | `rt/recomp.c`: upstream_derived |
 | `sr_aot_return_boundary_end` | `rt/recomp.c` | yes | emitter-reached (direct) | `rt/recomp.c`: upstream_derived |
+| `sr_aot_return_boundary_ending` | `rt/recomp.c` | no | production-runtime-only | `rt/recomp.c`: upstream_derived |
 | `sr_aot_return_boundary_grow` | `rt/recomp.c` | no | production-runtime-only | `rt/recomp.c`: upstream_derived |
 | `sr_aot_return_boundary_resume_live_frame` | `rt/recomp.c` | no | production-runtime-only | `rt/recomp.c`: upstream_derived |
+| `sr_aot_return_boundary_run_live_frame` | `rt/recomp.c` | no | production-runtime-only | `rt/recomp.c`: upstream_derived |
 | `sr_aot_return_boundary_scope_begin` | `rt/recomp.c` | yes | production-runtime-only | `rt/recomp.c`: upstream_derived |
 | `sr_aot_return_boundary_scope_end` | `rt/recomp.c` | yes | production-runtime-only | `rt/recomp.c`: upstream_derived |
 | `sr_aot_return_boundary_stack_destroy` | `rt/recomp.c` | yes | production-runtime-only | `rt/recomp.c`: upstream_derived |

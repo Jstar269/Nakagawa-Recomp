@@ -3791,6 +3791,22 @@ class GeneratedCallDepthTests(unittest.TestCase):
             lambda r: r[0][0] != 0 or r[0][2].get("v0") != 0x130,
         )
 
+    def test_an_interrupt_word_access_stops_by_name(self):
+        # mfic and mtic reach the CPU's interrupt-enable word, which is kernel code's (#5476).
+        # In either tier the run stops before the instruction has any effect; the interpreter
+        # names it and its PSP record.
+        for name, word in (("mfic", 0x70020024), ("mtic", 0x70000026)):
+            words = _probe_program([word, _jr(_RA), _NOP])
+            for args, stop in (
+                    ((), "sr_unimplemented: function 0x00001010: opcode 0x1c at 0x00001010"),
+                    (("--omit-aot=0x00001010",),
+                     f"INTERRUPT_WORD: {name} at 0x00001010 is kernel code's access to the "
+                     "interrupt-enable word, measured (PSP-CPU-EDGES-001)")):
+                with self.subTest(name, codegen_args=args):
+                    _generated, results = self._probe(words, (0,), codegen_args=args)
+                    self.assertEqual(results[0][0], 1, results[0][1])
+                    self.assertIn(stop, results[0][1])
+
     def test_an_interpreted_longjmp_reaches_the_setjmp_frame(self):
         # longjmp runs in the interpreter, called by G or tail-called by H. Its `jr $ra` into
         # F's body is guest control flow the interpreter follows; F's own return then goes

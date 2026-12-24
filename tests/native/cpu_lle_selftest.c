@@ -1213,6 +1213,9 @@ static void test_mode_checks(void) {
     CHECK(sr_cpu_in_kernel(&s), "ERL must pin kernel mode");
 }
 
+static uint32_t s_test_cycles;
+static uint32_t test_cycles(void) { return s_test_cycles; }
+
 /* MFC0/MTC0 round-trip with Status/Cause masking in kernel mode. */
 static void test_cop0_roundtrip(void) {
     CpuState s;
@@ -1240,6 +1243,31 @@ static void test_cop0_roundtrip(void) {
     CHECK(sr_cp0_mtc0(&s, 9u, SR_CP0_COUNT, 0u, TEST_BASE + 16u) == 0, "count write must succeed");
     CHECK(sr_cp0_mfc0(&s, 10u, SR_CP0_COUNT, 0u, TEST_BASE + 20u) == 0, "count read must succeed");
     CHECK(s.r[10] == 0x12340000u, "count round-trip gave 0x%08x", s.r[10]);
+
+    /* With a cycle source Count follows it, wraps at 32 bits, and goes on from a value written.
+     * The stored word keeps only the difference, so reading Count changes no state. */
+    s_test_cycles = 0u;
+    sr_cpu_set_cycle_source(test_cycles);
+    CHECK(sr_cp0_mfc0(&s, 10u, SR_CP0_COUNT, 0u, TEST_BASE + 20u) == 0, "count read must succeed");
+    CHECK(s.r[10] == 0x12340000u, "count at cycle 0 gave 0x%08x", s.r[10]);
+    s_test_cycles = 222u;
+    CHECK(sr_cp0_mfc0(&s, 10u, SR_CP0_COUNT, 0u, TEST_BASE + 20u) == 0, "count read must succeed");
+    CHECK(s.r[10] == 0x123400DEu, "count 222 cycles on gave 0x%08x", s.r[10]);
+    s.r[9] = 0xFFFFFFF0u;
+    CHECK(sr_cp0_mtc0(&s, 9u, SR_CP0_COUNT, 0u, TEST_BASE + 16u) == 0, "count write must succeed");
+    CHECK(sr_cp0_mfc0(&s, 10u, SR_CP0_COUNT, 0u, TEST_BASE + 20u) == 0, "count read must succeed");
+    CHECK(s.r[10] == 0xFFFFFFF0u, "count right after a write gave 0x%08x", s.r[10]);
+    const uint32_t stored = s.cop0[SR_CP0_COUNT];
+    s_test_cycles += 0x20u;
+    CHECK(sr_cp0_mfc0(&s, 10u, SR_CP0_COUNT, 0u, TEST_BASE + 20u) == 0, "count read must succeed");
+    CHECK(s.r[10] == 0x10u, "count must wrap at 32 bits (got 0x%08x)", s.r[10]);
+    CHECK(s.cop0[SR_CP0_COUNT] == stored, "a read must not change the stored word");
+    s.r[9] = 0x100u;
+    CHECK(sr_cp0_mtc0(&s, 9u, SR_CP0_COMPARE, 0u, TEST_BASE + 16u) == 0, "compare write must succeed");
+    s_test_cycles += 0x1000u;
+    CHECK(sr_cp0_mfc0(&s, 10u, SR_CP0_COMPARE, 0u, TEST_BASE + 20u) == 0, "compare read must succeed");
+    CHECK(s.r[10] == 0x100u, "compare is a plain word (got 0x%08x)", s.r[10]);
+    sr_cpu_set_cycle_source(NULL);
 
     /* $zero semantics: mfc0 to $zero writes nothing, mtc0 from $zero moves zero. */
     s.r[11] = 0xAAAAAAAAu;
@@ -1817,6 +1845,24 @@ static void test_interp_lane(void) {
     CHECK(s.r[6] == 0x08810020u, "interp COP0 round-trip gave 0x%08x", s.r[6]);
     CHECK(s.flow_kind == SR_FLOW_NONE, "clean interp COP0 traffic must not set flow");
     (void)r;
+
+    /* mfic and mtic stay refused with the gate on or off, and change nothing (#5476). */
+    for (int gate = 0; gate < 2; gate++) {
+        static const uint32_t words[2] = { 0x70020024u, 0x70000026u };   /* mfic $v0; mtic $zero */
+        for (unsigned i = 0; i < 2u; i++) {
+            fresh_state(&s);
+            sr_cpu_lle_set_enabled(gate);
+            MEM_W32_PC(TEST_BASE + 0u, words[i], TEST_BASE);
+            s.pc = TEST_BASE;
+            s.r[2] = 0x55u;
+            s.cop0[SR_CP0_STATUS] = SR_STATUS_IE;
+            r = sr_guest_interp_run(&s, TEST_BASE, &fault);
+            CHECK(r == SR_GUEST_INTERP_UNSUPPORTED && fault.opcode == words[i],
+                  "0x%08x must stay UNSUPPORTED (got %s)", words[i], sr_guest_interp_result_name(r));
+            CHECK(s.r[2] == 0x55u && s.cop0[SR_CP0_STATUS] == SR_STATUS_IE,
+                  "0x%08x must change neither its register nor Status", words[i]);
+        }
+    }
 
     /* Gate off: the historical fail-closed contract stands. */
     fresh_state(&s);

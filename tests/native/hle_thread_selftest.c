@@ -27525,6 +27525,60 @@ static void test_psp_measured_cpu_clock_user_mode_20261024(void) {
     sr_hle_test_power_reset();
 }
 
+/* What `mfc0 $v0, $9` reads now, by the helper both tiers call. */
+static uint32_t cop0_count_now(CpuState *cpu) {
+    cpu->r[2] = 0u;
+    expect(sr_cp0_mfc0(cpu, 2u, SR_CP0_COUNT, 0u, 0u) == 0, "mfc0 of Count succeeds");
+    return cpu->r[2];
+}
+
+/* COP0 Count goes up once per CPU clock cycle: PSP-CPU-EDGES-001 (PSP-3000, 2026-12-22) read 220.8
+ * to 221.1 counts per microsecond of system time at 222 MHz and 331.2 to 331.6 at 333 MHz, over
+ * windows of about 0.1 s. The runtime uses the clock the getters report, within 0.6% of both. */
+static void test_cop0_count_follows_the_cpu_clock(void) {
+    enum { NID_SET_CLOCK = 0x737486f2u, NID_SET_CPU_CLOCK = 0x843fbf43u, WINDOW_US = 100000u };
+    static const struct { uint32_t mhz, bus, low, high; } rate[] = {
+        {222u, 111u, 2208u, 2211u}, {333u, 166u, 3312u, 3316u},   /* tenths, as recorded */
+    };
+    CpuState cpu;
+    reset_fixture();   /* the scheduler's own clock, not the host's */
+    sr_hle_init();
+    sr_hle_test_power_reset();
+    memset(&cpu, 0, sizeof cpu);
+    s_vtime_us = 1000u;
+    expect(cop0_count_now(&cpu) == 222000u, "Count stands at guest time times the boot clock");
+    for (size_t i = 0; i < sizeof rate / sizeof rate[0]; i++) {
+        char what[128];
+        const uint32_t changed = cop0_count_now(&cpu);
+        expect(td24b_dispatch4(NID_SET_CLOCK, rate[i].mhz, rate[i].mhz, rate[i].bus, 0u) == 0u,
+               "scePowerSetClockFrequency sets the CPU clock");
+        const uint32_t before = cop0_count_now(&cpu);
+        expect(before == changed, "a clock change alone does not move Count");
+        s_vtime_us += WINDOW_US;
+        const uint32_t counts = cop0_count_now(&cpu) - before;
+        snprintf(what, sizeof what, "Count goes up %u per microsecond at %u MHz (got %u in %u us)",
+                 rate[i].mhz, rate[i].mhz, counts, (unsigned)WINDOW_US);
+        expect(counts == rate[i].mhz * WINDOW_US, what);
+        const uint32_t tenths = counts / (WINDOW_US / 10u);
+        expect(tenths >= rate[i].low && tenths * 1000u <= rate[i].high * 1006u,
+               "that rate is within 0.6% of the PSP's");
+    }
+    const uint32_t at_333 = cop0_count_now(&cpu);
+    expect(cop0_count_now(&cpu) == at_333, "Count does not move while guest time stands");
+    expect(td24b_dispatch4(NID_SET_CPU_CLOCK, 100u, 0u, 0u, 0u) == 0u && cop0_count_now(&cpu) == at_333,
+           "scePowerSetCpuClockFrequency goes on from the same Count");
+    s_vtime_us += 10u;
+    expect(cop0_count_now(&cpu) - at_333 == 1000u, "and counts on at the new clock");
+    s_vtime_us += UINT64_C(0x100000000);   /* far past the 32-bit wrap */
+    expect(cop0_count_now(&cpu) - at_333 == 1000u, "Count is 32 bits and wraps");
+    cpu.r[3] = 0xfffffff0u;
+    expect(sr_cp0_mtc0(&cpu, 3u, SR_CP0_COUNT, 0u, 0u) == 0 && cop0_count_now(&cpu) == 0xfffffff0u,
+           "a write to Count is what it goes on from");
+    s_vtime_us += 1u;
+    expect(cop0_count_now(&cpu) == 100u - 16u, "and it wraps through zero");
+    sr_hle_test_power_reset();
+}
+
 /* scePowerSetBusClockFrequency against PSPAutotests tests/power/freq.expected (2ed7c9c5, recorded
  * on a PSP): from the power-on clocks, 1..111 return 0, -1, 0 and 112 return 0x800001FE, and no
  * request moves any clock. At a PLL other than 222 the range is not measured and the run stops by
@@ -85174,6 +85228,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_psp_measured_power_battery_20261024();
     test_pinned_handlers_1814_1815_1816();
     test_psp_measured_cpu_clock_user_mode_20261024();
+    test_cop0_count_follows_the_cpu_clock();
     test_psp_measured_rtc_time64_20261024();
     test_power_set_bus_clock_frequency_autotest();
     test_power_set_clock_frequency_range_checks();

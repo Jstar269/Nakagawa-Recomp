@@ -114,6 +114,19 @@ class TestAllegrexMaddDecoding(unittest.TestCase):
         with self.assertRaises(codegen.Unsupported):
             codegen.effect(0, word_generic)
 
+    def test_mfic_and_mtic_stay_a_named_stop(self):
+        """The interrupt-enable word is kernel code's and not modelled (#5476). The LLE lane names
+        it with its PSP record; the default lane's text, and so its output, is unchanged."""
+        for name, word in (("mfic", 0x70020024), ("mtic", 0x70000026)):
+            with self.subTest(name):
+                with self.assertRaisesRegex(codegen.Unsupported,
+                                            rf"^{name} .*PSP-CPU-EDGES-001.* at 0x00001000$"):
+                    codegen.effect(0x1000, word, lle_cpu=True)
+                with self.assertRaisesRegex(codegen.Unsupported, r"^opcode 0x1c at 0x00001000$"):
+                    codegen.effect(0x1000, word, lle_cpu=False)
+        with self.assertRaisesRegex(codegen.Unsupported, r"^opcode 0x1c at 0x00001000$"):
+            codegen.effect(0x1000, 0x70000000, lle_cpu=True)   # halt has no record
+
     def test_maddu_is_opcode0_funct1D(self):
         word = encode_special(4, 5, 0, 0x1D)
         stmt, _, _ = codegen.effect(0, word)

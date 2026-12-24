@@ -2859,6 +2859,12 @@ def effect(addr, w, lle_cpu=None, delay_branch_pc=None, *, options=None):
         return _lle_access_stmt(addr, w, op, delay_branch_pc)
     handler = _EFFECT_OPCODE_FORMS.get(op)
     if handler is None:
+        if options.lle_cpu and (w & 0xFFE007FD) == 0x70000024:
+            # The interrupt-enable word, one state with Status.IE. The default lane keeps the
+            # plain text below, so its output for a body that reached data does not change.
+            name = "mtic" if w & 2 else "mfic"
+            raise Unsupported(f"{name} (interrupt-enable word; measured by PSP-CPU-EDGES-001, "
+                              f"not modelled, #5476) at 0x{addr:08x}")
         raise Unsupported(f"opcode 0x{op:02x} at 0x{addr:08x}")
     return handler(addr, w, options, delay_branch_pc)
 

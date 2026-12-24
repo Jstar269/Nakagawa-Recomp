@@ -2497,6 +2497,16 @@ static int dispatch_run_interp(
             fault.opcode_valid ? "" : "unavailable/", fault.opcode, fault.address);
     fprintf(stderr, "  SEMANTIC_BOUNDARY: %s; in the works: #308\n",
             dispatch_semantic_boundary_name(interp_result));
+    /* mfic and mtic (Allegrex SPECIAL2 0x24 and 0x26: rt, and one rd field) reach the CPU's
+     * interrupt-enable word. PSP-CPU-EDGES-001 measured it in kernel mode: one state with
+     * Status.IE, and with sceKernelCpuSuspendIntr. It stays unmodelled: the runtime runs no
+     * kernel-mode program and holds no privilege for a thread, so a game that ran into data
+     * would change its interrupt state silently where a PSP refuses. */
+    if (fault.opcode_valid && (fault.opcode & 0xFFE007FDu) == 0x70000024u)
+        fprintf(stderr,
+                "  INTERRUPT_WORD: %s at 0x%08" PRIx32 " is kernel code's access to the "
+                "interrupt-enable word, measured (PSP-CPU-EDGES-001) but not modelled (#5476)\n",
+                (fault.opcode & 2u) ? "mtic" : "mfic", fault.pc);
     if (interp_result == SR_GUEST_INTERP_NOT_EXECUTABLE) {
         const char *module_name = NULL;
         uint32_t link_pc = 0u;

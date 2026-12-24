@@ -467,7 +467,11 @@ contains:
 - `fcr31`, `fpcond` — FPU control/condition state;
 - `v[128]` / `vi[128]` — physical VFPU register file;
 - `vfpuCtrl[16]` — VFPU control/prefix/condition state;
-- `cop0[32]` — modeled COP0 register bank; COP0 status is `cop0[SR_CP0_STATUS]`;
+- `cop0[32]` — modeled COP0 register bank; COP0 status is `cop0[SR_CP0_STATUS]`. Count goes up once per
+  CPU clock cycle (`PSP-CPU-EDGES-001`), so `mfc0` computes it from guest time and the CPU clock that is
+  set, and `cop0[SR_CP0_COUNT]` holds only the offset an `mtc0` leaves. No Compare match is modeled.
+  `mfic` and `mtic`, kernel code's access to the interrupt-enable word, stay a named stop
+  ([#5476](https://github.com/Jstar269/nakagawa-recomp/issues/5476));
 - `next_pc`, `in_delay_slot` — branch/delay-slot bookkeeping;
 - `flow_kind`, `flow_target` — runtime transfer metadata;
 - `llbit` — the MIPS32 LLbit used by `ll`/`sc` (see "LL/SC link state" below).
