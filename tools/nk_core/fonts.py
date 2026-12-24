@@ -917,7 +917,7 @@ def _load_manifest_uncached(path: Path) -> Tuple[str, str, Dict[str, Dict[str, A
         return "INVALID", f"PSP font manifest is larger than 1 MiB; {MANIFEST_DAMAGED_STEP}", {}
     try:
         manifest = json.loads(data.decode("utf-8"), object_pairs_hook=_reject_duplicate_keys)
-    except ValueError:
+    except (ValueError, RecursionError):  # RecursionError: nested deeper than the reader goes
         return "INVALID", f"PSP font manifest is malformed; {MANIFEST_DAMAGED_STEP}", {}
     if not isinstance(manifest, dict):
         return "INVALID", f"PSP font manifest is malformed; {MANIFEST_DAMAGED_STEP}", {}

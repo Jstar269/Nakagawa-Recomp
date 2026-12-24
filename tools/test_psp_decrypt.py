@@ -3192,8 +3192,12 @@ class TestPsarFontReadAndPublishBoundaries(unittest.TestCase):
                 self.assertIn("PSAR_FONT_READ_FAILED: Could not read the disc or updater\n", run.stderr)
                 self.assertFalse(self.data.exists())
         # The same disc cut short is damaged, not unreadable, and a whole one imports.
-        cut = self.run_disc(image[:updater])
-        self.assertIn("PSAR_FONT_FORMAT", cut.stderr)
+        for name in ("root directory", "update directory", "package start"):
+            with self.subTest(cut=name):
+                cut = self.run_disc(image[:points[name]])
+                self.assertEqual(cut.returncode, 1, cut.stderr)
+                self.assertIn("PSAR_FONT_FORMAT", cut.stderr)
+                self.assertFalse(self.data.exists())
         self.assertEqual(self.run_disc(image).returncode, 0)
 
     def test_failures_before_commit_restore_the_old_cache(self):

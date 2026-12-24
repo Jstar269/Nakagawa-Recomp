@@ -419,14 +419,18 @@ class FontProvisioningTests(unittest.TestCase):
         third = self._folder("third", {"c.pgf": korean_pgf()})
         user_data = self.temp_path / "ud"
         manifest = get_font_cache_dir(user_data) / "manifest.json"
-        for damaged in ("", "{invalid json"):
-            with self.subTest(manifest=damaged):
+        # The last one nests deeper than the JSON reader goes: a RecursionError, not a ValueError.
+        for damaged in ("", "{invalid json", "[" * 100_000):
+            with self.subTest(manifest=damaged[:20]):
                 import_fonts(first, user_data_root=user_data)
                 manifest.write_text(damaged, encoding="utf-8")
                 with self.assertRaisesRegex(FontImportError, "is damaged.*fonts remove --all"):
                     import_fonts(third, user_data_root=user_data)
                 self.assertEqual(manifest.read_text(encoding="utf-8"), damaged)
                 self.assertFalse((manifest.parent / "nkkr.pgf").exists())
+                self.assertEqual(inspect_font_cache(user_data_root=user_data)[0], "INVALID")
+                self.assertEqual({state["source"] for state in slot_states(user_data_root=user_data).values()},
+                                 {"none"})
                 self.assertEqual(remove_imports(user_data_root=user_data), 2)
                 self.assertFalse(manifest.exists())
                 import_fonts(third, user_data_root=user_data)

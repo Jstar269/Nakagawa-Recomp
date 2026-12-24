@@ -916,6 +916,28 @@ static bool font_list_block_by_loop(const char *path, bool block) {
 }
 #endif
 
+#if defined(__linux__)
+/* A kernel file that says it is one page long and gives only a few bytes: a read that stops early. */
+#define FONT_LIST_SHORT_FILE "/sys/kernel/uevent_seqnum"
+static bool font_list_short_file_present(void) {
+    char bytes[64];
+    struct stat st;
+    FILE *f = fopen(FONT_LIST_SHORT_FILE, "rb");
+    if (!f) return false;
+    size_t length = fread(bytes, 1, sizeof(bytes), f);
+    bool present = fstat(fileno(f), &st) == 0 && length > 0 && (off_t)length < st.st_size;
+    fclose(f);
+    return present;
+}
+
+static bool font_list_block_by_short_read(const char *path, bool block) {
+    char aside[NATIVE_TEST_PATH_MAX + 80];
+    snprintf(aside, sizeof(aside), "%s.aside", path);
+    if (block) return rename(path, aside) == 0 && symlink(FONT_LIST_SHORT_FILE, path) == 0;
+    return rename(aside, path) == 0;
+}
+#endif
+
 static void test_nk_font_import_keeps_an_unreadable_list(void) {
     printf("[NATIVE_TEST] Testing a font import while the font list cannot be read...\n");
     static FontListTest test;
@@ -929,6 +951,14 @@ static void test_nk_font_import_keeps_an_unreadable_list(void) {
 #if !defined(_WIN32) && !defined(_WIN64)
     font_list_begin(&test, "font-list-loop");
     font_list_check_blocked(&test, font_list_block_by_loop);
+#endif
+#if defined(__linux__)
+    if (font_list_short_file_present()) {
+        font_list_begin(&test, "font-list-short");
+        font_list_check_blocked(&test, font_list_block_by_short_read);
+    } else {
+        printf("[NATIVE_TEST] SKIP: no " FONT_LIST_SHORT_FILE " here; the short read of the font list is not run\n");
+    }
 #endif
 }
 
