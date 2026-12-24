@@ -180,6 +180,8 @@ typedef enum {
                                            (PlayerUiQueueOp), .title_index its game */
     PLAYER_UI_ACTION_FONT_NOTE_GET_FONTS, /* the title page's font note: Get fonts from my PSP,
                                              which opens Settings > PSP fonts and looks for a PSP */
+    PLAYER_UI_ACTION_SWITCH_ONLINE_SERVER, /* the title page's Switch server (#5842): the Online
+                                              play card for the server the page names */
     PLAYER_UI_ACTION_TURN_ON_ACE,
     PLAYER_UI_ACTION_ACE_NOT_NOW,
     PLAYER_UI_ACTION_HIDE_FONT_NOTE,    /* the title page's font note: Hide, for .title_index's game */
@@ -528,6 +530,12 @@ typedef struct {
        image's path that tells the two apart (player_app_image_labels), which its card shows
        in place of the disc ID; else NULL. A NULL array shows every disc ID. */
     const char *const *image_labels;
+    /* How many people play on the selected server (#5842), while online_count; and the game of
+       the library most of them play, or NULL. */
+    bool online_count;
+    unsigned online_players;
+    const char *online_game;
+    unsigned online_game_players;
 } PlayerUiLibraryModel;
 
 /* What a setup wizard control asks for (PLAYER_UI_ACTION_WIZARD; the op rides
@@ -1447,6 +1455,13 @@ typedef struct {
     /* Local play (#4085): while this title's running game hosts the room, the sentence that
        says so and names the address the others join; NULL otherwise. */
     const char *local_play_line;
+    /* How many people play this game online (#5842): the count when it is not 0, that nobody
+       does, or that there is no count; and the server where more play than on the selected one
+       (NULL: none), with Switch server. */
+    unsigned online_players;
+    bool online_nobody;
+    bool online_unavailable;
+    const char *online_most_host;
     /* The font note (player_app_font_note): in Authentic, the sentence that the game's text uses
        stand-in fonts, with Get fonts from my PSP and Hide; NULL hides it. */
     const char *font_note_text;
@@ -1570,6 +1585,7 @@ enum {
     PLAYER_UI_ID_ANDROID_OPEN_FOLDER = 0x4485u,
     PLAYER_UI_ID_ANDROID_CHECK_AGAIN = 0x4486u,
     PLAYER_UI_ID_TITLE_CHEATS = 0x2023u,            /* Cheats (#2639) */
+    PLAYER_UI_ID_TITLE_SWITCH_SERVER = 0x2026u,     /* Switch server (#5842) */
     PLAYER_UI_ID_CHEATS_SWITCH = 0x4461u,           /* the panel's Cheats: On / Off */
     PLAYER_UI_ID_CHEATS_BACK = 0x4462u,
     PLAYER_UI_ID_CHEATS_PREVIOUS = 0x4463u,
@@ -1821,6 +1837,8 @@ size_t player_ui_library_page_size_with_demos(float logical_width, float logical
 size_t player_ui_library_page_size_at(float logical_width, float logical_height,
                                       float text_scale, bool finding, size_t demo_count,
                                       size_t *columns_out);
+/* The room the player count's line takes from the grid, its gap included (#5842). */
+float player_ui_library_online_height(float text_scale);
 /* How many titles are demos (PlayerUiTitle.is_demo). */
 size_t player_ui_library_demo_count(const PlayerUiTitle *titles, size_t count);
 /* The grid of the user's games, as the model orders it: how many it holds, the
@@ -2266,6 +2284,9 @@ bool player_ui_nk_nickname_open(const PlayerUiNk *player);
 bool player_ui_nk_at_library_root(const PlayerUiNk *player);
 /* True when the latest frame drew About and its route is still current. */
 bool player_ui_nk_about_open(const PlayerUiNk *player);
+/* The route the launcher shows is the library, or a game's page (#5842). */
+bool player_ui_nk_library_open(const PlayerUiNk *player);
+bool player_ui_nk_title_open(const PlayerUiNk *player);
 /* The most titles one frame shows: a library page's cards and its demos. */
 #define PLAYER_UI_SHOWN_TITLES_MAX 256u
 /* The library indices of the titles the last frame showed (the cards of the

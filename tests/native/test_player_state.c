@@ -38192,6 +38192,35 @@ int main(int argc, char **argv) {
         player_app_set_online_play(s_app2, false);
         assert(!s_app2->settings.online_play && s_app2->settings.online_play_consent[0] == '\0');
         assert(s_app2->online_play_notice[0] != '\0');
+        /* #5842: the servers are asked how many people play only after TURN ON on a card that
+           said so, which a build without a transport's does not; off forgets it. */
+        for (int can_ask = 0; can_ask < 2; can_ask++) {
+            player_app_init(s_app2);
+            s_app2->online_play_list_downloadable = can_ask != 0;
+            snprintf(s_app2->settings_path, sizeof(s_app2->settings_path), "%s",
+                     test_settings_path);
+            player_app_set_online_play(s_app2, true);
+            assert(!player_app_online_counts_allowed(s_app2));
+            assert(player_app_online_play_turn_on(s_app2));
+            assert(player_app_online_counts_allowed(s_app2) == (can_ask != 0));
+            player_app_init(s_app2);
+            s_app2->online_play_list_downloadable = true;
+            assert(player_app_load_settings(s_app2, test_settings_path) == NK_OK);
+            assert(s_app2->settings.online_play);
+            assert(player_app_online_counts_allowed(s_app2) == (can_ask != 0));
+            s_app2->settings_path[0] = '\0';
+            player_app_set_online_play(s_app2, false);
+            assert(!s_app2->settings.online_play_counts);
+        }
+        /* A choice made on the card before it said so asks nobody. */
+        write_text_file(test_settings_path,
+                        "{\"schema_version\": 2, \"online_play\": true, "
+                        "\"online_play_server\": \"socom.cc\", "
+                        "\"online_play_consent\": \"socom.cc\"}");
+        player_app_init(s_app2);
+        s_app2->online_play_list_downloadable = true;
+        assert(player_app_load_settings(s_app2, test_settings_path) == NK_OK);
+        assert(s_app2->settings.online_play && !player_app_online_counts_allowed(s_app2));
         write_text_file(test_settings_path,
                         "{\"schema_version\": 2, \"network_mode\": \"online\", "
                         "\"online_play\": true, \"online_play_server\": \"not a host\"}");

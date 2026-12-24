@@ -79,6 +79,7 @@
 #define LIBRARY_HEADING_ROW_HEIGHT NK_UI_CONTROL_HEIGHT_SMALL /* its FIND, SORT and pager buttons */
 /* The library notice under the heading (two NK_UI_TYPE_BODY lines) and its gap. */
 #define LIBRARY_ID_NOTICE LIBRARY_ID(0x000026u)
+#define LIBRARY_ID_PLAYERS LIBRARY_ID(0x000027u) /* how many people play online */
 #define LIBRARY_NOTICE_ROW_HEIGHT (44.0f + NK_UI_SPACE_4)
 
 /* The library's side margin. Past LIBRARY_MAX_WIDTH of content the margins
@@ -105,6 +106,10 @@ static float library_line(NkUiTypeRole role, float text_scale) {
 static float library_heading_row_height(float text_scale) {
     float heading = library_line(NK_UI_TYPE_DISPLAY, text_scale);
     return heading > LIBRARY_HEADING_ROW_HEIGHT ? heading : LIBRARY_HEADING_ROW_HEIGHT;
+}
+
+float player_ui_library_online_height(float text_scale) {
+    return library_line(NK_UI_TYPE_BODY_S, text_scale > 0.0f ? text_scale : 1.0f) + NK_UI_SPACE_4;
 }
 
 /* A demo card: two lines of its name and its status line, with a little room. */
@@ -962,6 +967,24 @@ PlayerUiAction player_ui_screen_library(NkUi *ui,
                        &notice);
         }
 
+        /* How many people play online now (#5842): one line under the heading. */
+        const bool players_line = model->online_count && !model->find_open;
+        if (players_line) {
+            char line[NK_MAX_TITLE_LEN + 96u];
+            NkUiTextStyle text = nk_ui_type(NK_UI_TYPE_BODY_S, theme->muted);
+            if (model->online_game != NULL && model->online_game_players > 0u) {
+                (void)snprintf(line, sizeof(line), NK_UI_STR(LIBRARY_PLAYERS_WITH_GAME_FORMAT),
+                               model->online_players, model->online_game_players,
+                               model->online_game);
+            } else {
+                (void)snprintf(line, sizeof(line), NK_UI_STR(LIBRARY_PLAYERS_FORMAT),
+                               model->online_players);
+            }
+            text.wrap = false;
+            nk_ui_text(ui, LIBRARY_ID_PLAYERS,
+                       nk_ui_text_clamp(ui, line, &text, width - 2.0f * gutter, 1), &text);
+        }
+
         if (model->find_open) {
             PlayerUiAction key = library_find_box(ui, model, &find_pad);
             if (key.kind != PLAYER_UI_ACTION_NONE) result = key;
@@ -980,6 +1003,8 @@ PlayerUiAction player_ui_screen_library(NkUi *ui,
                          NK_UI_BODY_PAD_TOP - NK_UI_BODY_PAD_BOTTOM -
                          library_heading_row_height(nk_ui_text_scale(ui)) - NK_UI_SPACE_4 -
                          (has_notice ? LIBRARY_NOTICE_ROW_HEIGHT : 0.0f) -
+                         (players_line ? player_ui_library_online_height(nk_ui_text_scale(ui))
+                                       : 0.0f) -
                          library_demos_height(demo_count, columns, nk_ui_text_scale(ui));
             PlayerUiAction empty = library_empty(ui, room >= LIBRARY_EMPTY_CARD_HEIGHT,
                                                   model->host);

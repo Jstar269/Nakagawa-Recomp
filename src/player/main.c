@@ -2634,6 +2634,9 @@ typedef struct {
 } PlayerAdhocListJob;
 
 static PlayerAdhocListJob *s_adhoc_list_job;
+/* The last downloaded list whole, the shipped servers included, for the player count (#5842). */
+static NkAdhocServerList s_count_list;
+static bool s_count_list_live;
 
 static void player_adhoc_list_app_log(void *context, const char *line) {
     player_dev_log_add((PlayerApp *)context, "online play", "%s", line);
@@ -2736,6 +2739,8 @@ static void player_online_play_list_poll(PlayerApp *app) {
         player_online_play_load_shipped(app, "Turn Online play on to download PPSSPP's "
                                              "current list.");
     } else if (job->status == NK_ADHOC_LIST_OK) {
+        s_count_list = job->list;
+        s_count_list_live = true;
         app->online_play_list = job->list;
         player_adhoc_list_drop_presets(&app->online_play_list);
         app->online_play_list_live = true;
@@ -2759,6 +2764,180 @@ static void player_online_play_list_shutdown(void) {
         SDL_DetachThread(s_adhoc_list_job->thread);
     }
     s_adhoc_list_job = NULL;
+}
+
+/* How many people are playing (#5842). While the library or a game's page is open and Online play's
+   card said so, one worker asks the servers that are due, one after another, the selected one
+   first (NkAdhocCountBoard says which). A server has NK_ADHOC_STATUS_TIMEOUT_MS for its answer.
+   Turning Online play off ends the request on its way and drops what came. The worker owns its
+   job, as About news' does, so closing the player never waits for it. */
+enum { COUNT_ASK_WAITING, COUNT_ASK_RUNNING, COUNT_ASK_DONE };
+
+typedef struct {
+    NkAdhocStatusSource source;
+    bool other;                 /* not the selected server: only for a game's page */
+    PackageHttpCancel *cancel;
+    SDL_AtomicInt phase;        /* COUNT_ASK_*: what follows is the worker's until DONE */
+    uint64_t started_ms;
+    NkAdhocStatusResult result;
+    NkAdhocStatusReport report;
+} PlayerCountAsk;
+
+typedef struct {
+    SDL_AtomicInt refs;
+    SDL_AtomicInt stop;         /* Online play went off, or the player closes */
+    SDL_AtomicInt others_off;   /* no game's page is open any more */
+    PackageHttpOpen transport;  /* NULL: the native one */
+    size_t count;
+    size_t taken;               /* answers the launcher has read */
+    PlayerCountAsk asks[1u + NK_ADHOC_LIST_MAX_ENTRIES];
+} PlayerCountJob;
+
+typedef struct {
+    PlayerCountJob *job;
+    PlayerCountAsk *ask;
+} PlayerCountStep;
+
+static NkAdhocCountBoard s_count_board;
+static PlayerCountJob *s_count_job;
+
+static void player_counts_release(PlayerCountJob *job) {
+    if (!SDL_AtomicDecRef(&job->refs)) return;
+    for (size_t i = 0u; i < job->count; ++i) {
+        package_http_cancel_destroy(job->asks[i].cancel);
+        nk_adhoc_status_report_free(&job->asks[i].report);
+    }
+    free(job);
+}
+
+static bool player_counts_wanted(PlayerCountJob *job, const PlayerCountAsk *ask) {
+    return !SDL_GetAtomicInt(&job->stop) &&
+           !(ask->other && SDL_GetAtomicInt(&job->others_off));
+}
+
+static bool player_counts_keep_going(void *context) {
+    const PlayerCountStep *step = (const PlayerCountStep *)context;
+    return player_counts_wanted(step->job, step->ask) &&
+           SDL_GetTicks() - step->ask->started_ms < NK_ADHOC_STATUS_TIMEOUT_MS;
+}
+
+static int SDLCALL player_counts_thread(void *context) {
+    PlayerCountJob *job = (PlayerCountJob *)context;
+    for (size_t i = 0u; i < job->count; ++i) {
+        PlayerCountStep step = {job, &job->asks[i]};
+        step.ask->started_ms = SDL_GetTicks();
+        SDL_SetAtomicInt(&step.ask->phase, COUNT_ASK_RUNNING);
+        step.ask->result = nk_adhoc_status_fetch(
+            job->transport, NULL, step.ask->cancel, player_counts_wanted(job, step.ask),
+            &step.ask->source, player_counts_keep_going, &step, &step.ask->report);
+        SDL_SetAtomicInt(&step.ask->phase, COUNT_ASK_DONE);
+    }
+    player_counts_release(job);
+    return 0;
+}
+
+static void player_counts_stop(void) {
+    if (!s_count_job) return;
+    SDL_SetAtomicInt(&s_count_job->stop, 1);
+    for (size_t i = 0u; i < s_count_job->count; ++i) package_http_cancel(s_count_job->asks[i].cancel);
+}
+
+/* Each pass: takes the answers that came, and ends a request that is too slow or no longer
+   wanted. */
+static void player_counts_poll(PlayerApp *app) {
+    const bool allowed = player_app_online_counts_allowed(app);
+    PlayerCountJob *job = s_count_job;
+    const uint64_t now = SDL_GetTicks();
+    if (!allowed && app->online_counts) {
+        player_counts_stop();
+        nk_adhoc_counts_clear(&s_count_board);
+        app->online_counts = NULL;
+    }
+    if (!job) return;
+    while (job->taken < job->count) {
+        PlayerCountAsk *ask = &job->asks[job->taken];
+        const int phase = SDL_GetAtomicInt(&ask->phase);
+        if (phase == COUNT_ASK_RUNNING &&
+            (!player_counts_wanted(job, ask) || now - ask->started_ms >= NK_ADHOC_STATUS_TIMEOUT_MS)) {
+            package_http_cancel(ask->cancel);
+        }
+        if (phase != COUNT_ASK_DONE) return;
+        job->taken++;
+        if (SDL_GetAtomicInt(&job->stop)) continue;
+        if (ask->result == NK_ADHOC_STATUS_OFF) {
+            /* Its page closed before its turn: nothing was asked, so the next page may. */
+            nk_adhoc_counts_not_asked(&s_count_board, ask->source.url);
+            continue;
+        }
+        if (ask->result != NK_ADHOC_STATUS_OK) {
+            char host[NK_ADHOC_SERVER_MAX_LEN + 1u];
+            (void)nk_adhoc_status_url_ok(ask->source.url, host, sizeof(host));
+            player_dev_log_add(app, "online play", "player count from %s: %s", host,
+                               nk_adhoc_status_result_name(ask->result));
+        }
+        nk_adhoc_counts_answer(&s_count_board, ask->source.url, ask->result, &ask->report, now);
+    }
+    s_count_job = NULL;
+    player_counts_release(job);
+}
+
+/* The library or a game's page is on screen. */
+static void player_counts_page(PlayerApp *app, bool game_page) {
+    size_t due[1u + NK_ADHOC_LIST_MAX_ENTRIES];
+    size_t count;
+    PlayerCountJob *job;
+    SDL_Thread *thread = NULL;
+    const uint64_t now = SDL_GetTicks();
+    if (!player_app_online_counts_allowed(app)) return;
+    nk_adhoc_counts_set_servers(&s_count_board, app->settings.online_play_server,
+                                s_count_list_live ? &s_count_list : NULL);
+    app->online_counts = &s_count_board;
+    /* One worker at a time; a game that runs has the connection to itself. */
+    if (s_count_job || app->is_game_running) return;
+    count = nk_adhoc_counts_due(&s_count_board, now, game_page, due, SDL_arraysize(due));
+    if (count == 0u) return;
+    for (size_t i = 0u; i < count; ++i) {
+        s_count_board.servers[due[i]].asked = true;
+        s_count_board.servers[due[i]].asked_ms = now;
+    }
+    job = (PlayerCountJob *)calloc(1u, sizeof(*job));
+    if (job) {
+        job->transport = player_ui_test_adhoc_status_transport();
+        job->count = count;
+        for (size_t i = 0u; i < count; ++i) {
+            job->asks[i].source = s_count_board.servers[due[i]].source;
+            job->asks[i].other = due[i] != 0u;
+            job->asks[i].cancel = package_http_cancel_create();
+        }
+        SDL_SetAtomicInt(&job->refs, 2);
+        thread = SDL_CreateThread(player_counts_thread, "nakagawa-counts", job);
+        if (!thread) {
+            SDL_SetAtomicInt(&job->refs, 1);
+            player_counts_release(job);
+        }
+    }
+    if (!thread) {
+        player_dev_log_add(app, "online play", "player count: couldn't start the request");
+        return;
+    }
+    SDL_DetachThread(thread);
+    s_count_job = job;
+}
+
+static void player_counts_shutdown(PlayerApp *app) {
+    player_counts_stop();
+    if (s_count_job) player_counts_release(s_count_job);
+    s_count_job = NULL;
+    app->online_counts = NULL;
+    nk_adhoc_counts_clear(&s_count_board);
+}
+
+/* Switch server: the card for the server the game's page names. Only its TURN ON switches. */
+static void player_counts_switch_server(PlayerApp *app, size_t index) {
+    NkAdhocGamePlayers view;
+    if (!app->online_counts || index >= (size_t)app->game_count) return;
+    view = nk_adhoc_counts_game(app->online_counts, app->games[index].disc_id, SDL_GetTicks());
+    if (view.most_host) (void)player_app_open_online_play_card(app, view.most_host);
 }
 
 /* The picker's row: the shipped servers, then the list's. */
@@ -3703,6 +3882,10 @@ static void player_ui_nk_apply_action(PlayerRun *run, PlayerApp *app,
         player_app_stop_stalled_game(app);
         return;
     }
+    if (action->kind == PLAYER_UI_ACTION_SWITCH_ONLINE_SERVER) {
+        player_counts_switch_server(app, action->title_index);
+        return;
+    }
     if (action->kind == PLAYER_UI_ACTION_HIDE_RENDER_NOTICE) {
         player_app_hide_render_notice(app);
         return;
@@ -3902,6 +4085,13 @@ static void player_render_active_ui(PlayerRun *run, PlayerUiNk *next_ui, PlayerA
      * frame that is still visible after applying the action. */
     if (drawn && player_view_is_library(app->active_view) && player_ui_nk_about_open(next_ui))
         player_news_start(app);
+    if (drawn && player_view_is_library(app->active_view) && player_run_window_seen(run)) {
+        const bool game_page = player_ui_nk_title_open(next_ui);
+        if (game_page || player_ui_nk_library_open(next_ui)) player_counts_page(app, game_page);
+        if (s_count_job) SDL_SetAtomicInt(&s_count_job->others_off, game_page ? 0 : 1);
+    } else if (s_count_job) {
+        SDL_SetAtomicInt(&s_count_job->others_off, 1);
+    }
     if (!drawn) {
         /* The launcher draws every view (player_ui_nk_draws_view); a frame it
            could not draw is cleared. */
@@ -9565,6 +9755,7 @@ static void player_frame_begin(PlayerRun *run) {
     player_update_poll(app);
     player_news_poll(app);
     player_online_play_list_poll(app);
+    player_counts_poll(app);
     player_cheat_db_poll(app);
     player_report_poll(app);
     player_ui_test_report_update_phase(&run->ui_test, app);
@@ -10403,6 +10594,7 @@ static int player_shutdown(PlayerRun *run) {
     player_update_shutdown();
     player_news_shutdown(app);
     player_online_play_list_shutdown();
+    player_counts_shutdown(app);
     player_cheat_db_shutdown();
     player_report_shutdown();
     player_app_close_license_document(app);

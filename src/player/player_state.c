@@ -1734,6 +1734,7 @@ void player_app_settings_init_default(PlayerSettings *settings) {
     snprintf(settings->online_play_server, sizeof(settings->online_play_server), "%s",
              NK_ADHOC_DEFAULT_SERVER);
     settings->online_play_consent[0] = '\0';
+    settings->online_play_counts = false;
     settings->online_play_port_offset = NK_RELAY_PORT_OFFSET;
     settings->local_play = false;
     settings->local_play_address[0] = '\0';
@@ -2607,6 +2608,10 @@ NkResult player_app_load_settings(PlayerApp *app, const char *file_path) {
         } else {
             app->settings.online_play_consent[0] = '\0';
         }
+        NkJsonNode *counts_node = nk_json_obj_get(root, "online_play_counts");
+        bool counts = false;
+        app->settings.online_play_counts =
+            counts_node && nk_json_get_bool(counts_node, &counts) && counts;
         if (app->settings.online_play && !player_app_online_play_consented(&app->settings)) {
             app->settings.online_play = false;
             app->settings.online_play_consent[0] = '\0';
@@ -2946,6 +2951,8 @@ NkResult player_app_save_settings(const PlayerApp *app, const char *file_path) {
     fprintf(f, "  \"online_play\": %s,\n", app->settings.online_play ? "true" : "false");
     player_settings_write_string(f, "online_play_server", app->settings.online_play_server);
     player_settings_write_string(f, "online_play_consent", app->settings.online_play_consent);
+    fprintf(f, "  \"online_play_counts\": %s,\n",
+            app->settings.online_play_counts ? "true" : "false");
     fprintf(f, "  \"online_play_port_offset\": %u,\n",
             (unsigned)app->settings.online_play_port_offset);
     fprintf(f, "  \"local_play\": %s,\n", app->settings.local_play ? "true" : "false");
@@ -5270,6 +5277,7 @@ void player_app_set_online_play(PlayerApp *app, bool on) {
     }
     app->settings.online_play = false;
     app->settings.online_play_consent[0] = '\0';
+    app->settings.online_play_counts = false;
     app->online_play_card_server[0] = '\0';
     if (app->is_game_running) {
         if (player_online_play_end_running(app)) {
@@ -5286,6 +5294,11 @@ void player_app_set_online_play(PlayerApp *app, bool on) {
     }
     player_dev_log_add(app, "settings", "online play off (%s)", app->online_play_notice);
     maybe_persist_settings(app);
+}
+
+bool player_app_online_counts_allowed(const PlayerApp *app) {
+    return app != NULL && app->settings.online_play_counts && app->online_play_list_downloadable &&
+           player_app_online_play_consented(&app->settings);
 }
 
 bool player_app_open_online_play_card(PlayerApp *app, const char *server) {
@@ -5321,6 +5334,8 @@ bool player_app_online_play_turn_on(PlayerApp *app) {
     snprintf(app->settings.online_play_consent, sizeof(app->settings.online_play_consent), "%s",
              app->online_play_card_server);
     app->settings.online_play = true;
+    /* The card has the sentence about the player count where this build can ask. */
+    app->settings.online_play_counts = app->online_play_list_downloadable;
     app->online_play_card_server[0] = '\0';
     snprintf(app->online_play_notice, sizeof(app->online_play_notice),
              app->is_game_running ? "Online play is on with %s from the next game you start."

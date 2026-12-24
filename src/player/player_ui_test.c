@@ -3442,6 +3442,31 @@ PackageHttpOpen player_ui_test_adhoc_list_transport(void) {
     return player_adhoc_list_test_open;
 }
 
+/* The servers' player counts (#5842): NK_UI_TEST_ADHOC_STATUS_DIR holds one made-up status file per
+   host, named as the host. A host without one does not answer; nothing goes online. */
+static bool player_adhoc_status_test_open(void *context, const char *url, const char *allowed_hosts,
+                                          PackageHttpResponse *out) {
+    const char *dir = getenv("NK_UI_TEST_ADHOC_STATUS_DIR");
+    char host[NK_ADHOC_SERVER_MAX_LEN + 1u];
+    char path[NK_MAX_PATH];
+    (void)context;
+    printf("[PLAYER_UI_TEST] adhoc_status_request=%s\n", url ? url : "(none)");
+    fflush(stdout);
+    if (!nk_adhoc_status_url_ok(url, host, sizeof(host)) || !allowed_hosts ||
+        strcmp(allowed_hosts, host) != 0 || !dir || !dir[0]) {
+        return false;
+    }
+    if (snprintf(path, sizeof(path), "%s/%s", dir, host) >= (int)sizeof(path) ||
+        !nk_platform_file_exists(path)) {
+        return false;
+    }
+    return player_ui_test_file_response(path, url, out);
+}
+
+PackageHttpOpen player_ui_test_adhoc_status_transport(void) {
+    return player_adhoc_status_test_open;
+}
+
 /* NK_UI_TEST_ADHOC_LIST_NO_TRANSPORT: the player starts as a build with no HTTPS transport does
    (#4954), on any host. A request it still made would print adhoc_list_request above. */
 bool player_ui_test_adhoc_list_no_transport(void) {

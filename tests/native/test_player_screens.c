@@ -502,6 +502,9 @@ static const char *g_online_play_host = NULL;
 static bool g_online_play_list_shipped = false;
 /* Whether the build has a transport for PPSSPP's list (#4954). */
 static bool g_online_play_list_downloadable = true;
+/* #5842: what the library and the game's page say of who plays online. */
+static enum { PLAYERS_NONE, PLAYERS_SOME, PLAYERS_ONE, PLAYERS_NOBODY, PLAYERS_NO_COUNT }
+    g_players_case;
 /* What the card's server reads as, where a case names its own (the player's model reads it
    with nk_adhoc_relay_parse_server, unit-tested in test_nk_adhoc_relay.c). */
 static const char *g_online_play_card_host = NULL;
@@ -1350,6 +1353,12 @@ static PlayerUiAction draw_page_case(NkUi *ui, FlowCase which) {
         /* The fullest heading: the update notice, the longest sort and the pager. */
         library.update_notice = "Version 0.1.0 is out";
         library.sort_label = "Recently played";
+        if (g_players_case != PLAYERS_NONE) {
+            library.online_count = true;
+            library.online_players = 12u;
+            library.online_game = g_players_case == PLAYERS_SOME ? "Hot Shots Tennis" : NULL;
+            library.online_game_players = 3u;
+        }
         if (which == FLOW_PAGE_LIBRARY_FIND) {
             /* The find box open on a long query, with every game a match, and the
                shared keyboard under its field as the launcher draws it (#2206). */
@@ -1376,6 +1385,12 @@ static PlayerUiAction draw_page_case(NkUi *ui, FlowCase which) {
         title.title_index = 0u;
         title.logical_width = g_flow_width;
         title.logical_height = g_flow_height;
+        if (g_players_case != PLAYERS_NONE) fixture.title = "Hot Shots Tennis";
+        title.online_players = g_players_case == PLAYERS_SOME ? 3u
+                             : g_players_case == PLAYERS_ONE ? 1u : 0u;
+        title.online_most_host = g_players_case == PLAYERS_SOME ? "psp.mgn.pub" : NULL;
+        title.online_nobody = g_players_case == PLAYERS_NOBODY;
+        title.online_unavailable = g_players_case == PLAYERS_NO_COUNT;
         return player_ui_screen_title(ui, &title);
     }
     if (which == FLOW_PAGE_ACE_OFFER) {
@@ -6202,6 +6217,53 @@ static void test_settings_pages(void) {
               "the render notice is never the first focus: PLAY is");
         if (ui != NULL) nk_ui_destroy(ui);
     }
+    /* #5842: how many people play online, on the library page and on the game's page. */
+    g_players_case = PLAYERS_SOME;
+    CHECK(flow_case_fits(FLOW_PAGE_LIBRARY, 1280, 720, dump, sizeof(dump)) &&
+              strstr(dump, "12 playing online now \xC2\xB7 3 playing Hot Shots Tennis now") != NULL,
+          "the library says how many play online and how many play the user's game");
+    CHECK(flow_case_fits(FLOW_PAGE_LIBRARY, 960, 540, dump, sizeof(dump)),
+          "the library's player count fits the minimum window");
+    CHECK(flow_case_fits(FLOW_PAGE_LIBRARY_FIND, 1280, 720, dump, sizeof(dump)) &&
+              strstr(dump, "playing online now") == NULL,
+          "the find box takes the player count's room");
+    CHECK(flow_case_fits(FLOW_PAGE_TITLE, 1280, 720, dump, sizeof(dump)) &&
+              strstr(dump, "3 playing Hot Shots Tennis now") != NULL &&
+              strstr(dump, "Most players are on psp.mgn.pub.") != NULL &&
+              strstr(dump, "\"SWITCH SERVER\"") != NULL,
+          "the game's page says how many play it, where most are, and offers to switch");
+    CHECK(flow_case_fits(FLOW_PAGE_TITLE, 960, 540, dump, sizeof(dump)),
+          "the game's page with its player count fits the minimum window");
+    CHECK(activate_flow_button(PLAYER_UI_ID_TITLE_SWITCH_SERVER, FLOW_PAGE_TITLE).kind ==
+              PLAYER_UI_ACTION_SWITCH_ONLINE_SERVER,
+          "Switch server asks to switch");
+    {
+        NkUi *ui = NULL;
+        (void)flow_case_layout(FLOW_PAGE_TITLE, 1280, 720, &ui);
+        CHECK(ui != NULL && nk_ui_focused(ui) != PLAYER_UI_ID_TITLE_SWITCH_SERVER,
+              "Switch server is never the first focus");
+        if (ui != NULL) nk_ui_destroy(ui);
+    }
+    g_players_case = PLAYERS_ONE;
+    CHECK(flow_case_fits(FLOW_PAGE_TITLE, 1280, 720, dump, sizeof(dump)) &&
+              strstr(dump, "1 playing Hot Shots Tennis now") != NULL &&
+              strstr(dump, "SWITCH SERVER") == NULL,
+          "one player reads right, and with no better server there is no button");
+    CHECK(flow_case_fits(FLOW_PAGE_LIBRARY, 1280, 720, dump, sizeof(dump)) &&
+              strstr(dump, "\"12 playing online now\"") != NULL,
+          "with none of the user's games played the library says the total alone");
+    g_players_case = PLAYERS_NOBODY;
+    CHECK(flow_case_fits(FLOW_PAGE_TITLE, 1280, 720, dump, sizeof(dump)) &&
+              strstr(dump, "Nobody is playing Hot Shots Tennis right now.") != NULL,
+          "the game's page says when nobody plays");
+    g_players_case = PLAYERS_NO_COUNT;
+    CHECK(flow_case_fits(FLOW_PAGE_TITLE, 1280, 720, dump, sizeof(dump)) &&
+              strstr(dump, "The player count isn't available right now.") != NULL,
+          "and when there is no count");
+    g_players_case = PLAYERS_NONE;
+    CHECK(flow_case_fits(FLOW_PAGE_TITLE, 1280, 720, dump, sizeof(dump)) &&
+              strstr(dump, "playing") == NULL && strstr(dump, "player count") == NULL,
+          "with Online play off the game's page says nothing of players");
     /* The font note (owner request 2026-11-19): in Authentic with a stand-in or replacement
        font in use, one sentence with Get fonts from my PSP and Hide. It never takes the first
        focus and never replaces PLAY, so it never stands between the user and the game. */
@@ -12473,7 +12535,7 @@ static void test_online_play_text_is_never_cut(void) {
            and that a nickname a game saved goes in place of the setting's (review of #2832,
            2026-11-20), whole at the minimum window with Larger text and at 1280 x 720. */
         static const char *const told[] = {"metadata.ppsspp.org", "- The name of the room",
-                                           "instead."};
+                                           "instead.", "how many people"};
         static const struct { int w; int h; int pct; } at[] = {{960, 540, 150},
                                                                {1280, 720, 100}};
         for (size_t i = 0u; i < sizeof(at) / sizeof(at[0]); ++i) {
@@ -12494,8 +12556,12 @@ static void test_online_play_text_is_never_cut(void) {
         /* #4954: a build that cannot download the list says so on the card, whole, in place
            of the sentence that names the list's host (the case above). */
         static const char *const shipped[] = {"This version can't", "the list that came"};
+        static const char *const asks[] = {"how many people"};
         g_online_play_list_downloadable = false;
         g_flow_text_size_pct = 150;
+        CHECK(!flow_case_text_whole(FLOW_SETTINGS_ONLINE_PLAY_CARD, 960, 540,
+                                    PLAYER_UI_ID_ONLINE_PLAY_CONSENT_TEXT, asks, 1u),
+              "nor does its card say it asks the servers for a player count (#5842)");
         CHECK(flow_case_text_whole(FLOW_SETTINGS_ONLINE_PLAY_CARD, 960, 540,
                                    PLAYER_UI_ID_ONLINE_PLAY_CONSENT_TEXT, shipped,
                                    sizeof(shipped) / sizeof(shipped[0])) &&

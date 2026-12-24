@@ -3649,6 +3649,12 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                                 ? NK_UI_STR(SETTINGS_ONLINE_CONSENT_SERVER_LIST_FETCH)
                                 : NK_UI_STR(SETTINGS_ONLINE_CONSENT_SERVER_LIST_SHIPPED),
                             NK_UI_TYPE_BODY_S, theme->paper);
+            /* A build that can't ask the servers does not say it does (#5842). */
+            if (model->online_play_list_downloadable) {
+                nk_ui_text_role(ui, SET_ID_TEXT + 0x791u,
+                                NK_UI_STR(SETTINGS_ONLINE_CONSENT_PLAYER_COUNT),
+                                NK_UI_TYPE_BODY_S, theme->paper);
+            }
             nk_ui_text_role(ui, SET_ID_TEXT + 0x78Bu,
                             NK_UI_STR(SETTINGS_ONLINE_CONSENT_UNSHARED_DATA),
                             NK_UI_TYPE_BODY_S, theme->paper);

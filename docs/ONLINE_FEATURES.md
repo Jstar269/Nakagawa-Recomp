@@ -17,7 +17,8 @@ for the hosts and data each feature uses.
   not yet cached; the news request on the first visit to About after enabling **Show news** or starting with it on;
   RetroAchievements' requests while **Achievements** is on (the sign-in at start and its retries,
   a running game's requests, Rich Presence every two minutes and the badge pictures); while Online play is on,
-  its server list when the picker opens and the relay connections of a game that uses ad hoc play; and, while
+  its server list when the picker opens, the [player count](#player-count) while the library or a game's page
+  is open, and the relay connections of a game that uses ad hoc play; and, while
   Local play is on, the connections of a game that uses ad hoc play to the room at the home-network address the
   Local play card names, where a hosting game also listens. Requests carry no cookie and no ID beyond what a
   feature's consent card names; the update check's user agent is the fixed string `NakagawaRecomp/UpdateCheck`,
@@ -527,6 +528,26 @@ default 10000).
   - the relay's tests use a local `127.0.0.1` server only (`relay-client-selftest`).
 - **Hardware evidence:** ad hoc behaviour is measured on PSP hardware (two consoles where the test needs a peer)
   before it is claimed, as for every other runtime behaviour.
+
+### Player count
+
+The library and a game's page say how many people are playing
+([#5842](https://github.com/Jstar269/nakagawa-recomp/issues/5842)). [Network use](SETUP.md#network-use) has the hosts,
+limits and what is sent. The code is in `src/player/adhoc_servers.c` (the reader, the title table and the board of
+servers) and `src/player/main.c` (the worker).
+
+- **Two forms.** XML, as PPSSPP's own ad hoc server writes it (`update_status` in `Core/HLE/proAdhocServer.cpp`):
+  `<prometheus usercount>`, `<game name usercount>`, `<group>`, `<user>`. JSON, as `aemu_postoffice` servers
+  publish it: `games[]` with `name`, `usercount` (a number or a string), `game_ids[]` and `groups[]`. PPSSPP reads both
+  (`UI/AdhocServerScreen.cpp`); the reader here is project-authored.
+- **Which game.** By disc ID. The XML form gives a title, or the disc ID where the server has no title. A small
+  table (`s_title_groups`) maps a title to its discs only where it is certain, and joins a game's regions. Any
+  other game counts for the total only.
+- **What is said.** The library: everyone on the selected server, and the game of the library most of them play. A game's page: its
+  players on every server that answered, and the server with the most when that is not the selected one, with **Switch server**, which
+  opens that server's Online play card. "Nobody" and "no count" are said only for a game in the table, since another
+  game may have no online play, and "nobody" only when no server lists a title that may be the game's.
+- **Consent.** `online_play_counts` in `settings.json` is set by **TURN ON** on a card that says the servers are asked.
 
 ### Local play
 
