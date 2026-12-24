@@ -3616,11 +3616,11 @@ class SharedBuildRootTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="nk-font-rules-") as scratch:
             # The rules alone: a stub Makefile, so that nothing is looked up or built.
             stub = Path(scratch) / "stub.mk"
-            stub.write_text("BUILD_ROOT := shared\nMAKECMDGOALS := clean-preview\n"
-                            "include mk/housekeeping.mk\n", encoding="utf-8")
-            listed = subprocess.run([make, "-pnq", "-f", str(stub), "project-fonts"], cwd=ROOT,
+            stub.write_text("MAKECMDGOALS := clean-preview\ninclude mk/housekeeping.mk\n", encoding="utf-8")
+            listed = subprocess.run([make, "-pnq", "-f", str(stub), "project-fonts",
+                                     f"BUILD_ROOT={Path(scratch).as_posix()}"], cwd=ROOT,
                                     capture_output=True, text=True, errors="replace").stdout
-        fonts = re.findall(r"(?m)^shared/project-font/\S+\.pgf: (.+)$", listed)
+        fonts = re.findall(r"(?m)^.*/project-font/\S+\.pgf: (.+)$", listed)
         self.assertEqual(len(fonts), 18, listed[-2000:])
         for prerequisite in {name for font in fonts for name in font.split()}:
             self.assertTrue(

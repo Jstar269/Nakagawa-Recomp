@@ -4398,7 +4398,7 @@ def _package_codegen(st):
         instruction_trace=bool(getattr(args, "instruction_trace", False))
     )
     if not build_environment.get("BUILD_ROOT"):
-        # The program's own folder may not be writable, and an install never changes (#5697).
+        # The user may not be able to write to the program's own folder (#5697).
         build_environment["BUILD_ROOT"] = str(package_cache.shared_build_root(st.user_root, ROOT))
     speed = getattr(args, "build_speed", None) or _BUILD_SPEED_DEFAULT
     build_environment[_BUILD_SPEED_ENV] = speed

@@ -2416,7 +2416,7 @@ def shared_build_root(user_data_root: Path | str, repository_root: Path | str) -
     """Make's ``BUILD_ROOT`` for package builds: a folder in the player's data folder (#5697).
 
     Make keeps there what every game's build shares, the project fonts and the SDL3 lookup, so
-    a build writes nothing into the program's own folder. The name is a digest of the bytes the
+    a build needs no write access to the program's own folder. The name is a digest of the bytes the
     fonts are made from. Make compares file times only, and a newer release's files can be older
     than the fonts an earlier release made, so each release with other fonts gets its own folder.
     It is no part of the package cache key.

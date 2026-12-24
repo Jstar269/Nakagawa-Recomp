@@ -498,8 +498,8 @@ compiles nothing.
   the game's chunks.
 * `<user data>/cache/build-shared/fonts-<digest>/` is Make's `BUILD_ROOT` for a package build
   (`package_cache.shared_build_root`, #5697): the project fonts and the SDL3 lookup, which every
-  build shares. The program's own folder is only read, so an install the user can't write to
-  builds games. The digest covers the files the fonts are made from, because Make compares only
+  build shares. A build needs no write access to the program's own folder; only Python's
+  `__pycache__` folders appear there, where it can write. The digest covers the files the fonts are made from, because Make compares only
   file times and a newer release's files can be older than an earlier release's fonts. Two builds
   can use the folder at once: each file is written beside its place and renamed into it, and a
   font's PGF, which Make looks at, comes after its licence text and manifest. The folder is no
