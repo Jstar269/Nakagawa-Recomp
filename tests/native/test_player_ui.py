@@ -5409,7 +5409,10 @@ class NativePlayerUiTests(unittest.TestCase):
         for name, settings in (
             ("no consent", {"online_play": True, "online_play_server": "socom.cc"}),
             ("another server's consent", {"online_play": True, "online_play_server": "socom.cc",
-                                          "online_play_consent": "elsewhere.example"}),
+                                          "online_play_consent": "elsewhere.example",
+                                          "online_play_consent_card": 2}),
+            ("an answer to an older card", {"online_play": True, "online_play_server": "socom.cc",
+                                            "online_play_consent": "socom.cc"}),
         ):
             with self.subTest(name):
                 run = self.next_ui_run("online-settings", ("WAIT_MS=100",), settings=settings)
@@ -5417,6 +5420,18 @@ class NativePlayerUiTests(unittest.TestCase):
                 assert isinstance(frames, list)
                 self.assertEqual({frame["online_play"] for frame in frames}, {"0"})
                 self.assertEqual({frame["online_play_consented"] for frame in frames}, {"0"})
+        # #5842: the card says more now, so the page opens it again after an answer to an older one.
+        # A question that earlier sessions saved unasked (online_play_ask_again) opens it too.
+        off = {"online_play": False, "online_play_consent": ""}
+        for card, extra, view in ((None, {}, "online_play_card"), (2, {}, "online_play_settings"),
+                                  (2, {**off, "online_play_ask_again": True}, "online_play_card"),
+                                  (2, {**off, "online_play_ask_again": False}, "online_play_settings")):
+            with self.subTest(card=card, extra=extra):
+                older = {"nickname": "Player", "nickname_asked": True, "online_play": True,
+                         "online_play_server": "socom.cc", "online_play_consent": "socom.cc",
+                         **({} if card is None else {"online_play_consent_card": card}), **extra}
+                run = self.next_ui_run("online-play-settings", ("WAIT_MS=100",), settings=older)
+                self.assertEqual(self.screens(run)[-1][0], view, run["stdout"])
 
     def test_next_ui_back_held_a_normal_click_goes_back_once(self) -> None:
         """#4758: BACK on Settings > Online and developer options sits where ONLINE AND DEVELOPER
@@ -5826,7 +5841,8 @@ class NativePlayerUiTests(unittest.TestCase):
         consented = self.next_ui_run(
             "online-play-servers", ("WAIT_MS=300",),
             settings={"nickname": "Player", "nickname_asked": True, "online_play": True,
-                      "online_play_server": "socom.cc", "online_play_consent": "socom.cc"})
+                      "online_play_server": "socom.cc", "online_play_consent": "socom.cc",
+                      "online_play_consent_card": 2})
         self.assertIn("adhoc_list_request=https://metadata.ppsspp.org/adhoc-servers.json",
                       str(consented["stdout"]))
         # A settings file that says on without the card's answer is off: the picker asks for
@@ -5900,7 +5916,7 @@ class NativePlayerUiTests(unittest.TestCase):
         reason = "Live list unavailable: this version has no secure web connection."
         settings = {"nickname": "Player", "nickname_asked": True}
         consented = {**settings, "online_play": True, "online_play_server": "socom.cc",
-                     "online_play_consent": "socom.cc"}
+                     "online_play_consent": "socom.cc", "online_play_consent_card": 2}
         prefix = "[PLAYER_UI_TEST] page_text "
 
         def drawn(run: dict[str, object]) -> str:
@@ -5931,7 +5947,8 @@ class NativePlayerUiTests(unittest.TestCase):
         Online play card for it; NOT NOW leaves the server and its consent as they were, and
         only TURN ON on that card makes it the server."""
         on = {"nickname": "Player", "nickname_asked": True, "online_play": True,
-              "online_play_server": "socom.cc", "online_play_consent": "socom.cc"}
+              "online_play_server": "socom.cc", "online_play_consent": "socom.cc",
+              "online_play_consent_card": 2}
         listed = {"servers": [{"name": "Any relay", "host": "relay-any.example.org",
                                "location": "Testland", "data_mode": "AemuPostoffice"}]}
         # Five shipped rows, the own server's, its Port offset (#5052), then the list's only row.
@@ -10114,6 +10131,117 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual(requests, [UPDATE_RELEASES_URL])
         self.assertEqual(steps, [], "a failed check at start stays in the developer log")
 
+    UPDATE_QUESTION_VIEW = ("library", "16")  # PLAYER_UI_ROUTE_UPDATE_QUESTION
+    UPDATE_QUESTION_YES = str(0x4418)  # PLAYER_UI_ID_UPDATE_QUESTION_YES
+    UPDATE_QUESTION_NO = str(0x4419)  # PLAYER_UI_ID_UPDATE_QUESTION_NO
+    NICKNAME_ANSWERED = {"nickname": "Old name", "nickname_asked": True}
+
+    def update_question_run(self, *events: str, settings: dict[str, object] | None = None,
+                            view: str = "first-start", **kwargs: object
+                            ) -> tuple[dict[str, object], list[str], list[str], tuple[object, object]]:
+        """A first start with the nickname answered: the run, the focuses the question about
+        newer versions had, the requests, and the settings saved (asked, Check at start)."""
+        run, _, requests = self.update_run(
+            view, ("WAIT_MS=300", *events), {},
+            settings=self.NICKNAME_ANSWERED if settings is None else settings, **kwargs)
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        focus = [frame["next_focus"] for frame in frames
+                 if frame["next_route"] == self.UPDATE_QUESTION_VIEW[1]]
+        saved = run["settings"] if isinstance(run["settings"], dict) else {}
+        return (run, [f for i, f in enumerate(focus) if i == 0 or focus[i - 1] != f], requests,
+                (saved.get("update_question_asked"), saved.get("check_updates_at_start")))
+
+    def update_question_open_at_the_end(self, run: dict[str, object]) -> bool:
+        """Whether the question was still open at the script's last step. The run then closes the
+        window, which answers it."""
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        last = max(int(frame["script_step"]) for frame in frames)
+        return any(frame["next_route"] == self.UPDATE_QUESTION_VIEW[1] and
+                   int(frame["script_step"]) == last for frame in frames)
+
+    def test_update_question_yes_turns_the_check_on_and_checks_now(self) -> None:
+        """#5840: nothing connects while the question waits; Yes, by mouse, touch, keyboard alone
+        or controller alone, asks GitHub once, now."""
+        _, focus, requests, saved = self.update_question_run("WAIT_MS=1000")
+        self.assertEqual((focus, requests), ([self.UPDATE_QUESTION_YES], []))
+        self.assertIsNot(saved[1], True, "no answer means off")
+        on_yes = f"MOUSE_ON={self.UPDATE_QUESTION_YES}"
+        for press in (("KEY_RETURN",), ("PAD_SOUTH",), (on_yes, "MOUSE_DOWN", "MOUSE_UP"),
+                      (on_yes, "TOUCH_DOWN", "TOUCH_UP")):
+            with self.subTest(press=press[-1]):
+                run, _, requests, saved = self.update_question_run(
+                    *press, f"WAIT_UPDATE=available,{UPDATE_STEP_TIMEOUT_MS}", "WAIT_MS=100")
+                self.assertEqual(requests, [UPDATE_RELEASES_URL])
+                self.assertEqual(saved, (True, True))
+                self.assertEqual(self.screens(run), [self.UPDATE_QUESTION_VIEW, self.LIBRARY_VIEW])
+                self.assertIn(" notice=1 ", str(run["stdout"]), "as the check at start says it")
+
+    def test_update_question_no_back_and_close_leave_the_check_off(self) -> None:
+        """#5840: No, every Back and closing the window are saved as asked, and off."""
+        for press in (("KEY_RIGHT", "WAIT_MS=100", "KEY_RETURN"),
+                      ("PAD_DPAD_RIGHT", "WAIT_MS=100", "PAD_SOUTH"),
+                      (f"MOUSE_ON={self.UPDATE_QUESTION_NO}", "MOUSE_DOWN", "MOUSE_UP"),
+                      ("KEY_ESCAPE",), ("KEY_BACKSPACE",), ("PAD_EAST",), ("CLOSE",)):
+            with self.subTest(press=press):
+                run, focus, requests, saved = self.update_question_run(*press, "WAIT_MS=300")
+                self.assertEqual(focus[0], self.UPDATE_QUESTION_YES)
+                self.assertEqual((requests, saved), ([], (True, False)))
+                if press != ("CLOSE",):
+                    self.assertEqual(self.screens(run),
+                                     [self.UPDATE_QUESTION_VIEW, self.LIBRARY_VIEW])
+                    self.assertNotEqual(self.focus_trail(run)[-1], "0", "the library has a focus")
+        settings = run["settings"]
+        assert isinstance(settings, dict)
+        _, focus, requests, _ = self.update_question_run(settings=settings)
+        self.assertEqual((focus, requests), ([], []), "a restart does not ask again")
+
+    def test_update_question_follows_the_nickname_on_a_first_start(self) -> None:
+        """#5840: a new player is asked for the nickname, then this. The Enter or Esc that ends the
+        first, held or not, does not answer the second."""
+        for press in ("KEY_ESCAPE", "KEY_RETURN"):
+            with self.subTest(press=press):
+                run, focus, requests, _ = self.update_question_run(
+                    *(("TEXT=Ren",) if press == "KEY_RETURN" else ()), f"{press}_HOLD",
+                    "WAIT_MS=200", f"{press}_REPEAT", f"{press}_REPEAT", "WAIT_MS=200", settings={})
+                trail = self.focus_trail(run)
+                self.assertLess(trail.index(self.NICKNAME_KEY_Q),
+                                trail.index(self.UPDATE_QUESTION_YES), trail)
+                self.assertEqual((focus, requests), ([self.UPDATE_QUESTION_YES], []))
+                self.assertTrue(self.update_question_open_at_the_end(run))
+
+    def test_update_question_stays_down_where_it_does_not_belong(self) -> None:
+        """#5840: not with Check at start on, a game running, no way to check (Android), nor in
+        the runs that name a page."""
+        for name, kwargs in {
+            "on already": {"settings": {**self.NICKNAME_ANSWERED, "check_updates_at_start": True}},
+            "no way to check": {"env_extra": {"NK_UI_TEST_NO_UPDATE_CHECK": "1"}},
+            "a library run": {"view": "library"},
+            "a nickname run": {"view": "nickname-prompt"},
+        }.items():
+            with self.subTest(name):
+                _, focus, _, saved = self.update_question_run(**kwargs)  # type: ignore[arg-type]
+                self.assertEqual(focus, [])
+                self.assertNotEqual(saved[0], True, "not asking is not an answer")
+        run, focus, _, _ = self.update_question_run(
+            "WAIT_MS=1200", "GAME_EXIT=0", "WAIT_MS=300",
+            env_extra={"NK_UI_TEST_GAME_RUNNING": "TEST00005"})
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        self.assertNotIn(self.UPDATE_QUESTION_VIEW[1], [
+            frame["next_route"] for frame in frames if frame["game_running"] == "1"])
+        self.assertEqual(focus, [self.UPDATE_QUESTION_YES], "it is asked once the game has ended")
+
+    def test_update_question_waits_under_settings(self) -> None:
+        """#5840: another view over the question takes it down unanswered, and it is back with
+        the library."""
+        run, _, _, _ = self.update_question_run(
+            "KEY_S", "WAIT_MS=300", "KEY_DOWN", "WAIT_MS=100", "KEY_ESCAPE", "WAIT_MS=300")
+        self.assertEqual([view for view, _ in self.screens(run)][0], "library")
+        self.assertIn("settings", [view for view, _ in self.screens(run)])
+        self.assertTrue(self.update_question_open_at_the_end(run))
+
     def test_update_page_switch_saves_and_escape_returns_to_settings(self) -> None:
         run, steps, requests = self.update_run(
             "updates", ("WAIT_MS=200", "KEY_UP", "KEY_RETURN", "WAIT_MS=200", "KEY_ESCAPE",
@@ -11528,12 +11656,15 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual(font_frames[1]["wizard_step"], "ready_launch")
         self.assertEqual(font_frames[1]["font_confirmed"], "1")
 
-        for key in ("KEY_ESCAPE", "KEY_RETURN"):
-            staging = self.run_player("wizard-staging", (key,))
+        # Return or South again does not stop the copy it started (#5594): Escape does, and
+        # Cancel copy once a move has reached it.
+        for events, cancel in ((("KEY_ESCAPE",), "1"), (("KEY_RETURN",), "0"), (("PAD_SOUTH",), "0"),
+                               (("KEY_DOWN", "KEY_RETURN"), "1")):
+            staging = self.run_player("wizard-staging", events)
             stage_frames = staging["frames"]
             assert isinstance(stage_frames, list)
             self.assertEqual(stage_frames[0]["extracting"], "1")
-            self.assertEqual(stage_frames[1]["extraction_cancel"], "1", key)
+            self.assertEqual(stage_frames[-1]["extraction_cancel"], cancel, events)
 
     BUILD_ACTION = str(0x4001)
     BUILD_DETAILS = str(0x4004)

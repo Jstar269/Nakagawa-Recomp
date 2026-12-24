@@ -38,6 +38,7 @@ import ctypes
 import dataclasses
 import hashlib
 import json
+import locale
 import os
 import platform
 from pathlib import Path
@@ -47,7 +48,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Mapping
 
 # The Windows embeddable Python runtime uses a fixed ``._pth`` search path and
 # may omit the directory containing this script. Keep sibling tool imports
@@ -751,6 +752,17 @@ def _object_cache_from_environment(env: dict[str, str], name: str) -> Any:
     return package_cache.ObjectCache(root) if root else None
 
 
+def _text_engine_not_used(listing: str, env: Mapping[str, str]) -> Path | None:
+    """The toolchain whose SDL3_ttf a Windows build leaves out, although it is there (#5682)."""
+    if sys.platform != "win32" or "-DNK_UI_WITH_SDL3" not in listing or "-DNK_UI_WITH_SDL_TTF" in listing:
+        return None
+    compiler = shutil.which("gcc", path=env.get("PATH"))
+    if compiler is None:
+        return None
+    toolchain = Path(os.path.realpath(compiler)).parent.parent
+    return toolchain if (toolchain / "include" / "SDL3_ttf" / "SDL_ttf.h").is_file() else None
+
+
 def _run_compile_phase(
     make_executable: str,
     *,
@@ -783,10 +795,17 @@ def _run_compile_phase(
         cwd=cwd,
         env=env,
         capture_output=True,
-        text=True,
+        # Make writes in the PC's code page. Every folder has a plain name here, so a byte that
+        # does not decode is in a text nothing below reads.
+        encoding=locale.getencoding(),
+        errors="replace",
         check=False,
     )
     listing = planned.stdout if planned.returncode == 0 else ""
+    text_engine = _text_engine_not_used(listing, env)
+    if text_engine is not None:
+        print(f"BUILD_OPTION_MISSING: SDL3_ttf is installed in {text_engine}, but Make did not find it "
+              "there. This game is built without the text of its pause menu and messages.", flush=True)
     objects = planned_compile_objects(listing, cwd)
     reuse = None
     if object_cache is not None and listing:
@@ -1186,11 +1205,13 @@ def _sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
-_MAKE_UNSAFE_PATH_CHARS = "$%#&|<>^"
+_MAKE_UNSAFE_PATH_CHARS = "$%#&|<>^',"
 
 
 def _make_unsafe(rendered: str) -> bool:
-    return any(char.isspace() or char in _MAKE_UNSAFE_PATH_CHARS for char in rendered)
+    if any(char.isspace() or char in _MAKE_UNSAFE_PATH_CHARS for char in rendered):
+        return True
+    return _needs_plain_name(rendered)
 
 
 def _require_make_safe(path: Path, label: str) -> Path:
@@ -1235,6 +1256,8 @@ def _make_safe_directory(path: Path, label: str) -> Path:
     if not _make_unsafe(resolved.as_posix()):
         return resolved
     short = _windows_short_path(resolved)
+    if _needs_plain_name(resolved.as_posix()):
+        short = _plain_name(resolved)
     if short is not None and not _make_unsafe(short.as_posix()):
         # Not resolved again: that would expand the alias back to the spaced name.
         return short
@@ -1251,30 +1274,38 @@ def _make_safe_directory(path: Path, label: str) -> Path:
     )
 
 
-def _windows_short_path(path: Path) -> Path | None:
-    # sys.platform, not os.name: type checkers narrow on it, so ctypes.windll needs no cast.
-    if sys.platform != "win32":
-        return None
+def _needs_plain_name(rendered: str) -> bool:
+    from nk_core import plain_names  # lazy, as on the rest of the package route
+
+    needed: bool = plain_names.needs_plain_name(rendered)
+    return needed
+
+
+def _plain_name(path: Path) -> Path:
+    from nk_core import plain_names  # lazy, as on the rest of the package route
+
     try:
-        import ctypes
-        from ctypes import wintypes
+        named: Path = plain_names.NAMES.name(path)
+        return named
+    except plain_names.PlainNameError as exc:
+        raise PackageRouteError("PACKAGE_UNSUPPORTED_PATH", str(exc)) from exc
 
-        GetShortPathNameW = ctypes.windll.kernel32.GetShortPathNameW
-        GetShortPathNameW.argtypes = [wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD]
-        GetShortPathNameW.restype = wintypes.DWORD
 
-        resolved_str = str(path.resolve())
-        buf_size = 1024
-        buf = ctypes.create_unicode_buffer(buf_size)
-        needed = GetShortPathNameW(resolved_str, buf, buf_size)
-        if needed > buf_size:
-            buf = ctypes.create_unicode_buffer(needed)
-            needed = GetShortPathNameW(resolved_str, buf, needed)
-        if needed == 0:
-            return None
-        return Path(buf.value)
-    except Exception:
-        return None
+def _plain_program(command: str) -> str:
+    from nk_core import plain_names  # lazy, as on the rest of the package route
+
+    try:
+        named: str = plain_names.program(command)
+        return named
+    except plain_names.PlainNameError as exc:
+        raise PackageRouteError("PACKAGE_UNSUPPORTED_PATH", str(exc)) from exc
+
+
+def _windows_short_path(path: Path) -> Path | None:
+    from nk_core import plain_names  # lazy, as on the rest of the package route
+
+    short: Path | None = plain_names.windows_short_path(path)
+    return short
 
 
 def _resolve_make_safe_build_root(intended_output_dir: Path) -> Path:
@@ -1300,6 +1331,8 @@ def _resolve_make_safe_build_root(intended_output_dir: Path) -> Path:
     if not parent.exists():
         parent.mkdir(parents=True, exist_ok=True)
     short_parent = _windows_short_path(parent)
+    if _needs_plain_name(parent.as_posix()):
+        short_parent = _plain_name(parent)
     if short_parent is not None:
         # Do NOT resolve(): on Windows that expands 8.3 aliases back to the long,
         # space-containing name. GetShortPathNameW already returns an absolute path.
@@ -1444,6 +1477,7 @@ def _version_identity(executable: str, label: str) -> tuple[str, str]:
             check=False,
             capture_output=True,
             text=True,
+            errors="replace",
         )
     except OSError as exc:
         raise PackageRouteError("PACKAGE_TOOLCHAIN_MISSING", f"{label}: {exc}") from exc
@@ -2399,6 +2433,12 @@ def build_package(
             "PACKAGE_REUSE_INVALID",
             "a generated-code stage and a reusable package are alternative AOT sources",
         )
+    from nk_core import plain_names  # lazy, as on the rest of the package route
+
+    try:
+        plain_names.use_for_tools()
+    except plain_names.PlainNameError as exc:
+        raise PackageRouteError("PACKAGE_UNSUPPORTED_PATH", str(exc)) from exc
     if check_build_libraries:
         # After the checks of the request itself, before anything is written, staged,
         # analysed or handed to Make.
@@ -2419,13 +2459,15 @@ def build_package(
             "a generated-code stage needs an empty dedicated output directory",
         )
     output_rendered = output_dir.as_posix()
-    if any(char in _MAKE_UNSAFE_PATH_CHARS for char in output_rendered):
+    # On Windows a folder above it gets another name (plain_names).
+    refused = output_dir.name if sys.platform == "win32" else output_rendered
+    if any(char in _MAKE_UNSAFE_PATH_CHARS for char in refused):
         raise PackageRouteError(
             "PACKAGE_UNSUPPORTED_PATH",
             f"output-dir {output_rendered!r} contains characters the Make recipes cannot "
             "quote; choose a location without them",
         )
-    has_spaces = any(char.isspace() for char in output_rendered)
+    has_spaces = _make_unsafe(output_rendered)
     is_too_long = os.name == "nt" and len(output_rendered) + 85 >= 260
     if has_spaces or is_too_long:
         build_root = _resolve_make_safe_build_root(output_dir)
@@ -2435,6 +2477,10 @@ def build_package(
         _ensure_untracked_output(build_workspace)
     else:
         build_workspace = output_dir
+    # Their own names, taken while they are new: a removal goes neither through a junction above
+    # them (plain_names) nor to where a link leads that took their place since.
+    own_workspace = os.path.realpath(build_workspace)
+    own_ace_stage = ""
 
     ace_stage_dir: Path | None = None
     staged_symbol_map: Path | None = None
@@ -2462,6 +2508,7 @@ def build_package(
             # become inputs to this build, and promotion must not copy these inputs.
             build_workspace.parent.mkdir(parents=True, exist_ok=True)
             ace_stage_dir = Path(tempfile.mkdtemp(prefix=".ace-", dir=build_workspace.parent))
+            own_ace_stage = os.path.realpath(ace_stage_dir)
             if explicit_symbol_map is not None:
                 staged_symbol_map = _stage_for_make(
                     explicit_symbol_map, ace_stage_dir, "explicit symbol map", snapshot=True,
@@ -2622,11 +2669,13 @@ def build_package(
             )
 
         make_name = make_command or ("mingw32-make" if os.name == "nt" else "make")
+        make_root = _plain_name(ROOT)
         make_executable = shutil.which(make_name)
         if make_executable is None:
             raise PackageRouteError(
                 "PACKAGE_TOOLCHAIN_MISSING", f"{make_name} is not available on PATH"
             )
+        make_executable = _plain_program(make_executable)
         cc_name = os.environ.get("CC", "gcc" if target == "host" else "")
         if not cc_name:
             raise PackageRouteError(
@@ -2716,7 +2765,7 @@ def build_package(
         # The chunking the cache key above names is what codegen writes.
         build_environment.update(package_cache.package_chunking(build_environment))
         build_environment.update({
-            "PYTHON": python_command,
+            "PYTHON": _plain_program(python_command),
             "GAME_NAME": selected_name,
             "GAME_ELF": game_elf.as_posix(),
             "GAME_BASE": plan["environment"]["GAME_BASE"],
@@ -2800,10 +2849,11 @@ def build_package(
                         build_dir=build_workspace.as_posix(),
                         plan=job_plan,
                         make_overrides=make_overrides,
+                        cwd=make_root,
                     )
                 else:
                     returncode = subprocess.run(
-                        command, cwd=ROOT, env=build_environment, check=False
+                        command, cwd=make_root, env=build_environment, check=False
                     ).returncode
             except OSError as exc:
                 raise PackageRouteError("PACKAGE_BUILD_FAILED", str(exc)) from exc
@@ -3004,10 +3054,10 @@ def build_package(
             _promote_package(build_workspace, output_dir)
         return package
     finally:
-        if ace_stage_dir is not None:
-            shutil.rmtree(ace_stage_dir, ignore_errors=True)
-        if build_workspace != output_dir and build_workspace.exists():
-            shutil.rmtree(build_workspace, ignore_errors=True)
+        if own_ace_stage:
+            shutil.rmtree(own_ace_stage, ignore_errors=True)
+        if build_workspace != output_dir:
+            shutil.rmtree(own_workspace, ignore_errors=True)
 
 
 def codegen_abi_version() -> int:

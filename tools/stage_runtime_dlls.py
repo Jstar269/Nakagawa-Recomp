@@ -515,7 +515,8 @@ _DEFAULT_MULTIARCH = "x86_64-linux-gnu"
 def _command_line(command: Sequence[str]) -> str:
     """The first line ``command`` prints, or "" when it is missing or fails."""
     try:
-        completed = subprocess.run(list(command), capture_output=True, text=True, timeout=30, check=False)
+        completed = subprocess.run(list(command), capture_output=True, text=True, errors="replace",
+                                   timeout=30, check=False)
     except (OSError, subprocess.SubprocessError):
         return ""
     if completed.returncode != 0:

@@ -589,6 +589,9 @@ typedef struct {
     /* Ask GitHub for a newer version once each time the player starts. Off until
        the user turns it on (AGENTS.md section 5; the button needs no switch). */
     bool check_updates_at_start;
+    /* "Tell me when a newer version is out?" was answered, or the switch above was used
+       (#5840), so the question is asked once. Missing in a file reads as not asked. */
+    bool update_question_asked;
     /* Discord status (#2259): while a game runs, the Discord app on this PC shows its title,
        play mode and elapsed time. Off by default (owner decision 2026-11-08); it cannot be
        turned on while the build has no Discord application ID (nk_discord_available). */
@@ -1404,6 +1407,10 @@ struct PlayerApp {
        page's last notice (what changed and when it applies), empty when none. */
     char online_play_card_server[NK_ADHOC_SERVER_MAX_LEN + 1u];
     char online_play_notice[256];
+    /* The settings file's answer to the card is from before PLAYER_ONLINE_PLAY_CARD: Online play
+       read as off, and the next visit to its page opens the card (player_app_online_play_ask_again).
+       Saved with the settings, in later sessions too, until the card was shown. */
+    bool online_play_ask_again;
     /* The picker's list (main.c): PPSSPP's, downloaded this session only with Online play on,
        else the copy shipped with the player; and where it came from. Kept in memory only. */
     NkAdhocServerList online_play_list;
@@ -1628,6 +1635,9 @@ struct PlayerApp {
        or scripted run shows the page it names. Memory only: nickname_asked and settings.json
        are left as they are. */
     bool nickname_prompt_held;
+    /* The same for the question about newer versions (#5840), also where this player cannot
+       check for updates. */
+    bool update_question_held;
     /* Why the library shows no saved games although library.json exists (a newer
      * player wrote it), or an empty string. Shown on the Library screen. */
     char library_notice[768];
@@ -1843,7 +1853,7 @@ typedef enum {
     PLAYER_REMOVAL_KIND_COUNT
 } PlayerRemovalKind;
 
-/* The fixed paths (eleven folders and the import record, twelve at most) and the
+/* The fixed paths (thirteen folders and the import record, fourteen at most) and the
    title's enhanced builds, one folder per variant left in packages/. */
 #define PLAYER_REMOVAL_PATH_CAP 32
 
@@ -3643,6 +3653,11 @@ void player_app_rebuild_banner_dismiss(PlayerApp *app);
    taken: the answer returns false and the prompt stays. */
 bool player_app_nickname_prompt_visible(const PlayerApp *app);
 bool player_app_nickname_prompt_answer(PlayerApp *app, const char *nickname);
+/* "Tell me when a newer version is out?" (#5840): asked once, on the library, after the
+   nickname prompt; not while a game or a build runs, nor when Check at start is on. Yes turns
+   Check at start on; the caller then starts the check. Anything else leaves it off. */
+bool player_app_update_question_visible(const PlayerApp *app);
+void player_app_update_question_answer(PlayerApp *app, bool yes);
 /* Settings > Nickname: saves a new nickname at once. A value nk_nickname_valid
    refuses changes nothing and returns false, so the old nickname stays. */
 bool player_app_set_nickname(PlayerApp *app, const char *nickname);
@@ -4029,6 +4044,12 @@ void player_app_set_developer_mode(PlayerApp *app, bool on);
    player_app_set_online_play(app, true) opens the card for the chosen server; false turns
    Online play off at once and, while a game runs, ends its connection (SR_ADHOC_OFF_FILE). */
 void player_app_set_online_play(PlayerApp *app, bool on);
+/* The version of what the Online play card says is sent. It goes up when the card names something
+   new, and an answer to an older card no longer counts. 2: Nakagawa's mark on the name (#5842). */
+#define PLAYER_ONLINE_PLAY_CARD 2
+/* Opens the card for the server in use when the answer on file is to an older card. True once,
+   then false, in later sessions too; false when there is nothing new to ask. */
+bool player_app_online_play_ask_again(PlayerApp *app);
 /* Opens the consent card for `server` (host[:lobby[,data]]). A server the relay codec
    refuses is refused here, with a notice, and no card opens. */
 bool player_app_open_online_play_card(PlayerApp *app, const char *server);

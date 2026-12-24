@@ -41,6 +41,7 @@ static int s_program_gone; /* the program the file was read for is no longer the
 static uint32_t s_image_base, s_image_end;   /* the host-loaded image the file was read for */
 static int s_origin_said;  /* this run has said where the code forms' meaning comes from */
 static int s_run_ended;    /* sr_cheats_run_end has given the counts */
+static int s_applied;      /* a VBLANK of this run has applied the cheats */
 /* The marker's words, and what the thread that presents is given (sr_cheats_marker): s_marker
  * while the marker shows, else NULL. The words are written only when the counts they say
  * change, which is when a file is read, never while a presenter may hold them; stopping the
@@ -116,6 +117,7 @@ void sr_cheats_reset(void) {
     s_image_base = s_image_end = 0u;
     s_origin_said = 0;
     s_run_ended = 0;
+    s_applied = 0;
     atomic_store_explicit(&s_marker_shown, NULL, memory_order_release);
     s_marker[0] = '\0';
     atomic_store_explicit(&s_marker_lost, 0, memory_order_release);
@@ -349,6 +351,7 @@ void sr_cheats_vblank(void) {
         fprintf(stderr, "CHEATS: the code forms are read as PPSSPP reads them (Core/CwCheat.cpp at "
                         NK_CHEATS_PPSSPP_REVISION "): PPSSPP-derived, not PSP-measured\n");
     }
+    s_applied = 1;
     (void)nk_cheats_apply(s_set, &k_host);
 }
 
@@ -371,6 +374,7 @@ void sr_cheats_marker_drawn(int drawn) {
 void sr_cheats_set_hardcore(int on) {
     on = on != 0;
     if (on == s_hardcore) return;
+    if (!on && s_set && s_status.on > 0u && sr_net_refuses_during_session("cheats")) return;
     s_hardcore = on;
     if (s_set) {
         fprintf(stderr, on ? "CHEATS: refused while RetroAchievements hardcore mode is on; nothing is applied\n"
@@ -381,4 +385,9 @@ void sr_cheats_set_hardcore(int on) {
 
 void sr_cheats_status(SrCheatsStatus *out) {
     if (out) *out = s_status;
+}
+
+int sr_cheats_used(void) {
+    if (!s_started) sr_cheats_init();
+    return s_status.applying || s_applied;
 }

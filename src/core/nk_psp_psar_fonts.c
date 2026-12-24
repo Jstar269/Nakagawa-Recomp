@@ -507,9 +507,8 @@ static bool install_preflight(const char *cache, const char *stage, const char *
 }
 
 /* Publish the staged firmware font directory without ever replacing an existing
- * destination. Prefer an atomic no-replace directory rename; where the host or
- * file system cannot do that for a directory (e.g. WSL 9p, POSIX without
- * SYS_renameat2), create the destination exclusively and move each validated
+ * destination. Prefer an atomic no-replace directory rename; where it
+ * fails, create the destination exclusively and move each validated
  * font file with no-replace rename, rolling back on failure and marking the
  * directory incomplete while moves are in flight so a hard interruption can
  * be resumed cleanly without weakening conflict detection. */
