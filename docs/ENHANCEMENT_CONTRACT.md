@@ -2457,8 +2457,14 @@ is no setting. An Authentic run keeps the PSP's rate exactly.
 - **How long a picture waits.** With one refresh to a VBLANK, a late picture leaves every later one a refresh longer
   in the queue, 16.7 ms on a 60 Hz screen. The lean works that off in about half a minute, without an uneven
   picture, and pictures then wait about 11 ms again. A screen can hold every picture longer (a compositor, or a GPU
-  that needs most of a refresh): two missed refreshes at the same wait show that, and the pace then keeps that wait
-  until the screen, its mode or the swapchain changes.
+  that needs most of a refresh). Two refreshes missed at the same wait within a minute, with no picture shown sooner in
+  between, are taken for that, and the pace then stays above that wait: by two thirds of a refresh, or by half of the
+  room the swapchain's queue has left where that is less, because a full queue drops pictures.
+- **How long that is kept.** Slow pictures can look the same, and a heavy scene ends. So a picture shown clearly sooner
+  ends it at once, as another screen, mode or swapchain does, and after ten minutes the pace tries without it. On a
+  screen that does hold pictures the try costs one uneven picture, or up to about 25 in a few seconds where the queue
+  has no room for a refresh more, and the next try comes after twice as long. After a heavy scene, pictures can
+  therefore wait up to a refresh longer than they need for ten minutes, or for longer if tries have failed before.
 - **When it does not apply.** VSync off, a graphics driver without `VK_KHR_present_id` and `VK_KHR_present_wait`,
   another rate (59, 61, 144 Hz), a screen with a variable rate, fast forward, online ad hoc play (both sides run at the
   same speed), a video recording, and the deterministic and turbo clocks. Another screen, mode or swapchain puts the
@@ -2466,8 +2472,10 @@ is no setting. An Authentic run keeps the PSP's rate exactly.
 - **Log.** `PACE: follows the screen, measured at <n> Hz` and `PACE: the PSP's own rate`, at each change.
 - **Evidence.** `sched-selftest` plays ten minutes on made-up screens at 59, 59.94, 59.99, 60, 61, 119.95, 120, 144
   and 240 Hz and on variable ones: no uneven picture on a followed screen, about 35 at the PSP's rate on a 60 Hz
-  one. It also bounds the wait after a late picture and on screens that hold pictures. `gui-present-selftest`,
-  `audio-selftest` and `gpu-capture-selftest` check the present cap, the sound's rate and the measuring thread. A real screen is not measured yet.
+  one. It also bounds the wait after a late picture, on screens that hold pictures (with room for two, three and four
+  waiting ones), and after slow pictures and heavy scenes that end. `gui-present-selftest`, `audio-selftest` and
+  `gpu-capture-selftest` check the present cap, the sound's rate and the measuring thread. A real screen is not
+  measured yet.
 
 ### 10.16. Smooth Far Textures (Host Mip Chains)
 

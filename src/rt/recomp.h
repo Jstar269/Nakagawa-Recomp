@@ -2738,6 +2738,7 @@ typedef struct SrShown {
 typedef struct SrScreen {
     uint64_t period_ns;   /* the refresh period its mode names; 0: no screen to pace by */
     uint32_t epoch;       /* changes with the screen, its mode and the swapchain */
+    uint32_t room;        /* how many pictures can wait for it; one more is dropped. 0: not known */
 } SrScreen;
 typedef struct SrPauseHost {
     void (*audio_enter)(void);

@@ -5642,6 +5642,7 @@ unsigned sdl3vk_take_shown(SrShown *out, unsigned cap, SrScreen *screen) {
     }
     screen->epoch = s_screen_epoch;
     screen->period_ns = s_shown_thread && s_shown_fifo && !sr_videorec_active() ? s_screen_period_ns : 0u;
+    screen->room = s_swap_n ? s_swap_n - 1u : 0u;   /* one image is on the screen */
     if (!s_shown_thread) return 0;
     SDL_LockMutex(s_shown_mutex);
     if (!cap || !screen->period_ns) {

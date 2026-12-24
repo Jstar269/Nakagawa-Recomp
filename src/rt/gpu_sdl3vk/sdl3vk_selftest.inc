@@ -5083,13 +5083,15 @@ static int sdl3vk_shown_selftest(void) {
     const VkSwapchainKHR saved_swap = s_swap;
     const int saved_fifo = s_shown_fifo;
     SrShown got[8];
-    SrScreen screen = { 0u, 0u };
+    SrScreen screen = { 0u, 0u, 0u };
+    const uint32_t saved_n = s_swap_n;
     int ok = 1;
 #define SHOWN_CHECK(cond, what) do { if (!(cond)) { ok = 0; \
         fprintf(stderr, "shown selftest: %s\n", (what)); } } while (0)
     SHOWN_CHECK(sdl3vk_take_shown(got, 8u, &screen) == 0u && !screen.period_ns,
                 "a run that measures nothing named a screen");
     s_swap = (VkSwapchainKHR)(uintptr_t)0x5856u;
+    s_swap_n = 3u;
     s_present_ids = 1;
     s_wait_for_present = shown_test_wait;
     SDL_SetAtomicInt(&s_shown_test_upto, 0);
@@ -5103,6 +5105,7 @@ static int sdl3vk_shown_selftest(void) {
     shown_test_present(2000u);
     SHOWN_CHECK(shown_test_take(got, &screen, 40u) == 0u, "a picture was reported before it was shown");
     SHOWN_CHECK(screen.period_ns == 16666667u, "the screen's period was not reported");
+    SHOWN_CHECK(screen.room == 2u, "three images, one of them on the screen, leave room for two");
     uint64_t before = SDL_GetTicksNS();
     SDL_SetAtomicInt(&s_shown_test_upto, 1);
     SHOWN_CHECK(shown_test_take(got, &screen, 1000u) == 1u && got[0].queued_ns == 1000u &&
@@ -5142,6 +5145,7 @@ static int sdl3vk_shown_selftest(void) {
 #undef SHOWN_CHECK
     shown_stop();
     s_swap = saved_swap;
+    s_swap_n = saved_n;
     s_shown_fifo = saved_fifo;
     if (ok) printf("gpu capture selftest: shown pictures OK (pretend screen)\n");
     return ok;

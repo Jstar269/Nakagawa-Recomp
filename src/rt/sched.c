@@ -1945,10 +1945,13 @@ static void pace_set_speed(uint32_t speed) {
  * So the lean counts the whole wait, and works a refresh too many off in about half a minute; no
  * picture stays longer for it, since the next one is always waiting. Some screens hold every picture
  * longer (a compositor, or a GPU that needs most of a refresh). There the wait does not get shorter:
- * a picture handed over on time misses its refresh. Two such misses at the same wait make that wait
- * the least this screen has (`least`), and the pace keeps two thirds of a period above it. Pictures
- * that come less often than the refreshes empty the queue themselves; for them only the place
- * between two refreshes counts.
+ * a picture handed over on time misses its refresh. Two such misses at the same wait within a minute,
+ * with no picture shown sooner, make that wait the least this screen has (`least`), and the pace
+ * keeps two thirds of a period above it, or half of the room the queue has left. That is no fact for
+ * good: a heavy scene ends. A picture shown sooner disproves it, and after ten minutes the pace tries
+ * without it. Where the screen still holds pictures, that try costs a missed refresh, so each one
+ * that fails doubles the time to the next. Pictures that come less often than the refreshes empty
+ * the queue themselves; for them only the place between two refreshes counts.
  *
  * A screen with a variable rate shows a picture when it comes, so it measures as the pace itself:
  * a period within SCREEN_SAME of the PSP's is not followed. Pictures off the line, a period that
@@ -1962,9 +1965,11 @@ static void pace_set_speed(uint32_t speed) {
 #define SCREEN_LEAN_MAX 0.001
 #define SCREEN_LEAN_NS 8e9             /* a phase error is worked off at this rate */
 #define SCREEN_AHEAD (2.0 / 3.0)       /* refreshes a picture should wait, above the least */
-#define SCREEN_EXCESS 0.1              /* waiting this much longer, the pictures are being drained */
+#define SCREEN_NOISE (1.0 / 32.0)      /* refreshes by which two equal waits may measure apart */
 #define SCREEN_SAME_WAIT 0.15          /* two misses this near each other are at the same wait */
-enum { SCREEN_PICTURES = 2048, SCREEN_MIN_PICTURES = 50, SCREEN_STRAYS_IN_A_ROW = 8 };
+#define SCREEN_MISS_NS   60000000000ull   /* a miss this long ago says nothing any more */
+#define SCREEN_RETRY_NS 600000000000ull   /* the first try without a least wait comes after this */
+enum { SCREEN_PICTURES = 2048, SCREEN_MIN_PICTURES = 50, SCREEN_NEWEST = 8, SCREEN_STRAYS_IN_A_ROW = 8 };
 
 typedef struct {
     SrScreen screen;
@@ -1975,15 +1980,16 @@ typedef struct {
     double   period_ns;                  /* what the pace follows; 0: nothing */
     double   first_ns;                   /* the period it began to follow */
     double   lean;                       /* the share the pace is slower by, to move the phase */
-    double   excess;                     /* refreshes the pictures waited too long at the last fit */
     double   missed;                     /* the wait at which one last missed its refresh; 0: none */
-    double   least;                      /* the shortest wait this screen has, in refreshes */
+    uint64_t missed_ns;                  /* when that was */
+    double   least;                      /* the shortest wait this screen has, in refreshes; 0: none known */
+    uint64_t retry_ns, retry_after_ns;   /* when to try without it; how long after the next */
 } ScreenMeter;
 static ScreenMeter s_screen;
 
 static void screen_restart(ScreenMeter *m) {
     m->n = m->fitted = m->strays = m->strays_in_a_row = 0u;
-    m->lean = m->excess = 0.0;
+    m->lean = 0.0;
 }
 
 static void screen_forget(ScreenMeter *m) {
@@ -1997,7 +2003,8 @@ static double screen_refreshes(double period_ns) {
 }
 
 /* Least squares over the pictures. Returns the period, or 0 when they do not lie on one, and in
- * *wait how long the pictures since the last fit waited for the screen, in periods. */
+ * *wait how long the pictures now wait for the screen, in periods: the place between two refreshes
+ * from all since the last fit. */
 static double screen_fit(const ScreenMeter *m, double *wait) {
     const double n = (double)m->n, named = (double)m->screen.period_ns;
     const uint64_t t0 = m->pic[0].shown_ns, r0 = m->refresh[0];
@@ -2026,7 +2033,7 @@ static double screen_fit(const ScreenMeter *m, double *wait) {
     double base = 0.0, sum = 0.0, waits = 0.0;
     for (unsigned i = m->fitted; i < m->n; i++) {
         double p = ((double)(int64_t)(m->pic[i].queued_ns - t0) - my) / period + mx;
-        waits += (double)(m->refresh[i] - r0) - p;
+        if (i + SCREEN_NEWEST >= m->n) waits += (double)(m->refresh[i] - r0) - p;
         if (i == m->fitted) base = p;
         p -= base;
         p -= (double)(int64_t)p;
@@ -2035,10 +2042,20 @@ static double screen_fit(const ScreenMeter *m, double *wait) {
     double at = base + sum / (double)(m->n - m->fitted);
     at -= (double)(int64_t)at;
     const double ahead = at > 0.0 ? 1.0 - at : -at;
-    /* The whole refreshes before that one. */
-    const double whole = waits / (double)(m->n - m->fitted) - ahead;
+    /* The whole refreshes before that one, as the newest pictures have them: a missed refresh or a
+     * dropped picture changes their number, and a mean over both sides of that is neither. */
+    const double whole = waits / (double)SCREEN_NEWEST - ahead;
     *wait = ahead + (whole > 0.0 ? (double)(unsigned)(whole + 0.5) : 0.0);
     return period;
+}
+
+/* How long the pictures should wait, in refreshes. Where the queue has no room for two thirds of a
+ * refresh above the least wait, half of the room there is: a full queue drops pictures. */
+static double screen_target(const ScreenMeter *m) {
+    double ahead = SCREEN_AHEAD;
+    const double half = ((double)m->screen.room - m->least) / 2.0;
+    if (m->screen.room && half < ahead) ahead = half > 0.0 ? half : 0.0;
+    return m->least + ahead;
 }
 
 /* Too long a wait: a longer period brings the next pictures nearer to their refresh. */
@@ -2063,6 +2080,13 @@ static void screen_measure(ScreenMeter *m) {
     }
     if (m->period_ns <= 0.0) m->first_ns = period;
     m->period_ns = period;
+    /* The load may have gone that held the pictures. Where it has not, one more miss at the same wait
+     * brings the least wait back. */
+    if (m->least > 0.0 && m->pic[m->n - 1u].shown_ns >= m->retry_ns) {
+        m->missed = m->least;
+        m->missed_ns = m->pic[m->n - 1u].shown_ns;
+        m->least = 0.0;
+    }
     /* Below the least wait there is only the way up: the short way across a refresh is the uneven
      * picture this is here to avoid. */
     double above = wait - m->least;
@@ -2072,25 +2096,44 @@ static void screen_measure(ScreenMeter *m) {
         if (above < 0.0) above += 1.0;
     }
     m->fitted = m->n;
-    m->excess = every ? above - SCREEN_AHEAD : 0.0;
-    screen_set_lean(m, above - SCREEN_AHEAD);
+    screen_set_lean(m, above + m->least - screen_target(m));
 }
 
-/* While the pictures are drained, `pic` came `refreshes` after the one before it: did it miss its
- * refresh although it was handed over on time? */
-static void screen_watch_drain(ScreenMeter *m, SrShown pic, uint64_t refreshes) {
-    if (m->excess < SCREEN_EXCESS || refreshes < 2u) return;
-    const SrShown last = m->pic[m->n - 1u];
-    const double before = (double)(int64_t)(last.shown_ns - last.queued_ns) / m->period_ns;
-    const double now = (double)(int64_t)(pic.shown_ns - pic.queued_ns) / m->period_ns;
-    if (now - before < 0.5) return;
-    const double apart = before - m->missed;
-    if (m->missed > 0.0 && apart > -SCREEN_SAME_WAIT && apart < SCREEN_SAME_WAIT) {
-        m->least = before;
-        m->excess = 0.0;
-        screen_set_lean(m, now - before - SCREEN_AHEAD);
+static double screen_wait(const ScreenMeter *m, SrShown pic) {
+    return (double)(int64_t)(pic.shown_ns - pic.queued_ns) / m->period_ns;
+}
+
+/* What the wait of `pic`, shown `refreshes` after the one before it, says of the least wait. */
+static void screen_watch_wait(ScreenMeter *m, SrShown pic, uint64_t refreshes) {
+    if (m->period_ns <= 0.0) return;
+    const double wait = screen_wait(m, pic);
+    /* Shown sooner than a wait that was missed, or was taken for the least: that one was wrong. */
+    if (wait < m->missed - SCREEN_NOISE || pic.shown_ns - m->missed_ns > SCREEN_MISS_NS) m->missed = 0.0;
+    if (wait < m->least - SCREEN_NOISE) m->least = m->missed = 0.0;
+    if (m->missed <= 0.0 && m->least <= 0.0) m->retry_after_ns = SCREEN_RETRY_NS;
+    if (refreshes < 2u) return;
+    /* The wait at which it missed the refresh after the last picture's. A screen that needs longer
+     * showed none sooner than that lately; a single slow picture mostly had sooner ones before it, and
+     * one that came late itself is far below them. */
+    const double missed = wait - (double)(refreshes - 1u);
+    double soonest = wait;
+    for (unsigned i = m->n; i-- && pic.shown_ns - m->pic[i].shown_ns < SCREEN_SPAN_NS;) {
+        const double w = screen_wait(m, m->pic[i]);
+        if (w < soonest) soonest = w;
     }
-    m->missed = before;
+    if (missed > soonest + SCREEN_NOISE || missed < soonest - SCREEN_SAME_WAIT) return;
+    const double apart = missed - m->missed;
+    if (m->missed > 0.0 && apart > -SCREEN_SAME_WAIT && apart < SCREEN_SAME_WAIT) {
+        if (m->least <= 0.0) {
+            m->retry_ns = pic.shown_ns + m->retry_after_ns;
+            m->retry_after_ns *= 2u;
+        }
+        m->least = soonest;
+        /* A wait the queue has no room for ends in a dropped picture, and the next waits as before. */
+        screen_set_lean(m, (m->screen.room && wait > m->screen.room ? missed : wait) - screen_target(m));
+    }
+    m->missed = missed;
+    m->missed_ns = pic.shown_ns;
 }
 
 static void screen_shown(ScreenMeter *m, SrShown pic) {
@@ -2111,7 +2154,7 @@ static void screen_shown(ScreenMeter *m, SrShown pic) {
         }
     }
     m->strays_in_a_row = 0u;
-    if (m->n) screen_watch_drain(m, pic, refreshes);
+    if (m->n) screen_watch_wait(m, pic, refreshes);
     if (m->n == SCREEN_PICTURES) {   /* the older half goes */
         const unsigned half = SCREEN_PICTURES / 2u;
         memmove(m->pic, m->pic + half, half * sizeof(m->pic[0]));
