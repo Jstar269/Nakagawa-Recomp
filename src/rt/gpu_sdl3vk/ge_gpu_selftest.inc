@@ -2316,8 +2316,8 @@ static int coherence_run_psp_sample_points(void) {
  * - A nearest-filtered sprite at one texel per pixel, either direction, shows the PSP's texel
  *   for each guest pixel (PSP-GE-SAMPLE-001: floor of the coordinate at the pixel centre) in
  *   every device pixel of that pixel, whatever its origin: on a texel edge, half a texel off
- *   (+0.5, PSP-GE-SAMPLE-001's "+0.5-texel" mapping) or a quarter off. Guest VRAM gets that
- *   texel at every scale.
+ *   (+0.5, PSP-GE-SAMPLE-001's "+0.5-texel" mapping) or a quarter off, and whether its corners lie
+ *   on whole pixels or between two. Guest VRAM gets that texel, ge.c's, at every scale.
  * - Every other sprite samples at each device pixel's own centre, as a triangle does, except
  *   that a sample in an edge pixel's outer half takes that pixel's centre (uv-edge-clamp): a
  *   minified nearest one, and linear ones (exact within 2 of the filtered value). Guest VRAM
@@ -2347,20 +2347,27 @@ static float coherence_spr_expect(SprAxis ax, int nearest, uint32_t d, uint32_t 
     return 16.0f * floorf(pos);
 }
 
-typedef struct { int x, n; uint32_t tflt; float u0, u1, v0, v1; const char *name; } SprCell;
+/* (fx, fy): how far the sprite's corners lie from the pixel edges of the pixels (x, y0) it covers. */
+typedef struct { int x, n; uint32_t tflt; float u0, u1, v0, v1; const char *name; float fx, fy; } SprCell;
 
 /* Every sample stays inside texels 0..15, so clamping never decides a value. */
 static const SprCell k_spr_cells[] = {
-    { 100, 12, 0x000u, 2.0f, 14.0f, 2.0f, 14.0f, "nearest-1to1" },
-    { 120, 12, 0x000u, 2.5f, 14.5f, 2.5f, 14.5f, "nearest-half-origin" },
-    { 140, 12, 0x000u, 2.25f, 14.25f, 2.75f, 14.75f, "nearest-quarter-origin" },
-    { 160, 12, 0x000u, 2.0f, 14.0f, 14.5f, 2.5f, "nearest-flipped-v" },
-    { 180, 6, 0x000u, 2.25f, 14.25f, 2.25f, 14.25f, "nearest-minified" },
-    { 200, 12, 0x101u, 2.0f, 14.0f, 2.0f, 14.0f, "linear-1to1" },
-    { 220, 12, 0x101u, 2.5f, 14.5f, 2.5f, 14.5f, "linear-half-origin" },
-    { 240, 12, 0x101u, 2.0f, 14.0f, 14.5f, 2.5f, "linear-flipped-v" },
+    { 100, 12, 0x000u, 2.0f, 14.0f, 2.0f, 14.0f, "nearest-1to1", 0.0f, 0.0f },
+    { 120, 12, 0x000u, 2.5f, 14.5f, 2.5f, 14.5f, "nearest-half-origin", 0.0f, 0.0f },
+    { 140, 12, 0x000u, 2.25f, 14.25f, 2.75f, 14.75f, "nearest-quarter-origin", 0.0f, 0.0f },
+    { 160, 12, 0x000u, 2.0f, 14.0f, 14.5f, 2.5f, "nearest-flipped-v", 0.0f, 0.0f },
+    /* Between two pixels (#5937): 1x covers the pixels whose centres the corners hold, and the guest
+     * reads the same texels back above 1x. */
+    { 260, 12, 0x000u, 2.0f, 14.0f, 2.0f, 14.0f, "nearest-between-pixels", 0.5f, 0.5f },
+    { 280, 12, 0x000u, 2.0f, 14.0f, 14.0f, 2.0f, "nearest-between-flipped-v", 0.25f, 0.5f },
+    { 300, 12, 0x000u, 2.0f, 14.0f, 2.0f, 14.0f, "nearest-between-below", -0.25f, 0.4375f },
+    { 320, 12, 0x000u, 2.0f, 14.0f, 2.0f, 14.0f, "nearest-between-in-x", 0.5f, 0.0f },
+    { 180, 6, 0x000u, 2.25f, 14.25f, 2.25f, 14.25f, "nearest-minified", 0.0f, 0.0f },
+    { 200, 12, 0x101u, 2.0f, 14.0f, 2.0f, 14.0f, "linear-1to1", 0.0f, 0.0f },
+    { 220, 12, 0x101u, 2.5f, 14.5f, 2.5f, 14.5f, "linear-half-origin", 0.0f, 0.0f },
+    { 240, 12, 0x101u, 2.0f, 14.0f, 14.5f, 2.5f, "linear-flipped-v", 0.0f, 0.0f },
 };
-#define SPR_NEAREST_1TO1 4   /* the first four cells: nearest, one texel per pixel */
+#define SPR_NEAREST_1TO1 8   /* the first eight cells: nearest, one texel per pixel */
 
 /* The 16x16 gradient texture and a display list drawing `cells` as through-mode sprites at row y0 of
  * the 8888 target at fba (stride 512), through ge.c's interpreter and the production hooks. */
@@ -2390,7 +2397,31 @@ static int coherence_run_sprite_scaled(void) {
     Target *t = ok ? target_find_by_fba(fba) : NULL;
     ok = t != NULL && coherence_read_device(t->img, VK_IMAGE_ASPECT_COLOR_BIT, &t->layout,
                                             VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, 4u, dev);
-    return coherence_sprite_check(cells, ncells, y0, fb, stride, dev, ok);
+    ok = coherence_sprite_check(cells, ncells, y0, fb, stride, dev, ok);
+    if (!ok) return 0;
+    /* ge.c's picture at 1x: every nearest 1:1 cell, and the ring of one pixel around it, is what the
+     * guest read back at this scale (the check above left guest VRAM as the readback wrote it). */
+    uint32_t *gpu = (uint32_t *)malloc(bytes);
+    if (!gpu) return 0;
+    memcpy(gpu, fb, bytes);
+    memset(fb, 0, bytes);
+    ge_set_gpu_hooks(NULL);
+    ge_run_list(COH_SAMPLE_LIST, 0);
+    ge_set_gpu_hooks(&k_hooks);
+    int bad = 0;
+    for (int c = 0; c < SPR_NEAREST_1TO1; c++)
+        for (int y = y0 - 1; y <= y0 + cells[c].n; y++)
+            for (int x = cells[c].x - 1; x <= cells[c].x + cells[c].n; x++) {
+                const size_t at = (size_t)y * stride + (size_t)x;
+                if ((gpu[at] ^ fb[at]) & 0x00FFFFFFu && bad++ < 8)
+                    fprintf(stderr, "gpu coherence selftest [sprite-scaled/%s/ge.c]: scale=%d pixel (%d,%d) read "
+                            "back %06x, ge.c draws %06x\n", cells[c].name, s_scale, x, y, gpu[at] & 0x00FFFFFFu,
+                            fb[at] & 0x00FFFFFFu);
+            }
+    free(gpu);
+    sr_gpu_vram_dirty(base, (uint32_t)bytes);
+    if (bad) fprintf(stderr, "gpu coherence selftest [sprite-scaled]: %d pixel(s) differ from ge.c\n", bad);
+    return !bad;
 }
 
 static void coherence_sprite_list(const SprCell *cells, int ncells, int y0, uint32_t fba, uint32_t stride) {
@@ -2431,9 +2462,9 @@ static void coherence_sprite_list(const SprCell *cells, int ncells, int y0, uint
         uint32_t first = COH_SAMPLE_VERTS + (uint32_t)nv * (uint32_t)sizeof(RawSpriteVtx);
         DL_EMIT(0xC6, cells[c].tflt);
         DL_EMIT(0xCB, 0);                                  /* TEXFLUSH */
-        vtx[nv++] = (RawSpriteVtx){ cells[c].u0, cells[c].v0, (float)cells[c].x, (float)y0, 0.0f };
-        vtx[nv++] = (RawSpriteVtx){ cells[c].u1, cells[c].v1, (float)(cells[c].x + cells[c].n),
-                                    (float)(y0 + cells[c].n), 0.0f };
+        const float x = (float)cells[c].x + cells[c].fx, y = (float)y0 + cells[c].fy, n = (float)cells[c].n;
+        vtx[nv++] = (RawSpriteVtx){ cells[c].u0, cells[c].v0, x, y, 0.0f };
+        vtx[nv++] = (RawSpriteVtx){ cells[c].u1, cells[c].v1, x + n, y + n, 0.0f };
         DL_EMIT(0x01, first & 0x00FFFFFFu);
         DL_EMIT(0x04, (6u << 16) | 2u);
     }
@@ -2451,8 +2482,9 @@ static int coherence_sprite_check(const SprCell *cells, int ncells, int y0, cons
     for (int c = 0; ok && c < ncells; c++) {
         const int nearest = cells[c].tflt == 0u;
         const float n = (float)cells[c].n;
-        const SprAxis ax = { cells[c].u0, (cells[c].u1 - cells[c].u0) / n };
-        const SprAxis ay = { cells[c].v0, (cells[c].v1 - cells[c].v0) / n };
+        const float wu = (cells[c].u1 - cells[c].u0) / n, wv = (cells[c].v1 - cells[c].v0) / n;
+        const SprAxis ax = { cells[c].u0 - cells[c].fx * wu, wu };
+        const SprAxis ay = { cells[c].v0 - cells[c].fy * wv, wv };
         const int exact_readback = nearest && fabsf(fabsf(ax.w) - 1.0f) < 1e-6f &&
                                    fabsf(fabsf(ay.w) - 1.0f) < 1e-6f;
         /* Linear: the filter's weight and rounding are within 2 of the exact value; the old
@@ -11955,7 +11987,7 @@ static int coherence_run_ssaa_edge(void) {
 }
 
 /* ssaa-sprite: sprite-scaled's nearest one-texel-per-pixel sprites (on a texel edge, half and a quarter
- * of a texel off, flipped), drawn and presented through the production path. The PSP shows one texel
+ * of a texel off, flipped, between two pixels), drawn and presented through the production path. The PSP shows one texel
  * across each guest pixel, and above 1x every device pixel of it does too (sprite_nearest_axis), so
  * each guest pixel's samples are equal and their average is that texel: the shown image equals the
  * authentic device image at every pixel of the sprites, at 2x and 4x as without supersampling. At

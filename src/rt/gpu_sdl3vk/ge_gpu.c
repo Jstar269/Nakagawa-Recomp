@@ -10040,13 +10040,18 @@ static int hook_tnl_prim(const GeTnlPrim *p) {
  * (PSP-GE-SAMPLE-001). Moving the origin to T + 0.5 - 0.5 * w puts every device sample of
  * pixel k inside that texel, so each guest pixel shows its PSP texel as a whole block and the
  * readback (the top-left device sample) returns it. An origin already on a texel edge does not
- * move. Any other mapping keeps its coordinates: its device samples fall where they are. */
-static void sprite_nearest_axis(float *a, float *b, float span) {
+ * move. Any other mapping keeps its coordinates: its device samples fall where they are. Returns 1
+ * for a one-texel-per-pixel axis: its quad then lies on the pixels it covers, also when its corners
+ * lie between two (#5937), because a block that starts inside a pixel leaves that pixel's readback
+ * sample to the texel before it. */
+static int sprite_nearest_axis(float *a, float *b, float span) {
+    if (!(span > 0.0f)) return 0;
     const float w = (*b - *a) / span;
-    if (fabsf(fabsf(w) - 1.0f) > 1.0f / 1024.0f) return;
+    if (fabsf(fabsf(w) - 1.0f) > 1.0f / 1024.0f) return 0;
     const float origin = floorf(*a + 0.5f * w) + 0.5f - 0.5f * w;
     *b = origin + (*b - *a);
     *a = origin;
+    return 1;
 }
 
 static int hook_sprite(const GeVtx *p0, const GeVtx *p1, int persp) {
@@ -10069,7 +10074,8 @@ static int hook_sprite(const GeVtx *p0, const GeVtx *p1, int persp) {
      * at those pixels' edges (ge_sprite_axis, shared with ge.c, #1300). With a corner off the pixel
      * grid (frac) the quad goes on the snapped corners themselves with their own coordinates, so at
      * 1x Vulkan's pixel-centre, top-left coverage gives the same pixels and, above 1x, each device
-     * pixel is covered and sampled where it lies, as a strip's are. */
+     * pixel is covered and sampled where it lies, as a strip's are. Above 1x an axis that shows whole
+     * texel blocks (sprite_nearest_axis) goes on the covered pixels' edges instead. */
     float thru_u[2] = { 0.0f, 0.0f }, thru_v[2] = { 0.0f, 0.0f };
     int frac = 0;
     float qx[2] = { 0.0f, 0.0f }, qy[2] = { 0.0f, 0.0f }, qu[2] = { 0.0f, 0.0f }, qv[2] = { 0.0f, 0.0f };
@@ -10088,8 +10094,8 @@ static int hook_sprite(const GeVtx *p0, const GeVtx *p1, int persp) {
     }
     /* The draw can cover device samples even when an axis spans no guest pixel centre.
      * Cull on the quad's extent, including when the twin renders above the guest target's scale. */
-    const float sx0 = frac ? qx[0] : xa, sx1 = frac ? qx[1] : xb;
-    const float sy0 = frac ? qy[0] : ya, sy1 = frac ? qy[1] : yb;
+    float sx0 = frac ? qx[0] : xa, sx1 = frac ? qx[1] : xb;
+    float sy0 = frac ? qy[0] : ya, sy1 = frac ? qy[1] : yb;
     if (sx1 <= sx0 || sy1 <= sy0) return cpu_profile_hook_leave(1);
     const int guest_span = xb > xa && yb > ya;
     if (!guest_span && s_tscale == 1) return cpu_profile_hook_leave(1);
@@ -10134,9 +10140,11 @@ static int hook_sprite(const GeVtx *p0, const GeVtx *p1, int persp) {
         nk_smart2d_sprite(xa, ya, xb, yb, ul, vt, ur, vbm))
         glyph_bound = glyph_apply(&b, s_tex_cur, ul, ur, vt, vbm);
     float ua = ul, ub = ur, va = vt, vb = vbm;
-    if (!frac && s_scale > 1 && s_ge->tex_enable && !(s_ge->tex_filter & 0x100u)) {   /* nearest mag */
-        sprite_nearest_axis(&ua, &ub, xb - xa);
-        sprite_nearest_axis(&va, &vb, yb - ya);
+    const int nearest = s_ge->tex_enable && !s_ge->clear && !(s_ge->tex_filter & 0x100u);   /* nearest mag */
+    int grid_x = 0, grid_y = 0;   /* this axis of the quad lies on the covered pixels' edges */
+    if (nearest && s_scale > 1) {
+        grid_x = sprite_nearest_axis(&ua, &ub, xb - xa);
+        grid_y = sprite_nearest_axis(&va, &vb, yb - ya);
     }
 
     float z = p1->z, fog = p1->fog;
@@ -10151,7 +10159,10 @@ static int hook_sprite(const GeVtx *p0, const GeVtx *p1, int persp) {
         uv_edge_axis(xa, xb, ua, ub, &s_uv_box[0], &s_uv_box[2]);
         uv_edge_axis(ya, yb, va, vb, &s_uv_box[1], &s_uv_box[3]);
     }
-    if (frac) { ua = qu[0]; ub = qu[1]; va = qv[0]; vb = qv[1]; }
+    if (frac && !grid_x) { ua = qu[0]; ub = qu[1]; }
+    if (frac && !grid_y) { va = qv[0]; vb = qv[1]; }
+    if (grid_x) { sx0 = xa; sx1 = xb; }
+    if (grid_y) { sy0 = ya; sy1 = yb; }
     put_vert(sx0, sy0, z, 1.0f, ua, va, fog, r, g, bb_, a);
     put_vert(sx1, sy0, z, 1.0f, ub, va, fog, r, g, bb_, a);
     put_vert(sx0, sy1, z, 1.0f, ua, vb, fog, r, g, bb_, a);
@@ -10161,21 +10172,23 @@ static int hook_sprite(const GeVtx *p0, const GeVtx *p1, int persp) {
     memcpy(s_uv_box, k_uv_box_free, sizeof s_uv_box);
     if (s_tvcpu) {   /* the twin's vertices draw above 1x: the alignment and range above, for them */
         float tua = ul, tub = ur, tva = vt, tvb = vbm, box[4];
-        if (!frac && s_ge->tex_enable && !(s_ge->tex_filter & 0x100u)) {
-            sprite_nearest_axis(&tua, &tub, xb - xa);
-            sprite_nearest_axis(&tva, &tvb, yb - ya);
-        }
+        const int tgx = nearest && sprite_nearest_axis(&tua, &tub, xb - xa);
+        const int tgy = nearest && sprite_nearest_axis(&tva, &tvb, yb - ya);
         memcpy(box, k_uv_box_free, sizeof box);
         if (!glyph_bound && uv_edge_applies_at(s_tscale, persp)) {
             uv_edge_axis(xa, xb, tua, tub, &box[0], &box[2]);
             uv_edge_axis(ya, yb, tva, tvb, &box[1], &box[3]);
         }
-        if (frac) { tua = qu[0]; tub = qu[1]; tva = qv[0]; tvb = qv[1]; }
+        if (frac && !tgx) { tua = qu[0]; tub = qu[1]; }
+        if (frac && !tgy) { tva = qv[0]; tvb = qv[1]; }
         const float tu[6] = { tua, tub, tua, tub, tub, tua }, tv[6] = { tva, tva, tvb, tva, tvb, tvb };
+        const float tx[6] = { xa, xb, xa, xb, xb, xa }, ty[6] = { ya, ya, yb, ya, yb, yb };
         for (uint32_t i = 0; i < 6u; i++) {
             GpuVert *o = &s_tvcpu[first + i];
             o->u = tu[i];
             o->v = tv[i];
+            if (tgx) o->x = tx[i];
+            if (tgy) o->y = ty[i];
             memcpy(o->box, box, sizeof box);
         }
     }
