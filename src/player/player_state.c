@@ -12488,14 +12488,20 @@ static const char *player_saves_step_here(PlayerSavesStep step) {
 
 /* "<lead> <what nk_zip refused> <step> The file: <name>.", the step (#4886) only for a file
    that could not be read or written: no other refusal is about the drive. */
-static void player_saves_zip_error(char *error, size_t error_size, const char *lead,
-                                   const NkZipError *zerr, PlayerSavesStep io_step) {
+static void player_saves_zip_step_error(char *error, size_t error_size, const char *lead,
+                                        const NkZipError *zerr, PlayerSavesStep io_step) {
     const char *step =
         zerr->status == NK_ZIP_ERR_IO ? player_saves_step_here(io_step) : "";
     player_saves_error(error, error_size, "%s %s%s%s%s%s%s", lead,
                        nk_zip_status_message(zerr->status), step[0] ? " " : "", step,
                        zerr->entry[0] ? " The file: " : "", zerr->entry,
                        zerr->entry[0] ? "." : "");
+}
+
+/* The same while an archive or its files are written. */
+static void player_saves_zip_error(char *error, size_t error_size, const char *lead,
+                                   const NkZipError *zerr) {
+    player_saves_zip_step_error(error, error_size, lead, zerr, PLAYER_SAVES_STEP_WRITE);
 }
 
 /* Count save and archive moves separately from publishing the recovery marker. */
@@ -12985,8 +12991,7 @@ static PlayerSavesResult player_saves_zip_into(PlayerApp *app, const GameRecord 
                                         &entries, &bytes, &zerr)
                    : nk_zip_write_folder(folder, part, dos_date, dos_time, &entries, &bytes, &zerr);
     if (status != NK_ZIP_OK) {
-        player_saves_zip_error(error, error_size, "The saves could not be backed up.", &zerr,
-                               PLAYER_SAVES_STEP_WRITE);
+        player_saves_zip_error(error, error_size, "The saves could not be backed up.", &zerr);
         player_dev_log_add(app, "saves", "backup of %s refused: %s %s", folder,
                            nk_zip_status_code(status), zerr.entry);
         return PLAYER_SAVES_FAILED;
@@ -12999,8 +13004,8 @@ static PlayerSavesResult player_saves_zip_into(PlayerApp *app, const GameRecord 
     }
     if (status != NK_ZIP_OK) {
         (void)nk_remove_utf8(part);
-        player_saves_zip_error(error, error_size, "The backup did not read back whole.", &zerr,
-                               PLAYER_SAVES_STEP_READ);
+        player_saves_zip_step_error(error, error_size, "The backup did not read back whole.", &zerr,
+                                    PLAYER_SAVES_STEP_READ);
         return PLAYER_SAVES_FAILED;
     }
     if (player_saves_publish(part, path) != 0) {
@@ -13075,8 +13080,8 @@ static void player_saves_snapshot_locked(const GameRecord *game, const char *fol
         NkZipStatus status = paths ? nk_zip_paths_digest(folder, paths, path_count, source, &zerr)
                                    : nk_zip_folder_digest(folder, source, &zerr);
         if (status != NK_ZIP_OK) {
-            player_saves_zip_error(error, error_size, "The saves could not be read.", &zerr,
-                                   PLAYER_SAVES_STEP_READ);
+            player_saves_zip_step_error(error, error_size, "The saves could not be read.", &zerr,
+                                        PLAYER_SAVES_STEP_READ);
             return;
         }
         NkZipReader *reader = NULL;
@@ -13312,7 +13317,7 @@ static PlayerSavesResult player_saves_restore_held(PlayerApp *app, int game_inde
     if (status != NK_ZIP_OK) {
         nk_zip_reader_close(reader);
         snprintf(sub, sizeof(sub), "Nothing was restored: the backup %s was refused.", name);
-        player_saves_zip_error(error, error_size, sub, &zerr, PLAYER_SAVES_STEP_READ);
+        player_saves_zip_step_error(error, error_size, sub, &zerr, PLAYER_SAVES_STEP_READ);
         player_dev_log_add(app, "saves", "restore of %s refused: %s %s", backup_path,
                            nk_zip_status_code(status), zerr.entry);
         return PLAYER_SAVES_FAILED;
@@ -13356,7 +13361,7 @@ static PlayerSavesResult player_saves_restore_held(PlayerApp *app, int game_inde
         (void)nk_platform_remove_tree(temp, NULL);
         snprintf(sub, sizeof(sub), "Nothing was restored: the backup %s could not be unpacked.",
                  name);
-        player_saves_zip_error(error, error_size, sub, &zerr, PLAYER_SAVES_STEP_WRITE);
+        player_saves_zip_error(error, error_size, sub, &zerr);
         return PLAYER_SAVES_FAILED;
     }
     aside[0] = '\0';
@@ -14881,7 +14886,7 @@ static PlayerSavesResult player_saves_restore_stick(PlayerApp *app, int game_ind
         (void)nk_platform_remove_tree(staging, NULL);
         snprintf(sub, sizeof(sub), "Nothing was restored: the backup %s could not be unpacked.",
                  name);
-        player_saves_zip_error(error, error_size, sub, &zerr, PLAYER_SAVES_STEP_WRITE);
+        player_saves_zip_error(error, error_size, sub, &zerr);
         goto done;
     }
     snprintf(base, sizeof(base), "%s%c%s-restore-%s", stick.paths.kept_copies, sep, game->disc_id,

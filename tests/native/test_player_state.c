@@ -15765,6 +15765,91 @@ static void stick_fixture_free(StickFixture *s) {
     s->app = NULL;
 }
 
+/* #4886: every Bring in result but success says what to do, on a PC and on Android, where there is
+   no folder to open and no drive to connect. The code is in the sentence only where the step is
+   to report it. Failing before: the code and no step. */
+static void test_bring_in_problem_names_a_step(void) {
+    static const NkHostKind hosts[] = {NK_HOST_WINDOWS, NK_HOST_LINUX, NK_HOST_ANDROID};
+    char text[256];
+    for (size_t h = 0; h < sizeof(hosts) / sizeof(hosts[0]); ++h) {
+        const bool android = hosts[h] == NK_HOST_ANDROID;
+        for (int i = NK_MEMSTICK_COLLISION_INVALID; i <= NK_MEMSTICK_COLLISION_PATH_TOO_LONG; ++i) {
+            const NkMemstickCollisionResult result = (NkMemstickCollisionResult)i;
+            const bool report = result == NK_MEMSTICK_COLLISION_JOURNAL_MISSING ||
+                                result == NK_MEMSTICK_COLLISION_JOURNAL_DAMAGED ||
+                                (android && (result == NK_MEMSTICK_COLLISION_DESTINATION_CONFLICT ||
+                                             result == NK_MEMSTICK_COLLISION_PATH_TOO_LONG));
+            for (int checking = 0; checking < 2; ++checking) {
+                player_bring_in_problem(hosts[h], result, checking != 0, text, sizeof(text));
+                assert(strlen(text) + 1u < sizeof(text));
+                if (result == NK_MEMSTICK_COLLISION_STICK_IN_USE) {
+                    assert(strcmp(text, NK_UI_STR(REMOVE_SAVES_BRING_IN_BUSY)) == 0);
+                    continue;
+                }
+                const char *failed = checking ? NK_UI_STR(REMOVE_SAVES_BRING_IN_INSPECT_FAILED)
+                                              : NK_UI_STR(REMOVE_SAVES_BRING_IN_FAILED);
+                assert(strncmp(text, failed, strlen(failed)) == 0 && text[strlen(failed)] == ' ');
+                assert((strstr(text, "BRING_IN_") != NULL) == report);
+                assert(!report || strstr(text, NK_UI_STR(TITLE_REPORT_PROBLEM)) != NULL);
+                /* Bring in is on the page only after a look that worked. */
+                assert(!checking || strstr(text, "Choose Bring in") == NULL);
+                assert(!android || (!strstr(text, "folder") && !strstr(text, "drive")));
+            }
+        }
+    }
+    player_bring_in_problem(NK_HOST_WINDOWS, NK_MEMSTICK_COLLISION_IO, false, text, sizeof(text));
+    assert(strstr(text, NK_UI_STR(ADAPTER_SAVES_FOLDER_STEP)) != NULL);
+    player_bring_in_problem(NK_HOST_WINDOWS, NK_MEMSTICK_COLLISION_IO, true, text, sizeof(text));
+    assert(strstr(text, NK_UI_STR(ADAPTER_SAVES_DRIVE_STEP)) != NULL);
+}
+
+/* #4886: a step names free space only when something could not be written, and on Android nothing
+   a player can't reach there. */
+static void test_saves_step_fits_the_host(void) {
+    for (int step = PLAYER_SAVES_STEP_WRITE; step <= PLAYER_SAVES_STEP_IN_USE; ++step) {
+        const char *pc = player_saves_step(NK_HOST_LINUX, (PlayerSavesStep)step);
+        const char *phone = player_saves_step(NK_HOST_ANDROID, (PlayerSavesStep)step);
+        assert(strstr(pc, "try again.") && strstr(phone, "try again."));
+        assert((strstr(pc, "space") != NULL) == (step == PLAYER_SAVES_STEP_WRITE));
+        assert((strstr(phone, "space") != NULL) == (step == PLAYER_SAVES_STEP_WRITE));
+        assert(!strstr(phone, "drive") && !strstr(phone, "program") && !strstr(phone, "folder"));
+    }
+    assert(player_saves_step(NK_HOST_LINUX, PLAYER_SAVES_STEP_NONE)[0] == '\0');
+}
+
+#if !defined(_WIN32) && !defined(_WIN64)
+/* #4886: Add a save when the picked save's files can't be written, as on a full drive: a file
+   size limit makes the same write fail. Failing before: the file's path and no step. */
+static void test_add_save_not_written_names_a_step(void) {
+    StickFixture s;
+    char pick[NK_MAX_PATH * 2];
+    char error[NK_MAX_PATH * 2 + 512];
+    char big[65536];
+    struct rlimit before;
+    struct rlimit small;
+    stick_fixture_make(&s, "SVF14886");
+    stick_test_path(pick, sizeof(pick), native_test_get_root(), "full4886/SAVEDATA/SVF14886DATA09");
+    stick_test_file(pick, "PARAM.SFO", "PSF new");
+    memset(big, 'x', sizeof(big));
+    big[sizeof(big) - 1u] = '\0';
+    stick_test_file(pick, "DATA.BIN", big);
+    assert(getrlimit(RLIMIT_FSIZE, &before) == 0);
+    small = before;
+    small.rlim_cur = 32768;
+    void (*old_signal)(int) = signal(SIGXFSZ, SIG_IGN);
+    assert(old_signal != SIG_ERR && setrlimit(RLIMIT_FSIZE, &small) == 0);
+    PlayerSavesResult result =
+        player_app_add_save(s.app, 0, pick, false, false, "20261105-110000", NULL, 0u, error,
+                            sizeof(error));
+    assert(setrlimit(RLIMIT_FSIZE, &before) == 0 && signal(SIGXFSZ, old_signal) != SIG_ERR);
+    assert(result == PLAYER_SAVES_FAILED);
+    assert(strstr(error, "could not be copied. No save was added. ") != NULL &&
+           strstr(error, NK_UI_STR(ADAPTER_SAVES_FOLDER_STEP)) != NULL);
+    assert(stick_test_missing(s.paths.stick, "PSP/SAVEDATA/SVF14886DATA09"));
+    stick_fixture_free(&s);
+}
+#endif
+
 /* A backup of `count` units of the tree at `root`, named as the title's backup at `stamp`. */
 static void stick_test_backup(const StickFixture *s, const char *root, const char *const *units,
                               size_t count, const char *stamp, char *out, size_t out_size) {
@@ -16164,91 +16249,6 @@ static void test_saves_shared_folder_not_made_names_a_step(void) {
     assert(nk_remove_utf8(savedata) == 0);
     stick_fixture_free(&s);
 }
-
-/* #4886: every Bring in result but success says what to do, on a PC and on Android, where there is
-   no folder to open and no drive to connect. The code is in the sentence only where the step is
-   to report it. Failing before: the code and no step. */
-static void test_bring_in_problem_names_a_step(void) {
-    static const NkHostKind hosts[] = {NK_HOST_WINDOWS, NK_HOST_LINUX, NK_HOST_ANDROID};
-    char text[256];
-    for (size_t h = 0; h < sizeof(hosts) / sizeof(hosts[0]); ++h) {
-        const bool android = hosts[h] == NK_HOST_ANDROID;
-        for (int i = NK_MEMSTICK_COLLISION_INVALID; i <= NK_MEMSTICK_COLLISION_PATH_TOO_LONG; ++i) {
-            const NkMemstickCollisionResult result = (NkMemstickCollisionResult)i;
-            const bool report = result == NK_MEMSTICK_COLLISION_JOURNAL_MISSING ||
-                                result == NK_MEMSTICK_COLLISION_JOURNAL_DAMAGED ||
-                                (android && (result == NK_MEMSTICK_COLLISION_DESTINATION_CONFLICT ||
-                                             result == NK_MEMSTICK_COLLISION_PATH_TOO_LONG));
-            for (int checking = 0; checking < 2; ++checking) {
-                player_bring_in_problem(hosts[h], result, checking != 0, text, sizeof(text));
-                assert(strlen(text) + 1u < sizeof(text));
-                if (result == NK_MEMSTICK_COLLISION_STICK_IN_USE) {
-                    assert(strcmp(text, NK_UI_STR(REMOVE_SAVES_BRING_IN_BUSY)) == 0);
-                    continue;
-                }
-                const char *failed = checking ? NK_UI_STR(REMOVE_SAVES_BRING_IN_INSPECT_FAILED)
-                                              : NK_UI_STR(REMOVE_SAVES_BRING_IN_FAILED);
-                assert(strncmp(text, failed, strlen(failed)) == 0 && text[strlen(failed)] == ' ');
-                assert((strstr(text, "BRING_IN_") != NULL) == report);
-                assert(!report || strstr(text, NK_UI_STR(TITLE_REPORT_PROBLEM)) != NULL);
-                /* Bring in is on the page only after a look that worked. */
-                assert(!checking || strstr(text, "Choose Bring in") == NULL);
-                assert(!android || (!strstr(text, "folder") && !strstr(text, "drive")));
-            }
-        }
-    }
-    player_bring_in_problem(NK_HOST_WINDOWS, NK_MEMSTICK_COLLISION_IO, false, text, sizeof(text));
-    assert(strstr(text, NK_UI_STR(ADAPTER_SAVES_FOLDER_STEP)) != NULL);
-    player_bring_in_problem(NK_HOST_WINDOWS, NK_MEMSTICK_COLLISION_IO, true, text, sizeof(text));
-    assert(strstr(text, NK_UI_STR(ADAPTER_SAVES_DRIVE_STEP)) != NULL);
-}
-
-/* #4886: a step names free space only when something could not be written, and on Android nothing
-   a player can't reach there. */
-static void test_saves_step_fits_the_host(void) {
-    for (int step = PLAYER_SAVES_STEP_WRITE; step <= PLAYER_SAVES_STEP_IN_USE; ++step) {
-        const char *pc = player_saves_step(NK_HOST_LINUX, (PlayerSavesStep)step);
-        const char *phone = player_saves_step(NK_HOST_ANDROID, (PlayerSavesStep)step);
-        assert(strstr(pc, "try again.") && strstr(phone, "try again."));
-        assert((strstr(pc, "space") != NULL) == (step == PLAYER_SAVES_STEP_WRITE));
-        assert((strstr(phone, "space") != NULL) == (step == PLAYER_SAVES_STEP_WRITE));
-        assert(!strstr(phone, "drive") && !strstr(phone, "program") && !strstr(phone, "folder"));
-    }
-    assert(player_saves_step(NK_HOST_LINUX, PLAYER_SAVES_STEP_NONE)[0] == '\0');
-}
-
-#if !defined(_WIN32) && !defined(_WIN64)
-/* #4886: Add a save when the picked save's files can't be written, as on a full drive: a file
-   size limit makes the same write fail. Failing before: the file's path and no step. */
-static void test_add_save_not_written_names_a_step(void) {
-    StickFixture s;
-    char pick[NK_MAX_PATH * 2];
-    char error[NK_MAX_PATH * 2 + 512];
-    char big[65536];
-    struct rlimit before;
-    struct rlimit small;
-    stick_fixture_make(&s, "SVF14886");
-    stick_test_path(pick, sizeof(pick), native_test_get_root(), "full4886/SAVEDATA/SVF14886DATA09");
-    stick_test_file(pick, "PARAM.SFO", "PSF new");
-    memset(big, 'x', sizeof(big));
-    big[sizeof(big) - 1u] = '\0';
-    stick_test_file(pick, "DATA.BIN", big);
-    assert(getrlimit(RLIMIT_FSIZE, &before) == 0);
-    small = before;
-    small.rlim_cur = 32768;
-    void (*old_signal)(int) = signal(SIGXFSZ, SIG_IGN);
-    assert(old_signal != SIG_ERR && setrlimit(RLIMIT_FSIZE, &small) == 0);
-    PlayerSavesResult result =
-        player_app_add_save(s.app, 0, pick, false, false, "20261105-110000", NULL, 0u, error,
-                            sizeof(error));
-    assert(setrlimit(RLIMIT_FSIZE, &before) == 0 && signal(SIGXFSZ, old_signal) != SIG_ERR);
-    assert(result == PLAYER_SAVES_FAILED);
-    assert(strstr(error, "could not be copied. No save was added. ") != NULL &&
-           strstr(error, NK_UI_STR(ADAPTER_SAVES_FOLDER_STEP)) != NULL);
-    assert(stick_test_missing(s.paths.stick, "PSP/SAVEDATA/SVF14886DATA09"));
-    stick_fixture_free(&s);
-}
-#endif
 
 static void test_saves_refuse_while_the_stick_is_moving(void) {
     RemovalFixture f;
@@ -33609,6 +33609,11 @@ int main(int argc, char **argv) {
     test_removal_without_a_library_file_deletes_nothing();
     test_error_card_names_its_own_image();
     test_boot_event_file_is_deleted_under_non_ascii_folder();
+    test_bring_in_problem_names_a_step();
+    test_saves_step_fits_the_host();
+#if !defined(_WIN32) && !defined(_WIN64)
+    test_add_save_not_written_names_a_step();
+#endif
     test_user_identity_is_redacted_in_utf8();
     test_saves_back_up_restore_and_add();
     test_automatic_launch_save_backups(self_executable);
@@ -33632,11 +33637,6 @@ int main(int argc, char **argv) {
     test_remove_stick_notice("SVZ03511", false, false);
     test_saves_refuse_while_the_stick_is_moving();
     test_saves_shared_folder_not_made_names_a_step();
-    test_bring_in_problem_names_a_step();
-    test_saves_step_fits_the_host();
-#if !defined(_WIN32) && !defined(_WIN64)
-    test_add_save_not_written_names_a_step();
-#endif
 #if defined(NK_SAVES_TEST_SEAMS)
     test_saves_interrupted_swaps();
     test_saves_ready_stick_restore_stops_part_way();

@@ -1460,7 +1460,7 @@ NkUiTextBackend nk_ui_text_fixed(void);
 #define NK_UI_EN_ADAPTER_SAVES_RESTORE_RESULT "Restored the backup from %s.%s%s"
 #define NK_UI_EN_ADAPTER_SAVES_RESTORE_OLD_FOLDER " Your saves from before are the newest backup, and their " "folder is kept beside the save folder."
 #define NK_UI_EN_ADAPTER_SAVES_RESTORE_ERROR_TITLE "Your saves were not restored"
-#define NK_UI_EN_ADAPTER_SAVES_RESTORE_ERROR "Nakagawa couldn't restore the backup. Your saves are as they were. Go back and try again."
+#define NK_UI_EN_ADAPTER_SAVES_RESTORE_ERROR "Nakagawa could not restore the backup. " "Your saves are as they were."
 #define NK_UI_EN_ADAPTER_SAVES_RESTORE_KEPT_COPIES " The old saves were kept in Kept copies or beside the game's save folder."
 #define NK_UI_EN_ADAPTER_SAVES_REPLACE_KEPT_COPIES " If this replaced a save, check Backups or Kept copies for the old save."
 #define NK_UI_EN_ADAPTER_SAVES_FOLDER_ERROR_TITLE "The save folder was not opened"

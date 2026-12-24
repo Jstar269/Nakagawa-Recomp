@@ -17431,7 +17431,7 @@ static void test_saves_steps_are_readable(void) {
     static char dump[CASE_DUMP_CAP];
     static const char *const cards[] = {
         NK_UI_EN_ERROR_SAVES_NOT_MOVED_MESSAGE, NK_UI_EN_ADAPTER_SAVES_ADD_ERROR,
-        NK_UI_EN_ADAPTER_SAVES_BACKUP_ERROR, NK_UI_EN_ADAPTER_SAVES_RESTORE_ERROR,
+        NK_UI_EN_ADAPTER_SAVES_BACKUP_ERROR,
         NK_UI_EN_ADAPTER_SAVES_FOLDER_ERROR, NK_UI_EN_ERROR_PACKAGE_PATH_LONG,
         "The backup was written, but could not be confirmed on the disk. "
         NK_UI_EN_ADAPTER_SAVES_FOLDER_STEP
