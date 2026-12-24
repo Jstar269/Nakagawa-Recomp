@@ -3406,6 +3406,10 @@ static bool player_cover_art_test_open(void *context, const char *url, const cha
     (void)context;
     if (!url || strncmp(url, kPrefix, sizeof(kPrefix) - 1u) != 0) return false;
     if (!allowed_hosts || strcmp(allowed_hosts, NK_COVER_ART_HOST) != 0) return false;
+    if (player_ui_test_cover_art_no_client()) {
+        out->refused = PACKAGE_HTTP_REFUSED_NO_CLIENT;
+        return false;
+    }
     printf("[PLAYER_UI_TEST] cover_art_request=%s\n", url);
     fflush(stdout);
     if (!dir || !dir[0]) return false;
@@ -3422,6 +3426,18 @@ static bool player_cover_art_test_open(void *context, const char *url, const cha
 
 PackageHttpOpen player_ui_test_cover_art_transport(void) {
     return player_cover_art_test_open;
+}
+
+/* NK_UI_TEST_COVER_ART_NO_CLIENT: a Linux device with no libcurl the player can use (#5663). The
+   build has its transport, which refuses every request with nothing sent. */
+bool player_ui_test_cover_art_no_client(void) {
+    return getenv("NK_UI_TEST_COVER_ART_NO_CLIENT") != NULL;
+}
+
+/* NK_UI_TEST_COVER_ART_NO_TRANSPORT: the player starts as a build with no HTTPS transport does
+   (#5663), on any host. A request it still made would print cover_art_request above. */
+bool player_ui_test_cover_art_no_transport(void) {
+    return getenv("NK_UI_TEST_COVER_ART_NO_TRANSPORT") != NULL;
 }
 
 /* The Online play list (#1139): NK_UI_TEST_ADHOC_LIST names the file served for PPSSPP's list

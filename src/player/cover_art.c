@@ -307,6 +307,8 @@ NkCoverArtStatus nk_cover_art_fetch_url(PackageHttpOpen transport, void *transpo
 
     memset(&response, 0, sizeof(response));
     if (!transport(transport_context, url, allowed_hosts, &response)) {
+        /* Refused on this device, nothing sent: Linux without a libcurl it can use (#5663). */
+        if (response.refused) return NK_COVER_ART_UNSUPPORTED;
         return NK_COVER_ART_NOT_FOUND;
     }
     /* A transport that followed redirects reports where the bytes come from; a

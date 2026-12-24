@@ -8370,6 +8370,23 @@ class NativePlayerUiTests(unittest.TestCase):
             self.assertIn("[PLAYER_UI_TEST] next_ui_cover_art index=2 width=2 height=2",
                           str(offline_hit["stdout"]))
 
+            # #5663: On in a build with no transport, or on Linux with no libcurl to use, nothing is
+            # requested: a disc with no cached cover settles on its icon, one with a cached cover
+            # still shows it.
+            for missing, cached in itertools.product(("TRANSPORT", "CLIENT"), (False, True)):
+                with self.subTest(missing=missing, cached=cached):
+                    no_transport = self.next_ui_run(
+                        "library", add_events, drop_bytes=("source-owned.iso", iso),
+                        disc_list=disc_list, settings={"download_cover_art": True},
+                        cover_cache={f"{sha1}.png": cover_png} if cached else None,
+                        env_extra={"NK_UI_TEST_COVER_ART_DIR": str(cover_dir),
+                                   f"NK_UI_TEST_COVER_ART_NO_{missing}": "1"},
+                    )
+                    out = str(no_transport["stdout"])
+                    self.assertNotIn("cover_art_request=", out)
+                    self.assertIn("[PLAYER_UI_TEST] next_ui_disc_icon index=2 width=1 height=1", out)
+                    self.assertEqual("next_ui_cover_art index=2" in out, cached, out)
+
             clear_run = self.next_ui_run(
                 "build-cache",
                 ("WAIT_MS=100", "KEY_TAB", "KEY_TAB", "KEY_TAB", "KEY_TAB", "KEY_RETURN",
@@ -8412,6 +8429,21 @@ class NativePlayerUiTests(unittest.TestCase):
             self.assertNotIn("cover_art_request=", unmatched_out)
             self.assertNotIn("next_ui_cover_art ", unmatched_out)
             self.assertIn("next_ui_disc_icon index=2 width=1 height=1", unmatched_out)
+
+    def test_next_ui_cover_art_switch_asks_whether_covers_can_download(self) -> None:
+        """#5663: Linux always has a transport, so only libcurl says whether covers can download.
+        Without one the page doesn't offer Download cover art; stored On, the row stays so it can
+        be turned off. Failing before: the row was offered and nothing ever downloaded."""
+        for missing in (None, "TRANSPORT", "CLIENT"):
+            env = {f"NK_UI_TEST_COVER_ART_NO_{missing}": "1"} if missing else {}
+            for stored in (False, True):
+                with self.subTest(missing=missing, stored=stored):
+                    page = self.next_ui_run(
+                        "online-settings", ("WAIT_MS=200",),
+                        settings={"download_cover_art": stored}, env_extra=env)
+                    names = self.wizard_rows(page)
+                    self.assertIn("Local play", names)
+                    self.assertEqual("Download cover art" in names, stored or not missing, names)
 
     def test_next_ui_cheats_switch_is_off_until_turned_on(self) -> None:
         """The Cheats switch (#2639) on Settings > Online and developer options: a run that

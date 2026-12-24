@@ -52,6 +52,7 @@ typedef struct {
     bool fail_read;
     const char *final_url;   /* NULL: the request URL (no redirect) */
     bool no_final_url;       /* a transport that reports no final URL */
+    const char *refused;     /* the transport's own refusal, with nothing sent */
 } FakeAnswer;
 
 typedef struct {
@@ -94,7 +95,8 @@ static bool fake_open(void *context, const char *url, const char *allowed_hosts,
     for (size_t i = 0u; i < net->answer_count; i++) {
         const FakeAnswer *answer = &net->answers[i];
         if (strcmp(answer->url, url) != 0) continue;
-        if (!answer->reachable) return false;
+        if (answer->refused) response->refused = answer->refused;
+        if (answer->refused || !answer->reachable) return false;
         net->open = answer;
         net->offset = 0u;
         memset(response, 0, sizeof(*response));
@@ -334,6 +336,15 @@ static void test_png_validation_and_fetch(void) {
     net.cancel_after_reads = 1;
     assert(nk_cover_art_fetch_url(fake_open, &net, expected_url, "thumbnails.libretro.com",
                                   bad_file, cancel_after_first_read, &net, NULL) == NK_COVER_ART_CANCELLED);
+    assert(!file_exists(bad_file));
+
+    /* #5663: a device with no HTTPS client to use says so. It is neither a missing cover nor a
+       server that can't be reached. */
+    memset(&net, 0, sizeof(net));
+    add_answer(&net, expected_url, kValidPng, sizeof(kValidPng));
+    net.answers[0].refused = PACKAGE_HTTP_REFUSED_NO_CLIENT;
+    assert(nk_cover_art_fetch_url(fake_open, &net, expected_url, "thumbnails.libretro.com",
+                                  bad_file, NULL, NULL, NULL) == NK_COVER_ART_UNSUPPORTED);
     assert(!file_exists(bad_file));
 
     /* RetroAchievements fallback seam: invoked when primary libretro has no match. */

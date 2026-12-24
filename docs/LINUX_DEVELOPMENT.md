@@ -239,7 +239,9 @@ rebuild with SDL3_ttf installed.
   run on a real Linux desktop ([`SETUP.md`](SETUP.md#network-use) has the request and its limits).
 - **Download cover art**, the Online play server list, **Download cheat database** and **Show news**
   use the same libcurl transport, each only after its own switch or button. Without a libcurl it can use, the
-  server picker says so and offers the list that came with Nakagawa. RetroAchievements stays on Windows.
+  server picker says so and offers the list that came with Nakagawa, and the **Download cover art** row shows only
+  while it is stored On, to turn it off (opening its page loads libcurl to find out, which connects to nothing).
+  RetroAchievements stays on Windows.
 - The launcher does not bring the game window to the front: X11 and Wayland leave focus to the
   window manager.
 - **Install** of a downloaded update works on Linux x86-64 too (Experimental until it has run on a real

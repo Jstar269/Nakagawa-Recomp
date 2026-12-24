@@ -2164,6 +2164,14 @@ PackageHttpOpen package_builder_native_transport(void) {
     return k_native_open;
 }
 
+bool package_builder_can_download(void) {
+#if PACKAGE_HTTP_SYSTEM_CURL
+    return package_http_curl_system() != NULL;
+#else
+    return k_native_open != NULL;
+#endif
+}
+
 bool package_builder_native_transport_request(
     void *options, const char *url, const char *allowed_hosts,
     const char *method, const char *content_type,

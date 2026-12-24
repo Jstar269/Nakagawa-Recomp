@@ -3899,6 +3899,7 @@ static void player_ui_nk_apply_action(PlayerRun *run, PlayerApp *app,
 /* nk_ui draws the frame at the window's real size, from the output's pixels. */
 static bool player_run_sign_in_pending(const PlayerRun *run);
 static bool player_run_window_seen(const PlayerRun *run);
+static void player_run_ask_cover_art(PlayerRun *run);
 
 static void player_render_active_ui(PlayerRun *run, PlayerUiNk *next_ui, PlayerApp *app,
                                     SDL_Renderer *renderer, SDL_Window *window) {
@@ -3906,6 +3907,7 @@ static void player_render_active_ui(PlayerRun *run, PlayerUiNk *next_ui, PlayerA
     player_ui_nk_set_window_seen(next_ui, player_run_window_seen(run));
     /* The sign-in form's SIGN IN waits while a sign-in is on its way (#1316). */
     app->achievements_sign_in_pending = player_run_sign_in_pending(run);
+    player_run_ask_cover_art(run);
     bool drawn = player_ui_nk_view_active(next_ui, app) &&
                  player_ui_nk_render(next_ui, app, renderer, window, &action);
     /* An action the frame committed (its dialog already closed) runs even when
@@ -5205,7 +5207,26 @@ typedef struct {
     PlayerCoverArtJob *job;
     PlayerCoverArtJob *retired;
     SDL_Mutex *cache_mutex;
+    bool client_asked;
 } PlayerCoverArt;
+
+/* Whether this device can download covers, asked once, before the page with the switch draws
+   (#5663). The start asks only whether the build has a transport: on Linux the whole answer
+   loads the system's libcurl, which no start does. A download that finds none says so too
+   (player_cover_art_tick). */
+static void player_cover_art_ask_client(PlayerApp *app, PlayerCoverArt *cover_art) {
+    if (cover_art->client_asked || !app->cover_art_available ||
+        app->active_view != VIEW_ONLINE_SETTINGS) {
+        return;
+    }
+    cover_art->client_asked = true;
+    app->cover_art_available = player_ui_test_cover_art_transport() != NULL
+                                   ? !player_ui_test_cover_art_no_client()
+                                   : package_builder_can_download();
+    if (!app->cover_art_available) {
+        player_dev_log_add(app, "covers", "no HTTPS client on this device: covers can't download");
+    }
+}
 
 static void cover_art_cache_lock(void *context) {
     SDL_LockMutex((SDL_Mutex *)context);
@@ -5345,6 +5366,7 @@ static void player_cover_art_tick(PlayerApp *app, PlayerCoverArt *cover_art) {
         if (job->generation == app->cover_art_generation) {
             for (size_t i = 0u; i < job->count; i++) {
                 const PlayerCoverArtWorkItem *item = &job->items[i];
+                if (item->status == NK_COVER_ART_UNSUPPORTED) app->cover_art_available = false;
                 if (item->status == NK_COVER_ART_OK) {
                     downloaded_any = true;
                 } else if (item->status != NK_COVER_ART_CANCELLED) {
@@ -5418,6 +5440,11 @@ static void player_cover_art_tick(PlayerApp *app, PlayerCoverArt *cover_art) {
                                     cache_path, sizeof(cache_path)) &&
             nk_platform_file_exists(cache_path)) {
             app->cover_art_state[g] = PLAYER_COVER_CACHED;
+            continue;
+        }
+        if (!app->cover_art_available) {
+            /* Where covers can't download, no request is made and no worker starts (#5663). */
+            app->cover_art_state[g] = PLAYER_COVER_UNAVAILABLE;
             continue;
         }
         if (!batch) {
@@ -8108,6 +8135,9 @@ static void player_run_init(PlayerRun *run) {
     player_app_init(&run->app);
     run->app.news_available = player_ui_test_news_transport() != NULL ||
                               package_builder_native_transport() != NULL;
+    run->app.cover_art_available = !player_ui_test_cover_art_no_transport() &&
+                                   (player_ui_test_cover_art_transport() != NULL ||
+                                    package_builder_native_transport() != NULL);
     snprintf(run->app.player_version, sizeof(run->app.player_version), "%s", NK_PLAYER_VERSION);
     player_note_data_layout(&run->app);
     const char *executable_directory = SDL_GetBasePath();
@@ -9608,6 +9638,10 @@ static void player_frame_begin(PlayerRun *run) {
     /* The Controls page has no Save step: a binding, a reset or a stick setting
        changed last frame is written to the input profile now (#1299). */
     (void)input_settings_save_if_dirty(&app->input_settings);
+}
+
+static void player_run_ask_cover_art(PlayerRun *run) {
+    player_cover_art_ask_client(&run->app, &run->cover_art);
 }
 
 /* Whether the player can see the launcher's window now: minimised, hidden or covered is not
