@@ -15158,21 +15158,25 @@ static void lp_twin_main_fn(CpuState *cpu) {
                adh(ADH_NID_CREATE, adh_name(0, "LOCALGRP"), 0u, 0u) == 0u,
            "same address: the game asks for its group");
     lp_twin_wait(cpu, 1u);
-    expect(s_adh_events == 1u && adh_state() == 0u && ADH_AT(0).error != 0u,
-           "same address: the game hears that it is disconnected, as before");
+    expect(s_adh_events == 1u && adh_state() == 0u && ADH_AT(0).event == 0 && ADH_AT(0).error == 0x80410b05u,
+           "same address: the game's request ends with ERROR/TIMEOUT, as after any lost lobby");
     const bool told = s_test_toasts == 1u && strcmp(s_test_toast_head, "Another player has your console ID") == 0 &&
                      strstr(s_test_toast_text, "Settings > Online and developer > Online play") != NULL &&
                      strstr(s_test_toast_text, "New console ID") != NULL;
     expect(told, "same address: the player reads the cause and the way out");
-    expect(adh(ADH_NID_CREATE, adh_name(0, "LOCALGRP"), 0u, 0u) != 0u && s_test_toasts == 1u,
-           "same address: a second try in the session says it no second time");
+    expect(adh(ADH_NID_CREATE, adh_name(0, "LOCALGRP"), 0u, 0u) == 0u, "same address: a second try starts");
+    lp_twin_wait(cpu, 2u);
+    expect(s_adh_events == 2u && ADH_AT(1).event == 0 && ADH_AT(1).error == 0x80410b05u && s_test_toasts == 1u,
+           "same address: it ends the same way and says it no second time");
     (void)adh(ADH_NID_TERM, 0u, 0u, 0u);
 
     /* A new session. This time a socket call reads the refusal, without the control thread's turn, and
      * the game's own request is the first to meet the dead lobby. */
     s_test_toasts = 0u;
     s_test_toast_head[0] = '\0';
-    expect(adh(0xe1d621d7u /* sceNetAdhocInit */, 0u, 0u, 0u) == 0u && adh_init(0x2000u, 0x30u, ADH_ID) == 0u,
+    s_adh_events = 0u;
+    expect(adh(0xe1d621d7u /* sceNetAdhocInit */, 0u, 0u, 0u) == 0u && adh_init(0x2000u, 0x30u, ADH_ID) == 0u &&
+               adh(ADH_NID_ADD_HANDLER, ADH_HANDLER, 0u, 0u) == 0u,
            "same address: a new session");
     MEM_W32(ADH_P2_LEN, 0u);
     nk_lan_host_stats(s_lp_twin_host, &st);
@@ -15186,9 +15190,12 @@ static void lp_twin_main_fn(CpuState *cpu) {
         adh_p2_usleep(1000ul);
     }
     expect(s_test_toasts == 0u, "same address: nothing is said before the game asks");
-    expect(adh(ADH_NID_CREATE, adh_name(0, "LOCALGRP"), 0u, 0u) != 0u && s_test_toasts == 1u &&
+    expect(adh(ADH_NID_CREATE, adh_name(0, "LOCALGRP"), 0u, 0u) == 0u && s_test_toasts == 1u &&
                strcmp(s_test_toast_head, "Another player has your console ID") == 0,
            "same address: a request that meets the refusal first tells the player too");
+    lp_twin_wait(cpu, 1u);
+    expect(s_adh_events == 1u && ADH_AT(0).event == 0 && ADH_AT(0).error == 0x80410b05u && s_test_toasts == 1u,
+           "same address: and that request ends, with nothing said twice");
     (void)adh(ADH_NID_TERM, 0u, 0u, 0u);
     (void)adh(0xa62c6f57u /* sceNetAdhocTerm */, 0u, 0u, 0u);
     (void)net_call(ADH_NID_NET_TERM, 0u, 0u, 0u, 0u, 0u);
@@ -16641,13 +16648,25 @@ static void d3_step(CpuState *cpu) {
     (void)sr_syscall(cpu, NID_SCE_KERNEL_DELAY_THREAD);
 }
 
+/* 1 while fast forward's key would work, 0 while the session holds it back (#5841). It is held from
+ * the request for a room on, and every way out of the room must let it go.
+ * MUTANT: the lost lobby (the turn-off ends as one), the timeout or adhoc_release_transport leaves the
+ * room set -- the steps below that take that way out find fast forward still held.
+ * MUTANT: adhocctl_start sets the room for a Scan too -- d3.3 finds it held. */
+static int adh_ff_works(void) {
+    ace_ff_hold(1);
+    const int works = ace_ff_requested();
+    ace_ff_hold(0);
+    return works;
+}
+
 static void d3_main_fn(CpuState *cpu) {
     char msg[288];
     const char product[9] = {'T', 'E', 'S', 'T', '0', '0', '0', '0', '3'};
     for (uint32_t i = 0u; i < 4u; i++) MEM_W8(ADH_ID + i, 0u);
     for (uint32_t i = 0u; i < 9u; i++) MEM_W8(ADH_ID + 4u + i, (uint8_t)product[i]);
 
-    /* 1. Lobby closes on Create: guest gets DISCONNECT event instead of hanging in flight. */
+    /* 1. Lobby closes on Create: the request ends as one nobody answered, instead of hanging in flight. */
     s_adh_events = 0u;
     s_d3_srv->drop_lobby_on_connect = 1;
     expect(net_call(ADH_NID_NET_INIT, 0x20000u, 0x20u, 0x1000u, 0x20u, 0x1000u) == 0u &&
@@ -16655,7 +16674,8 @@ static void d3_main_fn(CpuState *cpu) {
            adh(ADH_NID_ADD_HANDLER, ADH_HANDLER, 0u, 0u) == 0u,
            "d3.1: Net/Adhocctl init");
     expect(adh(ADH_NID_CREATE, adh_name(0, "D3DROP1"), 0u, 0u) == 0u, "d3.1: Create returns 0");
-    for (int w = 0; w < 100 && s_adh_events == 0u; w++) {
+    expect(!adh_ff_works(), "d3.1: no fast forward once a room is asked for");
+    for (int w = 0; w < 400 && s_adh_events == 0u; w++) {
 #ifdef _WIN32
         Sleep(1u);
 #else
@@ -16665,14 +16685,21 @@ static void d3_main_fn(CpuState *cpu) {
         (void)sr_syscall(cpu, NID_SCE_KERNEL_DELAY_THREAD);
     }
     snprintf(msg, sizeof(msg),
-             "d3.1: dead lobby ends Create with DISCONNECT (events=%u ev=%d err=0x%08x state=%u)",
+             "d3.1: dead lobby ends Create with the error of an unanswered request (events=%u ev=%d err=0x%08x state=%u)",
              s_adh_events, s_adh_events ? ADH_AT(0).event : -1,
              s_adh_events ? ADH_AT(0).error : 0u, adh_state());
-    expect(s_adh_events == 1u && ADH_AT(0).event == 2 &&
-           ADH_AT(0).error == 0x80410b09u && adh_state() == 0u, msg);
+    expect(s_adh_events == 1u && ADH_AT(0).event == 0 &&
+           ADH_AT(0).error == 0x80410b05u && adh_state() == 0u, msg);
+    expect(adh_ff_works(), "d3.1: fast forward works again after a lobby lost before the join ended");
     const uint32_t after_dead = adh(ADH_NID_SCAN, 0u, 0u, 0u);
-    snprintf(msg, sizeof(msg), "d3.1: Scan after dead lobby returns DISCONNECTED, not BUSY (0x%08x)", after_dead);
-    expect(after_dead == 0x80410b09u, msg);
+    /* A game that looks only at the events must get one for a request made after the loss, too. */
+    for (int w = 0; w < 400 && s_adh_events < 2u; w++) d3_step(cpu);
+    snprintf(msg, sizeof(msg), "d3.1: Scan after dead lobby returns 0 and ends with an error (0x%08x events=%u "
+             "ev=%d err=0x%08x)", after_dead, s_adh_events, s_adh_events > 1u ? ADH_AT(1).event : -1,
+             s_adh_events > 1u ? ADH_AT(1).error : 0u);
+    expect(after_dead == 0u && s_adh_events == 2u && ADH_AT(1).event == 0 && ADH_AT(1).error == 0x80410b05u &&
+           adh_state() == 0u, msg);
+    expect(adh_ff_works(), "d3.1: a Scan holds nothing");
     expect(adh(ADH_NID_TERM, 0u, 0u, 0u) == 0u &&
            net_call(ADH_NID_NET_TERM, 0u, 0u, 0u, 0u, 0u) == 0u, "d3.1: cleanup");
 
@@ -16693,6 +16720,7 @@ static void d3_main_fn(CpuState *cpu) {
              adh_state(), s_adh_events, s_adh_events ? ADH_AT(0).event : -1,
              s_adh_events ? ADH_AT(0).error : 0u);
     expect(d32_in_group, msg);
+    expect(!d32_in_group || !adh_ff_works(), "d3.2: no fast forward in the group");
     if (d32_in_group && mr_drop_lobby_mid_session(cpu, s_d3_srv, "d3.2")) {
         for (int w = 0; w < 100 && s_adh_events < 2u; w++) d3_step(cpu);
         snprintf(msg, sizeof(msg),
@@ -16701,6 +16729,7 @@ static void d3_main_fn(CpuState *cpu) {
                  s_adh_events > 1u ? ADH_AT(1).error : 0u, adh_state());
         expect(s_adh_events == 2u && ADH_AT(1).event == 2 &&
                ADH_AT(1).error == 0x80410b09u && adh_state() == 0u, msg);
+        expect(adh_ff_works(), "d3.2: fast forward works again after the lobby was lost in the group");
     }
     expect(adh(ADH_NID_TERM, 0u, 0u, 0u) == 0u &&
            net_call(ADH_NID_NET_TERM, 0u, 0u, 0u, 0u, 0u) == 0u, "d3.2: cleanup");
@@ -16713,6 +16742,7 @@ static void d3_main_fn(CpuState *cpu) {
            adh_init(0x2000u, 0x30u, ADH_ID) == 0u &&
            adh(ADH_NID_ADD_HANDLER, ADH_HANDLER, 0u, 0u) == 0u &&
            adh(ADH_NID_SCAN, 0u, 0u, 0u) == 0u, "d3.3: Scan starts against silent lobby");
+    expect(adh_ff_works(), "d3.3: a Scan joins no room: fast forward works during it");
     for (int w = 0; w < 120 && s_adh_events == 0u; w++) {
         cpu->r[4] = 50000u; /* 120 * 50ms = 6.0s virtual time > 5.0s adhocDefaultTimeout */
         (void)sr_syscall(cpu, NID_SCE_KERNEL_DELAY_THREAD);
@@ -16784,6 +16814,7 @@ static void d3_main_fn(CpuState *cpu) {
            adh(ADH_NID_ADD_HANDLER, ADH_HANDLER, 0u, 0u) == 0u &&
            adh(ADH_NID_CREATE, adh_name(0, "D3LATE1"), 0u, 0u) == 0u,
            "d3.5: Create starts against a lobby that holds its answer back");
+    expect(!adh_ff_works(), "d3.5: no fast forward while the join waits");
     for (int w = 0; w < 20; w++) d3_step(cpu); /* the join reaches the server in real time */
     for (int w = 0; w < 120 && s_adh_events == 0u; w++) {
         cpu->r[4] = 50000u; /* 120 * 50 ms = 6.0 s of guest time, past the 5.0 s bound */
@@ -16795,6 +16826,7 @@ static void d3_main_fn(CpuState *cpu) {
              s_adh_events ? ADH_AT(0).error : 0u, adh_state());
     expect(s_adh_events == 1u && ADH_AT(0).event == 0 &&
            ADH_AT(0).error == 0x80410b05u && adh_state() == 0u, msg);
+    expect(adh_ff_works(), "d3.5: fast forward works again after the join timed out");
     for (int w = 0; w < 200 && s_d3_srv->leaves_seen == leaves1; w++) d3_step(cpu);
     snprintf(msg, sizeof(msg), "d3.5: the lobby is told the abandoned join is over (leaves=%d kicked=%d)",
              s_d3_srv->leaves_seen - leaves1, s_d3_srv->kicked - kicked1);
@@ -16842,7 +16874,10 @@ static void d3_main_fn(CpuState *cpu) {
     expect(end_rc == 0u && adh_state() == 1u && s_adh_events == 4u && ADH_AT(3).event == 1 &&
            list_rc == 0u && MEM_R32(ADH_P2_LEN) == 0u && param_rc == 0u &&
            MEM_R8(ADH_P2_STAT + 145u) == 0x77u && s_d3_srv->kicked == kicked1, msg);
-    expect(adh(ADH_NID_TERM, 0u, 0u, 0u) == 0u &&
+    expect(!adh_ff_works(), "d3.5: no fast forward in the group");
+    const uint32_t d35_term = adh(ADH_NID_TERM, 0u, 0u, 0u);
+    expect(adh_ff_works(), "d3.5: fast forward works again after a Term made in the group");
+    expect(d35_term == 0u &&
            net_call(ADH_NID_NET_TERM, 0u, 0u, 0u, 0u, 0u) == 0u, "d3.5: cleanup");
     s_d3_done = 1;
 }
@@ -16887,6 +16922,7 @@ static void off_main_fn(CpuState *cpu) {
         (void)net_call(ADH_NID_NET_TERM, 0u, 0u, 0u, 0u, 0u);
         return;
     }
+    expect(!adh_ff_works(), "off: no fast forward in the group");
     /* The launcher turns Online play off: it creates the file SR_ADHOC_OFF_FILE names. */
     FILE *marker = fopen(s_off_path, "wb");
     expect(marker != NULL, "off: the marker file is written");
@@ -16900,6 +16936,7 @@ static void off_main_fn(CpuState *cpu) {
              s_adh_events > 1u ? ADH_AT(1).error : 0u, adh_state(), off_active_peers());
     expect(s_adh_events == 2u && ADH_AT(1).event == 2 && ADH_AT(1).error == 0x80410b09u &&
            adh_state() == 0u && off_active_peers() == 0, msg);
+    expect(adh_ff_works(), "off: fast forward works again after online play was turned off");
     expect(adh(ADH_NID_TERM, 0u, 0u, 0u) == 0u &&
            net_call(ADH_NID_NET_TERM, 0u, 0u, 0u, 0u, 0u) == 0u, "off: Term");
     /* The game starts ad hoc again in the same run: no connection is made. */
@@ -17300,8 +17337,7 @@ static bool d9_slow_resolve_hook(const char *host, uint8_t out_ipv4[4], void *ct
 }
 
 /* The failing lookup is held the same way (#2995): released at once, it can fail and be pumped
- * before Create, which then answers 0x80410b09 itself instead of queuing the request whose
- * DISCONNECT callback D8.3 checks. */
+ * before Create, and D8.3 checks a request that was queued before the failure. */
 static bool d9_fail_resolve_hook(const char *host, uint8_t out_ipv4[4], void *ctx) {
     (void)host; (void)out_ipv4; (void)ctx;
     if (d9_hold_resolve()) atomic_store(&s_d9_slow_gate, D9_SLOW_ACKNOWLEDGED);
@@ -17427,7 +17463,7 @@ static void d89_main_fn(CpuState *cpu) {
            "d9: async DNS resolved once and Create delivered the CONNECT callback");
     expect(adh(ADH_NID_TERM, 0u, 0u, 0u) == 0u, "d9: Term");
 
-    /* D8.3 + D9: failing async DNS ends lobby with DISCONNECT and logs nk_relay_client_last_error().
+    /* D8.3 + D9: failing async DNS ends the request with an error event and logs nk_relay_client_last_error().
      * The failure is held until Create has returned, so that it arrives for a queued request. */
     s_adh_events = 0u;
     atomic_store(&s_d9_slow_calls, 0u);
@@ -17450,7 +17486,7 @@ static void d89_main_fn(CpuState *cpu) {
              "(init=0x%08x handler=0x%08x create=0x%08x)",
              fail_init_rc, fail_handler_rc, fail_create_rc);
     expect(fail_init_rc == 0u && fail_handler_rc == 0u && fail_create_rc == 0u, msg);
-    for (int w = 0; fail_finished && w < 80 && s_adh_events == 0u; w++) {
+    for (int w = 0; fail_finished && w < 400 && s_adh_events == 0u; w++) {
 #ifdef _WIN32
         Sleep(2u);
 #else
@@ -17460,9 +17496,9 @@ static void d89_main_fn(CpuState *cpu) {
         (void)sr_syscall(cpu, NID_SCE_KERNEL_DELAY_THREAD);
     }
     snprintf(msg, sizeof(msg),
-             "d8.3/d9: failed DNS surfaces DISCONNECT event and clears state (events=%u ev=%d err=0x%08x)",
+             "d8.3/d9: failed DNS ends Create with an error event and clears state (events=%u ev=%d err=0x%08x)",
              s_adh_events, s_adh_events ? ADH_AT(0).event : -1, s_adh_events ? ADH_AT(0).error : 0u);
-    expect(s_adh_events == 1u && ADH_AT(0).event == 2 && ADH_AT(0).error == 0x80410b09u, msg);
+    expect(s_adh_events == 1u && ADH_AT(0).event == 0 && ADH_AT(0).error == 0x80410b05u, msg);
     nk_relay_client_set_resolve_hook_for_test(NULL, NULL);
     expect(adh(ADH_NID_TERM, 0u, 0u, 0u) == 0u &&
            net_call(ADH_NID_NET_TERM, 0u, 0u, 0u, 0u, 0u) == 0u, "d89: cleanup");
@@ -17919,6 +17955,72 @@ static void test_adhoc_online_all_39_handlers_real_tcp(void) {
         }
         mr_stop(&srv);
     }
+#ifdef _WIN32
+    WSACleanup();
+#endif
+}
+
+/* ---- #5842 Nakagawa's mark on the name ------------------------------------------------------ */
+static AdhP2MiniRelay *s_mark_srv;
+static bool s_mark_plain; /* the game's own GetParameter held the plain nickname */
+
+static void mark_main_fn(CpuState *cpu) {
+    static const char want[] = "Mark Tester";
+    static const char product[] = "TEST00001";
+    for (uint32_t i = 0u; i < 4u; i++) MEM_W8(ADH_ID + i, 0u);
+    for (uint32_t i = 0u; i < 9u; i++) MEM_W8(ADH_ID + 4u + i, (uint8_t)product[i]);
+    s_adh_events = 0u;
+    const int joins = atomic_load(&s_mark_srv->joins_answered);
+    const bool started = net_call(ADH_NID_NET_INIT, 0x20000u, 0x20u, 0x1000u, 0x20u, 0x1000u) == 0u &&
+                         adh_init(0x2000u, 0x30u, ADH_ID) == 0u &&
+                         adh(ADH_NID_ADD_HANDLER, ADH_HANDLER, 0u, 0u) == 0u &&
+                         adh(ADH_NID_CREATE, adh_name(0, "MARKGRP"), 0u, 0u) == 0u;
+    if (started && mr_wait_join_answered(cpu, s_mark_srv, joins, "name mark"))
+        adh_p2_wait_state(cpu, 1u, 1u);
+    s_mark_plain = started && adh_state() == 1u && adh(ADH_NID_GET_PARAM, ADH_PARAM, 0u, 0u) == 0u;
+    for (uint32_t i = 0u; i < 128u; i++)
+        s_mark_plain = s_mark_plain &&
+                       MEM_R8(ADH_PARAM + 12u + i) == (i < sizeof(want) ? (uint8_t)want[i] : 0u);
+    (void)adh(ADH_NID_TERM, 0u, 0u, 0u);
+    (void)net_call(ADH_NID_NET_TERM, 0u, 0u, 0u, 0u, 0u);
+}
+
+/* The server gets the nickname with the mark only when SR_ADHOC_NAME_MARK is exactly 1, which the
+ * launcher sets for Online play and not for Local play; the game reads the plain nickname. */
+static void test_adhoc_online_name_mark(void) {
+#ifdef _WIN32
+    WSADATA wsa;
+    expect(WSAStartup(MAKEWORD(2, 2), &wsa) == 0, "name mark: WSAStartup");
+#endif
+    static const struct { const char *value, *sent; } k[] = {
+        {"1", "Mark Tester  "}, {"0", "Mark Tester"}, {NULL, "Mark Tester"}, {"11", "Mark Tester"}};
+    AdhP2MiniRelay srv;
+    expect(mr_start(&srv), "name mark: mini relay started");
+    s_mark_srv = &srv;
+    for (size_t i = 0u; srv.running && i < sizeof(k) / sizeof(k[0]); i++) {
+        char spec[64], msg[256];
+        snprintf(spec, sizeof(spec), "127.0.0.1:%u,%u", (unsigned)srv.lobby_port, (unsigned)srv.data_port);
+        srv.last_login_nick[0] = '\0';
+        const uint32_t loaded_end = adh_fixture_begin();
+        hle_test_setenv("SR_ADHOC_ENABLED", "1");
+        hle_test_setenv("SR_ADHOC_SERVER", spec);
+        hle_test_setenv("SR_ADHOC_NAME_MARK", k[i].value);
+        hle_test_setenv("SR_NICKNAME", "Mark Tester");
+        hle_net_reset();
+        adh_run(ADH_P2_MAIN, mark_main_fn);
+        hle_net_reset();
+        hle_test_setenv("SR_ADHOC_ENABLED", NULL);
+        hle_test_setenv("SR_ADHOC_SERVER", NULL);
+        hle_test_setenv("SR_ADHOC_NAME_MARK", NULL);
+        hle_test_setenv("SR_NICKNAME", NULL);
+        adh_fixture_end(loaded_end);
+        snprintf(msg, sizeof(msg), "name mark %s: the server gets \"%s\" (got \"%s\")",
+                 k[i].value ? k[i].value : "unset", k[i].sent, srv.last_login_nick);
+        expect(strcmp(srv.last_login_nick, k[i].sent) == 0, msg);
+        expect(s_mark_plain, "name mark: the game's own nickname has no mark");
+    }
+    if (srv.running) mr_stop(&srv);
+    s_mark_srv = NULL;
 #ifdef _WIN32
     WSACleanup();
 #endif
@@ -82822,6 +82924,202 @@ static void test_cheats_refused_for_the_whole_run(void) {
     cheats_end(path);
 }
 
+/* Online, everyone plays the original game (#5841): a run with 60 FPS game logic or with cheats that
+ * have been applied connects to nothing, in Online play and as Local play's host, and the player
+ * reads why once per try; a stock run joins as before, and nothing can switch cheats on or fast
+ * forward the game while it is in the room.
+ * MUTANT: adhoc_stock_only_refusal returns NULL -- the refused runs connect or open the listeners.
+ * MUTANT: adhoc_stock_only_try always shows the message -- the polls of one try each show it.
+ * MUTANT: sr_cheats_set_hardcore asks nothing -- the cheats apply in the session.
+ * MUTANT: adhocctl_start sets no lobby group -- fast forward works in the room.
+ * MUTANT: hle_net_reset leaves out adhoc_release_transport -- a LoadExec in the room keeps the hold. */
+#define STOCK_ONLY_HEAD "Can't play online"
+#define STOCK_ONLY_TEXT \
+    "Turn off 60 FPS and cheats for this game, then start it again. Online, everyone plays the original game."
+static struct {
+    int hold_cheats;    /* cheats held back by the hardcore seam: try to let them loose in the room */
+    int stay;           /* end the run in the room, as a LoadExec does */
+    int done, connected, in_room_ff, left_room_ff, in_room_cheats;
+    unsigned first_try, polls, second_try, after_switch;
+    uint32_t init, create, scan, connect, pdp, late;
+    int answered;       /* each refused request got its event, and no other came */
+} s_stock_only;
+
+static void stock_only_main_fn(CpuState *cpu) {
+    const char product[9] = {'T', 'E', 'S', 'T', '0', '0', '0', '0', '1'};
+    SrCheatsStatus status;
+    for (uint32_t i = 0u; i < 4u; i++) MEM_W8(ADH_ID + i, 0u);
+    for (uint32_t i = 0u; i < 9u; i++) MEM_W8(ADH_ID + 4u + i, (uint8_t)product[i]);
+    (void)net_call(ADH_NID_NET_INIT, 0x20000u, 0x20u, 0x1000u, 0x20u, 0x1000u);
+    (void)adh(0x0c622081u /* sceWlanGetEtherAddr */, ADH_P2_SELF_MAC, 0u, 0u);
+    (void)adh(0xe1d621d7u /* sceNetAdhocInit */, 0u, 0u, 0u);
+    s_stock_only.init = adh_init(0x2000u, 0x30u, ADH_ID);
+    (void)adh(ADH_NID_ADD_HANDLER, ADH_HANDLER, 0u, 0u);
+    s_stock_only.create = adh(ADH_NID_CREATE, adh_name(0, "STOCKGRP"), 0u, 0u);
+    s_stock_only.first_try = s_test_toasts;
+    if (s_test_toasts == 0u) { /* not refused */
+        adh_p2_wait_state(cpu, 1u, 1u);
+        s_stock_only.connected = adh_state() == 1u;
+        ace_ff_hold(1);
+        s_stock_only.in_room_ff = ace_ff_requested();
+        if (s_stock_only.hold_cheats) sr_cheats_set_hardcore(0);
+        s_stock_only.after_switch = s_test_toasts;
+        if (s_stock_only.stay) {
+            s_stock_only.done = 1;
+            sched_request_guest_reset();
+            cpu->r[4] = 1000u;
+            (void)sr_syscall(cpu, NID_SCE_KERNEL_DELAY_THREAD);
+            s_stock_only.done = 2;   /* never: the reset retires this thread */
+            return;
+        }
+        sr_cheats_status(&status);
+        s_stock_only.in_room_cheats = status.applying;
+        (void)adh(ADH_NID_DISCONNECT, 0u, 0u, 0u);
+        s_stock_only.left_room_ff = ace_ff_requested();
+        ace_ff_hold(0);
+        adh_p2_wait_state(cpu, 0u, 2u);
+    } else {
+        /* The same try goes on asking every 5 s, then the player tries again after 20 s. A game may
+         * look only at the events (Hot Shots Tennis), so each request has to end with one. */
+        const unsigned base = s_adh_events;
+        cpu->r[4] = 5000000u;
+        (void)sr_syscall(cpu, NID_SCE_KERNEL_DELAY_THREAD);
+        s_stock_only.scan = adh(ADH_NID_SCAN, 0u, 0u, 0u);
+        cpu->r[4] = 7000000u;
+        (void)sr_syscall(cpu, NID_SCE_KERNEL_DELAY_THREAD);
+        s_stock_only.connect = adh(ADH_NID_CONNECT, adh_name(0, "STOCKGRP"), 0u, 0u);
+        s_stock_only.polls = s_test_toasts;
+        s_stock_only.pdp = adh_call5(0x6f92741bu /* sceNetAdhocPdpCreate */, ADH_P2_SELF_MAC, 0x1234u, 0x400u,
+                                     0u, 0u);
+        cpu->r[4] = 20000000u;
+        (void)sr_syscall(cpu, NID_SCE_KERNEL_DELAY_THREAD);
+        s_stock_only.late = adh(ADH_NID_CREATE, adh_name(0, "STOCKGRP"), 0u, 0u);
+        s_stock_only.second_try = s_test_toasts;
+        cpu->r[4] = 2000000u;
+        (void)sr_syscall(cpu, NID_SCE_KERNEL_DELAY_THREAD);
+        s_stock_only.answered = s_adh_events == base + 4u && adh_state() == 0u &&
+            s_adh_log[base].event == 0 && s_adh_log[base].error == 0x80410b05u &&
+            s_adh_log[base + 1u].event == 3 && s_adh_log[base + 1u].error == 0u &&
+            s_adh_log[base + 2u].event == 0 && s_adh_log[base + 2u].error == 0x80410b05u &&
+            s_adh_log[base + 3u].event == 0 && s_adh_log[base + 3u].error == 0x80410b05u;
+    }
+    (void)adh(0xa62c6f57u /* sceNetAdhocTerm */, 0u, 0u, 0u);
+    (void)adh(ADH_NID_TERM, 0u, 0u, 0u);
+    (void)net_call(ADH_NID_NET_TERM, 0u, 0u, 0u, 0u, 0u);
+    s_stock_only.done = 1;
+}
+
+/* One run against `server`, hosting when `host` is given. */
+static void stock_only_run(const char *server, const char *host) {
+    const int hold = s_stock_only.hold_cheats, stay = s_stock_only.stay;
+    memset(&s_stock_only, 0, sizeof(s_stock_only));
+    s_stock_only.hold_cheats = hold;
+    s_stock_only.stay = stay;
+    s_test_toasts = 0u;
+    s_test_toast_head[0] = s_test_toast_text[0] = '\0';
+    const uint32_t loaded_end = adh_fixture_begin();
+    hle_test_setenv("SR_ADHOC_ENABLED", "1");
+    hle_test_setenv("SR_ADHOC_SERVER", server);
+    hle_test_setenv("SR_LOCAL_PLAY_HOST", host);
+    adh_run(ADH_P2_MAIN, stock_only_main_fn);
+    if (stay) expect(sched_reset_for_loadexec(), "stock only: the scheduler retires the old program's threads");
+    hle_net_reset();
+    if (stay) {
+        s_stock_only.left_room_ff = ace_ff_requested();
+        ace_ff_hold(0);
+    }
+    hle_test_setenv("SR_ADHOC_ENABLED", NULL);
+    hle_test_setenv("SR_ADHOC_SERVER", NULL);
+    hle_test_setenv("SR_LOCAL_PLAY_HOST", NULL);
+    adh_fixture_end(loaded_end);
+}
+
+static void stock_only_expect_refused(const char *what, adh_p2_sock_t watch, const char *server) {
+    static const char *const hosts[] = { NULL, "127.0.0.1/8" };
+    char msg[256];
+    for (size_t i = 0u; i < 2u; i++) {
+        const char *kind = i ? "Local play's host" : "Online play";
+        const unsigned attempts = nk_relay_client_socket_attempts_for_test();
+        const unsigned opened = nk_lan_host_listeners_opened();
+        stock_only_run(server, hosts[i]);
+        snprintf(msg, sizeof(msg), "stock only: %s, %s: no socket, no listener and no connection", kind, what);
+        expect(s_stock_only.done && nk_relay_client_socket_attempts_for_test() == attempts &&
+               nk_lan_host_listeners_opened() == opened && !lp_inbound(watch), msg);
+        snprintf(msg, sizeof(msg), "stock only: %s, %s: the game is told as if nobody answered (init 0x%08x create "
+                 "0x%08x scan 0x%08x connect 0x%08x pdp 0x%08x late 0x%08x)", kind, what, s_stock_only.init,
+                 s_stock_only.create, s_stock_only.scan, s_stock_only.connect, s_stock_only.pdp, s_stock_only.late);
+        expect(s_stock_only.init == 0u && s_stock_only.create == 0u && s_stock_only.scan == 0u &&
+               s_stock_only.connect == 0u && (int32_t)s_stock_only.pdp < 0 && s_stock_only.late == 0u, msg);
+        snprintf(msg, sizeof(msg), "stock only: %s, %s: every request ends with its event, a scan with no group",
+                 kind, what);
+        expect(s_stock_only.answered, msg);
+        snprintf(msg, sizeof(msg), "stock only: %s, %s: the player reads why once per try (%u, %u, %u)", kind, what,
+                 s_stock_only.first_try, s_stock_only.polls, s_stock_only.second_try);
+        expect(s_stock_only.first_try == 1u && s_stock_only.polls == 1u && s_stock_only.second_try == 2u &&
+               strcmp(s_test_toast_head, STOCK_ONLY_HEAD) == 0 && strcmp(s_test_toast_text, STOCK_ONLY_TEXT) == 0,
+               msg);
+    }
+}
+
+static void test_online_play_is_stock_only(void) {
+#ifdef _WIN32
+    WSADATA wsa;
+    expect(WSAStartup(MAKEWORD(2, 2), &wsa) == 0, "stock only: WSAStartup");
+#endif
+    char path[MAX_PATH], spec[64];
+    uint16_t lobby = 0u, data = 0u;
+    SrCheatsStatus status;
+    adh_p2_sock_t watch = lp_listen(&lobby), spare = lp_listen(&data);
+    reset_fixture();
+    expect(watch != ADH_P2_BAD_SOCK && spare != ADH_P2_BAD_SOCK &&
+           cheats_file_write(path, sizeof(path), "stock_only", "_C1 Write\n_L 0x00000100 0x000000AB\n"),
+           "stock only: the test's listeners and cheat file are ready");
+    if (watch == ADH_P2_BAD_SOCK || spare == ADH_P2_BAD_SOCK) return;
+    snprintf(spec, sizeof(spec), "127.0.0.1:%u,%u", (unsigned)lobby, (unsigned)data);
+
+    g_timing_package_on = 1;
+    stock_only_expect_refused("60 FPS game logic on", watch, spec);
+    g_timing_package_on = 0;
+    cheats_start("1", path);
+    stock_only_expect_refused("cheats on", watch, spec);
+    /* Stopped cheats leave what they wrote: such a run stays offline. */
+    cheats_start("1", path);
+    cheats_tick(1);
+    sr_cheats_set_hardcore(1);
+    stock_only_expect_refused("cheats applied, then stopped", watch, spec);
+    adh_p2_close_listener(watch);
+    adh_p2_close_listener(spare);
+
+    /* A stock run hosts and joins as before. Its cheats were held back from the start and nothing
+     * was written, and they can't be let loose in the session. */
+    cheats_start("1", path);
+    sr_cheats_set_hardcore(1);
+    s_stock_only.hold_cheats = 1;
+    stock_only_run(spec, "127.0.0.1/8");
+    expect(s_stock_only.done && s_stock_only.connected && s_stock_only.first_try == 0u,
+           "stock only: a stock run joins the room it hosts, and no message shows");
+    expect(!s_stock_only.in_room_ff && s_stock_only.left_room_ff,
+           "stock only: fast forward's keys do nothing in the room and work again after it");
+    expect(!s_stock_only.in_room_cheats && s_stock_only.after_switch == 1u &&
+           strcmp(s_test_toast_head, STOCK_ONLY_HEAD) == 0 && strcmp(s_test_toast_text, STOCK_ONLY_TEXT) == 0,
+           "stock only: cheats can't be switched on in the session, with the same message");
+    sr_cheats_set_hardcore(0);
+    sr_cheats_status(&status);
+    expect(status.applying && s_test_toasts == 1u, "stock only: after the session the switch works again");
+    s_stock_only.hold_cheats = 0;
+    cheats_end(path);
+
+    /* A LoadExec made in the room ends the hold too: the next program can be fast forwarded. */
+    s_stock_only.stay = 1;
+    stock_only_run(spec, "127.0.0.1/8");
+    expect(s_stock_only.done == 1 && s_stock_only.connected && !s_stock_only.in_room_ff &&
+           s_stock_only.left_room_ff, "stock only: fast forward works again after a LoadExec made in the room");
+    s_stock_only.stay = 0;
+#ifdef _WIN32
+    WSACleanup();
+#endif
+}
+
 /* AGENTS.md section 7: the meaning of the code forms is PPSSPP's, not measured on a PSP, and a
  * run that uses it says so once, at first use. For cheats that is the first VBLANK that applies
  * them: not the start, not a VBLANK that applies nothing, and no later VBLANK. */
@@ -84812,6 +85110,7 @@ static int hle_selftest_main(int argc, char **argv) {
         test_adhoc_online_real_tcp_loopback_e2e();
         test_local_play_host_lifecycle();
         test_local_play_same_address();
+        test_online_play_is_stock_only();
         test_adhoc_d2_d12_regressions();
         test_adhoc_d1_lifetime_across_term();
         test_adhoc_d4_ptp_open_connect_regression();
@@ -84820,6 +85119,7 @@ static int hle_selftest_main(int argc, char **argv) {
         test_adhoc_turned_off_ends_data_streams();
         test_adhoc_d8_d9_regressions();
         test_adhoc_online_all_39_handlers_real_tcp();
+        test_adhoc_online_name_mark();
         test_adhoc_two_process_loopback(argv[0]);
         test_local_play_two_process(argv[0]);
         fprintf(stderr, "adhocctl: %d checks, %d failures\n", s_checks, s_failures);
@@ -85070,6 +85370,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_adhoc_turned_off_ends_data_streams();
     test_adhoc_d8_d9_regressions();
     test_adhoc_online_all_39_handlers_real_tcp();
+    test_adhoc_online_name_mark();
     test_adhoc_two_process_loopback(argv[0]);
     test_local_play_two_process(argv[0]);
     test_unregistered_batch_profiler_refer_null();
@@ -85585,6 +85886,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_cheats_every_code_type_at_vblank();
     test_cheats_refuse_code_writes_and_bad_lines_by_name();
     test_cheats_refused_for_the_whole_run();
+    test_online_play_is_stock_only();
     test_cheats_say_their_origin_once_at_first_use();
     test_cheats_on_an_image_below_psp_memory();
     test_cheats_refused_for_an_image_moved_in_psp_memory();
