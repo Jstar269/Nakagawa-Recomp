@@ -273,14 +273,9 @@ void sr_dialog_ui_abandon(const char *why) {
     const int had_msg = sr_msgdialog_overlay_active();
     const int had_list = sr_savelist_overlay_active();
     if (had_msg) {
-        if (sr_msgdialog_overlay_view()->yesno && !s_msg_no_cancel) {
-            /* Hand Update the same buttonPressed value as Circle. This host fallback has
-             * no PSP measurement (#3714). */
-            sr_msgdialog_overlay_key(MSGDIALOG_KEY_CANCEL);
-            fprintf(stderr, "sceUtilityMsgDialog: presenter failed; answered NO as Circle (UNMEASURED)\n");
-        } else {
-            sr_msgdialog_overlay_abandon();
-        }
+        /* The next Update finds no answer and gives the unshown one (hle_utility.c,
+         * msg_dialog_unshown_answer), as for a dialog that never opened. */
+        sr_msgdialog_overlay_abandon();
         s_msg_no_cancel = 0;
     }
     if (had_list) sr_savelist_overlay_abandon();

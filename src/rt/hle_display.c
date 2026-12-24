@@ -348,16 +348,16 @@ static int display_static_scanout_changed(void) {
     return 0;
 }
 
-/* Bytes of the visible picture, 272 rows of the stride. */
-static uint32_t display_scanout_bytes(const DisplayFrameState *fb) {
-    return (uint32_t)fb->stride * (fb->fmt == 3 ? 4u : 2u) * SCANOUT_HEIGHT;
-}
-
 /* The keyboard field (OskOverlay.field) the window last showed; a field's number is never 0. */
 static uint64_t s_osk_shown_field;
 
 static void display_note_osk_shown(void) {
     if (sr_osk_overlay_active()) s_osk_shown_field = sr_osk_overlay_view()->field;
+}
+
+/* Bytes of the visible picture, 272 rows of the stride. */
+static uint32_t display_scanout_bytes(const DisplayFrameState *fb) {
+    return (uint32_t)fb->stride * (fb->fmt == 3 ? 4u : 2u) * SCANOUT_HEIGHT;
 }
 
 static void display_present_frame(void) {

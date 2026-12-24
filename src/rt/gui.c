@@ -3066,6 +3066,28 @@ void gui_ace_vblank(uint32_t vcount) {
 /* gui_present_again's present is running: gui_present shows the picture and counts nothing. */
 static int s_present_again;
 
+/* The picture on screen once more, so that a dialog the window has not drawn yet appears over it
+ * (recomp.h). Smooth motion's show pass steps aside: it works on the title's frames, and would
+ * keep this one or pair it with the next. */
+int gui_present_again(uint32_t fbaddr, int fmt, uint32_t stride) {
+#ifdef SR_SDL3VK
+    if (!s_on || !s_sdl3 || s_quit_requested || sr_capture_is_armed()) return 0;
+    s_present_again = 1;
+    sdl3vk_set_present_again(1);
+    if (s_ace_smooth) sdl3vk_set_show_pass(NULL);
+    const int shown = gui_present(fbaddr, fmt, stride);
+    if (s_ace_smooth) sdl3vk_set_show_pass(gui_ace_show_pass);
+    sdl3vk_set_present_again(0);
+    s_present_again = 0;
+    return shown;
+#else
+    (void)fbaddr;
+    (void)fmt;
+    (void)stride;
+    return 0;
+#endif
+}
+
 int gui_present(uint32_t fbaddr, int fmt, uint32_t stride) {
     if (!s_on) return 0;
     if (stride == 0) stride = 512;
@@ -3292,28 +3314,6 @@ pace:
         SDL_DelayPrecise(period_ns - (now_ns - s_last_ns));
     s_last_ns = SDL_GetTicksNS();
     return accepted;
-}
-
-/* The picture on screen once more, so that a dialog the window has not drawn yet appears over it
- * (recomp.h). Smooth motion's show pass steps aside: it works on the title's frames, and would
- * keep this one or pair it with the next. */
-int gui_present_again(uint32_t fbaddr, int fmt, uint32_t stride) {
-#ifdef SR_SDL3VK
-    if (!s_on || !s_sdl3 || s_quit_requested || sr_capture_is_armed()) return 0;
-    s_present_again = 1;
-    sdl3vk_set_present_again(1);
-    if (s_ace_smooth) sdl3vk_set_show_pass(NULL);
-    const int shown = gui_present(fbaddr, fmt, stride);
-    if (s_ace_smooth) sdl3vk_set_show_pass(gui_ace_show_pass);
-    sdl3vk_set_present_again(0);
-    s_present_again = 0;
-    return shown;
-#else
-    (void)fbaddr;
-    (void)fmt;
-    (void)stride;
-    return 0;
-#endif
 }
 
 /* ---- in-game pause presenter (#1159) -------------------------------------------------
@@ -4218,14 +4218,23 @@ static int gui_dialog_ui_make(char *error, size_t error_size) {
 #endif
 
 /* Whether the message dialog and the save list wait on a person (recomp.h; the rule is
- * dialog_ui_wanted). A hidden window, a headless presenter and an automated run answer 0 before
- * anything is made, so their dialogs keep the answer given at once. Failure to make a wanted
- * window UI reports a presenter failure for the dialog's fallback. */
+ * dialog_ui_path). A hidden window, a headless presenter and an automated run answer 0 before
+ * anything is made, so their dialogs keep the answer given at once. A person's window that draws
+ * no dialogs (GDI, or a renderer that has stopped), and failure to make a wanted window UI, report
+ * a presenter failure for the dialog's fallback, so both give the same answer. */
 int gui_dialog_host(void) {
-    if (!gui_dialog_presenter_on() || s_dialog_ui_unavailable) return 0;
-    if (!dialog_ui_wanted(getenv("SR_DIALOG_UI"), gui_interactive(), gui_window_hidden_env(),
-                          gui_dialog_automation()))
+    if (s_dialog_ui_unavailable) return 0;
+    switch (dialog_ui_path(getenv("SR_DIALOG_UI"), gui_interactive(), gui_window_hidden_env(),
+                           gui_dialog_automation(), gui_dialog_presenter_on())) {
+    case DIALOG_UI_AT_ONCE:
         return 0;
+    case DIALOG_UI_UNSHOWN:
+        s_dialog_ui_unavailable = 1;
+        sr_dialog_ui_abandon("this window cannot draw dialogs");
+        return 0;
+    case DIALOG_UI_WINDOW:
+        break;
+    }
     char error[256] = "";
     if (!gui_dialog_ui_make(error, sizeof(error))) {
         s_dialog_ui_unavailable = 1;
@@ -6417,6 +6426,30 @@ static void selftest_dialog_host_wiring(void) {
     s_stub_dialog_presenter = 0;
     assert(gui_dialog_host() == 0);
     s_stub_dialog_presenter = 1;
+
+    /* A person at a window that draws no dialogs (#5899): the presenter failure is reported once.
+     * Nothing is reported for a hidden or automated run, or for SR_DIALOG_UI=0. */
+    {
+        const unsigned makes = s_stub_dialog_ui_makes;
+        s_dialog_ui_unavailable = 0;
+        s_stub_dialog_draw_fails = 0u;
+        s_stub_dialog_presenter = 0;
+        selftest_dialog_env("SR_WINDOW_HIDDEN", "1");
+        assert(gui_dialog_host() == 0 && s_stub_dialog_draw_fails == 0u);
+        selftest_dialog_env("SR_WINDOW_HIDDEN", NULL);
+        selftest_dialog_env("SR_PADSCRIPT", "1");
+        assert(gui_dialog_host() == 0 && s_stub_dialog_draw_fails == 0u);
+        selftest_dialog_env("SR_PADSCRIPT", NULL);
+        selftest_dialog_env("SR_DIALOG_UI", "0");
+        assert(gui_dialog_host() == 0 && s_stub_dialog_draw_fails == 0u);
+        selftest_dialog_env("SR_DIALOG_UI", NULL);
+        assert(gui_dialog_host() == 0 && s_stub_dialog_draw_fails == 1u);
+        assert(gui_dialog_host() == 0 && s_stub_dialog_draw_fails == 1u &&
+               s_stub_dialog_ui_makes == makes);
+        s_dialog_ui_unavailable = 0;
+        s_stub_dialog_draw_fails = 0u;
+        s_stub_dialog_presenter = 1;
+    }
 
     /* SR_DIALOG_UI: 0 never shows the dialogs; 1 shows them in a hidden, scripted run too. */
     selftest_dialog_env("SR_DIALOG_UI", "0");

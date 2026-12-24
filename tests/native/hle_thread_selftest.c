@@ -21702,7 +21702,7 @@ static void dialog_draw_fail_clear_pause(void) {
  * When a message dialog or savedata list opens for a person (gui_dialog_host == 1) and the
  * presenter then reports a failed draw (sr_dialog_ui_drawn(0)), the open overlay is abandoned
  * immediately: the pad reaches the title again, pause is no longer refused, the active dialog
- * finishes on its following Updates (No for a cancellable question, otherwise the default button;
+ * finishes on its following Updates (No for a question, otherwise the default button;
  * CANCEL for a save list),
  * the utility slot stays owned until ShutdownStart (#1386), and later dialogs answer at once. */
 static void test_dialog_draw_failure_releases_pad_and_pause(void) {
@@ -21782,6 +21782,38 @@ static void test_dialog_draw_failure_releases_pad_and_pause(void) {
     expect(msg_ui_open(&cpu) == 2u && !sr_dialog_ui_active() && msg_ui_pressed() == 2u &&
                msg_ui_frame(&cpu, 0u) == 3u,
            "draw-fail: later cancellable question returns No even if Yes is its default");
+    sr_hle_test_osk_slot_reset();
+
+    /* The same answer for every question nobody saw (#5899): with a default No, and where Circle is
+     * refused. The log names the question on one line; an OK dialog keeps its button. */
+    static const struct { uint32_t options, answer; } unseen[] = {
+        { 0x10u, 2u }, { 0x110u, 2u }, { 0x90u, 2u }, { 0x190u, 2u }, { 0u, 1u },
+    };
+    for (size_t i = 0; i < sizeof(unseen) / sizeof(unseen[0]); i++) {
+        static char log[4096];
+        FILE *capture = NULL;
+        int saved_fd = -1;
+        msg_ui_block(0x2c4u, unseen[i].options, "Overwrite\nthis save?");
+        const int capturing = hle_data_stderr_capture_begin(&capture, &saved_fd);
+        const uint32_t status = msg_ui_open(&cpu);
+        log[0] = '\0';
+        if (capturing) hle_data_stderr_capture_end(capture, saved_fd, log, sizeof(log));
+        expect(status == 2u && !sr_dialog_ui_active() && msg_ui_pressed() == unseen[i].answer,
+               "draw-fail: a question nobody saw is answered No, an OK dialog with OK");
+        expect(capturing && count_occurrences(log, "the window could not show the question "
+                                                   "\"Overwrite this save?\"; answered NO") ==
+                                (unseen[i].options ? 1 : 0),
+               "draw-fail: the log names the question and its answer");
+        sr_hle_test_osk_slot_reset();
+    }
+
+    /* An open question whose window fails gets it too, a no-cancel one with Yes as its default. */
+    sr_dialog_ui_reset_draw_failed();
+    msg_ui_block(0x2c4u, 0x90u, "Choose.");
+    expect(msg_ui_open(&cpu) == 2u && sr_msgdialog_overlay_active(), "draw-fail: a no-cancel question opens");
+    sr_dialog_ui_drawn(0);
+    expect(msg_ui_frame(&cpu, 0u) == 2u && msg_ui_pressed() == 2u && msg_ui_frame(&cpu, 0u) == 3u,
+           "draw-fail: a no-cancel question that lost its window is answered No, not its default Yes");
     sr_hle_test_osk_slot_reset();
 
     /* 2. Savedata list (LISTDELETE, including in its confirm prompt):

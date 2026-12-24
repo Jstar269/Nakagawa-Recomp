@@ -716,11 +716,23 @@ static int msg_dialog_no_cancel(uint32_t param_size, uint32_t options) {
     return param_size == 0x2c4u && (options & MSG_DIALOG_OPTION_NOCANCEL) != 0u;
 }
 
-static uint32_t msg_dialog_unshown_answer(uint32_t param, uint32_t param_size) {
+/* The answer of a dialog the window did not show. Where a person sits at a window that cannot draw
+ * it, a question gets No, whatever button the game put the cursor on and whether or not it takes
+ * Circle: nobody saw it, so nobody said Yes (#3714, #5899). No is a button of every such dialog.
+ * That it is the answer is a host fallback, UNMEASURED on a PSP. The log names the question. */
+static uint32_t msg_dialog_unshown_answer(uint32_t param) {
     const uint32_t options = MEM_R32(param + 0x23c);
-    if (sr_dialog_ui_draw_failed() && (options & MSG_DIALOG_OPTION_YESNO) &&
-        !msg_dialog_no_cancel(param_size, options)) {
-        fprintf(stderr, "sceUtilityMsgDialog: presenter failed; answered NO as Circle (UNMEASURED)\n");
+    if (sr_dialog_ui_draw_failed() && (options & MSG_DIALOG_OPTION_YESNO)) {
+        char question[MSG_DIALOG_MESSAGE_BYTES + 1u];
+        uint32_t n = 0;
+        for (; n < MSG_DIALOG_MESSAGE_BYTES; n++) {
+            const uint8_t c = MEM_R8(param + MSG_DIALOG_MESSAGE_AT + n);
+            if (!c) break;
+            question[n] = c < 0x20u || c == 0x7fu ? ' ' : (char)c;
+        }
+        question[n] = '\0';
+        nk_guest_log("sceUtilityMsgDialog: the window could not show the question \"%s\"; answered "
+                     "NO (UNMEASURED)\n", question);
         return 2u;
     }
     return msg_dialog_default_answer(options);
@@ -980,15 +992,15 @@ static uint32_t utility_dialog_update(UtilityDialog *d) {
     dialog_unlock();
 
     if (param && msg_poll) {
-        /* The person's answer, the presenter's No when cancel is allowed, or the fallback
-         * when the request went away without an answer. A V1 block has no buttonPressed. */
+        /* The person's answer, or the unshown one when the request went away without an answer.
+         * A V1 block has no buttonPressed. */
         int answer = sr_msgdialog_overlay_poll();
         if (!answer && sr_msgdialog_overlay_active()) return 0;     /* still choosing */
         /* The gamedata notice has no answer to hand over: it finishes CANCELLED, nothing
          * installed, however it was closed. Its block has no buttonPressed. */
         const int notice = kind == UTILITY_GAMEDATA;
         if (!notice && param_size >= 0x244u)
-            MEM_W32(param + 0x240, answer ? (uint32_t)answer : msg_dialog_unshown_answer(param, param_size));
+            MEM_W32(param + 0x240, answer ? (uint32_t)answer : msg_dialog_unshown_answer(param));
         dialog_lock();
         if (generation == d->generation) {
             d->result = notice ? UTILITY_DIALOG_RESULT_CANCEL : 0u;
@@ -1031,7 +1043,7 @@ static uint32_t utility_dialog_update(UtilityDialog *d) {
             /* With a person at the window the dialog opens there and stays RUNNING: its answer
              * lands on a later Update (above). Otherwise the fallback answers now. */
             if (msg_dialog_open_session(param, param_size)) msg_waiting = 1;
-            else if (param_size >= 0x244u) MEM_W32(param + 0x240, msg_dialog_unshown_answer(param, param_size));
+            else if (param_size >= 0x244u) MEM_W32(param + 0x240, msg_dialog_unshown_answer(param));
         }
     }
     if (param || adhoc) {

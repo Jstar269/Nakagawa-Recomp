@@ -56,6 +56,23 @@ static inline int dialog_ui_wanted(const char *setting, int interactive, int win
     return interactive && !window_hidden && !automation;
 }
 
+/* What becomes of a dialog in this kind of run. */
+typedef enum {
+    DIALOG_UI_AT_ONCE,   /* nobody is asked: the default answer, at the first Update */
+    DIALOG_UI_WINDOW,    /* the window shows it and waits */
+    DIALOG_UI_UNSHOWN    /* a person sits at a window that cannot draw it: a question gets No (#5899) */
+} DialogUiPath;
+
+/* `can_draw`: the presenter draws dialogs (the GDI window does not). SR_DIALOG_UI=1 in a run without
+ * a person asks for the dialogs, not for another answer where nothing can draw them. */
+static inline DialogUiPath dialog_ui_path(const char *setting, int interactive, int window_hidden,
+                                          int automation, int can_draw) {
+    if (!dialog_ui_wanted(setting, interactive, window_hidden, automation)) return DIALOG_UI_AT_ONCE;
+    if (can_draw) return DIALOG_UI_WINDOW;
+    return dialog_ui_wanted(NULL, interactive, window_hidden, automation) ? DIALOG_UI_UNSHOWN
+                                                                          : DIALOG_UI_AT_ONCE;
+}
+
 /* ---- the save list chooser: instance API, no host dependency ---------------------------- */
 
 #define SAVELIST_ROWS_MAX  99    /* a saveNameList holds at most this many rows (savedata.c) */

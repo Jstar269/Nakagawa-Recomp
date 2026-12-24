@@ -77,6 +77,29 @@ static void test_policy(void) {
     CHECK(dialog_ui_wanted("", 1, 1, 0) == 0, "an empty SR_DIALOG_UI is the default");
     CHECK(dialog_ui_wanted("1", 0, 1, 1) == 1, "SR_DIALOG_UI=1 shows the dialog in a hidden, scripted run");
     CHECK(dialog_ui_wanted("0", 1, 0, 0) == 0, "SR_DIALOG_UI=0 never shows it");
+
+    static const struct {
+        const char *setting;
+        int interactive, hidden, automation;
+        DialogUiPath draws, cannot_draw;
+        const char *run;
+    } runs[] = {
+        { NULL, 1, 0, 0, DIALOG_UI_WINDOW,  DIALOG_UI_UNSHOWN, "path: a person at a visible window" },
+        { "1",  1, 0, 0, DIALOG_UI_WINDOW,  DIALOG_UI_UNSHOWN, "path: a person who asked for the dialogs" },
+        { "0",  1, 0, 0, DIALOG_UI_AT_ONCE, DIALOG_UI_AT_ONCE, "path: SR_DIALOG_UI=0" },
+        { NULL, 1, 1, 0, DIALOG_UI_AT_ONCE, DIALOG_UI_AT_ONCE, "path: a hidden window" },
+        { NULL, 0, 0, 0, DIALOG_UI_AT_ONCE, DIALOG_UI_AT_ONCE, "path: a headless presenter" },
+        { NULL, 1, 0, 1, DIALOG_UI_AT_ONCE, DIALOG_UI_AT_ONCE, "path: a scripted run" },
+        { "1",  1, 1, 0, DIALOG_UI_WINDOW,  DIALOG_UI_AT_ONCE, "path: a hidden window with SR_DIALOG_UI=1" },
+        { "1",  0, 0, 0, DIALOG_UI_WINDOW,  DIALOG_UI_AT_ONCE, "path: a headless presenter with SR_DIALOG_UI=1" },
+        { "1",  1, 0, 1, DIALOG_UI_WINDOW,  DIALOG_UI_AT_ONCE, "path: a scripted run with SR_DIALOG_UI=1" },
+    };
+    for (size_t i = 0; i < sizeof runs / sizeof runs[0]; i++) {
+        CHECK(dialog_ui_path(runs[i].setting, runs[i].interactive, runs[i].hidden, runs[i].automation, 1) ==
+                  runs[i].draws, runs[i].run);
+        CHECK(dialog_ui_path(runs[i].setting, runs[i].interactive, runs[i].hidden, runs[i].automation, 0) ==
+                  runs[i].cannot_draw, runs[i].run);
+    }
 }
 
 static void test_list_moves_and_load(void) {
