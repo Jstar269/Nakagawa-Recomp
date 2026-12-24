@@ -205,6 +205,8 @@ ENHANCEMENT_UPDATE_BOUNDARY: int | None = None
 ENHANCEMENT_DATA_PATCHES: list[tuple[str, bytes, bytes, str]] = []
 # Verified disc data files: (disc path, stock sha256, rewritten bytes, id).
 ENHANCEMENT_DATA_FILES: list[tuple[str, str, bytes, str]] = []
+# Sparse file patches (contract section 9.6.1): (package id, data_files entry, [(offset, bytes), ...]).
+ENHANCEMENT_FILE_PATCHES: list[tuple[str, dict, list[tuple[int, bytes]]]] = []
 # Sites that keep run-time state (stock_values, requires), numbered by the index their
 # rewrites carry: {"id", "pc", "float", "pairs", "requires"}.
 ENHANCEMENT_STORE_SITES: list[dict] = []
@@ -1175,6 +1177,56 @@ def _enhancement_data_lines() -> list[str]:
         ]
     out += ["}", ""]
     return out
+
+
+def _enhancement_file_patch_lines() -> list[str]:
+    """The tables of the package's sparse file patches (contract section 9.6.1). They hold the
+    package's own bytes only; the disc file is read and checked at run time."""
+    out: list[str] = []
+    for i, (package_id, entry, ranges) in enumerate(ENHANCEMENT_FILE_PATCHES):
+        payload = b"".join(data for _offset, data in ranges)
+        # A string literal, which a C compiler reads far faster than a list of millions of numbers.
+        out.append(f"static const uint8_t nk_file_patch_bytes_{i}[] =")
+        out += ['    "' + "".join(f"\\{b:03o}" for b in payload[k:k + 32]) + '"'
+                for k in range(0, len(payload), 32)]
+        out[-1] += ";"
+        out.append(f"static const SrFilePatchRange nk_file_patch_ranges_{i}[] = {{")
+        at = 0
+        for offset, data in ranges:
+            out.append(f"    {{{offset}u, {len(data)}u, nk_file_patch_bytes_{i} + {at}u}},")
+            at += len(data)
+        out += [
+            "};",
+            f"static const SrFilePatch nk_file_patch_{i} = {{",
+            f"    {c_string(package_id)}, {c_string(entry['id'])}, {c_string(entry['path'])}, {entry['stock_size']}u,",
+            f"    {{{_c_bytes(bytes.fromhex(entry['sha256']))}}},",
+            f"    {{{_c_bytes(bytes.fromhex(entry['patched_sha256']))}}},",
+            f"    nk_file_patch_ranges_{i}, {len(ranges)}u",
+            "};",
+        ]
+    return out
+
+
+def _enhancement_file_patch_calls() -> list[str]:
+    """sr_register_all's half: each table is registered whatever the launch line says, and the
+    driver applies them only for files=patch (sr_file_patches_start). A refusal is already named."""
+    return [f"    if (!sr_file_patch_register(&nk_file_patch_{i})) exit(1);"
+            for i in range(len(ENHANCEMENT_FILE_PATCHES))]
+
+
+def _load_file_patches(pkg, data_root) -> None:
+    """Verify a file-patch package's entries against the title's own files and keep them."""
+    if data_root is None:
+        raise enhancement_package.EnhancementPackageError(
+            "data_files need --enhancement-data-root, the title's extracted files (fail-closed refusal)")
+    for entry in pkg["data_files"]:
+        for path, _sha, _data, other in ENHANCEMENT_DATA_FILES:
+            if ("/" + entry["path"].lower()).endswith("/" + path.lower()):
+                raise enhancement_package.EnhancementPackageError(
+                    f"data_files({entry['id']}): {entry['path']} is also rewritten whole by {other} of the "
+                    "enhancement package (fail-closed refusal)")
+        ENHANCEMENT_FILE_PATCHES.append(
+            (pkg["id"], entry, enhancement_package.verify_file_patch(entry, data_root)))
 
 
 def _enhancement_soft_shadow_lines() -> list[str]:
@@ -7408,7 +7460,7 @@ def _rewritten_words():
 
 
 def _load_code_hook_package(elf, known, symbols, code_hook_pkg_path, symbol_map_path, read_words,
-                            read_loaded_data, enhancement_pkg):
+                            read_loaded_data, enhancement_pkg, data_root=None):
     """Load, verify and resolve the ``--code-hook-package`` and add its sites to ENHANCEMENT_SITES.
 
     A build carries one enhancement package (``--enhancement-package``) and at most one
@@ -7419,7 +7471,8 @@ def _load_code_hook_package(elf, known, symbols, code_hook_pkg_path, symbol_map_
     """
     import hashlib
     pkg = enhancement_package.validate_package(enhancement_package.load_package(code_hook_pkg_path))
-    if pkg["category"] == "guest_memory_code_hook" and not pkg.get("sites"):
+    file_patches = enhancement_package.is_file_patch_package(pkg)
+    if pkg["category"] == "guest_memory_code_hook" and not pkg.get("sites") and not file_patches:
         raise enhancement_package.EnhancementPackageError(
             f"code-hook package {pkg['id']!r} has no sites (fail-closed refusal)")
     if pkg["category"] != "guest_memory_code_hook":
@@ -7485,6 +7538,8 @@ def _load_code_hook_package(elf, known, symbols, code_hook_pkg_path, symbol_map_
                 f"{taken[addr + 4]} of the enhancement package, inside a span it rewrites "
                 "(fail-closed refusal)")
     ENHANCEMENT_SITES.update(sites)
+    if file_patches:
+        _load_file_patches(pkg, data_root)
     return {
         "id": pkg["id"],
         "version": pkg["version"],
@@ -7513,6 +7568,7 @@ def _reset_enhancement_tables() -> None:
     ENHANCEMENT_APPLIED.clear()
     ENHANCEMENT_DATA_PATCHES.clear()
     ENHANCEMENT_DATA_FILES.clear()
+    ENHANCEMENT_FILE_PATCHES.clear()
     ENHANCEMENT_STORE_SITES.clear()
     ENHANCEMENT_PHASE_STEPS.clear()
     ENHANCEMENT_LAUNCH_SITES.clear()
@@ -7594,6 +7650,9 @@ def _load_enhancement_package(elf, known, symbols, enhancement_pkg_path, enhance
                 ENHANCEMENT_DATA_PATCHES.append(
                     (G(patch["addr"]), patch["stock"], patch["data"], patch["id"]))
             data_files = pkg_validated.get("data_files", ())
+            if enhancement_package.is_file_patch_package(pkg_validated):
+                _load_file_patches(pkg_validated, enhancement_data_root)
+                data_files = ()
             if data_files and enhancement_data_root is None:
                 raise enhancement_package.EnhancementPackageError(
                     "data_files need --enhancement-data-root, the title's extracted files "
@@ -7616,12 +7675,12 @@ def _load_enhancement_package(elf, known, symbols, enhancement_pkg_path, enhance
                 "symbol_map_sha256": map_digest,
                 "sites_count": len(ENHANCEMENT_SITES),
                 "data_sites_count": len(ENHANCEMENT_DATA_PATCHES),
-                "data_files_count": len(ENHANCEMENT_DATA_FILES),
+                "data_files_count": len(ENHANCEMENT_DATA_FILES) + len(ENHANCEMENT_FILE_PATCHES),
             }
             if code_hook_pkg_path is not None:
                 ENHANCEMENT_HOOK_META = _load_code_hook_package(
                     elf, known, symbols, code_hook_pkg_path, symbol_map_path, _read_words,
-                    _read_loaded_data, pkg_validated)
+                    _read_loaded_data, pkg_validated, enhancement_data_root)
         except enhancement_package.EnhancementPackageError as exc:
             raise _Refusal(1, f"codegen: enhancement package refused (fail-closed): {exc}\n") from None
 
@@ -7826,6 +7885,7 @@ def _registration_lines(elf, ranges, known, base_name, num_files, emitted, resum
         main_out += _enhancement_store_lines()
         main_out += _enhancement_data_lines()
         main_out += _enhancement_soft_shadow_lines()
+        main_out += _enhancement_file_patch_lines()
     census_entries, census_unwrapped = stack_census_partition(emitted, resume_owners)
     if stack_census:
         census_values = census_entries or [0]
@@ -7945,6 +8005,7 @@ def _registration_lines(elf, ranges, known, base_name, num_files, emitted, resum
                             f"sr_timing_package_activate({c_string(ENHANCEMENT_PKG_META['id'])});")
         main_out.append("    if (nk_enhancement_on()) nk_enhancement_apply_data();")
         main_out += _enhancement_soft_shadow_call()
+        main_out += _enhancement_file_patch_calls()
         if ENHANCEMENT_STORE_SITES:
             main_out.append("    nk_enh_sites_start();")
     main_out.append(f'    fprintf(stderr, "sr_register_all: starting {len(emitted)} registrations\\n");')

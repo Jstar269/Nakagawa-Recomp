@@ -3693,7 +3693,7 @@ def _select_code_hook_package(
             f"Code-hook package rejected: {package_path} has category {package['category']!r}, "
             "not 'guest_memory_code_hook'."
         )
-    if not package.get("sites"):
+    if not package.get("sites") and not enhancement_package_module.is_file_patch_package(package):
         raise PackageBuildError(f"Code-hook package rejected: {package_path} has no sites.")
     if shipped and not enhancement_package_module.is_published_package(package):
         raise PackageBuildError(

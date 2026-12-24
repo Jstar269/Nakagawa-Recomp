@@ -28,7 +28,8 @@
  * tier=ace, and any other value refuses the line.
  * texscale (off, or the xBRZ factor 2 to 6) and smart2d (on or off) may be left out as well (10.10,
  * 11.3.3): a missing one, or texscale=off or smart2d=off, is off; neither needs tier=ace, and any
- * other value (texscale=1, texscale=7, smart2d=yes) refuses the line.
+ * other value (texscale=1, texscale=7, smart2d=yes) refuses the line. files (patch or off, 11.3.14)
+ * and captions (on or off, 10.25) may be left out too, and are off then; files=patch needs tier=ace.
  *
  * Off is authentic: every Ace branch in the runtime sits behind g_ace_on, which stays 0, so the
  * Vulkan device, every sampler, the guest shaders, the presents and the observation counters
@@ -40,7 +41,7 @@
  * lie within one 16-bit depth step; with peak=limit, only the host's sound: the guest's SAS bytes
  * stay the PSP's; with glyphs=on at a render scale of 2 to 4, the pixels of small text sprites in
  * the frames the guest keeps; with texscale=2..6 or smart2d=on, the pixels of textured draws in
- * those frames), and
+ * those frames; with files=patch, the bytes a package puts in the disc files the guest reads), and
  * the run says so ("ACE_MODE: on (...)" at start, an exit line, and the flight recorder's
  * runtime.enhancements block).
  *
@@ -86,6 +87,9 @@
 #define ACE_HAS_TEXSCALE 1      /* texscale=2..6: xBRZ copies of the textures a game draws (10.10, 11.3.3) */
 #define ACE_TEXSCALE_MAX 6      /* texscale's largest factor (tex_scale.h NK_TEX_SCALE_MAX) */
 #define ACE_HAS_SMART2D 1       /* smart2d=on: nearest sampling for 1:1 2D draws above 1x (10.10, 11.3.3) */
+
+#define ACE_HAS_FILES 1         /* files=patch: a package's byte ranges over disc files (11.3.14) */
+#define ACE_HAS_CAPTIONS 1      /* captions=on: the user's own captions over a game's movies (10.25) */
 
 typedef enum { ACE_WIDE_OFF = 0, ACE_WIDE_FILL = 1 } AceWide;
 /* Widescreen Fill picture shape (#4966, contract 10.8): 0 adaptive (follow the window),
@@ -142,6 +146,9 @@ typedef struct {
                         guest textures by (guest-visible, 10.10 and 11.3.3) */
     int smart2d;     /* smart2d=on: a textured draw that maps one texel to one pixel samples nearest at a
                         render scale above 1x (guest-visible, 10.10 and 11.3.3) */
+    int files;       /* files=patch: the build's package patches the disc files it names (guest-visible,
+                        11.3.14) */
+    int captions;    /* captions=on: the file SR_MOVIE_CAPTIONS names is shown over movies (host-only, 10.25) */
     int wide_shape;  /* AceWideShape (#4966): 0 adaptive (follow the window), else 16:9, 21:9 or 32:9 */
 } AceConfig;
 
@@ -168,6 +175,8 @@ typedef enum {
     ACE_FEATURE_SHADOW,
     ACE_FEATURE_TEXSCALE,
     ACE_FEATURE_SMART2D,
+    ACE_FEATURE_FILES,
+    ACE_FEATURE_CAPTIONS,
     ACE_FEATURE_COUNT
 } AceFeature;
 

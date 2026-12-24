@@ -914,6 +914,24 @@ have_image:;
     fprintf(stderr, "Calling sr_register_all()...\n");
     sr_register_all();
     fprintf(stderr, "sr_register_all() returned\n");
+    /* files=patch (contract 11.3.14): every patched disc file is checked now, before the guest
+     * runs. A run that asked for the patches never goes on without them: not when one is refused,
+     * and not when the line that asked was (Ace is off for that run). */
+    {
+        const char *line = getenv("SR_ACE");
+        const int wanted = ace_effective()->files;
+        const int patched = sr_file_patches_start(wanted);
+        if (!g_ace_on && line && strstr(line, "files=patch")) {
+            fprintf(stderr, "ENHANCEMENT_DATA_MISMATCH: the launch line that asks for files=patch was "
+                            "refused; the run stops here\n");
+            return 1;
+        }
+        if (patched < 0) {
+            fprintf(stderr, "ENHANCEMENT_DATA_MISMATCH: the run stops here\n");
+            return 1;
+        }
+        if (patched > 0) ace_confirm(ACE_FEATURE_FILES);
+    }
     sr_driver_boot_event("BOOT_EVENT phase=runtime_registered entry=0x%08x", entry);
     /* "none" as the out path disables tracing -- much faster for HLE bring-up, where the goal
      * is to reach the next unimplemented import rather than diff a trace. */

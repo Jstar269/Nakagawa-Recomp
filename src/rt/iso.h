@@ -22,6 +22,14 @@ int iso_sector_extent_path(const char *guest_path, char *out, size_t out_size);
  * Returns bytes read, zero at EOF or -1 on error. Raw sectors stay physical. */
 int iso_read(uint32_t lba, uint32_t offset, void *dst, uint32_t bytes);
 
+/* Bytes laid over the disc image (docs/ENHANCEMENT_CONTRACT.md section 9.6.1). Once set, every
+ * iso_read passes what it read through `overlay`: `at` is the first byte's position in the image
+ * (sector * 2048 + offset), so a file, a raw sector read and a named extent see the same bytes.
+ * It may run on any thread that reads, one call at a time. The image file is never written.
+ * NULL removes it, and so does opening another image. */
+typedef void (*IsoOverlay)(uint64_t at, uint8_t *dst, uint32_t bytes);
+void iso_set_overlay(IsoOverlay overlay);
+
 /* Return the first physical LBA for stat. It does not imply that later
  * sections are contiguous. Pass the original lookup token to iso_read. */
 uint32_t iso_physical_lba(uint32_t lba_or_token);

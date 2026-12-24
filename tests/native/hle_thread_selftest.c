@@ -1183,6 +1183,13 @@ static const char *const s_identity_disc_files[] = {
 };
 static int s_identity_disc_files_enabled;
 
+/* The file-patch test's disc file: 5000 bytes from sector 20 of the synthetic disc. */
+enum { FILE_PATCH_LBA = 20u, FILE_PATCH_SIZE = 5000u };
+static int s_file_patch_fixture_enabled;
+static int s_file_patch_alias_enabled;   /* also as "alias.bin", at the same sectors */
+static IsoOverlay s_iso_overlay;
+void iso_set_overlay(IsoOverlay overlay) { s_iso_overlay = overlay; }
+
 int iso_sector_extent_path(const char *guest_path, char *out, size_t out_size) {
     (void)guest_path; (void)out; (void)out_size;
     return 0;
@@ -1197,6 +1204,15 @@ int iso_lookup(const char *guest_path, uint32_t *out_lba, uint32_t *out_size) {
                 return 0;
             }
         }
+    }
+    if (s_file_patch_fixture_enabled && guest_path &&
+        (nk_ascii_casecmp(guest_path, "disc0:/PSP_GAME/USRDIR/patch.bin") == 0 ||
+         (s_file_patch_alias_enabled &&
+          strcmp(guest_path, "disc0:/PSP_GAME/USRDIR/alias.bin") == 0) ||
+         nk_ascii_casecmp(guest_path, "disc0:/PSP_GAME/USRDIR/split.bin") == 0)) {
+        if (out_lba) *out_lba = strstr(guest_path, "split") ? UINT32_MAX : FILE_PATCH_LBA;
+        if (out_size) *out_size = FILE_PATCH_SIZE;
+        return 0;
     }
     if (s_umd_io_synthetic_enabled && guest_path &&
         strcmp(guest_path, "disc0:/synthetic-pgd.bin") == 0) {
@@ -1290,6 +1306,7 @@ int iso_read(uint32_t lba, uint32_t offset, void *dst, uint32_t bytes) {
         if (start >= end) return 0;
         uint32_t n = end - start < bytes ? (uint32_t)(end - start) : bytes;
         for (uint32_t i = 0; i < n; i++) ((uint8_t *)dst)[i] = umd_synthetic_byte(start + i);
+        if (s_iso_overlay) s_iso_overlay(start, (uint8_t *)dst, n);
         return (int)n;
     }
     if (s_psmf_synthetic_enabled && lba == 0u && dst && offset < s_psmf_synthetic_size) {
@@ -4767,6 +4784,158 @@ static void test_io_enhancement_data_file(void) {
     }
 }
 
+/* Whether `count` bytes read through `fd` at `offset` are want[offset...]. */
+static int file_patch_read_is(uint32_t fd, uint32_t offset, uint32_t count, const uint8_t *want) {
+    enum { BUF_ADDR = 0x09018400u };
+    CpuState cpu;
+    memset(&cpu, 0, sizeof(cpu));
+    cpu.r[4] = fd;
+    cpu.r[5] = offset;
+    if (sr_hle_test_io_lseek32(&cpu) != offset) return 0;
+    cpu.r[4] = fd;
+    cpu.r[5] = BUF_ADDR;
+    cpu.r[6] = count;
+    const uint32_t left = FILE_PATCH_SIZE - offset, n = count < left ? count : left;
+    if (sr_hle_test_io_read(&cpu) != n) return 0;
+    for (uint32_t i = 0; i < n; i++)
+        if (MEM_R8(BUF_ADDR + i) != want[offset + i]) return 0;
+    return 1;
+}
+
+/* A sparse file patch (docs/ENHANCEMENT_CONTRACT.md section 9.6.1): every route to the file reads
+ * the patched bytes at their offsets and the stock ones beside them; anything wrong with the
+ * table or the disc file is refused by name before one byte is patched. */
+static void test_io_file_patch(void) {
+    extern void sr_hle_test_file_patches_reset(void);
+    enum { PATH_ADDR = 0x09018300u, RAW_ADDR = 0x09019000u };
+    static const uint8_t first[] = {'O', 'W', 'N'}, across[] = {1, 2, 3, 4, 5, 6}, last[] = {0xeeu};
+    /* The start, over the sector edge at 2048 with a neighbour that touches it, and the last byte. */
+    static const SrFilePatchRange ranges[] = {
+        {0u, 3u, first}, {2045u, 6u, across}, {2051u, 3u, first}, {FILE_PATCH_SIZE - 1u, 1u, last}};
+    static uint8_t stock[FILE_PATCH_SIZE], want[FILE_PATCH_SIZE];
+    SrFilePatch patch = {"synthetic.text", "patch_bin", "PSP_GAME/USRDIR/PATCH.BIN", FILE_PATCH_SIZE,
+                         {0}, {0}, ranges, 4u};
+    CpuState cpu;
+
+    for (uint32_t i = 0; i < FILE_PATCH_SIZE; i++)
+        want[i] = stock[i] = umd_synthetic_byte((uint64_t)FILE_PATCH_LBA * 2048u + i);
+    for (size_t r = 0; r < 4u; r++) memcpy(want + ranges[r].offset, ranges[r].bytes, ranges[r].size);
+    sr_vfpu_sha256(stock, sizeof(stock), patch.stock_sha256);
+    sr_vfpu_sha256(want, sizeof(want), patch.patched_sha256);
+    s_umd_io_synthetic_enabled = s_file_patch_fixture_enabled = 1;
+    sr_hle_test_file_patches_reset();
+
+    /* Refused at registration. */
+    static const SrFilePatchRange overlap[] = {{4u, 4u, across}, {7u, 1u, last}};
+    static const SrFilePatchRange falling[] = {{9u, 1u, last}, {4u, 4u, across}};
+    static const SrFilePatchRange past[] = {{FILE_PATCH_SIZE - 1u, 2u, first}};
+    static const SrFilePatchRange wraps[] = {{8u, UINT32_MAX - 4u, first}};
+    static const SrFilePatchRange empty[] = {{8u, 0u, first}};
+    const struct { const SrFilePatchRange *ranges; uint32_t count; const char *path, *reason; } bad[] = {
+        {overlap, 2u, patch.disc_path, "reason=range_overlaps"},
+        {falling, 2u, patch.disc_path, "reason=range_overlaps"},
+        {past, 1u, patch.disc_path, "reason=range_past_end"},
+        {wraps, 1u, patch.disc_path, "reason=range_past_end"},
+        {empty, 1u, patch.disc_path, "reason=range_empty"},
+        {ranges, 0u, patch.disc_path, "reason=incomplete"},
+        {ranges, 4097u, patch.disc_path, "reason=too_many_ranges"},
+        {ranges, 4u, "PSP_GAME/SYSDIR/EBOOT.BIN", "reason=path_not_game_data"},
+        {ranges, 4u, "PSP_GAME/USRDIR/../SYSDIR/EBOOT.BIN", "reason=path_not_game_data"},
+    };
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        SrFilePatch p = patch;
+        p.ranges = bad[i].ranges;
+        p.range_count = bad[i].count;
+        p.disc_path = bad[i].path;
+        rt_capture_begin();
+        const int kept = sr_file_patch_register(&p);
+        const char *out = rt_capture_end();
+        expect(kept == 0 && strstr(out, "ENHANCEMENT_DATA_MISMATCH: package=synthetic.text "
+                                        "file=patch_bin ") && strstr(out, bad[i].reason), bad[i].reason);
+    }
+    rt_capture_begin();
+    expect(sr_file_patch_register(&patch) == 1 && sr_file_patch_register(&patch) == 0,
+           "file patch: a table registers once");
+    expect(strstr(rt_capture_end(), "reason=file_patched_twice") != NULL,
+           "file patch: a second table for the file is refused by name");
+
+    /* Registered is not on. */
+    fd_set_path(&cpu, PATH_ADDR, "disc0:/PSP_GAME/USRDIR/patch.bin");
+    cpu.r[5] = 1u;
+    const uint32_t fd = sr_hle_test_io_open(&cpu);
+    expect(fd < 64u && sr_file_patches_start(0) == 0 && file_patch_read_is(fd, 0u, 64u, stock),
+           "file patch: off leaves the disc file as it is");
+
+    /* Refused at the start: nothing is patched, not even the good file beside a bad one. */
+    static const struct { int what; const char *reason; } wrong[] = {
+        {0, "reason=stock_sha256_mismatch"}, {1, "reason=patched_sha256_mismatch"},
+        {2, "reason=stock_size_mismatch"}, {3, "reason=file_not_on_disc"},
+        {4, "reason=file_in_several_extents"}, {5, "reason=files_share_disc_sectors"}};
+    for (size_t i = 0; i < sizeof(wrong) / sizeof(wrong[0]); i++) {
+        SrFilePatch p = patch;
+        p.file_id = "other_bin";
+        if (wrong[i].what == 0) p.stock_sha256[31] ^= 1u;
+        if (wrong[i].what == 1) p.patched_sha256[0] ^= 1u;
+        if (wrong[i].what == 2) p.stock_size++;
+        if (wrong[i].what == 3) p.disc_path = "PSP_GAME/USRDIR/missing.bin";
+        if (wrong[i].what == 4) p.disc_path = "PSP_GAME/USRDIR/split.bin";
+        if (wrong[i].what == 5) p.disc_path = "PSP_GAME/USRDIR/alias.bin";
+        s_file_patch_alias_enabled = wrong[i].what == 5;
+        sr_hle_test_file_patches_reset();
+        expect((wrong[i].what < 3 || sr_file_patch_register(&patch) == 1) &&
+                   sr_file_patch_register(&p) == 1, "file patch: the start's fixture registers");
+        rt_capture_begin();
+        const int started = sr_file_patches_start(1);
+        const char *out = rt_capture_end();
+        s_file_patch_alias_enabled = 0;
+        expect(started == -1 && strstr(out, wrong[i].reason), wrong[i].reason);
+        expect(file_patch_read_is(fd, 0u, 64u, stock), "file patch: a refused start patches nothing");
+    }
+
+    sr_hle_test_file_patches_reset();
+    expect(sr_file_patch_register(&patch) == 1 && sr_file_patches_start(1) == 1,
+           "file patch: a verified table starts");
+    const unsigned reports = g_end_report_count;
+    /* Every span near each edge, against a file patched whole by this test. */
+    int same = 1;
+    static const uint32_t near[] = {0u, 2040u, FILE_PATCH_SIZE - 8u};
+    for (size_t e = 0; e < 3u; e++)
+        for (uint32_t offset = near[e]; same && offset < near[e] + 16u && offset < FILE_PATCH_SIZE; offset++)
+            for (uint32_t count = 1u; same && count <= 20u; count++)
+                same = file_patch_read_is(fd, offset, count, want);
+    expect(same, "file patch: reads across, inside and beside a range give the patched bytes");
+    expect(file_patch_read_is(fd, 0u, FILE_PATCH_SIZE + 9u, want),
+           "file patch: a read of the whole file keeps its size");
+
+    /* The same bytes by sector, the way a title that never opens the file reads them. */
+    fd_set_path(&cpu, PATH_ADDR, "umd0:");
+    cpu.r[5] = 1u;
+    const uint32_t raw = sr_hle_test_io_open(&cpu);
+    memset(&cpu, 0, sizeof(cpu));
+    cpu.r[4] = raw;
+    cpu.r[5] = FILE_PATCH_LBA;
+    (void)sr_hle_test_io_lseek32(&cpu);
+    cpu.r[4] = raw;
+    cpu.r[5] = RAW_ADDR;
+    cpu.r[6] = 2u;
+    same = sr_hle_test_io_read(&cpu) == 2u;
+    for (uint32_t i = 0; same && i < 4096u; i++) same = MEM_R8(RAW_ADDR + i) == want[i];
+    expect(same, "file patch: a raw sector read gives the patched bytes too");
+    rt_capture_begin();
+    if (reports) g_end_reports[reports - 1u]();
+    expect(strstr(rt_capture_end(), "FILE_PATCH_REPORT: read=1/1") != NULL,
+           "file patch: the end-of-process report counts the file that was read");
+
+    const uint32_t fds[] = {fd, raw};
+    for (size_t i = 0; i < 2u; i++) {
+        memset(&cpu, 0, sizeof(cpu));
+        cpu.r[4] = fds[i];
+        (void)sr_hle_test_io_close(&cpu);
+    }
+    sr_hle_test_file_patches_reset();
+    s_umd_io_synthetic_enabled = s_file_patch_fixture_enabled = 0;
+}
+
 /* SR_SAMPLE_SPEC writes one CSV row per vblank: globals, pointer chains, and an empty value
  * where a chain leaves guest memory (docs/DEBUGGING.md, "Sampling guest state per vblank"). */
 static void test_state_sampler_rows(void) {
@@ -7882,6 +8051,7 @@ static void test_fd_namespace(void) {
     test_npdrm_edata_setup();
     test_io_open_async_notifies_later_callback();
     test_io_enhancement_data_file();
+    test_io_file_patch();
     test_io_pgd_read_checks();
     test_data_guest_key_keeps_sjis_pairs();
     test_state_sampler_rows();

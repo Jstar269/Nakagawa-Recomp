@@ -497,6 +497,33 @@ static void cell_parse(void) {
                   "the line with shadow, texpack and cull round-trips (%s)", out);
         }
     }
+    /* files (contract 11.3.14, Ace only) and captions (10.25, either tier): optional, off when left
+       out, and written after smart2d and before cull. */
+    {
+        static const char base[] = "v1;af=16;text=on;readout=off;notice=on;wide=off;smooth=off;sas=off;tess=off;twin=off";
+        char spec[ACE_SPEC_MAX], out[ACE_SPEC_MAX];
+        static const char *const bad[] = {"files=on", "files=", "captions=patch", "captions="};
+        CHECK(ace_parse(base, &c, why, sizeof(why)) == 1 && c.files == 0 && c.captions == 0,
+              "a missing files and a missing captions are off");
+        snprintf(spec, sizeof(spec), "%s;files=off;captions=off", base);
+        CHECK(ace_parse(spec, &c, why, sizeof(why)) == 1 && c.files == 0 && c.captions == 0 &&
+                  ace_format(&c, out, sizeof(out)) && !strstr(out, "files") && !strstr(out, "captions"),
+              "files=off and captions=off are off and not written (%s)", why);
+        snprintf(spec, sizeof(spec), "%s;captions=on", base);
+        CHECK(ace_parse(spec, &c, why, sizeof(why)) == 1 && c.captions == 1 && c.tier == ACE_TIER_ENHANCED,
+              "captions=on in an Enhanced line (%s)", why);
+        snprintf(spec, sizeof(spec), "%s;files=patch", base);
+        CHECK(ace_parse(spec, &c, why, sizeof(why)) == 0 && strcmp(why, "files needs tier=ace") == 0 &&
+                  c.on == 0, "files=patch is refused without tier=ace (%s)", why);
+        snprintf(spec, sizeof(spec), "%s;cull=on;captions=on;files=patch;smart2d=on;tier=ace", base);
+        CHECK(ace_parse(spec, &c, why, sizeof(why)) == 1 && c.files == 1 && ace_format(&c, out, sizeof(out)) &&
+                  strstr(out, ";smart2d=on;files=patch;captions=on;cull=on") != NULL,
+              "smart2d, files, captions and cull format in that order (%s)", out);
+        for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+            snprintf(spec, sizeof(spec), "%s;tier=ace;%s", base, bad[i]);
+            CHECK(ace_parse(spec, &c, why, sizeof(why)) == 0 && c.on == 0, "%s refuses the line", bad[i]);
+        }
+    }
     /* texscale and smart2d (contract 10.10, 11.3.3): optional like texpack, in an Enhanced or an Ace
        line; a missing key and its off word are both off, a line without them formats as before, and
        any value outside off, 2..6 (texscale) or on, off (smart2d) refuses the line. */
@@ -686,7 +713,7 @@ static void cell_parse(void) {
 
     /* format and parse agree */
     char line[ACE_SPEC_MAX];
-    AceConfig a = { 1, 4, 0, 1, 0, 0, 0, ACE_TIER_ENHANCED, ACE_SAS_OFF, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }, b;
+    AceConfig a = { 1, 4, 0, 1, 0, 0, 0, ACE_TIER_ENHANCED, ACE_SAS_OFF, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }, b;
     CHECK(ace_format(&a, line, sizeof(line)) && ace_parse(line, &b, NULL, 0) &&
           memcmp(&a, &b, sizeof(a)) == 0, "format round trip (%s)", line);
     CHECK(ace_format(&a, line, 8) == 0 && line[0] == '\0', "format refuses a short buffer");
@@ -742,7 +769,8 @@ static void cell_parse(void) {
                               .sas = ACE_SAS_SINC, .cull = 1, .stick = ACE_STICK_COUNTS_MAX,
                               .load = 1, .depth = 32, .ssaa = 4, .peak = 1, .glyphs = 1, .mips = 1,
                               .texpack = 1, .pad = 1, .shadow = ACE_SHADOW_SOFT,
-                              .texscale = ACE_TEXSCALE_MAX, .smart2d = 1 };
+                              .texscale = ACE_TEXSCALE_MAX, .smart2d = 1,
+                              .files = 1, .captions = 1 };
         char longest[512];
         const size_t longest_len = ace_longest_line(longest, sizeof(longest));
         char edge[ACE_SPEC_MAX + 1];
@@ -818,6 +846,8 @@ static void cell_parse(void) {
         ACE_WIDEST(texpack, 0, 1);
         ACE_WIDEST(texscale, 0, 2, 3, 4, 5, 6);
         ACE_WIDEST(smart2d, 0, 1);
+        ACE_WIDEST(files, 0, 1);
+        ACE_WIDEST(captions, 0, 1);
 #undef ACE_WIDEST
         AceConfig back;
         const int formatted = ace_format(&w, big, sizeof(big));
@@ -2674,6 +2704,8 @@ static void cell_feature_keys(void) {
         { ACE_FEATURE_GLYPHS, "glyphs" }, { ACE_FEATURE_MIPS, "mips" }, { ACE_FEATURE_TEXPACK, "texpack" },
         { ACE_FEATURE_PAD, "pad" }, { ACE_FEATURE_SHADOW, "shadow" }, { ACE_FEATURE_TEXSCALE, "texscale" },
         { ACE_FEATURE_SMART2D, "smart2d" },
+        { ACE_FEATURE_FILES, "files" },
+        { ACE_FEATURE_CAPTIONS, "captions" },
     };
     CHECK(sizeof(want) / sizeof(want[0]) == ACE_FEATURE_COUNT, "feature-keys: the test lacks a part");
     static char json[ACE_REPORT_MAX];

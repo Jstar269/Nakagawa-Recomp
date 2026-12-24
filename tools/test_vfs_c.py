@@ -330,6 +330,12 @@ static void set_env_iso(const char *val) {
 
 #define CHECK(test) do { if (!(test)) { fprintf(stderr, "FAIL: %s\n", #test); return 1; } } while (0)
 
+/* An overlay that writes one byte: the third of sector 34. */
+static void mark_tail(uint64_t at, uint8_t *dst, uint32_t bytes) {
+    const uint64_t want = 34u * 2048u + 2u;
+    if (at <= want && want - at < bytes) dst[want - at] = 'X';
+}
+
 static int extensions(const char *path, const char *mode, const char *plain) {
     set_env_iso(path);
     IsoDirEntry e;
@@ -420,6 +426,13 @@ static int extensions(const char *path, const char *mode, const char *plain) {
         CHECK(iso_read(token, 0, full, sizeof(full)) == 4100);
         for (int i = 0; i < 2048; i++) CHECK(full[i] == 'A' && full[2048 + i] == 'B');
         CHECK(!memcmp(full + 4096, "tail", 4));
+        /* The overlay is asked in disc positions, a split file's later parts included. */
+        iso_set_overlay(mark_tail);
+        CHECK(iso_read(token, 0, full, sizeof(full)) == 4100);
+        CHECK(!memcmp(full + 4095, "BtaXl", 5));
+        CHECK(iso_read(34, 0, data, 4) == 4 && !memcmp(data, "taXl", 4));
+        iso_set_overlay(NULL);
+        CHECK(iso_read(34, 0, data, 4) == 4 && !memcmp(data, "tail", 4));
         CHECK(iso_lookup("LINK", &lba, &size) == -1);
         return 0;
     }

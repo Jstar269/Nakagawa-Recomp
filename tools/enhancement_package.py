@@ -313,6 +313,25 @@ DATA_FILE_FORMATS = frozenset({
     "csv",
 })
 
+# A sparse file patch (contract section 9.6.1): replacement bytes at offsets of a disc file, in a
+# guest_memory_code_hook package that holds nothing else.
+FILE_PATCH_FORMAT = "byte_ranges"
+FILE_PATCH_CAPABILITY = "disc_file_patch"
+FILE_PATCH_ROOT = "psp_game/usrdir/"            # compared without case, as the disc's paths are
+FILE_PATCH_KEYS = frozenset({"id", "path", "format", "stock_size", "sha256", "patched_sha256", "ranges"})
+FILE_PATCH_RANGE_KEYS = frozenset({"offset", "bytes_hex"})
+FILE_PATCH_FILES_MAX = 128                      # FILE_PATCHES_MAX in src/rt/hle_data.c
+FILE_PATCH_RANGES_MAX = 4096                    # FILE_PATCH_RANGES_MAX there, over the whole package
+FILE_PATCH_RANGE_BYTES_MAX = 1 << 20
+FILE_PATCH_BYTES_MAX = 8 << 20                  # over the whole package
+FILE_PATCH_STOCK_BYTES_MAX = (1 << 31) - 1      # one stock file, and all of a package's together
+PACKAGE_JSON_BYTES_MAX = 32 << 20
+# What counts as the game's own bytes in a payload (_refuse_game_bytes). A shorter run of equal
+# bytes happens by chance; a window of fewer distinct values is filler such as zeros or spaces.
+FILE_PATCH_SAME_RUN = 8
+FILE_PATCH_COPY_WINDOW = 16
+FILE_PATCH_COPY_DISTINCT = 4
+
 CSV_CELL_KEYS = frozenset({
     "column",
     "column_index",
@@ -498,6 +517,10 @@ def load_package(path: Path | str, *, reject_duplicate_keys: bool = False) -> di
             "private file, never built and never published")
     if not package_path.is_file():
         raise EnhancementPackageError(f"Package file not found: {package_path}")
+    size = package_path.stat().st_size
+    if size > PACKAGE_JSON_BYTES_MAX:
+        raise EnhancementPackageError(
+            f"Package file {package_path} is {size} bytes, more than the {PACKAGE_JSON_BYTES_MAX} a package may have")
     try:
         with package_path.open("r", encoding="utf-8") as f:
             text = f.read()
@@ -797,7 +820,7 @@ def validate_package(data: Any) -> dict[str, Any]:
         if code_hook:
             # A code-hook package pins the executable and lists its sites; it has no frame-rate
             # state, so no RNG policy, update boundary or data rewrite.
-            extra = sorted(present_timing_keys - {"game_version", "executable_sha256", "sites"})
+            extra = sorted(present_timing_keys - {"game_version", "executable_sha256", "sites", "data_files"})
             if extra:
                 fail("category", f"Fields {extra} are not valid for category 'guest_memory_code_hook'")
         required_keys = (("game_version", "executable_sha256", "sites") if code_hook
@@ -856,7 +879,15 @@ def validate_package(data: Any) -> dict[str, Any]:
         sites = data["sites"]
         if not isinstance(sites, list):
             fail("sites", f"sites must be an array, got {type(sites).__name__}")
-        if not sites and (code_hook or "data_sites" not in data):
+        file_patches = code_hook and "data_files" in data
+        if file_patches:
+            if sites or data.get("hooks"):
+                fail("sites" if sites else "hooks",
+                     "a package of file patches holds nothing else: no sites and no hooks")
+            if FILE_PATCH_CAPABILITY not in seen_caps:
+                fail("capabilities", "a package of file patches must name the capability "
+                                     f"{FILE_PATCH_CAPABILITY!r}")
+        elif not sites and (code_hook or "data_sites" not in data):
             fail("sites", "sites array must contain at least 1 site")
         if not code_hook:
             if not sites and rng_mode != "unmodified":
@@ -982,7 +1013,9 @@ def validate_package(data: Any) -> dict[str, Any]:
         rng_unmodified = not code_hook and data["rng_policy"]["mode"] == "unmodified"
         if "data_sites" in data:
             _validate_data_sites(data["data_sites"], rng_unmodified=rng_unmodified)
-        if "data_files" in data:
+        if file_patches:
+            _validate_file_patches(data["data_files"])
+        elif "data_files" in data:
             _validate_data_files(data["data_files"], rng_unmodified=rng_unmodified)
         if "ace_parts" in data:
             _validate_ace_parts(data, seen_site_ids)
@@ -1509,6 +1542,73 @@ def _validate_data_files(data_files: Any, *, rng_unmodified: bool = False) -> No
                 claimed[column] = taken | wanted
             else:
                 claimed[column] = wanted
+
+
+def is_file_patch_package(data: Any) -> bool:
+    """Whether a package is one of sparse file patches (contract section 9.6.1)."""
+    return (isinstance(data, Mapping) and data.get("category") == "guest_memory_code_hook"
+            and "data_files" in data)
+
+
+def _validate_file_patches(data_files: Any) -> None:
+    """The ``byte_ranges`` entries of a file-patch package: shape, order, bounds and budgets."""
+    if not isinstance(data_files, list) or not data_files:
+        fail("data_files", "data_files must be a non-empty array")
+    if len(data_files) > FILE_PATCH_FILES_MAX:
+        fail("data_files", f"a package patches at most {FILE_PATCH_FILES_MAX} files, got {len(data_files)}")
+    seen_ids: set[str] = set()
+    seen_paths: set[str] = set()
+    ranges_left, bytes_left, stock_left = FILE_PATCH_RANGES_MAX, FILE_PATCH_BYTES_MAX, FILE_PATCH_STOCK_BYTES_MAX
+    for idx, entry in enumerate(data_files):
+        path = f"data_files[{idx}]"
+        _check_keys(entry, path, FILE_PATCH_KEYS, sorted(FILE_PATCH_KEYS), "file patch")
+        _check_id(entry["id"], f"{path}.id", seen_ids, "file patch")
+        if entry["format"] != FILE_PATCH_FORMAT:
+            fail(f"{path}.format", f"format must be {FILE_PATCH_FORMAT!r} in a guest_memory_code_hook package")
+        disc_path = entry["path"]
+        if (not isinstance(disc_path, str) or len(disc_path) > DATA_FILE_PATH_MAX
+                or not DATA_FILE_PATH_RE.match(disc_path) or not disc_path.lower().startswith(FILE_PATCH_ROOT)):
+            fail(f"{path}.path", f"path {disc_path!r} must be the file's whole path from the disc's root, "
+                                 "under PSP_GAME/USRDIR/: programs and system files are never patched")
+        if disc_path.lower() in seen_paths:
+            fail(f"{path}.path", f"{disc_path!r} is patched twice")
+        seen_paths.add(disc_path.lower())
+        for key in ("sha256", "patched_sha256"):
+            if not isinstance(entry[key], str) or not SHA256_HEX_RE.match(entry[key]):
+                fail(f"{path}.{key}", f"{key} must be a 64-character lowercase hex SHA-256 digest")
+        size = _check_int(entry["stock_size"], f"{path}.stock_size", 1, FILE_PATCH_STOCK_BYTES_MAX)
+        stock_left -= size
+        if stock_left < 0:
+            fail(f"{path}.stock_size", f"the patched files are together over {FILE_PATCH_STOCK_BYTES_MAX} bytes")
+        ranges = entry["ranges"]
+        if not isinstance(ranges, list) or not ranges:
+            fail(f"{path}.ranges", "ranges must be a non-empty array")
+        ranges_left -= len(ranges)
+        if ranges_left < 0:
+            fail(f"{path}.ranges", f"a package holds at most {FILE_PATCH_RANGES_MAX} ranges")
+        end = 0
+        for ridx, item in enumerate(ranges):
+            rpath = f"{path}.ranges[{ridx}]"
+            _check_keys(item, rpath, FILE_PATCH_RANGE_KEYS, sorted(FILE_PATCH_RANGE_KEYS), "range")
+            offset = _check_int(item["offset"], f"{rpath}.offset", 0, FILE_PATCH_STOCK_BYTES_MAX)
+            text = item["bytes_hex"]
+            # The length is judged before the text is looked at any closer.
+            if not isinstance(text, str) or not text or len(text) % 2:
+                fail(f"{rpath}.bytes_hex", "bytes_hex must be a non-empty string of two hex digits a byte")
+            length = len(text) // 2
+            if length > FILE_PATCH_RANGE_BYTES_MAX:
+                fail(f"{rpath}.bytes_hex", f"a range holds at most {FILE_PATCH_RANGE_BYTES_MAX} bytes, got {length}")
+            bytes_left -= length
+            if bytes_left < 0:
+                fail(f"{rpath}.bytes_hex", f"a package holds at most {FILE_PATCH_BYTES_MAX} replacement bytes")
+            if text.strip("0123456789abcdef"):
+                fail(f"{rpath}.bytes_hex", "bytes_hex must be lowercase hex digits only")
+            if offset >= size or length > size - offset:
+                fail(rpath, f"{length} bytes at {offset} reach past the end of a {size}-byte file")
+            if offset < end:
+                fail(rpath, f"offset {offset} overlaps the range before it, or comes before it: "
+                            "ranges are in rising order and never overlap")
+            end = offset + length
 
 
 # --- Format version 2: rescale packages for any stock rate (issue #3291) ---------------------
@@ -2489,6 +2589,8 @@ def _validate_published_package(data: dict[str, Any]) -> dict[str, Any]:
         fail("digest_scheme", f"digest_scheme must be {PUBLISHED_DIGEST_SCHEME!r}, got {data['digest_scheme']!r}")
 
     declaration = validate_package({k: v for k, v in data.items() if k not in PUBLISHED_KEYS})
+    if is_file_patch_package(declaration):
+        fail("data_files", "a package of file patches has no published form yet (section 9.6.1)")
     if "executable_sha256" not in declaration:
         fail("executable_sha256", "A published package names the one executable it applies to")
     # Bounded text: a version carries no build metadata and a short pre-release tag at most.
@@ -2931,6 +3033,8 @@ def publish_package(
         fail("published_package", "Experimental status is unavailable in the published format")
     if is_published_package(declaration):
         fail("published_package", "the package is already published")
+    if is_file_patch_package(declaration):
+        fail("data_files", "a package of file patches has no published form yet (section 9.6.1)")
     if "executable_sha256" not in declaration:
         fail("executable_sha256", "A published package names the one executable it applies to")
     actual = hashlib.sha256(bytes(executable)).hexdigest()
@@ -4913,6 +5017,118 @@ def find_data_file(entry: Mapping[str, Any], data_root: Path | str) -> bytes:
     return _find_data_file_bytes(entry, data_root, _sha256_matcher(want), f"sha256 {want}")
 
 
+def _copy_index(payloads: Sequence[bytes]) -> Callable[[bytes], bool]:
+    """Whether a FILE_PATCH_COPY_WINDOW-byte window stands anywhere in ``payloads``.
+
+    A stock file has far more windows than a payload, so nearly all of them must be turned away
+    cheaply: two bits of a 2**27-bit filter are looked up first, then the payloads are searched.
+    """
+    mask = (1 << 27) - 1
+    seen = bytearray(1 << 24)
+    for payload in payloads:
+        for i in range(len(payload) - FILE_PATCH_COPY_WINDOW + 1):
+            code = hash(payload[i:i + FILE_PATCH_COPY_WINDOW])
+            for bit in (code & mask, (code >> 27) & mask):
+                seen[bit >> 3] |= 1 << (bit & 7)
+
+    def holds(window: bytes) -> bool:
+        code = hash(window)
+        first, second = code & mask, (code >> 27) & mask
+        return bool(seen[first >> 3] >> (first & 7) & 1 and seen[second >> 3] >> (second & 7) & 1
+                    and len(set(window)) >= FILE_PATCH_COPY_DISTINCT
+                    and any(window in payload for payload in payloads))
+    return holds
+
+
+def verify_file_patch(entry: Mapping[str, Any], data_root: Path | str) -> list[tuple[int, bytes]]:
+    """Check one validated ``byte_ranges`` entry against the user's own copy of the disc file.
+
+    The stock file must have the declared size and digest, and the file with the ranges laid over
+    it the declared result. The payload must be the author's own: a range that begins or ends with
+    a byte the disc already has there, or holds FILE_PATCH_SAME_RUN of them in a row, carries game
+    bytes, and so does one that holds a copy of 31 or more bytes from anywhere in the file. Returns
+    the ranges as (offset, bytes); anything else refuses the package.
+    """
+    where = f"data_files({entry['id']})"
+    want = tuple(part.lower() for part in entry["path"].split("/"))
+    found = [path for parts, path in _index_data_root(data_root).get(want[-1], ()) if parts[-len(want):] == want]
+    if len(found) != 1:
+        fail(where, f"{entry['path']} is {'not' if not found else 'more than once'} under the title's data "
+                    "(fail-closed refusal)")
+    ranges = [(int(item["offset"]), bytes.fromhex(item["bytes_hex"])) for item in entry["ranges"]]
+    stock_digest, patched_digest = hashlib.sha256(), hashlib.sha256()
+    copied = _copy_index([payload for _offset, payload in ranges])
+    chunk_size = 1 << 20                        # a multiple of the copy window
+    with found[0].open("rb") as stream:
+        size = os.fstat(stream.fileno()).st_size
+        if size != entry["stock_size"]:
+            fail(where, f"{entry['path']} is {size} bytes, not the {entry['stock_size']} the package patches "
+                        "(fail-closed refusal)")
+        copy_at = None
+        done = first = 0
+        while chunk := stream.read(chunk_size):
+            stock_digest.update(chunk)
+            if copy_at is None:
+                copy_at = next((done + i for i in range(0, len(chunk) - FILE_PATCH_COPY_WINDOW + 1,
+                                                        FILE_PATCH_COPY_WINDOW)
+                                if copied(chunk[i:i + FILE_PATCH_COPY_WINDOW])), None)
+            patched = bytearray(chunk)
+            end = done + len(chunk)
+            while first < len(ranges) and ranges[first][0] + len(ranges[first][1]) <= done:
+                first += 1
+            for offset, payload in ranges[first:]:
+                if offset >= end:
+                    break
+                lo, hi = max(offset, done), min(offset + len(payload), end)
+                patched[lo - done:hi - done] = payload[lo - offset:hi - offset]
+            patched_digest.update(patched)
+            done = end
+        if stock_digest.hexdigest() != entry["sha256"]:
+            fail(where, f"{entry['path']} does not match its sha256 (fail-closed refusal)")
+        for idx, (offset, payload) in enumerate(ranges):
+            stream.seek(offset)
+            stock = stream.read(len(payload))
+            changed = (int.from_bytes(payload) ^ int.from_bytes(stock)).to_bytes(len(payload))
+            if not changed[0] or not changed[-1] or bytes(FILE_PATCH_SAME_RUN) in changed:
+                fail(f"{where}.ranges[{idx}]",
+                     "holds bytes the game's file already has there: leave them out and split the range "
+                     "(--file-patch does this). A patch never carries the game's own bytes (fail-closed refusal)")
+    if copy_at is not None:
+        fail(where, f"the replacement bytes hold a copy of {entry['path']} at offset {copy_at}: a patch never "
+                    "carries the game's own bytes (fail-closed refusal)")
+    if patched_digest.hexdigest() != entry["patched_sha256"]:
+        fail(where, "the patched file does not match patched_sha256 (fail-closed refusal)")
+    return ranges
+
+
+def draft_file_patch(stock: Path | str, edited: Path | str, *, disc_path: str, entry_id: str) -> dict[str, Any]:
+    """The ``byte_ranges`` entry that turns the user's stock file into their edited one of the same size.
+
+    Only changed bytes go in; fewer than FILE_PATCH_SAME_RUN equal bytes between two changes do too.
+    """
+    changed_run = re.compile(rb"[^\0]+(?:\0{1,%d}[^\0]+)*" % (FILE_PATCH_SAME_RUN - 1))
+    stock_digest, edited_digest = hashlib.sha256(), hashlib.sha256()
+    ranges: list[dict[str, Any]] = []
+    done = 0
+    with Path(stock).open("rb") as before, Path(edited).open("rb") as after:
+        size = os.fstat(before.fileno()).st_size
+        if size != os.fstat(after.fileno()).st_size:
+            fail("$", "the edited file must have the stock file's size: a file patch never moves or resizes data")
+        while old := before.read(FILE_PATCH_RANGE_BYTES_MAX):
+            new = after.read(len(old))
+            stock_digest.update(old)
+            edited_digest.update(new)
+            if old != new:
+                changed = (int.from_bytes(old) ^ int.from_bytes(new)).to_bytes(len(old))
+                ranges += [{"offset": done + run.start(), "bytes_hex": new[run.start():run.end()].hex()}
+                           for run in changed_run.finditer(changed)]
+            done += len(old)
+    entry = {"id": entry_id, "path": disc_path, "format": FILE_PATCH_FORMAT, "stock_size": size,
+             "sha256": stock_digest.hexdigest(), "patched_sha256": edited_digest.hexdigest(), "ranges": ranges}
+    _validate_file_patches([entry])
+    return entry
+
+
 # Constant factor each scaling transform applies to the operand the site produces.
 SCALE_FACTORS = {
     "count_x2": 2.0,
@@ -6360,7 +6576,21 @@ def main(argv: list[str] | None = None) -> int:
     publish.add_argument("--disc-id", help="The disc ID (PARAM.SFO DISC_ID), for example UCUS12345.")
     publish.add_argument("--disc-version", help="The disc version (PARAM.SFO DISC_VERSION), for example 1.01.")
     publish.add_argument("--data-root", type=Path, help="The title's extracted files, for data_files.")
+    patch = parser.add_argument_group("draft a file patch (docs/ENHANCEMENT_CONTRACT.md section 9.6.1)")
+    patch.add_argument("--file-patch", nargs=2, type=Path, metavar=("STOCK", "EDITED"),
+                       help="Your game's own file and your edited copy of the same size: print the data_files "
+                            "entry that patches it, named by --id.")
+    patch.add_argument("--disc-path", help="The file's path on the disc, for example PSP_GAME/USRDIR/text.bin.")
     args = parser.parse_args(argv)
+    if args.file_patch is not None:
+        if not args.disc_path:
+            parser.error("--file-patch needs --disc-path")
+        try:
+            print(json.dumps(draft_file_patch(*args.file_patch, disc_path=args.disc_path, entry_id=args.id), indent=2))
+        except (EnhancementPackageError, OSError) as exc:
+            print(f"file patch: FAIL: {exc}", file=sys.stderr)
+            return 1
+        return 0
     if args.inspect_timing_run is not None:
         if args.packages or args.publish is not None or args.compare_rates is not None or args.draft is not None:
             parser.error("--inspect-timing-run is inspected on its own")

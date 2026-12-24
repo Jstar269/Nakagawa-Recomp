@@ -50,6 +50,8 @@ int iso_read(uint32_t lba, uint32_t offset, void *dst, uint32_t bytes) {
     return -1;
 }
 
+void iso_set_overlay(IsoOverlay overlay) { (void)overlay; }
+
 uint32_t iso_physical_lba(uint32_t lba_or_token) {
     (void)lba_or_token;
     return 0;

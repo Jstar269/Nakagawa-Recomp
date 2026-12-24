@@ -3277,6 +3277,195 @@ static int hle_enhancement_attach(int slot, const char *path, uint32_t flags) {
     return -1;
 }
 
+/* Sparse file patches (docs/ENHANCEMENT_CONTRACT.md section 9.6.1, recomp.h sr_file_patch_register).
+ * The bytes are laid over the disc image's reads (iso.h iso_set_overlay), so every route to the
+ * file sees them: descriptors, bytes fetched ahead, raw sectors, named extents, fonts and movies. */
+enum { FILE_PATCHES_MAX = 128, FILE_PATCH_RANGES_MAX = 4096 };
+#define FILE_PATCH_ROOT "PSP_GAME/USRDIR/"
+typedef struct {
+    uint64_t at;                 /* position in the disc image */
+    uint32_t size;
+    const uint8_t *bytes;
+    unsigned file;
+} FilePatchSpan;
+static const SrFilePatch *s_file_patches[FILE_PATCHES_MAX];
+static uint32_t s_file_patch_lba[FILE_PATCHES_MAX];
+static atomic_int s_file_patch_served[FILE_PATCHES_MAX];   /* a patched byte reached a read */
+static unsigned s_file_patch_count, s_file_patch_ranges;
+static FilePatchSpan *s_file_patch_spans;                  /* sorted; NULL while nothing is active */
+static size_t s_file_patch_span_count;
+
+static int file_patch_refuse(const SrFilePatch *p, const char *reason) {
+    fprintf(stderr, "ENHANCEMENT_DATA_MISMATCH: package=%s file=%s reason=%s\n",
+            p && p->package_id ? p->package_id : "?", p && p->file_id ? p->file_id : "?", reason);
+    return 0;
+}
+
+int sr_file_patch_register(const SrFilePatch *p) {
+    static const char root[] = FILE_PATCH_ROOT;
+    if (!p || !p->package_id || !p->file_id || !p->disc_path || !p->ranges || p->range_count == 0u)
+        return file_patch_refuse(p, "incomplete");
+    const size_t length = strlen(p->disc_path);
+    size_t same = 0;
+    while (same < sizeof(root) - 1u && nk_ascii_lower((unsigned char)p->disc_path[same]) ==
+                                           nk_ascii_lower((unsigned char)root[same]))
+        same++;
+    if (same != sizeof(root) - 1u || length == same || length > 255u || strchr(p->disc_path, ':') ||
+        strchr(p->disc_path, '\\') || strstr(p->disc_path, ".."))
+        return file_patch_refuse(p, "path_not_game_data");
+    if (s_file_patch_count >= FILE_PATCHES_MAX) return file_patch_refuse(p, "too_many_files");
+    if (p->range_count > FILE_PATCH_RANGES_MAX - s_file_patch_ranges)
+        return file_patch_refuse(p, "too_many_ranges");
+    for (unsigned i = 0; i < s_file_patch_count; i++)
+        if (nk_ascii_casecmp(s_file_patches[i]->disc_path, p->disc_path) == 0)
+            return file_patch_refuse(p, "file_patched_twice");
+    uint32_t end = 0u;
+    for (uint32_t i = 0; i < p->range_count; i++) {
+        const SrFilePatchRange *r = &p->ranges[i];
+        if (!r->bytes || r->size == 0u) return file_patch_refuse(p, "range_empty");
+        if (r->offset >= p->stock_size || r->size > p->stock_size - r->offset)
+            return file_patch_refuse(p, "range_past_end");
+        if (r->offset < end) return file_patch_refuse(p, "range_overlaps");
+        end = r->offset + r->size;
+    }
+    s_file_patch_ranges += p->range_count;
+    s_file_patches[s_file_patch_count++] = p;
+    return 1;
+}
+
+/* IsoOverlay: the patched bytes that fall in [at, at + bytes). The spans do not overlap. */
+static void file_patch_overlay(uint64_t at, uint8_t *dst, uint32_t bytes) {
+    const uint64_t end = at + bytes;
+    size_t lo = 0, hi = s_file_patch_span_count;
+    while (lo < hi) {                                  /* the first span that ends past `at` */
+        const size_t mid = lo + (hi - lo) / 2u;
+        if (s_file_patch_spans[mid].at + s_file_patch_spans[mid].size > at) hi = mid;
+        else lo = mid + 1u;
+    }
+    for (; lo < s_file_patch_span_count && s_file_patch_spans[lo].at < end; lo++) {
+        const FilePatchSpan *span = &s_file_patch_spans[lo];
+        const uint64_t from = span->at > at ? span->at : at;
+        const uint64_t to = span->at + span->size < end ? span->at + span->size : end;
+        memcpy(dst + (from - at), span->bytes + (from - span->at), (size_t)(to - from));
+        atomic_store_explicit(&s_file_patch_served[span->file], 1, memory_order_relaxed);
+    }
+}
+
+static int file_patch_span_order(const void *a, const void *b) {
+    const uint64_t x = ((const FilePatchSpan *)a)->at, y = ((const FilePatchSpan *)b)->at;
+    return x < y ? -1 : x > y;
+}
+
+/* Finds one file on the disc image and streams it once: the bytes as they are against
+ * stock_sha256, and with the ranges laid over them against patched_sha256. */
+static int file_patch_verify(const SrFilePatch *p, uint32_t *lba) {
+    char path[300];
+    uint32_t size = 0u;
+    int variant = -2;
+    snprintf(path, sizeof(path), "disc0:/%s", p->disc_path);
+    char *key = data_normalize_guest_key(path, &variant);
+    for (size_t i = 0; key && i < s_enhancement_file_count; i++)
+        if (strcmp(s_enhancement_files[i].key, key) == 0) {
+            free(key);
+            return file_patch_refuse(p, "file_also_replaced_whole");
+        }
+    free(key);
+    if (iso_lookup(path, lba, &size) != 0) return file_patch_refuse(p, "file_not_on_disc");
+    if (iso_physical_lba(*lba) != *lba) return file_patch_refuse(p, "file_in_several_extents");
+    if (size != p->stock_size) return file_patch_refuse(p, "stock_size_mismatch");
+    enum { CHUNK = 65536 };
+    uint8_t *buf = (uint8_t *)malloc(CHUNK);
+    if (!buf) return file_patch_refuse(p, "out_of_memory");
+    NkSha256 stock, patched;
+    uint8_t digest[32];
+    const char *reason = NULL;
+    uint32_t next = 0u;
+    nk_sha256_init(&stock);
+    nk_sha256_init(&patched);
+    for (uint32_t done = 0u; done < size && !reason;) {
+        const uint32_t n = size - done < CHUNK ? size - done : CHUNK;
+        if (iso_read(*lba, done, buf, n) != (int)n) { reason = "read_failed"; break; }
+        /* Code is translated ahead of time and a PGD member carries its own MAC: patching
+         * either could only fail later. */
+        if (done == 0u && n >= 4u &&
+            (memcmp(buf, "\x7f" "ELF", 4) == 0 || memcmp(buf, "~PSP", 4) == 0 ||
+             memcmp(buf, "~SCE", 4) == 0))
+            reason = "file_is_a_program";
+        else if (done == 0u && n >= 4u && memcmp(buf, "\0PGD", 4) == 0)
+            reason = "file_is_encrypted";
+        nk_sha256_update(&stock, buf, n);
+        while (next < p->range_count && p->ranges[next].offset + p->ranges[next].size <= done) next++;
+        for (uint32_t i = next; i < p->range_count && p->ranges[i].offset < done + n; i++) {
+            const SrFilePatchRange *r = &p->ranges[i];
+            const uint32_t from = r->offset > done ? r->offset : done;
+            const uint32_t to = r->offset + r->size < done + n ? r->offset + r->size : done + n;
+            memcpy(buf + (from - done), r->bytes + (from - r->offset), to - from);
+        }
+        nk_sha256_update(&patched, buf, n);
+        done += n;
+    }
+    free(buf);
+    if (reason) return file_patch_refuse(p, reason);
+    nk_sha256_finish(&stock, digest);
+    if (memcmp(digest, p->stock_sha256, sizeof(digest)) != 0)
+        return file_patch_refuse(p, "stock_sha256_mismatch");
+    nk_sha256_finish(&patched, digest);
+    if (memcmp(digest, p->patched_sha256, sizeof(digest)) != 0)
+        return file_patch_refuse(p, "patched_sha256_mismatch");
+    return 1;
+}
+
+static void file_patch_report(void) {
+    unsigned served = 0;
+    for (unsigned i = 0; i < s_file_patch_count; i++) {
+        if (atomic_load_explicit(&s_file_patch_served[i], memory_order_relaxed)) served++;
+        else
+            fprintf(stderr, "FILE_PATCH_NOT_READ: package=%s file=%s: the game read none of its "
+                            "patched bytes\n", s_file_patches[i]->package_id, s_file_patches[i]->file_id);
+    }
+    fprintf(stderr, "FILE_PATCH_REPORT: read=%u/%u\n", served, s_file_patch_count);
+}
+
+int sr_file_patches_start(int wanted) {
+    if (!wanted || s_file_patch_count == 0u || s_file_patch_spans) return 0;
+    FilePatchSpan *spans = (FilePatchSpan *)malloc(s_file_patch_ranges * sizeof(*spans));
+    size_t count = 0;
+    if (!spans) { file_patch_refuse(s_file_patches[0], "out_of_memory"); return -1; }
+    for (unsigned f = 0; f < s_file_patch_count; f++) {
+        const SrFilePatch *p = s_file_patches[f];
+        if (!file_patch_verify(p, &s_file_patch_lba[f])) { free(spans); return -1; }
+        for (uint32_t i = 0; i < p->range_count; i++)
+            spans[count++] = (FilePatchSpan){(uint64_t)s_file_patch_lba[f] * 2048u + p->ranges[i].offset,
+                                             p->ranges[i].size, p->ranges[i].bytes, f};
+    }
+    qsort(spans, count, sizeof(*spans), file_patch_span_order);
+    for (size_t i = 1; i < count; i++)
+        if (spans[i].at < spans[i - 1].at + spans[i - 1].size) {
+            file_patch_refuse(s_file_patches[spans[i].file], "files_share_disc_sectors");
+            free(spans);
+            return -1;
+        }
+    s_file_patch_spans = spans;
+    s_file_patch_span_count = count;
+    iso_set_overlay(file_patch_overlay);
+    sr_at_process_end(file_patch_report);
+    fprintf(stderr, "FILE_PATCH: %u disc file(s) patched in %u place(s)\n", s_file_patch_count,
+            (unsigned)count);
+    return (int)s_file_patch_count;
+}
+
+/* Whether an open for reading found a patched disc file somewhere other than on the disc image (a
+ * file of the data root or an archive member): its bytes would be the unpatched ones. */
+static int file_patch_bypassed(const Fd *f, const char *path) {
+    uint32_t lba = 0u, size = 0u;
+    if (!s_file_patch_spans || f->kind != FD_KIND_FILE || (!f->host && !f->archive_vfs) ||
+        !f->on_umd || iso_lookup(path, &lba, &size) != 0)
+        return 0;
+    for (unsigned i = 0; i < s_file_patch_count; i++)
+        if (s_file_patch_lba[i] == lba) return 1;
+    return 0;
+}
+
 uint32_t h_io_open_path(const char *path, uint32_t flags, int forced_slot) {
     /* Write access, append, create or truncate (PSP_O_WRONLY 0x2, PSP_O_APPEND 0x100,
      * PSP_O_CREAT 0x200, PSP_O_TRUNC 0x400) can change a user file (save states, #2146). */
@@ -3285,6 +3474,12 @@ uint32_t h_io_open_path(const char *path, uint32_t flags, int forced_slot) {
     if (rc < (uint32_t)(sizeof(s_fds) / sizeof(s_fds[0])) && s_fds[rc].used &&
         hle_enhancement_attach((int)rc, path, flags) < 0) {
         fprintf(stderr, "ENHANCEMENT_DATA_MISMATCH: the run stops here\n");
+        sr_run_end(1, "enhancement_data_mismatch", "ENHANCEMENT_DATA_MISMATCH");
+    }
+    if (rc < (uint32_t)(sizeof(s_fds) / sizeof(s_fds[0])) && s_fds[rc].used &&
+        file_patch_bypassed(&s_fds[rc], path)) {
+        fprintf(stderr, "ENHANCEMENT_DATA_MISMATCH: %s is patched, but a file outside the disc image "
+                        "was opened for it; the run stops here\n", path);
         sr_run_end(1, "enhancement_data_mismatch", "ENHANCEMENT_DATA_MISMATCH");
     }
     return rc;
@@ -3799,6 +3994,14 @@ int sr_hle_test_io_open_enhanced(const char *path, uint32_t *fd) {
     return hle_enhancement_attach((int)rc, path, 1u);
 }
 void sr_hle_test_enhancement_files_reset(void) { s_enhancement_file_count = 0u; }
+void sr_hle_test_file_patches_reset(void) {
+    iso_set_overlay(NULL);
+    free(s_file_patch_spans);
+    s_file_patch_spans = NULL;
+    s_file_patch_span_count = 0u;
+    s_file_patch_count = s_file_patch_ranges = 0u;
+    for (unsigned i = 0; i < FILE_PATCHES_MAX; i++) atomic_store(&s_file_patch_served[i], 0);
+}
 uint32_t sr_hle_test_io_devctl_callback_count(void) {
     return s_memstick_callback_count;
 }

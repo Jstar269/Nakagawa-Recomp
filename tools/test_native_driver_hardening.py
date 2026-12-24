@@ -192,6 +192,12 @@ void sr_debug_init_watches(void) {{}}
 int sr_debug_streams_init(void) {{ return 0; }}
 void sr_profile_init(void) {{}}
 void sr_register_all(void) {{}}
+/* The package's file patches (contract 9.6.1): HARNESS_FILE_PATCHES is what checking them answers. */
+int sr_file_patches_start(int wanted) {{
+    const char *answer = getenv("HARNESS_FILE_PATCHES");
+    fprintf(stderr, "HARNESS_FILE_PATCHES wanted=%d\\n", wanted);
+    return wanted && answer ? atoi(answer) : 0;
+}}
 /* The #855 TAIL protocol lives in guest_interp.c, which this harness does not link.
  * The harness's host entry drains through sr_call_body; its bodies record no transfer. */
 SrTailTransfer sr_tail_transfer;
@@ -1074,6 +1080,27 @@ int main(int argc, char **argv) {{
             # 6. Valid --image load
             valid_img = subprocess.run([str(exe), "image_valid", str(sample_img)], capture_output=True, text=True)
             self.assertEqual(valid_img.returncode, 0, valid_img.stderr + valid_img.stdout)
+
+            # 6a. files=patch (contract 11.3.14): the patches are asked for only by a valid Ace line
+            # that says so, and a run that asked never goes on without them.
+            line = "v1;af=0;text=off;readout=off;notice=off;wide=off;smooth=off;sas=off;tess=off;twin=off"
+            for spec, answer, wanted, status in (
+                (None, "-1", 0, 0), ("off", "-1", 0, 0), (f"{line};tier=ace", "-1", 0, 0),
+                (f"{line};tier=ace;files=patch", "1", 1, 0),
+                (f"{line};tier=ace;files=patch", "-1", 1, 1),
+                (f"{line};files=patch", "1", 0, 1),            # refused: files needs tier=ace
+            ):
+                with self.subTest(file_patches=spec, answer=answer):
+                    patch_env = {k: v for k, v in os.environ.items() if k != "SR_ACE"}
+                    patch_env["HARNESS_FILE_PATCHES"] = answer
+                    if spec is not None:
+                        patch_env["SR_ACE"] = spec
+                    patched = subprocess.run([str(exe), "image_valid", str(sample_img)],
+                                             capture_output=True, text=True, timeout=60, env=patch_env)
+                    self.assertEqual(patched.returncode, status, patched.stderr + patched.stdout)
+                    self.assertIn(f"HARNESS_FILE_PATCHES wanted={wanted}\n", patched.stderr)
+                    self.assertEqual("ENHANCEMENT_DATA_MISMATCH" in patched.stderr, status == 1, patched.stderr)
+                    self.assertEqual("done (hit_hle=" in patched.stderr, status == 0, patched.stderr)
 
             unregistered = subprocess.run(
                 [str(exe), "image_unregistered_nid", str(sample_img)],

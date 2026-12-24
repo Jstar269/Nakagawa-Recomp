@@ -34,7 +34,8 @@ static int value_on_off(const char *v, int *out) {
 
 /* The line's keys. Each says whether a line must carry it, so the order of the table decides
    nothing for the parser: the rows that are not required (tier, stick, load, depth, ssaa, peak,
-   glyphs, cull, mips, texpack, pad, shadow, texscale and smart2d) are the keys a line may leave out.
+   glyphs, cull, mips, texpack, pad, shadow, texscale, smart2d,
+   files and captions) are the keys a line may leave out.
    Each also names the
    longest value ace_format writes for it, so ace_longest_line builds the longest line from this table
    alone. */
@@ -46,6 +47,7 @@ typedef enum {
     ACE_KEY_MIPS, ACE_KEY_TEXPACK,
     ACE_KEY_PAD, ACE_KEY_SHADOW,
     ACE_KEY_TEXSCALE, ACE_KEY_SMART2D,
+    ACE_KEY_FILES, ACE_KEY_CAPTIONS,
     ACE_KEY_WIDESHAPE
 } AceKey;
 
@@ -78,6 +80,8 @@ static const struct {
     {"shadow", ACE_KEY_SHADOW, 0, "soft"},
     {"texscale", ACE_KEY_TEXSCALE, 0, "6"},
     {"smart2d", ACE_KEY_SMART2D, 0, "on"},
+    {"files", ACE_KEY_FILES, 0, "patch"},
+    {"captions", ACE_KEY_CAPTIONS, 0, "on"},
     {"wideshape", ACE_KEY_WIDESHAPE, 0, "21:9"},
 };
 
@@ -242,6 +246,19 @@ static int ace_parse_line(const char *spec, AceConfig *out, char *why, size_t wh
                     why_set(why, why_cap, "smart2d is not part of this build"); return 0;
                 }
                 break;
+            case ACE_KEY_FILES:
+                if (strcmp(v, "off") == 0) { c.files = 0; ok = 1; }
+                else if (strcmp(v, "patch") == 0) { c.files = 1; ok = 1; }
+                if (ok && c.files && !ACE_HAS_FILES) {
+                    why_set(why, why_cap, "files is not part of this build"); return 0;
+                }
+                break;
+            case ACE_KEY_CAPTIONS:
+                ok = value_on_off(v, &c.captions);
+                if (ok && c.captions && !ACE_HAS_CAPTIONS) {
+                    why_set(why, why_cap, "captions is not part of this build"); return 0;
+                }
+                break;
             case ACE_KEY_STICK:
                 ok = value_stick_counts(v, &c.stick);
                 if (ok && !ACE_HAS_STICK) {
@@ -345,6 +362,8 @@ static int ace_parse_line(const char *spec, AceConfig *out, char *why, size_t wh
     if (c.pad && c.tier != ACE_TIER_ACE) { why_set(why, why_cap, "pad needs tier=ace"); return 0; }
     /* An Ace item (contract 11.3.13): it needs the title's own package to declare its shadows. */
     if (c.shadow && c.tier != ACE_TIER_ACE) { why_set(why, why_cap, "shadow needs tier=ace"); return 0; }
+    /* An Ace item (contract 11.3.14): the title's own package holds the patches. */
+    if (c.files && c.tier != ACE_TIER_ACE) { why_set(why, why_cap, "files needs tier=ace"); return 0; }
     c.on = 1;
     if (out) *out = c;
     why_set(why, why_cap, "");
@@ -446,6 +465,15 @@ int ace_format(const AceConfig *c, char *out, size_t cap) {
         const int m = snprintf(out + n, cap - (size_t)n, ";smart2d=on");
         n = m < 0 ? -1 : n + m;
     }
+    /* Likewise files (contract 11.3.14) and captions (10.25), after smart2d. */
+    if (n > 0 && (size_t)n < cap && c && c->on && c->files) {
+        const int m = snprintf(out + n, cap - (size_t)n, ";files=patch");
+        n = m < 0 ? -1 : n + m;
+    }
+    if (n > 0 && (size_t)n < cap && c && c->on && c->captions) {
+        const int m = snprintf(out + n, cap - (size_t)n, ";captions=on");
+        n = m < 0 ? -1 : n + m;
+    }
     /* Picture shape for Widescreen Fill (#4966, contract 10.8): written only when a fixed shape
        is chosen, so Adaptive keeps the line byte-identical. */
     if (n > 0 && (size_t)n < cap && c && c->on &&
@@ -498,7 +526,7 @@ static AceLatency s_latency;
 static const char *const k_feature_key[] = {
     "af", "text", "readout", "notice", "wide", "smooth", "sas", "tess", "stick", "load", "cull",
     "depth", "twin", "ssaa", "peak", "glyphs", "mips", "texpack",
-    "pad", "shadow", "texscale", "smart2d"
+    "pad", "shadow", "texscale", "smart2d", "files", "captions"
 };
 typedef char ace_feature_keys_complete[sizeof(k_feature_key) / sizeof(k_feature_key[0]) == ACE_FEATURE_COUNT
                                        ? 1 : -1];
@@ -657,6 +685,11 @@ static int ace_init_line(const char *spec, const char *report_path, int automati
     if (s_req.smart2d)
         fprintf(stderr, "ACE_MODE: smart2d on (2D draws that map one texel to one pixel sample nearest "
                         "above 1x; the frames the game keeps in VRAM change where they do)\n");
+    if (s_req.files)
+        fprintf(stderr, "ACE_MODE: files patch (the game reads the package's bytes in the disc files it "
+                        "names)\n");
+    if (s_req.captions)
+        fprintf(stderr, "ACE_MODE: captions on (your caption file is shown over the game's movies)\n");
     return 1;
 }
 
@@ -848,6 +881,8 @@ void ace_feature_unavailable(AceFeature feature, const char *reason) {
     case ACE_FEATURE_PAD: s_eff.pad = 0; break;
     case ACE_FEATURE_TEXSCALE: s_eff.texscale = 0; break;
     case ACE_FEATURE_SMART2D: s_eff.smart2d = 0; break;
+    case ACE_FEATURE_FILES: s_eff.files = 0; break;
+    case ACE_FEATURE_CAPTIONS: s_eff.captions = 0; break;
     default: break;
     }
     fprintf(stderr, "ACE_MODE: %s unavailable (%s)\n", k_feature_key[feature], s_unavailable[feature]);
@@ -1054,6 +1089,8 @@ size_t ace_feature_words(char *out, size_t cap) {
         used = words_add(out, cap, used, xs);
     }
     if (s_eff.smart2d) used = words_add(out, cap, used, "smart 2D filter");
+    if (s_eff.files) used = words_add(out, cap, used, "patched game files");
+    if (s_eff.captions) used = words_add(out, cap, used, "movie captions");
     if (s_eff.shadow) used = words_add(out, cap, used, "soft shadows");
     if (s_eff.depth) used = words_add(out, cap, used, "32-bit depth");
     if (s_eff.ssaa) used = words_add(out, cap, used, s_eff.ssaa == 4 ? "4x supersampling" : "2x supersampling");
@@ -1846,6 +1883,8 @@ size_t ace_report_json(char *out, size_t cap) {
     /* 0 when the renderer could not give it; the request is in "spec". */
     if (s_req.texscale) ACE_PUT("  \"texscale\": %d,\n", s_eff.texscale);
     if (s_req.smart2d) ACE_PUT("  \"smart2d\": %s,\n", s_eff.smart2d ? "true" : "false");
+    if (s_req.files) ACE_PUT("  \"files\": %s,\n", s_eff.files ? "true" : "false");
+    if (s_req.captions) ACE_PUT("  \"captions\": %s,\n", s_eff.captions ? "true" : "false");
     if (s_req.peak) ACE_PUT("  \"peak\": {\"on\": %s, \"pushes_wide\": %llu, \"frames_wide\": %llu, "
                             "\"frames_limited\": %llu, \"min_gain\": %.4f},\n",
                             s_eff.peak ? "true" : "false", (unsigned long long)s_peak_pushes,
@@ -1982,12 +2021,14 @@ void ace_finish(void) {
                                ACE_HAS_DEPTH, 1, ACE_HAS_SSAA, ACE_HAS_PEAK, ACE_HAS_GLYPHS,
                                ACE_HAS_MIPS, ACE_HAS_TEXPACK,
                                ACE_HAS_PAD, ACE_HAS_SHADOW,
-                               ACE_HAS_TEXSCALE, ACE_HAS_SMART2D };
+                               ACE_HAS_TEXSCALE, ACE_HAS_SMART2D,
+                               ACE_HAS_FILES, ACE_HAS_CAPTIONS };
     const int on[] = { s_eff.af > 0, s_eff.text, s_eff.readout, s_eff.notice,
                        s_eff.wide, s_eff.smooth, s_eff.sas, s_eff.tess, s_eff.stick,
                        s_eff.load, s_eff.cull, s_eff.depth, s_eff.twin, s_eff.ssaa,
                        s_eff.peak, s_eff.glyphs, s_eff.mips, s_eff.texpack,
-                       s_eff.pad, s_eff.shadow, s_eff.texscale, s_eff.smart2d };
+                       s_eff.pad, s_eff.shadow, s_eff.texscale, s_eff.smart2d,
+                       s_eff.files, s_eff.captions };
     (void)sizeof(char[sizeof(has) / sizeof(has[0]) == ACE_FEATURE_COUNT ? 1 : -1]);   /* a compile-time check */
     (void)sizeof(char[sizeof(on) / sizeof(on[0]) == ACE_FEATURE_COUNT ? 1 : -1]);
     for (int f = 0; f < ACE_FEATURE_COUNT; f++) {
@@ -2004,6 +2045,8 @@ void ace_finish(void) {
                 : f == ACE_FEATURE_TEXPACK ? "did not run: only the Vulkan renderer draws texture packs"
                 : f == ACE_FEATURE_TEXSCALE ? "did not run: only the Vulkan renderer scales textures"
                 : f == ACE_FEATURE_SMART2D ? "did not run: only the Vulkan renderer has the smart 2D filter"
+                : f == ACE_FEATURE_FILES ? "did not run: this build's package patches no disc files"
+                : f == ACE_FEATURE_CAPTIONS ? "did not run: no movie with captions in the file was played"
                 : f == ACE_FEATURE_PAD
                 ? "did not run: no update boundary ran (no 60 FPS game logic package, or it is off)"
                 : f == ACE_FEATURE_SHADOW
