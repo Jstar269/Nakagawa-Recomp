@@ -5612,6 +5612,19 @@ static uint64_t tex_xs_idle_bytes(uint64_t now) {
     return s_xs_idle_bytes;
 }
 
+static int tex_retire_collect(void);
+
+/* Whether `need` more bytes fit the budget and `spare` beside it. A texture evicted from the cache
+ * still counts its copy until it is destroyed (tex_entry_free), and a present destroys one step of
+ * them. So when the budget is short, those the GPU has finished with go first, a step at a time, only
+ * until `need` fits (#5937). Nothing waits: one a recording can still sample keeps counting. */
+static int tex_xs_fits(uint64_t need, uint64_t spare) {
+    const uint64_t room = nk_tex_scale_config()->budget_bytes + spare;
+    while (nk_tex_scale_budget_used() + need > room)
+        if (!tex_retire_collect()) return 0;
+    return 1;
+}
+
 /* The budget is short of `need` bytes for entry `keep`'s copy: free idle copies, the longest
  * idle first, until it fits with a quarter of the budget spare, so a change of scene frees many
  * copies at once. A copy bound in the last XS_IDLE_PRESENTS presents is never freed: when the
@@ -5621,8 +5634,8 @@ static uint64_t tex_xs_idle_bytes(uint64_t now) {
  * drain of 100 to 200 ms after a scene load at a high render scale. Returns 1 when `need` fits. */
 static int tex_xs_reclaim(const TexEnt *keep, uint64_t need) {
     const uint64_t budget = nk_tex_scale_config()->budget_bytes;
-    if (nk_tex_scale_budget_used() + need <= budget) return 1;
     if (need > budget) return 0;
+    if (tex_xs_fits(need, 0u)) return 1;
     const uint64_t now = xs_now();
     uint64_t idle = 0;
     for (int i = 0; i < s_tex_n; i++)
@@ -7754,9 +7767,7 @@ static void tex_xs_retry(TexEnt *e, uint32_t levels) {
         const uint64_t now = xs_now();
         if (e->xs.retry_present == now) return;
         e->xs.retry_present = now;
-        if (!e->xs.factor && nk_tex_scale_budget_used() + tex_xs_need(e) >
-                                 nk_tex_scale_config()->budget_bytes + tex_xs_idle_bytes(now))
-            return;
+        if (!e->xs.factor && !tex_xs_fits(tex_xs_need(e), tex_xs_idle_bytes(now))) return;
     }
     ge_decode_tex_rgba(s_texscratch);
     tex_xs_offer(e, e->hash, levels);
