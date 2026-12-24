@@ -344,6 +344,11 @@ typedef struct {
     char path[NK_MAX_PATH];
     char error[256];
     NkFontImportResult font_result;
+    /* A pick of decrypted program files (#4871), for the files this report names; NULL for the
+       other kinds. */
+    PlayerFontPick *program_files;
+    PlayerInputReport needed;
+    PlayerInputFilesResult program_result;
 } PlayerContentImport;
 
 /* Only the main thread owns the job pointer. The worker owns the stream
@@ -387,6 +392,7 @@ static void content_import_release(PlayerContentImport *job) {
         fprintf(stderr, "[PLAYER] DISC_IMPORT_FAILED: The abandoned copy needs recovery.\n");
     }
     player_font_pick_free(job->fonts);
+    player_font_pick_free(job->program_files);
     free(job->uri);
     free(job);
 }
@@ -424,9 +430,40 @@ static bool content_import_font_document(void *ctx, int step, int steps, const c
                                           error, error_size);
 }
 
+/* A pick of program files (player_input_files_run): one document's name, its copy into the inbox,
+   and the progress over all of them. */
+static bool content_import_program_name(void *ctx, const char *uri, char *name, size_t name_size) {
+    (void)ctx;
+    return player_host_document_name(uri, name, name_size);
+}
+
+static bool content_import_program_file(void *ctx, const char *uri, const char *dest_dir,
+                                        const PlayerStageImportOptions *options, char *error,
+                                        size_t error_size) {
+    (void)ctx;
+    return player_host_import_content_uri(uri, dest_dir, false, *options, NULL, 0u, NULL, NULL, 0u,
+                                          error, error_size);
+}
+
+static void content_import_program_progress(void *ctx, int percent) {
+    SDL_SetAtomicInt(&((PlayerContentImport *)ctx)->percent, percent);
+}
+
 static int SDLCALL content_import_worker(void *ctx) {
     PlayerContentImport *job = (PlayerContentImport *)ctx;
-    if (job->font) {
+    if (job->program_files) {
+        const PlayerInputFilesJob files = {
+            .pick = job->program_files,
+            .needed = &job->needed,
+            .inbox = job->dir,
+            .document_name = content_import_program_name,
+            .copy = content_import_program_file,
+            .cancelled = content_import_cancelled,
+            .progress = content_import_program_progress,
+            .ctx = job,
+        };
+        player_input_files_run(&files, &job->program_result);
+    } else if (job->font) {
         job->ok = player_font_import_documents(job->fonts, content_import_font_document,
                                                content_import_cancelled, job, &job->font_result,
                                                job->error, sizeof(job->error));
@@ -496,6 +533,33 @@ static void content_import_start(PlayerApp *app, const char *uri, PlayerFontPick
     s_content_import = job;
 }
 
+/* The picked program files, copied for the game the page asked for. */
+static void content_import_start_program_files(PlayerApp *app, PlayerFontPick *files) {
+    PlayerInputFilesResult refused = {0};
+    const PlayerInputReport *needed = player_app_input_files_needed(app);
+    PlayerContentImport *job = needed ? (PlayerContentImport *)calloc(1, sizeof(*job)) : NULL;
+    if (job && player_stage_program_inbox(job->dir, sizeof(job->dir))) {
+        job->program_files = files;
+        job->needed = *needed;
+        job->origin = app->active_view;
+        job->wizard_step = app->wizard.step;
+        job->flow_serial = app->content_flow_serial;
+        SDL_SetAtomicInt(&job->percent, -1);
+        job->thread = SDL_CreateThread(content_import_worker, "program-files", job);
+        if (job->thread) {
+            s_content_import = job;
+            return;
+        }
+        job->program_files = NULL;
+    }
+    if (job) content_import_release(job);
+    player_font_pick_free(files);
+    if (!needed) return;
+    fprintf(stderr, "[PLAYER] The copy of the chosen program files could not start.\n");
+    snprintf(refused.note, sizeof(refused.note), "%s", NK_UI_STR(INPUT_FILES_NOT_STARTED));
+    player_app_input_files_done(app, &refused, true);
+}
+
 static void content_import_shutdown(void) {
     PlayerContentImport *job = s_content_import;
     if (!job) return;
@@ -563,7 +627,11 @@ static void content_import_poll(PlayerApp *app) {
     SDL_WaitThread(job->thread, NULL);
     s_content_import = NULL;
     player_app_content_import_end(app, cancel);
-    if (current && !content_import_cancelled(job)) {
+    if (job->program_files) {
+        printf("[PLAYER] Chosen program files: %d of %d added%s.\n", job->program_result.placed,
+               job->program_files->picked, job->program_result.stopped ? ", stopped" : "");
+        player_app_input_files_done(app, &job->program_result, current);
+    } else if (current && !content_import_cancelled(job)) {
         if (job->font) {
             player_ui_test_report_pick_taken("fonts");
             (void)player_app_note_font_import(app, job->ok ? &job->font_result : NULL, job->error);
@@ -968,6 +1036,68 @@ static unsigned player_begin_android_file_pick(PlayerApp *app, const PlayerUiNk 
 static void trigger_android_file_picker(SDL_Window *window, PlayerApp *app, unsigned serial) {
     player_host_show_picker(PLAYER_HOST_PICK_ANDROID_FILE, window, player_picker_start(app),
                             on_android_file_dialog_callback, (void *)(uintptr_t)serial);
+}
+
+/* Choose files (#4871): Android's picker of several files, for the decrypted program files a game
+   needs. The request's number is the dialog's userdata and comes back with the whole list, as one
+   PlayerPickReply. */
+static PlayerPickReply s_input_files_reply;
+static SDL_SpinLock s_input_files_reply_lock;
+
+static void SDLCALL on_input_files_dialog_callback(void *userdata, const char *const *filelist,
+                                                   int filter) {
+    const unsigned serial = (unsigned)(uintptr_t)userdata;
+    const char *error = !filelist ? SDL_GetError() : NULL;
+    PlayerFontPick *files = filelist && filelist[0] ? player_font_pick_from_list(filelist) : NULL;
+    bool kept;
+    (void)filter;
+    SDL_LockSpinlock(&s_input_files_reply_lock);
+    if (files) {
+        kept = player_pick_reply_put_files(&s_input_files_reply, serial, files);
+    } else if (filelist && !filelist[0]) {
+        kept = player_pick_reply_put(&s_input_files_reply, serial, PLAYER_PICK_REPLY_CANCELLED, NULL);
+    } else {
+        kept = player_pick_reply_put(&s_input_files_reply, serial, PLAYER_PICK_REPLY_FAILED,
+                                     error ? error : "Out of memory retaining the picked files.");
+    }
+    SDL_UnlockSpinlock(&s_input_files_reply_lock);
+    if (!kept) {
+        player_font_pick_free(files);
+        fprintf(stderr, "[PLAYER] PICK_DROPPED: a late program file picker reply was not used (a "
+                        "newer request replaced it).\n");
+    }
+}
+
+static unsigned player_begin_input_files_pick(PlayerApp *app, const PlayerUiNk *ui) {
+    unsigned serial = player_app_pick_begin(app, PLAYER_PICK_INPUT_FILES, player_ui_nk_nav_serial(ui));
+    SDL_LockSpinlock(&s_input_files_reply_lock);
+    const bool older = player_pick_reply_begin(&s_input_files_reply, serial);
+    SDL_UnlockSpinlock(&s_input_files_reply_lock);
+    if (older) player_app_pick_dropped(app, PLAYER_PICK_INPUT_FILES, "a newer request replaced it");
+    return serial;
+}
+
+static void player_take_input_files_pick(PlayerApp *app, unsigned nav_serial) {
+    char text[NK_MAX_PATH];
+    unsigned serial = 0u;
+    if (s_content_import) return;
+    SDL_LockSpinlock(&s_input_files_reply_lock);
+    const PlayerPickReplyState state = player_pick_reply_take(&s_input_files_reply, &serial, text,
+                                                              sizeof(text));
+    PlayerFontPick *files = player_pick_reply_take_files(&s_input_files_reply);
+    SDL_UnlockSpinlock(&s_input_files_reply_lock);
+    if (state == PLAYER_PICK_REPLY_NONE) return;
+    if (!player_app_pick_accept(app, PLAYER_PICK_INPUT_FILES, serial, nav_serial)) {
+        player_font_pick_free(files);
+    } else if (files) {
+        content_import_start_program_files(app, files);
+    } else if (state == PLAYER_PICK_REPLY_FAILED) {
+        fprintf(stderr, "[PLAYER] The file picker could not open: %s\n", text);
+        player_app_set_error_with_details(
+            app, "DISC_PICKER_FAILED", NK_UI_STR(ANDROID_FILE_PICKER_TITLE),
+            NK_UI_STR(ANDROID_FILE_PICKER_BODY), text, "Back",
+            app->active_view == VIEW_ERROR ? VIEW_LIBRARY : app->active_view);
+    }
 }
 
 typedef struct {
@@ -1832,6 +1962,9 @@ static void player_ui_wizard_apply(PlayerApp *app, PlayerUiWizardOp op) {
         case PLAYER_UI_WIZARD_OPEN_INPUT_FOLDER:
             player_ui_open_inspected_input_folder(app);
             break;
+        case PLAYER_UI_WIZARD_CHOOSE_FILES:
+            (void)player_app_input_files_ask(app, -1);
+            break;
         case PLAYER_UI_WIZARD_NEXT:
             player_app_wizard_next(app);
             break;
@@ -2000,6 +2133,9 @@ static void player_ui_disc_apply(PlayerApp *app, PlayerUiDiscOp op) {
             break;
         case PLAYER_UI_DISC_OPEN_FOLDER:
             player_ui_open_inspected_input_folder(app);
+            break;
+        case PLAYER_UI_DISC_CHOOSE_FILES:
+            (void)player_app_input_files_ask(app, -1);
             break;
         case PLAYER_UI_DISC_NONE:
         default:
@@ -3551,6 +3687,7 @@ static bool player_ui_action_names_game(const PlayerUiAction *action) {
         case PLAYER_UI_ACTION_REPORT_PROBLEM:
         case PLAYER_UI_ACTION_CHECK_INPUT_AGAIN:
         case PLAYER_UI_ACTION_OPEN_BUILD_INPUT_FOLDER:
+        case PLAYER_UI_ACTION_CHOOSE_INPUT_FILES:
         case PLAYER_UI_ACTION_CHOOSE_ANDROID_FILE:
         case PLAYER_UI_ACTION_REPLACE_ANDROID_PACKAGE:
         case PLAYER_UI_ACTION_HIDE_FONT_NOTE:
@@ -3735,6 +3872,10 @@ static void player_ui_nk_apply_action(PlayerRun *run, PlayerApp *app,
             player_dev_log_add(app, "build preflight", "check again: %s",
                                passed ? "input checks passed" : "still waiting for files");
         }
+        return;
+    }
+    if (action->kind == PLAYER_UI_ACTION_CHOOSE_INPUT_FILES) {
+        (void)player_app_input_files_ask(app, (int)action->title_index);
         return;
     }
     if (action->kind == PLAYER_UI_ACTION_CHOOSE_ANDROID_FILE) {
@@ -9948,6 +10089,27 @@ static void player_frame_requests(PlayerRun *run) {
         }
     }
     player_take_android_file_pick(app, player_ui_nk_nav_serial(run->next_ui));
+    if (app->input_files.request_picker) {
+        if (!player_ui_test_active(&run->ui_test)) {
+            app->input_files.request_picker = false;
+            player_host_show_picker(
+                PLAYER_HOST_PICK_INPUT_FILES, run->window, player_picker_start(app),
+                on_input_files_dialog_callback,
+                (void *)(uintptr_t)player_begin_input_files_pick(app, run->next_ui));
+        } else {
+            /* The UI test's PICK_FILES answers it, through the same hand-off. */
+            static unsigned s_test_input_files_serial;
+            if (!s_test_input_files_serial) {
+                s_test_input_files_serial = player_begin_input_files_pick(app, run->next_ui);
+            }
+            if (player_ui_test_answer_picker(on_input_files_dialog_callback,
+                                             (void *)(uintptr_t)s_test_input_files_serial)) {
+                app->input_files.request_picker = false;
+                s_test_input_files_serial = 0u;
+            }
+        }
+    }
+    player_take_input_files_pick(app, player_ui_nk_nav_serial(run->next_ui));
     android_file_poll(app, player_ui_nk_nav_serial(run->next_ui));
     if (app->request_texpack_folder_picker) {
         if (!player_ui_test_active(&run->ui_test)) {

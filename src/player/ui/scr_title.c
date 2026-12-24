@@ -1099,6 +1099,7 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                                     PLAYER_UI_PRIMARY_NONE);
                 }
             }
+            scr_input_note(ui, model->input_note, width - 2.0f * gutter - NK_UI_DETAIL_GAP - aside);
             if (scr_input_guide_present(&model->input_guide)) {
                 /* The build waits for decrypted copies from the user's disc
                    (#308): which files, where they go, and a check that runs
@@ -1120,6 +1121,13 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                         result = action(PLAYER_UI_ACTION_OPEN_BUILD_INPUT_FOLDER,
                                         model->title_index, PLAYER_UI_PRIMARY_NONE);
                     }
+                    /* Not while the files are copied: that line has their Cancel. */
+                    if (model->input_guide.choose_files && model->import_line == NULL &&
+                        nk_ui_button(ui, PLAYER_UI_ID_TITLE_CHOOSE_INPUT,
+                                     NK_UI_STR(FLOW_INPUT_CHOOSE_FILES), 0u)) {
+                        result = action(PLAYER_UI_ACTION_CHOOSE_INPUT_FILES,
+                                        model->title_index, PLAYER_UI_PRIMARY_NONE);
+                    }
                     nk_ui_end_container(ui);
                 }
             } else if (title->build_preflight_message != NULL &&
@@ -1127,7 +1135,8 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                 nk_ui_text_role(ui, TITLE_ID_BUILD_PREFLIGHT,
                                 title->build_preflight_message,
                                 NK_UI_TYPE_BODY_S, theme->error);
-                if (title->build_preflight_folder != NULL &&
+                /* An Android app's folder opens nowhere (#4871). */
+                if (model->host != NK_HOST_ANDROID && title->build_preflight_folder != NULL &&
                     title->build_preflight_folder[0] != '\0' &&
                     nk_ui_button(ui, TITLE_ID_BUILD_FOLDER, NK_UI_STR(TITLE_OPEN_FOLDER), 0u)) {
                     result = action(PLAYER_UI_ACTION_OPEN_BUILD_INPUT_FOLDER,

@@ -192,6 +192,8 @@ typedef enum {
     PLAYER_UI_ACTION_BUILD_FOR_ANDROID, /* the title page's Build for Android (#3956) */
     PLAYER_UI_ACTION_ANDROID,           /* a Build for Android dialog control; .primary carries
                                            the op (PlayerUiAndroidOp) */
+    PLAYER_UI_ACTION_CHOOSE_INPUT_FILES, /* the title page's Choose files, for the decrypted files
+                                            .title_index's build waits for (#4871) */
     PLAYER_UI_ACTION_CANCEL_IMPORT,     /* the copied file's line: Cancel copying (#4917) */
     PLAYER_UI_ACTION_FONT_NOTE_CHOOSE_FONTS /* the title page's font note on a device that is
                                                not a PC: Choose font files, which opens
@@ -348,6 +350,7 @@ typedef struct {
     size_t file_count;
     const char *summary;  /* "1 of 3 files ready" and how many are not listed */
     const char *folder;   /* where the files go; NULL or empty hides Open folder */
+    bool choose_files;    /* Android: Choose files instead of a folder to put them in (#4871) */
 } PlayerUiInputGuide;
 
 typedef struct {
@@ -554,7 +557,8 @@ typedef enum {
     PLAYER_UI_WIZARD_SKIP_OPTIONS,       /* both off, on to the game step */
     PLAYER_UI_WIZARD_PSP_FONTS,          /* find a connected PSP's copied fonts and import them */
     PLAYER_UI_WIZARD_CHECK_AGAIN,        /* check the same disc again, with no new import */
-    PLAYER_UI_WIZARD_OPEN_INPUT_FOLDER   /* open the folder the disc's files go in */
+    PLAYER_UI_WIZARD_OPEN_INPUT_FOLDER,  /* open the folder the disc's files go in */
+    PLAYER_UI_WIZARD_CHOOSE_FILES        /* Android: choose those files instead (#4871) */
 } PlayerUiWizardOp;
 
 /* One row of a disc's checks, in plain words (player_preflight_label and
@@ -637,6 +641,8 @@ typedef struct {
     /* Verify, blocked: the files the disc needs (#308). With files, the step
        offers Check again and Open folder instead of only choosing another disc. */
     PlayerUiInputGuide input_guide;
+    /* What the last pick of the game's own files left out (#4871), or NULL. */
+    const char *input_note;
     NkHostKind host;                /* as PlayerUiLibraryModel.host */
     bool build_unavailable;         /* independent of the device wording */
 } PlayerUiWizardModel;
@@ -660,7 +666,8 @@ typedef enum {
     PLAYER_UI_DISC_BACK,            /* back to the library, nothing added */
     PLAYER_UI_DISC_CHOOSE_ANOTHER,  /* open the file picker */
     PLAYER_UI_DISC_CHECK_AGAIN,     /* check the same disc again, with no new import */
-    PLAYER_UI_DISC_OPEN_FOLDER      /* open the folder the disc's files go in */
+    PLAYER_UI_DISC_OPEN_FOLDER,     /* open the folder the disc's files go in */
+    PLAYER_UI_DISC_CHOOSE_FILES     /* Android: choose those files instead (#4871) */
 } PlayerUiDiscOp;
 
 #define PLAYER_UI_DISC_CHECKS 10u
@@ -684,6 +691,8 @@ typedef struct {
     /* Blocked: the files the disc needs (#308). With files, the card offers
        Check again and Open folder instead of only choosing another disc. */
     PlayerUiInputGuide input_guide;
+    /* What the last pick of the game's own files left out (#4871), or NULL. */
+    const char *input_note;
     /* Not every PSP font is the user's own: a card that offers Add to library has one
        line pointing to Settings, PSP fonts (#4031). */
     bool fonts_hint;
@@ -1472,6 +1481,8 @@ typedef struct {
     /* The files the title's package build still waits for, with Check again
        and Open folder (#308); file_count 0 when it waits for none. */
     PlayerUiInputGuide input_guide;
+    /* What the last pick of the game's own files left out (#4871), or NULL. */
+    const char *input_note;
     NkHostKind host;        /* as PlayerUiLibraryModel.host */
     bool build_unavailable;
     /* The game has a compatibility record and its rating is Won't boot. An unrecorded game
@@ -1524,6 +1535,7 @@ enum {
     PLAYER_UI_ID_WIZARD_DEVELOPER = 0x4308u,
     PLAYER_UI_ID_WIZARD_OPEN_FOLDER = 0x4309u,
     PLAYER_UI_ID_WIZARD_PSP_FONTS = 0x430Au,
+    PLAYER_UI_ID_WIZARD_CHOOSE_FILES = 0x430Bu,
     PLAYER_UI_ID_LIBRARY_ITEM_BASE = 0x10000u,       /* + the title's index, up to NK_MAX_GAMES */
     PLAYER_UI_ID_TITLE_BACK = 0x2001u,
     PLAYER_UI_ID_TITLE_PRIMARY = 0x2002u,
@@ -1571,6 +1583,7 @@ enum {
     PLAYER_UI_ID_STEAM_ACCOUNT_BASE = 0x4450u,      /* + the account's row, up to 16 */
     PLAYER_UI_ID_TITLE_ANDROID = 0x2024u,           /* Build for Android (#3956) */
     PLAYER_UI_ID_TITLE_ANDROID_FILE = 0x2025u,      /* Choose exported file (#4212) */
+    PLAYER_UI_ID_TITLE_CHOOSE_INPUT = 0x2026u,      /* Choose files (#4871) */
     PLAYER_UI_ID_TITLE_INBOX_REPLACE = 0x2030u,     /* the inbox notice's Replace and play (#4498) */
     PLAYER_UI_ID_ANDROID_CHOOSE = 0x4481u,
     PLAYER_UI_ID_ANDROID_BUILD = 0x4482u,
@@ -1599,6 +1612,7 @@ enum {
     PLAYER_UI_ID_DISC_PRIMARY = 0x4801u,
     PLAYER_UI_ID_DISC_SECOND = 0x4802u,
     PLAYER_UI_ID_DISC_OPEN_FOLDER = 0x4803u,
+    PLAYER_UI_ID_DISC_CHOOSE_FILES = 0x4805u,
     PLAYER_UI_ID_IMPORT_CANCEL = 0x4804u,            /* Cancel copying, on every page (#4917) */
     PLAYER_UI_ID_DISC_VERIFY_BASE = 0x4900u,         /* reserved: disc verification's controls */
     PLAYER_UI_ID_SETTINGS_RESOLUTION = 0x4501u,

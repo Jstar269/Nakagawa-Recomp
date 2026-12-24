@@ -12790,6 +12790,49 @@ class NativePlayerUiTests(unittest.TestCase):
                     self.assertEqual((frames[-1]["next_route"], frames[-1]["selected_disc"]),
                                      expected, run["stderr"])
 
+    def test_choose_files_adds_the_games_own_files_and_checks_the_disc_again(self) -> None:
+        """#4871: on Android the card of a disc that needs decrypted files has Choose files. The
+        files picked are copied in, the disc is checked again by itself and can be added; a file
+        nobody asked for is left out and named, and no log line shows a document's address. An
+        answer that comes after the card was left is dropped.
+        Failing before: the card had Open folder, which leads nowhere on Android."""
+        sys.path.insert(0, str(ROOT / "tools"))
+        from test_iso_parity import (build_plain_mips_elf, build_psp_container,
+                                     create_test_iso_with_executables)
+
+        with tempfile.TemporaryDirectory(prefix=".picked-document-", dir=ROOT) as tmp:
+            scratch = Path(tmp)
+            create_test_iso_with_executables(scratch / "game.iso", build_psp_container(),
+                                             disc_id="ULUS99998", title="Needs Files")
+            (scratch / "eboot.ELF").write_bytes(build_plain_mips_elf())
+            (scratch / "notes.txt").write_bytes(b"synthetic")
+            ask = ("WAIT_MS=1000", "KEY_O", "PICK_FILE=content://nk.test/document/game.iso",
+                   "WAIT_VIEW=experimental,15000", "WAIT_LAID_OUT=5000", "KEY_RIGHT", "WAIT_MS=100",
+                   "KEY_RETURN", "WAIT_MS=200")
+            answer = ("PICK_FILES=content://nk.test/document/eboot.ELF|"
+                      "content://nk.test/document/notes.txt")
+            added, late = (self.run_player(
+                "library", (*ask, *steps, "WAIT_MS=1000", "WAIT_LAID_OUT=5000"),
+                wait_background=True, library_titles=1, timeout=120.0,
+                env_extra=self.content_env(scratch)) for steps in ((answer,), ("KEY_ESCAPE", answer)))
+        texts = self.page_texts(added)
+        guide = [text for text in texts if "NEEDS YOUR FILES" in text.upper()]
+        self.assertTrue(guide, texts[-1])
+        self.assertIn("CHOOSE FILES", guide[0].upper())
+        self.assertNotIn("OPEN FOLDER", guide[0].upper())
+        self.assertNotIn("decrypted" + os.sep, guide[0])
+        self.assertIn("ADD TO LIBRARY", texts[-1].upper())
+        self.assertIn("Not on the list, so left out: notes.txt.", texts[-1])
+        frames = added["frames"]
+        assert isinstance(frames, list)
+        self.assertEqual((frames[-1]["view"], frames[-1]["input_class"]),
+                         ("experimental", "decrypted-retail"))
+        self.assertIn("[PLAYER] Chosen program files: 1 of 2 added.", str(added["stdout"]))
+        self.assertNotIn("content://", str(added["stdout"]) + str(added["stderr"]))
+        self.assertIn("PICK_DROPPED: a late program file picker reply was not used",
+                      str(late["stderr"]))
+        self.assertNotIn("Chosen program files", str(late["stdout"]))
+
     # The title page's ENHANCEMENTS card (player_ui_nk.h), as the frame records print them.
     TITLE_PLAY_MODE = str(0x200A)
     TITLE_PLAY_OPTIONS = str(0x200B)

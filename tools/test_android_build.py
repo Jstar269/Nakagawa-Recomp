@@ -1467,8 +1467,13 @@ class AndroidAppContractTests(unittest.TestCase):
         self.assertIn("player_host_import_content_uri(", worker)
         self.assertIn("player_font_import_documents(job->fonts, content_import_font_document,", worker)
         self.assertIn("player_host_import_content_uri(", document)
-        # The third caller is the exported-file job (#4212): one private copy, unpacked by the consume step.
-        self.assertEqual(source.count("player_host_import_content_uri("), 3)
+        # A pick of program files (#4871) is copied by the same worker, through this callback.
+        program = source.split("static bool content_import_program_file(", 1)[1].split("\n}", 1)[0]
+        self.assertIn("player_host_import_content_uri(", program)
+        self.assertIn(".copy = content_import_program_file,", worker)
+        self.assertEqual(source.count("content_import_program_file"), 2)
+        # The other caller is the exported-file job (#4212): one private copy, unpacked by the consume step.
+        self.assertEqual(source.count("player_host_import_content_uri("), 4)
 
     def test_the_launcher_opens_no_file_from_its_start(self) -> None:
         """SDLActivity.onCreate (SDL3 3.4.22) hands the path of the start intent's data to

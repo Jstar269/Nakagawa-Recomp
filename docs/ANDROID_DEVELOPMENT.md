@@ -30,9 +30,15 @@ title screen measured ran at about 12 frames per second; gameplay speed remains 
    and then checks the disc. Check the title and disc ID, then choose **Add to library** if offered: the
    game's page opens. Let any copying finish. A supported disc that is ready to
    add shows **Game found**. An untested disc can show **Not tested yet** and still offer **Add to library**.
-   If the card shows **Needs your files**, that disc cannot be added on Android yet because its folder is
-   inside the app's private storage ([#4871](https://github.com/Jstar269/nakagawa-recomp/issues/4871)). A
-   matching title or disc ID is not evidence that two different revisions of the image match.
+   If the card shows **Needs your files**, Nakagawa couldn't decrypt some of the disc's program files. Put
+   decrypted copies made from your own disc on the handheld, under the names the card lists (upper or lower
+   case doesn't matter), choose **Choose files** and pick them, several at once if you like. The app copies
+   them into the game's private folder and checks the disc again by itself; when nothing is missing, the card
+   offers **Add to library**. The card names what it left out: a file it didn't ask for, one that isn't a
+   working decrypted file, or two files with the same name. It lists at most eight files, so a disc that needs
+   more takes more than one pick. A good file already in the folder stays. This was tested on a PC with
+   Android's screens, not on a device yet. A matching title or disc ID is not evidence that two different
+   revisions of the image match.
 
    Until the package is copied over, the game's page on Android shows no build button and instead tells you to
    build for Android on a computer and copy the package to the device. Build the package on your PC in step 3 and

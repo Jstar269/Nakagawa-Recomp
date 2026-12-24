@@ -31,7 +31,8 @@ typedef enum {
     PLAYER_HOST_PICK_TEXPACK,   /* a title's texture pack: its folder, a folder picker */
     PLAYER_HOST_PICK_CHEAT_DB,  /* one CWCheat database */
     PLAYER_HOST_PICK_APK,       /* Build for Android (#3956): the Nakagawa APK; one file */
-    PLAYER_HOST_PICK_ANDROID_FILE /* an Android game's exported file (#4212); one file */
+    PLAYER_HOST_PICK_ANDROID_FILE, /* an Android game's exported file (#4212); one file */
+    PLAYER_HOST_PICK_INPUT_FILES   /* a game's own decrypted files (#4871); any number */
 } PlayerHostPick;
 
 /* Show the host's open-file picker for `what` (the folder picker for a save),
@@ -106,6 +107,9 @@ bool player_host_import_content_uri(const char *uri, const char *dest_dir, bool 
                                     char *out_path, size_t out_path_size, char out_sha256[65],
                                     char *out_name, size_t out_name_size,
                                     char *error, size_t error_size);
+
+/* The name player_host_import_content_uri would copy the document under, without opening it. */
+bool player_host_document_name(const char *uri, char *name, size_t name_size);
 
 /* A package build started, moved or ended (#5103; package_builder_host_state says what each
  * value is). Android keeps the build going in a foreground service, with a partial wake lock,

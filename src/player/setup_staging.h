@@ -148,6 +148,8 @@ void player_stage_document_label(const char *display_name, char *out, size_t out
 #ifdef NK_PLAYER_STATE_TEST_SEAMS
 /* Refuse the selected sync in the import's file-then-directory sequence. */
 void player_stage_import_test_fail_sync(unsigned nth);
+/* The next copy finds the disk full when it writes its last bytes out. */
+void player_stage_import_test_fill_disk(void);
 #endif
 
 /* Only direct, app-owned imports qualify. External originals and nested paths
@@ -161,6 +163,10 @@ typedef struct PlayerStageImportLease PlayerStageImportLease;
  * excludes recovery by another launcher until it is released. */
 bool player_stage_finish_import(PlayerStageImportLease *lease, bool committed);
 bool player_stage_recover_imports(const char *library_path);
+/* <app data>/imports/program-files: where a picked decrypted program file (#4871) is copied to and
+ * checked before it moves to its game's folder. player_stage_recover_imports empties it, so a copy
+ * a killed app left there does not stay. */
+bool player_stage_program_inbox(char *out, size_t out_size);
 #ifdef NK_PLAYER_STATE_TEST_SEAMS
 void player_stage_test_crash_import(PlayerStageImportLease *lease);
 #endif
@@ -176,8 +182,8 @@ typedef struct {
     const char *library_path;
     bool (*cancelled)(void *ctx);
     void (*progress)(void *ctx, uint64_t copied, int64_t expected);
-    /* For the dedicated font inbox: process exactly this file under the
-     * import lock, then remove the temporary copy. */
+    /* For an inbox of its own (fonts, program files): process exactly this file
+     * under the import lock, then remove the temporary copy unless it was moved. */
     bool (*consume)(void *ctx, const char *path, const char *name, char *error, size_t error_size);
     void *callback_ctx;
 } PlayerStageImportOptions;

@@ -320,6 +320,10 @@ PlayerUiAction player_ui_screen_wizard(NkUi *ui, const PlayerUiWizardModel *mode
             }
             /* A guided step says it in the guide itself. */
             if (!guided) wizard_text(ui, 2u, note, NK_UI_TYPE_BODY_S, note_tone);
+            scr_input_note(ui, model->input_note, inner - 32.0f);
+            if (scr_import_line(ui, model->import_line, inner - 32.0f)) {
+                result = action(PLAYER_UI_ACTION_CANCEL_IMPORT, 0u, PLAYER_UI_PRIMARY_NONE);
+            }
             if (blocked && !model->extracting && !guided) {
                 wizard_text(ui, 6u, model->blocked_reason, NK_UI_TYPE_BODY_S, theme->paper);
             }
@@ -409,7 +413,16 @@ PlayerUiAction player_ui_screen_wizard(NkUi *ui, const PlayerUiWizardModel *mode
                  PLAYER_UI_WIZARD_CHOOSE_DIFFERENT},
                 {PLAYER_UI_ID_WIZARD_CANCEL, NK_UI_STR(WIZARD_CANCEL), 0u, PLAYER_UI_WIZARD_CANCEL}
             };
-            if (model->input_guide.folder != NULL && model->input_guide.folder[0] != '\0') {
+            /* Android chooses the files (#4871), but not while they are copied: that line has their
+               Cancel. */
+            const bool choose_files = model->input_guide.choose_files && model->import_line == NULL;
+            if (choose_files) {
+                buttons[1].id = PLAYER_UI_ID_WIZARD_CHOOSE_FILES;
+                buttons[1].label = NK_UI_STR(FLOW_INPUT_CHOOSE_FILES);
+                buttons[1].op = PLAYER_UI_WIZARD_CHOOSE_FILES;
+            }
+            if (choose_files ||
+                (model->input_guide.folder != NULL && model->input_guide.folder[0] != '\0')) {
                 wizard_buttons(ui, WIZ_ID_BUTTONS, buttons, 4u, &result);
             } else {
                 buttons[1] = buttons[2];

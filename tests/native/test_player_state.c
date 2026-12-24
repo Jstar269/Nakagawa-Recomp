@@ -21809,6 +21809,267 @@ static void test_input_classification_and_check_again(void) {
     printf("[PLAYER_STATE_TEST] input classification and check again PASSED\n");
 }
 
+/* A pick of decrypted program files (#4871): documents by name with their bytes, copied through the
+   importer Android's route uses. */
+typedef struct {
+    const char *name;             /* what the provider reports; NULL: it gives none */
+    const unsigned char *bytes;
+    size_t len;
+} InputPickDocument;
+
+typedef struct {
+    const InputPickDocument *documents;
+    size_t pos;                   /* the running copy's read position */
+    const InputPickDocument *reading;
+    unsigned copies;              /* documents that were copied at all */
+    unsigned stop_at_copy;        /* cancelled once this copy's bytes were read; 0 never */
+    bool cancelled;
+    int percent;
+    const char *swap_name;        /* the name the provider gives the second time */
+} InputPickTest;
+
+static const InputPickDocument *input_pick_document(const InputPickTest *test, const char *uri) {
+    return &test->documents[strtoul(strrchr(uri, '/') + 1, NULL, 10)];
+}
+
+static bool input_pick_test_name(void *ctx, const char *uri, char *name, size_t size) {
+    const InputPickDocument *document = input_pick_document((InputPickTest *)ctx, uri);
+    if (!document->name) return false;
+    snprintf(name, size, "%s", document->name);
+    return true;
+}
+
+static ptrdiff_t input_pick_test_read(void *ctx, void *buf, size_t cap) {
+    InputPickTest *test = (InputPickTest *)ctx;
+    size_t left = test->reading->len - test->pos;
+    if (left > cap) left = cap;
+    memcpy(buf, test->reading->bytes + test->pos, left);
+    test->pos += left;
+    if (test->copies == test->stop_at_copy) test->cancelled = true;
+    return (ptrdiff_t)left;
+}
+
+static bool input_pick_test_copy(void *ctx, const char *uri, const char *dest_dir,
+                                 const PlayerStageImportOptions *options, char *error,
+                                 size_t error_size) {
+    InputPickTest *test = (InputPickTest *)ctx;
+    test->reading = input_pick_document(test, uri);
+    test->pos = 0u;
+    test->copies++;
+    PlayerStageImportOptions copy = *options;
+    copy.expected_bytes = (int64_t)test->reading->len;
+    return player_stage_import_stream_verified(
+        input_pick_test_read, test, dest_dir,
+        test->swap_name ? test->swap_name : test->reading->name, &copy, NULL, 0u, NULL, error,
+        error_size);
+}
+
+static bool input_pick_test_cancelled(void *ctx) { return ((InputPickTest *)ctx)->cancelled; }
+static void input_pick_test_progress(void *ctx, int percent) {
+    assert(percent >= ((InputPickTest *)ctx)->percent && percent <= 100);
+    ((InputPickTest *)ctx)->percent = percent;
+}
+
+static bool input_pick_count_entry(const char *name, bool is_dir, void *ctx) {
+    if (!is_dir && strcmp(name, ".import.lock") != 0) ++*(size_t *)ctx;
+    return true;
+}
+
+static size_t input_pick_files_in(const char *folder) {
+    size_t count = 0u;
+    if (!nk_platform_path_missing(folder)) {
+        assert(nk_platform_list_dir(folder, input_pick_count_entry, &count));
+    }
+    return count;
+}
+
+/* Runs a pick for the disc being added, then the check that follows it. Whatever happened, no
+   private copy is left in the inbox. */
+static PlayerInputFilesResult input_pick_run(PlayerApp *app, InputPickTest *test, int count) {
+    static char uris[NK_FONT_IMPORT_MAX_FILES + 1][48];
+    const char *list[NK_FONT_IMPORT_MAX_FILES + 2] = { NULL };
+    char inbox[NK_MAX_PATH];
+    PlayerInputFilesResult result;
+    PlayerInputReport needed;
+    for (int i = 0; i < count; i++) {
+        snprintf(uris[i], sizeof(uris[i]), "content://nk.test/document/%d", i);
+        list[i] = uris[i];
+    }
+    PlayerFontPick *pick = player_font_pick_from_list(list);
+    assert(pick && player_stage_program_inbox(inbox, sizeof(inbox)));
+    assert(player_app_input_files_ask(app, -1) && app->input_files.request_picker);
+    app->input_files.request_picker = false;
+    needed = *player_app_input_files_needed(app);
+    const PlayerInputFilesJob job = {
+        .pick = pick, .needed = &needed, .inbox = inbox, .document_name = input_pick_test_name,
+        .copy = input_pick_test_copy, .cancelled = input_pick_test_cancelled,
+        .progress = input_pick_test_progress, .ctx = test,
+    };
+    player_input_files_run(&job, &result);
+    player_font_pick_free(pick);
+    assert(input_pick_files_in(inbox) == 0u);
+    assert(!strstr(result.note, "content:"));
+    player_app_input_files_done(app, &result, true);
+    const char *note = player_app_input_files_note(app, app->inspecting_game.disc_id);
+    assert(result.note[0] ? note && strcmp(note, result.note) == 0 : note == NULL);
+    assert(player_app_input_files_note(app, "TEST99999") == NULL);
+    return result;
+}
+
+static void test_picked_program_files_reach_the_games_folder(void) {
+    const char sep = nk_platform_path_separator();
+    unsigned char eboot[88], other_eboot[88], module[88];
+    static const unsigned char junk[] = "not a program";
+    char iso[NK_MAX_PATH], folder[NK_MAX_PATH], elf[NK_MAX_PATH], lib0[NK_MAX_PATH];
+    char lib1[NK_MAX_PATH], left[NK_MAX_PATH], inbox[NK_MAX_PATH];
+    PlayerApp *app = (PlayerApp *)calloc(1, sizeof(PlayerApp));
+    IsoInspectResult inspected;
+    PlayerInputFilesResult result;
+    assert(app != NULL);
+    build_synthetic_mips_elf(eboot);
+    memcpy(other_eboot, eboot, sizeof(eboot));
+    other_eboot[7] ^= 0x40u;    /* another file, as usable as the first */
+    build_synthetic_guest_prx(module);
+    snprintf(iso, sizeof(iso), "%.200s%cpicked-files.iso", native_test_get_root(), sep);
+    write_input_class_iso(iso, "TEST04871", true, 2);
+    snprintf(app->inspecting_game.disc_id, sizeof(app->inspecting_game.disc_id), "TEST04871");
+    snprintf(app->inspecting_game.title_id, sizeof(app->inspecting_game.title_id),
+             "experimental-test04871");
+    snprintf(app->inspecting_game.iso_path, sizeof(app->inspecting_game.iso_path), "%s", iso);
+    app->inspecting_game.is_experimental = true;
+    app->active_view = VIEW_EXPERIMENTAL_TITLE;
+    assert(!player_app_input_files_ask(app, -1));    /* nothing was checked yet */
+    memset(&inspected, 0, sizeof(inspected));
+    assert(iso_inspect_file(iso, &inspected) && inspected.success);
+    player_app_build_compatibility_preflight(app, true, true, &inspected.executables);
+    expect_input(&app->wizard.preflight.input, PLAYER_INPUT_ENCRYPTED_RETAIL, 3, 0, 3);
+    snprintf(folder, sizeof(folder), "%.400s", app->wizard.preflight.input.folder);
+    snprintf(elf, sizeof(elf), "%.400s%cEBOOT.elf", folder, sep);
+    snprintf(lib0, sizeof(lib0), "%.400s%clib00.prx", folder, sep);
+    snprintf(lib1, sizeof(lib1), "%.400s%clib01.prx", folder, sep);
+    assert(test_remove_tree(folder));
+    /* No second pick, of any kind, while a copy runs. */
+    snprintf(app->content_import_notice, sizeof(app->content_import_notice), "Copying");
+    assert(!player_app_input_files_ask(app, -1));
+    app->content_import_notice[0] = '\0';
+
+    /* A wrong file under the right name, one cut short, and one nobody asked for, which is not
+       even copied: nothing lands, and each is named. */
+    {
+        const InputPickDocument documents[] = {
+            { "EBOOT.elf", junk, sizeof(junk) }, { "lib00.prx", module, 60u },
+            { "holiday.jpg", junk, sizeof(junk) }, { NULL, junk, sizeof(junk) } };
+        InputPickTest test = { .documents = documents };
+        result = input_pick_run(app, &test, 4);
+        assert(result.placed == 0 && !result.stopped && test.copies == 2u);
+        assert(strcmp(result.note, "Not a working decrypted file: EBOOT.elf, lib00.prx. "
+                                   "Not on the list, so left out: holiday.jpg, file 4.") == 0);
+        assert(nk_platform_path_missing(elf) && nk_platform_path_missing(lib0));
+    }
+    /* Two files for one name, letter case aside: neither is taken, the third one is. */
+    {
+        const InputPickDocument documents[] = {
+            { "eboot.ELF", eboot, sizeof(eboot) }, { "EBOOT.elf", other_eboot, sizeof(other_eboot) },
+            { "LIB00.PRX", module, sizeof(module) } };
+        InputPickTest test = { .documents = documents };
+        result = input_pick_run(app, &test, 3);
+        assert(result.placed == 1 && test.copies == 1u && test.percent == 100);
+        assert(strcmp(result.note, "Choose only one file for each name: EBOOT.elf.") == 0);
+        assert(nk_platform_path_missing(elf) && !nk_platform_path_missing(lib0));
+        expect_input(&app->wizard.preflight.input, PLAYER_INPUT_ENCRYPTED_RETAIL, 3, 1, 2);
+        assert(player_preflight_blocking_check(&app->wizard.preflight) != NULL);
+    }
+    /* Stopped while the second file is read: the first stays whole, nothing of the second. */
+    {
+        const InputPickDocument documents[] = {
+            { "lib01.prx", module, sizeof(module) }, { "EBOOT.elf", eboot, sizeof(eboot) } };
+        InputPickTest test = { .documents = documents, .stop_at_copy = 2u };
+        result = input_pick_run(app, &test, 2);
+        assert(result.stopped && result.placed == 1 && !result.note[0]);
+        assert(!nk_platform_path_missing(lib1) && input_pick_files_in(folder) == 2u);
+        expect_input(&app->wizard.preflight.input, PLAYER_INPUT_ENCRYPTED_RETAIL, 3, 2, 1);
+    }
+    /* A full disk says that it is space. */
+    {
+        const InputPickDocument documents[] = { { "EBOOT.elf", eboot, sizeof(eboot) } };
+        InputPickTest test = { .documents = documents };
+        player_stage_import_test_fill_disk();
+        result = input_pick_run(app, &test, 1);
+        assert(result.placed == 0 && nk_platform_path_missing(elf));
+        assert(strcmp(result.note, "Couldn't add EBOOT.elf. Nakagawa could not write the imported "
+                                   "file. Check free space and try again.") == 0);
+    }
+    /* The set: it lands under the name asked for, and the check that follows accepts the disc. */
+    {
+        const InputPickDocument documents[] = {
+            { "eboot.ELF", eboot, sizeof(eboot) }, { "lib00.prx", module, sizeof(module) } };
+        InputPickTest test = { .documents = documents };
+        result = input_pick_run(app, &test, 2);
+        assert(result.placed == 1 && test.copies == 1u);
+        assert(strcmp(result.note, "Not on the list, so left out: lib00.prx.") == 0);
+        assert(input_pick_files_in(folder) == 3u && nk_platform_get_file_size(elf) == 88);
+        expect_input(&app->wizard.preflight.input, PLAYER_INPUT_DECRYPTED_RETAIL, 3, 3, 0);
+        assert(player_preflight_blocking_check(&app->wizard.preflight) == NULL);
+        assert(!player_app_input_files_ask(app, -1));    /* nothing is asked for any more */
+        /* Check again takes the note of the pick before it away. */
+        assert(player_app_recheck_inspected_disc(app));
+        assert(player_app_input_files_note(app, "TEST04871") == NULL);
+    }
+    /* A copy the last check called unusable is replaced. One that is good by now stays. */
+    write_text_file(elf, "broken");
+    assert(!player_app_recheck_inspected_disc(app));
+    assert(app->wizard.preflight.input.files[0].state == PLAYER_INPUT_FILE_UNUSABLE);
+    for (int good = 1; good >= 0; good--) {
+        const InputPickDocument documents[] = { { "EBOOT.elf", other_eboot, sizeof(other_eboot) } };
+        InputPickTest test = { .documents = documents };
+        char want[NK_MAX_PATH];
+        snprintf(want, sizeof(want), "%.400s%cwant.elf", native_test_get_root(), sep);
+        write_binary_file(want, good ? eboot : other_eboot, sizeof(eboot));
+        if (good) write_binary_file(elf, eboot, sizeof(eboot));
+        result = input_pick_run(app, &test, 1);
+        assert(result.placed == !good && !result.note[0]);
+        assert(files_identical(elf, want) && remove(want) == 0);
+        expect_input(&app->wizard.preflight.input, PLAYER_INPUT_DECRYPTED_RETAIL, 3, 3, 0);
+        if (good) {
+            write_text_file(elf, "broken");
+            assert(!player_app_recheck_inspected_disc(app));
+        }
+    }
+    /* A provider that names the file otherwise the second time gets nothing in. */
+    assert(remove(elf) == 0 && !player_app_recheck_inspected_disc(app));
+    {
+        const InputPickDocument documents[] = { { "EBOOT.elf", eboot, sizeof(eboot) } };
+        InputPickTest test = { .documents = documents, .swap_name = "other.elf" };
+        result = input_pick_run(app, &test, 1);
+        assert(result.placed == 0 && nk_platform_path_missing(elf));
+    }
+    /* More than one pick holds: refused whole. */
+    {
+        InputPickDocument documents[NK_FONT_IMPORT_MAX_FILES + 1];
+        InputPickTest test = { .documents = documents };
+        for (int i = 0; i <= NK_FONT_IMPORT_MAX_FILES; i++) {
+            documents[i] = (InputPickDocument){ "EBOOT.elf", eboot, sizeof(eboot) };
+        }
+        result = input_pick_run(app, &test, NK_FONT_IMPORT_MAX_FILES + 1);
+        assert(test.copies == 0u && strcmp(result.note, "Choose 64 files or fewer at a time.") == 0);
+    }
+    /* The pick came back after its page was left: checked by the next look, nothing said. */
+    assert(player_app_input_files_ask(app, -1));
+    snprintf(result.note, sizeof(result.note), "late");
+    app->input_files.note[0] = '\0';
+    player_app_input_files_done(app, &result, false);
+    assert(player_app_input_files_note(app, "TEST04871") == NULL);
+    /* A copy a killed app left in the inbox goes at the next start. */
+    assert(player_stage_program_inbox(inbox, sizeof(inbox)));
+    snprintf(left, sizeof(left), "%.400s%cEBOOT.elf", inbox, sep);
+    write_binary_file(left, eboot, sizeof(eboot));
+    assert(player_stage_recover_imports(NULL) && nk_platform_path_missing(left));
+
+    assert(test_remove_tree(folder) && remove(iso) == 0);
+    free(app);
+    printf("[PLAYER_STATE_TEST] picked program files PASSED\n");
+}
+
 /* Package variants (docs/ENHANCEMENT_CONTRACT.md section 9): the authentic
  * package lives in packages/<disc>, the enhanced build in
  * packages/<disc>-enhanced-<id>. Each entry validates only the variant it names,
@@ -29370,6 +29631,16 @@ static void test_picker_reply_must_match_its_request(void) {
     assert(answered == 6u && strcmp(text, "no dialog") == 0);
     assert(player_pick_reply_put(reply, 6u, PLAYER_PICK_REPLY_CANCELLED, NULL));
     assert(player_pick_reply_take(reply, &answered, text, sizeof(text)) == PLAYER_PICK_REPLY_CANCELLED);
+    /* A picker of several files (#4871): every file, once, under the same rules. */
+    const char *const several[] = { "content://nk.test/document/a", "content://nk.test/document/b", NULL };
+    PlayerFontPick *files = player_font_pick_from_list(several);
+    assert(!player_pick_reply_begin(reply, 7u) && !player_pick_reply_put_files(reply, 6u, files));
+    assert(player_pick_reply_put_files(reply, 7u, files));
+    assert(player_pick_reply_take(reply, &answered, text, sizeof(text)) == PLAYER_PICK_REPLY_PICKED);
+    assert(player_pick_reply_take_files(reply) == files && files->count == 2 && answered == 7u);
+    assert(player_pick_reply_take_files(reply) == NULL);
+    assert(player_pick_reply_put_files(reply, 7u, files));
+    assert(player_pick_reply_begin(reply, 8u) && player_pick_reply_take_files(reply) == NULL);
     free(reply);
 
     /* A reply a newer request displaced is named in the developer log, without its path. */
@@ -43015,6 +43286,7 @@ int main(int argc, char **argv) {
     printf("[PLAYER_STATE_TEST] Subtest 26: program input classification and check again\n");
     fflush(stdout);
     test_input_classification_and_check_again();
+    test_picked_program_files_reach_the_games_folder();
     test_prototype_entry_keeps_its_v1_key();
     test_prototype_expansion_follows_its_entry_key();
     test_prototype_old_key_keeps_its_catalog_entry();

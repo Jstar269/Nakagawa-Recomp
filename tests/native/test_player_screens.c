@@ -483,6 +483,8 @@ static NkHostKind g_notices_host = NK_HOST_WINDOWS;
 /* The window size the game-found and Settings cases lay out for. */
 static float g_flow_width = 1280.0f;
 static float g_flow_height = 800.0f;
+static bool g_flow_choose_files; /* the guide as Android draws it (#4871) */
+static const char *g_flow_input_note;
 static const char *g_flow_import_line; /* a picked file's running copy (#4917) */
 /* The text size flow_case_layout lays a case out at (NkUiViewport.text_size_pct). */
 static int g_flow_text_size_pct = 100;
@@ -565,7 +567,8 @@ static PlayerUiInputGuide guide_fixture(void) {
     guide.files[2] = (PlayerUiInputFile){"lib01.prx", "PSP_GAME/USRDIR/module/lib01.prx", true};
     guide.file_count = 3u;
     guide.summary = "0 of 3 encrypted files ready";
-    guide.folder = k_guide_folder;
+    guide.folder = g_flow_choose_files ? NULL : k_guide_folder;
+    guide.choose_files = g_flow_choose_files;
     return guide;
 }
 
@@ -580,6 +583,7 @@ static PlayerUiAction draw_disc_case(NkUi *ui, FlowCase which) {
     disc.logical_width = g_flow_width;
     disc.logical_height = g_flow_height;
     disc.import_line = g_flow_import_line;
+    disc.input_note = g_flow_input_note;
     switch (which) {
         case FLOW_DISC_CHECKING: disc.kind = PLAYER_UI_DISC_CHECKING; count = 0u; break;
         case FLOW_DISC_SUPPORTED:
@@ -1226,6 +1230,7 @@ static PlayerUiAction draw_wizard_case(NkUi *ui, FlowCase which) {
     wizard.disc_id = "TEST00007";
     wizard.title_name = "Synthetic Showcase Scene";
     wizard.import_line = g_flow_import_line;
+    wizard.input_note = g_flow_input_note;
     switch (which) {
         case FLOW_WIZ_CHOOSE:
             wizard.step = 2;
@@ -4561,13 +4566,63 @@ static void test_input_guides(void) {
     }
 }
 
+/* #4871: Android can't open the folder the files go in, so the guide has Choose files instead of
+   Open folder, no folder path and its own words, wherever it is drawn. While the files are copied
+   the copy's Cancel takes the button's place, and what a pick left out is named. */
+static void test_input_guides_choose_files_on_android(void) {
+    static char dump[CASE_DUMP_CAP];
+    static const FlowCase guided[] = {FLOW_DISC_GUIDED, FLOW_WIZ_GUIDED};
+    PlayerUiTitle title = k_titles[1];
+    PlayerUiTitleModel model;
+    g_flow_choose_files = true;
+    CHECK(disc_op_is(activate_flow_button(PLAYER_UI_ID_DISC_CHOOSE_FILES, FLOW_DISC_GUIDED),
+                     PLAYER_UI_DISC_CHOOSE_FILES), "the disc card's Choose files");
+    CHECK(wizard_op_is(activate_flow_button(PLAYER_UI_ID_WIZARD_CHOOSE_FILES, FLOW_WIZ_GUIDED),
+                       PLAYER_UI_WIZARD_CHOOSE_FILES), "the Verify step's Choose files");
+    for (size_t i = 0u; i < sizeof(guided) / sizeof(guided[0]); ++i) {
+        g_flow_input_note = "Not on the list, so left out: holiday.jpg.";
+        CHECK(flow_case_fits(guided[i], 960, 540, dump, sizeof(dump)) &&
+                  strstr(dump, "\"CHOOSE FILES\"") != NULL && strstr(dump, "\"CHECK AGAIN\"") != NULL,
+              "the card offers Choose files and Check again at 960 x 540");
+        CHECK(dump_flow_case(guided[i], dump, sizeof(dump)) && strstr(dump, "holiday.jpg") != NULL &&
+                  strstr(dump, "Choose decrypted copies") != NULL &&
+                  strstr(dump, "Choose a new copy") != NULL,
+              "the card says to choose the files and names what was left out");
+        CHECK(strstr(dump, "OPEN FOLDER") == NULL && strstr(dump, "folder") == NULL &&
+                  strstr(dump, "TEST00007/decrypted") == NULL, "nothing on the card names a folder");
+        g_flow_input_note = NULL;
+        g_flow_import_line = "Copying the picked file (42%)...";
+        CHECK(dump_flow_case(guided[i], dump, sizeof(dump)) && strstr(dump, "CHOOSE FILES") == NULL &&
+                  strstr(dump, "\"CANCEL COPYING\"") != NULL, "a running copy has Cancel instead");
+        g_flow_import_line = NULL;
+    }
+    title.build_preflight_message = "The game's program is encrypted.";
+    title.build_preflight_folder = k_guide_folder;
+    memset(&model, 0, sizeof(model));
+    model.title = &title;
+    model.title_index = 1u;
+    model.logical_width = 1280.0f;
+    model.logical_height = 800.0f;
+    model.host = NK_HOST_ANDROID;
+    model.input_guide = guide_fixture();
+    CHECK(activate_title_button(PLAYER_UI_ID_TITLE_CHOOSE_INPUT, &model).kind ==
+              PLAYER_UI_ACTION_CHOOSE_INPUT_FILES &&
+              activate_title_button(PLAYER_UI_ID_TITLE_CHOOSE_INPUT, &model).title_index == 1u,
+          "the title page's Choose files is for this title");
+    CHECK(activate_title_button(PLAYER_UI_ID_TITLE_OPEN_INPUT_FOLDER, &model).kind ==
+              PLAYER_UI_ACTION_NONE, "the title page has no Open folder on Android");
+    g_flow_choose_files = false;
+    CHECK(activate_flow_button(PLAYER_UI_ID_DISC_CHOOSE_FILES, FLOW_DISC_GUIDED).kind ==
+              PLAYER_UI_ACTION_NONE, "a desktop card keeps Open folder alone");
+}
+
 /* #4917: a picked file's copy says the same on every page the picker opens from, with a Cancel
    that is never the default focus: a second Enter from the picker must not stop the copy. */
 static void test_picked_file_copy_line(void) {
     static char dump[CASE_DUMP_CAP];
     static const char line[] = "Copying the picked file (42%)...";
     static const FlowCase pages[] = {FLOW_DISC_CHECKING, FLOW_DISC_UNSUPPORTED, FLOW_DISC_BLOCKED,
-                                     FLOW_WIZ_CHOOSE, FLOW_WIZ_CHOSEN};
+                                     FLOW_WIZ_CHOOSE, FLOW_WIZ_CHOSEN, FLOW_WIZ_GUIDED};
     PlayerUiTitle titles[1] = {k_titles[1]};
     PlayerUiLibraryModel library;
     PlayerUiTitleModel title;
@@ -22192,6 +22247,7 @@ int main(int argc, char **argv) {
     test_plain_cards();
     test_disc_cards();
     test_input_guides();
+    test_input_guides_choose_files_on_android();
     test_picked_file_copy_line();
     test_settings_pages();
     test_settings_notice_on_every_page();

@@ -782,6 +782,7 @@ typedef enum {
     PLAYER_PICK_DISC = 0,      /* Add disc, Choose another disc, the wizard's Choose */
     PLAYER_PICK_APK,           /* Build for Android > Choose APK */
     PLAYER_PICK_ANDROID_FILE,  /* an Android game's page > Choose exported file (#4212) */
+    PLAYER_PICK_INPUT_FILES,   /* Choose files, for a disc that needs decrypted files (#4871) */
     PLAYER_PICK_KIND_COUNT
 } PlayerPickKind;
 
@@ -811,7 +812,20 @@ typedef struct {
     PlayerPickReplyState state;
     char path[NK_MAX_PATH];
     char error[256];
+    struct PlayerFontPick *files;  /* PICKED by a picker of several files: every one, owned */
 } PlayerPickReply;
+
+/* The user's own decrypted program files, chosen in Android's file picker (#4871): the disc's
+   folder is inside the app there, where no file manager reaches. The disc card and the wizard's
+   Verify step ask for the disc being added, a game's page for its game; main.c opens the picker
+   and runs player_input_files_run on a worker. */
+typedef struct {
+    bool request_picker;           /* the page asked for the picker; main.c clears it */
+    bool for_title;                /* a library game's, not the disc's being added */
+    PlayerGameIdentity game;       /* the game the request or the running copy is for */
+    char note[512];                /* what the last pick left out and why, for note_disc */
+    char note_disc[NK_MAX_DISC_ID_LEN];
+} PlayerInputFilesPick;
 
 /* Room for a diagnostic that names up to three searched paths plus
  * surrounding guidance (CLI_NOT_FOUND is the longest today). */
@@ -1482,6 +1496,7 @@ struct PlayerApp {
     /* The running copy of a picked file, on every page the picker opens from (#4917):
        "Copying the picked file (42%)...", empty while none runs. The line's Cancel sets
        content_import_cancel_requested, which main.c's job takes. */
+    PlayerInputFilesPick input_files;
     char content_import_notice[96];
     bool content_import_cancel_requested;
     /* Add to library ended: the UI opens this game's page once (player_app_show_added_game). */
@@ -3379,6 +3394,12 @@ bool player_pick_reply_put(PlayerPickReply *reply, unsigned serial, PlayerPickRe
    text copied into `text`. */
 PlayerPickReplyState player_pick_reply_take(PlayerPickReply *reply, unsigned *serial,
                                             char *text, size_t text_size);
+/* The same for a picker of several files: PICKED with every one of them. True: the reply owns
+   `files`; false (a newer request began): the caller still does. */
+bool player_pick_reply_put_files(PlayerPickReply *reply, unsigned serial,
+                                 struct PlayerFontPick *files);
+/* The files of a PICKED reply, now the caller's; under the same lock as the take. */
+struct PlayerFontPick *player_pick_reply_take_files(PlayerPickReply *reply);
 /* The single exported file (#4212). The page's Choose exported file asks for the picker for the
    game at `index` (false: a copy is running, or no such game); main.c then opens the picker, runs
    the job below on a worker and reports each step with the functions after it. */
@@ -3479,11 +3500,11 @@ void player_app_note_disc_font_import(PlayerApp *app, bool ok, const NkPsarFontR
    design. */
 bool player_app_note_font_import(PlayerApp *app, const NkFontImportResult *result, const char *error);
 
-/* One answer of the font picker (#4031), held whole until the main thread takes it: every
+/* One answer of a picker of several files (the fonts, #4031, and program files, #4871), held whole until the main thread takes it: every
    path or content:// document it returned, in order. picked is how many it returned; count
    how many are held, at most NK_FONT_IMPORT_MAX_FILES. One allocation; free it with
    player_font_pick_free. */
-typedef struct {
+typedef struct PlayerFontPick {
     int picked;
     int count;
     char *paths[NK_FONT_IMPORT_MAX_FILES];
@@ -3522,6 +3543,50 @@ typedef bool (*PlayerFontDocumentImportFn)(void *ctx, int step, int steps, const
 bool player_font_import_documents(const PlayerFontPick *pick, PlayerFontDocumentImportFn import_one,
                                   bool (*cancelled)(void *ctx), void *ctx,
                                   NkFontImportResult *merged, char *error, size_t error_size);
+/* The largest decrypted program file the player reads (the disc's checks and a pick). */
+#define PLAYER_PROGRAM_FILE_MAX_BYTES (512ull * 1024ull * 1024ull)
+
+/* One pick of decrypted program files for one game. `document_name` gives a document's file name
+   without reading it; `copy` copies it into `inbox` under the options it is given
+   (player_host_import_content_uri), which delete the private copy or let it be moved. */
+typedef struct {
+    const PlayerFontPick *pick;
+    const PlayerInputReport *needed;  /* the files the last check asked for, and their folder */
+    const char *inbox;                /* player_stage_program_inbox */
+    bool (*document_name)(void *ctx, const char *uri, char *name, size_t name_size);
+    bool (*copy)(void *ctx, const char *uri, const char *dest_dir,
+                 const PlayerStageImportOptions *options, char *error, size_t error_size);
+    bool (*cancelled)(void *ctx);               /* optional */
+    void (*progress)(void *ctx, int percent);   /* optional: over every copy, -1 unknown */
+    void *ctx;
+} PlayerInputFilesJob;
+
+typedef struct {
+    int placed;        /* files moved into the game's folder */
+    bool stopped;      /* cancelled before the last one */
+    char note[512];    /* what was left out and why, in sentences; empty when nothing was */
+} PlayerInputFilesResult;
+
+/* Puts the picked files the check asked for into the game's folder, each under the name it was
+   asked for by, letter case aside. A file that nothing asked for is not even copied. Each other
+   one is copied into the inbox, checked there as the disc check does, and moved into place whole.
+   It replaces only a copy the last check called unusable and that still is. Two picks for one name
+   are both left out. A stop or a full disk leaves the files already placed, and no part of
+   another. The note names what was left out by file name, never by document address. */
+void player_input_files_run(const PlayerInputFilesJob *job, PlayerInputFilesResult *result);
+
+/* Choose files for the library game at `index`, or for the disc being added (-1). False: that
+   game's last check asks for no files, or a copy is running. */
+bool player_app_input_files_ask(PlayerApp *app, int index);
+/* The report the running request's game was last checked with, or NULL when it is gone. */
+const PlayerInputReport *player_app_input_files_needed(const PlayerApp *app);
+/* The pick ended: the game is checked again, as Check again does, and the note is kept for its
+   card. page_current false: the page that asked was left, so nothing is said. */
+void player_app_input_files_done(PlayerApp *app, const PlayerInputFilesResult *result,
+                                 bool page_current);
+/* The note for this disc's card, or NULL. */
+const char *player_app_input_files_note(const PlayerApp *app, const char *disc_id);
+
 /* "Get fonts from my PSP": find a PSP connected by USB (nk_font_find_psp_folder: its system
    storage's font folder, or the <drive>/NAKAGAWA/fonts folder Nakagawa Font Copy filled) and
    import it. The message names the storage and the drive's own name, never the folder's path,

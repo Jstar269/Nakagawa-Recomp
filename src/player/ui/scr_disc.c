@@ -177,6 +177,7 @@ PlayerUiAction player_ui_screen_disc(NkUi *ui, const PlayerUiDiscModel *model) {
         nk_ui_text(ui, DISC_ID_TEXT + 2u,
                    nk_ui_text_clamp(ui, model->reason, &reason, inner, 5), &reason);
     }
+    scr_input_note(ui, model->input_note, inner);
     disc_text(ui, 3u, model->profile_note, NK_UI_TYPE_BODY_S, theme->warning);
     {
         if (model->profile_details != NULL && model->profile_details[0] != '\0') {
@@ -265,6 +266,12 @@ PlayerUiAction player_ui_screen_disc(NkUi *ui, const PlayerUiDiscModel *model) {
                             model->input_guide.folder[0] != '\0' &&
                             nk_ui_button(ui, PLAYER_UI_ID_DISC_OPEN_FOLDER, NK_UI_STR(DISC_OPEN_FOLDER), 0u)) {
                             result = disc_op(PLAYER_UI_DISC_OPEN_FOLDER);
+                        }
+                        /* Not while the files are copied: that line has their Cancel. */
+                        if (model->input_guide.choose_files && model->import_line == NULL &&
+                            nk_ui_button(ui, PLAYER_UI_ID_DISC_CHOOSE_FILES,
+                                         NK_UI_STR(FLOW_INPUT_CHOOSE_FILES), 0u)) {
+                            result = disc_op(PLAYER_UI_DISC_CHOOSE_FILES);
                         }
                     } else if (nk_ui_button(ui, PLAYER_UI_ID_DISC_PRIMARY, NK_UI_STR(DISC_CHOOSE_ANOTHER),
                                             NK_UI_BUTTON_PRIMARY)) {

@@ -1745,12 +1745,32 @@ void player_stage_import_test_fail_sync(unsigned nth) {
     s_import_sync_calls = 0;
 }
 
+static bool s_import_disk_full;
+
+void player_stage_import_test_fill_disk(void) {
+    s_import_disk_full = true;
+}
+
 static bool stage_import_sync_allowed(void) {
+    if (s_import_disk_full) {
+        s_import_disk_full = false;
+        errno = ENOSPC;
+        return false;
+    }
     return !s_import_sync_fail_at || ++s_import_sync_calls != s_import_sync_fail_at;
 }
 #else
 #define stage_import_sync_allowed() true
 #endif
+
+/* What a failed write says: a small file on a full disk fails only when its bytes are flushed,
+ * by the sync or the close, so those name the space too. */
+#define STAGE_IMPORT_WRITE_FAILED \
+    "Nakagawa could not write the imported file. Check free space and try again."
+
+static const char *stage_import_write_failure(const char *otherwise) {
+    return errno == ENOSPC ? STAGE_IMPORT_WRITE_FAILED : otherwise;
+}
 
 static bool stage_import_copy(PlayerStageReadFn read_fn, void *read_ctx,
                               const PlayerStageImportOptions *options, const char *tmp_path,
@@ -1780,7 +1800,7 @@ static bool stage_import_copy(PlayerStageReadFn read_fn, void *read_ctx,
             break;
         }
         if (fwrite(buf, 1, (size_t)got, out) != (size_t)got) {
-            failure = "Nakagawa could not write the imported file. Check free space and try again.";
+            failure = STAGE_IMPORT_WRITE_FAILED;
             break;
         }
         nk_sha256_update(&written, buf, (size_t)got);
@@ -1791,11 +1811,14 @@ static bool stage_import_copy(PlayerStageReadFn read_fn, void *read_ctx,
         failure = "The picked file did not match the size reported by its provider.";
     }
     if (!failure && total == 0) failure = "The picked file is empty.";
+    errno = 0;
     if (!failure && !stage_import_cancelled(options) &&
         (!stage_import_sync_allowed() || !nk_platform_sync_file(out))) {
-        failure = "Nakagawa could not sync the copied file to storage.";
+        failure = stage_import_write_failure("Nakagawa could not sync the copied file to storage.");
     }
-    if (fclose(out) != 0 && !failure) failure = "Nakagawa could not finish writing the imported file.";
+    if (fclose(out) != 0 && !failure) {
+        failure = stage_import_write_failure("Nakagawa could not finish writing the imported file.");
+    }
 
     uint8_t write_digest[32];
     nk_sha256_finish(&written, write_digest);
@@ -2036,6 +2059,24 @@ static bool stage_import_directory_owned(const char *dir) {
            nk_platform_compare_file_names(expected, real_dir) == 0;
 }
 
+bool player_stage_program_inbox(char *out, size_t out_size) {
+    char root[NK_MAX_PATH], imports[NK_MAX_PATH];
+    return nk_platform_get_app_data_dir(root, sizeof(root)) &&
+           stage_title_join(imports, sizeof(imports), root, "imports") &&
+           stage_title_join(out, out_size, imports, "program-files");
+}
+
+static void stage_import_empty_program_inbox(void) {
+    char dir[NK_MAX_PATH], lock_path[NK_MAX_PATH];
+    PlayerStageLock lock;
+    if (!player_stage_program_inbox(dir, sizeof(dir)) || nk_platform_path_missing(dir) ||
+        !stage_title_join(lock_path, sizeof(lock_path), dir, ".import.lock") ||
+        stage_lock_acquire(dir, lock_path, &lock) != 1) return;
+    StageImportSweep sweep = { dir, true };
+    (void)nk_platform_list_dir(dir, stage_import_sweep_entry, &sweep);
+    stage_lock_release(&lock);
+}
+
 bool player_stage_recover_imports(const char *library_path) {
     char root[NK_MAX_PATH], dir[NK_MAX_PATH], lock_path[NK_MAX_PATH];
     if (!nk_platform_get_app_data_dir(root, sizeof(root)) ||
@@ -2043,6 +2084,7 @@ bool player_stage_recover_imports(const char *library_path) {
     if (nk_platform_path_missing(dir)) return true;
     if (!stage_import_directory_owned(dir) ||
         !stage_title_join(lock_path, sizeof(lock_path), dir, ".import.lock")) return false;
+    stage_import_empty_program_inbox();
     PlayerStageLock lock;
     int acquired = stage_lock_acquire(dir, lock_path, &lock);
     if (acquired != 1) return acquired == 0; /* The live importer owns recovery. */
@@ -2180,10 +2222,10 @@ bool player_stage_import_stream_verified(PlayerStageReadFn read_fn, void *read_c
             failure = "Import canceled.";
         } else {
             consumed = options->consume(options->callback_ctx, final, filename, error, error_size);
-            bool removed = nk_remove_utf8(final) == 0;
+            bool removed = nk_platform_path_missing(final) || nk_remove_utf8(final) == 0;
             bool synced = nk_platform_sync_dir(dest_dir);
             if (!removed || !synced) {
-                stage_import_refuse(error, error_size, "Nakagawa could not clear the temporary font copy.");
+                stage_import_refuse(error, error_size, "Nakagawa could not clear its temporary copy.");
                 consumed = false;
             }
         }

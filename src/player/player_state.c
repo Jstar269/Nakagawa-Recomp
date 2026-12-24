@@ -15643,7 +15643,8 @@ bool player_app_pick_accept(PlayerApp *app, PlayerPickKind kind, unsigned serial
 
 void player_app_pick_dropped(PlayerApp *app, PlayerPickKind kind, const char *why) {
     const char *name = kind == PLAYER_PICK_APK ? "APK file"
-                       : kind == PLAYER_PICK_ANDROID_FILE ? "exported file" : "disc";
+                       : kind == PLAYER_PICK_ANDROID_FILE ? "exported file"
+                       : kind == PLAYER_PICK_INPUT_FILES ? "program file" : "disc";
     fprintf(stderr, "[PLAYER] PICK_DROPPED: a late %s picker reply was not used (%s).\n", name,
             why);
     if (app) player_dev_log_add(app, "picker", "a late %s picker reply was not used (%s)", name, why);
@@ -15666,6 +15667,7 @@ bool player_pick_reply_begin(PlayerPickReply *reply, unsigned serial) {
     reply->state = PLAYER_PICK_REPLY_NONE;
     reply->path[0] = '\0';
     reply->error[0] = '\0';
+    player_font_pick_free(player_pick_reply_take_files(reply));
     return dropped;
 }
 
@@ -15695,6 +15697,19 @@ PlayerPickReplyState player_pick_reply_take(PlayerPickReply *reply, unsigned *se
     }
     reply->state = PLAYER_PICK_REPLY_NONE;
     return state;
+}
+
+bool player_pick_reply_put_files(PlayerPickReply *reply, unsigned serial, PlayerFontPick *files) {
+    if (!player_pick_reply_put(reply, serial, PLAYER_PICK_REPLY_PICKED, NULL)) return false;
+    player_font_pick_free(reply->files);
+    reply->files = files;
+    return true;
+}
+
+PlayerFontPick *player_pick_reply_take_files(PlayerPickReply *reply) {
+    PlayerFontPick *files = reply->files;
+    reply->files = NULL;
+    return files;
 }
 
 bool player_app_android_file_ask(PlayerApp *app, int index) {
@@ -16375,7 +16390,7 @@ static bool player_is_usable_mips_elf32(const char *path, bool module) {
         return false;
     }
     long file_size = ftell(file);
-    if (file_size < 0 || file_size > 512L * 1024L * 1024L) {
+    if (file_size < 0 || (uint64_t)file_size > PLAYER_PROGRAM_FILE_MAX_BYTES) {
         fclose(file);
         return false;
     }
@@ -19289,6 +19304,7 @@ void player_app_build_compatibility_preflight(
     PlayerApp *app, bool disc_readable, bool param_sfo_parsed,
     const NkIsoExecutableReport *executables) {
     if (!app) return;
+    app->input_files.note[0] = '\0';
     player_build_compatibility_preflight_for_game(
         app, &app->inspecting_game, &app->wizard.preflight,
         disc_readable, param_sfo_parsed, executables);
@@ -19359,6 +19375,239 @@ bool player_app_recheck_inspected_disc(PlayerApp *app) {
                                              inspected.param_sfo_parsed,
                                              &inspected.executables);
     return player_preflight_blocking_check(&app->wizard.preflight) == NULL;
+}
+
+/* ---- Decrypted program files chosen in a file picker (#4871) ---- */
+
+typedef enum {
+    INPUT_PICK_PENDING = 0,
+    INPUT_PICK_DONE,       /* in the folder, moved there now or already good */
+    INPUT_PICK_NOT_ASKED,
+    INPUT_PICK_SAME_NAME,
+    INPUT_PICK_UNUSABLE,
+    INPUT_PICK_FAILED
+} InputPickOutcome;
+
+typedef struct {
+    const PlayerInputFilesJob *job;
+    const PlayerInputFile *file;   /* what the document being copied is for */
+    InputPickOutcome outcome;
+    int step, steps;
+    int placed;
+} InputPickCtx;
+
+static bool input_pick_cancelled(void *ctx) {
+    const PlayerInputFilesJob *job = ((const InputPickCtx *)ctx)->job;
+    return job->cancelled && job->cancelled(job->ctx);
+}
+
+static void input_pick_progress(void *ctx, uint64_t copied, int64_t expected) {
+    const InputPickCtx *pick = (const InputPickCtx *)ctx;
+    if (!pick->job->progress || expected <= 0) return;
+    const int one = copied >= (uint64_t)expected ? 100 : (int)(copied * 100u / (uint64_t)expected);
+    pick->job->progress(pick->job->ctx, (pick->step * 100 + one) / pick->steps);
+}
+
+static const PlayerInputFile *input_pick_wanted(const PlayerInputReport *needed, const char *name) {
+    for (size_t i = 0; i < needed->file_count && i < PLAYER_INPUT_FILES_MAX; i++) {
+        if (player_name_equals_ignore_case(needed->files[i].name, name)) return &needed->files[i];
+    }
+    return NULL;
+}
+
+/* The checked private copy, under the inbox's lock: into the game's folder when the disc check
+   will accept it. What stays in the inbox is deleted by the caller. */
+static bool input_pick_place(void *ctx, const char *path, const char *name, char *error,
+                             size_t error_size) {
+    InputPickCtx *pick = (InputPickCtx *)ctx;
+    const PlayerInputReport *needed = pick->job->needed;
+    const bool module = strcmp(pick->file->name, "EBOOT.elf") != 0;
+    char destination[NK_MAX_PATH * 2 + PLAYER_INPUT_FILE_NAME_MAX + 2];
+    if (input_pick_cancelled(ctx)) return false;
+    /* The provider was asked for the name twice, and may have answered otherwise. */
+    if (!player_name_equals_ignore_case(pick->file->name, name) ||
+        !player_is_usable_mips_elf32(path, module)) {
+        pick->outcome = INPUT_PICK_UNUSABLE;
+        return false;
+    }
+    int written = snprintf(destination, sizeof(destination), "%s%c%s", needed->folder,
+                           nk_platform_path_separator(), pick->file->name);
+    if (written <= 0 || (size_t)written >= sizeof(destination) ||
+        !nk_platform_mkdir_p_private(needed->folder)) {
+        snprintf(error, error_size, "%s", NK_UI_STR(INPUT_FILES_NO_FOLDER));
+        return false;
+    }
+    if (!nk_platform_path_missing(destination) &&
+        (pick->file->state != PLAYER_INPUT_FILE_UNUSABLE ||
+         player_is_usable_mips_elf32(destination, module))) {
+        pick->outcome = INPUT_PICK_DONE;
+        return true;
+    }
+    if (nk_rename_utf8(path, destination) != 0) {
+        snprintf(error, error_size, "%s", NK_UI_STR(INPUT_FILES_NO_FOLDER));
+        return false;
+    }
+    (void)nk_platform_sync_dir(needed->folder);
+    pick->placed++;
+    pick->outcome = INPUT_PICK_DONE;
+    return true;
+}
+
+static void input_pick_say(char *note, size_t size, const char *sentence) {
+    if (note[0]) player_font_append(note, size, " ");
+    player_font_append(note, size, sentence);
+}
+
+/* One sentence for every document with this outcome: the first three names, then how many more. */
+static void input_pick_say_names(char *note, size_t size, const char *format, const char *more_format,
+                                 char names[][64], const InputPickOutcome *outcomes, int count,
+                                 InputPickOutcome outcome) {
+    char list[3 * 66 + 32] = "";
+    char sentence[sizeof(list) + 128];
+    int named = 0, more = 0;
+    for (int i = 0; i < count; i++) {
+        bool repeated = false;
+        if (outcomes[i] != outcome) continue;
+        for (int j = 0; j < i && !repeated; j++) {
+            repeated = outcomes[j] == outcome && player_name_equals_ignore_case(names[i], names[j]);
+        }
+        if (repeated) continue;
+        if (named == 3) {
+            more++;
+            continue;
+        }
+        if (named++) player_font_append(list, sizeof(list), ", ");
+        player_font_append(list, sizeof(list), names[i]);
+    }
+    if (!named) return;
+    if (more) snprintf(sentence, sizeof(sentence), more_format, list, more);
+    else snprintf(sentence, sizeof(sentence), format, list);
+    input_pick_say(note, size, sentence);
+}
+
+void player_input_files_run(const PlayerInputFilesJob *job, PlayerInputFilesResult *result) {
+    char names[NK_FONT_IMPORT_MAX_FILES][64];
+    InputPickOutcome outcomes[NK_FONT_IMPORT_MAX_FILES] = { INPUT_PICK_PENDING };
+    const PlayerInputFile *wanted[NK_FONT_IMPORT_MAX_FILES] = { NULL };
+    char reason[256] = "";
+    InputPickCtx ctx = { .job = job };
+    memset(result, 0, sizeof(*result));
+    if (!job->pick || !job->needed || job->pick->count <= 0) return;
+    const int count = job->pick->count;
+    if (job->pick->picked > count) {
+        snprintf(result->note, sizeof(result->note), NK_UI_STR(INPUT_FILES_TOO_MANY_FORMAT),
+                 NK_FONT_IMPORT_MAX_FILES);
+        return;
+    }
+    for (int i = 0; i < count; i++) {
+        char name[256] = "";
+        if (input_pick_cancelled(&ctx)) {
+            result->stopped = true;
+            return;
+        }
+        if (job->document_name(job->ctx, job->pick->paths[i], name, sizeof(name)) && name[0]) {
+            player_shorten_file_name(name, names[i], sizeof(names[i]));
+            wanted[i] = input_pick_wanted(job->needed, name);
+        } else {
+            snprintf(names[i], sizeof(names[i]), NK_UI_STR(INPUT_FILES_UNNAMED_FORMAT), i + 1);
+        }
+        if (!wanted[i]) outcomes[i] = INPUT_PICK_NOT_ASKED;
+    }
+    for (int i = 0; i < count; i++) {
+        for (int j = 0; wanted[i] && j < count; j++) {
+            if (j != i && wanted[j] == wanted[i]) {
+                outcomes[i] = INPUT_PICK_SAME_NAME;
+                snprintf(names[i], sizeof(names[i]), "%.63s", wanted[i]->name);
+            }
+        }
+        if (outcomes[i] == INPUT_PICK_PENDING) ctx.steps++;
+    }
+    for (int i = 0; i < count && !result->stopped; i++) {
+        char error[sizeof(reason)] = "";
+        if (outcomes[i] != INPUT_PICK_PENDING) continue;
+        PlayerStageImportOptions options = {
+            .max_bytes = PLAYER_PROGRAM_FILE_MAX_BYTES,
+            .expected_bytes = -1,
+            .cancelled = input_pick_cancelled,
+            .progress = input_pick_progress,
+            .consume = input_pick_place,
+            .callback_ctx = &ctx,
+        };
+        ctx.file = wanted[i];
+        ctx.outcome = INPUT_PICK_FAILED;
+        if (!input_pick_cancelled(&ctx)) {
+            (void)job->copy(job->ctx, job->pick->paths[i], job->inbox, &options, error,
+                            sizeof(error));
+        }
+        if (ctx.outcome != INPUT_PICK_DONE && input_pick_cancelled(&ctx)) result->stopped = true;
+        outcomes[i] = ctx.outcome;
+        if (ctx.outcome == INPUT_PICK_FAILED && !reason[0]) {
+            snprintf(reason, sizeof(reason), "%s", error[0] ? error : NK_UI_STR(INPUT_FILES_UNREADABLE));
+        }
+        ctx.step++;
+    }
+    result->placed = ctx.placed;
+    if (result->stopped) return;
+    char *note = result->note;
+    const size_t size = sizeof(result->note);
+    input_pick_say_names(note, size, NK_UI_STR(INPUT_FILES_FAILED_FORMAT),
+                         NK_UI_STR(INPUT_FILES_FAILED_MORE_FORMAT), names, outcomes, count,
+                         INPUT_PICK_FAILED);
+    if (reason[0]) input_pick_say(note, size, reason);
+    input_pick_say_names(note, size, NK_UI_STR(INPUT_FILES_UNUSABLE_FORMAT),
+                         NK_UI_STR(INPUT_FILES_UNUSABLE_MORE_FORMAT), names, outcomes, count,
+                         INPUT_PICK_UNUSABLE);
+    input_pick_say_names(note, size, NK_UI_STR(INPUT_FILES_SAME_NAME_FORMAT),
+                         NK_UI_STR(INPUT_FILES_SAME_NAME_MORE_FORMAT), names, outcomes, count,
+                         INPUT_PICK_SAME_NAME);
+    input_pick_say_names(note, size, NK_UI_STR(INPUT_FILES_NOT_ASKED_FORMAT),
+                         NK_UI_STR(INPUT_FILES_NOT_ASKED_MORE_FORMAT), names, outcomes, count,
+                         INPUT_PICK_NOT_ASKED);
+}
+
+const PlayerInputReport *player_app_input_files_needed(const PlayerApp *app) {
+    const PlayerInputFilesPick *pick = &app->input_files;
+    const PlayerInputReport *needed = NULL;
+    if (pick->for_title) {
+        needed = player_app_package_build_input(app, player_app_resolve_game(app, &pick->game));
+    } else if (strcmp(app->inspecting_game.disc_id, pick->game.disc_id) == 0 &&
+               strcmp(app->inspecting_game.iso_path, pick->game.iso_path) == 0) {
+        needed = &app->wizard.preflight.input;
+    }
+    return needed && needed->input_class == PLAYER_INPUT_ENCRYPTED_RETAIL &&
+           needed->file_count > 0 && needed->folder[0] ? needed : NULL;
+}
+
+bool player_app_input_files_ask(PlayerApp *app, int index) {
+    if (!app || app->content_import_notice[0] || index >= app->game_count) return false;
+    const GameRecord *game = index >= 0 ? &app->games[index] : &app->inspecting_game;
+    if (!game->disc_id[0]) return false;
+    app->input_files.for_title = index >= 0;
+    app->input_files.game = player_game_identity(game);
+    if (!player_app_input_files_needed(app)) return false;
+    app->input_files.request_picker = true;
+    return true;
+}
+
+void player_app_input_files_done(PlayerApp *app, const PlayerInputFilesResult *result,
+                                 bool page_current) {
+    PlayerInputFilesPick *pick = &app->input_files;
+    player_dev_log_add(app, "disc", "%.16s chosen program files: %d added%s", pick->game.disc_id,
+                       result->placed, result->stopped ? ", stopped" : "");
+    if (!page_current || !player_app_input_files_needed(app)) return;
+    if (pick->for_title) {
+        (void)player_app_build_package_preflight(app, player_app_resolve_game(app, &pick->game), true);
+    } else {
+        (void)player_app_recheck_inspected_disc(app);
+    }
+    /* After the check, which clears the note of the pick before. */
+    snprintf(pick->note, sizeof(pick->note), "%s", result->note);
+    snprintf(pick->note_disc, sizeof(pick->note_disc), "%s", pick->game.disc_id);
+}
+
+const char *player_app_input_files_note(const PlayerApp *app, const char *disc_id) {
+    return app->input_files.note[0] && strcmp(app->input_files.note_disc, disc_id) == 0
+        ? app->input_files.note : NULL;
 }
 
 static void player_package_preflight_set_blocker(
@@ -19541,6 +19790,7 @@ bool player_app_build_package_preflight(PlayerApp *app, int game_index,
     }
 
     memset(preflight, 0, sizeof(*preflight));
+    app->input_files.note[0] = '\0';
     for (size_t i = 0; i < PLAYER_INPUT_FILES_MAX; i++) preflight->input_file_sizes[i] = -1;
     player_package_preflight_remember_identity(
         preflight, game, have_runtime_root ? runtime_root : "",

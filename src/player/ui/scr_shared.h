@@ -95,6 +95,7 @@ static inline uint32_t note_rgba(const NkUiTheme *theme, PlayerUiNoteKind kind) 
 #define FLOW_ID_BAR FLOW_ID(0x000040u)
 #define FLOW_ID_IMPORT FLOW_ID(0x000048u)      /* a picked file's copy: line and Cancel */
 #define FLOW_ID_IMPORT_TEXT FLOW_ID(0x000049u)
+#define FLOW_ID_INPUT_NOTE FLOW_ID(0x00004Au)  /* what a pick of a game's files left out */
 #define FLOW_ID_STATUS FLOW_ID(0x000041u)
 #define FLOW_ID_STATUS_SPACER FLOW_ID(0x000141u)
 #define FLOW_ID_MESSAGE FLOW_ID(0x000042u)
@@ -197,6 +198,7 @@ void scr_flow_end(NkUi *ui, const char *hint, const NkUiPromptItem *prompts, siz
 void scr_flow_eyebrow(NkUi *ui, const char *marker, const char *text, uint32_t rgba);
 NkUiStyle scr_flow_box_style(const NkUiTheme *theme, uint32_t fill);
 void scr_flow_bytes(char *out, size_t cap, unsigned long long bytes);
+void scr_input_note(NkUi *ui, const char *note, float width);
 bool scr_import_line(NkUi *ui, const char *line, float width);
 bool scr_input_guide_present(const PlayerUiInputGuide *guide);
 void scr_input_guide_box(NkUi *ui, NkUiId base, const PlayerUiInputGuide *guide, float width,

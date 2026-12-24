@@ -53,6 +53,10 @@ void player_host_show_picker(PlayerHostPick what, SDL_Window *window,
         { "Android game files (*.nkandroid)", "nkandroid" },
         { "All Files (*.*)", "*" }
     };
+    /* .elf and .prx have no type of their own on Android, so every file is offered. */
+    static const SDL_DialogFileFilter input_files_filters[] = {
+        { "All Files (*.*)", "*" }
+    };
     /* The fonts import shows the .pgf files themselves, which a folder picker
        hides, so the user can see they are in the right folder. */
     if (what == PLAYER_HOST_PICK_SAVE || what == PLAYER_HOST_PICK_TEXPACK) {
@@ -60,6 +64,9 @@ void player_host_show_picker(PlayerHostPick what, SDL_Window *window,
         SDL_ShowOpenFolderDialog(callback, userdata, window, start_folder, false);
     } else if (what == PLAYER_HOST_PICK_FONTS) {
         SDL_ShowOpenFileDialog(callback, userdata, window, font_filters, 1,
+                               start_folder, true);
+    } else if (what == PLAYER_HOST_PICK_INPUT_FILES) {
+        SDL_ShowOpenFileDialog(callback, userdata, window, input_files_filters, 1,
                                start_folder, true);
     } else if (what == PLAYER_HOST_PICK_CHEAT_DB) {
         SDL_ShowOpenFileDialog(callback, userdata, window, cheat_db_filters, 2,
@@ -386,7 +393,13 @@ bool player_host_import_content_uri(const char *uri, const char *dest_dir, bool 
     SDL_IOStream *io = player_host_open_document(uri, filename, &options);
     if (!io) {
         if (error && error_size) {
-            snprintf(error, error_size, "Nakagawa could not open the picked file (%s).", SDL_GetError());
+            /* SDL's reason can quote the document's address, which no card or log shows. */
+            const char *why = SDL_GetError();
+            if (!why[0] || strstr(why, "content:")) {
+                snprintf(error, error_size, "Nakagawa could not open the picked file.");
+            } else {
+                snprintf(error, error_size, "Nakagawa could not open the picked file (%s).", why);
+            }
         }
         return false;
     }
@@ -397,6 +410,19 @@ bool player_host_import_content_uri(const char *uri, const char *dest_dir, bool 
                                                   out_sha256, error, error_size);
     SDL_CloseIO(io);
     return ok;
+}
+
+bool player_host_document_name(const char *uri, char *name, size_t name_size) {
+    PlayerStageImportOptions options = {0};
+    char *display = NULL;
+    int64_t size = -1;
+#if defined(__ANDROID__)
+    display = player_host_document_metadata(uri, &size);
+#endif
+    bool named = player_stage_prepare_document(uri, display, size, false, &options, name, name_size,
+                                               NULL, 0u);
+    free(display);
+    return named;
 }
 
 #if defined(__ANDROID__)
