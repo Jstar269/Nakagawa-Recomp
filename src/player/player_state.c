@@ -1040,6 +1040,9 @@ bool player_app_add_game(PlayerApp *app, const GameRecord *game) {
     const GameRecord *replaced = nk_library_find_replaced(&app->library, game);
     if (replaced) player_merge_readded_game(replaced, &merged);
     game = &merged;
+    /* The replaced record may have been the last user of an imported copy. */
+    bool left_file = replaced && (strcmp(replaced->iso_path, game->iso_path) != 0 ||
+                                  strcmp(replaced->source_image_path, game->source_image_path) != 0);
 
     /* Both the insert and the write report their result: a rejected insert
        (the 64-entry limit) or an unwritable or full user-data directory must
@@ -1076,6 +1079,8 @@ bool player_app_add_game(PlayerApp *app, const GameRecord *game) {
             player_app_content_import_matches(app, game->source_image_path)) {
             player_app_finish_content_import(app, true);
         }
+        if (left_file) app->imports_cleanup_due = true;
+        player_app_clean_imports(app);
         (void)player_app_disc_check_queue(app, game);
         for (int i = 0; i < app->library.count; i++) {
             const GameRecord *other = &app->library.entries[i];
@@ -1335,7 +1340,8 @@ static void player_disc_check_record(PlayerApp *app, const PlayerDiscCheckItem *
        re-added disc keeps. */
     const GameRecord *same = nk_library_find_by_key(&app->library, updated.disc_id,
                                                     updated.content_sha1);
-    if (same && strcmp(same->iso_path, updated.iso_path) != 0) {
+    bool merges = same && strcmp(same->iso_path, updated.iso_path) != 0;
+    if (merges) {
         (void)player_merge_readded_game(same, &updated);
     }
     NkResult res = nk_library_add_or_update(&app->library, &updated);
@@ -1349,6 +1355,7 @@ static void player_disc_check_record(PlayerApp *app, const PlayerDiscCheckItem *
                  "A disc check could not be saved");
         return;
     }
+    if (merges) app->imports_cleanup_due = true; /* the record's earlier file */
     player_dev_log_add(app, "disc check", "%s: %s", item->disc_id,
                        nk_disc_tier_name((NkDiscTier)updated.disc_verification));
 }
@@ -1390,6 +1397,7 @@ void player_app_disc_check_finish(PlayerApp *app, const NkDiscVerification *resu
     } else if (!cancelled) {
         snprintf(check->note, sizeof(check->note), "A disc image could not be checked");
     }
+    player_app_clean_imports(app);
 }
 
 void player_app_disc_check_cancel(PlayerApp *app) {
@@ -5847,6 +5855,7 @@ void player_app_adjust_launcher_music_volume(PlayerApp *app, int delta) {
 
 static bool player_library_uses_import(const PlayerApp *app, const char *path,
                                        const GameRecord *except) {
+    if (!path[0]) return false;
     for (int i = 0; i < app->library.count; ++i) {
         const NkGameEntry *entry = &app->library.entries[i];
         if (except && strcmp(except->disc_id, entry->disc_id) == 0 &&
@@ -5858,10 +5867,39 @@ static bool player_library_uses_import(const PlayerApp *app, const char *path,
 }
 
 static void player_remove_unused_import(PlayerApp *app, const char *path) {
-    if (!player_stage_path_is_imported_disc(path) || player_library_uses_import(app, path, NULL)) return;
+    if (player_library_uses_import(app, path, NULL) || !player_stage_path_is_imported_disc(path)) return;
     if (!player_stage_remove_imported_disc(path)) {
-        player_dev_log_add(app, "import", "The imported disc copy could not be deleted.");
+        app->imports_cleanup_due = true;
+        player_dev_log_add(app, "import", "The imported disc copy could not be deleted yet.");
     }
+}
+
+/* Whether a question, a queue or a conversion of this player still names the import at path, or
+   its library in memory does. */
+static bool player_import_wanted(void *ctx, const char *path) {
+    const PlayerApp *app = (const PlayerApp *)ctx;
+    const PlayerView view = app->active_view;
+    const bool asking = view == VIEW_SUPPORTED_TITLE || view == VIEW_EXPERIMENTAL_TITLE ||
+                        view == VIEW_UNSUPPORTED_TITLE ||
+                        (view == VIEW_SETUP_WIZARD && app->wizard.iso_selected);
+    if (player_app_content_import_matches(app, path) || player_library_uses_import(app, path, NULL) ||
+        (asking && (player_stage_same_import_path(path, app->inspecting_game.iso_path) ||
+                    player_stage_same_import_path(path, app->inspecting_game.source_image_path))) ||
+        (app->psn_conversion_active &&
+         player_stage_same_import_path(path, app->psn_package.pbp_path))) return true;
+    for (int i = 0; i < app->disc_check.count; i++) {
+        if (player_stage_same_import_path(path, app->disc_check.queue[i].iso_path)) return true;
+    }
+    return false;
+}
+
+void player_app_clean_imports(PlayerApp *app) {
+    if (!app || !app->imports_cleanup_due) return;
+    /* A game, a build or a disc copy may still read the file its record had before. */
+    if (app->is_game_running || app->launch_pending || app->build_session.is_building ||
+        app->wizard.is_extracting) return;
+    app->imports_cleanup_due = !player_stage_clean_unused_imports(app->library.library_path,
+                                                                 player_import_wanted, app);
 }
 
 bool player_app_remove_game(PlayerApp *app, int game_index) {
@@ -15847,6 +15885,7 @@ void player_app_finish_content_import(PlayerApp *app, bool committed) {
     }
     app->pending_content_import = NULL;
     app->pending_content_path[0] = '\0';
+    player_app_clean_imports(app);
 }
 
 void player_app_content_import_inspected(PlayerApp *app) {

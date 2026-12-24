@@ -29093,8 +29093,9 @@ static void test_content_uri_pending(void) {
     char dir[NK_MAX_PATH], path[NK_MAX_PATH], pending[NK_MAX_PATH], record[NK_MAX_PATH];
     char temp[NK_MAX_PATH], sha[65], error[256];
     test_content_uri_path(dir, f.data_root, "imports");
-    test_content_uri_path(pending, dir, ".Retry.iso.pending");
-    test_content_uri_path(record, dir, ".Retry.iso.sha256");
+    /* A picked disc's folder and records are named after its bytes (#5922). */
+    test_content_uri_path(pending, dir, ".ba7816bf8f01.pending");
+    test_content_uri_path(record, dir, ".ba7816bf8f01.sha256");
     char incoming[NK_MAX_PATH], manual_temp[NK_MAX_PATH];
     test_content_uri_path(incoming, dir, ".incoming");
     test_content_uri_path(temp, incoming, ".Interrupted.iso.tmp");
@@ -29164,6 +29165,379 @@ static void test_content_uri_pending(void) {
     assert(player_app_add_game(app, &accepted));
     assert(!app->pending_content_import && player_stage_path_is_imported_disc(path));
     free(app);
+}
+
+/* #5922: the folder a picked disc is copied to, and what is in it. */
+typedef struct {
+    RemovalFixture f;
+    PlayerApp *app;
+    char dir[NK_MAX_PATH];
+} TestImports;
+
+static void test_imports_open(TestImports *t, const char *disc) {
+    removal_fixture_make(&t->f, disc);
+    t->app = removal_test_app(&t->f, disc);
+    test_content_uri_path(t->dir, t->f.data_root, "imports");
+    assert(test_remove_tree(t->dir));
+    assert(nk_library_save(&t->app->library, NULL) == NK_OK);
+}
+
+static void test_imports_close(TestImports *t) {
+    player_app_finish_content_import(t->app, false);
+    remove(t->app->library.library_path);
+    free(t->app);
+    assert(test_remove_tree(t->dir));
+}
+
+/* Copy bytes as the picked file name and leave it waiting for the library, as main.c does. */
+static void test_imports_pick(TestImports *t, const char *name, const void *bytes, size_t len,
+                              char path[NK_MAX_PATH]) {
+    char sha[65], error[256];
+    PlayerStageImportLease *lease = NULL;
+    TestContentUriStream stream = { (const uint8_t *)bytes, len, 0, NULL };
+    PlayerStageImportOptions options = {
+        .max_bytes = len, .expected_bytes = (int64_t)len, .keep_digest = true, .lease = &lease,
+        .library_path = t->app->library.library_path,
+    };
+    player_app_finish_content_import(t->app, false);
+    assert(test_content_uri_copy(t->dir, name, &stream, &options, path, sha, error) && lease);
+    t->app->pending_content_import = lease;
+    snprintf(t->app->pending_content_path, sizeof(t->app->pending_content_path), "%s", path);
+}
+
+/* The answer Add: the library names the copy as the game's own image or as its source. */
+static void test_imports_add(TestImports *t, const char *disc, const char *iso, const char *source) {
+    GameRecord game;
+    seed_entry(&game, disc, "Imported Fixture");
+    snprintf(game.iso_path, sizeof(game.iso_path), "%s", iso);
+    snprintf(game.source_image_path, sizeof(game.source_image_path), "%s", source ? source : "");
+    assert(player_app_add_game(t->app, &game) && !t->app->pending_content_import);
+}
+
+static bool test_imports_count_entry(const char *name, bool is_dir, void *ctx) {
+    (void)is_dir;
+    if (strcmp(name, ".import.lock") != 0 && strcmp(name, ".incoming") != 0) ++*(int *)ctx;
+    return true;
+}
+
+/* Entries of a folder. An own-folder import has two in imports: its folder and its record. */
+static int test_imports_entries(const char *dir) {
+    int count = 0;
+    assert(nk_platform_list_dir(dir, test_imports_count_entry, &count));
+    return count;
+}
+
+static void test_imports_folder(const char *path, char folder[NK_MAX_PATH]) {
+    snprintf(folder, NK_MAX_PATH, "%s", path);
+    char *cut = strrchr(folder, nk_platform_path_separator());
+    assert(cut != NULL);
+    *cut = '\0';
+}
+
+/* Run the waiting disc checks; every image reads as the same one. */
+static void test_imports_checks(TestImports *t) {
+    NkDiscVerification check = {0};
+    PlayerDiscCheckItem item;
+    check.result = NK_DISC_VERIFY_HASHED;
+    snprintf(check.digest.sha1, sizeof(check.digest.sha1), "%040d", 7);
+    snprintf(check.digest.crc32, sizeof(check.digest.crc32), "%08d", 7);
+    while (player_app_disc_check_take(t->app, &item, NULL)) player_app_disc_check_finish(t->app, &check);
+}
+
+/* Failing before: the second EBOOT.PBP was refused, "An import with that file name already
+ * exists." */
+static void test_content_uri_own_folder(void) {
+    TestImports t;
+    char old[NK_MAX_PATH], first[NK_MAX_PATH], second[NK_MAX_PATH], again[NK_MAX_PATH];
+    char folder[NK_MAX_PATH], other[NK_MAX_PATH], sha[65], error[256];
+    test_imports_open(&t, "RMV05922");
+    /* A copy of an older version, in imports itself, stays where it is and stays in use. */
+    TestContentUriStream stream = { (const uint8_t *)"old", 3, 0, NULL };
+    PlayerStageImportOptions flat = { .max_bytes = 8, .expected_bytes = 3, .keep_digest = true };
+    assert(test_content_uri_copy(t.dir, "EBOOT.PBP", &stream, &flat, old, sha, error));
+    test_imports_add(&t, "OWN00001", t.f.iso, old);
+
+    test_imports_pick(&t, "EBOOT.PBP", "one", 3, first);
+    test_imports_add(&t, "OWN00002", first, NULL);
+    test_imports_pick(&t, "EBOOT.PBP", "two", 3, second);
+    test_imports_add(&t, "OWN00003", second, NULL);
+    test_imports_folder(first, folder);
+    test_imports_folder(second, other);
+    assert(strcmp(folder, other) != 0 && strcmp(folder, t.dir) != 0);
+    assert(strlen(folder) - strlen(t.dir) == 13u);
+    assert(strcmp(strrchr(first, nk_platform_path_separator()) + 1, "EBOOT.PBP") == 0);
+    assert(test_imports_entries(folder) == 1 && test_imports_entries(other) == 1);
+    assert(player_stage_path_is_imported_disc(old) && player_stage_path_is_imported_disc(first) &&
+           player_stage_path_is_imported_disc(second));
+    assert(player_stage_recover_imports(t.app->library.library_path));
+    assert(test_imports_entries(t.dir) == 6);
+
+    /* The same bytes under another name are the same import, and a cancelled pick leaves it. */
+    test_imports_pick(&t, "Renamed.PBP", "one", 3, again);
+    assert(strcmp(again, first) == 0);
+    player_app_finish_content_import(t.app, false);
+    assert(player_stage_path_is_imported_disc(first) && test_imports_entries(t.dir) == 6);
+
+    /* Removing one takes its folder and record, and nothing of the others. */
+    int index = player_app_find_game_by_disc_id(t.app, "OWN00002");
+    PlayerRemovalPlan plan;
+    assert(player_app_plan_game_removal(t.app, index, &plan));
+    assert(strcmp(plan.imported_discs[0], first) == 0);
+    assert(player_app_remove_game(t.app, index));
+    assert(nk_platform_path_missing(folder) && test_imports_entries(t.dir) == 4);
+    assert(nk_platform_file_exists(old) && nk_platform_file_exists(second));
+
+    /* A folder that holds something else is never taken over: the copy gets the next name. */
+    assert(nk_platform_mkdir_p(folder));
+    test_content_uri_path(other, folder, "mine.txt");
+    write_text_file(other, "mine");
+    test_imports_pick(&t, "EBOOT.PBP", "one", 3, again);
+    assert(strcmp(again, first) != 0 && nk_platform_file_exists(again));
+    player_app_finish_content_import(t.app, false);
+    assert(nk_platform_path_missing(again) && nk_platform_file_exists(other));
+    test_imports_close(&t);
+}
+
+/* A picked homebrew program takes along its own folder, which holds only the program. Failing
+ * before: that folder was imports, with every added disc in it. */
+static void test_content_uri_homebrew_alone(void) {
+    TestImports t;
+    char disc[NK_MAX_PATH], path[NK_MAX_PATH], again[NK_MAX_PATH], folder[NK_MAX_PATH];
+    char view[NK_MAX_PATH], game[NK_MAX_PATH], part[NK_MAX_PATH], code[64], message[512];
+    uint8_t program[128] = {0};
+    size_t len = 0;
+    PlayerPsnPackage package;
+    PlayerPsnConvertCallbacks hooks = {0};
+    test_imports_open(&t, "RMV15922");
+    test_imports_pick(&t, "Disc.iso", "a disc", 6, disc);
+    test_imports_add(&t, "HBA00001", disc, NULL);
+
+    build_synthetic_mips_elf(program);
+    memset(program + 64, 0, 4);
+    uint8_t *pbp = homebrew_pbp("Picked Homebrew", program, 88u, NULL, 0, &len);
+    test_imports_pick(&t, "EBOOT.PBP", pbp, len, path);
+    assert(player_psn_package_inspect(path, &package, code, sizeof(code), message, sizeof(message)));
+    assert(package.homebrew);
+    assert(player_psn_package_convert(&package, &hooks, code, sizeof(code), message,
+                                      sizeof(message)));
+    test_imports_add(&t, package.disc_id, package.iso_path, path);
+
+    test_imports_folder(path, folder);
+    const char *key = strrchr(folder, nk_platform_path_separator()) + 1;
+    assert(nk_pbp_homebrew_view_root(package.iso_path, view, sizeof(view)));
+    test_content_uri_path(part, view, "PSP");
+    test_content_uri_path(game, part, "GAME");
+    assert(test_imports_entries(game) == 1);
+    test_content_uri_path(part, game, key);
+    assert(test_imports_entries(part) == 1);
+    test_content_uri_path(game, part, "EBOOT.PBP");
+    assert(nk_platform_file_exists(game));
+
+    /* Removed with its copy kept, and added again: the same folder, so it goes on. */
+    assert(player_app_remove_game(t.app, player_app_find_game_by_disc_id(t.app, package.disc_id)));
+    assert(nk_platform_path_missing(folder) && nk_platform_file_exists(disc));
+    test_imports_pick(&t, "EBOOT.PBP", pbp, len, again);
+    assert(strcmp(again, path) == 0);
+    assert(player_psn_package_inspect(again, &package, code, sizeof(code), message,
+                                      sizeof(message)));
+    assert(package.iso_ready);
+    player_app_finish_content_import(t.app, false);
+    assert(nk_pbp_homebrew_delete_import(package.iso_path, message, sizeof(message)));
+    free(pbp);
+    test_imports_close(&t);
+}
+
+/* Removing a game while another disc is copied. Failing before: the removed game's copy stayed for
+ * good, since the running copy holds the imports lock. */
+static void test_content_uri_remove_during_copy(void) {
+    TestImports t;
+    char disc[NK_MAX_PATH], copying[NK_MAX_PATH], folder[NK_MAX_PATH];
+    test_imports_open(&t, "RMV25922");
+    test_imports_pick(&t, "Removed.iso", "removed", 7, disc);
+    test_imports_add(&t, "CPY00001", disc, NULL);
+    test_imports_pick(&t, "Next.iso", "next", 4, copying);
+    assert(player_app_remove_game(t.app, player_app_find_game_by_disc_id(t.app, "CPY00001")));
+    assert(nk_platform_file_exists(disc) && t.app->imports_cleanup_due);
+    /* The copy ends and its game is added: the removed game's copy goes then, once the disc check
+     * that was queued for it is through. */
+    test_imports_add(&t, "CPY00002", copying, NULL);
+    test_imports_folder(disc, folder);
+    assert(nk_platform_file_exists(disc) && t.app->imports_cleanup_due);
+    test_imports_checks(&t);
+    assert(nk_platform_path_missing(folder) && !t.app->imports_cleanup_due);
+    assert(test_imports_entries(t.dir) == 2 && nk_platform_file_exists(copying));
+
+    /* The app ends during the copy instead: the next start clears both. */
+    test_imports_pick(&t, "Removed.iso", "removed", 7, disc);
+    test_imports_add(&t, "CPY00001", disc, NULL);
+    char partial[NK_MAX_PATH];
+    test_imports_pick(&t, "Half.iso", "half", 4, partial);
+    assert(player_app_remove_game(t.app, player_app_find_game_by_disc_id(t.app, "CPY00001")));
+    player_stage_test_crash_import(t.app->pending_content_import);
+    t.app->pending_content_import = NULL;
+    assert(nk_platform_file_exists(disc) && nk_platform_file_exists(partial));
+    assert(player_stage_recover_imports(t.app->library.library_path));
+    assert(nk_platform_path_missing(disc) && nk_platform_path_missing(partial));
+    assert(test_imports_entries(t.dir) == 2 && nk_platform_file_exists(copying));
+    test_imports_close(&t);
+}
+
+/* One image under two names leaves one copy, the one the library uses. Failing before: the other
+ * copy stayed for good. */
+static void test_content_uri_same_disc_again(void) {
+    TestImports t;
+    char old[NK_MAX_PATH], path[NK_MAX_PATH], packed[NK_MAX_PATH], sha[65], error[256];
+    test_imports_open(&t, "RMV35922");
+    int others = t.app->library.count;
+    TestContentUriStream stream = { kImportAbc, sizeof(kImportAbc), 0, NULL };
+    PlayerStageImportOptions flat = { .max_bytes = 8, .expected_bytes = 3, .keep_digest = true };
+    assert(test_content_uri_copy(t.dir, "Old name.iso", &stream, &flat, old, sha, error));
+    test_imports_add(&t, "AGN00001", old, NULL);
+    test_imports_pick(&t, "New name.iso", kImportAbc, sizeof(kImportAbc), path);
+    assert(strcmp(path, old) != 0);
+    test_imports_add(&t, "AGN00001", path, NULL);
+
+    /* The disc checks find the two images equal, and the library merges them. */
+    test_imports_checks(&t);
+    assert(t.app->library.count == others + 1 && !t.app->imports_cleanup_due);
+    const NkGameEntry *entry = nk_library_find_by_disc_id(&t.app->library, "AGN00001");
+    assert(entry && player_stage_path_is_imported_disc(entry->iso_path));
+    assert(nk_platform_file_exists(old) != nk_platform_file_exists(path));
+    assert(test_imports_entries(t.dir) == 2);
+
+    /* A compressed image whose expanded image is used again from another file. */
+    test_imports_pick(&t, "First.cso", "first cso", 9, packed);
+    test_imports_add(&t, "AGN00002", t.f.iso, packed);
+    test_imports_pick(&t, "Second.cso", "second cso", 10, path);
+    test_imports_add(&t, "AGN00002", t.f.iso, path);
+    assert(nk_platform_path_missing(packed) && player_stage_path_is_imported_disc(path));
+    assert(test_imports_entries(t.dir) == 4);
+    test_imports_close(&t);
+}
+
+static bool test_imports_wanted(void *ctx, const char *path) {
+    return strcmp((const char *)ctx, path) == 0;
+}
+
+/* What the cleanup never deletes, and that it goes on after a stop in the middle. */
+static void test_content_uri_cleanup_rules(void) {
+    TestImports t;
+    char used[NK_MAX_PATH], path[NK_MAX_PATH], folder[NK_MAX_PATH], record[NK_MAX_PATH];
+    char backup[NK_MAX_PATH + 8], moved[NK_MAX_PATH], foreign[NK_MAX_PATH];
+    PlayerStageImportLease *lease;
+    test_imports_open(&t, "RMV45922");
+    const char *library = t.app->library.library_path;
+    test_imports_pick(&t, "Used.iso", "used", 4, used);
+    test_imports_add(&t, "RUL00001", used, NULL);
+    test_content_uri_path(foreign, t.dir, "Mine.iso");
+    write_text_file(foreign, "put here by hand");
+
+    /* An unused import: added, then its game is gone from the library file. */
+    test_imports_pick(&t, "Unused.iso", "unused", 6, path);
+    test_imports_add(&t, "RUL00002", path, NULL);
+    test_imports_folder(path, folder);
+    test_content_uri_path(record, t.dir, ".");
+    snprintf(record + strlen(record), sizeof(record) - strlen(record), "%s.sha256",
+             strrchr(folder, nk_platform_path_separator()) + 1);
+    assert(nk_platform_file_exists(record));
+    /* Its library entry names it: it stays. */
+    assert(player_stage_recover_imports(library) && nk_platform_file_exists(path));
+    assert(nk_library_commit_remove(&t.app->library, "RUL00002", NULL) == NK_OK);
+
+    /* A library that is missing, damaged, or only there as its backup deletes nothing. */
+    snprintf(backup, sizeof(backup), "%s.bak", library);
+    test_content_uri_path(moved, t.f.build_root, "library.kept");
+    (void)remove(moved);
+    assert(nk_rename_utf8(library, moved) == 0);
+    assert(!player_stage_clean_unused_imports(library, NULL, NULL) && nk_platform_file_exists(path));
+    write_text_file(library, "{ damaged");
+    assert(nk_platform_file_exists(backup));
+    assert(!player_stage_clean_unused_imports(library, NULL, NULL) && nk_platform_file_exists(path));
+    assert(player_stage_recover_imports(library) && nk_platform_file_exists(path));
+    assert(nk_remove_utf8(library) == 0 && nk_rename_utf8(moved, library) == 0);
+
+    /* A copy that waits for the library, a waiting question and a queue entry keep it. */
+    char waiting[NK_MAX_PATH];
+    test_imports_pick(&t, "Waiting.iso", "waiting", 7, waiting);
+    assert(!player_stage_clean_unused_imports(library, NULL, NULL) && nk_platform_file_exists(path));
+    lease = t.app->pending_content_import;
+    t.app->pending_content_import = NULL;
+    assert(player_stage_finish_import(lease, false) && nk_platform_path_missing(waiting));
+    assert(!player_stage_clean_unused_imports(library, test_imports_wanted, path));
+    assert(nk_platform_file_exists(path));
+    t.app->imports_cleanup_due = true;
+    snprintf(t.app->disc_check.queue[0].iso_path, sizeof(t.app->disc_check.queue[0].iso_path),
+             "%s", path);
+    t.app->disc_check.count = 1;
+    player_app_clean_imports(t.app);
+    assert(t.app->imports_cleanup_due && nk_platform_file_exists(path));
+    memset(&t.app->disc_check, 0, sizeof(t.app->disc_check));
+    t.app->active_view = VIEW_SUPPORTED_TITLE;
+    snprintf(t.app->inspecting_game.iso_path, sizeof(t.app->inspecting_game.iso_path), "%s", path);
+    player_app_clean_imports(t.app);
+    assert(t.app->imports_cleanup_due && nk_platform_file_exists(path));
+    memset(&t.app->inspecting_game, 0, sizeof(t.app->inspecting_game));
+    t.app->active_view = VIEW_LIBRARY;
+    /* A running game may still read it. */
+    t.app->is_game_running = true;
+    player_app_clean_imports(t.app);
+    assert(t.app->imports_cleanup_due && nk_platform_file_exists(path));
+    t.app->is_game_running = false;
+
+    /* Another file in its place, of the same size, is not ours. */
+    test_content_uri_path(moved, t.f.build_root, "import.kept");
+    (void)remove(moved);
+    assert(nk_rename_utf8(path, moved) == 0);
+    write_text_file(path, "UNUSED");
+    assert(player_stage_clean_unused_imports(library, NULL, NULL));
+    assert(nk_platform_file_exists(path) && nk_platform_file_exists(record));
+    assert(nk_remove_utf8(path) == 0);
+#if !defined(_WIN32) && !defined(_WIN64)
+    /* Neither is a link, to the file or to its folder. */
+    assert(symlink(moved, path) == 0);
+    assert(player_stage_clean_unused_imports(library, NULL, NULL));
+    assert(nk_platform_file_exists(moved) && !nk_platform_path_missing(path));
+    assert(nk_remove_utf8(path) == 0 && nk_platform_remove_empty_dir(folder));
+    char outside[NK_MAX_PATH], linked[NK_MAX_PATH];
+    test_content_uri_path(outside, t.f.build_root, "linked-import");
+    test_content_uri_path(linked, outside, "Unused.iso");
+    assert(nk_platform_mkdir_p(outside) && nk_rename_utf8(moved, linked) == 0);
+    assert(symlink(outside, folder) == 0);
+    assert(player_stage_clean_unused_imports(library, NULL, NULL));
+    assert(nk_platform_file_exists(linked));
+    assert(nk_remove_utf8(folder) == 0 && nk_platform_mkdir_p(folder));
+    assert(nk_rename_utf8(linked, moved) == 0 && test_remove_tree(outside));
+#endif
+    assert(nk_rename_utf8(moved, path) == 0);
+
+    /* Stopped after the file went: the record and the empty folder go at the next start. */
+    assert(nk_rename_utf8(path, moved) == 0);
+    assert(player_stage_recover_imports(library));
+    assert(nk_platform_path_missing(folder) && nk_platform_path_missing(record));
+
+    /* Unused, whole and ours: gone, with its folder and record. */
+    test_imports_pick(&t, "Unused.iso", "unused", 6, path);
+    test_imports_add(&t, "RUL00002", path, NULL);
+    assert(nk_library_commit_remove(&t.app->library, "RUL00002", NULL) == NK_OK);
+    memset(&t.app->disc_check, 0, sizeof(t.app->disc_check));
+    t.app->imports_cleanup_due = true;
+    player_app_clean_imports(t.app);
+    assert(!t.app->imports_cleanup_due);
+    assert(nk_platform_path_missing(folder) && nk_platform_path_missing(record));
+
+    /* Stopped before the move: the folder is there, the file is not. The next copy goes on. */
+    test_imports_pick(&t, "Unused.iso", "unused", 6, path);
+    player_stage_test_crash_import(t.app->pending_content_import);
+    t.app->pending_content_import = NULL;
+    assert(nk_remove_utf8(path) == 0 && nk_platform_dir_exists(folder));
+    test_imports_pick(&t, "Unused.iso", "unused", 6, moved);
+    assert(strcmp(moved, path) == 0);
+    player_app_finish_content_import(t.app, false);
+    assert(nk_platform_path_missing(folder));
+
+    assert(nk_platform_file_exists(used) && nk_platform_file_exists(foreign));
+    assert(test_imports_entries(t.dir) == 3);
+    test_imports_close(&t);
 }
 
 typedef struct {
@@ -29245,6 +29619,11 @@ static bool test_content_uri_import_verified(const char *only) {
 #ifdef NK_PLAYER_STATE_TEST_SEAMS
         { "sync", test_content_uri_sync },
         { "pending", test_content_uri_pending },
+        { "own-folder", test_content_uri_own_folder },
+        { "homebrew-alone", test_content_uri_homebrew_alone },
+        { "remove-during-copy", test_content_uri_remove_during_copy },
+        { "same-disc-again", test_content_uri_same_disc_again },
+        { "cleanup-rules", test_content_uri_cleanup_rules },
         { "font-transaction", test_content_uri_font_transaction },
 #endif
         { "font-cleanup", test_content_uri_font_cleanup },

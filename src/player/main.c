@@ -579,6 +579,7 @@ static void content_import_poll(PlayerApp *app) {
         }
     }
     content_import_release(job);
+    player_app_clean_imports(app);   /* a removal during the copy waited for it (#5922) */
 }
 
 /* SDL dialogs may call back off the main thread. Transfer a whole picked

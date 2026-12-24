@@ -958,6 +958,27 @@ NkResult nk_library_load(NkLibrary *lib, const char *file_path) {
     return library_load(lib, file_path, &primary_unreadable);
 }
 
+NkResult nk_library_load_primary(NkLibrary *lib, const char *file_path) {
+    char target[NK_MAX_PATH];
+    bool unreadable = false;
+    if (!lib) return NK_ERROR_GENERIC;
+    nk_library_init(lib);
+    if (file_path) {
+        if (strlen(file_path) >= sizeof(target)) return NK_ERROR_PATH_TOO_LONG;
+        snprintf(target, sizeof(target), "%s", file_path);
+    } else {
+        if (!nk_platform_get_path(NK_PATH_DATA, target, sizeof(target))) return NK_ERROR_IO;
+        size_t used = strlen(target);
+        int written = snprintf(target + used, sizeof(target) - used, "%clibrary.json",
+                               nk_platform_path_separator());
+        if (written < 0 || (size_t)written >= sizeof(target) - used) return NK_ERROR_PATH_TOO_LONG;
+    }
+    if (!nk_platform_file_exists(target)) return NK_ERROR_FILE_NOT_FOUND;
+    NkResult res = nk_library_load_from_file(lib, target, &unreadable);
+    if (res != NK_OK) nk_library_init(lib);
+    return res;
+}
+
 /* locks/library.lock beside the library file, as tools/nk_cli.py names it. */
 static bool library_lock_paths(const char *library_path, char *dir, size_t dir_len,
                                char *file, size_t file_len) {

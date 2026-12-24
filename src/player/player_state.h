@@ -1478,6 +1478,9 @@ struct PlayerApp {
     unsigned pick_serial;
     PlayerStageImportLease *pending_content_import;
     char pending_content_path[NK_MAX_PATH];
+    /* An imported copy may have lost its last user while it could not be deleted (another disc is
+       being copied, a game runs): player_app_clean_imports tries again. */
+    bool imports_cleanup_due;
     char content_import_notice[96];
     /* The Fonts & System step requests the host folder dialog for PSP font import through
        this flag; the event loop in main.c opens it. */
@@ -3410,6 +3413,9 @@ bool player_app_disc_copy_info(const PlayerApp *app, const GameRecord *game,
                                char *copy_size, size_t copy_size_cap);
 void player_app_finish_content_import(PlayerApp *app, bool committed);
 void player_app_content_import_inspected(PlayerApp *app);
+/* Delete the imported copies nothing uses, when a removal or a merge noted one (#5922). What
+ * cannot be deleted yet stays noted; the next start clears it at the latest. */
+void player_app_clean_imports(PlayerApp *app);
 void player_app_content_import_progress(PlayerApp *app, bool font, int percent);
 void player_app_wizard_back(PlayerApp *app);
 void player_app_wizard_cancel(PlayerApp *app);

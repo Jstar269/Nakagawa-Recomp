@@ -150,8 +150,8 @@ void player_stage_document_label(const char *display_name, char *out, size_t out
 void player_stage_import_test_fail_sync(unsigned nth);
 #endif
 
-/* Only direct, app-owned imports qualify. External originals and nested paths
- * are outside the removal scope. */
+/* Only app-owned imports qualify: a file in its own folder in imports, or in imports itself as
+ * older versions put it. External originals and other nested paths are outside the removal scope. */
 bool player_stage_path_is_imported_disc(const char *path);
 bool player_stage_remove_imported_disc(const char *path);
 bool player_stage_same_import_path(const char *left, const char *right);
@@ -160,7 +160,15 @@ typedef struct PlayerStageImportLease PlayerStageImportLease;
 /* The copy owns its receipt and file until the library commits. The lease
  * excludes recovery by another launcher until it is released. */
 bool player_stage_finish_import(PlayerStageImportLease *lease, bool committed);
+/* At start: resolve what an interrupted import left, then delete the unused imports below. */
 bool player_stage_recover_imports(const char *library_path);
+/* Whether something other than the library still names the import at path. */
+typedef bool (*PlayerStageImportWantedFn)(void *ctx, const char *path);
+/* Delete each import, by the rule of player_stage_path_is_imported_disc, that neither the library
+ * file nor wanted (NULL for none) names. Deletes nothing while an import runs or waits, or when
+ * the library file itself cannot be read. False when something is left to try again. */
+bool player_stage_clean_unused_imports(const char *library_path, PlayerStageImportWantedFn wanted,
+                                       void *ctx);
 #ifdef NK_PLAYER_STATE_TEST_SEAMS
 void player_stage_test_crash_import(PlayerStageImportLease *lease);
 #endif
@@ -190,6 +198,8 @@ bool player_stage_prepare_document(const char *uri, const char *display_name, in
 
 /* Write, sync and hash a private temporary copy, compare its read-back to
  * the streamed bytes, and promote the checked copy without replacing a file.
+ * With a lease (a picked disc) the copy gets a folder of its own in dest_dir;
+ * the same bytes imported before are used where they are.
  * A permanent copy's SHA-256 is kept beside it in a hidden write record. */
 bool player_stage_import_stream_verified(PlayerStageReadFn read_fn, void *read_ctx,
                                          const char *dest_dir, const char *filename,
