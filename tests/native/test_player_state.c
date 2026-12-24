@@ -7429,14 +7429,34 @@ static void test_android_package_import_validates_before_publish(void) {
              destination, disc);
     assert(nk_platform_mkdir_p_private(identity_parent));
     write_text_file(identity, "different identity");
+    snprintf(path, sizeof(path), "%s/packages", destination);
+    write_text_file(path, "not a folder");
     assert(!nk_title_manifest_import_android_package(inbox, destination, disc, title->id,
         false, "EBOOT.BIN", "1.00", iso, SR_CPUSTATE_ABI_VERSION, reason, sizeof(reason)));
     char *saved = read_text_file(identity);
     assert(saved && strcmp(saved, "different identity") == 0 && nk_platform_path_missing(installed));
     free(saved);
-    assert(nk_remove_utf8(identity) == 0);
+    /* #5902: that refusal came from a packages/ that can't be listed (a file is there). An
+       enhanced package of the disc needs the record too, and it is refused again. */
+    char packages[NK_MAX_PATH + 48], enhanced[NK_MAX_PATH + 80];
+    snprintf(packages, sizeof(packages), "%s/packages", destination);
+    assert(nk_remove_utf8(packages) == 0);
+    snprintf(enhanced, sizeof(enhanced), "%s/%s-enhanced-timing", packages, disc);
+    assert(nk_platform_mkdir_p_private(enhanced));
+    assert(!nk_title_manifest_import_android_package(inbox, destination, disc, title->id,
+        false, "EBOOT.BIN", "1.00", iso, SR_CPUSTATE_ABI_VERSION, reason, sizeof(reason)));
+    assert(strstr(reason, "conflicts with the library identity") && nk_platform_path_missing(installed));
+    saved = read_text_file(identity);
+    assert(saved && strcmp(saved, "different identity") == 0);
+    free(saved);
+    assert(nk_platform_remove_tree(enhanced, NULL));
+    /* Another disc's package needs its own record only: this one, which an older version left
+       behind, is replaced. */
+    snprintf(enhanced, sizeof(enhanced), "%s/TEST05902", packages);
+    assert(nk_platform_mkdir_p_private(enhanced));
     assert(nk_title_manifest_import_android_package(inbox, destination, disc, title->id,
         false, "EBOOT.BIN", "1.00", iso, SR_CPUSTATE_ABI_VERSION, reason, sizeof(reason)));
+    assert(nk_platform_remove_tree(enhanced, NULL));
     snprintf(path, sizeof(path), "%s/modules/fixture.prx", installed);
     char copied_hash[65];
     fixture_sha_file(path, copied_hash);
@@ -16541,6 +16561,178 @@ static void test_removal_takes_the_android_import_record(void) {
     remove(app->library.library_path);
     free(app);
     printf("PASS: remove game and data takes the Android import record with the package\n");
+}
+
+/* #5902: title-input-identities/<DISC>/title-input-identity.json is the disc's record that
+ * every package of it is checked against. Remove deletes it after the last package, so that a
+ * later import of a build with another record is accepted; the saves stay.
+ *
+ * Failing before: the record was still there after the removal, and the second import ended in
+ * "The inbox identity could not be installed or conflicts with the library identity." */
+static void test_removal_lets_a_build_with_another_record_in(void) {
+    const NkTitleEntry *title = NULL;
+    for (int i = 0; i < nk_title_catalog_count && !title; i++) {
+        const NkTitleEntry *entry = &nk_title_catalog_entries[i];
+        if (entry->id && strncmp(entry->id, "showcase-", 9) != 0 && entry->primary_disc_id)
+            title = entry;
+    }
+    assert(title != NULL);
+    const char *disc = title->primary_disc_id;
+    RemovalFixture f;
+    char inbox[NK_MAX_PATH], seed[NK_MAX_PATH], package[NK_MAX_PATH * 2];
+    char from[NK_MAX_PATH * 3], to[NK_MAX_PATH * 3], record[NK_MAX_PATH * 2];
+    char inbox_record[NK_MAX_PATH * 2], save[NK_MAX_PATH * 2];
+    char hash[65], media[256], reason[1024];
+    removal_fixture_make(&f, disc);
+    assert(nk_platform_remove_tree(f.package, NULL));
+    write_player_package_preflight_iso(f.iso, disc, "Removal import fixture", true);
+    unsigned char eboot[0x100] = {0};
+    memcpy(eboot, "~PSP", 4);
+    eboot[0x27] = 1;
+    eboot[0x55] = 0x10;
+    fixture_sha_bytes(eboot, sizeof(eboot), hash);
+    snprintf(media, sizeof(media),
+             "{\"executable\":{\"path\":\"PSP_GAME/SYSDIR/EBOOT.BIN\",\"sha256\":\"%s\"},\"modules\":[]}",
+             hash);
+    unsigned char arm64_elf[64] = {0x7f, 'E', 'L', 'F', 2, 1, 1};
+    arm64_elf[16] = 3;
+    arm64_elf[18] = 183;
+    removal_test_path(seed, sizeof(seed), native_test_get_root(), "removal5902.seed", NULL, NULL);
+    write_binary_file(seed, arm64_elf, sizeof(arm64_elf));
+    removal_test_path(inbox, sizeof(inbox), native_test_get_root(), "removal5902-inbox", NULL, NULL);
+    write_runtime_package_fixture_with_source_media(
+        inbox, disc, title->id, SR_CPUSTATE_ABI_VERSION, ANDROID_DEMO_LIBRARY, FIXTURE_SHA256,
+        seed, media);
+    removal_test_path(package, sizeof(package), inbox, "packages", disc, NULL);
+    snprintf(reason, sizeof(reason), "%s.exe", title->id);
+    removal_test_path(from, sizeof(from), package, reason, NULL, NULL);
+    removal_test_path(to, sizeof(to), package, ANDROID_DEMO_LIBRARY, NULL, NULL);
+    assert(nk_rename_utf8(from, to) == 0);
+    snprintf(reason, sizeof(reason), "%s_image.bin", title->id);
+    removal_test_path(from, sizeof(from), package, reason, NULL, NULL);
+    removal_test_path(to, sizeof(to), package, ANDROID_DEMO_IMAGE, NULL, NULL);
+    assert(nk_rename_utf8(from, to) == 0);
+    removal_test_path(record, sizeof(record), f.build_root, "title-input-identities", disc,
+                      "title-input-identity.json");
+    removal_test_path(inbox_record, sizeof(inbox_record), inbox, "title-input-identities", disc,
+                      "title-input-identity.json");
+
+    PlayerApp *app = removal_test_app(&f, disc);
+    assert(nk_title_manifest_import_android_package(inbox, f.build_root, disc, title->id, false,
+        "EBOOT.BIN", "1.00", f.iso, SR_CPUSTATE_ABI_VERSION, reason, sizeof(reason)));
+    assert(nk_platform_file_exists(record));
+    /* The next build's record: its bytes differ, which is what the check compares. */
+    FILE *append = nk_fopen_utf8(inbox_record, "ab");
+    assert(append && fputc('\n', append) != EOF && fclose(append) == 0);
+    /* The installed package needs its record: a build with another one is refused. */
+    assert(!nk_title_manifest_replace_android_package(inbox, f.build_root, disc, title->id, false,
+        "EBOOT.BIN", "1.00", f.iso, SR_CPUSTATE_ABI_VERSION, reason, sizeof(reason)));
+    assert(strstr(reason, "conflicts with the library identity"));
+
+    assert(player_app_remove_game_and_data(app, 0, 0u, reason, sizeof(reason)));
+    assert(!nk_platform_dir_exists(f.package) && nk_platform_path_missing(record));
+    removal_test_path(save, sizeof(save), f.saves, "SAVE.BIN", NULL, NULL);
+    assert(nk_platform_file_exists(save));
+    if (!nk_title_manifest_import_android_package(inbox, f.build_root, disc, title->id, false,
+            "EBOOT.BIN", "1.00", f.iso, SR_CPUSTATE_ABI_VERSION, reason, sizeof(reason))) {
+        fprintf(stderr, "Import after a removal was refused: %s\n", reason);
+        assert(false);
+    }
+    fixture_sha_file(record, hash);
+    fixture_sha_file(inbox_record, media);
+    assert(strcmp(hash, media) == 0 && nk_platform_file_exists(save));
+
+    assert(nk_platform_remove_tree(inbox, NULL) && nk_remove_utf8(seed) == 0);
+    removal_test_path(from, sizeof(from), f.build_root, "title-input-identities", NULL, NULL);
+    assert(nk_platform_remove_tree(from, NULL) && nk_platform_remove_tree(f.package, NULL));
+    assert(nk_platform_remove_tree(f.saves, NULL));
+    remove(app->library.library_path);
+    free(app);
+    printf("PASS: a removed game takes a build with another record, and its saves stay\n");
+}
+
+/* #5902: the record stays while another entry or a package of the disc needs it, exactly one
+ * file and its empty folder go, nothing goes through a link, and a removal that stopped part
+ * way is finished by the next one.
+ *
+ * Failing before: the record was never deleted. */
+static void test_removal_keeps_a_record_something_needs(void) {
+    RemovalFixture f;
+    PlayerRemovalPlan plan;
+    NkGameEntry second;
+    char error[NK_MAX_PATH + 128], records[NK_MAX_PATH], own[NK_MAX_PATH * 2];
+    char record[NK_MAX_PATH * 3], other[NK_MAX_PATH * 2], path[NK_MAX_PATH * 3];
+    static const char leaf[] = "title-input-identity.json";
+    removal_fixture_make(&f, "RMVE05902");
+    PlayerApp *app = removal_test_app(&f, "RMVE05902");
+    removal_test_path(records, sizeof(records), f.build_root, "title-input-identities", NULL, NULL);
+    removal_test_path(own, sizeof(own), records, "RMVE05902", NULL, NULL);
+    removal_test_path(record, sizeof(record), own, leaf, NULL, NULL);
+    removal_test_path(other, sizeof(other), records, "RMVE05903", NULL, NULL);
+    removal_test_tree(own, leaf, 80);
+    removal_test_tree(other, leaf, 80);
+
+    /* Two entries with one disc ID: removing one keeps the record. */
+    seed_entry(&second, "RMVE05902", "Removal Fixture (translation)");
+    snprintf(second.iso_path, sizeof(second.iso_path), "translation.iso");
+    snprintf(second.content_sha1, sizeof(second.content_sha1),
+             "0123456789abcdef0123456789abcdef01234567");
+    snprintf(second.content_crc32, sizeof(second.content_crc32), "01234567");
+    assert(nk_library_add_or_update(&app->library, &second) == NK_OK);
+    assert(nk_library_save(&app->library, app->library.library_path) == NK_OK);
+    player_app_sync_library(app);
+    assert(app->game_count == 3);
+    int index = player_app_find_added_game(app, &second);
+    assert(index >= 0 && player_app_plan_game_removal(app, index, &plan) && plan.files_shared);
+    assert(player_app_remove_game_and_data(app, index, 0u, error, sizeof(error)));
+    assert(app->game_count == 2 && nk_platform_file_exists(record));
+
+    /* It is listed once, with the package's size. */
+    assert(player_app_plan_game_removal(app, 0, &plan) && !plan.files_shared);
+    assert(plan.kind_bytes[PLAYER_REMOVAL_PACKAGE] == 3000u + 80u);
+    /* The package goes, the card stays because the library file can't be written: the next
+       Remove finishes. The record an interrupted removal left is found again, too. */
+    snprintf(path, sizeof(path), "%s.tmp", app->library.library_path);
+    assert(nk_platform_mkdir_p(path));
+    assert(!player_app_remove_game_and_data(app, 0, 0u, error, sizeof(error)));
+    assert(app->game_count == 2 && !nk_platform_dir_exists(f.package));
+    assert(nk_platform_path_missing(record) && nk_platform_path_missing(own));
+    assert(nk_platform_remove_tree(path, NULL));
+    removal_test_tree(own, leaf, 80);
+    removal_test_path(path, sizeof(path), own, "notes.txt", NULL, NULL);
+    write_text_file(path, "mine");
+    assert(player_app_remove_game_and_data(app, 0, 0u, error, sizeof(error)));
+    assert(app->game_count == 1 && nk_platform_path_missing(record));
+    assert(nk_platform_file_exists(path)); /* a file of somebody else's, so the folder stays */
+    removal_test_path(path, sizeof(path), other, leaf, NULL, NULL);
+    assert(nk_platform_file_exists(path));
+
+    /* A package of the disc that is still there keeps its record; when it is gone, so is it. */
+    removal_test_tree(own, leaf, 80);
+    removal_test_path(path, sizeof(path), f.build_root, "packages", "RMVE05902-enhanced-timing", NULL);
+    removal_test_tree(path, "package.json", 7);
+    assert(nk_title_manifest_remove_unused_identity(f.build_root, "RMVE05902"));
+    assert(nk_platform_file_exists(record));
+    assert(nk_platform_remove_tree(path, NULL));
+    assert(nk_title_manifest_remove_unused_identity(f.build_root, "RMVE05902"));
+    assert(nk_platform_path_missing(record));
+    assert(nk_title_manifest_remove_unused_identity(f.build_root, "RMVE05902"));
+#if !defined(_WIN32) && !defined(_WIN64)
+    /* Windows needs a privilege for a symlink, so only POSIX checks it. The disc's folder is a
+       link to another disc's: nothing behind it is deleted. */
+    assert(nk_platform_remove_tree(own, NULL) && symlink(other, own) == 0);
+    assert(nk_title_manifest_remove_unused_identity(f.build_root, "RMVE05902"));
+    removal_test_path(path, sizeof(path), other, leaf, NULL, NULL);
+    assert(nk_platform_file_exists(path));
+#endif
+    assert(nk_platform_remove_tree(records, NULL));
+    assert(nk_platform_remove_tree(f.saves, NULL));
+    remove(app->library.library_path);
+    /* The library was saved twice, so it has a .bak the next fixture must not load. */
+    snprintf(path, sizeof(path), "%s.bak", app->library.library_path);
+    remove(path);
+    free(app);
+    printf("PASS: remove game and data keeps a record that something still needs\n");
 }
 
 /* Audit 2026-11-17: Remove game and data deleted the folders, then took the card
@@ -33350,6 +33542,8 @@ int main(int argc, char **argv) {
     test_remove_from_library_deletes_what_nakagawa_built();
     test_removal_takes_every_enhanced_build();
     test_removal_takes_the_android_import_record();
+    test_removal_lets_a_build_with_another_record_in();
+    test_removal_keeps_a_record_something_needs();
     test_removal_says_when_the_card_stays();
     test_removal_without_a_library_file_deletes_nothing();
     test_error_card_names_its_own_image();

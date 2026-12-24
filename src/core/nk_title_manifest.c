@@ -6574,10 +6574,102 @@ typedef enum {
     PACKAGE_IMPORT_IDENTITY_CONFLICT
 } PackageImportCheck;
 
+/* THE RULE for the library's identity record (#5902),
+ * title-input-identities/<DISC>/title-input-identity.json under the user data root.
+ * Written by a build on the PC (write_local_title_input_identity in
+ * tools/nk_core/package_cache.py) and by Import here. Read to check a package against the
+ * disc it was built from: by the launch validator and the inbox comparison in this file, and by
+ * tools/nk_cli.py, tools/nk_doctor_checks.py and tools/nk_core/iso_inspect.py on the PC. Each of
+ * them finds it by the disc ID, so one record serves packages/<DISC> and every
+ * packages/<DISC>-enhanced-<variant>, whichever library entry they are used by. An Android
+ * export and a staged import carry a record of their own and never read this one.
+ *
+ * So the record is needed while packages/ holds a folder of the disc. Remove from library
+ * deletes it after the last one (nk_title_manifest_remove_unused_identity), and Import may
+ * replace one that an older version left behind. Until packages/ was read to its end and
+ * holds none, the record counts as needed: it stays, and a different one is refused. */
+typedef struct {
+    const char *disc;
+    bool found;
+} PackageDiscScan;
+
+/* An entry of any kind named <DISC> or <DISC>-enhanced-..., in either case, counts. */
+static bool package_disc_scan_name(const char *name, void *ctx) {
+    PackageDiscScan *scan = (PackageDiscScan *)ctx;
+    char head[10];
+    size_t length = strlen(scan->disc);
+    if (strlen(name) < length) return true;
+    snprintf(head, sizeof(head), "%.9s", name);
+    if (nk_ascii_casecmp(head, scan->disc) != 0) return true;
+    if (name[length] == '\0') {
+        scan->found = true;
+    } else {
+        char mark[sizeof("-enhanced-")];
+        snprintf(mark, sizeof(mark), "%.10s", name + length);
+        scan->found = nk_ascii_casecmp(mark, "-enhanced-") == 0;
+    }
+    return !scan->found;
+}
+
+static bool package_disc_scan_entry(const char *name, bool is_dir, void *ctx) {
+    (void)is_dir;
+    return package_disc_scan_name(name, ctx);
+}
+
+/* True only when no package of the disc is installed and all of packages/ could be read. */
+static bool package_disc_has_none(const char *root, const char *disc) {
+    char packages[NK_MAX_PATH * 2];
+    PackageDiscScan scan = {disc, false};
+    if (!package_join_path(packages, sizeof(packages), root, "packages")) return false;
+    if (nk_platform_path_missing(packages)) return true;
+    return nk_platform_list_dir_report_skipped(packages, package_disc_scan_entry,
+                                               package_disc_scan_name, &scan) && !scan.found;
+}
+
+/* The record's own folder and file, reached through no link: MISSING when a folder on the way
+ * is, OTHER when one is a link or no folder, UNKNOWN when that can't be told. */
+static NkEntryKind package_identity_entry(const char *root, const char *disc,
+                                          char parent[NK_MAX_PATH * 2],
+                                          char file[NK_MAX_PATH * 2]) {
+    char identities[NK_MAX_PATH * 2];
+    uint64_t size;
+    if (!package_join_path(identities, sizeof(identities), root, "title-input-identities") ||
+        !package_join_path(parent, NK_MAX_PATH * 2, identities, disc) ||
+        !package_join_path(file, NK_MAX_PATH * 2, parent, "title-input-identity.json"))
+        return NK_ENTRY_UNKNOWN;
+    const char *const folders[] = {identities, parent};
+    for (size_t i = 0; i < 2u; ++i) {
+        NkEntryKind kind = nk_platform_inspect_entry(folders[i], &size);
+        if (kind == NK_ENTRY_FILE) return NK_ENTRY_OTHER;
+        if (kind != NK_ENTRY_DIRECTORY) return kind;
+    }
+    return nk_platform_inspect_entry(file, &size);
+}
+
+bool nk_title_manifest_remove_unused_identity(const char *user_data_root, const char *disc_id) {
+    char disc[10], parent[NK_MAX_PATH * 2], file[NK_MAX_PATH * 2];
+    if (!nk_manifest_normalize_disc_id(disc_id, disc)) return true;
+    NkEntryKind kind = package_identity_entry(user_data_root, disc, parent, file);
+    if (kind == NK_ENTRY_UNKNOWN) return false;
+    if (kind != NK_ENTRY_FILE) return true;
+    if (!package_disc_has_none(user_data_root, disc)) return true;
+    if (nk_remove_utf8(file) != 0 && !nk_platform_path_missing(file)) return false;
+    /* Only an empty folder goes: anything else in it is not this record. */
+    (void)nk_platform_remove_empty_dir(parent);
+    return true;
+}
+
+/* Whether Import may put its record in the place of the library's different one. */
+static bool package_identity_replaceable(const char *root, const char *disc) {
+    char parent[NK_MAX_PATH * 2], file[NK_MAX_PATH * 2];
+    return package_identity_entry(root, disc, parent, file) == NK_ENTRY_FILE &&
+           package_disc_has_none(root, disc);
+}
+
 /* What Import accepts, read-only and in one place: the package and identity under
  * source_root (Import's private staging copy, or the inbox for the title page's
  * notice), and the library's identity record under user_data_root, which Import
- * never replaces when it differs (package_import_install_identity). */
+ * replaces only when no installed package needs it (package_import_install_identity). */
 static PackageImportCheck package_import_check(
     const char *source_root, const char *user_data_root, const char *disc,
     const char *title_id, bool is_experimental, const char *selected_executable,
@@ -6610,7 +6702,7 @@ static PackageImportCheck package_import_check(
         (!nk_platform_path_missing(existing) &&
          (!package_local_identity_file(user_data_root, disc, existing) ||
           !package_hash_file(identity, expected) || !package_hash_file(existing, actual) ||
-          strcmp(expected, actual) != 0))) {
+          (strcmp(expected, actual) != 0 && !package_identity_replaceable(user_data_root, disc))))) {
         snprintf(reason, reason_size,
                  "The inbox identity could not be installed or conflicts with the library identity.");
         return PACKAGE_IMPORT_IDENTITY_CONFLICT;
@@ -7094,11 +7186,15 @@ static bool package_import_install_identity(const char *root, const char *disc,
     if (moved < 0) return false;
     if (moved > 0) {
         /* Also handles retry after an interrupted import published the identity
-         * before its package. A differing record is never replaced. */
+         * before its package. A differing record is replaced only when no installed
+         * package needs it any more; the check is made again here, just before. */
         char existing[NK_MAX_PATH * 2], expected[65], actual[65];
         if (!package_local_identity_file(root, disc, existing) ||
-            !package_hash_file(source, expected) || !package_hash_file(existing, actual) ||
-            strcmp(expected, actual) != 0) return false;
+            !package_hash_file(source, expected) || !package_hash_file(existing, actual))
+            return false;
+        if (strcmp(expected, actual) != 0 &&
+            (!package_identity_replaceable(root, disc) || nk_rename_utf8(source, target) != 0))
+            return false;
     }
     return nk_platform_sync_dir(parent) && nk_platform_sync_dir(identities) &&
            nk_platform_sync_dir(root);

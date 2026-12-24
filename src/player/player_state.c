@@ -6107,6 +6107,16 @@ bool player_app_plan_game_removal(const PlayerApp *app, int game_index,
             ok = player_removal_add(plan, PLAYER_REMOVAL_PACKAGE, PLAYER_REMOVAL_ALWAYS, NULL,
                                     build_root, "imported-packages", record, NULL) && ok;
         }
+        /* The record of the disc the packages were built from (#5902). It is deleted last, and
+           only when no package of the disc is left: nk_title_manifest_remove_unused_identity
+           has the rule. */
+        size_t listed = plan->path_count;
+        if (player_disc_id_key(disc, key)) {
+            ok = player_removal_add(plan, PLAYER_REMOVAL_PACKAGE, PLAYER_REMOVAL_ALWAYS, NULL,
+                                    build_root, "title-input-identities", key,
+                                    "title-input-identity.json") && ok;
+            if (plan->path_count > listed) plan->paths[listed].input_record = true;
+        }
         /* Every enhanced build of the title: the timing, culling and timing+culling
            variants, and one left from a package since removed or replaced. Each is a
            packages/<DISC>-enhanced-<variant> folder (nk_title_manifest_package_dir_name),
@@ -6400,7 +6410,7 @@ bool player_app_remove_game_and_data(PlayerApp *app, int game_index, unsigned al
     for (int pass = 0; pass < 2; ++pass) {
         for (size_t i = 0; i < plan.path_count; ++i) {
             const PlayerRemovalPath *entry = &plan.paths[i];
-            if (entry->saves != (pass == 0)) continue;
+            if (entry->input_record || entry->saves != (pass == 0)) continue;
             if (entry->saves && !delete_saves) continue;
             if (entry->disc_copy && !delete_disc_copy) continue;
             const char *keep = entry->keep_child[0] && !delete_saves ? entry->keep_child : NULL;
@@ -6414,6 +6424,23 @@ bool player_app_remove_game_and_data(PlayerApp *app, int game_index, unsigned al
             }
             ++deleted;
         }
+    }
+    /* The disc's record goes after every package that needs it, so a removal that stopped
+       above has left it, and the next one finds it here again. */
+    for (size_t i = 0; i < plan.path_count; ++i) {
+        const PlayerRemovalPath *entry = &plan.paths[i];
+        char build_root[NK_MAX_PATH];
+        if (!entry->input_record) continue;
+        if (!player_app_data_root(app, build_root, sizeof(build_root)) ||
+            !nk_title_manifest_remove_unused_identity(build_root, plan.disc_id)) {
+            if (error && error_size) {
+                snprintf(error, error_size, "%s could not be deleted. Close any program "
+                         "using it and try again.", entry->path);
+            }
+            if (locked) nk_platform_file_lock_release(&lock);
+            return false;
+        }
+        ++deleted;
     }
     if (locked) nk_platform_file_lock_release(&lock);
     /* A card the library file then does not let go of (read-only, locked or a

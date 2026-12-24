@@ -1842,7 +1842,7 @@ typedef enum {
     PLAYER_REMOVAL_KIND_COUNT
 } PlayerRemovalKind;
 
-/* The fixed paths (eleven folders and the import record, twelve at most) and the
+/* The fixed paths (eleven folders, the import record and the disc's record) and the
    title's enhanced builds, one folder per variant left in packages/. */
 #define PLAYER_REMOVAL_PATH_CAP 32
 
@@ -1854,6 +1854,7 @@ typedef struct {
     PlayerRemovalKind kind;
     bool saves;              /* this path is save data */
     bool disc_copy;          /* this path is the opt-in disc copy and decrypted files */
+    bool input_record;       /* this file is the disc's record: deleted last, if unused */
     uint64_t bytes;
 } PlayerRemovalPath;
 

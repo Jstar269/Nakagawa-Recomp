@@ -332,7 +332,8 @@ bool nk_title_manifest_unpack_android_file(const char *file_path, const char *di
 /* Import a stock PC-built arm64 Android package for an existing library disc.
  * The inbox mirrors packages/ and title-input-identities/. Validate a private
  * staging copy against the live disc before publishing it, without replacing a
- * package or a different identity already in the library. Once it is in place, the
+ * package already in the library, or a different identity record that a package there
+ * needs; one that no installed package needs is replaced. Once it is in place, the
  * import record (imported-packages/<DISC>.json) names it for the title page (#4942). */
 bool nk_title_manifest_import_android_package(
     const char *inbox, const char *user_data_root, const char *disc_id,
@@ -351,6 +352,13 @@ bool nk_title_manifest_replace_android_package(
     const char *title_id, bool is_experimental, const char *selected_executable,
     const char *disc_version, const char *iso_path, uint32_t player_abi_version,
     char *reason, size_t reason_size);
+
+/* Remove from library's last step for a disc (#5902): deletes its identity record,
+ * title-input-identities/<DISC>/title-input-identity.json, and the folder when that leaves it
+ * empty. Nothing else is deleted, and nothing through a link. The record stays, and this is
+ * true, while packages/ holds a package of the disc or can't be read. False only when the
+ * record could not be looked up or deleted; calling it again is safe. */
+bool nk_title_manifest_remove_unused_identity(const char *user_data_root, const char *disc_id);
 
 /* How a validation checks the source disc image against the digests its title input identity
  * records (its "source_media": the executable and the modules).
