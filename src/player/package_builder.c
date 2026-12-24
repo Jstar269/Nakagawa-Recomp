@@ -1018,6 +1018,53 @@ static bool followed_response(PackageHttpFollowed *followed, PackageHttpResponse
     return true;
 }
 
+static const char k_request_cancelled[] = "refused: the request was canceled";
+
+/* WinHTTP's error numbers, from Microsoft's "Error Messages (Winhttp.h)" reference: written here
+   so that a host without WinHTTP can test the words, and checked against winhttp.h where the
+   transport is built. */
+enum {
+    NK_WINHTTP_TIMEOUT = 12002,
+    NK_WINHTTP_NAME_NOT_RESOLVED = 12007,
+    NK_WINHTTP_CANNOT_CONNECT = 12029,
+    NK_WINHTTP_CONNECTION_ERROR = 12030,
+    NK_WINHTTP_SECURE_CERT_DATE_INVALID = 12037,
+    NK_WINHTTP_SECURE_CERT_CN_INVALID = 12038,
+    NK_WINHTTP_SECURE_INVALID_CA = 12045,
+    NK_WINHTTP_SECURE_CERT_REV_FAILED = 12057,
+    NK_WINHTTP_SECURE_INVALID_CERT = 12169,
+    NK_WINHTTP_SECURE_CERT_REVOKED = 12170,
+    NK_WINHTTP_SECURE_FAILURE = 12175,
+    NK_WINHTTP_SECURE_CERT_WRONG_USAGE = 12179
+};
+
+const char *package_http_winhttp_failure(uint32_t error, char *text, size_t text_size) {
+    switch (error) {
+        case NK_WINHTTP_TIMEOUT:
+            return "the request timed out";
+        case NK_WINHTTP_NAME_NOT_RESOLVED:
+            return "the host name was not found";
+        case NK_WINHTTP_CANNOT_CONNECT:
+            return "the connection was refused or the host could not be reached";
+        case NK_WINHTTP_CONNECTION_ERROR:
+            return "the connection was closed";
+        case NK_WINHTTP_SECURE_CERT_DATE_INVALID:
+        case NK_WINHTTP_SECURE_CERT_CN_INVALID:
+        case NK_WINHTTP_SECURE_INVALID_CA:
+        case NK_WINHTTP_SECURE_CERT_REV_FAILED:
+        case NK_WINHTTP_SECURE_INVALID_CERT:
+        case NK_WINHTTP_SECURE_CERT_REVOKED:
+        case NK_WINHTTP_SECURE_FAILURE:
+        case NK_WINHTTP_SECURE_CERT_WRONG_USAGE:
+            return "the host's certificate was not accepted";
+        default:
+            break;
+    }
+    if (!text || text_size == 0u) return "WinHTTP failed";
+    snprintf(text, text_size, "WinHTTP error %lu", (unsigned long)error);
+    return text;
+}
+
 /* The rule of package_http_open_following (follow, and 200 required), of
    package_http_open_following_any (follow) and of package_http_open_once. */
 static bool http_open_hops(PackageHttpGetOnce get_once, void *get_context,
@@ -1052,7 +1099,13 @@ static bool http_open_hops(PackageHttpGetOnce get_once, void *get_context,
         if (!get_once(get_context, followed->final_url, user_agent, hop)) {
             refused = hop->refused;
             failure = hop->failure;
-            failed_status = 0;
+            if (redirects > 0 && refused && refused != k_request_cancelled) {
+                /* The client did not take the address the redirect named, but the request that
+                   got the redirect was sent: the redirect's status is what failed. */
+                refused = NULL;
+            } else {
+                failed_status = 0;
+            }
             memset(hop, 0, sizeof(*hop));   /* no answer: nothing to close */
             break;
         }
@@ -1108,8 +1161,6 @@ bool package_http_open_once(PackageHttpGetOnce get_once, void *get_context,
     return http_open_hops(get_once, get_context, options, url, allowed_hosts, response, false,
                           false);
 }
-
-static const char k_request_cancelled[] = "refused: the request was canceled";
 
 #if defined(_WIN32) || defined(_WIN64)
 /* One lock guards whether a cancel came and which slot is in a call: package_http_cancel closes
@@ -1198,7 +1249,18 @@ typedef struct WinHttpDownload {
     PackageHttpCallSlot request; /* WinHTTP's request handle, used only between a begin and an end */
     char final_url[2048];
     PackageHttpCancel *cancel; /* the options', or NULL */
+    DWORD error; /* GetLastError's number for the last call on the request; 0 when it worked */
 } WinHttpDownload;
+
+#define WINHTTP_ERROR_IS(name) (NK_WINHTTP_##name == ERROR_WINHTTP_##name)
+typedef char winhttp_error_numbers_match[
+    WINHTTP_ERROR_IS(TIMEOUT) && WINHTTP_ERROR_IS(NAME_NOT_RESOLVED) &&
+    WINHTTP_ERROR_IS(CANNOT_CONNECT) && WINHTTP_ERROR_IS(CONNECTION_ERROR) &&
+    WINHTTP_ERROR_IS(SECURE_CERT_DATE_INVALID) && WINHTTP_ERROR_IS(SECURE_CERT_CN_INVALID) &&
+    WINHTTP_ERROR_IS(SECURE_INVALID_CA) && WINHTTP_ERROR_IS(SECURE_CERT_REV_FAILED) &&
+    WINHTTP_ERROR_IS(SECURE_INVALID_CERT) && WINHTTP_ERROR_IS(SECURE_CERT_REVOKED) &&
+    WINHTTP_ERROR_IS(SECURE_FAILURE) && WINHTTP_ERROR_IS(SECURE_CERT_WRONG_USAGE) ? 1 : -1];
+#undef WINHTTP_ERROR_IS
 
 /* One WinHTTP call on the request, between package_http_call_begin and _end: false when it was
    not made, failed, or a cancel came. `call` is evaluated only after the begin succeeded. */
@@ -1208,6 +1270,7 @@ typedef struct WinHttpDownload {
 #define WINHTTP_REQUEST(state) ((HINTERNET)(state)->request.handle)
 
 static bool winhttp_request_call_end(WinHttpDownload *state, bool result) {
+    state->error = result ? 0u : GetLastError(); /* before anything else can change it */
     const bool open = package_http_call_end(state->cancel, &state->request);
     return result && open;
 }
@@ -1326,6 +1389,24 @@ const char *package_builder_native_session_user_agent(const PackageHttpOptions *
     return NULL;
 }
 
+/* Closes a request that gave no usable answer and says why in the response: a cancel, else the
+   status of an answer that cannot be used, else (http_status 0) WinHTTP's error. False, for the
+   caller to return. */
+static bool winhttp_open_failed(WinHttpDownload *state, PackageHttpResponse *response,
+                                int http_status, DWORD error) {
+    PackageHttpCancel *cancel = state->cancel;
+    winhttp_close(state);
+    if (http_cancel_requested(cancel)) {
+        response->refused = k_request_cancelled;
+    } else if (http_status != 0) {
+        response->http_status = http_status;
+    } else {
+        response->failure = package_http_winhttp_failure((uint32_t)error, response->failure_text,
+                                                         sizeof(response->failure_text));
+    }
+    return false;
+}
+
 static bool winhttp_open_request(void *context, const char *url, const char *allowed_hosts,
                                  PackageHttpResponse *response, const char *method,
                                  const char *content_type, const void *body, size_t body_size,
@@ -1383,11 +1464,9 @@ static bool winhttp_open_request(void *context, const char *url, const char *all
     state->cancel = cancel;
     state->request.close = winhttp_close_handle;
     state->session = winhttp_open_session(user_agent);
-    if (!state->session) {
-        winhttp_close(state);
-        return false;
-    }
+    if (!state->session) return winhttp_open_failed(state, response, 0, GetLastError());
     WinHttpSetTimeouts(state->session, 15000, 15000, 30000, 30000);
+    int redirect_status = 0; /* the last redirect's; 0 before one */
     for (int redirects = 0; redirects <= (follow_redirects ? 5 : 0); redirects++) {
         wchar_t host[256];
         wchar_t path[2048];
@@ -1396,22 +1475,18 @@ static bool winhttp_open_request(void *context, const char *url, const char *all
         DWORD status_size = sizeof(status);
         if (!winhttp_url_parts(state->final_url, host, sizeof(host) / sizeof(host[0]),
                                path, sizeof(path) / sizeof(path[0]))) {
-            winhttp_close(state);
-            return false;
+            return winhttp_open_failed(state, response, redirect_status,
+                                       ERROR_WINHTTP_INVALID_URL);
         }
         state->connection = WinHttpConnect(state->session, host,
                                             INTERNET_DEFAULT_HTTPS_PORT, 0);
-        if (!state->connection) {
-            winhttp_close(state);
-            return false;
-        }
+        if (!state->connection) return winhttp_open_failed(state, response, 0, GetLastError());
         state->request.handle = WinHttpOpenRequest(state->connection, wide_method, path,
                                                    NULL, WINHTTP_NO_REFERER,
                                                    WINHTTP_DEFAULT_ACCEPT_TYPES,
                                                    WINHTTP_FLAG_SECURE);
         if (!state->request.handle) {
-            winhttp_close(state);
-            return false;
+            return winhttp_open_failed(state, response, 0, GetLastError());
         }
         DWORD redirect_policy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
         /* Each call starts only while no cancel came, and ends the request when one came
@@ -1430,28 +1505,24 @@ static bool winhttp_open_request(void *context, const char *url, const char *all
                                              WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
                                              WINHTTP_HEADER_NAME_BY_INDEX, &status, &status_size,
                                              WINHTTP_NO_HEADER_INDEX))) {
-            winhttp_close(state);
-            if (http_cancel_requested(cancel)) response->refused = k_request_cancelled;
-            return false;
+            return winhttp_open_failed(state, response, 0, state->error);
         }
         if (follow_redirects &&
             (status == 301 || status == 302 || status == 303 || status == 307 || status == 308)) {
             DWORD location_size = sizeof(location);
+            redirect_status = (int)status;
             if (!WINHTTP_REQUEST_CALL(state, WinHttpQueryHeaders(
                                                  WINHTTP_REQUEST(state), WINHTTP_QUERY_LOCATION,
                                                  WINHTTP_HEADER_NAME_BY_INDEX, location,
                                                  &location_size, WINHTTP_NO_HEADER_INDEX)) ||
                 !location[0]) {
-                winhttp_close(state);
-                if (http_cancel_requested(cancel)) response->refused = k_request_cancelled;
-                return false;
+                return winhttp_open_failed(state, response, redirect_status, 0u);
             }
             int converted = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, location,
                                                  -1, state->final_url,
                                                  sizeof(state->final_url), NULL, NULL);
             if (converted <= 0) {
-                winhttp_close(state);
-                return false;
+                return winhttp_open_failed(state, response, redirect_status, 0u);
             }
             if (!allowed_url(state->final_url, allowed_hosts)) {
                 /* Not a download: the response carries the rejected redirect target so the caller's
@@ -1495,8 +1566,7 @@ static bool winhttp_open_request(void *context, const char *url, const char *all
         response->close = winhttp_close;
         return true;
     }
-    winhttp_close(state);
-    return false;
+    return winhttp_open_failed(state, response, redirect_status, 0u); /* one redirect too many */
 }
 
 static bool winhttp_open(void *context, const char *url, const char *allowed_hosts,

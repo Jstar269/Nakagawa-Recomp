@@ -2784,6 +2784,22 @@ static bool curl_get(const PackageCurlApi *api, PackageHttpCancel *cancel, const
     return package_http_curl_get_once(&client, url, user_agent, hop);
 }
 
+/* A scripted redirect, then a cancel before libcurl is asked for the address it named. */
+typedef struct {
+    HopScript script;
+    PackageCurlClient client;
+} RedirectThenCancel;
+
+static bool redirect_then_cancel(void *context, const char *url, const char *user_agent,
+                                 PackageHttpHop *hop) {
+    RedirectThenCancel *state = (RedirectThenCancel *)context;
+    if (state->script.requests == 0) {
+        return scripted_get_once(&state->script, url, user_agent, hop);
+    }
+    package_http_cancel(state->client.cancel);
+    return package_http_curl_get_once(&state->client, url, user_agent, hop);
+}
+
 static void test_curl_answers(const PackageCurlApi *api) {
     static const char url[] = DOWNLOAD "v0.0.2/file";
     PackageHttpHop hop;
@@ -2883,7 +2899,29 @@ static void test_curl_answers(const PackageCurlApi *api) {
         (void)fake_curl_answer(OK_HEADERS, "hello");
         assert(!package_http_open_following(package_http_curl_get_once, &client, &options, url,
                                             UPDATE_HOSTS, &response));
-        assert(g_curl.requests == 1 && response.refused != NULL);
+        assert(g_curl.requests == 1);
+        /* #5540: the first request was sent, so the redirect failed and nothing says "refused". */
+        assert(response.refused == NULL && response.http_status == 302 &&
+               response.failure == NULL && response.read == NULL);
+        assert_curl_idle();
+        /* A first address libcurl does not take is still refused: nothing was sent. */
+        fake_curl_reset();
+        assert(!package_http_open_following(package_http_curl_get_once, &client, &options,
+                                            DOWNLOAD "v0.0.2/a b", UPDATE_HOSTS, &response));
+        assert(g_curl.requests == 0 && response.refused != NULL && response.http_status == 0);
+        /* So is a request a cancel ended between two hops, as on Windows. */
+        RedirectThenCancel cancelled;
+        memset(&cancelled, 0, sizeof(cancelled));
+        cancelled.client = client;
+        cancelled.client.cancel = package_http_cancel_create();
+        assert(cancelled.client.cancel != NULL);
+        script_hop(&cancelled.script, 302, ASSET_HOST "a", NULL);
+        assert(!package_http_open_following(redirect_then_cancel, &cancelled, &options, url,
+                                            UPDATE_HOSTS, &response));
+        assert(g_curl.requests == 0 && response.http_status == 0);
+        assert(response.refused &&
+               strcmp(response.refused, "refused: the request was canceled") == 0);
+        package_http_cancel_destroy(cancelled.client.cancel);
         assert_curl_idle();
     }
     /* The single request of the other features: no redirect is followed, and whatever

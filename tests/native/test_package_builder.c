@@ -5163,6 +5163,43 @@ static void test_native_transport_user_agent_limit(void) {
     assert(!response.refused); /* refused for its host, which names no user agent */
 }
 
+/* #5540: the words a failed WinHTTP request leaves for the developer log, by its error number, so
+ * that a certificate that is not accepted reads differently from a missing network. The numbers
+ * are Microsoft's; the Windows build checks them against winhttp.h. */
+static void test_winhttp_failure_words(void) {
+    static const struct {
+        uint32_t error;
+        const char *words;
+    } k_cases[] = {
+        {12002u, "the request timed out"},
+        {12007u, "the host name was not found"},
+        {12029u, "the connection was refused or the host could not be reached"},
+        {12030u, "the connection was closed"},
+        {12037u, "the host's certificate was not accepted"}, /* out of date */
+        {12038u, "the host's certificate was not accepted"}, /* another host's */
+        {12045u, "the host's certificate was not accepted"}, /* an unknown issuer */
+        {12057u, "the host's certificate was not accepted"}, /* revocation not checked */
+        {12169u, "the host's certificate was not accepted"},
+        {12170u, "the host's certificate was not accepted"}, /* revoked */
+        {12175u, "the host's certificate was not accepted"},
+        {12179u, "the host's certificate was not accepted"}, /* not for a server */
+        {12152u, "WinHTTP error 12152"},
+        {12157u, "WinHTTP error 12157"},
+        {0u, "WinHTTP error 0"},
+        {UINT32_MAX, "WinHTTP error 4294967295"},
+    };
+    PackageHttpResponse response;
+    printf("[PACKAGE_BUILDER_TEST] Subtest: a failed WinHTTP request names its reason\n");
+    for (size_t i = 0; i < sizeof(k_cases) / sizeof(k_cases[0]); i++) {
+        memset(&response, 0, sizeof(response));
+        const char *words = package_http_winhttp_failure(k_cases[i].error, response.failure_text,
+                                                         sizeof(response.failure_text));
+        printf("   %lu: %s\n", (unsigned long)k_cases[i].error, words);
+        assert(strcmp(words, k_cases[i].words) == 0);
+    }
+    assert(strcmp(package_http_winhttp_failure(12152u, NULL, 0u), "WinHTTP failed") == 0);
+}
+
 /* Audit F-32444050: the player's shutdown waited for a RetroAchievements request on its way,
  * up to WinHTTP's timeouts. A cancel ends the request using it (its handle is closed, which
  * ends the blocked call) and refuses every later one before anything is opened. Nothing can be
@@ -5485,6 +5522,7 @@ int main(int argc, char *argv[]) {
 #if defined(_WIN32) || defined(_WIN64)
     test_native_download_verification();
     test_native_transport_user_agent_limit();
+    test_winhttp_failure_words();
     test_native_transport_cancel();
     test_native_transport_cancel_ordering();
 #else

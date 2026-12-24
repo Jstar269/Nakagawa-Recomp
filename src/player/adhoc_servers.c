@@ -213,7 +213,7 @@ NkAdhocListStatus nk_adhoc_list_parse(const char *text, size_t len, NkAdhocServe
 /* A request the transport did not open: nothing was sent (there is no libcurl it can use, for one),
  * the list's host answered with an HTTP error, or the request failed. The picker's sentence is the
  * same for the last two; the log says which it was, with the HTTPS client's own reason where it
- * gives one (WinHTTP gives none). */
+ * gives one. */
 static NkAdhocListStatus list_unopened(const PackageHttpResponse *response, NkAdhocListLogFn log,
                                        void *log_context) {
     NkAdhocListStatus status = NK_ADHOC_LIST_UNREACHABLE;
