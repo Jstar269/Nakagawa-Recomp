@@ -61,6 +61,8 @@ attestation check for `nakagawa_player.exe`. That check needs the GitHub CLI; pl
    choose **Done**. This is the name games see for your PSP, not an account sign-in. It opens only on the first
    start; later starts go straight to the library. To change the nickname later, open **Settings**, then
    **Online and developer**, and choose **Nickname**.
+5. Nakagawa then asks once: **Tell me when a newer version is out?** You can change your answer in
+   **Settings > Updates**.
 
 `nakagawa_player.exe` has no Windows publisher signature, so SmartScreen may say "Windows protected your PC"
 the first time you run it. SmartScreen warns about unrecognized apps and about unsafe ones, and it cannot tell

@@ -21,6 +21,7 @@ the two demos under **Test this PC**.
 - Before you play, Nakagawa backs up that game's saves if they changed. It keeps five versions. Change the number or
   turn it off in **Settings > Game > Auto save backups**.
 - The shared Memory Stick holds up to 32 GB if your drive has the room, and saving stays quick with many files on it.
+- Your saves and button settings survive a stopped move or a failed write.
 - On Windows, opening a file that another program is using no longer empties it.
 - If you close Nakagawa while a game is running, it warns you first. Close it again to quit, and you lose what the game
   hasn't saved.
@@ -45,6 +46,8 @@ the two demos under **Test this PC**.
   same files, needs no administrator rights, and adds Nakagawa to the Start menu. It uses the same library, saves and
   settings as a normal ZIP copy ([about the installer](SETUP.md#windows-installer-setupexe)).
 - Button names match what is printed on your controller.
+- On the first start, Nakagawa asks once if it should tell you about new versions. You can change this in **Settings >
+  Updates**. Android doesn't ask yet.
 - The player rests while its window is out of sight, and your screen can sleep.
 - Two new switches in **Settings > Online and developer**, both off by default: **Discord status** shows the game you
   play in Discord on Windows, and **Show news** loads project news.
@@ -61,6 +64,8 @@ needs a few [more steps](FIRST_GAME.md#8-update-without-leaving-your-data-behind
 
 Then choose **Rebuild all** in the library for the games an older version built. Keep the old folder and your backup
 until you have checked your saves.
+
+Used Online play before? Turn it on again once. Its page tells you what's new.
 
 ## Optional features
 
@@ -84,6 +89,11 @@ Tennis.
   server. The connection is not encrypted ([how](ONLINE_FEATURES.md#online-play)).
 - **Local play** (Experimental) joins devices on one home network, with no internet server
   ([how](ONLINE_FEATURES.md#local-play)).
+- **Fair rooms:** online, everyone plays the original game. Turn off 60 FPS and cheats for a game before you join a
+  room.
+- **Nakagawa mark:** Online play adds an invisible mark to your name, so that Nakagawa players can be counted. It holds
+  no ID, but the server and other players there can tell that you use Nakagawa.
+- **Who is playing:** with Online play on, the library shows how many people are playing online.
 
 ## Checking your download
 
