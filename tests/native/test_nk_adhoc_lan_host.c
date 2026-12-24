@@ -250,6 +250,16 @@ typedef struct Raw {
     int closed;
 } Raw;
 
+/* The host sees connections from this local port come from addr; with addr 0, from where they are. The
+ * system may give a new socket the port of a closed one, so what the port meant before goes. */
+static void map_port(uint16_t port, uint32_t addr) {
+    unsigned kept = 0u;
+    for (unsigned i = 0u; i < g_map_n; i++)
+        if (g_map[i].port != port) g_map[kept++] = g_map[i];
+    g_map_n = kept;
+    if (addr && g_map_n < 64u) g_map[g_map_n++] = (AddrMap){port, addr};
+}
+
 /* Connects to 127.0.0.1:port; with map_to set, the host sees the connection come from map_to. */
 static void raw_open(Raw *r, uint16_t port, uint32_t map_to, int rcvbuf) {
     memset(r, 0, sizeof *r);
@@ -272,11 +282,7 @@ static void raw_open(Raw *r, uint16_t port, uint32_t map_to, int rcvbuf) {
         return;
     }
     r->local_port = ntohs(sa.sin_port);
-    if (map_to && g_map_n < 64u) {
-        g_map[g_map_n].port = r->local_port;
-        g_map[g_map_n].addr = map_to;
-        g_map_n++;
-    }
+    map_port(r->local_port, map_to);
     sa.sin_port = htons(port);
     if (connect(r->fd, (struct sockaddr *)&sa, (socklen_t)sizeof sa) != 0) {
         r->closed = 1;
@@ -2539,6 +2545,11 @@ static void test_sources_outside_the_network(void) {
     if (!rig_start(&r, NULL)) return;
     nk_lan_host_set_peer_addr_hook_for_test(map_hook, NULL);
     const uint16_t lp = nk_lan_host_lobby_port(r.h);
+    map_port(1u, 0x08080808u);
+    map_port(2u, 0x0a000005u);
+    map_port(1u, 0u);
+    CHECK(map_hook(LOOPBACK_IP, 1u, NULL) == LOOPBACK_IP && map_hook(LOOPBACK_IP, 2u, NULL) == 0x0a000005u,
+          "a new socket on a closed one's port comes from its own address");
     uint8_t login[NK_LOBBY_LOGIN_SIZE];
     (void)nk_lobby_login(login, MAC_A, "Outsider", PRODUCT);
     static const uint32_t outside[] = {0x08080808u /* 8.8.8.8 */, 0xc0a80114u /* 192.168.1.20 */,
@@ -2792,24 +2803,29 @@ static void test_stop_lets_a_stream_finish(void) {
     rig_stop(&r);
 }
 
-/* Another device's blocks that are still on their way when the host stops: two, each `gap_ms` after the
- * last. The thread notes when the second was sent. */
+/* Another device's blocks that are still on their way when the host stops, each LATE_GAP_MS after the
+ * last. The thread notes the longest time from one to the next, the first counted from `begin`. */
+#define LATE_BLOCKS 4u
+#define LATE_GAP_MS 22u
 typedef struct Late {
     Raw *snd;
-    unsigned gap_ms;
-    int sent;
-    uint64_t sent_at;
+    uint64_t begin;
+    unsigned sent;
+    uint64_t longest_ms;
 } Late;
 
 static void late_run(Late *l) {
     uint8_t block[NK_RELAY_PTP_DATA_HEADER_SIZE + 4u];
     (void)nk_relay_ptp_data_header(block, 4u);
     memcpy(block + NK_RELAY_PTP_DATA_HEADER_SIZE, "late", 4u);
-    for (unsigned i = 0u; i < 2u; i++) {
-        test_sleep_ms(l->gap_ms);
+    uint64_t last = l->begin;
+    for (unsigned i = 0u; i < LATE_BLOCKS; i++) {
+        test_sleep_ms(LATE_GAP_MS);
         if (raw_send_some(l->snd, block, sizeof block) == (long)sizeof block) l->sent++;
+        const uint64_t now = test_now_ms();
+        if (now - last > l->longest_ms) l->longest_ms = now - last;
+        last = now;
     }
-    l->sent_at = test_now_ms();
 }
 #ifdef _WIN32
 static DWORD WINAPI late_thread(LPVOID arg) {
@@ -2823,11 +2839,12 @@ static void *late_thread(void *arg) {
 }
 #endif
 
-/* Blocks that reach the host a little after the stop began are still relayed. The host waits 50 ms for
- * them (LAN_HOST_SETTLE_STREAM_MS). Only a try whose blocks were really sent within 40 ms can tell; on a
- * busy machine another try follows. */
+/* Blocks that reach the host after the stop began are still relayed. The host waits 50 ms for each
+ * (LAN_HOST_SETTLE_STREAM_MS), counted from the one before: the last two come later than 50 ms after the
+ * stop began. Only a try with at most 40 ms from block to block can tell; on a busy machine another try
+ * follows. All four then come within 160 of the 200 ms for relaying (LAN_HOST_STOP_RELAY_MS). */
 static void test_stop_waits_for_the_network(void) {
-    const size_t want = 2u * (NK_RELAY_PTP_DATA_HEADER_SIZE + 4u);
+    const size_t want = LATE_BLOCKS * (NK_RELAY_PTP_DATA_HEADER_SIZE + 4u);
     bool told = false;
     for (unsigned n = 0u; n < 40u && !told; n++) {
         Rig r;
@@ -2837,8 +2854,7 @@ static void test_stop_waits_for_the_network(void) {
         const bool opened = open_stream(&r, &a, &b, &lb, &snd, &rcv, 0);
         CHECK(opened, "stop, late blocks: the stream opens");
         if (opened) {
-            Late l = {&snd, 12u, 0, 0u};
-            const uint64_t begin = test_now_ms();
+            Late l = {&snd, test_now_ms(), 0u, 0u};
 #ifdef _WIN32
             HANDLE th = CreateThread(NULL, 0u, late_thread, &l, 0u, NULL);
             const bool started = th != NULL;
@@ -2857,11 +2873,11 @@ static void test_stop_waits_for_the_network(void) {
                 pthread_join(th, NULL);
 #endif
             }
-            if (started && l.sent_at - begin <= 40u) {
+            if (started && l.longest_ms <= 40u) {
                 told = true;
                 const bool ended = raw_closed(&rcv);
-                CHECK(l.sent == 2 && ended && rcv.in_len == want,
-                      "stop, late blocks: B reads both, then the end (%u of %u bytes)", (unsigned)rcv.in_len,
+                CHECK(l.sent == LATE_BLOCKS && ended && rcv.in_len == want,
+                      "stop, late blocks: B reads all, then the end (%u of %u bytes)", (unsigned)rcv.in_len,
                       (unsigned)want);
             }
         }
