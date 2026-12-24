@@ -22401,6 +22401,21 @@ static int sdt_plant_sfo(const char *root, const char *leaf, uint8_t crypt_mode)
     return sdt_write(path, b, sizeof(b));
 }
 
+/* Runs the savedata request in SDT_PARAM and returns its result. *said is 1 when the log says
+ * "savedata: LOAD refused: <folder><reason>", the whole sentence to its line end (#4509). */
+static uint32_t sdt_refused_load(const char *folder, const char *reason, int *said) {
+    char log[4096] = "", want[1024];
+    FILE *capture = NULL;
+    int saved = -1;
+    const int capturing = hle_data_stderr_capture_begin(&capture, &saved);
+    const uint32_t result = sr_savedata_execute(SDT_PARAM);
+    if (capturing) hle_data_stderr_capture_end(capture, saved, log, sizeof(log));
+    fputs(log, stderr);
+    snprintf(want, sizeof(want), "savedata: LOAD refused: %s%s\n", folder, reason);
+    *said = capturing && count_occurrences(log, want) == 1 && count_occurrences(log, " refused: ") == 1;
+    return result;
+}
+
 /* #1387: the secure modes store unencrypted files, and a save a PSP encrypted is refused,
  * never handed back as ciphertext, replaced or deleted. */
 static void test_savedata_encrypted_save_refused(void) {
@@ -22425,6 +22440,16 @@ static void test_savedata_encrypted_save_refused(void) {
                    MEM_R32(SDT_PARAM + 0x7cu) == 0x1234u,
                "a load of an encrypted save is refused with LOAD_DATA_BROKEN and writes nothing");
     }
+    /* The log's reason says what this project does not do. MUTANT: the sentence before #4474,
+     * which said who holds the keys. */
+    int said = 0;
+    sdt_param(2u /* LOAD */, "NKSECURE", "SLOT", "DATA.BIN");
+    expect(sdt_refused_load(dir, " is an encrypted save (SAVEDATA_PARAMS mode 0x41); this project does "
+                                 "not implement save encryption, so the save is left unchanged",
+                            &said) == 0x80110306u && said,
+           "a refused load of an encrypted save logs its mode and that save encryption is not implemented");
+    expect(sdt_read(path, text, sizeof(text)) && !strcmp(text, "CIPHER"),
+           "the refused loads leave the encrypted save as it is");
     sdt_param(3u /* SAVE */, "NKSECURE", "SLOT", "DATA.BIN");
     fd_guest_copy(SDT_BUF, "OVER", 4u);
     MEM_W32(SDT_PARAM + 0x7cu, 4u);
@@ -22465,6 +22490,12 @@ static void test_savedata_encrypted_save_refused(void) {
         memset(SR_HOST_LINEAR(SDT_BUF), 0xee, 0x100u);
         expect(sr_savedata_execute(SDT_PARAM) == 0x80110306u && MEM_R8(SDT_BUF) == 0xeeu,
                "a load beside an unreadable PARAM.SFO is refused and writes nothing");
+        snprintf(dir, sizeof(dir), "%s/PSP/SAVEDATA/NKDAMAGEDSLOT", root);
+        expect(sdt_refused_load(dir, " has a PARAM.SFO that cannot be read, so the save may be encrypted; "
+                                     "it is left exactly as it is", &said) == 0x80110306u && said,
+               "a refused load beside an unreadable PARAM.SFO logs that the save may be encrypted");
+        expect(sdt_read(path, text, sizeof(text)) && !strcmp(text, "MAYBE-CIPHER"),
+               "the refused loads leave that save as it is");
         sdt_param(3u, "NKDAMAGED", "SLOT", "DATA.BIN");
         fd_guest_copy(SDT_BUF, "OVER", 4u);
         MEM_W32(SDT_PARAM + 0x7cu, 4u);
@@ -22481,7 +22512,6 @@ static void test_savedata_encrypted_save_refused(void) {
                    strstr(s_test_toast_text, "NKDAMAGEDSLOT is a PSP save") != NULL,
                "a save with an unreadable PARAM.SFO is said once in the game too");
     }
-    (void)dir;
     sdt_root_end(root, old);
 }
 
