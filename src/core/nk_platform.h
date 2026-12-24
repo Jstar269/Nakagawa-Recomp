@@ -1212,8 +1212,9 @@ bool nk_platform_android_import_environment(void *jni_env);
    does not check it, so text from native code goes through here instead (#5130). NULL when the text
    is not well-formed or Java has no memory for it, after an NK_JAVA_TEXT_REFUSED line in the system
    log that names the value by `what` ("argument 3"), never by its content; no Java exception is
-   left pending. from_java also takes text Java gave through JNI's GetStringUTFChars, as SDL's
-   strings are: Modified UTF-8 may write a character past U+FFFF as two surrogates. */
+   left pending, and errno is EILSEQ for text that is not well-formed, else ENOMEM. from_java also
+   takes text Java gave through JNI's GetStringUTFChars, as SDL's strings are: Modified UTF-8 may
+   write a character past U+FFFF as two surrogates. */
 void *nk_platform_android_new_string(void *jni_env, const char *text, const char *what,
                                      bool from_java);
 

@@ -736,12 +736,14 @@ _SAVE_TREE_PROBE = r"""
 """
 
 
-#: A stand-in JNI for the functions test_a_launch_reaches_java_whole_or_not_at_all cuts from
-#: nk_platform_posix.c: strings are UTF-16 units, the call numbered s_fail_at fails as Java does,
+#: A stand-in JNI for the functions _build_java_text cuts from nk_platform_posix.c and
+#: player_host.c: strings are UTF-16 units, the call numbered s_fail_at fails as Java does,
 #: with an exception pending, and any call but the ones JNI allows then ends the program.
 _JAVA_TEXT_HARNESS = r"""
 #include "nk_platform.h"
 #include "nk_shared_helpers.h"
+#include "setup_staging.h"
+#include <errno.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -754,9 +756,11 @@ _JAVA_TEXT_HARNESS = r"""
 typedef uint16_t jchar;
 typedef int32_t jsize;
 typedef unsigned char jboolean;
+typedef signed char jbyte;
 #define JNI_TRUE 1
+#define JNI_OK 0
 typedef struct Object { size_t count; jchar units[1024]; struct Object *items[16]; } Object;
-typedef Object *jobject, *jstring, *jclass, *jobjectArray, *jmethodID;
+typedef Object *jobject, *jstring, *jclass, *jobjectArray, *jbyteArray, *jmethodID;
 typedef const struct Jni *JNIEnv;
 
 static int s_calls, s_fail_at, s_pending, s_frames;
@@ -770,6 +774,20 @@ static int fails(void) { clean(); if (++s_calls != s_fail_at) return 0; s_pendin
 static jclass FindClass(JNIEnv *e, const char *name) { (void)e; (void)name; return fails() ? NULL : &s_class; }
 static jmethodID GetStaticMethodID(JNIEnv *e, jclass c, const char *n, const char *s) {
     (void)e; (void)c; (void)n; (void)s; clean(); return &s_method;
+}
+static jclass GetObjectClass(JNIEnv *e, jobject o) { (void)e; (void)o; clean(); return &s_class; }
+static jmethodID GetMethodID(JNIEnv *e, jclass c, const char *n, const char *s) {
+    (void)e; (void)c; (void)n; (void)s; clean(); return &s_method;
+}
+/* queryImportMetadata: the document's name and size, as bytes. */
+static jobject CallObjectMethod(JNIEnv *e, jobject o, jmethodID m, ...) {
+    static Object name = { .count = 5, .units = { 'a', '.', 'i', 's', 'o' } };
+    static Object size = { .count = 2, .units = { '4', '2' } };
+    static Object both = { .count = 2, .items = { &name, &size } };
+    (void)e; (void)o; (void)m; clean(); return &both;
+}
+static void GetByteArrayRegion(JNIEnv *e, jbyteArray a, jsize first, jsize count, jbyte *out) {
+    (void)e; clean(); for (jsize i = 0; i < count; i++) out[i] = (jbyte)a->units[first + i];
 }
 static jobject CallStaticObjectMethod(JNIEnv *e, jclass c, jmethodID m, ...) {
     (void)e; (void)c; (void)m; clean(); return s_activity_environment;
@@ -828,6 +846,10 @@ static jboolean CallStaticBooleanMethod(JNIEnv *e, jclass c, jmethodID m, ...) {
 struct Jni {
     __typeof__(&FindClass) FindClass;
     __typeof__(&GetStaticMethodID) GetStaticMethodID;
+    __typeof__(&GetObjectClass) GetObjectClass;
+    __typeof__(&GetMethodID) GetMethodID;
+    __typeof__(&CallObjectMethod) CallObjectMethod;
+    __typeof__(&GetByteArrayRegion) GetByteArrayRegion;
     __typeof__(&CallStaticObjectMethod) CallStaticObjectMethod;
     __typeof__(&NewString) NewString;
     __typeof__(&NewObjectArray) NewObjectArray;
@@ -844,10 +866,46 @@ struct Jni {
     __typeof__(&CallStaticBooleanMethod) CallStaticBooleanMethod;
 };
 static const struct Jni s_table = {
-    FindClass, GetStaticMethodID, CallStaticObjectMethod, NewString, NewObjectArray, SetObjectArrayElement,
+    FindClass, GetStaticMethodID, GetObjectClass, GetMethodID, CallObjectMethod, GetByteArrayRegion,
+    CallStaticObjectMethod, NewString, NewObjectArray, SetObjectArrayElement,
     GetObjectArrayElement, GetArrayLength, GetStringLength, GetStringRegion, ExceptionCheck, ExceptionClear,
     DeleteLocalRef, PushLocalFrame, PopLocalFrame, CallStaticBooleanMethod
 };
+
+/* What player_host_import_content_uri calls: the staging functions show what they were given, and
+ * SDL opens nothing. */
+#define __ANDROID__ 1
+typedef struct SDL_IOStream SDL_IOStream;
+#define SDL_IO_STATUS_EOF 1
+static JNIEnv s_env = &s_table;
+static void *SDL_GetAndroidJNIEnv(void) { return &s_env; }
+static void *SDL_GetAndroidActivity(void) { return &s_class; }
+static const char *SDL_GetError(void) { return "SDL opens nothing here"; }
+static SDL_IOStream *SDL_IOFromFile(const char *uri, const char *mode) { printf("open(%s, %s)\n", uri, mode); return NULL; }
+static size_t SDL_ReadIO(SDL_IOStream *io, void *buf, size_t cap) { (void)io; (void)buf; (void)cap; return 0; }
+static int SDL_GetIOStatus(SDL_IOStream *io) { (void)io; return SDL_IO_STATUS_EOF; }
+static int64_t SDL_GetIOSize(SDL_IOStream *io) { (void)io; return -1; }
+static void SDL_CloseIO(SDL_IOStream *io) { (void)io; }
+void player_stage_document_label(const char *name, char *out, size_t size) {
+    (void)snprintf(out, size, "%s", name ? name : "");
+}
+bool player_stage_prepare_document(const char *uri, const char *display_name, int64_t provider_size,
+                                   bool font, PlayerStageImportOptions *options,
+                                   char *name, size_t name_size, char *error, size_t error_size) {
+    (void)uri; (void)font; (void)options; (void)error; (void)error_size;
+    printf("document(%s, %lld)\n", display_name ? display_name : "(null)", (long long)provider_size);
+    (void)snprintf(name, name_size, "%s", display_name ? display_name : "none");
+    return true;
+}
+bool player_stage_import_stream_verified(PlayerStageReadFn read_fn, void *read_ctx,
+                                         const char *dest_dir, const char *filename,
+                                         const PlayerStageImportOptions *options,
+                                         char *out_path, size_t out_path_size, char out_sha256[65],
+                                         char *error, size_t error_size) {
+    (void)read_fn; (void)read_ctx; (void)dest_dir; (void)filename; (void)options; (void)out_path;
+    (void)out_path_size; (void)out_sha256; (void)error; (void)error_size;
+    return false;
+}
 
 """
 _JAVA_TEXT_MAIN = r"""
@@ -886,6 +944,15 @@ int main(int argc, char **argv) {
         return 0;
     }
     s_fail_at = atoi(argv[2]);
+    if (strcmp(argv[1], "document") == 0) {
+        char name[64] = "the last document", error[256] = "";
+        const PlayerStageImportOptions options = { .expected_bytes = -1 };
+        const bool ok = player_host_import_content_uri(argv[3], "/imports", false, options, NULL, 0u, NULL,
+                                                       name, sizeof name, error, sizeof error);
+        if (s_pending || s_frames) { puts("left an exception or a local frame"); return 3; }
+        printf("name=%s\n%s\nimported=%d\n", name, error, ok);
+        return 0;
+    }
     const char *const args[] = { "/program", argv[4], argv[5], NULL };
     const char *const vars[] = { argv[6], argv[7], NULL };
     const bool started = android_start_title(&env, argv[3], args, vars, argv[8], argv[9], "P=pid", "E=exit");
@@ -2100,8 +2167,51 @@ class AndroidAppContractTests(unittest.TestCase):
              'NewStringUTF(env, "io.github.jstar269.nakagawa.NakagawaHost$Surface")')])
         host = (ROOT / "src" / "player" / "player_host.c").read_text(encoding="utf-8")
         self.assertIn('nk_platform_android_new_string(env, uri, "the document address", true)', host)
-        # SDL_IOFromFile gives the same address to Java, so a refused one ends the import before it.
-        self.assertLess(host.index("if (refused) {"), host.index('SDL_IOFromFile(uri, "rb")'))
+
+    @staticmethod
+    def _build_java_text(work: Path) -> Path:
+        """The functions that give Java text, cut from their sources and built against _JAVA_TEXT_HARNESS."""
+        posix = (ROOT / "src" / "core" / "nk_platform_posix.c").read_text(encoding="utf-8")
+        host = (ROOT / "src" / "player" / "player_host.c").read_text(encoding="utf-8")
+
+        def cut(source: str, start: str, end: str) -> str:
+            begin = source.index(start)
+            return source[begin:source.index(end, begin)]
+
+        code = (cut(posix, "void *nk_platform_android_new_string(", "/* The player's libmain.so is loaded")
+                + cut(posix, "static bool android_import_environment(", "bool nk_platform_android_import_environment(")
+                + cut(posix, "/* One element of android_string_array", "bool nk_platform_spawn_process(")
+                + cut(host, "#if defined(__ANDROID__)\nstatic char *player_host_metadata_text(",
+                      "#if defined(__ANDROID__)\n/* The launcher activity's method"))
+        (work / "text.c").write_text(_JAVA_TEXT_HARNESS + code + _JAVA_TEXT_MAIN, encoding="utf-8")
+        program = work / "text"
+        subprocess.run(["cc", "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-I", str(ROOT / "src" / "core"),
+                        "-I", str(ROOT / "src" / "player"), str(work / "text.c"),
+                        str(ROOT / "src" / "core" / "nk_shared_helpers.c"), "-o", str(program)], check=True)
+        return program
+
+    @unittest.skipUnless(sys.platform.startswith("linux") and shutil.which("cc"), "needs a Linux C compiler")
+    def test_a_refused_document_address_ends_the_import(self) -> None:
+        """#5130: SDL_IOFromFile gives Java the same address, so a refused one ends the import before
+        it. The message says which of the two went wrong, and no earlier document's name is left."""
+        with tempfile.TemporaryDirectory(prefix="nk-java-text-") as tmp:
+            program = self._build_java_text(Path(tmp))
+
+            def run(fail_at: int, uri: str | bytes) -> list[str]:
+                ran = subprocess.run([str(program), "document", str(fail_at), uri], stdout=subprocess.PIPE,
+                                     timeout=60, check=True)
+                return ran.stdout.decode("utf-8", "replace").splitlines()
+
+            self.assertEqual(run(0, "content://a/\U0001F3AE"), [
+                "document(a.iso, 42)", "open(content://a/\U0001F3AE, rb)", "name=a.iso",
+                "Nakagawa could not open the picked file (SDL opens nothing here).", "imported=0"])
+            self.assertEqual(run(0, b"content://a/\xff"), [
+                "NK_JAVA_TEXT_REFUSED the document address: not valid UTF-8", "name=",
+                "Nakagawa could not open the picked file (its address is not valid text).", "imported=0"])
+            # The second call that can fail makes the string; the first is the local frame.
+            self.assertEqual(run(2, "content://a/b"), [
+                "NK_JAVA_TEXT_REFUSED the document address: no memory for the Java string", "name=",
+                "Nakagawa could not open the picked file (not enough memory).", "imported=0"])
 
     @unittest.skipUnless(sys.platform.startswith("linux") and shutil.which("cc"), "needs a Linux C compiler")
     def test_a_launch_reaches_java_whole_or_not_at_all(self) -> None:
@@ -2109,22 +2219,8 @@ class AndroidAppContractTests(unittest.TestCase):
         that stops on a call made while an exception is pending. A character past U+FFFF arrives in a
         launch argument; text that is not UTF-8 starts nothing and is named without its content; and
         so does every single failure Java can report."""
-        posix = (ROOT / "src" / "core" / "nk_platform_posix.c").read_text(encoding="utf-8")
-
-        def cut(start: str, end: str) -> str:
-            begin = posix.index(start)
-            return posix[begin:posix.index(end, begin)]
-
-        code = (cut("void *nk_platform_android_new_string(", "/* The player's libmain.so is loaded")
-                + cut("static bool android_import_environment(", "bool nk_platform_android_import_environment(")
-                + cut("/* One element of android_string_array", "bool nk_platform_spawn_process("))
         with tempfile.TemporaryDirectory(prefix="nk-java-text-") as tmp:
-            work = Path(tmp)
-            (work / "text.c").write_text(_JAVA_TEXT_HARNESS + code + _JAVA_TEXT_MAIN, encoding="utf-8")
-            program = work / "text"
-            subprocess.run(["cc", "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-I", str(ROOT / "src" / "core"),
-                            str(work / "text.c"), str(ROOT / "src" / "core" / "nk_shared_helpers.c"),
-                            "-o", str(program)], check=True)
+            program = self._build_java_text(Path(tmp))
 
             def run(*args: str | bytes) -> list[str]:
                 ran = subprocess.run([str(program), *args], stdout=subprocess.PIPE, timeout=60, check=True)

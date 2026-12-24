@@ -2110,13 +2110,14 @@ void *nk_platform_android_new_string(void *jni_env, const char *text, const char
     jchar *units = length <= INT32_MAX ? (jchar *)malloc((length + 1u) * sizeof(*units)) : NULL;
     const bool valid = units && nk_utf8_to_utf16(text, from_java, units, length, &count);
     jstring made = valid ? (*env)->NewString(env, units, (jsize)count) : NULL;
+    const bool refused = units && !valid;
     if (!made) {
-        const bool refused = units && !valid;
         if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
         __android_log_print(ANDROID_LOG_ERROR, "nakagawa", "NK_JAVA_TEXT_REFUSED %s: %s", what,
                             refused ? "not valid UTF-8" : "no memory for the Java string");
     }
     free(units);
+    if (!made) errno = refused ? EILSEQ : ENOMEM;
     return made;
 }
 

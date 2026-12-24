@@ -1212,6 +1212,9 @@ static void test_utf16_text(void) {
     CHECK(!nk_utf16_to_utf8(pad, 3u, text, 5u) && text[0] == '\0' && text[5] == '\0',
           "UTF-8 with no room for its end is refused");
     CHECK(!nk_utf16_to_utf8(pad, 2u, text, sizeof text), "a pair cut by the count is refused");
+    const uint16_t unpaired[2] = { 0xD83Cu, 'a' };
+    CHECK(!nk_utf16_to_utf8(unpaired, 2u, text, sizeof text) && text[0] == '\0',
+          "a high surrogate, then a letter, is refused");
     const uint16_t nul[3] = { 'a', 0u, 'b' };
     CHECK(!nk_utf16_to_utf8(nul, 3u, text, sizeof text) && text[0] == '\0',
           "a NUL inside the text is refused, not cut there");

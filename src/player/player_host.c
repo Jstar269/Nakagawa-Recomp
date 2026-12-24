@@ -292,8 +292,9 @@ static char *player_host_metadata_text(JNIEnv *env, jobjectArray metadata, jsize
 }
 
 /* The name and size the document's provider gives, NULL and *size unchanged when it gives none.
- * *refused: the address cannot be a Java string, so nothing may pass it on to Java (#5130). */
-static char *player_host_document_metadata(const char *uri, int64_t *size, bool *refused) {
+ * *refused: 0, or why the address cannot be a Java string (EILSEQ or ENOMEM, as
+ * nk_platform_android_new_string says), so nothing may pass it on to Java (#5130). */
+static char *player_host_document_metadata(const char *uri, int64_t *size, int *refused) {
     JNIEnv *env = (JNIEnv *)SDL_GetAndroidJNIEnv();
     if (!env || (*env)->PushLocalFrame(env, 8) != JNI_OK) {
         if (env) (*env)->ExceptionClear(env);
@@ -306,7 +307,7 @@ static char *player_host_document_metadata(const char *uri, int64_t *size, bool 
     /* SDL gave the address, as Java gave it to SDL. */
     jstring document = query ? (jstring)nk_platform_android_new_string(env, uri, "the document address", true)
                              : NULL;
-    *refused = query && !document;
+    *refused = query && !document ? errno : 0;
     jobjectArray metadata = document
         ? (jobjectArray)(*env)->CallObjectMethod(env, activity, query, document) : NULL;
     char *name = NULL;
@@ -352,12 +353,14 @@ bool player_host_import_content_uri(const char *uri, const char *dest_dir, bool 
     char filename[256];
     char *name = NULL;
     int64_t size = -1;
+    if (out_name && out_name_size) out_name[0] = '\0';
 #if defined(__ANDROID__)
-    bool refused = false;
+    int refused = 0;
     name = player_host_document_metadata(uri, &size, &refused);
     if (refused) {   /* SDL_IOFromFile would hand the same text to Java */
         if (error && error_size) {
-            snprintf(error, error_size, "Nakagawa could not open the picked file (its address is not valid text).");
+            snprintf(error, error_size, "Nakagawa could not open the picked file (%s).",
+                     refused == ENOMEM ? "not enough memory" : "its address is not valid text");
         }
         return false;
     }
