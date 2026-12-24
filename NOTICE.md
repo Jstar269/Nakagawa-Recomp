@@ -31,7 +31,7 @@ We aim to respond promptly and will remove material where appropriate.
   GPL-2.0-or-later, with its own third-party notices. Several HLE, GE, VFPU and
   recompiler structures are translated or adapted through the sal063 lineage;
   the files that say so in their headers are `src/rt/hle.c`, the files split from it (`hle_audio.c`, `hle_audio_codec.c`, `hle_cache_dma.c`, `hle_data.c`, `hle_display.c`, `hle_font.c`, `hle_ge.c`, `hle_host.c`, `hle_input.c`, `hle_internal.h`, `hle_io.c`, `hle_kernel_interrupt.c`, `hle_kernel_memory.c`, `hle_kernel_module.c`, `hle_kernel_sync.c`, `hle_kernel_thread.c`, `hle_kernel_time.c`, `hle_kernel_utils.c`, `hle_mpeg.c`, `hle_network.c`, `hle_npdrm.c`, `hle_route.c`, `hle_rtc.c`, `hle_system.c`, `hle_umd.c`, `hle_utility.c`), `sce_kernel_errors.h`, `hle_power.c/.h`,
-  `ge.c`, `ge_vram_cli.c`, `motion_tap.c`, `src/rt/gpu_sdl3vk/shaders/psp_tnl.vert`, `mpeg.c`, `recomp.c/.h`, `savedata.c`, `vfpu_interp.c` and `evf.h`. PPSSPP-origin data is retained only where the profile records
+  `ge.c`, `ge_vram_cli.c`, `motion_tap.c`, `tests/native/motion_tap_selftest.c`, `src/rt/gpu_sdl3vk/shaders/psp_tnl.vert`, `mpeg.c`, `recomp.c/.h`, `savedata.c`, `vfpu_interp.c` and `evf.h`. PPSSPP-origin data is retained only where the profile records
   its exact path, revision and notice. The per-file lineage, the pin status (the exact PPSSPP
   revision of the inherited files is unknown) and the GPL-2.0-or-later files under `src/` are
   listed in [`src/rt/PROVENANCE.md`](src/rt/PROVENANCE.md).
@@ -170,8 +170,9 @@ We aim to respond promptly and will remove material where appropriate.
   (`7539ae8b6568ad29ed78a753404351daf3b5cca7`), with `ffx_core_glsl.h` from SDK v1.1.4
   (`c6efa6bf7f2027b3ec94f28578bb5965eabb9e55`). SDK v2.4.0 lists its MIT files one by one; the listing is
   kept as `LICENSE-AMD.md` beside `LICENSE.txt` and the pinned manifest under
-  `third_party/fidelityfx_sdk/`. The C hosts `src/rt/fsr3_*` and `src/rt/gpu_sdl3vk/fsr3_*` are
-  translated from the SDK's C++ and keep AMD's notice.
+  `third_party/fidelityfx_sdk/`. The C host in `src/rt/fsr3_host.c/.h`,
+  `src/rt/fsr3_jitter.c/.h`, `src/rt/fsr3_fg_host.c/.h`, `src/rt/gpu_sdl3vk/fsr3_pass.c` and
+  `src/rt/gpu_sdl3vk/fsr3_fg_pass.c` is translated from the SDK's C++ and keeps AMD's notice.
 - **Anime4K v4.0.1** — `MIT`, Copyright (c) 2019-2021 bloc97. The byte-identical shader, its licence and
   the pinned manifest are under `third_party/anime4k/`; `tools/anime4k_port.py` wraps its passes as
   `src/rt/gpu_sdl3vk/shaders/anime4k_cnn_x2_m_*.comp`, which keep the notice.

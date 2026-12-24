@@ -558,12 +558,13 @@ _HEADER_LINES = 40
 _STOP_DIRECTORIES = ("src", "src/rt", "src/core", "third_party", "third_party/licenses")
 
 
-def _tracked_source_files() -> list[Path]:
-    """Tracked source, shader and build files under src/ and third_party/ (not licence texts or data)."""
+def _tracked_source_files(*roots: str) -> list[Path]:
+    """Tracked source, shader and build files (not licence texts or data), by default under src/ and third_party/."""
     import subprocess
 
     listing = subprocess.run(
-        ["git", "ls-files", "src", "third_party"], cwd=ROOT, capture_output=True, text=True, check=True
+        ["git", "ls-files", "--", *(roots or ("src", "third_party"))],
+        cwd=ROOT, capture_output=True, text=True, check=True,
     ).stdout.splitlines()
     return [ROOT / name for name in listing if Path(name).suffix.lower() in _SOURCE_SUFFIXES and (ROOT / name).is_file()]
 
@@ -757,12 +758,27 @@ class TestNoticeNamesWhatTheFilesSay(unittest.TestCase):
     """NOTICE.md names each linked component and the origins the files' own headers state (#5829)."""
 
     def setUp(self) -> None:
-        self.notice = " ".join((ROOT / "NOTICE.md").read_text(encoding="utf-8").split())
+        text = (ROOT / "NOTICE.md").read_text(encoding="utf-8")
+        self.notice = " ".join(text.split())
+        self.entries = re.split(r"(?m)^(?=- \*\*|#)", text)
+
+    def entry(self, name: str) -> str:
+        """The one NOTICE.md list entry whose bold title starts with `name`."""
+        found = [entry for entry in self.entries if entry.startswith(f"- **{name}")]
+        self.assertEqual(len(found), 1, f"NOTICE.md needs one entry for {name}")
+        return found[0]
+
+    @staticmethod
+    def has_notice_of(header: str, holder: str) -> bool:
+        """A copyright line of the holder, not prose that cites one: "(GPL-2.0-or-later, Copyright (c) 2013- X)"."""
+        return re.search(rf"(?im)^[\s/*#]*copyright \(c\).*{re.escape(holder)}(?!\))", header) is not None
 
     @staticmethod
     def names_file(notice: str, relative: str) -> bool:
-        """A backticked name, path, `<stem>.*` or `<stem>.c/.h` in the notice covers the file."""
+        """A backticked name, path, `<stem>.*` or `<stem>.c/.h` names the file; a wider pattern does not."""
         for token in re.findall(r"`([^`]+)`", notice):
+            if "*" in token.removesuffix(".*"):
+                continue
             for pattern in (token, *([token[:-3], token[:-5] + ".h"] if token.endswith(".c/.h") else [])):
                 if fnmatch.fnmatchcase(relative, pattern) or fnmatch.fnmatchcase(relative.rsplit("/", 1)[-1], pattern):
                     return True
@@ -788,26 +804,51 @@ class TestNoticeNamesWhatTheFilesSay(unittest.TestCase):
 
     def test_every_file_with_a_ppsspp_copyright_is_in_the_notice(self) -> None:
         named = 0
-        for path in _tracked_source_files():
+        for path in _tracked_source_files("android", "src", "tests", "tools"):
             relative = path.relative_to(ROOT).as_posix()
-            # A notice line, not prose that cites one: "(GPL-2.0-or-later, Copyright (c) 2013- PPSSPP Project)".
-            notice_line = r"(?im)^[\s/*]*copyright \(c\).*PPSSPP Project(?!\))"
-            if relative.startswith("src/") and re.search(notice_line, "".join(_header(path))):
+            if self.has_notice_of("".join(_header(path)), "PPSSPP Project"):
                 named += 1
                 with self.subTest(file=relative):
                     self.assertTrue(self.names_file(self.notice, relative), f"NOTICE.md does not name {relative}")
         self.assertGreater(named, 0, "no PPSSPP copyright line was found")
 
+    def test_the_amd_entry_names_exactly_the_files_with_amds_notice(self) -> None:
+        entry = self.entry("AMD FidelityFX SDK")
+        for path in _tracked_source_files("src"):
+            relative = path.relative_to(ROOT).as_posix()
+            carries = self.has_notice_of("".join(_header(path)), "Advanced Micro Devices")
+            if carries or self.names_file(entry, relative):
+                with self.subTest(file=relative):
+                    self.assertTrue(self.names_file(entry, relative), f"the AMD entry does not name {relative}")
+                    self.assertTrue(carries, f"{relative} has no AMD notice")
+
+    def test_the_pataport_entry_names_the_imported_files_and_their_author(self) -> None:
+        """The files carry only the project's copyright line, so the ledger's import record lists them."""
+        entry = self.entry("pataport")
+        ledger = json.loads((ROOT / "assets/public_provenance_ledger.json").read_text(encoding="utf-8"))
+        imported = [
+            row["path"] for row in ledger["entries"] if "pataport-import" in (row["evidence"].get("record_id") or "")
+        ]
+        self.assertTrue(imported, "the ledger has no pataport import")
+        for relative in imported:
+            with self.subTest(file=relative):
+                self.assertTrue(self.names_file(entry, relative), f"the pataport entry does not name {relative}")
+        self.assertIn("Danilo Civati", entry)
+
     def test_holders_and_licences_inside_vendored_files_are_in_the_notice(self) -> None:
         """A notice further down a vendored file, which that component's licence text does not repeat."""
-        for relative, statement, name in (
-            ("third_party/libchdr/deps/miniz-3.1.2/miniz.c", "Copyright 2016 Martin Raiber", "Martin Raiber"),
-            ("src/rt/h264_ffmpeg_sub/libavutil/libm.h", "Copyright (c) 2006 John Maddock", "John Maddock"),
-            ("src/rt/h264_ffmpeg_sub/libavutil/libm.h", "Boost Software License, Version 1.0", "Boost Software License 1.0"),
+        miniz = "third_party/libchdr/deps/miniz-3.1.2/miniz.c"
+        libm = "src/rt/h264_ffmpeg_sub/libavutil/libm.h"
+        # Holder and licence stand together: another entry also names the Boost licence.
+        boost = "Copyright (c) 2006 John Maddock, Boost Software License 1.0"
+        for relative, statement, named in (
+            (miniz, "Copyright 2016 Martin Raiber", "Copyright 2016 Martin Raiber (`MIT`)"),
+            (libm, "Copyright (c) 2006 John Maddock", boost),
+            (libm, "Boost Software License, Version 1.0", boost),
         ):
             with self.subTest(file=relative, statement=statement):
                 self.assertIn(statement, (ROOT / relative).read_text(encoding="utf-8"))
-                self.assertIn(name, self.notice)
+                self.assertIn(named, self.notice)
 
     def test_an_unnamed_component_or_file_is_reported(self) -> None:
         record = {"upstream_origin": "https://example.invalid/foo/bar", "license_texts": [{"file": "third_party/bar/LICENSE"}]}
@@ -815,6 +856,12 @@ class TestNoticeNamesWhatTheFilesSay(unittest.TestCase):
         self.assertTrue(self.names_component("under `third_party/bar/`", record))
         self.assertFalse(self.names_file("`other.c`", "src/rt/one.c"))
         self.assertTrue(self.names_file("`one.c/.h`", "src/rt/one.h"))
+        self.assertTrue(self.names_file("`one.*`", "src/rt/one.h"))
+        self.assertFalse(self.names_file("`src/rt/on*`", "src/rt/one.c"))
+        self.assertFalse(self.names_file("`src/rt/*.*`", "src/rt/one.c"))
+        for header in ("// Copyright (c) 2012- PPSSPP Project", "# Copyright (c) 2012- PPSSPP Project"):
+            self.assertTrue(self.has_notice_of(header, "PPSSPP Project"))
+        self.assertFalse(self.has_notice_of("// from (Copyright (c) 2013- PPSSPP Project)", "PPSSPP Project"))
 
 
 class TestNativePackageNoticesGate(unittest.TestCase):
