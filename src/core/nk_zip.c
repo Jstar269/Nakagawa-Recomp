@@ -1829,8 +1829,8 @@ static NkZipStatus zip_digest_tree_entry(void *ctx, const char *name, const char
     }
     nk_sha256_init(&content);
     if (!folder) {
-        /* Also one another program is writing (#5900): a digest of a file caught halfway
-           differs from the last backup's, and the new backup it leads to checks for changes. */
+        /* Also one another program is writing (#5900). When the digest is the last backup's,
+           that backup holds what was read; else the new backup checks for changes. */
         FILE *file = nk_platform_open_regular_file_shared(path);
         if (!file) return zip_fail(err, NK_ZIP_ERR_IO, entry, (size_t)length);
         size_t size;

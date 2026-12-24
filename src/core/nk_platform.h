@@ -1162,6 +1162,8 @@ bool nk_platform_os_error_is_path_too_long(int os_error);
    reports for an open file in it, but which can also be a missing permission. POSIX: never, since
    an open file stops no rename there. */
 bool nk_platform_os_error_is_held(int os_error);
+/* Stops the calling thread for about this long: for a wait between tries, never on the UI thread. */
+void nk_platform_pause(unsigned int milliseconds);
 
 /* The first system UI font file found (Win32: the open-source fonts in the per-user fonts
    folder, then %WINDIR%\Fonts; macOS and Linux: a short table of system font paths).

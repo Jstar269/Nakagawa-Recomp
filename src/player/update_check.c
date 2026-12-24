@@ -23,7 +23,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <time.h>
 
 #if defined(_WIN32) || defined(_WIN64)
 #include <windows.h>
@@ -1388,13 +1387,7 @@ static bool move_host_held(void *context, int os_error) {
 
 static void move_host_pause(void *context, unsigned milliseconds) {
     (void)context;
-#if defined(_WIN32) || defined(_WIN64)
-    Sleep(milliseconds);
-#else
-    struct timespec pause = {(time_t)(milliseconds / 1000u),
-                             (long)(milliseconds % 1000u) * 1000000L};
-    (void)nanosleep(&pause, NULL);
-#endif
+    nk_platform_pause(milliseconds);
 }
 
 NkUpdateMoveResult nk_update_move_staging(const char *staging, const char *target_dir,
