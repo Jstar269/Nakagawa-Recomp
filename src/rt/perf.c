@@ -2330,7 +2330,7 @@ void sr_perf_content_frame(const uint32_t *px, uint32_t width, uint32_t height, 
         return;
     }
     /* FNV-1a's step on whole pixels, with a shift so that high bits reach the low ones. */
-    uint64_t digest = 1469598103934665603ull;
+    uint64_t digest = 14695981039346656037ull;
     for (uint32_t y = 0; y < height; y++) {
         const uint32_t *row = px + (size_t)y * stride;
         for (uint32_t x = 0; x < width; x++) {
