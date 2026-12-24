@@ -69,11 +69,16 @@ extern "C" {
 typedef struct NkLanHostLimits {
     uint32_t handshake_ms;      /* [5000] LOGIN, a data connection's opening packet, and its
                                  * owner's login must arrive within this */
-    uint32_t idle_ms;           /* [15000] a logged-in player silent this long is logged out (the
-                                 * client sends a PING every 5 s) */
-    uint32_t slow_ms;           /* [10000] a peer that reads none of the bytes queued to it for
-                                 * this long is disconnected */
+    uint32_t idle_ms;           /* [20000] a logged-in player silent this long is logged out. The
+                                 * client sends a PING every 5 s, so one that stops for up to 15 s
+                                 * stays, as the Local play card says */
+    uint32_t slow_ms;           /* [30000] a peer that reads none of the bytes queued to it for
+                                 * this long is disconnected; longer than idle_ms, so a paused
+                                 * player's sockets stay as long as the player does */
     uint32_t ptp_accept_ms;     /* [10000] a PTP connect not accepted in this time is refused */
+    uint32_t flood_ms;          /* [60000] what is over a rate below waits, unread, for the next
+                                 * second; a connection over it in every second for this long is
+                                 * closed */
     uint32_t lobby_packets_per_s; /* [256] */
     uint32_t data_frames_per_s;   /* [4096] PDP datagrams or PTP blocks, per connection */
     uint32_t data_bytes_per_s;    /* [8 MiB] per connection */
@@ -104,7 +109,7 @@ typedef struct NkLanHostStats {
     uint32_t closed_wrong_state;  /* a packet the connection's state does not take */
     uint32_t closed_bad_login;    /* a LOGIN with a bad product code, MAC or nickname, or a MAC
                                    * already logged in */
-    uint32_t closed_flood;        /* over a packet, frame or byte rate */
+    uint32_t closed_flood;        /* over a packet, frame or byte rate for flood_ms */
     uint32_t closed_slow;         /* did not read what it was sent */
     uint32_t closed_handshake;    /* did not log in, open or bind in time */
     uint32_t closed_idle;         /* a logged-in player fell silent */
@@ -164,6 +169,7 @@ typedef struct NkLanHostWorkForTest {
     uint64_t rx_bytes_moved;
     uint64_t ptp_bytes_queued; /* complete PTP wire bytes queued since start */
     uint32_t frames_last_pump;
+    NkLanHostLimits limits;    /* as the host applies them, defaults filled in */
 } NkLanHostWorkForTest;
 void nk_lan_host_work_for_test(const NkLanHost *host, NkLanHostWorkForTest *out);
 bool nk_lan_host_stream_input_done_for_test(size_t buffered, size_t needed);

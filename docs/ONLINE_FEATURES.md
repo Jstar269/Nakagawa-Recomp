@@ -554,9 +554,11 @@ client already speaks, so the same client serves Local play and Online play.
   file, a host call, guest memory or an outbound connection.
 - **Pauses.** The host is pumped with the game's own ad hoc threads, and its clock advances at most 250 ms a pump,
   so while the hosting game is paused the room waits and nobody is timed out for it. A joining player whose game
-  stays paused longer than the idle limit (15 seconds) leaves the room, as a PSP that stops answering does.
+  stays paused for more than 15 seconds leaves the room, as a PSP that stops answering does (after 20 without a word).
 - **Unencrypted.** The traffic is plain TCP: devices on the network can read it, and any program that speaks this
   protocol can join the room. The card says so.
+- **Rates.** What is over a connection's per-second limits, such as the data that piled up during a pause, waits for
+  the next second. Only a connection over them for a minute is closed.
 - **Launch.** The launcher exports `SR_LOCAL_PLAY_HOST` (`a.b.c.d/nn`) beside `SR_ADHOC_ENABLED=1` and
   `SR_ADHOC_SERVER` (that address), empty unless this launch hosts; the runtime hosts only when the two name the
   same address. `network_mode` stays `"offline"`.
