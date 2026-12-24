@@ -7103,7 +7103,7 @@ static void test_memstick_ownership_leaves_odd_entries_out(const char *base) {
     assert(units.unit_count == 1u && !strcmp(units.units[0].path, "PSP/SAVEDATA/ULUS90001A") &&
            units.unclaimed_count == 0u && !units.names_recorded);
     /* Alpha hears of the three no game owns, and not of Beta's. */
-    assert(units.left_out_count == 3u);
+    assert(units.left_out && units.left_out_count == 3u);
     static const char *const nobodys[] = {"notes.", "bad??.txt", "PSP/SAVEDATA/LINKED01"};
     for (size_t i = 0; i < 3u; ++i) {
         const NkMemstickOwnedUnit *odd =
@@ -7115,6 +7115,7 @@ static void test_memstick_ownership_leaves_odd_entries_out(const char *base) {
     assert(nk_memstick_read_game_units(saves, games, 2u, 1u, &units, error, sizeof(error)) ==
            NK_MEMSTICK_OWNERSHIP_OK);
     assert(units.unit_count == 1u && !strcmp(units.units[0].path, "PSP/SAVEDATA/ULES90002A"));
+    assert(units.left_out && units.left_out_count == 7u);
     static const char *const betas[] = {"PSP/SAVEDATA/ULES90002B", "PSP/SAVEDATA/ules90002b",
                                         "PSP/COMMON", "PSP/common"};
     for (size_t i = 0; i < 4u; ++i) {
@@ -7122,7 +7123,6 @@ static void test_memstick_ownership_leaves_odd_entries_out(const char *base) {
             owner_fixture_find(units.left_out, units.left_out_count, betas[i]);
         assert(odd && odd->rules != 0u);
     }
-    assert(units.left_out_count == 7u);
     nk_memstick_game_units_free(&units);
 
     /* PSP/SAVEDATA itself behind a link hides every save: still a refusal, and it names it. */
