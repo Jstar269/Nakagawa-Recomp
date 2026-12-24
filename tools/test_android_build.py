@@ -1297,6 +1297,19 @@ class AndroidAppContractTests(unittest.TestCase):
         self.assertIn("s_adr.set_rate(window, hz,", match.group(1))
         self.assertNotIn("SDL_PROP_WINDOW_ANDROID_WINDOW_POINTER", match.group(1))
 
+    def test_the_performance_hint_follows_the_games_own_rate(self) -> None:
+        """#5939: with Ace off the hint always had a 60 FPS game's limit. ace-selftest checks the
+        choice of the limit; only Android compiles the caller, so this checks that it asks for it,
+        and that the frame rate request still follows Ace's detector alone."""
+        source = (ROOT / "src" / "rt" / "gpu_sdl3vk" / "sdl3vk.c").read_text(encoding="utf-8")
+        hint = re.search(r"^static void android_hint_frame\(void\) \{\n(.*?)^\}$", source, re.S | re.M)
+        rate = re.search(r"^static float android_title_rate_hz\(void\) \{\n(.*?)^\}$", source, re.S | re.M)
+        assert hint is not None and rate is not None
+        self.assertIn("ace_work_limit_ns(&s_adr.hint_limit, ace_title_rate(),", hint.group(1))
+        self.assertLess(hint.group(1).index("ace_work_limit_due(&s_adr.hint_limit, ace_title_pictures())"),
+                        hint.group(1).index("android_thread_cpu_ns()"))
+        self.assertIn("ace_display_rate_hz(ace_rate_stable(),", rate.group(1))
+
     def test_the_swapchain_line_is_not_added_to_desktop_output(self) -> None:
         """Every desktop swapchain replacement printed a new line: it is now Android's, and a
         desktop surface's only when its transform is not the identity."""

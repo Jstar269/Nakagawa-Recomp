@@ -1782,6 +1782,95 @@ static void cell_display_rate(void) {
                   smooth ? "on" : "off", (double)ace_display_rate_hz(none[i], smooth));
 }
 
+/* The work limit for one picture (#5939), fed as the display feeds it with Ace off: a 60 Hz VBLANK
+ * clock, a flip to the other of two buffers every `every` VBLANKs and, with `again`, the same
+ * buffer set once more in the VBLANK after. */
+typedef struct {
+    AceWorkLimit limit;
+    uint32_t vc, fb;
+    uint64_t ns;
+    unsigned changes, reports;
+} WorkRun;
+
+static double work_run(WorkRun *r, uint32_t every, int again, uint32_t vblanks) {
+    const uint32_t end = r->vc + vblanks;
+    for (uint32_t i = 0; r->vc < end; r->vc++, i++, r->ns += 16683333u) {
+        const int flip = i % every == 0;
+        if (!flip && !(again && i % every == 1u)) continue;
+        if (flip) r->fb ^= 0x44000u;
+        ace_note_title_flip(0x04000000u + r->fb, r->vc);
+        const int64_t before = r->limit.ns;
+        const int64_t now = ace_work_limit_ns(&r->limit, ace_title_rate(), 0, r->ns);
+        r->changes += before != 0 && now != before;
+        r->reports += (unsigned)ace_work_limit_due(&r->limit, ace_title_pictures());
+    }
+    return (double)r->limit.ns / 1e6;
+}
+
+static int limit_near(double ms, double want) { return ms > want - 0.02 && ms < want + 0.02; }
+
+static void cell_work_limit(void) {
+    WorkRun r;
+    (void)ace_init_spec("off", NULL);
+    CHECK(ace_title_rate() == ACE_RATE_NONE && ace_rate_stable() == ACE_RATE_NONE, "a run starts with no rate");
+    /* 30 pictures a second, each set twice: today's limit until the rate is steady, then 33.4 ms,
+     * and one report a picture, not one a present. */
+    memset(&r, 0, sizeof(r));
+    CHECK(limit_near(work_run(&r, 2, 1, 40), 16.68), "before the rate is known: %.2f ms", (double)r.limit.ns / 1e6);
+    CHECK(limit_near(work_run(&r, 2, 1, 200), 33.37), "30 pictures a second: %.2f ms", (double)r.limit.ns / 1e6);
+    CHECK(!g_ace_on && ace_title_rate() == ACE_RATE_K2, "the rate with Ace off: %s", ace_rate_name(ace_title_rate()));
+    CHECK(ace_rate_stable() == ACE_RATE_NONE, "Ace's own detector watched an authentic run");
+    r.reports = 0;
+    (void)work_run(&r, 2, 1, 200);
+    CHECK(r.reports == 100u, "100 pictures presented twice each gave %u reports", r.reports);
+    /* A menu at 60 has its own limit within a second, and the game's comes back once. */
+    r.changes = 0;
+    CHECK(limit_near(work_run(&r, 1, 0, 60), 16.68), "a menu at 60: %.2f ms", (double)r.limit.ns / 1e6);
+    CHECK(limit_near(work_run(&r, 2, 0, 300), 16.68), "back at 30 a moment later: %.2f ms", (double)r.limit.ns / 1e6);
+    CHECK(limit_near(work_run(&r, 2, 0, 1800), 33.37), "and half a minute later: %.2f ms", (double)r.limit.ns / 1e6);
+    CHECK(r.changes == 2u, "one menu changed the limit %u times", r.changes);
+    /* Three seconds of each for five minutes: at most four changes in any minute. */
+    unsigned most = 0;
+    for (int minute = 0; minute < 5; minute++) {
+        r.changes = 0;
+        for (int i = 0; i < 10; i++) {
+            (void)work_run(&r, 2, 0, 180);
+            (void)work_run(&r, 1, 0, 180);
+        }
+        if (r.changes > most) most = r.changes;
+    }
+    CHECK(most >= 1u && most <= 4u, "a game that goes back and forth changed the limit %u times a minute", most);
+    /* 60 pictures a second from the start, and a title that sets one buffer again and again. */
+    (void)ace_init_spec("off", NULL);
+    memset(&r, 0, sizeof(r));
+    CHECK(limit_near(work_run(&r, 1, 0, 400), 16.68) && r.changes == 0u && r.reports == 400u,
+          "60 pictures a second: %.2f ms, %u changes, %u reports", (double)r.limit.ns / 1e6, r.changes, r.reports);
+    (void)ace_init_spec("off", NULL);
+    memset(&r, 0, sizeof(r));
+    for (uint32_t vc = 1; vc <= 400; vc++) {
+        ace_note_title_flip(0x04000000u, vc);
+        (void)ace_work_limit_ns(&r.limit, ace_title_rate(), 0, vc * 16683333ull);
+        r.reports += (unsigned)ace_work_limit_due(&r.limit, ace_title_pictures());
+    }
+    CHECK(limit_near((double)r.limit.ns / 1e6, 16.68) && r.reports == 400u, "one buffer: %.2f ms, %u reports",
+          (double)r.limit.ns / 1e6, r.reports);
+    /* Smooth motion shows an in-between for each picture at 30, so each present is one. */
+    memset(&r.limit, 0, sizeof(r.limit));
+    CHECK(limit_near((double)ace_work_limit_ns(&r.limit, ACE_RATE_K2, 1, 1u) / 1e6, 16.68) &&
+              ace_work_limit_due(&r.limit, 5u) && ace_work_limit_due(&r.limit, 5u),
+          "smooth motion at 30: %.2f ms", (double)r.limit.ns / 1e6);
+    /* With Ace on the rate is its detector's, which sees one buffer drawn anew. */
+    (void)ace_init_spec(k_good, NULL);
+    for (uint32_t vc = 1; vc <= 400; vc++) {
+        if (vc % 2 == 0) ace_note_target_draw(0u);
+        ace_note_title_flip(0x04000000u, vc);
+        (void)ace_flip(0u, 0x22000u, vc, vc * 16683333ull);
+    }
+    CHECK(ace_title_rate() == ACE_RATE_K2 && ace_title_pictures() == 201u, "Ace on, one buffer at 30: %s, %u pictures",
+          ace_rate_name(ace_title_rate()), (unsigned)ace_title_pictures());
+    (void)ace_init_spec("off", NULL);
+}
+
 static void cell_detector(void) {
     AceDetector d;
     uint32_t vc = 1000;
@@ -3424,6 +3513,7 @@ int main(int argc, char **argv) {
     cell_switch();
     cell_detector();
     cell_display_rate();
+    cell_work_limit();
     cell_feed();
     cell_readout();
     cell_readout_clock_boundaries();

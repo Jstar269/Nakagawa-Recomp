@@ -32537,6 +32537,31 @@ static void test_display_setframebuf_flip_accounting(void) {
     expect(i3 == i2, "a refused request performed no flip");
 }
 
+/* The game's own rate with Ace off (#5939): both flip paths, immediate and latched, reach the
+ * detector the Android performance hint reads its limit from. */
+static void test_display_flips_give_the_title_rate(void) {
+    static const uint32_t NID_DISPLAY_SET_FRAME_BUF = 0x289d82feu;
+    for (uint32_t sync = 0; sync <= 1u; sync++) {
+        reset_fixture();
+        sr_hle_init();
+        (void)ace_init_spec("off", NULL);
+        CpuState cpu;
+        memset(&cpu, 0, sizeof(cpu));
+        for (uint32_t i = 0; i < 200u; i++) {
+            sr_display_advance_vcount(1u);
+            sr_vblank_tick();
+            if (i % 2u) continue;
+            cpu.r[4] = i % 4u ? 0x04044000u : 0x04000000u;
+            cpu.r[5] = 512; cpu.r[6] = 3; cpu.r[7] = sync;
+            expect(sr_syscall(&cpu, NID_DISPLAY_SET_FRAME_BUF) == 0u, "title rate: the flip is accepted");
+        }
+        expect(!g_ace_on && ace_title_rate() == ACE_RATE_K2,
+               sync ? "latched flips every other VBLANK read 30 Hz with Ace off"
+                    : "immediate flips every other VBLANK read 30 Hz with Ace off");
+    }
+    (void)ace_init_spec("off", NULL);
+}
+
 /* Present-truthful capture arming on BOTH flip paths (issue #57 capture policy).
  *
  * The policy's own contract is that a published capture is exactly the frame that was
@@ -85231,6 +85256,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_unapplicable_route_disables_without_scanning();
     test_missing_root_fails_once_and_stays_failed();
     test_display_setframebuf_flip_accounting();
+    test_display_flips_give_the_title_rate();
     test_display_capture_arms_on_latched_flip();
     test_display_capture_windows_alone_select_fbsnap();
     test_watchdog_no_new_frame_observation();

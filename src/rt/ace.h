@@ -522,6 +522,37 @@ typedef struct {
 } AceCounters;
 void ace_counters(AceCounters *out);
 
+/* ---- the game's own rate in every mode, and the work limit from it (#5939) ------------------- */
+
+/* The display flipped to the buffer at `fb`, with Ace on or off. A flip to another buffer than the
+ * one before it is a new picture; the drawing is not watched, so a title that redraws one buffer
+ * and flips to it again counts no pictures here, and its rate stays unknown. Costs a comparison a
+ * flip and a sum over ACE_DET_WINDOW intervals a picture. */
+void ace_note_title_flip(uint32_t fb, uint32_t vcount);
+/* The class the game's new pictures come at: ace_flip's detector with Ace on, which sees the
+ * drawing too, else the flips above. And how many new pictures there were. */
+AceRate ace_title_rate(void);
+uint64_t ace_title_pictures(void);
+
+/* The work limit a presenter gives the system for one picture (Android's performance hint, #4578).
+ * It follows the rate the screen gets pictures at (ace_display_rate_hz), and is that of 59.94
+ * while no rate is steady. A shorter limit holds at once, so a game that speeds up never has too
+ * much time; a longer one waits until the limit has not changed for ACE_WORK_LIMIT_HOLD_NS, so a
+ * game that goes back and forth, such as a 30 FPS game with a menu at 60, does not send one change
+ * after another. */
+#define ACE_WORK_LIMIT_HOLD_NS 30000000000ull
+typedef struct {
+    int64_t ns;              /* the limit in force; 0 before the first call */
+    int changed;             /* it has changed since then, at changed_ns */
+    uint64_t changed_ns;
+    uint64_t pictures;       /* ace_title_pictures at the last report */
+} AceWorkLimit;
+int64_t ace_work_limit_ns(AceWorkLimit *l, AceRate rate, int smooth, uint64_t now_ns);
+/* Whether the work since the last report is one picture's, at a present after `pictures` new ones.
+ * A title may hand the window the same picture again, so with a longer limit only a present of a
+ * new one is; with the shortest, every present is. */
+int ace_work_limit_due(AceWorkLimit *l, uint64_t pictures);
+
 /* ---- smooth motion: which frame each present shows ------------------------------------------- */
 
 /* A title that flips a new frame every second VBLANK leaves every other VBLANK without a present.

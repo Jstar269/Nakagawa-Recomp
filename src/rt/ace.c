@@ -524,6 +524,13 @@ static void win_reset(uint64_t now_ns) {
     s_win_display_unqualified = 0;
     s_win_motion_milli = 0; s_win_gpu_wait_ns = 0;
 }
+/* ace_note_title_flip, in every mode. */
+static struct {
+    AceDetector det;
+    uint64_t pictures;
+    uint32_t fb;
+    int have_fb;
+} s_title;
 static uint32_t s_last_flip_vcount, s_last_flip_fb;
 static int s_have_flip;
 static uint64_t s_rate_vblanks[ACE_RATE_COUNT];
@@ -544,6 +551,7 @@ static uint32_t s_target_clock;
 
 static void observation_reset(void) {
     ace_det_reset(&s_det);
+    memset(&s_title, 0, sizeof(s_title));
     s_display_host_paced = 0;
     memset(&s_view, 0, sizeof(s_view));
     s_have_view = 0;
@@ -1398,6 +1406,41 @@ int ace_readout_view(AceReadoutView *out) {
 }
 
 AceRate ace_rate_stable(void) { return g_ace_on ? s_det.stable : ACE_RATE_NONE; }
+
+void ace_note_title_flip(uint32_t fb, uint32_t vcount) {
+    const int new_picture = !s_title.have_fb || fb != s_title.fb;
+    s_title.have_fb = 1;
+    s_title.fb = fb;
+    s_title.pictures += (uint64_t)new_picture;
+    (void)ace_det_flip(&s_title.det, vcount, new_picture);
+}
+
+AceRate ace_title_rate(void) { return g_ace_on ? s_det.stable : s_title.det.stable; }
+
+uint64_t ace_title_pictures(void) { return g_ace_on ? s_counters.new_frames : s_title.pictures; }
+
+static int64_t rate_period_ns(AceRate rate, int smooth) {
+    return (int64_t)(1.0e9 / (double)ace_display_rate_hz(rate, smooth));
+}
+
+int64_t ace_work_limit_ns(AceWorkLimit *l, AceRate rate, int smooth, uint64_t now_ns) {
+    const int64_t want = rate_period_ns(rate, smooth);
+    if (!l->ns) {
+        l->ns = want;
+    } else if (want < l->ns ||
+               (want > l->ns && (!l->changed || now_ns - l->changed_ns >= ACE_WORK_LIMIT_HOLD_NS))) {
+        l->ns = want;
+        l->changed = 1;
+        l->changed_ns = now_ns;
+    }
+    return l->ns;
+}
+
+int ace_work_limit_due(AceWorkLimit *l, uint64_t pictures) {
+    if (l->ns > rate_period_ns(ACE_RATE_K1, 0) && pictures == l->pictures) return 0;
+    l->pictures = pictures;
+    return 1;
+}
 
 void ace_counters(AceCounters *out) {
     if (out) *out = s_counters;
