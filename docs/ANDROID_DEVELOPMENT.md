@@ -67,7 +67,7 @@ title screen measured ran at about 12 frames per second; gameplay speed remains 
    touched. If the library has two entries for the same disc ID, they share the package and the page offers
    no replacement ([below](#import-a-pc-package-for-a-disc-in-the-library)).
 
-6. **Play and pause.** In the game, use the on-screen pad: L and R at the top, D-pad and stick on the left,
+6. **Play and pause.** In the game, use the on-screen pad: L and R above, D-pad and stick on the left,
    face buttons on the right, and Select and Start below. The stick starts where your thumb lands, on it or
    beside it, and comes along if the thumb slides past its edge.
    The touch pad hides when you connect a game controller, press one of its buttons or move its stick. Touch
@@ -75,7 +75,7 @@ title screen measured ran at about 12 frames per second; gameplay speed remains 
    playing with disconnects, the game pauses; if you are playing by touch, it goes on.
    In **Settings → Controls**, set **On-screen touch pad** to **Off** to hide it and stop its buttons from
    responding to touch, for all games or just the game whose mapping you're editing.
-   To pause, tap the two bars between L and R. Android’s **Back** button or gesture
+   To pause, tap the two bars between L and R, or beside L on a tablet. Android’s **Back** button or gesture
    also opens the pause menu if it reaches the game. If Back dismisses a keyboard first, use Back again
    after the keyboard closes. A controller's **Guide** button also opens the menu if Android delivers it to
    the game. A controller's **Back** button is PSP Select by default. Choose **Resume** to continue, or save
