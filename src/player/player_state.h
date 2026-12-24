@@ -1655,7 +1655,8 @@ struct PlayerApp {
      * file handed to the program, by its file name only), for the whole run, or an empty string
      * (player_cli_notice in main.c). Shown on the Library screen with the notices above. */
     char cli_notice[640];
-    /* After a start that finished the first move to the shared stick (#2744): the saves two
+    /* After the start that finished the first move to the shared stick (#2744), whether the game
+     * then ran or not: the saves two
      * old folders held with different bytes, which copy is on the stick and where the other
      * is kept, as the library shows it once. */
     char kept_copies_notice[1024];
@@ -1670,6 +1671,10 @@ struct PlayerApp {
      * conversion started from the library, as the library shows it once. */
     char cancel_notice[192];
     bool cancel_notice_visible; /* the library has shown it; leaving it clears it */
+    /* A game removed with its saves on the shared stick (#3511, #5918): its title, and how many
+     * saves stayed there, as the library shows it once. */
+    char removed_notice[512];
+    bool removed_notice_visible; /* the library has shown it; leaving it clears it */
     /* The old save folders an older Nakagawa wrote to after the move (#4585), as
      * player_app_check_older_saves last found them: the library marks those games, and
      * older_saves_notice names them once on the library after the player starts. */
@@ -1898,8 +1903,8 @@ bool player_app_logs_dir(char *out, size_t out_size);
  * entry stays and error says what was left; the rest may already be deleted.
  * With the saves on a READY shared stick (PlayerSavesPlace), the game's units are backed up
  * first and only its own are deleted, under the stick lock; the old per-game folder stays.
- * On success, error and library_notice confirm removal. They report both the game's shared
- * units and all unclaimed units left on the stick, omitting the counts when both are zero.
+ * On success there, error and removed_notice name the removed game and count its shared units and
+ * all unclaimed units left on the stick, each only when there are any.
  * While the first move runs, or with a layout record that cannot be used, a removal with
  * the saves is refused and nothing changes. */
 bool player_app_remove_game_and_data(PlayerApp *app, int game_index, unsigned also,
@@ -2211,8 +2216,8 @@ void player_app_drop_discard(PlayerApp *app, const char *reason);
    save backup before the latest Play (save_backup_failed, #3405), the data folder notice, the
    library file's notice, the drop summary, what the command line had that was ignored
    (cli_notice), the first move's kept copies (#2744), the saves the last run's recovery
-   refused (#4584), the last cancel (#4884) and the games an older Nakagawa saved after the move
-   (#4585), in that order, each one that is set, joined by a space.
+   refused (#4584), the last cancel (#4884), a game removed with its saves (#5918) and the games an
+   older Nakagawa saved after the move (#4585), in that order, each one that is set, joined by a space.
    Empty when none is set; a notice that does not fit whole is cut at the end of out, which
    PLAYER_LIBRARY_NOTICES_MAX bytes never does. */
 #define PLAYER_LIBRARY_NOTICES_MAX \
@@ -2222,6 +2227,7 @@ void player_app_drop_discard(PlayerApp *app, const char *reason);
      sizeof(((PlayerApp *)0)->drop_notice) + sizeof(((PlayerApp *)0)->cli_notice) + \
      sizeof(((PlayerApp *)0)->kept_copies_notice) + \
      sizeof(((PlayerApp *)0)->save_refused_notice) + sizeof(((PlayerApp *)0)->cancel_notice) + \
+     sizeof(((PlayerApp *)0)->removed_notice) + \
      sizeof(((PlayerApp *)0)->older_saves_notice))
 void player_app_library_notices_join(const PlayerApp *app, char *out, size_t out_size);
 /* Copies the first `length` bytes of text (to its NUL) into out[0..size) for a notice or a log

@@ -6267,6 +6267,29 @@ static void player_saves_remove_stick_close(struct PlayerStick *stick);
 static void player_saves_place_refusal(PlayerSavesPlace place, const char *code,
                                        const char *tail, char *error, size_t error_size);
 
+/* What a removal with the saves on the shared stick took and left, for the library to show once. */
+static void player_app_note_removed(PlayerApp *app, const char *title, size_t stayed_shared,
+                                    size_t stayed_unclaimed) {
+    char *notice = app->removed_notice;
+    const size_t size = sizeof(app->removed_notice);
+    snprintf(notice, size, NK_UI_STR(REMOVE_SAVES_STICK_DONE_FORMAT), title);
+    size_t used = strlen(notice);
+    if (stayed_shared == 1u) {
+        snprintf(notice + used, size - used, " %s", NK_UI_STR(REMOVE_SAVES_STICK_SHARED_ONE));
+    } else if (stayed_shared > 1u) {
+        snprintf(notice + used, size - used, " " NK_UI_STR(REMOVE_SAVES_STICK_SHARED_FORMAT),
+                 (unsigned long)stayed_shared);
+    }
+    used = strlen(notice);
+    if (stayed_unclaimed == 1u) {
+        snprintf(notice + used, size - used, " %s", NK_UI_STR(REMOVE_SAVES_STICK_UNCLAIMED_ONE));
+    } else if (stayed_unclaimed > 1u) {
+        snprintf(notice + used, size - used, " " NK_UI_STR(REMOVE_SAVES_STICK_UNCLAIMED_FORMAT),
+                 (unsigned long)stayed_unclaimed);
+    }
+    app->removed_notice_visible = app->active_view == VIEW_LIBRARY;
+}
+
 bool player_app_remove_game_and_data(PlayerApp *app, int game_index, unsigned also,
                                      char *error, size_t error_size) {
     bool delete_saves = (also & PLAYER_REMOVE_ALSO_SAVES) != 0u;
@@ -6416,6 +6439,10 @@ bool player_app_remove_game_and_data(PlayerApp *app, int game_index, unsigned al
         }
     }
     if (locked) nk_platform_file_lock_release(&lock);
+    char title[NK_MAX_TITLE_LEN];
+    snprintf(title, sizeof(title), "%s", app->games[game_index].title_name[0]
+                                             ? app->games[game_index].title_name
+                                             : app->games[game_index].disc_id);
     /* A card the library file then does not let go of (read-only, locked or a
        full disk) says so, and says whether its folders are already gone, instead
        of a failure with no reason that reads as if nothing was removed
@@ -6429,15 +6456,8 @@ bool player_app_remove_game_and_data(PlayerApp *app, int game_index, unsigned al
         return false;
     }
     if (on_stick) {
-        if (stayed_shared == 0u && stayed_unclaimed == 0u) {
-            snprintf(app->library_notice, sizeof(app->library_notice), "%s",
-                     NK_UI_STR(REMOVE_SAVES_STICK_DONE));
-        } else {
-            snprintf(app->library_notice, sizeof(app->library_notice),
-                     NK_UI_STR(REMOVE_SAVES_STICK_STAYED), (unsigned long)stayed_shared,
-                     (unsigned long)stayed_unclaimed);
-        }
-        if (error && error_size) snprintf(error, error_size, "%s", app->library_notice);
+        player_app_note_removed(app, title, stayed_shared, stayed_unclaimed);
+        if (error && error_size) snprintf(error, error_size, "%s", app->removed_notice);
     }
     return true;
 }
@@ -6494,6 +6514,12 @@ void player_app_set_view(PlayerApp *app, PlayerView view) {
         app->cancel_notice_visible = false;
     }
     if (view == VIEW_LIBRARY && app->cancel_notice[0]) app->cancel_notice_visible = true;
+    /* And a game removed with its saves (#5918). */
+    if (app->active_view == VIEW_LIBRARY && view != VIEW_LIBRARY && app->removed_notice_visible) {
+        app->removed_notice[0] = '\0';
+        app->removed_notice_visible = false;
+    }
+    if (view == VIEW_LIBRARY && app->removed_notice[0]) app->removed_notice_visible = true;
     /* So are the games an older Nakagawa saved after the move (#4585); the library keeps
        marking them until their saves are brought in. */
     if (app->active_view == VIEW_LIBRARY && view != VIEW_LIBRARY &&
@@ -9121,7 +9147,7 @@ void player_app_library_notices_join(const PlayerApp *app, char *out, size_t out
                              app->save_backup_failed ? NK_UI_STR(ADAPTER_SAVE_BACKUP_FAILED) : "",
                              app->data_folder_notice, app->library_notice, app->drop_notice,
                              app->cli_notice, app->kept_copies_notice, app->save_refused_notice,
-                             app->cancel_notice, app->older_saves_notice};
+                             app->cancel_notice, app->removed_notice, app->older_saves_notice};
     for (size_t i = 0u; i < sizeof(notices) / sizeof(notices[0]); ++i) {
         if (notices[i][0] == '\0') continue;
         size_t used = strlen(out);
@@ -9131,10 +9157,11 @@ void player_app_library_notices_join(const PlayerApp *app, char *out, size_t out
 
 /* The first move's kept copies (#2744), named once on the library: at most three saves, then
    how many more. Names only: the old folders and the save's place on the stick, never a path
-   on this computer. */
+   on this computer. A start that failed shows its card first, so the library has not shown the
+   notice yet and keeps it for the return. */
 #define PLAYER_KEPT_NOTICE_LINES 3u
-static void player_app_set_kept_copies_notice(PlayerApp *app, const NkLaunchSession *session) {
-    if (!session->stick_kept_count) return;
+static void player_app_set_kept_copies_notice(PlayerApp *app, const NkLaunchSession *session,
+                                              bool started) {
     char *notice = app->kept_copies_notice;
     const size_t size = sizeof(app->kept_copies_notice);
     size_t shown = 0u;
@@ -9166,7 +9193,7 @@ static void player_app_set_kept_copies_notice(PlayerApp *app, const NkLaunchSess
                  (unsigned long)(session->stick_kept_count - shown));
         if (strlen(more) + 1u < size - used) snprintf(notice + used, size - used, " %s", more);
     }
-    app->kept_copies_notice_visible = app->active_view == VIEW_LIBRARY;
+    app->kept_copies_notice_visible = started && app->active_view == VIEW_LIBRARY;
     printf("[PLAYER] STICK_KEPT_COPIES: %lu saves of the first move are kept beside the shared "
            "Memory Stick\n", (unsigned long)session->stick_kept_count);
 }
@@ -9376,6 +9403,10 @@ bool player_app_launch_finish(PlayerApp *app, PlayerLaunchWork *work) {
     memset(&work->session.shared_stick_lock, 0, sizeof(work->session.shared_stick_lock));
     app->stick_move_active = false;
     app->stick_move_cancel_requested = false;
+    /* The first move ends once, whether this start then runs the game or not (#5918). */
+    if (app->launch_session.stick_kept_count)
+        player_app_set_kept_copies_notice(app, &app->launch_session,
+                                          work->failed_step == PLAYER_LAUNCH_STEP_NONE);
     if (work->failed_step == PLAYER_LAUNCH_STEP_PREPARE) {
         if (app->boot_event_file_path[0]) (void)nk_remove_utf8(app->boot_event_file_path);
         if (work->result == NK_ERROR_MEMSTICK_ROOT_REFUSED) {
@@ -9498,7 +9529,6 @@ bool player_app_launch_finish(PlayerApp *app, PlayerLaunchWork *work) {
             }
         }
     }
-    player_app_set_kept_copies_notice(app, &app->launch_session);
     printf("[PLAYER] Game started successfully (PID: %d)!\n", app->launch_session.process.process_id);
     player_dev_log_add(app, "launch", "started %s (%s)", work->game.disc_id,
                        work->game.title_name);

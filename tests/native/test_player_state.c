@@ -16039,8 +16039,9 @@ static void test_saves_on_a_ready_shared_stick(void) {
     assert(stick_test_has_text(s.paths.stick, "PSP/SAVEDATA/FOREIGN001/DATA.BIN", "foreign"));
     {
         char stayed[256];
-        snprintf(stayed, sizeof(stayed), NK_UI_STR(REMOVE_SAVES_STICK_STAYED), 1ul, 2ul);
-        assert(strstr(app->library_notice, stayed) != NULL);
+        snprintf(stayed, sizeof(stayed), " %s " NK_UI_STR(REMOVE_SAVES_STICK_UNCLAIMED_FORMAT),
+                 NK_UI_STR(REMOVE_SAVES_STICK_SHARED_ONE), 2ul);
+        assert(strstr(app->removed_notice, stayed) != NULL);
     }
     /* The stick's before-remove backup holds the three units the title had there. */
     {
@@ -16076,6 +16077,7 @@ static void test_remove_stick_notice(const char *disc, bool shared, bool unclaim
     PlayerSaveUnit units[2];
     PlayerSaveUnitSummary summary;
     char path[NK_MAX_PATH * 3], error[NK_MAX_PATH * 2 + 512], own_data[64];
+    char title[NK_MAX_TITLE_LEN];
     StickTestFind backup = {.text = "-before-remove"};
     stick_fixture_make(&s, disc);
     snprintf(own_data, sizeof(own_data), "%s/DATA.BIN", s.own);
@@ -16091,6 +16093,8 @@ static void test_remove_stick_notice(const char *disc, bool shared, bool unclaim
     assert(player_app_list_save_units(s.app, 0, units, 2u, &summary) == (shared ? 2u : 1u));
     assert(summary.place == PLAYER_SAVES_SHARED_STICK && !summary.problem[0] &&
            summary.shared_count == (size_t)shared && summary.unclaimed_count == (size_t)unclaimed);
+    snprintf(title, sizeof(title), "%s", s.app->games[0].title_name);
+    snprintf(s.app->library_notice, sizeof(s.app->library_notice), "a problem with the library");
     assert(player_app_remove_game_and_data(s.app, 0, PLAYER_REMOVE_ALSO_SAVES, error,
                                            sizeof(error)));
     assert(s.app->game_count == 1 && stick_test_missing(s.paths.stick, s.own));
@@ -16107,15 +16111,21 @@ static void test_remove_stick_notice(const char *disc, bool shared, bool unclaim
         if (stick_test_zip_text(path, own_data, "own new")) backed_up = true;
     }
     assert(backed_up);
-    assert(error[0] && strcmp(s.app->library_notice, error) == 0);
-    if (shared || unclaimed) {
-        char expected[sizeof(s.app->library_notice)];
-        snprintf(expected, sizeof(expected), NK_UI_STR(REMOVE_SAVES_STICK_STAYED),
-                 (unsigned long)shared, (unsigned long)unclaimed);
-        assert(strcmp(error, expected) == 0);
-    } else {
-        assert(strcmp(error, NK_UI_STR(REMOVE_SAVES_STICK_DONE)) == 0);
-    }
+    char expected[sizeof(s.app->removed_notice)];
+    int length = snprintf(expected, sizeof(expected), NK_UI_STR(REMOVE_SAVES_STICK_DONE_FORMAT),
+                          title);
+    snprintf(expected + length, sizeof(expected) - (size_t)length, "%s%s%s%s", shared ? " " : "",
+             shared ? NK_UI_STR(REMOVE_SAVES_STICK_SHARED_ONE) : "", unclaimed ? " " : "",
+             unclaimed ? NK_UI_STR(REMOVE_SAVES_STICK_UNCLAIMED_ONE) : "");
+    assert(strcmp(error, expected) == 0 && strcmp(s.app->removed_notice, expected) == 0);
+    /* #5918: it goes away as the other short notes do, and a problem with the library file that
+       was there before is still said. Failing before: "Removed." took the place of that problem
+       and stayed until the next start. */
+    assert(strcmp(s.app->library_notice, "a problem with the library") == 0);
+    player_app_set_view(s.app, VIEW_LIBRARY);
+    player_app_set_view(s.app, VIEW_SETTINGS);
+    player_app_set_view(s.app, VIEW_LIBRARY);
+    assert(s.app->removed_notice[0] == '\0' && s.app->library_notice[0] != '\0');
     stick_fixture_free(&s);
 }
 
@@ -30757,6 +30767,7 @@ static void test_library_notices_all_fit(void) {
     FILL_NOTICE(kept_copies_notice, 'f');
     FILL_NOTICE(save_refused_notice, 'g');
     FILL_NOTICE(cancel_notice, 'h');
+    FILL_NOTICE(removed_notice, 'j');
     FILL_NOTICE(older_saves_notice, 'i');
 #undef FILL_NOTICE
     app->save_backup_failed = true;
@@ -30765,6 +30776,44 @@ static void test_library_notices_all_fit(void) {
     assert(last && strcmp(last + 1, app->older_saves_notice) == 0);
     free(app);
     puts("[PLAYER_STATE_TEST] ALL LIBRARY NOTICES FIT PASSED");
+}
+
+/* #5918: the start that finishes the first move can still fail for another reason. The library
+   names the kept copies after the card, once. Failing before: only a start that ran the game set
+   the notice, and no later start moves anything, so it never came. */
+static void test_kept_copies_notice_survives_a_failed_start(void) {
+    static const char kept[] = "PSP/SAVEDATA/COMMON01\tTEST59180\tTEST59181";
+    PlayerApp *app = (PlayerApp *)calloc(1, sizeof(*app));
+    PlayerLaunchWork *work = (PlayerLaunchWork *)calloc(1, sizeof(*work));
+    assert(app && work);
+    player_app_settings_init_default(&app->settings);
+    app->game_count = 1;
+    snprintf(app->games[0].disc_id, sizeof(app->games[0].disc_id), "TEST59180");
+    app->games[0].is_sample = true;
+    player_app_set_view(app, VIEW_LIBRARY);
+    assert(player_app_launch_begin(app, 0, work));
+    work->failed_step = PLAYER_LAUNCH_STEP_START;
+    work->result = NK_ERROR_GENERIC;
+    snprintf(work->session.last_error, sizeof(work->session.last_error), "no such program");
+    snprintf(work->session.stick_kept, sizeof(work->session.stick_kept), "%s", kept);
+    work->session.stick_kept_count = 1u;
+    assert(!player_app_launch_finish(app, work) && app->active_view == VIEW_ERROR);
+    assert(strstr(app->kept_copies_notice, "Kept copies/TEST59181/PSP/SAVEDATA/COMMON01"));
+
+    /* Another failed start, with nothing kept, leaves it for the library. */
+    assert(player_app_launch_begin(app, 0, work));
+    work->failed_step = PLAYER_LAUNCH_STEP_START;
+    work->result = NK_ERROR_GENERIC;
+    assert(!player_app_launch_finish(app, work));
+    assert(app->kept_copies_notice[0]);
+    player_app_set_view(app, VIEW_LIBRARY);
+    assert(app->kept_copies_notice[0] && app->kept_copies_notice_visible);
+    player_app_set_view(app, VIEW_SETTINGS);
+    player_app_set_view(app, VIEW_LIBRARY);
+    assert(!app->kept_copies_notice[0]);
+    free(work);
+    free(app);
+    puts("[PLAYER_STATE_TEST] KEPT COPIES NOTICE SURVIVES A FAILED START PASSED");
 }
 
 /* #4585: after the move, an older Nakagawa (v0.0.4, from a pinned shortcut) still saves into
@@ -33091,6 +33140,7 @@ int main(int argc, char **argv) {
         native_test_isolate_user_data_roots();
         test_older_saves_after_move();
         test_library_notices_all_fit();
+        test_kept_copies_notice_survives_a_failed_start();
         return 0;
     }
     if (argc == 5 && strcmp(argv[1], "--wrap-psn-fixture") == 0) {
@@ -33406,6 +33456,7 @@ int main(int argc, char **argv) {
     test_older_saves_after_move();
     test_older_saves_more_text();
     test_library_notices_all_fit();
+    test_kept_copies_notice_survives_a_failed_start();
     test_single_instance_per_data_folder();
     test_disc_picker_failure_shows_a_card();
     test_ignored_argument_text_is_shown_visibly();
