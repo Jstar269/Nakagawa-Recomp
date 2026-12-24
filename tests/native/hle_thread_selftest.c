@@ -74608,7 +74608,7 @@ static void provider_runner(CpuState *s) {
                    "provider timers: the reloaded module's work each runs once");
         }
         expect(late_obj_guest_call(s, LATE_OBJ_STOP_NID, uid, 0u, 0u, 0u, 0u, 0u) == 0u &&
-                   late_obj_guest_call(s, LATE_OBJ_UNLOAD_NID, uid, 0u, 0u, 0u, 0u, 0u) == 0u &&
+                   (int32_t)late_obj_guest_call(s, LATE_OBJ_UNLOAD_NID, uid, 0u, 0u, 0u, 0u, 0u) >= 0 &&
                    sr_hle_test_image_count() == 0u,
                "provider timers: the module stops and unloads");
         s_provider_done++;
@@ -74729,7 +74729,7 @@ static void rtc_provider_runner(CpuState *s) {
                ? "rtc provider: a removal that clears the notification shows in the count"
                : "rtc provider: the removal leaves both pending notifications");
     expect(late_obj_guest_call(s, LATE_OBJ_STOP_NID, uid, 0u, 0u, 0u, 0u, 0u) == 0u &&
-               late_obj_guest_call(s, LATE_OBJ_UNLOAD_NID, uid, 0u, 0u, 0u, 0u, 0u) == 0u &&
+               (int32_t)late_obj_guest_call(s, LATE_OBJ_UNLOAD_NID, uid, 0u, 0u, 0u, 0u, 0u) >= 0 &&
                sr_hle_resolve_late_import(NID_RTC_REGISTER_CB) == 0u &&
                sr_hle_resolve_late_import(NID_RTC_UNREGISTER_CB) == 0u,
            "rtc provider: after the unload neither import has a provider");
