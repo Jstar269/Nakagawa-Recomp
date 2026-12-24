@@ -773,8 +773,10 @@ the library when the game has left it. The build never shows the PC build's card
 or joins the build queue; a build tools download it needs comes first, and the build for Android starts when it ends.
 When it is written, a card leads the dialog, right under the game's name and in place of the line about what the
 build makes, so its steps are on screen at 150 % text in the minimum window: ANDROID BUILD READY in `LABEL_S`
-`ready`, the export's folder in `DATA`, how to put it on the device (copy its `.nkandroid` file there and choose
-Choose exported file on the game's page, then Import and play), and a small OPEN FOLDER button, which then has the focus. The APK box and the buttons follow it. A refusal is one `warning` line with what the build said, then
+`ready`, OPEN FOLDER (`PRIMARY`, which then has the focus) and SHOW MORE, then three numbered `BODY_S` steps (copy
+the `.nkandroid` file to the device, open the game there, use Choose exported file and then Import and play). SHOW
+MORE adds the export's folder, whole, in `DATA`, and becomes SHOW LESS (#5359). The APK box follows, and the row of
+buttons stays in the card's foot. A refusal is one `warning` line over the buttons with what the build said, then
 where its log is (`logs/build_<DISC_ID>_android.log`), with BUILD focused to try again.
 
 Without the Android NDK (`ANDROID_NDK_MISSING`, or `ANDROID_NDK_UNUSABLE` for one that doesn't run) the card is one

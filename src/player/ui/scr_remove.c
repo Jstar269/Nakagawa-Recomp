@@ -616,41 +616,59 @@ NkUiId player_ui_android_focus_for(PlayerUiAndroidStage stage) {
     }
 }
 
-/* The result card once built: where the export is, the steps to the phone, Open folder.
-   The folder is a path whose folder names may hold spaces, so it breaks after separators
-   and never at a space, which keeps every character visible (nk_ui_text_break_path); the
-   steps' phone path is a long run with no spaces and breaks after its separators
-   (nk_ui_text_break). Both wrap at the room the card has, so no part of either is drawn
-   past the card. `width` is the dialog card's inner width; the card's own 14 px padding
-   leaves `width - 28` for its text. */
+/* The result card once built (#5359): Open folder first, the three steps to the phone, and
+   behind Show more the export's folder, which can be long. The folder is a path whose folder
+   names may hold spaces, so it breaks after separators and never at a space, which keeps every
+   character visible (nk_ui_text_break_path), and wraps at the room the card has. `width` is
+   the dialog card's inner width; the card's own 14 px padding leaves `width - 28` for its
+   text. */
 static void android_ready_card(NkUi *ui, const NkUiTheme *theme, const PlayerUiAndroidModel *model,
                                PlayerUiAction *result, float width) {
+    static const char *const steps[] = {
+        NK_UI_STR(REMOVE_ANDROID_STEP_COPY), NK_UI_STR(REMOVE_ANDROID_STEP_OPEN),
+        NK_UI_STR(REMOVE_ANDROID_STEP_IMPORT)
+    };
+    static const NkUiId step_ids[] = {FLOW_ID_DETAILS + 3u, FLOW_ID_DETAILS + 5u,
+                                      FLOW_ID_DETAILS + 6u};
     NkUiLayout card = layout_make(NK_UI_LAYOUT_COLUMN, sizing_fixed(width), sizing_fit(), 6.0f);
     NkUiStyle style = scr_flow_box_style(theme, theme->surface);
     NkUiTextStyle folder = nk_ui_type(NK_UI_TYPE_DATA, theme->paper);
-    NkUiTextStyle steps = nk_ui_type(NK_UI_TYPE_BODY_S, theme->paper);
     float text_width = width - 2.0f * 14.0f;
     if (text_width < 120.0f) text_width = 120.0f;
     folder.wrap = true;
     card.padding_top = card.padding_bottom = 10.0f;
     card.padding_left = card.padding_right = 14.0f;
     if (nk_ui_begin_container(ui, FLOW_ID_DETAILS, &card, &style)) {
+        const char *more = model->more ? NK_UI_STR(REMOVE_ANDROID_SHOW_LESS)
+                                       : NK_UI_STR(REMOVE_ANDROID_SHOW_MORE);
         NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(), NK_UI_SPACE_3);
+        NkUiFlowRow flow;
         nk_ui_text_role(ui, FLOW_ID_DETAILS + 1u, nk_ui_caps(ui, NK_UI_STR(REMOVE_ANDROID_READY)),
                         NK_UI_TYPE_LABEL_S, note_rgba(theme, PLAYER_UI_NOTE_DONE));
-        nk_ui_text(ui, FLOW_ID_DETAILS + 2u,
-                   nk_ui_text_break_path(ui, safe_text(model->folder, ""), &folder, text_width),
-                   &folder);
-        nk_ui_text(ui, FLOW_ID_DETAILS + 3u,
-                   nk_ui_text_break(ui, NK_UI_STR(REMOVE_ANDROID_STEPS), &steps, text_width),
-                   &steps);
-        if (nk_ui_begin_container(ui, FLOW_ID_DETAILS + 4u, &row, NULL)) {
+        if (nk_ui_flow_begin(ui, &flow, FLOW_ID_DETAILS + 4u, &row, text_width)) {
+            nk_ui_flow_item(ui, &flow, nk_ui_button_width(ui, NK_UI_STR(REMOVE_ANDROID_OPEN_FOLDER),
+                                                          NK_UI_BUTTON_PRIMARY));
             if (nk_ui_button(ui, PLAYER_UI_ID_ANDROID_OPEN_FOLDER,
-                             NK_UI_STR(REMOVE_ANDROID_OPEN_FOLDER), NK_UI_BUTTON_SMALL)) {
+                             NK_UI_STR(REMOVE_ANDROID_OPEN_FOLDER), NK_UI_BUTTON_PRIMARY)) {
                 *result = action(PLAYER_UI_ACTION_ANDROID, model->title_index,
                                  (PlayerUiPrimaryAction)PLAYER_UI_ANDROID_OP_OPEN_FOLDER);
             }
-            nk_ui_end_container(ui);
+            nk_ui_flow_item(ui, &flow, nk_ui_button_width(ui, more, NK_UI_BUTTON_NOT_DEFAULT));
+            if (nk_ui_button(ui, PLAYER_UI_ID_ANDROID_MORE, more, NK_UI_BUTTON_NOT_DEFAULT)) {
+                *result = action(PLAYER_UI_ACTION_ANDROID, model->title_index,
+                                 (PlayerUiPrimaryAction)PLAYER_UI_ANDROID_OP_MORE);
+            }
+            nk_ui_flow_end(ui, &flow);
+        }
+        for (size_t i = 0u; i < sizeof(steps) / sizeof(steps[0]); ++i) {
+            nk_ui_text_role(ui, step_ids[i], steps[i], NK_UI_TYPE_BODY_S, theme->paper);
+        }
+        if (model->more) {
+            nk_ui_text_role(ui, FLOW_ID_DETAILS + 7u, NK_UI_STR(REMOVE_ANDROID_FOLDER),
+                            NK_UI_TYPE_BODY_S, theme->muted);
+            nk_ui_text(ui, FLOW_ID_DETAILS + 2u,
+                       nk_ui_text_break_path(ui, safe_text(model->folder, ""), &folder, text_width),
+                       &folder);
         }
         nk_ui_end_container(ui);
     }
@@ -658,8 +676,8 @@ static void android_ready_card(NkUi *ui, const NkUiTheme *theme, const PlayerUiA
 
 /* Build for Android (#3956, Experimental): what it makes and that nothing is sent, the APK
    chosen with Choose APK, then Build and Back. While it builds, what it is doing and Stop
-   build; once built, a card leading the dialog with the export's folder, how to copy it to
-   the phone and Open folder; after a failure, what the build said and where its log is. Without the NDK, one
+   build; once built, a card leading the dialog with Open folder and how to copy the export to
+   the phone; after a failure, what the build said and where its log is. Without the NDK, one
    screen says how to install it, with Check again and Back. Build holds focus once an APK is
    chosen, Choose APK before that. */
 PlayerUiAction player_ui_screen_android(NkUi *ui, const PlayerUiAndroidModel *model) {

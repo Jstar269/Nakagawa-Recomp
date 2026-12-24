@@ -471,6 +471,8 @@ typedef enum { FLOW_NONE = 0, FLOW_BUILD, FLOW_BUILT, FLOW_BUILD_PARTS, FLOW_CON
 
 /* Which notice state FLOW_PAGE_TITLE_INBOX draws (0: the steps; 1 to 7: the others). */
 static int g_inbox_case = 0;
+/* FLOW_PAGE_ANDROID_READY with Show more pressed. */
+static bool g_android_more = false;
 /* FLOW_PAGE_TITLE_ANDROID_FILE: the page while an exported file is being added. */
 static bool g_android_file_working = false;
 #define INBOX_CASES 8
@@ -1892,6 +1894,7 @@ static PlayerUiAction draw_page_case(NkUi *ui, FlowCase which) {
             android.stage = PLAYER_UI_ANDROID_READY;
             android.folder = "D:\\Games\\Nakagawa portable copy\\Nakagawa data\\exports"
                              "\\android\\TEST00005";
+            android.more = g_android_more;
         } else if (which == FLOW_PAGE_ANDROID_FAILED) {
             android.stage = PLAYER_UI_ANDROID_FAILED;
             android.problem = "the APK has no libSDL3.so for arm64-v8a, so the game can't be "
@@ -18184,14 +18187,14 @@ static void test_build_for_android_dialog(void) {
     (void)player_ui_screen_android(ui, &android);
     (void)end_frame(ui);
     (void)dump_frame(ui, dump, sizeof(dump));
-    CHECK(strstr(dump, "ANDROID BUILD READY") != NULL &&
-              /* The dump escapes each backslash. */
-              strstr(dump, "C:\\\\Nakagawa data\\\\exports\\\\android\\\\TEST00005") != NULL,
-          "the result card says the package is ready and where it is");
-    CHECK(dump_says(dump, "Copy the .nkandroid file from here to your device"),
+    /* The dump escapes each backslash. */
+    static const char shown_folder[] = "C:\\\\Nakagawa data\\\\exports\\\\android\\\\TEST00005";
+    CHECK(strstr(dump, "ANDROID BUILD READY") != NULL && strstr(dump, shown_folder) == NULL,
+          "the result card says the package is ready and keeps its folder behind Show more");
+    CHECK(dump_says(dump, "1. Copy the .nkandroid file to your device"),
           "the PC tells the player to copy the one exported file to the device");
     /* Over USB only the one file: the app cannot read folders copied that way (#5535). */
-    CHECK(dump_says(dump, "use Choose exported file, then Import and play.") &&
+    CHECK(dump_says(dump, "3. Use Choose exported file, then Import and play.") &&
               !dump_says(dump, "package-import") && !dump_says(dump, "folders"),
           "the result card says what to choose on the phone, and names no folder to copy");
     CHECK(strstr(dump, "BUILD AGAIN") != NULL, "a built game offers Build again");
@@ -18205,6 +18208,18 @@ static void test_build_for_android_dialog(void) {
     }
     action = activate_android_button(PLAYER_UI_ID_ANDROID_OPEN_FOLDER, &android);
     CHECK(android_op(action) == PLAYER_UI_ANDROID_OP_OPEN_FOLDER, "Open folder shows the export");
+    CHECK(android_default_focus(&android) == PLAYER_UI_ID_ANDROID_OPEN_FOLDER,
+          "and leads the card, with the focus");
+    action = activate_android_button(PLAYER_UI_ID_ANDROID_MORE, &android);
+    CHECK(android_op(action) == PLAYER_UI_ANDROID_OP_MORE, "Show more asks for the folder");
+    android.more = true;
+    nk_ui_begin(ui, 0.0);
+    (void)player_ui_screen_android(ui, &android);
+    (void)end_frame(ui);
+    (void)dump_frame(ui, dump, sizeof(dump));
+    CHECK(strstr(dump, shown_folder) != NULL && strstr(dump, "SHOW LESS") != NULL,
+          "with Show more the card names the folder, and offers Show less");
+    android.more = false;
 
     android.stage = PLAYER_UI_ANDROID_FAILED;
     android.problem = "the APK has no libSDL3.so for arm64-v8a.";
@@ -18257,14 +18272,15 @@ static void test_build_for_android_dialog(void) {
             CHECK(flow_case_fits(cases[i], 960, 540, dump, sizeof(dump)),
                   "Build for Android, its dialog and its results fit the 960 x 540 minimum window");
         }
-        CHECK(flow_case_text_holds(FLOW_PAGE_ANDROID_READY, 960, 540, FLOW_ID_DETAILS + 3u,
+        CHECK(flow_case_text_holds(FLOW_PAGE_ANDROID_READY, 960, 540, FLOW_ID_DETAILS + 6u,
                                    "then Import and play.") &&
                   flow_case_shows(FLOW_PAGE_ANDROID_NDK, 960, 540, "CHECK AGAIN"),
               "at 960 x 540 the copy steps and Check again are on screen");
     }
     {
         /* Review of #3996: at 125% and 150% text the copy steps and Open folder of the
-           result card are on screen as it opens, at the minimum window and at 1280 x 720. */
+           result card are on screen as it opens, at the minimum window and at 1280 x 720, and
+           so are the dialog's own buttons (#5359), with the folder shown too. */
         static const struct { int w; int h; } sizes[] = {{960, 540}, {1280, 720}};
         static const int pcts[] = {125, 150};
         const int saved = g_flow_text_size_pct;
@@ -18280,6 +18296,24 @@ static void test_build_for_android_dialog(void) {
                           flow_case_shows(FLOW_PAGE_ANDROID_READY, sizes[z].w, sizes[z].h,
                                           "OPEN FOLDER"),
                       message);
+                for (int more = 0; more < 2; ++more) {
+                    static const NkUiId buttons[] = {
+                        PLAYER_UI_ID_ANDROID_OPEN_FOLDER, PLAYER_UI_ID_ANDROID_MORE,
+                        PLAYER_UI_ID_ANDROID_CHOOSE, PLAYER_UI_ID_ANDROID_BUILD,
+                        PLAYER_UI_ID_ANDROID_BACK};
+                    const NkUiDrawList *draw;
+                    NkUi *page = NULL;
+                    bool shown = true;
+                    g_android_more = more != 0;
+                    draw = flow_case_layout(FLOW_PAGE_ANDROID_READY, sizes[z].w, sizes[z].h, &page);
+                    for (size_t b = 0u; b < sizeof(buttons) / sizeof(buttons[0]); ++b) {
+                        shown = shown && draw_button_on_screen(draw, buttons[b], sizes[z].w,
+                                                               sizes[z].h);
+                    }
+                    CHECK(shown, "every button of the result card is in view at larger text");
+                    nk_ui_destroy(page);
+                }
+                g_android_more = true; /* the folder below */
                 /* #4224: the export's folder and the APK name read in full, character for
                    character, however the card breaks them: compared exactly, from the runs
                    joined as drawn with every space kept. */
@@ -18292,6 +18326,7 @@ static void test_build_for_android_dialog(void) {
                           FLOW_PAGE_ANDROID_READY, sizes[z].w, sizes[z].h, FLOW_ID_ITEMS + 1u,
                           "nakagawa-android-arm64-synthetic-build-with-a-long-name.apk"),
                       "the result card shows the APK name in full");
+                g_android_more = false;
             }
         }
         /* Review of #4224 (round 2): at 150% text in an 800 x 480 or 1366 x 705 window the
@@ -18300,6 +18335,7 @@ static void test_build_for_android_dialog(void) {
         {
             static const struct { int w; int h; } narrow[] = {{800, 480}, {1366, 705}};
             g_flow_text_size_pct = 150;
+            g_android_more = true;
             for (size_t z = 0u; z < sizeof(narrow) / sizeof(narrow[0]); ++z) {
                 CHECK(flow_case_text_is(
                           FLOW_PAGE_ANDROID_READY, narrow[z].w, narrow[z].h,
@@ -18313,6 +18349,7 @@ static void test_build_for_android_dialog(void) {
                           "nakagawa-android-arm64-synthetic-build-with-a-long-name.apk"),
                       "the wrapped APK name reads exactly, every character in place");
             }
+            g_android_more = false;
         }
         g_flow_text_size_pct = saved;
     }
@@ -18440,6 +18477,7 @@ static void test_android_ready_card_deep_path_and_widths(void) {
         model.stage = PLAYER_UI_ANDROID_READY;
         model.apk_name = "nakagawa-android-arm64-synthetic-build-with-a-long-name.apk";
         model.folder = normal_folder;
+        model.more = true;
         for (size_t z = 0u; z < sizeof(sizes) / sizeof(sizes[0]); ++z) {
             AndroidTestScreen screen;
             const NkUiDrawList *draw;
@@ -18475,7 +18513,9 @@ static void test_android_ready_card_deep_path_and_widths(void) {
                     if (cmd->kind != NK_UI_DRAW_TEXT ||
                         (cmd->element_id != FLOW_ID_DETAILS + 1u &&
                          cmd->element_id != FLOW_ID_DETAILS + 2u &&
-                         cmd->element_id != FLOW_ID_DETAILS + 3u)) {
+                         cmd->element_id != FLOW_ID_DETAILS + 3u &&
+                         cmd->element_id != FLOW_ID_DETAILS + 5u &&
+                         cmd->element_id != FLOW_ID_DETAILS + 6u)) {
                         continue;
                     }
                     any = true;
@@ -18504,19 +18544,24 @@ static void test_android_ready_card_deep_path_and_widths(void) {
         model.stage = PLAYER_UI_ANDROID_READY;
         model.apk_name = multiword_apk;
         model.folder = deep_folder;
+        model.more = true;
         if (!android_test_open(&screen, 1366, 705, 150)) {
             CHECK(false, "create the deep export path layout");
             return;
         }
         (void)android_test_frames(&screen, &model, 2);
         /* The player gives Open folder focus when the dialog opens on this stage
-           (player_ui_nk.c), which scrolls the card to show it. */
+           (player_ui_nk.c). It leads the card (#5359), so the card stays at its start. */
         nk_ui_focus(screen.ui, PLAYER_UI_ID_ANDROID_OPEN_FOLDER);
         draw = android_test_frames(&screen, &model, 4);
         CHECK(nk_ui_focused(screen.ui) == PLAYER_UI_ID_ANDROID_OPEN_FOLDER &&
                   nk_ui_scroll_state(screen.ui, FLOW_ID_CARD, &state) &&
-                  state.max_offset > 0.5f && state.offset > 0.5f,
-              "revealing Open folder on a 482-byte export path at 1366 x 705 150% starts the card below its first lines");
+                  state.max_offset > 0.5f && state.offset < 0.5f,
+              "Open folder is in view at the start of a card with a 482-byte export path");
+        android_test_push_page(screen.ui, NK_UI_DIR_RIGHT);
+        draw = android_test_frames(&screen, &model, 2);
+        CHECK(nk_ui_scroll_state(screen.ui, FLOW_ID_CARD, &state) && state.offset > 0.5f,
+              "Page Down scrolls the deep export path card");
         for (step = 0; step < 12; ++step) {
             if (nk_ui_scroll_state(screen.ui, FLOW_ID_CARD, &state) && state.offset < 0.5f) break;
             android_test_push_page(screen.ui, NK_UI_DIR_LEFT);
@@ -18525,8 +18570,20 @@ static void test_android_ready_card_deep_path_and_widths(void) {
         draw = android_test_frames(&screen, &model, 1);
         CHECK(nk_ui_scroll_state(screen.ui, FLOW_ID_CARD, &state) && state.offset < 0.5f,
               "Page Up scrolls the deep export path card back to its start");
-        CHECK(draw_text_is(draw, FLOW_ID_DETAILS + 2u, deep_folder),
-              "the deep export path's runs join to the exact path, every character in order");
+        {
+            /* Lines out of view are not drawn: the whole path shows a little further down. */
+            const float room = state.max_offset;
+            bool whole = false;
+            for (float at = 0.0f; at <= room && !whole; at += 8.0f) {
+                nk_ui_scroll_to(screen.ui, FLOW_ID_CARD, at);
+                draw = android_test_frames(&screen, &model, 1);
+                whole = draw_text_is(draw, FLOW_ID_DETAILS + 2u, deep_folder);
+            }
+            CHECK(whole,
+                  "the deep export path's runs join to the exact path, every character in order");
+            nk_ui_scroll_to(screen.ui, FLOW_ID_CARD, 0.0f);
+            draw = android_test_frames(&screen, &model, 1);
+        }
         {
             const NkUiDrawCmd *first = NULL;
             const NkUiTextRun *first_run = NULL;

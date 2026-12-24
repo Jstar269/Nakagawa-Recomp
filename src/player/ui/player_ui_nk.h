@@ -239,7 +239,8 @@ typedef enum {
     PLAYER_UI_ANDROID_OP_BUILD,          /* build for the APK chosen (also Build again) */
     PLAYER_UI_ANDROID_OP_STOP,           /* stop the build for Android */
     PLAYER_UI_ANDROID_OP_OPEN_FOLDER,    /* show the export's folder */
-    PLAYER_UI_ANDROID_OP_CHECK_AGAIN     /* the NDK screen: look for the NDK and build again */
+    PLAYER_UI_ANDROID_OP_CHECK_AGAIN,    /* the NDK screen: look for the NDK and build again */
+    PLAYER_UI_ANDROID_OP_MORE            /* the result card: show or hide the export's folder */
 } PlayerUiAndroidOp;
 
 /* What a nickname editor control asks for (PLAYER_UI_ACTION_NICKNAME, #2197). */
@@ -1569,6 +1570,7 @@ enum {
     PLAYER_UI_ID_ANDROID_STOP = 0x4484u,
     PLAYER_UI_ID_ANDROID_OPEN_FOLDER = 0x4485u,
     PLAYER_UI_ID_ANDROID_CHECK_AGAIN = 0x4486u,
+    PLAYER_UI_ID_ANDROID_MORE = 0x4487u,            /* Show more: the export's folder */
     PLAYER_UI_ID_TITLE_CHEATS = 0x2023u,            /* Cheats (#2639) */
     PLAYER_UI_ID_CHEATS_SWITCH = 0x4461u,           /* the panel's Cheats: On / Off */
     PLAYER_UI_ID_CHEATS_BACK = 0x4462u,
@@ -2014,8 +2016,8 @@ PlayerUiAction player_ui_screen_steam(NkUi *ui, const PlayerUiSteamModel *model)
 
 /* Build for Android (#3956, Experimental): what it makes and that nothing is sent, the
    Nakagawa APK chosen (Choose APK), Build and Back; while it builds, what it is doing and
-   Stop build; once built, the export's folder, how to get it onto the phone and Open
-   folder; a failure in words, with the build's log. Without the NDK the dialog is one
+   Stop build; once built, Open folder, the three steps onto the phone and, behind Show
+   more, the export's folder; a failure in words, with the build's log. Without the NDK the dialog is one
    screen saying how to install it, with Check again and Back. */
 typedef enum {
     PLAYER_UI_ANDROID_CHOOSE = 0,   /* nothing built yet: choose the APK, then Build */
@@ -2034,6 +2036,7 @@ typedef struct {
     unsigned parts_done;        /* BUILDING: compile parts, when parts_total is not 0 */
     unsigned parts_total;
     const char *folder;         /* READY: the export's folder */
+    bool more;                  /* READY: the folder shows (Show more) */
     const char *problem;        /* FAILED: what the build said */
     const char *log_path;       /* FAILED: the build's log, or NULL */
     const char *blocked;        /* why Build can't start now, or NULL */

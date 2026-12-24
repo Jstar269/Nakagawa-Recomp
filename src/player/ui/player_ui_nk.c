@@ -415,6 +415,7 @@ struct PlayerUiNk {
        frame. What it shows comes from app->android_export each frame. */
     NkUiId android_focus;
     PlayerAndroidExportState android_shown;  /* the state drawn last frame */
+    bool android_more;                       /* the result card shows the export's folder */
     /* STOP GAME asks first: the title page the question was asked from. */
     bool stop_focus_pending;
     bool leave_focus_pending;   /* the library's Back question (PLAYER_UI_ROUTE_LEAVE) */
@@ -3379,6 +3380,7 @@ static PlayerUiAndroidStage player_ui_android_stage(const PlayerApp *app, int in
 
 static void player_ui_open_android(PlayerUiNk *player, const PlayerApp *app) {
     player->android_shown = (PlayerAndroidExportState)-1;
+    player->android_more = false;
     player->android_focus = app->android_export.apk_path[0] ? PLAYER_UI_ID_ANDROID_BUILD
                                                             : PLAYER_UI_ID_ANDROID_CHOOSE;
 }
@@ -3405,6 +3407,9 @@ static void player_ui_android_op(PlayerUiNk *player, PlayerApp *app, int index, 
         if (export_state->folder[0]) {
             (void)player_app_request_open_folder(app, export_state->folder);
         }
+        break;
+    case PLAYER_UI_ANDROID_OP_MORE:
+        player->android_more = !player->android_more;
         break;
     case PLAYER_UI_ANDROID_OP_NONE:
     default:
@@ -6949,6 +6954,7 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             }
             model.replaces_other_image = player_app_android_export_replaces_other_image(app, index);
             model.folder = export_state->folder;
+            model.more = player->android_more;
             model.problem = export_state->failure_message;
             model.log_path = export_state->log_file_path;
             model.logical_width = scale.logical_w;
