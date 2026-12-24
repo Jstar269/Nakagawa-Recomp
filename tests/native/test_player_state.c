@@ -33431,11 +33431,17 @@ int main(int argc, char **argv) {
     native_test_assert_config_root_isolated();
     /* A developer's own Memory Stick folder would replace the one every launch below uses. */
     native_test_set_env("SR_MEMSTICK", "");
+    /* Cases further down that these two seams decide. */
+#if !defined(NK_PLAYER_STATE_TEST_SEAMS)
+    note_case_left_out("the placeholder program guard", "NK_PLAYER_STATE_TEST_SEAMS");
+#endif
+#if !defined(NK_SAVES_TEST_SEAMS)
+    note_case_left_out("saves change nothing without a whole backup", "NK_SAVES_TEST_SEAMS");
+    note_case_left_out("save swaps and restores that stop part way", "NK_SAVES_TEST_SEAMS");
+#endif
 #if defined(NK_PLAYER_STATE_TEST_SEAMS)
     nk_launch_test_set_spawn_guard(placeholder_spawn_guard, NULL);
     test_placeholder_spawn_guard_tells_a_program_apart();
-#else
-    note_case_left_out("the placeholder program guard", "NK_PLAYER_STATE_TEST_SEAMS");
 #endif
     if (ace_declarations_only) {
         test_live_ace_declarations();
@@ -33482,8 +33488,6 @@ int main(int argc, char **argv) {
     test_saves_backup_refuses_what_it_cannot_hold();
 #if defined(NK_SAVES_TEST_SEAMS)
     test_saves_change_nothing_without_a_whole_backup();
-#else
-    note_case_left_out("saves change nothing without a whole backup", "NK_SAVES_TEST_SEAMS");
 #endif
     test_saves_on_a_ready_shared_stick();
     test_remove_stick_notice("SVS03511", true, false);
@@ -33494,8 +33498,6 @@ int main(int argc, char **argv) {
 #if defined(NK_SAVES_TEST_SEAMS)
     test_saves_interrupted_swaps();
     test_saves_ready_stick_restore_stops_part_way();
-#else
-    note_case_left_out("save swaps and restores that stop part way", "NK_SAVES_TEST_SEAMS");
 #endif
     test_older_saves_after_move();
     test_older_saves_more_text();
