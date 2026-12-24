@@ -546,6 +546,8 @@ _GUEST_VFS_PATH_RE = re.compile(
     re.IGNORECASE,
 )
 _HOST_KEYED_PTR_RE = re.compile(r"\b(host_?(?:addr|ptr)=)(?:0x)?[0-9a-fA-F]+\b", re.IGNORECASE)
+# The runtime prints "0x%p", and glibc's %p brings a second 0x.
+_SR_HOST_RE = re.compile(r"SR_HOST=(?:0x)+[0-9a-fA-F]+")
 _CALL_ADDR_RE = re.compile(r"((?:-> calling|<- returned from) fn )(?:0x)?[0-9a-fA-F]{8,16}")
 _WIDE_HEX_PTR_RE = re.compile(r"(?<![A-Za-z0-9_])0x[0-9a-fA-F]{9,16}\b")
 _WIN_BARE_PTR_RE = re.compile(r"(?<![A-Za-z0-9_])0000(?=[0-9a-fA-F]{12}\b)(?!0{11})[0-9a-fA-F]{12}\b")
@@ -635,7 +637,7 @@ def _redact_host_details(text: str, *, preserve_guest_wide_fields: bool = False)
     result = _WIN_DRIVE_PATH_RE.sub("<HOST_PATH>", result)
     result = _POSIX_NAMED_ROOT_RE.sub("<HOST_PATH>", result)
     result = _POSIX_MULTI_SEGMENT_RE.sub("<HOST_PATH>", result)
-    result = re.sub(r"SR_HOST=0x[0-9a-fA-F]+", "SR_HOST=<HOST_ADDR>", result)
+    result = _SR_HOST_RE.sub("SR_HOST=<HOST_ADDR>", result)
     result = _HOST_KEYED_PTR_RE.sub(r"\1<HOST_ADDR>", result)
     result = _CALL_ADDR_RE.sub(r"\1<HOST_ADDR>", result)
     def redact_wide(match: re.Match[str]) -> str:
@@ -683,10 +685,13 @@ def _normalise_semantic_output(text: str, build_root: Path) -> str:
             result = result.replace(variant, "<BUILD_ROOT>")
     for variant in _path_variants(ROOT):
         result = result.replace(variant, "<REPO_ROOT>")
-    result = re.sub(r"SR_HOST=0x[0-9a-fA-F]+", "SR_HOST=<HOST_ADDR>", result)
+    result = _SR_HOST_RE.sub("SR_HOST=<HOST_ADDR>", result)
     result = _CALL_ADDR_RE.sub(r"\1<HOST_ADDR>", result)
     result = _TIMING_FIELD_RE.sub(r"\1=<HOST_TIME>", result)
-    return result.replace("\r\n", "\n").replace("\r", "\n")
+    result = result.replace("\r\n", "\n").replace("\r", "\n")
+    # The Makefile's compiler probe quotes $(CC), which the wrapper's command line does not survive;
+    # the shell's complaint names the compiler and says nothing about the guest.
+    return "".join(line for line in result.splitlines(keepends=True) if "--_compiler-wrapper" not in line)
 
 
 def _digest_normalised_outputs(records: list[dict[str, str]]) -> str:
@@ -1858,8 +1863,14 @@ def _compiler_wrapper(argv: list[str]) -> int:
         raise CompareError("compiler wrapper was invoked without its internal mode flag")
     compiler_path = parsed.compiler
     command = [compiler_path, *command_args]
+    build_root = Path(os.environ.get("NK_COMPILER_COMPARE_BUILD_ROOT", ROOT / "build")).resolve()
+    category, generated = _classify_compiler_args(command_args, build_root)
+    event_path = os.environ.get("NK_COMPILER_COMPARE_EVENTS")
+    # Warnings are the compiler's words, not the guest's: in the fixture output they would make every
+    # two compilers' semantic hashes differ. They go beside the event log, and stay visible on failure.
+    diagnostics = tempfile.TemporaryFile() if event_path and category != "other" else None
     started = time.perf_counter()
-    process = subprocess.Popen(command)
+    process = subprocess.Popen(command, stderr=diagnostics)
     samples: list[int] = []
     stop = threading.Event()
     sampler = threading.Thread(target=_sample_process_tree, args=(process.pid, stop, samples), daemon=True)
@@ -1869,9 +1880,16 @@ def _compiler_wrapper(argv: list[str]) -> int:
     stop.set()
     sampler.join()
     duration = finished - started
-    build_root = Path(os.environ.get("NK_COMPILER_COMPARE_BUILD_ROOT", ROOT / "build")).resolve()
-    category, generated = _classify_compiler_args(command_args, build_root)
-    event_path = os.environ.get("NK_COMPILER_COMPARE_EVENTS")
+    if diagnostics is not None:
+        with diagnostics:
+            diagnostics.seek(0)
+            text = diagnostics.read()
+        if returncode != 0:
+            sys.stderr.buffer.write(text)
+            sys.stderr.flush()
+        elif text:
+            with Path(str(event_path)).with_name("compiler_diagnostics.txt").open("ab") as log:
+                log.write(text)
     if event_path:
         event = {
             "compiler": compiler_path,

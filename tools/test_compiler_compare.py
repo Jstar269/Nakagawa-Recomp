@@ -9,6 +9,7 @@ from __future__ import annotations
 import contextlib
 import json
 import io
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -85,6 +86,39 @@ class MeasurementTrialIsolationTests(unittest.TestCase):
         self.assertEqual(record["peak_working_set_bytes"], 12_345)
         self.assertEqual(record["object_bytes"], len(b"new object"))
         self.assertEqual(record["executable_bytes"], len(b"new executable"))
+
+
+class SemanticOutputTests(unittest.TestCase):
+    """What the hash compares is the guest's output, whichever compiler built it."""
+
+    def test_a_host_pointer_that_glibc_prefixes_again_is_normalised(self) -> None:
+        first, second = (compiler_compare._normalise_semantic_output(
+            f"sr_load_segment: vaddr=0x08900000 len=0x00002140 SR_HOST={pointer}\n", Path("unused"))
+            for pointer in ("0x0x7f89d5cff010", "0x000001d2e4a70010"))
+        self.assertEqual(first, second)
+        self.assertIn("vaddr=0x08900000 len=0x00002140 SR_HOST=<HOST_ADDR>\n", first)
+
+    def test_the_shell_s_complaint_about_the_quoted_wrapper_is_left_out(self) -> None:
+        text = "cosim: OK\n/bin/sh: 1: python -I compiler_compare.py --_compiler-wrapper --compiler /x/gcc --: not found\n"
+        self.assertEqual(compiler_compare._normalise_semantic_output(text, Path("unused")), "cosim: OK\n")
+
+    def _wrap(self, work: Path, code: str) -> subprocess.CompletedProcess[str]:
+        # A stand-in compiler: the wrapper's `--compiler` is Python, and its first argument the code.
+        env = {**os.environ, "NK_COMPILER_COMPARE_EVENTS": str(work / "events.jsonl"),
+               "NK_COMPILER_COMPARE_BUILD_ROOT": str(work)}
+        return subprocess.run(
+            [sys.executable, "-I", str(Path(compiler_compare.__file__).resolve()), "--_compiler-wrapper",
+             "--compiler", sys.executable, "--", "-c", code], env=env, capture_output=True, text=True, timeout=60)
+
+    def test_warnings_stay_out_of_the_fixture_output_and_errors_do_not(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            work = Path(temporary)
+            warned = self._wrap(work, "import sys; sys.stderr.write('x.c:1: warning: w\\n')")
+            self.assertEqual((warned.returncode, warned.stderr), (0, ""))
+            self.assertIn("x.c:1: warning: w", (work / "compiler_diagnostics.txt").read_text(encoding="utf-8"))
+            failed = self._wrap(work, "import sys; sys.exit('x.c:1: error: e')")
+            self.assertEqual(failed.returncode, 1)
+            self.assertIn("x.c:1: error: e", failed.stderr)
 
 
 class SubprocessTimeoutTests(unittest.TestCase):
