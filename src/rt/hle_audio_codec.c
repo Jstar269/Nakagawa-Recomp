@@ -710,11 +710,26 @@ static void atrac_log_setdata(const Atrac *a, const char *call) {
             call, (int)(a - s_atrac), a->buf, a->size, a->bufferMaxSize, a->fileSize,
             a->bytesPerFrame, a->dataByteOffset, a->endSample, a->bufferState);
 }
-/* SR_ATRACLOG: a Set* call the HLE refused, with its code, so a title whose track never
- * reaches a context shows why. */
+/* The refusal codes already named without SR_ATRACLOG.  The table's size bounds the lines a run can
+ * log; the Set* calls below return fewer codes than it holds. */
+#define ATRAC_REFUSAL_KINDS 16u
+static uint32_t s_atrac_refusals_named[ATRAC_REFUSAL_KINDS];
+static uint32_t s_atrac_refusals_named_count;
+static int atrac_refusal_first(uint32_t code) {
+    for (uint32_t i = 0; i < s_atrac_refusals_named_count; i++)
+        if (s_atrac_refusals_named[i] == code) return 0;
+    if (s_atrac_refusals_named_count >= ATRAC_REFUSAL_KINDS) return 0;
+    s_atrac_refusals_named[s_atrac_refusals_named_count++] = code;
+    return 1;
+}
+#ifdef SR_HLE_THREAD_SELFTEST
+void sr_hle_test_atrac_refusals_reset(void) { s_atrac_refusals_named_count = 0u; }
+#endif
+/* A Set* call the HLE refused, with its code, so a title whose track never reaches a context
+ * shows why: every one with SR_ATRACLOG, else the first of each code in a run (#5930). */
 static uint32_t atrac_log_set_refusal(uint32_t ret, const char *call, uint32_t buf,
                                       uint32_t readSize, uint32_t bufSize) {
-    if (ret >= 0x80000000u && atrac_log_on())
+    if (ret >= 0x80000000u && (atrac_log_on() || atrac_refusal_first(ret)))
         fprintf(stderr, "ATRAC_SETDATA_REFUSED: %s buf=0x%08x readSize=%u bufSize=%u -> 0x%08x\n",
                 call, buf, readSize, bufSize, ret);
     return ret;
@@ -915,7 +930,7 @@ static uint32_t atrac_set_existing_body(uint32_t id, uint32_t buf, uint32_t read
     uint32_t refusal = 0;
     if (mono) {
         int channels = atrac_riff_channels(a->codecType, buf, readSize, &refusal);
-        if (refusal) return refusal;
+        if (channels < 0) return refusal ? refusal : ATRAC_ERROR_UNKNOWN_FORMAT;
         if (channels != 1) return ATRAC_ERROR_NOT_MONO;
     }
     /* A refusal leaves the context as it was (rollback in atrac_set_track); a

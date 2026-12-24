@@ -53402,6 +53402,7 @@ static void test_td24c_atrac_info_batch(void) {
 }
 
 extern void sr_hle_test_atrac_caps_reset(void);
+extern void sr_hle_test_atrac_refusals_reset(void);
 
 /* ---- issue #1096: the measured sceAtracSetData refusal of fact delay 2048 ----
  *
@@ -53765,6 +53766,72 @@ static void test_atrac_set_entry_points_1379(void) {
     expect(td24b_dispatch4(NID_SCE_ATRAC_SET_DATA_AND_GET_ID, AT1379_AT3_TRACK, 0x400u, 0u, 0u) ==
                ATRAC_ERROR_UNKNOWN_FORMAT,
            "#1379: sceAtracSetDataAndGetID refuses a RIFF whose fmt tag is not ATRAC");
+}
+
+/* A MOut call on a track that cannot be read names that, not its channel count: each of the four
+ * calls gives the code its stereo-output sister gives for the same bytes (#5930). */
+static void test_atrac_mout_unreadable_track_5930(void) {
+    static const struct { uint32_t mout, plain; int takes_id, halfway; const char *text; } k_calls[] = {
+        {NID_SCE_ATRAC_SET_MOUT_DATA, NID_SCE_ATRAC_SET_DATA, 1, 0,
+         "#5930: sceAtracSetMOutData gives an unreadable track the error sceAtracSetData gives it"},
+        {NID_SCE_ATRAC_SET_MOUT_HALFWAY_BUFFER, NID_SCE_ATRAC_SET_HALFWAY_BUFFER, 1, 1,
+         "#5930: sceAtracSetMOutHalfwayBuffer gives an unreadable track the error sceAtracSetHalfwayBuffer gives it"},
+        {NID_SCE_ATRAC_SET_MOUT_DATA_AND_GET_ID, NID_SCE_ATRAC_SET_DATA_AND_GET_ID, 0, 0,
+         "#5930: sceAtracSetMOutDataAndGetID gives an unreadable track the error sceAtracSetDataAndGetID gives it"},
+        {NID_SCE_ATRAC_SET_MOUT_HALFWAY_BUFFER_AND_GET_ID, NID_SCE_ATRAC_SET_HALFWAY_BUFFER_AND_GET_ID, 0, 1,
+         "#5930: sceAtracSetMOutHalfwayBufferAndGetID gives an unreadable track the error its sister gives it"},
+    };
+    reset_fixture();
+    sr_hle_init();
+    atring_build_header();
+    fixture_wr16(&g_mem[AT_RINGBASE - 0x08000000u + 32u], 0u);   /* fmt: a frame size of 0 */
+    const uint32_t id = td24b_dispatch4(NID_SCE_ATRAC_GET_ID, ATRAC_CODEC_AT3PLUS, 0u, 0u, 0u);
+    expect(id < 8u, "#5930: an ATRAC3+ context for the calls that take an ID");
+    if (id >= 8u) return;
+    for (size_t i = 0; i < sizeof(k_calls) / sizeof(k_calls[0]); i++) {
+        uint32_t rc[2];
+        for (int mono = 0; mono < 2; mono++) {
+            const uint32_t nid = mono ? k_calls[i].mout : k_calls[i].plain;
+            const uint32_t size = k_calls[i].halfway ? AT_FILESIZE : 0u;
+            rc[mono] = k_calls[i].takes_id
+                ? td24b_dispatch4(nid, id, AT_RINGBASE, AT_BUFSIZE, size)
+                : td24b_dispatch4(nid, AT_RINGBASE, AT_BUFSIZE, size, 0u);
+        }
+        expect(rc[0] == ATRAC_ERROR_UNKNOWN_FORMAT && rc[1] == rc[0], k_calls[i].text);
+    }
+    (void)td24b_dispatch4(NID_SCE_ATRAC_RELEASE_ID, id, 0u, 0u, 0u);
+}
+
+/* Without SR_ATRACLOG the first refusal of each code is named in the log, with its code, and a
+ * repeat adds no line: a game that retries a refused track cannot flood the log (#5930). */
+static void test_atrac_refusal_named_once_5930(void) {
+    char log[4096];
+    FILE *capture = NULL;
+    int saved_fd = -1;
+    reset_fixture();
+    sr_hle_init();
+    sr_hle_test_atrac_refusals_reset();
+    atring_build_header();
+    const int capturing = hle_data_stderr_capture_begin(&capture, &saved_fd);
+    int refused = 1;
+    for (int i = 0; i < 3; i++) {
+        refused = refused && td24b_dispatch4(NID_SCE_ATRAC_SET_MOUT_DATA_AND_GET_ID, AT_RINGBASE,
+                                             AT_BUFSIZE, 0u, 0u) == AT1379_NOT_MONO;
+        refused = refused && td24b_dispatch4(NID_SCE_ATRAC_SET_MOUT_HALFWAY_BUFFER_AND_GET_ID, AT_RINGBASE,
+                                             AT_BUFSIZE, AT_FILESIZE, 0u) == AT1379_NOT_MONO;
+        refused = refused && td24b_dispatch4(NID_SCE_ATRAC_SET_HALFWAY_BUFFER_AND_GET_ID, AT_RINGBASE,
+                                             AT_FILESIZE + 1u, AT_FILESIZE, 0u) == AT1379_INCORRECT_READ_SIZE;
+    }
+    const uint32_t id = td24b_dispatch4(NID_SCE_ATRAC_SET_DATA_AND_GET_ID, AT_RINGBASE, AT_BUFSIZE, 0u, 0u);
+    log[0] = '\0';
+    if (capturing) hle_data_stderr_capture_end(capture, saved_fd, log, sizeof(log));
+    expect(refused && id < 8u, "#5930: two kinds of refusal, three times each, then a track that is taken");
+    expect(capturing && count_occurrences(log, "ATRAC_SETDATA_REFUSED: ") == 2,
+           "#5930: without SR_ATRACLOG each kind of refusal is one line in the log");
+    expect(count_occurrences(log, "ATRAC_SETDATA_REFUSED: SetMOutDataAndGetID ") == 1 &&
+               count_occurrences(log, "-> 0x80630019") == 1 && count_occurrences(log, "-> 0x80630013") == 1,
+           "#5930: the line names the call and the code");
+    if (id < 8u) (void)td24b_dispatch4(NID_SCE_ATRAC_RELEASE_ID, id, 0u, 0u, 0u);
 }
 
 /* ---- issue #1379, second half: the AA3 entry points and per-codec Reinit ----
@@ -85307,6 +85374,8 @@ static int hle_selftest_main(int argc, char **argv) {
     test_atrac_mono_track_decodes_stereo();
     test_at3_set_data_delay_2048_1096();
     test_atrac_set_entry_points_1379();
+    test_atrac_mout_unreadable_track_5930();
+    test_atrac_refusal_named_once_5930();
     test_atrac_aa3_and_reinit_1379();
     test_atrac_guest_context_322();
     test_atrac_context_ids_loadexec_322();
