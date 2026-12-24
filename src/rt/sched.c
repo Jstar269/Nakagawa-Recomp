@@ -3097,7 +3097,8 @@ static SchedIdleState sched_classify_idle(void) {
  *     ends: the PSP idiom for a thread whose work is done, such as a callback thread waiting
  *     for an exit request that no one will send in this run;
  *   - otherwise a thread waits on a kernel object, another thread's end, the pad or the
- *     VBLANK, and nothing left can deliver it: a deadlock, which ends the run as a failure.
+ *     VBLANK, or is ready but suspended and so waits for a resume (#4083), and nothing left can
+ *     deliver it: a deadlock, which ends the run as a failure.
  * The first two end the run as before, with status 0, under their own names. */
 typedef enum {
     SCHED_END_THREADS_ENDED,
@@ -3107,7 +3108,7 @@ typedef enum {
 
 typedef struct {
     SchedEndKind kind;
-    int waiting;   /* threads in a wait */
+    int waiting;   /* threads in a wait, or ready but suspended */
     int asleep;    /* ...of them, asleep in sceKernelSleepThread[CB] */
 } SchedEndState;
 
@@ -3133,7 +3134,8 @@ static SchedEndState sched_classify_end(void) {
     SchedEndState end = { SCHED_END_THREADS_ENDED, 0, 0 };
     for (int i = 0; i < s_ntcb; i++) {
         const TCB *t = &s_tcb[i];
-        if (t->state != TH_WAIT_DELAY && t->state != TH_WAIT_OBJ) continue;
+        if (t->state != TH_WAIT_DELAY && t->state != TH_WAIT_OBJ &&
+            !(t->state == TH_READY && t->suspended)) continue;
         end.waiting++;
         if (t->state == TH_WAIT_OBJ && t->sleeping && t->wait_obj == t->uid) end.asleep++;
     }
@@ -7003,11 +7005,13 @@ int sched_run(uint32_t entry, uint32_t arglen, uint32_t argp) {
             if (soonest == SCHED_WAIT_FOREVER &&
                 s_vbl_count == idle_vbl_mark) {
                 if (++idle_no_progress >= SCHED_IDLE_NO_PROGRESS_LIMIT) {
-                    fprintf(stderr, "SCHED: %d idle iterations delivered no VBLANK and readied "
-                                    "no thread. Dumping thread states:\n",
+                    fprintf(stderr, "GUEST_DEADLOCK: %d idle iterations delivered no VBLANK and "
+                                    "readied no thread; the run stops here (#3382)\n",
                             SCHED_IDLE_NO_PROGRESS_LIMIT);
                     sched_dump_threads();
                     if (s_t111_on && s_t111_n) sr_t111_dump();
+                    sched_record_deadlock_stop();
+                    run_status = SCHED_RUN_GUEST_DEADLOCK;
                     break;
                 }
             } else {

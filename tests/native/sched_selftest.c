@@ -2215,6 +2215,48 @@ static void test_a_run_nothing_can_wake_names_how_it_ends(void) {
     reset_sched();
 }
 
+/* A virtual clock's jump that ends a suspended thread's delay leaves it ready and still suspended
+ * (#4083). Nothing can resume it, so the run is a GUEST_DEADLOCK with a failure status, whether or
+ * not another thread waits for it, on the turbo and the deterministic clock alike.
+ * MUTANT: count only the wait states in sched_classify_end -- the run with no other thread reads
+ * as ended and returns 0. */
+enum { SUSPENDED_ENTRY = 0x09330100u };
+static int g_susp_join;
+static void end_suspended_body(CpuState *s) {
+    (void)s;
+    if (s_tcb[s_cur].entry == SUSPENDED_ENTRY) {
+        sched_delay_current(19005u);
+        return;
+    }
+    const uint32_t uid = sched_create_thread(SUSPENDED_ENTRY, 16, 0);
+    sched_start_thread(uid, 0, 0);
+    sched_preempt();                       /* the stronger thread runs and starts its delay */
+    (void)sched_suspend_thread(uid);
+    if (g_susp_join) sched_block_on(uid);
+}
+
+static void test_a_suspended_thread_nothing_resumes_is_a_deadlock(void) {
+    const int saved_det = s_det_clock;
+    for (int i = 0; i < 4; i++) {
+        reset_sched();
+        begin_clock_fixture(0, 0u);
+        s_det_clock = i & 1;
+        g_susp_join = i >> 1;
+        g_test_body = end_suspended_body;
+        const int rc = sched_run(END_ENTRY, 0u, 0u);
+        const SchedEndState end = sched_classify_end();
+        s_host_ns_fn = NULL;
+        const int idx = index_of_uid(0x111u);
+        expect(idx >= 0 && s_tcb[idx].state == TH_READY && s_tcb[idx].suspended,
+               "the jump ends the suspended thread's delay");
+        expect(rc == SCHED_RUN_GUEST_DEADLOCK && end.kind == SCHED_END_DEADLOCK &&
+                   end.waiting == 1 + g_susp_join,
+               g_susp_join ? "a thread waiting for a suspended thread's end is a GUEST_DEADLOCK"
+                           : "a suspended thread nothing can resume is a GUEST_DEADLOCK");
+    }
+    s_det_clock = saved_det;
+}
+
 static void test_deadlock_records_the_boot_event(void) {
     const char *path = "sched_selftest_deadlock.events";
     const char *prior = getenv("SR_BOOT_EVENT_FILE");
@@ -9116,6 +9158,7 @@ int main(int argc, char **argv) {
     test_stop_raised_in_a_pause_resumes_no_thread();
     test_module_start_thread_uses_declared_parameters();
     test_a_run_nothing_can_wake_names_how_it_ends();
+    test_a_suspended_thread_nothing_resumes_is_a_deadlock();
     test_deadlock_records_the_boot_event();
     test_module_start_thread_create_failure_stops_by_name();
     test_module_start_thread_is_deleted_on_return();
