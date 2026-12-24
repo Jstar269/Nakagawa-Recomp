@@ -21401,15 +21401,15 @@ static int coherence_run_write_back_order(void) {
 /* stacked-pictures (#5937): two pictures of one 512-pixel 8888 stride, Y some rows below X, each drawn
  * into in four places every frame and read by nobody. "stacked": Y starts below X's last row, with a
  * box in each corner of both. "between": Y's boxes lie between X's upper and lower ones. No draw touches
- * the other picture, so above 1x no frame writes one back, which waits for the GPU: the space between
- * two draws, and a margin around them, do not count as drawn. Only what X drew before Y was there is
- * one box, which Y's first draws write back. At 1x the counts are what they were before. Every box
- * then reads back with its last colour. */
+ * the other picture, so at every scale no frame writes one back, which waits for the GPU: the space
+ * between two draws, and a margin around them, do not count as drawn (before, 5 and 11 write-backs).
+ * Only what X drew before Y was there is one box, which Y's first draws write back. Every box then
+ * reads back with its last colour. */
 static int coherence_run_stacked_pictures(void) {
     const char *name = "stacked-pictures";
-    static const struct { const char *name; uint32_t rows; int y[2][2]; unsigned long at_1x, above; } cells[] = {
-        { "stacked", 136u, { { 1, 128 }, { 1, 128 } }, 5u, 0u },
-        { "between", 96u, { { 1, 200 }, { 10, 90 } }, 11u, 1u },
+    static const struct { const char *name; uint32_t rows; int y[2][2]; unsigned long write_backs; } cells[] = {
+        { "stacked", 136u, { { 1, 128 }, { 1, 128 } }, 0u },
+        { "between", 96u, { { 1, 200 }, { 10, 90 } }, 1u },
     };
     const uint32_t x = 0x100000u, frames = 6u;
     int ok = 1;
@@ -21441,7 +21441,7 @@ static int coherence_run_stacked_pictures(void) {
         *s_ge = saved;
         coherence_reset_targets();
         coherence_reset_depths();
-        const unsigned long want = s_tscale > 1 ? cells[c].above : cells[c].at_1x;
+        const unsigned long want = cells[c].write_backs;
         if (!drew || bad || readbacks != want || waits != want) {
             fprintf(stderr, "gpu coherence selftest [%s %s]: FAIL scale=%d drawn=%d, %d pixels lost their last box, "
                     "%lu write-backs (want %lu) and %llu waits for a readback over %u frames\n", name, cells[c].name,
@@ -21480,7 +21480,7 @@ static int dkp_box(uint32_t fba, uint32_t stride, float x, float y, float w, flo
 /* detail-kept (#5937): picture X holds stripes half a pixel wide, which guest VRAM cannot, and is written back.
  * Another picture over the same bytes, or the CPU, then writes rows of it that do not touch. Above 1x the pixels
  * written take the guest's value, whole, and every device pixel of the others stays as it was. Before, the bytes
- * between two rows came from guest VRAM too. At 1x the pieces taken are as many as before.
+ * between two rows came from guest VRAM too. At 1x a box is one piece.
  * Cells: a box and a tall box of a tile 128 pixels into X's rows; boxes at rows 1 and 100 of one; a box over the
  * end of X's rows; one of a picture with rows half as long; and the CPU's writes to rows 0 and 100. */
 static int coherence_run_detail_kept(void) {
@@ -21489,7 +21489,7 @@ static int coherence_run_detail_kept(void) {
     static const struct { const char *name; uint32_t off, stride; int x, y[2], w, h; unsigned long at_1x; } cells[] = {
         { "tile", 0x200u, 512u, 10, { 10, -1 }, 8, 8, 1u },
         { "tall-tile", 0x200u, 512u, 10, { 4, -1 }, 100, 128, 1u },
-        { "rows-1-and-100", 0x200u, 512u, 10, { 1, 100 }, 300, 1, 1u },
+        { "rows-1-and-100", 0x200u, 512u, 10, { 1, 100 }, 300, 1, 2u },
         { "row-end", 500u * 4u, 512u, 8, { 10, -1 }, 8, 8, 1u },
         { "half-stride", 0x200u, 256u, 10, { 10, -1 }, 8, 8, 1u },
         { "cpu-rows-0-and-100", 0u, 0u, 0, { 0, 100 }, 512, 1, 2u },

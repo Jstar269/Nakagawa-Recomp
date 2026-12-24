@@ -494,8 +494,8 @@ typedef struct Target {
      * target's write-back over these bytes reaches this image as one
      * (target_write_back_reaches_others, #3972). */
     int draw_x0, draw_y0, draw_x1, draw_y1;
-    /* Above 1x, the boxes in it that hold the drawn pixels, so the space between two draws is not the
-     * target's (#5937). n is 0 when the whole box counts, as it always does where images are at 1x. */
+    /* The boxes in it that hold the drawn pixels, so the space between two draws is not the target's
+     * (#5937). n is 0 when the whole box counts. */
     DrawBoxes drawn;
     /* The host twin (s_twin only): a host-only image at the twin's scale that every write to
      * `img` also reaches, drawn with the Enhanced picture options; the presenter shows it.
@@ -606,25 +606,16 @@ static DrawBoxes target_draw_boxes(const Target *t) {
     return d;
 }
 
-/* target_draw_boxes once `t` has drawn `r` (not empty) too: at 1x, the one box around both. */
+/* target_draw_boxes once `t` has drawn `r` too. */
 static DrawBoxes target_boxes_with(const Target *t, SnapRect r) {
-    DrawBoxes d = { .n = 0 };
-    if (s_tscale > 1) {
-        d = target_draw_boxes(t);
-    } else if (t->draw_x0 < t->draw_x1 && t->draw_y0 < t->draw_y1) {
-        if (t->draw_x0 < r.x0) r.x0 = t->draw_x0;
-        if (t->draw_y0 < r.y0) r.y0 = t->draw_y0;
-        if (t->draw_x1 > r.x1) r.x1 = t->draw_x1;
-        if (t->draw_y1 > r.y1) r.y1 = t->draw_y1;
-    }
+    DrawBoxes d = target_draw_boxes(t);
     draw_boxes_add(&d, r);
     return d;
 }
 
 static void target_note_drawn(Target *t, int x0, int y0, int x1, int y1) {
     if (x0 >= x1 || y0 >= y1) return;
-    if (s_tscale > 1) t->drawn = target_boxes_with(t, (SnapRect){ x0, y0, x1, y1 });
-    else t->drawn.n = 0;
+    t->drawn = target_boxes_with(t, (SnapRect){ x0, y0, x1, y1 });
     if (t->draw_x0 >= t->draw_x1 || t->draw_y0 >= t->draw_y1) {
         t->draw_x0 = x0; t->draw_y0 = y0; t->draw_x1 = x1; t->draw_y1 = y1;
         return;
@@ -4457,10 +4448,9 @@ static void target_note_cpu_write(Target *t, uint32_t lo, uint32_t hi) {
 
 /* ---- targets that share guest bytes (#3972) ------------------------------------------------
  * The rule: for any guest byte that more than one target holds, guest memory must end with the
- * bytes of the most recent draw that touched that byte. Each target's drawn box (above 1x, each of
- * its boxes, Target.drawn) is a rectangle that may hold pixels it never drew, so no order of
- * whole-target write-backs keeps the rule. Two invariants keep it instead, whatever order the
- * write-backs come in:
+ * bytes of the most recent draw that touched that byte. Each target's drawn boxes (Target.drawn) are
+ * rectangles that may hold pixels it never drew, so no order of whole-target write-backs keeps the
+ * rule. Two invariants keep it instead, whatever order the write-backs come in:
  *   1. No guest byte lies in the drawn boxes of two targets: before a target's drawn box grows over
  *      a byte another target's drawn box holds, that target is written back (target_claim_box).
  *   2. Every pixel of a target's image outside its drawn box equals guest VRAM: a write-back
@@ -4617,11 +4607,10 @@ static int target_claim_box(Target *t, int x0, int y0, int x1, int y1) {
 #define CLAIM_BATCH_VERTS 1536u
 
 /* target_claim_boxes for what the batches arr[0, n) can draw into `t`, when another target shares
- * bytes with it. At 1x that is one box around them all (batch_rect), and a target with nothing to
- * write back does not count. Above 1x (#5937) it is the pixels the draws cover (verts_rect_box), a
- * sprite or two triangles at a time, in up to DRAW_BOXES boxes, so that neither the space between
- * two draws nor the margin of batch_rect writes a neighbour back in every frame. `claimed` gets
- * those boxes, for target_note_batches; none when no target shares bytes, and at 1x. */
+ * bytes with it: the pixels the draws cover (verts_rect_box), a sprite or two triangles at a time, in
+ * up to DRAW_BOXES boxes, so that neither the space between two draws nor the margin of batch_rect
+ * writes a neighbour back in every frame (#5937). `claimed` gets those boxes, for
+ * target_note_batches; none when no target shares bytes. */
 static int target_claim_batches(Target *t, const Batch *arr, uint32_t n, DrawBoxes *claimed) {
     claimed->n = 0;
     if (!n || !target_in_slots(t)) return 1;
@@ -4630,18 +4619,9 @@ static int target_claim_batches(Target *t, const Batch *arr, uint32_t n, DrawBox
     for (int i = 0; i < MAX_TGT && !shared; i++) {
         const Target *o = &s_tgts[i];
         if (o == t || !o->used || !o->gpu_valid) continue;
-        shared = s_tscale > 1 ? o->fba < t1 && t0 < o->fba + tgt_span_bytes(o)
-                              : o->clean_gen != o->render_gen && target_drawn_hit(o, t0, t1);
+        shared = o->fba < t1 && t0 < o->fba + tgt_span_bytes(o);
     }
     if (!shared) return 1;
-    if (s_tscale == 1) {
-        SnapRect r = batch_rect(&arr[0]);
-        for (uint32_t j = 1; j < n; j++) {
-            const SnapRect box = batch_rect(&arr[j]);
-            snap_rect_union(&r, &box);
-        }
-        return target_claim_box(t, r.x0, r.y0, r.x1, r.y1);
-    }
     *claimed = target_draw_boxes(t);
     for (uint32_t j = 0; j < n; j++) {
         const Batch *b = &arr[j];
