@@ -547,6 +547,13 @@ size_t nk_ui_input_poll(NkUiInput *input, double now_s, NkUiEvent *out, size_t c
     return used;
 }
 
+void nk_ui_input_end_repeat(NkUiInput *input) {
+    if (input != NULL) {
+        input->repeating = false;
+        input->repeat_dir = NK_UI_DIR_NONE;
+    }
+}
+
 bool nk_ui_input_next_wake(const NkUiInput *input, double *at_s) {
     if (input == NULL || !input->repeating) {
         return false;

@@ -178,6 +178,9 @@ size_t nk_ui_input_device_change(NkUiInput *input, int device, NkUiPadFamily fam
 /* Repeat events that are due at now_s (NK_UI_EV_NAV with repeat=true). Call once per
    frame; a long stall coalesces instead of flooding. */
 size_t nk_ui_input_poll(NkUiInput *input, double now_s, NkUiEvent *out, size_t cap);
+/* The held direction repeats no more until it is pressed again: another page took the place
+   of the one it was pressed on. */
+void nk_ui_input_end_repeat(NkUiInput *input);
 /* When the next repeat is due; false when nothing is held. */
 bool nk_ui_input_next_wake(const NkUiInput *input, double *at_s);
 

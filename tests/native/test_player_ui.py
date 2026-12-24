@@ -11600,6 +11600,41 @@ class NativePlayerUiTests(unittest.TestCase):
                     self.assertTrue(all(f["package_building"] == "1" for f in frames[:cancelled]))
                 self.assertEqual(frames[-1]["view"], "library")
 
+    def test_a_held_esc_goes_back_once(self) -> None:
+        """#5916: a held Esc, Backspace or system Back asks to cancel a build or a download
+        once, and leaves one page of Settings, not each page behind it. Failing before: every
+        repeat of the key opened or closed the question, and went back once more."""
+        for key in ("ESCAPE", "BACKSPACE", "AC_BACK"):
+            held = (f"KEY_{key}_HOLD", *(("WAIT_MS=40", f"KEY_{key}_REPEAT") * 3),
+                    "WAIT_MS=60", f"KEY_{key}_UP", "WAIT_MS=60")
+            for view, env in (("building", {}), ("ready", {"NK_UI_TEST_TOOLS": "progress"})):
+                with self.subTest(view=view, key=key):
+                    run = self.next_ui_run(view, held, env_extra=env)
+                    trail = self.focus_trail(run)
+                    self.assertEqual(trail[1:], [self.JOB_KEEP], "asked once, and still asked")
+                    again = self.next_ui_run(view, held * 2, env_extra=env)
+                    self.assertEqual(self.focus_trail(again), [trail[0], self.JOB_KEEP, trail[0]],
+                                     "the next press answers it")
+            with self.subTest(view="accessibility-settings", key=key):
+                run = self.next_ui_run("accessibility-settings", ("WAIT_MS=100", *held))
+                self.assertEqual([view for view, _ in self.screens(run)],
+                                 ["accessibility_settings", "settings"])
+
+    def test_a_held_arrow_stays_on_the_page_it_was_pressed_on(self) -> None:
+        """#5916: Right held while an error card opens moves nothing on the card, and moves on it
+        once pressed there. Failing before: the held key went on through the card's buttons."""
+        run = self.next_ui_run(
+            "library", ("WAIT_MS=300", "KEY_RIGHT_HOLD", "BUILD_RUNNING_CARD=pc", "WAIT_MS=900",
+                        "KEY_RIGHT_UP", "WAIT_MS=60", "KEY_RIGHT", "WAIT_MS=60"),
+            library_titles=4)
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        card = [frame for frame in frames if frame["view"] == "error"]
+        moves = [frame for i, frame in enumerate(card)
+                 if i > 1 and frame["next_focus"] != card[i - 1]["next_focus"]]
+        self.assertEqual(len(moves), 1, "only the press made on the card moves on it")
+        self.assertGreater(int(moves[0]["ticks_ms"]) - int(card[0]["ticks_ms"]), 800)
+
     def test_cancel_job_ends_during_question(self) -> None:
         for view in ("building", "ready"):
             for result in ("FAIL_JOB_WITH_RETURN", "FINISH_JOB_WITH_RETURN"):

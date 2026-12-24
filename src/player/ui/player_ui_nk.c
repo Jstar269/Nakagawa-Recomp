@@ -5746,11 +5746,6 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                            app->settings.developer_mode && app->dev_log.inspect_layout);
     nk_ui_sdlr_set_scale(player->backend, scale.density);
     now_s = player_ui_nk_now_s(player);
-    repeat_count = nk_ui_input_poll(&player->input.input, now_s, repeats,
-                                    sizeof(repeats) / sizeof(repeats[0]));
-    for (size_t i = 0u; i < repeat_count; ++i) {
-        nk_ui_push_event(player->ui, &repeats[i]);
-    }
     player_ui_art_pump(player->art);
     player->snd0_index = SIZE_MAX;   /* set again below while a game's page shows */
     player_ui_nk_follow_sounds(player, app);
@@ -5793,13 +5788,20 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
         /* The owner's first run: one click on COPY FILES AND CONTINUE swapped
            in the copy screen, whose CANCEL sits where the button was, and the
            rest of the click cancelled the copy. A click that began on another
-           screen activates nothing on this one. */
+           screen activates nothing on this one, and a direction held since then
+           moves nothing on it (#5916). */
         unsigned screen = player_ui_flow_screen(app) * 16u +
                           (unsigned)nk_ui_router_current(player->router);
         if (screen != player->press_screen) {
             nk_ui_cancel_press(player->ui);
+            nk_ui_input_end_repeat(&player->input.input);
             player->press_screen = screen;
         }
+    }
+    repeat_count = nk_ui_input_poll(&player->input.input, now_s, repeats,
+                                    sizeof(repeats) / sizeof(repeats[0]));
+    for (size_t i = 0u; i < repeat_count; ++i) {
+        nk_ui_push_event(player->ui, &repeats[i]);
     }
     /* A press meant for the question must not activate the result card that
        replaced it during this frame's poll. */

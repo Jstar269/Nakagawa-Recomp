@@ -1596,6 +1596,9 @@ static bool player_dispatch_ui_event(PlayerApp *app, PlayerUiNk *next_ui,
            the window. */
         return use_next_ui && player_ui_nk_handle_event(next_ui, event);
     case SDL_EVENT_KEY_DOWN:
+        /* Back is once for each press: a held Esc (or Backspace, or the system's Back) asks
+           nothing again and does not go on through the pages behind (#5916). */
+        if (event->key.repeat && event->key.key == SDLK_ESCAPE) return true;
         if (app->active_view == VIEW_CONTROLLER_SETTINGS &&
             app->input_settings.device == INPUT_DEVICE_KEYBOARD &&
             input_settings_is_capturing(&app->input_settings) &&
