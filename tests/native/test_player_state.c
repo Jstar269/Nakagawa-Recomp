@@ -33955,6 +33955,12 @@ int main(int argc, char **argv) {
     assert(strcmp(player_system_choice_label(PLAYER_SYSTEM_CHOICE_AUTO), "Automatic") == 0);
     assert(strcmp(player_system_choice_label(PLAYER_SYSTEM_CHOICE_ON), "On") == 0);
     assert(strcmp(player_system_choice_label(PLAYER_SYSTEM_CHOICE_OFF), "Off") == 0);
+    /* The confirm button (#2576): south unless the player chooses east. */
+    assert(!settings->settings.confirm_east);
+    player_app_toggle_confirm_button(settings);
+    assert(settings->settings.confirm_east);
+    player_app_toggle_confirm_button(settings);
+    assert(!settings->settings.confirm_east);
     {
         static const int sizes[] = {100, 125, 150, 200, 0, 100};
         assert(settings->settings.interface_size_pct == 0);
@@ -38162,6 +38168,37 @@ int main(int argc, char **argv) {
             assert(saved != NULL);
             assert(strstr(saved, "\"reduce_motion\": false,") != NULL);
             assert(strstr(saved, "\"reduce_motion_choice\": \"auto\",") != NULL);
+            free(saved);
+        }
+
+        /* The confirm button (#2576): saved as a word and read back; an older file has none, and
+         * a word or value this player does not know is the default. */
+        s_app2->settings.confirm_east = true;
+        assert(player_app_save_settings(s_app2, test_settings_path) == NK_OK);
+        {
+            char *saved = read_text_file(test_settings_path);
+            assert(saved != NULL && strstr(saved, "\"confirm_button\": \"east\",") != NULL);
+            free(saved);
+        }
+        s_app2->settings.confirm_east = false;
+        assert(player_app_load_settings(s_app2, test_settings_path) == NK_OK);
+        assert(s_app2->settings.confirm_east);
+        {
+            static const char *const others[] = {
+                "{\"schema_version\": 2, \"high_contrast_focus\": \"on\"}",
+                "{\"schema_version\": 2, \"confirm_button\": \"north\"}",
+                "{\"schema_version\": 2, \"confirm_button\": true}",
+                "{\"schema_version\": 2, \"confirm_button\": \"south\"}"
+            };
+            for (size_t i = 0u; i < sizeof(others) / sizeof(others[0]); ++i) {
+                s_app2->settings.confirm_east = true;
+                write_text_file(test_settings_path, others[i]);
+                assert(player_app_load_settings(s_app2, test_settings_path) == NK_OK);
+                assert(!s_app2->settings.confirm_east);
+            }
+            assert(player_app_save_settings(s_app2, test_settings_path) == NK_OK);
+            char *saved = read_text_file(test_settings_path);
+            assert(saved != NULL && strstr(saved, "\"confirm_button\": \"south\",") != NULL);
             free(saved);
         }
 

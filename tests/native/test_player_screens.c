@@ -1072,6 +1072,9 @@ static const PlayerUiBindingGlyph k_stick_key_glyphs[PLAYER_UI_CONTROLLER_STICK_
 #undef GLYPH
 #undef NO_GLYPH
 
+/* The confirm button the Controls page shows (#2576): the east one when set. */
+static bool g_flow_confirm_east;
+
 /* The Android touch pad button on the Controls page (#4239): -1 not offered (a desktop host),
    0 offered and Off, 1 offered and On. */
 static int g_flow_touch_pad = -1;
@@ -1174,6 +1177,7 @@ static PlayerUiAction draw_controller_case(NkUi *ui, FlowCase which) {
 #endif
     pad.offer_touch_pad = touch_pad >= 0;
     pad.touch_pad_on = touch_pad == 1;
+    pad.confirm_east = g_flow_confirm_east;
     pad.logical_width = g_flow_width;
     pad.logical_height = g_flow_height;
     return player_ui_screen_controller(ui, &pad);
@@ -7527,6 +7531,32 @@ static void test_build_cache_up_down_reach_every_control(void) {
         }
     }
     g_flow_text_size_pct = saved_text_size_pct;
+}
+
+/* #2576: with the controller shown, a button names the pad button that selects in Nakagawa's
+   menus and changes it; the keyboard keys have none. Whole at 960 x 540 with 150 % text, beside
+   a game's own mapping. */
+static void test_controller_confirm_button(void) {
+    static char dump[CASE_DUMP_CAP];
+    const NkUiId id = PLAYER_UI_ID_CONTROLLER_CONFIRM;
+    int saved_text_size_pct = g_flow_text_size_pct;
+    for (int east = 0; east <= 1; ++east) {
+        g_flow_confirm_east = east != 0;
+        CHECK(controller_op_is(activate_flow_button(id, FLOW_CONTROLLER_GAME),
+                               PLAYER_UI_CONTROLLER_TOGGLE_CONFIRM, 0u),
+              "the button returns the op that changes the choice");
+        for (int size = 100; size <= 150; size += 50) {
+            g_flow_text_size_pct = size;
+            CHECK(flow_case_fits(FLOW_CONTROLLER_GAME, 960, 540, dump, sizeof(dump)) &&
+                      strstr(dump, east ? "SELECT IN MENUS: RIGHT BUTTON"
+                                        : "SELECT IN MENUS: BOTTOM BUTTON") != NULL,
+                  "the page names the button that selects, whole");
+        }
+        g_flow_text_size_pct = saved_text_size_pct;
+    }
+    g_flow_confirm_east = false;
+    CHECK(activate_flow_button(id, FLOW_CONTROLLER_KEYS).kind == PLAYER_UI_ACTION_NONE,
+          "the keyboard's Enter and Esc are not part of it");
 }
 
 /* #4239: the Android touch pad button. A desktop Controls page has none; on Android it names
@@ -22198,6 +22228,7 @@ int main(int argc, char **argv) {
     test_controller_keyboard_page();
     test_controller_mouse_aim();
     test_build_cache_up_down_reach_every_control();
+    test_controller_confirm_button();
     test_controller_touch_pad();
     test_controller_rows_read_whole();
     test_controller_long_binding_fits();

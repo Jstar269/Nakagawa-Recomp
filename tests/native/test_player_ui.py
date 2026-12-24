@@ -8860,6 +8860,58 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual(self.screens(out), self.screens(direct),
                          "the library behind Settings asks nothing")
 
+    # From the Controls page's first button to the one that names the menus' select button.
+    TO_CONFIRM_BUTTON = ("PAD_DPAD_DOWN",) * 7 + ("WAIT_MS=100",)
+
+    def test_next_ui_confirm_button_is_chosen_with_the_controller_alone(self) -> None:
+        """#2576: on the Controls page the controller chooses which of its buttons selects. The
+        press that changes it counts once, its long hold and release go nowhere, and from then
+        on the right button selects and the bottom one goes back, saved for the next start.
+        Failing before: there was no such button, and the bottom one always selected."""
+        changed = self.next_ui_run(
+            "controller", ("WAIT_MS=100",) + self.TO_CONFIRM_BUTTON +
+            ("PAD_SOUTH_HOLD", "WAIT_MS=1400", "PAD_SOUTH_UP", "WAIT_MS=100"))
+        self.assertEqual([view for view, _ in self.screens(changed)], ["controller"],
+                         "the bottom button held through the change is no held Back")
+        settings = changed["settings"]
+        assert isinstance(settings, dict)
+        self.assertEqual(settings.get("confirm_button"), "east", "changed once, and saved")
+        round_trip = self.next_ui_run(
+            "controller", ("WAIT_MS=100",) + self.TO_CONFIRM_BUTTON +
+            ("PAD_SOUTH_HOLD", "WAIT_MS=50", "PAD_SOUTH_UP", "WAIT_MS=50",
+             # The bottom button goes back when held, as the right one did.
+             "PAD_SOUTH_HOLD", "WAIT_MS=1400", "PAD_SOUTH_UP", "WAIT_MS=100",
+             # The right one selects: Settings' Controls row opens the page again, and changes
+             # the choice back.
+             "PAD_EAST", "WAIT_MS=100") + self.TO_CONFIRM_BUTTON +
+            ("PAD_EAST_HOLD", "WAIT_MS=1400", "PAD_EAST_UP", "WAIT_MS=100"))
+        self.assertEqual([view for view, _ in self.screens(round_trip)],
+                         ["controller", "settings", "controller"])
+        settings = round_trip["settings"]
+        assert isinstance(settings, dict)
+        self.assertEqual(settings.get("confirm_button"), "south")
+
+    def test_next_ui_confirm_button_from_the_saved_settings(self) -> None:
+        """#2576: a start with the right button chosen: it selects and the bottom one goes back
+        from the first page on, Start still opens Settings, and the keyboard is as it was."""
+        east: dict[str, object] = {"confirm_button": "east"}
+        pad = self.next_ui_run(
+            "library", ("WAIT_MS=600", "PAD_EAST", "WAIT_MS=300", "PAD_SOUTH", "WAIT_MS=300",
+                        "PAD_START", "WAIT_MS=100", "PAD_SOUTH", "WAIT_MS=100"),
+            library_titles=1, settings=east)
+        keys = self.next_ui_run(
+            "library", ("WAIT_MS=600", "KEY_RETURN", "WAIT_MS=300", "KEY_ESCAPE", "WAIT_MS=300",
+                        "KEY_S", "WAIT_MS=100", "KEY_ESCAPE", "WAIT_MS=100"),
+            library_titles=1, settings=east)
+        self.assertEqual(self.screens(pad), self.screens(keys))
+        self.assertGreater(len(self.screens(pad)), 4, self.screens(pad))
+        # The first run's setup, before anyone could choose: the bottom button goes on.
+        wizard = self.next_ui_run("wizard", ("WAIT_MS=100", "PAD_SOUTH", "WAIT_MS=150"))
+        enter = self.next_ui_run("wizard", ("WAIT_MS=100", "KEY_RETURN", "WAIT_MS=150"))
+        self.assertEqual(self.screens(wizard), self.screens(enter))
+        self.assertEqual(wizard["frames"][-1]["wizard_step"],  # type: ignore[index]
+                         enter["frames"][-1]["wizard_step"])  # type: ignore[index]
+
     def test_next_ui_controls_page_goes_back_when_b_is_held(self) -> None:
         """B held for a second is the pad's way out of the Controls page. Held for less, or
         pressed to end a calibration or as the button a control waits for, it stays."""

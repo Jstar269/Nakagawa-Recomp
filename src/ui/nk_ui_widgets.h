@@ -155,12 +155,13 @@ uint32_t nk_ui_art_tint(const char *key);
 bool nk_ui_app_icon_rgba(int size, unsigned char *rgba, size_t stride);
 
 /* ---- Prompt glyphs ---------------------------------------------------------- */
-/* One prompt glyph in the current prompt style, `height` px tall (24 in bars). */
+/* One prompt glyph in the current prompt style, `height` px tall (24 in bars): the button
+   that does `action` now, NkUiPrefs.confirm_east included. */
 bool nk_ui_prompt_glyph(NkUi *ui, NkUiId id, NkUiPromptAction action, float height);
 /* The width nk_ui_prompt_glyph lays that glyph out at, in the current prompt style. */
 float nk_ui_prompt_glyph_size(const NkUi *ui, NkUiPromptAction action, float height);
 /* One glyph in `style`, whatever the current one, for a binding shown in its own
-   device's set (#1299). A non-NULL `label` is drawn as given in place of the action's
+   device's set (#1299): always the button `action` stands for, CONFIRM the south one. A non-NULL `label` is drawn as given in place of the action's
    own text (a key's legend on a keycap, a pad button's name on a pill) and keeps the
    project-drawn form; without one the style's image is used when the host set one. */
 bool nk_ui_prompt_glyph_in(NkUi *ui, NkUiId id, NkUiPromptStyle style, NkUiPromptAction action,

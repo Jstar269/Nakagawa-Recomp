@@ -149,6 +149,15 @@ NkUiPromptStyle nk_ui_prompt_style_for_family(NkUiPadFamily family) {
     }
 }
 
+NkUiPromptAction nk_ui_prompt_face(NkUiPromptStyle style, NkUiPromptAction action,
+                                   bool confirm_east) {
+    if (confirm_east && style != NK_UI_PROMPT_KEYCAPS) {
+        if (action == NK_UI_PROMPT_ACT_CONFIRM) return NK_UI_PROMPT_ACT_BACK;
+        if (action == NK_UI_PROMPT_ACT_BACK) return NK_UI_PROMPT_ACT_CONFIRM;
+    }
+    return action;
+}
+
 const char *nk_ui_prompt_text(NkUiPromptStyle style, NkUiPromptAction action) {
     if ((unsigned)action > (unsigned)NK_UI_PROMPT_ACT_MENU) {
         return NULL;

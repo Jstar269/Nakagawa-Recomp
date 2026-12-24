@@ -1076,14 +1076,15 @@ static int pause_notice_paint(SDL_Renderer *ren, const PauseNotice *n) {
     return ok;
 }
 
-/* While the pause has no pages: Esc or F1 (not a key's repeat) and the pad's back button (east)
- * resume. Guide resumes from any pause (gui_pause_input). */
-static int pause_bare_key_resumes(const SDL_Event *ev) {
+/* While the pause has no pages: Esc or F1 (not a key's repeat) and the pad's back button (east,
+ * or south when the player confirms with east) resume. Guide resumes from any pause (gui_pause_input). */
+static int pause_bare_key_resumes(const SDL_Event *ev, bool confirm_east) {
     switch (ev->type) {
     case SDL_EVENT_KEY_DOWN:
         return !ev->key.repeat && (ev->key.key == SDLK_ESCAPE || ev->key.key == SDLK_F1);
     case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
-        return ev->gbutton.button == SDL_GAMEPAD_BUTTON_EAST;
+        return ev->gbutton.button ==
+               (confirm_east ? SDL_GAMEPAD_BUTTON_SOUTH : SDL_GAMEPAD_BUTTON_EAST);
     default:
         return 0;
     }
@@ -3859,7 +3860,7 @@ static void gui_pause_input(const void *event, void *user) {
         }
         return;
     }
-    if (pause_bare_key_resumes(ev)) s_pause_resume = 1;
+    if (pause_bare_key_resumes(ev, nk_overlay_confirm_east())) s_pause_resume = 1;
 }
 #endif
 
@@ -4418,23 +4419,27 @@ static void selftest_pause_notice_layout_and_paint(const char *argv0) {
         memset(&ev, 0, sizeof(ev));
         ev.type = SDL_EVENT_KEY_DOWN;
         ev.key.key = SDLK_ESCAPE;
-        assert(pause_bare_key_resumes(&ev));
+        assert(pause_bare_key_resumes(&ev, false));
         ev.key.key = SDLK_F1;
-        assert(pause_bare_key_resumes(&ev));
+        assert(pause_bare_key_resumes(&ev, false));
         ev.key.repeat = true;
-        assert(!pause_bare_key_resumes(&ev));
+        assert(!pause_bare_key_resumes(&ev, false));
         ev.key.repeat = false;
         ev.key.key = SDLK_A;
-        assert(!pause_bare_key_resumes(&ev));
+        assert(!pause_bare_key_resumes(&ev, false));
         ev.type = SDL_EVENT_KEY_UP;
         ev.key.key = SDLK_ESCAPE;
-        assert(!pause_bare_key_resumes(&ev));
+        assert(!pause_bare_key_resumes(&ev, false));
         memset(&ev, 0, sizeof(ev));
         ev.type = SDL_EVENT_GAMEPAD_BUTTON_DOWN;
         ev.gbutton.button = SDL_GAMEPAD_BUTTON_EAST;
-        assert(pause_bare_key_resumes(&ev));
+        assert(pause_bare_key_resumes(&ev, false));
         ev.gbutton.button = SDL_GAMEPAD_BUTTON_SOUTH;
-        assert(!pause_bare_key_resumes(&ev));
+        assert(!pause_bare_key_resumes(&ev, false));
+        /* The player confirms with the east button (#2576): the south one goes back. */
+        assert(pause_bare_key_resumes(&ev, true));
+        ev.gbutton.button = SDL_GAMEPAD_BUTTON_EAST;
+        assert(!pause_bare_key_resumes(&ev, true));
     }
 
     for (size_t r = 0; r < sizeof(reasons) / sizeof(reasons[0]); r++) {

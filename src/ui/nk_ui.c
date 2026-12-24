@@ -1910,13 +1910,17 @@ float nk_ui_prompt_glyph_size(const NkUi *ui, NkUiPromptAction action, float hei
     if ((unsigned)style >= (unsigned)NK_UI_PROMPT_STYLE_COUNT) {
         return 0.0f;
     }
+    action = nk_ui_prompt_face(style, action, ui->prefs.confirm_east);
     return nk_ui_prompt_glyph_width(nk_ui_prompt_image_for(ui, style, action), style, action,
                                     NULL, height);
 }
 
 bool nk_ui_prompt_glyph(NkUi *ui, NkUiId id, NkUiPromptAction action, float height) {
     return ui != NULL &&
-           nk_ui_prompt_glyph_in(ui, id, ui->prefs.prompt_style, action, NULL, height);
+           nk_ui_prompt_glyph_in(ui, id, ui->prefs.prompt_style,
+                                 nk_ui_prompt_face(ui->prefs.prompt_style, action,
+                                                   ui->prefs.confirm_east),
+                                 NULL, height);
 }
 
 bool nk_ui_prompt_glyph_in(NkUi *ui, NkUiId id, NkUiPromptStyle style, NkUiPromptAction action,

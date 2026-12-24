@@ -2909,6 +2909,8 @@ static NkResult launch_start_child(NkLaunchSession *session) {
         ? "SR_HIGH_CONTRAST_FOCUS=on"
         : session->config.high_contrast_focus == NK_HIGH_CONTRAST_FOCUS_OFF
             ? "SR_HIGH_CONTRAST_FOCUS=off" : "SR_HIGH_CONTRAST_FOCUS=system";
+    envp[env_count++] = session->config.confirm_button == NK_CONFIRM_BUTTON_EAST
+        ? "SR_CONFIRM_BUTTON=east" : "SR_CONFIRM_BUTTON=south";
     /* And Ace Mode (src/rt/ace.h): "off" unless the player resolved it on for this title. The
        acceptance route needs an authentic run, so a session with it refuses an Ace line. */
     {

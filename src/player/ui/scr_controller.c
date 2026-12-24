@@ -630,6 +630,15 @@ static void controller_mapping(NkUi *ui, const PlayerUiControllerModel *model,
                          NK_UI_BUTTON_ROW)) {
             *result = controller_op(PLAYER_UI_CONTROLLER_RESET, 0u);
         }
+        /* For the controller, the button that selects in the launcher and the in-game menu
+           (#2576). It is no part of a mapping, so its words name the menus. */
+        if (!model->keyboard &&
+            nk_ui_button(ui, PLAYER_UI_ID_CONTROLLER_CONFIRM,
+                         model->confirm_east ? NK_UI_STR(CONTROLLER_MENU_SELECT_RIGHT)
+                                             : NK_UI_STR(CONTROLLER_MENU_SELECT_BOTTOM),
+                         NK_UI_BUTTON_ROW)) {
+            *result = controller_op(PLAYER_UI_CONTROLLER_TOGGLE_CONFIRM, 0u);
+        }
         /* Global or this game's own, offered only with a game selected (#520). */
         if (model->offer_scope &&
             nk_ui_button(ui, PLAYER_UI_ID_CONTROLLER_SCOPE,

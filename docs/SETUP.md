@@ -1789,6 +1789,8 @@ Keyboard controls mirror a PSP layout: `X` = Cross/confirm, `Z` = Circle/back, `
 `S` = Triangle, `Q`/`W` = L/R, Enter = Start, Shift = Select, and arrow keys = D-pad. The analog stick is
 `I` (up), `K` (down), `J` (left) and `L` (right); the arrow keys do not move it.
 SDL3 gamepads use the south/east/west/north face buttons as Cross/Circle/Square/Triangle.
+In Nakagawa's own menus the bottom (south) button selects and the right (east) one goes back; **Select in menus** in
+**Settings** > **Controller and keyboard** swaps the two there. Games and the PSP's own dialogs don't change.
 Short presses are latched until one PSP controller sample consumes them, so normal taps work
 even while a frame is slow. On Windows, Settings shows an Xbox Elite Series 2 on a USB cable as
 "Xbox One Controller", because Windows gives Nakagawa the same ID for it as for other Xbox One controllers.

@@ -963,6 +963,13 @@ void input_settings_cancel_capture(InputSettingsState *state) {
     clear_note(state);
 }
 
+void input_settings_set_note(InputSettingsState *state, const char *note) {
+    if (!state) return;
+    clear_note(state);
+    nk_shared_text_copy(state->note, sizeof(state->note), note ? note : "",
+                        NK_SHARED_TEXT_COPY_TRUNCATE);
+}
+
 bool input_settings_is_capturing(const InputSettingsState *state) {
     return state && state->capturing;
 }

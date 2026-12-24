@@ -333,6 +333,7 @@ static int write_launch_environment_probe(void) {
     const char *experimental_60hz = getenv("SR_EXPERIMENTAL_60HZ");
     const char *developer_mode = getenv("SR_DEVELOPER_MODE");
     const char *reduce_motion = getenv("SR_REDUCE_MOTION");
+    const char *confirm_button = getenv("SR_CONFIRM_BUTTON");
     const char *ace = getenv("SR_ACE");
     const char *ace_load_auto = getenv("SR_ACE_LOAD_AUTO");
     const char *ace_report = getenv("SR_ACE_REPORT");
@@ -380,6 +381,7 @@ static int write_launch_environment_probe(void) {
                      "SR_EXPERIMENTAL_60HZ=%s\n"
                      "SR_DEVELOPER_MODE=%s\n"
                      "SR_REDUCE_MOTION=%s\n"
+                     "SR_CONFIRM_BUTTON=%s\n"
                      "SR_ACE=%s\n"
                      "SR_ACE_LOAD_AUTO=%s\n"
                      "SR_ACE_REPORT=%s\n"
@@ -423,6 +425,7 @@ static int write_launch_environment_probe(void) {
                      experimental_60hz ? experimental_60hz : "<unset>",
                      developer_mode ? developer_mode : "<unset>",
                      reduce_motion ? reduce_motion : "<unset>",
+confirm_button ? confirm_button : "<unset>",
                      ace ? ace : "<unset>",
                      ace_load_auto ? ace_load_auto : "<unset>",
                      ace_report ? ace_report : "<unset>",
@@ -632,6 +635,10 @@ static void test_no_iso_child_environment(const char *test_executable,
     bool had_reduce_motion;
     char *old_reduce_motion = capture_environment_value("SR_REDUCE_MOTION", &had_reduce_motion);
     set_environment_value("SR_REDUCE_MOTION", "on");
+    /* Nor an inherited confirm button (#2576). */
+    bool had_confirm;
+    char *old_confirm = capture_environment_value("SR_CONFIRM_BUTTON", &had_confirm);
+    set_environment_value("SR_CONFIRM_BUTTON", "east");
     /* Nor an inherited nickname (#2197): the session's, the neutral "Player" that
        nk_launch_prepare_session gives a launch the player did not configure, masks it. */
     bool had_nickname;
@@ -922,6 +929,7 @@ static void test_no_iso_child_environment(const char *test_executable,
     assert(strstr(observed, "SR_EXPERIMENTAL_60HZ=0\n") != NULL);
     assert(strstr(observed, "SR_DEVELOPER_MODE=0\n") != NULL);
     assert(strstr(observed, "SR_REDUCE_MOTION=system\n") != NULL);
+    assert(strstr(observed, "SR_CONFIRM_BUTTON=south\n") != NULL);
     assert(strcmp(session.config.nickname, NK_NICKNAME_DEFAULT) == 0);
     assert(strstr(observed, "SR_NICKNAME=Player\n") != NULL);
     assert(strstr(observed, "poisoned-parent-nickname") == NULL);
@@ -991,6 +999,7 @@ static void test_no_iso_child_environment(const char *test_executable,
              "fixture-60hz");
     session.config.developer_mode = true;
     session.config.reduce_motion = NK_REDUCE_MOTION_OFF;
+    session.config.confirm_button = NK_CONFIRM_BUTTON_EAST;
     /* The nickname the player chose reaches the child as SR_NICKNAME (#2197). */
     snprintf(session.config.nickname, sizeof(session.config.nickname), "%s",
              "Kaz \xE3\x83\x8A");
@@ -1037,6 +1046,7 @@ static void test_no_iso_child_environment(const char *test_executable,
     assert(strstr(observed, "SR_EXPERIMENTAL_60HZ=1\n") != NULL);
     assert(strstr(observed, "SR_DEVELOPER_MODE=1\n") != NULL);
     assert(strstr(observed, "SR_REDUCE_MOTION=off\n") != NULL);
+    assert(strstr(observed, "SR_CONFIRM_BUTTON=east\n") != NULL);
     assert(strstr(observed, "SR_NICKNAME=Kaz \xE3\x83\x8A\n") != NULL);
     assert(strstr(observed, "SR_ADHOC_ENABLED=1\n") != NULL);
     assert(strstr(observed, "SR_ADHOC_SERVER=socom.cc\n") != NULL);
@@ -1228,6 +1238,7 @@ static void test_no_iso_child_environment(const char *test_executable,
     session.config.online_play_server[0] = '\0';
     session.config.developer_mode = false;
     session.config.reduce_motion = NK_REDUCE_MOTION_SYSTEM;
+    session.config.confirm_button = NK_CONFIRM_BUTTON_SOUTH;
     /* The acceptance checkpoint is evidence: an Enhanced or Ace line refuses to launch it. */
     session.config.headless_accept_presented_frames = 3u;
     assert(nk_launch_start(&session) != NK_OK);
@@ -1903,6 +1914,8 @@ static void test_no_iso_child_environment(const char *test_executable,
     restore_environment_value("SR_EXPERIMENTAL_60HZ", old_60hz, had_60hz);
     restore_environment_value("SR_REDUCE_MOTION", old_reduce_motion, had_reduce_motion);
     free(old_reduce_motion);
+    restore_environment_value("SR_CONFIRM_BUTTON", old_confirm, had_confirm);
+    free(old_confirm);
     free(old_60hz);
     restore_environment_value("SR_DEVELOPER_MODE", old_developer, had_developer);
     restore_environment_value("SR_NICKNAME", old_nickname, had_nickname);

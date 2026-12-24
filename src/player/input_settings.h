@@ -350,6 +350,10 @@ bool input_settings_start_capture(InputSettingsState *state, int control_idx);
  */
 void input_settings_cancel_capture(InputSettingsState *state);
 
+/* A sentence for the Controls page's status line about a change that is no binding, until the
+ * next change. */
+void input_settings_set_note(InputSettingsState *state, const char *note);
+
 /**
  * @brief Check if capture is currently active.
  */

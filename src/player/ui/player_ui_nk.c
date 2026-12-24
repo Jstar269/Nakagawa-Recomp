@@ -2217,6 +2217,7 @@ static PlayerUiAction player_ui_render_controller(PlayerUiNk *player, PlayerApp 
     model.offer_scope = player_app_selected_disc_id(app) != NULL;
     model.offer_touch_pad = nk_platform_host_kind() == NK_HOST_ANDROID;
     model.touch_pad_on = !input->profile.touch_pad_off;
+    model.confirm_east = app->settings.confirm_east;
     if (model.scope_title) {
         snprintf(player->pad_scope, sizeof(player->pad_scope), NK_UI_STR(ADAPTER_CONTROL_SCOPE_GAME),
                  input_settings_scope_label(input));
@@ -4083,10 +4084,26 @@ static bool player_ui_love_all_take(PlayerUiNk *player, const NkUiEvent *transla
     return true;
 }
 
+int player_ui_nk_pad_face(const PlayerUiNk *player, const SDL_Event *event) {
+    return player != NULL ? nk_ui_sdl_input_face(&player->input, event->gbutton.which,
+                                                 event->gbutton.button)
+                          : (int)event->gbutton.button;
+}
+
+/* The setting as the page left it: a change lets go of a Confirm or Back the pad still holds,
+   so the press that made it is not taken again as the other one (#2576). */
+static void player_ui_follow_confirm_button(PlayerUiNk *player, const PlayerApp *app) {
+    NkUiEvent released[NK_UI_INPUT_MAX_EVENTS];
+    size_t count = nk_ui_input_set_confirm_east(&player->input.input, app->settings.confirm_east,
+                                                released, sizeof(released) / sizeof(released[0]));
+    for (size_t i = 0u; i < count; ++i) nk_ui_push_event(player->ui, &released[i]);
+}
+
 /* A key or pad press as the launcher reads it (the same keys nk_ui_sdl_input gives Back and
-   Select: Esc, which Backspace already is here, the pad's B; Enter, the pad's A), for the
+   Select: Esc, which Backspace already is here, the pad's B; Enter, the pad's A; the two
+   change places with the confirm button setting), for the
    code. Releases, repeats, the stick and the pointer are no press. */
-static NkUiEvent player_ui_secret_press(const SDL_Event *event) {
+static NkUiEvent player_ui_secret_press(const PlayerUiNk *player, const SDL_Event *event) {
     NkUiEvent press;
     memset(&press, 0, sizeof(press));
     press.type = NK_UI_EV_POINTER; /* no press */
@@ -4104,7 +4121,7 @@ static NkUiEvent player_ui_secret_press(const SDL_Event *event) {
         }
     } else if (event->type == SDL_EVENT_GAMEPAD_BUTTON_DOWN) {
         press.down = true;
-        switch (event->gbutton.button) {
+        switch (player_ui_nk_pad_face(player, event)) {
             case SDL_GAMEPAD_BUTTON_DPAD_UP: press.type = NK_UI_EV_NAV; press.dir = NK_UI_DIR_UP; break;
             case SDL_GAMEPAD_BUTTON_DPAD_DOWN:
                 press.type = NK_UI_EV_NAV; press.dir = NK_UI_DIR_DOWN; break;
@@ -4129,7 +4146,7 @@ bool player_ui_nk_take_secret(PlayerUiNk *player, const SDL_Event *event) {
         player->nickname_open || player_ui_nk_find_open(player)) {
         return false;
     }
-    press = player_ui_secret_press(event);
+    press = player_ui_secret_press(player, event);
     switch (launcher_secret_feed(&player->secret_detector, launcher_secret_key_for_event(&press),
                                  player_ui_nk_now_s(player))) {
         case LAUNCHER_SECRET_FOUND:
@@ -5710,6 +5727,8 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
         display.interface_size_pct = app->settings.interface_size_pct;
         display.text_size_pct = app->settings.text_size_pct;
         display.touch = nk_ui_input_touch_active(&player->input.input);
+        player_ui_follow_confirm_button(player, app);
+        display.confirm_east = nk_ui_sdl_input_confirm_east(&player->input);
         player_ui_apply_display(player->ui, &player->viewport, &display,
                                 nk_ui_input_prompt_style(&player->input.input));
     }

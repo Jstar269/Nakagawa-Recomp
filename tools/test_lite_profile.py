@@ -78,7 +78,7 @@ LAUNCHER_AUTHENTIC_EXPORTS = (
 # A name the launcher starts to write fails test_every_launcher_variable_is_fixed_or_left_alone.
 LEFT_ALONE = {
     # How this host shows and sounds the game, not how it plays: the player's own choices.
-    "host preferences": ("SR_FULLSCREEN", "SR_LAUNCHER_DISPLAY_BOUNDS", "SR_MASTER_VOLUME",
+    "host preferences": ("SR_CONFIRM_BUTTON", "SR_FULLSCREEN", "SR_LAUNCHER_DISPLAY_BOUNDS", "SR_MASTER_VOLUME",
                          "SR_HIGH_CONTRAST_FOCUS", "SR_PRESENT_SCALING", "SR_REDUCE_MOTION", "SR_VSYNC"),
     # What a PSP's owner sets on the console itself.
     "console settings": ("SR_HOST_TIME_ZONE", "SR_NICKNAME"),

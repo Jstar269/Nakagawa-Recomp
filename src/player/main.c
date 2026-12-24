@@ -1524,6 +1524,12 @@ static const SDL_Event *player_back_as_escape(const PlayerApp *app, const Player
     return escape;
 }
 
+/* Whether a pad button event is of the button that goes back: East, or South with confirm on the
+   east button (#2576). */
+static bool player_pad_goes_back(const PlayerUiNk *next_ui, const SDL_Event *event) {
+    return player_ui_nk_pad_face(next_ui, event) == SDL_GAMEPAD_BUTTON_EAST;
+}
+
 static bool player_dispatch_ui_event(PlayerApp *app, PlayerUiNk *next_ui,
                                      SDL_Window *window, bool *running,
                                      bool *close_request_handled_in_batch,
@@ -1723,25 +1729,25 @@ static bool player_dispatch_ui_event(PlayerApp *app, PlayerUiNk *next_ui,
         /* The Controls page is open, drawn or not: a pad's buttons are tried there. B keeps its
            own meaning in the calibration and the mouse aiming settings, below. */
         if (use_next_ui && app->active_view == VIEW_CONTROLLER_SETTINGS &&
-            (event->gbutton.button != SDL_GAMEPAD_BUTTON_EAST ||
+            (!player_pad_goes_back(next_ui, event) ||
              player_controls_buttons_shown(app))) {
-            if (event->gbutton.button == SDL_GAMEPAD_BUTTON_EAST) {
+            if (player_pad_goes_back(next_ui, event)) {
                 nk_pad_hold_press(&s_pad_back_hold, event->gbutton.which, SDL_GetTicks());
             }
             return player_ui_nk_try_pad_button(next_ui, event);
         }
-        if (use_next_ui && !(event->gbutton.button == SDL_GAMEPAD_BUTTON_EAST &&
+        if (use_next_ui && !(player_pad_goes_back(next_ui, event) &&
                              !player_view_is_library(app->active_view))) {
             return player_ui_nk_handle_event(next_ui, event);
         }
-        if (event->gbutton.button == SDL_GAMEPAD_BUTTON_EAST &&
+        if (player_pad_goes_back(next_ui, event) &&
             !player_view_is_library(app->active_view)) {
             player_go_back(app, window, running, false);
         }
         return true;
     case SDL_EVENT_GAMEPAD_BUTTON_UP:
         if (event->gbutton.button == SDL_GAMEPAD_BUTTON_BACK) s_pad_select_held = false;
-        if (event->gbutton.button == SDL_GAMEPAD_BUTTON_EAST) s_pad_back_hold.down = false;
+        if (player_pad_goes_back(next_ui, event)) s_pad_back_hold.down = false;
         if (use_next_ui) return player_ui_nk_handle_event(next_ui, event);
         return false;
     case SDL_EVENT_FINGER_MOTION:
@@ -3499,6 +3505,14 @@ static void player_ui_controller_apply(PlayerApp *app, PlayerUiControllerOp op,
             break;
         case PLAYER_UI_CONTROLLER_TOGGLE_TOUCH_PAD:
             input_settings_toggle_touch_pad(input);
+            break;
+        case PLAYER_UI_CONTROLLER_TOGGLE_CONFIRM:
+            player_app_toggle_confirm_button(app);
+            /* The button held for Back is the other one now. */
+            s_pad_back_hold.down = false;
+            input_settings_set_note(input, app->settings.confirm_east
+                                               ? NK_UI_STR(ADAPTER_CONTROL_MENU_SELECT_RIGHT)
+                                               : NK_UI_STR(ADAPTER_CONTROL_MENU_SELECT_BOTTOM));
             break;
         case PLAYER_UI_CONTROLLER_CALIBRATION_FINISH:
             (void)input_settings_finish_calibration_extremes(input);
