@@ -82737,7 +82737,7 @@ static void test_cheats_refused_for_the_whole_run(void) {
  * MUTANT: adhocctl_start sets no lobby group -- fast forward works in the room. */
 #define STOCK_ONLY_HEAD "Can't play online"
 #define STOCK_ONLY_TEXT \
-    "Turn off 60 FPS and cheats for this game first. Online, everyone plays the original game."
+    "Turn off 60 FPS and cheats for this game, then start it again. Online, everyone plays the original game."
 static struct {
     int hold_cheats;    /* cheats held back by the hardcore seam: try to let them loose in the room */
     int done, connected, in_room_ff, left_room_ff, in_room_cheats;
