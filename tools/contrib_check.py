@@ -2984,6 +2984,9 @@ def _missing_sdk(output: str) -> str | None:
             return f"{sdk} ({header}) is not installed"
     if _PSPSDK_HEADER.fullmatch(header):
         return f"the PSPSDK ({header}) is not installed"
+    if header == "SDL.h":
+        # SDL 2's, which only a PSP program of the homebrew corpus includes: the host code uses SDL3/SDL.h.
+        return f"the PSPDEV's SDL 2 ({header}) is not on the host's include path"
     if _LIBCTRU_HEADER.fullmatch(header):
         return f"libctru ({header}) is not installed"
     return None
