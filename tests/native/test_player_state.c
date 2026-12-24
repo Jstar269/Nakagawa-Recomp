@@ -26310,6 +26310,7 @@ static void test_play_mode_texpack_settings(void) {
             assert(strstr(config->ace_spec, "texpack") == NULL && config->texpack_dir[0] == '\0');
             free(config);
         }
+        player_launch_work_release(work);
         app->request_launch = false;
         app->last_error.error_code[0] = '\0';
         memset(work, 0, sizeof(*work));
