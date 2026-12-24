@@ -2475,9 +2475,9 @@ extern unsigned long g_ge_pixels;
 extern unsigned long g_tex_samples, g_tex_nonzero;
 extern unsigned long g_mpeg_put, g_mpeg_getavc, g_mpeg_avcdec, g_mpeg_nodata;
 uint32_t ge_framebuffer(void);
-/* Last word written for GE command `cmd` (0..0xFF). Callers validate the index first
- * (sceGeGetCmd returns SCE_KERNEL_ERROR_INVALID_VALUE); an out-of-range index yields 0,
- * which is indistinguishable from a stored GE_NOP word. */
+/* The 24 data bits last written for GE command `cmd` (0..0xFF); sceGeGetCmd adds the command byte.
+ * Callers validate the index first (sceGeGetCmd returns 0x80000102); an out-of-range index yields
+ * 0, which is indistinguishable from stored data of 0. */
 uint32_t ge_get_cmd(uint32_t cmd);
 
 /* Host presenter front-end (src/rt/gui.c). gui_init selects the interactive window or the explicit

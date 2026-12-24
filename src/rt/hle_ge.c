@@ -285,10 +285,14 @@ static void ge_timing_wait(int slot) {
         sched_delay_current(until - sched_vtime_us());
 }
 
+/* sceGeGetCmd(cmd): the last word of a GE command, its command byte included. pspautotests
+ * tests/gpu/ge/get.expected (recorded on a PSP, rev 49ed32cd5890d3817d18d253fa7ea95b7faa8279;
+ * corroborative, not measured by this project) reads back whole words for the state commands and
+ * refuses -1 and 256 with 0x80000102. A command no list has run yet reads as its command byte and
+ * data 0, UNMEASURED. */
 static uint32_t h_GeGetCmd(CpuState *s) {
-    (void)s;
-    if (A0 > 0xffu) return 0x800001feu; /* SCE_KERNEL_ERROR_INVALID_VALUE */
-    return ge_get_cmd(A0);
+    if (A0 > 0xffu) return 0x80000102u; /* SCE_KERNEL_ERROR_INVALID_INDEX */
+    return (A0 << 24) | ge_get_cmd(A0);
 }
 
 /* Stall addresses that arrived after the GE already consumed the list. Counted
