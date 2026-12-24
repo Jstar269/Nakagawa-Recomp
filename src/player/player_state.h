@@ -40,6 +40,8 @@
 /* The most save folders one run's notice names as refused by save recovery (#4584); the notice
    says how many more there were. */
 #define PLAYER_SAVE_REFUSED_MAX 4u
+/* The refused saves the launcher remembers for Set this save aside, all games together. */
+#define PLAYER_REFUSED_SAVES_MAX 64u
 
 /* The most old save folders the player keeps as changed after the move (#4585); the library
    notice says how many more games there were. */
@@ -54,6 +56,12 @@ typedef struct {
     int64_t saved_at; /* Unix seconds */
 } PlayerOlderSave;
 
+/* A save folder the last run of a game could not use (#4584, #4850), by its own name. */
+typedef struct {
+    char disc_id[NK_MAX_DISC_ID_LEN];
+    char name[NK_SAVEDATA_EVENT_NAME_MAX];
+    bool on_stick; /* the run used the shared Memory Stick, not the game's own folder */
+} PlayerRefusedSave;
 
 #define MAX_LIBRARY_GAMES NK_MAX_GAMES
 #define MAX_TITLE_LEN NK_MAX_TITLE_LEN
@@ -1665,6 +1673,7 @@ struct PlayerApp {
      * by name (never a path), that their files were kept and what to do, as the library shows it
      * once. */
     char save_refused_notice[768];
+    char save_refused_notice_disc[sizeof(((GameRecord *)0)->disc_id)]; /* the game it is about */
     bool save_refused_notice_visible; /* the library has shown it; leaving it clears it */
     /* A cancel that returns to the library (#4884): the build tools download, a build, or a
      * conversion started from the library, as the library shows it once. */
@@ -1686,6 +1695,12 @@ struct PlayerApp {
     size_t save_refused_count;
     size_t save_refused_cap;
     unsigned long save_refused_total;
+    /* What the last run of each game left refused (#4850), oldest first, for its Saves page's Set
+     * this save aside. Kept until the launcher closes and never written down: a refusal is what
+     * one run found, and the next run that meets the save finds it again, while a list on the
+     * disk could still name a save that another window or program had repaired since. */
+    PlayerRefusedSave refused_saves[PLAYER_REFUSED_SAVES_MAX];
+    size_t refused_save_count;
 
     /* Window & layout metrics */
     int window_width;
@@ -2025,6 +2040,8 @@ void player_saves_test_fail_renames_from(unsigned nth);
 /* The same for the folder syncs the saves code makes (not nk_zip's own): the nth from now
    fails, as a folder that cannot be put on the disk would; 0 turns it off. */
 void player_saves_test_fail_sync_dir(unsigned nth);
+/* While set, the swap record stays when a swap ends, as a stop before its removal leaves it. */
+void player_saves_test_fail_swap_finish(bool fails);
 #endif
 
 struct NkKeystore;
@@ -2055,13 +2072,32 @@ bool player_app_open_save_folder_path(const PlayerApp *app, int game_index, char
    problem names a reader's refusal). Only reads. Returns the number written to out. */
 size_t player_app_list_save_units(const PlayerApp *app, int game_index, PlayerSaveUnit *out,
                                   size_t cap, PlayerSaveUnitSummary *summary);
-/* The title's kept copies from the first move on a READY shared stick: each save of the
+/* The title's kept copies: the saves set aside with player_app_set_save_aside, newest first,
+   then on a READY shared stick those of the first move, in plan order: each save of the
    title's old folder (its disc ID or title ID) that another old folder also held with
    different bytes, whose other copy is on the stick. Each is named relative to the saves
-   folder, with '/': "Kept copies/ULUS10001/PSP/SAVEDATA/COMMON01". Up to `cap` in out, in
-   plan order, and only those still there; *total counts all of them. Only reads. */
+   folder, with '/': "Kept copies/ULUS10001/PSP/SAVEDATA/COMMON01". Up to `cap` in out, and
+   only those still there; *total counts all of them. Only reads. */
 size_t player_app_list_kept_copies(const PlayerApp *app, int game_index,
                                    char (*out)[NK_MAX_PATH], size_t cap, size_t *total);
+/* The saves the title's last run left refused (#4584, #4850) that Set this save aside can move: a
+   folder that is still there and that no other game uses. Up to `cap` names in out; *total counts
+   all of them. A save that is gone is forgotten; a restore, Add a save and a set-aside forget
+   theirs too. Nothing on the disk changes. */
+size_t player_app_list_refused_saves(PlayerApp *app, int game_index,
+                                     char (*out)[NK_SAVEDATA_EVENT_NAME_MAX], size_t cap,
+                                     size_t *total);
+/* Set this save aside (#4850): moves the refused save `name`, one of the list above, whole and
+ * unchanged out of the way, so the game can make a new save there. On the shared stick it goes to
+ * Kept copies/<disc ID>-aside-<stamp>/PSP/SAVEDATA/<name>; from the game's own folder to
+ * <disc ID>-aside-<stamp>/PSP/SAVEDATA/<name> beside it, where a restore leaves its old folder
+ * too. A taken name gets "-2" and on. It is one rename under the stick's lock and the swap record
+ * of Restore, so a stop leaves the save whole in one place, and the next recovery puts back a
+ * move that did not finish. Refuses for the reasons Restore does, with a sentence in error. DONE
+ * with the save's new path in kept; error then says so when the disk did not confirm the move. */
+PlayerSavesResult player_app_set_save_aside(PlayerApp *app, int game_index, const char *name,
+                                            const char *stamp, char *kept, size_t kept_size,
+                                            char *error, size_t error_size);
 /* The title's backup folder (not created). False without a disc ID that names a folder. */
 bool player_app_save_backup_folder(const GameRecord *game, char *out, size_t out_size);
 /* Why the title's saves can't be changed now, or NULL: a disc ID that can't name a folder,

@@ -470,6 +470,7 @@ Do not rename, remove or rewrite modules in the original image.
 | `SAVES_BACKUP_FAILED` | player | A title's saves could not be backed up. |
 | `SAVES_PICKER_FAILED` | player | The folder picker for adding a save could not open. |
 | `SAVES_RESTORE_FAILED` | player | Nakagawa refused the backup or could not finish restoring it. Read the card before retrying: if the swap could not be undone, the old saves are in the folder it names. On a shared stick the message can report a partial restore. Keep the backup and any copies left aside, and don't save new progress until you have found the expected save. |
+| `SAVES_SET_ASIDE_FAILED` | player | A save the game could not use was not set aside. It is where it was, unless the card says that Nakagawa puts it back the next time it opens your saves. |
 | `SIZE_MISMATCH` | player | A download is not the size its manifest lists. |
 | `SPAWN_FAILED` | player | A tool process could not be started. |
 | `SWEEP_REPORT_INVALID` | library | A sweep run's report has no failure class. |

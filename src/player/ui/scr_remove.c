@@ -200,7 +200,8 @@ PlayerUiAction player_ui_screen_remove(NkUi *ui, const PlayerUiRemoveModel *mode
    question Restore and a replacing Add ask first, which holds the card until it
    is answered (Cancel holds its focus). A game that runs keeps every change off.
    On a READY shared stick (#2744) it lists the game's saves there and asks before
-   adding a save whose name is not the game's. */
+   adding a save whose name is not the game's. A save the last run could not use
+   has Set this save aside, which asks first (#4850). */
 PlayerUiAction player_ui_screen_saves(NkUi *ui, const PlayerUiSavesModel *model) {
     static const NkUiPromptItem prompts[] = {
         {NK_UI_PROMPT_ACT_MOVE, NK_UI_STR(REMOVE_MOVE)}, {NK_UI_PROMPT_ACT_CONFIRM, NK_UI_STR(REMOVE_SELECT)},
@@ -270,6 +271,12 @@ PlayerUiAction player_ui_screen_saves(NkUi *ui, const PlayerUiSavesModel *model)
                            safe_text(model->ask_name, NK_UI_STR(REMOVE_SAVES_OTHER_NAME_FALLBACK)));
             confirm = NK_UI_STR(REMOVE_SAVES_OTHER_NAME_ADD);
             note = NK_UI_STR(REMOVE_SAVES_OTHER_NAME_NOTE);
+            style = NK_UI_BUTTON_PRIMARY;
+        } else if (model->ask == PLAYER_UI_SAVES_ASK_ASIDE) {
+            (void)snprintf(text, sizeof(text), NK_UI_STR(REMOVE_SAVES_ASIDE_ASK_FORMAT),
+                           safe_text(model->ask_name, ""));
+            confirm = NK_UI_STR(REMOVE_SAVES_ASIDE_CONFIRM);
+            note = NK_UI_STR(REMOVE_SAVES_ASIDE_ASK_NOTE);
             style = NK_UI_BUTTON_PRIMARY;
         } else {
             (void)snprintf(text, sizeof(text), NK_UI_STR(REMOVE_SAVES_REPLACE_FORMAT),
@@ -344,6 +351,41 @@ PlayerUiAction player_ui_screen_saves(NkUi *ui, const PlayerUiSavesModel *model)
     if (model->bring_in_problem != NULL && model->bring_in_problem[0] != '\0') {
         nk_ui_text_role(ui, FLOW_ID_DETAILS, model->bring_in_problem, NK_UI_TYPE_BODY_S, theme->warning);
     }
+    /* The saves the last run could not use, each with its own button. */
+    if (model->refused != NULL && model->refused_count > 0u) {
+        const size_t refused = model->refused_count < PLAYER_UI_SAVES_UNIT_CAP
+                                   ? model->refused_count : PLAYER_UI_SAVES_UNIT_CAP;
+        nk_ui_text_role(ui, FLOW_ID_ASIDE,
+                        refused + model->refused_more == 1u
+                            ? NK_UI_STR(REMOVE_SAVES_ASIDE_NOTE)
+                            : NK_UI_STR(REMOVE_SAVES_ASIDE_NOTE_MANY),
+                        NK_UI_TYPE_BODY_S, theme->warning);
+        for (size_t i = 0u; i < refused; ++i) {
+            const NkUiId row = FLOW_ID_ASIDE + 4u * (NkUiId)(i + 1u);
+            NkUiLayout line = layout_make(NK_UI_LAYOUT_ROW, sizing_grow(), sizing_fit(),
+                                          NK_UI_SPACE_3);
+            line.align_y = NK_UI_ALIGN_CENTER;
+            if (nk_ui_begin_container(ui, row, &line, NULL)) {
+                nk_ui_text_role(ui, row + 1u, safe_text(model->refused[i], ""),
+                                NK_UI_TYPE_BODY_S, theme->paper);
+                nk_ui_spacer(ui, row + 2u, sizing_grow(), sizing_fixed(1.0f));
+                if (nk_ui_button(ui, (NkUiId)(PLAYER_UI_ID_SAVES_ASIDE_BASE + (NkUiId)i),
+                                 NK_UI_STR(REMOVE_SAVES_ASIDE),
+                                 NK_UI_BUTTON_SMALL | NK_UI_BUTTON_NOT_DEFAULT |
+                                     (blocked ? NK_UI_BUTTON_DISABLED : 0u))) {
+                    result = action(PLAYER_UI_ACTION_SAVES, model->title_index,
+                                    (PlayerUiPrimaryAction)(PLAYER_UI_SAVES_ASIDE_BASE + (int)i));
+                }
+                nk_ui_end_container(ui);
+            }
+        }
+        if (model->refused_more > 0u) {
+            (void)snprintf(text, sizeof(text), NK_UI_STR(REMOVE_SAVES_UNITS_MORE_FORMAT),
+                           (unsigned long)model->refused_more);
+            nk_ui_text_role(ui, FLOW_ID_ASIDE + 1u, nk_ui_frame_text(ui, text),
+                            NK_UI_TYPE_BODY_S, theme->muted);
+        }
+    }
     /* A READY shared stick: the game's saves there, then how many belong to no game. */
     if (model->units != NULL) {
         size_t units = model->unit_count < PLAYER_UI_SAVES_UNIT_CAP ? model->unit_count
@@ -359,7 +401,7 @@ PlayerUiAction player_ui_screen_saves(NkUi *ui, const PlayerUiSavesModel *model)
                             nk_ui_frame_text(ui, text), NK_UI_TYPE_BODY_S, theme->muted);
         }
     }
-    /* The game's kept copies from the first move, under a short heading. */
+    /* The game's kept copies, under a short heading. */
     if (model->kept != NULL && model->kept_count + model->kept_more > 0u) {
         size_t kept = model->kept_count < PLAYER_UI_SAVES_UNIT_CAP ? model->kept_count
                                                                    : PLAYER_UI_SAVES_UNIT_CAP;

@@ -1707,6 +1707,15 @@ void player_ui_test_prepare_app(PlayerUiTest *t, PlayerApp *app) {
             }
         }
     }
+    {
+        /* A save of the first game that its last run could not use, in its own folder (#4850). */
+        const char *refused = t->mode ? getenv("NK_UI_TEST_REFUSED_SAVE") : NULL;
+        if (refused && refused[0] && app->game_count > 0) {
+            PlayerRefusedSave *save = &app->refused_saves[app->refused_save_count++];
+            snprintf(save->disc_id, sizeof(save->disc_id), "%s", app->games[0].disc_id);
+            snprintf(save->name, sizeof(save->name), "%s", refused);
+        }
+    }
     if (t->fake_game_running) {
         /* "1": some game runs. A disc ID names the running game, whose window
            is up; "starting:<disc ID>" is that game before its window opens. */

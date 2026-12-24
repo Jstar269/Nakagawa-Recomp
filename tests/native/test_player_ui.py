@@ -4939,6 +4939,46 @@ class NativePlayerUiTests(unittest.TestCase):
                 self.assertEqual(set(observed) - set(fixture),
                                  {intent, receipts[0], f"{retained}/DATA.BIN", f"{retained}/PARAM.SFO"})
 
+    def test_next_ui_sets_a_refused_save_aside(self) -> None:
+        """#4850: the Saves page offers Set this save aside for the save the last run could not
+        use. It asks first with Cancel focused, and confirmed it moves the whole folder, bytes
+        unchanged, to a kept folder beside the game's own; without a refused save the same keys
+        change nothing."""
+        unit = "PSP/SAVEDATA/TEST00005_SLOT"
+        files = {"PARAM.SFO": b"broken metadata", "DATA.BIN": b"data", ".nakagawa-prev-DATA.BIN": b"old"}
+        fixture = {f"TEST00005/{unit}/{name}": data for name, data in files.items()}
+        saves, aside, cancel, confirm = 8, 0x4438, 0x4426, 0x4425
+        for refused, answer in ((True, "confirm"), (True, "cancel"), (False, "confirm")):
+            with self.subTest(refused=refused, answer=answer):
+                keys = (("KEY_RIGHT", "WAIT_MS=100", "KEY_RETURN") if answer == "confirm"
+                        else ("KEY_ESCAPE",))
+                run = self.next_ui_run(
+                    "library",
+                    ("WAIT_MS=200", "KEY_RETURN", "WAIT_MS=200", "KEY_RETURN", "WAIT_MS=200",
+                     "KEY_DOWN", "WAIT_MS=100",
+                     *(("KEY_RETURN", "WAIT_MS=200", *keys) if refused else ()), "WAIT_MS=200"),
+                    dedicated_data_root=True, save_fixture=fixture,
+                    env_extra={"NK_UI_TEST_REFUSED_SAVE": "TEST00005_SLOT"} if refused else None)
+                frames = run["frames"]
+                assert isinstance(frames, list)
+                shown = [(int(frame["next_route"]), int(frame["next_focus"])) for frame in frames]
+                self.assertEqual((saves, aside) in shown, refused, run["stdout"])
+                self.assertEqual((saves, cancel) in shown, refused, run["stdout"])
+                observed = run["save_fixture"]
+                assert isinstance(observed, dict)
+                observed.pop(".nakagawa-stick.lock", None)
+                if not refused or answer == "cancel":
+                    self.assertEqual(observed, fixture)
+                    continue
+                self.assertIn((saves, confirm), shown, run["stdout"])
+                roots = {name.split("/", 1)[0] for name in observed}
+                self.assertEqual(len(roots), 1, observed)
+                root = roots.pop()
+                self.assertRegex(root, r"^TEST00005-aside-\d{8}-\d{6}$")
+                self.assertEqual(observed, {f"{root}/{unit}/{name}": data
+                                            for name, data in files.items()})
+                self.assertNotEqual(shown[-1], (saves, aside), "the button goes with the save")
+
     def test_next_ui_settings_tab_opens_by_mouse_keyboard_and_controller(self) -> None:
         """#1281: Settings has a visible SETTINGS tab, and the menu prompt opens it."""
         library, settings = ("library", "1"), ("settings", "1")
