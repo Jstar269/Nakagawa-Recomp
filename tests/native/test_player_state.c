@@ -11955,6 +11955,7 @@ static void test_queue_retry_tools_waits_for_running_build(PlayerApp *app) {
            "while the player's own build runs PASS\n");
 }
 
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
 static void count_keep_awake_from_zero(void);
 static bool awake_counts(unsigned on, unsigned off);
 
@@ -12027,6 +12028,8 @@ static void test_queue_keeps_the_pc_awake(PlayerApp *app, const char *user_root)
     printf("[PLAYER_STATE_TEST] a build queue of two games keeps the PC awake as one stretch "
            "PASS\n");
 }
+
+#endif /* NK_PLAYER_STATE_TEST_SEAMS */
 
 /* Games built by an older Nakagawa (owner decision, 2026-10-29), through the
  * same package-builder child as the rebuild test above. `app` holds one
@@ -12360,7 +12363,9 @@ static void test_outdated_packages_rebuild(PlayerApp *app, const char *user_root
     test_build_queue_tool_download(app, user_root);
     test_queue_retry_tools_waits_for_running_build(app);
     test_remove_tools_between_queued_builds(app, user_root);
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
     test_queue_keeps_the_pc_awake(app, user_root);
+#endif
     test_rebuild_now_keeps_its_image(app, user_root, source_media_json, &older);
 
     app->game_count = 1;
@@ -12852,6 +12857,7 @@ static void test_build_card_disk_rule(const char *self_executable) {
            "after the drive is measured PASS\n");
 }
 
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
 /* #5855: the PC stays awake while it builds. Every request is counted, and an "on" while one
    is open, or an "off" with none open, fails at once. */
 static unsigned s_awake_on, s_awake_off;
@@ -12962,6 +12968,8 @@ static void test_build_keeps_the_pc_awake(const char *self_executable) {
     printf("[PLAYER_STATE_TEST] the PC is kept awake once per build, until it fails, is "
            "canceled or the player closes PASS\n");
 }
+
+#endif /* NK_PLAYER_STATE_TEST_SEAMS */
 
 static void report_build_pass(PlayerApp *app) {
     static const char pass[] = "{\"stage\":\"package\",\"status\":\"PASS\",\"message\":\"cached\"}";
@@ -33625,7 +33633,11 @@ int main(int argc, char **argv) {
     test_build_failure_reason_reaches_copy_details_whole();
     test_build_error_sentence_is_cut_at_a_character();
     test_build_card_disk_rule(self_executable);
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
     test_build_keeps_the_pc_awake(self_executable);
+#else
+    puts("[PLAYER_STATE_TEST] NOT_RUN: the keep-awake count needs NK_PLAYER_STATE_TEST_SEAMS");
+#endif
     test_android_export_outcome();
     test_display_path_hides_profile_folder();
     test_report_this_game();
