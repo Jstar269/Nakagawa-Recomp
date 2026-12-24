@@ -2052,6 +2052,7 @@ static uint32_t io_async_submit(uint32_t fd, IoAsyncOp op, uint32_t a1,
     uint32_t callback_arg = request->callback_arg;
     memset(request, 0, sizeof(*request));
     request->state = IO_ASYNC_PENDING;
+    s_io_async_pending++;
     request->op = op;
     request->submitted_epoch = s_io_dispatch_epoch;
     request->sequence = ++s_io_async_sequence;

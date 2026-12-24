@@ -1451,6 +1451,7 @@ extern DirFd s_dirfds[64];
 extern int64_t s_closed_res[64];
 extern IoAsyncState s_closed_async_state[64];
 extern uint64_t s_io_dispatch_epoch;
+extern uint32_t s_io_async_pending;   /* descriptors whose async.state is IO_ASYNC_PENDING */
 extern uint64_t s_io_async_sequence;
 extern IoCwd s_io_cwds[64];
 IoCwd *io_cwd_find(uint32_t thread_uid, int create);
@@ -1882,6 +1883,7 @@ static inline void hle_fd_release(Fd *f, int preserve_std_kind) {
     if (f->pgd) sr_pgd_free(f->pgd);
     free(f->truncated_bytes);
     if (f->host) fclose(f->host);
+    if (f->async.state == IO_ASYNC_PENDING) s_io_async_pending--;
     memset(f, 0, sizeof(*f));
     if (preserve_std_kind && kind == FD_KIND_STD) {
         f->kind = FD_KIND_STD;

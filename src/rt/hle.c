@@ -3725,6 +3725,7 @@ DirFd s_dirfds[64];
 int64_t s_closed_res[64];
 IoAsyncState s_closed_async_state[64];
 uint64_t s_io_dispatch_epoch;
+uint32_t s_io_async_pending;
 uint64_t s_io_async_sequence;
 static atomic_uint s_io_raw_device_boundary_reported;
 static atomic_uint s_io_std_handle_unmeasured_reported;
@@ -3790,6 +3791,7 @@ void hle_fd_init(void) {
     memset(s_closed_async_state, 0, sizeof(s_closed_async_state));
     memset(s_io_cwds, 0, sizeof(s_io_cwds));
     s_io_dispatch_epoch = 0;
+    s_io_async_pending = 0;
     s_io_async_sequence = 0;
     atomic_store_explicit(&s_io_raw_device_boundary_reported, 0u, memory_order_release);
     atomic_store_explicit(&s_io_std_handle_unmeasured_reported, 0u, memory_order_release);

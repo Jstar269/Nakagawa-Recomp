@@ -3711,6 +3711,7 @@ uint32_t io_async_complete_fd(uint32_t fd) {
         s_closed_async_state[fd] = IO_ASYNC_COMPLETE;
     } else {
         entry->async.state = IO_ASYNC_IDLE;
+        s_io_async_pending--;
         CpuState cpu;
         memset(&cpu, 0, sizeof(cpu));
         cpu.r[4] = fd;
@@ -3770,8 +3771,18 @@ uint32_t io_async_complete_fd(uint32_t fd) {
     return 0u;
 }
 
+#ifdef SR_HLE_THREAD_SELFTEST
+static uint64_t s_io_async_scans;   /* ticks that looked through the descriptors */
+#endif
+
+/* Runs at every import. The epoch counts every one, since a request completes two epochs after its
+ * submission; the descriptors are looked through only while one has a request pending (#4665). */
 void io_async_dispatch_tick(void) {
     s_io_dispatch_epoch++;
+    if (!s_io_async_pending) return;
+#ifdef SR_HLE_THREAD_SELFTEST
+    s_io_async_scans++;
+#endif
     uint32_t selected = UINT32_MAX;
     int32_t selected_priority = INT32_MAX;
     uint64_t selected_sequence = UINT64_MAX;
@@ -3806,6 +3817,14 @@ uint32_t sr_hle_test_io_devctl_callback_at(uint32_t index) {
     return index < s_memstick_callback_count ? s_memstick_callbacks[index] : 0u;
 }
 void sr_hle_test_io_async_import_boundary(void) { io_async_dispatch_tick(); }
+uint64_t sr_hle_test_io_async_scans(void) { return s_io_async_scans; }
+/* The number of pending requests, or UINT32_MAX when the count and the descriptors disagree. */
+uint32_t sr_hle_test_io_async_pending(void) {
+    uint32_t pending = 0u;
+    for (size_t i = 0; i < sizeof(s_fds) / sizeof(s_fds[0]); i++)
+        pending += s_fds[i].async.state == IO_ASYNC_PENDING;
+    return pending == s_io_async_pending ? pending : UINT32_MAX;
+}
 int sr_hle_test_fd_kind(uint32_t fd) {
     return fd < (uint32_t)(sizeof(s_fds) / sizeof(s_fds[0])) ? (int)s_fds[fd].kind : -1;
 }

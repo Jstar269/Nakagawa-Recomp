@@ -298,6 +298,8 @@ extern uint32_t sr_hle_test_io_wait_async(CpuState *s);
 extern uint32_t sr_hle_test_io_poll_async(CpuState *s);
 extern uint32_t sr_hle_test_io_get_async_stat(CpuState *s);
 extern void sr_hle_test_io_async_import_boundary(void);
+extern uint64_t sr_hle_test_io_async_scans(void);
+extern uint32_t sr_hle_test_io_async_pending(void);
 extern uint32_t sr_hle_test_io_chdir(CpuState *s);
 extern uint32_t sr_hle_test_io_rmdir(CpuState *s);
 extern uint32_t sr_hle_test_io_chstat(CpuState *s);
@@ -5339,8 +5341,10 @@ static void test_io_async_and_path_imports(void) {
             cpu.r[6] = 0u;
             expect(sr_hle_test_io_lseek32_async(&cpu) == 0u,
                    "newer higher-priority seek queues in the same import epoch");
+            expect(sr_hle_test_io_async_pending() == 2u, "both queued seeks are counted as pending");
             sr_hle_test_io_async_import_boundary();
             sr_hle_test_io_async_import_boundary();
+            expect(sr_hle_test_io_async_pending() == 1u, "a completed seek is no longer counted");
             MEM_W32(PRIORITY_RESULT_ADDR, 0xfeedfaceu);
             memset(&cpu, 0, sizeof(cpu));
             cpu.r[4] = fd;
@@ -5383,6 +5387,37 @@ static void test_io_async_and_path_imports(void) {
     expect(sr_hle_test_io_wait_async(&cpu) == 0u && MEM_R32(RESULT_ADDR) == 0u &&
                sr_hle_test_fd_kind(fd) == 0,
            "sceIoWaitAsync returns close success after releasing the descriptor");
+
+    /* With nothing pending an import does not look through the descriptors (#4665), and still
+     * counts as an epoch. MUTANT: drop the early return -- the idle imports look through the table.
+     * MUTANT: leave the count up when a pending close releases its descriptor -- the same. */
+    expect(sr_hle_test_io_async_pending() == 0u, "an asynchronous close leaves nothing pending");
+    const uint64_t scans = sr_hle_test_io_async_scans();
+    for (int i = 0; i < 5; i++) sr_hle_test_io_async_import_boundary();
+    expect(sr_hle_test_io_async_scans() == scans,
+           "an import with no pending request does not look through the descriptors");
+    fd_set_path(&cpu, PATH_ADDR, async_guest);
+    cpu.r[5] = 1u; /* PSP_O_RDONLY */
+    const uint32_t idle_fd = sr_hle_test_io_open(&cpu);
+    expect(idle_fd < 64u, "the idle-import fixture opens");
+    if (idle_fd < 64u) {
+        memset(&cpu, 0, sizeof(cpu));
+        cpu.r[4] = idle_fd;
+        expect(sr_hle_test_io_lseek32_async(&cpu) == 0u, "a seek queues after idle imports");
+        sr_hle_test_io_async_import_boundary();
+        expect(sr_hle_test_io_async_pending() == 1u, "one import later it is still pending");
+        sr_hle_test_io_async_import_boundary();
+        expect(sr_hle_test_io_async_pending() == 0u &&
+                   sr_hle_test_io_async_scans() == scans + 2u,
+               "the second import completes it");
+        memset(&cpu, 0, sizeof(cpu));
+        cpu.r[4] = idle_fd;
+        cpu.r[5] = RESULT_ADDR;
+        (void)sr_hle_test_io_poll_async(&cpu);
+        memset(&cpu, 0, sizeof(cpu));
+        cpu.r[4] = idle_fd;
+        expect(sr_hle_test_io_close(&cpu) == 0u, "the idle-import fixture closes");
+    }
     if (callback_uid != 0u) (void)sr_callback_table_unregister(callback_uid);
 
     fd_guest_copy(PATH_ADDR, directory_guest, sizeof(directory_guest));
