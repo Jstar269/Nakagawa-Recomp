@@ -7530,7 +7530,8 @@ static void player_achievements_replay_saved(PlayerRun *run) {
     const uint64_t now_ms = SDL_GetTicks();
     if (!nk_ach_replay_due(run->achievements, now_ms)) return;
     player_achievements_drop_unsupported(run, now_ms);
-    nk_ach_replay_pending_unlocks(run->achievements, now_ms);
+    /* The time after the look: the next try counts from this one. */
+    nk_ach_replay_pending_unlocks(run->achievements, SDL_GetTicks());
 }
 
 static bool player_run_sign_in_pending(const PlayerRun *run) {
