@@ -3243,6 +3243,19 @@ class TestPsarFontReadAndPublishBoundaries(unittest.TestCase):
         self.assertEqual((cache / "ltn0.pgf").read_bytes(), pgfs["ltn0.pgf"])
         self.assertEqual((cache / "ltn1.pgf").read_bytes(), pgfs["ltn1.pgf"])
 
+    def test_the_command_line_and_the_player_take_the_same_font_lock(self):
+        from tools.nk_core import fonts as fonts_module
+
+        pgfs = psar_pgfs()
+        first, _ = synthetic_psar(psar_font_entries({"ltn0.pgf": pgfs["ltn0.pgf"]}))
+        second, _ = synthetic_psar(psar_font_entries({"ltn1.pgf": pgfs["ltn1.pgf"]}), version=b"2.99")
+        self.assertEqual(self.run_pbp(wrap_psar(first)).returncode, 0)
+        with fonts_module._cache_lock(self.data / "fonts" / "v2"):
+            held = self.run_pbp(wrap_psar(second))
+        self.assertEqual(held.returncode, 1, held.stderr)
+        self.assertIn("Could not lock the font cache", held.stderr)
+        self.assertEqual(self.run_pbp(wrap_psar(second)).returncode, 0)
+
     def test_a_damaged_cache_is_not_called_a_conflict(self):
         from tools.nk_core.fonts import remove_imports
 

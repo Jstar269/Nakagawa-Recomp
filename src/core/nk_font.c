@@ -1157,6 +1157,29 @@ void nk_font_test_on_manifest_stage(void (*hook)(const char *, void *), void *ct
 }
 #endif
 
+/* Replace the manifest with the given text. The old one stays when anything fails. */
+static bool font_replace_manifest(const char *cache_dir, const char *text, size_t length) {
+    char path[NK_MAX_PATH * 2];
+    char tmp[NK_MAX_PATH * 2];
+    uint64_t nonce;
+    font_join(path, sizeof(path), cache_dir, NK_FONT_MANIFEST_NAME);
+    if (!nk_platform_random_bytes(&nonce, sizeof(nonce))) return false;
+    int n = snprintf(tmp, sizeof(tmp), "%s.%016llx.tmp", path, (unsigned long long)nonce);
+    if (n <= 0 || (size_t)n >= sizeof(tmp)) return false;
+#ifdef NK_PLAYER_STATE_TEST_SEAMS
+    if (s_font_manifest_stage) s_font_manifest_stage(tmp, s_font_manifest_stage_ctx);
+#endif
+    FILE *f = nk_fopen_utf8(tmp, "wbx");
+    if (!f) return false;
+    bool written = fwrite(text, 1u, length, f) == length && nk_platform_sync_file(f);
+    if (fclose(f) != 0) written = false;
+    if (!written || nk_rename_utf8(tmp, path) != 0) {
+        nk_remove_utf8(tmp);
+        return false;
+    }
+    return true;
+}
+
 /* The JSON text of an entry's next bytes, empty when there are none. */
 static const char *font_next_text(const FontNext *next, char out[160]) {
     out[0] = '\0';
@@ -1169,8 +1192,6 @@ static const char *font_next_text(const FontNext *next, char out[160]) {
 
 /* Write the manifest for the slots marked present. An empty manifest is not written. */
 static bool font_write_manifest(const char *cache_dir, const FontManifest *manifest) {
-    char path[NK_MAX_PATH * 2];
-    char tmp[NK_MAX_PATH * 2];
     char stamp[32] = "unknown";
     char text[12288];
     char next[160];
@@ -1178,7 +1199,6 @@ static bool font_write_manifest(const char *cache_dir, const FontManifest *manif
     bool any = false;
     time_t now = time(NULL);
     struct tm *utc = gmtime(&now);
-    font_join(path, sizeof(path), cache_dir, NK_FONT_MANIFEST_NAME);
     if (utc) strftime(stamp, sizeof(stamp), "%Y-%m-%dT%H:%M:%SZ", utc);
     for (int slot = 0; slot < NK_FONT_SLOT_COUNT; slot++) if (manifest->present[slot]) any = true;
     for (int index = 0; index < NK_FONT_LATIN_INDEX_COUNT; index++)
@@ -1215,22 +1235,7 @@ static bool font_write_manifest(const char *cache_dir, const FontManifest *manif
     }
     used += (size_t)snprintf(text + used, sizeof(text) - used, "\n  }\n}\n");
     if (used >= sizeof(text)) return false;
-    uint64_t nonce;
-    if (!nk_platform_random_bytes(&nonce, sizeof(nonce))) return false;
-    int n = snprintf(tmp, sizeof(tmp), "%s.%016llx.tmp", path, (unsigned long long)nonce);
-    if (n <= 0 || (size_t)n >= sizeof(tmp)) return false;
-#ifdef NK_PLAYER_STATE_TEST_SEAMS
-    if (s_font_manifest_stage) s_font_manifest_stage(tmp, s_font_manifest_stage_ctx);
-#endif
-    FILE *f = nk_fopen_utf8(tmp, "wbx");
-    if (!f) return false;
-    bool written = fwrite(text, 1u, used, f) == used && nk_platform_sync_file(f);
-    if (fclose(f) != 0) written = false;
-    if (!written || nk_rename_utf8(tmp, path) != 0) {
-        nk_remove_utf8(tmp);
-        return false;
-    }
-    return true;
+    return font_replace_manifest(cache_dir, text, used);
 }
 
 /* -----------------------------------------------------------------------------
@@ -1474,6 +1479,22 @@ static void font_target_text(char *out, size_t out_len, int slot, int latin_inde
     if (latin_index >= 0) snprintf(out, out_len, "Latin index %d", latin_index + 1);
     else if (slot >= 0 && slot < NK_FONT_SLOT_COUNT) snprintf(out, out_len, "the %s slot", kSlotRole[slot]);
     else snprintf(out, out_len, "no slot");
+}
+
+/* The last manifest could not be written, so the one on the disk stays. It vouches for a font it
+ * already listed, whose new bytes it names, but not for a new one: take that one back. */
+static bool font_take_back_new(const char *cache_dir, const char *name, bool listed, bool *imported,
+                               NkFontFileOutcome *outcome, NkFontImportResult *result) {
+    char target[NK_MAX_PATH * 2];
+    if (!*imported || listed) return false;
+    font_join(target, sizeof(target), cache_dir, name);
+    nk_remove_utf8(target);
+    *imported = false;
+    outcome->imported = false;
+    result->imported_count--;
+    snprintf(outcome->detail, sizeof(outcome->detail),
+             "not imported: the list of imported fonts could not be written");
+    return true;
 }
 
 static bool font_import(const char *user_data_root, const char *folder, const char *only_name,
@@ -1795,6 +1816,10 @@ static bool font_import(const char *user_data_root, const char *folder, const ch
     /* A listed font that gets new bytes: the manifest on the disk names both before the first
        rename, so a crash before it is written again leaves no file it does not vouch for. */
     bool replacing = false;
+    bool listed[NK_FONT_SLOT_COUNT];
+    bool latin_listed[NK_FONT_LATIN_INDEX_COUNT];
+    memcpy(listed, manifest.present, sizeof(listed));
+    memcpy(latin_listed, manifest.latin_index_present, sizeof(latin_listed));
     for (int slot = 0; slot < NK_FONT_SLOT_COUNT; slot++) {
         if (selected[slot] >= 0 && manifest.present[slot] &&
             font_name_next(&inspections[selected[slot]], manifest.sha256[slot], &manifest.next[slot]))
@@ -1875,15 +1900,28 @@ static bool font_import(const char *user_data_root, const char *folder, const ch
            manifest is written for them either way. */
         if (result->imported_count > 0) (void)nk_platform_sync_dir(cache_dir);
         manifest_written = (result->imported_count == 0 && !replacing) || font_write_manifest(cache_dir, &manifest);
-        if (commit_error) {
-            font_copy_text(out_error, error_len, commit_error);
-            if (!manifest_written) {
+        /* The replaced fonts are in use without the last manifest: only new ones are lost. */
+        bool taken_back = false;
+        for (int slot = 0; slot < NK_FONT_SLOT_COUNT && !manifest_written; slot++) {
+            if (selected[slot] >= 0 &&
+                font_take_back_new(cache_dir, kSlotFile[slot], listed[slot], &result->slot_imported[slot],
+                                   &result->files[selected[slot]], result)) taken_back = true;
+        }
+        for (int index = 0; index < NK_FONT_LATIN_INDEX_COUNT && !manifest_written; index++) {
+            if (latin_selected[index] >= 0 &&
+                font_take_back_new(cache_dir, kLatinIndexFile[index], latin_listed[index],
+                                   &result->latin_index_imported[index],
+                                   &result->files[latin_selected[index]], result)) taken_back = true;
+        }
+        if (commit_error || taken_back) {
+            font_copy_text(out_error, error_len, commit_error ? commit_error
+                : "the list of your imported fonts couldn't be written, so no new font was added");
+            if (commit_error && taken_back) {
                 font_append_text(out_error, error_len, ", and the font manifest could not be written");
             }
-            goto unlock;
-        }
-        if (!manifest_written) {
-            font_copy_text(out_error, error_len, "the font manifest could not be written");
+            if (taken_back && result->imported_count > 0) {
+                font_append_text(out_error, error_len, ". Fonts you had imported before were replaced");
+            }
             goto unlock;
         }
     }
@@ -1915,6 +1953,46 @@ static void font_add_problem(char *problems, size_t problems_len, const char *te
     font_append_text(problems, problems_len, text);
 }
 
+static bool font_manifest_lists_any(const FontManifest *manifest) {
+    for (int slot = 0; slot < NK_FONT_SLOT_COUNT; slot++) if (manifest->present[slot]) return true;
+    for (int index = 0; index < NK_FONT_LATIN_INDEX_COUNT; index++)
+        if (manifest->latin_index_present[index]) return true;
+    return false;
+}
+
+/* The bytes of a manifest that was read a moment ago. The caller frees *text. */
+static bool font_read_manifest_text(const char *path, char **text, size_t *length) {
+    FILE *f = nk_fopen_utf8(path, "rb");
+    long size;
+    if (!f) return false;
+    bool ok = fseek(f, 0, SEEK_END) == 0 && (size = ftell(f)) > 0 && size <= 1024 * 1024 &&
+              fseek(f, 0, SEEK_SET) == 0 && (*text = (char *)malloc((size_t)size)) != NULL &&
+              fread(*text, 1u, (size_t)size, f) == (size_t)size;
+    fclose(f);
+    if (ok) {
+        *length = (size_t)size;
+    } else {
+        free(*text);
+        *text = NULL;
+    }
+    return ok;
+}
+
+/* Remove one font file of the cache. True once nothing has its name: it was deleted now (and is
+ * counted), or was absent. An empty folder in its place goes too. One that holds something is not
+ * this flow's to delete: it stays, and *folder says so. */
+static bool font_remove_file(const char *cache_dir, const char *name, int *removed, bool *folder) {
+    char path[NK_MAX_PATH * 2];
+    font_join(path, sizeof(path), cache_dir, name);
+    if (nk_remove_utf8(path) == 0) {
+        (*removed)++;
+        return true;
+    }
+    if (nk_platform_path_missing(path) || nk_platform_remove_empty_dir(path)) return true;
+    if (nk_platform_dir_exists(path)) *folder = true;
+    return false;
+}
+
 int nk_font_remove_imports(const char *user_data_root,
                            const bool remove[NK_FONT_SLOT_COUNT],
                            char *out_error, size_t error_len) {
@@ -1925,7 +2003,6 @@ int nk_font_remove_imports(const char *user_data_root,
     char problems[NK_FONT_TEXT_MAX] = "";
     NkFontStatus status;
     int removed = 0;
-    int dropped = 0;
     int failed = 0;
     if (!remove) {
         font_copy_text(out_error, error_len, "no slot was named");
@@ -1951,73 +2028,89 @@ int nk_font_remove_imports(const char *user_data_root,
             return -1;
         }
     }
-    /* A named slot's entry is dropped only once its file is gone: deleted now, or absent
-     * already. A file that is still there after the delete failed keeps its entry, so the
-     * manifest keeps describing the cache, and the other named slots are still processed. The
-     * cache folder holds only this flow's slot files, so a named slot's file is removed even
-     * when the manifest is unreadable. */
+    /* The manifest stops naming the fonts before their files go, so a crash in between leaves
+     * a file that nothing names, never a name without its file. A file that is still there after
+     * its delete failed gets its entry back, and the other named slots are still processed. The
+     * cache folder holds only this flow's slot files, so a named slot's file is removed even when
+     * the manifest is unreadable or damaged; that manifest goes last, once no named file stayed,
+     * since its entries cannot be rewritten faithfully. */
+    const FontManifest before = manifest;
+    char *original = NULL;
+    size_t original_length = 0;
+    bool dropped = false;
     for (int slot = 0; slot < NK_FONT_SLOT_COUNT; slot++) {
-        char path[NK_MAX_PATH * 2];
+        if (!remove[slot] || !manifest.present[slot]) continue;
+        manifest.present[slot] = false;
+        dropped = true;
+    }
+    for (int index = 0; index < NK_FONT_LATIN_INDEX_COUNT; index++) {
+        if (!remove[NK_FONT_SLOT_LATIN] || !manifest.latin_index_present[index]) continue;
+        manifest.latin_index_present[index] = false;
+        dropped = true;
+    }
+    if (status == NK_FONT_STATUS_OK && dropped) {
+        const char *stopped = NULL;
+        if (!font_read_manifest_text(manifest_path, &original, &original_length)) {
+            stopped = "the list of your imported fonts couldn't be read. Nothing was removed. Try again";
+        } else if (font_manifest_lists_any(&manifest)) {
+            if (!font_write_manifest(cache_dir, &manifest))
+                stopped = "the font manifest could not be rewritten, so nothing was removed";
+        } else if (nk_remove_utf8(manifest_path) != 0) {
+            stopped = "the font manifest could not be removed, so nothing was removed";
+        }
+        if (stopped) {
+            free(original);
+            font_copy_text(out_error, error_len, stopped);
+            nk_platform_file_lock_release(&lock);
+            return -1;
+        }
+        (void)nk_platform_sync_dir(cache_dir);
+    }
+    bool restore = false;
+    bool folder = false;
+    for (int slot = 0; slot < NK_FONT_SLOT_COUNT; slot++) {
         char line[NK_FONT_DETAIL_MAX];
-        if (!remove[slot]) continue;
-        font_join(path, sizeof(path), cache_dir, kSlotFile[slot]);
-        if (nk_remove_utf8(path) == 0) {
-            removed++;
-        } else if (!nk_platform_path_missing(path)) {
-            failed++;
-            snprintf(line, sizeof(line),
-                     "could not delete the %s font file %s, which is still in the cache and keeps its manifest entry",
-                     kSlotRole[slot], kSlotFile[slot]);
-            font_add_problem(problems, sizeof(problems), line);
-            continue;
-        }
-        if (manifest.present[slot]) {
-            manifest.present[slot] = false;
-            dropped++;
-        }
+        if (!remove[slot] || font_remove_file(cache_dir, kSlotFile[slot], &removed, &folder)) continue;
+        failed++;
+        snprintf(line, sizeof(line),
+                 "could not delete the %s font file %s, which is still in the cache and keeps its manifest entry",
+                 kSlotRole[slot], kSlotFile[slot]);
+        font_add_problem(problems, sizeof(problems), line);
+        manifest.present[slot] = before.present[slot];
+        if (before.present[slot]) restore = true;
     }
-    if (remove[NK_FONT_SLOT_LATIN]) {
-        for (int index = 0; index < NK_FONT_LATIN_INDEX_COUNT; index++) {
-            char path[NK_MAX_PATH * 2];
-            char line[NK_FONT_DETAIL_MAX];
-            font_join(path, sizeof(path), cache_dir, kLatinIndexFile[index]);
-            if (nk_remove_utf8(path) == 0) {
-                removed++;
-            } else if (!nk_platform_path_missing(path)) {
-                failed++;
-                snprintf(line, sizeof(line),
-                         "could not delete Latin index %d file %s, which is still in the cache and keeps its manifest entry",
-                         index + 1, kLatinIndexFile[index]);
-                font_add_problem(problems, sizeof(problems), line);
-                continue;
-            }
-            if (manifest.latin_index_present[index]) {
-                manifest.latin_index_present[index] = false;
-                dropped++;
-            }
-        }
+    for (int index = 0; remove[NK_FONT_SLOT_LATIN] && index < NK_FONT_LATIN_INDEX_COUNT; index++) {
+        char line[NK_FONT_DETAIL_MAX];
+        if (font_remove_file(cache_dir, kLatinIndexFile[index], &removed, &folder)) continue;
+        failed++;
+        snprintf(line, sizeof(line),
+                 "could not delete Latin index %d file %s, which is still in the cache and keeps its manifest entry",
+                 index + 1, kLatinIndexFile[index]);
+        font_add_problem(problems, sizeof(problems), line);
+        manifest.latin_index_present[index] = before.latin_index_present[index];
+        if (before.latin_index_present[index]) restore = true;
     }
-    /* The manifest is rewritten only when an entry was dropped, so a call that changes nothing
-     * leaves its bytes as they are. An unreadable manifest is removed, as before, unless a named
-     * file stayed; it is then left in place, since its entries cannot be rewritten faithfully. */
-    if (status == NK_FONT_STATUS_OK && dropped > 0) {
-        bool any_left = false;
-        for (int slot = 0; slot < NK_FONT_SLOT_COUNT; slot++) if (manifest.present[slot]) any_left = true;
-        for (int index = 0; index < NK_FONT_LATIN_INDEX_COUNT; index++)
-            if (manifest.latin_index_present[index]) any_left = true;
-        if (any_left) {
-            if (!font_write_manifest(cache_dir, &manifest)) {
-                font_add_problem(problems, sizeof(problems),
-                                 "the font manifest could not be rewritten, so it still lists the removed fonts");
-            }
-        } else if (nk_platform_file_exists(manifest_path) && nk_remove_utf8(manifest_path) != 0) {
-            font_add_problem(problems, sizeof(problems), "the font manifest could not be removed");
+    if (status == NK_FONT_STATUS_OK && restore) {
+        /* When every entry is back, so are the manifest's own bytes. */
+        bool all = memcmp(manifest.present, before.present, sizeof(before.present)) == 0 &&
+                   memcmp(manifest.latin_index_present, before.latin_index_present,
+                          sizeof(before.latin_index_present)) == 0;
+        if (!(all ? font_replace_manifest(cache_dir, original, original_length)
+                  : font_write_manifest(cache_dir, &manifest))) {
+            font_add_problem(problems, sizeof(problems),
+                             "the font manifest could not be rewritten, so it no longer lists them");
         }
     } else if (status != NK_FONT_STATUS_OK && failed == 0) {
         if (!nk_platform_path_missing(manifest_path) && nk_remove_utf8(manifest_path) != 0) {
             font_add_problem(problems, sizeof(problems), "the font manifest could not be removed");
         }
     }
+    if (folder) {
+        font_add_problem(problems, sizeof(problems),
+                         "a folder that is not empty has a font file's name in fonts/v2 of the data folder. "
+                         "Move it somewhere else, then try again");
+    }
+    free(original);
     nk_platform_file_lock_release(&lock);
     if (problems[0] != '\0') {
         char text[NK_FONT_TEXT_MAX + 64];
