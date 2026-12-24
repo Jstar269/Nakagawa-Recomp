@@ -3861,8 +3861,9 @@ def _package_preflight(st):
     if keyed is None:
         raise PackageBuildError(f"ISO identity {metadata.disc_id} no longer matches library entry {disc_id}.")
     metadata = keyed
-    _disc_check(iso_path, user_root, metadata.disc_id,
-                lambda line: reporter.log_output(line + "\n", sys.stderr))
+    if not getattr(args, "no_decrypt", False):
+        _disc_check(iso_path, user_root, metadata.disc_id,
+                    lambda line: reporter.log_output(line + "\n", sys.stderr))
     if metadata.qualification_error and not register_local_identity:
         raise PackageBuildError(
             metadata.qualification_error +
@@ -7417,8 +7418,9 @@ def _disc_check(iso_path: Path, user_root: Path, disc_id: str,
     The disc's own encrypted program and modules are decrypted by the project's one
     decryption boundary (``nk_decrypt``, through ``decrypt_tool.decrypt_disc`` as the
     library build runs it) into ``titles/<DISC_ID>/decrypted`` of the data folder this run
-    uses, where the inspection looks for them. A decrypted copy already there, the user's
-    own included, is kept, and the tool is built only when a file has to be decrypted.
+    uses, where the inspection looks for them. A file already there, the user's own
+    included, is kept, and named here when it can't be used (#5957). The tool is built only
+    when a file has to be decrypted.
     This route decides nothing about a file: one the boundary refuses stays encrypted and
     is named here, and the route then stops at its own boundary for that file.
     """
@@ -7470,7 +7472,10 @@ def _bringup_inspect(st):
         metadata = metadata_for_new_library_record(
             metadata, _bringup_library_records(user_root), registry
         )
-        _disc_check(iso_path, user_root, metadata.disc_id)
+        if getattr(st.args, "no_decrypt", False):
+            print("Nothing on this disc was decrypted (--no-decrypt).")
+        else:
+            _disc_check(iso_path, user_root, metadata.disc_id)
         preflight = inspect_compatibility_preflight(
             iso_path, metadata=metadata, runtime_root=user_root
         )
@@ -7863,6 +7868,7 @@ def _bringup_package(st):
         log_file=work_dir / "bringup-build.log",
         aot_stage_dir=codegen_dir,
         code_captures=st.code_captures,
+        no_decrypt=bool(getattr(args, "no_decrypt", False)),
     )
     stdout_capture = io.StringIO()
     stderr_capture = io.StringIO()
@@ -8746,6 +8752,9 @@ def main() -> int:
     # one release, so scripts that pass it keep working.
     p_bringup.add_argument("--decrypt-with-disc-check", action="store_true",
                            help=argparse.SUPPRESS)
+    p_bringup.add_argument("--no-decrypt", action="store_true",
+                           help="Decrypt nothing: use only decrypted files that are already in "
+                                "the data folder")
     p_bringup.add_argument("--launch-timeout", type=_launch_timeout_argument,
                            default=BRINGUP_LAUNCH_TIMEOUT_DEFAULT_SECONDS,
                            help="Hard launch limit in seconds "

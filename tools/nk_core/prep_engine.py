@@ -348,9 +348,141 @@ def _remove_title_folder(
     emit(stage, f"Removed {label}", current_item=path.name, cancellable=False)
 
 
+def _own_record(path: Path, keys: frozenset[str], disc_id: Optional[str] = None) -> bool:
+    """Whether a JSON record at a name this route writes is one it wrote (for ``disc_id``).
+
+    An empty file is what a power cut leaves of a record, and nobody loses anything with it.
+    """
+    try:
+        info = path.lstat()
+        if not stat.S_ISREG(info.st_mode):
+            return False
+        if info.st_size == 0:
+            return True
+        record = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return (isinstance(record, dict) and keys <= record.keys()
+            and (disc_id is None or record["disc_id"] == disc_id))
+
+
+def _own_disc_reference(path: Path, iso: Path) -> bool:
+    """Whether ``disc/game.iso`` or ``disc/iso_path.txt`` can go without losing a disc image.
+
+    This route only ever links an image, so a ``game.iso`` that no other name shares is the
+    person's own copy, or the last one left of an image they deleted elsewhere.
+    """
+    try:
+        info = path.lstat()
+        if not stat.S_ISREG(info.st_mode):
+            return False
+        return (os.path.normcase(path.name) == "iso_path.txt" or info.st_nlink > 1
+                or (path != iso and path.samefile(iso)))
+    except OSError:
+        return False
+
+
+def _persons_entries(folder: Path, disc_id: str, iso: Path) -> tuple[list[Path], list[Path]]:
+    """What in one install folder this route did not make, as paths inside the folder.
+
+    First the entries that can move to a new install, then the ones at a name this route
+    itself writes, which therefore cannot.
+    """
+    movable: list[Path] = []
+    blocked: list[Path] = []
+    for entry in sorted(folder.iterdir()):
+        name = os.path.normcase(entry.name)
+        relative = Path(entry.name)
+        if name in ("disc", "extracted"):
+            try:
+                _plain_directory_present(entry)
+            except PreparationRecoveryError:
+                blocked.append(relative)
+                continue
+            for child in sorted(entry.iterdir()):
+                if name == "disc" and os.path.normcase(child.name) in ("game.iso", "iso_path.txt"):
+                    if not _own_disc_reference(child, iso):
+                        blocked.append(relative / child.name)
+                else:
+                    movable.append(relative / child.name)
+        elif name == "manifest.json":
+            if not _own_record(entry, frozenset({"disc_id", "engine_version"}), disc_id):
+                blocked.append(relative)
+        elif name == BUILD_RECORD_NAME:
+            if not _own_record(entry, frozenset({"executable_sha256", "status"})):
+                blocked.append(relative)
+        else:
+            movable.append(relative)
+    return movable, blocked
+
+
+def _named(entries: list[Path]) -> str:
+    return ", ".join(entry.as_posix() for entry in entries)
+
+
+def _require_replaceable(target: Path, disc_id: str, iso: Path) -> None:
+    """Stop unless this route made ``target`` for this disc and can keep all else in it (#5957)."""
+    movable, blocked = _persons_entries(target, disc_id, iso)
+    manifest = target / "manifest.json"
+    made_here = (Path(manifest.name) not in blocked and manifest.is_file()
+                 and manifest.stat().st_size > 0)
+    if not made_here and (movable or blocked):
+        raise PreparationRecoveryError(
+            f"Prepare can't tell that it made the folder {target} for this game, so it left the "
+            "folder as it was. Move it somewhere else, then run prepare again."
+        )
+    # The disc image being prepared has to stay reachable while the folders change places.
+    blocked += [entry for entry in movable if iso.is_relative_to(target / entry)]
+    if blocked:
+        raise PreparationRecoveryError(
+            f"The folder {target} has files of yours that would be in the way: {_named(blocked)}. "
+            "Nothing in it was changed. Move them somewhere else, then run prepare again."
+        )
+
+
+def _carry_over(
+    retired: Path,
+    target: Path,
+    disc_id: str,
+    iso: Path,
+    emit: Callable[..., None],
+    *,
+    stage: PrepStage = PrepStage.EXTRACTING_CONTAINERS,
+    context: str = "",
+) -> None:
+    """Move what this route did not make from a replaced folder to the install in its place.
+
+    Called before every removal of a retired folder, so no such removal takes the person's
+    saves or notes (#5957). Nothing moves unless everything can; a run killed part way is
+    finished by the next one.
+    """
+    movable, blocked = _persons_entries(retired, disc_id, iso)
+    blocked += [entry for entry in movable if os.path.lexists(target / entry)]
+    if blocked:
+        raise PreparationRecoveryError(
+            f"{context}The older folder {retired} was kept, because it has files of yours that "
+            f"are also in {target.name}: {_named(blocked)}. Move the older folder somewhere else, "
+            "then run prepare again."
+        )
+    if not movable:
+        return
+    try:
+        for entry in movable:
+            (target / entry).parent.mkdir(exist_ok=True)
+            (retired / entry).rename(target / entry)
+    except OSError as exc:
+        raise PreparationRecoveryError(
+            f"{context}Your own files in {retired} could not all be moved to {target.name}: "
+            f"{exc}. Nothing was deleted. Close any program that uses the folder, then run "
+            "prepare again."
+        ) from exc
+    emit(stage, "Kept your own files", current_item=_named(movable), cancellable=False)
+
+
 def _recover_interrupted_preparation(
     games_root: Path,
     disc_id: str,
+    iso: Path,
     emit: Callable[..., None],
     incomplete_reason: Callable[[Path], Optional[str]],
 ) -> list[Path]:
@@ -364,8 +496,10 @@ def _recover_interrupted_preparation(
 
     A retired folder can hold the user's previous install. It is deleted only
     while the title folder passes the output check (``incomplete_reason`` returns
-    ``None``). Otherwise it is kept, named, and returned so the caller can remove
-    it once a new, checked install is in place.
+    ``None``), after ``_carry_over`` moved the person's own files there. Otherwise it
+    is kept, named, and returned so the caller can remove it once a new, checked
+    install is in place. A title folder that ``_require_replaceable`` refuses stops
+    the preparation before anything beside it changes.
     """
     target = games_root / disc_id
     installed = _plain_directory_present(target)
@@ -378,6 +512,8 @@ def _recover_interrupted_preparation(
     # unexpected entry must not turn recovery into deletion outside this root.
     for path in retired + staging:
         _plain_directory_present(path)
+    if installed:
+        _require_replaceable(target, disc_id, iso)
     if not installed and len(retired) > 1:
         names = ", ".join(path.name for path in retired)
         raise PreparationRecoveryError(
@@ -400,6 +536,7 @@ def _recover_interrupted_preparation(
         emit(PrepStage.EXTRACTING_CONTAINERS, "Restored interrupted preparation",
              current_item=previous.name, message=f"The previous install is back at {disc_id}.",
              cancellable=False)
+        _require_replaceable(target, disc_id, iso)
     # Restore first. If cleanup, staging, validation or cancellation then fails,
     # the previous install is already back at the normal title path. An abandoned
     # staging folder never held an install, so it goes whatever the title folder is.
@@ -417,6 +554,7 @@ def _recover_interrupted_preparation(
                  severity=EventSeverity.WARN, cancellable=False)
         return retired
     for path in retired:
+        _carry_over(path, target, disc_id, iso, emit)
         _remove_title_folder(path, emit)
     return []
 
@@ -949,7 +1087,7 @@ class PreparationEngine:
             # OS releases it even when the preparer is killed (#3778).
             transaction.enter_context(_promotion_lock(games_root, disc_id))
             kept_retired = _recover_interrupted_preparation(
-                games_root, disc_id, emit, incomplete_reason
+                games_root, disc_id, iso, emit, incomplete_reason
             )
             staging_dir = Path(
                 tempfile.mkdtemp(prefix=f".staging_{disc_id}_", dir=games_root)
@@ -1046,7 +1184,8 @@ class PreparationEngine:
                 raise
             # A retired folder is deleted only here and in recovery, and only while
             # the title folder passes the output check.
-            leftovers = kept_retired + ([retired_dir] if retired_dir is not None else [])
+            # The folder just replaced comes first: its saves are the current ones.
+            leftovers = ([retired_dir] if retired_dir is not None else []) + kept_retired
             if leftovers:
                 reason = incomplete_reason(target_dir)
                 if reason is not None:
@@ -1057,12 +1196,13 @@ class PreparationEngine:
                         "is kept. Resolve the error and run preparation again."
                     )
                 in_place = f"The new {disc_id} install is in place. "
-                for path in kept_retired:
-                    _remove_title_folder(path, emit, stage=PrepStage.READY, context=in_place)
-                if retired_dir is not None:
+                for path in leftovers:
+                    _carry_over(path, target_dir, disc_id, iso, emit,
+                                stage=PrepStage.READY, context=in_place)
                     _remove_title_folder(
-                        retired_dir, emit, stage=PrepStage.READY,
-                        label="replaced install folder", context=in_place,
+                        path, emit, stage=PrepStage.READY, context=in_place,
+                        label=("replaced install folder" if path == retired_dir
+                               else "interrupted preparation folder"),
                     )
 
             emit(PrepStage.READY, "Preparation complete! Ready to play.", completed=5, total=5)

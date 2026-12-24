@@ -177,14 +177,21 @@ returns `PREPARATION_BUSY` while those files are in use.
 A retired folder can hold your previous install, so it is deleted only while the
 title's folder passes the same output check that a new install passes before it
 is moved into place. Otherwise the retired folder is kept, progress names it, and
-it goes once a new, checked install is in place. Progress names each folder that
-is restored, kept or removed.
+it goes once a new, checked install is in place. Before a retired folder goes, what
+`prepare` didn't make in it, such as your notes and the saves in a `memstick` folder,
+moves to the title's folder. Progress names each folder that is restored, kept or
+removed.
 
 `PREPARATION_RECOVERY_REQUIRED` names the entries and leaves them in place when:
 
 - there are several retired folders and no install;
 - an entry inside the games folder that belongs to this title is a link, a
   junction or not a directory;
+- `prepare` can't tell from its `manifest.json` that it made the title's folder for this
+  disc, or a file of yours is at a name `prepare` writes itself, such as `disc/game.iso`.
+  The title's folder is left as it was: move it, or the named files, somewhere else;
+- an older, retired folder and the title's folder both hold a file of yours with the
+  same name, such as a `memstick` folder. Both are kept;
 - a folder cannot be restored or removed. A removal failure after the new install
   was moved into place says that the new install is in place;
 - the new files could not be moved into place and the previous install could not
