@@ -51,8 +51,7 @@
  * Local play's address rules at the end of the file (nk_relay_parse_ipv4,
  * nk_relay_parse_ipv4_prefix, nk_relay_lan_address_ok, nk_relay_lan_peer_ok and
  * nk_relay_lan_join_ok; #4085, 2026-12-16) are this project's own: the player, the launcher and the
- * runtime check a Local play address with the same code the host does. So is Nakagawa's mark
- * (nk_relay_name_has_mark, nk_relay_name_add_mark and nk_relay_name_remove_mark; #5842, 2026-12-23). */
+ * runtime check a Local play address with the same code the host does. */
 
 #include "nk_adhoc_relay.h"
 
@@ -115,6 +114,7 @@ bool nk_relay_nickname_field_ok(const uint8_t field[NK_RELAY_NICKNAME_LEN]) {
     return field != NULL && field[0] != 0u;
 }
 
+/* Nakagawa's mark on the name (#5842, 2026-12-23): this project's own, no part of PPSSPP's checks. */
 bool nk_relay_name_has_mark(const char *name, size_t len) {
     return name != NULL && len > NK_RELAY_NAME_MARK_LEN && len <= NK_RELAY_MARKED_NAME_MAX &&
            name[len - 1u] == ' ' && name[len - 2u] == ' ';

@@ -846,8 +846,8 @@ static void parse_lobby_rx(NkAdhocRelayClient *c) {
         }
         chan_consume_rx(&c->lobby, (size_t)used);
         if (ev.kind == NK_LOBBY_CONNECT_BSSID) c->in_group = 1;
-        if (ev.kind == NK_LOBBY_CONNECT && c->name_mark) nk_relay_name_remove_mark(ev.nickname);
         if (ev.kind == NK_LOBBY_SCAN_COMPLETE) c->scanning = 0;
+        if (ev.kind == NK_LOBBY_CONNECT && c->name_mark) nk_relay_name_remove_mark(ev.nickname);
         if (ev.kind != NK_LOBBY_CHAT) queue_lobby_event(c, &ev);
     }
 }
@@ -1538,10 +1538,6 @@ void nk_relay_client_destroy(NkAdhocRelayClient *client) {
     free(client);
 }
 
-void nk_relay_client_set_name_mark(NkAdhocRelayClient *client, bool on) {
-    if (client) client->name_mark = on;
-}
-
 NkAdhocTransport *nk_relay_client_transport(NkAdhocRelayClient *client) {
     return client ? &client->base : NULL;
 }
@@ -1570,6 +1566,10 @@ void nk_relay_client_shutdown(NkAdhocRelayClient *client, const char *reason) {
 
 bool nk_relay_client_is_shut_down(const NkAdhocRelayClient *client) {
     return client && client->shut_down;
+}
+
+void nk_relay_client_set_name_mark(NkAdhocRelayClient *client, bool on) {
+    if (client) client->name_mark = on;
 }
 
 const char *nk_relay_client_last_error(const NkAdhocRelayClient *client) {

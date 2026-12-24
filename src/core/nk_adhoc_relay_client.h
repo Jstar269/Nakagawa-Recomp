@@ -27,11 +27,6 @@ typedef struct NkAdhocRelayConfig {
 NkAdhocRelayClient *nk_relay_client_create(const NkAdhocRelayConfig *cfg);
 void nk_relay_client_destroy(NkAdhocRelayClient *client);
 
-/* Online play only (#5842): with the mark on, later logins send the nickname with Nakagawa's mark
- * (nk_adhoc_relay.h), and the mark is taken off the names of the players the server reports. Off,
- * as a new client is, both pass as they are. */
-void nk_relay_client_set_name_mark(NkAdhocRelayClient *client, bool on);
-
 NkAdhocTransport *nk_relay_client_transport(NkAdhocRelayClient *client);
 bool nk_relay_client_lobby_connected(const NkAdhocRelayClient *client);
 bool nk_relay_client_lobby_dead(const NkAdhocRelayClient *client);
@@ -41,6 +36,11 @@ const char *nk_relay_client_last_error(const NkAdhocRelayClient *client);
  * the user turns Online play off while a game runs (#1139). */
 void nk_relay_client_shutdown(NkAdhocRelayClient *client, const char *reason);
 bool nk_relay_client_is_shut_down(const NkAdhocRelayClient *client);
+
+/* Online play only (#5842): with the mark on, later logins send the nickname with Nakagawa's mark
+ * (nk_adhoc_relay.h), and the mark is taken off the names of the players the server reports. Off,
+ * as a new client is, both pass as they are. */
+void nk_relay_client_set_name_mark(NkAdhocRelayClient *client, bool on);
 
 typedef bool (*NkRelayTestResolveFn)(const char *host, uint8_t out_ipv4[4], void *ctx);
 void nk_relay_client_set_resolve_hook_for_test(NkRelayTestResolveFn fn, void *ctx);

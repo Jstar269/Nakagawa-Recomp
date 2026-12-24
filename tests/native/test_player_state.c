@@ -33837,9 +33837,10 @@ int main(int argc, char **argv) {
         snprintf(applied.online_play_consent, sizeof(applied.online_play_consent), "%s", "socom.cc");
         applied.online_play_port_offset = 12345u;
         player_app_apply_settings_to_session(&applied, &cfg);
-        assert(cfg.online_play == true && cfg.online_play_name_mark);
+        assert(cfg.online_play == true);
         assert(strcmp(cfg.online_play_server, "socom.cc") == 0);
         assert(cfg.online_play_port_offset == 12345u);
+        assert(cfg.online_play_name_mark);   /* the card names it (#5842) */
         applied.online_play_port_offset = 70000u;
         player_app_apply_settings_to_session(&applied, &cfg);
         assert(cfg.online_play_port_offset == NK_RELAY_PORT_OFFSET);
@@ -33870,6 +33871,7 @@ int main(int argc, char **argv) {
             player_app_apply_settings_to_session(&applied, &cfg);
             assert(cfg.online_play && strcmp(cfg.online_play_server, "192.168.1.20") == 0);
             assert(strcmp(cfg.local_play_host, "192.168.1.20/24") == 0);
+            assert(!cfg.online_play_name_mark);   /* Local play sends the plain name (#5842) */
             assert(cfg.online_play_port_offset == NK_RELAY_PORT_OFFSET);
             snprintf(applied.local_play_address, sizeof(applied.local_play_address), "%s",
                      "10.0.0.7");
@@ -33878,6 +33880,7 @@ int main(int argc, char **argv) {
             player_app_apply_settings_to_session(&applied, &cfg);
             assert(cfg.online_play && strcmp(cfg.online_play_server, "10.0.0.7") == 0);
             assert(cfg.local_play_host[0] == '\0');                 /* joining: nothing listens */
+            assert(!cfg.online_play_name_mark);   /* Local play sends the plain name (#5842) */
             /* An address Local play refuses never reaches the game, consented or not. */
             static const char *const refused[] = {"8.8.8.8", "127.0.0.1", "127.0.0.1/8",
                                                   "192.168.1.0/24", "192.168.1.255/24",
