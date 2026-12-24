@@ -21848,34 +21848,6 @@ static void dialog_render_drain_keys(void) {
     gui_dialog_render_test_keys();
 }
 
-/* Fixed metrics keep the test independent of font files. Supply a real coverage
- * bitmap so the Vulkan backend has glyph quads to record. */
-static int s_msg_render_enqueue_return;
-static bool dialog_render_raster(void *user, int font, int px, uint32_t glyph,
-                                 NkUiGlyphBitmap *out) {
-    static const uint8_t coverage[6] = {255, 255, 255, 255, 255, 255};
-    (void)user;
-    (void)font;
-    (void)px;
-    if (s_msg_render_enqueue_return) {
-        s_msg_render_enqueue_return = 0;
-        dialog_render_key(SDLK_RETURN);
-    }
-    if (glyph == ' ') return false;
-    *out = (NkUiGlyphBitmap){
-        .pixels = coverage, .width = 2, .height = 3, .pitch = 2, .bearing_y = 3,
-    };
-    return true;
-}
-
-/* A text engine that can rasterise the question mark alone (#3507 review): the confirmation
- * draws one glyph of its question and none of the save's title or the Yes and No labels. */
-static bool dialog_render_raster_question_mark(void *user, int font, int px, uint32_t glyph,
-                                               NkUiGlyphBitmap *out) {
-    if (glyph != '?') return false;
-    return dialog_render_raster(user, font, px, glyph, out);
-}
-
 /* An ordinary question and a save list after a message, both shown and answered by the person. */
 static void dialog_render_ordinary(CpuState *cpu, const uint32_t *pixels, const char *after) {
     static const char root[] = HLE_BUILD_ROOT "/hle_dialog_after_long";
@@ -21964,6 +21936,34 @@ static void dialog_render_long_messages(CpuState *cpu, const uint32_t *pixels) {
         dialog_render_ordinary(cpu, pixels, what);
     }
     SDL_free(windows);
+}
+
+/* Fixed metrics keep the test independent of font files. Supply a real coverage
+ * bitmap so the Vulkan backend has glyph quads to record. */
+static int s_msg_render_enqueue_return;
+static bool dialog_render_raster(void *user, int font, int px, uint32_t glyph,
+                                 NkUiGlyphBitmap *out) {
+    static const uint8_t coverage[6] = {255, 255, 255, 255, 255, 255};
+    (void)user;
+    (void)font;
+    (void)px;
+    if (s_msg_render_enqueue_return) {
+        s_msg_render_enqueue_return = 0;
+        dialog_render_key(SDLK_RETURN);
+    }
+    if (glyph == ' ') return false;
+    *out = (NkUiGlyphBitmap){
+        .pixels = coverage, .width = 2, .height = 3, .pitch = 2, .bearing_y = 3,
+    };
+    return true;
+}
+
+/* A text engine that can rasterise the question mark alone (#3507 review): the confirmation
+ * draws one glyph of its question and none of the save's title or the Yes and No labels. */
+static bool dialog_render_raster_question_mark(void *user, int font, int px, uint32_t glyph,
+                                               NkUiGlyphBitmap *out) {
+    if (glyph != '?') return false;
+    return dialog_render_raster(user, font, px, glyph, out);
 }
 
 /* Use the actual queue and present path, including input polled by the first present and
