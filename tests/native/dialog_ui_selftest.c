@@ -211,6 +211,121 @@ static void test_list_pad(void) {
     CHECK(savelist_overlay_result(&l, &row) == 2, "pad: a fresh Circle cancels");
 }
 
+/* A finger's taps and drags, as the window hands them over with the question they were made on
+ * (#5933). Each acts once: the same tap again is for a question that is gone. */
+static void test_touch(void) {
+    static SaveListEntry many[20];
+    char name[SAVELIST_NAME_MAX] = "";
+    sr_msgdialog_overlay_set_host(1);
+    sr_dialog_ui_reset_draw_failed();
+    CHECK(sr_dialog_ui_question() == 0u, "touch: no question while nothing waits");
+
+    /* Yes and No, from either default. */
+    for (int k = 0; k < 4; k++) {
+        const int target = k & 1;                          /* DIALOG_TAP_YES or DIALOG_TAP_NO */
+        CHECK(sr_dialog_ui_msg_open(units("Overwrite?"), 0, 0u, k & 2 ? 0x110u : 0x10u, 1) == 1,
+              "touch: the question opens");
+        const uint64_t q = sr_dialog_ui_question();
+        sr_dialog_ui_tap(q, target);
+        CHECK(sr_msgdialog_overlay_active(), "touch: a tap before the first draw answers nothing");
+        sr_dialog_ui_drawn(1);
+        sr_dialog_ui_tap(q, DIALOG_TAP_NONE);
+        sr_dialog_ui_tap(q, DIALOG_TAP_ROW);
+        sr_dialog_ui_tap(q - 1u, target);
+        CHECK(sr_msgdialog_overlay_active(), "touch: no button, a row or an old question answers nothing");
+        sr_dialog_ui_tap(q, target);
+        CHECK(sr_msgdialog_overlay_poll() == target + 1, "touch: the button tapped is the answer");
+        sr_dialog_ui_tap(q, target);
+        CHECK(sr_dialog_ui_msg_open(units("Next?"), 0, 0u, 0x10u, 0) == 1, "touch: the next question opens");
+        sr_dialog_ui_drawn(1);
+        sr_dialog_ui_tap(q, target);
+        CHECK(sr_msgdialog_overlay_active() && sr_dialog_ui_question() != q,
+              "touch: the last question's tap does not answer the next one");
+        sr_msgdialog_overlay_abandon();
+    }
+
+    /* OK alone: only OK can be tapped. */
+    CHECK(sr_dialog_ui_msg_open(units("Saved."), 0, 0u, 0u, 0) == 1, "touch: a message opens");
+    sr_dialog_ui_drawn(1);
+    sr_dialog_ui_tap(sr_dialog_ui_question(), DIALOG_TAP_NO);
+    CHECK(sr_msgdialog_overlay_active(), "touch: a message with OK alone has no second button");
+    sr_dialog_ui_tap(sr_dialog_ui_question(), DIALOG_TAP_YES);
+    CHECK(sr_msgdialog_overlay_poll() == 1, "touch: a tap on OK closes the message");
+
+    /* The third save of a list, once. */
+    CHECK(sr_savelist_overlay_open_request(SAVELIST_MODE_LOAD, s_rows, 3, 0) == 1, "touch: a list opens");
+    uint64_t list = sr_dialog_ui_question();
+    sr_dialog_ui_drawn(1);
+    sr_dialog_ui_tap(list, DIALOG_TAP_YES);
+    sr_dialog_ui_tap(list, DIALOG_TAP_ROW + 3);
+    CHECK(sr_savelist_overlay_active(), "touch: a button or a row past the end chooses nothing");
+    sr_dialog_ui_tap(list, DIALOG_TAP_ROW + 2);
+    sr_dialog_ui_tap(list, DIALOG_TAP_ROW + 1);
+    CHECK(sr_savelist_overlay_poll(name, sizeof name) == 1 && strcmp(name, "SLOT3") == 0,
+          "touch: the third save tapped is the one loaded");
+
+    /* Overwrite and Delete ask, and their Yes counts only once the question was drawn. */
+    for (int k = 0; k < 2; k++) {
+        CHECK(sr_savelist_overlay_open_request(k ? SAVELIST_MODE_DELETE : SAVELIST_MODE_SAVE, s_rows, 4, 0) == 1,
+              "touch: a list that asks opens");
+        list = sr_dialog_ui_question();
+        sr_dialog_ui_drawn(1);
+        sr_dialog_ui_tap(list, DIALOG_TAP_ROW + 2);
+        const uint64_t ask = sr_dialog_ui_question();
+        CHECK(sr_savelist_overlay_view()->status == SAVELIST_OVERLAY_CONFIRM && ask != list,
+              "touch: a tap on a save asks first");
+        sr_dialog_ui_tap(list, DIALOG_TAP_YES);
+        sr_dialog_ui_tap(ask, DIALOG_TAP_YES);
+        CHECK(sr_savelist_overlay_view()->status == SAVELIST_OVERLAY_CONFIRM &&
+                  sr_savelist_overlay_view()->confirm.cursor == 1,
+              "touch: Yes before the question was drawn does nothing");
+        sr_dialog_ui_drawn(1);
+        sr_dialog_ui_tap(ask, DIALOG_TAP_NO);
+        CHECK(sr_savelist_overlay_view()->status == SAVELIST_OVERLAY_OPEN &&
+                  sr_savelist_overlay_view()->cursor == 2,
+              "touch: No goes back to the rows");
+        sr_dialog_ui_tap(sr_dialog_ui_question(), DIALOG_TAP_ROW + 2);
+        sr_dialog_ui_drawn(1);
+        sr_dialog_ui_tap(sr_dialog_ui_question(), DIALOG_TAP_YES);
+        CHECK(sr_savelist_overlay_poll(name, sizeof name) == 1 && strcmp(name, "SLOT3") == 0,
+              "touch: Yes takes the save tapped");
+    }
+
+    /* Twenty saves: a drag reaches every one, and the cursor stays among the rows shown. */
+    for (int i = 0; i < 20; i++) {
+        snprintf(many[i].name, sizeof many[i].name, "MANY%d", i + 1);
+        many[i].exists = 1;
+    }
+    CHECK(sr_savelist_overlay_open_request(SAVELIST_MODE_SAVE, many, 20, 0) == 1, "touch: a long list opens");
+    list = sr_dialog_ui_question();
+    const SaveListOverlay *l = sr_savelist_overlay_view();
+    sr_dialog_ui_scroll(list + 1u, 5);
+    CHECK(savelist_first_row(l) == 0, "touch: a drag on another question moves nothing");
+    for (int first = 1; first <= 14; first++) {
+        sr_dialog_ui_scroll(list, first);
+        CHECK(savelist_first_row(l) == first && l->cursor == first, "touch: the row dragged to the top is there");
+    }
+    sr_dialog_ui_scroll(list, 99);
+    CHECK(savelist_first_row(l) == 14, "touch: the list stops at its last page");
+    sr_dialog_ui_scroll(list, 3);
+    CHECK(savelist_first_row(l) == 3 && l->cursor == 8, "touch: dragged back, the cursor is on the last row shown");
+    sr_dialog_ui_scroll(list, -4);
+    CHECK(savelist_first_row(l) == 0 && l->cursor == 5, "touch: the list stops at its first row");
+    sr_dialog_ui_scroll(list, 14);
+    sr_dialog_ui_tap(list, DIALOG_TAP_ROW + 19);
+    sr_dialog_ui_drawn(1);
+    sr_dialog_ui_tap(sr_dialog_ui_question(), DIALOG_TAP_NO);
+    CHECK(l->status == SAVELIST_OVERLAY_OPEN && savelist_first_row(l) == 14 && l->cursor == 19,
+          "touch: No comes back to the same rows");
+    sr_dialog_ui_key(MSGDIALOG_KEY_UP);
+    CHECK(l->cursor == 18 && savelist_first_row(l) == 14, "touch: Up moves on from the row last tapped");
+    sr_dialog_ui_scroll(sr_dialog_ui_question(), 0);
+    sr_dialog_ui_key(MSGDIALOG_KEY_DOWN);
+    CHECK(l->cursor == 6 && savelist_first_row(l) == 3, "touch: after a key the rows follow the cursor again");
+    sr_savelist_overlay_abandon();
+    sr_msgdialog_overlay_set_host(0);
+}
+
 static void test_session(void) {
     char name[SAVELIST_NAME_MAX] = "";
     sr_msgdialog_overlay_abandon();
@@ -367,6 +482,7 @@ int main(void) {
     test_list_overwrite_and_delete();
     test_list_open_limits();
     test_list_pad();
+    test_touch();
     test_session();
     printf("dialog-ui-selftest: %d checks, %d failures\n", s_checks, s_failures);
     return s_failures ? 1 : 0;

@@ -78,6 +78,8 @@ typedef struct {
      * keys reach them through the session API, as they reach the keyboard. */
     const MsgDialogOverlay *dialog;
     const SaveListOverlay *save_list;
+    DialogHitMap *dialog_hits;           /* optional output of ace_ui_record, in target pixels:
+                                          * empty unless the dialog drew; the caller names the question */
     /* The render notice (gui.c, #2151), in any mode: a heading, what happened in words and how
      * to hide it, in one chip at the bottom left that does not fade. It steps aside while the
      * keyboard is open. NULL or empty words show nothing. */
@@ -141,6 +143,10 @@ void ace_ui_viewport(const AceUiFrame *frame, NkUiViewport *out);
 void ace_ui_layout(NkUi *ui, const AceUiFrame *frame);
 /* The visible key caps of a completed layout, clipped to the target. */
 void ace_ui_keyboard_hits(OskHitMap *hits, const NkUiDrawList *list, int width, int height);
+
+/* The same for an open dialog: its buttons, or the rows shown of `rows` when its list is open. */
+void ace_ui_dialog_hits(DialogHitMap *hits, const NkUiDrawList *list, int width, int height,
+                        const SaveListOverlay *rows);
 
 /* The touch pad's shapes for `view`, in the image's pixels (CPU only; ace_ui_layout draws them
  * over the whole image). Shape i below NK_TOUCH_ZONE_COUNT is zone i's ground: its disc or its
@@ -222,7 +228,7 @@ size_t ace_ui_touch_pad_shapes(const NkTouchPadView *view, NkUiShape *out, size_
 #define ACE_UI_ID_TOUCH_PAD_LABEL ACE_UI_ID(0x610u) /* + 4 * zone: its layer, box and words */
 /* The message wraps to at most this many lines; more ends in an ellipsis. */
 #define ACE_UI_DIALOG_LINES 10
-/* The list shows at most this many rows at once and scrolls to keep the cursor in view. */
-#define ACE_UI_SAVE_LIST_ROWS 6
+/* The list shows at most this many rows at once (savelist_first_row picks the top one). */
+#define ACE_UI_SAVE_LIST_ROWS SAVELIST_PAGE_ROWS
 
 #endif /* SR_ACE_UI_H */

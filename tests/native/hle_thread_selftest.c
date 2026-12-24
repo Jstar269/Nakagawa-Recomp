@@ -21739,6 +21739,7 @@ void gui_dialog_render_test_keys(void);
 void gui_dialog_render_test_stop(void);
 void ace_ui_test_scrim_only(int enabled);
 void sdl3vk_dialog_test_fail_submit(void);
+int sdl3vk_dialog_test_point(int target, float *x, float *y);
 
 static void dialog_render_key(SDL_Keycode key) {
     SDL_Event ev = {0};
@@ -21841,6 +21842,98 @@ static int test_message_dialog_renderer(const char *which) {
     gui_dialog_render_test_stop();
     sdl3vk_shutdown();
     fprintf(stderr, "dialog-renderer %s: %d checks, %d failures\n", which, s_checks, s_failures);
+    return s_failures ? 1 : 0;
+}
+
+static void dialog_render_finger(SDL_EventType type, float x, float y) {
+    SDL_Event ev = {0};
+    ev.type = type;
+    ev.tfinger.touchID = 1;
+    ev.tfinger.fingerID = 1;
+    ev.tfinger.x = x;
+    ev.tfinger.y = y;
+    expect(SDL_PushEvent(&ev), "renderer touch: finger queued");
+}
+
+/* A save deleted with one finger (#5933), from SDL's events over what the presenter drew to the
+ * Memory Stick: the third save of three, No, the save again, then Yes. A finger that was down on
+ * the spot before its question came up answers nothing. */
+static int test_dialog_touch_renderer(void) {
+    static const char root[] = HLE_BUILD_ROOT "/hle_dialog_touch";
+    static const char *const listed[] = { "SLOT1", "SLOT2", "SLOT3", NULL };
+    static uint32_t pixels[480u * 272u];
+    if (!sdl3vk_init("Synthetic dialog by touch")) {
+        fprintf(stderr, "SKIP dialog touch: SDL3/Vulkan window unavailable\n");
+        return 77;
+    }
+    NkUiTextBackend text = nk_ui_text_fixed();
+    text.raster = dialog_render_raster;
+    if (!gui_dialog_render_test_start(&text)) {
+        sdl3vk_shutdown();
+        return 1;
+    }
+    char *old = sdt_root_begin(root);
+    char slot[3][600];
+    for (int i = 0; i < 3; i++) {
+        snprintf(slot[i], sizeof(slot[i]), "%s/PSP/SAVEDATA/NKLIST%s/DATA.BIN", root, listed[i]);
+        expect(sdt_plant_list(root, listed[i], "ONE", (time_t)(1100000000 + i)), "renderer touch: save planted");
+    }
+    CpuState cpu;
+    sr_hle_init();
+    sr_hle_test_register_iofilemgr();
+    sr_hle_test_osk_slot_reset();
+    sr_dialog_ui_reset_draw_failed();
+    s_test_gui_on = 1;
+    s_test_dialog_host = 1;
+    sdt_list(6u /* LISTDELETE */, 1u /* FIRSTLIST */, "", listed);
+    expect(sd_ui_open(&cpu) == 2u && sr_savelist_overlay_active(), "renderer touch: LISTDELETE opens");
+    gui_dialog_render_test_keys();
+    const SaveListOverlay *list = sr_savelist_overlay_view();
+    float x = 0.0f, y = 0.0f, yes_x = 0.0f, yes_y = 0.0f;
+    expect(!sdl3vk_dialog_test_point(DIALOG_TAP_ROW + 2, &x, &y), "renderer touch: nothing to tap before a present");
+    expect(sdl3vk_present_rgba(pixels) == 1 && sdl3vk_dialog_test_point(DIALOG_TAP_ROW + 2, &x, &y),
+           "renderer touch: the presented list has a third row to tap");
+    for (int round = 0; round < 2; round++) {
+        dialog_render_finger(SDL_EVENT_FINGER_DOWN, x, y);
+        dialog_render_drain_keys();
+        expect(list->status == SAVELIST_OVERLAY_OPEN, "renderer touch: a finger down chooses nothing yet");
+        dialog_render_finger(SDL_EVENT_FINGER_UP, x, y);
+        dialog_render_drain_keys();
+        expect(list->status == SAVELIST_OVERLAY_CONFIRM && list->cursor == 2,
+               "renderer touch: the lift asks about the third save");
+        if (round) dialog_render_finger(SDL_EVENT_FINGER_DOWN, yes_x, yes_y);
+        expect(sdl3vk_present_rgba(pixels) == 1 && sdl3vk_dialog_test_point(DIALOG_TAP_YES, &yes_x, &yes_y),
+               "renderer touch: the presented question has a Yes to tap");
+        if (round) {
+            dialog_render_finger(SDL_EVENT_FINGER_UP, yes_x, yes_y);
+            dialog_render_drain_keys();
+            expect(list->status == SAVELIST_OVERLAY_CONFIRM,
+                   "renderer touch: a finger down before the question was shown answers nothing");
+            break;
+        }
+        float no_x = 0.0f, no_y = 0.0f;
+        expect(sdl3vk_dialog_test_point(DIALOG_TAP_NO, &no_x, &no_y), "renderer touch: and a No");
+        dialog_render_finger(SDL_EVENT_FINGER_DOWN, no_x, no_y);
+        dialog_render_finger(SDL_EVENT_FINGER_UP, no_x, no_y);
+        dialog_render_drain_keys();
+        expect(list->status == SAVELIST_OVERLAY_OPEN && nk_platform_file_exists(slot[2]),
+               "renderer touch: No goes back to the saves");
+        expect(sdl3vk_present_rgba(pixels) == 1, "renderer touch: the saves are shown again");
+    }
+    dialog_render_finger(SDL_EVENT_FINGER_DOWN, yes_x, yes_y);
+    dialog_render_finger(SDL_EVENT_FINGER_UP, yes_x, yes_y);
+    dialog_render_drain_keys();
+    expect(!sr_dialog_ui_active(), "renderer touch: Yes takes the choice");
+    expect(sd_ui_frame(&cpu, 0u) == 2u && sd_ui_frame(&cpu, 0u) == 3u && MEM_R32(SDT_PARAM + 0x1cu) == 0u,
+           "renderer touch: following Updates finish");
+    expect(nk_platform_file_exists(slot[0]) && nk_platform_file_exists(slot[1]) &&
+               !nk_platform_file_exists(slot[2]),
+           "renderer touch: the third save is gone, and only that one");
+    sr_hle_test_osk_slot_reset();
+    sdt_root_end(root, old);
+    gui_dialog_render_test_stop();
+    sdl3vk_shutdown();
+    fprintf(stderr, "dialog-renderer touch: %d checks, %d failures\n", s_checks, s_failures);
     return s_failures ? 1 : 0;
 }
 
@@ -84602,7 +84695,8 @@ static int hle_selftest_main(int argc, char **argv) {
 
 #ifdef SR_GUI_DIALOG_RENDER_SELFTEST
     if (argc == 3 && strcmp(argv[1], "--dialog-renderer") == 0) {
-        const int result = strncmp(argv[2], "msg-", 4) == 0 ? test_message_dialog_renderer(argv[2])
+        const int result = strcmp(argv[2], "touch") == 0 ? test_dialog_touch_renderer()
+                         : strncmp(argv[2], "msg-", 4) == 0 ? test_message_dialog_renderer(argv[2])
                                                           : test_dialog_renderer(argv[2]);
         free(g_mem_base);
         return result;

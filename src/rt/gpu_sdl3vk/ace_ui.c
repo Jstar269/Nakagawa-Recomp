@@ -683,7 +683,7 @@ static const char *save_list_title(const SaveListEntry *e) {
 }
 
 /* The save list: what choosing a row does, where the cursor is among the rows, the rows around
- * the cursor (ACE_UI_SAVE_LIST_ROWS at most; the window follows the cursor) and the controls. */
+ * the cursor (ACE_UI_SAVE_LIST_ROWS at most; they follow the cursor or a finger) and the controls. */
 static void save_list_layout(NkUi *ui, const NkUiTheme *theme, const SaveListOverlay *l,
                              float logical_w, int high_contrast) {
     static const char *const heads[] = { "Load save data", "Save data", "Delete save data" };
@@ -701,9 +701,7 @@ static void save_list_layout(NkUi *ui, const NkUiTheme *theme, const SaveListOve
     count_style.wrap = false;
     nk_ui_text(ui, ACE_UI_ID_SAVE_LIST_COUNT, one_line(ui, count), &count_style);
 
-    int first = l->cursor - ACE_UI_SAVE_LIST_ROWS / 2;
-    if (first > l->count - ACE_UI_SAVE_LIST_ROWS) first = l->count - ACE_UI_SAVE_LIST_ROWS;
-    if (first < 0) first = 0;
+    const int first = savelist_first_row(l);
     for (int shown = 0; shown < ACE_UI_SAVE_LIST_ROWS && first + shown < l->count; shown++) {
         const SaveListEntry *e = &l->rows[first + shown];
         const int at_cursor = first + shown == l->cursor;
@@ -1420,7 +1418,18 @@ static void dialog_track(const AceUiFrame *f, NkUiVkTrack *track) {
 
 /* Each command's clip is its bounds intersected with all enclosing scissors,
  * already in device pixels. Clamp it to the framebuffer as the Vulkan pass does.
- * Only the cap fills count, never their labels, borders or padded containers. */
+ * Returns 0 when nothing of it is left. */
+static int hit_rect(const NkUiDrawCmd *c, int width, int height, int r[4]) {
+    const int x0 = c->clip[0] < 0 ? 0 : c->clip[0];
+    const int y0 = c->clip[1] < 0 ? 0 : c->clip[1];
+    const int x1 = c->clip[2] > width ? width : c->clip[2];
+    const int y1 = c->clip[3] > height ? height : c->clip[3];
+    if (x0 >= x1 || y0 >= y1) return 0;
+    r[0] = x0; r[1] = y0; r[2] = x1; r[3] = y1;
+    return 1;
+}
+
+/* Only the cap fills count, never their labels, borders or padded containers. */
 void ace_ui_keyboard_hits(OskHitMap *hits, const NkUiDrawList *list, int width, int height) {
     memset(hits, 0, sizeof(*hits));
     for (uint32_t i = 0; i < list->ncmd; i++) {
@@ -1429,19 +1438,34 @@ void ace_ui_keyboard_hits(OskHitMap *hits, const NkUiDrawList *list, int width, 
             continue;
         const uint32_t offset = c->element_id - ACE_UI_ID_KEYBOARD_KEYS;
         if (offset >= 2u * OSK_OVERLAY_CELLS || (offset & 1u)) continue;
-        const int x0 = c->clip[0] < 0 ? 0 : c->clip[0];
-        const int y0 = c->clip[1] < 0 ? 0 : c->clip[1];
-        const int x1 = c->clip[2] > width ? width : c->clip[2];
-        const int y1 = c->clip[3] > height ? height : c->clip[3];
-        if (x0 >= x1 || y0 >= y1) continue;
-        int *r = hits->cell[offset / 2u];
-        r[0] = x0; r[1] = y0; r[2] = x1; r[3] = y1;
+        (void)hit_rect(c, width, height, hits->cell[offset / 2u]);
+    }
+}
+
+/* The fills of the buttons and the rows, never their labels or borders. */
+void ace_ui_dialog_hits(DialogHitMap *hits, const NkUiDrawList *list, int width, int height,
+                        const SaveListOverlay *rows) {
+    memset(hits, 0, sizeof(*hits));
+    if (rows && rows->status == SAVELIST_OVERLAY_OPEN) {
+        hits->rows = rows->count;
+        hits->first = savelist_first_row(rows);
+    }
+    for (uint32_t i = 0; i < list->ncmd; i++) {
+        const NkUiDrawCmd *c = &list->cmd[i];
+        if (c->kind != NK_UI_DRAW_RECTANGLE || !c->count) continue;
+        for (int b = 0; b < 2; b++)
+            if (c->element_id == ACE_UI_ID_DIALOG_BUTTON + (NkUiId)(2 * b))
+                (void)hit_rect(c, width, height, hits->button[b]);
+        for (int r = 0; r < SAVELIST_PAGE_ROWS; r++)
+            if (c->element_id == ACE_UI_ID_SAVE_LIST_ROWS + (NkUiId)(4 * r))
+                (void)hit_rect(c, width, height, hits->row[r]);
     }
 }
 
 int ace_ui_record(AceUi *ui, const AceUiTarget *t, const AceUiFrame *f,
                   int *dialog_drawn, int *notice_drawn) {
     if (f && f->keyboard_hits) memset(f->keyboard_hits, 0, sizeof(*f->keyboard_hits));
+    if (f && f->dialog_hits) memset(f->dialog_hits, 0, sizeof(*f->dialog_hits));
     if (dialog_drawn) *dialog_drawn = 0;
     if (notice_drawn) *notice_drawn = 0;
     if (!ui || !t || !t->cmd || !f || !ace_ui_frame_wants(f)) return 0;
@@ -1498,6 +1522,10 @@ int ace_ui_record(AceUi *ui, const AceUiTarget *t, const AceUiFrame *f,
         *dialog_drawn = !track_notice && result.tracked &&
                        (message_complete || !dialog_open(f) || !f->dialog->yesno);
     }
+    /* Nothing can be tapped on a dialog that did not draw whole. */
+    if (f->dialog_hits && dialog_drawn && *dialog_drawn)
+        ace_ui_dialog_hits(f->dialog_hits, list, frame.pixel_w, frame.pixel_h,
+                           dialog_open(f) ? NULL : f->save_list);
     if (notice_drawn) *notice_drawn = track_notice && result.tracked;
     return result.any;
 }

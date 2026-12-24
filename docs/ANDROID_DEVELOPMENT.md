@@ -72,6 +72,7 @@ title screen measured ran at about 12 frames per second; gameplay speed remains 
    The touch pad hides as long as a game controller recognized by the runtime is connected, even when you are
    not pressing its buttons. In **Settings → Controls**, set **On-screen touch pad** to **Off** to hide it
    and stop its buttons from responding to touch, for all games or just the game whose mapping you're editing.
+   When a game asks a question or shows its saves, tap the answer or the save. Drag a long list to see the rest.
    To pause, tap the two bars between L and R. Android’s **Back** button or gesture
    also opens the pause menu if it reaches the game. If Back dismisses a keyboard first, use Back again
    after the keyboard closes. A controller's **Guide** button also opens the menu if Android delivers it to

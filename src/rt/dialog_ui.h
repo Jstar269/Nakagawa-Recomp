@@ -62,6 +62,7 @@ static inline int dialog_ui_wanted(const char *setting, int interactive, int win
 #define SAVELIST_NAME_MAX  24    /* a saveName is at most 20 bytes */
 #define SAVELIST_TITLE_MAX 128   /* PARAM.SFO SAVEDATA_TITLE: UTF-8, NUL-terminated */
 #define SAVELIST_WHEN_MAX  20    /* "2026-11-30 21:05" */
+#define SAVELIST_PAGE_ROWS 6     /* the window shows at most this many rows at once */
 
 typedef enum {
     SAVELIST_MODE_LOAD,     /* LISTLOAD: Cross loads the row */
@@ -89,6 +90,8 @@ typedef struct {
     SaveListMode   mode;
     int            count;                      /* rows in use */
     int            cursor;                     /* the highlighted row */
+    int            scrolled;                   /* a finger put `first` on top (savelist_overlay_scroll) */
+    int            first;                      /* the top row while scrolled */
     SaveListEntry  rows[SAVELIST_ROWS_MAX];
     MsgDialogOverlay confirm;                  /* open while status is CONFIRM */
     uint32_t       pad_prev;                   /* scripted pad bits seen by the last feed */
@@ -107,12 +110,49 @@ void savelist_overlay_open(SaveListOverlay *l, SaveListMode mode, const SaveList
  * question, which returns to the rows. */
 int savelist_overlay_press(SaveListOverlay *l, MsgDialogKey key);
 
+/* The top row of the rows shown: the one a finger scrolled to, else the one that keeps the cursor
+ * in the middle, always within the list. Inline, as dialog_ui_wanted is. */
+static inline int savelist_first_row(const SaveListOverlay *l) {
+    int first = l->scrolled ? l->first : l->cursor - SAVELIST_PAGE_ROWS / 2;
+    if (first > l->count - SAVELIST_PAGE_ROWS) first = l->count - SAVELIST_PAGE_ROWS;
+    return first < 0 ? 0 : first;
+}
+
+/* Put row `first` on top (clamped to the list), as a finger drags it. The cursor moves only as far
+ * as it must to stay among the rows shown, so Cross never takes a row nobody sees. Up and Down
+ * let the rows follow the cursor again. */
+void savelist_overlay_scroll(SaveListOverlay *l, int first);
+
 /* Feed the pad every vblank, as msgdialog_overlay_pad: every rising edge applies one key. */
 void savelist_overlay_pad(SaveListOverlay *l, uint32_t scripted, uint32_t pulses);
 
 /* 0 while the request is not settled; 1 when a row was chosen (its index in *row when row is
  * not NULL); 2 when the person cancelled. */
 int savelist_overlay_result(const SaveListOverlay *l, int *row);
+
+/* ---- touch: what a finger can tap ---------------------------------------------------------- */
+
+/* A tap's target: a button of a question or message, or DIALOG_TAP_ROW + the row in the list. */
+enum { DIALOG_TAP_NONE = -1, DIALOG_TAP_YES = 0 /* or OK */, DIALOG_TAP_NO = 1, DIALOG_TAP_ROW = 2 };
+
+/* Where a drawn frame put them, in the pixels of the image it was drawn on (ace_ui_dialog_hits):
+ * left, top, exclusive right, exclusive bottom. A zero rectangle is empty. */
+typedef struct DialogHitMap {
+    uint64_t question;                 /* sr_dialog_ui_question of the frame; 0 for no dialog */
+    int rows;                          /* rows in the whole list; 0 when no list is shown */
+    int first;                         /* the row row[0] shows */
+    int button[2][4];                  /* Yes or OK, No */
+    int row[SAVELIST_PAGE_ROWS][4];
+} DialogHitMap;
+
+static inline int dialog_hit_target(const DialogHitMap *h, double x, double y) {
+    for (int i = 0; i < 2 + SAVELIST_PAGE_ROWS; i++) {
+        const int *r = i < 2 ? h->button[i] : h->row[i - 2];
+        if (x >= r[0] && x < r[2] && y >= r[1] && y < r[3])
+            return i < 2 ? i : DIALOG_TAP_ROW + h->first + i - 2;
+    }
+    return DIALOG_TAP_NONE;
+}
 
 /* ---- session API: the process-wide dialogs ----------------------------------------------- */
 
@@ -150,6 +190,19 @@ int sr_dialog_ui_msg_awaiting_draw(void);
  * not, so both sessions keep their held state current. */
 void sr_dialog_ui_pad(uint32_t scripted, uint32_t pulses);
 void sr_dialog_ui_key(MsgDialogKey key);
+
+/* Which question the person is looking at: a number that changes with every dialog, and each time
+ * the save list asks about a row or goes back to its rows. 0 while nothing waits. A touch carries
+ * the number of the frame it was made on, so one meant for an earlier picture does nothing. */
+uint64_t sr_dialog_ui_question(void);
+
+/* A finger tapped `target` (DIALOG_TAP_*) on `question`: a button gives that answer, a row is
+ * chosen as Cross chooses it, so a save that would be overwritten or deleted is still asked about.
+ * Like a key, it answers nothing before the question was presented. */
+void sr_dialog_ui_tap(uint64_t question, int target);
+
+/* A finger dragged the save list of `question` until row `first` is on top. */
+void sr_dialog_ui_scroll(uint64_t question, int first);
 
 /* Report whether a present drew and presented the open dialog (f.dialog or f.save_list in gui.c,
  * ace_ui_record + sdl3vk present; #3507). On a failed draw (drawn == 0): abandons any open message

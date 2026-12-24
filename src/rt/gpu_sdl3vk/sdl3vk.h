@@ -334,6 +334,7 @@ typedef struct {
     int logic_slowed;             /* the HUD is off and the logic has fallen behind: show it */
     unsigned logic_rate;          /* its rate in updates/s */
     struct OskHitMap *keyboard_hits; /* optional output in swapchain pixels */
+    struct DialogHitMap *dialog_hits; /* the same for an open dialog (dialog_ui.h) */
 } Sdl3VkUiPass;
 void sdl3vk_set_ui_pass(int (*pass)(const Sdl3VkUiPass *frame));
 /* Whether the frame reached the presentation engine, and whether the renderer stopped.
@@ -515,14 +516,16 @@ typedef enum {
     SDL3VK_KEY_BACKSPACE,
     SDL3VK_KEY_CELL,       /* the index of a tapped in-window keyboard key */
     SDL3VK_KEY_TEXT,       /* codepoint holds one Unicode character typed */
-    SDL3VK_KEY_DONE        /* the system screen keyboard's Enter (Android's soft keyboard):
+    SDL3VK_KEY_DONE,       /* the system screen keyboard's Enter (Android's soft keyboard):
                             * finish the entry (#4003). A physical Enter stays ENTER. */
+    SDL3VK_KEY_DIALOG_TAP,   /* a finger tapped the target codepoint holds (DIALOG_TAP_*) */
+    SDL3VK_KEY_DIALOG_SCROLL /* a finger dragged the save list: codepoint is its new top row */
 } Sdl3VkKey;
 
 typedef struct {
     int      key;          /* an Sdl3VkKey */
     uint32_t codepoint;    /* Unicode for TEXT, zero-based key index for CELL */
-    uint64_t field;        /* CELL only, identifies the field on screen */
+    uint64_t field;        /* CELL: the field on screen; DIALOG_*: the question on screen */
 } Sdl3VkKeyEvent;
 
 /* Only the OSK interprets the active profile's keyboard bindings as pad actions. */

@@ -1243,6 +1243,8 @@ static void sr_gui_feed_keyboard(void) {
             case SDL3VK_KEY_ENTER:
             case SDL3VK_KEY_DONE:   sr_dialog_ui_key(MSGDIALOG_KEY_SELECT); break;
             case SDL3VK_KEY_ESCAPE: sr_dialog_ui_key(MSGDIALOG_KEY_CANCEL); break;
+            case SDL3VK_KEY_DIALOG_TAP:    sr_dialog_ui_tap(ev[i].field, (int)ev[i].codepoint); break;
+            case SDL3VK_KEY_DIALOG_SCROLL: sr_dialog_ui_scroll(ev[i].field, (int)ev[i].codepoint); break;
             case SDL3VK_KEY_TEXT:
                 if (ev[i].codepoint == 'x' || ev[i].codepoint == 'X')
                     sr_dialog_ui_key(MSGDIALOG_KEY_SELECT);
@@ -1809,6 +1811,7 @@ static int gui_ace_ui_pass(const Sdl3VkUiPass *p) {
      * dialogs, drawn over the frame at the window's resolution, never into it. */
     if (sr_msgdialog_overlay_active()) f.dialog = sr_msgdialog_overlay_view();
     if (sr_savelist_overlay_active()) f.save_list = sr_savelist_overlay_view();
+    f.dialog_hits = p->dialog_hits;
     /* The render notice (#2151), in any mode, until the person hides it. */
     const int keyboard_open = sr_osk_overlay_active() || sr_dialog_ui_active();
     const int render_shown = render_notice_shows(&s_render_notice, keyboard_open);
@@ -1881,6 +1884,8 @@ static int gui_ace_ui_pass(const Sdl3VkUiPass *p) {
         if (f.cheats_marker) sr_cheats_marker_drawn(drawn);
         /* Keep this frame's dialog result until the presenter reports its disposition. */
         s_ui_dialog_drawn = dialog_drawn;
+        if (f.dialog_hits && s_ui_dialog_asked && dialog_drawn)
+            f.dialog_hits->question = sr_dialog_ui_question();
         s_memory_notice.drawn = memory_shown && notice_drawn;
         /* The same for the render notice: the run said at start that it is shown, so it says
          * once when a present could not draw it (#2151). */
@@ -4700,6 +4705,10 @@ void sr_dialog_ui_key(MsgDialogKey key) {
     if (!s_stub_keys_expected || s_stub_dialog_key_count == 8) selftest_unexpected("sr_dialog_ui_key");
     s_stub_dialog_keys[s_stub_dialog_key_count++] = (int)key;
 }
+static int s_stub_dialog_tap, s_stub_dialog_scroll;
+uint64_t sr_dialog_ui_question(void) { return 91u; }
+void sr_dialog_ui_tap(uint64_t question, int target) { assert(question == 91u); s_stub_dialog_tap = target; }
+void sr_dialog_ui_scroll(uint64_t question, int first) { assert(question == 91u); s_stub_dialog_scroll = first; }
 void sr_osk_overlay_key(OskKey key) {
     if (!s_stub_keys_expected || s_stub_osk_key_count == 8) selftest_unexpected("sr_osk_overlay_key");
     s_stub_osk_keys[s_stub_osk_key_count++] = (int)key;
@@ -6345,6 +6354,15 @@ static void selftest_screen_keyboard_enter_finishes(void) {
     assert(s_stub_osk_cell == -1);
     assert(s_stub_osk_key_count == 0 && s_stub_dialog_key_count == 1);
     assert(s_stub_dialog_keys[0] == MSGDIALOG_KEY_SELECT);
+
+    /* A finger's tap and drag reach the dialog with the question they were made on (#5933). */
+    s_stub_dialog_tap = s_stub_dialog_scroll = -1;
+    s_stub_keys[0] = (Sdl3VkKeyEvent){ SDL3VK_KEY_DIALOG_TAP, DIALOG_TAP_ROW + 2, 91 };
+    s_stub_keys[1] = (Sdl3VkKeyEvent){ SDL3VK_KEY_DIALOG_SCROLL, 14u, 91 };
+    s_stub_key_count = 2;
+    sr_gui_feed_keyboard();
+    assert(s_stub_dialog_tap == DIALOG_TAP_ROW + 2 && s_stub_dialog_scroll == 14);
+    assert(s_stub_dialog_key_count == 1);
 
     s_stub_msg_active = 0;
     sr_gui_feed_keyboard();

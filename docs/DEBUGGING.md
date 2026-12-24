@@ -1146,6 +1146,12 @@ for the drawing), and a person answers them:
   whose game gave no save list shows the one save it would act on as its only row, so that
   delete or overwrite is asked about too. The modes that are not list dialogs (`SAVE`,
   `DELETE` and the rest) show nothing and ask nothing, as before.
+- **Touch.** On any touch screen, a tap on Yes, No or OK gives that answer, and one tap on a save
+  chooses it, as a tap opens a game in the launcher; an overwrite or a delete is still asked about.
+  A tap acts as the finger lifts from the thing it went down on, on the picture in the window: a
+  finger that slid off, or was down before that picture, does nothing, and nor does a tap beside. A
+  drag scrolls a list longer than its six rows, and the cursor stays among the rows shown. A mouse
+  click answers nothing.
 - **A choice acts on the list as it was shown.** If the game rewrites its parameter block or
   its save list while the list is open, the dialog finishes cancelled and nothing is loaded,
   saved or deleted; stderr names it. A cancel is always a cancel.

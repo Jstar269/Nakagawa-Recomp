@@ -2725,6 +2725,221 @@ static void touch_test_app_event(SDL_EventType type) {
     SDL_PushEvent(&ev);
 }
 
+/* A game's question and save list by touch (#5933): real SDL finger events over a presented
+ * picture, down to what the queue hands the dialog. A target answers on the lift, once; sliding
+ * off, a tap beside, a finger from before the picture, a second finger, a mouse, a pen and a
+ * scripted run answer nothing; a long list scrolls; a turned or resized window waits for its next
+ * picture. No window is open. */
+static int dialog_touch_keys(const char *what, int key, int value, uint64_t question) {
+    Sdl3VkKeyEvent ev[KEY_QUEUE_CAP];
+    uint8_t lx, ly;
+    const uint32_t seen = mbtn_test_sample(&lx, &ly);
+    const int n = sdl3vk_take_key_events(ev, KEY_QUEUE_CAP);
+    const int want = key != SDL3VK_KEY_NONE;
+    /* A drag queues each row it passes; the last one is where the list ends up. */
+    if (seen == 0u && (key == SDL3VK_KEY_DIALOG_SCROLL ? n >= 1 : n == want) &&
+        (!want || (ev[n - 1].key == key && (int)ev[n - 1].codepoint == value && ev[n - 1].field == question)))
+        return 1;
+    fprintf(stderr, "touch_controls_selftest: %s gave %d events, the last %d/%d on question %u, and pad 0x%x\n",
+            what, n, n ? ev[n - 1].key : 0, n ? (int)ev[n - 1].codepoint : 0,
+            n ? (unsigned)ev[n - 1].field : 0u, seen);
+    return 0;
+}
+
+static int touch_test_dialog(SDL_TouchID screen) {
+    int ok = 1;
+    const int saved_lost = s_surface_lost;
+    const float yes_x = 350.f / 1000, no_x = 650.f / 1000, by = 520.f / 600, beside = 500.f / 1000;
+    DialogHitMap ask = { .question = 7, .button = {{250, 500, 450, 540}, {550, 500, 750, 540}} };
+    DialogHitMap list = { .question = 8, .rows = 20 };
+    for (int i = 0; i < SAVELIST_PAGE_ROWS; i++) {
+        const int r[4] = { 200, 100 + 50 * i, 800, 140 + 50 * i };
+        memcpy(list.row[i], r, sizeof r);
+    }
+#define DOWN(id, x, y) touch_test_finger(SDL_EVENT_FINGER_DOWN, screen, id, x, y)
+#define MOVE(id, x, y) touch_test_finger(SDL_EVENT_FINGER_MOTION, screen, id, x, y)
+#define UP(id, x, y) touch_test_finger(SDL_EVENT_FINGER_UP, screen, id, x, y)
+#define ROW_Y(i) ((120.f + 50.f * (i)) / 600)
+#define NOTHING(what) (ok &= dialog_touch_keys(what, SDL3VK_KEY_NONE, 0, 0))
+#define TAPPED(what, t, q) (ok &= dialog_touch_keys(what, SDL3VK_KEY_DIALOG_TAP, t, q))
+#define SCROLLED(what, r) (ok &= dialog_touch_keys(what, SDL3VK_KEY_DIALOG_SCROLL, r, 8))
+    s_surface_lost = 0;
+    s_dialog_shown.width = 0;
+    sdl3vk_set_text_claim(SDL3VK_TEXT_DIALOG);
+
+    /* Down before the question's first picture, lifted on its Yes. */
+    DOWN(1, yes_x, by);
+    NOTHING("a finger before the question");
+    dialog_presented(&ask, 1000, 600, s_swapchain_gen);
+    UP(1, yes_x, by);
+    NOTHING("the lift of a finger from before the question");
+    /* The same with its down still queued as the picture is shown. */
+    {
+        SDL_Event ev;
+        SDL_zero(ev);
+        ev.type = SDL_EVENT_FINGER_DOWN;
+        ev.common.timestamp = s_dialog_shown.shown_ns - 1u;
+        ev.tfinger.touchID = screen;
+        ev.tfinger.fingerID = 1;
+        ev.tfinger.x = yes_x;
+        ev.tfinger.y = by;
+        SDL_PushEvent(&ev);
+        UP(1, yes_x, by);
+        NOTHING("a queued finger older than the question");
+    }
+
+    DOWN(2, yes_x, by);
+    NOTHING("a finger down on Yes");
+    dialog_presented(&ask, 1000, 600, s_swapchain_gen);      /* the next frame, the same picture */
+    UP(2, yes_x, by);
+    TAPPED("Yes", DIALOG_TAP_YES, 7);
+    NOTHING("Yes, a poll later");
+    DOWN(3, no_x, by);
+    UP(3, no_x, by);
+    TAPPED("No, shorter than one poll", DIALOG_TAP_NO, 7);
+
+    DOWN(4, beside, by);
+    UP(4, beside, by);
+    NOTHING("a tap between Yes and No");
+    DOWN(4, beside, by);
+    UP(4, yes_x, by);
+    NOTHING("a finger that slid onto Yes");
+    DOWN(4, yes_x, by);
+    MOVE(4, beside, by);
+    MOVE(4, yes_x, by);
+    UP(4, yes_x, by);
+    NOTHING("a finger that slid off Yes and back");
+    DOWN(4, yes_x, by);
+    UP(4, no_x, by);
+    NOTHING("a finger that slid from Yes to No");
+    DOWN(4, yes_x, by);
+    touch_test_finger(SDL_EVENT_FINGER_CANCELED, screen, 4, yes_x, by);
+    UP(4, yes_x, by);
+    NOTHING("a cancelled finger");
+    DOWN(4, yes_x, by);
+    touch_test_app_event(SDL_EVENT_WINDOW_FOCUS_LOST);
+    UP(4, yes_x, by);
+    NOTHING("a finger the window lost with the focus");
+    DOWN(5, yes_x, by);
+    DOWN(6, no_x, by);
+    UP(6, no_x, by);
+    UP(5, yes_x, by);
+    TAPPED("the first of two fingers", DIALOG_TAP_YES, 7);
+    touch_test_finger(SDL_EVENT_FINGER_DOWN, SDL_MOUSE_TOUCHID, 7, yes_x, by);
+    touch_test_finger(SDL_EVENT_FINGER_UP, SDL_MOUSE_TOUCHID, 7, yes_x, by);
+    touch_test_finger(SDL_EVENT_FINGER_DOWN, SDL_PEN_TOUCHID, 7, yes_x, by);
+    touch_test_finger(SDL_EVENT_FINGER_UP, SDL_PEN_TOUCHID, 7, yes_x, by);
+    NOTHING("a mouse or a pen");
+    profile_test_setenv("SR_PADSCRIPT", "synthetic_script_active");
+    DOWN(8, yes_x, by);
+    UP(8, yes_x, by);
+    NOTHING("a finger in a scripted run");
+    profile_test_setenv("SR_PADSCRIPT", NULL);
+
+    /* A new question in the same place: the finger was for the last one. */
+    DOWN(9, yes_x, by);
+    NOTHING("a finger on the last question");
+    ask.question = 9;
+    dialog_presented(&ask, 1000, 600, s_swapchain_gen);
+    UP(9, yes_x, by);
+    NOTHING("the lift on the next question");
+    DOWN(9, yes_x, by);
+    UP(9, yes_x, by);
+    TAPPED("a fresh tap on the next question", DIALOG_TAP_YES, 9);
+
+    /* The window was resized, turned or rebuilt, and its next picture is not there yet. */
+    s_dialog_shown.window_w++;
+    DOWN(10, yes_x, by);
+    UP(10, yes_x, by);
+    NOTHING("a tap on a picture of another window size");
+    s_dialog_shown.window_w--;
+    DOWN(10, yes_x, by);
+    NOTHING("a finger before the window turned");
+    s_swapchain_resize_pending = 1;
+    UP(10, yes_x, by);
+    NOTHING("a lift while the window turns");
+    s_swapchain_resize_pending = 0;
+    dialog_presented(&ask, 1000, 600, s_swapchain_gen - 1u);
+    DOWN(10, yes_x, by);
+    UP(10, yes_x, by);
+    NOTHING("a tap on a picture of the last swapchain");
+    {
+        /* Turned, Yes is somewhere else on a picture of another shape. */
+        DialogHitMap tall = { .question = 9, .button = {{100, 700, 280, 750}, {320, 700, 500, 750}} };
+        dialog_presented(&tall, 600, 1000, s_swapchain_gen);
+        DOWN(11, yes_x, by);
+        UP(11, yes_x, by);
+        NOTHING("a tap where Yes was before the turn");
+        DOWN(11, 190.f / 600, 725.f / 1000);
+        UP(11, 190.f / 600, 725.f / 1000);
+        TAPPED("Yes after the turn", DIALOG_TAP_YES, 9);
+    }
+
+    /* The list: the third save, a drag, and the rows shown after it. */
+    dialog_presented(&list, 1000, 600, s_swapchain_gen);
+    DOWN(12, 0.5f, ROW_Y(2));
+    MOVE(12, 0.5f, ROW_Y(2) + 5.f / 600);
+    UP(12, 0.5f, ROW_Y(2) + 5.f / 600);
+    TAPPED("the third save, with a shaking finger", DIALOG_TAP_ROW + 2, 8);
+    DOWN(12, 0.5f, 145.f / 600);
+    UP(12, 0.5f, 145.f / 600);
+    DOWN(12, 0.1f, ROW_Y(2));
+    UP(12, 0.1f, ROW_Y(2));
+    NOTHING("taps between two saves and beside the list");
+    DOWN(13, 0.5f, ROW_Y(4));
+    MOVE(13, 0.5f, ROW_Y(0));
+    SCROLLED("a drag of four rows", 4);
+    list.first = 4;
+    dialog_presented(&list, 1000, 600, s_swapchain_gen);
+    MOVE(13, 0.5f, ROW_Y(-1));
+    SCROLLED("the same drag, a row on", 5);
+    list.first = 5;
+    dialog_presented(&list, 1000, 600, s_swapchain_gen);
+    UP(13, 0.5f, ROW_Y(-1));
+    NOTHING("the lift that ends a drag");
+    for (int k = 0; k < 3; k++) {
+        DOWN(14, 0.5f, ROW_Y(5));
+        MOVE(14, 0.5f, ROW_Y(0));
+        UP(14, 0.5f, ROW_Y(0));
+        if (list.first == 14) {
+            NOTHING("a drag past the end of the list");
+        } else {
+            list.first = list.first + 5 > 14 ? 14 : list.first + 5;
+            SCROLLED("a drag towards the end of the list", list.first);
+        }
+        dialog_presented(&list, 1000, 600, s_swapchain_gen);
+    }
+    DOWN(15, 0.5f, ROW_Y(5));
+    UP(15, 0.5f, ROW_Y(5));
+    TAPPED("the last of twenty saves", DIALOG_TAP_ROW + 19, 8);
+    list.rows = 6;                                 /* a list that fits its page does not scroll */
+    list.first = 0;
+    dialog_presented(&list, 1000, 600, s_swapchain_gen);
+    DOWN(16, 0.5f, ROW_Y(4));
+    UP(16, 0.5f, ROW_Y(0));
+    NOTHING("a drag on a short list");
+
+    /* No dialog in the picture, then none at all: nothing is left for the game either. */
+    DOWN(17, 0.5f, ROW_Y(1));
+    NOTHING("a finger on the list as it closes");
+    dialog_presented(&(DialogHitMap){ .question = 0 }, 1000, 600, s_swapchain_gen);
+    UP(17, 0.5f, ROW_Y(1));
+    DOWN(18, 0.5f, ROW_Y(1));
+    UP(18, 0.5f, ROW_Y(1));
+    NOTHING("a tap where the list was");
+    sdl3vk_set_text_claim(SDL3VK_TEXT_NONE);
+    NOTHING("the game after the list closed");
+    s_surface_lost = saved_lost;
+#undef DOWN
+#undef MOVE
+#undef UP
+#undef ROW_Y
+#undef NOTHING
+#undef TAPPED
+#undef SCROLLED
+    return ok;
+}
+
 static int sdl3vk_touch_controls_selftest(void) {
     int ok = 1;
     if (!SDL_InitSubSystem(SDL_INIT_EVENTS)) {
@@ -3016,6 +3231,12 @@ static int sdl3vk_touch_controls_selftest(void) {
     touch_test_finger(SDL_EVENT_FINGER_UP, screen, 10, cross_x, cross_y);
     touch_test_finger(SDL_EVENT_FINGER_UP, screen, 11, circle_x, circle_y);
     (void)mbtn_test_sample(&lx, &ly);
+
+    /* A question over the touch pad: the pad gets no finger, with it on and with it off. */
+    for (int routed = 0; routed < 2; routed++) {
+        s_touch_routed = routed;
+        TOUCH_CHECK(touch_test_dialog(screen), "a question by touch, with the touch pad %s", routed ? "on" : "off");
+    }
 
     /* Under SR_PADSCRIPT no finger reaches the game: one already down holds nothing, and one
      * going down is neither a press nor held. */

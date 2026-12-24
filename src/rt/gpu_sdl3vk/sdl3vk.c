@@ -25,6 +25,7 @@
 #include "../ace.h"   /* Ace Mode: texture filtering asks for samplerAnisotropy */
 #include "sdl3vk.h"
 #include "../osk_overlay.h"
+#include "../dialog_ui.h"   /* DialogHitMap */
 #include "nk_platform.h"
 #include "../../core/nk_display_size.h"
 #include "../../core/nk_shared_helpers.h"
@@ -3006,6 +3007,153 @@ static void touch_route(const SDL_TouchFingerEvent *t) {
     }
 }
 
+/* ---- a finger on a game's question or save list (#5933) ----------------------------------------
+ * On every platform with a touch screen, whatever the touch pad's setting. As in the launcher, a
+ * tap acts as the finger lifts from the thing it went down on, and one that slid off is no tap.
+ * Dragging a list longer than its page scrolls it. A mouse click is not taken here. */
+
+/* The last presented picture of a dialog. shown_ns is when things were first where they are now:
+ * a finger that went down earlier was aimed at something else, or was there before the question. */
+static struct {
+    DialogHitMap hits;
+    int width, height;            /* the image it was drawn on; width 0: no dialog on screen */
+    int window_w, window_h;       /* the window's pixels at that moment */
+    uint64_t generation;
+    uint64_t shown_ns;
+} s_dialog_shown;
+
+/* The one finger followed: a second one down meanwhile does nothing. */
+static struct {
+    int down, scrolling;
+    SDL_TouchID touch;
+    SDL_FingerID finger;
+    int target;                   /* DIALOG_TAP_*, NONE once it slid off or scrolls */
+    double y;                     /* where it went down, in image pixels */
+    int first, sent;              /* the list's top row then, and the last one asked for */
+    uint64_t question, generation;
+} s_dialog_finger;
+
+static void dialog_window_pixels(int *w, int *h) {
+    *w = *h = 0;
+    if (s_win) (void)SDL_GetWindowSizeInPixels(s_win, w, h);
+}
+
+static void dialog_finger_reset(void) { memset(&s_dialog_finger, 0, sizeof s_dialog_finger); }
+
+/* A picture was presented: what can be tapped on it, or an empty map for no dialog. */
+static void dialog_presented(const DialogHitMap *hits, int width, int height, uint64_t generation) {
+    int ww, wh;
+    if (!hits->question) {
+        s_dialog_shown.width = 0;
+        return;
+    }
+    dialog_window_pixels(&ww, &wh);
+    if (s_dialog_shown.width == width && s_dialog_shown.height == height &&
+        s_dialog_shown.window_w == ww && s_dialog_shown.window_h == wh &&
+        s_dialog_shown.generation == generation && !memcmp(&s_dialog_shown.hits, hits, sizeof *hits))
+        return;
+    s_dialog_shown.hits = *hits;
+    s_dialog_shown.width = width;
+    s_dialog_shown.height = height;
+    s_dialog_shown.window_w = ww;
+    s_dialog_shown.window_h = wh;
+    s_dialog_shown.generation = generation;
+    s_dialog_shown.shown_ns = SDL_GetTicksNS();
+}
+
+/* Whether that picture is what the window shows: not once the window was turned, resized or lost
+ * its surface, until the next present. */
+static int dialog_picture_current(void) {
+    int ww, wh;
+    if (!s_dialog_shown.width || s_dialog_shown.generation != s_swapchain_gen || s_surface_lost ||
+        s_swapchain_resize_pending) return 0;
+    dialog_window_pixels(&ww, &wh);
+    return ww == s_dialog_shown.window_w && wh == s_dialog_shown.window_h;
+}
+
+#ifdef SR_GUI_DIALOG_RENDER_SELFTEST
+/* The middle of a target on the last presented picture, as SDL gives a finger there. */
+int sdl3vk_dialog_test_point(int target, float *x, float *y) {
+    const DialogHitMap *h = &s_dialog_shown.hits;
+    const int row = target - DIALOG_TAP_ROW - h->first;
+    if (!dialog_picture_current() || target < 0 || row >= SAVELIST_PAGE_ROWS) return 0;
+    const int *r = target < DIALOG_TAP_ROW ? h->button[target] : h->row[row < 0 ? 0 : row];
+    if (r[0] >= r[2] || (target >= DIALOG_TAP_ROW && row < 0)) return 0;
+    *x = (float)(r[0] + r[2]) / 2.0f / (float)s_dialog_shown.width;
+    *y = (float)(r[1] + r[3]) / 2.0f / (float)s_dialog_shown.height;
+    return 1;
+}
+#endif
+
+static void dialog_queue_push(int key, int value) {
+    if (s_key_count == KEY_QUEUE_CAP) return;
+    key_queue_push(key, (uint32_t)value);
+    s_key_queue[(s_key_head + s_key_count - 1) % KEY_QUEUE_CAP].field = s_dialog_finger.question;
+}
+
+/* The followed finger is now at (px, py): it slides off its target, or drags the list. */
+static void dialog_finger_moved(double px, double py) {
+    const DialogHitMap *h = &s_dialog_shown.hits;
+    const int last = h->rows - SAVELIST_PAGE_ROWS;                 /* the top row at the list's end */
+    const double pitch = h->row[1][1] - h->row[0][1];
+    if (s_dialog_finger.target != DIALOG_TAP_NONE &&
+        dialog_hit_target(h, px, py) != s_dialog_finger.target)
+        s_dialog_finger.target = DIALOG_TAP_NONE;
+    if (last <= 0 || pitch <= 0.0) return;
+    const double rows = (s_dialog_finger.y - py) / pitch;
+    if (!s_dialog_finger.scrolling && fabs(rows) < 0.5) return;    /* still a tap */
+    s_dialog_finger.scrolling = 1;
+    s_dialog_finger.target = DIALOG_TAP_NONE;
+    int first = s_dialog_finger.first + (int)lround(rows);
+    first = first < 0 ? 0 : first > last ? last : first;
+    if (first == s_dialog_finger.sent) return;
+    s_dialog_finger.sent = first;
+    dialog_queue_push(SDL3VK_KEY_DIALOG_SCROLL, first);
+}
+
+/* One finger event while a dialog has the input. */
+static void dialog_finger(const SDL_TouchFingerEvent *t) {
+    const DialogHitMap *h = &s_dialog_shown.hits;
+    const double px = (double)t->x * s_dialog_shown.width, py = (double)t->y * s_dialog_shown.height;
+    if (t->touchID == SDL_MOUSE_TOUCHID || t->touchID == SDL_PEN_TOUCHID) return;
+    const int followed = s_dialog_finger.down && s_dialog_finger.touch == t->touchID &&
+                         s_dialog_finger.finger == t->fingerID;
+    if (s_dialog_finger.down && !followed) return;
+    if (padscript_active() || t->type == SDL_EVENT_FINGER_CANCELED || !dialog_picture_current()) {
+        dialog_finger_reset();
+        return;
+    }
+    if (t->type == SDL_EVENT_FINGER_DOWN) {
+        dialog_finger_reset();
+        if (t->timestamp < s_dialog_shown.shown_ns) return;
+        const int target = dialog_hit_target(h, px, py);
+        /* Between two rows a finger taps nothing, but it can scroll. */
+        const int *top = h->row[0], *end = h->row[SAVELIST_PAGE_ROWS - 1];
+        const int on_list = h->rows > SAVELIST_PAGE_ROWS && px >= top[0] && px < top[2] &&
+                            py >= top[1] && py < end[3];
+        if (target == DIALOG_TAP_NONE && !on_list) return;
+        s_dialog_finger.down = 1;
+        s_dialog_finger.touch = t->touchID;
+        s_dialog_finger.finger = t->fingerID;
+        s_dialog_finger.target = target;
+        s_dialog_finger.y = py;
+        s_dialog_finger.first = s_dialog_finger.sent = h->first;
+        s_dialog_finger.question = h->question;
+        s_dialog_finger.generation = s_dialog_shown.generation;
+        return;
+    }
+    if (!followed) return;
+    if (s_dialog_finger.question != h->question || s_dialog_finger.generation != s_dialog_shown.generation) {
+        dialog_finger_reset();
+        return;
+    }
+    dialog_finger_moved(px, py);
+    if (t->type != SDL_EVENT_FINGER_UP) return;
+    if (s_dialog_finger.target != DIALOG_TAP_NONE)
+        dialog_queue_push(SDL3VK_KEY_DIALOG_TAP, s_dialog_finger.target);
+    dialog_finger_reset();
+}
+
 /* ---- a pump the window system holds (#4335) -------------------------------------------------
  * On Windows, moving or resizing the window, or holding its title bar, keeps the pumping thread in
  * the system's move/size loop until release, and the game's guest threads are fibers of that
@@ -3157,6 +3305,7 @@ static void poll_input_on_this_stack(void *arg) {
         case SDL_EVENT_DID_ENTER_BACKGROUND:
             s_keyboard.width = 0;
             nk_touch_controls_init(&s_touch);
+            dialog_finger_reset();
             if (!s_app_background) {
                 pause_request_latch(SDL3VK_PAUSE_REQUEST_BACKGROUND);
                 if (!s_claim_sink) nk_input_gate_claim(&s_gate);
@@ -3231,6 +3380,7 @@ static void poll_input_on_this_stack(void *arg) {
             s_keyboard.width = 0;
             aim_reset();
             nk_touch_controls_init(&s_touch);
+            dialog_finger_reset();
             s_mouse_held = 0;
             break;
         case SDL_EVENT_MOUSE_BUTTON_UP: {
@@ -3349,6 +3499,7 @@ static void poll_input_on_this_stack(void *arg) {
         case SDL_EVENT_FINGER_MOTION:
         case SDL_EVENT_FINGER_UP:
         case SDL_EVENT_FINGER_CANCELED:
+            if (s_text_claim == SDL3VK_TEXT_DIALOG) dialog_finger(&ev.tfinger);
             if (ev.type == SDL_EVENT_FINGER_DOWN && s_text_claim) {
                 if (ev.tfinger.touchID != SDL_MOUSE_TOUCHID && ev.tfinger.touchID != SDL_PEN_TOUCHID &&
                     !padscript_active()) {
@@ -3600,6 +3751,7 @@ void sdl3vk_set_input_claim(Sdl3VkInputSink sink, void *user) {
         s_claim_sink = sink;
         s_claim_user = user;
         nk_touch_controls_init(&s_touch);
+        dialog_finger_reset();
         s_buttons = 0;
         s_lx = 128; s_ly = 128;
         return;
@@ -3718,6 +3870,7 @@ void sdl3vk_set_text_claim(int mode) {
     int on = mode != SDL3VK_TEXT_NONE;
     s_keyboard.width = 0;
     s_text_claim = mode;
+    dialog_finger_reset();
     osk_key_reset();
     if (on == was_on) return;     /* a dialog handing over to the keyboard keeps the claim */
     if (on) {
@@ -4706,6 +4859,7 @@ static void android_requests_reset(void) {}
 static int present_common(VkImage src, int srcw, int srch, const uint32_t *upload,
                           const OskHitMap *cpu_keyboard) {
     static OskHitMap ace_keyboard;
+    static DialogHitMap dialog_hits;
     const int movie = s_present_movie;   /* for this present only, whatever happens to it */
     s_present_movie = 0;
     if (s_renderer_terminal) {
@@ -4961,6 +5115,7 @@ static int present_common(VkImage src, int srcw, int srch, const uint32_t *uploa
         const uint64_t drawn_generation = s_swapchain_gen;
         OskHitMap *ace_hits = s_text_claim && !cpu_keyboard ? &ace_keyboard : NULL;
         if (ace_hits) memset(ace_hits, 0, sizeof *ace_hits);
+        memset(&dialog_hits, 0, sizeof dialog_hits);
         if (s_ui_pass) {
             Sdl3VkUiPass ui;
             ui.cmd = (void *)cmd;
@@ -4976,6 +5131,7 @@ static int present_common(VkImage src, int srcw, int srch, const uint32_t *uploa
             ui.logic_slowed = slowed && !hud_drawn;
             ui.logic_rate = slow_rate;
             ui.keyboard_hits = ace_hits;
+            ui.dialog_hits = &dialog_hits;
             ui_ran = 1;
             slowed_shown = s_ui_pass(&ui) && ui.logic_slowed;
         }
@@ -5150,6 +5306,7 @@ static int present_common(VkImage src, int srcw, int srch, const uint32_t *uploa
         }
 
         if (!presented) { why = disp_why; goto fail; }
+        dialog_presented(&dialog_hits, dw, dh, drawn_generation);
         if (s_text_claim && s_text_area_y1 > s_text_area_y0 &&
             drawn_generation == s_swapchain_gen && s_swap && !s_surface_lost) {
             s_keyboard.hits = cpu_keyboard ? *cpu_keyboard : ace_keyboard;

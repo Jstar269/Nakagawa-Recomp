@@ -88,10 +88,12 @@ int savelist_overlay_press(SaveListOverlay *l, MsgDialogKey key) {
     case MSGDIALOG_KEY_UP:
         if (l->cursor <= 0) return 0;
         l->cursor--;
+        l->scrolled = 0;
         return 1;
     case MSGDIALOG_KEY_DOWN:
         if (l->cursor + 1 >= l->count) return 0;
         l->cursor++;
+        l->scrolled = 0;
         return 1;
     case MSGDIALOG_KEY_SELECT: {
         const char *question = savelist_question(l);
@@ -107,6 +109,15 @@ int savelist_overlay_press(SaveListOverlay *l, MsgDialogKey key) {
         return 0;
     }
     return 0;
+}
+
+void savelist_overlay_scroll(SaveListOverlay *l, int first) {
+    if (l->status != SAVELIST_OVERLAY_OPEN) return;
+    l->scrolled = 1;
+    l->first = first;
+    l->first = savelist_first_row(l);
+    if (l->cursor < l->first) l->cursor = l->first;
+    if (l->cursor >= l->first + SAVELIST_PAGE_ROWS) l->cursor = l->first + SAVELIST_PAGE_ROWS - 1;
 }
 
 static int savelist_waiting(const SaveListOverlay *l) {
@@ -151,6 +162,7 @@ static int s_msg_no_cancel;      /* the open message dialog refuses Circle */
 static int s_msg_shown;          /* the current Yes/No question was presented whole */
 static uint32_t s_unseen_msg_pad; /* held before presentation, until released */
 static int s_draw_failed;        /* a present failed to draw an open dialog (#3507) */
+static uint64_t s_question;      /* sr_dialog_ui_question while a dialog waits */
 static int s_confirm_shown;      /* 1 once the current SAVELIST_OVERLAY_CONFIRM was presented */
 
 static void list_idle(void) {
@@ -167,6 +179,7 @@ int sr_dialog_ui_msg_open(const uint16_t *text, int error_mode, uint32_t error_c
     if (!sr_msgdialog_overlay_open_request(text, error_mode, error_code, options)) return 0;
     s_msg_no_cancel = no_cancel != 0;
     s_msg_shown = 0;
+    s_question++;
     return 1;
 }
 
@@ -177,6 +190,7 @@ int sr_savelist_overlay_open_request(SaveListMode mode, const SaveListEntry *row
     if (s_list.status != SAVELIST_OVERLAY_IDLE || sr_msgdialog_overlay_active()) return 0;
     s_confirm_shown = 0;
     savelist_overlay_open(&s_list, mode, rows, count, focus);
+    s_question++;
     return s_list.status == SAVELIST_OVERLAY_OPEN;
 }
 
@@ -212,6 +226,7 @@ static void savelist_session_press(MsgDialogKey key) {
         return;
     const SaveListStatus before = s_list.status;
     (void)savelist_overlay_press(&s_list, key);
+    if (s_list.status != before) s_question++;
     if (s_list.status != SAVELIST_OVERLAY_CONFIRM || before != SAVELIST_OVERLAY_CONFIRM)
         s_confirm_shown = 0;
 }
@@ -250,6 +265,34 @@ void sr_dialog_ui_key(MsgDialogKey key) {
         return;
     }
     savelist_session_press(key);
+}
+
+uint64_t sr_dialog_ui_question(void) { return sr_dialog_ui_active() ? s_question : 0u; }
+
+void sr_dialog_ui_tap(uint64_t question, int target) {
+    if (!sr_dialog_ui_active() || question != s_question || target < 0) return;
+    if (!sr_msgdialog_overlay_active() && s_list.status == SAVELIST_OVERLAY_OPEN) {
+        const int row = target - DIALOG_TAP_ROW;
+        if (row < 0 || row >= s_list.count) return;
+        /* The rows stay where the person sees them: a No comes back to the same picture. */
+        s_list.first = savelist_first_row(&s_list);
+        s_list.scrolled = 1;
+        s_list.cursor = row;
+        sr_dialog_ui_key(MSGDIALOG_KEY_SELECT);
+        return;
+    }
+    /* A question or a message: its cursor goes to the button tapped, then takes it. Both keys
+     * pass the session's rules, so neither acts before the question was presented. */
+    const MsgDialogOverlay *d = sr_msgdialog_overlay_active() ? sr_msgdialog_overlay_view()
+                                                             : &s_list.confirm;
+    if (target > (d->yesno ? DIALOG_TAP_NO : DIALOG_TAP_YES)) return;
+    if (d->cursor != target)
+        sr_dialog_ui_key(target == DIALOG_TAP_NO ? MSGDIALOG_KEY_RIGHT : MSGDIALOG_KEY_LEFT);
+    sr_dialog_ui_key(MSGDIALOG_KEY_SELECT);
+}
+
+void sr_dialog_ui_scroll(uint64_t question, int first) {
+    if (sr_savelist_overlay_active() && question == s_question) savelist_overlay_scroll(&s_list, first);
 }
 
 void sr_dialog_ui_drawn(int drawn) {
