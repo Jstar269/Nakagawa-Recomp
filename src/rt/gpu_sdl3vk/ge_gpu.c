@@ -4255,9 +4255,9 @@ static uint32_t target_dirty_edge_rgba(const DirtyEdgePixel *edges, uint32_t cou
  * the dirty byte span remain in the image, so GPU generation G1 survives; covered bytes
  * are decoded from guest generation G2. At scale > 1, each patched guest pixel updates
  * its complete scale x scale device cell, matching target_upload(). Of each row only the bytes
- * [col0, col1) are taken, whole pixels when that is not the whole row. */
-static int target_patch_vram_columns(Target *t, uint32_t dirty_addr, uint32_t dirty_bytes, uint32_t col0,
-                                     uint32_t col1) {
+ * [col0, col1) are taken: 0 and UINT32_MAX for the whole row, else whole pixels. */
+static int target_patch_vram_dirty(Target *t, uint32_t dirty_addr, uint32_t dirty_bytes, uint32_t col0,
+                                   uint32_t col1) {
     GeGpuFbDescriptor desc = target_descriptor(t->fba, t->stride, t->fmt);
     GeGpuFbSpan guest_span;
     const char *why = NULL;
@@ -4404,10 +4404,6 @@ static int target_patch_vram_columns(Target *t, uint32_t dirty_addr, uint32_t di
     return 1;
 }
 
-static int target_patch_vram_dirty(Target *t, uint32_t dirty_addr, uint32_t dirty_bytes) {
-    return target_patch_vram_columns(t, dirty_addr, dirty_bytes, 0u, UINT32_MAX);
-}
-
 /* Apply the CPU writes held for `t` to its image, in guest order relative to the GE: no GE
  * operation has used the target since they were held, so the image still holds what it held
  * when each write happened, and guest VRAM holds the bytes the writes left. Batches already
@@ -4425,9 +4421,8 @@ static int target_sync_cpu_writes(Target *t) {
     s_replay_stats.cpu_write_syncs++;
     for (int i = 0; i < n + cols; i++) {
         if (!t->gpu_valid) break;
-        const ColumnSpan *c = &t->col[i < n ? 0 : i - n];
-        if (!(i < n ? target_patch_vram_dirty(t, t->cpu_lo[i], t->cpu_hi[i] - t->cpu_lo[i])
-                    : target_patch_vram_columns(t, c->lo, c->hi - c->lo, c->c0, c->c1))) {
+        const ColumnSpan c = i < n ? (ColumnSpan){ t->cpu_lo[i], t->cpu_hi[i], 0u, UINT32_MAX } : t->col[i - n];
+        if (!target_patch_vram_dirty(t, c.lo, c.hi - c.lo, c.c0, c.c1)) {
             fprintf(stderr, "gegpu: failed to preserve target across CPU VRAM patch\n");
             t->gpu_valid = 0;
             return 0;
@@ -4463,8 +4458,9 @@ static void target_note_cpu_write(Target *t, uint32_t lo, uint32_t hi) {
 /* ---- targets that share guest bytes (#3972) ------------------------------------------------
  * The rule: for any guest byte that more than one target holds, guest memory must end with the
  * bytes of the most recent draw that touched that byte. Each target's drawn box (above 1x, each of
- * its boxes, Target.drawn) is a rectangle that may hold pixels it never drew, so no order of whole-target write-backs keeps the rule. Two
- * invariants keep it instead, whatever order the write-backs come in:
+ * its boxes, Target.drawn) is a rectangle that may hold pixels it never drew, so no order of
+ * whole-target write-backs keeps the rule. Two invariants keep it instead, whatever order the
+ * write-backs come in:
  *   1. No guest byte lies in the drawn boxes of two targets: before a target's drawn box grows over
  *      a byte another target's drawn box holds, that target is written back (target_claim_box).
  *   2. Every pixel of a target's image outside its drawn box equals guest VRAM: a write-back
@@ -4497,7 +4493,7 @@ static int target_take_guest_columns(Target *o, uint64_t lo, uint64_t hi, uint32
         o->col[o->col_n++] = c;
         return 1;
     }
-    if (target_patch_vram_columns(o, (uint32_t)lo, (uint32_t)(hi - lo), c0, c1)) return 1;
+    if (target_patch_vram_dirty(o, (uint32_t)lo, (uint32_t)(hi - lo), c0, c1)) return 1;
     fprintf(stderr, "gegpu: target 0x%06x could not take another target's write-back of 0x%06llx..0x%06llx: "
             "it is dropped and seeded again from guest VRAM\n", o->fba, (unsigned long long)lo,
             (unsigned long long)hi);
@@ -4519,13 +4515,13 @@ static int target_take_guest_box(Target *o, uint64_t lo, uint64_t hi, uint64_t w
            target_take_guest_columns(o, lo, hi, 0u, (uint32_t)(c1 - row), now);
 }
 
-/* Invariant 2 after `t` wrote `box`, one it drew, back to guest VRAM (call before target_note_clean). Only
- * the box's bytes changed: outside it, the rows a write-back writes equal guest VRAM already. Each
- * other target takes the box's rows as spans, joined where the bytes between two rows hold none of
- * its own drawn pixels, which are newer than guest VRAM. Invariant 1 keeps those out of the box
- * itself; a row of the box that does hold one is left to that target, whose own write-back has the
- * pixels (as before #3972, when no write-back reached another target). Returns 0 when a target could
- * not take them (it is dropped, said by name).
+/* Invariant 2 after `t` wrote `box`, one it drew, back to guest VRAM (call before
+ * target_note_clean). Only the box's bytes changed: outside it, the rows a write-back writes equal
+ * guest VRAM already. Each other target takes the box's rows as spans, joined where the bytes between
+ * two rows hold none of its own drawn pixels, which are newer than guest VRAM. Invariant 1 keeps those
+ * out of the box itself; a row of the box that does hold one is left to that target, whose own
+ * write-back has the pixels (as before #3972, when no write-back reached another target). Returns 0
+ * when a target could not take them (it is dropped, said by name).
  * Above 1x the bytes between two rows must stay out of it (#5937): the other image may hold them in more
  * detail than guest VRAM does. When the two targets' rows are as long, as tiles of one stride are, the
  * box is a few columns of the other one, taken in one piece however tall it is. Otherwise each row is
