@@ -52700,10 +52700,10 @@ static void test_at3_seek_and_loop_sound_5634(void) {
     tk_close(id);
 
     /* Loops: whole, streamed to the file's end, streamed with a trailer, and a count set late. */
-    enum { FAR = 1797u, FAR_SAMPLES = 20000u };   /* a first call of 182 samples, and a short last one */
+    enum { FAR_OFFSET = 1797u, FAR_SAMPLES = 20000u };   /* a first call of 182 samples, and a short last one */
     static const struct { uint32_t start, end, ring, late; const char *what; } loops[] = {
-        {6000u, FAR + FAR_SAMPLES - 1u, 0u, 2u, "#5634: a whole track's first pass loops after its last sample"},
-        {6000u, FAR + FAR_SAMPLES - 1u, 1u, 2u, "#5634: a stream's first pass loops after its last sample"},
+        {6000u, FAR_OFFSET + FAR_SAMPLES - 1u, 0u, 2u, "#5634: a whole track's first pass loops after its last sample"},
+        {6000u, FAR_OFFSET + FAR_SAMPLES - 1u, 1u, 2u, "#5634: a stream's first pass loops after its last sample"},
         {5300u, 12000u, 0u, 0u, "#5634: a whole track loops to the loop start's own sample"},
         {5300u, TK_AT3_OFFSET + TK_AT3_SAMPLES - 1u, 1u, 0u, "#5634: a stream that loops at its end joins without a repeat"},
         {5300u, 12000u, 1u, 0u, "#5634: a stream that loops in the middle joins without a repeat"},
@@ -52711,8 +52711,8 @@ static void test_at3_seek_and_loop_sound_5634(void) {
         {1500u, 4000u, 1u, 1u, "#5634: a loop count set with the trailer in the ring still loops"},
     };
     for (unsigned r = 0; r < sizeof(loops) / sizeof(loops[0]); r++) {
-        const int far = loops[r].late == 2u, late = loops[r].late == 1u;
-        const uint32_t offset = far ? FAR : TK_AT3_OFFSET, samples = far ? FAR_SAMPLES : TK_AT3_SAMPLES;
+        const int far_track = loops[r].late == 2u, late = loops[r].late == 1u;
+        const uint32_t offset = far_track ? FAR_OFFSET : TK_AT3_OFFSET, samples = far_track ? FAR_SAMPLES : TK_AT3_SAMPLES;
         size = tk_add_loop(tk_build_at3(offset, samples), DATA_CHUNK, loops[r].start, loops[r].end);
         id = tk_open(loops[r].ring ? RING : size);
         unsigned rewinds = 0u;
@@ -52729,7 +52729,7 @@ static void test_at3_seek_and_loop_sound_5634(void) {
             }
             if (loops[r].ring) ok = ok && tk_feed(id);
             /* The last pass of an ATRAC3 track that is not looped any more is #3776's. */
-            if (far && rewinds == 3u) break;
+            if (far_track && rewinds == 3u) break;
             uint32_t room = 1024u - (pos + offset + 69u) % 1024u;
             if (room > samples - pos) room = samples - pos;
             ok = ok && td1096_decode(id, TK_PCM, TK_OUT, TK_OUT + 4u, TK_OUT + 8u) == 0u &&
@@ -52737,7 +52737,7 @@ static void test_at3_seek_and_loop_sound_5634(void) {
             pos += room;
             if (MEM_R32(TK_OUT + 4u)) break;
         }
-        expect(ok && rewinds == 3u && (far || MEM_R32(TK_OUT + 4u) == 1u), loops[r].what);
+        expect(ok && rewinds == 3u && (far_track || MEM_R32(TK_OUT + 4u) == 1u), loops[r].what);
         tk_close(id);
     }
 }
