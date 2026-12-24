@@ -141,6 +141,12 @@ void ace_ui_viewport(const AceUiFrame *frame, NkUiViewport *out);
 /* CPU only, for tests and for ace_ui_record: the frame's layout in an open nk_ui frame whose
  * viewport is ace_ui_viewport's. */
 void ace_ui_layout(NkUi *ui, const AceUiFrame *frame);
+/* The same with the notes' places beside the touch pad kept from the present before, while their
+ * texts, the window and the pad's area stay as they were. One AceUiNotes belongs to one NkUi. */
+typedef struct AceUiNotes AceUiNotes;
+AceUiNotes *ace_ui_notes_create(void);
+void ace_ui_notes_destroy(AceUiNotes *notes);
+void ace_ui_layout_kept(NkUi *ui, AceUiNotes *notes, const AceUiFrame *frame);
 /* The visible key caps of a completed layout, clipped to the target. */
 void ace_ui_keyboard_hits(OskHitMap *hits, const NkUiDrawList *list, int width, int height);
 

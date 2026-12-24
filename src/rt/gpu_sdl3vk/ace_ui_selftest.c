@@ -1510,6 +1510,83 @@ static void notes_beside_touch_pad(const NkUiTextBackend *text) {
     nk_ui_destroy(ui);
 }
 
+/* The places kept between presents: the second present of the same notes measures only what drawing
+ * them needs, and a present that differs in one thing is drawn as one laid out anew. */
+static unsigned s_measured;
+static NkUiTextSize text_measure_counted(void *user, int font, int px, const char *s, size_t n) {
+    s_measured++;
+    return text_measure_shaped(user, font, px, s, n);
+}
+
+static const NkUiDrawList *build_kept(NkUi *ui, AceUiNotes *notes, const AceUiFrame *f) {
+    NkUiViewport vp;
+    ace_ui_viewport(f, &vp);
+    nk_ui_set_viewport(ui, &vp);
+    nk_ui_begin(ui, f->now_s);
+    ace_ui_layout_kept(ui, notes, f);
+    return nk_ui_end(ui);
+}
+
+static void cell_notes_kept(void) {
+    static const NkUiTextBackend counted = {NULL, text_measure_counted, text_shape, text_raster};
+    static const char *const k_changes[] = {
+        "nothing", "readout", "logic", "cheats", "host head", "host words", "host hint", "toast head", "toast",
+        "toast detail", "no toast", "launch head", "launch words", "camera side", "window", "density", "fade"};
+    NkUiConfig config;
+    memset(&config, 0, sizeof(config));
+    config.host = NK_UI_HOST_OVERLAY;
+    config.text = &counted;
+    NkUi *ui = nk_ui_create(&config), *anew = nk_ui_create(&config);
+    AceUiNotes *notes = ace_ui_notes_create();
+    CHECK(ui && anew && notes, "kept notes: nothing to lay out with");
+    if (!ui || !anew || !notes) return;
+    for (int launch = 0; launch < 2; launch++) {
+        for (size_t c = 0; c < sizeof(k_changes) / sizeof(k_changes[0]); c++) {
+            TouchPadCase at = k_note_cases[1];
+            const unsigned mask = launch ? NOTE_ALL_LAUNCH : NOTE_ALL_TOAST;
+            NkTouchPadView view;
+            AceUiFrame f = frame_notes(&at, &view, mask);
+            s_measured = 0;
+            CHECK(build_kept(ui, notes, &f) != NULL, "kept notes: the frame was dropped");
+            const unsigned first = s_measured;
+            if (c == 13) at.area.x = 0.0f;
+            if (c == 14) { at.w = 2208; at.h = 1840; at.area.w = 2098.0f; at.area.h = 1840.0f; }
+            if (c == 15) at.scale = 2.0f;
+            f = frame_notes(&at, &view, mask);
+            if (c == 1) f.readout = "100%";
+            if (c == 2) f.logic_notice = "Slow";
+            if (c == 3) f.cheats_marker = NULL;
+            if (c == 4) f.host_notice_head = NULL;
+            if (c == 5) f.host_notice = "Short.";
+            if (c == 6) f.host_notice_hint = NULL;
+            if (c == 7) f.host_toast_head = NULL;
+            if (c == 8) f.host_toast = "Done";
+            if (c == 9) f.host_toast_detail = NULL;
+            if (c == 10) f.host_toast_alpha = 0.0f;
+            if (c == 11) f.notice_head = "A heading that is wider than each of the lines of the list";
+            if (c == 12) f.notice = "16x filtering";
+            if (c == 16) f.notice_alpha = f.host_toast_alpha = 0.5f;
+            s_measured = 0;
+            const NkUiDrawList *kept = build_kept(ui, notes, &f);
+            const unsigned again = s_measured;
+            const NkUiDrawList *fresh = build_kept(anew, NULL, &f);
+            CHECK(kept && fresh, "kept notes, %s: the frame was dropped", k_changes[c]);
+            if (!kept || !fresh) continue;
+            if (c == 0 || c == 16)
+                CHECK(again * 2u < first, "kept notes, %s: %u measurements, %u for the first present", k_changes[c],
+                      again, first);
+            int same = kept->ncmd == fresh->ncmd;
+            for (uint32_t i = 0; same && i < kept->ncmd; i++)
+                same = kept->cmd[i].element_id == fresh->cmd[i].element_id &&
+                       memcmp(kept->cmd[i].bounds, fresh->cmd[i].bounds, sizeof(kept->cmd[i].bounds)) == 0;
+            CHECK(same, "kept notes, another %s (%s): not as laid out anew", k_changes[c], launch ? "launch notice" : "toast");
+        }
+    }
+    ace_ui_notes_destroy(notes);
+    nk_ui_destroy(anew);
+    nk_ui_destroy(ui);
+}
+
 /* ---- gpu ------------------------------------------------------------------------------------- */
 
 typedef struct {
@@ -2724,6 +2801,7 @@ int main(int argc, char **argv) {
     cell_dialogs();
     cell_touch_pad();
     cell_notes_beside_touch_pad(fonts);
+    cell_notes_kept();
 #if !defined(ACE_UI_SELFTEST_S1)
     cell_notice_every_part(fonts);
 #endif

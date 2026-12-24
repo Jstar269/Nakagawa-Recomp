@@ -23,6 +23,7 @@
 struct AceUi {
     AceUiInit init;
     NkUi *ui;
+    AceUiNotes *notes;
     NkUiVk *vk;
     VkFormat format;                         /* the render pass's and the backend's */
     VkRenderPass pass;
@@ -1153,7 +1154,6 @@ typedef struct {
     NoteBox bounds;                                  /* where notes may be */
     NoteBox taken[NK_TOUCH_ZONE_COUNT + PAD_NOTES];  /* the zones, then the notes */
     int count;
-    float logical_w, logical_h;
 } NoteRoom;
 
 static int note_meets(const NoteBox *a, const NoteBox *b, float gap) {
@@ -1206,12 +1206,13 @@ static int note_place_over(const NoteRoom *r, NoteBox *box) {
     return note_place(r, NK_TOUCH_ZONE_COUNT, box);
 }
 
-/* Opens the layer that puts a note at `box`, which is taken from then on. */
-static int note_begin(NkUi *ui, NoteRoom *r, const NoteBox *box) {
-    const int note = r->count - NK_TOUCH_ZONE_COUNT;
-    r->taken[r->count++] = *box;
-    NkUiLayout layer = layout(NK_UI_LAYOUT_COLUMN, sizing(NK_UI_SIZE_FIXED, r->logical_w),
-                              sizing(NK_UI_SIZE_FIXED, r->logical_h), 0.0f);
+/* The box is a note's from then on. */
+static void note_take(NoteRoom *r, const NoteBox *box) { r->taken[r->count++] = *box; }
+
+/* Opens the layer that puts note number `note` at `box`. */
+static int note_begin(NkUi *ui, const NkUiScale *scale, int note, const NoteBox *box) {
+    NkUiLayout layer = layout(NK_UI_LAYOUT_COLUMN, sizing(NK_UI_SIZE_FIXED, scale->logical_w),
+                              sizing(NK_UI_SIZE_FIXED, scale->logical_h), 0.0f);
     layer.padding_left = box->x;
     layer.padding_top = box->y;
     return nk_ui_begin_overlay(ui, ACE_UI_ID_TOUCH_PAD_NOTE + (NkUiId)note, &layer, NULL, 5);
@@ -1316,16 +1317,57 @@ static float note_fit(NkUi *ui, const NoteRoom *r, NoteKind kind, const AceUiFra
     return width;
 }
 
-static void pad_notes(NkUi *ui, const NkUiTheme *theme, const AceUiFrame *f, const NkUiScale *scale,
-                      const TopChip chips[TOP_CHIPS], int show_notice, int show_toast) {
-    if (scale->logical_w <= 0.0f || f->pixel_w <= 0) return;
+/* Where every note goes, and the width and lines a wrapping one is drawn with. */
+typedef struct {
+    NoteBox chip[TOP_CHIPS], host, last;      /* last: the toast, or the launch notice */
+    float half, host_width, last_width;
+    int host_lines, last_lines;
+} NotePlan;
+
+/* The plan of the present before, and what it was made for (note_key). Finding a place measures
+ * the texts at many widths, and most presents show what the one before them did. */
+struct AceUiNotes {
+    uint64_t key;                             /* 0: no plan */
+    NotePlan plan;
+};
+
+static uint64_t key_bytes(uint64_t key, const void *data, size_t size) {
+    const unsigned char *b = (const unsigned char *)data;
+    for (size_t i = 0; i < size; i++) key = (key ^ b[i]) * 0x100000001B3ull;   /* FNV-1a */
+    return key;
+}
+
+static uint64_t key_text(uint64_t key, const char *text) {
+    /* The end of the text counts, so moving a word from one text to the next is another key. */
+    return key_bytes(key, text ? text : "", text ? strlen(text) + 1u : 1u);
+}
+
+/* Everything the plan depends on, but for the font and the text size's own steps, which the line
+ * heights stand for. A note that only fades keeps its key. */
+static uint64_t note_key(const NkUi *ui, const AceUiFrame *f, const NkUiScale *scale, const TopChip chips[TOP_CHIPS],
+                         int show_notice, int show_toast) {
+    const NkUiTextStyle data = nk_ui_type(NK_UI_TYPE_DATA, 0u), caption = nk_ui_type(NK_UI_TYPE_CAPTION, 0u);
+    const float sizes[] = {scale->logical_w, scale->logical_h, scale->density, (float)f->pixel_w,
+                           f->touch_pad->area.x, f->touch_pad->area.y, f->touch_pad->area.w, f->touch_pad->area.h,
+                           nk_ui_line_height(ui, &data), nk_ui_line_height(ui, &caption)};
+    const unsigned char shown[] = {show_notice != 0, show_toast != 0};
+    uint64_t key = key_bytes(0xCBF29CE484222325ull, sizes, sizeof(sizes));
+    key = key_bytes(key, shown, sizeof(shown));
+    for (int i = 0; i < TOP_CHIPS; i++) key = key_text(key, chips[i].words);
+    key = key_text(key_text(key_text(key, f->host_notice_head), f->host_notice), f->host_notice_hint);
+    if (show_toast) key = key_text(key_text(key_text(key, f->host_toast_head), f->host_toast), f->host_toast_detail);
+    if (show_notice) key = key_text(key_text(key, f->notice_head), f->notice);
+    return key ? key : 1u;
+}
+
+static void note_plan(NkUi *ui, const AceUiFrame *f, const NkUiScale *scale, const TopChip chips[TOP_CHIPS],
+                      int show_notice, int show_toast, NotePlan *plan) {
+    memset(plan, 0, sizeof(*plan));
     const float density = (float)f->pixel_w / scale->logical_w;
     const NkTouchArea *area = &f->touch_pad->area;
     NkTouchZone z[NK_TOUCH_ZONE_COUNT];
     NoteRoom room;
     memset(&room, 0, sizeof(room));
-    room.logical_w = scale->logical_w;
-    room.logical_h = scale->logical_h;
     /* The 16 px safe area, and off the strips the pad's area leaves out. */
     float left = NK_UI_SPACE_4, top = NK_UI_SPACE_4;
     float right = scale->logical_w - NK_UI_SPACE_4, bottom = scale->logical_h - NK_UI_SPACE_4;
@@ -1346,9 +1388,10 @@ static void pad_notes(NkUi *ui, const NkUiTheme *theme, const AceUiFrame *f, con
         room.taken[room.count++] = zone;
     }
     const float half = 0.5f * (scale->logical_w - 2.0f * NK_UI_SPACE_4);
+    plan->half = half;
     /* The chips at the top left: one column, as without the pad, where a free place takes all of
      * them; else each goes to its own, near the one before it. */
-    NoteBox chip[TOP_CHIPS], column = {bounds.x, bounds.y, 0.0f, 0.0f};
+    NoteBox *chip = plan->chip, column = {bounds.x, bounds.y, 0.0f, 0.0f};
     for (int i = 0; i < TOP_CHIPS; i++) {
         if (!chips[i].words) continue;
         const NkUiTextStyle text = top_chip_text(&chips[i]);
@@ -1365,44 +1408,66 @@ static void pad_notes(NkUi *ui, const NkUiTheme *theme, const AceUiFrame *f, con
         chip[i].x = next_x;
         chip[i].y = next_y;
         if (!together && !note_place(&room, 0, &chip[i])) (void)note_place_over(&room, &chip[i]);
-        if (note_begin(ui, &room, &chip[i])) {
-            top_chip(ui, theme, f, &chips[i], half);
-            nk_ui_end_container(ui);
-        }
+        note_take(&room, &chip[i]);
         next_x = chip[i].x;
         next_y = chip[i].y + chip[i].h + NK_UI_SPACE_2;
     }
-    NoteBox box;
-    int lines = 0;
     /* The render notice stays until it is hidden, so it is placed before those that pass. */
     if (f->host_notice && f->host_notice[0]) {
-        const float w = note_fit(ui, &room, NOTE_HOST, f,
-                                 host_chip_width(scale->logical_w, ACE_UI_HOST_NOTICE_WIDTH),
-                                 ACE_UI_HOST_NOTICE_LINES, ACE_UI_HOST_NOTICE_PAD_LINES, &lines, &box);
-        if (note_begin(ui, &room, &box)) {
-            host_notice_chip(ui, theme, f, w, lines, ACE_UI_HOST_NOTICE_HINT_PAD_LINES);
-            nk_ui_end_container(ui);
-        }
+        plan->host_width = note_fit(ui, &room, NOTE_HOST, f,
+                                    host_chip_width(scale->logical_w, ACE_UI_HOST_NOTICE_WIDTH),
+                                    ACE_UI_HOST_NOTICE_LINES, ACE_UI_HOST_NOTICE_PAD_LINES,
+                                    &plan->host_lines, &plan->host);
+        note_take(&room, &plan->host);
     }
     if (show_toast) {
-        const float w = note_fit(ui, &room, NOTE_TOAST, f,
-                                 host_chip_width(scale->logical_w, ACE_UI_HOST_TOAST_WIDTH),
-                                 ACE_UI_HOST_TOAST_LINES, ACE_UI_HOST_TOAST_PAD_LINES, &lines, &box);
-        if (note_begin(ui, &room, &box)) {
-            host_toast_chip(ui, theme, f, w, lines);
-            nk_ui_end_container(ui);
-        }
+        plan->last_width = note_fit(ui, &room, NOTE_TOAST, f,
+                                    host_chip_width(scale->logical_w, ACE_UI_HOST_TOAST_WIDTH),
+                                    ACE_UI_HOST_TOAST_LINES, ACE_UI_HOST_TOAST_PAD_LINES,
+                                    &plan->last_lines, &plan->last);
     } else if (show_notice) {
-        const float w = note_fit(ui, &room, NOTE_LAUNCH, f, half, ACE_UI_NOTICE_LINES,
-                                 ACE_UI_NOTICE_LINES, &lines, &box);
-        if (note_begin(ui, &room, &box)) {
-            notice_chip(ui, theme, f, w, lines);
-            nk_ui_end_container(ui);
-        }
+        plan->last_width = note_fit(ui, &room, NOTE_LAUNCH, f, half, ACE_UI_NOTICE_LINES,
+                                    ACE_UI_NOTICE_LINES, &plan->last_lines, &plan->last);
     }
 }
 
-static int ace_ui_layout_frame(NkUi *ui, const AceUiFrame *f) {
+/* `kept` holds the plan between presents; NULL makes it anew. */
+static void pad_notes(NkUi *ui, AceUiNotes *kept, const NkUiTheme *theme, const AceUiFrame *f,
+                      const NkUiScale *scale, const TopChip chips[TOP_CHIPS], int show_notice, int show_toast) {
+    const int show_host = f->host_notice && f->host_notice[0];
+    int shown = show_host || show_notice || show_toast;
+    for (int i = 0; i < TOP_CHIPS; i++) shown |= chips[i].words != NULL;
+    if (!shown || scale->logical_w <= 0.0f || f->pixel_w <= 0) return;
+    NotePlan made;
+    const NotePlan *plan = &made;
+    const uint64_t key = kept ? note_key(ui, f, scale, chips, show_notice, show_toast) : 0u;
+    if (kept && kept->key == key) {
+        plan = &kept->plan;
+    } else {
+        note_plan(ui, f, scale, chips, show_notice, show_toast, &made);
+        if (kept) {
+            kept->plan = made;
+            kept->key = key;
+        }
+    }
+    for (int i = 0; i < TOP_CHIPS; i++) {
+        if (chips[i].words && note_begin(ui, scale, i, &plan->chip[i])) {
+            top_chip(ui, theme, f, &chips[i], plan->half);
+            nk_ui_end_container(ui);
+        }
+    }
+    if (show_host && note_begin(ui, scale, TOP_CHIPS, &plan->host)) {
+        host_notice_chip(ui, theme, f, plan->host_width, plan->host_lines, ACE_UI_HOST_NOTICE_HINT_PAD_LINES);
+        nk_ui_end_container(ui);
+    }
+    if ((show_toast || show_notice) && note_begin(ui, scale, TOP_CHIPS + 1, &plan->last)) {
+        if (show_toast) host_toast_chip(ui, theme, f, plan->last_width, plan->last_lines);
+        else notice_chip(ui, theme, f, plan->last_width, plan->last_lines);
+        nk_ui_end_container(ui);
+    }
+}
+
+static int ace_ui_layout_frame(NkUi *ui, AceUiNotes *kept, const AceUiFrame *f) {
     if (!ui || !f) return 0;
     const NkUiTheme *theme = nk_ui_theme(ui);
     NkUiViewport vp;
@@ -1432,7 +1497,7 @@ static int ace_ui_layout_frame(NkUi *ui, const AceUiFrame *f) {
                             sizing(NK_UI_SIZE_FIT, 0.0f), NK_UI_SPACE_3);
     top.align_y = NK_UI_ALIGN_START;
     if (f->touch_pad && !modal && !keyboard_open) {
-        pad_notes(ui, theme, f, &scale, chips, show_notice, show_toast);
+        pad_notes(ui, kept, theme, f, &scale, chips, show_notice, show_toast);
         nk_ui_end_container(ui);
         return message_complete;
     }
@@ -1492,7 +1557,13 @@ static int ace_ui_layout_frame(NkUi *ui, const AceUiFrame *f) {
     return message_complete;
 }
 
-void ace_ui_layout(NkUi *ui, const AceUiFrame *f) { (void)ace_ui_layout_frame(ui, f); }
+void ace_ui_layout(NkUi *ui, const AceUiFrame *f) { (void)ace_ui_layout_frame(ui, NULL, f); }
+
+AceUiNotes *ace_ui_notes_create(void) { return (AceUiNotes *)calloc(1, sizeof(AceUiNotes)); }
+void ace_ui_notes_destroy(AceUiNotes *notes) { free(notes); }
+void ace_ui_layout_kept(NkUi *ui, AceUiNotes *notes, const AceUiFrame *f) {
+    (void)ace_ui_layout_frame(ui, notes, f);
+}
 
 int ace_ui_frame_wants(const AceUiFrame *f) {
     if (!f || f->pixel_w <= 0 || f->pixel_h <= 0) return 0;
@@ -1698,6 +1769,7 @@ AceUi *ace_ui_create(const AceUiInit *init, char *error, size_t error_size) {
         free(ui);
         return NULL;
     }
+    ui->notes = ace_ui_notes_create();   /* without it every present finds the places again */
     if (error && error_size) error[0] = '\0';
     return ui;
 }
@@ -1707,6 +1779,7 @@ void ace_ui_destroy(AceUi *ui) {
     if (ui->pass || ui->image_count) (void)ui->QueueWaitIdle(ui->init.queue);
     drop_pass(ui);
     nk_ui_destroy(ui->ui);
+    ace_ui_notes_destroy(ui->notes);
     free(ui);
 }
 
@@ -1780,7 +1853,7 @@ int ace_ui_record(AceUi *ui, const AceUiTarget *t, const AceUiFrame *f,
     nk_ui_set_viewport(ui->ui, &vp);
     nk_ui_vk_set_scale(ui->vk, scale.density);
     nk_ui_begin(ui->ui, f->now_s);
-    const int message_complete = ace_ui_layout_frame(ui->ui, &frame);
+    const int message_complete = ace_ui_layout_frame(ui->ui, ui->notes, &frame);
     const NkUiDrawList *list = nk_ui_end(ui->ui);
     if (!list) return 0;
     struct VkCommandBuffer_T *cmd = (struct VkCommandBuffer_T *)t->cmd;
