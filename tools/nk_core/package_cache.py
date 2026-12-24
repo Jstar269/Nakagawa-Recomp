@@ -17,7 +17,8 @@ import shutil
 import struct
 import subprocess
 import tempfile
-from typing import Any, Iterable, Iterator, Mapping, TypedDict
+import time
+from typing import Any, Callable, Iterable, Iterator, Mapping, TypedDict
 
 from . import plain_names
 
@@ -867,6 +868,50 @@ def _path_key(path: Path) -> str:
     two spellings as the same path. Normalise separators and case explicitly.
     """
     return os.path.normcase(os.path.normpath(str(path)))
+
+
+# Windows refuses to rename a folder while any file inside it is open, and an
+# antivirus scan of the package executable that was just copied holds such a
+# handle for a moment (#308 sweep: "[WinError 5] Access is denied" on the final
+# rename of an otherwise valid package). The rename is retried for about ten
+# seconds before the build stops with a named boundary; no other error retries, and
+# no other system refuses the rename for this reason.
+FOLDER_RENAME_RETRY_DELAYS_S: tuple[float, ...] = (
+    (0.1, 0.25, 0.5, 1.0, 2.0, 2.0, 2.0, 2.0) if os.name == "nt" else ()
+)
+
+
+class FolderInUseError(Exception):
+    """Another program still had a file of the folder open when the retries ended."""
+
+
+def _is_transient_folder_lock(exc: OSError) -> bool:
+    # [WinError 5] access denied and [WinError 32] sharing violation: another
+    # process (an antivirus scan, an indexer) has a file inside the folder open.
+    return isinstance(exc, PermissionError) or getattr(exc, "winerror", None) in (5, 32)
+
+
+def replace_folder(source: Path, target: Path, *,
+                   sleeper: Callable[[float], object] | None = None,
+                   delays: Iterable[float] | None = None) -> None:
+    """Rename a package folder, riding out a program that has one of its files open."""
+    if sleeper is None:
+        sleeper = time.sleep
+    schedule = FOLDER_RENAME_RETRY_DELAYS_S if delays is None else tuple(delays)
+    for delay in (*schedule, None):
+        try:
+            os.replace(source, target)
+            return
+        except OSError as exc:
+            if not schedule or not _is_transient_folder_lock(exc):
+                raise
+            if delay is None:
+                raise FolderInUseError(
+                    "Windows kept the new package folder in use, so it "
+                    "could not be moved into place (an antivirus scan of the new files can do "
+                    f"this). Wait a moment, then build again. Detail: {exc}"
+                ) from exc
+            sleeper(delay)
 
 
 def prune_cache(

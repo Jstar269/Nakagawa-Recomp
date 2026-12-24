@@ -105,13 +105,21 @@ def notice_file_name(record: dict[str, Any]) -> str:
     return re.sub(r"[^A-Za-z0-9._-]", "_", record["name"]).strip("_") + ".txt"
 
 
+#: Set to 1 by the Make targets that build for this computer (player, the package compile).
+#: The release staging runs copy_build_assets.ps1 and stage_runtime_dlls.py itself, without it.
+LOCAL_BUILD_ENV = "NK_LOCAL_BUILD_NOTICES"
+
+
 def component_license_sources(
-    record: dict[str, Any], toolchain_root: Path | None, repo_root: Path
+    record: dict[str, Any], toolchain_root: Path | None, repo_root: Path, *, local_build: bool = False
 ) -> list[tuple[Path, str]]:
     """Resolve every declared license text, preferring in-tree copies.
 
     Each inventory entry is required. The local toolchain is a per-entry
     fallback; finding one declared text must not hide another missing notice.
+    A toolchain text that differs from the recorded one stops a release, whose
+    library versions are fixed. A ``local_build`` copies the libraries of the
+    user's own toolchain, so it takes the text that came with them (#5710).
     """
     sources: list[tuple[Path, str]] = []
     missing: list[str] = []
@@ -129,6 +137,11 @@ def component_license_sources(
                     f"LICENSE_TEXT_DRIFT: cannot read the toolchain license for "
                     f"{record.get('name', 'component')} ({toolchain_rel}): {exc}",
                 ) from exc
+            if actual_sha256 != expected_sha256 and local_build and toolchain_copy.read_bytes().strip():
+                print(f"LICENSE_TEXT_LOCAL: {record.get('name', 'component')}: this build takes the licence "
+                      f"text of your build tools ({toolchain_rel}), which differs from the recorded one")
+                sources.append((toolchain_copy, entry["file"]))
+                continue
             if actual_sha256 != expected_sha256:
                 raise PackageRouteError(
                     "PACKAGE_LICENSE_TEXT_MISSING",
@@ -272,6 +285,62 @@ def installed_package_version(toolchain_root: Path | None, package: str | None) 
         if wanted.match(values.get("%NAME%", "")):
             return values.get("%VERSION%", "unknown")
     return "unknown"
+
+
+def _pacman_sections(path: Path) -> dict[str, list[str]]:
+    """The ``%NAME%`` sections of a pacman database file, each with its lines."""
+    sections: dict[str, list[str]] = {}
+    for block in path.read_text(encoding="utf-8", errors="replace").split("\n\n"):
+        lines = block.strip().splitlines()
+        if lines and lines[0].startswith("%"):
+            sections[lines[0]] = [line.strip() for line in lines[1:]]
+    return sections
+
+
+def toolchain_dll_record(toolchain_root: Path | None, binary: Path) -> dict[str, Any] | None:
+    """A license record for a DLL the inventory does not know, from the MSYS2 package that installed it.
+
+    An MSYS2 update can add a library to SDL3_ttf before the inventory names it. A build on
+    that computer then takes the package's own license files, license name and version from
+    pacman's database (#5710). None when no package owns these exact bytes, or it installed
+    no license text: the DLL stays refused.
+    """
+    if toolchain_root is None:
+        return None
+    installed = toolchain_root / "bin" / binary.name
+    local_db = toolchain_root.parent / "var" / "lib" / "pacman" / "local"
+    if not installed.is_file() or not local_db.is_dir() or installed.read_bytes() != binary.read_bytes():
+        return None
+    prefix = f"{toolchain_root.name}/"
+    owned = f"{prefix}bin/{binary.name}".lower()
+    for entry in sorted(local_db.iterdir()):
+        if not (entry / "files").is_file() or not (entry / "desc").is_file():
+            continue
+        files = _pacman_sections(entry / "files").get("%FILES%", [])
+        if owned not in (name.lower() for name in files):
+            continue
+        desc = _pacman_sections(entry / "desc")
+        package = "".join(desc.get("%NAME%", [])[:1])
+        short_name = re.sub(r"^mingw-w64-[a-z0-9_]+-x86_64-", "", package)
+        texts = [name.removeprefix(prefix) for name in files
+                 if name.startswith(f"{prefix}share/licenses/") and not name.endswith("/")]
+        licenses = [
+            name.removeprefix("spdx:") if name.startswith("spdx:")
+            else "LicenseRef-MSYS2-" + re.sub(r"[^A-Za-z0-9.-]+", "-", name)
+            for name in desc.get("%LICENSE%", [])
+        ]
+        if not package or not texts or not licenses:
+            return None
+        url = "".join(desc.get("%URL%", [])[:1])
+        return {
+            "name": short_name,
+            "spdx_id": licenses[0] if len(licenses) == 1 else " AND ".join(f"({name})" for name in licenses),
+            "pacman_package": short_name,
+            "upstream_origin": url if url.startswith("https://") else f"https://packages.msys2.org/package/{package}",
+            "disposition": "copied_into_package",
+            "license_texts": [{"file": name, "toolchain_license_rel": name} for name in texts],
+        }
+    return None
 
 
 PREREQUISITE_INSTALL_RECORD = "installed.json"
@@ -901,8 +970,7 @@ def render_source_notice(
     source_components = [
         component for component in (components or [])
         if component.get("disposition") in ("copied_into_package", "statically_linked_subset")
-        and ("LGPL" in str(component.get("spdx_id", ""))
-             or "GPL-" in str(component.get("spdx_id", "")))
+        and "GPL" in str(component.get("spdx_id", ""))
     ]
     if source_components:
         lines.extend([
@@ -1106,6 +1174,7 @@ def generate_package_notices(
     toolchain_root: Path | None = None,
     custom_license_map: dict[str, dict[str, Any]] | None = None,
     project_outputs: Collection[str] = (),
+    local_build: bool | None = None,
 ) -> dict[str, Any]:
     """Generate THIRD_PARTY_NOTICES bundle, copy verbatim license texts, and enforce licensing gates.
 
@@ -1115,6 +1184,10 @@ def generate_package_notices(
     executable, not by a third-party record. A name that is also a recorded third-party
     runtime library is refused, so a caller cannot relabel one.
 
+    ``local_build`` says that the package is for this computer, not a release: a library of
+    the user's own MSYS2 brings its own license text (component_license_sources,
+    toolchain_dll_record). None reads LOCAL_BUILD_ENV, which the Make targets set.
+
     Raises:
         PackageRouteError("PACKAGE_LICENSE_RECORD_MISSING", ...): if any bundled binary lacks a license.
         PackageRouteError("PACKAGE_LICENSE_TEXT_MISSING", ...): if required license text is missing.
@@ -1122,6 +1195,8 @@ def generate_package_notices(
     package_dir = package_dir.resolve()
     if toolchain_root is None:
         toolchain_root = resolve_toolchain_root()
+    if local_build is None:
+        local_build = os.environ.get(LOCAL_BUILD_ENV) == "1"
 
     # Discover all bundled binaries: PE (.exe and .dll) and ELF (shared objects by name,
     # executables by content).
@@ -1283,6 +1358,11 @@ def generate_package_notices(
             record = custom_license_map[bin_lower]
         elif bin_lower in runtime_dlls:
             record = runtime_dlls[bin_lower]
+        elif local_build:
+            record = toolchain_dll_record(toolchain_root, binary)
+            if record is not None:
+                print(f"LICENSE_RECORD_LOCAL: {bin_name}: no licence is recorded for it, so this build takes "
+                      f"those of its MSYS2 package {record['name']}")
 
         if record is None:
             raise PackageRouteError(
@@ -1297,7 +1377,8 @@ def generate_package_notices(
         if "license_path" in record and Path(record["license_path"]).is_file():
             bundled_sources.append((Path(record["license_path"]), record["license_path"]))
         else:
-            bundled_sources = component_license_sources(record, toolchain_root, repo_root)
+            bundled_sources = component_license_sources(
+                record, toolchain_root, repo_root, local_build=local_build)
 
         if not bundled_sources:
             declared = [entry["file"] for entry in record.get("license_texts", [])]
@@ -1315,7 +1396,7 @@ def generate_package_notices(
 
         msys2_package = record.get("pacman_package")
         spdx_id = str(record["spdx_id"])
-        requires_source_offer = "LGPL" in spdx_id or "GPL-" in spdx_id
+        requires_source_offer = "GPL" in spdx_id
         upstream_origin = record.get("upstream_origin", "NOASSERTION")
         source_offer_copy = (
             record.get("disposition") == "copied_into_package" and requires_source_offer
@@ -1370,6 +1451,9 @@ def generate_package_notices(
         license_files_to_copy.append((target_lic_name, bundled_sources[0][0], record["name"]))
         for extra_src, extra_display in bundled_sources[1:]:
             extra_name = f"{Path(clean_slug).stem}-{Path(extra_display).name}"
+            if extra_name in components[-1].get("additional_license_files", []):
+                # A package can hold two texts of one name in different folders.
+                extra_name = f"{Path(clean_slug).stem}-{'-'.join(Path(extra_display).parts)}"
             components[-1].setdefault("additional_license_files", []).append(extra_name)
             license_files_to_copy.append(
                 (extra_name, extra_src, f"{record['name']} ({Path(extra_display).name})")

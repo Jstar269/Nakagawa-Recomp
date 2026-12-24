@@ -4,7 +4,9 @@
 from __future__ import annotations
 
 import ast
+import contextlib
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -14,6 +16,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import types
 import unittest
 from typing import Any
@@ -2386,6 +2389,75 @@ class PackageCacheTests(unittest.TestCase):
             # The package that was in place before stays in place.
             self.assertEqual((target / "package.json").read_text(encoding="utf-8"), '{"new": true}')
 
+    def test_planner_promotion_waits_for_a_program_that_reads_the_new_files(self) -> None:
+        """#5694: a scanner holds a file of the finished package open for a moment, which
+        on Windows refuses the rename of its folder; the package still arrives."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            workspace = root / "workspace"
+            workspace.mkdir()
+            (workspace / "game.exe").write_bytes(b"new")
+            destination = root / "package"
+            destination.mkdir()
+            (destination / "game.exe").write_bytes(b"previous")
+            real_copytree = shutil.copytree
+            scans: list[threading.Timer] = []
+
+            def scanned_copytree(source, target, **options):
+                copied = real_copytree(source, target, **options)
+                for folder in (Path(target), destination):
+                    handle = open(folder / "game.exe", "rb")
+                    scans.append(threading.Timer(0.3, handle.close))
+                    scans[-1].start()
+                return copied
+
+            try:
+                with mock.patch.object(title_codegen_plan.shutil, "copytree",
+                                       side_effect=scanned_copytree):
+                    title_codegen_plan._promote_package(workspace, destination)
+            finally:
+                for scan in scans:
+                    scan.join()
+            self.assertEqual(len(scans), 2)
+            self.assertEqual((destination / "game.exe").read_bytes(), b"new")
+            self.assertEqual(sorted(p.name for p in root.iterdir()), ["package", "workspace"])
+
+    def test_planner_promotion_that_stays_locked_keeps_the_previous_package(self) -> None:
+        """#5694: after the last try the build names the reason, and the package that was
+        there stays."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            workspace = root / "workspace"
+            workspace.mkdir()
+            (workspace / "game.exe").write_bytes(b"new")
+            destination = root / "package"
+            destination.mkdir()
+            (destination / "game.exe").write_bytes(b"previous")
+            real_replace = os.replace
+            tries: list[str] = []
+
+            def locked_replace(source, target):
+                if ".staging-" in Path(source).name:
+                    tries.append(Path(source).name)
+                    raise PermissionError(13, "Access is denied")
+                real_replace(source, target)
+
+            with mock.patch.object(package_cache, "FOLDER_RENAME_RETRY_DELAYS_S", (0.0, 0.0)), \
+                    mock.patch.object(package_cache.os, "replace", side_effect=locked_replace):
+                with self.assertRaises(title_codegen_plan.PackageRouteError) as raised:
+                    title_codegen_plan._promote_package(workspace, destination)
+            self.assertEqual(len(tries), 3)
+            self.assertEqual(raised.exception.code, "PACKAGE_FOLDER_LOCKED")
+            self.assertIn("Windows kept the new package folder in use", str(raised.exception))
+            self.assertEqual((destination / "game.exe").read_bytes(), b"previous")
+            self.assertEqual(sorted(p.name for p in root.iterdir()), ["package", "workspace"])
+            # The player shows the planner's sentence, not only an exit code.
+            stderr = f"note\n{raised.exception.code}: {raised.exception}\n"
+            self.assertEqual(
+                nk_cli._package_build_failure_message(stderr, 2, root / "build.log"),
+                f"PACKAGE_FOLDER_LOCKED: {raised.exception}",
+            )
+
     def test_next_build_restores_a_package_an_interrupted_swap_left_aside(self) -> None:
         """A build stopped between the swap's two renames leaves the old package in the
         cache folder; the next build puts the newest one back before anything else, so
@@ -2874,6 +2946,43 @@ class PackageCacheTests(unittest.TestCase):
             title_codegen_plan._read_static_coverage(rebuild / "synthetic_recomp_coverage.json"),
             {"functions": 3},
         )
+
+    def test_a_stage_another_program_holds_costs_no_finished_build(self) -> None:
+        """#5694: the copy of the generated code only makes a later rebuild faster."""
+        package_dir, key, _cache = self._runtime_v3_package("held-stage")
+        self._write_build_outputs(package_dir)
+        build_outputs = nk_cli._package_build_output_paths(package_dir)
+        stage_dir = package_cache.aot_stage_root(self.root / "cache", key)
+        real_replace = os.replace
+
+        def replace(source, target) -> None:
+            if Path(target) == stage_dir:
+                tries.append(target)
+                raise PermissionError(13, "Access is denied")
+            real_replace(source, target)
+
+        tries: list[object] = []
+        out = io.StringIO()
+        with (
+            mock.patch.object(package_cache, "FOLDER_RENAME_RETRY_DELAYS_S", (0.0, 0.0)),
+            mock.patch.object(package_cache.os, "replace", side_effect=replace),
+            contextlib.redirect_stdout(out),
+        ):
+            stage = nk_cli._cache_aot_stage(
+                package_dir, build_outputs, stage_dir, key, self.identity, "synthetic",
+                planner_accepted=False,
+            )
+        self.assertIsNone(stage)
+        self.assertEqual(len(tries), 3)
+        self.assertIn("AOT_STAGE_NOT_CACHED: another program kept", out.getvalue())
+        self.assertEqual(list(stage_dir.parent.iterdir()), [], "nothing half-made stays")
+        nk_cli._trim_runtime_package(package_dir, "synthetic", stage, build_outputs)
+        package_cache.write_completion_manifest(
+            package_dir, key, title_input_identity=self.identity)
+        valid, reason = package_cache.validate_package_cache(package_dir, expected_key=key)
+        self.assertTrue(valid, reason)
+        for name in ("synthetic.exe", "synthetic_image.bin", "synthetic_recomp_stubs.txt"):
+            self.assertTrue((package_dir / name).is_file(), name)
 
     def test_damaged_or_refused_stage_is_replaced_never_re_signed(self) -> None:
         for planner_accepted in (True, False):

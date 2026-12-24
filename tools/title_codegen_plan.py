@@ -1350,6 +1350,15 @@ def _resolve_make_safe_build_root(intended_output_dir: Path) -> Path:
     )
 
 
+def _replace_package_folder(source: Path, target: Path) -> None:
+    from nk_core import package_cache  # lazy, as on the rest of the package route
+
+    try:
+        package_cache.replace_folder(source, target)
+    except package_cache.FolderInUseError as exc:
+        raise PackageRouteError("PACKAGE_FOLDER_LOCKED", str(exc)) from exc
+
+
 def _promote_package(build_workspace: Path, destination: Path) -> None:
     dest_parent = destination.parent
     dest_parent.mkdir(parents=True, exist_ok=True)
@@ -1363,12 +1372,12 @@ def _promote_package(build_workspace: Path, destination: Path) -> None:
                     "PACKAGE_OUTPUT_CONFLICT", "existing package destination is a symlink"
                 )
             backup_dir = dest_parent / f".{destination.name}.backup-{time.time_ns()}"
-            os.replace(destination, backup_dir)
+            _replace_package_folder(destination, backup_dir)
         try:
-            os.replace(staging_dir, destination)
-        except Exception:
+            _replace_package_folder(staging_dir, destination)
+        except BaseException:
             if backup_dir is not None and backup_dir.exists() and not destination.exists():
-                os.replace(backup_dir, destination)
+                _replace_package_folder(backup_dir, destination)
             raise
         else:
             if backup_dir is not None and backup_dir.exists():
@@ -3032,7 +3041,8 @@ def build_package(
         # identity is package metadata and remains in the user's data root.
         # The linked title (an executable, or Android's lib<title>.so) is the build's own
         # output, not a third-party library.
-        generate_package_notices(build_workspace, repo_root=ROOT, project_outputs=(executable_name,))
+        generate_package_notices(build_workspace, repo_root=ROOT, project_outputs=(executable_name,),
+                                 local_build=True)
         report_path = build_workspace / "build-report.json"
         package_path = build_workspace / "package.json"
         report_path.write_text(_build_report_text(report), encoding="utf-8", newline="\n")

@@ -1051,6 +1051,36 @@ def _psp_container_kernel_mode(header: bytes) -> bool:
     )
 
 
+_MODULE_STAGE_PREFIX = "module-stage-"
+_MODULE_STAGE_LOCK_SUFFIX = ".lock"
+#: The open lock file of each module stage this process made and has not removed.
+_held_module_stages: dict[Path, BinaryIO] = {}
+
+
+def _module_stage_lock_path(module_dir: Path) -> Path:
+    return module_dir.with_name(module_dir.name + _MODULE_STAGE_LOCK_SUFFIX)
+
+
+def _module_stage_in_use(module_dir: Path) -> bool:
+    """Whether the run that made this module stage still holds its lock.
+
+    A stage with no lock file is from a version that wrote none, or its run has ended.
+    """
+    try:
+        handle = open(_module_stage_lock_path(module_dir), "r+b")
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    with handle:
+        try:
+            _try_lock_file(handle)
+        except OSError:
+            return True
+        _unlock_file(handle)
+    return False
+
+
 def _stage_iso_modules(
     iso_path: Path, user_root: Path, disc_id: str, candidates: list[dict]
 ) -> Path:
@@ -1058,8 +1088,15 @@ def _stage_iso_modules(
         user_root, user_root / "experimental" / disc_id, "Experimental profile directory"
     )
     profile_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-    module_dir = Path(tempfile.mkdtemp(prefix="module-stage-", dir=profile_dir))
+    # A bring-up stages outside the build lock, so the folder has a lock of its own, taken
+    # before the folder exists: a build may remove any stage whose lock nobody holds.
+    descriptor, lock_name = tempfile.mkstemp(
+        prefix=_MODULE_STAGE_PREFIX, suffix=_MODULE_STAGE_LOCK_SUFFIX, dir=profile_dir)
+    module_dir = Path(lock_name.removesuffix(_MODULE_STAGE_LOCK_SUFFIX))
+    _held_module_stages[module_dir] = os.fdopen(descriptor, "r+b")
     try:
+        _try_lock_file(_held_module_stages[module_dir])
+        module_dir.mkdir(mode=0o700)
         _copy_plain_iso_modules(iso_path, user_root, module_dir, candidates)
     except BaseException:
         # A partial copy of the title's modules is not left in the profile folder.
@@ -1077,6 +1114,11 @@ def _remove_module_stage(module_dir: Path) -> None:
     except OSError as exc:
         print(f"warning: the staged copies of the game's modules could not be removed: {exc}",
               file=sys.stderr)
+    held = _held_module_stages.pop(module_dir, None)
+    if held is not None:
+        held.close()
+        with contextlib.suppress(OSError):
+            _module_stage_lock_path(module_dir).unlink(missing_ok=True)
 
 
 def _copy_plain_iso_modules(
@@ -2625,6 +2667,76 @@ def _prune_package_cache(cache_dir: Path, protected_entry: Path | None = None) -
         )
 
 
+# The names a build gives the folders it works in: title_codegen_plan's build folder, Ace
+# inputs and package promotion, and _cache_aot_stage's copy, beside what they become.
+_BUILD_WORK_FOLDER_RE = re.compile(
+    r"\.(?:build|ace)-.+|\.(?:package|[0-9a-f]{16})\.(?:staging|backup|new)-.+")
+
+
+def _remove_folder_tree(folder: Path) -> None:
+    """shutil.rmtree, also for the files below Windows' path limit that a build wrote
+    through a shorter name of the folder."""
+    try:
+        shutil.rmtree(folder)
+    except OSError:
+        if os.name != "nt":
+            raise
+        text = os.path.abspath(folder).replace("/", "\\")
+        long_name = "\\\\?\\UNC" + text[1:] if text.startswith("\\\\") else "\\\\?\\" + text
+        shutil.rmtree(long_name)
+
+
+def _remove_stopped_build_folders(user_root: Path, disc_id: str, cache_dir: Path, reporter) -> None:
+    """Remove the work folders that stopped builds of this disc left (#5703).
+
+    A cancel, a closed player or a power cut ends a build before it removes them. The
+    caller holds the disc's build lock, so no other build is using one. A folder that
+    cannot be removed stays for the next build and never stops this one.
+    """
+    def is_promotion(name: str) -> bool:
+        return name.startswith(f".{disc_id}.staging-")
+
+    def is_build_work(name: str) -> bool:
+        return _BUILD_WORK_FOLDER_RE.fullmatch(name) is not None
+
+    def is_module_stage(name: str) -> bool:
+        return name.startswith(_MODULE_STAGE_PREFIX)
+
+    def folders(parent: Path) -> list[Path]:
+        try:
+            _require_package_directory(user_root, parent, "Build work folder")
+            return [entry for entry in sorted(parent.iterdir())
+                    if entry.is_dir() and not _is_link(entry)]
+        except (OSError, PackageBuildError):
+            return []  # Missing, unreadable, or a link that leads somewhere else.
+
+    places = [
+        (user_root / "packages", is_promotion),
+        (android_export_root(user_root, disc_id) / "packages", is_promotion),
+        (cache_dir / "aot-stages", is_build_work),
+        *((entry, is_build_work) for entry in folders(cache_dir / "entries")),
+        (user_root / "experimental" / disc_id, is_module_stage),
+    ]
+    removed = 0
+    for parent, is_work_folder in places:
+        for folder in folders(parent):
+            if not is_work_folder(folder.name):
+                continue
+            stage = is_work_folder is is_module_stage
+            if stage and _module_stage_in_use(folder):
+                continue
+            try:
+                _remove_folder_tree(folder)
+                if stage:
+                    _module_stage_lock_path(folder).unlink(missing_ok=True)
+            except OSError as exc:
+                reporter.log(f"STOPPED_BUILD_KEPT: {folder} could not be removed: {exc}")
+            else:
+                removed += 1
+    if removed:
+        reporter.log(f"STOPPED_BUILDS_REMOVED: {removed} work folder(s) of stopped builds")
+
+
 def _package_codegen_options(manifest: dict, environment: dict[str, str]) -> dict:
     executable = manifest["executable"]
     spans = executable.get("extra_executable_spans", [])
@@ -2740,40 +2852,12 @@ def _current_package_cache_key(
     )
 
 
-# Windows refuses to rename a folder while any file inside it is open, and an
-# antivirus scan of the package executable that was just copied holds such a
-# handle for a moment (#308 sweep: "[WinError 5] Access is denied" on the final
-# rename of an otherwise valid package). The rename is retried for about ten
-# seconds before the build stops with a named boundary; no other error retries.
-PACKAGE_PROMOTION_RETRY_DELAYS_S = (0.1, 0.25, 0.5, 1.0, 2.0, 2.0, 2.0, 2.0)
-
-
-def _is_transient_folder_lock(exc: OSError) -> bool:
-    # [WinError 5] access denied and [WinError 32] sharing violation: another
-    # process (an antivirus scan, an indexer) has a file inside the folder open.
-    return isinstance(exc, PermissionError) or getattr(exc, "winerror", None) in (5, 32)
-
-
 def _replace_package_folder(source: Path, target: Path, *, sleeper=None,
                             delays=None) -> None:
-    if sleeper is None:
-        sleeper = time.sleep
-    if delays is None:
-        delays = PACKAGE_PROMOTION_RETRY_DELAYS_S if os.name == "nt" else ()
-    for delay in (*delays, None):
-        try:
-            os.replace(source, target)
-            return
-        except OSError as exc:
-            if not _is_transient_folder_lock(exc):
-                raise
-            if delay is None:
-                raise PackageBuildError(
-                    "PACKAGE_FOLDER_LOCKED: Windows kept the new package folder in use, so it "
-                    "could not be moved into place (an antivirus scan of the new files can do "
-                    f"this). Wait a moment, then build again. Detail: {exc}"
-                ) from exc
-            sleeper(delay)
+    try:
+        package_cache.replace_folder(source, target, sleeper=sleeper, delays=delays)
+    except package_cache.FolderInUseError as exc:
+        raise PackageBuildError(f"PACKAGE_FOLDER_LOCKED: {exc}") from exc
 
 
 def _restore_interrupted_swap(target_dir: Path, cache_dir: Path) -> Path | None:
@@ -3384,6 +3468,10 @@ def _first_build_diagnostic(output: str, limit: int = 300) -> str | None:
 
 
 def _package_build_failure_message(output: str, returncode: int, log_file: Path | None) -> str:
+    for line in output.splitlines():
+        if line.startswith("PACKAGE_FOLDER_LOCKED: "):
+            # The planner's own stop after a finished compile: it says what to do, whole.
+            return line.strip()
     diagnostic = _first_build_diagnostic(output)
     log_note = f"full log: {log_file}" if log_file else ""
     if diagnostic:
@@ -4043,6 +4131,7 @@ def _package_extract(st):
     else:
         if marker.read_text(encoding="ascii") != "Nakagawa Recomp package cache v1\n":
             raise PackageBuildError("Package cache marker is not recognized; refusing to replace it.")
+    _remove_stopped_build_folders(user_root, disc_id, cache_dir, reporter)
     elf_path = cache_dir / "selected.elf"
     actual_hash = (
         _copy_decrypted_elf(Path(str(decrypted_eboot)), elf_path)
@@ -4729,9 +4818,14 @@ def _cache_aot_stage(
             raise PackageBuildError(
                 f"Generated-code stage failed its own check ({decision.detail})."
             )
-        os.replace(temporary, stage_dir)
-    except BaseException:
+        package_cache.replace_folder(temporary, stage_dir)
+    except BaseException as exc:
         shutil.rmtree(temporary, ignore_errors=True)
+        if isinstance(exc, package_cache.FolderInUseError):
+            # The copy only makes a later rebuild faster: the finished build goes on without it.
+            print("AOT_STAGE_NOT_CACHED: another program kept the generated code's folder in use, "
+                  f"so a later rebuild generates it again ({exc.__cause__})")
+            return None
         raise
     return stage_dir
 

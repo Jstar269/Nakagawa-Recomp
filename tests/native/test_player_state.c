@@ -16505,6 +16505,68 @@ static void test_removal_takes_every_enhanced_build(void) {
     printf("PASS: remove game and data takes every enhanced build of the title\n");
 }
 
+/* #5703: a build stopped while it moves the finished package into place leaves a
+ * packages/.<DISC>.staging-* copy, which nothing removed once the game was gone.
+ *
+ * Failing before: the plan's package bytes were the plain package's alone (3000) and both
+ * copies were still there after the removal. */
+static void test_removal_takes_the_copies_stopped_builds_left(void) {
+    RemovalFixture f;
+    PlayerRemovalPlan plan;
+    char error[NK_MAX_PATH + 128];
+    char packages[NK_MAX_PATH * 2];
+    char path[NK_MAX_PATH * 3];
+    static const char *const copies[] = {
+        ".RMVE05703.staging-ab12cd34", ".RMVE05703.staging-ef56gh78"
+    };
+    /* Another disc's copy, a name with nothing after the prefix, and no copy at all. */
+    static const char *const others[] = {
+        ".RMVE05704.staging-ab12cd34", ".RMVE05703.staging-", ".RMVE05703.other"
+    };
+    removal_fixture_make(&f, "RMVE05703");
+    PlayerApp *app = removal_test_app(&f, "RMVE05703");
+    removal_test_path(packages, sizeof(packages), f.build_root, "packages", NULL, NULL);
+    for (size_t i = 0; i < 2u; ++i) {
+        removal_test_path(path, sizeof(path), packages, copies[i], NULL, NULL);
+        removal_test_tree(path, "package.json", 100u * (i + 1u));
+    }
+    for (size_t i = 0; i < 3u; ++i) {
+        removal_test_path(path, sizeof(path), packages, others[i], NULL, NULL);
+        removal_test_tree(path, "package.json", 7);
+    }
+    assert(player_app_plan_game_removal(app, 0, &plan));
+    assert(plan.kind_bytes[PLAYER_REMOVAL_PACKAGE] == 3000u + 100u + 200u);
+    /* More copies than a plan holds never keep the game from being removed. */
+    for (unsigned i = 0; i < PLAYER_REMOVAL_PATH_CAP; ++i) {
+        char name[48];
+        snprintf(name, sizeof(name), ".RMVE05703.staging-many%u", i);
+        removal_test_path(path, sizeof(path), packages, name, NULL, NULL);
+        removal_test_tree(path, "package.json", 1);
+    }
+    assert(player_app_plan_game_removal(app, 0, &plan));
+    assert(plan.path_count == PLAYER_REMOVAL_PATH_CAP);
+    for (unsigned i = 0; i < PLAYER_REMOVAL_PATH_CAP; ++i) {
+        char name[48];
+        snprintf(name, sizeof(name), ".RMVE05703.staging-many%u", i);
+        removal_test_path(path, sizeof(path), packages, name, NULL, NULL);
+        assert(nk_platform_remove_tree(path, NULL));
+    }
+    assert(player_app_remove_game_and_data(app, 0, 0u, error, sizeof(error)));
+    assert(!nk_platform_dir_exists(f.package));
+    for (size_t i = 0; i < 2u; ++i) {
+        removal_test_path(path, sizeof(path), packages, copies[i], NULL, NULL);
+        assert(!nk_platform_dir_exists(path));
+    }
+    for (size_t i = 0; i < 3u; ++i) {
+        removal_test_path(path, sizeof(path), packages, others[i], NULL, NULL);
+        assert(nk_platform_dir_exists(path));
+        assert(nk_platform_remove_tree(path, NULL));
+    }
+    remove(app->library.library_path);
+    free(app);
+    printf("PASS: remove game and data takes the package copies stopped builds left\n");
+}
+
 /* #4942: Import on Android writes imported-packages/<DISC>.json beside packages/, naming the
  * package it installed. Remove takes it with the package, so it never names a build the
  * library no longer has, and counts it in the package's size; another disc's record stays.
@@ -33287,6 +33349,7 @@ int main(int argc, char **argv) {
 #endif
     test_remove_from_library_deletes_what_nakagawa_built();
     test_removal_takes_every_enhanced_build();
+    test_removal_takes_the_copies_stopped_builds_left();
     test_removal_takes_the_android_import_record();
     test_removal_says_when_the_card_stays();
     test_removal_without_a_library_file_deletes_nothing();

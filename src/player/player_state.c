@@ -6058,6 +6058,21 @@ static bool player_removal_variant_entry(const char *name, bool is_dir, void *ct
     return true;
 }
 
+/* The copies of a package that builds left in packages/ when they were stopped while moving
+   it into place (#5703): the folders named prefix (".<DISC>.staging-") and more. A plan with
+   no room for another leaves the rest, so they never keep the game from being removed. */
+static bool player_removal_staging_entry(const char *name, bool is_dir, void *ctx) {
+    PlayerRemovalVariantScan *scan = (PlayerRemovalVariantScan *)ctx;
+    if (!is_dir || strncmp(name, scan->prefix, scan->prefix_length) != 0 ||
+        !name[scan->prefix_length]) {
+        return true;
+    }
+    if (scan->plan->path_count >= PLAYER_REMOVAL_PATH_CAP) return false;
+    scan->ok = player_removal_add(scan->plan, PLAYER_REMOVAL_PACKAGE, PLAYER_REMOVAL_ALWAYS,
+                                  NULL, scan->build_root, "packages", name, NULL) && scan->ok;
+    return true;
+}
+
 bool player_app_uses_portable_data(const PlayerApp *app) {
     return app != NULL && app->user_data_root[0] == '\0' && nk_portable_root_in_effect();
 }
@@ -6176,6 +6191,20 @@ bool player_app_plan_game_removal(const PlayerApp *app, int game_index,
         } else {
             ok = player_removal_add(plan, PLAYER_REMOVAL_EXTRACTED, PLAYER_REMOVAL_SAVES, NULL,
                                     saves_root, disc, NULL, NULL) && ok;
+        }
+    }
+    if (have_build) {
+        /* Last, so that every other folder has its place in the plan. */
+        char packages_dir[NK_MAX_PATH], folder[NK_MAX_DISC_ID_LEN];
+        PlayerRemovalVariantScan scan = {plan, build_root, "", 0u, true};
+        int n = snprintf(packages_dir, sizeof(packages_dir), "%s%cpackages", build_root,
+                         nk_platform_path_separator());
+        if (n > 0 && (size_t)n < sizeof(packages_dir) && nk_platform_dir_exists(packages_dir) &&
+            nk_title_manifest_package_dir_name(disc, NULL, folder, sizeof(folder))) {
+            snprintf(scan.prefix, sizeof(scan.prefix), ".%s.staging-", folder);
+            scan.prefix_length = strlen(scan.prefix);
+            ok = nk_platform_list_dir(packages_dir, player_removal_staging_entry, &scan) &&
+                 scan.ok && ok;
         }
     }
     player_removal_measure(plan);
