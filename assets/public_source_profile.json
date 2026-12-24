@@ -255,6 +255,8 @@
     "assets/titles/showcase-scene.json",
     "assets/titles/synthetic-title2.json",
     "assets/titles/synthetic.json",
+    "assets/update_signing_key.pub",
+    "assets/update_signing_key_pq.pub",
     "assets/upstream/innosetup.lock.json",
     "assets/upstream/pspdev.NOTICE.md",
     "assets/upstream/pspdev.evidence.json",

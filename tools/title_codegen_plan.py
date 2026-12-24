@@ -2437,20 +2437,23 @@ def _linux_host() -> bool:
     return sys.platform.startswith("linux")
 
 
-def _refuse_missing_build_libraries(target: str, make_command: str | None = None) -> None:
+def _refuse_missing_build_libraries(target: str, make_command: str | None = None,
+                                    python_command: str = "python") -> None:
     """Stop a Linux package build for this PC that lacks SDL3 or Vulkan development files.
 
     A game is compiled against both sets of headers and linked with both libraries, so
     without them Make would generate code for minutes and then stop in the compiler. This
-    asks first, in the environment Make is about to run in and of the Make about to run
-    (`make_command`, as build_package takes it), and names what is missing (#4053). A
+    asks first, in the environment Make is about to run in, with the Python it will use
+    (`python_command`: a Linux system may have no `python` command) and of the Make about to
+    run (`make_command`, as build_package takes it), and names what is missing (#4053). A
     Windows build and an Android export find their own SDL3 and Vulkan and are not asked.
     """
     if target != "host" or not _linux_host():
         return
     import nk_doctor_checks
 
-    refusal = nk_doctor_checks.linux_build_library_gaps(os.environ, make_command=make_command)
+    refusal = nk_doctor_checks.linux_build_library_gaps(
+        {**os.environ, "PYTHON": _plain_program(python_command)}, make_command=make_command)
     if refusal:
         raise PackageRouteError("BUILD_LIBRARIES_MISSING", refusal.partition(": ")[2])
 
@@ -2577,7 +2580,7 @@ def build_package(
     if check_build_libraries:
         # After the checks of the request itself, before anything is written, staged,
         # analysed or handed to Make.
-        _refuse_missing_build_libraries(target, make_command)
+        _refuse_missing_build_libraries(target, make_command, python_command)
     selected_name = _package_game_name(normalized, game_name)
     # The output directory is written by the Make recipes, so it must itself be
     # Make-safe. Inputs are staged into it when their own paths are not.
@@ -2962,6 +2965,11 @@ def build_package(
             build_environment["CODEGEN_USER_ARGS"] = codegen_args
             build_environment["SYMBOL_MAP"] = snapshot
             make_overrides = (f"SYMBOL_MAP={snapshot}", f"CODEGEN_USER_ARGS={codegen_args}")
+        if build_workspace != output_dir and _needs_plain_name(Path(own_workspace).as_posix()):
+            # GCC writes a source's real path into its dependency file where that is the shorter
+            # one, as with a user folder called Łukasz, and Make then finds no rule for a name it
+            # can't read (#5618). This workspace is new, so no later Make run reads such a file.
+            make_overrides += ("DEPFLAGS=",)
         for make_target in _make_build_targets(native_only=pregenerated, aot_stage=aot_stage):
             jobs = build_jobs
             job_plan = jobs_plan

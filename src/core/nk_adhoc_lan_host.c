@@ -24,8 +24,8 @@
  *   - Refused where PPSSPP accepts: a source outside loopback and the served subnet (before any
  *     byte is read); a connection over the bounds of nk_adhoc_lan_host.h; a MAC already logged in
  *     (PPSSPP logs it and accepts it); a group-address (multicast) MAC; a nickname with a control
- *     byte (below 0x20, or 0x7F) before its first zero byte; a client that sends more lobby
- *     packets per second than the limit. Each closes the connection, as PPSSPP's logout_user
+ *     byte (below 0x20, or 0x7F) before its first zero byte; a client that stays over the lobby
+ *     packet rate for NkLanHostLimits.flood_ms (what is over waits, unread, until then). Each closes the connection, as PPSSPP's logout_user
  *     closes the stream for the requests it refuses.
  *   - The peer id in CONNECT and DISCONNECT is a number the host gives each login (never 0, never
  *     two live players alike) where PPSSPP sends the client's IP address, which several consoles
@@ -227,7 +227,7 @@ typedef struct Link {
     size_t rx_len;
     size_t rx_cap;
     size_t rx_need; /* the unread bytes the packet at the front needs, when it stopped for more */
-    int rx_held;    /* the last processing stopped because the pump's budget ran out */
+    int rx_held;    /* the last processing stopped at the pump's budget or the per-second rate */
     uint8_t *tx;
     size_t tx_len;
     size_t tx_cap;
@@ -235,6 +235,8 @@ typedef struct Link {
     uint64_t win_ms;
     uint32_t win_frames;
     uint64_t win_bytes;
+    int win_over;     /* something waited for the end of this second */
+    uint64_t over_ms; /* the first of the seconds in a row in which something waited */
     int eof;
     int closing;   /* 0, or 1 + a WHY_ reason */
     int drain;     /* 0, or 1 + a WHY_ reason: closes once what is queued to it is sent */
@@ -449,6 +451,7 @@ static void link_init(Link *l, HostSock fd, uint32_t addr, uint16_t port, uint64
     l->opened_ms = now;
     l->last_rx_ms = now;
     l->win_ms = now;
+    l->over_ms = now;
     l->rx = rx;
     l->rx_cap = rx_cap;
     l->tx_limit = tx_limit;
@@ -572,17 +575,31 @@ static void link_flush(Link *l, uint64_t now) {
     }
 }
 
-/* One packet, frame or block toward the per-second limits; false once over either. */
+/* Whether the per-second limits have room for one more packet, frame or block. When they do not, it
+ * stays unread until the next second, and the sender's stream backs up behind it: after a pause a
+ * peer's waiting data comes all at once. Seconds like that in a row for flood_ms are a flood, which
+ * closes the connection. */
 static bool link_rate_ok(Link *l, uint64_t now, uint32_t frames_limit, uint64_t bytes_limit,
-                         size_t bytes) {
-    if (now - l->win_ms >= 1000u) {
+                         uint32_t flood_ms, size_t bytes) {
+    const uint64_t passed = now - l->win_ms;
+    if (passed >= 1000u) {
+        if (!l->win_over || passed >= 2000u) l->over_ms = now;
         l->win_ms = now;
         l->win_frames = 0u;
         l->win_bytes = 0u;
+        l->win_over = 0;
     }
+    if (l->win_frames < frames_limit && bytes <= bytes_limit && l->win_bytes <= bytes_limit - bytes)
+        return true;
+    l->win_over = 1;
+    l->rx_held = 1;
+    if (now - l->over_ms >= flood_ms) link_mark(l, WHY_FLOOD);
+    return false;
+}
+
+static void link_rate_count(Link *l, size_t bytes) {
     l->win_frames++;
     l->win_bytes += bytes;
-    return l->win_frames <= frames_limit && l->win_bytes <= bytes_limit;
 }
 
 /* ---- the lobby, translated from proAdhocServer.cpp ----------------------------------------- */
@@ -823,10 +840,8 @@ static void lobby_process(NkLanHost *h, int pi, uint64_t now) {
             l->rx_need = need;
             return;
         }
-        if (!link_rate_ok(l, now, h->lim.lobby_packets_per_s, UINT64_MAX, need)) {
-            link_mark(l, WHY_FLOOD);
-            return;
-        }
+        if (!link_rate_ok(l, now, h->lim.lobby_packets_per_s, UINT64_MAX, h->lim.flood_ms, need)) return;
+        link_rate_count(l, need);
         uint8_t pkt[NK_LOBBY_LOGIN_SIZE];
         memcpy(pkt, link_next(l), need);
         link_consume(l, need);
@@ -1082,11 +1097,10 @@ static void data_pdp(NkLanHost *h, int di, uint64_t now) {
             l->rx_need = total;
             return;
         }
-        if (!budget_take(h, di, total)) return;
-        if (!link_rate_ok(l, now, h->lim.data_frames_per_s, h->lim.data_bytes_per_s, total)) {
-            link_mark(l, WHY_FLOOD);
+        if (!link_rate_ok(l, now, h->lim.data_frames_per_s, h->lim.data_bytes_per_s, h->lim.flood_ms, total) ||
+            !budget_take(h, di, total))
             return;
-        }
+        link_rate_count(l, total);
         int ri = -1;
         if ((mac[0] & 1u) == 0u) {
             for (unsigned i = 0u; i < NK_LAN_HOST_MAX_DATA && ri < 0; i++) {
@@ -1138,11 +1152,11 @@ static void data_stream(NkLanHost *h, int di, uint64_t now) {
             l->rx_need = total;
             return;
         }
-        if (!link_room(&peer->link, total) || !budget_take(h, di, total)) return;
-        if (!link_rate_ok(l, now, h->lim.data_frames_per_s, h->lim.data_bytes_per_s, total)) {
-            link_mark(l, WHY_FLOOD);
+        if (!link_room(&peer->link, total) ||
+            !link_rate_ok(l, now, h->lim.data_frames_per_s, h->lim.data_bytes_per_s, h->lim.flood_ms, total) ||
+            !budget_take(h, di, total))
             return;
-        }
+        link_rate_count(l, total);
         if (!link_queue(&peer->link, now, link_next(l), total, NULL, 0u)) return;
 #ifdef NK_LAN_HOST_TEST_HOOKS
         h->ptp_bytes_queued += total;
@@ -1445,8 +1459,9 @@ NkLanHost *nk_lan_host_start(const NkLanHostConfig *cfg, char *err, size_t err_c
     h->prefix = ip_loopback(addr) ? 8u : cfg->prefix_len;
     h->lim = cfg->limits;
     if (!h->lim.handshake_ms) h->lim.handshake_ms = 5000u;
-    if (!h->lim.idle_ms) h->lim.idle_ms = 15000u;
-    if (!h->lim.slow_ms) h->lim.slow_ms = 10000u;
+    if (!h->lim.idle_ms) h->lim.idle_ms = 20000u;
+    if (!h->lim.slow_ms) h->lim.slow_ms = 30000u;
+    if (!h->lim.flood_ms) h->lim.flood_ms = 60000u;
     if (!h->lim.ptp_accept_ms) h->lim.ptp_accept_ms = 10000u;
     if (!h->lim.lobby_packets_per_s) h->lim.lobby_packets_per_s = 256u;
     if (!h->lim.data_frames_per_s) h->lim.data_frames_per_s = 4096u;
@@ -1529,7 +1544,7 @@ void nk_lan_host_pump(NkLanHost *h) {
         DataConn *d = &h->data[i];
         if (d->state != DATA_FREE) data_process(h, (int)i, now);
         /* End an EOF stream after relaying its complete blocks. A block waiting on the
-         * budget or its partner's queue must still be relayed. */
+         * budget, the rate or its partner's queue must still be relayed. */
         if (d->state != DATA_FREE && d->link.eof && !d->link.closing && !d->link.rx_held &&
             (d->state != DATA_STREAM || stream_input_done(&d->link) ||
              !data_ref(h, d->partner, d->partner_serial)))
@@ -1558,6 +1573,7 @@ void nk_lan_host_work_for_test(const NkLanHost *h, NkLanHostWorkForTest *out) {
     out->rx_bytes_moved = h->rx_moved;
     out->ptp_bytes_queued = h->ptp_bytes_queued;
     out->frames_last_pump = h->frames_last_pump;
+    out->limits = h->lim;
 }
 
 bool nk_lan_host_stream_input_done_for_test(size_t buffered, size_t needed) {
