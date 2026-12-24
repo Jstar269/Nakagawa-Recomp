@@ -1849,7 +1849,14 @@ One console is one data point; see §11. Nothing here closes issue #70
     pixel when it is one sixteenth past the centre.
 
   Runtime comparison: the renderers round to `floor(16 x + 0.375)`, taken from PPSSPP, for every corner. That is none of
-  these rules. `e-tri3` of PSP-GE-RASTER-001 only tells it from `floor(16 x + 0.5)`. No change is made with this record.
+  these rules (#5832). `e-tri3` of PSP-GE-RASTER-001 only tells it from `floor(16 x + 0.5)`. No change is made with this
+  record.
+
+  The native selftest runs the lists of PSP-GE-FAMILY-001, -002 and -003 through the software renderer and names each cell
+  that differs from the PSP with its issue: 15 of 95, 54 of 78 and 44 of 48. `gpu_coherence_selftest --case psp-family`
+  runs the same 221 lists through the Vulkan renderer at render scale 1. Of the 108 that the software renderer draws as
+  the PSP does, 98 are drawn on the GPU and equal the PSP, 9 draw nothing on either, and `sp-one` is 1 off in a colour
+  field. The other 113 agree with the software renderer within 2 per field.
 
 - **PSP-3000 runs of `ge-family` (2026-12-23 UTC)**: one PSP-3000, XMB context, system software 6.61
   (operator-declared; PSPLink `pspver` reports 6.6.0), PSPLink v3.2.1, custom firmware ARK-5 5.2.0

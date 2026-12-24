@@ -20384,6 +20384,31 @@ class GeFamilyEdgeProbeTests(unittest.TestCase):
         for there, back in zip(ends[:18:2], ends[1:18:2], strict=True):
             self.assertEqual(there, back[2:] + back[:2])
 
+    def test_the_selftests_carry_the_same_cells_and_psp_digests(self) -> None:
+        root = Path(__file__).resolve().parents[1]
+        native = (root / "tests" / "native" / "hle_thread_selftest.c").read_text(encoding="utf-8")
+        vulkan = (root / "src" / "rt" / "gpu_sdl3vk" / "ge_gpu_selftest.inc").read_text(encoding="utf-8")
+
+        def cut(text: str, start: str, end: str) -> str:
+            self.assertEqual(text.count(start), 1, start)
+            at = text.index(start)
+            return text[at:text.index(end, at)]
+
+        first = ("/* ==== GE family cells (PSP-GE-FAMILY-001", "/* ==== end of the GE family cells")
+        edges = ("/* ==== GE family edge cells (PSP-GE-FAMILY-002", "/* ==== end of the GE family edge cells")
+        self.assertEqual(cut(self.probe, *edges), cut(native, *edges))
+        self.assertEqual(cut(self.probe, *edges), cut(vulkan, *edges))
+        self.assertEqual(cut(native, *first), cut(vulkan, *first))
+        for table in ("s_gf_psp[GF_CELL_COUNT] = {", "s_g2_psp[G2_CELL_COUNT] = {", "s_g3_psp[G3_CELL_COUNT] = {"):
+            self.assertEqual(cut(native, table, "\n};"), cut(vulkan, table, "\n};"))
+        # The Vulkan case expects ge.c to differ from the PSP in exactly the cells the native test names.
+        known = [name for table in ("s_gf_known[] = {", "s_g2_known[] = {", "s_g3_known[] = {")
+                 for name in re.findall(r'"([a-z0-9-]+)"', cut(native, table, "\n};"))]
+        self.assertEqual(re.findall(r'"([a-z0-9-]+)"', cut(vulkan, "k_gf_vk_ge[] = {", "\n};")), known)
+        for call in ("    test_ge_family_edge_cells_match_psp();\n", "    test_ge_corner_grid_cells_match_psp();\n"):
+            self.assertIn(call, native)
+        self.assertIn("    if (!coherence_run_psp_family()) ok = 0;\n", vulkan)
+
     def test_only_the_saved_block_is_written_and_every_wait_is_bounded(self) -> None:
         code = _c_code(self.section)
         self.assertEqual(set(re.findall(r"\b(sce\w+)\s*\(", code)), {

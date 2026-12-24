@@ -45711,12 +45711,12 @@ static uint32_t g2_vertices(const struct g2_cell *c, uint8_t *out)
     const struct gf_cell b = g2_base(c);
     uint32_t at = 0, size = 0;
     if (c->kind == G2_SNAP) {
-        const int down = (c->arg & 4u) != 0u, far = (c->arg & 8u) != 0u, neg = (c->arg & 16u) != 0u;
+        const int down = (c->arg & 4u) != 0u, high = (c->arg & 8u) != 0u, neg = (c->arg & 16u) != 0u;
         for (uint32_t i = 0; i < 16u; i++) {
-            const float edge = (down ? far ? 20.5f : 4.5f : far ? 44.5f : 12.5f) + ((float)i - 8.0f) / 64.0f;
+            const float edge = (down ? high ? 20.5f : 4.5f : high ? 44.5f : 12.5f) + ((float)i - 8.0f) / 64.0f;
             const int end = (c->arg & 128u) != 0u;
-            const float whole = end ? down ? far ? 18.0f : 2.0f : far ? 38.0f : 6.0f
-                                    : down ? far ? 26.0f : 10.0f : far ? 52.0f : 20.0f;
+            const float whole = end ? down ? high ? 18.0f : 2.0f : high ? 38.0f : 6.0f
+                                    : down ? high ? 26.0f : 10.0f : high ? 52.0f : 20.0f;
             const float x0 = down ? 4.0f * (float)i : end ? whole : edge;
             const float y0 = !down ? 2.0f * (float)i : end ? whole : edge;
             const float x1 = down ? x0 + 4.0f : end ? edge : whole, y1 = !down ? y0 + 2.0f : end ? edge : whole;
@@ -45855,11 +45855,12 @@ static uint64_t g2_digest(const uint32_t *px)
 /* PSP-GE-FAMILY-002: the digest of the 64x32 buffer and its count of drawn pixels that each cell left on a
  * PSP-3000 (system software 6.61, probe case ge-family-edges, docs/HARDWARE_ORACLE.md). Index k is
  * g2_cells[k]. nx-fan is boot 364's: boot 365's has four pixels of the system menu beside the shape. */
-static const struct {
+struct g2_psp {
     const char *name;
     uint64_t psp;
     uint32_t lit;
-} s_g2_psp[G2_CELL_COUNT] = {
+};
+static const struct g2_psp s_g2_psp[G2_CELL_COUNT] = {
     {"ls-3760-up", 0x767ac796fbb1c425ull, 60u},
     {"ls-3760-up-b", 0x767ac796fbb1c425ull, 60u},
     {"ls-1860-up", 0xbeb335cd2db1c425ull, 60u},
@@ -45940,32 +45941,107 @@ static const struct {
     {"nx-to-xf", 0x03d95526b9474aa5ull, 512u},
 };
 
-/* The PSP-GE-FAMILY-002 cells the software GE is known to draw differently, each with its issue. */
-static const char *const s_g2_known[] = {
-    "ls-3760-up", "ls-3760-up-b", "ls-120-up", "ls-120-up-b", "ls-3760-dn", "ls-3760-dn-b", "ls-58-up",
-    "ls-58-up-b", "lg-2048", "lg-3000", "lg-3600", "lg-3700", "rs-spr-1-0", "rs-spr-0-1", "rs-spr-8-0",
-    "rs-spr-0-4", "rs-spr-19-9", "rs-spr-24-0", "rs-spr-0-10", "rs-spr-17-0", "rs-spr-18-0", "rs-spr-19-0",
-    "rs-full-8-0", "rs-full-0-4", "rs-full-16-8", "rs-tri-19-9", "cut-n-a", "cut-n-b", "cut-n-c",
-    "cut-n-ab", "cut-n-bc", "cut-n-ca", "nx-plain", "nx-world", "nx-view", "nx-centre", "nx-offset",
-    "nx-shade", "nx-tscale", "nx-format", "nx-twice", "nx-tris", "nx-fan", "nx-lines", "nx-sprite",
-    "nx-sprite-world", "nx-list", "nx-to-through", "nx-to-xf",
+/* PSP-GE-FAMILY-003, the same for g3_cells (probe case ge-corner-grid). */
+static const struct g2_psp s_g3_psp[G3_CELL_COUNT] = {
+    {"sn-tri-xf-x-lo", 0xa5ecc8bc35773e25ull, 242u},
+    {"sn-tri-xf-x-hi", 0x5206ef4abbfbd725ull, 248u},
+    {"sn-tri-xf-y-lo", 0x8ebedf569a564425ull, 356u},
+    {"sn-tri-xf-y-hi", 0xfb20689f28cba325ull, 368u},
+    {"sn-tri-thr-x-lo", 0xa3c9855bec63d725ull, 248u},
+    {"sn-tri-thr-x-hi", 0x5206ef4abbfbd725ull, 248u},
+    {"sn-tri-thr-y-lo", 0xd44ca52ce8cba325ull, 368u},
+    {"sn-tri-thr-y-hi", 0xfb20689f28cba325ull, 368u},
+    {"sn-spr-xf-x-lo", 0x50ac142dc4d80a25ull, 250u},
+    {"sn-spr-xf-x-hi", 0x1b59a8f300a4a325ull, 256u},
+    {"sn-spr-xf-y-lo", 0x8ebedf569a564425ull, 356u},
+    {"sn-spr-xf-y-hi", 0xfb20689f28cba325ull, 368u},
+    {"sn-spr-thr-x-lo", 0x24d2646ba0a4a325ull, 256u},
+    {"sn-spr-thr-x-hi", 0x1b59a8f300a4a325ull, 256u},
+    {"sn-spr-thr-y-lo", 0xd44ca52ce8cba325ull, 368u},
+    {"sn-spr-thr-y-hi", 0xfb20689f28cba325ull, 368u},
+    {"sn-tri-neg-x-lo", 0xa5ecc8bc35773e25ull, 242u},
+    {"sn-tri-neg-x-hi", 0x5206ef4abbfbd725ull, 248u},
+    {"sn-tri-neg-y-lo", 0x8ebedf569a564425ull, 356u},
+    {"sn-tri-neg-y-hi", 0xfb20689f28cba325ull, 368u},
+    {"sn-tri-c1000-x-lo", 0xa3c9855bec63d725ull, 248u},
+    {"sn-tri-c1000-x-hi", 0x5206ef4abbfbd725ull, 248u},
+    {"sn-tri-c3000-x-lo", 0xa5ecc8bc35773e25ull, 242u},
+    {"sn-tri-c3000-x-hi", 0x5206ef4abbfbd725ull, 248u},
+    {"sn-end-tri-xf-x-lo", 0x96b54de69bbf4825ull, 206u},
+    {"sn-end-tri-xf-x-hi", 0x5c2ead1f09dd6f25ull, 200u},
+    {"sn-end-tri-xf-y-lo", 0x6f61171bfa730225ull, 156u},
+    {"sn-end-tri-xf-y-hi", 0x0ac6facb6bfda325ull, 144u},
+    {"sn-end-tri-thr-x-lo", 0x5a866a7039756f25ull, 200u},
+    {"sn-end-tri-thr-x-hi", 0x5c2ead1f09dd6f25ull, 200u},
+    {"sn-end-tri-thr-y-lo", 0x29d35145abfda325ull, 144u},
+    {"sn-end-tri-thr-y-hi", 0x0ac6facb6bfda325ull, 144u},
+    {"sn-end-spr-xf-x-lo", 0x96b54de69bbf4825ull, 206u},
+    {"sn-end-spr-xf-x-hi", 0x5c2ead1f09dd6f25ull, 200u},
+    {"sn-end-spr-xf-y-lo", 0x6f61171bfa730225ull, 156u},
+    {"sn-end-spr-xf-y-hi", 0x0ac6facb6bfda325ull, 144u},
+    {"sn-end-spr-thr-x-lo", 0x5a866a7039756f25ull, 200u},
+    {"sn-end-spr-thr-x-hi", 0x5c2ead1f09dd6f25ull, 200u},
+    {"sn-end-spr-thr-y-lo", 0x29d35145abfda325ull, 144u},
+    {"sn-end-spr-thr-y-hi", 0x0ac6facb6bfda325ull, 144u},
+    {"sn-spr-neg-x-lo", 0x50ac142dc4d80a25ull, 250u},
+    {"sn-spr-neg-x-hi", 0x1b59a8f300a4a325ull, 256u},
+    {"sn-spr-c1000-x-lo", 0x24d2646ba0a4a325ull, 256u},
+    {"sn-spr-c1000-x-hi", 0x1b59a8f300a4a325ull, 256u},
+    {"sn-end-spr-neg-x-lo", 0x96b54de69bbf4825ull, 206u},
+    {"sn-end-spr-neg-x-hi", 0x5c2ead1f09dd6f25ull, 200u},
+    {"sn-end-spr-c1000-x-lo", 0x5a866a7039756f25ull, 200u},
+    {"sn-end-spr-c1000-x-hi", 0x5c2ead1f09dd6f25ull, 200u},
 };
 
-/* The software GE's buffer for every PSP-GE-FAMILY-002 cell, through production dispatch with the
- * probe's own lists, vertices and texture. Each cell matches the PSP but for exactly the known ones. */
-static void test_ge_family_edge_cells_match_psp(void) {
+/* The PSP-GE-FAMILY-002 cells the software GE is known to draw differently, each with its issue. */
+static const char *const s_g2_known[] = {
+    /* #5777: the ends of a line are not rounded as on a PSP; the longest ones also #5674 */
+    "ls-3760-up", "ls-3760-up-b", "ls-1860-up", "ls-1860-up-b", "ls-960-up", "ls-960-up-b", "ls-360-up",
+    "ls-360-up-b", "ls-120-up", "ls-120-up-b", "ls-3760-dn", "ls-3760-dn-b", "ls-58-up", "ls-58-up-b",
+    /* #5674: a line stops 2048 pixels from its first point */
+    "lg-3000", "lg-3600", "lg-3700",
+    /* #5717: REGION1 is ignored */
+    "rs-spr-1-0", "rs-spr-0-1", "rs-spr-8-0", "rs-spr-0-4", "rs-spr-19-9", "rs-spr-24-0", "rs-spr-0-10",
+    "rs-spr-17-0", "rs-spr-18-0", "rs-spr-19-0", "rs-full-8-0", "rs-full-0-4", "rs-full-16-8",
+    "rs-tri-19-9",
+    /* #5717: the split and the colour of a triangle the near plane cuts */
+    "cut-n-a", "cut-n-b", "cut-n-c", "cut-n-ab", "cut-n-bc", "cut-n-ca",
+    /* #5672, #5776: a PRIM of type 7 draws nothing */
+    "nx-plain", "nx-world", "nx-view", "nx-centre", "nx-offset", "nx-shade", "nx-tscale", "nx-format",
+    "nx-twice", "nx-tris", "nx-fan", "nx-lines", "nx-sprite", "nx-sprite-world", "nx-list",
+    "nx-to-through", "nx-to-xf",
+};
+
+/* The PSP-GE-FAMILY-003 cells it draws differently, all #5832. */
+static const char *const s_g3_known[] = {
+    /* the corners are rounded to floor(16 x + 0.375) */
+    "sn-tri-xf-x-lo", "sn-tri-xf-x-hi", "sn-tri-xf-y-lo", "sn-tri-xf-y-hi", "sn-tri-thr-x-lo",
+    "sn-tri-thr-x-hi", "sn-tri-thr-y-lo", "sn-tri-thr-y-hi", "sn-spr-xf-x-lo", "sn-spr-xf-y-lo",
+    "sn-spr-xf-y-hi", "sn-spr-thr-x-lo", "sn-spr-thr-x-hi", "sn-spr-thr-y-lo", "sn-spr-thr-y-hi",
+    "sn-tri-neg-x-lo", "sn-tri-neg-x-hi", "sn-tri-neg-y-lo", "sn-tri-neg-y-hi", "sn-tri-c1000-x-lo",
+    "sn-tri-c1000-x-hi", "sn-tri-c3000-x-lo", "sn-tri-c3000-x-hi", "sn-end-tri-xf-x-lo",
+    "sn-end-tri-xf-x-hi", "sn-end-tri-xf-y-lo", "sn-end-tri-xf-y-hi", "sn-end-tri-thr-x-lo",
+    "sn-end-tri-thr-x-hi", "sn-end-tri-thr-y-lo", "sn-end-tri-thr-y-hi", "sn-end-spr-xf-x-lo",
+    "sn-end-spr-xf-x-hi", "sn-end-spr-xf-y-lo", "sn-end-spr-xf-y-hi", "sn-end-spr-thr-x-lo",
+    "sn-end-spr-thr-x-hi", "sn-end-spr-thr-y-lo", "sn-end-spr-thr-y-hi", "sn-spr-neg-x-lo",
+    "sn-end-spr-neg-x-lo", "sn-end-spr-neg-x-hi", "sn-end-spr-c1000-x-lo", "sn-end-spr-c1000-x-hi",
+};
+
+/* The software GE's buffer for each cell of one table, through production dispatch with the probe's own
+ * lists, vertices and texture. Each cell matches the PSP but for exactly the known ones. */
+static void g2_run_table(const struct g2_cell *cells, const struct g2_psp *want, uint32_t cell_count,
+                         const char *const *known_names, size_t rows) {
     CpuState cpu;
     reset_fixture();
     sr_hle_init();
     const uint32_t list = 0x08900000u, vtx = 0x08904000u, tex = 0x08910000u, clut = 0x08918000u;
     const uint32_t fb = 0x04000000u + GF_FB_OFFSET;
-    const size_t rows = sizeof(s_g2_known) / sizeof(s_g2_known[0]);
     static uint32_t px[GF_STRIDE * GF_ROWS];
     unsigned names_ok = 1, synced = 1, count = 0, known = 0;
     gf_bytes(30u, (uint8_t *)SR_HOST(clut), GF_CLUT_BYTES);
     gf_bytes(1u, (uint8_t *)SR_HOST(tex), GF_TEX_BYTES);
-    for (uint32_t k = 0; k < G2_CELL_COUNT; k++) {
-        const struct g2_cell *c = &g2_cells[k];
+    for (uint32_t k = 0; k < cell_count; k++) {
+        const struct g2_cell *c = &cells[k];
         memset(SR_HOST(fb), 0, sizeof(px));
         (void)g2_vertices(c, (uint8_t *)SR_HOST(vtx));
         for (uint32_t part = 0; part < 2u; part++) {
@@ -45982,24 +46058,31 @@ static void test_ge_family_edge_cells_match_psp(void) {
             px[i] = MEM_R32(fb + i * 4u);
             lit += px[i] != 0u;
         }
-        if (strcmp(s_g2_psp[k].name, c->name) != 0) names_ok = 0;
+        if (strcmp(want[k].name, c->name) != 0) names_ok = 0;
         const uint64_t digest = g2_digest(px);
-        if (digest == s_g2_psp[k].psp && lit == s_g2_psp[k].lit) continue;
+        if (digest == want[k].psp && lit == want[k].lit) continue;
         count++;
         size_t row = 0;
-        while (row < rows && strcmp(s_g2_known[row], c->name) != 0) row++;
+        while (row < rows && strcmp(known_names[row], c->name) != 0) row++;
         if (row < rows) {
             known++;
             continue;
         }
         fprintf(stderr, "GE-FAMILY-EDGE %s software=0x%016llx (%u pixels) psp=0x%016llx (%u)\n", c->name,
-                (unsigned long long)digest, (unsigned)lit, (unsigned long long)s_g2_psp[k].psp,
-                (unsigned)s_g2_psp[k].lit);
+                (unsigned long long)digest, (unsigned)lit, (unsigned long long)want[k].psp, (unsigned)want[k].lit);
     }
-    expect(names_ok, "PSP-GE-FAMILY-002 digest table rows name the cells in table order");
-    expect(synced, "every PSP-GE-FAMILY-002 list is accepted and completes");
-    expect(count == known, "every PSP-GE-FAMILY-002 cell but the known ones matches the PSP");
-    expect(known == rows, "each known PSP-GE-FAMILY-002 difference is still there");
+    expect(names_ok, "the PSP's digest table rows name the cells in table order");
+    expect(synced, "every list is accepted and completes");
+    expect(count == known, "every cell but the known ones matches the PSP");
+    expect(known == rows, "each known difference is still there");
+}
+
+static void test_ge_family_edge_cells_match_psp(void) {
+    g2_run_table(g2_cells, s_g2_psp, G2_CELL_COUNT, s_g2_known, sizeof(s_g2_known) / sizeof(s_g2_known[0]));
+}
+
+static void test_ge_corner_grid_cells_match_psp(void) {
+    g2_run_table(g3_cells, s_g3_psp, G3_CELL_COUNT, s_g3_known, sizeof(s_g3_known) / sizeof(s_g3_known[0]));
 }
 
 /* ==== GE weight cells (PSP-GE-WEIGHT-001, #343) ====
@@ -86280,6 +86363,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_ge_raster_cells_match_psp();
     test_ge_family_cells_match_psp();
     test_ge_family_edge_cells_match_psp();
+    test_ge_corner_grid_cells_match_psp();
     test_dxt_blocks_match_psp();
     test_ge_weight_cells_match_psp();
     test_ge_alpha_only_clear_keeps_colour_under_dither();

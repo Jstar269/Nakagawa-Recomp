@@ -7001,12 +7001,12 @@ static uint32_t g2_vertices(const struct g2_cell *c, uint8_t *out)
     const struct gf_cell b = g2_base(c);
     uint32_t at = 0, size = 0;
     if (c->kind == G2_SNAP) {
-        const int down = (c->arg & 4u) != 0u, far = (c->arg & 8u) != 0u, neg = (c->arg & 16u) != 0u;
+        const int down = (c->arg & 4u) != 0u, high = (c->arg & 8u) != 0u, neg = (c->arg & 16u) != 0u;
         for (uint32_t i = 0; i < 16u; i++) {
-            const float edge = (down ? far ? 20.5f : 4.5f : far ? 44.5f : 12.5f) + ((float)i - 8.0f) / 64.0f;
+            const float edge = (down ? high ? 20.5f : 4.5f : high ? 44.5f : 12.5f) + ((float)i - 8.0f) / 64.0f;
             const int end = (c->arg & 128u) != 0u;
-            const float whole = end ? down ? far ? 18.0f : 2.0f : far ? 38.0f : 6.0f
-                                    : down ? far ? 26.0f : 10.0f : far ? 52.0f : 20.0f;
+            const float whole = end ? down ? high ? 18.0f : 2.0f : high ? 38.0f : 6.0f
+                                    : down ? high ? 26.0f : 10.0f : high ? 52.0f : 20.0f;
             const float x0 = down ? 4.0f * (float)i : end ? whole : edge;
             const float y0 = !down ? 2.0f * (float)i : end ? whole : edge;
             const float x1 = down ? x0 + 4.0f : end ? edge : whole, y1 = !down ? y0 + 2.0f : end ? edge : whole;
