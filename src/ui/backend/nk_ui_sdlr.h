@@ -152,6 +152,10 @@ bool nk_ui_ttf_add_font(NkUiTtf *ttf, int font, const char *path);
    texts need, such as the Japanese face. */
 bool nk_ui_ttf_add_font_deferred(NkUiTtf *ttf, int font, const char *path);
 
+/* A deferred font that could not be read, and a fallback that could not be opened at one size,
+   are tried again while a text needs them: after two seconds, then after twice the last wait
+   each time, up to about four minutes. */
+
 /* The font file bytes read into memory so far: every nk_ui_ttf_add_font file, and each
    deferred one once read. 0 for NULL or a build without SDL3_ttf. */
 size_t nk_ui_ttf_loaded_bytes(const NkUiTtf *ttf);

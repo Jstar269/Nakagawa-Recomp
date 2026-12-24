@@ -1322,6 +1322,8 @@ static int test_shapes_are_drawn_in_order(void) {
 #define LARGE_ALLOCATION ((size_t)1024u * 1024u)
 #define OVERSIZE_ALLOCATION ((size_t)256u * 1024u * 1024u)
 static bool g_fail_large_allocations;
+static size_t g_allocations;     /* SDL allocations asked for, ever */
+static size_t g_fail_allocation; /* the one of them that fails; 0: none */
 static size_t g_oversize_requests;
 static size_t g_oversize_largest;
 static SDL_malloc_func g_sdl_malloc;
@@ -1343,15 +1345,19 @@ static bool oversize(size_t count, size_t size) {
     return false;
 }
 
+static bool allocation_fails(void) {
+    return ++g_allocations == g_fail_allocation;
+}
+
 static void *SDLCALL test_malloc(size_t size) {
-    if (oversize(1u, size)) {
+    if (oversize(1u, size) || allocation_fails()) {
         return NULL;
     }
     return g_fail_large_allocations && size >= LARGE_ALLOCATION ? NULL : g_sdl_malloc(size);
 }
 
 static void *SDLCALL test_calloc(size_t count, size_t size) {
-    if (oversize(count, size)) {
+    if (oversize(count, size) || allocation_fails()) {
         return NULL;
     }
     return g_fail_large_allocations && size != 0u && count >= LARGE_ALLOCATION / size
@@ -1359,7 +1365,7 @@ static void *SDLCALL test_calloc(size_t count, size_t size) {
 }
 
 static void *SDLCALL test_realloc(void *memory, size_t size) {
-    if (oversize(1u, size)) {
+    if (oversize(1u, size) || allocation_fails()) {
         return NULL;
     }
     return g_fail_large_allocations && size >= LARGE_ALLOCATION ? NULL : g_sdl_realloc(memory, size);
@@ -1374,6 +1380,100 @@ static bool wrap_sdl_allocator(void) {
     return g_sdl_malloc != NULL && g_sdl_calloc != NULL && g_sdl_realloc != NULL &&
            g_sdl_free != NULL &&
            SDL_SetMemoryFunctions(test_malloc, test_calloc, test_realloc, test_free);
+}
+
+/* The face the last glyph of an A and a Japanese character comes from: 0 when no fallback had
+   the character, -1 when the text did not lay out. */
+static int title_face(NkUiTtf *ttf, int px) {
+    static const char title[] = "A\xE6\x97\xA5";
+    NkUiTextBackend text = nk_ui_ttf_backend(ttf);
+    NkUiGlyph glyphs[4];
+    int count = text.shape(text.user, 0, px, title, sizeof(title) - 1u, glyphs, 4);
+    return count > 0 ? (int)(glyphs[count - 1].glyph >> 24) : -1;
+}
+
+/* Opens new sizes, failing one SDL allocation of each, a later one each time, until the title's
+   last glyph comes from `face`. Measuring no text opens a size and lays nothing out, so only
+   the opening fails. Returns that size, or 0. */
+static int lose_a_fallback(NkUiTtf *ttf, int face) {
+    NkUiTextBackend text = nk_ui_ttf_backend(ttf);
+    int px;
+    for (px = 10; px < 200; ++px) {
+        g_fail_allocation = g_allocations + (size_t)(px - 9);
+        (void)text.measure(text.user, 0, px, "", 0);
+        g_fail_allocation = 0u;
+        if (title_face(ttf, px) == face) {
+            return px;
+        }
+    }
+    return 0;
+}
+
+/* SDL allocations 1000 layouts of the title take: a try to open a font takes at least one more. */
+static size_t title_allocations(NkUiTtf *ttf) {
+    size_t before;
+    int i;
+    (void)title_face(ttf, 24);
+    before = g_allocations;
+    for (i = 0; i < 1000; ++i) {
+        (void)title_face(ttf, 24);
+    }
+    return g_allocations - before;
+}
+
+/* A fallback that could not be opened or read once is there again some seconds later, in its
+   place in the chain; one that never opens is not tried with every text. */
+static int test_ttf_failed_fallback_is_tried_again(void) {
+    static const char moved[] = SR_SELFTEST_BUILD_ROOT "/retry-font.ttf";
+    enum { ALONE, FIRST, UNREAD, BROKEN, NONE, CHAINS };
+    NkUiTtf *ttf[CHAINS];
+    size_t unread_bytes = 0u;
+    size_t broken = 0u;
+    size_t none = 0u;
+    int alone_px = 0;
+    int first_px = 0;
+    int unread = -1;
+    int back[3] = {-1, -1, -1};
+    bool ready = SDL_CopyFile(MPLUS_PATH, moved);
+    int i;
+    for (i = 0; i < CHAINS; ++i) {
+        ttf[i] = nk_ui_ttf_create(NULL, 0);
+        ready = ready && ttf[i] != NULL && nk_ui_ttf_add_font(ttf[i], 0, GUDEA_PATH);
+    }
+    ready = ready && nk_ui_ttf_add_font(ttf[ALONE], 1, MPLUS_PATH) &&
+            nk_ui_ttf_add_font(ttf[FIRST], 1, MPLUS_PATH) &&
+            nk_ui_ttf_add_font(ttf[FIRST], 2, MPLUS_PATH) &&
+            nk_ui_ttf_add_font_deferred(ttf[UNREAD], 1, moved) &&
+            nk_ui_ttf_add_font(ttf[BROKEN], 1, "README.md") &&
+            nk_ui_ttf_set_fallback(ttf[ALONE], 0, 1) && nk_ui_ttf_set_fallback(ttf[FIRST], 0, 1) &&
+            nk_ui_ttf_set_fallback(ttf[FIRST], 0, 2) && nk_ui_ttf_set_fallback(ttf[UNREAD], 0, 1) &&
+            nk_ui_ttf_set_fallback(ttf[BROKEN], 0, 1) && SDL_RemovePath(moved);
+    if (ready) {
+        broken = title_allocations(ttf[BROKEN]);
+        none = title_allocations(ttf[NONE]);
+        alone_px = lose_a_fallback(ttf[ALONE], 0);
+        first_px = lose_a_fallback(ttf[FIRST], 2);
+        unread = title_face(ttf[UNREAD], 24);
+        ready = SDL_CopyFile(MPLUS_PATH, moved);
+        unread_bytes = nk_ui_ttf_loaded_bytes(ttf[UNREAD]);
+        SDL_Delay(2200);
+        back[0] = title_face(ttf[ALONE], alone_px);
+        back[1] = title_face(ttf[FIRST], first_px);
+        back[2] = title_face(ttf[UNREAD], 24);
+        ready = ready && nk_ui_ttf_loaded_bytes(ttf[UNREAD]) > unread_bytes;
+    }
+    for (i = 0; i < CHAINS; ++i) {
+        nk_ui_ttf_destroy(ttf[i]);
+    }
+    (void)SDL_RemovePath(moved);
+    CHECK(broken < none + 500u, "a font that never opens is not tried with every text");
+    CHECK(alone_px != 0 && first_px != 0, "one failed allocation loses the first fallback");
+    CHECK(unread == 0, "a deferred font that is gone leaves its characters missing");
+    CHECK(back[0] == 1, "the fallback that did not open is there again");
+    CHECK(back[1] == 1, "and comes before the ones after it");
+    CHECK(back[2] == 1, "the deferred font that could not be read is there again");
+    CHECK(ready, "register the fonts, and read the deferred one late");
+    return 1;
 }
 
 static int test_atlas_page_failure_is_reported(void) {
@@ -2320,6 +2420,7 @@ int main(void) {
     RUN(test_ttf_measure_and_kerning);
     RUN(test_ttf_japanese_shaping);
     RUN(test_ttf_deferred_fallback);
+    RUN(test_ttf_failed_fallback_is_tried_again);
     RUN(test_scissor_and_custom);
     RUN(test_rounded_corner_fringe);
     RUN(test_rounded_border_and_waves);
