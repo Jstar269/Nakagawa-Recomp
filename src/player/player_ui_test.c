@@ -241,7 +241,7 @@ static int player_ui_test_hex_digit(char c) {
     return -1;
 }
 
-/* A joystick SDL has no layout for (#2576): JOY_ATTACH plugs it in, JOY_DETACH pulls it out,
+/* A joystick SDL has no layout for (#2576): JOY_PLUG=1 plugs it in, JOY_PLUG=0 pulls it out,
    JOY_DOWN=<button>, JOY_UP=<button>, JOY_HAT=<value> and JOY_AXIS=<axis>:<value> move it. Its
    shape is an old USB pad's: 6 axes, 12 buttons, a hat. False for a bad step. */
 static bool player_ui_test_joystick_step(const char *step) {
@@ -249,7 +249,7 @@ static bool player_ui_test_joystick_step(const char *step) {
     static SDL_Joystick *joystick;
     int index = 0;
     int value = 0;
-    if (strcmp(step, "ATTACH") == 0) {
+    if (strcmp(step, "PLUG=1") == 0) {
         SDL_VirtualJoystickDesc desc;
         if (joystick) return false;
         /* A headless test window never has the focus. */
@@ -267,7 +267,7 @@ static bool player_ui_test_joystick_step(const char *step) {
         return joystick != NULL;
     }
     if (!joystick) return false;
-    if (strcmp(step, "DETACH") == 0) {
+    if (strcmp(step, "PLUG=0") == 0) {
         SDL_CloseJoystick(joystick);
         joystick = NULL;
         return SDL_DetachVirtualJoystick(id);

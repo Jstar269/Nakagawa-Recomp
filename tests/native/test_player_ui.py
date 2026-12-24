@@ -8896,7 +8896,7 @@ class NativePlayerUiTests(unittest.TestCase):
         steps += self.joy_push(0, 32767) + self.joy_push(1, -32768)
         steps += self.joy_push(3, 32767) + self.joy_push(4, 32767)
         run = self.next_ui_run(
-            "controller", ("JOY_ATTACH", "JOY_AXIS=2:-32768", "JOY_AXIS=5:-32768") +
+            "controller", ("JOY_PLUG=1", "JOY_AXIS=2:-32768", "JOY_AXIS=5:-32768") +
             self.TO_PAD_SETUP + ("KEY_RETURN", "WAIT_MS=1400") + steps +
             ("KEY_RIGHT", "KEY_RETURN", "WAIT_MS=60", "KEY_RETURN", "WAIT_MS=60", "KEY_RETURN",
              "WAIT_MS=200",
@@ -8925,7 +8925,7 @@ class NativePlayerUiTests(unittest.TestCase):
 
         # The next start reads the file, with a comment and a broken line a person left in it.
         again = self.next_ui_run(
-            "controller", ("JOY_ATTACH", "WAIT_MS=100", "JOY_HAT=4", "JOY_HAT=0", "WAIT_MS=100"),
+            "controller", ("JOY_PLUG=1", "WAIT_MS=100", "JOY_HAT=4", "JOY_HAT=0", "WAIT_MS=100"),
             config_files={"gamecontrollerdb.txt": f"# mine\nnot a mapping\n{lines[0]}\n"})
         frames = again["frames"]
         assert isinstance(frames, list)
@@ -8938,9 +8938,9 @@ class NativePlayerUiTests(unittest.TestCase):
         """#2576: Esc, a click on another page and unplugging the controller each end the setup,
         and nothing is written. Without such a controller there is no offer, and without a file
         nothing about one in the log."""
-        begin = ("JOY_ATTACH",) + self.TO_PAD_SETUP + ("KEY_RETURN", "WAIT_MS=1200")
+        begin = ("JOY_PLUG=1",) + self.TO_PAD_SETUP + ("KEY_RETURN", "WAIT_MS=1200")
         begin += self.joy_press(1)
-        for end, view in ((("KEY_ESCAPE",), "controller"), (("JOY_DETACH",), "controller"),
+        for end, view in ((("KEY_ESCAPE",), "controller"), (("JOY_PLUG=0",), "controller"),
                           (("KEY_Q",), "about"), (("KEY_RETURN",), "controller")):
             with self.subTest(end=end):
                 run = self.next_ui_run("controller", begin + end + ("WAIT_MS=150",))

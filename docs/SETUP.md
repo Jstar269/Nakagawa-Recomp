@@ -1789,7 +1789,7 @@ Keyboard controls mirror a PSP layout: `X` = Cross/confirm, `Z` = Circle/back, `
 `S` = Triangle, `Q`/`W` = L/R, Enter = Start, Shift = Select, and arrow keys = D-pad. The analog stick is
 `I` (up), `K` (down), `J` (left) and `L` (right); the arrow keys do not move it.
 SDL3 gamepads use the south/east/west/north face buttons as Cross/Circle/Square/Triangle.
-In Nakagawa's own menus the bottom (south) button selects and the right (east) one goes back; **Select in menus** in
+In Nakagawa's own menus the bottom (south) button selects and the right (east) one goes back; **Menu select** in
 **Settings** > **Controller and keyboard** swaps the two there. Games and the PSP's own dialogs don't change.
 A controller that SDL has no layout for does nothing at first. Connect it, open the same page and choose **Set up this
 controller**: Nakagawa asks for its buttons, triggers and sticks one by one, and you skip what it lacks. The layout is

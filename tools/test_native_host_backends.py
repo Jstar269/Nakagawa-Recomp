@@ -1075,7 +1075,8 @@ class NativeHostExitSourceTests(unittest.TestCase):
         route = _function_body(gui, "static void gui_pause_input(const void *event, void *user) {")
         opened = route.index("if (nk_overlay_host_is_open(s_pause_host)) {")
         after_host = route.index("        return;\n    }\n", opened)
-        self.assertIn("if (pause_bare_key_resumes(ev)) s_pause_resume = 1;", route[after_host:])
+        self.assertIn("if (pause_bare_key_resumes(ev, nk_overlay_confirm_east())) s_pause_resume = 1;",
+                      route[after_host:])
 
 
 class NativeHostSetupGuardTests(unittest.TestCase):

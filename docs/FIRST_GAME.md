@@ -194,7 +194,7 @@ in **Controller and keyboard**.
 In the launcher, the arrow keys or the D-pad move, **Enter** or the controller's bottom face button selects, and
 **Esc** or the right face button goes back. In the library, where there is no page to go back to, it asks instead:
 **Cancel** (or going back again) stays, **Leave fullscreen** returns to a window, and **Quit** closes the
-launcher. In a window and on Android, only **Cancel** and **Quit** are offered. **Select in menus** in
+launcher. In a window and on Android, only **Cancel** and **Quit** are offered. **Menu select** in
 **Controller and keyboard** swaps the two face buttons here and in the pause menu, but not in games.
 
 During normal play, press **Esc**, **F1** or a controller's **Guide** button (**PS** on a PlayStation-style pad,

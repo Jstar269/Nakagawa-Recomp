@@ -7566,8 +7566,8 @@ static void test_controller_confirm_button(void) {
         for (int size = 100; size <= 150; size += 50) {
             g_flow_text_size_pct = size;
             CHECK(flow_case_fits(FLOW_CONTROLLER_GAME, 960, 540, dump, sizeof(dump)) &&
-                      strstr(dump, east ? "SELECT IN MENUS: RIGHT BUTTON"
-                                        : "SELECT IN MENUS: BOTTOM BUTTON") != NULL,
+                      strstr(dump, east ? "MENU SELECT: RIGHT"
+                                        : "MENU SELECT: BOTTOM") != NULL,
                   "the page names the button that selects, whole");
         }
         g_flow_text_size_pct = saved_text_size_pct;
