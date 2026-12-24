@@ -6714,7 +6714,8 @@ class NativePlayerUiTests(unittest.TestCase):
     OPEN_TITLE = ("WAIT_MS=300", "KEY_RETURN", "WAIT_MS=300")
     # Tab follows declaration order at every text size. Before an Ace package is found,
     # SAVES, CHEATS and BACK precede Play mode. With Ace, those three come between Play
-    # mode and Enhanced options on a ready title.
+    # mode and Enhanced options on a ready title. In Authentic the Fonts card adds two stops
+    # after BACK either way: Get fonts and Hide.
     TITLE_TO_PLAY_MODE = ("KEY_TAB", "WAIT_MS=80") * 4
     ACE_TO_OPTIONS = ("KEY_TAB", "WAIT_MS=80") * 4
     # The packaged TEST00006's page with Ace chosen on it, so its 60 FPS game-logic package is

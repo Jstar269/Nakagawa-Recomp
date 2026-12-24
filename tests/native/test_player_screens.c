@@ -14642,9 +14642,28 @@ static void test_title_ace_row_keeps_its_order(void) {
           "the game page's widths cover the 60 FPS switch on Enhanced options' line and wrapped");
 }
 
-/* At 150% the old button wrapped just before the narrower switch would. */
+/* At 150% the old button wrapped just before the narrower switch would: from 1444 to 1448 px with
+   the shipped font, and from 1464 to 1473 px as this test measures text (#4877). The switch keeps
+   the button's room in the row, so it wraps there too, and is back beside Enhanced options at
+   1474 px. If that edge moves, these widths move with it. */
+static bool title_ace_switch_wrapped(int w, int pct) {
+    NkUi *ui = NULL;
+    NkUiRect options = {0}, toggle = {0};
+    const int saved_pct = g_flow_text_size_pct;
+    g_flow_text_size_pct = pct;
+    (void)flow_case_layout(FLOW_PAGE_TITLE_ACE, w, 800, &ui);
+    CHECK(ui && nk_ui_element_rect(ui, PLAYER_UI_ID_TITLE_PLAY_OPTIONS, &options) &&
+              nk_ui_element_rect(ui, PLAYER_UI_ID_TITLE_60FPS, &toggle),
+          "the game page has Enhanced options and the 60 FPS switch");
+    if (ui) nk_ui_destroy(ui);
+    g_flow_text_size_pct = saved_pct;
+    return toggle.y >= options.y + options.h;
+}
+
 static void test_title_ace_vertical_wrap(void) {
-    for (int width = 1444; width <= 1448; ++width) {
+    CHECK(title_ace_switch_wrapped(1473, 150) && !title_ace_switch_wrapped(1474, 150),
+          "at 150% the 60 FPS switch wraps up to 1473 px, where the button it replaced did");
+    for (int width = 1444; width <= 1473; ++width) {
         NkUiId down = title_ace_move(width, 800, 150, PLAYER_UI_ID_TITLE_PLAY_OPTIONS,
                                      NK_UI_DIR_DOWN);
         NkUiId up = title_ace_move(width, 800, 150, PLAYER_UI_ID_TITLE_60FPS, NK_UI_DIR_UP);
