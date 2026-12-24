@@ -50,7 +50,8 @@ PlayerUiAction player_ui_screen_error(NkUi *ui, const PlayerUiErrorModel *model)
     inner = scr_flow_begin(ui, model->logical_width > 80.0f ? model->logical_width : 1280.0f,
                        height, has_details ? 880.0f : 700.0f);
     if (inner <= 0.0f) return result;
-    const bool fit = scr_flow_fit_begin(ui, FLOW_ID_DETAILS + 4u, height);
+    /* Only the Details box can give way: a card without one scrolls as a whole. */
+    const bool fit = has_details && scr_flow_fit_begin(ui, FLOW_ID_DETAILS + 4u, height);
     scr_flow_eyebrow(ui, FLOW_MARK_CROSS, safe_text(model->badge, NK_UI_STR(ERROR_BADGE)), theme->error);
     nk_ui_text_role(ui, FLOW_ID_TITLE, safe_text(model->title, NK_UI_STR(ERROR_TITLE)),
                     NK_UI_TYPE_TITLE, theme->paper);

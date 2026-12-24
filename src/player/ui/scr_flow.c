@@ -191,7 +191,9 @@ bool scr_flow_foot(NkUi *ui) {
    and the buttons. The text's room comes from the last layout (scr_flow_text_max); in a card's
    first frame there is none, so the column is held to the card's room and the layout itself
    shrinks the box, the only part that can give way. The first frame then has the buttons where
-   the next ones do (#4837). Ends with nk_ui_end_container. */
+   the next ones do (#4837). Only for a card that draws `text`: without it the column would be held
+   in every frame, and what runs past it could not be scrolled to. Ends with
+   nk_ui_end_container. */
 bool scr_flow_fit_begin(NkUi *ui, NkUiId text, float height) {
     NkUiLayout column = layout_make(NK_UI_LAYOUT_COLUMN, sizing_grow(), sizing_fit(),
                                     NK_UI_DIALOG_GAP);

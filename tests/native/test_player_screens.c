@@ -2018,6 +2018,8 @@ static PlayerUiAction draw_page_case(NkUi *ui, FlowCase which) {
 #define ERROR_SENTENCE_PATH \
     "C:/synthetic/work/nakagawa-data/cache/build-locks/" \
     "build-package-synthetic-title-0123456789.lock"
+/* The path the sentence ends with instead, when a test sets one. */
+static const char *g_error_sentence_path = NULL;
 
 static const char *error_long_reason(size_t bytes) {
     static char reasons[2][2100];
@@ -2229,12 +2231,15 @@ static PlayerUiAction draw_flow_case(NkUi *ui, FlowCase which) {
         /* #5404: the sentence itself ends with a path, on the narrow card and on the wider one
            a Details box gets. Synthetic text, no real folder. */
         PlayerUiErrorModel error;
+        static char sentence[640];
+        (void)snprintf(sentence, sizeof(sentence),
+                       "A synthetic lock could not be checked, so no files were removed. When no "
+                       "build is running, delete this lock file, then try again: %s",
+                       g_error_sentence_path != NULL ? g_error_sentence_path : ERROR_SENTENCE_PATH);
         memset(&error, 0, sizeof(error));
         error.badge = "Problem";
         error.title = "The build tools were not removed";
-        error.message = "A synthetic lock could not be checked, so no files were removed. When no "
-                        "build is running, delete this lock file, then try again: "
-                        ERROR_SENTENCE_PATH;
+        error.message = sentence;
         error.details = which == FLOW_ERROR_SENTENCE_PATH_DETAILS ? "Synthetic details." : NULL;
         error.recovery_label = "Back to library";
         error.logical_width = g_flow_width;
@@ -3845,6 +3850,118 @@ static void test_every_page_opens_at_its_top(void) {
             g_flow_height = 800.0f;
             nk_ui_destroy(ui);
         }
+    }
+    g_flow_text_size_pct = saved_text_size_pct;
+}
+
+/* Draws `which` for `frames` frames in `ui`, laid out before at width x height. */
+static const NkUiDrawList *flow_case_frames(NkUi *ui, FlowCase which, int width, int height,
+                                            int frames) {
+    const NkUiViewport viewport = launcher_viewport(width, height, 1.0f);
+    const NkUiScale scale = nk_ui_scale_for_viewport(&viewport);
+    const NkUiDrawList *draw = NULL;
+    g_flow_width = scale.logical_w;
+    g_flow_height = scale.logical_h;
+    for (int frame = 0; frame < frames; ++frame) {
+        nk_ui_begin(ui, 0.0);
+        (void)draw_flow_case(ui, which);
+        draw = end_frame(ui);
+    }
+    g_flow_width = 1280.0f;
+    g_flow_height = 800.0f;
+    return draw;
+}
+
+/* Whether the control `id` lies whole inside the card of the page drawn last. */
+static bool whole_in_card(const NkUi *ui, NkUiId id, NkUiRect *at, NkUiRect *card) {
+    return nk_ui_element_rect(ui, id, at) && nk_ui_element_rect(ui, flow_card_id(ui), card) &&
+           at->y >= card->y - 0.5f && at->y + at->h <= card->y + card->h + 0.5f;
+}
+
+/* The last control of every card page comes whole inside its card when the player goes to it,
+   however long the card's text is: an error card with no Details has nothing but the card
+   itself to scroll, as one whose sentence ends with a long path. */
+static void test_last_button_of_a_card_can_be_reached(void) {
+    static char path[361];
+    static const int path_lengths[] = {200, 360};
+    const int saved_text_size_pct = g_flow_text_size_pct;
+    for (size_t z = 0u; z < sizeof(k_opening_sizes) / sizeof(k_opening_sizes[0]); ++z) {
+        const int w = k_opening_sizes[z].w, h = k_opening_sizes[z].h;
+        const int extra = (int)(sizeof(path_lengths) / sizeof(path_lengths[0]));
+        g_flow_text_size_pct = k_opening_sizes[z].pct;
+        for (int which = FLOW_BUILD; which < FLOW_COUNT + extra; ++which) {
+            const FlowCase page = which < FLOW_COUNT ? (FlowCase)which : FLOW_ERROR_SENTENCE_PATH;
+            NkUiEvent last = {0};
+            NkUiRect at = {0}, card = {0};
+            NkUi *ui = NULL;
+            bool whole;
+            if (which >= FLOW_COUNT) {
+                const int length = path_lengths[which - FLOW_COUNT];
+                for (int i = 0; i < length; ++i) path[i] = i % 24 == 23 ? '/' : 'a';
+                path[length] = '\0';
+                g_error_sentence_path = path;
+            }
+            (void)flow_case_layout(page, w, h, &ui);
+            CHECK(ui != NULL, "lay the page out");
+            if (ui != NULL && nk_ui_element_rect(ui, FLOW_ID_CARD, &card)) {
+                last.type = NK_UI_EV_CYCLE;
+                last.dir = NK_UI_DIR_LEFT;
+                last.down = true;
+                nk_ui_push_event(ui, &last);
+                (void)flow_case_frames(ui, page, w, h, 8);
+                /* The top bar's controls, over the card, come last on some pages. */
+                for (int i = 0; i < 8 && nk_ui_element_rect(ui, nk_ui_focused(ui), &at) &&
+                                at.y + at.h <= NK_UI_TOP_BAR_HEIGHT; ++i) {
+                    nk_ui_push_event(ui, &last);
+                    (void)flow_case_frames(ui, page, w, h, 8);
+                }
+                whole = whole_in_card(ui, nk_ui_focused(ui), &at, &card);
+                if (!whole) {
+                    fprintf(stderr, "  page %d at %d x %d, %d%% text: control %08X at %.1f to %.1f, "
+                            "the card ends at %.1f\n", which, w, h, k_opening_sizes[z].pct,
+                            (unsigned)nk_ui_focused(ui), (double)at.y, (double)(at.y + at.h),
+                            (double)(card.y + card.h));
+                }
+                CHECK(whole, "the last button of a card can be brought whole inside it");
+            }
+            g_error_sentence_path = NULL;
+            nk_ui_destroy(ui);
+        }
+    }
+    g_flow_text_size_pct = saved_text_size_pct;
+}
+
+/* An account row pressed with the mouse, then larger text: the card's body gets shorter and its
+   rows move, and the row pressed is still in view. */
+static void test_pressed_row_stays_in_view_at_larger_text(void) {
+    const int saved_text_size_pct = g_flow_text_size_pct;
+    for (NkUiId row = 0u; row < 4u; ++row) {
+        const NkUiId id = PLAYER_UI_ID_STEAM_ACCOUNT_BASE + row;
+        NkUiViewport viewport = launcher_viewport(1280, 720, 1.0f);
+        NkUiEvent press = {0};
+        NkUiRect at = {0}, body = {0};
+        NkUi *ui = NULL;
+        g_flow_text_size_pct = 100;
+        (void)flow_case_layout(FLOW_PAGE_STEAM_ACCOUNTS, 1280, 720, &ui);
+        CHECK(ui != NULL && nk_ui_element_rect(ui, id, &at), "lay the accounts out");
+        if (ui == NULL) return;
+        press.type = NK_UI_EV_POINTER;
+        press.x = at.x + at.w * 0.5f;
+        press.y = at.y + at.h * 0.5f;
+        for (int down = 1; down >= 0; --down) {
+            press.down = down != 0;
+            nk_ui_push_event(ui, &press);
+            (void)flow_case_frames(ui, FLOW_PAGE_STEAM_ACCOUNTS, 1280, 720, 3);
+        }
+        CHECK(nk_ui_focused(ui) == id, "the press focuses the account");
+        g_flow_text_size_pct = viewport.text_size_pct = 150;
+        nk_ui_set_viewport(ui, &viewport);
+        (void)flow_case_frames(ui, FLOW_PAGE_STEAM_ACCOUNTS, 1280, 720, 8);
+        CHECK(nk_ui_focused(ui) == id && nk_ui_element_rect(ui, id, &at) &&
+                  nk_ui_element_rect(ui, FLOW_ID_CARD, &body) && at.y >= body.y - 0.5f &&
+                  at.y + at.h <= body.y + body.h + 0.5f,
+              "the account pressed is in view at the larger text");
+        nk_ui_destroy(ui);
     }
     g_flow_text_size_pct = saved_text_size_pct;
 }
@@ -22516,6 +22633,8 @@ int main(int argc, char **argv) {
     test_up_shows_the_top_of_the_page();
     test_every_page_opens_at_its_top();
     test_card_buttons_stay_put_as_the_page_opens();
+    test_last_button_of_a_card_can_be_reached();
+    test_pressed_row_stays_in_view_at_larger_text();
     test_download_size_shows_with_its_buttons();
     test_library_demos();
     test_library_render_notices();
