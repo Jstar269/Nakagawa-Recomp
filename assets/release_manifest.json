@@ -492,7 +492,7 @@
       "public_scope_included": true,
       "optional": false,
       "hashes": {
-        "sha256": "edcabe3f5be3318a0a1e7b79a42bcad2170903c8b3c443e1aa868f1d3063df27"
+        "sha256": "50e4ac2c8bb9941880a01cf76cc1356a3ff82ce6694a7251e0bbceec96e94676"
       },
       "comment": "The public PGD reader for disc PGD files and, since 2026-12-19, PSP-EDAT data (#5124), adapted from PPSSPP ext/libkirk/amctrl.c (src/core/PROVENANCE.md). Until 2026-12-17 this path was reserved for a private backend that was retired on 2026-10-25 and is not this file. The pin binds the path to the reviewed bytes: a commit that changes src/rt/pgd.c updates it, so any other file at this path fails tools/test_release_manifest.py."
     },
