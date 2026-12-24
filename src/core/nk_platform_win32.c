@@ -112,10 +112,6 @@ int nk_rename_noreplace_utf8(const char *from, const char *to) {
     return error == ERROR_ALREADY_EXISTS || error == ERROR_FILE_EXISTS ? 1 : -1;
 }
 
-int nk_rename_noreplace_locked_utf8(const char *from, const char *to) {
-    return nk_rename_noreplace_utf8(from, to);
-}
-
 int nk_rename_wait_utf8(const char *from, const char *to) {
     const ULONGLONG start = GetTickCount64();
     for (;;) {
@@ -158,6 +154,10 @@ bool nk_platform_path_missing(const char *path) {
     if (GetFileAttributesW(wpath) != INVALID_FILE_ATTRIBUTES) return false;
     DWORD error = GetLastError();
     return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND;
+}
+
+int nk_rename_noreplace_locked_utf8(const char *from, const char *to) {
+    return nk_rename_noreplace_utf8(from, to);
 }
 
 bool nk_platform_available_disk_bytes(const char *path, uint64_t *available) {

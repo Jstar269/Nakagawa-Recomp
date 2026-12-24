@@ -211,14 +211,11 @@ typedef enum {
 bool nk_platform_volume_info(const char *path, NkVolumeKind *kind, bool *is_volume_root,
                              char *resolved, size_t resolved_size);
 #if defined(NK_PLAYER_STATE_TEST_SEAMS)
-#if defined(_WIN32) || defined(_WIN64)
-/* Test seam: the listing levels that give file IDs fail, as on a drive without them. */
+/* Test seam, Win32 only: the listing levels that give file IDs fail, as on a drive without them. */
 void nk_platform_test_set_no_file_ids(bool refuse);
-#else
-/* Test seam: `path` counts as on another device than its parent, and the mount table is read
- * from `mount_table` (NULL: the system's). NULL for both turns it off. */
+/* Test seam, POSIX only: `path` counts as on another device than its parent, and the mount table
+ * is read from `mount_table` (NULL: the system's). NULL for both turns it off. */
 void nk_platform_test_set_other_device(const char *path, const char *mount_table);
-#endif
 #endif
 /* The space the regular files under path take (path itself when it is a file):
  * each file once, however many names (hard links) it has there (#4557). Built on

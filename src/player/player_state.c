@@ -12561,6 +12561,23 @@ bool player_app_save_folder(const GameRecord *game, char *out, size_t out_size) 
     return true;
 }
 
+static void player_saves_measured_file(uint64_t bytes, uint32_t walks, bool every_name, void *ctx) {
+    (void)walks;
+    (void)every_name;
+    *(uint64_t *)ctx += bytes;
+}
+
+bool player_app_measure_saves(const char *folder, uint64_t *bytes) {
+    NkTreeTally tally;
+    if (!bytes) return false;
+    *bytes = 0u;
+    memset(&tally, 0, sizeof(tally));
+    bool whole = nk_platform_tree_tally(&tally, folder, NULL, 0u) && tally.unsized == 0u;
+    nk_platform_tree_tally_files(&tally, player_saves_measured_file, bytes);
+    nk_platform_tree_tally_free(&tally);
+    return whole;
+}
+
 bool player_app_save_backup_folder(const GameRecord *game, char *out, size_t out_size) {
     char data[NK_MAX_PATH];
     char sep = nk_platform_path_separator();
@@ -13813,23 +13830,6 @@ static const NkMemstickOwnedUnit *player_stick_find(const NkMemstickOwnedUnit *u
         if (nk_ascii_casecmp(units[i].path, relative) == 0) return &units[i];
     }
     return NULL;
-}
-
-static void player_saves_measured_file(uint64_t bytes, uint32_t walks, bool every_name, void *ctx) {
-    (void)walks;
-    (void)every_name;
-    *(uint64_t *)ctx += bytes;
-}
-
-bool player_app_measure_saves(const char *folder, uint64_t *bytes) {
-    NkTreeTally tally;
-    if (!bytes) return false;
-    *bytes = 0u;
-    memset(&tally, 0, sizeof(tally));
-    bool whole = nk_platform_tree_tally(&tally, folder, NULL, 0u) && tally.unsized == 0u;
-    nk_platform_tree_tally_files(&tally, player_saves_measured_file, bytes);
-    nk_platform_tree_tally_free(&tally);
-    return whole;
 }
 
 /* The unit's size; *unread is set when a part of it could not be read. */
