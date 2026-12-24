@@ -32754,7 +32754,7 @@ static void test_automatic_launch_save_backups(const char *self) {
         PlayerLaunchWork *work = (PlayerLaunchWork *)calloc(1, sizeof(*work));
         assert(work);
         snprintf(work->game.disc_id, sizeof(work->game.disc_id), "TEST59189");
-        work->failed_step = PLAYER_LAUNCH_STEP_PACKAGE;
+        work->failed_step = PLAYER_LAUNCH_STEP_START;
         assert(!player_app_launch_finish(app, work) && app->save_backup_failed);
         free(work);
         player_app_set_view(app, VIEW_LIBRARY);

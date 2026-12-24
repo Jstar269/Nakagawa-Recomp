@@ -17504,6 +17504,15 @@ static void test_saves_dialog(void) {
     CHECK(strncmp(shown, "Check", 5u) == 0 &&
               strcmp(shown + 5u, problem + 6u) == 0,
           "the complete Saves recovery path reaches the draw list");
+    /* #5918: saves that could not be read are not said to be none. */
+    const bool had_saves = saves.has_saves;
+    saves.has_saves = false;
+    nk_ui_begin(ui, 0.0);
+    (void)player_ui_screen_saves(ui, &saves);
+    (void)dump_frame(ui, dump, sizeof(dump));
+    CHECK(!dump_says(dump, NK_UI_EN_REMOVE_SAVES_EMPTY),
+          "a problem reading the saves does not claim that there are none");
+    saves.has_saves = had_saves;
     saves.units_problem = NULL;
     saves.total = 9u;
     saves.first_row = 4u;
