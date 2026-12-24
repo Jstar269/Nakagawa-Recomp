@@ -1297,8 +1297,18 @@ static const char *winhttp_user_agent(const PackageHttpOptions *options,
     return NULL;
 }
 
+/* The proxy the person set in Windows Settings, a configuration script included, else none
+   (#5666). DEFAULT_PROXY read only the machine-wide one (netsh winhttp), and Microsoft deprecates
+   it from Windows 8.1 on, where this one starts; the names stay NO_PROXY for both. What follows
+   from it:
+    - Fetching and running a script can take time. Requests run on worker threads, the timeouts set
+      on the session still hold for the request itself, and a cancel closes the request's handle.
+    - A proxy that asks for a sign-in answers 407. No name or password is set or asked for, so it is
+      a refused request whose http_status is 407, never the host's answer.
+    - The proxy only carries the TLS connection. The certificate is checked against the host's name,
+      and the redirect rule and allowed hosts below do not depend on a proxy. */
 static HINTERNET winhttp_open_session(const WinHttpUserAgent user_agent) {
-    return WinHttpOpen(user_agent, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME,
+    return WinHttpOpen(user_agent, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME,
                        WINHTTP_NO_PROXY_BYPASS, 0);
 }
 

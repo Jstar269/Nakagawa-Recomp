@@ -1732,6 +1732,8 @@ NkUiTextBackend nk_ui_text_fixed(void);
 #define NK_UI_EN_UPDATE_CHECKSUM_CONFLICT_BODY "The release's checksum file and GitHub's own checksum for the download don't " "match, so Nakagawa didn't download it. Try again later."
 #define NK_UI_EN_UPDATE_OFFLINE_TITLE "Couldn't reach GitHub"
 #define NK_UI_EN_UPDATE_OFFLINE_BODY "Nakagawa couldn't reach GitHub. Check your internet connection and try again " "later. Nothing was changed."
+#define NK_UI_EN_UPDATE_PROXY_SIGN_IN_TITLE "Your proxy needs a sign-in"
+#define NK_UI_EN_UPDATE_PROXY_SIGN_IN_BODY "Your network's proxy asks for a user name and password, and Nakagawa can't sign in to it. You can get new versions from the release page in your browser. Nothing was changed."
 #define NK_UI_EN_UPDATE_TITLE_NOT_AVAILABLE "Not available here"
 #define NK_UI_EN_UPDATE_CHECK_UNSUPPORTED_BODY "Nakagawa can't check for updates on this device yet. The release page on GitHub " "lists every version."
 #define NK_UI_EN_UPDATE_TRANSPORT_MISSING_TITLE "libcurl is missing"

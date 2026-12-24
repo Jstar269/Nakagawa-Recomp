@@ -845,6 +845,12 @@ static void unopened_error(const PackageHttpResponse *response, NkUpdateError *e
                   NK_UI_STR(UPDATE_TRANSPORT_MISSING_BODY));
         return;
     }
+    if (response->http_status == 407) {
+        /* Only a proxy answers 407; GitHub was not reached (#5666). */
+        set_error(error, "UPDATE_PROXY_SIGN_IN", NK_UI_STR(UPDATE_PROXY_SIGN_IN_TITLE),
+                  NK_UI_STR(UPDATE_PROXY_SIGN_IN_BODY));
+        return;
+    }
     offline_error(error);
     if (error && response->failure) {
         snprintf(error->detail, sizeof(error->detail), "%s", response->failure);

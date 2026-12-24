@@ -2369,6 +2369,23 @@ class TestNetworkEgressAllowlist(unittest.TestCase):
         self.assertTrue(macro("NK_UPDATE_RELEASES_URL").endswith(
             f"/repos/{UPDATE_CHECK_REPOSITORY}/releases/latest"))
 
+    def test_windows_transport_follows_the_users_proxy_with_its_checks_unchanged(self) -> None:
+        """#5666: the one WinHTTP session uses the proxy set in Windows Settings, not only the
+        machine-wide one, and sets no proxy sign-in, certificate exception or own redirects."""
+        impl = (REPO_ROOT / "src" / "player" / "package_builder.c").read_text(encoding="utf-8")
+        self.assertEqual(re.findall(r"\bWinHttpOpen\(user_agent, (\w+), (\w+),\s*(\w+), 0\)", impl),
+                         [("WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY", "WINHTTP_NO_PROXY_NAME",
+                           "WINHTTP_NO_PROXY_BYPASS")])
+        self.assertEqual(len(re.findall(r"\bWinHttpOpen\(", impl)), 1)
+        self.assertEqual(re.findall(r"\bWinHttpSetOption\([^;]*?(WINHTTP_OPTION_\w+)", impl),
+                         ["WINHTTP_OPTION_REDIRECT_POLICY"])
+        self.assertNotIn("WinHttpSetCredentials", impl)
+        self.assertIn("redirect_policy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;", impl)
+        setup = (REPO_ROOT / "docs" / "SETUP.md").read_text(encoding="utf-8")
+        network_use = setup.split("### Network use", 1)[1].split("\n#### ", 1)[0]
+        for words in ("the proxy set in Windows Settings", "configuration script"):
+            self.assertIn(words, network_use)
+
     def test_linux_transport_is_the_system_libcurl_found_at_run_time_with_tls_on(self) -> None:
         """#5102: on Linux the native transport is the system's libcurl, loaded when a request is
         made. No build links it or reads its headers, the certificate and host-name checks are

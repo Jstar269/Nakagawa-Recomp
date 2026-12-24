@@ -2758,17 +2758,18 @@ static void test_latest_release_choice(void) {
         }
     }
     /* On any host's one-request client: 404 is "no releases" (GitHub's answer while the
-       repository has no full release), every other refusal the offline card, each after
-       one request with its answer closed. */
+       repository has no full release), 407 is the network's proxy asking for a sign-in (#5666), every other
+       refusal the offline card, each after one request with its answer closed. */
     {
-        static const int statuses[] = { 404, 403, 500, 304 };
+        static const int statuses[] = { 404, 407, 403, 500, 304 };
         for (size_t i = 0; i < sizeof(statuses) / sizeof(statuses[0]); i++) {
             memset(&script, 0, sizeof(script));
             script_hop(&script, statuses[i], NULL, "{\"message\":\"Not Found\"}");
             assert(!nk_update_check(&k_windows, following_open, &script, "0.0.1", &result,
                                     &error));
-            assert(strcmp(error.code, statuses[i] == 404 ? "UPDATE_NO_RELEASES"
-                                                         : "UPDATE_OFFLINE") == 0);
+            assert(strcmp(error.code, statuses[i] == 404   ? "UPDATE_NO_RELEASES"
+                                      : statuses[i] == 407 ? "UPDATE_PROXY_SIGN_IN"
+                                                           : "UPDATE_OFFLINE") == 0);
             assert(script.requests == 1 && script.opened == 1 && script.closed == 1);
         }
     }

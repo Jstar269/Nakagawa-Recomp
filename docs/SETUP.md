@@ -2389,6 +2389,12 @@ follow the [copy and verification steps](#portable-mode-portabletxt) before remo
 The player checks when asked or at startup if **Check at start** is on. The Updates page shows manual check
 errors. Failures returned by the startup check worker go to the developer log.
 
+On Windows the player's requests use the proxy set in Windows Settings (**Network & internet > Proxy**), an
+automatic configuration script included. The build-tool download after the first file, which Python makes, uses
+a proxy you entered there by hand but doesn't run a configuration script. Nakagawa can't sign in to a proxy
+that asks for a user name and password: those requests fail, and the Updates page says why. A proxy changes no
+check: HTTPS, the server's certificate and the allowed hosts stay as described here.
+
 On Linux (Experimental until it has run on a real Linux desktop) the check and the download make the same
 requests to the same hosts through the system's libcurl, which the player loads when the first request is made
 (`libcurl.so.4`, or Debian's `libcurl-gnutls.so.4`). The player follows system library symlinks and
