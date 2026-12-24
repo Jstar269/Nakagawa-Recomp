@@ -1201,6 +1201,7 @@ typedef enum {
     PLAYER_UI_CONTROLLER_BACK,               /* back to Settings */
     PLAYER_UI_CONTROLLER_CLOSE,              /* a top-bar tab or Start: Settings closes */
     PLAYER_UI_CONTROLLER_TOGGLE_SCOPE,       /* this game's own mapping, or the global one */
+    PLAYER_UI_CONTROLLER_SHOW_OTHER_MAPPING, /* edit the other of the two, dropping neither */
     PLAYER_UI_CONTROLLER_CALIBRATION_FINISH, /* step 2 done: show the result */
     PLAYER_UI_CONTROLLER_CALIBRATION_ACCEPT,
     PLAYER_UI_CONTROLLER_CALIBRATION_CANCEL,
@@ -1257,6 +1258,7 @@ typedef struct {
     const char *scope;              /* "global mapping", "TEST00005 only" */
     bool scope_title;               /* editing one game's own mapping */
     bool offer_scope;               /* a game is selected, so the choice is offered */
+    bool has_own;                   /* that game has its own mapping: either can be edited */
     bool offer_touch_pad;           /* the host has an on-screen pad */
     bool touch_pad_on;
     const char *status;             /* a binding's note, a load or save problem, or the pad */
@@ -1737,6 +1739,7 @@ enum {
     PLAYER_UI_ID_CONTROLLER_AIM_INVERT_Y = 0x4635u,
     PLAYER_UI_ID_CONTROLLER_AIM_DONE = 0x4636u,
     PLAYER_UI_ID_CONTROLLER_TOUCH_PAD = NK_UI_ID(NK_UI_ID_SCREEN_CONTROLS, 0x34u),
+    PLAYER_UI_ID_CONTROLLER_OTHER_MAPPING = NK_UI_ID(NK_UI_ID_SCREEN_CONTROLS, 0x35u),
     PLAYER_UI_ID_CONTROLLER_GLYPH_BASE = 0x4640u,    /* + the control, 0-18; not focusable */
     PLAYER_UI_ID_DEVELOPER_LOG_COPY = 0x4701u,
     PLAYER_UI_ID_DEVELOPER_LOG_SAVE = 0x4702u,

@@ -591,6 +591,14 @@ static void controller_mapping(NkUi *ui, const PlayerUiControllerModel *model,
                     }
                     nk_ui_end_container(ui);
                 }
+                /* Left and Right cross between a row's two controls: a button under the cards
+                   can be nearer to the last row than the control beside it. */
+                for (size_t row = 0u; row < PAD_ROWS; ++row) {
+                    const NkUiId left = PLAYER_UI_ID_CONTROLLER_BUTTON(row);
+                    const NkUiId right = PLAYER_UI_ID_CONTROLLER_BUTTON(PAD_ROWS + row);
+                    nk_ui_focus_beside(ui, left, 0u, right);
+                    nk_ui_focus_beside(ui, right, left, 0u);
+                }
                 nk_ui_end_container(ui);
             }
             nk_ui_end_container(ui);
@@ -630,8 +638,18 @@ static void controller_mapping(NkUi *ui, const PlayerUiControllerModel *model,
                          NK_UI_BUTTON_ROW)) {
             *result = controller_op(PLAYER_UI_CONTROLLER_RESET, 0u);
         }
-        /* Global or this game's own, offered only with a game selected (#520). */
-        if (model->offer_scope &&
+        /* With a mapping of the game's own, the other of the two to look at and change (#5648).
+           The button keeps its place and the focus on both. */
+        if (model->offer_scope && model->has_own &&
+            nk_ui_button(ui, PLAYER_UI_ID_CONTROLLER_OTHER_MAPPING,
+                         model->scope_title ? NK_UI_STR(CONTROLLER_EDIT_GLOBAL_MAPPING)
+                                            : NK_UI_STR(CONTROLLER_EDIT_THIS_GAMES_MAPPING),
+                         NK_UI_BUTTON_ROW)) {
+            *result = controller_op(PLAYER_UI_CONTROLLER_SHOW_OTHER_MAPPING, 0u);
+        }
+        /* Which one the game uses, offered only with a game selected (#520): to the global one,
+           which drops its own, from its own page only. */
+        if (model->offer_scope && (model->scope_title || !model->has_own) &&
             nk_ui_button(ui, PLAYER_UI_ID_CONTROLLER_SCOPE,
                          model->scope_title ? NK_UI_STR(CONTROLLER_USE_THE_GLOBAL_MAPPING)
                                             : NK_UI_STR(CONTROLLER_USE_THIS_GAMES_OWN_MAPPING),

@@ -8647,6 +8647,7 @@ class NativePlayerUiTests(unittest.TestCase):
         "select": str(0x4600), "start": str(0x4601), "rtrigger": str(0x4607),
         "stick_up": str(0x460F), "stick": str(0x4626), "calibrate": str(0x4625),
         "back": str(0x4628), "scope": str(0x4629), "calibration_cancel": str(0x462B),
+        "other_mapping": str(0x64000035),
     }
     # From the first binding, two steps right reach the stick choice, and three down
     # from it Calibrate stick.
@@ -8739,6 +8740,21 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual(frames[0]["input_scope"], "global")
         self.assertEqual(frames[-1]["input_scope"], "TEST00005")
         self.assertEqual(frames[-1]["input_titles"], "1")
+        # The button before it edits the global mapping, and then the game's own again; the
+        # game keeps its own (#5648).
+        other = self.next_ui_run(
+            "controller",
+            ("WAIT_MS=100",) + self.TO_CALIBRATE + ("KEY_DOWN", "KEY_LEFT", "KEY_RETURN",
+                                                     "WAIT_MS=100", "KEY_LEFT", "KEY_RETURN",
+                                                     "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=100"),
+        )
+        frames = other["frames"]
+        assert isinstance(frames, list)
+        self.assertEqual(self.focus_trail(other)[-2:], [focus["scope"], focus["other_mapping"]])
+        shown = [(frame["input_scope"], frame["input_titles"]) for frame in frames]
+        self.assertEqual([state for i, state in enumerate(shown) if i == 0 or state != shown[i - 1]],
+                         [("global", "0"), ("TEST00005", "1"), ("global", "1"), ("TEST00005", "1")])
+
         # The same choice again goes back to the global mapping.
         unscoped = self.next_ui_run(
             "controller",

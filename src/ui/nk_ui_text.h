@@ -1172,6 +1172,8 @@ NkUiTextBackend nk_ui_text_fixed(void);
 #define NK_UI_EN_CONTROLLER_DEFAULT_AIM_SPEED_LABEL "Speed 100%"
 #define NK_UI_EN_CONTROLLER_DONE "Done"
 #define NK_UI_EN_CONTROLLER_DOWN "Down"
+#define NK_UI_EN_CONTROLLER_EDIT_GLOBAL_MAPPING "Edit global mapping"
+#define NK_UI_EN_CONTROLLER_EDIT_THIS_GAMES_MAPPING "Edit this game's mapping"
 #define NK_UI_EN_CONTROLLER_FINISH "Finish"
 #define NK_UI_EN_CONTROLLER_FRAME_RATE_KEY_HINT "F3 shows the frame rate."
 #define NK_UI_EN_CONTROLLER_GLOBAL_MAPPING "global mapping"

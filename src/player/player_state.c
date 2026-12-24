@@ -6246,6 +6246,45 @@ static PlayerLibraryFileImages player_library_file_other_image(const PlayerApp *
     return found;
 }
 
+/* Drops the own mapping of one game that is neither in this window's library nor in the
+   library file, which another player or a bring-up may have added to. A file that can't be
+   read can't say which games were removed: nothing is dropped. When it is damaged or
+   missing and its backup loads, that older list decides. */
+static bool player_controls_drop_removed_game(PlayerApp *app) {
+    InputSettingsState *input = &app->input_settings;
+    NkLibrary *disk = (NkLibrary *)malloc(sizeof(*disk));
+    bool dropped = false;
+    if (!disk) return false;
+    if (nk_library_load(disk, app->library.library_path[0] ? app->library.library_path
+                                                           : NULL) == NK_OK) {
+        for (int m = 0; m < input->file.title_count && !dropped; m++) {
+            const char *disc_id = input->file.title_disc_id[m];
+            bool listed = false;
+            for (int i = 0; i < app->game_count && !listed; i++) {
+                listed = nk_ascii_casecmp(app->games[i].disc_id, disc_id) == 0;
+            }
+            for (int i = 0; i < disk->count && !listed; i++) {
+                listed = nk_ascii_casecmp(disk->entries[i].disc_id, disc_id) == 0;
+            }
+            if (!listed) dropped = input_settings_drop_title_mapping(input, disc_id);
+        }
+    }
+    free(disk);
+    return dropped;
+}
+
+void player_app_toggle_controls_scope(PlayerApp *app) {
+    const char *disc_id = player_app_selected_disc_id(app);
+    if (!disc_id) return;
+    if (input_settings_title_mappings_full(&app->input_settings) &&
+        !input_settings_has_title_mapping(&app->input_settings, disc_id) &&
+        nk_input_profile_disc_id_safe(disc_id)) {
+        (void)player_controls_drop_removed_game(app);
+    }
+    /* A refusal leaves its reason in the page's status line. */
+    (void)input_settings_toggle_scope(&app->input_settings, disc_id);
+}
+
 /* Backs up one saves folder of the title before it is deleted (#1883); defined with the
    other saves code below. */
 static PlayerSavesResult player_saves_zip(PlayerApp *app, const GameRecord *game,

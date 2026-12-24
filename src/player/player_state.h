@@ -2930,6 +2930,11 @@ int player_app_resolve_game(const PlayerApp *app, const PlayerGameIdentity *iden
    per-title controller mapping choice (#520) needs one to name. */
 const char *player_app_selected_disc_id(const PlayerApp *app);
 
+/* The Controls page's mapping button: the selected game's own mapping, or back to the global
+   one (input_settings_toggle_scope). A removed game's mapping is kept for when the game is
+   added again, but gives way when a game needs its place (#5589). */
+void player_app_toggle_controls_scope(PlayerApp *app);
+
 /* Whether the event loop should attempt the launcher-to-game focus handoff on
  * this frame. Pure state logic so the once-per-launch contract is tested
  * without SDL: the launcher stays open behind the game and hands it the

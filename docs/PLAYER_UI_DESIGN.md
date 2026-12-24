@@ -1135,9 +1135,11 @@ one input fit their button whole: at most 20 characters (`INPUT_SETTINGS_BINDING
 (#1299).
 
 Under the cards RESET TO DEFAULTS (the device shown only) and, with a game selected, USE THIS GAME'S OWN MAPPING or
-USE THE GLOBAL MAPPING; BACK sits at the right end, under the stick card. There is no save step: every change is
-written to the input profile as it is made, and a write that fails says so in the status line. The page opens on the
-first binding, with the selected game's own mapping if it has one and the global one otherwise (#5587).
+USE THE GLOBAL MAPPING; BACK sits at the right end, under the stick card. For a game with its own mapping, EDIT GLOBAL
+MAPPING shows the global one and EDIT THIS GAME'S MAPPING goes back; neither changes which one the game uses (#5648).
+There is no save step: every change is written to the input profile as it is made, and a write that fails says so in the
+status line. The page opens on the first binding, with the selected game's own mapping if it has one and the global one
+otherwise (#5587).
 
 Every row shows its whole name, and its whole binding when that has at most 20 characters, in every launcher window at
 every text size (`test_controller_rows_read_whole`, #5354). Each default binding and each single input is within that;

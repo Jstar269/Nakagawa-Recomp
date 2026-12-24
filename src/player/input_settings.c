@@ -672,8 +672,41 @@ bool input_settings_toggle_scope(InputSettingsState *state, const char *disc_id)
         state->dirty = true;
         return true;
     }
-    if (!input_settings_set_scope(state, disc_id)) return false;
+    if (!input_settings_set_scope(state, disc_id)) {
+        clear_note(state);
+        if (input_settings_title_mappings_full(state) &&
+            nk_input_profile_disc_id_safe(disc_id) &&
+            !input_settings_has_title_mapping(state, disc_id)) {
+            snprintf(state->note, sizeof(state->note),
+                     "Only %d games can have their own mapping. "
+                     "Set one back to global.", NK_INPUT_MAX_PER_TITLE);
+        } else {
+            snprintf(state->note, sizeof(state->note),
+                     "This game can't have its own mapping. It uses the global one.");
+        }
+        state->note_error = true;
+        return false;
+    }
     /* A disc that had no entry has one now, seeded from the global mapping. */
+    state->dirty = true;
+    return true;
+}
+
+bool input_settings_show_other_mapping(InputSettingsState *state, const char *disc_id) {
+    if (input_settings_is_title_scope(state)) return input_settings_set_scope(state, NULL);
+    if (!input_settings_has_title_mapping(state, disc_id)) return false;
+    return input_settings_set_scope(state, disc_id);
+}
+
+bool input_settings_title_mappings_full(const InputSettingsState *state) {
+    return state && state->file.title_count >= NK_INPUT_MAX_PER_TITLE;
+}
+
+bool input_settings_drop_title_mapping(InputSettingsState *state, const char *disc_id) {
+    if (!state || !disc_id || !disc_id[0]) return false;
+    /* The next change would store the mapping being edited again. */
+    if (nk_ascii_casecmp(state->editing_disc_id, disc_id) == 0) return false;
+    if (!nk_input_profile_file_remove_title(&state->file, disc_id)) return false;
     state->dirty = true;
     return true;
 }
