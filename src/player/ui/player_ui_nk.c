@@ -6076,11 +6076,7 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
         const NkAdhocStatusReport *online = player->find_open ? NULL
             : nk_adhoc_counts_now(app->online_counts, SDL_GetTicks());
         const unsigned online_players = online != NULL ? online->players : 0u;
-        page_size = player_ui_library_page_size_at(scale.logical_w,
-                                                   scale.logical_h - (online_players > 0u
-                                                       ? player_ui_library_online_height(
-                                                             nk_ui_text_scale(player->ui))
-                                                       : 0.0f),
+        page_size = player_ui_library_page_size_at(scale.logical_w, scale.logical_h,
                                                    nk_ui_text_scale(player->ui),
                                                    player->find_open, demo_count, &columns);
         slots = player->find_open ? games : games > 0u ? games + 1u : 0u;

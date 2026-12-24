@@ -6222,6 +6222,8 @@ static void test_settings_pages(void) {
           "and from 10 on, how many of them play on Nakagawa");
     CHECK(flow_case_fits(FLOW_PAGE_LIBRARY, 960, 540, dump, sizeof(dump)),
           "the library's player count fits the minimum window");
+    CHECK(flow_case_fits(FLOW_PAGE_LIBRARY, 640, 480, dump, sizeof(dump)),
+          "a window too narrow for it leaves the player count out of the heading row");
     CHECK(flow_case_fits(FLOW_PAGE_LIBRARY_FIND, 1280, 720, dump, sizeof(dump)) &&
               strstr(dump, "playing online now") == NULL,
           "the find box takes the player count's room");

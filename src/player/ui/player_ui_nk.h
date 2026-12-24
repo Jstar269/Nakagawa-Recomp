@@ -1829,8 +1829,6 @@ size_t player_ui_library_page_size_at(float logical_width, float logical_height,
                                       float text_scale, bool finding, size_t demo_count,
                                       size_t *columns_out);
 #define PLAYER_UI_NAKAGAWA_PLAYERS_MIN 10u
-/* The room the player count's line takes from the grid, its gap included (#5842). */
-float player_ui_library_online_height(float text_scale);
 /* How many titles are demos (PlayerUiTitle.is_demo). */
 size_t player_ui_library_demo_count(const PlayerUiTitle *titles, size_t count);
 /* The grid of the user's games, as the model orders it: how many it holds, the

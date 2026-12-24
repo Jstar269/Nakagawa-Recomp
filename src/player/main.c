@@ -2765,7 +2765,7 @@ static void player_online_play_list_shutdown(void) {
    card said so, a worker asks the selected server when it is due (NkAdhocCountBoard).
    Turning Online play off or starting a game ends the request on its way and drops what came. That
    is no failure of the server, which keeps its usual wait and its last count. The worker shares
-   its job, as About news' does, so closing the player never waits for it. */
+   its job, as About news' does; closing the player waits a second for it at most. */
 typedef struct {
     SDL_AtomicInt refs;
     SDL_AtomicInt stop;         /* Online play went off, a game starts, or the player closes */
@@ -2876,6 +2876,10 @@ static void player_counts_page(PlayerApp *app) {
 
 static void player_counts_shutdown(PlayerApp *app) {
     player_counts_stop();
+    /* The request ends within a moment. A worker still inside the TLS library while the process
+       exits can crash it (seen on Linux), so it gets up to a second. */
+    for (int i = 0; s_count_job && i < 100 && !SDL_GetAtomicInt(&s_count_job->done); i++)
+        SDL_Delay(10u);
     if (s_count_job) player_counts_release(s_count_job);
     s_count_job = NULL;
     app->online_counts = NULL;
