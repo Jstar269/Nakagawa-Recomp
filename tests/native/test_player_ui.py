@@ -3663,6 +3663,36 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual((frames[-1]["next_route"], frames[-1]["selected"]), ("2", "1"),
                          "Enter, Enter opens the first match")
 
+    def test_next_ui_space_opens_the_find_box_every_time(self) -> None:
+        """#5916: Space opens the box each time it is pressed. Failing before: the open box took
+        the key's release, so the launcher held Space down and passed over its next press."""
+        run = self.next_ui_run(
+            "library", ("WAIT_MS=1000",) + ("KEY_SPACE_HOLD", "WAIT_MS=60", "KEY_SPACE_UP",
+                                            "WAIT_MS=60", "KEY_ESCAPE", "WAIT_MS=60") * 3,
+            library_titles=4)
+        trail = self.focus_trail(run)
+        self.assertEqual(trail.count(self.FIND_KEY_Q), 3, trail)
+        self.assertEqual(trail[-1], self.FIND)
+
+    def test_next_ui_a_held_key_types_nothing_into_the_find_box_it_opened(self) -> None:
+        """#5916: a key held since before the box had the keyboard types and deletes nothing in
+        it: Space, which opened it, and Backspace, which left the game's page for it. A key
+        pressed in the box repeats as before."""
+        space = self.next_ui_run(
+            "library", ("WAIT_MS=1000", "KEY_SPACE_HOLD", "WAIT_MS=60", "KEY_SPACE_REPEAT",
+                        "TEXT= ", "KEY_SPACE_UP", "KEY_X", "TEXT=x", "WAIT_MS=60"),
+            library_titles=4)
+        self.assertEqual(self.find_states(space), ["", "x"])
+        back = self.next_ui_run(
+            "library", ("WAIT_MS=1000", "KEY_SLASH", "TEXT=title", "WAIT_MS=60", "KEY_RETURN",
+                        "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=200", "KEY_BACKSPACE_HOLD",
+                        "WAIT_MS=100", "KEY_BACKSPACE_REPEAT", "KEY_BACKSPACE_REPEAT",
+                        "KEY_BACKSPACE_UP", "WAIT_MS=60", "KEY_BACKSPACE_HOLD",
+                        "KEY_BACKSPACE_REPEAT", "KEY_BACKSPACE_UP", "WAIT_MS=60"),
+            library_titles=4)
+        self.assertEqual([route for _, route in self.screens(back)], ["1", "2", "1"])
+        self.assertEqual(self.find_states(back), ["", "title", "titl", "tit"])
+
     def test_next_ui_find_with_a_controller_and_esc_clears_it(self) -> None:
         """The pad's west button opens the box on the on-screen keyboard's Q, and the
         east button (B) clears and closes it; Esc does too, without asking to quit."""

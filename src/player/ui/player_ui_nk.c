@@ -185,6 +185,10 @@ struct PlayerUiNk {
     UiKeyboard find_keyboard;  /* edits find_query (#2206) */
     UiKeyboardPaste find_paste; /* the last paste, said under the box until the next edit */
     bool find_text_input;
+    /* The key a text box took the press of, and whether another one repeats: a key held since
+       before the box opened, or since the page before, types and deletes nothing in it. */
+    SDL_Keycode typing_key;
+    bool typing_stale;
     /* The control the box focuses, on the first frame that lays it out. */
     NkUiId find_focus;
     /* The nickname editor (#2197): open (the first-launch prompt, or Settings >
@@ -4034,25 +4038,30 @@ bool player_ui_nk_find_open(const PlayerUiNk *player) {
 /* A text box (the find box, the nickname editor) takes what is typed: SDL's text
    input brings the characters, Backspace deletes one, Ctrl+V (Cmd+V on a Mac) pastes
    the clipboard's text (#4542), and a printable key is not also a shortcut (D, Q, E).
+   A release is never the box's: the launcher's input must see it, or the key that opened
+   the box stays down there and its next press does nothing (#5916).
    Returns true when the event was the box's. */
 static bool player_ui_take_typing(PlayerUiNk *player, const SDL_Event *event,
                                   void (*type)(PlayerUiNk *, const char *),
                                   void (*erase)(PlayerUiNk *),
                                   void (*paste)(PlayerUiNk *)) {
     if (event->type == SDL_EVENT_TEXT_INPUT && event->text.text != NULL) {
-        type(player, event->text.text);
+        if (!player->typing_stale) type(player, event->text.text);
         return true;
     }
-    if (event->type == SDL_EVENT_KEY_DOWN || event->type == SDL_EVENT_KEY_UP) {
+    if (event->type == SDL_EVENT_KEY_DOWN) {
         bool control = (event->key.mod & (SDL_KMOD_CTRL | SDL_KMOD_ALT | SDL_KMOD_GUI)) != 0;
+        if (!event->key.repeat) player->typing_key = event->key.key;
+        player->typing_stale = event->key.key != player->typing_key;
+        if (player->typing_stale) return true;
         if (event->key.key == SDLK_BACKSPACE) {
-            if (event->type == SDL_EVENT_KEY_DOWN) erase(player);
+            erase(player);
             return true;
         }
         if (event->key.key == SDLK_V && (event->key.mod & SDL_KMOD_ALT) == 0 &&
             (event->key.mod & (SDL_KMOD_CTRL | SDL_KMOD_GUI)) != 0) {
             /* One paste for each press: a held key's repeats paste nothing more. */
-            if (event->type == SDL_EVENT_KEY_DOWN && !event->key.repeat) paste(player);
+            if (!event->key.repeat) paste(player);
             return true;
         }
         if (!control && event->key.key >= 0x20u && event->key.key < 0x7Fu) return true;
@@ -4178,6 +4187,12 @@ static bool player_ui_take_event(PlayerUiNk *player, const SDL_Event *event, boo
     }
     if (!player->ready) return false;
     now_s = player_ui_nk_now_s(player);
+    if (event->type == SDL_EVENT_KEY_UP) {
+        player->typing_stale = false;
+        /* Backspace's own release arrives as Esc's on a page where it is Back. */
+        if (event->key.key == player->typing_key || event->key.key == SDLK_ESCAPE)
+            player->typing_key = SDLK_UNKNOWN;
+    }
     if (player->nickname_open) {
         /* The nickname editor takes what is typed as the find box does; Esc or the
            pad's B is its Skip or Cancel, below. */
