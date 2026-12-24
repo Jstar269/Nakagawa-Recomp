@@ -290,11 +290,12 @@ static uint32_t h_NetResolverTerm(CpuState *s) {
  * PPSSPP-derived, not PSP-measured (hrydgard/ppsspp 3bc60270eae3069f13dfbfdb7292a7e1375de6f6,
  * Core/HLE/sceNet.cpp, sceNetApctlInit, NetApctl_AddHandler and sceNetApctlDelHandler):
  * other accepted Init pairs, full-table precedence for unmapped addresses and the remaining
- * invalid ids. Unsupported calls stop by name. */
+ * invalid ids. Unsupported calls stop by name, except DelHandler outside an initialized library: a
+ * cleanup call, it answers the named error 0x80010086 (project decision; UNMEASURED). */
 enum {
     NET_APCTL_NOTE_ARGS, NET_APCTL_NOTE_DUPLICATE, NET_APCTL_NOTE_STACK, NET_APCTL_NOTE_PRIORITY,
     NET_APCTL_NOTE_FULL, NET_APCTL_NOTE_FULL_UNMAPPED,
-    NET_APCTL_NOTE_FREE_ID, NET_APCTL_NOTE_BAD_ID, NET_APCTL_NOTE_COUNT
+    NET_APCTL_NOTE_FREE_ID, NET_APCTL_NOTE_BAD_ID, NET_APCTL_NOTE_DEL_OUTSIDE, NET_APCTL_NOTE_COUNT
 };
 static int s_netapctl_noted[NET_APCTL_NOTE_COUNT];
 static void net_apctl_note(int cell, const char *line) {
@@ -404,9 +405,12 @@ static uint32_t h_NetApctlAddHandler(CpuState *s) {
 
 static uint32_t h_NetApctlDelHandler(CpuState *s) {
     const uint32_t id = A0;
-    if (!net_offline_inet_stack_ready(s) || s_netapctl_state != NET_APCTL_ACTIVE)
-        return hle_unmodelled_stop("sceNetApctlDelHandler", "outside an initialized sceNetApctl "
-                                   "(UNMEASURED)");
+    if (!net_offline_inet_stack_ready(s) || s_netapctl_state != NET_APCTL_ACTIVE) {
+        net_apctl_note(NET_APCTL_NOTE_DEL_OUTSIDE, "sceNetApctlDelHandler (NID 0x5963991b): outside an "
+                                                   "initialized sceNetApctl returns 0x80010086 "
+                                                   "(UNMEASURED); nothing is deleted");
+        return 0x80010086u;
+    }
     if (id >= NET_APCTL_HANDLER_MAX) {
         net_apctl_note(NET_APCTL_NOTE_BAD_ID, "sceNetApctlDelHandler (NID 0x5963991b): an id that no "
                                               "handler can have returns 0x80410a82 (measured for 2, 99, 100 "

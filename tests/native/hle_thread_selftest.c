@@ -12235,9 +12235,17 @@ static void test_net_apctl_lifecycle_without_network(void) {
     expect(resolver_test_start_inet_stack(), "Apctl: the offline utility, Net and Inet startup");
     const uint32_t pool = sr_hle_test_net_pool_uid();
     expect(net_call(NID_APCTL_ADD, HANDLER_A, 0, 0, 0, 0) == SCE_KERNEL_ERROR_NOT_IMPLEMENTED &&
-               net_call(NID_APCTL_DEL, 0, 0, 0, 0, 0) == SCE_KERNEL_ERROR_NOT_IMPLEMENTED &&
-               sr_hle_test_unmodelled_stops() == stops + 3u,
-           "Apctl: AddHandler and DelHandler before Init stop by name");
+               sr_hle_test_unmodelled_stops() == stops + 2u,
+           "Apctl: AddHandler before Init stops by name");
+    /* MUTANT: DelHandler outside an initialized library stops the run -- a game's cleanup ends it. */
+    memset(log, 0, sizeof(log));
+    capturing = hle_data_stderr_capture_begin(&capture, &saved_fd);
+    const uint32_t early_del = net_call(NID_APCTL_DEL, 0, 0, 0, 0, 0);
+    if (capturing) hle_data_stderr_capture_end(capture, saved_fd, log, sizeof(log));
+    expect(early_del == 0x80010086u && sr_hle_test_unmodelled_stops() == stops + 2u &&
+               capturing && apctl_capture_contains(log, "sceNetApctlDelHandler (NID 0x5963991b): outside an "
+                                                        "initialized sceNetApctl returns 0x80010086"),
+           "Apctl: DelHandler before Init returns a named error and the run goes on");
     expect(net_call(NID_RESOLVER_INIT, 0, 0, 0, 0, 0) == 0u, "Apctl: the resolver starts first");
 
     /* PSP evidence #4323, case 205 (PSP-3000, 6.61, WLAN on, disconnected, Resolver first):
