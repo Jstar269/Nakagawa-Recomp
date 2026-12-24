@@ -9214,6 +9214,35 @@ static void test_android_build_is_added_only_after_a_yes(void) {
             player_app_set_view(app, VIEW_LIBRARY);
             assert(!player_app_add_build_asked(app) && !app->request_launch);
         }
+        /* #5912: a start whose program could not be started keeps its answers on its card.
+           Restart game asks nothing again and runs with them; once that start had installed
+           the build, neither Add nor Replace is carried on. */
+        for (int done = 0; done < 2; ++done) {
+            PlayerLaunchWork *failed = calloc(1u, sizeof(*failed));
+            assert(failed);
+            failed->game = app->games[0];
+            failed->failed_step = PLAYER_LAUNCH_STEP_START;
+            failed->result = NK_ERROR_PROCESS_SPAWN;
+            failed->session.process.spawn_error = 2;
+            failed->without_pack = failed->add_android_package = true;
+            failed->replace_android_package = true;
+            failed->installed_android_package = done != 0;
+            assert(!player_app_launch_finish(app, failed));
+            assert(strcmp(app->last_error.error_code, "PROCESS_SPAWN_FAILED") == 0);
+            const PlayerLaunchChoices *kept = &app->last_error.launch_choices;
+            assert(kept->without_pack);
+            assert(kept->add_build == !done && kept->replace_package == !done);
+            assert(player_app_retry_from_error(app));
+            /* The inbox still holds a build here, so a start without Add asks. */
+            assert(player_app_add_build_asked(app) == (done != 0));
+            assert(app->request_launch == !done);
+            assert((app->launch_without_pack[0] != '\0') == !done);
+            assert((app->launch_add_build[0] != '\0') == !done);
+            assert((app->launch_replace_package[0] != '\0') == !done);
+            player_app_discard_launch_request(app);
+            app->add_build_ask.visible = false;
+            free(failed);
+        }
         assert(player_app_add_build_ask_first(app, 0) && !player_app_add_build_ask_first(app, 1));
         PlayerGameIdentity asked = app->add_build_ask.game;
         snprintf(app->add_build_ask.game.disc_id, sizeof(app->add_build_ask.game.disc_id), "%s", "ULUS99993");
@@ -10027,6 +10056,49 @@ static void test_build_cards_keep_their_game(PlayerApp *app) {
         assert(strstr(report, app->games[0].disc_id) != NULL);
         assert(strstr(report, app->games[3].disc_id) == NULL);
     }
+    /* The same refusal of a build for Android, and of the queue's build once the tools have
+       installed, offers no Try again: that would start this PC's build, outside the queue. */
+    {
+        static PlayerPrerequisiteState saved_prereq;
+        PlayerRebuildQueue *queue = &app->rebuild_queue;
+        const uint64_t saved_generation = app->prerequisite_session_generation;
+        saved_prereq = app->prerequisites;
+        for (int queued = 0; queued < 2; ++queued) {
+            memset(&app->last_error, 0, sizeof(app->last_error));
+            player_app_set_view(app, VIEW_LIBRARY);
+            if (queued) {
+                memset(queue, 0, sizeof(*queue));
+                queue->active = true;
+                queue->count = 1;
+                queue->entries[0].kind = PLAYER_QUEUE_BUILD;
+                queue->entries[0].state = PLAYER_REBUILD_ACTIVE;
+                snprintf(queue->entries[0].disc_id, sizeof(queue->entries[0].disc_id), "%s",
+                         app->games[0].disc_id);
+                assert(player_app_prereq_begin(app, 0, false, true));
+                app->prerequisites.phase = PLAYER_PREREQ_INSTALLED;
+                app->prerequisites.from_queue = true;
+                app->prerequisite_session_generation = app->build_session.session_generation;
+                assert(!player_app_prereq_resume_build(app));
+                memset(queue, 0, sizeof(*queue));
+            } else {
+                memset(&app->android_export, 0, sizeof(app->android_export));
+                snprintf(app->android_export.apk_path, sizeof(app->android_export.apk_path),
+                         "synthetic.apk");
+                assert(!player_app_start_android_export(app, 0));
+                memset(&app->android_export, 0, sizeof(app->android_export));
+            }
+            assert(app->active_view == VIEW_ERROR);
+            assert(strcmp(app->last_error.error_code, "PACKAGE_BUILD_REFUSED") == 0);
+            assert(strcmp(app->last_error.subject_disc_id, app->games[0].disc_id) == 0);
+            assert(player_error_retry_label(&app->last_error) == NULL);
+        }
+        app->prerequisites = saved_prereq;
+        app->prerequisite_session_generation = saved_generation;
+        /* This PC's own build again, for the check below. */
+        player_app_set_view(app, VIEW_LIBRARY);
+        assert(!player_app_start_package_build(app, 0));
+        assert(player_error_retry_label(&app->last_error) != NULL);
+    }
     /* The disc is back: Try again builds game 0. */
     assert(nk_rename_utf8(moved, app->games[0].iso_path) == 0);
     nk_ps_set_env("NAKAGAWA_TEST_PACKAGE_REBUILD_MODE", "running");
@@ -10813,6 +10885,10 @@ static void test_build_queue_tool_download(PlayerApp *app, const char *user_root
         assert(!player_app_start_android_export(app, 3));
         assert(strcmp(app->last_error.error_code, "SPAWN_FAILED") == 0);
         assert(player_error_retry_label(&app->last_error) == NULL);
+        /* Its dialog says so too, once (#5912). */
+        assert(player_app_apply_android_export_outcome(app));
+        assert(player_app_android_export_state_for(app, 3) == PLAYER_ANDROID_EXPORT_FAILED);
+        assert(!player_app_apply_android_export_outcome(app));
         assert(nk_remove_utf8(app->android_export.apk_path) == 0);
         memset(&app->android_export, 0, sizeof(app->android_export));
         assert(test_remove_tree(blocked));
@@ -10933,6 +11009,10 @@ static void test_rebuild_package_choice(PlayerApp *app, const char *user_root, c
     assert(!player_app_rebuild_packages(app, game->disc_id));
     assert(queue->count == MAX_LIBRARY_GAMES - 1 && !queue_file_exists(app));
     assert(app->active_view == VIEW_ERROR && strstr(app->last_error.message, "queue is full"));
+    /* The card is about the queue, not the last build's game (#5912). */
+    assert(app->build_session.disc_id[0] && !app->last_error.subject_disc_id[0] &&
+           !app->last_error.subject_iso_path[0]);
+    assert(player_error_retry_label(&app->last_error) == NULL);
     memset(queue, 0, sizeof(*queue));
     app->active_view = VIEW_LIBRARY;
     app->last_error.error_code[0] = '\0';
@@ -14099,10 +14179,46 @@ static void test_package_build_lifecycle(const char *self_executable) {
         snprintf(rebuild_app->android_export.apk_path,
                  sizeof(rebuild_app->android_export.apk_path), "%s", apk);
         rebuild_app->last_error.error_code[0] = '\0';
-        assert(player_app_prereq_begin(rebuild_app, 0, false, true));
+        assert(player_app_prereq_begin(rebuild_app, 0, true, true));
         /* What the start sets when a build for Android meets missing tools; that it does is
            checked on Windows, where the consent card exists (search "mutant A9b"). */
         rebuild_app->android_export.resume_after_tools = true;
+        {
+            /* #5478: Build for Android pressed again while the tools download, for this game
+               or another, in the Python part (no build session yet) and in the tools part:
+               refused, and the download stays for the build it was started for.
+               Failing before: the press in the Python part cleared resume_after_tools and
+               took another game's place, so the PC build started when the download ended. */
+            static PlayerAndroidExport kept;
+            rebuild_app->games[1] = rebuild_app->games[0];
+            snprintf(rebuild_app->games[1].disc_id, sizeof(rebuild_app->games[1].disc_id),
+                     "ULUS99990");
+            rebuild_app->game_count = 2;
+            snprintf(rebuild_app->android_export.disc_id,
+                     sizeof(rebuild_app->android_export.disc_id), "%s",
+                     rebuild_app->games[0].disc_id);
+            snprintf(rebuild_app->android_export.iso_path,
+                     sizeof(rebuild_app->android_export.iso_path), "%s",
+                     rebuild_app->games[0].iso_path);
+            memcpy(&kept, &rebuild_app->android_export, sizeof(kept));
+            player_app_prereq_accept(rebuild_app, true);
+            assert(rebuild_app->prerequisites.phase == PLAYER_PREREQ_BOOTSTRAP);
+            player_app_set_view(rebuild_app, VIEW_LIBRARY);
+            for (int part = 0; part < 2; ++part) {
+                if (part) rebuild_app->prerequisites.phase = PLAYER_PREREQ_DOWNLOAD;
+                for (int pressed = 0; pressed < 2; ++pressed) {
+                    assert(!rebuild_app->build_session.is_building);
+                    assert(player_app_android_export_blocked(rebuild_app, pressed));
+                    assert(!player_app_start_android_export(rebuild_app, pressed));
+                    assert(memcmp(&kept, &rebuild_app->android_export, sizeof(kept)) == 0);
+                    assert(rebuild_app->active_view == VIEW_LIBRARY);
+                }
+            }
+            rebuild_app->prerequisites.phase = PLAYER_PREREQ_INSTALLED;
+            assert(!player_app_android_export_blocked(rebuild_app, 0));
+            rebuild_app->game_count = 1;
+            memset(&rebuild_app->games[1], 0, sizeof(rebuild_app->games[1]));
+        }
         rebuild_app->active_view = VIEW_PREREQ_PROGRESS;
         assert(player_app_prereq_resume_build(rebuild_app));
         assert(!rebuild_app->android_export.resume_after_tools);

@@ -11198,7 +11198,7 @@ bool player_app_android_export_replaces_other_image(const PlayerApp *app, int ga
 }
 
 bool player_app_android_export_blocked(const PlayerApp *app, int game_index) {
-    return app && app->build_session.is_building &&
+    return app && (app->build_session.is_building || player_tools_download_running(app)) &&
            player_app_android_export_state_for(app, game_index) != PLAYER_ANDROID_EXPORT_BUILDING;
 }
 
@@ -11211,6 +11211,8 @@ void player_app_android_export_leave_ndk(PlayerApp *app) {
 bool player_app_start_android_export(PlayerApp *app, int game_index) {
     if (!app || game_index < 0 || game_index >= app->game_count ||
         !app->android_export.apk_path[0] || app->build_session.is_building ||
+        /* android_export can hold what that download is for: nothing here may change it. */
+        player_tools_download_running(app) ||
         !player_app_can_build_for_android(app, game_index)) {
         return false;
     }

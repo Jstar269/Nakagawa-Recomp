@@ -3851,15 +3851,15 @@ PlayerAndroidExportState player_app_android_export_state_for(const PlayerApp *ap
    Both use exports/android/<disc>, as the app keeps one package per disc ID, so building this
    image replaces it; the dialog says so. */
 bool player_app_android_export_replaces_other_image(const PlayerApp *app, int game_index);
-/* True when another build runs (a PC build, or Android's for another game or image), so
-   games[game_index]'s Build waits. */
+/* True when another build runs (a PC build, or Android's for another game or image) or the build
+   tools download, in either of its parts, so games[game_index]'s Build waits. */
 bool player_app_android_export_blocked(const PlayerApp *app, int game_index);
 /* Back from the NDK screen: the export goes IDLE, so only the next build that needs the NDK
    shows that screen again. */
 void player_app_android_export_leave_ndk(PlayerApp *app);
 /* Builds games[game_index]'s stock package for the Android app chosen in
-   android_export.apk_path, when no build runs. False, with nothing started, when there is no
-   APK or a build runs; a refusal on the way (no build tools, no data folder) opens its card as
+   android_export.apk_path, when no build runs. False, with nothing started or changed, when
+   there is no APK, or a build or the build tools download runs; a refusal on the way (no build tools, no data folder) opens its card as
    a PC build's does, and a needed build tools download builds for Android when it ends. */
 bool player_app_start_android_export(PlayerApp *app, int game_index);
 /* True when the build session is a build for Android: its outcome is the dialog's, never the
