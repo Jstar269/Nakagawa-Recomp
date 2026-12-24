@@ -11404,9 +11404,22 @@ static void test_named_refusals(void) {
     memset(&cpu, 0, sizeof cpu);
     cpu.r[4] = MAC_ADDR;
     cpu.r[5] = TEXT_ADDR;
-    expect(sr_syscall(&cpu, NID_NET_ETHER_NTOSTR) == TEXT_ADDR &&
+    expect(sr_syscall(&cpu, NID_NET_ETHER_NTOSTR) == 0x11u &&
                strcmp((const char *)SR_HOST(TEXT_ADDR), "01:23:45:67:89:ab") == 0,
            "sceNetEtherNtostr formats a bounded MAC string without a network stack");
+    /* pspautotests net/primary/ether.expected (recorded on a PSP): "6 bytes" and "All zeros". */
+    static const struct { uint8_t mac[6]; const char *text; } recorded[] = {
+        {{0xabu, 0xcdu, 0x12u, 0x34u, 0x65u, 0x43u}, "ab:cd:12:34:65:43"},
+        {{0u, 0u, 0u, 0u, 0u, 0u}, "00:00:00:00:00:00"},
+    };
+    for (size_t i = 0; i < sizeof recorded / sizeof recorded[0]; i++) {
+        memcpy(SR_HOST(MAC_ADDR), recorded[i].mac, 6u);
+        cpu.r[4] = MAC_ADDR;
+        cpu.r[5] = TEXT_ADDR;
+        expect(sr_syscall(&cpu, NID_NET_ETHER_NTOSTR) == 0x11u &&
+                   strcmp((const char *)SR_HOST(TEXT_ADDR), recorded[i].text) == 0,
+               "ether.expected: sceNetEtherNtostr returns 0x11, the length of the text it writes");
+    }
 }
 
 /* sceKernelReferSystemStatus(SceKernelSystemStatus *status): PSP-3000, firmware 6.61 (PR #1003 head

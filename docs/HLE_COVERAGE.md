@@ -25,9 +25,9 @@ that an HLE NID routed to a generic success handler is always `unverified`.
 | Class | HLE NIDs | VFPU forms |
 | --- | ---: | ---: |
 | `hardware-measured` | 64 | 77 |
-| `ppsspp-derived` | 203 | 88 |
+| `ppsspp-derived` | 202 | 88 |
 | `game-route` | 0 | 0 |
-| `synthetic` | 435 | 187 |
+| `synthetic` | 436 | 187 |
 | `unverified` | 29 | 22 |
 | total | 731 | 374 |
 
@@ -501,7 +501,7 @@ a title that translates none has generated code unchanged.
 | `0x884c9f90` | `sceKernelTrySendMsgPipe` | kernel_sync | `synthetic` | HLE selftest dispatch; unlinked hardware note |
 | `0x8874dbe0` | `sceUtilitySavedataGetStatus` | utility | `synthetic` | HLE selftest dispatch; unlinked hardware note |
 | `0x8916c003` | `sceNetAdhocctlGetNameByAddr` | network | `ppsspp-derived` | registry notes name PPSSPP |
-| `0x89360950` | `sceNetEtherNtostr` | network | `ppsspp-derived` | registry notes name PPSSPP |
+| `0x89360950` | `sceNetEtherNtostr` | network | `synthetic` | HLE selftest dispatch |
 | `0x8986295e` | `sceVaudioOutputBlocking` | audio | `synthetic` | HLE selftest dispatch |
 | `0x89aa9906` | `sceIoOpenAsync` | io | `ppsspp-derived` | handler comment names PPSSPP |
 | `0x89b3d48c` | `sceKernelDeleteVpl` | kernel_memory | `synthetic` | HLE selftest dispatch; unlinked hardware note |

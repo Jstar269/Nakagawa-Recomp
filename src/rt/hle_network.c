@@ -50,9 +50,12 @@ static uint32_t h_WlanOn(CpuState *s) {
 }
 
 /* sceNetEtherNtostr(const unsigned char *mac, char *name): format the six-byte
- * hardware address locally. This does not require a host network stack. */
+ * hardware address locally. This does not require a host network stack. It returns the text's
+ * length, 0x11: pspautotests tests/net/primary/ether.expected (recorded on a PSP, rev
+ * 49ed32cd5890d3817d18d253fa7ea95b7faa8279; corroborative, not measured by this project), also
+ * after sceNetTerm. A NULL pointer writes nothing on the PSP and returns 0x09d40000 there, which
+ * is no error code; the 0 here is the project's own. */
 static uint32_t h_NetEtherNtostr(CpuState *s) {
-    (void)s;
     uint32_t mac = A0, out = A1;
     if (!mac || !out || !sr_guest_span_readable(mac, 6u) ||
         !sr_guest_span_writable(out, 18u))
@@ -63,7 +66,7 @@ static uint32_t h_NetEtherNtostr(CpuState *s) {
              MEM_R8(mac + 3u), MEM_R8(mac + 4u), MEM_R8(mac + 5u));
     for (uint32_t i = 0; i < sizeof text; i++)
         MEM_W8(out + i, (uint8_t)text[i]);
-    return out;
+    return sizeof text - 1u;
 }
 
 /* ---- The sceNet core library with no network (#341). Nakagawa has no network stack and opens
