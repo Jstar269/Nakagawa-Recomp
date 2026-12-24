@@ -29451,6 +29451,33 @@ static void test_font_list_failures(void) {
     test_font_crash_name(file, sizeof(file), crash.live, NK_FONT_SLOT_KOREAN_FILE);
     assert(nk_platform_path_missing(file));
     test_font_crash_expect(root, false);
+    int taken = 0;
+    for (int i = 0; i < result.file_count; i++) {
+        const NkFontFileOutcome *outcome = &result.files[i];
+        bool korean = strcmp(outcome->name, "kr0.pgf") == 0;
+        assert(outcome->imported == !korean);
+        assert((strstr(outcome->detail, "not imported: the list of imported fonts") != NULL) == korean);
+        if (korean) taken++;
+    }
+    assert(taken == 1);
+
+    /* The Japanese font lands, the Latin one cannot, and then the list cannot be written. */
+    {
+        char fresh[NK_MAX_PATH], cache[NK_MAX_PATH], block[NK_MAX_PATH * 2 + 16];
+        test_font_crash_name(fresh, sizeof(fresh), base, "font-list-fresh");
+        assert(nk_font_get_cache_dir(fresh, cache, sizeof(cache)));
+        test_font_crash_name(file, sizeof(file), cache, NK_FONT_SLOT_LATIN_FILE);
+        assert(nk_platform_mkdir_p(file));
+        test_font_crash_name(block, sizeof(block), file, "block.txt");
+        write_text_file(block, "the user's");
+        crash.writes = 1;
+        nk_font_test_on_manifest_stage(test_font_block_second_manifest, &crash);
+        assert(!nk_font_import_folder(fresh, folder, NULL, &result, error, sizeof(error)));
+        nk_font_test_on_manifest_stage(NULL, NULL);
+        assert(strstr(error, "could not be committed to the cache, and the font manifest could not be written"));
+        assert(result.imported_count == 0 && !result.slot_imported[NK_FONT_SLOT_JAPANESE]);
+        assert(nk_font_check_cache(fresh, error, sizeof(error)) == NK_FONT_STATUS_MISSING);
+    }
 
     /* While fonts are removed, the list stops naming them before their files go. */
     crash.writes = 0;
@@ -29467,6 +29494,50 @@ static void test_font_list_failures(void) {
     assert(states[NK_FONT_SLOT_LATIN].source == NK_FONT_SOURCE_NONE);
     assert(nk_font_remove_imports(root, remove_all, error, sizeof(error)) == 2);
     assert(nk_font_check_cache(root, error, sizeof(error)) == NK_FONT_STATUS_MISSING);
+
+    /* Some of the Latin files go and one stays: the list has that one and the other slots, no
+       more. The next time the list cannot take its entry back, and the message says only that. */
+    for (int pass = 0; pass < 2; pass++) {
+        static char list[16384];
+        char block[NK_MAX_PATH * 2 + 16];
+        assert(nk_font_import_named_file(root, folder, "jpn0.pgf", &result, error, sizeof(error)));
+        assert(nk_font_import_named_file(root, folder, "latin.pgf", &result, error, sizeof(error)));
+        assert(nk_font_import_named_file(root, folder, "ltn3.pgf", &result, error, sizeof(error)));
+        test_font_crash_name(file, sizeof(file), crash.live, pass == 0 ? "ltn3.pgf" : NK_FONT_SLOT_LATIN_FILE);
+        assert(remove(file) == 0 && nk_platform_mkdir_p(file));
+        test_font_crash_name(block, sizeof(block), file, "block.txt");
+        write_text_file(block, "the user's");
+        crash.writes = 0;
+        if (pass == 1) nk_font_test_on_manifest_stage(test_font_block_second_manifest, &crash);
+        assert(nk_font_remove_imports(root, remove_latin, error, sizeof(error)) == -1);
+        nk_font_test_on_manifest_stage(NULL, NULL);
+        assert(strstr(error, "removed 1 font file(s); a folder that is not empty") == error);
+        assert(strstr(error, pass == 0 ? "Latin index 4 file ltn3.pgf" : "the Latin font file nkltn.pgf") != NULL);
+        assert((strstr(error, "no longer lists the fonts that stayed") != NULL) == (pass == 1));
+        test_font_crash_name(block, sizeof(block), crash.live, "manifest.json");
+        test_font_crash_read(block, list, sizeof(list));
+        assert(strstr(list, NK_FONT_SLOT_JAPANESE_FILE) != NULL);
+        assert(strstr(list, NK_FONT_SLOT_LATIN_FILE) == NULL);
+        assert((strstr(list, "ltn3.pgf") != NULL) == (pass == 0));
+        assert(test_remove_tree(file));
+        assert(nk_font_remove_imports(root, remove_all, error, sizeof(error)) == 1);
+    }
+
+    /* With many folders in the way, the advice still fits a short buffer. */
+    {
+        char folders[NK_FONT_LATIN_INDEX_COUNT][NK_MAX_PATH * 2], name[16], block[NK_MAX_PATH * 2 + 16];
+        for (int i = 0; i < NK_FONT_LATIN_INDEX_COUNT; i++) {
+            snprintf(name, sizeof(name), "ltn%d.pgf", i);
+            test_font_crash_name(folders[i], sizeof(folders[i]), crash.live, name);
+            assert(nk_platform_mkdir_p(folders[i]));
+            test_font_crash_name(block, sizeof(block), folders[i], "block.txt");
+            write_text_file(block, "the user's");
+        }
+        assert(nk_font_remove_imports(root, remove_all, error, sizeof(error)) == -1);
+        assert(strlen(error) == sizeof(error) - 1u);
+        assert(strstr(error, "Move it somewhere else, then try again; could not delete") != NULL);
+        for (int i = 0; i < NK_FONT_LATIN_INDEX_COUNT; i++) assert(test_remove_tree(folders[i]));
+    }
 
     /* An empty folder in the place of a font goes with the fonts. */
     assert(nk_font_import_named_file(root, folder, "jpn0.pgf", &result, error, sizeof(error)));
@@ -29555,6 +29626,17 @@ static void test_font_replacement_survives_a_crash(void) {
         test_font_crash_read(file, text, sizeof(text));
         assert(strcmp(text, pending) == 0);
         test_font_crash_expect(root[2], true);
+        /* The same for a Latin index. An import of another font goes on, and that entry stays. */
+        test_font_crash_name(held, sizeof(held), crash.copy[1], "ltn3.pgf");
+        assert(rename(held, aside) == 0 && symlink(held, held) == 0);
+        imported = nk_font_import_named_file(root[2], folder, "ltn3.pgf", &result, error, sizeof(error));
+        bool other = nk_font_import_named_file(root[2], folder, "latin.pgf", &result, error, sizeof(error));
+        assert(rename(aside, held) == 0);
+        assert(!imported && other);
+        test_font_crash_read(file, text, sizeof(text));
+        assert(strstr(text, "next_sha256") != NULL);
+        test_font_crash_expect(root[2], true);
+        write_binary_file(file, (const uint8_t *)pending, pending_length);
     }
 #endif
 
@@ -35999,6 +36081,7 @@ int main(int argc, char **argv) {
             assert(nk_font_remove_imports(font_root, remove_all, err, sizeof(err)) == -1);
             assert(strstr(err, "a folder that is not empty") != NULL);
             assert(strstr(err, "Move it somewhere else, then try again") != NULL);
+            assert(strstr(err, "entry") == NULL);
 
             /* Once the blocker is gone the file is missing, which is not a failure: the entry is
                dropped, nothing is left, and the manifest is removed. */

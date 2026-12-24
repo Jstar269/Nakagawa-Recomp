@@ -1463,10 +1463,12 @@ def _cache_lock(cache_dir: Path) -> Iterator[None]:
     try:
         handle = os.open(path, flags, 0o600)
         _try_lock(handle)
-        # A holder may have removed the file meanwhile: then this is a lock on no name.
-        held, named = os.fstat(handle), os.stat(path)
-        if (held.st_dev, held.st_ino) != (named.st_dev, named.st_ino):
-            raise OSError("the lock file was replaced")
+        # A holder may have removed the file meanwhile: then this is a lock on no name. Windows
+        # deletes no file that this process holds open, and some drives there number files anew.
+        if sys.platform != "win32":
+            held, named = os.fstat(handle), os.stat(path)
+            if (held.st_dev, held.st_ino) != (named.st_dev, named.st_ino):
+                raise OSError("the lock file was replaced")
     except OSError as exc:
         if handle >= 0:
             os.close(handle)
@@ -1783,8 +1785,9 @@ def _remove_imports_unlocked(cache_dir: Path, wanted: List[str]) -> int:
     names, never a name without its file; it is removed when no entry is left. A delete that
     then fails, such as for a folder that holds something, puts that slot's entry back, and
     the other named slots are still processed. When every entry is back, the manifest has the
-    bytes it had. A manifest that is not usable is removed last, when no named file stayed (an unusable manifest whose file could not be removed is left in place, since
-    its entries cannot be rewritten faithfully; nk_font_remove_imports does the same).
+    bytes it had. A manifest that is not usable is removed last, when no named file stayed;
+    otherwise it is left in place, since its entries cannot be rewritten faithfully.
+    nk_font_remove_imports does the same.
     A manifest that cannot be read now may name fonts that stay, so nothing is removed then
     unless every slot is named.
     A slot named twice is processed once. Returns the number
@@ -1827,18 +1830,18 @@ def _remove_imports_unlocked(cache_dir: Path, wanted: List[str]) -> int:
         _sync_folder(cache_dir)
     removed = 0
     failures: List[str] = []
+    stayed: List[Tuple[str, str]] = []
     kept_entries: Dict[str, Dict[str, Any]] = {}
     for key, name, role in targets:
         try:
             removed += _remove_font_file(cache_dir / name)
         except OSError as exc:
-            kept = ""
             if key in entries:
                 kept_entries[key] = entries[key]
-                kept = "; its manifest entry is kept"
-            failures.append(f"The {role} {name} could not be removed ({exc.strerror or exc}){kept}.")
+            stayed.append((key, f"The {role} {name} could not be removed ({exc.strerror or exc})"))
+    restored = True
     if status != "OK":
-        if not failures:
+        if not stayed:
             try:
                 manifest_path.unlink()
             except (FileNotFoundError, NotADirectoryError):
@@ -1857,9 +1860,12 @@ def _remove_imports_unlocked(cache_dir: Path, wanted: List[str]) -> int:
             else:
                 _write_manifest(cache_dir, {**left, **kept_entries})
         except OSError as exc:
+            restored = False
             failures.append(f"The font manifest could not be updated ({exc.strerror or exc}), "
-                            "so it no longer lists them.")
+                            "so it no longer lists the fonts that stayed.")
         _load_manifest_cached.cache_clear()
+    failures[:0] = [text + ("; its manifest entry is kept." if restored and key in kept_entries else ".")
+                    for key, text in stayed]
     if removed:
         _inspect_file_cached.cache_clear()
     if failures:

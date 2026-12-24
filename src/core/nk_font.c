@@ -1433,17 +1433,6 @@ void nk_font_test_on_manifest_read(void (*hook)(void *), void *ctx) {
 }
 #endif
 
-/* A file that is there, but whose bytes cannot be read now: another program may hold it. */
-static bool font_file_unreadable(const char *path) {
-    char byte;
-    if (nk_platform_path_missing(path) || nk_platform_dir_exists(path)) return false;
-    FILE *f = nk_fopen_utf8(path, "rb");
-    if (!f) return true;
-    bool failed = fread(&byte, 1u, 1u, f) != 1u && ferror(f);
-    fclose(f);
-    return failed;
-}
-
 /* An earlier import may have stopped between naming an entry's next bytes and dropping them. Keep
  * the ones its file holds. An entry whose file is neither, or cannot be read, stays as it is.
  * False when the file cannot be read now, so either of the two may be its own: an import must not
@@ -1452,9 +1441,23 @@ static bool font_settle_entry(const char *cache_dir, const char *name, uint64_t 
                               char sha256[65], FontNext *next) {
     char path[NK_MAX_PATH * 2];
     NkFontInspection inspection;
+    uint8_t *bytes = NULL;
+    size_t length = 0;
     if (next->size == 0u) return true;
     font_join(path, sizeof(path), cache_dir, name);
-    if (!nk_font_inspect_pgf(path, &inspection, NULL, 0)) return !font_file_unreadable(path);
+    /* One open answers both what the file holds and whether it can be read. A second one could
+     * find it free again and take an unread file for a damaged one. */
+    FILE *f = nk_fopen_utf8(path, "rb");
+    if (!f) return nk_platform_path_missing(path) || nk_platform_dir_exists(path);
+    if (!font_read_stream(f, &bytes, &length, NULL, 0)) {
+        int64_t size = fseek(f, 0, SEEK_END) == 0 ? nk_ftell64(f) : -1;
+        fclose(f);
+        return size > (int64_t)NK_FONT_PGF_MAX_BYTES || nk_platform_dir_exists(path);
+    }
+    fclose(f);
+    bool accepted = font_inspect_bytes(bytes, length, &inspection);
+    free(bytes);
+    if (!accepted) return true;
     if (font_is_next(&inspection, next)) {
         *size = next->size;
         memcpy(sha256, next->sha256, sizeof(next->sha256));
@@ -2068,13 +2071,12 @@ int nk_font_remove_imports(const char *user_data_root,
     }
     bool restore = false;
     bool folder = false;
+    const char *manifest_problem = NULL;
     for (int slot = 0; slot < NK_FONT_SLOT_COUNT; slot++) {
         char line[NK_FONT_DETAIL_MAX];
         if (!remove[slot] || font_remove_file(cache_dir, kSlotFile[slot], &removed, &folder)) continue;
         failed++;
-        snprintf(line, sizeof(line),
-                 "could not delete the %s font file %s, which is still in the cache and keeps its manifest entry",
-                 kSlotRole[slot], kSlotFile[slot]);
+        snprintf(line, sizeof(line), "could not delete the %s font file %s", kSlotRole[slot], kSlotFile[slot]);
         font_add_problem(problems, sizeof(problems), line);
         manifest.present[slot] = before.present[slot];
         if (before.present[slot]) restore = true;
@@ -2083,9 +2085,7 @@ int nk_font_remove_imports(const char *user_data_root,
         char line[NK_FONT_DETAIL_MAX];
         if (font_remove_file(cache_dir, kLatinIndexFile[index], &removed, &folder)) continue;
         failed++;
-        snprintf(line, sizeof(line),
-                 "could not delete Latin index %d file %s, which is still in the cache and keeps its manifest entry",
-                 index + 1, kLatinIndexFile[index]);
+        snprintf(line, sizeof(line), "could not delete Latin index %d file %s", index + 1, kLatinIndexFile[index]);
         font_add_problem(problems, sizeof(problems), line);
         manifest.latin_index_present[index] = before.latin_index_present[index];
         if (before.latin_index_present[index]) restore = true;
@@ -2097,28 +2097,27 @@ int nk_font_remove_imports(const char *user_data_root,
                           sizeof(before.latin_index_present)) == 0;
         if (!(all ? font_replace_manifest(cache_dir, original, original_length)
                   : font_write_manifest(cache_dir, &manifest))) {
-            font_add_problem(problems, sizeof(problems),
-                             "the font manifest could not be rewritten, so it no longer lists them");
+            manifest_problem = "the font manifest could not be rewritten, so it no longer lists the fonts that stayed";
         }
     } else if (status != NK_FONT_STATUS_OK && failed == 0) {
         if (!nk_platform_path_missing(manifest_path) && nk_remove_utf8(manifest_path) != 0) {
-            font_add_problem(problems, sizeof(problems), "the font manifest could not be removed");
+            manifest_problem = "the font manifest could not be removed";
         }
-    }
-    if (folder) {
-        font_add_problem(problems, sizeof(problems),
-                         "a folder that is not empty has a font file's name in fonts/v2 of the data folder. "
-                         "Move it somewhere else, then try again");
     }
     free(original);
     nk_platform_file_lock_release(&lock);
-    if (problems[0] != '\0') {
-        char text[NK_FONT_TEXT_MAX + 64];
-        if (removed > 0) {
-            snprintf(text, sizeof(text), "removed %d font file(s); %s", removed, problems);
-        } else {
-            snprintf(text, sizeof(text), "%s", problems);
+    if (problems[0] != '\0' || manifest_problem) {
+        /* What to do and what became of the manifest come before the files, which may be many:
+         * a caller's short buffer cuts the end. */
+        char text[NK_FONT_TEXT_MAX * 2] = "";
+        if (removed > 0) snprintf(text, sizeof(text), "removed %d font file(s)", removed);
+        if (folder) {
+            font_add_problem(text, sizeof(text),
+                             "a folder that is not empty has a font file's name in fonts/v2 of the data folder. "
+                             "Move it somewhere else, then try again");
         }
+        if (manifest_problem) font_add_problem(text, sizeof(text), manifest_problem);
+        if (problems[0] != '\0') font_add_problem(text, sizeof(text), problems);
         font_copy_text(out_error, error_len, text);
         return -1;
     }

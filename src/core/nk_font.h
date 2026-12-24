@@ -273,10 +273,11 @@ bool nk_font_is_psp_font_filename(const char *name);
  * files, and an empty folder that has the name of one. The manifest stops naming the slots first,
  * and is removed when no entry is left; when that fails, nothing is removed. A file that then
  * cannot be deleted gets its entry back, and the other named slots are still processed. When
- * every entry is back, the manifest has the bytes it had. Returns the number of slot files removed. Returns -1 with out_error when a
- * named file could not be deleted or the manifest could not be rewritten or removed; out_error
- * then names each file that stayed and the manifest problem, and gives the count of files that
- * were removed when there were any. A manifest that is there and cannot be read stops a call that
+ * every entry is back, the manifest has the bytes it had. Returns the number of slot files
+ * removed. Returns -1 with out_error when a named file could not be deleted or the manifest could
+ * not be rewritten or removed; out_error then gives the count of files that were removed when
+ * there were any, what to do about a folder, the manifest problem, and each file that stayed, in
+ * that order. A manifest that is there and cannot be read stops a call that
  * does not name every slot, before it removes anything; a damaged one is removed. */
 #ifdef NK_PLAYER_STATE_TEST_SEAMS
 /* Observe the import with its manifest snapshot and transaction lock held. */
