@@ -1933,7 +1933,7 @@ static uint32_t h_StopModule_Trace(CpuState *s) {
     fprintf(stderr, "sceKernelStopModule(modid=0x%x, arglen=%u, argp=0x%x)\n", modid, arglen, argp);
 
     if (!mod) {
-        return SCE_ERROR_MODULE_BAD_ID; /* unmeasured */
+        return SCE_KERNEL_ERROR_UNKNOWN_MODULE;
     }
     switch (mod->state) {
     case MODULE_STATE_STARTED:
@@ -1951,7 +1951,7 @@ static uint32_t h_StopModule_Trace(CpuState *s) {
         return reject_module_transition("sceKernelStopModule", modid, mod,
                                         SCE_KERNEL_ERROR_MODULE_MGR_BUSY);
     default:
-        return SCE_ERROR_MODULE_BAD_ID;
+        return SCE_KERNEL_ERROR_UNKNOWN_MODULE;
     }
 
     ModuleEntryThread stop_thread = MODULE_STOP_THREAD_DEFAULT;
@@ -2011,7 +2011,7 @@ static uint32_t h_UnloadModule_Trace(CpuState *s) {
     fprintf(stderr, "sceKernelUnloadModule(modid=0x%x)\n", modid);
 
     if (!mod) {
-        return SCE_ERROR_MODULE_BAD_ID; /* unmeasured */
+        return SCE_KERNEL_ERROR_UNKNOWN_MODULE; /* pspautotests startresult.expected */
     }
     /* A loaded module that never started, and a stopped one, unload. A started module is
      * refused with NOT_REMOVABLE and stays loaded, with or without a module_stop, which the
@@ -2033,7 +2033,7 @@ static uint32_t h_UnloadModule_Trace(CpuState *s) {
         return reject_module_transition("sceKernelUnloadModule", modid, mod,
                                         SCE_KERNEL_ERROR_ALREADY_STOPPING);
     default:
-        return SCE_ERROR_MODULE_BAD_ID;
+        return SCE_KERNEL_ERROR_UNKNOWN_MODULE;
     }
     if (mod->image_base && mod->image_end > mod->image_base &&
         sched_module_range_busy(mod->image_base, mod->image_end, 0u)) {
@@ -2055,6 +2055,8 @@ static uint32_t h_UnloadModule_Trace(CpuState *s) {
      * be started again, so retiring its exports at stop would be an invented semantic. */
     if (mod->image_base && !another_record_references_image(mod)) {
         unload_prx_image(mod->image_base);
+    /* pspautotests tests/modules/startresult/startresult.expected (recorded on a PSP): a stop
+     * and an unload of a module that is gone both answer 0x8002012e. */
     }
     retire_loaded_module(mod);
     return 0;

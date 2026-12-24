@@ -71605,11 +71605,11 @@ static void test_real_module_start_lifecycle(void) {
            "gate off: start of an unknown module id fails closed");
     memset(&cpu, 0, sizeof(cpu));
     cpu.r[4] = 0x9999u;
-    expect(sr_syscall(&cpu, 0xd1ff982au) == SCE_ERROR_MODULE_BAD_ID,
+    expect(sr_syscall(&cpu, 0xd1ff982au) == SCE_KERNEL_ERROR_UNKNOWN_MODULE,
            "gate off: stop of an unknown module id fails closed");
     memset(&cpu, 0, sizeof(cpu));
     cpu.r[4] = 0x9999u;
-    expect(sr_syscall(&cpu, 0x2e0911aau) == SCE_ERROR_MODULE_BAD_ID,
+    expect(sr_syscall(&cpu, 0x2e0911aau) == SCE_KERNEL_ERROR_UNKNOWN_MODULE,
            "gate off: unload of an unknown module id fails closed");
 
     MEM_W32(SYNTH_MOD_STATUS_ADDR, 0xdeadbeefu);
@@ -71651,10 +71651,10 @@ static void test_real_module_start_lifecycle(void) {
     cpu.r[4] = 0x9999u;
     expect(sr_syscall(&cpu, 0x50f0c1ecu) == SCE_ERROR_MODULE_BAD_ID,
            "gate on: start unknown module returns SCE_ERROR_MODULE_BAD_ID");
-    expect(sr_syscall(&cpu, 0xd1ff982au) == SCE_ERROR_MODULE_BAD_ID,
-           "gate on: stop unknown module returns SCE_ERROR_MODULE_BAD_ID");
-    expect(sr_syscall(&cpu, 0x2e0911aau) == SCE_ERROR_MODULE_BAD_ID,
-           "gate on: unload unknown module returns SCE_ERROR_MODULE_BAD_ID");
+    expect(sr_syscall(&cpu, 0xd1ff982au) == SCE_KERNEL_ERROR_UNKNOWN_MODULE,
+           "gate on: stop unknown module returns SCE_KERNEL_ERROR_UNKNOWN_MODULE");
+    expect(sr_syscall(&cpu, 0x2e0911aau) == SCE_KERNEL_ERROR_UNKNOWN_MODULE,
+           "gate on: unload unknown module returns SCE_KERNEL_ERROR_UNKNOWN_MODULE");
 
     /* Register module and start it */
     uint32_t uid_on = sr_hle_test_register_module("gate_on.prx", SYNTH_MOD_START, SYNTH_MOD_STOP);
@@ -71757,13 +71757,21 @@ static void test_real_module_start_lifecycle(void) {
     ret = sr_syscall(&cpu, 0x2e0911aau);
     expect(ret == 0, "gate on: sceKernelUnloadModule returns 0 after module is stopped");
 
-    /* Unload again -> bad id */
-    expect(sr_syscall(&cpu, 0x2e0911aau) == SCE_ERROR_MODULE_BAD_ID,
-           "gate on: unload already-unloaded module returns SCE_ERROR_MODULE_BAD_ID");
+    /* A module that is gone: pspautotests tests/modules/startresult/startresult.expected
+     * (recorded on a PSP) answers a stop and an unload of it with 0x8002012e and leaves the stop's
+     * status word alone. It has no start of such a module.
+     * MUTANT: answer the utility error 0x80111101 from either call -- its check fails. */
+    expect(sr_syscall(&cpu, 0x2e0911aau) == SCE_KERNEL_ERROR_UNKNOWN_MODULE,
+           "gate on: unload already-unloaded module returns SCE_KERNEL_ERROR_UNKNOWN_MODULE");
     expect(sr_syscall(&cpu, 0x50f0c1ecu) == SCE_ERROR_MODULE_BAD_ID,
            "gate on: start unloaded module returns SCE_ERROR_MODULE_BAD_ID");
-    expect(sr_syscall(&cpu, 0xd1ff982au) == SCE_ERROR_MODULE_BAD_ID,
-           "gate on: stop unloaded module returns SCE_ERROR_MODULE_BAD_ID");
+    expect(sr_syscall(&cpu, 0xd1ff982au) == SCE_KERNEL_ERROR_UNKNOWN_MODULE,
+           "gate on: stop unloaded module returns SCE_KERNEL_ERROR_UNKNOWN_MODULE");
+    MEM_W32(SYNTH_MOD_STATUS_ADDR, 0x12345678u);
+    cpu.r[7] = SYNTH_MOD_STATUS_ADDR;
+    expect(sr_syscall(&cpu, 0xd1ff982au) == SCE_KERNEL_ERROR_UNKNOWN_MODULE &&
+               MEM_R32(SYNTH_MOD_STATUS_ADDR) == 0x12345678u,
+           "gate on: stop unloaded module writes no status");
 
     /* -------------------------------------------------------------------------
      * Phase 3: Untranslated module entry point
@@ -72670,11 +72678,11 @@ static void test_late_prx_unload_reload_lifecycle(void) {
     /* Unload is a one-shot transition: the reclaimed uid no longer resolves. */
     memset(&cpu, 0, sizeof(cpu));
     cpu.r[4] = uid_a;
-    expect(sr_syscall(&cpu, 0x2e0911aau) == SCE_ERROR_MODULE_BAD_ID,
+    expect(sr_syscall(&cpu, 0x2e0911aau) == SCE_KERNEL_ERROR_UNKNOWN_MODULE,
            "lifecycle: double unload fails closed on an unknown module id");
     memset(&cpu, 0, sizeof(cpu));
     cpu.r[4] = uid_a;
-    expect(sr_syscall(&cpu, 0xd1ff982au) == SCE_ERROR_MODULE_BAD_ID,
+    expect(sr_syscall(&cpu, 0xd1ff982au) == SCE_KERNEL_ERROR_UNKNOWN_MODULE,
            "lifecycle: stop after unload fails closed on an unknown module id");
 
     /* Exact reservation retired: A's range is free again, B's is still held. The probe

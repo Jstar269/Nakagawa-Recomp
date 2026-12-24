@@ -2639,9 +2639,8 @@ LoadedModule *find_loaded_module(uint32_t uid) {
 }
 
 /* Reclaim the record of a module that has been unloaded. The uid stops resolving, so a
- * later start/stop/unload of it fails closed on SCE_ERROR_MODULE_BAD_ID exactly as the
- * kernel rejects an id it no longer knows, and the fixed table does not fill up with
- * the tombstones of modules that are long gone (#280). */
+ * later start/stop/unload of it fails closed as an id the kernel no longer knows, and the
+ * fixed table does not fill up with the tombstones of modules that are long gone (#280). */
 void retire_loaded_module(LoadedModule *mod) {
     for (int i = 0; i < s_nloaded_modules; i++) {
         if (&s_loaded_modules[i] != mod || !mod->in_use) continue;
