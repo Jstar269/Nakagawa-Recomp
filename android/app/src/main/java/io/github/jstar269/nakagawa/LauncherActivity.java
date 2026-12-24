@@ -19,6 +19,9 @@ import android.os.CancellationSignal;
 import android.provider.DocumentsContract;
 import android.provider.DocumentsContract.Document;
 import android.provider.OpenableColumns;
+import android.system.ErrnoException;
+import android.system.Os;
+import android.system.OsConstants;
 import android.util.Log;
 import android.util.TypedValue;
 import android.view.Gravity;
@@ -35,12 +38,12 @@ import org.libsdl.app.SDLSurface;
 
 import java.io.Closeable;
 import java.io.File;
+import java.io.FileDescriptor;
 import java.io.FileOutputStream;
 import java.io.FilterInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
-import java.io.SyncFailedException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.StandardOpenOption;
@@ -308,8 +311,10 @@ public class LauncherActivity extends SDLActivity {
      * since a document cannot be proved to hold only this run's bytes. */
     static final class SaveCopy {
         interface Target extends SaveTree.Source {
-            /** Makes a document and returns it as the provider then lists it. */
-            SaveTree.Entry create(String parent, String name, boolean directory) throws IOException;
+            /** Makes a document and returns its ID. */
+            String create(String parent, String name, boolean directory) throws IOException;
+            /** The document as the provider lists it. */
+            SaveTree.Entry look(String id) throws IOException;
             OutputStream write(String id) throws IOException;
         }
 
@@ -381,15 +386,16 @@ public class LauncherActivity extends SDLActivity {
                 String name = base;
                 for (int n = 2; taken.contains(name.toLowerCase(Locale.ROOT)); n++) name = base + "-" + n;
                 making(name);
-                SaveTree.Entry made = target.create(root.id, name, true);
+                String id = target.create(root.id, name, true);
+                step = "write";  // the folder is there now, so every end from here names it
+                SaveTree.Entry made = target.look(id);
                 if (!made.directory || !name.equals(made.name)) {
                     if (made.name != null) making(made.name);
                     throw new Refused("name", null);
                 }
-                step = "write";
                 holdsOnly(target, made, null, -1);
                 check();
-                SaveTree.Entry copy = target.create(made.id, file, false);
+                SaveTree.Entry copy = target.look(target.create(made.id, file, false));
                 holdsOnly(target, made, copy, -1);
                 if (copy.directory || !file.equals(copy.name)) throw new Refused("name", null);
                 if (copy.size > 0) throw new Refused("other", copy.name);
@@ -439,15 +445,20 @@ public class LauncherActivity extends SDLActivity {
                     digest.update(buffer, 0, n);
                 }
                 out.flush();
-                if (out instanceof FileOutputStream) {
-                    try {
-                        ((FileOutputStream) out).getFD().sync();
-                    } catch (SyncFailedException notAFile) {
-                        // A provider's pipe cannot be synced; the read back decides.
-                    }
-                }
+                if (out instanceof FileOutputStream) sync(((FileOutputStream) out).getFD());
             }
             return count;
+        }
+
+        /** A failed sync fails the copy: the read back can come from memory and still match.
+         * Only a provider's pipe, which cannot be synced (EINVAL), leaves it to the read back.
+         * Not FileDescriptor.sync, whose exception does not say which of the two it was. */
+        private static void sync(FileDescriptor file) throws IOException {
+            try {
+                Os.fsync(file);
+            } catch (ErrnoException e) {
+                if (e.errno != OsConstants.EINVAL) throw new IOException("Not on the storage", e);
+            }
         }
 
         private long read(Target target, String id, MessageDigest digest) throws IOException {
@@ -528,7 +539,8 @@ public class LauncherActivity extends SDLActivity {
             return look(DocumentsContract.getTreeDocumentId(tree));
         }
 
-        private SaveTree.Entry look(String id) throws IOException {
+        @Override
+        public SaveTree.Entry look(String id) throws IOException {
             try (Cursor cursor = query(document(id))) {
                 if (cursor.getCount() != 1 || !cursor.moveToFirst()) throw new IOException("No save folder");
                 SaveTree.Entry root = entry(cursor);
@@ -565,11 +577,11 @@ public class LauncherActivity extends SDLActivity {
         }
 
         @Override
-        public SaveTree.Entry create(String parent, String name, boolean directory) throws IOException {
+        public String create(String parent, String name, boolean directory) throws IOException {
             Uri made = DocumentsContract.createDocument(resolver, document(parent),
                     directory ? Document.MIME_TYPE_DIR : "application/zip", name);
             if (made == null) throw new IOException("No document made");
-            return look(DocumentsContract.getDocumentId(made));
+            return DocumentsContract.getDocumentId(made);
         }
 
         /** Not "wt": bytes another writer put in the document stay and fail the comparison. */

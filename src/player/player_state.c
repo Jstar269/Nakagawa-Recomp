@@ -14397,8 +14397,13 @@ bool player_app_save_copy_text(const PlayerSaveCopyResult *result, char *out, si
         (void)snprintf(out, out_size, NK_UI_STR(ADAPTER_SAVES_COPY_NOT_CHECKED_FORMAT), folder);
         break;
     case PLAYER_SAVE_COPY_SHARED:
-        (void)snprintf(out, out_size, NK_UI_STR(ADAPTER_SAVES_COPY_SHARED_FORMAT), folder,
-                       result->other);
+        if (result->other[0]) {
+            (void)snprintf(out, out_size, NK_UI_STR(ADAPTER_SAVES_COPY_SHARED_FORMAT), folder,
+                           result->other);
+        } else {
+            (void)snprintf(out, out_size, NK_UI_STR(ADAPTER_SAVES_COPY_SHARED_UNNAMED_FORMAT),
+                           folder);
+        }
         break;
     case PLAYER_SAVE_COPY_UNAVAILABLE:
     default:

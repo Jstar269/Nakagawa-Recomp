@@ -16066,8 +16066,6 @@ static void test_saves_on_a_ready_shared_stick(void) {
            "the title's units, and a held stick lock refuses each write\n");
 }
 
-/* #3511: another game's own save stays even when there are no shared or unclaimed
-   saves to report. Use a separate title for each case so its backups start empty. */
 /* #4495: Copy to a folder prepares the ZIP Back up saves would make, outside the title's backups,
    under the same refusals and lock, and changes no save. */
 static void test_saves_prepare_a_copy_out(void) {
@@ -16179,8 +16177,15 @@ static void test_save_copy_ends_name_the_folder(void) {
     result.end = PLAYER_SAVE_COPY_STOPPED;
     (void)player_app_save_copy_text(&result, text, sizeof(text));
     assert(strstr(text, "is not complete") != NULL);
+    /* A provider may list the other document without a name. */
+    result.end = PLAYER_SAVE_COPY_SHARED;
+    result.other[0] = '\0';
+    assert(!player_app_save_copy_text(&result, text, sizeof(text)));
+    assert(strstr(text, "\"GAME one\"") != NULL && strstr(text, "\"\"") == NULL);
 }
 
+/* #3511: another game's own save stays even when there are no shared or unclaimed
+   saves to report. Use a separate title for each case so its backups start empty. */
 static void test_remove_stick_notice(const char *disc, bool shared, bool unclaimed) {
     StickFixture s;
     PlayerSaveUnit units[2];

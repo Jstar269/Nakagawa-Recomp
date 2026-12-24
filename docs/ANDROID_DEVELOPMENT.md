@@ -111,9 +111,9 @@ title screen measured ran at about 12 frames per second; gameplay speed remains 
      that folder yourself.
    - Pick a place no other app writes to. If something else appears in the new folder, or a name changes,
      Nakagawa stops and says so ([how](#copying-saves-out)).
-   - To use the copy, unpack the ZIP. It holds the save folders as they are on a Memory Stick, so on a PSP
-     its `PSP` folder goes to the top of the Memory Stick; keep a copy of any save there with the same name.
-     **Add a save**, on a PC or another Android device, takes one unpacked folder that contains `PARAM.SFO`.
+   - To use the copy, unpack the ZIP. **Add a save**, on a PC or another Android device, takes one unpacked
+     folder that contains `PARAM.SFO`. A real PSP doesn't read these files, so don't copy them over the saves on
+     your PSP's Memory Stick ([Saves and a real PSP](SETUP.md#install-update-and-uninstall-windows)).
 
 ## What runs where
 
@@ -1309,7 +1309,9 @@ or by the next copy if the app was closed first.
 The storage framework has no way to create a document only if its name is free, or to keep other apps out
 (#4646), so the copy checks instead: the folder is new and lists empty; the provider returned exactly the names
 asked for; before writing and again at the end the folder lists that one document, by its ID, and nothing else;
-and its size and SHA-256 match what was written. Any difference ends the copy with a sentence on the page. What
+and its size and SHA-256 match what was written. The file is synced before it is read back, and a sync that
+fails ends the copy, because the read back can come from memory; only a provider's pipe, which cannot be synced,
+relies on the read back alone. Any difference ends the copy with a sentence on the page. What
 remains: an app that writes into the very document Nakagawa is writing can have its bytes overwritten, which
 the comparison reports, and nothing notices a change made after the last check.
 

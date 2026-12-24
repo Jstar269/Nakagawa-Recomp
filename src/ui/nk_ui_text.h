@@ -1453,6 +1453,7 @@ NkUiTextBackend nk_ui_text_fixed(void);
 #define NK_UI_EN_ADAPTER_SAVES_COPY_NOT_WRITTEN_FORMAT "The copy couldn't be written. The folder \"%s\" is not complete. Check that the storage is connected and has free space, then try again."
 #define NK_UI_EN_ADAPTER_SAVES_COPY_NOT_CHECKED_FORMAT "Nakagawa couldn't confirm the copy in the folder \"%s\". Don't rely on it. Try again or pick another place."
 #define NK_UI_EN_ADAPTER_SAVES_COPY_SHARED_FORMAT "The new folder \"%s\" also holds \"%s\", which Nakagawa didn't put there. Don't rely on this copy. Pick a place no other app uses and try again."
+#define NK_UI_EN_ADAPTER_SAVES_COPY_SHARED_UNNAMED_FORMAT "The new folder \"%s\" also holds something Nakagawa didn't put there. Don't rely on this copy. Pick a place no other app uses and try again."
 #define NK_UI_EN_ADAPTER_SAVES_PICK_FOLDER "Pick the save's folder: the one that holds its PARAM.SFO, " "inside a SAVEDATA folder."
 #define NK_UI_EN_ADAPTER_SAVES_READING "Reading the save folder. Choose Back to cancel."
 #define NK_UI_EN_ADAPTER_SAVES_RESTORE_RESULT "Restored the backup from %s.%s%s"

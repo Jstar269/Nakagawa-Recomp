@@ -86,7 +86,7 @@ typedef enum {
 typedef struct {
     PlayerSaveCopyEnd end;
     char folder[324];           /* the new folder's name as the provider gave it, UTF-8 */
-    char other[324];
+    char other[324];            /* empty when the provider lists it without a name */
 } PlayerSaveCopyResult;
 
 #define MAX_LIBRARY_GAMES NK_MAX_GAMES

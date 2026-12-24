@@ -736,6 +736,23 @@ _SAVE_TREE_PROBE = r"""
 """
 
 _SAVE_COPY_PROBE = r"""
+    // The three android.system names the worker uses, with the error a sync is to end in.
+    static final class OsConstants { static final int EINVAL = 22; }
+    static final class ErrnoException extends Exception {
+        final int errno;
+        ErrnoException(int errno) { this.errno = errno; }
+    }
+    static final class Os {
+        static int error;
+        static java.io.File file;
+        static long synced;  // how much of the file was there at the last sync
+        static void fsync(java.io.FileDescriptor open) throws ErrnoException {
+            assert open.valid();
+            synced = file.length();
+            if (error != 0) throw new ErrnoException(error);
+        }
+    }
+
     /** Documents in memory, with opaque IDs and what can go wrong between two of the copy's calls. */
     static final class Folder implements SaveCopy.Target {
         final String mode;
@@ -765,9 +782,9 @@ _SAVE_COPY_PROBE = r"""
         }
         /** Another app writes into the new folder. */
         void intrude(String name) { put("other", made, name, false, new byte[]{9, 9, 9}); }
-        SaveTree.Entry look(String id) throws IOException {
+        public SaveTree.Entry look(String id) throws IOException {
             SaveTree.Entry e = docs.get(id);
-            if (e == null) throw new IOException("gone");
+            if (e == null || (mode.equals("unlisted") && id.equals(made))) throw new IOException("gone");
             long size = e.directory || mode.equals("sizeless") ? -1 : bytes.get(id).length;
             if (mode.equals("size") && id.equals(zip) && size > 0) size++;
             return new SaveTree.Entry(id, e.name, e.directory, size, 0);
@@ -792,7 +809,7 @@ _SAVE_COPY_PROBE = r"""
                 if (parents.get(child).equals(id)) visitor.visit(look(child));
             }
         }
-        public SaveTree.Entry create(String parent, String name, boolean directory) throws IOException {
+        public String create(String parent, String name, boolean directory) throws IOException {
             if (mode.equals("readonly")) throw new IOException("read-only");
             String id = "opaque:" + ++next;
             if (directory) {
@@ -810,10 +827,20 @@ _SAVE_COPY_PROBE = r"""
             }
             put(id, parent, name, directory, directory ? null
                     : mode.equals("existing") ? new byte[]{5, 5} : new byte[0]);
-            return look(id);
+            return id;
         }
         public OutputStream write(String id) throws IOException {
             assert id.equals(zip) : "wrote to a document this run did not make";
+            if (mode.startsWith("sync")) {  // a real file, as the platform's own provider gives
+                Os.error = Integer.parseInt(mode.substring(4));
+                Os.synced = -1;
+                return new FileOutputStream(Os.file) {
+                    public void close() throws IOException {
+                        super.close();
+                        bytes.put(id, Files.readAllBytes(Os.file.toPath()));
+                    }
+                };
+            }
             return new java.io.ByteArrayOutputStream() {
                 public void write(byte[] b, int off, int n) {
                     super.write(b, off, n);
@@ -864,12 +891,14 @@ _SAVE_COPY_PROBE = r"""
         if (result[0].equals("done")) {
             assert java.util.Arrays.equals(folder.bytes.get(folder.zip), original) : mode;
         }
+        if (mode.startsWith("sync")) assert Os.synced == original.length : mode + ": " + Os.synced;
         if (mode.equals("stopfolder")) assert folder.zip == null : "made a file after Stop";
         return result;
     }
 
     public static void main(String[] args) throws Exception {
         File source = new File(args[0], "private.zip");
+        Os.file = new File(args[0], "card.zip");
         byte[] original = new byte[200000];
         new java.util.Random(4495).nextBytes(original);
         String one = "GAME one";
@@ -877,6 +906,11 @@ _SAVE_COPY_PROBE = r"""
             {"ok", "done", one, null}, {"sizeless", "done", one, null},
             {"taken", "done", one + "-3", null},
             {"noroot", "folder", null, null}, {"readonly", "folder", one, null},
+            {"unlisted", "write", one, null},
+            // Synced, a pipe that cannot be (EINVAL), and a card that failed (EIO, ENOSPC): the
+            // bytes read back whole each time, from memory.
+            {"sync0", "done", one, null}, {"sync22", "done", one, null},
+            {"sync5", "write", one, null}, {"sync28", "write", one, null},
             {"renamed", "name", one + " (1)", null}, {"refused", "name", one, null},
             {"nofile", "write", one, null}, {"full", "write", one, null},
             {"cut", "compare", one, null}, {"tail", "compare", one, null},
