@@ -1853,7 +1853,9 @@ AceMatchShow ace_match_present(AceMatch *m) {
         m->tick--;
         return s;
     }
+    const double due = (double)(m->shown + 1u);   /* the next real frame to show */
     double x = m->x + m->step;
+    if (m->newest > m->shown && x > due + half) x = due;   /* a longer step after a change of rate */
     if (x > newest + half) {             /* the next frame is not here: asked again at the next refresh */
         if (m->newest) m->late++;
         return s;
@@ -1862,14 +1864,12 @@ AceMatchShow ace_match_present(AceMatch *m) {
         m->tick = m->every - 1u;
         return match_real(m, m->newest, newest);
     }
-    const double due = (double)(m->shown + 1u);   /* the next real frame to show */
     if ((m->skip || newest - x > 1.0 + half) && x < due - half) {
         x += m->step;
         m->skip = 0;
         m->skipped++;
     }
     m->tick = m->every - 1u;
-    if (x > due + half) x = due;         /* a longer step after a change of rate */
     if (x >= due - half) return match_real(m, m->shown + 1u, x);
     m->x = x;
     s.kind = ACE_MATCH_BETWEEN;

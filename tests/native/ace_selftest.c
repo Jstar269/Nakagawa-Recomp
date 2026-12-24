@@ -3507,6 +3507,25 @@ static void cell_match(void) {
     CHECK(reals + 1u >= arrived && !m.lost, "%llu of %llu real frames", (unsigned long long)reals,
           (unsigned long long)arrived);
 
+    /* From twelve short steps to one long one just before a real frame: that frame is next, and the
+     * step past it is not kept as a lead over the frames to come. */
+    ace_match_reset(&m);
+    ace_match_rates(&m, 2780555u, 33366666u, 11u);
+    ace_match_frame(&m);
+    ace_match_frame(&m);
+    do s = ace_match_present(&m); while (!(s.kind == ACE_MATCH_BETWEEN && s.frame == 2u && s.at > 0.9));
+    ace_match_rates(&m, 13333333u, 16683333u, 1u);
+    s = ace_match_present(&m);
+    CHECK(s.kind == ACE_MATCH_REAL && s.frame == 2u && m.x == 2.0, "a longer step: frame %llu, x %.2f",
+          (unsigned long long)s.frame, m.x);
+
+    /* Five frames within one refresh: more than can be kept. The newest is shown at once, and the four
+     * that never were are counted. */
+    for (int i = 0; i < 5; i++) ace_match_frame(&m);
+    s = ace_match_present(&m);
+    CHECK(s.kind == ACE_MATCH_REAL && s.frame == 7u && m.lost == 4u, "five at once: frame %llu, %llu lost",
+          (unsigned long long)s.frame, (unsigned long long)m.lost);
+
     /* Fewer in-betweens (AceStep) on 360 Hz: never more than allowed, each real frame once, and
      * with none the frame is shown at the first refresh after it came. */
     for (uint32_t allowed = 0; allowed <= 12u; allowed++) {
