@@ -429,6 +429,7 @@ static uint64_t s_flip_counted_seq;
  * (a skipped output slot, a presenter that declined the frame) resolves here as "nothing
  * attempted", so a later present can never publish this frame's path with newer pixels. */
 static void display_present_active(int guest_flip) {
+    ge_thread_gate(GE_THREAD_WAIT_PRESENT);
     /* Dark-picture watch (fbcap.h): every SR_PICTURE_PROBE_EVERY VBLANKs, a present no file
      * capture wanted carries a picture probe. A presenter that serves it from host memory
      * does so inside this present, so its result is taken right after; one that reads it
@@ -1331,6 +1332,10 @@ static uint32_t h_DisplayGetFramePerSec(CpuState *s) {
 void ge_set_frame(uint32_t frame);
 
 void sr_vblank_tick(void) {
+    /* The GE thread's one regular stop (#4276): everything below may read the picture a list draws
+     * or the GE's own state (the static-scanout comparison, a present, the per-VBLANK statistics,
+     * checkpoints and samples), and reads it as it would after the synchronous call. */
+    ge_thread_gate(GE_THREAD_WAIT_VBLANK);
     if (s_display_latched_pending) {
         s_display_active = s_display_latched;
         s_display_latched_pending = 0;

@@ -632,6 +632,49 @@ typedef struct GeTnlPrim {
     float box[4];                      /* x0, y0, x1, y1: framebuffer pixels every vertex is in */
 } GeTnlPrim;
 
+/* ---- The GE's owner thread (#4276) --------------------------------------------------------
+ *
+ * ge.c, the GPU backend behind it and the guest memory a display list touches have one owner at a
+ * time. By default that is the thread that runs guest code. With the developer switch
+ * SR_GE_THREAD=1 (hle_ge.c, ge_thread.c) it is the GE thread from the moment a list is handed to
+ * it until the list has stopped, and g_ge_thread_busy is 1 for that long. Each function that lets
+ * the runtime thread see or change GE state calls ge_thread_gate first: it returns once the GE
+ * thread has stopped, and from then on the runtime thread owns the GE again. On the GE thread
+ * itself, and with the switch off, a gate does nothing.
+ *
+ * g_ge_thread_busy is written by the runtime thread alone, and only while the GE thread is
+ * stopped. `why` names the reason in the run's GE_THREAD line. */
+typedef enum GeThreadWait {
+    GE_THREAD_WAIT_SYNC = 0,     /* sceGeListSync, sceGeDrawSync */
+    GE_THREAD_WAIT_QUEUE,        /* another sceGe list or callback call */
+    GE_THREAD_WAIT_VRAM_READ,    /* a CPU read of VRAM */
+    GE_THREAD_WAIT_VRAM_WRITE,   /* a CPU store to VRAM */
+    GE_THREAD_WAIT_CACHE,        /* cache maintenance, DMA and other CPU-write notices */
+    GE_THREAD_WAIT_VBLANK,       /* a delivered VBLANK's host work */
+    GE_THREAD_WAIT_PRESENT,      /* a present, a capture or the pause overlay */
+    GE_THREAD_WAIT_STATE,        /* a read or change of GE state from outside a list */
+    GE_THREAD_WAIT_SCHED,        /* the scheduler, on a clock that does not follow the host's */
+    GE_THREAD_WAIT_END,          /* the run, or its program, ends */
+    GE_THREAD_WAIT_COUNT
+} GeThreadWait;
+extern int g_ge_thread_busy;
+void      ge_thread_gate_slow(GeThreadWait why);
+static inline void ge_thread_gate(GeThreadWait why) {
+    if (g_ge_thread_busy) ge_thread_gate_slow(why);
+}
+/* ge_thread.c's side. ge_thread_set_owner_hooks: how a gate waits, and what a fatal end reached on
+ * the GE thread does (it does not return). ge_thread_adopt_current marks the calling thread as the
+ * GE thread; ge_thread_is_current asks. ge_thread_set_busy hands the GE over (1) or takes it back
+ * (0): while handed over, every CPU access to VRAM takes the checked path, where the gates are. */
+void      ge_thread_set_owner_hooks(void (*wait)(GeThreadWait why), void (*fatal)(void));
+void      ge_thread_adopt_current(void);
+int       ge_thread_is_current(void);
+void      ge_thread_set_busy(int busy);
+/* What keeps the next list on the runtime thread, or NULL: a GE capture, the draw observer, the
+ * transition trace, a scene consumer or a motion tap, whose state other code reads between
+ * commands or whose record is defined by the synchronous order. */
+const char *ge_thread_refusal(void);
+
 /* Implemented in ge.c. */
 void      ge_set_gpu_hooks(const GeGpuHooks *h);
 const GeGpuHooks *ge_get_gpu_hooks(void);
