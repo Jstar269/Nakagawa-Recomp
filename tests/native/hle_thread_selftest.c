@@ -47906,42 +47906,6 @@ static void test_ge_sync_ids_match_psp(void) {
     sr_hle_test_ge_lists_reset();
 }
 
-/* pspautotests tests/gpu/ge/get.expected (recorded on a PSP, rev
- * 49ed32cd5890d3817d18d253fa7ea95b7faa8279), "sceGeGetCmd: Set a bunch of values ... All match":
- * a list writes 0x1337nn to every state command nn below, and each reads back as the whole word.
- * The ranges leave out what draws, jumps, loads or moves data, as the recording does. */
-static void test_ge_get_cmd_reads_whole_words(void) {
-    static const uint8_t ranges[][2] = {
-        {0x00, 0x02}, {0x10, 0x10}, {0x12, 0x28}, {0x2c, 0x33}, {0x36, 0x38}, {0x42, 0x4d},
-        {0x50, 0x51}, {0x53, 0x58}, {0x5b, 0xb5}, {0xb8, 0xc3}, {0xc5, 0xd0}, {0xd2, 0xe9},
-        {0xeb, 0xec}, {0xee, 0xee}, {0xf0, 0xf6}, {0xf8, 0xf9},
-    };
-    const uint32_t dl = 0x08927000u;
-    reset_fixture();
-    sr_hle_init();
-    sr_hle_test_ge_lists_reset();
-    for (int pass = 0; pass < 2; pass++) {   /* the values, then 0 again, as the recording ends */
-        const uint32_t data = pass == 0 ? 0x133700u : 0u;
-        unsigned mismatches = 0u;
-        uint32_t at = dl;
-        for (size_t i = 0; i < sizeof ranges / sizeof ranges[0]; i++)
-            for (uint32_t n = ranges[i][0]; n <= ranges[i][1]; n++, at += 4u)
-                MEM_W32(at, (n << 24) | (data ? data | n : 0u));
-        MEM_W32(at, 0x0f000000u);        /* FINISH */
-        MEM_W32(at + 4u, 0x0c000000u);   /* END */
-        const uint32_t qid = gsw_call(NID_SCE_GE_LIST_ENQUEUE, dl, 0u, 0xffffffffu, 0u);
-        expect(gsw_call(NID_SCE_GE_LIST_SYNC, qid, 0u, 0u, 0u) == 0u,
-               "get.expected: the list that sets every state command runs to its end");
-        for (size_t i = 0; i < sizeof ranges / sizeof ranges[0]; i++)
-            for (uint32_t n = ranges[i][0]; n <= ranges[i][1]; n++)
-                mismatches += gsw_call(NID_SCE_GE_GET_CMD, n, 0u, 0u, 0u) !=
-                              ((n << 24) | (data ? data | n : 0u));
-        expect(mismatches == 0u,
-               "get.expected \"All match\": sceGeGetCmd reads every state command back as its whole word");
-    }
-    sr_hle_test_ge_lists_reset();
-}
-
 /* sceGeListEnQueue refuses a list or stall address that is not word-aligned with
  * SCE_ERROR_INVALID_POINTER (0x80000103) and queues nothing (uofw src/kd/ge/ge.c
  * _sceGeListEnQueue; PPSSPP GPUCommon::EnqueueList agrees; UNMEASURED on a PSP). A
@@ -48076,6 +48040,42 @@ static void test_ge_enqueue_busy_uses_the_paused_resume_address(void) {
            "paused after FINISH: the refusal took no slot");
     sr_hle_test_ge_lists_reset();
     sr_hle_test_set_compiled_sdk_version(0u);
+}
+
+/* pspautotests tests/gpu/ge/get.expected (recorded on a PSP, rev
+ * 49ed32cd5890d3817d18d253fa7ea95b7faa8279), "sceGeGetCmd: Set a bunch of values ... All match":
+ * a list writes 0x1337nn to every state command nn below, and each reads back as the whole word.
+ * The ranges leave out what draws, jumps, loads or moves data, as the recording does. */
+static void test_ge_get_cmd_reads_whole_words(void) {
+    static const uint8_t ranges[][2] = {
+        {0x00, 0x02}, {0x10, 0x10}, {0x12, 0x28}, {0x2c, 0x33}, {0x36, 0x38}, {0x42, 0x4d},
+        {0x50, 0x51}, {0x53, 0x58}, {0x5b, 0xb5}, {0xb8, 0xc3}, {0xc5, 0xd0}, {0xd2, 0xe9},
+        {0xeb, 0xec}, {0xee, 0xee}, {0xf0, 0xf6}, {0xf8, 0xf9},
+    };
+    const uint32_t dl = 0x08927000u;
+    reset_fixture();
+    sr_hle_init();
+    sr_hle_test_ge_lists_reset();
+    for (int pass = 0; pass < 2; pass++) {   /* the values, then 0 again, as the recording ends */
+        const uint32_t data = pass == 0 ? 0x133700u : 0u;
+        unsigned mismatches = 0u;
+        uint32_t at = dl;
+        for (size_t i = 0; i < sizeof ranges / sizeof ranges[0]; i++)
+            for (uint32_t n = ranges[i][0]; n <= ranges[i][1]; n++, at += 4u)
+                MEM_W32(at, (n << 24) | (data ? data | n : 0u));
+        MEM_W32(at, 0x0f000000u);        /* FINISH */
+        MEM_W32(at + 4u, 0x0c000000u);   /* END */
+        const uint32_t qid = gsw_call(NID_SCE_GE_LIST_ENQUEUE, dl, 0u, 0xffffffffu, 0u);
+        expect(gsw_call(NID_SCE_GE_LIST_SYNC, qid, 0u, 0u, 0u) == 0u,
+               "get.expected: the list that sets every state command runs to its end");
+        for (size_t i = 0; i < sizeof ranges / sizeof ranges[0]; i++)
+            for (uint32_t n = ranges[i][0]; n <= ranges[i][1]; n++)
+                mismatches += gsw_call(NID_SCE_GE_GET_CMD, n, 0u, 0u, 0u) !=
+                              ((n << 24) | (data ? data | n : 0u));
+        expect(mismatches == 0u,
+               "get.expected \"All match\": sceGeGetCmd reads every state command back as its whole word");
+    }
+    sr_hle_test_ge_lists_reset();
 }
 
 /* A SIGNAL whose behaviour is JUMP (0x10), CALL (0x11), RET (0x12) or their relative (0x13,
@@ -85334,10 +85334,10 @@ static int hle_selftest_main(int argc, char **argv) {
     test_savedata_list_choice_parked_save_and_a_second_thread();
     test_umd_read_parks_its_thread_for_the_drives_time();
     test_ge_sync_ids_match_psp();
-    test_ge_get_cmd_reads_whole_words();
     test_ge_enqueue_refuses_misaligned_addresses();
     test_ge_enqueue_busy_on_active_list();
     test_ge_enqueue_busy_uses_the_paused_resume_address();
+    test_ge_get_cmd_reads_whole_words();
     test_ge_signal_jump_call_ret();
     test_ge_signal_handler_dispatch();
     test_ge_list_call_ret_faults_and_long_runs();
