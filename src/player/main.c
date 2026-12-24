@@ -1356,6 +1356,16 @@ static void player_apply_launcher_fullscreen(PlayerApp *app, SDL_Window *window,
     }
 }
 
+/* Brings the launcher's window to the front at the size it has. Only a minimized one is
+   restored: SDL_RestoreWindow also takes a maximized window back to its small size (#5916). */
+static void player_window_to_front(SDL_Window *window) {
+    const bool minimized =
+        (player_ui_test_front_flags(SDL_GetWindowFlags(window)) & SDL_WINDOW_MINIMIZED) != 0;
+    player_ui_test_report_window_front(minimized);
+    if (minimized) (void)SDL_RestoreWindow(window);
+    (void)SDL_RaiseWindow(window);
+}
+
 static bool player_confirm_quit(SDL_Window *window, PlayerApp *app) {
     if (player_app_take_close_confirmation_fallback(app)) {
         fprintf(stderr,
@@ -1388,19 +1398,12 @@ static bool player_confirm_quit(SDL_Window *window, PlayerApp *app) {
     };
     int button_id = 0;
     bool dialog_shown = false;
-    if (PLAYER_UI_TEST_BUILD) {
-        player_ui_test_report_quit_dialog(&dialog);
-        if (!player_ui_test_messagebox_fails()) {
-            dialog_shown = player_host_show_message_box(&dialog, &button_id);
-        }
-    } else {
-        /* The box is owned by the launcher window: bring that to the front first,
-           or the box opens behind the running game's window. No box opens under
-           SR_WINDOW_HIDDEN, so nothing is brought forward then. */
-        if (window != NULL && !player_host_dialogs_hidden()) {
-            (void)SDL_RestoreWindow(window);
-            (void)SDL_RaiseWindow(window);
-        }
+    /* The box is owned by the launcher window: bring that to the front first,
+       or the box opens behind the running game's window. No box opens under
+       SR_WINDOW_HIDDEN, so nothing is brought forward then. */
+    if (window != NULL && !player_host_dialogs_hidden()) player_window_to_front(window);
+    player_ui_test_report_quit_dialog(&dialog);
+    if (!player_ui_test_messagebox_fails()) {
         dialog_shown = player_host_show_message_box(&dialog, &button_id);
     }
     if (!dialog_shown) {

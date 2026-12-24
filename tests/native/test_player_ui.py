@@ -14812,6 +14812,18 @@ class NativePlayerUiTests(unittest.TestCase):
         assert isinstance(frames, list)
         self.assertEqual(frames[-1]["game_running"], "1")
 
+    def test_quit_confirmation_keeps_the_windows_size(self) -> None:
+        """#5916: the quit box brings the launcher to the front as it is: only a minimized window
+        is restored, never a maximized or full-screen one, which would be small afterwards, also
+        after Cancel."""
+        for state, restored in (("minimized", "1"), ("maximized", "0"), ("full-screen", "0")):
+            with self.subTest(window=state):
+                run = self.run_player("library", ("CLOSE",), env_extra={
+                    "NK_UI_TEST_GAME_RUNNING": "TEST00005", "NK_UI_TEST_MESSAGEBOX_FAIL": "1",
+                    "NK_UI_TEST_WINDOW_STATE": state})
+                self.assertEqual(re.findall(r"window_front restored=(\d)", str(run["stdout"])),
+                                 [restored])
+
     def test_hidden_window_answers_the_quit_box_with_cancel(self) -> None:
         """SR_WINDOW_HIDDEN (every test and agent run): the quit confirmation opens no box,
         writes its title and text to stderr and takes Cancel, its Escape default, so the

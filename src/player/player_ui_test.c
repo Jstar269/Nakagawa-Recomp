@@ -3264,6 +3264,19 @@ bool player_ui_test_messagebox_fails(void) {
     return getenv("NK_UI_TEST_MESSAGEBOX_FAIL") != NULL;
 }
 
+SDL_WindowFlags player_ui_test_front_flags(SDL_WindowFlags flags) {
+    const char *state = getenv("NK_UI_TEST_WINDOW_STATE");
+    if (state == NULL) return flags;
+    return strcmp(state, "minimized") == 0 ? SDL_WINDOW_MINIMIZED | SDL_WINDOW_MAXIMIZED
+         : strcmp(state, "maximized") == 0 ? SDL_WINDOW_MAXIMIZED
+         : strcmp(state, "full-screen") == 0 ? SDL_WINDOW_FULLSCREEN : flags;
+}
+
+void player_ui_test_report_window_front(bool restored) {
+    printf("[PLAYER_UI_TEST] window_front restored=%d\n", restored ? 1 : 0);
+    fflush(stdout);
+}
+
 bool player_ui_test_window_fails(void) {
     if (getenv("NK_UI_TEST_WINDOW_FAIL") == NULL) return false;
     SDL_SetError("Window creation failed for the UI test");
