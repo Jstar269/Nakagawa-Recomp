@@ -28816,8 +28816,8 @@ static void test_content_uri_bounds(void) {
        limit from the import's own maximum.
        Failing before: "larger than the supported import limit", with no number. */
     static const struct { uint64_t max; const char *limit; } limits[] = {
-        {2ULL * 1024 * 1024 * 1024, "over 2 GB."}, {64ULL * 1024 * 1024, "over 64 MB."},
-        {1536ULL * 1024 * 1024, "over 1536 MB."}, {2ULL * 1024 * 1024 + 512u * 1024, "over 2.50 MB."},
+        {2ULL << 30, "over 2 GB."}, {64ULL << 20, "over 64 MB."},
+        {1536ULL << 20, "over 1536 MB."}, {2560ULL << 10, "over 2.50 MB."},
     };
     for (size_t i = 0; i < sizeof(limits) / sizeof(limits[0]); ++i) {
         PlayerStageImportOptions known = { .max_bytes = limits[i].max,

@@ -1563,18 +1563,15 @@ static bool stage_import_refuse(char *error, size_t error_size, const char *mess
 
 /* A file over the import's limit: names the limit, from max_bytes (#4872). */
 static bool stage_import_too_large(char *error, size_t error_size, uint64_t max_bytes) {
-    static const struct { uint64_t bytes; const char *unit; } units[] = {
-        {1024ULL * 1024ULL * 1024ULL, "GB"}, {1024ULL * 1024ULL, "MB"},
-    };
+    const uint64_t mb = 1024ULL * 1024ULL, gb = mb * 1024ULL;
     char limit[32];
-    nk_shared_format_size(limit, sizeof(limit), max_bytes);
-    for (size_t i = 0; i < sizeof(units) / sizeof(units[0]); ++i) {
-        if (max_bytes >= units[i].bytes && max_bytes % units[i].bytes == 0u) {
-            /* A whole number reads as one: "2 GB", not "2.00 GB". */
-            snprintf(limit, sizeof(limit), "%llu %s",
-                     (unsigned long long)(max_bytes / units[i].bytes), units[i].unit);
-            break;
-        }
+    /* A whole number reads as one: "2 GB", not "2.00 GB". */
+    if (max_bytes >= gb && max_bytes % gb == 0u) {
+        snprintf(limit, sizeof(limit), "%llu GB", (unsigned long long)(max_bytes / gb));
+    } else if (max_bytes >= mb && max_bytes % mb == 0u) {
+        snprintf(limit, sizeof(limit), "%llu MB", (unsigned long long)(max_bytes / mb));
+    } else {
+        nk_shared_format_size(limit, sizeof(limit), max_bytes);
     }
     if (error && error_size) {
         snprintf(error, error_size, NK_UI_STR(ERROR_IMPORT_TOO_LARGE_FORMAT), limit);
