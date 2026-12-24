@@ -30,8 +30,8 @@
  * B-spline patch primitives tessellated by the active PATCHDIVISION factors (draw_patch).
  *
  * Conditional rendering: BOUNDINGBOX records whether its box can be visible and BJUMP skips
- * the object when it cannot (ge_bounding_box_visible); the exact PSP visibility test is
- * unmeasured, so only a box wholly beyond one scissor edge is skipped.
+ * the object when it cannot (ge_bounding_box_visible): an empty box, or one wholly beyond one
+ * scissor edge or past the near or far plane, as public PSP recordings have it.
  *
  * Per-level CLUTs: TEXMODE bit 8 moves level L of a CLUT4 or CLUT8 texture L x 16 or
  * L x 256 entries further into CLUT RAM, as PSP-GE-MIP-002 measured (clut_index). The
@@ -5947,26 +5947,36 @@ static int transform_vtx_3d(uint32_t addr, const VFmt *vf, Vtx *o) {
  * documented outcome is that the object is skipped when none of the submitted vertices lies
  * inside the scissor region.
  *
- * Implemented: the part every reading of that contract agrees on.  The box is not visible
- * only when every vertex projects (finite, clip w > 0) strictly beyond the same scissor edge,
- * with a one-pixel guard because the rasterizer's rounding at that edge is unmeasured.  The
- * vertices go through the same decode (morph, skinning) and world/view/projection/viewport
+ * Implemented: every row of two public PSP recordings, pspautotests gpu/bounding count.expected
+ * and planes.expected (#5778).  The box is not visible when
+ *   - the count is 0 (only its low 16 bits count, so 0x10000 is 0 too);
+ *   - every tested vertex projects (clip w > 0) strictly beyond the same scissor edge, with a
+ *     one-pixel guard because the rasterizer's rounding at that edge is unmeasured;
+ *   - clipping (0x1C) is on and every tested vertex lies past the same near or far plane
+ *     (z < -w or z > w).  A box behind the camera (w <= 0) is one of these: the recorded vertices
+ *     with w = -0.01 and w = -0.0 lie past z > w, and a perspective puts such a box past the near
+ *     plane.  With clipping off a box past the near or far plane is visible.
+ * Up to 0x100 vertices are all tested.  Of more, only the 0x100 before the last 0x100 decide, or
+ * as many of them as there are: the first one alone for 0x101.  That one rule gives every recorded
+ * row, at the counts 0x101, 0x1000, 0x2000 and 0xFFFF; for the counts between them it is inferred.
+ *
+ * The vertices go through the same decode (morph, skinning) and world/view/projection/viewport
  * transform as a draw, and through the index buffer when the vertex type has one.  The
  * result is state of its own: the scissor is only read, and neither scissor nor region
  * fragment clipping is changed by the test.
  *
  * UNMEASURED, so resolved as "visible" (the commands run, as before BJUMP was emulated):
- * a box with no vertex inside the scissor that is not wholly beyond one edge (for example a
- * box enclosing the view), a vertex at or behind the eye (w <= 0) or non-finite, the depth
- * range and the near/far planes, the drawing region, through-mode vertex types, a zero
- * count, a vertex or index span outside guest memory, and the PSP's handling of counts
- * above 0x100 (every vertex is tested here).  Whether BOUNDINGBOX advances VADDR/IADDR as PRIM does is also unmeasured;
- * it leaves them unchanged. */
+ * a box with no vertex inside the view that is not wholly beyond one edge or plane (for example
+ * a box enclosing the view), a box behind the camera with clipping off, a non-finite vertex, the
+ * drawing region, through-mode vertex types (a zero count included) and a vertex or index span
+ * outside guest memory.  Whether BOUNDINGBOX advances VADDR/IADDR as PRIM does is not settled
+ * here; it leaves them unchanged. */
 #define GE_BBOX_GUARD_PX 1.0f
 static int ge_bounding_box_visible(uint32_t count) {
     VFmt vf;
     decode_vtype(ge.vtype, &vf);
-    if (count == 0u || vf.through) return 1;
+    if (vf.through) return 1;
+    if (count == 0u) return 0;
     int idxfmt = (int)((ge.vtype >> 11) & 3u);
     uint32_t stride = (uint32_t)vf.stride;
     static unsigned s_bbox_span_reports;   /* each refusal is reported, at most 8 times */
@@ -5984,8 +5994,11 @@ static int ge_bounding_box_visible(uint32_t count) {
     float right = (float)ge.scis_x2 + 1.0f + GE_BBOX_GUARD_PX;
     float top = (float)ge.scis_y1 - GE_BBOX_GUARD_PX;
     float bottom = (float)ge.scis_y2 + 1.0f + GE_BBOX_GUARD_PX;
-    unsigned beyond_all = 0xFu;   /* edges every vertex so far lies beyond */
-    for (uint32_t i = 0; i < count && beyond_all; i++) {
+    /* The vertices that decide: all of up to 0x100, else those from count - 0x200 to count - 0x101. */
+    const uint32_t first = count > 0x200u ? count - 0x200u : 0u;
+    const uint32_t end = count > 0x100u ? count - 0x100u : count;
+    unsigned beyond_all = 0x3Fu;   /* edges and planes every vertex so far lies beyond */
+    for (uint32_t i = first; i < end && beyond_all; i++) {
         uint32_t vi = idxfmt ? index_value(ge.iaddr, idxfmt, (int)i) : i;
         uint32_t addr = ge.vaddr + vi * stride;
         if (!sr_inrange_n(addr, stride)) {
@@ -6000,12 +6013,20 @@ static int ge_bounding_box_visible(uint32_t count) {
         mat43_mul(ge.world, m.x, m.y, m.z, &wx, &wy, &wz);
         mat43_mul(ge.view, wx, wy, wz, &ex, &ey, &ez);
         mat44_mul(ge.proj, ex, ey, ez, &cx, &cy, &cz, &cw);
-        if (!(cw > 0.0f) || !isfinite(cw)) return 1;
-        float sx = cx / cw * vp_xs + vp_xc - off_x;
-        float sy = cy / cw * vp_ys + vp_yc - off_y;
-        if (!isfinite(sx) || !isfinite(sy)) return 1;
-        unsigned beyond = (sx < left ? 1u : 0u) | (sx >= right ? 2u : 0u) |
-                          (sy < top ? 4u : 0u) | (sy >= bottom ? 8u : 0u);
+        if (!(isfinite(cx) && isfinite(cy) && isfinite(cz) && isfinite(cw))) return 1;
+        unsigned beyond = 0u;
+        if (ge.depth_clip) {
+            /* The margin by which a drawn vertex counts as past a plane (CVtx::ozp, ozn). */
+            const float margin = fabsf(cw) * (1.0f / 32768.0f);
+            beyond |= (cz + cw < -margin ? 0x10u : 0u) | (cz - cw > margin ? 0x20u : 0u);
+        }
+        if (cw > 0.0f) {   /* behind the camera there is no place on the screen */
+            float sx = cx / cw * vp_xs + vp_xc - off_x;
+            float sy = cy / cw * vp_ys + vp_yc - off_y;
+            if (!isfinite(sx) || !isfinite(sy)) return 1;
+            beyond |= (sx < left ? 1u : 0u) | (sx >= right ? 2u : 0u) |
+                      (sy < top ? 4u : 0u) | (sy >= bottom ? 8u : 0u);
+        }
         beyond_all &= beyond;
     }
     return beyond_all == 0u;
