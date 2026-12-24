@@ -198,7 +198,8 @@ size_t ace_ui_touch_pad_shapes(const NkTouchPadView *view, NkUiShape *out, size_
 #define ACE_UI_HOST_TOAST_ICON 48.0f
 /* The render notice's words wrap to at most this many lines; more ends in an ellipsis. */
 #define ACE_UI_HOST_NOTICE_LINES 3
-#define ACE_UI_HOST_TOAST_LINES 2
+/* A toast's words wrap to at most this many lines, and the box is as high as they need. */
+#define ACE_UI_HOST_TOAST_LINES 3
 /* The launch notice's list wraps to at most this many lines: room for every part's words at the
  * smallest layout (ace-ui-selftest), and for the render notice under them. */
 #define ACE_UI_NOTICE_LINES 11

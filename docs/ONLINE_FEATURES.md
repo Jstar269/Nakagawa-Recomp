@@ -447,9 +447,10 @@ default 10000).
   before it opens a socket); the game opens none again in that run. Turning it on takes effect at the next launch.
 - **Only the original game goes online** ([#5841](https://github.com/Jstar269/nakagawa-recomp/issues/5841)).
   With 60 FPS game logic on, or with cheats that have been applied in this run, a game does not connect, in Online
-  play or [Local play](#local-play), and a device that hosts opens no room. The game gets the answers of a lobby
-  that is gone, and a message over it says why: "Can't play online. Turn off 60 FPS and cheats for this game, then
-  start it again. Online, everyone plays the original game." It shows once per try. Cheats cannot be switched on during an online
+  play or [Local play](#local-play), and a device that hosts opens no room. The game is told as if nobody had
+  answered: a search ends with no room, and a room it wants to open or join ends with an error a second later. A
+  message over it says why: "Can't play online. Turn off 60 FPS and cheats for this game, then start it again.
+  Online, everyone plays the original game." It shows once per try. Cheats cannot be switched on during an online
   session, and 60 FPS game logic is chosen only when a game starts. In a room, fast forward's keys and Ace's
   shorter loads do nothing. Playing alone is as before, with Online play turned on too, and picture settings
   (resolution, widescreen, textures, smooth motion, VSync) are not affected. The check runs on the player's own

@@ -1931,6 +1931,10 @@ static const char k_toast_completed_detail[] = "Every achievement unlocked";
 static const char k_toast_loaded_words[] = "Hot Shots Tennis: Get a Grip";
 static const char k_toast_loaded_head[] = "Achievements active";
 static const char k_toast_loaded_detail[] = "3 of 20 unlocked";
+/* The longest message of the runtime's own (gui_toast): why a game does not go online (#5841). */
+static const char k_toast_runtime_words[] =
+    "Turn off 60 FPS and cheats for this game, then start it again. Online, everyone plays the original game.";
+static const char k_toast_runtime_head[] = "Can't play online";
 
 /* A project-drawn sample badge, 64 x 64 (no RetroAchievements picture): a teal tile with a gold
  * disc in a darker ring. Its centre is the gold, which the picture check below reads back. */
@@ -1977,21 +1981,24 @@ static int box_inside(const int inner[4], const int outer[4]) {
 
 /* One picture of the achievement toast alone, with the sample badge (variant 1), the drawn
  * trophy (variant 0), a completed set's toast with the drawn trophy (variant 2), or a loaded
- * set's (variant 3): drawn inside the window and its safe area at the toast's fixed width, the accent edge
+ * set's (variant 3), or a message of the runtime's own (variant 4, three lines, no points): drawn inside the window and its safe area at the toast's fixed width, the accent edge
  * at its left, the icon slot inside it, every word of the eyebrow, the title (on at most two
  * lines) and the points whole and unclipped, the badge's own pixels in the slot, and nothing else
  * of the frame changed. Written to
- * <dir>/ace_ui_selftest_toast[_drawn|_completed|_loaded]_<w>x<h>_<scale %>.ppm. */
+ * <dir>/ace_ui_selftest_toast[_drawn|_completed|_loaded|_runtime]_<w>x<h>_<scale %>.ppm. */
 static void toast_picture_one(AceUi *ui, const NkUiTextBackend *text, int w, int h, float scale,
                               uint32_t frame_colour, const char *dir, int variant) {
     const int badge = variant == 1;
     const char *const want_head = variant == 2   ? k_toast_completed_head
                                   : variant == 3 ? k_toast_loaded_head
+                                  : variant == 4 ? k_toast_runtime_head
                                                  : k_toast_head;
     const char *const want_words = variant == 2   ? k_toast_completed_words
                                    : variant == 3 ? k_toast_loaded_words
+                                   : variant == 4 ? k_toast_runtime_words
                                                   : k_toast_words;
-    const char *const want_detail = variant == 2   ? k_toast_completed_detail
+    const char *const want_detail = variant == 4   ? NULL
+                                    : variant == 2 ? k_toast_completed_detail
                                     : variant == 3 ? k_toast_loaded_detail
                                                    : k_toast_detail;
     AceUiFrame tf;
@@ -2005,11 +2012,12 @@ static void toast_picture_one(AceUi *ui, const NkUiTextBackend *text, int w, int
     tf.host_toast = want_words;
     tf.host_toast_detail = want_detail;
     tf.host_toast_badge = badge ? toast_badge() : NULL;
-    tf.host_toast_unlock = 1;
+    tf.host_toast_unlock = variant != 4;
     tf.host_toast_alpha = 1.0f;
     const char *kind = badge ? "badge"
                        : variant == 2 ? "completed set"
                        : variant == 3 ? "loaded set"
+                       : variant == 4 ? "runtime message"
                                       : "drawn trophy";
     NkUiConfig config;
     memset(&config, 0, sizeof(config));
@@ -2040,7 +2048,7 @@ static void toast_picture_one(AceUi *ui, const NkUiTextBackend *text, int w, int
               scale * 100.0f);
         /* Every word of the eyebrow, the title and the points shows, unclipped and not shortened. */
         int head_box[4], text_box[4], detail_box[4];
-        char head[64], words[sizeof k_toast_words + 8u], detail[80];
+        char head[64], words[sizeof k_toast_runtime_words + 8u], detail[80];
         CHECK(chip_words(list, ACE_UI_ID_HOST_TOAST_HEAD, 1, "toast eyebrow", text, head_box,
                          head, sizeof head, w, h) == 1 &&
                   strcmp(head, want_head) == 0 && box_inside(head_box, chip),
@@ -2048,14 +2056,15 @@ static void toast_picture_one(AceUi *ui, const NkUiTextBackend *text, int w, int
               scale * 100.0f, head, want_head);
         const int lines = chip_words(list, ACE_UI_ID_HOST_TOAST_TEXT, ACE_UI_HOST_TOAST_LINES,
                                      "toast title", text, text_box, words, sizeof words, w, h);
-        CHECK(lines >= 1 && lines <= 2 && strcmp(words, want_words) == 0 &&
+        CHECK(lines >= 1 && lines <= (variant == 4 ? 3 : 2) && strcmp(words, want_words) == 0 &&
                   box_inside(text_box, chip) && text_box[1] >= head_box[3],
               "the toast at %dx%d, %.0f%% reads \"%s\" on %d line(s), not the whole title under "
               "the eyebrow", w, h, scale * 100.0f, words, lines);
-        CHECK(chip_words(list, ACE_UI_ID_HOST_TOAST_DETAIL, 1, "toast points", text, detail_box,
+        memcpy(detail_box, text_box, sizeof detail_box); /* a runtime message has no points */
+        CHECK(!want_detail || (chip_words(list, ACE_UI_ID_HOST_TOAST_DETAIL, 1, "toast points", text, detail_box,
                          detail, sizeof detail, w, h) == 1 &&
                   strcmp(detail, want_detail) == 0 &&
-                  box_inside(detail_box, chip) && detail_box[1] >= text_box[3],
+                  box_inside(detail_box, chip) && detail_box[1] >= text_box[3]),
               "the toast at %dx%d, %.0f%% reads \"%s\" under the title, not \"%s\"", w, h,
               scale * 100.0f, detail, want_detail);
         CHECK(slot[2] <= head_box[0] && slot[2] <= text_box[0] && slot[2] <= detail_box[0],
@@ -2082,7 +2091,7 @@ static void toast_picture_one(AceUi *ui, const NkUiTextBackend *text, int w, int
         char path[600];
         snprintf(path, sizeof(path), "%s%sace_ui_selftest_toast%s_%dx%d_%d.ppm", dir ? dir : "",
                  dir ? "/" : "",
-                 badge ? "" : variant == 2 ? "_completed" : variant == 3 ? "_loaded" : "_drawn", w, h,
+                 badge ? "" : variant == 2 ? "_completed" : variant == 3 ? "_loaded" : variant == 4 ? "_runtime" : "_drawn", w, h,
                  (int)(scale * 100.0f + 0.5f));
         write_ppm(path, w, h);
         printf("ace-ui-selftest: the toast (%s) written to %s\n", kind, path);
@@ -2096,6 +2105,7 @@ static void toast_picture(AceUi *ui, const NkUiTextBackend *text, int w, int h, 
     toast_picture_one(ui, text, w, h, scale, frame_colour, dir, 0);
     toast_picture_one(ui, text, w, h, scale, frame_colour, dir, 2);
     toast_picture_one(ui, text, w, h, scale, frame_colour, dir, 3);
+    toast_picture_one(ui, text, w, h, scale, frame_colour, dir, 4);
 }
 
 /* The toast in a 960x540 window, on a device of that size. */

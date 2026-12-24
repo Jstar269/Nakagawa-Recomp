@@ -82743,6 +82743,7 @@ static struct {
     int done, connected, in_room_ff, left_room_ff, in_room_cheats;
     unsigned first_try, polls, second_try, after_switch;
     uint32_t init, create, scan, connect, pdp, late;
+    int answered;       /* each refused request got its event, and no other came */
 } s_stock_only;
 
 static void stock_only_main_fn(CpuState *cpu) {
@@ -82757,7 +82758,7 @@ static void stock_only_main_fn(CpuState *cpu) {
     (void)adh(ADH_NID_ADD_HANDLER, ADH_HANDLER, 0u, 0u);
     s_stock_only.create = adh(ADH_NID_CREATE, adh_name(0, "STOCKGRP"), 0u, 0u);
     s_stock_only.first_try = s_test_toasts;
-    if (s_stock_only.create == 0u) {
+    if (s_test_toasts == 0u) { /* not refused */
         adh_p2_wait_state(cpu, 1u, 1u);
         s_stock_only.connected = adh_state() == 1u;
         ace_ff_hold(1);
@@ -82771,7 +82772,9 @@ static void stock_only_main_fn(CpuState *cpu) {
         ace_ff_hold(0);
         adh_p2_wait_state(cpu, 0u, 2u);
     } else {
-        /* The same try goes on asking every 5 s, then the player tries again after 20 s. */
+        /* The same try goes on asking every 5 s, then the player tries again after 20 s. A game may
+         * look only at the events (Hot Shots Tennis), so each request has to end with one. */
+        const unsigned base = s_adh_events;
         cpu->r[4] = 5000000u;
         (void)sr_syscall(cpu, NID_SCE_KERNEL_DELAY_THREAD);
         s_stock_only.scan = adh(ADH_NID_SCAN, 0u, 0u, 0u);
@@ -82785,6 +82788,13 @@ static void stock_only_main_fn(CpuState *cpu) {
         (void)sr_syscall(cpu, NID_SCE_KERNEL_DELAY_THREAD);
         s_stock_only.late = adh(ADH_NID_CREATE, adh_name(0, "STOCKGRP"), 0u, 0u);
         s_stock_only.second_try = s_test_toasts;
+        cpu->r[4] = 2000000u;
+        (void)sr_syscall(cpu, NID_SCE_KERNEL_DELAY_THREAD);
+        s_stock_only.answered = s_adh_events == base + 4u && adh_state() == 0u &&
+            s_adh_log[base].event == 0 && s_adh_log[base].error == 0x80410b05u &&
+            s_adh_log[base + 1u].event == 3 && s_adh_log[base + 1u].error == 0u &&
+            s_adh_log[base + 2u].event == 0 && s_adh_log[base + 2u].error == 0x80410b05u &&
+            s_adh_log[base + 3u].event == 0 && s_adh_log[base + 3u].error == 0x80410b05u;
     }
     (void)adh(0xa62c6f57u /* sceNetAdhocTerm */, 0u, 0u, 0u);
     (void)adh(ADH_NID_TERM, 0u, 0u, 0u);
@@ -82822,12 +82832,14 @@ static void stock_only_expect_refused(const char *what, adh_p2_sock_t watch, con
         snprintf(msg, sizeof(msg), "stock only: %s, %s: no socket, no listener and no connection", kind, what);
         expect(s_stock_only.done && nk_relay_client_socket_attempts_for_test() == attempts &&
                nk_lan_host_listeners_opened() == opened && !lp_inbound(watch), msg);
-        snprintf(msg, sizeof(msg), "stock only: %s, %s: the game gets a lost lobby's answers (init 0x%08x create "
+        snprintf(msg, sizeof(msg), "stock only: %s, %s: the game is told as if nobody answered (init 0x%08x create "
                  "0x%08x scan 0x%08x connect 0x%08x pdp 0x%08x late 0x%08x)", kind, what, s_stock_only.init,
                  s_stock_only.create, s_stock_only.scan, s_stock_only.connect, s_stock_only.pdp, s_stock_only.late);
-        expect(s_stock_only.init == 0u && s_stock_only.create == 0x80410b09u &&
-               s_stock_only.scan == 0x80410b09u && s_stock_only.connect == 0x80410b09u &&
-               (int32_t)s_stock_only.pdp < 0 && s_stock_only.late == 0x80410b09u, msg);
+        expect(s_stock_only.init == 0u && s_stock_only.create == 0u && s_stock_only.scan == 0u &&
+               s_stock_only.connect == 0u && (int32_t)s_stock_only.pdp < 0 && s_stock_only.late == 0u, msg);
+        snprintf(msg, sizeof(msg), "stock only: %s, %s: every request ends with its event, a scan with no group",
+                 kind, what);
+        expect(s_stock_only.answered, msg);
         snprintf(msg, sizeof(msg), "stock only: %s, %s: the player reads why once per try (%u, %u, %u)", kind, what,
                  s_stock_only.first_try, s_stock_only.polls, s_stock_only.second_try);
         expect(s_stock_only.first_try == 1u && s_stock_only.polls == 1u && s_stock_only.second_try == 2u &&
