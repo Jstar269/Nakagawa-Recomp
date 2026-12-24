@@ -576,7 +576,9 @@ untested one included, has no such line. Building stays possible (#5355).
 One action row on the column's left edge has 52 px buttons (the primary action, PLAY when
 the package is ready, STARTING… while the launch starts, STOP GAME while a game runs, PLAY MODE beside it
 for a game with Ace, then SAVES (the
-[Saves](#saves-built) dialog), CHEATS for a disc the user added (the [Cheats](#cheats-built) dialog) and BACK), and the WHAT TO EXPECT card. A game nothing is known about (no record, no words, no tier) has no card: one `BODY_S` `muted`
+[Saves](#saves-built) dialog), CHEATS for a disc the user added (the [Cheats](#cheats-built) dialog) and BACK) and,
+last and 44 px, BUILD FOR ANDROID (EXPERIMENTAL) on a PC (the [Build for Android](#build-for-android-built) dialog),
+which shows there without scrolling (#4915), and the WHAT TO EXPECT card. A game nothing is known about (no record, no words, no tier) has no card: one `BODY_S` `muted`
 line right under the action row says "No test results yet. This game may not start.", except while the game runs
 (#4320). The card's eyebrow carries a player tier chip (PERFECT and PLAYABLE `ready`, IN-GAME
 and MENU `info`, TITLE SCREEN `warning`, WON'T BOOT `error`; no chip for a result without a tier). Below it come
@@ -593,8 +595,7 @@ package builds), then a `BODY_S` line saying it is an optional enhancement made 
 original game as released ([ENHANCEMENT_CONTRACT.md](ENHANCEMENT_CONTRACT.md#9-declarative-frame-rate-rescale-packages-60-hz-logic)
 section 9). When the switch is saved on but the package is gone, the card stays and says why in `error`, and the
 primary action reads ENHANCEMENT UNAVAILABLE. Under the cards, one row that wraps at a larger text size: ADD TO
-STEAM (the [Add to Steam](#add-to-steam-built) dialog), BUILD FOR ANDROID (EXPERIMENTAL) (the
-[Build for Android](#build-for-android-built) dialog, on a PC), REPORT A PROBLEM, and REMOVE FROM LIBRARY (a `DANGER`
+STEAM (the [Add to Steam](#add-to-steam-built) dialog), REPORT A PROBLEM, and REMOVE FROM LIBRARY (a `DANGER`
 button). ADD TO STEAM, BUILD FOR ANDROID and REMOVE FROM LIBRARY are for a disc the user added and are left off the showcase demos;
 ADD TO STEAM is also left off a disc whose ID is not letters, digits, `-` and `_`, which a shortcut cannot name.
 REMOVE FROM LIBRARY is also left off while that game starts or runs, a package builds or a disc is being copied.
@@ -748,7 +749,7 @@ only that sentence in `warning` and BACK. Back closes the card. Prompt bar: MOVE
 
 ### Build for Android (built)
 
-BUILD FOR ANDROID (EXPERIMENTAL) on the title page, after ADD TO STEAM, opens a flow card, 640 px wide, over it
+BUILD FOR ANDROID (EXPERIMENTAL) on the title page, last in the action row, opens a flow card, 640 px wide, over it
 (#3956). It is offered for a disc the user added, on a PC; the Android app has no such button. The build is
 [`nk_cli.py build-package --target android`](ANDROID_DEVELOPMENT.md#build-the-package-on-the-pc-experimental), the
 stock package only, written to `<user data>/exports/android/<DISC_ID>`. The eyebrow is BUILD FOR ANDROID

@@ -18639,6 +18639,65 @@ static void test_android_ready_card_deep_path_and_widths(void) {
     }
 }
 
+/* #4915: on the game page of a PC, Build for Android shows without scrolling, whether the page
+   offers PLAY or BUILD PACKAGE and with the ENHANCEMENTS card under it. It moves neither, and
+   Remove from library stays the page's last button. */
+static void test_title_shows_build_for_android(void) {
+    static const struct { int w, h; } sizes[] = {{960, 540}, {1280, 720}};
+    static const size_t games[] = {3u, 0u}; /* one to build, one ready to play */
+    for (size_t z = 0u; z < sizeof(sizes) / sizeof(sizes[0]); ++z) {
+        for (size_t g = 0u; g < sizeof(games) / sizeof(games[0]); ++g) {
+            NkUiRect primary[2], android = {0}, remove = {0}, steam = {0};
+            memset(primary, 0, sizeof(primary));
+            for (int offered = 0; offered < 2; ++offered) {
+                AndroidTestScreen screen;
+                PlayerUiTitle fixture = k_titles[games[g]];
+                PlayerUiTitleModel title;
+                const NkUiDrawList *draw = NULL;
+                fixture.can_remove = true;
+                fixture.can_add_to_steam = true;
+                fixture.can_build_for_android = offered != 0;
+                fixture.enhancement_shown = true;
+                fixture.enhancement_enabled = true;
+                if (!android_test_open(&screen, sizes[z].w, sizes[z].h, 100)) {
+                    CHECK(false, "create the game page");
+                    continue;
+                }
+                memset(&title, 0, sizeof(title));
+                title.title = &fixture;
+                title.title_index = games[g];
+                title.cheats_shown = true;
+                title.host = NK_HOST_WINDOWS;
+                title.logical_width = screen.scale.logical_w;
+                title.logical_height = screen.scale.logical_h;
+                for (int frame = 0; frame < 3; ++frame) {
+                    nk_ui_begin(screen.ui, 0.0);
+                    (void)player_ui_screen_title(screen.ui, &title);
+                    draw = end_frame(screen.ui);
+                }
+                CHECK(nk_ui_element_rect(screen.ui, PLAYER_UI_ID_TITLE_PRIMARY, &primary[offered]),
+                      "the page has its main button");
+                CHECK(draw_button_on_screen(draw, PLAYER_UI_ID_TITLE_ANDROID, sizes[z].w,
+                                            sizes[z].h) == (offered != 0),
+                      "Build for Android shows without scrolling where the page offers it");
+                if (offered) {
+                    CHECK(draw_shows(draw, "BUILD FOR ANDROID (EXPERIMENTAL)"),
+                          "and says it is Experimental");
+                    CHECK(nk_ui_element_rect(screen.ui, PLAYER_UI_ID_TITLE_ANDROID, &android) &&
+                              nk_ui_element_rect(screen.ui, PLAYER_UI_ID_TITLE_STEAM, &steam) &&
+                              nk_ui_element_rect(screen.ui, PLAYER_UI_ID_TITLE_REMOVE, &remove) &&
+                              android.y + android.h <= steam.y &&
+                              (remove.y > steam.y || remove.x > steam.x),
+                          "Remove from library stays last");
+                }
+                nk_ui_destroy(screen.ui);
+            }
+            CHECK(same_rect(primary[0], primary[1]),
+                  "Build for Android leaves PLAY and BUILD PACKAGE where they were");
+        }
+    }
+}
+
 static PlayerUiAction activate_cheats_button(NkUiId id, const PlayerUiCheatsModel *model) {
     NkUiConfig config;
     NkUiEvent activate;
@@ -22408,6 +22467,7 @@ int main(int argc, char **argv) {
     test_add_to_steam_dialog();
     test_build_for_android_dialog();
     test_android_ready_card_deep_path_and_widths();
+    test_title_shows_build_for_android();
     test_wizard_steps_match_the_route();
     test_wizard_chips_hold_their_words();
     test_outcome_lines_take_their_colour();
