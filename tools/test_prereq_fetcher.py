@@ -2451,9 +2451,9 @@ class TestNetworkEgressAllowlist(unittest.TestCase):
         # list's icon, web, status and Discord links are never read.
         self.assertEqual(tuple(re.findall(r'https?://[^"]+', _c_code_without_comments(impl))),
                          ADHOC_STATUS_URLS)
-        for url in ADHOC_STATUS_URLS:
-            host = re.split(r"[/?]", url.removeprefix("https://"), maxsplit=1)[0]
-            self.assertRegex(impl, rf'"{re.escape(host)}",\s*"{re.escape(url)}"')
+        for status_url in ADHOC_STATUS_URLS:
+            status_host = re.split(r"[/?]", status_url.removeprefix("https://"), maxsplit=1)[0]
+            self.assertRegex(impl, rf'"{re.escape(status_host)}",\s*"{re.escape(status_url)}"')
         for field in ("icon", "web", "status_xml", "status_web", "discord", "description"):
             self.assertNotIn(f'"{field}"', impl)
         shipped = re.search(r"static const char s_shipped_json\[\]\s*=\s*(.*?);", impl, re.DOTALL)
