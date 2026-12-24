@@ -33004,6 +33004,7 @@ static void test_disc_font_import_steps(void) {
         {"PSAR_FONT_WRITE_FAILED", NK_UI_STR(SETTINGS_PSP_FONTS_FAILED_WRITE)},
         {"PSAR_FONT_READ_FAILED", NK_UI_STR(SETTINGS_PSP_FONTS_FAILED_READ)},
         {"PSAR_FONT_CACHE_CONFLICT", NK_UI_STR(SETTINGS_PSP_FONTS_FAILED_IMPORTED)},
+        {"PSAR_FONT_CACHE_DAMAGED", NK_UI_STR(SETTINGS_PSP_FONTS_FAILED_IMPORTED_DAMAGED)},
         {"PSAR_FONT_CACHE_UNREADABLE", NK_UI_STR(SETTINGS_PSP_FONTS_FAILED_IMPORTED_READ)},
         {"PSAR_FONT_FIRMWARE_CONFLICT", NK_UI_STR(SETTINGS_PSP_FONTS_FAILED_FIRMWARE)},
         {"PSAR_FONT_MEMORY", NK_UI_STR(SETTINGS_PSP_FONTS_FAILED_MEMORY)},
@@ -33021,7 +33022,7 @@ static void test_disc_font_import_steps(void) {
         NK_UI_STR(SETTINGS_PSP_FONTS_FAILED_READ),     NK_UI_STR(SETTINGS_PSP_FONTS_FAILED_IMPORTED),
         NK_UI_STR(SETTINGS_PSP_FONTS_FAILED_FIRMWARE), NK_UI_STR(SETTINGS_PSP_FONTS_FAILED_MEMORY),
         NK_UI_STR(SETTINGS_PSP_FONTS_FAILED_DISC),     NK_UI_STR(SETTINGS_PSP_FONTS_FAILED_OTHER),
-        NK_UI_STR(SETTINGS_PSP_FONTS_FAILED_IMPORTED_READ),
+        NK_UI_STR(SETTINGS_PSP_FONTS_FAILED_IMPORTED_READ), NK_UI_STR(SETTINGS_PSP_FONTS_FAILED_IMPORTED_DAMAGED),
     };
     PlayerApp *app = (PlayerApp *)calloc(1, sizeof(*app));
     NkPsarFontResult result = {0};
@@ -33159,13 +33160,23 @@ static void test_fonts_disc_action(const char *updater_iso) {
         assert(app->wizard.font_own_count == NK_FONT_PSP_FONT_COUNT);
         assert(remove(pending) == 0);
 
-        /* #5215: an imported font that differs from the disc's stops the import with the step
-           that names Remove imported fonts, and that action lets the next import through. */
+        /* #5949: an imported font that no longer matches the list of imported fonts is damaged.
+           #5215: without that list it is a font that differs from the disc's. Each stops the
+           import with its own step that names Remove imported fonts, and that action lets the
+           next import through. */
         snprintf(slot, sizeof(slot),
                  "%s%c" NK_FONT_CACHE_PARENT "%c" NK_FONT_CACHE_SUBDIR "%c" NK_FONT_SLOT_JAPANESE_FILE,
                  data_root, nk_platform_path_separator(), nk_platform_path_separator(),
                  nk_platform_path_separator());
         write_text_file(slot, "not the disc's font");
+        assert(!player_app_fonts_import_from_disc(app));
+        assert_disc_font_failure(app, NK_UI_STR(SETTINGS_PSP_FONTS_FAILED_IMPORTED_DAMAGED),
+                                 "PSAR_FONT_CACHE_DAMAGED", "are damaged");
+        snprintf(pending, sizeof(pending),
+                 "%s%c" NK_FONT_CACHE_PARENT "%c" NK_FONT_CACHE_SUBDIR "%c" NK_FONT_MANIFEST_NAME,
+                 data_root, nk_platform_path_separator(), nk_platform_path_separator(),
+                 nk_platform_path_separator());
+        assert(remove(pending) == 0);
         assert(!player_app_fonts_import_from_disc(app));
         assert_disc_font_failure(app, NK_UI_STR(SETTINGS_PSP_FONTS_FAILED_IMPORTED),
                                  "PSAR_FONT_CACHE_CONFLICT", "Check your imported fonts");

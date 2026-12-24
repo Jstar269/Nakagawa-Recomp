@@ -512,7 +512,8 @@ static bool install_recover(const char *root, const char *cache, const char *pen
 }
 
 /* Clone the live cache into the stage and check it there. A refusal sets its own status and
- * message: a cache that can't be read now is not one that differs from the disc's fonts. */
+ * message: a cache that can't be read now, or is damaged, is not one that differs from the
+ * disc's fonts. */
 static bool install_preflight(const char *cache, const char *stage, const char *stage_cache,
                               const bool *accepted, const FontData *fonts,
                               const char **status, const char **message) {
@@ -528,10 +529,14 @@ static bool install_preflight(const char *cache, const char *stage, const char *
     }
     const char *const write_status = *status;
     const char *const write_message = *message;
+    if (copy == INSTALL_COPY_INVALID ||
+        nk_font_check_cache(stage, NULL, 0) == NK_FONT_STATUS_INVALID) {
+        *status = "PSAR_FONT_CACHE_DAMAGED";
+        *message = "Your imported fonts or their list are damaged";
+        return false;
+    }
     *status = "PSAR_FONT_CACHE_CONFLICT";
     *message = "Check your imported fonts before getting fonts from a disc";
-    if (copy == INSTALL_COPY_INVALID ||
-        nk_font_check_cache(stage, NULL, 0) == NK_FONT_STATUS_INVALID) return false;
     for (size_t i = 0; i < NK_FONT_PSP_FONT_COUNT; ++i) {
         char path[NK_MAX_PATH];
         if (!accepted[i]) continue;

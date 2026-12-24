@@ -398,6 +398,13 @@
         "player"
       ]
     },
+    "PSAR_FONT_CACHE_DAMAGED": {
+      "stage": "decrypt",
+      "in": [
+        "decrypt",
+        "player"
+      ]
+    },
     "PSAR_FONT_CACHE_UNREADABLE": {
       "stage": "decrypt",
       "in": [

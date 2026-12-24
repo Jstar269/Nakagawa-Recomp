@@ -3243,6 +3243,29 @@ class TestPsarFontReadAndPublishBoundaries(unittest.TestCase):
         self.assertEqual((cache / "ltn0.pgf").read_bytes(), pgfs["ltn0.pgf"])
         self.assertEqual((cache / "ltn1.pgf").read_bytes(), pgfs["ltn1.pgf"])
 
+    def test_a_damaged_cache_is_not_called_a_conflict(self):
+        from tools.nk_core.fonts import remove_imports
+
+        pgfs = psar_pgfs()
+        # The disc's font is not in the cache, so nothing there can differ from it.
+        first, _ = synthetic_psar(psar_font_entries({"ltn0.pgf": pgfs["ltn0.pgf"]}))
+        second, _ = synthetic_psar(psar_font_entries({"ltn1.pgf": pgfs["ltn1.pgf"]}), version=b"2.99")
+        for index, (name, damaged) in enumerate((("manifest.json", b""), ("manifest.json", b"{invalid json"),
+                                                 ("manifest.json", b"[" * 100_000), ("ltn0.pgf", b"junk"))):
+            with self.subTest(name=name, damaged=damaged[:20]):
+                self.data = self.folder / f"damaged-{index}"
+                self.assertEqual(self.run_pbp(wrap_psar(first)).returncode, 0)
+                cache = self.data / "fonts" / "v2"
+                (cache / name).write_bytes(damaged)
+                prior = {p.name: p.read_bytes() for p in cache.iterdir()}
+                run = self.run_pbp(wrap_psar(second))
+                self.assertEqual(run.returncode, 1, run.stderr)
+                self.assertIn("PSAR_FONT_CACHE_DAMAGED: Your imported fonts or their list are damaged\n", run.stderr)
+                self.assertEqual({p.name: p.read_bytes() for p in cache.iterdir()}, prior)
+                # The way out that the player names works.
+                remove_imports(user_data_root=self.data)
+                self.assertEqual(self.run_pbp(wrap_psar(second)).returncode, 0)
+
     def test_failures_before_commit_restore_the_old_cache(self):
         pgfs = psar_pgfs()
         first, _ = synthetic_psar(psar_font_entries({"ltn0.pgf": pgfs["ltn0.pgf"]}))
