@@ -1429,6 +1429,9 @@ struct PlayerApp {
        local_network_refused as the host says, while Local play is on. */
     bool local_network_ask;
     bool local_network_refused;
+    /* Local play is on to host at an address this device does not have now (#5662), as the last
+       player_app_check_local_play_address found; main.c calls it with the check above. */
+    bool local_play_address_gone;
     uint64_t launch_time_ms;
     uint64_t boot_event_read_offset;
     /* A named boundary before first_frame, while the title process can still be alive. */
@@ -4025,6 +4028,12 @@ bool player_app_take_local_network_ask(PlayerApp *app);
 /* The sentence Local play's row shows while it is on and the host refuses its network
    (local_network_refused), else NULL. */
 const char *player_app_local_play_blocked_text(const PlayerApp *app);
+/* Asks the system whether this device still has the address Local play hosts at. It reads the
+   interface list only. The developer log names the address once each time it is lost. */
+void player_app_check_local_play_address(PlayerApp *app);
+/* The sentence shown while that address is gone, for Local play's row in Settings or for a game's
+   page, else NULL. */
+const char *player_app_local_play_address_gone_text(const PlayerApp *app, bool settings_row);
 /* The wizard's options step: skipping keeps both switches off. */
 void player_app_wizard_skip_options(PlayerApp *app);
 

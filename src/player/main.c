@@ -9812,7 +9812,8 @@ static void player_build_host_tick(PlayerRun *run) {
 
 /* While Local play is on, ask the host at most once a second whether its sockets may reach the
    home network (#5103), so Local play's row says so when Android refuses. The answer changes
-   only in Android's own prompt or settings. */
+   only in Android's own prompt or settings. Hosting, also ask whether this device still has the
+   address it hosts at (#5662), which changes with the network it is on. */
 #define PLAYER_LOCAL_NETWORK_CHECK_MS 1000u
 
 static void player_local_network_tick(PlayerRun *run) {
@@ -9823,6 +9824,7 @@ static void player_local_network_tick(PlayerRun *run) {
     }
     if (!player_app_local_play_consented(&app->settings)) {
         app->local_network_refused = false;
+        app->local_play_address_gone = false;
         run->local_network_checked_ms = 0;
         return;
     }
@@ -9833,6 +9835,7 @@ static void player_local_network_tick(PlayerRun *run) {
     }
     run->local_network_checked_ms = now ? now : 1u;
     app->local_network_refused = !player_host_local_network_allowed();
+    player_app_check_local_play_address(app);
 }
 
 /* Services what the UI asked for and the background jobs: dialogs, staging, disc

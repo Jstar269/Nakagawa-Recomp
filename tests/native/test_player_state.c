@@ -4070,6 +4070,76 @@ static void test_local_play_asks_for_the_network(void) {
     printf("[PLAYER_STATE_TEST] Local play asks for the home network at TURN ON only PASS\n");
 }
 
+/* #5662: Local play keeps the address this device had at TURN ON. When the router gives the device
+ * another one, the next game can't host, so Settings and a game's page say so before a game starts,
+ * and turning Local play off and on again offers an address this device has.
+ *
+ * Failing before: nothing looked at the address again, and Settings read "hosts the room at" the
+ * old one. */
+static void test_local_play_says_when_its_address_is_gone(void) {
+    printf("[PLAYER_STATE_TEST] Subtest: Local play says when this device lost the address it hosts at\n");
+    static const char *const candidates[] = {"10.254.253.77/24", "172.31.253.77/24",
+                                             "192.168.253.77/24"};
+    const char *absent = NULL;
+    const char *text;
+    char ip_text[PLAYER_LOCAL_PLAY_ADDRESS_MAX];
+    for (size_t i = 0; i < sizeof(candidates) / sizeof(candidates[0]) && !absent; ++i) {
+        uint32_t ip = 0;
+        unsigned prefix = 0;
+        assert(nk_relay_parse_ipv4_prefix(candidates[i], &ip, &prefix));
+        if (nk_lan_host_address_missing(ip)) absent = candidates[i];
+    }
+    assert(absent != NULL);
+    snprintf(ip_text, sizeof(ip_text), "%.*s", (int)strcspn(absent, "/"), absent);
+
+    PlayerApp *app = (PlayerApp *)calloc(1, sizeof(PlayerApp));
+    assert(app != NULL);
+    player_app_init(app);
+    app->settings_path[0] = '\0';
+    /* Off: nothing is said, whatever address is stored. */
+    snprintf(app->settings.local_play_address, sizeof(app->settings.local_play_address), "%s", absent);
+    player_app_check_local_play_address(app);
+    assert(!app->local_play_address_gone);
+    /* On, hosting at an address this device does not have. */
+    snprintf(app->settings.local_play_consent, sizeof(app->settings.local_play_consent), "%s", absent);
+    app->settings.local_play = true;
+    assert(player_app_local_play_address_gone_text(app, true) == NULL);
+    assert(dev_log_count(app, ip_text) == 0u);
+    player_app_check_local_play_address(app);
+    assert(app->local_play_address_gone);
+    text = player_app_local_play_address_gone_text(app, true);
+    assert(text != NULL && strcmp(text, NK_UI_STR(SETTINGS_LOCAL_PLAY_ADDRESS_GONE)) == 0);
+    text = player_app_local_play_address_gone_text(app, false);
+    assert(text != NULL &&
+           strcmp(text, "Local play can't host: this device's address changed. Turn Local play off "
+                        "and on in Settings > Online and developer.") == 0);
+    /* The old address is in the developer log only, once and not at every check. */
+    player_app_check_local_play_address(app);
+    assert(dev_log_count(app, ip_text) == 1u);
+    /* It is not turned off: the address may come back, as when Wi-Fi does. */
+    assert(player_app_local_play_consented(&app->settings));
+    /* Off and on again: the card never offers the address that is gone. */
+    player_app_set_local_play(app, false);
+    assert(player_app_local_play_address_gone_text(app, true) == NULL);
+    player_app_set_local_play(app, true);
+    assert(app->local_play_card && strcmp(app->local_play_card_address, absent) != 0);
+    if (app->local_play_card_address[0]) {
+        assert(player_app_local_play_turn_on(app));
+        assert(!app->local_play_address_gone);
+        player_app_check_local_play_address(app);
+        assert(!app->local_play_address_gone);
+    }
+    /* Joining: the address is another device's, so this device never has it. */
+    assert(player_app_local_play_card_join(app, ip_text));
+    assert(player_app_local_play_turn_on(app));
+    player_app_check_local_play_address(app);
+    assert(!app->local_play_address_gone);
+    player_app_check_local_play_address(NULL);
+    assert(player_app_local_play_address_gone_text(NULL, true) == NULL);
+    free(app);
+    printf("[PLAYER_STATE_TEST] Local play says when this device lost the address it hosts at PASS\n");
+}
+
 static void test_child_window_ready_after_long_output(void) {
     printf("[PLAYER_STATE_TEST] Subtest: window_ready is seen after long runtime output\n");
     PlayerApp *app = (PlayerApp *)calloc(1, sizeof(PlayerApp));
@@ -33470,6 +33540,7 @@ int main(int argc, char **argv) {
     test_play_mode_mips_settings();
     test_play_mode_pad_settings();
     test_local_play_asks_for_the_network();
+    test_local_play_says_when_its_address_is_gone();
     test_play_mode_tess_settings();
     test_play_mode_twin_settings();
     test_player_nickname();
@@ -38464,8 +38535,22 @@ int main(int argc, char **argv) {
                 assert(!s_app2->settings.local_play && s_app2->settings.local_play_consent[0] == '\0');
                 assert(nk_platform_file_exists(off_path));
                 assert(strstr(s_app2->local_play_notice, "left its room") != NULL);
-                s_app2->is_game_running = false;
                 (void)remove(off_path);
+                /* A file that cannot be written (here its folder is missing) reaches no running
+                   game: Local play is off from the next one, and the notice says that this one
+                   keeps its room (#5063). */
+                assert(player_app_local_play_card_join(s_app2, "192.168.1.20"));
+                assert(player_app_local_play_turn_on(s_app2));
+                snprintf(s_app2->boot_event_file_path, sizeof(s_app2->boot_event_file_path),
+                         "%s%cno-such-folder%cboot-events.log", native_test_get_root(),
+                         nk_platform_path_separator(), nk_platform_path_separator());
+                assert(nk_launch_adhoc_off_path(s_app2->boot_event_file_path, off_path,
+                                                sizeof(off_path)));
+                player_app_set_local_play(s_app2, false);
+                assert(!s_app2->settings.local_play && !nk_platform_file_exists(off_path));
+                assert(strstr(s_app2->local_play_notice, "keeps its room until it closes") != NULL &&
+                       strstr(s_app2->local_play_notice, "left its room") == NULL);
+                s_app2->is_game_running = false;
             }
         }
 

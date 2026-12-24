@@ -5887,6 +5887,32 @@ class NativePlayerUiTests(unittest.TestCase):
                                  picker["stdout"])
                 self.assertEqual(reason in drawn(picker), not transport, drawn(picker))
 
+    def test_next_ui_local_play_says_this_device_lost_its_hosting_address(self) -> None:
+        """#5662: a launcher started with Local play set to host at an address this device does
+        not have says so on Local play's row and on a game's page. Joining at that address, or
+        hosting without its consent, says neither."""
+        # A link-local address, so Local play takes it, from the 256 that no device may pick
+        # (RFC 3927, section 2.1), so this machine does not have it.
+        address = "169.254.0.77"
+        row = catalog_text("SETTINGS_LOCAL_PLAY_ADDRESS_GONE")
+        page = catalog_text("TITLE_LOCAL_PLAY_ADDRESS_GONE")
+        prefix = "[PLAYER_UI_TEST] page_text "
+        for name, stored, consent, gone in (("hosting", f"{address}/24", f"{address}/24", True),
+                                            ("joining", address, address, False),
+                                            ("no consent", f"{address}/24", "", False)):
+            settings = {"nickname": "Player", "nickname_asked": True, "local_play": True,
+                        "local_play_address": stored, "local_play_consent": consent}
+            for view, events, sentence in (("online-settings", ("WAIT_MS=300",), row),
+                                           ("library", self.OPEN_TITLE, page)):
+                with self.subTest(name, view=view):
+                    run = self.next_ui_run(view, events, settings=settings, width=960, height=540,
+                                           env_extra={"NK_UI_TEST_PAGE_TEXT": "1"})
+                    pages = [line[len(prefix):] for line in str(run["stdout"]).splitlines()
+                             if line.startswith(prefix)]
+                    self.assertTrue(pages, run["stdout"])
+                    drawn = " ".join(pages[-1].split())
+                    self.assertEqual(sentence in drawn, gone, drawn)
+
     def test_next_ui_online_play_list_entry_needs_its_card(self) -> None:
         """#1139, maintainer decision of 2026-11-20: PPSSPP's downloaded server list may name
         any host, and no entry connects by itself. Here the list (the UI-test transport serving

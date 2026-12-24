@@ -32,8 +32,9 @@
  *   - the host never connects out, opens no file, and takes no address, port or path from a
  *     packet: the only addresses it uses are its own and those of the peers it accepted.
  * Identity is a claim, not authentication: a data connection belongs to the logged-in player whose
- * source address and MAC it names, a duplicate MAC is refused at login, and nicknames with a
- * control character are refused. Traffic is plain TCP: anyone on the same network can read it.
+ * source address and MAC it names, a duplicate MAC (its first byte aside) is refused at login, and
+ * nicknames with a control character are refused. Traffic is plain TCP: anyone on the same network
+ * can read it.
  *
  * The host is single-threaded: one thread calls every function of one host. nk_lan_host_pump does
  * a bounded amount of non-blocking work and returns (NK_LAN_HOST_FRAMES_PER_PUMP below, and a
@@ -74,6 +75,8 @@ typedef struct NkLanHostLimits {
     uint32_t slow_ms;           /* [10000] a peer that reads none of the bytes queued to it for
                                  * this long is disconnected */
     uint32_t ptp_accept_ms;     /* [10000] a PTP connect not accepted in this time is refused */
+    /* The rates also allow, once and for 30 s afterwards, what fits in the time the host itself did
+     * not read (a pause). */
     uint32_t lobby_packets_per_s; /* [256] */
     uint32_t data_frames_per_s;   /* [4096] PDP datagrams or PTP blocks, per connection */
     uint32_t data_bytes_per_s;    /* [8 MiB] per connection */
@@ -149,6 +152,10 @@ typedef struct NkLanHostAddress {
  * nothing listens. */
 size_t nk_lan_host_local_addresses(NkLanHostAddress *out, size_t cap);
 
+/* True when no interface of this device that is up has `address` (host order), so nothing can be
+ * hosted there now. False when one has it, and when the interface list cannot be read. */
+bool nk_lan_host_address_missing(uint32_t address);
+
 #ifdef NK_LAN_HOST_TEST_HOOKS
 /* Tests only (built with -DNK_LAN_HOST_TEST_HOOKS; absent from the runtime and the player):
  * replaces the source address the host sees for each accepted connection (host-order IPv4 in,
@@ -167,6 +174,8 @@ typedef struct NkLanHostWorkForTest {
 } NkLanHostWorkForTest;
 void nk_lan_host_work_for_test(const NkLanHost *host, NkLanHostWorkForTest *out);
 bool nk_lan_host_stream_input_done_for_test(size_t buffered, size_t needed);
+/* Tests only: the next pump finds that `ms` more passed since the last one, as after a pause. */
+void nk_lan_host_pause_for_test(NkLanHost *host, uint32_t ms);
 #endif
 
 #ifdef __cplusplus

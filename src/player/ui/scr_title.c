@@ -938,10 +938,11 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                 nk_ui_end_container(ui);
             }
             /* Local play (#4085): while this game hosts the room, the page says so and names the
-               address the others join, in the brand blue; it is a fact, not a control. */
+               address the others join, in the brand blue; it is a fact, not a control. That this
+               device can't host at its address any more is a warning (#5662). */
             if (model->local_play_line != NULL && model->local_play_line[0] != '\0') {
                 nk_ui_text_role(ui, TITLE_ID_LOCAL_PLAY, model->local_play_line, NK_UI_TYPE_BODY_S,
-                                theme->accent_dark);
+                                model->local_play_warning ? theme->warning : theme->accent_dark);
             }
             /* Rated as not starting (#5355): building stays possible, so the page says right
                above the build button that the game may not start up yet. */

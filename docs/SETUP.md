@@ -2309,11 +2309,13 @@ IPv4 address; there is no broadcast discovery. The host listens on that address 
 every interface, and only while the hosting game's ad hoc session runs; it accepts only loopback and
 private or link-local devices inside that address's subnet, at most 16 players, with bounded
 buffers, rates and timeouts, and it never opens an outbound connection. A player whose game stays
-paused for more than 15 seconds leaves the room; while the hosting game is paused the room waits,
-since the host's clock advances only while its game runs. Local play and Online play are never on
-together: turning either on turns the other off. Turning Local play off ends a running game's room
-the same way as Online play's turn-off. The launcher exports `SR_LOCAL_PLAY_HOST` (the hosting
-address and prefix) beside `SR_ADHOC_ENABLED` and `SR_ADHOC_SERVER`, empty unless this launch
+paused for more than 15 seconds leaves the room; while the hosting game is paused, or in the
+background on Android, the room waits with its ports open, since the host's clock advances only
+while its game runs. Local play and Online play are never on together: turning either on turns the
+other off. Turning Local play off ends a running game's room the same way as Online play's turn-off,
+through a file the launcher writes; if that file can't be written, the switch says that the running
+game keeps its room until it closes. The launcher exports `SR_LOCAL_PLAY_HOST` (the hosting address
+and prefix) beside `SR_ADHOC_ENABLED` and `SR_ADHOC_SERVER`, empty unless this launch
 hosts, so an inherited value never makes a game listen. `network_mode` stays `"offline"`; Local play has its own
 `settings.json` keys (`local_play`, `local_play_address`, `local_play_consent`).
 

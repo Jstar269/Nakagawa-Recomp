@@ -14931,6 +14931,19 @@ static void test_adhoc_online_real_tcp_loopback_e2e(void) {
 }
 
 /* ---- #4085 Local play: a game hosts the room only when the launcher says so ---------------- */
+static int s_lp_room_after_net_term;
+
+/* Whether the runtime's events so far say that the room opened, and not that it closed. */
+static bool lp_room_open(void) {
+    const char *path = getenv("SR_BOOT_EVENT_FILE");
+    FILE *ev = path && path[0] ? fopen(path, "rb") : NULL;
+    char text[512] = "";
+    if (!ev) return false;
+    text[fread(text, 1u, sizeof(text) - 1u, ev)] = '\0';
+    fclose(ev);
+    return strstr(text, NK_LOCAL_PLAY_ROOM_OPEN_EVENT) && !strstr(text, NK_LOCAL_PLAY_ROOM_CLOSED_EVENT);
+}
+
 static int s_lp_wait_connected;
 static int s_lp_connected;
 static int s_lp_freed_at_term;
@@ -14965,6 +14978,10 @@ static void lp_main_fn(CpuState *cpu) {
                          adh(ADH_NID_ADD_HANDLER, ADH_HANDLER, 0u, 0u) == 0u &&
                          adh(ADH_NID_CREATE, adh_name(0, "LOCALGRP"), 0u, 0u) == 0u;
     if (started && s_lp_wait_connected) adh_p2_wait_state(cpu, 1u, 1u);
+    /* The socket library's Init and Term leave the group, and the room, as they are. */
+    s_lp_room_after_net_term = adh(0xe1d621d7u /* sceNetAdhocInit */, 0u, 0u, 0u) == 0u &&
+                               adh(0xa62c6f57u /* sceNetAdhocTerm */, 0u, 0u, 0u) == 0u &&
+                               lp_room_open();
     s_lp_connected = started && adh_state() == 1u && s_adh_events >= 1u &&
                      ADH_AT(0).event == 1 && ADH_AT(0).error == 0u;
     (void)adh(ADH_NID_TERM, 0u, 0u, 0u);
@@ -15101,6 +15118,8 @@ static void test_local_play_host_lifecycle(void) {
     }
     expect(nk_lan_host_listeners_opened() == opened + 2u,
            "local play: SR_LOCAL_PLAY_HOST naming the server's address opens the two listeners");
+    expect(s_lp_room_after_net_term,
+           "local play: sceNetAdhocTerm alone leaves the room open (#5063)");
     expect(s_lp_connected,
            "local play: the game's own client creates its group on its own host (CONNECTED)");
     expect(s_lp_freed_at_term,
