@@ -5953,7 +5953,7 @@ static void test_settings_pages(void) {
         g_cross_play = false;
         CHECK(flow_case_fits(FLOW_SETTINGS_ONLINE_PLAY_CARD, 960, 540, dump, sizeof(dump)) &&
                   strstr(dump, "\"JOIN ANOTHER DEVICE\"") != NULL &&
-                  dump_says(dump, "PSP and PPSSPP players can't join: you turned that off.") &&
+                  dump_says(dump, "Your game ignores PSP and PPSSPP players: you turned that off.") &&
                   !dump_says(dump, "PSP and PPSSPP players can join"),
               "with Play with PSP and PPSSPP players off the Local play card says so");
         g_cross_play = true;
@@ -6016,9 +6016,9 @@ static void test_settings_pages(void) {
                                   "the same Nakagawa version."),
               "Online and developer says whom Online play and Local play let in");
         CHECK(flow_case_fits(FLOW_SETTINGS_ONLINE_PLAY_CARD, 1280, 800, dump, sizeof(dump)) &&
-                  dump_says(dump, "PSP and PPSSPP players can't join: you turned that off.") == (on == 0) &&
+                  dump_says(dump, "Your game ignores PSP and PPSSPP players: you turned that off.") == (on == 0) &&
                   dump_says(dump, "PSP and PPSSPP players can join while") == (on != 0),
-              "the Online play card says whether PSP and PPSSPP players can join");
+              "the Online play card says whether PSP and PPSSPP players can play along");
     }
     g_cross_play = true;
     {

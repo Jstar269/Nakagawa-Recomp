@@ -1018,6 +1018,30 @@ static void test_room_rule_server_that_cuts_the_field(void) {
     trio_stop(r);
 }
 
+/* The client remembers 64 players of a room. One who has left makes room for the next, not one who still
+ * plays. */
+static void test_room_rule_many_come_and_go(void) {
+    Trio *r = trio_start(&k_sixty, &k_sixty, &k_sixty);
+    trio_join(r, 0);
+    trio_join(r, 1);
+    LobbyPeer crowd;
+    memset(&crowd, 0, sizeof crowd);
+    memcpy(crowd.nick, "Crowd", 6u);
+    memcpy(crowd.mac, r->mac[0], 6u);
+    nk_room_tag_put((uint8_t *)crowd.nick, &k_sixty);
+    for (unsigned i = 0u; i < 70u; i++) {
+        crowd.mac[4] = (uint8_t)i;
+        crowd.peer_id = 1000u + i;
+        srv_send_s2c_connect(&r->srv.peers[0], &crowd);
+        srv_send_s2c_disconnect(&r->srv.peers[0], crowd.peer_id);
+        r->n[0] = 0u;
+        if (i % 8u == 7u) trio_spin(r);
+    }
+    trio_spin(r);
+    CHECK(trio_data(r, 1, 0) && trio_data(r, 0, 1), "the player who was there before them is still heard");
+    trio_stop(r);
+}
+
 /* More members than the event queue and the client's list hold: every name is still judged, and hidden
  * ones never cost a visible one its place. */
 static void test_room_rule_crowded_room(void) {
@@ -1774,6 +1798,7 @@ int main(void) {
     test_room_rule_shared_peer_id();
     test_room_rule_server_that_cuts_the_field();
     test_room_rule_crowded_room();
+    test_room_rule_many_come_and_go();
     test_bad_server_frames_fail_closed();
     test_shutdown_ends_every_connection();
     test_ptp_accept_waits_for_free_slot();
