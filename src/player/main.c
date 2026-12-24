@@ -1461,7 +1461,7 @@ static void player_go_back(PlayerApp *app, SDL_Window *window, bool *running,
     } else if (app->active_view == VIEW_ONLINE_PLAY_SETTINGS) {
         player_app_set_view(app, VIEW_ONLINE_SETTINGS);
     } else if (app->active_view == VIEW_ONLINE_PLAY_CARD) {
-        player_app_online_play_not_now(app);
+        player_app_online_play_card_back(app);
     } else if (app->active_view == VIEW_ONLINE_PLAY_SERVERS) {
         player_app_set_view(app, VIEW_ONLINE_PLAY_SETTINGS);
     } else if (app->active_view == VIEW_ACHIEVEMENTS_CARD) {
@@ -2008,7 +2008,7 @@ static void player_ui_disc_apply(PlayerApp *app, PlayerUiDiscOp op) {
 /* ---- Check for updates (update_check.h) -------------------------------------------
    One step at a time runs on a worker thread: the check, the download or the
    install. Each starts from a click, or once at start when the user turned that
-   on; nothing retries or polls. The main loop picks up the result. */
+   on, or with a game's start while Online play is on (#5839); nothing retries or polls. The main loop picks up the result. */
 
 typedef enum {
     PLAYER_UPDATE_JOB_CHECK,
@@ -2035,6 +2035,8 @@ typedef struct {
     bool ok;
     NkUpdateCheckResult check;
     NkUpdateError error;
+    uint64_t ended_ms;           /* on the job's own thread */
+    PlayerUpdatePhase before;    /* what a failed check of a launch goes back to */
 } PlayerUpdateJob;
 
 static PlayerUpdateJob *s_update_job;
@@ -2080,6 +2082,7 @@ static int SDLCALL player_update_thread_main(void *userdata) {
                                         &job->archive_identity, &job->error);
             break;
     }
+    job->ended_ms = SDL_GetTicks();
     SDL_SetAtomicInt(&job->done, 1);
     return 0;
 }
@@ -2173,11 +2176,14 @@ static void player_update_start(PlayerApp *app, PlayerUpdateJobKind kind) {
         return;
     }
     s_update_job = job;
+    job->before = app->update.phase;
     app->update.phase = step;
     app->update.received_bytes = 0;
     app->update.notice = false;
     if (kind == PLAYER_UPDATE_JOB_CHECK) {
-        memset(&app->update.check, 0, sizeof(app->update.check));
+        app->update.asked = true;
+        app->update.asked_ms = SDL_GetTicks();
+        if (!app->update.from_launch) memset(&app->update.check, 0, sizeof(app->update.check));
         app->update.can_verify = job->has_signing_keys;
         app->update.zip_path[0] = '\0';
         memset(&app->update.archive_identity, 0, sizeof(app->update.archive_identity));
@@ -2198,12 +2204,15 @@ static void player_update_poll(PlayerApp *app) {
     if (!SDL_GetAtomicInt(&job->done)) return;
     SDL_WaitThread(job->thread, NULL);
     s_update_job = NULL;
+    if (job->kind == PLAYER_UPDATE_JOB_CHECK) app->update.answered_ms = job->ended_ms;
     if (!job->ok) {
         player_dev_log_add(app, "update", "%s: %s%s%s", job->error.code, job->error.message,
                            job->error.detail[0] ? " Transport: " : "", job->error.detail);
         if (job->kind == PLAYER_UPDATE_JOB_CHECK && app->update.from_start) {
             /* The check at start never shows a failure; Check for updates does. */
             app->update.phase = PLAYER_UPDATE_IDLE;
+        } else if (job->kind == PLAYER_UPDATE_JOB_CHECK && app->update.from_launch) {
+            app->update.phase = job->before;   /* the game starts; the page is as it was */
         } else {
             app->update.error = job->error;
             if (nk_update_error_distrusts_release(job->error.code)) {
@@ -2240,6 +2249,7 @@ static void player_update_poll(PlayerApp *app) {
         app->update.phase = PLAYER_UPDATE_INSTALLED;
     }
     app->update.from_start = false;
+    app->update.from_launch = false;
     free(job);
 }
 
@@ -3128,6 +3138,7 @@ static void player_ui_settings_apply(PlayerApp *app, PlayerUiSettingsOp op, size
         case PLAYER_UI_SETTINGS_CHECK_UPDATES:
             player_app_set_view(app, VIEW_UPDATES);
             app->update.from_start = false;
+            app->update.from_launch = false;
             player_update_start(app, PLAYER_UPDATE_JOB_CHECK);
             break;
         case PLAYER_UI_SETTINGS_OPEN_PROBLEM_REPORT:
@@ -3293,7 +3304,7 @@ static void player_ui_settings_apply(PlayerApp *app, PlayerUiSettingsOp op, size
             else if (app->active_view == VIEW_ONLINE_PLAY_SETTINGS) {
                 player_app_set_view(app, VIEW_ONLINE_SETTINGS);
             } else if (app->active_view == VIEW_ONLINE_PLAY_CARD) {
-                player_app_online_play_not_now(app);
+                player_app_online_play_card_back(app);
             } else if (app->active_view == VIEW_ONLINE_PLAY_SERVERS) {
                 player_app_set_view(app, VIEW_ONLINE_PLAY_SETTINGS);
             } else if (app->active_view == VIEW_ACHIEVEMENTS_CARD) {
@@ -3748,6 +3759,16 @@ static void player_ui_nk_apply_action(PlayerRun *run, PlayerApp *app,
     }
     if (action->kind == PLAYER_UI_ACTION_ADD_BUILD) {
         player_app_add_build_answer(app, action->choice_index == 1);
+        return;
+    }
+    if (action->kind == PLAYER_UI_ACTION_ONLINE_UPDATE) {
+        /* As on the Updates page: a copy the Windows installer put in place updates through the
+           next release's Setup. */
+        const bool updates_itself = nk_update_download_supported() &&
+                                    !nk_update_installed_by_setup(app->install_root);
+        if (player_app_online_update_answer(app, (PlayerOnlineUpdateAnswer)action->choice_index,
+                                            updates_itself))
+            player_update_open_release_page(app);
         return;
     }
     if (action->kind == PLAYER_UI_ACTION_OPEN_BUILD_INPUT_FOLDER) {
@@ -8105,6 +8126,8 @@ static void player_run_init(PlayerRun *run) {
     run->app.online_play_list_downloadable =
         !player_ui_test_adhoc_list_no_transport() &&
         nk_adhoc_list_downloadable(player_ui_test_adhoc_list_transport());
+    run->app.update_check_available = !player_ui_test_adhoc_list_no_transport() &&
+                                      nk_update_check_available(player_ui_test_update_transport());
     run->launch_index = -1;
     run->override_w = 1280;
     run->override_h = 720;
@@ -8672,6 +8695,11 @@ static int player_load_library(PlayerRun *run) {
                     } else if (player_app_add_build_ask_first(app, game_idx)) {
                         /* Its build waits in the inbox: the library asks before it is added. */
                         player_app_set_view(app, VIEW_LIBRARY);
+                    } else if (app->update_check_available &&
+                               player_app_online_play_consented(&app->settings)) {
+                        /* Online play: the event loop starts it, after its version check. */
+                        player_app_set_view(app, VIEW_LIBRARY);
+                        player_app_request_launch(app, game_idx);
                     } else if (player_app_launch_game(app, game_idx)) {
                         app->launch_time_ms = SDL_GetTicks();
                         /* The disc is in the library now, so the card's
@@ -10276,7 +10304,13 @@ static void player_frame_render(PlayerRun *run) {
     /* Consume renderer requests in the same frame that created them. A
        later event batch may change the selected title before the next
        loop iteration, which must not redirect this retry. */
-    int launch_index = player_app_take_launch_request(app, run->launch_job != NULL);
+    PlayerOnlineStartStep online_step = player_app_online_start_step(app, SDL_GetTicks());
+    if (online_step == PLAYER_ONLINE_START_ASK_GITHUB) {
+        app->update.from_launch = true;
+        player_update_start(app, PLAYER_UPDATE_JOB_CHECK);
+    }
+    int launch_index = online_step == PLAYER_ONLINE_START_GO
+        ? player_app_take_launch_request(app, run->launch_job != NULL) : -1;
     if (launch_index >= 0) {
         player_note_launcher_display(app, run->window);
         run->launch_job = player_launch_job_start(

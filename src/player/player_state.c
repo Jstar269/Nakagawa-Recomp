@@ -1734,6 +1734,7 @@ void player_app_settings_init_default(PlayerSettings *settings) {
     snprintf(settings->online_play_server, sizeof(settings->online_play_server), "%s",
              NK_ADHOC_DEFAULT_SERVER);
     settings->online_play_consent[0] = '\0';
+    settings->online_play_update_check = false;
     settings->online_play_port_offset = NK_RELAY_PORT_OFFSET;
     settings->local_play = false;
     settings->local_play_address[0] = '\0';
@@ -2614,6 +2615,12 @@ NkResult player_app_load_settings(PlayerApp *app, const char *file_path) {
                                "online play read as off: the consent card was not answered for %s",
                                app->settings.online_play_server);
         }
+        /* A yes from before the card named the version check has no such key, or false. */
+        bool update_check = false;
+        app->settings.online_play_update_check =
+            app->settings.online_play &&
+            nk_json_get_bool(nk_json_obj_get(root, "online_play_update_check"), &update_check) &&
+            update_check;
         NkJsonNode *offset_node = nk_json_obj_get(root, "online_play_port_offset");
         int64_t offset_val = 0;
         if (offset_node && nk_json_get_int64(offset_node, &offset_val) && offset_val >= 0 &&
@@ -2946,6 +2953,8 @@ NkResult player_app_save_settings(const PlayerApp *app, const char *file_path) {
     fprintf(f, "  \"online_play\": %s,\n", app->settings.online_play ? "true" : "false");
     player_settings_write_string(f, "online_play_server", app->settings.online_play_server);
     player_settings_write_string(f, "online_play_consent", app->settings.online_play_consent);
+    fprintf(f, "  \"online_play_update_check\": %s,\n",
+            app->settings.online_play_update_check ? "true" : "false");
     fprintf(f, "  \"online_play_port_offset\": %u,\n",
             (unsigned)app->settings.online_play_port_offset);
     fprintf(f, "  \"local_play\": %s,\n", app->settings.local_play ? "true" : "false");
@@ -5270,6 +5279,7 @@ void player_app_set_online_play(PlayerApp *app, bool on) {
     }
     app->settings.online_play = false;
     app->settings.online_play_consent[0] = '\0';
+    app->settings.online_play_update_check = false;
     app->online_play_card_server[0] = '\0';
     if (app->is_game_running) {
         if (player_online_play_end_running(app)) {
@@ -5321,6 +5331,8 @@ bool player_app_online_play_turn_on(PlayerApp *app) {
     snprintf(app->settings.online_play_consent, sizeof(app->settings.online_play_consent), "%s",
              app->online_play_card_server);
     app->settings.online_play = true;
+    /* The card names the check only where this build can make it. */
+    app->settings.online_play_update_check = app->update_check_available;
     app->online_play_card_server[0] = '\0';
     snprintf(app->online_play_notice, sizeof(app->online_play_notice),
              app->is_game_running ? "Online play is on with %s from the next game you start."
@@ -5330,6 +5342,12 @@ bool player_app_online_play_turn_on(PlayerApp *app) {
     player_dev_log_add(app, "settings", "online play on: TURN ON for %s",
                        app->settings.online_play_server);
     maybe_persist_settings(app);
+    if (app->online_start.phase == PLAYER_ONLINE_START_CARD) {
+        /* A launch opened the card: it goes on, with the check. */
+        app->online_start.phase = PLAYER_ONLINE_START_NONE;
+        player_app_set_view(app, VIEW_LIBRARY);
+        return true;
+    }
     player_app_set_view(app, VIEW_ONLINE_PLAY_SETTINGS);
     return true;
 }
@@ -5339,10 +5357,28 @@ void player_app_online_play_not_now(PlayerApp *app) {
     app->online_play_card_server[0] = '\0';
     player_dev_log_add(app, "settings", "%s consent card: NOT NOW",
                        app->local_play_card ? "local play" : "online play");
+    if (app->online_start.phase == PLAYER_ONLINE_START_CARD) {
+        /* A no to Online play as the card now describes it: the game starts without it. */
+        player_app_set_online_play(app, false);
+        app->online_start.phase = PLAYER_ONLINE_START_CLEARED;
+        player_app_set_view(app, VIEW_LIBRARY);
+        return;
+    }
     /* Back to the page whose switch opened the card. */
     player_app_set_view(app, app->local_play_card ? VIEW_ONLINE_SETTINGS : VIEW_ONLINE_PLAY_SETTINGS);
     app->local_play_card = false;
     app->local_play_card_address[0] = '\0';
+}
+
+void player_app_online_play_card_back(PlayerApp *app) {
+    if (!app) return;
+    if (app->online_start.phase != PLAYER_ONLINE_START_CARD) {
+        player_app_online_play_not_now(app);
+        return;
+    }
+    player_app_discard_launch_request(app);
+    app->online_play_card_server[0] = '\0';
+    player_app_set_view(app, VIEW_LIBRARY);
 }
 
 bool player_app_set_online_play_port_offset(PlayerApp *app, const char *text) {
@@ -6455,7 +6491,13 @@ static bool player_view_shows_library(PlayerView view) {
 
 void player_app_set_view(PlayerApp *app, PlayerView view) {
     if (!app) return;
-    if (app->active_view == VIEW_LIBRARY && view != VIEW_LIBRARY && app->request_launch)
+    /* The Online play card a launch opened keeps the launch; leaving that card for anything but
+       the library ends it, and so does any view over the check or its question. */
+    const bool launch_card = app->online_start.phase == PLAYER_ONLINE_START_CARD &&
+                             view == VIEW_ONLINE_PLAY_CARD;
+    if (app->request_launch && !launch_card &&
+        ((app->active_view == VIEW_LIBRARY && view != VIEW_LIBRARY) ||
+         (app->online_start.phase != PLAYER_ONLINE_START_NONE && !player_view_shows_library(view))))
         player_app_discard_launch_request(app);
     /* The question belongs to the library and a game's page; a card over them ends it. */
     if (player_view_shows_library(app->active_view) && !player_view_shows_library(view))
@@ -9495,6 +9537,7 @@ bool player_app_launch_game(PlayerApp *app, int game_index) {
 
 void player_app_discard_launch_request(PlayerApp *app) {
     app->request_launch = false;
+    app->online_start.phase = PLAYER_ONLINE_START_NONE;
     app->launch_without_pack[0] = '\0';
     app->launch_replace_package[0] = '\0';
     app->launch_add_build[0] = '\0';
@@ -9507,6 +9550,7 @@ int player_app_take_launch_request(PlayerApp *app, bool launch_job_outstanding) 
     if (!app->request_launch) return -1;
     int index = app->request_launch_index;
     app->request_launch = false;
+    app->online_start.phase = PLAYER_ONLINE_START_NONE;
     if (launch_job_outstanding || app->launch_pending || app->is_game_running ||
         index < 0 || index >= app->game_count) {
         player_app_discard_launch_request(app);
@@ -9514,6 +9558,105 @@ int player_app_take_launch_request(PlayerApp *app, bool launch_job_outstanding) 
     }
     /* Leave the choices for launch_begin to copy into the work. */
     return index;
+}
+
+/* The newer release a launch may offer: not one whose files were refused, nor Play anyway's. */
+static bool player_online_start_offers(const PlayerApp *app) {
+    return app->update.check.newer && !player_update_release_refused(&app->update) &&
+           strcmp(app->update.check.newest.tag, app->online_start.played_tag) != 0;
+}
+
+/* A download or an installed update is never replaced by a launch's check. */
+static bool player_online_start_check_due(const PlayerUpdateState *update, uint64_t now_ms) {
+    const bool idle = update->phase == PLAYER_UPDATE_IDLE || update->phase == PLAYER_UPDATE_CURRENT ||
+                      update->phase == PLAYER_UPDATE_AVAILABLE ||
+                      (update->phase == PLAYER_UPDATE_FAILED &&
+                       update->failed_step == PLAYER_UPDATE_CHECKING);
+    return idle && (!update->asked || now_ms - update->asked_ms >= PLAYER_ONLINE_START_AGAIN_MS);
+}
+
+static PlayerOnlineStartStep player_online_start_decide(PlayerApp *app) {
+    PlayerOnlineStart *start = &app->online_start;
+    if (!player_online_start_offers(app)) {
+        start->phase = PLAYER_ONLINE_START_CLEARED;
+        return PLAYER_ONLINE_START_GO;
+    }
+    start->phase = PLAYER_ONLINE_START_ASKING;
+    app->update.notice = false;   /* the question says it */
+    player_dev_log_add(app, "launch", "online play: %s is out, asking before the game starts",
+                       app->update.check.newest.tag);
+    return PLAYER_ONLINE_START_WAIT;
+}
+
+PlayerOnlineStartStep player_app_online_start_step(PlayerApp *app, uint64_t now_ms) {
+    PlayerOnlineStart *start = &app->online_start;
+    PlayerUpdateState *update = &app->update;
+    if (!app->request_launch || start->phase == PLAYER_ONLINE_START_CLEARED ||
+        app->is_game_running || app->launch_pending || !app->update_check_available ||
+        !player_app_online_play_consented(&app->settings)) {
+        return PLAYER_ONLINE_START_GO;
+    }
+    switch (start->phase) {
+    case PLAYER_ONLINE_START_CARD:
+    case PLAYER_ONLINE_START_ASKING:
+        return PLAYER_ONLINE_START_WAIT;
+    case PLAYER_ONLINE_START_CHECKING:
+        if (update->phase == PLAYER_UPDATE_CHECKING) {
+            if (now_ms - start->since_ms < PLAYER_ONLINE_START_LIMIT_MS)
+                return PLAYER_ONLINE_START_WAIT;
+        } else if (update->answered_ms <= start->since_ms + PLAYER_ONLINE_START_LIMIT_MS) {
+            /* The thread's own clock: a slow frame here never makes a timely answer late. */
+            return player_online_start_decide(app);
+        }
+        /* The check goes on; what it finds is there for the next game. */
+        player_dev_log_add(app, "launch", "online play: no answer about a newer version in time");
+        start->phase = PLAYER_ONLINE_START_CLEARED;
+        return PLAYER_ONLINE_START_GO;
+    case PLAYER_ONLINE_START_NONE:
+    case PLAYER_ONLINE_START_CLEARED:
+    default:
+        break;
+    }
+    if (!app->settings.online_play_update_check) {
+        start->phase = PLAYER_ONLINE_START_CARD;
+        if (player_app_open_online_play_card(app, app->settings.online_play_server))
+            return PLAYER_ONLINE_START_WAIT;
+        start->phase = PLAYER_ONLINE_START_CLEARED;
+        return PLAYER_ONLINE_START_GO;
+    }
+    if (player_online_start_offers(app)) return player_online_start_decide(app);
+    start->since_ms = now_ms;
+    if (update->phase == PLAYER_UPDATE_CHECKING) {
+        start->phase = PLAYER_ONLINE_START_CHECKING;   /* one is under way already: wait for it */
+        return PLAYER_ONLINE_START_WAIT;
+    }
+    if (!player_online_start_check_due(update, now_ms)) return player_online_start_decide(app);
+    start->phase = PLAYER_ONLINE_START_CHECKING;
+    return PLAYER_ONLINE_START_ASK_GITHUB;
+}
+
+bool player_app_online_start_waiting(const PlayerApp *app) {
+    return app && app->request_launch && app->online_start.phase == PLAYER_ONLINE_START_CHECKING;
+}
+
+bool player_app_online_update_asked(const PlayerApp *app) {
+    return app && app->request_launch && app->online_start.phase == PLAYER_ONLINE_START_ASKING;
+}
+
+bool player_app_online_update_answer(PlayerApp *app, PlayerOnlineUpdateAnswer answer,
+                                     bool updates_itself) {
+    if (!player_app_online_update_asked(app)) return false;
+    if (answer == PLAYER_ONLINE_UPDATE_PLAY) {
+        snprintf(app->online_start.played_tag, sizeof(app->online_start.played_tag), "%s",
+                 app->update.check.newest.tag);
+        app->online_start.phase = PLAYER_ONLINE_START_CLEARED;
+        return false;
+    }
+    player_app_discard_launch_request(app);
+    if (answer != PLAYER_ONLINE_UPDATE_UPDATE) return false;
+    if (!updates_itself) return true;
+    player_app_set_view(app, VIEW_UPDATES);
+    return false;
 }
 
 void player_app_request_launch(PlayerApp *app, int game_index) {

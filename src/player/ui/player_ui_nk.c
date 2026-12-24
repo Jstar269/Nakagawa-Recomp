@@ -423,6 +423,12 @@ struct PlayerUiNk {
     bool add_build_focus_pending;
     bool pointer_down;
     bool add_build_press_beside;
+    /* "Nakagawa 0.1.2 is out" (PLAYER_UI_ROUTE_ONLINE_UPDATE) is open; Back closing it cancels
+       the launch, as Back does while the launch still waits for the check (#5839). */
+    bool online_update_pushed;
+    bool online_update_focus_pending;
+    bool online_start_waiting;
+    bool online_start_back;
     /* The older-build prompt or launch reminder (PLAYER_UI_ROUTE_REBUILD) is
        open; Back closing it answers with the second choice. */
     bool rebuild_pushed;
@@ -1831,6 +1837,7 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
         model.online_play_list_busy = app->online_play_list_busy;
         model.online_play_list_live = app->online_play_list_live;
         model.online_play_list_downloadable = app->online_play_list_downloadable;
+        model.update_check_available = app->update_check_available;
         model.online_play_card_server = app->online_play_card_server;
         {
             /* The card names exactly what a game will contact: the runtime's own parser
@@ -4222,6 +4229,8 @@ static bool player_ui_take_event(PlayerUiNk *player, const SDL_Event *event, boo
             /* The Saves card's question answers Back with Cancel and the card
                stays (docs/PLAYER_UI_DESIGN.md); the router would close it. */
             if (translated[i].down) nk_ui_push_event(player->ui, &translated[i]);
+        } else if (translated[i].type == NK_UI_EV_BACK && player->online_start_waiting) {
+            if (translated[i].down) player->online_start_back = true;
         } else if (translated[i].type == NK_UI_EV_BACK) {
             nk_ui_router_set_focus(player->router, nk_ui_focused(player->ui));
             if (nk_ui_router_depth(player->router) == 1u) {
@@ -4795,7 +4804,8 @@ static PlayerUiPrimaryAction player_ui_fill_title(PlayerUiNk *player,
     /* This title is the game being started or the one that runs now. A game
        whose window is not up yet is still starting. */
     starting = game->disc_id[0] != '\0' &&
-        ((app->launch_pending &&
+        ((player_app_online_start_waiting(app) && app->request_launch_index == (int)index) ||
+         (app->launch_pending &&
           strcmp(app->launch_pending_disc_id, game->disc_id) == 0) ||
          (app->is_game_running && !app->child_window_ready &&
           strcmp(app->launch_session.disc_id, game->disc_id) == 0));
@@ -5018,7 +5028,7 @@ static PlayerUiPrimaryAction player_ui_fill_title(PlayerUiNk *player,
     player_ui_title_ace(player, app, index, out);
     out->primary_action_enabled = false;
     out->primary_action = PLAYER_UI_PRIMARY_NONE;
-    if (app->launch_pending) {
+    if (app->launch_pending || player_app_online_start_waiting(app)) {
         /* The launch worker hands back STOP GAME or an error card. */
         out->primary_action_label = NK_UI_STR(ADAPTER_TITLE_ACTION_STARTING);
     } else if (app->is_game_running) {
@@ -5782,6 +5792,11 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
         player_ui_flow_screen(app) != player->job_screen)
         nk_ui_drop_input(player->ui);
     nk_ui_begin(player->ui, now_s);
+    if (player->online_start_back) {
+        player->online_start_back = false;
+        if (player_app_online_start_waiting(app)) player_app_discard_launch_request(app);
+    }
+    player->online_start_waiting = player_app_online_start_waiting(app);
     player->shown_count = 0u;
     {
         NkUiId restore = nk_ui_router_take_focus_restore(player->router);
@@ -5846,6 +5861,31 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             player->add_build_pushed = false;
             route = nk_ui_router_current(player->router);
         }
+        /* A newer version before an online game (#5839), the same way; closing it is Cancel. */
+        const bool online_update = player_app_online_update_asked(app);
+        if (player->online_update_pushed && route != PLAYER_UI_ROUTE_ONLINE_UPDATE) {
+            player->online_update_pushed = false;
+            if (online_update) {
+                rebuild_answer.kind = PLAYER_UI_ACTION_ONLINE_UPDATE;
+                rebuild_answer.choice_index = PLAYER_ONLINE_UPDATE_CANCEL;
+            }
+        } else if (online_update && (route == PLAYER_UI_ROUTE_LIBRARY || route == PLAYER_UI_ROUTE_TITLE)) {
+            nk_ui_router_set_focus(player->router, nk_ui_focused(player->ui));
+            if (nk_ui_router_push(player->router, PLAYER_UI_ROUTE_ONLINE_UPDATE)) {
+                player->online_update_pushed = true;
+                player->online_update_focus_pending = true;
+                route = PLAYER_UI_ROUTE_ONLINE_UPDATE;
+            }
+        } else if (!online_update && route == PLAYER_UI_ROUTE_ONLINE_UPDATE) {
+            (void)nk_ui_router_pop(player->router);
+            player->online_update_pushed = false;
+            route = nk_ui_router_current(player->router);
+        }
+    } else if (player->online_update_pushed) {
+        /* Another view over the question ended the launch (player_app_set_view). */
+        if (route == PLAYER_UI_ROUTE_ONLINE_UPDATE) (void)nk_ui_router_pop(player->router);
+        player->online_update_pushed = false;
+        route = nk_ui_router_current(player->router);
     } else if (player->add_build_pushed) {
         /* A card or another view over the question is Cancel, however it got there: the question
            does not come back with it, nor with the focus it had. */
@@ -6719,6 +6759,23 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             player->add_build_pushed = false;
             action.kind = PLAYER_UI_ACTION_NONE;
         }
+    } else if (route == PLAYER_UI_ROUTE_ONLINE_UPDATE) {
+        PlayerUiOnlineUpdateModel model;
+        if (player->online_update_focus_pending) {
+            nk_ui_focus(player->ui, PLAYER_UI_ID_ONLINE_UPDATE_UPDATE);
+            player->online_update_focus_pending = false;
+        }
+        memset(&model, 0, sizeof(model));
+        model.version = app->update.check.newest.version;
+        model.logical_width = scale.logical_w;
+        model.logical_height = scale.logical_h;
+        action = player_ui_screen_online_update(player->ui, &model);
+        if (action.kind == PLAYER_UI_ACTION_ONLINE_UPDATE) {
+            if (out_action != NULL) *out_action = action;
+            (void)nk_ui_router_pop(player->router);
+            player->online_update_pushed = false;
+            action.kind = PLAYER_UI_ACTION_NONE;
+        }
     } else if (route == PLAYER_UI_ROUTE_REMOVE) {
         int index = player_app_resolve_game(app, &player->title_game);
         /* The dialog closes if its title left the library or can no longer
@@ -7050,6 +7107,11 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
     }
     if (app->request_launch && route == PLAYER_UI_ROUTE_TITLE &&
         nk_ui_router_current(player->router) != route)
+        player_app_discard_launch_request(app);
+    /* Another page opened while the launch waits for the version check: that page wins. */
+    if (player_app_online_start_waiting(app) &&
+        nk_ui_router_current(player->router) != PLAYER_UI_ROUTE_LIBRARY &&
+        nk_ui_router_current(player->router) != PLAYER_UI_ROUTE_TITLE)
         player_app_discard_launch_request(app);
     /* The action is handed back before the frame is finished: its route has
        already changed (a confirmation dialog closed, the rebuild prompt was

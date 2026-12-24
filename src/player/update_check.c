@@ -951,6 +951,11 @@ done:
     return ok;
 }
 
+bool nk_update_check_available(PackageHttpOpen transport) {
+    void *context = NULL;
+    return resolve_transport(transport, &context) != NULL;
+}
+
 bool nk_update_check(const NkUpdateTarget *target, PackageHttpOpen transport,
                      void *transport_context, const char *current_version,
                      NkUpdateCheckResult *result, NkUpdateError *error) {

@@ -14363,6 +14363,158 @@ class NativePlayerUiTests(unittest.TestCase):
                 screens, _ = self.add_build_run(*events)
                 self.assertEqual(screens[-1], self.ADD_BUILD_VIEW, "the question stays")
 
+    ONLINE_UPDATE_VIEW = ("library", "16")  # PLAYER_UI_ROUTE_ONLINE_UPDATE
+    ONLINE_UPDATE_UPDATE, ONLINE_UPDATE_PLAY = str(0x4418), str(0x4419)
+    ONLINE_ON: dict[str, object] = {
+        "nickname": "Player", "nickname_asked": True, "online_play": True,
+        "online_play_server": "socom.cc", "online_play_consent": "socom.cc",
+        "online_play_update_check": True}
+    # The synthetic package has no real program, so a game that starts ends on one of these.
+    STARTED = ("RUNTIME_NOT_FOUND", "PROCESS_SPAWN_FAILED", "RUNTIME_PREMATURE_EXIT",
+               "RUNTIME_ERROR_EXIT")
+
+    def online_start_run(
+            self, *events: str, version: str | None = UPDATE_NEWER_VERSION, broken: bool = False,
+            changed: dict[str, object] | None = None, delay_ms: int = 0,
+            env_extra: dict[str, str] | None = None, **kwargs: object,
+    ) -> tuple[dict[str, object], list[dict[str, str]], list[str], list[tuple[str, str]]]:
+        """Opens a ready game's page with Online play on, presses Play and gives events: the run,
+        its frames, its update requests and the screens it showed. The answers are synthetic
+        (version None: no answer at all)."""
+        env = {**(env_extra or {})}
+        if delay_ms:
+            env["NK_UI_TEST_UPDATE_CHECK_DELAY_MS"] = str(delay_ms)
+        with tempfile.TemporaryDirectory(prefix=".online-start-", dir=ROOT) as tmp:
+            if version is not None:
+                write_update_fixture(Path(tmp), version=version)
+            if broken:
+                (Path(tmp) / "releases.json").write_text("not JSON", encoding="utf-8")
+            env["NK_UI_TEST_UPDATE_DIR"] = tmp
+            run = self.next_ui_run(
+                "ready", (*self.PLAY_READY_TITLE, "KEY_RETURN", *events), post_build_ready=True,
+                wait_background=True, settings={**self.ONLINE_ON, **(changed or {})},
+                env_extra=env, **kwargs)
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        # The fixture's first library is the one right after a disc was added; its pages count
+        # as the library's here.
+        screens = [("library" if view == "ready_library" else view, route)
+                   for view, route in self.screens(run)]
+        return run, frames, update_report(str(run["stdout"]))[1], screens
+
+    def assert_started(self, frames: list[dict[str, str]], started: bool, why: str) -> None:
+        self.assertEqual(any(frame["launch_pending"] == "1" for frame in frames), started, why)
+        self.assertEqual(frames[-1]["error"] in self.STARTED, started, why)
+
+    def test_an_online_game_offers_a_newer_version_before_it_starts(self) -> None:
+        """#5839: by keyboard alone, controller alone and mouse, at 150 % text size too. Play
+        anyway starts the game and doesn't offer that version again; Update opens Settings >
+        Updates, or the release page for a copy that can't update itself; Back starts nothing.
+        One request, for the release list alone."""
+        shown = ("WAIT_MS=1200",)
+        update_target, play_target = (f"MOUSE_ON={self.ONLINE_UPDATE_UPDATE}",
+                                      f"MOUSE_ON={self.ONLINE_UPDATE_PLAY}")
+        click = ("WAIT_MS=50", "MOUSE_DOWN", "MOUSE_UP")
+        for text_size in (100, 150):
+            for label, events, last in (
+                    ("keyboard Update", ("KEY_RETURN",), "updates"),
+                    ("controller Update", ("PAD_SOUTH",), "updates"),
+                    ("mouse Update", (update_target, *click), "updates"),
+                    ("keyboard Play anyway", ("KEY_RIGHT", "WAIT_MS=100", "KEY_RETURN"), "error"),
+                    ("controller Play anyway", ("PAD_DPAD_RIGHT", "WAIT_MS=100", "PAD_SOUTH"), "error"),
+                    ("mouse Play anyway", (play_target, *click), "error"),
+                    ("Esc", ("KEY_ESCAPE",), "library"), ("B", ("PAD_EAST",), "library")):
+                with self.subTest(answer=label, text_size=text_size):
+                    _, frames, requests, screens = self.online_start_run(
+                        *shown, *events, "WAIT_MS=1500", changed={"text_size": text_size})
+                    asked = [f for f in frames if f["next_route"] == self.ONLINE_UPDATE_VIEW[1]]
+                    self.assertTrue(asked, screens)
+                    self.assertEqual(asked[0]["next_focus"], self.ONLINE_UPDATE_UPDATE)
+                    self.assertFalse(any(f["launch_pending"] == "1"
+                                         for f in frames[:frames.index(asked[-1])]),
+                                     "nothing starts behind the question")
+                    self.assertEqual(requests, [UPDATE_RELEASES_URL])
+                    self.assertEqual(screens[-1][0], last, screens)
+                    self.assert_started(frames, last == "error", str(screens))
+        with self.subTest("Play anyway, then Play again"):
+            _, frames, requests, screens = self.online_start_run(
+                *shown, "KEY_RIGHT", "WAIT_MS=100", "KEY_RETURN", "WAIT_VIEW=error,10000",
+                "KEY_ESCAPE", "WAIT_MS=300", "KEY_RETURN", "WAIT_MS=1500")
+            self.assertEqual(screens.count(self.ONLINE_UPDATE_VIEW), 1, screens)
+            self.assertEqual([view for view, _ in screens].count("error"), 2, screens)
+            self.assertEqual(requests, [UPDATE_RELEASES_URL])
+
+    def test_an_online_game_starts_when_there_is_no_newer_version_to_offer(self) -> None:
+        """#5839: the same version, an older one, a broken answer, no connection and no answer in
+        time start the game as always, the last within two seconds. Online play off asks
+        nothing, and neither does a build with no HTTPS transport."""
+        match = re.search(r'define NK_PLAYER_VERSION "([^"]+)"',
+                          (ROOT / "src/player/ui/player_ui_nk.h").read_text(encoding="utf-8"))
+        assert match is not None
+        one = [UPDATE_RELEASES_URL]
+        off = {"online_play": False, "online_play_consent": ""}
+        no_transport = {"NK_UI_TEST_ADHOC_LIST_NO_TRANSPORT": "1"}
+        cases: dict[str, tuple[dict[str, object], list[str]]] = {
+            "same": ({"version": match.group(1)}, one), "older": ({"version": "0.0.1"}, one),
+            "broken": ({"broken": True}, one), "no connection": ({"version": None}, one),
+            "Online play off": ({"changed": off}, []),
+            "no transport": ({"env_extra": no_transport}, []),
+            "late": ({"delay_ms": 5000}, []),   # the request line is printed after the delay
+        }
+        for label, (options, expected) in cases.items():
+            with self.subTest(label):
+                _, frames, requests, screens = self.online_start_run(
+                    "WAIT_MS=3500", **options)  # type: ignore[arg-type]
+                self.assertNotIn(self.ONLINE_UPDATE_VIEW, screens)
+                self.assertNotIn("online_play_card", [view for view, _ in screens])
+                self.assert_started(frames, True, str(screens))
+                self.assertEqual(requests, expected)
+                if label == "late":
+                    held = [f for f in frames if f["next_primary_label"].startswith("disabled:STARTING")]
+                    began = next(f for f in frames if f["launch_pending"] == "1")
+                    waited = int(began["ticks_ms"]) - int(held[0]["ticks_ms"])
+                    # A slow runner's frames are late too, so only a hold with no limit fails here;
+                    # test_player_state.c checks the limit itself.
+                    self.assertTrue(1000 <= waited < 4000, waited)
+
+    def test_back_cancels_an_online_game_that_waits_for_the_version_check(self) -> None:
+        """#5839: while the check runs the game's page keeps drawing, and Esc and B cancel the
+        launch at once and stay on the page. The answer that comes later starts nothing."""
+        for back in ("KEY_ESCAPE", "PAD_EAST"):
+            with self.subTest(back=back):
+                _, frames, _, screens = self.online_start_run(
+                    "WAIT_MS=400", back, "WAIT_MS=1500", delay_ms=1000)
+                held = [f for f in frames if f["next_primary_label"].startswith("disabled:STARTING")]
+                self.assertGreater(len(held), 1, "the page shows the game starting")
+                self.assert_started(frames, False, str(screens))
+                self.assertEqual(screens[-1], self.TITLE_VIEW)
+                self.assertNotIn(self.ONLINE_UPDATE_VIEW, screens)
+                self.assertEqual(frames[-1]["next_primary_label"], "PLAY")
+
+    def test_an_older_yes_to_online_play_sees_the_card_once_more(self) -> None:
+        """#5839: settings from before the card named the version check open the card at the next
+        start of a game, and GitHub is asked only after TURN ON. NOT NOW starts the game with
+        Online play off; Back starts nothing and changes nothing."""
+        before: dict[str, object] = {"online_play_update_check": False}
+        for label, events, asked, online, checked in (
+                ("no answer", (), [], True, False),
+                ("TURN ON", ("KEY_LEFT", "KEY_RETURN", "WAIT_MS=1500"), [UPDATE_RELEASES_URL],
+                 True, True),
+                ("NOT NOW", ("KEY_RETURN", "WAIT_MS=1500"), [], False, False),
+                ("Back", ("KEY_ESCAPE", "WAIT_MS=1500"), [], True, False)):
+            with self.subTest(label):
+                run, frames, requests, screens = self.online_start_run(
+                    "WAIT_MS=600", *events, changed=before)
+                self.assertIn("online_play_card", [view for view, _ in screens])
+                self.assertEqual(requests, asked)
+                self.assertEqual(self.ONLINE_UPDATE_VIEW in screens, label == "TURN ON", screens)
+                self.assert_started(frames, label == "NOT NOW", str(screens))
+                # A file the run did not write again is as it was.
+                settings = run["settings"] or {**self.ONLINE_ON, **before}
+                assert isinstance(settings, dict)
+                self.assertEqual((settings.get("online_play"),
+                                  settings.get("online_play_update_check", False)), (online, checked))
+
     STOP_ROUTE = "6"  # PLAYER_UI_ROUTE_STOP
     STOP_KEEP = str(0x4411)  # PLAYER_UI_ID_STOP_KEEP
 

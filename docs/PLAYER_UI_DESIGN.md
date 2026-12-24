@@ -617,6 +617,15 @@ focus) and ADD, neither of them a danger or primary button. Back is CANCEL, and 
 beside the card, between the two bars. The question goes when its game leaves the library or another card opens. PLAY of
 an installed build never asks, and no setting turns the question off. Prompt bar: MOVE, SELECT, CANCEL.
 
+### Nakagawa 0.1.2 is out (built)
+
+Before a game starts with Online play on, when a newer version is out (#5839;
+[when it is asked](ONLINE_FEATURES.md#update-check)). The same card shape: the title with the version's number,
+one `BODY_S` line in `paper` ("Everyone in an online room needs the same version. Do you want to update first?"),
+then **UPDATE**, primary and focused first, and **PLAY ANYWAY**. Back starts nothing, and the bottom bar names it
+Cancel. While the check runs, for less than two seconds, the game's page and card show it starting; Back cancels
+that too and stays on the page.
+
 ### Remove from library (built)
 
 A flow card, 640 px wide, opened over the title page. Cancel has the first focus, and Back closes it, as Cancel

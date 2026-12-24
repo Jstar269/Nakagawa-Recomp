@@ -12,7 +12,8 @@ for the hosts and data each feature uses.
 - **Documented hosts.** Each opt-in feature uses its own hosts. Network use in `docs/SETUP.md` lists every host
   and connection.
 - **Nothing is sent on its own.** No telemetry, analytics, crash upload or identifier. The automatic traffic, each
-  part only once the user turned its feature on, is: the one update check at start; the cover-art download when
+  part only once the user turned its feature on, is: the one update check at start; the update check when a game
+  starts with Online play on, at most once an hour; the cover-art download when
   **Download cover art** is on (Settings > Online and developer, off by default), once per verified Redump disc
   not yet cached; the news request on the first visit to About after enabling **Show news** or starting with it on;
   RetroAchievements' requests while **Achievements** is on (the sign-in at start and its retries,
@@ -81,6 +82,18 @@ already are.
 - **Check at start** is a switch on that page, off by default (`check_updates_at_start` in `settings.json`).
   When on, the player asks once at start. A newer version shows one quiet "Version x is out" button on the
   library; a failure is not shown, only logged in the developer log.
+- **When a game starts with Online play on** (#5839) the player makes the same request, unless any check ran in
+  the last hour while Nakagawa was open. Everyone in an online room needs the same version, so a newer one is
+  offered before the game starts: **Update** opens Settings > Updates, or the release page where this copy can't
+  update itself, and the game doesn't start; **Play anyway** starts it, and that version is not offered again
+  until Nakagawa is started the next time; Back starts nothing. The check runs on a worker thread and holds the
+  game for less than two seconds, and Back cancels the launch meanwhile. No newer version, no answer in time, a
+  failure or a release whose files were refused: the game starts as always. An answer that comes later is used
+  at the next start. Online play's card names this check, and only its **TURN ON** allows it
+  (`online_play_update_check` in `settings.json`). Settings from before the card named it open the card once more
+  when a game starts: **TURN ON** goes on, **NOT NOW** turns Online play off and starts the game, and Back only
+  cancels the launch. A build with no secure web connection neither names the check nor makes it. Local play
+  never asks GitHub.
 - **DOWNLOAD** and **INSTALL** are separate clicks. DOWNLOAD first checks the release's `.sha256` file
   against its two minisign signatures, `.sha256.minisig` (Ed25519) and the post-quantum `.sha256.minisig2`
   (SLH-DSA-SHA2-128s), made offline by the owner with the two update-signing keys
