@@ -883,6 +883,8 @@ NkResult player_stage_game_with_summary(const char *iso_path,
 #define PLAYER_STAGE_RECORD_RELATIVE "EXTRACTED/staging-record.txt"
 #define PLAYER_STAGE_RECORD_MAGIC "nakagawa-staged-title 1\n"
 #define PLAYER_STAGE_RECORD_MAX_BYTES 8192u
+#define PLAYER_STAGE_TIME_KEY "iso_time="
+#define PLAYER_STAGE_TIME_LINE_MAX 64u
 
 typedef struct {
     char games_root[PLAYER_STAGE_PATH_MAX];
@@ -1108,14 +1110,27 @@ static const char *stage_tree_missing_entry(const char *tree,
     return NULL;
 }
 
-static bool stage_record_identity(const PlayerStageTitleRequest *request,
-                                  int64_t iso_size, char *out, size_t out_size) {
+/* The image's write time as the record's line, or "" when it can't be read. */
+static void stage_image_time_line(const char *iso_path, char line[PLAYER_STAGE_TIME_LINE_MAX]) {
+    NkFileWriteTime written;
+    FILE *image = nk_fopen_utf8(iso_path, "rb"); /* as the copy opens it, through a link too */
+    line[0] = '\0';
+    if (!image) return;
+    if (nk_platform_file_write_time(image, &written)) {
+        snprintf(line, PLAYER_STAGE_TIME_LINE_MAX, PLAYER_STAGE_TIME_KEY "%lld.%09lu\n",
+                 (long long)written.seconds, (unsigned long)written.nanoseconds);
+    }
+    fclose(image);
+}
+
+static bool stage_record_identity(const PlayerStageTitleRequest *request, int64_t iso_size,
+                                  const char *image_time, char *out, size_t out_size) {
     int written = snprintf(out, out_size,
                            PLAYER_STAGE_RECORD_MAGIC
-                           "disc_id=%s\ndisc_version=%s\niso_size=%lld\ndata_root=%s\n",
+                           "disc_id=%s\ndisc_version=%s\niso_size=%lld\n%sdata_root=%s\n",
                            request->disc_id,
                            request->disc_version ? request->disc_version : "",
-                           (long long)iso_size,
+                           (long long)iso_size, image_time,
                            request->data_root ? request->data_root : "");
     if (written < 0 || (size_t)written >= out_size) return false;
     size_t used = (size_t)written;
@@ -1167,25 +1182,47 @@ static bool stage_record_parse_count(const char **cursor, const char *key,
     return true;
 }
 
-/* A tree is reused only when its record names this exact disc, revision,
- * image size, data root and loose-content roots. A tree staged by an older
- * build (no record) or for a different revision is replaced. */
-static bool stage_record_matches(const char *tree, const char *identity,
-                                 PlayerStageSummary *summary) {
+static bool stage_record_read(const char *tree,
+                              char contents[PLAYER_STAGE_RECORD_MAX_BYTES + 1u]) {
     char record_path[PLAYER_STAGE_PATH_MAX];
     if (!stage_title_join(record_path, sizeof(record_path), tree,
                           PLAYER_STAGE_RECORD_RELATIVE)) return false;
     FILE *file = nk_fopen_utf8(record_path, "rb");
     if (!file) return false;
-    char contents[PLAYER_STAGE_RECORD_MAX_BYTES + 1u];
     size_t length = fread(contents, 1, PLAYER_STAGE_RECORD_MAX_BYTES + 1u, file);
     bool read_failed = ferror(file) != 0;
     fclose(file);
     if (read_failed || length > PLAYER_STAGE_RECORD_MAX_BYTES) return false;
     contents[length] = '\0';
-    size_t identity_length = strlen(identity);
-    if (length < identity_length || memcmp(contents, identity, identity_length) != 0) {
+    return true;
+}
+
+bool player_stage_image_changed(const char *prepared_root, const char *iso_path) {
+    char contents[PLAYER_STAGE_RECORD_MAX_BYTES + 1u];
+    char now[PLAYER_STAGE_TIME_LINE_MAX];
+    if (!prepared_root || !prepared_root[0] || !iso_path || !iso_path[0] ||
+        nk_platform_path_is_device(iso_path) || !stage_record_read(prepared_root, contents)) {
         return false;
+    }
+    const char *line = strstr(contents, "\n" PLAYER_STAGE_TIME_KEY);
+    if (!line) return false;
+    stage_image_time_line(iso_path, now);
+    return now[0] && strncmp(line + 1, now, strlen(now)) != 0;
+}
+
+/* A tree is reused only when its record names this exact disc, revision,
+ * image size and write time, data root and loose-content roots. A tree staged
+ * by an older build (no record) or for a different revision is replaced. A
+ * record without a write time is one an older version wrote: undated_identity
+ * is this disc's without it, and such a tree is still reused. */
+static bool stage_record_matches(const char *tree, const char *identity,
+                                 const char *undated_identity, PlayerStageSummary *summary) {
+    char contents[PLAYER_STAGE_RECORD_MAX_BYTES + 1u];
+    if (!stage_record_read(tree, contents)) return false;
+    size_t identity_length = strlen(identity);
+    if (strncmp(contents, identity, identity_length) != 0) {
+        identity_length = strlen(undated_identity);
+        if (strncmp(contents, undated_identity, identity_length) != 0) return false;
     }
     PlayerStageSummary parsed;
     memset(&parsed, 0, sizeof(parsed));
@@ -1244,11 +1281,31 @@ static bool stage_title_cancelled(const PlayerStageCallbacks *callbacks) {
            callbacks->is_cancelled(callbacks->userdata);
 }
 
+/* The saves of a game started without a package are in the staged tree itself (nk_launch.c puts
+ * its Memory Stick at <tree>/memstick). They go with the tree that takes its place, and no tree
+ * that holds any is ever discarded (#5614). */
+static bool stage_has_saves(const char *tree) {
+    char stick[PLAYER_STAGE_PATH_MAX];
+    return !stage_title_join(stick, sizeof(stick), tree, "memstick") ||
+           !nk_platform_path_missing(stick);
+}
+
+/* False when the saves are still in `from`: they could not be moved, or `to` has some too. */
+static bool stage_move_saves(const char *from, const char *to) {
+    char old_stick[PLAYER_STAGE_PATH_MAX];
+    char new_stick[PLAYER_STAGE_PATH_MAX];
+    if (!stage_has_saves(from)) return true;
+    return stage_title_join(old_stick, sizeof(old_stick), from, "memstick") &&
+           stage_title_join(new_stick, sizeof(new_stick), to, "memstick") &&
+           stage_rename_directory(old_stick, new_stick);
+}
+
 /* Discards a transaction tree, its staging record first: a discard that stops
  * part way (a file another program holds) then leaves a tree that no later
  * staging takes for a complete one. */
 static bool stage_tree_discard(const char *tree) {
     char record_path[PLAYER_STAGE_PATH_MAX];
+    if (stage_has_saves(tree)) return false;
     if (stage_title_join(record_path, sizeof(record_path), tree,
                          PLAYER_STAGE_RECORD_RELATIVE)) {
         nk_remove_utf8(record_path);
@@ -1357,7 +1414,11 @@ NkResult player_stage_title(const PlayerStageTitleRequest *request,
         return NK_ERROR_FILE_NOT_FOUND;
     }
     char identity[PLAYER_STAGE_RECORD_MAX_BYTES / 2u];
-    if (!stage_record_identity(request, iso_size, identity, sizeof(identity))) {
+    char undated_identity[PLAYER_STAGE_RECORD_MAX_BYTES / 2u];
+    char image_time[PLAYER_STAGE_TIME_LINE_MAX];
+    stage_image_time_line(request->iso_path, image_time);
+    if (!stage_record_identity(request, iso_size, image_time, identity, sizeof(identity)) ||
+        !stage_record_identity(request, iso_size, "", undated_identity, sizeof(undated_identity))) {
         stage_title_message(message, message_size, "%s",
             "[STAGE_REQUEST_INVALID] This game's setup details are too large to record. Add the disc again from the library.");
         return NK_ERROR_GENERIC;
@@ -1385,19 +1446,27 @@ NkResult player_stage_title(const PlayerStageTitleRequest *request,
      * games/<disc>: the previous tree waits in .retired and, when the new one
      * was complete, the new tree with its staging record in .staging. Put one
      * of them back before anything is discarded: the new tree when its record
-     * matches this request, otherwise the previous tree. */
+     * matches this request, otherwise the previous tree. The saves are in one
+     * of the two and go with the one that is put back; with neither, a
+     * leftover that holds saves is put back for them alone. */
     if (!nk_platform_dir_exists(paths.final_root) &&
         !nk_platform_file_exists(paths.final_root)) {
         PlayerStageSummary recovered;
         const char *survivor = NULL;
         if (nk_platform_dir_exists(paths.staging_root) &&
-            stage_record_matches(paths.staging_root, identity, &recovered) &&
+            stage_record_matches(paths.staging_root, identity, undated_identity, &recovered) &&
             !stage_tree_missing_entry(paths.staging_root, request)) {
             survivor = paths.staging_root;
         } else if (nk_platform_dir_exists(paths.retired_root)) {
             survivor = paths.retired_root;
+        } else if (nk_platform_dir_exists(paths.staging_root) &&
+                   stage_has_saves(paths.staging_root)) {
+            survivor = paths.staging_root;
         }
-        if (survivor && !stage_rename_directory(survivor, paths.final_root)) {
+        const char *other = survivor == paths.staging_root ? paths.retired_root
+                                                           : paths.staging_root;
+        if (survivor && (!stage_move_saves(other, survivor) ||
+                         !stage_rename_directory(survivor, paths.final_root))) {
             stage_title_message(message, message_size, "%s",
                 "[STAGE_CLEANUP_BLOCKED] An unfinished earlier setup of this game could not be put back in place. Close any program that is using the game's folder, then try again.");
             return stage_title_fail(&lock, NULL, summary, NK_ERROR_IO);
@@ -1406,16 +1475,25 @@ NkResult player_stage_title(const PlayerStageTitleRequest *request,
 
     bool replace_existing = false;
     if (nk_platform_dir_exists(paths.final_root)) {
-        if (stage_record_matches(paths.final_root, identity, summary) &&
+        if (stage_record_matches(paths.final_root, identity, undated_identity, summary) &&
             !stage_tree_missing_entry(paths.final_root, request)) {
             /* The complete tree is in place, so a leftover beside it is only
              * tidied up here; one that cannot go yet blocks nothing and is
              * tried again by the next staging. */
-            if (nk_platform_dir_exists(paths.staging_root)) {
-                (void)stage_tree_discard(paths.staging_root);
-            }
-            if (nk_platform_dir_exists(paths.retired_root)) {
-                (void)stage_tree_discard(paths.retired_root);
+            const char *const leftovers[] = {paths.staging_root, paths.retired_root};
+            for (size_t i = 0; i < sizeof(leftovers) / sizeof(leftovers[0]); i++) {
+                if (!nk_platform_dir_exists(leftovers[i])) continue;
+                if (stage_move_saves(leftovers[i], paths.final_root)) {
+                    (void)stage_tree_discard(leftovers[i]);
+                } else if (stage_has_saves(paths.final_root)) {
+                    fprintf(stderr, "[STAGE] SAVES_KEPT: %s has saves too and is kept\n",
+                            leftovers[i]);
+                } else {
+                    /* The game would start without them. */
+                    stage_title_message(message, message_size, "%s",
+                        "[STAGE_CLEANUP_BLOCKED] An earlier setup of this game couldn't be removed. Close any program that uses the game's folder, then try again.");
+                    return stage_title_fail(&lock, NULL, summary, NK_ERROR_IO);
+                }
             }
             snprintf(prepared_root, prepared_root_size, "%s", paths.final_root);
             if (outcome) *outcome = PLAYER_STAGE_TITLE_REUSED;
@@ -1437,11 +1515,13 @@ NkResult player_stage_title(const PlayerStageTitleRequest *request,
      * reached here only while games/<disc> exists (the recovery above put it
      * back otherwise), so the last complete tree is never the one discarded. */
     if ((nk_platform_dir_exists(paths.staging_root) &&
-         !stage_tree_discard(paths.staging_root)) ||
+         (!stage_move_saves(paths.staging_root, paths.final_root) ||
+          !stage_tree_discard(paths.staging_root))) ||
         (nk_platform_dir_exists(paths.retired_root) &&
-         !stage_tree_discard(paths.retired_root))) {
+         (!stage_move_saves(paths.retired_root, paths.final_root) ||
+          !stage_tree_discard(paths.retired_root)))) {
         stage_title_message(message, message_size, "%s",
-            "[STAGE_CLEANUP_BLOCKED] An unfinished earlier setup of this game could not be cleared. Close any program that is using the game's folder, then try again.");
+            "[STAGE_CLEANUP_BLOCKED] An earlier setup of this game couldn't be removed. Close any program that uses the game's folder, then try again.");
         return stage_title_fail(&lock, NULL, summary, NK_ERROR_IO);
     }
 
@@ -1488,11 +1568,20 @@ NkResult player_stage_title(const PlayerStageTitleRequest *request,
     if (replace_existing &&
         !stage_rename_directory(paths.final_root, paths.retired_root)) {
         stage_title_message(message, message_size, "%s",
-            "[STAGE_PROMOTE_FAILED] An older copy of this game's files could not be replaced. Close any program that is using the game's folder, then try again.");
+            "[STAGE_PROMOTE_FAILED] This game's old files couldn't be replaced. Close any program that uses the game's folder, then try again.");
+        return stage_title_fail(&lock, paths.staging_root, summary, NK_ERROR_IO);
+    }
+    /* Its saves go into the new tree before that takes its place, so games/<disc>
+     * never exists without them: a stop here leaves no games/<disc>, and the
+     * next setup puts the two together. */
+    if (replace_existing && !stage_move_saves(paths.retired_root, paths.staging_root)) {
+        (void)stage_rename_directory(paths.retired_root, paths.final_root);
+        stage_title_message(message, message_size, "%s",
+            "[STAGE_PROMOTE_FAILED] This game's old files couldn't be replaced. Close any program that uses the game's folder, then try again.");
         return stage_title_fail(&lock, paths.staging_root, summary, NK_ERROR_IO);
     }
     if (!stage_rename_directory(paths.staging_root, paths.final_root)) {
-        if (replace_existing) {
+        if (replace_existing && stage_move_saves(paths.staging_root, paths.retired_root)) {
             (void)stage_rename_directory(paths.retired_root, paths.final_root);
         }
         stage_title_message(message, message_size, "%s",
