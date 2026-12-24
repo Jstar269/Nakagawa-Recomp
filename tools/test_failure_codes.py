@@ -1210,11 +1210,13 @@ def _named_stops(text: str) -> list[tuple[str, bool]]:
             continue
         close = re.compile(r"^\}", re.M).search(code, line.end())
         rest = code[line.end():close.start() if close else len(code)]
-        end = _RUN_END_OR_RETURN.search(rest)
+        # The words of a string end nothing.
+        plain = _C_COMMENT_OR_LITERAL.sub(lambda m: " " * len(m[0]), rest)
+        end = _RUN_END_OR_RETURN.search(plain)
         if end is None or end[0] == "return":
             continue
         # A fatal flow ends the run after the function's return: the event may follow it.
-        after = re.compile(r"\breturn\b").search(rest, end.end())
+        after = re.compile(r"\breturn\b").search(plain, end.end())
         limit = end.end() if "flow_kind" not in end[0] else after.start() if after else len(rest)
         event = _STOP_EVENT.search(rest, 0, limit) is not None
         found = [name[1] or name[2]]
@@ -1295,6 +1297,7 @@ class NamedStopEventTests(unittest.TestCase):
         self.assertEqual(stops(line + "exit(1);\n" + record), [("NEW_STOP", False)])
         self.assertEqual(stops(line + "/* " + record.strip() + " */ exit(1);"), [("NEW_STOP", False)])
         self.assertEqual(stops(line + "return;"), [])   # an error the game gets back
+        self.assertEqual(stops(line + 'puts("no return here");\nexit(1);'), [("NEW_STOP", False)])
         self.assertEqual(stops("#ifdef SR_X_SELFTEST\n" + line + "#endif\nexit(1);"), [])
         named = ('static void g(const char *code) {\n'
                  'fprintf(stderr, "SEMANTIC_BOUNDARY: %s; x\\n", code);\nexit(1);\n}\n'
