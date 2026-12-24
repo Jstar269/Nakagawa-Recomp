@@ -1489,7 +1489,7 @@ NkResult player_stage_title(const PlayerStageTitleRequest *request,
                 } else {
                     /* The game would start without them. */
                     stage_title_message(message, message_size, "%s",
-                        "[STAGE_CLEANUP_BLOCKED] An unfinished earlier setup of this game could not be cleared. Close any program that is using the game's folder, then try again.");
+                        "[STAGE_CLEANUP_BLOCKED] An earlier setup of this game couldn't be removed. Close any program that uses the game's folder, then try again.");
                     return stage_title_fail(&lock, NULL, summary, NK_ERROR_IO);
                 }
             }
@@ -1519,7 +1519,7 @@ NkResult player_stage_title(const PlayerStageTitleRequest *request,
          (!stage_move_saves(paths.retired_root, paths.final_root) ||
           !stage_tree_discard(paths.retired_root)))) {
         stage_title_message(message, message_size, "%s",
-            "[STAGE_CLEANUP_BLOCKED] An unfinished earlier setup of this game could not be cleared. Close any program that is using the game's folder, then try again.");
+            "[STAGE_CLEANUP_BLOCKED] An earlier setup of this game couldn't be removed. Close any program that uses the game's folder, then try again.");
         return stage_title_fail(&lock, NULL, summary, NK_ERROR_IO);
     }
 
@@ -1566,7 +1566,7 @@ NkResult player_stage_title(const PlayerStageTitleRequest *request,
     if (replace_existing &&
         !stage_rename_directory(paths.final_root, paths.retired_root)) {
         stage_title_message(message, message_size, "%s",
-            "[STAGE_PROMOTE_FAILED] An older copy of this game's files could not be replaced. Close any program that is using the game's folder, then try again.");
+            "[STAGE_PROMOTE_FAILED] This game's old files couldn't be replaced. Close any program that uses the game's folder, then try again.");
         return stage_title_fail(&lock, paths.staging_root, summary, NK_ERROR_IO);
     }
     /* Its saves go into the new tree before that takes its place, so games/<disc>
@@ -1575,7 +1575,7 @@ NkResult player_stage_title(const PlayerStageTitleRequest *request,
     if (replace_existing && !stage_move_saves(paths.retired_root, paths.staging_root)) {
         (void)stage_rename_directory(paths.retired_root, paths.final_root);
         stage_title_message(message, message_size, "%s",
-            "[STAGE_PROMOTE_FAILED] An older copy of this game's files could not be replaced. Close any program that is using the game's folder, then try again.");
+            "[STAGE_PROMOTE_FAILED] This game's old files couldn't be replaced. Close any program that uses the game's folder, then try again.");
         return stage_title_fail(&lock, paths.staging_root, summary, NK_ERROR_IO);
     }
     if (!stage_rename_directory(paths.staging_root, paths.final_root)) {
