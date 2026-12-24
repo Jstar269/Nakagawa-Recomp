@@ -10863,7 +10863,7 @@ static void test_rebuild_package_choice(PlayerApp *app, const char *user_root, c
     memset(queue, 0, sizeof(*queue));
     queue->active = true;
     queue->count = MAX_LIBRARY_GAMES - 1;
-    assert(!player_app_rebuild_packages(app, game->disc_id));
+    assert(!player_app_rebuild_packages(app, game->disc_id, game->iso_path));
     assert(queue->count == MAX_LIBRARY_GAMES - 1 && !queue_file_exists(app));
     assert(app->active_view == VIEW_ERROR && strstr(app->last_error.message, "queue is full"));
     memset(queue, 0, sizeof(*queue));
@@ -10871,13 +10871,14 @@ static void test_rebuild_package_choice(PlayerApp *app, const char *user_root, c
     app->last_error.error_code[0] = '\0';
 
     /* The bulk choice expands only the two games in the count. */
-    assert(player_app_rebuild_packages(app, NULL));
+    assert(player_app_rebuild_packages(app, NULL, NULL));
     assert(queue->count == 3 && "bulk choice adds just the other old package");
-    assert(!player_app_rebuild_packages(app, NULL) && queue->count == 3);
+    assert(!player_app_rebuild_packages(app, NULL, NULL) && queue->count == 3);
     for (int i = 0; i < 3; ++i) assert(player_app_build_queue_edit(app, 0, 0));
 
     assert(!player_app_request_play(app, 0) && player_app_rebuild_reminder_visible(app));
-    assert(player_app_rebuild_packages(app, app->outdated.reminder_game.disc_id));
+    assert(player_app_rebuild_packages(app, app->outdated.reminder_game.disc_id,
+                                       app->outdated.reminder_game.iso_path));
     assert(!player_app_rebuild_reminder_visible(app));
     assert(queue->count == 2 && "one choice queues both old packages");
     assert(queue->entries[0].pinned && !queue->entries[0].variant[0]);
@@ -11153,7 +11154,7 @@ static void test_outdated_judges_the_selected_package(PlayerApp *app, const char
     g_fixture_build_identity = NULL;
     player_app_runtime_package_cache_invalidate(app);
     scan_outdated(app, "9.9.9-test");
-    assert(player_app_rebuild_packages(app, game->disc_id));
+    assert(player_app_rebuild_packages(app, game->disc_id, game->iso_path));
     PlayerRebuildQueue *queue = &app->rebuild_queue;
     assert(queue->count == 2 && !queue->entries[0].variant[0] &&
            strcmp(queue->entries[1].variant, ace) == 0);
@@ -11510,6 +11511,135 @@ static void test_rebuild_now_keeps_its_image(PlayerApp *app, const char *user_ro
     memset(&app->games[second], 0, sizeof(app->games[second]));
     app->outdated.played_anyway_count = 0;
     assert(nk_remove_utf8(second_iso) == 0);
+}
+
+/* #5911: Rebuild all old versions, for two images that share ULUS99998. From the second card's
+   page it builds from the second image, though the first card's file is gone, and each card
+   says only of its own disc that it is missing. From the library each package is queued once,
+   from the image it was built from. Failing before: the queue held no image, so it built from
+   games[0], or skipped the game for games[0]'s missing disc. */
+static void test_rebuild_packages_keeps_its_image(PlayerApp *app, const char *user_root,
+                                                  const char *source_media_json,
+                                                  const NkPackageBuildIdentity *older) {
+    static const char disc[] = "ULUS99998";
+    char sep = nk_platform_path_separator();
+    char queue_path[MAX_PATH_LEN], isos[2][NATIVE_TEST_PATH_MAX + 128];
+    PlayerRebuildQueue *queue = &app->rebuild_queue;
+    PlayerRebuildCard card;
+    /* Only the two cards of the disc ID: the fixture's other games are older builds too. */
+    const GameRecord saved = app->games[0], saved_second = app->games[1];
+    const int saved_count = app->game_count, second = 1;
+    assert(!queue->active && !app->build_session.is_building);
+    assert(player_app_rebuild_queue_path(app, queue_path, sizeof(queue_path)));
+    app->games[second] = app->games[0];
+    app->game_count = second + 1;
+    for (int i = 0; i < 2; i++) {
+        GameRecord *game = &app->games[i ? second : 0];
+        int n = snprintf(isos[i], sizeof(isos[i]), "%s%cshared-id-all-%d.iso", user_root, sep, i);
+        assert(n > 0 && (size_t)n < sizeof(game->iso_path));
+        write_player_package_preflight_iso(isos[i], disc, "Rebuild fixture", true);
+        memcpy(game->iso_path, isos[i], (size_t)n + 1u);
+        game->iso_size_bytes = (uint64_t)nk_platform_get_file_size(isos[i]);
+        game->content_sha1[0] = '\0';
+    }
+    g_fixture_build_identity = older;
+    write_runtime_package_fixture_with_source_media(
+        user_root, disc, saved.title_id, SR_CPUSTATE_ABI_VERSION, "experimental-ulus99998.exe",
+        FIXTURE_SHA256, NULL, source_media_json);
+    g_fixture_build_identity = NULL;
+    player_app_runtime_package_cache_invalidate(app);
+    memset(&app->prerequisites, 0, sizeof(app->prerequisites));
+    app->active_view = VIEW_LIBRARY;
+    app->last_error.error_code[0] = '\0';
+
+    /* The library, with both discs there and both the package's: the first card's, once. */
+    scan_outdated(app, "9.9.9-test");
+    assert(player_app_rebuild_packages(app, NULL, NULL));
+    assert(queue->count == 1 && player_app_build_queue_entry_game(app, 0) == 0);
+    /* A page's own request that waits keeps its image. */
+    memset(queue, 0, sizeof(*queue));
+    assert(player_app_build_queue_add(app, second));
+    assert(player_app_rebuild_packages(app, NULL, NULL));
+    assert(queue->count == 1 && queue->entries[0].pinned &&
+           player_app_build_queue_entry_game(app, 0) == second);
+    /* The first card's disc holds another executable: the package was built from the second. */
+    memset(queue, 0, sizeof(*queue));
+    write_player_package_preflight_iso(isos[0], disc, "Rebuild fixture", false);
+    assert(player_app_rebuild_packages(app, NULL, NULL));
+    assert(queue->count == 1 && player_app_build_queue_entry_game(app, 0) == second);
+    memset(queue, 0, sizeof(*queue));
+    assert(player_app_rebuild_all(app));
+    assert(queue->count == 1 && player_app_build_queue_entry_game(app, 0) == second);
+    printf("[PLAYER_STATE_TEST] Rebuild all takes the image the package was built from, once PASS\n");
+
+    /* The package's own disc is gone (the first card's) and the other is another image: it is
+       not used. The queue skips the game, and only the first card says its disc is missing. */
+    assert(nk_remove_utf8(isos[0]) == 0);
+    write_player_package_preflight_iso(isos[1], disc, "Rebuild fixture", false);
+    memset(queue, 0, sizeof(*queue));
+    scan_outdated(app, "9.9.9-test");
+    assert(player_app_rebuild_card(app, &app->games[0], &card) &&
+           strcmp(card.word, "Disc missing") == 0);
+    assert(player_app_rebuild_card(app, &app->games[second], &card) &&
+           strcmp(card.word, "Older build") == 0 && card.can_rebuild);
+    assert(player_app_rebuild_packages(app, NULL, NULL));
+    assert(queue->count == 1 && player_app_build_queue_entry_game(app, 0) == 0);
+    player_app_rebuild_queue_step(app);
+    assert(!app->build_session.is_building && queue->entries[0].state == PLAYER_REBUILD_NO_DISC);
+    assert(player_app_rebuild_card(app, &app->games[0], &card) &&
+           strcmp(card.word, "Disc missing") == 0);
+    assert(player_app_rebuild_card(app, &app->games[second], &card) &&
+           strcmp(card.word, "Older build") == 0 && card.can_rebuild);
+    /* The same scan again: the second card's disc does not bring the skipped one back. */
+    scan_outdated(app, "9.9.9-test");
+    assert(queue->count == 1 && queue->entries[0].state == PLAYER_REBUILD_NO_DISC);
+    /* The library knows the two files as one image: the one that is there is used. */
+    memset(queue, 0, sizeof(*queue));
+    snprintf(app->games[0].content_sha1, sizeof(app->games[0].content_sha1),
+             "0123456789012345678901234567890123456789");
+    memcpy(app->games[second].content_sha1, app->games[0].content_sha1,
+           sizeof(app->games[0].content_sha1));
+    assert(player_app_rebuild_packages(app, NULL, NULL));
+    assert(queue->count == 1 && player_app_build_queue_entry_game(app, 0) == second);
+    printf("[PLAYER_STATE_TEST] a missing disc is replaced only by the same image PASS\n");
+
+    /* The second card's page, with the first card's file still gone. */
+    memset(queue, 0, sizeof(*queue));
+    write_player_package_preflight_iso(isos[1], disc, "Rebuild fixture", true);
+    app->games[0].content_sha1[0] = app->games[second].content_sha1[0] = '\0';
+    assert(player_app_rebuild_packages(app, disc, app->games[second].iso_path));
+    assert(queue->count == 1 && player_app_build_queue_entry_game(app, 0) == second);
+    /* While the first card's game runs, the second card's build waits: one package. */
+    app->is_game_running = true;
+    snprintf(app->launch_session.disc_id, sizeof(app->launch_session.disc_id), "%s", disc);
+    snprintf(app->running_iso_path, sizeof(app->running_iso_path), "%s",
+             app->games[0].iso_path);
+    player_app_rebuild_queue_step(app);
+    assert(!app->build_session.is_building && queue->entries[0].state == PLAYER_REBUILD_PENDING);
+    app->is_game_running = false;
+    app->launch_session.disc_id[0] = '\0';
+    app->running_iso_path[0] = '\0';
+    nk_ps_set_env("NAKAGAWA_TEST_PACKAGE_REBUILD_MODE", "success");
+    nk_ps_set_env("NAKAGAWA_TEST_PACKAGE_REBUILD_ISO_PATH", isos[1]);
+    player_app_rebuild_queue_step(app);
+    assert(app->build_session.is_building && player_app_rebuild_queue_owns_build(app));
+    assert(strcmp(app->build_session.iso_path, isos[1]) == 0);
+    poll_player_package_build_to_terminal(app);
+    assert(app->build_session.is_complete && !app->build_session.is_failed);
+    player_app_rebuild_queue_build_checked(app, true);
+    assert(queue->entries[0].state == PLAYER_REBUILD_DONE && !queue->active);
+    /* One package: neither card is an older build now. */
+    assert(!player_app_game_is_outdated(app, &app->games[0]) &&
+           !player_app_game_is_outdated(app, &app->games[second]));
+    nk_ps_set_env("NAKAGAWA_TEST_PACKAGE_REBUILD_ISO_PATH", NULL);
+    printf("[PLAYER_STATE_TEST] Rebuild all old versions builds from its own card's image PASS\n");
+
+    reset_build_queue(app, queue_path);
+    app->games[0] = saved;
+    app->games[1] = saved_second;
+    app->game_count = saved_count;
+    player_app_runtime_package_cache_invalidate(app);
+    assert(nk_remove_utf8(isos[1]) == 0);
 }
 
 static void test_remove_tools_between_queued_builds(PlayerApp *app, const char *user_root) {
@@ -12288,6 +12418,7 @@ static void test_outdated_packages_rebuild(PlayerApp *app, const char *user_root
     test_queue_retry_tools_waits_for_running_build(app);
     test_remove_tools_between_queued_builds(app, user_root);
     test_rebuild_now_keeps_its_image(app, user_root, source_media_json, &older);
+    test_rebuild_packages_keeps_its_image(app, user_root, source_media_json, &older);
 
     app->game_count = 1;
     memset(&app->outdated, 0, sizeof(app->outdated));
@@ -16696,6 +16827,53 @@ static void test_error_card_names_its_own_image(void) {
     assert(player_app_error_subject_index(app, &app->last_error) == -1);
     free(app);
     printf("[PLAYER_STATE_TEST] an error card names its own image PASS\n");
+}
+
+/* #5911: a game and its fan translation share a disc ID. The one that is played starts and
+ * runs; the other does neither, but its package and saves are the same ones, so what is
+ * refused while a game runs is refused for both.
+ *
+ * Failing before: both cards said Starting, then Running, by the disc ID alone. */
+static void test_only_the_played_image_runs(void) {
+    printf("[PLAYER_STATE_TEST] Subtest: only the played image starts and runs\n");
+    PlayerApp *app = (PlayerApp *)calloc(1, sizeof(PlayerApp));
+    assert(app != NULL);
+    nk_library_init(&app->library);
+    app->game_count = 3;
+    for (int i = 0; i < 3; ++i) {
+        snprintf(app->games[i].disc_id, sizeof(app->games[i].disc_id), "%s",
+                 i < 2 ? "TEST00071" : "TEST00072");
+        snprintf(app->games[i].iso_path, sizeof(app->games[i].iso_path), "image-%d.iso", i);
+        assert(!player_app_game_is_starting(app, i) && !player_app_game_is_running(app, i) &&
+               !player_app_other_image_is_live(app, i));
+        assert(player_app_removal_blocker(app, i) == NULL);
+    }
+    /* The launch worker, the game without its window, then the game with it. */
+    for (int step = 0; step < 3; ++step) {
+        app->launch_pending = step == 0;
+        app->is_game_running = step > 0;
+        app->child_window_ready = step == 2;
+        snprintf(app->launch_pending_disc_id, sizeof(app->launch_pending_disc_id), "%s",
+                 step == 0 ? "TEST00071" : "");
+        snprintf(app->launch_pending_iso_path, sizeof(app->launch_pending_iso_path), "%s",
+                 step == 0 ? "image-1.iso" : "");
+        snprintf(app->launch_session.disc_id, sizeof(app->launch_session.disc_id), "%s",
+                 step == 0 ? "" : "TEST00071");
+        snprintf(app->running_iso_path, sizeof(app->running_iso_path), "%s",
+                 step == 0 ? "" : "image-1.iso");
+        for (int i = 0; i < 3; ++i) {
+            assert(player_app_game_is_starting(app, i) == (i == 1 && step < 2));
+            assert(player_app_game_is_running(app, i) == (i == 1 && step == 2));
+            assert(player_app_other_image_is_live(app, i) == (i == 0));
+            assert(player_app_removal_blocker(app, i) != NULL);
+        }
+    }
+    /* A game whose file moved while it runs is still the only card with its disc ID. */
+    snprintf(app->games[0].disc_id, sizeof(app->games[0].disc_id), "TEST00073");
+    snprintf(app->games[1].iso_path, sizeof(app->games[1].iso_path), "moved.iso");
+    assert(player_app_game_is_running(app, 1) && !player_app_other_image_is_live(app, 1));
+    free(app);
+    printf("[PLAYER_STATE_TEST] only the played image starts and runs PASS\n");
 }
 
 /* Audit 2026-11-17: the boot-event file was deleted with the narrow remove(), which
@@ -26538,6 +26716,67 @@ static void test_play_mode_title_page(void) {
     free(app);
 }
 
+/* #5911: the play mode is kept by disc ID, so both cards of a game and its fan translation
+ * start the package it selects, at once and whichever page it was changed on.
+ *
+ * Failing before: only the card the change named was given the other package. */
+static void test_play_mode_reaches_every_card_of_the_disc(void) {
+    static const char disc[] = "TEST92011", timing[] = "shared-60hz", cull[] = "shared-cull";
+    char cache_root[512], root[700];
+    assert(nk_platform_get_path(NK_PATH_CACHE, cache_root, sizeof(cache_root)));
+    snprintf(root, sizeof(root), "%s%cplay_mode_shared_disc", cache_root,
+             nk_platform_path_separator());
+    PlayerApp *app = (PlayerApp *)calloc(1, sizeof(PlayerApp));
+    assert(app && strlen(root) < sizeof(app->runtime_root));
+    player_app_settings_init_default(&app->settings);
+    memcpy(app->runtime_root, root, strlen(root) + 1u);
+    write_ace_declaration_fixture(root, disc, "fixture-title", timing, false, 8, false);
+    write_ace_declaration_fixture(root, disc, "fixture-title", cull, true, 4, false);
+    app->game_count = 3;
+    for (int i = 0; i < 3; ++i) {
+        /* A game of its own stands between the two cards. */
+        snprintf(app->games[i].disc_id, sizeof(app->games[i].disc_id), "%s",
+                 i == 1 ? "TEST92012" : disc);
+        snprintf(app->games[i].title_id, sizeof(app->games[i].title_id), "fixture-title");
+        snprintf(app->games[i].iso_path, sizeof(app->games[i].iso_path), "image-%d.iso", i);
+    }
+    player_app_refresh_title_enhancements(app);
+#define SHARED_CARDS_ARE(expected)                                                         \
+    do {                                                                                   \
+        assert(strcmp(app->games[0].enhancement_package_id, (expected)) == 0);             \
+        assert(strcmp(app->games[2].enhancement_package_id, (expected)) == 0);             \
+        assert(app->games[1].enhancement_package_id[0] == '\0');                           \
+    } while (0)
+    SHARED_CARDS_ARE("");
+    app->selected_game_index = 2;
+    /* The second card's Play mode button, to Ace. */
+    while (player_app_title_play_mode(app, 2) != PLAYER_PLAY_ACE) {
+        player_app_cycle_title_play_mode(app, 2);
+    }
+    SHARED_CARDS_ARE(timing);
+    assert(app->request_package_status_retry); /* the open page's new package is looked at */
+    player_app_set_title_60hz(app, 0, false);
+    SHARED_CARDS_ARE("");
+    player_app_set_title_60hz(app, 2, true);
+    SHARED_CARDS_ARE(timing);
+    /* The Enhanced options page of the second card. */
+    player_app_open_title_enhanced(app, 2);
+    app->request_package_status_retry = false;
+    player_app_enhanced_page_set_part(app, PLAYER_PART_CULL, 0); /* On */
+    SHARED_CARDS_ARE("shared-60hz+shared-cull");
+    assert(app->request_package_status_retry);
+    player_app_enhanced_page_set_mode(app, 1); /* Authentic */
+    SHARED_CARDS_ARE("");
+    player_app_enhanced_page_set_mode(app, 3); /* Ace */
+    SHARED_CARDS_ARE("shared-60hz+shared-cull");
+    player_app_cycle_title_part(app, 0, PLAYER_PART_CULL); /* to Off */
+    SHARED_CARDS_ARE(timing);
+#undef SHARED_CARDS_ARE
+    free(app);
+    assert(test_remove_tree(root));
+    printf("[PLAYER_STATE_TEST] a play mode reaches every card of its disc PASS\n");
+}
+
 static void test_enhanced_package_variants(void) {
     char sep = nk_platform_path_separator();
     char cache_root[512], root[700], stock_dir[900], enhanced_dir[960];
@@ -33353,6 +33592,7 @@ int main(int argc, char **argv) {
     test_removal_says_when_the_card_stays();
     test_removal_without_a_library_file_deletes_nothing();
     test_error_card_names_its_own_image();
+    test_only_the_played_image_runs();
     test_boot_event_file_is_deleted_under_non_ascii_folder();
     test_user_identity_is_redacted_in_utf8();
     test_saves_back_up_restore_and_add();
@@ -33485,6 +33725,7 @@ int main(int argc, char **argv) {
     test_play_mode_texscale_settings();
     test_play_mode_depth_settings();
     test_play_mode_title_page();
+    test_play_mode_reaches_every_card_of_the_disc();
     /* Saves a library file under the cache root, so it runs only once that
      * root is the temporary one. */
     test_sample_entries_never_reach_library_json();

@@ -1240,6 +1240,34 @@ int player_app_find_built_game(const PlayerApp *app, const char *disc_id,
     return index;
 }
 
+bool player_app_game_is_starting(const PlayerApp *app, int index) {
+    if (!app || index < 0 || index >= app->game_count || !app->games[index].disc_id[0]) return false;
+    /* The disc ID first: the search for the image is only for the cards that have it. */
+    const char *disc_id = app->games[index].disc_id;
+    if (app->launch_pending && strcmp(app->launch_pending_disc_id, disc_id) == 0 &&
+        player_app_find_built_game(app, disc_id, app->launch_pending_iso_path) == index) return true;
+    return app->is_game_running && !app->child_window_ready &&
+           strcmp(app->launch_session.disc_id, disc_id) == 0 &&
+           player_app_find_built_game(app, disc_id, app->running_iso_path) == index;
+}
+
+bool player_app_game_is_running(const PlayerApp *app, int index) {
+    if (!app || index < 0 || index >= app->game_count || !app->games[index].disc_id[0]) return false;
+    const char *disc_id = app->games[index].disc_id;
+    return app->is_game_running && strcmp(app->launch_session.disc_id, disc_id) == 0 &&
+           !player_app_game_is_starting(app, index) &&
+           player_app_find_built_game(app, disc_id, app->running_iso_path) == index;
+}
+
+bool player_app_other_image_is_live(const PlayerApp *app, int index) {
+    if (!app || index < 0 || index >= app->game_count || !app->games[index].disc_id[0] ||
+        (!app->is_game_running && !app->launch_pending)) return false;
+    const char *disc_id = app->games[index].disc_id;
+    return ((app->launch_pending && strcmp(app->launch_pending_disc_id, disc_id) == 0) ||
+            (app->is_game_running && strcmp(app->launch_session.disc_id, disc_id) == 0)) &&
+           !player_app_game_is_starting(app, index) && !player_app_game_is_running(app, index);
+}
+
 int player_app_error_subject_index(const PlayerApp *app, const ErrorState *error) {
     if (!app || !error || !error->subject_disc_id[0]) return -1;
     return player_app_find_built_game(app, error->subject_disc_id, error->subject_iso_path);
@@ -3983,6 +4011,8 @@ static void player_app_choose_package_variant(GameRecord *game,
                                               bool logic_60, bool cull);
 static void player_outdated_remove(PlayerApp *app, const char *disc_id);
 static int player_rebuild_active_index(const PlayerRebuildQueue *queue);
+static uint64_t player_rebuild_image_key(const char *iso_path);
+static int player_rebuild_entry_game(const PlayerApp *app, const PlayerRebuildEntry *entry);
 
 static void player_app_select_package_variant(PlayerApp *app, int game_index) {
     GameRecord *game = &app->games[game_index];
@@ -4096,10 +4126,8 @@ void player_app_refresh_title_enhancements(PlayerApp *app) {
     }
 }
 
-/* After a change to what a title plays: read its package again (the title page is where a
-   user who just added or fixed it looks), re-select its variant, and have the other variant's
-   package checked. */
-static void player_app_title_play_changed(PlayerApp *app, int game_index) {
+/* player_app_title_play_changed for one card. */
+static void player_app_card_play_changed(PlayerApp *app, int game_index) {
     char user_root[NK_MAX_PATH];
     char shipped[NK_MAX_PATH];
     bool have_root = player_app_data_root(app, user_root, sizeof(user_root));
@@ -4110,6 +4138,20 @@ static void player_app_title_play_changed(PlayerApp *app, int game_index) {
                                         &app->title_enhancements[game_index]);
     player_app_select_package_variant(app, game_index);
     if (game_index == app->selected_game_index) app->request_package_status_retry = true;
+}
+
+/* After a change to what a title plays: read its package again (the title page is where a
+   user who just added or fixed it looks), re-select its variant, and have the other variant's
+   package checked. The choice is kept by disc ID, so every card with that disc ID (a retail
+   disc beside its fan translation) takes it at once (#5911). */
+static void player_app_title_play_changed(PlayerApp *app, int game_index) {
+    char key[PLAYER_DISC_ID_KEY_LEN], other[PLAYER_DISC_ID_KEY_LEN];
+    if (!player_disc_id_key(app->games[game_index].disc_id, key)) return;
+    for (int i = 0; i < app->game_count && i < MAX_LIBRARY_GAMES; i++) {
+        if (player_disc_id_key(app->games[i].disc_id, other) && strcmp(key, other) == 0) {
+            player_app_card_play_changed(app, i);
+        }
+    }
 }
 
 void player_app_set_title_60hz(PlayerApp *app, int game_index, bool on) {
@@ -19716,21 +19758,39 @@ static const PlayerOutdatedTitle *player_outdated_find(const PlayerApp *app,
         sizeof(app->outdated.titles[0]), player_outdated_compare);
 }
 
+/* The scan's title for one card. Cards that share a disc ID share the package, but each has
+   its own disc image, which can be missing while the other's is there (#5911). */
+static const PlayerOutdatedTitle *player_outdated_find_image(const PlayerApp *app,
+                                                             const char *disc_id,
+                                                             uint64_t image) {
+    const PlayerOutdatedTitle *found = player_outdated_find(app, disc_id);
+    if (!found) return NULL;
+    const PlayerOutdatedTitle *end = app->outdated.titles + app->outdated.count;
+    while (found > app->outdated.titles && strcmp(found[-1].disc_id, disc_id) == 0) found--;
+    for (const PlayerOutdatedTitle *t = found; t < end && strcmp(t->disc_id, disc_id) == 0; t++) {
+        if (t->image == image) return t;
+    }
+    return found;
+}
+
 static const PlayerOutdatedTitle *player_outdated_find_package(const PlayerApp *app,
                                                                const GameRecord *game) {
-    if (!game) return NULL;
-    const PlayerOutdatedTitle *title = player_outdated_find(app, game->disc_id);
+    if (!game || !player_outdated_find(app, game->disc_id)) return NULL;
+    const PlayerOutdatedTitle *title = player_outdated_find_image(
+        app, game->disc_id, player_rebuild_image_key(game->iso_path));
     return title && strcmp(title->variant, game->enhancement_package_id) == 0 ? title : NULL;
 }
 
+/* Every card of the disc ID: they share the package. */
 static void player_outdated_remove(PlayerApp *app, const char *disc_id) {
-    const PlayerOutdatedTitle *found = player_outdated_find(app, disc_id);
-    if (!found) return;
-    size_t index = (size_t)(found - app->outdated.titles);
-    size_t after = (size_t)app->outdated.count - index - 1u;
-    memmove(&app->outdated.titles[index], &app->outdated.titles[index + 1u],
-            after * sizeof(app->outdated.titles[0]));
-    app->outdated.count--;
+    const PlayerOutdatedTitle *found;
+    while ((found = player_outdated_find(app, disc_id)) != NULL) {
+        size_t index = (size_t)(found - app->outdated.titles);
+        size_t after = (size_t)app->outdated.count - index - 1u;
+        memmove(&app->outdated.titles[index], &app->outdated.titles[index + 1u],
+                after * sizeof(app->outdated.titles[0]));
+        app->outdated.count--;
+    }
 }
 
 bool player_app_build_source_root(const PlayerApp *app, char *out, size_t out_size) {
@@ -19821,6 +19881,7 @@ bool player_app_outdated_scan_begin(PlayerApp *app, PlayerOutdatedScan *scan) {
         snprintf(packages->disc_id, sizeof(packages->disc_id), "%s", game->disc_id);
         snprintf(scan->iso_paths[scan->count], sizeof(scan->iso_paths[0]), "%s",
                  game->iso_path);
+        packages->image = player_rebuild_image_key(game->iso_path);
         /* The package PLAY starts and a rebuild builds (#4325). */
         snprintf(packages->variant, sizeof(packages->variant), "%s", game->enhancement_package_id);
         GameRecord candidate = {0};
@@ -19903,7 +19964,7 @@ void player_app_outdated_scan_finish(PlayerApp *app, const PlayerOutdatedScan *s
         /* The library may have changed while the worker read the packages. */
         if (!scan->outdated[i]) continue;
         const PlayerOutdatedTitle *title = &scan->packages[i];
-        int index = player_app_find_game_by_disc_id(app, title->disc_id);
+        int index = player_app_find_built_game(app, title->disc_id, scan->iso_paths[i]);
         if (index < 0 || strcmp(title->variant, app->games[index].enhancement_package_id) != 0) {
             continue;
         }
@@ -19918,10 +19979,14 @@ void player_app_outdated_scan_finish(PlayerApp *app, const PlayerOutdatedScan *s
     PlayerRebuildQueue *queue = &app->rebuild_queue;
     bool requeued = false;
     for (int i = queue->count - 1; i >= 0; i--) {
-        const PlayerOutdatedTitle *title =
-            player_outdated_find(app, queue->entries[i].disc_id);
-        if (queue->entries[i].state != PLAYER_REBUILD_NO_DISC || !title ||
-            title->disc_missing) continue;
+        if (queue->entries[i].state != PLAYER_REBUILD_NO_DISC) continue;
+        /* Its own image is back, not another one with the disc ID. */
+        int game = player_rebuild_entry_game(app, &queue->entries[i]);
+        const PlayerOutdatedTitle *title = player_outdated_find_image(
+            app, queue->entries[i].disc_id,
+            game >= 0 ? player_rebuild_image_key(app->games[game].iso_path)
+                      : queue->entries[i].image);
+        if (!title || title->disc_missing) continue;
         if (queue->active) {
             queue->entries[i].state = PLAYER_REBUILD_PENDING;
             requeued = true;
@@ -20021,6 +20086,44 @@ static int player_rebuild_entry_game(const PlayerApp *app, const PlayerRebuildEn
             player_rebuild_image_key(app->games[i].iso_path) == entry->image) return i;
     }
     return -1;
+}
+
+static bool player_game_image_there(const GameRecord *game) {
+    return game->iso_path[0] && nk_platform_file_exists(game->iso_path);
+}
+
+/* The card whose disc Rebuild all builds a package from, when no page asked: `first`, the
+   first card with the disc ID, unless several images share it (#5911). Then it is the image
+   the package was built from, by the executable and modules the package records; `first` when
+   the package does not say. When that image's file is gone, another card's is used only if it
+   is the same image. Reads the disc images, so never once a frame. */
+static int player_rebuild_package_card(const PlayerApp *app, int first, const char *variant) {
+    const char *disc_id = app->games[first].disc_id;
+    char root[NK_MAX_PATH];
+    if (player_app_count_games_with_disc_id(app, disc_id) < 2) return first;
+    bool have_root = player_outdated_package_root(app, root, sizeof(root));
+    bool recorded = false;
+    int gone = -1;
+    for (int i = first; i < app->game_count; i++) {
+        bool matches = false;
+        if (strcmp(app->games[i].disc_id, disc_id) != 0) continue;
+        if (!player_game_image_there(&app->games[i])) {
+            if (gone < 0) gone = i;
+        } else if (have_root && nk_title_manifest_aot_package_source_disc(
+                       root, disc_id, variant, app->games[i].iso_path, &matches)) {
+            if (matches) return i;
+            recorded = true;
+        }
+    }
+    /* No image that is there is the package's, so it was built from one that is gone. */
+    int from = recorded && gone >= 0 ? gone : first;
+    if (player_game_image_there(&app->games[from]) || !app->games[from].content_sha1[0]) return from;
+    for (int i = first; i < app->game_count; i++) {
+        if (strcmp(app->games[i].disc_id, disc_id) == 0 &&
+            strcmp(app->games[i].content_sha1, app->games[from].content_sha1) == 0 &&
+            player_game_image_there(&app->games[i])) return i;
+    }
+    return from;
 }
 
 static int player_rebuild_selected(const PlayerApp *app, const char *disc_id) {
@@ -20734,7 +20837,7 @@ bool player_app_rebuild_has_others(const PlayerApp *app, const char *disc_id) {
 
 /* Commit the whole choice or none of it. Never silently lose the last few
    packages of a large library when the queue is full. */
-bool player_app_rebuild_packages(PlayerApp *app, const char *disc_id) {
+bool player_app_rebuild_packages(PlayerApp *app, const char *disc_id, const char *iso_path) {
     if (!app) return false;
     PlayerRebuildQueue *next = malloc(sizeof(*next));
     if (!next) {
@@ -20750,7 +20853,8 @@ bool player_app_rebuild_packages(PlayerApp *app, const char *disc_id) {
     for (int i = 0; i < app->outdated.count; ++i) {
         const PlayerOutdatedTitle *title = &app->outdated.titles[i];
         if (disc_id && strcmp(title->disc_id, disc_id) != 0) continue;
-        int index = player_app_find_game_by_disc_id(app, title->disc_id);
+        int index = iso_path ? player_app_find_game_by_image(app, title->disc_id, iso_path)
+                             : player_app_find_game_by_disc_id(app, title->disc_id);
         if (index < 0 || !player_rebuild_disc_id_valid(title->disc_id) ||
             strcmp(title->variant, app->games[index].enhancement_package_id) != 0) continue;
         for (int j = 0; j <= title->other_count; ++j) {
@@ -20759,11 +20863,19 @@ bool player_app_rebuild_packages(PlayerApp *app, const char *disc_id) {
             if (!player_rebuild_target(app, index, variant, &target) ||
                 !player_app_selected_package_outdated(app, &target)) continue;
             int at = player_rebuild_find_count(next, next->count, title->disc_id, variant);
+            uint64_t image = iso_path ? player_rebuild_image_key(iso_path) : 0u;
             if (at >= 0) {
                 PlayerRebuildEntry *waiting = &next->entries[at];
                 if (waiting->state == PLAYER_REBUILD_ACTIVE ||
                     (waiting->state == PLAYER_REBUILD_PENDING && waiting->pinned)) continue;
+                /* A page already asked for this one, from its own image. */
+                if (!image && waiting->state == PLAYER_REBUILD_PENDING &&
+                    player_rebuild_entry_game(app, waiting) >= 0) image = waiting->image;
                 player_rebuild_queue_drop(next, at);
+            }
+            if (!image && player_app_count_games_with_disc_id(app, title->disc_id) > 1) {
+                image = player_rebuild_image_key(
+                    app->games[player_rebuild_package_card(app, index, variant)].iso_path);
             }
             if (next->count >= MAX_LIBRARY_GAMES) {
                 free(next);
@@ -20775,7 +20887,7 @@ bool player_app_rebuild_packages(PlayerApp *app, const char *disc_id) {
             entry->kind = PLAYER_QUEUE_REBUILD;
             entry->state = PLAYER_REBUILD_PENDING;
             entry->pinned = true;
-            entry->image = 0u;
+            entry->image = image;
             snprintf(entry->disc_id, sizeof(entry->disc_id), "%s", title->disc_id);
             snprintf(entry->variant, sizeof(entry->variant), "%s", variant);
             ++added;
@@ -20795,8 +20907,13 @@ bool player_app_rebuild_all(PlayerApp *app) {
     player_rebuild_queue_begin_run(app);
     int added = 0;
     for (int i = 0; i < app->outdated.count; i++) {
-        if (player_rebuild_queue_add(app, app->outdated.titles[i].disc_id, NULL,
-                                     PLAYER_QUEUE_REBUILD)) {
+        const PlayerOutdatedTitle *title = &app->outdated.titles[i];
+        const char *iso_path = NULL;
+        int first = player_app_find_game_by_disc_id(app, title->disc_id);
+        if (first >= 0 && player_app_count_games_with_disc_id(app, title->disc_id) > 1) {
+            iso_path = app->games[player_rebuild_package_card(app, first, title->variant)].iso_path;
+        }
+        if (player_rebuild_queue_add(app, title->disc_id, iso_path, PLAYER_QUEUE_REBUILD)) {
             added++;
         }
     }
@@ -21082,6 +21199,11 @@ bool player_app_rebuild_card(const PlayerApp *app, const GameRecord *game,
     out->fraction = -1.0f;
     if (!app || !game) return false;
     const PlayerRebuildEntry *entry = player_app_rebuild_entry(app, game);
+    if (entry && entry->state == PLAYER_REBUILD_NO_DISC) {
+        /* Skipped for the disc of another card with this disc ID, not for this one's. */
+        int skipped = player_rebuild_entry_game(app, entry);
+        if (skipped >= 0 && strcmp(app->games[skipped].iso_path, game->iso_path) != 0) entry = NULL;
+    }
     if (entry) {
         out->kind = entry->kind;
         out->queue_place = player_rebuild_run_place(app, game->disc_id, &out->queue_total);

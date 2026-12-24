@@ -1483,6 +1483,7 @@ NkUiTextBackend nk_ui_text_fixed(void);
 #define NK_UI_EN_ADAPTER_LIBRARY_WAIT_FOR_REBUILDS "You can play when its rebuilds finish."
 #define NK_UI_EN_ADAPTER_LIBRARY_REBUILDING "Rebuilding"
 #define NK_UI_EN_ADAPTER_LIBRARY_OTHER_REBUILD "Another version of this game is rebuilding."
+#define NK_UI_EN_ADAPTER_TITLE_OTHER_RUNNING "Another version of this game is running. Stop it to rebuild, remove or change this one."
 #define NK_UI_EN_ADAPTER_BADGE_SHOWCASE "Showcase demo"
 #define NK_UI_EN_ADAPTER_BADGE_TEST_PROGRAM "Test program"
 #define NK_UI_EN_ADAPTER_BADGE_YOUR_DISC "Your disc"

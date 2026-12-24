@@ -3655,11 +3655,13 @@ static void player_ui_nk_apply_action(PlayerRun *run, PlayerApp *app,
         PlayerUiRebuildOp op = (PlayerUiRebuildOp)action->primary;
         if (action->choice_index == 1) {
             if (op == PLAYER_UI_REBUILD_ALL) {
-                (void)player_app_rebuild_packages(app, NULL);
+                (void)player_app_rebuild_packages(app, NULL, NULL);
             } else if (op == PLAYER_UI_REBUILD_NOW && player_app_rebuild_reminder_visible(app)) {
-                (void)player_app_rebuild_packages(app, app->outdated.reminder_game.disc_id);
+                (void)player_app_rebuild_packages(app, app->outdated.reminder_game.disc_id,
+                                                   app->outdated.reminder_game.iso_path);
             } else if (op == PLAYER_UI_REBUILD_TITLE && action->title_index < (size_t)app->game_count) {
-                (void)player_app_rebuild_packages(app, app->games[action->title_index].disc_id);
+                (void)player_app_rebuild_packages(app, app->games[action->title_index].disc_id,
+                                                   app->games[action->title_index].iso_path);
             }
             return;
         }
@@ -5914,6 +5916,8 @@ static PlayerLaunchJob *player_launch_job_start(PlayerApp *app, int game_index,
     app->launch_pending = true;
     snprintf(app->launch_pending_disc_id, sizeof(app->launch_pending_disc_id), "%s",
              job->work.game.disc_id);
+    snprintf(app->launch_pending_iso_path, sizeof(app->launch_pending_iso_path), "%s",
+             job->work.game.iso_path);
     if (launcher_audio_closed) {
         player_launch_job_spawn(job, true);
     } else {
@@ -5936,6 +5940,7 @@ static PlayerLaunchJob *player_launch_job_poll(PlayerApp *app, PlayerLaunchJob *
                             "game started.\n", job->work.game.disc_id);
             app->launch_pending = false;
             app->launch_pending_disc_id[0] = '\0';
+            app->launch_pending_iso_path[0] = '\0';
             player_achievements_stop_channel(run);
             player_launch_work_release(&job->work);
             free(job);
@@ -5954,6 +5959,7 @@ static PlayerLaunchJob *player_launch_job_poll(PlayerApp *app, PlayerLaunchJob *
     if (job->thread) SDL_WaitThread(job->thread, NULL);
     app->launch_pending = false;
     app->launch_pending_disc_id[0] = '\0';
+    app->launch_pending_iso_path[0] = '\0';
     bool started = player_app_launch_finish(app, &job->work);
     if (!started) player_achievements_stop_channel(run);
     free(job);

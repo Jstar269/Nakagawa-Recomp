@@ -26,6 +26,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 from typing import Callable, Iterator, Sequence
 from urllib.parse import parse_qs, quote, urlsplit
 import zipfile
@@ -8396,6 +8397,54 @@ class NativePlayerUiTests(unittest.TestCase):
             self.assertNotIn("next_ui_cover_art ", unmatched_out)
             self.assertIn("next_ui_disc_icon index=2 width=1 height=1", unmatched_out)
 
+    def test_next_ui_demo_page_shows_no_removed_games_cover(self) -> None:
+        """#5911: a removed game's place in the list goes to the first demo, whose page asks for
+        no disc art of its own. Failing before: it showed the removed game's box art."""
+        with tempfile.TemporaryDirectory(prefix=".cover-demo-", dir=ROOT) as tmp:
+            scratch = Path(tmp)
+            iso_path = scratch / "cover.iso"
+            create_test_iso_with_executables(
+                iso_path, build_plain_mips_elf(), disc_id="TEST00043", title="Synthetic Cover Disc")
+            iso = iso_path.read_bytes()
+            sha1 = hashlib.sha1(iso).hexdigest()
+            disc_list = (
+                "<?xml version=\"1.0\"?>\n<datafile>\n"
+                "<header><name>Synthetic</name><version>1</version></header>\n"
+                "<game name=\"Synthetic Cover (USA)\">\n<serial>TEST-00043</serial>\n"
+                f"<rom name=\"cover.iso\" size=\"{len(iso)}\" crc=\"{zlib.crc32(iso):08x}\" "
+                f"sha1=\"{sha1}\"/>\n</game>\n</datafile>\n"
+            )
+            # Demos are found beside the executable, so this run has its own copy of it.
+            exe = scratch / PLAYER_EXE.name
+            shutil.copy2(PLAYER_EXE, exe)
+            for dll in PLAYER_EXE.parent.glob("*.dll"):
+                shutil.copy2(dll, scratch / dll.name)
+            demos = scratch / "demos"
+            (demos / "images").mkdir(parents=True)
+            source = b"synthetic demo executable"
+            for disc_id, title_id in (("TEST00007", "showcase-scene-v1"),
+                                      ("TEST00008", "showcase-breakout-v1")):
+                synthetic_art_iso(demos / "images" / f"{disc_id}.iso", source_executable=source)
+                synthetic_ready_package(demos, source, disc_id=disc_id, title_id=title_id)
+            with mock.patch.object(sys.modules[__name__], "PLAYER_EXE", exe):
+                run = self.next_ui_run(
+                    "library",
+                    ("WAIT_VIEW=experimental|unsupported|supported|error,15000", "WAIT_MS=100",
+                     "KEY_RETURN", "WAIT_MS=1500", "KEY_RETURN", "WAIT_MS=800",
+                     *("KEY_DOWN", "WAIT_MS=80") * 5, "KEY_RETURN", "WAIT_MS=200",
+                     "KEY_RIGHT", "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=400",
+                     "KEY_DOWN", "WAIT_MS=100", "KEY_LEFT", "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=400"),
+                    drop_bytes=("cover.iso", iso), disc_list=disc_list,
+                    settings={"download_cover_art": True}, cover_cache={f"{sha1}.png": png_pixel(9, 9, 9)},
+                )
+            pages = re.findall(r"next_ui_title_page disc=(\S+) cover=(\d) index=(\d+)",
+                               str(run["stdout"]))
+            shown = [page for page in pages if page[0] == "TEST00043" and page[1] == "1"]
+            self.assertTrue(shown, run["stdout"])
+            demo = [page for page in pages if page[2] == shown[-1][2] and page[0] != "TEST00043"]
+            self.assertTrue(demo, f"no demo opened in the removed game's place: {pages}")
+            self.assertEqual({page[1] for page in demo}, {"0"}, pages)
+
     def test_next_ui_cheats_switch_is_off_until_turned_on(self) -> None:
         """The Cheats switch (#2639) on Settings > Online and developer options: a run that
         does not touch it leaves "cheats" false, and turning it on saves true."""
@@ -12109,6 +12158,30 @@ class NativePlayerUiTests(unittest.TestCase):
         titled = [frame for frame in frames if frame["next_package"] != "-1"]
         self.assertTrue(titled, run["stdout"])
         return titled[-1]
+
+    def test_only_the_played_card_of_a_shared_disc_id_runs(self) -> None:
+        """#5911: a game and its fan translation share a disc ID. The one that is played says
+        Starting or Running; the other's page says why its buttons are off. Failing before: both
+        cards said it."""
+        for running, word in (("starting:SCAL00001", "Starting"), ("SCAL00001", "Running")):
+            with self.subTest(running=running):
+                run = self.next_ui_run(
+                    "library", ("WAIT_MS=300", self.SECOND_TILE, "MOUSE_DOWN", "MOUSE_UP",
+                                "WAIT_MS=400", "CLOSE", "CLOSE"),
+                    library_titles=2, library_first_disc_id="SCAL00001", wait_background=True,
+                    env_extra={"NK_UI_TEST_GAME_RUNNING": running,
+                               "NK_UI_TEST_MESSAGEBOX_FAIL": "1"})
+                out = str(run["stdout"])
+                words = {index: re.findall(rf"next_ui_library_status index={index} status=(.+)", out)
+                         for index in (0, 1)}
+                self.assertIn(word, words[0], out)
+                self.assertTrue(words[1], out)
+                self.assertFalse({"Starting", "Running"} & set(words[1]), words)
+                pages = re.findall(r"next_ui_title_page disc=SCAL00001 cover=0 index=(\d) detail=(.*)", out)
+                self.assertTrue(pages, out)
+                self.assertEqual(pages[-1], (
+                    "1", "Another version of this game is running. Stop it to rebuild, remove or "
+                         "change this one."))
 
     # The "library" view's tiles at 1280x720: TEST00005, then TEST00006.
     FIRST_TILE = "MOUSE_MOVE=175,260"

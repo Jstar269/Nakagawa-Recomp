@@ -4794,13 +4794,8 @@ static PlayerUiPrimaryAction player_ui_fill_title(PlayerUiNk *player,
     reason = player_app_runtime_package_reason(app, game);
     /* This title is the game being started or the one that runs now. A game
        whose window is not up yet is still starting. */
-    starting = game->disc_id[0] != '\0' &&
-        ((app->launch_pending &&
-          strcmp(app->launch_pending_disc_id, game->disc_id) == 0) ||
-         (app->is_game_running && !app->child_window_ready &&
-          strcmp(app->launch_session.disc_id, game->disc_id) == 0));
-    running = !starting && game->disc_id[0] != '\0' && app->is_game_running &&
-              strcmp(app->launch_session.disc_id, game->disc_id) == 0;
+    starting = player_app_game_is_starting(app, index);
+    running = player_app_game_is_running(app, index);
     player_library_status_text(package_ready, checking, check_failed,
                                game->assets_staged,
                                game->extracted_asset_count, reason,
@@ -4942,6 +4937,11 @@ static PlayerUiPrimaryAction player_ui_fill_title(PlayerUiNk *player,
         out->library_status_detail = n > 0 && (size_t)n < sizeof(player->status_text[index])
             ? player->status_text[index] : game->last_startup_stop;
     }
+    /* The other card's game uses this one's package and saves, which is why the buttons that
+       change them are off here too. */
+    if (on_title_page && player_app_other_image_is_live(app, index)) {
+        out->library_status_detail = NK_UI_STR(ADAPTER_TITLE_OTHER_RUNNING);
+    }
     out->art_kind = player_ui_art_kind(game);
     /* The showcase packages beside the player are the demos under TEST THIS
        PC. The --demo fixtures are the project's test programs, not a disc the
@@ -4970,6 +4970,7 @@ static PlayerUiPrimaryAction player_ui_fill_title(PlayerUiNk *player,
        (player_ui_title_art), not for every title in the library. */
     out->icon = NULL;
     out->picture = NULL;
+    out->cover = NULL;
 #ifdef NK_PLAYER_UI_REGRESSION_TEST
     if (strcmp(player->status_reported[index], out->library_status) != 0) {
         snprintf(player->status_reported[index], sizeof(player->status_reported[index]), "%s",
@@ -6276,6 +6277,20 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                 player_app_can_build_for_android(app, index);
             player_ui_title_art(player, app, (size_t)index, true);
             model.title = &player->titles[index];
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+            {
+                /* Whether this page shows box art, and its package card's own line. */
+                static char reported[512];
+                char now[sizeof(reported)];
+                snprintf(now, sizeof(now), "%s cover=%d index=%d detail=%s", game->disc_id,
+                         model.title->cover != NULL ? 1 : 0, index,
+                         model.title->library_status_detail);
+                if (strcmp(now, reported) != 0) {
+                    snprintf(reported, sizeof(reported), "%s", now);
+                    printf("[PLAYER_UI_TEST] next_ui_title_page disc=%s\n", now);
+                }
+            }
+#endif
             {
                 const PlayerUiCompatibilityRecord *record = player_ui_compatibility_record(game);
                 model.recorded_no_start =

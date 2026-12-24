@@ -8008,10 +8008,9 @@ bool nk_title_manifest_source_build_identity(const char *source_root,
     return true;
 }
 
-bool nk_title_manifest_aot_package_build_identity(const char *user_data_root,
-                                                  const char *disc_id,
-                                                  const char *enhancement_package_id,
-                                                  NkPackageBuildIdentity *out) {
+/* The package.json of one package of a game, parsed; NULL when there is none to read. */
+static JsonNode *package_read_package_json(const char *user_data_root, const char *disc_id,
+                                           const char *enhancement_package_id) {
     char package_relative[NK_MAX_DISC_ID_LEN + NK_MAX_ENHANCEMENT_PACKAGE_ID + 32];
     char package_root[NK_MAX_PATH * 2];
     char resolved_root[NK_MAX_PATH * 2];
@@ -8019,11 +8018,9 @@ bool nk_title_manifest_aot_package_build_identity(const char *user_data_root,
     char *text = NULL;
     size_t length = 0;
     char error[160] = "";
-    if (!out) return false;
-    memset(out, 0, sizeof(*out));
     if (!user_data_root || !*user_data_root ||
         !package_variant_relative(disc_id, enhancement_package_id, package_relative,
-                                  sizeof(package_relative))) return false;
+                                  sizeof(package_relative))) return NULL;
     if (!package_join_path(package_root, sizeof(package_root), user_data_root,
                            package_relative) ||
         !nk_platform_dir_exists(package_root) ||
@@ -8032,9 +8029,40 @@ bool nk_title_manifest_aot_package_build_identity(const char *user_data_root,
         !package_direct_file(resolved_root, "package.json", package_path,
                              sizeof(package_path)) ||
         !package_read_json(package_path, NK_MANIFEST_MAX_BYTES, NULL, &text, &length,
-                           error, sizeof(error))) return false;
+                           error, sizeof(error))) return NULL;
     JsonNode *package = json_parse(text, length, error, sizeof(error));
     free(text);
+    return package;
+}
+
+bool nk_title_manifest_aot_package_source_disc(const char *user_data_root, const char *disc_id,
+                                               const char *enhancement_package_id,
+                                               const char *iso_path, bool *matches) {
+    char error[320] = "";
+    if (!matches) return false;
+    *matches = false;
+    if (!iso_path || !*iso_path) return false;
+    JsonNode *package = package_read_package_json(user_data_root, disc_id, enhancement_package_id);
+    if (!package) return false;
+    const JsonNode *identity = obj_get(package, "title_input_identity");
+    const JsonNode *media = obj_get(identity, "source_media");
+    bool recorded = package_validate_title_input_identity(identity, error, sizeof(error)) &&
+                    media && media->type == JSON_OBJECT;
+    if (recorded) {
+        *matches = package_validate_live_source_media(iso_path, identity, NK_SOURCE_MEDIA_DISPLAY,
+                                                      error, sizeof(error));
+    }
+    json_free(package);
+    return recorded;
+}
+
+bool nk_title_manifest_aot_package_build_identity(const char *user_data_root,
+                                                  const char *disc_id,
+                                                  const char *enhancement_package_id,
+                                                  NkPackageBuildIdentity *out) {
+    if (!out) return false;
+    memset(out, 0, sizeof(*out));
+    JsonNode *package = package_read_package_json(user_data_root, disc_id, enhancement_package_id);
     if (!package) return false;
     const JsonNode *cache = obj_get(package, "cache");
     const JsonNode *key = obj_get(cache, "key");

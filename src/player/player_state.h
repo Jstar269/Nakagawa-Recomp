@@ -1126,6 +1126,8 @@ typedef struct {
     int other_count;
     char others[3][NK_MAX_ENHANCEMENT_PACKAGE_ID];
     bool disc_missing;      /* its source disc image is not where the library says */
+    uint64_t image;         /* the card's image, as PlayerRebuildEntry.image: two cards can
+                               share the disc ID and the package */
 } PlayerOutdatedTitle;
 
 typedef struct {
@@ -1547,10 +1549,12 @@ struct PlayerApp {
        anything and starts a fresh copy of itself, which opens on a first run. */
     bool factory_reset_done;
     /* A launch is checking the package or starting the process on that
-       worker; `launch_pending_disc_id` names the game. The UI keeps drawing
+       worker; `launch_pending_disc_id` and its card's image, `launch_pending_iso_path`,
+       name the game. The UI keeps drawing
        and shows the game as starting until the worker hands back. */
     bool launch_pending;
     char launch_pending_disc_id[NK_MAX_DISC_ID_LEN];
+    char launch_pending_iso_path[NK_MAX_PATH];
 
     /* Controller settings and live input monitor (#357) */
     InputSettingsState input_settings;
@@ -2901,6 +2905,13 @@ int player_app_find_added_game(const PlayerApp *app, const GameRecord *game);
    when two images share the disc ID and neither names the file. */
 int player_app_find_built_game(const PlayerApp *app, const char *disc_id,
                                const char *iso_path);
+/* This card is the game being started, or the one that runs with its window up. It is its own
+   image that counts: another card can share the disc ID (#5911). */
+bool player_app_game_is_starting(const PlayerApp *app, int index);
+bool player_app_game_is_running(const PlayerApp *app, int index);
+/* Another card with this one's disc ID starts or runs. The two share the package and the saves,
+   so this card's are in use too. */
+bool player_app_other_image_is_live(const PlayerApp *app, int index);
 /* The card an error card is about (subject_disc_id, and subject_iso_path when
    the card set it), by player_app_find_built_game's rule; -1 for none, or when
    two images share the disc ID and the card does not name its image. */
@@ -3626,7 +3637,10 @@ void player_app_rebuild_reminder_rebuild_now(PlayerApp *app);
 bool player_app_rebuild_all(PlayerApp *app);
 /* NULL disc_id means the games in Rebuild all. */
 bool player_app_rebuild_has_others(const PlayerApp *app, const char *disc_id);
-bool player_app_rebuild_packages(PlayerApp *app, const char *disc_id);
+/* Queues every old package of one game, built from the disc image at iso_path: the page's own
+   card, since another card can share the disc ID (#5911). NULL for both: every game in Rebuild
+   all, each package once and from the image it was built from when the package says which. */
+bool player_app_rebuild_packages(PlayerApp *app, const char *disc_id, const char *iso_path);
 /* Edit one visible package by queue index. Zero removes it, -1/+1 moves it. */
 bool player_app_build_queue_edit(PlayerApp *app, int index, int direction);
 bool player_app_rebuild_enqueue(PlayerApp *app, const char *disc_id);
