@@ -81,6 +81,12 @@ already are.
 - **Check at start** is a switch on that page, off by default (`check_updates_at_start` in `settings.json`).
   When on, the player asks once at start. A newer version shows one quiet "Version x is out" button on the
   library; a failure is not shown, only logged in the developer log.
+- **The question** "Tell me when a newer version is out?" (#5840) opens once on the library, after the nickname
+  prompt on a first start, and once after an update from a version that did not ask it. Yes turns Check at start on
+  and checks right away. No, Back and closing the window leave it off. Nothing connects before the answer.
+  `update_question_asked` in `settings.json` records that it was answered, or that Check at start was used. It does
+  not open while Check at start is on, while a game or a build runs, or where the player cannot check for updates
+  (Android).
 - **DOWNLOAD** and **INSTALL** are separate clicks. DOWNLOAD first checks the release's `.sha256` file
   against its two minisign signatures, `.sha256.minisig` (Ed25519) and the post-quantum `.sha256.minisig2`
   (SLH-DSA-SHA2-128s), made offline by the owner with the two update-signing keys
@@ -406,10 +412,12 @@ The plan below is the later in-player report.
 Status: opt-in implementation ([#1139](https://github.com/Jstar269/nakagawa-recomp/issues/1139)),
 off by default (`online_play: false` in `settings.json`, `SR_ADHOC_ENABLED=0` in runtime). It is on only while
 `online_play_consent` names the server in `online_play_server`, which only the card's **TURN ON** writes; a file
-that says on without it is read as off. With Online play and [Local play](#local-play) both off,
-zero host sockets open; lone-console `sceNetAdhocctl` follows PSP measurements and strictly online
-ad hoc imports stay named refusals (`0x80010086`). With Online play off and Local play on, those imports run,
-but only to the home-network room Local play's card names.
+that says on without it is read as off. So is one whose `online_play_consent_card` is missing or below the card's
+version, because that answer was to a card that named less: the Online play page then opens the card again.
+`online_play_ask_again` keeps that question in the file until the card was shown once. With Online play and
+[Local play](#local-play) both off, zero host sockets open; lone-console `sceNetAdhocctl` follows PSP measurements and
+strictly online ad hoc imports stay named refusals (`0x80010086`). With Online play off and Local play on, those
+imports run, but only to the home-network room Local play's card names.
 
 A separate switch, **Online play** (**Settings > Online and developer > Online play**), lets games use
 the PSP's ad hoc multiplayer over the internet. It lets games reach other
@@ -445,6 +453,16 @@ default 10000).
   ends every connection of a running game within a moment, the lobby and each data stream, even after the lobby
   was lost (the launcher leaves a marker file the runtime checks while it pumps the lobby and the game's sockets and
   before it opens a socket); the game opens none again in that run. Turning it on takes effect at the next launch.
+- **Only the original game goes online** ([#5841](https://github.com/Jstar269/nakagawa-recomp/issues/5841)).
+  With 60 FPS game logic on, or with cheats that have been applied in this run, a game does not connect, in Online
+  play or [Local play](#local-play), and a device that hosts opens no room. The game is told as if nobody had
+  answered: a search ends with no room, and a room it wants to open or join ends with an error a second later. A
+  message over it says why: "Can't play online. Turn off 60 FPS and cheats for this game, then start it again.
+  Online, everyone plays the original game." It shows once per try. Cheats cannot be switched on during an online
+  session, and 60 FPS game logic is chosen only when a game starts. In a room, fast forward's keys and Ace's
+  shorter loads do nothing. Playing alone is as before, with Online play turned on too, and picture settings
+  (resolution, widescreen, textures, smooth motion, VSync) are not affected. The check runs on the player's own
+  device, so a person who changes the program can still cheat, and players on other programs are not checked.
 - **Two connections, both unencrypted.** The protocol is plain TCP. It has no encryption and no sign-in.
   - **Lobby** (port 27312): log in, find groups, join one, and learn who is in it.
   - **Data relay** (port 27313): one connection per ad hoc socket, carrying the game's own packets.
@@ -452,7 +470,8 @@ default 10000).
   Anyone on the network path can read this traffic. The consent card and `docs/SETUP.md` say so plainly.
 - **What is sent, and nothing else:**
   - to the lobby: the disc ID (for example `ULUS10000`), the console nickname (the registry's
-    `/CONFIG/SYSTEM/owner_name`: the user's **Nickname** setting, or a value a game saved there in its place), the
+    `/CONFIG/SYSTEM/owner_name`: the user's **Nickname** setting, or a value a game saved there in its place) with
+    [Nakagawa's mark](#nakagawas-mark-on-the-name), the
     console profile's MAC address and the group name. The profile's MAC is a random address Nakagawa
     made for that profile, never the PC's.
   - to the data relay: the game's own ad hoc packets, addressed by that MAC and the game's ports.
@@ -485,11 +504,11 @@ default 10000).
     for deterministic two-console selftests, and `src/core/nk_adhoc_relay_client.c/.h` implements the non-blocking
     plain-TCP `aemu_postoffice` / PPSSPP relay client (`relay-client-selftest`).
   - **Config seam & tests:** the launcher always exports `SR_ADHOC_ENABLED`, `SR_ADHOC_SERVER`,
-    `SR_ADHOC_PORT_OFFSET`, `SR_ADHOC_OFF_FILE` and `SR_LOCAL_PLAY_HOST` (`src/core/nk_launch.c`), so an inherited
-    value never turns Online play or Local play on: with **Online play** on, `1`, the server, the user's
-    **Port offset** and the turn-off marker file; with **Local play** on, `1`, the room's address as the server,
-    the default port offset `10000` and the same marker file, and on the hosting device `SR_LOCAL_PLAY_HOST` with
-    that address and its subnet (`a.b.c.d/nn`); otherwise `0` and empty values.
+    `SR_ADHOC_PORT_OFFSET`, `SR_ADHOC_OFF_FILE`, `SR_ADHOC_NAME_MARK` and `SR_LOCAL_PLAY_HOST`
+    (`src/core/nk_launch.c`), so an inherited value never turns Online play or Local play on: with **Online
+    play** on, `1`, the server, the user's **Port offset**, the turn-off marker file and `1` for the name's
+    mark; with **Local play** on, `1`, the room's address as the server, the default port offset `10000` and the
+    same marker file, and on the hosting device `SR_LOCAL_PLAY_HOST` with that address and its subnet (`a.b.c.d/nn`); otherwise `0` and empty values.
     Offline selftests (`make hle-thread-selftest`, which
     builds and runs the whole HLE suite; the built `hle_thread_selftest.exe --adhocctl` runs only its ad hoc cases)
     and local `127.0.0.1` loopback tests (`relay-client-selftest`, `test_adhoc_online_real_tcp_loopback_e2e`,
@@ -527,6 +546,35 @@ default 10000).
   - the relay's tests use a local `127.0.0.1` server only (`relay-client-selftest`).
 - **Hardware evidence:** ad hoc behaviour is measured on PSP hardware (two consoles where the test needs a peer)
   before it is claimed, as for every other runtime behaviour.
+
+### Nakagawa's mark on the name
+
+Online play ends the name it sends to the server with two spaces
+([#5842](https://github.com/Jstar269/nakagawa-recomp/issues/5842), maintainer decision of 2026-12-23), so that
+Nakagawa's players can be counted in the servers' public status lists. The mark is the same for every player: it
+holds no ID and says only that the program is Nakagawa.
+
+- **Where it is.** The relay client adds it as it makes the login packet, and takes it off the names of the players
+  the server reports. The game, the settings and the saves keep the plain name. Local play never sends it.
+- **Limits.** A name with its mark has at most 32 bytes, the longest nickname the player takes, so a longer name goes
+  without. Such a name of 31 or 32 bytes that itself ends in two spaces reads as marked, so another Nakagawa shows it
+  without them. `nk_relay_name_has_mark` says whether a name from a status list carries it; the name has to come
+  decoded and untrimmed. Another program's name that ends in two spaces counts too, and a status list names only
+  players who are in a group.
+- **What the servers do with a name**, read in their public source. PPSSPP's server (`Core/HLE/proAdhocServer.cpp` at
+  `3bc60270`, GPL-2.0-or-later) and aemu's (`pspnet_adhocctl_server` at `b658b84a`, GPL-3.0-or-later) keep the whole
+  field, send it on in CONNECT, and write the text up to its first zero byte to `status.xml`, escaping only XML
+  characters. aemu_postoffice (`adhocctl/server_cpp` and `server_cpp` at `02abf18f` and `d7450eea`, GPL-3.0-only)
+  keeps the text up to the first zero byte for CONNECT and `data.json`, and refuses a name of 128 bytes. None trims a
+  name. The newer aemu_postoffice can replace a name that its operator's word list matches with `****`, which drops
+  the mark.
+- **What other players see.** PPSSPP and the aemu plugin hand a game the name as the server sent it, so the two
+  spaces are in it. Both find a player by the exact name (`sceNetAdhocctlGetAddrByName`), so a game that sends its own
+  nickname in its messages and looks that up would not find a marked player from there. Nakagawa takes the mark off
+  only in a game started by a player and built with a runtime that have it (`SR_ADHOC_NAME_MARK=1`). A package built
+  before that keeps the spaces, as PPSSPP does.
+- **Not verified:** a login to a real server, the status list it then shows, and a match with PPSSPP or a PSP. What a
+  host really runs can differ from its public source.
 
 ### Local play
 

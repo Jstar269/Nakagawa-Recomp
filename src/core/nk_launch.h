@@ -129,6 +129,10 @@ typedef struct {
        NK_RELAY_PORT_OFFSET (10000, PPSSPP's) as prepare_session leaves it. A value past 65535
        keeps online play off for the launch. */
     uint32_t online_play_port_offset;
+    /* The nickname this launch sends to the server gets Nakagawa's mark (#5842): Online play only,
+       never Local play, whose room's address is online_play_server too. Always exported as
+       SR_ADHOC_NAME_MARK, 0 unless online play is on for the launch. */
+    bool online_play_name_mark;
     /* Local play (#4085): when this device hosts, its address and subnet prefix
        ("192.168.1.20/24"), and online_play_server is that address. Always exported as
        SR_LOCAL_PLAY_HOST, empty unless online play is on for this launch and the address is

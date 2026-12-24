@@ -16885,6 +16885,28 @@ static void test_remove_from_library_deletes_what_nakagawa_built(void) {
     remove(app->library.library_path);
     free(app);
 
+    /* #5614: the saves can wait in what a stopped setup left. They stay there too, unless the
+       box is ticked. */
+    for (int retired = 0; retired < 2; retired++) {
+        char left[NK_MAX_PATH * 2], stick[NK_MAX_PATH * 2], other[NK_MAX_PATH * 2];
+        removal_fixture_make(&f, "RMV01304");
+        snprintf(left, sizeof(left), "%s%s", f.staging, retired ? ".retired" : "");
+        removal_test_path(stick, sizeof(stick), left, "memstick", NULL, NULL);
+        removal_test_path(other, sizeof(other), left, "partial.bin", NULL, NULL);
+        removal_test_tree(left, "partial.bin", 7);
+        removal_test_tree(stick, "DATA.BIN", 40);
+        app = removal_test_app(&f, "RMV01304");
+        assert(player_app_remove_game_and_data(app, 0, 0u, error, sizeof(error)));
+        assert(nk_platform_dir_exists(stick) && !nk_platform_file_exists(other));
+        remove(app->library.library_path);
+        free(app);
+        app = removal_test_app(&f, "RMV01304");
+        assert(player_app_remove_game_and_data(app, 0, PLAYER_REMOVE_ALSO_SAVES, error, sizeof(error)));
+        assert(!nk_platform_dir_exists(left));
+        remove(app->library.library_path);
+        free(app);
+    }
+
     /* #2003: with the other box ticked the decrypted files and the disc copy go,
        and the saves, the manifests and the disc image stay. */
     removal_fixture_make(&f, "RMV01304");
@@ -27528,6 +27550,100 @@ static void test_player_nickname(void) {
     free(back);
 }
 
+/* "Tell me when a newer version is out?" (#5840): once, on the library, after the nickname
+ * prompt, for a new player and for an older version's settings, which keep every value; not
+ * while a game or a build runs or another view is open, nor when Check at start is on. */
+static void test_player_update_question(void) {
+    char sep = nk_platform_path_separator();
+    char cache_root[512], root[700], path[800];
+    PlayerApp *app = (PlayerApp *)calloc(1, sizeof(PlayerApp));
+    char *saved;
+    assert(app);
+    assert(nk_platform_get_path(NK_PATH_CACHE, cache_root, sizeof(cache_root)));
+    snprintf(root, sizeof(root), "%s%cupdate_question_probe", cache_root, sep);
+    assert(nk_platform_mkdir_p(root));
+    snprintf(path, sizeof(path), "%s%csettings.json", root, sep);
+
+    /* A new player, and one after a factory reset: no settings.json. The nickname comes first. */
+    nk_remove_utf8(path);
+    player_app_init(app);
+    (void)player_app_load_settings(app, path);
+    app->active_view = VIEW_LIBRARY;
+    assert(player_app_nickname_prompt_visible(app) && !player_app_update_question_visible(app));
+    assert(player_app_nickname_prompt_answer(app, NULL));
+    assert(player_app_update_question_visible(app));
+
+    /* An older version's file: every other value stays, and No is saved, off, and not asked again. */
+    write_text_file(path, "{\"schema_version\": 2, \"nickname\": \"Old name\", "
+                          "\"nickname_asked\": true, \"check_updates_at_start\": false, "
+                          "\"master_volume\": 37}");
+    player_app_init(app);
+    assert(player_app_load_settings(app, path) == NK_OK);
+    app->active_view = VIEW_LIBRARY;
+    assert(player_app_update_question_visible(app));
+    assert(strcmp(app->settings.nickname, "Old name") == 0 && app->settings.master_volume == 37);
+
+    /* What keeps it down, each on its own. */
+    app->active_view = VIEW_SETUP_WIZARD;
+    assert(!player_app_update_question_visible(app));
+    app->active_view = VIEW_ERROR;
+    assert(!player_app_update_question_visible(app));
+    app->active_view = VIEW_LIBRARY;
+    bool *const blockers[] = {
+        &app->is_game_running, &app->launch_pending, &app->build_session.is_building,
+        &app->rebuild_queue.active, &app->wizard.is_extracting, &app->update_question_held,
+        &app->settings_newer_schema, &app->settings_unreadable,
+        &app->settings.check_updates_at_start,
+    };
+    for (size_t i = 0u; i < sizeof(blockers) / sizeof(blockers[0]); i++) {
+        *blockers[i] = true;
+        assert(!player_app_update_question_visible(app));
+        *blockers[i] = false;
+        assert(player_app_update_question_visible(app));
+    }
+
+    player_app_update_question_answer(app, false);
+    assert(!player_app_update_question_visible(app) && !app->settings.check_updates_at_start);
+    saved = read_text_file(path);
+    assert(saved && strstr(saved, "\"update_question_asked\": true") != NULL &&
+           strstr(saved, "\"check_updates_at_start\": false") != NULL);
+    free(saved);
+    player_app_init(app);
+    assert(player_app_load_settings(app, path) == NK_OK);
+    app->active_view = VIEW_LIBRARY;
+    assert(!player_app_update_question_visible(app) && !app->settings.check_updates_at_start);
+    assert(strcmp(app->settings.nickname, "Old name") == 0 && app->settings.master_volume == 37);
+
+    /* Yes is saved too. */
+    app->settings.update_question_asked = false;
+    player_app_update_question_answer(app, true);
+    player_app_init(app);
+    assert(player_app_load_settings(app, path) == NK_OK);
+    assert(app->settings.check_updates_at_start && app->settings.update_question_asked);
+
+    /* Check at start on in an older file, then turned off in Settings: that was the answer. A
+       value that is not a boolean is no answer. */
+    write_text_file(path, "{\"schema_version\": 2, \"nickname_asked\": true, "
+                          "\"check_updates_at_start\": true, \"update_question_asked\": \"yes\"}");
+    player_app_init(app);
+    assert(player_app_load_settings(app, path) == NK_OK);
+    app->active_view = VIEW_LIBRARY;
+    assert(!app->settings.update_question_asked && !player_app_update_question_visible(app));
+    player_app_toggle_update_check_at_start(app);
+    assert(!app->settings.check_updates_at_start && !player_app_update_question_visible(app));
+
+    /* Settings that can't be saved: once in this run. */
+    app->settings.update_question_asked = false;
+    snprintf(app->settings_path, sizeof(app->settings_path), "%.500s", root);
+    assert(player_app_save_settings(app, app->settings_path) != NK_OK);
+    assert(player_app_update_question_visible(app));
+    player_app_update_question_answer(app, false);
+    assert(!player_app_update_question_visible(app));
+
+    nk_remove_utf8(path);
+    free(app);
+}
+
 /* ---- --launch-title and Add to Steam (#2152) ---- */
 
 static void steam_test_game(GameRecord *game, const char *disc, const char *name,
@@ -29462,6 +29578,19 @@ static void test_missing_file_to_add_says_so(void) {
     assert(app->active_view == VIEW_SETUP_WIZARD && app->wizard.step == WIZARD_STEP_SELECT_GAME);
     assert(!app->wizard.iso_selected);
     assert(strcmp(app->wizard.status_message, whole) == 0);
+
+    /* While a disc is copied, starting setup again shows that copy and keeps its game (#5586). */
+    player_app_wizard_begin_extraction(app);
+    assert(player_app_wizard_take_extraction_request(app));
+    player_app_wizard_set_extraction_progress(app, 30, 3, 10, "synthetic.bin");
+    app->active_view = VIEW_LIBRARY;
+    player_app_start_setup_wizard(app);
+    assert(app->active_view == VIEW_SETUP_WIZARD && app->wizard.step == WIZARD_STEP_INSPECT_VERIFY);
+    assert(app->wizard.is_extracting && app->wizard.extraction_percent == 30);
+    assert(!app->wizard.extraction_requested && !app->wizard.extraction_cancel_requested);
+    player_app_wizard_reset_extraction(app);
+    player_app_start_setup_wizard(app);
+    assert(app->wizard.step == WIZARD_STEP_WELCOME && !app->wizard.is_extracting);
 
     /* A file that is there, a folder and no path at all are not missing. */
     (void)snprintf(kept, sizeof(kept), "%s", "player_state_missing_file_kept.iso");
@@ -33519,6 +33648,7 @@ int main(int argc, char **argv) {
     test_play_mode_tess_settings();
     test_play_mode_twin_settings();
     test_player_nickname();
+    test_player_update_question();
     test_graphics_presets();
     test_graphics_preset_fsr1_refusal();
     test_graphics_preset_twin_refusal(NULL);
@@ -33624,6 +33754,31 @@ int main(int argc, char **argv) {
         assert(again.assets_staged && strcmp(again.prepared_root, staged.prepared_root) == 0);
         assert(again.extracted_asset_count == 42);
         assert(strcmp(again.last_played, "2026-09-25") == 0);
+
+        /* The image was patched in place: same ID, version and size, another write time than the
+           staged files' record says (#5570). The same checksum means the same image. */
+        {
+            char tree[NK_MAX_PATH], file[NK_MAX_PATH + 64];
+            const char sep = nk_platform_path_separator();
+            snprintf(tree, sizeof(tree), "%.200s%creadd-patched", native_test_get_root(), sep);
+            snprintf(file, sizeof(file), "%s%cEXTRACTED", tree, sep);
+            assert(nk_platform_mkdir_p(file));
+            snprintf(file, sizeof(file), "%s%cEXTRACTED%cstaging-record.txt", tree, sep, sep);
+            write_text_file(file, "nakagawa-staged-title 1\niso_size=4\niso_time=1.000000000\n");
+            snprintf(file, sizeof(file), "%s%cimage.iso", tree, sep);
+            write_text_file(file, "disc");
+            snprintf(staged.prepared_root, sizeof(staged.prepared_root), "%s", tree);
+            GameRecord patched;
+            seed_entry(&patched, "TEST00001", "First");
+            snprintf(patched.iso_path, sizeof(patched.iso_path), "%.500s", file);
+            (void)player_merge_readded_game(&staged, &patched);
+            assert(!patched.assets_staged && patched.prepared_root[0] == '\0');
+            assert(strcmp(patched.last_played, "2026-09-25") == 0);
+            snprintf(staged.content_sha1, sizeof(staged.content_sha1), "%s", "same");
+            snprintf(patched.content_sha1, sizeof(patched.content_sha1), "%s", "same");
+            assert(player_merge_readded_game(&staged, &patched) && patched.assets_staged);
+            staged.content_sha1[0] = '\0';
+        }
 
         GameRecord other_disc;
         seed_entry(&other_disc, "TEST00001", "First");
@@ -33948,6 +34103,7 @@ int main(int argc, char **argv) {
         assert(cfg.online_play == true);
         assert(strcmp(cfg.online_play_server, "socom.cc") == 0);
         assert(cfg.online_play_port_offset == 12345u);
+        assert(cfg.online_play_name_mark);   /* the card names it (#5842) */
         applied.online_play_port_offset = 70000u;
         player_app_apply_settings_to_session(&applied, &cfg);
         assert(cfg.online_play_port_offset == NK_RELAY_PORT_OFFSET);
@@ -33978,6 +34134,7 @@ int main(int argc, char **argv) {
             player_app_apply_settings_to_session(&applied, &cfg);
             assert(cfg.online_play && strcmp(cfg.online_play_server, "192.168.1.20") == 0);
             assert(strcmp(cfg.local_play_host, "192.168.1.20/24") == 0);
+            assert(!cfg.online_play_name_mark);   /* Local play sends the plain name (#5842) */
             assert(cfg.online_play_port_offset == NK_RELAY_PORT_OFFSET);
             snprintf(applied.local_play_address, sizeof(applied.local_play_address), "%s",
                      "10.0.0.7");
@@ -33986,6 +34143,7 @@ int main(int argc, char **argv) {
             player_app_apply_settings_to_session(&applied, &cfg);
             assert(cfg.online_play && strcmp(cfg.online_play_server, "10.0.0.7") == 0);
             assert(cfg.local_play_host[0] == '\0');                 /* joining: nothing listens */
+            assert(!cfg.online_play_name_mark);   /* Local play sends the plain name (#5842) */
             /* An address Local play refuses never reaches the game, consented or not. */
             static const char *const refused[] = {"8.8.8.8", "127.0.0.1", "127.0.0.1/8",
                                                   "192.168.1.0/24", "192.168.1.255/24",
@@ -38341,11 +38499,72 @@ int main(int argc, char **argv) {
                         "{\"schema_version\": 2, \"online_play\": true, "
                         "\"online_play_server\": \"socom.cc\", "
                         "\"online_play_consent\": \"relay.arenaanywhere.site\", "
+                        "\"online_play_consent_card\": 2, "
                         "\"online_play_port_offset\": \"10000\"}");
         player_app_init(s_app2);
         assert(player_app_load_settings(s_app2, test_settings_path) == NK_OK);
         assert(!s_app2->settings.online_play && s_app2->settings.online_play_consent[0] == '\0');
         assert(s_app2->settings.online_play_port_offset == NK_RELAY_PORT_OFFSET);
+        /* A server the player agreed to on an older card, which did not name the mark on the name
+           (#5842): off until the card is answered again. Its page opens the card once. */
+        static const char *const card_versions[] = {"", "\"online_play_consent_card\": 1, ",
+                                                    "\"online_play_consent_card\": 2, "};
+        for (size_t version = 0u; version < 3u; ++version) {
+            const int newer = version == 2u;
+            char older_file[256];
+            snprintf(older_file, sizeof(older_file),
+                     "{\"schema_version\": 2, \"online_play\": true, "
+                     "\"online_play_server\": \"relay.example.org\", %s"
+                     "\"online_play_consent\": \"relay.example.org\"}", card_versions[version]);
+            write_text_file(test_settings_path, older_file);
+            NkRuntimeConfig launch;
+            memset(&launch, 0, sizeof(launch));
+            player_app_init(s_app2);
+            assert(player_app_load_settings(s_app2, test_settings_path) == NK_OK);
+            s_app2->settings_path[0] = '\0';
+            assert(s_app2->settings.online_play == (newer == 1));
+            player_app_apply_settings_to_session(&s_app2->settings, &launch);
+            assert(launch.online_play == (newer == 1) && launch.online_play_name_mark == (newer == 1));
+            assert(strcmp(s_app2->settings.online_play_server, "relay.example.org") == 0);
+            assert(player_app_online_play_ask_again(s_app2) == (newer == 0));
+            assert(!player_app_online_play_ask_again(s_app2));
+            if (newer) continue;
+            assert(s_app2->active_view == VIEW_ONLINE_PLAY_CARD);
+            assert(strcmp(s_app2->online_play_card_server, "relay.example.org") == 0);
+            assert(player_app_online_play_turn_on(s_app2));
+            assert(player_app_save_settings(s_app2, test_settings_path) == NK_OK);
+            player_app_init(s_app2);
+            assert(player_app_load_settings(s_app2, test_settings_path) == NK_OK);
+            assert(s_app2->settings.online_play && !player_app_online_play_ask_again(s_app2));
+        }
+        /* The question outlives sessions that never visit the page: each one saves on closing.
+           Showing the card answers it for good, also when the player then closes the program;
+           so does the card for another server. */
+        for (int other_server = 0; other_server <= 1; ++other_server) {
+            write_text_file(test_settings_path,
+                            "{\"schema_version\": 2, \"online_play\": true, "
+                            "\"online_play_server\": \"relay.example.org\", "
+                            "\"online_play_consent\": \"relay.example.org\"}");
+            for (int session = 0; session < 3; ++session) {
+                player_app_init(s_app2);
+                assert(player_app_load_settings(s_app2, test_settings_path) == NK_OK);
+                assert(!s_app2->settings.online_play);
+                assert(s_app2->settings.online_play_consent[0] == '\0');
+                assert(player_app_save_settings(s_app2, test_settings_path) == NK_OK);
+            }
+            player_app_init(s_app2);
+            assert(player_app_load_settings(s_app2, test_settings_path) == NK_OK);
+            if (other_server) {
+                assert(!player_app_open_online_play_card(s_app2, "not a host"));  /* no card shown */
+                assert(player_app_open_online_play_card(s_app2, "socom.cc"));
+            } else {
+                assert(player_app_online_play_ask_again(s_app2));
+            }
+            assert(s_app2->active_view == VIEW_ONLINE_PLAY_CARD);
+            player_app_init(s_app2);
+            assert(player_app_load_settings(s_app2, test_settings_path) == NK_OK);
+            assert(!s_app2->settings.online_play && !player_app_online_play_ask_again(s_app2));
+        }
         /* Turning it off while a game runs makes the file the runtime watches
            (SR_ADHOC_OFF_FILE), so the running game's connection ends. */
         {
@@ -38478,7 +38697,8 @@ int main(int argc, char **argv) {
                     "{\"schema_version\": 2, \"local_play\": true, "
                     "\"local_play_address\": \"192.168.1.20\", "
                     "\"local_play_consent\": \"192.168.1.20\", \"online_play\": true, "
-                    "\"online_play_server\": \"socom.cc\", \"online_play_consent\": \"socom.cc\"}"};
+                    "\"online_play_server\": \"socom.cc\", \"online_play_consent\": \"socom.cc\", "
+                    "\"online_play_consent_card\": 2}"};
                 for (size_t i = 0u; i < sizeof(files) / sizeof(files[0]); ++i) {
                     write_text_file(test_settings_path, files[i]);
                     player_app_init(s_app2);

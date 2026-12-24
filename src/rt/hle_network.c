@@ -17,6 +17,8 @@
  * Extracted from hle.c on 2026-10-31 (#307). */
 
 #include "hle_internal.h"
+#include "ace.h"                 /* 60 FPS game logic, and the speed changes a room holds off */
+#include "cheats.h"              /* whether this run's cheats have been applied */
 #include "nk_adhoc_net.h"
 #include "nk_adhoc_relay.h"
 #include "nk_adhoc_relay_client.h"
@@ -561,6 +563,8 @@ static uint32_t h_NetApctlDelHandler(CpuState *s) {
 #define ADHOCCTL_DISCONNECT_US   104638u
 #define ADHOCCTL_SCAN_US         991527u
 #define ADHOCCTL_ONLINE_REQUEST_TIMEOUT_US 5000000u /* PPSSPP adhocDefaultTimeout, Core/HLE/NetAdhocCommon.h:36 */
+/* From a request that nobody can answer, in a refused session or after the lobby was lost, to its event. */
+#define ADHOC_UNANSWERED_US 1000000u
 #define ADHOCCTL_EVENT_ERROR     0
 #define ADHOCCTL_EVENT_CONNECT   1
 #define ADHOCCTL_EVENT_DISCONNECT 2
@@ -779,11 +783,20 @@ static struct {
                                 send (this project's, after abandoned_joins: PPSSPP's scan has no
                                 timeout) */
     int lobby_lost_reported; /* logged dead-lobby warning once for this session */
+    int stock_only_refused;  /* this session never connects (adhoc_stock_only_refusal) */
     unsigned error_events;   /* ALREADY_CONNECTED events still to deliver */
     struct { int used; uint32_t fn, arg; } handlers[ADHOCCTL_HANDLERS];
 } s_adhocctl;
 
 static int adhocctl_inited(void) { return s_adhocctl.inited; }
+
+/* The one place that sets lobby_group, so the speed hold of a room (ace_online_room, #5841) starts
+ * and ends with it on every way in and out. A data stream the game still has open after the group is
+ * over (after a Disconnect or a lost lobby) does not hold the speed: the game has been told it left. */
+static void adhocctl_set_lobby_group(int in_group) {
+    s_adhocctl.lobby_group = in_group;
+    ace_online_room(in_group);
+}
 
 /* A request already in flight. BUSY is recorded only for these pairs, each with valid arguments:
  * Scan and Create during a Create (ctlinit.expected:24, 29; a Create after a refused Disconnect,
@@ -870,6 +883,7 @@ static void adhoc_apply_turn_off(void) {
 #endif
 
 static void adhoc_release_transport(void) {
+    adhocctl_set_lobby_group(0);
     adhoc_detach_transport_slots();
     if (s_adhoc_active_transport && s_adhoc_active_transport->ops &&
         s_adhoc_active_transport->ops->logout) {
@@ -1141,19 +1155,40 @@ static void adhoc_pump_lobby(CpuState *s, uint32_t gen, uint32_t sp, uint32_t gp
     }
     if (s_adhocctl.gen != gen) return;
     const int is_relay = (s_adhoc_relay_client && t == nk_relay_client_transport(s_adhoc_relay_client));
+    if (s_adhocctl.stock_only_refused) {
+        /* A refused session (adhoc_stock_only_refusal): the request ends a moment after its call.
+         * A Scan finds no group, as with nobody there; a Create, Connect or Join gets the event of a
+         * request the lobby did not answer, below. A game may ignore what the call itself returned and
+         * wait for the event: Hot Shots Tennis did, for ever. */
+        const int request = s_adhocctl.request;
+        if ((request == ADHOCCTL_REQ_CREATE || request == ADHOCCTL_REQ_CONNECT ||
+             request == ADHOCCTL_REQ_SCAN) && sched_vtime_us() >= s_adhocctl.request_due) {
+            s_adhocctl.state = 0;
+            s_adhocctl.request = ADHOCCTL_REQ_NONE;
+            s_adhocctl.request_due = 0u;
+            s_adhocctl.scan_shown = 0;
+            if (request == ADHOCCTL_REQ_SCAN)
+                adhocctl_call_handlers(s, gen, sp, gp, ADHOCCTL_EVENT_SCAN, 0u);
+            else
+                adhocctl_call_handlers(s, gen, sp, gp, ADHOCCTL_EVENT_ERROR, SCE_NET_ADHOCCTL_ERROR_TIMEOUT);
+        }
+        return;
+    }
     /* The lobby connection is gone. PPSSPP tells the user ("Disconnected from AdhocServer"), times
      * its peers out and sends the game no event (killAdhocctlClient, Core/HLE/proAdhoc.cpp:1336-1360).
      * What the guest is told here is this project's modelled error, not PPSSPP's behaviour and
-     * UNMEASURED on a PSP: one named log line, the group and its peers dropped, and
-     * ADHOCCTL_EVENT_DISCONNECT with ADHOCCTL_ERROR_DISCONNECTED to the handlers, because Create,
-     * Connect, Join and Scan have already returned 0 and would otherwise wait forever. Later
-     * requests answer ADHOCCTL_ERROR_DISCONNECTED until the game runs Term and Init again. */
+     * UNMEASURED on a PSP: one named log line, the group and its peers dropped, and an event. In a
+     * group that is ADHOCCTL_EVENT_DISCONNECT with ADHOCCTL_ERROR_DISCONNECTED. A Create, Connect,
+     * Join or Scan has already returned 0 and ends as one that nobody answered (below), with
+     * ADHOCCTL_EVENT_ERROR, a second after its call at the earliest: Hot Shots Tennis waits for ever
+     * when it gets a DISCONNECT for a room it was never in. The same goes for a request made after the
+     * loss, until the game runs Term and Init again (adhocctl_start). */
     if (is_relay && nk_relay_client_lobby_dead(s_adhoc_relay_client)) {
-        const int had_work = (s_adhocctl.request == ADHOCCTL_REQ_CREATE ||
-                              s_adhocctl.request == ADHOCCTL_REQ_CONNECT ||
-                              s_adhocctl.request == ADHOCCTL_REQ_SCAN ||
-                              s_adhocctl.state != 0);
-        s_adhocctl.lobby_group = 0;
+        const int pending = s_adhocctl.request == ADHOCCTL_REQ_CREATE ||
+                            s_adhocctl.request == ADHOCCTL_REQ_CONNECT ||
+                            s_adhocctl.request == ADHOCCTL_REQ_SCAN;
+        const int had_work = pending || s_adhocctl.state != 0;
+        adhocctl_set_lobby_group(0);
         s_adhocctl.abandoned_joins = 0; /* as PPSSPP's killAdhocctlClient (proAdhoc.cpp:1351-1352) */
         s_adhocctl.abandoned_scans = 0;
         if (!s_adhocctl.lobby_lost_reported) {
@@ -1162,14 +1197,20 @@ static void adhoc_pump_lobby(CpuState *s, uint32_t gen, uint32_t sp, uint32_t gp
             fprintf(stderr, "HLE: online ad hoc lobby disconnected: %s\n",
                     (err && err[0]) ? err : "connection closed");
         }
+        if (pending && sched_vtime_us() + ADHOCCTL_ONLINE_REQUEST_TIMEOUT_US <
+                           s_adhocctl.request_due + ADHOC_UNANSWERED_US)
+            return; /* its event comes later */
         if (had_work) {
             s_adhocctl.state = 0;
             s_adhocctl.request = ADHOCCTL_REQ_NONE;
             s_adhocctl.request_due = 0u;
             s_adhocctl.scan_shown = 0;
             memset(s_adhoc_peers, 0, sizeof(s_adhoc_peers));
-            adhocctl_call_handlers(s, gen, sp, gp, ADHOCCTL_EVENT_DISCONNECT,
-                                   ADHOCCTL_ERROR_DISCONNECTED);
+            if (pending)
+                adhocctl_call_handlers(s, gen, sp, gp, ADHOCCTL_EVENT_ERROR, SCE_NET_ADHOCCTL_ERROR_TIMEOUT);
+            else
+                adhocctl_call_handlers(s, gen, sp, gp, ADHOCCTL_EVENT_DISCONNECT,
+                                       ADHOCCTL_ERROR_DISCONNECTED);
         }
         return;
     }
@@ -1202,7 +1243,7 @@ static void adhoc_pump_lobby(CpuState *s, uint32_t gen, uint32_t sp, uint32_t gp
             s_adhocctl.abandoned_joins++;
         if (s_adhocctl.lobby_group && t->ops->disconnect) {
             (void)t->ops->disconnect(t);
-            s_adhocctl.lobby_group = 0;
+            adhocctl_set_lobby_group(0);
         }
         s_adhocctl.state = 0;
         s_adhocctl.request = ADHOCCTL_REQ_NONE;
@@ -1280,7 +1321,6 @@ static void adhocctl_teardown(void) {
     s_adhocctl.gen++;
     s_adhocctl.inited = 0;
     s_adhocctl.online_active = 0;
-    s_adhocctl.lobby_group = 0;
     s_adhocctl.abandoned_joins = 0;
     s_adhocctl.abandoned_scans = 0;
     s_adhocctl.lobby_lost_reported = 0;
@@ -1300,6 +1340,49 @@ static void adhoc_log_ppsspp_tier_once(void) {
     if (s_adhoc_tier_logged) return;
     s_adhoc_tier_logged = 1;
     fprintf(stderr, "HLE: online ad hoc stack active (PPSSPP-derived, not PSP-measured; rev 3bc60270)\n");
+}
+
+/* Online, everyone plays the original game (#5841). Why this run may not go online, in words for
+ * the log, or NULL when it may: rewritten 60 FPS game logic, or cheats that have been applied. It is
+ * asked once, where a session begins (adhocctl_attach_online_transport), for Online play and Local
+ * play alike, a device that hosts included. A refused session has a relay client that is shut down
+ * before it connects, so nothing listens, connects or is sent. The game is told as if nobody had
+ * answered: Init answers 0; a Scan ends with no group; Create, Connect and Join answer 0 and end with
+ * ADHOCCTL_EVENT_ERROR (adhoc_pump_lobby); the network dialog ends at once. */
+#ifndef __3DS__
+static const char *adhoc_stock_only_refusal(void) {
+    if (g_timing_package_on) return "60 FPS game logic is on";
+    if (sr_cheats_used()) return "cheats are on";
+    return NULL;
+}
+#endif
+
+static void adhoc_stock_only_toast(void) {
+    gui_toast(ACE_ONLINE_REFUSED_HEAD, ACE_ONLINE_REFUSED_TEXT);
+}
+
+#ifndef __3DS__
+/* The message once per try. A game that looks for a room asks again every few seconds, so a request
+ * that follows a refused one within this time belongs to the same try. */
+#define ADHOC_STOCK_ONLY_SAME_TRY_US 10000000u
+static void adhoc_stock_only_try(void) {
+    static uint64_t last_us;
+    static int asked;
+    const uint64_t now = sched_vtime_us();
+    if (!asked || now < last_us || now - last_us >= ADHOC_STOCK_ONLY_SAME_TRY_US)
+        adhoc_stock_only_toast();
+    asked = 1;
+    last_us = now;
+}
+#endif
+
+/* recomp.h. A session is up from its login until Term, a lost lobby included: the game's data
+ * streams outlive the lobby. */
+int sr_net_refuses_during_session(const char *what) {
+    if (!s_adhocctl.online_active || s_adhocctl.stock_only_refused) return 0;
+    fprintf(stderr, "HLE: refused during an online session: %s\n", what);
+    adhoc_stock_only_toast();
+    return 1;
 }
 
 /* PPSSPP-derived, not PSP-measured: attach NkAdhocTransport and log in using profile MAC/nick. */
@@ -1336,7 +1419,8 @@ static int adhocctl_attach_online_transport(const uint8_t id13[13], uint32_t *ou
         return 0;
     }
 
-    NkAdhocTransport *t = s_adhoc_test_transport;
+    const char *stock_only = adhoc_stock_only_refusal();
+    NkAdhocTransport *t = stock_only ? NULL : s_adhoc_test_transport;
     if (!t) {
         char host[NK_ADHOC_SERVER_MAX_LEN + 1u];
         if (adhoc_turned_off()) {
@@ -1353,7 +1437,7 @@ static int adhocctl_attach_online_transport(const uint8_t id13[13], uint32_t *ou
             fprintf(stderr, "HLE: online ad hocctl refused invalid SR_ADHOC_PORT_OFFSET\n");
             return 0;
         }
-        if (!adhoc_lan_host_ensure(host, lp, dp)) return 0;
+        if (!stock_only && !adhoc_lan_host_ensure(host, lp, dp)) return 0;
         NkAdhocRelayConfig cfg = {host, lp, dp, off};
         s_adhoc_relay_client = nk_relay_client_create(&cfg);
         if (!s_adhoc_relay_client) {
@@ -1362,6 +1446,10 @@ static int adhocctl_attach_online_transport(const uint8_t id13[13], uint32_t *ou
             if (out_err) *out_err = SCE_NET_ERROR_NO_SPACE;
             return 0;
         }
+        /* Nakagawa's mark on the name the server gets (#5842), when the launcher asks for it: the
+         * relay client adds it, so the registry and the game keep the plain nickname. */
+        const char *name_mark = getenv("SR_ADHOC_NAME_MARK");
+        nk_relay_client_set_name_mark(s_adhoc_relay_client, name_mark && strcmp(name_mark, "1") == 0);
         if (!s_adhoc_exit_hooked) {
             s_adhoc_exit_hooked = 1;
             (void)atexit(adhoc_process_exit);
@@ -1369,6 +1457,13 @@ static int adhocctl_attach_online_transport(const uint8_t id13[13], uint32_t *ou
         t = nk_relay_client_transport(s_adhoc_relay_client);
     }
     s_adhoc_active_transport = t;
+    s_adhocctl.stock_only_refused = stock_only != NULL;
+    if (stock_only) {
+        fprintf(stderr, "HLE: online ad hocctl refused: %s, and online everyone plays the original "
+                        "game; nothing is connected or sent\n", stock_only);
+        nk_relay_client_shutdown(s_adhoc_relay_client, stock_only);
+        return 1;
+    }
     if (t->ops->login(t, s_console.mac, nick, product) != NK_NET_OK) {
         const char *err = (s_adhoc_relay_client && t == nk_relay_client_transport(s_adhoc_relay_client))
                               ? nk_relay_client_last_error(s_adhoc_relay_client)
@@ -1443,7 +1538,7 @@ static uint32_t h_NetAdhocctlInit(CpuState *s) {
     for (uint32_t i = 0; i < 13u; i++) s_adhocctl.id[i] = id_bytes[i];
     s_adhocctl.inited = 1;
     s_adhocctl.online_active = online;
-    s_adhocctl.lobby_group = 0;
+    adhocctl_set_lobby_group(0);
     s_adhocctl.abandoned_joins = 0;
     s_adhocctl.abandoned_scans = 0;
     s_adhocctl.lobby_lost_reported = 0;
@@ -1608,6 +1703,16 @@ static uint32_t adhocctl_start(const char *name, int request, uint32_t group_add
         s_adhocctl.group_null = group_addr == 0u;
     }
 #ifndef __3DS__
+    if (s_adhocctl.online_active && s_adhocctl.stock_only_refused) {
+        if (request == ADHOCCTL_REQ_SCAN) s_adhoc_scan_count = 0;
+        adhoc_stock_only_try();
+        s_adhocctl.request = request;
+        s_adhocctl.request_due = sched_vtime_us() + ADHOC_UNANSWERED_US;
+        s_adhocctl.scan_shown = 0;
+        s_adhocctl.radio_used = 1;
+        sched_service_kick(s_adhocctl.thread_uid);
+        return 0u;
+    }
     if (s_adhocctl.online_active && s_adhoc_active_transport && s_adhoc_active_transport->ops) {
         NkAdhocTransport *t = s_adhoc_active_transport;
         int trc = NK_NET_OK;
@@ -1626,9 +1731,13 @@ static uint32_t adhocctl_start(const char *name, int request, uint32_t group_add
                 fprintf(stderr, "HLE: online %s failed%s%s\n", name,
                         (err && err[0]) ? ": " : "", (err && err[0]) ? err : "");
             }
-            return ADHOCCTL_ERROR_DISCONNECTED;
+            /* The lobby is gone: the request ends in adhoc_pump_lobby like one nobody answered. */
+            if (!s_adhoc_relay_client || t != nk_relay_client_transport(s_adhoc_relay_client) ||
+                !nk_relay_client_lobby_dead(s_adhoc_relay_client))
+                return ADHOCCTL_ERROR_DISCONNECTED;
+        } else if (request != ADHOCCTL_REQ_SCAN) {
+            adhocctl_set_lobby_group(1);
         }
-        if (request != ADHOCCTL_REQ_SCAN) s_adhocctl.lobby_group = 1;
         s_adhocctl.request = request;
         s_adhocctl.request_due = sched_vtime_us() + ADHOCCTL_ONLINE_REQUEST_TIMEOUT_US;
         s_adhocctl.scan_shown = 0;
@@ -1682,7 +1791,7 @@ static uint32_t h_NetAdhocctlDisconnect(CpuState *s) {
          * (Core/HLE/sceNetAdhoc.cpp:2981-2982). The DISCONNECT event follows either way. */
         if (s_adhocctl.lobby_group) {
             (void)s_adhoc_active_transport->ops->disconnect(s_adhoc_active_transport);
-            s_adhocctl.lobby_group = 0;
+            adhocctl_set_lobby_group(0);
         }
         s_adhocctl.request = ADHOCCTL_REQ_DISCONNECT;
         s_adhocctl.request_due = sched_vtime_us() + ADHOC_POLL_WAIT_STEP_US;
@@ -1745,6 +1854,14 @@ int hle_net_netconf_adhoc_step(int action, uint32_t group_addr, int *phase, uint
          * lost, and the game's handlers were told (adhoc_pump_lobby). *error stays 0. */
         return HLE_NETCONF_ADHOC_FAILED;
     }
+#ifndef __3DS__
+    if (s_adhocctl.online_active && s_adhoc_relay_client &&
+        nk_relay_client_lobby_dead(s_adhoc_relay_client)) { /* a refused session's too */
+        if (s_adhocctl.stock_only_refused) adhoc_stock_only_try();
+        *error = ADHOCCTL_ERROR_DISCONNECTED;
+        return HLE_NETCONF_ADHOC_FAILED;
+    }
+#endif
     uint8_t group[8];
     const int bad = adhocctl_check_group(name, group_addr, group);
     if (bad) {

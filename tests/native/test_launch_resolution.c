@@ -345,6 +345,7 @@ static int write_launch_environment_probe(void) {
     const char *code_capture = getenv("SR_CODE_CAPTURE");
     const char *boot_path = getenv("SR_BOOT_PATH");
     const char *adhoc_enabled = getenv("SR_ADHOC_ENABLED");
+    const char *adhoc_name_mark = getenv("SR_ADHOC_NAME_MARK");
     const char *adhoc_server = getenv("SR_ADHOC_SERVER");
     const char *adhoc_offset = getenv("SR_ADHOC_PORT_OFFSET");
     const char *adhoc_off_file = getenv("SR_ADHOC_OFF_FILE");
@@ -392,6 +393,7 @@ static int write_launch_environment_probe(void) {
                      "SR_BOOT_PATH=%s\n"
                      "SR_NICKNAME=%s\n"
                      "SR_ADHOC_ENABLED=%s\n"
+                     "SR_ADHOC_NAME_MARK=%s\n"
                      "SR_ADHOC_SERVER=%s\n"
                      "SR_ADHOC_PORT_OFFSET=%s\n"
                      "SR_ADHOC_OFF_FILE=%s\n"
@@ -434,6 +436,7 @@ static int write_launch_environment_probe(void) {
                      boot_path ? boot_path : "<unset>",
                      nickname ? nickname : "<unset>",
                      adhoc_enabled ? adhoc_enabled : "<unset>",
+                     adhoc_name_mark ? adhoc_name_mark : "<unset>",
                      adhoc_server ? adhoc_server : "<unset>",
                      adhoc_offset ? adhoc_offset : "<unset>",
                      adhoc_off_file ? adhoc_off_file : "<unset>",
@@ -705,6 +708,9 @@ static void test_no_iso_child_environment(const char *test_executable,
     char *old_adhoc_off = capture_environment_value("SR_ADHOC_PORT_OFFSET", &had_adhoc_off);
     char *old_adhoc_off_file = capture_environment_value("SR_ADHOC_OFF_FILE", &had_adhoc_off_file);
     set_environment_value("SR_ADHOC_ENABLED", "1");
+    bool had_adhoc_mark;
+    char *old_adhoc_mark = capture_environment_value("SR_ADHOC_NAME_MARK", &had_adhoc_mark);
+    set_environment_value("SR_ADHOC_NAME_MARK", "1");
     set_environment_value("SR_ADHOC_SERVER", "poisoned.adhoc.example:27312");
     set_environment_value("SR_ADHOC_PORT_OFFSET", "9999");
     set_environment_value("SR_ADHOC_OFF_FILE", "poisoned-online-off-file");
@@ -920,6 +926,7 @@ static void test_no_iso_child_environment(const char *test_executable,
     assert(strstr(observed, "SR_NICKNAME=Player\n") != NULL);
     assert(strstr(observed, "poisoned-parent-nickname") == NULL);
     assert(strstr(observed, "SR_ADHOC_ENABLED=0\n") != NULL);
+    assert(strstr(observed, "SR_ADHOC_NAME_MARK=0\n") != NULL);
     assert(strstr(observed, "SR_ADHOC_SERVER=\n") != NULL);
     assert(strstr(observed, "poisoned.adhoc.example") == NULL);
     assert(strstr(observed, "SR_ADHOC_PORT_OFFSET=\n") != NULL);
@@ -1057,6 +1064,28 @@ static void test_no_iso_child_environment(const char *test_executable,
            file's own _C lines decide and an inherited value names nothing. */
         assert(strstr(observed, "SR_CHEATS_CHOICES=\n") != NULL);
         assert(strstr(observed, "poisoned-parent-choices") == NULL);
+    }
+    {
+        /* Nakagawa's mark on the name (#5842): only when the launch asks for it, only with online
+           play on, and never for a game that hosts Local play. */
+        assert(strstr(observed, "SR_ADHOC_NAME_MARK=0\n") != NULL);
+        session.config.online_play_name_mark = true;
+        run_probe(&session, report_path, observed, sizeof(observed));
+        assert(strstr(observed, "SR_ADHOC_NAME_MARK=1\n") != NULL);
+        session.config.online_play = false;
+        run_probe(&session, report_path, observed, sizeof(observed));
+        assert(strstr(observed, "SR_ADHOC_NAME_MARK=0\n") != NULL);
+        session.config.online_play = true;
+        snprintf(session.config.local_play_host, sizeof(session.config.local_play_host), "%s",
+                 "192.168.1.20/24");
+        snprintf(session.config.online_play_server, sizeof(session.config.online_play_server),
+                 "%s", "192.168.1.20");
+        run_probe(&session, report_path, observed, sizeof(observed));
+        assert(strstr(observed, "SR_ADHOC_NAME_MARK=0\n") != NULL);
+        session.config.online_play_name_mark = false;
+        session.config.local_play_host[0] = '\0';
+        snprintf(session.config.online_play_server, sizeof(session.config.online_play_server),
+                 "%s", "socom.cc");
     }
     {
         /* Local play (#4085): this game hosts only when the host address is the server's own and
@@ -1879,6 +1908,7 @@ static void test_no_iso_child_environment(const char *test_executable,
     restore_environment_value("SR_NICKNAME", old_nickname, had_nickname);
     free(old_nickname);
     restore_environment_value("SR_ADHOC_ENABLED", old_adhoc_en, had_adhoc_en);
+    restore_environment_value("SR_ADHOC_NAME_MARK", old_adhoc_mark, had_adhoc_mark);
     free(old_adhoc_en);
     restore_environment_value("SR_ADHOC_SERVER", old_adhoc_srv, had_adhoc_srv);
     free(old_adhoc_srv);
@@ -6366,6 +6396,107 @@ static void memstick_changed_mark(const char *saves, const NkMemstickPaths *path
     free(found);
 }
 
+/* #5572: the move stopped between the stick's rename and its record, and an older Nakagawa saved
+   before the next start. That start finishes the move, the stick keeps the moved save, and the
+   later one is found for Bring In. A stick that differs from the plan is still refused. */
+static void memstick_stopped_promotion(const char *base, const char *folder, bool also_new_folder) {
+    const uint32_t saved = 1764000000u, promoted = 1765000000u, later = 1765800000u;
+    const char *slot = "TEST02151";
+    char saves[NK_MAX_PATH], old_file[NK_MAX_PATH], path[NK_MAX_PATH], error[512];
+    char occupied[NK_MAX_PATH], marker[NK_MAX_PATH], stick_file[NK_MAX_PATH], aside[NK_MAX_PATH];
+    memstick_fixture_path(saves, base, folder);
+    memstick_fixture_path(path, saves, "TEST02151/PSP/SAVEDATA/ALPHA00001");
+    assert(nk_platform_mkdir_p(path));
+    memstick_fixture_path(old_file, path, "DATA.BIN");
+    memstick_write_aged_file(old_file, "moved save", saved);
+    memstick_fixture_path(path, saves, "TEST02152/PSP/SAVEDATA/BETA00001");
+    assert(nk_platform_mkdir_p(path));
+    memstick_fixture_path(aside, path, "DATA.BIN");
+    memstick_write_aged_file(aside, "second game", saved);
+    NkMemstickPaths paths;
+    assert(nk_memstick_layout_paths(saves, &paths));
+    memstick_fixture_path(occupied, paths.migration, "TEST02151.json");
+    memstick_fixture_path(marker, paths.migration, "psp-savedata/promotion.json");
+    memstick_fixture_path(stick_file, paths.stick, "PSP/SAVEDATA/ALPHA00001/DATA.BIN");
+    memstick_fixture_path(aside, saves, "fixture-prior-record");
+
+    NkFileLock lock;
+    NkMemstickSavePlan plan;
+    assert(nk_platform_file_lock_acquire(&lock, paths.lock, 0u));
+    assert(nk_memstick_plan_stock_legacy(saves, NULL, 0u, NULL, 0u, &plan));
+    assert(nk_platform_mkdir_p(paths.migration));
+    write_file_utf8(occupied, "in the record's place");
+    assert(nk_memstick_prepare_shared(saves, &plan, "test-player 1.2.3", error, sizeof(error)) ==
+           NK_MEMSTICK_SHARED_REFUSED);
+    assert(strstr(error, "MIGRATION_SOURCE_RECORD_IO") && nk_platform_dir_exists(paths.stick));
+    nk_memstick_save_plan_free(&plan);
+    assert(nk_rename_noreplace_utf8(occupied, aside) == 0);
+
+    char *marker_text = read_text_file(marker);
+    assert(marker_text);
+    memstick_write_aged_file(marker, marker_text, promoted);
+    free(marker_text);
+    memstick_write_aged_file(old_file, "older player's progress", later);
+
+    write_file_utf8(stick_file, "not what was moved");
+    assert(nk_memstick_open_shared(saves, NULL, NULL, error, sizeof(error)) ==
+           NK_MEMSTICK_SHARED_REFUSED);
+    assert(strstr(error, "MIGRATION_DESTINATION_CONFLICT"));
+    write_file_utf8(stick_file, "moved save");
+    if (also_new_folder) {
+        /* A game the older player saved for the first time since: Bring In offers it later. */
+        memstick_fixture_path(path, saves, "TEST02150/PSP/SAVEDATA/GAMMA00001");
+        assert(nk_platform_mkdir_p(path));
+        memstick_fixture_path(aside, path, "DATA.BIN");
+        memstick_write_aged_file(aside, "first save of another game", later);
+    }
+    /* That new folder does not hide one that can't be read: a file where a folder was. */
+    memstick_fixture_path(path, saves, "TEST02152");
+    memstick_fixture_path(aside, saves, "fixture-second-folder");
+    assert(nk_rename_noreplace_utf8(path, aside) == 0);
+    write_file_utf8(path, "not a folder");
+    assert(nk_memstick_open_shared(saves, NULL, NULL, error, sizeof(error)) ==
+           NK_MEMSTICK_SHARED_REFUSED);
+    assert(strstr(error, "MIGRATION_SOURCE_UNREADABLE"));
+    assert(nk_remove_utf8(path) == 0 && nk_rename_noreplace_utf8(aside, path) == 0);
+    if (nk_memstick_open_shared(saves, NULL, NULL, error, sizeof(error)) != NK_MEMSTICK_SHARED_READY) {
+        fprintf(stderr, "stopped promotion: %s\n", error);
+        assert(false);
+    }
+    nk_platform_file_lock_release(&lock);
+    assert_file_text(stick_file, "moved save");
+    assert_file_text(old_file, "older player's progress");
+
+    /* Both later saves are found, the one in a folder that is new since included (#5946). */
+    NkMemstickChangedSource *found = NULL;
+    size_t found_count = 0u;
+    bool current = true;
+    assert(nk_memstick_find_changed_after_move(saves, &found, &found_count, &current) ==
+           NK_MEMSTICK_COLLISION_COPIED);
+    assert(found_count == (also_new_folder ? 2u : 1u) && !current);
+    assert(!strcmp(found[0].slot, slot) && !strcmp(found[0].name, "ALPHA00001") &&
+           found[0].saved_at == (int64_t)later && found[0].count == 1u);
+    if (also_new_folder)
+        assert(!strcmp(found[1].slot, "TEST02150") && !strcmp(found[1].name, "GAMMA00001") &&
+               found[1].saved_at == (int64_t)later && found[1].count == 1u);
+    free(found);
+    /* Bring In offers each later save, one in a folder that is new since included. */
+    NkMemstickPlanUnit offer;
+    assert(nk_memstick_savedata_bring_in_offer(saves, slot, &offer) == NK_MEMSTICK_COLLISION_COPIED);
+    assert(!strcmp(offer.name, "ALPHA00001"));
+    if (!also_new_folder) return;
+    assert(nk_memstick_savedata_bring_in_offer(saves, "TEST02150", &offer) ==
+           NK_MEMSTICK_COLLISION_COPIED);
+    assert(!strcmp(offer.name, "GAMMA00001"));
+}
+
+static void test_memstick_stopped_promotion_with_a_later_save(const char *base) {
+    puts("[LAUNCH_TEST] A move stopped after the rename finishes, with a later save in the old folder");
+    /* Alone, as in #5572: only the bytes of a save it moved differ, no folder is new. */
+    memstick_stopped_promotion(base, "memstick-stopped-promotion-changed", false);
+    memstick_stopped_promotion(base, "memstick-stopped-promotion", true);
+}
+
 /* #4585: an older Nakagawa (v0.0.4) still saves into the game's old folder after the move. The
    finding names that folder, its latest such save and when it was written, by the bytes the
    move copied and the time of the move's record; the status "changed-after-move" is written
@@ -9029,6 +9160,7 @@ int main(int argc, char **argv) {
     test_memstick_first_move_refuses_an_unjournalled_stick(base);
     test_memstick_first_move_names_a_damaged_journal(base);
     test_memstick_promotion_verifies_the_whole_stick(base);
+    test_memstick_stopped_promotion_with_a_later_save(base);
     test_memstick_first_move_names_a_stale_plan(base);
     test_memstick_set_aside_unfinished_move(base);
     test_memstick_kept_copy_for_two_folders(base);
