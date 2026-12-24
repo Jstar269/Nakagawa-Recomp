@@ -15393,13 +15393,6 @@ static void test_saves_backup_refuses_what_it_cannot_hold(void) {
 }
 
 #if defined(NK_SAVES_TEST_SEAMS)
-static size_t saves_test_backups(PlayerApp *app) {
-    PlayerSaveBackup list[16];
-    size_t total = 0;
-    (void)player_app_list_save_backups(app, 0, list, 16, &total);
-    return total;
-}
-
 static char s_saves_coming_path[NK_MAX_PATH * 3];
 static unsigned s_saves_coming_calls;
 
@@ -15420,6 +15413,13 @@ static void saves_test_file_goes(void) {
     } else {
         write_text_file(s_saves_coming_path, "back");
     }
+}
+
+static size_t saves_test_backups(PlayerApp *app) {
+    PlayerSaveBackup list[16];
+    size_t total = 0;
+    (void)player_app_list_save_backups(app, 0, list, 16, &total);
+    return total;
 }
 
 /* #2098 review B1, S2 and S3, through the fault seams (NK_SAVES_TEST_SEAMS): nothing is
