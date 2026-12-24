@@ -8008,6 +8008,34 @@ const char *player_plain_reason(const char *text) {
     return text;
 }
 
+/* The dispatcher and interpreter boundaries (dispatch_semantic_boundary_name in
+   src/rt/recomp.c), and the stops of the AOT linked-call return checks and of a resume there. */
+static const char *const k_processor_stops[] = {
+    "target-not-executable", "misaligned-control-target", "incomplete-executable-span",
+    "unsupported-interpreter-form", "invalid-guest-memory-access",
+    "misaligned-guest-memory-access", "invalid-control-flow", "interpreter-rejection",
+    "null-code-pointer", "null-data-pointer", "aot-return-target-mismatch",
+    "aot-return-tracking-corrupt", "aot-return-tracking-unavailable", "aot-return-scope-corrupt",
+    "aot-return-scope-pop", "resume-fault",
+};
+
+/* One stop has one name, the stop event's. The runtime's log line spells some of them its own way
+   (AOT_RETURN_TARGET_MISMATCH for aot-return-target-mismatch): every name read from the log goes
+   through here. A name that no stop event carries keeps the log's spelling. */
+static void player_stop_name_from_log(char *name) {
+    for (size_t i = 0; i < sizeof(k_processor_stops) / sizeof(k_processor_stops[0]); i++) {
+        const char *event = k_processor_stops[i];
+        size_t n = 0;
+        while (event[n] && (name[n] == event[n] || (name[n] == '_' && event[n] == '-') ||
+                            (name[n] >= 'A' && name[n] <= 'Z' && name[n] - 'A' + 'a' == event[n]))) {
+            n++;
+        }
+        if (event[n] || name[n]) continue;
+        memcpy(name, event, n);
+        return;
+    }
+}
+
 const char *player_runtime_stop_feature(const char *boundary) {
     /* By import-name prefix; scenetadhoc before scenet. */
     static const struct { const char *prefix; const char *feature; } imports[] = {
@@ -8022,14 +8050,6 @@ const char *player_runtime_stop_feature(const char *boundary) {
         {"scenet", "online features"},
         {"scehttp", "online features"},
     };
-    /* The dispatcher and interpreter boundaries (dispatch_semantic_boundary_name
-       in src/rt/recomp.c), and the AOT linked-call return check there. */
-    static const char *const processor[] = {
-        "target-not-executable", "misaligned-control-target", "incomplete-executable-span",
-        "unsupported-interpreter-form", "invalid-guest-memory-access",
-        "misaligned-guest-memory-access", "invalid-control-flow", "interpreter-rejection",
-        "null-code-pointer", "null-data-pointer", "aot-return-target-mismatch",
-    };
     static const char import_prefix[] = "unsupported-import-";
     if (!boundary) return "a system feature";
     if (strncmp(boundary, import_prefix, sizeof(import_prefix) - 1u) == 0) {
@@ -8042,8 +8062,8 @@ const char *player_runtime_stop_feature(const char *boundary) {
         return "a system feature";
     }
     if (strncmp(boundary, "host-fiber-stack-", 17) == 0) return "a processor feature";
-    for (size_t i = 0; i < sizeof(processor) / sizeof(processor[0]); i++) {
-        if (strcmp(boundary, processor[i]) == 0) return "a processor feature";
+    for (size_t i = 0; i < sizeof(k_processor_stops) / sizeof(k_processor_stops[0]); i++) {
+        if (strcmp(boundary, k_processor_stops[i]) == 0) return "a processor feature";
     }
     return "a system feature";
 }
@@ -9949,6 +9969,7 @@ static bool player_startup_stop_line(const char *line, char *code, size_t capaci
     if (!n || n >= capacity || (name[n] && name[n] != ':' && name[n] != ';')) return false;
     memcpy(code, name, n);
     code[n] = '\0';
+    player_stop_name_from_log(code);
     return true;
 }
 

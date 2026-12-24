@@ -41398,6 +41398,39 @@ int main(int argc, char **argv) {
         set_environment_value("NK_REPEAT_LAUNCH_EXIT_CODE", "0");
         repeat_launch_and_settle(rep, first_index, 11000, 12000, memstick1);
 
+        /* One stop has one name: the log spells it in capitals and the event does not. With both,
+           and with the log line alone, the card has the title of a stop while starting and the
+           event's name. */
+        set_environment_value("NK_REPEAT_LAUNCH_STOP_REASON", "stop-events");
+        set_environment_value("NK_REPEAT_LAUNCH_EXIT_CODE", "9");
+        static const struct { const char *log, *event; } spelled_stops[] = {
+            {"AOT_RETURN_TARGET_MISMATCH", "aot-return-target-mismatch"},
+            {"AOT_RETURN_TRACKING_CORRUPT", "aot-return-tracking-corrupt"},
+            {"AOT_RETURN_TRACKING_UNAVAILABLE", "aot-return-tracking-unavailable"},
+            {"AOT_RETURN_SCOPE_CORRUPT", "aot-return-scope-corrupt"},
+            {"AOT_RETURN_SCOPE_POP", "aot-return-scope-pop"},
+            {"RESUME_FAULT", "resume-fault"},
+        };
+        for (size_t i = 0; i < 2u * (sizeof(spelled_stops) / sizeof(spelled_stops[0])); ++i) {
+            const char *log = spelled_stops[i / 2u].log;
+            const char *event = spelled_stops[i / 2u].event;
+            char lines[256];
+            snprintf(lines, sizeof(lines), "SEMANTIC_BOUNDARY: %s: synthetic detail%s%s", log,
+                     i % 2u ? "" : "|BOOT_EVENT phase=stop reason=semantic-boundary boundary=",
+                     i % 2u ? "" : event);
+            set_environment_value("NK_REPEAT_LAUNCH_STOP_EVENTS", lines);
+            assert(player_app_launch_game(rep, first_index));
+            assert(nk_launch_wait(&rep->launch_session, 10000) == 9);
+            assert(player_app_monitor_game_session(rep, 12000));
+            assert(strcmp(rep->last_error.error_code, "RUNTIME_SEMANTIC_BOUNDARY") == 0);
+            assert(strcmp(rep->last_error.title, "This game needs something Nakagawa can't do yet") == 0);
+            assert(strcmp(rep->last_error.stop_boundary, event) == 0);
+            assert(strstr(rep->last_error.boundary_text, event) != NULL);
+            assert(strstr(rep->last_error.message, "a processor feature") != NULL);
+            assert(strcmp(rep->games[first_index].last_startup_stop, event) == 0);
+        }
+        set_environment_value("NK_REPEAT_LAUNCH_EXIT_CODE", "0");
+
         /* A raw diagnostic can also be the last line before the child ends. */
         set_environment_value("NK_REPEAT_LAUNCH_STOP_REASON", "stop-events");
         set_environment_value("NK_REPEAT_LAUNCH_STOP_EVENTS",

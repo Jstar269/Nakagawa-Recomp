@@ -1149,6 +1149,173 @@ class LibraryTests(unittest.TestCase):
         self.assertEqual(sorted(found - codes_in("library", "report", "decrypt")), [])
 
 
+#: What ends the run, or raises the fatal flow that does.
+_RUN_END = re.compile(
+    r"\b(?:exit|_Exit|_exit|abort|longjmp|sr_run_end|driver_run_end|aot_return_stop)\s*\("
+    r"|\bflow_kind\s*=\s*SR_FLOW_FATAL\b")
+_RUN_END_OR_RETURN = re.compile(_RUN_END.pattern + r"|\breturn\b(?!\s+driver_run_end)")
+#: What writes a stop event: the runtime's recorders, or the event line itself.
+_STOP_EVENT = re.compile(
+    r"BOOT_EVENT phase=stop |\b(?:dispatch_record_\w+|aot_return_stop|sched_record_deadlock_stop"
+    r"|hle_record_unsupported_import_stop)\s*\(")
+_LOG_LINE = re.compile(
+    r'\b(?:f?printf\s*\(\s*stderr\s*,|nk_guest_log\s*\(|fputs\s*\()'
+    r'\s*((?:"(?:\\.|[^"\\])*"|\s|PRI[a-zA-Z]\d+)+)')
+#: The name a log line starts with: NAME_WITH_PARTS, or any name after "SEMANTIC_BOUNDARY: ".
+_LOG_NAME = re.compile(
+    r"\s*(?:SEMANTIC_BOUNDARY: (%s|[A-Za-z][\w-]*)|([A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+))(?=[:; ])")
+_SELFTEST_ARM = re.compile(r"[ \t]*#[ \t]*(if|ifdef|ifndef|else|elif|endif)\b(.*)")
+#: Parts of src/rt that are other projects' libraries, or that no game's run links.
+_NOT_A_GAME_RUN = re.compile(r"/(?:h264_ffmpeg_sub|atrac3p)/|selftest|_harness\.c$|/funcdiff\.c$")
+
+
+def _without_selftest_arms(text: str) -> str:
+    """The arms a shipped build compiles: a condition on a selftest macro is false there."""
+    kept: list[str] = []
+    dead: list[bool] = []
+    arms: list[bool] = []   # whether the open condition is a selftest's; else both arms may ship
+    for line in text.splitlines(keepends=True):
+        if match := _SELFTEST_ARM.match(line):
+            kind, condition = match.groups()
+            selftest = re.search(r"\w*(?:SELFTEST|LIVENESS_TEST)\b", condition) is not None
+            if kind in {"if", "ifdef", "ifndef"}:
+                negated = kind == "ifndef" or re.search(r"!\s*defined", condition) is not None
+                dead.append(selftest and not negated)
+                arms.append(selftest)
+            elif kind in {"else", "elif"} and arms[-1]:
+                dead[-1] = not dead[-1]
+            elif kind == "endif":
+                dead.pop()
+                arms.pop()
+            kept.append("\n")
+        else:
+            kept.append("\n" if any(dead) else line)
+    return "".join(kept)
+
+
+def _named_stops(text: str) -> list[tuple[str, bool]]:
+    """(name, whether a stop event is written) for each named log line that a run ends after.
+
+    A line counts when the run ends after it, in the same function and before any return: an
+    error the game gets back is no stop. A line printed by a helper whose caller ends the run is
+    not seen here.
+    """
+    code = _without_selftest_arms(_C_COMMENT_OR_LITERAL.sub(
+        lambda m: m[0] if m[0].startswith(('"', "'")) else re.sub(r"[^\n]", " ", m[0]), text))
+    stops = []
+    for line in _LOG_LINE.finditer(code):
+        words = "".join(re.findall(r'"((?:\\.|[^"\\])*)"', line[1]))
+        name = _LOG_NAME.match(words)
+        if name is None:
+            continue
+        close = re.compile(r"^\}", re.M).search(code, line.end())
+        rest = code[line.end():close.start() if close else len(code)]
+        end = _RUN_END_OR_RETURN.search(rest)
+        if end is None or end[0] == "return":
+            continue
+        # A fatal flow ends the run after the function's return: the event may follow it.
+        after = re.compile(r"\breturn\b").search(rest, end.end())
+        limit = end.end() if "flow_kind" not in end[0] else after.start() if after else len(rest)
+        event = _STOP_EVENT.search(rest, 0, limit) is not None
+        found = [name[1] or name[2]]
+        if found == ["%s"]:
+            # The name is the function's argument: its callers give it.
+            heads = re.findall(r"^\w[\w \t*]*?\b(\w+)\([^;{}]*\)\s*\{", code[:line.start()], re.M)
+            found = re.findall(rf'\b{heads[-1]}\(\s*"([\w-]+)"', code) or [heads[-1]]
+        stops += [(one, event) for one in found]
+    return stops
+
+
+#: Every named stop in src/rt that writes no stop event, by the reason. A new one belongs here only
+#: with a reason of its own: a stop a game can reach needs an event, or the launcher shows no name.
+STOPS_WITHOUT_EVENT = {
+    "it follows a stop that has written its own event": {
+        "HLE_BOUNDARY_STOP", "adhocctl-handler-fault", "matching-handler-fault",
+    },
+    "a developer's switch or script was refused, or ended the run as it was asked to": {
+        "DRIVER_EXPECT_U32", "GE_CAPTURE", "LOADSTATE_REFUSED", "LOADSTATE_STOPPED",
+        "REPLAY_REFUSED", "ROUTE_FAIL", "SAVESTATE_REFUSED", "SR_COSIM_FATAL", "SR_DETERMINISTIC_CLOCK",
+        "SR_DETERMINISTIC_SLICE_US", "SR_FBDUMP", "SR_NOVBPACE", "SR_PAUSE_SCRIPT", "SR_RECORD",
+        "SR_REPLAY_CHECKPOINTS", "SR_REPLAY_CHECKPOINT_EVERY", "SR_SAMPLE_SPEC", "SR_SAVESTATE_AT",
+        "STALE_CODE_DETECT",
+    },
+    "the line reports state; the run's end after it is the watchdog's or the game's own": {
+        "BOOT_EVENT", "TRACE_EXIT", "WATCHDOG_DISPLAY", "WATCHDOG_MPEG", "WATCHDOG_PSMF",
+    },
+    "a Lite build has no launcher that reads events": {
+        "LITE_64M_RAM_REQUIRED", "LITE_DISC_METADATA_UNSUPPORTED", "LITE_ENTRY_INVALID",
+        "LITE_GUEST_ADDRESS_OUT_OF_RANGE", "LITE_GUEST_STACK_UNAVAILABLE",
+        "LITE_HOST_HEAP_UNAVAILABLE", "LITE_LOAD_SEGMENT_OUT_OF_RANGE", "LITE_METADATA_UNREADABLE",
+        "LITE_PARTITION_UNAVAILABLE", "LITE_STACK_GUARD_UNMAP_FAILED",
+        "LITE_TITLE_IMAGE_SIZE_MISMATCH",
+    },
+    "a gap: the launcher shows this stop without its name once a frame was drawn": {
+        "DISPATCH_TABLE_FULL", "ENHANCEMENT_DATA_MISMATCH", "GE_CALL_GUEST", "GE_CALL_GUEST_RV",
+        "GUEST_MEMORY_CHANNEL_UNAVAILABLE", "HLE_REGISTRY_FULL",
+        "LOAD_EXEC_ARGUMENT_STAGE_REFUSED", "LOAD_EXEC_SCHEDULER_RESET_REFUSED", "MPEG_CALL_GUEST",
+        "SR_CPU_FATAL",
+        "SR_IMPORT_FATAL", "SR_PAUSE", "SR_PROCESS_END", "TAIL_TRANSFER_FAULT",
+        "VARIABLE_IMPORT_INVALID", "VRAM_DEPTH_WRITEBACK_FAILED", "VRAM_RENDERER_READBACK_FAILED",
+        "VTIMER_HANDLER",
+    },
+}
+
+
+class NamedStopEventTests(unittest.TestCase):
+    def test_every_named_stop_of_the_runtime_writes_an_event_or_has_a_reason(self) -> None:
+        silent: dict[str, set[str]] = {}
+        recorded: set[str] = set()
+        for path in sorted((ROOT / "src" / "rt").rglob("*.[ch]")):
+            where = path.relative_to(ROOT).as_posix()
+            if _NOT_A_GAME_RUN.search(where):
+                continue
+            for name, event in _named_stops(path.read_text(encoding="utf-8")):
+                if event:
+                    recorded.add(name)
+                else:
+                    silent.setdefault(name, set()).add(where)
+        reasons = [name for names in STOPS_WITHOUT_EVENT.values() for name in names]
+        self.assertEqual(len(reasons), len(set(reasons)), "a name has two reasons")
+        new = {name: sorted(files) for name, files in silent.items() if name not in reasons}
+        self.assertEqual(new, {}, "a named stop writes no stop event for the launcher")
+        self.assertEqual(set(reasons) - set(silent), set(), "no such stop any more")
+        self.assertLessEqual(
+            {"AOT_RETURN_SCOPE_CORRUPT", "AOT_RETURN_SCOPE_POP", "AOT_RETURN_TARGET_MISMATCH",
+             "AOT_RETURN_TRACKING_CORRUPT", "AOT_RETURN_TRACKING_UNAVAILABLE", "GUEST_DEADLOCK",
+             "RESUME_FAULT", "UNSUPPORTED_IMPORT", "null-data-pointer"}, recorded)
+
+    def test_a_new_named_stop_without_an_event_is_found(self) -> None:
+        def stops(body: str) -> list[tuple[str, bool]]:
+            return _named_stops("static void f(CpuState *s) {\n" + body + "\n}\n")
+        line = 'fprintf(stderr, "SEMANTIC_BOUNDARY: NEW_STOP: at 0x%08" PRIx32 "\\n", pc);\n'
+        record = 'dispatch_record_semantic_stop_issue("new-stop", 1u);\n'
+        self.assertEqual(stops(line + "exit(1);"), [("NEW_STOP", False)])
+        self.assertEqual(stops(line + "s->flow_kind = SR_FLOW_FATAL;\nreturn;"), [("NEW_STOP", False)])
+        self.assertEqual(stops(line + record + "exit(1);"), [("NEW_STOP", True)])
+        self.assertEqual(stops(line + "exit(1);\n" + record), [("NEW_STOP", False)])
+        self.assertEqual(stops(line + "/* " + record.strip() + " */ exit(1);"), [("NEW_STOP", False)])
+        self.assertEqual(stops(line + "return;"), [])   # an error the game gets back
+        self.assertEqual(stops("#ifdef SR_X_SELFTEST\n" + line + "#endif\nexit(1);"), [])
+        named = ('static void g(const char *code) {\n'
+                 'fprintf(stderr, "SEMANTIC_BOUNDARY: %s; x\\n", code);\nexit(1);\n}\n'
+                 'void h(void) {\ng("ONE_STOP");\n}\n')
+        self.assertEqual(_named_stops(named), [("ONE_STOP", False)])
+
+    def test_the_player_reads_both_spellings_of_a_stop_as_one(self) -> None:
+        """A stop whose log line is spelled otherwise is in the table the player folds names by."""
+        player = (ROOT / "src" / "player" / "player_state.c").read_text(encoding="utf-8")
+        table = player.split("k_processor_stops[] = {", 1)[1].split("};", 1)[0]
+        folded = set(re.findall(r'"([a-z0-9-]+)"', table))
+        spelled = set()
+        for path in sorted((ROOT / "src" / "rt").rglob("*.[ch]")):
+            for log in re.findall(r"SEMANTIC_BOUNDARY: ([A-Z][A-Z0-9_]+)",
+                                  path.read_text(encoding="utf-8")):
+                spelled.add(log.lower().replace("_", "-"))
+        both = spelled & set(REGISTRY["stop_boundaries"]["names"])
+        self.assertIn("aot-return-target-mismatch", both)
+        self.assertLessEqual(both, folded)
+
+
 class StopBoundaryTests(unittest.TestCase):
     def test_every_stop_boundary_the_runtime_writes_is_registered(self) -> None:
         body = _c_function("src/rt/recomp.c", "dispatch_semantic_boundary_name")
@@ -1159,6 +1326,10 @@ class StopBoundaryTests(unittest.TestCase):
         recorded = dict(re.findall(
             r'dispatch_record_semantic_stop_issue\(\s*"([a-z0-9-]+)",\s*(\d+)u\)', recomp))
         self.assertGreater(len(recorded), 1)
+        # The linked-call tracking's stops go through aot_return_stop, under the same issue.
+        helper = _c_function("src/rt/recomp.c", "aot_return_stop")
+        self.assertIn("dispatch_record_semantic_stop_issue(boundary, 1034u);", helper)
+        recorded.update(dict.fromkeys(re.findall(r'"(aot-return-[a-z-]+)"', recomp), "1034"))
         # The scheduler names a deadlock end the same way, with its issue (#3382).
         sched = (ROOT / "src" / "rt" / "sched.c").read_text(encoding="utf-8")
         deadlock = re.findall(r'#define SCHED_GUEST_DEADLOCK_BOUNDARY\s+"([a-z0-9-]+)"', sched)
