@@ -16249,7 +16249,7 @@ class PlayerUiStringSourceTests(unittest.TestCase):
             if call == "snprintf":
                 # The status of a refused request goes to the developer log's detail only (#5568).
                 return token in cls.UPDATE_CHECK_FILE_NAMES or (
-                    token == '"HTTP %d"' and "error->detail" in before)
+                    token in {'"HTTP %d"', '"HTTP 407 (proxy sign-in)"'} and "error->detail" in before)
             if call == "fputs":
                 return token == '"Nakagawa is unpacking an update here.\\n"'
             if call == "fdopen":
