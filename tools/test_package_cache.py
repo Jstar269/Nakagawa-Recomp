@@ -2725,11 +2725,36 @@ class PackageCacheTests(unittest.TestCase):
             source.write_bytes(b"object bytes")
             key = "1" * 64
             self.assertTrue(objects.store(key, source))
-            for folder in (objects.root, objects.path_for(key).parent):
-                with self.subTest(folder.name, link=link.__name__), link(folder):
-                    self.assertEqual(objects.entries(), [])
-                    self.assertEqual((objects.size(), objects.prune(0), objects.clear()), (0, 0, 0))
-            self.assertTrue(objects.path_for(key).is_file())
+            with self.subTest("object folder", link=link.__name__), link(objects.path_for(key).parent):
+                self.assertEqual(objects.entries(), [])
+                self.assertEqual((objects.size(), objects.prune(0), objects.clear()), (0, 0, 0))
+                # What cleanup cannot see is not read or written either, so it cannot grow.
+                self.assertFalse(objects.fetch(key, self.root / "b.o"))
+                self.assertFalse(objects.store("11" + "2" * 62, source))
+            self.assertEqual(objects.entries(), [objects.path_for(key)])
+
+    def test_an_object_cache_moved_to_another_drive_keeps_its_limit(self) -> None:
+        """The user may link the cache's own folder: reads, writes and cleanup all go through."""
+        source = self.root / "a.o"
+        source.write_bytes(b"object bytes")
+        keys = [digit * 64 for digit in "1234"]
+        for link in (self._junction_mark, self._real_link):
+            objects = package_cache.ObjectCache(self.root.resolve() / link.__name__ / "objects")
+            objects.root.mkdir(parents=True)
+            with self.subTest(link=link.__name__), link(objects.root):
+                for index, key in enumerate(keys):
+                    self.assertTrue(objects.store(key, source))
+                    os.utime(objects.path_for(key), (index + 1, index + 1))
+                old = objects.path_for(keys[0]).with_suffix(".o")
+                old.write_bytes(b"an object without a digest")
+                size = objects.path_for(keys[0]).stat().st_size
+                self.assertEqual(objects.size(), 4 * size + old.stat().st_size)
+                self.assertEqual(objects.prune(2 * size), 3)
+                self.assertEqual(objects.size(), 2 * size)
+                self.assertFalse(objects.fetch(keys[0], self.root / "b.o"))
+                self.assertTrue(objects.fetch(keys[3], self.root / "b.o"))
+                self.assertEqual(objects.clear(), 2)
+                self.assertEqual([path for path in objects.root.rglob("*") if path.is_file()], [])
 
     def test_title_identity_is_not_written_into_a_linked_folder(self) -> None:
         for link in (self._junction_mark, self._real_link):
@@ -3708,6 +3733,29 @@ class ObjectCacheTests(unittest.TestCase):
                 self.assertFalse(cache.fetch(key, destination))
             self.assertTrue(cache.store(key, source))
             self.assertTrue(cache.fetch(key, destination))
+
+    def test_a_file_system_error_in_a_fetch_never_ends_the_build(self) -> None:
+        with tempfile.TemporaryDirectory() as scratch:
+            cache = package_cache.ObjectCache(Path(scratch) / "objects")
+            source = Path(scratch) / "a.o"
+            source.write_bytes(b"object bytes")
+            key = format(1, "064x")
+            destination = Path(scratch) / "build" / "a.o"
+            self.assertTrue(cache.store(key, source))
+            for error in (PermissionError(13, "Permission denied"), OSError(5, "I/O error")):
+                with self.subTest("read", error=error), \
+                        mock.patch.object(Path, "read_bytes", side_effect=error):
+                    self.assertFalse(cache.fetch(key, destination))
+                self.assertFalse(destination.exists())
+                self.assertEqual(cache.damaged, 0, "an unreadable object is not known to be damaged")
+                self.assertTrue(cache.path_for(key).is_file())
+
+            # The object is in place although its last use could not be recorded.
+            with mock.patch.object(package_cache.os, "utime",
+                                   side_effect=PermissionError(13, "Permission denied")) as utime:
+                self.assertTrue(cache.fetch(key, destination))
+            utime.assert_called_once()
+            self.assertEqual(destination.read_bytes(), source.read_bytes())
 
     def test_an_object_is_on_the_disk_before_it_has_its_name(self) -> None:
         with tempfile.TemporaryDirectory() as scratch:

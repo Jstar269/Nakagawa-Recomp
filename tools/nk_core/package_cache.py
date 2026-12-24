@@ -2576,7 +2576,11 @@ def object_cache_key(
 
 
 class ObjectCache:
-    """Objects stored as ``<root>/<key[:2]>/<key>.nko``; reads and writes never fail a build."""
+    """Objects stored as ``<root>/<key[:2]>/<key>.nko``; reads and writes never fail a build.
+
+    The root may be a link, so that the user can keep it on another drive: it is read, written
+    and pruned through the link. A linked folder inside it is not the cache's and is not used.
+    """
 
     def __init__(self, root: Path | str):
         self.root = Path(root)
@@ -2595,7 +2599,7 @@ class ObjectCache:
         """
         cached = self.path_for(key)
         try:
-            if is_link(cached) or not cached.is_file():
+            if is_link(cached.parent) or is_link(cached) or not cached.is_file():
                 return False
             stored = cached.read_bytes()
         except OSError:
@@ -2629,7 +2633,7 @@ class ObjectCache:
         cached = self.path_for(key)
         source = Path(source)
         try:
-            if is_link(source) or not source.is_file():
+            if is_link(cached.parent) or is_link(source) or not source.is_file():
                 return False
             data = source.read_bytes()
             if not data:
@@ -2644,7 +2648,10 @@ class ObjectCache:
         return self._files(_OBJECT_CACHE_ENTRY_RE)
 
     def _files(self, *names: re.Pattern[str]) -> list[Path]:
-        if not self._is_folder(self.root):
+        try:
+            if not self.root.is_dir():
+                return []
+        except OSError:
             return []
         found: list[Path] = []
         for shard in self.root.iterdir():

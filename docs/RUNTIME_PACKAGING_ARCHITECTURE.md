@@ -486,6 +486,9 @@ the disk before it gets its name. An object that does not match its digest is re
 and compiled again, and the build log says how many there were. The `.o` files that
 older versions kept in the same folders have no digest: they are never used, and the
 first build that finishes compiling removes them (#5702).
+Either folder below may itself be a symlink or a junction, for example to another drive:
+builds read, store and prune through it, so its limit holds there too. A link inside the
+folder is neither used nor pruned.
 
 * `<user data>/cache/objects/` holds runtime and game objects.
   `NK_OBJECT_CACHE_MAX_BYTES` bounds it (default 2 GiB, least recently used first).

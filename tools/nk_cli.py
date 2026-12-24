@@ -2595,7 +2595,7 @@ def _prune_package_cache(cache_dir: Path, protected_entry: Path | None = None) -
     protected_entries, protected_stages = references
     if protected_entry is not None:
         protected_entry = protected_entry.resolve(strict=False)
-        if protected_entry.is_dir() and not _is_link(protected_entry):
+        if protected_entry.is_dir():
             protected_entries.add(protected_entry)
     previous_limit = package_cache.cache_entry_limit()
     removed, remaining = package_cache.prune_cache(
