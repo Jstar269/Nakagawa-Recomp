@@ -16521,6 +16521,18 @@ static void d3_step(CpuState *cpu) {
     (void)sr_syscall(cpu, NID_SCE_KERNEL_DELAY_THREAD);
 }
 
+/* 1 while fast forward's key would work, 0 while the session holds it back (#5841). It is held from
+ * the request for a room on, and every way out of the room must let it go.
+ * MUTANT: the lost lobby (the turn-off ends as one), the timeout or adhoc_release_transport leaves the
+ * room set -- the steps below that take that way out find fast forward still held.
+ * MUTANT: adhocctl_start sets the room for a Scan too -- d3.3 finds it held. */
+static int adh_ff_works(void) {
+    ace_ff_hold(1);
+    const int works = ace_ff_requested();
+    ace_ff_hold(0);
+    return works;
+}
+
 static void d3_main_fn(CpuState *cpu) {
     char msg[288];
     const char product[9] = {'T', 'E', 'S', 'T', '0', '0', '0', '0', '3'};
@@ -16535,6 +16547,7 @@ static void d3_main_fn(CpuState *cpu) {
            adh(ADH_NID_ADD_HANDLER, ADH_HANDLER, 0u, 0u) == 0u,
            "d3.1: Net/Adhocctl init");
     expect(adh(ADH_NID_CREATE, adh_name(0, "D3DROP1"), 0u, 0u) == 0u, "d3.1: Create returns 0");
+    expect(!adh_ff_works(), "d3.1: no fast forward once a room is asked for");
     for (int w = 0; w < 100 && s_adh_events == 0u; w++) {
 #ifdef _WIN32
         Sleep(1u);
@@ -16550,9 +16563,11 @@ static void d3_main_fn(CpuState *cpu) {
              s_adh_events ? ADH_AT(0).error : 0u, adh_state());
     expect(s_adh_events == 1u && ADH_AT(0).event == 2 &&
            ADH_AT(0).error == 0x80410b09u && adh_state() == 0u, msg);
+    expect(adh_ff_works(), "d3.1: fast forward works again after a lobby lost before the join ended");
     const uint32_t after_dead = adh(ADH_NID_SCAN, 0u, 0u, 0u);
     snprintf(msg, sizeof(msg), "d3.1: Scan after dead lobby returns DISCONNECTED, not BUSY (0x%08x)", after_dead);
     expect(after_dead == 0x80410b09u, msg);
+    expect(adh_ff_works(), "d3.1: a refused Scan holds nothing");
     expect(adh(ADH_NID_TERM, 0u, 0u, 0u) == 0u &&
            net_call(ADH_NID_NET_TERM, 0u, 0u, 0u, 0u, 0u) == 0u, "d3.1: cleanup");
 
@@ -16573,6 +16588,7 @@ static void d3_main_fn(CpuState *cpu) {
              adh_state(), s_adh_events, s_adh_events ? ADH_AT(0).event : -1,
              s_adh_events ? ADH_AT(0).error : 0u);
     expect(d32_in_group, msg);
+    expect(!d32_in_group || !adh_ff_works(), "d3.2: no fast forward in the group");
     if (d32_in_group && mr_drop_lobby_mid_session(cpu, s_d3_srv, "d3.2")) {
         for (int w = 0; w < 100 && s_adh_events < 2u; w++) d3_step(cpu);
         snprintf(msg, sizeof(msg),
@@ -16581,6 +16597,7 @@ static void d3_main_fn(CpuState *cpu) {
                  s_adh_events > 1u ? ADH_AT(1).error : 0u, adh_state());
         expect(s_adh_events == 2u && ADH_AT(1).event == 2 &&
                ADH_AT(1).error == 0x80410b09u && adh_state() == 0u, msg);
+        expect(adh_ff_works(), "d3.2: fast forward works again after the lobby was lost in the group");
     }
     expect(adh(ADH_NID_TERM, 0u, 0u, 0u) == 0u &&
            net_call(ADH_NID_NET_TERM, 0u, 0u, 0u, 0u, 0u) == 0u, "d3.2: cleanup");
@@ -16593,6 +16610,7 @@ static void d3_main_fn(CpuState *cpu) {
            adh_init(0x2000u, 0x30u, ADH_ID) == 0u &&
            adh(ADH_NID_ADD_HANDLER, ADH_HANDLER, 0u, 0u) == 0u &&
            adh(ADH_NID_SCAN, 0u, 0u, 0u) == 0u, "d3.3: Scan starts against silent lobby");
+    expect(adh_ff_works(), "d3.3: a Scan joins no room: fast forward works during it");
     for (int w = 0; w < 120 && s_adh_events == 0u; w++) {
         cpu->r[4] = 50000u; /* 120 * 50ms = 6.0s virtual time > 5.0s adhocDefaultTimeout */
         (void)sr_syscall(cpu, NID_SCE_KERNEL_DELAY_THREAD);
@@ -16664,6 +16682,7 @@ static void d3_main_fn(CpuState *cpu) {
            adh(ADH_NID_ADD_HANDLER, ADH_HANDLER, 0u, 0u) == 0u &&
            adh(ADH_NID_CREATE, adh_name(0, "D3LATE1"), 0u, 0u) == 0u,
            "d3.5: Create starts against a lobby that holds its answer back");
+    expect(!adh_ff_works(), "d3.5: no fast forward while the join waits");
     for (int w = 0; w < 20; w++) d3_step(cpu); /* the join reaches the server in real time */
     for (int w = 0; w < 120 && s_adh_events == 0u; w++) {
         cpu->r[4] = 50000u; /* 120 * 50 ms = 6.0 s of guest time, past the 5.0 s bound */
@@ -16675,6 +16694,7 @@ static void d3_main_fn(CpuState *cpu) {
              s_adh_events ? ADH_AT(0).error : 0u, adh_state());
     expect(s_adh_events == 1u && ADH_AT(0).event == 0 &&
            ADH_AT(0).error == 0x80410b05u && adh_state() == 0u, msg);
+    expect(adh_ff_works(), "d3.5: fast forward works again after the join timed out");
     for (int w = 0; w < 200 && s_d3_srv->leaves_seen == leaves1; w++) d3_step(cpu);
     snprintf(msg, sizeof(msg), "d3.5: the lobby is told the abandoned join is over (leaves=%d kicked=%d)",
              s_d3_srv->leaves_seen - leaves1, s_d3_srv->kicked - kicked1);
@@ -16722,7 +16742,10 @@ static void d3_main_fn(CpuState *cpu) {
     expect(end_rc == 0u && adh_state() == 1u && s_adh_events == 4u && ADH_AT(3).event == 1 &&
            list_rc == 0u && MEM_R32(ADH_P2_LEN) == 0u && param_rc == 0u &&
            MEM_R8(ADH_P2_STAT + 145u) == 0x77u && s_d3_srv->kicked == kicked1, msg);
-    expect(adh(ADH_NID_TERM, 0u, 0u, 0u) == 0u &&
+    expect(!adh_ff_works(), "d3.5: no fast forward in the group");
+    const uint32_t d35_term = adh(ADH_NID_TERM, 0u, 0u, 0u);
+    expect(adh_ff_works(), "d3.5: fast forward works again after a Term made in the group");
+    expect(d35_term == 0u &&
            net_call(ADH_NID_NET_TERM, 0u, 0u, 0u, 0u, 0u) == 0u, "d3.5: cleanup");
     s_d3_done = 1;
 }
@@ -16767,6 +16790,7 @@ static void off_main_fn(CpuState *cpu) {
         (void)net_call(ADH_NID_NET_TERM, 0u, 0u, 0u, 0u, 0u);
         return;
     }
+    expect(!adh_ff_works(), "off: no fast forward in the group");
     /* The launcher turns Online play off: it creates the file SR_ADHOC_OFF_FILE names. */
     FILE *marker = fopen(s_off_path, "wb");
     expect(marker != NULL, "off: the marker file is written");
@@ -16780,6 +16804,7 @@ static void off_main_fn(CpuState *cpu) {
              s_adh_events > 1u ? ADH_AT(1).error : 0u, adh_state(), off_active_peers());
     expect(s_adh_events == 2u && ADH_AT(1).event == 2 && ADH_AT(1).error == 0x80410b09u &&
            adh_state() == 0u && off_active_peers() == 0, msg);
+    expect(adh_ff_works(), "off: fast forward works again after online play was turned off");
     expect(adh(ADH_NID_TERM, 0u, 0u, 0u) == 0u &&
            net_call(ADH_NID_NET_TERM, 0u, 0u, 0u, 0u, 0u) == 0u, "off: Term");
     /* The game starts ad hoc again in the same run: no connection is made. */
@@ -82709,7 +82734,7 @@ static void test_cheats_refused_for_the_whole_run(void) {
  * MUTANT: adhoc_stock_only_refusal returns NULL -- the refused runs connect or open the listeners.
  * MUTANT: adhoc_stock_only_try always shows the message -- the polls of one try each show it.
  * MUTANT: sr_cheats_set_hardcore asks nothing -- the cheats apply in the session.
- * MUTANT: adhocctl_start calls no ace_online_room -- fast forward works in the room. */
+ * MUTANT: adhocctl_start sets no lobby group -- fast forward works in the room. */
 #define STOCK_ONLY_HEAD "Can't play online"
 #define STOCK_ONLY_TEXT \
     "Turn off 60 FPS and cheats for this game first. Online, everyone plays the original game."

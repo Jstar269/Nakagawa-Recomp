@@ -897,7 +897,7 @@ void ace_ff_toggle(void);
 int ace_ff_requested(void);   /* 1 while the hold or the toggle is on, and never in an online room */
 /* The game joined (1) or left (0) a room in Online play or Local play (hle_network.c). In a room the
  * game runs at a PSP's speed (#5841): fast forward's keys ask for nothing, and load=fast skips no
- * wait. A toggle that is on works again once the game has left. */
+ * wait. A toggle that is on works again once the game has left, a lost lobby included. */
 void ace_online_room(int in_room);
 
 #endif /* SR_ACE_H */

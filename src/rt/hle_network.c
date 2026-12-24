@@ -788,6 +788,14 @@ static struct {
 
 static int adhocctl_inited(void) { return s_adhocctl.inited; }
 
+/* The one place that sets lobby_group, so the speed hold of a room (ace_online_room, #5841) starts
+ * and ends with it on every way in and out. A data stream the game still has open after the group is
+ * over (after a Disconnect or a lost lobby) does not hold the speed: the game has been told it left. */
+static void adhocctl_set_lobby_group(int in_group) {
+    s_adhocctl.lobby_group = in_group;
+    ace_online_room(in_group);
+}
+
 /* A request already in flight. BUSY is recorded only for these pairs, each with valid arguments:
  * Scan and Create during a Create (ctlinit.expected:24, 29; a Create after a refused Disconnect,
  * abandon.expected:30), and Disconnect during a Create or a Connect (abandon.expected:6, 12).
@@ -866,7 +874,6 @@ static void adhoc_apply_turn_off(void) {
     if (s_adhoc_active_transport == nk_relay_client_transport(s_adhoc_relay_client))
         adhoc_detach_transport_slots();
     adhoc_lan_host_stop("turned off in the launcher");
-    ace_online_room(0);
     fprintf(stderr, "HLE: online play turned off: every ad hoc connection of this run is closed, "
                     "the game's sockets answer DISCONNECTED and no new one is opened\n");
 }
@@ -874,7 +881,7 @@ static void adhoc_apply_turn_off(void) {
 #endif
 
 static void adhoc_release_transport(void) {
-    ace_online_room(0);
+    adhocctl_set_lobby_group(0);
     adhoc_detach_transport_slots();
     if (s_adhoc_active_transport && s_adhoc_active_transport->ops &&
         s_adhoc_active_transport->ops->logout) {
@@ -1158,7 +1165,7 @@ static void adhoc_pump_lobby(CpuState *s, uint32_t gen, uint32_t sp, uint32_t gp
                               s_adhocctl.request == ADHOCCTL_REQ_CONNECT ||
                               s_adhocctl.request == ADHOCCTL_REQ_SCAN ||
                               s_adhocctl.state != 0);
-        s_adhocctl.lobby_group = 0;
+        adhocctl_set_lobby_group(0);
         s_adhocctl.abandoned_joins = 0; /* as PPSSPP's killAdhocctlClient (proAdhoc.cpp:1351-1352) */
         s_adhocctl.abandoned_scans = 0;
         if (!s_adhocctl.lobby_lost_reported) {
@@ -1207,8 +1214,7 @@ static void adhoc_pump_lobby(CpuState *s, uint32_t gen, uint32_t sp, uint32_t gp
             s_adhocctl.abandoned_joins++;
         if (s_adhocctl.lobby_group && t->ops->disconnect) {
             (void)t->ops->disconnect(t);
-            s_adhocctl.lobby_group = 0;
-            ace_online_room(0);
+            adhocctl_set_lobby_group(0);
         }
         s_adhocctl.state = 0;
         s_adhocctl.request = ADHOCCTL_REQ_NONE;
@@ -1286,7 +1292,6 @@ static void adhocctl_teardown(void) {
     s_adhocctl.gen++;
     s_adhocctl.inited = 0;
     s_adhocctl.online_active = 0;
-    s_adhocctl.lobby_group = 0;
     s_adhocctl.abandoned_joins = 0;
     s_adhocctl.abandoned_scans = 0;
     s_adhocctl.lobby_lost_reported = 0;
@@ -1501,7 +1506,7 @@ static uint32_t h_NetAdhocctlInit(CpuState *s) {
     for (uint32_t i = 0; i < 13u; i++) s_adhocctl.id[i] = id_bytes[i];
     s_adhocctl.inited = 1;
     s_adhocctl.online_active = online;
-    s_adhocctl.lobby_group = 0;
+    adhocctl_set_lobby_group(0);
     s_adhocctl.abandoned_joins = 0;
     s_adhocctl.abandoned_scans = 0;
     s_adhocctl.lobby_lost_reported = 0;
@@ -1687,10 +1692,7 @@ static uint32_t adhocctl_start(const char *name, int request, uint32_t group_add
             }
             return ADHOCCTL_ERROR_DISCONNECTED;
         }
-        if (request != ADHOCCTL_REQ_SCAN) {
-            s_adhocctl.lobby_group = 1;
-            ace_online_room(1);
-        }
+        if (request != ADHOCCTL_REQ_SCAN) adhocctl_set_lobby_group(1);
         s_adhocctl.request = request;
         s_adhocctl.request_due = sched_vtime_us() + ADHOCCTL_ONLINE_REQUEST_TIMEOUT_US;
         s_adhocctl.scan_shown = 0;
@@ -1744,9 +1746,8 @@ static uint32_t h_NetAdhocctlDisconnect(CpuState *s) {
          * (Core/HLE/sceNetAdhoc.cpp:2981-2982). The DISCONNECT event follows either way. */
         if (s_adhocctl.lobby_group) {
             (void)s_adhoc_active_transport->ops->disconnect(s_adhoc_active_transport);
-            s_adhocctl.lobby_group = 0;
+            adhocctl_set_lobby_group(0);
         }
-        ace_online_room(0);
         s_adhocctl.request = ADHOCCTL_REQ_DISCONNECT;
         s_adhocctl.request_due = sched_vtime_us() + ADHOC_POLL_WAIT_STEP_US;
         sched_service_kick(s_adhocctl.thread_uid);
