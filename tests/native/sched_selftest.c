@@ -6336,6 +6336,78 @@ static void test_turbo_jump_services_a_vtimer_deadline(void) {
     expect(g_vtj_resumed, "turbo jump: the waiter it released resumes instead of a deadlock stop");
 }
 
+/* The virtual clock's idle jump can land on a timer whose handler readies nobody (#4083): a VTimer
+ * that ticks every 3 ms while one thread is in a 19,005 us delay, one waits for that thread's end,
+ * one sleeps with callbacks and one waits for a VBLANK with callbacks. The delay and the VBLANK are
+ * still ahead, so the scheduler goes round again and both waits end at their own time.
+ * MUTANT: end the run when the pick after the jump finds nobody -- the second tick ends it, with
+ * the delay unfinished and no VBLANK seen by its waiter. */
+enum { TJ_ROOT = 0x09380000u, TJ_DELAY = 0x09380100u, TJ_SLEEP = 0x09380200u,
+       TJ_VBLANK = 0x09380300u, TJ_TICK_US = 3000u, TJ_DELAY_US = 19005u };
+static uint32_t g_tj_delay_uid;
+static uint64_t g_tj_from, g_tj_delay_end;
+static unsigned g_tj_vblanks;
+static int g_tj_joined;
+static void tj_tick(void) {
+    g_vtj_calls++;
+    g_vtj_deadline += TJ_TICK_US;
+}
+static void time_jump_body(CpuState *s) {
+    (void)s;
+    switch (s_tcb[s_cur].entry) {
+    case TJ_DELAY:
+        g_tj_from = s_vtime_us;
+        sched_delay_current(TJ_DELAY_US);
+        g_tj_delay_end = s_vtime_us;
+        return;
+    case TJ_SLEEP:
+        (void)sched_thread_sleep_cb();
+        return;
+    case TJ_VBLANK:
+        while (!g_tj_joined && sched_wait_vblank_cb(1) == 0) g_tj_vblanks++;
+        return;
+    default:
+        break;
+    }
+    static const uint32_t entries[] = { TJ_DELAY, TJ_SLEEP, TJ_VBLANK };
+    for (int i = 0; i < 3; i++) {
+        const uint32_t uid = sched_create_thread(entries[i], 30, 0);
+        if (i == 0) g_tj_delay_uid = uid;
+        sched_start_thread(uid, 0, 0);
+    }
+    g_vtj_deadline = s_vtime_us + TJ_TICK_US;
+    sched_block_on(g_tj_delay_uid);
+    g_tj_joined = 1;
+}
+static int time_jump_stop(void) { return g_tj_joined; }
+
+static void test_time_jump_to_a_tick_that_wakes_nobody_goes_on(void) {
+    const int saved_det = s_det_clock;
+    for (int det = 0; det <= 1; det++) {
+        reset_sched();
+        begin_clock_fixture(0, 0u);
+        s_det_clock = det;
+        g_vtj_calls = g_tj_vblanks = 0;
+        g_tj_joined = 0;
+        g_tj_delay_end = 0;
+        g_vtj_deadline = SCHED_WAIT_FOREVER;
+        sched_set_vtimer_hooks(vtj_next_deadline, tj_tick);
+        g_test_body = time_jump_body;
+        sr_sched_stop_requested = time_jump_stop;
+        const int rc = sched_run(TJ_ROOT, 0u, 0u);
+        sr_sched_stop_requested = NULL;
+        sched_set_vtimer_hooks(NULL, NULL);
+        s_host_ns_fn = NULL;
+        expect(rc == 0 && g_tj_joined && g_tj_delay_end >= g_tj_from + TJ_DELAY_US,
+               det ? "deterministic jump: a tick that wakes nobody does not end the run before a delay"
+                   : "turbo jump: a tick that wakes nobody does not end the run before a delay");
+        expect(g_vtj_calls >= 5u && g_tj_vblanks >= 1u,
+               det ? "deterministic jump: the ticks go on and the VBLANK reaches its waiter"
+                   : "turbo jump: the ticks go on and the VBLANK reaches its waiter");
+    }
+    s_det_clock = saved_det;
+}
+
 /* sr_yield's turbo jump for a lone runner stops at a GE completion as it does at an alarm, a
  * VTimer or a transfer: with a sleeper 100 ms out and a list finishing 15 ms out, guest time goes
  * to the completion, not past it.
@@ -9110,6 +9182,7 @@ int main(int argc, char **argv) {
     test_ge_timing_completion_is_an_idle_wake_source();
     test_alarm_table_capacity_and_reset();
     test_turbo_jump_services_a_vtimer_deadline();
+    test_time_jump_to_a_tick_that_wakes_nobody_goes_on();
     test_turbo_yield_jump_stops_at_a_ge_completion();
 
     /* Player pause: each case maps to the mutation in the reviewed contract. */

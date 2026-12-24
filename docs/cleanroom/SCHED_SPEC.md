@@ -238,6 +238,9 @@ VBLANK ends late by at most the slice (100 us on the deterministic clock, 10 ms 
 whose deadline is at or past the next VBLANK can still end up to a display period late, because
 that step is a whole period and not a move to the VBLANK's edge (project decision, #1296: a
 100 us device wait used to cost a whole display period whenever its thread was the only one).
+A step can reach a deadline that readies nobody, such as a timer whose handler wakes no thread. The
+scheduler then goes round again, as on the paced clock, while a wake-up is still ahead (project
+decision, #4083: it used to end the run there).
 
 ### 3.5 Sleep/wakeup banking and join
 

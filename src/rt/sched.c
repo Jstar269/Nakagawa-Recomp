@@ -7027,12 +7027,11 @@ int sched_run(uint32_t entry, uint32_t arglen, uint32_t argp) {
                 if (s_alarm_live || sched_ge_next_deadline() != SCHED_WAIT_FOREVER ||
                     scheduler_vtimer_due())
                     scheduler_service_pending();
+                /* A deadline reached need not ready anyone: a timer's handler that only counts,
+                 * or a wait of a suspended thread (#4083). The next pass waits for what is still
+                 * ahead, or names the end when nothing is; each pass charges guest time. */
                 idx = pick_next();
-                if (idx < 0) {
-                    fprintf(stderr, "SCHED: no runnable threads left after time jump. Dumping thread states:\n");
-                    sched_dump_threads();
-                    break;
-                }
+                if (idx < 0) continue;
             } else {
                 continue;   /* paced: keep delivering vblanks; real time reaches the deadline */
             }
