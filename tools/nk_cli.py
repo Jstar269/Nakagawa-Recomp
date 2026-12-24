@@ -5188,7 +5188,6 @@ def _build_package(args: argparse.Namespace, stage_observer,
                 for name in sorted(overrides):
                     reporter.log(f"ANDROID_EXPORT_ENV: {name}={overrides[name]}")
                 stack.enter_context(_environment_overrides(overrides))
-            stack.enter_context(_stopped_work_folders_removed(_user_data_root(args.user_data_root)))
             return _run_package_stages(st)
     except (PackageBuildError, OSError, ValueError, KeyError, TypeError) as exc:
         if isinstance(exc, ExperimentalProfileBuildError):
@@ -5208,10 +5207,11 @@ def _build_package(args: argparse.Namespace, stage_observer,
 def _run_package_stages(st: Any) -> int:
     """The stages of one package build, in order; the first that finishes the build returns."""
     _package_preflight(st)
-    _package_extract(st)
-    _package_identity(st)
-    with _code_captures_in_codegen_args(st.code_captures):
-        return _run_package_build_stages(st)
+    with _stopped_work_folders_removed(st.user_root):
+        _package_extract(st)
+        _package_identity(st)
+        with _code_captures_in_codegen_args(st.code_captures):
+            return _run_package_build_stages(st)
 
 
 def _package_code_captures(st: Any, user_root: Path) -> list[Path]:
