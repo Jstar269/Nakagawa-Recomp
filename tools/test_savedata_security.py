@@ -187,6 +187,7 @@ int io_memstick_card_admits(uint64_t old_end, uint64_t new_end, uint64_t *need_c
     if (free_clusters) *free_clusters = 0;
     return 1;
 }
+void io_memstick_changed(void) {}
 /* src/rt/hle.c supplies the guest clock and the console time zone for save times: a fixed
  * 2001-09-09 01:46:40 UTC and UTC here. */
 uint64_t sr_savedata_guest_rtc_tick(void) { return 62135596800000000ull + 1000000000ull * 1000000ull; }
@@ -2149,6 +2150,7 @@ int io_memstick_card_admits(uint64_t old_end, uint64_t new_end, uint64_t *need_c
     if (free_clusters) *free_clusters = 0;
     return 1;
 }
+void io_memstick_changed(void) {}
 uint64_t sr_savedata_guest_rtc_tick(void) { return 62135596800000000ull + 1000000000ull * 1000000ull; }
 int32_t sr_savedata_console_offset_minutes(void) { return 0; }
 /* src/rt/replay_checkpoint.c gates user-file writes while a save state loads (#2146); no load

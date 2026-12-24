@@ -1545,7 +1545,9 @@ static int io_memstick_host_capacity(uint32_t info[5]) {
  * size less what the files occupy, so a save the guest writes uses space, until 512 MiB are in
  * use. From there it stays at 1.5 GiB, room for any one game's saves or data install, while the
  * card has that much free, and then it is what the card really has free. It is never more than a
- * write can still use (io_memstick_effective_free bounds both).
+ * write can still use (io_memstick_effective_free bounds both). It comes from a walk of the
+ * folder: a new one, or the last one while that is less than 2 seconds old and the game has
+ * changed nothing since (io_memstick_shown_free).
  *
  * The sizes and the cluster are project-chosen, not measured from a console or taken from a FAT
  * format (32 KiB is the unit the savedata size calls count in). A PSP does report a large card's
@@ -1554,7 +1556,8 @@ static int io_memstick_host_capacity(uint32_t info[5]) {
  * The host volume's size and free space are host inputs: two machines, or one machine at two
  * moments, would tell the guest different numbers, and a title that checks free space before
  * saving can branch on them. Under the deterministic clock (SR_DETERMINISTIC_CLOCK=1) the free
- * space is therefore a function of the folder's contents alone. Without it, a host volume with
+ * space is therefore a function of the folder's contents alone, and every question walks: an older
+ * walk's age would be host time. Without it, a host volume with
  * less room than the card has free reports its own smaller figure, so a nearly full host disk is
  * not hidden. A host disk that is really full still fails the write with a host error: nothing
  * here turns a failed write into success. */
@@ -1574,11 +1577,17 @@ static int io_memstick_host_capacity(uint32_t info[5]) {
 /* Test-only seam: a smaller card, so a test can fill it without writing 32 GiB. 0 (the
  * default) is the real card. */
 static uint32_t s_test_card_clusters;
-void sr_hle_test_set_memstick_card_clusters(uint32_t clusters) { s_test_card_clusters = clusters; }
+void sr_hle_test_set_memstick_card_clusters(uint32_t clusters) {
+    s_test_card_clusters = clusters;
+    io_memstick_changed();
+}
 /* Test-only seam: clusters in use besides the folder's files, for a file system on which a test
  * cannot make a large file without using the disk. */
 static uint32_t s_test_card_used;
-void sr_hle_test_set_memstick_used_clusters(uint32_t clusters) { s_test_card_used = clusters; }
+void sr_hle_test_set_memstick_used_clusters(uint32_t clusters) {
+    s_test_card_used = clusters;
+    io_memstick_changed();
+}
 #endif
 
 static uint32_t io_memstick_card_clusters(void) {
@@ -1596,8 +1605,8 @@ static uint32_t io_memstick_card_clusters(void) {
  * A file or folder that vanishes during the walk, as another program's temporary files do, counts
  * for nothing (#5630).
  *
- * The walk costs one directory read per folder, and on Windows one open per file. It runs for each
- * capacity query, which a title makes before a save; a write uses the running figure below. */
+ * The walk costs one directory read per folder, and on Windows one open per file. Several capacity
+ * queries in a row share one (io_memstick_shown_free); a write uses the running figure below. */
 #ifdef SR_HLE_THREAD_SELFTEST
 /* Test-only seam: runs once, after the walk has listed an entry of the stick folder and before it
  * looks at it. */
@@ -1758,11 +1767,16 @@ static int io_memstick_host_query(uint32_t info[5]) {
  * own deletes, truncations and failed writes are not added back, so without other programs it is
  * never more than a walk would find, and it only ever admits: a write it has no room for walks
  * again before it is refused. Another program's files count from the next walk, at most
- * IO_MS_RUNNING_MS later or at the next capacity query. The host volume's own free space is asked
- * every time. */
+ * IO_MS_RUNNING_MS later. The host volume's own free space is asked every time.
+ *
+ * The figure a guest is told must be a walk's own (#5892): `exact` holds from the walk until the
+ * game changes what the files occupy, and such a figure answers a capacity query for
+ * IO_MS_SHOWN_MS, after which another program's files count. */
 #define IO_MS_RUNNING_MS 30000u   /* 30 s of host time */
+#define IO_MS_SHOWN_MS 2000u      /* 2 s of host time */
 static struct {
     int valid;
+    int exact;
     uint64_t free_clusters;
     uint64_t walked_ms;
     char root[1024];   /* the folder walked; a longer path is walked every time */
@@ -1773,9 +1787,12 @@ static void io_memstick_running_start(uint64_t free_clusters) {
     s_ms_running.valid = root && strlen(root) < sizeof(s_ms_running.root);
     if (!s_ms_running.valid) return;
     memcpy(s_ms_running.root, root, strlen(root) + 1u);
+    s_ms_running.exact = 1;
     s_ms_running.free_clusters = free_clusters;
     s_ms_running.walked_ms = sr_host_monotonic_ms();
 }
+
+void io_memstick_changed(void) { s_ms_running.exact = 0; }
 
 static int io_memstick_running_free(uint64_t need, uint64_t *free_clusters) {
     const char *root = sr_ms0_root();
@@ -1785,6 +1802,14 @@ static int io_memstick_running_free(uint64_t need, uint64_t *free_clusters) {
         return 0;
     *free_clusters = s_ms_running.free_clusters;
     return 1;
+}
+
+/* The last walk's figure for a guest's question. 0 when a new walk must answer it; under the
+ * deterministic clock always, so that no answer depends on the host's time. */
+static int io_memstick_shown_free(uint64_t *free_clusters) {
+    return s_ms_running.exact && !sched_clock_deterministic() &&
+           sr_host_monotonic_ms() - s_ms_running.walked_ms < IO_MS_SHOWN_MS &&
+           io_memstick_running_free(0u, free_clusters);
 }
 
 #ifdef SR_HLE_THREAD_SELFTEST
@@ -1806,11 +1831,12 @@ void sr_hle_test_memstick_running_due(uint32_t ms) {
 
 /* The free clusters a write that needs `need` more may use: the card's, and without the
  * deterministic clock no more than the host volume has free, in whole card clusters. `shown`,
- * unless NULL, is the figure the guest is told, always from a walk and never more (the rule is
- * above, "The Memory Stick card"). 0 when the folder or the host volume cannot be read (named on
+ * unless NULL, is the figure the guest is told, never more (the rule is above, "The Memory Stick
+ * card"). 0 when the folder or the host volume cannot be read (named on
  * stderr). */
 static int io_memstick_effective_free(uint64_t need, uint64_t *free_clusters, uint32_t *shown) {
-    if (shown || !io_memstick_running_free(need, free_clusters)) {
+    if (!(shown ? io_memstick_shown_free(free_clusters)
+                : io_memstick_running_free(need, free_clusters))) {
         s_ms_running.valid = 0;
 #ifdef SR_HLE_THREAD_SELFTEST
         s_test_card_walks++;
@@ -1868,6 +1894,7 @@ int io_memstick_card_admits(uint64_t old_end, uint64_t new_end, uint64_t *need_c
     if (free_clusters) *free_clusters = avail;
     if (need > avail) return 0;
     s_ms_running.free_clusters -= need;
+    io_memstick_changed();
     return 1;
 }
 
@@ -2569,8 +2596,10 @@ static uint32_t ms0_rename_by_handle(const wchar_t *w_old, const wchar_t *w_new,
 }
 #endif /* _WIN32 */
 
-/* After a rename that worked, on every host: what was at `old_guest` is at `new_guest` now. */
+/* After a rename that worked, on every host: what was at `old_guest` is at `new_guest` now, and a
+ * file it replaced is gone. */
 static void io_renamed(const char *old_guest, const char *new_guest) {
+    io_memstick_changed();
     sr_saves_claims_renamed(old_guest, new_guest);
 }
 
@@ -2785,6 +2814,7 @@ static uint32_t h_IoRemove(CpuState *s) {
     }
     int was_dir = 0;
     int ok = sr_vfs_delete_contained_leaf(hp, canonical, &was_dir);
+    io_memstick_changed();
     free(hp);
     return ok ? 0 : 0x80010005u;
 }
@@ -2807,6 +2837,7 @@ static uint32_t h_IoRemove(CpuState *s) {
         st = sr_cd_delete_file(&root, rel);
         sr_cd_root_close(&root);
     }
+    io_memstick_changed();
     return ms0_posix_psp_error(st);
 }
 #endif /* !_WIN32 */

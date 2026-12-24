@@ -3313,6 +3313,7 @@ uint32_t h_io_open_path(const char *path, uint32_t flags, int forced_slot) {
      * PSP_O_CREAT 0x200, PSP_O_TRUNC 0x400) can change a user file (save states, #2146). */
     if (flags & 0x0702u) sr_savestate_user_write("sceIoOpen-write");
     uint32_t rc = h_io_open_path_stock(path, flags, forced_slot);
+    if (flags & 0x0400u) io_memstick_changed();   /* a cut file gives its space back */
     if (rc < (uint32_t)(sizeof(s_fds) / sizeof(s_fds[0])) && s_fds[rc].used &&
         hle_enhancement_attach((int)rc, path, flags) < 0) {
         fprintf(stderr, "ENHANCEMENT_DATA_MISMATCH: the run stops here\n");

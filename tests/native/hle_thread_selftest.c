@@ -23311,6 +23311,128 @@ static void test_memstick_running_free_matches_a_walk(void) {
     sdt_root_end(root, old);
 }
 
+/* #5892: a game's questions about the free space share one walk of the folder while the figure is
+ * right, and each change by the game brings a new one.
+ *
+ * MUTANT: every question walks -- ten questions take ten walks.
+ * MUTANT: io_memstick_changed does nothing -- the question after a write, a cut, a rename, a delete
+ *   or a SAVE has the figure from before.
+ * MUTANT: IO_MS_SHOWN_MS is IO_MS_RUNNING_MS -- another program's file is not seen after 2 s.
+ * MUTANT: io_memstick_shown_free ignores the deterministic clock -- ten questions there take one. */
+static uint32_t s_ms_asked_walks;
+static uint32_t ms_ask(uint32_t times) {
+    uint32_t info[5] = { 0 }, first = 0u;
+    s_ms_asked_walks = sr_hle_test_memstick_walks();
+    for (uint32_t i = 0; i < times; i++) {
+        uint64_t bytes = 0;
+        /* The devctl's figure and the save dialog's in turn. */
+        const uint32_t free_now = i % 2u ? (sr_hle_memstick_free_bytes(&bytes) ? (uint32_t)(bytes / 32768u) : ~0u)
+                                         : (io_memstick_capacity(info) ? info[1] : ~0u);
+        if (i == 0u) first = free_now;
+        else if (free_now != first) first = ~0u;   /* the answers differ */
+    }
+    s_ms_asked_walks = sr_hle_test_memstick_walks() - s_ms_asked_walks;
+    return first;
+}
+static void test_memstick_questions_share_a_walk(void) {
+    enum { PATH_ADDR = 0x09010000u, PATH2_ADDR = 0x09011000u, PAYLOAD_ADDR = 0x09020000u,
+           CLUSTER = 32768u, CARD = 100u };
+    static const char root[] = HLE_BUILD_ROOT "/hle_memstick_questions";
+    static const uint32_t roomy_host[5] = { 400000u, 300000u, 25600000u, 512u, 64u };
+    static uint8_t other[4u * CLUSTER];
+    char *old = sdt_root_begin(root);
+    char path[512], what[256];
+    CpuState cpu;
+    const int saved_det_clock = s_det_clock;
+    sr_hle_init();
+    sr_hle_test_register_iofilemgr();
+    s_det_clock = 0;
+    sr_hle_test_set_host_capacity(roomy_host);
+    sr_hle_test_set_memstick_card_clusters(CARD);
+
+    const uint32_t empty = ms_ask(10u);
+    snprintf(what, sizeof what, "#5892 ten questions in a row take %u walks", s_ms_asked_walks);
+    expect(empty == CARD && s_ms_asked_walks == 1u, what);
+
+    fd_set_path(&cpu, PATH_ADDR, "ms0:/A.BIN");
+    cpu.r[5] = 0x0602u;   /* PSP_O_WRONLY | PSP_O_CREAT | PSP_O_TRUNC */
+    uint32_t fd = sr_hle_test_io_open(&cpu);
+    fd_set_write(&cpu, fd, PAYLOAD_ADDR, 3u * CLUSTER);
+    expect(fd < 64u && sr_hle_test_io_write(&cpu) == 3u * CLUSTER && ms_ask(10u) == CARD - 3u &&
+               s_ms_asked_walks == 1u, "#5892 after a write the figure is right, with one walk");
+    memset(&cpu, 0, sizeof cpu);
+    cpu.r[4] = fd;
+    if (fd < 64u) (void)sr_hle_test_io_close(&cpu);
+
+    fd_set_path(&cpu, PATH_ADDR, "ms0:/B.BIN");
+    cpu.r[5] = 0x0202u;
+    fd = sr_hle_test_io_open(&cpu);
+    fd_set_write(&cpu, fd, PAYLOAD_ADDR, CLUSTER);
+    expect(fd < 64u && sr_hle_test_io_write(&cpu) == CLUSTER && ms_ask(2u) == CARD - 4u,
+           "a second file takes a cluster more");
+    memset(&cpu, 0, sizeof cpu);
+    cpu.r[4] = fd;
+    if (fd < 64u) (void)sr_hle_test_io_close(&cpu);
+
+    /* Onto a file that is there, which loses its clusters where the rename replaces it. */
+    fd_set_path(&cpu, PATH2_ADDR, "ms0:/A.BIN");
+    fd_set_path(&cpu, PATH_ADDR, "ms0:/B.BIN");
+    cpu.r[5] = PATH2_ADDR;
+    const uint32_t renamed = sr_hle_test_io_rename(&cpu);
+    expect(ms_ask(10u) == (renamed == 0u ? CARD - 1u : CARD - 4u),
+           "#5892 after a rename the figure is right");
+    if (renamed != 0u) {
+        fd_set_path(&cpu, PATH_ADDR, "ms0:/B.BIN");
+        (void)sr_hle_test_io_remove(&cpu);
+    }
+    fd_set_path(&cpu, PATH_ADDR, "ms0:/NEWDIR");
+    expect(sr_hle_test_io_mkdir(&cpu) == 0u && ms_ask(10u) == (renamed == 0u ? CARD - 1u : CARD - 3u),
+           "#5892 a new folder takes no space");
+
+    fd_set_path(&cpu, PATH_ADDR, "ms0:/A.BIN");
+    cpu.r[5] = 0x0402u;   /* PSP_O_WRONLY | PSP_O_TRUNC */
+    fd = sr_hle_test_io_open(&cpu);
+    expect(fd < 64u && ms_ask(10u) == CARD, "#5892 after a file is cut the figure is right");
+    fd_set_write(&cpu, fd, PAYLOAD_ADDR, 2u * CLUSTER);
+    expect(fd < 64u && sr_hle_test_io_write(&cpu) == 2u * CLUSTER && ms_ask(10u) == CARD - 2u,
+           "the file is written again");
+    memset(&cpu, 0, sizeof cpu);
+    cpu.r[4] = fd;
+    if (fd < 64u) (void)sr_hle_test_io_close(&cpu);
+    fd_set_path(&cpu, PATH_ADDR, "ms0:/A.BIN");
+    expect(sr_hle_test_io_remove(&cpu) == 0u && ms_ask(10u) == CARD && s_ms_asked_walks == 1u,
+           "#5892 after a delete the figure is right, with one walk");
+
+    uint64_t walked = 0;
+    expect(sdt_full_save("NEWSAVE") == 0u && sr_hle_test_memstick_walked(&walked) && walked < CARD &&
+               ms_ask(10u) == walked, "#5892 after a SAVE the figure is a walk's");
+    expect(sdt_full_save("OLDSAVE") == 0u && sr_hle_test_memstick_walked(&walked) &&
+               ms_ask(10u) == walked, "and after a SAVE over it");
+
+    /* Another program's file: seen once the figure is 2 s old. The seam sets the age. */
+    snprintf(path, sizeof path, "%s/OTHER.BIN", root);
+    expect(sdt_write(path, other, sizeof other), "another program writes four clusters");
+    sr_hle_test_memstick_running_due(28000u);   /* 30 s less this: 2 s old */
+    expect(ms_ask(10u) == walked - 4u && s_ms_asked_walks == 1u,
+           "#5892 another program's file counts 2 s after the last walk");
+    remove(path);
+    sr_hle_test_memstick_running_due(28000u);
+    expect(ms_ask(1u) == walked, "and so does its going");
+
+    /* Under the deterministic clock no answer may depend on the host's time: each one walks, so
+     * another program's file counts at once. */
+    s_det_clock = 1;
+    expect(ms_ask(10u) == walked && s_ms_asked_walks == 10u,
+           "#5892 under the deterministic clock every question walks");
+    expect(sdt_write(path, other, sizeof other) && ms_ask(1u) == walked - 4u,
+           "and sees another program's file whatever the host's time");
+
+    sr_hle_test_set_memstick_card_clusters(0u);
+    sr_hle_test_set_host_capacity(NULL);
+    s_det_clock = saved_det_clock;
+    sdt_root_end(root, old);
+}
+
 /* #1387: a fault at every step of the SAVE transaction leaves the previous save whole, and a
  * fault after the commit leaves the new one whole: never a mix, never a torn member, never a
  * bookkeeping file under a live name once the next operation has run. Three fault kinds at each
@@ -85137,6 +85259,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_savedata_save_respects_the_card();
     test_savedata_shared_stick_beyond_2gb();
     test_memstick_running_free_matches_a_walk();
+    test_memstick_questions_share_a_walk();
     test_savedata_commit_faults();
     test_savedata_recovery_refused_named();
     test_savedata_refused_names_kept_apart();

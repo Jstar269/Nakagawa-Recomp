@@ -204,6 +204,9 @@ int sr_hle_memstick_free_bytes(uint64_t *free_bytes);
  * 1 it fits, 0 it does not, -1 the Memory Stick folder could not be read. */
 int io_memstick_card_admits(uint64_t old_end, uint64_t new_end, uint64_t *need_clusters,
                             uint64_t *free_clusters);
+/* src/rt/hle_io.c: what the stick's files occupy is changing, so the next question about the free
+ * space counts again. */
+void io_memstick_changed(void);
 
 /* PPSSPP's savedata model keeps file-list requests within 99 entries.  The
  * PSP GETSIZE structure has no separate array-capacity field, so this existing
@@ -1182,6 +1185,7 @@ static int sd_write_new(SavedataDir *d, const char *name, const uint8_t *data, u
  * step. */
 static int sd_rename(SavedataDir *d, const char *from, const char *to, int replace) {
     sr_savestate_user_write("savedata-rename");
+    io_memstick_changed();
     const int fault = sd_fault();
     if (fault == 1) return 0;
     if (!path_sanitize(from) || !path_sanitize(to)) return 0;
@@ -1253,6 +1257,7 @@ static int sd_rename(SavedataDir *d, const char *from, const char *to, int repla
  * member a game made read-only must not leave its previous version stuck. One fault step. */
 static int sd_delete(SavedataDir *d, const char *name) {
     sr_savestate_user_write("savedata-delete");
+    io_memstick_changed();
     const int fault = sd_fault();
     if (fault == 1) return 0;
     if (!path_sanitize(name)) return 0;
@@ -2784,6 +2789,7 @@ static uint32_t do_load(uint32_t param, const char *game, const char *save, int 
  * nothing. See vfs_contained.h for the per-backend anchoring proofs. */
 static uint32_t do_delete(const char *game, const char *save) {
     sr_savestate_user_write("savedata-delete");
+    io_memstick_changed();
     char rel[SR_CD_REL_MAX], dir[PATH_MAX];
     if (!save_rel(rel, sizeof(rel), game, save) || !save_dir(dir, sizeof(dir), game, save))
         return ERR_DELETE_NO_DATA;
@@ -2820,6 +2826,7 @@ static uint32_t do_delete(const char *game, const char *save) {
 /* ERASE/ERASESECURE: remove just the named data file inside the save dir (PPSSPP DeleteData). */
 static uint32_t do_erase(uint32_t param, const char *game, const char *save) {
     sr_savestate_user_write("savedata-erase");
+    io_memstick_changed();
     char rel[SR_CD_REL_MAX], dir[PATH_MAX], fileName[16];
     rd_cstr(param + SDP_fileName, fileName, SDP_FILENAME_CAP);
     if (!fileName[0] || !path_sanitize(fileName) || savedata_is_reserved_name(fileName))
