@@ -37135,6 +37135,25 @@ static void test_hprm_current_key(void) {
            "sceHprmPeekCurrentKey refuses a NULL output (UNMEASURED)");
 }
 
+/* PSP-HLE-HPRM-002 hk-peek-latch-* and hk-read-latch-* (#5680, 2026-12-23, PSP-3000, no remote
+ * plugged in), in the probe's order: peek, read, read, peek, read, peek. */
+static void test_hprm_latches(void) {
+    enum { PEEK = 0x2bcec83e, READ = 0x40d2f9f0 };
+    static const uint32_t order[] = {PEEK, READ, READ, PEEK, READ, PEEK};
+    const uint32_t out = 0x08900000u;
+    int ok = 1;
+    for (size_t i = 0; i < sizeof order / sizeof order[0]; i++) {
+        for (uint32_t w = 0; w < 5u; w++) MEM_W32(out + w * 4u, 0xa5a5a5a5u);
+        ok &= td24b_dispatch4(order[i], out, 0u, 0u, 0u) == 0u;
+        for (uint32_t w = 0; w < 4u; w++) ok &= MEM_R32(out + w * 4u) == 0u;
+        ok &= MEM_R32(out + 16u) == 0xa5a5a5a5u;
+    }
+    expect(ok, "PSP-HLE-HPRM-002 hk-peek-latch, hk-read-latch: both return 0 and write four words, all 0");
+    expect(td24b_dispatch4(PEEK, 0u, 0u, 0u, 0u) == 0x800200d3u &&
+               td24b_dispatch4(READ, 0u, 0u, 0u, 0u) == 0x800200d3u,
+           "sceHprmPeekLatch and sceHprmReadLatch refuse a NULL output (UNMEASURED)");
+}
+
 /* #1287: the interrupt manager's sub-interrupt answers, measured on a PSP by pspautotests
  * tests/intr/registersub.expected, releasesub.expected and enablesub.expected at
  * f573fe8c9122a8ff5db4f030d74557bed644b4e0. Each table is the expected file's column of codes
@@ -37485,6 +37504,7 @@ static void test_td24b_cheap_hle_batch(void) {
            "sceHprmIsMicrophoneExist returns to the measured default when the model reattaches it");
 
     test_hprm_current_key();
+    test_hprm_latches();
 
     /* scePowerIsLowBattery (0xd3075926): the modeled battery is full, so the default is not low (0);
      * the answer follows the battery model. The PSPSDK header leaves the return encoding undocumented. */

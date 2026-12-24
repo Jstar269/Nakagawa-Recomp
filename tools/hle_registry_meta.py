@@ -2312,6 +2312,14 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         ],
         "limitation": "measured with no remote plugged in, the only state the runtime has; the answer to an output that cannot be written is not measured",
     },
+    "h_HprmLatch": {
+        "status": "partial",
+        "evidence": [
+            "docs/HARDWARE_ORACLE.md (PSP-HLE-HPRM-002: hk-peek-latch-*, hk-read-latch-*)",
+            "tests/native/hle_thread_selftest.c:test_hprm_latches",
+        ],
+        "limitation": "measured with no remote plugged in, the only state the runtime has; the answer to an output that cannot be written is not measured",
+    },
     "h_PowerGetPllClockFrequencyInt": {
         "status": "partial",
         "evidence": [

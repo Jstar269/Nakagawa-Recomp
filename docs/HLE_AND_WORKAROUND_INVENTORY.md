@@ -46,13 +46,13 @@ names #341 on every entry and only shrinks: reviewing a handler retires its entr
 <!-- BEGIN GENERATED HLE STATUS CENSUS -->
 ### HLE Semantic Status Census
 
-Registered NIDs: **731** (dedicated **683**, fake_success **3**, controlled_unsupported **45**).
-Semantic handler census: **660** handlers across **30** API families, covering **690** handler-associated NID registrations.
+Registered NIDs: **733** (dedicated **685**, fake_success **3**, controlled_unsupported **45**).
+Semantic handler census: **661** handlers across **30** API families, covering **692** handler-associated NID registrations.
 
 | Semantic Status | Handlers | NID Registrations |
 | :--- | :---: | :---: |
 | `complete` | 14 | 23 |
-| `partial` | 433 | 446 |
+| `partial` | 434 | 448 |
 | `compatibility` | 1 | 1 |
 | `controlled_unsupported` | 3 | 7 |
 | `unreviewed` | 209 | 213 |
@@ -69,7 +69,7 @@ Semantic handler census: **660** handlers across **30** API families, covering *
 | `sceDmac` | 0 | 2 | 0 | 0 | 0 | 2 | 2 |
 | `sceFont` | 0 | 7 | 0 | 0 | 11 | 18 | 18 |
 | `sceGe` | 2 | 11 | 0 | 0 | 1 | 14 | 14 |
-| `sceHprm` | 0 | 4 | 0 | 0 | 0 | 4 | 4 |
+| `sceHprm` | 0 | 5 | 0 | 0 | 0 | 5 | 6 |
 | `sceImpose` | 0 | 0 | 0 | 0 | 2 | 2 | 2 |
 | `sceIo` | 2 | 29 | 0 | 0 | 3 | 34 | 34 |
 | `sceKernel` | 3 | 149 | 0 | 0 | 39 | 191 | 209 |
@@ -89,7 +89,7 @@ Semantic handler census: **660** handlers across **30** API families, covering *
 | `sceVaudio` | 0 | 3 | 0 | 0 | 0 | 3 | 3 |
 | `sceVideocodec` | 0 | 10 | 0 | 0 | 0 | 10 | 10 |
 | `sceWlan` | 0 | 1 | 0 | 0 | 1 | 2 | 3 |
-| **Total** | **14** | **433** | **1** | **3** | **209** | **660** | **690** |
+| **Total** | **14** | **434** | **1** | **3** | **209** | **661** | **692** |
 
 #### Complete Handlers (Evidence-Backed)
 
@@ -448,6 +448,10 @@ Semantic handler census: **660** handlers across **30** API families, covering *
   - Limitation: reports the modeled accessory state, 0 by default as measured twice on the oracle console; the accessory state during that run was not recorded, so the value with a remote attached is not measured
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-HPRM-001: hprm-remote-first, hprm-remote-second)
   - Evidence: tests/native/hle_thread_selftest.c:test_td24b_cheap_hle_batch
+- **`h_HprmLatch`** (`sceHprm`): `sceHprmPeekLatch` (0x2bcec83e), `sceHprmReadLatch` (0x40d2f9f0)
+  - Limitation: measured with no remote plugged in, the only state the runtime has; the answer to an output that cannot be written is not measured
+  - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-HPRM-002: hk-peek-latch-*, hk-read-latch-*)
+  - Evidence: tests/native/hle_thread_selftest.c:test_hprm_latches
 - **`h_HprmPeekCurrentKey`** (`sceHprm`): `sceHprmPeekCurrentKey` (0x1910b327)
   - Limitation: measured with no remote plugged in, the only state the runtime has; the answer to an output that cannot be written is not measured
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-HPRM-002: hk-key-*)
