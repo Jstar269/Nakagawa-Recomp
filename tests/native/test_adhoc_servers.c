@@ -1116,7 +1116,7 @@ static NkAdhocStatusResult parse_text(NkAdhocStatusFormat format, const char *te
 }
 
 static bool report_empty(const NkAdhocStatusReport *report) {
-    return report->players == 0u && report->titles[0] == 0u;
+    return report->players == 0u && report->nakagawa == 0u && report->titles[0] == 0u;
 }
 
 static void test_status_reads_both_forms(void) {
@@ -1157,6 +1157,45 @@ static void test_status_reads_both_forms(void) {
                   NK_ADHOC_STATUS_OK && report.players == 0u, "an empty XML server is 0 players");
     CHECK(parse_text(NK_ADHOC_STATUS_JSON, "{\"games\":[]}", &report) == NK_ADHOC_STATUS_OK &&
               report.players == 0u, "an empty JSON server is 0 players");
+}
+
+/* Names with Nakagawa's mark are counted by the relay's own rule; the names are made up. */
+static void test_status_counts_marked_names(void) {
+    static const char xml[] =
+        "<prometheus usercount=\"9\"><game name=\"A\" usercount=\"6\"><group name=\"R  \" "
+        "usercount=\"6\"><user mac_address=\"\">Ann  </user><user>B&amp;b  </user><user>Cid </user><user>Dee</user>"
+        "<user>  </user><user>\xE3\x81\x82  </user></group></game>"
+        "<game name=\"B  \" usercount=\"3\"><group name=\"R\" usercount=\"3\">"
+        "<user>&lt;&lt;&lt;&lt;&lt;&lt;&lt;&lt;&lt;&lt;&lt;&lt;&lt;&lt;&lt;&lt;&lt;&lt;&lt;&lt;"
+        "&lt;&lt;&lt;&lt;&lt;&lt;&lt;&lt;&lt;&lt;  </user>"
+        "<user>0123456789012345678901234567890  </user>"
+        "<user>01234567890123456789012345678901234567890123456789012345678901  34567890  </user>"
+        "</group></game></prometheus>";
+    static const char json[] =
+        "{\"games\":[{\"name\":\"A  \",\"usercount\":8,\"game_ids\":[],\"groups\":["
+        "{\"name\":\"R  \",\"users\":[{\"name\":\"Ann  \"},{\"name\":\"\xE3\x81\x82\\u0020 \"},"
+        "{\"name\":\"Cid \"},{\"name\":\"  \"},{\"name\":7},{},\"Dee  \"]},{\"users\":3},4,{}]},"
+        "{\"name\":\"B\",\"usercount\":1,\"groups\":[{\"users\":[{\"name\":\"Eve  \"}]}]}]}";
+    char made[NK_RELAY_NICKNAME_LEN + 1u];
+    char text[256];
+    NkAdhocStatusReport report;
+    CHECK(parse_text(NK_ADHOC_STATUS_XML, xml, &report) == NK_ADHOC_STATUS_OK &&
+              report.players == 9u && report.nakagawa == 4u,
+          "XML: names are decoded, not trimmed, and a room, a game or a long name does not count (%u)",
+          report.nakagawa);
+    CHECK(parse_text(NK_ADHOC_STATUS_JSON, json, &report) == NK_ADHOC_STATUS_OK &&
+              report.players == 9u && report.nakagawa == 3u,
+          "JSON: the same, and a user of another form is passed over (%u)", report.nakagawa);
+    CHECK(nk_relay_name_add_mark(made, "Ann"), "fixture");
+    snprintf(text, sizeof(text), "<prometheus usercount=\"1\"><game name=\"A\" usercount=\"1\"><group "
+                                 "name=\"R\" usercount=\"1\"><user>%s</user></group></game></prometheus>",
+             made);
+    CHECK(parse_text(NK_ADHOC_STATUS_XML, text, &report) == NK_ADHOC_STATUS_OK &&
+              report.nakagawa == 1u, "the mark Online play sends is the one that counts");
+    CHECK(parse_text(NK_ADHOC_STATUS_JSON, "{\"games\":[{\"name\":\"A\",\"usercount\":1,\"groups\":["
+                                           "{\"users\":[{\"name\":\"a  \"},{\"name\":\"b  \"}]}]}]}",
+                     &report) == NK_ADHOC_STATUS_OK && report.nakagawa == 1u,
+          "never more on Nakagawa than there are players");
 }
 
 static void test_status_refusals(void) {
@@ -1343,7 +1382,7 @@ static void test_status_when_asked(void) {
         "relay.arenaanywhere.site", "relay-asia.arenaanywhere.site", "adhoc.gamesnexus.ovh",
         "cvn-play.top", "cat.wjg.jp"};
     static NkAdhocCountBoard board;
-    const NkAdhocStatusReport four = {4u, {3u}};
+    const NkAdhocStatusReport four = {4u, 0u, {3u}};
     const NkAdhocStatusReport *now;
     const uint64_t t = 1000u, five = 5u * 60u * 1000u, ten = 2u * five;
     CHECK(!nk_adhoc_counts_ask(&board, t) && !nk_adhoc_counts_now(&board, t) &&
@@ -1401,6 +1440,7 @@ int main(void) {
     test_whole_list_refusals();
     test_shipped_copy();
     test_status_reads_both_forms();
+    test_status_counts_marked_names();
     test_status_refusals();
     test_status_size_limits();
     test_status_addresses();

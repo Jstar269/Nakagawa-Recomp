@@ -504,6 +504,7 @@ static bool g_online_play_list_shipped = false;
 static bool g_online_play_list_downloadable = true;
 /* #5842: how many people play online, on the library page and on the game's page. */
 static unsigned g_online_players;
+static unsigned g_online_nakagawa;
 /* What the card's server reads as, where a case names its own (the player's model reads it
    with nk_adhoc_relay_parse_server, unit-tested in test_nk_adhoc_relay.c). */
 static const char *g_online_play_card_host = NULL;
@@ -1353,6 +1354,7 @@ static PlayerUiAction draw_page_case(NkUi *ui, FlowCase which) {
         library.update_notice = "Version 0.1.0 is out";
         library.sort_label = "Recently played";
         library.online_players = g_online_players;
+        library.online_nakagawa = g_online_nakagawa;
         if (which == FLOW_PAGE_LIBRARY_FIND) {
             /* The find box open on a long query, with every game a match, and the
                shared keyboard under its field as the launcher draws it (#2206). */
@@ -6210,9 +6212,14 @@ static void test_settings_pages(void) {
     }
     /* #5842: how many people play online, on the library page and on the game's page. */
     g_online_players = 160u;
+    g_online_nakagawa = 9u;
     CHECK(flow_case_fits(FLOW_PAGE_LIBRARY, 1280, 720, dump, sizeof(dump)) &&
               strstr(dump, "\"160 playing online now\"") != NULL,
-          "the library says how many play online");
+          "the library says how many play online, alone below 10 Nakagawa players");
+    g_online_nakagawa = 10u;
+    CHECK(flow_case_fits(FLOW_PAGE_LIBRARY, 1280, 720, dump, sizeof(dump)) &&
+              strstr(dump, "\"160 playing online now \xC2\xB7 10 on Nakagawa\"") != NULL,
+          "and from 10 on, how many of them play on Nakagawa");
     CHECK(flow_case_fits(FLOW_PAGE_LIBRARY, 960, 540, dump, sizeof(dump)),
           "the library's player count fits the minimum window");
     CHECK(flow_case_fits(FLOW_PAGE_LIBRARY_FIND, 1280, 720, dump, sizeof(dump)) &&
@@ -6224,6 +6231,7 @@ static void test_settings_pages(void) {
     CHECK(flow_case_fits(FLOW_PAGE_TITLE, 960, 540, dump, sizeof(dump)),
           "the game's page with its player count fits the minimum window");
     g_online_players = 0u;
+    g_online_nakagawa = 0u;
     CHECK(flow_case_fits(FLOW_PAGE_TITLE, 1280, 720, dump, sizeof(dump)) &&
               strstr(dump, "playing") == NULL &&
               flow_case_fits(FLOW_PAGE_LIBRARY, 1280, 720, dump, sizeof(dump)) &&

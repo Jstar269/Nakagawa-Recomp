@@ -545,6 +545,9 @@ server may be asked) and `src/player/main.c` (the worker).
 - **Which game.** By disc ID. The XML form gives a title, or the disc ID where the server has no title. A small
   table (`s_title_groups`) holds the discs and titles of a game where they are certain, and joins its regions. Any
   other game counts for the total only.
+- **Nakagawa's players.** While it passes over the players' names, the reader counts those that carry
+  [Nakagawa's mark](#nakagawas-mark-on-the-name). The library page adds that count from 10 on ("160 playing online now ·
+  12 on Nakagawa"). It is a lower bound: a status file names only players in a room, and a server can change a name.
 - **What is said.** Only a count above zero. When nobody plays, the game is not in the table or the server gives no
   answer, the page has no line about it.
 - **Consent.** The card says that the server is asked. An answer to v0.0.4's card, which did not say so, no longer

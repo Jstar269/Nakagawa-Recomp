@@ -439,8 +439,30 @@ static bool count_json(const NkJsonNode *node, uint32_t *out) {
     return true;
 }
 
-/* {"games": [{"name", "usercount", "game_ids": [...], "groups": [...]}]}. The groups, where the
-   players' names are, are not looked into. */
+/* For what held players' names. */
+static void wipe(char *text, size_t len) {
+    volatile char *p = text;
+    while (len--) *p++ = 0;
+}
+
+/* The names in a game's "groups": [{"users": [{"name"}]}] that carry Nakagawa's mark. The file's
+   counts don't depend on them, so a group or user of another form is only passed over. */
+static uint32_t marked_json(const NkJsonNode *groups) {
+    uint32_t marked = 0u;
+    for (size_t i = 0; i < nk_json_array_count(groups); i++) {
+        const NkJsonNode *group = nk_json_array_get(groups, i);
+        const NkJsonNode *users = nk_json_is_object(group) ? nk_json_obj_get(group, "users") : NULL;
+        for (size_t k = 0; k < nk_json_array_count(users); k++) {
+            const NkJsonNode *user = nk_json_array_get(users, k);
+            const NkJsonNode *name = nk_json_is_object(user) ? nk_json_obj_get(user, "name") : NULL;
+            const char *text = nk_json_is_string(name) ? nk_json_get_string(name) : NULL;
+            if (text && nk_relay_name_has_mark(text, strlen(text))) marked++;
+        }
+    }
+    return marked;
+}
+
+/* {"games": [{"name", "usercount", "game_ids": [...], "groups": [...]}]} */
 static NkAdhocStatusResult parse_status_json(const char *text, size_t len,
                                              NkAdhocStatusReport *out) {
     NkAdhocStatusResult result = NK_ADHOC_STATUS_OK;
@@ -480,6 +502,7 @@ static NkAdhocStatusResult parse_status_json(const char *text, size_t len,
         if (group == NK_ADHOC_TITLE_GROUPS) group = title_group(nk_json_get_string(name), true);
         if (result == NK_ADHOC_STATUS_OK && !report_add(out, group, players))
             result = NK_ADHOC_STATUS_MALFORMED;
+        out->nakagawa += marked_json(groups);
     }
     nk_json_free(root);
     return result;
@@ -590,9 +613,9 @@ static bool xml_tag(XmlText *x, XmlTag *out) {
     }
 }
 
-/* A game's name with the five entities XML has. One too long is cut, and then matches nothing in
-   the title table, whose names are all shorter. */
-static void xml_name(XmlSpan span, char *out, size_t out_size) {
+/* A name with the five entities XML has, and its length. One too long is cut, and then matches
+   nothing in the title table and carries no mark: those names are all shorter. */
+static size_t xml_name(XmlSpan span, char *out, size_t out_size) {
     static const struct {
         const char *entity;
         char is;
@@ -613,6 +636,7 @@ static void xml_name(XmlSpan span, char *out, size_t out_size) {
         x.at += taken;
     }
     out[n] = '\0';
+    return n;
 }
 
 static NkAdhocStatusResult parse_status_xml(const char *text, size_t len,
@@ -627,7 +651,13 @@ static NkAdhocStatusResult parse_status_xml(const char *text, size_t len,
     for (;;) {
         XmlTag tag;
         if (depth == level_count) {
-            while (x.at < x.end && *x.at != '<') x.at++; /* a player's name: passed over */
+            /* A player's name: looked at for the mark, and passed over. */
+            XmlSpan span = {x.at, 0u};
+            char name[2u * NK_RELAY_MARKED_NAME_MAX];
+            while (x.at < x.end && *x.at != '<') x.at++;
+            span.len = (size_t)(x.at - span.text);
+            if (nk_relay_name_has_mark(name, xml_name(span, name, sizeof(name)))) out->nakagawa++;
+            wipe(name, sizeof(name));
         } else {
             xml_skip_space(&x);
         }
@@ -668,12 +698,6 @@ static NkAdhocStatusResult parse_status_xml(const char *text, size_t len,
     }
 }
 
-/* The file held players' names. */
-static void wipe(char *text, size_t len) {
-    volatile char *p = text;
-    while (len--) *p++ = 0;
-}
-
 NkAdhocStatusResult nk_adhoc_status_parse(NkAdhocStatusFormat format, const char *text, size_t len,
                                           NkAdhocStatusReport *out) {
     NkAdhocStatusResult result = NK_ADHOC_STATUS_MALFORMED;
@@ -694,6 +718,7 @@ NkAdhocStatusResult nk_adhoc_status_parse(NkAdhocStatusFormat format, const char
         free(plain);
     }
     if (result != NK_ADHOC_STATUS_OK) memset(out, 0, sizeof(*out));
+    if (out->nakagawa > out->players) out->nakagawa = out->players;
     return result;
 }
 

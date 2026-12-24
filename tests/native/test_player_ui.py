@@ -5947,6 +5947,16 @@ class NativePlayerUiTests(unittest.TestCase):
             self.assertEqual(len(asked(run)), 1, run["stdout"])
             self.assertNotIn("playing", drawn(run))
 
+            # Ten names with Nakagawa's mark, two spaces: the second number, and no name.
+            serve('<game name="ULUS10100" usercount="12"><group name="R" usercount="12">'
+                  + "<user>SECRETNICK  </user>" * 10 + "<user>SECRETNICK</user>" * 2
+                  + "</group></game>")
+            run = self.next_ui_run("library", ("WAIT_MS=600",), settings=on, env_extra=env,
+                                   **library)
+            self.assertIn("12 playing online now \u00b7 10 on Nakagawa",
+                          drawn(run).replace("\\xc2\\xb7", "\u00b7"))
+            self.assertNotIn("SECRETNICK", str(run["stdout"]))
+
             for name, settings in (
                     ("off", {**on, "online_play": False}),
                     ("another server's consent", {**on, "online_play_consent": "elsewhere.example"}),

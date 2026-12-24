@@ -115,8 +115,8 @@ NkAdhocListStatus nk_adhoc_list_fetch(PackageHttpOpen transport, void *transport
  *
  * The file comes from a stranger and holds players' names. It is bounded in size and time and read
  * strictly: a count that is negative, not a whole number or absurd refuses the whole file. The
- * reader passes over every room and player name: a report holds counts alone, and no log line quotes
- * the file. */
+ * reader passes over every room and player name, and only counts the names that carry Nakagawa's mark
+ * (nk_adhoc_relay.h): a report holds counts alone, and no log line quotes the file. */
 #define NK_ADHOC_STATUS_MAX_BYTES (512u * 1024u)
 #define NK_ADHOC_STATUS_MAX_GAMES 8192u      /* games in one file */
 #define NK_ADHOC_STATUS_MAX_PLAYERS 1000000u /* in a game and in the file */
@@ -159,6 +159,7 @@ const char *nk_adhoc_status_result_name(NkAdhocStatusResult result);
 /* What one status file says. */
 typedef struct NkAdhocStatusReport {
     uint32_t players;                       /* of all games, known or not */
+    uint32_t nakagawa;                      /* of those, the names listed with Nakagawa's mark */
     uint32_t titles[NK_ADHOC_TITLE_GROUPS]; /* of each known game */
 } NkAdhocStatusReport;
 

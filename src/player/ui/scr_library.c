@@ -970,10 +970,15 @@ PlayerUiAction player_ui_screen_library(NkUi *ui,
         /* How many people play online now (#5842): one line under the heading. */
         const bool players_line = model->online_players > 0u && !model->find_open;
         if (players_line) {
-            char line[64];
+            char line[96];
             NkUiTextStyle text = nk_ui_type(NK_UI_TYPE_BODY_S, theme->muted);
-            (void)snprintf(line, sizeof(line), NK_UI_STR(LIBRARY_PLAYERS_FORMAT),
-                           model->online_players);
+            if (model->online_nakagawa >= PLAYER_UI_NAKAGAWA_PLAYERS_MIN) {
+                (void)snprintf(line, sizeof(line), NK_UI_STR(LIBRARY_PLAYERS_NAKAGAWA_FORMAT),
+                               model->online_players, model->online_nakagawa);
+            } else {
+                (void)snprintf(line, sizeof(line), NK_UI_STR(LIBRARY_PLAYERS_FORMAT),
+                               model->online_players);
+            }
             text.wrap = false;
             nk_ui_text(ui, LIBRARY_ID_PLAYERS,
                        nk_ui_text_clamp(ui, line, &text, width - 2.0f * gutter, 1), &text);

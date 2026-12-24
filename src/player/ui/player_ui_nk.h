@@ -528,8 +528,11 @@ typedef struct {
        image's path that tells the two apart (player_app_image_labels), which its card shows
        in place of the disc ID; else NULL. A NULL array shows every disc ID. */
     const char *const *image_labels;
-    /* How many people play on the selected server (#5842); 0 shows no line. */
+    /* How many people play on the selected server (#5842); 0 shows no line. And how many of them
+       play on Nakagawa, shown from PLAYER_UI_NAKAGAWA_PLAYERS_MIN on, so that nobody thinks that
+       they are alone. */
     unsigned online_players;
+    unsigned online_nakagawa;
 } PlayerUiLibraryModel;
 
 /* What a setup wizard control asks for (PLAYER_UI_ACTION_WIZARD; the op rides
@@ -1825,6 +1828,7 @@ size_t player_ui_library_page_size_with_demos(float logical_width, float logical
 size_t player_ui_library_page_size_at(float logical_width, float logical_height,
                                       float text_scale, bool finding, size_t demo_count,
                                       size_t *columns_out);
+#define PLAYER_UI_NAKAGAWA_PLAYERS_MIN 10u
 /* The room the player count's line takes from the grid, its gap included (#5842). */
 float player_ui_library_online_height(float text_scale);
 /* How many titles are demos (PlayerUiTitle.is_demo). */

@@ -2308,8 +2308,9 @@ ID, nickname or game; the server sees your IP address, as any web host does. No 
 A server is asked at most once every 5 minutes, and not for 10 minutes after an answer that failed; none is
 asked while a game runs or the window is out of sight. An answer that takes over 8 seconds, is over 512 KiB,
 comes from another host or is not one of the two known forms is refused whole. The files hold players' names:
-the reader passes over them, and they are never shown, logged or saved. A server with no HTTPS status address
-shipped with the player has no count. Nakagawa does not count its own users.
+the reader passes over them, only counting those with Nakagawa's mark, and they are never shown, logged or saved.
+From 10 on, the library page also shows how many play on Nakagawa. A server with no HTTPS status address
+shipped with the player has no count.
 
 **Local play** (Experimental; the **Local play** switch on Settings > Online and developer, under
 Online play, off by default; [#4085](https://github.com/Jstar269/nakagawa-recomp/issues/4085)) plays the

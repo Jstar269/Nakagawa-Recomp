@@ -357,6 +357,7 @@ NkUiTextBackend nk_ui_text_fixed(void);
 #define NK_UI_EN_LIBRARY_TITLE_COUNT "%zu title%s"
 #define NK_UI_EN_LIBRARY_NO_GAMES "No games yet"
 #define NK_UI_EN_LIBRARY_PLAYERS_FORMAT "%u playing online now"
+#define NK_UI_EN_LIBRARY_PLAYERS_NAKAGAWA_FORMAT "%u playing online now \xC2\xB7 %u on Nakagawa"
 #define NK_UI_EN_LIBRARY_FIND_NO_MATCH_FORMAT "No games match \"%s\"."
 #define NK_UI_EN_LIBRARY_UNTITLED_GAME "Untitled PSP game"
 #define NK_UI_EN_LIBRARY_SHOWCASE_BADGE "Showcase demo"
