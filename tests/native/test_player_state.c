@@ -9823,7 +9823,7 @@ static void test_build_queue(PlayerApp *app, const char *user_root) {
     /* A newer Nakagawa's queue is not resumed, and stays as it is while this
        player's own queue comes and goes. */
     static const char newer[] =
-        "{\"format\":\"nakagawa-rebuild-queue\",\"schema_version\":5,"
+        "{\"format\":\"nakagawa-rebuild-queue\",\"schema_version\":6,"
         "\"titles\":[{\"disc_id\":\"ULUS99997\",\"kind\":\"rebuild\",\"state\":\"pending\","
         "\"note\":\"from a newer player\"}]}\n";
     write_text_file(paused_path, "paused\n");
@@ -12267,7 +12267,7 @@ static void test_outdated_packages_rebuild(PlayerApp *app, const char *user_root
     char queue_path[MAX_PATH_LEN];
     assert(player_app_rebuild_queue_path(app, queue_path, sizeof(queue_path)));
     write_text_file(queue_path,
-        "{\"format\":\"nakagawa-rebuild-queue\",\"schema_version\":5,"
+        "{\"format\":\"nakagawa-rebuild-queue\",\"schema_version\":6,"
         "\"titles\":[{\"disc_id\":\"ULUS99997\",\"state\":\"pending\"}]}\n");
     assert(!player_app_rebuild_queue_load(app));
     assert(!app->rebuild_queue.active && nk_platform_file_exists(queue_path));
@@ -12790,6 +12790,54 @@ static void test_queue_case_tools_question_in_setup(const char *root) {
     puts("[PLAYER_STATE_TEST] the queue's build tools question waits for a disc setup PASS");
 }
 
+/* Add to queue did nothing for a game's first build of another version while a build of that
+   game was in the run, waiting, running or finished. */
+static void test_queue_case_first_build_of_another_version(const char *root) {
+    PlayerApp *app = queue_case_begin(root, 1);
+    PlayerRebuildQueue *queue = &app->rebuild_queue;
+    char file[MAX_PATH_LEN];
+    assert(player_app_rebuild_queue_path(app, file, sizeof(file)));
+    GameRecord *game = &app->games[0];
+    write_ace_declaration_fixture(root, game->disc_id, game->title_id, "fixture-cull", true, 4,
+                                  false);
+    /* The run holds the game's Authentic build, first waiting, then failed. */
+    for (int finished = 0; finished < 2; ++finished) {
+        memset(queue, 0, sizeof(*queue));
+        game->enhancement_package_id[0] = '\0';
+        assert(player_app_build_queue_add(app, 0));
+        queue->entries[0].kind = PLAYER_QUEUE_REBUILD;
+        queue->entries[0].pinned = true;
+        if (finished) queue->entries[0].state = PLAYER_REBUILD_FAILED;
+        snprintf(game->enhancement_package_id, sizeof(game->enhancement_package_id),
+                 "fixture-cull");
+        assert(player_app_build_queue_add(app, 0));
+        assert(!player_app_build_queue_add(app, 0));               /* once */
+        assert(queue->count == 2 && queue->entries[1].kind == PLAYER_QUEUE_BUILD);
+        assert(queue->entries[1].pinned && strcmp(queue->entries[1].variant, "fixture-cull") == 0);
+        assert(player_app_build_queue_place(app, game->disc_id, NULL) == 2 - finished);
+    }
+    /* A restart keeps both, and the version that waited is built whatever PLAY selects. */
+    assert(queue_file_has(file, "\"schema_version\": 5"));
+    memset(queue, 0, sizeof(*queue));
+    assert(player_app_rebuild_queue_load(app) && queue->count == 2);
+    assert(queue->entries[1].kind == PLAYER_QUEUE_BUILD && queue->entries[1].pinned);
+    game->enhancement_package_id[0] = '\0';
+    player_app_runtime_package_cache_store(app, 0, game, false, NULL, NK_RUNTIME_PACKAGE_OK, true,
+                                           0);
+    player_app_rebuild_queue_step(app);
+    assert(queue_case_builds(app, 0));
+    assert(strcmp(app->build_session.enhancement_package_id, "fixture-cull") == 0);
+    queue_case_finish_build(app, true);
+    assert(!queue->active && queue->entries[1].state == PLAYER_REBUILD_DONE);
+    /* An older queue file gives only a rebuild a version. */
+    write_text_file(file,
+        "{\"format\":\"nakagawa-rebuild-queue\",\"schema_version\":4,\"titles\":["
+        "{\"disc_id\":\"TEST00071\",\"kind\":\"build\",\"state\":\"pending\",\"variant\":\"\"}]}");
+    assert(!player_app_rebuild_queue_load(app));
+    queue_case_end(app);
+    puts("[PLAYER_STATE_TEST] a first build of another version of a queued game is queued PASS");
+}
+
 /* Rebuild all took a game whose own rebuild was still checked, and built it again: the list
    of outdated games names it until the next scan has ended. */
 static void test_queue_case_not_built_twice(const char *root) {
@@ -12882,6 +12930,7 @@ static void test_queue_removed_during_check(const char *self) {
     test_queue_case_next_game_is_played(root);
     test_queue_case_tools_try_again(root);
     test_queue_case_tools_question_in_setup(root);
+    test_queue_case_first_build_of_another_version(root);
     restore_environment_value("PATH", old_path, had_path);
     restore_environment_value("PYTHON", old_python, had_python);
     restore_environment_value("NAKAGAWA_TEST_PACKAGE_REBUILD_MODE", old_mode, had_mode);

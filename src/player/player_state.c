@@ -20367,10 +20367,12 @@ bool player_app_rebuild_queue_save(const PlayerApp *app) {
     if (!f) return false;
     int schema = PLAYER_REBUILD_QUEUE_VARIANT_SCHEMA_VERSION;
     for (int i = 0; i < app->rebuild_queue.count; i++) {
-        if (app->rebuild_queue.entries[i].image) {
+        const PlayerRebuildEntry *entry = &app->rebuild_queue.entries[i];
+        if (entry->pinned && entry->kind == PLAYER_QUEUE_BUILD) {
             schema = PLAYER_REBUILD_QUEUE_SCHEMA_VERSION;
             break;
         }
+        if (entry->image) schema = PLAYER_REBUILD_QUEUE_IMAGE_SCHEMA_VERSION;
     }
     fprintf(f, "{\n  \"format\": \"%s\",\n  \"schema_version\": %d,\n  \"titles\": [",
             PLAYER_REBUILD_QUEUE_FORMAT, schema);
@@ -20465,7 +20467,7 @@ bool player_app_rebuild_queue_load(PlayerApp *app) {
         PlayerQueueKind kind = PLAYER_QUEUE_REBUILD;
         const NkJsonNode *target = schema >= PLAYER_REBUILD_QUEUE_VARIANT_SCHEMA_VERSION
             ? nk_json_obj_get(item, "variant") : NULL;
-        const NkJsonNode *image_node = schema >= PLAYER_REBUILD_QUEUE_SCHEMA_VERSION
+        const NkJsonNode *image_node = schema >= PLAYER_REBUILD_QUEUE_IMAGE_SCHEMA_VERSION
             ? nk_json_obj_get(item, "image") : NULL;
         const char *variant = target ? nk_json_get_string(target) : NULL;
         const uint64_t image = image_node ? player_rebuild_read_image(image_node) : 0u;
@@ -20476,7 +20478,9 @@ bool player_app_rebuild_queue_load(PlayerApp *app) {
                 nk_json_get_string(nk_json_obj_get(item, "state")), &state) ||
             (schema >= 2 && !player_queue_kind_from_name(
                 nk_json_get_string(nk_json_obj_get(item, "kind")), &kind)) ||
-            (target && (!variant || kind != PLAYER_QUEUE_REBUILD ||
+            (target && (!variant ||
+                        (kind != PLAYER_QUEUE_REBUILD &&
+                         schema < PLAYER_REBUILD_QUEUE_SCHEMA_VERSION) ||
                         (*variant && !nk_title_manifest_enhancement_variant_valid(variant)))) ||
             (image_node && !image) ||
             player_rebuild_find_count(queue, count, disc_id, variant) >= 0) {
@@ -20569,7 +20573,6 @@ static bool player_rebuild_queue_add(PlayerApp *app, const char *disc_id, const 
     }
     if (queue->count >= MAX_LIBRARY_GAMES) return false;
     bool siblings = player_rebuild_find_count(queue, queue->count, disc_id, NULL) >= 0;
-    if (siblings && kind != PLAYER_QUEUE_REBUILD) return false;
     snprintf(queue->entries[queue->count].disc_id,
              sizeof(queue->entries[queue->count].disc_id), "%s", disc_id);
     queue->entries[queue->count].state = PLAYER_REBUILD_PENDING;
@@ -21087,7 +21090,10 @@ void player_app_rebuild_queue_step(PlayerApp *app) {
         bool rebuilt_since = !entry->pinned && entry->kind == PLAYER_QUEUE_REBUILD &&
             app->outdated.scanned && app->outdated.identity_known &&
             index >= 0 && !player_app_selected_package_outdated(app, &app->games[index]);
+        /* The cached status is of the version PLAY selects. */
         bool built_since = index >= 0 && entry->kind == PLAYER_QUEUE_BUILD &&
+            (!entry->pinned ||
+             strcmp(entry->variant, app->games[index].enhancement_package_id) == 0) &&
             player_app_cached_game_has_runtime(app, &app->games[index]);
         if (index < 0 || rebuilt_since || built_since) {
             player_dev_log_add(app, "rebuild", "%s: needs no build; left the queue",
@@ -21122,7 +21128,8 @@ void player_app_rebuild_queue_step(PlayerApp *app) {
                                    entry->disc_id);
                 continue;
             }
-            if (!player_app_selected_package_outdated(app, &target)) {
+            if (entry->kind == PLAYER_QUEUE_REBUILD &&
+                !player_app_selected_package_outdated(app, &target)) {
                 player_dev_log_add(app, "rebuild", "%s: package no longer outdated", entry->disc_id);
                 player_rebuild_queue_drop(queue, i--);
                 continue;

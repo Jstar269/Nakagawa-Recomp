@@ -1956,7 +1956,7 @@
         "tests/native/test_player_state.c"
       ],
       "max_input": "1 MiB queue file; parsing then goes through nk_json depth 16; at most MAX_LIBRARY_GAMES titles.",
-      "tables_nesting": "One titles array of objects: disc_id and state in schema 1, disc_id, kind and state in schema 2, plus an optional variant for rebuilds in schema 3. Only distinct explicit variants can share a disc_id. Unknown members and shapes are refused.",
+      "tables_nesting": "One titles array of objects: disc_id and state in schema 1, disc_id, kind and state in schema 2, plus an optional variant for rebuilds in schema 3, an optional image key in schema 4, and an optional variant for first builds in schema 5. Only distinct explicit variants can share a disc_id. Unknown members and shapes are refused.",
       "arithmetic": {
         "safe": "SAFE",
         "evidence": [
@@ -1971,6 +1971,7 @@
       "malformed_input_coverage": [
         "a newer schema_version and an unknown member, each refused with the file kept (tests/native/test_player_state.c:test_outdated_packages_rebuild)",
         "malformed or repeated explicit package variants in schema 3 (tests/native/test_player_state.c:test_rebuild_package_choice)",
+        "a first build that names a variant before schema 5 (tests/native/test_player_state.c:test_queue_case_first_build_of_another_version)",
         "a schema 2 title without its kind and a repeated disc_id, each refused; a newer file kept byte for byte while this player's queue is saved and emptied (tests/native/test_player_state.c:test_build_queue)"
       ],
       "resource_gaps": [

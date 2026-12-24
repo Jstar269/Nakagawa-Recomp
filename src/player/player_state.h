@@ -1202,6 +1202,8 @@ typedef struct {
  * Schema 1 had no kind: every title in it is a rebuild, and the next save
  * writes schema 3. Schema 3 adds an optional "variant" for pinned rebuilds.
  * A queue with an image selection uses schema 4 and a hexadecimal "image" key.
+ * Schema 5, written only when it is needed, lets a "build" have a "variant" too: a
+ * game's first build of one version beside another version of it in the queue.
  * Without it (including schemas 1 and 2), follow PLAY. A file with another
  * format or an unknown member is not resumed. A file with a newer schema_version is not resumed and never
  * replaced or removed: this player's queue then lasts until it closes. The
@@ -1214,7 +1216,8 @@ typedef struct {
  * beside it is stale (an older player finished the queue) and goes at start. */
 #define PLAYER_REBUILD_QUEUE_FORMAT "nakagawa-rebuild-queue"
 #define PLAYER_REBUILD_QUEUE_VARIANT_SCHEMA_VERSION 3
-#define PLAYER_REBUILD_QUEUE_SCHEMA_VERSION 4
+#define PLAYER_REBUILD_QUEUE_IMAGE_SCHEMA_VERSION 4
+#define PLAYER_REBUILD_QUEUE_SCHEMA_VERSION 5
 #define PLAYER_REBUILD_QUEUE_FILE "rebuild-queue.json"
 #define PLAYER_REBUILD_QUEUE_PAUSED_FILE "rebuild-queue-paused"
 
