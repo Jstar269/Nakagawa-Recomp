@@ -233,7 +233,8 @@ def _outside_path_end(text: str, start: int, body: int) -> int:
     or brackets is hidden whole. It ends sooner only where the text shows it (#5960):
 
     - at a JSON escape for a line break or a quote, when every backslash before it is doubled. For a
-      line break two of them must be: ``D:\\\\Games\\nora`` can be a drive joined to ``Games\\nora``;
+      line break two of them must be: one can come from joining a drive's root to a folder, and the
+      escape can then be the start of the next folder's name;
     - after a file's suffix and a space, when nothing after it on the line is part of a path."""
     found = _OUTSIDE_PATH_END.search(text, body)
     end = found.start() if found is not None else len(text)
