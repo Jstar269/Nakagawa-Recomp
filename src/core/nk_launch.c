@@ -2345,6 +2345,32 @@ static NkMemstickSharedResult launch_stick_copy_refused(NkLaunchSession *session
     return NK_MEMSTICK_SHARED_REFUSED;
 }
 
+/* Look at the old folders again after the copy's first check refused them. UNREADABLE: one can't be
+   read. That says nothing about its saves, and a new plan would be refused for it too, so what is
+   already copied stays. COPIED: they are as planned after all, and one was only held for a moment.
+   CHANGING: the copy has to start again. */
+static NkMemstickCollisionResult launch_stick_look_again(const NkMemstickPaths *paths) {
+    NkMemstickSavePlan frozen, now;
+    if (nk_memstick_savedata_move_rescan(paths->saves, &frozen, &now) !=
+        NK_MEMSTICK_COLLISION_COPIED) return NK_MEMSTICK_COLLISION_SOURCE_CHANGING;
+    NkMemstickCollisionResult result = frozen.source_count == now.source_count
+        ? NK_MEMSTICK_COLLISION_COPIED : NK_MEMSTICK_COLLISION_SOURCE_CHANGING;
+    for (size_t i = 0; i < now.source_count; ++i) {
+        const NkMemstickPlanSource *source = &now.sources[i];
+        if (source->status == NK_MEMSTICK_PLAN_SOURCE_UNREADABLE) {
+            result = NK_MEMSTICK_COLLISION_SOURCE_UNREADABLE;
+            break;
+        }
+        const NkMemstickPlanSource *planned = launch_stick_source(&frozen, source->slot);
+        if (!planned || planned->status != source->status ||
+            !launch_stick_slot_units_same(&frozen, &now, source->slot))
+            result = NK_MEMSTICK_COLLISION_SOURCE_CHANGING;
+    }
+    nk_memstick_save_plan_free(&now);
+    nk_memstick_save_plan_free(&frozen);
+    return result;
+}
+
 /* The frozen plan's copy, one group at a time, with the step callback before each group and once
    after the last, then the promotion. When `restart` is given and the first check of this copy finds the old folders no
    longer as the plan froze them, it asks for one restart instead of refusing. */
@@ -2364,8 +2390,12 @@ static NkMemstickSharedResult launch_stick_copy(NkLaunchSession *session,
         if (result == NK_MEMSTICK_COLLISION_SOURCE_CHANGING ||
             result == NK_MEMSTICK_COLLISION_SOURCE_UNREADABLE) {
             if (first && restart) {
-                *restart = true;
-                return NK_MEMSTICK_SHARED_REFUSED;
+                result = launch_stick_look_again(paths);
+                if (result == NK_MEMSTICK_COLLISION_COPIED) continue;
+                if (result == NK_MEMSTICK_COLLISION_SOURCE_CHANGING) {
+                    *restart = true;
+                    return NK_MEMSTICK_SHARED_REFUSED;
+                }
             }
             return launch_stick_copy_refused(session, paths, launch_stick_copy_code(result));
         }

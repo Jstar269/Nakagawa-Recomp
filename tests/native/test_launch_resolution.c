@@ -7057,6 +7057,35 @@ static void test_memstick_first_move_names_a_damaged_journal(const char *base) {
     assert_file_text(file, "legacy save");
 }
 
+typedef struct {
+    const char *migration;
+    const char *relative;
+    const char *text;
+    size_t found;
+} MemstickAside;
+
+static bool memstick_aside_entry(const char *name, bool is_dir, void *ctx) {
+    MemstickAside *aside = ctx;
+    char folder[NK_MAX_PATH], path[NK_MAX_PATH];
+    if (!is_dir || strncmp(name, "set-aside-", 10u) != 0) return true;
+    memstick_fixture_path(folder, aside->migration, name);
+    memstick_fixture_path(path, folder, aside->relative);
+    if (nk_platform_path_missing(path)) return true;
+    assert_file_text(path, aside->text);
+    ++aside->found;
+    return true;
+}
+
+/* Exactly one set-aside folder holds `relative`, with these bytes. */
+static void memstick_find_aside(const NkMemstickPaths *paths, const char *relative,
+                                const char *text) {
+    MemstickAside aside = {paths->migration, relative, text, 0u};
+    assert(nk_platform_list_dir(paths->migration, memstick_aside_entry, &aside));
+    if (aside.found != 1u) fprintf(stderr, "%s: set aside %u times\n", relative,
+                                   (unsigned)aside.found);
+    assert(aside.found == 1u);
+}
+
 /* The whole staged stick is compared with the plan before the rename, and the promoted stick
    again when a call finds the rename done and READY not yet written. */
 static void test_memstick_promotion_verifies_the_whole_stick(const char *base) {
@@ -7099,22 +7128,29 @@ static void test_memstick_promotion_verifies_the_whole_stick(const char *base) {
     assert(nk_memstick_savedata_move_resume(saves, 0u, &complete) == NK_MEMSTICK_COLLISION_COPIED);
     assert(complete);
 
-    /* Before the rename: the staged stick holds an entry the plan does not name. */
+    /* Before the rename: a file the plan names holds other bytes. An entry it doesn't name
+       doesn't hide that. */
     memstick_fixture_path(extra, paths.staging, "EXTRA.BIN");
     write_file_utf8(extra, "not in the plan");
+    memstick_fixture_path(path, paths.staging, "NOTE.BIN");
+    write_file_utf8(path, "other bytes");
     memstick_fixture_path(seal, paths.migration, "psp-savedata/promotion.json");
-    snprintf(error, sizeof(error), "unset");
-    assert(nk_memstick_prepare_shared(saves, NULL, NULL, error, sizeof(error)) ==
-           NK_MEMSTICK_SHARED_REFUSED);
-    if (strcmp(error, "MIGRATION_COPY_MISMATCH") != 0)
-        fprintf(stderr, "staged stick with an extra entry: %s\n", error);
-    assert(strcmp(error, "MIGRATION_COPY_MISMATCH") == 0);
-    assert(nk_platform_path_missing(paths.stick) && nk_platform_dir_exists(paths.staging) &&
-           nk_platform_path_missing(seal));
-    assert(memstick_record_state(saves) == (int)NK_MEMSTICK_STATE_MOVING);
-    assert_file_text(extra, "not in the plan");
-    memstick_fixture_path(aside, saves, "fixture-extra.bin");
-    assert(nk_rename_noreplace_utf8(extra, aside) == 0);
+    for (int start = 0; start < 2; ++start) {
+        snprintf(error, sizeof(error), "unset");
+        assert(nk_memstick_prepare_shared(saves, NULL, NULL, error, sizeof(error)) ==
+               NK_MEMSTICK_SHARED_REFUSED);
+        if (strcmp(error, "MIGRATION_DESTINATION_CONFLICT") != 0)
+            fprintf(stderr, "staged stick with a differing file: %s\n", error);
+        assert(strcmp(error, "MIGRATION_DESTINATION_CONFLICT") == 0);
+        assert(nk_platform_path_missing(paths.stick) && nk_platform_dir_exists(paths.staging) &&
+               nk_platform_path_missing(seal));
+        assert(memstick_record_state(saves) == (int)NK_MEMSTICK_STATE_MOVING);
+        assert_file_text(path, "other bytes");
+    }
+    /* The entry it doesn't name is set aside, whole (#5944). */
+    assert(nk_platform_path_missing(extra));
+    memstick_find_aside(&paths, "Memory Stick.moving/EXTRA.BIN", "not in the plan");
+    write_file_utf8(path, "loose note");
 
     /* The rename commits; an occupied source-record path holds READY back. */
     memstick_fixture_path(record, paths.migration, "TEST05003.json");
@@ -7188,6 +7224,323 @@ static void test_memstick_first_move_names_a_stale_plan(const char *base) {
     nk_platform_file_lock_release(&lock);
     memstick_fixture_path(path, paths.stick, "PSP/SAVEDATA/SAVE/DATA.BIN");
     assert_file_text(path, "changed after the plan");
+}
+
+typedef struct {
+    const char *here;
+    const char *there;
+    size_t files;
+} MemstickSameTree;
+
+static bool memstick_same_entry(const char *name, bool is_dir, void *ctx) {
+    MemstickSameTree *tree = ctx;
+    char here[NK_MAX_PATH], there[NK_MAX_PATH];
+    memstick_fixture_path(here, tree->here, name);
+    memstick_fixture_path(there, tree->there, name);
+    if (is_dir) {
+        MemstickSameTree below = {here, there, 0u};
+        assert(nk_platform_dir_exists(there));
+        assert(nk_platform_list_dir(here, memstick_same_entry, &below));
+        tree->files += below.files;
+        return true;
+    }
+    size_t here_size = 0u, there_size = 0u;
+    char *a = NULL, *b = NULL;
+    FILE *one = nk_platform_open_regular_file(here), *two = nk_platform_open_regular_file(there);
+    if (!one || !two) fprintf(stderr, "not in both: %s and %s\n", here, there);
+    assert(one && two);
+    a = malloc(65536u);
+    b = malloc(65536u);
+    assert(a && b);
+    here_size = fread(a, 1u, 65536u, one);
+    there_size = fread(b, 1u, 65536u, two);
+    assert(here_size < 65536u && here_size == there_size && !memcmp(a, b, here_size));
+    assert(fclose(one) == 0 && fclose(two) == 0);
+    free(a);
+    free(b);
+    ++tree->files;
+    return true;
+}
+
+/* Every file of either folder is in the other with the same bytes. */
+static void assert_same_tree(const char *here, const char *there, size_t files) {
+    MemstickSameTree one = {here, there, 0u}, two = {there, here, 0u};
+    assert(nk_platform_list_dir(here, memstick_same_entry, &one));
+    assert(nk_platform_list_dir(there, memstick_same_entry, &two));
+    assert(one.files == files && two.files == files);
+}
+
+static void memstick_old_save(const char *saves, const char *relative, const char *bytes,
+                              uint32_t written) {
+    char path[NK_MAX_PATH], folder[NK_MAX_PATH];
+    memstick_fixture_path(path, saves, relative);
+    snprintf(folder, sizeof(folder), "%s", path);
+    char *cut = strrchr(folder, nk_platform_path_separator());
+    assert(cut);
+    *cut = '\0';
+    assert(nk_platform_mkdir_p(folder));
+    memstick_write_aged_file(path, bytes, written);
+}
+
+/* One start's part in the first move, as nk_launch_start runs it: open, plan when there is none,
+   copy up to `groups` groups (0: all of them, then the promotion). */
+static NkMemstickSharedResult memstick_start(const char *saves, size_t groups, char error[512]) {
+    NkMemstickPaths paths;
+    NkFileLock lock;
+    assert(nk_memstick_layout_paths(saves, &paths));
+    assert(nk_platform_file_lock_acquire(&lock, paths.lock, 0u));
+    snprintf(error, 512u, "unset");
+    NkMemstickSharedResult result = nk_memstick_open_shared(saves, NULL, NULL, error, 512u);
+    if (result == NK_MEMSTICK_SHARED_NEEDS_PLAN) {
+        NkMemstickSavePlan plan;
+        assert(nk_memstick_plan_stock_legacy(saves, NULL, 0u, NULL, 0u, &plan));
+        result = nk_memstick_open_shared(saves, &plan, "test", error, 512u);
+        nk_memstick_save_plan_free(&plan);
+    }
+    if (result == NK_MEMSTICK_SHARED_MOVING) {
+        bool complete = false;
+        NkMemstickCollisionResult copied = nk_memstick_savedata_move_resume(saves, groups,
+                                                                            &complete);
+        if (copied != NK_MEMSTICK_COLLISION_COPIED) {
+            snprintf(error, 512u, "copy: %d", (int)copied);
+            result = NK_MEMSTICK_SHARED_REFUSED;
+        } else if (!groups) {
+            assert(complete);
+            result = nk_memstick_prepare_shared(saves, NULL, "test", error, 512u);
+        }
+    }
+    nk_platform_file_lock_release(&lock);
+    return result;
+}
+
+static void memstick_start_ready(const char *saves, const char *what) {
+    char error[512];
+    for (int start = 0; start < 2; ++start) {
+        NkMemstickSharedResult result = memstick_start(saves, 0u, error);
+        if (result != NK_MEMSTICK_SHARED_READY)
+            fprintf(stderr, "%s, start %d: %s\n", what, start + 1, error);
+        assert(result == NK_MEMSTICK_SHARED_READY);
+        assert(memstick_record_state(saves) == (int)NK_MEMSTICK_STATE_READY);
+    }
+}
+
+/* #5944: what a file manager leaves in the unfinished copy is set aside, at the top, between the
+   saves and inside one, and the move goes on. Failing before: each of them was refused at every
+   start, as a copy that differs from the plan. A planned file that differs is still refused. */
+static void test_memstick_first_move_sets_strays_aside(const char *base) {
+    puts("[LAUNCH_TEST] First move: a stray file in the unfinished copy is set aside");
+    static const char *const strays[] = {
+        "Memory Stick.moving/desktop.ini",
+        "Memory Stick.moving/PSP/.directory",
+        "Memory Stick.moving/PSP/SAVEDATA/.DS_Store",
+        "Memory Stick.moving/PSP/SAVEDATA/New folder/NOTES.TXT",
+        "Memory Stick.moving/PSP/SAVEDATA/ALPHA/.DS_Store",
+        "Memory Stick.moving/PSP/SAVEDATA/ALPHA/SUB/desktop.ini",
+        "Kept copies/TEST05101/PSP/SAVEDATA/ALPHA/.DS_Store",
+    };
+    /* All together, then each alone, first with the copy whole and then part way. */
+    const size_t count = sizeof(strays) / sizeof(strays[0]);
+    for (size_t round = 0; round <= 2u * count; ++round) {
+        char saves[NK_MAX_PATH], here[NK_MAX_PATH], there[NK_MAX_PATH], name[64], error[512];
+        snprintf(name, sizeof(name), "memstick-stray-%u", (unsigned)round);
+        memstick_fixture_path(saves, base, name);
+        memstick_old_save(saves, "TEST05101/PSP/SAVEDATA/ALPHA/DATA.BIN", "older", 1700000000u);
+        memstick_old_save(saves, "TEST05102/PSP/SAVEDATA/ALPHA/DATA.BIN", "newer", 1700005000u);
+        memstick_old_save(saves, "TEST05102/PSP/SAVEDATA/ALPHA/SUB/ICON.BIN", "icon", 1700005000u);
+        memstick_old_save(saves, "TEST05102/PSP/SAVEDATA/BETA/DATA.BIN", "beta", 1700005000u);
+        memstick_old_save(saves, "TEST05102/NOTE.BIN", "loose", 1700005000u);
+        NkMemstickPaths paths;
+        assert(nk_memstick_layout_paths(saves, &paths));
+        /* The loose file is the first group and ALPHA the second. */
+        assert(memstick_start(saves, round > count ? 2u : 3u, error) == NK_MEMSTICK_SHARED_MOVING);
+        for (size_t i = 0; i < count; ++i) {
+            if (round == 0u || (round - 1u) % count == i)
+                memstick_old_save(saves, strays[i], strays[i], 1700009000u);
+        }
+        memstick_fixture_path(there, paths.staging, "PSP/SAVEDATA/ALPHA/DATA.BIN");
+        if (round == 0u) {
+            write_file_utf8(there, "NEWER");
+            for (int start = 0; start < 2; ++start) {
+                assert(memstick_start(saves, 0u, error) == NK_MEMSTICK_SHARED_REFUSED);
+                assert_file_text(there, "NEWER");
+                assert(nk_platform_path_missing(paths.stick));
+            }
+            write_file_utf8(there, "newer");
+        }
+        memstick_start_ready(saves, "strays");
+        for (size_t i = 0; i < count; ++i) {
+            if (round == 0u || (round - 1u) % count == i)
+                memstick_find_aside(&paths, strays[i], strays[i]);
+        }
+        /* The stick is the second folder, which has the newer ALPHA; the older is kept. */
+        memstick_fixture_path(here, saves, "TEST05102");
+        assert_same_tree(here, paths.stick, 4u);
+        memstick_fixture_path(here, saves, "TEST05101");
+        memstick_fixture_path(there, paths.kept_copies, "TEST05101");
+        assert_same_tree(here, there, 1u);
+        assert(nk_platform_remove_tree(saves, NULL));
+    }
+}
+
+/* #5944: a file in one game's old folder and a folder of that name in another's. The folder goes
+   on the stick and the file to Kept copies. Failing before: both were planned for the stick, and
+   the second could never be copied. */
+static void test_memstick_first_move_keeps_a_clashing_file(const char *base) {
+    puts("[LAUNCH_TEST] First move: a file and a folder of one name both survive");
+    char saves[NK_MAX_PATH], here[NK_MAX_PATH], there[NK_MAX_PATH], error[512];
+    memstick_fixture_path(saves, base, "memstick-clash");
+    memstick_old_save(saves, "TEST05201/Common", "a file", 1700009000u);
+    memstick_old_save(saves, "TEST05201/PSP/SAVEDATA/ONE/DATA.BIN", "one", 1700000000u);
+    memstick_old_save(saves, "TEST05202/COMMON/DEEP", "a deeper file", 1700000000u);
+    memstick_old_save(saves, "TEST05202/COMMON-2/X.BIN", "sorts between", 1700000000u);
+    memstick_old_save(saves, "TEST05203/COMMON/DEEP/DATA.BIN", "deepest", 1700000000u);
+    /* A whole PSP folder in one game, and a file called PSP in others, twice the same. */
+    memstick_old_save(saves, "TEST05204/PSP", "not a folder", 1700009000u);
+    memstick_old_save(saves, "TEST05205/PSP", "not a folder", 1700009000u);
+    memstick_old_save(saves, "TEST05206/PSP", "another", 1700009000u);
+    /* The same path as a save folder in one game and a file in another. */
+    memstick_old_save(saves, "TEST05203/PSP/SAVEDATA/ONE", "file for a save", 1600000000u);
+    NkMemstickPaths paths;
+    assert(nk_memstick_layout_paths(saves, &paths));
+    /* Stopped after every group, so each checkpoint is read back too. */
+    for (size_t steps = 0u; steps < 4u; ++steps)
+        assert(memstick_start(saves, 1u, error) == NK_MEMSTICK_SHARED_MOVING);
+    memstick_start_ready(saves, "file and folder of one name");
+
+    static const char *const on_stick[][2] = {
+        {"TEST05203/COMMON", "COMMON"}, {"TEST05202/COMMON-2", "COMMON-2"},
+        {"TEST05201/PSP/SAVEDATA/ONE", "PSP/SAVEDATA/ONE"}};
+    for (size_t i = 0; i < sizeof(on_stick) / sizeof(on_stick[0]); ++i) {
+        memstick_fixture_path(here, saves, on_stick[i][0]);
+        memstick_fixture_path(there, paths.stick, on_stick[i][1]);
+        assert_same_tree(here, there, 1u);
+    }
+    static const char *const kept[][2] = {
+        {"TEST05201/Common", "a file"}, {"TEST05202/COMMON/DEEP", "a deeper file"},
+        {"TEST05204/PSP", "not a folder"}, {"TEST05206/PSP", "another"},
+        {"TEST05203/PSP/SAVEDATA/ONE", "file for a save"}};
+    for (size_t i = 0; i < sizeof(kept) / sizeof(kept[0]); ++i) {
+        memstick_fixture_path(here, saves, kept[i][0]);
+        assert_file_text(here, kept[i][1]);
+        memstick_fixture_path(there, paths.kept_copies, kept[i][0]);
+        assert_file_text(there, kept[i][1]);
+    }
+    /* Each kept file is named with the folder whose copy the stick has there. */
+    NkMemstickKeptCopy *copies = NULL;
+    size_t count = 0u;
+    assert(nk_memstick_first_move_kept(saves, &copies, &count) == NK_MEMSTICK_COLLISION_COPIED);
+    assert(count == 5u);
+    for (size_t i = 0; i < count; ++i) {
+        const char *slot = !strcmp(copies[i].path, "Common") ||
+                           !strcmp(copies[i].path, "COMMON/DEEP") ? "TEST05203" : "TEST05201";
+        assert(!strcmp(copies[i].stick_slot, slot));
+    }
+    free(copies);
+}
+
+/* #5944: the first try made its folder and could not write its plan (a full disk). Start without
+   these saves still works then. Failing before: it was refused, as if the move had begun. */
+static void test_memstick_leave_out_after_an_unwritten_plan(const char *base) {
+    puts("[LAUNCH_TEST] Start without these saves: a first try that wrote no plan");
+    char saves[NK_MAX_PATH], path[NK_MAX_PATH], left[NK_MAX_PATH], there[NK_MAX_PATH], error[512];
+    memstick_fixture_path(saves, base, "memstick-unwritten-plan");
+    memstick_old_save(saves, "TEST05301/PSP/SAVEDATA/SAVE/DATA.BIN", "save", 1700000000u);
+    memstick_old_save(saves, "TEST05302", "not a folder", 1700000000u);
+    NkMemstickPaths paths;
+    assert(nk_memstick_layout_paths(saves, &paths));
+    memstick_fixture_path(path, paths.migration, "psp-savedata/unit-0123456789abcdef");
+    assert(nk_platform_mkdir_p(path));
+    assert(memstick_start(saves, 0u, error) == NK_MEMSTICK_SHARED_REFUSED);
+    assert(strstr(error, "MIGRATION_SOURCE_UNREADABLE"));
+
+    const char *const slots[] = {"TEST05302"};
+    NkFileLock lock;
+    assert(nk_platform_file_lock_acquire(&lock, paths.lock, 0u));
+    NkMemstickLayoutResult left_out = nk_memstick_leave_out_sources(
+        saves, slots, 1u, "MIGRATION_SOURCE_UNREADABLE", "test", error, sizeof(error));
+    nk_platform_file_lock_release(&lock);
+    if (left_out != NK_MEMSTICK_LAYOUT_OK) fprintf(stderr, "leave out: %s\n", error);
+    assert(left_out == NK_MEMSTICK_LAYOUT_OK);
+    memstick_start_ready(saves, "after an unwritten plan");
+    memstick_fixture_path(path, saves, "TEST05301");
+    assert_same_tree(path, paths.stick, 1u);
+    memstick_fixture_path(left, saves, "TEST05302");
+    assert_file_text(left, "not a folder");
+    memstick_fixture_path(there, paths.stick, "TEST05302");
+    assert(nk_platform_path_missing(there));
+}
+
+/* #5944: a folder left out as ULUS10041 is there later as ulus10041, on a file system that tells
+   them apart too. Failing before: the stick was in place and its record refused the new spelling,
+   at every start. */
+static void test_memstick_left_out_folder_in_another_case(const char *base) {
+    puts("[LAUNCH_TEST] First move: a left-out folder that comes back in another case");
+    char saves[NK_MAX_PATH], path[NK_MAX_PATH], left[NK_MAX_PATH], error[512];
+    memstick_fixture_path(saves, base, "memstick-left-out-case");
+    memstick_old_save(saves, "ULUS10041", "not a folder", 1700000000u);
+    const char *const slots[] = {"ULUS10041"};
+    NkMemstickPaths paths;
+    assert(nk_memstick_layout_paths(saves, &paths));
+    NkFileLock lock;
+    assert(nk_platform_file_lock_acquire(&lock, paths.lock, 0u));
+    assert(nk_memstick_leave_out_sources(saves, slots, 1u, "MIGRATION_SOURCE_UNREADABLE", "test",
+                                         error, sizeof(error)) == NK_MEMSTICK_LAYOUT_OK);
+    nk_platform_file_lock_release(&lock);
+    memstick_fixture_path(left, saves, "ULUS10041");
+    assert(nk_remove_utf8(left) == 0);
+    memstick_old_save(saves, "ulus10041/PSP/SAVEDATA/ULUS10041A/DATA.BIN", "back", 1700000000u);
+    memstick_start_ready(saves, "left out in another case");
+    memstick_fixture_path(path, saves, "ulus10041");
+    assert_same_tree(path, paths.stick, 1u);
+    NkMemstickLayout layout;
+    assert(nk_memstick_layout_read(saves, &layout, NULL, 0u) == NK_MEMSTICK_LAYOUT_OK);
+    assert(layout.source_count == 1u && !strcmp(layout.sources[0].slot, "ulus10041") &&
+           layout.sources[0].status == NK_MEMSTICK_SOURCE_MOVED);
+    nk_memstick_layout_free(&layout);
+}
+
+/* #5944: the PC goes off in the middle of a copy. The part it left in .nakagawa-migration goes at
+   the next start, unless it holds something no old folder has. Failing before: it stayed. */
+static void test_memstick_first_move_clears_a_cut_off_copy(const char *base) {
+    puts("[LAUNCH_TEST] First move: what a cut-off copy left is cleared, and only that");
+    char saves[NK_MAX_PATH], path[NK_MAX_PATH], error[512];
+    memstick_fixture_path(saves, base, "memstick-cut-off");
+    memstick_old_save(saves, "TEST05401/PSP/SAVEDATA/SAVE/DATA.BIN", "a whole save", 1700000000u);
+    memstick_old_save(saves, "TEST05401/PSP/SAVEDATA/SAVE/SUB/ICON.BIN", "icon", 1700000000u);
+    memstick_old_save(saves, "TEST05401/LOOSE.BIN", "a loose file", 1700000000u);
+    NkMemstickPaths paths;
+    assert(nk_memstick_layout_paths(saves, &paths));
+    assert(memstick_start(saves, 1u, error) == NK_MEMSTICK_SHARED_MOVING);
+    static const struct {
+        const char *file;
+        const char *text;
+        bool stays;
+    } parts[] = {
+        {"unit-0000000000000001/DATA.BIN", "a whole", false},
+        {"unit-0000000000000001/SUB/ICON.BIN", "", false},
+        {"unit-0000000000000002/contents", "a loose", false},
+        {"unit-0000000000000003/DATA.BIN", "a later save", true},
+        {"unit-0000000000000004/DATA.BIN", "a whole save, and more", true},
+        {"unit-0000000000000005/contents", "somebody's file", true},
+        {"unit-0000000000000006/OTHER.BIN", "a whole", true},
+        {"unit-7/DATA.BIN", "a whole", true},
+        {"elsewhere/DATA.BIN", "a whole", true},
+    };
+    for (size_t i = 0; i < sizeof(parts) / sizeof(parts[0]); ++i)
+        memstick_old_save(paths.migration, parts[i].file, parts[i].text, 1700000000u);
+    memstick_fixture_path(path, paths.migration, "unit-0000000000000008");
+    assert(nk_platform_mkdir_p(path));
+    memstick_start_ready(saves, "after a cut-off copy");
+    assert(nk_platform_path_missing(path));
+    for (size_t i = 0; i < sizeof(parts) / sizeof(parts[0]); ++i) {
+        memstick_fixture_path(path, paths.migration, parts[i].file);
+        if (parts[i].stays) assert_file_text(path, parts[i].text);
+        else assert(nk_platform_path_missing(path));
+    }
+    memstick_fixture_path(path, paths.migration, "unit-0000000000000001");
+    assert(nk_platform_path_missing(path));
+    memstick_fixture_path(path, saves, "TEST05401");
+    assert_same_tree(path, paths.stick, 3u);
 }
 
 /* A stock plan may name as many sources as a layout record may, NK_MEMSTICK_LAYOUT_MAX_SOURCES,
@@ -8826,6 +9179,11 @@ int main(int argc, char **argv) {
     test_memstick_promotion_verifies_the_whole_stick(base);
     test_memstick_first_move_names_a_stale_plan(base);
     test_memstick_set_aside_unfinished_move(base);
+    test_memstick_first_move_sets_strays_aside(base);
+    test_memstick_first_move_keeps_a_clashing_file(base);
+    test_memstick_leave_out_after_an_unwritten_plan(base);
+    test_memstick_left_out_folder_in_another_case(base);
+    test_memstick_first_move_clears_a_cut_off_copy(base);
     test_memstick_stock_plan_source_limit(base);
 #if !defined(_WIN32) && !defined(_WIN64)
     test_memstick_stock_discovery_reports_a_linked_slot(base);

@@ -31334,6 +31334,58 @@ static void test_memstick_stock_restart(const char *self) {
     memstick_old_files_unchanged(old, 3u);
     memstick_restart_end(&session, &paths);
 
+    /* #5944: an old folder that can't be read at a start keeps what is already copied, and the
+       card names it. When it can be read again the copy goes on. Failing before: the copy was set
+       aside and started from zero. With another folder changed too, the copy waits for the first
+       one and then starts again. */
+    for (int changed = 0; changed < 2; ++changed) {
+        char away[NK_MAX_PATH + 32];
+        memstick_restart_fresh(saves, &game, own, retired, sizeof(own), old);
+        memstick_restart_cancel(&game, root, &paths);
+        memstick_join(away, sizeof(away), saves, "held elsewhere");
+        assert(nk_rename_noreplace_utf8(own, away) == 0);
+        write_text_file(own, "not a folder");
+        if (changed) memstick_old_file(&added, retired, "ADDED.BIN", "added after the cancel");
+        for (int start = 0; start < 2; ++start) {
+            memstick_stock_prepare(&session, &game, root);
+            memstick_stock_steps(0u);
+            assert(nk_launch_start(&session) != NK_OK);
+            if (session.stick_move_restarted)
+                fprintf(stderr, "held folder: the copy started again\n");
+            assert(!session.stick_move_restarted && !session.shared_stick_lock.held);
+            assert(strcmp(session.last_error, "SAVES_NOT_MOVED: MIGRATION_SOURCE_UNREADABLE") == 0);
+            assert(strcmp(session.stick_move_folders, game.disc_id) == 0);
+            size_t done = 0u, total = 0u;
+            assert(nk_memstick_savedata_move_progress(saves, &done, &total) ==
+                       NK_MEMSTICK_COLLISION_COPIED && done == 1u && total == 3u);
+            assert(memstick_staged(&paths, "LOOSE.BIN"));
+            memstick_set_aside_name(&paths, aside);
+            assert(!aside[0]);
+        }
+        assert(nk_remove_utf8(own) == 0 && nk_rename_noreplace_utf8(away, own) == 0);
+        memstick_stock_prepare(&session, &game, root);
+        memstick_stock_steps(0u);
+        started = nk_launch_start(&session);
+        if (started != NK_OK) fprintf(stderr, "held folder is back: %s\n", session.last_error);
+        assert(started == NK_OK && session.stick_move_restarted == (changed != 0));
+        memstick_assert_ready(saves);
+        memstick_set_aside_name(&paths, aside);
+        assert((aside[0] != '\0') == (changed != 0));
+        for (size_t i = 0; i < 3u; ++i) {
+            const char *folder = i < 2u ? own : retired;
+            memstick_join(file, sizeof(file), paths.stick, old[i].path + strlen(folder) + 1u);
+            assert(run_log_contains(file, i == 0u ? "first save" : i == 1u ? "second save"
+                                                                : "retired game's loose save"));
+        }
+        if (changed) {
+            memstick_join(file, sizeof(file), paths.stick, "ADDED.BIN");
+            assert(run_log_contains(file, "added after the cancel"));
+            memstick_old_files_unchanged(&added, 1u);
+        }
+        memstick_old_files_unchanged(old, 3u);
+        memstick_restart_end(&session, &paths);
+    }
+
     /* No loop: a second change within the same start, after its restart, is refused by name,
        with the folder named for Start without. */
     memstick_restart_fresh(saves, &game, own, retired, sizeof(own), old);

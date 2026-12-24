@@ -304,7 +304,7 @@ folder. The `saves` folder holds:
 | --- | --- |
 | `Memory Stick/` | the shared stick; its `PSP/SAVEDATA` holds saves for games using this stick |
 | `<DISC_ID>/` and the other per-game folders | the Memory Stick of each game in v0.0.1 to v0.0.4. The first shared-stick copy leaves these originals intact. An older player can still read and write them; changes do not sync between these folders and the shared stick. When an older player saves into one after the copy, Nakagawa says so when it starts and marks the game in the library, with the date of that save, and the game's **Saves** page offers **Bring in** ([#4585](https://github.com/Jstar269/nakagawa-recomp/issues/4585)) |
-| `Kept copies/` | a save Nakagawa set aside rather than overwrite: the other copy when two old folders held different versions of one save, and a save that a restore, **Add a save** or **Bring in** replaced or did not make active |
+| `Kept copies/` | a save Nakagawa set aside rather than overwrite: the other copy when two old folders held different versions of one save, a file whose name is a folder in another old folder, and a save that a restore, **Add a save** or **Bring in** replaced or did not make active |
 | `nakagawa-saves.json` | the layout record: whether the stick is in place, and what happened to each old folder |
 | `.nakagawa-migration/`, `.nakagawa-claims/`, `.nakagawa-stick.lock`, `.nakagawa-stick.owner` | Nakagawa's own bookkeeping: the first move's plan and progress, which saves each game made, and the lock below |
 
@@ -326,7 +326,10 @@ after the save being copied and goes back to the library; the next start carries
 and so does the next start after a crash. The old folders are only read, and they stay your saves
 until the copy finishes, so when one changed in between (an older player saved into it, say), the
 next start sets the unfinished copy aside in `saves/.nakagawa-migration/set-aside-<date>` and copies
-the saves again from the old folders as they are now (`MIGRATION_RESTARTED` in the log). When the
+the saves again from the old folders as they are now (`MIGRATION_RESTARTED` in the log). A folder
+that can't be read stops that start, but what is already copied stays. A file that isn't part of the
+copy, such as a file manager's `desktop.ini`, goes to a `set-aside-<date>` folder too, and the copy
+goes on. When the
 move finishes, the game starts, and from then on each game's Saves page works on its saves on the
 shared stick. When two old folders held different versions of one save, the library says once which
 copy is on the stick and where the other is kept, and the game's Saves page lists its kept copies.
