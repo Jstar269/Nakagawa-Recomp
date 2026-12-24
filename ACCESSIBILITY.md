@@ -93,8 +93,9 @@ values as a guide for the launcher only.
   system's file picker, which the player does not draw.
 - Game text-entry prompts (the PSP on-screen keyboard) open a keyboard the player draws in the game window: the
   D-pad or arrow keys move, Cross types the highlighted key, Start or Tab is OK and Circle or Esc is CANCEL. A hardware
-  keyboard types every letter directly. Its Enter types the highlighted key after you move to it, and is OK otherwise. Like the launcher, it exposes nothing to a screen reader. Only where the
-  window cannot draw it does Windows show its own input box instead.
+  keyboard types every letter directly. Its Enter types the highlighted key after you move to it, and is OK otherwise.
+  Like the launcher, it exposes nothing to a screen reader. Only where the window cannot draw it does Windows show its
+  own input box instead.
 
 ### Seeing the launcher
 

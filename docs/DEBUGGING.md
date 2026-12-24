@@ -1098,8 +1098,8 @@ was moved after the last typed character; otherwise it confirms. While an input 
 Enter, Tab and Esc do not end the entry. A key that types nothing, such as F5, presses the PSP
 button it is set to. Two groups are limited, so that typing does not end the entry: Shift, Caps Lock
 and Num Lock never press Cross, Circle or Start, and a keypad digit without Num Lock never presses
-Circle or Start. A key held since before the keyboard opened does nothing until it is pressed again. The
-field's maximum length and its inputtype (`SceUtilityOskData` at +0x10, PSPSDK layout) limit
+Circle or Start. A key held since before the keyboard opened does nothing until it is pressed again.
+The field's maximum length and its inputtype (`SceUtilityOskData` at +0x10, PSPSDK layout) limit
 what it accepts. While it is open the title's pad reads nothing, including the sample whose
 press confirms or cancels it, and guest time keeps running. A button still held when the
 keyboard closes stays out of the title's pad until it is released, so the press that closed it
