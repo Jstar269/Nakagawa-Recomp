@@ -214,7 +214,7 @@ static char s_ui_test_pick[1024];
 static int s_ui_test_pick_count;
 static bool s_ui_test_pick_pending;
 static SDL_AtomicInt s_ui_test_cheat_db_background;
-static SDL_AtomicInt s_ui_test_ach_form;   /* the sign-in form 1: was shown, 2: and left */
+static SDL_AtomicInt s_ui_test_ach_form;   /* sign-in form: +1 when it shows, +1 when it is left */
 static SDL_ThreadID s_ui_test_main_thread;
 /* ENHANCEMENT_ARRIVES=<disc ID>: the title whose declaration appears, and whether it has
    (a disc check held for it waits on that). */
@@ -2087,10 +2087,9 @@ void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *win
             app->child_first_frame = false;
         }
     }
-    if (app->active_view == VIEW_ACHIEVEMENTS_SIGN_IN) {
-        SDL_SetAtomicInt(&s_ui_test_ach_form, 1);
-    } else if (SDL_GetAtomicInt(&s_ui_test_ach_form) == 1) {
-        SDL_SetAtomicInt(&s_ui_test_ach_form, 2);
+    const bool ach_form_was_shown = SDL_GetAtomicInt(&s_ui_test_ach_form) % 2 != 0;
+    if ((app->active_view == VIEW_ACHIEVEMENTS_SIGN_IN) != ach_form_was_shown) {
+        (void)SDL_AddAtomicInt(&s_ui_test_ach_form, 1);
     }
     if (app->cheat_db.busy) {
         /* 1: a cheat database job runs while another page shows; 2: its page shows again. */
@@ -3494,7 +3493,10 @@ static bool player_cheat_db_test_open(void *context, const char *url, const char
         if (wait && !player_cheat_db_test_wait(strcmp(wait, "back") == 0 ? 2 : 1)) return false;
         path = getenv("NK_UI_TEST_CHEAT_DB_LIST");
     } else if (database_url && strcmp(url, database_url) == 0) {
-        if (getenv("NK_UI_TEST_CHEAT_DB_WAIT_FOR_BACK") && !player_cheat_db_test_wait(1)) return false;
+        /* NK_UI_TEST_CHEAT_DB_WAIT_FOR_BACK=1 holds the file until the page was left, 2 until it
+           was left and opened again. */
+        const char *wait = getenv("NK_UI_TEST_CHEAT_DB_WAIT_FOR_BACK");
+        if (wait && !player_cheat_db_test_wait(atoi(wait))) return false;
         path = getenv("NK_UI_TEST_CHEAT_DB_FILE");
     }
     return path && path[0] && player_ui_test_file_response(path, url, out);
@@ -3613,10 +3615,13 @@ static bool player_ach_test_request(void *options, const char *url, const char *
            allowed_hosts ? allowed_hosts : "(none)", content_type ? content_type : "(none)",
            user_agent, fields[0] ? fields : "(none)");
     fflush(stdout);
-    if (post && getenv("NK_UI_TEST_ACH_HOLD_FOR_FORM") != NULL) {
-        /* Holds only the fake answer until the sign-in form was really shown and left. */
+    static SDL_AtomicInt posts;
+    const char *hold = getenv("NK_UI_TEST_ACH_HOLD_FOR_FORM");
+    if (post && hold != NULL && SDL_AddAtomicInt(&posts, 1) + 1 == atoi(hold)) {
+        /* NK_UI_TEST_ACH_HOLD_FOR_FORM=n holds only the n-th POST's fake answer, until the sign-in
+           form was really shown and left n times. */
         const uint64_t expired = SDL_GetTicks() + 10000u;
-        while (SDL_GetAtomicInt(&s_ui_test_ach_form) != 2) {
+        while (SDL_GetAtomicInt(&s_ui_test_ach_form) < 2 * atoi(hold)) {
             if (SDL_GetTicks() >= expired) return false;
             SDL_Delay(1u);
         }

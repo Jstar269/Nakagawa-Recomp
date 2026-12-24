@@ -4597,6 +4597,14 @@ class NativePlayerUiTests(unittest.TestCase):
                 self.assertEqual(self.screens(run)[-2:], [("prereq_about", "3"), ("library", "3")])
                 self.assertEqual(self.focus_trail(run)[-1], str(0x3001),
                                  "the button that opened the notices has the focus again")
+        # With no CLI to read the build tools with, About says so, as Settings does: the page
+        # never opens on tools that were not read.
+        unread = self.next_ui_run(
+            "library", (*open_notices[:-2], "WAIT_VIEW=error,5000", "WAIT_LAID_OUT=5000",
+                        "KEY_ESCAPE", "WAIT_MS=200"), env_extra={"NK_UI_TEST_PAGE_TEXT": "1"})
+        self.assertIn("BACK TO ABOUT", str(unread["stdout"]))
+        self.assertEqual([view for view, _ in self.screens(unread)][-2:], ["error", "library"])
+        self.assertEqual(self.screens(unread)[-1], ("library", "3"))
 
     NEWS_GET = ("url=https://raw.githubusercontent.com/Jstar269/nakagawa-recomp/main/assets/news.json "
                 "allow=raw.githubusercontent.com user_agent=NakagawaRecomp/News")
@@ -6437,6 +6445,7 @@ class NativePlayerUiTests(unittest.TestCase):
     SETTINGS_NEWS = str(0x4513)
     SETTINGS_CHEATS = str(0x4565)
     SETTINGS_ACHIEVEMENTS = str(0x455C)
+    SETTINGS_ACHIEVEMENTS_ACCOUNT = str(0x455D)
 
     ACHIEVEMENTS_AGREE = str(0x45B5)
     ACHIEVEMENTS_NOT_NOW = str(0x455F)
@@ -6749,11 +6758,25 @@ class NativePlayerUiTests(unittest.TestCase):
                  "WAIT_VIEW=achievements_sign_in,5000", "WAIT_MS=200", *leave),
                 env_extra={**env, "NK_UI_TEST_ACH_STORED_TOKEN": self.ACH_TOKEN}, **self.TALL)
             own = self.next_ui_run("settings", (*agree, *fill, *leave), env_extra=env, **self.TALL)
+            # The form signs in; Off and AGREE then sign in with the token it stored, and the
+            # form, opened and left while that is on its way, did not start this one either.
+            again = self.next_ui_run(
+                "settings",
+                (*agree, *fill, "WAIT_VIEW=online_settings,5000", "WAIT_MS=500",
+                 *self.news_click(self.SETTINGS_ACHIEVEMENTS), "WAIT_MS=200",
+                 *self.news_click(self.SETTINGS_ACHIEVEMENTS), "WAIT_MS=200",
+                 "KEY_LEFT", "WAIT_MS=100", "KEY_RETURN", "WAIT_VIEW=online_settings,5000",
+                 "WAIT_MS=200", *self.news_click(self.SETTINGS_ACHIEVEMENTS_ACCOUNT),
+                 "WAIT_VIEW=achievements_sign_in,5000", "WAIT_MS=200", *leave),
+                env_extra={**env, "NK_UI_TEST_ACH_HOLD_FOR_FORM": "2"}, **self.TALL)
         self.assertEqual(self.achievements_statuses(stored),
                          ["Sign in to connect.", "Signing in.", "Signed in."])
         self.assertEqual(self.achievements_statuses(own),
                          ["Sign in to connect.", "Signing in.", "Sign-in canceled."])
         self.assertNotIn("ach_credential write", str(own["stdout"]))
+        self.assertEqual(self.achievements_statuses(again),
+                         ["Sign in to connect.", "Signing in.", "Signed in.",
+                          "RetroAchievements is off.", "Signing in.", "Signed in."])
 
     # #1316: why a title earns nothing (player_state.c achievements_block_reason).
     # The page's notice heading says "No achievements this session"; the reason does not repeat it.
@@ -8800,6 +8823,43 @@ class NativePlayerUiTests(unittest.TestCase):
                     **self.TALL)
                 self.assertRegex(self.cheat_db_lines(failed)[-1], r"status=\S.* detail=CHEAT_DB_")
 
+    def test_next_ui_cheat_database_download_that_ends_elsewhere_is_shown_once(self) -> None:
+        """#5920: a confirmed download goes on when Back leaves the page. Opened again while it
+        runs, the page shows that; opened after it ended, the page shows its result, and a later
+        visit does not repeat it."""
+        added = catalog_text("SETTINGS_CHEAT_DB_ADDED_ONE")
+
+        def visits(run: dict[str, object]) -> list[bool]:
+            """Whether the pages drawn, one after another, said the result, repeats collapsed."""
+            pages = [line for line in str(run["stdout"]).splitlines()
+                     if line.startswith("[PLAYER_UI_TEST] page_text ")]
+            shown = [added.upper() in line.upper() for line in pages]
+            return [said for said, _ in itertools.groupby(shown)]
+
+        page = self.news_click(0x45B6)
+        start = (*page, "WAIT_VIEW=cheat_db,5000", *self.news_click(0x45B7),
+                 "WAIT_VIEW=cheat_db_confirm,5000", *self.news_click(0x45B9),
+                 "WAIT_VIEW=cheat_db_busy,5000", "WAIT_LAID_OUT=5000", "KEY_ESCAPE",
+                 "WAIT_VIEW=online_settings,5000")
+        with tempfile.TemporaryDirectory(prefix=".cheat-db-", dir=ROOT) as tmp:
+            env = {**self.cheat_db_env(Path(tmp), self.CHEAT_DB_CONTENTS),
+                   "NK_UI_TEST_PAGE_TEXT": "1"}
+            running = self.next_ui_run(
+                "online-settings", (*start, *page, "WAIT_VIEW=cheat_db,5000", "WAIT_MS=200"),
+                env_extra={**env, "NK_UI_TEST_CHEAT_DB_WAIT_FOR_BACK": "2"}, **self.TALL)
+            ended = self.next_ui_run(
+                "online-settings",
+                (*start, "WAIT_MS=1000", *page, "WAIT_VIEW=cheat_db,5000", "WAIT_MS=200",
+                 "KEY_ESCAPE", "WAIT_VIEW=online_settings,5000", *page,
+                 "WAIT_VIEW=cheat_db,5000", "WAIT_MS=200"),
+                env_extra={**env, "NK_UI_TEST_CHEAT_DB_WAIT_FOR_BACK": "1"}, **self.TALL)
+        self.assertEqual([view for view, _ in self.screens(running)][-3:],
+                         ["online_settings", "cheat_db_busy", "cheat_db"])
+        self.assertEqual(visits(running), [False, True], "the result is on the page")
+        self.assertEqual([view for view, _ in self.screens(ended)][-4:],
+                         ["online_settings", "cheat_db", "online_settings", "cheat_db"])
+        self.assertEqual(visits(ended), [False, True, False], "on the first visit only")
+
     def test_next_ui_game_page_counts_cheats_again_after_a_new_database(self) -> None:
         """#5920: the seeded database has one cheat on; the downloaded one replaces it with every
         cheat off, and the game's page says so without its panel being opened. Failing before:
@@ -10169,14 +10229,28 @@ class NativePlayerUiTests(unittest.TestCase):
 
     def test_update_download_that_is_out_of_date_or_changed_is_forgotten(self) -> None:
         """#5920: a newer release replaces the finished download, and one that changed or was
-        removed in its folder is not kept: the page offers Download."""
+        removed in its folder is not kept: the page offers Download. So does the same release when
+        it now lists another file, by its checksum or, with none listed, by its size."""
         major, minor, patch = (int(part) for part in UPDATE_NEWER_VERSION.split("-")[0].split("."))
         newer = f"{major}.{minor}.{patch + 1}"
         with tempfile.TemporaryDirectory(prefix=".update-next-", dir=ROOT) as tmp:
-            write_update_fixture(Path(tmp), newer)
+            def answers_next(name: str) -> dict[str, str]:
+                folder = Path(tmp) / name
+                folder.mkdir()
+                write_update_fixture(folder, newer if name == "newer" else UPDATE_NEWER_VERSION,
+                                     digest_conflict=name == "checksum")
+                if name == "size":
+                    listing = folder / "releases.json"
+                    release = json.loads(listing.read_text(encoding="utf-8"))
+                    release["assets"][0]["size"] += 1
+                    listing.write_text(json.dumps(release), encoding="utf-8")
+                return {"NK_UI_TEST_UPDATE_NEXT_DIR": str(folder),
+                        "NK_UI_TEST_UPDATE_NEXT_AFTER_DOWNLOAD": "1"}
+
             for case, env, version in (
-                    ("newer", {"NK_UI_TEST_UPDATE_NEXT_DIR": tmp,
-                               "NK_UI_TEST_UPDATE_NEXT_AFTER_DOWNLOAD": "1"}, newer),
+                    ("newer", answers_next("newer"), newer),
+                    ("another checksum", answers_next("checksum"), UPDATE_NEWER_VERSION),
+                    ("another size", answers_next("size"), UPDATE_NEWER_VERSION),
                     ("append", {"NK_UI_TEST_UPDATE_CHANGE_ZIP": "append"}, UPDATE_NEWER_VERSION),
                     ("remove", {"NK_UI_TEST_UPDATE_CHANGE_ZIP": "remove"}, UPDATE_NEWER_VERSION)):
                 with self.subTest(case=case):
@@ -10186,6 +10260,20 @@ class NativePlayerUiTests(unittest.TestCase):
                     self.assertEqual([step["update"] for step in steps],
                                      ["available", "downloaded", "available"], run["stdout"])
                     self.assertEqual((steps[-1]["newest"], steps[-1]["zip"]), (f"v{version}", "none"))
+
+    def test_update_that_is_unpacked_is_not_offered_for_install_again(self) -> None:
+        """Leaving Updates after Install and opening it again offers Download, as before #5920,
+        not an Install that would end in "Already unpacked"."""
+        if sys.platform != "win32" and not (sys.platform == "linux" and platform.machine() == "x86_64"):
+            self.skipTest("the update install runs on Windows and Linux x86-64 only")
+        run, steps, _ = self.update_run(
+            "updates", self.UPDATE_TO_DOWNLOAD + (
+                f"WAIT_UPDATE=downloaded,{UPDATE_STEP_TIMEOUT_MS}", "WAIT_MS=200", "KEY_RETURN",
+                f"WAIT_UPDATE=installed,{UPDATE_STEP_TIMEOUT_MS}", "WAIT_MS=200", "KEY_ESCAPE",
+                "WAIT_MS=200", "KEY_RETURN", f"WAIT_UPDATE=available,{UPDATE_STEP_TIMEOUT_MS}"), {})
+        self.assertEqual([step["update"] for step in steps],
+                         ["available", "downloaded", "installed", "available"], run["stdout"])
+        self.assertEqual(steps[-1]["zip"], "none")
 
     def test_update_install_checks_the_download_again(self) -> None:
         """A download that changed after it was checked is refused as one that never matched: no

@@ -2124,8 +2124,12 @@ static void player_update_start(PlayerApp *app, PlayerUpdateJobKind kind) {
     job->transport = player_ui_test_update_transport();
     job->release = app->update.check.newest;
     job->has_signing_keys = player_update_signing_keys(&job->signing_keys);
-    snprintf(job->zip_path, sizeof(job->zip_path), "%s", app->update.zip_path);
-    job->archive_identity = app->update.archive_identity;
+    /* A download that is unpacked is done with: a check does not keep it, or the page would offer
+       an Install that ends in "Already unpacked". */
+    if (kind != PLAYER_UPDATE_JOB_CHECK || !app->update.install_dir[0]) {
+        snprintf(job->zip_path, sizeof(job->zip_path), "%s", app->update.zip_path);
+        job->archive_identity = app->update.archive_identity;
+    }
     if (!nk_platform_get_path(NK_PATH_DATA, data_dir, sizeof(data_dir)) ||
         snprintf(job->downloads_dir, sizeof(job->downloads_dir), "%s%cdownloads", data_dir,
                  nk_platform_path_separator()) >= (int)sizeof(job->downloads_dir)) {
@@ -7536,8 +7540,8 @@ static void player_achievements_collect_events(PlayerRun *run) {
         /* Cancel or Back on the sign-in form while its SIGN IN was on its way. One with the
            stored token goes on (#5920): the form did not start it. */
         app->achievements_sign_in_abandoned = false;
-        if (run->achievements_login_pending && run->achievements_login_from_form && !run->achievements_signout_pending &&
-            !run->achievements_login_abandoned) {
+        if (run->achievements_login_pending && run->achievements_login_from_form &&
+            !run->achievements_signout_pending && !run->achievements_login_abandoned) {
             run->achievements_login_abandoned = true;
             nk_ach_logout(run->achievements);
             snprintf(app->achievements_status, sizeof app->achievements_status,
