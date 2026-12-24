@@ -74435,6 +74435,138 @@ static void test_vblank_wait_reports_owed_episodes(void) {
     sr_perf_enabled = saved_enabled;
 }
 
+/* #4716: what a flip wait really costs, counted and not inferred. One guest thread runs logic updates
+ * on the production scheduler, controller and display calls: it reads its pad, works for a set guest
+ * time, sets its frame for the next VBLANK (sync 1) and runs its flip wait, either as the title's own
+ * loop (wait, then test the count of delivered VBLANKs) or with the test first
+ * (vblank_wait_test_first, whose accepted skip is sr_enhancement_wait_skip). The count of delivered
+ * VBLANKs stands for the title's VBLANK handler, which adds one for each. `pending` leaves every
+ * VBLANK that comes due in the work to the wait's own service point; otherwise one service point ends
+ * the work. The same work is run each way, so a difference is the wait's. */
+#define FLIP_UPDATES 12u
+typedef struct {
+    uint32_t work_us[2];                 /* the work of even and of odd updates */
+    int test_first, pending;
+    uint32_t samples, updates, flips, blocked, skipped;
+    int done;
+} FlipWaitRun;
+static FlipWaitRun s_flip_run;
+
+static void flip_wait_body(void *arg) {
+    (void)arg;
+    FlipWaitRun *r = &s_flip_run;
+    uint64_t cleared = s_vbl_count;
+    for (uint32_t u = 0; u < FLIP_UPDATES; u++) {
+        r->samples += ctrlc_call(NID_SCE_CTRL_READ_BUFFER_POSITIVE, CTRL_OK_BUF, 64u);
+        s_vtime_us += r->work_us[u & 1u];
+        if (!r->pending) {
+            vtime_refresh();
+            scheduler_service_pending();
+        }
+        pad_setfb(0x04000000u + (u % 3u) * 0x44000u, 1u);
+        r->flips++;
+        CpuState cpu;
+        memset(&cpu, 0, sizeof(cpu));
+        if (r->test_first && s_vbl_count != cleared && sr_enhancement_wait_skip(&cpu, "SYNTH", 0u)) {
+            r->skipped++;
+        } else {
+            do {
+                memset(&cpu, 0, sizeof(cpu));
+                (void)sr_syscall(&cpu, NID_CNW_WAIT_VBLANK_START);
+                r->blocked++;
+            } while (s_vbl_count == cleared);
+        }
+        cleared = s_vbl_count;
+        r->updates++;
+    }
+    r->done = 1;
+    s_ctrlc_parks++;
+    selftest_park_on_scheduler();
+}
+
+static void test_flip_wait_cost_is_counted(void) {
+    /* periods: VBLANKs from the first update's start to the last one's end. samples: controller
+     * samples the pad reads were handed. shown: frames that reached the host's present. */
+    static const struct {
+        const char *name;
+        uint32_t work_us[2];
+        int test_first, pending;
+        uint32_t periods, samples, blocked, skipped, shown;
+    } cells[] = {
+        /* The work crosses no VBLANK: both ways wait for the next one, one period an update. */
+        {"10 ms, wait first", {10000u, 10000u}, 0, 0, 12u, 12u, 12u, 0u, 12u},
+        {"10 ms, test first", {10000u, 10000u}, 1, 0, 12u, 12u, 12u, 0u, 12u},
+        /* It crosses one. Wait first costs one period more an update; test first does not, once the
+         * VBLANK has been delivered. */
+        {"17 ms, wait first", {17000u, 17000u}, 0, 0, 24u, 23u, 12u, 0u, 12u},
+        {"17 ms, test first", {17000u, 17000u}, 1, 0, 12u, 12u, 0u, 12u, 12u},
+        /* Undelivered, it is not in the title's count: both ways wait for the one after it. */
+        {"17 ms, wait first, pending", {17000u, 17000u}, 0, 1, 24u, 23u, 12u, 0u, 12u},
+        {"17 ms, test first, pending", {17000u, 17000u}, 1, 1, 24u, 23u, 12u, 0u, 12u},
+        /* It crosses two. Test first runs the 420 ms of work in 25 periods. */
+        {"35 ms, wait first", {35000u, 35000u}, 0, 0, 36u, 34u, 12u, 0u, 12u},
+        {"35 ms, test first", {35000u, 35000u}, 1, 0, 25u, 24u, 0u, 12u, 12u},
+        {"35 ms, wait first, pending", {35000u, 35000u}, 0, 1, 36u, 34u, 12u, 0u, 12u},
+        {"35 ms, test first, pending", {35000u, 35000u}, 1, 1, 36u, 34u, 12u, 0u, 12u},
+        /* A late update and then a short one. Test first loses no period and no update, but the short
+         * update sets its frame before the VBLANK that would have shown the late one's: half of the
+         * frames are never shown. Wait first shows every frame and takes half as long again. */
+        {"20 and 10 ms, wait first", {20000u, 10000u}, 0, 0, 18u, 18u, 12u, 0u, 12u},
+        {"20 and 10 ms, test first", {20000u, 10000u}, 1, 0, 12u, 12u, 6u, 6u, 6u},
+        {"20 and 10 ms, wait first, pending", {20000u, 10000u}, 0, 1, 18u, 18u, 12u, 0u, 12u},
+        {"20 and 10 ms, test first, pending", {20000u, 10000u}, 1, 1, 18u, 18u, 12u, 0u, 12u},
+    };
+    for (size_t i = 0; i < sizeof cells / sizeof cells[0]; i++) {
+        reset_fixture();
+        sr_hle_init();
+        sr_hle_test_ctrl_sampling_reset();
+        sr_hle_test_ctrl_ring_reset();
+        (void)ctrlc_call(NID_SCE_CTRL_READ_BUFFER_POSITIVE, CTRL_OK_BUF, 64u);   /* the power-on sample */
+        s_test_gui_on = 1;
+        s_pace_on = 0;
+        s_vtime_us = 0u;
+        s_vbl_next_us = 0u;                /* a VBLANK now: the first update starts right after it */
+        s_vbl_event_period_rem = 0u;
+        scheduler_latch_due_events();
+        scheduler_service_pending();
+        const uint64_t first = s_vbl_count;
+        memset(&s_flip_run, 0, sizeof s_flip_run);
+        s_flip_run.work_us[0] = cells[i].work_us[0];
+        s_flip_run.work_us[1] = cells[i].work_us[1];
+        s_flip_run.test_first = cells[i].test_first;
+        s_flip_run.pending = cells[i].pending;
+        const unsigned long shown_before = s_test_gui_present_calls;
+        TCB *t = liveness_start_waiter(flip_wait_body, 0x2d24u, 30);
+        for (unsigned turn = 0; t && !s_flip_run.done && turn < 200u; turn++) {
+            s_cur = -1;
+            if (t->state == TH_WAIT_OBJ) {
+                sched_turbo_advance_to_vblank();
+            } else {                       /* a skip's 1 us */
+                if (t->wake > s_vtime_us) s_vtime_us = t->wake;
+                vtime_refresh();
+                scheduler_service_pending();
+            }
+            vm_run(t);
+        }
+        s_cur = -1;
+        const uint64_t periods = s_vbl_count - first;
+        sched_turbo_advance_to_vblank();   /* the last frame set is shown at the next VBLANK */
+        const unsigned long shown = s_test_gui_present_calls - shown_before;
+        char msg[320];
+        snprintf(msg, sizeof msg,
+                 "flip wait, %s: %u periods, %u samples, %u waits, %u skips, %u frames shown "
+                 "(got %llu, %u, %u, %u, %lu)", cells[i].name, cells[i].periods, cells[i].samples,
+                 cells[i].blocked, cells[i].skipped, cells[i].shown, (unsigned long long)periods,
+                 s_flip_run.samples, s_flip_run.blocked, s_flip_run.skipped, shown);
+        expect(s_flip_run.done && s_flip_run.updates == FLIP_UPDATES && s_flip_run.flips == FLIP_UPDATES &&
+                   periods == cells[i].periods && s_flip_run.samples == cells[i].samples &&
+                   s_flip_run.blocked == cells[i].blocked && s_flip_run.skipped == cells[i].skipped &&
+                   shown == cells[i].shown, msg);
+        liveness_finish_waiter(t);
+    }
+    reset_fixture();
+}
+
 static void test_ctrl_sampling_contract(void) {
     reset_fixture();
     sr_hle_init();
@@ -85245,6 +85377,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_display_queries_do_not_progress_display();
     test_vcount_tracks_elapsed_source_periods();
     test_vblank_wait_reports_owed_episodes();
+    test_flip_wait_cost_is_counted();
     test_vcount_freezes_while_cpu_interrupts_are_masked();
     test_vcount_credits_one_deferred_period_on_resume();
     test_route_observer_waits_for_guest_scanout_state();
