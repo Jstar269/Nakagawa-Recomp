@@ -12748,7 +12748,7 @@ class NativePlayerUiTests(unittest.TestCase):
             (scratch / "new.iso").write_bytes(b"synthetic")
             run = self.run_player(
                 "library", (*self.PICK_FROM_GAME_PAGE,
-                            "PICK_FILE=content://nk.test/document/new.iso", "WAIT_MS=300",
+                            "PICK_FILE=content://com.example/document/new.iso", "WAIT_MS=300",
                             "WAIT_LAID_OUT=5000", "KEY_DOWN", "WAIT_MS=100", "KEY_RETURN",
                             "WAIT_MS=300", "WAIT_LAID_OUT=5000"),
                 wait_background=True, library_titles=1, timeout=120.0,
@@ -12774,7 +12774,7 @@ class NativePlayerUiTests(unittest.TestCase):
             scratch = Path(tmp)
             create_test_iso(scratch / "new.iso", disc_id="TEST00002", title="New Game",
                             volume_id="TEST00001")
-            picked = (*self.PICK_FROM_GAME_PAGE, "PICK_FILE=content://nk.test/document/new.iso",
+            picked = (*self.PICK_FROM_GAME_PAGE, "PICK_FILE=content://com.example/document/new.iso",
                       "WAIT_VIEW=supported,15000", "WAIT_LAID_OUT=5000")
             for answer, expected in ((("KEY_RETURN",), ("2", "TEST00002")),
                                      (("KEY_RETURN", "WAIT_MS=300", "WAIT_LAID_OUT=5000",
@@ -12806,11 +12806,11 @@ class NativePlayerUiTests(unittest.TestCase):
                                              disc_id="ULUS99998", title="Needs Files")
             (scratch / "eboot.ELF").write_bytes(build_plain_mips_elf())
             (scratch / "notes.txt").write_bytes(b"synthetic")
-            ask = ("WAIT_MS=1000", "KEY_O", "PICK_FILE=content://nk.test/document/game.iso",
+            ask = ("WAIT_MS=1000", "KEY_O", "PICK_FILE=content://com.example/document/game.iso",
                    "WAIT_VIEW=experimental,15000", "WAIT_LAID_OUT=5000", "KEY_RIGHT", "WAIT_MS=100",
                    "KEY_RETURN", "WAIT_MS=200")
-            answer = ("PICK_FILES=content://nk.test/document/eboot.ELF|"
-                      "content://nk.test/document/notes.txt")
+            answer = ("PICK_FILES=content://com.example/document/eboot.ELF|"
+                      "content://com.example/document/notes.txt")
             added, late = (self.run_player(
                 "library", (*ask, *steps, "WAIT_MS=1000", "WAIT_LAID_OUT=5000"),
                 wait_background=True, library_titles=1, timeout=120.0,

@@ -21892,7 +21892,7 @@ static PlayerInputFilesResult input_pick_run(PlayerApp *app, InputPickTest *test
     PlayerInputFilesResult result;
     PlayerInputReport needed;
     for (int i = 0; i < count; i++) {
-        snprintf(uris[i], sizeof(uris[i]), "content://nk.test/document/%d", i);
+        snprintf(uris[i], sizeof(uris[i]), "content://com.example/document/%d", i);
         list[i] = uris[i];
     }
     PlayerFontPick *pick = player_font_pick_from_list(list);
@@ -29634,7 +29634,7 @@ static void test_picker_reply_must_match_its_request(void) {
     assert(player_pick_reply_put(reply, 6u, PLAYER_PICK_REPLY_CANCELLED, NULL));
     assert(player_pick_reply_take(reply, &answered, text, sizeof(text)) == PLAYER_PICK_REPLY_CANCELLED);
     /* A picker of several files (#4871): every file, once, under the same rules. */
-    const char *const several[] = { "content://nk.test/document/a", "content://nk.test/document/b", NULL };
+    const char *const several[] = { "content://com.example/document/a", "content://com.example/document/b", NULL };
     PlayerFontPick *files = player_font_pick_from_list(several);
     assert(!player_pick_reply_begin(reply, 7u) && !player_pick_reply_put_files(reply, 6u, files));
     assert(player_pick_reply_put_files(reply, 7u, files));
