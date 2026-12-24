@@ -1085,6 +1085,33 @@ bool nk_ui_clay_element_rect(void *opaque_clay, NkUiId id, NkUiRect *out) {
     return true;
 }
 
+/* An edge a whole number of device px from the control's is drawn exactly that many from where
+   the control's own edge is drawn. Rounded on its own, an edge halfway between two px can land
+   on the other one: the two sums differ by a hair in floats. */
+static float nk_ui_clay_ring_edge(float edge, float control, float density) {
+    const float away = (edge - control) * density;
+    const float whole = floorf(away + 0.5f);
+    if (!(fabsf(away - whole) < 0.01f)) return edge;
+    return ((float)nk_ui_round_edge(control, density) + whole) / density;
+}
+
+/* Where a border that carries control `id`'s id is drawn. The focus ring's bands lie outside
+   their control; a band still easing over from another one is at no whole distance. */
+static NkUiRect nk_ui_clay_ring_rect(NkUiRect rect, uint32_t id, float density) {
+    const Clay_ElementData control = Clay_GetElementData(nk_ui_clay_container_id(id));
+    const Clay_BoundingBox at = control.boundingBox;
+    float right;
+    float bottom;
+    if (!control.found) return rect;
+    right = nk_ui_clay_ring_edge(rect.x + rect.w, at.x + at.width, density);
+    bottom = nk_ui_clay_ring_edge(rect.y + rect.h, at.y + at.height, density);
+    rect.x = nk_ui_clay_ring_edge(rect.x, at.x, density);
+    rect.y = nk_ui_clay_ring_edge(rect.y, at.y, density);
+    rect.w = right - rect.x;
+    rect.h = bottom - rect.y;
+    return rect;
+}
+
 bool nk_ui_clay_end(void *opaque_clay, NkUiDrawBuffer *draw, float density,
                     float delta_s, NkUiClayPaint paint, NkUiClayScissorEnd on_scissor_end,
                     void *paint_user) {
@@ -1138,7 +1165,8 @@ bool nk_ui_clay_end(void *opaque_clay, NkUiDrawBuffer *draw, float density,
             const Clay_CornerRadius *corner = &command->renderData.border.cornerRadius;
             const float radii[4] = {corner->topLeft, corner->topRight,
                                     corner->bottomRight, corner->bottomLeft};
-            ok = nk_ui_draw_add_border_corners(draw, rect, density, (float)thickness, radii,
+            ok = nk_ui_draw_add_border_corners(draw, nk_ui_clay_ring_rect(rect, id, density),
+                density, (float)thickness, radii,
                 nk_ui_clay_color(command->renderData.border.color), id);
             break;
         }

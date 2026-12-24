@@ -91,7 +91,7 @@ typedef struct {
 } SettingsRows;
 
 /* The row last touched. A finger leaves no pointer behind and shows no focus, so its sentence
-   stays until another row is touched. The page is drawn from one thread. */
+   stays until another row is touched or the player leaves the page. The page is drawn from one thread. */
 static struct {
     const NkUi *ui;
     const char *sentence;
@@ -4699,9 +4699,12 @@ PlayerUiAction player_ui_screen_settings(NkUi *ui, const PlayerUiSettingsModel *
     layout.scroll = SCR_PAGE_BODY_SCROLLS;
     layout.scroll_bar = SCR_PAGE_BODY_SCROLLS;
     memset(&rows, 0, sizeof(rows));
-    /* Keys, a pad or the mouse ended touch: what was touched before it says nothing now. */
-    if (!nk_ui_touch_input(ui)) s_settings_touched.sentence = NULL;
     if (nk_ui_begin_container(ui, SET_ID_BODY, &layout, NULL)) {
+        /* Keys, a pad or the mouse ended touch, or the player has just come to this page: what
+           was touched before says nothing now. */
+        if (!nk_ui_touch_input(ui) || nk_ui_appeared(ui, SET_ID_BODY)) {
+            s_settings_touched.sentence = NULL;
+        }
         settings_main(ui, model, width, height, &rows, &result);
         nk_ui_end_container(ui);
     }

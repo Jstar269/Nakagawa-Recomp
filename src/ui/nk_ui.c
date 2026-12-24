@@ -1810,11 +1810,15 @@ void nk_ui_focus_ring(NkUi *ui, NkUiId id, float corner_radius) {
     } else {
         float outer = NK_UI_FOCUS_RING_GAP + NK_UI_FOCUS_RING_WIDTH + NK_UI_FOCUS_RING_EDGE;
         float edge = NK_UI_FOCUS_RING_EDGE;
-        /* The edge keeps a whole device px in a small window too (a little over one, so no
-           rounding loses it): there the accent moves in, into the gap, and the ring reaches no
-           further out. */
+        /* In a small window each part is a whole number of device px, which the painter counts
+           from the control's own drawn edges (nk_ui_clay_ring_rect): the edge and the gap each
+           keep at least one px, and a control filled with the accent (a primary button) never
+           joins the ring. */
         if (ui->scale.density < 1.0f) {
-            edge = fminf(1.05f / ui->scale.density, NK_UI_FOCUS_RING_EDGE + NK_UI_FOCUS_RING_GAP);
+            const float density = ui->scale.density;
+            const float accent = fmaxf(floorf(NK_UI_FOCUS_RING_WIDTH * density + 0.5f), 1.0f);
+            outer = fmaxf(floorf(outer * density + 0.5f), accent + 2.0f) / density;
+            edge = 1.0f / density;
         }
         nk_ui_ring_band(ui, id, 0xF0u, outer, outer, radius + outer, ui->theme.surface);
         nk_ui_ring_band(ui, id, 0xF1u, outer - edge, NK_UI_FOCUS_RING_WIDTH, radius + outer - edge,
@@ -2776,6 +2780,10 @@ bool nk_ui_scroll_state(const NkUi *ui, NkUiId id, NkUiScrollState *out) {
 
 bool nk_ui_element_rect(const NkUi *ui, NkUiId id, NkUiRect *out) {
     return ui != NULL && out != NULL && nk_ui_clay_element_rect(ui->clay, id, out);
+}
+
+bool nk_ui_appeared(const NkUi *ui, NkUiId id) {
+    return ui != NULL && nk_ui_clay_appeared(ui->clay, id);
 }
 
 bool nk_ui_pointer_at(const NkUi *ui, float *x, float *y) {

@@ -152,12 +152,15 @@ Labels, chips and eyebrows are drawn in caps (`nk_ui_caps`); the words stay sent
     6.7:1 on `surface_raised`, 6.1:1 on `surface_high`.
 
   Past the edge, the brightest wave is 4.4:1 from the accent, and on a middle grey neither colour alone reaches 4.5:1;
-  there the ring is told by its own two colours. In a window whose layout is drawn smaller, the edge keeps one whole
-  device pixel and the accent moves into the gap, so the ring reaches no further out: 7 px, inside the 8 px
-  (`NK_UI_FOCUS_RING_OUTSET`) that a scroll shows around a control. `test_focus_ring_contrast` in
-  `tests/native/test_launcher_secret.c` computes the figures from the colours of every launcher theme and checks the
-  edge at five window sizes; `test_focus_ring_shows_whole` in `tests/native/test_player_screens.c` checks lists' first
-  and last rows and the library's tiles. The game's own dialogs, save list and keyboard (`ace_ui.c`) draw no ring: the
+  there the ring is told by its own two colours. The ring reaches 7 px out, inside the 8 px
+  (`NK_UI_FOCUS_RING_OUTSET`) that a scroll shows around a control. In a window whose layout is drawn smaller, the edge,
+  the accent and the gap are each a whole number of device pixels, at least one, counted from the control's drawn edge.
+  A primary button, which has the accent's own colour, therefore never joins its ring; at half size, 640x480, the three
+  are 1, 2 and 1 pixels, the whole 8 px. `test_focus_ring_contrast` in `tests/native/test_launcher_secret.c` computes
+  the figures from the colours of every launcher theme and checks the edge and the gap round a primary button at eight
+  window sizes and at every width from 640 to 1279; `test_focus_ring_shows_whole` in
+  `tests/native/test_player_screens.c` checks lists' first and last rows and the library's tiles. The game's own
+  dialogs, save list and keyboard (`ace_ui.c`) draw no ring: the
   chosen button, row or key has an accent fill and edge on their own panel, at least 4.5:1 over a white picture.
 - The ring is one element whichever control has it, so when focus moves Clay sees it change parent and eases it
   across over `NK_UI_MOTION_FAST`. A control that was not on screen in the last frame, a new page's, gets a new ring
@@ -903,10 +906,11 @@ apply the next time a game starts, so a row's sentence says when only where that
 launcher's card). The sentence is that of the row with focus; a pointer that moves over a row, its name included,
 shows that row's until it leaves or a key or pad press ends its say (`nk_ui_pointer_at`). It changes at once, with no
 animation. The page's own buttons and the tabs say nothing. Under touch, which shows no focus, the line is empty until
-a row is touched and then keeps that row's sentence. The line is always as tall as its tallest sentence at the current
+a row is touched and then keeps that row's sentence until the player leaves the page. The line is always as tall as its tallest sentence at the current
 width and text size, so the page never moves when the sentence changes. Each row passes its sentence to `settings_row`
 or `settings_level_row`; `test_settings_main_help` in `tests/native/test_player_screens.c` finds the rows on the laid-out
-page and fails for one with no sentence or with another's, and for a row the line pushes out of view.
+page and fails for one with no sentence or with one that is not its control's in the catalog, and for a row the line
+pushes out of view.
 
 Below the cards are DONE (saves and returns to the Library), ONLINE AND DEVELOPER,
 THIRD-PARTY NOTICES and BUILD TOOLS AND CACHE (#1306: the share libraries switch, CLEAR SHARED LIBRARY CACHE and

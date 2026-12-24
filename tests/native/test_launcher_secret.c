@@ -596,24 +596,31 @@ static void test_scroll_bar_thumb_contrast(void) {
 }
 
 /* The box round every piece of `id`'s borders in one colour, in device px (a border is drawn as
-   its sides and corners), and the first piece's place in the list; -1 for none. */
+   its sides and corners). Returns the place in the list of the outermost border's straight run
+   along the top, whose height is that border's width; -1 for none. */
 static int border_box(const NkUiDrawList *draw, NkUiId id, uint32_t rgba, int box[4]) {
-    int first = -1;
+    int top = -1;
+    bool any = false;
     for (uint32_t i = 0u; draw != NULL && i < draw->ncmd; ++i) {
         const NkUiDrawCmd *cmd = &draw->cmd[i];
         if (cmd->kind != NK_UI_DRAW_BORDER || cmd->element_id != id || cmd->rgba_pm != rgba) continue;
+        if ((!any || cmd->bounds[1] < box[1]) &&
+            cmd->bounds[2] - cmd->bounds[0] > 2 * (cmd->bounds[3] - cmd->bounds[1])) {
+            top = (int)i;
+        }
         for (int side = 0; side < 4; ++side) {
-            if (first < 0 || (side < 2 ? cmd->bounds[side] < box[side] : cmd->bounds[side] > box[side])) {
+            if (!any || (side < 2 ? cmd->bounds[side] < box[side] : cmd->bounds[side] > box[side])) {
                 box[side] = cmd->bounds[side];
             }
         }
-        if (first < 0) first = (int)i;
+        any = true;
     }
-    return first;
+    return top;
 }
 
 /* The standard focus ring in one window: the accent's band and the dark band under it, in
-   device px, around a button placed off the pixel grid. */
+   device px, around a primary button, whose fill is the accent's own colour, placed off the
+   pixel grid. */
 static void check_ring_bands(const char *theme, const NkUiTheme *colors, int pixel_w, int pixel_h) {
     NkUiTextBackend fixed = nk_ui_text_fixed();
     const NkUiId button = 0x61u;
@@ -650,7 +657,7 @@ static void check_ring_bands(const char *theme, const NkUiTheme *colors, int pix
         for (int frame = 0; frame < 3; ++frame) {
             nk_ui_begin(ui, 10.0 * step + frame);
             if (nk_ui_begin_container(ui, 0x60u, &layout, NULL)) {
-                (void)nk_ui_button(ui, button, "Row", 0u);
+                (void)nk_ui_button(ui, button, "Row", NK_UI_BUTTON_PRIMARY);
                 nk_ui_end_container(ui);
             }
             draw = nk_ui_end(ui);
@@ -662,19 +669,24 @@ static void check_ring_bands(const char *theme, const NkUiTheme *colors, int pix
         CHECK(dark_at >= 0 && accent_at > dark_at);
         CHECK(nk_ui_element_rect(ui, button, &rect));
         if (dark_at < 0 || accent_at < 0) break;
+        const int dark_width = draw->cmd[dark_at].bounds[3] - draw->cmd[dark_at].bounds[1];
+        const int accent_width = draw->cmd[accent_at].bounds[3] - draw->cmd[accent_at].bounds[1];
         const NkUiPixelRect at = nk_ui_round_rect(rect, density);
         const int control[4] = {at.x0, at.y0, at.x1, at.y1};
         for (int side = 0; side < 4; ++side) {
             const int out = side < 2 ? -1 : 1;
             const int edge = (dark[side] - accent[side]) * out;
             const int reach = (dark[side] - control[side]) * out;
-            /* Dark outside the accent and between it and the control, within the outset. */
-            if (edge < 1 || (accent[side] - control[side]) * out <
-                                (int)(NK_UI_FOCUS_RING_WIDTH * density) ||
+            const int gap = (accent[side] - control[side]) * out - accent_width;
+            /* Dark for a whole px outside the accent and for another between it and the
+               control, which the ring never covers; all within the outset. */
+            if (edge < 1 || gap < 1 || accent_width < (int)(NK_UI_FOCUS_RING_WIDTH * density) ||
+                dark_width < edge + accent_width + 1 || dark_width > reach ||
                 (float)reach > NK_UI_FOCUS_RING_OUTSET * density + 1.0f) {
-                fprintf(stderr, "FAIL %s ring at %dx%d, side %d: dark %d, accent %d, control %d\n",
-                        theme, pixel_w, pixel_h, side, dark[side], accent[side],
-                        control[side]);
+                fprintf(stderr, "FAIL %s ring at %dx%d, side %d: dark %d (%d wide), accent %d "
+                        "(%d wide), control %d\n",
+                        theme, pixel_w, pixel_h, side, dark[side], dark_width, accent[side],
+                        accent_width, control[side]);
                 ++g_failures;
             }
         }
@@ -687,7 +699,8 @@ static void check_ring_bands(const char *theme, const NkUiTheme *colors, int pix
    wherever the ring is; on a light picture the edge has to stand out from the picture too,
    and on a black one or a panel, where the edge disappears, the accent does. */
 static void test_focus_ring_contrast(void) {
-    static const int windows[][2] = {{1280, 720}, {960, 540}, {640, 360}, {1600, 900}, {1920, 1080}};
+    static const int windows[][2] = {{1280, 720}, {960, 540}, {640, 360}, {1600, 900},
+                                     {1920, 1080}, {640, 480}, {700, 480}, {800, 600}};
     for (size_t index = 0u; index < launcher_theme_count(); ++index) {
         const LauncherTheme *theme = launcher_theme_at(index);
         NkUiTheme colors;
@@ -707,6 +720,10 @@ static void test_focus_ring_contrast(void) {
                (srgb_relative_luminance(colors.focus) + 0.05) / (NK_UI_WAVES_LUMINANCE_MAX + 0.05));
         for (size_t w = 0u; w < sizeof(windows) / sizeof(windows[0]); ++w) {
             check_ring_bands(theme->id, &colors, windows[w][0], windows[w][1]);
+        }
+        /* Every width from the launcher's smallest window to its full layout. */
+        for (int w = 640; index == 0u && w < 1280; ++w) {
+            check_ring_bands(theme->id, &colors, w, 720);
         }
     }
 }

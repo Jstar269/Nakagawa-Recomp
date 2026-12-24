@@ -13707,9 +13707,51 @@ static void push_pointer_to(NkUi *ui, float x, float y, bool down) {
     nk_ui_push_event(ui, &event);
 }
 
+/* Every control of the main page's rows, and its own row's sentence in the catalog. */
+static const struct {
+    NkUiId control;
+    const char *sentence;
+} k_settings_help[] = {
+    {PLAYER_UI_ID_SETTINGS_RESOLUTION, NK_UI_STR(SETTINGS_HELP_RESOLUTION)},
+    {PLAYER_UI_ID_SETTINGS_VSYNC, NK_UI_STR(SETTINGS_HELP_VSYNC)},
+    {PLAYER_UI_ID_SETTINGS_FULLSCREEN, NK_UI_STR(SETTINGS_HELP_GAME_FULLSCREEN)},
+    {PLAYER_UI_ID_SETTINGS_SCALING, NK_UI_STR(SETTINGS_HELP_SCALING)},
+    {PLAYER_UI_ID_SETTINGS_ACE_OPEN, NK_UI_STR(SETTINGS_HELP_PLAY_MODE)},
+    {PLAYER_UI_ID_SETTINGS_SAVE_BACKUPS_DOWN, NK_UI_STR(SETTINGS_HELP_SAVE_BACKUPS)},
+    {PLAYER_UI_ID_SETTINGS_SAVE_BACKUPS_UP, NK_UI_STR(SETTINGS_HELP_SAVE_BACKUPS)},
+    {PLAYER_UI_ID_SETTINGS_VOLUME_DOWN, NK_UI_STR(SETTINGS_HELP_GAME_VOLUME)},
+    {PLAYER_UI_ID_SETTINGS_VOLUME_UP, NK_UI_STR(SETTINGS_HELP_GAME_VOLUME)},
+    {PLAYER_UI_ID_SETTINGS_LAUNCHER_FULLSCREEN, NK_UI_STR(SETTINGS_HELP_LAUNCHER_FULLSCREEN)},
+    {PLAYER_UI_ID_SETTINGS_ACCESSIBILITY, NK_UI_STR(SETTINGS_HELP_ACCESSIBILITY)},
+    {PLAYER_UI_ID_SETTINGS_UI_SOUNDS, NK_UI_STR(SETTINGS_HELP_MENU_SOUNDS)},
+    {PLAYER_UI_ID_SETTINGS_CONTROLLER, NK_UI_STR(SETTINGS_HELP_CONTROLS)},
+    {PLAYER_UI_ID_SETTINGS_UPDATES, NK_UI_STR(SETTINGS_HELP_UPDATES)},
+    {PLAYER_UI_ID_SETTINGS_LAUNCHER_MUSIC, NK_UI_STR(SETTINGS_HELP_LAUNCHER_MUSIC)},
+    {PLAYER_UI_ID_SETTINGS_MUSIC_VOLUME_DOWN, NK_UI_STR(SETTINGS_HELP_MUSIC_VOLUME)},
+    {PLAYER_UI_ID_SETTINGS_MUSIC_VOLUME_UP, NK_UI_STR(SETTINGS_HELP_MUSIC_VOLUME)},
+    {PLAYER_UI_ID_SETTINGS_GAME_MUSIC, NK_UI_STR(SETTINGS_HELP_GAME_PAGE_MUSIC)},
+};
+
+/* Whether the line's text on screen is this catalog sentence: a wrapped line is drawn with its
+   breaks, so white space counts as one space. */
+static bool settings_help_is(const char *drawn, const char *sentence) {
+    for (;;) {
+        const bool gap_a = *drawn == ' ' || *drawn == '\n';
+        const bool gap_b = *sentence == ' ' || *sentence == '\n';
+        if (gap_a != gap_b) return false;
+        while (*drawn == ' ' || *drawn == '\n') ++drawn;
+        while (*sentence == ' ' || *sentence == '\n') ++sentence;
+        if (*drawn != *sentence) return false;
+        if (*drawn == '\0') return true;
+        ++drawn;
+        ++sentence;
+    }
+}
+
 /* #4546: at w x h with pct text the line above the prompt bar names what each row of the main
    Settings page does. The rows are the ones the page lays out (its row boxes, one per id step),
-   not a list kept here: a row added without its own sentence fails. With and without the
+   not a list kept here: a row added without its own sentence fails. Each row's control pins it
+   to its sentence in the catalog (k_settings_help). With and without the
    display rate's advice and a warning over the page, every row is in view whole at rest, the
    sentence shows whole between the page and the prompt bar, and the line keeps its height. */
 static void test_settings_main_help(int w, int h, int pct) {
@@ -13761,6 +13803,24 @@ static void test_settings_main_help(int w, int h, int pct) {
                 fprintf(stderr, "FAIL: %dx%d at %d%%: row %u says nothing\n", w, h, pct, (unsigned)k);
                 ++failures;
             }
+            bool pinned = false;
+            for (size_t c = 0u; c < sizeof(k_settings_help) / sizeof(k_settings_help[0]); ++c) {
+                NkUiRect control = {0};
+                if (!nk_ui_element_rect(ui, k_settings_help[c].control, &control) ||
+                    !rect_inside(control, at)) {
+                    continue;
+                }
+                pinned = true;
+                if (!settings_help_is(said[count], k_settings_help[c].sentence)) {
+                    fprintf(stderr, "FAIL: row %u says \"%s\", not \"%s\"\n", (unsigned)k, said[count],
+                            k_settings_help[c].sentence);
+                    ++failures;
+                }
+            }
+            if (!pinned) {
+                fprintf(stderr, "FAIL: row %u has no control in k_settings_help\n", (unsigned)k);
+                ++failures;
+            }
             for (size_t other = 0u; other < count; ++other) {
                 if (strcmp(said[other], said[count]) == 0) {
                     fprintf(stderr, "FAIL: row %u shares \"%s\" with another row\n", (unsigned)k, said[count]);
@@ -13806,6 +13866,18 @@ static void test_settings_main_help(int w, int h, int pct) {
             }
             CHECK(named >= 5u, "Down walks the card's rows");
         }
+        /* Both buttons of a level row count as its row. */
+        for (size_t c = 0u; c < sizeof(k_settings_help) / sizeof(k_settings_help[0]); ++c) {
+            const char *shown;
+            nk_ui_focus(ui, k_settings_help[c].control);
+            shown = settings_help_text(settings_main_frame(ui, &model));
+            if (nk_ui_focused(ui) != k_settings_help[c].control ||
+                !settings_help_is(shown, k_settings_help[c].sentence)) {
+                fprintf(stderr, "FAIL: %dx%d at %d%%: focus on 0x%X says \"%s\", not \"%s\"\n", w, h, pct,
+                        (unsigned)k_settings_help[c].control, shown, k_settings_help[c].sentence);
+                ++failures;
+            }
+        }
         nk_ui_scroll_to(ui, body, 0.0f);
         (void)settings_main_frame(ui, &model);
         /* Touch shows no focus, so the line is empty until a row is touched, then keeps that
@@ -13825,8 +13897,59 @@ static void test_settings_main_help(int w, int h, int pct) {
             for (int frame = 0; frame < 2; ++frame) draw = settings_main_frame(ui, &model);
             CHECK(strcmp(settings_help_text(draw), said[r]) == 0, "touch: the line stays with the row last touched");
         }
+        /* The player opens another page and comes back: no row of this visit was touched yet. */
+        model.page = PLAYER_UI_SETTINGS_PAGE_ACCESSIBILITY;
+        for (int frame = 0; frame < 2; ++frame) (void)settings_main_frame(ui, &model);
+        model.page = PLAYER_UI_SETTINGS_PAGE_MAIN;
+        for (int frame = 0; frame < 2; ++frame) {
+            CHECK(settings_help_text(settings_main_frame(ui, &model))[0] == '\0',
+                  "touch: back on the page, the line is empty until a row is touched");
+        }
         nk_ui_destroy(ui);
     }
+}
+
+/* #4546: a row scrolled out of the page, under the line or under the top bar, does not answer
+   for a pointer that is over them. A long warning makes the page scroll past both edges. */
+static void test_settings_help_pointer_keeps_to_the_page(void) {
+    const NkUiId body = NK_UI_ID(NK_UI_ID_SCREEN_SETTINGS, 0x000020u);
+    const NkUiId row_base = NK_UI_ID(NK_UI_ID_SCREEN_SETTINGS, 0x000100u);
+    NkUiTextBackend text = screen_test_text_backend();
+    PlayerUiSettingsModel model;
+    char notice[1024] = "";
+    NkUiRect page = {0};
+    NkUiScrollState scroll = {0};
+    bool above = false;
+    bool below = false;
+    NkUi *ui = settings_main_ui(960, 540, 150, &model, &text, NULL);
+    CHECK(ui != NULL, "create the Settings page for the pointer at its edges");
+    if (ui == NULL) return;
+    while (strlen(notice) + 64u < sizeof(notice)) {
+        strcat(notice, "The settings could not be saved. ");
+    }
+    model.notice = notice;
+    nk_ui_focus(ui, PLAYER_UI_ID_SETTINGS_DONE);
+    for (int frame = 0; frame < 3; ++frame) (void)settings_main_frame(ui, &model);
+    CHECK(nk_ui_element_rect(ui, body, &page) && nk_ui_scroll_state(ui, body, &scroll),
+          "the page is laid out");
+    for (float offset = 0.0f; offset <= scroll.max_offset; offset += 8.0f) {
+        nk_ui_scroll_to(ui, body, offset);
+        for (int frame = 0; frame < 2; ++frame) (void)settings_main_frame(ui, &model);
+        for (uint32_t k = 0u; k < 0x100u / 4u; ++k) {
+            NkUiRect at = {0};
+            if (!nk_ui_element_rect(ui, row_base + k * 4u, &at) || at.h <= 0.0f) continue;
+            for (int edge = 0; edge < 2; ++edge) {
+                const float y = edge == 0 ? page.y - 2.0f : page.y + page.h + 2.0f;
+                if (y <= at.y || y >= at.y + at.h) continue;
+                *(edge == 0 ? &above : &below) = true;
+                push_pointer_to(ui, at.x + 4.0f, y, false);
+                CHECK(settings_help_text(settings_main_frame(ui, &model))[0] == '\0',
+                      "a row scrolled out of the page says nothing for a pointer past its edge");
+            }
+        }
+    }
+    CHECK(above && below, "rows were scrolled past both edges of the page");
+    nk_ui_destroy(ui);
 }
 
 /* Whether any piece of the ring round control `id` is cut by a list's or a page's edge. */
@@ -14912,6 +15035,7 @@ static void test_settings_main_page_keeps_its_shape(void) {
         test_settings_main_help(sizes[i].w, sizes[i].h, sizes[i].pct);
     }
     test_settings_main_help(960, 540, 100);
+    test_settings_help_pointer_keeps_to_the_page();
     test_focus_ring_shows_whole();
     for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); ++i) {
         test_settings_main_walk_back_keeps_the_row(sizes[i].w, sizes[i].h, sizes[i].pct);

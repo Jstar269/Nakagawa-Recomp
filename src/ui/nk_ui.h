@@ -621,6 +621,9 @@ bool nk_ui_scroll_state(const NkUi *ui, NkUiId id, NkUiScrollState *out);
    scroll containers put it (a scroll container's own rect is the part of it that shows);
    false before it was laid out. A screen that scrolls a group into view uses it. */
 bool nk_ui_element_rect(const NkUi *ui, NkUiId id, NkUiRect *out);
+/* Whether container id, opened in this frame, was not laid out in the last one: a page the
+   player has just come to, or come back to. */
+bool nk_ui_appeared(const NkUi *ui, NkUiId id);
 /* Where the pointer is, in logical px, while it points: over the window and moved, or held
    there, since the last key or pad press. False otherwise. */
 bool nk_ui_pointer_at(const NkUi *ui, float *x, float *y);
