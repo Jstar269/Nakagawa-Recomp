@@ -25998,36 +25998,6 @@ static void test_vaudio_release_waits_for_the_queued_sound(void) {
     reset_fixture();
 }
 
-/* sceAudioOutput2Reserve's argument codes. PSPAutotests tests/audio/sceaudio/reserve.expected at
- * ea71108f00933712c4662276261b39cd42249b1e (recorded on a PSP; corroborative here) records
- * 0x80268002 for a second Output2Reserve over a held one, and 0x80000104 for every sample count
- * outside 17..4111 (0, 16, 4112, 65472 and the negative ones). PPSSPP agrees (hrydgard/ppsspp
- * caa91b54b53585811b0fd84405ea04aec72a952b, Core/HLE/sceAudio.cpp, sceAudioOutput2Reserve:
- * SCE_KERNEL_ERROR_INVALID_SIZE and SCE_ERROR_AUDIO_CHANNEL_ALREADY_RESERVED). A refused call
- * leaves Output2 as it was. */
-static void test_audio_output2_reserve_codes(void) {
-    CpuState cpu;
-    reset_fixture();
-    sr_hle_init();
-    s_audio_queue_result = 0;
-    static const uint32_t bad[] = {0u, 16u, 4112u, 65472u, 0xffffffc0u};
-    for (unsigned i = 0; i < sizeof(bad) / sizeof(bad[0]); i++)
-        expect(audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT2_RESERVE, bad[i], 0u, 0u) ==
-                   0x80000104u,
-               "Output2Reserve refuses a sample count outside 17..4111 with 0x80000104");
-    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT2_RELEASE, 0u, 0u, 0u) == 0x80260008u,
-           "a refused Output2Reserve leaves nothing reserved");
-    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT2_RESERVE, 17u, 0u, 0u) == 0u,
-           "Output2Reserve accepts 17 samples");
-    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT2_RESERVE, 1024u, 0u, 0u) == 0x80268002u,
-           "a second Output2Reserve over a held one returns 0x80268002");
-    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT2_RELEASE, 0u, 0u, 0u) == 0u,
-           "the first reservation is still held and releases");
-    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT2_RESERVE, 4111u, 0u, 0u) == 0u &&
-               audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT2_RELEASE, 0u, 0u, 0u) == 0u,
-           "Output2Reserve accepts 4111 samples");
-}
-
 /* The sample-count rows of PSPAutotests tests/audio/output2/reserve.expected at
  * 49ed32cd5890d3817d18d253fa7ea95b7faa8279 (recorded on a PSP; corroborative here; #5800), which gives
  * the same words for sceAudioOutput2Reserve and for sceAudioSRCChReserve at 44100 Hz, stereo. 4111 is
@@ -26069,6 +26039,36 @@ static void test_audio_output2_and_src_reserve_sample_counts(void) {
     }
     sr_hle_test_audio_reset();
     audio_fixture_reset();
+}
+
+/* sceAudioOutput2Reserve's argument codes. PSPAutotests tests/audio/sceaudio/reserve.expected at
+ * ea71108f00933712c4662276261b39cd42249b1e (recorded on a PSP; corroborative here) records
+ * 0x80268002 for a second Output2Reserve over a held one, and 0x80000104 for every sample count
+ * outside 17..4111 (0, 16, 4112, 65472 and the negative ones). PPSSPP agrees (hrydgard/ppsspp
+ * caa91b54b53585811b0fd84405ea04aec72a952b, Core/HLE/sceAudio.cpp, sceAudioOutput2Reserve:
+ * SCE_KERNEL_ERROR_INVALID_SIZE and SCE_ERROR_AUDIO_CHANNEL_ALREADY_RESERVED). A refused call
+ * leaves Output2 as it was. */
+static void test_audio_output2_reserve_codes(void) {
+    CpuState cpu;
+    reset_fixture();
+    sr_hle_init();
+    s_audio_queue_result = 0;
+    static const uint32_t bad[] = {0u, 16u, 4112u, 65472u, 0xffffffc0u};
+    for (unsigned i = 0; i < sizeof(bad) / sizeof(bad[0]); i++)
+        expect(audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT2_RESERVE, bad[i], 0u, 0u) ==
+                   0x80000104u,
+               "Output2Reserve refuses a sample count outside 17..4111 with 0x80000104");
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT2_RELEASE, 0u, 0u, 0u) == 0x80260008u,
+           "a refused Output2Reserve leaves nothing reserved");
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT2_RESERVE, 17u, 0u, 0u) == 0u,
+           "Output2Reserve accepts 17 samples");
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT2_RESERVE, 1024u, 0u, 0u) == 0x80268002u,
+           "a second Output2Reserve over a held one returns 0x80268002");
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT2_RELEASE, 0u, 0u, 0u) == 0u,
+           "the first reservation is still held and releases");
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT2_RESERVE, 4111u, 0u, 0u) == 0u &&
+               audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT2_RELEASE, 0u, 0u, 0u) == 0u,
+           "Output2Reserve accepts 4111 samples");
 }
 
 /* sceAudioOutput2ChangeLength (HLE test-gap audit 2026-11-30). PPSSPP-derived, not PSP-measured:
@@ -85648,8 +85648,8 @@ static int hle_selftest_main(int argc, char **argv) {
     test_audio_output2_release_refuses_while_queued();
     test_audio_src_release_refuses_while_queued();
     test_vaudio_release_waits_for_the_queued_sound();
-    test_audio_output2_reserve_codes();
     test_audio_output2_and_src_reserve_sample_counts();
+    test_audio_output2_reserve_codes();
     test_audio_output2_change_length();
     test_audio_resampler_quality_and_streaming();
     test_audio_src_matches_the_measured_contract();
