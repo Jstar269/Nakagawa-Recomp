@@ -6810,6 +6810,17 @@ void player_app_set_cli_not_found_error(PlayerApp *app,
             app->last_error.details);
 }
 
+/* The app's own list of build tools is missing or damaged: one card, whichever way it was
+   found (#5056). `reason` is the loader's own line, for the details. */
+static void player_app_set_tools_list_error(PlayerApp *app, const char *reason,
+                                            const char *recovery_label, PlayerView return_view) {
+    player_app_set_error_with_details(
+        app, "PREREQUISITE_MANIFEST_INVALID", "Build tools could not be loaded",
+        "Nakagawa Recomp couldn't read its list of build tools. Install it again, "
+        "keeping its folder together.",
+        reason, recovery_label, return_view);
+}
+
 const char *player_folder_open_failure_hint(NkHostKind host) {
     if (host == NK_HOST_WINDOWS) return "Windows could not open it.";
     /* Android has no xdg-open: SDL hands the folder to an Android app instead (#5057). */
@@ -7111,7 +7122,10 @@ const char *player_error_card_details(const ErrorState *error) {
 }
 
 const char *player_error_retry_label(const ErrorState *error) {
-    if (!error || !error->subject_disc_id[0]) return NULL;
+    if (!error) return NULL;
+    if (error->retry == PLAYER_ERROR_RETRY_OPEN_DATA_FOLDER)
+        return NK_UI_STR(SETTINGS_OPEN_DATA_FOLDER);
+    if (!error->subject_disc_id[0]) return NULL;
     switch (error->retry) {
         case PLAYER_ERROR_RETRY_RESTART_GAME: return "Restart game";
         case PLAYER_ERROR_RETRY_BUILD: return "Try again";
@@ -7743,6 +7757,9 @@ bool player_error_offers_report(const ErrorState *error) {
         /* A launch that could not prepare or start the game's program (#5056). */
         "RUNTIME_NOT_FOUND", "STAGED_EXECUTABLE_INVALID", "MANIFEST_MISMATCH",
         "PROCESS_SPAWN_FAILED",
+        /* A game's build that found Nakagawa's own build files missing or damaged, or could
+           not start the package builder (#5056). */
+        "CLI_NOT_FOUND", "PREREQUISITE_MANIFEST_INVALID", "SPAWN_FAILED",
     };
     if (!error || !error->subject_disc_id[0]) return false;
     for (size_t i = 0; i < sizeof(codes) / sizeof(codes[0]); i++) {
@@ -8393,16 +8410,21 @@ void player_launcher_note_presented(PlayerLauncherShown *shown, uint64_t key, ui
     shown->at_ms = now_ms;
 }
 
-/* The game a launch card is about, for its Report and retry buttons: its disc ID and its own
-   image (two images can share a disc ID). Both buttons need the disc ID, so a launch that
-   named no game gets neither. */
+/* The game a card is about, for its Report and retry buttons: its disc ID and its own
+   image (two images can share a disc ID). Both buttons need the disc ID, so a card that
+   names no game gets neither. */
+static void player_error_set_subject(PlayerApp *app, const char *disc_id, const char *iso_path,
+                                     PlayerErrorRetry retry) {
+    snprintf(app->last_error.subject_disc_id, sizeof(app->last_error.subject_disc_id), "%s",
+             disc_id);
+    snprintf(app->last_error.subject_iso_path, sizeof(app->last_error.subject_iso_path), "%s",
+             iso_path);
+    app->last_error.retry = retry;
+}
+
 static void player_error_set_launch_subject(PlayerApp *app, const GameRecord *game,
                                             PlayerErrorRetry retry) {
-    snprintf(app->last_error.subject_disc_id, sizeof(app->last_error.subject_disc_id), "%s",
-             game->disc_id);
-    snprintf(app->last_error.subject_iso_path, sizeof(app->last_error.subject_iso_path), "%s",
-             game->iso_path);
-    app->last_error.retry = retry;
+    player_error_set_subject(app, game->disc_id, game->iso_path, retry);
 }
 
 /* Copies a boundary reason into the error card. The card holds a whole launcher reason; a
@@ -10900,6 +10922,7 @@ static bool player_app_start_package_build_view(PlayerApp *app, int game_index,
     if (!package_builder_find_cli(app->install_root, cli_path, sizeof(cli_path))) {
         player_app_set_cli_not_found_error(app, "Back to library",
                                            VIEW_LIBRARY);
+        player_error_set_subject(app, game->disc_id, game->iso_path, PLAYER_ERROR_RETRY_NONE);
         return false;
     }
 
@@ -11002,11 +11025,9 @@ static bool player_app_start_package_build_view(PlayerApp *app, int game_index,
         char manifest_error[512];
         if (!package_builder_load_prerequisites(cli_path, &list,
                                                 manifest_error, sizeof(manifest_error))) {
-            player_app_set_error_with_details(
-                app, "PREREQUISITE_MANIFEST_INVALID", "Build tools could not be loaded",
-                "Nakagawa Recomp couldn't read its list of build tools. Install it again, "
-                "keeping its folder together.",
-                manifest_error, "Back to library", VIEW_LIBRARY);
+            player_app_set_tools_list_error(app, manifest_error, "Back to library", VIEW_LIBRARY);
+            player_error_set_subject(app, game->disc_id, game->iso_path,
+                                     PLAYER_ERROR_RETRY_NONE);
             return false;
         }
         if (!player_app_prereq_begin(app, game_index, !have_python,
@@ -11073,15 +11094,12 @@ static bool player_app_start_package_build_view(PlayerApp *app, int game_index,
                              "Close other programs, then try again. If it keeps happening, "
                              "copy the details and report it.",
                              "Back to library", VIEW_LIBRARY);
-        /* Try again is the same build (#5056). Try again starts neither a build for Android
-           nor the queue's build (the queue has its own Resume), so those cards keep Back. */
-        if (!android_apk && !queued) {
-            snprintf(app->last_error.subject_disc_id, sizeof(app->last_error.subject_disc_id),
-                     "%s", game->disc_id);
-            snprintf(app->last_error.subject_iso_path, sizeof(app->last_error.subject_iso_path),
-                     "%s", game->iso_path);
-            app->last_error.retry = PLAYER_ERROR_RETRY_BUILD;
-        }
+        /* The card says to try again and to report it (#5056). Try again is the same build: it
+           starts neither a build for Android nor the queue's build (the queue has its own
+           Resume), so those cards have Report without it. */
+        player_error_set_subject(app, game->disc_id, game->iso_path,
+                                 !android_apk && !queued ? PLAYER_ERROR_RETRY_BUILD
+                                                         : PLAYER_ERROR_RETRY_NONE);
         return false;
     }
 
@@ -11585,6 +11603,13 @@ void player_app_prereq_fail(PlayerApp *app, const char *code,
     if (strcmp(app->prerequisites.error_code, "CLI_NOT_FOUND") == 0) {
         player_app_set_cli_not_found_error(app, "Retry download",
                                            VIEW_PREREQ_CONSENT);
+        player_error_set_subject(app, app->prerequisites.disc_id, app->prerequisites.iso_path,
+                                 PLAYER_ERROR_RETRY_NONE);
+    } else if (strcmp(app->prerequisites.error_code, "PREREQUISITE_MANIFEST_INVALID") == 0) {
+        player_app_set_tools_list_error(app, app->prerequisites.error_message, "Retry download",
+                                        VIEW_PREREQ_CONSENT);
+        player_error_set_subject(app, app->prerequisites.disc_id, app->prerequisites.iso_path,
+                                 PLAYER_ERROR_RETRY_NONE);
     } else {
         player_app_set_error(app, app->prerequisites.error_code,
                              "Build tools could not be installed",
@@ -11750,11 +11775,7 @@ bool player_app_open_prerequisite_about(PlayerApp *app) {
         return false;
     }
     if (!package_builder_load_prerequisites(cli_path, &list, error, sizeof(error))) {
-        player_app_set_error_with_details(
-            app, "PREREQUISITE_MANIFEST_INVALID", "Build tools could not be loaded",
-            "Nakagawa Recomp couldn't read its list of build tools. Install it again, "
-            "keeping its folder together.",
-            error, "Back to settings", VIEW_SETTINGS);
+        player_app_set_tools_list_error(app, error, "Back to settings", VIEW_SETTINGS);
         return false;
     }
     /* A verified release bundle (#1285) is what BUILD PACKAGE uses, so list it
@@ -12285,7 +12306,17 @@ static bool player_factory_reset_check_root(PlayerApp *app) {
                                       player_factory_reset_unverified_text(
                                           nk_platform_host_kind(), details[0] != '\0'),
                                       details, "Back to settings", VIEW_SETTINGS);
+    if (have_data && nk_platform_dir_exists(data) && nk_platform_host_kind() != NK_HOST_ANDROID)
+        app->last_error.retry = PLAYER_ERROR_RETRY_OPEN_DATA_FOLDER;
     return false;
+}
+
+bool player_app_open_error_folder(PlayerApp *app) {
+    char data[NK_MAX_PATH];
+    if (!app || app->last_error.retry != PLAYER_ERROR_RETRY_OPEN_DATA_FOLDER) return false;
+    if (nk_platform_resolve_path(NK_PATH_DATA, data, sizeof(data)))
+        (void)player_app_request_open_folder(app, data);
+    return true;
 }
 
 void player_app_open_factory_reset(PlayerApp *app) {
