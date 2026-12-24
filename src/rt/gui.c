@@ -3298,9 +3298,10 @@ pace:
  * The scheduler stops the game at a switch point and calls these from its pause loop
  * (SrPauseHost, sched.c). While paused the window shows the frame the guest last had
  * displayed under the overlay scrim. A picture is drawn and presented when something on it
- * changed or the window may have lost the last one, at most once per display period; a still
- * menu waits on events (#5042). The overlay owns all input: the game reads a released pad, and a
- * button held when the overlay closes stays hidden from the game until it is let go (sdl3vk.h).
+ * changed or the window may have lost the last one: at once when an event changed it, and at most
+ * once per display period when the menu changes by itself; a still menu waits on events (#5042).
+ * The overlay owns all input: the game reads a released pad, and a button held when the overlay
+ * closes stays hidden from the game until it is let go (sdl3vk.h).
  * These repeat presents are not guest presents: they never reach the frame capture, the
  * headless acceptance count, the first-frame milestone or the guest frame rate. */
 #ifdef SR_SDL3VK
@@ -5026,6 +5027,11 @@ static struct {
     int extent;              /* sdl3vk_overlay_extent's answer */
     uint64_t generation;     /* the swapchain's */
     int present_result;
+    int compose_fails;       /* the next compositions that fail */
+    int compose_acts;        /* the next ones whose choice changes the menu again (gui_pause_act) */
+    unsigned passes;         /* pause_test_run's, in its last run */
+    uint64_t first_present;  /* when that run presented first and last */
+    uint64_t last_present;
     unsigned presents;       /* asked for */
     unsigned base_uploads;   /* of those, with a new base layer */
     unsigned composes;
@@ -5083,6 +5089,8 @@ int sdl3vk_present_overlay_layers(const void *base_px, int base_pitch, const voi
     (void)menu_pitch;
     assert(menu_px && w > 0 && h > 0);
     s_pt.presents++;
+    if (!s_pt.first_present) s_pt.first_present = s_pt.now;
+    s_pt.last_present = s_pt.now;
     s_pt.base_uploads += base_px != NULL;
     return s_pt.present_result;
 }
@@ -5138,6 +5146,14 @@ static int pause_test_compose(int w, int h, int rgba) {
         s_pause_base_upload = 1;
     }
     s_pt.composes++;
+    if (s_pt.compose_fails > 0) {
+        s_pt.compose_fails--;
+        return 0;
+    }
+    if (s_pt.compose_acts > 0) {
+        s_pt.compose_acts--;
+        s_pause_dirty = 1;
+    }
     if (s_pt.page_frames < 2) s_pt.page_frames++;
     else if (s_pt.moving_frames > 0) s_pt.moving_frames--;
     while (s_pt.held && (double)s_pt.now / 1e9 >= s_pt.repeat_at) {
@@ -5151,11 +5167,12 @@ static int pause_test_compose(int w, int h, int rgba) {
 /* Runs the scheduler's pause loop for `ms`; returns the presents it made. */
 static unsigned pause_test_run(uint64_t ms) {
     const unsigned before = s_pt.presents;
-    unsigned passes = 0;
+    s_pt.passes = 0;
+    s_pt.first_present = s_pt.last_present = 0;
     s_pt.run_end = s_pt.now + ms * SELFTEST_MS_NS;
     while (s_pt.now < s_pt.run_end) {
         assert(gui_pause_frame() == SR_PAUSE_FRAME_CONTINUE);
-        assert(++passes < 100000u);   /* a loop that waits for nothing spins */
+        assert(++s_pt.passes < 100000u);   /* a loop that waits for nothing spins */
     }
     return s_pt.presents - before;
 }
@@ -5194,10 +5211,11 @@ static void selftest_pause_loop_presents_only_changes(void) {
     for (size_t p = 0; p < sizeof(periods) / sizeof(periods[0]); p++) {
         const uint64_t period = periods[p];
 
-        /* A still menu presents nothing; its refresh is one picture a second. */
+        /* A still menu presents nothing; its refresh is one picture a second. In between it waits
+         * for events, as long as one wait may last, and does not wake at the display's rate. */
         pause_test_open(period);
-        assert(pause_test_run(800) == 0u);
-        assert(pause_test_run(5000) == 5u);
+        assert(pause_test_run(800) == 0u && s_pt.passes <= 800u / 100u + 1u);
+        assert(pause_test_run(5000) == 5u && s_pt.passes <= 5000u / 100u + 2u);
         /* Those rests are not late frames. */
         assert(s_pause_stats.late == 0u && s_pause_stats.interval_count == 1u);
         gui_pause_leave();
@@ -5218,9 +5236,11 @@ static void selftest_pause_loop_presents_only_changes(void) {
         pause_test_open(period);
         pause_test_event(10, SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED);
         assert(pause_test_run(500) == 1u && s_pt.base_uploads == 2u);
+        pause_test_event(10, SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED);
+        assert(pause_test_run(500) == 1u && s_pt.base_uploads == 3u);
         for (size_t i = 0; i < sizeof(exposing) / sizeof(exposing[0]); i++) {
             pause_test_event(10, exposing[i]);
-            assert(pause_test_run(500) == 1u && s_pt.base_uploads == 2u);
+            assert(pause_test_run(500) == 1u && s_pt.base_uploads == 3u);
         }
         gui_pause_leave();
 
@@ -5241,16 +5261,20 @@ static void selftest_pause_loop_presents_only_changes(void) {
         assert(pause_test_run(500) == 1u);
         gui_pause_leave();
 
-        /* A transition is drawn at the display's rate until it ends. */
+        /* A transition is drawn at the display's rate until it ends: its frames are a period apart,
+         * and at most the millisecond more that a wait is rounded up by. */
         pause_test_open(period);
         s_pt.moving_frames = 10;
         pause_test_event(10, SDL_EVENT_KEY_DOWN)->key.key = SDLK_RETURN;
         assert(pause_test_run(500) == 10u && s_pt.moving_frames == 0);
+        assert(s_pt.last_present - s_pt.first_present >= 9u * period);
+        assert(s_pt.last_present - s_pt.first_present <= 9u * (period + SELFTEST_MS_NS));
         assert(s_pause_stats.late == 0u && s_pause_stats.interval_count == 1u + 9u);
         gui_pause_leave();
 
-        /* A held direction repeats as often as before: each move is on screen within one display
-         * period of its time, and there is no picture between two moves. */
+        /* A held direction repeats as often as before: each move is on screen at its time, at most
+         * the millisecond late that a wait is rounded up by, and there is no picture between two
+         * moves. */
         pause_test_open(period);
         pause_test_event(10, SDL_EVENT_KEY_DOWN)->key.key = SDLK_DOWN;
         const uint64_t pressed = s_pt.events[0].at;
@@ -5258,9 +5282,39 @@ static void selftest_pause_loop_presents_only_changes(void) {
         assert(pause_test_run(1500) == 1u + 11u && s_pt.repeats == 11u);
         for (unsigned i = 0; i < s_pt.repeats; i++) {
             const uint64_t want = pressed + (400u + 100u * i) * SELFTEST_MS_NS;
-            assert(s_pt.repeat_ns[i] + 1000u >= want && s_pt.repeat_ns[i] <= want + period + SELFTEST_MS_NS);
+            assert(s_pt.repeat_ns[i] + 1000u >= want);
+            assert(s_pt.repeat_ns[i] <= want + SELFTEST_MS_NS + 1000u);
         }
         assert(pause_test_run(800) == 0u);
+        gui_pause_leave();
+
+        /* A direction let go just before its repeat, with a picture just drawn, is a rest too: the
+         * next picture is not a late frame. */
+        pause_test_open(period);
+        pause_test_event(10, SDL_EVENT_KEY_DOWN)->key.key = SDLK_DOWN;
+        pause_test_event(405, SDL_EVENT_WINDOW_EXPOSED);
+        pause_test_event(407, SDL_EVENT_KEY_UP)->key.key = SDLK_DOWN;
+        pause_test_event(700, SDL_EVENT_KEY_DOWN)->key.key = SDLK_RETURN;
+        assert(pause_test_run(800) == 3u && s_pt.repeats == 0u);
+        assert(s_pause_stats.late == 0u);
+        assert(s_pt.passes <= 800u / 100u + 8u);   /* and after the release it waits again */
+        gui_pause_leave();
+
+        /* A choice that changes the menu as it is drawn owes one more picture, a period later. */
+        pause_test_open(period);
+        s_pt.compose_acts = 1;
+        pause_test_event(10, SDL_EVENT_KEY_DOWN)->key.key = SDLK_RETURN;
+        assert(pause_test_run(500) == 2u);
+        assert(s_pt.last_present - s_pt.first_present >= period);
+        assert(s_pt.last_present - s_pt.first_present <= period + SELFTEST_MS_NS);
+        gui_pause_leave();
+
+        /* A picture that could not be drawn is owed: drawn again until it can be. */
+        pause_test_open(period);
+        s_pt.compose_fails = 3;
+        const unsigned composes = s_pt.composes;
+        pause_test_event(10, SDL_EVENT_KEY_DOWN)->key.key = SDLK_RETURN;
+        assert(pause_test_run(500) == 1u && s_pt.composes == composes + 4u);
         gui_pause_leave();
 
         /* A picture that did not reach the screen is owed: drawn again at the display's rate. */
