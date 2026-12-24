@@ -362,6 +362,8 @@ folder. A portable copy has its own data folder; follow the [portable update ste
   name** ([#5728](https://github.com/Jstar269/Nakagawa-Recomp/issues/5728)).
 - **LittleBigPlanet's online part doesn't work yet.** Choosing it can end the game with "Game stopped early". Save first
   ([#5679](https://github.com/Jstar269/Nakagawa-Recomp/issues/5679)).
+- **Pausing an online match for 30 seconds or more ends it for you.** Use **Quit to library** to get out
+  ([#5954](https://github.com/Jstar269/Nakagawa-Recomp/issues/5954)).
 - **Hot Shots Tennis can't unlock achievements yet.** Its page says so
   ([#5659](https://github.com/Jstar269/Nakagawa-Recomp/issues/5659)).
 - **Smooth motion can slow a handheld down and make the sound drop out,** as seen on one Android handheld. It is off by
