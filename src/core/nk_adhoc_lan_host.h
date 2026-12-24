@@ -57,6 +57,10 @@ extern "C" {
 #define NK_LAN_HOST_MAX_DATA_PER_PLAYER 40u /* data connections one player may hold */
 #define NK_LAN_HOST_MAX_UNBOUND_PER_ADDR 8u /* data connections from one address not yet a player's */
 #define NK_LAN_HOST_MAX_PTP_PENDING 16u    /* PTP connects waiting on one listener */
+#define NK_LAN_HOST_MAX_PTP_EARLY 8u       /* PTP connects of one player waiting for a listener */
+/* How long a PTP connect waits for the other game to listen before it is refused (#5895). A choice,
+ * not a measurement: how long a PSP tries is not known. */
+#define NK_LAN_HOST_PTP_EARLY_MS 300u
 #define NK_LAN_HOST_LOBBY_TX_CAP (16u * 1024u)  /* bytes queued to one lobby connection */
 #define NK_LAN_HOST_DATA_TX_CAP (128u * 1024u)  /* bytes queued to one data connection */
 /* What one nk_lan_host_pump relays, across every data connection: PDP datagrams and PTP blocks,

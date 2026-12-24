@@ -557,6 +557,9 @@ client already speaks, so the same client serves Local play and Online play.
   stays paused longer than the idle limit (15 seconds) leaves the room, as a PSP that stops answering does.
 - **Unencrypted.** The traffic is plain TCP: devices on the network can read it, and any program that speaks this
   protocol can join the room. The card says so.
+- **A connect before the listener** ([#5895](https://github.com/Jstar269/nakagawa-recomp/issues/5895)). A PTP connect
+  waits up to 300 ms on the host for the other game to listen, at most eight for each player, and is refused after
+  that. The 300 ms are a choice: how long a PSP tries has not been measured.
 - **Launch.** The launcher exports `SR_LOCAL_PLAY_HOST` (`a.b.c.d/nn`) beside `SR_ADHOC_ENABLED=1` and
   `SR_ADHOC_SERVER` (that address), empty unless this launch hosts; the runtime hosts only when the two name the
   same address. `network_mode` stays `"offline"`.

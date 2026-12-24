@@ -269,6 +269,7 @@ enum {
     DATA_UNBOUND,      /* opened, waiting for its player's login */
     DATA_PDP,
     DATA_LISTEN,
+    DATA_EARLY_CONNECT, /* a PTP connect whose listener is not there yet (#5895) */
     DATA_CONNECT_WAIT, /* a PTP connect told to its listener, waiting for the accept */
     DATA_STREAM
 };
@@ -867,8 +868,8 @@ static const Player *data_owner(const NkLanHost *h, const DataConn *d) {
 }
 
 static bool data_bound(const DataConn *d) {
-    return d->state == DATA_PDP || d->state == DATA_LISTEN || d->state == DATA_CONNECT_WAIT ||
-           d->state == DATA_STREAM;
+    return d->state == DATA_PDP || d->state == DATA_LISTEN || d->state == DATA_EARLY_CONNECT ||
+           d->state == DATA_CONNECT_WAIT || d->state == DATA_STREAM;
 }
 
 static bool same_game(const NkLanHost *h, const DataConn *a, const DataConn *b) {
@@ -901,6 +902,22 @@ static void put_ptp_note(uint8_t out[NK_RELAY_PTP_CONNECT_SIZE], const uint8_t m
     put_u16le(out + 8, port);
 }
 
+/* A PTP connect finds no listener (#5895): the other game may be about to open one, so the connect
+ * waits NK_LAN_HOST_PTP_EARLY_MS and data_process tries it again. True while it may wait. */
+static bool data_wait_early(NkLanHost *h, int di, uint64_t now) {
+    DataConn *d = &h->data[di];
+    if (d->state == DATA_EARLY_CONNECT) return now - d->state_ms < NK_LAN_HOST_PTP_EARLY_MS;
+    unsigned early = 0u;
+    for (unsigned i = 0u; i < NK_LAN_HOST_MAX_DATA; i++) {
+        const DataConn *o = &h->data[i];
+        if (o->state == DATA_EARLY_CONNECT && !o->link.closing && o->owner_id == d->owner_id) early++;
+    }
+    if (early >= NK_LAN_HOST_MAX_PTP_EARLY) return false;
+    d->state = DATA_EARLY_CONNECT;
+    d->state_ms = now;
+    return true;
+}
+
 /* A bound connection starts its kind's work: PDP and listen sockets register, a PTP connect is
  * told to its listener, and a PTP accept is paired with the connect it answers. */
 static void data_start(NkLanHost *h, int di, uint64_t now) {
@@ -924,7 +941,7 @@ static void data_start(NkLanHost *h, int di, uint64_t now) {
                 li = (int)i;
         }
         if (li < 0) {
-            link_mark(&d->link, WHY_PTP_REFUSED);
+            if (!data_wait_early(h, di, now)) link_mark(&d->link, WHY_PTP_REFUSED);
             return;
         }
         for (unsigned i = 0u; i < NK_LAN_HOST_MAX_DATA; i++) {
@@ -1168,10 +1185,12 @@ static void data_process(NkLanHost *h, int di, uint64_t now) {
     if (d->link.closing) return;
     switch (d->state) {
     case DATA_PDP: data_pdp(h, di, now); break;
+    case DATA_EARLY_CONNECT:
     case DATA_LISTEN:
     case DATA_CONNECT_WAIT:
         /* Nothing comes from a listener or a connect before its accept. */
         if (link_unread(&d->link) > 0u) link_mark(&d->link, WHY_WRONG_STATE);
+        else if (d->state == DATA_EARLY_CONNECT && !d->link.eof) data_start(h, di, now);
         break;
     case DATA_STREAM: data_stream(h, di, now); break;
     default: break;

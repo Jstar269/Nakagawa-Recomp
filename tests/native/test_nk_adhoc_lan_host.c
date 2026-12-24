@@ -2005,6 +2005,74 @@ done:
     rig_stop(&r);
 }
 
+/* ---- a PTP connect before its listener (#5895) ------------------------------------------------ */
+
+static void test_early_connect(void) {
+    Rig r;
+    if (!rig_start(&r, NULL)) return;
+    NkAdhocTransport *ta = rig_client(&r);
+    NkAdhocTransport *tb = rig_client(&r);
+    if (!ta || !tb) {
+        rig_stop(&r);
+        return;
+    }
+    CHECK(ta->ops->login(ta, MAC_A, "PlayerA", PRODUCT) == NK_NET_OK &&
+              tb->ops->login(tb, MAC_B, "PlayerB", PRODUCT) == NK_NET_OK,
+          "early connect: both log in");
+    SPIN_UNTIL(&r, stats(&r).players == 2u, 3000u);
+    int cs = tb->ops->ptp_open(tb, 0x4001u, MAC_A, 0x3000u);
+    rig_spin(&r, 20u);
+    CHECK(cs >= 0 && tb->ops->ptp_connect_poll(tb, cs) == 0 && stats(&r).ptp_refused == 0u,
+          "early connect: B's connect waits while A does not listen yet");
+    const int ls = ta->ops->ptp_listen(ta, 0x3000u, 2);
+    int cstat = 0, as = NK_NET_AGAIN;
+    uint8_t mac[6];
+    uint16_t port = 0u;
+    SPIN_UNTIL(&r, (cstat = tb->ops->ptp_connect_poll(tb, cs)) != 0, 2000u);
+    SPIN_UNTIL(&r, (as = ta->ops->ptp_accept(ta, ls, mac, &port)) != NK_NET_AGAIN, 2000u);
+    CHECK(cstat == 1 && as >= 0 && port == 0x4001u, "early connect: A listens and the stream opens");
+    uint32_t sent = 0u, len = 0u;
+    uint8_t buf[16];
+    int rc = NK_NET_AGAIN;
+    (void)tb->ops->ptp_send(tb, cs, "early", 5u, &sent);
+    SPIN_UNTIL(&r, (rc = ta->ops->ptp_recv(ta, as, buf, sizeof buf, &len)) != NK_NET_AGAIN, 2000u);
+    CHECK(rc == NK_NET_OK && len == 5u && memcmp(buf, "early", 5) == 0, "early connect: and carries data");
+
+    /* Nobody listens: refused, after the wait. */
+    const uint64_t begin = test_now_ms();
+    cs = tb->ops->ptp_open(tb, 0x4002u, MAC_A, 0x3001u);
+    cstat = 0;
+    SPIN_UNTIL(&r, (cstat = tb->ops->ptp_connect_poll(tb, cs)) != 0, 3000u);
+    const uint64_t took = test_now_ms() - begin;
+    CHECK(cstat == NK_NET_CONNECTION_REFUSED && stats(&r).ptp_refused == 1u &&
+              took + 20u >= NK_LAN_HOST_PTP_EARLY_MS,
+          "early connect: with no listener it is refused after the wait (%d, %u ms)", cstat, (unsigned)took);
+
+    /* One that closes while it waits is gone: a later listener hears nothing of it. */
+    const unsigned conns = stats(&r).data_conns;
+    cs = tb->ops->ptp_open(tb, 0x4003u, MAC_A, 0x3002u);
+    SPIN_UNTIL(&r, stats(&r).data_conns == conns + 1u, 1000u);
+    rig_spin(&r, 5u);
+    tb->ops->ptp_close(tb, cs);
+    const int late = ta->ops->ptp_listen(ta, 0x3002u, 2);
+    rig_spin(&r, 30u);
+    CHECK(late >= 0 && stats(&r).data_conns == conns + 1u && !ta->ops->ptp_accept_pending(ta, late) &&
+              stats(&r).ptp_refused == 1u,
+          "early connect: one that closed while it waited is removed");
+
+    /* One player keeps at most NK_LAN_HOST_MAX_PTP_EARLY waiting. */
+    Raw early[NK_LAN_HOST_MAX_PTP_EARLY + 1u];
+    for (unsigned i = 0u; i <= NK_LAN_HOST_MAX_PTP_EARLY; i++) {
+        raw_data(&r, &early[i], NK_RELAY_INIT_PTP_CONNECT, MAC_B, (uint16_t)(0x5000u + i), MAC_A, 0x3003u, 0u, 0);
+        rig_pump(&r);
+    }
+    rig_spin(&r, 5u);
+    CHECK(stats(&r).ptp_refused == 2u && raw_closed(&early[NK_LAN_HOST_MAX_PTP_EARLY]) && !raw_closed(&early[0]),
+          "early connect: one waiting connect too many is refused at once");
+    for (unsigned i = 0u; i <= NK_LAN_HOST_MAX_PTP_EARLY; i++) raw_close(&early[i]);
+    rig_stop(&r);
+}
+
 /* ---- bounds and sources -------------------------------------------------------------------- */
 
 static void test_limits(void) {
@@ -2152,6 +2220,7 @@ int main(void) {
     test_split_blocks();
     test_pdp_over_budget_then_close();
     test_pdp_byte_budget();
+    test_early_connect();
     test_limits();
     test_sources_outside_the_network();
     test_stop_ends_everything();
