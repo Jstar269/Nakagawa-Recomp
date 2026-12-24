@@ -787,6 +787,17 @@ presents and compare with the rule.
   (on by default; `on` or `1` keep it, any other value is refused). One start line says
   whether the file was loaded, absent or discarded and why; one exit line says whether it was
   saved and how long pipeline creation took.
+- `SR_GPU_KILL_VARIANTS=1` — discard-free pipelines (#2578), off by default; unset it to go back. A
+  shader that may discard keeps many GPUs from finishing the depth test before it runs, so a batch
+  whose PSP state can drop no pixel is drawn with a module that has no discard. `frag_may_kill` decides
+  from the state alone: the depth range is the whole 0-65535 or the draw is in through mode; the alpha
+  test is off or passes every alpha (ALWAYS, GEQUAL 0, LEQUAL the mask, EQUAL under an empty mask);
+  there is no color test and no logic operation; and the stencil test is off, ALWAYS, or stores on a
+  fail. The module is the embedded `psp_frag.inc` with each `OpKill` replaced by `OpUnreachable` at
+  start, so it needs no shader file of its own. The interlock variant (`psp_frag_rmw.inc`) has none:
+  the batches it draws keep their discards. The picture is the same bytes either way
+  (`gpu-coherence-selftest`, `kill-variants` and the whole suite with the switch on). One start line
+  and one exit line give the counts.
 - `SR_VIDEO=gdi` — Phase-0 fallback to the classic GDI window.
 - `SR_VULKAN_VALIDATION=1` — enable the `VK_LAYER_KHRONOS_validation` messenger (fail-closed
   if the layer is requested but missing). `gpu-coherence-selftest` fails a leg in which the layer

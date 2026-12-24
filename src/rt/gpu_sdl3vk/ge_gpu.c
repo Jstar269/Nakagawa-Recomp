@@ -288,6 +288,8 @@ typedef struct {
     uint8_t azero;                         /* 1: alpha blend factors ZERO, ZERO (stores 0) */
     uint8_t zbias;                         /* depth=32 only: a test that writes no depth leans toward
                                               passing, 1 up (GEQUAL), 2 down (LEQUAL); 0 otherwise */
+    uint8_t nokill;                        /* 1: the fragment module without a discard (#2578); set as the
+                                              batch is recorded (kill_variant_key), never in Batch.key */
 } PipeKey;
 
 typedef struct {
@@ -763,6 +765,7 @@ static VkDescriptorSetLayout s_dlayout;
 static VkDescriptorPool s_dpool_tex, s_dpool_fix;
 static VkPipelineLayout s_playout;
 static VkShaderModule s_vs, s_fs;
+static VkShaderModule s_fs_nokill = VK_NULL_HANDLE;   /* SR_GPU_KILL_VARIANTS=1 only (kill_variants_init) */
 static VkShaderModule s_vs_tnl;
 static VkDescriptorSetLayout s_tnl_dlayout;   /* set 1: the slot's GeTnlParams arena */
 static VkDescriptorPool s_tnl_dpool;
@@ -2483,6 +2486,142 @@ static PipeKey pipe_clear_key(uint32_t clear_mode, uint32_t rgb_bits, int write_
     };
 }
 
+/* ---- discard-free pipelines (SR_GPU_KILL_VARIANTS=1, #2578) ----------------------------------
+ *
+ * Every pipeline's fragment module holds psp.frag's four discards, and a module that may discard
+ * keeps many GPUs from finishing the depth test and write before the shader, also for the draws
+ * whose state can never take one. With the switch on, such a draw (frag_may_kill says which) uses a
+ * second module with no discard in it. Any other value of the switch, and none, keeps every
+ * pipeline as it was: nothing here is made.
+ *
+ * The second module is the embedded one with each OpKill replaced by OpUnreachable, which tells the
+ * driver's compiler that the branch is never taken, so the test in front of it can go too. Both are
+ * one-word block terminators, so nothing else in the module moves. A specialization constant would
+ * leave the discard in the module and rely on each driver to remove it. The interlock variant
+ * (psp_frag_rmw) orders its tests in its own way and has no such module.
+ *
+ * Stamps: one start line and one exit line, printed only with the switch on. */
+enum { SPV_OP_KILL = 252, SPV_OP_UNREACHABLE = 255, SPV_OP_TERMINATE_INVOCATION = 4416,
+       SPV_OP_DEMOTE_TO_HELPER = 5380, SPV_HEADER_WORDS = 5 };
+static int s_kill_variants = 0;
+static unsigned long s_cnt_nokill_pipes = 0;   /* pipelines made without a discard */
+static unsigned long long s_cnt_nokill_draws = 0, s_cnt_kill_draws = 0;   /* recorded with and without one */
+
+/* The instructions of module `w` (`n` words) that end a fragment; -1 when it is not well formed. */
+static int spv_count_kills(const uint32_t *w, size_t n) {
+    int kills = 0;
+    if (n < SPV_HEADER_WORDS || w[0] != 0x07230203u) return -1;
+    for (size_t i = SPV_HEADER_WORDS; i < n; ) {
+        const uint32_t op = w[i] & 0xFFFFu, words = w[i] >> 16;
+        if (!words || words > n - i) return -1;
+        kills += op == SPV_OP_KILL || op == SPV_OP_TERMINATE_INVOCATION || op == SPV_OP_DEMOTE_TO_HELPER;
+        i += words;
+    }
+    return kills;
+}
+
+/* Replaces every OpKill of the well-formed module `w` with OpUnreachable; how many it replaced. */
+static int spv_drop_kills(uint32_t *w, size_t n) {
+    int dropped = 0;
+    for (size_t i = SPV_HEADER_WORDS; i < n; i += w[i] >> 16)
+        if (w[i] == ((1u << 16) | SPV_OP_KILL)) {
+            w[i] = (1u << 16) | SPV_OP_UNREACHABLE;
+            dropped++;
+        }
+    return dropped;
+}
+
+/* Makes the module when the switch asks for it. A module that cannot be made is said once, and the
+ * run keeps the ordinary pipelines. */
+static void kill_variants_init(void) {
+    const char *v = getenv("SR_GPU_KILL_VARIANTS");
+    s_kill_variants = 0;
+    s_cnt_nokill_pipes = 0;
+    s_cnt_nokill_draws = s_cnt_kill_draws = 0;
+    if (!v || strcmp(v, "1") != 0) return;
+    const size_t n = sizeof(k_frag_spv) / sizeof(k_frag_spv[0]);
+    const char *why = NULL;
+    uint32_t *w = (uint32_t *)malloc(sizeof(k_frag_spv));
+    int dropped = 0;
+    if (!w) {
+        why = "out of memory";
+    } else {
+        memcpy(w, k_frag_spv, sizeof(k_frag_spv));
+        if (spv_count_kills(w, n) <= 0) why = "the fragment shader has no discard to leave out";
+        else if ((dropped = spv_drop_kills(w, n)) == 0 || spv_count_kills(w, n) != 0)
+            why = "the fragment shader ends fragments in a way this build does not know";
+    }
+    if (!why) {
+        VkShaderModuleCreateInfo smc = { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO };
+        smc.codeSize = sizeof(k_frag_spv); smc.pCode = w;
+        if (vkCreateShaderModule(s_dev, &smc, NULL, &s_fs_nokill) != VK_SUCCESS) {
+            s_fs_nokill = VK_NULL_HANDLE;
+            why = "the driver refused the shader";
+        }
+    }
+    free(w);
+    s_kill_variants = why == NULL;
+    if (why) fprintf(stderr, "gegpu: discard-free pipelines: unavailable (%s): running without them\n", why);
+    else fprintf(stderr, "gegpu: discard-free pipelines: on (SR_GPU_KILL_VARIANTS=1, %d discards left out)\n", dropped);
+}
+
+static void kill_variants_release(void) {
+    if (s_kill_variants)
+        fprintf(stderr, "gegpu: discard-free pipelines: exit (%lu pipelines, %llu batches without a discard, "
+                "%llu with one)\n", s_cnt_nokill_pipes, s_cnt_nokill_draws, s_cnt_kill_draws);
+    if (s_fs_nokill) vkDestroyShaderModule(s_dev, s_fs_nokill, NULL);
+    s_fs_nokill = VK_NULL_HANDLE;
+    s_kill_variants = 0;
+}
+
+/* Can ge.c's alpha test `atest` (ge_alpha_test_compare: value OP reference, both under the mask)
+ * reject some alpha 0-255? It cannot for ALWAYS, for GEQUAL against 0, for LEQUAL against the mask
+ * itself (the largest masked value), and for EQUAL under an empty mask. */
+static int alpha_test_may_fail(uint32_t atest) {
+    const uint32_t mask = (atest >> 16) & 0xFFu, ref = (atest >> 8) & mask;
+    switch (atest & 7u) {
+        case 1u: return 0;
+        case 2u: return mask != 0u;
+        case 7u: return ref != 0u;
+        case 5u: return ref != mask;
+        default: return 1;
+    }
+}
+
+/* Can the fragment shader discard a fragment of a draw with these constants, whatever its vertices
+ * and texels are? Decided from the PSP state alone, test by test in ge.c's order; anything not
+ * proven harmless answers 1.
+ *  - Depth range (ge.c zrange_ok, transform mode, clear mode too): harmless only over the whole
+ *    0-65535. With depth=32 a leaning depth test (PipeKey.zbias) may carry the depth past the ends.
+ *  - Alpha test (alpha_test), outside clear mode: alpha_test_may_fail.
+ *  - Color test (color_test), outside clear mode: F_CTEST is set for every function but ALWAYS.
+ *  - Stencil test (stencil_test_pass): a fragment that fails it is dropped only when the
+ *    stencil-fail op keeps the stencil (op 0); any other op stores.
+ *  - Logic operations never drop a fragment, but such a batch reads its destination in a way of its
+ *    own and keeps the ordinary module.
+ * The depth test is the pipeline's in both modules. */
+static int frag_may_kill(const PushPC *pc, const PipeKey *k) {
+    const uint32_t flags = (uint32_t)pc->cfg[0] >> 8;
+    if ((flags & F_PERSP) && (pc->cfg[2] > 0 || pc->cfg[3] < 65535 || k->zbias)) return 1;
+    if (!(flags & F_CLEAR)) {
+        if (alpha_test_may_fail((uint32_t)pc->cfg[1])) return 1;
+        if (flags & F_CTEST) return 1;
+    }
+    if ((flags & F_STENCIL) && ((uint32_t)pc->bl[2] & 7u) != 1u && ((uint32_t)pc->bl[3] & 7u) == 0u) return 1;
+    if (((uint32_t)pc->bl[0] >> 28) & 1u) return 1;   /* BL_LOGIC */
+    return 0;
+}
+
+/* The key batch state (`key`, `pc`) is recorded with, and the count of the choice. */
+static PipeKey kill_variant_key(const PipeKey *key, const PushPC *pc) {
+    PipeKey k = *key;
+    if (!s_kill_variants) return k;
+    k.nokill = (uint8_t)!frag_may_kill(pc, key);
+    if (k.nokill) s_cnt_nokill_draws++;
+    else s_cnt_kill_draws++;
+    return k;
+}
+
 /* `rmw`: the RMW variant (#2109): psp_frag_rmw with the write mask as its specialization
  * constant, no colour attachment, the depth-only pass and the storage-image set 2. 1 tests depth
  * in the pipeline, early; 2 (a shader-depth run) leaves the pipeline's depth test off and gives
@@ -2494,7 +2633,7 @@ static VkPipeline pipe_create(const PipeKey *k, int rmw) {
         { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO },
     };
     st[0].stage = VK_SHADER_STAGE_VERTEX_BIT;   st[0].module = k->tnl ? s_vs_tnl : s_vs; st[0].pName = "main";
-    st[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT; st[1].module = rmw ? s_fs_rmw : s_fs; st[1].pName = "main";
+    st[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT; st[1].module = rmw ? s_fs_rmw : k->nokill ? s_fs_nokill : s_fs; st[1].pName = "main";
     /* psp.frag constant_id 0 k_cmask, 1 k_zfunc (-1: the pipeline tests depth), 2 k_zwrite */
     typedef struct { int32_t cmask, zfunc; VkBool32 zwrite; } RmwConsts;
     RmwConsts rmw_consts = { (int32_t)k->cmask, -1, VK_FALSE };
@@ -2708,6 +2847,7 @@ static VkPipeline pipe_get(const PipeKey *k) {
     if (!pipe_index_reserve(&s_pipe_idx, s_pipes, s_pipe_n)) return VK_NULL_HANDLE;
     VkPipeline p = pipe_create(k, 0);
     if (!p) return VK_NULL_HANDLE;
+    s_cnt_nokill_pipes += k->nokill;
     s_pipes[s_pipe_n].key = *k; s_pipes[s_pipe_n].pipe = p;
     pipe_index_put(&s_pipe_idx, k, s_pipe_n);
     s_pipe_n++;
@@ -3507,7 +3647,8 @@ static void record_range(Target *t, const RangeRec *r, int twin) {
     BatchCommandState batch_state = {0};
     for (uint32_t i = b0; i < b1; i++) {
         const Batch *b = &r->arr[i];
-        VkPipeline p = rmw ? pipe_get_rmw(&b->key, r->zshader) : pipe_get(&b->key);
+        const PipeKey pkey = rmw ? b->key : kill_variant_key(&b->key, &b->pc);
+        VkPipeline p = rmw ? pipe_get_rmw(&pkey, r->zshader) : pipe_get(&pkey);
         if (!p) {
             /* Not expected once the cache grows; say so rather than dropping silently. */
             static int pipe_drop_reported = 0;
@@ -11901,6 +12042,7 @@ static int gegpu_init_parts(void) {
     VKC(vkCreateShaderModule(s_dev, &smc, NULL, &s_vs));
     smc.codeSize = sizeof(k_frag_spv); smc.pCode = k_frag_spv;
     VKC(vkCreateShaderModule(s_dev, &smc, NULL, &s_fs));
+    kill_variants_init();
     if (s_dst_interlock) {
         smc.codeSize = sizeof(k_frag_rmw_spv); smc.pCode = k_frag_rmw_spv;
         VKC(vkCreateShaderModule(s_dev, &smc, NULL, &s_fs_rmw));
@@ -12017,8 +12159,9 @@ static int gegpu_init_parts(void) {
     pcache_open((VkPhysicalDevice)vi.physical);
     /* The unmasked color, alpha and depth clear uses this regular pipeline (#2361).
      * Create it before guest lists run so their first clear need not compile it. */
-    const PipeKey clear_key = pipe_clear_key(0x701u,
+    PipeKey clear_key = pipe_clear_key(0x701u,
         VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT, 1);
+    clear_key.nokill = (uint8_t)s_kill_variants;   /* a clear sprite passes no test (kill_variant_key) */
     if (!pipe_get(&clear_key))
         fprintf(stderr, "gegpu: clear pipeline warmup failed; first use will retry\n");
     s_readback_commit_failures = 0;
@@ -12162,6 +12305,7 @@ static void gegpu_release(void) {
         s_rmw_pipe_n[m] = s_rmw_pipe_cap[m] = 0;
         pipe_index_free(&s_rmw_pipe_idx[m]);
     }
+    kill_variants_release();
     if (s_fs_rmw) vkDestroyShaderModule(s_dev, s_fs_rmw, NULL);
     s_fs_rmw = VK_NULL_HANDLE;
 

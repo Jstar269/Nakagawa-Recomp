@@ -196,7 +196,8 @@ static int validation_clean(void) {
  * as it would under a launcher's root; without it the harness turns the cache off, so a
  * selftest never reads or writes the user's cache folder.
  * `--dst-read snapshot|interlock` sets SR_GPU_DST_READ (#2109), which sdl3vk_init reads before it
- * makes the device. `--depth 32` turns Ace Mode on with the line's depth=32 (the 32-bit host depth
+ * makes the device. `--kill-variants 1` sets SR_GPU_KILL_VARIANTS (the discard-free pipelines, #2578).
+ * `--depth 32` turns Ace Mode on with the line's depth=32 (the 32-bit host depth
  * buffer, #2051), and `--depth-ref PATH` sets SR_GPU_DEPTH_REF, the file host-depth writes in a
  * key-off run and compares against with the key on.
  * `--ssaa 2|4` turns Ace Mode on with that supersampling factor (#2073; it runs the host twin), and
@@ -355,6 +356,7 @@ int main(int argc, char **argv) {
                          : strcmp(argv[i], "--depth-ref") == 0 ? "SR_GPU_DEPTH_REF"
                          : strcmp(argv[i], "--ssaa-ref") == 0 ? "SR_GPU_SSAA_REF"
                          : strcmp(argv[i], "--dst-read") == 0 ? "SR_GPU_DST_READ"
+                         : strcmp(argv[i], "--kill-variants") == 0 ? "SR_GPU_KILL_VARIANTS"
                          : strcmp(argv[i], "--ace") == 0 ? "SR_ACE" : NULL;
         if (!name || i + 1 >= argc || !set_env(name, argv[++i])) {
             fprintf(stderr, "usage: gpu_coherence_selftest [--scale N] [--case scaled-upload|mip-lod]\n");

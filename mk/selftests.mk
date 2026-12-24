@@ -1523,7 +1523,10 @@ $(HIDDEN_WINDOW_TARGETS): export SR_WINDOW_HIDDEN ?= 1
 # host twin on, native and full colour, on both paths at scales 1 and 4 (the twin's pass takes the
 # path the op took), stencil-once with the native twin on the interlock path, and stencil-order
 # with it on the interlock path at scales 1 and 4 and on the snapshot path at 4.
-# gpu-coherence-twin-mutants (below) proves the twin cells kill the twin's mutants. The pipeline
+# gpu-coherence-twin-mutants (below) proves the twin cells kill the twin's mutants. The whole suite
+# runs once more with the discard-free pipelines on (`--kill-variants 1`, #2578), and kill-variants,
+# which draws each PSP test on both sides of its border, on the snapshot path, where the stencil cells
+# take those pipelines too. The pipeline
 # cache (#2149) runs last, as three processes over one empty data root: a cold run saves the
 # cache, a warm run must start from it and draw the same frames, and a reject run re-opens it
 # over damaged, foreign and other-driver files and with the switch off or refused. target-image-fail
@@ -1816,6 +1819,9 @@ gpu-coherence-selftest: $(GPU_COHERENCE_BIN)
 	$(GPU_COHERENCE_RUN) --twin native --dst-read interlock --scale 4 --case stencil-order
 	$(GPU_COHERENCE_RUN) --twin native --dst-read snapshot --scale 4 --case stencil-order
 	$(GPU_COHERENCE_RUN) --case pipeline-minmax
+	$(GPU_COHERENCE_RUN) --kill-variants 1
+	$(GPU_COHERENCE_RUN) --dst-read snapshot --case kill-variants
+	$(GPU_COHERENCE_RUN) --validation --kill-variants 1 --dst-read snapshot --case kill-variants
 	@"$(PYTHON)" -c "import shutil; shutil.rmtree('$(BUILD_DIR)/pipeline_cache_test', ignore_errors=True)"
 	$(GPU_COHERENCE_RUN) --pipeline-cache $(BUILD_DIR)/pipeline_cache_test --case pipeline-cache-cold
 	$(GPU_COHERENCE_RUN) --pipeline-cache $(BUILD_DIR)/pipeline_cache_test --case pipeline-cache-warm

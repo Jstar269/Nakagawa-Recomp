@@ -1068,6 +1068,8 @@ SKIP line (a leg that refuses the interlock, supersampling or the twin exits 0 w
 that every leg ran. The lavapipe step first requires
 `VK_EXT_fragment_shader_interlock` in the `vulkaninfo` output and fails without it, so the hosted interlock legs
 and mutants always run their path. The
+whole suite runs once more with the discard-free pipelines on (#2578, `--kill-variants 1`), and `kill-variants`, each
+PSP test drawn on both sides of its border, on the snapshot path, again under the validation layer. The
 pipeline cache (#2149) runs next, as three processes over one empty data root: cold, warm and reject.
 target-image-fail (#3783) then runs once more, under the validation layer (`--validation`): the case finds a Vulkan
 object left in a slot, but only the layer's count of objects left at device destroy finds an image a failed

@@ -11753,6 +11753,7 @@ int gegpu_selftest_init_left(void) {
     n += s_dpool_tex != VK_NULL_HANDLE; n += s_dpool_fix != VK_NULL_HANDLE; n += s_tnl_dpool != VK_NULL_HANDLE;
     n += s_dpool_rmw != VK_NULL_HANDLE; n += s_rmw_zbuf != VK_NULL_HANDLE; n += s_rmw_zbuf_mem != VK_NULL_HANDLE;
     n += s_vs != VK_NULL_HANDLE; n += s_fs != VK_NULL_HANDLE; n += s_fs_rmw != VK_NULL_HANDLE;
+    n += s_fs_nokill != VK_NULL_HANDLE;
     n += s_vs_tnl != VK_NULL_HANDLE; n += s_snapimg != VK_NULL_HANDLE; n += s_snapimg_mem != VK_NULL_HANDLE;
     n += s_snap_view != VK_NULL_HANDLE; n += s_dst_set != VK_NULL_HANDLE; n += s_white != VK_NULL_HANDLE;
     n += s_white_mem != VK_NULL_HANDLE; n += s_white_view != VK_NULL_HANDLE; n += s_white_smp != VK_NULL_HANDLE;
@@ -16979,6 +16980,165 @@ static int coherence_run_pipeline_clear_prewarm(int warm, int retry) {
     return ok;
 }
 
+/* kill-variants (#2578): the discard-free pipelines of SR_GPU_KILL_VARIANTS=1.
+ *  - The rule against ge.c: for every function, reference and mask of the alpha test,
+ *    alpha_test_may_fail is 1 exactly when ge_alpha_test_compare rejects some alpha.
+ *  - The module: no instruction of it ends a fragment.
+ *  - The border of every test, drawn: each cell is one PSP state on one side of it. It draws with the
+ *    switch off and on, and both frames must be the same bytes and equal ge.c's; the pipelines it used
+ *    must be of the kind the cell names, and a cell whose test drops pixels must really drop some, or
+ *    it would prove nothing. at-ge-0 (GEQUAL, reference 0) must also equal the untested draw.
+ * The case turns the switch on and off itself, so it runs whatever SR_GPU_KILL_VARIANTS says. */
+enum { KV_KEEPS, KV_DROPS, KV_COULD };   /* no kill possible; kills some here; could, kills none here */
+static int coherence_run_kill_variants(void) {
+    const char *name = "kill-variants";
+    unsigned long wrong = 0;
+    for (uint32_t func = 0; func < 8u; func++)
+        for (uint32_t mask = 0; mask < 256u; mask++)
+            for (uint32_t ref = 0; ref < 256u; ref++) {
+                const uint32_t atest = func | ref << 8 | mask << 16;
+                int rejects = 0;
+                for (int a = 0; a < 256 && !rejects; a++) rejects = !ge_alpha_test_compare(atest, a);
+                if (alpha_test_may_fail(atest) == rejects) continue;
+                if (!wrong++)
+                    fprintf(stderr, "gpu coherence selftest [%s]: FAIL alpha test %06x: ge.c rejects %d, the rule "
+                            "says %d\n", name, atest, rejects, alpha_test_may_fail(atest));
+            }
+    if (wrong) return 0;
+
+    static const struct { struct gr_cell c; int kind; } k_cells[] = {
+#define KV_SPRITE GR_K_SPRITE, 3u, GR_T_8888, GR_D_PATTERN, 0u, 0x9aff7f20u
+#define KV_XTRI GR_K_XTRI, 3u, GR_T_8888, GR_D_PATTERN, 0u, 0x9aff7f20u
+        { {"untested",      KV_SPRITE, {0xdbff8007u}}, KV_KEEPS },                 /* the test is off */
+        { {"at-ge-0",       KV_SPRITE, {0x22000001u, 0xdbff0007u}}, KV_KEEPS },
+        { {"at-ge-1",       KV_SPRITE, {0x22000001u, 0xdbff0107u}}, KV_COULD },
+        { {"at-ge-80",      KV_SPRITE, {0x22000001u, 0xdbff8007u}}, KV_DROPS },
+        { {"at-ge-masked0", KV_SPRITE, {0x22000001u, 0xdb0ff007u}}, KV_KEEPS },
+        { {"at-always",     KV_SPRITE, {0x22000001u, 0xdbff8001u}}, KV_KEEPS },
+        { {"at-never",      KV_SPRITE, {0x22000001u, 0xdbff8000u}}, KV_DROPS },
+        { {"at-gt-0",       KV_SPRITE, {0x22000001u, 0xdbff8006u}}, KV_DROPS },
+        { {"at-lt-ff",      KV_SPRITE, {0x22000001u, 0xdb80ff04u}}, KV_DROPS },
+        { {"at-le-ff",      KV_SPRITE, {0x22000001u, 0xdbffff05u}}, KV_KEEPS },
+        { {"at-le-fe",      KV_SPRITE, {0x22000001u, 0xdbff8005u}}, KV_DROPS },
+        { {"at-eq-nomask",  KV_SPRITE, {0x22000001u, 0xdb008002u}}, KV_KEEPS },
+        { {"at-ne-nomask",  KV_SPRITE, {0x22000001u, 0xdb008003u}}, KV_DROPS },
+        { {"at-never-565",  GR_K_SPRITE, 0u, GR_T_8888, GR_D_PATTERN, 0u, 0x9aff7f20u,
+                            {0x22000001u, 0xdbff8000u}}, KV_DROPS },
+        { {"ct-always",     KV_SPRITE, {0x27000001u, 0xd8000001u, 0xd9800000u, 0xda800000u}}, KV_KEEPS },
+        { {"ct-equal",      KV_SPRITE, {0x27000001u, 0xd8000002u, 0xd9800000u, 0xda800000u}}, KV_DROPS },
+        { {"ct-notequal",   KV_SPRITE, {0x27000001u, 0xd8000003u, 0xd9800000u, 0xda800000u}}, KV_DROPS },
+        { {"ct-never",      KV_SPRITE, {0x27000001u, 0xd8000000u, 0xd9800000u, 0xda800000u}}, KV_DROPS },
+        { {"st-always",     KV_SPRITE, {0x24000001u, 0xdcff8001u, 0xdd040000u}}, KV_KEEPS },
+        { {"st-ge-keep",    KV_SPRITE, {0x24000001u, 0xdcff8007u, 0xdd040000u}}, KV_DROPS },
+        { {"st-ge-invert",  KV_SPRITE, {0x24000001u, 0xdcff8007u, 0xdd040003u}}, KV_KEEPS },
+        { {"st-never-keep", KV_SPRITE, {0x24000001u, 0xdcff8000u, 0xdd040000u}}, KV_DROPS },
+        { {"st-never-zero", KV_SPRITE, {0x24000001u, 0xdcff8000u, 0xdd040001u}}, KV_KEEPS },
+        { {"lo-xor",        KV_SPRITE, {0x28000001u, 0xe6000006u}}, KV_COULD },
+        { {"clear",         GR_K_CLEAR, 3u, GR_T_8888, GR_D_PATTERN, 0u, 0x5ac3a50fu,
+                            {0xd3000701u, 0x22000001u, 0xdbff8000u}}, KV_KEEPS },   /* clear skips the alpha test */
+        /* Transform mode: every fragment's depth is 32768. */
+        { {"zr-full",       KV_XTRI, {0x1e000000u, 0xd6000000u, 0xd700ffffu}}, KV_KEEPS },
+        { {"zr-min-1",      KV_XTRI, {0x1e000000u, 0xd6000001u, 0xd700ffffu}}, KV_COULD },
+        { {"zr-max-fffe",   KV_XTRI, {0x1e000000u, 0xd6000000u, 0xd700fffeu}}, KV_COULD },
+        { {"zr-below",      KV_XTRI, {0x1e000000u, 0xd6000000u, 0xd7007fffu}}, KV_DROPS },
+        { {"zr-above",      KV_XTRI, {0x1e000000u, 0xd6008001u, 0xd700ffffu}}, KV_DROPS },
+        { {"zr-clear-below", KV_XTRI, {0xd3000301u, 0xd6000000u, 0xd7007fffu}}, KV_DROPS },
+        { {"zr-through",    KV_SPRITE, {0xd6000000u, 0xd7007fffu}}, KV_KEEPS },      /* through mode has no range */
+#undef KV_SPRITE
+#undef KV_XTRI
+    };
+    const char *env = getenv("SR_GPU_KILL_VARIANTS");
+    char keep[16] = "";
+    if (env) snprintf(keep, sizeof keep, "%s", env);
+    GeState saved = *s_ge;
+    uint32_t blocks = 0x08700000u, tex[GR_T_COUNT];
+    for (uint32_t t = 0; t < (uint32_t)GR_T_COUNT; t++) {
+        tex[t] = blocks;
+        blocks += (gr_texture(t, (uint8_t *)SR_HOST(blocks)) + 15u) & ~15u;
+    }
+    gr_clut((uint8_t *)SR_HOST(blocks));
+    uint32_t untested[GR_N];
+    memset(untested, 0, sizeof untested);
+    int ok = pcache_set_env("SR_GPU_KILL_VARIANTS", "1");
+    pcache_drop_pipelines();   /* so the census counts this case's own pipelines */
+    kill_variants_release();
+    kill_variants_init();
+    if (!s_kill_variants) {
+        fprintf(stderr, "gpu coherence selftest [%s]: FAIL the discard-free module was not made\n", name);
+        ok = 0;
+    }
+    const size_t words = sizeof(k_frag_spv) / sizeof(k_frag_spv[0]);
+    uint32_t *w = (uint32_t *)malloc(sizeof(k_frag_spv));
+    if (w) memcpy(w, k_frag_spv, sizeof(k_frag_spv));
+    const int kills = w ? spv_count_kills(w, words) : -1, dropped = w ? spv_drop_kills(w, words) : -1;
+    if (kills < 1 || dropped != kills || spv_count_kills(w, words) != 0) {
+        fprintf(stderr, "gpu coherence selftest [%s]: FAIL the module holds %d discards, %d were left out, %d "
+                "remain\n", name, kills, dropped, w ? spv_count_kills(w, words) : -1);
+        ok = 0;
+    }
+    if (w) w[SPV_HEADER_WORDS] &= 0xFFFFu;   /* an instruction of no words: refused, never walked */
+    if (w && spv_count_kills(w, words) != -1) ok = 0;
+    free(w);
+    unsigned free_cells = 0;
+    for (size_t i = 0; ok && i < sizeof(k_cells) / sizeof(k_cells[0]); i++) {
+        const struct gr_cell *c = &k_cells[i].c;
+        const int kind = k_cells[i].kind;
+        uint32_t ref[GR_N], off[GR_N], on[GR_N];
+        unsigned long long fell = 0, fell_on = 0;
+        int sync = 0, sync_on = 0;
+        const int had = s_kill_variants;
+        int done = gr_vk_draw(c, 0, tex, blocks, ref, &fell, &sync);
+        s_kill_variants = 0;
+        done = done && gr_vk_draw(c, 1, tex, blocks, off, &fell, &sync);
+        s_kill_variants = had;
+        const unsigned long long free0 = s_cnt_nokill_draws, kill0 = s_cnt_kill_draws;
+        done = done && gr_vk_draw(c, 1, tex, blocks, on, &fell_on, &sync_on);
+        const unsigned long long free_n = s_cnt_nokill_draws - free0, kill_n = s_cnt_kill_draws - kill0;
+        if (i == 0) memcpy(untested, on, sizeof untested);
+        /* A batch the interlock draws has its own module and is counted as neither. */
+        const int rmw = s_dst_interlock && (c->w[0] == 0x24000001u || c->w[0] == 0x28000001u);
+        const int kind_ok = rmw ? !free_n && !kill_n : kind == KV_KEEPS ? free_n && !kill_n : kill_n && !free_n;
+        unsigned differ = 0, off_differ = 0, held = 0;
+        for (uint32_t p = 0; p < GR_N; p++) {
+            differ += on[p] != off[p];
+            off_differ += on[p] != ref[p];
+            held += ref[p] == (c->psm == 3u ? gr_dst(c, p) : (uint32_t)(uint16_t)gr_dst(c, p));
+        }
+        const int same = strcmp(c->name, "at-ge-0") != 0 || !memcmp(untested, on, sizeof untested);
+        if (!done || sync != GEGPU_SYNC_OK || sync_on != GEGPU_SYNC_OK || fell || fell_on || differ ||
+            off_differ || !kind_ok || !same || (kind == KV_DROPS && !held)) {
+            fprintf(stderr, "gpu coherence selftest [%s/%s]: FAIL drawn=%d sync=%d,%d fallback=%llu,%llu; %u of %u "
+                    "pixels differ from the switch off, %u from ge.c; %u kept the background; batches without a "
+                    "discard %llu, with one %llu (want %s)%s\n", name, c->name, done, sync, sync_on, fell, fell_on,
+                    differ, GR_N, off_differ, held, free_n, kill_n,
+                    rmw ? "neither: the interlock" : kind == KV_KEEPS ? "without" : "with",
+                    same ? "" : "; it is not the untested draw's frame");
+            ok = 0;
+        }
+        free_cells += free_n != 0;
+    }
+    int census = 0;
+    for (int i = 0; i < s_pipe_n; i++) census += s_pipes[i].key.nokill;
+    if (ok && (!census || (unsigned long)census != s_cnt_nokill_pipes)) {
+        fprintf(stderr, "gpu coherence selftest [%s]: FAIL %d pipelines carry the discard-free key, %lu were counted\n",
+                name, census, s_cnt_nokill_pipes);
+        ok = 0;
+    }
+    /* Back to the environment's own choice, with no pipeline left that names the released module. */
+    pcache_drop_pipelines();
+    kill_variants_release();
+    ok = pcache_set_env("SR_GPU_KILL_VARIANTS", env ? keep : NULL) && ok;
+    kill_variants_init();
+    *s_ge = saved;
+    coherence_reset_targets();
+    ge_set_gpu_hooks(&k_hooks);
+    if (ok)
+        printf("gpu coherence selftest: PASS %-22s %u states, %u without a discard through %d pipelines, frames "
+               "equal to the switch off and to ge.c; %d discards left out of the module\n", name,
+               (unsigned)(sizeof(k_cells) / sizeof(k_cells[0])), free_cells, census, dropped);
+    return ok;
+}
+
 /* Clears through all-or-nothing pixel masks, one per framebuffer format: the GPU draws them
  * through its colour write mask and must give ge.c's window (which keeps every masked bit, as
  * the PSP does for clr-ca-msk). Before #343's fix the GPU wrote every bit of the clear colour. */
@@ -21447,6 +21607,7 @@ static int coherence_selftest_cases(void) {
         if (strcmp(only, "pipeline-cache-warm") == 0) return coherence_run_pipeline_cache(1);
         if (strcmp(only, "pipeline-cache-reject") == 0) return coherence_run_pipeline_cache_reject();
         if (strcmp(only, "pipeline-minmax") == 0) return coherence_run_pipeline_minmax();
+        if (strcmp(only, "kill-variants") == 0) return coherence_run_kill_variants();
         if (strcmp(only, "pipeline-clear-prewarm-cold") == 0) return coherence_run_pipeline_clear_prewarm(0, 0);
         if (strcmp(only, "pipeline-clear-prewarm-warm") == 0) return coherence_run_pipeline_clear_prewarm(1, 0);
         if (strcmp(only, "pipeline-clear-prewarm-retry") == 0) return coherence_run_pipeline_clear_prewarm(0, 1);
@@ -21607,6 +21768,7 @@ static int coherence_selftest_cases(void) {
     if (!coherence_run_psp_sample_points()) ok = 0;
     if (!coherence_run_psp_raster()) ok = 0;
     if (!coherence_run_psp_dxt()) ok = 0;
+    if (!coherence_run_kill_variants()) ok = 0;   /* #2578 */
     if (!coherence_run_clear_masks()) ok = 0;
     if (!coherence_run_sprite_scaled()) ok = 0;
     if (!coherence_run_uv_edge_clamp()) ok = 0;
