@@ -3369,7 +3369,7 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
         stars[star_count] = '\0';
         text_box.height.max = settings_consent_text_max(ui, consent_text, height);
         text_box.scroll = true;
-        scr_flow_eyebrow(ui, FLOW_MARK_DIAMOND, "SteamGridDB", theme->info);
+        scr_flow_eyebrow(ui, FLOW_MARK_DIAMOND, NK_UI_STR(SETTINGS_STEAM_ART_SITE), theme->info);
         nk_ui_text_role(ui, FLOW_ID_TITLE, NK_UI_STR(STEAM_ART_TITLE), NK_UI_TYPE_TITLE,
                         theme->paper);
         if (!nk_ui_begin_container(ui, consent_text, &text_box, NULL)) break;

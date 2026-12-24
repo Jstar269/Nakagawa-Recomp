@@ -927,6 +927,7 @@ NkUiTextBackend nk_ui_text_fixed(void);
 #define NK_UI_EN_SETTINGS_DOWNLOAD "Download"
 #define NK_UI_EN_SETTINGS_DOWNLOAD_COVER_ART "Download cover art"
 #define NK_UI_EN_SETTINGS_STEAM_ART "Get Steam artwork from SteamGridDB"
+#define NK_UI_EN_SETTINGS_STEAM_ART_SITE "SteamGridDB"
 #define NK_UI_EN_SETTINGS_STEAM_ART_SENTENCE "Find pictures for games you add to Steam. Needs your own SteamGridDB API key."
 #define NK_UI_EN_SETTINGS_STEAM_ART_LEAD "SteamGridDB is a community site with pictures for Steam games. Nakagawa can search it when you add a game to Steam. It's off unless you turn it on."
 #define NK_UI_EN_SETTINGS_STEAM_ART_DATA_HEADING "What is sent"
