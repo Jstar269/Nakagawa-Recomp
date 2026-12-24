@@ -906,11 +906,11 @@ apply the next time a game starts, so a row's sentence says when only where that
 launcher's card). The sentence is that of the row with focus; a pointer that moves over a row, its name included,
 shows that row's until it leaves or a key or pad press ends its say (`nk_ui_pointer_at`). It changes at once, with no
 animation. The page's own buttons and the tabs say nothing. Under touch, which shows no focus, the line is empty until
-a row is touched and then keeps that row's sentence until the player leaves the page. The line is always as tall as its tallest sentence at the current
-width and text size, so the page never moves when the sentence changes. Each row passes its sentence to `settings_row`
-or `settings_level_row`; `test_settings_main_help` in `tests/native/test_player_screens.c` finds the rows on the laid-out
-page and fails for one with no sentence or with one that is not its control's in the catalog, and for a row the line
-pushes out of view.
+a row is touched and then keeps that row's sentence until the player leaves the page. The line is always as tall as
+its tallest sentence at the current width and text size, so the page never moves when the sentence changes. Each row
+passes its sentence to `settings_row` or `settings_level_row`; `test_settings_main_help` in
+`tests/native/test_player_screens.c` finds the rows on the laid-out page and fails for one with no sentence or with
+one that is not its control's in the catalog, and for a row the line pushes out of view.
 
 Below the cards are DONE (saves and returns to the Library), ONLINE AND DEVELOPER,
 THIRD-PARTY NOTICES and BUILD TOOLS AND CACHE (#1306: the share libraries switch, CLEAR SHARED LIBRARY CACHE and
