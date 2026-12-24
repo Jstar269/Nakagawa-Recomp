@@ -3280,11 +3280,6 @@ static const UnitEntry *tidy_find_entry(const UnitEntries *entries, const char *
                                     unit_compare_entries) : NULL;
 }
 
-static bool tidy_child(const char *relative, const char *name, char child[NK_MAX_PATH]) {
-    int n = snprintf(child, NK_MAX_PATH, "%s/%s", relative, name);
-    return n > 0 && n < NK_MAX_PATH;
-}
-
 /* The entries of a copied save, at <saves>/<relative>, that its old folder doesn't have. Only
    names are compared: a file both have stays, whatever its bytes, for the copy's own check.
    True when there is one; with `apply` they are set aside. */
@@ -3300,7 +3295,7 @@ static bool tidy_copy_strays(MoveTidy *tidy, const char *relative, const char *o
             if (!own) {
                 found = true;
                 if (apply) tidy_set_aside(tidy, relative, entry->name);
-            } else if (entry->is_dir && own->is_dir && tidy_child(relative, entry->name, below) &&
+            } else if (entry->is_dir && own->is_dir && layout_join(relative, entry->name, below) &&
                        layout_join(old, own->name, old_below) &&
                        tidy_copy_strays(tidy, below, old_below, apply)) {
                 found = true;
@@ -3340,27 +3335,27 @@ static const NkMemstickPlanUnit *tidy_staged_unit(const NkMemstickSavePlan *plan
                    unit->decision == NK_MEMSTICK_PLAN_STAGE ? unit : NULL;
 }
 
-/* Memory Stick.moving/<parent>, walked as plan_scan_units walks it. */
-static void tidy_staging(MoveTidy *tidy, const char *parent) {
-    char relative[NK_MAX_PATH], folder[NK_MAX_PATH], below[NK_MAX_PATH];
-    int n = snprintf(relative, sizeof(relative), "%s%s%s", NK_MEMSTICK_STAGING_NAME,
-                     parent[0] ? "/" : "", parent);
-    if (n < 0 || (size_t)n >= sizeof(relative) ||
-        !layout_join(tidy->paths->saves, relative, folder)) return;
+/* The folder `relative` below <saves>, inside Memory Stick.moving, walked as plan_scan_units walks
+   it. `parent` is the same folder as the plan names it, with '/' on every system. */
+static void tidy_staging(MoveTidy *tidy, const char *relative, const char *parent) {
+    char folder[NK_MAX_PATH], below[NK_MAX_PATH], child[NK_MAX_PATH];
+    if (!layout_join(tidy->paths->saves, relative, folder)) return;
     const bool units = ascii_equal_ignoring_case(parent, "PSP/SAVEDATA") ||
                        ascii_equal_ignoring_case(parent, "PSP/GAME");
     UnitEntries entries = {0};
     if (unit_read_entries(folder, &entries)) {
         for (size_t i = 0; i < entries.count; ++i) {
             const UnitEntry *entry = &entries.items[i];
+            const bool named = layout_join(relative, entry->name, below);
             if (entry->is_dir && !units) {
-                if (!parent[0]) tidy_staging(tidy, entry->name);
-                else if (tidy_child(parent, entry->name, below)) tidy_staging(tidy, below);
+                int n = snprintf(child, sizeof(child), "%s%s%s", parent, parent[0] ? "/" : "",
+                                 entry->name);
+                if (named && n > 0 && (size_t)n < sizeof(child)) tidy_staging(tidy, below, child);
                 continue;
             }
             const NkMemstickPlanUnit *unit = tidy_staged_unit(tidy->plan, parent, entry->name);
             if (!unit) tidy_set_aside(tidy, relative, entry->name);
-            else if (entry->is_dir && tidy_child(relative, entry->name, below))
+            else if (entry->is_dir && named)
                 tidy_copy(tidy, unit, below);
         }
     }
@@ -3442,7 +3437,7 @@ static void tidy_leftovers(const MoveTidy *tidy) {
    and what a cut-off copy left behind is cleared. What the plan names is never touched. */
 static void move_tidy(const NkMemstickPaths *paths, const NkMemstickSavePlan *plan) {
     MoveTidy tidy = {paths, plan, ""};
-    tidy_staging(&tidy, "");
+    tidy_staging(&tidy, NK_MEMSTICK_STAGING_NAME, "");
     for (size_t i = 0; i < plan->unit_count; ++i) {
         const NkMemstickPlanUnit *unit = &plan->units[i];
         char output[NK_MAX_PATH];
