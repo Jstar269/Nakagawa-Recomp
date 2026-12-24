@@ -164,7 +164,9 @@ below are the ones this was built and tested with.
   The root build script pins Android Gradle plugin 9.5.3 and its built-in Kotlin support to
   Kotlin Gradle plugin 2.5.0. The dependency constraints cover AGP's transitive tools
   from #3683 on the buildscript and Android lint classpaths.
-- A JDK 17 or later (Android Studio's bundled JBR works).
+- A JDK from 17 to 27, the versions
+  [Gradle 9.9.4 runs on](https://docs.gradle.org/9.9.4/userguide/compatibility.html) (Android
+  Studio's bundled JBR works).
 - Git, for the pinned SDL3 3.4.22 and SDL3_ttf 3.2.2 sources the build fetches into
   `build/android-deps` (the commits hosted CI builds for Linux; `android/app/deps.cmake`), or
   checks there when they are declared ([Dependency sources](#dependency-sources)).
@@ -1216,7 +1218,10 @@ that marks the unpack complete is written last; a failed, skipped or interrupted
 no stamp, so the next start unpacks again. The title
 process never unpacks the toolchain: it sets the variables only when a complete unpack is
 already there. The unpacker takes only folders and regular files, and refuses links, paths that
-leave the folder, damaged headers and archives that end early.
+leave the folder, a name that comes twice, damaged headers, archives that end early and data after
+an archive's end. One archive may hold at most 65,536 files and folders, 256 MiB in one file and
+1 GiB in all (`ToolchainArchive`). Each archive is read through and checked once before anything is
+written.
 
 ## Storage
 
@@ -1239,8 +1244,8 @@ no `font/` (`nk_launch_project_font_root`, #4012), a title started straight thro
 `TitleActivity` gets the same folder, and the title page's font check reads it too, so a game the
 user has not imported their PSP's fonts for draws its text with these stand-ins.
 
-The unpack deletes each bundled folder before it copies the new one, and writes its stamp last,
-so an interrupted one is done again on the next start. It is not atomic: until then a demo
+The unpack deletes its old stamp first, then each bundled folder before it copies the new one, and
+writes its stamp last, so an interrupted one is done again on the next start. It is not atomic: until then a demo
 package can be incomplete, never a mix of two builds. The launcher's check of each package (every
 file it lists, by digest) leaves such a package out of the library and logs which file did not
 match. A `demos/` or `titles/` folder an earlier APK unpacked is deleted when the installed APK
