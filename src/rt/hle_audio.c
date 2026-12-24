@@ -699,6 +699,22 @@ static uint32_t h_AudioOutputPanned(CpuState *s) {
     if (refused) return refused;
     return audio_output_mode(s, A0, A3, (int)(A1 & 0xFFFF), (int)(A2 & 0xFFFF), 0);
 }
+static uint32_t h_AudioChangeChannelConfig(CpuState *s) {
+    (void)s;
+    if (A0 >= 8u) return SCE_AUDIO_ERROR_INVALID_CH;
+    if (!s_audio_ch[A0]) return SCE_AUDIO_ERROR_NOT_INITIALIZED;
+    if (A1 != PSP_AUDIO_FORMAT_STEREO && A1 != PSP_AUDIO_FORMAT_MONO)
+        return SCE_AUDIO_ERROR_INVALID_FORMAT;
+    s_audio_fmt[A0] = (int)A1;
+    return 0;
+}
+static uint32_t h_AudioRestLen(CpuState *s) {
+    (void)s;
+    if (A0 >= 8u) return SCE_AUDIO_ERROR_INVALID_CH;
+    int q = hle_audio_queued((int)A0);
+    return q > 0 ? (uint32_t)q : 0u;
+}
+
 /* sceAudioOneshotOutput(ch, samples, format, leftvol, rightvol, buf): plays one buffer on a channel
  * nobody reserved, and returns the channel at once. PSPAutotests tests/audio/blocking/oneshot.expected
  * at 49ed32cd5890d3817d18d253fa7ea95b7faa8279 (recorded on a PSP; corroborative, not measured by this
@@ -752,21 +768,6 @@ static uint32_t h_AudioOneshotOutput(CpuState *s) {
         done += n;
     }
     return (uint32_t)ch;
-}
-static uint32_t h_AudioChangeChannelConfig(CpuState *s) {
-    (void)s;
-    if (A0 >= 8u) return SCE_AUDIO_ERROR_INVALID_CH;
-    if (!s_audio_ch[A0]) return SCE_AUDIO_ERROR_NOT_INITIALIZED;
-    if (A1 != PSP_AUDIO_FORMAT_STEREO && A1 != PSP_AUDIO_FORMAT_MONO)
-        return SCE_AUDIO_ERROR_INVALID_FORMAT;
-    s_audio_fmt[A0] = (int)A1;
-    return 0;
-}
-static uint32_t h_AudioRestLen(CpuState *s) {
-    (void)s;
-    if (A0 >= 8u) return SCE_AUDIO_ERROR_INVALID_CH;
-    int q = hle_audio_queued((int)A0);
-    return q > 0 ? (uint32_t)q : 0u;
 }
 
 /* Keep the executable audio contract harness on the exact production NID

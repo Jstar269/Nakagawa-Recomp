@@ -87,54 +87,6 @@ static uint32_t h_KernelStdin(CpuState *s) { (void)s; return HLE_STD_HANDLE_STDI
 static uint32_t h_KernelStdout(CpuState *s) { (void)s; return HLE_STD_HANDLE_STDOUT; }
 static uint32_t h_KernelStderr(CpuState *s) { (void)s; return HLE_STD_HANDLE_STDERR; }
 
-static uint32_t h_KernelPrintf(CpuState *s) {
-    char fmt_check[1024];   /* the whole format must be readable, NUL-terminated guest text */
-    if (!guest_cstr(A0, fmt_check, sizeof(fmt_check)))
-        return SCE_KERNEL_ERROR_ILLEGAL_ADDR;
-    /* printf formats its variadic words ($5 onward) and returns the formatted
-     * length. The PSP debug console is the host log here; the guest sees only the
-     * return value. */
-    char line[1024];
-    int written = sr_guest_format_host(s, A0, 5u, line, (int)sizeof(line));
-    nk_guest_log("GAMELOG: %s\n", line);
-    return (uint32_t)written;
-}
-
-/* Positive-capacity termination and the full rendered count follow uOFW
- * f7b0623168842f02cddbdbf9437ac0c2380c51c8, src/kd/sysmem/sysclib.c
- * (prnt/snprintf_char), and PPSSPP cdf563b85c42c275ec2835a0883f48d63a9c9406,
- * Core/HLE/sceKernelInterrupt.cpp (sysclib_snprintf). Reference-derived, not
- * PSP-measured. Zero capacity is outside this model: uOFW's callback can
- * still write a terminator, so do not assume C99 zero-capacity behavior. */
-static uint32_t h_SysclibSnprintf(CpuState *s) {
-    uint32_t capacity = A1;
-    if (!capacity)
-        return hle_unmodelled_stop("SysclibForKernel_snprintf", "zero capacity");
-    if (!A0 || !sr_guest_span_writable_any_view(A0, capacity))
-        return hle_unmodelled_stop("SysclibForKernel_snprintf", "unwritable destination span");
-    char fmt_check[1024];
-    if (!guest_cstr(A2, fmt_check, sizeof(fmt_check)))
-        return hle_unmodelled_stop("SysclibForKernel_snprintf", "unreadable or oversized format");
-
-    /* Stage the result so rejected formats or arguments never write guest memory. */
-    char result[SR_SYSCLIB_SNPRINTF_LIMIT + 1];
-    int cap = (capacity < sizeof(result)) ? (int)capacity : (int)sizeof(result);
-    int written = sr_guest_format_sysclib_snprintf(s, A2, result, cap);
-    if (written < 0)
-        return hle_unmodelled_stop("SysclibForKernel_snprintf",
-                                   "unsupported format, argument or output length");
-    uint32_t size = (written < cap) ? (uint32_t)written + 1u : (uint32_t)cap;
-    if (!sr_guest_copy_out(A0, result, size))
-        return hle_unmodelled_stop("SysclibForKernel_snprintf", "unwritable output span");
-    if (g_sr_heap_watch) sr_heap_note_bulk_write(A0, size, 0u);
-    static int noted;
-    if (!noted) {
-        noted = 1;
-        fprintf(stderr, "HLE: reference-derived, not PSP-measured: SysclibForKernel_snprintf\n");
-    }
-    return (uint32_t)written;
-}
-
 /* sceKernelUtilsMt19937Init(ctx, seed) and sceKernelUtilsMt19937UInt(ctx): the MT19937 generator,
  * project-authored from Matsumoto and Nishimura, "Mersenne Twister" (ACM TOMACS 8(1), 1998), and the
  * initialization of their 2002 revision, which C++ std::mt19937 specifies too. The guest owns the
@@ -181,6 +133,54 @@ static uint32_t h_KernelUtilsMt19937UInt(CpuState *s) {
     y ^= (y << 7) & 0x9d2c5680u;
     y ^= (y << 15) & 0xefc60000u;
     return y ^ (y >> 18);
+}
+
+static uint32_t h_KernelPrintf(CpuState *s) {
+    char fmt_check[1024];   /* the whole format must be readable, NUL-terminated guest text */
+    if (!guest_cstr(A0, fmt_check, sizeof(fmt_check)))
+        return SCE_KERNEL_ERROR_ILLEGAL_ADDR;
+    /* printf formats its variadic words ($5 onward) and returns the formatted
+     * length. The PSP debug console is the host log here; the guest sees only the
+     * return value. */
+    char line[1024];
+    int written = sr_guest_format_host(s, A0, 5u, line, (int)sizeof(line));
+    nk_guest_log("GAMELOG: %s\n", line);
+    return (uint32_t)written;
+}
+
+/* Positive-capacity termination and the full rendered count follow uOFW
+ * f7b0623168842f02cddbdbf9437ac0c2380c51c8, src/kd/sysmem/sysclib.c
+ * (prnt/snprintf_char), and PPSSPP cdf563b85c42c275ec2835a0883f48d63a9c9406,
+ * Core/HLE/sceKernelInterrupt.cpp (sysclib_snprintf). Reference-derived, not
+ * PSP-measured. Zero capacity is outside this model: uOFW's callback can
+ * still write a terminator, so do not assume C99 zero-capacity behavior. */
+static uint32_t h_SysclibSnprintf(CpuState *s) {
+    uint32_t capacity = A1;
+    if (!capacity)
+        return hle_unmodelled_stop("SysclibForKernel_snprintf", "zero capacity");
+    if (!A0 || !sr_guest_span_writable_any_view(A0, capacity))
+        return hle_unmodelled_stop("SysclibForKernel_snprintf", "unwritable destination span");
+    char fmt_check[1024];
+    if (!guest_cstr(A2, fmt_check, sizeof(fmt_check)))
+        return hle_unmodelled_stop("SysclibForKernel_snprintf", "unreadable or oversized format");
+
+    /* Stage the result so rejected formats or arguments never write guest memory. */
+    char result[SR_SYSCLIB_SNPRINTF_LIMIT + 1];
+    int cap = (capacity < sizeof(result)) ? (int)capacity : (int)sizeof(result);
+    int written = sr_guest_format_sysclib_snprintf(s, A2, result, cap);
+    if (written < 0)
+        return hle_unmodelled_stop("SysclibForKernel_snprintf",
+                                   "unsupported format, argument or output length");
+    uint32_t size = (written < cap) ? (uint32_t)written + 1u : (uint32_t)cap;
+    if (!sr_guest_copy_out(A0, result, size))
+        return hle_unmodelled_stop("SysclibForKernel_snprintf", "unwritable output span");
+    if (g_sr_heap_watch) sr_heap_note_bulk_write(A0, size, 0u);
+    static int noted;
+    if (!noted) {
+        noted = 1;
+        fprintf(stderr, "HLE: reference-derived, not PSP-measured: SysclibForKernel_snprintf\n");
+    }
+    return (uint32_t)written;
 }
 
 /* General-purpose I/O pins (TD-24 batch 4). sceKernelSetGPO stores the
