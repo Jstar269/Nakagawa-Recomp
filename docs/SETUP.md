@@ -1,6 +1,6 @@
 # Setup: requirements, install and build
 
-> **Which version is this?** These pages describe the development version (`main`), so a feature described here may be newer than the latest release. To read the pages as they were at a release, pick that release's tag in the branch menu on GitHub, for example [`v0.0.4`](https://github.com/Jstar269/Nakagawa-Recomp/tree/v0.0.4/docs).
+> **Which version is this?** These pages describe the development version (`main`), so a feature described here may be newer than the latest release. To read the pages as they were at a release, pick that release's tag in the branch menu on GitHub, for example [`v0.1.0`](https://github.com/Jstar269/Nakagawa-Recomp/tree/v0.1.0/docs).
 
 Windows 11 x64 remains the supported desktop baseline. A Linux x64 archive is Experimental
 ([install it](#linux-x64-archive-experimental)). To play a game you own, start with
@@ -223,10 +223,10 @@ In short: 8 GB of RAM is the minimum and 16 GB is recommended. The details below
   the cache in `~/.cache/nakagawa-recomp` and the logs in `~/.local/state/nakagawa-recomp/logs` (or under
   `$XDG_CACHE_HOME` and `$XDG_STATE_HOME`); an XDG variable that is not an absolute path is ignored, as
   the XDG specification says. Without `HOME` (or an absolute `$XDG_DATA_HOME`) there is no data folder,
-  and the Python tools stop with `DATA_DIR_UNAVAILABLE`. On `main`, desktop games launched from packages
+  and the Python tools stop with `DATA_DIR_UNAVAILABLE`. Desktop games launched from packages
   normally use one shared Memory Stick in the active profile's `saves` folder:
   [Your saves: the shared Memory Stick](#your-saves-the-shared-memory-stick).
-  The v0.0.4 player keeps each game's saves in its own `saves/<DISC_ID>` folder.
+  v0.0.4 and older keep each game's saves in its own `saves/<DISC_ID>` folder.
 - **If you used an earlier Linux or macOS build.** While any of its folders exists, Nakagawa keeps
   using it, even an empty one: on Linux `~/.local/share/nakagawa-recomp` (or
   `$XDG_DATA_HOME/nakagawa-recomp`), its `saves` folder, and `~/.config/nakagawa-recomp` (or
@@ -407,7 +407,7 @@ when the lock can be handed to the game's process.
 ## Install, update and uninstall (Windows)
 
 Nakagawa is a portable ZIP ([#324](https://github.com/Jstar269/nakagawa-recomp/issues/324)), and a release can also
-carry a per-user installer, [`Setup.exe`](#windows-installer-setupexe); v0.0.4, like v0.0.3, is the ZIP only. In a normal install the unpacked folder, or the installed
+carry a per-user installer, [`Setup.exe`](#windows-installer-setupexe). v0.1.0 has both; v0.0.3 and v0.0.4 are the ZIP only. In a normal install the unpacked folder, or the installed
 program, holds nothing you create, so installing and removing it never touches your games or saves.
 [Portable mode](#portable-mode-portabletxt) is the exception: there your library, saves and settings are in the
 `data` folder beside `nakagawa_player.exe`, so deleting the program folder deletes them. Copy that `data` folder
@@ -464,8 +464,7 @@ picture cannot be written after the list changed, the list is put back and the f
 put back, its saved copy is kept and named. Nakagawa never removes a shortcut or the pictures it copied.
 
 **Update.** A copy installed with `Setup.exe` updates by running the next release's Setup (see [below](#windows-installer-setupexe)). For a ZIP copy, **CHECK FOR UPDATES** only looks for a newer release. A build that carries an update-signing key ([`RELEASE_SIGNING.md`](RELEASE_SIGNING.md)) can then download its ZIP and install it, two more clicks; installing unpacks the verified ZIP into a new folder next to the running one and leaves the old
-one. No release and no build of `main` carries that key yet, so the player doesn't download updates itself and
-links to the release page. Unpack the new ZIP into a new folder. A separate ZIP folder still uses the same
+one. Players through v0.0.4 lack the key. Download v0.1.0 by hand from the release page. Unpack the new ZIP into a new folder. A separate ZIP folder still uses the same
 default profile.
 Back up the active profile before starting the new version. For a portable profile, follow the
 [copy and verification steps below](#portable-mode-portabletxt). If you already use `--user-data-root=<folder>`,
@@ -1270,7 +1269,7 @@ can find the file on case-sensitive systems. Experimental entries require the ma
 
 A release can also carry `nakagawa-recomp-<version>-windows-x64-setup.exe`
 ([#2208](https://github.com/Jstar269/nakagawa-recomp/issues/2208)), a per-user installer with the same files as the
-ZIP. v0.0.3 and v0.0.4 do not carry it. It needs no administrator and installs to `%LOCALAPPDATA%\Programs\Nakagawa Recomp` (you can choose another
+ZIP. v0.1.0 carries it; v0.0.3 and v0.0.4 do not. It needs no administrator and installs to `%LOCALAPPDATA%\Programs\Nakagawa Recomp` (you can choose another
 folder). It adds a Start-menu entry and, if you tick it, a Desktop one, both with the player's taskbar identity, and
 an entry under Apps & features. It makes no network call.
 
@@ -1541,8 +1540,8 @@ To verify that system fonts are in place:
 
 ## 3. Build
 
-**Quick start.** A checkout of `main` is the development version, toward v0.1.0. To build the released version, check out the
-`v0.0.4` tag, whose player calls itself `0.0.4`.
+**Quick start.** A checkout of `main` is the development version. To build the released version, check out the
+`v0.1.0` tag, whose player calls itself `0.1.0`.
 
 1. Get the source and build the player from its folder:
    `git clone https://github.com/Jstar269/Nakagawa-Recomp.git`, then `cd Nakagawa-Recomp`, then
@@ -1644,11 +1643,11 @@ output directory contains spaces, the route builds in a Make-safe workspace—re
 the finished package to the destination. If neither fallback is available, or if the path contains
 characters that Make recipes cannot quote, the route stops with the named `PACKAGE_UNSUPPORTED_PATH`
 boundary.
-An enhancement data root is read in place rather than copied. When its path has a space or another
-character Make cannot take, the route uses its 8.3 short form on Windows, and stops with
-`PACKAGE_UNSUPPORTED_PATH` naming the data root when no short form exists (a volume with 8.3 names
-turned off, or any other platform). `NK_BUILD_ROOT` does not help there; move the data root to a
-location without such characters.
+An enhancement data root is read in place rather than copied. When its path has a space, the route uses
+its 8.3 short form on Windows. A letter or another character Make cannot take gives it a plain name there,
+as for the other folders. The route stops with `PACKAGE_UNSUPPORTED_PATH` naming the data root when a spaced
+path has no short form (a volume with 8.3 names turned off), and on any other platform. `NK_BUILD_ROOT` does
+not help there; move the data root to a location without such characters.
 On Windows, a folder with a letter outside plain ASCII, or with an apostrophe, a bracket or another character Make
 or cmd.exe takes for something else, gets a plain name for the build: `José`, `O'Brien` or `Łukasz`, for example
 ([#5618](https://github.com/Jstar269/Nakagawa-Recomp/issues/5618)). That is its 8.3 short name where it is plain,

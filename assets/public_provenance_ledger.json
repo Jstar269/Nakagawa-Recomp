@@ -1312,6 +1312,28 @@
       }
     },
     {
+      "path": "assets/update_signing_key.pub",
+      "classification": "project_authored_attested",
+      "evidence": {
+        "source": "docs/provenance/IMPLEMENTATION_PROVENANCE.json",
+        "record_id": "update_signing_keys_20261224",
+        "evidence_tier": "S",
+        "authorship": "project-authored-independent record",
+        "upstream_attribution": null
+      }
+    },
+    {
+      "path": "assets/update_signing_key_pq.pub",
+      "classification": "project_authored_attested",
+      "evidence": {
+        "source": "docs/provenance/IMPLEMENTATION_PROVENANCE.json",
+        "record_id": "update_signing_keys_20261224",
+        "evidence_tier": "S",
+        "authorship": "project-authored-independent record",
+        "upstream_attribution": null
+      }
+    },
+    {
       "path": "assets/upstream/innosetup.lock.json",
       "classification": "reviewed_configuration",
       "evidence": {
