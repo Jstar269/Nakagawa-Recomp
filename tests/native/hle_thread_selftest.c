@@ -21735,6 +21735,7 @@ static void test_dialog_draw_failure_releases_pad_and_pause(void) {
 
 #ifdef SR_GUI_DIALOG_RENDER_SELFTEST
 int gui_dialog_render_test_start(const NkUiTextBackend *text);
+int gui_dialog_render_test_restart(const NkUiTextBackend *text);
 void gui_dialog_render_test_keys(void);
 void gui_dialog_render_test_stop(void);
 void ace_ui_test_scrim_only(int enabled);
@@ -21856,7 +21857,9 @@ static int test_dialog_renderer(const char *which) {
     const int terminal_present = strcmp(which, "terminal-present") == 0;
     const int terminal_submit = strcmp(which, "terminal-submit") == 0;
     const int terminal = terminal_present || terminal_submit;
-    const int recover = strcmp(which, "recover") == 0;
+    /* A lost graphics device keeps the dialog waiting: the graphics are made again under it (#5857). */
+    const int lost = strcmp(which, "device-lost") == 0;
+    const int recover = lost || strcmp(which, "recover") == 0;
     const int deletes = recover || strcmp(which, "success") == 0;
     if (!scrim_only && !no_glyphs && !partial_glyphs && !terminal && !deletes) return 2;
     if (!sdl3vk_init("Synthetic utility dialog")) {
@@ -21902,12 +21905,19 @@ static int test_dialog_renderer(const char *which) {
     expect(osk_latched_buttons(&cpu) == 0u, "renderer dialog: open confirmation owns the pad");
 
     ace_ui_test_scrim_only(scrim_only);
-    if (recover) sdl3vk_present_fault_inject(VK_ERROR_OUT_OF_DATE_KHR);
-    if (terminal_present) sdl3vk_present_fault_inject(VK_ERROR_DEVICE_LOST);
+    if (recover) sdl3vk_present_fault_inject(lost ? VK_ERROR_DEVICE_LOST : VK_ERROR_OUT_OF_DATE_KHR);
+    if (terminal_present) sdl3vk_present_fault_inject(-9999);   /* a result the presenter cannot place */
     if (terminal_submit) sdl3vk_dialog_test_fail_submit();
     expect(sdl3vk_present_rgba(pixels) == (terminal || recover ? -1 : 1),
            "renderer dialog: real presenter reports the requested case");
-    expect(sdl3vk_renderer_terminal() == terminal, "renderer dialog: renderer terminal verdict");
+    expect(sdl3vk_renderer_terminal() == (terminal || lost), "renderer dialog: renderer terminal verdict");
+    if (lost) {
+        expect(sdl3vk_device_lost() && sr_dialog_ui_active() && !sr_dialog_ui_draw_failed() &&
+                   gui_pause_busy_reason() == SR_PAUSE_REFUSED_DIALOG,
+               "renderer dialog: a lost device leaves the confirmation open");
+        expect(gui_dialog_render_test_restart(&text) == 1 && !sdl3vk_renderer_terminal(),
+               "renderer dialog: the graphics are made again under the confirmation");
+    }
 
     /* The events are dispatched after present as in the game window. */
     dialog_render_key(SDLK_LEFT);

@@ -580,6 +580,22 @@ class GePresentFlightTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("MATCH: 2 events aligned by sequence", result.stdout)
 
+    def test_a_lost_graphics_device_is_a_present_event(self):
+        """Kind 32 (#5857): valid in the present class, refused in another, and named in a report."""
+        baseline = self._display_bundle()
+        baseline["events"].append(event(3, "present", kind=32, arg0=1, arg1=0, version=4))
+        baseline["recorder"]["recorded"] = 3
+        baseline["terminal"]["sequence"] = 3
+        flight_diff.validate_bundle(baseline)
+        candidate = copy.deepcopy(baseline)
+        candidate["events"][2]["arg1"] = 1
+        result = self._run_cli(baseline, candidate)
+        self.assertEqual(result.returncode, flight_diff.EXIT_DIVERGENCE, result.stdout + result.stderr)
+        self.assertIn("graphics-lost (32)", result.stdout)
+        baseline["events"][2]["class"] = "ge"
+        with self.assertRaises(flight_diff.FlightDiffError):
+            flight_diff.validate_bundle(baseline)
+
     def test_first_ge_draw_count_divergence_names_event_and_field(self):
         baseline = self._display_bundle()
         candidate = copy.deepcopy(baseline)

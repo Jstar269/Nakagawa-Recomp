@@ -374,7 +374,7 @@ void sdl3vk_present_fault_inject(int vk_result) {
 #ifdef SR_GUI_DIALOG_RENDER_SELFTEST
 void sdl3vk_dialog_test_fail_submit(void) {
     s_pstep_fault = PSTEP_SUBMIT;
-    s_pstep_fault_result = VK_ERROR_DEVICE_LOST;
+    s_pstep_fault_result = VK_ERROR_OUT_OF_DEVICE_MEMORY;   /* terminal for good, as no restart answers it */
 }
 #endif
 
@@ -2028,8 +2028,13 @@ static void sdl3vk_set_app_identity(void) {
         fprintf(stderr, "sdl3vk: SDL app metadata could not be set: %s\n", SDL_GetError());
 }
 
-/* Set while sdl3vk_device_restart makes the graphics again for a window already open. */
+/* Set while sdl3vk_device_restart makes the graphics again for a window already open. A driver on
+ * its way back can be missing from the list while a slower graphics card, or a software one, is
+ * there already: for the first tries (s_restart_card_waits) a card of a lower kind than the one the
+ * run had (s_card_rank, a device_type_rank) is not taken. */
 static int s_restarting = 0;
+static int s_restart_card_waits = 0;
+static int s_card_rank = -1;
 
 /* Everything of the presenter that is Vulkan's, for the window already open: the instance, the
  * surface, the graphics card picked among those there now, the device, the frame ring and the
@@ -2140,6 +2145,10 @@ static int vulkan_start(void) {
             s_pdev = cand[pick]; s_qfam = cand_qfam[pick];
             fprintf(stderr, "sdl3vk: device %d of %u presentable: %s\n", pick + 1, nc,
                     device_type_name(cand_type[pick]));
+            const int rank = device_type_rank(cand_type[pick]);
+            INIT_OK(!s_restart_card_waits || rank <= s_card_rank,
+                    "sdl3vk: the graphics card of before is not back yet\n");
+            s_card_rank = rank;
         }
     }
     INIT_OK(s_pdev != VK_NULL_HANDLE, "sdl3vk: no usable Vulkan device\n");
@@ -4824,7 +4833,7 @@ static int present_common(VkImage src, int srcw, int srch, const uint32_t *uploa
     const int movie = s_present_movie;   /* for this present only, whatever happens to it */
     s_present_movie = 0;
     if (s_renderer_terminal) {
-        if (s_ui_done) s_ui_done(0, 1);
+        if (s_ui_done) s_ui_done(0, !s_device_lost);
         sr_capture_fail("renderer is terminal");
         return -1;
     }
@@ -5319,7 +5328,8 @@ static int present_common(VkImage src, int srcw, int srch, const uint32_t *uploa
             sr_capture_publish_recorded(s_cap.map, s_cap_w * 4u, s_cap_order);
     }
     if (pass_ran && s_show_done) s_show_done(1, pass_submission);
-    if ((ui_ran || s_renderer_terminal) && s_ui_done) s_ui_done(1, s_renderer_terminal);
+    if ((ui_ran || s_renderer_terminal) && s_ui_done)
+        s_ui_done(1, s_renderer_terminal && !s_device_lost);
     return 1;
 
 display_busy:
@@ -5343,7 +5353,8 @@ fail:
         terminal_line("sdl3vk: %s; the renderer is terminal\n", why ? why : "present failed");
     sr_capture_fail(why);
     if (pass_ran && s_show_done) s_show_done(-1, pass_submission);
-    if ((ui_ran || s_renderer_terminal) && s_ui_done) s_ui_done(0, s_renderer_terminal);
+    if ((ui_ran || s_renderer_terminal) && s_ui_done)
+        s_ui_done(0, s_renderer_terminal && !s_device_lost);
     return -1;
 fail_quit:
     sr_capture_fail(why);
@@ -6637,6 +6648,7 @@ static void vulkan_stop(void) {
  * RESTART_TRIES in all. The count starts over only after the graphics worked for RESTART_PROVEN_NS,
  * so a driver that loses the device again at once (a draw of ours it cannot do) ends the tries. */
 #define RESTART_TRIES 10u
+#define RESTART_CARD_WAITS 5u      /* tries that only take a card as good as the one before */
 #define RESTART_INTERVAL_NS UINT64_C(1000000000)
 #define RESTART_PROVEN_NS UINT64_C(30000000000)
 static unsigned s_restart_tries = 0;        /* since the graphics last proved themselves */
@@ -6697,9 +6709,10 @@ static void restart_on_this_stack(void *arg) {
         s_swapchain_resize_pending = 0;
         s_last_work = NULL;
         s_restarting = 1;
+        s_restart_card_waits = s_restart_tries <= RESTART_CARD_WAITS;
         if (s_restart_fail_tries) { s_restart_fail_tries--; s_init_steps = 0; s_init_fault_step = 1; }
         const int started = vulkan_start();
-        s_restarting = 0;
+        s_restarting = s_restart_card_waits = 0;
         if (started && call->users->make() && !s_renderer_terminal) {
             s_restart_done_ns = SDL_GetTicksNS();
             fprintf(stderr, "sdl3vk: the graphics were restarted in %llu ms (try %u of %u)\n",

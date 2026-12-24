@@ -4086,6 +4086,21 @@ static int sdl3vk_restart_selftest(void) {
         }
         s_restart_interval_ns = 0;
     }
+    /* The card of before is not back, and a slower kind is there: it is taken after five tries. */
+    if (ok) {
+        const int rank = s_card_rank;
+        s_restart_tries = 0;
+        s_card_rank = -1;   /* better than any card */
+        sdl3vk_present_fault_inject(VK_ERROR_DEVICE_LOST);
+        (void)sdl3vk_present_rgba(px);
+        const int back = sdl3vk_device_restart(&k_restart_test_users);
+        if (back != 1 || s_restart_tries != RESTART_CARD_WAITS + 1u || s_card_rank != rank ||
+            restart_test_picture(px) != want) {
+            fprintf(stderr, "restart: only a slower card: restart=%d tries=%u (want %u)\n", back,
+                    s_restart_tries, RESTART_CARD_WAITS + 1u);
+            ok = 0;
+        }
+    }
     /* For ever: no driver comes back, or every new device is lost at once. The tries end, the
      * renderer is terminal for good, and nothing of it is left. */
     for (int c = 0; ok && c < 2; c++) {

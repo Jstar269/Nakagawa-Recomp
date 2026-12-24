@@ -115,6 +115,9 @@ static int      s_on = 0;
 static int      s_sdl3 = 0;            /* SDL3+Vulkan presenter active (src/rt/gpu_sdl3vk) */
 static AceBetween *s_ace_smooth;       /* Ace Mode's in-between frames, when smooth motion is on */
 static Fsr1Pass *s_fsr1;               /* the presentation upscaler, when SR_PRESENT_UPSCALE=fsr1 */
+#ifndef SR_GUI_PRESENT_SELFTEST
+static int s_gpu_ge_up;                /* the GE's Vulkan renderer runs (gegpu_init) */
+#endif
 static Fsr1Pass *s_fsr1_rec;           /* its own instance for the recording (#2138), made at the
                                           first recorded present */
 static int s_fsr1_rec_failed;          /* that instance could not be made: said once, not retried */
@@ -1920,6 +1923,9 @@ static void gui_ace_ui_done(int presented, int terminal) {
 #endif /* SR_SDL3VK */
 
 #ifdef SR_SDL3VK
+/* The renderer can show no more frames, and no restart of the graphics will change that. */
+static int gui_renderer_ended(void) { return sdl3vk_renderer_terminal() && !sdl3vk_device_lost(); }
+
 #ifndef SR_GUI_PRESENT_SELFTEST
 static void gui_ace_ui_off(const char *why) {
     char reason[200];
@@ -1935,32 +1941,36 @@ static const char *gui_ui_root(char *out, size_t cap) {
     return nk_platform_env_utf8("SR_UI_ROOT", out, cap) == 1 ? out : NULL;
 }
 
-/* The UI's fonts and renderer, and its pass registered with the presenter: 1, or 0 with the
- * reason. Shared by an Ace run's UI and the render notice (#2151); it confirms no Ace feature. */
-static int gui_ui_create(char *error, size_t error_size) {
+/* The UI's renderer on the presenter's device, with the fonts already loaded: 1, or 0 with the
+ * reason. */
+static int gui_ui_renderer_make(char *error, size_t error_size) {
     Sdl3VkInfo vi;
-    char ui_root[1024];
     memset(&vi, 0, sizeof(vi));
     if (!sdl3vk_get_vk(&vi) || !vi.get_instance_proc_addr) {
         snprintf(error, error_size, "no Vulkan device");
         return 0;
     }
+    AceUiInit init;
+    memset(&init, 0, sizeof(init));
+    init.get_instance_proc_addr = (PFN_vkGetInstanceProcAddr)vi.get_instance_proc_addr;
+    init.instance = (VkInstance)vi.instance;
+    init.physical_device = (VkPhysicalDevice)vi.physical;
+    init.device = (VkDevice)vi.device;
+    init.queue = (VkQueue)vi.queue;
+    init.queue_family = vi.queue_family;
+    init.frames_in_flight = SDL3VK_PRESENT_FRAMES;   /* the pass checks every slot */
+    init.text = nk_overlay_fonts_text(s_ace_fonts);
+    s_ace_ui = ace_ui_create(&init, error, error_size);
+    return s_ace_ui != NULL;
+}
+
+/* The UI's fonts and renderer, and its pass registered with the presenter: 1, or 0 with the
+ * reason. Shared by an Ace run's UI and the render notice (#2151); it confirms no Ace feature. */
+static int gui_ui_create(char *error, size_t error_size) {
+    char ui_root[1024];
     s_ace_fonts = nk_overlay_fonts_create(gui_ui_root(ui_root, sizeof(ui_root)), error,
                                           error_size);
-    if (s_ace_fonts) {
-        AceUiInit init;
-        memset(&init, 0, sizeof(init));
-        init.get_instance_proc_addr = (PFN_vkGetInstanceProcAddr)vi.get_instance_proc_addr;
-        init.instance = (VkInstance)vi.instance;
-        init.physical_device = (VkPhysicalDevice)vi.physical;
-        init.device = (VkDevice)vi.device;
-        init.queue = (VkQueue)vi.queue;
-        init.queue_family = vi.queue_family;
-        init.frames_in_flight = SDL3VK_PRESENT_FRAMES;   /* the pass checks every slot */
-        init.text = nk_overlay_fonts_text(s_ace_fonts);
-        s_ace_ui = ace_ui_create(&init, error, error_size);
-    }
-    if (!s_ace_ui) {
+    if (!s_ace_fonts || !gui_ui_renderer_make(error, error_size)) {
         nk_overlay_fonts_destroy(s_ace_fonts);
         s_ace_fonts = NULL;
         if (!error[0]) snprintf(error, error_size, "unknown");
@@ -2589,6 +2599,7 @@ void gui_init(const char *title) {
                     bool gpu_ge_started = false;
                     if (gpu_ge_asked) {
                         gpu_ge_started = gegpu_init() != 0;
+                        s_gpu_ge_up = gpu_ge_started;
                         if (!gpu_ge_started)
                             fprintf(stderr, "gui_init: GPU GE init failed; software GE active\n");
                     }
@@ -2743,6 +2754,15 @@ void gui_init(const char *title) {
 }
 
 int gui_on(void) { return s_on; }
+unsigned gui_graphics_losses(const char **last) {
+#ifdef SR_SDL3VK
+    if (last) *last = sdl3vk_device_loss_text();
+    return sdl3vk_device_losses();
+#else
+    if (last) *last = "";
+    return 0u;
+#endif
+}
 int gui_display_refused(void) {
 #ifdef SR_SDL3VK
     return s_display_refused;
@@ -2934,6 +2954,9 @@ int gui_quit_requested(void) {
 }
 #endif /* SR_GUI_INPUT_PATH */
 
+#if defined(SR_SDL3VK) && !defined(SR_GUI_DIALOG_RENDER_SELFTEST)
+static void gui_renderer_lost_check(void);
+#endif
 #ifndef SR_GUI_PRESENT_SELFTEST
 static int s_quit_stop_reported;
 
@@ -2962,6 +2985,7 @@ void gui_pump(void) {
         }
         if (!sdl3vk_poll()) gui_quit_request();
         sync_sdl_input();
+        gui_renderer_lost_check();   /* a loss the GE met is answered before anything is drawn again */
         return;
     }
 #endif
@@ -3020,11 +3044,9 @@ static int display_cpu_source_current(uint32_t fbaddr, int fmt, uint32_t stride)
 }
 
 #if defined(SR_SDL3VK) && !defined(SR_GUI_DIALOG_RENDER_SELFTEST)
-static void gui_renderer_lost_check(void);
-
 /* gui_present's end with the SDL3 presenter, after whichever present ran (the GPU's, the CPU's
- * or none): Ace's pacing step, the render-fallback window, and the stop of a renderer that has
- * turned terminal (#3741). One step, so the selftest runs the code every flip ends with. */
+ * or none): Ace's pacing step, the render-fallback window, and the restart of lost graphics (#5857)
+ * or the stop of a renderer that has turned terminal (#3741). One step, so the selftest runs the code every flip ends with. */
 static void gui_present_end(int accepted, int display_busy) {
     gui_ace_presented(accepted, display_busy);
     gui_render_fallback_presented(accepted);
@@ -3041,6 +3063,7 @@ static void gui_present_end(int accepted, int display_busy) {
  * ace_smooth_vblank says no. */
 void gui_ace_vblank(uint32_t vcount) {
 #ifdef SR_SDL3VK
+    gui_renderer_lost_check();   /* a loss since the last present: the held frame went with it */
     if (!ace_smooth_vblank(vcount)) return;
     if (sr_osk_overlay_active()) gui_claim_keyboard();
     if (!s_ace_smooth || s_quit_requested || !s_on || !s_sdl3 || s_offscreen ||
@@ -3110,6 +3133,9 @@ int gui_present(uint32_t fbaddr, int fmt, uint32_t stride) {
     int gpu_action = GUI_GPU_TRY_CPU;   /* what the GPU present did */
     int cpu_result = GUI_CPU_NOT_RUN;   /* what the CPU present returned, when one ran */
     if (s_sdl3) {
+        /* Graphics lost since the last present (while the GE drew) are made again first. */
+        gui_renderer_lost_check();
+        if (s_quit_requested) return 0;
         gui_host_toast_poll(); /* the toast's message and badge, outside the UI pass */
         /* 1. GPU VRAM image fast path: any frame the GPU rasterizer produced is presented
          *    directly from its Vulkan image. GEGPU_PRESENT_SHOWN skips the CPU path;
@@ -3939,7 +3965,16 @@ SrPauseFrame gui_pause_frame(void) {
     if (nk_overlay_host_due(s_pause_host, (double)now / 1e9)) s_pause_dirty = 1;
 
     int w = 0, h = 0, rgba = 0;
-    const int extent = sdl3vk_overlay_extent(&w, &h, &rgba);
+    int extent = sdl3vk_overlay_extent(&w, &h, &rgba);
+    if (extent < 0 && sdl3vk_device_lost()) {
+        /* The graphics restarted under the menu (#5857): it stays open and is drawn again whole. */
+        gui_renderer_lost_check();
+        if (s_quit_requested) return gui_pause_quit();
+        s_pause_dirty = 1;
+        s_pause_base_dirty = 1;
+        s_pause_stats.last_present_ns = 0;
+        extent = sdl3vk_overlay_extent(&w, &h, &rgba);
+    }
     /* A terminal renderer (a lost window surface that could not be replaced, #360) ends the
      * pause as a failed overlay present below does: the game meets the same terminal renderer. */
     if (extent < 0) return SR_PAUSE_FRAME_RESUME;
@@ -4002,7 +4037,7 @@ SrPauseFrame gui_pause_frame(void) {
     } else if (presented < 0) {
         /* A renderer that can no longer present cannot show the overlay; the game goes on
          * and meets the same terminal renderer it would have met without a pause. */
-        if (sdl3vk_renderer_terminal()) return SR_PAUSE_FRAME_RESUME;
+        if (gui_renderer_ended()) return SR_PAUSE_FRAME_RESUME;
         s_pause_dirty = 1;
     }
     return SR_PAUSE_FRAME_CONTINUE;
@@ -4060,6 +4095,7 @@ static void gui_release_presenter(void) {
         gui_ace_ui_release();
 #endif
         gegpu_shutdown();
+        s_gpu_ge_up = 0;
         sdl3vk_shutdown();
         s_sdl3 = 0;
     }
@@ -4080,7 +4116,7 @@ int gui_pause_busy_reason(void) {
     if (sr_osk_overlay_active()) return SR_PAUSE_REFUSED_KEYBOARD;
     if (sr_dialog_ui_active()) return SR_PAUSE_REFUSED_DIALOG;   /* Esc answers the dialog instead */
 #ifdef SR_SDL3VK
-    if (s_sdl3 && sdl3vk_renderer_terminal()) return SR_PAUSE_REFUSED_STOPPING;
+    if (s_sdl3 && gui_renderer_ended()) return SR_PAUSE_REFUSED_STOPPING;
 #endif
     return 0;
 }
@@ -4105,8 +4141,8 @@ static int gui_dialog_automation(void) {
 }
 
 #if defined(SR_SDL3VK) && !defined(SR_GUI_DIALOG_RENDER_SELFTEST)
-/* A renderer that has turned terminal (sdl3vk_renderer_terminal: the graphics device was lost,
- * or presenting could not be recovered) never shows another frame, so the game would go on
+/* A renderer that has turned terminal (sdl3vk_renderer_terminal: the graphics device was lost and
+ * could not be made again, or presenting could not be recovered) never shows another frame, so the game would go on
  * running behind a frozen picture (#3741). The first present that finds it so makes it a named
  * stop: one RENDERER_LOST line, the stop event the player names the run's end by
  * (player_read_semantic_stop; written with no t_ns, the shape that reader accepts), and then the
@@ -4145,8 +4181,89 @@ static void gui_display_unsupported_line(int at_start, int unsettled) {
                    GUI_DISPLAY_UNSUPPORTED_BOUNDARY);
 }
 
+/* ---- the graphics restarted under a running game (#5857) ----
+ * The device was lost: a driver update, a driver that crashed, a graphics card gone. Everything
+ * drawn with it is made again, and the game goes on. */
+#ifdef SR_GUI_PRESENT_SELFTEST
+static int gui_graphics_make_again(void);   /* with the other stubs, below */
+#else
+/* Every user of the presenter's device gives its objects back, in reverse of gui_init: the
+ * upscalers, smooth motion, the in-game UI, the GE. What is the host's (the settings, the fonts, an
+ * open dialog, the toast) stays. */
+static void gui_graphics_release(void) {
+    gui_upscale_release();
+    if (s_ace_smooth) {
+        /* The frames smooth motion held are gone: none is owed to the next VBLANK. */
+        ace_smooth_held_missed(0);
+        ace_smooth_untake();
+        s_ace_held_keyboard = s_ace_recorded_keyboard = NULL;
+    }
+    gui_ace_smooth_release();
+    ace_ui_destroy(s_ace_ui);
+    s_ace_ui = NULL;
+    s_ui_dialog_asked = s_ui_dialog_drawn = 0;
+    s_memory_notice.drawn = 0;
+    gegpu_shutdown();
+}
+
+/* The same on the new device. The GE and the in-game UI (dialogs, notices, the cheats marker) must
+ * come back when the run had them; smooth motion and the upscalers say so and stay off when the
+ * new device cannot run them, as at a start. */
+static int gui_graphics_make(void) {
+    char error[256] = "";
+    if (s_ui_ready && !gui_ui_renderer_make(error, sizeof error)) {
+        fprintf(stderr, "GRAPHICS_RESTART: the in-game UI could not be made again (%s)\n",
+                error[0] ? error : "unknown");
+        return 0;
+    }
+    gui_ace_smooth_init();
+    gui_upscale_init();
+    if (s_gpu_ge_up && !gegpu_init()) {
+        fprintf(stderr, "GRAPHICS_RESTART: the GE's renderer could not be made again\n");
+        return 0;
+    }
+    if (!s_gpu_ge_up) sr_movie_set_tracking(0);   /* as gui_init: only the Vulkan GE reads the notes */
+    return 1;
+}
+
+static int gui_graphics_make_again(void) {
+    static const Sdl3VkDeviceUsers users = { gui_graphics_release, gui_graphics_make };
+    return sdl3vk_device_restart(&users);
+}
+#endif
+
+/* The game stands still meanwhile, as when the window system holds the window (#4335): the interval
+ * is taken out of the guest's time and the sound is stopped. The loss is in the log, in the boot
+ * events and in the flight record before the first try, whatever comes of it. */
+static void gui_graphics_restart(void) {
+    const unsigned losses = sdl3vk_device_losses();
+    sr_gui_boot_event("BOOT_EVENT phase=graphics_lost losses=%u", losses);
+    SR_FLIGHT_RECORD_CLASS(SR_FLIGHT_CLASS_PRESENT, SR_FLIGHT_KIND_GRAPHICS_LOST, losses,
+                           SR_FLIGHT_GRAPHICS_LOST, 0u, 0u);
+    sched_host_pump_enter();
+    sched_host_pump_held();
+    const int back = gui_graphics_make_again();
+    sched_host_pump_leave();
+    if (back == 0) gui_quit_request();   /* the window was closed */
+    if (back == 1) {
+        sr_gui_boot_event("BOOT_EVENT phase=graphics_restarted losses=%u", losses);
+        SR_FLIGHT_RECORD_CLASS(SR_FLIGHT_CLASS_PRESENT, SR_FLIGHT_KIND_GRAPHICS_LOST, losses,
+                               SR_FLIGHT_GRAPHICS_RESTARTED, 0u, 0u);
+        gui_toast("Graphics restarted", "The graphics driver restarted. Your game goes on.");
+    } else if (back < 0) {
+        SR_FLIGHT_RECORD_CLASS(SR_FLIGHT_CLASS_PRESENT, SR_FLIGHT_KIND_GRAPHICS_LOST, losses,
+                               SR_FLIGHT_GRAPHICS_GIVEN_UP, 0u, 0u);
+        if (sr_dialog_ui_active()) {
+            s_dialog_ui_unavailable = 1;
+            sr_dialog_ui_abandon("the graphics could not be restarted");
+        }
+    }
+}
+
 static void gui_renderer_lost_check(void) {
-    if (s_renderer_lost_stopped || !s_sdl3 || !sdl3vk_renderer_terminal()) return;
+    if (s_renderer_lost_stopped || !s_sdl3) return;
+    if (sdl3vk_device_lost() && !s_quit_requested) gui_graphics_restart();
+    if (!gui_renderer_ended()) return;
     s_renderer_lost_stopped = 1;
     if (sdl3vk_display_unsupported() || sdl3vk_display_unsettled()) {
         gui_display_unsupported_line(0, sdl3vk_display_unsettled());
@@ -4176,7 +4293,10 @@ static int gui_dialog_ui_make(char *error, size_t error_size) {
     return s_stub_dialog_ui_ok;
 }
 #elif defined(SR_SDL3VK)
-static int gui_dialog_presenter_on(void) { return s_sdl3 && s_on && !sdl3vk_renderer_terminal(); }
+static int gui_dialog_presenter_on(void) {
+    if (s_sdl3) gui_renderer_lost_check();   /* the dialog's UI cannot be made on a lost device */
+    return s_sdl3 && s_on && !gui_renderer_ended();
+}
 static int gui_dialog_ui_make(char *error, size_t error_size) {
     return s_ui_ready || gui_ui_create(error, error_size);
 }
@@ -4234,6 +4354,19 @@ int gui_dialog_render_test_start(const NkUiTextBackend *text) {
     sdl3vk_set_ui_pass(gui_ace_ui_pass);
     sdl3vk_set_ui_done(gui_ace_ui_done);
     return 1;
+}
+
+/* The restart of lost graphics (#5857) with the in-game UI alone on the device. */
+static const NkUiTextBackend *s_dialog_test_text;
+static void gui_dialog_render_test_release(void) {
+    ace_ui_destroy(s_ace_ui);
+    s_ace_ui = NULL;
+}
+static int gui_dialog_render_test_make(void) { return gui_dialog_render_test_start(s_dialog_test_text); }
+int gui_dialog_render_test_restart(const NkUiTextBackend *text) {
+    static const Sdl3VkDeviceUsers users = { gui_dialog_render_test_release, gui_dialog_render_test_make };
+    s_dialog_test_text = text;
+    return sdl3vk_device_restart(&users);
 }
 
 void gui_dialog_render_test_keys(void) {
@@ -4947,6 +5080,36 @@ void ace_smooth_discard(AceBetween *s) {
 /* A failed present is an out-of-date swapchain, unless a run makes the renderer terminal. */
 static int s_stub_terminal;
 int sdl3vk_renderer_terminal(void) { return s_stub_terminal; }
+/* A terminal renderer whose graphics may be made again (#5857), and what the restart then does: 1
+ * made again, 0 the window was closed, -1 given up. It counts the holds of the guest's time that
+ * are open while it runs. */
+static int s_stub_device_lost, s_stub_restart_result = -1, s_stub_pump_holds, s_stub_restart_held;
+static unsigned s_stub_restarts;
+int sdl3vk_device_lost(void) { return s_stub_terminal && s_stub_device_lost; }
+unsigned sdl3vk_device_losses(void) { return s_stub_restarts + 1u; }
+static int s_stub_pump_depth;
+#ifdef SR_FLIGHT_RECORDER_LINKED
+/* The flight record of a loss: what became of it, one digit an event. */
+static char s_stub_flight[8];
+int sr_flight_class_enabled(uint32_t event_class) { return event_class == SR_FLIGHT_CLASS_PRESENT; }
+void sr_flight_record(uint32_t event_class, uint32_t kind, uint32_t arg0, uint32_t arg1, uint32_t arg2,
+                      uint32_t arg3) {
+    (void)event_class; (void)arg2; (void)arg3;
+    assert(kind == SR_FLIGHT_KIND_GRAPHICS_LOST && arg0 == 1u);
+    const size_t n = strlen(s_stub_flight);
+    if (n + 1u < sizeof s_stub_flight) s_stub_flight[n] = (char)('0' + arg1);
+}
+#endif
+void sched_host_pump_enter(void) { s_stub_pump_depth++; }
+void sched_host_pump_held(void) { if (s_stub_pump_depth) s_stub_pump_holds = 1; }
+void sched_host_pump_leave(void) { if (--s_stub_pump_depth == 0) s_stub_pump_holds = 0; }
+static int gui_graphics_make_again(void) {
+    s_stub_restarts++;
+    s_stub_restart_held = s_stub_pump_holds;
+    if (s_stub_restart_result == 1) s_stub_terminal = 0;
+    if (s_stub_restart_result != 0) s_stub_device_lost = 0;
+    return s_stub_restart_result;
+}
 /* A terminal renderer whose cause is the display (#4545), when a run sets it. */
 static int s_stub_display_unsupported;
 int sdl3vk_display_unsupported(void) { return s_stub_display_unsupported; }
@@ -6665,6 +6828,17 @@ static int selftest_count_lines(const char *path, const char *line) {
     return n;
 }
 
+/* The lines that begin with `start`: a boot event that carries its time after its fields. */
+static int selftest_count_prefix(const char *path, const char *start) {
+    char text[512];
+    int n = 0;
+    FILE *f = fopen(path, "rb");
+    if (!f) return 0;
+    while (fgets(text, sizeof(text), f)) n += strncmp(text, start, strlen(start)) == 0;
+    fclose(f);
+    return n;
+}
+
 /* #5083: when no presenter could open the game window, a launch that needs one (the player sets
  * SR_WINDOW_REQUIRED) is a named stop under the window-unavailable boundary, once, and the
  * driver's question answers yes; any other window launch keeps running with no window and writes
@@ -6897,6 +7071,67 @@ static void selftest_renderer_lost_is_a_named_stop(const char *self) {
     g_ace_on = 0;
 }
 
+/* #5857: a lost graphics device whose graphics are made again is no stop. A flip and Ace's held
+ * frame both answer it, with the guest's time held, once: the run goes on, the boot events name the
+ * loss and the restart, and the person is told. A restart that gives up is the named stop above, a
+ * dialog that waited is let go, and a window closed meanwhile is a quit, not a lost device. */
+static void selftest_lost_graphics_restart(const char *self) {
+    static const char stop[] =
+        "BOOT_EVENT phase=stop reason=semantic-boundary boundary=graphics-device-lost\n";
+    char path[1024], lost[96], back[96], head[GUI_TOAST_HEAD_MAX], text[GUI_TOAST_TEXT_MAX];
+    (void)snprintf(path, sizeof(path), "%s.restart.events", self);
+    selftest_dialog_env("SR_BOOT_EVENT_FILE", path);
+    for (int c = 0; c < 4; c++) {   /* a flip, a held frame, given up, closed */
+        (void)remove(path);
+        s_renderer_lost_stopped = 0;
+        s_quit_requested = 0;
+        s_stub_stop_due_calls = 0;
+        s_stub_restarts = 0;
+        s_stub_restart_held = 0;
+        s_stub_restart_result = c == 2 ? -1 : c == 3 ? 0 : 1;
+        while (gui_toast_take(head, sizeof head, text, sizeof text)) { }
+#ifdef SR_FLIGHT_RECORDER_LINKED
+        memset(s_stub_flight, 0, sizeof s_stub_flight);
+#endif
+        s_stub_terminal = s_stub_device_lost = 1;
+        (void)snprintf(lost, sizeof lost, "BOOT_EVENT phase=graphics_lost losses=1");
+        (void)snprintf(back, sizeof back, "BOOT_EVENT phase=graphics_restarted losses=1");
+        assert(!gui_renderer_ended());
+        if (c == 1) {
+            selftest_hold_frame(1);
+            gui_ace_vblank(1u);
+        } else {
+            gui_present_end(0, 0);
+        }
+        assert(s_stub_restarts == 1u && s_stub_restart_held == 1 && s_stub_pump_depth == 0);
+        assert(selftest_count_prefix(path, lost) == 1);
+#ifdef SR_FLIGHT_RECORDER_LINKED
+        assert(strcmp(s_stub_flight, c < 2 ? "01" : c == 2 ? "02" : "0") == 0);
+#endif
+        assert(selftest_count_prefix(path, back) == (c < 2));
+        assert(selftest_count_lines(path, stop) == (c == 2));
+        assert(gui_quit_requested() == (c >= 2));
+        /* The held frame's present has already taken the message for the toast it draws. */
+        const int told = c == 1 ? s_host_toast_is_runtime : gui_toast_take(head, sizeof head, text, sizeof text);
+        assert(told == (c < 2));
+        if (told) assert(strcmp(c == 1 ? s_runtime_toast_head : head, "Graphics restarted") == 0);
+        if (c == 1) {
+            s_host_toast_text[0] = '\0';
+            s_host_toast_is_runtime = 0;
+        }
+        gui_present_end(0, 0);   /* nothing is tried or said again */
+        assert(s_stub_restarts == 1u);
+        assert(selftest_count_lines(path, stop) == (c == 2));
+    }
+    selftest_dialog_env("SR_BOOT_EVENT_FILE", NULL);
+    (void)remove(path);
+    s_stub_terminal = s_stub_device_lost = 0;
+    s_quit_requested = 0;
+    s_renderer_lost_stopped = 0;
+    s_stub_held_result = -2;
+    g_ace_on = 0;
+}
+
 /* #4545: a renderer that turned terminal because the display offers no swapchain the presenter
  * can draw the game, its pause menu and its HUD into is the same named stop, under the
  * display-unsupported boundary the player's "Display not supported" card is named by, never as a
@@ -7013,6 +7248,7 @@ int main(int argc, char **argv) {
     selftest_held_present_passes_a_tap_to_the_game();
     selftest_held_present_window_closed_requests_quit();
     selftest_renderer_lost_is_a_named_stop(argv[0]);
+    selftest_lost_graphics_restart(argv[0]);
     selftest_display_unsupported_is_a_named_stop(argv[0]);
     selftest_stick_dead_zone_from_profile();
     selftest_busy_display_keeps_real_frames();
