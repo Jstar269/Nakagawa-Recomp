@@ -652,9 +652,12 @@ The live Makefile currently uses:
   gives it to every object of a bundled Android title. Where the target has a joined multiply-add
   (arm64), GCC joins across statements from `-O2` on and Clang joins within one expression at every
   level, and the joined operation rounds once where x86-64 rounds twice. The x86-64 baseline has no
-  such instruction, so its objects are the same with and without the flag. A caller's own `CFLAGS`,
-  `GE_CFLAGS` or `RECOMP_FLAGS` cannot turn it off. On the LLVM route the IR decides, not the last
-  compile's flags: the lowering writes no `contract` or `fast` mark, and the flag keeps them out of
+  such instruction, so its code rounds twice with and without the flag. GCC's x86-64 objects are the
+  same either way; Clang's can differ in the order and the vectorising of the operations, because
+  without the flag Clang marks `a * b + c` as joinable and splits it again late. A caller's own
+  `CFLAGS`, `GE_CFLAGS` or `RECOMP_FLAGS` cannot turn it off. On the LLVM route functions with FPU
+  or VFPU instructions stay in C and take the flag there. In the IR a `contract` or `fast` mark
+  decides, not the last compile's flags: the lowering writes none, and the flag keeps them out of
   the shim's bitcode. Code that needs one rounding calls `fma()`, as the enhancement packages'
   scaling does (`tools/codegen.py`). `tools/test_build_system_parity.py` and
   `tools/test_codegen_llvm.py` check each way.

@@ -272,15 +272,19 @@ def effective_ui_flags(command: str) -> tuple[str | None, str | None]:
 
 
 def title_objects_without_fp_contract(cmake_text: str) -> list[str]:
-    """The targets nk_add_title_runtime compiles that do not end up with -ffp-contract=off."""
+    """The targets nk_add_title_runtime compiles that do not end up with -ffp-contract=off: all the
+    options a target gets, in order, must hold ${fp_contract} with nothing but the visibility after
+    it, since a later -ffp-contract or -ffast-math, or a variable that holds one, would win."""
     body = cmake_text.split("function(nk_add_title_runtime ", 1)[1].split("\nendfunction()", 1)[0]
     if re.findall(r"set\(fp_contract ([^)]*)\)", body) != ["-ffp-contract=off"]:
         return ["fp_contract"]
     targets = re.findall(r"add_library\((\$\{target\}\w*) (?:OBJECT|SHARED)", body)
-    options = [f"{name} {words}" for name, words in
-               re.findall(r"target_compile_options\((\$\{target\}\w*) PRIVATE([^)]*)\)", body)]
-    return [target for target in targets
-            if not any(line.split()[0] == target and "${fp_contract}" in line.split() for line in options)]
+    options: dict[str, list[str]] = {target: [] for target in targets}
+    for name, words in re.findall(r"target_compile_options\((\$\{target\}\w*) PRIVATE([^)]*)\)", body):
+        options[name] += words.split()
+    return [target for target, words in options.items()
+            if "${fp_contract}" not in words
+            or set(words[words.index("${fp_contract}") + 1:]) - {"${fp_contract}", "${elf_visibility}"}]
 
 
 #: Prints 0 where a*b + c rounds after the multiply and after the add, and 2^-24 where the two are
@@ -478,11 +482,12 @@ class BuildSystemParityTests(unittest.TestCase):
                          "probe_recomp_funcs.h", "nk_lib_0.c"):
                 (title / name).write_bytes(b"")
             objects = [(title / name).as_posix() for name in
-                       ("probe_recomp.o", "probe_recomp_0.o", "llvm_abi.bc", "nk_lib_0.o")]
+                       ("probe_recomp.o", "probe_recomp_0.o", "llvm_abi.bc", "nk_lib_0.o", "vfpu_fuzz.o")]
             for assignments in ([], caller):
                 with self.subTest(assignments=assignments):
                     dry = subprocess.run(
                         [make, "-n", "--no-print-directory", "GAME_NAME=probe", "NK_AOT_PREGENERATED=1",
+                         "VFPU_FUZZ_PREGENERATED=1",
                          f"BUILD_ROOT={root.as_posix()}", f"BUILD_DIR={title.as_posix()}", *assignments,
                          "runtime-objects", "portable-core-objects", *objects],
                         cwd=ROOT, capture_output=True, text=True, timeout=300)
@@ -491,18 +496,23 @@ class BuildSystemParityTests(unittest.TestCase):
                                 if re.search(r" -c \S+\.c -o \S+", line)]
                     self.assertGreater(len(commands), 120)
                     for source in ("src/rt/ge.c", "src/rt/guest_interp.c", "src/rt/llvm_abi.c",
-                                   "probe_recomp.c", "probe_recomp_0.c", "nk_lib_0.c"):
+                                   "src/rt/vfpu_fuzz.c", "probe_recomp.c", "probe_recomp_0.c", "nk_lib_0.c"):
                         self.assertTrue(any(f"{source} -o" in line for line in commands), source)
                     self.assertEqual([line for line in commands
                                       if effective_ui_flags(line)[1] != "-ffp-contract=off"], [])
 
     def test_cmake_and_the_3ds_build_round_after_each_operation_too(self) -> None:
         self.assertEqual(title_objects_without_fp_contract(self.cmake_text), [])
-        for target in ("rt", "ge", "atrac", "h264", "h264_api", "gen"):
-            with self.subTest(target=target):
-                dropped = re.sub(r"(target_compile_options\(\$\{target\}_" + target
-                                 + r" PRIVATE[^)]*?)\$\{fp_contract\}", r"\1", self.cmake_text)
-                self.assertEqual(title_objects_without_fp_contract(dropped), ["${target}_" + target])
+        for suffix in ("_rt", "_ge", "_atrac", "_h264", "_h264_api", "_gen", ""):
+            target = "${target}" + suffix
+            for changed in ("", "${fp_contract} -ffp-contract=fast", "${fp_contract} ${recomp_flags}"):
+                with self.subTest(target=target, changed=changed):
+                    text, count = re.subn(
+                        "(" + re.escape(f"target_compile_options({target} PRIVATE")
+                        + r"[^)]*?)\$\{fp_contract\}", r"\1" + changed,
+                        self.cmake_text)
+                    self.assertEqual(count, 1)
+                    self.assertEqual(title_objects_without_fp_contract(text), [target])
         lite = (ROOT / "mk" / "lite_3ds.mk").read_text(encoding="utf-8").replace("\\\n", " ")
         flags = re.search(r"^LITE_CFLAGS := (.*)$", lite, re.MULTILINE)
         self.assertIsNotNone(flags)

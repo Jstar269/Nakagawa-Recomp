@@ -569,7 +569,8 @@ class CodegenIntegrationTests(unittest.TestCase):
 
     def test_no_module_lets_the_compiler_join_a_multiply_and_an_add(self):
         # #5863: arm64 has an operation that rounds once for both, and in the last compile Clang
-        # uses it wherever the IR allows it, whatever -ffp-contract says there.
+        # uses it wherever the IR allows it, whatever -ffp-contract says there. Today a function
+        # with FPU or VFPU instructions stays in C, so this guards a later lowering of them.
         modules = self.files("llvm", "*.ll")
         self.assertTrue(modules)
         for name, text in modules.items():
