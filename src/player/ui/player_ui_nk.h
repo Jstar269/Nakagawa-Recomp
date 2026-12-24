@@ -61,7 +61,7 @@ typedef enum {
    versionName and versionCode: keep it one string literal on this line, of
    the form X.Y.Z, X.Y.Z-dev or X.Y.Z-rc.N, or both refuse it. Tags, releases
    and the tools' package version do not read it. */
-#define NK_PLAYER_VERSION "0.1.0"
+#define NK_PLAYER_VERSION "0.1.1-dev"
 
 typedef enum {
     PLAYER_UI_PRIMARY_NONE = 0,
