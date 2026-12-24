@@ -3496,6 +3496,135 @@ static void test_mpeg_avc_decode_clear_in_vram_mirrors(void) {
     mpeg_finish();
 }
 
+/* ---- a decoder that holds one picture back (#5854) ------------------------------------------
+ * It gives a picture only once the unit after it is in, or when it is drained, as a decoder that
+ * reorders pictures does.  Picture n is a flat 64x64 field of the byte 0x11 * (n + 1).  The test
+ * counts the units the guest took (h264Units) itself, as sceMpegGetAvcAu does. */
+static struct { int submitted, out, eos, fail, asked; } s_hb;
+static int hb_create(void) { memset(&s_hb, 0, sizeof(s_hb)); return 0; }
+static void hb_destroy(int id) { (void)id; }
+static int hb_reset(int id) { (void)id; memset(&s_hb, 0, sizeof(s_hb)); return 0; }
+static int hb_submit(int id, const SrH264AccessUnit *au) {
+    (void)id;
+    if (!au || s_hb.eos) return -1;
+    s_hb.submitted++;
+    return 0;
+}
+static int hb_frame(int id, int eos, const SrH264FrameTarget *target, SrH264FrameInfo *info) {
+    (void)id;
+    s_hb.asked++;
+    if (s_hb.fail) return -1;
+    if (eos) s_hb.eos = 1;
+    if (s_hb.out + (s_hb.eos ? 0 : 1) >= s_hb.submitted) return 0;
+    if (target->kind != SR_H264_TARGET_GUEST || target->frame_width != 64 || target->pixel_mode != 3) return -1;
+    s_hb.out++;
+    if (!sr_guest_fill(target->guest_buffer, (uint8_t)(0x11 * s_hb.out), 64u * 64u * 4u)) return -1;
+    if (info) {
+        info->width = info->height = 64;
+        info->stride = 256;
+        info->native_format = info->delivered_format = SR_H264_PIXEL_8888;
+    }
+    return 1;
+}
+static const SrH264Backend s_hb_backend = {"hold-one-test", hb_create, hb_destroy, hb_reset, hb_submit, hb_frame};
+
+static void test_mpeg_avc_decode_picture_held_back(void) {
+    enum {
+        HB_DESC = 0x08360000u, HB_DATA = 0x08370000u, HB_AU = 0x08380000u, HB_PTR = 0x08390000u,
+        HB_INIT = 0x083a0000u, HB_FRAME = 0x083b0000u, HB_LAST = 0x083c0000u, HB_BYTES = 64u * 64u * 4u,
+    };
+    static const uint8_t au[] = {0x00, 0x00, 0x01, 0x09, 0xf0};
+    const uint32_t decode = 0x0e3c2e9du, stop = 0x740fccd1u;
+    sr_hle_test_register_mpeg_es_handlers();
+    CHECK(sr_h264_select_backend_object(&s_hb_backend), "held-back: the test decoder is selected");
+    MEM_W32(HB_DESC, 0u);
+    CHECK(mpeg_create(HB_DESC, HB_DATA, 0x10000u, 0, 64u, 0, 0) == 0, "held-back: a context");
+    Mpeg *ctx = mpeg_find(HB_DESC);
+    if (!ctx) { CHECK(0, "held-back: the context is found"); goto done; }
+    ctx->streamWidth = ctx->streamHeight = 64u;
+    ctx->pixelMode = 3;
+    ctx->h264 = sr_h264_create();
+    ctx->h264Init = 1;
+    CHECK(ctx->h264 >= 0, "held-back: the test decoder opens");
+    memset(SR_HOST(HB_AU), 0, 24u);
+    MEM_W32(HB_PTR, HB_FRAME);
+
+    MEM_W32(HB_INIT, 0xdeadbeefu);
+    CHECK(guest_mpeg_import(decode, HB_DESC, HB_AU, 64u, HB_PTR, HB_INIT) == SCE_MPEG_ERROR_NO_DATA &&
+              MEM_R32(HB_INIT) == 0u,
+          "held-back: a decode with no access unit taken keeps its error");
+    ctx->h264Units++;
+    CHECK(sr_h264_submit_au(ctx->h264, au, sizeof(au)) == 0, "held-back: the first unit goes in");
+    MEM_W32(HB_INIT, 0xdeadbeefu);
+    CHECK(guest_mpeg_import(decode, HB_DESC, HB_AU, 64u, HB_PTR, HB_INIT) == 0u && MEM_R32(HB_INIT) == 0u,
+          "held-back: a decode that only waits for the next unit returns 0 with no picture");
+    ctx->h264Units++;
+    CHECK(sr_h264_submit_au(ctx->h264, au, sizeof(au)) == 0, "held-back: the second unit goes in");
+    MEM_W32(HB_INIT, 0xdeadbeefu);
+    CHECK(guest_mpeg_import(decode, HB_DESC, HB_AU, 64u, HB_PTR, HB_INIT) == 0u && MEM_R32(HB_INIT) == 1u &&
+              guest_bytes_are(HB_FRAME, HB_BYTES, 0x11u),
+          "held-back: the next decode returns 0 with the first picture");
+
+    /* A decoder that failed is not one that waits: the unit is owed a picture in both. */
+    s_hb.fail = 1;
+    CHECK(guest_mpeg_import(decode, HB_DESC, HB_AU, 64u, HB_PTR, HB_INIT) == SCE_MPEG_ERROR_NO_DATA &&
+              MEM_R32(HB_INIT) == 0u,
+          "held-back: a decode the decoder failed keeps its error");
+    s_hb.fail = 0;
+
+    /* A stop before the end of the stream does not drain the decoder, which then takes no more. */
+    MEM_W32(HB_PTR, HB_LAST);
+    memset(SR_HOST(HB_LAST), 0xa5, HB_BYTES);
+    MEM_W32(HB_INIT, 0xdeadbeefu);
+    CHECK(guest_mpeg_import(stop, HB_DESC, 64u, HB_PTR, HB_INIT, 0u) == 0u && MEM_R32(HB_INIT) == 0u &&
+              guest_bytes_are(HB_LAST, HB_BYTES, 0xa5u) && !s_hb.eos,
+          "held-back: AvcDecodeStop in mid-stream gives status 0 and leaves the decoder open");
+
+    /* The stream ends with the second unit's picture held.  A destination that cannot take the
+     * whole picture is refused before the decoder is asked, so the picture is not lost. */
+    ctx->streamEnded = 1;
+    const uint32_t small = SR_GUEST_RAM_END - HB_BYTES / 2u;   /* past the arena: a write would crash */
+    CHECK(sr_guest_span_writable(small, HB_BYTES / 2u) && !sr_guest_span_writable(small, HB_BYTES),
+          "held-back: a buffer with room for half a picture");
+    const int asked = s_hb.asked;
+    const uint32_t bad[] = {small, 0u, HB_LAST + 2u};
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        MEM_W32(HB_PTR, bad[i]);
+        MEM_W32(HB_INIT, 0xdeadbeefu);
+        CHECK(guest_mpeg_import(stop, HB_DESC, 64u, HB_PTR, HB_INIT, 0u) == SCE_MPEG_ERROR_INVALID_VALUE &&
+                  MEM_R32(HB_INIT) == 0u && s_hb.asked == asked,
+              "held-back: AvcDecodeStop refuses a short, missing or misaligned buffer and keeps the picture");
+    }
+    MEM_W32(HB_PTR, HB_LAST);
+    ctx->ycbcrLag = MPEG_YCBCR_DECODE_LAG;
+    CHECK(guest_mpeg_import(stop, HB_DESC, 64u, HB_PTR, HB_INIT, 0u) == 0u && MEM_R32(HB_INIT) == 0u &&
+              s_hb.asked == asked,
+          "held-back: AvcDecodeStop leaves a picture of the YCbCr path to that path's calls");
+    ctx->ycbcrLag = 0;
+
+    MEM_W32(HB_INIT, 0xdeadbeefu);
+    CHECK(guest_mpeg_import(stop, HB_DESC, 64u, HB_PTR, HB_INIT, 0u) == 0u && MEM_R32(HB_INIT) == 1u &&
+              guest_bytes_are(HB_LAST, HB_BYTES, 0x22u),
+          "held-back: AvcDecodeStop hands over the last picture with status 1");
+    CHECK(ctx->h264Frames == 2 && ctx->picDelivered == 2u && mpeg_pictures_add_up(ctx),
+          "held-back: both pictures are counted as delivered");
+    memset(SR_HOST(HB_LAST), 0xa5, HB_BYTES);
+    MEM_W32(HB_INIT, 0xdeadbeefu);
+    CHECK(guest_mpeg_import(stop, HB_DESC, 64u, HB_PTR, HB_INIT, 0u) == 0u && MEM_R32(HB_INIT) == 0u &&
+              guest_bytes_are(HB_LAST, HB_BYTES, 0xa5u),
+          "held-back: with nothing held AvcDecodeStop gives status 0 and writes no picture");
+    ctx->h264Units++;   /* a unit the drained decoder has no picture for */
+    CHECK(guest_mpeg_import(decode, HB_DESC, HB_AU, 64u, HB_PTR, HB_INIT) == SCE_MPEG_ERROR_NO_DATA &&
+              MEM_R32(HB_INIT) == 0u,
+          "held-back: a decode of a drained decoder keeps its error");
+done:
+    mpeg_finish();
+    (void)sr_h264_select_backend_object(NULL);
+#if defined(SR_H264_FFMPEG)
+    CHECK(sr_h264_select_backend("ffmpeg"), "held-back: the FFmpeg backend is selected again");
+#endif
+}
+
 /* ---- scePsmfPlayer: A/V presentation timing at the guest boundaries (issue #279) -------- */
 
 /* Latch SR_MPEGLOG before the player's first produce call: hle.c caches the flag the first
@@ -8299,6 +8428,7 @@ int main(int argc, char **argv) {
     test_mpeg_userdata_imports();
     test_mpeg_csc_swizzled_vram_mirrors();
     test_mpeg_avc_decode_clear_in_vram_mirrors();
+    test_mpeg_avc_decode_picture_held_back();
     test_player_lifecycle_releases_what_it_acquired();
     test_player_get_psmf_info();
     test_player_handle_word();
