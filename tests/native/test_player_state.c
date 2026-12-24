@@ -16856,6 +16856,140 @@ static void test_user_identity_is_redacted_in_utf8(void) {
     printf("[PLAYER_STATE_TEST] the profile and user name are redacted in UTF-8 PASS\n");
 }
 
+/* A home behind a link (some Linux systems link /home to /var/home): HOME says one spelling, a path
+ * that was resolved another. Pages, the developer log, Copy details and the report link hide both.
+ * The account name here differs from the folder's, so the name rule can't stand in for the folder's.
+ *
+ * Failing before: the resolved path was shown whole, with the folder's name. */
+static void test_home_behind_a_link_is_hidden(void) {
+    printf("[PLAYER_STATE_TEST] Subtest: a home behind a link is hidden in both spellings\n");
+    static const char name[] = "quillfern";
+    const char *variable = nk_platform_host_kind() == NK_HOST_WINDOWS ? "USERPROFILE" : "HOME";
+    const char *was = getenv(variable);
+    char *kept = was ? (char *)malloc(strlen(was) + 1u) : NULL;
+    char sep = nk_platform_path_separator();
+    char base[NK_MAX_PATH];
+    char people[NK_MAX_PATH];    /* the folder that holds the homes */
+    char link[NK_MAX_PATH];      /* the link to it */
+    char home[NK_MAX_PATH];      /* HOME, through the link */
+    char real[NK_MAX_PATH];      /* the same home, resolved */
+    char data_link[NK_MAX_PATH]; /* a data folder that is a link into the home */
+    char data[NK_MAX_PATH];
+    char text[3u * NK_MAX_PATH];
+    char shown[3u * NK_MAX_PATH];
+    char expected[3u * NK_MAX_PATH];
+    static char report[PLAYER_ERROR_DETAILS_MAX + 4096];
+    static char url[PLAYER_REPORT_URL_MAX + 1u];
+
+    if (kept) strcpy(kept, was);
+    assert(nk_platform_real_path(native_test_get_root(), base, sizeof(base)));
+    assert(snprintf(people, sizeof(people), "%s%cbehind", base, sep) < (int)sizeof(people));
+    assert(snprintf(link, sizeof(link), "%s%cpeople", base, sep) < (int)sizeof(link));
+    assert(snprintf(home, sizeof(home), "%s%c%s", link, sep, name) < (int)sizeof(home));
+    assert(snprintf(real, sizeof(real), "%s%c%s", people, sep, name) < (int)sizeof(real));
+    assert(snprintf(data, sizeof(data), "%s%cstore", real, sep) < (int)sizeof(data));
+    assert(snprintf(data_link, sizeof(data_link), "%s%cdata-link", base, sep) <
+           (int)sizeof(data_link));
+    assert(nk_platform_mkdir_p(data));
+#if defined(_WIN32) || defined(_WIN64)
+    {
+        const char *const pairs[2][2] = {{link, people}, {data_link, data}};
+        for (int i = 0; i < 2; ++i) {
+            native_test_set_env("NK_TEST_HOME_LINK", pairs[i][0]);
+            native_test_set_env("NK_TEST_HOME_FOLDER", pairs[i][1]);
+            assert(system("mklink /J \"%NK_TEST_HOME_LINK%\" \"%NK_TEST_HOME_FOLDER%\" >NUL") == 0);
+        }
+        native_test_set_env("NK_TEST_HOME_LINK", NULL);
+        native_test_set_env("NK_TEST_HOME_FOLDER", NULL);
+    }
+#else
+    assert(symlink(people, link) == 0);
+    assert(symlink(data, data_link) == 0);
+#endif
+    set_environment_value(variable, home);
+
+    /* Pages: both spellings, and the data folder as it resolves. */
+    snprintf(text, sizeof(text), "Saved in %s%csaves", home, sep);
+    snprintf(expected, sizeof(expected), "Saved in ~%csaves", sep);
+    (void)player_display_text(text, shown, sizeof(shown));
+    assert(strcmp(shown, expected) == 0);
+    snprintf(text, sizeof(text), "Saved in %s%csaves", real, sep);
+    (void)player_display_text(text, shown, sizeof(shown));
+    assert(strcmp(shown, expected) == 0);
+    assert(nk_platform_real_path(data_link, text, sizeof(text)));
+    snprintf(expected, sizeof(expected), "~%cstore", sep);
+    (void)player_display_text(text, shown, sizeof(shown));
+    assert(strcmp(shown, expected) == 0);
+
+    /* A neighbour whose name is longer is another folder. */
+    snprintf(text, sizeof(text), "%s%s%cx and %s%s%cx", home, "anne", sep, real, "anne", sep);
+    (void)player_display_text(text, shown, sizeof(shown));
+    assert(strcmp(shown, text) == 0);
+
+    /* The developer log, Copy details and the report link. */
+    PlayerApp *app = (PlayerApp *)calloc(1, sizeof(PlayerApp));
+    assert(app != NULL);
+    player_app_init(app);
+    player_dev_log_add(app, "test", "opened %s%cx.log", home, sep);
+    player_dev_log_add(app, "test", "opened %s%cx.log", real, sep);
+    snprintf(expected, sizeof(expected), "[test] opened %%USERPROFILE%%%cx.log", sep);
+    for (size_t back = 1u; back <= 2u; ++back)
+        assert(strcmp(player_dev_log_line(app, player_dev_log_count(app) - back), expected) == 0);
+    player_app_set_error(app, "SYNTHETIC_ERROR", "Synthetic", "m", "Back", VIEW_LIBRARY);
+    snprintf(app->last_error.details, sizeof(app->last_error.details), "Seen in %s%ca and %s%cb",
+             home, sep, real, sep);
+    assert(player_app_format_error_report_for(app, "v0.0.0-test", home, NULL, NULL, report,
+                                              sizeof(report)) > 0);
+    snprintf(expected, sizeof(expected), "Details: Seen in ~%ca and ~%cb\n", sep, sep);
+    assert(strstr(report, expected) != NULL && strstr(report, name) == NULL);
+    assert(player_app_format_error_report(app, "v0.0.0-test", report, sizeof(report)) > 0);
+    assert(strstr(report, name) == NULL);
+    snprintf(text, sizeof(text), "stopped at %s%cx", real, sep);
+    PlayerReportFacts facts = {"Synthetic", "TEST00042", "1.00", "v0.0.0-test",
+                               player_platform_name(), text};
+    assert(player_report_discussion_url(&facts, home, NULL, NULL, url, sizeof(url)));
+    assert(strstr(url, name) == NULL);
+    free(app);
+
+    /* Resolved once: with the link gone, the spelling found before is still hidden. */
+    snprintf(text, sizeof(text), "%s%cx", real, sep);
+    snprintf(expected, sizeof(expected), "~%cx", sep);
+#if defined(_WIN32) || defined(_WIN64)
+    assert(test_rmdir(link) == 0 && test_rmdir(data_link) == 0);
+#else
+    assert(unlink(link) == 0 && unlink(data_link) == 0);
+#endif
+    (void)player_display_text(text, shown, sizeof(shown));
+    assert(strcmp(shown, expected) == 0);
+
+    /* No home, one that isn't there, a root, and a relative one: other paths stay as they are. */
+    {
+        const char *const none[] = {"", "/", "//", ".", "/srv/synthetic-missing-home"};
+        for (size_t i = 0; i < sizeof(none) / sizeof(none[0]); ++i) {
+            set_environment_value(variable, none[i]);
+            (void)player_display_text(text, shown, sizeof(shown));
+            assert(strcmp(shown, text) == 0);
+        }
+        restore_environment_value(variable, NULL, false);
+        (void)player_display_text(text, shown, sizeof(shown));
+        assert(strcmp(shown, text) == 0);
+#if !defined(_WIN32) && !defined(_WIN64)
+        /* A home that is a link to the root is hidden itself, and the root is not. */
+        assert(symlink("/", link) == 0);
+        set_environment_value(variable, link);
+        (void)player_display_text(text, shown, sizeof(shown));
+        assert(strcmp(shown, text) == 0);
+        snprintf(text, sizeof(text), "%s/x", link);
+        (void)player_display_text(text, shown, sizeof(shown));
+        assert(strcmp(shown, "~/x") == 0);
+        assert(unlink(link) == 0);
+#endif
+    }
+    restore_environment_value(variable, kept, kept != NULL);
+    free(kept);
+    printf("[PLAYER_STATE_TEST] a home behind a link is hidden in both spellings PASS\n");
+}
+
 static void test_remove_from_library_deletes_what_nakagawa_built(void) {
     RemovalFixture f;
     PlayerRemovalPlan plan;
@@ -33624,6 +33758,7 @@ int main(int argc, char **argv) {
     test_error_card_names_its_own_image();
     test_boot_event_file_is_deleted_under_non_ascii_folder();
     test_user_identity_is_redacted_in_utf8();
+    test_home_behind_a_link_is_hidden();
     test_saves_back_up_restore_and_add();
     test_automatic_launch_save_backups(self_executable);
     test_automatic_launch_save_backups_shared_stick(self_executable);

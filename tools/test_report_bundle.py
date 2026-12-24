@@ -215,6 +215,42 @@ class RedactionTests(unittest.TestCase):
             identity = rb.Identity.from_environment()
         self.assertIn(f"Z:\\{USERS}\\DriveUser", identity.home_dirs)
 
+    def test_a_home_behind_a_link_is_hidden_in_both_spellings(self) -> None:
+        """Some Linux systems link /home to /var/home: HOME says one spelling, a resolved path in a
+        log another. The account name differs from the folder's, so only the folder rule can hide it."""
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder).resolve()
+            real = base / "behind" / "quillfern"
+            real.mkdir(parents=True)
+            try:
+                (base / "people").symlink_to(base / "behind", target_is_directory=True)
+            except OSError as exc:
+                self.skipTest(f"this host does not let a test make a link: {exc}")
+            home = base / "people" / "quillfern"
+            env = {"HOME": str(home), "USERPROFILE": str(home)}
+            with mock.patch.dict(os.environ, env):
+                identity = rb.Identity.from_environment()
+            for spelling in (home, real):
+                with self.subTest(spelling=spelling.parent.name):
+                    text = f"opened {spelling}{os.sep}x.log"
+                    self.assertEqual(rb.redact_text(text, identity), f"opened ~{os.sep}x.log")
+                    shown = json.dumps(rb._redact_json({"data": str(spelling / "data")}, identity))
+                    self.assertNotIn("quillfern", shown)
+                    # A neighbour whose name is longer is another folder: it never becomes "~anne".
+                    self.assertNotIn("~anne", rb.redact_text(f"{spelling}anne{os.sep}x", identity))
+
+    @unittest.skipIf(os.name == "nt", "a POSIX root as the home folder")
+    def test_no_home_or_a_root_home_leaves_other_paths_readable(self) -> None:
+        text = "opened /srv/games/x.log"
+        for home in (None, "", "/", "//", ".", "/srv/synthetic-missing-home"):
+            with self.subTest(home=home), mock.patch.dict(os.environ):
+                os.environ.pop("USERPROFILE", None)
+                os.environ.pop("HOME", None)
+                if home is not None:
+                    os.environ["HOME"] = home
+                homes = rb.Identity.from_environment().home_dirs
+                self.assertEqual(rb.redact_text(text, rb.Identity(home_dirs=homes)), text)
+
     def test_short_home_dir_is_not_redacted_and_windows_drive_is_case_insensitive(self) -> None:
         """Too-short paths must not corrupt logs, while custom Windows drives must match any case."""
         identity = rb.Identity(home_dirs=("/a", "D:\\Profiles\\exampleuser"))
