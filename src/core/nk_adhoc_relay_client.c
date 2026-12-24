@@ -80,6 +80,7 @@ static bool relay_net_ref(void) {
 }
 static void relay_net_unref(void) { (void)WSACleanup(); }
 static void relay_sleep_1ms(void) { Sleep(1u); }
+static long sock_recv(NkSockFd fd, uint8_t *p, size_t n) { return (long)recv(fd, (char *)p, (int)n, 0); }
 /* A process-wide counter that any thread may change. */
 typedef volatile LONG RelayCounter;
 static void relay_counter_add(RelayCounter *c, int delta) {
@@ -130,6 +131,7 @@ static void relay_sleep_1ms(void) {
     const struct timespec ts = {0, 1000000L};
     (void)nanosleep(&ts, NULL);
 }
+static long sock_recv(NkSockFd fd, uint8_t *p, size_t n) { return (long)recv(fd, p, n, 0); }
 typedef unsigned RelayCounter;
 static pthread_mutex_t s_relay_counter_lock = PTHREAD_MUTEX_INITIALIZER;
 static void relay_counter_add(RelayCounter *c, int delta) {
@@ -337,11 +339,7 @@ static void chan_last_words(TcpChan *ch) {
     if (ch->tx_len == 0u) (void)shutdown(ch->fd, NK_END_SENDING);
     uint8_t dropped[4096];
     for (unsigned n = 0u; n < NK_RELAY_CHAN_MAX_BUF / sizeof dropped && !ch->remote_eof; n++) {
-#ifdef _WIN32
-        const int got = recv(ch->fd, (char *)dropped, (int)sizeof dropped, 0);
-#else
-        const ssize_t got = recv(ch->fd, dropped, sizeof dropped, 0);
-#endif
+        const long got = sock_recv(ch->fd, dropped, sizeof dropped);
         if (got > 0) continue;
         if (got == 0) ch->remote_eof = 1;
         else if (!err_would_block(sock_last_err())) ch->dead = 1;
