@@ -1779,6 +1779,79 @@ static int test_scroll_container(void) {
     return 1;
 }
 
+/* A 200 x 300 scroll container (31) around a 100 px one (30) with ten rows, with `tail` px more in
+   the outer one than it has room for. Clay keeps its scroll containers in the order it first met
+   them, so a frame in which the outer box does not scroll yet (with_outer false) puts it last. */
+static void draw_nested_scroll(NkUi *ui, float tail, bool with_outer) {
+    NkUiLayout outer, inner;
+    NkUiId id;
+    memset(&outer, 0, sizeof(outer));
+    outer.width = (NkUiSizing){NK_UI_SIZE_FIXED, 200.0f, 0.0f, 0.0f};
+    outer.height = (NkUiSizing){NK_UI_SIZE_FIXED, 300.0f, 0.0f, 0.0f};
+    outer.direction = NK_UI_LAYOUT_COLUMN;
+    outer.scroll = with_outer;
+    inner = outer;
+    inner.height.value = 100.0f;
+    inner.scroll = true;
+    nk_ui_begin(ui, g_scroll_now);
+    if (nk_ui_begin_container(ui, 31u, &outer, NULL)) {
+        if (nk_ui_begin_container(ui, 30u, &inner, NULL)) {
+            for (id = 40u; id < 50u; ++id) (void)nk_ui_button(ui, id, "Row", NK_UI_BUTTON_GROW);
+            nk_ui_end_container(ui);
+        }
+        nk_ui_spacer(ui, 32u, (NkUiSizing){NK_UI_SIZE_FIXED, 10.0f, 0.0f, 0.0f},
+                     (NkUiSizing){NK_UI_SIZE_FIXED, 100.0f + tail, 0.0f, 0.0f});
+        nk_ui_end_container(ui);
+    }
+    (void)nk_ui_end(ui);
+}
+
+static float outer_offset(NkUi *ui) {
+    NkUiScrollState state;
+    return nk_ui_scroll_state(ui, 31u, &state) ? state.offset : -1.0f;
+}
+
+/* The innermost box under the pointer that can scroll takes the wheel and the drag, whether the box
+   around it has room (tail 400) or none (tail 0), and whichever of the two Clay met first. Over the
+   outer box alone, the outer one takes them. On Settings > Online and developer the page around the
+   list had no room and took both, so nothing moved.
+   MUTANT: Clay's own choice: the outer box takes them where it was met last. */
+static int test_nested_scroll_containers(void) {
+    NkUiTextBackend fixed = nk_ui_text_fixed();
+    NkUiConfig config;
+    int round;
+    memset(&config, 0, sizeof(config));
+    config.host = NK_UI_HOST_LAUNCHER;
+    config.text = &fixed;
+    for (round = 0; round < 4; ++round) {
+        const float tail = (round & 1) != 0 ? 400.0f : 0.0f;
+        const bool inner_first = (round & 2) != 0;
+        NkUi *ui = nk_ui_create(&config);
+        int frame;
+        CHECK(ui != NULL, "create nested scroll context");
+        set_test_window(ui);
+        for (frame = 0; frame < 3; ++frame) draw_nested_scroll(ui, tail, !inner_first);
+        for (frame = 0; frame < 3; ++frame) draw_nested_scroll(ui, tail, true);
+        push_wheel(ui, 50.0f, 50.0f, NK_UI_DIR_DOWN);
+        draw_nested_scroll(ui, tail, true);
+        CHECK(scroll_offset(ui) == 48.0f && outer_offset(ui) == 0.0f,
+              "the wheel over nested boxes scrolls the innermost one that can");
+        push_pointer(ui, 50.0f, 80.0f, true);
+        draw_nested_scroll(ui, tail, true);
+        push_pointer(ui, 50.0f, 50.0f, true);
+        draw_nested_scroll(ui, tail, true);
+        CHECK(scroll_offset(ui) == 78.0f && outer_offset(ui) == 0.0f, "and so does a drag");
+        push_pointer(ui, 50.0f, 50.0f, false);
+        draw_nested_scroll(ui, tail, true);
+        push_wheel(ui, 50.0f, 200.0f, NK_UI_DIR_DOWN);
+        draw_nested_scroll(ui, tail, true);
+        CHECK(outer_offset(ui) == (tail > 0.0f ? 48.0f : 0.0f),
+              "beside the inner box the outer one scrolls, if it can");
+        nk_ui_destroy(ui);
+    }
+    return 1;
+}
+
 static void push_stick(NkUi *ui, float push) {
     NkUiEvent event;
     memset(&event, 0, sizeof(event));
@@ -4070,7 +4143,8 @@ int main(int argc, char **argv) {
         !test_draw_list_digest() || !test_app_icon() ||
         !test_display_text_rules() || !test_list_lines() || !test_layout_error_kinds() ||
         !test_layout_errors_reported() || !test_pointer_hover_and_press() ||
-        !test_pointer_respects_clip() || !test_scroll_container() || !test_right_stick_scrolls() ||
+        !test_pointer_respects_clip() || !test_scroll_container() || !test_nested_scroll_containers() ||
+        !test_right_stick_scrolls() ||
         !test_right_stick_picks_its_container() ||
         !test_held_click_is_not_a_drag() ||
         !test_draw_clips_nest() || !test_draw_text_runs_reused() ||
