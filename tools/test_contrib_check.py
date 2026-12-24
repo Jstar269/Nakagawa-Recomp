@@ -137,6 +137,125 @@ class TestRouting(unittest.TestCase):
                 self.assertTrue((ROOT / (module.replace(".", "/") + ".py")).is_file())
                 self.assertIn(module, contrib_check.python_test_modules([path]))
 
+    def test_a_tool_with_no_test_of_its_own_selects_the_tests_that_use_it(self) -> None:
+        """Failing-before (#5963): these three have no test of the same name, so a change to one ran no
+        Python test and ended OK."""
+        for path, user in (("tools/codegen.py", "tools.test_codegen_continuations"),
+                           ("tools/analyze.py", "tools.test_analyze_tailcall"),
+                           ("tools/nk_cli.py", "tools.test_nk_core")):
+            with self.subTest(path=path):
+                self.assertIn(user, contrib_check.python_test_modules([path]))
+                readers = contrib_check._tool_readers([path])[path]
+                self.assertLessEqual(set(readers.run), set(contrib_check.python_test_modules([path])))
+                self.assertTrue(readers.left, "the short list is all of them: this row tests nothing")
+                notes = contrib_check.untested_changes([path], contrib_check.python_test_modules([path]))
+                self.assertEqual(len(notes), 1, notes)
+                self.assertTrue(notes[0].startswith(f"{path}: "), notes)
+                for module in readers.left:
+                    self.assertIn(module, notes[0])
+                data = contrib_check.ci_test_shards.load_weight_data()
+                seconds = sum(contrib_check._module_weight(module, data) for module in readers.run)
+                self.assertLessEqual(seconds, contrib_check.TOOL_READER_SECONDS)
+
+    def _tool_root(self, scratch: str) -> Path:
+        """A checkout whose tools are used by import, by path, by name after -m, through another
+        tool, only as sample text, and not at all."""
+        root = Path(scratch)
+        (root / "tools" / "pkg").mkdir(parents=True)
+        for name, text in {
+            "maker.py": "", "deep.py": "", "lonely.py": "", "pkg/__init__.py": "", "pkg/part.py": "",
+            "wrap.py": "import deep\n", "owned.py": "", "test_owned.py": "import owned\n",
+            "test_by_import.py": "import maker\n",
+            "test_by_path.py": "TOOL = ROOT / 'tools' / 'maker.py'\n",
+            "test_by_module.py": "ARGS = [PYTHON, '-m', 'maker']\n",
+            "test_by_folder.py": "TOOL = ROOT / 'tools' / 'pkg' / 'part.py'\n",
+            "test_through.py": "import wrap\n",
+            "test_prose.py": "NOTE = 'the maker of lonely things'\n",
+        }.items():
+            (root / "tools" / name).write_text(text, encoding="utf-8")
+        return root
+
+    def test_the_users_of_a_tool_are_found_by_import_and_by_run(self) -> None:
+        with tempfile.TemporaryDirectory() as scratch:
+            root = self._tool_root(scratch)
+            expected = {
+                "tools/maker.py": ("tools.test_by_import", "tools.test_by_module", "tools.test_by_path"),
+                "tools/pkg/part.py": ("tools.test_by_folder",),
+                "tools/deep.py": ("tools.test_through",),
+                "tools/lonely.py": (),
+            }
+            found = contrib_check._tool_readers([*expected, "tools/owned.py", "tools/test_owned.py"], root)
+            self.assertEqual({path: readers.run for path, readers in found.items()}, expected)
+            self.assertFalse(any(readers.left for readers in found.values()))
+            # A tool the change deleted still selects the tests that use it.
+            (root / "tools" / "maker.py").unlink()
+            (root / "tools" / "deep.py").unlink()
+            for path in ("tools/maker.py", "tools/deep.py"):
+                with self.subTest(deleted=path):
+                    self.assertEqual(contrib_check._tool_readers([path], root)[path].run, expected[path])
+            with mock.patch.object(contrib_check, "TOOL_READER_SECONDS", 1), \
+                    mock.patch.object(contrib_check, "_module_weight", return_value=0.5):
+                readers = contrib_check._tool_readers(["tools/maker.py"], root)["tools/maker.py"]
+            self.assertEqual(len(readers.run), 2)
+            self.assertEqual(sorted(readers.run + readers.left), sorted(expected["tools/maker.py"]))
+
+    def _run_on(self, paths: list[str], root: Path) -> tuple[list[contrib_check.Gate], str]:
+        """``main`` over *paths* in *root*, with every gate but the Python step's selection stood in for."""
+        gate = contrib_check.Gate("x", contrib_check.NOT_RUN)
+        gates: list[contrib_check.Gate] = []
+
+        def unit(modules: list[str], classes: object = None) -> contrib_check.Gate:
+            return contrib_check.Gate("python-unittest", contrib_check.PASS) if modules \
+                else contrib_check.Gate("python-unittest", contrib_check.NOT_RUN, "no matching test module")
+
+        real_run = contrib_check.run
+
+        def run(base: str) -> list[contrib_check.Gate]:
+            gates.extend(real_run(base))
+            return gates
+
+        output = io.StringIO()
+        with mock.patch.object(contrib_check, "ROOT", root), \
+                mock.patch.object(contrib_check, "run", side_effect=run), \
+                mock.patch.object(contrib_check, "changed_paths", return_value=paths), \
+                mock.patch.object(contrib_check, "source_set_changes", return_value=[]), \
+                mock.patch.object(contrib_check, "unit_gate", side_effect=unit), \
+                mock.patch.object(contrib_check, "ruff_gate", return_value=gate), \
+                mock.patch.object(contrib_check, "c_gate", return_value=gate), \
+                mock.patch.object(contrib_check, "markdown_gate", return_value=gate), \
+                mock.patch.object(contrib_check, "docs_gate", return_value=gate), \
+                mock.patch.object(contrib_check, "purity_gate", return_value=gate), \
+                mock.patch.object(contrib_check, "publication_gate", return_value=(gate, gate)), \
+                redirect_stdout(output):
+            self.assertEqual(contrib_check.main([]), 0)
+        return gates, output.getvalue()
+
+    def test_a_change_no_test_covers_is_not_run_by_name(self) -> None:
+        """Failing-before (#5963): the end said OK and named nothing."""
+        with tempfile.TemporaryDirectory() as scratch:
+            root = self._tool_root(scratch)
+            gates, text = self._run_on(["tools/lonely.py"], root)
+            line = next(gate for gate in gates if gate.name == "python-unittest")
+            self.assertEqual(line.status, contrib_check.NOT_RUN)
+            self.assertIn("tools/lonely.py", line.detail)
+            self.assertIn("NOT CHECKED here, although the change touches it: python-unittest", text)
+            # Beside a tool whose tests did run, the untested file still has a line of its own.
+            gates, text = self._run_on(["tools/lonely.py", "tools/maker.py", "tools/data.json",
+                                        "tools/test_gone.py"], root)
+            by_name = {gate.name: gate for gate in gates}
+            self.assertEqual(by_name["python-unittest"].status, contrib_check.PASS)
+            left = by_name[contrib_check.UNTESTED_GATE]
+            self.assertEqual(left.status, contrib_check.NOT_RUN)
+            self.assertIn("tools/lonely.py", left.detail)
+            self.assertIn("tools/data.json", left.detail)
+            self.assertNotIn("tools/maker.py", left.detail)
+            self.assertNotIn("tools/test_gone.py", left.detail)
+            self.assertIn(f"touches it: {contrib_check.UNTESTED_GATE}", text)
+            # A tool all of whose tests ran leaves nothing to say.
+            gates, text = self._run_on(["tools/maker.py"], root)
+            self.assertNotIn(contrib_check.UNTESTED_GATE, text)
+            self.assertNotIn("NOT CHECKED", text)
+
     def test_an_unknown_base_is_the_named_stop_not_a_traceback(self) -> None:
         """Failing-before: `git merge-base` exiting non-zero raised CalledProcessError."""
         with self.assertRaises(SystemExit) as raised:
@@ -543,6 +662,38 @@ class TestImportedHelperSelection(unittest.TestCase):
                 with mock.patch.dict(contrib_check.SOURCE_TEST_EXCLUSIONS, {"tools.test_direct": "synthetic"}):
                     self.assertEqual(selected("src/rt/driver.c"), ["tools.test_through_pkg"])
                     self.assertEqual(selected("tools/gate_stub.c"), ["tools.test_through_pkg"])
+
+    def test_a_deleted_source_selects_the_tests_that_read_it(self) -> None:
+        """Failing-before (#5963): the search knew only the files on disk, so a deleted one had no reader."""
+        with tempfile.TemporaryDirectory() as scratch:
+            root = self._root(scratch)
+            for name, text in {
+                "test_names.py": "SOURCE = 'src/rt/driver.c'\n",
+                "test_joins.py": "SOURCE = ROOT / 'src' / 'rt' / 'driver.c'\n",
+                "test_includes.py": "HARNESS = '#include \"driver.c\"'\n",
+            }.items():
+                (root / "tools" / name).write_text(text, encoding="utf-8")
+            readers = {"tools.test_direct", "tools.test_through_pkg", "tools.test_names", "tools.test_joins",
+                       "tools.test_includes"}
+            # Deleted before the first search, which would else answer from its cache.
+            (root / "src" / "rt" / "driver.c").unlink()
+            self.assertEqual(contrib_check._source_tests_for_paths(["src/rt/driver.c"], root), readers)
+            self.assertEqual(contrib_check._source_tests_for_paths(["src/rt/never_named.c"], root), set())
+
+    def test_a_moved_source_selects_the_tests_that_read_its_old_name(self) -> None:
+        """Failing-before (#5963): a rename is listed under its new name only."""
+        gate = contrib_check.Gate("x", contrib_check.NOT_RUN)
+        old, new = "src/rt/driver.c", "src/rt/driver_moved.c"
+        with mock.patch.object(contrib_check, "changed_paths", return_value=[new]), \
+                mock.patch.object(contrib_check, "source_set_changes", return_value=[old, new]), \
+                mock.patch.object(contrib_check, "ruff_gate", return_value=gate), \
+                mock.patch.object(contrib_check, "unit_gate", return_value=gate) as unit, \
+                mock.patch.object(contrib_check, "c_gate", return_value=gate), \
+                mock.patch.object(contrib_check, "purity_gate", return_value=gate), \
+                mock.patch.object(contrib_check, "publication_gate", return_value=(gate, gate)), \
+                mock.patch("sys.stdout"):
+            contrib_check.run("origin/main")
+        self.assertIn("tools.test_native_gate_stub_link", unit.call_args.args[0])
 
     def test_the_4071_change_selects_the_gate_driver_tests(self) -> None:
         for path in ("tools/gate_stub.c", "src/rt/driver.c", "src/rt/recomp.c"):
@@ -1914,6 +2065,7 @@ class TestFixedGatesRunInABoundedPool(unittest.TestCase):
                 mock.patch.object(contrib_check, "changed_paths", return_value=["tools/demo.py"]), \
                 mock.patch.object(contrib_check, "source_set_changes", return_value=[]), \
                 mock.patch.object(contrib_check, "python_test_selection", return_value=selection), \
+                mock.patch.object(contrib_check, "untested_changes", return_value=[]), \
                 mock.patch.object(contrib_check, "ruff_gate", side_effect=fake("ruff", seconds=0.6)), \
                 mock.patch.object(contrib_check, "unit_gate", side_effect=unit), \
                 mock.patch.object(contrib_check, "c_gate", side_effect=fake("strict-c-compile", seconds=0.5)), \
@@ -2059,6 +2211,15 @@ class TestGateStatusVocabulary(unittest.TestCase):
             self.assertIn("markdownlint-cli2@4.5.6", gate.detail)
             self.assertIn("ENOTCACHED", gate.detail)
 
+    def test_the_dev_container_installs_the_hosted_markdown_pin(self) -> None:
+        """Failing-before (#5963): the image held 0.24.1 while ci.yml, and so the offline check, asked
+        for 0.25.0, which made the check fail in every dev container."""
+        workflow = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        image = (ROOT / ".devcontainer" / "Dockerfile").read_text(encoding="utf-8")
+        hosted = re.findall(r"run: npx --yes markdownlint-cli2@(\S+)", workflow)
+        self.assertEqual(len(hosted), 1, hosted)
+        self.assertEqual(re.findall(r"npm install --global markdownlint-cli2@(\S+)", image), hosted)
+
     def test_markdown_refuses_a_missing_or_ambiguous_pin(self) -> None:
         with tempfile.TemporaryDirectory() as tmp, \
                 mock.patch.object(contrib_check, "ROOT", Path(tmp)), \
@@ -2094,6 +2255,22 @@ class TestGateStatusVocabulary(unittest.TestCase):
         self.assertEqual(gate.status, contrib_check.FAIL)
         self.assertIn("boom", gate.detail)
 
+    def test_a_byte_that_is_not_text_does_not_end_the_check(self) -> None:
+        """Failing-before (#5963): the output was decoded strictly, so one such byte raised
+        UnicodeDecodeError out of the gate and every other result was lost."""
+        script = "import sys; sys.stdout.buffer.write(b'odd \\x81\\xff byte\\n'); sys.exit(int(sys.argv[1]))"
+        failed = contrib_check._run("odd", [sys.executable, "-c", script, "3"], timeout=60)
+        self.assertEqual(failed.status, contrib_check.FAIL)
+        self.assertIn("odd \ufffd\ufffd byte", failed.detail)
+        passed = contrib_check._run("odd", [sys.executable, "-c", script, "0"], timeout=60)
+        self.assertEqual(passed.status, contrib_check.PASS)
+        # The summary prints on a console whose encoding has no such character, too.
+        console = io.TextIOWrapper(io.BytesIO(), encoding="cp1252")
+        with mock.patch.object(contrib_check, "run", return_value=[failed]), redirect_stdout(console):
+            self.assertEqual(contrib_check.main([]), 1)
+        console.flush()
+        self.assertIn(b"contrib-check: FAIL (odd)", console.buffer.getvalue())  # type: ignore[attr-defined]
+
     def test_a_timeout_is_a_failure_not_a_skip(self) -> None:
         with mock.patch.object(
             contrib_check.subprocess, "run",
@@ -2105,7 +2282,7 @@ class TestGateStatusVocabulary(unittest.TestCase):
 
 
 class TestUnittestFailureReporting(unittest.TestCase):
-    def invoke(self, modules: dict[str, str]) -> tuple[int, str]:
+    def invoke(self, modules: dict[str, str], changed: tuple[str, ...] = ()) -> tuple[int, str]:
         # A process the gate failed to stop must fail an assertion, not the directory's removal.
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as directory:
             root = Path(directory)
@@ -2116,6 +2293,7 @@ class TestUnittestFailureReporting(unittest.TestCase):
                 relative = f"tools/{name}.py"
                 (root / relative).write_text(dedent(source), encoding="utf-8")
                 paths.append(relative)
+            paths.extend(changed)
             unrelated = contrib_check.Gate("other-gate", contrib_check.NOT_RUN)
             output = io.StringIO()
             with (
@@ -2128,6 +2306,41 @@ class TestUnittestFailureReporting(unittest.TestCase):
             ):
                 status = contrib_check.main(["--base", "HEAD"])
             return status, output.getvalue()
+
+    def test_a_module_that_does_not_parse_is_one_named_failure(self) -> None:
+        """Failing-before (#5963): the search for the readers of a changed source parses each test
+        module that mentions its name, and one syntax error there ended the check with a traceback."""
+        good = """
+            import unittest
+
+            class Good(unittest.TestCase):
+                SOURCE = "tests/native/shared_unit.c"
+
+                def test_it(self):
+                    pass
+        """
+        status, output = self.invoke(
+            {"test_broken": "SOURCE = 'tests/native/shared_unit.c'\ndef oops(:\n", "test_good": good},
+            ("tests/native/shared_unit.c",))
+        self.assertEqual(status, 1)
+        failures = [line for line in output.splitlines() if line.startswith("  FAIL ")]
+        self.assertEqual(len(failures), 1, output)
+        self.assertIn("[tools.test_broken]", failures[0])
+        self.assertIn("SyntaxError", output)
+        self.assertRegex(output, r"unittest: tools\.test_good PASS")
+        self.assertIn("contrib-check: FAIL (python-unittest)", output)
+
+    def test_a_broken_module_that_did_not_change_is_run_and_named(self) -> None:
+        broken = "SOURCE = 'src/rt/driver.c'  # tools/table.json\ndef oops(:\n"
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            (root / "tools").mkdir()
+            (root / "tools" / "test_broken.py").write_text(broken, encoding="utf-8")
+            (root / "tools" / "test_bytes.py").write_bytes(b"SOURCE = 'src/rt/driver.c'  # \xff\n")
+            found = contrib_check._source_test_classes(["src/rt/driver.c"], root)
+            self.assertEqual(found, {"tools.test_broken": None, "tools.test_bytes": None})
+            self.assertEqual(contrib_check._tools_data_tests_for_paths(["tools/table.json"], root),
+                             {"tools.test_broken"})
 
     def test_names_real_failures_outside_the_summary_tail(self) -> None:
         with mock.patch.dict(os.environ, {"PYTHON_COLORS": "1"}):
