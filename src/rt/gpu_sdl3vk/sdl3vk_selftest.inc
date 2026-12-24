@@ -1045,6 +1045,40 @@ int sdl3vk_pause_input_selftest(void) {
     SDL_SetJoystickVirtualButton(joy, SDL_GAMEPAD_BUTTON_SOUTH, false);
     PAUSE_CHECK(!(pause_test_sample() & cross), "the promoted controller did not release Cross");
     (void)sdl3vk_take_pad_pulses();
+    /* The same takeover while the pause menu has the input (#4766): the menu gets the
+     * controller's press and none of the remote's, Guide included, which would resume the game. */
+    if (s_pad) SDL_CloseGamepad(s_pad);
+    s_pad = remote_id ? SDL_OpenGamepad(remote_id) : NULL;
+    PAUSE_CHECK(s_pad != NULL, "the remote could not be selected again");
+    sdl3vk_set_input_claim(pause_test_sink, &sink);
+    SDL_zero(queued);
+    queued.type = SDL_EVENT_GAMEPAD_ADDED;
+    queued.gdevice.which = id;
+    PAUSE_CHECK(SDL_PushEvent(&queued), "could not queue the controller's arrival");
+    SDL_zero(queued);
+    queued.type = SDL_EVENT_GAMEPAD_BUTTON_DOWN;
+    queued.gbutton.down = true;
+    queued.gbutton.which = remote_id;
+    queued.gbutton.button = SDL_GAMEPAD_BUTTON_SOUTH;
+    PAUSE_CHECK(SDL_PushEvent(&queued), "could not queue the remote's press");
+    queued.gbutton.button = SDL_GAMEPAD_BUTTON_GUIDE;
+    PAUSE_CHECK(SDL_PushEvent(&queued), "could not queue the remote's Guide press");
+    (void)pause_test_sample();
+    PAUSE_CHECK(s_pad && SDL_GetGamepadID(s_pad) == id,
+                "the controller did not take over from the remote under the menu");
+    PAUSE_CHECK(sink.south_downs == 0 && sink.guide_downs == 0,
+                "the menu took %d Cross and %d Guide presses queued from the replaced remote",
+                sink.south_downs, sink.guide_downs);
+    queued.gbutton.which = id;
+    queued.gbutton.button = SDL_GAMEPAD_BUTTON_SOUTH;
+    PAUSE_CHECK(SDL_PushEvent(&queued), "could not queue the controller's press under the menu");
+    (void)pause_test_sample();
+    PAUSE_CHECK(sink.south_downs == 1, "the menu saw %d of the controller's presses, expected 1",
+                sink.south_downs);
+    sdl3vk_set_input_claim(NULL, NULL);
+    sink = (PauseTestSink){0};
+    (void)sdl3vk_take_pause_request();
+    (void)sdl3vk_take_pad_pulses();
     /* Repeat with both devices already present. The stand-in must still be ignored. */
     if (s_pad) { SDL_CloseGamepad(s_pad); s_pad = NULL; }
     pad_rescan(0);
