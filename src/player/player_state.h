@@ -876,6 +876,7 @@ typedef struct {
     bool about_launch;
     char launch_package[96];  /* the report's Package line: "ready, identity <12 hex>" */
     char launch_runtime_source[192];  /* as PlayerRuntimePackageCacheEntry.runtime_source */
+    char launch_renderer[32];  /* PlayerApp.child_renderer when the run stopped */
     /* The old save folders a SAVES_NOT_MOVED card names, one per line, for its "Start without
        these saves"; "" for any other card. Folder names only, never a path. */
     char leave_out_saves[NK_LAUNCH_STICK_FOLDERS_CAPACITY];
@@ -1706,6 +1707,9 @@ struct PlayerApp {
        running launch. Decides whether a short clean exit ran the game (#306);
        child_window_ready, set earlier by window_ready, drives the start watch. */
     bool child_first_frame;
+    /* The renderer the latest launch named in its window_ready event, "" until then. The kept
+       run log can have lost that line (#4179). Cleared by each launch. */
+    char child_renderer[32];
     /* The running launch's Local play room is open: the runtime wrote
        NK_LOCAL_PLAY_ROOM_OPEN_EVENT and not yet the closed line (#4747). */
     bool local_play_room_open;
