@@ -2219,6 +2219,9 @@ class TestGateStatusVocabulary(unittest.TestCase):
         hosted = re.findall(r"run: npx --yes markdownlint-cli2@(\S+)", workflow)
         self.assertEqual(len(hosted), 1, hosted)
         self.assertEqual(re.findall(r"npm install --global markdownlint-cli2@(\S+)", image), hosted)
+        # The commands CONTRIBUTING.md gives cache the version the offline check asks for.
+        guide = (ROOT / "CONTRIBUTING.md").read_text(encoding="utf-8")
+        self.assertEqual(set(re.findall(r"npx --yes markdownlint-cli2@([0-9.]+)", guide)), set(hosted))
 
     def test_markdown_refuses_a_missing_or_ambiguous_pin(self) -> None:
         with tempfile.TemporaryDirectory() as tmp, \
