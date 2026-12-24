@@ -617,6 +617,15 @@ focus) and ADD, neither of them a danger or primary button. Back is CANCEL, and 
 beside the card, between the two bars. The question goes when its game leaves the library or another card opens. PLAY of
 an installed build never asks, and no setting turns the question off. Prompt bar: MOVE, SELECT, CANCEL.
 
+### Tell me when a newer version is out? (built)
+
+Asked once, over the library, after the nickname prompt (#5840; when it opens:
+[`ONLINE_FEATURES.md`](ONLINE_FEATURES.md#update-check)). The Stop game card's shape: the title "Tell me when a newer
+version is out?", one `BODY_S` line in `paper` ("Nakagawa asks GitHub once each time it starts. You can change this in
+Settings > Updates."), then YES (primary, the first focus) and NO. Back and closing the window are NO. Another view
+over the library takes the question down unanswered, and it comes back with the library. A press made before the card
+was drawn does not answer it. Prompt bar: MOVE, SELECT, NO.
+
 ### Remove from library (built)
 
 A flow card, 640 px wide, opened over the title page. Cancel has the first focus, and Back closes it, as Cancel

@@ -372,6 +372,11 @@ static void test_versions(void) {
        development build that calls itself 0.1.0-dev still ranks above it. */
     assert(compare("0.0.3", "0.0.4") < 0);
     assert(compare("0.1.0-dev", "0.0.4") > 0);
+    /* Older players and pre-release builds see the full release as newer. */
+    assert(compare("0.0.4", "v0.1.0") < 0);
+    assert(compare("0.1.0-dev", "v0.1.0") < 0);
+    assert(compare("0.1.0-rc.1", "v0.1.0") < 0);
+    assert(compare("0.1.0", "v0.1.0") == 0);
     printf("[UPDATE_CHECK_TEST] versions: PASS\n");
 }
 
@@ -3426,10 +3431,12 @@ static void test_install_folder(void) {
         assert(nk_update_install_supported() ==
                (nk_platform_host_kind() == NK_HOST_WINDOWS ||
                 nk_update_host_target().platform == NK_UPDATE_PLATFORM_LINUX_X64));
+        assert(nk_update_check_supported());   /* the player may offer the check (#5840) */
 #else
         assert(!nk_update_install("missing.zip", install, log_path, NULL, &error));
         assert(strcmp(error.code, "UPDATE_PLATFORM_UNSUPPORTED") == 0);
         assert(!nk_update_install_supported());
+        assert(!nk_update_check_supported());
 #endif
     }
     printf("[UPDATE_CHECK_TEST] install folder: PASS\n");

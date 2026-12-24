@@ -51,7 +51,8 @@ typedef enum {
     PLAYER_UI_ROUTE_CHEATS = 12,   /* a title's cheats: each one on or off (#2639) */
     PLAYER_UI_ROUTE_ANDROID = 13,  /* a title's Build for Android (#3956, Experimental) */
     PLAYER_UI_ROUTE_LEAVE = 14,    /* Back at the library: leave full screen or quit (#5343) */
-    PLAYER_UI_ROUTE_ADD_BUILD = 15 /* "Add this game build?" before a build from the inbox */
+    PLAYER_UI_ROUTE_ADD_BUILD = 15, /* "Add this game build?" before a build from the inbox */
+    PLAYER_UI_ROUTE_UPDATE_QUESTION = 16 /* "Tell me when a newer version is out?" (#5840) */
 } PlayerUiRoute;
 
 /* The player's version: the one place it is written. The About page shows
@@ -60,7 +61,7 @@ typedef enum {
    versionName and versionCode: keep it one string literal on this line, of
    the form X.Y.Z, X.Y.Z-dev or X.Y.Z-rc.N, or both refuse it. Tags, releases
    and the tools' package version do not read it. */
-#define NK_PLAYER_VERSION "0.0.4"
+#define NK_PLAYER_VERSION "0.1.0"
 
 typedef enum {
     PLAYER_UI_PRIMARY_NONE = 0,
@@ -188,6 +189,8 @@ typedef enum {
     PLAYER_UI_ACTION_QUIT,              /* the launcher to a window, or closed */
     PLAYER_UI_ACTION_ADD_BUILD,         /* the answer to "Add this game build?": .choice_index is
                                            1 for Add, 0 for Cancel */
+    PLAYER_UI_ACTION_UPDATE_QUESTION,   /* the answer to "Tell me when a newer version is out?":
+                                           .choice_index is 1 for Yes, 0 for No */
     PLAYER_UI_ACTION_CANCEL_SAVES_MOVE, /* the start card's Cancel while the saves move (#2744) */
     PLAYER_UI_ACTION_BUILD_FOR_ANDROID, /* the title page's Build for Android (#3956) */
     PLAYER_UI_ACTION_ANDROID,           /* a Build for Android dialog control; .primary carries
@@ -480,7 +483,7 @@ typedef struct {
     float logical_width;
     const char *page_label;
     float logical_height;   /* 0 selects 800 */
-    /* "Version 0.1.0 is out" after the opt-in check at start, or NULL. Its button
+    /* "Version 0.1.1 is out" after the opt-in check at start, or NULL. Its button
        opens Settings > Updates (PLAYER_UI_ACTION_SETTINGS). */
     const char *update_notice;
     /* The grid of the user's games, in order: title indices, none a demo. NULL
@@ -528,6 +531,11 @@ typedef struct {
        image's path that tells the two apart (player_app_image_labels), which its card shows
        in place of the disc ID; else NULL. A NULL array shows every disc ID. */
     const char *const *image_labels;
+    /* How many people play on the selected server (#5842); 0 shows no line. And how many of them
+       play on Nakagawa, shown from PLAYER_UI_NAKAGAWA_PLAYERS_MIN on, so that nobody thinks that
+       they are alone. */
+    unsigned online_players;
+    unsigned online_nakagawa;
 } PlayerUiLibraryModel;
 
 /* What a setup wizard control asks for (PLAYER_UI_ACTION_WIZARD; the op rides
@@ -1053,8 +1061,8 @@ typedef struct {
     bool cheat_db_download_available;
     bool cheat_db_busy;
     bool cheat_db_fetching_sources;
-    const char *current_version;    /* "0.0.4" */
-    const char *update_version;     /* "0.1.0", once checked */
+    const char *current_version;    /* "0.1.0" */
+    const char *update_version;     /* "0.1.1", once checked */
     bool update_prerelease;
     const char *update_published;   /* "2026-11-04", or "" */
     const char *update_notes;
@@ -1447,6 +1455,8 @@ typedef struct {
     /* Local play (#4085): while this title's running game hosts the room, the sentence that
        says so and names the address the others join; NULL otherwise. */
     const char *local_play_line;
+    /* How many people play this game on the selected server (#5842); 0 shows no line. */
+    unsigned online_players;
     /* The font note (player_app_font_note): in Authentic, the sentence that the game's text uses
        stand-in fonts, with Get fonts from my PSP and Hide; NULL hides it. */
     const char *font_note_text;
@@ -1547,6 +1557,8 @@ enum {
     PLAYER_UI_ID_LEAVE_QUIT = 0x4415u,
     PLAYER_UI_ID_ADD_BUILD_CANCEL = 0x4416u,
     PLAYER_UI_ID_ADD_BUILD_ADD = 0x4417u,
+    PLAYER_UI_ID_UPDATE_QUESTION_YES = 0x4418u,
+    PLAYER_UI_ID_UPDATE_QUESTION_NO = 0x4419u,
     PLAYER_UI_ID_SAVES_BACK_UP = 0x4421u,
     PLAYER_UI_ID_SAVES_ADD = 0x4422u,
     PLAYER_UI_ID_SAVES_OPEN_FOLDER = 0x4423u,
@@ -1628,7 +1640,7 @@ enum {
     PLAYER_UI_ID_UPDATE_INSTALL = 0x4525u,
     PLAYER_UI_ID_UPDATE_FOLDER = 0x4526u,
     PLAYER_UI_ID_UPDATE_PAGE = 0x4527u,
-    PLAYER_UI_ID_LIBRARY_UPDATE_NOTICE = 0x4528u,     /* "Version 0.1.0 is out" on the library */
+    PLAYER_UI_ID_LIBRARY_UPDATE_NOTICE = 0x4528u,     /* "Version 0.1.1 is out" on the library */
     PLAYER_UI_ID_LIBRARY_REBUILD_ALL = 0x4530u,       /* the older-build banner's Rebuild all */
     PLAYER_UI_ID_LIBRARY_REBUILD_HIDE = 0x4531u,      /* the older-build banner's Hide */
     PLAYER_UI_ID_REBUILD_PRIMARY = 0x4532u,           /* Rebuild all / Rebuild now */
@@ -1821,6 +1833,7 @@ size_t player_ui_library_page_size_with_demos(float logical_width, float logical
 size_t player_ui_library_page_size_at(float logical_width, float logical_height,
                                       float text_scale, bool finding, size_t demo_count,
                                       size_t *columns_out);
+#define PLAYER_UI_NAKAGAWA_PLAYERS_MIN 10u
 /* How many titles are demos (PlayerUiTitle.is_demo). */
 size_t player_ui_library_demo_count(const PlayerUiTitle *titles, size_t count);
 /* The grid of the user's games, as the model orders it: how many it holds, the
@@ -1930,6 +1943,15 @@ typedef struct {
 
 PlayerUiAction player_ui_screen_add_build(NkUi *ui, const PlayerUiAddBuildModel *model);
 bool player_ui_beside_flow_card(const NkUi *ui, float x, float y);
+
+/* "Tell me when a newer version is out?", once after the nickname prompt (#5840). YES holds
+   focus first; Back is NO. */
+typedef struct {
+    float logical_width;
+    float logical_height;
+} PlayerUiUpdateQuestionModel;
+
+PlayerUiAction player_ui_screen_update_question(NkUi *ui, const PlayerUiUpdateQuestionModel *model);
 
 /* Saves (#1883, #2744): back up, restore and add saves, open the save folder,
    or confirm bringing in an older player's save on a READY shared stick.
@@ -2261,11 +2283,15 @@ bool player_ui_nk_take_sign_in(PlayerUiNk *player, char *username, size_t userna
                                char *password, size_t password_cap);
 /* True while the nickname editor is open (#2197): the keyboard types into it in the same way. */
 bool player_ui_nk_nickname_open(const PlayerUiNk *player);
+/* True while "Tell me when a newer version is out?" is on screen (#5840). */
+bool player_ui_nk_update_question_open(const PlayerUiNk *player);
 /* True when the next UI shows the Library at the bottom of its stack (Esc
    there asks to quit, as in the existing UI). */
 bool player_ui_nk_at_library_root(const PlayerUiNk *player);
 /* True when the latest frame drew About and its route is still current. */
 bool player_ui_nk_about_open(const PlayerUiNk *player);
+/* The launcher shows the library or a game's page, which have the player count (#5842). */
+bool player_ui_nk_player_counts_open(const PlayerUiNk *player);
 /* The most titles one frame shows: a library page's cards and its demos. */
 #define PLAYER_UI_SHOWN_TITLES_MAX 256u
 /* The library indices of the titles the last frame showed (the cards of the
