@@ -2189,7 +2189,6 @@ typedef struct AdhocSockSlot {
     int transport_handle;
     int transport_lost; /* 1 after adhoc_release_transport detached transport_handle, or once
                            the relay's PDP stream for it answered DEAD */
-    int lobby_lost;     /* open when the lobby was lost in a group: ended for good (#5954) */
     int bcast_drop_logged; /* a broadcast's first undelivered peer was logged */
     int flags;         /* ADHOC_F_ALERT* */
     int alerted_flags;
@@ -2201,6 +2200,7 @@ typedef struct AdhocSockSlot {
     uint16_t pport;
     int is_client;
     int ptp_connected_once;
+    int lobby_lost;    /* open when the lobby was lost in a group: ended for good (#5954) */
     AdhocDgram rx_q[ADHOC_PDP_QUEUE_SLOTS];
     unsigned rx_head;
     unsigned rx_count;
@@ -2437,7 +2437,7 @@ static void adhoc_end_sockets_with_lobby(void) {
     }
     adhoc_detach_transport_slots();
     if (ended)
-        fprintf(stderr, "HLE: the lobby was lost in a group: the game's %u open ad hoc socket(s) answer "
+        fprintf(stderr, "HLE: the lobby was lost in a group: the game's open ad hoc sockets (%u) answer "
                         "DISCONNECTED from now on\n", ended);
 }
 #endif
