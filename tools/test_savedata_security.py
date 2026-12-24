@@ -2406,6 +2406,27 @@ static void check_load_lookup_windows(void) {
               "%s Windows recovered lookup keeps save bytes", names[i]);
     }
 
+    /* #5893: another program holds the data file, then PARAM.SFO, open with no sharing. */
+    for (size_t i = 0; i < 2u * sizeof(modes) / sizeof(modes[0]); i++) {
+        const uint32_t held_mode = modes[i / 2u];
+        const wchar_t *member = i % 2u ? L"PARAM.SFO" : L"DATA.BIN";
+        wchar_t file[MAX_PATH];
+        _snwprintf(file, MAX_PATH, L"%ls\\%ls", slot, member);
+        file[MAX_PATH - 1] = 0;
+        HANDLE holder = CreateFileW(file, GENERIC_READ, 0, NULL, OPEN_EXISTING, 0, NULL);
+        CHECK(holder != INVALID_HANDLE_VALUE, "%s Windows holds %ls", names[i / 2u], member);
+        uint32_t result = run_mode(held_mode, "DATA.BIN", "SENTINEL");
+        CHECK(result == (held_mode == SD_READDATA ? 0x80110321u : 0x80110305u) &&
+                  !memcmp(SR_HOST(DATA), "SENTINEL", 8u),
+              "%s Windows with %ls held returns access error (0x%08x)", names[i / 2u], member, result);
+        if (holder != INVALID_HANDLE_VALUE) CloseHandle(holder);
+        result = run_mode(held_mode, "NOFILE.BIN", NULL);
+        CHECK(result == (held_mode == SD_READDATA ? 0x80110329u : 0x80110309u),
+              "%s Windows data file that is not there stays missing (0x%08x)", names[i / 2u], result);
+        CHECK(run_mode(held_mode, "DATA.BIN", NULL) == 0, "%s Windows loads once %ls is released",
+              names[i / 2u], member);
+    }
+
     /* A second, healthy save proves an inaccessible explicit entry need not eclipse another
      * row the game selected. */
     memset(g_mem - 0x08000000u, 0, ARENA);
@@ -2868,8 +2889,7 @@ class TestSavedataSecurityShape(unittest.TestCase):
         for marker, end in self.STORAGE_OPENS:
             code = text[text.index(marker):text.index(end, text.index(marker))]
             windows = code.split("#ifdef _WIN32", 1)[1].split("#el", 1)[0]
-            self.assertTrue("sr_vfs_open_contained_utf8" in windows or "sd_win_open(" in windows
-                            or "sr_vfs_open_verified_wide(" in windows, marker)
+            self.assertTrue("sr_vfs_open_contained_utf8" in windows or "sd_win_open(" in windows, marker)
             self.assertNotIn("fopen(", windows, marker)
         # sd_win_open is the transaction's own verified open: OPEN -> HANDLE -> FINAL PATH VERIFY,
         # through the opener it shares with the Memory Stick VFS (src/rt/vfs_path.h).

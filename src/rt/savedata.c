@@ -528,6 +528,10 @@ enum {
     HOST_READ_NO_ACCESS = 5     /* something has that name, but the host cannot open or read it */
 };
 
+#ifdef _WIN32
+static int save_dir_state(const char *dir);     /* below, with the modes */
+#endif
+
 /* A whole regular file read through ONE contained open, so the size checked against the guest's
  * buffer is the size of the bytes read. With `alloc_out` NULL the bytes go to `data`; otherwise
  * `data` must be NULL and, once the open has measured the file, a buffer of exactly its size is
@@ -543,16 +547,12 @@ static int host_read_whole(const char *dir, const char *name, uint8_t *data, uin
     if (!path_join(path, sizeof(path), dir, name) ||
         !ms_canonical_root(canonical_root, sizeof(canonical_root) / sizeof(wchar_t)))
         return HOST_READ_NO_ACCESS;
-    wchar_t *wpath = sr_vfs_utf8_to_wide_slashes(path, NULL);
-    if (!wpath) return HOST_READ_NO_ACCESS;
-    DWORD err = 0;
-    HANDLE h = sr_vfs_open_verified_wide(wpath, GENERIC_READ,
-                                         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                                         FILE_ATTRIBUTE_NORMAL, OPEN_EXISTING, canonical_root, &err);
-    free(wpath);
-    if (h == INVALID_HANDLE_VALUE)
-        return err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND ? HOST_READ_NOT_FOUND
-                                                                          : HOST_READ_NO_ACCESS;
+    HANDLE h;
+    /* The open keeps no reason, so a refused one is looked up by name, only to say whether
+     * anything is there: a name that cannot be looked up counts as there. */
+    if (!sr_vfs_open_contained_utf8(path, GENERIC_READ, FILE_ATTRIBUTE_NORMAL, OPEN_EXISTING,
+                                    canonical_root, &h))
+        return save_dir_state(path) == 0 ? HOST_READ_NOT_FOUND : HOST_READ_NO_ACCESS;
     LARGE_INTEGER sz;
     int ok = GetFileSizeEx(h, &sz);
     int result = ok ? HOST_READ_FAILED : HOST_READ_NO_ACCESS;
