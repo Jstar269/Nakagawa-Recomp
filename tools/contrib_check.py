@@ -1237,6 +1237,7 @@ NARROWABLE_MODULES: dict[str, NarrowableModule] = {
             "TestSourceMediaIdentity": "calls nk_cli (not reviewed; seconds)",
             "TestPackageDiskSpace": "calls nk_cli (not reviewed; seconds)",
             "TestBuildFailureDiagnosis": "fakes a failed build (not reviewed; seconds)",
+            "TestReadOnlyProgram": "copies the whole tracked tree and builds a title from the copy",
             "TestShownWindowEvidence": "reads synthetic present events and frame files (not reviewed; seconds)",
             "TestRuntimeDllStaging": "stages runtime DLLs (not reviewed; seconds)",
             "TestRuntimeManifest": "parses runtime manifests (not reviewed; seconds)",
