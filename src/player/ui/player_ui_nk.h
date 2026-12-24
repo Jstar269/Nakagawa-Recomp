@@ -2338,6 +2338,9 @@ void player_ui_nk_test_fail_presents(unsigned count);
 #endif
 bool player_ui_nk_handle_event(PlayerUiNk *player,
                                const union SDL_Event *event);
+/* While `hold` is true the sticks move nothing in the launcher (nk_ui_input_hold_sticks): the
+   Controls page reads them. NULL player is a no-op. */
+void player_ui_nk_hold_sticks(PlayerUiNk *player, bool hold);
 /* A pad button pressed while the Controls page is open, where a pad's buttons are tried: as
    player_ui_nk_handle_event, but it changes no section, opens no Settings and goes nowhere back. */
 bool player_ui_nk_try_pad_button(PlayerUiNk *player, const union SDL_Event *event);

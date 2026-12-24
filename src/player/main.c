@@ -682,10 +682,17 @@ static void player_open_next_dropped_disc(PlayerApp *app) {
     player_take_picked_file(app, path);
 }
 
+/* Every way off the Controls page, whatever opens next, asks this first: it writes what is not
+   on disk yet. False once when that fails: the page stays to say so. */
+static bool player_leave_controls(PlayerApp *app) {
+    return app->active_view != VIEW_CONTROLLER_SETTINGS ||
+           input_settings_leave(&app->input_settings);
+}
+
 /* The end of a drop, whether SDL bracketed it with begin and complete or sent a lone file: a
    worker that owns the current game's files ignores it, as a dropped file always was then
-   (nothing waits to open later). During build tools setup even the first image
-   or a long-path refusal waits for the library. */
+   (nothing waits to open later). During build tools setup, and on a Controls page that stays
+   to say it couldn't save, even the first image or a long-path refusal waits for the library. */
 static void player_finish_drop(PlayerApp *app) {
     player_app_drop_finish(app);
     if (app->active_view == VIEW_PREREQ_CONSENT || app->active_view == VIEW_PREREQ_PROGRESS) return;
@@ -693,6 +700,7 @@ static void player_finish_drop(PlayerApp *app) {
         player_app_drop_discard(app, "a game is being set up");
         return;
     }
+    if (!player_leave_controls(app)) return;
     player_app_drop_show_refusal(app);
     player_open_next_dropped_disc(app);
 }
@@ -1446,7 +1454,7 @@ static void player_go_back(PlayerApp *app, SDL_Window *window, bool *running,
         } else if (input_settings_aim_is_open(&app->input_settings)) {
             /* The mouse aiming settings (#1791) go back to the keys they opened from. */
             input_settings_close_aim(&app->input_settings);
-        } else {
+        } else if (player_leave_controls(app)) {
             player_app_set_view(app, VIEW_SETTINGS);
         }
     } else if (app->active_view == VIEW_PREREQ_CONSENT ||
@@ -1549,9 +1557,12 @@ static bool player_dispatch_ui_event(PlayerApp *app, PlayerUiNk *next_ui,
     switch (event->type) {
     case SDL_EVENT_QUIT:
     case SDL_EVENT_WINDOW_CLOSE_REQUESTED:
+        /* SDL's quit alone (the system is ending the session) has no one to read the Controls
+           page, so only a window that is closed waits for it. */
         if (player_app_close_request_batch_claim(
                 close_request_handled_in_batch) &&
-            player_confirm_quit(window, app)) {
+            player_confirm_quit(window, app) &&
+            (event->type == SDL_EVENT_QUIT || player_leave_controls(app))) {
             *running = false;
         }
         return true;
@@ -1655,10 +1666,6 @@ static bool player_dispatch_ui_event(PlayerApp *app, PlayerUiNk *next_ui,
         return use_next_ui && player_ui_nk_handle_event(next_ui, event);
     case SDL_EVENT_GAMEPAD_AXIS_MOTION:
         /* A trigger is the binding of a control waiting to be bound. */
-        if (use_next_ui && !(app->active_view == VIEW_CONTROLLER_SETTINGS &&
-                             input_settings_is_capturing(&app->input_settings))) {
-            return player_ui_nk_handle_event(next_ui, event);
-        }
         if (app->active_view == VIEW_CONTROLLER_SETTINGS &&
             input_settings_is_capturing(&app->input_settings) &&
             (event->gaxis.axis == SDL_GAMEPAD_AXIS_LEFT_TRIGGER ||
@@ -1669,12 +1676,10 @@ static bool player_dispatch_ui_event(PlayerApp *app, PlayerUiNk *next_ui,
             src.index = event->gaxis.axis;
             input_settings_feed_capture_source(&app->input_settings, src);
         }
-        /* The right stick is no binding here. The UI still hears it let go, or the page would
-           scroll on after the capture. */
-        if (use_next_ui && event->gaxis.axis == SDL_GAMEPAD_AXIS_RIGHTY) {
-            return player_ui_nk_handle_event(next_ui, event);
-        }
-        return true;
+        /* The sticks are no binding, and move nothing while the page reads them
+           (player_ui_nk_hold_sticks). The UI always hears them and the triggers, or one let go
+           during the wait would stay held for it. */
+        return !use_next_ui || player_ui_nk_handle_event(next_ui, event);
     case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
         if (event->gbutton.button == SDL_GAMEPAD_BUTTON_BACK) {
             s_pad_select_held = true;
@@ -3476,14 +3481,7 @@ static void player_ui_controller_apply(PlayerApp *app, PlayerUiControllerOp op,
             /* Leaving the page writes what is not on disk yet, a failed write included.
                If that fails, the page stays once to say so; Back again leaves without
                saving. */
-        {
-            bool leave_anyway = input->leave_unsaved;   /* the write clears it */
-            if (input_settings_flush(input) != NK_OK && !leave_anyway) {
-                input->leave_unsaved = true;
-                break;
-            }
-            input->leave_unsaved = false;
-        }
+            if (!player_leave_controls(app)) break;
             player_app_set_view(app, op == PLAYER_UI_CONTROLLER_BACK ? VIEW_SETTINGS
                                                                      : VIEW_LIBRARY);
             break;
@@ -9588,6 +9586,9 @@ static void player_frame_begin(PlayerRun *run) {
     if (app->active_view == VIEW_CONTROLLER_SETTINGS && input_settings_is_capturing(&app->input_settings)) {
         input_settings_update_capture(&app->input_settings, delta_ms > 0 ? delta_ms : 1);
     }
+    player_ui_nk_hold_sticks(run->next_ui,
+                             app->active_view == VIEW_CONTROLLER_SETTINGS &&
+                                 input_settings_reads_sticks(&app->input_settings));
     /* The Controls page has no Save step: a binding, a reset or a stick setting
        changed last frame is written to the input profile now (#1299). */
     (void)input_settings_save_if_dirty(&app->input_settings);

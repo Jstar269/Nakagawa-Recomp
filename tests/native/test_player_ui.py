@@ -8799,6 +8799,125 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual([view for view, _ in self.screens(leave)], ["controller", "settings"],
                          "Back again leaves without saving")
 
+    def test_next_ui_controls_stick_let_go_during_a_wait_leaves_the_focus(self) -> None:
+        """#5915: a stick or d-pad held when A starts a wait, or pushed or unplugged during it,
+        never moves the focus off the control that waits. Failing before: the stick's way back
+        was lost, and the focus walked on to Reset to defaults."""
+        focus = self.CONTROLLER_FOCUS
+        connect = ("VIRTUAL_PAD=1", "WAIT_MS=200")
+        waits = {
+            "held, then let go": ("PAD_LEFT_Y=100", "PAD_SOUTH", "WAIT_MS=900", "PAD_LEFT_Y=0",
+                                  "WAIT_MS=100", "PAD_NORTH", "WAIT_MS=900"),
+            "held through": ("PAD_LEFT_Y=100", "PAD_SOUTH", "WAIT_MS=900", "PAD_LEFT_Y=90",
+                             "PAD_NORTH", "WAIT_MS=900"),
+            "pushed during it": ("PAD_SOUTH", "WAIT_MS=100", "PAD_LEFT_Y=100", "WAIT_MS=900",
+                                 "PAD_LEFT_Y=0", "PAD_EAST", "WAIT_MS=900"),
+            "d-pad": ("PAD_DPAD_DOWN_HOLD", "PAD_SOUTH", "WAIT_MS=900", "PAD_DPAD_DOWN_UP",
+                      "PAD_NORTH", "WAIT_MS=900"),
+            "unplugged": ("PAD_LEFT_Y=100", "PAD_SOUTH", "WAIT_MS=100", "VIRTUAL_PAD=0",
+                          "WAIT_MS=900", "KEY_ESCAPE", "WAIT_MS=900"),
+            "a trigger is the binding": ("PAD_LEFT_Y=100", "PAD_SOUTH", "WAIT_MS=100",
+                                         "PAD_LEFT_TRIGGER=100", "PAD_LEFT_TRIGGER=0",
+                                         "WAIT_MS=900"),
+        }
+        for name, steps in waits.items():
+            with self.subTest(name):
+                run = self.next_ui_run("controller", ("WAIT_MS=100", *connect, *steps))
+                frames = run["frames"]
+                assert isinstance(frames, list)
+                waiting = [i for i, frame in enumerate(frames)
+                           if frame["controller_capturing"] == "1"]
+                self.assertTrue(waiting, "A started no wait")
+                after = {frame["next_focus"] for frame in frames[waiting[0]:]}
+                self.assertEqual(len(after), 1, f"the focus moved: {self.focus_trail(run)}")
+                self.assertIn(after.pop(), (focus["select"], focus["start"]))
+                self.assertEqual(frames[-1]["controller_capturing"], "0")
+                self.assertEqual(frames[-1]["view"], "controller")
+
+        # Let go and pushed again after the wait, the stick moves the focus as always.
+        again = self.next_ui_run(
+            "controller", ("WAIT_MS=100", *connect, "PAD_SOUTH", "WAIT_MS=100", "PAD_LEFT_Y=100",
+                           "WAIT_MS=100", "PAD_NORTH", "WAIT_MS=100", "PAD_LEFT_Y=0",
+                           "WAIT_MS=50", "PAD_LEFT_Y=100", "WAIT_MS=50", "PAD_LEFT_Y=0",
+                           "WAIT_MS=100"))
+        self.assertEqual(self.focus_trail(again), [focus["select"], focus["start"]])
+
+    def test_next_ui_calibration_reads_the_chosen_stick_and_keeps_the_focus(self) -> None:
+        """#5915: turning a stick in the calibration moves no focus, the d-pad and the keyboard
+        still do, and the page's numbers are the chosen stick's. Failing before: the focus went
+        to Cancel, and with the right stick chosen the numbers were the left one's."""
+        focus = self.CONTROLLER_FOCUS
+        finish = str(0x462A)
+        turn = ("=100", "=0", "=-100", "=0")
+        text = {"NK_UI_TEST_PAGE_TEXT": "1"}
+        prefix = "[PLAYER_UI_TEST] page_text "
+
+        def drawn(run: dict[str, object]) -> str:
+            return "\n".join(" ".join(line[len(prefix):].split())
+                             for line in str(run["stdout"]).splitlines()
+                             if line.startswith(prefix))
+
+        for side in ("LEFT", "RIGHT"):
+            with self.subTest(side):
+                # RETURN on the stick choice makes the right stick the PSP's.
+                choose = self.TO_STICK + (("KEY_RETURN",) if side == "RIGHT" else ())
+                circle = tuple(step for value in turn
+                               for step in (f"PAD_{side}_X{value}", "WAIT_MS=40",
+                                            f"PAD_{side}_Y{value}", "WAIT_MS=40"))
+                start = ("WAIT_MS=100", "VIRTUAL_PAD=1", "WAIT_MS=200", *choose, "WAIT_MS=50")
+                calibrate = start + ("KEY_DOWN",) * 3 + ("KEY_RETURN", "WAIT_MS=1500")
+                live = self.next_ui_run(
+                    "controller", (*start, f"PAD_{side}_X=50", f"PAD_{side}_Y=-25",
+                                   "WAIT_MS=100"), env_extra=text)
+                self.assertIn("Stick 16383, -8191", drawn(live))
+                run = self.next_ui_run("controller", (*calibrate, *circle, "WAIT_MS=100"),
+                                       env_extra=text)
+                frames = run["frames"]
+                assert isinstance(frames, list)
+                self.assertEqual(frames[-1]["calib_stage"], "2")
+                self.assertEqual({frame["next_focus"] for frame in frames
+                                  if frame["calib_stage"] == "2"}, {finish})
+                for axis in "XY":
+                    self.assertIn(f"Stick {axis} -32767 to 32767 now 0", drawn(run))
+                moved = self.next_ui_run(
+                    "controller", (*calibrate, "PAD_DPAD_RIGHT", "WAIT_MS=50", "KEY_LEFT",
+                                   "WAIT_MS=50"))
+                self.assertEqual(self.focus_trail(moved)[-3:],
+                                 [finish, focus["calibration_cancel"], finish])
+
+    def test_next_ui_controls_every_way_out_says_a_failed_write_once(self) -> None:
+        """#5915: Esc, B held, a dropped file and closing the window keep the Controls page once
+        when its change can't be written, as its Back button does, and the next one leaves.
+        Failing before: each left without a word."""
+        unwritable = {"NK_INPUT_PROFILE": str(PLAYER_EXE / "input_profile.json")}
+        change = ("WAIT_MS=100", "KEY_DOWN", "KEY_RETURN", "PAD_SOUTH", "WAIT_MS=100")
+        hint = "Not saved. Back again leaves without saving. BUTTONS"
+        b_held = ("PAD_EAST_HOLD", "WAIT_MS=1100", "PAD_EAST_UP", "WAIT_MS=50")
+        ways = {"Esc": ("KEY_ESCAPE", "WAIT_MS=100"), "B": b_held,
+                "a tab": ("KEY_Q", "WAIT_MS=100"),
+                "a dropped file": (f"DROP_FILE={ROOT / 'README.md'}", "WAIT_MS=100"),
+                "the window": ("CLOSE", "WAIT_MS=100")}
+        for name, leave in ways.items():
+            with self.subTest(name):
+                env = {**unwritable, "NK_UI_TEST_PAGE_TEXT": "1"}
+                once = self.next_ui_run("controller", change + leave + ("WAIT_MS=300",),
+                                        env_extra=env)
+                self.assertEqual({view for view, _ in self.screens(once)}, {"controller"})
+                self.assertEqual(once["frames"][-1]["profile_save_notice"], "1")  # type: ignore[index]
+                self.assertIn(hint, str(once["stdout"]))
+                if name == "the window":
+                    # Closed by then, or the Esc after it would open Settings.
+                    twice = self.next_ui_run("controller", change + leave + leave + ways["Esc"],
+                                             env_extra=env)
+                    self.assertEqual([view for view, _ in self.screens(twice)], ["controller"])
+                else:
+                    twice = self.next_ui_run("controller", change + leave + leave, env_extra=env)
+                    self.assertNotEqual(twice["frames"][-1]["view"], "controller")  # type: ignore[index]
+        # Written, the change holds no one up.
+        saved = self.next_ui_run("controller", change + ("KEY_ESCAPE", "WAIT_MS=100"))
+        self.assertEqual([view for view, _ in self.screens(saved)], ["controller", "settings"])
+        self.saved_profile(saved)
+
     def test_next_ui_controls_page_stays_while_pad_buttons_are_tried(self) -> None:
         """No button of a controller leaves the Controls page while its buttons are tried.
         Failing before: LB went to About, Start and B closed the page, and Select + RB opened

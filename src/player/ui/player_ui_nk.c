@@ -2177,10 +2177,18 @@ static PlayerUiAction player_ui_render_controller(PlayerUiNk *player, PlayerApp 
                                                   NkUiScale scale) {
     const InputSettingsState *input = &app->input_settings;
     const int16_t *axes = app->host_axes_live;
+    /* The stick chosen as the PSP's, left or right. */
+    const int16_t stick_x = input_settings_stick_value(input, NK_PSP_AXIS_ANALOG_X, axes);
+    const int16_t stick_y = input_settings_stick_value(input, NK_PSP_AXIS_ANALOG_Y, axes);
     PlayerUiControllerModel model;
     memset(&model, 0, sizeof(model));
     model.keyboard = input->device == INPUT_DEVICE_KEYBOARD;
     model.capturing = input->capturing ? input->capture_control : -1;
+    /* The control that waits keeps the focus, whatever is held or pressed meanwhile. */
+    if (model.capturing >= 0 &&
+        nk_ui_focused(player->ui) != PLAYER_UI_ID_CONTROLLER_BUTTON((size_t)model.capturing)) {
+        nk_ui_focus(player->ui, PLAYER_UI_ID_CONTROLLER_BUTTON((size_t)model.capturing));
+    }
     /* Keys as keycaps; the controller in the set of the pad the user would pick up,
        even while the keyboard drives the page. */
     model.glyph_style = model.keyboard ? NK_UI_PROMPT_KEYCAPS
@@ -2224,10 +2232,14 @@ static PlayerUiAction player_ui_render_controller(PlayerUiNk *player, PlayerApp 
     model.noted = input->note[0] != '\0' ? input->note_control : -1;
     model.stick_right = input_settings_stick_is_right(input);
     /* A write that failed comes first: the mapping on screen is not the one on disk. */
-    if (input->has_save_diagnostic) {
+    if (input->leave_unsaved) {
+        /* The page stayed for this: alone, since the reason, shown until now, would leave the
+           line no room for it. */
+        model.status = NK_UI_STR(ADAPTER_CONTROL_LEAVE_WITHOUT_SAVING);
+        model.status_error = true;
+    } else if (input->has_save_diagnostic) {
         snprintf(player->pad_status, sizeof(player->pad_status), NK_UI_STR(ADAPTER_CONTROL_NOT_SAVED),
-                 input->save_diagnostic,
-                 input->leave_unsaved ? NK_UI_STR(ADAPTER_CONTROL_LEAVE_WITHOUT_SAVING) : "");
+                 input->save_diagnostic);
         model.status = player->pad_status;
         model.status_error = true;
     } else if (input->note[0] != '\0') {
@@ -2302,10 +2314,10 @@ static PlayerUiAction player_ui_render_controller(PlayerUiNk *player, PlayerApp 
             model.page = PLAYER_UI_CONTROLLER_PAGE_CALIBRATE_EXTREMES;
             snprintf(player->pad_live[0], sizeof(player->pad_live[0]),
                      NK_UI_STR(ADAPTER_CONTROL_STICK_X_SAMPLE), input->calib.sampled_min_x,
-                     input->calib.sampled_max_x, axes[NK_HOST_AXIS_LEFTX]);
+                     input->calib.sampled_max_x, stick_x);
             snprintf(player->pad_live[1], sizeof(player->pad_live[1]),
                      NK_UI_STR(ADAPTER_CONTROL_STICK_Y_SAMPLE), input->calib.sampled_min_y,
-                     input->calib.sampled_max_y, axes[NK_HOST_AXIS_LEFTY]);
+                     input->calib.sampled_max_y, stick_y);
             snprintf(player->pad_live[2], sizeof(player->pad_live[2]),
                      NK_UI_STR(ADAPTER_CONTROL_LEFT_TRIGGER_SAMPLE), input->calib.sampled_rest_lt,
                      input->calib.sampled_max_lt);
@@ -2334,7 +2346,7 @@ static PlayerUiAction player_ui_render_controller(PlayerUiNk *player, PlayerApp 
             int pressed = 0;
             nk_input_profile_eval_analog(&input->profile, axes, &psp_x, &psp_y);
             snprintf(player->pad_live[0], sizeof(player->pad_live[0]), NK_UI_STR(ADAPTER_CONTROL_STICK_LIVE),
-                     axes[NK_HOST_AXIS_LEFTX], axes[NK_HOST_AXIS_LEFTY]);
+                     stick_x, stick_y);
             snprintf(player->pad_live[1], sizeof(player->pad_live[1]),
                      NK_UI_STR(ADAPTER_CONTROL_PSP_STICK_LIVE),
                      (unsigned)psp_x, (unsigned)psp_y,
@@ -4243,6 +4255,11 @@ static bool player_ui_take_event(PlayerUiNk *player, const SDL_Event *event, boo
 
 bool player_ui_nk_handle_event(PlayerUiNk *player, const SDL_Event *event) {
     return player_ui_take_event(player, event, false);
+}
+
+void player_ui_nk_hold_sticks(PlayerUiNk *player, bool hold) {
+    if (player == NULL || !player->ready) return;
+    nk_ui_input_hold_sticks(&player->input.input, hold, player_ui_nk_now_s(player));
 }
 
 bool player_ui_nk_try_pad_button(PlayerUiNk *player, const SDL_Event *event) {

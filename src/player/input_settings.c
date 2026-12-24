@@ -938,6 +938,13 @@ NkResult input_settings_flush(InputSettingsState *state) {
     return input_settings_save(state, NULL);
 }
 
+bool input_settings_leave(InputSettingsState *state) {
+    if (!state) return true;
+    bool leave_anyway = state->leave_unsaved;   /* the write clears it */
+    state->leave_unsaved = input_settings_flush(state) != NK_OK && !leave_anyway;
+    return !state->leave_unsaved;
+}
+
 NkResult input_settings_save_if_dirty(InputSettingsState *state) {
     if (!state || !state->dirty) return NK_OK;
     /* A capture or a calibration still running may change the mapping again. */
@@ -1232,6 +1239,18 @@ bool input_settings_is_calibrating(const InputSettingsState *state) {
     return state && state->calib.stage != CALIBRATION_STAGE_INACTIVE;
 }
 
+bool input_settings_reads_sticks(const InputSettingsState *state) {
+    return state && (state->capturing || state->calib.stage == CALIBRATION_STAGE_REST ||
+                     state->calib.stage == CALIBRATION_STAGE_EXTREMES);
+}
+
+int16_t input_settings_stick_value(const InputSettingsState *state, int psp_axis,
+                                   const int16_t host_axes[NK_HOST_AXIS_COUNT]) {
+    if (!state || !host_axes || psp_axis < 0 || psp_axis >= NK_PSP_AXIS_COUNT) return 0;
+    int axis = state->profile.axes[psp_axis].host_axis;
+    return axis >= 0 && axis < NK_HOST_AXIS_COUNT ? host_axes[axis] : 0;
+}
+
 GuidedCalibrationStage input_settings_get_calibration_stage(const InputSettingsState *state) {
     return state ? state->calib.stage : CALIBRATION_STAGE_INACTIVE;
 }
@@ -1239,10 +1258,8 @@ GuidedCalibrationStage input_settings_get_calibration_stage(const InputSettingsS
 bool input_settings_update_calibration(InputSettingsState *state, int delta_ms, const int16_t host_axes[NK_HOST_AXIS_COUNT]) {
     if (!state || state->calib.stage == CALIBRATION_STAGE_INACTIVE) return false;
 
-    int ax_x = state->profile.axes[NK_PSP_AXIS_ANALOG_X].host_axis;
-    int ax_y = state->profile.axes[NK_PSP_AXIS_ANALOG_Y].host_axis;
-    int16_t cur_x = (host_axes && ax_x >= 0 && ax_x < NK_HOST_AXIS_COUNT) ? host_axes[ax_x] : 0;
-    int16_t cur_y = (host_axes && ax_y >= 0 && ax_y < NK_HOST_AXIS_COUNT) ? host_axes[ax_y] : 0;
+    int16_t cur_x = input_settings_stick_value(state, NK_PSP_AXIS_ANALOG_X, host_axes);
+    int16_t cur_y = input_settings_stick_value(state, NK_PSP_AXIS_ANALOG_Y, host_axes);
     int16_t cur_lt = (host_axes && NK_HOST_AXIS_LEFT_TRIGGER < NK_HOST_AXIS_COUNT) ? host_axes[NK_HOST_AXIS_LEFT_TRIGGER] : 0;
     int16_t cur_rt = (host_axes && NK_HOST_AXIS_RIGHT_TRIGGER < NK_HOST_AXIS_COUNT) ? host_axes[NK_HOST_AXIS_RIGHT_TRIGGER] : 0;
 

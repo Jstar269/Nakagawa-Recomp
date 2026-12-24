@@ -1572,6 +1572,33 @@ static int test_stick_hysteresis(void) {
     return 1;
 }
 
+/* #5915: while a page reads the sticks itself they press nothing and are still followed; the
+   d-pad works as always, and a stick held through it moves again only once pushed anew. */
+static int test_held_sticks_press_nothing(void) {
+    NkUiInput in;
+    NkUiEvent ev[NK_UI_INPUT_MAX_EVENTS];
+    double wake;
+    nk_ui_input_init(&in);
+    (void)nk_ui_input_stick(&in, 0.0f, 1.0f, 3, NK_UI_PAD_NEUTRAL, 0.0, ev, 4);
+    CHECK(nk_ui_input_next_wake(&in, &wake), "hold: a stick held down repeats");
+    nk_ui_input_hold_sticks(&in, true, 0.1);
+    CHECK(!nk_ui_input_next_wake(&in, &wake) && nk_ui_input_poll(&in, 9.0, ev, 4) == 0u,
+          "hold: its repeat ends when the hold begins");
+    CHECK(nk_ui_input_stick(&in, 1.0f, 0.0f, 3, NK_UI_PAD_NEUTRAL, 9.1, ev, 4) == 0u &&
+              nk_ui_input_scroll(&in, 1.0f, 3, NK_UI_PAD_NEUTRAL, ev, 4) == 0u,
+          "hold: a turned stick presses and scrolls nothing");
+    CHECK(nk_ui_input_button(&in, NK_UI_BTN_DOWN, true, 3, NK_UI_PAD_NEUTRAL, 9.2, ev, 4) == 1u &&
+              ev[0].type == NK_UI_EV_NAV, "hold: the d-pad still moves");
+    (void)nk_ui_input_button(&in, NK_UI_BTN_DOWN, false, 3, NK_UI_PAD_NEUTRAL, 9.3, ev, 4);
+    nk_ui_input_hold_sticks(&in, false, 9.4);
+    CHECK(nk_ui_input_stick(&in, 0.9f, 0.0f, 3, NK_UI_PAD_NEUTRAL, 9.5, ev, 4) == 0u &&
+              !nk_ui_input_next_wake(&in, &wake), "hold: a stick still held afterwards rests");
+    (void)nk_ui_input_stick(&in, 0.0f, 0.0f, 3, NK_UI_PAD_NEUTRAL, 9.6, ev, 4);
+    CHECK(nk_ui_input_stick(&in, 0.9f, 0.0f, 3, NK_UI_PAD_NEUTRAL, 9.7, ev, 4) == 1u &&
+              ev[0].dir == NK_UI_DIR_RIGHT, "hold: let go and pushed again, it moves");
+    return 1;
+}
+
 /* One glyph set from the active device: keyboard and mouse until a pad connects
    or is used, the pad's set while it is the active device, and back to the
    keyboard when it disconnects. Pointer motion alone never switches. */
@@ -2978,6 +3005,7 @@ int main(int argc, char **argv) {
         !test_nested_scroller_hides_its_list() || !test_dialog_trap_and_scope_memory() || !test_tab_cycle_and_repair() ||
         !test_repair_brings_the_stand_in_into_view() ||
         !test_repeat_timing() || !test_direction_holders() || !test_stick_hysteresis() ||
+        !test_held_sticks_press_nothing() ||
         !test_event_construction() ||
         !test_prompt_style_follows_device() || !test_touch_input() ||
         !test_utf8() || !test_label_table() || !test_prompt_bounds() ||

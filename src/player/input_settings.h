@@ -524,6 +524,13 @@ NkResult input_settings_save_if_dirty(InputSettingsState *state);
 NkResult input_settings_flush(InputSettingsState *state);
 
 /**
+ * @brief Leaving the Controls page, whichever way: input_settings_flush, and whether to go.
+ * @return false once when the write failed, so the page stays to say so; leaving again
+ *         without a change goes without saving.
+ */
+bool input_settings_leave(InputSettingsState *state);
+
+/**
  * @brief Adjust inner deadzone within validated bounds [0, 32766].
  * @param axis_idx NK_PSP_AXIS_ANALOG_X or NK_PSP_AXIS_ANALOG_Y, or -1 for both.
  * @param delta change in value (positive or negative).
@@ -629,6 +636,19 @@ void input_settings_cancel_calibration(InputSettingsState *state);
  * @brief Check if guided calibration is currently active.
  */
 bool input_settings_is_calibrating(const InputSettingsState *state);
+
+/**
+ * @brief True while the page reads the sticks itself: a control waits for its button or key, or
+ * the calibration takes its samples. A stick then moves nothing on the page.
+ */
+bool input_settings_reads_sticks(const InputSettingsState *state);
+
+/**
+ * @brief The live value of the controller stick that drives the PSP stick.
+ * @param psp_axis NK_PSP_AXIS_ANALOG_X or NK_PSP_AXIS_ANALOG_Y.
+ */
+int16_t input_settings_stick_value(const InputSettingsState *state, int psp_axis,
+                                   const int16_t host_axes[NK_HOST_AXIS_COUNT]);
 
 /**
  * @brief Get current stage of guided calibration.

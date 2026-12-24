@@ -234,6 +234,48 @@ char *player_ui_test_clipboard_text(void) {
     return s_ui_test_clipboard_set ? SDL_strdup(s_ui_test_clipboard) : NULL;
 }
 
+/* VIRTUAL_PAD=1 connects SDL's own virtual controller, which the launcher opens as it does a
+   real one, and VIRTUAL_PAD=0 unplugs it. While it is connected the script's PAD_ steps are
+   its own: its sticks and triggers really move, so the live input the Controls page reads is
+   theirs too. */
+static SDL_JoystickID s_ui_test_pad;
+
+static bool player_ui_test_virtual_pad(bool connect) {
+    if (!connect) {
+        SDL_JoystickID id = s_ui_test_pad;
+        s_ui_test_pad = 0;
+        return id != 0 && SDL_DetachVirtualJoystick(id);
+    }
+    SDL_VirtualJoystickDesc desc;
+    SDL_INIT_INTERFACE(&desc);
+    desc.type = SDL_JOYSTICK_TYPE_GAMEPAD;
+    desc.naxes = SDL_GAMEPAD_AXIS_COUNT;
+    desc.axis_mask = (1u << SDL_GAMEPAD_AXIS_COUNT) - 1u;
+    desc.nbuttons = SDL_GAMEPAD_BUTTON_COUNT;
+    desc.button_mask = (1u << SDL_GAMEPAD_BUTTON_COUNT) - 1u;
+    desc.name = "UI test controller";
+    /* The run's hidden window never has the focus SDL wants for a controller's input. */
+    (void)SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
+    if (s_ui_test_pad == 0) s_ui_test_pad = SDL_AttachVirtualJoystick(&desc);
+    return s_ui_test_pad != 0;
+}
+
+/* Makes a scripted pad event the virtual controller's, when one is connected. */
+static void player_ui_test_from_virtual_pad(SDL_Event *event) {
+    if (s_ui_test_pad == 0) return;
+    if (event->type == SDL_EVENT_GAMEPAD_BUTTON_DOWN || event->type == SDL_EVENT_GAMEPAD_BUTTON_UP) {
+        event->gbutton.which = s_ui_test_pad;
+    } else if (event->type == SDL_EVENT_GAMEPAD_AXIS_MOTION) {
+        const bool trigger = event->gaxis.axis == SDL_GAMEPAD_AXIS_LEFT_TRIGGER ||
+                             event->gaxis.axis == SDL_GAMEPAD_AXIS_RIGHT_TRIGGER;
+        event->gaxis.which = s_ui_test_pad;
+        /* A trigger rests at its axis's lowest value. */
+        (void)SDL_SetJoystickVirtualAxis(SDL_GetJoystickFromID(s_ui_test_pad), event->gaxis.axis,
+                                         (Sint16)(trigger ? event->gaxis.value * 2 - 32768
+                                                          : event->gaxis.value));
+    }
+}
+
 static int player_ui_test_hex_digit(char c) {
     if (c >= '0' && c <= '9') return c - '0';
     if (c >= 'a' && c <= 'f') return c - 'a' + 10;
@@ -785,18 +827,32 @@ int player_ui_test_next_event(const char *script, size_t *cursor,
         event->button.y = s_ui_test_mouse_y;
         return 1;
     }
-    if (strncmp(token, "PAD_RIGHT_Y=", 12) == 0) {
-        /* The right stick's push in percent, down positive; it stays there until the next. */
-        int percent = 0;
-        char trailing = '\0';
-        if (sscanf(token + 12, "%d%c", &percent, &trailing) != 1 || percent < -100 ||
-            percent > 100) {
-            return -1;
-        }
-        event->type = SDL_EVENT_GAMEPAD_AXIS_MOTION;
-        event->gaxis.axis = SDL_GAMEPAD_AXIS_RIGHTY;
-        event->gaxis.value = (Sint16)(percent * 32767 / 100);
+    if (strcmp(token, "VIRTUAL_PAD=1") == 0 || strcmp(token, "VIRTUAL_PAD=0") == 0) {
+        event->type = SDL_EVENT_USER;
+        event->user.code = PLAYER_UI_TEST_ACTION_VIRTUAL_PAD;
+        event->user.windowID = token[12] == '1' ? 1u : 0u;
         return 1;
+    }
+    {
+        /* A stick's push in percent, right and down positive; it stays there until the next. */
+        static const struct { const char *name; SDL_GamepadAxis axis; } sticks[] = {
+            { "PAD_LEFT_X=", SDL_GAMEPAD_AXIS_LEFTX }, { "PAD_LEFT_Y=", SDL_GAMEPAD_AXIS_LEFTY },
+            { "PAD_RIGHT_X=", SDL_GAMEPAD_AXIS_RIGHTX }, { "PAD_RIGHT_Y=", SDL_GAMEPAD_AXIS_RIGHTY }
+        };
+        for (size_t i = 0; i < sizeof(sticks) / sizeof(sticks[0]); i++) {
+            size_t length = strlen(sticks[i].name);
+            int percent = 0;
+            char trailing = '\0';
+            if (strncmp(token, sticks[i].name, length) != 0) continue;
+            if (sscanf(token + length, "%d%c", &percent, &trailing) != 1 || percent < -100 ||
+                percent > 100) {
+                return -1;
+            }
+            event->type = SDL_EVENT_GAMEPAD_AXIS_MOTION;
+            event->gaxis.axis = (Uint8)sticks[i].axis;
+            event->gaxis.value = (Sint16)(percent * 32767 / 100);
+            return 1;
+        }
     }
     if (strcmp(token, "PAD_LEFT_TRIGGER=100") == 0 || strcmp(token, "PAD_LEFT_TRIGGER=0") == 0 ||
         strcmp(token, "PAD_RIGHT_TRIGGER=100") == 0 || strcmp(token, "PAD_RIGHT_TRIGGER=0") == 0) {
@@ -2337,6 +2393,13 @@ void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *win
             /* Its length only: what it holds may stand for a password. */
             printf("[PLAYER_UI_TEST] clipboard bytes=%u\n", scripted_event.user.windowID);
         } else if (scripted_event.type == SDL_EVENT_USER &&
+                   scripted_event.user.code == PLAYER_UI_TEST_ACTION_VIRTUAL_PAD) {
+            if (!player_ui_test_virtual_pad(scripted_event.user.windowID != 0u)) {
+                fprintf(stderr, "[PLAYER_UI_TEST] VIRTUAL_PAD failed: %s\n", SDL_GetError());
+                t->failed = true;
+                *running = false;
+            }
+        } else if (scripted_event.type == SDL_EVENT_USER &&
             scripted_event.user.code == PLAYER_UI_TEST_ACTION_WAIT_PACKAGE_FAILURE) {
             g_ui_test_waiting_for_package_failure = true;
             t->wait_deadline = ui_test_now + scripted_event.user.timestamp;
@@ -2628,6 +2691,7 @@ void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *win
             if (scripted_event.type == SDL_EVENT_DROP_FILE) {
                 t->drop_data = (char *)scripted_event.drop.data;
             }
+            player_ui_test_from_virtual_pad(&scripted_event);
             if (!SDL_PushEvent(&scripted_event)) {
                 if (t->drop_data) {
                     SDL_free(t->drop_data);
