@@ -23161,6 +23161,7 @@ extern int sr_hle_test_memstick_running(uint64_t *free_clusters);
 extern int sr_hle_test_memstick_walked(uint64_t *free_clusters);
 extern void sr_hle_test_memstick_running_due(uint32_t ms);
 extern void sr_hle_test_set_memstick_walk_hook(void (*hook)(void));
+extern void sr_hle_test_set_memstick_unlistable(const char *name);
 static uint32_t ms_running_random(uint32_t *state) {
     *state ^= *state << 13;
     *state ^= *state >> 17;
@@ -23305,6 +23306,38 @@ static void test_memstick_running_free_matches_a_walk(void) {
                       : "a file that vanishes during the walk counts for nothing");
         sr_hle_test_set_memstick_walk_hook(NULL);
     }
+
+    /* A folder that cannot be listed counts for nothing and is named once: one such folder must
+     * not refuse every save and every growing write. The stick folder itself stays an error.
+     * MUTANT: the walk fails on the folder -- the query answers a host I/O error. */
+    snprintf(path, sizeof path, "%s/KEEP/LOCKED", root);
+    nk_platform_mkdir_p(path);
+    snprintf(path, sizeof path, "%s/KEEP/LOCKED/IN.BIN", root);
+    expect(sdt_write(path, "x", 1u), "the folder that cannot be listed holds a file");
+    snprintf(path, sizeof path, "%s/KEEP/ONE.BIN", root);
+    expect(sdt_write(path, "x", 1u), "and there is a file beside it");
+    sr_hle_test_set_memstick_unlistable("LOCKED");
+    {
+        FILE *capture;
+        int saved_fd;
+        char log[2048] = {0};
+        const int capturing = hle_data_stderr_capture_begin(&capture, &saved_fd);
+        const int first = io_memstick_capacity(info);
+        const uint32_t shown = info[1];
+        const int second = io_memstick_capacity(info);
+        const int admits = io_memstick_card_admits(0u, 1u, NULL, NULL);
+        sr_hle_test_set_memstick_card_clusters(0u);
+        const uint32_t saved = sdt_full_save("NEWSAVE");
+        if (capturing) hle_data_stderr_capture_end(capture, saved_fd, log, sizeof(log));
+        expect(first && shown == 3u && second && admits == 1 && saved == 0u,
+               "a folder that cannot be listed is left out: a query answers, a write and a SAVE land");
+        const char *named = strstr(log, "LOCKED\" could not be read");
+        expect(capturing && named && !strstr(named + 1, "LOCKED\" could not be read"),
+               "and the log names its path once");
+    }
+    sr_hle_test_set_memstick_unlistable("hle_memstick_running");
+    expect(!io_memstick_capacity(info), "a stick folder that cannot be listed itself is still an error");
+    sr_hle_test_set_memstick_unlistable(NULL);
 
     sr_hle_test_set_memstick_card_clusters(0u);
     s_det_clock = saved_det_clock;
