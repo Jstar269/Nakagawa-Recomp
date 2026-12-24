@@ -644,7 +644,7 @@ NkUiTextBackend nk_ui_text_fixed(void);
 #define NK_UI_EN_REMOVE_NO_BUILD_NOTE "It leaves your library. There are no built files listed for removal."
 #define NK_UI_EN_REMOVE_BUILT_FILES "Built files"
 #define NK_UI_EN_REMOVE_FREED_SPACE_FORMAT "Frees %s"
-#define NK_UI_EN_REMOVE_DISC_UNTOUCHED "The disc image on your PC is not touched."
+#define NK_UI_EN_REMOVE_DISC_UNTOUCHED "Your disc image is not touched."
 #define NK_UI_EN_REMOVE_DISC_DELETED "Removing this game can delete disc images. Back up any image you want to keep first."
 #define NK_UI_EN_REMOVE_IMPORTED_DISC_FORMAT "Imported disc copy to delete: %s"
 #define NK_UI_EN_REMOVE_IMAGE_FORMAT "This is the image at %s."
