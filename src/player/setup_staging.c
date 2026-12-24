@@ -1561,10 +1561,14 @@ static bool stage_import_refuse(char *error, size_t error_size, const char *mess
     return false;
 }
 
-/* A file over the import's limit: names the limit, from max_bytes (#4872). */
-static bool stage_import_too_large(char *error, size_t error_size, uint64_t max_bytes) {
+/* A file over the import's limit: the import's own sentence, else one that names the limit from
+   max_bytes (#4872). */
+static bool stage_import_too_large(char *error, size_t error_size,
+                                   const PlayerStageImportOptions *options) {
+    const uint64_t max_bytes = options->max_bytes;
     const uint64_t mb = 1024ULL * 1024ULL, gb = mb * 1024ULL;
     char limit[32];
+    if (options->too_large) return stage_import_refuse(error, error_size, options->too_large);
     /* A whole number reads as one: "2 GB", not "2.00 GB". */
     if (max_bytes >= gb && max_bytes % gb == 0u) {
         snprintf(limit, sizeof(limit), "%llu GB", (unsigned long long)(max_bytes / gb));
@@ -1796,7 +1800,7 @@ static bool stage_import_copy(PlayerStageReadFn read_fn, void *read_ctx,
         }
         if (got == 0) break;
         if ((uint64_t)got > options->max_bytes - total) {
-            (void)stage_import_too_large(too_large, sizeof(too_large), options->max_bytes);
+            (void)stage_import_too_large(too_large, sizeof(too_large), options);
             failure = too_large;
             break;
         }
@@ -2109,7 +2113,7 @@ bool player_stage_import_stream_verified(PlayerStageReadFn read_fn, void *read_c
         return stage_import_refuse(error, error_size, "The picked file name or destination folder is invalid.");
     }
     if (options->expected_bytes >= 0 && (uint64_t)options->expected_bytes > options->max_bytes) {
-        return stage_import_too_large(error, error_size, options->max_bytes);
+        return stage_import_too_large(error, error_size, options);
     }
 
     char final[NK_MAX_PATH], temp[NK_MAX_PATH], digest[NK_MAX_PATH], digest_temp[NK_MAX_PATH];

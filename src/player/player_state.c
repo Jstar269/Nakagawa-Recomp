@@ -8025,6 +8025,18 @@ void player_early_exit_details(NkHostKind host, int exit_code, uint64_t elapsed_
              exit_code, (unsigned long long)elapsed_ms);
 }
 
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+NkHostKind (*g_player_state_test_run_host)(void) = NULL;
+#endif
+
+/* The host whose exit codes a finished run's card reads. */
+static NkHostKind player_run_host(void) {
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+    if (g_player_state_test_run_host) return g_player_state_test_run_host();
+#endif
+    return nk_platform_host_kind();
+}
+
 void player_app_set_game_stop_error(PlayerApp *app, const char *code,
                                     const char *boundary, unsigned int issue,
                                     int exit_code, uint64_t elapsed_ms,
@@ -8140,7 +8152,7 @@ void player_app_set_game_stop_error(PlayerApp *app, const char *code,
                              "again. If it keeps happening, use Copy details and include the "
                              "report when you ask for help.",
                              "Back to library", VIEW_LIBRARY);
-        player_early_exit_details(nk_platform_host_kind(), exit_code, elapsed_ms,
+        player_early_exit_details(player_run_host(), exit_code, elapsed_ms,
                                   app->last_error.details, sizeof(app->last_error.details));
     } else if (strcmp(code, "RUNTIME_START_TIMEOUT") == 0) {
         player_app_set_error(app, code, "Game couldn't start",
@@ -10649,6 +10661,12 @@ bool player_app_monitor_game_session(PlayerApp *app, uint64_t now_ms) {
        exit 0 after the first frame is a short but successful run (#306).
        window_ready alone is not that: it is written before guest code runs. */
     bool premature_exit = elapsed_ms < 500 && (code != 0 || !app->child_first_frame);
+    /* On Android the title's process says itself that its runtime never ran. It may take longer
+       than 500 ms to say so: the process, its activity and SDL start first (#4872). */
+    if (player_run_host() == NK_HOST_ANDROID && (code == 126 || code == 127) &&
+        !player_session_has_boot_event(app->boot_event_file_path)) {
+        premature_exit = true;
+    }
     bool runtime_failed = premature_exit || code != 0 || has_semantic_stop;
     if (!runtime_failed && app->child_first_frame) player_offer_ace_after_play(app);
     /* Restart game on the card relaunches this one. */
@@ -15817,6 +15835,7 @@ bool player_android_file_run(const PlayerAndroidFileJob *job, char *error, size_
     PlayerStageImportOptions options = {
         .max_bytes = NK_ANDROID_FILE_MAX_BYTES,
         .expected_bytes = -1,
+        .too_large = NK_UI_STR(ANDROID_FILE_TOO_LARGE),
         .keep_digest = false,
         .lease = NULL,
         .library_path = NULL,

@@ -140,7 +140,8 @@ title screen measured ran at about 12 frames per second; gameplay speed remains 
   folder (`TitleLibrary.java`); it refuses any other library, and its process ends with exit
   status 126. A library that does not start (SDL cannot load it, or it has no
   `nk_android_title_main`) ends the process with exit status 127, so the player never waits for
-  a run that did not begin. The card's details name both codes (`player_early_exit_details`).
+  a run that did not begin. However long either takes, the card is "Game couldn't start", and its
+  details name both codes (`player_early_exit_details`).
 
 ## Online play (Experimental)
 

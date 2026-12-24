@@ -2345,7 +2345,7 @@ static int repeat_launch_child_mode(void) {
     if (code_text && *code_text) {
         char *end = NULL;
         long parsed = strtol(code_text, &end, 10);
-        if (!end || *end || parsed < 0 || parsed > 125) return 2;
+        if (!end || *end || parsed < 0 || parsed > 127) return 2;
         exit_code = (int)parsed;
     }
     const char *memstick = getenv("SR_MEMSTICK");
@@ -14831,6 +14831,37 @@ static void test_early_exit_details_name_android_codes(void) {
     player_early_exit_details(NK_HOST_LINUX, 127, 300u, out, sizeof(out));
     assert(strcmp(out, "Exit code 127 after 300 ms.") == 0);
 }
+
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+static NkHostKind g_test_run_host;
+
+static NkHostKind test_run_host(void) { return g_test_run_host; }
+
+/* #4872: the card itself, for a run whose child ended after `elapsed_ms` with `exit_code`. */
+static void check_run_exit_card(PlayerApp *app, NkHostKind host, int exit_code,
+                                const char *boot_phase, uint64_t elapsed_ms, const char *error_code,
+                                const char *title, const char *details) {
+    char code[8];
+    snprintf(code, sizeof(code), "%d", exit_code);
+    memset(&app->last_error, 0, sizeof(app->last_error));
+    app->active_view = VIEW_LIBRARY;
+    set_environment_value("NK_REPEAT_LAUNCH_EXIT_CODE", code);
+    set_environment_value("NK_REPEAT_LAUNCH_BOOT_PHASE", boot_phase);
+    assert(player_app_launch_game(app, 0));
+    app->launch_time_ms = 1000u;
+    assert(nk_launch_wait(&app->launch_session, 10000) == exit_code);
+    g_test_run_host = host;
+    g_player_state_test_run_host = test_run_host;
+    assert(player_app_monitor_game_session(app, 1000u + elapsed_ms));
+    g_player_state_test_run_host = NULL;
+    assert(!app->is_game_running);
+    assert_session_released(&app->launch_session);
+    assert(app->active_view == VIEW_ERROR);
+    assert(strcmp(app->last_error.error_code, error_code) == 0);
+    assert(strcmp(app->last_error.title, title) == 0);
+    assert(strcmp(app->last_error.details, details) == 0);
+}
+#endif /* NK_PLAYER_STATE_TEST_SEAMS */
 
 /* #3781: a stray argument or an unknown option the launcher ignores is named in the Library's
  * notice and the log. A control or bidirectional character in it is shown as '?': an escape
@@ -29797,10 +29828,12 @@ static void test_android_file_job(void) {
     assert(!player_android_file_run(&job, error, sizeof(error)));
     assert(error[0] != '\0' && test_android_file_left_over(dest) == 0u);
 
-    /* A file over the size cap is refused before the unpacker is called. */
+    /* A file over the size cap is refused before the unpacker is called. A game's export has one
+       size, so no smaller file is asked for (#4872). */
     memset(&t, 0, sizeof(t));
     t.claim_bytes = (int64_t)NK_ANDROID_FILE_MAX_BYTES + 1;
     assert(!player_android_file_run(&job, error, sizeof(error)));
+    assert(strcmp(error, "This file is too large for the app to read.") == 0);
     assert(t.unpack_calls == 0u && error[0] != '\0' && test_android_file_left_over(dest) == 0u);
 
     /* A job cancelled before it starts copies and unpacks nothing. */
@@ -40574,6 +40607,29 @@ int main(int argc, char **argv) {
         /* The same seam appending only window_ready is still a premature exit. */
         short_exit_run(rep, "0", "", 0, 8000u, append_window_ready_after_live_read);
         assert(strcmp(rep->last_error.error_code, "RUNTIME_PREMATURE_EXIT") == 0);
+
+        /* #4872: Android's two codes for a title that never ran are a failed start with their
+           meaning in the details, however long its process took to give them.
+           Failing before: from 500 ms on, "Game closed unexpectedly" and the bare number. */
+        static const struct { int code; uint64_t ms; const char *details; } failed_starts[] = {
+            {126, 499u, "The game's files were refused. Exit code 126 after 499 ms."},
+            {126, 900u, "The game's files were refused. Exit code 126 after 900 ms."},
+            {127, 499u, "The game's library didn't load. Exit code 127 after 499 ms."},
+            {127, 500u, "The game's library didn't load. Exit code 127 after 500 ms."},
+            {127, 20000u, "The game's library didn't load. Exit code 127 after 20000 ms."},
+        };
+        for (size_t i = 0u; i < sizeof(failed_starts) / sizeof(failed_starts[0]); ++i) {
+            check_run_exit_card(rep, NK_HOST_ANDROID, failed_starts[i].code, "",
+                                failed_starts[i].ms, "RUNTIME_PREMATURE_EXIT",
+                                "Game couldn't start", failed_starts[i].details);
+        }
+        /* A runtime that ran, another code and another system keep the ordinary card. */
+        check_run_exit_card(rep, NK_HOST_ANDROID, 127, "window_ready", 900u, "RUNTIME_ERROR_EXIT",
+                            "Game closed unexpectedly", "Exit code 127 after 900 ms.");
+        check_run_exit_card(rep, NK_HOST_ANDROID, 1, "", 900u, "RUNTIME_ERROR_EXIT",
+                            "Game closed unexpectedly", "Exit code 1 after 900 ms.");
+        check_run_exit_card(rep, NK_HOST_LINUX, 127, "", 900u, "RUNTIME_ERROR_EXIT",
+                            "Game closed unexpectedly", "Exit code 127 after 900 ms.");
 #endif /* NK_PLAYER_STATE_TEST_SEAMS */
         set_environment_value("NK_REPEAT_LAUNCH_EXIT_CODE", "0");
         set_environment_value("NK_REPEAT_LAUNCH_BOOT_PHASE", "");
