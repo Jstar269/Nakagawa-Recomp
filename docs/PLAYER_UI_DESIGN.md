@@ -585,7 +585,8 @@ STEAM (the [Add to Steam](#add-to-steam-built) dialog), BUILD FOR ANDROID (EXPER
 [Build for Android](#build-for-android-built) dialog, on a PC), REPORT A PROBLEM, and REMOVE FROM LIBRARY (a `DANGER`
 button). ADD TO STEAM, BUILD FOR ANDROID and REMOVE FROM LIBRARY are for a disc the user added and are left off the showcase demos;
 ADD TO STEAM is also left off a disc whose ID is not letters, digits, `-` and `_`, which a shortcut cannot name.
-REMOVE FROM LIBRARY is also left off while that game starts or runs, a package builds or a disc is being copied.
+REMOVE FROM LIBRARY is also left off while that game starts or runs, a package builds, a disc is being copied or
+another game is being removed.
 Prompt bar: MOVE, SELECT, BACK.
 
 ### Stop game (built)
@@ -622,19 +623,29 @@ an installed build never asks, and no setting turns the question off. Prompt bar
 A flow card, 640 px wide, opened over the title page. Cancel has the first focus, and Back closes it, as Cancel
 does. The eyebrow is REMOVE FROM LIBRARY with a `warning` triangle, then "Remove *title*?" in `TITLE`. A box lists
 what Nakagawa built for the game, each item with its size: the built package, the build cache (packages and
-bring-up), and the disc files Nakagawa copied. A `warning` FREES line gives the total. A `ready` line says the disc
+bring-up), and the disc files Nakagawa copied. A `warning` FREES line gives the total. The card opens at once: a
+worker adds up the sizes, "Measuring…" stands in each one's place until then, and every button works meanwhile
+(#5531). The size of a choice below is in the line under it, never on its button. A choice too wide for the card
+wraps. An imported disc copy is named by its write record, its identity and its size, without reading it. A `ready` line says the disc
 image on the user's PC is not touched. The game's saves are the copied disc's Memory Stick folder and its
-per-user save folder. They get their own box, unticked every time the dialog opens; under it, "Your saves stay." in
+per-user save folder. They get their own box, unticked every time the dialog opens; under it, its size and "Your saves stay." in
 `muted`, or in `error` once the box is ticked, "Your saves for this game will be deleted too. A backup of them is
 kept first: Saves can restore it if you add the game again." REMOVE backs those folders up before it deletes
 anything, into the backup folder [Saves](#saves-built) lists, which a removal leaves alone; when a backup can't be
 written, nothing is removed and the error card says why. A game with nothing
 built and no saves says so. A second box, also unticked every time, reads "Also delete the decrypted files and disc
-copy (*size*)" (#2003): the decrypted files the disc check wrote (`titles/<DISC_ID>/decrypted`, the folder where a
+copy" (#2003): the decrypted files the disc check wrote (`titles/<DISC_ID>/decrypted`, the folder where a
 user may also put their own) and the disc image Nakagawa expanded or converted (`<user data>/discs/<DISC_ID>`).
-Under it, "They stay, so adding this game again is quicker." in `muted`, or in `error` once ticked, "They go too,
+Under it, its size and "They stay, so adding this game again is quicker." in `muted`, or in `error` once ticked, "They go too,
 with any decrypted files you added yourself. Your disc image stays." REMOVE (`DANGER`) removes the title, deletes
-those folders (the saves and the disc copy only when their boxes are ticked), and returns to the library. Focus lands on the tile that took the removed title's place, or on the add
+those folders (the saves and the disc copy only when their boxes are ticked), and returns to the library.
+A worker does it, and the card stays up while it runs (#5531): "Removing *title*…", then what it does now ("Files
+deleted: *count*", or "Checking the disc copy: *percent*" while an imported copy is read whole before it goes),
+"Keep Nakagawa open until this is done." and both buttons off. Presses made meanwhile do nothing, then or on the
+library that follows. No game, build, disc check or added disc starts until it is over. The library's own entry
+goes after the files, so a removal that fails, or that closing the player stopped at a file, leaves the game in the
+library, and the next Remove takes up the rest. A disc copy that is no longer what Nakagawa wrote, or is in use,
+stays, and the library says so. Focus lands on the tile that took the removed title's place, or on the add
 card when it was the last, and the page turns to it. The folders are found from the disc ID under the player's own
 roots, never from a path stored in the library. The disc image on the user's PC and the shared manifests are
 never on the list. Those folders and saves are the disc ID's, so while another image with the same

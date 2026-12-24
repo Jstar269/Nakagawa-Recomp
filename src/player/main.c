@@ -569,7 +569,7 @@ static void content_import_start(PlayerApp *app, const char *uri, PlayerFontPick
     }
     job->thread = SDL_CreateThread(content_import_worker, "content-import", job);
     if (!job->thread) {
-        app->declined_content_import = job->declined;
+        if (job->declined) app->declined_content_import = job->declined;
         content_import_release(job);
         content_import_refused(app, font, "Nakagawa could not start the import worker.");
         return;
@@ -594,8 +594,10 @@ static void content_import_shutdown(PlayerApp *app) {
         return;
     }
     SDL_WaitThread(thread, NULL);
-    app->declined_content_import = job->lease;
-    job->lease = NULL;
+    if (job->lease) {
+        app->declined_content_import = job->lease;
+        job->lease = NULL;
+    }
     content_import_release(job);
 }
 

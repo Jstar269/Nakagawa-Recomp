@@ -1276,8 +1276,10 @@ checks are host tests of the same code.
 A picked disc stays pending until the library saves the title. Refusing the disc or leaving
 the setup disc flow clears the pending copy. Startup and the next disc import recover an
 interrupted copy. A disc already saved in the library keeps its copy. Title removal lists any
-imported copy it will reclaim and verifies the copy against its write record. Files without a
-matching record stay in place.
+imported copy it will reclaim, by its write record, its identity and its size. Before it deletes the copy, the
+removal's worker reads all of it once and checks it against the record. Files without a matching record stay in
+place. A declined copy is checked and deleted on a worker too; closing the launcher waits at most ten seconds for
+it, and then the next startup recovers it.
 
 SDL can stop the copy between stream reads. It offers no way to interrupt a provider call
 already in progress, so closing the launcher detaches a worker still in such a call and records

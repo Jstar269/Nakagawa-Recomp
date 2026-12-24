@@ -17157,6 +17157,77 @@ static void test_remove_from_library(void) {
           "the disc copy box toggles");
     action = activate_remove_button(PLAYER_UI_ID_REMOVE_CANCEL, &remove);
     CHECK(action.kind == PLAYER_UI_ACTION_BACK, "Cancel leaves the dialog");
+    /* #5531: until the sizes are known the card says so in their place, the choices read the
+       same, and everything on it works. Failing before: the card opened only with its sizes. */
+    remove.measuring = true;
+    nk_ui_begin(ui, 0.0);
+    (void)player_ui_screen_remove(ui, &remove);
+    (void)end_frame(ui);
+    (void)dump_frame(ui, dump, sizeof(dump));
+    CHECK(strstr(dump, "Built package") != NULL && strstr(dump, "\"Measuring\xE2\x80\xA6\"") != NULL &&
+              strstr(dump, " MB") == NULL && strstr(dump, " KB") == NULL &&
+              strstr(dump, "FREES") == NULL,
+          "the card shows no size while the files are measured");
+    CHECK(strstr(dump, "\"ALSO DELETE THIS GAME'S SAVES\"") != NULL &&
+              strstr(dump, "\"ALSO DELETE THE DECRYPTED FILES AND DISC COPY\"") != NULL &&
+              dump_says(dump, "Measuring\xE2\x80\xA6 \xC2\xB7 Your saves stay."),
+          "the choices do not wait for a size");
+    CHECK(activate_remove_button(PLAYER_UI_ID_REMOVE_CONFIRM, &remove).kind ==
+                  PLAYER_UI_ACTION_REMOVE_CONFIRM &&
+              activate_remove_button(PLAYER_UI_ID_REMOVE_DISC_COPY, &remove).kind ==
+                  PLAYER_UI_ACTION_REMOVE_TOGGLE_DISC_COPY &&
+              activate_remove_button(PLAYER_UI_ID_REMOVE_CANCEL, &remove).kind ==
+                  PLAYER_UI_ACTION_BACK,
+          "the buttons work while the files are measured");
+    remove.measuring = false;
+    /* While it runs: what goes, how far it is, and no button that acts. */
+    remove.removing = true;
+    remove.progress = "Files deleted: 1234";
+    nk_ui_begin(ui, 0.0);
+    (void)player_ui_screen_remove(ui, &remove);
+    (void)end_frame(ui);
+    (void)dump_frame(ui, dump, sizeof(dump));
+    CHECK(dump_says(dump, "Removing Synthetic Untested Fixture\xE2\x80\xA6") &&
+              strstr(dump, "Files deleted: 1234") != NULL &&
+              strstr(dump, "Keep Nakagawa open until this is done.") != NULL &&
+              strstr(dump, "ALSO DELETE") == NULL,
+          "a running removal says so and shows how far it is");
+    CHECK(activate_remove_button(PLAYER_UI_ID_REMOVE_CONFIRM, &remove).kind ==
+                  PLAYER_UI_ACTION_NONE &&
+              activate_remove_button(PLAYER_UI_ID_REMOVE_CANCEL, &remove).kind ==
+                  PLAYER_UI_ACTION_NONE,
+          "nothing on the card acts while the removal runs");
+    remove.removing = false;
+    /* The disc copy's choice at every text size: whole inside the card, with the size below.
+       The window is tall, so the card shows it all without a scroll. Failing before: at Larger
+       the label ran past its button's edge. */
+    for (int pct = 100; pct <= 150; pct += 25) {
+        NkUiViewport window = {1280, 2000, 1.0f, 100, pct, 0.0f, 0.0f};
+        const NkUiScale scale = nk_ui_scale_for_viewport(&window);
+        const NkUiDrawList *draw = NULL;
+        NkUiRect card, choice, label;
+        bool cut = false;
+        nk_ui_set_viewport(ui, &window);
+        nk_ui_begin(ui, 0.0);
+        remove.logical_width = scale.logical_w;
+        remove.logical_height = scale.logical_h;
+        remove.delete_disc_copy = true;
+        (void)player_ui_screen_remove(ui, &remove);
+        draw = end_frame(ui);
+        (void)dump_frame(ui, dump, sizeof(dump));
+        CHECK(nk_ui_element_rect(ui, FLOW_ID_CARD, &card) &&
+                  nk_ui_element_rect(ui, PLAYER_UI_ID_REMOVE_DISC_COPY, &choice) &&
+                  rect_inside(choice, card), "the disc copy choice stays inside its card");
+        CHECK(drawn_text_rect(ui, draw, 1280, PLAYER_UI_ID_REMOVE_DISC_COPY, &label, &cut) &&
+                  label.x >= choice.x && label.x + label.w <= choice.x + choice.w + 0.5f,
+              "its label stays inside its button at every text size");
+        CHECK(dump_says(dump, "5.0 MB \xC2\xB7 This can remove the copied disc"),
+              "the disc copy's size is shown under the choice at every text size");
+    }
+    remove.delete_disc_copy = false;
+    remove.logical_width = 1280.0f;
+    remove.logical_height = 800.0f;
+    set_test_viewport(ui, 1280, 800);
     remove.delete_saves = true;
     nk_ui_begin(ui, 0.0);
     (void)player_ui_screen_remove(ui, &remove);
