@@ -275,7 +275,7 @@ class TestGuestSpanRouting(unittest.TestCase):
                 "target_upload": ("gegpu_validate_guest_fb_descriptor",),
                 "target_patch_vram_dirty": ("gegpu_validate_guest_fb_descriptor",),
                 "tex_source_ptr": ("sr_guest_span_readable",),
-                "depth_readback_for": ("sr_inrange_n(addr, 2u)",),
+                "depth_readback_rows": ("sr_inrange_n(addr, 2u)",),
             },
         }
         for path, owners in cases.items():

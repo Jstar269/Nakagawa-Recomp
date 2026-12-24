@@ -10491,6 +10491,347 @@ static int coherence_run_depth_readback_causes(void) {
     return ok;
 }
 
+/* ---- depth buffers the CPU touches while the GPU draws into them (#3322) ------------------
+ *
+ * An access reads back only the rows it can touch, and a store uploads only those, so every other row
+ * stays newer in the image, or newer in guest VRAM, until something needs it. Each case below runs one
+ * list of steps on the GPU and then on ge.c: a sprite drawn with a depth function (or a block
+ * transfer), then one CPU load or store. Every value loaded and, at the end, every byte of the depth buffer and of the colour target
+ * must be the software renderer's. */
+#define SDA_LIST  0x00100000u
+#define SDA_VTX   0x00102000u
+#define SDA_Z     0x04000000u                  /* 512 x 272, 0x44000 bytes with the XOR's reach inside */
+#define SDA_ZSPAN 0x44000u
+#define SDA_C     0x04100000u                  /* 8888, 512 x 272 */
+#define SDA_CSPAN 0x88000u
+enum { SDA_NEVER = 0, SDA_ALWAYS = 1, SDA_EQUAL = 2, SDA_GREATER = 6 };
+enum { SDA_NONE, SDA_LOAD, SDA_STORE, SDA_SCAN, SDA_FLUSH };   /* FLUSH: what a capture does first */
+enum { SDA_SPRITE, SDA_SOFT, SDA_BLIT };       /* SOFT: the GPU hands the sprite to ge.c */
+
+typedef struct {
+    uint32_t fbp, fmt, zbp;                    /* fbp 0: no draw */
+    int test, write, x0, y0, x1, y1;
+    uint16_t z;
+    uint32_t color, tex;                       /* tex: a 5650 texture of stride 512 at this address */
+    int how;                                   /* SDA_BLIT: copy the box from the picture at `tex` to `fbp` */
+    int access;
+    uint32_t at, bytes;                        /* SDA_SCAN: a word of each 1024 bytes of [at, at + bytes) */
+    uint32_t value;
+} SdaStep;
+
+/* The guest address of depth pixel (x, y) of a buffer of stride 512 at `zbp`. */
+static uint32_t sda_px(uint32_t zbp, uint32_t x, uint32_t y) { return (zbp + (y * 512u + x) * 2u) ^ 0x2040u; }
+
+static void sda_draw(const SdaStep *s) {
+    typedef struct { float u, v; uint32_t c; float x, y, z; } Vtx;
+    const Vtx v[2] = { { (float)s->x0, (float)s->y0, s->color, (float)s->x0, (float)s->y0, (float)s->z },
+                       { (float)s->x1, (float)s->y1, s->color, (float)s->x1, (float)s->y1, (float)s->z } };
+    memcpy(SR_HOST(SDA_VTX), v, sizeof v);
+    uint32_t *dl = (uint32_t *)SR_HOST(SDA_LIST);
+    int p = 0;
+    #define DL_EMIT(cmd, val) dl[p++] = ((uint32_t)(cmd) << 24) | ((val) & 0x00FFFFFFu)
+    DL_EMIT(0x10, 0);
+    if (s->how == SDA_BLIT) {
+        const uint32_t pos = (uint32_t)s->y0 << 10 | (uint32_t)s->x0;
+        DL_EMIT(0xB2, s->tex);
+        DL_EMIT(0xB3, 512u | ((s->tex & 0xFF000000u) >> 8));
+        DL_EMIT(0xB4, s->fbp);
+        DL_EMIT(0xB5, 512u | ((s->fbp & 0xFF000000u) >> 8));
+        DL_EMIT(0xEB, pos);
+        DL_EMIT(0xEC, pos);
+        DL_EMIT(0xEE, (uint32_t)(s->y1 - s->y0 - 1) << 10 | (uint32_t)(s->x1 - s->x0 - 1));
+        DL_EMIT(0xEA, 0);
+        DL_EMIT(0x0F, 0);
+        DL_EMIT(0x0C, 0);
+        ge_run_list(SDA_LIST, 0);
+        return;
+    }
+    DL_EMIT(0x4C, 0);
+    DL_EMIT(0x4D, 0);
+    DL_EMIT(0x9C, s->fbp);
+    DL_EMIT(0x9D, 512u | ((s->fbp & 0xFF000000u) >> 8));
+    DL_EMIT(0x9E, s->zbp);
+    DL_EMIT(0x9F, 512u | ((s->zbp & 0xFF000000u) >> 8));
+    DL_EMIT(0xD2, s->fmt);
+    for (uint32_t cmd = 0x1Du; cmd <= 0x28u; cmd++) DL_EMIT(cmd, 0);
+    DL_EMIT(0xE8, 0);
+    DL_EMIT(0xE9, 0);
+    DL_EMIT(0xD6, 0);
+    DL_EMIT(0xD7, 0xFFFFu);
+    DL_EMIT(0x23, 1);
+    DL_EMIT(0xDE, s->test);
+    DL_EMIT(0xE7, s->write ? 0 : 1);
+    DL_EMIT(0x15, 0);
+    DL_EMIT(0x16, ((FB_H - 1) << 10) | (FB_W - 1));
+    DL_EMIT(0xD4, 0);
+    DL_EMIT(0xD5, ((FB_H - 1) << 10) | (FB_W - 1));
+    if (s->tex) {
+        DL_EMIT(0xA0, s->tex);
+        DL_EMIT(0xA8, 512u | ((s->tex & 0xFF000000u) >> 8));
+        DL_EMIT(0xB8, (8u << 8) | 9u);
+        DL_EMIT(0xC2, 0);
+        DL_EMIT(0xC3, 0);
+        DL_EMIT(0xC6, 0);
+        DL_EMIT(0xC7, (1u << 8) | 1u);
+        DL_EMIT(0xC9, 3);
+        DL_EMIT(0xCB, 0);
+        DL_EMIT(0x1E, 1);
+    }
+    DL_EMIT(0xD3, 0);
+    DL_EMIT(0x12, 3u | (7u << 2) | (3u << 7) | (1u << 23));
+    DL_EMIT(0x01, SDA_VTX);
+    DL_EMIT(0x04, (6u << 16) | 2u);
+    DL_EMIT(0x0F, 0);
+    DL_EMIT(0x0C, 0);
+    #undef DL_EMIT
+    ge_run_list(SDA_LIST, 0);
+}
+
+static int sda_soft_sprite(const GeVtx *p0, const GeVtx *p1, int persp) {
+    (void)p0; (void)p1; (void)persp;
+    return software_fallback_handover(-1, -1) > 0 ? 0 : 1;
+}
+
+/* Run the steps on one renderer from the same VRAM; the loads are folded into *loads, and the two
+ * buffers' final bytes, read as the CPU reads them, go to `out`. */
+static int sda_run(const SdaStep *steps, int n, int gpu, uint64_t *loads, uint8_t *out) {
+    coherence_reset_depths();
+    ge_zbuf_invalidate_guest_span(SDA_Z, 0x00200000u);
+    g_sr_vram_read_pending = 0;
+    memset(SR_HOST(SDA_Z), 0, SDA_ZSPAN);
+    memset(SR_HOST(SDA_C), 0, SDA_CSPAN);
+    GeGpuHooks soft = k_hooks;
+    soft.sprite = sda_soft_sprite;
+    ge_set_gpu_hooks(gpu ? &k_hooks : NULL);
+    sr_gpu_vram_dirty(SDA_Z, 0x00200000u);
+    *loads = 1469598103934665603ull;
+    for (int i = 0; i < n; i++) {
+        const SdaStep *s = &steps[i];
+        const unsigned long blits = s_cnt_xferblit;
+        if (gpu && s->how == SDA_SOFT) ge_set_gpu_hooks(&soft);
+        if (s->fbp) sda_draw(s);
+        ge_set_gpu_hooks(gpu ? &k_hooks : NULL);
+        if (gpu && s_nbatch && !submit_pending()) return 0;
+        if (gpu && s->how == SDA_BLIT && s_cnt_xferblit != blits + 1ul) return 0;
+        if (gpu && s->access == SDA_FLUSH && !gegpu_capture_materialize()) return 0;
+        if (s->access == SDA_STORE) {
+            if (s->bytes == 2u) sr_w16_pc_slow(s->at, (uint16_t)s->value, 0u);
+            else sr_w32_pc_slow(s->at, s->value, 0u);
+        }
+        for (uint32_t o = 0; (s->access == SDA_LOAD && !o) || (s->access == SDA_SCAN && o < s->bytes); o += 1024u)
+            *loads = (*loads ^ sr_r32_slow(s->at + o)) * 1099511628211ull;
+    }
+    const int ok = sr_guest_copy_in(out, SDA_Z, SDA_ZSPAN) && sr_guest_copy_in(out + SDA_ZSPAN, SDA_C, SDA_CSPAN);
+    ge_set_gpu_hooks(&k_hooks);
+    return ok;
+}
+
+/* The steps on both renderers: 1 when the loads and the final bytes are the same. */
+static int sda_compare(const char *name, const SdaStep *steps, int n) {
+    const size_t span = SDA_ZSPAN + SDA_CSPAN;
+    uint8_t *gpu = (uint8_t *)malloc(span), *sw = (uint8_t *)malloc(span);
+    uint64_t gl = 0, sl = 0;
+    int ok = gpu && sw && sda_run(steps, n, 1, &gl, gpu) && sda_run(steps, n, 0, &sl, sw);
+    if (!ok) fprintf(stderr, "gpu coherence selftest [%s]: a run failed\n", name);
+    if (ok && gl != sl) {
+        fprintf(stderr, "gpu coherence selftest [%s]: the CPU loaded other values than with ge.c\n", name);
+        ok = 0;
+    }
+    for (size_t i = 0; ok && i < span; i++) {
+        if (gpu[i] == sw[i]) continue;
+        fprintf(stderr, "gpu coherence selftest [%s]: guest byte 0x%08x is %02x, ge.c leaves %02x\n", name,
+                (unsigned)(i < SDA_ZSPAN ? SDA_Z + i : SDA_C + (i - SDA_ZSPAN)), gpu[i], sw[i]);
+        ok = 0;
+    }
+    free(gpu);
+    free(sw);
+    coherence_reset_depths();
+    return ok;
+}
+
+/* One small access after each draw, about 290 a frame in Little Britain. The draws write, test and
+ * leave depth in turn, over rows that move about; the accesses are loads, half-word stores and word
+ * stores all over the buffer. Beside the bytes, the bytes copied are bounded: an access costs the rows
+ * of the two 16 KiB blocks around it at most, and only where the GPU's depth is newer; before, each
+ * one copied all 272 rows. Then the cases with a known cost: a scan of the buffer after one draw takes
+ * two readbacks, and draws that cannot change depth (writes off, NEVER, EQUAL) cause none. */
+static int coherence_run_depth_small_access(void) {
+    const char *name = "depth-small-access";
+    enum { N = 96 };
+    SdaStep s[N];
+    uint32_t r = 0x2545F491u;
+    int moving = 0;
+    memset(s, 0, sizeof s);
+    for (int i = 0; i < N; i++) {
+        r ^= r << 13; r ^= r >> 17; r ^= r << 5;
+        const int y = (int)(r % 240u), kind = i % 8;
+        const uint16_t z = (uint16_t)(0x1000u + (uint32_t)i * 211u);
+        s[i] = (SdaStep){ .fbp = SDA_C, .fmt = 3u, .zbp = SDA_Z, .test = SDA_ALWAYS, .write = 1, .x0 = (int)(r >> 8) % 200,
+                          .y0 = y, .x1 = 480, .y1 = y + 8 + (int)(r >> 28), .z = z, .color = 0xFF000000u | (r >> 8) };
+        if (i == 0) { s[i].y0 = 0; s[i].y1 = 272; s[i].x0 = 0; }
+        if (kind == 4) { s[i].test = SDA_GREATER; s[i].y0 = 0; s[i].y1 = 272; }
+        if (kind == 5) { s[i].test = SDA_EQUAL; s[i].y0 = 0; s[i].y1 = 272; s[i].z = s[i - 1].z; }
+        if (kind == 6) { s[i].test = SDA_GREATER; s[i].write = 0; s[i].y0 = 0; s[i].y1 = 272; }
+        if (kind == 7) s[i].test = SDA_NEVER;
+        moving += kind < 5;
+        r ^= r << 13; r ^= r >> 17; r ^= r << 5;
+        s[i].access = i % 3 ? SDA_STORE : SDA_LOAD;
+        s[i].bytes = i % 3 == 1 ? 2u : 4u;
+        s[i].at = sda_px(SDA_Z, (r >> 4) % 254u * 2u, (r >> 16) % 272u);
+        s[i].value = r * 2654435761u;
+    }
+    if (!sda_compare(name, s, N)) return 0;
+
+    /* The cost, on the draws that move depth alone: one access each. */
+    int n = 0;
+    for (int i = 0; i < N; i++) if (i % 8 < 5) s[n++] = s[i];
+    uint8_t *out = (uint8_t *)malloc(SDA_ZSPAN + SDA_CSPAN);
+    uint64_t loads;
+    const unsigned long long before = s_cnt_depth_rb_bytes;
+    const unsigned long rest = s_cnt_depth_rb[DEPTH_RB_REST];
+    int ok = out && sda_run(s, n, 1, &loads, out);
+    const unsigned long long copied = s_cnt_depth_rb_bytes - before, row = (unsigned long long)readback_rows_bytes(DEPTH_BPP, 1u);
+    /* two 16 KiB blocks hold 32 rows and parts of a 33rd; the comparison reads the whole buffer once */
+    const unsigned long long bound = ((unsigned long long)n * 33u + 2u * FB_H) * row;
+    if (ok && (copied > bound || s_cnt_depth_rb[DEPTH_RB_REST] != rest)) {
+        fprintf(stderr, "gpu coherence selftest [%s]: %d draws with an access each copied %llu bytes of depth (at most "
+                "%llu; whole buffers: %llu)\n", name, n, copied, bound, (unsigned long long)n * FB_H * row);
+        ok = 0;
+    }
+    /* A scan after one draw, then draws that leave depth as it is, each with a load of a drawn row. */
+    const SdaStep full = { .fbp = SDA_C, .fmt = 3u, .zbp = SDA_Z, .test = SDA_ALWAYS, .write = 1, .x1 = 480, .y1 = 272,
+                           .z = 0x4321u, .color = 0xFF102030u, .access = SDA_SCAN, .at = SDA_Z, .bytes = SDA_ZSPAN };
+    s[0] = full;
+    for (int i = 1; i < 4; i++) {
+        s[i] = full;
+        s[i].access = SDA_LOAD;
+        s[i].test = i == 1 ? SDA_ALWAYS : i == 2 ? SDA_NEVER : SDA_EQUAL;
+        s[i].write = i != 1;
+        s[i].color = 0xFF000000u | (uint32_t)i << 6;
+    }
+    unsigned long commits = s_cnt_depth_commit;
+    ok = ok && sda_run(s, 1, 1, &loads, out);
+    const unsigned long scan = s_cnt_depth_commit - commits;
+    commits = s_cnt_depth_commit;
+    ok = ok && sda_run(s, 4, 1, &loads, out);
+    const unsigned long still = s_cnt_depth_commit - commits;
+    free(out);
+    if (ok && (scan > 2ul || still != scan)) {
+        fprintf(stderr, "gpu coherence selftest [%s]: a scan of the buffer after one draw took %lu readbacks (at most 2), and "
+                "three draws that leave depth as it is added %lu (want 0)\n", name, scan, still - scan);
+        ok = 0;
+    }
+    ok = ok && sda_compare(name, s, 4);
+    if (ok)
+        printf("gpu coherence selftest: PASS %-22s draws=%d accesses=%d bytes=%llu of %llu scan=%lu scale=%d moving=%d\n", name,
+               N, N, copied, (unsigned long long)n * FB_H * row, scan, s_scale, moving);
+    coherence_reset_depths();
+    return ok;
+}
+
+/* What else looks at the guest bytes of a depth buffer of which an access took only some rows. Every
+ * case draws depth over all rows and loads one word near its top; the rows further down are still newer
+ * in the image when the next step uses their bytes in another way. */
+static int coherence_run_depth_partial_users(void) {
+    const uint32_t low = sda_px(SDA_Z, 40u, 4u);
+    const SdaStep depth = { .fbp = SDA_C, .fmt = 3u, .zbp = SDA_Z, .test = SDA_ALWAYS, .write = 1, .x1 = 480, .y1 = 272,
+                            .z = 0x4321u, .color = 0xFF102030u, .access = SDA_LOAD, .at = low };
+    /* The XOR keeps every 16 KiB block in itself, so this is where row 128 of the buffer starts. */
+    const uint32_t inner = SDA_Z + 0x20000u;
+    const SdaStep tested = { .fbp = SDA_C, .fmt = 3u, .zbp = SDA_Z, .test = SDA_GREATER, .write = 1, .x1 = 480, .y1 = 272,
+                             .z = 0x5000u, .color = 0xFF778899u };
+    int ok = 1;
+    {   /* a texture made of the depth values */
+        SdaStep s[2] = { depth, { .fbp = SDA_C, .fmt = 3u, .zbp = 0x04190000u, .test = SDA_ALWAYS, .x1 = 256, .y1 = 128,
+                                  .color = 0xFFFFFFFFu, .tex = inner } };
+        ok = sda_compare("depth-partial-texture", s, 2) && ok;
+    }
+    {   /* a colour target over the lower rows, one that draws only a part of them; a load shows both */
+        SdaStep s[2] = { depth, { .fbp = inner, .fmt = 0u, .zbp = 0x04190000u, .test = SDA_ALWAYS, .x0 = 20, .y0 = 10,
+                                  .x1 = 90, .y1 = 40, .color = 0xFF00FF00u, .access = SDA_LOAD,
+                                  .at = inner + (20u * 512u + 30u) * 2u } };
+        ok = sda_compare("depth-partial-target", s, 2) && ok;
+    }
+    {   /* the same with the target made before, so that nothing is loaded from guest VRAM for it */
+        SdaStep s[3] = { { .fbp = inner, .fmt = 0u, .zbp = 0x04190000u, .test = SDA_ALWAYS, .x0 = 20, .y0 = 10, .x1 = 90,
+                           .y1 = 40, .color = 0xFF0000FFu, .access = SDA_SCAN, .at = inner, .bytes = 0x10000u }, depth };
+        s[2] = s[0];
+        s[2].color = 0xFF00FF00u;
+        s[2].access = SDA_LOAD;                /* one of its pixels first: its write-back, then the depth's */
+        s[2].at = inner + (20u * 512u + 30u) * 2u;
+        ok = sda_compare("depth-partial-redraw", s, 3) && ok;
+    }
+    {   /* the same with a block transfer between two pictures the renderer holds */
+        SdaStep s[4] = { { .fbp = inner, .fmt = 0u, .zbp = 0x04190000u, .test = SDA_ALWAYS, .x0 = 20, .y0 = 10, .x1 = 90,
+                           .y1 = 40, .color = 0xFF0000FFu, .access = SDA_SCAN, .at = inner, .bytes = 0x10000u } };
+        s[1] = s[0];
+        s[1].fbp = 0x04050000u;
+        s[1].color = 0xFF00FF00u;
+        s[1].access = SDA_NONE;
+        s[2] = depth;
+        s[3] = (SdaStep){ .fbp = inner, .tex = 0x04050000u, .how = SDA_BLIT, .x0 = 20, .y0 = 10, .x1 = 90, .y1 = 40,
+                          .access = SDA_LOAD, .at = inner + (20u * 512u + 30u) * 2u };
+        ok = sda_compare("depth-partial-transfer", s, 4) && ok;
+    }
+    {   /* another depth buffer that shares the lower rows, held already, that a store made stale: the GPU
+         * then draws with it, or hands the draw to ge.c, which loads it from guest VRAM */
+        SdaStep other = depth;
+        other.zbp = inner;
+        other.z = 0x2222u;
+        other.y1 = 100;
+        other.access = SDA_SCAN;
+        other.at = inner;
+        other.bytes = 0x20000u;
+        SdaStep again = tested;
+        again.zbp = inner;
+        again.z = 0x4000u;
+        again.y1 = 100;
+        SdaStep store = depth;
+        store.access = SDA_STORE;
+        store.at = sda_px(inner, 60u, 200u);   /* below the last row of the first buffer */
+        store.bytes = 2u;
+        store.value = 0x7777u;
+        SdaStep load = { .access = SDA_LOAD, .at = low };
+        SdaStep s[4] = { other, store, load, again };
+        ok = sda_compare("depth-partial-overlap", s, 4) && ok;
+        s[3].how = SDA_SOFT;
+        ok = sda_compare("depth-partial-overlap-soft", s, 4) && ok;
+        /* both images current: a draw with the second one is newer than what the first one still holds */
+        s[1] = depth;
+        s[2] = other;
+        s[2].z = 0x3333u;
+        s[2].access = SDA_LOAD;
+        ok = sda_compare("depth-partial-overlap-drawn", s, 3) && ok;
+    }
+    {   /* ge.c draws next: a row a store changed comes from guest VRAM, the others from the image. Its own
+         * depth is then taken over by a GPU draw of a few rows and written out by a flush. */
+        SdaStep store = { .access = SDA_STORE, .at = sda_px(SDA_Z, 60u, 200u), .bytes = 2u, .value = 0x7777u };
+        SdaStep soft = tested, few = depth;
+        soft.how = SDA_SOFT;
+        soft.y0 = 100;
+        few.y1 = 8;
+        few.z = 0x0123u;
+        few.access = SDA_FLUSH;
+        const SdaStep s[4] = { depth, store, soft, few };
+        ok = sda_compare("depth-partial-soft", s, 3) && ok;
+        ok = sda_compare("depth-partial-flush", s, 4) && ok;
+    }
+    {   /* a colour target drew over the depth buffer, a load took its pixels to guest VRAM, and a store
+         * elsewhere in the buffer makes the next draw take depth from there: all of it, as before */
+        const SdaStep s[4] = {
+            { .fbp = SDA_C, .fmt = 3u, .zbp = SDA_Z, .test = SDA_ALWAYS, .write = 1, .x1 = 480, .y1 = 272, .z = 0x4321u,
+              .color = 0xFF102030u, .access = SDA_SCAN, .at = SDA_Z, .bytes = SDA_ZSPAN },
+            { .fbp = inner, .fmt = 0u, .zbp = 0x04190000u, .test = SDA_ALWAYS, .x0 = 20, .y0 = 10, .x1 = 90, .y1 = 40,
+              .color = 0xFFFFFFFFu, .access = SDA_LOAD, .at = inner + (20u * 512u + 30u) * 2u },
+            { .access = SDA_STORE, .at = low, .bytes = 2u, .value = 0x6666u },
+            tested,
+        };
+        ok = sda_compare("depth-partial-moved", s, 4) && ok;
+    }
+    if (ok) printf("gpu coherence selftest: PASS %-22s scale=%d\n", "depth-partial-users", s_scale);
+    return ok;
+}
+
 /* An eviction writeback that overlaps the new surface seeds it. Slot 0 holds zbp A at zbw 512, newer
  * than VRAM (0x1111 at (10,10)); three more surfaces fill the slots; then a draw with zbp A at zbw 256
  * evicts slot 0. The writeback puts 0x1111 in VRAM at the address that the 256-wide surface reads as
@@ -21537,6 +21878,8 @@ static int coherence_selftest_cases(void) {
         if (strcmp(only, "submit-batch") == 0) return coherence_run_submit_batch();   /* the snapbar mutants */
         if (strcmp(only, "depth-evict-newer") == 0) return coherence_run_depth_evict_newer();
         if (strcmp(only, "depth-zbp-switch") == 0) return coherence_run_depth_zbp_switch();
+        if (strcmp(only, "depth-small-access") == 0) return coherence_run_depth_small_access();
+        if (strcmp(only, "depth-partial-users") == 0) return coherence_run_depth_partial_users();
         if (strcmp(only, "depth-readback-causes") == 0) return coherence_run_depth_readback_causes();
         if (strcmp(only, "vram-page-slots") == 0) return coherence_run_vram_page_slots();
         if (strcmp(only, "depth-zbw-switch") == 0) return coherence_run_depth_zbw_switch();
@@ -21743,6 +22086,8 @@ static int coherence_selftest_cases(void) {
     if (!coherence_run_depth_zbp_switch()) ok = 0;
     if (!coherence_run_depth_zbw_switch()) ok = 0;
     if (!coherence_run_depth_readback_causes()) ok = 0;
+    if (!coherence_run_depth_small_access()) ok = 0;
+    if (!coherence_run_depth_partial_users()) ok = 0;
     if (!coherence_run_depth_evict_overlap()) ok = 0;
     if (!coherence_run_depth_evict_holder()) ok = 0;
     if (!coherence_run_twin_gate()) ok = 0;
