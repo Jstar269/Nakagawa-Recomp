@@ -3182,8 +3182,7 @@ static bool move_promote(const NkMemstickPaths *paths, const NkMemstickSavePlan 
                                                             0u, &complete);
         if (result != NK_MEMSTICK_COLLISION_COPIED || !complete) {
             const char *name = result == NK_MEMSTICK_COLLISION_SOURCE_CHANGING
-                ? "MIGRATION_SOURCE_CHANGING" : result == NK_MEMSTICK_COLLISION_SOURCE_UNREADABLE
-                ? "MIGRATION_SOURCE_UNREADABLE" : result == NK_MEMSTICK_COLLISION_DESTINATION_CONFLICT
+                ? "MIGRATION_SOURCE_CHANGING" : result == NK_MEMSTICK_COLLISION_DESTINATION_CONFLICT
                 ? "MIGRATION_DESTINATION_CONFLICT" : result == NK_MEMSTICK_COLLISION_JOURNAL_DAMAGED
                 ? "MIGRATION_JOURNAL_DAMAGED" : result == NK_MEMSTICK_COLLISION_PATH_TOO_LONG
                 ? "MIGRATION_PATH_TOO_LONG" : "MIGRATION_COPY_INCOMPLETE";
