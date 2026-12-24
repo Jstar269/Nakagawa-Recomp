@@ -90,7 +90,7 @@ one. **About** shows the data folder in use and says when it is the portable one
 This guide writes player labels in mixed case. Buttons and some headings appear in capitals, so **Test this PC**
 appears as **TEST THIS PC**.
 For example, **Choose a disc image** appears as CHOOSE A DISC IMAGE on the empty library.
-The library opens after the nickname prompt, if it appeared. In **Test this PC**, open **Nakagawa 3D Showcase**
+The library opens after the first-start questions, if they appeared. In **Test this PC**, open **Nakagawa 3D Showcase**
 or **Nakagawa Breakout Showcase**. Choose **Play** on the demo's page. The Windows release ZIP includes both demos
 and they need no game ([`SHOWCASE.md`](SHOWCASE.md)). If you opened the wizard instead, choose **Skip to library**
 on its first page.
@@ -309,7 +309,7 @@ the new player. If **Bring in** appears, check the name and the proposed result,
 again only if it is the save you want. It looks in this player's own save folders, not an external backup.
 If it is missing, do not overwrite the active save to make it appear.
 
-If **Kept copies from the move to the shared Memory Stick** appears, it lists this game's surviving
+If **Kept copies from the Memory Stick move** appears, it lists this game's surviving
 first-copy entries. They are not the active saves. Leave `saves\Kept copies` in place until you have
 checked your separate backup. It can also hold later **Bring in** copies that the heading does not list.
 

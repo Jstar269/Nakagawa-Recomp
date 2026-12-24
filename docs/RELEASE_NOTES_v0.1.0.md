@@ -4,7 +4,7 @@
 # Nakagawa Recomp v0.1.0 Release Notes
 
 Status: CURRENT. These are the notes of v0.1.0, the first full release of Nakagawa Recomp. Its release page names the
-exact commit, and the [release evidence](RELEASE_EVIDENCE_v0.1.0.md) lists the tests.
+exact commit.
 
 Nakagawa is a work in progress. One retail game is playable so far, Hot Shots Tennis: Get a Grip. Most others are
 untested or stop early ([which games work](COMPATIBILITY.md#title-compatibility)). You bring your own game.
@@ -89,11 +89,12 @@ Tennis.
   server. The connection is not encrypted ([how](ONLINE_FEATURES.md#online-play)).
 - **Local play** (Experimental) joins devices on one home network, with no internet server
   ([how](ONLINE_FEATURES.md#local-play)).
-- **Fair rooms:** online, everyone plays the original game. Turn off 60 FPS and cheats for a game before you join a
-  room.
+- **Fair rooms:** Nakagawa goes online only with the original game. Turn off 60 FPS and cheats for a game, then start
+  it again before you join a room. Rebuild games from v0.0.4 first. Players on other programs aren't checked.
 - **Nakagawa mark:** Online play adds an invisible mark to your name, so that Nakagawa players can be counted. It holds
   no ID, but the server and other players there can tell that you use Nakagawa.
-- **Who is playing:** with Online play on, the library shows how many people are playing online.
+- **Who is playing:** with Online play on, the library shows how many people are playing on your server, if the server
+  says so. Not on Android yet.
 
 ## Checking your download
 
