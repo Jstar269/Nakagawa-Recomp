@@ -1200,14 +1200,15 @@ typedef struct {
  * "pending", "done", "missing_disc" or "failed", and a title whose build was
  * running when the player closed is saved as "pending" and starts again.
  * Schema 1 had no kind: every title in it is a rebuild, and the next save
- * writes schema 3. Schema 3 adds an optional "variant" for pinned rebuilds.
+ * writes schema 3. Schema 3 adds an optional "variant" for pinned rebuilds. An
+ * entry without one (always so in schemas 1 and 2) follows PLAY.
  * A queue with an image selection uses schema 4 and a hexadecimal "image" key.
  * Schema 5, written only when it is needed, lets a "build" have a "variant" too: a
  * game's first build of one version beside another version of it in the queue.
- * Without it (including schemas 1 and 2), follow PLAY. A file with another
- * format or an unknown member is not resumed. A file with a newer schema_version is not resumed and never
- * replaced or removed: this player's queue then lasts until it closes. The
- * file goes once nothing is pending.
+ * A file with another format or an unknown member is not resumed. A file with a
+ * newer schema_version is not resumed and never replaced or removed: this
+ * player's queue then lasts until it closes. The file goes once nothing is
+ * pending.
  *
  * The queue screen's Pause lives beside it in rebuild-queue-paused, a marker
  * whose presence alone means "paused" (its bytes are never read).

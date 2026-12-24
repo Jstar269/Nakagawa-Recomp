@@ -20058,10 +20058,23 @@ static int player_rebuild_entry_game(const PlayerApp *app, const PlayerRebuildEn
     return -1;
 }
 
+/* The live queue's entry for one version of a disc (any version: NULL), or -1. An entry without
+   a version is every version while it waits; once its build runs it is the version that build
+   has, so another one is not in the queue (#5910). */
+static int player_rebuild_find(const PlayerApp *app, const char *disc_id, const char *variant) {
+    const PlayerRebuildQueue *queue = &app->rebuild_queue;
+    int index = player_rebuild_find_count(queue, queue->count, disc_id, variant);
+    if (index >= 0 && variant && !queue->entries[index].pinned &&
+        queue->entries[index].state == PLAYER_REBUILD_ACTIVE &&
+        player_app_rebuild_queue_owns_build(app) &&
+        strcmp(app->build_session.enhancement_package_id, variant) != 0) return -1;
+    return index;
+}
+
 static int player_rebuild_selected(const PlayerApp *app, const char *disc_id) {
     int index = disc_id && *disc_id ? player_app_find_game_by_disc_id(app, disc_id) : -1;
-    return player_rebuild_find_count(&app->rebuild_queue, app->rebuild_queue.count, disc_id,
-                                      index < 0 ? NULL : app->games[index].enhancement_package_id);
+    return player_rebuild_find(app, disc_id,
+                               index < 0 ? NULL : app->games[index].enhancement_package_id);
 }
 
 static int player_rebuild_active_index(const PlayerRebuildQueue *queue) {
@@ -20254,8 +20267,7 @@ void player_app_rebuild_reminder_rebuild_now(PlayerApp *app) {
 const PlayerRebuildEntry *player_app_rebuild_entry(const PlayerApp *app,
                                                    const GameRecord *game) {
     if (!app || !game || !game->disc_id[0]) return NULL;
-    int index = player_rebuild_find_count(&app->rebuild_queue, app->rebuild_queue.count,
-                                          game->disc_id, game->enhancement_package_id);
+    int index = player_rebuild_find(app, game->disc_id, game->enhancement_package_id);
     return index >= 0 ? &app->rebuild_queue.entries[index] : NULL;
 }
 
@@ -20526,6 +20538,8 @@ bool player_app_rebuild_queue_load(PlayerApp *app) {
     return true;
 }
 
+static void player_rebuild_queue_settle(PlayerApp *app);
+
 static void player_rebuild_queue_drop(PlayerRebuildQueue *queue, int index) {
     memmove(&queue->entries[index], &queue->entries[index + 1],
             (size_t)(queue->count - index - 1) * sizeof(queue->entries[0]));
@@ -20533,28 +20547,35 @@ static void player_rebuild_queue_drop(PlayerRebuildQueue *queue, int index) {
 }
 
 /* The disc of `game` was added to the library. old_image is the key of the file its record
-   named before, 0 for a new record. The entries of a disc that moved follow it (#5910): the
-   library says that it is the same image, or this is the only game with a disc ID whose
-   queued image had left the library. Another image of that disc ID is never taken. A game the queue skipped for its missing disc
-   waits again, behind the rest, while the queue runs; a finished queue forgets the skip, so
-   the card no longer asks for the disc (#5910). */
+   named before, 0 for a new record. The entries of a disc that moved follow it, when the
+   library says that it is the same image (#5910). Another image of that disc ID is never
+   taken: an entry that waits, or was skipped, for an image that left the library goes, so
+   the new card shows no place or note that is not its own. A game the queue skipped for its
+   missing disc waits again, behind the rest, while the queue runs; a finished queue forgets
+   the skip, so the card no longer asks for the disc (#5910). */
 static void player_rebuild_queue_disc_added(PlayerApp *app, const GameRecord *game,
                                             uint64_t old_image) {
     PlayerRebuildQueue *queue = &app->rebuild_queue;
     int added = player_app_find_added_game(app, game);
     if (added < 0) return;
     const uint64_t image = player_rebuild_image_key(game->iso_path);
-    const bool only = player_app_count_games_with_disc_id(app, game->disc_id) == 1;
     bool changed = false;
-    for (int i = 0; i < queue->count; i++) {
+    for (int i = 0; i < queue->count;) {
         PlayerRebuildEntry *entry = &queue->entries[i];
-        if (!entry->image || entry->image == image || strcmp(entry->disc_id, game->disc_id) != 0)
-            continue;
-        if (old_image ? entry->image == old_image
-                      : only && player_rebuild_entry_game(app, entry) < 0) {
+        const bool same_disc_id = strcmp(entry->disc_id, game->disc_id) == 0;
+        if (same_disc_id && old_image && entry->image == old_image) {
             entry->image = image;
             changed = true;
+        } else if (same_disc_id && (entry->state == PLAYER_REBUILD_PENDING ||
+                                    entry->state == PLAYER_REBUILD_NO_DISC) &&
+                   player_rebuild_entry_game(app, entry) < 0) {
+            player_dev_log_add(app, "rebuild", "%s: its image left the library; left the queue",
+                               entry->disc_id);
+            player_rebuild_queue_drop(queue, i);
+            changed = true;
+            continue;
         }
+        i++;
     }
     const bool here = nk_platform_file_exists(game->iso_path);
     for (int i = 0, left = queue->count; left > 0; left--) {
@@ -20571,7 +20592,7 @@ static void player_rebuild_queue_disc_added(PlayerApp *app, const GameRecord *ga
         queue->entries[queue->count++] = entry;
         player_dev_log_add(app, "rebuild", "%s: its disc is back; it waits again", entry.disc_id);
     }
-    if (changed && queue->active) (void)player_app_rebuild_queue_save(app);
+    if (changed && queue->active) player_rebuild_queue_settle(app);
 }
 
 /* Adds (or re-queues) one title, last in the queue, to build from the image at iso_path
@@ -20584,7 +20605,7 @@ static bool player_rebuild_queue_add(PlayerApp *app, const char *disc_id, const 
                         : player_app_find_game_by_disc_id(app, disc_id);
     if (game < 0) return false;
     const char *variant = app->games[game].enhancement_package_id;
-    int index = player_rebuild_find_count(queue, queue->count, disc_id, variant);
+    int index = player_rebuild_find(app, disc_id, variant);
     if (index >= 0) {
         if (queue->entries[index].state == PLAYER_REBUILD_PENDING ||
             queue->entries[index].state == PLAYER_REBUILD_ACTIVE) return false;
@@ -20593,6 +20614,15 @@ static bool player_rebuild_queue_add(PlayerApp *app, const char *disc_id, const 
     }
     if (queue->count >= MAX_LIBRARY_GAMES) return false;
     bool siblings = player_rebuild_find_count(queue, queue->count, disc_id, NULL) >= 0;
+    int active = player_rebuild_active_index(queue);
+    if (active >= 0 && !queue->entries[active].pinned &&
+        strcmp(queue->entries[active].disc_id, disc_id) == 0) {
+        /* Another version of the game that builds now: that build keeps its own, since an
+           entry without a version cannot stand beside one with a version. */
+        queue->entries[active].pinned = true;
+        snprintf(queue->entries[active].variant, sizeof(queue->entries[active].variant), "%s",
+                 app->build_session.enhancement_package_id);
+    }
     snprintf(queue->entries[queue->count].disc_id,
              sizeof(queue->entries[queue->count].disc_id), "%s", disc_id);
     queue->entries[queue->count].state = PLAYER_REBUILD_PENDING;
@@ -21271,15 +21301,15 @@ bool player_app_rebuild_card(const PlayerApp *app, const GameRecord *game,
             out->detail = "Waiting in the build queue. It builds when its turn comes.";
             return true;
         }
+        /* These notes go once the game was built some other way (#5910). */
+        if (player_app_cached_game_has_runtime(app, game)) return false;
         if (entry->state == PLAYER_REBUILD_NO_DISC) {
             out->word = "Disc missing";
             out->detail = "The build queue skipped it: its disc image is missing. Add the "
                           "disc again to build it.";
             return true;
         }
-        /* The note goes once the game was built some other way (#5910). */
-        if (entry->state == PLAYER_REBUILD_FAILED &&
-            !player_app_cached_game_has_runtime(app, game)) {
+        if (entry->state == PLAYER_REBUILD_FAILED) {
             out->word = "Build failed";
             out->detail = "The queued build did not finish, and the queue went on. Build it "
                           "again to see what stopped it.";

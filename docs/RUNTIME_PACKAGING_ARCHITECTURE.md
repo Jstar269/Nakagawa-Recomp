@@ -605,8 +605,11 @@ What the player does (it suggests a rebuild and never forces one):
   keep that behavior and are rewritten as schema 3. A queue that names a
   specific image uses schema 4. Its `image` key links the entry to the selected
   library image after restart, and follows a disc that was moved and added
-  again. If that image leaves the library, the entry is skipped. A queue that holds a first build of one version of a game beside
-  another version of it uses schema 5, where a `build` can name a `variant` too. A file
+  again, when the library says that it is the same image. If that image leaves the
+  library, the entry goes, and another image with its disc ID is not built for it. A
+  queue that holds a first build of one version of a game beside another version of it
+  uses schema 5, where a `build` can name a `variant` too. A build that runs is the
+  version it started with, so another version can be added behind it. A file
   with another format or an unknown member is left in place and not resumed;
   a file with a newer `schema_version` is not resumed and is never replaced or
   removed. The file goes when nothing is pending.

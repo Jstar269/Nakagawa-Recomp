@@ -12626,8 +12626,18 @@ static void test_queue_case_old_notes_go(const char *root) {
     assert(nk_remove_utf8(gone.iso_path) == 0);
     player_app_rebuild_queue_step(app);
     assert(!queue->active && !app->build_session.is_building);
+    /* Adding it while the file is still gone changes nothing. */
+    assert(player_app_add_game(app, &gone));
     assert(player_app_rebuild_card(app, &gone, &card) && strcmp(card.word, "Disc missing") == 0);
     write_player_package_preflight_iso(gone.iso_path, gone.disc_id, gone.title_name, false);
+    /* Its drive is back, nothing is added again, and the game is built by hand. */
+    int back = queue_case_game(app, 0);
+    assert(player_app_rebuild_card(app, &gone, &card) && strcmp(card.word, "Disc missing") == 0);
+    player_app_runtime_package_cache_store(app, back, &app->games[back], false, NULL,
+                                           NK_RUNTIME_PACKAGE_OK, true, 0);
+    assert(!player_app_rebuild_card(app, &app->games[back], &card));
+    player_app_runtime_package_cache_invalidate(app);
+    assert(player_app_rebuild_card(app, &gone, &card) && strcmp(card.word, "Disc missing") == 0);
     assert(player_app_add_game(app, &gone));
     assert(!queue->active && !player_app_rebuild_card(app, &gone, &card));
 
@@ -12759,6 +12769,17 @@ static void test_queue_case_tools_question_in_setup(const char *root) {
         assert(!frame || app->build_session.session_generation == asked);
         asked = app->build_session.session_generation;
     }
+    /* So do the pages of a disc that was just opened. */
+    static const PlayerView pages[] = {VIEW_INSPECTING, VIEW_SUPPORTED_TITLE,
+                                       VIEW_EXPERIMENTAL_TITLE, VIEW_UNSUPPORTED_TITLE};
+    for (size_t i = 0; i < sizeof(pages) / sizeof(pages[0]); ++i) {
+        queue->tools_after_setup = false;
+        app->active_view = pages[i];
+        player_app_rebuild_queue_step(app);
+        assert(app->active_view == pages[i] && queue->tools_after_setup && !queue->paused);
+        assert(app->prerequisites.phase != PLAYER_PREREQ_CONSENT);
+    }
+    app->active_view = VIEW_SETUP_WIZARD;
     app->inspecting_game.assets_staged = true;
     snprintf(app->inspecting_game.prepared_root, sizeof(app->inspecting_game.prepared_root), "%s",
              root);
@@ -12786,6 +12807,12 @@ static void test_queue_case_tools_question_in_setup(const char *root) {
 #endif
     assert(test_remove_tree(tools));
     write_tree_file(root, "assets/prereq_manifest.json", "{}");
+    /* Once it was asked, a queue that needs no tools builds behind the next setup. */
+    assert(player_app_build_queue_resume(app));
+    player_app_start_setup_wizard(app);
+    player_app_rebuild_queue_step(app);
+    assert(app->active_view == VIEW_SETUP_WIZARD && queue_case_builds(app, 0));
+    queue_case_finish_build(app, true);
     queue_case_end(app);
     puts("[PLAYER_STATE_TEST] the queue's build tools question waits for a disc setup PASS");
 }
@@ -12838,10 +12865,169 @@ static void test_queue_case_first_build_of_another_version(const char *root) {
     puts("[PLAYER_STATE_TEST] a first build of another version of a queued game is queued PASS");
 }
 
+/* Add to queue makes an entry without a version. While it built Authentic it stood for Ace too:
+   Ace was refused, and its page offered a Remove from queue that did nothing. */
+static void test_queue_case_other_version_while_building(const char *root) {
+    PlayerApp *app = queue_case_begin(root, 1);
+    PlayerRebuildQueue *queue = &app->rebuild_queue;
+    PlayerRebuildCard card;
+    GameRecord *game = &app->games[0];
+    int total = 0;
+    write_ace_declaration_fixture(root, game->disc_id, game->title_id, "fixture-cull", true, 4,
+                                  false);
+    assert(player_app_build_queue_add(app, 0) && !queue->entries[0].pinned);
+    snprintf(game->enhancement_package_id, sizeof(game->enhancement_package_id), "fixture-cull");
+    /* While it waits it follows PLAY, so either version is this entry. */
+    assert(player_app_build_queue_place(app, game->disc_id, NULL) == 1);
+    assert(!player_app_build_queue_add(app, 0));
+    game->enhancement_package_id[0] = '\0';
+    player_app_rebuild_queue_step(app);
+    assert(queue_case_builds(app, 0) && !app->build_session.enhancement_package_id[0]);
+    assert(!player_app_build_queue_add(app, 0) && !queue->entries[0].pinned);
+
+    snprintf(game->enhancement_package_id, sizeof(game->enhancement_package_id), "fixture-cull");
+    assert(player_app_build_queue_place(app, game->disc_id, &total) == 0 && total == 1);
+    assert(player_app_rebuild_card(app, game, &card) && card.other_building &&
+           card.queue_place == 0);
+    assert(player_app_build_queue_add(app, 0) && !player_app_build_queue_add(app, 0));
+    assert(queue->count == 2 && queue_case_builds(app, 0));
+    assert(queue->entries[0].pinned && !queue->entries[0].variant[0]);
+    assert(queue->entries[1].pinned && strcmp(queue->entries[1].variant, "fixture-cull") == 0);
+    assert(player_app_build_queue_place(app, game->disc_id, &total) == 2 && total == 2);
+    /* It can leave the queue, and wait again. */
+    assert(player_app_build_queue_remove(app, game->disc_id) && queue->count == 1);
+    assert(player_app_build_queue_add(app, 0) && queue->count == 2);
+
+    /* A restart keeps both, each with its version. */
+    PlayerRebuildQueue *before = malloc(sizeof(*before));
+    assert(before);
+    *before = *queue;
+    memset(queue, 0, sizeof(*queue));
+    assert(player_app_rebuild_queue_load(app) && queue->count == 2);
+    assert(queue->entries[0].pinned && !queue->entries[0].variant[0]);
+    assert(queue->entries[1].pinned && strcmp(queue->entries[1].variant, "fixture-cull") == 0);
+    *queue = *before;
+    free(before);
+
+    queue_case_finish_build(app, true);
+    assert(queue->active && queue->entries[0].state == PLAYER_REBUILD_DONE);
+    assert(player_app_build_queue_place(app, game->disc_id, NULL) == 1);
+    player_app_rebuild_queue_step(app);
+    assert(queue_case_builds(app, 0));
+    assert(strcmp(app->build_session.enhancement_package_id, "fixture-cull") == 0);
+    queue_case_finish_build(app, true);
+    assert(!queue->active);
+    queue_case_end(app);
+    puts("[PLAYER_STATE_TEST] another version is queued while the first one builds PASS");
+}
+
+/* The queued image left the library, and another file with its disc ID was added while the
+   queue was paused. Nobody queued that file: it is not built, its page has no place or note of
+   the old one, and Add to queue takes it. The same file added again is built. */
+static void test_queue_case_removed_game(const char *root) {
+    PlayerApp *app = queue_case_begin(root, 2);
+    PlayerRebuildQueue *queue = &app->rebuild_queue;
+    PlayerRebuildCard card;
+    const GameRecord was = app->games[queue_case_game(app, 0)];
+    GameRecord other = was;
+    assert(nk_shared_path_join(other.iso_path, sizeof(other.iso_path), root, "other.iso",
+                               nk_platform_path_separator(), NK_SHARED_PATH_JOIN_ALWAYS,
+                               NK_SHARED_PATH_REQUIRE_FIT));
+    snprintf(other.title_name, sizeof(other.title_name), "Synthetic other image");
+    write_player_package_preflight_iso(other.iso_path, other.disc_id, other.title_name, false);
+
+    /* The same file: it keeps its place. */
+    assert(player_app_build_queue_add(app, queue_case_game(app, 0)));
+    assert(player_app_build_queue_pause(app));
+    assert(player_app_remove_game(app, queue_case_game(app, 0)));
+    assert(player_app_add_game(app, &was));
+    assert(player_app_build_queue_resume(app));
+    player_app_rebuild_queue_step(app);
+    assert(queue_case_builds(app, 0));
+    assert(strcmp(app->build_session.iso_path, was.iso_path) == 0);
+    queue_case_finish_build(app, true);
+
+    /* Another file, once with another game behind it and once alone. */
+    for (int alone = 0; alone < 2; ++alone) {
+        assert(player_app_build_queue_add(app, queue_case_game(app, 0)));
+        if (!alone) assert(player_app_build_queue_add(app, queue_case_game(app, 1)));
+        assert(player_app_build_queue_pause(app));
+        assert(player_app_remove_game(app, queue_case_game(app, 0)));
+        assert(player_app_add_game(app, &other));
+        assert(!player_app_rebuild_card(app, &other, &card));
+        assert(queue->active == !alone && queue->count == !alone);
+        (void)player_app_build_queue_resume(app);
+        player_app_rebuild_queue_step(app);
+        assert(alone ? !app->build_session.is_building : queue_case_builds(app, 1));
+        assert(player_app_build_queue_add(app, queue_case_game(app, 0)));
+        if (!alone) queue_case_finish_build(app, true);
+        player_app_rebuild_queue_step(app);
+        assert(queue_case_builds(app, 0));
+        assert(strcmp(app->build_session.iso_path, other.iso_path) == 0);
+        queue_case_finish_build(app, true);
+        assert(player_app_remove_game(app, queue_case_game(app, 0)));
+        assert(player_app_add_game(app, &was));
+    }
+
+    /* "Disc missing" was about the removed image too. The checks of the added files end first,
+       since one of them could be the missing disc, moved. */
+    PlayerDiscCheckItem item;
+    const NkDiscVerification unread = {.result = NK_DISC_VERIFY_READ_FAILED};
+    while (player_app_disc_check_take(app, &item, NULL)) player_app_disc_check_finish(app, &unread);
+    assert(player_app_build_queue_add(app, queue_case_game(app, 0)));
+    assert(nk_remove_utf8(was.iso_path) == 0);
+    player_app_rebuild_queue_step(app);
+    assert(!queue->active && queue->entries[0].state == PLAYER_REBUILD_NO_DISC);
+    assert(player_app_remove_game(app, queue_case_game(app, 0)));
+    assert(player_app_add_game(app, &other));
+    assert(!player_app_rebuild_card(app, &other, &card));
+    assert(nk_remove_utf8(other.iso_path) == 0);
+    queue_case_end(app);
+    puts("[PLAYER_STATE_TEST] an image nobody queued is not built for a removed one PASS");
+}
+
 /* A waiting game whose disc file was moved and added again left the queue at its turn. It is
-   built from the new file: unhashed, hashed (the library knows the moved image only once it
-   is checked), or removed from the library first. Another image of the disc ID is not taken. */
-typedef enum { MOVED_UNHASHED, MOVED_HASHED, MOVED_REMOVED, MOVED_OTHER_IMAGE } QueueMoveCase;
+   built from the new file: unhashed, or hashed (the library knows the moved image only once it
+   is checked). Another image of the disc ID is not taken, and the move of a second image of it
+   does not take the queued one's place. */
+typedef enum { MOVED_UNHASHED, MOVED_HASHED, MOVED_OTHER_IMAGE } QueueMoveCase;
+
+static void test_queue_case_second_image_moved(const char *root) {
+    static const char sha1[2][41] = {"0123456789012345678901234567890123456789",
+                                     "9876543210987654321098765432109876543210"};
+    PlayerApp *app = queue_case_begin(root, 1);
+    PlayerRebuildQueue *queue = &app->rebuild_queue;
+    snprintf(app->games[0].content_sha1, sizeof(app->games[0].content_sha1), "%s", sha1[0]);
+    const GameRecord queued = app->games[0];
+    GameRecord second = queued, moved;
+    assert(nk_shared_path_join(second.iso_path, sizeof(second.iso_path), root, "second.iso",
+                               nk_platform_path_separator(), NK_SHARED_PATH_JOIN_ALWAYS,
+                               NK_SHARED_PATH_REQUIRE_FIT));
+    snprintf(second.content_sha1, sizeof(second.content_sha1), "%s", sha1[1]);
+    write_player_package_preflight_iso(second.iso_path, second.disc_id, second.title_name, false);
+    assert(nk_library_add_or_update(&app->library, &queued) == NK_OK);
+    assert(nk_library_add_or_update(&app->library, &second) == NK_OK);
+    assert(nk_library_save(&app->library, app->library.library_path) == NK_OK);
+    player_app_sync_library(app);
+    assert(app->game_count == 2);
+    int index = player_app_find_game_by_image(app, queued.disc_id, queued.iso_path);
+    assert(index >= 0 && player_app_build_queue_add(app, index));
+    const uint64_t image = queue->entries[0].image;
+    moved = second;
+    assert(nk_shared_path_join(moved.iso_path, sizeof(moved.iso_path), root, "second-moved.iso",
+                               nk_platform_path_separator(), NK_SHARED_PATH_JOIN_ALWAYS,
+                               NK_SHARED_PATH_REQUIRE_FIT));
+    assert(nk_rename_utf8(second.iso_path, moved.iso_path) == 0);
+    assert(player_app_add_game(app, &moved) && app->game_count == 2);
+    assert(queue->count == 1 && queue->entries[0].image == image);
+    player_app_rebuild_queue_step(app);
+    assert(queue_case_builds(app, 0));
+    assert(strcmp(app->build_session.iso_path, queued.iso_path) == 0);
+    queue_case_finish_build(app, true);
+    assert(nk_remove_utf8(moved.iso_path) == 0);
+    queue_case_end(app);
+    puts("[PLAYER_STATE_TEST] a second image that moved leaves the queued one alone PASS");
+}
 
 static void test_queue_case_moved_disc(const char *root, QueueMoveCase scenario) {
     static const char sha1[] = "0123456789012345678901234567890123456789";
@@ -12861,7 +13047,6 @@ static void test_queue_case_moved_disc(const char *root, QueueMoveCase scenario)
                                nk_platform_path_separator(), NK_SHARED_PATH_JOIN_ALWAYS,
                                NK_SHARED_PATH_REQUIRE_FIT));
     assert(nk_rename_utf8(was.iso_path, moved.iso_path) == 0);
-    if (scenario == MOVED_REMOVED) assert(player_app_remove_game(app, 0));
     assert(player_app_add_game(app, &moved));
     if (scenario == MOVED_HASHED || scenario == MOVED_OTHER_IMAGE) {
         assert(app->game_count == 2);
@@ -12988,6 +13173,9 @@ static void test_queue_removed_during_check(const char *self) {
     test_queue_case_tools_try_again(root);
     test_queue_case_tools_question_in_setup(root);
     test_queue_case_first_build_of_another_version(root);
+    test_queue_case_other_version_while_building(root);
+    test_queue_case_removed_game(root);
+    test_queue_case_second_image_moved(root);
     for (int scenario = MOVED_UNHASHED; scenario <= MOVED_OTHER_IMAGE; ++scenario)
         test_queue_case_moved_disc(root, (QueueMoveCase)scenario);
     restore_environment_value("PATH", old_path, had_path);

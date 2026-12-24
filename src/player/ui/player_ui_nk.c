@@ -5075,8 +5075,9 @@ static PlayerUiPrimaryAction player_ui_fill_title(PlayerUiNk *player,
         int queue_place = player_app_build_queue_place(app, game->disc_id, &queue_total);
         bool building_this = app->build_session.is_building &&
             strcmp(app->build_session.disc_id, game->disc_id) == 0;
+        /* While another version of the game builds, this one can still wait its turn. */
         out->queue_add_offered = queue_place == 0 && primary == PLAYER_UI_PRIMARY_BUILD &&
-                                 !building_this;
+                                 (!building_this || (older && rebuild.other_building));
         out->queue_remove_offered = queue_place > 0 && !(older && rebuild.rebuilding);
     }
     out->primary_action = primary;

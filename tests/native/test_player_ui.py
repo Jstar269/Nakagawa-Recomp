@@ -11950,6 +11950,30 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual(after["next_primary_label"], "PLAY")
         self.assertEqual(after["next_primary"], "1")  # PLAYER_UI_PRIMARY_PLAY
 
+    def test_title_page_queues_a_version_while_another_one_builds(self) -> None:
+        """#5910: PLAY selects Ace, which has no package, and the game's Authentic version builds.
+        The page still offers Add to queue. Failing before: only once that build had ended."""
+        with tempfile.TemporaryDirectory(dir=ROOT) as tmp:
+            session = Path(tmp) / "session.txt"
+            session.write_bytes(b"")
+            run = self.run_player(
+                "ready", ("WAIT_MS=1100", "KEY_RETURN", "WAIT_MS=500",
+                          "START_OTHER_PACKAGE_BUILD", "WAIT_MS=500"),
+                post_build_ready=True, ace_ready=False, wait_background=True,
+                settings={"title_play": {"TEST00006": {"mode": "ace"}}},
+                enhancement_packages={"TEST00006": "display-smoke-v1"},
+                env_extra={"NK_UI_TEST_GAME_EVENTS": str(session)})
+        self.assert_next_ui_active(str(run["stdout"]))
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        last = frames[-1]
+        self.assertEqual((last["next_route"], last["package_building"], last["next_primary"]),
+                         ("2", "1", "2"), run["stdout"])  # PLAYER_UI_PRIMARY_BUILD
+        draws = re.findall(r"title_draw running=\d (.*)", str(run["stdout"]))
+        self.assertTrue(draws, run["stdout"])
+        self.assertIn("ANOTHER VERSION OF THIS GAME IS REBUILDING", draws[-1].upper())
+        self.assertIn("ADD TO QUEUE", draws[-1].upper())
+
     ROUTE_REBUILD = "7"
     OUTDATED_LABEL = "Built_by_an_older_Nakagawa._Rebuild_for_the_latest_fixes."
     # The scan hashes this checkout's source tree: well under a second here, a few on a

@@ -2383,14 +2383,15 @@ void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *win
                                      scripted_event.user.windowID != 0);
         } else if (scripted_event.type == SDL_EVENT_USER &&
                    scripted_event.user.code == PLAYER_UI_TEST_ACTION_OTHER_PACKAGE_BUILD) {
-            /* A background build leaves the ready Authentic title on screen.
-               Only supply the build session. The adapter chooses the action. */
+            /* A background build of the version PLAY does not select leaves the title on
+               screen. Only supply the build session. The adapter chooses the action. */
             PackageBuildSession *session = &app->build_session;
             int index = app->selected_game_index;
             bool start = scripted_event.user.windowID != 0;
-            if (index < 0 || index >= app->game_count || app->games[index].enhancement_package_id[0] ||
-                session->is_building == start || session->process.is_active ||
-                (!start && strcmp(session->enhancement_package_id, "test-ace") != 0)) {
+            const char *other = index < 0 || index >= app->game_count ? NULL
+                : app->games[index].enhancement_package_id[0] ? "" : "test-ace";
+            if (!other || session->is_building == start || session->process.is_active ||
+                (!start && strcmp(session->enhancement_package_id, other) != 0)) {
                 fprintf(stderr, "[PLAYER_UI_TEST] unexpected other package build state\n");
                 t->failed = true;
                 *running = false;
@@ -2399,7 +2400,7 @@ void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *win
             if (start) {
                 const GameRecord *game = &app->games[index];
                 package_builder_init_session(session, game->disc_id, game->title_name);
-                SDL_strlcpy(session->enhancement_package_id, "test-ace",
+                SDL_strlcpy(session->enhancement_package_id, other,
                             sizeof(session->enhancement_package_id));
             }
             session->is_building = start;
