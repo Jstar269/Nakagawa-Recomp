@@ -16885,6 +16885,28 @@ static void test_remove_from_library_deletes_what_nakagawa_built(void) {
     remove(app->library.library_path);
     free(app);
 
+    /* #5614: the saves can wait in what a stopped setup left. They stay there too, unless the
+       box is ticked. */
+    for (int retired = 0; retired < 2; retired++) {
+        char left[NK_MAX_PATH * 2], stick[NK_MAX_PATH * 2], other[NK_MAX_PATH * 2];
+        removal_fixture_make(&f, "RMV01304");
+        snprintf(left, sizeof(left), "%s%s", f.staging, retired ? ".retired" : "");
+        removal_test_path(stick, sizeof(stick), left, "memstick", NULL, NULL);
+        removal_test_path(other, sizeof(other), left, "partial.bin", NULL, NULL);
+        removal_test_tree(left, "partial.bin", 7);
+        removal_test_tree(stick, "DATA.BIN", 40);
+        app = removal_test_app(&f, "RMV01304");
+        assert(player_app_remove_game_and_data(app, 0, 0u, error, sizeof(error)));
+        assert(nk_platform_dir_exists(stick) && !nk_platform_file_exists(other));
+        remove(app->library.library_path);
+        free(app);
+        app = removal_test_app(&f, "RMV01304");
+        assert(player_app_remove_game_and_data(app, 0, PLAYER_REMOVE_ALSO_SAVES, error, sizeof(error)));
+        assert(!nk_platform_dir_exists(left));
+        remove(app->library.library_path);
+        free(app);
+    }
+
     /* #2003: with the other box ticked the decrypted files and the disc copy go,
        and the saves, the manifests and the disc image stay. */
     removal_fixture_make(&f, "RMV01304");
@@ -33686,6 +33708,31 @@ int main(int argc, char **argv) {
         assert(again.assets_staged && strcmp(again.prepared_root, staged.prepared_root) == 0);
         assert(again.extracted_asset_count == 42);
         assert(strcmp(again.last_played, "2026-09-25") == 0);
+
+        /* The image was patched in place: same ID, version and size, another write time than the
+           staged files' record says (#5570). The same checksum means the same image. */
+        {
+            char tree[NK_MAX_PATH], file[NK_MAX_PATH + 64];
+            const char sep = nk_platform_path_separator();
+            snprintf(tree, sizeof(tree), "%.200s%creadd-patched", native_test_get_root(), sep);
+            snprintf(file, sizeof(file), "%s%cEXTRACTED", tree, sep);
+            assert(nk_platform_mkdir_p(file));
+            snprintf(file, sizeof(file), "%s%cEXTRACTED%cstaging-record.txt", tree, sep, sep);
+            write_text_file(file, "nakagawa-staged-title 1\niso_size=4\niso_time=1.000000000\n");
+            snprintf(file, sizeof(file), "%s%cimage.iso", tree, sep);
+            write_text_file(file, "disc");
+            snprintf(staged.prepared_root, sizeof(staged.prepared_root), "%s", tree);
+            GameRecord patched;
+            seed_entry(&patched, "TEST00001", "First");
+            snprintf(patched.iso_path, sizeof(patched.iso_path), "%.500s", file);
+            (void)player_merge_readded_game(&staged, &patched);
+            assert(!patched.assets_staged && patched.prepared_root[0] == '\0');
+            assert(strcmp(patched.last_played, "2026-09-25") == 0);
+            snprintf(staged.content_sha1, sizeof(staged.content_sha1), "%s", "same");
+            snprintf(patched.content_sha1, sizeof(patched.content_sha1), "%s", "same");
+            assert(player_merge_readded_game(&staged, &patched) && patched.assets_staged);
+            staged.content_sha1[0] = '\0';
+        }
 
         GameRecord other_disc;
         seed_entry(&other_disc, "TEST00001", "First");
