@@ -5503,17 +5503,25 @@ void player_app_set_local_play(PlayerApp *app, bool on) {
     app->local_play_card = false;
     app->local_play_card_address[0] = '\0';
     if (app->is_game_running && app->running_local_play) {
-        /* The same file Online play's switch uses: the running game leaves its room, and a
-           hosting game stops serving it. A game started without Local play never had one. */
+        /* The same file Online play's switch uses: the running game leaves its room, a hosting
+           game stops serving it, and one that has no room yet opens or joins none later. Only a
+           hosting game reports its room (player_app_local_play_hosting), so a room is named as a
+           fact for that one alone (#5920). A game started without Local play never had one. */
+        const bool hosts = app->launch_session.config.local_play_host[0] != '\0';
+        const bool room_open = player_app_local_play_hosting(app);
+        const char *said;
         if (player_online_play_end_running(app)) {
             app->running_local_play = false;
-            snprintf(app->local_play_notice, sizeof(app->local_play_notice), "%s",
-                     "Local play is off. The running game has left its room.");
+            said = room_open ? "Local play is off. The running game has left its room."
+                   : hosts   ? "Local play is off. Nothing listens or connects."
+                             : "Local play is off. If the running game is in a room, it leaves it.";
         } else {
-            snprintf(app->local_play_notice, sizeof(app->local_play_notice), "%s",
-                     "Local play is off from the next game; the running game keeps its room "
-                     "until it closes.");
+            said = room_open ? "Local play is off from the next game; the running game keeps its "
+                               "room until it closes."
+                             : "Local play is off from the next game; the running game can use it "
+                               "until it closes.";
         }
+        snprintf(app->local_play_notice, sizeof(app->local_play_notice), "%s", said);
     } else {
         snprintf(app->local_play_notice, sizeof(app->local_play_notice), "%s",
                  "Local play is off. Nothing listens or connects.");

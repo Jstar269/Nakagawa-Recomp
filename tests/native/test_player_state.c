@@ -38494,7 +38494,10 @@ int main(int argc, char **argv) {
                 player_app_set_local_play(s_app2, false);
                 assert(!s_app2->settings.local_play && s_app2->settings.local_play_consent[0] == '\0');
                 assert(nk_platform_file_exists(off_path));
-                assert(strstr(s_app2->local_play_notice, "left its room") != NULL);
+                /* A joining game reports no room, so the sentence does not claim one (#5920). */
+                assert(strcmp(s_app2->local_play_notice,
+                              "Local play is off. If the running game is in a room, it leaves "
+                              "it.") == 0);
                 /* #5920: Local play turned on while that game runs is for the next one, so turning
                    it off again, here or with Online play's TURN ON, says nothing of a room. */
                 for (int with_online = 0; with_online < 2; ++with_online) {
@@ -38509,6 +38512,39 @@ int main(int argc, char **argv) {
                     assert(!s_app2->settings.local_play);
                     assert(strcmp(s_app2->local_play_notice,
                                   "Local play is off. Nothing listens or connects.") == 0);
+                }
+                /* #5920: only a hosting game's open room is named as left. A hosting game with no
+                   room gets the turn-off file all the same, as it could open one later. When the
+                   file cannot be made (no event path here), the game keeps what it has.
+                   Failing before: each case spoke of the running game's room. */
+                static const struct {
+                    bool hosts, room, told;
+                    const char *said;
+                } turned_off[] = {
+                    {true, true, true, "Local play is off. The running game has left its room."},
+                    {true, false, true, "Local play is off. Nothing listens or connects."},
+                    {true, true, false, "Local play is off from the next game; the running game "
+                                        "keeps its room until it closes."},
+                    {true, false, false, "Local play is off from the next game; the running game "
+                                         "can use it until it closes."},
+                    {false, false, false, "Local play is off from the next game; the running game "
+                                          "can use it until it closes."},
+                };
+                for (size_t i = 0u; i < sizeof(turned_off) / sizeof(turned_off[0]); ++i) {
+                    (void)remove(off_path);
+                    s_app2->settings.local_play = true;
+                    s_app2->running_local_play = true;
+                    snprintf(s_app2->launch_session.config.local_play_host,
+                             sizeof(s_app2->launch_session.config.local_play_host), "%s",
+                             turned_off[i].hosts ? "192.168.1.20/24" : "");
+                    s_app2->local_play_room_open = turned_off[i].room;
+                    snprintf(s_app2->boot_event_file_path, sizeof(s_app2->boot_event_file_path),
+                             "%s", turned_off[i].told ? boot_path : "");
+                    player_app_set_local_play(s_app2, false);
+                    assert(!s_app2->settings.local_play);
+                    assert(nk_platform_file_exists(off_path) == turned_off[i].told);
+                    assert(s_app2->running_local_play == !turned_off[i].told);
+                    assert(strcmp(s_app2->local_play_notice, turned_off[i].said) == 0);
                 }
                 s_app2->is_game_running = false;
                 (void)remove(off_path);
