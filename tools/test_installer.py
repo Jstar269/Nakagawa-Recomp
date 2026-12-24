@@ -983,7 +983,7 @@ class RealInterruptedUpgradeTests(unittest.TestCase):
             _player_package(package)
             script = root / "copy-only.iss"
             script.write_text(
-                "[Setup]\nAppName=Nakagawa copy-only test\nAppVersion=1\nDefaultDirName={autopf}\\nakagawa-copy-only-test\n"
+                "[Setup]\nAppName=Nakagawa copy-only test\nAppVersion=1\nDefaultDirName={autopf}\\" "nakagawa-copy-only-test\n"
                 "PrivilegesRequired=lowest\nUninstallable=no\nCloseApplications=no\nOutputBaseFilename=copy-only\n"
                 "[Files]\n" + "\n".join(_files_lines(SCRIPT.read_text(encoding="utf-8"))) + "\n", encoding="utf-8")
             compiled = subprocess.run([str(build_installer.find_iscc()), "/Q", f"/DPackageDir={package}", f"/O{root}",
