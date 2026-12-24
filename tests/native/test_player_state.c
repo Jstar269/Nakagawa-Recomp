@@ -37383,9 +37383,11 @@ int main(int argc, char **argv) {
         assert(s_app2->settings.launcher_music_volume == 35);
         assert(s_app2->settings.launcher_game_music == false);
         assert(s_app2->settings.pause_in_background == true);
-        /* A file from before the setting, and one with another kind of value, read as off. */
+        /* A saved off, a file from before the setting, and one with another kind of value read
+           as off. */
         {
             static const char *const old_files[] = {
+                "{\"schema_version\": 2, \"pause_in_background\": false}",
                 "{\"schema_version\": 2, \"vsync\": false}",
                 "{\"schema_version\": 2, \"pause_in_background\": \"on\"}"};
             char old_path[760];

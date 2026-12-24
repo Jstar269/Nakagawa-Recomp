@@ -578,8 +578,8 @@ enum {
     SDL3VK_PAUSE_REQUEST_FOCUS_LOST = 4 /* the player went to another window and stayed there */
 };
 int sdl3vk_take_pause_request(void);
-/* A FOCUS_LOST request that could not open the menu yet: asked again after another moment, for as
- * long as the player stays away. */
+/* A FOCUS_LOST request that has not opened the menu yet: asked again after another moment, until
+ * the player is back or an input claim (the menu) begins. */
 void sdl3vk_retry_focus_pause(void);
 /* Unlike a pause request, this survives polling and an overlay's input claim. */
 int sdl3vk_app_backgrounded(void);

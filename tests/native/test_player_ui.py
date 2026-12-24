@@ -5263,6 +5263,7 @@ class NativePlayerUiTests(unittest.TestCase):
         "launcher_music": str(0x4557), "music_volume_down": str(0x4558),
         "music_volume_up": str(0x4559),
         "save_backups_down": str(0x45BA), "save_backups_up": str(0x45BB),
+        "pause_in_background": str(0x45C9),
     }
     # From Resolution, Down passes VSync, fullscreen, scaling, Play mode, Auto save backups and
     # Pause in background before entering the button row at Third-party notices.
@@ -6342,6 +6343,28 @@ class NativePlayerUiTests(unittest.TestCase):
                 settings = run["settings"]
                 assert isinstance(settings, dict)
                 self.assertEqual(settings.get("save_backup_keep"), expected)
+
+    def test_next_ui_settings_pause_in_background_is_saved(self) -> None:
+        """#5865: the row under Auto save backups turns the saved setting on and off again, and
+        shows the value it has."""
+        for initial, expected in ((False, True), (True, False)):
+            with self.subTest(initial=initial):
+                run = self.next_ui_run(
+                    "settings",
+                    ("WAIT_MS=100",) + ("KEY_DOWN",) * 6 + ("KEY_RETURN", "WAIT_MS=100"),
+                    settings={"pause_in_background": initial},
+                )
+                self.assertEqual(self.focus_trail(run)[-1],
+                                 self.SETTINGS_FOCUS["pause_in_background"])
+                settings = run["settings"]
+                assert isinstance(settings, dict)
+                self.assertIs(settings.get("pause_in_background"), expected)
+        still = {"reduce_motion_choice": "on", "nickname_asked": True}
+        off, _ = self.bare_screenshot("settings", {**still, "pause_in_background": False})
+        same, _ = self.bare_screenshot("settings", {**still, "pause_in_background": False})
+        on, _ = self.bare_screenshot("settings", {**still, "pause_in_background": True})
+        self.assertTrue(off == same, "two pictures of the same settings differ")
+        self.assertTrue(off != on, "the row draws the same switch for off and on")
 
     def test_next_ui_settings_changes_are_saved_and_done_returns(self) -> None:
         """#1302: Settings in the next UI runs the same handlers and saves each change."""

@@ -1273,18 +1273,21 @@ static void sr_gui_feed_keyboard(void) {
     }
 }
 
-/* The player went to another window (#5865). Never in a room, where the others would wait, nor in
- * a run that something else drives or that is being recorded: those go on as without the setting.
- * Before the game's first picture (the launcher may be asking about a slow start), and while a
- * message or the keyboard is open, the pause can't open yet, so it is asked for again. */
+/* The player went to another window (#5865). Never in an online session, where the others would
+ * wait or the lobby would log the player out, nor in a run that something else drives or that is
+ * being recorded: those go on as without the setting. Before the game's first picture (the
+ * launcher may be asking about a slow start), and while a message or the keyboard is open, the
+ * pause can't open yet, so it is asked for again. So is an accepted one: the scheduler drops it
+ * when a message opens first, and the menu ends the asking when it does open. */
 static int s_picture_shown;
 static int gui_dialog_automation(void);
 static void sr_gui_focus_pause(void) {
     const char *video = getenv("SR_VIDEOREC_DIR");
-    if (gui_dialog_automation() || (video && video[0]) || sr_hle_net_in_room()) return;
+    if (gui_dialog_automation() || (video && video[0]) || sr_hle_net_online_session()) return;
     if (s_picture_shown) {
         const SrPauseVerdict verdict = sched_pause_request(SR_PAUSE_SRC_FOCUS_LOST);
-        if (verdict != SR_PAUSE_REFUSED_KEYBOARD && verdict != SR_PAUSE_REFUSED_DIALOG) return;
+        if (verdict != SR_PAUSE_ACCEPTED && verdict != SR_PAUSE_ALREADY &&
+            verdict != SR_PAUSE_REFUSED_KEYBOARD && verdict != SR_PAUSE_REFUSED_DIALOG) return;
     }
     sdl3vk_retry_focus_pause();
 }
@@ -4715,9 +4718,9 @@ static int s_stub_sched_pause_expected;
 static unsigned s_stub_sched_pause_calls;
 static SrPauseVerdict s_stub_sched_pause_verdict;
 static unsigned s_stub_focus_retries;
-static int s_stub_in_room;
+static int s_stub_online_session;
 void sdl3vk_retry_focus_pause(void) { s_stub_focus_retries++; }
-int sr_hle_net_in_room(void) { return s_stub_in_room; }
+int sr_hle_net_online_session(void) { return s_stub_online_session; }
 static SrPauseSource s_stub_sched_pause_source;
 int sdl3vk_take_pause_request(void) {
     const int request = s_stub_pause_request;
@@ -5998,8 +6001,8 @@ static void selftest_render_notice_pause_request_hides(void) {
 static void selftest_dialog_env(const char *name, const char *value);
 
 /* Pause in background (#5865): the request reaches the scheduler only in a run a person plays, out
- * of any room. It is asked for again while there is no picture yet or a message or the keyboard is
- * open, and never otherwise. */
+ * of any online session. It is asked for again until the menu opens (sdl3vk.c stops then), and
+ * never after a refusal that lasts. */
 static void selftest_focus_pause(void) {
     static const char *const driven[] = { "SR_PADSCRIPT", "SR_PAD", "SR_EXIT_AT_VBLANK", "SR_PAUSE_SCRIPT",
                                           "SR_RECORD", "SR_REPLAY", "SR_VIDEOREC_DIR" };
@@ -6010,10 +6013,10 @@ static void selftest_focus_pause(void) {
 
     s_picture_shown = 1;
     s_stub_sched_pause_expected = 0;   /* any call to the scheduler fails the test */
-    s_stub_in_room = 1;
+    s_stub_online_session = 1;
     s_stub_pause_request = SDL3VK_PAUSE_REQUEST_FOCUS_LOST;
     sync_sdl_input_state();
-    s_stub_in_room = 0;
+    s_stub_online_session = 0;
     for (size_t i = 0; i < DRIVEN; i++) {
         selftest_dialog_env(driven[i], "1");
         s_stub_pause_request = SDL3VK_PAUSE_REQUEST_FOCUS_LOST;
@@ -6029,8 +6032,8 @@ static void selftest_focus_pause(void) {
     s_picture_shown = 1;
     s_stub_sched_pause_expected = 1;
     static const struct { SrPauseVerdict verdict; unsigned retries; } cases[] = {
-        {SR_PAUSE_ACCEPTED, 1u}, {SR_PAUSE_REFUSED_DIALOG, 2u}, {SR_PAUSE_REFUSED_KEYBOARD, 3u},
-        {SR_PAUSE_ALREADY, 3u}, {SR_PAUSE_REFUSED_STOPPING, 3u}, {SR_PAUSE_REFUSED_NO_PRESENTER, 3u}};
+        {SR_PAUSE_ACCEPTED, 2u}, {SR_PAUSE_REFUSED_DIALOG, 3u}, {SR_PAUSE_REFUSED_KEYBOARD, 4u},
+        {SR_PAUSE_ALREADY, 5u}, {SR_PAUSE_REFUSED_STOPPING, 5u}, {SR_PAUSE_REFUSED_NO_PRESENTER, 5u}};
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
         s_stub_sched_pause_verdict = cases[i].verdict;
         s_stub_pause_request = SDL3VK_PAUSE_REQUEST_FOCUS_LOST;

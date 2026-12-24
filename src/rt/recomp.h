@@ -2779,9 +2779,10 @@ void         gui_pause_leave(void);
 int      sr_exit_request_quit(void);
 int      sr_exit_request_expired(void);
 int      sr_exit_request_stop_due(void);
-/* 1 while the game is in a room with others over Online play or Local play, is entering one, or
- * hosts one from this device: a pause would keep the others waiting (src/rt/hle_network.c). */
-int      sr_hle_net_in_room(void);
+/* 1 while the game has an ad hoc session open over Online play or Local play, in a room, between
+ * two or hosting one: a pause would keep the others waiting or log this player out
+ * (src/rt/hle_network.c). */
+int      sr_hle_net_online_session(void);
 SrPauseVerdict sched_pause_request(SrPauseSource source);
 int      sched_pause_active(void);
 /* The source of the pause requested or open now (the presenter opens on the controller

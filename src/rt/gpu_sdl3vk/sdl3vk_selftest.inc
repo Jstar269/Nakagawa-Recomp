@@ -1079,6 +1079,15 @@ static int pause_focus_test(SDL_Joystick *joy, uint32_t cross) {
     sdl3vk_set_input_claim(NULL, NULL);
     PAUSE_CHECK(focus_test_poll(5000) == NONE, "the loss before the menu asked after it");
 
+    /* An accepted request is asked again as well, until the menu it opened ends that. */
+    focus_test_leave();
+    PAUSE_CHECK(focus_test_poll(400) == LEFT, "the loss before the menu did not ask");
+    sdl3vk_retry_focus_pause();
+    sdl3vk_set_input_claim(pause_test_sink, &sink);
+    PAUSE_CHECK(focus_test_poll(5000) == NONE, "an open menu was asked for again");
+    sdl3vk_set_input_claim(NULL, NULL);
+    PAUSE_CHECK(focus_test_poll(5000) == NONE, "the retry before the menu asked after it");
+
     /* What is held: a click is let go at the loss with the setting on and off, and a gamepad
      * button, which SDL still reports, stays the game's until the menu opens. */
     for (int on = 0; on < 2; on++) {
