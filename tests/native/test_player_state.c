@@ -38197,8 +38197,8 @@ int main(int argc, char **argv) {
         for (int can_ask = 0; can_ask < 2; can_ask++) {
             player_app_init(s_app2);
             s_app2->online_play_list_downloadable = can_ask != 0;
-            snprintf(s_app2->settings_path, sizeof(s_app2->settings_path), "%s",
-                     test_settings_path);
+            assert(strlen(test_settings_path) < sizeof(s_app2->settings_path));
+            memcpy(s_app2->settings_path, test_settings_path, strlen(test_settings_path) + 1u);
             player_app_set_online_play(s_app2, true);
             assert(!player_app_online_counts_allowed(s_app2));
             assert(player_app_online_play_turn_on(s_app2));

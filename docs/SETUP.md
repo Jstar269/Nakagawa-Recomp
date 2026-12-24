@@ -2417,7 +2417,7 @@ below 1 byte per second for 30 seconds. The speed limit can also apply while wai
 With a synchronous DNS resolver, the lookup can exceed the connection timeout. The player checks for
 cancellation between libcurl calls, so a synchronous lookup can also delay cancellation until it returns.
 The same
-transport carries **Download cover art**, the Online play server list, **Download cheat database** and
+transport carries **Download cover art**, the Online play server list and player count, **Download cheat database** and
 **Show news** on Linux, each under the control the table names; it sends no POST, so RetroAchievements stays on Windows.
 
 There is no telemetry or crash upload. The `network_mode` entry in
