@@ -2235,7 +2235,7 @@ static bool stage_import_choose_place(const char *dir, const char *filename,
         StageImportRecord earlier;
         int size = (int)STAGE_IMPORT_KEY_DIGITS;
         if (n == 0) snprintf(key, sizeof(key), "%.*s", size, copy->sha);
-        else snprintf(key, sizeof(key), "%.*s-%d", size, copy->sha, n);
+        else snprintf(key, sizeof(key), "%.*s-%c", size, copy->sha, (char)('0' + n));
         /* A file with the folder's own name would read as an import from before the folders. */
         if (nk_platform_compare_file_names(key, filename) == 0) continue;
         if (!stage_import_place(place, dir, key, filename)) return false;
