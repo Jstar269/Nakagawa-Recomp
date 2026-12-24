@@ -8005,6 +8005,10 @@ static int fallback_counts_scene(int r, GeGpuFallbackCounts c[3]) {
     case GEGPU_FALLBACK_POINT:         /* a textured point with mip levels: its level is ge.c's */
         coherence_point_mip_state();
         break;
+    case GEGPU_FALLBACK_TEXTURE:       /* a 5650 texture over the 8888 pixels the sprite draws (#5780) */
+        s_ge->tex_enable = 1; s_ge->tex_addr = base + (30u * 512u + 30u) * 4u; s_ge->tex_w = s_ge->tex_h = 8;
+        s_ge->tex_bufw = 8u; s_ge->tex_fmt = 0; s_ge->tex_swizzle = 0; s_ge->tex_filter = 0u; s_ge->tex_max_level = 0u;
+        break;
     default: break;
     }
     GeVtx p0 = { 30.0f, 30.0f, 1.0f, 1.0f, 0, 0, 1.0f, 200, 100, 50, 255 };
@@ -8242,7 +8246,7 @@ enum {
     TNLC_MORPH2, TNLC_SKIN1, TNLC_SKIN2_U8, TNLC_SKIN4_U16, TNLC_SKIN8_F, TNLC_LIGHT_DIR,
     TNLC_LIGHT_POINT, TNLC_LIGHT4_MATUPD, TNLC_LIGHT_SKIN, TNLC_OFFSET_VIEWPORT,
     TNLC_NEAR_CROSS, TNLC_SPECULAR, TNLC_FLAT, TNLC_TEXGEN, TNLC_LIGHT_SUBNORMAL,
-    TNLC_SPECULAR_EXACT, TNLC_LIGHT4_POW, TNLC_STENCIL_FAN,
+    TNLC_SPECULAR_EXACT, TNLC_LIGHT4_POW, TNLC_STENCIL_FAN, TNLC_TEX_OWN,
 };
 
 /* The cells whose specular and powered-diffuse power is ge_powf on both routes. */
@@ -8472,6 +8476,16 @@ static uint32_t tnlp_build(const TnlCell *c) {
             tnlp_matrix(&L, 0x40, tg, 12);
             TNLP_W(&L, 0xC0, 1u | (0u << 8));
         }
+    }
+
+    if (c->kind == TNLC_TEX_OWN) {             /* the 8888 colour buffer itself, read as 5650 */
+        TNLP_W(&L, 0x1E, 1);
+        TNLP_W(&L, 0xA0, TNLP_FBA);
+        TNLP_W(&L, 0xA8, TNLP_STRIDE | 0x040000u);
+        TNLP_W(&L, 0xB8, (9u << 8) | 9u);
+        TNLP_W(&L, 0xC2, 0); TNLP_W(&L, 0xC3, 0); TNLP_W(&L, 0xC6, 0); TNLP_W(&L, 0xC7, 0);
+        TNLP_W(&L, 0xC9, 0);                   /* MODULATE */
+        TNLP_W(&L, 0xCB, 0);
     }
 
     if (c->kind == TNLC_FOG_LINEAR || c->kind == TNLC_FOG_INF) {
@@ -8753,6 +8767,7 @@ static int coherence_run_tnl_parity(void) {
         { "specular-ge-powf", TNLC_SPECULAR_EXACT, 1 },
         { "light-4-ge-powf", TNLC_LIGHT4_POW, 1 },
         { "stencil-passes-fan", TNLC_STENCIL_FAN, 0 },
+        { "textured-own-target", TNLC_TEX_OWN, 0 },   /* judged by the triangle (tex_own_forced, #5780) */
     };
     const size_t px = (size_t)TNLP_STRIDE * FB_H;
     TnlpOut sw = { (uint32_t *)malloc(px * 4u), (uint16_t *)malloc(px * 2u) };
@@ -17847,6 +17862,177 @@ static int coherence_run_rtt_1x_reads(void) {
     return ok;
 }
 
+/* rtt-own-format (#5780): a draw whose texture lies over its own render target and is not the
+ * target's image as it is: another pixel format, a palette, swizzled rows, mip levels or a reordering
+ * view. ge.c reads guest VRAM texel by texel while it draws, so such a texture changes under the draw;
+ * the GPU path decodes it once, before. Each kind draws into O (stride 512, 16 x 16 cells the GPU drew)
+ * and all of O must equal ge.c's exactly. `sw` is the number of primitives ge.c must take. It is 0
+ * where the texels a primitive samples and the pixels it draws share no byte (side by side in the
+ * same rows, and in adjoining rows under a repeated linear texture), where the texture lies elsewhere
+ * in VRAM, and where O is read in its own format, which binds its image (`direct`). */
+#define ROF_O 0x00100000u
+#define ROF_ELSEWHERE 0x00040000u
+#define ROF_CLUT 0x08058000u
+typedef struct RofDraw { float x0, y0, x1, y1, u0, v0, u1, v1; } RofDraw;
+typedef struct RofKind {
+    const char *what;
+    uint32_t fbfmt, tex, bufw, texfmt, texmode, wlog, hlog, filter, wrap, prim;
+    int apart;                                   /* a TEXENV write between the draws: another state */
+    int sw, direct;
+    RofDraw d[3];                                /* no more draws after an empty box */
+} RofKind;
+static const RofKind k_rof[] = {
+    { "5551 read as 5650, sprites", 1, ROF_O, 512, 0, 0, 9, 8, 0, 0x101, 6, 0, 2, 0,
+      { { 20, 10, 220, 110, 12, 6, 212, 106 }, { 240, 10, 440, 200, 200, 4, 480, 194 } } },
+    { "5551 read as 5650, triangles, linear", 1, ROF_O, 512, 0, 0, 9, 8, 0x101, 0x101, 4, 0, 2, 0,
+      { { 20, 10, 320, 210, 10, 6, 250, 180 } } },
+    { "4444 read as 8888", 2, ROF_O, 256, 3, 0, 8, 8, 0, 0x101, 6, 0, 1, 0,
+      { { 20, 10, 220, 110, 6, 6, 206, 106 } } },
+    { "8888 read through a palette", 3, ROF_O, 512, 5, 0, 9, 9, 0, 0x101, 6, 0, 1, 0,
+      { { 0, 2, 300, 100, 8, 0, 308, 392 } } },
+    { "8888 read through a palette, swizzled", 3, ROF_O, 512, 5, 1, 9, 9, 0, 0x101, 6, 0, 1, 0,
+      { { 0, 2, 300, 100, 8, 0, 308, 392 } } },
+    { "5551 read in its own format through the 0x04200000 view", 1, 0x200000u | ROF_O, 512, 1, 0, 9, 8, 0, 0x101, 6, 0,
+      1, 0, { { 20, 10, 220, 110, 12, 6, 212, 106 } } },
+    { "rows that only the 0x04200000 view moves onto the pixels", 1, 0x200000u | ROF_O, 512, 1, 0, 9, 8, 0, 0x101, 6, 0,
+      1, 0, { { 20, 8, 220, 16, 20, 0, 220, 8 } } },
+    { "a texture that starts before the target", 1, ROF_O - 64u * 1024u, 512, 0, 0, 9, 8, 0, 0x101, 6, 0, 1, 0,
+      { { 20, 10, 220, 110, 12, 66, 212, 166 } } },
+    { "mip level 1 over the target", 1, ROF_ELSEWHERE, 512, 1, 1u << 16, 9, 8, 4, 0x101, 6, 0, 1, 0,
+      { { 20, 10, 220, 110, 12, 6, 412, 206 } } },
+    { "a sprite that reads the one before it", 1, ROF_O, 512, 0, 0, 9, 8, 0, 0x101, 6, 0, 1, 0,
+      { { 0, 100, 200, 160, 0, 0, 200, 60 }, { 0, 180, 200, 240, 0, 100, 200, 160 } } },
+    { "points that read the one before them", 1, ROF_O, 512, 0, 0, 9, 8, 0, 0x101, 0, 0, 1, 0,
+      { { 15, 10, 0, 0, 16, 10, 0, 0 }, { 14, 10, 0, 0, 15, 10, 0, 0 }, { 13, 10, 0, 0, 14, 10, 0, 0 } } },
+    { "swizzled blocks that share a target row with the pixels", 1, ROF_O, 512, 2, 1, 9, 8, 0, 0x101, 6, 0, 1, 0,
+      { { 40, 0, 56, 1, 0, 0, 8, 4 } } },
+    { "the next swizzled block", 1, ROF_O, 512, 2, 1, 9, 8, 0, 0x101, 6, 0, 0, 0,
+      { { 64, 0, 80, 1, 0, 0, 8, 4 } } },
+    { "a sprite that reads the one before it, another state between", 1, ROF_O, 512, 0, 0, 9, 8, 0, 0x101, 6, 1, 0, 0,
+      { { 0, 100, 200, 160, 0, 0, 200, 60 }, { 0, 180, 200, 240, 0, 100, 200, 160 } } },
+    { "texels beside the pixels", 1, ROF_O, 512, 0, 0, 9, 8, 0, 0x101, 6, 0, 0, 0,
+      { { 240, 0, 440, 200, 40, 0, 240, 200 } } },
+    { "texels in the rows above the pixels, repeated, linear", 1, ROF_O, 512, 0, 0, 9, 8, 0x101, 0, 4, 0, 0, 0,
+      { { 0, 100, 400, 200, 0.03125f, 0.03125f, 400.03125f, 100.03125f } } },   /* off the 1/16 weight steps */
+    { "a texture that starts before the target, texels beside the pixels", 1, ROF_O - 64u * 1024u, 512, 0, 0, 9, 8, 0,
+      0x101, 6, 0, 0, 0, { { 240, 0, 440, 180, 40, 64, 240, 244 } } },
+    { "a texture elsewhere in VRAM", 1, ROF_ELSEWHERE, 512, 0, 0, 9, 8, 0, 0x101, 6, 0, 0, 0,
+      { { 20, 10, 220, 110, 12, 6, 212, 106 } } },
+    { "the target in its own format", 1, ROF_O, 512, 1, 0, 9, 8, 0, 0x101, 6, 0, 0, 1,
+      { { 20, 10, 220, 110, 20, 10, 220, 110 }, { 240, 120, 440, 220, 200, 0, 400, 100 } } },
+};
+#define ROF_KINDS (sizeof k_rof / sizeof k_rof[0])
+
+static uint32_t rof_list(const RofKind *k) {
+    StpList l;
+    uint32_t vaddr = 0x08060000u;
+    stp_begin(&l, 0x04000000u | ROF_O, k->fbfmt, 0);
+    stp_emit(&l, 0x24, 0); stp_emit(&l, 0x21, 0); stp_emit(&l, 0x25, 0); stp_emit(&l, 0x50, 1);
+    stp_emit(&l, 0x27, 0); stp_emit(&l, 0x28, 0); stp_emit(&l, 0xD6, 0); stp_emit(&l, 0xD7, 0xFFFFu);
+    for (uint32_t i = 0; i < 32u * 17u; i++) {
+        const float x = (float)(i % 32u * 16u), y = (float)(i / 32u * 16u);
+        stp_sprite(&l, &vaddr, 0xFF000000u | (wrap_hash(0x5780u + i) & 0xFFFFFFu), x, y, x + 16.0f, y + 16.0f, 0.0f);
+    }
+    stp_emit(&l, 0xB0, ROF_CLUT & 0x00FFFFFFu); stp_emit(&l, 0xB1, (ROF_CLUT & 0xFF000000u) >> 8);
+    stp_emit(&l, 0xC5, 3u | (0xFFu << 8)); stp_emit(&l, 0xC4, 32u);
+    stp_emit(&l, 0x1E, 1);
+    stp_emit(&l, 0xA0, k->tex); stp_emit(&l, 0xA8, k->bufw | (0x04u << 16));
+    stp_emit(&l, 0xA1, ROF_O); stp_emit(&l, 0xA9, 512u | (0x04u << 16));   /* level 1, for the mip kind */
+    stp_emit(&l, 0xB8, k->wlog | (k->hlog << 8)); stp_emit(&l, 0xB9, (k->wlog - 1u) | ((k->hlog - 1u) << 8));
+    stp_emit(&l, 0xC0, 0); stp_emit(&l, 0xC8, k->texmode >> 16 ? 1u | (16u << 16) : 0u);   /* or level 1 itself */
+    stp_emit(&l, 0xC2, k->texmode); stp_emit(&l, 0xC3, k->texfmt);
+    stp_emit(&l, 0xC6, k->filter); stp_emit(&l, 0xC7, k->wrap);
+    stp_emit(&l, 0xC9, 3u | 0x100u); stp_emit(&l, 0xCB, 0);
+    stp_emit(&l, 0x12, 3u | (3u << 7) | (1u << 23));
+    RawSpriteVtx *v = (RawSpriteVtx *)SR_HOST(vaddr);
+    const uint32_t per = k->prim == 4u ? 4u : k->prim == 0u ? 1u : 2u;
+    uint32_t n = 0;
+    stp_emit(&l, 0x01, vaddr & 0x00FFFFFFu);
+    for (uint32_t i = 0; i < 3u && (k->d[i].x1 > 0.0f || (k->prim == 0u && k->d[i].x0 > 0.0f)); i++) {
+        const RofDraw *d = &k->d[i];
+        for (uint32_t j = 0; j < per; j++) {
+            const int right = (int)(j & 1u), low = per == 4u ? j >= 2u : right;
+            v[n++] = (RawSpriteVtx){ right ? d->u1 : d->u0, low ? d->v1 : d->v0, right ? d->x1 : d->x0,
+                                     low ? d->y1 : d->y0, 0.0f };
+        }
+        if (k->apart) {
+            stp_emit(&l, 0xCA, i + 1u);
+            stp_emit(&l, 0x04, (k->prim << 16) | per);
+        }
+    }
+    if (!k->apart) stp_emit(&l, 0x04, (k->prim << 16) | n);   /* one PRIM: the draws share a state */
+    stp_emit(&l, 0x1E, 0);
+    stp_end(&l);
+    return 0x08040000u;
+}
+
+static int rof_run(const RofKind *k, int gpu, uint8_t *out) {
+    const uint32_t bytes = 512u * FB_H * (k->fbfmt == 3u ? 4u : 2u);
+    coherence_reset_targets();
+    coherence_reset_depths();
+    memset(SR_HOST(0x04000000u), 0, GEGPU_VRAM_BYTES);
+    uint16_t *e = (uint16_t *)SR_HOST(0x04000000u | ROF_ELSEWHERE);
+    for (uint32_t i = 0; i < 512u * 256u; i++) e[i] = (uint16_t)wrap_hash(0x15780u + i / 8u);
+    uint32_t *clut = (uint32_t *)SR_HOST(ROF_CLUT);
+    for (uint32_t i = 0; i < 256u; i++) clut[i] = 0xFF000000u | wrap_hash(0x25780u + i);
+    sr_gpu_vram_dirty(0x04000000u, GEGPU_VRAM_BYTES);
+    ge_set_gpu_hooks(gpu ? &k_hooks : NULL);
+    int ok = ge_run_list(rof_list(k), 0) == 0;
+    ge_set_gpu_hooks(&k_hooks);
+    if (gpu) ok = ok && hook_vram_read(0x04000000u | ROF_O, bytes);
+    if (ok) memcpy(out, SR_HOST(0x04000000u | ROF_O), bytes);
+    return ok;
+}
+
+static unsigned long long rof_sw_prims(void) {
+    unsigned long long n = 0;
+    for (int r = 0; r < GEGPU_FALLBACK_REASONS; r++) n += s_fallback_sw_prims[r];
+    return n;
+}
+
+static int coherence_run_rtt_own_format(void) {
+    const char *name = "rtt-own-format";
+    const size_t cap = 512u * FB_H * 4u;
+    uint8_t *gpu = (uint8_t *)malloc(cap), *sw = (uint8_t *)malloc(cap), *vram = (uint8_t *)malloc(GEGPU_VRAM_BYTES);
+    const GeState saved = *s_ge;
+    int ok = gpu && sw && vram;
+    if (vram) memcpy(vram, SR_HOST(0x04000000u), GEGPU_VRAM_BYTES);
+    for (unsigned i = 0; gpu && sw && vram && i < ROF_KINDS; i++) {
+        const RofKind *k = &k_rof[i];
+        const uint32_t bpp = k->fbfmt == 3u ? 4u : 2u;
+        const unsigned long direct0 = s_cnt_rtt_direct;
+        const unsigned long long sw0 = rof_sw_prims();
+        int ran = rof_run(k, 1, gpu);
+        const unsigned long long fell = rof_sw_prims() - sw0;
+        const unsigned long direct = s_cnt_rtt_direct - direct0;
+        ran = ran && rof_run(k, 0, sw);
+        unsigned wrong = 0, at = 0;
+        /* Above 1x a guest pixel is its top-left device sample, whose filtered texel is another one. */
+        const int filtered = k->filter == 0x101u && !k->sw && s_scale > 1;
+        for (uint32_t p = 0; ran && !filtered && p < 512u * FB_H; p++)
+            if (memcmp(gpu + p * bpp, sw + p * bpp, bpp) && !wrong++) at = p;
+        if (!ran || wrong || fell != (unsigned long long)k->sw || (direct > 0u) != (k->direct > 0)) {
+            fprintf(stderr, "gpu coherence selftest [%s]: FAIL %s: %s%u pixels differ from ge.c's (the first at %u,%u); "
+                    "ge.c drew %llu primitives (want %d), %lu direct binds (want %s)\n", name, k->what,
+                    ran ? "" : "the run failed; ", wrong, at % 512u, at / 512u, fell, k->sw, direct,
+                    k->direct ? "some" : "none");
+            ok = 0;
+        }
+    }
+    if (vram) {
+        coherence_reset_targets();
+        coherence_reset_depths();
+        memcpy(SR_HOST(0x04000000u), vram, GEGPU_VRAM_BYTES);
+        sr_gpu_vram_dirty(0x04000000u, GEGPU_VRAM_BYTES);
+    }
+    *s_ge = saved;
+    free(gpu); free(sw); free(vram);
+    if (ok)
+        printf("gpu coherence selftest: PASS %-22s kinds=%u: a texture over the pixels it draws, in another format, "
+               "equals ge.c; one beside them stays on the GPU\n", name, (unsigned)ROF_KINDS);
+    return ok;
+}
+
 /* rtt-vram-view: textures read through each view of VRAM. The PSP maps VRAM four times
  * (docs/HARDWARE_ORACLE.md, PSP-VRAM-MIRROR-001, measured for CPU accesses): 0x04000000 and
  * 0x04400000 read each offset where it is, 0x04200000 reads offset o at o ^ 0x2040, and 0x04600000
@@ -21468,6 +21654,7 @@ static int coherence_selftest_cases(void) {
         if (strcmp(only, "lines") == 0) return coherence_run_lines();
         if (strcmp(only, "points") == 0) return coherence_run_points();
         if (strcmp(only, "rtt-1x-reads") == 0) return coherence_run_rtt_1x_reads();
+        if (strcmp(only, "rtt-own-format") == 0) return coherence_run_rtt_own_format();
         if (strcmp(only, "fallback-counts") == 0) return coherence_run_fallback_counts();
         if (strcmp(only, "fallback-notice") == 0) return coherence_run_fallback_notice();
         if (strcmp(only, "host-depth") == 0) return coherence_run_host_depth();
@@ -21643,6 +21830,7 @@ static int coherence_selftest_cases(void) {
     if (!coherence_run_rtt_palette()) ok = 0;
     if (!coherence_run_rtt_depth_alias()) ok = 0;
     if (!coherence_run_rtt_1x_reads()) ok = 0;
+    if (!coherence_run_rtt_own_format()) ok = 0;
     if (!coherence_run_rtt_vram_view()) ok = 0;
     if (!coherence_run_host_depth()) ok = 0;
     if (!coherence_run_ssaa_edge()) ok = 0;
