@@ -2037,8 +2037,10 @@ class PlainNamesTests(unittest.TestCase):
         from nk_core import package_cache
 
         make, compiler = shutil.which("mingw32-make"), shutil.which("gcc")
-        if make is None or compiler is None:
-            self.skipTest("TOOLCHAIN_MISSING: gcc and mingw32-make are needed")
+        if compiler is None:
+            self.skipTest("TOOLCHAIN_MISSING: gcc is needed")
+        if make is None:
+            self.skipTest("mingw32-make is needed")
         folders = ["Łukasz", "Иван", "O'Brien", "R&D, 1"]
         for folder in folders:
             with self.subTest(folder=folder), \
