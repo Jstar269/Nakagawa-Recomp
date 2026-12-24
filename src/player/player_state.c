@@ -5292,7 +5292,7 @@ void player_app_set_online_play(PlayerApp *app, bool on) {
             snprintf(app->online_play_notice, sizeof(app->online_play_notice), "%s",
                      app->is_game_running
                          ? "Online play is off. The running game's connection has ended."
-                         : "Online play is off. Nothing connects.");
+                         : "Online play is off.");
         } else {
             snprintf(app->online_play_notice, sizeof(app->online_play_notice), "%s",
                      "Online play is off from the next game. The running game could not be told, "
@@ -5300,7 +5300,7 @@ void player_app_set_online_play(PlayerApp *app, bool on) {
         }
     } else {
         snprintf(app->online_play_notice, sizeof(app->online_play_notice), "%s",
-                 "Online play is off. Nothing connects.");
+                 "Online play is off.");
     }
     player_dev_log_add(app, "settings", "online play off (%s)", app->online_play_notice);
     maybe_persist_settings(app);
@@ -5528,7 +5528,7 @@ void player_app_set_local_play(PlayerApp *app, bool on) {
             snprintf(app->local_play_notice, sizeof(app->local_play_notice), "%s",
                      app->is_game_running
                          ? "Local play is off. The running game has left its room."
-                         : "Local play is off. Nothing listens or connects.");
+                         : "Local play is off.");
         } else {
             snprintf(app->local_play_notice, sizeof(app->local_play_notice), "%s",
                      "Local play is off from the next game; the running game keeps its room "
@@ -5536,7 +5536,7 @@ void player_app_set_local_play(PlayerApp *app, bool on) {
         }
     } else {
         snprintf(app->local_play_notice, sizeof(app->local_play_notice), "%s",
-                 "Local play is off. Nothing listens or connects.");
+                 "Local play is off.");
     }
     player_dev_log_add(app, "settings", "local play off (%s)", app->local_play_notice);
     maybe_persist_settings(app);

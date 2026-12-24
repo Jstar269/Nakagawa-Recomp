@@ -38608,7 +38608,7 @@ int main(int argc, char **argv) {
                 s_app2->is_game_running = false;
                 (void)remove(off_path);
                 /* A game that is starting took its copy of the settings when its launch began.
-                   Off makes the same file, so it connects to nothing, as the notice says; a room
+                   Off makes the same file, so it connects to nothing; a room
                    or server turned on meanwhile is the next game's.
                    MUTANT: launch_pending is not looked at: no file, and the game connects. */
                 s_app2->launch_pending = true;
@@ -38617,14 +38617,14 @@ int main(int argc, char **argv) {
                 assert(strstr(s_app2->local_play_notice, "from the next game you start") != NULL);
                 player_app_set_local_play(s_app2, false);
                 assert(nk_platform_file_exists(off_path));
-                assert(strstr(s_app2->local_play_notice, "Nothing listens or connects") != NULL);
+                assert(strcmp(s_app2->local_play_notice, "Local play is off.") == 0);
                 (void)remove(off_path);
                 assert(player_app_open_online_play_card(s_app2, "socom.cc"));
                 assert(player_app_online_play_turn_on(s_app2));
                 assert(strstr(s_app2->online_play_notice, "from the next game you start") != NULL);
                 player_app_set_online_play(s_app2, false);
                 assert(nk_platform_file_exists(off_path));
-                assert(strstr(s_app2->online_play_notice, "Nothing connects") != NULL);
+                assert(strcmp(s_app2->online_play_notice, "Online play is off.") == 0);
                 (void)remove(off_path);
                 /* No file can be made: the notice does not promise it. */
                 s_app2->boot_event_file_path[0] = '\0';
