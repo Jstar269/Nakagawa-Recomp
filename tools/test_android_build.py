@@ -1468,7 +1468,13 @@ class AndroidAppContractTests(unittest.TestCase):
         self.assertIn("player_font_import_documents(job->fonts, content_import_font_document,", worker)
         self.assertIn("player_host_import_content_uri(", document)
         # The third caller is the exported-file job (#4212): one private copy, unpacked by the consume step.
-        self.assertEqual(source.count("player_host_import_content_uri("), 3)
+        # The fourth is the cheat database's Use my own file (#5924), on its own worker.
+        cheat_import = source.split("static void player_cheat_db_import(", 1)[1].split("\n}", 1)[0]
+        cheat_worker = source.split("static int SDLCALL player_cheat_db_thread(", 1)[1].split("\n}", 1)[0]
+        self.assertIn("player_host_import_content_uri(", cheat_import)
+        self.assertIn("player_cheat_db_import(job);", cheat_worker)
+        self.assertEqual(source.count("player_cheat_db_import("), 2)
+        self.assertEqual(source.count("player_host_import_content_uri("), 4)
 
     def test_the_launcher_opens_no_file_from_its_start(self) -> None:
         """SDLActivity.onCreate (SDL3 3.4.22) hands the path of the start intent's data to
