@@ -421,7 +421,8 @@ void nk_ui_drop_input(NkUi *ui);
    on the control the press landed on and the pointer scrolled nothing between.
    A press on a list a fling still moves only stops the list. A host calls this when its screen changes,
    so the rest of a click that began on the old screen activates nothing on the
-   new one, even a control with the same id in the same place. */
+   new one, even a control with the same id in the same place. The focused control
+   is then scrolled into view, as at a release. */
 void nk_ui_cancel_press(NkUi *ui);
 void nk_ui_begin(NkUi *ui, double now_s);
 

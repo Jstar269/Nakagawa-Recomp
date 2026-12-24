@@ -196,7 +196,8 @@ button. A press on a list a fling still moves stops the list and does nothing el
 acts as ever. A drag goes on from where the page puts itself (focus brought into view, a new line followed), and only
 the pointer's own part, past the same 8 px, is the player's scrolling (`nk_ui_scrolled_by_player`). A control inside it
 that takes focus, by key, pad or pointer, is scrolled fully into view, by the least it takes; a pointer's only when it
-is let go (and not after a drag), since a control that scrolled away under a held press would lose its click. A page
+is let go (and not after a drag), since a control that scrolled away under a held press would lose its click. Focus
+a page gives under a held press (`nk_ui_focus`, as a pressed value that hands it to its row) waits the same way. A page
 that scrolls a list by itself, to show or to settle a row, waits for the release too (`nk_ui_pointer_held`). Where
 scroll containers nest (a list inside a page that scrolls, up to `NK_UI_FOCUS_SCROLL_DEPTH` deep) every container around
 the control scrolls, the innermost first, each to show what the one inside it shows of the control. A control can name

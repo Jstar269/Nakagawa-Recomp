@@ -1655,8 +1655,13 @@ static double g_scroll_now = 37.0;
 static const NkUiDrawList *g_scroll_list;
 /* Whether those frames float a modal card with one button (71) over the list. */
 static bool g_scroll_card;
+/* The row those frames give the focus, or 0: before the frame declares the rows, or after. */
+static NkUiId g_scroll_focus;
+static bool g_scroll_focus_first;
+/* How many rows the list has. */
+static NkUiId g_scroll_rows = 10u;
 
-/* Ten 44 px rows (ids 40 to 49) in a 100 px scroll container (id 30) at the
+/* Ten 44 px rows (g_scroll_rows, ids 40 to 49) in a 100 px scroll container (id 30) at the
    window's top left. Returns the row activated this frame, or 0. */
 static NkUiId draw_scroll_list(NkUi *ui, bool *wheel_left) {
     NkUiLayout root;
@@ -1674,13 +1679,15 @@ static NkUiId draw_scroll_list(NkUi *ui, bool *wheel_left) {
     list.direction = NK_UI_LAYOUT_COLUMN;
     list.scroll = true;
     nk_ui_begin(ui, g_scroll_now);
+    if (g_scroll_focus != 0u && g_scroll_focus_first) nk_ui_focus(ui, g_scroll_focus);
     if (wheel_left != NULL) *wheel_left = nk_ui_take_event(ui, NK_UI_EV_WHEEL, &dir);
     if (nk_ui_begin_container(ui, 1u, &root, NULL)) {
         if (nk_ui_begin_container(ui, 30u, &list, NULL)) {
-            for (id = 40u; id < 50u; ++id) {
+            for (id = 40u; id < 40u + g_scroll_rows; ++id) {
                 if (nk_ui_button(ui, id, "Row", NK_UI_BUTTON_GROW |
                                  (g_scroll_card ? NK_UI_BUTTON_DISABLED : 0u))) activated = id;
             }
+            if (g_scroll_focus != 0u && !g_scroll_focus_first) nk_ui_focus(ui, g_scroll_focus);
             nk_ui_end_container(ui);
         }
         if (g_scroll_card && nk_ui_dialog_begin(ui, 70u, 200.0f)) {
@@ -2220,6 +2227,55 @@ static int test_press_at_the_edge_moves_nothing(void) {
     return 1;
 }
 
+/* #5908: focus a page gives while a press is held (a value that hands it to its row) scrolls
+   nothing either, whether the control is declared yet in that frame or not. The release, or a
+   press the host cancels, brings it into view. */
+static int test_focus_given_under_a_press_waits(void) {
+    static const char *const ends[] = {"on its row", "beside it", "cancelled"};
+    NkUiTextBackend fixed = nk_ui_text_fixed();
+    NkUiConfig config;
+    char what[128];
+    int first;
+    int end;
+    memset(&config, 0, sizeof(config));
+    config.host = NK_UI_HOST_LAUNCHER;
+    config.text = &fixed;
+    for (first = 0; first < 2; ++first) {
+        for (end = 0; end < 3; ++end) {
+            NkUi *ui = nk_ui_create(&config);
+            int clicks = 0;
+            int frame;
+            CHECK(ui != NULL, "create given focus context");
+            set_test_window(ui);
+            for (frame = 0; frame < 3; ++frame) (void)glide_frame(ui, &clicks);
+            g_scroll_focus_first = first != 0;
+            g_scroll_focus = 42u;
+            push_pointer(ui, 50.0f, 94.0f, true);
+            for (frame = 0; frame < 6; ++frame) {
+                (void)glide_frame(ui, &clicks);
+                (void)snprintf(what, sizeof(what), "focus given %s the rows, held frame %d: the "
+                               "list stays (%.1f) and the press with it",
+                               first ? "before" : "after", frame, (double)scroll_offset(ui));
+                CHECK(scroll_offset(ui) == 0.0f && nk_ui_focused(ui) == 42u &&
+                          nk_ui_pressed(ui, 42u), what);
+            }
+            g_scroll_focus = 0u;
+            if (end == 2) {
+                nk_ui_cancel_press(ui);
+            } else {
+                push_pointer(ui, end == 0 ? 50.0f : 400.0f, 94.0f, false);
+            }
+            for (frame = 0; frame < 3; ++frame) (void)glide_frame(ui, &clicks);
+            (void)snprintf(what, sizeof(what), "a press that ends %s clicks %s and shows the row",
+                           ends[end], end == 0 ? "once" : "nothing");
+            CHECK(clicks == (end == 0) && nk_ui_focused(ui) == 42u &&
+                      scroll_offset(ui) == 32.0f + NK_UI_FOCUS_RING_OUTSET, what);
+            nk_ui_destroy(ui);
+        }
+    }
+    return 1;
+}
+
 /* A drag counts from where the pointer went down, whatever fell between two frames. */
 static int test_drag_starts_at_its_press(void) {
     NkUiTextBackend fixed = nk_ui_text_fixed();
@@ -2261,6 +2317,27 @@ static int test_drag_starts_at_its_press(void) {
     push_pointer(ui, 50.0f, 30.0f, true);
     (void)glide_frame(ui, &clicks);
     CHECK(scroll_offset(ui) == 20.0f, "a second press drags from where it went down");
+    push_pointer(ui, 50.0f, 30.0f, false);
+
+    /* Pressed at the end of the list, which then becomes shorter: the next drag owes nothing to
+       the end that is gone. */
+    for (frame = 0; frame < 200; ++frame) (void)glide_frame(ui, &clicks);
+    nk_ui_scroll_to(ui, 30u, 340.0f);
+    (void)glide_frame(ui, &clicks);
+    push_pointer(ui, 50.0f, 50.0f, true);
+    (void)glide_frame(ui, &clicks);
+    push_pointer(ui, 50.0f, 50.0f, false);
+    g_scroll_rows = 5u;
+    for (frame = 0; frame < 3; ++frame) (void)glide_frame(ui, &clicks);
+    nk_ui_scroll_to(ui, 30u, 120.0f);
+    (void)glide_frame(ui, &clicks);
+    CHECK(scroll_offset(ui) == 120.0f, "the shorter list is at its new end");
+    push_pointer(ui, 50.0f, 50.0f, true);
+    (void)glide_frame(ui, &clicks);
+    push_pointer(ui, 50.0f, 70.0f, true);
+    (void)glide_frame(ui, &clicks);
+    g_scroll_rows = 10u;
+    CHECK(scroll_offset(ui) == 100.0f, "and a drag moves it at once");
     nk_ui_destroy(ui);
     return 1;
 }
@@ -4471,7 +4548,8 @@ int main(int argc, char **argv) {
         !test_right_stick_picks_its_container() ||
         !test_held_click_is_not_a_drag() ||
         !test_only_a_press_that_scrolled_is_a_drag() ||
-        !test_press_at_the_edge_moves_nothing() || !test_drag_starts_at_its_press() ||
+        !test_press_at_the_edge_moves_nothing() || !test_focus_given_under_a_press_waits() ||
+        !test_drag_starts_at_its_press() ||
         !test_nested_drag_follows_what_moves() ||
         !test_press_during_a_glide_only_stops_it() ||
         !test_draw_clips_nest() || !test_draw_text_runs_reused() ||

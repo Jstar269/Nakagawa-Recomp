@@ -654,7 +654,12 @@ void nk_ui_set_prefs(NkUi *ui, const NkUiPrefs *prefs) {
 }
 
 void nk_ui_cancel_press(NkUi *ui) {
-    if (ui != NULL) ui->pointer_press_id = 0u;
+    if (ui == NULL) return;
+    if (ui->pointer_press_id != 0u) {
+        /* No release of this press will show what took the focus under it. */
+        (void)nk_ui_focus_press(ui->focus_graph, ui->focused);
+    }
+    ui->pointer_press_id = 0u;
 }
 
 void nk_ui_drop_input(NkUi *ui) {
@@ -2511,6 +2516,13 @@ static bool nk_ui_paint_scrollbar(void *user, NkUiId id, NkUiRect viewport, floa
                                nk_ui_child_id(id, NK_UI_SCROLLBAR_THUMB_PART));
 }
 
+/* Gives control id the focus and scrolls it into view: at once, or at the release while a
+   control is held down (nk_ui_focus_hold). False when this frame has not declared id yet. */
+static bool nk_ui_focus_give(NkUi *ui, NkUiId id) {
+    return ui->pointer_press_id != 0u ? nk_ui_focus_hold(ui->focus_graph, id)
+                                      : nk_ui_focus_set(ui->focus_graph, id);
+}
+
 const NkUiDrawList *nk_ui_end(NkUi *ui) {
     if (ui == NULL || !ui->frame_open) {
         return NULL;
@@ -2585,9 +2597,7 @@ const NkUiDrawList *nk_ui_end(NkUi *ui) {
         if (ui->focus_request == 0u) {
             /* nk_ui_focus(ui, 0): this frame's scope is entered afresh. */
             nk_ui_focus_clear(ui->focus_graph);
-        } else if (ui->pointer_press_id != 0u
-                       ? nk_ui_focus_hold(ui->focus_graph, ui->focus_request)
-                       : nk_ui_focus_set(ui->focus_graph, ui->focus_request)) {
+        } else if (nk_ui_focus_give(ui, ui->focus_request)) {
             ui->focused = ui->focus_request;
         }
         ui->focus_pending = false;
@@ -2675,7 +2685,7 @@ void nk_ui_focus(NkUi *ui, NkUiId id) {
         ui->focused = id;
         ui->focus_request = id;
         ui->focus_pending = true;
-        if (id != 0u && nk_ui_focus_set(ui->focus_graph, id)) {
+        if (id != 0u && nk_ui_focus_give(ui, id)) {
             ui->focus_pending = false;
             ui->focus_request = 0u;
         }
