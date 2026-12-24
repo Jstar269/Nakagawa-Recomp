@@ -7790,10 +7790,12 @@ class HleMeasureProbeTests(unittest.TestCase):
     def test_case_ids_are_registered_once_and_match_the_families(self) -> None:
         pairs = re.findall(r"else ifeq \(\$\(CASE\),(hle-[a-z0-9-]+)\)\nCASE_ID = (\d+)",
                            self.makefile)
-        # The HLE issue cells (106-107) are routed too, from their own source.
+        # The HLE issue cells (106-107) and the interrupt order cells (216, HleIntrOrderProbeTests)
+        # are routed too, from their own source.
         # The self stop-unload helper PRX (case 172) and the no-start helper PRXs (cases 197-199)
         # are built from their own sources, not families.
-        registered = (*self.ALL_FAMILIES, *HleIssuesProbeTests.CASES, ("hle-self-stop-helper", 172),
+        registered = (*self.ALL_FAMILIES, *HleIssuesProbeTests.CASES, ("hle-intr-order", 216),
+                      ("hle-self-stop-helper", 172),
                       ("hle-nostart-helper", 197), ("hle-stoponly-helper", 198),
                       ("hle-nostart-lib-helper", 199))
         self.assertEqual(sorted(pairs),
