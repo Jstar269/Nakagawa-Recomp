@@ -4787,25 +4787,26 @@ static int sdl3vk_surface_selftest(void) {
      * its window under a creation, or after it, means a later present tries again; a failure with
      * the window unchanged is terminal. `reads` is how often SDL's window is read as a before it is
      * `then`: a replacement reads it when it starts, as it makes the surface, and after a failure or
-     * when the new surface is lost at once. */
+     * when the new surface is lost at once or cannot be presented to. */
     static const struct {
         const char *name;
-        int none, other, make_fault, chain_lost, unproven;
+        int none, other, make_fault, no_support, chain_lost, unproven;
         unsigned reads;
         int then_b, want_terminal, want_held;
     } own[] = {
-        { "the window is replaced",                         0, 0, 0, 0, 0, UINT_MAX, 0, 0, 1 },
-        { "SDL lets the window go before it is taken",      0, 0, 0, 0, 0, 1u, 0, 0, 0 },
-        { "the activity's window goes, SDL's follows",      1, 0, 0, 0, 0, 2u, 0, 0, 0 },
-        { "the activity's window goes, a new one is there", 1, 0, 0, 0, 0, 2u, 1, 0, 0 },
-        { "the activity has a new window, SDL's follows",   0, 1, 0, 0, 0, 2u, 1, 0, 0 },
-        { "the surface fails as the window goes",           0, 0, 1, 0, 0, 2u, 0, 0, 0 },
-        { "the surface fails as a new window comes",        0, 0, 1, 0, 0, 2u, 1, 0, 0 },
-        { "lost at once as a new window comes",             0, 0, 0, 1, 0, 2u, 1, 0, 1 },
-        { "lost before a frame, on a window replaced since", 0, 0, 0, 0, 1, 0u, 1, 0, 1 },
-        { "the surface fails, same window",                 0, 0, 1, 0, 0, UINT_MAX, 0, 1, 0 },
-        { "the activity has no window, SDL's stays",        1, 0, 0, 0, 0, UINT_MAX, 0, 1, 0 },
-        { "the activity's window is never SDL's",           0, 1, 0, 0, 0, UINT_MAX, 0, 1, 0 },
+        { "the window is replaced",                         0, 0, 0, 0, 0, 0, UINT_MAX, 0, 0, 1 },
+        { "SDL lets the window go before it is taken",      0, 0, 0, 0, 0, 0, 1u, 0, 0, 0 },
+        { "the activity's window goes, SDL's follows",      1, 0, 0, 0, 0, 0, 2u, 0, 0, 0 },
+        { "the activity's window goes, a new one is there", 1, 0, 0, 0, 0, 0, 2u, 1, 0, 0 },
+        { "the activity has a new window, SDL's follows",   0, 1, 0, 0, 0, 0, 2u, 1, 0, 0 },
+        { "the surface fails as the window goes",           0, 0, 1, 0, 0, 0, 2u, 0, 0, 0 },
+        { "the surface fails as a new window comes",        0, 0, 1, 0, 0, 0, 2u, 1, 0, 0 },
+        { "no present support as a new window comes",       0, 0, 0, 1, 0, 0, 2u, 1, 0, 1 },
+        { "lost at once as a new window comes",             0, 0, 0, 0, 1, 0, 2u, 1, 0, 1 },
+        { "lost before a frame, on a window replaced since", 0, 0, 0, 0, 0, 1, 0u, 1, 0, 1 },
+        { "the surface fails, same window",                 0, 0, 1, 0, 0, 0, UINT_MAX, 0, 1, 0 },
+        { "the activity has no window, SDL's stays",        1, 0, 0, 0, 0, 0, UINT_MAX, 0, 1, 0 },
+        { "the activity's window is never SDL's",           0, 1, 0, 0, 0, 0, UINT_MAX, 0, 1, 0 },
     };
     const SurfaceWindowCalls *const real_calls = s_window_calls;
     for (size_t i = 0; ok && i < sizeof own / sizeof own[0]; i++) {
@@ -4826,6 +4827,7 @@ static int sdl3vk_surface_selftest(void) {
         g_surface_activity_none = own[i].none;
         g_surface_activity_window = own[i].other ? b : NULL;
         g_surface_make_fault = own[i].make_fault;
+        s_surface_support_fault = own[i].no_support;
         if (own[i].chain_lost) s_swap_surface_lost_fault = SWAP_LOST_CAPS;
         s_pstep_fault = PSTEP_ACQUIRE;
         s_pstep_fault_result = VK_ERROR_SURFACE_LOST_KHR;
@@ -4834,6 +4836,8 @@ static int sdl3vk_surface_selftest(void) {
         s_swap_surface_lost_fault = SWAP_LOST_NONE;
         const int held = surface_test_held(), terminal = sdl3vk_renderer_terminal();
         const unsigned lines = s_terminal_lines;
+        const int unreached = s_surface_support_fault;
+        s_surface_support_fault = 0;
         g_surface_activity_none = g_surface_make_fault = 0;
         g_surface_activity_window = NULL;
         surface_test_windows(b, UINT_MAX, b);
@@ -4847,7 +4851,7 @@ static int sdl3vk_surface_selftest(void) {
         s_window_calls = real_calls;
         const int live = lifecycle_live_objects();
         const int want = !own[i].want_terminal;
-        if (!warm || held_first != 1 || got != -1 || held != own[i].want_held ||
+        if (!warm || held_first != 1 || unreached || got != -1 || held != own[i].want_held ||
             terminal != own[i].want_terminal || lines != (unsigned)own[i].want_terminal ||
             back != (want ? 1 : -1) || after != want || held_back != want || left != 0 || misuse != 0 ||
             verrors != 0 || live != 0) {
@@ -4855,9 +4859,10 @@ static int sdl3vk_surface_selftest(void) {
                             "then held %d (want %d) terminal=%d in %u line(s) (want %d) next "
                             "present=%d (want %d) later shown=%d held %d (want %d both) after "
                             "shutdown %d, misused %d (want 0 both); %d validation error(s), %d "
-                            "object(s) alive\n", own[i].name, warm, held_first, got, held,
+                            "object(s) alive%s\n", own[i].name, warm, held_first, got, held,
                     own[i].want_held, terminal, lines, own[i].want_terminal, back, want ? 1 : -1, after,
-                    held_back, want, left, misuse, verrors, live);
+                    held_back, want, left, misuse, verrors, live,
+                    unreached ? "; the support check was not reached" : "");
             ok = 0;
         }
         cases++;
