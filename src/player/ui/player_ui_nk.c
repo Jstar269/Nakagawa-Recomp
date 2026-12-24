@@ -3161,6 +3161,8 @@ static void player_ui_saves_reload(PlayerUiNk *player, PlayerApp *app, int index
     player->saves_units_problem[0] = '\0';
     player->saves_kept_count = 0u;
     player->saves_kept_more = 0u;
+    player->saves_refused_count = 0u;
+    player->saves_refused_more = 0u;
     /* A READY shared stick (#2744): the game's saves are its units there. */
     listed = player_app_list_save_units(app, index, units, PLAYER_UI_SAVES_UNIT_CAP, &summary);
     player->saves_place = summary.place;
@@ -3223,12 +3225,13 @@ static void player_ui_saves_reload(PlayerUiNk *player, PlayerApp *app, int index
         for (size_t i = 0u; i < player->saves_kept_count; ++i)
             player->saves_kept[i] = player->saves_kept_text[i];
         player->saves_kept_more = total - player->saves_kept_count;
+        /* Not while a swap waits for its recovery: a save it moved only looks gone. */
+        player->saves_refused_count = player_app_list_refused_saves(
+            app, index, player->saves_refused_text, PLAYER_UI_SAVES_UNIT_CAP, &total);
+        for (size_t i = 0u; i < player->saves_refused_count; ++i)
+            player->saves_refused[i] = player->saves_refused_text[i];
+        player->saves_refused_more = total - player->saves_refused_count;
     }
-    player->saves_refused_count = player_app_list_refused_saves(
-        app, index, player->saves_refused_text, PLAYER_UI_SAVES_UNIT_CAP, &total);
-    for (size_t i = 0u; i < player->saves_refused_count; ++i)
-        player->saves_refused[i] = player->saves_refused_text[i];
-    player->saves_refused_more = total - player->saves_refused_count;
     NkMemstickCollisionResult offer = player_app_bring_in_offer(app, index, &player->saves_bring_in);
     player->saves_bring_in_problem[0] = '\0';
     player->saves_bring_in_question[0] = '\0';
