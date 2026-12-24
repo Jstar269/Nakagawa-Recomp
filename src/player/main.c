@@ -8017,8 +8017,6 @@ static void player_achievements_settings_action(PlayerRun *run, PlayerUiSettings
         (void)player_app_open_achievements_card(app);
         return;
     }
-    /* What the press answers is newer than what the running game's start said. */
-    player_app_set_achievements_start_status(app, NULL);
     if (player_ui_test_active(&run->ui_test) && !player_ui_test_achievements_from_files()) {
         /* A native UI regression run stays offline and reads no credential: the card's AGREE,
            SIGN IN, the switch's Off and Sign out are refused, and say so. The form's password
@@ -8041,6 +8039,8 @@ static void player_achievements_settings_action(PlayerRun *run, PlayerUiSettings
             app, "Wait for the current launch before changing RetroAchievements.");
         return;
     }
+    /* What the press answers is newer than what the running game's start said. */
+    player_app_set_achievements_start_status(app, NULL);
     switch (op) {
     case PLAYER_UI_SETTINGS_TOGGLE_ACHIEVEMENTS:
         if (app->settings.achievements_enabled) {

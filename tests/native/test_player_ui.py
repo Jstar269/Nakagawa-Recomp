@@ -6572,12 +6572,6 @@ class NativePlayerUiTests(unittest.TestCase):
         r"allow=retroachievements\.org content_type=application/x-www-form-urlencoded "
         r"user_agent=NakagawaRecomp/\S+ \([^()]+\) rcheevos/\S+ fields=r,u,p")
 
-    # The sign-in form filled in and sent.
-    ACH_FILL_IN_FORM = ("WAIT_VIEW=achievements_sign_in,5000", "WAIT_LAID_OUT=5000",
-                        "KEY_RETURN", "WAIT_MS=100", "TEXT=player_one", "KEY_RETURN",
-                        "WAIT_MS=100", "KEY_DOWN", "WAIT_MS=100", "KEY_RETURN",
-                        "WAIT_MS=100", "TEXT=hunter2", "KEY_RETURN", "WAIT_MS=200", "KEY_RETURN")
-
     @staticmethod
     def achievements_statuses(run: dict[str, object]) -> list[str]:
         """Each RetroAchievements status line a run showed, decoded, in order."""
@@ -6599,7 +6593,11 @@ class NativePlayerUiTests(unittest.TestCase):
         final_url, when given, is where the transport says the answer came from. The run sends
         one request, prints neither the password nor the token, and finds no token stored."""
         steps = self.achievements_switch_steps() + ("KEY_LEFT", "WAIT_MS=100", "KEY_RETURN",
-                             *self.ACH_FILL_IN_FORM, "WAIT_MS=2000")
+                             "WAIT_VIEW=achievements_sign_in,5000", "WAIT_LAID_OUT=5000",
+                             "KEY_RETURN", "WAIT_MS=100", "TEXT=player_one", "KEY_RETURN",
+                             "WAIT_MS=100", "KEY_DOWN", "WAIT_MS=100", "KEY_RETURN",
+                             "WAIT_MS=100", "TEXT=hunter2", "KEY_RETURN", "WAIT_MS=200",
+                             "KEY_RETURN", "WAIT_MS=2000")
         with tempfile.TemporaryDirectory(prefix=".achievements-", dir=ROOT) as tmp:
             folder = Path(tmp)
             if answer is not None:
@@ -6749,27 +6747,6 @@ class NativePlayerUiTests(unittest.TestCase):
         said = self.achievements_lines(online, "settings")
         self.assertTrue(said and said[-1] == self.ACHIEVEMENTS_CHEATS_REASON, said)
 
-    def test_next_ui_achievements_say_they_do_not_work_in_hot_shots_tennis_yet(self) -> None:
-        """#5659: its title file loads the game at address 0, where a RetroAchievements condition
-        does not find the game's memory. The page says so before the game starts, also with
-        cheats on, since turning them off would change nothing. Failing before: the page asked for
-        a sign-in and then showed the set as if it could be earned."""
-        if os.name != "nt":
-            self.skipTest("the Achievements switch needs Windows Credential Manager")
-        for cheats in (False, True):
-            with self.subTest(cheats=cheats):
-                run = self.next_ui_run(
-                    "library", self.OPEN_TITLE, wait_background=True, library_titles=1,
-                    library_first_disc_id="UCUS98701",
-                    settings={"achievements_enabled": True, "cheats": cheats})
-                title = self.achievements_lines(run, "title")
-                self.assertTrue(title, run["stdout"])
-                self.assertEqual(title[-1], f"UCUS98701 {self.ACHIEVEMENTS_MOVED_REASON}")
-                # No line below it: signing in or playing would load no set for this game.
-                lines = re.findall(r"next_ui_title_achievements disc=UCUS98701 .* line=(\d)",
-                                   str(run["stdout"]))
-                self.assertEqual(set(lines), {"0"}, run["stdout"])
-
     def test_next_ui_achievements_reason_of_one_start_goes_with_it(self) -> None:
         """#5729: signed in, a game that earns nothing with cheats on or with its 60 FPS game logic
         is started and never comes up. Its reason is said meanwhile, and the account's line is back
@@ -6777,7 +6754,10 @@ class NativePlayerUiTests(unittest.TestCase):
         The reason of a game loaded elsewhere takes the same way (test_player_state.c)."""
         steps = ("WAIT_MS=300", "KEY_F1", "WAIT_VIEW=settings,5000",
                  *self.achievements_switch_steps(), "KEY_LEFT", "WAIT_MS=100", "KEY_RETURN",
-                 *self.ACH_FILL_IN_FORM, "WAIT_VIEW=online_settings,10000",
+                 "WAIT_VIEW=achievements_sign_in,5000", "WAIT_LAID_OUT=5000", "KEY_RETURN",
+                 "WAIT_MS=100", "TEXT=player_one", "KEY_RETURN", "WAIT_MS=100", "KEY_DOWN",
+                 "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=100", "TEXT=hunter2", "KEY_RETURN",
+                 "WAIT_MS=200", "KEY_RETURN", "WAIT_VIEW=online_settings,10000",
                  "KEY_ESCAPE", "WAIT_VIEW=settings,5000", "KEY_ESCAPE", "WAIT_VIEW=library,5000",
                  "WAIT_MS=300", "KEY_RETURN", "WAIT_MS=300",  # TEST00006's page
                  "KEY_RETURN", "WAIT_VIEW=error,10000", "WAIT_MS=200",
@@ -6803,6 +6783,27 @@ class NativePlayerUiTests(unittest.TestCase):
                 self.assertEqual(row[-1], reason if cheats else "Signed in.", row)
                 if not cheats:
                     self.assertNotIn(reason, row)
+
+    def test_next_ui_achievements_say_they_do_not_work_in_hot_shots_tennis_yet(self) -> None:
+        """#5659: its title file loads the game at address 0, where a RetroAchievements condition
+        does not find the game's memory. The page says so before the game starts, also with
+        cheats on, since turning them off would change nothing. Failing before: the page asked for
+        a sign-in and then showed the set as if it could be earned."""
+        if os.name != "nt":
+            self.skipTest("the Achievements switch needs Windows Credential Manager")
+        for cheats in (False, True):
+            with self.subTest(cheats=cheats):
+                run = self.next_ui_run(
+                    "library", self.OPEN_TITLE, wait_background=True, library_titles=1,
+                    library_first_disc_id="UCUS98701",
+                    settings={"achievements_enabled": True, "cheats": cheats})
+                title = self.achievements_lines(run, "title")
+                self.assertTrue(title, run["stdout"])
+                self.assertEqual(title[-1], f"UCUS98701 {self.ACHIEVEMENTS_MOVED_REASON}")
+                # No line below it: signing in or playing would load no set for this game.
+                lines = re.findall(r"next_ui_title_achievements disc=UCUS98701 .* line=(\d)",
+                                   str(run["stdout"]))
+                self.assertEqual(set(lines), {"0"}, run["stdout"])
 
     # The smallest window at the largest text size, and the common window at design size.
     ACHIEVEMENTS_WHOLE_WINDOWS = ((960, 540, 150), (1280, 720, 100))
