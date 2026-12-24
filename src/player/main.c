@@ -1463,7 +1463,7 @@ static void player_go_back(PlayerApp *app, SDL_Window *window, bool *running,
     } else if (app->active_view == VIEW_ONLINE_PLAY_CARD) {
         player_app_online_play_not_now(app);
     } else if (app->active_view == VIEW_ONLINE_PLAY_SERVERS) {
-        player_app_set_view(app, VIEW_ONLINE_PLAY_SETTINGS);
+        player_app_online_play_leave_servers(app);
     } else if (app->active_view == VIEW_ACHIEVEMENTS_CARD) {
         player_app_achievements_card_not_now(app);
     } else if (app->active_view == VIEW_ACHIEVEMENTS_SIGN_IN) {
@@ -3295,7 +3295,7 @@ static void player_ui_settings_apply(PlayerApp *app, PlayerUiSettingsOp op, size
             } else if (app->active_view == VIEW_ONLINE_PLAY_CARD) {
                 player_app_online_play_not_now(app);
             } else if (app->active_view == VIEW_ONLINE_PLAY_SERVERS) {
-                player_app_set_view(app, VIEW_ONLINE_PLAY_SETTINGS);
+                player_app_online_play_leave_servers(app);
             } else if (app->active_view == VIEW_ACHIEVEMENTS_CARD) {
                 player_app_achievements_card_not_now(app);
             } else if (app->active_view == VIEW_ACHIEVEMENTS_SIGN_IN) {
@@ -3740,6 +3740,10 @@ static void player_ui_nk_apply_action(PlayerRun *run, PlayerApp *app,
         (void)player_app_android_file_ask(app, (int)action->title_index);
         return;
     }
+    if (action->kind == PLAYER_UI_ACTION_PLAY_ONLINE) {
+        (void)player_app_play_online(app, (int)action->title_index);
+        return;
+    }
     if (action->kind == PLAYER_UI_ACTION_REPLACE_ANDROID_PACKAGE) {
         /* The inbox notice's Replace and play (#4498): it asks first; then the launch replaces
            the installed package only once the inbox's passes Import's check, and starts the game. */
@@ -3942,6 +3946,7 @@ typedef struct {
     char reason[2048];
     NkLaunchEnhancementSources enhancement_sources;
     NkRuntimePackageInfo package_info;
+    PlayerOnlinePackageFacts online;
     GameRecord game;
     NkRuntimePackageStatus status;
     PlayerUiTestCatalog catalog_test;
@@ -4058,6 +4063,11 @@ static int SDLCALL player_package_status_thread_main(void *userdata) {
         }
     }
 
+    player_online_package_facts_read(root, &job->game,
+                                     job->status == NK_RUNTIME_PACKAGE_OK && job->runtime_available,
+                                     job->status_unchanged ? NULL : &job->package_info,
+                                     &job->online);
+
     player_ui_test_catalog_run_worker(&job->catalog_test, &job->game, job->status, root);
 
     if (!job->status_unchanged) {
@@ -4159,7 +4169,8 @@ static bool player_package_status_start_next(
     PlayerRuntimePackageCacheEntry *cached =
         &app->runtime_package_cache[index];
     cached->explicit_retry_pending = false;
-    if (job->build_session_generation && player_app_rebuild_queue_owns_build(app)) {
+    if (job->build_session_generation &&
+        (player_app_rebuild_queue_owns_build(app) || player_app_build_is_original(app))) {
         if (!player_app_rebuild_check_target(app, index, &job->game)) {
             /* Another image of this disc is being checked. */
             job->build_session_generation = 0;
@@ -4173,6 +4184,7 @@ static bool player_package_status_start_next(
         job->prior_identity_valid = cached->identity_valid;
         job->status = cached->status;
         job->runtime_available = cached->runtime_available;
+        job->online = cached->online;
         snprintf(job->prior_identity, sizeof(job->prior_identity), "%s",
                  cached->package_identity);
     }
@@ -4256,6 +4268,23 @@ static void player_package_status_finish(PlayerApp *app,
         player_app_rebuild_queue_build_checked(app, job->status == NK_RUNTIME_PACKAGE_OK &&
                                                     job->runtime_available);
         player_package_status_queue_game(app, build_card, true, requested, force_requested);
+    } else if (build_card >= 0 && build_card != current_index &&
+               build_check_pending && *build_check_pending &&
+               build_check_cache_generation && job->build_session_generation &&
+               job->build_session_generation == app->original_build_generation &&
+               player_app_build_is_original(app)) {
+        /* Play online's build of the original game, while PLAY starts the Ace package: it ends
+           like any build, on the game's page or with the card that says why it can't be used. */
+        *build_check_pending = false;
+        *build_check_cache_generation = 0;
+        player_app_build_check_reported(app);
+        if (job->status == NK_RUNTIME_PACKAGE_OK && job->runtime_available) {
+            player_app_set_view(app, PLAYER_VIEW_READY_LIBRARY);
+        } else {
+            player_app_set_package_revalidation_error(app, job->reason,
+                                                      app->build_session.log_file_path);
+        }
+        player_package_status_queue_game(app, build_card, true, requested, force_requested);
     }
     if (current_index >= 0 && cache_generation_matches) {
         if (job->status == NK_RUNTIME_PACKAGE_OK && job->runtime_available) {
@@ -4274,6 +4303,7 @@ static void player_package_status_finish(PlayerApp *app,
             job->package_identity, job->status, job->runtime_available,
             SDL_GetTicks());
         player_app_runtime_package_cache_set_reason(app, current_index, job->reason);
+        player_app_runtime_package_cache_set_online(app, current_index, &job->online);
         if (!job->status_unchanged) {
             player_app_runtime_package_cache_set_runtime_source(
                 app, current_index, job->package_info.runtime_source_commit,
@@ -4344,6 +4374,7 @@ static void player_package_status_finish(PlayerApp *app,
                     job->runtime_available, SDL_GetTicks());
                 player_app_runtime_package_cache_set_reason(app, current_index,
                                                             job->reason);
+                player_app_runtime_package_cache_set_online(app, current_index, &job->online);
                 if (!job->status_unchanged) {
                     player_app_runtime_package_cache_set_runtime_source(
                         app, current_index, job->package_info.runtime_source_commit,
@@ -5899,6 +5930,7 @@ static PlayerLaunchJob *player_launch_job_start(PlayerApp *app, int game_index,
         free(job);
         return NULL;
     }
+    player_ui_test_report_launch_work(&job->work);
     job->work.stick_move_step = player_launch_job_move_step;
     job->work.stick_move_context = job;
     app->stick_move_active = false;

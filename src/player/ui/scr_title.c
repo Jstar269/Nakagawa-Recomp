@@ -60,6 +60,8 @@
 #define TITLE_ID_RENDER_TEXT TITLE_ID(0x000074u)
 #define TITLE_ID_LOCAL_PLAY TITLE_ID(0x000075u) /* Local play: this game hosts the room */
 #define TITLE_ID_WONT_BOOT_BUILD TITLE_ID(0x000076u)
+#define TITLE_ID_PLAY_ONLINE TITLE_ID(0x000077u) /* Play online with the line under it */
+#define TITLE_ID_PLAY_ONLINE_TEXT TITLE_ID(0x0000A9u)
 #define TITLE_ID_FONT_NOTE TITLE_ID(0x000078u)
 #define TITLE_ID_FONT_EYEBROW TITLE_ID(0x000079u)
 #define TITLE_ID_FONT_TEXT TITLE_ID(0x00007Au)
@@ -1048,6 +1050,27 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                                         PLAYER_UI_PRIMARY_NONE);
                     }
                     nk_ui_flow_end(ui, &flow);
+                }
+            }
+            /* Play online (#5842) under PLAY, which stays the default: Down reaches it, and
+               focus on it shows its line too. */
+            if (model->play_online) {
+                NkUiLayout online = layout_make(NK_UI_LAYOUT_COLUMN, sizing_grow(), sizing_fit(),
+                                                NK_UI_SPACE_2);
+                if (nk_ui_begin_container(ui, TITLE_ID_PLAY_ONLINE, &online, NULL)) {
+                    if (nk_ui_button(ui, PLAYER_UI_ID_TITLE_PLAY_ONLINE,
+                                     NK_UI_STR(TITLE_PLAY_ONLINE),
+                                     NK_UI_BUTTON_LARGE | NK_UI_BUTTON_NOT_DEFAULT)) {
+                        result = action(PLAYER_UI_ACTION_PLAY_ONLINE, model->title_index,
+                                        PLAYER_UI_PRIMARY_NONE);
+                    }
+                    nk_ui_focus_shows(ui, PLAYER_UI_ID_TITLE_PLAY_ONLINE, TITLE_ID_PLAY_ONLINE);
+                    nk_ui_text_role(ui, TITLE_ID_PLAY_ONLINE_TEXT,
+                                    model->play_online_builds
+                                        ? NK_UI_STR(TITLE_PLAY_ONLINE_BUILD_DETAIL)
+                                        : NK_UI_STR(TITLE_PLAY_ONLINE_DETAIL),
+                                    NK_UI_TYPE_BODY_S, theme->muted);
+                    nk_ui_end_container(ui);
                 }
             }
             /* Nothing is known about this game (#4320): no What to expect card, and one plain

@@ -295,7 +295,9 @@ byte-level detection would require hashing package contents on every lookup.
 same `input_hashes`, Python/planner/analyzer/codegen/Make versions, the compiler
 identity, runtime ABI, the same runtime source commit record as `runtime_source` (optional), and deterministic coverage counts (`analyzed_functions`,
 `aot_entries`, callable/resume entries, fallbacks, and unsupported imports,
-instructions, and regions). `coverage.static` is the total of the code generator's
+instructions, and regions). `coverage.ad_hoc_play_import_count` counts the distinct imports that open an ad hoc
+socket or a peer search (`AD_HOC_PLAY_IMPORTS` in `tools/title_codegen_plan.py`), except those another module of the
+game exports; the player offers **Play online** by it, and a report without it offers nothing. `coverage.static` is the total of the code generator's
 `<game>_recomp_coverage.json`: owned, unowned, translated and interpreter-only words and
 functions from the canonical CFG ([`DEBUGGING.md`](DEBUGGING.md#execution-share-and-static-coverage));
 it is `null` only for a generation stage that predates the report. `unsupported.imports`, `unsupported.instructions`,

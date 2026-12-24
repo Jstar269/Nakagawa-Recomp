@@ -21,6 +21,7 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "tools"))
 
+import hle_manifest
 import title_codegen_plan
 import title_manifest
 import test_public_title_isolation
@@ -1662,6 +1663,30 @@ class TitleCodegenPlanTests(unittest.TestCase):
             "status": "in the works",
             "tracking_issue": 308,
         }])
+
+    def test_ad_hoc_play_imports_are_counted_for_the_player(self) -> None:
+        """#5842: the player offers Play online by this count. It names the calls that open an
+        ad hoc socket or a peer search; asking for the connection's state is no ad hoc play."""
+        base = self.synthetic["executable"]["base"]
+        nids = {row["name"]: int(row["nid"], 16)
+                for row in hle_manifest.build_manifest()["registrations"]}
+        for name, library, count in (
+            ("sceNetAdhocPdpCreate", b"sceNetAdhoc", 1),
+            ("sceNetAdhocMatchingCreate", b"sceNetAdhocMatching", 1),
+            ("sceNetAdhocctlGetState", b"sceNetAdhocctl", 0),
+            ("sceCtrlReadBufferPositive", b"sceCtrl", 0),
+        ):
+            with self.subTest(name=name), tempfile.TemporaryDirectory(
+                prefix="title_codegen_ad_hoc_"
+            ) as temp_dir:
+                elf_bytes, _stub = build_synthetic_import_prx(library, base)
+                self.assertEqual(elf_bytes.count(struct.pack("<I", 0x12345678)), 1)
+                elf_path = Path(temp_dir) / "synthetic-prx.elf"
+                elf_path.write_bytes(elf_bytes.replace(
+                    struct.pack("<I", 0x12345678), struct.pack("<I", nids[name])))
+                _sources, summary, _imports, _diagnostics = title_codegen_plan._make_input_images(
+                    self.synthetic, elf_path, None, None, set())
+                self.assertEqual(summary["ad_hoc_play_import_count"], count)
 
     def test_player_and_planner_cache_keys_include_planner_source(self) -> None:
         captured = []

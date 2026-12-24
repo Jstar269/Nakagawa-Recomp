@@ -6395,6 +6395,11 @@ static NkRuntimePackageStatus nk_title_manifest_validate_aot_package_checked(
         json_free(package);
         return NK_RUNTIME_PACKAGE_STALE;
     }
+    {
+        const JsonNode *ad_hoc = obj_get(obj_get(report, "coverage"), "ad_hoc_play_import_count");
+        resolved_info.ad_hoc_play = ad_hoc && ad_hoc->type == JSON_NUMBER &&
+                                    ad_hoc->u.num.is_integer && ad_hoc->u.num.int_val > 0;
+    }
     bool cacheable = strlen(package_root) < sizeof(resolved_info.package_root) &&
                      strlen(resolved_executable) < sizeof(resolved_info.executable_path) &&
                      strlen(resolved_image) < sizeof(resolved_info.image_path);

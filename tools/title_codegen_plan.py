@@ -1572,6 +1572,16 @@ def _fold_unsupported_imports(
     return listed, len(folded)
 
 
+#: The calls that open an ad hoc socket or a peer search. A game that imports one can play with
+#: others over ad hoc; one that only asks sceNetAdhocctl for the connection's state cannot.
+AD_HOC_PLAY_IMPORTS = frozenset({
+    "sceNetAdhocMatchingCreate",
+    "sceNetAdhocPdpCreate",
+    "sceNetAdhocPtpListen",
+    "sceNetAdhocPtpOpen",
+})
+
+
 def _make_input_images(
     manifest: dict[str, Any],
     executable_path: Path,
@@ -1615,6 +1625,7 @@ def _make_input_images(
         analyzed_sources: list[dict[str, Any]] = []
         analysis_summary = {"analyzed_functions": 0, "executable_regions": 0}
         unsupported_imports: list[dict[str, Any]] = []
+        ad_hoc_imports: list[dict[str, Any]] = []
         diagnostics: list[dict[str, str]] = []
         extra_spans = [
             (span["start"], span["end"])
@@ -1684,6 +1695,8 @@ def _make_input_images(
                 functions, registry, with_addresses=True, findings=findings
             )
             for row in classified["imports"]:
+                if row["name"] in AD_HOC_PLAY_IMPORTS:
+                    ad_hoc_imports.append({"library": row["lib"], "nid": row["nid"]})
                 if row["classification"] != "dedicated":
                     unsupported_imports.append({
                         "boundary": f"PSP import {row['lib']}:{row['nid']}",
@@ -1700,6 +1713,10 @@ def _make_input_images(
         unsupported_imports.sort(
             key=lambda row: (row["module"], row["library"], row["nid"])
         )
+        # The player offers Play online for a game whose count is not zero.
+        analysis_summary["ad_hoc_play_import_count"] = len({
+            row["nid"] for row in _imports_no_source_exports(ad_hoc_imports, analyzed_sources)
+        })
         return analyzed_sources, analysis_summary, unsupported_imports, diagnostics
     except PackageRouteError:
         raise

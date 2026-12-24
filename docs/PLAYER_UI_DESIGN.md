@@ -564,7 +564,11 @@ untested one included, has no such line. Building stays possible (#5355).
 One action row on the column's left edge has 52 px buttons (the primary action, PLAY when
 the package is ready, STARTING… while the launch starts, STOP GAME while a game runs, PLAY MODE beside it
 for a game with Ace, then SAVES (the
-[Saves](#saves-built) dialog), CHEATS for a disc the user added (the [Cheats](#cheats-built) dialog) and BACK), and the WHAT TO EXPECT card. A game nothing is known about (no record, no words, no tier) has no card: one `BODY_S` `muted`
+[Saves](#saves-built) dialog), CHEATS for a disc the user added (the [Cheats](#cheats-built) dialog) and BACK), and the WHAT TO EXPECT card. A game with ad hoc play has PLAY ONLINE, 52 px and never the default
+focus, on its own line under the row, with a `BODY_S` `muted` line below it: "Plays the original game with people around
+the world.", or "Build this game once to play online." when only its Ace package is there
+([what it starts](ONLINE_FEATURES.md#online-play), #5842). It goes while a game starts or runs and while this one
+builds. A game nothing is known about (no record, no words, no tier) has no card: one `BODY_S` `muted`
 line right under the action row says "No test results yet. This game may not start.", except while the game runs
 (#4320). The card's eyebrow carries a player tier chip (PERFECT and PLAYABLE `ready`, IN-GAME
 and MENU `info`, TITLE SCREEN `warning`, WON'T BOOT `error`; no chip for a result without a tier). Below it come

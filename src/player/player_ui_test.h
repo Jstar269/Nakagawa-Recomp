@@ -75,6 +75,7 @@ enum {
     PLAYER_UI_TEST_ACTION_MODAL_EXPOSE_AFTER_RIGHT = -20261215,
     PLAYER_UI_TEST_ACTION_CLIPBOARD = -20261216,
     PLAYER_UI_TEST_ACTION_OTHER_PACKAGE_BUILD = -20261217,
+    PLAYER_UI_TEST_ACTION_FINISH_ORIGINAL_BUILD = -20261230,
     PLAYER_UI_TEST_ACTION_JOB_RESULT = -20261218,
     PLAYER_UI_TEST_ACTION_CARD_BUILD = -20261226,
     PLAYER_UI_TEST_ACTION_ASK_ADD_BUILD = -20261227,
@@ -262,6 +263,8 @@ const char *player_ui_test_slow_start_text(void);
 void player_ui_test_slow_start(const PlayerUiTestLaunch *launch);
 /* The launch worker starts: whether the launcher held no music stream then. */
 void player_ui_test_report_launch_worker(bool launcher_audio_closed);
+/* What the launch was prepared to start: its package, play mode and cheats. */
+void player_ui_test_report_launch_work(const PlayerLaunchWork *work);
 /* The frame loop dropped a UI action the expose redraw held, because its game or page was
    gone (#4555): the disc ID it named, empty when none, and the developer log's newest line,
    the one the drop wrote (#4782). */
@@ -416,6 +419,9 @@ static inline void player_ui_test_slow_start(const PlayerUiTestLaunch *launch) {
 }
 static inline void player_ui_test_report_launch_worker(bool launcher_audio_closed) {
     (void)launcher_audio_closed;
+}
+static inline void player_ui_test_report_launch_work(const PlayerLaunchWork *work) {
+    (void)work;
 }
 static inline void player_ui_test_report_held_action_dropped(const PlayerApp *app,
                                                              const char *disc_id) {

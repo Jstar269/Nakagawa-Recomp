@@ -536,6 +536,43 @@ NkRuntimePackageStatus player_runtime_package_status_check(
         user_data_root, game, sources, info, reason, reason_size);
 }
 
+void player_online_package_facts_read(const char *user_data_root, const GameRecord *game,
+                                      bool selected_ok, const NkRuntimePackageInfo *info,
+                                      PlayerOnlinePackageFacts *out) {
+    if (!out || !game) return;
+    if (info) out->selected_ad_hoc = selected_ok && info->ad_hoc_play;
+    if (!game->enhancement_package_id[0]) {
+        out->original_available = selected_ok;
+        out->original_ad_hoc = out->selected_ad_hoc;
+        out->original_identity[0] = '\0';
+        return;
+    }
+    GameRecord original = *game;
+    original.enhancement_package_id[0] = '\0';
+    original.enhancement_hook_only = false;
+    char identity[sizeof(out->original_identity)] = "";
+    if (user_data_root && nk_launch_runtime_package_cache_identity_for_launch(
+                              user_data_root, &original, NULL, identity) &&
+        identity[0] && strcmp(identity, out->original_identity) == 0) return;
+    out->original_available = false;
+    out->original_ad_hoc = false;
+    snprintf(out->original_identity, sizeof(out->original_identity), "%s", identity);
+    if (!user_data_root) return;
+    NkRuntimePackageInfo stock;
+    memset(&stock, 0, sizeof(stock));
+    char reason[1024] = "";
+    if (player_runtime_package_status_check(user_data_root, &original, NULL, &stock, reason,
+                                            sizeof(reason)) != NK_RUNTIME_PACKAGE_OK) return;
+    out->original_available = true;
+    out->original_ad_hoc = stock.ad_hoc_play;
+}
+
+void player_app_runtime_package_cache_set_online(PlayerApp *app, int game_index,
+                                                 const PlayerOnlinePackageFacts *facts) {
+    if (!app || !facts || game_index < 0 || game_index >= app->game_count) return;
+    app->runtime_package_cache[game_index].online = *facts;
+}
+
 /* The report's Runtime source line for a package's record (#2875): "" when the package
  * predates the record (an empty origin). */
 static void player_runtime_source_text(const char *commit, const char *origin,
@@ -5330,8 +5367,24 @@ bool player_app_online_play_turn_on(PlayerApp *app) {
     player_dev_log_add(app, "settings", "online play on: TURN ON for %s",
                        app->settings.online_play_server);
     maybe_persist_settings(app);
+    if (app->online_play_card_starts_game) {
+        /* Play online opened the card: back to the game's page, and the start goes on. A game
+           that left the library meanwhile starts nothing. */
+        const int index = player_app_resolve_game(app, &app->online_play_card_game);
+        player_app_set_view(app, VIEW_LIBRARY);
+        (void)player_app_play_online(app, index);
+        return true;
+    }
     player_app_set_view(app, VIEW_ONLINE_PLAY_SETTINGS);
     return true;
+}
+
+void player_app_online_play_leave_servers(PlayerApp *app) {
+    if (!app) return;
+    if (!app->online_play_card_starts_game ||
+        !player_app_open_online_play_card(app, app->settings.online_play_server)) {
+        player_app_set_view(app, VIEW_ONLINE_PLAY_SETTINGS);
+    }
 }
 
 void player_app_online_play_not_now(PlayerApp *app) {
@@ -5339,8 +5392,10 @@ void player_app_online_play_not_now(PlayerApp *app) {
     app->online_play_card_server[0] = '\0';
     player_dev_log_add(app, "settings", "%s consent card: NOT NOW",
                        app->local_play_card ? "local play" : "online play");
-    /* Back to the page whose switch opened the card. */
-    player_app_set_view(app, app->local_play_card ? VIEW_ONLINE_SETTINGS : VIEW_ONLINE_PLAY_SETTINGS);
+    /* Back to the page whose switch or button opened the card. */
+    player_app_set_view(app, app->local_play_card ? VIEW_ONLINE_SETTINGS
+                             : app->online_play_card_starts_game ? VIEW_LIBRARY
+                                                                 : VIEW_ONLINE_PLAY_SETTINGS);
     app->local_play_card = false;
     app->local_play_card_address[0] = '\0';
 }
@@ -6453,8 +6508,17 @@ static bool player_view_shows_library(PlayerView view) {
     return view == VIEW_LIBRARY || view == PLAYER_VIEW_READY_LIBRARY;
 }
 
+/* The consent card and the server picker CHANGE SERVER opens from it. */
+static bool player_view_is_online_card(PlayerView view) {
+    return view == VIEW_ONLINE_PLAY_CARD || view == VIEW_ONLINE_PLAY_SERVERS;
+}
+
 void player_app_set_view(PlayerApp *app, PlayerView view) {
     if (!app) return;
+    /* Play online's game waits only between the card and its picker, so a card opened later
+       from Settings starts nothing. */
+    if (!player_view_is_online_card(view) || !player_view_is_online_card(app->active_view))
+        app->online_play_card_starts_game = false;
     if (app->active_view == VIEW_LIBRARY && view != VIEW_LIBRARY && app->request_launch)
         player_app_discard_launch_request(app);
     /* The question belongs to the library and a game's page; a card over them ends it. */
@@ -7125,6 +7189,8 @@ const char *player_error_retry_label(const ErrorState *error) {
 }
 
 static bool player_app_delete_kept_from_error(PlayerApp *app);
+static void player_app_request_start(PlayerApp *app, int game_index, bool online);
+static bool player_app_start_original_build(PlayerApp *app, int game_index);
 
 bool player_app_retry_from_error(PlayerApp *app) {
     if (!app || !player_error_retry_label(&app->last_error)) return false;
@@ -7144,13 +7210,17 @@ bool player_app_retry_from_error(PlayerApp *app) {
                        app->last_error.subject_disc_id);
     app->selected_game_index = index;
     player_app_set_view(app, VIEW_LIBRARY);
+    /* The card is about the latest launch, so a Play online start is one again. */
+    char started[PLAYER_DISC_ID_KEY_LEN];
+    const bool online = player_disc_id_key(app->games[index].disc_id, started) &&
+                        strcmp(app->started_online, started) == 0;
     if (retry == PLAYER_ERROR_RETRY_WITHOUT_PACK) {
         /* This one launch leaves the pack out; the stored choice stays for the next. It is armed
            only once the launch is asked for, so a request refused here (its package rebuilding)
            leaves nothing behind for a later launch. */
         char key[PLAYER_DISC_ID_KEY_LEN];
         if (!player_disc_id_key(app->games[index].disc_id, key)) return false;
-        player_app_request_launch(app, index);
+        player_app_request_start(app, index, online);
         if (app->request_launch && app->request_launch_index == index)
             memcpy(app->launch_without_pack, key, sizeof(app->launch_without_pack));
         return true;
@@ -7163,7 +7233,7 @@ bool player_app_retry_from_error(PlayerApp *app) {
         const bool unreadable = app->last_error.leave_out_unreadable;
         char folders[sizeof(app->launch_leave_out_saves)];
         snprintf(folders, sizeof(folders), "%s", app->last_error.leave_out_saves);
-        player_app_request_launch(app, index);
+        player_app_request_start(app, index, online);
         if (app->request_launch && app->request_launch_index == index) {
             memcpy(app->launch_leave_out_key, key, sizeof(app->launch_leave_out_key));
             app->launch_leave_out_unreadable = unreadable;
@@ -7174,8 +7244,12 @@ bool player_app_retry_from_error(PlayerApp *app) {
     }
     if (retry == PLAYER_ERROR_RETRY_RESTART_GAME) {
         /* The same launch PLAY runs, on the event loop's launch worker. */
-        player_app_request_launch(app, index);
+        player_app_request_start(app, index, online);
         return true;
+    }
+    if (player_app_build_is_original(app) &&
+        strcmp(app->build_session.disc_id, app->games[index].disc_id) == 0) {
+        return player_app_start_original_build(app, index);
     }
     return player_app_start_package_build(app, index);
 }
@@ -8459,6 +8533,8 @@ bool player_app_launch_begin(PlayerApp *app, int game_index, PlayerLaunchWork *w
         snprintf(work->stick_leave_out, sizeof(work->stick_leave_out), "%s",
                  app->launch_leave_out_saves);
     }
+    const bool online = have_key && strcmp(app->launch_online, game_key) == 0;
+    snprintf(app->started_online, sizeof(app->started_online), "%s", online ? game_key : "");
     player_app_discard_launch_request(app);
     /* Empty until the recovery writes its reason, so a refusal that writes none never shows
        stack bytes (#5029). */
@@ -8469,7 +8545,7 @@ bool player_app_launch_begin(PlayerApp *app, int game_index, PlayerLaunchWork *w
         return false;
     }
     snprintf(work->stick_written_by, sizeof(work->stick_written_by), "%s", app->player_version);
-    if (app->headless_accept_presented_frames == 0u &&
+    if (app->headless_accept_presented_frames == 0u && !online &&
         player_app_title_60hz_blocked(app, game_index)) {
         /* 60 FPS game logic is on and its package is gone: the original game
            is not started in its place. */
@@ -8516,6 +8592,10 @@ bool player_app_launch_begin(PlayerApp *app, int game_index, PlayerLaunchWork *w
     app->launch_session.config.gui_mode = !app->launch_headless;
     work->game_index = game_index;
     player_app_select_launch_game(app, game, &work->game);
+    if (online) {
+        work->game.enhancement_package_id[0] = '\0';
+        work->game.enhancement_hook_only = false;
+    }
     if (work->game.enhancement_package_id[0]) {
         player_app_enhancement_sources(app, &work->enhancement_sources);
     }
@@ -8536,8 +8616,15 @@ bool player_app_launch_begin(PlayerApp *app, int game_index, PlayerLaunchWork *w
     }
     work->launch_headless = app->launch_headless;
     work->headless_accept_presented_frames = app->headless_accept_presented_frames;
-    work->cheats_session = app->cheats_session;
-    snprintf(work->cheats_file, sizeof(work->cheats_file), "%s", app->cheats_session_file);
+    if (online) {
+        /* Only this launch's copy changes: the game's page and Cheats stay as they are. */
+        player_settings_original_game(&work->settings, game->disc_id);
+        player_dev_log_add(app, "launch", "%s: Play online starts the original game, without "
+                           "cheats or 60 FPS game logic", game_key);
+    } else {
+        work->cheats_session = app->cheats_session;
+        snprintf(work->cheats_file, sizeof(work->cheats_file), "%s", app->cheats_session_file);
+    }
     /* The runtime's pause overlay draws with the UI fonts in the player's folder. */
     snprintf(work->ui_root, sizeof(work->ui_root), "%s", app->install_root);
     memcpy(work->launcher_display_bounds, app->launcher_display_bounds,
@@ -9496,6 +9583,7 @@ bool player_app_launch_game(PlayerApp *app, int game_index) {
 void player_app_discard_launch_request(PlayerApp *app) {
     app->request_launch = false;
     app->launch_without_pack[0] = '\0';
+    app->launch_online[0] = '\0';
     app->launch_replace_package[0] = '\0';
     app->launch_add_build[0] = '\0';
     app->launch_leave_out_key[0] = '\0';
@@ -9524,6 +9612,16 @@ void player_app_request_launch(PlayerApp *app, int game_index) {
     if (!player_app_game_build_running(app, &app->games[game_index]) &&
         player_app_add_build_ask_first(app, game_index)) return;
     player_app_queue_launch(app, game_index);
+}
+
+/* player_app_request_launch, armed for the original game when `online`. */
+static void player_app_request_start(PlayerApp *app, int game_index, bool online) {
+    char key[PLAYER_DISC_ID_KEY_LEN];
+    player_app_request_launch(app, game_index);
+    if (online && app->request_launch && app->request_launch_index == game_index &&
+        player_disc_id_key(app->games[game_index].disc_id, key)) {
+        memcpy(app->launch_online, key, sizeof(app->launch_online));
+    }
 }
 
 static void player_app_queue_launch(PlayerApp *app, int game_index) {
@@ -10806,11 +10904,14 @@ static bool player_tools_bundle_invalid(PlayerApp *app, const char *details, boo
 
 /* BUILD PACKAGE shows the build card; a Rebuild all build (show_build_view
    false) runs behind whatever the user looks at. A build that needs the tool
-   download still opens its consent card: only the user can agree to it. */
+   download still opens its consent card: only the user can agree to it. A pinned `entry`
+   names the package to build, the queue's own (from_queue) or Play online's; NULL builds the
+   one PLAY starts. */
 static bool player_app_start_package_build_view(PlayerApp *app, int game_index,
                                                 bool show_build_view,
                                                 const char *android_apk,
-                                                const PlayerRebuildEntry *queued) {
+                                                const PlayerRebuildEntry *entry,
+                                                bool from_queue) {
     if (!app) return false;
     /* Also cover non-screen requests, including a queued build or a retry. */
     if (!title_page_can_build_here(nk_platform_host_kind())) {
@@ -10839,8 +10940,8 @@ static bool player_app_start_package_build_view(PlayerApp *app, int game_index,
     if (game_index < 0 || game_index >= app->game_count) return false;
     /* A build for Android is the stock package, so the entry's enhancement has no say. */
     GameRecord target;
-    bool pinned = queued && queued->pinned;
-    if (pinned && !player_rebuild_target(app, game_index, queued->variant, &target)) {
+    bool pinned = entry && entry->pinned;
+    if (pinned && !player_rebuild_target(app, game_index, entry->variant, &target)) {
         player_app_set_build_error(app, "preflight", "This build is no longer available.", "");
         return false;
     }
@@ -10868,6 +10969,8 @@ static bool player_app_start_package_build_view(PlayerApp *app, int game_index,
 
     package_builder_init_session(&app->build_session, game->disc_id, game->title_name);
     app->build_check_source_generation = app->build_session.session_generation;
+    app->original_build_generation =
+        pinned && !from_queue ? app->build_session.session_generation : 0u;
     app->build_check_game = *game;
     app->build_check_had_siblings = player_app_count_games_with_disc_id(app, game->disc_id) > 1;
     snprintf(app->build_session.enhancement_package_id,
@@ -11000,11 +11103,11 @@ static bool player_app_start_package_build_view(PlayerApp *app, int game_index,
         }
         if (!player_app_prereq_begin(app, game_index, !have_python,
                                      missing_toolchain)) return false;
-        app->prerequisites.from_queue = queued != NULL;
+        app->prerequisites.from_queue = from_queue;
         app->prerequisites.pinned = pinned;
         if (pinned) {
             snprintf(app->prerequisites.variant, sizeof(app->prerequisites.variant), "%s",
-                     queued->variant);
+                     entry->variant);
         }
         app->android_export.resume_after_tools = android_apk != NULL;
         app->prerequisites.repair = tools == PACKAGE_TOOLS_INCOMPLETE;
@@ -11064,7 +11167,7 @@ static bool player_app_start_package_build_view(PlayerApp *app, int game_index,
                              "Back to library", VIEW_LIBRARY);
         /* Try again is the same build (#5056). Try again starts neither a build for Android
            nor the queue's build (the queue has its own Resume), so those cards keep Back. */
-        if (!android_apk && !queued) {
+        if (!android_apk && !from_queue) {
             snprintf(app->last_error.subject_disc_id, sizeof(app->last_error.subject_disc_id),
                      "%s", game->disc_id);
             snprintf(app->last_error.subject_iso_path, sizeof(app->last_error.subject_iso_path),
@@ -11079,7 +11182,20 @@ static bool player_app_start_package_build_view(PlayerApp *app, int game_index,
 }
 
 bool player_app_start_package_build(PlayerApp *app, int game_index) {
-    return player_app_start_package_build_view(app, game_index, true, NULL, NULL);
+    return player_app_start_package_build_view(app, game_index, true, NULL, NULL, false);
+}
+
+/* BUILD GAME for the original game's package, whichever one PLAY starts. */
+static bool player_app_start_original_build(PlayerApp *app, int game_index) {
+    PlayerRebuildEntry original;
+    memset(&original, 0, sizeof(original));
+    original.pinned = true;
+    return player_app_start_package_build_view(app, game_index, true, NULL, &original, false);
+}
+
+bool player_app_build_is_original(const PlayerApp *app) {
+    return app && app->original_build_generation != 0u &&
+           app->original_build_generation == app->build_session.session_generation;
 }
 
 bool player_app_can_build_for_android_on(const PlayerApp *app, int game_index,
@@ -11150,7 +11266,8 @@ bool player_app_start_android_export(PlayerApp *app, int game_index) {
     export_state->log_file_path[0] = '\0';
     export_state->resume_after_tools = false;
     /* The dialog shows the build, so the build card does not open. */
-    if (!player_app_start_package_build_view(app, game_index, false, export_state->apk_path, NULL) ||
+    if (!player_app_start_package_build_view(app, game_index, false, export_state->apk_path, NULL,
+                                             false) ||
         !app->build_session.is_building) {
         return false;
     }
@@ -11704,8 +11821,11 @@ bool player_app_prereq_resume_build(PlayerApp *app) {
                    strcmp(entry->disc_id, app->prerequisites.disc_id) != 0 ||
                    entry->pinned != app->prerequisites.pinned ||
                    strcmp(entry->variant, app->prerequisites.variant) != 0)) return false;
+    if (!queued && app->prerequisites.pinned) {
+        return player_app_start_original_build(app, game_index);
+    }
     bool started = player_app_start_package_build_view(app, game_index, !queued, NULL,
-                                                       queued ? entry : NULL);
+                                                       queued ? entry : NULL, queued);
     /* As the queue's own start does: the build is the queue's from here, so one that ends
        before the queue's next step still reaches the queue, not an error card. */
     if (started && queued && app->build_session.is_building) {
@@ -20129,7 +20249,7 @@ static bool player_rebuild_other_package_builds(const PlayerApp *app, const Game
            strcmp(app->build_session.enhancement_package_id, game->enhancement_package_id) != 0;
 }
 
-bool player_app_request_play(PlayerApp *app, int game_index) {
+static bool player_app_request_play_as(PlayerApp *app, int game_index, bool online) {
     if (!app || game_index < 0 || game_index >= app->game_count) return false;
     const GameRecord *game = &app->games[game_index];
     if (player_app_game_build_running(app, game)) {
@@ -20144,15 +20264,68 @@ bool player_app_request_play(PlayerApp *app, int game_index) {
                    entry->state == PLAYER_REBUILD_ACTIVE);
     /* Ask only when a rebuild can follow: its disc is there and it is not
        already waiting its turn. */
-    if (!queued && !player_played_anyway(app, game->disc_id) && game->iso_path[0] &&
+    /* Rebuild now builds the package PLAY starts, so Play online asks only when it starts
+       that one too. */
+    if (!queued && !(online && game->enhancement_package_id[0]) &&
+        !player_played_anyway(app, game->disc_id) && game->iso_path[0] &&
         nk_platform_file_exists(game->iso_path) && player_app_selected_package_outdated(app, game)) {
         player_app_discard_launch_request(app);
         app->outdated.reminder_visible = true;
+        app->outdated.reminder_online = online;
         app->outdated.reminder_game = player_game_identity(game);
         return false;
     }
-    player_app_request_launch(app, game_index);
+    player_app_request_start(app, game_index, online);
     return app->request_launch && app->request_launch_index == game_index;
+}
+
+bool player_app_request_play(PlayerApp *app, int game_index) {
+    return player_app_request_play_as(app, game_index, false);
+}
+
+void player_settings_original_game(PlayerSettings *settings, const char *disc_id) {
+    char key[PLAYER_DISC_ID_KEY_LEN];
+    if (!settings) return;
+    settings->cheats = false;
+    if (!player_disc_id_key(disc_id, key)) return;
+    const int index = title_play_index(settings, key);
+    if (index >= 0 && settings->title_play[index].mode == PLAYER_PLAY_ACE) {
+        settings->title_play[index].mode = PLAYER_PLAY_ENHANCED;
+    }
+}
+
+PlayerOnlineStart player_app_online_start(const PlayerApp *app, int game_index) {
+    if (!app || game_index < 0 || game_index >= app->game_count) return PLAYER_ONLINE_START_NONE;
+    const GameRecord *game = &app->games[game_index];
+    const PlayerRuntimePackageCacheEntry *entry = player_runtime_cache_for_game(app, game);
+    if (!entry || !entry->status_valid) return PLAYER_ONLINE_START_NONE;
+    /* A good package that can't start is missing the game's own files, whichever package it is. */
+    if (entry->status == NK_RUNTIME_PACKAGE_OK && !entry->runtime_available)
+        return PLAYER_ONLINE_START_NONE;
+    if (entry->online.original_available) {
+        return entry->online.original_ad_hoc ? PLAYER_ONLINE_START_READY
+                                             : PLAYER_ONLINE_START_NONE;
+    }
+    /* The Ace package says what the original game's would: both translate the same disc. */
+    return game->enhancement_package_id[0] && entry->online.selected_ad_hoc &&
+                   title_page_can_build_here(nk_platform_host_kind())
+        ? PLAYER_ONLINE_START_BUILD : PLAYER_ONLINE_START_NONE;
+}
+
+bool player_app_play_online(PlayerApp *app, int game_index) {
+    const PlayerOnlineStart start = player_app_online_start(app, game_index);
+    if (start == PLAYER_ONLINE_START_NONE || app->launch_pending || app->is_game_running ||
+        player_app_game_build_running(app, &app->games[game_index])) return false;
+    if (start == PLAYER_ONLINE_START_BUILD) {
+        return player_app_start_original_build(app, game_index);
+    }
+    if (player_app_online_play_consented(&app->settings)) {
+        return player_app_request_play_as(app, game_index, true);
+    }
+    if (!player_app_open_online_play_card(app, app->settings.online_play_server)) return false;
+    app->online_play_card_game = player_game_identity(&app->games[game_index]);
+    app->online_play_card_starts_game = true;
+    return true;
 }
 
 bool player_app_rebuild_reminder_visible(const PlayerApp *app) {
@@ -20178,6 +20351,7 @@ void player_app_rebuild_reminder_play_anyway(PlayerApp *app) {
     player_rebuild_reminder_close_if_building(app);
     if (!app->outdated.reminder_visible) return;
     app->outdated.reminder_visible = false;
+    const bool online = app->outdated.reminder_online;
     int index = player_app_resolve_game(app, &app->outdated.reminder_game);
     if (index < 0) return;
     if (!player_played_anyway(app, app->outdated.reminder_game.disc_id)) {
@@ -20192,7 +20366,7 @@ void player_app_rebuild_reminder_play_anyway(PlayerApp *app) {
                  sizeof(app->outdated.played_anyway[0]), "%s",
                  app->outdated.reminder_game.disc_id);
     }
-    player_app_request_launch(app, index);
+    player_app_request_start(app, index, online);
 }
 
 static bool player_rebuild_enqueue(PlayerApp *app, const char *disc_id, const char *iso_path);
@@ -20806,7 +20980,8 @@ bool player_app_rebuild_queue_owns_build(const PlayerApp *app) {
 }
 
 bool player_app_rebuild_check_target(const PlayerApp *app, int index, GameRecord *target) {
-    if (!target || !player_app_rebuild_queue_owns_build(app) || index < 0 ||
+    if (!target || index < 0 ||
+        (!player_app_rebuild_queue_owns_build(app) && !player_app_build_is_original(app)) ||
         index != player_app_find_built_game(app, app->build_session.disc_id,
                                             app->build_session.iso_path)) return false;
     *target = app->games[index];
@@ -21039,7 +21214,7 @@ void player_app_rebuild_queue_step(PlayerApp *app) {
                            entry->kind == PLAYER_QUEUE_BUILD ? "build" : "rebuild");
         bool in_setup = app->active_view == VIEW_SETUP_WIZARD;
         uint64_t previous_generation = app->build_session.session_generation;
-        if (!player_app_start_package_build_view(app, index, false, NULL, entry)) {
+        if (!player_app_start_package_build_view(app, index, false, NULL, entry, true)) {
             if (in_setup && app->active_view == VIEW_ERROR) {
                 queue->deferred_start_error = app->last_error;
                 app->active_view = VIEW_SETUP_WIZARD;

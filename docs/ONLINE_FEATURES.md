@@ -445,6 +445,17 @@ default 10000).
   ends every connection of a running game within a moment, the lobby and each data stream, even after the lobby
   was lost (the launcher leaves a marker file the runtime checks while it pumps the lobby and the game's sockets and
   before it opens a socket); the game opens none again in that run. Turning it on takes effect at the next launch.
+- **Play online on a game's page** ([#5842](https://github.com/Jstar269/nakagawa-recomp/issues/5842)). A game with
+  ad hoc play has the button under PLAY. The first press opens the card, and **TURN ON** then starts the game; **NOT
+  NOW** goes back to the game's page and starts nothing. Later presses start the game at once.
+  - It starts the original game: the game's own package with no Ace package, no 60 FPS game logic and no cheats. A game
+    set to Ace starts as Enhanced, so the presentation options stay and the options made for that game in Ace (Wider
+    culling, Stick dead zone, Late pad sampling, Soft shadows) are off. That holds for this start only; the game's Play
+    mode and the Cheats setting do not change. PLAY is unchanged.
+  - The launcher knows a game has ad hoc play from the build report of its installed package, which counts the imports
+    that open an ad hoc socket or a peer search (`coverage.ad_hoc_play_import_count`). A package built before that count,
+    or none at all, says nothing, so there is no button.
+  - With only the Ace package installed, the button builds the original game's package first, on the build page.
 - **Two connections, both unencrypted.** The protocol is plain TCP. It has no encryption and no sign-in.
   - **Lobby** (port 27312): log in, find groups, join one, and learn who is in it.
   - **Data relay** (port 27313): one connection per ad hoc socket, carrying the game's own packets.

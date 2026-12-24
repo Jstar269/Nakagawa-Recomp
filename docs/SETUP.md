@@ -2249,8 +2249,8 @@ download ([#1285](https://github.com/Jstar269/nakagawa-recomp/issues/1285)).
 [#1139](https://github.com/Jstar269/nakagawa-recomp/issues/1139)) carries PSP local wireless ad hoc
 multiplayer over the internet through an aemu_postoffice / PPSSPP community relay server
 (`src/core/nk_adhoc_relay_client.c`, runtime opt-in `SR_ADHOC_ENABLED` and `SR_ADHOC_SERVER`).
-The Online play card is the only way to turn it on: choosing the switch, or picking a different
-server, opens the card, which names that exact server and lists what is sent, with **TURN ON**,
+The Online play card is the only way to turn it on: choosing the switch, the first **Play online** on
+a game's page, or picking a different server, opens the card, which names that exact server and lists what is sent, with **TURN ON**,
 **NOT NOW** and **CHANGE SERVER**. Nothing connects until you select **TURN ON** for that server.
 Its two connections are **unencrypted plain TCP** with no sign-in: lobby port `27312` and data
 relay port `27313` by default, so anyone on the network path or operating the server can read the

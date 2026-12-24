@@ -162,6 +162,8 @@ typedef enum {
                                            the op (PlayerUiDiscVerifyOp) */
     PLAYER_UI_ACTION_CHOOSE_ANDROID_FILE, /* an Android game's page: Choose exported file (#4212);
                                              .title_index is the game */
+    PLAYER_UI_ACTION_PLAY_ONLINE,       /* the title page's Play online (#5842);
+                                           .title_index is the game */
     PLAYER_UI_ACTION_REPLACE_ANDROID_PACKAGE, /* an Android game's page: Replace and play
                                                  (#4498); .title_index is the game */
     PLAYER_UI_ACTION_OPEN_SAVES,        /* the title page's Saves (#1883) */
@@ -1447,6 +1449,10 @@ typedef struct {
     /* Local play (#4085): while this title's running game hosts the room, the sentence that
        says so and names the address the others join; NULL otherwise. */
     const char *local_play_line;
+    /* Play online (#5842), for a game with ad hoc play while nothing runs or builds it: the
+       button and the line that says what it does, or that it builds the original game first. */
+    bool play_online;
+    bool play_online_builds;
     /* The font note (player_app_font_note): in Authentic, the sentence that the game's text uses
        stand-in fonts, with Get fonts from my PSP and Hide; NULL hides it. */
     const char *font_note_text;
@@ -1562,6 +1568,7 @@ enum {
     PLAYER_UI_ID_STEAM_ACCOUNT_BASE = 0x4450u,      /* + the account's row, up to 16 */
     PLAYER_UI_ID_TITLE_ANDROID = 0x2024u,           /* Build for Android (#3956) */
     PLAYER_UI_ID_TITLE_ANDROID_FILE = 0x2025u,      /* Choose exported file (#4212) */
+    PLAYER_UI_ID_TITLE_PLAY_ONLINE = 0x2031u,       /* Play online (#5842) */
     PLAYER_UI_ID_TITLE_INBOX_REPLACE = 0x2030u,     /* the inbox notice's Replace and play (#4498) */
     PLAYER_UI_ID_ANDROID_CHOOSE = 0x4481u,
     PLAYER_UI_ID_ANDROID_BUILD = 0x4482u,

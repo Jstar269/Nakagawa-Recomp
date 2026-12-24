@@ -452,6 +452,8 @@ typedef enum { FLOW_NONE = 0, FLOW_BUILD, FLOW_BUILT, FLOW_BUILD_PARTS, FLOW_CON
                   widest value every row can show, and the keyboard keys with aiming on. */
                 FLOW_CONTROLLER_AIM, FLOW_CONTROLLER_AIM_ON, FLOW_CONTROLLER_KEYS_AIM_ON,
                FLOW_PAGE_ACE_OFFER,
+               /* Play online (#5842) under PLAY on a game with every button of the row. */
+               FLOW_PAGE_TITLE_ONLINE,
                /* The library's Back question (#5343), at its longest. */
                FLOW_PAGE_LEAVE, FLOW_PAGE_ADD_BUILD,
 #ifdef NK_UI_PSEUDO_LAYOUT_TEST
@@ -491,6 +493,8 @@ static int g_flow_text_size_pct = 100;
 static bool g_flow_title_ace_mode_in_card;
 /* Settings > Build tools and cache while its three sizes are being measured. */
 static bool g_storage_measuring;
+/* FLOW_PAGE_TITLE_ONLINE for a game whose original package must be built first. */
+static bool g_online_builds;
 #ifdef NK_UI_PSEUDO_LAYOUT_TEST
 /* Count formatting events from the second frame, after layout and focus settle. */
 static bool g_pseudo_report_frame;
@@ -1392,6 +1396,23 @@ static PlayerUiAction draw_page_case(NkUi *ui, FlowCase which) {
         title.mode_by_play = true;
         title.offer_ace = true;
         title.font_note_text = PLAYER_FONT_NOTE_TEXT;
+        return player_ui_screen_title(ui, &title);
+    }
+    if (which == FLOW_PAGE_TITLE_ONLINE) {
+        static PlayerUiTitle fixture;
+        PlayerUiTitleModel title = {0};
+        fixture = k_titles[6];
+        fixture.ace_enabled = fixture.ace_shown = fixture.ace_in_effect = true;
+        fixture.ace_label = "Play mode: Ace";
+        title.title = &fixture;
+        title.title_index = 6u;
+        title.logical_width = g_flow_width;
+        title.logical_height = g_flow_height;
+        title.mode_by_play = true;
+        title.cheats_shown = true;
+        title.cheats_label = "Cheats (2 on)";
+        title.play_online = true;
+        title.play_online_builds = g_online_builds;
         return player_ui_screen_title(ui, &title);
     }
     if (which == FLOW_PAGE_TITLE_ACE) {
@@ -14543,14 +14564,14 @@ static void test_switch_pages_keep_main_rows(void) {
     g_enhanced_tab = saved_tab;
 }
 
-/* The focus after one move from `from` on the game page's fullest ENHANCEMENTS card
-   (FLOW_PAGE_TITLE_ACE) in a w x h launcher at pct % text. */
-static NkUiId title_ace_move(int w, int h, int pct, NkUiId from, NkUiNavDir dir) {
+/* The focus after one move from `from` on `which` in a w x h launcher at pct % text. */
+static NkUiId title_page_move(FlowCase which, int w, int h, int pct, NkUiId from,
+                              NkUiNavDir dir) {
     NkUi *ui = NULL;
     NkUiId to = 0u;
     const int saved_pct = g_flow_text_size_pct;
     g_flow_text_size_pct = pct;
-    (void)flow_case_layout(FLOW_PAGE_TITLE_ACE, w, h, &ui);
+    (void)flow_case_layout(which, w, h, &ui);
     if (ui) {
         NkUiViewport viewport = launcher_viewport(w, h, 1.0f);
         viewport.text_size_pct = pct;
@@ -14560,12 +14581,12 @@ static NkUiId title_ace_move(int w, int h, int pct, NkUiId from, NkUiNavDir dir)
         nk_ui_focus(ui, from);
         for (int frame = 0; frame < 2; ++frame) {
             nk_ui_begin(ui, 0.0);
-            (void)draw_flow_case(ui, FLOW_PAGE_TITLE_ACE);
+            (void)draw_flow_case(ui, which);
             (void)end_frame(ui);
         }
         push_nav(ui, dir);
         nk_ui_begin(ui, 0.0);
-        (void)draw_flow_case(ui, FLOW_PAGE_TITLE_ACE);
+        (void)draw_flow_case(ui, which);
         (void)end_frame(ui);
         to = nk_ui_focused(ui);
         nk_ui_destroy(ui);
@@ -14574,6 +14595,82 @@ static NkUiId title_ace_move(int w, int h, int pct, NkUiId from, NkUiNavDir dir)
     }
     g_flow_text_size_pct = saved_pct;
     return to;
+}
+
+/* The same on the fullest ENHANCEMENTS card. */
+static NkUiId title_ace_move(int w, int h, int pct, NkUiId from, NkUiNavDir dir) {
+    return title_page_move(FLOW_PAGE_TITLE_ACE, w, h, pct, from, dir);
+}
+
+/* #5842: Play online on a game's page. PLAY keeps the first focus; keys or a pad's D-pad alone
+   reach the button from it and come back; focus on it shows its whole line, at every window and
+   text size; a game with no ad hoc play has no button. Failing before: there was none. */
+static void test_title_play_online(void) {
+    static const struct { int w; int h; int pct; } sizes[] = {
+        {1280, 720, 100}, {960, 540, 150}, {640, 480, 100}, {640, 480, 150}};
+    static const char *const lines[] = {"Plays the original game with people around the world.",
+                                        "Build this game once to play online."};
+    static char dump[65536];
+    const int text_size = g_flow_text_size_pct;
+    CHECK(flow_case_fits(FLOW_PAGE_TITLE_ACE, 1280, 720, dump, sizeof(dump)) &&
+              strstr(dump, "PLAY ONLINE") == NULL && strstr(dump, lines[0]) == NULL,
+          "a game with no ad hoc play has no Play online");
+    CHECK(activate_flow_button(PLAYER_UI_ID_TITLE_PLAY_ONLINE, FLOW_PAGE_TITLE_ONLINE).kind ==
+              PLAYER_UI_ACTION_PLAY_ONLINE,
+          "Play online returns its own action");
+    CHECK(activate_flow_button(PLAYER_UI_ID_TITLE_PRIMARY, FLOW_PAGE_TITLE_ONLINE).kind ==
+              PLAYER_UI_ACTION_PRIMARY,
+          "PLAY beside it stays the plain start");
+    for (int builds = 0; builds <= 1; ++builds) {
+        g_online_builds = builds != 0;
+        for (size_t k = 0u; k < sizeof(sizes) / sizeof(sizes[0]); ++k) {
+            const int w = sizes[k].w, h = sizes[k].h;
+            const NkUiId line_id = NK_UI_ID(NK_UI_ID_SCREEN_TITLE, 0x0000A9u);
+            NkUi *ui = NULL;
+            char message[160];
+            g_flow_text_size_pct = sizes[k].pct;
+            (void)snprintf(message, sizeof(message), "Play online at %d x %d and %d%% text", w, h,
+                           sizes[k].pct);
+            CHECK(flow_case_fits(FLOW_PAGE_TITLE_ONLINE, w, h, dump, sizeof(dump)), message);
+            (void)flow_case_layout(FLOW_PAGE_TITLE_ONLINE, w, h, &ui);
+            CHECK(ui && nk_ui_focused(ui) == PLAYER_UI_ID_TITLE_PRIMARY,
+                  "PLAY has the page's first focus, not Play online");
+            NkUiId at = PLAYER_UI_ID_TITLE_PRIMARY;
+            for (int move = 0; move < 4 && at != PLAYER_UI_ID_TITLE_PLAY_ONLINE; ++move) {
+                at = title_page_move(FLOW_PAGE_TITLE_ONLINE, w, h, sizes[k].pct, at,
+                                     NK_UI_DIR_DOWN);
+            }
+            CHECK(at == PLAYER_UI_ID_TITLE_PLAY_ONLINE, "Down from PLAY reaches Play online");
+            for (int move = 0; move < 4 && at != PLAYER_UI_ID_TITLE_PRIMARY; ++move) {
+                at = title_page_move(FLOW_PAGE_TITLE_ONLINE, w, h, sizes[k].pct, at, NK_UI_DIR_UP);
+            }
+            CHECK(at == PLAYER_UI_ID_TITLE_PRIMARY, "Up from Play online comes back to PLAY");
+            if (ui) {
+                nk_ui_focus(ui, PLAYER_UI_ID_TITLE_PLAY_ONLINE);
+                (void)offer_frames(ui, FLOW_PAGE_TITLE_ONLINE, w, h, -1.0f, false);
+                const NkUiDrawList *draw = offer_frames(ui, FLOW_PAGE_TITLE_ONLINE, w, h, -1.0f,
+                                                        false);
+                char shown[256] = "";
+                bool whole = draw != NULL;
+                for (uint32_t i = 0u; whole && i < draw->ncmd; ++i) {
+                    const NkUiDrawCmd *cmd = &draw->cmd[i];
+                    if (cmd->kind != NK_UI_DRAW_TEXT || cmd->element_id != line_id) continue;
+                    const NkUiTextRun *run = (const NkUiTextRun *)cmd->custom;
+                    const size_t used = strlen(shown);
+                    (void)snprintf(shown + used, sizeof(shown) - used, "%s%.*s", used ? " " : "",
+                                   (int)run->length, run->text);
+                    whole = memcmp(cmd->clip, cmd->bounds, sizeof(cmd->clip)) == 0;
+                }
+                if (!whole || strcmp(shown, lines[builds]) != 0)
+                    fprintf(stderr, "  %s: whole=%d \"%s\"\n", message, (int)whole, shown);
+                CHECK(whole && strcmp(shown, lines[builds]) == 0,
+                      "focus on Play online shows its whole line");
+                nk_ui_destroy(ui);
+            }
+        }
+    }
+    g_online_builds = false;
+    g_flow_text_size_pct = text_size;
 }
 
 static bool rect_holds(NkUiRect outer, NkUiRect inner) {
@@ -14674,6 +14771,7 @@ static void test_settings_main_page_keeps_its_shape(void) {
     test_settings_switch_held_cue(960, 540, 100);
     g_flow_title_ace_mode_in_card = true;
     test_switch_pages_keep_main_rows();
+    test_title_play_online();
     test_title_ace_row_keeps_its_order();
     test_title_ace_vertical_wrap();
     g_flow_title_ace_mode_in_card = false;

@@ -234,6 +234,21 @@ typedef enum {
     PLAYER_CLOSE_CONFIRM_REQUIRED
 } PlayerCloseDecision;
 
+/* What Play online needs to know of a game's packages (#5842). It starts the original game's
+   package, which is not the one PLAY starts while the game's page is on Ace. */
+typedef struct {
+    bool selected_ad_hoc;        /* the package PLAY starts: usable, and it imports ad hoc play */
+    bool original_available;     /* the original game's package is there and usable */
+    bool original_ad_hoc;
+    char original_identity[65];  /* the package files original_* was read from; "" when unread */
+} PlayerOnlinePackageFacts;
+
+typedef enum {
+    PLAYER_ONLINE_START_NONE = 0,  /* no ad hoc play, or nothing says so: no button */
+    PLAYER_ONLINE_START_READY,     /* the original game's package is there */
+    PLAYER_ONLINE_START_BUILD      /* only the Ace package is there: the original is built first */
+} PlayerOnlineStart;
+
 typedef struct {
     bool status_valid;
     bool identity_valid;
@@ -255,6 +270,7 @@ typedef struct {
     uint64_t last_checked_ms;
     /* Why the package is not usable, as the validator said it (may be empty). */
     char reason[256];
+    PlayerOnlinePackageFacts online;
 } PlayerRuntimePackageCacheEntry;
 
 /* A worker-create failure has no validator result to keep in the cache. Keep
@@ -1151,6 +1167,7 @@ typedef struct {
     /* The reminder a launch of an outdated game shows. Play anyway is kept
        for the rest of the session, so the same game does not ask again. */
     bool reminder_visible;
+    bool reminder_online;   /* Play online asked: Play anyway starts that */
     PlayerGameIdentity reminder_game;
     int played_anyway_count;
     char played_anyway[64][MAX_DISC_ID_LEN];
@@ -1315,6 +1332,9 @@ struct PlayerApp {
        (player_app_take_build_check, player_app_build_check_reported). The build queue
        waits for it, so no other build takes the session before the check reports (#4558). */
     uint64_t build_check_outstanding_generation;
+    /* The build session Play online started for the original game's package while PLAY starts
+       another one (player_app_build_is_original); 0 for none. */
+    uint64_t original_build_generation;
     /* The card a build session started from (build_check_source_generation names the
        session), and whether another image shared its disc ID at any time since. A finished
        build's package check goes to that game only (#4485). */
@@ -1403,6 +1423,10 @@ struct PlayerApp {
     /* Online play (#1139): the server the consent card names while it is open, and the
        page's last notice (what changed and when it applies), empty when none. */
     char online_play_card_server[NK_ADHOC_SERVER_MAX_LEN + 1u];
+    /* The game whose Play online opened the card: TURN ON starts it, and NOT NOW goes back to
+       its page. Only while the card or its server picker is open (player_app_set_view). */
+    bool online_play_card_starts_game;
+    PlayerGameIdentity online_play_card_game;
     char online_play_notice[256];
     /* The picker's list (main.c): PPSSPP's, downloaded this session only with Online play on,
        else the copy shipped with the player; and where it came from. Kept in memory only. */
@@ -1498,6 +1522,11 @@ struct PlayerApp {
        that launch alone (player_app_launch_begin), whether it starts or not. A new request clears
        it, and so does the event loop when it drops the request without a launch. */
     char launch_without_pack[PLAYER_DISC_ID_KEY_LEN];
+    /* Play online (#5842): this launch starts the original game, taken like
+       launch_without_pack. started_online keeps it for the latest launch, so an error card's
+       Restart game starts the same thing. */
+    char launch_online[PLAYER_DISC_ID_KEY_LEN];
+    char started_online[PLAYER_DISC_ID_KEY_LEN];
     /* The game whose requested launch first replaces its installed package with the inbox's
        (#4498), armed by the title page's Replace and play (player_app_request_replace_and_play)
        and taken like launch_without_pack. */
@@ -2460,6 +2489,15 @@ void player_app_runtime_package_cache_set_runtime_source(PlayerApp *app, int gam
                                                          const char *commit,
                                                          const char *origin,
                                                          const char *reason);
+/* Reads *out for the package check that just ran: its result (selected_ok and info) for the
+ * package PLAY starts, and, when that is an Ace package, the original game's package too.
+ * `out` holds the facts of the last check, whose original_* stay while that package's files are
+ * the same. info NULL keeps selected_ad_hoc, for a check that found nothing changed. */
+void player_online_package_facts_read(const char *user_data_root, const GameRecord *game,
+                                      bool selected_ok, const NkRuntimePackageInfo *info,
+                                      PlayerOnlinePackageFacts *out);
+void player_app_runtime_package_cache_set_online(PlayerApp *app, int game_index,
+                                                 const PlayerOnlinePackageFacts *facts);
 /* The validator's reason for the title's current package state, or NULL. */
 const char *player_app_runtime_package_reason(const PlayerApp *app,
                                               const GameRecord *game);
@@ -3991,6 +4029,20 @@ bool player_app_open_online_play_card(PlayerApp *app, const char *server);
 bool player_app_online_play_turn_on(PlayerApp *app);
 /* The card's NOT NOW (and Back): nothing changes. */
 void player_app_online_play_not_now(PlayerApp *app);
+/* The server picker's Back: the card again when Play online opened it, else Settings. */
+void player_app_online_play_leave_servers(PlayerApp *app);
+/* Play online on a game's page (#5842): what pressing it does, from the packages' own records. */
+PlayerOnlineStart player_app_online_start(const PlayerApp *app, int game_index);
+/* The press. The first time it opens the consent card, whose TURN ON goes on with the start;
+   later it starts at once. The start is the original game: its stock package, without cheats and
+   with Ace as Enhanced, for this launch only. Without that package it is built, as BUILD GAME
+   builds one. False when nothing was done. */
+bool player_app_play_online(PlayerApp *app, int game_index);
+/* `settings` for such a start: cheats off, and the title's Ace mode as Enhanced, which keeps
+   every presentation part. */
+void player_settings_original_game(PlayerSettings *settings, const char *disc_id);
+/* Whether the build session is Play online's build of the original game's package. */
+bool player_app_build_is_original(const PlayerApp *app);
 /* Port offset (advanced): decimal digits only, 0 to 65535. Applies from the next game. */
 bool player_app_set_online_play_port_offset(PlayerApp *app, const char *text);
 /* Whether the settings let a game launched now connect: on, with consent for the server. */

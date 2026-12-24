@@ -6463,6 +6463,12 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                          NK_UI_STR(TITLE_LOCAL_PLAY_HOSTING_FORMAT), shown);
                 model.local_play_line = player->title_local_play_line;
             }
+            if (!app->launch_pending && !app->is_game_running &&
+                !player_app_game_build_running(app, game)) {
+                const PlayerOnlineStart online = player_app_online_start(app, index);
+                model.play_online = online != PLAYER_ONLINE_START_NONE;
+                model.play_online_builds = online == PLAYER_ONLINE_START_BUILD;
+            }
             /* The font note is about the next start, so a running game's page leaves it out. */
             if (!app->is_game_running) {
                 if (app->wizard.font_slot_detail[0][0] == '\0') {
@@ -6484,7 +6490,9 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                      shown->primary_action == PLAYER_UI_PRIMARY_BUILD);
                 NkUiId focused = nk_ui_focused(player->ui);
                 if (!primary_default) {
-                    if (focused == PLAYER_UI_ID_TITLE_PRIMARY) {
+                    if (focused == PLAYER_UI_ID_TITLE_PRIMARY ||
+                        focused == PLAYER_UI_ID_TITLE_PLAY_ONLINE) {
+                        /* Play online goes from the page while its game starts and runs. */
                         player->title_primary_refocus = true;
                         player->title_primary_fallback = 0u;
                     } else if (player->title_primary_refocus &&
@@ -6641,6 +6649,7 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                 (void)nk_ui_router_push(player->router, PLAYER_UI_ROUTE_STOP);
                 action.kind = PLAYER_UI_ACTION_NONE;
             } else if (action.kind == PLAYER_UI_ACTION_PRIMARY ||
+                       action.kind == PLAYER_UI_ACTION_PLAY_ONLINE ||
                        action.kind == PLAYER_UI_ACTION_OPEN_SAVE_FOLDER ||
                        action.kind == PLAYER_UI_ACTION_REPORT_PROBLEM) {
                 if (out_action != NULL) *out_action = action;
