@@ -36571,6 +36571,10 @@ static void test_b23_second_round(void) {
 #define FPL_NO_MEMORY_ERR     0x80020190u
 /* UNMEASURED: a blocking allocate outside a thread keeps its pre-measurement code. */
 #define FPL_UNMEASURED_NO_SPACE_ERR 0x800200d9u
+/* pspautotests tests/threads/fpl/free.expected and tests/threads/vpl/free.expected: the address
+ * freed is no block the pool gave out, and it is a kernel address. */
+#define POOL_NOT_A_BLOCK_ERR  0x800201b6u
+#define POOL_KERNEL_ADDR_ERR  0x800200d3u
 #define FPL_NAMEBUF           FIXTURE_LOW_RAM(0x00240900u)
 #define FPL_OUTPTR            FIXTURE_LOW_RAM(0x00240940u)
 #define FPL_SENTINEL          0xfeedfaceu
@@ -62716,9 +62720,9 @@ static void test_vpl_nonblocking_roundtrip(void) {
     expect(MEM_R32(VPL_INFO + 40) == 0xe0u && MEM_R32(VPL_INFO + 44) == 0x70u,
            "vpl status reports pool and free sizes");
     memset(&cpu, 0, sizeof cpu); cpu.r[4] = vpl; cpu.r[5] = first;
-    expect(sr_syscall(&cpu, NID_VPL_FREE) == VPL_UNKNOWN_ID_ERR, "vpl double free is rejected");
+    expect(sr_syscall(&cpu, NID_VPL_FREE) == POOL_NOT_A_BLOCK_ERR, "vpl double free is rejected");
     memset(&cpu, 0, sizeof cpu); cpu.r[4] = vpl; cpu.r[5] = 0xdead0000u;
-    expect(sr_syscall(&cpu, NID_VPL_FREE) == VPL_UNKNOWN_ID_ERR, "vpl unknown address is rejected");
+    expect(sr_syscall(&cpu, NID_VPL_FREE) == POOL_KERNEL_ADDR_ERR, "vpl unknown address is rejected");
 
     /* Delete releases the single backing partition block, so same-size recreate reuses it. */
     memset(&cpu, 0, sizeof cpu); cpu.r[4] = vpl;
@@ -63776,11 +63780,11 @@ static void test_fpl_blocking_waits(void) {
     expect(MEM_R32(out3) == 0xfeedfaceu, "FPL: exhausted try_allocate leaves outptr untouched");
 
     expect(selftest_fpl_free(0x7ffffff0u, addr1) == FPL_UNKNOWN_ID_ERR, "FPL: bad UID free is rejected");
-    expect(selftest_fpl_free(pool, 0xdeadbeefu) == 0x80000103u, "FPL: illegal address free is rejected");
-    expect(selftest_fpl_free(pool, addr1 + 1) == 0x80000103u, "FPL: unaligned address free is rejected");
+    expect(selftest_fpl_free(pool, 0xdeadbeefu) == POOL_KERNEL_ADDR_ERR, "FPL: illegal address free is rejected");
+    expect(selftest_fpl_free(pool, addr1 + 1) == POOL_NOT_A_BLOCK_ERR, "FPL: unaligned address free is rejected");
 
     expect(selftest_fpl_free(pool, addr1) == 0, "FPL: FreeFpl succeeds");
-    expect(selftest_fpl_free(pool, addr1) == 0x80000103u, "FPL: double free is rejected");
+    expect(selftest_fpl_free(pool, addr1) == POOL_NOT_A_BLOCK_ERR, "FPL: double free is rejected");
 
     expect(selftest_fpl_allocate(pool, out3, 0) == 0, "FPL: allocate after free succeeds");
     expect(MEM_R32(out3) == addr1, "FPL: freed block address is reused");
@@ -64247,10 +64251,10 @@ static void test_vpl_blocking_waits(void) {
     expect(MEM_R32(out3) == 0xfeedfaceu, "VPL: exhausted try_allocate leaves outptr untouched");
 
     expect(selftest_vpl_free(0x7ffffff0u, addr1) == VPL_UNKNOWN_ID_ERR, "VPL: bad UID free is rejected");
-    expect(selftest_vpl_free(vpool, 0xdeadbeefu) == VPL_UNKNOWN_ID_ERR, "VPL: unknown address free is rejected");
+    expect(selftest_vpl_free(vpool, 0xdeadbeefu) == POOL_KERNEL_ADDR_ERR, "VPL: unknown address free is rejected");
 
     expect(selftest_vpl_free(vpool, addr1) == 0, "VPL: FreeVpl succeeds");
-    expect(selftest_vpl_free(vpool, addr1) == VPL_UNKNOWN_ID_ERR, "VPL: double free is rejected");
+    expect(selftest_vpl_free(vpool, addr1) == POOL_NOT_A_BLOCK_ERR, "VPL: double free is rejected");
 
     expect(selftest_vpl_allocate(vpool, 128, out3, 0) == 0, "VPL: allocate after free succeeds");
     expect(MEM_R32(out3) == addr1, "VPL: freed address is reused");
@@ -64482,8 +64486,8 @@ static void test_fpl_free_bounds_do_not_wrap(void) {
     uint32_t out = FIXTURE_LOW_RAM(0x00271070u);
     uint32_t pool = selftest_fpl_create(2u, 2u);
     expect(pool != 0u && pool < 0x80000000u, "FPL bounds: a 2 x 2-byte pool is created");
-    expect(selftest_fpl_free(pool, 0xfffffffeu) == 0x80000103u,
-           "FPL bounds: FreeFpl of 0xFFFFFFFE from a 2-byte-block pool is ILLEGAL_ADDR");
+    expect(selftest_fpl_free(pool, 0xfffffffeu) == POOL_KERNEL_ADDR_ERR,
+           "FPL bounds: FreeFpl of 0xFFFFFFFE from a 2-byte-block pool is refused as a kernel address");
     expect(selftest_fpl_try_allocate(pool, out) == 0u, "FPL bounds: first allocate succeeds");
     uint32_t a = MEM_R32(out);
     expect(selftest_fpl_try_allocate(pool, out) == 0u, "FPL bounds: second allocate succeeds");
@@ -64493,8 +64497,8 @@ static void test_fpl_free_bounds_do_not_wrap(void) {
     expect(selftest_fpl_try_allocate(pool, out) == FPL_NO_MEMORY_ERR,
            "FPL bounds: the pool holds two blocks, then NO_MEMORY");
     uint32_t lo = a < b ? a : b;
-    expect(selftest_fpl_free(pool, lo + 4u) == 0x80000103u,
-           "FPL bounds: FreeFpl one block past the end is ILLEGAL_ADDR");
+    expect(selftest_fpl_free(pool, lo + 4u) == POOL_NOT_A_BLOCK_ERR,
+           "FPL bounds: FreeFpl one block past the end is 0x800201B6");
     expect(selftest_fpl_free(pool, lo) == 0u && selftest_fpl_free(pool, lo + 2u) == 0u,
            "FPL bounds: both blocks free");
     (void)selftest_fpl_delete(pool);
@@ -64503,9 +64507,119 @@ static void test_fpl_free_bounds_do_not_wrap(void) {
      * host tracking array about 4 GB past its end. */
     pool = selftest_fpl_create(1u, 2u);
     expect(pool != 0u && pool < 0x80000000u, "FPL bounds: a 2 x 1-byte pool is created");
-    expect(selftest_fpl_free(pool, 0xffffffffu) == 0x80000103u,
-           "FPL bounds: FreeFpl of 0xFFFFFFFF from a 1-byte-block pool is ILLEGAL_ADDR");
+    expect(selftest_fpl_free(pool, 0xffffffffu) == POOL_KERNEL_ADDR_ERR,
+           "FPL bounds: FreeFpl of 0xFFFFFFFF from a 1-byte-block pool is refused as a kernel address");
     (void)selftest_fpl_delete(pool);
+}
+
+/* What the status call reports free: an FPL's blocks or a VPL's bytes. */
+static uint32_t pool_status_free(int vpl, uint32_t pool) {
+    const uint32_t info = FIXTURE_LOW_RAM(0x00271100u);
+    CpuState cpu;
+    memset(&cpu, 0, sizeof cpu);
+    cpu.r[4] = pool;
+    cpu.r[5] = info;
+    MEM_W32(info, 56u);
+    expect(sr_syscall(&cpu, vpl ? NID_VPL_REFER : 0xd8199e4cu /* ReferFplStatus */) == 0u,
+           "bad free: the pool's status reads");
+    return MEM_R32(info + (vpl ? 44u : 48u));
+}
+
+/* One bad free: its code, with the pool's free count unchanged. */
+static void pool_bad_free_cell(int vpl, uint32_t pool, uint32_t id, uint32_t addr, uint32_t want,
+                               const char *row) {
+    char msg[200];
+    const uint32_t before = pool_status_free(vpl, pool);
+    const uint32_t got = vpl ? selftest_vpl_free(id, addr) : selftest_fpl_free(id, addr);
+    snprintf(msg, sizeof msg, "%s/free.expected \"%s\": want 0x%08x, got 0x%08x", vpl ? "vpl" : "fpl",
+             row, want, got);
+    expect(got == want, msg);
+    snprintf(msg, sizeof msg, "%s/free.expected \"%s\": the pool's free count stays", vpl ? "vpl" : "fpl", row);
+    expect(pool_status_free(vpl, pool) == before, msg);
+}
+
+/* pspautotests tests/threads/fpl/free.expected and tests/threads/vpl/free.expected at
+ * 49ed32cd5890d3817d18d253fa7ea95b7faa8279 (recorded on a PSP), one cell per row that fails. */
+static void test_pool_free_of_a_bad_pointer(void) {
+    extern void sr_hle_test_partition_reset(void);
+    reset_fixture();
+    sr_hle_test_partition_reset();
+    sr_hle_init();
+    TCB *cur = fixture_thread(0x101u, TH_RUNNING, 32);
+    s_cur = (int)(cur - s_tcb);
+    cur->started = 1;
+    const uint32_t out = FIXTURE_LOW_RAM(0x00271080u);   /* a user address in no pool */
+
+    uint32_t pool = selftest_fpl_create(0x10u, 8u);
+    expect(pool != 0u && pool < 0x80000000u && selftest_fpl_try_allocate(pool, out) == 0u,
+           "fpl/free.expected: a pool with one block held");
+    uint32_t block = MEM_R32(out);
+    pool_bad_free_cell(0, pool, pool, out, POOL_NOT_A_BLOCK_ERR, "Objects: Normal");
+    pool_bad_free_cell(0, pool, 0u, out, FPL_UNKNOWN_ID_ERR, "Objects: NULL");
+    pool_bad_free_cell(0, pool, 0xdeadbeefu, out, FPL_UNKNOWN_ID_ERR, "Objects: Invalid");
+    expect(selftest_fpl_free(pool, block) == 0u, "fpl/free.expected \"Pointers: Normal\": 0");
+    pool_bad_free_cell(0, pool, pool, 0u, POOL_NOT_A_BLOCK_ERR, "Pointers: NULL");
+    pool_bad_free_cell(0, pool, pool, 0xdeadbeefu, POOL_KERNEL_ADDR_ERR, "Pointers: Invalid");
+    pool_bad_free_cell(0, pool, pool, block, POOL_NOT_A_BLOCK_ERR, "Pointers: Already free");
+    (void)selftest_fpl_delete(pool);
+
+    pool = selftest_vpl_create(0x10000u);
+    const uint32_t other = selftest_vpl_create(0x10000u);
+    expect(pool != 0u && pool < 0x80000000u && other != 0u && other < 0x80000000u &&
+               selftest_vpl_try_allocate(pool, 0x20u, out) == 0u,
+           "vpl/free.expected: two pools, one block held");
+    block = MEM_R32(out);
+    expect(selftest_vpl_free(pool, block) == 0u, "vpl/free.expected \"Normal\": 0");
+    pool_bad_free_cell(1, pool, pool, block, POOL_NOT_A_BLOCK_ERR, "Twice");
+    pool_bad_free_cell(1, pool, pool, 0u, POOL_NOT_A_BLOCK_ERR, "NULL");
+    pool_bad_free_cell(1, pool, pool, 0xdeadbeefu, POOL_KERNEL_ADDR_ERR, "Invalid");
+    pool_bad_free_cell(1, pool, pool, out, POOL_NOT_A_BLOCK_ERR, "Stack");
+    (void)selftest_vpl_try_allocate(pool, 0x20u, out);
+    block = MEM_R32(out);
+    pool_bad_free_cell(1, pool, pool, block + 4u, POOL_NOT_A_BLOCK_ERR, "Offset +");
+    pool_bad_free_cell(1, pool, pool, block - 4u, POOL_NOT_A_BLOCK_ERR, "Offset -");
+    (void)selftest_vpl_try_allocate(other, 0x20u, out);
+    pool_bad_free_cell(1, pool, pool, MEM_R32(out), POOL_NOT_A_BLOCK_ERR, "Other VPL's ptr");
+    pool_bad_free_cell(1, pool, 0u, block, VPL_UNKNOWN_ID_ERR, "Bad VPLs: NULL");
+    pool_bad_free_cell(1, pool, 0xdeadbeefu, block, VPL_UNKNOWN_ID_ERR, "Bad VPLs: Invalid");
+    pool_bad_free_cell(1, pool, 0u, 0xdeadbeefu, POOL_KERNEL_ADDR_ERR, "Bad VPLs: NULL + Invalid");
+    (void)selftest_vpl_delete(other);
+    (void)selftest_vpl_delete(pool);
+
+    /* The rows with a waiting thread, "NULL" and "Same": a refused free wakes nobody, and the free
+     * of the held block wakes the waiter. Recorded for a VPL; an FPL is held to the same. */
+    for (int vpl = 0; vpl < 2; vpl++) {
+        char msg[160];
+        const char *k = vpl ? "VPL" : "FPL";
+        pool = vpl ? selftest_vpl_create(256u) : selftest_fpl_create(64u, 1u);
+        expect((vpl ? selftest_vpl_try_allocate(pool, 216u, out)
+                    : selftest_fpl_try_allocate(pool, out)) == 0u, "bad free: one block takes the pool");
+        block = MEM_R32(out);
+        SelftestPoolWaiterCtx w; memset(&w, 0, sizeof w);
+        w.uid = 0x140u + (uint32_t)vpl;
+        w.tcb = fixture_thread(w.uid, TH_READY, 32);
+        w.tcb->started = 1;
+        w.pool_uid = pool;
+        w.req_size = 128u;
+        w.outptr = out + 4u;
+        MEM_W32(w.outptr, 0xfeedfaceu);
+        w.tcb->coro = sr_coro_create(vpl ? selftest_vpl_waiter_fiber_body : selftest_fpl_waiter_fiber_body,
+                                     &w, (size_t)4 << 20);
+        s_cur = (int)(w.tcb - s_tcb); sr_coro_switch(w.tcb->coro);
+        s_cur = (int)(cur - s_tcb);
+        const uint32_t bad = vpl ? selftest_vpl_free(pool, 0u) : selftest_fpl_free(pool, 0u);
+        snprintf(msg, sizeof msg, "%s bad free: 0x800201B6 leaves the waiting thread waiting", k);
+        expect(bad == POOL_NOT_A_BLOCK_ERR && !w.returned && w.tcb->state == TH_WAIT_OBJ, msg);
+        expect((vpl ? selftest_vpl_free(pool, block) : selftest_fpl_free(pool, block)) == 0u &&
+                   w.tcb->state == TH_READY, "bad free: the held block's free wakes the thread");
+        s_cur = (int)(w.tcb - s_tcb); sr_coro_switch(w.tcb->coro);
+        snprintf(msg, sizeof msg, "%s bad free: the woken thread gets its block", k);
+        expect(w.returned && w.ret == 0u && MEM_R32(w.outptr) != 0xfeedfaceu, msg);
+        sr_coro_destroy(w.tcb->coro); w.tcb->coro = NULL;
+        s_cur = (int)(cur - s_tcb);
+        (void)(vpl ? selftest_vpl_delete(pool) : selftest_fpl_delete(pool));
+    }
+    s_cur = -1;
 }
 
 /* One FreeVpl that frees room for two queued waiters must serve both. FreeVpl wakes one waiter;
@@ -65453,9 +65567,9 @@ static void test_fpl_create_alignment_option(void) {
              "(fpl/allocate.expected), got %d", (int)(a2 - a1));
     expect(a2 - a1 == 32u, msg);
     expect((a1 & 31u) == 0u && (a2 & 31u) == 0u, "FPL alignment 32: both blocks are 32-byte aligned");
-    expect(selftest_fpl_free(pool, a1 + 0x10u) == 0x80000103u,
+    expect(selftest_fpl_free(pool, a1 + 0x10u) == POOL_NOT_A_BLOCK_ERR,
            "FPL alignment 32: FreeFpl of an address a blockSize past a block, between two strides, "
-           "is refused with ILLEGAL_ADDR");
+           "is refused with 0x800201B6");
     MEM_W32(info, 56u);
     expect(selftest_fpl_refer_status(pool, info) == 0u && MEM_R32(info + 40u) == 0x10u &&
                MEM_R32(info + 44u) == 8u && MEM_R32(info + 48u) == 6u,
@@ -85715,6 +85829,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_partition_low_from_unaligned_free_block_is_aligned();
     test_partition_alloc_guard_off_still_refuses();
     test_fpl_free_bounds_do_not_wrap();
+    test_pool_free_of_a_bad_pointer();
     test_pools_past_the_old_table();
     test_delete_unknown_fpl();
     test_fpl_create_alignment_option();

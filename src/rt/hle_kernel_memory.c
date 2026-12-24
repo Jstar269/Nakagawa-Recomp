@@ -412,6 +412,17 @@ static uint32_t fpl_wait_ended(uint32_t uid, uint32_t thread_uid, uint32_t resul
     return result;
 }
 
+/* The code for an address that sceKernelFreeFpl and sceKernelFreeVpl refuse: 0x800200D3 for a
+ * kernel address and 0x800201B6 for any other that is no block the pool gave out (NULL, a stack
+ * address, a block already free, an offset into a block, another pool's block). pspautotests
+ * tests/threads/fpl/free.expected and tests/threads/vpl/free.expected at
+ * 49ed32cd5890d3817d18d253fa7ea95b7faa8279 (recorded on a PSP). They record 0x800200D3 for
+ * 0xDEADBEEF alone; that bit 31 is what counts is inferred from it. */
+#define POOL_NOT_A_BLOCK 0x800201b6u
+static uint32_t pool_bad_block(uint32_t addr) {
+    return (addr & 0x80000000u) ? SCE_KERNEL_ERROR_KERNEL_ILLEGAL_ADDR : POOL_NOT_A_BLOCK;
+}
+
 static int s_fpl_bad_opt_noted;   /* the unreadable-option refusal has been logged this run */
 
 static uint32_t h_CreateFpl(CpuState *s) {
@@ -703,17 +714,16 @@ static uint32_t h_FreeFpl(CpuState *s) {
     uint32_t uid = A0, addr = A1;
     FplPool *p = fpl_lookup(uid);
     if (!p) return SCE_KERNEL_ERROR_UNKNOWN_FPLID;
-    /* Offsets, so no sum wraps: the block [addr, addr + stride) lies wholly inside the pool. */
+    /* UNMEASURED: whether a kernel address is refused before an unknown pool, as FreeVpl does.
+     * Offsets, so no sum wraps: the block [addr, addr + stride) lies wholly inside the pool. */
     uint32_t span = p->end - p->base;
     uint32_t off = addr - p->base;
     if (addr < p->base || off >= span || span - off < p->stride || (off % p->stride) != 0) {
-        /* Exact bad-address error code for FreeFpl is UNMEASURED; using SCE_KERNEL_ERROR_ILLEGAL_ADDR (0x80000103u) as defined in hle.c. */
-        return SCE_KERNEL_ERROR_ILLEGAL_ADDR;
+        return pool_bad_block(addr);
     }
     uint32_t bidx = off / p->stride;
     if (p->allocated && bidx < (uint32_t)p->nblocks && !p->allocated[bidx]) {
-        /* Double-free or block not currently in use; exact error code is UNMEASURED, returning SCE_KERNEL_ERROR_ILLEGAL_ADDR */
-        return SCE_KERNEL_ERROR_ILLEGAL_ADDR;
+        return pool_bad_block(addr);   /* already free */
     }
     if (p->allocated && bidx < (uint32_t)p->nblocks) p->allocated[bidx] = 0;
     if (p->free_blocks && p->nfree < p->nblocks) {
@@ -1109,6 +1119,8 @@ static uint32_t h_AllocateVplCB(CpuState *s) {
 static uint32_t h_FreeVpl(CpuState *s) {
     VplPool *p = vpl_lookup(A0);
     uint32_t addr = A1;
+    /* vpl/free.expected "NULL + Invalid": a kernel address is refused before an unknown pool. */
+    if (addr & 0x80000000u) return pool_bad_block(addr);
     if (!p) return SCE_KERNEL_ERROR_UNKNOWN_VPLID;
     for (int i = 0; i < p->nallocs; ++i) {
         if (p->allocs[i].addr != addr || p->allocs[i].reservation) continue;
@@ -1116,7 +1128,7 @@ static uint32_t h_FreeVpl(CpuState *s) {
         if (vpl_grant_waiters(p, 0u)) sched_preempt();
         return 0;
     }
-    return SCE_KERNEL_ERROR_UNKNOWN_VPLID;
+    return pool_bad_block(addr);
 }
 
 /* As h_DeleteFpl: the pool is gone before a waiter wakes with WAIT_DELETE. */

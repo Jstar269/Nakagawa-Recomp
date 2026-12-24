@@ -2029,15 +2029,19 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         "status": "partial",
         "evidence": [
             "docs/HARDWARE_ORACLE.md (PSP-HLE-KERNEL-STATUS-001: fpl-free-a, fpl-free-b, and status after free)",
+            "PSPAutotests tests/threads/fpl/free.expected (49ed32cd5890d3817d18d253fa7ea95b7faa8279, recorded on a PSP): an address that is no held block 0x800201B6, 0xDEADBEEF 0x800200D3, an unknown pool 0x8002019D",
+            "tests/native/hle_thread_selftest.c:test_pool_free_of_a_bad_pointer",
         ],
-        "limitation": "valid block frees and resulting free counts are covered; invalid, unaligned, repeated, or foreign-pool frees and waiter ordering are not established by the cited cells",
+        "limitation": "valid block frees, resulting free counts and the recorded refusals are covered; that every address with bit 31 set answers as 0xDEADBEEF does is inferred; an address inside a block or in another pool (0x800201B6 here, as recorded for a VPL), a kernel address together with an unknown pool, and waiter ordering are not established by the cited cells",
     },
     "h_FreeVpl": {
         "status": "partial",
         "evidence": [
             "docs/HARDWARE_ORACLE.md (PSP-B1-01: VPL pool accounting, allocation placement, and free sequence)",
+            "PSPAutotests tests/threads/vpl/free.expected (49ed32cd5890d3817d18d253fa7ea95b7faa8279, recorded on a PSP): an address that is no held block of the pool 0x800201B6, 0xDEADBEEF 0x800200D3 even with an unknown pool, an unknown pool 0x8002019C",
+            "tests/native/hle_thread_selftest.c:test_pool_free_of_a_bad_pointer",
         ],
-        "limitation": "valid frees under the measured pool accounting are covered; invalid IDs/addresses, misalignment, arbitrary fragmentation/coalescing, and zero-size allocation behavior are not established",
+        "limitation": "valid frees under the measured pool accounting and the recorded refusals are covered; that every address with bit 31 set answers as 0xDEADBEEF does is inferred; an address that is not word-aligned (0x800201B6 here; the recording's source says that the PSP crashes), arbitrary fragmentation/coalescing, and zero-size allocation behavior are not established",
     },
     "h_ReleaseWaitThread": {
         "status": "partial",
