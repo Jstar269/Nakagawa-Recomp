@@ -15763,6 +15763,70 @@ static void stick_test_backup(const StickFixture *s, const char *root, const cha
            NK_ZIP_OK);
 }
 
+/* #5943: a shared stick without its record (only Memory Stick was copied here, or the record is
+   lost). The game's old folder holds older saves, so every action refuses, names the saves folder
+   and leaves that folder as it was, and Remove from library does not offer it. Failing before:
+   each action worked on the old folder. */
+static void test_saves_refuse_a_stick_without_its_record(void) {
+    StickFixture s;
+    PlayerSaveUnitSummary summary;
+    char error[NK_MAX_PATH * 2 + 512], sentence[NK_MAX_PATH + 256];
+    char backup[NK_MAX_PATH], made[NK_MAX_PATH], aside[NK_MAX_PATH * 2];
+    char folder[NK_MAX_PATH * 2], pick[NK_MAX_PATH * 2], own_data[96], added[72], kept[NK_MAX_PATH];
+    const char *code = NULL;
+    size_t total = 0u;
+    stick_fixture_make(&s, "SVN05943");
+    snprintf(own_data, sizeof(own_data), "%s/DATA.BIN", s.own);
+    assert(player_app_back_up_saves(s.app, 0, "20261223-100000", PLAYER_SAVE_BACKUP_MANUAL, backup,
+                                    sizeof(backup), error, sizeof(error)) == PLAYER_SAVES_DONE);
+    stick_test_file(s.f.saves, own_data, "older than the stick");
+    stick_test_path(aside, sizeof(aside), s.paths.saves, "record-kept-by-the-test");
+    assert(nk_rename_utf8(s.paths.record, aside) == 0);
+    snprintf(sentence, sizeof(sentence), NK_UI_STR(REMOVE_SAVES_RECORD_MISSING_FORMAT),
+             s.f.saves_root);
+
+    assert(player_app_saves_place(&code) == PLAYER_SAVES_REFUSED);
+    assert(code && strcmp(code, "SAVES_LAYOUT_RECORD_MISSING") == 0);
+    assert(player_app_list_save_units(s.app, 0, NULL, 0u, &summary) == 0u);
+    assert(summary.place == PLAYER_SAVES_REFUSED && summary.record_missing &&
+           strcmp(summary.problem, code) == 0);
+
+    assert(player_app_back_up_saves(s.app, 0, "20261223-100100", PLAYER_SAVE_BACKUP_MANUAL, made,
+                                    sizeof(made), error, sizeof(error)) == PLAYER_SAVES_FAILED);
+    assert(strstr(error, sentence) && strstr(error, code) && made[0] == '\0');
+    (void)player_app_list_save_backups(s.app, 0, NULL, 0u, &total);
+    assert(total == 1u);
+    assert(player_app_restore_saves(s.app, 0, backup, "20261223-100200", kept, sizeof(kept), error,
+                                    sizeof(error)) == PLAYER_SAVES_FAILED);
+    assert(strstr(error, sentence) && strstr(error, "Nothing was restored."));
+    removal_test_path(pick, sizeof(pick), native_test_get_root(), "pick5943", "SVN05943DATA09",
+                      NULL);
+    stick_test_file(pick, "PARAM.SFO", "PSF picked");
+    assert(player_app_add_save(s.app, 0, pick, false, false, "20261223-100300", added,
+                               sizeof(added), error, sizeof(error)) == PLAYER_SAVES_FAILED);
+    assert(strstr(error, sentence) && strstr(error, "No save was added."));
+    assert(!player_app_open_save_folder_path(s.app, 0, folder, sizeof(folder), error,
+                                             sizeof(error)));
+    assert(strstr(error, sentence) && folder[0] == '\0');
+    PlayerRemovalPlan plan;
+    assert(player_app_plan_game_removal(s.app, 0, &plan) && !plan.has_saves);
+    assert(!player_app_remove_game_and_data(s.app, 0, PLAYER_REMOVE_ALSO_SAVES, error,
+                                            sizeof(error)));
+    assert(strstr(error, sentence) && s.app->game_count == 2);
+
+    assert(stick_test_has_text(s.f.saves, own_data, "older than the stick"));
+    assert(stick_test_has_text(s.paths.stick, own_data, "own old"));
+    assert(nk_platform_path_missing(s.paths.record));
+
+    /* With the record back, the stick is the saves again. */
+    assert(nk_rename_utf8(aside, s.paths.record) == 0);
+    assert(player_app_saves_place(&code) == PLAYER_SAVES_SHARED_STICK && code == NULL);
+    removal_test_path(pick, sizeof(pick), native_test_get_root(), "pick5943", NULL, NULL);
+    (void)nk_platform_remove_tree(pick, NULL);
+    (void)nk_platform_remove_tree(s.backups, NULL);
+    stick_fixture_free(&s);
+}
+
 /* #2744: on a READY shared stick each Saves action works on the title's units there. Back up
    holds exactly its units, named as on the stick; Restore writes its own and unclaimed units,
    puts the ones it replaces in Kept copies and names what it leaves (another game's, a shared
@@ -16136,70 +16200,6 @@ static void test_saves_shared_folder_not_made_names_a_step(void) {
     assert(strstr(error, "PSP/SAVEDATA folder could not be made. ") != NULL &&
            strstr(error, NK_UI_STR(ADAPTER_SAVES_FOLDER_STEP)) != NULL);
     assert(nk_remove_utf8(savedata) == 0);
-    stick_fixture_free(&s);
-}
-
-/* #5943: a shared stick without its record (only Memory Stick was copied here, or the record is
-   lost). The game's old folder holds older saves, so every action refuses, names the saves folder
-   and leaves that folder as it was, and Remove from library does not offer it. Failing before:
-   each action worked on the old folder. */
-static void test_saves_refuse_a_stick_without_its_record(void) {
-    StickFixture s;
-    PlayerSaveUnitSummary summary;
-    char error[NK_MAX_PATH * 2 + 512], sentence[NK_MAX_PATH + 256];
-    char backup[NK_MAX_PATH], made[NK_MAX_PATH], aside[NK_MAX_PATH * 2];
-    char folder[NK_MAX_PATH * 2], pick[NK_MAX_PATH * 2], own_data[96], added[72], kept[NK_MAX_PATH];
-    const char *code = NULL;
-    size_t total = 0u;
-    stick_fixture_make(&s, "SVN05943");
-    snprintf(own_data, sizeof(own_data), "%s/DATA.BIN", s.own);
-    assert(player_app_back_up_saves(s.app, 0, "20261223-100000", PLAYER_SAVE_BACKUP_MANUAL, backup,
-                                    sizeof(backup), error, sizeof(error)) == PLAYER_SAVES_DONE);
-    stick_test_file(s.f.saves, own_data, "older than the stick");
-    stick_test_path(aside, sizeof(aside), s.paths.saves, "record-kept-by-the-test");
-    assert(nk_rename_utf8(s.paths.record, aside) == 0);
-    snprintf(sentence, sizeof(sentence), NK_UI_STR(REMOVE_SAVES_RECORD_MISSING_FORMAT),
-             s.f.saves_root);
-
-    assert(player_app_saves_place(&code) == PLAYER_SAVES_REFUSED);
-    assert(code && strcmp(code, "SAVES_LAYOUT_RECORD_MISSING") == 0);
-    assert(player_app_list_save_units(s.app, 0, NULL, 0u, &summary) == 0u);
-    assert(summary.place == PLAYER_SAVES_REFUSED && summary.record_missing &&
-           strcmp(summary.problem, code) == 0);
-
-    assert(player_app_back_up_saves(s.app, 0, "20261223-100100", PLAYER_SAVE_BACKUP_MANUAL, made,
-                                    sizeof(made), error, sizeof(error)) == PLAYER_SAVES_FAILED);
-    assert(strstr(error, sentence) && strstr(error, code) && made[0] == '\0');
-    (void)player_app_list_save_backups(s.app, 0, NULL, 0u, &total);
-    assert(total == 1u);
-    assert(player_app_restore_saves(s.app, 0, backup, "20261223-100200", kept, sizeof(kept), error,
-                                    sizeof(error)) == PLAYER_SAVES_FAILED);
-    assert(strstr(error, sentence) && strstr(error, "Nothing was restored."));
-    removal_test_path(pick, sizeof(pick), native_test_get_root(), "pick5943", "SVN05943DATA09",
-                      NULL);
-    stick_test_file(pick, "PARAM.SFO", "PSF picked");
-    assert(player_app_add_save(s.app, 0, pick, false, false, "20261223-100300", added,
-                               sizeof(added), error, sizeof(error)) == PLAYER_SAVES_FAILED);
-    assert(strstr(error, sentence) && strstr(error, "No save was added."));
-    assert(!player_app_open_save_folder_path(s.app, 0, folder, sizeof(folder), error,
-                                             sizeof(error)));
-    assert(strstr(error, sentence) && folder[0] == '\0');
-    PlayerRemovalPlan plan;
-    assert(player_app_plan_game_removal(s.app, 0, &plan) && !plan.has_saves);
-    assert(!player_app_remove_game_and_data(s.app, 0, PLAYER_REMOVE_ALSO_SAVES, error,
-                                            sizeof(error)));
-    assert(strstr(error, sentence) && s.app->game_count == 2);
-
-    assert(stick_test_has_text(s.f.saves, own_data, "older than the stick"));
-    assert(stick_test_has_text(s.paths.stick, own_data, "own old"));
-    assert(nk_platform_path_missing(s.paths.record));
-
-    /* With the record back, the stick is the saves again. */
-    assert(nk_rename_utf8(aside, s.paths.record) == 0);
-    assert(player_app_saves_place(&code) == PLAYER_SAVES_SHARED_STICK && code == NULL);
-    removal_test_path(pick, sizeof(pick), native_test_get_root(), "pick5943", NULL, NULL);
-    (void)nk_platform_remove_tree(pick, NULL);
-    (void)nk_platform_remove_tree(s.backups, NULL);
     stick_fixture_free(&s);
 }
 

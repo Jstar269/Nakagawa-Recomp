@@ -305,7 +305,7 @@ folder. The `saves` folder holds:
 | `Memory Stick/` | the shared stick; its `PSP/SAVEDATA` holds saves for games using this stick |
 | `<DISC_ID>/` and the other per-game folders | the Memory Stick of each game in v0.0.1 to v0.0.4. The first shared-stick copy leaves these originals intact. An older player can still read and write them; changes do not sync between these folders and the shared stick. When an older player saves into one after the copy, Nakagawa says so when it starts and marks the game in the library, with the date of that save, and the game's **Saves** page offers **Bring in** ([#4585](https://github.com/Jstar269/nakagawa-recomp/issues/4585)) |
 | `Kept copies/` | a save Nakagawa set aside rather than overwrite: the other copy when two old folders held different versions of one save, and a save that a restore, **Add a save** or **Bring in** replaced or did not make active |
-| `nakagawa-saves.json` | the layout record: whether the stick is in place, and what happened to each old folder. When you copy your saves to another computer, copy the whole `saves` folder: with `Memory Stick` but without this file, no game starts and the **Saves** page changes nothing |
+| `nakagawa-saves.json` | the layout record: whether the stick is in place, and what happened to each old folder |
 | `.nakagawa-migration/`, `.nakagawa-claims/`, `.nakagawa-stick.lock`, `.nakagawa-stick.owner` | Nakagawa's own bookkeeping: the first move's plan and progress, which saves each game made, and the lock below |
 
 **How much fits.** The shared stick holds 32 GB: saves, data installs, homebrew and anything else in the
@@ -318,6 +318,10 @@ some games misread a larger stick as full, so the free space a game shows can be
 another copy of Nakagawa that uses the same data folder, stops with `STICK_IN_USE` and names the game
 that is running when it can: close it, then start the other. While a game holds the stick, the Saves page does not
 change it either.
+
+**Copying your saves to another computer.** Copy the whole `saves` folder, not only `Memory Stick`. When
+`nakagawa-saves.json` is missing beside it, no game starts and the Saves page changes nothing: both name the
+folder the file belongs in.
 
 **The first start copies your saves.** The first time a built game starts, Nakagawa copies the saves
 from the old per-game folders onto the shared stick before the game starts. The start screen shows
