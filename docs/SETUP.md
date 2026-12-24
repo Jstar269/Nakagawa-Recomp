@@ -2205,7 +2205,7 @@ runtime can make is listed below, and each is opt-in and off by default.
 | Download cheat database | `raw.githubusercontent.com` (HTTPS) | Only when you select **DOWNLOAD** on **Cheat database** (Settings > Online and developer): one request for the project's list of sources, then, after you confirm the source it names, one for that database | That button and its confirmation, per download |
 
 **Check online features** (Settings > Online and developer, Experimental) shows whether the features you turned
-on can connect. **CHECK NOW** sends one small request per feature that is on, of the kind the feature sends itself
+on can connect. For each feature that is on, **CHECK NOW** sends a small request of the kind the feature sends itself
 and with its client name, and drops the answer: nothing is installed and no setting changes
 ([what each one sends](ONLINE_FEATURES.md#check-online-features)).
 

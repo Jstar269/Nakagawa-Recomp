@@ -1935,8 +1935,6 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
     model.cheat_db_download_available = app->cheat_db.download_available;
     model.cheat_db_busy = app->cheat_db.busy || app->cheat_db.picking;
     model.cheat_db_fetching_sources = app->cheat_db.fetching_sources;
-    _Static_assert(PLAYER_UI_ONLINE_CHECK_LINES == PLAYER_ONLINE_CHECK_COUNT,
-                   "one line per feature of Check online features");
     for (int i = 0; i < PLAYER_ONLINE_CHECK_COUNT; i++) {
         const PlayerOnlineCheckLine *line = &app->online_check.lines[i];
         PlayerUiOnlineCheckLine *row = &model.online_check[i];

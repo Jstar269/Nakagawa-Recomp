@@ -8572,6 +8572,8 @@ class NativePlayerUiTests(unittest.TestCase):
                             "Cheat database": f"{offline}|NOT_REACHED",
                             "News": f"{offline}|NOT_REACHED",
                             "Update check": f"{offline}|NOT_REACHED"},
+            "cut": {"Cheat database": f"{answer}|CHEAT_DB_TRUNCATED",
+                    "News": f"{answer}|NEWS_TRUNCATED"},
             "wrong-content": {"Cover art": f"{answer}|NOT_A_PICTURE",
                               "Cheat database": f"{answer}|CHEAT_DB_LIST_INVALID",
                               "News": f"{answer}|NEWS_INVALID",

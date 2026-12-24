@@ -2774,6 +2774,8 @@ static void player_online_play_list_shutdown(void) {
    nothing about the user's games. */
 #define PLAYER_ONLINE_CHECK_COVER "Patapon (USA)"
 #define PLAYER_ONLINE_CHECK_BODY_MAX 4096u
+_Static_assert(PLAYER_UI_ONLINE_CHECK_LINES == PLAYER_ONLINE_CHECK_COUNT,
+               "the page has one line per feature (player_ui_nk.c)");
 
 typedef struct {
     SDL_AtomicInt refs;
