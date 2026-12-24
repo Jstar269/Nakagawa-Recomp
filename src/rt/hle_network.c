@@ -1329,8 +1329,7 @@ static const char *adhoc_stock_only_refusal(void) {
 #endif
 
 static void adhoc_stock_only_toast(void) {
-    gui_toast("Can't play online",
-              "Turn off 60 FPS and cheats for this game, then start it again. Online, everyone plays the original game.");
+    gui_toast(ACE_ONLINE_REFUSED_HEAD, ACE_ONLINE_REFUSED_TEXT);
 }
 
 #ifndef __3DS__
