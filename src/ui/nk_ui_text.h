@@ -1030,6 +1030,7 @@ NkUiTextBackend nk_ui_text_fixed(void);
 #define NK_UI_EN_SETTINGS_PSP_FONTS_FAILED_WRITE "Couldn't save the fonts. Check that this device has free space and that Nakagawa can write to its data folder, then try again."
 #define NK_UI_EN_SETTINGS_PSP_FONTS_FAILED_READ "Couldn't read the selected disc image. Check that it's still where you added it, then try again."
 #define NK_UI_EN_SETTINGS_PSP_FONTS_FAILED_IMPORTED "Nothing was changed. Your imported fonts differ from this disc's. To use this disc's fonts, select Remove imported fonts, then try again."
+#define NK_UI_EN_SETTINGS_PSP_FONTS_FAILED_IMPORTED_READ "Nothing was changed. Your imported fonts couldn't be read. Try again. If it keeps happening, report it with the reason below."
 #define NK_UI_EN_SETTINGS_PSP_FONTS_FAILED_FIRMWARE "Nothing was changed. Fonts saved by an earlier import differ from this disc's. Use the disc you used before, or report it with the reason below."
 #define NK_UI_EN_SETTINGS_PSP_FONTS_FAILED_MEMORY "Nakagawa ran out of memory. Close other apps and try again."
 #define NK_UI_EN_SETTINGS_PSP_FONTS_FAILED_DISC "Couldn't get fonts from this disc. Select another of your game discs and try again."

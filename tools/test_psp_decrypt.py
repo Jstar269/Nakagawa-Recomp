@@ -3200,6 +3200,49 @@ class TestPsarFontReadAndPublishBoundaries(unittest.TestCase):
                 self.assertFalse(self.data.exists())
         self.assertEqual(self.run_disc(image).returncode, 0)
 
+    def test_an_unreadable_cache_is_not_called_a_conflict(self):
+        pgfs = psar_pgfs()
+        first, _ = synthetic_psar(psar_font_entries({"ltn0.pgf": pgfs["ltn0.pgf"]}))
+        second, _ = synthetic_psar(psar_font_entries({"ltn1.pgf": pgfs["ltn1.pgf"]}), version=b"2.99")
+        self.assertEqual(self.run_pbp(wrap_psar(first)).returncode, 0)
+        cache = self.data / "fonts" / "v2"
+        prior = {p.name: p.read_bytes() for p in cache.iterdir()}
+        refusals = {
+            "cache-open": "PSAR_FONT_CACHE_UNREADABLE: Could not read your imported fonts\n",
+            "cache-read": "PSAR_FONT_CACHE_UNREADABLE: Could not read your imported fonts\n",
+            "cache-copy": "PSAR_FONT_WRITE_FAILED: Could not stage your imported fonts\n",
+        }
+
+        def check(expected, **env):
+            run = self.run_pbp(wrap_psar(second), **env)
+            self.assertEqual(run.returncode, 1, run.stderr)
+            self.assertIn(expected, run.stderr)
+            self.assertFalse((self.data / "firmware" / "2.99").exists())
+            self.assertEqual(list(self.data.glob(".psar-fonts-*")), [])
+
+        # With the writer lock file there, and without it (the check before the lock is made).
+        for lock in (True, False):
+            if not lock:
+                (cache / ".font-cache.lock").unlink()
+                prior.pop(".font-cache.lock")
+            for point, expected in refusals.items():
+                with self.subTest(point=point, lock=lock):
+                    check(expected, NK_PSAR_FAIL=point)
+                    self.assertEqual({p.name: p.read_bytes() for p in cache.iterdir()}, prior)
+        # The same through the file system, where permission bits stop this user.
+        if os.name != "nt" and os.geteuid() != 0:
+            for name in ("manifest.json", "ltn0.pgf"):
+                with self.subTest(unreadable=name):
+                    (cache / name).chmod(0)
+                    try:
+                        check(refusals["cache-open"])
+                    finally:
+                        (cache / name).chmod(0o600)
+        # Read again, the cache takes the new font beside the old one.
+        self.assertEqual(self.run_pbp(wrap_psar(second)).returncode, 0)
+        self.assertEqual((cache / "ltn0.pgf").read_bytes(), pgfs["ltn0.pgf"])
+        self.assertEqual((cache / "ltn1.pgf").read_bytes(), pgfs["ltn1.pgf"])
+
     def test_failures_before_commit_restore_the_old_cache(self):
         pgfs = psar_pgfs()
         first, _ = synthetic_psar(psar_font_entries({"ltn0.pgf": pgfs["ltn0.pgf"]}))
