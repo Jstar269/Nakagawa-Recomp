@@ -3731,7 +3731,12 @@ static bool python_candidate_runs_required_version(const char *executable_path,
     const char *probe = only_315 ? probe_315 : probe_314_or_315;
     NkProcessHandle process;
     char log_path[NK_MAX_PATH];
-    const char *argv[] = { executable_path, "-c", probe, NULL };
+    /* -I: -c alone looks for modules in the current folder first, so a sysconfig.py there would run.
+     * Not on Android, where the app's own Python finds its library through PYTHONHOME, which -I
+     * ignores. */
+    const char *isolated[] = { executable_path, "-I", "-c", probe, NULL };
+    const char *plain[] = { executable_path, "-c", probe, NULL };
+    const char *const *argv = nk_platform_host_kind() == NK_HOST_ANDROID ? plain : isolated;
     if (!executable_path || !executable_path[0] ||
         !package_builder_developer_log_path(log_path, sizeof(log_path)) ||
         !nk_platform_spawn_tool(executable_path, argv, NULL, NULL,

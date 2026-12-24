@@ -1268,6 +1268,14 @@ static int run_python_probe_stub(int argc, char *argv[]) {
         fprintf(log, "%s\n", argv[0]);
         fclose(log);
     }
+    /* The probe must run isolated, or a module beside the player would run with it; the app's own
+     * Python on Android needs PYTHONHOME, which isolation ignores. */
+#if !defined(__ANDROID__)
+    if (argc < 2 || strcmp(argv[1], "-I") != 0) return 97;
+    argv[1] = argv[0];
+    argc--;
+    argv++;
+#endif
     if (argc != 3 || strcmp(argv[1], "-c") != 0) return 97;
     bool is_315_probe = strcmp(argv[2], probe_315) == 0;
     if (!is_315_probe && strcmp(argv[2], probe_314_or_315) != 0) return 97;
@@ -5367,7 +5375,8 @@ int main(int argc, char *argv[]) {
     if (argc > 2 && strcmp(argv[1], "--build-speed-probe") == 0) {
         return run_build_speed_probe(argc, argv);
     }
-    if (argc == 3 && strcmp(argv[1], "-c") == 0) return run_python_probe_stub(argc, argv);
+    if ((argc == 3 && strcmp(argv[1], "-c") == 0) || (argc == 4 && strcmp(argv[2], "-c") == 0))
+        return run_python_probe_stub(argc, argv);
     s_self_executable = argv[0];
     /* Child of test_build_path_leads_with_ucrt64: stands in for python and reports
      * the PATH package_builder_start gave it (argv[1] is the cli_path slot). */

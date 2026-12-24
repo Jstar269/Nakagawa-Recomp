@@ -33176,6 +33176,17 @@ int main(int argc, char **argv) {
     if (argc > 1 && strcmp(argv[1], "--image") == 0) {
         return repeat_launch_child_mode();
     }
+#if !defined(__ANDROID__)
+    /* The version probe runs isolated; an unisolated one is answered as the wrong version below. */
+    bool isolated = argc == 4 && strcmp(argv[1], "-I") == 0 && strcmp(argv[2], "-c") == 0;
+    if (isolated) {
+        argv[1] = argv[0];
+        argc--;
+        argv++;
+    }
+#else
+    bool isolated = true;
+#endif
     if (argc == 3 && strcmp(argv[1], "-c") == 0) {
         /* A test that must prove this "Python" is never started names a file to count starts. */
         const char *record = getenv("NAKAGAWA_TEST_PYTHON_STUB_RECORD");
@@ -33198,8 +33209,8 @@ int main(int argc, char **argv) {
             "import sys, sysconfig; sys.exit(sys.implementation.name != 'cpython' or "
             "sysconfig.get_platform().startswith('mingw') or "
             "sys.version_info[:2] != (3, 15))";
-        return strcmp(argv[2], python_probe) == 0 ||
-               strcmp(argv[2], python_probe_315) == 0 ? 0 : 94;
+        return isolated && (strcmp(argv[2], python_probe) == 0 ||
+                            strcmp(argv[2], python_probe_315) == 0) ? 0 : 94;
     }
     if (argc >= 3 && strcmp(argv[2], "build-package") == 0) {
         return player_state_package_builder_child(argc, argv);
