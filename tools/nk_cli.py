@@ -4340,6 +4340,8 @@ def _package_codegen(st):
         st.target_dir,
         st.target_valid,
     )
+    if module_dir is not None and _is_android_export_package(target_dir):
+        _report_long_module_names(module_dir, target_dir.name, reporter)
     aot_stage_dir = getattr(args, "aot_stage_dir", None)
     reuse_source = None
     native_only = False
@@ -4904,7 +4906,9 @@ def _is_valid_android_file_entry_name(name: str, disc_id: str) -> bool:
 
     packages/<DISC>/<rel> or title-input-identities/<DISC>/<rel>: 1 to 8 components of
     1 to 64 characters from A-Za-z0-9._+=-, none starting with a dot. The C reader
-    (nk_title_manifest_unpack_android_file) applies the same rule.
+    (nk_title_manifest_unpack_android_file) applies the same rule. A guest module name may
+    be longer (title_manifest.FILENAME_RE): _report_long_module_names says so before the
+    build. The limit stays, because an older app would call such a file damaged.
     """
     if not name.isascii() or not 1 <= len(name) <= ANDROID_FILE_MAX_NAME:
         return False
@@ -4916,6 +4920,19 @@ def _is_valid_android_file_entry_name(name: str, disc_id: str) -> bool:
         return False
     return all(len(part) <= ANDROID_FILE_MAX_COMPONENT and ANDROID_FILE_COMPONENT.fullmatch(part)
                for part in relative)
+
+
+def _report_long_module_names(module_dir: Path, disc_id: str, reporter: Any) -> None:
+    """Name each guest module whose name is too long for the exported file (#5581)."""
+    for name in sorted(path.name for path in module_dir.iterdir() if path.is_file()):
+        if len(name) <= ANDROID_FILE_MAX_COMPONENT:
+            continue
+        line = (f"ANDROID_FILE_SKIPPED: the module name {name} has {len(name)} characters, and the "
+                f"exported file allows {ANDROID_FILE_MAX_COMPONENT}. This build makes the two folders, "
+                f"but not {disc_id}{ANDROID_FILE_SUFFIX}.")
+        if not reporter.is_json_stdout:
+            print(line)
+        reporter.log(line)
 
 
 def write_android_file(export_root: Path, disc_id: str) -> Path:

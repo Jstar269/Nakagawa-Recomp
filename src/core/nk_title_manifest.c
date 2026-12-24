@@ -7265,7 +7265,8 @@ static bool bundle_component_ok(const char *text, size_t length) {
 
 /* packages/<DISC>/<rel> or title-input-identities/<DISC>/<rel>; <rel> is 1 to 8 components of
  * 1 to 64 characters from A-Za-z0-9._+=-, none starting with a dot. The writer
- * (tools/nk_cli.py, _is_valid_android_file_entry_name) applies the same rule. */
+ * (tools/nk_cli.py, _is_valid_android_file_entry_name) applies the same rule. A module name may
+ * be longer (is_valid_filename); the build then says that it makes no exported file. */
 static bool bundle_name_ok(const char *name, size_t length, const char *disc) {
     static const char *const folders[] = {"packages/", "title-input-identities/"};
     if (length == 0u || length > BUNDLE_MAX_NAME || memchr(name, '\0', length) != NULL) return false;

@@ -7002,6 +7002,56 @@ static void bundle_test_expect_unpacked(const char *file, const char *inbox, con
     assert(nk_title_manifest_inspect_inbox(inbox, "TEST00042") == NK_INBOX_READY);
 }
 
+/* The length borders of a name, the same as the writer's: test_name_length_borders in
+   tools/test_android_build.py. A module name in a title manifest may be longer (#5581). */
+static void test_android_exported_file_name_lengths(void) {
+    static const struct { const char *folder; size_t length; bool allowed; } cases[] = {
+        {"modules/", 64, true}, {"modules/", 65, false}, {"modules/", 128, false}, {"modules/", 129, false},
+        /* 19 + 65 + 65 + 51 = 200 characters for the whole name, then 201. */
+        {"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/"
+         "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/", 51, true},
+        {"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/"
+         "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/", 52, false},
+    };
+    char root[NK_MAX_PATH], inbox[NK_MAX_PATH + 32], file[NK_MAX_PATH + 32], path[NK_MAX_PATH + 512];
+    assert(nk_platform_get_path(NK_PATH_CACHE, root, sizeof(root)));
+    snprintf(inbox, sizeof(inbox), "%s/exported-name-inbox", root);
+    snprintf(file, sizeof(file), "%s/exported-name.nkandroid", root);
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        char last[130], name[256];
+        memset(last, 'm', cases[i].length);
+        last[cases[i].length] = '\0';
+        int n = snprintf(name, sizeof(name), "packages/TEST00042/%s%s", cases[i].folder, last);
+        assert(n > 0 && (size_t)n < sizeof(name));
+        assert(cases[i].length != 51 || n == 200);
+        assert(nk_platform_remove_tree(inbox, NULL));
+        assert(nk_platform_mkdir_p_private(inbox));
+        if (!cases[i].allowed) {
+            bundle_test_refused_names(inbox, file, name);
+            continue;
+        }
+        BundleTestFile files[] = {
+            {"packages/TEST00042/completion-manifest.json", "{}"},
+            {name, "x"},
+            {"title-input-identities/TEST00042/title-input-identity.json", "{}"},
+        };
+        if (strcmp(files[1].name, files[0].name) < 0) {
+            BundleTestFile swap = files[0];
+            files[0] = files[1];
+            files[1] = swap;
+        }
+        size_t size;
+        uint8_t *buf = bundle_test_build(files, 3, "TEST00042", &size);
+        bundle_test_expect_unpacked(file, inbox, buf, size);
+        free(buf);
+        snprintf(path, sizeof(path), "%s/%s", inbox, name);
+        assert(nk_platform_file_exists(path));
+    }
+    assert(nk_platform_remove_tree(inbox, NULL));
+    (void)nk_remove_utf8(file);
+    puts("[PLAYER_STATE_TEST] Android exported file name lengths PASS");
+}
+
 static void test_android_exported_file_unpacks_and_refuses(void) {
     char root[NK_MAX_PATH], inbox[NK_MAX_PATH + 32], file[NK_MAX_PATH + 32], path[NK_MAX_PATH + 128];
     char error[256];
@@ -33256,6 +33306,7 @@ int main(int argc, char **argv) {
 #if defined(NK_TITLE_MANIFEST_TEST_SEAMS)
         test_android_exported_file_gets_past_unusable_folders();
 #endif
+        test_android_exported_file_name_lengths();
         test_android_exported_file_unpacks_and_refuses();
         test_android_package_import_validates_before_publish();
         test_android_inbox_reads_the_staged_package();
@@ -33422,6 +33473,7 @@ int main(int argc, char **argv) {
 #if defined(NK_TITLE_MANIFEST_TEST_SEAMS)
     test_android_exported_file_gets_past_unusable_folders();
 #endif
+    test_android_exported_file_name_lengths();
     test_android_exported_file_unpacks_and_refuses();
     test_android_package_import_validates_before_publish();
     test_android_generic_package_uses_its_build_manifest();
