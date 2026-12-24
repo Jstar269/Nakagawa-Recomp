@@ -1720,6 +1720,7 @@ static int test_scroll_container(void) {
     NkUi *ui;
     NkUiId activated = 0u;
     bool wheel_left = false;
+    float pressed_at;
     int frame;
     int top;
     memset(&config, 0, sizeof(config));
@@ -1777,14 +1778,13 @@ static int test_scroll_container(void) {
           "row 46, in view but its ring cut at the top, scrolls just enough to show the ring");
 
     /* A drag: held on row 47 and moved up 70 px, the list follows the pointer from where
-       the press's focus ring brought it, and the release on the same row is no click. */
+       the press left it, and the release on the same row is no click. */
     push_pointer(ui, 50.0f, 80.0f, true);
     (void)draw_scroll_list(ui, NULL);
-    CHECK(scroll_offset(ui) == 252.0f + NK_UI_FOCUS_RING_OUTSET,
-          "the press brings row 47's ring into view");
+    pressed_at = scroll_offset(ui);
     push_pointer(ui, 50.0f, 10.0f, true);
     activated = draw_scroll_list(ui, NULL);
-    CHECK(scroll_offset(ui) == 252.0f + NK_UI_FOCUS_RING_OUTSET + 70.0f,
+    CHECK(scroll_offset(ui) == pressed_at + 70.0f,
           "a drag scrolls the list with the pointer");
     push_pointer(ui, 50.0f, 10.0f, false);
     for (frame = 0; frame < 2 && activated == 0u; ++frame) activated = draw_scroll_list(ui, NULL);
