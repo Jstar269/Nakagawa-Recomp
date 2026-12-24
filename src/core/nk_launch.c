@@ -2340,22 +2340,21 @@ static NkMemstickSharedResult launch_stick_copy_refused(NkLaunchSession *session
     return NK_MEMSTICK_SHARED_REFUSED;
 }
 
-/* The frozen plan's copy, one group at a time, with the step callback before each group and once
-   after the last, then the promotion. When `restart` is given and the first check of this copy finds the old folders no
-   longer as the plan froze them, it asks for one restart instead of refusing. */
-static NkMemstickSharedResult launch_stick_copy(NkLaunchSession *session,
-                                                const NkMemstickPaths *paths, bool *restart) {
+/* Copy one group at a time, with the step callback before each group and once after the last.
+   `run` remembers what it has verified, so a step reads only the save it copies (#3511). */
+static NkMemstickSharedResult launch_stick_copy_groups(NkLaunchSession *session,
+                                                       const NkMemstickPaths *paths,
+                                                       NkMemstickMoveRun *run, bool *restart) {
     for (bool first = true;; first = false) {
         size_t done = 0u, total = 0u;
-        (void)nk_memstick_savedata_move_progress(paths->saves, &done, &total);
+        nk_memstick_savedata_move_run_progress(run, &done, &total);
         if (session->stick_move_step &&
             !session->stick_move_step(session->stick_move_context, done, total)) {
             snprintf(session->last_error, sizeof(session->last_error), "SAVES_MOVE_CANCELLED");
             return NK_MEMSTICK_SHARED_REFUSED;
         }
         bool complete = false;
-        NkMemstickCollisionResult result = nk_memstick_savedata_move_resume(paths->saves, 1u,
-                                                                            &complete);
+        NkMemstickCollisionResult result = nk_memstick_savedata_move_run_step(run, 1u, &complete);
         if (result == NK_MEMSTICK_COLLISION_SOURCE_CHANGING ||
             result == NK_MEMSTICK_COLLISION_SOURCE_UNREADABLE) {
             if (first && restart) {
@@ -2372,16 +2371,33 @@ static NkMemstickSharedResult launch_stick_copy(NkLaunchSession *session,
         if (complete) {
             /* A Cancel pressed while the last group copied is honoured here, before the
                promotion: the copy stays logged as done and the next start promotes it. */
-            (void)nk_memstick_savedata_move_progress(paths->saves, &done, &total);
+            nk_memstick_savedata_move_run_progress(run, &done, &total);
             if (session->stick_move_step &&
                 !session->stick_move_step(session->stick_move_context, done, total)) {
                 snprintf(session->last_error, sizeof(session->last_error),
                          "SAVES_MOVE_CANCELLED");
                 return NK_MEMSTICK_SHARED_REFUSED;
             }
-            break;
+            return NK_MEMSTICK_SHARED_READY;
         }
     }
+}
+
+/* The frozen plan's copy, then the promotion. When `restart` is given and the first check of
+   this copy finds the old folders no longer as the plan froze them, it asks for one restart
+   instead of refusing. */
+static NkMemstickSharedResult launch_stick_copy(NkLaunchSession *session,
+                                                const NkMemstickPaths *paths, bool *restart) {
+    NkMemstickMoveRun *run = NULL;
+    NkMemstickCollisionResult opened = nk_memstick_savedata_move_run_open(paths->saves, &run);
+    if (opened != NK_MEMSTICK_COLLISION_COPIED) {
+        snprintf(session->last_error, sizeof(session->last_error), "SAVES_NOT_MOVED: %s",
+                 launch_stick_copy_code(opened));
+        return NK_MEMSTICK_SHARED_REFUSED;
+    }
+    NkMemstickSharedResult copied = launch_stick_copy_groups(session, paths, run, restart);
+    nk_memstick_savedata_move_run_close(run);
+    if (copied != NK_MEMSTICK_SHARED_READY) return copied;
     NkMemstickSharedResult promoted = nk_memstick_prepare_shared(
         paths->saves, NULL, launch_stick_written_by(session), session->last_error,
         sizeof(session->last_error));

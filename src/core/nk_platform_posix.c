@@ -480,7 +480,11 @@ bool nk_platform_list_dir_report_skipped(const char *dir, NkDirEntryFn fn,
     return skipped_name && posix_list_dir(dir, fn, ctx, NULL, skipped_name);
 }
 
-/* The lstat the listing makes for each entry also gives its size and identity. */
+static uint64_t listing_stamp(const struct timespec *at) {
+    return (uint64_t)at->tv_sec * 1000000000u + (uint64_t)at->tv_nsec;
+}
+
+/* The lstat the listing makes for each entry also gives its size, identity and times. */
 bool nk_platform_list_dir_sized(const char *dir, NkDirSizedFn fn, NkDirFileFn skipped_name,
                                 void *ctx) {
     if (!dir || !*dir || !fn || !skipped_name) return false;
@@ -508,6 +512,13 @@ bool nk_platform_list_dir_sized(const char *dir, NkDirSizedFn fn, NkDirFileFn sk
             entry.volume = (uint64_t)st.st_dev;
             entry.id_low = (uint64_t)st.st_ino;
             entry.links = st.st_nlink > UINT32_MAX ? UINT32_MAX : (uint32_t)st.st_nlink;
+#if defined(__APPLE__)
+            entry.written = listing_stamp(&st.st_mtimespec);
+            entry.changed = listing_stamp(&st.st_ctimespec);
+#else
+            entry.written = listing_stamp(&st.st_mtim);
+            entry.changed = listing_stamp(&st.st_ctim);
+#endif
         } else if (sized && S_ISDIR(st.st_mode)) {
             entry.kind = NK_DIR_ENTRY_DIR;
         } else if (sized && S_ISLNK(st.st_mode)) {

@@ -1511,6 +1511,15 @@ static int unit_compare_times(NkFileWriteTime a, NkFileWriteTime b) {
     return 0;
 }
 
+#if defined(NK_SAVES_TEST_SEAMS)
+static uint64_t s_test_payload_bytes;
+uint64_t nk_memstick_test_take_payload_bytes(void) {
+    const uint64_t bytes = s_test_payload_bytes;
+    s_test_payload_bytes = 0u;
+    return bytes;
+}
+#endif
+
 /* Hash the bytes actually read, also writing them when we're building an unpublished copy. The
    copy keeps the source's write time: a game shows it as the save's date and opens its list on
    the newest one (#5559). Where the file system takes no such time, only the date is lost. */
@@ -1528,6 +1537,9 @@ static bool unit_file_digest(const char *path, const char *copy, uint8_t digest[
     unsigned char buffer[8192];
     while (ok) {
         size_t count = fread(buffer, 1u, sizeof(buffer), source);
+#if defined(NK_SAVES_TEST_SEAMS)
+        s_test_payload_bytes += count;
+#endif
         nk_sha256_update(&hash, buffer, count);
         if (target && fwrite(buffer, 1u, count, target) != count) ok = false;
         if (count < sizeof(buffer)) break;
@@ -2458,7 +2470,8 @@ static size_t move_group_end(const NkMemstickSavePlan *plan, size_t first) {
     return end;
 }
 
-static bool move_known_source(const NkMemstickSavePlan *plan, const char *slot) {
+static const NkMemstickPlanSource *move_find_source(const NkMemstickSavePlan *plan,
+                                                    const char *slot) {
     size_t low = 0u, high = plan->source_count;
     while (low < high) {
         size_t i = low + (high - low) / 2u;
@@ -2466,9 +2479,15 @@ static bool move_known_source(const NkMemstickSavePlan *plan, const char *slot) 
         int order = ascii_compare_ignoring_case(slot, source->slot);
         if (order < 0) high = i;
         else if (order > 0) low = i + 1u;
-        else return !strcmp(slot, source->slot) && source->status == NK_MEMSTICK_PLAN_SOURCE_READABLE;
+        else return source;
     }
-    return false;
+    return NULL;
+}
+
+static bool move_known_source(const NkMemstickSavePlan *plan, const char *slot) {
+    const NkMemstickPlanSource *source = move_find_source(plan, slot);
+    return source && !strcmp(slot, source->slot) &&
+           source->status == NK_MEMSTICK_PLAN_SOURCE_READABLE;
 }
 
 static bool move_valid_relative_parent(const char *parent) {
@@ -2937,18 +2956,18 @@ NkMemstickCollisionResult nk_memstick_savedata_move_begin(const char *saves_root
     return result;
 }
 
-static NkMemstickCollisionResult move_resume_plan(const NkMemstickPaths *paths,
-                                                    const NkMemstickSavePlan *plan,
-                                                    const char *directory,
-                                                    const char *hash,
-                                                    size_t max_groups, bool *complete) {
+static NkMemstickCollisionResult move_load_progress(const char *directory, const char *hash,
+                                                     const NkMemstickSavePlan *plan, size_t *next) {
     char checkpoint[NK_MAX_PATH];
-    if (!layout_join(directory, SAVEDATA_MOVE_PROGRESS, checkpoint))
-        return NK_MEMSTICK_COLLISION_IO;
-    size_t next;
-    NkMemstickCollisionResult result = move_read_progress(checkpoint, hash, plan, &next);
-    if (result != NK_MEMSTICK_COLLISION_COPIED) return result;
-    result = move_match_inventory(paths, plan);
+    return layout_join(directory, SAVEDATA_MOVE_PROGRESS, checkpoint)
+        ? move_read_progress(checkpoint, hash, plan, next) : NK_MEMSTICK_COLLISION_IO;
+}
+
+/* Read every old folder, and every copy the log counts as done, against the plan. */
+static NkMemstickCollisionResult move_verify_resumed(const NkMemstickPaths *paths,
+                                                      const NkMemstickSavePlan *plan,
+                                                      const char *directory, size_t next) {
+    NkMemstickCollisionResult result = move_match_inventory(paths, plan);
     if (result != NK_MEMSTICK_COLLISION_COPIED) return result;
     for (size_t i = 0; i < next; ++i) {
         const NkMemstickPlanUnit *unit = &plan->units[i];
@@ -2960,18 +2979,44 @@ static NkMemstickCollisionResult move_resume_plan(const NkMemstickPaths *paths,
     if (!nk_platform_sync_dir(paths->saves) || !nk_platform_sync_dir(paths->migration) ||
         !nk_platform_sync_dir(directory))
         return NK_MEMSTICK_COLLISION_IO;
+    return NK_MEMSTICK_COLLISION_COPIED;
+}
+
+/* Copy up to max_groups groups from *next on, each committed to the log before the next. */
+static NkMemstickCollisionResult move_copy_groups(const NkMemstickPaths *paths,
+                                                   const NkMemstickSavePlan *plan,
+                                                   const char *directory, const char *hash,
+                                                   size_t max_groups, size_t *next) {
+    char checkpoint[NK_MAX_PATH];
+    if (!layout_join(directory, SAVEDATA_MOVE_PROGRESS, checkpoint))
+        return NK_MEMSTICK_COLLISION_IO;
     size_t groups = 0u;
-    while (next < plan->unit_count && (!max_groups || groups < max_groups)) {
-        result = nk_memstick_replay_savedata(paths->saves, plan, next);
+    while (*next < plan->unit_count && (!max_groups || groups < max_groups)) {
+        NkMemstickCollisionResult result = nk_memstick_replay_savedata(paths->saves, plan, *next);
         if (result != NK_MEMSTICK_COLLISION_COPIED) return result;
-        next = move_group_end(plan, next);
+        const size_t end = move_group_end(plan, *next);
         ++groups;
-        LayoutText text = move_format_progress(hash, next);
+        LayoutText text = move_format_progress(hash, end);
         result = move_write(directory, checkpoint, &text, true);
         free(text.bytes);
         if (result != NK_MEMSTICK_COLLISION_COPIED) return result;
+        *next = end;
     }
-    if (next == plan->unit_count) {
+    return NK_MEMSTICK_COLLISION_COPIED;
+}
+
+static NkMemstickCollisionResult move_resume_plan(const NkMemstickPaths *paths,
+                                                    const NkMemstickSavePlan *plan,
+                                                    const char *directory,
+                                                    const char *hash,
+                                                    size_t max_groups, bool *complete) {
+    size_t next;
+    NkMemstickCollisionResult result = move_load_progress(directory, hash, plan, &next);
+    if (result == NK_MEMSTICK_COLLISION_COPIED)
+        result = move_verify_resumed(paths, plan, directory, next);
+    if (result == NK_MEMSTICK_COLLISION_COPIED)
+        result = move_copy_groups(paths, plan, directory, hash, max_groups, &next);
+    if (result == NK_MEMSTICK_COLLISION_COPIED && next == plan->unit_count) {
         result = move_match_inventory(paths, plan);
         if (result == NK_MEMSTICK_COLLISION_COPIED) *complete = true;
     }
@@ -3020,6 +3065,153 @@ NkMemstickCollisionResult nk_memstick_savedata_move_resume(const char *saves_roo
     if (result == NK_MEMSTICK_COLLISION_COPIED)
         result = move_resume_plan(&paths, &plan, directory, hash, max_groups, complete);
     nk_memstick_save_plan_free(&plan);
+    return result;
+}
+
+struct NkMemstickMoveRun {
+    NkMemstickPaths paths;
+    NkMemstickSavePlan plan;
+    char directory[NK_MAX_PATH];
+    char hash[65];
+    size_t next;
+    bool verified; /* this run has read every old folder and every copy counted in next */
+    /* What the old folders look like without reading a file: the names in <saves>, and every
+       name, size, identity and time in the plan's old folders. Only a hint that they changed:
+       the promotion reads every byte again. */
+    bool stamped;
+    uint64_t stamp;
+    size_t look_at; /* the row from which the next step looks at all old folders again */
+};
+
+/* How often one run looks at all old folders: at every step for a few dozen saves, and no more
+   often than this for hundreds, so that the looks grow with the saves too. */
+#define MOVE_RUN_LOOKS 32u
+
+typedef struct {
+    const NkMemstickSavePlan *plan;
+    uint64_t sum; /* of one hash an entry, so the order of a listing does not matter */
+    char path[NK_MAX_PATH];
+    size_t root_length;
+    bool ok;
+} MoveStampWalk;
+
+/* FNV-1a. */
+static uint64_t move_stamp_mix(uint64_t hash, const void *bytes, size_t length) {
+    const unsigned char *at = bytes;
+    for (size_t i = 0; i < length; ++i) hash = (hash ^ at[i]) * UINT64_C(0x100000001b3);
+    return hash;
+}
+
+static void move_stamp_add(MoveStampWalk *walk, const char *name, char type,
+                           const NkDirSizedEntry *file) {
+    const char *folder = walk->path + walk->root_length;
+    uint64_t hash = move_stamp_mix(UINT64_C(0xcbf29ce484222325), folder, strlen(folder) + 1u);
+    hash = move_stamp_mix(hash, name, strlen(name) + 1u);
+    hash = move_stamp_mix(hash, &type, 1u);
+    if (file) {
+        const uint64_t facts[] = {file->bytes,  file->volume,  file->id_high,
+                                  file->id_low, file->written, file->changed};
+        hash = move_stamp_mix(hash, facts, sizeof(facts));
+    }
+    walk->sum += hash;
+}
+
+static bool move_stamp_skipped(const char *name, void *opaque) {
+    MoveStampWalk *walk = opaque;
+    if (walk->path[walk->root_length] || !nk_memstick_layout_is_reserved_name(name))
+        move_stamp_add(walk, name, 's', NULL);
+    return true;
+}
+
+static bool move_stamp_entry(const NkDirSizedEntry *entry, void *opaque) {
+    MoveStampWalk *walk = opaque;
+    if (entry->kind == NK_DIR_ENTRY_LINK) return move_stamp_skipped(entry->name, walk);
+    const bool top = !walk->path[walk->root_length];
+    /* The move's own folders and records change with every step. */
+    if (top && nk_memstick_layout_is_reserved_name(entry->name)) return true;
+    const bool folder = entry->kind == NK_DIR_ENTRY_DIR;
+    /* Directly in <saves> only the names matter: a new one can be an old folder. */
+    move_stamp_add(walk, entry->name, folder ? 'd' : 'f', folder || top ? NULL : entry);
+    if (!folder || (top && !move_find_source(walk->plan, entry->name))) return true;
+    char child[NK_MAX_PATH];
+    const size_t length = strlen(walk->path);
+    walk->ok = layout_join(walk->path, entry->name, child);
+    if (walk->ok) {
+        memcpy(walk->path, child, strlen(child) + 1u);
+        walk->ok = nk_platform_list_dir_sized(walk->path, move_stamp_entry, move_stamp_skipped,
+                                              walk) && walk->ok;
+        walk->path[length] = '\0';
+    }
+    return walk->ok;
+}
+
+static bool move_take_stamp(const NkMemstickMoveRun *run, uint64_t *stamp) {
+    MoveStampWalk walk = {.plan = &run->plan, .root_length = strlen(run->paths.saves), .ok = true};
+    memcpy(walk.path, run->paths.saves, walk.root_length + 1u);
+    const bool listed = nk_platform_list_dir_sized(walk.path, move_stamp_entry,
+                                                   move_stamp_skipped, &walk);
+    *stamp = walk.sum;
+    return listed && walk.ok;
+}
+
+/* The old folders still look as they did before this run last read them. When they don't, or
+   can't be listed, they are read again, and that decides. The stamp is taken before the read, so
+   a change during it shows at the next step. */
+static NkMemstickCollisionResult move_run_sources(NkMemstickMoveRun *run) {
+    run->look_at = run->next + run->plan.unit_count / MOVE_RUN_LOOKS;
+    uint64_t now;
+    const bool stamped = move_take_stamp(run, &now);
+    if (stamped && run->stamped && now == run->stamp)
+        return NK_MEMSTICK_COLLISION_COPIED;
+    NkMemstickCollisionResult result = move_match_inventory(&run->paths, &run->plan);
+    run->stamp = now;
+    run->stamped = stamped && result == NK_MEMSTICK_COLLISION_COPIED;
+    return result;
+}
+
+NkMemstickCollisionResult nk_memstick_savedata_move_run_open(const char *saves_root,
+                                                             NkMemstickMoveRun **out) {
+    if (!out) return NK_MEMSTICK_COLLISION_INVALID;
+    *out = NULL;
+    NkMemstickMoveRun *run = calloc(1u, sizeof(*run));
+    if (!run) return NK_MEMSTICK_COLLISION_IO;
+    NkMemstickCollisionResult result = unit_open_move(saves_root, &run->paths)
+        ? move_load_plan(&run->paths, run->directory, &run->plan, run->hash)
+        : NK_MEMSTICK_COLLISION_LAYOUT_BLOCKED;
+    if (result == NK_MEMSTICK_COLLISION_COPIED)
+        result = move_load_progress(run->directory, run->hash, &run->plan, &run->next);
+    if (result == NK_MEMSTICK_COLLISION_COPIED) *out = run;
+    else nk_memstick_savedata_move_run_close(run);
+    return result;
+}
+
+void nk_memstick_savedata_move_run_close(NkMemstickMoveRun *run) {
+    if (!run) return;
+    nk_memstick_save_plan_free(&run->plan);
+    free(run);
+}
+
+NkMemstickCollisionResult nk_memstick_savedata_move_run_step(NkMemstickMoveRun *run,
+                                                             size_t max_groups, bool *complete) {
+    if (!run || !complete) return NK_MEMSTICK_COLLISION_INVALID;
+    *complete = false;
+    NkMemstickCollisionResult result;
+    if (run->verified) {
+        result = run->next >= run->look_at ? move_run_sources(run)
+                                           : NK_MEMSTICK_COLLISION_COPIED;
+    } else {
+        run->look_at = 0u;
+        run->stamped = move_take_stamp(run, &run->stamp);
+        result = move_verify_resumed(&run->paths, &run->plan, run->directory, run->next);
+    }
+    if (result == NK_MEMSTICK_COLLISION_COPIED)
+        result = move_copy_groups(&run->paths, &run->plan, run->directory, run->hash, max_groups,
+                                  &run->next);
+    if (result == NK_MEMSTICK_COLLISION_COPIED && run->next == run->plan.unit_count) {
+        result = move_run_sources(run);
+        *complete = result == NK_MEMSTICK_COLLISION_COPIED;
+    }
+    run->verified = result == NK_MEMSTICK_COLLISION_COPIED;
     return result;
 }
 
@@ -3304,12 +3496,28 @@ NkMemstickSharedResult nk_memstick_open_shared(const char *saves_root,
     return shared_prepare(saves_root, initial, written_by, false, err, err_size);
 }
 
+static void move_count_groups(const NkMemstickSavePlan *plan, size_t next, size_t *groups_done,
+                              size_t *groups_total) {
+    *groups_done = *groups_total = 0u;
+    for (size_t i = 0; i < plan->unit_count; ++i) {
+        if (plan->units[i].decision != NK_MEMSTICK_PLAN_STAGE) continue;
+        ++*groups_total;
+        if (i < next) ++*groups_done;
+    }
+}
+
+void nk_memstick_savedata_move_run_progress(const NkMemstickMoveRun *run, size_t *groups_done,
+                                            size_t *groups_total) {
+    if (run && groups_done && groups_total)
+        move_count_groups(&run->plan, run->next, groups_done, groups_total);
+}
+
 NkMemstickCollisionResult nk_memstick_savedata_move_progress(const char *saves_root,
                                                              size_t *groups_done,
                                                              size_t *groups_total) {
     if (!groups_done || !groups_total) return NK_MEMSTICK_COLLISION_INVALID;
     *groups_done = *groups_total = 0u;
-    char saves[NK_MAX_PATH], directory[NK_MAX_PATH], checkpoint[NK_MAX_PATH], hash[65];
+    char saves[NK_MAX_PATH], directory[NK_MAX_PATH], hash[65];
     NkMemstickPaths paths;
     if (!saves_root || !nk_platform_real_path(saves_root, saves, sizeof(saves)) ||
         !nk_memstick_layout_paths(saves, &paths))
@@ -3318,15 +3526,9 @@ NkMemstickCollisionResult nk_memstick_savedata_move_progress(const char *saves_r
     NkMemstickCollisionResult result = move_load_plan(&paths, directory, &plan, hash);
     size_t next = 0u;
     if (result == NK_MEMSTICK_COLLISION_COPIED)
-        result = layout_join(directory, SAVEDATA_MOVE_PROGRESS, checkpoint)
-            ? move_read_progress(checkpoint, hash, &plan, &next) : NK_MEMSTICK_COLLISION_IO;
-    if (result == NK_MEMSTICK_COLLISION_COPIED) {
-        for (size_t i = 0; i < plan.unit_count; ++i) {
-            if (plan.units[i].decision != NK_MEMSTICK_PLAN_STAGE) continue;
-            ++*groups_total;
-            if (i < next) ++*groups_done;
-        }
-    }
+        result = move_load_progress(directory, hash, &plan, &next);
+    if (result == NK_MEMSTICK_COLLISION_COPIED)
+        move_count_groups(&plan, next, groups_done, groups_total);
     nk_memstick_save_plan_free(&plan);
     return result;
 }

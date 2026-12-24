@@ -144,6 +144,9 @@ typedef struct {
     /* A file's number of names (hard links) on its volume: st_nlink on POSIX. 0 on
        Win32, whose listing does not carry it. */
     uint32_t links;
+    /* When a file was last written and last changed in any way, in the file system's own
+       units: only good for telling whether they differ from an earlier listing's. */
+    uint64_t written, changed;
 } NkDirSizedEntry;
 typedef bool (*NkDirSizedFn)(const NkDirSizedEntry *entry, void *ctx);
 /* nk_platform_list_dir_report_skipped for a walk that adds up sizes, with no call

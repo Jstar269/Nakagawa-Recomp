@@ -559,6 +559,8 @@ bool nk_platform_list_dir_sized(const char *dir, NkDirSizedFn fn, NkDirFileFn sk
                     name_bytes = info->FileNameLength;
                     tag = info->ReparsePointTag;
                     end = info->EndOfFile.QuadPart;
+                    entry.written = (uint64_t)info->LastWriteTime.QuadPart;
+                    entry.changed = (uint64_t)info->ChangeTime.QuadPart;
                     wide = info->FileName;
                     memcpy(&entry.id_low, info->FileId.Identifier, 8u);
                     memcpy(&entry.id_high, info->FileId.Identifier + 8, 8u);
@@ -570,6 +572,8 @@ bool nk_platform_list_dir_sized(const char *dir, NkDirSizedFn fn, NkDirFileFn sk
                     /* EaSize holds the reparse tag of a reparse point (MS-FSCC 2.4.17). */
                     tag = info->EaSize;
                     end = info->EndOfFile.QuadPart;
+                    entry.written = (uint64_t)info->LastWriteTime.QuadPart;
+                    entry.changed = (uint64_t)info->ChangeTime.QuadPart;
                     wide = info->FileName;
                     entry.id_low = (uint64_t)info->FileId.QuadPart;
                 }

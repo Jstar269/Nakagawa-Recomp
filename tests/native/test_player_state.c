@@ -31245,6 +31245,150 @@ static bool memstick_batch_step(void *context, size_t done, size_t total) {
 }
 #endif
 
+/* A change made between two steps of the move, at the callback's `call`th call (from 0). */
+typedef struct {
+    size_t call;
+    size_t calls;
+    const char *path;
+    const char *text;  /* written over the file; NULL only gives it another write time */
+    bool keep_time;    /* the file keeps the write time it had */
+} MemstickMeddle;
+
+static bool memstick_meddle_step(void *context, size_t done, size_t total) {
+    MemstickMeddle *meddle = context;
+    (void)done;
+    (void)total;
+    if (meddle->calls++ != meddle->call) return true;
+    NkFileWriteTime was;
+    FILE *file = nk_fopen_utf8(meddle->path, "rb");
+    assert(file && nk_platform_file_write_time(file, &was) && fclose(file) == 0);
+    if (meddle->text) write_text_file(meddle->path, meddle->text);
+    else was.seconds -= 86400;
+    if (meddle->keep_time || !meddle->text) {
+        file = nk_fopen_utf8(meddle->path, "rb+");
+        assert(file && nk_platform_set_file_write_time(file, was) && fclose(file) == 0);
+    }
+    return true;
+}
+
+/* #3511: one run of the move checks every old folder and copy once, and still notices what
+   changes under it. Groups go in the order LOOSE.BIN, SAVE01, SAVE02. */
+static void memstick_run_notices_changes(const NkGameEntry *game, const char *root,
+                                         const char *saves, const NkMemstickPaths *paths) {
+    char own[NK_MAX_PATH + 32], retired[NK_MAX_PATH + 32], file[NK_MAX_PATH + 160];
+    MemstickOldFile old[3];
+    NkLaunchSession session;
+    MemstickMeddle meddle;
+
+    /* A save already copied changes, with its size and write time kept: refused by name, and the
+       stick is not put in place. Before the last group a step sees it; after it, the promotion. */
+    for (size_t call = 1u; call <= 3u; call += 2u) {
+        memstick_restart_fresh(saves, game, own, retired, sizeof(own), old);
+        memstick_join(file, sizeof(file), retired, "LOOSE.BIN");
+        meddle = (MemstickMeddle){call, 0u, file, "RETIRED GAME'S LOOSE SAVE", true};
+        assert(strlen(meddle.text) == strlen("retired game's loose save"));
+        memstick_stock_prepare(&session, game, root);
+        session.stick_move_step = memstick_meddle_step;
+        session.stick_move_context = &meddle;
+        assert(nk_launch_start(&session) != NK_OK);
+        assert(strcmp(session.last_error, "SAVES_NOT_MOVED: MIGRATION_SOURCE_CHANGING") == 0);
+        assert(strcmp(session.stick_move_folders, "TEST01234") == 0);
+        assert(meddle.calls == call + 1u);
+        assert(nk_platform_path_missing(paths->stick) && !session.shared_stick_lock.held);
+    }
+
+    /* Only the write time differs: the bytes are read again, match, and the move goes on. */
+    memstick_restart_fresh(saves, game, own, retired, sizeof(own), old);
+    meddle = (MemstickMeddle){1u, 0u, file, NULL, false};
+    memstick_stock_prepare(&session, game, root);
+    session.stick_move_step = memstick_meddle_step;
+    session.stick_move_context = &meddle;
+    assert(nk_launch_start(&session) == NK_OK && !session.stick_move_restarted);
+    memstick_assert_ready(saves);
+    memstick_restart_end(&session, paths);
+
+    /* A copy the run made changes before the promotion: the stick is not put in place. */
+    memstick_restart_fresh(saves, game, own, retired, sizeof(own), old);
+    memstick_join(file, sizeof(file), paths->staging, "LOOSE.BIN");
+    meddle = (MemstickMeddle){2u, 0u, file, "damaged after the copy...", true};
+    memstick_stock_prepare(&session, game, root);
+    session.stick_move_step = memstick_meddle_step;
+    session.stick_move_context = &meddle;
+    assert(nk_launch_start(&session) != NK_OK);
+    assert(strstr(session.last_error, "MIGRATION_DESTINATION_CONFLICT") != NULL);
+    assert(nk_platform_path_missing(paths->stick));
+    memstick_old_files_unchanged(old, 3u);
+
+    /* A copy an earlier, cancelled run made changed before the next start: that start checks
+       it before it copies anything more. */
+    memstick_restart_fresh(saves, game, own, retired, sizeof(own), old);
+    memstick_restart_cancel(game, root, paths);
+    write_text_file(file, "damaged between the runs.");
+    memstick_stock_prepare(&session, game, root);
+    memstick_stock_steps(0u);
+    assert(nk_launch_start(&session) != NK_OK);
+    assert(strcmp(session.last_error, "SAVES_NOT_MOVED: MIGRATION_DESTINATION_CONFLICT") == 0);
+    assert(s_stick_move_calls == 1u && s_stick_move_first_done == 1u);
+    memstick_join(file, sizeof(file), paths->staging, "PSP");
+    assert(nk_platform_path_missing(file) && nk_platform_path_missing(paths->stick));
+    memstick_old_files_unchanged(old, 3u);
+}
+
+#if defined(NK_SAVES_TEST_SEAMS)
+/* #3511: what one start reads of `groups` old saves of 64 KiB each, one folder per save, for
+   the whole first move: the plan, the copy and the promotion. */
+#define MEMSTICK_COST_SAVE_BYTES (64u * 1024u)
+static uint64_t memstick_move_cost(const NkGameEntry *game, const char *root, const char *saves,
+                                   const NkMemstickPaths *paths, unsigned groups) {
+    static char payload[MEMSTICK_COST_SAVE_BYTES + 1u];
+    if (!nk_platform_path_missing(saves)) assert(nk_platform_remove_tree(saves, NULL));
+    for (unsigned i = 0; i < groups; ++i) {
+        char relative[64];
+        MemstickOldFile file;
+        char folder[NK_MAX_PATH + 32], slot[16];
+        snprintf(slot, sizeof(slot), "TEST%05u", 70000u + i);
+        memstick_join(folder, sizeof(folder), saves, slot);
+        snprintf(relative, sizeof(relative), "PSP/SAVEDATA/COST%05u/DATA.BIN", i);
+        memset(payload, 'a' + (int)(i % 26u), MEMSTICK_COST_SAVE_BYTES);
+        memstick_old_file(&file, folder, relative, payload);
+    }
+    NkLaunchSession session;
+    memstick_stock_prepare(&session, game, root);
+    memstick_stock_steps(0u);
+    (void)nk_memstick_test_take_payload_bytes();
+    assert(nk_launch_start(&session) == NK_OK);
+    const uint64_t bytes = nk_memstick_test_take_payload_bytes();
+    /* The step before each group and the one after the last still run. */
+    assert(s_stick_move_calls == groups + 1u && s_stick_move_first_done == 0u);
+    assert(s_stick_move_last_done == groups && s_stick_move_last_total == groups);
+    memstick_assert_ready(saves);
+    for (unsigned i = 0; i < groups; ++i) {
+        char relative[64], path[NK_MAX_PATH + 160];
+        uint64_t size = 0u;
+        snprintf(relative, sizeof(relative), "PSP/SAVEDATA/COST%05u/DATA.BIN", i);
+        memstick_join(path, sizeof(path), paths->stick, relative);
+        assert(nk_platform_inspect_entry(path, &size) == NK_ENTRY_FILE &&
+               size == MEMSTICK_COST_SAVE_BYTES);
+    }
+    memstick_restart_end(&session, paths);
+    return bytes;
+}
+
+/* #3511: the first move's reads grow with the number of saves, not with its square. Counted in
+   bytes, not in time. Before, 8, 16 and 32 saves were read 23.5, 35.5 and 59.5 times over. */
+static void memstick_move_cost_is_linear(const NkGameEntry *game, const char *root,
+                                         const char *saves, const NkMemstickPaths *paths) {
+    static const unsigned groups[] = {8u, 16u, 32u};
+    for (size_t i = 0; i < sizeof(groups) / sizeof(groups[0]); ++i) {
+        const uint64_t bytes = memstick_move_cost(game, root, saves, paths, groups[i]);
+        const uint64_t saved = (uint64_t)groups[i] * MEMSTICK_COST_SAVE_BYTES;
+        printf("[PLAYER_STATE_TEST] first move of %u saves: %llu bytes read for %llu\n", groups[i],
+               (unsigned long long)bytes, (unsigned long long)saved);
+        assert(bytes <= 12u * saved);
+    }
+}
+#endif
+
 static void test_memstick_stock_restart(const char *self) {
     native_test_create_root("memstick-stock-restart");
     native_test_isolate_user_data_roots();
@@ -31346,6 +31490,13 @@ static void test_memstick_stock_restart(const char *self) {
     assert(strcmp(session.last_error, "SAVES_NOT_MOVED: MIGRATION_SOURCE_CHANGING") == 0);
     assert(strcmp(session.stick_move_folders, "TEST01234") == 0);
     assert(!session.shared_stick_lock.held);
+
+    memstick_run_notices_changes(&game, root, saves, &paths);
+#if defined(NK_SAVES_TEST_SEAMS)
+    memstick_move_cost_is_linear(&game, root, saves, &paths);
+#endif
+    memstick_restart_fresh(saves, &game, own, retired, sizeof(own), old);
+    memstick_restart_cancel(&game, root, &paths);
 
     /* A plan that cannot be opened as a file tells us nothing about its contents. */
     memstick_join(file, sizeof(file), paths.migration, "psp-savedata/plan.json");
