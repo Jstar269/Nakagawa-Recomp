@@ -4384,7 +4384,7 @@ static void test_player_config_and_break_while_playing(void) {
  * read too, which that program does not do: this player's movie stops after some 20 pictures when
  * nobody takes its sound.
  *
- * MUTANT: psmf_picture_due always answers PSMF_DUE_NEXT -- modes 1 and 2 give a picture per call.
+ * MUTANT: psmf_mode_picture_due always answers PSMF_DUE_NEXT -- modes 1 and 2 give a picture per call.
  * MUTANT: copy again from the last display buffer -- the marked bytes come back. */
 #define AV_NID_CHANGE_MODE 0xa3d81169u
 #define PM_BUF_B (GUEST_BUF + 0x40000u)

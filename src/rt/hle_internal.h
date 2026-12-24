@@ -399,7 +399,7 @@ typedef struct {
     uint32_t audioChannels, audioFrequency;
     uint32_t videoCodec, videoStreamNum, audioCodec, audioStreamNum, playMode, playSpeed;
     /* Since the play mode was set: updates, pictures handed out, and how many of those were new
-     * (psmf_picture_due).  againPixels is the last new one, rows packed, to hand out again. */
+     * (psmf_mode_picture_due).  againPixels is the last new one, rows packed, to hand out again. */
     uint64_t modeUpdates, modePictures, modeAdvances;
     uint8_t *againPixels; uint32_t againWidth, againHeight, againBpp; int againPixelMode;
     uint32_t pixelMode, loopStatus, warmup, breakRequested, stoppedAfterStart; int64_t currentPts, durationPts, presentationBase;

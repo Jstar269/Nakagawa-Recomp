@@ -550,7 +550,7 @@ static void psmf_video_pump(SrPsmfPlayer *p) {
  * mode it already has does not start the count again.  The recording says nothing about sound: it
  * is handed out as in mode 0. */
 enum { PSMF_DUE_NOTHING, PSMF_DUE_AGAIN, PSMF_DUE_NEXT };
-static int psmf_picture_due(const SrPsmfPlayer *p) {
+static int psmf_mode_picture_due(const SrPsmfPlayer *p) {
     uint32_t pictures, advances;   /* per 100 updates */
     if (p->playMode == PSMF_PLAY_MODE_SLOW) { pictures = 32u; advances = 17u; }
     else if (p->playMode == PSMF_PLAY_MODE_STEP) { pictures = 3u; advances = 1u; }
@@ -562,8 +562,8 @@ static int psmf_picture_due(const SrPsmfPlayer *p) {
 
 /* Count the picture just written at displaybuf, and keep a copy: the guest may draw over that
  * buffer or pass another one before the picture is due again. */
-static void psmf_picture_advanced(SrPsmfPlayer *p, uint32_t displaybuf, int bufw, int pixelMode,
-                                  const SrH264FrameInfo *info) {
+static void psmf_mode_picture_advanced(SrPsmfPlayer *p, uint32_t displaybuf, int bufw, int pixelMode,
+                                       const SrH264FrameInfo *info) {
     if (p->playMode != PSMF_PLAY_MODE_SLOW && p->playMode != PSMF_PLAY_MODE_STEP) return;
     p->modePictures++;
     p->modeAdvances++;
@@ -591,8 +591,8 @@ static void psmf_picture_advanced(SrPsmfPlayer *p, uint32_t displaybuf, int bufw
 
 /* The last new picture and its time once more.  1 = written, 0 = the copy does not fit this call:
  * the guest changed the pixel mode since. */
-static int psmf_picture_again(SrPsmfPlayer *p, uint32_t displaybuf, int bufw, int pixelMode,
-                              int64_t *pts_out) {
+static int psmf_mode_picture_again(SrPsmfPlayer *p, uint32_t displaybuf, int bufw, int pixelMode,
+                                   int64_t *pts_out) {
     if (p->againPixelMode != pixelMode) return 0;
     const uint32_t row = p->againWidth * p->againBpp;
     const uint32_t width = p->againWidth < (uint32_t)bufw ? p->againWidth : (uint32_t)bufw;
@@ -645,9 +645,9 @@ uint32_t sr_hle_test_psmf_video_submit_limit(int producer_eof) {
 static int psmf_video_take(SrPsmfPlayer *p, uint32_t displaybuf, int bufw,
                            int pixelMode, int64_t *pts_out) {
     if (!p || p->h264 < 0) return 0;
-    const int due = psmf_picture_due(p);
+    const int due = psmf_mode_picture_due(p);
     if (due == PSMF_DUE_NOTHING) return 0;
-    if (due == PSMF_DUE_AGAIN) return psmf_picture_again(p, displaybuf, bufw, pixelMode, pts_out);
+    if (due == PSMF_DUE_AGAIN) return psmf_mode_picture_again(p, displaybuf, bufw, pixelMode, pts_out);
     int eos = psmf_video_eos_ready(p);
     SrH264FrameTarget target;
     SrH264FrameInfo info;
@@ -709,7 +709,7 @@ static int psmf_video_take(SrPsmfPlayer *p, uint32_t displaybuf, int bufw,
                               (uint32_t)(info.delivered_format - SR_H264_PIXEL_5650),
                               (uint32_t)info.width, (uint32_t)info.height);
     p->videoFramesOut++;
-    psmf_picture_advanced(p, displaybuf, bufw, pixelMode, &info);
+    psmf_mode_picture_advanced(p, displaybuf, bufw, pixelMode, &info);
     return 1;
 }
 
