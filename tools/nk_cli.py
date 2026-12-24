@@ -1276,7 +1276,7 @@ _EXPERIMENTAL_MODULE_UNSUPPORTED_SENTENCE = (
 
 def _experimental_build_modules(
     iso_path: Path, user_root: Path, disc_id: str, selected: str,
-    selected_elf: Path, profile_path: Path, preflight: dict,
+    selected_elf: Path, profile_path: Path, preflight: dict, *, keep_profile: bool = False,
 ) -> dict:
     """Declare an experimental title's own disc modules for the player's build.
 
@@ -1284,6 +1284,8 @@ def _experimental_build_modules(
     modules become runtime-placed guest modules in the experimental profile, so the
     build translates them and the runtime runs their module_start when the game
     loads them (a disc libfont included, #299). Returns the profile's manifest.
+    ``keep_profile`` leaves the PC's profile file as it is: an Android export can be of
+    another image with the same disc ID (#5956).
     """
     try:
         candidates = _discover_iso_module_candidates(iso_path, selected)
@@ -1316,6 +1318,10 @@ def _experimental_build_modules(
         if not bindings:
             returned: dict[str, Any] = title_manifest.validate_manifest(profile["manifest"])
             return returned
+        if keep_profile:
+            declared: dict[str, Any] = title_manifest.validate_manifest(
+                {**profile["manifest"], "modules": bindings})
+            return declared
         return _write_experimental_module_bindings(profile_path, profile, bindings)
     except (OSError, KeyError, ValueError) as exc:
         raise ExperimentalProfileBuildError(
@@ -3811,7 +3817,7 @@ class _PackageBuild:
     native_only: Any = None
     package_started: Any = None
     preflight: Any = None
-    recorded_identity: Any = None
+    recorded_identities: Any = None
     register_local_identity: Any = None
     requires_local_identity: Any = None
     reuse_source: Any = None
@@ -3975,15 +3981,16 @@ def _package_preflight(st):
     requires_local_identity = bool(
         manifest.get("disc", {}).get("require_local_compatibility_record", False)
     )
-    recorded_identity = package_cache.read_local_title_input_identity(user_root, disc_id)
-    if requires_local_identity and recorded_identity is None and not register_local_identity:
+    recorded_identities = _recorded_title_input_identities(
+        user_root, disc_id, _android_export_build(args))
+    if requires_local_identity and not recorded_identities and not register_local_identity:
         raise PackageBuildError(
             f"Unqualified revision (SFO DISC_VERSION {metadata.version}): this manifest requires "
             "an explicit local compatibility record. Rebuild with "
             "--register-local-compatibility-record after reviewing the selected local inputs."
         )
-    if (requires_local_identity and recorded_identity is not None and
-        recorded_identity["disc"]["disc_version"] != metadata.version and
+    if (requires_local_identity and recorded_identities and
+        all(record["disc"]["disc_version"] != metadata.version for record in recorded_identities) and
         not register_local_identity):
         raise PackageBuildError(
             f"Unqualified revision (SFO DISC_VERSION {metadata.version}): the local compatibility "
@@ -4005,7 +4012,7 @@ def _package_preflight(st):
     st.metadata = metadata
     st.module_dir = module_dir
     st.preflight = preflight
-    st.recorded_identity = recorded_identity
+    st.recorded_identities = recorded_identities
     st.requires_local_identity = requires_local_identity
     st.selected = selected
     st.user_root = user_root
@@ -4057,7 +4064,7 @@ def _package_extract(st):
         # executable, so their module_start runs as guest code (#299, #308).
         manifest = _experimental_build_modules(
             iso_path, user_root, disc_id, manifest_selected, elf_path,
-            manifest_source, preflight,
+            manifest_source, preflight, keep_profile=_android_export_build(args),
         )
 
     manifest_cache_path = cache_dir / "manifest.json"
@@ -4094,7 +4101,7 @@ def _package_extract(st):
 
 def _package_identity(st):
     """Hash the title's inputs into its identity and check the local record."""
-    (actual_hash, cache_dir, cached_header, iso_path, manifest, manifest_selected, metadata, module_dir, recorded_identity, register_local_identity, requires_local_identity) = (
+    (actual_hash, cache_dir, cached_header, iso_path, manifest, manifest_selected, metadata, module_dir, recorded_identities, register_local_identity, requires_local_identity) = (
         st.actual_hash,
         st.cache_dir,
         st.cached_header,
@@ -4103,7 +4110,7 @@ def _package_identity(st):
         st.manifest_selected,
         st.metadata,
         st.module_dir,
-        st.recorded_identity,
+        st.recorded_identities,
         st.register_local_identity,
         st.requires_local_identity,
     )
@@ -4142,13 +4149,14 @@ def _package_identity(st):
         container=dict(metadata.container_metadata),
         source_media=_source_media_identity(iso_path, manifest_selected, manifest),
     )
-    if requires_local_identity and recorded_identity is not None and not register_local_identity:
-        identity_changes = package_cache.title_input_identity_changes(
-            recorded_identity, title_input_identity
-        )
-        if identity_changes:
+    if requires_local_identity and recorded_identities and not register_local_identity:
+        identity_changes = [
+            package_cache.title_input_identity_changes(record, title_input_identity)
+            for record in recorded_identities
+        ]
+        if all(identity_changes):
             raise PackageBuildError(
-                "Local compatibility record mismatch: " + ", ".join(identity_changes) +
+                "Local compatibility record mismatch: " + ", ".join(identity_changes[0]) +
                 ". Review and register the changed inputs with "
                 "--register-local-compatibility-record."
             )
@@ -4874,14 +4882,28 @@ def _package_validate(st):
 
 def _write_title_input_identity(user_root: Path, identity: Mapping[str, Any],
                                 target_dir: Path) -> None:
-    """Write the title's input identity; an Android export also gets its own copy.
+    """Write the title's input identity beside the package it is for.
 
-    The app's package import reads the record from title-input-identities/<disc>/ beside
-    packages/<disc>/ (docs/ANDROID_DEVELOPMENT.md), so the export folder carries both.
+    The PC's record is in the user data folder, and the player holds the PC's package to it.
+    An Android export can be of another image with the same disc ID, so it never writes that
+    one (#5956). Its own is in title-input-identities/<disc>/ beside packages/<disc>/ in the
+    export folder, where the app's package import reads it (docs/ANDROID_DEVELOPMENT.md).
     """
-    package_cache.write_local_title_input_identity(user_root, identity)
-    if _is_android_export_package(target_dir):
-        package_cache.write_local_title_input_identity(target_dir.parents[1], identity)
+    record_root = target_dir.parents[1] if _is_android_export_package(target_dir) else user_root
+    package_cache.write_local_title_input_identity(record_root, identity)
+
+
+def _recorded_title_input_identities(user_root: Path, disc_id: str,
+                                     android_export: bool) -> list[dict[str, Any]]:
+    """The identities a local compatibility record accepts for this build.
+
+    The PC's record holds one. An export may match its own record or the PC's, because
+    the PC's was registered for exactly the inputs it names.
+    """
+    roots = [android_export_root(user_root, disc_id)] if android_export else []
+    records = (package_cache.read_local_title_input_identity(root, disc_id)
+               for root in (*roots, user_root))
+    return [record for record in records if record is not None]
 
 
 ANDROID_FILE_MAGIC = b"NKANDPK\x00"

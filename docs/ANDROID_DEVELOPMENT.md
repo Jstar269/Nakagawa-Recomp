@@ -583,7 +583,8 @@ python tools/nk_cli.py build-package <disc-id> --target android --android-apk <N
 
 The package goes to `exports/android/<disc-id>/` in the PC's Nakagawa data folder, which holds
 the two folders above and the exported file. The PC's own
-package for the disc (`packages/<disc-id>/`) is left as it is, and a build for the PC later keeps
+package for the disc (`packages/<disc-id>/`) and its record (`title-input-identities/<disc-id>/`)
+are left as they are, also when the export is of another image with the same disc ID, and a build for the PC later keeps
 the export's cache entry, so building again for either is not a full rebuild.
 
 The PC player runs the same build from a game's page: **Build for Android (Experimental)** opens

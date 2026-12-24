@@ -3219,8 +3219,95 @@ class AndroidPackageExportTests(unittest.TestCase):
             self.assertEqual(written, [self.user])
             written.clear()
             self.nk_cli._record_title_input_identity(self.user, identity, export, reporter)
-        self.assertEqual(written, [self.user, self.nk_cli.android_export_root(self.user, "ULUS99998")])
+        # Never the PC's own record, which the PC's package is held to (#5956).
+        self.assertEqual(written, [self.nk_cli.android_export_root(self.user, "ULUS99998")])
         self.assertIn("ANDROID_EXPORT:", reporter.log.call_args.args[0])
+
+    def _two_images(self, disc: str, modules: tuple[str, str] = ("game.prx", "game.prx"),
+                    ) -> tuple[Path, Path]:
+        """A library with two images of one disc ID that differ in their module (a disc and its
+        translation, say), and the generic profile the player writes for them."""
+        import test_iso_parity as fixtures  # noqa: PLC0415
+
+        images = []
+        for name, module, size in (("disc", modules[0], 0x1000), ("translated", modules[1], 0x2000)):
+            image = self.root / f"{name}.iso"
+            fixtures.create_test_iso_with_modules(
+                image, fixtures.build_plain_mips_elf(e_type=2, memsz=0x40000), sysdir_modules={},
+                usrdir_modules={module: fixtures.build_plain_mips_elf(
+                    e_type=0xFFA0, vaddr=0, memsz=size)},
+                disc_id=disc, title="Two Images")
+            images.append(image)
+        profile_path = fixtures.write_experimental_profile(images[0], self.user)
+        title = json.loads(profile_path.read_text(encoding="utf-8"))["manifest"]["id"]
+        (self.user / "library.json").write_text(json.dumps({"schema_version": 1, "games": [
+            {"disc_id": disc, "title_id": title, "iso_path": str(image),
+             "selected_executable": "EBOOT.BIN", "is_experimental": True} for image in images
+        ]}), encoding="utf-8")
+        return images[0], images[1]
+
+    def _build_to_its_record(self, disc: str, image: Path, target: str) -> dict[str, Any]:
+        """Run build-package with everything after the title's identity stubbed: the package is
+        "built" and its record written. Returns the identity the package carries."""
+        built: list[dict[str, Any]] = []
+
+        def package(st: Any) -> int:
+            root = (self.nk_cli.android_export_root(st.user_root, disc) if target == "android"
+                    else st.user_root)
+            built.append(st.title_input_identity)
+            self.nk_cli._record_title_input_identity(
+                st.user_root, st.title_input_identity, root / "packages" / disc, st.reporter)
+            return 0
+
+        args = self._command_args(disc_id=disc, target=target, iso_path=image, module_dir=None,
+                                  psp_header=None, code_captures=None)
+        output = io.StringIO()
+        with mock.patch.object(self.nk_cli, "_run_package_build_stages", side_effect=package), \
+                mock.patch.object(self.nk_cli, "_android_export_environment", return_value={}), \
+                contextlib.redirect_stderr(output), contextlib.redirect_stdout(output):
+            self.assertEqual(self.nk_cli.cmd_build_package(args), 0, output.getvalue())
+        return built[0]
+
+    def test_an_export_of_another_image_leaves_the_pc_package_accepted(self) -> None:
+        """#5956: the player starts the PC's package only while the PC's record is the package's
+        identity (package_validate_current_identity). An export of the disc's other image keeps
+        its own record and leaves the PC's alone."""
+        read = self.nk_cli.package_cache.read_local_title_input_identity
+        disc = "ULUS99998"
+        first, second = self._two_images(disc)
+        pc_package = self._build_to_its_record(disc, first, "host")
+        self.assertEqual(read(self.user, disc), pc_package)
+        exported = self._build_to_its_record(disc, second, "android")
+        self.assertNotEqual(exported, pc_package)
+        self.assertEqual(read(self.user, disc), pc_package)
+        self.assertEqual(read(self.nk_cli.android_export_root(self.user, disc), disc), exported)
+
+    def test_an_export_does_not_declare_its_modules_for_the_pc_build(self) -> None:
+        """#5956: a generic title's modules are declared in the PC's profile. An export that
+        comes first uses its own list, so the PC's build of the other image still finds its
+        modules."""
+        disc = "ULUS99998"
+        first, second = self._two_images(disc, ("disc.prx", "translated.prx"))
+        profile = self.user / "experimental" / disc / "profile.json"
+        before = profile.read_bytes()
+        exported = self._build_to_its_record(disc, second, "android")
+        self.assertEqual([module["name"] for module in exported["modules"]], ["translated.prx"])
+        self.assertEqual(profile.read_bytes(), before)
+        built = self._build_to_its_record(disc, first, "host")
+        self.assertEqual([module["name"] for module in built["modules"]], ["disc.prx"])
+        self.assertIn(b"disc.prx", profile.read_bytes())
+
+    def test_an_export_accepts_its_own_record_or_the_pcs(self) -> None:
+        """A title that needs a local compatibility record: an export may match the one it wrote
+        or the PC's, and a PC build only the PC's."""
+        disc = "ULUS99998"
+        first, second = self._two_images(disc)
+        pc = self._build_to_its_record(disc, first, "host")
+        records = self.nk_cli._recorded_title_input_identities
+        self.assertEqual(records(self.user, disc, True), [pc])
+        export = self._build_to_its_record(disc, second, "android")
+        self.assertEqual(records(self.user, disc, True), [export, pc])
+        self.assertEqual(records(self.user, disc, False), [pc])
 
     def test_a_pc_build_keeps_the_exports_cache_entry(self) -> None:
         import nk_core.package_cache as package_cache  # noqa: PLC0415
