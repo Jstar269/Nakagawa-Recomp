@@ -4149,21 +4149,24 @@ class PspOracleBuildRouteTests(unittest.TestCase):
                          {"ms0-2425818": 9, "fatms0-2425818": 9, "mscmhc0-2025806": 1, "ms-free-done": 1})
 
     def test_make_refuses_sysclock_risk_until_the_hang_is_accepted(self) -> None:
-        # #3429: run the guard itself. The empty commit stops the accepted build at the next
-        # guard, before make needs a PSP SDK or writes anything.
+        # #3429: run the guard itself, on a scratch copy of the Makefile. The empty commit stops
+        # the accepted build at the next guard, before make needs a PSP SDK.
         make, _git, env = _probe_make(self)
         refusal = "CASE=sysclock-risk hangs the PSP"
-        for case, accepted, refused in (("sysclock-risk", "", True), ("sysclock-risk", "0", True),
-                                        ("sysclock-risk", "1", False), ("sysclock-more", "", False)):
-            with self.subTest(case=case, accepted=accepted):
-                completed = subprocess.run(
-                    [make, "-n", "-C", str(self.fixture), f"CASE={case}",
-                     f"SYSCLOCK_RISK_HANGS_PSP={accepted}", "PROBE_BUILD_COMMIT_FULL="],
-                    capture_output=True, text=True, env=env, check=False)
-                output = completed.stdout + completed.stderr
-                self.assertNotEqual(completed.returncode, 0)
-                self.assertEqual(refusal in output, refused, output)
-                self.assertEqual("PROBE_BUILD_COMMIT could not be determined" in output, not refused, output)
+        with tempfile.TemporaryDirectory(prefix="probe-hang-guard-") as scratch:
+            shutil.copyfile(self.fixture / "Makefile", Path(scratch) / "Makefile")
+            for case, accepted, refused in (("sysclock-risk", "", True), ("sysclock-risk", "0", True),
+                                            ("sysclock-risk", "1", False), ("sysclock-more", "", False)):
+                with self.subTest(case=case, accepted=accepted):
+                    completed = subprocess.run(
+                        [make, "-n", "-C", scratch, f"CASE={case}",
+                         f"SYSCLOCK_RISK_HANGS_PSP={accepted}", "PROBE_BUILD_COMMIT_FULL="],
+                        capture_output=True, text=True, env=env, check=False)
+                    output = completed.stdout + completed.stderr
+                    self.assertNotEqual(completed.returncode, 0)
+                    self.assertEqual(refusal in output, refused, output)
+                    self.assertEqual("PROBE_BUILD_COMMIT could not be determined" in output, not refused,
+                                     output)
 
     def test_sysclock_risk_hangs_the_psp_so_nothing_builds_or_schedules_it_by_default(self) -> None:
         # #3429, boot 292: sceKernelSysClock2USec(&clock, NULL, NULL) never returned.
