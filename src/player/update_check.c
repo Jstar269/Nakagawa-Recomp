@@ -951,6 +951,10 @@ done:
     return ok;
 }
 
+bool nk_update_check_supported(void) {
+    return package_builder_native_transport() != NULL;
+}
+
 bool nk_update_check(const NkUpdateTarget *target, PackageHttpOpen transport,
                      void *transport_context, const char *current_version,
                      NkUpdateCheckResult *result, NkUpdateError *error) {

@@ -10549,7 +10549,7 @@ int main(int argc, char *argv[]) {
         run.app.update_question_held =
             (!first_start && (named_page || run.app.launch_headless ||
                               player_host_dialogs_hidden())) ||
-            package_builder_native_transport() == NULL ||
+            !nk_update_check_supported() ||
             (PLAYER_UI_TEST_BUILD && getenv("NK_UI_TEST_NO_UPDATE_CHECK") != NULL);
         run.app.window_width = run.override_w;
         run.app.window_height = run.override_h;

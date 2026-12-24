@@ -3426,10 +3426,12 @@ static void test_install_folder(void) {
         assert(nk_update_install_supported() ==
                (nk_platform_host_kind() == NK_HOST_WINDOWS ||
                 nk_update_host_target().platform == NK_UPDATE_PLATFORM_LINUX_X64));
+        assert(nk_update_check_supported());   /* the player may offer the check (#5840) */
 #else
         assert(!nk_update_install("missing.zip", install, log_path, NULL, &error));
         assert(strcmp(error.code, "UPDATE_PLATFORM_UNSUPPORTED") == 0);
         assert(!nk_update_install_supported());
+        assert(!nk_update_check_supported());
 #endif
     }
     printf("[UPDATE_CHECK_TEST] install folder: PASS\n");
