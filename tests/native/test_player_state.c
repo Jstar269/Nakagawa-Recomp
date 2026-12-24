@@ -30888,6 +30888,12 @@ static void test_older_saves_more_text(void) {
     assert(strstr(text, "1 more game has") && !strstr(text, "games"));
     player_older_saves_more_text(2u, text, sizeof(text));
     assert(strstr(text, "2 more games have"));
+    /* #5918: one save is not "1 saves". */
+    char line[160];
+    player_saves_unclaimed_text(1u, line, sizeof(line));
+    assert(strstr(line, " 1 save that belongs ") && !strstr(line, "saves"));
+    player_saves_unclaimed_text(2u, line, sizeof(line));
+    assert(strstr(line, " 2 saves that belong "));
 }
 
 /* The library's one notice line holds every notice at its longest: the older-saves notice comes

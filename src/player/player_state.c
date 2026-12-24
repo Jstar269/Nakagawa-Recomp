@@ -14282,6 +14282,14 @@ void player_older_saves_more_text(unsigned long extra, char *out, size_t size) {
 }
 
 
+void player_saves_unclaimed_text(unsigned long count, char *out, size_t size) {
+    if (!out || !size) return;
+    if (count == 1u)
+        snprintf(out, size, "%s", NK_UI_STR(REMOVE_SAVES_UNCLAIMED_ONE));
+    else
+        snprintf(out, size, NK_UI_STR(REMOVE_SAVES_UNCLAIMED_FORMAT), count);
+}
+
 /* The notice after the player starts: up to PLAYER_OLDER_SAVES_NOTICE_GAMES library games by
    title and date, then how many more. A folder no library game uses is not named: there is no
    Saves page to send the player to. */

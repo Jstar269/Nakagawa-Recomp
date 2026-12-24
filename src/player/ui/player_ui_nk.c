@@ -363,6 +363,7 @@ struct PlayerUiNk {
     char saves_ask_name[72];
     bool saves_ask_other_name;          /* the save's foreign name was confirmed (#2744) */
     PlayerSavesPlace saves_place;
+    bool saves_read_blocked;   /* read while a game started or ran, which can change the saves */
     char saves_unit_text[PLAYER_UI_SAVES_UNIT_CAP][NK_MAX_PATH + 64];
     const char *saves_units[PLAYER_UI_SAVES_UNIT_CAP];
     size_t saves_unit_count;
@@ -3157,6 +3158,7 @@ static void player_ui_saves_reload(PlayerUiNk *player, const PlayerApp *app, int
     PlayerSaveUnit units[PLAYER_UI_SAVES_UNIT_CAP];
     PlayerSaveUnitSummary summary;
     size_t listed;
+    player->saves_read_blocked = player_app_saves_blocker(app, index) != NULL;
     player->saves_has = false;
     player->saves_bytes = 0u;
     player->saves_unit_count = 0u;
@@ -3187,14 +3189,8 @@ static void player_ui_saves_reload(PlayerUiNk *player, const PlayerApp *app, int
         player->saves_unit_count = listed;
         player->saves_units_more = summary.unit_count > listed ? summary.unit_count - listed : 0u;
         if (summary.unclaimed_count > 0u) {
-            if (summary.unclaimed_count == 1u) {
-                (void)snprintf(player->saves_units_note, sizeof(player->saves_units_note), "%s",
-                               NK_UI_STR(REMOVE_SAVES_UNCLAIMED_ONE));
-            } else {
-                (void)snprintf(player->saves_units_note, sizeof(player->saves_units_note),
-                               NK_UI_STR(REMOVE_SAVES_UNCLAIMED_FORMAT),
-                               (unsigned long)summary.unclaimed_count);
-            }
+            player_saves_unclaimed_text((unsigned long)summary.unclaimed_count,
+                                        player->saves_units_note, sizeof(player->saves_units_note));
         }
         if (summary.problem[0] != '\0') player_ui_saves_problem(player, summary.problem);
         if (summary.unit_count > 0u) {
@@ -6796,6 +6792,7 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             PlayerUiSavesModel model;
             const char *blocked = player_app_saves_blocker(app, index);
             if (blocked != NULL) player->saves_ask = PLAYER_UI_SAVES_ASK_NONE;
+            else if (player->saves_read_blocked) player_ui_saves_reload(player, app, index);
             if (player->saves_focus != 0u) {
                 nk_ui_focus(player->ui, player->saves_focus);
                 player->saves_focus = 0u;

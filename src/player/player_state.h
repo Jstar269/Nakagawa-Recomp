@@ -2114,6 +2114,8 @@ const PlayerOlderSave *player_app_older_save(const PlayerApp *app, int game_inde
 /* The older-saves notice's sentence for the games it does not name: "1 more game has one
    too." or "<n> more games have one too.". */
 void player_older_saves_more_text(unsigned long extra, char *out, size_t size);
+/* The Saves page's line about the saves on the shared stick that belong to no game. */
+void player_saves_unclaimed_text(unsigned long count, char *out, size_t size);
 /* `when` as a date in local time, such as "December 15, 2025". False, with out empty, when it
    cannot be told. */
 bool player_app_save_date_text(int64_t when, char *out, size_t out_size);

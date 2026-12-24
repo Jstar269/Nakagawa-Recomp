@@ -695,7 +695,8 @@ buttons, `BODY_S` `paper` lines list up to four of them, each its path on the st
 size and "shared with another game" when it is, then "and *n* more", and a `muted` line
 counts the saves that belong to no game in the library. BACK UP SAVES archives only the
 title's units, named as on the stick. RESTORE writes the backup's saves that are the
-title's own, belong to no game or are not on the stick; the ones it replaces go whole to
+title's own, belong to no game or are not on the stick, and they are the title's from then
+on; the ones it replaces go whole to
 `Kept copies/<DISC_ID>-restore-<date>`, and the result names the saves it left because
 another game uses them or they are shared. ADD A SAVE puts the save in the stick's
 `PSP/SAVEDATA`; a name that does not start with the game's ID asks "*name* does not
@@ -707,7 +708,10 @@ with saves deletes only the title's own units and says how many shared and uncla
 saves stayed. Each of these writes holds the stick lock and stops at once with
 `STICK_IN_USE` while a game or another Nakagawa holds it. While the saves are being moved
 (`MOVING`), BACK UP SAVES and the desktop OPEN SAVE FOLDER use the old folder and the rest stop with
-`SAVES_NOT_MOVED`; a layout record Nakagawa cannot read stops every action by its code.
+`SAVES_NOT_MOVED`, saying whether the move runs now or stopped and needs a start of the game; a
+layout record Nakagawa cannot read stops every action by its code. The page and the cards say each
+of these as a sentence. The code is in the card's details and in the log. The page reads the saves
+again when the game that ran while it was open has ended.
 
 ### Add to Steam (built)
 
