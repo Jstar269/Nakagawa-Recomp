@@ -128,6 +128,22 @@ typedef struct NkLobbyEvent {
  * (nk_adhoc_relay.c, "Known limits for the wiring step"). */
 int nk_lobby_parse(const uint8_t *buf, size_t len, NkLobbyEvent *ev);
 
+/* Why a Local play host refuses a valid login (#5896). The lobby has no packet for it, so the host
+ * sends a CHAT before it closes the connection, as PPSSPP's server does for its own notices. Its
+ * text says the reason, which PPSSPP shows; the end of the message field, after the text's zero
+ * byte, carries it for this project's client. A client that knows neither reads the CHAT and finds
+ * the connection closed, as before. */
+typedef enum NkLobbyLoginRefusal {
+    NK_LOBBY_NOT_REFUSED = 0,
+    NK_LOBBY_REFUSED_SAME_ADDRESS = 1 /* another player in the room has this MAC */
+} NkLobbyLoginRefusal;
+/* The packet: a CHAT from "Nakagawa". Returns NK_LOBBY_S2C_CHAT_SIZE, or 0 (out untouched) for a
+ * reason that is not one. */
+size_t nk_lobby_login_refusal(uint8_t out[NK_LOBBY_S2C_CHAT_SIZE], NkLobbyLoginRefusal why);
+/* The reason a whole CHAT packet carries; NK_LOBBY_NOT_REFUSED for a player's chat, any other
+ * packet and a reason this version does not know. */
+NkLobbyLoginRefusal nk_lobby_login_refused(const uint8_t packet[NK_LOBBY_S2C_CHAT_SIZE]);
+
 /* ---- data relay (postoffice) --------------------------------------------------------------- */
 
 typedef enum NkRelayInit {

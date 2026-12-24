@@ -565,6 +565,10 @@ client already speaks, so the same client serves Local play and Online play.
 - **A connect before the listener** ([#5895](https://github.com/Jstar269/nakagawa-recomp/issues/5895)). A PTP connect
   waits up to 300 ms on the host for the other game to listen, at most eight for each player, and is refused after
   that. The 300 ms are a choice: how long a PSP tries has not been measured.
+- **Two players with one console ID** ([#5896](https://github.com/Jstar269/nakagawa-recomp/issues/5896)). A copied
+  portable folder has the same made-up MAC address. The host refuses the second player, and a message over that
+  player's game says to make a **New console ID**. The lobby has no packet for a refusal, so the host sends its reason
+  as a chat message before it closes the connection. PPSSPP shows the text; an older Nakagawa reads past it.
 - **Launch.** The launcher exports `SR_LOCAL_PLAY_HOST` (`a.b.c.d/nn`) beside `SR_ADHOC_ENABLED=1` and
   `SR_ADHOC_SERVER` (that address), empty unless this launch hosts; the runtime hosts only when the two name the
   same address. `network_mode` stays `"offline"`.

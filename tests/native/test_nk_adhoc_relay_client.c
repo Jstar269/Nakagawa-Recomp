@@ -777,6 +777,47 @@ static void test_close_sends_what_waits(bool leave) {
     nk_relay_client_destroy(c);
 }
 
+/* Local play's refusal (#5896) counts as one only from a server that then ends the lobby, and not
+ * inside a group, where a chat comes from a player. */
+static void test_login_refusal(bool in_group) {
+    const char *what = in_group ? "refusal text in a group" : "refused login";
+    uint16_t lp = 0u, dp = 0u;
+    TSock ls = t_listen_loopback(&lp);
+    TSock ds = t_listen_loopback(&dp);
+    NkAdhocRelayConfig cfg = {"127.0.0.1", lp, dp, NK_RELAY_PORT_OFFSET};
+    NkAdhocRelayClient *c = nk_relay_client_create(&cfg);
+    CHECK(c != NULL, "%s: client", what);
+    NkAdhocTransport *t = nk_relay_client_transport(c);
+    static const uint8_t mac[6] = {0x02, 1, 2, 3, 4, 5};
+    CHECK(t->ops->login(t, mac, "Tester", "ULUS10000") == NK_NET_OK, "%s: login", what);
+    TSock lobby = accept_from(ls, t);
+    CHECK(lobby != T_INV, "%s: connected", what);
+    if (lobby != T_INV) {
+        uint8_t bssid[NK_LOBBY_S2C_CONNECT_BSSID_SIZE] = {NK_LOBBY_CONNECT_BSSID, 2, 0, 0, 0, 0, 1};
+        uint8_t no[NK_LOBBY_S2C_CHAT_SIZE];
+        (void)nk_lobby_login_refusal(no, NK_LOBBY_REFUSED_SAME_ADDRESS);
+        if (in_group) t_send_all(lobby, bssid, sizeof bssid);
+        t_send_all(lobby, no, sizeof no);
+        for (int i = 0; i < 20; i++) {
+            t->ops->pump(t);
+            test_sleep_ms(1u);
+        }
+        CHECK(!nk_relay_client_lobby_dead(c) && nk_relay_client_login_refused(c) == NK_LOBBY_NOT_REFUSED,
+              "%s: nothing is refused while the lobby is up", what);
+        t_close(lobby);
+        for (int i = 0; i < 200 && !nk_relay_client_lobby_dead(c); i++) {
+            t->ops->pump(t);
+            test_sleep_ms(1u);
+        }
+        CHECK(nk_relay_client_login_refused(c) ==
+                  (in_group ? NK_LOBBY_NOT_REFUSED : NK_LOBBY_REFUSED_SAME_ADDRESS),
+              "%s: what the player is told", what);
+    }
+    t_close(ls);
+    t_close(ds);
+    nk_relay_client_destroy(c);
+}
+
 /* Turning Online play off while a game runs (#1139): shutdown ends the lobby and every data
  * stream at once, the server sees each connection close, and nothing connects again. */
 static void test_shutdown_ends_every_connection(void) {
@@ -1429,6 +1470,8 @@ int main(void) {
     test_bad_server_frames_fail_closed();
     test_close_sends_what_waits(false);
     test_close_sends_what_waits(true);
+    test_login_refusal(false);
+    test_login_refusal(true);
     test_shutdown_ends_every_connection();
     test_ptp_accept_waits_for_free_slot();
     test_lobby_burst_waits_for_queue_room();

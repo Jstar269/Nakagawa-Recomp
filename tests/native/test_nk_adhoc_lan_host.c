@@ -803,6 +803,66 @@ static void test_leaving_is_bounded(void) {
     rig_stop(&r);
 }
 
+/* Two copies of one data folder have one MAC (#5896): the second player is told why, the first
+ * stays, and with a new MAC both play. */
+static void test_same_address(void) {
+    Rig r;
+    if (!rig_start(&r, NULL)) return;
+    NkAdhocTransport *ta = rig_client(&r);
+    NkAdhocTransport *tb = rig_client(&r);
+    if (!ta || !tb) {
+        rig_stop(&r);
+        return;
+    }
+    CHECK(ta->ops->login(ta, MAC_A, "First", PRODUCT) == NK_NET_OK, "same address: the first logs in");
+    SPIN_UNTIL(&r, stats(&r).players == 1u, 2000u);
+    /* The game asks for its group at once: the host refuses with that request still unread. */
+    CHECK(tb->ops->login(tb, MAC_A, "Second", PRODUCT) == NK_NET_OK &&
+              tb->ops->connect(tb, TEST_GROUP) == NK_NET_OK,
+          "same address: the second asks");
+    CHECK(nk_relay_client_login_refused(r.c[1]) == NK_LOBBY_NOT_REFUSED, "same address: no answer yet");
+    SPIN_UNTIL(&r, nk_relay_client_lobby_dead(r.c[1]), 2000u);
+    CHECK(nk_relay_client_lobby_dead(r.c[1]) &&
+              nk_relay_client_login_refused(r.c[1]) == NK_LOBBY_REFUSED_SAME_ADDRESS,
+          "same address: the second hears why");
+    CHECK(strstr(nk_relay_client_last_error(r.c[1]), "same MAC address") != NULL,
+          "same address: the client's error names it (%s)", nk_relay_client_last_error(r.c[1]));
+    CHECK(log_has("another player has the same MAC address"), "same address: so does the host's log");
+    CHECK(stats(&r).players == 1u && stats(&r).closed_bad_login == 1u && !nk_relay_client_lobby_dead(r.c[0]) &&
+              nk_relay_client_login_refused(r.c[0]) == NK_LOBBY_NOT_REFUSED,
+          "same address: the first player stays");
+
+    CHECK(tb->ops->login(tb, MAC_B, "Second", PRODUCT) == NK_NET_OK, "same address: a new one logs in");
+    SPIN_UNTIL(&r, stats(&r).players == 2u, 2000u);
+    CHECK(stats(&r).players == 2u && nk_relay_client_login_refused(r.c[1]) == NK_LOBBY_NOT_REFUSED,
+          "same address: with a new one the host takes the second player");
+    Events ea;
+    memset(&ea, 0, sizeof ea);
+    CHECK(ta->ops->connect(ta, TEST_GROUP) == NK_NET_OK && tb->ops->connect(tb, TEST_GROUP) == NK_NET_OK,
+          "same address: both join");
+    SPIN_UNTIL(&r, (take(ta, &ea), find_connect(&ea, MAC_B) != NULL), 2000u);
+    CHECK(find_connect(&ea, MAC_B) != NULL, "same address: and meet");
+    rig_stop(&r);
+
+    /* A client that does not know the reason sees one CHAT, then the end, as at any refusal. */
+    if (!rig_start(&r, NULL)) return;
+    Raw a, old;
+    uint8_t login[NK_LOBBY_LOGIN_SIZE];
+    CHECK(raw_login(&r, &a, MAC_A, "First", PRODUCT, 0u), "same address: a raw player");
+    (void)nk_lobby_login(login, MAC_A, "Old", PRODUCT);
+    raw_open(&old, nk_lan_host_lobby_port(r.h), 0u, 0);
+    (void)raw_send(&r, &old, login, sizeof login);
+    SPIN_UNTIL(&r, raw_closed(&old), 2000u);
+    NkLobbyEvent ev;
+    CHECK(raw_closed(&old) && old.in_len == NK_LOBBY_S2C_CHAT_SIZE &&
+              nk_lobby_parse(old.in, old.in_len, &ev) == (int)NK_LOBBY_S2C_CHAT_SIZE &&
+              ev.kind == NK_LOBBY_CHAT,
+          "same address: on the wire it is one chat message and the end (%u bytes)", (unsigned)old.in_len);
+    raw_close(&old);
+    raw_close(&a);
+    rig_stop(&r);
+}
+
 /* ---- the real client as four players, and one from another game ------------------------------ */
 
 static void test_four_real_clients(void) {
@@ -2479,6 +2539,7 @@ int main(void) {
     test_last_message(false, true);
     test_reopened_socket_order();
     test_leaving_is_bounded();
+    test_same_address();
     test_four_real_clients();
     test_idle_timeout_and_stalled_host();
     test_hostile_lobby();

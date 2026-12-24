@@ -166,6 +166,25 @@ static void test_lobby_parse(void) {
     CHECK(nk_lobby_parse(chat, 193, &ev) == 193 && ev.kind == NK_LOBBY_CHAT &&
               strcmp(ev.nickname, "Peer") == 0,
           "CHAT is used up whole");
+    CHECK(nk_lobby_login_refused(chat) == NK_LOBBY_NOT_REFUSED, "a player's chat refuses nothing");
+
+    /* Local play's refusal (#5896) is a CHAT that any client can read. */
+    uint8_t no[193];
+    memset(no, 0xee, sizeof no);
+    CHECK(nk_lobby_login_refusal(no, NK_LOBBY_NOT_REFUSED) == 0u && no[0] == 0xeeu, "no reason, no packet");
+    CHECK(nk_lobby_login_refusal(no, NK_LOBBY_REFUSED_SAME_ADDRESS) == 193u &&
+              nk_lobby_parse(no, 193, &ev) == 193 && ev.kind == NK_LOBBY_CHAT &&
+              strcmp(ev.nickname, "Nakagawa") == 0,
+          "the refusal is a chat from Nakagawa");
+    CHECK(strcmp((const char *)no + 1, "Another player in the room has the same MAC address.") == 0,
+          "its text says why");
+    CHECK(memcmp(no + 60, "NKLR\x01", 5) == 0 && nk_lobby_login_refused(no) == NK_LOBBY_REFUSED_SAME_ADDRESS,
+          "its last five message bytes carry the reason");
+    no[64] = 0x02;
+    CHECK(nk_lobby_login_refused(no) == NK_LOBBY_NOT_REFUSED, "a reason of a later version is not known");
+    no[64] = 0x01;
+    memset(no + 1, 'x', 59);
+    CHECK(nk_lobby_login_refused(no) == NK_LOBBY_NOT_REFUSED, "a chat text that reaches the mark is a text");
 
     const uint8_t never[3] = {0x00, 0x01, 0x08};
     for (int i = 0; i < 3; i++)

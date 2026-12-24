@@ -27,7 +27,8 @@
  *     its own Winsock reference and a destroyed client's pending lookup runs on detached.
  *   - 2026-11-20: a PDP socket whose queue is full leaves the rest of its stream unread instead
  *     of dropping datagrams; nk_relay_client_is_shut_down.
- *   - 2026-12-24: what a closed socket still had to send goes out (chan_end, #5894).
+ *   - 2026-12-24: what a closed socket still had to send goes out (chan_end, #5894), and the reason
+ *     a Local play host gives for a refused login (nk_relay_client_login_refused, #5896).
  */
 
 #ifndef _WIN32
@@ -256,6 +257,7 @@ struct NkAdhocRelayClient {
     RelayPtpSocket ptp[NK_RELAY_PTP_SOCKETS];
     TcpChan endings[NK_RELAY_ENDINGS];
     uint64_t ending_until_ms[NK_RELAY_ENDINGS];
+    NkLobbyLoginRefusal refused; /* what the server said when it refused the login */
     uint16_t next_ptp_port;
     int shut_down; /* nk_relay_client_shutdown: every socket closed, none opened again */
     char last_error[160];
@@ -887,6 +889,7 @@ static bool lobby_connect_next(NkAdhocRelayClient *c) {
         c->lobby.remote_eof = 0;
         c->lobby.dead = 0;
         c->lobby.rx_len = 0u;
+        c->refused = NK_LOBBY_NOT_REFUSED;
         if (chan_connect_existing_tx(&c->lobby, (const struct sockaddr *)&c->lobby_addr,
                                      c->lobby_addr_len))
             return true;
@@ -914,6 +917,15 @@ static bool ensure_data_chan_connected(NkAdhocRelayClient *c, TcpChan *ch) {
     return true;
 }
 
+/* The lobby frame at the front may say why the server refuses the login (#5896). A server passes a
+ * player's chat on only inside a group, so one there never counts. */
+static void note_login_refusal(NkAdhocRelayClient *c) {
+    if (c->lobby.rx[0] != NK_LOBBY_CHAT || c->in_group) return;
+    c->refused = nk_lobby_login_refused(c->lobby.rx);
+    if (c->refused == NK_LOBBY_REFUSED_SAME_ADDRESS)
+        set_error(c, "the host refused the login: another player in the room has the same MAC address");
+}
+
 /* Decodes the lobby frames received so far while the event queue has room. A frame the queue
  * cannot hold stays in lobby.rx: the receive buffer then fills, chan_pump_rx stops reading at
  * NK_RELAY_CHAN_MAX_BUF and TCP holds the rest at the server, so a burst (a scan answer of more
@@ -931,6 +943,7 @@ static void parse_lobby_rx(NkAdhocRelayClient *c) {
             set_error(c, "lobby rejected invalid server frame");
             break;
         }
+        note_login_refusal(c);
         chan_consume_rx(&c->lobby, (size_t)used);
         if (ev.kind == NK_LOBBY_CONNECT_BSSID) c->in_group = 1;
         if (ev.kind == NK_LOBBY_SCAN_COMPLETE) c->scanning = 0;
@@ -1637,6 +1650,11 @@ bool nk_relay_client_lobby_connected(const NkAdhocRelayClient *client) {
 
 bool nk_relay_client_lobby_dead(const NkAdhocRelayClient *client) {
     return !client || client->lobby.dead || client->lobby.remote_eof;
+}
+
+NkLobbyLoginRefusal nk_relay_client_login_refused(const NkAdhocRelayClient *client) {
+    return client && client->resolved && nk_relay_client_lobby_dead(client) ? client->refused
+                                                                             : NK_LOBBY_NOT_REFUSED;
 }
 
 void nk_relay_client_shutdown(NkAdhocRelayClient *client, const char *reason) {

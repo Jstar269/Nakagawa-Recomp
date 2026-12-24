@@ -37,8 +37,9 @@
  *     peers' silence.
  *   - Left out: the product-code overrides (game_product_override), the status log and the
  *     shutdown chat message.
- *   - 2026-12-24 (#5894): a player whose connection ends leaves once its data connections
- *     have ended too, and a connection that ends is sent what waits for it first (Ending).
+ *   - 2026-12-24 (#5894, #5896): a player whose connection ends leaves once its data connections
+ *     have ended too, and a connection that ends is sent what waits for it first (Ending). A login
+ *     refused for its MAC gets one CHAT that says so (nk_lobby_login_refusal) before the close.
  *
  * The data relay (data_*) is this project's own, written from the wire format of
  * nk_adhoc_relay.h as nk_adhoc_relay_client.c implements it: no aemu_postoffice code is used. Its
@@ -221,6 +222,7 @@ enum {
     WHY_BAD_PACKET,
     WHY_WRONG_STATE,
     WHY_BAD_LOGIN,
+    WHY_SAME_ADDRESS,  /* told to the peer before it closes (nk_lobby_login_refusal) */
     WHY_FLOOD,
     WHY_SLOW,
     WHY_HANDSHAKE,
@@ -433,7 +435,8 @@ static const char *const s_why_text[WHY_COUNT] = {
     "too many connections",
     "a packet the protocol does not have, or one over its size limit",
     "a packet its state does not take",
-    "a login with a bad game code, MAC or nickname, or a MAC already playing",
+    "a login with a bad game code, MAC or nickname",
+    "another player has the same MAC address (a copied data folder?); New console ID makes a new one",
     "too many packets per second",
     "it did not read what the host sent it",
     "it did not log in or open in time",
@@ -451,7 +454,8 @@ static void count_why(NkLanHost *h, int why) {
     case WHY_FULL: h->st.refused_full++; break;
     case WHY_BAD_PACKET: h->st.closed_bad_packet++; break;
     case WHY_WRONG_STATE: h->st.closed_wrong_state++; break;
-    case WHY_BAD_LOGIN: h->st.closed_bad_login++; break;
+    case WHY_BAD_LOGIN:
+    case WHY_SAME_ADDRESS: h->st.closed_bad_login++; break;
     case WHY_FLOOD: h->st.closed_flood++; break;
     case WHY_SLOW: h->st.closed_slow++; break;
     case WHY_HANDSHAKE: h->st.closed_handshake++; break;
@@ -548,7 +552,8 @@ static unsigned endings_step(NkLanHost *h, uint64_t now) {
 /* Frees a link whose connection is over. One that kept to the rules ends as Ending says; one closed
  * for what it sent or did not do is closed at once, and so is any while no place is free. */
 static void link_end(NkLanHost *h, Link *l, int why, uint64_t now, bool rx_owned) {
-    const bool gently = why == WHY_PEER_CLOSED || why == WHY_FOLLOWS || why == WHY_REPLACED;
+    const bool gently = why == WHY_PEER_CLOSED || why == WHY_FOLLOWS || why == WHY_REPLACED ||
+                        why == WHY_SAME_ADDRESS;
     const bool over = l->reset || (l->eof && l->tx_len == 0u);
     for (unsigned i = 0u; i < LAN_HOST_ENDINGS && gently && !over; i++) {
         Ending *e = &h->endings[i];
@@ -883,6 +888,14 @@ static void end_left_twin(NkLanHost *h, int pi, const uint8_t mac[NK_RELAY_MAC_L
     }
 }
 
+/* Tells the peer why its login is refused, for the closing that follows (link_end). */
+static int refuse_same_address(Link *l, uint64_t now) {
+    uint8_t pkt[NK_LOBBY_S2C_CHAT_SIZE];
+    (void)nk_lobby_login_refusal(pkt, NK_LOBBY_REFUSED_SAME_ADDRESS);
+    (void)link_queue(l, now, pkt, sizeof pkt, NULL, 0u);
+    return WHY_SAME_ADDRESS;
+}
+
 /* login_user_data: the product code (nine characters A-Z or 0-9), then the MAC (neither all ones
  * nor all zero), then the nickname, in PPSSPP's order; then this project's rules: no group MAC,
  * no MAC another player holds. A login that fails any closes the connection. */
@@ -895,7 +908,8 @@ static void host_login(NkLanHost *h, int pi, const uint8_t *pkt, uint64_t now) {
     const uint8_t *name = pkt + 1 + NK_RELAY_MAC_LEN;
     bool ok = nk_relay_product_ok(product) && nk_relay_mac_ok(mac) && (mac[0] & 1u) == 0u &&
               nickname_field_ok(name);
-    if (ok) end_left_twin(h, pi, mac, now);
+    const bool valid = ok;
+    if (valid) end_left_twin(h, pi, mac, now);
     for (unsigned i = 0u; i < NK_LAN_HOST_MAX_LOBBY && ok; i++) {
         const Player *o = &h->players[i];
         if ((int)i != pi && o->state == LOBBY_PLAYER && !o->link.closing &&
@@ -903,7 +917,7 @@ static void host_login(NkLanHost *h, int pi, const uint8_t *pkt, uint64_t now) {
             ok = false;
     }
     if (!ok) {
-        link_mark(&p->link, WHY_BAD_LOGIN);
+        link_mark(&p->link, valid ? refuse_same_address(&p->link, now) : WHY_BAD_LOGIN);
         return;
     }
     memcpy(p->mac, mac, NK_RELAY_MAC_LEN);

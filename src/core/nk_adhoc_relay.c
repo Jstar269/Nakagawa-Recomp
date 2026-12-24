@@ -51,7 +51,10 @@
  * Local play's address rules at the end of the file (nk_relay_parse_ipv4,
  * nk_relay_parse_ipv4_prefix, nk_relay_lan_address_ok, nk_relay_lan_peer_ok and
  * nk_relay_lan_join_ok; #4085, 2026-12-16) are this project's own: the player, the launcher and the
- * runtime check a Local play address with the same code the host does. */
+ * runtime check a Local play address with the same code the host does.
+ *
+ * The reason a Local play host gives for refusing a login (nk_lobby_login_refusal and
+ * nk_lobby_login_refused; #5896, 2026-12-24) is this project's own use of the CHAT packet. */
 
 #include "nk_adhoc_relay.h"
 
@@ -188,6 +191,31 @@ int nk_lobby_parse(const uint8_t *buf, size_t len, NkLobbyEvent *ev) {
         break;
     }
     return (int)need;
+}
+
+#define CHAT_MESSAGE_LEN 64u
+static const uint8_t s_refusal_mark[4] = {'N', 'K', 'L', 'R'};
+#define REFUSAL_AT (1u + CHAT_MESSAGE_LEN - sizeof s_refusal_mark - 1u) /* the mark, then the reason */
+
+size_t nk_lobby_login_refusal(uint8_t out[NK_LOBBY_S2C_CHAT_SIZE], NkLobbyLoginRefusal why) {
+    static const char text[] = "Another player in the room has the same MAC address.";
+    static const char from[] = "Nakagawa";
+    if (!out || why != NK_LOBBY_REFUSED_SAME_ADDRESS) return 0u;
+    memset(out, 0, NK_LOBBY_S2C_CHAT_SIZE);
+    out[0] = NK_LOBBY_CHAT;
+    memcpy(out + 1, text, sizeof text); /* ends before REFUSAL_AT, with its zero byte */
+    memcpy(out + REFUSAL_AT, s_refusal_mark, sizeof s_refusal_mark);
+    out[REFUSAL_AT + sizeof s_refusal_mark] = (uint8_t)why;
+    memcpy(out + 1u + CHAT_MESSAGE_LEN, from, sizeof from);
+    return NK_LOBBY_S2C_CHAT_SIZE;
+}
+
+NkLobbyLoginRefusal nk_lobby_login_refused(const uint8_t packet[NK_LOBBY_S2C_CHAT_SIZE]) {
+    if (!packet || packet[0] != NK_LOBBY_CHAT || packet[REFUSAL_AT - 1u] != 0u ||
+        memcmp(packet + REFUSAL_AT, s_refusal_mark, sizeof s_refusal_mark) != 0 ||
+        packet[REFUSAL_AT + sizeof s_refusal_mark] != NK_LOBBY_REFUSED_SAME_ADDRESS)
+        return NK_LOBBY_NOT_REFUSED;
+    return NK_LOBBY_REFUSED_SAME_ADDRESS;
 }
 
 size_t nk_relay_init(uint8_t out[NK_RELAY_INIT_SIZE], NkRelayInit type,

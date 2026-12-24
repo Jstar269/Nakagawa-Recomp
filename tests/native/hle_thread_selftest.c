@@ -15110,6 +15110,102 @@ static void test_local_play_host_lifecycle(void) {
 #endif
 }
 
+/* #5896: this console joins a Local play room in which another player has its MAC address, as after
+ * a portable folder was copied. The host is the test's own, pumped while the game waits. */
+static NkLanHost *s_lp_twin_host;
+static int s_lp_twin_done;
+
+static void lp_twin_wait(CpuState *cpu, unsigned events) {
+    for (int i = 0; i < 80 && s_adh_events < events; i++) {
+        nk_lan_host_pump(s_lp_twin_host);
+        cpu->r[4] = 20000u;
+        (void)sr_syscall(cpu, NID_SCE_KERNEL_DELAY_THREAD);
+    }
+}
+
+static void lp_twin_main_fn(CpuState *cpu) {
+    const char product[9] = {'T', 'E', 'S', 'T', '0', '0', '0', '0', '1'};
+    for (uint32_t i = 0u; i < 4u; i++) MEM_W8(ADH_ID + i, 0u);
+    for (uint32_t i = 0u; i < 9u; i++) MEM_W8(ADH_ID + 4u + i, (uint8_t)product[i]);
+    s_adh_events = 0u;
+    expect(net_call(ADH_NID_NET_INIT, 0x20000u, 0x20u, 0x1000u, 0x20u, 0x1000u) == 0u &&
+               adh(0x0c622081u /* sceWlanGetEtherAddr */, ADH_P2_SELF_MAC, 0u, 0u) == 0u,
+           "same address: the console's own MAC");
+    uint8_t mac[6], login[NK_LOBBY_LOGIN_SIZE];
+    for (uint32_t i = 0u; i < 6u; i++) mac[i] = MEM_R8(ADH_P2_SELF_MAC + i);
+    adh_p2_sock_t twin = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sin_family = AF_INET;
+    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    sa.sin_port = htons(nk_lan_host_lobby_port(s_lp_twin_host));
+    const bool sent = twin != ADH_P2_BAD_SOCK && connect(twin, (struct sockaddr *)&sa, sizeof(sa)) == 0 &&
+                      nk_lobby_login(login, mac, "Twin", "TEST00001") == sizeof(login) &&
+                      send(twin, (const char *)login, sizeof(login), 0) == (int)sizeof(login);
+    NkLanHostStats st;
+    memset(&st, 0, sizeof(st));
+    for (int i = 0; sent && i < 80 && st.players == 0u; i++) {
+        nk_lan_host_pump(s_lp_twin_host);
+        nk_lan_host_stats(s_lp_twin_host, &st);
+        cpu->r[4] = 20000u;
+        (void)sr_syscall(cpu, NID_SCE_KERNEL_DELAY_THREAD);
+    }
+    expect(st.players == 1u, "same address: the other player is in the room first");
+
+    s_test_toasts = 0u;
+    s_test_toast_head[0] = s_test_toast_text[0] = '\0';
+    expect(adh_init(0x2000u, 0x30u, ADH_ID) == 0u && adh(ADH_NID_ADD_HANDLER, ADH_HANDLER, 0u, 0u) == 0u &&
+               adh(ADH_NID_CREATE, adh_name(0, "LOCALGRP"), 0u, 0u) == 0u,
+           "same address: the game asks for its group");
+    lp_twin_wait(cpu, 1u);
+    expect(s_adh_events == 1u && adh_state() == 0u && ADH_AT(0).error != 0u,
+           "same address: the game hears that it is disconnected, as before");
+    const bool told = s_test_toasts == 1u && strcmp(s_test_toast_head, "Can't join the room") == 0 &&
+                     strstr(s_test_toast_text, "same console ID") != NULL &&
+                     strstr(s_test_toast_text, "New console ID") != NULL;
+    expect(told, "same address: the player reads the cause and the way out");
+    expect(adh(ADH_NID_CREATE, adh_name(0, "LOCALGRP"), 0u, 0u) != 0u && s_test_toasts == 1u,
+           "same address: a second try in the session says it no second time");
+    (void)adh(ADH_NID_TERM, 0u, 0u, 0u);
+    (void)net_call(ADH_NID_NET_TERM, 0u, 0u, 0u, 0u, 0u);
+    if (twin != ADH_P2_BAD_SOCK) adh_p2_close_sock(twin);
+    s_lp_twin_done = 1;
+}
+
+static void test_local_play_same_address(void) {
+#ifdef _WIN32
+    WSADATA wsa;
+    expect(WSAStartup(MAKEWORD(2, 2), &wsa) == 0, "same address: WSAStartup");
+#endif
+    NkLanHostConfig cfg;
+    char err[160], spec[64];
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.address = "127.0.0.1";
+    cfg.any_port_for_test = true;
+    s_lp_twin_host = nk_lan_host_start(&cfg, err, sizeof(err));
+    expect(s_lp_twin_host != NULL, "same address: the test's room opens");
+    if (s_lp_twin_host) {
+        snprintf(spec, sizeof(spec), "127.0.0.1:%u,%u", (unsigned)nk_lan_host_lobby_port(s_lp_twin_host),
+                 (unsigned)nk_lan_host_data_port(s_lp_twin_host));
+        const uint32_t loaded_end = adh_fixture_begin();
+        hle_test_setenv("SR_ADHOC_ENABLED", "1");
+        hle_test_setenv("SR_ADHOC_SERVER", spec);
+        hle_net_reset();
+        s_lp_twin_done = 0;
+        adh_run(ADH_P2_MAIN, lp_twin_main_fn);
+        expect(s_lp_twin_done, "same address: the game ran to its end");
+        hle_net_reset();
+        hle_test_setenv("SR_ADHOC_ENABLED", NULL);
+        hle_test_setenv("SR_ADHOC_SERVER", NULL);
+        adh_fixture_end(loaded_end);
+        nk_lan_host_stop(s_lp_twin_host);
+        s_lp_twin_host = NULL;
+    }
+#ifdef _WIN32
+    WSACleanup();
+#endif
+}
+
 /* ---- D2 & D12.{2,3,4,5} regressions -------------------------------------------------------- */
 static int s_d2_d12_tcp_done;
 static int s_d12_last_optlen;
@@ -84691,6 +84787,7 @@ static int hle_selftest_main(int argc, char **argv) {
         test_adhoc_audit_20261117_u02_scan();
         test_adhoc_online_real_tcp_loopback_e2e();
         test_local_play_host_lifecycle();
+        test_local_play_same_address();
         test_adhoc_d2_d12_regressions();
         test_adhoc_d1_lifetime_across_term();
         test_adhoc_d4_ptp_open_connect_regression();
@@ -84940,6 +85037,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_adhoc_audit_20261117_u02_scan();
     test_adhoc_online_real_tcp_loopback_e2e();
     test_local_play_host_lifecycle();
+    test_local_play_same_address();
     test_adhoc_d2_d12_regressions();
     test_adhoc_d1_lifetime_across_term();
     test_adhoc_d4_ptp_open_connect_regression();
