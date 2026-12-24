@@ -3704,6 +3704,7 @@ void player_app_read_system_preferences(PlayerApp *app) {
     if (!app) return;
     app->system_reduced_motion = nk_platform_prefers_reduced_motion();
     app->system_high_contrast = nk_platform_high_contrast();
+    app->game_takes_system_motion = nk_platform_host_kind() == NK_HOST_ANDROID;
 }
 
 static bool player_system_choice_resolve(PlayerSystemChoice choice, bool system) {
@@ -8563,6 +8564,13 @@ bool player_app_launch_begin(PlayerApp *app, int game_index, PlayerLaunchWork *w
         work->has_package_root = true;
     }
     work->settings = app->settings;
+    /* Automatic is answered here, on the launcher's own thread, for a game that cannot ask the
+       system itself. The game keeps this answer until it ends. */
+    if (app->game_takes_system_motion &&
+        work->settings.reduce_motion_choice == PLAYER_SYSTEM_CHOICE_AUTO) {
+        work->settings.reduce_motion_choice = player_app_reduce_motion(app)
+            ? PLAYER_SYSTEM_CHOICE_ON : PLAYER_SYSTEM_CHOICE_OFF;
+    }
     if (work->settings.save_backup_keep > 0) {
         player_app_save_stamp_now(work->save_backup_stamp, sizeof(work->save_backup_stamp));
     }

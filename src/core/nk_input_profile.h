@@ -820,7 +820,8 @@ void nk_input_gate_apply(NkInputGate *gate, uint32_t *held, uint32_t *pressed,
  * `aspect` is the window's width divided by its height. The layout is measured
  * in window heights, so every zone keeps its shape in pixels on any landscape
  * screen, and a drag of the same length moves the stick as far along either
- * axis. The left-hand zones keep their distance from the left edge, the
+ * axis. A window narrower than 4:3 gets a smaller pad, so that no two zones
+ * overlap (#5951). The left-hand zones keep their distance from the left edge, the
  * right-hand ones from the right edge. An aspect that is not above 0 stands for
  * the PSP screen's, NK_TOUCH_DEFAULT_ASPECT.
  *
@@ -841,9 +842,8 @@ typedef struct {
     bool active;
     bool is_stick;
     int64_t finger_id;
-    float x;            /* window heights from the left edge */
-    float y;            /* window heights from the top edge */
     uint32_t buttons;
+    uint8_t lx, ly;     /* the stick finger: the stick bytes */
 } NkTouchFinger;
 
 typedef struct {
@@ -871,7 +871,7 @@ void nk_touch_controls_sample(const NkTouchControls *tc, uint32_t *out_buttons,
  * presenter's is the window's pixels), the window less the strips along its
  * edges where a display cutout or the system's own gestures take the touches.
  * The layout is measured in that area's height, as it is in the window's
- * without one. The finger functions above take a finger in the area's own
+ * without one, or in less where the area is too narrow for it. The finger functions above take a finger in the area's own
  * normalised coordinates and the area's aspect: nk_touch_area_point gives
  * them for a finger in the window's, so a finger in a strip outside the area
  * presses nothing.
@@ -944,22 +944,26 @@ static inline NkTouchZone nk_touch_zone_rect_(uint32_t buttons, float x, float y
     return z;
 }
 
-/* The zones of a pad in `area`, in its unit. The layout in area heights: L and R this wide from
+/* The zones of a pad in `area`, in its unit. The layout in pad heights, u: L and R this wide from
  * their edge and this tall from the top; the D-pad and the stick placed from the left edge, the
  * face buttons' diamond (each button its arm from the middle) from the right edge; Select and
  * Start from near the middle to far from it on either side, from their top down to the bottom
- * edge. An area that is not above 0 high or wide gives the PSP screen's shape at unit height. */
+ * edge. The pad is as high as the area, or lower where the area is less than `narrowest` pad
+ * heights wide, since Select would reach the stick there: L, R and Pause then stay at the top
+ * edge and the rest at the bottom one. An area that is not above 0 high or wide gives the PSP screen's shape at unit height. */
 static inline void nk_touch_zones(const NkTouchArea *area, NkTouchZone out[NK_TOUCH_ZONE_COUNT]) {
     const float shoulder_w = 0.30f, shoulder_h = 0.18f;
     const float dpad_x = 0.26f, dpad_y = 0.45f, dpad_r = 0.12f, dpad_dead_r = 0.02f;
     const float stick_x = 0.26f, stick_y = 0.78f, stick_r = 0.14f;
     const float face_x = 0.26f, face_y = 0.56f, face_arm = 0.15f, face_r = 0.075f;
     const float menu_near = 0.04f, menu_far = 0.22f, menu_top = 0.84f;
+    const float narrowest = 1.32f;
     NkTouchArea a = {0.0f, 0.0f, NK_TOUCH_DEFAULT_ASPECT, 1.0f};
     if (area && area->w > 0.0f && area->h > 0.0f) a = *area;
-    const float u = a.h;
+    const float u = a.h > a.w / narrowest ? a.w / narrowest : a.h;
     const float left = a.x, top = a.y, right = a.x + a.w, middle = a.x + 0.5f * a.w;
-    const float face_cx = right - face_x * u, face_cy = top + face_y * u;
+    const float low = top + (a.h - u);   /* where a pad that ends at the bottom edge begins */
+    const float face_cx = right - face_x * u, face_cy = low + face_y * u;
     out[NK_TOUCH_ZONE_L] = nk_touch_zone_rect_(NK_PSP_BTN_LTRIGGER_BIT, left, top, shoulder_w * u,
                                                shoulder_h * u);
     out[NK_TOUCH_ZONE_R] = nk_touch_zone_rect_(NK_PSP_BTN_RTRIGGER_BIT, right - shoulder_w * u,
@@ -967,10 +971,10 @@ static inline void nk_touch_zones(const NkTouchArea *area, NkTouchZone out[NK_TO
     /* Pause sits between the shoulders, clear of both thumbs and the top edge. */
     out[NK_TOUCH_ZONE_PAUSE] = nk_touch_zone_disc_(0u, middle, top + 0.5f * shoulder_h * u, 0.065f, u);
     out[NK_TOUCH_ZONE_SELECT] = nk_touch_zone_rect_(NK_PSP_BTN_SELECT_BIT, middle - menu_far * u,
-                                                    top + menu_top * u, (menu_far - menu_near) * u,
+                                                    low + menu_top * u, (menu_far - menu_near) * u,
                                                     (1.0f - menu_top) * u);
     out[NK_TOUCH_ZONE_START] = nk_touch_zone_rect_(NK_PSP_BTN_START_BIT, middle + menu_near * u,
-                                                   top + menu_top * u, (menu_far - menu_near) * u,
+                                                   low + menu_top * u, (menu_far - menu_near) * u,
                                                    (1.0f - menu_top) * u);
     out[NK_TOUCH_ZONE_TRIANGLE] = nk_touch_zone_disc_(NK_PSP_BTN_TRIANGLE_BIT, face_cx,
                                                       face_cy - face_arm * u, face_r, u);
@@ -982,9 +986,9 @@ static inline void nk_touch_zones(const NkTouchArea *area, NkTouchZone out[NK_TO
                                                     face_cy, face_r, u);
     out[NK_TOUCH_ZONE_DPAD] = nk_touch_zone_disc_(NK_PSP_BTN_UP_BIT | NK_PSP_BTN_DOWN_BIT |
                                                       NK_PSP_BTN_LEFT_BIT | NK_PSP_BTN_RIGHT_BIT,
-                                                  left + dpad_x * u, top + dpad_y * u, dpad_r, u);
+                                                  left + dpad_x * u, low + dpad_y * u, dpad_r, u);
     out[NK_TOUCH_ZONE_DPAD].dead_r = dpad_dead_r * u;
-    out[NK_TOUCH_ZONE_STICK] = nk_touch_zone_disc_(0u, left + stick_x * u, top + stick_y * u,
+    out[NK_TOUCH_ZONE_STICK] = nk_touch_zone_disc_(0u, left + stick_x * u, low + stick_y * u,
                                                    stick_r, u);
 }
 

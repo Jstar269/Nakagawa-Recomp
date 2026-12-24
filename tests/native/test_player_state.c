@@ -1105,6 +1105,7 @@ typedef struct {
     char memstick[1024];
     char display[256];  /* "SR_RESOLUTION_SCALE=1;SR_PRESENT_SCALING=sharp;..." (#2150) */
     char contrast[16];  /* SR_HIGH_CONTRAST_FOCUS */
+    char motion[16];    /* SR_REDUCE_MOTION */
     char ace[256];      /* SR_ACE */
     char logic_60[16];
     char acceptance_frames[16];
@@ -1140,6 +1141,8 @@ static RepeatLaunchReport read_repeat_launch_report(const char *path) {
             copy_report_value(report.display, sizeof(report.display), line + 8);
         } else if (strncmp(line, "CONTRAST=", 9) == 0) {
             copy_report_value(report.contrast, sizeof(report.contrast), line + 9);
+        } else if (strncmp(line, "MOTION=", 7) == 0) {
+            copy_report_value(report.motion, sizeof(report.motion), line + 7);
         } else if (strncmp(line, "ACE=", 4) == 0) {
             copy_report_value(report.ace, sizeof(report.ace), line + 4);
         } else if (strncmp(line, "LOGIC_60=", 9) == 0) {
@@ -2385,6 +2388,8 @@ static int repeat_launch_child_mode(void) {
         }
         const char *contrast = getenv("SR_HIGH_CONTRAST_FOCUS");
         ok = ok && fprintf(report, "\nCONTRAST=%s", contrast ? contrast : "<unset>") >= 0;
+        const char *motion = getenv("SR_REDUCE_MOTION");
+        ok = ok && fprintf(report, "\nMOTION=%s", motion ? motion : "<unset>") >= 0;
         const char *ace = getenv("SR_ACE");
         const char *logic_60 = getenv("SR_EXPERIMENTAL_60HZ");
         const char *acceptance_frames = getenv("SR_HEADLESS_ACCEPT_PRESENTED_FRAMES");
@@ -40583,6 +40588,43 @@ int main(int argc, char **argv) {
             restore_environment_value("SR_HIGH_CONTRAST_FOCUS", old_contrast, had_contrast);
             free(old_contrast);
             printf("[PLAYER_STATE_TEST] saved high-contrast focus reaches the game PASS\n");
+        }
+
+        /* #5951: a game that cannot ask the system for reduced motion (Android) is told the
+           launcher's answer as it starts, On and Off still win over it, and the saved choice
+           stays Automatic. Any other game asks the system itself. */
+        {
+            static const struct {
+                bool told, system;
+                PlayerSystemChoice choice;
+                const char *want;
+            } cases[] = {
+                {true, true, PLAYER_SYSTEM_CHOICE_AUTO, "on"},
+                {true, false, PLAYER_SYSTEM_CHOICE_AUTO, "off"},
+                {true, true, PLAYER_SYSTEM_CHOICE_OFF, "off"},
+                {true, false, PLAYER_SYSTEM_CHOICE_ON, "on"},
+                {false, true, PLAYER_SYSTEM_CHOICE_AUTO, "system"},
+            };
+            const PlayerSystemChoice kept = rep->settings.reduce_motion_choice;
+            player_app_read_system_preferences(rep);
+            assert(!rep->game_takes_system_motion);   /* this test's host is no Android */
+            for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+                rep->game_takes_system_motion = cases[i].told;
+                rep->system_reduced_motion = cases[i].system;
+                rep->settings.reduce_motion_choice = cases[i].choice;
+                repeat_launch_and_settle(rep, 0, 3000, 3500, memstick1);
+                RepeatLaunchReport report = read_repeat_launch_report(report_path);
+                assert(report.valid);
+                if (strcmp(report.motion, cases[i].want) != 0) {
+                    fprintf(stderr, "Reduce motion case %u: child got %s, expected %s\n",
+                            (unsigned)i, report.motion, cases[i].want);
+                    assert(false);
+                }
+                assert(rep->settings.reduce_motion_choice == cases[i].choice);
+            }
+            rep->settings.reduce_motion_choice = kept;
+            player_app_read_system_preferences(rep);
+            printf("[PLAYER_STATE_TEST] the system's reduced motion reaches the game PASS\n");
         }
 
         /* #2150: a graphics preset reaches the launch environment of an Enhanced session

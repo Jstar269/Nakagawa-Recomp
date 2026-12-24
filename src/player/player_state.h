@@ -1622,6 +1622,9 @@ struct PlayerApp {
        last read them: what an AUTO accessibility choice follows. */
     bool system_reduced_motion;
     bool system_high_contrast;
+    /* A game cannot read the system's reduced motion itself (Android): it is told the
+       launcher's answer when it starts (#5951). */
+    bool game_takes_system_motion;
     /* settings.json was written by a newer player: it is kept as it is, this
      * session runs on the defaults, and settings_notice says so on every
      * Settings page (player_app_load_settings). */

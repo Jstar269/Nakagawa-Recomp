@@ -1760,6 +1760,16 @@ class AndroidAppContractTests(unittest.TestCase):
         self.assertIsNotNone(min_sdk, "minSdk")
         assert min_sdk is not None
         self.assertGreaterEqual(int(min_sdk.group(1)), 26, "ValueAnimator.areAnimatorsEnabled")
+        # A game draws on a guest's stack, where that Java call may not run (#5951): the launcher
+        # sends on or off, and the game asks the system only when it was sent neither.
+        for name in ("gui.c", "overlay/overlay_host.c"):
+            game = (ROOT / "src" / "rt" / name).read_text(encoding="utf-8")
+            with self.subTest(source=name):
+                self.assertEqual(len(re.findall(
+                    r"(?<!bool )nk_platform_prefers_reduced_motion\(\)", game)), 1)
+                self.assertRegex(game, r"nk_overlay_system_choice\(motion, false\) \|\|\s*"
+                                 r"\(nk_overlay_system_choice\(motion, true\) &&\s*"
+                                 r"nk_platform_prefers_reduced_motion\(\)\)")
 
     def test_the_player_starts_after_the_toolchain_variables_reach_native_code(self) -> None:
         """Under an ARM translation layer the player library has its own libc, which took the
@@ -1919,6 +1929,27 @@ class AndroidAppContractTests(unittest.TestCase):
                     traced = (work / f"trace-{name}").read_text(encoding="utf-8")
                     import_trace = "import " if imported is not None else ""
                     self.assertEqual(traced, f"{import_trace}{trace}{handler_trace}shutdown(no-exit-file) ")
+
+    @unittest.skipUnless(sys.platform.startswith("linux") and shutil.which("cc"), "needs a Linux C compiler")
+    def test_a_direct_launch_never_asks_the_system_for_reduced_motion(self) -> None:
+        """#5951: the game may not ask Java from a guest's stack, so the launcher sends its answer
+        in SR_REDUCE_MOTION, which reaches the runtime as sent. A title started without one gets
+        off, not the unset value that asks the system."""
+        with tempfile.TemporaryDirectory(prefix="nk-title-shim-") as tmp:
+            work = Path(tmp)
+            program = self._build_title_shim(work)
+            for name, imported, motion in (("unset", None, "off"), ("on", "on", "on"), ("off", "off", "off")):
+                with self.subTest(case=name):
+                    env = {key: value for key, value in os.environ.items()
+                           if key not in ("SR_REDUCE_MOTION", "NK_TEST_IMPORTED_ENV",
+                                          "NK_ANDROID_PID_FILE", "NK_ANDROID_EXIT_FILE")}
+                    env["NK_TEST_TRACE"] = str(work / f"trace-{name}")
+                    if imported is not None:
+                        env["NK_TEST_IMPORTED_ENV"] = f"SR_REDUCE_MOTION={imported}\n"
+                    ran = subprocess.run([str(program), "reduce-motion"], env=env, check=False, timeout=60)
+                    self.assertEqual(ran.returncode, 12)
+                    traced = (work / f"trace-{name}").read_text(encoding="utf-8")
+                    self.assertIn(f"motion={motion} ", traced)
 
     @unittest.skipUnless(sys.platform.startswith("linux") and shutil.which("cc"), "needs a Linux C compiler")
     def test_a_direct_launch_gets_the_bundled_project_fonts(self) -> None:
@@ -2089,12 +2120,14 @@ class AndroidAppContractTests(unittest.TestCase):
         self.assertNotRegex(launch, r'"SR_GPU_GE=[0-9]')
         self.assertIn('#define NK_PLAY_GPU_GE "1"',
                       (ROOT / "src" / "core" / "nk_platform.h").read_text(encoding="utf-8"))
+        # Reduced motion is never left for the runtime to ask Java (#5951).
+        self.assertEqual(statements[3], 'set_env_default("SR_REDUCE_MOTION", "off");')
         # The project fonts the APK unpacks to <files>/font, for a direct launch (#4012).
-        self.assertEqual(statements[3], "set_project_font_default();")
-        self.assertEqual(statements[4], '(void)nk_platform_host_startup("nakagawa-title");')
+        self.assertEqual(statements[4], "set_project_font_default();")
+        self.assertEqual(statements[5], '(void)nk_platform_host_startup("nakagawa-title");')
         # The perf-counters file (#5088), read once the log is open so the run log says why.
-        self.assertEqual(statements[5], "set_perf_counters_default();")
-        self.assertEqual(statements[6], "__wrap_exit(main(argc, argv));")
+        self.assertEqual(statements[6], "set_perf_counters_default();")
+        self.assertEqual(statements[7], "__wrap_exit(main(argc, argv));")
         self.assertIn("#include <SDL3/SDL_system.h>", shim)
         header = (ROOT / "src" / "core" / "nk_platform.h").read_text(encoding="utf-8")
         self.assertIn("bool nk_platform_android_import_environment(void *jni_env);", header)
@@ -4979,6 +5012,13 @@ int nk_shim_runtime_main(int argc, char **argv) {
         say(ge ? ge : "(unset)");
         say(" ");
         return 8;
+    }
+    if (strcmp(mode, "reduce-motion") == 0) {
+        const char *motion = getenv("SR_REDUCE_MOTION");
+        say("motion=");
+        say(motion ? motion : "(unset)");
+        say(" ");
+        return 12;
     }
     if (strcmp(mode, "font-dir") == 0) {
         const char *font = getenv("SR_FONTDIR");

@@ -355,7 +355,8 @@ nothing moved then, so a transition starting now is given one display frame of i
 its course at the beginning. nk_ui gives Clay the layout's size at the start of every frame, as Clay's lifecycle asks:
 Clay holds moves back on a frame whose size changed, and given the size only on a resize it took every frame for one.
 The in-game overlay follows the player's Reduce motion choice too: the launcher exports it as `SR_REDUCE_MOTION`
-(`on`, `off`, or `system` for Automatic, which the overlay resolves against Windows' setting as it draws), and the
+(`on`, `off`, or `system` for Automatic, which the overlay resolves against Windows' setting as it draws; on Android
+the launcher resolves Automatic itself as the game starts, because the game cannot ask the system), and the
 overlay keeps drawing while a transition eases. The goldens are stills at a clock that never moves, so their contexts
 cut motion too; the motion itself is tested at a moving clock in `tests/native/test_nk_ui_core.c`.
 

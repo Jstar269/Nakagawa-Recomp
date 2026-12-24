@@ -644,7 +644,9 @@ bool nk_platform_local_time_zone(int *standard_minutes, bool *daylight_now);
  * without a restart. On Windows, reduced motion is "Animation effects" turned off
  * (SPI_GETCLIENTAREAANIMATION) and high contrast is a contrast theme in use (SPI_GETHIGHCONTRAST).
  * On Android, reduced motion is "Remove animations" turned on (ValueAnimator.areAnimatorsEnabled
- * false, read through JNI on the calling thread) and high contrast is false. Elsewhere the player
+ * false, read through JNI on the calling thread) and high contrast is false. Only the launcher
+ * asks there: a game may run on a guest's stack, where no Java call is allowed (sr_coro.h), so it
+ * gets the launcher's answer in SR_REDUCE_MOTION (#5951). Elsewhere the player
  * reads no such setting and both are false. */
 bool nk_platform_prefers_reduced_motion(void);
 bool nk_platform_high_contrast(void);
