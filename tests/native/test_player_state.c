@@ -12582,7 +12582,7 @@ static void test_queue_case_build_during_check(const char *root) {
 
     assert(!player_app_start_package_build(app, queue_case_game(app, 1)));
     assert(app->active_view == VIEW_ERROR && app->last_error.return_view == VIEW_LIBRARY);
-    assert(strcmp(app->last_error.title, "Last build still being checked") == 0);
+    assert(strcmp(app->last_error.title, NK_UI_STR(ERROR_BUILD_CHECK_RUNNING_TITLE)) == 0);
     /* Nor does a tools download that is retried now take it. */
     assert(!player_app_prereq_start_fetch(app, "python", "nk_cli.py", root, root));
     assert(app->build_session.session_generation == taken);

@@ -10869,10 +10869,8 @@ static bool player_app_start_package_build_view(PlayerApp *app, int game_index,
        reported, and a queued one would wait again with the queue paused (#5910). */
     if (player_app_build_check_outstanding(app)) {
         player_app_set_error(
-            app, "PACKAGE_BUILD_IN_PROGRESS", "Last build still being checked",
-            "Nakagawa is still checking the build that just finished. Wait a moment, then "
-            "start the build again.",
-            "Back to library", VIEW_LIBRARY);
+            app, "PACKAGE_BUILD_IN_PROGRESS", NK_UI_STR(ERROR_BUILD_CHECK_RUNNING_TITLE),
+            NK_UI_STR(ERROR_BUILD_CHECK_RUNNING), NK_UI_STR(ERROR_BACK_TO_LIBRARY), VIEW_LIBRARY);
         return false;
     }
     if (game_index < 0 || game_index >= app->game_count) return false;
@@ -11651,8 +11649,7 @@ bool player_app_prereq_start_fetch(PlayerApp *app, const char *python_path,
     /* Nor may the fetcher take the session from a finished build that is still checked. */
     if (player_app_build_check_outstanding(app)) {
         player_app_prereq_fail(app, "PACKAGE_BUILD_IN_PROGRESS",
-            "Nakagawa is still checking the build that just finished. Wait a moment, then try "
-            "again.");
+                               NK_UI_STR(ERROR_BUILD_CHECK_RUNNING_DOWNLOAD));
         return false;
     }
     app->prerequisite_session_generation = app->build_session.session_generation;
