@@ -1629,6 +1629,8 @@ static double g_scroll_now = 37.0;
 static const NkUiDrawList *g_scroll_list;
 /* Whether those frames float a modal card with one button (71) over the list. */
 static bool g_scroll_card;
+/* The list's container; another id is another page's list. */
+static NkUiId g_scroll_id = 30u;
 
 /* Ten 44 px rows (ids 40 to 49) in a 100 px scroll container (id 30) at the
    window's top left. Returns the row activated this frame, or 0. */
@@ -1650,7 +1652,7 @@ static NkUiId draw_scroll_list(NkUi *ui, bool *wheel_left) {
     nk_ui_begin(ui, g_scroll_now);
     if (wheel_left != NULL) *wheel_left = nk_ui_take_event(ui, NK_UI_EV_WHEEL, &dir);
     if (nk_ui_begin_container(ui, 1u, &root, NULL)) {
-        if (nk_ui_begin_container(ui, 30u, &list, NULL)) {
+        if (nk_ui_begin_container(ui, g_scroll_id, &list, NULL)) {
             for (id = 40u; id < 50u; ++id) {
                 if (nk_ui_button(ui, id, "Row", NK_UI_BUTTON_GROW |
                                  (g_scroll_card ? NK_UI_BUTTON_DISABLED : 0u))) activated = id;
@@ -1775,6 +1777,24 @@ static int test_scroll_container(void) {
     (void)draw_scroll_list(ui, NULL);
     CHECK(drawn_text_top(ui, 45u) == top - 200 && scroll_offset(ui) == 200.0f,
           "a container starts where nk_ui_scroll_to asked");
+    nk_ui_destroy(ui);
+
+    /* The same list on a page that takes another scrolling page's place (#5916): asked for
+       again on the second frame, it is still there. Clay's first layout of it can count its
+       content for the container that was in its place. */
+    ui = nk_ui_create(&config);
+    CHECK(ui != NULL, "create third scroll context");
+    set_test_window(ui);
+    g_scroll_id = 31u;
+    (void)draw_scroll_list(ui, NULL);
+    (void)draw_scroll_list(ui, NULL);
+    g_scroll_id = 30u;
+    for (frame = 0; frame < 3; ++frame) {
+        nk_ui_scroll_to(ui, 30u, 200.0f);
+        (void)draw_scroll_list(ui, NULL);
+        CHECK(drawn_text_top(ui, 45u) == top - 200 && scroll_offset(ui) == 200.0f,
+              "a page that replaces a scrolling one starts where nk_ui_scroll_to asked");
+    }
     nk_ui_destroy(ui);
     return 1;
 }

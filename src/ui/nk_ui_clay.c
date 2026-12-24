@@ -853,8 +853,9 @@ void nk_ui_clay_set_pointer(void *opaque_clay, float x, float y, bool down) {
 }
 
 /* Moves scroll container id to show its content from offset down: Clay's own
-   offset when Clay knows the container, clamped to its last content, or the
-   start it opens at. */
+   offset when Clay knows the container and its content, clamped to that, or the
+   start it opens at. A container's first layout can leave its content unknown, and
+   clamping to that would put it back at its top. */
 void nk_ui_clay_scroll_to(void *opaque_clay, NkUiId id, float offset) {
     NkUiClay *clay = (NkUiClay *)opaque_clay;
     Clay_Context *restore;
@@ -870,7 +871,7 @@ void nk_ui_clay_scroll_to(void *opaque_clay, NkUiId id, float offset) {
     Clay_SetCurrentContext(clay->context);
     data = Clay_GetScrollContainerData(nk_ui_clay_container_id(id));
     Clay_SetCurrentContext(restore);
-    if (data.found) {
+    if (data.found && data.contentDimensions.height > 0.0f) {
         float max = data.contentDimensions.height - data.scrollContainerDimensions.height;
         data.scrollPosition->y = -(offset < max ? offset : (max > 0.0f ? max : 0.0f));
         return;

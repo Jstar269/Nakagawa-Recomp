@@ -9379,6 +9379,60 @@ class NativePlayerUiTests(unittest.TestCase):
                                  motion=True)
         self.assertEqual(self.screens(handed)[-1][1], self.LOVE_ALL_ROUTE)
 
+    @staticmethod
+    def credits_offsets(run: dict[str, object]) -> list[tuple[int, int]]:
+        """Where Love All's list was and how far it goes, each time it moved."""
+        return [(int(offset), int(most)) for offset, most in re.findall(
+            r"^\[PLAYER_UI_TEST\] love_all_scroll offset=(\d+) max=(\d+) rolling=[01]\r?$",
+            str(run["stdout"]), re.M)]
+
+    def test_next_ui_credits_open_at_the_top_and_a_held_key_scrolls_them(self) -> None:
+        """#5916: with Reduce motion on, Love All opens at its top and stands still, from the code
+        and from About. Down held scrolls it step by step. Failing before: it opened at its end,
+        where Back is, and a held Down jumped there."""
+        still = self.secret_run(("WAIT_MS=100",) + self.SECRET_KEYS + ("WAIT_MS=400",))
+        self.assertEqual([offset for offset, _ in self.credits_offsets(still)], [0])
+        about = self.next_ui_run(
+            "library", ("WAIT_MS=100", "MOUSE_ON=" + str(0x0F02), "MOUSE_DOWN", "MOUSE_UP",
+                        "WAIT_MS=200", "MOUSE_ON=" + str(0x3002), "MOUSE_DOWN", "MOUSE_UP",
+                        "WAIT_MS=300"), settings={"theme_unlocks": ["wave"]})
+        self.assertEqual(self.screens(about)[-1][1], self.LOVE_ALL_ROUTE)
+        self.assertEqual([offset for offset, _ in self.credits_offsets(about)], [0])
+        held = self.secret_run(("WAIT_MS=100",) + self.SECRET_KEYS + (
+            "WAIT_MS=200", "KEY_DOWN_HOLD", "WAIT_MS=800", "KEY_DOWN_UP", "WAIT_MS=200"))
+        offsets = self.credits_offsets(held)
+        self.assertGreater(len(offsets), 3, offsets)
+        self.assertEqual({offset % 72 for offset, _ in offsets}, {0}, "whole steps")
+        self.assertLess(offsets[-1][0], offsets[-1][1], "it did not jump to the end")
+
+    def test_next_ui_settings_over_the_credits_take_the_keys(self) -> None:
+        """#5916: Settings opened over Love All moves its own focus with Down, and the credits are
+        where they were once it closes. Failing before: the hidden list took Up and Down."""
+        run = self.secret_run(("WAIT_MS=100",) + self.SECRET_KEYS + (
+            "WAIT_MS=200", "KEY_DOWN", "KEY_DOWN", "WAIT_MS=60", "KEY_S", "WAIT_MS=200",
+            "KEY_DOWN", "WAIT_MS=60", "KEY_DOWN", "WAIT_MS=60", "KEY_ESCAPE", "WAIT_MS=300"))
+        self.assertEqual([view for view, _ in self.screens(run)][-3:],
+                         ["library", "settings", "library"])
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        self.assertGreaterEqual(len({frame["next_focus"] for frame in frames
+                                     if frame["view"] == "settings"}), 3, "Down moved twice")
+        self.assertEqual([offset for offset, _ in self.credits_offsets(run)], [0, 72, 144])
+
+    def test_next_ui_credits_can_be_dragged_while_they_roll(self) -> None:
+        """#5916: a drag moves Love All's list while it rolls, and ends the roll. Failing before:
+        the roll put the list back in each frame."""
+        run = self.secret_run(("WAIT_MS=100",) + self.SECRET_KEYS + (
+            "WAIT_MS=4500", "MOUSE_MOVE=640,500", "MOUSE_DOWN", "WAIT_MS=60",
+            "MOUSE_MOVE=640,400", "WAIT_MS=60", "MOUSE_MOVE=640,300", "WAIT_MS=300", "MOUSE_UP",
+            "WAIT_MS=600"), motion=True)
+        offsets = [offset for offset, _ in self.credits_offsets(run)]
+        jumps = [b - a for a, b in zip(offsets, offsets[1:], strict=False)]
+        self.assertIn("rolling=1", str(run["stdout"]), "the list rolled first")
+        self.assertGreater(max(jumps), 80, offsets)
+        self.assertGreaterEqual(min(jumps), -2, "it never went back to where the roll was")
+        self.assertIn("rolling=0", str(run["stdout"]).split("love_all_scroll")[-1])
+
     # The pictures of the launcher's secret a review looks at: (name, events after the code,
     # settings, motion). The toast is taken mid-ripple; Love All with Reduce motion on, which
     # opens it at once and holds it at its top, after the greeting has gone.
