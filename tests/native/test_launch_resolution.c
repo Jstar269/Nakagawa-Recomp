@@ -1104,17 +1104,59 @@ static void test_no_iso_child_environment(const char *test_executable,
            (--cheats-file) is read as written, without the choices. */
         char cheats_dir[NK_MAX_PATH + 16];
         char choices[NK_MAX_PATH];
+        char older[NK_MAX_PATH];
+        char database[NK_MAX_PATH + 32];
+        char own[NK_MAX_PATH + 48];
         char expected[NK_MAX_PATH * 2 + 64];
         char kept[NK_MAX_PATH + 8];
         assert(snprintf(cheats_dir, sizeof(cheats_dir), "%s%ccheats", per_user_root, sep) < (int)sizeof(cheats_dir));
         assert(nk_platform_mkdir_p(cheats_dir));
-        assert(nk_launch_cheat_choices_path(per_user_root, session.disc_id, choices, sizeof(choices)));
-        assert(snprintf(expected, sizeof(expected), "%s%cTEST00006.choices", cheats_dir, sep) < (int)sizeof(expected));
+        assert(snprintf(own, sizeof(own), "%s%cTEST00006.ini", cheats_dir, sep) < (int)sizeof(own));
+        assert(snprintf(database, sizeof(database), "%s%ccheat.db", cheats_dir, sep) < (int)sizeof(database));
+        assert(snprintf(older, sizeof(older), "%s%cTEST00006.choices", cheats_dir, sep) < (int)sizeof(older));
+        /* One file for each list (#5897). */
+        assert(nk_launch_cheat_choices_path(per_user_root, session.disc_id, database, choices, sizeof(choices)));
+        assert(snprintf(expected, sizeof(expected), "%s%cTEST00006.db.choices", cheats_dir, sep) <
+               (int)sizeof(expected));
         assert(strcmp(choices, expected) == 0);
-        assert(!nk_launch_cheat_choices_path("", session.disc_id, choices, sizeof(choices)) && choices[0] == '\0');
-        assert(!nk_launch_cheat_choices_path(per_user_root, session.disc_id, choices, 8u) && choices[0] == '\0');
-        assert(nk_launch_cheat_choices_path(per_user_root, session.disc_id, choices, sizeof(choices)));
+        assert(!nk_launch_cheat_choices_path("", session.disc_id, own, choices, sizeof(choices)) &&
+               choices[0] == '\0');
+        assert(!nk_launch_cheat_choices_path(per_user_root, session.disc_id, own, choices, 8u) &&
+               choices[0] == '\0');
+        assert(!nk_launch_saved_cheat_choices(per_user_root, session.disc_id, own, choices, sizeof(choices)) &&
+               choices[0] == '\0');
+        assert(nk_launch_cheat_choices_path(per_user_root, session.disc_id, own, choices, sizeof(choices)));
+        assert(snprintf(expected, sizeof(expected), "%s%cTEST00006.own.choices", cheats_dir, sep) <
+               (int)sizeof(expected));
+        assert(strcmp(choices, expected) == 0);
+        /* The game is given the choices of the list it reads. The own file has none yet, so the
+           database's are not its; the file older versions wrote for both lists is, until the
+           list has its own. */
+        assert(snprintf(kept, sizeof(kept), "%s%cTEST00006.db.choices", cheats_dir, sep) < (int)sizeof(kept));
+        write_file(database, "_S TEST-00006\n");
+        write_file(kept, "nakagawa-cheat-choices 1\n");
+        run_probe(&session, report_path, observed, sizeof(observed));
+        assert(snprintf(expected, sizeof(expected), "SR_CHEATS_FILE=%s\nSR_CHEATS_CHOICES=%s\n", database, kept) <
+               (int)sizeof(expected));
+        assert(strstr(observed, expected) != NULL);
+        write_file(own, "_S TEST-00006\n");
+        run_probe(&session, report_path, observed, sizeof(observed));
+        assert(snprintf(expected, sizeof(expected), "SR_CHEATS_FILE=%s\nSR_CHEATS_CHOICES=\n", own) <
+               (int)sizeof(expected));
+        assert(strstr(observed, expected) != NULL);
+        write_file(older, "nakagawa-cheat-choices 1\n");
+        run_probe(&session, report_path, observed, sizeof(observed));
+        assert(snprintf(expected, sizeof(expected), "SR_CHEATS_CHOICES=%s\n", older) < (int)sizeof(expected));
+        assert(strstr(observed, expected) != NULL);
         write_file(choices, "nakagawa-cheat-choices 1\n");
+        run_probe(&session, report_path, observed, sizeof(observed));
+        assert(snprintf(expected, sizeof(expected), "SR_CHEATS_CHOICES=%s\n", choices) < (int)sizeof(expected));
+        assert(strstr(observed, expected) != NULL);
+        assert(remove(own) == 0);
+        run_probe(&session, report_path, observed, sizeof(observed));
+        assert(snprintf(expected, sizeof(expected), "SR_CHEATS_CHOICES=%s\n", kept) < (int)sizeof(expected));
+        assert(strstr(observed, expected) != NULL);
+        assert(remove(database) == 0 && remove(kept) == 0 && remove(older) == 0);
         run_probe(&session, report_path, observed, sizeof(observed));
         assert(snprintf(expected, sizeof(expected), "SR_CHEATS_CHOICES=%s\n", choices) < (int)sizeof(expected));
         assert(strstr(observed, expected) != NULL);

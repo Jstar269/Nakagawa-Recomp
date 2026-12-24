@@ -848,15 +848,11 @@ static void test_panel(const char *root) {
     assert(nk_cheat_panel_set(&panel, 0u, false, error, sizeof(error)) && panel.on[0] == 0u && panel.chosen);
     nk_cheat_panel_close(&panel);
 
-    /* The game's own file wins over the database. Its _C lines decide until a choice is made,
-       and the choices saved for the database's cheat name no cheat here. */
+    /* The game's own file wins over the database. Its _C lines decide until a choice is made in
+       it: the choices saved for the database's list are not this list's (#5897). */
     put_text(own, own_file);
     assert(nk_cheat_panel_open(&panel, root, "TEST00006"));
     assert(panel.has_file && !panel.database && strcmp(panel.file, own) == 0 && panel.count == 3u);
-    assert(panel.chosen && panel.on[0] == 0u && panel.on[1] == 0u && panel.on[2] == 0u);
-    assert(remove(panel.choices) == 0);
-    nk_cheat_panel_close(&panel);
-    assert(nk_cheat_panel_open(&panel, root, "TEST00006"));
     assert(!panel.chosen && panel.on[0] == 0u && panel.on[1] == 1u && panel.on[2] == 0u);
     nk_cheat_panel_counts(&panel, &on, &refused);
     assert(on == 1u && refused == 0u);
@@ -897,7 +893,142 @@ static void test_panel(const char *root) {
     assert(panel.problem[0] == '\0' && panel.chosen && panel.on[0] == 0u && panel.on[1] == 0u);
     assert(remove(panel.choices) == 0);
     nk_cheat_panel_close(&panel);
-    assert(remove(own) == 0 && remove(database) == 0);
+    assert(remove(own) == 0);
+    /* The database's list is back, with its own choices: its one cheat was turned off. */
+    assert(nk_cheat_panel_open(&panel, root, "TEST00006"));
+    assert(panel.database && panel.chosen && panel.count == 1u && panel.on[0] == 0u);
+    assert(remove(panel.choices) == 0);
+    nk_cheat_panel_close(&panel);
+    assert(remove(database) == 0);
+}
+
+/* Opens the game's list and checks which file it is and which cheats are on, one letter for
+ * each cheat of the file: '1' on, '0' off. */
+static void expect_panel(NkCheatPanel *panel, const char *root, bool database, const char *on) {
+    assert(nk_cheat_panel_open(panel, root, "TEST00006"));
+    assert(panel->database == database && panel->problem[0] == '\0' && panel->count == strlen(on));
+    for (size_t i = 0u; i < panel->count; i++) {
+        assert(panel->on[i] == (on[i] == '1' ? 1u : 0u));
+        assert(panel_state(panel, i) == (on[i] == '1' ? NK_CHEAT_ON : NK_CHEAT_OFF));
+    }
+}
+
+/* The database's list and the game's own file keep their choices apart (#5897): a change in one
+ * leaves the other's alone, in both directions, also for a cheat that stands in both, and the one
+ * choices file older versions wrote for both lists is read as before and lost by neither. */
+static void test_panel_keeps_the_lists_apart(const char *root) {
+    static const char database_file[] =
+        "_S TEST-00006\n"
+        "_C0 Only in the database\n"
+        "_L 0x00001000 0x00000001\n"
+        "_C0 Same name\n"
+        "_L 0x00001001 0x00000002\n"
+        "_C0 Same name and code\n"
+        "_L 0x00001002 0x00000003\n";
+    static const char own_file[] =
+        "_S TEST-00006\n"
+        "_C0 Only in my file\n"
+        "_L 0x00001003 0x00000004\n"
+        "_C0 Same name\n"
+        "_L 0x00001004 0x00000005\n"
+        "_C0 Same name and code\n"
+        "_L 0x00001002 0x00000003\n";
+    const char sep = nk_platform_path_separator();
+    NkCheatPanel panel;
+    char own[NK_MAX_PATH + 32], older[NK_MAX_PATH + 32], blocked[NK_MAX_PATH];
+    char database[NK_MAX_PATH];
+    char error[384];
+    char *before, *after;
+    size_t before_size, after_size;
+    assert(snprintf(own, sizeof(own), "%s%ccheats%cTEST00006.ini", root, sep, sep) < (int)sizeof(own));
+    assert(snprintf(older, sizeof(older), "%s%ccheats%cTEST00006.choices", root, sep, sep) < (int)sizeof(older));
+    assert(nk_cheat_db_path(root, database, sizeof(database)));
+
+    /* Two cheats of the database on; then an own file, whose list has none of them on. */
+    put_text(database, database_file);
+    expect_panel(&panel, root, true, "000");
+    assert(nk_cheat_panel_set(&panel, 1u, true, error, sizeof(error)));
+    assert(nk_cheat_panel_set(&panel, 2u, true, error, sizeof(error)));
+    nk_cheat_panel_close(&panel);
+    put_text(own, own_file);
+    expect_panel(&panel, root, false, "000");
+    assert(nk_cheat_panel_set(&panel, 0u, true, error, sizeof(error)));
+    nk_cheat_panel_close(&panel);
+    expect_panel(&panel, root, false, "100");
+    nk_cheat_panel_close(&panel);
+
+    /* The own file is gone: the database's two are still on. A change here, and the own file's
+       choice is there again when the file is. */
+    assert(remove(own) == 0);
+    expect_panel(&panel, root, true, "011");
+    assert(nk_cheat_panel_set(&panel, 2u, false, error, sizeof(error)));
+    nk_cheat_panel_close(&panel);
+    put_text(own, own_file);
+    expect_panel(&panel, root, false, "100");
+    /* The cheat with the same name and code is on in this list alone. */
+    assert(nk_cheat_panel_set(&panel, 2u, true, error, sizeof(error)));
+
+    /* A choice that cannot be saved (a folder stands where the file goes) leaves the switch and
+       both lists' choices as they were. */
+    snprintf(blocked, sizeof(blocked), "%s", panel.choices);
+    before = read_all(blocked, &before_size);
+    assert(before && remove(blocked) == 0 && nk_platform_mkdir_p(blocked));
+    assert(!nk_cheat_panel_set(&panel, 1u, true, error, sizeof(error)) && strstr(error, "could not be saved"));
+    assert(panel.on[0] == 1u && panel.on[1] == 0u && panel.on[2] == 1u);
+    nk_cheat_panel_close(&panel);
+    assert(nk_platform_remove_empty_dir(blocked));
+    put_text(blocked, before);
+    free(before);
+    expect_panel(&panel, root, false, "101");
+    nk_cheat_panel_close(&panel);
+    assert(remove(own) == 0);
+    expect_panel(&panel, root, true, "010");
+
+    /* The database lost a cheat that was on: the file holds only the list's own cheats after the
+       next change, so it cannot grow from one database to the next. */
+    nk_cheat_panel_close(&panel);
+    put_text(database, "_S TEST-00006\n_C0 A new one\n_L 0x00001006 0x00000006\n");
+    expect_panel(&panel, root, true, "0");
+    assert(nk_cheat_panel_set(&panel, 0u, true, error, sizeof(error)));
+    after = read_all(panel.choices, &after_size);
+    assert(after && strstr(after, " A new one\n") && !strstr(after, "Same name"));
+    free(after);
+
+    /* The file older versions shared between the lists: the text both versions write, under the
+       older name. Each list reads it while it has no file of its own, a change in one list
+       leaves it for the other, and nothing writes it again. */
+    assert(remove(panel.choices) == 0 && remove(blocked) == 0);
+    nk_cheat_panel_close(&panel);
+    put_text(database, database_file);
+    expect_panel(&panel, root, true, "000");
+    assert(nk_cheat_panel_set(&panel, 0u, true, error, sizeof(error)));
+    assert(nk_cheat_panel_set(&panel, 1u, true, error, sizeof(error)));
+    assert(rename(panel.choices, older) == 0);
+    nk_cheat_panel_close(&panel);
+    before = read_all(older, &before_size);
+    assert(before);
+    expect_panel(&panel, root, true, "110");
+    nk_cheat_panel_close(&panel);
+    put_text(own, own_file);
+    expect_panel(&panel, root, false, "000");
+    assert(panel.chosen);
+    assert(nk_cheat_panel_set(&panel, 0u, true, error, sizeof(error)));
+    nk_cheat_panel_close(&panel);
+    expect_panel(&panel, root, false, "100");
+    assert(remove(panel.choices) == 0);
+    nk_cheat_panel_close(&panel);
+    assert(remove(own) == 0);
+    expect_panel(&panel, root, true, "110");
+    assert(nk_cheat_panel_set(&panel, 0u, false, error, sizeof(error)));
+    after = read_all(older, &after_size);
+    assert(after && after_size == before_size && memcmp(after, before, before_size) == 0);
+    free(after);
+    free(before);
+    nk_cheat_panel_close(&panel);
+    expect_panel(&panel, root, true, "010");
+    assert(remove(panel.choices) == 0 && remove(older) == 0);
+    nk_cheat_panel_close(&panel);
+    assert(remove(database) == 0);
 }
 
 /* The socket calls the loopback route test needs, the same on Windows and Linux. */
@@ -1680,6 +1811,7 @@ int main(void) {
     test_enabled_cheats_start_off(root);
     test_state_character_is_never_a_reason(root);
     test_panel(root);
+    test_panel_keeps_the_lists_apart(root);
     test_route_over_loopback(root);
 #if defined(__linux__) && !defined(__ANDROID__)
     test_native_sender_takes_the_page_request();

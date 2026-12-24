@@ -1854,18 +1854,25 @@ so it is never applied in part. The panel's own **Cheats: On / Off** is the same
 one in Settings, and a line says what a start will apply: nothing while the setting is off, or
 how many cheats while it is on. A change applies the next time the game starts.
 
-What you choose is remembered for that game in a small text file beside the cheat files, and
-your cheat file is never rewritten:
+What you choose is remembered for that game in a small text file beside the cheat files, one for
+your own cheat file and one for the database, and your cheat file is never rewritten:
 
 ```text
-<user data>/cheats/<DISC_ID>.choices      for example  <user data>/cheats/ULUS12345.choices
+<user data>/cheats/<DISC_ID>.own.choices      for your own file, for example  ULUS12345.own.choices
+<user data>/cheats/<DISC_ID>.db.choices       for the database, for example   ULUS12345.db.choices
 ```
 
+- A change in one list leaves the other's choices alone: add your own file, change it and remove
+  it again, and the cheats you turned on in the database's list are still on.
+- Older versions kept one file for both, `<DISC_ID>.choices`. A list without a file of its own
+  still reads it. It is never changed, and an older version you go back to reads only that file, so
+  it has the choices it saved last.
 - Until you change a cheat in the panel there is no such file, and the cheat file's own `_C0`
   and `_C1` decide, as described under **The file** below.
 - Once it exists, a cheat is on only when the file names it, whatever its `_C` line says. A
   choice names a cheat by its name and its code lines, so a cheat whose codes you edit is a
-  new cheat and starts off. Delete the file to go back to the cheat file's own `_C` lines.
+  new cheat and starts off. Delete the file, and an older version's `<DISC_ID>.choices` if there
+  is one, to go back to the cheat file's own `_C` lines.
 - The launcher passes it to the game as `SR_CHEATS_CHOICES` (empty when the game has none). A
   choices file that cannot be read whole refuses every cheat by name, on a `CHEATS:` line,
   rather than guess which were on; the panel says so and saves new choices at your next change.
@@ -1885,7 +1892,7 @@ recompiler translated, and an address in a game whose image is not where a PSP h
   to read one file you name instead of the game's own (the file must exist). Neither is saved.
 
 The launcher then starts the game with `SR_CHEATS=1`, `SR_CHEATS_FILE=<the file>` and
-`SR_CHEATS_CHOICES=<the game's choices file, when it has one>`. It exports all three for every
+`SR_CHEATS_CHOICES=<the choices file for that list, when it has one>`. It exports all three for every
 game it starts (`SR_CHEATS=0` and empty names while cheats are off), so a value left in your
 environment never turns cheats on. With cheats off the runtime opens no
 cheat file and writes nothing.

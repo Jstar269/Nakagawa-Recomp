@@ -164,9 +164,11 @@ void nk_cheat_db_result_text(NkCheatDbStatus status, const NkCheatDbCounts *coun
  * The game's page lists the cheats of the file a launch would read for the game
  * (nk_launch_title_cheats_file: cheats/<DISC>.ini, else the disc's section of cheats/cheat.db)
  * and turns each on or off. The user's cheat file is never rewritten: what is on is saved
- * beside it as cheats/<DISC>.choices (src/core/nk_cheats.h, "Saved choices"), which a launch
- * with cheats on hands to the runtime. Until the panel saves a choice, the file's own _C lines
- * decide, as they did before the panel existed. Nothing here reads the network.
+ * beside it, in one file for each of the two lists (nk_launch_cheat_choices_path;
+ * src/core/nk_cheats.h, "Saved choices"), which a launch with cheats on hands to the runtime. A
+ * change in one list leaves the other's choices alone. Until the panel saves a choice, the
+ * file's own _C lines decide, as they did before the panel existed. Nothing here reads the
+ * network.
  *
  * The list is checked for a PSP's memory layout, which is where the package route places a
  * game. A write into code the recompiler translated, and a game whose image is not where a PSP
@@ -178,7 +180,7 @@ typedef struct {
     uint8_t *on;             /* one per cheat of set: nonzero when a launch has it on */
     size_t count;
     char file[NK_MAX_PATH];     /* the cheat file a launch reads; "" when the path cannot be made */
-    char choices[NK_MAX_PATH];  /* where the choices are saved */
+    char choices[NK_MAX_PATH];  /* where this list's choices are saved */
     char disc_id[32];           /* the game's disc ID, which the reader matches _S lines by */
     bool has_file;           /* file exists */
     bool database;           /* file is the cheat database, not the game's own file */

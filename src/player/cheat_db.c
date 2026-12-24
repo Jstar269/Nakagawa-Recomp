@@ -717,8 +717,9 @@ void nk_cheat_db_result_text(NkCheatDbStatus status, const NkCheatDbCounts *coun
  * src/rt/cheats.c); the run checks every address again against the layout it really has. */
 #define CHEAT_PANEL_USER_END 0x0C000000u
 
-/* Reads the cheat file, with the saved choices when the game has them, into panel->set. */
-static void panel_load(NkCheatPanel *panel, const char *disc_id) {
+/* Reads the cheat file, with the choices saved in `saved` ("" when there are none), into
+ * panel->set. */
+static void panel_load(NkCheatPanel *panel, const char *disc_id, const char *saved) {
     NkCheatConfig config;
     unsigned char *choices = NULL;
     size_t choices_size = 0u;
@@ -736,8 +737,8 @@ static void panel_load(NkCheatPanel *panel, const char *disc_id) {
     config.disc_id = disc_id;
     config.user_base = NK_CHEATS_ADDRESS_BASE;
     config.user_end = CHEAT_PANEL_USER_END;
-    if (panel->choices[0] && nk_platform_file_exists(panel->choices)) {
-        if (nk_read_file_bounded(panel->choices, NK_CHEATS_MAX_CHOICES_BYTES, &choices, &choices_size) !=
+    if (saved[0]) {
+        if (nk_read_file_bounded(saved, NK_CHEATS_MAX_CHOICES_BYTES, &choices, &choices_size) !=
             NK_READ_FILE_OK) {
             snprintf(panel->problem, sizeof(panel->problem),
                      "Couldn't read the saved choices for this game. A game started now applies no "
@@ -784,10 +785,12 @@ static void panel_load(NkCheatPanel *panel, const char *disc_id) {
 
 bool nk_cheat_panel_open(NkCheatPanel *panel, const char *data_root, const char *disc_id) {
     char database[NK_MAX_PATH];
+    char saved[NK_MAX_PATH];
     if (!panel) return false;
     memset(panel, 0, sizeof(*panel));
     if (!nk_launch_title_cheats_file(data_root, disc_id, panel->file, sizeof(panel->file)) ||
-        !nk_launch_cheat_choices_path(data_root, disc_id, panel->choices, sizeof(panel->choices))) {
+        !nk_launch_cheat_choices_path(data_root, disc_id, panel->file, panel->choices,
+                                      sizeof(panel->choices))) {
         panel->file[0] = '\0';
         panel->choices[0] = '\0';
         return false;
@@ -796,7 +799,10 @@ bool nk_cheat_panel_open(NkCheatPanel *panel, const char *data_root, const char 
                       strcmp(database, panel->file) == 0;
     /* The disc ID is kept for the reloads a change makes: the reader matches _S lines by it. */
     snprintf(panel->disc_id, sizeof(panel->disc_id), "%s", disc_id);
-    panel_load(panel, panel->disc_id);
+    /* What a launch would read: this list's choices, or an older version's shared file. A change
+       is saved to panel->choices either way, so it never touches the other list's. */
+    (void)nk_launch_saved_cheat_choices(data_root, disc_id, panel->file, saved, sizeof(saved));
+    panel_load(panel, panel->disc_id, saved);
     return true;
 }
 
@@ -840,7 +846,7 @@ bool nk_cheat_panel_set(NkCheatPanel *panel, size_t index, bool on, char *error,
         return false;
     }
     free(text);
-    panel_load(panel, panel->disc_id);
+    panel_load(panel, panel->disc_id, panel->choices);
     return true;
 }
 

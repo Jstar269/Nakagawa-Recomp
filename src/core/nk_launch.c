@@ -139,6 +139,14 @@ bool nk_launch_runtime_reads_wide_shape(const char *executable_path) {
     return launch_runtime_names(executable_path, "wide" "shape");
 }
 
+/* <user_data_root>/cheats/cheat.db, the cheat database Settings downloads or imports
+   (src/player/cheat_db.h). */
+static bool launch_cheat_database_path(const char *user_data_root, char *out_path, size_t out_size) {
+    char sep = nk_platform_path_separator();
+    int written = snprintf(out_path, out_size, "%s%ccheats%ccheat.db", user_data_root, sep, sep);
+    return written > 0 && (size_t)written < out_size;
+}
+
 /* The cheat file a launch with cheats on names (#2639): the one the session names, else
    <user_data_root>/cheats/<DISC>.ini with the disc ID as the package folders spell it
    (ULUS12345), or, when that file does not exist, <user_data_root>/cheats/cheat.db if that
@@ -166,12 +174,9 @@ static bool launch_cheats_file_for(const char *named, const char *user_data_root
            section of it. The title's own file always wins. */
         if (written >= 0 && (size_t)written < out_size && !nk_platform_file_exists(out_path)) {
             char database[NK_MAX_PATH];
-            int db_written = snprintf(database, sizeof(database), "%s%ccheats%ccheat.db",
-                                      user_data_root, sep, sep);
-            if (db_written > 0 && (size_t)db_written < sizeof(database) &&
-                (size_t)db_written < out_size && nk_platform_file_exists(database)) {
-                memcpy(out_path, database, (size_t)db_written + 1u);
-                written = db_written;
+            if (launch_cheat_database_path(user_data_root, database, sizeof(database)) &&
+                strlen(database) < out_size && nk_platform_file_exists(database)) {
+                written = snprintf(out_path, out_size, "%s", database);
             }
         }
     }
@@ -192,8 +197,9 @@ bool nk_launch_title_cheats_file(const char *user_data_root, const char *disc_id
     return launch_cheats_file_for(NULL, user_data_root, disc_id, out_path, out_size);
 }
 
-bool nk_launch_cheat_choices_path(const char *user_data_root, const char *disc_id, char *out_path,
-                                  size_t out_size) {
+/* <user_data_root>/cheats/<DISC><suffix>, for the files of saved cheat choices. */
+static bool launch_choices_file(const char *user_data_root, const char *disc_id, const char *suffix,
+                                char *out_path, size_t out_size) {
     char disc[NK_MAX_DISC_ID_LEN + 8];
     char sep = nk_platform_path_separator();
     int written;
@@ -203,12 +209,36 @@ bool nk_launch_cheat_choices_path(const char *user_data_root, const char *disc_i
         !nk_title_manifest_package_dir_name(disc_id, NULL, disc, sizeof(disc))) {
         return false;
     }
-    written = snprintf(out_path, out_size, "%s%ccheats%c%s.choices", user_data_root, sep, sep, disc);
+    written = snprintf(out_path, out_size, "%s%ccheats%c%s%s", user_data_root, sep, sep, disc, suffix);
     if (written < 0 || (size_t)written >= out_size) {
         out_path[0] = '\0';
         return false;
     }
     return true;
+}
+
+bool nk_launch_cheat_choices_path(const char *user_data_root, const char *disc_id, const char *cheats_file,
+                                  char *out_path, size_t out_size) {
+    char database[NK_MAX_PATH];
+    const bool from_database = cheats_file && user_data_root &&
+                               launch_cheat_database_path(user_data_root, database, sizeof(database)) &&
+                               strcmp(database, cheats_file) == 0;
+    return launch_choices_file(user_data_root, disc_id, from_database ? ".db.choices" : ".own.choices",
+                               out_path, out_size);
+}
+
+bool nk_launch_saved_cheat_choices(const char *user_data_root, const char *disc_id, const char *cheats_file,
+                                   char *out_path, size_t out_size) {
+    if (nk_launch_cheat_choices_path(user_data_root, disc_id, cheats_file, out_path, out_size) &&
+        nk_platform_file_exists(out_path)) {
+        return true;
+    }
+    if (launch_choices_file(user_data_root, disc_id, ".choices", out_path, out_size) &&
+        nk_platform_file_exists(out_path)) {
+        return true;
+    }
+    if (out_path && out_size > 0u) out_path[0] = '\0';
+    return false;
 }
 
 /* The title's code-capture folder (#1933), <user_data_root>/cache/bringup/<DISC>/captures, the
@@ -3028,15 +3058,13 @@ static NkResult launch_start_child(NkLaunchSession *session) {
                 return NK_ERROR_GENERIC;
             }
             (void)launch_cheats_file(session, cheats_file, sizeof(cheats_file));
-            /* The Cheats panel's saved choices for the title (nk_cheats.h), when it has any and
-               the file is the title's own or the database's: a file the session names
+            /* The Cheats panel's saved choices for the list this launch reads (nk_cheats.h), when
+               there are any and the file is the title's own or the database's: a file the session names
                (--cheats-file) is read as it is written. A package built before the choices
                existed would read the cheat file and ignore them. It is not started that way. */
-            if (session->config.cheats_file[0] ||
-                !nk_launch_cheat_choices_path(session->user_data_root, session->disc_id, cheats_choices,
-                                              sizeof(cheats_choices)) ||
-                !nk_platform_file_exists(cheats_choices)) {
-                cheats_choices[0] = '\0';
+            if (!session->config.cheats_file[0]) {
+                (void)nk_launch_saved_cheat_choices(session->user_data_root, session->disc_id, cheats_file,
+                                                    cheats_choices, sizeof(cheats_choices));
             }
             if (cheats_choices[0] && !nk_launch_runtime_reads_cheat_choices(session->executable_path)) {
                 snprintf(session->last_error, sizeof(session->last_error),

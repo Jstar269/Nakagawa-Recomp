@@ -473,13 +473,28 @@ bool nk_launch_runtime_reads_wide_shape(const char *executable_path);
  * does not fit. The Cheats panel lists this file. */
 bool nk_launch_title_cheats_file(const char *user_data_root, const char *disc_id, char *out_path,
                                  size_t out_size);
-/* Where the Cheats panel keeps a title's saved choices (src/core/nk_cheats.h):
- * <user_data_root>/cheats/<DISC>.choices, with the disc ID as the package folders spell it
- * (ULUS12345). A launch with cheats on names it in SR_CHEATS_CHOICES when it exists and the
- * session names no cheat file of its own. False, with `out_path` empty, without a data
- * directory or a PSP disc ID, or when the path does not fit. */
-bool nk_launch_cheat_choices_path(const char *user_data_root, const char *disc_id, char *out_path,
-                                  size_t out_size);
+/* Where the Cheats panel saves a title's choices (src/core/nk_cheats.h) for one list:
+ * <user_data_root>/cheats/<DISC>.db.choices when `cheats_file` (nk_launch_title_cheats_file) is
+ * the cheat database, else <DISC>.own.choices, with the disc ID as the package folders spell it
+ * (ULUS12345). False, with `out_path` empty, without a data directory or a PSP disc ID, or when
+ * the path does not fit.
+ *
+ * One file for each list, not one file with two parts (#5897): a choice is a cheat's name and
+ * codes, so in a shared file a cheat that stands in both lists could not be on in one alone, and
+ * the reader refuses a line it does not know, so a package built before a second part existed
+ * would apply no cheat at all. This way the text keeps its form, every package that reads
+ * choices reads both files, and each file is written whole from its own list, which bounds it. */
+bool nk_launch_cheat_choices_path(const char *user_data_root, const char *disc_id, const char *cheats_file,
+                                  char *out_path, size_t out_size);
+/* The saved choices that decide for that list: its own file, or while it has none
+ * <DISC>.choices, which older versions wrote for whichever list was open. The old file does not
+ * say which list it was for, so it is read for both, as those versions did, and is never written
+ * or removed: the first change in one list must not take the other's choices. An older player
+ * still reads only that file, so it shows the choices it last saved itself. True when there is a
+ * file; otherwise false with `out_path` empty, and the cheat file's _C lines decide. A launch
+ * with cheats on names the file in SR_CHEATS_CHOICES, unless the session names its cheat file. */
+bool nk_launch_saved_cheat_choices(const char *user_data_root, const char *disc_id, const char *cheats_file,
+                                   char *out_path, size_t out_size);
 
 /* Start the prepared session, launching the native runtime as a child process.
  * Immediately before spawn the session identity and the resolved executable
