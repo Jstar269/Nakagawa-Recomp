@@ -6405,6 +6405,15 @@ static void selftest_pause_base_follows_the_cutout(void) {
         SDL_DestroySurface(before);
         SDL_DestroySurface(want);
     }
+    /* Each strip on its own: a turn changes two of them at once, so it hides one not looked at. */
+    static const Sdl3VkInsets one[] = { { 40, 0, 0, 0 }, { 0, 40, 0, 0 }, { 0, 0, 40, 0 }, { 0, 0, 0, 40 } };
+    for (size_t i = 0; i < sizeof(one) / sizeof(one[0]); i++) {
+        s_stub_inset = (Sdl3VkInsets){ 0, 0, 0, 0 };
+        assert(gui_pause_compose_base(600, 270, SDL_PIXELFORMAT_RGBA32, 1200, 540));
+        assert(!gui_pause_cutout_moved());
+        s_stub_inset = one[i];
+        assert(gui_pause_cutout_moved());
+    }
     SDL_DestroySurface(s_pause_base);
     s_pause_base = NULL;
     s_pause_have_frame = 0;
