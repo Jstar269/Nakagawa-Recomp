@@ -910,7 +910,7 @@ class VerifierPureTests(unittest.TestCase):
         self.assertEqual(result, ["installed folder", "accented folder", "refused without SDL3.dll"])
         self.assertEqual([arguments[-1] for _, arguments, _ in calls],
                          ["--version", "--help", "--stage-only"] * 2 + ["--version"])
-        self.assertEqual({folder for folder, _, _ in calls[:3]}, {self.installed})
+        self.assertEqual({folder for folder, _, _ in calls[:3]}, {self.installed.resolve()})
         accented = {folder for folder, _, _ in calls[3:]}
         self.assertEqual(len(accented), 1)
         self.assertIn(verify_installer.ACCENTED_FOLDER, accented.pop().parts)
@@ -933,7 +933,7 @@ class VerifierPureTests(unittest.TestCase):
                     "SystemRoot", "windir", "SystemDrive", "ComSpec", "PATH", "PATHEXT", "USERPROFILE", "APPDATA",
                     "LOCALAPPDATA", "TEMP", "TMP", "SDL_VIDEODRIVER"})
                 for name in ("USERPROFILE", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP"):
-                    self.assertTrue(Path(environment[name]).is_relative_to(self.root / "work"), name)
+                    self.assertTrue(Path(environment[name]).is_relative_to((self.root / "work").resolve()), name)
                 self.assertFalse(Path(kwargs["cwd"]).is_relative_to(folder), "started from its own folder")
                 self.assertEqual(kwargs["timeout"], verify_installer.START_TIMEOUT)
 

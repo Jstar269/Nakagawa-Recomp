@@ -430,6 +430,8 @@ def check_player_starts(folder: Path, disc: Path, temp: Path) -> list[str]:
     that the check can fail. Return the names of the starts; raise ``InstallerError`` on the first wrong one."""
     if not disc.is_file():
         raise build_installer.InstallerError(f"INSTALLER_START_NO_DISC: {disc} does not exist")
+    # Long names: a hosted runner's TEMP is an 8.3 short one, and a person's folders are not.
+    folder, disc, temp = folder.resolve(), disc.resolve(), temp.resolve()
     plain_home = temp / "start-home"
     accented = temp / ACCENTED_FOLDER
     accented_home = accented / "home"
