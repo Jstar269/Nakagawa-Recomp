@@ -314,12 +314,14 @@ runs out, a game that saves gets the PSP's "no free space" error and shows its o
 longer need from the folder, or free up space on the drive, then save again. A game sees at most 2 GB, because
 some games misread a larger stick as full, so the free space a game shows can be less than there really is.
 
-**A save the game can't use.** When a game can't load or save one of its saves, Nakagawa keeps every file and
-says so in the game and again in the library after you quit. The game's **Saves** page then offers **Set this save
+**A save the game can't use.** A stop in the middle of a save, or files changed by another program, can leave a save
+that Nakagawa can't recover. The game then can't load or save it. Nakagawa keeps every file, and says so in the game
+and again in the library after you quit. The game's **Saves** page then offers **Set this save
 aside** for that save until you close Nakagawa or play the game again without the problem. It moves the save's whole
 folder, unchanged, to `Kept copies/<DISC_ID>-aside-<date>/PSP/SAVEDATA/`, so the game can make a new save. For a game
 that still uses its own folder, as on Android, `<DISC_ID>-aside-<date>` is beside that folder. Nothing is deleted.
-A save that another game uses too can't be set aside.
+A save that another game uses too can't be set aside. An encrypted save, or one whose `PARAM.SFO` can't be read, is
+also left unchanged, but only a message in the game says so: the library and the **Saves** page don't show it.
 
 **One game at a time.** A game holds the stick while it runs. Starting another game, from this or
 another copy of Nakagawa that uses the same data folder, stops with `STICK_IN_USE` and names the game
