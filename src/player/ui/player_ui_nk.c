@@ -249,6 +249,7 @@ struct PlayerUiNk {
     PlayerUiOnlineServer settings_online_play_servers[PLAYER_UI_ONLINE_PLAY_SERVERS_MAX];
     /* The graphics preset's note on the main Settings page (#2150). */
     char settings_preset_note[PLAYER_UI_PRESET_NOTE_CAP];
+    char performance_parts[PLAYER_SPARES_COUNT][256]; /* the part names Performance mode's page lists */
     char settings_interface_size[16];
     char settings_saves[NK_MAX_PATH];
     /* The play mode on the open title's page: what it turns on, and its last session, read
@@ -278,6 +279,7 @@ struct PlayerUiNk {
     /* Bundled project licence documents present on disk, cached while on VIEW_PREREQ_ABOUT. */
     bool bundled_license_docs[PLAYER_UI_LICENSE_DOC_COUNT];
     bool bundled_license_docs_ready;
+    bool last_performance_page;      /* the last frame drew Settings > Performance mode */
     bool last_license_doc_open;
     char update_folder[NK_MAX_PATH];
     char update_data_folder[NK_MAX_PATH];
@@ -1145,7 +1147,7 @@ static PlayerUiAction player_ui_render_wizard(PlayerUiNk *player, PlayerApp *app
             model.runtime_ready = game->is_prepared;
             snprintf(player->wizard_summary, sizeof(player->wizard_summary),
                      NK_UI_STR(ADAPTER_DISC_SUMMARY),
-                     player_ui_resolution_word(app->settings.resolution_scale),
+                     player_ui_resolution_word(player_settings_render_scale(&app->settings)),
                      app->settings.fullscreen ? NK_UI_STR(ADAPTER_FULLSCREEN) : NK_UI_STR(ADAPTER_WINDOWED),
                      app->settings.master_volume, game->is_prepared
                          ? NK_UI_STR(ADAPTER_PACKAGE_READY) : NK_UI_STR(ADAPTER_PACKAGE_NOT_BUILT));
@@ -1337,7 +1339,8 @@ static void player_ui_fill_enhanced(PlayerUiNk *player, const PlayerApp *app,
     model->enhanced_mode_count = 2;
     model->enhanced_mode = model->enhanced_modes[model->enhanced_mode_index];
     bool logic_60 = false;
-    bool smooth_on = player_settings_library_part(settings, PLAYER_PART_SMOOTH) != 0;
+    bool smooth_on = player_settings_library_part(settings, PLAYER_PART_SMOOTH) != 0 &&
+                     !player_settings_performance_holds_part(settings, PLAYER_PART_SMOOTH);
     PlayerPlayMode chosen = PLAYER_PLAY_LIBRARY;
     if (title >= 0) {
         const GameRecord *game = &app->games[title];
@@ -1512,6 +1515,11 @@ static void player_ui_fill_enhanced(PlayerUiNk *player, const PlayerApp *app,
         } else if (p == PLAYER_PART_SMOOTH && title >= 0 && logic_60) {
             row->disabled = true;
             row->disabled_reason = NK_UI_STR(ADAPTER_PART_LOGIC_60_ON);
+        }
+        /* Performance mode (#5339) holds the part off: the row keeps the player's choice, which
+           can still be changed, and the panel says what runs. */
+        if (row->on && player_settings_performance_holds_part(settings, p)) {
+            row->sentence = NK_UI_STR(SETTINGS_PERFORMANCE_HELD_SENTENCE);
         }
         if (p == PLAYER_PART_WIDE) wide_shown_on = row->on;
     }
@@ -1731,7 +1739,22 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
             break;
         }
         case VIEW_SETTINGS:
-        default: model.page = PLAYER_UI_SETTINGS_PAGE_MAIN; break;
+        default:
+            model.page = app->performance_page ? PLAYER_UI_SETTINGS_PAGE_PERFORMANCE
+                                               : PLAYER_UI_SETTINGS_PAGE_MAIN;
+            break;
+    }
+    model.performance_mode = app->settings.performance_mode;
+    model.resolution_native = app->settings.resolution_scale == 1;
+    if (model.page == PLAYER_UI_SETTINGS_PAGE_PERFORMANCE) {
+        for (int s = PLAYER_SPARES_NOTHING + 1; s < PLAYER_SPARES_COUNT; ++s) {
+            (void)player_performance_part_names((PlayerPerformanceSaving)s,
+                                                player->performance_parts[s],
+                                                sizeof(player->performance_parts[s]));
+        }
+        model.performance_gpu = player->performance_parts[PLAYER_SPARES_GPU];
+        model.performance_gpu_memory = player->performance_parts[PLAYER_SPARES_GPU_MEMORY];
+        model.performance_cpu = player->performance_parts[PLAYER_SPARES_CPU];
     }
     model.resolution = player_ui_resolution_word(app->settings.resolution_scale);
     model.pacing = app->settings.fps_cap < 0 ? NK_UI_STR(SETTINGS_PACING_PSP_TIMING)
@@ -2738,6 +2761,7 @@ static unsigned player_ui_flow_screen(const PlayerApp *app) {
                     ? PLAYER_UI_CONTROLLER_AIM_SCREEN
                     : (unsigned)CALIBRATION_STAGE_INACTIVE;
             break;
+        case VIEW_SETTINGS: screen += app->performance_page ? 1u : 0u; break;
         case VIEW_UPDATES: screen += (unsigned)app->update.phase; break;
         case VIEW_PROBLEM_REPORT: screen += (unsigned)app->report.phase; break;
         default: break;
@@ -2774,7 +2798,9 @@ static void player_ui_flow_focus(PlayerUiNk *player, const PlayerApp *app) {
             case VIEW_UNSUPPORTED_TITLE: focus = PLAYER_UI_ID_DISC_PRIMARY; break;
             case VIEW_SETTINGS:
                 /* Back from one of its pages, focus the button that opened it. */
-                focus = player->last_view == VIEW_ONLINE_SETTINGS ? PLAYER_UI_ID_SETTINGS_ONLINE
+                focus = app->performance_page ? PLAYER_UI_ID_SETTINGS_PERFORMANCE_TOGGLE
+                    : player->last_performance_page ? PLAYER_UI_ID_SETTINGS_PERFORMANCE
+                    : player->last_view == VIEW_ONLINE_SETTINGS ? PLAYER_UI_ID_SETTINGS_ONLINE
                     : player->last_view == VIEW_ACCESSIBILITY_SETTINGS
                         ? PLAYER_UI_ID_SETTINGS_ACCESSIBILITY
                     : player->last_view == VIEW_ACE_SETTINGS ? PLAYER_UI_ID_SETTINGS_ACE_OPEN
@@ -2900,6 +2926,7 @@ static void player_ui_flow_focus(PlayerUiNk *player, const PlayerApp *app) {
         }
     }
     player->last_view = app->active_view;
+    player->last_performance_page = app->performance_page;
     if (app->active_view != VIEW_CONFIRM_FACTORY_RESET) player->reset_folders_ready = false;
     if (app->active_view != VIEW_PREREQ_ABOUT) {
         player->bundled_license_docs_ready = false;
@@ -4277,7 +4304,7 @@ void player_ui_nk_note_window_focus(PlayerUiNk *player, bool focused) {
    audio is left alone: the launch starts the game's process only once they have let
    go of the device (player_ui_nk_launcher_audio_closed). */
 static void player_ui_nk_follow_sounds(PlayerUiNk *player, const PlayerApp *app) {
-    player_ui_sounds_set_enabled(player->sounds, app->settings.ui_sounds &&
+    player_ui_sounds_set_enabled(player->sounds, player_app_ui_sounds_on(app) &&
                                                      !app->is_game_running &&
                                                      !app->launch_pending);
 }
@@ -4302,7 +4329,7 @@ void player_ui_nk_update_music(PlayerUiNk *player, PlayerApp *app) {
     if (player == NULL || app == NULL) return;
     /* The launch waits on the sounds as on the music, so they follow it here too. */
     player_ui_nk_follow_sounds(player, app);
-    request.enabled = app->settings.launcher_music;
+    request.enabled = player_app_launcher_music_on(app);
     /* A game that is starting counts as running: the music fades out and lets go
        of the audio device before the launch starts the game's process. */
     request.in_launcher = !app->is_game_running && !app->launch_pending;
@@ -4312,7 +4339,7 @@ void player_ui_nk_update_music(PlayerUiNk *player, PlayerApp *app) {
         /* The open game page's own clip, at the Music volume; the launcher music
            pauses while one loads or plays, and picks up where it stopped. */
         PlayerUiSnd0Request clip;
-        clip.enabled = app->settings.launcher_game_music;
+        clip.enabled = player_app_launcher_game_music_on(app);
         clip.in_launcher = request.in_launcher;
         clip.focused = request.focused;
         clip.volume = request.volume;

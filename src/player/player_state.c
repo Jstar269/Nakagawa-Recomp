@@ -1694,6 +1694,7 @@ void player_app_settings_init_default(PlayerSettings *settings) {
     settings->launcher_fullscreen = false;
     settings->vsync = true;
     settings->graphics_preset = PLAYER_PRESET_CUSTOM;
+    settings->performance_mode = false;
     settings->fps_cap = -1;
     settings->master_volume = 80;
     settings->reduce_motion_choice = PLAYER_SYSTEM_CHOICE_AUTO;
@@ -2409,6 +2410,12 @@ NkResult player_app_load_settings(PlayerApp *app, const char *file_path) {
         }
     }
 
+    NkJsonNode *performance_node = nk_json_obj_get(root, "performance_mode");
+    bool performance_val = false;
+    if (performance_node && nk_json_get_bool(performance_node, &performance_val)) {
+        app->settings.performance_mode = performance_val;
+    }
+
     NkJsonNode *fps_node = nk_json_obj_get(root, "fps_cap");
     int64_t fps_val = 0;
     if (fps_node && nk_json_get_int64(fps_node, &fps_val) && (fps_val == -1 || fps_val == 0)) {
@@ -2925,6 +2932,7 @@ NkResult player_app_save_settings(const PlayerApp *app, const char *file_path) {
             player_graphics_preset_row(player_app_graphics_preset(app));
         fprintf(f, "  \"graphics_preset\": \"%s\",\n", preset ? preset->word : "custom");
     }
+    fprintf(f, "  \"performance_mode\": %s,\n", app->settings.performance_mode ? "true" : "false");
     fprintf(f, "  \"fps_cap\": %d,\n", app->settings.fps_cap);
     fprintf(f, "  \"vsync\": %s,\n", app->settings.vsync ? "true" : "false");
     fprintf(f, "  \"fullscreen\": %s,\n", app->settings.fullscreen ? "true" : "false");
@@ -3158,6 +3166,12 @@ bool player_app_graphics_preset_note(const PlayerApp *app, char *out, size_t cap
     if (!out || cap == 0) return false;
     out[0] = '\0';
     if (!row) return false;
+    if (app->settings.performance_mode) {
+        int held = snprintf(out, cap, "%s", NK_UI_STR(SETTINGS_PRESET_HELD));
+        if (held > 0 && (size_t)held < cap) return true;
+        out[0] = '\0';
+        return false;
+    }
     if (row->part[PLAYER_PART_UPSCALE] == 1 &&
         app->fsr1_session_preset == player_app_graphics_preset(app) &&
         app->fsr1_session_refusal != NK_FSR1_REFUSAL_NONE) {
@@ -3303,11 +3317,81 @@ void player_session_apply_graphics_preset(const PlayerSettings *settings, bool e
     const PlayerGraphicsPresetRow *row =
         settings ? player_graphics_preset_row(settings->graphics_preset) : NULL;
     if (!config || !enhanced || !row) return;
-    config->resolution_scale = row->resolution_scale;
+    config->resolution_scale = player_settings_enhanced_render_scale(settings);
     config->present_scaling = row->present_scaling;
     config->vsync = row->vsync;
     if (row->fullscreen >= 0) config->fullscreen = row->fullscreen != 0;
     /* The parts a row sets reach the session through player_play_resolve. */
+}
+
+PlayerPerformanceSaving player_performance_part_saving(int part) {
+    const PlayerEnhancedPartInfo *info = player_enhanced_part(part);
+    /* Ace's own parts are the player's: the page says that they can cost speed. */
+    if (!info || info->ace_only) return PLAYER_SPARES_NOTHING;
+    switch (part) {
+        case PLAYER_PART_TEXT:       /* draws only while the on-screen keyboard is up */
+        case PLAYER_PART_READOUT:    /* shows whether the mode helps */
+        case PLAYER_PART_NOTICE:     /* a few seconds at the start */
+        case PLAYER_PART_WIDE_SHAPE: /* a shape for Widescreen, which is held itself */
+        case PLAYER_PART_LOAD:       /* takes time away from loading */
+            return PLAYER_SPARES_NOTHING;
+        case PLAYER_PART_TWIN:
+        case PLAYER_PART_TEXPACK:
+        case PLAYER_PART_DEPTH:
+            return PLAYER_SPARES_GPU_MEMORY;
+        case PLAYER_PART_SAS:
+        case PLAYER_PART_PEAK:
+        case PLAYER_PART_TESS:
+        case PLAYER_PART_MIPS:
+        case PLAYER_PART_TEXSCALE:
+            return PLAYER_SPARES_CPU;
+        default:
+            return PLAYER_SPARES_GPU;
+    }
+}
+
+bool player_performance_part_names(PlayerPerformanceSaving saving, char *out, size_t cap) {
+    if (!out || cap == 0) return false;
+    out[0] = '\0';
+    int total = 0, done = 0;
+    size_t used = 0;
+    if (saving == PLAYER_SPARES_NOTHING) return false;
+    for (int p = 0; p < PLAYER_PART_COUNT; p++) total += player_performance_part_saving(p) == saving;
+    for (int p = 0; p < PLAYER_PART_COUNT; p++) {
+        if (player_performance_part_saving(p) != saving) continue;
+        const char *sep = done == 0 ? "" : done == total - 1 ? " and " : ", ";
+        int n = snprintf(out + used, cap - used, "%s%s", sep, player_enhanced_part(p)->name);
+        if (n <= 0 || (size_t)n >= cap - used) {
+            out[0] = '\0';
+            return false;
+        }
+        used += (size_t)n;
+        done++;
+    }
+    return total > 0;
+}
+
+bool player_settings_performance_holds_part(const PlayerSettings *settings, int part) {
+    return settings && settings->performance_mode &&
+           player_performance_part_saving(part) != PLAYER_SPARES_NOTHING;
+}
+
+int player_settings_render_scale(const PlayerSettings *settings) {
+    return !settings || settings->performance_mode ? 1 : settings->resolution_scale;
+}
+
+void player_app_toggle_performance_mode(PlayerApp *app) {
+    if (!app) return;
+    app->settings.performance_mode = !app->settings.performance_mode;
+    player_dev_log_add(app, "settings", "Performance mode %s",
+                       app->settings.performance_mode ? "on" : "off");
+    maybe_persist_settings(app);
+}
+
+void player_app_open_performance_page(PlayerApp *app) {
+    if (!app) return;
+    player_app_set_view(app, VIEW_SETTINGS);
+    app->performance_page = true;
 }
 
 int player_settings_library_part(const PlayerSettings *settings, int part) {
@@ -3706,8 +3790,9 @@ static bool player_system_choice_resolve(PlayerSystemChoice choice, bool system)
 }
 
 bool player_app_reduce_motion(const PlayerApp *app) {
-    return app && player_system_choice_resolve(app->settings.reduce_motion_choice,
-                                               app->system_reduced_motion);
+    return app && (app->settings.performance_mode ||
+                   player_system_choice_resolve(app->settings.reduce_motion_choice,
+                                                app->system_reduced_motion));
 }
 
 bool player_app_high_contrast_focus(const PlayerApp *app) {
@@ -3728,6 +3813,22 @@ const char *player_library_sort_label(PlayerLibrarySort sort) {
         case PLAYER_LIBRARY_SORT_ADDED: return "Recently added";
         default: return "Recently played";
     }
+}
+
+bool player_app_ui_sounds_on(const PlayerApp *app) {
+    return app && app->settings.ui_sounds && !app->settings.performance_mode;
+}
+
+bool player_app_launcher_music_on(const PlayerApp *app) {
+    return app && app->settings.launcher_music && !app->settings.performance_mode;
+}
+
+bool player_app_launcher_game_music_on(const PlayerApp *app) {
+    return app && app->settings.launcher_game_music && !app->settings.performance_mode;
+}
+
+bool player_app_cover_downloads_on(const PlayerApp *app) {
+    return app && app->settings.download_cover_art && !app->settings.performance_mode;
 }
 
 void player_app_toggle_ui_sounds(PlayerApp *app) {
@@ -4183,9 +4284,10 @@ const PlayerTitlePlay *player_settings_title_play(const PlayerSettings *settings
 }
 
 int player_settings_enhanced_render_scale(const PlayerSettings *settings) {
-    if (!settings) return 1;
-    const PlayerGraphicsPresetRow *row = player_graphics_preset_row(settings->graphics_preset);
-    return row ? row->resolution_scale : settings->resolution_scale;
+    const PlayerGraphicsPresetRow *row =
+        settings && !settings->performance_mode ? player_graphics_preset_row(settings->graphics_preset)
+                                                : NULL;
+    return row ? row->resolution_scale : player_settings_render_scale(settings);
 }
 
 int player_ssaa_factor(int value, int render_scale) {
@@ -4221,6 +4323,7 @@ void player_play_resolve(const PlayerSettings *settings, const char *disc_id,
         /* A game's own value, else the preset's where it sets the part, else the library's. */
         int value = title && title->part[p] >= 0 ? title->part[p]
                                                  : player_settings_library_part(settings, p);
+        if (player_settings_performance_holds_part(settings, p)) value = 0;
         out->part[p] = enhanced_part_value_index(p, value) >= 0 ? value : 0;
     }
     /* Supersampling's guard (owner, 2026-11-15): the factor the launch uses at the render scale
@@ -6473,6 +6576,7 @@ static bool player_view_shows_library(PlayerView view) {
 
 void player_app_set_view(PlayerApp *app, PlayerView view) {
     if (!app) return;
+    app->performance_page = false;
     if (app->active_view == VIEW_LIBRARY && view != VIEW_LIBRARY && app->request_launch)
         player_app_discard_launch_request(app);
     /* The question belongs to the library and a game's page; a card over them ends it. */
@@ -9808,7 +9912,7 @@ void player_app_keep_waiting_for_stalled_game(PlayerApp *app) {
 void player_app_apply_settings_to_session(const PlayerSettings *settings,
                                           NkRuntimeConfig *config) {
     if (!settings || !config) return;
-    config->resolution_scale = settings->resolution_scale;
+    config->resolution_scale = player_settings_render_scale(settings);
     config->present_scaling = settings->present_scaling;
     config->fps_cap = settings->fps_cap;
     config->vsync = settings->vsync;
@@ -9845,7 +9949,8 @@ void player_app_apply_settings_to_session(const PlayerSettings *settings,
     }
     config->cheats = settings->cheats;
     snprintf(config->nickname, sizeof(config->nickname), "%s", settings->nickname);
-    config->reduce_motion = settings->reduce_motion_choice == PLAYER_SYSTEM_CHOICE_ON
+    config->reduce_motion = settings->performance_mode ||
+                                    settings->reduce_motion_choice == PLAYER_SYSTEM_CHOICE_ON
         ? NK_REDUCE_MOTION_ON
         : settings->reduce_motion_choice == PLAYER_SYSTEM_CHOICE_OFF ? NK_REDUCE_MOTION_OFF
                                                                      : NK_REDUCE_MOTION_SYSTEM;
@@ -15341,7 +15446,7 @@ void player_app_refresh_cover_art_cache(PlayerApp *app) {
     nk_cover_art_format_size(0u, app->cover_art_cache_size_label,
                              sizeof(app->cover_art_cache_size_label));
     snprintf(app->settings_result, sizeof(app->settings_result), "%s",
-             app->settings.download_cover_art
+             player_app_cover_downloads_on(app)
                  ? "Cover art cache cleared. Covers for every verified disc download again now."
                  : "Cover art cache cleared.");
     player_dev_log_add(app, "settings", "cover art cache cleared");

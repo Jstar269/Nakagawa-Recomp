@@ -1034,6 +1034,9 @@ part's value is the title's own, else the graphics preset's where it sets the pa
 Low and High off), else the library's. Crisp text (`text`) and full 32-bit colour (`twin`, section 10.11) are
 resolved the same way: every preset turns crisp text on, and Ultra turns full 32-bit colour on while the other
 presets leave it to the library.
+Performance mode (#5339, `docs/PLAYER_UI_DESIGN.md`) comes last: while it is on, every part
+`player_performance_part_saving` names is resolved to off, whoever set it, and the session's render scale is 1x in every
+play mode. It turns nothing on and adds no key, so its lines are ones the player could have chosen by hand.
 The launcher also exports `SR_MOVIE_UPSCALE=off` for an Authentic session; an Enhanced or Ace session
 keeps the inherited value, as the movie upscaler has no setting.
 

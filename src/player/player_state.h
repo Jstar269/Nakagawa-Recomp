@@ -500,6 +500,9 @@ typedef struct {
     /* PLAYER_PRESET_*: the graphics preset chosen (#2150), for Enhanced and Ace sessions
        only. Editing a row it sets makes it Custom. */
     int graphics_preset;
+    /* Performance mode (#5339), "performance_mode" in settings.json: an overlay that holds the
+       extras off while it is on. The choices it holds stay as the player made them. */
+    bool performance_mode;
     int fps_cap;          /* -1 = PSP scanout, 0 = uncapped host presentation */
     int master_volume;    /* 0..100 */
     /* Launcher accessibility (Settings > Accessibility). Reduce motion holds the
@@ -1272,7 +1275,8 @@ typedef enum {
     PLAYER_COVER_UNCHECKED = 0,
     PLAYER_COVER_CACHED,
     PLAYER_COVER_FETCHING,
-    PLAYER_COVER_UNAVAILABLE
+    PLAYER_COVER_UNAVAILABLE,
+    PLAYER_COVER_HELD   /* not on this device, and Performance mode downloads none (#5339) */
 } PlayerCoverArtState;
 
 struct PlayerApp {
@@ -1735,6 +1739,7 @@ struct PlayerApp {
     NkTwinRefusal twin_session_refusal;
     int scale_session_preset;        /* only a preset that asked for more than 1x for this launch */
     int scale_session_asked;         /* the render scale it asked for */
+    bool performance_page;           /* VIEW_SETTINGS shows its Performance mode page (#5339) */
     uint16_t render_effects;
     char render_effects_text[384];
     uint16_t render_effects_hidden;
@@ -2575,8 +2580,43 @@ void player_app_cycle_graphics_preset(PlayerApp *app, int direction);
    Authentic session, or Custom, leaves `config` as it is. */
 void player_session_apply_graphics_preset(const PlayerSettings *settings, bool enhanced,
                                           NkRuntimeConfig *config);
-/* The library's value for an Enhanced part as an Enhanced or Ace session uses it: the chosen
-   preset's where it sets the part, else the library's own (settings->enhanced.part). */
+/* Performance mode (#5339): one switch for slower devices. While it is on every session,
+   Authentic included, draws at 1x, the Enhanced parts player_performance_part_saving names are off
+   for every game (a game's own choice and the preset's included), and the launcher holds its
+   motion, background pictures, music and sounds and downloads no covers. It changes no other
+   setting: what a session or the launcher uses is resolved from the choices and this switch, so
+   turning it off brings back every choice, one made meanwhile included. It removes optional work
+   only: the game's timing, frame pacing, VSync and window stay, and so do Ace's own parts and its
+   60 FPS game logic. */
+typedef enum {
+    PLAYER_SPARES_NOTHING = 0,  /* Performance mode leaves the part as the player set it */
+    PLAYER_SPARES_GPU,
+    PLAYER_SPARES_GPU_MEMORY,
+    PLAYER_SPARES_CPU,
+    PLAYER_SPARES_COUNT
+} PlayerPerformanceSaving;
+/* What turning an Enhanced part off saves, as Settings > Performance mode lists it. A part this
+   build adds is held off, as graphics work, until it is named here. */
+PlayerPerformanceSaving player_performance_part_saving(int part);
+/* The names of the parts that save `saving`, "A, B and C" in the parts' order. False, with out
+   empty, when there is none or it does not fit. */
+bool player_performance_part_names(PlayerPerformanceSaving saving, char *out, size_t cap);
+/* Performance mode is on and holds this part off. */
+bool player_settings_performance_holds_part(const PlayerSettings *settings, int part);
+/* The Resolution row's scale as a session without a preset runs it. */
+int player_settings_render_scale(const PlayerSettings *settings);
+void player_app_toggle_performance_mode(PlayerApp *app);
+/* Settings > Performance mode, a page of VIEW_SETTINGS; any change of view closes it. */
+void player_app_open_performance_page(PlayerApp *app);
+/* The launcher's extras as they are in effect: the player's choice, off in Performance mode. */
+bool player_app_ui_sounds_on(const PlayerApp *app);
+bool player_app_launcher_music_on(const PlayerApp *app);
+bool player_app_launcher_game_music_on(const PlayerApp *app);
+/* Covers may be downloaded. Covers already on this device show whenever the setting is on. */
+bool player_app_cover_downloads_on(const PlayerApp *app);
+/* The library's value for an Enhanced part: the chosen preset's where it sets the part, else the
+   library's own (settings->enhanced.part). A session also applies Performance mode
+   (player_play_resolve); the pages show this value, the choice it holds. */
 int player_settings_library_part(const PlayerSettings *settings, int part);
 void player_app_set_fps_cap(PlayerApp *app, int cap);
 void player_app_cycle_fps_cap(PlayerApp *app, int direction);
@@ -2740,8 +2780,8 @@ const PlayerTitlePlay *player_settings_title_play(const PlayerSettings *settings
  * the pages and the log agree. */
 void player_play_resolve(const PlayerSettings *settings, const char *disc_id,
                          PlayerPlayResolved *out);
-/* The render scale an Enhanced or Ace session runs at: the graphics preset's where one is chosen,
- * else the Resolution row's (player_session_apply_graphics_preset). */
+/* The render scale an Enhanced or Ace session runs at: 1x in Performance mode, else the graphics
+ * preset's where one is chosen, else the Resolution row's (player_session_apply_graphics_preset). */
 int player_settings_enhanced_render_scale(const PlayerSettings *settings);
 /* The supersampling factor a launch uses for the part's value `value` at `render_scale`: 0, 2 or
  * 4. Plain 4x at a render scale of PLAYER_SSAA_GUARD_SCALE or more is 2 (about 16 times the

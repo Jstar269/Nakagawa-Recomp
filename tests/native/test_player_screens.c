@@ -413,7 +413,10 @@ typedef enum { FLOW_NONE = 0, FLOW_BUILD, FLOW_BUILT, FLOW_BUILD_PARTS, FLOW_CON
                FLOW_SETTINGS_UPDATES, FLOW_SETTINGS_UPDATE_FAILED,
                FLOW_SETTINGS_UPDATE_NO_KEY, FLOW_SETTINGS_UPDATE_REFUSED,
                FLOW_SETTINGS_UPDATE_DISTRUSTED, FLOW_SETTINGS_UPDATE_AGAIN,
-               FLOW_SETTINGS_ACCESSIBILITY, FLOW_SETTINGS_ACE, FLOW_SETTINGS_ACE_OFF,
+               FLOW_SETTINGS_ACCESSIBILITY,
+               /* Performance mode (#5339): its page, and the main page while it is on. */
+               FLOW_SETTINGS_PERFORMANCE, FLOW_SETTINGS_HELD,
+               FLOW_SETTINGS_ACE, FLOW_SETTINGS_ACE_OFF,
                FLOW_SETTINGS_ACE_TITLE,
                FLOW_SETTINGS_REPORT, FLOW_SETTINGS_REPORT_NO_PYTHON, FLOW_SETTINGS_REFRESH,
                FLOW_SETTINGS_PRESET,
@@ -703,6 +706,7 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
         : which == FLOW_SETTINGS_FONTS || which == FLOW_SETTINGS_FONTS_DEVICE
             ? PLAYER_UI_SETTINGS_PAGE_FONTS
         : which == FLOW_SETTINGS_ACCESSIBILITY ? PLAYER_UI_SETTINGS_PAGE_ACCESSIBILITY
+        : which == FLOW_SETTINGS_PERFORMANCE ? PLAYER_UI_SETTINGS_PAGE_PERFORMANCE
         : which == FLOW_SETTINGS_ACE || which == FLOW_SETTINGS_ACE_OFF ||
                 which == FLOW_SETTINGS_ACE_TITLE
             ? PLAYER_UI_SETTINGS_PAGE_ACE
@@ -842,6 +846,12 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
     settings.music_volume = 80;
     /* The game page's SND0.AT3 clip: on, the default. */
     settings.game_music = true;
+    settings.performance_mode = which == FLOW_SETTINGS_PERFORMANCE || which == FLOW_SETTINGS_HELD;
+    settings.performance_gpu = "Texture filtering, Widescreen, Smooth motion, Sharper enlarging, "
+                               "Supersampling and Smart 2D filter";
+    settings.performance_gpu_memory = "Full 32-bit color, Texture pack and 32-bit depth";
+    settings.performance_cpu = "Clean pitched sound, Finer patches, Smooth far textures, Unclipped "
+                               "sound and Texture scaling";
     settings.controller_line = "keyboard and mouse";
     settings.saves_folder = "C:/synthetic/Nakagawa/saves";
     /* Discord status (#2259): a build that can show it on the plain page; a build that cannot,
@@ -5174,6 +5184,16 @@ static void test_settings_pages(void) {
          PLAYER_UI_SETTINGS_CYCLE_REDUCE_MOTION, "the reduce motion button steps its choice"},
         {FLOW_SETTINGS_ACCESSIBILITY, PLAYER_UI_ID_SETTINGS_BACK, PLAYER_UI_SETTINGS_BACK,
          "Back leaves Accessibility"},
+        {FLOW_SETTINGS, PLAYER_UI_ID_SETTINGS_PERFORMANCE,
+         PLAYER_UI_SETTINGS_OPEN_PERFORMANCE, "Performance mode opens its page"},
+        {FLOW_SETTINGS_PERFORMANCE, PLAYER_UI_ID_SETTINGS_PERFORMANCE_TOGGLE,
+         PLAYER_UI_SETTINGS_TOGGLE_PERFORMANCE, "the page's switch turns Performance mode on or off"},
+        {FLOW_SETTINGS_PERFORMANCE, PLAYER_UI_ID_SETTINGS_BACK, PLAYER_UI_SETTINGS_BACK,
+         "Back leaves Performance mode"},
+        {FLOW_SETTINGS_HELD, PLAYER_UI_ID_SETTINGS_RESOLUTION, PLAYER_UI_SETTINGS_CYCLE_RESOLUTION,
+         "a held Resolution can still be changed"},
+        {FLOW_SETTINGS_HELD, PLAYER_UI_ID_SETTINGS_GAME_MUSIC, PLAYER_UI_SETTINGS_TOGGLE_GAME_MUSIC,
+         "a held switch can still be changed"},
         {FLOW_SETTINGS, PLAYER_UI_ID_SETTINGS_ACE_OPEN, PLAYER_UI_SETTINGS_OPEN_ACE,
          "the one Play mode row opens Settings > Enhanced"},
         {FLOW_SETTINGS, PLAYER_UI_ID_SETTINGS_SAVE_BACKUPS_DOWN,
@@ -5325,7 +5345,8 @@ static void test_settings_pages(void) {
                                      FLOW_SETTINGS_UPDATES, FLOW_SETTINGS_UPDATE_FAILED,
                                      FLOW_SETTINGS_UPDATE_NO_KEY, FLOW_SETTINGS_UPDATE_REFUSED,
                                      FLOW_SETTINGS_UPDATE_DISTRUSTED, FLOW_SETTINGS_UPDATE_AGAIN,
-                                     FLOW_SETTINGS_ACCESSIBILITY, FLOW_SETTINGS_ACE,
+                                     FLOW_SETTINGS_ACCESSIBILITY, FLOW_SETTINGS_PERFORMANCE,
+                                     FLOW_SETTINGS_HELD, FLOW_SETTINGS_ACE,
                                      FLOW_SETTINGS_ACE_OFF, FLOW_SETTINGS_ACE_TITLE,
                                      FLOW_SETTINGS_REPORT, FLOW_SETTINGS_REPORT_NO_PYTHON};
     for (size_t i = 0u; i < sizeof(cases) / sizeof(cases[0]); ++i) {
@@ -5447,6 +5468,19 @@ static void test_settings_pages(void) {
               strstr(dump, "Animations in Windows: on.\"") != NULL &&
               strstr(dump, "\xE2\x80\xA6\"") == NULL,
           "Accessibility shows each choice and, uncut, what Automatic follows now");
+    CHECK(flow_case_fits(FLOW_SETTINGS_PERFORMANCE, 960, 540, dump, sizeof(dump)) &&
+              strstr(dump, "Graphics work") != NULL && strstr(dump, "Resolution above 1x") != NULL &&
+              strstr(dump, "Graphics memory") != NULL && strstr(dump, "Processor work") != NULL &&
+              strstr(dump, "Launcher work") != NULL && strstr(dump, "cover art") != NULL &&
+              strstr(dump, "Ace features, such as 60 FPS game logic") != NULL,
+          "Performance mode lists what it turns off by what that saves, and names Ace's parts");
+    CHECK(dump_flow_case(FLOW_SETTINGS_HELD, dump, sizeof(dump)) &&
+              strstr(dump, "Settings marked (held) wait") != NULL &&
+              strstr(dump, "\"2X (960X544) (HELD)\"") != NULL && strstr(dump, "\"ON (HELD)\"") != NULL &&
+              strstr(dump, "\"ON: OPTIONS\"") != NULL && strstr(dump, "OFF (HELD)") == NULL,
+          "with Performance mode on, Settings marks the choices it holds and leaves the rest");
+    CHECK(dump_flow_case(FLOW_SETTINGS, dump, sizeof(dump)) && strstr(dump, "(HELD)") == NULL,
+          "with Performance mode off, Settings marks nothing");
     CHECK(flow_case_fits(FLOW_SETTINGS_REPORT, 960, 540, dump, sizeof(dump)) &&
               strstr(dump, "about.txt  (1 KB)") != NULL &&
               strstr(dump, "nk_doctor.txt  (2 KB)") != NULL &&
@@ -12552,6 +12586,7 @@ static void test_game_page_text_is_never_cut(void) {
         {FLOW_SETTINGS_ACE, NULL, 0u, "Settings > Enhanced", 100},
         {FLOW_SETTINGS_ACE_TITLE, NULL, 0u, "a game's Settings > Enhanced", 100},
         {FLOW_SETTINGS_ACCESSIBILITY, NULL, 0u, "Settings > Accessibility", 125},
+        {FLOW_SETTINGS_PERFORMANCE, NULL, 0u, "Settings > Performance mode", 100},
         {FLOW_SETTINGS_BUILD_CACHE, NULL, 0u, "Settings > Build tools", 125},
         {FLOW_SETTINGS_ONLINE, NULL, 0u, "Settings > Online", 125},
         {FLOW_SETTINGS_ONLINE_PLAY, NULL, 0u, "Settings > Online play", 125},
@@ -13672,6 +13707,7 @@ static void test_settings_main_rows_stay_level(int w, int h, int pct) {
         {PLAYER_UI_ID_SETTINGS_SCALING, PLAYER_UI_ID_SETTINGS_UI_SOUNDS, "Scaling and Menu sounds"},
         {PLAYER_UI_ID_SETTINGS_ACE_OPEN, PLAYER_UI_ID_SETTINGS_CONTROLLER, "Play mode and Controls"},
         {PLAYER_UI_ID_SETTINGS_SAVE_BACKUPS_UP, PLAYER_UI_ID_SETTINGS_UPDATES, "Auto save backups + and Updates"},
+        {PLAYER_UI_ID_SETTINGS_PERFORMANCE, PLAYER_UI_ID_SETTINGS_LAUNCHER_MUSIC, "Performance mode and Launcher music"},
     };
     for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); ++i) {
         const NkUiId right = settings_main_move(w, h, pct, rows[i].game, NK_UI_DIR_RIGHT);
@@ -14021,8 +14057,9 @@ static void test_title_play_then_fonts(void) {
    for the top bar's SETTINGS tab, whose Confirm would close the page. */
 static void test_settings_main_walk_back_keeps_the_row(int w, int h, int pct) {
     static const NkUiNavDir walk[] = {NK_UI_DIR_DOWN, NK_UI_DIR_DOWN, NK_UI_DIR_DOWN, NK_UI_DIR_DOWN,
-                                      NK_UI_DIR_DOWN, NK_UI_DIR_DOWN, NK_UI_DIR_UP, NK_UI_DIR_UP,
-                                      NK_UI_DIR_UP, NK_UI_DIR_UP, NK_UI_DIR_UP, NK_UI_DIR_UP};
+                                      NK_UI_DIR_DOWN, NK_UI_DIR_DOWN, NK_UI_DIR_DOWN, NK_UI_DIR_UP,
+                                      NK_UI_DIR_UP, NK_UI_DIR_UP, NK_UI_DIR_UP, NK_UI_DIR_UP,
+                                      NK_UI_DIR_UP, NK_UI_DIR_UP};
     NkUiTextBackend text = screen_test_text_backend();
     PlayerUiSettingsModel model;
     NkUi *ui = settings_main_ui(w, h, pct, &model, &text, NULL);
@@ -14047,10 +14084,10 @@ static void test_settings_main_walk_back_keeps_the_row(int w, int h, int pct) {
     nk_ui_begin(ui, 0.0);
     PlayerUiAction action = player_ui_screen_settings(ui, &model);
     (void)end_frame(ui);
-    const bool below = seen[5] == PLAYER_UI_ID_SETTINGS_DONE || seen[5] == PLAYER_UI_ID_SETTINGS_ONLINE ||
-                       seen[5] == PLAYER_UI_ID_SETTINGS_NOTICES;
-    if (!below || seen[11] != PLAYER_UI_ID_SETTINGS_RESOLUTION ||
-        seen[12] != PLAYER_UI_ID_SETTINGS_VOLUME_DOWN || seen[13] != PLAYER_UI_ID_SETTINGS_RESOLUTION ||
+    const bool below = seen[6] == PLAYER_UI_ID_SETTINGS_DONE || seen[6] == PLAYER_UI_ID_SETTINGS_ONLINE ||
+                       seen[6] == PLAYER_UI_ID_SETTINGS_NOTICES;
+    if (!below || seen[13] != PLAYER_UI_ID_SETTINGS_RESOLUTION ||
+        seen[14] != PLAYER_UI_ID_SETTINGS_VOLUME_DOWN || seen[15] != PLAYER_UI_ID_SETTINGS_RESOLUTION ||
         !settings_op_is(action, PLAYER_UI_SETTINGS_CYCLE_RESOLUTION)) {
         fprintf(stderr, "FAIL: %dx%d at %d%%: walk down and back, Right, Left, Confirm:", w, h, pct);
         for (size_t i = 0; i < n; ++i) fprintf(stderr, " %X", (unsigned)seen[i]);
@@ -16221,6 +16258,9 @@ static int capture_screens(const char *directory) {
             {FLOW_SETTINGS_UPDATE_DISTRUSTED, "settings-update-distrusted", PLAYER_UI_ID_UPDATE_CHECK},
             {FLOW_SETTINGS_ACCESSIBILITY, "settings-accessibility",
              PLAYER_UI_ID_SETTINGS_INTERFACE_SIZE},
+            {FLOW_SETTINGS_PERFORMANCE, "settings-performance",
+             PLAYER_UI_ID_SETTINGS_PERFORMANCE_TOGGLE},
+            {FLOW_SETTINGS_HELD, "settings-held", PLAYER_UI_ID_SETTINGS_RESOLUTION},
             {FLOW_CONTROLLER, "controller", PLAYER_UI_ID_CONTROLLER_BUTTON(0u)},
             {FLOW_CONTROLLER_GAME, "controller-game-mapping", PLAYER_UI_ID_CONTROLLER_BUTTON(10u)},
             {FLOW_CONTROLLER_KEYS, "controller-keyboard", PLAYER_UI_ID_CONTROLLER_BUTTON(1u)},

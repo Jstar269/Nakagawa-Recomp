@@ -5263,10 +5263,11 @@ class NativePlayerUiTests(unittest.TestCase):
         "launcher_music": str(0x4557), "music_volume_down": str(0x4558),
         "music_volume_up": str(0x4559),
         "save_backups_down": str(0x45BA), "save_backups_up": str(0x45BB),
+        "performance": str(0x45C2), "performance_toggle": str(0x45C3),
     }
-    # From Resolution, Down passes VSync, fullscreen, scaling, Play mode and Auto save backups
-    # before entering the button row at Third-party notices.
-    TO_SETTINGS_BUTTONS = ("KEY_DOWN",) * 6
+    # From Resolution, Down passes VSync, fullscreen, scaling, Play mode, Auto save backups and
+    # Performance mode before entering the button row at Third-party notices.
+    TO_SETTINGS_BUTTONS = ("KEY_DOWN",) * 7
 
     def focus_trail(self, run: dict[str, object]) -> list[str]:
         """The controls the next UI focused, with repeats collapsed."""
@@ -6691,8 +6692,8 @@ class NativePlayerUiTests(unittest.TestCase):
     ACHIEVEMENTS_MOVED_REASON = "Achievements don't work in this game yet."
     # Settings > Online and developer. Tab goes by the order the hub declares its controls in,
     # whatever the window and text size (the arrows go by position, which Larger text moves):
-    # nineteen stops from Resolution to Online and developer.
-    TO_ONLINE_PAGE = ("WAIT_MS=100", *(("KEY_TAB", "WAIT_MS=40") * 19), "KEY_RETURN",
+    # twenty stops from Resolution to Online and developer.
+    TO_ONLINE_PAGE = ("WAIT_MS=100", *(("KEY_TAB", "WAIT_MS=40") * 20), "KEY_RETURN",
                       "WAIT_MS=100", "WAIT_LAID_OUT=5000")
     OPEN_TITLE = ("WAIT_MS=300", "KEY_RETURN", "WAIT_MS=300")
     # Tab follows declaration order at every text size. Before an Ace package is found,
@@ -8056,6 +8057,43 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertIs(settings.get("reduce_motion"), False,
                       "older players read Off as reduce_motion false")
 
+    def test_next_ui_performance_mode_is_saved_and_holds_the_launcher_extras(self) -> None:
+        """#5339: Settings > Performance mode opens on its switch, which is saved without
+        touching a choice it holds. Back focuses the row that opened the page, and the Enhanced
+        page's preset note then says what the mode does."""
+        focus = self.SETTINGS_FOCUS
+        choices = {"resolution_scale": 4, "ui_sounds": True, "graphics_preset": "ultra",
+                   "launcher_game_music": True, "download_cover_art": True,
+                   "enhanced": {"default": "enhanced", "ssaa": "4"}}
+        run = self.next_ui_run(
+            "settings",
+            ("WAIT_MS=100",) + ("KEY_DOWN",) * 6 +
+            ("KEY_RETURN", "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=100", "KEY_ESCAPE", "WAIT_MS=100") +
+            ("KEY_UP",) * 2 + ("KEY_RETURN", "WAIT_MS=100"),
+            settings=choices,
+        )
+        trail = self.focus_trail(run)
+        opened = trail.index(focus["performance_toggle"])
+        self.assertEqual(trail[opened - 1:opened + 2],
+                         [focus["performance"], focus["performance_toggle"], focus["performance"]],
+                         "the page opens on its switch and Back focuses its row")
+        settings = run["settings"]
+        assert isinstance(settings, dict)
+        self.assertIs(settings.get("performance_mode"), True)
+        saved_enhanced = settings["enhanced"]
+        assert isinstance(saved_enhanced, dict)
+        self.assertEqual(saved_enhanced["ssaa"], "4")
+        self.assertEqual({key: settings.get(key) for key in choices if key != "enhanced"},
+                         {key: choice for key, choice in choices.items() if key != "enhanced"},
+                         "every choice it holds is kept as the player made it")
+        page = [line for line in str(run["stdout"]).splitlines()
+                if line.startswith("[PLAYER_UI_TEST] next_ui_enhanced_page ")][-1]
+        self.assertIn("|ssaa=4x|", page, "the row keeps the player's choice")
+        self.assertIn("|ssaa_sentence=Performance mode keeps this off.", page)
+        self.assertEqual(self.preset_lines(run)[-1],
+                         {"value": "Ultra", "note": "Performance mode is on. It keeps games at 1x "
+                                                    "and this preset's extras off."})
+
     def test_next_ui_text_size_steps_and_is_saved(self) -> None:
         """Settings > Accessibility's Text size, under Interface size, steps Standard
         (100%), Large (125%) and Larger (150%) and saves each step as text_size in
@@ -8352,6 +8390,19 @@ class NativePlayerUiTests(unittest.TestCase):
             self.assertNotIn("cover_art_request=", str(offline_hit["stdout"]))
             self.assertIn("[PLAYER_UI_TEST] next_ui_cover_art index=2 width=2 height=2",
                           str(offline_hit["stdout"]))
+
+            # Performance mode (#5339) downloads nothing and still shows a cover already here.
+            for cache in ({}, {f"{sha1}.png": cover_png}):
+                with self.subTest(cached=bool(cache)):
+                    held = self.next_ui_run(
+                        "library", add_events, drop_bytes=("source-owned.iso", iso),
+                        disc_list=disc_list,
+                        settings={"download_cover_art": True, "performance_mode": True},
+                        cover_cache=cache, env_extra={"NK_UI_TEST_COVER_ART_DIR": str(cover_dir)},
+                    )
+                    held_stdout = str(held["stdout"])
+                    self.assertNotIn("cover_art_request=", held_stdout)
+                    self.assertEqual("next_ui_cover_art index=2" in held_stdout, bool(cache))
 
             clear_run = self.next_ui_run(
                 "build-cache",
@@ -9196,7 +9247,7 @@ class NativePlayerUiTests(unittest.TestCase):
         Resolution, never the top bar's SETTINGS tab, so Return changes the resolution and
         Settings stays open."""
         focus = self.SETTINGS_FOCUS
-        keys = (("WAIT_MS=100",) + ("KEY_DOWN",) * 6 + ("KEY_UP",) * 6 +
+        keys = (("WAIT_MS=100",) + ("KEY_DOWN",) * 7 + ("KEY_UP",) * 7 +
                 ("KEY_RIGHT", "KEY_LEFT", "KEY_RETURN", "WAIT_MS=100"))
         for size in ({"settings": {"text_size": 150}, "width": 640, "height": 480},
                      {"settings": {"text_size": 150}, "width": 960, "height": 540},

@@ -874,8 +874,8 @@ an ON track turns `accent_pressed` and an OFF track's edge turns `muted`; the re
 switch colours and draws the 4 px white focus ring between 2 px black keylines. Touch hides the focus ring.
 Choices with more states, including Automatic, keep their buttons.
 
-The SETTINGS tab (#1302) has two cards. GAME contains Resolution, VSync, Game fullscreen, Scaling, Play mode
-and Auto save backups (Off or 1–20 backups per game). LAUNCHER AND SOUND contains Game volume, Launcher
+The SETTINGS tab (#1302) has two cards. GAME contains Resolution, VSync, Game fullscreen, Scaling, Play mode,
+Auto save backups (Off or 1–20 backups per game) and Performance mode. LAUNCHER AND SOUND contains Game volume, Launcher
 fullscreen, Accessibility, Menu sounds, Controls, Check for updates, Launcher music, Music volume and Game page
 music, then the controller and saves folder captions. CHECK FOR UPDATES opens the Updates card and asks GitHub
 (see [network use](SETUP.md#network-use)). Left and Right go to the row beside in the other card, which each
@@ -1035,6 +1035,24 @@ When several fail, every complete message appears as
 paragraphs in the existing wrapping and scrolling detail panel. These are session notes, never
 edits to the saved preset, and a fresh launch clears them. A title's explicit off switch and
 Authentic mode suppress a refusal note for an unrequested part.
+
+PERFORMANCE MODE (#5339) opens a page of its own with one switch and the list of what it turns off, by what that saves:
+graphics work, graphics memory, processor work and launcher work. The Enhanced options in the list come from
+`player_performance_part_saving`, which also decides what is held, so the page and the launch cannot disagree. The mode
+is an overlay: it stores only `performance_mode` in the settings file and never writes a choice it holds, so turning it
+off brings every choice back. While it is on:
+
+- every session, Authentic included, draws at 1x, and each listed Enhanced option is off, a game's own choice and the
+  preset's included;
+- the launcher runs as with MOTION on, without background pictures, launcher music, menu sounds or game page music, and
+  downloads no covers (covers already on the device stay);
+- the held rows still show and change the player's choice. On the Settings page they read, for example, `ON (HELD)`, and
+  the page's line says why; on the other pages the option's sentence says so.
+
+CRISP SYSTEM TEXT, the SPEED READOUT, the GAME BADGE and LOADING SPEED stay as set, because they cost a running game
+next to nothing. Ace's own options and its 60 FPS game logic stay too, and the page says that they can slow a game down.
+VSync, frame pacing, scaling and the window are not extras and do not change.
+
 Left and Right change a focused value, while Q and E or the controller shoulders switch Enhanced tabs. Every change is saved as it is made. Below a 680 px tall window the `SETTINGS` heading is left out (the tab names the
 page). At 960 x 540 with 100% text both cards open whole and the page buttons under them come into view as the
 page scrolls (moving focus to them scrolls it); a larger text size also scrolls the cards' last rows. The proposed whole-Settings tabbed layout below remains a design that is not built:

@@ -24994,6 +24994,159 @@ static void test_graphics_preset_scale_refusal(void) {
     puts("[PLAYER_STATE_TEST] a render scale the device cannot draw is named on the preset card PASS");
 }
 
+/* Performance mode (#5339): an overlay over the player's choices. On, each covered setting takes
+ * its cheapest value in every kind of session and in the launcher; off, everything is as it was. */
+static void test_performance_mode(void) {
+    static const PlayerPlayMode modes[] = {PLAYER_PLAY_AUTHENTIC, PLAYER_PLAY_ENHANCED,
+                                           PLAYER_PLAY_ACE};
+    /* static: PlayerSettings is some 450 KB (see test_graphics_presets) */
+    static PlayerSettings chosen, expected;
+    char path[NK_MAX_PATH], line[ACE_SPEC_MAX], plain_line[ACE_SPEC_MAX], note[512];
+    PlayerPlayResolved r, plain;
+    NkRuntimeConfig config, plain_config;
+    PlayerApp *app = (PlayerApp *)calloc(1, sizeof(*app));
+    PlayerApp *loaded = (PlayerApp *)calloc(1, sizeof(*loaded));
+    assert(app && loaded);
+    player_app_settings_init_default(&app->settings);
+    assert(!app->settings.performance_mode);
+
+    /* Every extra on, for the library and for one game that has its own choices. */
+    app->settings.resolution_scale = 4;
+    app->settings.fullscreen = true;
+    app->settings.vsync = false;
+    app->settings.fps_cap = 0;
+    app->settings.present_scaling = NK_PRESENT_SCALING_BILINEAR;
+    app->settings.reduce_motion_choice = PLAYER_SYSTEM_CHOICE_OFF;
+    app->settings.ui_sounds = true;
+    app->settings.launcher_music = true;
+    app->settings.launcher_game_music = true;
+    app->settings.download_cover_art = true;
+    PlayerTitlePlay *title = &app->settings.title_play[0];
+    memset(title, 0, sizeof(*title));
+    snprintf(title->key, sizeof(title->key), "TEST92150");
+    title->logic_60 = -1;
+    app->settings.title_play_count = 1;
+    for (int p = 0; p < PLAYER_PART_COUNT; p++) {
+        const PlayerEnhancedPartInfo *info = player_enhanced_part(p);
+        int on = 0;
+        for (int v = 0; v < info->value_count && on == 0; v++) on = info->values[v];
+        assert(on != 0);
+        app->settings.enhanced.part[p] = on;
+        title->part[p] = on;
+    }
+    snprintf(app->settings.title_packs[0].key, sizeof(app->settings.title_packs[0].key), "TEST92150");
+    snprintf(app->settings.title_packs[0].path, sizeof(app->settings.title_packs[0].path), "pack");
+    app->settings.title_pack_count = 1;
+
+    for (int preset = PLAYER_PRESET_CUSTOM; preset < PLAYER_PRESET_COUNT; preset++) {
+        for (size_t m = 0; m < sizeof(modes) / sizeof(modes[0]); m++) {
+            app->settings.graphics_preset = preset;
+            title->mode = modes[m];
+            chosen = app->settings;
+            graphics_preset_session(&app->settings, &plain_config, &plain, plain_line,
+                                    sizeof(plain_line));
+            assert(player_app_ui_sounds_on(app) && player_app_launcher_music_on(app) &&
+                   player_app_launcher_game_music_on(app) && player_app_cover_downloads_on(app) &&
+                   !player_app_reduce_motion(app));
+
+            player_app_toggle_performance_mode(app);
+            /* No choice is written over: the switch is the only change. */
+            expected = chosen;
+            expected.performance_mode = true;
+            assert(memcmp(&expected, &app->settings, sizeof(expected)) == 0);
+            graphics_preset_session(&app->settings, &config, &r, line, sizeof(line));
+            if (config.resolution_scale != 1) {
+                fprintf(stderr, "[PLAYER_STATE_TEST] Performance mode left the render scale at %dx\n",
+                        config.resolution_scale);
+                exit(1);
+            }
+            assert(player_settings_enhanced_render_scale(&app->settings) == 1);
+            assert(config.present_upscale == NK_PRESENT_UPSCALE_OFF && !config.texpack_dir[0]);
+            assert(config.reduce_motion == NK_REDUCE_MOTION_ON);
+            assert(!player_app_ui_sounds_on(app) && !player_app_launcher_music_on(app) &&
+                   !player_app_launcher_game_music_on(app) && !player_app_cover_downloads_on(app) &&
+                   player_app_reduce_motion(app));
+            assert(r.mode == plain.mode && r.on == plain.on && r.logic_60 == plain.logic_60 &&
+                   !r.ssaa_lowered);
+            for (int p = 0; p < PLAYER_PART_COUNT; p++) {
+                const bool held = player_performance_part_saving(p) != PLAYER_SPARES_NOTHING;
+                assert(player_settings_performance_holds_part(&app->settings, p) == held);
+                if (r.part[p] != (held ? 0 : plain.part[p])) {
+                    fprintf(stderr, "[PLAYER_STATE_TEST] Performance mode ran %s at %d\n",
+                            player_enhanced_part(p)->key, r.part[p]);
+                    exit(1);
+                }
+            }
+            /* The game's timing, window and sound level are not extras. */
+            assert(config.vsync == plain_config.vsync && config.fullscreen == plain_config.fullscreen &&
+                   config.fps_cap == plain_config.fps_cap &&
+                   config.present_scaling == plain_config.present_scaling &&
+                   config.master_volume == plain_config.master_volume);
+
+            player_app_toggle_performance_mode(app);
+            assert(memcmp(&chosen, &app->settings, sizeof(chosen)) == 0);
+            graphics_preset_session(&app->settings, &config, &r, line, sizeof(line));
+            assert(memcmp(&config, &plain_config, sizeof(config)) == 0 && strcmp(line, plain_line) == 0);
+        }
+    }
+
+    /* Ace's own parts stay the player's; every other part is held, except the few that cost a
+       game nothing. A part a later build adds is held until it is named among them. */
+    for (int p = 0; p < PLAYER_PART_COUNT; p++) {
+        const bool left = player_enhanced_part(p)->ace_only || p == PLAYER_PART_TEXT ||
+                          p == PLAYER_PART_READOUT || p == PLAYER_PART_NOTICE ||
+                          p == PLAYER_PART_WIDE_SHAPE || p == PLAYER_PART_LOAD;
+        int listed = 0;
+        assert((player_performance_part_saving(p) == PLAYER_SPARES_NOTHING) == left);
+        for (int s = PLAYER_SPARES_NOTHING + 1; s < PLAYER_SPARES_COUNT; s++) {
+            char names[256];
+            assert(player_performance_part_names((PlayerPerformanceSaving)s, names, sizeof(names)));
+            listed += strstr(names, player_enhanced_part(p)->name) != NULL;
+        }
+        assert(listed == (left ? 0 : 1)); /* the page lists each part it turns off, once */
+    }
+    assert(!player_performance_part_names(PLAYER_SPARES_NOTHING, note, sizeof(note)) && !note[0]);
+    assert(!player_performance_part_names(PLAYER_SPARES_GPU, note, 8u) && !note[0]);
+
+    /* A choice made while it is on is kept, held, and used once it is off. */
+    app->settings.graphics_preset = PLAYER_PRESET_ULTRA;
+    player_app_toggle_performance_mode(app);
+    assert(player_app_graphics_preset_note(app, note, sizeof(note)) &&
+           strcmp(note, NK_UI_STR(SETTINGS_PRESET_HELD)) == 0);
+    assert(!player_app_graphics_preset_note(app, note, strlen(NK_UI_STR(SETTINGS_PRESET_HELD))));
+    player_app_toggle_ui_sounds(app);
+    player_app_toggle_ui_sounds(app);
+    assert(app->settings.ui_sounds && !player_app_ui_sounds_on(app));
+    player_app_toggle_launcher_music(app);
+    player_app_cycle_resolution_scale(app, -1);
+    assert(app->settings.resolution_scale == 2 && player_settings_render_scale(&app->settings) == 1);
+
+    /* The switch is saved beside the choices; a file without it loads with it off. */
+    snprintf(path, sizeof(path), "%s%cperformance-mode-settings.json", native_test_get_root(),
+             nk_platform_path_separator());
+    assert(player_app_save_settings(app, path) == NK_OK);
+    assert(player_app_load_settings(loaded, path) == NK_OK);
+    assert(loaded->settings.performance_mode && loaded->settings.resolution_scale == 2 &&
+           loaded->settings.ui_sounds && !loaded->settings.launcher_music);
+    FILE *f = nk_fopen_utf8(path, "wb");
+    assert(f && fputs("{\"schema_version\": 2, \"resolution_scale\": 4}\n", f) >= 0 && fclose(f) == 0);
+    assert(player_app_load_settings(loaded, path) == NK_OK);
+    assert(!loaded->settings.performance_mode && loaded->settings.resolution_scale == 4);
+    assert(nk_remove_utf8(path) == 0);
+    player_app_toggle_performance_mode(app);
+    assert(player_app_ui_sounds_on(app) && !player_app_launcher_music_on(app));
+    assert(player_settings_render_scale(&app->settings) == 2);
+
+    /* Its page belongs to Settings: leaving for any view, Settings included, closes it. */
+    player_app_open_performance_page(app);
+    assert(app->active_view == VIEW_SETTINGS && app->performance_page);
+    player_app_set_view(app, VIEW_SETTINGS);
+    assert(app->active_view == VIEW_SETTINGS && !app->performance_page);
+    free(loaded);
+    free(app);
+    puts("[PLAYER_STATE_TEST] Performance mode holds the extras and gives every choice back PASS");
+}
+
 static void test_graphics_presets(void) {
     char sep = nk_platform_path_separator();
     char cache_root[512], root[700], path[800];
@@ -33546,6 +33699,7 @@ int main(int argc, char **argv) {
     test_play_mode_twin_settings();
     test_player_nickname();
     test_graphics_presets();
+    test_performance_mode();
     test_graphics_preset_fsr1_refusal();
     test_graphics_preset_twin_refusal(NULL);
     test_graphics_preset_scale_refusal();

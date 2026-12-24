@@ -348,6 +348,22 @@ still work. Every reason appears when several parts fail. Starting a new session
 notes. An Authentic launch or a game's explicit Full 32-bit colour **Off** does not produce a
 preset-refusal note for that part.
 
+## Performance mode
+
+**Settings > Performance mode** is one switch for slower PCs, handhelds and phones. It turns off extras so that games get
+the most speed:
+
+- games run at **1x**, whatever your **Resolution** or preset says, in Authentic too;
+- the Enhanced options that cost time or memory are off in every game, such as Smooth motion, Supersampling, Sharper
+  enlarging and texture packs;
+- the launcher drops its animations, background pictures, music and sounds, and doesn't download cover art.
+
+The page lists everything it turns off and what that saves. The launcher changes at once, and a game changes the next
+time it starts. Your own settings are kept: you can still change them, a setting it holds says so, and they come back
+when you turn Performance mode off. It doesn't change how a game plays or skip any of its frames. Ace features, such as
+60 FPS game logic, stay as you set them; they can slow a game down, so turn them off too if a game is still slow. How
+much faster a game gets has not been measured yet.
+
 ## Texture packs
 
 A texture pack replaces a game's textures with sharper images while the game plays in Enhanced or Ace. Nakagawa
