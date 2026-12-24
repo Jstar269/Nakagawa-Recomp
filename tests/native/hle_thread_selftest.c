@@ -75425,6 +75425,7 @@ static void test_wc_umd_wait_drive_stat(void) {
     s_cur = -1;
 }
 
+extern uint32_t sr_callback_notify(uint32_t uid, uint32_t arg);
 static uint32_t wc_umd_call(uint32_t nid, uint32_t a0, uint32_t a1) {
     CpuState cpu;
     memset(&cpu, 0, sizeof(cpu)); cpu.r[4] = a0; cpu.r[5] = a1;
