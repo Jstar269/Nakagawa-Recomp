@@ -6416,7 +6416,7 @@ unsigned sr_perf_live_rows(const SrPerfLiveInterval *interval, SrPerfLiveRow *ro
 }
 unsigned sr_perf_top_transitions(unsigned direction, SrPerfTopPc *out, unsigned max) {
     assert(max == 1u && direction < 2u);
-    *out = (SrPerfTopPc){ 0x08804000u + direction, 5u + direction, 0u, "stale-block" };
+    *out = (SrPerfTopPc){ 0x1000u + direction, 5u + direction, 0u, "stale-block" };
     return 1;
 }
 
@@ -6425,7 +6425,7 @@ static unsigned s_stub_hot_blocks;
 unsigned sr_profile_top_blocks(SrProfBlock *out, unsigned max, uint64_t *total) {
     assert(max == NK_OVERLAY_PROFILE_HOT_BLOCKS && s_stub_hot_blocks <= max);
     for (unsigned i = 0; i < s_stub_hot_blocks; i++)
-        out[i] = (SrProfBlock){ 0x08900000u + 4u * i, 500u - 100u * i };
+        out[i] = (SrProfBlock){ 0x2000u + 4u * i, 500u - 100u * i };
     *total = s_stub_hot_blocks ? 1000u : 0u;
     return s_stub_hot_blocks;
 }
@@ -6445,8 +6445,8 @@ static void selftest_pause_profile(void) {
     gui_pause_describe_profile();
     assert(p->row_count == SR_PERF_LIVE_ROWS + 2u);
     assert(strcmp(p->rows[7].label, "row 7") == 0 && strcmp(p->rows[7].value, "value 7") == 0);
-    assert(strcmp(p->rows[8].value, "0x08804000 x5 stale-block") == 0);
-    assert(strcmp(p->rows[9].value, "0x08804001 x6 stale-block") == 0);
+    assert(strcmp(p->rows[8].value, "0x00001000 x5 stale-block") == 0);
+    assert(strcmp(p->rows[9].value, "0x00001001 x6 stale-block") == 0);
     assert(p->bar_count == 2u);
     assert(p->bars[0][NK_OVERLAY_PROFILE_CPU] == 0.1f && p->bars[0][NK_OVERLAY_PROFILE_GE_WAIT] == 0.2f);
     assert(p->bars[0][NK_OVERLAY_PROFILE_PRESENT] == 0.3f && p->bars[0][NK_OVERLAY_PROFILE_IDLE] == 0.4f);
@@ -6456,9 +6456,9 @@ static void selftest_pause_profile(void) {
     gui_pause_describe_profile();
     assert(p->row_count == NK_OVERLAY_PROFILE_ROWS - 1u && strstr(p->note, "Hot blocks"));
     assert(strcmp(p->rows[10].label, "Hot block 1") == 0);
-    assert(strcmp(p->rows[10].value, "0x08900000  50.0% of block entries") == 0);
+    assert(strcmp(p->rows[10].value, "0x00002000  50.0% of block entries") == 0);
     assert(strcmp(p->rows[12].label, "Hot block 3") == 0);
-    assert(strcmp(p->rows[12].value, "0x08900008  30.0% of block entries") == 0);
+    assert(strcmp(p->rows[12].value, "0x00002008  30.0% of block entries") == 0);
     s_stub_history.slot[1].content_changed = 20u;        /* and with SR_CONTENT_CADENCE */
     s_stub_history.slot[1].content_repeated = 39u;
     s_stub_history.slot[1].content_missing = 1u;
