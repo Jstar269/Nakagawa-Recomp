@@ -28,6 +28,7 @@
 #include "nk_achievements.h"
 #include "player_state.h"
 #include "nk_shared_helpers.h"
+#include "nk_user_data_schema.h"
 #include "setup_staging.h"
 #include "player_enhanced_fixture.h"
 #include "ace.h"
@@ -31747,6 +31748,64 @@ static void memstick_clear_by_hand(PlayerApp *app, const char *saves, const NkMe
     memstick_old_files_unchanged(untouched, 3u);
 }
 
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+/* #5727: a game built before Picture shape (#4966) refuses an SR_ACE line that carries
+   wideshape, and then runs with no Enhanced option at all. Its launch leaves the shape out and
+   keeps the rest; a game whose runtime knows the key gets the chosen shape. Failing before: both
+   got the same line. */
+static void test_launch_line_fits_an_older_game(void) {
+    native_test_create_root("older-game-launch-line");
+    native_test_isolate_user_data_roots();
+    const char *root = native_test_get_root();
+    const char sep = nk_platform_path_separator();
+    char data[NK_MAX_PATH], seed[NK_MAX_PATH], media[256];
+    snprintf(data, sizeof(data), "%s%ctests%cfixtures%cprofile_zero", root, sep, sep, sep);
+    assert(nk_platform_mkdir_p(data));
+    snprintf(seed, sizeof(seed), "%s%cruntime.seed", root, sep);
+    NkGameEntry game;
+    memstick_stock_game(root, &game);
+    write_iso_with_fixture_eboot(game.iso_path, NULL, 0u, 0u);
+    snprintf(media, sizeof(media), "{\"executable\":{\"path\":\"PSP_GAME/SYSDIR/EBOOT.BIN\","
+             "\"sha256\":\"%s\"},\"modules\":[]}", FIXTURE_SHA256);
+    PlayerApp *app = calloc(1u, sizeof(*app));
+    PlayerLaunchWork *work = calloc(1u, sizeof(*work));
+    assert(app && work);
+    nk_library_init(&app->library);
+    assert(nk_library_add_or_update(&app->library, &game) == NK_OK);
+    player_app_sync_library(app);
+    player_app_set_runtime_root(app, root);
+    snprintf(app->player_version, sizeof(app->player_version), "test-player");
+    player_app_settings_init_default(&app->settings);
+    app->settings.enhanced.library = PLAYER_PLAY_ENHANCED;
+    app->settings.enhanced.part[PLAYER_PART_WIDE] = 1;
+    app->settings.enhanced.part[PLAYER_PART_WIDE_SHAPE] = ACE_WIDE_SHAPE_21_9;
+    for (int newer = 0; newer < 2; newer++) {
+        write_text_file(seed, newer ? "runtime keys: wide wideshape smart2d"
+                                    : "runtime keys: wide smart2d");
+        write_runtime_package_fixture_with_source_media(
+            root, game.disc_id, game.title_id, SR_CPUSTATE_ABI_VERSION,
+            "synthetic-allegrex-v1.exe", FIXTURE_SHA256, seed, media);
+        memset(work, 0, sizeof(*work));
+        assert(player_app_launch_begin(app, 0, work));
+        /* The program is a placeholder: the launch gets as far as starting it. */
+        g_placeholder_spawns_expected = g_placeholder_spawns_refused + 1;
+        player_launch_work_run(work);
+        g_placeholder_spawns_expected = g_placeholder_spawns_refused;
+        assert(work->failed_step == PLAYER_LAUNCH_STEP_START);
+        const char *line = work->session.config.ace_spec;
+        assert(work->play_mode == PLAYER_PLAY_ENHANCED);
+        assert(strstr(line, "tier=enhanced;") != NULL && strstr(line, ";wide=fill") != NULL);
+        assert((strstr(line, "wideshape") != NULL) == (newer != 0));
+        if (newer) assert(strstr(line, ";wideshape=21:9") != NULL);
+        player_launch_work_release(work);
+    }
+    /* The choice itself is kept for the rebuilt game. */
+    assert(app->settings.enhanced.part[PLAYER_PART_WIDE_SHAPE] == ACE_WIDE_SHAPE_21_9);
+    free(work);
+    free(app);
+}
+#endif
+
 static void test_memstick_refusal_cards(const char *self) {
     native_test_create_root("memstick-refusal-cards");
     native_test_isolate_user_data_roots();
@@ -33109,6 +33168,9 @@ int main(int argc, char **argv) {
         char self[NK_MAX_PATH];
         assert(nk_platform_get_executable_path(self, sizeof(self)));
         test_memstick_refusal_cards(self);
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+        test_launch_line_fits_an_older_game();
+#endif
         return 0;
     }
     if (argc > 1 && strcmp(argv[1], "--image") == 0) {
@@ -33956,6 +34018,7 @@ int main(int argc, char **argv) {
         snprintf(global_profile, sizeof(global_profile),
                  "%s/test_launch_global_profile.json", scratch_dir);
         assert(nk_platform_mkdir_p(scratch_dir));
+        remove(global_profile); /* what a run that stopped part way left */
         snprintf(mapped->input_settings.profile_path,
                  sizeof(mapped->input_settings.profile_path),
                  "%s", global_profile);
@@ -34010,6 +34073,24 @@ int main(int argc, char **argv) {
         assert(player_app_apply_input_profile_to_session(mapped, NULL) != NK_OK);
         assert(player_app_apply_input_profile_to_session(NULL, &tennis) != NK_OK);
         assert(strcmp(mapped->launch_session.config.input_profile_path, before) == 0);
+
+        /* #5727: with the touch pad off for one disc the shared file is schema 7, which a
+         * v0.0.4 game refuses. A disc that needs none of that gets a file of its own, with the
+         * global mapping, as schema 6. Failing before: it was handed the schema 7 file. */
+        assert(input_settings_set_scope(&mapped->input_settings, "UCUS98701"));
+        mapped->input_settings.profile.touch_pad_off = true;
+        assert(input_settings_save(&mapped->input_settings, NULL) == NK_OK);
+        assert(nk_user_data_file_version(global_profile, NK_INPUT_PROFILE_MAX_FILE_BYTES) == 7);
+        assert(player_app_apply_input_profile_to_session(mapped, &boxing) == NK_OK);
+        assert(strstr(profile_path, "TEST80001") != NULL);
+        assert(nk_user_data_file_version(profile_path, NK_INPUT_PROFILE_MAX_FILE_BYTES) == 6);
+        assert(nk_input_profile_load(&handed, profile_path, diag, sizeof(diag)) == NK_OK);
+        assert(handed.psp_buttons[NK_PSP_BTN_CROSS].primary.index == NK_HOST_BUTTON_SOUTH);
+        assert(!handed.touch_pad_off);
+        remove(profile_path);
+        /* The disc with the pad off needs schema 7 and keeps it. */
+        assert(player_app_apply_input_profile_to_session(mapped, &tennis) == NK_OK);
+        assert(nk_user_data_file_version(profile_path, NK_INPUT_PROFILE_MAX_FILE_BYTES) == 7);
 
         remove(profile_path);
         remove(global_profile);
