@@ -2951,3 +2951,299 @@ void nk_touch_controls_sample(const NkTouchControls *tc, uint32_t *out_buttons,
     if (out_lx) *out_lx = lx;
     if (out_ly) *out_ly = ly;
 }
+
+/* -----------------------------------------------------------------------------
+ * Controllers SDL has no layout for (#2576)
+ * -------------------------------------------------------------------------- */
+
+NkResult nk_pad_mappings_path(char *out_path, size_t out_path_sz) {
+    char config_dir[1024] = {0};
+    if (!out_path || out_path_sz == 0) return NK_ERROR_GENERIC;
+    out_path[0] = '\0';
+    if (!nk_platform_get_path(NK_PATH_CONFIG, config_dir, sizeof(config_dir))) return NK_ERROR_GENERIC;
+    int n = snprintf(out_path, out_path_sz, "%s%c%s", config_dir, nk_platform_path_separator(),
+                     NK_PAD_MAPPINGS_FILE);
+    if (n < 0 || (size_t)n >= out_path_sz) {
+        out_path[0] = '\0';
+        return NK_ERROR_GENERIC;
+    }
+    return NK_OK;
+}
+
+typedef struct {
+    const char *text;   /* not terminated */
+    size_t len;
+} PadSpan;
+
+/* The next line at *pos, without its line end; *pos moves past that end. */
+static PadSpan pad_next_line(const char *text, size_t len, size_t *pos) {
+    PadSpan line = {text + *pos, 0u};
+    const char *end = memchr(line.text, '\n', len - *pos);
+    line.len = end ? (size_t)(end - line.text) : len - *pos;
+    *pos += line.len + (end ? 1u : 0u);
+    if (line.len > 0u && line.text[line.len - 1u] == '\r') line.len--;
+    return line;
+}
+
+/* The comma-separated field at *pos; false past the last one. */
+static bool pad_next_field(PadSpan line, size_t *pos, PadSpan *field) {
+    if (*pos >= line.len) return false;
+    field->text = line.text + *pos;
+    const char *end = memchr(field->text, ',', line.len - *pos);
+    field->len = end ? (size_t)(end - field->text) : line.len - *pos;
+    *pos += field->len + 1u;
+    return true;
+}
+
+static bool pad_span_is(PadSpan span, const char *word) {
+    return span.len == strlen(word) && memcmp(span.text, word, span.len) == 0;
+}
+
+/* A mapping's parts: its GUID, its name, and the platform it is for, empty for any. False for a
+ * blank line, a comment and a line with no GUID or name. */
+static bool pad_line_parts(PadSpan line, PadSpan *guid, PadSpan *platform) {
+    size_t pos = 0u;
+    PadSpan name, field;
+    platform->text = line.text;
+    platform->len = 0u;
+    if (line.len == 0u || line.text[0] == '#') return false;
+    if (!pad_next_field(line, &pos, guid) || guid->len == 0u) return false;
+    if (!pad_next_field(line, &pos, &name)) return false;
+    while (pad_next_field(line, &pos, &field)) {
+        static const char kPlatform[] = "platform:";
+        const size_t key = sizeof(kPlatform) - 1u;
+        if (field.len > key && memcmp(field.text, kPlatform, key) == 0) {
+            platform->text = field.text + key;
+            platform->len = field.len - key;
+        }
+    }
+    return true;
+}
+
+/* SDL calls the Mac "macOS"; mapping files write its older name, "Mac OS X". */
+static bool pad_platform_matches(PadSpan platform, const char *wanted) {
+    return platform.len == 0u || !wanted || pad_span_is(platform, wanted) ||
+           (strcmp(wanted, "macOS") == 0 && pad_span_is(platform, "Mac OS X"));
+}
+
+static bool pad_guid_equal(PadSpan a, PadSpan b) {
+    if (a.len != b.len) return false;
+    for (size_t i = 0; i < a.len; i++) {
+        if (tolower((unsigned char)a.text[i]) != tolower((unsigned char)b.text[i])) return false;
+    }
+    return true;
+}
+
+/* The whole file, which the caller frees. NK_ERROR_FILE_NOT_FOUND when there is none. */
+static NkResult pad_mappings_read(const char *path, char **out, size_t *out_len, const char **why) {
+    *out = NULL;
+    *out_len = 0u;
+    *why = "it could not be read";
+    if (!path || !path[0]) return NK_ERROR_GENERIC;
+    FILE *f = nk_platform_open_regular_file(path);
+    if (!f) {
+        if (!nk_platform_file_exists(path) && !nk_platform_dir_exists(path)) {
+            return NK_ERROR_FILE_NOT_FOUND;
+        }
+        *why = "it is no ordinary file, or could not be opened";
+        return NK_ERROR_IO;
+    }
+    size_t cap = 4096u;
+    size_t len = 0u;
+    char *text = malloc(cap);
+    NkResult result = text ? NK_OK : NK_ERROR_OUT_OF_MEMORY;
+    while (result == NK_OK) {
+        len += fread(text + len, 1u, cap - len, f);
+        if (len > (size_t)NK_PAD_MAPPINGS_MAX_BYTES) {
+            *why = "it is larger than 4 MB";
+            result = NK_ERROR_IO;
+            break;
+        }
+        if (len < cap) break;
+        const size_t more_cap = cap * 2u;
+        char *more = realloc(text, more_cap);
+        if (!more) {
+            *why = "there is not enough memory";
+            result = NK_ERROR_OUT_OF_MEMORY;
+            break;
+        }
+        text = more;
+        cap = more_cap;
+    }
+    if (result == NK_OK && ferror(f)) result = NK_ERROR_IO;
+    fclose(f);
+    if (result != NK_OK) {
+        free(text);
+        return result;
+    }
+    *out = text;
+    *out_len = len;
+    return NK_OK;
+}
+
+int nk_pad_mappings_load(const char *path, const char *platform, NkPadMappingAdd add, void *user,
+                         FILE *log, const char *log_prefix) {
+    char *text;
+    size_t len;
+    const char *why;
+    int taken = 0;
+    int refused = 0;
+    if (!add) return -1;
+    if (!log_prefix) log_prefix = "";
+    const NkResult read = pad_mappings_read(path, &text, &len, &why);
+    if (read == NK_ERROR_FILE_NOT_FOUND) return 0;
+    if (read != NK_OK) {
+        if (log) fprintf(log, "%s" NK_PAD_MAPPINGS_FILE " is not used: %s\n", log_prefix, why);
+        return -1;
+    }
+    size_t pos = len >= 3u && memcmp(text, "\xEF\xBB\xBF", 3u) == 0 ? 3u : 0u;
+    for (int number = 1; pos < len; number++) {
+        PadSpan line = pad_next_line(text, len, &pos);
+        PadSpan guid, line_platform;
+        const char *error = NULL;
+        if (line.len == 0u || line.text[0] == '#') continue;
+        if (!pad_line_parts(line, &guid, &line_platform)) {
+            error = "no GUID and name";
+        } else if (!pad_platform_matches(line_platform, platform)) {
+            continue;
+        } else if (line.len >= NK_PAD_MAPPING_LINE_MAX) {
+            error = "too long";
+        } else if (memchr(line.text, '\0', line.len)) {
+            error = "not text";
+        } else {
+            char copy[NK_PAD_MAPPING_LINE_MAX];
+            memcpy(copy, line.text, line.len);
+            copy[line.len] = '\0';
+            error = add(user, copy);
+            if (!error) taken++;
+        }
+        if (error && refused++ < NK_PAD_MAPPINGS_REFUSALS_NAMED && log) {
+            /* SDL's reason can quote the line, which may hold anything. */
+            char reason[161];
+            size_t n = 0u;
+            for (; error[n] && n + 1u < sizeof(reason); n++) {
+                const unsigned char c = (unsigned char)error[n];
+                reason[n] = c < 0x20u || c > 0x7Eu ? '?' : (char)c;
+            }
+            reason[n] = '\0';
+            fprintf(log, "%s" NK_PAD_MAPPINGS_FILE " line %d is not used: %s\n", log_prefix,
+                    number, reason);
+        }
+    }
+    if (refused > NK_PAD_MAPPINGS_REFUSALS_NAMED && log) {
+        fprintf(log, "%s" NK_PAD_MAPPINGS_FILE ": %d more lines are not used\n", log_prefix,
+                refused - NK_PAD_MAPPINGS_REFUSALS_NAMED);
+    }
+    free(text);
+    return taken;
+}
+
+static bool pad_same_mapping(PadSpan line, PadSpan guid, PadSpan platform) {
+    PadSpan line_guid, line_platform;
+    return pad_line_parts(line, &line_guid, &line_platform) && pad_guid_equal(line_guid, guid) &&
+           (line_platform.len == 0u || platform.len == 0u ||
+            (line_platform.len == platform.len &&
+             memcmp(line_platform.text, platform.text, platform.len) == 0));
+}
+
+char *nk_pad_mappings_replace(const char *text, size_t text_len, const char *line, size_t *out_len) {
+    PadSpan added = {line, line ? strlen(line) : 0u};
+    PadSpan guid, platform;
+    if ((!text && text_len > 0u) || !out_len || !line || strpbrk(line, "\r\n") ||
+        !pad_line_parts(added, &guid, &platform)) {
+        return NULL;
+    }
+    /* The added line, the end of an unfinished last line, and its own: "\r\n" twice at most. */
+    char *out = malloc(text_len + added.len + 5u);
+    size_t used = 0u;
+    bool placed = false;
+    const char *end = text_len > 0u && memchr(text, '\r', text_len) ? "\r\n" : "\n";
+    if (!out) return NULL;
+    size_t pos = text_len >= 3u && memcmp(text, "\xEF\xBB\xBF", 3u) == 0 ? 3u : 0u;
+    if (pos > 0u) memcpy(out, text, pos);
+    used = pos;
+    while (pos < text_len) {
+        const size_t start = pos;
+        const PadSpan old = pad_next_line(text, text_len, &pos);
+        if (pad_same_mapping(old, guid, platform)) {
+            if (placed) continue;   /* a second line of the same controller goes */
+            memcpy(out + used, added.text, added.len);
+            used += added.len;
+            memcpy(out + used, old.text + old.len, pos - start - old.len);   /* its line end */
+            used += pos - start - old.len;
+            placed = true;
+        } else {
+            memcpy(out + used, text + start, pos - start);
+            used += pos - start;
+        }
+    }
+    if (!placed) {
+        if (used > 0u && text[text_len - 1u] != '\n' && !(text_len == 3u && used == 3u)) {
+            memcpy(out + used, end, strlen(end));
+            used += strlen(end);
+        }
+        memcpy(out + used, added.text, added.len);
+        used += added.len;
+        memcpy(out + used, end, strlen(end));
+        used += strlen(end);
+    }
+    *out_len = used;
+    return out;
+}
+
+NkResult nk_pad_mappings_save(const char *path, const char *line, char *diag_buf,
+                              size_t diag_buf_sz) {
+    char *text;
+    size_t len;
+    const char *why;
+    char tmp_path[NK_MAX_PATH + 8];
+    if (diag_buf && diag_buf_sz > 0) diag_buf[0] = '\0';
+    NkResult result = pad_mappings_read(path, &text, &len, &why);
+    if (result != NK_OK && result != NK_ERROR_FILE_NOT_FOUND) {
+        diag_set(diag_buf, diag_buf_sz, "%s", why);
+        return result;
+    }
+    size_t out_len = 0u;
+    char *out = nk_pad_mappings_replace(text, len, line, &out_len);
+    free(text);
+    if (!out || out_len > (size_t)NK_PAD_MAPPINGS_MAX_BYTES) {
+        diag_set(diag_buf, diag_buf_sz, "%s", out ? "it would be larger than 4 MB"
+                                                  : "the layout could not be written down");
+        free(out);
+        return NK_ERROR_GENERIC;
+    }
+    int n = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", path);
+    FILE *f = n > 0 && (size_t)n < sizeof(tmp_path) ? nk_fopen_utf8(tmp_path, "wb") : NULL;
+    if (!f) {
+        free(out);
+        diag_set(diag_buf, diag_buf_sz, "the folder cannot be written to");
+        return NK_ERROR_IO;
+    }
+    bool whole = fwrite(out, 1u, out_len, f) == out_len && nk_platform_sync_file(f);
+    if (fclose(f) != 0) whole = false;
+    free(out);
+    if (!whole || nk_rename_utf8(tmp_path, path) != 0) {
+        nk_remove_utf8(tmp_path);
+        diag_set(diag_buf, diag_buf_sz, "it could not be written");
+        return NK_ERROR_IO;
+    }
+    return NK_OK;
+}
+
+bool nk_pad_mappings_has(const char *path, const char *guid, const char *platform) {
+    char *text;
+    size_t len;
+    const char *why;
+    bool found = false;
+    if (!guid || !guid[0] || pad_mappings_read(path, &text, &len, &why) != NK_OK) return false;
+    const PadSpan wanted = {guid, strlen(guid)};
+    size_t pos = len >= 3u && memcmp(text, "\xEF\xBB\xBF", 3u) == 0 ? 3u : 0u;
+    while (pos < len && !found) {
+        PadSpan line_guid, line_platform;
+        const PadSpan line = pad_next_line(text, len, &pos);
+        found = pad_line_parts(line, &line_guid, &line_platform) &&
+                pad_guid_equal(line_guid, wanted) && pad_platform_matches(line_platform, platform);
+    }
+    free(text);
+    return found;
+}

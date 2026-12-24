@@ -1352,3 +1352,407 @@ bool input_settings_accept_calibration(InputSettingsState *state) {
     state->dirty = true;
     return true;
 }
+
+/* -----------------------------------------------------------------------------
+ * Setting up a controller SDL has no layout for (#2576)
+ * -------------------------------------------------------------------------- */
+
+#define PAD_SETUP_REST_MS 1000      /* how long the controller is left alone at the start */
+#define PAD_SETUP_REST_TRIES 4      /* then an axis that still moves is one that never rests */
+#define PAD_SETUP_STILL_MS 150      /* how long the axes are still before the next step listens */
+#define PAD_SETUP_STILL_MAX_MS 2000
+#define PAD_SETUP_MOVED 8000        /* past a resting stick's drift and jitter */
+#define PAD_SETUP_JITTER 2500
+#define PAD_SETUP_USED 16384        /* half of a stick's way: it was pushed */
+#define PAD_SETUP_END 24576         /* past this an axis rests at its end, as many triggers do */
+
+typedef enum { PAD_STEP_BUTTON, PAD_STEP_TRIGGER, PAD_STEP_STICK } PadStepKind;
+
+/* Each step's field name in SDL's mapping format. */
+static const struct { const char *field; PadStepKind kind; } kPadSteps[INPUT_PAD_STEP_COUNT] = {
+    [INPUT_PAD_STEP_SOUTH] = {"a", PAD_STEP_BUTTON},
+    [INPUT_PAD_STEP_EAST] = {"b", PAD_STEP_BUTTON},
+    [INPUT_PAD_STEP_WEST] = {"x", PAD_STEP_BUTTON},
+    [INPUT_PAD_STEP_NORTH] = {"y", PAD_STEP_BUTTON},
+    [INPUT_PAD_STEP_DPAD_UP] = {"dpup", PAD_STEP_BUTTON},
+    [INPUT_PAD_STEP_DPAD_DOWN] = {"dpdown", PAD_STEP_BUTTON},
+    [INPUT_PAD_STEP_DPAD_LEFT] = {"dpleft", PAD_STEP_BUTTON},
+    [INPUT_PAD_STEP_DPAD_RIGHT] = {"dpright", PAD_STEP_BUTTON},
+    [INPUT_PAD_STEP_LEFT_SHOULDER] = {"leftshoulder", PAD_STEP_BUTTON},
+    [INPUT_PAD_STEP_RIGHT_SHOULDER] = {"rightshoulder", PAD_STEP_BUTTON},
+    [INPUT_PAD_STEP_LEFT_TRIGGER] = {"lefttrigger", PAD_STEP_TRIGGER},
+    [INPUT_PAD_STEP_RIGHT_TRIGGER] = {"righttrigger", PAD_STEP_TRIGGER},
+    [INPUT_PAD_STEP_BACK] = {"back", PAD_STEP_BUTTON},
+    [INPUT_PAD_STEP_START] = {"start", PAD_STEP_BUTTON},
+    [INPUT_PAD_STEP_LEFT_X] = {"leftx", PAD_STEP_STICK},
+    [INPUT_PAD_STEP_LEFT_Y] = {"lefty", PAD_STEP_STICK},
+    [INPUT_PAD_STEP_RIGHT_X] = {"rightx", PAD_STEP_STICK},
+    [INPUT_PAD_STEP_RIGHT_Y] = {"righty", PAD_STEP_STICK},
+    [INPUT_PAD_STEP_LEFT_STICK] = {"leftstick", PAD_STEP_BUTTON},
+    [INPUT_PAD_STEP_RIGHT_STICK] = {"rightstick", PAD_STEP_BUTTON},
+    [INPUT_PAD_STEP_GUIDE] = {"guide", PAD_STEP_BUTTON}
+};
+
+static int pad_setup_abs(int value) { return value < 0 ? -value : value; }
+
+/* What is down now is where the next step starts from. */
+static void pad_setup_read_rest(InputPadSetup *setup) {
+    for (int i = 0; i < setup->axis_count; i++) {
+        setup->axis_rest[i] = setup->axis_low[i] = setup->axis_high[i] = setup->axis[i];
+    }
+    memcpy(setup->button_rest, setup->button, sizeof(setup->button_rest));
+    memcpy(setup->hat_rest, setup->hat, sizeof(setup->hat_rest));
+    setup->used_button = -1;
+    setup->used_hat = -1;
+    setup->used_hat_bit = 0;
+}
+
+static void pad_setup_enter(InputPadSetup *setup, InputPadSetupStage stage) {
+    setup->stage = stage;
+    setup->stage_ms = 0;
+    setup->still_ms = 0;
+    memcpy(setup->axis_still, setup->axis, sizeof(setup->axis_still));
+}
+
+/* How far an axis has been from its rest in this step, signed. */
+static int pad_setup_push(const InputPadSetup *setup, int axis) {
+    const int up = setup->axis_high[axis] - setup->axis_rest[axis];
+    const int down = setup->axis_low[axis] - setup->axis_rest[axis];
+    return up >= -down ? up : down;
+}
+
+/* SDL may report an axis as 0 until it first moves. A trigger that rests at an end then seems to
+ * rest in the middle, goes to one end, then the other, and stays at the first. */
+static bool pad_setup_rests_at_end(const InputPadSetup *setup, int axis) {
+    const int value = setup->axis[axis];
+    return pad_setup_abs(setup->axis_rest[axis]) < PAD_SETUP_END &&
+           setup->axis_low[axis] <= -PAD_SETUP_END && setup->axis_high[axis] >= PAD_SETUP_END &&
+           pad_setup_abs(value) >= 32767 - PAD_SETUP_JITTER;
+}
+
+static bool pad_setup_let_go(const InputPadSetup *setup) {
+    if (setup->used_button >= 0 &&
+        setup->button[setup->used_button] != setup->button_rest[setup->used_button]) {
+        return false;
+    }
+    if (setup->used_hat >= 0 && setup->hat[setup->used_hat] != setup->hat_rest[setup->used_hat]) {
+        return false;
+    }
+    for (int i = 0; i < setup->axis_count; i++) {
+        const int push = pad_setup_abs(pad_setup_push(setup, i));
+        if (setup->axis_restless[i] || push < PAD_SETUP_USED) continue;
+        if (pad_setup_abs(setup->axis[i] - setup->axis_rest[i]) * 2 >= push &&
+            !pad_setup_rests_at_end(setup, i)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool pad_source_overlaps(const InputPadSource *a, const InputPadSource *b) {
+    if (a->kind == INPUT_PAD_SOURCE_NONE || b->kind == INPUT_PAD_SOURCE_NONE ||
+        a->index != b->index) {
+        return false;
+    }
+    if (a->kind == INPUT_PAD_SOURCE_BUTTON || b->kind == INPUT_PAD_SOURCE_BUTTON) {
+        return a->kind == b->kind;
+    }
+    if (a->kind == INPUT_PAD_SOURCE_HAT || b->kind == INPUT_PAD_SOURCE_HAT) {
+        return a->kind == b->kind && a->hat_bit == b->hat_bit;
+    }
+    /* The two halves of one axis are two inputs: two triggers, or a D-pad's left and right. */
+    return !((a->kind == INPUT_PAD_SOURCE_AXIS_PLUS && b->kind == INPUT_PAD_SOURCE_AXIS_MINUS) ||
+             (a->kind == INPUT_PAD_SOURCE_AXIS_MINUS && b->kind == INPUT_PAD_SOURCE_AXIS_PLUS));
+}
+
+static bool pad_setup_taken(const InputPadSetup *setup, const InputPadSource *source) {
+    for (int i = 0; i < setup->step; i++) {
+        if (pad_source_overlaps(&setup->source[i], source)) return true;
+    }
+    return false;
+}
+
+static InputPadSource pad_setup_axis_source(const InputPadSetup *setup, int axis, PadStepKind kind) {
+    InputPadSource source = {INPUT_PAD_SOURCE_AXIS, axis, 0};
+    const int push = pad_setup_push(setup, axis);
+    int rest = setup->axis_rest[axis];
+    if (kind == PAD_STEP_STICK) {
+        /* Asked to go right or down, which is up in SDL's numbers. */
+        if (push < 0) source.kind = INPUT_PAD_SOURCE_AXIS_INVERTED;
+        return source;
+    }
+    if (pad_setup_rests_at_end(setup, axis)) rest = setup->axis[axis];
+    if (rest >= PAD_SETUP_END) {
+        source.kind = INPUT_PAD_SOURCE_AXIS_INVERTED;
+    } else if (rest > -PAD_SETUP_END) {
+        source.kind = push > 0 ? INPUT_PAD_SOURCE_AXIS_PLUS : INPUT_PAD_SOURCE_AXIS_MINUS;
+    }
+    return source;
+}
+
+/* The axis this step pushed furthest that no other step has, else any it pushed; -1 for none. */
+static int pad_setup_pushed_axis(const InputPadSetup *setup, PadStepKind kind) {
+    int best = -1, best_push = 0;
+    bool best_free = false;
+    for (int i = 0; i < setup->axis_count; i++) {
+        const int push = pad_setup_abs(pad_setup_push(setup, i));
+        if (setup->axis_restless[i] || push < PAD_SETUP_USED) continue;
+        const InputPadSource source = pad_setup_axis_source(setup, i, kind);
+        const bool is_free = !pad_setup_taken(setup, &source);
+        if (best < 0 || (is_free && !best_free) || (is_free == best_free && push > best_push)) {
+            best = i;
+            best_push = push;
+            best_free = is_free;
+        }
+    }
+    return best;
+}
+
+/* What the step's press and release came to: a button, a hat, or an axis; a trigger's axis before
+ * the button it also presses, since only the axis says how far it is pulled. */
+static InputPadSource pad_setup_found(const InputPadSetup *setup) {
+    const PadStepKind kind = kPadSteps[setup->step].kind;
+    const int axis = pad_setup_pushed_axis(setup, kind);
+    InputPadSource source = {INPUT_PAD_SOURCE_NONE, 0, 0};
+    if (axis >= 0 && kind != PAD_STEP_BUTTON) return pad_setup_axis_source(setup, axis, kind);
+    if (kind == PAD_STEP_STICK) return source;
+    if (setup->used_button >= 0) {
+        source.kind = INPUT_PAD_SOURCE_BUTTON;
+        source.index = setup->used_button;
+    } else if (setup->used_hat >= 0) {
+        source.kind = INPUT_PAD_SOURCE_HAT;
+        source.index = setup->used_hat;
+        source.hat_bit = setup->used_hat_bit;
+    } else if (axis >= 0) {
+        source = pad_setup_axis_source(setup, axis, kind);
+    }
+    return source;
+}
+
+static void pad_setup_next_step(InputPadSetup *setup) {
+    setup->note = INPUT_PAD_SETUP_NOTE_NONE;
+    setup->idle_ms = 0;
+    setup->step++;
+    pad_setup_read_rest(setup);
+    pad_setup_enter(setup, setup->step >= INPUT_PAD_STEP_COUNT ? INPUT_PAD_SETUP_DONE
+                                                              : INPUT_PAD_SETUP_LISTEN);
+}
+
+bool input_settings_pad_setup_start(InputSettingsState *state, const char *guid, const char *name,
+                                    int axes, int buttons, int hats) {
+    if (!state || !guid || !guid[0] || strlen(guid) >= sizeof(state->pad_setup.guid) ||
+        strpbrk(guid, ",\r\n") || (axes <= 0 && buttons <= 0 && hats <= 0)) {
+        return false;
+    }
+    input_settings_cancel_capture(state);
+    input_settings_cancel_calibration(state);
+    InputPadSetup *setup = &state->pad_setup;
+    memset(setup, 0, sizeof(*setup));
+    setup->axis_count = axes < 0 ? 0 : axes > INPUT_PAD_SETUP_MAX_AXES ? INPUT_PAD_SETUP_MAX_AXES : axes;
+    setup->button_count = buttons < 0 ? 0
+        : buttons > INPUT_PAD_SETUP_MAX_BUTTONS ? INPUT_PAD_SETUP_MAX_BUTTONS : buttons;
+    setup->hat_count = hats < 0 ? 0 : hats > INPUT_PAD_SETUP_MAX_HATS ? INPUT_PAD_SETUP_MAX_HATS : hats;
+    snprintf(setup->guid, sizeof(setup->guid), "%s", guid);
+    nk_shared_text_copy(setup->name, sizeof(setup->name), name ? name : "",
+                        NK_SHARED_TEXT_COPY_TRUNCATE);
+    pad_setup_read_rest(setup);
+    pad_setup_enter(setup, INPUT_PAD_SETUP_REST);
+    return true;
+}
+
+void input_settings_pad_setup_cancel(InputSettingsState *state) {
+    if (state) memset(&state->pad_setup, 0, sizeof(state->pad_setup));
+}
+
+bool input_settings_pad_setup_active(const InputSettingsState *state) {
+    return state && state->pad_setup.stage != INPUT_PAD_SETUP_OFF;
+}
+
+static bool pad_setup_hears(const InputPadSetup *setup) {
+    return setup->stage == INPUT_PAD_SETUP_REST || setup->stage == INPUT_PAD_SETUP_LISTEN ||
+           setup->stage == INPUT_PAD_SETUP_LET_GO;
+}
+
+static void pad_setup_used(InputPadSetup *setup) {
+    if (setup->stage == INPUT_PAD_SETUP_LISTEN) pad_setup_enter(setup, INPUT_PAD_SETUP_LET_GO);
+}
+
+void input_settings_pad_setup_axis(InputSettingsState *state, int axis, int16_t value) {
+    if (!state || axis < 0 || axis >= state->pad_setup.axis_count ||
+        !pad_setup_hears(&state->pad_setup)) {
+        return;
+    }
+    InputPadSetup *setup = &state->pad_setup;
+    setup->axis[axis] = value;
+    if (setup->stage == INPUT_PAD_SETUP_REST && setup->stage_ms == 0) {
+        /* Where it is as this begins, not a move there from 0. */
+        setup->axis_low[axis] = setup->axis_high[axis] = setup->axis_still[axis] = value;
+        return;
+    }
+    if (value < setup->axis_low[axis]) setup->axis_low[axis] = value;
+    if (value > setup->axis_high[axis]) setup->axis_high[axis] = value;
+    if (setup->axis_restless[axis]) return;
+    if (pad_setup_abs(value - setup->axis_still[axis]) > PAD_SETUP_JITTER) {
+        setup->still_ms = 0;
+        setup->axis_still[axis] = value;
+    }
+    if (pad_setup_abs(pad_setup_push(setup, axis)) >= PAD_SETUP_USED) pad_setup_used(setup);
+}
+
+void input_settings_pad_setup_button(InputSettingsState *state, int button, bool down) {
+    if (!state || button < 0 || button >= state->pad_setup.button_count ||
+        !pad_setup_hears(&state->pad_setup)) {
+        return;
+    }
+    InputPadSetup *setup = &state->pad_setup;
+    setup->button[button] = down;
+    if (setup->stage == INPUT_PAD_SETUP_REST || !down || setup->button_rest[button]) {
+        /* Held since before the step: letting it go is no press, and its next press is one. */
+        if (!down) setup->button_rest[button] = false;
+        return;
+    }
+    if (setup->used_button < 0) setup->used_button = button;
+    pad_setup_used(setup);
+}
+
+void input_settings_pad_setup_hat(InputSettingsState *state, int hat, uint8_t value) {
+    if (!state || hat < 0 || hat >= state->pad_setup.hat_count ||
+        !pad_setup_hears(&state->pad_setup)) {
+        return;
+    }
+    InputPadSetup *setup = &state->pad_setup;
+    setup->hat[hat] = value;
+    if (setup->stage == INPUT_PAD_SETUP_REST || value == 0u) {
+        if (value == 0u) setup->hat_rest[hat] = 0u;
+        return;
+    }
+    /* The first direction: one pushed on into a corner still means the one it began with. */
+    if (setup->used_hat < 0 && setup->hat_rest[hat] == 0u) {
+        for (int bit = 1; bit <= 8; bit <<= 1) {
+            if (value == bit) {
+                setup->used_hat = hat;
+                setup->used_hat_bit = bit;
+                pad_setup_used(setup);
+            }
+        }
+    }
+}
+
+/* The rest stage: every axis is where it rests once none has moved for a second. */
+static void pad_setup_tick_rest(InputPadSetup *setup) {
+    bool moved = false;
+    if (setup->stage_ms < PAD_SETUP_REST_MS) return;
+    for (int i = 0; i < setup->axis_count; i++) {
+        if (setup->axis_high[i] - setup->axis_low[i] <= PAD_SETUP_MOVED) continue;
+        moved = true;
+        if (setup->rest_tries + 1 >= PAD_SETUP_REST_TRIES) setup->axis_restless[i] = true;
+    }
+    pad_setup_read_rest(setup);
+    if (moved && ++setup->rest_tries < PAD_SETUP_REST_TRIES) {
+        pad_setup_enter(setup, INPUT_PAD_SETUP_REST);
+        return;
+    }
+    pad_setup_enter(setup, INPUT_PAD_SETUP_LISTEN);
+}
+
+/* The input was used: once it is let go and the axes are still, it is the step's answer. */
+static void pad_setup_tick_let_go(InputPadSetup *setup) {
+    if (!pad_setup_let_go(setup)) {
+        setup->stage_ms = 0;
+        return;
+    }
+    if (setup->still_ms < PAD_SETUP_STILL_MS && setup->stage_ms < PAD_SETUP_STILL_MAX_MS) return;
+    const InputPadSource source = pad_setup_found(setup);
+    if (source.kind != INPUT_PAD_SOURCE_NONE && !pad_setup_taken(setup, &source)) {
+        setup->source[setup->step] = source;
+        pad_setup_next_step(setup);
+        return;
+    }
+    setup->note = source.kind == INPUT_PAD_SOURCE_NONE ? INPUT_PAD_SETUP_NOTE_NO_STICK
+                                                       : INPUT_PAD_SETUP_NOTE_TAKEN;
+    setup->idle_ms = 0;
+    pad_setup_read_rest(setup);
+    pad_setup_enter(setup, INPUT_PAD_SETUP_LISTEN);
+}
+
+void input_settings_pad_setup_tick(InputSettingsState *state, int delta_ms) {
+    if (!state || delta_ms <= 0 || !pad_setup_hears(&state->pad_setup)) return;
+    InputPadSetup *setup = &state->pad_setup;
+    setup->stage_ms += delta_ms;
+    setup->still_ms += delta_ms;
+    setup->idle_ms += delta_ms;
+    if (setup->stage == INPUT_PAD_SETUP_REST) pad_setup_tick_rest(setup);
+    else if (setup->stage == INPUT_PAD_SETUP_LET_GO) pad_setup_tick_let_go(setup);
+    if (pad_setup_hears(setup) && setup->idle_ms >= INPUT_PAD_SETUP_IDLE_MS) {
+        pad_setup_enter(setup, INPUT_PAD_SETUP_TIMED_OUT);
+    }
+}
+
+bool input_settings_pad_setup_can_skip(const InputSettingsState *state) {
+    return state && (state->pad_setup.stage == INPUT_PAD_SETUP_LISTEN ||
+                     state->pad_setup.stage == INPUT_PAD_SETUP_LET_GO) &&
+           state->pad_setup.step > INPUT_PAD_STEP_EAST;
+}
+
+bool input_settings_pad_setup_skip(InputSettingsState *state) {
+    if (!input_settings_pad_setup_can_skip(state)) return false;
+    pad_setup_next_step(&state->pad_setup);
+    return true;
+}
+
+/* A name for the line: SDL's fields end at commas, and lines at line ends. */
+static void pad_setup_line_name(const char *name, char *out, size_t out_size) {
+    size_t n = 0u;
+    for (; *name && n + 1u < out_size; name++) {
+        const unsigned char c = (unsigned char)*name;
+        const char kept = c < 0x20u || c == 0x7Fu || c == ',' ? ' ' : (char)c;
+        if (kept == ' ' && (n == 0u || out[n - 1u] == ' ')) continue;
+        out[n++] = kept;
+    }
+    while (n > 0u && out[n - 1u] == ' ') n--;
+    out[n] = '\0';
+    if (n == 0u) snprintf(out, out_size, "Controller");
+}
+
+bool input_settings_pad_setup_line(const InputSettingsState *state, const char *platform,
+                                   char *out, size_t out_size) {
+    char name[sizeof(state->pad_setup.name)];
+    if (!state || !out || out_size == 0u) return false;
+    out[0] = '\0';
+    const InputPadSetup *setup = &state->pad_setup;
+    if (setup->stage != INPUT_PAD_SETUP_DONE || !platform || !platform[0]) return false;
+    pad_setup_line_name(setup->name, name, sizeof(name));
+    int n = snprintf(out, out_size, "%s,%s,", setup->guid, name);
+    for (int i = 0; i < INPUT_PAD_STEP_COUNT && n >= 0 && (size_t)n < out_size; i++) {
+        const InputPadSource *source = &setup->source[i];
+        const char *field = kPadSteps[i].field;
+        char *at = out + n;
+        const size_t room = out_size - (size_t)n;
+        int wrote = 0;
+        switch (source->kind) {
+        case INPUT_PAD_SOURCE_BUTTON:
+            wrote = snprintf(at, room, "%s:b%d,", field, source->index); break;
+        case INPUT_PAD_SOURCE_HAT:
+            wrote = snprintf(at, room, "%s:h%d.%d,", field, source->index, source->hat_bit); break;
+        case INPUT_PAD_SOURCE_AXIS:
+            wrote = snprintf(at, room, "%s:a%d,", field, source->index); break;
+        case INPUT_PAD_SOURCE_AXIS_INVERTED:
+            wrote = snprintf(at, room, "%s:a%d~,", field, source->index); break;
+        case INPUT_PAD_SOURCE_AXIS_PLUS:
+            wrote = snprintf(at, room, "%s:+a%d,", field, source->index); break;
+        case INPUT_PAD_SOURCE_AXIS_MINUS:
+            wrote = snprintf(at, room, "%s:-a%d,", field, source->index); break;
+        case INPUT_PAD_SOURCE_NONE:
+        default: break;
+        }
+        n += wrote;
+    }
+    if (n >= 0 && (size_t)n < out_size) {
+        n += snprintf(out + n, out_size - (size_t)n, "platform:%s,", platform);
+    }
+    if (n < 0 || (size_t)n >= out_size) {
+        out[0] = '\0';
+        return false;
+    }
+    return true;
+}

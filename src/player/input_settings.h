@@ -121,6 +121,107 @@ typedef enum {
 } InputPadNames;
 
 /**
+ * Setting up a controller SDL has no layout for (#2576): the Controls page asks for each of its
+ * buttons, triggers and sticks in turn, tells from the joystick's own numbered buttons, hats and
+ * axes which one was used, and writes one mapping line (nk_pad_mappings_save).
+ *
+ * A step's input counts once it is let go, so a button that also moves an axis, or a trigger that
+ * also presses a button, is told apart by everything it did. An axis is read against where it
+ * rests: a trigger may rest at an end, and a stick may rest beside its middle.
+ */
+#define INPUT_PAD_SETUP_MAX_AXES 32
+#define INPUT_PAD_SETUP_MAX_BUTTONS 128
+#define INPUT_PAD_SETUP_MAX_HATS 8
+/* Nothing pressed for this long ends it: the controller may be out of reach. */
+#define INPUT_PAD_SETUP_IDLE_MS 60000
+
+typedef enum {
+    INPUT_PAD_SETUP_OFF = 0,
+    INPUT_PAD_SETUP_REST,       /* "leave it alone": where each axis rests */
+    INPUT_PAD_SETUP_LISTEN,     /* waiting for the step's input */
+    INPUT_PAD_SETUP_LET_GO,     /* something was used: waiting until it is let go */
+    INPUT_PAD_SETUP_DONE,       /* every step is answered: the line can be written */
+    INPUT_PAD_SETUP_TIMED_OUT
+} InputPadSetupStage;
+
+/* What the steps ask for, in order. The first two can't be skipped: without them the menus could
+ * neither be used nor left with the controller. */
+typedef enum {
+    INPUT_PAD_STEP_SOUTH = 0,
+    INPUT_PAD_STEP_EAST,
+    INPUT_PAD_STEP_WEST,
+    INPUT_PAD_STEP_NORTH,
+    INPUT_PAD_STEP_DPAD_UP,
+    INPUT_PAD_STEP_DPAD_DOWN,
+    INPUT_PAD_STEP_DPAD_LEFT,
+    INPUT_PAD_STEP_DPAD_RIGHT,
+    INPUT_PAD_STEP_LEFT_SHOULDER,
+    INPUT_PAD_STEP_RIGHT_SHOULDER,
+    INPUT_PAD_STEP_LEFT_TRIGGER,
+    INPUT_PAD_STEP_RIGHT_TRIGGER,
+    INPUT_PAD_STEP_BACK,
+    INPUT_PAD_STEP_START,
+    INPUT_PAD_STEP_LEFT_X,          /* the left stick to the right */
+    INPUT_PAD_STEP_LEFT_Y,          /* the left stick down */
+    INPUT_PAD_STEP_RIGHT_X,
+    INPUT_PAD_STEP_RIGHT_Y,
+    INPUT_PAD_STEP_LEFT_STICK,      /* the left stick pressed in */
+    INPUT_PAD_STEP_RIGHT_STICK,
+    INPUT_PAD_STEP_GUIDE,
+    INPUT_PAD_STEP_COUNT
+} InputPadStep;
+
+/* Why the last input was not taken. */
+typedef enum {
+    INPUT_PAD_SETUP_NOTE_NONE = 0,
+    INPUT_PAD_SETUP_NOTE_TAKEN,     /* another step has it */
+    INPUT_PAD_SETUP_NOTE_NO_STICK   /* a button, where a stick was asked for */
+} InputPadSetupNote;
+
+typedef enum {
+    INPUT_PAD_SOURCE_NONE = 0,      /* skipped */
+    INPUT_PAD_SOURCE_BUTTON,        /* bN */
+    INPUT_PAD_SOURCE_HAT,           /* hN.bit */
+    INPUT_PAD_SOURCE_AXIS,          /* aN: the whole axis */
+    INPUT_PAD_SOURCE_AXIS_INVERTED, /* aN~ */
+    INPUT_PAD_SOURCE_AXIS_PLUS,     /* +aN: from the middle up */
+    INPUT_PAD_SOURCE_AXIS_MINUS     /* -aN: from the middle down */
+} InputPadSourceKind;
+
+typedef struct {
+    InputPadSourceKind kind;
+    int index;
+    int hat_bit;                    /* 1 up, 2 right, 4 down, 8 left */
+} InputPadSource;
+
+typedef struct {
+    InputPadSetupStage stage;
+    int step;                       /* InputPadStep */
+    int stage_ms;                   /* in this stage */
+    int still_ms;                   /* since an axis last moved */
+    int idle_ms;                    /* since the last input that was taken */
+    int rest_tries;
+    int axis_count, button_count, hat_count;
+    int16_t axis[INPUT_PAD_SETUP_MAX_AXES];
+    int16_t axis_rest[INPUT_PAD_SETUP_MAX_AXES];
+    int16_t axis_low[INPUT_PAD_SETUP_MAX_AXES];     /* since the rest was read */
+    int16_t axis_high[INPUT_PAD_SETUP_MAX_AXES];
+    int16_t axis_still[INPUT_PAD_SETUP_MAX_AXES];   /* where it was when still_ms began */
+    bool axis_restless[INPUT_PAD_SETUP_MAX_AXES];   /* never rests (a motion sensor): unused */
+    bool button[INPUT_PAD_SETUP_MAX_BUTTONS];
+    bool button_rest[INPUT_PAD_SETUP_MAX_BUTTONS];
+    uint8_t hat[INPUT_PAD_SETUP_MAX_HATS];
+    uint8_t hat_rest[INPUT_PAD_SETUP_MAX_HATS];
+    int used_button;                /* the first one this step pressed, or -1 */
+    int used_hat;                   /* the first hat this step moved, or -1, and to where */
+    int used_hat_bit;
+    InputPadSource source[INPUT_PAD_STEP_COUNT];
+    InputPadSetupNote note;
+    char guid[40];
+    char name[64];
+} InputPadSetup;
+
+/**
  * In-memory controller settings editing state (SDL-free, unit-testable).
  *
  * `file` is the whole persisted profile document: the global mapping plus the
@@ -179,6 +280,8 @@ typedef struct {
 
     /* Guided calibration state (#357) */
     GuidedCalibrationState calib;
+    /* Setting up a controller SDL has no layout for (#2576) */
+    InputPadSetup pad_setup;
 } InputSettingsState;
 
 /**
@@ -656,6 +759,27 @@ bool input_settings_finish_calibration_extremes(InputSettingsState *state);
  * @brief Accept calibration results and apply them to the profile.
  */
 bool input_settings_accept_calibration(InputSettingsState *state);
+
+/* Starts setting up the joystick with this SDL GUID, name and number of inputs, which ends a
+ * capture or a calibration. False without a GUID or with nothing to press. */
+bool input_settings_pad_setup_start(InputSettingsState *state, const char *guid, const char *name,
+                                    int axes, int buttons, int hats);
+void input_settings_pad_setup_cancel(InputSettingsState *state);
+/* While its page is up: from the start until it is cancelled, the result included. */
+bool input_settings_pad_setup_active(const InputSettingsState *state);
+/* The joystick's inputs as SDL reports them: at the start each axis's value, then every change. */
+void input_settings_pad_setup_axis(InputSettingsState *state, int axis, int16_t value);
+void input_settings_pad_setup_button(InputSettingsState *state, int button, bool down);
+void input_settings_pad_setup_hat(InputSettingsState *state, int hat, uint8_t value);
+/* Time passing, once a frame. */
+void input_settings_pad_setup_tick(InputSettingsState *state, int delta_ms);
+bool input_settings_pad_setup_can_skip(const InputSettingsState *state);
+/* The controller has no such input: on to the next step. */
+bool input_settings_pad_setup_skip(InputSettingsState *state);
+/* Once every step is answered, the mapping line for SDL's platform name, in the format of
+ * SDL_AddGamepadMapping. False before that, or when it does not fit. */
+bool input_settings_pad_setup_line(const InputSettingsState *state, const char *platform,
+                                   char *out, size_t out_size);
 
 #ifdef __cplusplus
 }

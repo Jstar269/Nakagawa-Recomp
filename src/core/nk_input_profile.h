@@ -8,6 +8,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -1006,6 +1007,52 @@ static inline void nk_touch_area_point(const NkTouchArea *area, float win_w, flo
     *out_y = (y * win_h - a.y) / a.h;
     *out_aspect = a.w / a.h;
 }
+
+/* -----------------------------------------------------------------------------
+ * Controllers SDL has no layout for (#2576)
+ *
+ * <config>/gamecontrollerdb.txt holds one mapping a line in the text format SDL documents for
+ * SDL_AddGamepadMapping: "GUID,name,a:b0,...,platform:Windows,". The Controls page writes it, and
+ * a person may put lines of their own in it, so it may hold anything. The launcher and the game
+ * read it at start, and only when it exists: with no file, SDL's mapping functions are never
+ * called. SDL itself is the caller's (nk_input_profile.c knows none).
+ * -------------------------------------------------------------------------- */
+
+#define NK_PAD_MAPPINGS_FILE "gamecontrollerdb.txt"
+#define NK_PAD_MAPPINGS_MAX_BYTES (4L * 1024L * 1024L)
+/* The longest line handed to SDL, with its end. A line of every button and axis is under 700. */
+#define NK_PAD_MAPPING_LINE_MAX 2048
+/* The refused lines the log names one by one; the rest are counted. */
+#define NK_PAD_MAPPINGS_REFUSALS_NAMED 8
+
+/* <config>/gamecontrollerdb.txt. */
+NkResult nk_pad_mappings_path(char *out_path, size_t out_path_sz);
+
+/* Gives one line to SDL (SDL_AddGamepadMapping): NULL when it took it, else why not. */
+typedef const char *(*NkPadMappingAdd)(void *user, const char *line);
+
+/* Reads the file and gives `add` each mapping for `platform` (SDL_GetPlatform's name) or for no
+ * named platform, in the file's order. Blank lines, comments (#) and other platforms' lines are
+ * passed over. `log` gets a line, after `log_prefix`, for each line refused here or by SDL, by its
+ * number. The count taken; 0, with `add` never called and nothing logged, when there is no file;
+ * -1 when the file is too large, no regular file or not readable, which is logged. */
+int nk_pad_mappings_load(const char *path, const char *platform, NkPadMappingAdd add, void *user,
+                         FILE *log, const char *log_prefix);
+
+/* `text` with `line` in place of the first mapping of the same GUID for the same platform and
+ * without any later one, or with `line` at its end. Every other byte stays: comments, other
+ * controllers, other platforms and the file's own line ends. NULL when `line` has no GUID or name
+ * or memory ran out; the caller frees it. */
+char *nk_pad_mappings_replace(const char *text, size_t text_len, const char *line, size_t *out_len);
+
+/* Writes `line` into the file as nk_pad_mappings_replace does. The new file takes the old one's
+ * place only once it is whole on disk; a file that cannot be read stays as it is, and `diag_buf`
+ * says why. */
+NkResult nk_pad_mappings_save(const char *path, const char *line, char *diag_buf,
+                              size_t diag_buf_sz);
+
+/* Whether the file has a mapping of this GUID for `platform`: a controller set up here before. */
+bool nk_pad_mappings_has(const char *path, const char *guid, const char *platform);
 
 #ifdef __cplusplus
 }

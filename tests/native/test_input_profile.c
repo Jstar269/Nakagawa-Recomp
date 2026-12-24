@@ -3981,6 +3981,166 @@ static void test_pad_selection(void) {
     assert(!nk_pad_event_is_stale(none.id, 0));
 }
 
+/* ---- <config>/gamecontrollerdb.txt (#2576) ---- */
+
+typedef struct {
+    int calls;
+    char lines[16][256];
+    const char *refuse;   /* a line that has this is refused, as SDL_AddGamepadMapping's -1 is */
+} FakePadMappings;
+
+static const char *fake_add_mapping(void *user, const char *line) {
+    FakePadMappings *fake = (FakePadMappings *)user;
+    if (fake->calls < 16) snprintf(fake->lines[fake->calls], sizeof(fake->lines[0]), "%s", line);
+    fake->calls++;
+    return fake->refuse && strstr(line, fake->refuse) ? "Couldn't parse\n\x1b[31m it" : NULL;
+}
+
+static size_t read_bytes(const char *path, char *out, size_t cap) {
+    FILE *f = fopen(path, "rb");
+    assert(f);
+    const size_t len = fread(out, 1u, cap - 1u, f);
+    assert(fclose(f) == 0);
+    out[len] = '\0';
+    return len;
+}
+
+static int load_mappings(const char *path, FakePadMappings *fake, char *log, size_t log_size) {
+    const char *log_path = SR_SELFTEST_BUILD_ROOT "/pad_mappings_test.log";
+    FILE *f = fopen(log_path, "wb");
+    assert(f);
+    fake->calls = 0;
+    const int taken = nk_pad_mappings_load(path, "Linux", fake_add_mapping, fake, f, "test: ");
+    assert(fclose(f) == 0);
+    (void)read_bytes(log_path, log, log_size);
+    remove(log_path);
+    return taken;
+}
+
+#define GUID_A "030000001234000001000000aabbccdd"
+#define GUID_B "030000005678000001000000aabbccdd"
+
+/* The file may hold anything: only whole mappings for this platform reach SDL, and the log names
+ * what does not. With no file SDL's mapping function is never called. */
+static void test_pad_mappings_load(void) {
+    static FakePadMappings fake;
+    static char log[4096];
+    const char *path = SR_SELFTEST_BUILD_ROOT "/gamecontrollerdb_load_test.txt";
+    printf("[INPUT_PROFILE_TEST] gamecontrollerdb.txt: what reaches SDL...\n");
+    remove(path);
+    assert(load_mappings(path, &fake, log, sizeof(log)) == 0);
+    assert(fake.calls == 0 && log[0] == '\0');
+
+    static const char text[] =
+        "\xEF\xBB\xBF# My controllers\r\n"
+        "\r\n"
+        GUID_A ",Pad A,a:b0,platform:Linux,\r\n"
+        GUID_A ",Pad A,a:b9,platform:Windows,\r\n"
+        "just some words\r\n"
+        GUID_B ",Pad B,a:b1,\r\n"
+        GUID_B ",Refused,a:b2,platform:Linux,\r\n"
+        "\0\0\0,\0,\r\n"
+        GUID_B ",No line end,a:b3,platform:Linux,";
+    write_bytes(path, text, sizeof(text) - 1u);
+    fake.refuse = "Refused";
+    assert(load_mappings(path, &fake, log, sizeof(log)) == 3);
+    assert(fake.calls == 4);
+    assert(strcmp(fake.lines[0], GUID_A ",Pad A,a:b0,platform:Linux,") == 0);
+    assert(strcmp(fake.lines[1], GUID_B ",Pad B,a:b1,") == 0);
+    assert(strcmp(fake.lines[3], GUID_B ",No line end,a:b3,platform:Linux,") == 0);
+    assert(strstr(log, "test: gamecontrollerdb.txt line 5 is not used: no GUID and name\n"));
+    assert(strstr(log, "test: gamecontrollerdb.txt line 7 is not used: Couldn't parse??[31m it\n"));
+    assert(strstr(log, "line 8 is not used: not text\n"));
+    assert(!strstr(log, "line 4"));
+    fake.refuse = NULL;
+
+    /* A line longer than any mapping, and a file of nothing but bad lines. */
+    {
+        static char big[NK_PAD_MAPPING_LINE_MAX * 2];
+        int n = snprintf(big, sizeof(big), "%s,Long,a:b0,", GUID_A);
+        memset(big + n, 'x', NK_PAD_MAPPING_LINE_MAX);
+        write_bytes(path, big, (size_t)n + NK_PAD_MAPPING_LINE_MAX);
+        assert(load_mappings(path, &fake, log, sizeof(log)) == 0 && fake.calls == 0);
+        assert(strstr(log, "line 1 is not used: too long\n"));
+        memset(big, '\n', sizeof(big));
+        for (size_t i = 0; i < 40u; i += 2u) big[i] = 'z';
+        write_bytes(path, big, 40u);
+        assert(load_mappings(path, &fake, log, sizeof(log)) == 0 && fake.calls == 0);
+        assert(strstr(log, "line 8 is not used") && !strstr(log, "line 9 is not used"));
+        assert(strstr(log, "test: gamecontrollerdb.txt: 12 more lines are not used\n"));
+    }
+
+    /* Too large to be one, or no file at all: refused whole, by name. */
+    {
+        FILE *f = fopen(path, "wb");
+        assert(f && fseek(f, NK_PAD_MAPPINGS_MAX_BYTES, SEEK_SET) == 0 && fputc('\n', f) == '\n');
+        assert(fclose(f) == 0);
+        assert(load_mappings(path, &fake, log, sizeof(log)) == -1 && fake.calls == 0);
+        assert(strstr(log, "gamecontrollerdb.txt is not used: it is larger than 4 MB\n"));
+        char diag[160];
+        assert(nk_pad_mappings_save(path, GUID_A ",Pad,a:b0,", diag, sizeof(diag)) != NK_OK);
+        assert(strstr(diag, "larger than 4 MB"));
+        remove(path);
+    }
+    assert(load_mappings(SR_SELFTEST_BUILD_ROOT, &fake, log, sizeof(log)) == -1 && fake.calls == 0);
+    assert(strstr(log, "gamecontrollerdb.txt is not used: "));
+}
+
+/* A controller set up again takes its old line's place; everything else in the file stays, byte
+ * for byte. */
+static void test_pad_mappings_replace(void) {
+    static const struct { const char *text, *line, *expected; } cases[] = {
+        {"", GUID_A ",Pad,a:b0,platform:Linux,", GUID_A ",Pad,a:b0,platform:Linux,\n"},
+        {"# mine", GUID_A ",Pad,a:b0,", "# mine\n" GUID_A ",Pad,a:b0,\n"},
+        /* The same GUID in capitals, its second line, and the lines around them. */
+        {"# one\n" "030000001234000001000000AABBCCDD,Old,a:b5,platform:Linux,\n"
+         GUID_B ",Other,a:b1,platform:Linux,\n\n" GUID_A ",Older,a:b6,\n# end",
+         GUID_A ",Pad,a:b0,platform:Linux,",
+         "# one\n" GUID_A ",Pad,a:b0,platform:Linux,\n" GUID_B ",Other,a:b1,platform:Linux,\n\n# end"},
+        /* Another platform's line of the same controller, and a comment that quotes it. */
+        {"#" GUID_A ",Pad,a:b9,\r\n" GUID_A ",Pad,a:b9,platform:Windows,\r\n",
+         GUID_A ",Pad,a:b0,platform:Linux,",
+         "#" GUID_A ",Pad,a:b9,\r\n" GUID_A ",Pad,a:b9,platform:Windows,\r\n"
+         GUID_A ",Pad,a:b0,platform:Linux,\r\n"},
+        {"\xEF\xBB\xBF" GUID_A ",Old,a:b5,platform:Linux,", GUID_A ",Pad,a:b0,platform:Linux,",
+         "\xEF\xBB\xBF" GUID_A ",Pad,a:b0,platform:Linux,"},
+    };
+    printf("[INPUT_PROFILE_TEST] gamecontrollerdb.txt: a controller's line is replaced...\n");
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        size_t len = 0u;
+        char *out = nk_pad_mappings_replace(cases[i].text, strlen(cases[i].text), cases[i].line, &len);
+        assert(out && len == strlen(cases[i].expected) && memcmp(out, cases[i].expected, len) == 0);
+        free(out);
+    }
+    size_t len = 0u;
+    assert(!nk_pad_mappings_replace("", 0u, "", &len) && !nk_pad_mappings_replace("", 0u, "# x", &len));
+    assert(!nk_pad_mappings_replace("", 0u, GUID_A ",Two,a:b0,\n" GUID_B ",Lines,", &len));
+
+    const char *path = SR_SELFTEST_BUILD_ROOT "/gamecontrollerdb_save_test.txt";
+    char diag[160], text[1024];
+    static FakePadMappings fake;
+    static char log[1024];
+    remove(path);
+    assert(!nk_pad_mappings_has(path, GUID_A, "Linux"));
+    assert(nk_pad_mappings_save(path, GUID_A ",Pad,a:b0,platform:Linux,", diag, sizeof(diag)) == NK_OK);
+    assert(nk_pad_mappings_save(path, GUID_B ",Pad 2,a:b1,platform:Linux,", diag, sizeof(diag)) == NK_OK);
+    assert(nk_pad_mappings_save(path, GUID_A ",Pad,a:b7,platform:Linux,", diag, sizeof(diag)) == NK_OK);
+    assert(diag[0] == '\0');
+    (void)read_bytes(path, text, sizeof(text));
+    assert(strcmp(text, GUID_A ",Pad,a:b7,platform:Linux,\n" GUID_B ",Pad 2,a:b1,platform:Linux,\n") == 0);
+    assert(nk_pad_mappings_has(path, GUID_A, "Linux") && nk_pad_mappings_has(path, GUID_B, "Linux"));
+    assert(!nk_pad_mappings_has(path, GUID_A, "Windows"));
+    assert(!nk_pad_mappings_has(path, "0300000099990000010000000000", "Linux"));
+    assert(load_mappings(path, &fake, log, sizeof(log)) == 2 && log[0] == '\0');
+    assert(!nk_platform_file_exists(SR_SELFTEST_BUILD_ROOT "/gamecontrollerdb_save_test.txt.tmp"));
+    remove(path);
+    assert(nk_pad_mappings_save(SR_SELFTEST_BUILD_ROOT "/no such folder/x.txt", GUID_A ",Pad,a:b0,",
+                                diag, sizeof(diag)) != NK_OK && diag[0] != '\0');
+    assert(nk_pad_mappings_path(text, sizeof(text)) == NK_OK &&
+           strcmp(text + strlen(text) - strlen("gamecontrollerdb.txt"), "gamecontrollerdb.txt") == 0);
+    assert(nk_pad_mappings_path(text, 4u) != NK_OK && text[0] == '\0');
+}
+
 /* B held on the launcher's Controls page: once, after a second, and only from the pad that
  * pressed it. */
 static void test_pad_hold(void) {
@@ -4019,6 +4179,8 @@ int main(void) {
     printf("=================================================================\n");
 
     test_pad_selection();
+    test_pad_mappings_load();
+    test_pad_mappings_replace();
     test_pad_hold();
     test_default_equals_current_mapping();
     test_deadzone_and_inversion_vectors();

@@ -1046,6 +1046,238 @@ static void test_env_clearing_consistency(void) {
     printf("[INPUT_SETTINGS_TEST] Subtest 8b PASSED!\n");
 }
 
+/* ---- Setting up a controller SDL has no layout for (#2576) ---- */
+
+/* One recorded move of a joystick: 'b' button index down/up, 'h' hat value, 'a' axis value, then
+ * how long until the next one. */
+typedef struct { char kind; int index; int value; int ms; } PadMove;
+
+static void pad_play(InputSettingsState *state, const PadMove *moves, size_t count) {
+    for (size_t i = 0; i < count; i++) {
+        const PadMove *m = &moves[i];
+        if (m->kind == 'b') input_settings_pad_setup_button(state, m->index, m->value != 0);
+        else if (m->kind == 'h') input_settings_pad_setup_hat(state, m->index, (uint8_t)m->value);
+        else if (m->kind == 'a') input_settings_pad_setup_axis(state, m->index, (int16_t)m->value);
+        for (int t = 0; t < m->ms; t += 16) input_settings_pad_setup_tick(state, 16);
+    }
+}
+#define PAD_PLAY(state, moves) pad_play((state), (moves), sizeof(moves) / sizeof((moves)[0]))
+#define PAD_IS(state, step_, kind_, index_) \
+    assert((state)->pad_setup.source[step_].kind == INPUT_PAD_SOURCE_##kind_ && \
+           (state)->pad_setup.source[step_].index == (index_))
+
+static void pad_wait(InputSettingsState *state, int ms) {
+    for (int t = 0; t < ms; t += 16) input_settings_pad_setup_tick(state, 16);
+}
+
+static void pad_press(InputSettingsState *state, int button) {
+    const int step = state->pad_setup.step;
+    const PadMove press[] = {{'b', button, 1, 80}, {'b', button, 0, 200}};
+    PAD_PLAY(state, press);
+    assert(state->pad_setup.step == step + 1);
+}
+
+static void pad_skip_to(InputSettingsState *state, int step) {
+    while (state->pad_setup.step < step) assert(input_settings_pad_setup_skip(state));
+}
+
+/* A whole controller: a hat for the D-pad, triggers that rest at -1 and also press a button, a
+ * stick whose Y runs the other way and that rests off its middle, and a stick click skipped. */
+static void test_pad_setup_whole_controller(void) {
+    static InputSettingsState state;
+    char line[NK_PAD_MAPPING_LINE_MAX];
+    input_settings_init(&state);
+    printf("[INPUT_SETTINGS_TEST] A controller with no known layout is set up...\n");
+    assert(!input_settings_pad_setup_start(&state, "", "Pad", 6, 12, 1));
+    assert(!input_settings_pad_setup_start(&state, "0300", "Pad", 0, 0, 0));
+    assert(!input_settings_pad_setup_active(&state));
+    assert(input_settings_start_capture(&state, INPUT_CONTROL_BTN_CROSS));
+    assert(input_settings_pad_setup_start(&state, "030000001234000001000000aabbccdd",
+                                          " Odd,\nPad ", 6, 12, 1));
+    assert(input_settings_pad_setup_active(&state) && !input_settings_is_capturing(&state));
+
+    /* At rest: the triggers (2 and 5) at an end, a stick 3000 off, jittering. */
+    const PadMove rest[] = {{'a', 2, -32768, 0}, {'a', 5, -32768, 0}, {'a', 3, 3000, 500},
+                            {'a', 3, 3400, 300}, {'a', 3, 2900, 300}};
+    PAD_PLAY(&state, rest);
+    assert(state.pad_setup.stage == INPUT_PAD_SETUP_LISTEN);
+    assert(state.pad_setup.step == INPUT_PAD_STEP_SOUTH);
+    assert(!input_settings_pad_setup_can_skip(&state) && !input_settings_pad_setup_skip(&state));
+    assert(!input_settings_pad_setup_line(&state, "Linux", line, sizeof(line)));
+    pad_press(&state, 1);
+    assert(!input_settings_pad_setup_skip(&state));   /* the button that goes back, too */
+
+    /* The first one again is no answer, and says why. */
+    const PadMove again[] = {{'b', 1, 1, 80}, {'b', 1, 0, 200}};
+    PAD_PLAY(&state, again);
+    assert(state.pad_setup.step == INPUT_PAD_STEP_EAST);
+    assert(state.pad_setup.note == INPUT_PAD_SETUP_NOTE_TAKEN);
+    pad_press(&state, 2);
+    assert(state.pad_setup.note == INPUT_PAD_SETUP_NOTE_NONE);
+    pad_press(&state, 0);
+    pad_press(&state, 3);
+    static const int bits[4] = {1, 4, 8, 2};          /* up, down, left, right */
+    for (int i = 0; i < 4; i++) {
+        /* Left slides through a corner on its way. */
+        const PadMove hat[] = {{'h', 0, bits[i], 60}, {'h', 0, i == 2 ? 9 : bits[i], 30},
+                               {'h', 0, 0, 200}};
+        PAD_PLAY(&state, hat);
+        assert(state.pad_setup.source[INPUT_PAD_STEP_DPAD_UP + i].hat_bit == bits[i]);
+    }
+    pad_press(&state, 4);
+    pad_press(&state, 5);
+    /* Each trigger presses its button early on the way down. */
+    for (int t = 0; t < 2; t++) {
+        const int axis = t ? 5 : 2;
+        const PadMove pull[] = {{'a', axis, -20000, 20}, {'b', 6 + t, 1, 0}, {'a', axis, 32767, 60},
+                                {'a', axis, -10000, 20}, {'b', 6 + t, 0, 0}, {'a', axis, -32768, 200}};
+        PAD_PLAY(&state, pull);
+        PAD_IS(&state, INPUT_PAD_STEP_LEFT_TRIGGER + t, AXIS, axis);
+    }
+    pad_press(&state, 8);
+    pad_press(&state, 9);
+    assert(state.pad_setup.step == INPUT_PAD_STEP_LEFT_X);
+    /* A button is no stick. */
+    const PadMove click[] = {{'b', 10, 1, 80}, {'b', 10, 0, 200}};
+    PAD_PLAY(&state, click);
+    assert(state.pad_setup.step == INPUT_PAD_STEP_LEFT_X);
+    assert(state.pad_setup.note == INPUT_PAD_SETUP_NOTE_NO_STICK);
+    /* Right, a little down with it, and a bounce past the middle on its way back. */
+    const PadMove right[] = {{'a', 0, 18000, 30}, {'a', 1, -17000, 10}, {'a', 0, 32000, 60},
+                             {'a', 1, 0, 0}, {'a', 0, -9000, 10}, {'a', 0, 100, 200}};
+    PAD_PLAY(&state, right);
+    PAD_IS(&state, INPUT_PAD_STEP_LEFT_X, AXIS, 0);
+    const PadMove down[] = {{'a', 1, -32768, 100}, {'a', 1, 300, 200}};
+    PAD_PLAY(&state, down);
+    PAD_IS(&state, INPUT_PAD_STEP_LEFT_Y, AXIS_INVERTED, 1);
+    const PadMove right2[] = {{'a', 3, 32767, 100}, {'a', 3, 3000, 200}};
+    PAD_PLAY(&state, right2);
+    const PadMove down2[] = {{'a', 4, 32767, 100}, {'a', 4, 0, 200}};
+    PAD_PLAY(&state, down2);
+    pad_press(&state, 10);
+    assert(input_settings_pad_setup_can_skip(&state) && input_settings_pad_setup_skip(&state));
+    pad_press(&state, 11);
+    assert(state.pad_setup.stage == INPUT_PAD_SETUP_DONE && input_settings_pad_setup_active(&state));
+    assert(!input_settings_pad_setup_can_skip(&state));
+    assert(!input_settings_pad_setup_line(&state, "Linux", line, 40u) && line[0] == '\0');
+    assert(input_settings_pad_setup_line(&state, "Linux", line, sizeof(line)));
+    assert(strcmp(line, "030000001234000001000000aabbccdd,Odd Pad,a:b1,b:b2,x:b0,y:b3,"
+                        "dpup:h0.1,dpdown:h0.4,dpleft:h0.8,dpright:h0.2,leftshoulder:b4,"
+                        "rightshoulder:b5,lefttrigger:a2,righttrigger:a5,back:b8,start:b9,"
+                        "leftx:a0,lefty:a1~,rightx:a3,righty:a4,leftstick:b10,guide:b11,"
+                        "platform:Linux,") == 0);
+    input_settings_pad_setup_cancel(&state);
+    assert(!input_settings_pad_setup_active(&state));
+}
+
+/* What an axis can be: a D-pad, a trigger whose rest SDL has not reported yet, one shared by two
+ * triggers, one that rests at the top, a button, and one that never rests. */
+static void test_pad_setup_axes(void) {
+    static InputSettingsState state;
+    char line[NK_PAD_MAPPING_LINE_MAX];
+    printf("[INPUT_SETTINGS_TEST] The axes of a controller with no known layout...\n");
+    input_settings_init(&state);
+    assert(input_settings_pad_setup_start(&state, "0300", "", 7, 4, 0));
+    /* A motion sensor, which moves for as long as it is watched. */
+    for (int i = 0; i < 1000 && state.pad_setup.stage == INPUT_PAD_SETUP_REST; i++) {
+        const PadMove sway[] = {{'a', 6, i % 2 ? 9000 : -9000, 16}};
+        PAD_PLAY(&state, sway);
+    }
+    assert(state.pad_setup.stage == INPUT_PAD_SETUP_LISTEN);
+    assert(state.pad_setup.axis_restless[6] && !state.pad_setup.axis_restless[0]);
+    const PadMove shake[] = {{'a', 6, 30000, 50}, {'a', 6, -30000, 300}};
+    PAD_PLAY(&state, shake);
+    assert(state.pad_setup.step == INPUT_PAD_STEP_SOUTH && state.pad_setup.stage == INPUT_PAD_SETUP_LISTEN);
+    pad_press(&state, 0);
+    /* A button that also moves an axis with how hard it is pressed. */
+    const PadMove pressure[] = {{'a', 5, 20000, 10}, {'b', 1, 1, 40}, {'a', 5, 32767, 20},
+                                {'b', 1, 0, 0}, {'a', 5, 0, 200}};
+    PAD_PLAY(&state, pressure);
+    PAD_IS(&state, INPUT_PAD_STEP_EAST, BUTTON, 1);
+    pad_skip_to(&state, INPUT_PAD_STEP_DPAD_UP);
+    static const int dpad[4][2] = {{1, -32768}, {1, 32767}, {0, -32768}, {0, 32767}};
+    for (int i = 0; i < 4; i++) {
+        const PadMove push[] = {{'a', dpad[i][0], dpad[i][1], 60}, {'a', dpad[i][0], 0, 200}};
+        PAD_PLAY(&state, push);
+    }
+    PAD_IS(&state, INPUT_PAD_STEP_DPAD_UP, AXIS_MINUS, 1);
+    PAD_IS(&state, INPUT_PAD_STEP_DPAD_RIGHT, AXIS_PLUS, 0);
+    /* A shoulder reported as an axis, from one end to the other, resting at the top. */
+    assert(state.pad_setup.step == INPUT_PAD_STEP_LEFT_SHOULDER);
+    const PadMove settle[] = {{'a', 4, 32767, 0}};
+    PAD_PLAY(&state, settle);                       /* this counts as a push to the top ... */
+    pad_wait(&state, 300);
+    assert(state.pad_setup.stage == INPUT_PAD_SETUP_LET_GO);   /* ... that is not let go */
+    const PadMove away[] = {{'a', 4, 0, 200}};
+    PAD_PLAY(&state, away);
+    PAD_IS(&state, INPUT_PAD_STEP_LEFT_SHOULDER, AXIS_PLUS, 4);
+    pad_skip_to(&state, INPUT_PAD_STEP_LEFT_TRIGGER);
+    /* SDL said 0 until it moved: it goes to the bottom, all the way up, and back there. */
+    const PadMove late[] = {{'a', 2, -32768, 10}, {'a', 2, 0, 10}, {'a', 2, 32767, 60},
+                            {'a', 2, -32768, 300}};
+    PAD_PLAY(&state, late);
+    PAD_IS(&state, INPUT_PAD_STEP_LEFT_TRIGGER, AXIS, 2);
+    assert(state.pad_setup.stage == INPUT_PAD_SETUP_LISTEN);   /* resting there is no push */
+    pad_wait(&state, 500);
+    assert(state.pad_setup.step == INPUT_PAD_STEP_RIGHT_TRIGGER);
+    const PadMove half[] = {{'a', 3, -32768, 60}, {'a', 3, 0, 200}};
+    PAD_PLAY(&state, half);
+    PAD_IS(&state, INPUT_PAD_STEP_RIGHT_TRIGGER, AXIS_MINUS, 3);
+    pad_skip_to(&state, INPUT_PAD_STEP_LEFT_X);
+    /* An axis whose half the D-pad has cannot be a stick as well. */
+    const PadMove taken[] = {{'a', 0, 32767, 60}, {'a', 0, 0, 200}};
+    PAD_PLAY(&state, taken);
+    assert(state.pad_setup.note == INPUT_PAD_SETUP_NOTE_TAKEN);
+    pad_skip_to(&state, INPUT_PAD_STEP_GUIDE);
+    assert(input_settings_pad_setup_skip(&state));
+    assert(input_settings_pad_setup_line(&state, "Windows", line, sizeof(line)));
+    assert(strcmp(line, "0300,Controller,a:b0,b:b1,dpup:-a1,dpdown:+a1,dpleft:-a0,dpright:+a0,"
+                        "leftshoulder:+a4,lefttrigger:a2,righttrigger:-a3,platform:Windows,") == 0);
+
+    /* An axis that rests at the top is read the other way round. */
+    assert(input_settings_pad_setup_start(&state, "0300", "Pad", 1, 2, 0));
+    const PadMove top[] = {{'a', 0, 32767, 1100}};
+    PAD_PLAY(&state, top);
+    pad_press(&state, 0);
+    pad_press(&state, 1);
+    pad_skip_to(&state, INPUT_PAD_STEP_LEFT_TRIGGER);
+    const PadMove pull[] = {{'a', 0, -32768, 60}, {'a', 0, 32767, 200}};
+    PAD_PLAY(&state, pull);
+    PAD_IS(&state, INPUT_PAD_STEP_LEFT_TRIGGER, AXIS_INVERTED, 0);
+}
+
+/* A button held from the start is no press until it is let go and pressed; indexes outside the
+ * joystick are nothing; and nobody at the controller ends it. */
+static void test_pad_setup_held_and_idle(void) {
+    static InputSettingsState state;
+    printf("[INPUT_SETTINGS_TEST] A held button, a stray index and a long wait...\n");
+    input_settings_init(&state);
+    assert(input_settings_pad_setup_start(&state, "0300", "Pad", 400, 400, 400));
+    input_settings_pad_setup_button(&state, 3, true);
+    pad_wait(&state, 1200);
+    assert(state.pad_setup.stage == INPUT_PAD_SETUP_LISTEN);
+    input_settings_pad_setup_button(&state, -1, true);
+    input_settings_pad_setup_button(&state, 399, true);
+    input_settings_pad_setup_axis(&state, 399, 32767);
+    input_settings_pad_setup_axis(&state, -1, 32767);
+    input_settings_pad_setup_hat(&state, 399, 1u);
+    input_settings_pad_setup_hat(&state, -1, 1u);
+    input_settings_pad_setup_button(&state, 3, false);
+    pad_wait(&state, 400);
+    assert(state.pad_setup.stage == INPUT_PAD_SETUP_LISTEN && state.pad_setup.step == 0);
+    pad_press(&state, 3);
+    pad_wait(&state, INPUT_PAD_SETUP_IDLE_MS - 1000);
+    assert(state.pad_setup.stage == INPUT_PAD_SETUP_LISTEN);
+    pad_press(&state, 4);                            /* a press starts the wait again */
+    pad_wait(&state, INPUT_PAD_SETUP_IDLE_MS - 1000);
+    assert(state.pad_setup.stage == INPUT_PAD_SETUP_LISTEN);
+    pad_wait(&state, 1200);
+    assert(state.pad_setup.stage == INPUT_PAD_SETUP_TIMED_OUT);
+    input_settings_pad_setup_button(&state, 5, true);
+    assert(state.pad_setup.stage == INPUT_PAD_SETUP_TIMED_OUT);
+    input_settings_pad_setup_cancel(&state);
+}
+
 /* -----------------------------------------------------------------------------
  * 9. Guided Calibration and Resting/Extreme Transform Math
  * -------------------------------------------------------------------------- */
@@ -2437,6 +2669,9 @@ int main(void) {
     test_sr_padscript_semantics_untouched();
     test_env_clearing_consistency();
     test_guided_calibration_and_resting_extremes();
+    test_pad_setup_whole_controller();
+    test_pad_setup_axes();
+    test_pad_setup_held_and_idle();
     test_per_title_scope_and_atomic_save();
     test_hostile_profile_files();
     test_unreadable_profile_is_kept();
