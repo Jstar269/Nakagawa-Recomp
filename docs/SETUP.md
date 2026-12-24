@@ -415,8 +415,8 @@ somewhere safe before you delete or replace a portable copy.
 
 **Install.** Unpack `nakagawa-recomp-<version>-windows-x64.zip` into a folder of your choice (a read-only folder
 works) and start `bin\nakagawa_player.exe`. On the first start the player asks for a nickname (**Skip** keeps
-**Player**), then opens the library; [`FIRST_GAME.md`](FIRST_GAME.md) goes on from there with a demo and your
-first game. For a Start-menu or Desktop entry, right-click the executable and
+**Player**) and whether to tell you when a newer version is out ([Network use](#network-use)), then opens the
+library; [`FIRST_GAME.md`](FIRST_GAME.md) goes on from there with a demo and your first game. For a Start-menu or Desktop entry, right-click the executable and
 choose **Pin to Start**, or send a shortcut to the Desktop. From a source checkout,
 `python tools/stage_install.py --dest "<folder>" --start-menu-shortcut --desktop-shortcut` stages the same layout and writes
 both shortcuts with the player's taskbar identity, so the player and the games it starts share one taskbar
@@ -1915,6 +1915,9 @@ notes it, and the `_L` lines after it stay with the cheat before it.
 be hidden. It is drawn on the window only, not into captures, recordings or the game's own frame.
 The run's log says what the file held and names every refusal on lines that start `CHEATS:`.
 
+**Not online.** A game whose cheats have been applied does not connect in Online play or Local play until you turn
+cheats off and start it again. A message in the game says so.
+
 **When they apply.** The cheats that are on are applied once per VBLANK, 59.94 times a second,
 after that VBLANK's interrupt handlers and its pad sample. A button condition reads that sample,
 which is the one the game reads next. The one exception is an Ace run with late pad sampling
@@ -2193,7 +2196,7 @@ runtime can make is listed below, and each is opt-in and off by default.
 | What | Host | When | Controlled by |
 | --- | --- | --- | --- |
 | Build-tool download | `www.python.org`, `repo.msys2.org` (HTTPS) | Only after you select **DOWNLOAD** on the BUILD GAME consent card, which BUILD FOR ANDROID opens too when the tools are missing | That consent card, per build |
-| Check for updates | `api.github.com` (HTTPS) | When you select **CHECK FOR UPDATES** (Settings > Updates), or once at start if you turn on **Check at start** (off by default) | That button, and that switch |
+| Check for updates | `api.github.com` (HTTPS) | When you select **CHECK FOR UPDATES** (Settings > Updates), or once at start if you turn on **Check at start** (off by default). **Yes** to "Tell me when a newer version is out?", which the player asks once, turns it on and checks right away; no answer means off, and Android doesn't ask | That button, that switch, and that question |
 | Update download | `github.com`, which redirects to `release-assets.githubusercontent.com` (HTTPS) | Only after a check finds a newer version and you select **DOWNLOAD** | That button, per download |
 | RetroAchievements | `retroachievements.org`, and `media.retroachievements.org` for badge pictures (HTTPS) | Only after you enable **Achievements** in Settings > Online and developer options and accept the consent screen; sign-in, achievement-set, session, unlock and Rich Presence requests follow while it is enabled, and the badge pictures of a loaded set while you are signed in | The Achievements switch and its consent screen |
 | Download cover art | `thumbnails.libretro.com` (HTTPS) | When **Download cover art** is on (Settings > Online and developer, off by default), once per verified Redump disc not yet cached | That switch, and **Refresh cover art** (Settings > Build tools and cache) |
@@ -2255,20 +2258,26 @@ server, opens the card, which names that exact server and lists what is sent, wi
 Its two connections are **unencrypted plain TCP** with no sign-in: lobby port `27312` and data
 relay port `27313` by default, so anyone on the network path or operating the server can read the
 traffic. Only the ID of the game you start, the console nickname (your **Nickname** setting, or
-the one a game saved in its place, as a PSP game can), the random console ID (a MAC address
+the one a game saved in its place, as a PSP game can) with Nakagawa's mark, the random console ID (a MAC address
 Nakagawa made, never the PC's), the name of the ad hoc group (room) the game makes or joins, and
 the game's PDP/PTP packets are sent (`ONLINE_FEATURES.md` details the exact protocol); no game
-files, saves, guest memory, host paths, or PC identifiers are sent. **New console ID** replaces
-that random ID. The advanced **Port offset** (default `10000`, the value PPSSPP uses) shifts the
+files, saves, guest memory, host paths, or PC identifiers are sent. The mark is two spaces after the
+name, the same for every player ([#5842](https://github.com/Jstar269/nakagawa-recomp/issues/5842)). It lets
+Nakagawa players be counted in the servers' public status lists, holds no ID and says nothing else. A
+name longer than 30 bytes goes without it, and Local play never sends it. If you turned Online play on
+in a version whose card did not name the mark, it reads as off until you select **TURN ON** again.
+**New console ID** replaces that random ID. The advanced **Port offset** (default `10000`, the value PPSSPP uses) shifts the
 game's ports on the relay; players who want to play together need the same value. Turning Online
 play off ends every connection of a running game within a moment (the lobby and each of the
 game's data streams, even after the lobby was lost), and the game opens no new one until it is
-started again. Custom server entries stay local in `settings.json`. When Online play and Local play are
+started again. A game with 60 FPS game logic or cheats on does not connect, in Online play or Local play: online,
+everyone plays the original game ([`ONLINE_FEATURES.md`](ONLINE_FEATURES.md#online-play)). The check runs on your
+own device, so it cannot stop a person who changes the program. Custom server entries stay local in `settings.json`. When Online play and Local play are
 both off, no host socket opens and strictly-online ad hoc imports stay fail-closed.
 
 The card, the turn-off and the masking of inherited values are the player's. It always sets
-`SR_ADHOC_ENABLED`, `SR_ADHOC_SERVER`, `SR_ADHOC_PORT_OFFSET` and `SR_ADHOC_OFF_FILE` for the game
-it starts (`src/core/nk_launch.c`), off unless Online play or Local play is on, so an inherited value
+`SR_ADHOC_ENABLED`, `SR_ADHOC_NAME_MARK`, `SR_ADHOC_SERVER`, `SR_ADHOC_PORT_OFFSET` and
+`SR_ADHOC_OFF_FILE` for the game it starts (`src/core/nk_launch.c`), off unless Online play or Local play is on, so an inherited value
 never turns either on. A developer who runs a game executable directly with `SR_ADHOC_ENABLED=1` and
 `SR_ADHOC_SERVER` set connects to that server without the card, and without a turn-off file
 (`SR_ADHOC_OFF_FILE`) nothing but closing the game ends the connection.
