@@ -1484,6 +1484,8 @@ static void player_go_back(PlayerApp *app, SDL_Window *window, bool *running,
         player_app_close_enhanced_page(app);
     } else if (app->active_view == VIEW_DEVELOPER_LOG) {
         player_app_close_developer_log(app);
+    } else if (app->active_view == VIEW_ERROR) {
+        player_app_error_back(app);
     } else if (!player_view_is_library(app->active_view)) {
         player_app_set_view(app, VIEW_LIBRARY);
     } else if (from_keyboard) {

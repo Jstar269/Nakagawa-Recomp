@@ -29419,6 +29419,35 @@ static void test_replaced_pick_again_card_opens_no_picker(void) {
     free(app);
 }
 
+/* #5556: Esc and B on a card (player_app_error_back) go to the screen its button leads to and do
+ * nothing else: no disc picker, no retried download. The question about the build tools can't be
+ * shown again once its download failed, so that card leads to the library. */
+static void test_back_on_an_error_card_runs_no_action(void) {
+    printf("[PLAYER_STATE_TEST] Subtest: Back on an error card runs no action\n");
+    fflush(stdout);
+    PlayerApp *app = (PlayerApp *)calloc(1, sizeof(PlayerApp));
+    assert(app != NULL);
+    static const PlayerView from[] = {VIEW_LIBRARY, VIEW_SETTINGS, VIEW_PSP_FONTS,
+                                      VIEW_SETUP_WIZARD};
+    for (size_t i = 0; i < sizeof(from) / sizeof(from[0]); ++i) {
+        app->active_view = from[i];
+        player_app_set_pick_again_error(app, "ISO_CORRUPT", "Title", "x", from[i]);
+        player_app_error_back(app);
+        assert(app->active_view == from[i] && !app->request_file_picker);
+    }
+
+    app->prerequisites.phase = PLAYER_PREREQ_CONSENT;
+    player_app_set_error(app, "FOLDER_OPEN_FAILED", "Title", "x", "Back", VIEW_PREREQ_CONSENT);
+    player_app_error_back(app);
+    assert(app->active_view == VIEW_PREREQ_CONSENT);
+    player_app_prereq_accept(app, false);
+    player_app_prereq_fail(app, "PREREQUISITE_INSTALL_FAILED", "A plain sentence.");
+    player_app_error_back(app);
+    assert(app->active_view == VIEW_LIBRARY);
+    assert(app->prerequisites.phase == PLAYER_PREREQ_FAILED);
+    free(app);
+}
+
 /* #5363: a file to add that is not there gets its own card, with its name and Choose another
  * disc; one that is there, whatever it holds, is left for the disc check. */
 static void test_missing_file_to_add_says_so(void) {
@@ -43079,6 +43108,7 @@ int main(int argc, char **argv) {
     test_prerequisite_resume_follows_the_title();
     test_picker_reply_must_match_its_request();
     test_replaced_pick_again_card_opens_no_picker();
+    test_back_on_an_error_card_runs_no_action();
     test_missing_file_to_add_says_so();
     test_android_file_job();
     test_android_file_job_refuses_a_disc();

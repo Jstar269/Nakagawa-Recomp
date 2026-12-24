@@ -4430,6 +4430,36 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertIn("DISC_PICKER_FAILED: the file picker could not open: No portal is available",
                       str(run["stderr"]))
 
+    def test_back_on_an_error_card_returns_where_its_button_does(self) -> None:
+        """#5556: Esc and the controller's B leave an error card for the screen it came from, as
+        its own button does, and don't run the button's action.
+        Failing before: both opened the library from a card raised in Settings or on PSP fonts."""
+        for press in ("KEY_ESCAPE", "PAD_EAST", "KEY_RETURN"):
+            with self.subTest(card="PSP fonts", press=press):
+                run = self.next_ui_run("psp-fonts", ("WAIT_MS=100", press, "WAIT_MS=100"),
+                                       error_code="FOLDER_OPEN_FAILED")
+                self.assertEqual([view for view, _ in self.screens(run)],
+                                 ["error", "psp_fonts"], run["stdout"])
+            with self.subTest(card="Settings", press=press):
+                run = self.next_ui_run(
+                    "factory-reset", ("WAIT_MS=100", press, "WAIT_MS=100"),
+                    dedicated_data_root=True)
+                self.assertEqual([view for view, _ in self.screens(run)],
+                                 ["error", "settings"], run["stdout"])
+        for press in ("KEY_ESCAPE", "PAD_EAST"):
+            with self.subTest(card="picks again", press=press):
+                run = self.next_ui_run("error", ("WAIT_MS=100", press, "WAIT_MS=100"))
+                frames = run["frames"]
+                assert isinstance(frames, list)
+                self.assertEqual((frames[-1]["view"], frames[-1]["picker"]), ("library", "0"),
+                                 "the way back does not open the file picker")
+            with self.subTest(card="a game's page", press=press):
+                steps = self.game_exit_steps(3, leave=press)
+                card = next(i for i, step in enumerate(steps) if step[3] == "error")
+                left = next(step for step in steps[card:] if step[3] != "error")
+                self.assertEqual((left[0], left[3]), (steps[card][0], "library"),
+                                 f"the card went back to the game's page: {steps}")
+
     def test_a_font_pick_of_several_documents_reaches_the_import_whole(self) -> None:
         """#4031: Android's picker answers Choose font files with several content://
         documents, and the launcher imported only the first. The regression build answers
@@ -14497,17 +14527,17 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual(steps[stopped[0] - 1][0], self.STOP_ROUTE)
         self.assertEqual(steps[stopped[0]][0], "2")
 
-    def game_exit_steps(self, exit_code: int,
-                        before_exit: tuple[str, ...] = ()) -> list[tuple[str, str, str, str, str]]:
+    def game_exit_steps(self, exit_code: int, before_exit: tuple[str, ...] = (),
+                        leave: str = "KEY_ESCAPE") -> list[tuple[str, str, str, str, str]]:
         """Each change of (route, focus, running, view, error) while a game run from its
-        title page ends with `exit_code`, then Esc twice. `before_exit` runs on the page
+        title page ends with `exit_code`, then `leave` twice. `before_exit` runs on the page
         first."""
         run = self.run_player(
             "ready",
             ("WAIT_MS=300", "KEY_RETURN", "WAIT_MS=700",  # open the running game's title page
              *before_exit,
              f"GAME_EXIT={exit_code}", "WAIT_MS=300",  # the game ends on its own
-             "KEY_ESCAPE", "WAIT_MS=300", "KEY_ESCAPE", "WAIT_MS=300", "CLOSE"),
+             leave, "WAIT_MS=300", leave, "WAIT_MS=300", "CLOSE"),
             post_build_ready=True, wait_background=True,
             env_extra={"NK_UI_TEST_GAME_RUNNING": "TEST00006"},
         )
