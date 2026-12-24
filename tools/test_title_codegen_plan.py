@@ -1946,16 +1946,194 @@ class TitleCodegenPlanTests(unittest.TestCase):
                     res = title_codegen_plan._resolve_make_safe_build_root(spaced_dest)
                     self.assertEqual(res, short_mock)
 
-            # Priority 4: When neither is available, fails with actionable PACKAGE_UNSUPPORTED_PATH
+            # Priority 4: When neither is available, a new folder with a plain path (WorkFolderTests).
+            # Priority 5: Without a place for one, fails with actionable PACKAGE_UNSUPPORTED_PATH.
             with mock.patch.dict(os.environ, {}, clear=False):
                 os.environ.pop("NK_BUILD_ROOT", None)
-                with mock.patch("title_codegen_plan._windows_short_path", return_value=None):
+                with mock.patch("title_codegen_plan._windows_short_path", return_value=None), \
+                        mock.patch.object(plain_names.WORK_FOLDERS, "new", side_effect=PermissionError):
                     with self.assertRaises(title_codegen_plan.PackageRouteError) as caught:
                         title_codegen_plan._resolve_make_safe_build_root(spaced_dest)
                     self.assertEqual(caught.exception.code, "PACKAGE_UNSUPPORTED_PATH")
-                    self.assertIn("contains spaces", str(caught.exception))
-                    self.assertIn("8.3 short names are unavailable on this volume", str(caught.exception))
-                    self.assertIn("set NK_BUILD_ROOT to a folder without spaces", str(caught.exception))
+                    self.assertIn(spaced_dest.as_posix(), str(caught.exception))
+                    self.assertIn("its path has a space", str(caught.exception))
+                    self.assertIn("to a folder without spaces in its path", str(caught.exception))
+
+
+class WorkFolderTests(unittest.TestCase):
+    """#5707: a build whose output path has a space, on a drive without short names."""
+
+    def setUp(self) -> None:
+        self.root = _make_safe_temp_dir("nk-work-")
+        self.addCleanup(shutil.rmtree, self.root, ignore_errors=True)
+        self.temp = self.root / "temp"
+        self.temp.mkdir()
+        self.folders = plain_names.WorkFolders()
+        for patch in (
+            mock.patch.dict(os.environ),
+            mock.patch.object(plain_names, "WORK_FOLDERS", self.folders),
+            mock.patch.object(title_codegen_plan, "_windows_short_path", return_value=None),
+            mock.patch.object(tempfile, "gettempdir", return_value=str(self.temp)),
+        ):
+            patch.start()
+            self.addCleanup(patch.stop)
+        os.environ.pop("NK_BUILD_ROOT", None)
+
+    def data(self, *parts: str) -> Path:
+        data: Path = self.root.joinpath(*parts)
+        data.mkdir(parents=True)
+        return data
+
+    def resolve(self, data: Path, needed: int = 0) -> Path:
+        folder: Path = title_codegen_plan._resolve_make_safe_build_root(
+            data / "cache" / "package", data_root=data, needed_bytes=needed)
+        self.addCleanup(self.folders.remove, folder)
+        return folder
+
+    def notes(self, data: Path) -> list[str]:
+        folder = data.joinpath(*plain_names.WorkFolders.NOTES)
+        return sorted(note.name for note in folder.iterdir()) if folder.is_dir() else []
+
+    def test_the_places_in_their_order(self) -> None:
+        beside = self.resolve(self.data("Nakagawa data"))
+        self.assertEqual(beside.parent, self.root)
+        spaced = self.data("My Games", "Nakagawa")
+        self.assertEqual(self.resolve(spaced).parent, self.temp)
+        # The drive's root comes last, also when the data folder is directly in it.
+        drive = self.root / "drive"
+        in_root = self.data("drive", "My Games")
+        with mock.patch.object(title_codegen_plan, "_drive", return_value=drive):
+            self.assertEqual(self.resolve(in_root).parent, self.temp)
+            with mock.patch.object(tempfile, "gettempdir", return_value=str(self.data("spaced temp"))):
+                self.assertEqual(self.resolve(in_root).parent, drive)
+
+    def test_a_temporary_folder_with_a_space_is_used_by_its_short_name(self) -> None:
+        """Drive C: keeps short names where the drive with the data has none."""
+        spaced = self.data("Jane Doe", "Temp")
+        names = {spaced: self.temp}
+        with mock.patch.object(tempfile, "gettempdir", return_value=str(spaced)), \
+                mock.patch.object(title_codegen_plan, "_windows_short_path", side_effect=names.get):
+            self.assertEqual(self.resolve(self.data("My Games", "Nakagawa")).parent, self.temp)
+
+    def test_a_place_that_cannot_be_written_is_passed_over(self) -> None:
+        real = Path.mkdir
+
+        def refused(path: Path, *args, **kwargs) -> None:
+            if path.parent == self.root and path.name.startswith(self.folders.PREFIX):
+                raise PermissionError(13, "denied")
+            real(path, *args, **kwargs)
+
+        data = self.data("Nakagawa data")
+        with mock.patch.object(Path, "mkdir", refused):
+            folder = self.resolve(data)
+        self.assertEqual(folder.parent, self.temp)
+        self.assertEqual(self.notes(data), [folder.name])
+
+    def test_two_builds_get_two_folders_and_leave_none(self) -> None:
+        data = self.data("Nakagawa data")
+        first, second = self.resolve(data), self.resolve(data)
+        self.assertNotEqual(first, second)
+        self.assertEqual(self.notes(data), sorted((first.name, second.name)))
+        self.folders.remove(first)
+        self.assertFalse(first.exists())
+        self.assertTrue(second.is_dir())
+        self.folders.remove(second)
+        self.assertFalse(second.exists())
+        self.assertEqual(self.notes(data), [])
+        # Only what it made: a folder NK_BUILD_ROOT names stays.
+        self.folders.remove(self.temp)
+        self.assertTrue(self.temp.is_dir())
+
+    def test_a_stopped_build_leaves_no_folder_and_a_running_one_keeps_its_own(self) -> None:
+        data = self.data("Nakagawa data")
+        running = self.resolve(data)
+        code = ("import os, sys, pathlib; sys.path.insert(0, sys.argv[1]); from nk_core import plain_names as p; "
+                "f = p.WORK_FOLDERS.new(pathlib.Path(sys.argv[2]), pathlib.Path(sys.argv[3])); "
+                "(f / 'unit.o').write_bytes(b'x'); print(f, flush=True); os._exit(9)")
+        done = subprocess.run([sys.executable, "-c", code, str(ROOT / "tools"), str(self.root), str(data)],
+                              capture_output=True, text=True, check=False)
+        self.assertEqual(done.returncode, 9, done.stderr)
+        stopped = Path(done.stdout.strip())
+        self.assertTrue((stopped / "unit.o").is_file())
+        # Notes that name something else: nothing of theirs is removed.
+        notes = data.joinpath(*plain_names.WorkFolders.NOTES)
+        kept = self.root / "nakagawa-work-00000000"
+        kept.mkdir()
+        (notes / "nakagawa-work-11111111").write_bytes(os.fsencode(kept))
+        (notes / "nakagawa-work-22222222").write_bytes(b"")
+        plain_names.WorkFolders.remove_stopped(data)
+        self.assertFalse(stopped.exists())
+        self.assertTrue(running.is_dir())
+        self.assertTrue(kept.is_dir())
+        self.assertEqual(self.notes(data),
+                         sorted((running.name, "nakagawa-work-11111111", "nakagawa-work-22222222")))
+
+    def test_a_removal_does_not_follow_a_link(self) -> None:
+        kept = self.data("kept")
+        (kept / "save.bin").write_bytes(b"kept")
+        folder = self.resolve(self.data("Nakagawa data"))
+        self.assertIsNotNone(title_codegen_plan._directory_link(kept, folder / "data-root"))
+        self.assertEqual((folder / "data-root" / "save.bin").read_bytes(), b"kept")
+        self.folders.remove(folder)
+        self.assertFalse(folder.exists())
+        self.assertEqual((kept / "save.bin").read_bytes(), b"kept")
+
+    def usage(self, **free: int):
+        """Free bytes by the name of a folder; ``other`` for the rest."""
+        return mock.patch.object(title_codegen_plan.shutil, "disk_usage", side_effect=lambda path: (
+            mock.Mock(free=free.get(Path(path).name, free["other"]))))
+
+    def test_a_place_without_room_is_passed_over(self) -> None:
+        data = self.data("Nakagawa data")
+        mib = 1024**2
+        with self.usage(cache=900 * mib, temp=900 * mib, other=100 * mib), \
+                mock.patch.object(title_codegen_plan, "_drive", side_effect=lambda path: path):
+            self.assertEqual(self.resolve(data, 500 * mib).parent, self.temp)
+
+    def test_a_full_drive_is_named(self) -> None:
+        data = self.data("My Games", "Nakagawa")
+        mib = 1024**2
+        drive_c, drive_d = Path("/drive-c"), Path("/drive-d")
+        readable = title_codegen_plan._readable_name
+        # Both drives are too full, then only C: could be written. A build on D: also needs
+        # room for the finished copy there.
+        for writable, said in ((True, "3.0 GB of free space on /drive-d"),
+                               (False, "1.5 GB of free space on /drive-c")):
+            with self.subTest(writable=writable), self.usage(cache=9000 * mib, other=100 * mib), \
+                    mock.patch.object(title_codegen_plan, "_drive", side_effect=lambda path: (
+                        drive_c if path == self.temp else drive_d)), \
+                    mock.patch.object(title_codegen_plan, "_readable_name", side_effect=lambda path, usable=writable: (
+                        readable(path) if usable or path != drive_d else None)), \
+                    self.assertRaises(title_codegen_plan.PackageRouteError) as caught:
+                self.resolve(data, 1536 * mib)
+            self.assertEqual(caught.exception.code, "PACKAGE_DISK_FULL")
+            self.assertEqual(str(caught.exception).replace("\\", "/"),
+                             f"Building this game needs about {said}, and 100 MB is free.")
+        # No room for the finished package: no place to build in helps.
+        with self.usage(cache=100 * mib, other=9000 * mib), \
+                self.assertRaises(title_codegen_plan.PackageRouteError) as caught:
+            self.resolve(data, 500 * mib)
+        self.assertEqual(caught.exception.code, "PACKAGE_DISK_FULL")
+        self.assertIn("500 MB", str(caught.exception))
+        self.assertEqual(list(self.temp.iterdir()), [])
+        self.assertEqual(self.notes(data), [])
+
+    def test_a_package_that_does_not_fit_is_not_copied(self) -> None:
+        folder, target = self.data("built"), self.data("Nakagawa data") / "package"
+        (folder / "game.bin").write_bytes(b"x" * 100)
+        with mock.patch.object(title_codegen_plan.shutil, "disk_usage", return_value=mock.Mock(free=99)), \
+                self.assertRaises(title_codegen_plan.PackageRouteError) as caught:
+            title_codegen_plan._require_room_for_package(folder, target)
+        self.assertEqual(caught.exception.code, "PACKAGE_DISK_FULL")
+        with mock.patch.object(title_codegen_plan.shutil, "disk_usage", return_value=mock.Mock(free=100)):
+            title_codegen_plan._require_room_for_package(folder, target)
+
+    def test_a_data_root_with_a_space_is_read_through_a_link(self) -> None:
+        """The 60 FPS packages read the game's files in place, below the same data folder."""
+        spaced = self.data("Nakagawa data", "titles")
+        named = title_codegen_plan._make_safe_directory(spaced, "enhancement data root", link_dir=self.temp)
+        self.assertEqual(named.parent, self.temp)
+        self.assertTrue(os.path.samefile(named, spaced))
 
 
 @unittest.skipUnless(sys.platform == "win32", "SKIP: other systems need no other names")

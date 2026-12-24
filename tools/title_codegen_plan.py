@@ -1245,12 +1245,13 @@ def _absolute_path(path: Path, label: str, *, make_safe: bool = True) -> Path:
     return resolved
 
 
-def _make_safe_directory(path: Path, label: str) -> Path:
+def _make_safe_directory(path: Path, label: str, *, link_dir: Path | None = None) -> Path:
     """Return a Make-safe name for an input directory that is read in place.
 
     A directory is not copied the way a file input is staged, so a spaced one
-    is named by its Windows 8.3 short-path form. With no safe form it is
-    refused rather than word-split by a recipe.
+    is named by its Windows 8.3 short-path form, or without one by a link in
+    ``link_dir``, a folder of this build. With no safe form it is refused
+    rather than word-split by a recipe.
     """
     resolved = _absolute_path(path, label, make_safe=False)
     if not _make_unsafe(resolved.as_posix()):
@@ -1261,6 +1262,10 @@ def _make_safe_directory(path: Path, label: str) -> Path:
     if short is not None and not _make_unsafe(short.as_posix()):
         # Not resolved again: that would expand the alias back to the spaced name.
         return short
+    if link_dir is not None:
+        link = _directory_link(resolved, link_dir / "data-root")
+        if link is not None:
+            return link
     # 8.3 short names exist only on Windows, so name what applies on this host.
     no_safe_form = (
         "it has no 8.3 short name without them"
@@ -1272,6 +1277,21 @@ def _make_safe_directory(path: Path, label: str) -> Path:
         f"{label} {resolved.as_posix()!r} contains spaces or characters the Make recipes "
         f"cannot quote, and {no_safe_form}; move it to a location without them",
     )
+
+
+def _directory_link(target: Path, link: Path) -> Path | None:
+    """``link`` leading to ``target``: a junction on Windows, which needs no special right."""
+    try:
+        if sys.platform == "win32":
+            import _winapi
+
+            _winapi.CreateJunction(str(target), str(link))
+        else:
+            link.symlink_to(target, target_is_directory=True)
+        # A network folder, say, is accepted as a target and can't be opened.
+        return link if os.path.samefile(link, target) else None
+    except OSError:
+        return None
 
 
 def _needs_plain_name(rendered: str) -> bool:
@@ -1308,14 +1328,112 @@ def _windows_short_path(path: Path) -> Path | None:
     return short
 
 
-def _resolve_make_safe_build_root(intended_output_dir: Path) -> Path:
-    """Pick a Make-safe build root for an output directory that contains spaces.
+def _readable_name(path: Path) -> Path | None:
+    """``path`` as Make can read it: its own name, else its 8.3 name or a junction on Windows."""
+    if not _make_unsafe(path.as_posix()):
+        return path
+    # Do NOT resolve() the result: on Windows that expands 8.3 aliases back to the long,
+    # space-containing name. GetShortPathNameW already returns an absolute path.
+    named = _plain_name(path) if _needs_plain_name(path.as_posix()) else _windows_short_path(path)
+    if named is None or any(ord(c) < 0x20 for c in named.as_posix()) or _make_unsafe(named.as_posix()):
+        return None
+    return named
+
+
+def _too_long_for_make(rendered: str) -> bool:
+    return os.name == "nt" and len(rendered) + 85 >= 260
+
+
+#: What a build writes per byte of the game's programs (the C, its objects, the program and its
+#: link map), and what it writes for the runtime. A low estimate: it is there to stop a build
+#: that can't fit, not one that might.
+_WORK_BYTES_PER_INPUT_BYTE = 32
+_WORK_RUNTIME_BYTES = 64 * 1024**2
+
+
+def _work_bytes(game_elf: Path, module_dir: Path | None, modules: list[dict[str, Any]]) -> int:
+    paths = [game_elf]
+    if module_dir is not None:
+        paths += [module_dir / module["name"] for module in modules]
+    # A missing input is refused by name later.
+    return _WORK_RUNTIME_BYTES + _WORK_BYTES_PER_INPUT_BYTE * sum(
+        path.stat().st_size for path in paths if path.is_file())
+
+
+def _drive(path: Path) -> Path:
+    """The root of the drive that holds ``path``: its letter on Windows, or the folder a drive is mounted at."""
+    path = Path(os.path.abspath(path))
+    while path != path.parent and not os.path.ismount(path):
+        path = path.parent
+    return path
+
+
+def _size_text(size: int) -> str:
+    mib = size / 1024**2
+    return f"{mib / 1024:.1f} GB" if mib >= 1024 else f"{mib:.0f} MB"
+
+
+def _disk_full(path: Path, needed_bytes: int, free_bytes: int) -> PackageRouteError:
+    drive = _drive(path)
+    return PackageRouteError(
+        "PACKAGE_DISK_FULL",
+        f"Building this game needs about {_size_text(needed_bytes)} of free space on "
+        f"{drive.drive or drive}, and {_size_text(free_bytes)} is free.",
+    )
+
+
+def _new_work_folder(output_dir: Path, data_root: Path | None, needed_bytes: int) -> Path | None:
+    """A new folder to build in, with a path Make can read and room for the build (#5707).
+
+    Beside the player's data folder, so on its drive; else in the temporary folder; else, as the
+    last choice, at the root of the drive with the data folder. None when no place can be used.
+    The caller removes the folder (``plain_names.WORK_FOLDERS``).
+    """
+    from nk_core import plain_names  # lazy, as on the rest of the package route
+
+    beside = (data_root or output_dir).parent
+    drive = _drive(beside)
+    places = [Path(tempfile.gettempdir()), drive]
+    if beside != drive:
+        places.insert(0, beside)
+    # The finished package is copied to the output's drive, wherever it is built.
+    free = shutil.disk_usage(output_dir.parent).free
+    if free < needed_bytes:
+        raise _disk_full(output_dir.parent, needed_bytes, free)
+    full: list[tuple[Path, int, int]] = []
+    for place in places:
+        try:
+            named = _readable_name(place)
+            # 48: the folder's own name and that of the workspace in it.
+            if named is None or _too_long_for_make(named.as_posix() + "x" * 48) or \
+                    place.resolve().is_relative_to(ROOT.resolve()):
+                continue
+            needed = needed_bytes * (2 if _drive(place) == _drive(output_dir) else 1)
+            free = shutil.disk_usage(named).free
+            if free < needed:
+                full.append((place, needed, free))
+                continue
+            folder: Path = plain_names.WORK_FOLDERS.new(named, data_root)
+            return folder
+        except (OSError, PackageRouteError):
+            continue  # Not there, or not writable.
+    if full:
+        # The player's card names the data folder's drive, so prefer that one.
+        raise _disk_full(*next((row for row in full if _drive(row[0]) == drive), full[0]))
+    return None
+
+
+def _resolve_make_safe_build_root(
+    intended_output_dir: Path, *, data_root: Path | None = None, needed_bytes: int = 0
+) -> Path:
+    """Pick a build root for an output directory whose path Make can't read.
 
     Priority:
     (a) the environment variable NK_BUILD_ROOT, if set and Make-safe;
-    (b) on Windows, the 8.3 short-path form of the intended build directory's existing parent,
-        if it yields a Make-safe path;
-    (c) otherwise fail with PACKAGE_UNSUPPORTED_PATH and an actionable message.
+    (b) on Windows, the 8.3 short-path form or a junction of the intended build directory's
+        existing parent, if it yields a Make-safe path;
+    (c) a new folder with a plain path (_new_work_folder), which the caller removes;
+    (d) otherwise fail with PACKAGE_UNSUPPORTED_PATH and an actionable message.
     """
     env_root = os.environ.get("NK_BUILD_ROOT")
     if env_root:
@@ -1330,24 +1448,37 @@ def _resolve_make_safe_build_root(intended_output_dir: Path) -> Path:
     parent = intended_output_dir.parent
     if not parent.exists():
         parent.mkdir(parents=True, exist_ok=True)
-    short_parent = _windows_short_path(parent)
-    if _needs_plain_name(parent.as_posix()):
-        short_parent = _plain_name(parent)
-    if short_parent is not None:
-        # Do NOT resolve(): on Windows that expands 8.3 aliases back to the long,
-        # space-containing name. GetShortPathNameW already returns an absolute path.
-        short_rendered = short_parent.as_posix()
-        if not any(ord(c) < 0x20 for c in short_rendered) and not _make_unsafe(short_rendered):
-            return short_parent
+    refused: PackageRouteError | None = None
+    try:
+        # A plain parent is here because the output's path is too long, or only its last name is unsafe.
+        named = _readable_name(parent) if _make_unsafe(parent.as_posix()) else _windows_short_path(parent)
+    except PackageRouteError as exc:
+        named, refused = None, exc
+    if named is not None and not _make_unsafe(named.as_posix()):
+        return named
 
-    rendered = intended_output_dir.as_posix()
-    reason = "contains spaces" if any(char.isspace() for char in rendered) else "exceeds path length limits"
+    folder = _new_work_folder(intended_output_dir, data_root, needed_bytes)
+    if folder is not None:
+        return folder
+    if refused is not None:
+        raise refused
+    where = data_root or intended_output_dir
+    spaced = any(char.isspace() for char in intended_output_dir.as_posix())
     raise PackageRouteError(
         "PACKAGE_UNSUPPORTED_PATH",
-        f"output-dir {rendered!r} {reason}, 8.3 short names are unavailable "
-        "on this volume, and NK_BUILD_ROOT is unset or invalid; "
-        "set NK_BUILD_ROOT to a folder without spaces",
+        f"The build tools can't work in {where.as_posix()!r}, because its path "
+        f"{'has a space' if spaced else 'is too long'}, and no other folder could be used. "
+        f"Move {'your Nakagawa data' if data_root else 'the output'} to a folder "
+        f"{'without spaces in its path' if spaced else 'with a shorter path'}.",
     )
+
+
+def _require_room_for_package(build_workspace: Path, destination: Path) -> None:
+    """Refuse a finished build that does not fit beside its destination, before it is copied."""
+    needed = sum(path.stat().st_size for path in build_workspace.rglob("*") if path.is_file())
+    free = shutil.disk_usage(destination.parent).free
+    if free < needed:
+        raise _disk_full(destination.parent, needed, free)
 
 
 def _promote_package(build_workspace: Path, destination: Path) -> None:
@@ -2371,6 +2502,7 @@ def build_package(
     target: str = "host",
     code_hook_package_path: Path | None = None,
     check_build_libraries: bool = False,
+    data_root: Path | None = None,
 ) -> dict[str, Any]:
     """Run the canonical two-phase Make build and emit package/report JSON.
 
@@ -2386,6 +2518,9 @@ def build_package(
     the native-only reuse checks for this build's cache key, and otherwise generates
     the code again. The decision is printed as one ``AOT_STAGE_REUSE:`` line before
     Make runs.
+
+    ``data_root`` is the player's data folder. A build whose output path Make can't read works
+    in a folder beside it, and the folder is noted there (plain_names.WorkFolders).
     """
     from nk_core import package_cache
 
@@ -2468,13 +2603,23 @@ def build_package(
             "quote; choose a location without them",
         )
     has_spaces = _make_unsafe(output_rendered)
-    is_too_long = os.name == "nt" and len(output_rendered) + 85 >= 260
-    if has_spaces or is_too_long:
-        build_root = _resolve_make_safe_build_root(output_dir)
-        build_root.mkdir(parents=True, exist_ok=True)
-        safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", output_dir.name) or "pkg"
-        build_workspace = Path(tempfile.mkdtemp(prefix=f".build-{safe_name}-", dir=build_root))
-        _ensure_untracked_output(build_workspace)
+    build_root = output_dir
+    if has_spaces or _too_long_for_make(output_rendered):
+        build_root = _resolve_make_safe_build_root(
+            output_dir,
+            data_root=(_absolute_path(data_root, "data root", make_safe=False)
+                       if data_root is not None else None),
+            needed_bytes=_work_bytes(
+                game_elf, module_dir, _selected_guest_modules(normalized, selected_optional)),
+        )
+        try:
+            build_root.mkdir(parents=True, exist_ok=True)
+            safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", output_dir.name) or "pkg"
+            build_workspace = Path(tempfile.mkdtemp(prefix=f".build-{safe_name}-", dir=build_root))
+            _ensure_untracked_output(build_workspace)
+        except BaseException:
+            plain_names.WORK_FOLDERS.remove(build_root)
+            raise
     else:
         build_workspace = output_dir
     # Their own names, taken while they are new: a removal goes neither through a junction above
@@ -2539,7 +2684,7 @@ def build_package(
         if enhancement_data_root is not None and enhancement_package_path is not None:
             # Interpolated into the codegen recipe, where a space would split it.
             enhancement_data_root = _make_safe_directory(
-                enhancement_data_root, "enhancement data root"
+                enhancement_data_root, "enhancement data root", link_dir=ace_stage_dir
             )
         if normalized["executable"]["bss_metadata_source"] == "psp-header" and psp_header is None:
             raise PackageRouteError(
@@ -3051,6 +3196,7 @@ def build_package(
         if not valid_package:
             raise PackageRouteError("PACKAGE_BUILD_INCOMPLETE", package_reason)
         if build_workspace != output_dir:
+            _require_room_for_package(build_workspace, output_dir)
             _promote_package(build_workspace, output_dir)
         return package
     finally:
@@ -3058,6 +3204,7 @@ def build_package(
             shutil.rmtree(own_ace_stage, ignore_errors=True)
         if build_workspace != output_dir:
             shutil.rmtree(own_workspace, ignore_errors=True)
+            plain_names.WORK_FOLDERS.remove(build_root)
 
 
 def codegen_abi_version() -> int:
@@ -3087,6 +3234,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--public-safe", action="store_true", help="accepted for compatibility: packages always build with the public runtime backends")
     parser.add_argument("--reuse-aot-from", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--native-only", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--data-root", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--aot-stage", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--reuse-aot-stage", type=Path, help=argparse.SUPPRESS)
     parser.add_argument(
@@ -3173,6 +3321,7 @@ def main(argv: list[str] | None = None) -> int:
                 code_hook_package_path=args.code_hook_package,
                 target=args.target or default_package_target(),
                 check_build_libraries=args.check_build_libraries,
+                data_root=args.data_root,
             )
             return 0
         if (args.output_dir is not None or args.make_command is not None or args.public_safe
