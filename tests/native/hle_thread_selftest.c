@@ -67418,6 +67418,79 @@ static void test_pool_cb_waiter_takes_block_freed_by_its_callback(void) {
     }
 }
 
+/* A callback notified while its thread waits, when the wait is over before the thread runs again:
+ * satisfied right after the notification, or past its deadline. Whether the callback runs before the
+ * call returns is PSP-recorded for sceKernelWaitSemaCB alone (pspautotests
+ * tests/threads/callbacks/combos.expected, "Notify, then signal"), so for these calls the order is
+ * printed and not checked. Checked is what holds in both orders: the call's result, and that the
+ * callback runs once, in the call or at the thread's next sceKernelCheckCallback. */
+static void test_cb_wait_over_before_the_notified_thread_runs(void) {
+    enum { TMO = 0x08058000u, OUT = 0x08058010u, HELD = 0x08058014u, US = 1000u };
+    extern void sr_hle_test_partition_reset(void);
+    extern void sr_callback_unregister_owner(uint32_t thread_uid);
+    static const char *const who[] = { "ReceiveMbxCB", "LockLwMutexCB", "AllocateFplCB",
+                                       "WaitSemaCB" };
+    for (int late = 0; late < 2; late++) {
+        for (int k = 0; k < 4; k++) {
+            if (!late && k > 2) continue;
+            char msg[192];
+            TCB *self = wsv_begin();
+            sr_hle_test_partition_reset();
+            sr_test_register_guest_fn(RV_CB_ENTRY, rv_cb_count_fn);
+            s_rv_cb_calls = 0;
+            s_vbl_next_us = s_vtime_us + 100000u;   /* keep VBLANK out of the window */
+            const uint32_t wa = B1_LW_WORKAREA;
+            const uint32_t mbx = selftest_mbx_create(0u);
+            (void)b1_call(NID_B1_CREATE_LWMUTEX, wa, WSV_NAMEBUF, 0u, 1u);
+            const uint32_t fpl = selftest_fpl_create(64u, 1u);
+            expect(selftest_fpl_try_allocate(fpl, HELD) == 0u, "over before it runs: the pool's block is held");
+            const uint32_t sema = wsv_create(0, 1);
+            const uint32_t toptr = late ? TMO : 0u;
+            MEM_W32(TMO, US);
+            const RvCall calls[4] = {
+                { NID_MBX_RECV_CB, { mbx, OUT, toptr, 0u }, 0u, 0 },
+                { NID_RV_LOCK_LWMUTEX_CB, { wa, 1u, toptr, 0u }, 0u, 0 },
+                { NID_FPL_ALLOCATE_CB, { fpl, OUT, toptr, 0u }, 0u, 0 },
+                { NID_CNW_WAIT_SEMA_CB, { sema, 1u, toptr, 0u }, 0u, 0 },
+            };
+            RvCall c = calls[k];
+            TCB *t = rv_spawn(&c, 0x1f1u, 40);
+            snprintf(msg, sizeof msg, "over before it runs (%s): the thread waits", who[k]);
+            expect(!c.returned && t->state == TH_WAIT_OBJ, msg);
+            (void)rv_make_pending_callback(t);
+            uint32_t rc = 0u;
+            if (late) sr_hle_advance_time(US + 1u);
+            else if (k == 0) rc = selftest_mbx_send(mbx, MBX_MSG_BASE);
+            else if (k == 1) rc = b1_call(NID_B1_UNLOCK_LWMUTEX, wa, 1u, 0u, 0u);
+            else rc = selftest_fpl_free(fpl, MEM_R32(HELD));
+            snprintf(msg, sizeof msg, "over before it runs (%s): it has not run yet", who[k]);
+            expect(rc == 0u && s_rv_cb_calls == 0u && !c.returned && t->state == TH_READY, msg);
+            rv_resume(t);
+            const unsigned in_call = s_rv_cb_calls;
+            snprintf(msg, sizeof msg, "over before it runs (%s%s): the call returns its result (0x%08x)",
+                     who[k], late ? ", timed out" : "", c.ret);
+            expect(c.returned && c.ret == (late ? 0x800201a8u : 0u), msg);
+            s_cur = (int)(t - s_tcb);
+            const uint32_t check = b1_call(hle_selftest_nid("sceKernelCheckCallback"), 0u, 0u, 0u, 0u);
+            printf("  %s, %s: the callback ran %s\n", who[k],
+                   late ? "notified, then past its deadline" : "notified, then satisfied",
+                   in_call ? "before the call returned" : "at the next sceKernelCheckCallback");
+            snprintf(msg, sizeof msg, "over before it runs (%s%s): the callback runs once in all",
+                     who[k], late ? ", timed out" : "");
+            expect(s_rv_cb_calls == 1u && check == (in_call ? 0u : 1u), msg);
+            s_cur = (int)(self - s_tcb);
+            sr_callback_unregister_owner(t->uid);
+            rv_end(t);
+            (void)selftest_mbx_delete(mbx);
+            (void)b1_call(NID_B1_DELETE_LWMUTEX, wa, 0u, 0u, 0u);
+            (void)selftest_fpl_delete(fpl);
+            wsv_delete(sema);
+            sr_test_guest_fn_reset();
+            s_cur = -1;
+        }
+    }
+}
+
 static uint32_t s_vpl_inner_sema, s_vpl_inner_result;
 static int s_vpl_inner_returned;
 
@@ -85933,6 +86006,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_psp_measured_safe_scalar_tls_20261117();
     test_vpl_blocking_waits();
     test_pool_cb_waiter_takes_block_freed_by_its_callback();
+    test_cb_wait_over_before_the_notified_thread_runs();
     test_fpl_create_size_product_does_not_wrap();
     test_pool_released_waiter_leaves_queue();
     test_vpl_free_serves_every_waiter_that_fits();
