@@ -1188,6 +1188,7 @@ NARROWABLE_MODULES: dict[str, NarrowableModule] = {
     # eight dropped classes took 769 s of it.
     "tools.test_build_truth": NarrowableModule(
         keep={
+            "SharedBuildFileTests": "reads mk/housekeeping.mk and tools/ttf2pgf.py as text (seconds)",
             "NestedFramesLinkDependencyTests": "globs every src/ and tests/native/ C file for callers",
             "MachinePortabilityTests": "reads every tracked file git ls-files lists",
             "CheckoutDeletionGuardTests": "reads the test-only C sources and suite files it lists",
