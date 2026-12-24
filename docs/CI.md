@@ -33,9 +33,23 @@ case-insensitive `true` or `false`; missing or malformed control state is red.
 | Mixed documentation/native changes | classification, hygiene/security, Python tooling, native/translation, Windows, Windows installer, CI required | none of the applicable product gates |
 | Ordinary push to `main` after a validated merge, including one with a path the classifier does not recognise | classification, hygiene/security with its Markdown step when needed and its compact main smoke steps, CI required | expensive platform matrix; the merged PR (or batch) carried it, and an unrecognised path already forced the full matrix there |
 | Workflow push to `main` (a changed workflow, action, CI classifier, aggregate or shard planner), or a push whose change set cannot be read | the full applicable validation above; the main smoke commands run in the `core` part of `native_tools`, so hygiene's main smoke steps skip | none of the substantive public gates |
-| Manual `workflow_dispatch` | the full matrix, Windows installer, full Python tier, C coverage and the release prerequisites route, regardless of paths | none |
+| Manual `workflow_dispatch` ([not on a pull request's branch](#a-manual-run-on-a-pull-requests-branch-blocks-its-commit)) | the full matrix, Windows installer, full Python tier, C coverage and the release prerequisites route, regardless of paths | none |
 | Nightly schedule (`17 3 * * *` UTC) | the full matrix, Windows installer, full Python tier, C coverage and the release prerequisites route | none |
 | Merge-queue group (`merge_group`, `checks_requested`) | the full matrix, as for a manual dispatch but without C coverage or the release prerequisites route, regardless of paths; every required check reports on the group commit | none |
+
+### A manual run on a pull request's branch blocks its commit
+
+Do not start `ci.yml` by hand (`gh workflow run ci.yml --ref <branch>`) on a pull request's branch. From
+then on every [Trusted CI verdict](#trusted-ci-verdict) for that commit fails with `FOREIGN_PRODUCER`,
+because the verdict accepts `CI required` and `Hygiene and security` only from a pull-request run.
+GitHub ties the results to the commit, not to the branch, so a second branch at the same commit does the
+same. Cancelling the run or running it again does not clear it; only a new commit on the pull request
+does. To get the full checks on one pull request, use the
+[`ci-full-matrix` label](#quick-and-full-checks). To try a job that runs only at night, start the run on
+a branch with a commit of its own.
+
+This is about `ci.yml` alone. `codeql.yml` is meant to be started by hand for a pull request: it starts
+from `main` and produces neither of those checks.
 
 ### What else starts on a pull request push
 
@@ -305,7 +319,9 @@ merged directly. That rests on the `main-minimal` ruleset requiring `CodeQL` and
 [`PROVENANCE_MERGE_GATE.md`](PROVENANCE_MERGE_GATE.md#maintainer-configuration)).
 
 For an early scan of any open pull request, or before landing one outside a batch, run
-`gh workflow run codeql.yml -f pull_request_number=<n>`. That run is titled
+`gh workflow run codeql.yml -f pull_request_number=<n>`. That is safe for `codeql.yml`, which runs from
+`main`; a manual run of `ci.yml` on the pull request's branch
+[blocks its commit](#a-manual-run-on-a-pull-requests-branch-blocks-its-commit). The CodeQL run is titled
 `Trusted CodeQL (PR #<n>)`, so a dispatch can be matched to its pull request; every other
 run is titled `Trusted CodeQL`. A merge-queue group, a push to
 `main`, the weekly schedule and a dispatch always run `prepare`.

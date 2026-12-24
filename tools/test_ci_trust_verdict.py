@@ -254,6 +254,14 @@ class SameNameJobCanaryTests(VerdictAssertions):
         verdict = self.assertVerdict(scenario, "failure", "FOREIGN_PRODUCER")
         self.assertNotIn("CI_CHANGE_UNAPPROVED", {item.code for item in verdict.findings})
 
+    def test_a_manual_ci_run_beside_a_green_pull_request_run_is_foreign(self) -> None:
+        # What docs/CI.md warns of beside the manual run (#5580): the pull request's own run stays
+        # green, and the second `CI required` on the same commit still fails the verdict.
+        scenario = Scenario()
+        self.assertVerdict(scenario, "success")
+        scenario.add_run(6, ".github/workflows/ci.yml", ["CI required"], event="workflow_dispatch")
+        self.assertVerdict(scenario, "failure", "FOREIGN_PRODUCER")
+
     def test_check_run_from_another_app_is_foreign(self) -> None:
         scenario = Scenario()
         spoof = _check(_job(777, "dependency-review"), 9999, app=4242)
