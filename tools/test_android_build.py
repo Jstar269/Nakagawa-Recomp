@@ -30,6 +30,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import struct
 import subprocess
@@ -3075,6 +3076,39 @@ def _fake_ndk(root: Path) -> Path:
     return driver
 
 
+# Starts one build through the player's package builder with this program in Python's place, and
+# prints the two names that child sees.
+_RENAMED_BUILDER_HARNESS = """
+#include <stdlib.h>
+#include "nk_launch.h"
+#include "package_builder.h"
+
+bool nk_launch_describe_spawn_block(int os_error, const char *program, const char *title,
+                                    const char *path, NkSpawnBlockReport *out) {
+    (void)os_error; (void)program; (void)title; (void)path; (void)out;
+    return false;
+}
+
+int main(int argc, char **argv) {
+    if (argc > 2 && strcmp(argv[2], "build-package") == 0) {
+        const char *name = getenv("NK_APP_NAME"), *id = getenv("NK_APP_ID");
+        printf("name=%s id=%s\\n", name ? name : "(unset)", id ? id : "(unset)");
+        return 0;
+    }
+    static PackageBuildSession session;
+    package_builder_init_session(&session, "ULUS99998", "Renamed");
+    snprintf(session.android_apk_path, sizeof(session.android_apk_path), "%s", argv[2]);
+    if (package_builder_start(&session, argv[0], "cli", argv[1], argv[1]) != NK_OK) return 2;
+    if (nk_platform_wait_process(&session.process, 30000) != 0) return 3;
+    FILE *log = fopen(session.log_file_path, "rb");
+    if (!log) return 4;
+    for (int c; (c = fgetc(log)) != EOF;) putchar(c);
+    fclose(log);
+    return 0;
+}
+"""
+
+
 class AndroidPackageExportTests(unittest.TestCase):
     """`nk_cli build-package --target android` on a PC (#3956, Experimental): the package is an
     export laid out as the app's package inbox, beside the PC's own package and never over it,
@@ -3551,7 +3585,6 @@ class AndroidPackageExportTests(unittest.TestCase):
                                       side_effect=[provider]):
                 self.assertEqual(self.nk_cli._android_sdl3_include({"PATH": ""}), expected)
 
-    @unittest.skipUnless(os.name == "nt", "SKIP: MSYS2 is a Windows toolchain")
     def test_msys2_is_found_without_being_on_the_path(self) -> None:
         import nk_doctor_checks  # noqa: PLC0415
 
@@ -3563,8 +3596,35 @@ class AndroidPackageExportTests(unittest.TestCase):
             (root / name).touch()
         with mock.patch.dict(os.environ, {"PATH": "", "MSYS_PATH": str(root / "bin"),
                                           "SDL3_DIR": "", "SDL3_PATH": ""}), \
+                mock.patch.object(nk_doctor_checks.platform, "system", return_value="Windows"), \
+                mock.patch.object(self.nk_cli, "_SYSTEM_INCLUDE_DIRS", ()), \
                 mock.patch.object(nk_doctor_checks, "_validate_pe_x64", return_value=(True, "")):
             self.assertEqual(self.nk_cli._android_sdl3_include(os.environ), include)
+
+    @unittest.skipUnless(sys.platform.startswith("linux") and shutil.which("cc"), "needs a Linux C compiler")
+    def test_a_renamed_player_builds_for_android_without_its_names(self) -> None:
+        """#5956: a player built with APP_NAME and APP_ID hands them to a build for this PC. Make
+        refuses them for Android, so there the build gets neither, not even inherited ones."""
+        import build_profile  # noqa: PLC0415
+
+        (self.root / "harness.c").write_text(_RENAMED_BUILDER_HARNESS, encoding="utf-8")
+        program = self.root / "harness"
+        identity = build_profile.app_identity("Example Port", "Example.Port")
+        core = ROOT / "src" / "core"
+        subprocess.run(
+            ["cc", "-std=c11", "-D_GNU_SOURCE", f"-I{core}", f"-I{ROOT / 'src' / 'player'}",
+             *shlex.split(build_profile.app_identity_make_flags(identity)),
+             str(self.root / "harness.c"), str(ROOT / "src" / "player" / "package_builder.c"),
+             *(str(core / name) for name in ("nk_platform_posix.c", "nk_json.c", "nk_shared_helpers.c")),
+             "-ldl", "-lm", "-pthread", "-o", str(program)], check=True)
+        environment = dict(os.environ, NK_APP_NAME="Inherited", NK_APP_ID="Inherited.Id")
+        for apk, expected in (("", "name=Example Port id=Example.Port"),
+                              ("nakagawa.apk", "name=(unset) id=(unset)")):
+            with self.subTest(apk=apk):
+                ran = subprocess.run([str(program), str(self.user), apk], env=environment, check=False,
+                                     capture_output=True, text=True, timeout=60)
+                self.assertEqual(ran.returncode, 0, ran.stderr)
+                self.assertEqual(ran.stdout.strip(), expected)
 
     def test_both_package_routes_key_the_apk_sdl3_alike(self) -> None:
         """#3967: nk_cli and the planner derive one cache key for an Android build, and it
