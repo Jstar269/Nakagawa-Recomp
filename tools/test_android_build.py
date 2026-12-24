@@ -3423,6 +3423,90 @@ class AndroidPackageExportTests(unittest.TestCase):
         with self.assertRaisesRegex(self.nk_cli.PackageBuildError, "ANDROID_APK_UNREADABLE"):
             self.nk_cli._android_sdl3_from_apk(not_zip, self.user)
 
+    def test_a_damaged_apk_could_not_be_read(self) -> None:
+        """#5956: whatever is wrong in the APK, the build says that it could not be read. Before,
+        damaged packed data ended in zlib's own error."""
+        import zipfile  # noqa: PLC0415
+
+        member = self.nk_cli.ANDROID_APK_SDL3_MEMBER
+        whole = self.root / "whole.apk"
+        with zipfile.ZipFile(whole, "w", zipfile.ZIP_DEFLATED) as archive:
+            archive.writestr(member, _arm64_library(exports=("SDL_Init",)))
+        self.nk_cli._android_sdl3_from_apk(whole, self.user)
+        data = whole.read_bytes()
+        packed = 30 + len(member)  # the local header, then the name, then the packed bytes
+        central = data.index(b"PK\x01\x02")
+        damaged = {
+            "packed bytes": data[:packed] + b"\xff" * 16 + data[packed + 16:],
+            "checksum": _patched(data, central + 16, "<I", 0),
+            "encrypted flag": _patched(data, central + 8, "<H", 1),
+            "compression method": _patched(data, central + 10, "<H", 14),
+            "cut short": data[:-30],
+            "local header": b"XX" + data[2:],
+        }
+        for name, content in damaged.items():
+            apk = self.root / "damaged.apk"
+            apk.write_bytes(content)
+            with self.subTest(damage=name), self.assertRaisesRegex(
+                    self.nk_cli.PackageBuildError, r"^ANDROID_APK_UNREADABLE: .* could not be read"):
+                self.nk_cli._android_sdl3_from_apk(apk, self.user)
+
+    def test_a_relative_ndk_folder_works_from_any_folder(self) -> None:
+        """#5956: Make runs in the source folder, so the compiler it gets is a full path."""
+        driver = _fake_ndk(self.root / "ndk")
+        with contextlib.chdir(self.root):
+            for explicit, environ in ((Path("ndk"), {}), (None, {"ANDROID_NDK_HOME": "ndk"})):
+                with self.subTest(explicit=explicit):
+                    self.assertEqual(self.nk_cli._resolve_android_ndk_clang(explicit, environ), driver)
+
+    def test_android_options_without_the_android_target_are_named_as_ignored(self) -> None:
+        for target, ignored in (("host", True), ("android", False)):
+            with self.subTest(target=target):
+                output = io.StringIO()
+                log = self.root / f"{target}.log"
+                args = self._command_args(target=target, android_apk=self.root / "app.apk", log_file=log)
+                with contextlib.redirect_stderr(output), \
+                        mock.patch.object(self.nk_cli, "_android_export_environment", return_value={}), \
+                        mock.patch.object(self.nk_cli, "_run_package_stages", return_value=0):
+                    self.assertEqual(self.nk_cli.cmd_build_package(args), 0)
+                for text in (output.getvalue(), log.read_text(encoding="utf-8")):
+                    self.assertEqual("--android-apk is ignored" in text, ignored)
+                    self.assertNotIn("--android-ndk", text)
+
+    def test_an_encrypted_game_is_decrypted_with_a_compiler_for_this_pc(self) -> None:
+        """#5956: the disc check builds and runs a small tool here. During an export CC is the
+        NDK's Clang, whose program this PC cannot run, so an encrypted game could be exported
+        only after a PC build had decrypted it."""
+        import test_iso_parity as fixtures  # noqa: PLC0415
+
+        disc = "ULUS99998"
+        image = self.root / "encrypted.iso"
+        fixtures.create_test_iso_with_executables(image, fixtures.build_psp_container(), disc_id=disc)
+        (self.user / "library.json").write_text(json.dumps({"schema_version": 1, "games": [
+            {"disc_id": disc, "title_id": f"experimental-{disc.lower()}", "iso_path": str(image),
+             "selected_executable": "EBOOT.BIN", "is_experimental": True}]}), encoding="utf-8")
+        ndk = _fake_ndk(self.root / "ndk")
+        decrypt_tool = self.nk_cli.decrypt_tool
+        for target in ("android", "host"):
+            seen: list[str | None] = []
+
+            def decrypt(*_args: Any, seen: list[str | None] = seen) -> list[dict[str, Any]]:
+                seen.append(os.environ.get("CC"))
+                return []
+
+            args = self._command_args(disc_id=disc, target=target, iso_path=image)
+            output = io.StringIO()
+            with self.subTest(target=target), \
+                    mock.patch.dict(os.environ, {"CC": "the-users-own-cc"}), \
+                    mock.patch.object(self.nk_cli, "_android_export_environment",
+                                      return_value={"CC": ndk.as_posix()}), \
+                    mock.patch.object(decrypt_tool, "decrypt_disc", side_effect=decrypt), \
+                    contextlib.redirect_stderr(output), contextlib.redirect_stdout(output):
+                self.assertEqual(self.nk_cli.cmd_build_package(args), 1)
+                self.assertIn("ENCRYPTED_EXECUTABLE", output.getvalue())
+                self.assertEqual(seen, [None if target == "android" else "the-users-own-cc"])
+                self.assertEqual(os.environ["CC"], "the-users-own-cc")
+
     def test_a_cut_short_or_malformed_apk_sdl3_is_refused_before_the_build(self) -> None:
         """A libSDL3.so stored whole in the APK (its CRC holds) but short or malformed stops by
         name here, before the build, instead of inside ld.lld (#3963 review)."""
@@ -3702,6 +3786,9 @@ class AndroidPackageExportTests(unittest.TestCase):
                 self.assertEqual(os.environ[name], "during")
             self.assertEqual(os.environ[name], "before")
             self.assertNotIn(name + "_NEW", os.environ)
+            with self.nk_cli._environment_overrides({name: None}):
+                self.assertNotIn(name, os.environ)
+            self.assertEqual(os.environ[name], "before")
 
     def _command_args(self, **overrides: Any) -> mock.Mock:
         """A build-package command line, as argparse hands it to cmd_build_package."""

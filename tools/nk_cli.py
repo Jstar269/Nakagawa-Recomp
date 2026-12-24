@@ -1929,6 +1929,18 @@ def _refuse_android_export_variants(args: argparse.Namespace) -> None:
         )
 
 
+def _report_ignored_android_options(args: argparse.Namespace, reporter: Any) -> None:
+    """Say which Android options a build for this PC does not use (#5956)."""
+    if _package_target(args) != "host":
+        return
+    for option in ("android_apk", "android_ndk"):
+        if getattr(args, option, None) is not None:
+            line = (f"--{option.replace('_', '-')} is ignored: this build is for this PC. "
+                    "Add --target android to build for Android.")
+            sys.stderr.write(line + "\n")
+            reporter.log(line)
+
+
 def _android_ndk_host_tag() -> str:
     if sys.platform == "win32":
         return "windows-x86_64"
@@ -1965,10 +1977,11 @@ def _resolve_android_ndk_clang(explicit: Path | None, environ: Mapping[str, str]
     An NDK the command names (--android-ndk) is used as it is, any version. Otherwise
     ANDROID_NDK_HOME or ANDROID_NDK_ROOT, then the NDK version the app's own build pins inside
     an Android SDK (ANDROID_HOME, ANDROID_SDK_ROOT, then the SDK manager's default folder).
-    Nothing is downloaded: the user installs the NDK, under Google's terms.
+    Nothing is downloaded: the user installs the NDK, under Google's terms. A relative folder
+    is the caller's: Make runs in the source folder, so the answer is always a full path (#5956).
     """
     if explicit is not None:
-        ndk_root = Path(explicit).expanduser()
+        ndk_root = Path(explicit).expanduser().absolute()
         clang = _android_ndk_clang(ndk_root)
         if not clang.is_file():
             raise PackageBuildError(
@@ -1979,7 +1992,7 @@ def _resolve_android_ndk_clang(explicit: Path | None, environ: Mapping[str, str]
                   if environ.get(name)]
     candidates.extend(root / "ndk" / ANDROID_NDK_VERSION for root in _android_sdk_roots(environ))
     for candidate in candidates:
-        clang = _android_ndk_clang(candidate.expanduser())
+        clang = _android_ndk_clang(candidate.expanduser().absolute())
         if clang.is_file():
             return clang
     raise PackageBuildError(
@@ -2087,9 +2100,15 @@ def _android_sdl3_from_apk(apk: Path, user_root: Path) -> Path:
                     f"{info.file_size} bytes, more than the {ANDROID_SDL3_MAX_BYTES} a "
                     "libSDL3.so can be."
                 )
+            if info.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+                raise zipfile.BadZipFile(f"compression method {info.compress_type}")
             with archive.open(info) as member:
                 data = member.read(ANDROID_SDL3_MAX_BYTES + 1)
-    except (OSError, zipfile.BadZipFile) as exc:
+    except PackageBuildError:
+        raise
+    except (OSError, EOFError, RuntimeError, ValueError, struct.error, zlib.error,
+            zipfile.BadZipFile) as exc:
+        # What zipfile raises for a damaged archive depends on which bytes are wrong.
         raise PackageBuildError(
             f"ANDROID_APK_UNREADABLE: {apk} could not be read as an APK ({exc})."
         ) from exc
@@ -2395,18 +2414,35 @@ def _android_export_environment(args: argparse.Namespace, user_root: Path,
 
 
 @contextlib.contextmanager
-def _environment_overrides(overrides: Mapping[str, str]):
-    """Set `overrides` in os.environ for the block, then restore every value it replaced."""
-    previous = {name: os.environ.get(name) for name in overrides}
-    os.environ.update(overrides)
-    try:
-        yield
-    finally:
-        for name, value in previous.items():
+def _environment_overrides(overrides: Mapping[str, str | None]):
+    """Set `overrides` in os.environ for the block, then restore every value it replaced.
+
+    None takes a variable away for the block.
+    """
+    def apply(values: Mapping[str, str | None]) -> None:
+        for name, value in values.items():
             if value is None:
                 os.environ.pop(name, None)
             else:
                 os.environ[name] = value
+
+    previous = {name: os.environ.get(name) for name in overrides}
+    try:
+        apply(overrides)
+        yield
+    finally:
+        apply(previous)
+
+
+def _disc_check_environment(args: argparse.Namespace) -> dict[str, str | None]:
+    """The variables of the disc check's own tool, which runs on this PC.
+
+    An Android export sets CC to the NDK's Clang, whose programs this PC cannot run. The
+    check then uses the compiler a build for this PC finds on PATH (#5956).
+    """
+    if not _android_export_build(args):
+        return {}
+    return {"CC": None, "PATH": _runtime_build_environment().get("PATH", "")}
 
 
 def _find_sdl3_runtime_dll() -> Path | None:
@@ -3885,8 +3921,9 @@ def _package_preflight(st):
     if keyed is None:
         raise PackageBuildError(f"ISO identity {metadata.disc_id} no longer matches library entry {disc_id}.")
     metadata = keyed
-    _disc_check(iso_path, user_root, metadata.disc_id,
-                lambda line: reporter.log_output(line + "\n", sys.stderr))
+    with _environment_overrides(_disc_check_environment(args)):
+        _disc_check(iso_path, user_root, metadata.disc_id,
+                    lambda line: reporter.log_output(line + "\n", sys.stderr))
     if metadata.qualification_error and not register_local_identity:
         raise PackageBuildError(
             metadata.qualification_error +
@@ -5181,6 +5218,7 @@ def _build_package(args: argparse.Namespace, stage_observer,
     st.disc_id = disc_id
     st.register_local_identity = register_local_identity
     try:
+        _report_ignored_android_options(args, reporter)
         with contextlib.ExitStack() as stack:
             if _android_export_build(args):
                 _refuse_android_export_variants(args)
