@@ -12739,6 +12739,40 @@ class NativePlayerUiTests(unittest.TestCase):
                 self.assertIn("ANDROID_FILE_FAILED", str(run["stderr"]),
                               "the refused file names its code")
 
+    def test_android_page_says_what_the_real_import_folder_holds(self) -> None:
+        """#4932: from the folder on disk to the words on the page, through the inspection the app
+        uses: an empty import folder asks for the exported file, and folders copied without their
+        identity record, without their completion record or one level too deep can't be used."""
+        ask = "choose its .nkandroid file here."
+        unusable = "The copied folders can't be used. Choose the game's .nkandroid file instead."
+        manifest = "packages/SCAL00000/completion-manifest.json"
+        identity = "title-input-identities/SCAL00000/title-input-identity.json"
+        for label, files, words in (("empty", (), ask),
+                                    ("no identity record", (manifest,), unusable),
+                                    ("no completion record", (identity,), unusable),
+                                    ("one level too deep", (f"copy/{manifest}", f"copy/{identity}"),
+                                     unusable)):
+            with self.subTest(folder=label):
+                with tempfile.TemporaryDirectory(dir=ROOT) as tmp:
+                    session = Path(tmp) / "session.txt"
+                    session.write_bytes(b"")
+                    inbox = Path(tmp) / "inbox"
+                    inbox.mkdir()
+                    for name in files:
+                        (inbox / name).parent.mkdir(parents=True, exist_ok=True)
+                        (inbox / name).write_text("{}", encoding="utf-8")
+                    run = self.run_player(
+                        "library", ("WAIT_MS=1000", "KEY_RETURN", "WAIT_MS=300", "WAIT_LAID_OUT=5000"),
+                        wait_background=True, library_titles=1, timeout=120.0,
+                        env_extra={"NK_UI_TEST_ANDROID_TITLE": "1",
+                                   "NK_UI_TEST_ANDROID_INBOX": str(inbox),
+                                   "NK_UI_TEST_GAME_EVENTS": str(session)})
+                draws = [" ".join(line.split())
+                         for line in re.findall(r"title_draw running=\d (.*)", str(run["stdout"]))]
+                self.assertTrue(draws, "the game's page was drawn")
+                self.assertIn(words, draws[-1])
+                self.assertNotIn(unusable if words == ask else ask, draws[-1])
+
     def test_android_page_of_an_installed_game_offers_choose_exported_file(self) -> None:
         """#5524: a game with a build keeps Choose exported file, beside PLAY and never the first
         choice, so a newer build can come in; so does one whose build is too old for this player.

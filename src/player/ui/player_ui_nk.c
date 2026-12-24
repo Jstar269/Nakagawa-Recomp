@@ -4757,8 +4757,12 @@ static NkInboxCopy player_ui_inbox_copy(const PlayerUiNk *player, const GameReco
                                         bool import_ready) {
     if (import_ready) return NK_INBOX_READY;
 #ifdef NK_PLAYER_UI_REGRESSION_TEST
-    /* The regression run's Android page: its stand-in import folder is empty. */
-    if (getenv("NK_UI_TEST_ANDROID_TITLE")) return NK_INBOX_EMPTY;
+    /* The regression run's Android page: its import folder is the one NK_UI_TEST_ANDROID_INBOX
+       names, read as the worker reads the app's, or an empty stand-in. */
+    if (getenv("NK_UI_TEST_ANDROID_TITLE")) {
+        const char *inbox = getenv("NK_UI_TEST_ANDROID_INBOX");
+        return inbox ? nk_title_manifest_inspect_inbox(inbox, game->disc_id) : NK_INBOX_EMPTY;
+    }
 #endif
     if (!nk_platform_android_package_inbox()) return NK_INBOX_UNAVAILABLE;
     if (!player->inbox_check.checked_this_visit ||
