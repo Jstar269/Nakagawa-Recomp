@@ -4691,6 +4691,17 @@ static int SDLCALL player_ui_nk_inbox_worker(void *userdata) {
     return 0;
 }
 
+/* A check that could not start still ends with an answer (#5924), and the page's next turn tries
+   again. */
+static void player_ui_nk_inbox_not_checked(PlayerUiNk *player, const GameRecord *game) {
+    player->inbox_check.game = *game;
+    memset(&player->inbox_check.report, 0, sizeof(player->inbox_check.report));
+    player->inbox_check.copy = NK_INBOX_UNAVAILABLE;
+    player->inbox_check.report_valid = true;
+    player->inbox_check.checked_this_visit = true;
+    player_ui_nk_request_present(player);
+}
+
 /* Called by the event loop, outside layout and painting. Leaving the page, or a
  * different game's page, cancels the check; only a check of this visit's game is
  * ever shown. */
@@ -4746,13 +4757,17 @@ void player_ui_nk_update_inbox(PlayerUiNk *player, const PlayerApp *app) {
     player->inbox_check.visit = true;
     player->inbox_check.next_ms = now + PLAYER_UI_INBOX_RECHECK_MS;
     job = (PlayerUiInboxJob *)calloc(1, sizeof(*job));
-    if (!job) return;
+    if (!job) {
+        player_ui_nk_inbox_not_checked(player, game);
+        return;
+    }
     job->game = *game;
     job->inbox = nk_platform_android_package_inbox();
     if (same) job->previous = player->inbox_check.report;
     if (!job->inbox || !player_app_data_root(app, job->root, sizeof(job->root)) ||
         !player_android_inbox_library_path(app, job->library, sizeof(job->library))) {
         free(job);
+        player_ui_nk_inbox_not_checked(player, game);
         return;
     }
     SDL_SetAtomicInt(&job->done, 0);
@@ -4762,6 +4777,7 @@ void player_ui_nk_update_inbox(PlayerUiNk *player, const PlayerApp *app) {
     if (!job->thread) {
         fprintf(stderr, "[PLAYER] Could not start inbox check.\n");
         free(job);
+        player_ui_nk_inbox_not_checked(player, game);
         return;
     }
     player->inbox_check.job = job;

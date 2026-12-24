@@ -92,7 +92,7 @@ In short: 8 GB of RAM is the minimum and 16 GB is recommended. The details below
   inherited values appear as `Library (value)` and a game's own value is highlighted. Ace-only and Experimental
   options carry a tag beside their names, and options that cannot apply as the page stands stay visible but dimmed,
   with the reason in the panel. Frame pacing is on Motion. A game's Texture pack folder and Remove texture pack rows
-  are the last rows of Picture.
+  are the last rows of Picture. Android has no folder picker for a pack, so only Remove is there, once a pack is set.
 - **Loading speed.** Under **Settings > Enhanced > Advanced**, choose **Automatic** to fast-forward through
   detected silent disc loads. You can set it for the library or override it for one game. It works in Enhanced
   and Ace without an Ace package for the game. Rebuild older game packages to enable Automatic. They keep
@@ -1831,7 +1831,8 @@ Online and developer options > **Cheat database** fills it in either of two ways
   broke off is never installed. Before you press anything, the page also says whether a database is
   installed and on what day it was written.
 - **USE MY OWN FILE** lets you pick a database from disk, then confirm its import. The player
-  checks it the same way without a download pin.
+  checks it the same way without a download pin. On Android the picked file is first copied into the app's private
+  `imports/cheat-file` folder, and the copy is deleted after the import.
 
 Every cheat in a database starts off, whatever its state character is. In each cheat line (a `_C` line
 of five characters or more) the player writes `_C0` in place of any other state character: `_C1` to `_C9`
@@ -2687,7 +2688,8 @@ that do not fit on the card. **Create the report** writes the ZIP; **Open folder
 Python of its build tools: the release ZIP's own, or the one the player downloaded. A copy from the release ZIP uses no
 other Python, even one on `PATH`; a player built from source also tries `PYTHON` and `PATH`. With none it shows the
 command to run yourself instead of failing quietly. Creating
-the report runs the toolchain check, which can take a minute.
+the report runs the toolchain check, which can take a minute. The Android app has no Python: there the page shows the
+newest log lines, and **Copy details** puts them on the clipboard with the version and the last problem.
 
 ### Windows host pitfalls
 

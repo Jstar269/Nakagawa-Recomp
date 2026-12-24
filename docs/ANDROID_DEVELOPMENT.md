@@ -677,8 +677,12 @@ adb push "<pc-data>/exports/android/<disc-id>/title-input-identities/<disc-id>" 
 Open the matching disc's title card. Choose **IMPORT AND PLAY** if it appears. It is offered only once the
 package check finishes, for a stock library disc without an installed package and with a completion manifest
 in the inbox. If the matching package is already ready, the button is **Play** instead; import does not replace
-an installed package, and **Replace and play** does that ([below](#import-a-pc-package-for-a-disc-in-the-library)). The launcher copies the listed files into private staging and checks them against the
-completion manifest and registered disc. If accepted, the launcher installs the package and attempts to start
+an installed package, and **Replace and play** does that ([below](#import-a-pc-package-for-a-disc-in-the-library)). A
+package folder without a `package.json` is not an installed package: **Remove from library** deletes that file first, so
+a removal that was stopped leaves such a folder, and Import takes its place. The launcher copies the listed files into private staging and checks them against the
+completion manifest and registered disc. A refusal says what happened and what to do next, one sentence for each
+`ANDROID_IMPORT_*` code ([list](FAILURE_CODES.md#host)); the code and the check's reason are in the details. If accepted,
+the launcher installs the package and attempts to start
 the game through the normal Play path. A different existing identity record is not replaced. Register the matching
 disc before importing. Import installs the package without adding the disc or staging its game data; if required
 data is missing, the subsequent launch can still stop.
@@ -696,8 +700,9 @@ not confirm" notice, which offers nothing.
   play** runs, judged only by the files its completion record lists, as Import copies only those. One
   shortcut: the page matches the disc image against digests it remembered for the image's unchanged file,
   where Replace reads the image again in full. An installed build that fails its own checks counts as
-  different only when its completion record lists other files; a damaged copy of the same build gets no
-  notice.
+  different only when its completion record lists other files.
+- **Some files of the installed build are missing or damaged, with Replace and play.** The inbox has the same
+  build, whole. An installed copy that passes its checks gets no notice.
 - **An older build this app already imported.** The inbox copy is the build **Import and play** installed
   before, and the installed build, which passes its own checks, has replaced it since, for example by a
   build made on the device ([#4900](https://github.com/Jstar269/nakagawa-recomp/issues/4900)). The copy

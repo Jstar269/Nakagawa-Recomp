@@ -5269,9 +5269,9 @@ static void test_launch_failure_cards_lead_with_a_sentence(void) {
        stays in the details. Failing before: one sentence for all of them, over details such as
        "Could not stage the inbox package and its title input identity". */
     static const char *const imports[] = {
-        "ANDROID_IMPORT_NO_BUILD", "ANDROID_IMPORT_INSTALLED", "ANDROID_IMPORT_STAGING",
+        "ANDROID_IMPORT_NO_BUILD", "ANDROID_IMPORT_INSTALLED", "ANDROID_IMPORT_SAVE",
         "ANDROID_IMPORT_COPY", "ANDROID_IMPORT_PROFILE", "ANDROID_IMPORT_UNUSABLE",
-        "ANDROID_IMPORT_RECORD", "ANDROID_IMPORT_SAVE",
+        "ANDROID_IMPORT_RECORD",
     };
     for (size_t i = 0; i < sizeof(imports) / sizeof(imports[0]); ++i) {
         static const char *const inside[] = {"stag", "inbox", "identity", "package", "IMPORT_", "manifest"};

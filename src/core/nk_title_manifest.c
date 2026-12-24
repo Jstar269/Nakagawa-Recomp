@@ -7625,7 +7625,7 @@ static bool android_package_install(
         (replace ? !nk_platform_dir_exists(target) || package_path_is_symlink(target) ||
                        !package_path_is_within(user_data_root, target)
                  : !nk_title_manifest_no_package(user_data_root, disc))) goto done;
-    failure = "ANDROID_IMPORT_STAGING: Could not create private staging for the Android package.";
+    failure = "ANDROID_IMPORT_SAVE: Could not create private staging for the Android package.";
     if (!nk_platform_random_bytes(nonce, sizeof(nonce))) goto done;
     snprintf(leaf, sizeof(leaf), ".android-import-%02x%02x%02x%02x%02x%02x%02x%02x",
              (unsigned)nonce[0], (unsigned)nonce[1], (unsigned)nonce[2], (unsigned)nonce[3],

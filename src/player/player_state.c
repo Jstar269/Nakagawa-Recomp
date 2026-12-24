@@ -9379,7 +9379,6 @@ const char *player_android_import_refusal_text(const char *reason) {
     static const struct { const char *code, *text; } refusals[] = {
         {"ANDROID_IMPORT_NO_BUILD", NK_UI_STR(ADAPTER_IMPORT_NO_BUILD)},
         {"ANDROID_IMPORT_INSTALLED", NK_UI_STR(ADAPTER_IMPORT_INSTALLED)},
-        {"ANDROID_IMPORT_STAGING", NK_UI_STR(ADAPTER_IMPORT_SPACE)},
         {"ANDROID_IMPORT_COPY", NK_UI_STR(ADAPTER_IMPORT_COPY)},
         {"ANDROID_IMPORT_PROFILE", NK_UI_STR(ADAPTER_IMPORT_PROFILE)},
         {"ANDROID_IMPORT_UNUSABLE", NK_UI_STR(ADAPTER_IMPORT_UNUSABLE)},
