@@ -20948,6 +20948,24 @@ static bool player_prerequisite_flow_active(const PlayerApp *app) {
            phase == PLAYER_PREREQ_DOWNLOAD || app->prerequisites.resume_build_pending;
 }
 
+/* The game an entry builds is being played: its package is in use, so it waits until the
+   game ends, and the queue goes on with the ones behind it (#5910). */
+static bool player_rebuild_entry_played(const PlayerApp *app, const PlayerRebuildEntry *entry) {
+    return app->is_game_running && strcmp(app->launch_session.disc_id, entry->disc_id) == 0;
+}
+
+/* The entry at `index` starts before the ones that wait for a game being played: it moves in
+   front of them, so the one that builds stays the first of those that are not finished. */
+static PlayerRebuildEntry *player_rebuild_queue_to_front(PlayerRebuildQueue *queue, int index) {
+    PlayerRebuildEntry entry = queue->entries[index];
+    int first = 0;
+    while (first < index && queue->entries[first].state != PLAYER_REBUILD_PENDING) first++;
+    memmove(&queue->entries[first + 1], &queue->entries[first],
+            (size_t)(index - first) * sizeof(entry));
+    queue->entries[first] = entry;
+    return &queue->entries[first];
+}
+
 void player_app_rebuild_queue_step(PlayerApp *app) {
     if (!app) return;
     player_rebuild_reminder_close_if_building(app);
@@ -21034,9 +21052,11 @@ void player_app_rebuild_queue_step(PlayerApp *app) {
        still being checked). Its package on disk says so: the list of outdated games
        names it until the next scan has ended (#5910). Neither the header's numbers
        nor the cards' count such a game (#4311). */
+    bool changed = false;   /* an entry left or was settled without a build in this step */
     for (int i = queue->count - 1; i >= 0; i--) {
         const PlayerRebuildEntry *entry = &queue->entries[i];
-        if (entry->state != PLAYER_REBUILD_PENDING) continue;
+        if (entry->state != PLAYER_REBUILD_PENDING || player_rebuild_entry_played(app, entry))
+            continue;
         int index = player_rebuild_entry_game(app, entry);
         bool rebuilt_since = !entry->pinned && entry->kind == PLAYER_QUEUE_REBUILD &&
             app->outdated.scanned && app->outdated.identity_known &&
@@ -21047,19 +21067,21 @@ void player_app_rebuild_queue_step(PlayerApp *app) {
             player_dev_log_add(app, "rebuild", "%s: needs no build; left the queue",
                                entry->disc_id);
             player_rebuild_queue_drop(queue, i);
+            changed = true;
         }
     }
+    bool waits = false;     /* a game being played is left */
     for (int i = 0; i < queue->count; i++) {
         PlayerRebuildEntry *entry = &queue->entries[i];
         if (entry->state != PLAYER_REBUILD_PENDING) continue;
+        if (player_rebuild_entry_played(app, entry)) {
+            waits = true;
+            continue;
+        }
         int index = player_rebuild_entry_game(app, entry);
         if (index < 0) continue;                  /* dropped above */
         const GameRecord *game = &app->games[index];
-        if ((app->is_game_running &&
-             strcmp(app->launch_session.disc_id, game->disc_id) == 0)) {
-            /* Its package is in use; it waits until the game ends. */
-            return;
-        }
+        changed = true;     /* unless it starts below, which returns */
         if (!game->iso_path[0] || !nk_platform_file_exists(game->iso_path)) {
             entry->state = PLAYER_REBUILD_NO_DISC;
             player_dev_log_add(app, "rebuild", "%s: its disc image is missing; skipped",
@@ -21088,6 +21110,7 @@ void player_app_rebuild_queue_step(PlayerApp *app) {
                                entry->disc_id);
             continue;
         }
+        entry = player_rebuild_queue_to_front(queue, i);
         entry->state = PLAYER_REBUILD_ACTIVE;
         queue->build_generation = 0;
         (void)player_app_rebuild_queue_save(app);
@@ -21117,6 +21140,8 @@ void player_app_rebuild_queue_step(PlayerApp *app) {
         }
         return;
     }
+    /* Only a game being played is left: nothing to save on every frame until it ends. */
+    if (waits && !changed) return;
     player_rebuild_queue_settle(app);
 }
 

@@ -12642,6 +12642,48 @@ static void test_queue_case_old_notes_go(const char *root) {
          "PASS");
 }
 
+/* The whole queue waited while its next game was played. It goes on with the one behind it,
+   comes back when the game ends, and starts and writes nothing while only that game is left. */
+static void test_queue_case_next_game_is_played(const char *root) {
+    PlayerApp *app = queue_case_begin(root, 3);
+    PlayerRebuildQueue *queue = &app->rebuild_queue;
+    char file[MAX_PATH_LEN];
+    int total = 0;
+    assert(player_app_rebuild_queue_path(app, file, sizeof(file)));
+    for (int i = 0; i < 3; ++i)
+        assert(player_app_build_queue_add(app, queue_case_game(app, i)));
+    app->is_game_running = true;
+    snprintf(app->launch_session.disc_id, sizeof(app->launch_session.disc_id), "%s",
+             queue_check_ids[0]);
+    player_app_rebuild_queue_step(app);
+    assert(queue_case_builds(app, 1));
+    /* The one that builds is first, as the queue's page and Up and Down take it to be. */
+    assert(queue->entries[0].state == PLAYER_REBUILD_ACTIVE);
+    assert(player_app_build_queue_place(app, queue_check_ids[1], &total) == 1 && total == 3);
+    assert(player_app_build_queue_place(app, queue_check_ids[0], &total) == 2);
+    assert(player_app_build_queue_place(app, queue_check_ids[2], &total) == 3);
+    queue_case_finish_build(app, true);
+    player_app_rebuild_queue_step(app);
+    assert(queue_case_builds(app, 2));
+    queue_case_finish_build(app, true);
+
+    const uint64_t last = app->build_session.session_generation;
+    assert(nk_remove_utf8(file) == 0);
+    for (int frame = 0; frame < 3; ++frame) {
+        player_app_rebuild_queue_step(app);
+        assert(queue->active && !queue->paused && !app->build_session.is_building);
+        assert(app->build_session.session_generation == last && !nk_platform_file_exists(file));
+        assert(player_app_build_queue_place(app, queue_check_ids[0], &total) == 1 && total == 1);
+    }
+    app->is_game_running = false;
+    player_app_rebuild_queue_step(app);
+    assert(queue_case_builds(app, 0));
+    queue_case_finish_build(app, true);
+    assert(!queue->active && queue->count == 3);
+    queue_case_end(app);
+    puts("[PLAYER_STATE_TEST] the queue goes on past a game that is being played PASS");
+}
+
 /* Rebuild all took a game whose own rebuild was still checked, and built it again: the list
    of outdated games names it until the next scan has ended. */
 static void test_queue_case_not_built_twice(const char *root) {
@@ -12731,6 +12773,7 @@ static void test_queue_removed_during_check(const char *self) {
     test_queue_case_build_during_check(root);
     test_queue_case_not_built_twice(root);
     test_queue_case_old_notes_go(root);
+    test_queue_case_next_game_is_played(root);
     restore_environment_value("PATH", old_path, had_path);
     restore_environment_value("PYTHON", old_python, had_python);
     restore_environment_value("NAKAGAWA_TEST_PACKAGE_REBUILD_MODE", old_mode, had_mode);
