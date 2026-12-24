@@ -5307,26 +5307,29 @@ static void player_cover_art_unlock_cache(PlayerCoverArt *cover_art) {
     if (cover_art && cover_art->cache_mutex) SDL_UnlockMutex(cover_art->cache_mutex);
 }
 
+/* Ends a download under way; its discs are looked at again when downloads are back on. */
+static void player_cover_art_stop(PlayerApp *app, PlayerCoverArt *cover_art) {
+    if (!cover_art->job) return;
+    player_cover_art_retire(cover_art);
+    for (int g = 0; g < app->game_count; g++) {
+        if (app->cover_art_state[g] == PLAYER_COVER_FETCHING) {
+            app->cover_art_state[g] = PLAYER_COVER_UNCHECKED;
+        }
+    }
+}
+
 static void player_cover_art_tick(PlayerApp *app, PlayerCoverArt *cover_art) {
     if (!app || !cover_art) return;
     player_cover_art_reap(cover_art);
+    if (!app->settings.download_cover_art) {
+        player_cover_art_stop(app, cover_art);
+        return;
+    }
     /* Performance mode ends a download under way; covers already here are still found below. */
-    if (!player_app_cover_downloads_on(app)) {
-        if (cover_art->job) {
-            player_cover_art_retire(cover_art);
-            for (int g = 0; g < app->game_count; g++) {
-                if (app->cover_art_state[g] == PLAYER_COVER_FETCHING) {
-                    app->cover_art_state[g] = PLAYER_COVER_UNCHECKED;
-                }
-            }
-        }
-        if (!app->settings.download_cover_art) return;
-    } else {
-        for (int g = 0; g < app->game_count; g++) {
-            if (app->cover_art_state[g] == PLAYER_COVER_HELD) {
-                app->cover_art_state[g] = PLAYER_COVER_UNCHECKED;
-            }
-        }
+    const bool downloads = player_app_cover_downloads_on(app);
+    if (!downloads) player_cover_art_stop(app, cover_art);
+    for (int g = 0; downloads && g < app->game_count; g++) {
+        if (app->cover_art_state[g] == PLAYER_COVER_HELD) app->cover_art_state[g] = PLAYER_COVER_UNCHECKED;
     }
 
     if (cover_art->job && SDL_GetAtomicInt(&cover_art->job->done) != 0) {
@@ -5414,7 +5417,7 @@ static void player_cover_art_tick(PlayerApp *app, PlayerCoverArt *cover_art) {
             app->cover_art_state[g] = PLAYER_COVER_CACHED;
             continue;
         }
-        if (!player_app_cover_downloads_on(app)) {
+        if (!downloads) {
             app->cover_art_state[g] = PLAYER_COVER_HELD;
             continue;
         }
