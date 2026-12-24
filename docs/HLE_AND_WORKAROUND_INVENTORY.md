@@ -218,7 +218,7 @@ Semantic handler census: **660** handlers across **30** API families, covering *
   - Evidence: tools/psp_oracle/manifest.json:PSP-HLE-AUDIO-REST-001
   - Evidence: tests/fixtures/psp_oracle/probe_hle_measure.c:hle_arest_size
 - **`h_AudioSRCChRelease`** (`sceAudio`): `sceAudioSRCChRelease` (0x5c37c0ae)
-  - Limitation: release after a blocking output (0) and release with nothing reserved (0x80260008) are measured (PSP-HLE-AUDIO-SRC-001); whether a release succeeds while samples are still queued, as the Output2 busy rule does, and releasing a reservation made through the other API (refused here as not reserved) are unmeasured (#339)
+  - Limitation: release after a blocking output (0) and release with nothing reserved (0x80260008) are measured (PSP-HLE-AUDIO-SRC-001); a release with samples still queued returns 0x80268002 and keeps the reservation, as PSPAutotests tests/audio/output2/release.expected (49ed32cd, corroboration only) records (#5799); releasing a reservation made through the other API (refused here as not reserved) is unmeasured (#339)
 - **`h_AudioSRCChReserve`** (`sceAudio`): `sceAudioSRCChReserve` (0x38553111)
   - Limitation: the returns for an unreserved slot, a held slot (0x80268002, including Output2 holding it), sample counts 0 (0x80000104), 65 and 4096 (accepted), 48000 Hz (accepted) and channel counts 1 (0x80000104) and 4 (0x80000003) are measured (PSP-HLE-AUDIO-SRC-001); the upper sample-count bound reuses the Output2 range 17..4111, channel counts other than 1, 2 and 4 take the code measured for 4, and rates other than 44100 and 48000 are refused with that same code and a message, all unmeasured (#339)
 - **`h_AudioSRCOutputBlocking`** (`sceAudio`): `sceAudioSRCOutputBlocking` (0xe0727056)
@@ -1837,8 +1837,9 @@ Semantic handler census: **660** handlers across **30** API families, covering *
   - Evidence: tests/native/hle_thread_selftest.c:test_utility_av_module_state
   - Evidence: tests/native/hle_thread_selftest.c:test_utility_module_table
 - **`h_VaudioChRelease`** (`sceVaudio`): `sceVaudioChRelease` (0x67585dfd)
-  - Limitation: releases only a Vaudio reservation (0x80260008 otherwise, so an SRC reservation stays); whether a release waits for queued samples, and whether it frees an SRC reservation as the public reference does, are unmeasured
+  - Limitation: releases only a Vaudio reservation (0x80260008 otherwise, so an SRC reservation stays); it waits for the queued samples to play and then returns 0, as PSPAutotests tests/audio/blocking/vaudio.expected (49ed32cd, corroboration only) records (#5799); what other calls get during that wait, and whether it frees an SRC reservation as the public reference does, are unmeasured
   - Evidence: tests/native/hle_thread_selftest.c:test_vaudio_plays_through_the_src_slot
+  - Evidence: tests/native/hle_thread_selftest.c:test_vaudio_release_waits_for_the_queued_sound
 - **`h_VaudioChReserve`** (`sceVaudio`): `sceVaudioChReserve` (0x03b6807d)
   - Limitation: reserves the SRC slot with the SRC reserve's exclusion (0x80268002) and rates (44100 and 48000 Hz; a rate of 0 is taken as 44100 Hz); the sample counts 256, 576, 1024, 1152 and 2048 (others 0x80000104), stereo format 2 only (others 0x80000108) and the second-reserve word 0x80000021 follow the public reference and are unmeasured on a PSP
   - Evidence: tests/native/hle_thread_selftest.c:test_vaudio_plays_through_the_src_slot

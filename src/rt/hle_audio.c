@@ -45,7 +45,8 @@ static uint32_t s_audio_len[9];
 /* sceAudioSRC* shares slot 8 with Output2: the PSP-3000 refused either API's reserve with
  * 0x80268002 while the other held it, in both orders (PSP-HLE-AUDIO-SRC-001). sceVaudio plays
  * through the same converter, so the slot also records which of the two APIs reserved it. */
-enum { AUDIO_SRC_FREE = 0, AUDIO_SRC_BY_SRC = 1, AUDIO_SRC_BY_VAUDIO = 2 };
+enum { AUDIO_SRC_FREE = 0, AUDIO_SRC_BY_SRC = 1, AUDIO_SRC_BY_VAUDIO = 2,
+       AUDIO_SRC_VAUDIO_RELEASING = 3 };   /* a Vaudio reservation whose release still waits */
 static int s_audio_src_owned;
 static uint32_t s_audio_src_freq;
 static SrAudioResampler s_audio_src_resampler;
@@ -336,8 +337,13 @@ static int audio_vq_on(int ch) {
     return 1;
 }
 
+/* The frames ever handed over on a channel, modulo 2^32 (audio_wait_until_played). */
+static uint32_t s_audio_pushed_frames[9];
+
 static void audio_vq_pushed(int ch, int nframes) {
-    if (ch < 0 || ch > 8 || nframes <= 0 || !audio_vq_on(ch)) return;
+    if (ch < 0 || ch > 8 || nframes <= 0) return;
+    s_audio_pushed_frames[ch] += (uint32_t)nframes;
+    if (!audio_vq_on(ch)) return;
     audio_vq_drain((uint32_t)ch);
     uint64_t sum = (uint64_t)s_vq_frames[ch] + (uint32_t)nframes;
     s_vq_frames[ch] = sum > UINT32_MAX ? UINT32_MAX : (uint32_t)sum;
@@ -540,6 +546,22 @@ static void audio_wait(uint32_t us) {
     if (s_audio_wait_hook) s_audio_wait_hook(us);
 #endif
     sched_delay_current(us);
+}
+
+/* Waits until the sound queued on `ch` when it was called has played. What another thread hands
+ * over meanwhile is not waited for, so a channel that is kept fed cannot hold the caller for good.
+ * With nothing queued, or no host queue to read (-1: the outputs before it waited out their own
+ * blocks), it returns at once. */
+static void audio_wait_until_played(uint32_t ch) {
+    const uint32_t mark = s_audio_pushed_frames[ch];
+    int q = hle_audio_queued((int)ch);
+    while (q > 0) {
+        const uint32_t later = s_audio_pushed_frames[ch] - mark;
+        if ((uint32_t)q <= later) break;
+        audio_wait(audio_frames_to_us(ch, (uint32_t)q - later));
+        q = hle_audio_queued((int)ch);
+    }
+    audio_note_lead((int)ch, q);
 }
 
 /* A blocking output's wait, after its frames were pushed: until the host queue the guest sees is
@@ -913,8 +935,15 @@ static uint32_t audio_src_output(CpuState *s, int owner, uint32_t vol, uint32_t 
 static uint32_t h_AudioSRCChReserve(CpuState *s) {
     return audio_src_reserve(AUDIO_SRC_BY_SRC, A0, A1, A2);
 }
+/* With samples still queued the release returns 0x80268002 and the reservation stays, as an Output2
+ * release does: PSPAutotests tests/audio/output2/release.expected at
+ * 49ed32cd5890d3817d18d253fa7ea95b7faa8279, the SRC rows (recorded on a PSP; corroborative, not
+ * measured by this project; #5799). The 0 after an output in PSP-HLE-AUDIO-SRC-001 does not contradict it:
+ * that probe writes its log to the PC between the two calls and did not read the queue. */
 static uint32_t h_AudioSRCChRelease(CpuState *s) {
     (void)s;
+    if (s_audio_src_owned == AUDIO_SRC_BY_SRC && hle_audio_queued(AUDIO_OUTPUT2_CHANNEL) > 0)
+        return SCE_AUDIO_ERROR_OUTPUT2_BUSY;
     return audio_src_release(AUDIO_SRC_BY_SRC);
 }
 static uint32_t h_AudioSRCOutputBlocking(CpuState *s) {
@@ -945,9 +974,20 @@ static uint32_t h_VaudioChReserve(CpuState *s) {
     if (s_audio_src_owned == AUDIO_SRC_BY_VAUDIO) return SCE_KERNEL_ERROR_BUSY;
     return audio_src_reserve(AUDIO_SRC_BY_VAUDIO, samples, freq ? freq : 44100u, 2u);
 }
+/* The release waits for the queued sound to play and returns 0; with nothing queued it returns at
+ * once: PSPAutotests tests/audio/blocking/vaudio.expected at
+ * 49ed32cd5890d3817d18d253fa7ea95b7faa8279, "Release with a buffer still playing" and "Release with
+ * nothing playing" (recorded on a PSP; corroborative, not measured by this project; #5799).
+ * UNMEASURED: other calls during that wait. Here the slot stays taken until the sound has played,
+ * outputs are refused as not reserved, and a second release waits too: the first one done frees the
+ * slot and the other returns 0x80260008, so a release whose thread was ended can be made again. */
 static uint32_t h_VaudioChRelease(CpuState *s) {
     (void)s;
-    return audio_src_release(AUDIO_SRC_BY_VAUDIO);
+    if (s_audio_src_owned != AUDIO_SRC_BY_VAUDIO && s_audio_src_owned != AUDIO_SRC_VAUDIO_RELEASING)
+        return SCE_AUDIO_ERROR_NOT_RESERVED;
+    s_audio_src_owned = AUDIO_SRC_VAUDIO_RELEASING;
+    audio_wait_until_played(AUDIO_OUTPUT2_CHANNEL);
+    return audio_src_release(AUDIO_SRC_VAUDIO_RELEASING);
 }
 static uint32_t h_VaudioOutputBlocking(CpuState *s) {
     return audio_src_output(s, AUDIO_SRC_BY_VAUDIO, A0, A1);

@@ -1374,7 +1374,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
     },
     "h_AudioSRCChRelease": {
         "status": "partial",
-        "limitation": "release after a blocking output (0) and release with nothing reserved (0x80260008) are measured (PSP-HLE-AUDIO-SRC-001); whether a release succeeds while samples are still queued, as the Output2 busy rule does, and releasing a reservation made through the other API (refused here as not reserved) are unmeasured (#339)",
+        "limitation": "release after a blocking output (0) and release with nothing reserved (0x80260008) are measured (PSP-HLE-AUDIO-SRC-001); a release with samples still queued returns 0x80268002 and keeps the reservation, as PSPAutotests tests/audio/output2/release.expected (49ed32cd, corroboration only) records (#5799); releasing a reservation made through the other API (refused here as not reserved) is unmeasured (#339)",
     },
     "h_AudioSRCOutputBlocking": {
         "status": "partial",
@@ -1389,8 +1389,11 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
     },
     "h_VaudioChRelease": {
         "status": "partial",
-        "limitation": "releases only a Vaudio reservation (0x80260008 otherwise, so an SRC reservation stays); whether a release waits for queued samples, and whether it frees an SRC reservation as the public reference does, are unmeasured",
-        "evidence": ["tests/native/hle_thread_selftest.c:test_vaudio_plays_through_the_src_slot"],
+        "limitation": "releases only a Vaudio reservation (0x80260008 otherwise, so an SRC reservation stays); it waits for the queued samples to play and then returns 0, as PSPAutotests tests/audio/blocking/vaudio.expected (49ed32cd, corroboration only) records (#5799); what other calls get during that wait, and whether it frees an SRC reservation as the public reference does, are unmeasured",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_vaudio_plays_through_the_src_slot",
+            "tests/native/hle_thread_selftest.c:test_vaudio_release_waits_for_the_queued_sound",
+        ],
     },
     "h_VaudioOutputBlocking": {
         "status": "partial",

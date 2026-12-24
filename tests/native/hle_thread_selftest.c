@@ -25818,6 +25818,186 @@ static void test_audio_output2_release_refuses_while_queued(void) {
     audio_fixture_reset();
 }
 
+/* The SRC rows of PSPAutotests tests/audio/output2/release.expected at
+ * 49ed32cd5890d3817d18d253fa7ea95b7faa8279 (recorded on a PSP; corroborative here; #5799), in guest
+ * time: 64 samples play for 1451 us. "Release: 80268002", "Release (after 1ms): 80268002",
+ * "Release (after 2ms): 00000000", "Release (again): 80260008".
+ *
+ * MUTANT: drop the queue check in h_AudioSRCChRelease -- the first release returns 0. */
+static void test_audio_src_release_refuses_while_queued(void) {
+    enum { SRC_BUF = 0x08a00000u };
+    CpuState cpu;
+    reset_fixture();
+    sr_hle_init();
+    sr_hle_test_audio_reset();
+    audio_fixture_reset();
+    s_det_clock = 1;
+    s_vtime_us = 1000u;
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_SRC_CH_RESERVE, 64u, 44100u, 2u) == 0u &&
+               audio_dispatch(&cpu, NID_SCE_AUDIO_SRC_OUTPUT_BLOCKING, 0x7fffu, SRC_BUF, 0u) == 64u,
+           "SRC release: 64 samples are reserved and played");
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_SRC_CH_RELEASE, 0u, 0u, 0u) == 0x80268002u,
+           "SRC release with samples queued returns 0x80268002");
+    s_vtime_us += 1000u;
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_SRC_CH_RELEASE, 0u, 0u, 0u) == 0x80268002u,
+           "SRC release after 1 ms still finds samples queued: the refused one kept the reservation");
+    s_vtime_us += 1000u;
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_SRC_CH_RELEASE, 0u, 0u, 0u) == 0u,
+           "SRC release after 2 ms, with the samples played, returns 0");
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_SRC_CH_RELEASE, 0u, 0u, 0u) == 0x80260008u,
+           "SRC release again returns 0x80260008");
+
+    /* The host has no output (its sound is off): there is no queue to be busy with. */
+    s_det_clock = 0;
+    s_audio_queue_result = -1;
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_SRC_CH_RESERVE, 64u, 44100u, 2u) == 0u &&
+               audio_dispatch(&cpu, NID_SCE_AUDIO_SRC_OUTPUT_BLOCKING, 0x7fffu, SRC_BUF, 0u) == 64u &&
+               audio_dispatch(&cpu, NID_SCE_AUDIO_SRC_CH_RELEASE, 0u, 0u, 0u) == 0u,
+           "SRC release after an output returns 0 when the host has no queue");
+    sr_hle_test_audio_reset();
+    audio_fixture_reset();
+    reset_fixture();
+}
+
+/* sceVaudioChRelease waits for the queued sound (#5799). The rows are in PSPAutotests
+ * tests/audio/blocking/vaudio.expected at 49ed32cd5890d3817d18d253fa7ea95b7faa8279 (recorded on a
+ * PSP; corroborative here): "Release with nothing playing" 0 (no wait); "Release with a buffer still
+ * playing" 0 (one buffer), then 0x80260008 for a second release. Real threads on the real scheduler,
+ * in guest time; one buffer of 2048 samples is 46440 us.
+ *
+ * With a thread in an output (project behaviour, not recorded): its wait ends when its own sound
+ * allows, not a later owner's, it can add no sound to a release that waits, and a release whose thread
+ * was ended can be made again.
+ *
+ * MUTANT: drop audio_wait_until_played in h_VaudioChRelease -- the release does not wait.
+ * MUTANT: leave the owner AUDIO_SRC_BY_VAUDIO during the wait -- the helper's fourth output plays.
+ * MUTANT: refuse a release in AUDIO_SRC_VAUDIO_RELEASING -- the slot is never free again. */
+enum {
+    VAUDIO_REL_MAIN = 0x08990580u, VAUDIO_REL_PLAYER = 0x089905c0u, VAUDIO_REL_ENDED = 0x08990600u,
+    VAUDIO_REL_BUF = 0x08a00000u, VAUDIO_REL_ONE_US = 46440u, VAUDIO_REL_SLACK_US = 2000u,
+};
+static uint32_t s_vaudio_rel_player_third, s_vaudio_rel_player_fourth, s_vaudio_rel_ended_got;
+static uint64_t s_vaudio_rel_player_us, s_vaudio_rel_player_done_at;
+static int s_vaudio_rel_main_ran;
+
+static int vaudio_rel_took(uint64_t us, uint32_t buffers) {
+    return us + VAUDIO_REL_SLACK_US >= (uint64_t)buffers * VAUDIO_REL_ONE_US &&
+           us <= (uint64_t)buffers * VAUDIO_REL_ONE_US + VAUDIO_REL_SLACK_US;
+}
+
+static uint32_t vaudio_rel_output(void) {
+    CpuState call;
+    return audio_dispatch(&call, NID_SCE_VAUDIO_OUTPUT_BLOCKING, 0x8000u, VAUDIO_REL_BUF, 0u);
+}
+
+static void vaudio_rel_player_fn(CpuState *cpu) {
+    (void)vaudio_rel_output();
+    (void)vaudio_rel_output();
+    const uint64_t from = sched_vtime_us();
+    s_vaudio_rel_player_third = vaudio_rel_output();   /* three buffers queued: waits for one */
+    s_vaudio_rel_player_done_at = sched_vtime_us();
+    s_vaudio_rel_player_us = s_vaudio_rel_player_done_at - from;
+    s_vaudio_rel_player_fourth = vaudio_rel_output();
+    cpu->r[2] = 0u;
+}
+
+static void vaudio_rel_ended_fn(CpuState *cpu) {
+    CpuState call;
+    s_vaudio_rel_ended_got = audio_dispatch(&call, NID_SCE_VAUDIO_CH_RELEASE, 0u, 0u, 0u);
+    cpu->r[2] = 0u;
+}
+
+static void vaudio_rel_main_fn(CpuState *cpu) {
+    CpuState call;
+    const int above = sched_current_priority() - 1;
+
+    expect(audio_dispatch(&call, NID_SCE_VAUDIO_CH_RESERVE, 2048u, 44100u, 2u) == 0u, "Vaudio release: reserved");
+    uint64_t from = sched_vtime_us();
+    expect(audio_dispatch(&call, NID_SCE_VAUDIO_CH_RELEASE, 0u, 0u, 0u) == 0u &&
+               sched_vtime_us() - from < VAUDIO_REL_SLACK_US,
+           "Vaudio release with nothing playing returns 0 without a wait");
+
+    expect(audio_dispatch(&call, NID_SCE_VAUDIO_CH_RESERVE, 2048u, 44100u, 2u) == 0u && vaudio_rel_output() == 2048u,
+           "Vaudio release: one buffer plays");
+    from = sched_vtime_us();
+    expect(audio_dispatch(&call, NID_SCE_VAUDIO_CH_RELEASE, 0u, 0u, 0u) == 0u,
+           "Vaudio release with a buffer still playing returns 0");
+    expect(vaudio_rel_took(sched_vtime_us() - from, 1u), "and only after that one buffer");
+    expect(audio_dispatch(&call, NID_SCE_VAUDIO_CH_RELEASE, 0u, 0u, 0u) == 0x80260008u,
+           "Vaudio release again returns 0x80260008");
+
+    /* A release and a new reservation while another thread waits in an output. */
+    expect(audio_dispatch(&call, NID_SCE_VAUDIO_CH_RESERVE, 2048u, 44100u, 2u) == 0u, "Vaudio release: reserved again");
+    const uint32_t player = sched_create_thread(VAUDIO_REL_PLAYER, above, 0x2000u);
+    expect(player != 0u && sched_start_thread(player, 0u, 0u) == 0u, "Vaudio release: the player starts");
+    sched_delay_current(1000u);
+    const TCB *t = tcb_by_uid(player);
+    expect(t && t->state == TH_WAIT_DELAY, "Vaudio release: the player waits in its third output");
+    from = sched_vtime_us();
+    expect(audio_dispatch(&call, NID_SCE_VAUDIO_CH_RELEASE, 0u, 0u, 0u) == 0u &&
+               vaudio_rel_took(sched_vtime_us() - from, 3u),
+           "Vaudio release under a waiting player returns 0 once its three buffers have played");
+    const uint64_t released_at = sched_vtime_us();
+    expect(audio_dispatch(&call, NID_SCE_VAUDIO_CH_RESERVE, 2048u, 44100u, 2u) == 0u, "the channel reserves again");
+    for (int i = 0; i < 3; i++) expect(vaudio_rel_output() == 2048u, "and the new reservation plays");
+    expect(s_vaudio_rel_player_third == 2048u && vaudio_rel_took(s_vaudio_rel_player_us, 1u) &&
+               s_vaudio_rel_player_done_at < released_at,
+           "the player waited for one of its own buffers, not for the new owner's sound");
+    expect(s_vaudio_rel_player_fourth == 0x80260008u, "the player's output during the release plays nothing");
+
+    /* The releasing thread ends in its wait: the release can be made again. */
+    const uint32_t ended = sched_create_thread(VAUDIO_REL_ENDED, above, 0x2000u);
+    expect(ended != 0u && sched_start_thread(ended, 0u, 0u) == 0u, "Vaudio release: another thread releases");
+    sched_delay_current(1000u);
+    expect(sched_terminate_thread(ended) == 0u && s_vaudio_rel_ended_got == 1u,
+           "Vaudio release: that thread ends in its wait");
+    expect(audio_dispatch(&call, NID_SCE_AUDIO_SRC_CH_RESERVE, 1024u, 44100u, 2u) == 0x80268002u,
+           "the slot stays taken until the sound has played");
+    expect(audio_dispatch(&call, NID_SCE_VAUDIO_CH_RELEASE, 0u, 0u, 0u) == 0u &&
+               audio_dispatch(&call, NID_SCE_AUDIO_SRC_CH_RESERVE, 1024u, 44100u, 2u) == 0u &&
+               audio_dispatch(&call, NID_SCE_AUDIO_SRC_CH_RELEASE, 0u, 0u, 0u) == 0u,
+           "a second Vaudio release frees the slot for the next reservation");
+    s_vaudio_rel_main_ran = 1;
+    cpu->r[2] = 0u;
+}
+
+static void test_vaudio_release_waits_for_the_queued_sound(void) {
+    CpuState cpu;
+    reset_fixture();
+    sr_hle_init();
+    sr_test_guest_fn_reset();
+    sr_hle_test_audio_reset();
+    audio_fixture_reset();
+    s_vaudio_rel_player_third = s_vaudio_rel_player_fourth = 0u;
+    s_vaudio_rel_ended_got = 1u;   /* no return word: the call never came back */
+    s_vaudio_rel_player_us = s_vaudio_rel_player_done_at = 0u;
+    s_vaudio_rel_main_ran = 0;
+
+    /* No scheduler thread here: with the host's sound off the release has nothing to wait for. */
+    s_audio_queue_result = -1;
+    expect(audio_dispatch(&cpu, NID_SCE_VAUDIO_CH_RESERVE, 2048u, 44100u, 2u) == 0u && vaudio_rel_output() == 2048u,
+           "Vaudio release: an output with no host queue");
+    sr_hle_test_audio_wait_reset();
+    expect(audio_dispatch(&cpu, NID_SCE_VAUDIO_CH_RELEASE, 0u, 0u, 0u) == 0u &&
+               sr_hle_test_audio_wait_total_us() == 0u,
+           "Vaudio release with no host queue returns 0 at once");
+    s_audio_queue_result = 0;
+
+    s_det_clock = 1;
+    sr_test_register_guest_fn(VAUDIO_REL_MAIN, vaudio_rel_main_fn);
+    sr_test_register_guest_fn(VAUDIO_REL_PLAYER, vaudio_rel_player_fn);
+    sr_test_register_guest_fn(VAUDIO_REL_ENDED, vaudio_rel_ended_fn);
+    g_worker_uid = SR_ROLE_UID_NONE;
+    memset(s_cpu, 0, sizeof(*s_cpu));
+    sched_run(VAUDIO_REL_MAIN, 0u, 0u);
+    expect(s_vaudio_rel_main_ran, "Vaudio release: the guest program ran to its end");
+    s_det_clock = 0;
+    sr_test_guest_fn_reset();
+    sr_hle_test_audio_reset();
+    audio_fixture_reset();
+    reset_fixture();
+}
+
 /* sceAudioOutput2Reserve's argument codes. PSPAutotests tests/audio/sceaudio/reserve.expected at
  * ea71108f00933712c4662276261b39cd42249b1e (recorded on a PSP; corroborative here) records
  * 0x80268002 for a second Output2Reserve over a held one, and 0x80000104 for every sample count
@@ -85350,6 +85530,8 @@ static int hle_selftest_main(int argc, char **argv) {
     test_audio_regular_output_refuses_bad_volumes();
     test_audio_output_panned_blocking_unreserved_channel();
     test_audio_output2_release_refuses_while_queued();
+    test_audio_src_release_refuses_while_queued();
+    test_vaudio_release_waits_for_the_queued_sound();
     test_audio_output2_reserve_codes();
     test_audio_output2_change_length();
     test_audio_resampler_quality_and_streaming();
