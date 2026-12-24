@@ -700,7 +700,7 @@ static void test_ge_texture_mip_levels(void) {
  * in turn must each return their own bounds, the exact XOR image of the surface's even addresses
  * (widened by at most one byte per end), and an unsupported stride must be refused after a success
  * for the same base. */
-static void test_ge_zbuf_span_bounds(void) {
+static void test_ge_zbuf_span_bounds_cache(void) {
     static const struct { uint32_t base, stride; } surfaces[] = {
         { 0x040CE000u, 512u }, { 0x04088000u, 480u }, { 0x04000000u, 512u },
         { 0x04044000u, 256u }, { 0x04110000u, 512u }, { 0x040CC000u, 64u },
@@ -6244,7 +6244,7 @@ int main(int argc, char **argv) {
     }
     g_mem = arena + 0x08000000u;
     test_vram_mirror_cpu_stores();
-    test_ge_zbuf_span_bounds();
+    test_ge_zbuf_span_bounds_cache();
     test_ge_texture_mip_levels();
     test_ge_mip_use_trace_routes();
     test_ge_matrix_cursors();

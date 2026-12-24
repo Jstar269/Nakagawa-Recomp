@@ -2217,7 +2217,7 @@ static void depth_note_drawn(DepthEnt *d, int y0, int y1);
 static void depth_guest_rewritten(const DepthEnt *by, uint32_t first, uint32_t bytes);
 static int depth_finish_partial(uint32_t first, uint32_t bytes, const DepthEnt *except);
 static int depth_finish_under_target(const Target *t);
-static int hook_vram_read(uint32_t addr, uint32_t bytes);
+static void tex_view_read(uint32_t addr, uint32_t bytes);
 static int target_write_back_reaches_others(const Target *t);
 
 /* Whether the GE's current texture, when it starts in a target near the end of VRAM, keeps its
@@ -8351,16 +8351,6 @@ static void tex_capture_cached_read(const TexEnt *e) {
     }
 }
 
-/* A texture read through a reordering view of VRAM is decoded in pieces of up to 64 bytes, each a CPU
- * read of its own. Where a depth buffer lies, its whole range is read once first: one depth readback. */
-static void tex_view_read(uint32_t addr, uint32_t bytes) {
-    if (!sr_vram_cpu_aperture(addr) || !(SR_PHYS(addr) & 0x00200000u)) return;
-    uint64_t lo, hi;
-    tex_source_range(addr, bytes, &lo, &hi);
-    if (vram_page_slots(vram_off((uint32_t)lo), (uint32_t)(hi - lo)) >> VRAM_PAGE_DEP)
-        (void)hook_vram_read((uint32_t)lo, (uint32_t)(hi - lo));   /* a failure stops the run at the decode's read */
-}
-
 static VkDescriptorSet tex_get(void) {
     s_tex_bound_scale = 1;
     s_tex_bound_hm = 0;
@@ -8851,6 +8841,8 @@ static DepthEnt *depth_containing(uint32_t a) {
     }
     return NULL;
 }
+
+static int hook_vram_read(uint32_t addr, uint32_t bytes);
 
 /* Build pipeline key + push constants for the current GE state. Always succeeds. */
 /* ---- palettes of render targets read as CLUT32 (#3216) -----------------------------------
@@ -11067,8 +11059,7 @@ static void hook_vram_dirty(uint32_t addr, uint32_t bytes) {
  * `off1` are its offsets from the start of VRAM). Each is an overlap of the span with a region,
  * so a span inside one that overlaps nothing overlaps nothing either (hook_vram_read_quiet). */
 static int vram_read_meets_queued(uint64_t off0, uint64_t off1, uint32_t addr, uint32_t bytes) {
-    if (!s_nbatch) return 0;
-    if (!s_cur) return 0;
+    if (!s_nbatch || !s_cur) return 0;
     const SnapRect q = pending_box();
     if (s_cur->used && s_cur->gpu_valid && target_box_hit(s_cur, q.x0, q.y0, q.x1, q.y1, off0, off1)) return 1;
     if (!s_cur->dep || !depth_span_overlaps(s_cur->dep, addr, bytes)) return 0;
@@ -11115,6 +11106,16 @@ static int hook_vram_read(uint32_t addr, uint32_t bytes) {
             !depth_readback_access(d, addr, bytes, 0)) return 0;
     }
     return 1;
+}
+
+/* A texture read through a reordering view of VRAM is decoded in pieces of up to 64 bytes, each a CPU
+ * read of its own. Where a depth buffer lies, its whole range is read once first: one depth readback. */
+static void tex_view_read(uint32_t addr, uint32_t bytes) {
+    if (!sr_vram_cpu_aperture(addr) || !(SR_PHYS(addr) & 0x00200000u)) return;
+    uint64_t lo, hi;
+    tex_source_range(addr, bytes, &lo, &hi);
+    if (vram_page_slots(vram_off((uint32_t)lo), (uint32_t)(hi - lo)) >> VRAM_PAGE_DEP)
+        (void)hook_vram_read((uint32_t)lo, (uint32_t)(hi - lo));   /* a failure stops the run at the decode's read */
 }
 
 /* Whether hook_vram_read(addr, bytes) would return at once: it submits nothing and reads nothing
