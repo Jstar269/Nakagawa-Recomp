@@ -3271,8 +3271,6 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
     "h_GetTlsAddr": {
         "status": "partial",
         "evidence": [
-            "PSPAutotests tests/threads/tls/get.expected (49ed32cd5890d3817d18d253fa7ea95b7faa8279, recorded on a PSP), Objects: ids 0, 1 and 0xF give the calling thread's block in pool slots 0, 0 and 1",
-            "tests/native/hle_thread_selftest.c:test_tls_addr_by_slot_number",
             "docs/HARDWARE_ORACLE.md (PSP-SAFE-SCALAR-001: tls-addr-normal, tls-status-normal, tls-addr-high, tls-status-high, tls-addr-high-2, tls-thread)",
             "tests/native/hle_thread_selftest.c:test_psp_measured_safe_scalar_tls_20261117",
         ],
