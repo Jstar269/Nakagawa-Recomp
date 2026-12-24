@@ -6784,6 +6784,8 @@ struct PlayerRun {
     bool guest_memory_channel_checked;
     bool achievements_shutting_down;
     bool achievements_login_pending;
+    /* That sign-in is the form's own, not the automatic one with the stored token. */
+    bool achievements_login_from_form;
     /* The sign-in form was left while this sign-in was on its way: it was ended
        (nk_ach_logout), and its answer, whatever it is, stores nothing and signs nobody in. */
     bool achievements_login_abandoned;
@@ -7531,9 +7533,10 @@ static void player_achievements_collect_events(PlayerRun *run) {
     if (!run || !run->achievements) return;
     PlayerApp *app = &run->app;
     if (app->achievements_sign_in_abandoned) {
-        /* Cancel or Back on the sign-in form while its SIGN IN was on its way. */
+        /* Cancel or Back on the sign-in form while its SIGN IN was on its way. One with the
+           stored token goes on (#5920): the form did not start it. */
         app->achievements_sign_in_abandoned = false;
-        if (run->achievements_login_pending && !run->achievements_signout_pending &&
+        if (run->achievements_login_pending && run->achievements_login_from_form && !run->achievements_signout_pending &&
             !run->achievements_login_abandoned) {
             run->achievements_login_abandoned = true;
             nk_ach_logout(run->achievements);
@@ -7761,6 +7764,7 @@ static void player_achievements_sign_in_stored(PlayerRun *run) {
     app->achievements_signed_in = false;
     run->achievements_login_pending =
         nk_ach_begin_login(run->achievements, username, token);
+    run->achievements_login_from_form = false;
     nk_secure_zero(token, sizeof token);
     nk_secure_zero(username, sizeof username);
     snprintf(app->achievements_status, sizeof app->achievements_status,
@@ -7831,6 +7835,7 @@ static bool player_achievements_submit_sign_in(PlayerRun *run) {
     nk_secure_zero(username, sizeof username);
     if (!started) return false;
     run->achievements_login_pending = true;
+    run->achievements_login_from_form = true;
     run->achievements_login_abandoned = false;
     run->achievements_signout_pending = false;
     run->app.achievements_sign_in_abandoned = false;

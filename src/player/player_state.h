@@ -1360,8 +1360,8 @@ struct PlayerApp {
     bool achievements_signed_in;
     /* A sign-in is on its way (main.c copies it each frame): the sign-in form's SIGN IN waits. */
     bool achievements_sign_in_pending;
-    /* Leaving the sign-in form while its sign-in is on its way abandons it: main.c ends the
-       request and drops its answer, so nothing is stored and nobody is signed in. */
+    /* The sign-in form was left while a sign-in was on its way: if it was the form's own, main.c
+       ends the request and drops its answer, so nothing is stored and nobody is signed in. */
     bool achievements_sign_in_abandoned;
     /* --view=achievements-sign-in shows the form as AGREE leaves it without turning the switch
        on: never saved, and SIGN IN is refused while it is set. A real AGREE clears it. */

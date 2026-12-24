@@ -6699,6 +6699,33 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertNotIn("[PLAYER_UI_TEST] ach_", str(refused_run["stdout"]),
                          "and nothing is sent or stored")
 
+    def test_next_ui_achievements_cancel_ends_only_the_forms_own_sign_in(self) -> None:
+        """#5920: leaving the sign-in form while the automatic sign-in with the stored token is
+        on its way leaves that one alone; leaving it after its own SIGN IN ends that one, and
+        its token is not kept. Failing before: Cancel ended the automatic one too ("Sign-in
+        canceled."), and games earned nothing until the player signed in again."""
+        agree = self.achievements_switch_steps() + ("KEY_LEFT", "WAIT_MS=100", "KEY_RETURN")
+        fill = ("WAIT_VIEW=achievements_sign_in,5000", "WAIT_LAID_OUT=5000", "KEY_RETURN",
+                "WAIT_MS=100", "TEXT=player_one", "KEY_RETURN", "WAIT_MS=100", "KEY_DOWN",
+                "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=100", "TEXT=hunter2", "KEY_RETURN",
+                "WAIT_MS=200", "KEY_RETURN", "WAIT_MS=200")
+        leave = ("KEY_ESCAPE", "WAIT_VIEW=online_settings,5000", "WAIT_MS=1000")
+        with tempfile.TemporaryDirectory(prefix=".achievements-", dir=ROOT) as tmp:
+            (Path(tmp) / "login2.json").write_bytes(self.ACH_LOGIN_OK)
+            env = {"NK_UI_TEST_ACH_DIR": tmp, "NK_UI_TEST_ACH_HOLD_FOR_FORM": "1"}
+            stored = self.next_ui_run(
+                "settings",
+                (*agree, "WAIT_VIEW=online_settings,5000", "WAIT_LAID_OUT=5000",
+                 *(("KEY_DOWN", "WAIT_MS=40") * (8 + len(self.DISCORD_ROW_FOCUS))), "KEY_RETURN",
+                 "WAIT_VIEW=achievements_sign_in,5000", "WAIT_MS=200", *leave),
+                env_extra={**env, "NK_UI_TEST_ACH_STORED_TOKEN": self.ACH_TOKEN}, **self.TALL)
+            own = self.next_ui_run("settings", (*agree, *fill, *leave), env_extra=env, **self.TALL)
+        self.assertEqual(self.achievements_statuses(stored),
+                         ["Sign in to connect.", "Signing in.", "Signed in."])
+        self.assertEqual(self.achievements_statuses(own),
+                         ["Sign in to connect.", "Signing in.", "Sign-in canceled."])
+        self.assertNotIn("ach_credential write", str(own["stdout"]))
+
     # #1316: why a title earns nothing (player_state.c achievements_block_reason).
     # The page's notice heading says "No achievements this session"; the reason does not repeat it.
     ACHIEVEMENTS_CHEATS_REASON = "Cheats are on, and a changed game earns nothing."
