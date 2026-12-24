@@ -502,6 +502,9 @@ static const char *g_online_play_host = NULL;
 static bool g_online_play_list_shipped = false;
 /* Whether the build has a transport for PPSSPP's list (#4954). */
 static bool g_online_play_list_downloadable = true;
+/* #5842: how many people play online, on the library page and on the game's page. */
+static unsigned g_online_players;
+static unsigned g_online_nakagawa;
 /* What the card's server reads as, where a case names its own (the player's model reads it
    with nk_adhoc_relay_parse_server, unit-tested in test_nk_adhoc_relay.c). */
 static const char *g_online_play_card_host = NULL;
@@ -1350,6 +1353,8 @@ static PlayerUiAction draw_page_case(NkUi *ui, FlowCase which) {
         /* The fullest heading: the update notice, the longest sort and the pager. */
         library.update_notice = "Version 0.1.0 is out";
         library.sort_label = "Recently played";
+        library.online_players = g_online_players;
+        library.online_nakagawa = g_online_nakagawa;
         if (which == FLOW_PAGE_LIBRARY_FIND) {
             /* The find box open on a long query, with every game a match, and the
                shared keyboard under its field as the launcher draws it (#2206). */
@@ -1376,6 +1381,8 @@ static PlayerUiAction draw_page_case(NkUi *ui, FlowCase which) {
         title.title_index = 0u;
         title.logical_width = g_flow_width;
         title.logical_height = g_flow_height;
+        if (g_online_players > 0u) fixture.title = "Hot Shots Tennis";
+        title.online_players = g_online_players;
         return player_ui_screen_title(ui, &title);
     }
     if (which == FLOW_PAGE_ACE_OFFER) {
@@ -6207,6 +6214,63 @@ static void test_settings_pages(void) {
               "the render notice is never the first focus: PLAY is");
         if (ui != NULL) nk_ui_destroy(ui);
     }
+    /* #5842: how many people play online, on the library page and on the game's page. */
+    g_online_players = 160u;
+    g_online_nakagawa = 9u;
+    CHECK(flow_case_fits(FLOW_PAGE_LIBRARY, 1280, 720, dump, sizeof(dump)) &&
+              strstr(dump, "\"160 playing online now\"") != NULL,
+          "the library says how many play online, alone below 10 Nakagawa players");
+    g_online_nakagawa = 10u;
+    CHECK(flow_case_fits(FLOW_PAGE_LIBRARY, 1280, 720, dump, sizeof(dump)) &&
+              strstr(dump, "\"160 playing online now \xC2\xB7 10 on Nakagawa\"") != NULL,
+          "and from 10 on, how many of them play on Nakagawa");
+    CHECK(flow_case_fits(FLOW_PAGE_LIBRARY, 960, 540, dump, sizeof(dump)),
+          "the library's player count fits the minimum window");
+    {
+        /* At 150 % the heading gives way to the count; no card moves with it. */
+        static const int sizes[] = {100, 125, 150};
+        const int saved = g_flow_text_size_pct;
+        for (size_t t = 0u; t < sizeof(sizes) / sizeof(sizes[0]); ++t) {
+            float card_y[2] = {-1.0f, -2.0f};
+            g_flow_text_size_pct = sizes[t];
+            for (int counted = 0; counted < 2; ++counted) {
+                NkUi *ui = NULL;
+                const NkUiDrawList *draw;
+                g_online_players = counted ? 160u : 0u;
+                draw = flow_case_layout(FLOW_PAGE_LIBRARY, 1280, 720, &ui);
+                for (uint32_t i = 0u; draw != NULL && i < draw->ncmd; ++i) {
+                    if (draw->cmd[i].element_id == PLAYER_UI_ID_LIBRARY_ITEM(0u)) {
+                        card_y[counted] = (float)draw->cmd[i].bounds[1];
+                        break;
+                    }
+                }
+                if (ui != NULL) nk_ui_destroy(ui);
+            }
+            CHECK(card_y[0] >= 0.0f && card_y[0] == card_y[1],
+                  "the first card stays where it was when the player count comes");
+        }
+        g_flow_text_size_pct = 150;
+        CHECK(flow_case_fits(FLOW_PAGE_LIBRARY, 640, 480, dump, sizeof(dump)) &&
+                  strstr(dump, "playing online now") == NULL,
+              "a row too narrow for the player count leaves it out");
+        g_flow_text_size_pct = saved;
+        g_online_players = 160u;
+    }
+    CHECK(flow_case_fits(FLOW_PAGE_LIBRARY_FIND, 1280, 720, dump, sizeof(dump)) &&
+              strstr(dump, "playing online now") == NULL,
+          "the find box takes the player count's room");
+    CHECK(flow_case_fits(FLOW_PAGE_TITLE, 1280, 720, dump, sizeof(dump)) &&
+              strstr(dump, "\"160 playing Hot Shots Tennis now\"") != NULL,
+          "the game's page says how many play it");
+    CHECK(flow_case_fits(FLOW_PAGE_TITLE, 960, 540, dump, sizeof(dump)),
+          "the game's page with its player count fits the minimum window");
+    g_online_players = 0u;
+    g_online_nakagawa = 0u;
+    CHECK(flow_case_fits(FLOW_PAGE_TITLE, 1280, 720, dump, sizeof(dump)) &&
+              strstr(dump, "playing") == NULL &&
+              flow_case_fits(FLOW_PAGE_LIBRARY, 1280, 720, dump, sizeof(dump)) &&
+              strstr(dump, "playing online now") == NULL,
+          "with no count, or none playing, neither page says anything of it");
     /* The font note (owner request 2026-11-19): in Authentic with a stand-in or replacement
        font in use, one sentence with Get fonts from my PSP and Hide. It never takes the first
        focus and never replaces PLAY, so it never stands between the user and the game. */
@@ -12478,7 +12542,7 @@ static void test_online_play_text_is_never_cut(void) {
            and that a nickname a game saved goes in place of the setting's (review of #2832,
            2026-11-20), whole at the minimum window with Larger text and at 1280 x 720. */
         static const char *const told[] = {"metadata.ppsspp.org", "- The name of the room",
-                                           "instead."};
+                                           "instead.", "how many people"};
         static const struct { int w; int h; int pct; } at[] = {{960, 540, 150},
                                                                {1280, 720, 100}};
         for (size_t i = 0u; i < sizeof(at) / sizeof(at[0]); ++i) {
@@ -12498,7 +12562,8 @@ static void test_online_play_text_is_never_cut(void) {
     {
         /* #4954: a build that cannot download the list says so on the card, whole, in place
            of the sentence that names the list's host (the case above). */
-        static const char *const shipped[] = {"This version can't", "the list that came"};
+        static const char *const shipped[] = {"This version can't", "the list that came",
+                                              "how many people"};
         g_online_play_list_downloadable = false;
         g_flow_text_size_pct = 150;
         CHECK(flow_case_text_whole(FLOW_SETTINGS_ONLINE_PLAY_CARD, 960, 540,
