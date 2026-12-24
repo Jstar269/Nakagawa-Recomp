@@ -51,9 +51,9 @@
  * Local play's address rules at the end of the file (nk_relay_parse_ipv4,
  * nk_relay_parse_ipv4_prefix, nk_relay_lan_address_ok, nk_relay_lan_peer_ok and
  * nk_relay_lan_join_ok; #4085, 2026-12-16) are this project's own: the player, the launcher and the
- * runtime check a Local play address with the same code the host does. So is Local play's room tag
- * (nk_room_tag_*, nk_lobby_login_put_tag, nk_lobby_login_get_tag, nk_lobby_join_refusal and
- * nk_lobby_refusal_reason; #4952, 2026-12-23). */
+ * runtime check a Local play address with the same code the host does. So is the room tag
+ * (nk_room_tag_*, nk_lobby_join_refusal and nk_lobby_refusal_reason; #4952, 2026-12-23 and
+ * 2026-12-24). */
 
 #include "nk_adhoc_relay.h"
 
@@ -166,21 +166,23 @@ bool nk_room_tag_parse_build(const char *text, uint8_t build[NK_ROOM_TAG_BUILD_L
     return true;
 }
 
-bool nk_lobby_login_put_tag(uint8_t login[NK_LOBBY_LOGIN_SIZE], const NkRoomTag *tag) {
-    if (!login || !tag) return false;
-    uint8_t *const field = login + 1u + NK_RELAY_MAC_LEN;
-    if (!memchr(field, 0, TAG_AT)) return false;
+void nk_room_tag_put(uint8_t field[NK_RELAY_NICKNAME_LEN], const NkRoomTag *tag) {
+    if (!field || !tag) return;
+    if (!memchr(field, 0, TAG_AT)) {
+        size_t end = TAG_AT - 1u;
+        while (end > 0u && (field[end] & 0xc0u) == 0x80u) end--;
+        if (end == 0u) end = TAG_AT - 1u; /* no UTF-8 at all */
+        memset(field + end, 0, NK_RELAY_NICKNAME_LEN - end);
+    }
     memcpy(field + TAG_AT, s_tag_mark, sizeof s_tag_mark);
     field[TAG_AT + sizeof s_tag_mark] = tag->mode;
     memcpy(field + TAG_AT + sizeof s_tag_mark + 1u, tag->build, NK_ROOM_TAG_BUILD_LEN);
-    return true;
 }
 
-bool nk_lobby_login_get_tag(const uint8_t login[NK_LOBBY_LOGIN_SIZE], NkRoomTag *tag) {
+bool nk_room_tag_get(const uint8_t field[NK_RELAY_NICKNAME_LEN], NkRoomTag *tag) {
     if (!tag) return false;
     memset(tag, 0, sizeof *tag);
-    if (!login) return false;
-    const uint8_t *const field = login + 1u + NK_RELAY_MAC_LEN;
+    if (!field) return false;
     /* A name that reaches the tag's place is a name, whatever its last bytes spell. */
     if (!memchr(field, 0, TAG_AT) || memcmp(field + TAG_AT, s_tag_mark, sizeof s_tag_mark) != 0)
         return false;
@@ -189,12 +191,22 @@ bool nk_lobby_login_get_tag(const uint8_t login[NK_LOBBY_LOGIN_SIZE], NkRoomTag 
     return true;
 }
 
-NkRoomMismatch nk_room_tag_compare(const NkRoomTag *a, const NkRoomTag *b) {
+NkRoomMismatch nk_room_tag_compare(const NkRoomTag *joining, const NkRoomTag *other) {
     static const uint8_t unknown[NK_ROOM_TAG_BUILD_LEN] = {0u};
-    if (a->mode != b->mode) return NK_ROOM_OTHER_MODE;
-    if (memcmp(a->build, unknown, sizeof unknown) == 0 || memcmp(b->build, unknown, sizeof unknown) == 0)
-        return NK_ROOM_MATCH;
-    return memcmp(a->build, b->build, sizeof a->build) == 0 ? NK_ROOM_MATCH : NK_ROOM_OTHER_BUILD;
+    if (!joining || !other) {
+        const NkRoomTag *const tagged = joining ? joining : other;
+        return !tagged || tagged->mode == NK_ROOM_MODE_STOCK ? NK_ROOM_MATCH : NK_ROOM_STOCK_ONLY;
+    }
+    /* A bit no version has set so far: another version, or a damaged tag. */
+    if ((joining->mode | other->mode) & ~(NK_ROOM_MODE_60FPS | NK_ROOM_MODE_CHEATS))
+        return NK_ROOM_OTHER_BUILD;
+    const int differ = joining->mode ^ other->mode;
+    if (differ & NK_ROOM_MODE_60FPS) return NK_ROOM_OTHER_MODE;
+    if (differ) return joining->mode & NK_ROOM_MODE_CHEATS ? NK_ROOM_CHEATS_HERE : NK_ROOM_CHEATS_THERE;
+    if (memcmp(joining->build, unknown, sizeof unknown) == 0 ||
+        memcmp(joining->build, other->build, sizeof unknown) != 0)
+        return NK_ROOM_OTHER_BUILD;
+    return NK_ROOM_MATCH;
 }
 
 void nk_lobby_join_refusal(uint8_t out[NK_LOBBY_S2C_CONNECT_BSSID_SIZE], NkRoomMismatch why) {
@@ -206,7 +218,8 @@ void nk_lobby_join_refusal(uint8_t out[NK_LOBBY_S2C_CONNECT_BSSID_SIZE], NkRoomM
 NkRoomMismatch nk_lobby_refusal_reason(const uint8_t bssid[NK_RELAY_MAC_LEN]) {
     static const uint8_t none[NK_RELAY_MAC_LEN - 1u] = {0u};
     if (memcmp(bssid, none, sizeof none) != 0 || bssid[NK_RELAY_MAC_LEN - 1u] == 0u) return NK_ROOM_MATCH;
-    return bssid[NK_RELAY_MAC_LEN - 1u] == NK_ROOM_OTHER_MODE ? NK_ROOM_OTHER_MODE : NK_ROOM_OTHER_BUILD;
+    const uint8_t why = bssid[NK_RELAY_MAC_LEN - 1u];
+    return why <= NK_ROOM_STOCK_ONLY ? (NkRoomMismatch)why : NK_ROOM_OTHER_BUILD;
 }
 
 /* The whole 128-byte field, which a server may send with no terminator, then one. */
@@ -240,6 +253,7 @@ int nk_lobby_parse(const uint8_t *buf, size_t len, NkLobbyEvent *ev) {
         copy_name(ev->nickname, buf + 1);
         memcpy(ev->mac, buf + 1 + NK_RELAY_NICKNAME_LEN, NK_RELAY_MAC_LEN);
         ev->peer_id = get32(buf + 1 + NK_RELAY_NICKNAME_LEN + NK_RELAY_MAC_LEN);
+        ev->has_tag = nk_room_tag_get(buf + 1, &ev->tag);
         break;
     case NK_LOBBY_DISCONNECT:
         ev->peer_id = get32(buf + 1);

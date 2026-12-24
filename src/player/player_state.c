@@ -2240,6 +2240,10 @@ typedef void (*PlayerSettingsMigration)(PlayerSettings *settings, const NkJsonNo
 /* The largest settings.json the reader accepts. */
 #define PLAYER_SETTINGS_MAX_BYTES (1024 * 1024)
 #define PLAYER_NEWS_AREA_VERSION 1
+/* What the Online play and Local play cards say is sent. It grows when a card names something new,
+   and an answer to an older card then no longer counts: 1 is every file without the number, 2 adds
+   the build ID and whether 60 FPS and cheats are on (#4952). */
+#define PLAYER_MULTIPLAYER_CARD_VERSION 2
 
 static void settings_migrate_v1_to_v2(PlayerSettings *settings, const NkJsonNode *root) {
     /* Version 1's fps_cap 30 and 60 capped host presentation and could hide a
@@ -2270,6 +2274,14 @@ static const char *player_settings_target(const PlayerApp *app, const char *file
     resolved[dlen] = nk_platform_path_separator();
     memcpy(resolved + dlen + 1, "settings.json", 14);
     return resolved;
+}
+
+/* Whether the answers to the Online play and Local play cards in this file were given to cards that
+   say what these say. */
+static bool player_multiplayer_card_current(const NkJsonNode *root) {
+    uint32_t version = 0u;
+    return nk_json_get_uint32(nk_json_obj_get(root, "multiplayer_card_version"), &version) &&
+           version >= PLAYER_MULTIPLAYER_CARD_VERSION;
 }
 
 NkResult player_app_load_settings(PlayerApp *app, const char *file_path) {
@@ -2596,8 +2608,10 @@ NkResult player_app_load_settings(PlayerApp *app, const char *file_path) {
             }
         }
         /* The consent card's server: Online play stays on only for the server the player
-           chose TURN ON for (a file from before the card has none, so it reads off). */
-        NkJsonNode *consent_node = nk_json_obj_get(root, "online_play_consent");
+           chose TURN ON for (a file from before the card has none, so it reads off), and only
+           on a card that said all that is sent now. */
+        NkJsonNode *consent_node = player_multiplayer_card_current(root)
+                                       ? nk_json_obj_get(root, "online_play_consent") : NULL;
         const char *consent = consent_node ? nk_json_get_string(consent_node) : NULL;
         if (consent && consent[0] && strlen(consent) < sizeof(app->settings.online_play_consent) &&
             nk_adhoc_relay_parse_server(consent, NULL, 0u, NULL, NULL)) {
@@ -2642,7 +2656,8 @@ NkResult player_app_load_settings(PlayerApp *app, const char *file_path) {
         } else {
             app->settings.local_play_address[0] = '\0';
         }
-        local_node = nk_json_obj_get(root, "local_play_consent");
+        local_node = player_multiplayer_card_current(root)
+                         ? nk_json_obj_get(root, "local_play_consent") : NULL;
         text = local_node ? nk_json_get_string(local_node) : NULL;
         if (text && player_local_play_address_problem(text, NULL) == NULL) {
             snprintf(app->settings.local_play_consent, sizeof(app->settings.local_play_consent),
@@ -2942,6 +2957,7 @@ NkResult player_app_save_settings(const PlayerApp *app, const char *file_path) {
     fprintf(f, "  \"news_area_version\": %d,\n", PLAYER_NEWS_AREA_VERSION);
     fprintf(f, "  \"online_reports\": %s,\n", app->settings.online_reports ? "true" : "false");
     fprintf(f, "  \"developer_mode\": %s,\n", app->settings.developer_mode ? "true" : "false");
+    fprintf(f, "  \"multiplayer_card_version\": %d,\n", PLAYER_MULTIPLAYER_CARD_VERSION);
     fprintf(f, "  \"online_play\": %s,\n", app->settings.online_play ? "true" : "false");
     player_settings_write_string(f, "online_play_server", app->settings.online_play_server);
     player_settings_write_string(f, "online_play_consent", app->settings.online_play_consent);
@@ -9796,13 +9812,11 @@ void player_app_apply_settings_to_session(const PlayerSettings *settings,
        the default port offset every Local play device uses; a hosting device also serves the
        room on its own address (SR_LOCAL_PLAY_HOST), which its game then joins. */
     config->local_play_host[0] = '\0';
-    config->local_play = false;
     if (!config->online_play && player_app_local_play_consented(settings)) {
         bool hosting = false;
         const char *slash = strchr(settings->local_play_address, '/');
         (void)player_local_play_address_problem(settings->local_play_address, &hosting);
         config->online_play = true;
-        config->local_play = true;
         config->online_play_port_offset = NK_RELAY_PORT_OFFSET;
         snprintf(config->online_play_server, sizeof(config->online_play_server), "%.*s",
                  slash ? (int)(slash - settings->local_play_address) : 15,

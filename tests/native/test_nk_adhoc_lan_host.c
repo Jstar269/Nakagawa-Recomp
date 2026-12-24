@@ -791,9 +791,9 @@ static const NkLobbyEvent *join_answer(Rig *r, NkAdhocTransport *t, Events *e) {
     return e->n && e->ev[e->n - 1u].kind == NK_LOBBY_CONNECT_BSSID ? &e->ev[e->n - 1u] : NULL;
 }
 
-/* A room holds one play mode and one build (#4952): a client whose room tag does not match a
- * member's is refused by reason, the members hear nothing of it, and it stays logged in and may
- * join again. A client with no tag (a PSP, PPSSPP, an older Nakagawa) joins as before. */
+/* A room holds one 60 FPS setting, one cheats setting and one build (#4952): a client whose room tag
+ * does not match a member's is refused by reason, the members hear nothing of it, and it stays logged
+ * in and may join again. A client with no tag (a PSP, PPSSPP, an older Nakagawa) joins stock games. */
 static void test_room_refuses_other_mode_and_build(void) {
     static const NkRoomTag stock = {NK_ROOM_MODE_STOCK, {1, 1, 1, 1, 1, 1, 1, 1}};
     static const NkRoomTag sixty = {NK_ROOM_MODE_60FPS, {1, 1, 1, 1, 1, 1, 1, 1}};
@@ -821,6 +821,10 @@ static void test_room_refuses_other_mode_and_build(void) {
     SPIN_UNTIL(&r, (take(t[0], &ev[0]), find_connect(&ev[0], MAC_B) != NULL), 2000u);
     CHECK(find_connect(&ev[0], MAC_B) && strcmp(find_connect(&ev[0], MAC_B)->nickname, "Stock") == 0,
           "its member hears its name");
+    CHECK(find_connect(&ev[0], MAC_B) && find_connect(&ev[0], MAC_B)->has_tag &&
+              memcmp(&find_connect(&ev[0], MAC_B)->tag, &stock, sizeof stock) == 0 &&
+              find_connect(&ev[1], MAC_A) && !find_connect(&ev[1], MAC_A)->has_tag,
+          "and its tag, which a client with none does not get by it");
     ev[0].n = ev[1].n = 0u;
 
     a = join_answer(&r, t[2], &ev[2]);
@@ -854,12 +858,47 @@ static void test_room_refuses_other_mode_and_build(void) {
     SPIN_UNTIL(&r, stats(&r).groups == 0u, 2000u);
     a = join_answer(&r, t[2], &ev[2]);
     CHECK(a && a->refused == NK_ROOM_MATCH, "the refused player may make the room itself");
-    /* The newest member has no tag now, so the check is against every member, not the newest. */
+    ev[2].n = 0u;
+    take(t[0], &ev[0]); /* the leaves of the old room */
     a = join_answer(&r, t[0], &ev[0]);
-    CHECK(a && a->refused == NK_ROOM_MATCH, "a client with no tag joins it");
+    CHECK(a && a->bssid[0] == 0u && a->bssid[5] == NK_ROOM_STOCK_ONLY && ev[0].n == 1u,
+          "a client with no tag cannot join 60 FPS, and hears of nobody");
     a = join_answer(&r, t[1], &ev[1]);
-    CHECK(a && a->refused == NK_ROOM_OTHER_MODE, "which still refuses the stock game");
+    CHECK(a && a->refused == NK_ROOM_OTHER_MODE, "nor can the stock game");
+    take(t[2], &ev[2]);
+    CHECK(ev[2].n == 0u && stats(&r).closed_wrong_state == 0u, "and the room hears nothing");
     rig_stop(&r);
+}
+
+/* The same for cheats, both ways round, and for a client with no tag that is there first. */
+static void test_room_refuses_cheats(void) {
+    static const NkRoomTag stock = {NK_ROOM_MODE_STOCK, {1, 1, 1, 1, 1, 1, 1, 1}};
+    static const NkRoomTag cheats = {NK_ROOM_MODE_CHEATS, {1, 1, 1, 1, 1, 1, 1, 1}};
+    static const struct { const NkRoomTag *first, *later; NkRoomMismatch why; const char *log; } cases[] = {
+        {&stock, &cheats, NK_ROOM_CHEATS_HERE, "it has cheats on"},
+        {&cheats, &stock, NK_ROOM_CHEATS_THERE, "the room has cheats on"},
+        {NULL, &cheats, NK_ROOM_STOCK_ONLY, "a PSP or PPSSPP"},
+        {&cheats, &cheats, NK_ROOM_MATCH, NULL},
+    };
+    for (size_t i = 0u; i < sizeof cases / sizeof cases[0]; i++) {
+        Rig r;
+        if (!rig_start(&r, NULL)) return;
+        NkAdhocTransport *ta = rig_client(&r);
+        NkAdhocTransport *tb = rig_client(&r);
+        nk_relay_client_set_room_tag(r.c[0], cases[i].first);
+        nk_relay_client_set_room_tag(r.c[1], cases[i].later);
+        CHECK(ta->ops->login(ta, MAC_A, "A", PRODUCT) == NK_NET_OK && tb->ops->login(tb, MAC_B, "B", PRODUCT) == NK_NET_OK,
+              "both log in");
+        SPIN_UNTIL(&r, stats(&r).players == 2u, 3000u);
+        Events ea, eb;
+        memset(&ea, 0, sizeof ea);
+        memset(&eb, 0, sizeof eb);
+        (void)join_answer(&r, ta, &ea);
+        const NkLobbyEvent *a = join_answer(&r, tb, &eb);
+        CHECK(a && a->refused == cases[i].why && (!cases[i].log || log_has(cases[i].log)),
+              "cheats case %u: the answer and the log say why", (unsigned)i);
+        rig_stop(&r);
+    }
 }
 
 /* The one allowed leave is the refused join's: a second, or one with no refusal, is still a packet
@@ -2245,6 +2284,7 @@ int main(void) {
     test_ptp_send_then_close();
     test_four_real_clients();
     test_room_refuses_other_mode_and_build();
+    test_room_refuses_cheats();
     test_leave_after_refusal_is_one();
     test_idle_timeout_and_stalled_host();
     test_hostile_lobby();

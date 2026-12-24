@@ -118,6 +118,11 @@ void sr_cheats_marker_unavailable(const char *why);
  * not drawn. May be called from the thread that presents. After a 0 the next VBLANK refuses
  * the cheats for the rest of the run, with one line: none is applied unmarked. */
 void sr_cheats_marker_drawn(int drawn);
+/* 1 when cheats change this run's game, or may: at least one was read and is on, or one has been
+ * applied, which later refusals do not undo. Reads the file first when nothing has. It can turn
+ * from 1 to 0 only while none has been applied, and never from 0 to 1, so an answer given at an
+ * ad hoc login (hle_network.c, #4952) stays honest. */
+int sr_cheats_in_play(void);
 /* The end of the run: for each cheat that was held on some VBLANK, how many it was held on and
  * how many it applied on (the hold lines themselves are said once per cause). Called at main's
  * end (driver.c) and at sceKernelExitGame, which ends the process without it; said once a run. */

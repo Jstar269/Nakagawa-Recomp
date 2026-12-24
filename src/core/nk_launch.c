@@ -2061,10 +2061,10 @@ NkResult nk_launch_prepare_session_with_declarations(
     return NK_OK;
 }
 
-/* The build a Local play room compares (#4952): 16 hex digits of the SHA-256 of the package's build
+/* The build an online or Local play room compares (#4952): 16 hex digits of the SHA-256 of the package's build
    identity, the four values that say which Nakagawa built it, so PC and Android packages of one
    version agree. "unknown" for a game that is no package or whose package does not record them. */
-static void launch_local_play_build(const NkLaunchSession *session, char out[17]) {
+static void launch_adhoc_build(const NkLaunchSession *session, char out[17]) {
     NkPackageBuildIdentity built;
     NkSha256 ctx;
     uint8_t digest[32];
@@ -2693,7 +2693,7 @@ static NkResult launch_start_child(NkLaunchSession *session) {
     char env_adhoc_offset[32];
     char env_adhoc_off_file[NK_MAX_PATH + 32];
     char env_local_play_host[sizeof(session->config.local_play_host) + 24];
-    char env_local_play_build[48];
+    char env_adhoc_build[40];
     char env_guest_memory_channel[NK_GUEST_MEMORY_CHANNEL_NAME_MAX + 32u];
     char env_cheats_file[NK_MAX_PATH + 24];
     char env_cheats_choices[NK_MAX_PATH + 24];
@@ -2915,9 +2915,9 @@ static NkResult launch_start_child(NkLaunchSession *session) {
         envp[env_count++] = env_adhoc_off_file;
         envp[env_count++] = env_local_play_host;
         char build[17] = "";
-        if (adhoc_ok && session->config.local_play) launch_local_play_build(session, build);
-        snprintf(env_local_play_build, sizeof(env_local_play_build), "SR_LOCAL_PLAY_BUILD=%s", build);
-        envp[env_count++] = env_local_play_build;
+        if (adhoc_ok) launch_adhoc_build(session, build);
+        snprintf(env_adhoc_build, sizeof(env_adhoc_build), "SR_ADHOC_BUILD=%s", build);
+        envp[env_count++] = env_adhoc_build;
     }
     /* The overlay resolves Automatic against the system as it draws, just like the launcher. */
     envp[env_count++] = session->config.reduce_motion == NK_REDUCE_MOTION_ON ? "SR_REDUCE_MOTION=on"

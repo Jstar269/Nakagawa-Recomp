@@ -134,10 +134,6 @@ typedef struct {
        SR_LOCAL_PLAY_HOST, empty unless online play is on for this launch and the address is
        the server's and may host, so nothing listens otherwise. Empty when not hosting. */
     char local_play_host[20];
-    /* This launch plays over Local play, hosting or joining (#4952): online_play_server is the
-       room's address. The game's build is then exported as SR_LOCAL_PLAY_BUILD, always, empty
-       otherwise, so an Online play launch never sends a server its room tag. */
-    bool local_play;
     /* Optional local shared guest-memory channel, empty unless the player enabled
        its per-frame memory service for this launch. It never carries network data. */
     char guest_memory_channel[NK_GUEST_MEMORY_CHANNEL_NAME_MAX];

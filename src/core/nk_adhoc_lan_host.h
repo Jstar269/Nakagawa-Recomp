@@ -32,9 +32,9 @@
  *   - the host never connects out, opens no file, and takes no address, port or path from a
  *     packet: the only addresses it uses are its own and those of the peers it accepted.
  * A room is the game's ID and the group name the game chose. A player whose game cannot play with
- * a member's (its room tag names another 60 FPS game logic setting or build, nk_adhoc_relay.h;
- * #4952) is refused the room and stays logged in; a member hears nothing of it. A PSP, PPSSPP or an older Nakagawa
- * sends no tag and joins as before.
+ * a member's (nk_room_tag_compare, nk_adhoc_relay.h; #4952) is refused the room and stays logged in;
+ * a member hears nothing of it. A PSP, PPSSPP or an older Nakagawa sends no tag: it joins a room of
+ * stock games, and takes the refusal of any other for a room with nobody in it.
  * Identity is a claim, not authentication: a data connection belongs to the logged-in player whose
  * source address and MAC it names, a duplicate MAC is refused at login, and nicknames with a
  * control character are refused. Traffic is plain TCP: anyone on the same network can read it.

@@ -356,6 +356,13 @@ const char *sr_cheats_marker(void) {
     return atomic_load_explicit(&s_marker_shown, memory_order_acquire);
 }
 
+int sr_cheats_in_play(void) {
+    if (!s_started) sr_cheats_init();
+    /* s_origin_said is set as the first cheat applies. The hardcore seam may be lifted again, so it
+     * does not count as off. */
+    return s_origin_said || (s_set && s_status.on > 0u && !s_no_marker && !s_program_gone);
+}
+
 void sr_cheats_marker_unavailable(const char *why) {
     if (!s_set || s_no_marker) return;
     s_no_marker = 1;

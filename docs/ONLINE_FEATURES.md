@@ -446,18 +446,16 @@ default 10000).
 - **What is sent, and nothing else:**
   - to the lobby: the disc ID (for example `ULUS10000`), the console nickname (the registry's
     `/CONFIG/SYSTEM/owner_name`: the user's **Nickname** setting, or a value a game saved there in its place), the
-    console profile's MAC address and the group name. The profile's MAC is a random address Nakagawa
+    console profile's MAC address, the group name and the [room tag](#same-game-in-a-room): the game's build ID, and
+    whether 60 FPS game logic and cheats are on. The profile's MAC is a random address Nakagawa
     made for that profile, never the PC's.
   - to the data relay: the game's own ad hoc packets, addressed by that MAC and the game's ports.
 
   No game data, saves, packages, guest memory, telemetry or identifier of the PC is sent. The chat message the
   protocol allows is never sent.
-- **Who can join a room.** The disc ID and the group name are all that identify a room, so anyone on the server with
-  the same game and room name can join it, with another 60 FPS game logic setting or version too. The consent card says so. The lobby's
-  packets have fixed sizes and no field a server skips: PPSSPP's server loop would read a longer CONNECT's extra
-  bytes as an unknown packet and end the session. Only [Local play](#local-play), whose host is this project's,
-  tells such games apart
-  ([#4952](https://github.com/Jstar269/nakagawa-recomp/issues/4952)).
+- **Who can join a room.** The disc ID and the group name are all that identify a room to a server, so anyone on it
+  with the same game and room name can ask for it. Nakagawa's players then keep [one rule](#same-game-in-a-room)
+  among themselves.
 - **Where it lives.**
   - **PSP services:** `sceNetAdhoc`, `sceNetAdhocctl` and `sceNetAdhocMatching` are firmware modules, so they are
     HLE (`AGENTS.md`, section 6) in `src/rt/hle_network.c`. Lone-console `sceNetAdhocctl` and the recorded
@@ -484,7 +482,7 @@ default 10000).
     for deterministic two-console selftests, and `src/core/nk_adhoc_relay_client.c/.h` implements the non-blocking
     plain-TCP `aemu_postoffice` / PPSSPP relay client (`relay-client-selftest`).
   - **Config seam & tests:** the launcher always exports `SR_ADHOC_ENABLED`, `SR_ADHOC_SERVER`,
-    `SR_ADHOC_PORT_OFFSET`, `SR_ADHOC_OFF_FILE`, `SR_LOCAL_PLAY_HOST` and `SR_LOCAL_PLAY_BUILD`
+    `SR_ADHOC_PORT_OFFSET`, `SR_ADHOC_OFF_FILE`, `SR_LOCAL_PLAY_HOST` and `SR_ADHOC_BUILD`
     (`src/core/nk_launch.c`), so an inherited value never turns Online play or Local play on: with **Online play**
     on, `1`, the server, the user's **Port offset** and the turn-off marker file; with **Local play** on, `1`, the room's address as the server,
     the default port offset `10000` and the same marker file, and on the hosting device `SR_LOCAL_PLAY_HOST` with
@@ -527,6 +525,52 @@ default 10000).
 - **Hardware evidence:** ad hoc behaviour is measured on PSP hardware (two consoles where the test needs a peer)
   before it is claimed, as for every other runtime behaviour.
 
+### Same game in a room
+
+Online play and Local play share one rule ([#4952](https://github.com/Jstar269/nakagawa-recomp/issues/4952)):
+**Nakagawa players share a room only when their build, their 60 FPS game logic and their cheats setting are the same.
+A PSP or PPSSPP player shares a room only with stock games: 60 FPS game logic and cheats off.**
+
+It is a courtesy between honest players, so that nobody plays an unfair or drifting match by accident. It is no
+protection: a changed program can send any tag, and one that sends none is taken for a PSP.
+
+- **The room tag** is 13 bytes at the end of LOGIN's 128-byte nickname field, after the name's zero byte
+  (`src/core/nk_adhoc_relay.h`): the mark `NKRT`, one byte with a bit for 60 FPS game logic and a bit for cheats, and 8
+  bytes of a SHA-256 of the package's recorded build identity (`SR_ADHOC_BUILD`: which Nakagawa source built the
+  game, not which device). The packet keeps its size, and a program that does not know the tag reads the name as
+  before. A nickname over 114 bytes is cut to make room.
+  - "Cheats on" means that at least one cheat is on for this run, or has been applied in it.
+  - A tag from before the cheats bit reads as cheats off. A bit this version does not know, and a build that is not
+    known (a game run outside a package), match nobody.
+  - A tag comes from a stranger. Its place, mark and values are checked, it is only compared, and nothing of it is
+    shown, logged, or used as a path or a format.
+- **Who gives way.** The later player. The lobby takes joins one at a time and tells a joiner of every member before it
+  sends the room's BSSID, so a member named before it was there first, and one named after it came later. Two joins at
+  once also have an order: the server's.
+  - The later player's game compares itself with every member. On a mismatch it leaves before it learns of anybody or
+    any data passes; the game is told that the join failed, as when nobody answers, and the card "Can't join the room"
+    says why, once for each reason in an ad hoc session.
+  - The players in the room go on. Their games never hear of a player who does not match.
+  - A PSP, PPSSPP or older Nakagawa does not know the rule, so it can stay in a room of 60 FPS or cheating games. Those
+    games do not see it and drop its data, and it finds nobody who answers. While it stays, a matching Nakagawa player
+    who comes after it cannot join either.
+- **Changes and reconnects.** 60 FPS game logic and cheats are fixed when a game starts, and the tag is sent with each
+  login, so a changed setting counts from the next start. A player who drops out and comes back joins again, and is then
+  the later one.
+- **Which servers pass the tag on.** Read from their public source on 2026-12-24; no server was contacted.
+  - PPSSPP's server (`Core/HLE/proAdhocServer.cpp` at `3bc60270` and v1.20.3, GPL-2.0-or-later) and the original aemu
+    server (`pspnet_adhocctl_server/user.c` of [Kethen/aemu](https://github.com/Kethen/aemu) at `f6bc457e`, PRO ONLINE,
+    GPL-3.0-or-later) copy the whole field.
+  - **aemu_postoffice's own lobby cuts it at the zero byte** (`adhocctl/server_cpp/client.cpp` of
+    [Kethen/aemu_postoffice](https://github.com/Kethen/aemu_postoffice) at `02abf18f`, `5605688f` and `d7450eea`,
+    GPL-3.0-only). Behind it every Nakagawa player looks like a PSP: stock games play together whatever their
+    build, and a game with 60 FPS game logic or cheats cannot join anybody, not even a game like itself.
+  - Which of these programs `socom.cc`, the ArenaAnywhere relays or any other listed server runs is not known. No
+    public source of an ArenaAnywhere lobby was found.
+- **An older card's answer does not count.** The Online play and Local play cards name the build ID and the two
+  settings since `multiplayer_card_version` 2 in `settings.json`. A file whose answer was given to an earlier card reads
+  as off until the player chooses **TURN ON** again.
+
 ### Local play
 
 Status: Experimental, opt-in ([#4085](https://github.com/Jstar269/nakagawa-recomp/issues/4085)), off by default
@@ -551,18 +595,9 @@ client already speaks, so the same client serves Local play and Online play.
   Every byte from a socket is hostile: a state machine per connection, bounded packet sizes, peers (16 players),
   connections, queued bytes and rates, handshake, idle and slow-reader timeouts, and no path from a packet to a
   file, a host call, guest memory or an outbound connection.
-- **One 60 FPS game logic setting and one build in a room** ([#4952](https://github.com/Jstar269/nakagawa-recomp/issues/4952)).
-  A game's login to the host carries a 13-byte room tag in the unused end of the nickname field
-  (`src/core/nk_adhoc_relay.h`): whether 60 FPS game logic runs, and 8 bytes of a SHA-256 of the package's
-  recorded build identity (`SR_LOCAL_PLAY_BUILD`: which Nakagawa source built it, not which device). The host
-  compares it with every member's when the game asks for a room. On a mismatch the game is told that the join
-  failed, as when nobody answers, a message over the game says what to set or update, and the members hear nothing.
-  The host keeps the tag to itself.
-  - A player with no tag joins as before: a PSP, PPSSPP or an older Nakagawa. So does a game whose nickname is over
-    114 bytes, which leaves no room for the tag.
-  - A build that is not known (a package that records none, or a game run outside a package) matches any build; the
-    60 FPS game logic setting is still compared.
-  - An older Nakagawa that hosts ignores the tag, so it refuses nobody.
+- **The same game for everyone.** [The rule of a room](#same-game-in-a-room) holds here too. The host also checks each
+  join against every member and refuses one that does not match, so the members hear nothing of it. It passes the room
+  tag on with the nickname, as a server does.
 - **Pauses.** The host is pumped with the game's own ad hoc threads, and its clock advances at most 250 ms a pump,
   so while the hosting game is paused the room waits and nobody is timed out for it. A joining player whose game
   stays paused longer than the idle limit (15 seconds) leaves the room, as a PSP that stops answering does.
@@ -570,8 +605,7 @@ client already speaks, so the same client serves Local play and Online play.
   protocol can join the room. The card says so.
 - **Launch.** The launcher exports `SR_LOCAL_PLAY_HOST` (`a.b.c.d/nn`) beside `SR_ADHOC_ENABLED=1` and
   `SR_ADHOC_SERVER` (that address), empty unless this launch hosts; the runtime hosts only when the two name the
-  same address. `SR_LOCAL_PLAY_BUILD` is the package's build as 16 hex digits, or `unknown`, for hosting and joining
-  launches alike, and empty for any other. `network_mode` stays `"offline"`.
+  same address. `SR_ADHOC_BUILD` is the package's build as 16 hex digits, or `unknown`, as for Online play. `network_mode` stays `"offline"`.
 - **Android 17.** For an app that targets Android 17, as the Android app does, Android blocks connections to the
   home network until the player allows Nearby devices. **TURN ON** asks for it, with one sentence why; refused,
   Local play stays on and its row says it can't connect until Nearby devices is allowed

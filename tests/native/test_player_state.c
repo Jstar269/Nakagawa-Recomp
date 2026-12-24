@@ -1107,7 +1107,7 @@ typedef struct {
     char logic_60[16];
     char acceptance_frames[16];
     char claims[1024];  /* SR_SAVES_CLAIMS, "<unset>" when the launch named none (#2744) */
-    char room_build[32]; /* SR_LOCAL_PLAY_BUILD (#4952) */
+    char room_build[32]; /* SR_ADHOC_BUILD (#4952) */
     bool marker_present;
     bool valid;
 } RepeatLaunchReport;
@@ -2394,7 +2394,7 @@ static int repeat_launch_child_mode(void) {
                            ace ? ace : "<unset>", logic_60 ? logic_60 : "<unset>",
                            acceptance_frames ? acceptance_frames : "<unset>",
                            claims && *claims ? claims : "<unset>") >= 0;
-        const char *room_build = getenv("SR_LOCAL_PLAY_BUILD");
+        const char *room_build = getenv("SR_ADHOC_BUILD");
         ok = ok && fprintf(report, "ROOM_BUILD=%s\n", room_build ? room_build : "<unset>") >= 0;
     }
     if (fclose(report) != 0) ok = 0;
@@ -27182,10 +27182,13 @@ static void test_acceptance_launch_uses_stock_package(const char *self_executabl
             assert(strcmp(app->last_error.error_code, "ENHANCEMENT_UNAVAILABLE") == 0);
         }
         app->headless_accept_presented_frames = cases[i].frames;
-        /* The first two launches play over Local play, which tells the room which Nakagawa built
-           the launched package (#4952): the stock package records it, the timing one does not. The
-           other launches tell nothing. */
+        /* The first two launches play over Local play and the third online, which tells the room
+           which Nakagawa built the launched package (#4952): the stock package records it, the
+           timing one does not. The other launches tell nothing. */
         app->settings.local_play = i < 2u;
+        app->settings.online_play = i == 2u;
+        snprintf(app->settings.online_play_consent, sizeof(app->settings.online_play_consent), "%s",
+                 app->settings.online_play_server);
         snprintf(app->settings.local_play_address, sizeof(app->settings.local_play_address), "10.0.0.7");
         snprintf(app->settings.local_play_consent, sizeof(app->settings.local_play_consent), "10.0.0.7");
         assert(player_app_launch_game(app, 0));
@@ -27207,7 +27210,7 @@ static void test_acceptance_launch_uses_stock_package(const char *self_executabl
         assert(report.valid && remove(report_path) == 0);
         assert(strcmp(report.logic_60, cases[i].timing ? "1" : "0") == 0);
         /* SHA-256 of the four recorded values one after the other, its first 16 hex digits. */
-        assert(strcmp(report.room_build, i == 0u ? "648c162914266d5d" : i == 1u ? "unknown" : "") == 0);
+        assert(strcmp(report.room_build, i == 0u || i == 2u ? "648c162914266d5d" : i == 1u ? "unknown" : "") == 0);
         assert(strcmp(report.acceptance_frames, cases[i].frames ? "3" : "<unset>") == 0);
         assert(cases[i].timing ? strncmp(report.ace, "v1;tier=ace;", 12) == 0
                                : strcmp(report.ace, "off") == 0);
@@ -33906,9 +33909,8 @@ int main(int argc, char **argv) {
         assert(cfg.online_play == false && cfg.online_play_server[0] == '\0');
         snprintf(applied.online_play_consent, sizeof(applied.online_play_consent), "%s", "socom.cc");
         applied.online_play_port_offset = 12345u;
-        cfg.local_play = true;
         player_app_apply_settings_to_session(&applied, &cfg);
-        assert(cfg.online_play == true && !cfg.local_play);
+        assert(cfg.online_play == true);
         assert(strcmp(cfg.online_play_server, "socom.cc") == 0);
         assert(cfg.online_play_port_offset == 12345u);
         applied.online_play_port_offset = 70000u;
@@ -33940,7 +33942,7 @@ int main(int argc, char **argv) {
                      "192.168.1.20/24");
             player_app_apply_settings_to_session(&applied, &cfg);
             assert(cfg.online_play && strcmp(cfg.online_play_server, "192.168.1.20") == 0);
-            assert(cfg.local_play && strcmp(cfg.local_play_host, "192.168.1.20/24") == 0);
+            assert(strcmp(cfg.local_play_host, "192.168.1.20/24") == 0);
             assert(cfg.online_play_port_offset == NK_RELAY_PORT_OFFSET);
             snprintf(applied.local_play_address, sizeof(applied.local_play_address), "%s",
                      "10.0.0.7");
@@ -33948,7 +33950,7 @@ int main(int argc, char **argv) {
                      "10.0.0.7");
             player_app_apply_settings_to_session(&applied, &cfg);
             assert(cfg.online_play && strcmp(cfg.online_play_server, "10.0.0.7") == 0);
-            assert(cfg.local_play && cfg.local_play_host[0] == '\0'); /* joining: nothing listens */
+            assert(cfg.local_play_host[0] == '\0'); /* joining: nothing listens */
             /* An address Local play refuses never reaches the game, consented or not. */
             static const char *const refused[] = {"8.8.8.8", "127.0.0.1", "127.0.0.1/8",
                                                   "192.168.1.0/24", "192.168.1.255/24",
@@ -38258,6 +38260,35 @@ int main(int argc, char **argv) {
         assert(strcmp(s_app2->settings.online_play_consent, "127.0.0.1:27312,27313") == 0);
         assert(s_app2->settings.online_play_port_offset == 12345u);
         assert(s_app2->settings.network_mode == NK_NETWORK_MODE_OFFLINE);
+        /* An answer to a card that did not name all that is sent now does not count (#4952): the
+           same file without the card's number, or with an older one, reads as off. */
+        {
+            char *answered = read_text_file(test_settings_path);
+            char *line = answered ? strstr(answered, "\"multiplayer_card_version\": 2") : NULL;
+            assert(line != NULL);
+            line[strlen("\"multiplayer_card_version\": ")] = '1';
+            write_text_file(test_settings_path, answered);
+            player_app_init(s_app2);
+            assert(player_app_load_settings(s_app2, test_settings_path) == NK_OK);
+            assert(!s_app2->settings.online_play && s_app2->settings.online_play_consent[0] == '\0');
+            memcpy(line, "\"a_number_nobody_reads___", 25u);
+            write_text_file(test_settings_path, answered);
+            player_app_init(s_app2);
+            assert(player_app_load_settings(s_app2, test_settings_path) == NK_OK);
+            assert(!s_app2->settings.online_play && s_app2->settings.online_play_consent[0] == '\0');
+            assert(strcmp(s_app2->settings.online_play_server, "127.0.0.1:27312,27313") == 0);
+            free(answered);
+            write_text_file(test_settings_path,
+                            "{\"schema_version\": 2, \"local_play\": true, "
+                            "\"local_play_address\": \"192.168.1.20\", "
+                            "\"local_play_consent\": \"192.168.1.20\"}");
+            player_app_init(s_app2);
+            assert(player_app_load_settings(s_app2, test_settings_path) == NK_OK);
+            assert(!s_app2->settings.local_play && s_app2->settings.local_play_consent[0] == '\0');
+            assert(player_app_open_online_play_card(s_app2, "127.0.0.1:27312,27313"));
+            s_app2->settings_path[0] = '\0';
+            assert(player_app_online_play_turn_on(s_app2));
+        }
         /* Turning it off forgets the answer: on again needs the card again. */
         s_app2->settings_path[0] = '\0';
         player_app_set_online_play(s_app2, false);
@@ -38274,7 +38305,7 @@ int main(int argc, char **argv) {
         /* On for a server the card never named (a file from before the card, or one edited by
            hand) reads as off; a port offset out of range reads as the default. */
         write_text_file(test_settings_path,
-                        "{\"schema_version\": 2, \"online_play\": true, "
+                        "{\"schema_version\": 2, \"multiplayer_card_version\": 2, \"online_play\": true, "
                         "\"online_play_server\": \"socom.cc\", "
                         "\"online_play_port_offset\": 70000}");
         player_app_init(s_app2);
@@ -38282,7 +38313,7 @@ int main(int argc, char **argv) {
         assert(!s_app2->settings.online_play && s_app2->settings.online_play_consent[0] == '\0');
         assert(s_app2->settings.online_play_port_offset == NK_RELAY_PORT_OFFSET);
         write_text_file(test_settings_path,
-                        "{\"schema_version\": 2, \"online_play\": true, "
+                        "{\"schema_version\": 2, \"multiplayer_card_version\": 2, \"online_play\": true, "
                         "\"online_play_server\": \"socom.cc\", "
                         "\"online_play_consent\": \"relay.arenaanywhere.site\", "
                         "\"online_play_port_offset\": \"10000\"}");
@@ -38412,14 +38443,14 @@ int main(int argc, char **argv) {
                address, or with Online play on too, reads as off. */
             {
                 static const char *const files[] = {
-                    "{\"schema_version\": 2, \"local_play\": true, "
+                    "{\"schema_version\": 2, \"multiplayer_card_version\": 2, \"local_play\": true, "
                     "\"local_play_address\": \"192.168.1.20\"}",
-                    "{\"schema_version\": 2, \"local_play\": true, "
+                    "{\"schema_version\": 2, \"multiplayer_card_version\": 2, \"local_play\": true, "
                     "\"local_play_address\": \"192.168.1.20\", "
                     "\"local_play_consent\": \"192.168.1.21\"}",
-                    "{\"schema_version\": 2, \"local_play\": true, "
+                    "{\"schema_version\": 2, \"multiplayer_card_version\": 2, \"local_play\": true, "
                     "\"local_play_address\": \"8.8.8.8\", \"local_play_consent\": \"8.8.8.8\"}",
-                    "{\"schema_version\": 2, \"local_play\": true, "
+                    "{\"schema_version\": 2, \"multiplayer_card_version\": 2, \"local_play\": true, "
                     "\"local_play_address\": \"192.168.1.20\", "
                     "\"local_play_consent\": \"192.168.1.20\", \"online_play\": true, "
                     "\"online_play_server\": \"socom.cc\", \"online_play_consent\": \"socom.cc\"}"};

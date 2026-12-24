@@ -27,9 +27,23 @@ typedef struct NkAdhocRelayConfig {
 NkAdhocRelayClient *nk_relay_client_create(const NkAdhocRelayConfig *cfg);
 void nk_relay_client_destroy(NkAdhocRelayClient *client);
 
-/* Local play only (#4952): every later login also tells the host this game's room tag, and a join
- * the host refuses for it arrives as a CONNECT_BSSID event with `refused` set. Without this call,
- * or with NULL, the login carries no tag, as Online play's never does. */
+/* One 60 FPS setting, one cheats setting and one build in a room (#4952). After this call, made
+ * while logged out, each login carries this game's room tag, and the client keeps the rule, which
+ * needs nothing from the server but the order in which it already answers:
+ *  - The later player checks. The lobby takes joins one after another and tells a joiner of every
+ *    member before it sends the group's BSSID, so a CONNECT before our BSSID names a player who was
+ *    there first, and one after it names a player who came later. Two joins at once have an order
+ *    too: the server's.
+ *  - A member we do not match: the client leaves before it hands out anything of the room. The
+ *    game's event is one CONNECT_BSSID with `refused` set, and no member.
+ *  - A newcomer who does not match us leaves by the same rule, and the caller never hears of it. A
+ *    PSP or PPSSPP does not know the rule and may stay: it is kept out of our view for as long.
+ *  - Nothing passes meanwhile: datagrams wait until the join is decided, and those to and from a
+ *    player kept out are dropped, as are its stream connects.
+ *  - The tag is the login's, so a change counts from the next login. A player who comes back joins
+ *    again and is then the later one.
+ * A Local play host that refuses a join by itself (nk_adhoc_lan_host.h) reads the same way. Without
+ * this call, or with NULL, the login carries no tag and nothing is checked. */
 void nk_relay_client_set_room_tag(NkAdhocRelayClient *client, const NkRoomTag *tag);
 
 NkAdhocTransport *nk_relay_client_transport(NkAdhocRelayClient *client);

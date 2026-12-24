@@ -31,8 +31,9 @@
  *     two live players alike) where PPSSPP sends the client's IP address, which several consoles
  *     on one device share.
  *   - A nickname and a group name are sent on with the bytes after their first zero byte zeroed.
- *   - A login may carry a room tag (nk_adhoc_relay.h; #4952), which goes to no other player. A join
- *     whose tag does not match a member's gets a refusal in place of the group's BSSID, and one
+ *     A room tag there (nk_adhoc_relay.h; #4952) goes on with the name, so each player's game can
+ *     compare it as it does online.
+ *   - A join that does not match a member gets a refusal in place of the group's BSSID, and one
  *     leave after it is ignored (the client may have given the join up before it read the answer).
  *   - CHAT is read and dropped: the project's client shows no chat, so the host relays none.
  *   - The idle timeout runs on the host's own clock, which advances at most LAN_HOST_CLOCK_STEP_MS
@@ -667,9 +668,9 @@ static bool bssid_number_in_use(const NkLanHost *h, uint32_t low) {
  * player gets the refusal and the group is left as it is. */
 static bool room_tag_ok(NkLanHost *h, Player *p, const Group *g, uint64_t now) {
     NkRoomMismatch why = NK_ROOM_MATCH;
-    for (unsigned i = 0u; i < g->count && p->has_tag && why == NK_ROOM_MATCH; i++) {
+    for (unsigned i = 0u; i < g->count && why == NK_ROOM_MATCH; i++) {
         const Player *member = &h->players[g->members[i]];
-        if (member->has_tag) why = nk_room_tag_compare(&p->tag, &member->tag);
+        why = nk_room_tag_compare(p->has_tag ? &p->tag : NULL, member->has_tag ? &member->tag : NULL);
     }
     if (why == NK_ROOM_MATCH) return true;
     uint8_t pkt[NK_LOBBY_S2C_CONNECT_BSSID_SIZE];
@@ -678,8 +679,12 @@ static bool room_tag_ok(NkLanHost *h, Player *p, const Group *g, uint64_t now) {
     p->join_refused = true;
     if (h->st.joins_refused++ < LAN_HOST_LOG_PER_REASON)
         host_log(h, "Local play host: a player's join was refused: %s",
-                 why == NK_ROOM_OTHER_MODE ? "its 60 FPS game logic is not set as the room's"
-                                           : "its game comes from another Nakagawa build");
+                 why == NK_ROOM_OTHER_MODE     ? "its 60 FPS game logic is not set as the room's"
+                 : why == NK_ROOM_OTHER_BUILD  ? "its game comes from another Nakagawa build"
+                 : why == NK_ROOM_CHEATS_HERE  ? "it has cheats on"
+                 : why == NK_ROOM_CHEATS_THERE ? "the room has cheats on"
+                                               : "a PSP or PPSSPP and a game with 60 FPS game logic or "
+                                                 "cheats cannot share a room");
     return false;
 }
 
@@ -812,7 +817,8 @@ static void host_login(NkLanHost *h, int pi, const uint8_t *pkt) {
     memset(p->name, 0, sizeof p->name);
     for (unsigned i = 0u; i < NK_RELAY_NICKNAME_LEN && name[i]; i++) p->name[i] = name[i];
     memcpy(p->product, product, sizeof p->product);
-    p->has_tag = nk_lobby_login_get_tag(pkt, &p->tag);
+    p->has_tag = nk_room_tag_get(name, &p->tag);
+    if (p->has_tag) nk_room_tag_put(p->name, &p->tag);
     p->join_refused = false;
     p->group = -1;
     p->id = new_player_id(h);

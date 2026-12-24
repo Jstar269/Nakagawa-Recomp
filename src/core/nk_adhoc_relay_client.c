@@ -27,7 +27,9 @@
  *     its own Winsock reference and a destroyed client's pending lookup runs on detached.
  *   - 2026-11-20: a PDP socket whose queue is full leaves the rest of its stream unread instead
  *     of dropping datagrams; nk_relay_client_is_shut_down.
- *   - 2026-12-23: Local play's room tag in the login, and a join refused for it (#4952).
+ *   - 2026-12-23: the room tag in the login, and a join refused for it (#4952).
+ *   - 2026-12-24: the client compares the room tags itself, leaves a room it does not match and
+ *     keeps out later players who do not match (#4952).
  */
 
 #ifndef _WIN32
@@ -143,6 +145,10 @@ static unsigned relay_counter_read(RelayCounter *c) {
 #define NK_RELAY_PTP_BACKLOG 8u
 #define NK_RELAY_PING_INTERVAL_MS UINT64_C(5000)
 #define NK_RELAY_MAX_ADDRS 8u
+/* Members of one room held back while its join is decided. Half the event queue, so the held never
+ * fill it: what the caller takes makes room, and the BSSID that ends the wait can be read. */
+#define NK_RELAY_MAX_HELD (NK_NET_EVENT_QUEUE / 2u)
+#define NK_RELAY_MAX_KEPT_OUT 16u
 
 /* The addresses a server name resolved to, in resolver order, each with the lobby and data
  * ports. The lobby tries them in turn until one connects (a name with AAAA and A records on a
@@ -235,12 +241,22 @@ struct NkAdhocRelayClient {
     char product[NK_RELAY_PRODUCT_LEN + 1u];
     bool has_room_tag;
     NkRoomTag room_tag;
+    /* The room rule (nk_relay_client_set_room_tag). */
+    unsigned joins_open;      /* joins sent that the lobby has not answered with a BSSID */
+    bool wants_room;          /* the last join was not followed by a leave */
+    bool refused;             /* that join was refused: no room, and no traffic, until the next */
+    bool left_by_rule;        /* the client sent the leave itself: the caller's is not sent again */
+    NkRoomMismatch mismatch;  /* the first member of the room being joined that does not match */
+    struct { uint8_t mac[NK_RELAY_MAC_LEN]; uint32_t peer_id; } kept_out[NK_RELAY_MAX_KEPT_OUT];
+    unsigned kept_out_count;
+    unsigned kept_out_logged;
 
     TcpChan lobby;
     uint64_t last_lobby_tx_ms;
     NkLobbyEvent events[NK_NET_EVENT_QUEUE];
     unsigned ev_head;
     unsigned ev_count;
+    unsigned ev_held; /* the newest of ev_count: members of a room whose join is not decided */
     uint32_t ev_dropped;
 
     RelayPdpSocket pdp[NK_NET_PDP_SOCKETS];
@@ -673,6 +689,82 @@ static void queue_lobby_event(NkAdhocRelayClient *c, const NkLobbyEvent *ev) {
     c->ev_count++;
 }
 
+/* ---- the room rule (#4952, this project's own; nk_adhoc_relay_client.h) ---- */
+
+/* The game asked for a room and is neither in it nor refused. */
+static bool room_undecided(const NkAdhocRelayClient *c) {
+    return c->has_room_tag && c->wants_room && !c->refused && c->joins_open > 0u;
+}
+
+/* What the lobby sends now answers that join, and not one the game gave up before it: those answers
+ * come first. */
+static bool room_answering(const NkAdhocRelayClient *c) {
+    return room_undecided(c) && c->joins_open == 1u;
+}
+
+static void room_reset(NkAdhocRelayClient *c) {
+    c->wants_room = false;
+    c->refused = false;
+    c->left_by_rule = false;
+    c->mismatch = NK_ROOM_MATCH;
+    c->kept_out_count = 0u;
+    c->ev_held = 0u; /* held events are the caller's again */
+}
+
+static void kept_out_drop(NkAdhocRelayClient *c, unsigned i) {
+    c->kept_out[i] = c->kept_out[--c->kept_out_count];
+}
+
+/* Whether traffic with this player is dropped. A MAC is compared as the HLE layer does (is_mac_match):
+ * without its first byte, which some games change. */
+static bool room_keeps_out(const NkAdhocRelayClient *c, const uint8_t mac[NK_RELAY_MAC_LEN]) {
+    if (!c->has_room_tag) return false;
+    if (c->refused) return true;
+    for (unsigned i = 0u; i < c->kept_out_count; i++)
+        if (memcmp(c->kept_out[i].mac + 1, mac + 1, NK_RELAY_MAC_LEN - 1u) == 0) return true;
+    return false;
+}
+
+/* A CONNECT or DISCONNECT under the rule. False when the caller must not get the event. */
+static bool room_admits(NkAdhocRelayClient *c, const NkLobbyEvent *ev) {
+    if (!c->has_room_tag || (ev->kind != NK_LOBBY_CONNECT && ev->kind != NK_LOBBY_DISCONNECT)) return true;
+    if (c->refused) return false; /* sent before the lobby read our leave */
+    if (ev->kind == NK_LOBBY_DISCONNECT) {
+        /* Several players may share one peer id (a PPSSPP server sends the player's IP address), so
+         * a leave is a kept-out player's first: that one is on its way out. */
+        for (unsigned i = 0u; i < c->kept_out_count; i++) {
+            if (c->kept_out[i].peer_id != ev->peer_id) continue;
+            kept_out_drop(c, i);
+            return false;
+        }
+        return true;
+    }
+    if (memcmp(ev->mac, c->mac, NK_RELAY_MAC_LEN) == 0) return true;
+    const NkRoomTag *const theirs = ev->has_tag ? &ev->tag : NULL;
+    if (room_answering(c)) {
+        if (c->mismatch == NK_ROOM_MATCH) c->mismatch = nk_room_tag_compare(&c->room_tag, theirs);
+        return true;
+    }
+    if (!c->in_group) return true;
+    /* A newcomer, seen as it sees us. */
+    const NkRoomMismatch why = nk_room_tag_compare(theirs, &c->room_tag);
+    for (unsigned i = 0u; i < c->kept_out_count; i++) {
+        if (memcmp(c->kept_out[i].mac, ev->mac, NK_RELAY_MAC_LEN) != 0) continue;
+        kept_out_drop(c, i);
+        break;
+    }
+    if (why == NK_ROOM_MATCH) return true;
+    if (c->kept_out_count == NK_RELAY_MAX_KEPT_OUT) kept_out_drop(c, 0u);
+    memcpy(c->kept_out[c->kept_out_count].mac, ev->mac, NK_RELAY_MAC_LEN);
+    c->kept_out[c->kept_out_count++].peer_id = ev->peer_id;
+    if (c->kept_out_logged++ < 4u)
+        fprintf(stderr, "ad hoc relay client: a later player's game does not match this one (reason %d), "
+                        "so this game does not see that player\n", (int)why);
+    return false;
+}
+
+static void room_answered(NkAdhocRelayClient *c, NkLobbyEvent *ev);
+
 static void free_pdp_queue(RelayPdpSocket *s) {
     for (unsigned i = 0u; i < s->count; i++) {
         PdpDatagram *d = &s->queue[(s->head + i) % NK_NET_PDP_QUEUE];
@@ -846,12 +938,17 @@ static void parse_lobby_rx(NkAdhocRelayClient *c) {
             break;
         }
         chan_consume_rx(&c->lobby, (size_t)used);
-        if (ev.kind == NK_LOBBY_CONNECT_BSSID) {
-            if (c->has_room_tag) ev.refused = nk_lobby_refusal_reason(ev.bssid);
-            if (ev.refused == NK_ROOM_MATCH) c->in_group = 1;
-        }
+        if (ev.kind == NK_LOBBY_CONNECT_BSSID) room_answered(c, &ev);
         if (ev.kind == NK_LOBBY_SCAN_COMPLETE) c->scanning = 0;
-        if (ev.kind != NK_LOBBY_CHAT) queue_lobby_event(c, &ev);
+        if (ev.kind == NK_LOBBY_CHAT || !room_admits(c, &ev)) continue;
+        /* Once one member is held, what follows it is too, so the order stays. */
+        const bool hold = room_answering(c) && (ev.kind == NK_LOBBY_CONNECT || c->ev_held > 0u);
+        if (hold && c->ev_held == NK_RELAY_MAX_HELD) {
+            c->ev_dropped++;
+            continue;
+        }
+        queue_lobby_event(c, &ev);
+        if (hold) c->ev_held++;
     }
 }
 
@@ -943,6 +1040,8 @@ static bool open_data_chan(NkAdhocRelayClient *c, TcpChan *ch, NkRelayInit type,
  * delivered. A frame that does not parse, or one there is no memory to copy, ends the stream by
  * name (last error), and pdp_recv then answers NK_NET_DEAD. */
 static void parse_pdp_rx(NkAdhocRelayClient *c, RelayPdpSocket *s) {
+    /* A member may write as soon as it hears of us, before we know whether we stay. */
+    if (room_undecided(c)) return;
     while (!s->chan.dead && s->chan.rx_len >= NK_RELAY_PDP_HEADER_SIZE &&
            s->count < NK_NET_PDP_QUEUE) {
         uint8_t src_mac[NK_RELAY_MAC_LEN];
@@ -955,6 +1054,10 @@ static void parse_pdp_rx(NkAdhocRelayClient *c, RelayPdpSocket *s) {
         }
         const size_t total = NK_RELAY_PDP_HEADER_SIZE + (size_t)plen;
         if (s->chan.rx_len < total) break;
+        if (room_keeps_out(c, src_mac)) {
+            chan_consume_rx(&s->chan, total);
+            continue;
+        }
         const uint16_t app_port = nk_relay_port_in(wire_port, c->port_offset);
         uint8_t *copy = plen ? malloc(plen) : NULL;
         if (plen && !copy) {
@@ -1003,12 +1106,16 @@ static void pump_ptp_socket(NkAdhocRelayClient *c, int idx) {
     chan_pump_rx(&ps->chan);
 
     if (ps->state == PTP_STATE_LISTEN) {
-        while (ps->chan.rx_len >= NK_RELAY_PTP_CONNECT_SIZE) {
+        while (ps->chan.rx_len >= NK_RELAY_PTP_CONNECT_SIZE && !room_undecided(c)) {
             const unsigned inflight = ps->pending_count + count_accepting_for(c, idx);
             if ((int)inflight >= ps->max_backlog) break;
             uint8_t peer_mac[NK_RELAY_MAC_LEN];
             uint16_t wire_pport = 0u;
             if (!nk_relay_parse_ptp_connect(ps->chan.rx, peer_mac, &wire_pport)) break;
+            if (room_keeps_out(c, peer_mac)) {
+                chan_consume_rx(&ps->chan, NK_RELAY_PTP_CONNECT_SIZE);
+                continue;
+            }
             const int child_idx = alloc_ptp_slot(c);
             if (child_idx < 0) break;
             chan_consume_rx(&ps->chan, NK_RELAY_PTP_CONNECT_SIZE);
@@ -1088,9 +1195,7 @@ static int rc_login(NkAdhocTransport *t, const uint8_t mac[NK_RELAY_MAC_LEN], co
     if (!c || !mac || !nickname || !product) return NK_NET_BAD_ARG;
     uint8_t frame[NK_LOBBY_LOGIN_SIZE];
     if (nk_lobby_login(frame, mac, nickname, product) != NK_LOBBY_LOGIN_SIZE) return NK_NET_BAD_ARG;
-    if (c->has_room_tag && !nk_lobby_login_put_tag(frame, &c->room_tag))
-        fprintf(stderr, "ad hoc relay client: the nickname leaves no room for Local play's room tag, so "
-                        "the host cannot compare this game with the room's\n");
+    if (c->has_room_tag) nk_room_tag_put(frame + 1u + NK_RELAY_MAC_LEN, &c->room_tag);
     /* A client that was shut down stays down: its reason stays the last error. */
     if (c->shut_down) return NK_NET_DEAD;
 
@@ -1142,6 +1247,8 @@ static int rc_login(NkAdhocTransport *t, const uint8_t mac[NK_RELAY_MAC_LEN], co
     c->ev_head = 0u;
     c->ev_count = 0u;
     c->ev_dropped = 0u;
+    room_reset(c);
+    c->joins_open = 0u;
     c->last_lobby_tx_ms = monotonic_ms();
     rc_pump(t);
     return NK_NET_OK;
@@ -1158,6 +1265,34 @@ static int queue_lobby_cmd(NkAdhocRelayClient *c, const uint8_t *bytes, size_t n
     chan_flush_tx(&c->lobby);
     lobby_fall_back(c);
     return NK_NET_OK;
+}
+
+/* A BSSID: the end of the lobby's answer to the oldest open join, all its members already read. For
+ * the join the game waits for, the room rule decides here. */
+static void room_answered(NkAdhocRelayClient *c, NkLobbyEvent *ev) {
+    const bool current = room_answering(c);
+    if (c->joins_open > 0u) c->joins_open--;
+    if (!current) {
+        /* No tag, or the answer to a join the game gave up. */
+        if (!c->has_room_tag) c->in_group = 1;
+        return;
+    }
+    ev->refused = nk_lobby_refusal_reason(ev->bssid); /* a Local play host's own answer */
+    if (ev->refused == NK_ROOM_MATCH && c->mismatch != NK_ROOM_MATCH) {
+        uint8_t leave[NK_LOBBY_BARE_SIZE];
+        ev->refused = c->mismatch;
+        (void)nk_lobby_bare(leave, NK_LOBBY_DISCONNECT);
+        c->left_by_rule = true;
+        /* Closing the connection leaves the room too. */
+        if (queue_lobby_cmd(c, leave, sizeof leave) != NK_NET_OK) c->lobby.dead = 1;
+    }
+    if (ev->refused == NK_ROOM_MATCH) {
+        c->in_group = 1;
+    } else {
+        c->refused = true;
+        c->ev_count -= c->ev_held;
+    }
+    c->ev_held = 0u;
 }
 
 static int rc_logout(NkAdhocTransport *t) {
@@ -1187,7 +1322,12 @@ static int rc_connect(NkAdhocTransport *t, const uint8_t group[NK_RELAY_GROUP_LE
     uint8_t frame[NK_LOBBY_CONNECT_SIZE];
     if (nk_lobby_connect(frame, group) != NK_LOBBY_CONNECT_SIZE) return NK_NET_BAD_ARG;
     const int rc = queue_lobby_cmd(c, frame, sizeof(frame));
-    if (rc == NK_NET_OK) c->scanning = 0;
+    if (rc == NK_NET_OK) {
+        c->scanning = 0;
+        room_reset(c);
+        c->wants_room = true;
+        c->joins_open++;
+    }
     return rc;
 }
 
@@ -1195,7 +1335,14 @@ static int rc_disconnect(NkAdhocTransport *t) {
     NkAdhocRelayClient *c = as_client(t);
     uint8_t frame[NK_LOBBY_BARE_SIZE];
     if (nk_lobby_bare(frame, NK_LOBBY_DISCONNECT) != NK_LOBBY_BARE_SIZE) return NK_NET_BAD_ARG;
+    if (c->left_by_rule) {
+        /* Out already, which the caller had not read yet: PPSSPP's server logs out a client that
+         * leaves twice. The refusal stands until the next join. */
+        c->left_by_rule = false;
+        return NK_NET_OK;
+    }
     const int rc = queue_lobby_cmd(c, frame, sizeof(frame));
+    if (!c->refused) room_reset(c);
     c->in_group = 0;
     c->scanning = 0;
     return rc;
@@ -1215,8 +1362,8 @@ static size_t rc_take_events(NkAdhocTransport *t, NkLobbyEvent *out, size_t max)
     rc_pump(t);
     size_t n = 0u;
     while (out && n < max) {
-        if (!c->ev_count) parse_lobby_rx(c);
-        if (!c->ev_count) break;
+        if (c->ev_count == c->ev_held) parse_lobby_rx(c);
+        if (c->ev_count == c->ev_held) break;
         out[n++] = c->events[c->ev_head];
         c->ev_head = (c->ev_head + 1u) % NK_NET_EVENT_QUEUE;
         c->ev_count--;
@@ -1266,6 +1413,8 @@ static int rc_pdp_send(NkAdhocTransport *t, int handle, const uint8_t mac[NK_REL
     const uint16_t wire_port = nk_relay_port_out(port, c->port_offset);
     if (nk_relay_pdp_header(hdr, mac, wire_port, len) != NK_RELAY_PDP_HEADER_SIZE)
         return NK_NET_TOO_BIG;
+    /* To a player kept out it is lost, as a datagram to nobody is. */
+    if (room_keeps_out(c, mac)) return NK_NET_OK;
     if (s->chan.tx_len + sizeof(hdr) + (size_t)len > NK_RELAY_CHAN_MAX_BUF) return NK_NET_AGAIN;
     if (!buf_append(&s->chan.tx, &s->chan.tx_len, &s->chan.tx_cap, hdr, sizeof(hdr),
                     NK_RELAY_CHAN_MAX_BUF) ||
@@ -1379,6 +1528,7 @@ static int rc_ptp_open(NkAdhocTransport *t, uint16_t sport, const uint8_t dst[NK
     if (sport == 0u) sport = pick_ptp_port(c);
     if (sport == 0u) return NK_NET_NO_SLOT;
     if (ptp_stream_taken(c, sport, dst, dport)) return NK_NET_PORT_IN_USE;
+    if (room_keeps_out(c, dst)) return NK_NET_CONNECTION_REFUSED;
     const int slot = alloc_ptp_slot(c);
     if (slot < 0) return slot;
     RelayPtpSocket *ps = &c->ptp[slot];

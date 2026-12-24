@@ -16506,6 +16506,152 @@ static void test_adhoc_d4_ptp_open_connect_regression(void) {
 #endif
 }
 
+/* ---- #4952 the room rule, as a game and its player meet it ---- */
+static AdhP2MiniRelay *s_fair_srv;
+static int s_fair_done;
+/* The cheat fixture, defined with the cheats tests below. */
+static int cheats_file_write(char *path, size_t capacity, const char *name, const char *text);
+static void cheats_start(const char *on, const char *path);
+static void cheats_end(const char *path);
+
+static int fair_step(CpuState *cpu, NkAdhocTransport *tp) {
+    NkLobbyEvent ev[8];
+    int in = 0;
+    const size_t n = tp->ops->take_events(tp, ev, 8u);
+    for (size_t i = 0u; i < n; i++) in |= ev[i].kind == NK_LOBBY_CONNECT_BSSID && ev[i].refused == NK_ROOM_MATCH;
+    cpu->r[4] = 2000u;
+    (void)sr_syscall(cpu, NID_SCE_KERNEL_DELAY_THREAD);
+#ifdef _WIN32
+    Sleep(1u);
+#else
+    adh_p2_usleep(1000);
+#endif
+    return in;
+}
+
+/* Online play against a relay that is no Nakagawa: another player has the room, then this game asks
+ * for it. The game gets the event of a join, or of one nobody answered; the player gets the reason. */
+static void fair_main_fn(CpuState *cpu) {
+    static const NkRoomTag stock = {NK_ROOM_MODE_STOCK, {0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef}};
+    static const NkRoomTag sixty = {NK_ROOM_MODE_60FPS, {0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef}};
+    static const NkRoomTag cheat = {NK_ROOM_MODE_CHEATS, {0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef}};
+    static const struct {
+        const NkRoomTag *other;
+        const char *build;
+        int timing, cheats;
+        const char *says; /* NULL: they play */
+    } cases[] = {
+        {&stock, "0123456789abcdef", 0, 0, NULL},
+        {&sixty, "0123456789abcdef", 1, 0, NULL},
+        {&cheat, "0123456789abcdef", 0, 1, NULL},
+        {NULL, "0123456789abcdef", 0, 0, NULL},
+        {&stock, "0123456789abcdef", 1, 0, "Set 60 FPS the same on every device."},
+        {&stock, "0123456789abcdef", 0, 1, "Turn cheats off to play online."},
+        {&cheat, "0123456789abcdef", 0, 0, "Players in this room have cheats on, and yours are off."},
+        {&stock, "fedcba9876543210", 0, 0, "Update Nakagawa on every device and rebuild the game."},
+        {&stock, NULL, 0, 0, "Update Nakagawa on every device and rebuild the game."},
+        {NULL, "0123456789abcdef", 1, 0, "Turn 60 FPS and cheats off to play with a PSP or PPSSPP."},
+        {NULL, "0123456789abcdef", 0, 1, "Turn 60 FPS and cheats off to play with a PSP or PPSSPP."},
+    };
+    static const uint8_t peer_mac[6] = {0x02u, 0x33u, 0x44u, 0x55u, 0x66u, 0x78u};
+    static const uint8_t grp[8] = {'F', 'A', 'I', 'R', 'R', 'O', 'O', 'M'};
+    const char product[9] = {'T', 'E', 'S', 'T', '0', '0', '0', '0', '4'};
+    char msg[360], cheat_path[MAX_PATH];
+    expect(net_call(ADH_NID_NET_INIT, 0x20000u, 0x20u, 0x1000u, 0x20u, 0x1000u) == 0u, "fair: sceNetInit");
+    for (size_t c = 0u; c < sizeof(cases) / sizeof(cases[0]); c++) {
+        NkAdhocRelayConfig pcfg = {"127.0.0.1", s_fair_srv->lobby_port, s_fair_srv->data_port, 0u};
+        NkAdhocRelayClient *peer = nk_relay_client_create(&pcfg);
+        NkAdhocTransport *tp = nk_relay_client_transport(peer);
+        nk_relay_client_set_room_tag(peer, cases[c].other);
+        int peer_in = 0;
+        expect(tp->ops->login(tp, peer_mac, "Other", "TEST00004") == NK_NET_OK && tp->ops->connect(tp, grp) == NK_NET_OK,
+               "fair: the other player asks for the room");
+        for (int w = 0; w < 2000 && !peer_in; w++) peer_in = fair_step(cpu, tp);
+        expect(peer_in, "fair: the other player has the room");
+
+        const unsigned toasts = s_test_toasts;
+        for (uint32_t i = 0u; i < 4u; i++) MEM_W8(ADH_ID + i, 0u);
+        for (uint32_t i = 0u; i < 9u; i++) MEM_W8(ADH_ID + 4u + i, (uint8_t)product[i]);
+        hle_test_setenv("SR_ADHOC_BUILD", cases[c].build);
+        g_timing_package_on = cases[c].timing;
+        cheat_path[0] = '\0';
+        if (cases[c].cheats) {
+            expect(cheats_file_write(cheat_path, sizeof(cheat_path), "fair", "_S TEST-00001\n_G G\n_C1 On\n"
+                                     "_L 0x00000100 0x00000001\n"), "fair: the cheat file is written");
+            cheats_start("1", cheat_path);
+        }
+        s_adh_events = 0u;
+        expect(adh_init(0x2000u, 0x30u, ADH_ID) == 0u && adh(ADH_NID_ADD_HANDLER, ADH_HANDLER, 0u, 0u) == 0u,
+               "fair: AdhocctlInit and AddHandler return 0");
+        if (cases[c].cheats) cheats_end(cheat_path); /* the login has read them */
+        expect(adh(ADH_NID_CONNECT, adh_name(0, "FAIRROOM"), 0u, 0u) == 0u, "fair: Connect returns 0");
+        for (int w = 0; w < 2000 && s_adh_events == 0u; w++) (void)fair_step(cpu, tp);
+        const int joined = s_adh_events >= 1u && ADH_AT(0).event == 1 && ADH_AT(0).error == 0u && adh_state() == 1u;
+        const int refused = s_adh_events >= 1u && ADH_AT(0).event == 0 && ADH_AT(0).error == 0x80410b05u && adh_state() == 0u;
+        snprintf(msg, sizeof(msg), "fair case %u: the game %s (state=%u events=%u)", (unsigned)c,
+                 cases[c].says ? "is told that the join failed" : "is in the room", adh_state(), s_adh_events);
+        expect(cases[c].says ? refused : joined, msg);
+        MEM_W32(ADH_P2_LEN, 512u);
+        const uint32_t peers = adh(0xe162cb14u /* GetPeerList */, ADH_P2_LEN, ADH_P2_BUF, 0u);
+        expect(cases[c].says ? peers == 0x80410682u || MEM_R32(ADH_P2_LEN) == 0u
+                             : peers == 0u && MEM_R32(ADH_P2_LEN) == 152u,
+               "fair: the other player is listed only in the room");
+        snprintf(msg, sizeof(msg), "fair case %u: the player reads \"%s\"", (unsigned)c, s_test_toast_text);
+        expect(cases[c].says ? s_test_toasts == toasts + 1u && strcmp(s_test_toast_head, "Can't join the room") == 0 &&
+                                   strcmp(s_test_toast_text, cases[c].says) == 0
+                             : s_test_toasts == toasts, msg);
+        expect(adh(ADH_NID_TERM, 0u, 0u, 0u) == 0u, "fair: AdhocctlTerm returns 0");
+        nk_relay_client_destroy(peer);
+        for (int w = 0; w < 50; w++) {
+            cpu->r[4] = 2000u;
+            (void)sr_syscall(cpu, NID_SCE_KERNEL_DELAY_THREAD);
+#ifdef _WIN32
+            Sleep(1u);
+#else
+            adh_p2_usleep(1000);
+#endif
+        }
+    }
+    g_timing_package_on = 0;
+    (void)net_call(ADH_NID_NET_TERM, 0u, 0u, 0u, 0u, 0u);
+    s_fair_done = 1;
+}
+
+static void test_adhoc_room_rule(void) {
+#ifdef _WIN32
+    WSADATA wsa;
+    expect(WSAStartup(MAKEWORD(2, 2), &wsa) == 0, "fair: WSAStartup");
+#endif
+    static AdhP2MiniRelay srv;
+    expect(mr_start(&srv), "fair: mini relay started");
+    if (srv.running) {
+        char srv_spec[64];
+        char *build = hle_test_env_save("SR_ADHOC_BUILD");
+        snprintf(srv_spec, sizeof(srv_spec), "127.0.0.1:%u,%u", (unsigned)srv.lobby_port, (unsigned)srv.data_port);
+        s_fair_srv = &srv;
+        s_fair_done = 0;
+        const uint32_t loaded_end = adh_fixture_begin();
+        hle_test_setenv("SR_ADHOC_ENABLED", "1");
+        hle_test_setenv("SR_ADHOC_SERVER", srv_spec);
+        hle_test_setenv("SR_ADHOC_PORT_OFFSET", "0");
+        hle_net_reset();
+        adh_run(ADH_P2_MAIN, fair_main_fn);
+        expect(s_fair_done == 1, "fair: every case ran");
+        expect(srv.kicked == 0, "fair: no game left a room twice");
+        hle_net_reset();
+        hle_test_setenv("SR_ADHOC_ENABLED", NULL);
+        hle_test_setenv("SR_ADHOC_SERVER", NULL);
+        hle_test_setenv("SR_ADHOC_PORT_OFFSET", NULL);
+        hle_test_env_restore("SR_ADHOC_BUILD", build);
+        adh_fixture_end(loaded_end);
+        mr_stop(&srv);
+        s_fair_srv = NULL;
+    }
+#ifdef _WIN32
+    WSACleanup();
+#endif
+}
+
 /* ---- D3 regression: dead or silent lobby ends Create/Scan/group with event + log -------- */
 static AdhP2MiniRelay *s_d3_srv;
 static int s_d3_done;
@@ -79389,7 +79535,7 @@ enum {
     ADH2P_ROLE_HOST = 1,
     ADH2P_ROLE_JOIN = 2,
     ADH2P_ROLE_OFFLINE = 3,
-    ADH2P_ROLE_REFUSED = 4,   /* joins Local play's room with another build, then another 60 FPS setting */
+    ADH2P_ROLE_REFUSED = 4,   /* asks for the room with another build, then another 60 FPS setting */
     ADH2P_WAIT_MS = 20000,    /* host time either child waits for the other at each meeting point */
     ADH2P_CHILD_MS = 90000,   /* host time the parent gives each child before stopping it */
     ADH2P_PORTS_TAKEN = 75,   /* a hosting child's exit status: another program bound a port it was given */
@@ -79623,7 +79769,7 @@ static int adh2p_request_ended(int events) {
 static void adh2p_refused_fn(CpuState *cpu) {
     static const struct { const char *build; int timing; const char *says; } cases[] = {
         {"fedcba9876543210", 0, "Update Nakagawa on every device"},
-        {"0123456789abcdef", 1, "60 FPS game logic"},
+        {"0123456789abcdef", 1, "Set 60 FPS the same"},
     };
     const char product[9] = {'T', 'E', 'S', 'T', '0', '0', '0', '0', '1'};
     char msg[240];
@@ -79632,7 +79778,7 @@ static void adh2p_refused_fn(CpuState *cpu) {
     expect(net_call(ADH_NID_NET_INIT, 0x20000u, 0x20u, 0x1000u, 0x20u, 0x1000u) == 0u, "refused join: sceNetInit returns 0");
     for (size_t c = 0u; c < sizeof(cases) / sizeof(cases[0]); c++) {
         const unsigned toasts = s_test_toasts;
-        hle_test_setenv("SR_LOCAL_PLAY_BUILD", cases[c].build);
+        hle_test_setenv("SR_ADHOC_BUILD", cases[c].build);
         g_timing_package_on = cases[c].timing;
         s_adh_events = 0u;
         expect(adh_init(0x2000u, 0x30u, ADH_ID) == 0u && adh(ADH_NID_ADD_HANDLER, ADH_HANDLER, 0u, 0u) == 0u,
@@ -79828,6 +79974,8 @@ static void test_adhoc_two_process_loopback(const char *self) {
     hle_test_setenv("SR_ADHOC_ENABLED", "1");
     hle_test_setenv("SR_ADHOC_SERVER", server);
     hle_test_setenv("SR_ADHOC_PORT_OFFSET", NULL);
+    char *saved_build = hle_test_env_save("SR_ADHOC_BUILD");
+    hle_test_setenv("SR_ADHOC_BUILD", "0123456789abcdef"); /* both games' (#4952) */
     /* The launcher's shutdown marker is the caller's, not this cell's: the children start with none. */
     char *saved_off_file = hle_test_env_save("SR_ADHOC_OFF_FILE");
     hle_test_setenv("SR_ADHOC_OFF_FILE", NULL);
@@ -79868,6 +80016,7 @@ static void test_adhoc_two_process_loopback(const char *self) {
     hle_test_setenv("SR_ADHOC_ENABLED", NULL);
     hle_test_setenv("SR_ADHOC_SERVER", NULL);
     hle_test_env_restore("SR_ADHOC_OFF_FILE", saved_off_file);
+    hle_test_env_restore("SR_ADHOC_BUILD", saved_build);
     mr_stop(&relay);
 }
 
@@ -79901,7 +80050,7 @@ static void test_local_play_two_process(const char *self) {
     if (!self || n <= 0 || (size_t)n >= sizeof(marker)) return;
     const char *const env[] = {"SR_ADHOC_ENABLED", "SR_ADHOC_SERVER", "SR_ADHOC_OFF_FILE",
                                "SR_ADHOC_PORT_OFFSET", "SR_LOCAL_PLAY_HOST", "NK_HLE_LOCAL_PLAY_READY",
-                               "SR_LOCAL_PLAY_BUILD"};
+                               "SR_ADHOC_BUILD"};
     char *saved[sizeof(env) / sizeof(env[0])];
     for (size_t i = 0; i < sizeof(env) / sizeof(env[0]); i++) saved[i] = hle_test_env_save(env[i]);
     Adh2pChild host = {0}, join = {0};
@@ -84158,6 +84307,7 @@ static int hle_selftest_main(int argc, char **argv) {
         test_adhoc_d2_d12_regressions();
         test_adhoc_d1_lifetime_across_term();
         test_adhoc_d4_ptp_open_connect_regression();
+        test_adhoc_room_rule();
         test_adhoc_d3_dead_and_silent_lobby();
         test_adhoc_turned_off_in_launcher();
         test_adhoc_turned_off_ends_data_streams();
@@ -84406,6 +84556,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_adhoc_d2_d12_regressions();
     test_adhoc_d1_lifetime_across_term();
     test_adhoc_d4_ptp_open_connect_regression();
+    test_adhoc_room_rule();
     test_adhoc_d3_dead_and_silent_lobby();
     test_adhoc_turned_off_in_launcher();
     test_adhoc_turned_off_ends_data_streams();

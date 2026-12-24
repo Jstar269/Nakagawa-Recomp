@@ -18,6 +18,7 @@
 
 #include "hle_internal.h"
 #include "ace.h"
+#include "cheats.h"
 #include "nk_adhoc_net.h"
 #include "nk_adhoc_relay.h"
 #include "nk_adhoc_relay_client.h"
@@ -732,16 +733,17 @@ static void adhoc_lan_host_pump(void) {
     if (s_lan_host) nk_lan_host_pump(s_lan_host);
 }
 
-/* Local play's room tag (#4952): the launcher names the game's build in SR_LOCAL_PLAY_BUILD for a
- * Local play launch, hosting or joining, and leaves it empty for every other. The mode is the run's
- * own: rewritten 60 FPS game logic does not keep step with the stock game's. */
-static int adhoc_room_tag(NkRoomTag *tag) {
-    const char *build = getenv("SR_LOCAL_PLAY_BUILD");
-    memset(tag, 0, sizeof(*tag));
-    if (!build || !build[0]) return 0;
-    tag->mode = g_timing_package_on ? NK_ROOM_MODE_60FPS : NK_ROOM_MODE_STOCK;
-    (void)nk_room_tag_parse_build(build, tag->build); /* "unknown" leaves it not known */
-    return 1;
+/* This game's room tag (#4952; nk_adhoc_relay.h), sent with every login, online and in Local play.
+ * The launcher names the game's build in SR_ADHOC_BUILD; a run without it says that the build is not
+ * known, which matches no other. What changes the game is the run's own: rewritten 60 FPS game logic
+ * does not keep step with the stock game's, and cheats write to its memory. Neither can be turned on
+ * after the start, so the tag of a login holds for as long as the login does. */
+static NkRoomTag adhoc_room_tag(void) {
+    NkRoomTag tag;
+    (void)nk_room_tag_parse_build(getenv("SR_ADHOC_BUILD"), tag.build);
+    tag.mode = (uint8_t)((g_timing_package_on ? NK_ROOM_MODE_60FPS : NK_ROOM_MODE_STOCK) |
+                         (sr_cheats_in_play() ? NK_ROOM_MODE_CHEATS : 0));
+    return tag;
 }
 
 #endif
@@ -1065,19 +1067,40 @@ static void adhocctl_call_handlers(CpuState *s, uint32_t gen, uint32_t sp, uint3
 }
 
 #ifndef __3DS__
-/* Local play's host refused the join (#4952): this console is in no group. The game's handlers get
- * the event and error of a join nobody answered (adhoc_pump_lobby's timeout, the same UNMEASURED
+/* The game in this console does not match the room (#4952): the relay client left it before anyone's
+ * data passed, or Local play's host refused it, and this console is in no group. The game's handlers
+ * get the event and error of a join nobody answered (adhoc_pump_lobby's timeout, the same UNMEASURED
  * model), since a PSP has no refusal of this kind; the player is told why, once per reason in
  * each ad hoc session, as a game may ask again and again. */
 static void adhoc_join_refused(CpuState *s, uint32_t gen, uint32_t sp, uint32_t gp, NkRoomMismatch why) {
-    const int mode = why == NK_ROOM_OTHER_MODE;
-    fprintf(stderr, "HLE: Local play: the host refused the room: %s\n",
-            mode ? "its games run with another 60 FPS game logic setting"
-                 : "its games come from another Nakagawa build");
+    const char *text = "Update Nakagawa on every device and rebuild the game.";
+    const char *log = "a player's game comes from another Nakagawa build";
+    switch (why) {
+    case NK_ROOM_OTHER_MODE:
+        text = "Set 60 FPS the same on every device.";
+        log = "a player's game runs with another 60 FPS game logic setting";
+        break;
+    case NK_ROOM_CHEATS_HERE:
+        text = "Turn cheats off to play online.";
+        log = "this game has cheats on and a player's has not";
+        break;
+    case NK_ROOM_CHEATS_THERE:
+        text = "Players in this room have cheats on, and yours are off.";
+        log = "a player's game has cheats on and this one has not";
+        break;
+    case NK_ROOM_STOCK_ONLY:
+        text = "Turn 60 FPS and cheats off to play with a PSP or PPSSPP.";
+        log = "a player sent no room tag (a PSP, PPSSPP or an older Nakagawa, or a server that cuts the "
+              "nickname field), and this is not the stock game";
+        break;
+    case NK_ROOM_MATCH:
+    case NK_ROOM_OTHER_BUILD:
+        break;
+    }
+    fprintf(stderr, "HLE: ad hoc: not in the room: %s\n", log);
     if (!(s_adhocctl.refusals_shown & (1u << why))) {
         s_adhocctl.refusals_shown |= 1u << why;
-        gui_toast("Can't join the room", mode ? "Set 60 FPS game logic the same on every device."
-                                              : "Update Nakagawa on every device and rebuild the game.");
+        gui_toast("Can't join the room", text);
     }
     s_adhocctl.lobby_group = 0;
     s_adhocctl.state = 0;
@@ -1407,8 +1430,8 @@ static int adhocctl_attach_online_transport(const uint8_t id13[13], uint32_t *ou
             s_adhoc_exit_hooked = 1;
             (void)atexit(adhoc_process_exit);
         }
-        NkRoomTag tag;
-        if (adhoc_room_tag(&tag)) nk_relay_client_set_room_tag(s_adhoc_relay_client, &tag);
+        const NkRoomTag tag = adhoc_room_tag();
+        nk_relay_client_set_room_tag(s_adhoc_relay_client, &tag);
         t = nk_relay_client_transport(s_adhoc_relay_client);
     }
     s_adhoc_active_transport = t;
@@ -1784,9 +1807,9 @@ int hle_net_netconf_adhoc_step(int action, uint32_t group_addr, int *phase, uint
     if (*phase == NETCONF_PHASE_JOINING) {
         if (s_adhocctl.request == ADHOCCTL_REQ_CREATE || s_adhocctl.request == ADHOCCTL_REQ_CONNECT)
             return HLE_NETCONF_ADHOC_WAITING;
-        /* The request ended without the console in the group: it timed out, Local play's host
-         * refused it or the lobby was lost, and the game's handlers were told (adhoc_pump_lobby).
-         * *error stays 0. */
+        /* The request ended without the console in the group: it timed out, the game does
+         * not match the room or the lobby was lost, and the game's handlers were told
+         * (adhoc_pump_lobby). *error stays 0. */
         return HLE_NETCONF_ADHOC_FAILED;
     }
     uint8_t group[8];
