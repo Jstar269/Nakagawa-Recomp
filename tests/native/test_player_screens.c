@@ -145,6 +145,7 @@ static const char *g_enhanced_sentence[PLAYER_PART_COUNT];
    instead of "None" (NULL keeps them): the detail panel's stress cases. */
 static const char *g_enhanced_name[PLAYER_PART_COUNT];
 static const char *g_enhanced_texpack_value;
+static int g_enhanced_texpack_zip; /* 1: the pack came from a .zip, 2: one is being added */
 /* A part's words instead of the fixture's (NULL keeps them): a row with more values than the
    page has value boxes for. */
 static const char *const *g_enhanced_labels[PLAYER_PART_COUNT];
@@ -742,10 +743,15 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
         settings.enhanced_tab = g_enhanced_tab;
         settings.enhanced_tab_chosen = &g_enhanced_tab_chosen;
         settings.texpack_row = title;
-        settings.texpack_chosen = false;
         settings.texpack_value =
             g_enhanced_texpack_value != NULL ? g_enhanced_texpack_value : "None";
         settings.texpack_sentence = "Choose the folder of a texture pack you made or downloaded.";
+        settings.texpack_from_zip = g_enhanced_texpack_zip == 1;
+        settings.texpack_zip_busy = g_enhanced_texpack_zip == 2;
+        settings.texpack_chosen = settings.texpack_from_zip;
+        settings.texpack_zip_value = settings.texpack_zip_busy ? "Copying: 42%"
+                                     : settings.texpack_from_zip ? "1520 textures" : "None";
+        settings.texpack_zip_sentence = NK_UI_STR(ADAPTER_TEXPACK_ZIP_CHOOSE);
         for (int i = 0; i < PLAYER_PART_COUNT; i++) {
             const int part = k_enhanced_layout_fixture[i].part;
             const char *value = g_enhanced_value[part] != NULL ? g_enhanced_value[part]
@@ -5198,6 +5204,8 @@ static void test_settings_pages(void) {
          PLAYER_UI_SETTINGS_CYCLE_PLAY_MODE, "a game's Enhanced page steps its play mode"},
         {FLOW_SETTINGS_ACE_TITLE, PLAYER_UI_ID_SETTINGS_TEXPACK_CHOOSE,
          PLAYER_UI_SETTINGS_CHOOSE_TEXPACK, "Texture pack folder opens its picker"},
+        {FLOW_SETTINGS_ACE_TITLE, PLAYER_UI_ID_SETTINGS_TEXPACK_ZIP,
+         PLAYER_UI_SETTINGS_ADD_TEXPACK_ZIP, "Add a texture pack (.zip) opens its picker (#4081)"},
         {FLOW_SETTINGS_ACE_TITLE, PLAYER_UI_ID_SETTINGS_BACK, PLAYER_UI_SETTINGS_BACK,
          "Done leaves a game's Enhanced page"},
         {FLOW_SETTINGS, PLAYER_UI_ID_SETTINGS_LAUNCHER_FULLSCREEN,
@@ -5782,6 +5790,36 @@ static void test_settings_pages(void) {
               strstr(dump, "Texture pack folder (Experimental)") != NULL &&
               strstr(dump, "\xE2\x80\xA6\"") == NULL,
           "a title page makes inherited values visible as Library values");
+    /* The .zip row (#4081): its value and button while a pack is added, and what Remove says
+       about a pack that came from one, whole in the panel at Larger text in a small window. */
+    {
+        const int saved_text = g_flow_text_size_pct;
+        const NkUiId saved_focus = g_enhanced_focus_id;
+        g_flow_text_size_pct = 150;
+        g_enhanced_focus_id = PLAYER_UI_ID_SETTINGS_TEXPACK_ZIP;
+        CHECK(enhanced_panel_reads(FLOW_SETTINGS_ACE_TITLE, 960, 540, "Add a texture pack (.zip)",
+                                   "None", NK_UI_STR(ADAPTER_TEXPACK_ZIP_CHOOSE), NULL, true),
+              "the .zip row's panel says what it takes, at 150% text");
+        g_enhanced_texpack_zip = 2;
+        CHECK(enhanced_panel_reads(FLOW_SETTINGS_ACE_TITLE, 960, 540, "Add a texture pack (.zip)",
+                                   "Copying: 42%", NK_UI_STR(ADAPTER_TEXPACK_ZIP_CHOOSE), NULL,
+                                   true),
+              "and how far a copy is");
+        CHECK(settings_op_is(activate_flow_button(PLAYER_UI_ID_SETTINGS_TEXPACK_ZIP,
+                                                  FLOW_SETTINGS_ACE_TITLE),
+                             PLAYER_UI_SETTINGS_CANCEL_TEXPACK_ZIP),
+              "while a pack is added the row's button cancels it");
+        g_enhanced_texpack_zip = 1;
+        g_enhanced_focus_id = PLAYER_UI_ID_SETTINGS_TEXPACK_REMOVE;
+        CHECK(enhanced_panel_reads(FLOW_SETTINGS_ACE_TITLE, 960, 540, "Remove texture pack",
+                                   "1520 textures",
+                                   NK_UI_STR(SETTINGS_TEXTURE_PACK_ZIP_REMOVAL_EXPLANATION), NULL,
+                                   true),
+              "Remove says it deletes Nakagawa's copy and not the player's .zip");
+        g_enhanced_texpack_zip = 0;
+        g_enhanced_focus_id = saved_focus;
+        g_flow_text_size_pct = saved_text;
+    }
     g_enhanced_tab = PLAYER_UI_ENHANCED_GROUP_ADVANCED;
     /* Each row on the Advanced tab carries its own tag: an Ace-only part says ACE ONLY beside its
        name, and Loading speed, which is not Ace only, says EXPERIMENTAL (#5068, #5067). */
@@ -9428,6 +9466,8 @@ static void test_enhanced_walk_at_every_text_size(void) {
                     pages[g] == FLOW_SETTINGS_ACE_TITLE) {
                     stops[count] = PLAYER_UI_ID_SETTINGS_TEXPACK_CHOOSE;
                     names[count++] = "Texture pack folder (Experimental)";
+                    stops[count] = PLAYER_UI_ID_SETTINGS_TEXPACK_ZIP;
+                    names[count++] = "Add a texture pack (.zip)";
                 }
                 stops[count] = PLAYER_UI_ID_SETTINGS_BACK;
                 names[count++] = "Back";

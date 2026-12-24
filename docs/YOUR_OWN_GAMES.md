@@ -357,6 +357,25 @@ holds a `textures.zip` is read from that ZIP.
 Texture replacement is **Experimental** and off until you choose a pack or turn it on. Performance and the
 absence of regressions with a real game and pack have not been measured.
 
+**From a .zip.** On the game's page, open **Enhanced options** > **Picture**, choose **Add a texture pack (.zip)** and
+pick the pack's ZIP as you downloaded it. Nakagawa copies it into its own data folder
+(`texture-packs/<disc ID>/textures.zip`), checks every file in the copy and reads the pack from there without unpacking
+it. **Texture pack** turns on for that game, and the pack is used from the next time you start the game. You can leave
+the page while it copies, and **Cancel** stops it.
+
+- The pack's `textures.ini` must be at the top of the ZIP or in its one top-level folder. A ZIP that has its
+  `textures.ini` deeper, or only has images, works as a folder: unpack it and use **Texture pack folder**.
+- So does a ZIP over about 4 GB, with more than 65,534 files or in the ZIP64 format, which Nakagawa doesn't read.
+- A damaged ZIP, one with a file name that would leave its folder, one made for another game, or one that doesn't fit in
+  the free space is refused before anything changes. A pack you already added stays as it was.
+- Each game has one pack. Adding another ZIP replaces the last one once the new copy is complete and checked, and
+  choosing a folder deletes the copy.
+- **Remove texture pack** deletes Nakagawa's copy. The ZIP you picked is never changed or deleted. Removing the game
+  from the library deletes the copy too, and the Remove page lists its size.
+- A pack isn't changed while a game runs: stop the game first. One that finishes copying then waits until you stop it.
+
+**From a folder.**
+
 1. Put the pack's folder anywhere on your PC.
 2. On the game's page, open **Enhanced options** and choose **Texture pack folder**. Pick the folder that holds the
    `textures.ini`, the PNG files or the `textures.zip`. The row then shows the folder's name and how many textures
@@ -374,7 +393,7 @@ file, the ZIP is damaged, or the `textures.ini` has a line it does not understan
 another game (its `[games]` section lists other games only, or more than 64), it says why and does not use the
 pack. When that happens as you start the game, **Play without the pack** starts it without the pack this time and
 keeps your choice. To use the pack again, fix it where it is or choose another; **Remove texture pack** or turning
-**Texture pack** off stops Nakagawa asking. **Remove texture pack** forgets the folder for that game and does not
+**Texture pack** off stops Nakagawa asking. **Remove texture pack** forgets a folder you chose for that game and does not
 delete it.
 
 An image the pack lists is read the first time the game draws its texture. An image that is missing, damaged, too

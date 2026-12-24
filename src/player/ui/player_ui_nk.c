@@ -269,6 +269,10 @@ struct PlayerUiNk {
     char texpack_value[200];
     char texpack_sentence[sizeof(((PlayerTexturePackInfo *)0)->error) +
                           sizeof(NK_UI_STR(ADAPTER_TEXPACK_REFUSAL_DETAILS))];
+    char texpack_zip_value[64];
+    char texpack_zip_sentence[sizeof(((PlayerTexturePackInfo *)0)->error) +
+                              sizeof(NK_UI_STR(ADAPTER_TEXPACK_REFUSAL_DETAILS)) +
+                              sizeof(NK_UI_STR(ADAPTER_TEXPACK_ZIP_IN_USE))];
     char enhanced_library_values[PLAYER_UI_ENHANCED_ROWS][48];
     char settings_tools[PLAYER_UI_SETTINGS_TOOLS][192];
     /* The factory reset check's folders, looked up when the check opens. */
@@ -1318,6 +1322,53 @@ static const char *player_ui_play_mode_name(PlayerPlayMode mode) {
     }
 }
 
+/* The Add a texture pack (.zip) row (#4081), after the folder row is filled. A pack added from a
+   .zip is shown here and the folder row reads None: the file is Nakagawa's own copy, not a folder
+   the player chose. While one is added the row says how far it is, on every game's page. */
+static void player_ui_fill_texpack_zip(PlayerUiNk *player, const PlayerApp *app,
+                                       const GameRecord *game, const PlayerTexturePackInfo *info,
+                                       PlayerUiSettingsModel *model) {
+    char *value = player->texpack_zip_value;
+    char *sentence = player->texpack_zip_sentence;
+    const size_t value_cap = sizeof(player->texpack_zip_value);
+    const size_t sentence_cap = sizeof(player->texpack_zip_sentence);
+    model->texpack_from_zip = player_app_title_pack_from_zip(app, game->disc_id);
+    model->texpack_zip_busy = app->texpack_zip.busy;
+    (void)snprintf(value, value_cap, "%s", NK_UI_STR(ADAPTER_TEXPACK_NONE));
+    (void)snprintf(sentence, sentence_cap, "%s", NK_UI_STR(ADAPTER_TEXPACK_ZIP_CHOOSE));
+    if (model->texpack_from_zip) {
+        if (info && info->ok) {
+            (void)snprintf(value, value_cap, NK_UI_STR(ADAPTER_TEXPACK_ZIP_COUNT), info->textures,
+                           info->textures == 1u ? NK_UI_STR(ADAPTER_TEXPACK_TEXTURE)
+                                                : NK_UI_STR(ADAPTER_TEXPACK_TEXTURES));
+            (void)snprintf(sentence, sentence_cap, NK_UI_STR(ADAPTER_TEXPACK_ZIP_IN_USE),
+                           player->texpack_sentence);
+        } else {
+            (void)snprintf(value, value_cap, "%s", NK_UI_STR(ADAPTER_TEXPACK_REFUSED));
+            (void)snprintf(sentence, sentence_cap, NK_UI_STR(ADAPTER_TEXPACK_ZIP_REFUSAL_DETAILS),
+                           info && info->error[0] ? info->error : NK_UI_STR(ADAPTER_TEXPACK_UNREAD));
+        }
+        model->texpack_value = NK_UI_STR(ADAPTER_TEXPACK_NONE);
+        model->texpack_sentence = NK_UI_STR(ADAPTER_TEXPACK_CHOOSE);
+    }
+    if (app->texpack_zip.busy) {
+        const int title = player_app_texpack_zip_title(app);
+        const char *name = title >= 0 && app->games[title].title_name[0]
+            ? app->games[title].title_name : app->texpack_zip.key;
+        if (app->texpack_zip.percent >= 100) {
+            (void)snprintf(value, value_cap, "%s", NK_UI_STR(ADAPTER_TEXPACK_ZIP_CHECKING));
+        } else if (app->texpack_zip.percent >= 0) {
+            (void)snprintf(value, value_cap, NK_UI_STR(ADAPTER_TEXPACK_ZIP_COPYING_FORMAT),
+                           app->texpack_zip.percent);
+        } else {
+            (void)snprintf(value, value_cap, "%s", NK_UI_STR(ADAPTER_TEXPACK_ZIP_COPYING));
+        }
+        (void)snprintf(sentence, sentence_cap, NK_UI_STR(ADAPTER_TEXPACK_ZIP_WORKING), name);
+    }
+    model->texpack_zip_value = value;
+    model->texpack_zip_sentence = sentence;
+}
+
 /* Settings > Enhanced (#2055): the library's page, or one title's
    (player_app_open_title_enhanced). The explicit layout table gives every part its visual group. */
 static void player_ui_fill_enhanced(PlayerUiNk *player, const PlayerApp *app,
@@ -1397,6 +1448,7 @@ static void player_ui_fill_enhanced(PlayerUiNk *player, const PlayerApp *app,
         }
         model->texpack_value = player->texpack_value;
         model->texpack_sentence = player->texpack_sentence;
+        player_ui_fill_texpack_zip(player, app, game, info, model);
     }
     model->enhanced_tab = player->enhanced_tab;
     model->enhanced_row_count = 0;
@@ -3104,7 +3156,7 @@ size_t player_ui_nk_test_dump(const PlayerUiNk *player, char *out, size_t cap) {
 static bool player_ui_open_remove(PlayerUiNk *player, const PlayerApp *app, int index) {
     static const char *const labels[PLAYER_REMOVAL_KIND_COUNT] = {
         NK_UI_STR(ADAPTER_REMOVE_BUILT_PACKAGE), NK_UI_STR(ADAPTER_REMOVE_BUILD_CACHE),
-        NK_UI_STR(ADAPTER_REMOVE_COPIED_DISC_FILES)
+        NK_UI_STR(ADAPTER_REMOVE_COPIED_DISC_FILES), NK_UI_STR(ADAPTER_REMOVE_TEXTURE_PACK)
     };
     if (!player_app_plan_game_removal(app, index, &player->remove_plan)) return false;
     player->remove_item_count = 0u;

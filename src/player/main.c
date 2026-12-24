@@ -1136,6 +1136,188 @@ static void player_take_android_file_pick(PlayerApp *app, unsigned nav_serial) {
     }
 }
 
+/* A game's Enhanced page > Add a texture pack (.zip) (#4081): the file picker, then a worker that
+   copies the picked file and checks the copy. The request's number is the dialog's userdata, as
+   with Choose APK. */
+static PlayerPickReply s_texpack_zip_reply;
+static SDL_SpinLock s_texpack_zip_reply_lock;
+
+static void SDLCALL on_texpack_zip_dialog_callback(void *userdata, const char *const *filelist,
+                                                   int filter) {
+    const unsigned serial = (unsigned)(uintptr_t)userdata;
+    PlayerPickReplyState state = PLAYER_PICK_REPLY_PICKED;
+    const char *text = NULL;
+    (void)filter;
+    if (!filelist) {
+        state = PLAYER_PICK_REPLY_FAILED;
+        text = SDL_GetError();
+    } else if (!filelist[0]) {
+        state = PLAYER_PICK_REPLY_CANCELLED;
+    } else if (strlen(filelist[0]) >= sizeof(s_texpack_zip_reply.path)) {
+        state = PLAYER_PICK_REPLY_TOO_LONG;
+    } else {
+        text = filelist[0];
+    }
+    SDL_LockSpinlock(&s_texpack_zip_reply_lock);
+    const bool kept = player_pick_reply_put(&s_texpack_zip_reply, serial, state, text);
+    SDL_UnlockSpinlock(&s_texpack_zip_reply_lock);
+    if (!kept) {
+        fprintf(stderr, "[PLAYER] PICK_DROPPED: a late texture pack picker reply was not used (a "
+                        "newer request replaced it).\n");
+    }
+}
+
+static unsigned player_begin_texpack_zip_pick(PlayerApp *app, const PlayerUiNk *ui) {
+    unsigned serial = player_app_pick_begin(app, PLAYER_PICK_TEXPACK_ZIP,
+                                            player_ui_nk_nav_serial(ui));
+    SDL_LockSpinlock(&s_texpack_zip_reply_lock);
+    const bool older = player_pick_reply_begin(&s_texpack_zip_reply, serial);
+    SDL_UnlockSpinlock(&s_texpack_zip_reply_lock);
+    if (older) player_app_pick_dropped(app, PLAYER_PICK_TEXPACK_ZIP, "a newer request replaced it");
+    return serial;
+}
+
+typedef struct {
+    SDL_Thread *thread;
+    SDL_AtomicInt state;      /* PlayerContentImportState, as the disc import's */
+    SDL_AtomicInt cancelled;
+    SDL_AtomicInt percent;
+    bool ok;
+    char source[NK_MAX_PATH];
+    char disc_id[PLAYER_DISC_ID_KEY_LEN];
+    char dir[NK_MAX_PATH];
+    char copy[NK_MAX_PATH];
+    PlayerTexpackZipError error;
+} PlayerTexpackZipWork;
+
+/* Only the main thread owns the pointer; the worker owns the rest until it publishes DONE. */
+static PlayerTexpackZipWork *s_texpack_zip;
+
+static bool texpack_zip_work_cancelled(void *ctx) {
+    return SDL_GetAtomicInt(&((PlayerTexpackZipWork *)ctx)->cancelled) != 0;
+}
+
+static void texpack_zip_work_progress(void *ctx, uint64_t copied, int64_t expected) {
+    PlayerTexpackZipWork *work = (PlayerTexpackZipWork *)ctx;
+    if (expected > 0) {
+        SDL_SetAtomicInt(&work->percent, copied >= (uint64_t)expected
+                                             ? 100 : (int)(copied * 100u / (uint64_t)expected));
+    }
+}
+
+/* The copy, the same for Android's content:// document and a desktop's file path. */
+static bool texpack_zip_copy(const char *source, const char *dest_dir,
+                             const PlayerStageImportOptions *options, char *out_path,
+                             size_t out_path_size, char *error, size_t error_size) {
+    return player_host_import_content_uri(source, dest_dir, false, *options, out_path,
+                                          out_path_size, NULL, NULL, 0u, error, error_size);
+}
+
+static int SDLCALL texpack_zip_worker(void *ctx) {
+    PlayerTexpackZipWork *work = (PlayerTexpackZipWork *)ctx;
+    PlayerTexpackZipJob job = {
+        .source = work->source,
+        .disc_id = work->disc_id,
+        .dest_dir = work->dir,
+        .copy = texpack_zip_copy,
+        .cancelled = texpack_zip_work_cancelled,
+        .progress = texpack_zip_work_progress,
+        .ctx = work,
+    };
+    work->ok = player_texpack_zip_run(&job, work->copy, &work->error);
+    if (!SDL_CompareAndSwapAtomicInt(&work->state, CONTENT_IMPORT_RUNNING, CONTENT_IMPORT_DONE)) {
+        if (work->ok) (void)nk_remove_utf8(work->copy);
+        free(work);
+    }
+    return 0;
+}
+
+/* The picked file, for the game the page asked for (app->texpack_zip.key). */
+static void texpack_zip_start(PlayerApp *app, const char *source) {
+    if (s_texpack_zip) return;
+    PlayerTexpackZipWork *work = (PlayerTexpackZipWork *)calloc(1, sizeof(*work));
+    if (work && strlen(source) < sizeof(work->source) &&
+        player_texpack_zip_inbox(work->dir, sizeof(work->dir))) {
+        memcpy(work->source, source, strlen(source) + 1u);
+        memcpy(work->disc_id, app->texpack_zip.key, sizeof(work->disc_id));
+        SDL_SetAtomicInt(&work->percent, -1);
+        work->thread = SDL_CreateThread(texpack_zip_worker, "texpack-zip", work);
+    }
+    if (!work || !work->thread) {
+        PlayerTexpackZipError error = {0};
+        (void)snprintf(error.message, sizeof(error.message), "%s",
+                       NK_UI_STR(TEXPACK_ZIP_UNREADABLE));
+        (void)snprintf(error.details, sizeof(error.details), "The worker did not start.");
+        free(work);
+        (void)player_app_texpack_zip_end(app, NULL, &error);
+        return;
+    }
+    s_texpack_zip = work;
+    player_app_texpack_zip_begin(app);
+}
+
+static void texpack_zip_poll(PlayerApp *app) {
+    PlayerTexpackZipWork *work = s_texpack_zip;
+    if (!work) return;
+    if (app->texpack_zip.cancel) SDL_SetAtomicInt(&work->cancelled, 1);
+    if (SDL_GetAtomicInt(&work->state) != CONTENT_IMPORT_DONE) {
+        player_app_texpack_zip_progress(app, SDL_GetAtomicInt(&work->percent));
+        return;
+    }
+    const bool cancelled = SDL_GetAtomicInt(&work->cancelled) != 0;
+    if (!cancelled && !player_app_texpack_zip_can_end(app)) return;
+    SDL_WaitThread(work->thread, NULL);
+    s_texpack_zip = NULL;
+    if (cancelled) {
+        if (work->ok) (void)nk_remove_utf8(work->copy);
+        (void)player_app_texpack_zip_end(app, NULL, NULL);
+    } else if (player_app_texpack_zip_end(app, work->ok ? work->copy : NULL, &work->error)) {
+        printf("[PLAYER] Texture pack added from a .zip.\n");
+    }
+    free(work);
+}
+
+static void texpack_zip_shutdown(void) {
+    PlayerTexpackZipWork *work = s_texpack_zip;
+    if (!work) return;
+    SDL_Thread *thread = work->thread;
+    SDL_SetAtomicInt(&work->cancelled, 1);
+    s_texpack_zip = NULL;
+    /* A provider's read cannot be interrupted: leave a running worker to free itself. What it
+       leaves in the inbox goes at the next start. */
+    if (SDL_CompareAndSwapAtomicInt(&work->state, CONTENT_IMPORT_RUNNING, CONTENT_IMPORT_ABANDONED)) {
+        SDL_DetachThread(thread);
+        return;
+    }
+    SDL_WaitThread(thread, NULL);
+    if (work->ok) (void)nk_remove_utf8(work->copy);
+    free(work);
+}
+
+static void player_take_texpack_zip_pick(PlayerApp *app, unsigned nav_serial) {
+    char text[NK_MAX_PATH];
+    unsigned serial = 0u;
+    SDL_LockSpinlock(&s_texpack_zip_reply_lock);
+    const PlayerPickReplyState state = player_pick_reply_take(&s_texpack_zip_reply, &serial, text,
+                                                              sizeof(text));
+    SDL_UnlockSpinlock(&s_texpack_zip_reply_lock);
+    if (state == PLAYER_PICK_REPLY_NONE) return;
+    if (!player_app_pick_accept(app, PLAYER_PICK_TEXPACK_ZIP, serial, nav_serial)) return;
+    const PlayerView back = app->active_view == VIEW_ERROR ? VIEW_LIBRARY : app->active_view;
+    if (state == PLAYER_PICK_REPLY_PICKED) {
+        texpack_zip_start(app, text);
+    } else if (state == PLAYER_PICK_REPLY_FAILED) {
+        fprintf(stderr, "[PLAYER] The file picker could not open: %s\n", text);
+        player_app_set_error_with_details(app, "TEXTURE_PACK_PICKER_FAILED",
+                                          NK_UI_STR(TEXPACK_ZIP_PICKER_TITLE),
+                                          NK_UI_STR(TEXPACK_ZIP_PICKER_BODY), text, "Back", back);
+    } else if (state == PLAYER_PICK_REPLY_TOO_LONG) {
+        player_app_set_error(app, "TEXTURE_PACK_PICKER_FAILED",
+                             NK_UI_STR(TEXPACK_ZIP_REFUSED_TITLE),
+                             NK_UI_STR(TEXPACK_ZIP_TOO_LONG_BODY), "Back", back);
+    }
+}
+
 static void player_release_save_folder(void) {
     if (!s_save_request) return;
     (void)player_host_save_folder(s_save_request, PLAYER_SAVE_RELEASE, NULL, 0);
@@ -3377,6 +3559,8 @@ static void player_ui_settings_apply(PlayerApp *app, PlayerUiSettingsOp op, size
         case PLAYER_UI_SETTINGS_CYCLE_BUILD_SPEED: player_app_cycle_build_speed(app); break;
         case PLAYER_UI_SETTINGS_CHOOSE_TEXPACK: player_app_begin_texpack_pick(app); break;
         case PLAYER_UI_SETTINGS_REMOVE_TEXPACK: player_app_clear_enhanced_page_pack(app); break;
+        case PLAYER_UI_SETTINGS_ADD_TEXPACK_ZIP: (void)player_app_texpack_zip_ask(app); break;
+        case PLAYER_UI_SETTINGS_CANCEL_TEXPACK_ZIP: app->texpack_zip.cancel = true; break;
         case PLAYER_UI_SETTINGS_CLEAR_SHARED_LIBRARIES:
             player_app_clear_shared_library_cache(app);
             break;
@@ -9950,6 +10134,28 @@ static void player_frame_requests(PlayerRun *run) {
         }
     }
     player_take_texpack_folder_pick(app);
+    if (app->texpack_zip.request_picker) {
+        if (!player_ui_test_active(&run->ui_test)) {
+            app->texpack_zip.request_picker = false;
+            player_host_show_picker(
+                PLAYER_HOST_PICK_TEXPACK_ZIP, run->window, player_picker_start(app),
+                on_texpack_zip_dialog_callback,
+                (void *)(uintptr_t)player_begin_texpack_zip_pick(app, run->next_ui));
+        } else {
+            /* The UI test's PICK_FILE answers it, through the same hand-off. */
+            static unsigned s_test_texpack_zip_serial;
+            if (!s_test_texpack_zip_serial) {
+                s_test_texpack_zip_serial = player_begin_texpack_zip_pick(app, run->next_ui);
+            }
+            if (player_ui_test_answer_picker(on_texpack_zip_dialog_callback,
+                                             (void *)(uintptr_t)s_test_texpack_zip_serial)) {
+                app->texpack_zip.request_picker = false;
+                s_test_texpack_zip_serial = 0u;
+            }
+        }
+    }
+    player_take_texpack_zip_pick(app, player_ui_nk_nav_serial(run->next_ui));
+    texpack_zip_poll(app);
     player_local_network_tick(run);
     if (app->request_open_folder) {
         app->request_open_folder = false;
@@ -10295,6 +10501,7 @@ static void player_frame_render(PlayerRun *run) {
         if (cover_art_writing ||
             run->launch_job || run->package_status_job || s_update_job || run->disc_check_job ||
             run->outdated_scan_job || s_report_job || s_cheat_db_job || s_content_import ||
+            s_texpack_zip ||
             (run->staging_job && !run->staging_job->completion_handled) ||
             (run->psn_job && !run->psn_job->completion_handled)) {
             /* A worker may still have a file in the user data open. */
@@ -10411,6 +10618,7 @@ static int player_shutdown(PlayerRun *run) {
     destroy_psn_job(&run->psn_job);
     content_import_shutdown();
     android_file_shutdown();
+    texpack_zip_shutdown();
     player_release_save_folder();
     player_app_finish_content_import(app, false);
     destroy_disc_check_job(&run->disc_check_job);

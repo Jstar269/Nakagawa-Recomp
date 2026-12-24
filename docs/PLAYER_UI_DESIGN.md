@@ -905,8 +905,9 @@ existing global FRAME PACING control. SOUND contains CLEAN PITCHED SOUND and UNC
 STICK DEAD ZONE. ON-SCREEN contains SPEED READOUT and GAME BADGE. ADVANCED contains FINER PATCHES, WIDER CULLING,
 LOADING SPEED, LATE PAD SAMPLING and SOFT SHADOWS. Loading speed offers Automatic, Short waits (Ace) and Off.
 Automatic works in Enhanced or Ace without an Ace package. Older game packages need rebuilding to use Automatic.
-Short waits requires Ace and a package with declared loading waits. On a game's page TEXTURE PACK FOLDER (EXPERIMENTAL) and, with a folder chosen,
-REMOVE TEXTURE PACK are the last rows of Picture.
+Short waits requires Ace and a package with declared loading waits. On a game's page TEXTURE PACK FOLDER (EXPERIMENTAL), ADD A TEXTURE PACK (.ZIP) and, with a pack chosen,
+REMOVE TEXTURE PACK are the last rows of Picture. The pack's name and count are on the row it came through; the other
+one reads None. While a .zip is added its row shows the progress, and its button is CANCEL, on every game's page.
 Each option has one focus stop and its name on the left, with an ACE ONLY tag where it applies. An Experimental
 option (LOADING SPEED and TEXTURE PACK, #5067) carries an EXPERIMENTAL tag the same way, and the panel repeats it. A library
 row with just On and Off uses the shared switch. A game also offers Library, so it keeps the value boxes.

@@ -39,6 +39,7 @@
 #include "nk_pbp_homebrew.h"
 #include "nk_platform.h"
 #include "nk_zip.h"
+#include "texrepl.h"
 /* ace.c is included below and calls setenv (ace_lite_setenv): glibc hides it under strict C99 unless a
  * POSIX feature level is selected before the first system header, and the guard inside ace.c is too late
  * once this file has already pulled the headers in. */
@@ -425,6 +426,8 @@ static bool discord_counting_open(void *ctx, const char *pipe_name) {
     s_discord_test_opens++;
     return false;
 }
+
+static void test_content_uri_path(char out[NK_MAX_PATH], const char *folder, const char *name);
 
 static void write_text_file(const char *path, const char *text) {
     FILE *file = fopen(path, "wb");
@@ -26364,6 +26367,461 @@ static void test_play_mode_texpack_settings(void) {
     printf("[PLAYER_STATE_TEST] a title's texture pack is chosen, refused, saved, read back and launched PASSED\n");
 }
 
+/* A texture pack's .zip added inside the player (#4081). The archives are made here, stored and
+ * by hand, so that a test can also hold what no ZIP writer of ours would write. */
+typedef struct {
+    const char *name;
+    const void *data;
+    size_t size;
+} TestZipFile;
+
+static size_t test_zip_put(uint8_t *out, size_t at, uint32_t value, size_t bytes) {
+    for (size_t i = 0; i < bytes; ++i) out[at + i] = (uint8_t)(value >> (8u * i));
+    return at + bytes;
+}
+
+/* Writes the files, then `empty` empty files named in digits. */
+static void test_zip_write(const char *path, const TestZipFile *files, size_t count, size_t empty) {
+    const size_t total = count + empty;
+    size_t cap = 22u, at = 0u;
+    for (size_t i = 0; i < total; ++i)
+        cap += 76u + 2u * (i < count ? strlen(files[i].name) : 8u) + (i < count ? files[i].size : 0u);
+    uint8_t *out = (uint8_t *)calloc(1, cap);
+    uint32_t *offsets = (uint32_t *)calloc(total ? total : 1u, sizeof(*offsets));
+    assert(out && offsets);
+    size_t central = 0u;
+    for (int pass = 0; pass < 2; ++pass) {
+        if (pass == 1) central = at;
+        for (size_t i = 0; i < total; ++i) {
+            char digits[16];
+            snprintf(digits, sizeof(digits), "%08u", (unsigned)i);
+            const char *name = i < count ? files[i].name : digits;
+            const size_t size = i < count ? files[i].size : 0u;
+            const uint32_t crc = size ? nk_zip_crc32(0u, files[i].data, size) : 0u;
+            if (pass == 0) offsets[i] = (uint32_t)at;
+            at = test_zip_put(out, at, pass == 0 ? 0x04034b50u : 0x02014b50u, 4u);
+            if (pass == 1) at = test_zip_put(out, at, 20u, 2u);
+            at = test_zip_put(out, at, 10u, 2u);
+            at = test_zip_put(out, at, 0u, 4u);            /* flags, stored */
+            at = test_zip_put(out, at, 0x00210000u, 4u);   /* 1980-01-01 */
+            at = test_zip_put(out, at, crc, 4u);
+            at = test_zip_put(out, at, (uint32_t)size, 4u);
+            at = test_zip_put(out, at, (uint32_t)size, 4u);
+            at = test_zip_put(out, at, (uint32_t)strlen(name), 2u);
+            at = test_zip_put(out, at, 0u, 2u);
+            if (pass == 1) {
+                at = test_zip_put(out, at, 0u, 4u);        /* comment, disk */
+                at = test_zip_put(out, at, 0u, 2u);
+                at = test_zip_put(out, at, 0u, 4u);
+                at = test_zip_put(out, at, offsets[i], 4u);
+            }
+            memcpy(out + at, name, strlen(name));
+            at += strlen(name);
+            if (pass == 0 && size) {
+                memcpy(out + at, files[i].data, size);
+                at += size;
+            }
+        }
+    }
+    const size_t end = at;
+    at = test_zip_put(out, at, 0x06054b50u, 4u);
+    at = test_zip_put(out, at, 0u, 4u);
+    at = test_zip_put(out, at, (uint32_t)total, 2u);
+    at = test_zip_put(out, at, (uint32_t)total, 2u);
+    at = test_zip_put(out, at, (uint32_t)(end - central), 4u);
+    at = test_zip_put(out, at, (uint32_t)central, 4u);
+    at = test_zip_put(out, at, 0u, 2u);
+    assert(at == cap);
+    write_binary_file(path, out, cap);
+    free(offsets);
+    free(out);
+}
+
+static size_t test_png_chunk(uint8_t *out, size_t at, const char *kind, const uint8_t *data,
+                             size_t size) {
+    const size_t start = at + 4u;
+    for (int i = 0; i < 4; ++i) out[at++] = (uint8_t)(size >> (24 - 8 * i));
+    memcpy(out + at, kind, 4u);
+    if (size) memcpy(out + at + 4u, data, size);
+    at += 4u + size;
+    const uint32_t crc = nk_zip_crc32(0u, out + start, size + 4u);
+    for (int i = 0; i < 4; ++i) out[at++] = (uint8_t)(crc >> (24 - 8 * i));
+    return at;
+}
+
+/* A 2 x 2 RGBA PNG of one colour, its image data stored (RFC 1950, 1951). */
+static size_t test_png_2x2(uint8_t out[128], const uint8_t rgba[4]) {
+    static const uint8_t header[13] = {0, 0, 0, 2, 0, 0, 0, 2, 8, 6, 0, 0, 0};
+    uint8_t rows[18] = {0}, z[29] = {0x78, 0x01, 1, 18, 0, 0xED, 0xFF};
+    uint32_t a = 1u, b = 0u;
+    for (int y = 0; y < 2; ++y)
+        for (int x = 0; x < 2; ++x) memcpy(rows + y * 9 + 1 + x * 4, rgba, 4u);
+    for (size_t i = 0; i < sizeof(rows); ++i) {
+        a = (a + rows[i]) % 65521u;
+        b = (b + a) % 65521u;
+    }
+    memcpy(z + 7, rows, sizeof(rows));
+    z[25] = (uint8_t)(b >> 8); z[26] = (uint8_t)b; z[27] = (uint8_t)(a >> 8); z[28] = (uint8_t)a;
+    memcpy(out, "\x89PNG\r\n\x1a\n", 8u);
+    size_t at = test_png_chunk(out, 8u, "IHDR", header, sizeof(header));
+    at = test_png_chunk(out, at, "IDAT", z, sizeof(z));
+    return test_png_chunk(out, at, "IEND", NULL, 0u);
+}
+
+typedef struct {
+    uint64_t free_bytes;
+    unsigned copies;
+    unsigned cancel_after;   /* cancelled once progress was reported this many times */
+    unsigned reports;
+    int64_t claim_bytes;     /* the size the "provider" reports (0: the file's own) */
+} TestTexpackZip;
+
+static TestTexpackZip g_texpack_zip;
+
+static bool test_texpack_zip_free(const char *path, uint64_t *available) {
+    assert(nk_platform_dir_exists(path));   /* the volume is asked at a folder that exists */
+    *available = g_texpack_zip.free_bytes;
+    return true;
+}
+
+static bool test_texpack_zip_cancelled(void *ctx) {
+    const TestTexpackZip *t = (const TestTexpackZip *)ctx;
+    return t->cancel_after && t->reports >= t->cancel_after;
+}
+
+static void test_texpack_zip_progress(void *ctx, uint64_t copied, int64_t expected) {
+    (void)copied;
+    (void)expected;
+    ++((TestTexpackZip *)ctx)->reports;
+}
+
+static ptrdiff_t test_texpack_zip_read(void *ctx, void *buf, size_t cap) {
+    return (ptrdiff_t)fread(buf, 1, cap, (FILE *)ctx);
+}
+
+static bool test_texpack_zip_copy(const char *source, const char *dest_dir,
+                                  const PlayerStageImportOptions *given, char *out_path,
+                                  size_t out_path_size, char *error, size_t error_size) {
+    PlayerStageImportOptions options = *given;
+    FILE *file = nk_fopen_utf8(source, "rb");
+    assert(file);
+    ++g_texpack_zip.copies;
+    options.expected_bytes = g_texpack_zip.claim_bytes ? g_texpack_zip.claim_bytes
+                                                       : nk_platform_get_file_size(source);
+    bool ok = player_stage_import_stream_verified(test_texpack_zip_read, file, dest_dir, "pack.zip",
+                                                  &options, out_path, out_path_size, NULL, error,
+                                                  error_size);
+    fclose(file);
+    return ok;
+}
+
+static bool test_texpack_zip_count(const char *name, bool is_dir, void *ctx) {
+    (void)is_dir;
+    if (strcmp(name, ".import.lock") != 0) ++*(unsigned *)ctx;
+    return true;
+}
+
+/* Runs the job as the worker does and ends it as the main thread does. Nothing is ever left in
+   the inbox. */
+static bool test_texpack_zip_add(PlayerApp *app, const char *source, PlayerTexpackZipError *error) {
+    char inbox[NK_MAX_PATH], copy[NK_MAX_PATH];
+    unsigned left = 0u;
+    assert(player_texpack_zip_inbox(inbox, sizeof(inbox)));
+    assert(player_app_texpack_zip_ask(app) && app->texpack_zip.request_picker);
+    app->texpack_zip.request_picker = false;
+    const PlayerTexpackZipJob job = {
+        .source = source, .disc_id = app->texpack_zip.key, .dest_dir = inbox,
+        .copy = test_texpack_zip_copy, .free_bytes = test_texpack_zip_free,
+        .cancelled = test_texpack_zip_cancelled, .progress = test_texpack_zip_progress,
+        .ctx = &g_texpack_zip,
+    };
+    app->last_error.error_code[0] = '\0';
+    app->active_view = VIEW_ACE_SETTINGS;
+    player_app_texpack_zip_begin(app);
+    assert(!player_app_texpack_zip_ask(app));   /* one at a time */
+    const bool ran = player_texpack_zip_run(&job, copy, error);
+    assert(ran == (copy[0] != '\0'));
+    const bool added = player_app_texpack_zip_end(app, ran ? copy : NULL, error);
+    assert(!app->texpack_zip.busy);
+    assert(nk_platform_list_dir(inbox, test_texpack_zip_count, &left) && left == 0u);
+    return added;
+}
+
+/* Refused with this sentence on a card, the title's pack as it was. */
+static void test_texpack_zip_refused(PlayerApp *app, const char *source, const char *sentence) {
+    PlayerTexpackZipError error;
+    char before[NK_MAX_PATH] = "", digest[65] = "", after[65] = "";
+    const char *pack = player_settings_title_pack(&app->settings, app->enhanced_page_disc);
+    if (pack) snprintf(before, sizeof(before), "%s", pack);
+    if (pack) assert(nk_disc_file_identity(before, NULL, digest, NULL, NULL));
+    assert(!test_texpack_zip_add(app, source, &error));
+    if (strstr(error.message, sentence) == NULL) {
+        fprintf(stderr, "wanted \"%s\", got \"%s\" (%s)\n", sentence, error.message, error.details);
+        assert(!"the refusal's sentence");
+    }
+    assert(strcmp(app->last_error.error_code, "TEXTURE_PACK_REFUSED") == 0 &&
+           strcmp(app->last_error.title, "Texture pack not added") == 0 &&
+           strstr(app->last_error.message, sentence) != NULL &&
+           strstr(app->last_error.message, " Nothing was changed.") != NULL);
+    app->active_view = VIEW_ACE_SETTINGS;
+    pack = player_settings_title_pack(&app->settings, app->enhanced_page_disc);
+    assert(pack ? strcmp(pack, before) == 0 : before[0] == '\0');
+    if (pack) assert(nk_disc_file_identity(before, NULL, after, NULL, NULL) &&
+                     strcmp(digest, after) == 0);
+}
+
+/* Failing before: there was no way to add a .zip. */
+static void test_texture_pack_zip(void) {
+    const char sep = nk_platform_path_separator();
+    char root[NK_MAX_PATH], data[NK_MAX_PATH], zip[NK_MAX_PATH], other[NK_MAX_PATH];
+    char installed[NK_MAX_PATH], folder[NK_MAX_PATH], inbox[NK_MAX_PATH], path[NK_MAX_PATH];
+    char place[64], place_dir[NK_MAX_PATH], ini[256], key_name[40], digest[65], copied[65];
+    uint8_t png[128];
+    static const uint8_t colour[4] = {0x11, 0x22, 0x33, 0xFF};
+    const size_t png_size = test_png_2x2(png, colour);
+    const NkTexReplId id = {.addr = 0x08800000u, .format = 3u, .dim = 0u, .clut_hash = 0u,
+                            .hash = 0xDEADBEEFu};
+    PlayerTexpackZipError error;
+    test_content_uri_path(root, native_test_get_root(), "texpack-zip");
+    test_content_uri_path(zip, root, "pack.zip");
+    test_content_uri_path(other, root, "other.zip");
+    assert(nk_platform_mkdir_p(root) && nk_platform_get_app_data_dir(data, sizeof(data)));
+    snprintf(key_name, sizeof(key_name), "%016llx%08x",
+             (unsigned long long)nk_texrepl_cache_key(id.addr, id.format, id.dim, id.clut_hash),
+             id.hash);
+    snprintf(ini, sizeof(ini), "[options]\nversion = 1\nhash = quick\n[hashes]\n%s = sub/a.png\n",
+             key_name);
+
+    PlayerApp *app = (PlayerApp *)calloc(1, sizeof(PlayerApp));
+    assert(app);
+    player_app_settings_init_default(&app->settings);
+    test_content_uri_path(app->settings_path, root, "settings.json");
+    nk_library_init(&app->library);
+    test_content_uri_path(app->library.library_path, root, "library.json");
+    {
+        NkGameEntry entry;
+        seed_entry(&entry, "TEST95011", "Synthetic Pack Title");
+        assert(nk_library_add_or_update(&app->library, &entry) == NK_OK);
+        seed_entry(&entry, "TEST95012", "Synthetic Other Title");
+        assert(nk_library_add_or_update(&app->library, &entry) == NK_OK);
+        player_app_sync_library(app);
+        assert(app->game_count == 2 && player_app_find_game_by_disc_id(app, "TEST95011") == 0);
+    }
+    snprintf(place, sizeof(place), "texture-packs%cTEST95011", sep);
+    test_content_uri_path(place_dir, data, place);
+    test_content_uri_path(installed, place_dir, "textures.zip");
+    memset(&g_texpack_zip, 0, sizeof(g_texpack_zip));
+    g_texpack_zip.free_bytes = 1u << 30;
+    assert(!player_app_texpack_zip_ask(app));   /* no title's page is open */
+    player_app_open_title_enhanced(app, 0);
+
+    /* A pack inside its own folder, with a macOS leftover beside it: the usual download. The copy
+       is the picked file byte for byte, and the texture replacement reads its image. */
+    const TestZipFile good[] = {
+        {"HD Pack/textures.ini", ini, strlen(ini)}, {"HD Pack/sub/a.png", png, png_size},
+        {"__MACOSX/._x", "x", 1u}};
+    test_zip_write(zip, good, 3u, 0u);
+    assert(test_texpack_zip_add(app, zip, &error));
+    assert(strcmp(player_settings_title_pack(&app->settings, "TEST95011"), installed) == 0);
+    assert(player_app_title_pack_from_zip(app, "TEST95011") &&
+           !player_app_title_pack_from_zip(app, "TEST95012"));
+    assert(player_app_title_part(app, 0, PLAYER_PART_TEXPACK) == 1);
+    assert(player_app_title_pack_info(app, 0)->ok && player_app_title_pack_info(app, 0)->textures == 1u);
+    assert(nk_disc_file_identity(zip, NULL, digest, NULL, NULL) &&
+           nk_disc_file_identity(installed, NULL, copied, NULL, NULL) && strcmp(digest, copied) == 0);
+    {
+        char why[256];
+        NkTexReplHit hit;
+        NkTexRepl *pack = nk_texrepl_open(installed, 0u, why, sizeof(why));
+        assert(pack && nk_texrepl_is_zip(pack) && nk_texrepl_lookup(pack, &id, &hit));
+        assert(hit.w == 2 && hit.h == 2 && memcmp(&hit.rgba[3], colour, 4u) == 0);
+        nk_texrepl_unpin(pack, &hit);
+        nk_texrepl_close(pack);
+    }
+    /* A launch gets the file, and an Authentic one nothing. */
+    {
+        NkRuntimeConfig *config = (NkRuntimeConfig *)calloc(1, sizeof(*config));
+        assert(config);
+        app->settings.enhanced.library = PLAYER_PLAY_ENHANCED;
+        player_play_config_session(&app->settings, "TEST95011", false, false, config, NULL);
+        assert(strcmp(config->texpack_dir, installed) == 0);
+        app->settings.enhanced.library = PLAYER_PLAY_AUTHENTIC;
+        player_play_config_session(&app->settings, "TEST95011", false, false, config, NULL);
+        assert(config->texpack_dir[0] == '\0');
+        free(config);
+    }
+
+    /* Every refusal keeps the pack in place, byte for byte. */
+    const TestZipFile bare[] = {{"textures.ini", ini, strlen(ini)}, {"sub/a.png", png, png_size}};
+    char *bytes;
+    size_t size = 0u;
+    {
+        /* One byte of the image: only the checksum tells. */
+        test_zip_write(other, bare, 2u, 0u);
+        FILE *file = fopen(other, "rb+");
+        assert(file && fseek(file, (long)(30u + 12u + strlen(ini) + 30u + 9u + 60u), SEEK_SET) == 0);
+        const int was = fgetc(file);
+        assert(was != EOF && fseek(file, -1L, SEEK_CUR) == 0 && fputc(was ^ 1, file) != EOF);
+        assert(fclose(file) == 0);
+        test_texpack_zip_refused(app, other, "This .zip is damaged or incomplete.");
+        assert(strstr(app->last_error.details, "ZIP_CRC") != NULL);
+        /* Half of a download. */
+        test_zip_write(other, bare, 2u, 0u);
+        size = (size_t)nk_platform_get_file_size(other);
+        bytes = (char *)malloc(size);
+        file = fopen(other, "rb");
+        assert(bytes && file && fread(bytes, 1u, size, file) == size && fclose(file) == 0);
+        write_binary_file(other, (const unsigned char *)bytes, size - 8u);
+        test_texpack_zip_refused(app, other, "This .zip is damaged or incomplete.");
+        /* The ZIP64 marker, which a ZIP of 65,535 files or more carries. */
+        memset(bytes + size - 14u, 0xFF, 4u);
+        write_binary_file(other, (const unsigned char *)bytes, size);
+        test_texpack_zip_refused(app, other, "This .zip is too big for Nakagawa to use directly. "
+                                             "Unpack it");
+        assert(strstr(app->last_error.details, "ZIP_ZIP64") != NULL);
+        free(bytes);
+    }
+    const TestZipFile climbs[] = {{"textures.ini", ini, strlen(ini)}, {"../a.png", png, png_size}};
+    test_zip_write(other, climbs, 2u, 0u);
+    test_texpack_zip_refused(app, other, "This .zip has a file name that isn't safe to use.");
+    const TestZipFile backslash[] = {{"textures.ini", ini, strlen(ini)}, {"sub\\a.png", png, png_size}};
+    test_zip_write(other, backslash, 2u, 0u);
+    test_texpack_zip_refused(app, other, "This .zip was made in a way Nakagawa can't read. Unpack it");
+    test_zip_write(other, bare, 2u, 65533u);
+    test_texpack_zip_refused(app, other, "This .zip is too big for Nakagawa to use directly.");
+    write_text_file(other, "a page that says the download is ready, not the download");
+    test_texpack_zip_refused(app, other, "This file isn't a ZIP.");
+    const TestZipFile photos[] = {{"photo.png", png, png_size}, {"readme.txt", "hi", 2u}};
+    test_zip_write(other, photos, 2u, 0u);
+    test_texpack_zip_refused(app, other, "This .zip isn't a texture pack.");
+    /* Packs, where a ZIP is not read as one: the folder row takes them unpacked. */
+    char image[64];
+    snprintf(image, sizeof(image), "%s.png", key_name);
+    const TestZipFile named[] = {{image, png, png_size}};
+    test_zip_write(other, named, 1u, 0u);
+    test_texpack_zip_refused(app, other, "Unpack the .zip, then choose the pack's folder");
+    const TestZipFile deep[] = {{"PSP/TEXTURES/TEST95011/textures.ini", ini, strlen(ini)}};
+    test_zip_write(other, deep, 1u, 0u);
+    test_texpack_zip_refused(app, other, "Unpack the .zip, then choose the pack's folder");
+    const char *elsewhere = "[options]\nhash = quick\n[games]\nULUS10515 = textures.ini\n";
+    const TestZipFile foreign[] = {{"textures.ini", elsewhere, strlen(elsewhere)}};
+    test_zip_write(other, foreign, 1u, 0u);
+    test_texpack_zip_refused(app, other, "This texture pack is for ULUS10515, not this game.");
+    const TestZipFile odd[] = {{"textures.ini", "[options]\nhash = md5\n", 21u}};
+    test_zip_write(other, odd, 1u, 0u);
+    test_texpack_zip_refused(app, other, "This texture pack can't be used: ");
+
+    /* The space it needs, before it is taken, with both sizes. */
+    g_texpack_zip.free_bytes = 3u << 20;
+    g_texpack_zip.claim_bytes = 5 << 20;
+    test_zip_write(other, bare, 2u, 0u);
+    test_texpack_zip_refused(app, other, "This pack needs 5.00 MB, but only 3.00 MB is free.");
+    g_texpack_zip.free_bytes = UINT64_MAX;
+    g_texpack_zip.claim_bytes = 0x100000000ll;   /* over what a ZIP without ZIP64 can be */
+    test_texpack_zip_refused(app, other, "This .zip is too big for Nakagawa to use directly.");
+    g_texpack_zip.claim_bytes = 0;
+    g_texpack_zip.free_bytes = 1u << 30;
+
+    /* Cancel, while it copies and while it checks: no card, no change. */
+    for (unsigned after = 1u; after <= 2u; ++after) {
+        const size_t big = 100000u;
+        uint8_t *padding = (uint8_t *)calloc(1, big);
+        const TestZipFile longer[] = {{"textures.ini", ini, strlen(ini)}, {"b.bin", padding, big}};
+        assert(padding);
+        test_zip_write(other, longer, 2u, 0u);
+        g_texpack_zip.reports = 0u;
+        g_texpack_zip.cancel_after = after;
+        assert(!test_texpack_zip_add(app, other, &error));
+        assert(g_texpack_zip.reports == after && error.message[0] == '\0' &&
+               app->last_error.error_code[0] == '\0');
+        assert(nk_disc_file_identity(installed, NULL, copied, NULL, NULL) && strcmp(digest, copied) == 0);
+        free(padding);
+    }
+    g_texpack_zip.cancel_after = 0u;
+    {
+        char copy[NK_MAX_PATH] = "";
+        test_zip_write(other, bare, 2u, 0u);
+        g_texpack_zip.reports = g_texpack_zip.cancel_after = 1u;
+        assert(!player_texpack_zip_check(other, "TEST95011", test_texpack_zip_cancelled,
+                                         &g_texpack_zip, NULL));
+        g_texpack_zip.cancel_after = 0u;
+        assert(player_texpack_zip_check(other, "TEST95011", NULL, NULL, NULL) && !copy[0]);
+    }
+
+    /* What a crash left in the inbox does not stop the next one, and goes. */
+    assert(player_texpack_zip_inbox(inbox, sizeof(inbox)));
+    test_content_uri_path(path, inbox, "pack.zip");
+    write_text_file(path, "half a pack");
+    /* Another pack takes the old one's place. */
+    assert(test_texpack_zip_add(app, other, &error));
+    assert(nk_disc_file_identity(other, NULL, digest, NULL, NULL) &&
+           nk_disc_file_identity(installed, NULL, copied, NULL, NULL) && strcmp(digest, copied) == 0);
+
+    /* While a game runs the pack stays as it is: a finished copy waits, and Remove and another
+       choice say why. */
+    app->is_game_running = true;
+    assert(!player_app_texpack_zip_can_end(app));
+    player_app_clear_enhanced_page_pack(app);
+    assert(strcmp(app->last_error.title, "Stop the game first") == 0 &&
+           nk_platform_file_exists(installed));
+    app->active_view = VIEW_ACE_SETTINGS;
+    test_content_uri_path(folder, root, "my folder");
+    assert(nk_platform_mkdir_p(folder));
+    test_content_uri_path(path, folder, "textures.ini");
+    write_text_file(path, ini);
+    assert(!player_app_set_title_pack(app, 0, folder) && nk_platform_file_exists(installed));
+    app->is_game_running = false;
+    app->active_view = VIEW_PREREQ_PROGRESS;
+    assert(!player_app_texpack_zip_can_end(app));   /* a card would cover another page */
+    app->active_view = VIEW_ACE_SETTINGS;
+    assert(player_app_texpack_zip_can_end(app));
+
+    /* A folder takes the copy's place, and Remove then leaves that folder alone. */
+    assert(player_app_set_title_pack(app, 0, folder));
+    assert(!nk_platform_file_exists(installed) && !player_app_title_pack_from_zip(app, "TEST95011"));
+    player_app_clear_enhanced_page_pack(app);
+    assert(player_settings_title_pack(&app->settings, "TEST95011") == NULL &&
+           nk_platform_file_exists(path));
+
+    /* Remove deletes the copy and nothing else: not the picked file, not a file beside the copy. */
+    assert(test_texpack_zip_add(app, zip, &error));
+    test_content_uri_path(path, place_dir, "notes.txt");
+    write_text_file(path, "mine");
+    player_app_clear_enhanced_page_pack(app);
+    assert(player_settings_title_pack(&app->settings, "TEST95011") == NULL &&
+           player_app_title_part(app, 0, PLAYER_PART_TEXPACK) == -1);
+    assert(!nk_platform_file_exists(installed) && nk_platform_file_exists(zip) &&
+           nk_platform_file_exists(path));
+    assert(remove(path) == 0);
+
+    /* A game that left the library while its pack was copied takes nothing. */
+    {
+        char copy[NK_MAX_PATH];
+        test_content_uri_path(copy, inbox, "late.zip");
+        write_text_file(copy, "late");
+        snprintf(app->texpack_zip.key, sizeof(app->texpack_zip.key), "TEST95099");
+        assert(!player_app_texpack_zip_end(app, copy, NULL) && !nk_platform_file_exists(copy));
+    }
+
+    /* Removing the game counts the copy, deletes it and forgets it. */
+    assert(test_texpack_zip_add(app, zip, &error));
+    {
+        PlayerRemovalPlan plan;
+        char why[512];
+        assert(player_app_plan_game_removal(app, 0, &plan));
+        assert(plan.kind_present[PLAYER_REMOVAL_TEXPACK] &&
+               plan.kind_bytes[PLAYER_REMOVAL_TEXPACK] ==
+                   (uint64_t)nk_platform_get_file_size(installed));
+        assert(player_app_remove_game_and_data(app, 0, 0u, why, sizeof(why)));
+        assert(!nk_platform_file_exists(installed));
+        assert(!nk_platform_dir_exists(place_dir));
+        assert(player_settings_title_pack(&app->settings, "TEST95011") == NULL);
+    }
+    free(app);
+    assert(nk_platform_remove_tree(root, NULL));
+    printf("[PLAYER_STATE_TEST] a texture pack's .zip is added, refused, cancelled, replaced and removed PASSED\n");
+}
+
 /* Settings > Enhanced opened from a title (#2055): the page's rows act on that title, Back
  * returns to the library's title page, and any other view clears it. */
 static void test_play_mode_title_page(void) {
@@ -33481,6 +33939,7 @@ int main(int argc, char **argv) {
     test_play_mode_line_room();
     test_play_mode_upscale_settings();
     test_play_mode_texpack_settings();
+    test_texture_pack_zip();
     test_texture_pack_path_rules();
     test_play_mode_texscale_settings();
     test_play_mode_depth_settings();

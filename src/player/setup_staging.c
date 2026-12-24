@@ -1723,13 +1723,32 @@ static bool stage_import_sweep_entry(const char *name, bool is_dir, void *ctx) {
     const StageImportSweep *sweep = (const StageImportSweep *)ctx;
     size_t len = strlen(name);
     bool temp = name[0] == '.' && len > 5u && strcmp(name + len - 4, ".tmp") == 0;
-    /* The font inbox holds only unpublished copies, including a copy left by
+    /* An inbox (the fonts', a texture pack's) holds only unpublished copies, including a copy left by
      * a crash during font-cache import. The same lock guards consumption. */
     if (!is_dir && (temp || (sweep->fonts && strcmp(name, ".import.lock") != 0))) {
         char path[NK_MAX_PATH];
         if (stage_title_join(path, sizeof(path), sweep->dir, name)) (void)nk_remove_utf8(path);
     }
     return true;
+}
+
+static bool stage_import_left_entry(const char *name, bool is_dir, void *ctx) {
+    if (!is_dir && strcmp(name, ".import.lock") != 0) *(bool *)ctx = true;
+    return true;
+}
+
+bool player_stage_clear_inbox(const char *dir) {
+    char lock_path[NK_MAX_PATH];
+    PlayerStageLock lock;
+    if (nk_platform_path_missing(dir)) return true;
+    if (!stage_title_join(lock_path, sizeof(lock_path), dir, ".import.lock") ||
+        stage_lock_acquire(dir, lock_path, &lock) != 1) return false;
+    StageImportSweep sweep = { dir, true };
+    bool left = false;
+    bool ok = nk_platform_list_dir(dir, stage_import_sweep_entry, &sweep) &&
+              nk_platform_list_dir(dir, stage_import_left_entry, &left);
+    stage_lock_release(&lock);
+    return ok && !left;
 }
 
 static bool stage_import_cancelled(const PlayerStageImportOptions *options) {

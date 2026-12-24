@@ -161,6 +161,11 @@ typedef struct PlayerStageImportLease PlayerStageImportLease;
  * excludes recovery by another launcher until it is released. */
 bool player_stage_finish_import(PlayerStageImportLease *lease, bool committed);
 bool player_stage_recover_imports(const char *library_path);
+/* Empties a folder that player_stage_import_stream_verified copies into and nothing else uses:
+ * what a copy stopped by a crash left there. Takes that copy's lock, so a copy running in another
+ * window is left alone. True when the folder is empty or missing; false when it is in use or a
+ * file could not be removed. */
+bool player_stage_clear_inbox(const char *dir);
 #ifdef NK_PLAYER_STATE_TEST_SEAMS
 void player_stage_test_crash_import(PlayerStageImportLease *lease);
 #endif

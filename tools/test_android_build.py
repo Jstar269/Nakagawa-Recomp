@@ -1468,7 +1468,14 @@ class AndroidAppContractTests(unittest.TestCase):
         self.assertIn("player_font_import_documents(job->fonts, content_import_font_document,", worker)
         self.assertIn("player_host_import_content_uri(", document)
         # The third caller is the exported-file job (#4212): one private copy, unpacked by the consume step.
-        self.assertEqual(source.count("player_host_import_content_uri("), 3)
+        # The fourth is a texture pack's .zip (#4081), copied by its own worker.
+        pack_copy = source.split("static bool texpack_zip_copy(", 1)[1].split("\n}", 1)[0]
+        pack_worker = source.split("static int SDLCALL texpack_zip_worker(", 1)[1].split("\n}", 1)[0]
+        pack_start = source.split("static void texpack_zip_start(", 1)[1].split("\n}", 1)[0]
+        self.assertIn("player_host_import_content_uri(", pack_copy)
+        self.assertIn(".copy = texpack_zip_copy,", pack_worker)
+        self.assertIn('SDL_CreateThread(texpack_zip_worker, "texpack-zip", work)', pack_start)
+        self.assertEqual(source.count("player_host_import_content_uri("), 4)
 
     def test_the_launcher_opens_no_file_from_its_start(self) -> None:
         """SDLActivity.onCreate (SDL3 3.4.22) hands the path of the start intent's data to

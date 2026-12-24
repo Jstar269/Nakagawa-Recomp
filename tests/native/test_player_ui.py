@@ -5259,7 +5259,7 @@ class NativePlayerUiTests(unittest.TestCase):
         "enhanced_on_screen": str((0x63 << 24) + 0x510),
         "enhanced_advanced": str((0x63 << 24) + 0x514),
         "pacing": str(0x4502), "texpack_choose": str(0x455A),
-        "texpack_remove": str(0x455B),
+        "texpack_remove": str(0x455B), "texpack_zip": str(0x4713),
         "launcher_music": str(0x4557), "music_volume_down": str(0x4558),
         "music_volume_up": str(0x4559),
         "save_backups_down": str(0x45BA), "save_backups_up": str(0x45BB),
@@ -7982,6 +7982,7 @@ class NativePlayerUiTests(unittest.TestCase):
         title_open = (*self.OPEN_FIRST, *self.TITLE_TO_PLAY_MODE, "KEY_TAB", "WAIT_MS=80",
                       "KEY_RETURN", "WAIT_MS=250")
         rows = self.enhanced_tab_rows(0, own_page=True)
+        rows = rows[:rows.index(self.SETTINGS_FOCUS["texpack_choose"]) + 1]
         # Down from Graphics preset: Play mode, the Picture tab, then its rows to the pack's.
         walk = ("PAD_DPAD_DOWN", "WAIT_MS=50") * (2 + len(rows)) + ("WAIT_MS=150",)
         with tempfile.TemporaryDirectory(prefix=".player-ui-pack-", dir=ROOT) as tmp:
@@ -8013,6 +8014,74 @@ class NativePlayerUiTests(unittest.TestCase):
                                      f"no run of the panel's text is drawn past it: {shown[-1]}")
                     self.assertIn(name, shown[-1]["text"].replace("^", ""),
                                   f"the folder's name is shown whole: {shown[-1]}")
+
+    def test_next_ui_adds_and_removes_a_texture_pack_zip(self) -> None:
+        """#4081: on a game's Enhanced page, Add a texture pack (.zip) opens the file picker, and
+        the picked file is copied into Nakagawa's data folder, chosen and turned on. Remove then
+        deletes that copy and not the picked file. A file that isn't a pack is refused on a card.
+        The controls are reached with the d-pad at 1280x720, and at Larger text in a 960x540
+        window. Failing before: there was no such row."""
+        # A data folder of its own holds no fonts, so the font note's two buttons come first.
+        title_open = (*self.OPEN_FIRST, *(("KEY_TAB", "WAIT_MS=80") * 2),
+                      *self.TITLE_TO_PLAY_MODE, "KEY_TAB", "WAIT_MS=80", "KEY_RETURN",
+                      "WAIT_MS=250")
+        rows = self.enhanced_tab_rows(0, own_page=True)
+        walk = ("PAD_DPAD_DOWN", "WAIT_MS=50") * (2 + len(rows)) + ("WAIT_MS=150",)
+        with tempfile.TemporaryDirectory(prefix=".player-ui-pack-zip-", dir=ROOT) as tmp:
+            pack = Path(tmp) / "HD pack.zip"
+            with zipfile.ZipFile(pack, "w", zipfile.ZIP_DEFLATED) as archive:
+                archive.writestr("HD pack/textures.ini",
+                                 "[options]\nversion = 1\nhash = quick\n[hashes]\n"
+                                 "0880000004040000deadbeef = a.png\n")
+                archive.writestr("HD pack/a.png", b"not decoded here")
+            other = Path(tmp) / "photos.zip"
+            with zipfile.ZipFile(other, "w") as archive:
+                archive.writestr("photo.png", b"a photo")
+            settings: dict[str, object] = {
+                **self.LIBRARY_ENHANCED, "title_play": {"TEST00005": {"mode": "enhanced"}}}
+            stored = "texture-packs/TEST00005/textures.zip"
+            add = (*title_open, *walk, "PAD_SOUTH", "WAIT_MS=200", f"PICK_FILE={pack}",
+                   "WAIT_MS=1500")
+            for width, height, text_size in ((1280, 720, 100), (960, 540, 150)):
+                with self.subTest(window=f"{width}x{height}", text=text_size):
+                    run = self.next_ui_run("library", add, width=width, height=height,
+                                           settings={**settings, "text_size": text_size},
+                                           wait_background=True, dedicated_data_root=True)
+                    after = run["settings"]
+                    assert isinstance(after, dict)
+                    self.assertIn("[PLAYER] Texture pack added from a .zip.", run["stdout"])
+                    self.assertTrue(after["texture_packs"]["TEST00005"].replace("\\", "/")
+                                    .endswith(stored), after["texture_packs"])
+                    self.assertEqual(after["title_play"]["TEST00005"]["texpack"], "on")
+                    files = run["dedicated_files"]
+                    assert isinstance(files, list)
+                    self.assertEqual([name for name in files if "pack" in name.lower() and
+                                      name.endswith((".zip", ".tmp"))], [stored])
+                    shown = [panel for panel in self.enhanced_panels(run)
+                             if panel["focus"] == self.SETTINGS_FOCUS["texpack_zip"]]
+                    self.assertTrue(shown, run["stdout"])
+                    self.assertEqual({panel["outside"] for panel in shown}, {"0"}, shown)
+                    self.assertIn("1 texture", " ".join(shown[-1]["text"].split("^")))
+            with self.subTest("remove"):
+                run = self.next_ui_run(
+                    "library", (*add, "PAD_DPAD_DOWN", "WAIT_MS=100", "PAD_SOUTH", "WAIT_MS=200"),
+                    settings=settings, wait_background=True, dedicated_data_root=True)
+                after = run["settings"]
+                assert isinstance(after, dict)
+                self.assertIn("[PLAYER] Texture pack added from a .zip.", run["stdout"])
+                self.assertIn(self.SETTINGS_FOCUS["texpack_remove"], self.focus_trail(run))
+                self.assertEqual(after["texture_packs"], {})
+                self.assertNotIn(stored, run["dedicated_files"])
+                self.assertTrue(pack.is_file())
+            with self.subTest("not a pack"):
+                run = self.next_ui_run(
+                    "library", (*title_open, *walk, "PAD_SOUTH", "WAIT_MS=200",
+                                f"PICK_FILE={other}", "WAIT_VIEW=error,5000", "WAIT_MS=100"),
+                    settings=settings, wait_background=True, dedicated_data_root=True)
+                frames = run["frames"]
+                assert isinstance(frames, list)
+                self.assertEqual(frames[-1]["error"], "TEXTURE_PACK_REFUSED")
+                self.assertIn("This .zip isn't a texture pack.", run["stderr"])
 
     def test_a_dedicated_data_root_keeps_everything_out_of_the_default_profile(self) -> None:
         """--user-data-root=<folder> opens the player on a second profile, for example a
@@ -12784,12 +12853,12 @@ class NativePlayerUiTests(unittest.TestCase):
 
     def enhanced_tab_rows(self, tab: int, own_page: bool) -> list[str]:
         """One tab's rows as the page lists them, top to bottom: its parts, then Frame pacing
-        on Motion and, on a game's own page, the Texture pack folder row on Picture."""
+        on Motion and, on a game's own page, the texture pack's folder and .zip rows on Picture."""
         rows = [self.enhanced_row_focus(part) for part in self.ENHANCED_GROUPS[tab][1]]
         if tab == 1:
             rows.append(self.SETTINGS_FOCUS["pacing"])
         if tab == 0 and own_page:
-            rows.append(self.SETTINGS_FOCUS["texpack_choose"])
+            rows += [self.SETTINGS_FOCUS["texpack_choose"], self.SETTINGS_FOCUS["texpack_zip"]]
         return rows
     @staticmethod
     def enhanced_layouts(run: dict[str, object]) -> list[dict[str, str]]:

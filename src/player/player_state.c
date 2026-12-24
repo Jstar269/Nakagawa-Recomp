@@ -236,6 +236,15 @@ void player_app_init(PlayerApp *app) {
                  "An interrupted disc import could not be recovered.");
         fprintf(stderr, "[PLAYER] DISC_IMPORT_FAILED: %s\n", app->library_notice);
     }
+    {
+        /* A texture pack's copy a crash left, up to 4 GB (#4081). One another window is making
+           now stays. */
+        char inbox[NK_MAX_PATH];
+        if (player_texpack_zip_inbox(inbox, sizeof(inbox)) &&
+            !player_stage_clear_inbox(inbox)) {
+            fprintf(stderr, "[PLAYER] The texture pack import folder was not emptied.\n");
+        }
+    }
 
     (void)player_saves_recover(NULL, 0u);
     /* Told once at start: a game whose old folder an older Nakagawa saved to after the move. */
@@ -4497,10 +4506,57 @@ const PlayerTexturePackInfo *player_app_title_pack_info(const PlayerApp *app, in
     return now && strcmp(now, app->texpack_page_path) == 0 ? &app->texpack_page_info : NULL;
 }
 
+/* <data>/texture-packs/<key>/textures.zip, the copy "Add a texture pack (.zip)" keeps (#4081),
+   and its folder. */
+static bool texpack_zip_path(const char *key, char folder[NK_MAX_PATH], char path[NK_MAX_PATH]) {
+    char root[NK_MAX_PATH];
+    const char sep = nk_platform_path_separator();
+    if (!nk_platform_get_app_data_dir(root, sizeof(root))) return false;
+    int n = snprintf(folder, NK_MAX_PATH, "%s%ctexture-packs%c%s", root, sep, sep, key);
+    if (n <= 0 || n >= NK_MAX_PATH) return false;
+    n = snprintf(path, NK_MAX_PATH, "%s%ctextures.zip", folder, sep);
+    return n > 0 && n < NK_MAX_PATH;
+}
+
+bool player_app_title_pack_from_zip(const PlayerApp *app, const char *disc_id) {
+    char key[PLAYER_DISC_ID_KEY_LEN], folder[NK_MAX_PATH], path[NK_MAX_PATH];
+    if (!app || !disc_id || !player_disc_id_key(disc_id, key)) return false;
+    const char *pack = player_settings_title_pack(&app->settings, key);
+    return pack && texpack_zip_path(key, folder, path) &&
+           nk_platform_compare_file_names(pack, path) == 0;
+}
+
+/* Deletes the copy, and its folder when nothing else is in it. */
+static bool texpack_zip_delete(const char *key) {
+    char folder[NK_MAX_PATH], path[NK_MAX_PATH];
+    if (!texpack_zip_path(key, folder, path)) return false;
+    if (!nk_platform_path_missing(path) && nk_remove_utf8(path) != 0) return false;
+    (void)nk_platform_remove_empty_dir(folder);
+    return true;
+}
+
+static void texpack_card(PlayerApp *app, const char *title, const char *message,
+                         const char *details) {
+    player_app_set_error_with_details(app, "TEXTURE_PACK_REFUSED", title, message, details, "Back",
+                                      app->active_view == VIEW_ERROR ? VIEW_LIBRARY
+                                                                     : app->active_view);
+}
+
+/* Whether a game that runs or starts may be reading the title's copy; a card then says so. */
+static bool texpack_zip_in_use(PlayerApp *app, const char *key) {
+    if (!player_app_title_pack_from_zip(app, key) ||
+        (!app->is_game_running && !app->launch_pending)) return false;
+    texpack_card(app, NK_UI_STR(TEXPACK_ZIP_GAME_RUNNING_TITLE),
+                 NK_UI_STR(TEXPACK_ZIP_GAME_RUNNING), NULL);
+    return true;
+}
+
 bool player_app_set_title_pack(PlayerApp *app, int game_index, const char *path) {
     if (!app || game_index < 0 || game_index >= app->game_count) return false;
     PlayerTitlePlay entry;
     if (!title_play_entry(app, game_index, &entry)) return false;
+    const bool had_zip = player_app_title_pack_from_zip(app, entry.key);
+    if (texpack_zip_in_use(app, entry.key)) return false;
     PlayerTexturePackInfo info;
     char message[512];
     if (!player_texture_pack_inspect(path, entry.key, &info)) {
@@ -4527,6 +4583,14 @@ bool player_app_set_title_pack(PlayerApp *app, int game_index, const char *path)
     if (!player_app_title_play_store(app, &entry)) return false;
     player_dev_log_add(app, "settings", "texture pack for %s: %s (%llu textures)", entry.key,
                        info.name, (unsigned long long)info.textures);
+    /* A folder took the place of the copy made from a .zip, which nothing would read again. */
+    if (had_zip && !player_app_title_pack_from_zip(app, entry.key) &&
+        !texpack_zip_delete(entry.key)) {
+        fprintf(stderr, "[PLAYER] The old texture pack's copy could not be deleted; removing the "
+                        "game deletes it.\n");
+        player_dev_log_add(app, "settings", "the old texture pack copy for %s was not deleted",
+                           entry.key);
+    }
     maybe_persist_settings(app);
     player_app_refresh_pack_page_if_shown(app, entry.key);
     return true;
@@ -4536,12 +4600,327 @@ void player_app_clear_title_pack(PlayerApp *app, int game_index) {
     if (!app || game_index < 0 || game_index >= app->game_count) return;
     PlayerTitlePlay entry;
     if (!title_play_entry(app, game_index, &entry)) return;
+    if (player_app_title_pack_from_zip(app, entry.key)) {
+        if (texpack_zip_in_use(app, entry.key)) return;
+        if (!texpack_zip_delete(entry.key)) {
+            texpack_card(app, NK_UI_STR(TEXPACK_ZIP_NOT_REMOVED_TITLE),
+                         NK_UI_STR(TEXPACK_ZIP_NOT_REMOVED), NULL);
+            return;
+        }
+    }
     (void)title_pack_store(&app->settings, entry.key, NULL);
     entry.part[PLAYER_PART_TEXPACK] = -1;
     if (!player_app_title_play_store(app, &entry)) return;
     player_dev_log_add(app, "settings", "texture pack for %s removed", entry.key);
     maybe_persist_settings(app);
     player_app_refresh_pack_page_if_shown(app, entry.key);
+}
+
+/* ---- A texture pack's .zip (#4081) ---- */
+
+/* Without ZIP64, which nk_zip.h refuses, no archive a pack comes in is longer. */
+#define TEXPACK_ZIP_MAX_BYTES 0xFFFFFFFFull
+/* The runtime reads no file of a pack over this (texrepl.h), so a longer one, which it skips, is
+   not read here either: its unpacked size is the archive's word and could be gigabytes. */
+#define TEXPACK_ZIP_MAX_FILE (64u << 20)
+
+static bool texpack_zip_refuse(PlayerTexpackZipError *error, const char *message,
+                               const char *details) {
+    if (error) {
+        snprintf(error->message, sizeof(error->message), "%s", message);
+        snprintf(error->details, sizeof(error->details), "%s", details ? details : "");
+    }
+    return false;
+}
+
+/* The archive reader's refusal, as a sentence that says what the player can do. */
+static bool texpack_zip_refuse_status(PlayerTexpackZipError *error, const NkZipError *zip) {
+    const char *message = NK_UI_STR(TEXPACK_ZIP_DAMAGED);
+    char details[sizeof(error->details)];
+    switch (zip->status) {
+    case NK_ZIP_ERR_NOT_ZIP:
+        message = NK_UI_STR(TEXPACK_ZIP_NOT_A_ZIP);
+        break;
+    case NK_ZIP_ERR_ZIP64: case NK_ZIP_ERR_TOO_MANY_ENTRIES: case NK_ZIP_ERR_TOO_LARGE:
+        message = NK_UI_STR(TEXPACK_ZIP_TOO_BIG);
+        break;
+    case NK_ZIP_ERR_IO: case NK_ZIP_ERR_NO_MEMORY: case NK_ZIP_ERR_ARGUMENT:
+        message = NK_UI_STR(TEXPACK_ZIP_UNREADABLE);
+        break;
+    case NK_ZIP_ERR_NAME_ABSOLUTE: case NK_ZIP_ERR_NAME_DRIVE: case NK_ZIP_ERR_NAME_PARENT:
+        message = NK_UI_STR(TEXPACK_ZIP_UNSAFE);
+        break;
+    /* Whole archives this reader does not take: another program can unpack them. */
+    case NK_ZIP_ERR_METHOD: case NK_ZIP_ERR_ENCRYPTED: case NK_ZIP_ERR_FLAGS:
+    case NK_ZIP_ERR_MULTI_DISK:
+    case NK_ZIP_ERR_NAME_TOO_LONG: case NK_ZIP_ERR_NAME_BACKSLASH: case NK_ZIP_ERR_NAME_DOT:
+    case NK_ZIP_ERR_NAME_EMPTY_SEGMENT: case NK_ZIP_ERR_NAME_CHARACTER:
+    case NK_ZIP_ERR_NAME_RESERVED: case NK_ZIP_ERR_NAME_ENCODING: case NK_ZIP_ERR_NAME_TOO_DEEP:
+    case NK_ZIP_ERR_NAME_DUPLICATE: case NK_ZIP_ERR_NAME_CONFLICT:
+        message = NK_UI_STR(TEXPACK_ZIP_UNSUPPORTED);
+        break;
+    default:
+        break;
+    }
+    snprintf(details, sizeof(details), "%s: %s%s%s", nk_zip_status_code(zip->status),
+             nk_zip_status_message(zip->status), zip->entry[0] ? " Entry: " : "", zip->entry);
+    return texpack_zip_refuse(error, message, details);
+}
+
+/* An image named for the texture it replaces: 24 hex digits, an optional "_<level>", and an
+   extension packs use (texrepl.h). */
+static bool texpack_zip_image_name(const char *base) {
+    static const char *const kinds[] = {".png", ".dds", ".ktx2", ".zim"};
+    size_t at = strspn(base, "0123456789abcdefABCDEF");
+    if (at != 24u) return false;
+    if (base[at] == '_') {
+        size_t digits = strspn(base + at + 1u, "0123456789");
+        if (digits == 0u || digits > 2u) return false;
+        at += 1u + digits;
+    }
+    for (size_t i = 0; i < sizeof(kinds) / sizeof(kinds[0]); ++i) {
+        if (nk_ascii_casecmp(base + at, kinds[i]) == 0) return true;
+    }
+    return false;
+}
+
+bool player_texpack_zip_check(const char *path, const char *disc_id, bool (*cancelled)(void *ctx),
+                              void *ctx, PlayerTexpackZipError *error) {
+    /* What the runtime opens a pack's ZIP with (open_zip in src/rt/texrepl.c). */
+    const NkZipReadOptions options = {
+        .max_entries = NK_ZIP_READ_MAX_ENTRIES, .max_total_bytes = NK_TEXREPL_MAX_PACK_BYTES,
+        .deflate = true, .data_descriptor = true,
+    };
+    NkZipReader *zip = NULL;
+    NkZipError why;
+    memset(&why, 0, sizeof(why));
+    if (nk_zip_reader_open_file_with(&zip, path, &options, &why) != NK_ZIP_OK)
+        return texpack_zip_refuse_status(error, &why);
+    bool ini = false, image = false, ok = false;
+    uint8_t *data = NULL;
+    size_t cap = 0;
+    const size_t count = nk_zip_reader_count(zip);
+    for (size_t i = 0; i < count; ++i) {
+        NkZipEntryInfo entry;
+        if (!nk_zip_reader_entry(zip, i, &entry) || entry.is_folder) continue;
+        const char *slash = strrchr(entry.name, '/');
+        const char *base = slash ? slash + 1 : entry.name;
+        if (nk_ascii_casecmp(base, "textures.ini") == 0) ini = true;
+        else if (texpack_zip_image_name(base)) image = true;
+    }
+    if (!ini && !image) {
+        texpack_zip_refuse(error, NK_UI_STR(TEXPACK_ZIP_NOT_A_PACK), NULL);
+        goto done;
+    }
+    PlayerTexturePackInfo info;
+    if (!player_texture_pack_inspect(path, disc_id, &info)) {
+        char message[sizeof(error->message)];
+        if (info.other_game[0]) {
+            snprintf(message, sizeof(message), NK_UI_STR(TEXPACK_ZIP_OTHER_GAME_FORMAT),
+                     info.other_game);
+        } else if (strstr(info.error, "has no textures.ini")) {
+            snprintf(message, sizeof(message), "%s", NK_UI_STR(TEXPACK_ZIP_LAYOUT));
+        } else {
+            snprintf(message, sizeof(message), NK_UI_STR(TEXPACK_ZIP_CANT_USE_FORMAT), info.error);
+        }
+        texpack_zip_refuse(error, message, info.error);
+        goto done;
+    }
+    /* A damaged image is found now, not by a texture that stays as it was in the game. */
+    for (size_t i = 0; i < count; ++i) {
+        NkZipEntryInfo entry;
+        if (cancelled && cancelled(ctx)) goto done;
+        if (!nk_zip_reader_entry(zip, i, &entry) || entry.is_folder ||
+            entry.size > TEXPACK_ZIP_MAX_FILE) continue;
+        if (entry.size > cap || !data) {
+            const size_t want = entry.size ? entry.size : 1u;
+            uint8_t *grown = (uint8_t *)realloc(data, want);
+            if (!grown) {
+                why.status = NK_ZIP_ERR_NO_MEMORY;
+                texpack_zip_refuse_status(error, &why);
+                goto done;
+            }
+            data = grown;
+            cap = want;
+        }
+        if (nk_zip_reader_read(zip, i, data, cap, &why) != NK_ZIP_OK) {
+            texpack_zip_refuse_status(error, &why);
+            goto done;
+        }
+    }
+    ok = true;
+done:
+    free(data);
+    nk_zip_reader_close(zip);
+    return ok;
+}
+
+/* The copy's callbacks get this. The size is first known at the first progress report, so the
+   space check is there: it stops the copy after its first block. */
+typedef struct {
+    const PlayerTexpackZipJob *job;
+    bool measured;
+    bool too_big;
+    bool no_space;
+    uint64_t needed;
+    uint64_t available;
+} TexpackZipCopyCtx;
+
+static bool texpack_zip_job_cancelled(void *ctx) {
+    const PlayerTexpackZipJob *job = (const PlayerTexpackZipJob *)ctx;
+    return job->cancelled && job->cancelled(job->ctx);
+}
+
+static bool texpack_zip_copy_stopped(void *ctx) {
+    const TexpackZipCopyCtx *copy = (const TexpackZipCopyCtx *)ctx;
+    return copy->too_big || copy->no_space || texpack_zip_job_cancelled((void *)copy->job);
+}
+
+static void texpack_zip_copy_progress(void *ctx, uint64_t copied, int64_t expected) {
+    TexpackZipCopyCtx *copy = (TexpackZipCopyCtx *)ctx;
+    const uint64_t size = expected > 0 ? (uint64_t)expected : copied;
+    if (size > TEXPACK_ZIP_MAX_BYTES) {
+        copy->too_big = true;
+    } else if (!copy->measured && expected > 0) {
+        copy->measured = true;
+        if ((copy->job->free_bytes ? copy->job->free_bytes : nk_platform_available_disk_bytes)(
+                copy->job->dest_dir, &copy->available) &&
+            size > copied && copy->available < size - copied) {
+            copy->no_space = true;
+            copy->needed = size;
+            /* What it has written counts as free: it goes when the copy stops. */
+            copy->available += copied;
+        }
+    }
+    if (!copy->too_big && !copy->no_space && copy->job->progress)
+        copy->job->progress(copy->job->ctx, copied, expected);
+}
+
+bool player_texpack_zip_run(const PlayerTexpackZipJob *job, char copy_path[NK_MAX_PATH],
+                            PlayerTexpackZipError *error) {
+    char words[256] = "";
+    copy_path[0] = '\0';
+    if (error) memset(error, 0, sizeof(*error));
+    if (!job || !job->source || !job->source[0] || !job->disc_id || !job->disc_id[0] ||
+        !job->dest_dir || !job->dest_dir[0] || !job->copy) {
+        return texpack_zip_refuse(error, NK_UI_STR(TEXPACK_ZIP_UNREADABLE), NULL);
+    }
+    if (texpack_zip_job_cancelled((void *)job)) return false;
+    /* A copy a crash left would keep its name taken. */
+    if (!player_stage_clear_inbox(job->dest_dir))
+        return texpack_zip_refuse(error, NK_UI_STR(TEXPACK_ZIP_BUSY), NULL);
+    TexpackZipCopyCtx ctx = { .job = job };
+    const PlayerStageImportOptions options = {
+        .max_bytes = UINT64_MAX,   /* the progress report bounds it, with its own sentence */
+        .expected_bytes = -1,
+        .cancelled = texpack_zip_copy_stopped,
+        .progress = texpack_zip_copy_progress,
+        .callback_ctx = &ctx,
+    };
+    if (!job->copy(job->source, job->dest_dir, &options, copy_path, NK_MAX_PATH, words,
+                   sizeof(words))) {
+        copy_path[0] = '\0';
+        if (ctx.no_space) {
+            char need[32], have[32], message[sizeof(error->message)];
+            nk_shared_format_size(need, sizeof(need), ctx.needed);
+            nk_shared_format_size(have, sizeof(have), ctx.available);
+            snprintf(message, sizeof(message), NK_UI_STR(TEXPACK_ZIP_NO_SPACE_FORMAT), need, have);
+            return texpack_zip_refuse(error, message, NULL);
+        }
+        if (ctx.too_big) return texpack_zip_refuse(error, NK_UI_STR(TEXPACK_ZIP_TOO_BIG), NULL);
+        if (texpack_zip_job_cancelled((void *)job)) return false;
+        return texpack_zip_refuse(error, words[0] ? words : NK_UI_STR(TEXPACK_ZIP_UNREADABLE), NULL);
+    }
+    if (player_texpack_zip_check(copy_path, job->disc_id, texpack_zip_job_cancelled, (void *)job,
+                                 error)) return true;
+    (void)nk_remove_utf8(copy_path);
+    copy_path[0] = '\0';
+    return false;
+}
+
+bool player_texpack_zip_inbox(char *out, size_t cap) {
+    char root[NK_MAX_PATH];
+    const char sep = nk_platform_path_separator();
+    if (!nk_platform_get_app_data_dir(root, sizeof(root))) return false;
+    int n = snprintf(out, cap, "%s%cimports%ctexture-pack", root, sep, sep);
+    return n > 0 && (size_t)n < cap;
+}
+
+bool player_app_texpack_zip_ask(PlayerApp *app) {
+    int title = player_app_enhanced_page_title(app);
+    if (title < 0 || app->texpack_zip.busy ||
+        !player_disc_id_key(app->games[title].disc_id, app->texpack_zip.key)) return false;
+    app->texpack_zip.request_picker = true;
+    return true;
+}
+
+int player_app_texpack_zip_title(const PlayerApp *app) {
+    for (int i = 0; i < app->game_count; i++) {
+        char id[PLAYER_DISC_ID_KEY_LEN];
+        if (player_disc_id_key(app->games[i].disc_id, id) &&
+            strcmp(id, app->texpack_zip.key) == 0) return i;
+    }
+    return -1;
+}
+
+void player_app_texpack_zip_begin(PlayerApp *app) {
+    app->texpack_zip.busy = true;
+    app->texpack_zip.cancel = false;
+    app->texpack_zip.percent = -1;
+}
+
+void player_app_texpack_zip_progress(PlayerApp *app, int percent) {
+    app->texpack_zip.percent = percent > 100 ? 100 : percent;
+}
+
+bool player_app_texpack_zip_can_end(const PlayerApp *app) {
+    return !app->is_game_running && !app->launch_pending &&
+           (app->active_view == VIEW_LIBRARY || app->active_view == PLAYER_VIEW_READY_LIBRARY ||
+            app->active_view == VIEW_ACE_SETTINGS);
+}
+
+static void texpack_zip_card(PlayerApp *app, const PlayerTexpackZipError *error) {
+    char message[sizeof(error->message) + sizeof(NK_UI_STR(TEXPACK_ZIP_NOTHING_CHANGED)) + 1u];
+    snprintf(message, sizeof(message), "%s %s", error->message,
+             NK_UI_STR(TEXPACK_ZIP_NOTHING_CHANGED));
+    fprintf(stderr, "[PLAYER] TEXTURE_PACK_REFUSED: %s %s\n", error->message, error->details);
+    texpack_card(app, NK_UI_STR(TEXPACK_ZIP_REFUSED_TITLE), message, error->details);
+}
+
+bool player_app_texpack_zip_end(PlayerApp *app, const char *copy_path,
+                                const PlayerTexpackZipError *error) {
+    const char *key = app->texpack_zip.key;
+    app->texpack_zip.busy = false;
+    app->texpack_zip.cancel = false;
+    app->texpack_zip.percent = -1;
+    if (!copy_path || !copy_path[0]) {
+        if (error && error->message[0]) texpack_zip_card(app, error);
+        return false;
+    }
+    const int title = player_app_texpack_zip_title(app);
+    if (title < 0) {
+        player_dev_log_add(app, "settings", "texture pack .zip for %s, which is no longer in the "
+                           "library: not kept", key);
+        (void)nk_remove_utf8(copy_path);
+        return false;
+    }
+    char folder[NK_MAX_PATH], path[NK_MAX_PATH];
+    const bool named = texpack_zip_path(key, folder, path) && !texpack_path_problem(path);
+    const bool replaced = named && !nk_platform_path_missing(path);
+    /* One rename puts the checked copy in the old one's place: the pack is always a whole one. */
+    if (!named || !nk_platform_mkdir_p_private(folder) || nk_rename_utf8(copy_path, path) != 0) {
+        PlayerTexpackZipError failed;
+        (void)texpack_zip_refuse(&failed, NK_UI_STR(TEXPACK_ZIP_NOT_SAVED), NULL);
+        (void)nk_remove_utf8(copy_path);
+        if (named) (void)nk_platform_remove_empty_dir(folder);
+        texpack_zip_card(app, &failed);
+        return false;
+    }
+    (void)nk_platform_sync_dir(folder);
+    if (player_app_set_title_pack(app, title, path)) return true;
+    /* The table of packs is full (its card says so): a copy no game uses does not stay. */
+    if (!replaced) (void)texpack_zip_delete(key);
+    return false;
 }
 
 bool player_ace_report_path(const char *user_root, const char *disc_id, char *out, size_t cap) {
@@ -6142,6 +6521,12 @@ bool player_app_plan_game_removal(const PlayerApp *app, int game_index,
                                 build_root, "titles", disc, "decrypted") && ok;
     }
     if (have_data) {
+        /* The texture pack added from a .zip (#4081). A folder the player chose is never listed. */
+        char key[PLAYER_DISC_ID_KEY_LEN], pack_folder[NK_MAX_PATH], pack[NK_MAX_PATH];
+        if (player_disc_id_key(disc, key) && texpack_zip_path(key, pack_folder, pack)) {
+            ok = player_removal_add(plan, PLAYER_REMOVAL_TEXPACK, PLAYER_REMOVAL_ALWAYS, NULL,
+                                    pack_folder, "textures.zip", NULL, NULL) && ok;
+        }
         /* The extracted disc files keep their Memory Stick folder, the saves
            of a game started from them, unless the saves go too. */
         ok = player_removal_add(plan, PLAYER_REMOVAL_EXTRACTED, PLAYER_REMOVAL_ALWAYS,
@@ -6416,6 +6801,14 @@ bool player_app_remove_game_and_data(PlayerApp *app, int game_index, unsigned al
         }
     }
     if (locked) nk_platform_file_lock_release(&lock);
+    /* The settings forget a texture pack that went with the files (#4081): adding the game again
+       starts without one, not with a pack that has gone. */
+    if (plan.path_count > 0 && plan.kind_present[PLAYER_REMOVAL_TEXPACK]) {
+        char key[PLAYER_DISC_ID_KEY_LEN];
+        if (player_disc_id_key(plan.disc_id, key)) (void)texpack_zip_delete(key);
+        if (player_app_title_pack_from_zip(app, plan.disc_id))
+            player_app_clear_title_pack(app, game_index);
+    }
     /* A card the library file then does not let go of (read-only, locked or a
        full disk) says so, and says whether its folders are already gone, instead
        of a failure with no reason that reads as if nothing was removed
@@ -15643,7 +16036,8 @@ bool player_app_pick_accept(PlayerApp *app, PlayerPickKind kind, unsigned serial
 
 void player_app_pick_dropped(PlayerApp *app, PlayerPickKind kind, const char *why) {
     const char *name = kind == PLAYER_PICK_APK ? "APK file"
-                       : kind == PLAYER_PICK_ANDROID_FILE ? "exported file" : "disc";
+                       : kind == PLAYER_PICK_ANDROID_FILE ? "exported file"
+                       : kind == PLAYER_PICK_TEXPACK_ZIP ? "texture pack" : "disc";
     fprintf(stderr, "[PLAYER] PICK_DROPPED: a late %s picker reply was not used (%s).\n", name,
             why);
     if (app) player_dev_log_add(app, "picker", "a late %s picker reply was not used (%s)", name, why);

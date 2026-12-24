@@ -1713,6 +1713,14 @@ memory, no network; ZIP packs through the project's own `src/core/nk_zip.c` and 
   for a game it does not name (a run with no `SR_DISC_ID` refuses a pack that names any game). A refused pack is
   never stored. A stored pack that no longer reads is never used, whole or in part: the card says why and offers
   **Play without the pack**, which starts that run with the pack left out and keeps the stored choice.
+- **A pack's ZIP added in the player (#4081).** *Add a texture pack (.zip)* copies the picked file through the checked
+  import (`player_stage_import_stream_verified`: written, flushed and read back) into `imports/texture-pack` under the
+  data folder. `player_texpack_zip_check` opens the copy with the limits `open_zip` uses, reads it as the runtime will,
+  and checks each file's CRC-32, except of a file over 64 MiB, which the runtime never reads. Then one rename
+  puts it at `texture-packs/<disc ID>/textures.zip`, over any earlier copy, and that path is stored and exported like
+  a chosen ZIP's. Nothing is unpacked. Any refusal, a cancel or a full disk leaves the earlier pack as it was, and an
+  interrupted copy is deleted at the next start. Removing the pack or the game, or choosing a folder, deletes that file
+  only. `test_texture_pack_zip` in `test_player_state` covers it.
 - **The pack.** The project ships none and never downloads one: it is a folder or a ZIP file the user made or took
   from a community, kept locally. `SR_TEX_REPLACE` names either.
   - *A folder* is read as it is, unless it holds a `textures.zip`: then that ZIP is the pack and the folder's own

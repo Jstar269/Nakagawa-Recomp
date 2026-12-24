@@ -2170,7 +2170,7 @@ static void settings_ace(NkUi *ui, const PlayerUiSettingsModel *model, float inn
     }
     ++tab_rows[PLAYER_UI_ENHANCED_GROUP_MOTION];
     if (model->texpack_row) {
-        tab_rows[PLAYER_UI_ENHANCED_GROUP_PICTURE] += model->texpack_chosen ? 2 : 1;
+        tab_rows[PLAYER_UI_ENHANCED_GROUP_PICTURE] += model->texpack_chosen ? 3 : 2;
     }
     for (int i = 0; i < PLAYER_UI_ENHANCED_GROUP_COUNT; ++i) {
         if (tab_rows[i] > most_rows) most_rows = tab_rows[i];
@@ -2386,6 +2386,27 @@ static void settings_ace(NkUi *ui, const PlayerUiSettingsModel *model, float inn
                                 have_detail = true;
                             }
                             settings_enhanced_list_added(&placed, id, focused);
+                            id = PLAYER_UI_ID_SETTINGS_TEXPACK_ZIP;
+                            settings_enhanced_list_divider(ui, &placed);
+                            focused = settings_enhanced_action_row(
+                                ui, id, NK_UI_STR(SETTINGS_TEXTURE_PACK_ZIP),
+                                model->texpack_zip_value,
+                                model->texpack_zip_busy ? NK_UI_STR(REMOVE_CANCEL)
+                                                        : NK_UI_STR(SETTINGS_CHOOSE),
+                                row_width, row_height, 0u,
+                                settings_enhanced_row_blank(ui, &window, placed.listed, id),
+                                result, model->texpack_zip_busy
+                                            ? PLAYER_UI_SETTINGS_CANCEL_TEXPACK_ZIP
+                                            : PLAYER_UI_SETTINGS_ADD_TEXPACK_ZIP);
+                            if (focused) {
+                                settings_enhanced_control_detail(
+                                    &detail, NK_UI_STR(SETTINGS_TEXTURE_PACK_ZIP),
+                                    model->texpack_zip_value, model->texpack_zip_sentence, NULL,
+                                    model->texpack_zip_busy ? NULL : NK_UI_STR(SETTINGS_THIS_GAME));
+                                detail.experimental = true;
+                                have_detail = true;
+                            }
+                            settings_enhanced_list_added(&placed, id, focused);
                             if (model->texpack_chosen) {
                                 id = PLAYER_UI_ID_SETTINGS_TEXPACK_REMOVE;
                                 settings_enhanced_list_divider(ui, &placed);
@@ -2396,8 +2417,11 @@ static void settings_ace(NkUi *ui, const PlayerUiSettingsModel *model, float inn
                                     result, PLAYER_UI_SETTINGS_REMOVE_TEXPACK);
                                 if (focused) {
                                     settings_enhanced_control_detail(
-                                        &detail, NK_UI_STR(SETTINGS_REMOVE_TEXTURE_PACK), pack,
-                                        NK_UI_STR(SETTINGS_TEXTURE_PACK_REMOVAL_EXPLANATION),
+                                        &detail, NK_UI_STR(SETTINGS_REMOVE_TEXTURE_PACK),
+                                        model->texpack_from_zip ? model->texpack_zip_value : pack,
+                                        model->texpack_from_zip
+                                            ? NK_UI_STR(SETTINGS_TEXTURE_PACK_ZIP_REMOVAL_EXPLANATION)
+                                            : NK_UI_STR(SETTINGS_TEXTURE_PACK_REMOVAL_EXPLANATION),
                                         NULL, NK_UI_STR(SETTINGS_THIS_GAME));
                                     have_detail = true;
                                 }
