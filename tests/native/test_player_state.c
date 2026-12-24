@@ -34053,6 +34053,15 @@ int main(int argc, char **argv) {
         assert(strstr(input->note, "Only 8 games") == input->note);
         assert(input->file.title_count == NK_INPUT_MAX_PER_TITLE);
 
+        /* This window lists game 2, but the library file doesn't: still refused. */
+        assert(nk_library_load(other, own->library.library_path) == NK_OK);
+        assert(nk_library_remove(other, "OWN00002") == NK_OK);
+        assert(nk_library_save(other, own->library.library_path) == NK_OK);
+        player_app_toggle_controls_scope(own);
+        assert(!input_settings_is_title_scope(input));
+        assert(input_settings_has_title_mapping(input, "OWN00002"));
+        assert(nk_library_save(&own->library, NULL) == NK_OK);
+
         /* This window doesn't list game 3, but the library file does: still refused. */
         assert(nk_library_remove(&own->library, "OWN00003") == NK_OK);
         player_app_sync_library(own);

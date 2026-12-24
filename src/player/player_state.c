@@ -6248,8 +6248,8 @@ static PlayerLibraryFileImages player_library_file_other_image(const PlayerApp *
 
 /* Drops the own mapping of one game that is neither in this window's library nor in the
    library file, which another player or a bring-up may have added to. A file that can't be
-   read can't say which games were removed: nothing is dropped. When only its backup can be
-   read, that older list decides. */
+   read can't say which games were removed: nothing is dropped. When it is damaged or
+   missing and its backup loads, that older list decides. */
 static bool player_controls_drop_removed_game(PlayerApp *app) {
     InputSettingsState *input = &app->input_settings;
     NkLibrary *disk = (NkLibrary *)malloc(sizeof(*disk));
