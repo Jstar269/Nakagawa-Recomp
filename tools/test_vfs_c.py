@@ -403,12 +403,46 @@ static int extensions(const char *path, const char *mode, const char *plain) {
         CHECK(seen == 3 && iso_list("", 2, &e) == 0);
         return 0;
     }
-    if (strcmp(mode, "reject") == 0 || strcmp(mode, "badname") == 0) {
-        int sub = strcmp(mode, "badname") == 0;
-        const char *dir = sub ? "SUB" : "";
-        CHECK(iso_list(dir, 0, &e) == -1);
-        CHECK(iso_list(dir, 0, &e) == -1);
-        CHECK(iso_lookup(sub ? "SUB/CAFE_1.TXT" : "MULTI.BIN", &lba, &size) == -1);
+    if (strcmp(mode, "reject") == 0) {
+        CHECK(iso_list("", 0, &e) == -1);
+        CHECK(iso_list("", 0, &e) == -1);
+        CHECK(iso_lookup("MULTI.BIN", &lba, &size) == -1);
+        return 0;
+    }
+    /* One long name, or the whole list of them, can't be used (#5901): the file has its plain
+     * name, and everything else reads as before. */
+    if (strcmp(mode, "badname") == 0 || strcmp(mode, "badlink") == 0 || strcmp(mode, "primary") == 0) {
+        int short_plain = strcmp(mode, "primary") != 0 && strstr(plain, "rr") != NULL;
+        int link = strcmp(mode, "badlink") == 0;
+        CHECK(iso_lookup("MULTI.BIN", &token, &size) == 0 && size == 2052);
+        CHECK(iso_read(token, 2045, data, 7) == 7 && !memcmp(data, "AAAtail", 7));
+        CHECK(iso_list("", 1, &e) == 1 && !strcmp(e.name, short_plain ? "SHORT.TXT" : "long name.txt"));
+        CHECK(!e.is_symlink == !link);
+        CHECK(iso_lookup("long name.txt", &lba, &size) == (short_plain ? -1 : 0));
+        CHECK(iso_lookup("SHORT.TXT", &lba, &size) == (link ? -1 : 0));
+        if (!link) CHECK(lba == 31 && iso_read(lba, 0, data, 3) == 3 && !memcmp(data, "raw", 3));
+        CHECK(iso_list("", 2, &e) == 1 && e.is_symlink && iso_lookup("LINK", &lba, &size) == -1);
+        CHECK(iso_list("", 3, &e) == 1 && !strcmp(e.name, "SUB") && iso_list("", 4, &e) == 0);
+        CHECK(iso_list("SUB", 0, &e) == 1 && !strcmp(e.name, short_plain ? apple : "CAFE_1.TXT"));
+        CHECK(iso_list("SUB", 1, &e) == 0);
+        CHECK(iso_lookup("SUB/CAFE_1.TXT", &lba, &size) == 0 && lba == 32 && size == 5);
+        return 0;
+    }
+    /* A damaged entry costs itself only (#5901): it isn't listed, and its name opens nothing, not
+     * the long names' file of that name either. */
+    if (strcmp(mode, "damaged") == 0 || strcmp(mode, "damaged-short") == 0 ||
+        strcmp(mode, "damaged-sub") == 0) {
+        const char *gone = !mode[7] ? "MULTI.BIN" : mode[9] == 'h' ? "SHORT.TXT" : "SUB";
+        const char *const names[] = {"MULTI.BIN", "SHORT.TXT", "SUB"};
+        CHECK(iso_lookup(gone, &lba, &size) == -1 && !iso_is_folder(gone));
+        for (unsigned i = 0; i < 2; i++)
+            CHECK(!strcmp(names[i], gone) || iso_lookup(names[i], &lba, &size) == 0);
+        CHECK(!strcmp(gone, "SUB") || iso_lookup("SUB/CAFE_1.TXT", &lba, &size) == 0);
+        for (unsigned i = 0; i < 3; i++) {
+            CHECK(iso_list("", i, &e) == 1 && strcasecmp(e.name, gone));
+            CHECK(strcmp(gone, "SHORT.TXT") || strcmp(e.name, "long name.txt"));
+        }
+        CHECK(iso_list("", 3, &e) == 0);
         return 0;
     }
     CHECK(iso_init() == 0 && iso_sector_count(&sectors) == 0 && sectors == 40);
@@ -857,10 +891,10 @@ class TestPublicIsoVfsC(unittest.TestCase):
         if result.returncode != 0:
             raise AssertionError("iso_test_harness did not compile:\n" + result.stderr)
 
-    def run_image(self, data, mode, note):
+    def run_image(self, data, mode, note, plain=None):
         path = Path(self.tmp) / "extensions.iso"
         path.write_bytes(data)
-        result = subprocess.run([self.exe, str(path), mode, str(self.iso_path)],
+        result = subprocess.run([self.exe, str(path), mode, plain or str(self.iso_path)],
                                 capture_output=True, timeout=15)
         self.assertEqual(result.returncode, 0, result.stderr)
         if note is None:
@@ -923,7 +957,7 @@ class TestPublicIsoVfsC(unittest.TestCase):
                 if descriptor == first == last == two:
                     self.run_image(data, "read", "ISO_SYMLINK_REFUSED")
                 else:
-                    self.run_image(data, "reject", "ISO_MULTI_EXTENT")
+                    self.run_image(data, "damaged", "ISO_MULTI_EXTENT")
 
     def test_extension_reads(self):
         self.run_image(_extension_disc(), "read", "ISO_SYMLINK_REFUSED")
@@ -940,18 +974,20 @@ class TestPublicIsoVfsC(unittest.TestCase):
         data[start:start + len(end)] = end
         self.run_image(data, "read", "ISO_SYMLINK_REFUSED")
 
-    def test_descriptor_refusals(self):
-        data = _extension_disc()
-        data[17 * 2048 + 90] = ord("X")
-        self.run_image(data, "reject", "ISO_MALFORMED_DESCRIPTOR")
-        for offset, note in [(162, "ISO_JOLIET_ROOT"), (6, "ISO_MALFORMED_DESCRIPTOR"),
-                             (1, "ISO_MALFORMED_DESCRIPTOR")]:
+    def test_damaged_joliet_descriptors_leave_the_plain_names(self):
+        def disc(offset, value):
             data = _extension_disc()
-            data[17 * 2048 + offset] ^= 1
-            self.run_image(data, "reject", note)
+            data[17 * 2048 + offset] = value
+            return data
+
+        for offset, value, note in [(90, ord("X"), "ISO_MALFORMED_DESCRIPTOR"),
+                                    (162, 1, "ISO_JOLIET_ROOT"), (6, 0, "ISO_MALFORMED_DESCRIPTOR"),
+                                    (1, 0, "ISO_MALFORMED_DESCRIPTOR")]:
+            with self.subTest(offset=offset):
+                self.run_image(disc(offset, value), "primary", note)
         data = _extension_disc()
         data[18 * 2048:18 * 2048 + 7] = bytes(7)
-        self.run_image(data, "reject", "ISO_MALFORMED_DESCRIPTOR")
+        self.run_image(data, "primary", "ISO_MALFORMED_DESCRIPTOR")
 
     def test_continuation_budget(self):
         end = _susp(b"NM", b"\0name.txt")
@@ -1005,11 +1041,41 @@ class TestPublicIsoVfsC(unittest.TestCase):
         data[33 * 2048:34 * 2048] = b"B" * 2048
         self.run_image(data, "three", "ISO_SYMLINK_REFUSED")
 
-    def test_malformed_extensions(self):
+    def test_a_bad_long_name_leaves_the_plain_name(self):
         for name in [b"\0a\xff", b"\xd8\0", b"\xdc\0", b"\xd8\0\0x",
                      *[s.encode("utf-16-be") for s in ("a\0b", "a/b", "..", "a\\b", "ms0:x", "a*?")]]:
-            with self.subTest(name=name):
+            with self.subTest(joliet=name):
                 self.run_image(_extension_disc(alternate=name), "badname", "ISO_JOLIET_NAME")
+        long = _susp(b"NM", b"\x01" + b"x" * 200) + _susp(b"NM", b"\0" + b"y" * 200)
+        for name in [_susp(b"NM", b"\0/x"), _susp(b"NM", b"\0x\0y"), _susp(b"NM", b"\0\xc0\xaf"), long]:
+            with self.subTest(rock_ridge=name[:12]):
+                self.run_image(_extension_disc(continuation=name), "badname", "ISO_RR_NAME", "rr")
+                # A link stays one, also when the field that says so follows the bad name.
+                link = name + _susp(b"SL", b"\0\0\x01x")
+                self.run_image(_extension_disc(continuation=link), "badlink", "ISO_SYMLINK_REFUSED", "rr")
+
+    def test_a_damaged_entry_leaves_the_rest_of_its_folder(self):
+        final = _extended_record(b"MULTI.BIN;1", 34, 4)
+        for tail in [b"", _extended_record(b"MULTI.BIN;2", 34, 4),
+                     _extended_record(b"MULTI.BIN;1", 34, 4, 2), _extended_record(b"MULTI.BIN;1", 40, 1),
+                     # The sections after a damaged one are no file of their own.
+                     _extended_record(b"MULTI.BIN;1", 30, 2047, 128) + final,
+                     _extended_record(b"MULTI.BIN;1", 41, 2048, 128) + final]:
+            with self.subTest(tail=bytes(tail)):
+                self.run_image(_extension_disc(tail=tail), "damaged", "ISO_MULTI_EXTENT")
+        self.run_image(_extension_disc()[:34 * 2048 + 3], "damaged", "ISO_MULTI_EXTENT")
+        for name, mode in [(b"SHORT.TXT;1", "damaged-short"), (b"SUB", "damaged-sub")]:
+            for offset, note in [(6, "ISO_EXTENT_RANGE"), (10, "ISO_EXTENT_RANGE")]:
+                with self.subTest(name=name, offset=offset):
+                    data = _extension_disc()
+                    data[data.index(name, 20 * 2048) - 33 + offset] ^= 1
+                    self.run_image(data, mode, note)
+        data = _extension_disc()
+        pos = data.index(b"SUB", 20 * 2048) - 33
+        data[pos + 10:pos + 18] = bytes(8)
+        self.run_image(data, "damaged-sub", "ISO_DIRECTORY_RANGE")
+
+    def test_malformed_extensions(self):
         for options, note in [
             (dict(continuation=_ce(26, 13, 28)), "ISO_CE_CYCLE"),
             (dict(continuation=_ce(26, 12, 2)), "ISO_CE_CYCLE"),
@@ -1018,18 +1084,10 @@ class TestPublicIsoVfsC(unittest.TestCase):
             (dict(continuation=_ce(25, 2048, 28)), "ISO_CE_RANGE"),
             (dict(continuation=b"NM\x10\x01\0x"), "ISO_MALFORMED_SUSP"),
             (dict(continuation=_susp(b"NM", b"\x01x")), "ISO_MALFORMED_SUSP"),
-            (dict(continuation=_susp(b"NM", b"\0/x")), "ISO_RR_NAME"),
-            (dict(continuation=_susp(b"NM", b"\0x\0y")), "ISO_RR_NAME"),
-            (dict(continuation=_susp(b"NM", b"\0\xc0\xaf")), "ISO_RR_NAME"),
             (dict(link=_susp(b"SL", b"\0\0\x08x")), "ISO_MALFORMED_SUSP"),
-            (dict(tail=b""), "ISO_MULTI_EXTENT"),
-            (dict(tail=_extended_record(b"MULTI.BIN;2", 34, 4)), "ISO_MULTI_EXTENT"),
-            (dict(tail=_extended_record(b"MULTI.BIN;1", 34, 4, 2)), "ISO_MULTI_EXTENT"),
-            (dict(tail=_extended_record(b"MULTI.BIN;1", 40, 1)), "ISO_MULTI_EXTENT"),
         ]:
             with self.subTest(options=options):
                 self.run_image(_extension_disc(**options), "reject", note)
-        self.run_image(_extension_disc()[:34 * 2048 + 3], "reject", "ISO_MULTI_EXTENT")
 
     def test_public_iso_vfs_contract(self):
         result = subprocess.run([self.exe, str(self.iso_path)], capture_output=True, text=True)

@@ -375,9 +375,8 @@ bool iso_system_use(const uint8_t *r, bool root_dot, bool dot, NkIsoRockRidge *r
     return nk_iso_susp(s_reader, p + s_susp_skip, size - s_susp_skip, dot, rr);
 }
 
+/* The caller has checked the section (iso_record_damage). False only without memory. */
 bool iso_add_section(IsoMember *m, NkIsoExtent part, bool more) {
-    if (more && (!part.size || part.size % SECTOR_SIZE)) return nk_iso_refuse("ISO_MULTI_EXTENT");
-    if (part.size > UINT32_MAX - m->info.size) return nk_iso_refuse("ISO_MULTI_EXTENT");
     if (more || m->count) {
         if (m->count == m->capacity) {
             if (m->capacity > SIZE_MAX / sizeof(part) / 2) return nk_iso_refuse("ISO_MULTI_EXTENT");
@@ -399,6 +398,8 @@ void iso_primary_name(const char *original, char *out) {
     memcpy(out, original, n);
     out[n] = '\0';
 }
+
+bool iso_same_name(const char *a, const char *b) { return strcasecmp(a, b) == 0; }
 
 static bool iso_primary_matches(const IsoMember *m, const char *name) {
     return !m->supplementary &&
@@ -435,7 +436,7 @@ static bool iso_merge_joliet(IsoDirectory *dir, IsoDirectory *extra) {
                 taken = true;
                 break;
             }
-            if (k < primary && iso_same_file(p, j)) {
+            if (k < primary && !p->damage && iso_same_file(p, j)) {
                 match = p;
                 same++;
             }
@@ -515,6 +516,7 @@ static bool iso_resolve(const char *path, IsoMember **file, NkIsoExtent folder[2
         if (!iso_directory(prefix, primary, joliet)) return false;
         IsoMember *found = iso_find_member(part);
         if (!found) return false;
+        if (found->damage) return nk_iso_refuse(found->damage);
         if (found->info.is_symlink) return nk_iso_refuse("ISO_SYMLINK_REFUSED");
         if (file && !next) {
             if (found->info.is_dir) return false;
@@ -663,6 +665,14 @@ static bool iso_list_member(const IsoMember *m, IsoDirEntry *out) {
     return true;
 }
 
+/* The folder's entry at a listing index, which passes over its damaged entries, or NULL. */
+static const IsoMember *iso_listed(uint32_t index) {
+    if (!s_dir.damaged) return index < s_dir.count ? &s_dir.members[index] : NULL;
+    for (size_t i = 0; i < s_dir.count; i++)
+        if (!s_dir.members[i].damage && index-- == 0) return &s_dir.members[i];
+    return NULL;
+}
+
 int iso_list(const char *guest_path, uint32_t index, IsoDirEntry *out) {
     char path[sizeof(s_dir_path)];
     if (!out || !iso_normalize_path(guest_path, path, sizeof(path))) return -1;
@@ -672,8 +682,8 @@ int iso_list(const char *guest_path, uint32_t index, IsoDirEntry *out) {
     if (ensure_reader_locked() == 0 &&
         ((s_dir_valid && !strcmp(path, s_dir_path)) ||
          (iso_resolve(path, NULL, folder) && iso_directory(path, folder[0], folder[1])))) {
-        rc = index < s_dir.count;
-        if (rc && !iso_list_member(&s_dir.members[index], out)) rc = -1;
+        const IsoMember *member = iso_listed(index);
+        rc = !member ? 0 : iso_list_member(member, out) ? 1 : -1;
     }
     ISO_UNLOCK();
     return rc;

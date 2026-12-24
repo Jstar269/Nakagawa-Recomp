@@ -432,8 +432,16 @@ usually stop at a named point. SAS reverb logs a warning and lets the game conti
 
 ### Experimental disc reader limits ([#4918](https://github.com/Jstar269/nakagawa-recomp/issues/4918))
 
-The runtime refuses a type-2 descriptor with a Joliet `%/` escape and an unknown level
-as `ISO_MALFORMED_DESCRIPTOR`. Other type-2 descriptors can still coexist with Joliet.
+A type-2 descriptor with a Joliet `%/` escape and an unknown level, or another damaged Joliet
+descriptor, is named in the log (`ISO_MALFORMED_DESCRIPTOR`, `ISO_JOLIET_ROOT`), and the disc is
+read by its plain names. Other type-2 descriptors can still coexist with Joliet.
+
+A long name that a path can't hold is dropped, never changed, and its file keeps its plain name
+(`ISO_RR_NAME`, `ISO_JOLIET_NAME`). A damaged entry whose record length is sound costs only its own
+file (`ISO_MULTI_EXTENT`, `ISO_EXTENT_RANGE`, `ISO_DIRECTORY_RANGE`). A record with a wrong length
+(`ISO_MALFORMED_DIRECTORY`) or damaged Rock Ridge data (`ISO_MALFORMED_SUSP`, `ISO_CE_*`) still
+refuses its whole folder. The launcher reads only the plain names, and still refuses a damaged entry
+in the folders it checks before a build.
 
 Each directory record can use up to the smaller of the image size and 512 KiB for SUSP
 continuations. Each area counts for its length or one 2,048-byte sector, whichever is larger.

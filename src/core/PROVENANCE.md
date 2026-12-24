@@ -281,7 +281,8 @@ expect of each code form follows PPSSPP's reading of it.
 - LOCAL DELTA: The runtime follows the sector-local record walk in `ISOFileSystem::ReadDirectory`
   and the physical starting sector in `GetFileInfo` and `GetDirListing`. It retains the project's
   strict raw-extent spelling check (`parseLBN` is the behavior reference). It checks byte spans
-  and refuses malformed directories. No upstream code was copied verbatim.
+  and refuses a directory with a wrong record length; another damaged record costs only its own
+  file. No upstream code was copied verbatim.
 - The pin has no Joliet, Rock Ridge or multi-extent implementation. The extension decoders and
   section mapping follow ECMA-119 (volume descriptors, directory records and file sections),
   the Joliet supplementary volume descriptor and IEEE P1281/P1282 (SUSP and RRIP).

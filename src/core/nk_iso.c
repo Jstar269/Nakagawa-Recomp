@@ -283,8 +283,18 @@ static bool nk_iso_span(const NkIsoReader *reader, NkIsoExtent extent) {
     return start <= reader->file_size && extent.size <= reader->file_size - start;
 }
 
+/* A damaged list of long names (Joliet) hides no file: every file has its plain name in the
+ * primary list too, so the image is read without the long names (#5901). */
+static bool nk_iso_without_joliet(NkIsoExtent *root, const char *reason) {
+    fprintf(stderr, "%s: the disc's list of long file names is damaged; its plain names are used\n",
+            reason);
+    *root = (NkIsoExtent){0, 0};
+    return true;
+}
+
 /* ECMA-119 volume descriptor sequence. Old primary-only images need not have
- * a terminator. Once Joliet is advertised require a complete descriptor set. */
+ * a terminator. Once Joliet is advertised require a complete descriptor set: a damaged one gives
+ * no Joliet root. False only when the image cannot be read. */
 static bool nk_iso_joliet_root(NkIsoReader *reader, NkIsoExtent *root) {
     uint8_t vd[SECTOR_SIZE];
     unsigned level = 0;
@@ -294,26 +304,28 @@ static bool nk_iso_joliet_root(NkIsoReader *reader, NkIsoExtent *root) {
             return nk_iso_refuse("ISO_DESCRIPTOR_READ");
         if (n < 6 || memcmp(vd + 1, "CD001", 5)) {
             if (vd[0] == 2 && (n < 6 || (n >= 91 && vd[88] == '%' && vd[89] == '/')))
-                return nk_iso_refuse("ISO_MALFORMED_DESCRIPTOR");
+                return nk_iso_without_joliet(root, "ISO_MALFORMED_DESCRIPTOR");
             break;
         }
-        if (n < SECTOR_SIZE) return nk_iso_refuse("ISO_MALFORMED_DESCRIPTOR");
-        if (vd[0] == 255) return !level || vd[6] == 1 || nk_iso_refuse("ISO_MALFORMED_DESCRIPTOR");
+        if (n < SECTOR_SIZE) return nk_iso_without_joliet(root, "ISO_MALFORMED_DESCRIPTOR");
+        if (vd[0] == 255)
+            return !level || vd[6] == 1 || nk_iso_without_joliet(root, "ISO_MALFORMED_DESCRIPTOR");
         /* An enhanced ISO 9660 descriptor can also have type 2. Only
          * apply the Joliet version check after identifying its escapes. */
         if (vd[0] != 2 || vd[88] != '%' || vd[89] != '/') continue;
         unsigned rank = vd[90] == '@' ? 1 : vd[90] == 'C' ? 2 : vd[90] == 'E' ? 3 : 0;
-        if (!rank || vd[6] != 1 || (vd[7] & 1)) return nk_iso_refuse("ISO_MALFORMED_DESCRIPTOR");
+        if (!rank || vd[6] != 1 || (vd[7] & 1))
+            return nk_iso_without_joliet(root, "ISO_MALFORMED_DESCRIPTOR");
         NkIsoExtent extent;
         if (vd[156] != 34 || vd[157] || vd[181] != 2 || vd[188] != 1 || vd[189] ||
             !nk_iso_pvd_root_extent(vd, reader->file_size, &extent.lba, &extent.size))
-            return nk_iso_refuse("ISO_JOLIET_ROOT");
+            return nk_iso_without_joliet(root, "ISO_JOLIET_ROOT");
         if (rank > level) {
             level = rank;
             *root = extent;
         }
     }
-    return !level || nk_iso_refuse("ISO_MALFORMED_DESCRIPTOR");
+    return !level || nk_iso_without_joliet(root, "ISO_MALFORMED_DESCRIPTOR");
 }
 
 static bool nk_iso_component(const char *name, size_t len) {
@@ -361,6 +373,7 @@ typedef struct {
     char name[256];
     size_t len;
     bool more_name, link, more_link, more_component;
+    bool bad_name; /* the long name can't be used: len is 0 and the plain name stands */
 } NkIsoRockRidge;
 
 /* RRIP SL describes a link, never a string to resolve. Validate both the
@@ -436,14 +449,17 @@ static bool nk_iso_susp(NkIsoReader *reader, const uint8_t *data, uint32_t size,
             } else if (!memcmp(p, "NM", 2)) {
                 if (n < 5 || p[3] != 1) goto fail;
                 if (dot && (p[4] == 2 || p[4] == 4) && n == 5) continue;
-                if (p[4] > 1 || n == 5 || (rr->len && !rr->more_name)) goto fail;
-                if (n - 5 >= sizeof(rr->name) - rr->len) {
-                    error = "ISO_RR_NAME";
-                    goto fail;
+                if (p[4] > 1 || n == 5 || ((rr->len || rr->bad_name) && !rr->more_name)) goto fail;
+                rr->more_name = p[4] != 0;
+                /* A name that is too long is dropped, never cut. The walk goes on, because an SL
+                 * field that makes the entry a link can still follow. */
+                if (n - 5 >= sizeof(rr->name) - rr->len) rr->bad_name = true;
+                if (rr->bad_name) {
+                    rr->len = 0;
+                    continue;
                 }
                 memcpy(rr->name + rr->len, p + 5, n - 5);
                 rr->len += n - 5;
-                rr->more_name = p[4] != 0;
             } else if (!memcmp(p, "SL", 2)) {
                 if (dot || p[3] != 1 || !nk_iso_sl(p, n, rr)) goto fail;
             }
@@ -487,9 +503,10 @@ static bool nk_iso_susp(NkIsoReader *reader, const uint8_t *data, uint32_t size,
         size = next.size;
     }
     if (rr->more_name || rr->more_link) goto fail;
+    /* A name no path may hold (a separator, a zero byte, "..") is dropped whole, never cleaned. */
     if (rr->len && !nk_iso_component(rr->name, rr->len)) {
-        error = "ISO_RR_NAME";
-        goto fail;
+        rr->bad_name = true;
+        rr->len = 0;
     }
     free(area);
     return true;

@@ -49,6 +49,7 @@ typedef struct {
     char name[256];
     size_t len;
     bool more_name, link, more_link, more_component;
+    bool bad_name;
 } NkIsoRockRidge;
 #endif
 
@@ -62,11 +63,15 @@ typedef struct {
     NkIsoExtent *sections;
     size_t count, capacity;
     bool rr_name, supplementary;
+    /* Why the entry can't be read, or NULL. A damaged entry keeps its plain name, so that no
+     * other entry answers for it; it is not listed and opens nothing. */
+    const char *damage;
 } IsoMember;
 
 typedef struct {
     IsoMember *members;
     size_t count, capacity;
+    size_t damaged; /* members with a damage */
 } IsoDirectory;
 
 typedef struct {
@@ -88,6 +93,7 @@ const IsoMap *iso_map(uint32_t token);
 bool iso_system_use(const uint8_t *r, bool root_dot, bool dot, NkIsoRockRidge *rr);
 bool iso_add_section(IsoMember *m, NkIsoExtent part, bool more);
 void iso_primary_name(const char *original, char *out);
+bool iso_same_name(const char *a, const char *b);
 
 uint16_t iso_volume_sequence(const uint8_t *p);
 bool iso_refuse(const char *reason);
