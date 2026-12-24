@@ -93,12 +93,6 @@ For the installer, do step 1 before you run it: download its own `.sha256` file,
 `nakagawa-recomp-0.1.0-windows-x64-setup.exe` in place of the ZIP's name in the check. Steps 2 and 3 are for the ZIP only.
 The installer has no publisher signature either, so the same warning and the same rules apply.
 
-<!-- Release day (owner): these steps describe an unsigned Windows build, which is what the project can make today.
-If the v0.1.0 binaries are Authenticode-signed, the build attestations no longer match the signed files
-(RELEASE_SIGNING.md, "What the attestations cover"): rewrite the SmartScreen paragraph here and in FIRST_GAME.md
-section 3, and step 3 below, before publishing.
-Delete this comment before the notes are packaged or published. -->
-
 Windows code signing is planned for v0.2.0 ([#1284](https://github.com/Jstar269/Nakagawa-Recomp/issues/1284)). Until
 then `nakagawa_player.exe` has no publisher signature, and Windows may warn you the first time you run it. Do the checks
 below first. [Your first game](FIRST_GAME.md#3-extract-and-start) says when it is safe to go on past the warning. If
@@ -177,10 +171,6 @@ not run yet.
    `bin\`, hidden files included. Its last line starts with `PASSED` only when it could list every file there,
    there is at least one, and every one of them verified. Otherwise it starts with `FAILED` and says why, naming
    each file that did not verify:
-
-   <!-- Release day (owner): name the full commit on the release page and in the release evidence, and check that the
-   v0.1.0 tag points to it before publishing; nothing else guarantees that the release names it. Delete this comment before
-   the notes are packaged or published. -->
 
    ```powershell
    $Commit = '<the full 40-character commit>'
