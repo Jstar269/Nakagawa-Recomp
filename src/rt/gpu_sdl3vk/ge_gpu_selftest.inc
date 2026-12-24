@@ -6890,7 +6890,8 @@ static void ptp_transform_setup(StpList *l, int outside) {
  * linear mipmap filter, its blend of two) and no other rule of sampling can differ. The pictures may
  * differ in coverage at a pixel on a triangle's edge, which one renderer draws and the other leaves
  * black: those few are counted apart. The random meshes hold triangles of every shape, slivers included, whose
- * spans start at a left edge or at the scissor's, and whose 1/w differs from vertex to vertex.
+ * spans start at a left edge or at the scissor's, and whose 1/w differs from vertex to vertex; the
+ * huge triangle nearly fills the GE's 4096-pixel grid, where psp.frag's edge functions pass 2^31.
  * Above 1x a device pixel by an edge can belong to a triangle that does not hold the guest pixel's
  * centre, so only the wall runs there: one triangle whose 1/w changes along x alone, compared inside
  * its left part, where the device pixel read back must show the 1x level. Software/Vulkan agreement
@@ -6900,7 +6901,7 @@ static void ptp_transform_setup(StpList *l, int outside) {
 #define MSP_FB    0x04160000u
 #define MSP_TRIS  160u
 
-enum { MSP_RANDOM, MSP_WALL, MSP_THROUGH };
+enum { MSP_RANDOM, MSP_WALL, MSP_HUGE, MSP_THROUGH };
 typedef struct MspCell {
     const char *name;
     int mesh;
@@ -6945,7 +6946,7 @@ static uint32_t msp_list(const MspCell *c) {
     stp_emit(&l, 0x40, 0);
     for (int k = 0; k < 12; k++) stp_emit(&l, 0x41, tfz_f24(tgen[k]));
     RawSpriteVtx *v = (RawSpriteVtx *)SR_HOST(MSP_VERTS);
-    const uint32_t n = c->mesh == MSP_WALL ? 3u : MSP_TRIS * 3u;
+    const uint32_t n = c->mesh == MSP_WALL || c->mesh == MSP_HUGE ? 3u : MSP_TRIS * 3u;
     for (uint32_t i = 0; i < n; i++) {
         const uint32_t h = wrap_hash(0x57790u + i), g = wrap_hash(0x57791u + i * 7u), t = i / 3u;
         const uint32_t at = wrap_hash(0x57792u + t);
@@ -6960,6 +6961,11 @@ static uint32_t msp_list(const MspCell *c) {
             x = i == 1u ? 480.0f : 0.0f; y = i == 2u ? 272.0f : 0.0f;
             z = i == 1u ? 3.6f : -1.2f;
             tu = i == 1u ? 40.0f : 0.0f; tv = i == 2u ? 2.0f : 0.0f;
+        }
+        if (c->mesh == MSP_HUGE) {        /* a corner on screen, the edge opposite it 2280 pixels away */
+            x = i == 0u ? 0.0f : 2280.0f; y = i == 0u ? 130.0f : i == 1u ? -1910.0f : 2180.0f;
+            z = i == 0u ? -1.2f : i == 1u ? 3.6f : 1.0f;
+            tu = i == 0u ? 0.0f : i == 1u ? 300.0f : 500.0f; tv = i == 2u ? 60.0f : 0.0f;
         }
         if (c->mesh == MSP_THROUGH) {
             v[i] = (RawSpriteVtx){ tu * 16.0f, tv * 16.0f, x, y, 0.0f };
@@ -6985,6 +6991,8 @@ static int coherence_run_mip_span(void) {
         { "slope",         MSP_RANDOM,  2u, 0u,    0x004u, 0.75f, 0, 0u,   0 },
         { "scissor-left",  MSP_RANDOM,  0u, 0u,    0x006u, 0.0f,  0, 203u, 1 },
         { "matrix",        MSP_RANDOM,  0u, 0u,    0x006u, 0.0f,  1, 0u,   1 },
+        { "huge",          MSP_HUGE,    0u, 0u,    0x006u, 0.0f,  0, 0u,   1 },
+        { "huge-slope",    MSP_HUGE,    2u, 0u,    0x006u, 0.75f, 0, 0u,   1 },
         { "through",       MSP_THROUGH, 0u, 0u,    0x006u, 0.0f,  0, 0u,   1 },
         { "wall",          MSP_WALL,    0u, 0u,    0x006u, 0.0f,  0, 0u,   1 },
         { "wall-slope",    MSP_WALL,    2u, 0u,    0x006u, 0.75f, 0, 0u,   1 },

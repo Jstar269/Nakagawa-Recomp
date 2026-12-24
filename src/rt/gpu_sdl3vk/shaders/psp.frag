@@ -80,8 +80,8 @@ layout(set = 2, binding = 0) uniform sampler2D u_dst;
  * ge_gpu.c routes here only states whose depth-fail and depth-tested stencil-fail ops
  * are KEEP, so a discard is exact wherever the depth test runs in the pipeline.
  * 16384 per-fragment level of detail (#1373): TEXLEVEL automatic or slope mode, chosen
- * per fragment, or per 4-pixel span of a triangle (#5779), as ge.c tex_detail16 and ge_tex_level_pick choose it; cfg.y bits 24-31 =
- * slope mode | mipmap-linear << 1 | highest level << 2, texenv.a = TEXLODSLOPE,
+ * per fragment, or per 4-pixel span of a triangle (#5779), as ge.c tex_detail16 and
+ * ge_tex_level_pick choose it; cfg.y bits 24-31 = slope mode | mipmap-linear << 1 | highest level << 2, texenv.a = TEXLODSLOPE,
  * fogcol.a = the TEXLEVEL bias in 1/16 (the sampler spans every level).
  * 32768 constant stencil (ge_gpu.c stencil_fixed_alpha): an 8888 stencil state that reads
  * no destination stores bl.z (0-255) as its alpha; u_dst is not read.
@@ -171,30 +171,18 @@ int lod_log16(float f) {
     return int((floatBitsToUint(f) >> 19) & 0xFFFu) - 127 * 16;
 }
 
-/* ge.c raster_tri's edge function of the edge p -> q at `at` (1/16 pixels), positive inside: its sign.
- * The products need up to 37 bits. */
-int lod_edge(ivec2 p, ivec2 q, ivec2 at) {
-    int ah, al, bh, bl;
-    imulExtended(q.x - p.x, at.y - p.y, ah, al);
-    imulExtended(q.y - p.y, at.x - p.x, bh, bl);
-    if (ah != bh) return ah > bh ? 1 : -1;
-    return al == bl ? 0 : uint(al) > uint(bl) ? 1 : -1;
-}
-
-/* Whether the triangle a, b, c (inside positive, 1/16 pixels) covers the centre of guest pixel `px`,
- * which lies left of a covered pixel of its row. A centre on an edge is then on a left edge, which
- * ge.c raster_tri's top-left rule counts as covered. */
-bool lod_covers(ivec2 a, ivec2 b, ivec2 c, ivec2 px) {
-    ivec2 at = px * 16 + 8;
-    return lod_edge(a, b, at) >= 0 && lod_edge(b, c, at) >= 0 && lod_edge(c, a, at) >= 0;
-}
-
 /* The 1/w a transform-mode triangle's level of detail reads (ge.c raster_tri_lod_span,
  * PSP-GE-MIP-001): at the reference pixel of the fragment's span of 4 guest pixels in a row, its
  * second pixel, or its first covered pixel when that lies further right. The plane is evaluated from
  * this fragment's own 1/w and the plane's change per pixel (tri_lod_box). Above 1x the span, its
  * pixels and their coverage are the 1x picture's, so a level still changes only every 4 guest pixels
- * along a row, while each device row reads the plane at its own height. */
+ * along a row, while each device row reads the plane at its own height.
+ *
+ * Coverage is ge.c raster_tri's: its three edge functions at the pixel's centre, in 1/16 pixels, in
+ * whole numbers and positive inside. The pixels asked about lie at most 2 left of a covered one, so
+ * a centre on an edge is on a left edge, which the top-left rule covers, and each value lies between
+ * -2^22 and the triangle's doubled area, which tri_lod_box keeps below 2^32 - 2^24. The products may
+ * wrap at 32 bits, and the wrapped sum still tells a negative value: it is 2^32 - 2^23 or more. */
 float lod_span_q(float scale) {
     ivec2 px = ivec2(gl_FragCoord.xy) / int(scale);
     int ref = (px.x & ~3) + 1;
@@ -203,9 +191,14 @@ float lod_span_q(float scale) {
         ivec2 b = ivec2(bitfieldExtract(int(v_uvbox.x), 0, 17), bitfieldExtract(int(v_uvbox.y), 0, 17));
         ivec2 c = ivec2(bitfieldExtract(int(v_uvbox.z), 0, 17),
                         bitfieldExtract(int((v_uvbox.z >> 17) | (v_uvbox.y >> 26) << 15), 0, 17));
-        if (lod_edge(a, b, c) < 0) { ivec2 t = b; b = c; c = t; }
+        ivec3 x = ivec3(a.x, b.x, c.x), y = ivec3(a.y, b.y, c.y), dx = x.yzx - x, dy = y.yzx - y;
+        ivec3 e = dx * (px.y * 16 + 8 - y) - dy * (ref * 16 + 8 - x);
+        const uvec3 neg = uvec3(0xFF800000u);
         int left = int(bitfieldExtract(v_uvbox.y, 17, 9));   /* the scissor's first column */
-        while (ref < px.x && (ref < left || !lod_covers(a, b, c, ivec2(ref, px.y)))) ref++;
+        if (ref < left || any(greaterThanEqual(uvec3(e), neg))) {
+            ref++;
+            if (px.x > ref && (ref < left || any(greaterThanEqual(uvec3(e - 16 * dy), neg)))) ref++;
+        }
     }
     return v_rw + (float(ref) + 0.5 - gl_FragCoord.x / scale) * uintBitsToFloat(v_uvbox.w);
 }

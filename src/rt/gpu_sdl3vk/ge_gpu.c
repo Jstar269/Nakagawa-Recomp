@@ -8233,8 +8233,10 @@ static void tri_uv_edge_box(const GeVtx *A, const GeVtx *B, const GeVtx *C) {
  *   box[2]  C.x (17 bits) | C.y's low 15 bits << 17
  *   box[3]  the change of 1/w per pixel along a row, a float
  * Bit 31 of box[1] marks it: a free box has that bit clear. A is the provoking vertex, whose position
- * psp.vert passes on. ge.c keeps transform-mode vertices inside the GE's 4096-pixel grid, so 17 bits
- * hold every position less the drawing offset; a triangle outside it keeps the free box.
+ * psp.vert passes on; B and C are swapped where that makes the area positive. ge.c keeps transform-mode
+ * vertices inside the GE's 4096-pixel grid, so 17 bits hold every position less the drawing offset. A
+ * triangle outside it, or one that fills half of the whole grid (the shader's edge functions need the
+ * doubled area below 2^32 - 2^24), keeps the free box and takes its level from its own footprint.
  *
  * In through mode 1/w is 1 everywhere, so the numerator is the whole level of detail: it rides as the
  * high end of a free axis, below a larger low end that keeps the axis free. A triangle clamped on both
@@ -8245,9 +8247,6 @@ static void tri_lod_box(const GeVtx *A, const GeVtx *B, const GeVtx *C, int pers
     long long cx = (long long)floorf(C->x * 16.0f + 0.375f), cy = (long long)floorf(C->y * 16.0f + 0.375f);
     long long area2 = (bx - ax) * (cy - ay) - (cx - ax) * (by - ay);
     if (area2 == 0) return;   /* covers no pixel */
-    const int in_grid = llabs(bx) < 65536 && llabs(by) < 65536 && llabs(cx) < 65536 && llabs(cy) < 65536;
-    const uint32_t pbx = (uint32_t)bx & 0x1FFFFu, pby = (uint32_t)by & 0x1FFFFu;
-    const uint32_t pcx = (uint32_t)cx & 0x1FFFFu, pcy = (uint32_t)cy & 0x1FFFFu;
     /* The weights' steps with raster_tri's own operations and winding, so both round alike. */
     if (area2 < 0) {
         const GeVtx *t = B; B = C; C = t;
@@ -8266,7 +8265,11 @@ static void tri_lod_box(const GeVtx *A, const GeVtx *B, const GeVtx *C, int pers
         if (axis >= 0 && rho < FLT_MAX) { s_uv_box[axis] = FLT_MAX; s_uv_box[axis + 2] = rho; }
         return;
     }
-    if (!in_grid) return;
+    if (llabs(ax) >= 65536 || llabs(ay) >= 65536 || llabs(bx) >= 65536 || llabs(by) >= 65536 ||
+        llabs(cx) >= 65536 || llabs(cy) >= 65536 || area2 >= 0xFF000000LL)
+        return;
+    const uint32_t pbx = (uint32_t)bx & 0x1FFFFu, pby = (uint32_t)by & 0x1FFFFu;
+    const uint32_t pcx = (uint32_t)cx & 0x1FFFFu, pcy = (uint32_t)cy & 0x1FFFFu;
     const float q_dx = w0_dx * (A->rw - C->rw) + w1_dx * (B->rw - C->rw);
     uint32_t w[4];
     w[0] = pbx | (uint32_t)(ge_lod_log16(rho) + 127 * 16) << 17;
