@@ -32,8 +32,19 @@ enum {
     UMD_STAT_DEACTIVATED = 0x12u   /* PRESENT | INITED */
 };
 static uint32_t s_umd_drive_stat = UMD_STAT_ACTIVE;
+
+/* Every change of the drive state while guest threads can wait goes through here. A wait ends when
+ * the drive holds any of its bits, so only a bit that was clear before can end a blocked one; the
+ * waiters then read the state again, whichever bit it is (ready, or a disc that goes out). */
+static void umd_set_drive_stat(uint32_t stat) {
+    const uint32_t gained = stat & ~s_umd_drive_stat;
+    s_umd_drive_stat = stat;
+    if (gained) sched_wake(0x554D44u);
+}
 #ifdef SR_HLE_THREAD_SELFTEST
 void sr_hle_test_umd_reset(void) { s_umd_drive_stat = UMD_STAT_ACTIVE; }
+/* No guest call takes the disc out; the test reaches that state through the production setter. */
+void sr_hle_test_umd_set_drive_stat(uint32_t stat) { umd_set_drive_stat(stat); }
 #endif
 
 static uint32_t h_UmdDriveStat(CpuState *s) { (void)s; return s_umd_drive_stat; }
@@ -89,8 +100,7 @@ static uint32_t h_UmdGetDiscInfo(CpuState *s) {
 /* Signal that the UMD drive is ready. Wake only threads waiting on the UMD object and
  * notify the registered callback if one exists. */
 static void sr_umd_signal_ready(void) {
-    s_umd_drive_stat = UMD_STAT_ACTIVE;
-    sched_wake(0x554D44u);
+    umd_set_drive_stat(UMD_STAT_ACTIVE);
     if (s_umd_cb_uid) {
         /* The callback argument follows PPSSPP's model (sceUmd.cpp __KernelUmdActivate), not
          * a measurement: a module that never set a compiled SDK version receives
@@ -102,19 +112,18 @@ static void sr_umd_signal_ready(void) {
     }
 }
 
-/* Shared body for sceUmdWaitDriveStat / ...WithTimer. A request whose bits all
- * fall inside the current drive state (see s_umd_drive_stat) is satisfied
- * immediately; otherwise the caller waits on the UMD object until sceUmdActivate
- * signals the drive ready or the timeout passes, and the state is read again:
- * still unsatisfied reports SCE_KERNEL_ERROR_WAIT_TIMEOUT. A wait that something
- * ended with a result (sceUmdCancelWaitDriveStat, sceKernelReleaseWaitThread)
- * returns that result whatever the drive state. */
+/* The bits a wait may ask for: PSPSDK pspumd.h NOT_PRESENT 0x01, PRESENT 0x02, INITING 0x08,
+ * INITED 0x10 and READY 0x20. */
+#define UMD_STAT_WAITABLE 0x3Bu
+
 /* Validation shared by the three waits, pspautotests tests/umd/api/api.expected "Wait stat
- * validation" and "Dispatch disabled": a stat of 0 or with a bit outside 0x01|0x02|0x08|0x10|0x20
- * answers 0x80010016, checked first; with dispatch (or interrupts) disabled the answer is
- * 0x800201a7 whether or not the wait is satisfied. Returns 0 to go on. */
+ * validation" and "Dispatch disabled": a stat with none of the waitable bits (0, 4, 0x40, 0x80,
+ * 0xffffffc4) answers 0x80010016, checked first; other bits beside a waitable one are ignored
+ * (0xFF returns 0 in tests/umd/wait/wait.expected and tests/umd/callbacks/umd.expected). With
+ * dispatch (or interrupts) disabled the answer is 0x800201a7 whether or not the wait is
+ * satisfied. Returns 0 to go on. */
 static uint32_t umd_wait_precheck(uint32_t want) {
-    if (want == 0u || (want & ~0x3Bu) != 0u) return 0x80010016u;
+    if ((want & UMD_STAT_WAITABLE) == 0u) return 0x80010016u;
     if (!sched_wait_permitted()) return SCE_KERNEL_ERROR_CAN_NOT_WAIT;
     return 0u;
 }
@@ -126,25 +135,37 @@ static uint32_t umd_round_timeout(uint32_t timeout) {
     return timeout;
 }
 
+/* A wait is satisfied when the drive holds ANY of the bits it asks for: with the drive
+ * deactivated (0x12), a wait for 0xFF returns 0 (wait.expected, umd.expected). */
+static int umd_wait_satisfied(uint32_t want) { return (s_umd_drive_stat & want) != 0u; }
+
+/* Shared body for sceUmdWaitDriveStat / ...WithTimer. A satisfied request returns at once;
+ * otherwise the caller waits on the UMD object. Each wake reads the drive state again, and one
+ * that does not satisfy the request blocks again for the time left. The timeout passing reports
+ * SCE_KERNEL_ERROR_WAIT_TIMEOUT. A wait that something ended with a result
+ * (sceUmdCancelWaitDriveStat, sceKernelReleaseWaitThread) returns that result whatever the drive
+ * state. */
 static uint32_t umd_wait_drive_stat(uint32_t want, uint32_t timeout_us) {
     uint32_t refused = umd_wait_precheck(want);
     if (refused) return refused;
-    if ((s_umd_drive_stat & want) == want) return 0;
-    if (timeout_us == 0u) {
-        /* api.expected "Zero timeout": timeout 0 waits until cancelled. Without a current thread
-         * nothing can wait, so that case keeps the old timeout answer. */
-        if (sched_current_uid() == 0u) return 0x800201A8u;
-        for (;;) {
-            sched_block_on(0x554D44u);
-            uint32_t result = 0u;
-            if (sched_take_wake_result(&result)) return result;
-            if ((s_umd_drive_stat & want) == want) return 0u;
-        }
+    if (umd_wait_satisfied(want)) return 0;
+    /* api.expected "Zero timeout": timeout 0 waits until cancelled. Without a current thread
+     * nothing can wait, so that case keeps the timeout answer. */
+    if (sched_current_uid() == 0u) return 0x800201A8u;
+    const uint32_t timeout = timeout_us ? umd_round_timeout(timeout_us) : 0u;
+    const uint64_t deadline = timeout ? sched_vtime_deadline_after(timeout) : 0u;
+    uint32_t wait_us = timeout;
+    for (;;) {
+        int timed_out = 0;
+        if (timeout == 0u) sched_block_on(0x554D44u);
+        else timed_out = sched_block_on_timeout(0x554D44u, wait_us);
+        uint32_t result = 0u;
+        if (sched_take_wake_result(&result)) return result;
+        if (umd_wait_satisfied(want)) return 0u;
+        const uint64_t now = sched_vtime_us();
+        if (timed_out || (timeout && now >= deadline)) return 0x800201A8u;
+        if (timeout) wait_us = (uint32_t)(deadline - now);
     }
-    (void)sched_block_on_timeout(0x554D44u, umd_round_timeout(timeout_us));
-    uint32_t result = 0u;
-    if (sched_take_wake_result(&result)) return result;
-    return (s_umd_drive_stat & want) == want ? 0u : 0x800201A8u;
 }
 
 static uint32_t h_UmdWaitDriveStat(CpuState *s) {
@@ -171,7 +192,7 @@ static uint32_t h_UmdWaitDriveStatCB(CpuState *s) {
     if (sr_thread_has_pending_callbacks(self))
         sr_thread_dispatch_callbacks();
 
-    if ((s_umd_drive_stat & want) == want) return 0;
+    if (umd_wait_satisfied(want)) return 0;
 
     const uint32_t timeout = A1 ? umd_round_timeout(A1) : 0u;
     const uint64_t deadline = timeout ? sched_vtime_deadline_after(timeout) : 0u;
@@ -196,7 +217,7 @@ static uint32_t h_UmdWaitDriveStatCB(CpuState *s) {
             sr_thread_dispatch_callbacks();
 
         if (has_result) return result;
-        if ((s_umd_drive_stat & want) == want) return 0u;
+        if (umd_wait_satisfied(want)) return 0u;
         const uint64_t now = sched_vtime_us();
         if (timed_out || (timeout && now >= deadline)) return 0x800201A8u;
         if (timeout) wait_us = (uint32_t)(deadline - now);
@@ -232,7 +253,7 @@ static uint32_t h_UmdActivate(CpuState *s) {
  * sceUmdActivate. The arguments are not checked, as sceUmdActivate does not check them. */
 static uint32_t h_UmdDeactivate(CpuState *s) {
     (void)s;
-    s_umd_drive_stat = UMD_STAT_DEACTIVATED;
+    umd_set_drive_stat(UMD_STAT_DEACTIVATED);
     /* The callback receives the deactivated state 0x12, as PPSSPP's __KernelUmdDeactivate
      * notifies (its PSP_UMD_READY is this file's INITED bit, 0x10). The callback argument
      * itself is not measured; the drive state is. */

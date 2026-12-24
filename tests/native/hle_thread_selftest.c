@@ -382,6 +382,7 @@ extern void sr_hle_test_hprm_set_microphone(int attached);
 extern void sr_hle_test_power_set_low_battery(int low);
 extern void sr_hle_test_power_set_external(int external);
 extern void sr_hle_test_umd_reset(void);
+extern void sr_hle_test_umd_set_drive_stat(uint32_t stat);
 extern uint32_t sr_hle_test_guest_fault_count(void);
 extern uint32_t sr_hle_test_guest_fault_addr(void);
 extern void sr_hle_test_guest_fault_reset(void);
@@ -68094,6 +68095,7 @@ static void check_coroutine_lifecycle(void) {
         extern int s_ctrlc_parks;
         extern int s_rv_parks;
         int expected_parks = 1 /* MultiCB waiter */ + 9 + 3 + 3 + 6 + 4 + 1 + 1 + 5 + 5 + 1 + 1 + 6 + 3 + 3 + 5 + 4 /* wc waiters */ + 6 /* semaphore service-order waiters */ + 1 /* released LwMutex waiter */ + 4 /* unwritable-timeout call bodies */ + 2 /* released sleepers */ + 2 /* released delayers */ + 2 /* WaitSemaCB delete bodies */ + s_rv_parks + ic_expected_parks() + s_mtx_parks + s_pool_parks + s_mbx_parks + s_msgpipe_parks + s_vm_parks + s_ctrlc_parks;
+        expected_parks += 20;   /* test_wc_umd_wait_any_state: five blocked waits, four call forms */
         char msg[1536];
         snprintf(msg, sizeof msg,
                  "every parking body parked exactly once (3 joiners (including #668) + 1 sema CB body "
@@ -68103,6 +68105,7 @@ static void check_coroutine_lifecycle(void) {
                  "(the terminated full-range delay body never parks) + 2 vblank CB waiters "
                  "+ 4 w-hle-c waiters (three cancelled UMD waits, two of them CB waits a callback woke first, "
                  "a WaitVblankStartCB) "
+                 "+ 20 any-state UMD drive waiters "
                  "+ 1 vblank multi waiter + 1 zero-period vblank waiter body "
                  "+ 1 ReferSemaStatus waiter "
                  "+ 3 rotate peers + 2 suspended-waiter bodies + 5 released-wait bodies "
@@ -75299,7 +75302,7 @@ static void test_wc_umd_wait_drive_stat(void) {
         for (size_t i = 0; i < sizeof(bad_stats) / sizeof(bad_stats[0]); i++) {
             memset(&cpu, 0, sizeof(cpu)); cpu.r[4] = bad_stats[i]; cpu.r[5] = 1000u;
             expect(sr_syscall(&cpu, nids[n]) == 0x80010016u,
-                   "wc umd wait: a stat with an invalid bit or no bit answers 0x80010016");
+                   "wc umd wait: a stat with no waitable bit answers 0x80010016");
         }
     }
     TCB *owner = fixture_thread(0x2c01u, TH_RUNNING, 32);
@@ -75420,6 +75423,119 @@ static void test_wc_umd_wait_drive_stat(void) {
         }
     }
     s_cur = -1;
+}
+
+static uint32_t wc_umd_call(uint32_t nid, uint32_t a0, uint32_t a1) {
+    CpuState cpu;
+    memset(&cpu, 0, sizeof(cpu)); cpu.r[4] = a0; cpu.r[5] = a1;
+    return sr_syscall(&cpu, nid);
+}
+
+/* A drive wait ends when ANY state it asks for is true, and bits without a meaning are ignored
+ * beside one that has: pspautotests tests/umd/wait/wait.expected (after sceUmdDeactivate,
+ * sceUmdWaitDriveStatCB(0xFF, 10000) returns 0, (0x20, 10000) 0x800201A8 and (0x10, 10000) 0) and
+ * tests/umd/callbacks/umd.expected ((0xFF, 0) returns 0).
+ * MUTANT: test (state & want) == want -- 0xFF, 0x03 and 0x33 wait. MUTANT: refuse any bit outside
+ *   0x3B -- 0xFF answers 0x80010016. MUTANT: end a timed wait at its first wake -- the waiter a
+ *   change does not satisfy answers a timeout early. MUTANT: wake nobody when a bit other than
+ *   READY appears -- the disc-out waiter stays blocked. */
+static void test_wc_umd_wait_any_state(void) {
+    enum { NID_WAIT = 0x8ef08fceu, NID_WAIT_TIMER = 0x56202973u, NID_WAIT_CB = 0x4a9e5e29u,
+           NID_ACTIVATE = 0xc6183d47u, NID_DEACTIVATE = 0xe83742bau, UMD_OBJ = 0x554D44u };
+    static const uint32_t nids[3] = { NID_WAIT, NID_WAIT_TIMER, NID_WAIT_CB };
+    static const uint32_t any_stats[] = { 0xffu, 0x03u, 0x33u, 0x10u, 0x12u, 0x30u, 0xffffffffu };
+    reset_fixture();
+    sr_hle_init();
+    sr_hle_test_umd_reset();
+    TCB *owner = fixture_thread(0x2c11u, TH_RUNNING, 32);
+    owner->started = 1;
+    s_cur = (int)(owner - s_tcb);
+    for (int pass = 0; pass < 2; pass++) {   /* activated (0x32), then deactivated (0x12) */
+        if (pass) expect(wc_umd_call(NID_DEACTIVATE, 1u, 0u) == 0u, "umd any: the drive deactivates");
+        for (size_t i = 0; i < sizeof(any_stats) / sizeof(any_stats[0]); i++)
+            for (int n = 0; n < 3; n++) {
+                /* Timed first: without an answer there, the untimed form would never return. */
+                int met = wc_umd_call(nids[n], any_stats[i], 10000u) == 0u;
+                if (met) met = wc_umd_call(nids[n], any_stats[i], 0u) == 0u;
+                expect(met, "umd any: a wait for several states returns 0 once one of them is true");
+            }
+    }
+
+    /* The CB wait runs a pending callback first, then answers for the same drive state. */
+    {
+        const int saved_mode = s_oracle_mode, saved_calls = s_oracle_callback_calls;
+        CpuState cpu;
+        memcpy(SR_HOST(ORACLE_CALLBACK_NAME), "umd-any", sizeof("umd-any"));
+        s_oracle_mode = 1;
+        s_oracle_callback_calls = 0;
+        memset(&cpu, 0, sizeof(cpu));
+        cpu.r[4] = ORACLE_CALLBACK_NAME; cpu.r[5] = ORACLE_CALLBACK_ENTRY; cpu.r[6] = 0x1234u;
+        const uint32_t cb = sr_syscall(&cpu, 0xe81caf8fu);
+        for (int k = 0; k < 2; k++) {
+            expect(sr_callback_notify(cb, 1u) == 0u &&
+                       wc_umd_call(NID_WAIT_CB, 0xffu, k ? 10000u : 0u) == 0u &&
+                       s_oracle_callback_calls == k + 1,
+                   "umd any: sceUmdWaitDriveStatCB(0xFF) runs the callback and returns 0");
+        }
+        (void)wc_umd_call(0xedba5844u, cb, 0u);   /* sceKernelDeleteCallback */
+        s_oracle_mode = saved_mode;
+        s_oracle_callback_calls = saved_calls;
+    }
+
+    /* Blocked waits. `want` is not true in the deactivated state; `other` appears first and must
+     * leave the wait blocked with its first deadline, then `gained` ends it. No guest call takes
+     * the disc out, so the states come from the production setter; 0x03 waits for the disc to be
+     * in or out while the drive holds neither. */
+    static const struct { uint32_t want, before, other, gained; } blocked[] = {
+        { 0x01u, 0x12u, 0x32u, 0x01u },   /* disc out, while the drive only gets ready */
+        { 0x09u, 0x12u, 0x32u, 0x08u },   /* disc out or initialising */
+        { 0x03u, 0x08u, 0x18u, 0x01u },   /* in or out: ends on out */
+        { 0x03u, 0x08u, 0x18u, 0x0au },   /* in or out: ends on in */
+        { 0xe1u, 0x12u, 0x1au, 0x32u },   /* ready, beside bits without a meaning */
+    };
+    for (size_t i = 0; i < sizeof(blocked) / sizeof(blocked[0]); i++)
+        for (int n = 0; n < 4; n++) {
+            reset_fixture();
+            sr_hle_init();
+            sr_hle_test_umd_reset();
+            sr_hle_test_umd_set_drive_stat(blocked[i].before);
+            TCB *own = fixture_thread(0x2c12u, TH_RUNNING, 32);
+            own->started = 1;
+            TCB *waiter = fixture_thread(0x2c13u, TH_READY, 40);
+            waiter->started = 1;
+            WcUmdWaitCtx ctx;
+            memset(&ctx, 0, sizeof(ctx));
+            ctx.nid = n == 3 ? (uint32_t)NID_WAIT_CB : nids[n];
+            ctx.a0 = blocked[i].want;
+            ctx.a1 = n == 3 ? 0u : 10000u;
+            waiter->coro = sr_coro_create(wc_umd_waiter_body, &ctx, (size_t)4 << 20);
+            if (!waiter->coro) { expect(0, "umd any: waiter coroutine created"); continue; }
+            s_cur = (int)(waiter - s_tcb);
+            sr_coro_switch(waiter->coro);
+            const uint64_t first_wake = waiter->wake;
+            expect(waiter->state == TH_WAIT_OBJ && waiter->wait_obj == UMD_OBJ && !ctx.returned,
+                   "umd any: a wait none of whose states is true blocks");
+            s_cur = (int)(own - s_tcb);
+            sr_hle_test_umd_set_drive_stat(blocked[i].other);
+            if (waiter->state == TH_READY) {
+                s_cur = (int)(waiter - s_tcb);
+                sr_coro_switch(waiter->coro);
+            }
+            expect(!ctx.returned && waiter->state == TH_WAIT_OBJ && waiter->wake == first_wake,
+                   "umd any: a change to a state it did not ask for leaves it blocked to its first "
+                   "deadline");
+            s_cur = (int)(own - s_tcb);
+            sr_hle_test_umd_set_drive_stat(blocked[i].gained);
+            expect(waiter->state == TH_READY, "umd any: the state it asked for wakes the waiter");
+            s_cur = (int)(waiter - s_tcb);
+            if (!ctx.returned && waiter->state == TH_READY) sr_coro_switch(waiter->coro);
+            expect(ctx.returned && ctx.ret == 0u, "umd any: that wait returns 0");
+            sr_coro_destroy(waiter->coro);
+            waiter->coro = NULL;
+        }
+    s_cur = -1;
+    sr_hle_test_umd_reset();
+    expect(wc_umd_call(NID_ACTIVATE, 1u, 0u) == 0u, "umd any: the drive activates afterwards");
 }
 
 /* sceUmdUnRegisterUMDCallBack, pspautotests tests/umd/register.expected. */
@@ -85484,6 +85600,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_wc_volatile_unlock_mode();
     test_wc_ctrl_idle_cancel_threshold();
     test_wc_umd_wait_drive_stat();
+    test_wc_umd_wait_any_state();
     test_wc_umd_unregister_callback();
     test_wc_display_multi_count_signed();
     test_wc_display_getmode_and_start_cb();

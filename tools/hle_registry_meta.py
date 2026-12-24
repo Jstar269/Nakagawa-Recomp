@@ -3132,7 +3132,9 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         "status": "partial",
         "evidence": [
             "PSPAutotests tests/umd/api/api.expected (a stat with no valid bit 0x80010016, checked first; dispatch or interrupts disabled 0x800201A7; an already satisfied wait 0; a cancel 0x800201A9)",
+            "PSPAutotests tests/umd/wait/wait.expected and tests/umd/callbacks/umd.expected (a wait ends when any of its states is true; 0xFF returns 0 on the deactivated drive; recorded through sceUmdWaitDriveStatCB)",
             "tests/native/hle_thread_selftest.c:test_wc_umd_wait_drive_stat",
+            "tests/native/hle_thread_selftest.c:test_wc_umd_wait_any_state",
         ],
         "limitation": "the recorded codes and waits are reproduced; the drive states a disc swap passes through are not modelled (#341)",
     },
@@ -3140,7 +3142,9 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         "status": "partial",
         "evidence": [
             "PSPAutotests tests/umd/api/api.expected (as sceUmdWaitDriveStat; a timeout of 0 waits until cancelled; timeouts of 5 to 200 us end after about 250 us with 0x800201A8)",
+            "PSPAutotests tests/umd/wait/wait.expected and tests/umd/callbacks/umd.expected (a wait ends when any of its states is true; 0xFF returns 0 on the deactivated drive; recorded through sceUmdWaitDriveStatCB)",
             "tests/native/hle_thread_selftest.c:test_wc_umd_wait_drive_stat",
+            "tests/native/hle_thread_selftest.c:test_wc_umd_wait_any_state",
         ],
         "limitation": "as sceUmdWaitDriveStat; the timeout rounding follows the recorded buckets, not a measured rule (#341)",
     },
@@ -3148,7 +3152,9 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         "status": "partial",
         "evidence": [
             "PSPAutotests tests/umd/api/api.expected (as sceUmdWaitDriveStatWithTimer, with callbacks serviced; a cancel during a callback 0x800201A9)",
+            "PSPAutotests tests/umd/wait/wait.expected and tests/umd/callbacks/umd.expected (a wait ends when any of its states is true; 0xFF returns 0 on the deactivated drive; recorded through sceUmdWaitDriveStatCB)",
             "tests/native/hle_thread_selftest.c:test_wc_umd_wait_drive_stat",
+            "tests/native/hle_thread_selftest.c:test_wc_umd_wait_any_state",
         ],
         "limitation": "as sceUmdWaitDriveStatWithTimer; a cancel from inside the callback answering 0x800201A8 is not modelled (#341)",
     },
