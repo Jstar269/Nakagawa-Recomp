@@ -28,12 +28,14 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* Scratch root for the files this test writes: the checkout's build/ by default, or
- * the BUILD_ROOT the Makefile passes as -DSR_SELFTEST_BUILD_ROOT, so a scratch run never
- * touches the checkout. */
-#ifndef SR_SELFTEST_BUILD_ROOT
-#define SR_SELFTEST_BUILD_ROOT "build"
-#endif
+/* A file in this run's own temporary folder, so that two runs at once in one checkout never share
+ * one; the folder goes at exit. The name lives as long as the block that asks for it. */
+#define RUN_FILE(leaf) run_file((char[NK_MAX_PATH]){0}, (leaf))
+static const char *run_file(char *out, const char *leaf) {
+    int written = snprintf(out, NK_MAX_PATH, "%s/%s", native_test_get_root(), leaf);
+    assert(written > 0 && written < NK_MAX_PATH);
+    return out;
+}
 
 #if defined(_WIN32) || defined(_WIN64)
 #include <direct.h>
@@ -108,7 +110,7 @@ static void test_default_load(void) {
     }
 
     /* Point to non-existent file */
-    NkResult res = input_settings_load(&state, SR_SELFTEST_BUILD_ROOT "/nonexistent_profile_12345.json");
+    NkResult res = input_settings_load(&state, RUN_FILE("nonexistent_profile_12345.json"));
     assert(res == NK_OK);
     assert(!state.loaded_from_file);
     assert(!state.has_load_diagnostic);
@@ -372,7 +374,7 @@ static void test_pad_button_names_are_plain(void) {
 static void test_corrupt_file_load_diagnostic(void) {
     printf("[INPUT_SETTINGS_TEST] Subtest 2: Corrupt file gives defaults + diagnostic...\n");
 
-    const char *corrupt_path = SR_SELFTEST_BUILD_ROOT "/test_corrupt_profile.json";
+    const char *corrupt_path = RUN_FILE("test_corrupt_profile.json");
     FILE *f = fopen(corrupt_path, "wb");
     assert(f != NULL);
     fputs("{\n  \"schema_version\": 999,\n  \"invalid\": true\n}\n", f);
@@ -552,7 +554,7 @@ static void test_conflict_detection(void) {
     assert(strcmp(state.note, "PSP Cross now uses B (Circle), not A (Cross).") == 0);
     assert(state.dirty);
     assert(nk_input_profile_validate(&state.profile, diag, sizeof(diag)) == NK_OK);
-    const char *tmp_save = SR_SELFTEST_BUILD_ROOT "/test_conflict_save.json";
+    const char *tmp_save = RUN_FILE("test_conflict_save.json");
     assert(input_settings_save(&state, tmp_save) == NK_OK);
     assert(!state.dirty);
     remove(tmp_save);
@@ -698,7 +700,7 @@ static void test_mouse_aim_page(void) {
     InputSettingsState state;
     char diag[NK_INPUT_DIAGNOSTIC_MAX_LEN];
     char file_path[512];
-    snprintf(file_path, sizeof(file_path), "%s/mouse_aim_page_profile.json", SR_SELFTEST_BUILD_ROOT);
+    snprintf(file_path, sizeof(file_path), "%s/mouse_aim_page_profile.json", native_test_get_root());
     remove(file_path);
     input_settings_init(&state);
     snprintf(state.profile_path, sizeof(state.profile_path), "%s", file_path);
@@ -905,7 +907,7 @@ static void test_reset_to_defaults(void) {
 static void test_save_load_roundtrip(void) {
     printf("[INPUT_SETTINGS_TEST] Subtest 7: Save/load round trip...\n");
 
-    const char *tmp_file = SR_SELFTEST_BUILD_ROOT "/test_roundtrip_profile.json";
+    const char *tmp_file = RUN_FILE("test_roundtrip_profile.json");
     InputSettingsState state;
     input_settings_init(&state);
 
@@ -971,10 +973,10 @@ static void test_sr_padscript_semantics_untouched(void) {
 
     /* Path resolution helper resolves correctly under environment overrides */
     char path_buf[512] = {0};
-    test_setenv("NK_INPUT_PROFILE", SR_SELFTEST_BUILD_ROOT "/override_profile.json");
+    test_setenv("NK_INPUT_PROFILE", RUN_FILE("override_profile.json"));
     NkResult res = nk_input_profile_resolve_path(path_buf, sizeof(path_buf));
     assert(res == NK_OK);
-    assert(strcmp(path_buf, SR_SELFTEST_BUILD_ROOT "/override_profile.json") == 0);
+    assert(strcmp(path_buf, RUN_FILE("override_profile.json")) == 0);
 
     test_setenv("NK_INPUT_PROFILE", NULL);
     test_setenv("SR_PADSCRIPT", NULL);
@@ -1135,7 +1137,7 @@ static void test_guided_calibration_and_resting_extremes(void) {
     assert(state.profile.trigger_extreme == 31200);
 
     /* 9d. Save/load round-trip preserves calibrated fields */
-    const char *calib_file = SR_SELFTEST_BUILD_ROOT "/test_calib_profile.json";
+    const char *calib_file = RUN_FILE("test_calib_profile.json");
     assert(input_settings_save(&state, calib_file) == NK_OK);
 
     InputSettingsState loaded;
@@ -1148,7 +1150,7 @@ static void test_guided_calibration_and_resting_extremes(void) {
     remove(calib_file);
 
     /* 9e. Backward compatibility: load profile without calibration fields */
-    const char *legacy_file = SR_SELFTEST_BUILD_ROOT "/test_legacy_profile.json";
+    const char *legacy_file = RUN_FILE("test_legacy_profile.json");
     FILE *lf = fopen(legacy_file, "w");
     assert(lf != NULL);
     fputs("{\n"
@@ -1197,7 +1199,7 @@ static void test_guided_calibration_and_resting_extremes(void) {
 static void test_per_title_scope_and_atomic_save(void) {
     printf("[INPUT_SETTINGS_TEST] Subtest 10: per-title scope, global isolation, atomic save...\n");
 
-    const char *file_path = SR_SELFTEST_BUILD_ROOT "/test_per_title_settings.json";
+    const char *file_path = RUN_FILE("test_per_title_settings.json");
     remove(file_path);
 
     /* A fresh state edits the global mapping and owns no per-title entry. */
@@ -1369,7 +1371,7 @@ static void test_per_title_scope_and_atomic_save(void) {
 #else
 #define NK_TEST_USER_ROOT_ENV "XDG_DATA_HOME"
 #endif
-        const char *blocker_file = SR_SELFTEST_BUILD_ROOT "/test_config_blocker";
+        const char *blocker_file = RUN_FILE("test_config_blocker");
         FILE *bf = fopen(blocker_file, "wb");
         assert(bf != NULL);
         fputs("not a directory\n", bf);
@@ -1491,9 +1493,8 @@ static void test_hostile_profile_files(void) {
     static const char kRawNulFile[] =
         "{\"schema_version\":2,\"device\":{\"guid\":\"g\0h\"}}";
     size_t hostile_count = sizeof(kHostileFiles) / sizeof(kHostileFiles[0]);
-    const char *path = SR_SELFTEST_BUILD_ROOT "/test_hostile_settings.json";
+    const char *path = RUN_FILE("test_hostile_settings.json");
 
-    assert(nk_platform_mkdir_p(SR_SELFTEST_BUILD_ROOT));
 
     for (size_t i = 0; i < hostile_count; i++) {
         InputSettingsState state;
@@ -1596,11 +1597,10 @@ static size_t read_whole_file(const char *path, char *buf, size_t cap) {
 
 static void test_unreadable_profile_is_kept(void) {
     printf("[INPUT_SETTINGS_TEST] Subtest 11b: an unreadable profile is kept before a save...\n");
-    const char *path = SR_SELFTEST_BUILD_ROOT "/test_unreadable_kept.json";
+    const char *path = RUN_FILE("test_unreadable_kept.json");
     char aside[NK_MAX_PATH + 32];
     snprintf(aside, sizeof(aside), "%s.unreadable.bak", path);
     (void)remove(aside);
-    assert(nk_platform_mkdir_p(SR_SELFTEST_BUILD_ROOT));
 
     /* A saved mapping of the user's, then its closing brace lost. */
     InputSettingsState first;
@@ -1678,7 +1678,7 @@ static void test_keyboard_keys(void) {
         "Shift", "Enter", "Up Arrow", "Right Arrow", "Down Arrow",
         "Left Arrow", "Q", "W", "S", "Z", "X", "A", "None", "None"
     };
-    const char *file_path = SR_SELFTEST_BUILD_ROOT "/test_keyboard_keys_profile.json";
+    const char *file_path = RUN_FILE("test_keyboard_keys_profile.json");
     const int key_c = nk_host_key_from_name("c");
     const int key_x = nk_host_key_from_name("x");
     char buf[64];
@@ -1788,7 +1788,7 @@ static void test_keyboard_keys(void) {
 static void test_stick_keys_and_saving(void) {
     printf("[INPUT_SETTINGS_TEST] Subtest 12b: stick keys, stick choice, saved as made...\n");
     static const char *const expected[4] = {"I", "K", "J", "L"};
-    const char *file_path = SR_SELFTEST_BUILD_ROOT "/test_stick_keys_profile.json";
+    const char *file_path = RUN_FILE("test_stick_keys_profile.json");
     char buf[64];
     char diag[NK_INPUT_DIAGNOSTIC_MAX_LEN];
     InputBindingGlyph glyph;
@@ -1904,7 +1904,7 @@ static void test_stick_keys_and_saving(void) {
  * -------------------------------------------------------------------------- */
 static void test_per_title_rebind_persists(void) {
     printf("[INPUT_SETTINGS_TEST] Subtest 12c: per-title rebinds persist or say why not...\n");
-    const char *file_path = SR_SELFTEST_BUILD_ROOT "/test_per_title_rebind_profile.json";
+    const char *file_path = RUN_FILE("test_per_title_rebind_profile.json");
     const int key_x = nk_host_key_from_name("x");
     const int key_c = nk_host_key_from_name("c");
     char diag[NK_INPUT_DIAGNOSTIC_MAX_LEN];
