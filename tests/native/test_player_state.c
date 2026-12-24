@@ -39006,6 +39006,46 @@ int main(int argc, char **argv) {
         assert(strcmp(out, "D:/<user>/Games/x.iso") == 0);
         assert(player_dev_log_redact("a b", NULL, "a", out, sizeof(out)));
         assert(strcmp(out, "a b") == 0);
+        /* The sound device names of the game log's "audio:" lines are hidden, whatever they
+           hold: an apostrophe, quotes, brackets, letters outside ASCII. The rest stays. */
+        {
+            static const char name[] = "Headphones (Synth's \"Best\" [Pods] \xC3\xA9\xE3\x81\x82)";
+            static const char *const forms[][2] = {
+                { "audio: playing on \"%s\" (the system's default output)\nsay \"hi\"",
+                  "audio: playing on \"<device>\" (the system's default output)\nsay \"hi\"" },
+                { "[game] audio: the system's default output changed: now playing on \"%s\" "
+                  "(was \"Old %s\")\r\nnext",
+                  "[game] audio: the system's default output changed: now playing on \"<device>\" "
+                  "(was \"<device>\")\r\nnext" },
+                { "audio: the system's default output changed to a device SDL does not name "
+                  "(was \"%s\")",
+                  "audio: the system's default output changed to a device SDL does not name "
+                  "(was \"<device>\")" },
+                { "audio: playing on \"Synth's Pods", "audio: playing on \"<device>\"" },
+                { "audio: playing on the system's default output, which SDL does not name",
+                  "audio: playing on the system's default output, which SDL does not name" },
+                { "my_audio: \"kept\"", "my_audio: \"kept\"" },
+            };
+            char line[512];
+            char masked[512];
+            for (size_t i = 0; i < sizeof(forms) / sizeof(forms[0]); ++i) {
+                size_t used = 0;
+                for (const char *c = forms[i][0]; *c != '\0';) {
+                    if (c[0] == '%' && c[1] == 's') {
+                        memcpy(line + used, name, sizeof(name) - 1u);
+                        used += sizeof(name) - 1u;
+                        c += 2;
+                    } else {
+                        line[used++] = *c++;
+                    }
+                }
+                line[used] = '\0';
+                assert(player_dev_log_redact(line, NULL, "synth", masked, sizeof(masked)));
+                assert(strcmp(masked, forms[i][1]) == 0);
+            }
+            assert(player_dev_log_redact("on \"<device>\"", NULL, "device", masked, sizeof(masked)));
+            assert(strcmp(masked, "on \"<device>\"") == 0);
+        }
         /* A profile folder that is the start of another folder's name is not the profile:
            the other folder's path is left whole, not cut to "%USERPROFILE%ice". */
 #if defined(_WIN32) || defined(_WIN64)

@@ -5595,9 +5595,29 @@ static bool player_dev_log_word_char(char c, size_t name_len) {
 /* The name at `at` is the word inside one of the redaction's own markers, which stay as
    they are whatever the account or machine is called (#4648). */
 static bool player_redact_in_marker(const char *start, const char *at, size_t len) {
-    return at > start && at[-1] == '<' && at[len] == '>' && len == 4u &&
-           (memcmp(at, "path", 4u) == 0 || memcmp(at, "user", 4u) == 0 ||
-            memcmp(at, "host", 4u) == 0);
+    if (at == start || at[-1] != '<' || at[len] != '>') return false;
+    return (len == 4u && (memcmp(at, "path", 4u) == 0 || memcmp(at, "user", 4u) == 0 ||
+                          memcmp(at, "host", 4u) == 0)) ||
+           (len == 6u && memcmp(at, "device", 6u) == 0);
+}
+
+/* The quoted sound device names from the quote at `at` on an "audio:" line, as in the report
+   ZIP (_AUDIO_DEVICE): up to the line's last quote, since a name can hold quotes itself, or to
+   the line's end when none closes it. Returns what to write instead, and its length in *skip. */
+static const char *player_redact_audio_device(const char *at, size_t *skip) {
+    static const char was[] = "\" (was \"";
+    size_t end = strcspn(at, "\r\n");
+    size_t last = end;
+    bool two = false;
+    while (last > 1u && at[last - 1u] != '"') --last;
+    if (last <= 1u) {
+        *skip = end;
+        return "\"<device>\"";
+    }
+    *skip = last;
+    for (size_t i = 1; !two && i + sizeof(was) - 1u < last; ++i)
+        two = memcmp(at + i, was, sizeof(was) - 1u) == 0;
+    return two ? "\"<device>\" (was \"<device>\"" : "\"<device>\"";
 }
 
 bool player_dev_log_redact(const char *in, const char *profile, const char *user,
@@ -5607,6 +5627,7 @@ bool player_dev_log_redact(const char *in, const char *profile, const char *user
     size_t profile_len = profile ? strlen(profile) : 0;
     size_t user_len = user ? strlen(user) : 0;
     const char *p = in ? in : "";
+    bool audio = false;   /* past "audio: " on this line, before its first quote */
     if (!out || out_size == 0) return false;
     /* A trailing separator on the profile path would stop a match at the end
        of a line; trim it. */
@@ -5616,10 +5637,17 @@ bool player_dev_log_redact(const char *in, const char *profile, const char *user
     while (*p != '\0') {
         const char *put = NULL;
         size_t skip = 0;
+        if (*p == '\n') audio = false;
+        else if (strncmp(p, "audio: ", 7u) == 0 &&
+                 (p == (in ? in : "") || !player_dev_log_word_char(p[-1], 5u))) audio = true;
+        if (audio && *p == '"') {
+            put = player_redact_audio_device(p, &skip);
+            audio = false;
+        }
         /* The profile folder as whole path components only: a profile that is the start
            of another folder's name (a profile folder "Al" beside a folder "Alice") is not it
            (player_display_home_matches; audit 2026-11-17). */
-        if (profile_len >= 3 && player_display_home_matches(p, profile, profile_len)) {
+        if (put == NULL && profile_len >= 3 && player_display_home_matches(p, profile, profile_len)) {
             skip = profile_len;
             put = "%USERPROFILE%";
         }

@@ -123,6 +123,28 @@ class RedactionTests(unittest.TestCase):
         short = rb.Identity(user_names=("ab",), host_names=("xy",))
         self.assertEqual(rb.redact_text("a cab ab; host xy", short), "a cab <user>; host <host>")
 
+    def test_sound_device_names_on_audio_lines(self) -> None:
+        """The game log names the sound device, which often carries its owner's name. Whatever the
+        name holds, only <device> is left of it, and the rest of the line stays."""
+        name = 'Headphones (Synth\'s "Best" [Pods] \u00e9\u3042)'
+        changed = "audio: the system's default output changed"
+        cases = {
+            f'audio: playing on "{name}" (the system\'s default output)\nsay "hi"':
+                'audio: playing on "<device>" (the system\'s default output)\nsay "hi"',
+            f'{changed}: now playing on "{name}" (was "Old {name}")\r\nnext':
+                f'{changed}: now playing on "<device>" (was "<device>")\r\nnext',
+            f'{changed}: now playing on "{name}"\n': f'{changed}: now playing on "<device>"\n',
+            f'{changed} to a device SDL does not name (was "{name}")':
+                f'{changed} to a device SDL does not name (was "<device>")',
+            'audio: playing on "Synth\'s Pods': 'audio: playing on "<device>"',
+            'my_audio: "kept"': 'my_audio: "kept"',
+        }
+        for text, expected in cases.items():
+            with self.subTest(text=text):
+                self.assertEqual(rb.redact_text(text, IDENTITY), expected)
+        self.assertEqual(rb.redact_text('audio: on "x"', rb.Identity(user_names=("device",))),
+                         'audio: on "<device>"')
+
     def test_shared_name_vectors(self) -> None:
         """#5038, #4648: the vectors in tests/native/test_player_state.c (k_report_name_vectors),
         which Copy details and the report link pass too: one name rule for both redactors, and
