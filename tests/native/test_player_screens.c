@@ -11972,6 +11972,7 @@ static void test_online_play_picker_keeps_back_under_a_warning(void) {
         {1280, 720, 100}, {1280, 720, 125}, {1280, 720, 150}, {960, 540, 100}, {960, 540, 125},
         {960, 540, 150}};
     const int saved = g_flow_text_size_pct;
+    int listed = 0;
     g_picker_notice = "Nakagawa couldn't save your settings. What you change now is lost when you "
                       "close it. Check that the settings folder can be written to.";
     for (size_t z = 0u; z < sizeof(sizes) / sizeof(sizes[0]); ++z) {
@@ -11988,8 +11989,31 @@ static void test_online_play_picker_keeps_back_under_a_warning(void) {
                   draw_button_on_screen(draw, PLAYER_UI_ID_SETTINGS_BACK, sizes[z].w, sizes[z].h) &&
                   (!nk_ui_scroll_state(ui, FLOW_ID_CARD, &card) || card.max_offset <= 0.5f),
               message);
-        if (ui != NULL) nk_ui_destroy(ui);
+        if (ui != NULL) {
+            NkUiRect view = {0};
+            NkUiRect notice = {0};
+            if (nk_ui_element_rect(ui, ONLINE_PLAY_TEST_LIST, &view) &&
+                nk_ui_element_rect(ui, NK_UI_ID(NK_UI_ID_SCREEN_SETTINGS, 0x001000u + 0x9F0u),
+                                   &notice) && notice.y >= view.y) {
+                /* The warning is the list's first item: scrolled a little way into it, the list
+                   comes to rest with it whole, not blank. */
+                ++listed;
+                set_still_prefs(ui, nk_ui_prompt_style(ui));
+                nk_ui_focus(ui, PLAYER_UI_ID_SETTINGS_BACK);
+                nk_ui_scroll_to(ui, ONLINE_PLAY_TEST_LIST, 20.0f);
+                for (int frame = 0; frame < 4; ++frame) {
+                    draw = flow_case_redraw(ui, FLOW_SETTINGS_ONLINE_PLAY_SERVERS, sizes[z].w,
+                                            sizes[z].h);
+                }
+                (void)snprintf(message, sizeof(message), "%d x %d, %d%% text: the server list never "
+                               "rests partway through the warning", sizes[z].w, sizes[z].h,
+                               sizes[z].text);
+                CHECK(draw_shows(draw, "save your settings"), message);
+            }
+            nk_ui_destroy(ui);
+        }
     }
+    CHECK(listed > 0, "a window or text size puts the warning in the server list");
     g_picker_notice = NULL;
     g_flow_text_size_pct = saved;
 }
@@ -13095,10 +13119,18 @@ static void test_error_card_sentence_keeps_a_long_path(void) {
 /* Each 90 letters. */
 #define LONG_PATH_ZIP LONG_PATH_START "reports\\nakagawa-problem.zip"
 #define LONG_PATH_LOG LONG_PATH_START "logs\\build-a\\android-log.txt"
+/* More than two lines at every size below: a path with only so many lines is cut there. */
+#define LONG_PATH_DEEP LONG_PATH_START "images-of-discs\\shelf-one-of-the-collection\\" \
+    "row-two-of-the-collection\\box-three-of-the-collection\\folder-four-of-the-collection\\" \
+    "folder-five-of-the-collection\\folder-six-of-the-collection\\last-folder"
+static const char *const k_long_reset_folders[] = {
+    LONG_PATH_START "user-own-files\\config-folder", LONG_PATH_START "user-own-files\\caches-folder"};
 
 typedef enum {
-    LONG_LIBRARY, LONG_TITLE, LONG_REMOVE, LONG_SAVES, LONG_STEAM, LONG_CHEATS, LONG_ANDROID,
-    LONG_STOP, LONG_REPORT, LONG_RESET, LONG_ERROR, LONG_DISC, LONG_CASES
+    LONG_LIBRARY, LONG_BADGE, LONG_TITLE, LONG_REMOVE, LONG_SAVES, LONG_STEAM, LONG_CHEATS,
+    LONG_ANDROID, LONG_BUILD, LONG_REBUILD, LONG_STOP, LONG_REPORT, LONG_RESET, LONG_ERROR,
+    LONG_DISC, LONG_DISC_FOUND, LONG_DISC_GUIDE, LONG_WIZARD_DISC, LONG_WIZARD_VERIFY,
+    LONG_WIZARD_READY, LONG_CASES
 } LongCase;
 
 /* Three-byte letters are drawn as wide as they are tall, the others as the mono face. */
@@ -13114,8 +13146,6 @@ static NkUiTextSize long_names_measure(void *user, int font, int px, const char 
 }
 
 static void draw_long_case(NkUi *ui, LongCase which, float width, float height) {
-    static const char *const folders[] = {
-        LONG_PATH_START "user-own-files\\config-folder", LONG_PATH_START "user-own-files\\caches-folder"};
     PlayerUiTitle game = k_titles[3];
     game.title = LONG_NAME;
     game.badge = "Verified retail";
@@ -13135,6 +13165,20 @@ static void draw_long_case(NkUi *ui, LongCase which, float width, float height) 
         titles[3].render_notice = NULL;
         model.titles = titles;
         model.title_count = 4u;
+        model.logical_width = width;
+        model.logical_height = height;
+        model.page_size = player_ui_library_page_size_at(width, height, nk_ui_text_scale(ui), false,
+                                                         0u, &model.columns);
+        (void)player_ui_screen_library(ui, &model);
+        break;
+    }
+    case LONG_BADGE: {
+        PlayerUiLibraryModel model;
+        memset(&model, 0, sizeof(model));
+        game.badge = "Verified retail disc image of the second printing";
+        game.play_badge = game.render_notice = NULL;
+        model.titles = &game;
+        model.title_count = 1u;
         model.logical_width = width;
         model.logical_height = height;
         model.page_size = player_ui_library_page_size_at(width, height, nk_ui_text_scale(ui), false,
@@ -13200,6 +13244,25 @@ static void draw_long_case(NkUi *ui, LongCase which, float width, float height) 
         (void)player_ui_screen_android(ui, &model);
         break;
     }
+    case LONG_BUILD: {
+        PlayerUiBuildModel model;
+        memset(&model, 0, sizeof(model));
+        model.title_line = LONG_NAME " (TEST00007)";
+        model.logical_width = width;
+        model.logical_height = height;
+        (void)player_ui_screen_build(ui, &model);
+        break;
+    }
+    case LONG_REBUILD: {
+        PlayerUiRebuildModel model;
+        memset(&model, 0, sizeof(model));
+        model.title = LONG_NAME;
+        model.text = "An older version built this game.";
+        model.logical_width = width;
+        model.logical_height = height;
+        (void)player_ui_screen_rebuild(ui, &model);
+        break;
+    }
     case LONG_STOP: {
         PlayerUiStopModel model;
         memset(&model, 0, sizeof(model));
@@ -13217,7 +13280,9 @@ static void draw_long_case(NkUi *ui, LongCase which, float width, float height) 
                                           : PLAYER_UI_SETTINGS_PAGE_FACTORY_RESET;
         model.report_step = PLAYER_UI_REPORT_DONE;
         model.report_path = LONG_PATH_ZIP;
-        for (size_t i = 0u; i < 2u; ++i) model.reset_folders[model.reset_folder_count++] = folders[i];
+        for (size_t i = 0u; i < 2u; ++i) {
+            model.reset_folders[model.reset_folder_count++] = k_long_reset_folders[i];
+        }
         model.logical_width = width;
         model.logical_height = height;
         (void)player_ui_screen_settings(ui, &model);
@@ -13234,12 +13299,38 @@ static void draw_long_case(NkUi *ui, LongCase which, float width, float height) 
         (void)player_ui_screen_error(ui, &model);
         break;
     }
+    case LONG_WIZARD_DISC:
+    case LONG_WIZARD_VERIFY:
+    case LONG_WIZARD_READY: {
+        PlayerUiWizardModel model;
+        memset(&model, 0, sizeof(model));
+        model.step = which == LONG_WIZARD_DISC ? 2 : which == LONG_WIZARD_VERIFY ? 3 : 5;
+        model.has_iso = model.iso_selected = true;
+        model.iso_path = LONG_PATH_DEEP "\\test-disc.iso";
+        model.experimental = true;
+        model.blocked_reason = "Put your copy in " LONG_PATH_DEEP;
+        model.disc_id = "TEST00007";
+        model.title_name = LONG_NAME LONG_NAME;
+        model.logical_width = width;
+        model.logical_height = height;
+        (void)player_ui_screen_wizard(ui, &model);
+        break;
+    }
     case LONG_DISC:
+    case LONG_DISC_FOUND:
+    case LONG_DISC_GUIDE:
     default: {
         PlayerUiDiscModel model;
         memset(&model, 0, sizeof(model));
-        model.kind = PLAYER_UI_DISC_CHECKING;
-        model.iso_path = LONG_PATH_START "images-of-discs\\test-disc.iso";
+        model.kind = which == LONG_DISC ? PLAYER_UI_DISC_CHECKING
+                     : which == LONG_DISC_FOUND ? PLAYER_UI_DISC_SUPPORTED : PLAYER_UI_DISC_BLOCKED;
+        model.title_name = which == LONG_DISC_FOUND ? LONG_NAME LONG_NAME : "Test game";
+        model.disc_id = "TEST00007";
+        model.iso_path = LONG_PATH_DEEP "\\test-disc.iso";
+        if (which == LONG_DISC_GUIDE) {
+            model.input_guide = guide_fixture();
+            model.input_guide.folder = LONG_PATH_DEEP;
+        }
         model.logical_width = width;
         model.logical_height = height;
         (void)player_ui_screen_disc(ui, &model);
@@ -13288,13 +13379,21 @@ static bool text_ends_with(const char *text, const char *end) {
     return length >= tail && strcmp(text + length - tail, end) == 0;
 }
 
+/* Whether `text` is LONG_PATH_DEEP and `file` with only its middle left out. */
+static bool deep_path_keeps_its_ends(const char *text, const char *file) {
+    return strncmp(text, "D:\\Games\\", 9u) == 0 && strstr(text, "\xE2\x80\xA6") != NULL &&
+           text_ends_with(text, file);
+}
+
 /* A library card's name keeps to its two lines, with an ellipsis where it is longer (card 2's
-   always is), and its badges never touch: a card too narrow for all of them gives up the play mode before the graphics note. */
-static void check_long_library(NkUi *ui, const NkUiDrawList *draw, float density,
+   always is), and its badges never touch: a card too narrow for all of them gives up the play mode before the graphics note.
+   Returns whether a card gave up its own badge too. */
+static bool check_long_library(NkUi *ui, const NkUiDrawList *draw, float density,
                                const char *where) {
     static const NkUiId badges[] = {2u, 14u, 13u};
     char message[200];
     char text[256];
+    bool gave_up = false;
     for (size_t i = 0u; i < 4u; ++i) {
         const NkUiId card = PLAYER_UI_ID_LIBRARY_ITEM(i);
         NkUiRect box;
@@ -13332,21 +13431,29 @@ static void check_long_library(NkUi *ui, const NkUiDrawList *draw, float density
         (void)snprintf(message, sizeof(message), "%s: card %u keeps its graphics note, or its own "
                        "badge without one", where, (unsigned)i);
         CHECK(i == 3u ? shown[0] : shown[1] && (!shown[2] || shown[0]), message);
+        gave_up = gave_up || !shown[0];
     }
+    return gave_up;
 }
 
 static void test_long_names_and_paths_stay_in_their_place(void) {
-    /* 800 x 480: narrow enough for the Play mode button's shorter label. */
-    static const struct { int w; int h; } sizes[] = {{1280, 720}, {960, 540}, {800, 480}};
+    /* 840 x 480 at 150% text: the Play mode button takes its shorter label. 1340 x 753
+       at 100%: a library card too narrow for its own badge beside the graphics note. */
+    static const struct { int w; int h; } sizes[] = {
+        {1280, 720}, {960, 540}, {800, 480}, {840, 480}, {1340, 753}};
     static const int text_sizes[] = {100, 125, 150};
+    const size_t size_count = sizeof(sizes) / sizeof(sizes[0]);
+    bool shorter_label = false;
+    bool badge_gave_up = false;
     CHECK(strlen(LONG_PATH_ZIP) == 90u && strlen(LONG_PATH_LOG) == 90u,
           "the long paths are 90 letters");
     static const NkUiId set_text = NK_UI_ID(NK_UI_ID_SCREEN_SETTINGS, 0x001000u);
-    for (size_t k = 0u; k < 9u * (size_t)LONG_CASES; ++k) {
-        const LongCase which = (LongCase)(k / 9u);
-        const int w = sizes[k % 3u].w;
-        const int h = sizes[k % 3u].h;
-        const int pct = text_sizes[(k / 3u) % 3u];
+    for (size_t k = 0u; k < 3u * size_count * (size_t)LONG_CASES; ++k) {
+        const LongCase which = (LongCase)(k / (3u * size_count));
+        const int w = sizes[k % size_count].w;
+        const int h = sizes[k % size_count].h;
+        const int pct = text_sizes[(k / size_count) % 3u];
+        if (w == 1340 && which != LONG_LIBRARY) continue;
         NkUiViewport viewport = launcher_viewport(w, h, 1.0f);
         NkUiTextBackend backend = screen_test_text_backend();
         NkUiConfig config;
@@ -13375,7 +13482,19 @@ static void test_long_names_and_paths_stay_in_their_place(void) {
         }
         (void)snprintf(where, sizeof(where), "case %d, %d x %d, %d%% text", (int)which, w, h, pct);
         if (which == LONG_LIBRARY) {
-            check_long_library(ui, draw, scale.density, where);
+            if (check_long_library(ui, draw, scale.density, where)) badge_gave_up = true;
+            nk_ui_destroy(ui);
+            continue;
+        }
+        if (which == LONG_BADGE) {
+            const NkUiId badge = nk_ui_child_id(PLAYER_UI_ID_LIBRARY_ITEM(0u), 2u);
+            const bool in_card = nk_ui_element_rect(ui, nk_ui_child_id(PLAYER_UI_ID_LIBRARY_ITEM(0u), 1u),
+                                                    &card);
+            (void)snprintf(message, sizeof(message),
+                           "%s: a badge wider than its card ends in an ellipsis inside it", where);
+            CHECK(in_card && long_text_in_box(ui, draw, scale.density, nk_ui_child_id(badge, 1u),
+                                              NK_UI_TYPE_MICRO, card, text, sizeof(text), &lines) &&
+                      lines == 1u && text_ends_with(text, "\xE2\x80\xA6"), message);
             nk_ui_destroy(ui);
             continue;
         }
@@ -13393,6 +13512,7 @@ static void test_long_names_and_paths_stay_in_their_place(void) {
             CHECK(long_text_in_box(ui, draw, scale.density, PLAYER_UI_ID_TITLE_ACE,
                                    NK_UI_TYPE_LABEL_L, card, text, sizeof(text), &lines) &&
                       strstr(text, "ENHANCED") != NULL, message);
+            if (strcmp(text, "PLAY MODE: ENHANCED") == 0) shorter_label = true;
             nk_ui_destroy(ui);
             continue;
         }
@@ -13422,11 +13542,11 @@ static void test_long_names_and_paths_stay_in_their_place(void) {
                                    text, sizeof(text), &lines) &&
                       strcmp(text, LONG_PATH_ZIP) == 0, message);
         } else if (which == LONG_RESET) {
-            static const char *const ends[] = {"\\config-folder", "\\caches-folder"};
+            (void)snprintf(message, sizeof(message), "%s: each folder is shown whole", where);
             for (size_t i = 0u; i < 2u; ++i) {
                 CHECK(long_text_in_box(ui, draw, scale.density, set_text + 0x201u + (NkUiId)i,
                                        NK_UI_TYPE_DATA, card, text, sizeof(text), &lines) &&
-                          text_ends_with(text, ends[i]), message);
+                          strcmp(text, k_long_reset_folders[i]) == 0, message);
             }
         } else if (which == LONG_ERROR) {
             CHECK(long_text_in_box(ui, draw, scale.density, FLOW_ID_DETAILS + 3u, NK_UI_TYPE_DATA,
@@ -13436,10 +13556,45 @@ static void test_long_names_and_paths_stay_in_their_place(void) {
             CHECK(long_text_in_box(ui, draw, scale.density,
                                    NK_UI_ID(NK_UI_ID_SCREEN_DISC, 0x001000u) + 4u, NK_UI_TYPE_DATA,
                                    card, text, sizeof(text), &lines) &&
-                      lines <= 2u && text_ends_with(text, "test-disc.iso"), message);
+                      lines <= 2u && deep_path_keeps_its_ends(text, "\\test-disc.iso"), message);
+        } else if (which == LONG_DISC_GUIDE) {
+            card.x += 14.0f;
+            card.w -= 28.0f;
+            CHECK(long_text_in_box(ui, draw, scale.density,
+                                   NK_UI_ID(NK_UI_ID_SCREEN_DISC, 0x000300u) + 5u, NK_UI_TYPE_DATA,
+                                   card, text, sizeof(text), &lines) &&
+                      lines <= 2u && deep_path_keeps_its_ends(text, "\\last-folder"), message);
+        } else if (which == LONG_DISC_FOUND) {
+            (void)snprintf(message, sizeof(message), "%s: the card names the disc's game whole", where);
+            CHECK(long_text_in_box(ui, draw, scale.density, NK_UI_ID(NK_UI_ID_SCREEN_DISC, 0x001000u),
+                                   NK_UI_TYPE_TITLE, card, text, sizeof(text), &lines) &&
+                      strcmp(text, LONG_NAME LONG_NAME) == 0, message);
+        } else if (which >= LONG_WIZARD_DISC) {
+            const NkUiId wizard_text = NK_UI_ID(NK_UI_ID_SCREEN_WIZARD, 0x001000u);
+            card.x += 16.0f;
+            card.w -= 32.0f;
+            if (which == LONG_WIZARD_DISC) {
+                CHECK(long_text_in_box(ui, draw, scale.density, wizard_text + 4u, NK_UI_TYPE_DATA,
+                                       card, text, sizeof(text), &lines) &&
+                          lines <= 2u && deep_path_keeps_its_ends(text, "\\test-disc.iso"), message);
+            } else {
+                (void)snprintf(message, sizeof(message), "%s: the step names the game whole", where);
+                CHECK(long_text_in_box(ui, draw, scale.density, wizard_text + 1u, NK_UI_TYPE_TITLE,
+                                       card, text, sizeof(text), &lines) &&
+                          strcmp(text, LONG_NAME LONG_NAME) == 0, message);
+            }
+            if (which == LONG_WIZARD_VERIFY) {
+                (void)snprintf(message, sizeof(message),
+                               "%s: the reason's folder is shown whole", where);
+                CHECK(long_text_in_box(ui, draw, scale.density, wizard_text + 6u, NK_UI_TYPE_BODY_S,
+                                       card, text, sizeof(text), &lines) &&
+                          strstr(text, LONG_PATH_DEEP) != NULL, message);
+            }
         }
         nk_ui_destroy(ui);
     }
+    CHECK(shorter_label, "a size gives the Play mode button its shorter label");
+    CHECK(badge_gave_up, "a size makes a library card give up its own badge for the graphics note");
 }
 
 /* #5917: the Play mode button keeps its place through every mode, so a player can press it again

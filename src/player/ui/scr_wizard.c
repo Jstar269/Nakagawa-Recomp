@@ -41,6 +41,17 @@ static void wizard_text(NkUi *ui, uint32_t k, const char *text, NkUiTypeRole rol
     }
 }
 
+/* The same for text that can hold a word wider than the step's box, `inner` wide less its
+   padding: a game's name with no spaces, or a folder. */
+static void wizard_long_text(NkUi *ui, uint32_t k, const char *text, NkUiTypeRole role,
+                             uint32_t rgba, float inner) {
+    const NkUiTextStyle style = nk_ui_type(role, rgba);
+    if (text != NULL && text[0] != '\0') {
+        nk_ui_text(ui, (NkUiId)(WIZ_ID_TEXT + k), nk_ui_text_break(ui, text, &style, inner - 32.0f),
+                   &style);
+    }
+}
+
 /* The chips name the steps a first run shows (PLAYER_UI_WIZARD_ROUTE_STEPS):
    copying the files ends on the library card, so no Fonts or Ready chip
    promises a step that never comes. */
@@ -312,13 +323,15 @@ PlayerUiAction player_ui_screen_wizard(NkUi *ui, const PlayerUiWizardModel *mode
             /* A guided step on a short window gives the name's line to the
                files; the disc ID chip above still says which disc it is. */
             if (!guided || model->logical_height >= 680.0f) {
-                wizard_text(ui, 1u, safe_text(model->title_name, NK_UI_STR(WIZARD_TITLE_FALLBACK)),
-                            NK_UI_TYPE_TITLE, theme->paper);
+                wizard_long_text(ui, 1u,
+                                 safe_text(model->title_name, NK_UI_STR(WIZARD_TITLE_FALLBACK)),
+                                 NK_UI_TYPE_TITLE, theme->paper, inner);
             }
             /* A guided step says it in the guide itself. */
-            if (!guided) wizard_text(ui, 2u, note, NK_UI_TYPE_BODY_S, note_tone);
+            if (!guided) wizard_long_text(ui, 2u, note, NK_UI_TYPE_BODY_S, note_tone, inner);
             if (blocked && !model->extracting && !guided) {
-                wizard_text(ui, 6u, model->blocked_reason, NK_UI_TYPE_BODY_S, theme->paper);
+                wizard_long_text(ui, 6u, model->blocked_reason, NK_UI_TYPE_BODY_S, theme->paper,
+                                 inner);
             }
             if (model->extracting && model->converting_package) {
                 (void)snprintf(line, sizeof(line), NK_UI_STR(WIZARD_DISC_CONVERSION_PROGRESS_FORMAT),
@@ -543,8 +556,8 @@ PlayerUiAction player_ui_screen_wizard(NkUi *ui, const PlayerUiWizardModel *mode
                 }
                 nk_ui_end_container(ui);
             }
-            wizard_text(ui, 1u, safe_text(model->title_name, NK_UI_STR(WIZARD_TITLE_FALLBACK)),
-                        NK_UI_TYPE_TITLE, theme->paper);
+            wizard_long_text(ui, 1u, safe_text(model->title_name, NK_UI_STR(WIZARD_TITLE_FALLBACK)),
+                             NK_UI_TYPE_TITLE, theme->paper, inner);
             if (model->summary_line != NULL && model->summary_line[0] != '\0') {
                 NkUiTextStyle summary = nk_ui_type(NK_UI_TYPE_DATA, theme->muted);
                 summary.wrap = true;
