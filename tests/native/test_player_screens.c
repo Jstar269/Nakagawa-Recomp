@@ -1411,6 +1411,11 @@ static PlayerUiAction draw_page_case(NkUi *ui, FlowCase which) {
         title.mode_by_play = true;
         title.cheats_shown = true;
         title.cheats_label = "Cheats (2 on)";
+        /* The two notices above the row put the button at the fold of the smaller windows. */
+        title.render_notice_heading = "Drawn in software";
+        title.render_notice_text =
+            "Vulkan did not start on this PC, so this game is drawn in software.";
+        title.font_note_text = PLAYER_FONT_NOTE_TEXT;
         title.play_online = true;
         title.play_online_builds = g_online_builds;
         return player_ui_screen_title(ui, &title);
@@ -14607,7 +14612,7 @@ static NkUiId title_ace_move(int w, int h, int pct, NkUiId from, NkUiNavDir dir)
    text size; a game with no ad hoc play has no button. Failing before: there was none. */
 static void test_title_play_online(void) {
     static const struct { int w; int h; int pct; } sizes[] = {
-        {1280, 720, 100}, {960, 540, 150}, {640, 480, 100}, {640, 480, 150}};
+        {1280, 720, 100}, {1280, 720, 125}, {960, 540, 150}, {640, 480, 100}, {640, 480, 150}};
     static const char *const lines[] = {"Plays the original game with people around the world.",
                                         "Build this game once to play online."};
     static char dump[65536];
