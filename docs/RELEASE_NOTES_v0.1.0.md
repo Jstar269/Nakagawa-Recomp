@@ -93,9 +93,8 @@ For the installer, do step 1 before you run it: download its own `.sha256` file,
 `nakagawa-recomp-0.1.0-windows-x64-setup.exe` in place of the ZIP's name in the check. Steps 2 and 3 are for the ZIP only.
 The installer has no publisher signature either, so the same warning and the same rules apply.
 
-Windows code signing is planned for v0.2.0 ([#1284](https://github.com/Jstar269/Nakagawa-Recomp/issues/1284)). Until
-then `nakagawa_player.exe` has no publisher signature, and Windows may warn you the first time you run it. Do the checks
-below first. [Your first game](FIRST_GAME.md#3-extract-and-start) says when it is safe to go on past the warning. If
+The Windows files aren't code-signed yet ([#1284](https://github.com/Jstar269/Nakagawa-Recomp/issues/1284)). So Windows
+may warn you the first time you run `nakagawa_player.exe`. Do the checks below first. [Your first game](FIRST_GAME.md#3-extract-and-start) says when it is safe to go on past the warning. If
 Windows or your antivirus reports a threat, stop and don't run the file, even if the checks below pass.
 
 To open PowerShell in a folder, open that folder in File Explorer, type `powershell` in the address bar and press
