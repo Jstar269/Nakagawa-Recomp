@@ -12442,6 +12442,212 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual(last["next_focus"], self.LIBRARY_ADD)
         self.assertEqual(last["selected_disc"], "TEST00005")
 
+    # #5914: after an action the focus goes to the row the player came from, or the nearest
+    # thing of the same kind, and one more press changes no setting. Each step is written for
+    # the keyboard, and on_pad() turns it into the controller's.
+    PAD_FOR_KEY = {"KEY_RETURN": "PAD_SOUTH", "KEY_UP": "PAD_DPAD_UP", "KEY_DOWN": "PAD_DPAD_DOWN",
+                   "KEY_LEFT": "PAD_DPAD_LEFT", "KEY_RIGHT": "PAD_DPAD_RIGHT"}
+    ONE_MORE_PRESS = ("KEY_RETURN", "WAIT_MS=200")
+    BOTH_INPUTS = ("keyboard", "controller")
+    UPDATE_NOTICE = str(0x4528)
+    PAGE_NEXT = str(0x1004)
+
+    def on_pad(self, steps: tuple[str, ...]) -> tuple[str, ...]:
+        return tuple(self.PAD_FOR_KEY.get(step, step) for step in steps)
+
+    def after_action(self, device: str, view: str, steps: tuple[str, ...],
+                     **kwargs: object) -> tuple[dict[str, object], dict[str, object]]:
+        """The run that ends after `steps`, and the run that then presses once more, both by
+        the keyboard or by the controller."""
+        press = steps + self.ONE_MORE_PRESS
+        if device == "controller":
+            steps, press = self.on_pad(steps), self.on_pad(press)
+        return self.next_ui_run(view, steps, **kwargs), self.next_ui_run(view, press, **kwargs)
+
+    def last_frame(self, run: dict[str, object]) -> dict[str, str]:
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        return frames[-1]
+
+    def test_focus_returns_to_the_local_play_row_after_its_card(self) -> None:
+        """#5914: NOT NOW and TURN ON on Local play's card go back to the Local play row.
+        Failing before: they went to Developer mode, and one more press switched it."""
+        local = self.SETTINGS_FOCUS["local_play_toggle"]
+        to_card = (("WAIT_MS=100",) + ("KEY_DOWN",) * (3 + len(self.DISCORD_ROW_FOCUS)) +
+                   ("WAIT_MS=100", "KEY_RETURN", "WAIT_VIEW=online_play_card,5000",
+                    "WAIT_LAID_OUT=5000", "WAIT_MS=100"))
+        saved = {"local_play_address": "192.168.50.2"}
+        for device in self.BOTH_INPUTS:
+            with self.subTest(input=device):
+                run, again = self.after_action(
+                    device, "online-settings", to_card + ("KEY_RETURN", "WAIT_MS=200"),
+                    settings=saved)
+                self.assertIn(self.ONLINE_PLAY_NOT_NOW, self.focus_trail(run))
+                last = self.last_frame(run)
+                self.assertEqual((last["view"], last["next_focus"]), ("online_settings", local))
+                self.assertEqual(self.last_frame(again)["view"], "online_play_card",
+                                 "one more press asks again")
+                self.assertEqual(again["settings"], run["settings"], "and changes no setting")
+        turn_on = to_card + ("KEY_LEFT", "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=200")
+        for device in self.BOTH_INPUTS:
+            with self.subTest(input=device):
+                run, again = self.after_action(
+                    device, "online-settings", turn_on, settings=saved)
+                self.assertIn(self.ONLINE_PLAY_TURN_ON, self.focus_trail(run))
+                last = self.last_frame(run)
+                self.assertEqual((last["view"], last["next_focus"]), ("online_settings", local))
+                settings = run["settings"]
+                assert isinstance(settings, dict)
+                self.assertIs(settings.get("local_play"), True)
+                # The row is the switch the player just used, so a press there is its own Off.
+                self.assertEqual(self.last_frame(again)["developer_mode"], "0")
+
+    def test_focus_returns_to_the_achievements_rows_after_their_pages(self) -> None:
+        """#5914: RetroAchievements' card goes back to its switch, and its sign-in to the
+        account's row. Failing before: both went to Developer mode."""
+        steps = self.achievements_switch_steps() + ("KEY_RETURN", "WAIT_MS=200")
+        for device in self.BOTH_INPUTS:
+            with self.subTest(input=device):
+                run, again = self.after_action(
+                    device, "settings", steps, env_extra={"NK_UI_TEST_ACHIEVEMENTS": "off"})
+                self.assertIn(self.ACHIEVEMENTS_NOT_NOW, self.focus_trail(run))
+                last = self.last_frame(run)
+                self.assertEqual((last["view"], last["next_focus"]),
+                                 ("online_settings", self.SETTINGS_ACHIEVEMENTS))
+                self.assertEqual(self.last_frame(again)["view"], "achievements_card")
+                self.assertEqual(again["settings"], run["settings"], "one more press changes nothing")
+        signed_in = self.last_frame(self.achievements_sign_in_from_files(self.ACH_LOGIN_OK))
+        self.assertEqual((signed_in["view"], signed_in["next_focus"]),
+                         ("online_settings", str(0x455D)))
+
+    def test_focus_goes_to_choose_after_remove_texture_pack(self) -> None:
+        """#5914: Remove texture pack leaves the focus on Choose, the row over it. Failing
+        before: it went to Graphics preset, and one more press changed it for every game."""
+        focus = self.SETTINGS_FOCUS
+        steps = (*self.OPEN_FIRST, *self.TITLE_TO_PLAY_MODE, "KEY_TAB", "WAIT_MS=80",
+                 "KEY_RETURN", "WAIT_MS=250",
+                 *(("KEY_DOWN", "WAIT_MS=50") * (3 + len(self.enhanced_tab_rows(0, True)))),
+                 "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=200")
+        with tempfile.TemporaryDirectory(prefix=".player-ui-pack-", dir=ROOT) as tmp:
+            pack = Path(tmp) / "pack"
+            pack.mkdir()
+            (pack / "textures.ini").write_text(
+                "[options]\nversion = 1\nhash = quick\n[hashes]\n"
+                "0880000004040000deadbeef = a.png\n", encoding="utf-8")
+            saved = {**self.LIBRARY_ENHANCED, "title_play": {"TEST00005": {"mode": "enhanced"}},
+                     "texture_packs": {"TEST00005": str(pack)}}
+            for device in self.BOTH_INPUTS:
+                with self.subTest(input=device):
+                    run, again = self.after_action(
+                        device, "library", steps, settings=saved, wait_background=True)
+                    trail = self.focus_trail(run)
+                    self.assertEqual(trail[-2:], [focus["texpack_remove"], focus["texpack_choose"]],
+                                     trail)
+                    settings = run["settings"]
+                    assert isinstance(settings, dict)
+                    self.assertFalse(settings.get("texture_packs"), "the pack was removed")
+                    self.assertEqual(again["settings"], settings, "one more press changes no setting")
+
+    def test_focus_stays_on_refresh_while_the_news_loads(self) -> None:
+        """#5914: Refresh keeps the focus while it is off and after it failed, so a press then
+        tries again. Failing before: the focus went to another button of About, and the press
+        opened that one's page."""
+        refresh = str(0x3004)
+        feed = {"format": "nakagawa-news", "schema_version": 1,
+                "items": [{"date": "2026-12-18", "title": "One headline", "text": "Shown.",
+                           "link": self.NEWS_LINK}]}
+        with tempfile.TemporaryDirectory(prefix=".news-", dir=ROOT) as tmp:
+            fixture = Path(tmp) / "news.json"
+            fixture.write_text(json.dumps(feed), encoding="utf-8")
+            failed = ("WAIT_MS=100", "KEY_RETURN", "WAIT_NEWS=failed,5000",
+                      "WAIT_LAID_OUT=5000", "WAIT_MS=150")
+            # The click puts the focus on Refresh and asks once; the press asks again. A press
+            # while it loads asks nothing.
+            steps = (self.news_click(0x0F02) + ("WAIT_NEWS=ready,5000",) +
+                     self.news_click(refresh) + failed + ("KEY_RETURN",) + failed)
+            for device in self.BOTH_INPUTS:
+                with self.subTest(input=device):
+                    run, again = self.after_action(
+                        device, "library", steps,
+                        settings={"online_news": True, "news_area_version": 1},
+                        env_extra={"NK_UI_TEST_NEWS_FILE": str(fixture),
+                                   "NK_UI_TEST_NEWS_ANSWERS": "1",
+                                   "NK_UI_TEST_NEWS_DELAY_MS": "500"})
+                    trail = self.focus_trail(run)
+                    self.assertEqual(trail[trail.index(refresh):], [refresh], "it never leaves Refresh")
+                    self.assertEqual(len(self.news_requests(run)), 3, "the press asked again")
+                    self.assertEqual(len(self.news_requests(again)), 4, "and so does one more")
+                    self.assertEqual(self.screens(again)[-1], ("library", "3"), "on the same page")
+
+    def test_focus_on_the_last_library_page_passes_the_update_notice(self) -> None:
+        """#5914: with a newer version out, NEXT onto the last page goes to its first card.
+        Failing before: it went to the update notice, and one more press opened Updates."""
+        steps = (f"WAIT_UPDATE=available,{UPDATE_STEP_TIMEOUT_MS}", "WAIT_MS=600",
+                 "WAIT_LAID_OUT=5000", f"MOUSE_ON={self.PAGE_NEXT}", "WAIT_MS=60", "MOUSE_DOWN",
+                 "WAIT_MS=60", "MOUSE_UP", "WAIT_MS=200", "KEY_RETURN", "WAIT_MS=200")
+        for device in self.BOTH_INPUTS:
+            with self.subTest(input=device):
+                words = steps + self.ONE_MORE_PRESS
+                run, reports, _ = self.update_run(
+                    "library", words if device == "keyboard" else self.on_pad(words),
+                    {"signed": False}, library_titles=17,
+                    env_extra={"NK_UI_TEST_CHECK_AT_START": "1"})
+                self.assertEqual([step["notice"] for step in reports], ["1"])
+                trail = self.focus_trail(run)
+                after_next = trail[trail.index(self.PAGE_NEXT) + 1:]
+                self.assertTrue(after_next, "NEXT turned off on the last page")
+                self.assertGreaterEqual(int(after_next[0]), int(self.library_item(0)), trail)
+                self.assertNotIn("updates", [view for view, _ in self.screens(run)])
+                self.assertEqual(self.last_frame(run)["next_route"], "2",
+                                 "one more press opens that game")
+
+    def removal_steps(self, *to_game: str) -> tuple[str, ...]:
+        """Opens the game `to_game` leads to and removes it from the library."""
+        # Remove from library is alone in the last row of an added game's page.
+        return ("WAIT_MS=1000", *to_game, "KEY_RETURN", "WAIT_MS=300",
+                *(("KEY_DOWN", "WAIT_MS=80") * 6), "KEY_RETURN", "WAIT_MS=200",
+                "KEY_RIGHT", "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=400")
+
+    def test_focus_takes_the_removed_games_place_on_the_screen(self) -> None:
+        """#5914: with a sort, the card after the removed one on the screen has the focus.
+        Failing before: the game with the removed one's number in the library had it."""
+        # Newest first: 5 4 3 2 1 0. Right goes to 4, and 3 takes its place.
+        for device in self.BOTH_INPUTS:
+            with self.subTest(input=device):
+                run, again = self.after_action(
+                    device, "library", self.removal_steps("KEY_RIGHT", "WAIT_MS=100"),
+                    library_titles=6, settings={"library_sort": "added"})
+                last = self.last_frame(run)
+                self.assertEqual((last["games"], last["next_route"]), ("5", "1"), "one game left")
+                self.assertEqual((last["next_focus"], last["selected_disc"]),
+                                 (self.library_item(3), "SCAL00003"))
+                self.assertEqual(self.last_frame(again)["next_route"], "2", "one more press opens it")
+                self.assertEqual(again["settings"], run["settings"])
+
+    def test_focus_after_removing_a_game_found_with_the_search(self) -> None:
+        """#5914: the next match has the focus, after the last match the one before it, and with
+        none left DONE under the search field. Failing before: a key of the on-screen keyboard
+        had it, and one more press typed its letter."""
+        # "title 1" keeps 1, 10 and 11, in that order; "title 11" keeps 11.
+        cases = (("title 1", (), self.library_item(9), "SCAL00010"),
+                 ("title 1", ("KEY_RIGHT", "WAIT_MS=80") * 2, self.library_item(10), "SCAL00010"),
+                 ("title 11", (), self.FIND_DONE, None))
+        for text, moves, expected, disc in cases:
+            with self.subTest(find=text, moves=len(moves)):
+                steps = self.removal_steps("KEY_SLASH", "WAIT_MS=100", f"TEXT={text}",
+                                           "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=100", *moves)
+                for device in self.BOTH_INPUTS:
+                    with self.subTest(input=device):
+                        run, again = self.after_action(
+                            device, "library", steps, library_titles=12)
+                        last = self.last_frame(run)
+                        self.assertEqual((last["games"], last["next_route"]), ("11", "1"))
+                        self.assertEqual(last["next_focus"], expected)
+                        if disc is not None:
+                            self.assertEqual(last["selected_disc"], disc)
+                        self.assertEqual(self.find_states(again)[-1], text, "no letter is typed")
+                        self.assertEqual(again["settings"], run["settings"])
+
     # Build for Android (#3956, player_ui_nk.h), as the frame records print them.
     TITLE_ANDROID = str(0x2024)
     ANDROID_CHOOSE = str(0x4481)

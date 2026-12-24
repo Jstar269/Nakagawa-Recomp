@@ -137,11 +137,19 @@ bool nk_ui_button_between(NkUi *ui, NkUiId id, const char *label, uint32_t flags
     const NkUiTheme *theme;
     bool focused;
     bool activated;
+    bool busy;
     if (ui == NULL || label == NULL) {
         return false;
     }
     theme = nk_ui_theme(ui);
+    busy = (flags & NK_UI_BUTTON_BUSY) != 0u;
+    if (busy) flags |= NK_UI_BUTTON_NOT_DEFAULT;
     nk_ui_register_button_between(ui, id, flags, up, down);
+    if (busy) {
+        /* Taken and dropped: the press belongs to no other control. */
+        (void)nk_ui_take_activation(ui, id);
+        flags |= NK_UI_BUTTON_DISABLED;
+    }
     nk_ui_button_configuration(ui, flags, &layout, &style);
     focused = nk_ui_button_focused(ui, id);
     if ((flags & NK_UI_BUTTON_DISABLED) == 0u) {
@@ -202,6 +210,7 @@ bool nk_ui_toggle_between(NkUi *ui, NkUiId id, const char *label, bool on, uint3
     box.align_x = NK_UI_ALIGN_END;
     box.padding_right = NK_UI_SPACE_1;
     nk_ui_register_button_between(ui, id, flags, up, down);
+    nk_ui_focus_changes(ui, id);
     if (!nk_ui_begin_container(ui, id, &box, &style)) return false;
     if (focused) nk_ui_focus_ring(ui, id, NK_UI_RADIUS_CONTROL);
     nk_ui_toggle_content(ui, id, label, on, disabled);

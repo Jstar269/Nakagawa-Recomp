@@ -12325,6 +12325,34 @@ static void test_news_card(void) {
         CHECK(activate_flow_button(PLAYER_UI_ID_ABOUT_NEWS_REFRESH,
                                    FLOW_ABOUT_NEWS_LOADING).kind == PLAYER_UI_ACTION_NONE,
               "Refresh is disabled while the feed loads");
+        {
+            /* #5914: it keeps the focus it was pressed with, so the next press is Refresh's. */
+            static const struct { FlowCase from, to; NkUiId id; const char *what; } kept[] = {
+                {FLOW_ABOUT_NEWS_READY, FLOW_ABOUT_NEWS_LOADING, PLAYER_UI_ID_ABOUT_NEWS_REFRESH,
+                 "Refresh keeps the focus while the feed loads"},
+                {FLOW_ABOUT_NEWS_LOADING, FLOW_ABOUT_NEWS_FAILED, PLAYER_UI_ID_ABOUT_NEWS_REFRESH,
+                 "and once it failed"}
+            };
+            NkUiConfig config;
+            NkUi *ui;
+            memset(&config, 0, sizeof(config));
+            config.host = NK_UI_HOST_LAUNCHER;
+            ui = screen_ui_create(&config);
+            CHECK(ui != NULL, "create the news page");
+            for (size_t i = 0u; ui != NULL && i < sizeof(kept) / sizeof(kept[0]); ++i) {
+                set_test_viewport(ui, 1280, 800);
+                nk_ui_focus(ui, kept[i].id);
+                nk_ui_begin(ui, 0.0);
+                (void)draw_flow_case(ui, kept[i].from);
+                (void)end_frame(ui);
+                CHECK(nk_ui_focused(ui) == kept[i].id, "Refresh takes the focus");
+                nk_ui_begin(ui, 0.0);
+                (void)draw_flow_case(ui, kept[i].to);
+                (void)end_frame(ui);
+                CHECK(nk_ui_focused(ui) == kept[i].id, kept[i].what);
+            }
+            nk_ui_destroy(ui);
+        }
         CHECK(settings_op_is(activate_flow_button(PLAYER_UI_ID_ABOUT_NEWS_REFRESH,
                                                   FLOW_ABOUT_NEWS_FAILED),
                              PLAYER_UI_SETTINGS_REFRESH_NEWS),

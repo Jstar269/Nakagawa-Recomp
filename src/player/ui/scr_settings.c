@@ -101,6 +101,9 @@ static bool settings_row(NkUi *ui, uint32_t k, NkUiId button, const char *name,
     pressed = value == NULL || button == PLAYER_UI_ID_SETTINGS_LAUNCHER_MUSIC
         ? nk_ui_toggle(ui, button, value, on, flags)
         : nk_ui_button(ui, button, value, flags);
+    if (button == PLAYER_UI_ID_SETTINGS_RESOLUTION || button == PLAYER_UI_ID_SETTINGS_SCALING) {
+        nk_ui_focus_changes(ui, button);   /* a press steps the value; the others open a page */
+    }
     nk_ui_end_container(ui);
     return pressed;
 }
@@ -130,6 +133,8 @@ static void settings_level_row(NkUi *ui, uint32_t k, const char *name, const cha
             nk_ui_end_container(ui);
         }
         if (nk_ui_button(ui, up, NK_UI_STR(SETTINGS_INCREASE), NK_UI_BUTTON_SMALL)) *result = settings_op(up_op);
+        nk_ui_focus_changes(ui, down);
+        nk_ui_focus_changes(ui, up);
     }
     nk_ui_end_container(ui);
 }
@@ -988,6 +993,12 @@ static void settings_accessibility(NkUi *ui, const PlayerUiSettingsModel *model,
                              &column)) {
             *result = settings_op(PLAYER_UI_SETTINGS_CYCLE_LAUNCHER_THEME);
         }
+        /* A press on any of them steps its value. */
+        nk_ui_focus_changes(ui, PLAYER_UI_ID_SETTINGS_INTERFACE_SIZE);
+        nk_ui_focus_changes(ui, PLAYER_UI_ID_SETTINGS_TEXT_SIZE);
+        nk_ui_focus_changes(ui, PLAYER_UI_ID_SETTINGS_HIGH_CONTRAST);
+        nk_ui_focus_changes(ui, PLAYER_UI_ID_SETTINGS_REDUCE_MOTION);
+        nk_ui_focus_changes(ui, PLAYER_UI_ID_SETTINGS_LAUNCHER_THEME);
         nk_ui_end_container(ui);
     }
     {
@@ -2394,6 +2405,7 @@ static void settings_ace(NkUi *ui, const PlayerUiSettingsModel *model, float inn
                                         NK_UI_STR(SETTINGS_REMOVE), row_width, row_height, 0u,
                                     settings_enhanced_row_blank(ui, &window, placed.listed, id),
                                     result, PLAYER_UI_SETTINGS_REMOVE_TEXPACK);
+                                nk_ui_focus_changes(ui, id);
                                 if (focused) {
                                     settings_enhanced_control_detail(
                                         &detail, NK_UI_STR(SETTINGS_REMOVE_TEXTURE_PACK), pack,
@@ -4082,7 +4094,7 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                 /* The list downloads only with Online play on. */
                 if (model->online_play &&
                     nk_ui_button(ui, PLAYER_UI_ID_ONLINE_PLAY_REFRESH, NK_UI_STR(SETTINGS_REFRESH_LIST),
-                                 model->online_play_list_busy ? NK_UI_BUTTON_DISABLED : 0u)) {
+                                 model->online_play_list_busy ? NK_UI_BUTTON_BUSY : 0u)) {
                     *result = settings_op(PLAYER_UI_SETTINGS_REFRESH_ONLINE_PLAY_SERVERS);
                 }
                 nk_ui_end_container(ui);
@@ -4298,6 +4310,7 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                                  inner - 32.0f, &speed_column)) {
                 *result = settings_op(PLAYER_UI_SETTINGS_CYCLE_BUILD_SPEED);
             }
+            nk_ui_focus_changes(ui, PLAYER_UI_ID_SETTINGS_BUILD_SPEED);
             if (settings_storage_row(ui, SET_ID_TEXT + 0xC8u, PLAYER_UI_ID_SETTINGS_CLEAR_LIBRARIES,
                                      NK_UI_STR(SETTINGS_SHARED_CACHE_SIZE_FORMAT),
                                      model->shared_cache_size, NK_UI_STR(SETTINGS_CLEAR_SHARED_LIBRARY_CACHE),

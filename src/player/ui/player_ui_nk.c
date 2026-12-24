@@ -449,8 +449,10 @@ struct PlayerUiNk {
     NkUiId queue_follow_base;
     bool queue_follow_back;
     char build_queue_line[96];   /* the build card's "2 more games wait..." */
-    /* After a removal the library focuses the tile that took its place. */
+    /* The card the library focuses next: a game by its index, or whatever is at a place in the
+       grid as shown (library_focus_by_place): the removed game's, or the page's first. */
     bool library_focus_pending;
+    bool library_focus_by_place;
     size_t library_focus_index;
     /* The titles this frame shows (player_ui_nk_shown_titles). */
     int shown_titles[PLAYER_UI_SHOWN_TITLES_MAX];
@@ -2745,6 +2747,29 @@ static unsigned player_ui_flow_screen(const PlayerApp *app) {
     return screen;
 }
 
+/* The control Settings > Online and developer opens on: its first row, Developer mode, or,
+   back from a page that one of its rows opened (`from`), that row (#5914). */
+static NkUiId player_ui_online_settings_focus(const PlayerApp *app, PlayerView from) {
+    switch (from) {
+        case VIEW_ONLINE_PLAY_SETTINGS: return PLAYER_UI_ID_SETTINGS_ONLINE_PLAY;
+        /* Only Local play's card comes back here; Online play's goes to its own page. */
+        case VIEW_ONLINE_PLAY_CARD: return PLAYER_UI_ID_SETTINGS_LOCAL_PLAY_TOGGLE;
+        case VIEW_CHEAT_DB:
+        case VIEW_CHEAT_DB_BUSY:
+        case VIEW_CHEAT_DB_CONFIRM: return PLAYER_UI_ID_SETTINGS_CHEAT_DB;
+        case VIEW_ACHIEVEMENTS_CARD: return PLAYER_UI_ID_SETTINGS_ACHIEVEMENTS;
+        /* The account's row is there while RetroAchievements is on. */
+        case VIEW_ACHIEVEMENTS_SIGN_IN:
+            return app->settings.achievements_enabled ? PLAYER_UI_ID_SETTINGS_ACHIEVEMENTS_ACCOUNT
+                                                      : PLAYER_UI_ID_SETTINGS_ACHIEVEMENTS;
+        /* So is the log's button while Developer mode is. */
+        case VIEW_DEVELOPER_LOG:
+            return app->settings.developer_mode ? PLAYER_UI_ID_SETTINGS_DEVELOPER_LOG
+                                                : PLAYER_UI_ID_SETTINGS_DEVELOPER;
+        default: return PLAYER_UI_ID_SETTINGS_DEVELOPER;
+    }
+}
+
 static void player_ui_flow_focus(PlayerUiNk *player, const PlayerApp *app) {
     unsigned screen = player_ui_flow_screen(app);
     NkUiId focus = 0u;
@@ -2853,16 +2878,7 @@ static void player_ui_flow_focus(PlayerUiNk *player, const PlayerApp *app) {
                     ? PLAYER_UI_ID_REPORT_CREATE : PLAYER_UI_ID_SETTINGS_BACK;
                 break;
             case VIEW_ONLINE_SETTINGS:
-                /* Developer mode is the first row. Coming back from the Online play
-                   page returns to its row. */
-                if (player->last_view == VIEW_ONLINE_PLAY_SETTINGS) {
-                    focus = PLAYER_UI_ID_SETTINGS_ONLINE_PLAY;
-                } else if (player->last_view == VIEW_CHEAT_DB ||
-                           player->last_view == VIEW_CHEAT_DB_BUSY) {
-                    focus = PLAYER_UI_ID_SETTINGS_CHEAT_DB;
-                } else {
-                    focus = PLAYER_UI_ID_SETTINGS_DEVELOPER;
-                }
+                focus = player_ui_online_settings_focus(app, player->last_view);
                 break;
             case VIEW_CHEAT_DB:
                 focus = app->cheat_db.download_available && !app->cheat_db.busy
@@ -2940,6 +2956,7 @@ static void player_ui_flow_focus(PlayerUiNk *player, const PlayerApp *app) {
                app->selected_game_index < app->game_count) {
         /* A flow that added a game (ADD TO LIBRARY) ends on its card. */
         player->library_focus_pending = true;
+        player->library_focus_by_place = false;
         player->library_focus_index = (size_t)app->selected_game_index;
     } else if (player->pre_flow_focus != 0u) {
         nk_ui_focus(player->ui, player->pre_flow_focus);
@@ -5232,6 +5249,27 @@ static PlayerUiLibraryModel player_ui_library_view(const PlayerUiNk *player, siz
     return view;
 }
 
+/* Has the next frame focus the card at `place` in the grid it then shows. */
+static void player_ui_library_focus_place(PlayerUiNk *player, size_t place) {
+    player->library_focus_pending = true;
+    player->library_focus_by_place = true;
+    player->library_focus_index = place;
+}
+
+/* Has the library focus, once `index` is removed, what is then at its place in the grid: the
+   place it has now, in the order and among the matches the library shows, which is not its
+   index (#5914). */
+static void player_ui_library_focus_place_of(PlayerUiNk *player, const PlayerApp *app,
+                                             size_t index) {
+    size_t count = app->game_count > 0 ? (size_t)app->game_count : 0u;
+    PlayerUiLibraryModel view;
+    if (count > PLAYER_UI_TITLE_CAP) count = PLAYER_UI_TITLE_CAP;
+    player_ui_fill_titles(player, app, count);
+    player_ui_library_order(player, app, count);
+    view = player_ui_library_view(player, count);
+    player_ui_library_focus_place(player, player_ui_library_grid_position(&view, index));
+}
+
 /* The disc art of the games on the library page shown: grid positions
    [page * page_size, (page + 1) * page_size), as the library screen lays
    them out. Every page shows the demos. */
@@ -6084,12 +6122,24 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             player->library_page = (slots - 1u) / page_size;
         }
         if (player->library_focus_pending) {
-            size_t position = player_ui_library_grid_position(&view, player->library_focus_index);
+            size_t index = player->library_focus_index;
+            size_t position;
+            if (player->library_focus_by_place) {
+                /* Nothing took the place of the last match, which no add card follows: the
+                   one before it. */
+                if (player->find_open && games > 0u && index >= games) index = games - 1u;
+                index = index < games ? player_ui_library_grid_title(&view, index) : count;
+            }
+            position = player_ui_library_grid_position(&view, index);
             player->library_focus_pending = false;
             if (position < count) {
-                nk_ui_focus(player->ui, PLAYER_UI_ID_LIBRARY_ITEM(player->library_focus_index));
-                app->selected_game_index = (int)player->library_focus_index;
+                nk_ui_focus(player->ui, PLAYER_UI_ID_LIBRARY_ITEM(index));
+                app->selected_game_index = (int)index;
                 player->library_page = position / page_size;
+            } else if (player->find_open) {
+                /* No match is left, or the game is none: DONE under the field, where a press
+                   types no letter. The add card is not there while finding. */
+                nk_ui_focus(player->ui, PLAYER_UI_ID_LIBRARY_FIND_DONE);
             } else if (games > 0u) {
                 nk_ui_focus(player->ui, PLAYER_UI_ID_LIBRARY_ADD);
                 player->library_page = (slots - 1u) / page_size;
@@ -6196,11 +6246,17 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             player->title_primary_fallback = 0u;
             action.kind = PLAYER_UI_ACTION_NONE;
         } else if (action.kind == PLAYER_UI_ACTION_PAGE_PREVIOUS) {
-            if (player->library_page > 0u) --player->library_page;
+            if (player->library_page > 0u && --player->library_page == 0u) {
+                player_ui_library_focus_place(player, 0u);   /* PREVIOUS turns off */
+            }
             action.kind = PLAYER_UI_ACTION_NONE;
         } else if (action.kind == PLAYER_UI_ACTION_PAGE_NEXT) {
             if ((player->library_page + 1u) * page_size < slots) {
                 ++player->library_page;
+                if ((player->library_page + 1u) * page_size >= slots) {
+                    /* NEXT turns off: on to the first card of the last page. */
+                    player_ui_library_focus_place(player, player->library_page * page_size);
+                }
             }
             action.kind = PLAYER_UI_ACTION_NONE;
         } else if (action.kind == PLAYER_UI_ACTION_FIND_OPEN) {
@@ -6766,13 +6822,12 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                 action.kind = PLAYER_UI_ACTION_NONE;
             } else if (action.kind == PLAYER_UI_ACTION_REMOVE_CONFIRM) {
                 /* The removal runs after this frame; the library then
-                   focuses the tile that takes this one's place. */
+                   focuses the card that takes this one's place on the screen. */
                 if (out_action != NULL) *out_action = action;
                 while (nk_ui_router_depth(player->router) > 1u) {
                     (void)nk_ui_router_pop(player->router);
                 }
-                player->library_focus_pending = true;
-                player->library_focus_index = (size_t)index;
+                player_ui_library_focus_place_of(player, app, (size_t)index);
                 action.kind = PLAYER_UI_ACTION_NONE;
             }
         }

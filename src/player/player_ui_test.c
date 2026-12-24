@@ -3482,7 +3482,8 @@ PackageHttpOpen player_ui_test_cheat_db_transport(void) {
 
 /* Every news request in a regression build stays in this file-backed transport.
    NK_UI_TEST_NEWS_ANSWERS=n answers only the first n requests, so a later Refresh fails as an
-   unreachable host does (#5061). */
+   unreachable host does (#5061). NK_UI_TEST_NEWS_DELAY_MS answers each only after that long, so
+   the card is drawn while it loads (#5914). */
 static SDL_AtomicInt s_ui_test_news_requests;
 
 static bool player_news_test_open(void *context, const char *url, const char *allowed_host,
@@ -3491,11 +3492,16 @@ static bool player_news_test_open(void *context, const char *url, const char *al
     const char *user_agent = options && options->user_agent ? options->user_agent : "(none)";
     const char *path = getenv("NK_UI_TEST_NEWS_FILE");
     const char *answers = getenv("NK_UI_TEST_NEWS_ANSWERS");
+    const char *delay = getenv("NK_UI_TEST_NEWS_DELAY_MS");
     const int request = SDL_AtomicIncRef(&s_ui_test_news_requests);
     uint64_t limit = 0;
+    uint64_t delay_ms = 0;
     printf("[PLAYER_UI_TEST] news_get url=%s allow=%s user_agent=%s\n",
            url ? url : "(none)", allowed_host ? allowed_host : "(none)", user_agent);
     fflush(stdout);
+    if (delay && player_ui_test_parse_positive_u64(delay, &delay_ms) && delay_ms <= 60000u) {
+        SDL_Delay((Uint32)delay_ms);
+    }
     if (!url || strcmp(url, NK_NEWS_URL) != 0 || !allowed_host ||
         strcmp(allowed_host, NK_NEWS_HOST) != 0 ||
         strcmp(user_agent, NK_NEWS_USER_AGENT) != 0 ||

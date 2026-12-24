@@ -1363,8 +1363,8 @@ static void repair_frame(NkUiFocusGraph *g, float scroll_y, NkUiId gone, NkUiId 
 }
 
 /* #4505 review: a card replaced or removed under the focused control, or the control turned
-   off, with no input. Focus falls back as before (the scope's DEFAULT, else its first entry
-   that is not destructive) and that control is brought into view, as a move would bring
+   off, with no input. Focus falls back to the nearest control
+   (test_stand_in_changes_nothing) and that control is brought into view, as a move would bring
    it: the Ace offer replaced the Fonts card and focus sat on SAVES under the prompt bar. A
    scope a closed dialog hands back, or one entered afresh, keeps its scroll. */
 static int test_repair_brings_the_stand_in_into_view(void) {
@@ -1377,18 +1377,19 @@ static int test_repair_brings_the_stand_in_into_view(void) {
     }
     repair_frame(g, 0.0f, 0u, 0u, 8u, false);
     CHECK(nk_ui_focus_current(g) == 2u && !nk_ui_focus_take_scroll(g, &r), "nothing moves");
-    /* Row 2's card goes: focus falls back to the DEFAULT row 8 (700..800), out of view. */
+    /* Row 2's card goes: focus falls back to its neighbour, row 3 (200..300), out of view; not
+       to row 1, which is destructive, nor to the DEFAULT row 8 further off (#5914). */
     repair_frame(g, 0.0f, 2u, 0u, 8u, false);
-    CHECK(nk_ui_focus_current(g) == 8u, "a vanished focus falls back to the DEFAULT entry");
-    CHECK(nk_ui_focus_take_scroll(g, &r) && r.scroller == 100u && r.scroll_y == 600.0f,
+    CHECK(nk_ui_focus_current(g) == 3u, "a vanished focus falls back to the nearest entry");
+    CHECK(nk_ui_focus_take_scroll(g, &r) && r.scroller == 100u && r.scroll_y == 100.0f,
           "the stand-in is brought into view");
     CHECK(!nk_ui_focus_take_scroll(g, &r), "by one scroll");
-    repair_frame(g, 600.0f, 2u, 0u, 8u, false);
-    CHECK(nk_ui_focus_current(g) == 8u && !nk_ui_focus_take_scroll(g, &r), "and stays put");
-    /* Row 8 turns off with no DEFAULT left: the first entry that is not destructive, row 2
-       (row 1 is destructive), above the list's top. */
-    repair_frame(g, 600.0f, 0u, 8u, 0u, false);
-    CHECK(nk_ui_focus_current(g) == 2u, "a disabled focus falls back past a destructive row");
+    repair_frame(g, 100.0f, 2u, 0u, 8u, false);
+    CHECK(nk_ui_focus_current(g) == 3u && !nk_ui_focus_take_scroll(g, &r), "and stays put");
+    /* Row 3 turns off while the list is scrolled away from it: row 2 and row 4 are as near, and
+       row 2 comes first, above the list's top. */
+    repair_frame(g, 600.0f, 0u, 3u, 0u, false);
+    CHECK(nk_ui_focus_current(g) == 2u, "a disabled focus falls back to its neighbour");
     CHECK(nk_ui_focus_take_scroll(g, &r) && r.scroll_y == 100.0f,
           "the stand-in for a disabled control is brought into view");
     /* The user scrolls away from row 2, opens a dialog and closes it: the root scope gets
@@ -1408,6 +1409,91 @@ static int test_repair_brings_the_stand_in_into_view(void) {
     CHECK(nk_ui_focus_current(g) == 3u && !nk_ui_focus_take_scroll(g, &r),
           "a scope entered afresh asks for no scroll");
     nk_ui_focus_graph_destroy(g);
+    return 1;
+}
+
+/* A page of rows 100 px apart, 1 up, in scroller 100 (`list` false: in none), row i with
+   flags[i - 1], or missing where that is STAND_IN_GONE. */
+#define STAND_IN_GONE (1u << 31)
+static void stand_in_frame(NkUiFocusGraph *g, const uint32_t *flags, size_t count, bool list) {
+    size_t i;
+    nk_ui_focus_begin_frame(g);
+    if (list) {
+        NkUiFocusScroller s;
+        memset(&s, 0, sizeof(s));
+        s.id = 100u;
+        s.viewport = (NkUiRect){0.0f, 0.0f, 300.0f, 1000.0f};
+        s.content_w = 300.0f;
+        s.content_h = 1000.0f;
+        if (!nk_ui_focus_register_scroller(g, &s)) exit(2);
+    }
+    for (i = 0; i < count; ++i) {
+        if (flags[i] == STAND_IN_GONE) continue;
+        reg(g, (NkUiId)(i + 1u), 0.0f, (float)i * 100.0f, 300.0f, 50.0f, flags[i],
+            NK_UI_SCOPE_ROOT, list ? 100u : 0u);
+    }
+    nk_ui_focus_end_frame(g);
+}
+
+/* #5914: when the focused control goes or turns off, one more press must not change a setting
+   the player did not choose. Its stand-in is the nearest control of the page that changes
+   nothing. A page that is another one starts on its own DEFAULT. */
+static int test_stand_in_changes_nothing(void) {
+    enum { SET = NK_UI_FOCUS_CHANGES, DFLT = NK_UI_FOCUS_DEFAULT, OFF = NK_UI_FOCUS_DISABLED,
+           LATER = NK_UI_FOCUS_NOT_FIRST, RISK = NK_UI_FOCUS_NO_DEFAULT };
+    static const struct {
+        uint32_t flags[6];
+        NkUiId expect;
+        const char *what;
+    } cases[] = {
+        {{DFLT | SET, 0u, 0u, STAND_IN_GONE, SET, 0u}, 3u, "the row over it"},
+        {{DFLT | SET, 0u, SET, STAND_IN_GONE, SET, 0u}, 2u, "past the switches beside it"},
+        {{DFLT, 0u, RISK, STAND_IN_GONE, LATER, 0u}, 2u, "past what is never a first focus"},
+        {{DFLT | SET, SET, 0u, OFF, SET, SET}, 3u, "the same when it turns off"},
+        {{DFLT | SET, SET, SET, OFF, LATER, SET}, 5u, "one that is no first focus before a switch"},
+        {{DFLT | SET, SET, SET, OFF, SET, SET}, 1u, "the page's DEFAULT when all are switches"},
+        {{DFLT, STAND_IN_GONE, STAND_IN_GONE, STAND_IN_GONE, SET, LATER}, 1u,
+         "the only one left that changes nothing"}
+    };
+    static const uint32_t before[6] = {DFLT, 0u, 0u, 0u, 0u, 0u};
+    static const uint32_t other[8] = {STAND_IN_GONE, STAND_IN_GONE, STAND_IN_GONE, STAND_IN_GONE,
+                                      STAND_IN_GONE, STAND_IN_GONE, 0u, DFLT | SET};
+    size_t i;
+    for (i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        NkUiFocusGraph *g = nk_ui_focus_graph_create();
+        CHECK(g != NULL, "create graph");
+        stand_in_frame(g, before, 6u, true);
+        CHECK(nk_ui_focus_set(g, 4u), "focus row 4");
+        stand_in_frame(g, before, 6u, true);
+        stand_in_frame(g, cases[i].flags, 6u, true);
+        CHECK(nk_ui_focus_current(g) == cases[i].expect, cases[i].what);
+        nk_ui_focus_graph_destroy(g);
+    }
+    {
+        /* Another page in the same container: none of the old page's controls is on it. */
+        NkUiFocusGraph *g = nk_ui_focus_graph_create();
+        CHECK(g != NULL, "create graph");
+        stand_in_frame(g, before, 6u, true);
+        CHECK(nk_ui_focus_set(g, 4u), "focus row 4");
+        stand_in_frame(g, before, 6u, true);
+        stand_in_frame(g, other, 8u, true);
+        CHECK(nk_ui_focus_current(g) == 8u, "another page starts on its DEFAULT");
+        nk_ui_focus_graph_destroy(g);
+    }
+    {
+        /* Outside any scroll container a control that turns off has a neighbour too. */
+        NkUiFocusGraph *g = nk_ui_focus_graph_create();
+        CHECK(g != NULL, "create graph");
+        stand_in_frame(g, before, 6u, false);
+        CHECK(nk_ui_focus_set(g, 4u), "focus row 4");
+        stand_in_frame(g, before, 6u, false);
+        stand_in_frame(g, cases[3].flags, 6u, false);
+        CHECK(nk_ui_focus_current(g) == 3u, "the nearest with no container");
+        CHECK(nk_ui_focus_mark_changes(g, 3u) && !nk_ui_focus_mark_changes(g, 99u) &&
+                  !nk_ui_focus_mark_changes(NULL, 3u),
+              "only a registered control is marked");
+        nk_ui_focus_graph_destroy(g);
+    }
     return 1;
 }
 
@@ -2977,6 +3063,7 @@ int main(int argc, char **argv) {
         !test_a_move_with_nowhere_to_go_shows_the_focus() ||
         !test_nested_scroller_hides_its_list() || !test_dialog_trap_and_scope_memory() || !test_tab_cycle_and_repair() ||
         !test_repair_brings_the_stand_in_into_view() ||
+        !test_stand_in_changes_nothing() ||
         !test_repeat_timing() || !test_direction_holders() || !test_stick_hysteresis() ||
         !test_event_construction() ||
         !test_prompt_style_follows_device() || !test_touch_input() ||

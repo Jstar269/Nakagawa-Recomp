@@ -182,6 +182,15 @@ Labels, chips and eyebrows are drawn in caps (`nk_ui_caps`); the words stay sent
   (`NK_UI_BUTTON_NOT_DEFAULT`) and danger buttons never are; a screen whose only control is a danger button (CANCEL
   BUILD while a build runs) starts with nothing focused, and a move reaches it. PLAY or BUILD GAME gets focus back
   when it comes back on after STARTING… or a package check, unless the user moved meanwhile.
+- When the focused control goes or turns off and its page stays, one more press must not change something the player
+  did not choose (#5914). Focus goes to the nearest control in the same scroll container, then in the one around it,
+  that changes nothing: no switch, no control that owns Left and Right, none a screen names with
+  `nk_ui_focus_changes` (a button that steps a value), no danger button and none that is `NK_UI_BUTTON_NOT_DEFAULT`.
+  With none there, it is the page's default control, else its first one, that changes nothing
+  (`test_stand_in_changes_nothing` in `tests/native/test_nk_ui_focus.c`).
+- A button whose own action takes a while (REFRESH in the news) is `NK_UI_BUTTON_BUSY` meanwhile, not
+  `NK_UI_BUTTON_DISABLED`: it looks turned off and a press does nothing, but it keeps the focus.
+- Back from a page or a card, focus is on the row that opened it (`player_ui_flow_focus`).
 
 ### Scrolling
 
@@ -202,9 +211,8 @@ focus change bring the focused control into view again where they put it (`NK_UI
 page can still change shape under the focused control on its own (a card appears above it, or a library refresh
 moves the title page's Play mode beside PLAY): a focused control the screen showed whole that a layout moves out of
 view is scrolled back into view, focus unchanged, while one the user scrolled away from stays where they scrolled.
-When the focused control itself goes (a card replaced or removed under it) or turns off, focus falls back to the
-page's default control, else its first one that is not destructive, and that control is scrolled into view as a
-move would scroll it.
+When the focused control itself goes (a card replaced or removed under it) or turns off, focus falls back to a
+stand-in (see Focus), and that control is scrolled into view as a move would scroll it.
 The pad's right stick scrolls without moving focus, up to 1200 px a second in proportion to the push
 (`NK_UI_EV_SCROLL`): the innermost container around the focused control that has room that way, or the largest one on
 the screen when the focus is in none that scrolls, and never a page behind a card. The next move brings the focus back
@@ -466,7 +474,9 @@ Start or F1, the menu prompt, opens it too); `LIBRARY` in `DISPLAY` with the cou
 grid of the user's games, ending with the add card ("Add a disc image you own", "Choose a disc image"); prompt bar with MOVE, OPEN and
 SETTINGS and no corner text. Past 1600 px of content the side margins grow, so a wide window centres the heading,
 the grid and TEST THIS PC in one column, as Settings centres its cards. The first card, never the pager, has the first
-focus. Page Down and Page Up, the pad's
+focus, and it gets the focus again when PREVIOUS or NEXT turns off on the first or last page. After Remove from
+library the focus is on the card that took the removed one's place in the grid as shown; in the find box, on the match
+before it when it was the last one, and on DONE when none is left (#5914). Page Down and Page Up, the pad's
 right and left triggers and the mouse wheel turn the page too; a focused card hands focus to the card in the same place
 on the new page (the last one when that page is shorter). Home and End go to the first game and to the last one, on
 its page (`NK_UI_EV_EDGE`). A small SORT button in the heading row names the sort and steps to the next: Recently

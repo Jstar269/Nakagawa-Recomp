@@ -211,6 +211,7 @@ static void controller_row(NkUi *ui, const PlayerUiControllerModel *model, size_
                          (capturing ? NK_UI_BUTTON_PRIMARY : 0u))) {
         *result = controller_op(PLAYER_UI_CONTROLLER_REBIND, control);
     }
+    nk_ui_focus_changes(ui, PLAYER_UI_ID_CONTROLLER_BUTTON(control));
     nk_ui_end_container(ui);
 }
 
@@ -243,6 +244,8 @@ static void controller_stepper(NkUi *ui, uint32_t k, const char *value, float wi
     if (nk_ui_button(ui, down, NK_UI_STR(CONTROLLER_DECREASE),
         NK_UI_BUTTON_SMALL)) *result = controller_op(down_op, 0u);
     if (nk_ui_button(ui, up, NK_UI_STR(CONTROLLER_INCREASE), NK_UI_BUTTON_SMALL)) *result = controller_op(up_op, 0u);
+    nk_ui_focus_changes(ui, down);
+    nk_ui_focus_changes(ui, up);
     nk_ui_end_container(ui);
 }
 
@@ -284,6 +287,7 @@ static void controller_stick_choice(NkUi *ui, const PlayerUiControllerModel *mod
                              NK_UI_BUTTON_SMALL | NK_UI_BUTTON_GROW)) {
                 *result = controller_op(PLAYER_UI_CONTROLLER_STICK, 0u);
             }
+            nk_ui_focus_changes(ui, PLAYER_UI_ID_CONTROLLER_STICK);
             nk_ui_end_container(ui);
         }
     }
@@ -545,6 +549,7 @@ static void controller_mapping(NkUi *ui, const PlayerUiControllerModel *model,
                                  NK_UI_BUTTON_ROW)) {
                     *result = controller_op(PLAYER_UI_CONTROLLER_TOGGLE_TOUCH_PAD, 0u);
                 }
+                nk_ui_focus_changes(ui, PLAYER_UI_ID_CONTROLLER_TOUCH_PAD);
                 nk_ui_text(ui, PAD_ID_TEXT + 1u,
                            nk_ui_text_clamp(ui, status, &status_text, status_width, status_lines),
                            &status_text);
@@ -638,6 +643,8 @@ static void controller_mapping(NkUi *ui, const PlayerUiControllerModel *model,
                          NK_UI_BUTTON_ROW)) {
             *result = controller_op(PLAYER_UI_CONTROLLER_TOGGLE_SCOPE, 0u);
         }
+        nk_ui_focus_changes(ui, PLAYER_UI_ID_CONTROLLER_RESET);
+        nk_ui_focus_changes(ui, PLAYER_UI_ID_CONTROLLER_SCOPE);
         nk_ui_spacer(ui, PAD_ID_SPACER, sizing_grow(), sizing_fixed(1.0f));
         /* Mouse aiming (#1791) is the keyboard and mouse's: under the stick card, whose stick
            it moves, its button says whether it is on and opens its settings. The card itself
@@ -720,6 +727,8 @@ static void controller_aim_stepper(NkUi *ui, uint32_t k, const char *value, NkUi
     if (!controller_aim_row_begin(ui, k, cell_width)) return;
     if (nk_ui_button(ui, down, NK_UI_STR(CONTROLLER_DECREASE), flags)) *result = controller_op(down_op, 0u);
     if (nk_ui_button(ui, up, NK_UI_STR(CONTROLLER_INCREASE), flags)) *result = controller_op(up_op, 0u);
+    nk_ui_focus_changes(ui, down);
+    nk_ui_focus_changes(ui, up);
     controller_aim_row_end(ui, k, value, width - cell_width - NK_UI_SPACE_3);
 }
 

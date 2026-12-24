@@ -2705,6 +2705,13 @@ void nk_ui_register_button_between(NkUi *ui, NkUiId id, uint32_t flags, NkUiId u
     if ((flags & NK_UI_BUTTON_DANGER) != 0u) {
         entry.flags |= NK_UI_FOCUS_NO_DEFAULT;
     }
+    if ((flags & NK_UI_BUTTON_NOT_DEFAULT) != 0u) {
+        entry.flags |= NK_UI_FOCUS_NOT_FIRST;
+    }
+    /* Left and right change it, whatever a press does. */
+    if ((flags & NK_UI_BUTTON_OWNS_HORIZONTAL) != 0u) {
+        entry.flags |= NK_UI_FOCUS_CHANGES;
+    }
     /* The page's first enabled control that may take the default is its
        default, whatever was focused before: when the screen changes and the
        old focus is gone, focus lands here (the title page's PLAY or BUILD
@@ -2731,6 +2738,12 @@ void nk_ui_register_button_between(NkUi *ui, NkUiId id, uint32_t flags, NkUiId u
 void nk_ui_focus_beside(NkUi *ui, NkUiId id, NkUiId left, NkUiId right) {
     if (ui != NULL && ui->focus_graph != NULL) {
         (void)nk_ui_focus_link_beside(ui->focus_graph, id, left, right);
+    }
+}
+
+void nk_ui_focus_changes(NkUi *ui, NkUiId id) {
+    if (ui != NULL && ui->focus_graph != NULL) {
+        (void)nk_ui_focus_mark_changes(ui->focus_graph, id);
     }
 }
 

@@ -394,7 +394,11 @@ enum {
     /* A pointer target inside a control that takes the keys (one choice in a row of
        choices): it can be hovered and clicked, and no directional move, Tab or first
        focus lands on it. The screen moves focus back to the owning control. */
-    NK_UI_BUTTON_POINTER_ONLY = 1u << 9
+    NK_UI_BUTTON_POINTER_ONLY = 1u << 9,
+    /* The button's own action is running (a refresh): drawn as a disabled one and a press on
+       it does nothing, but it stays in the focus walk, so the player who pressed it still has
+       the focus on it when it ends. For nk_ui_button. */
+    NK_UI_BUTTON_BUSY = 1u << 10
 };
 
 /* Device scale and edge rounding are shared helpers for hosts and tests. The

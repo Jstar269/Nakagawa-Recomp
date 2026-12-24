@@ -61,7 +61,7 @@ PlayerUiAction player_ui_news_card(NkUi *ui, const PlayerUiAboutModel *model, fl
         nk_ui_text_role(ui, NEWS_ID_STATUS, status, NK_UI_TYPE_CAPTION, theme->muted);
     }
     if (nk_ui_button(ui, PLAYER_UI_ID_ABOUT_NEWS_REFRESH, NK_UI_STR(ABOUT_NEWS_REFRESH),
-                     loading ? NK_UI_BUTTON_DISABLED : 0u)) {
+                     loading ? NK_UI_BUTTON_BUSY : 0u)) {
         result = action(PLAYER_UI_ACTION_SETTINGS, 0u,
                         (PlayerUiPrimaryAction)PLAYER_UI_SETTINGS_REFRESH_NEWS);
     }

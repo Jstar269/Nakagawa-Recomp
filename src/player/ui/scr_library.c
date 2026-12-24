@@ -854,10 +854,11 @@ PlayerUiAction player_ui_screen_library(NkUi *ui,
                 }
             }
             /* The check at start found a newer version: one quiet button, never a
-               screen of its own. */
+               screen of its own, and never the default focus: that stays on the
+               first card. */
             if (model->update_notice != NULL &&
                 nk_ui_button(ui, PLAYER_UI_ID_LIBRARY_UPDATE_NOTICE, model->update_notice,
-                             NK_UI_BUTTON_SMALL)) {
+                             NK_UI_BUTTON_SMALL | NK_UI_BUTTON_NOT_DEFAULT)) {
                 result.kind = PLAYER_UI_ACTION_SETTINGS;
                 result.primary = (PlayerUiPrimaryAction)PLAYER_UI_SETTINGS_OPEN_UPDATES;
             }
