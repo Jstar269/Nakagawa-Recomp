@@ -178,7 +178,7 @@ Semantic handler census: **664** handlers across **30** API families, covering *
   - Evidence: tests/fixtures/psp_oracle/probe.c:run_audio_query
   - Evidence: PSP-AUDIO-001 cell: audio-ch-reserve
 - **`h_AudioOneshotOutput`** (`sceAudio`): `sceAudioOneshotOutput` (0x41efade7)
-  - Limitation: which code a call with two faults gets, an unreadable buffer, whether a second buffer follows the first or replaces it, and the automatic channel while some are taken are not measured
+  - Limitation: the rest length right after 1024 samples reads 1024, where the recording has 960 (PSP-HLE-AUDIO-REST-001 saw both F and F - 64 after a blocking output); which code a call with two faults gets, an unreadable buffer, whether a second buffer follows the first or replaces it, the automatic channel while some are taken, and a count above 65536 are not measured: such a count is taken, and what does not fit the host mixer's queue of 262144 frames is dropped with a log line
   - Evidence: PSPAutotests tests/audio/blocking/oneshot.expected (49ed32cd5890d3817d18d253fa7ea95b7faa8279, recorded on a PSP): the returned channel, no reservation, and the channel, sample count, format and volume codes
   - Evidence: tests/native/hle_thread_selftest.c:test_audio_oneshot_output
 - **`h_AudioOutput2Blocking`** (`sceAudio`): `sceAudioOutput2OutputBlocking` (0x2d53f36e)
@@ -404,7 +404,7 @@ Semantic handler census: **664** handlers across **30** API families, covering *
   - Limitation: replacement-width returns and restoration to boot width 1024 are measured; width 0 as an input, unsupported-width error 0x80000107 (a project choice), and applying the setting to actual GE address translation are not measured
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-GE-EDRAM-001: initial width, 512/1024/2048/4096 replacements, restore and final query)
 - **`h_GeGetMtx`** (`sceGe`): `sceGeGetMtx` (0x57c8945b)
-  - Limitation: an output that cannot be written stops by name (the PSP crashes on a NULL one); what more than 16 data words do to the read-back of the world, view and texture matrices is unmeasured
+  - Limitation: an output that cannot be written stops by name (the PSP crashes on a NULL one); what more than 16 data words do to the read-back of the world, view and texture matrices is unmeasured, and so is whether the projection the GE draws with wraps as its read-back does (here it drops the 17th word)
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-HPRM-002: hk-matrix-*)
   - Evidence: PSPAutotests tests/gpu/ge/get.expected (49ed32cd5890d3817d18d253fa7ea95b7faa8279, recorded on a PSP): the values of all 12 matrices after more data words than each holds, and 0x80000102 for types -1 and 12
   - Evidence: tests/native/hle_thread_selftest.c:test_ge_get_matrix

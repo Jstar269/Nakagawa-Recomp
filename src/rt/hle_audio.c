@@ -575,6 +575,11 @@ static void audio_block_until_two_periods(uint32_t ch, uint32_t period, uint32_t
 
 static const int32_t *sas_wide_for_output(uint32_t buf, uint32_t n, const int16_t *lr);
 
+/* The host stereo copy of the block an output hands over. One for every output: nothing between
+ * filling it and the push can yield to another guest thread. */
+#define AUDIO_OUTPUT_BLOCK 65536u
+static int16_t s_output_lr[AUDIO_OUTPUT_BLOCK * 2u];
+
 /* `ch` is a regular channel the caller checked (audio_regular_output_refusal) or the
  * Output2/SRC slot 8; anything else is refused here too, before any state is read. A blocking
  * output waits out the queue below; a non-blocking one (sceAudioOutputPanned) never waits and is
@@ -607,8 +612,8 @@ static uint32_t audio_output_mode(CpuState *s, uint32_t ch, uint32_t buf, int vo
     if (!blocking && hle_audio_queued((int)ch) > 0) return SCE_AUDIO_ERROR_OUTPUT_BUSY;
 
     if (audio_stat_on()) audio_note_buf(ch, buf);
-    if (buf && n > 0 && n <= 65536) {
-        static int16_t lr[65536 * 2];
+    if (buf && n > 0 && n <= AUDIO_OUTPUT_BLOCK) {
+        int16_t *const lr = s_output_lr;
         for (uint32_t i = 0; i < n; i++) {
             if (mono) { int16_t v = (int16_t)MEM_R16(buf + i * 2); lr[i*2] = v; lr[i*2+1] = v; }
             else { lr[i*2] = (int16_t)MEM_R16(buf + i * 4); lr[i*2+1] = (int16_t)MEM_R16(buf + i * 4 + 2); }
@@ -723,9 +728,15 @@ static uint32_t h_AudioRestLen(CpuState *s) {
  * plays and for a NULL buffer. The channel stays unreserved, so its reserved length,
  * format and volumes are not touched and audio_output_mode(), which plays a reservation, is not used.
  *
+ * DEVIATION: the recording reads a rest length of 0x3c0 (960) right after 1024 samples; here it is
+ * 1024, the whole buffer. PSP-HLE-AUDIO-REST-001 saw both F and F - 64 after a blocking output, so the
+ * 64 samples depend on when the call is made, and no rule for them is measured.
+ *
  * UNMEASURED: which code a call with two faults gets, an unreadable buffer (refused as in the other
- * outputs), whether a second buffer follows the first (it does here) or replaces it, and the automatic
- * choice while some channels are taken: here the highest one neither reserved nor playing. */
+ * outputs), whether a second buffer follows the first (it does here) or replaces it, the automatic
+ * choice while some channels are taken: here the highest one neither reserved nor playing, and a count
+ * above 65536, the largest recorded. This project takes such a count and queues it at once in blocks of
+ * 65536; what does not fit the host mixer's queue (four such blocks) is dropped there with a log line. */
 static uint32_t h_AudioOneshotOutput(CpuState *s) {
     const int32_t samples = (int32_t)A1;
     const uint32_t format = A2, left = A3, right = stack_arg(s, 0), buf = stack_arg(s, 1);
@@ -745,15 +756,22 @@ static uint32_t h_AudioOneshotOutput(CpuState *s) {
     const int mono = format == PSP_AUDIO_FORMAT_MONO;
     const uint32_t frame_bytes = mono ? 2u : 4u;
     uint32_t bytes = 0;
-    if (!sr_size_mul_ok((uint32_t)samples, frame_bytes, &bytes) || !sr_guest_span_readable(buf, bytes))
+    if (!sr_size_mul_ok((uint32_t)samples, frame_bytes, &bytes) || !sr_guest_span_readable(buf, bytes)) {
+        static int noted;
+        if (!noted) {
+            noted = 1;
+            fprintf(stderr, "HLE: sceAudioOneshotOutput refused a buffer that cannot be read, 0x%08x "
+                            "(0x%08x, not PSP-measured)\n", buf, (unsigned)SCE_KERNEL_ERROR_ILLEGAL_ADDR);
+        }
         return SCE_KERNEL_ERROR_ILLEGAL_ADDR;
+    }
     if (audio_stat_on()) audio_note_buf((uint32_t)ch, buf);
     /* The whole buffer is queued here, so it needs no hold ahead of it (audio_host_hold_prime): the
      * silence would count as this channel's sound, which has no reserved length to tell them apart. */
     for (uint32_t done = 0; done < (uint32_t)samples;) {
-        /* Shared scratch is safe: nothing before the push can yield to another thread. */
-        static int16_t lr[65536 * 2];
-        const uint32_t n = (uint32_t)samples - done < 65536u ? (uint32_t)samples - done : 65536u;
+        int16_t *const lr = s_output_lr;
+        const uint32_t left_over = (uint32_t)samples - done;
+        const uint32_t n = left_over < AUDIO_OUTPUT_BLOCK ? left_over : AUDIO_OUTPUT_BLOCK;
         for (uint32_t i = 0; i < n; i++) {
             const uint32_t frame = buf + (done + i) * frame_bytes;
             lr[i * 2u] = (int16_t)MEM_R16(frame);

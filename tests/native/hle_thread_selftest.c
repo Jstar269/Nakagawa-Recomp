@@ -25521,7 +25521,10 @@ static void test_audio_regular_output_refuses_bad_channels(void) {
 /* sceAudioOneshotOutput (#5802): each point of PSPAutotests tests/audio/blocking/oneshot.expected at
  * 49ed32cd5890d3817d18d253fa7ea95b7faa8279 (recorded on a PSP; corroborative here), through the
  * production NID, and what the call hands the host. HOST_TESTED, not PSP_HARDWARE evidence.
+ * One point differs from the recording, the rest length right after the first call: 0x3c0 (960) there,
+ * 1024 here. PSP-HLE-AUDIO-REST-001 saw both F and F - 64 after a blocking output.
  *
+ * MUTANT: read every block from the start of the buffer -- the second block repeats the first.
  * MUTANT: reserve the channel -- the release right after answers 0.
  * MUTANT: round the count up to 64 -- the one-sample buffer pushes 64 frames.
  * MUTANT: prime the device hold as a reserved output does -- the rest length counts the silence. */
@@ -25554,7 +25557,7 @@ static void test_audio_oneshot_output(void) {
                s_audio_push_last_l == 0x13ff && s_audio_push_last_r == 0x23ff,
            "the whole stereo buffer reaches the mixer once, at its two volumes");
     expect(audio_dispatch(&cpu, NID_SCE_AUDIO_GET_CHANNEL_REST_LENGTH, 0u, 0u, 0u) == 1024u,
-           "the rest length right after counts the buffer");
+           "the rest length right after counts the whole buffer (the recording has 960)");
     expect(audio_dispatch(&cpu, NID_SCE_AUDIO_CH_RELEASE, 0u, 0u, 0u) == NOT_RESERVED,
            "a release right after a oneshot finds nothing reserved");
     expect(audio_dispatch(&cpu, NID_SCE_AUDIO_CH_RESERVE, 0u, 1024u, 0u) == 0u,
@@ -25609,6 +25612,24 @@ static void test_audio_oneshot_output(void) {
                "an accepted count is played as given, a refused one not at all");
         s_vtime_us += 2000000u;
     }
+    /* Above the largest recorded count (UNMEASURED): every sample is queued, in blocks of 65536. */
+    MEM_W32(BUF + 4u * 65536u, 0x55553333u);
+    MEM_W32(BUF + 4u * 65635u, 0x66664444u);
+    s_audio_push_calls = 0u;
+    expect(audio_oneshot(2u, 65636u, 0u, VOL, VOL, BUF) == 2u && s_audio_push_calls == 2u &&
+               s_audio_push_frames == 100 && s_audio_push_first_l == 0x3333 && s_audio_push_first_r == 0x5555 &&
+               s_audio_push_last_l == 0x4444 && s_audio_push_last_r == 0x6666,
+           "a stereo count above 65536 goes on with the second block's own samples (UNMEASURED)");
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_GET_CHANNEL_REST_LENGTH, 2u, 0u, 0u) == 65636u,
+           "both blocks of a count above 65536 count as queued");
+    s_vtime_us += 2000000u;
+    MEM_W16(BUF + 2u * 65536u, 0x1357u);
+    MEM_W16(BUF + 2u * 65537u, 0x2468u);
+    expect(audio_oneshot(2u, 65538u, 16u, VOL, VOL, BUF) == 2u && s_audio_push_frames == 2 &&
+               s_audio_push_first_l == 0x1357 && s_audio_push_first_r == 0x1357 &&
+               s_audio_push_last_l == 0x2468 && s_audio_push_last_r == 0x2468,
+           "a mono count above 65536 goes on with the second block's own samples (UNMEASURED)");
+    s_vtime_us += 2000000u;
     static const struct { uint32_t format, ret; } formats[] = {
         {0xffffffffu, INVALID_FORMAT}, {0u, 2u}, {1u, INVALID_FORMAT}, {2u, INVALID_FORMAT},
         {15u, INVALID_FORMAT}, {16u, 2u}, {17u, INVALID_FORMAT}};
@@ -25627,8 +25648,18 @@ static void test_audio_oneshot_output(void) {
                audio_oneshot(2u, 64u, 0u, 0xffffffffu, VOL, BUF) == INVALID_VOL,
            "oneshot refuses a volume of 0x10000 on either side and -1");
     expect(audio_oneshot(2u, 64u, 0u, VOL, VOL, 0u) == 2u, "oneshot takes a NULL buffer");
-    expect(audio_oneshot(2u, 64u, 0u, VOL, VOL, BUF + 0x08000000u) == 0x80000103u,
+    FILE *capture = NULL;
+    int saved = -1;
+    char log[1024] = "";
+    int capturing = hle_data_stderr_capture_begin(&capture, &saved);
+    const uint32_t unreadable = audio_oneshot(2u, 64u, 0u, VOL, VOL, BUF + 0x08000000u);
+    const uint32_t again = audio_oneshot(2u, 64u, 0u, VOL, VOL, BUF + 0x08000000u);
+    if (capturing) hle_data_stderr_capture_end(capture, saved, log, sizeof(log));
+    expect(unreadable == 0x80000103u && again == unreadable,
            "an unreadable buffer is refused as in the other outputs (UNMEASURED)");
+    const char *note = strstr(log, "sceAudioOneshotOutput refused a buffer that cannot be read, 0x10a00000");
+    expect(capturing && note && !strstr(note + 1, "sceAudioOneshotOutput"),
+           "the refusal of an unreadable buffer is named in the log, once");
     expect(s_audio_push_calls == 0u, "a refused call and a NULL buffer hand the mixer nothing");
     for (uint32_t ch = 0u; ch < 8u; ch++)
         expect(sr_hle_test_audio_state(ch, &reserved, NULL, NULL) && reserved == 0, "no oneshot reserves a channel");
@@ -38558,9 +38589,18 @@ static void test_utils_mt19937(void) {
 
     const uint32_t partial = SR_GUEST_RAM_END - BYTES + 4u;   /* the last word is outside */
     MEM_W32(partial, 0x11223344u);
-    expect(bulk_call(INIT, partial, 1u, 0u) == 0x800200d3u && MEM_R32(partial) == 0x11223344u &&
-               bulk_call(INIT, 0u, 1u, 0u) == 0x800200d3u,
+    FILE *capture = NULL;
+    int saved = -1;
+    char log[1024] = "", named[128];
+    int capturing = hle_data_stderr_capture_begin(&capture, &saved);
+    const uint32_t outside = bulk_call(INIT, partial, 1u, 0u), null_context = bulk_call(INIT, 0u, 1u, 0u);
+    if (capturing) hle_data_stderr_capture_end(capture, saved, log, sizeof(log));
+    expect(outside == 0x800200d3u && MEM_R32(partial) == 0x11223344u && null_context == 0x800200d3u,
            "Mt19937Init refuses a context that does not fit in memory and writes nothing (UNMEASURED)");
+    snprintf(named, sizeof(named), "sceKernelUtilsMt19937Init refused a context that cannot be written, 0x%08x", partial);
+    const char *note = strstr(log, named);
+    expect(capturing && note && !strstr(note + 1, "sceKernelUtilsMt19937Init"),
+           "the refusal of a context by Mt19937Init is named in the log, once");
     const uint32_t stops = sr_hle_test_unmodelled_stops();
     (void)bulk_call(UINT, partial, 0u, 0u);
     (void)bulk_call(UINT, 0u, 0u, 0u);
@@ -47978,7 +48018,8 @@ static void test_ge_sync_ids_match_psp(void) {
  * 49ed32cd5890d3817d18d253fa7ea95b7faa8279 (recorded on a PSP); PSP-HLE-HPRM-002 hk-matrix-* measured
  * the codes and the 12 or 16 words too.
  *
- * MUTANT: copy ge.proj for the projection -- its first four words read 0 to 3, not 16 to 19. */
+ * MUTANT: copy ge.proj for the projection -- its first four words read 0 to 3, not 16 to 19.
+ * MUTANT: wrap ge.proj_num for the drawing matrix too -- its first four words read 16 to 19. */
 static void test_ge_get_matrix(void) {
     enum { GET_MTX = 0x57c8945bu };
     static const struct { uint32_t number, data, count; } uploads[] = {
@@ -48014,6 +48055,13 @@ static void test_ge_get_matrix(void) {
         expect(same, "sceGeGetMtx copies the matrix as the 24-bit words the list wrote");
         expect(MEM_R32(out + 4u * words) == 0xccccccccu, "sceGeGetMtx writes 12 words, 16 for the projection");
     }
+    int drawn = 1;
+    for (uint32_t i = 0u; i < 16u; i++) {
+        uint32_t bits;
+        memcpy(&bits, &ge_state_ptr()->proj[i], sizeof(bits));
+        if (bits != i << 8) drawn = 0;
+    }
+    expect(drawn, "the projection the GE draws with drops the 17th data word on (UNMEASURED)");
     memset(SR_HOST(out), 0xcc, 4u);
     expect(gsw_call(GET_MTX, 0xffffffffu, out, 0u, 0u) == 0x80000102u &&
                gsw_call(GET_MTX, 12u, out, 0u, 0u) == 0x80000102u && MEM_R32(out) == 0xccccccccu,
@@ -51378,6 +51426,7 @@ static void test_ge_replay_restore_reloads_depth_from_vram(void) {
     state.zbp = 0x04088000u;
     state.zbw = 512u;
     state.fbw = 512u;
+    for (int i = 0; i < 16; i++) state.proj[i] = (float)(i + 1);
     /* Depth pixel (0, 0) of that surface: the GE XORs bits 6 and 13 of its address. */
     const uint32_t depth00 = 0x04088000u ^ 0x2040u;
     MEM_W16(depth00, 0x1234u);
@@ -51388,6 +51437,14 @@ static void test_ge_replay_restore_reloads_depth_from_vram(void) {
            "a replay depth-tests against the depth in the captured VRAM, not the captured blob");
     expect(MEM_R16(depth00) == 0x1234u,
            "a CPU read after a replay restore reads the captured VRAM depth");
+    uint32_t words[16];
+    int same = ge_get_matrix(GE_MTX_PROJECTION, words) == 16u;
+    for (int i = 0; i < 16; i++) {
+        uint32_t bits;
+        memcpy(&bits, &state.proj[i], sizeof(bits));
+        if (words[i] != bits >> 8) same = 0;
+    }
+    expect(same, "sceGeGetMtx after a replay restore reads the restored projection");
 }
 
 /* sr_r32 answers a CPU load of 0x04084000 with the GE status word, a CPU-side shim. The GE

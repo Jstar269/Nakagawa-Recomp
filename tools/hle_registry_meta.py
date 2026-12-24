@@ -587,7 +587,8 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "tests/native/hle_thread_selftest.c:test_ge_get_matrix",
         ],
         "limitation": "an output that cannot be written stops by name (the PSP crashes on a NULL one); what more than 16 "
-                      "data words do to the read-back of the world, view and texture matrices is unmeasured",
+                      "data words do to the read-back of the world, view and texture matrices is unmeasured, and so is "
+                      "whether the projection the GE draws with wraps as its read-back does (here it drops the 17th word)",
     },
     "h_GeListEnQueueHead": {
         "status": "partial",
@@ -1514,8 +1515,11 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "channel, no reservation, and the channel, sample count, format and volume codes",
             "tests/native/hle_thread_selftest.c:test_audio_oneshot_output",
         ],
-        "limitation": "which code a call with two faults gets, an unreadable buffer, whether a second buffer follows the "
-                      "first or replaces it, and the automatic channel while some are taken are not measured",
+        "limitation": "the rest length right after 1024 samples reads 1024, where the recording has 960 (PSP-HLE-AUDIO-REST-001 "
+                      "saw both F and F - 64 after a blocking output); which code a call with two faults gets, an unreadable "
+                      "buffer, whether a second buffer follows the first or replaces it, the automatic channel while some are "
+                      "taken, and a count above 65536 are not measured: such a count is taken, and what does not fit the host "
+                      "mixer's queue of 262144 frames is dropped with a log line",
     },
     # sceAudioOutputPannedBlocking (#341): no PSP record measures this API. The refusal codes
     # follow PPSSPP as a behaviour reference; PSPAutotests output.expected corroborates the

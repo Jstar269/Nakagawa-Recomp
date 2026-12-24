@@ -109,7 +109,15 @@ static uint32_t mt19937_advance(uint32_t word, uint32_t next, uint32_t middle) {
 static uint32_t h_KernelUtilsMt19937Init(CpuState *s) {
     uint32_t mt[MT19937_N];
     /* No bad context was passed on the PSP: this refusal is UNMEASURED. */
-    if (!A0 || !sr_guest_span_writable(A0, MT19937_CTX_BYTES)) return HLE_KERNEL_ERROR_ILLEGAL_ADDR;
+    if (!A0 || !sr_guest_span_writable(A0, MT19937_CTX_BYTES)) {
+        static int noted;
+        if (!noted) {
+            noted = 1;
+            fprintf(stderr, "HLE: sceKernelUtilsMt19937Init refused a context that cannot be written, 0x%08x "
+                            "(0x%08x, not PSP-measured)\n", A0, (unsigned)HLE_KERNEL_ERROR_ILLEGAL_ADDR);
+        }
+        return HLE_KERNEL_ERROR_ILLEGAL_ADDR;
+    }
     mt[0] = A1;
     for (uint32_t i = 1; i < MT19937_N; i++) mt[i] = 1812433253u * (mt[i - 1u] ^ (mt[i - 1u] >> 30)) + i;
     for (uint32_t i = 0; i < MT19937_N; i++)
