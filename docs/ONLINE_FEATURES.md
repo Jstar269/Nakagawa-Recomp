@@ -560,14 +560,16 @@ client already speaks, so the same client serves Local play and Online play.
 - **Ends** ([#5894](https://github.com/Jstar269/nakagawa-recomp/issues/5894)). What a game sent just before it closed
   a socket, left the room or ended still goes out: a connection is sent what waits for it, its sending side is shut
   down, and what still comes is read and dropped until the other end closes, for two seconds at most. A player whose
-  game ends stays in the room until its data connections have ended, half a second at most. When hosting stops, all
-  connections share one limit of a quarter of a second.
+  game ends stays in the room until its data connections have ended, half a second at most; a login that brings the
+  same player back waits for that. When hosting stops, all connections share one limit of a quarter of a second: PTP
+  streams that still move are relayed for the first 200 ms of it, and the rest is for the ends. The hosting game's own
+  sockets have a quarter of a second of their own before that.
 - **A connect before the listener** ([#5895](https://github.com/Jstar269/nakagawa-recomp/issues/5895)). A PTP connect
   waits up to 300 ms on the host for the other game to listen, at most eight for each player, and is refused after
   that. The 300 ms are a choice: how long a PSP tries has not been measured.
 - **Two players with one console ID** ([#5896](https://github.com/Jstar269/nakagawa-recomp/issues/5896)). A copied
   portable folder has the same made-up MAC address. The host refuses the second player, and a message over that
-  player's game says to make a **New console ID**. The lobby has no packet for a refusal, so the host sends its reason
+  player's game names the way to **New console ID**. The lobby has no packet for a refusal, so the host sends its reason
   as a chat message before it closes the connection. PPSSPP shows the text; an older Nakagawa reads past it.
 - **Launch.** The launcher exports `SR_LOCAL_PLAY_HOST` (`a.b.c.d/nn`) beside `SR_ADHOC_ENABLED=1` and
   `SR_ADHOC_SERVER` (that address), empty unless this launch hosts; the runtime hosts only when the two name the

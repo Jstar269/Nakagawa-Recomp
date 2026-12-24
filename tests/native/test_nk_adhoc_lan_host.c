@@ -750,6 +750,58 @@ static void test_last_message(bool quit, bool reopen) {
     rig_stop(&r);
 }
 
+/* A player sends, leaves and logs in again before the host's next pump (a hosting game that loads or
+ * is paused): the host lets the old login go first, so everything it sent arrives, more than one read
+ * of it, and the new login and its socket work. */
+static void test_back_at_once(void) {
+    Rig r;
+    if (!rig_start(&r, NULL)) return;
+    NkAdhocTransport *ta = NULL, *tb = NULL;
+    int pa = -1, pb = -1;
+    const bool ready = two_with_pdp(&r, &ta, &tb, &pa, &pb);
+    CHECK(ready, "back at once: two players with PDP sockets");
+    if (ready) {
+        static uint8_t big[NK_RELAY_PDP_MAX], buf[NK_RELAY_PDP_MAX];
+        const unsigned count = 9u; /* over 64 KiB, the host's receive buffer */
+        unsigned sent = 0u, got = 0u;
+        for (unsigned i = 0u; i < count; i++) {
+            big[0] = (uint8_t)i;
+            if (ta->ops->pdp_send(ta, pa, MAC_B, 0x2345u, big, sizeof big) == NK_NET_OK) sent++;
+        }
+        CHECK(sent == count, "back at once: A sends (%u)", sent);
+        Events eb;
+        memset(&eb, 0, sizeof eb);
+        take(tb, &eb);
+        eb.n = 0u;
+        ta->ops->logout(ta);
+        CHECK(ta->ops->login(ta, MAC_A, "PlayerA", PRODUCT) == NK_NET_OK &&
+                  ta->ops->connect(ta, TEST_GROUP) == NK_NET_OK,
+              "back at once: A logs in again");
+        pa = ta->ops->pdp_open(ta, 0x1234u);
+        uint8_t mac[6];
+        uint16_t port = 0u;
+        uint32_t len = 0u;
+        for (unsigned i = 0u; i < count; i++)
+            if (pdp_recv_wait(&r, tb, pb, mac, &port, buf, sizeof buf, &len) == NK_NET_OK &&
+                len == sizeof buf && buf[0] == (uint8_t)i)
+                got++;
+        CHECK(got == count, "back at once: B gets all that A sent before it left (%u of %u)", got, count);
+        SPIN_UNTIL(&r, (take(tb, &eb), count_kind(&eb, NK_LOBBY_CONNECT) == 1u), 2000u);
+        CHECK(eb.n == 2u && eb.ev[0].kind == NK_LOBBY_DISCONNECT && eb.ev[1].kind == NK_LOBBY_CONNECT,
+              "back at once: B hears that A left, then that A is back");
+        SPIN_UNTIL(&r, stats(&r).data_conns == 2u, 2000u);
+        rig_spin(&r, 20u);
+        CHECK(stats(&r).players == 2u && stats(&r).data_conns == 2u && stats(&r).closed_bad_login == 0u &&
+                  !nk_relay_client_lobby_dead(r.c[0]),
+              "back at once: A is in the room once");
+        (void)ta->ops->pdp_send(ta, pa, MAC_B, 0x2345u, "again", 5u);
+        CHECK(pdp_recv_wait(&r, tb, pb, mac, &port, buf, sizeof buf, &len) == NK_NET_OK && len == 5u &&
+                  memcmp(buf, "again", 5) == 0,
+              "back at once: A's new socket works");
+    }
+    rig_stop(&r);
+}
+
 /* The new connection of a reopened socket may stand before the old one in the host's table: what
  * waits on the old one still goes first. */
 static void test_reopened_socket_order(void) {
@@ -2304,6 +2356,60 @@ static void test_early_connect(void) {
     rig_stop(&r);
 }
 
+/* A socket opened again stands before its older connection in the host's table, and both start only
+ * now: the newer one stays, whichever starts first. */
+static void test_newer_connection_stays(void) {
+    Rig r;
+    if (!rig_start(&r, NULL)) return;
+    Raw a, b, spare, older, newer, lb, pb;
+    /* PTP: both connects wait for a listener that comes late. */
+    CHECK(raw_login(&r, &a, MAC_A, "Again", PRODUCT, 0u) && raw_login(&r, &b, MAC_B, "Listener", PRODUCT, 0u),
+          "newer stays: both log in");
+    raw_data(&r, &spare, NK_RELAY_INIT_PDP, MAC_A, 0x6000u, NULL, 0u, 0u, 0);
+    SPIN_UNTIL(&r, stats(&r).data_conns == 1u, 1000u);
+    raw_data(&r, &older, NK_RELAY_INIT_PTP_CONNECT, MAC_A, 0x4001u, MAC_B, 0x3000u, 0u, 0);
+    SPIN_UNTIL(&r, stats(&r).data_conns == 2u, 1000u);
+    raw_close(&spare);
+    SPIN_UNTIL(&r, stats(&r).data_conns == 1u, 1000u);
+    raw_data(&r, &newer, NK_RELAY_INIT_PTP_CONNECT, MAC_A, 0x4001u, MAC_B, 0x3000u, 0u, 0);
+    raw_data(&r, &lb, NK_RELAY_INIT_PTP_LISTEN, MAC_B, 0x3000u, NULL, 0u, 0u, 0);
+    SPIN_UNTIL(&r, raw_has(&lb, NK_RELAY_PTP_CONNECT_SIZE), 1000u);
+    rig_spin(&r, 20u);
+    CHECK(raw_closed(&older) && !raw_closed(&newer), "newer stays: the older connect ends, the newer waits");
+    CHECK(raw_has(&lb, NK_RELAY_PTP_CONNECT_SIZE) && lb.in_len == NK_RELAY_PTP_CONNECT_SIZE,
+          "newer stays: the listener hears of one connect (%u bytes)", (unsigned)lb.in_len);
+    raw_close(&older);
+    raw_close(&newer);
+    raw_close(&lb);
+    raw_close(&a);
+    SPIN_UNTIL(&r, stats(&r).players == 1u && stats(&r).data_conns == 0u, 2000u);
+
+    /* PDP: both opened before their player's login. */
+    raw_data(&r, &pb, NK_RELAY_INIT_PDP, MAC_B, 0x5000u, NULL, 0u, 0u, 0);
+    SPIN_UNTIL(&r, stats(&r).data_conns == 1u, 1000u);
+    raw_data(&r, &spare, NK_RELAY_INIT_PDP, MAC_B, 0x6000u, NULL, 0u, 0u, 0);
+    SPIN_UNTIL(&r, stats(&r).data_conns == 2u, 1000u);
+    raw_data(&r, &older, NK_RELAY_INIT_PDP, MAC_A, 0x5000u, NULL, 0u, 0u, 0);
+    CHECK(raw_pdp_send(&r, &older, MAC_B, 0x5000u, "last", 4u), "newer stays: the older socket sends");
+    SPIN_UNTIL(&r, stats(&r).data_conns == 3u, 1000u);
+    raw_close(&spare);
+    SPIN_UNTIL(&r, stats(&r).data_conns == 2u, 1000u);
+    raw_data(&r, &newer, NK_RELAY_INIT_PDP, MAC_A, 0x5000u, NULL, 0u, 0u, 0);
+    SPIN_UNTIL(&r, stats(&r).data_conns == 3u, 1000u);
+    CHECK(raw_login(&r, &a, MAC_A, "Again", PRODUCT, 0u), "newer stays: the player logs in after them");
+    rig_spin(&r, 20u);
+    CHECK(raw_closed(&older) && !raw_closed(&newer) && stats(&r).data_conns == 2u,
+          "newer stays: of two PDP sockets on one port the newer stays");
+    CHECK(raw_has(&pb, NK_RELAY_PDP_HEADER_SIZE + 4u) && pb.in_len == NK_RELAY_PDP_HEADER_SIZE + 4u,
+          "newer stays: and what the older one sent arrives");
+    raw_close(&older);
+    raw_close(&newer);
+    raw_close(&pb);
+    raw_close(&a);
+    raw_close(&b);
+    rig_stop(&r);
+}
+
 /* ---- bounds and sources -------------------------------------------------------------------- */
 
 static void test_limits(void) {
@@ -2522,6 +2628,92 @@ static void test_stop_sends_what_waits(void) {
     CHECK(test_now_ms() - begin < 100u, "stop: an empty room ends at once");
 }
 
+/* A stream still moves when the host stops: its sender has more to send than the sockets hold, and its
+ * reader reads. */
+typedef struct Moving {
+    Raw *snd;
+    Raw *rcv;
+    size_t total;
+    size_t sent;
+    DrainRx rx;
+} Moving;
+
+static void moving_run(Moving *m) {
+    const uint64_t end = test_now_ms() + 3000u;
+    while (!m->rx.ended && test_now_ms() < end) {
+        uint8_t tmp[DRAIN_FRAME];
+        size_t n = m->total - m->sent < sizeof tmp ? m->total - m->sent : sizeof tmp;
+        long put = 0;
+        if (n > 0u) {
+            for (size_t i = 0u; i < n; i++) tmp[i] = drain_byte(m->sent + i);
+            put = raw_send_some(m->snd, tmp, n);
+            if (put > 0) m->sent += (size_t)put;
+        }
+        const size_t before = m->rx.got;
+        drain_read(m->rcv, &m->rx, 64u * 1024u);
+        if (put <= 0 && m->rx.got == before) test_sleep_ms(1u);
+    }
+}
+#ifdef _WIN32
+static DWORD WINAPI moving_thread(LPVOID arg) {
+    moving_run((Moving *)arg);
+    return 0u;
+}
+#else
+static void *moving_thread(void *arg) {
+    moving_run((Moving *)arg);
+    return NULL;
+}
+#endif
+
+static void test_stop_lets_a_stream_finish(void) {
+    NkLanHostLimits lim;
+    stream_end_limits(&lim);
+    Rig r;
+    if (!rig_start(&r, &lim)) return;
+    Raw a = {.fd = T_INV}, b = {.fd = T_INV}, lb = {.fd = T_INV};
+    Raw snd = {.fd = T_INV}, rcv = {.fd = T_INV};
+    const bool opened = open_stream(&r, &a, &b, &lb, &snd, &rcv, 0);
+    CHECK(opened, "stop with a stream: it opens");
+    if (opened) {
+        Moving m;
+        memset(&m, 0, sizeof m);
+        m.snd = &snd;
+        m.rcv = &rcv;
+        m.total = 150u * DRAIN_FRAME;
+#ifdef _WIN32
+        HANDLE th = CreateThread(NULL, 0u, moving_thread, &m, 0u, NULL);
+        const bool started = th != NULL;
+#else
+        pthread_t th;
+        const bool started = pthread_create(&th, NULL, moving_thread, &m) == 0;
+#endif
+        CHECK(started, "stop with a stream: the players' thread");
+        const uint64_t begin = test_now_ms();
+        nk_lan_host_stop(r.h);
+        const uint64_t took = test_now_ms() - begin;
+        r.h = NULL;
+        if (started) {
+#ifdef _WIN32
+            WaitForSingleObject(th, INFINITE);
+            CloseHandle(th);
+#else
+            pthread_join(th, NULL);
+#endif
+        }
+        CHECK(m.rx.ended && m.rx.got == m.total && m.rx.wrong == 0u,
+              "stop with a stream: B reads every block, then the end (%u of %u bytes, %u wrong)",
+              (unsigned)m.rx.got, (unsigned)m.total, (unsigned)m.rx.wrong);
+        CHECK(took < 600u, "stop with a stream: within its limit (%u ms)", (unsigned)took);
+    }
+    raw_close(&rcv);
+    raw_close(&snd);
+    raw_close(&lb);
+    raw_close(&a);
+    raw_close(&b);
+    rig_stop(&r);
+}
+
 int main(void) {
 #ifdef _WIN32
     WSADATA wsa;
@@ -2537,6 +2729,7 @@ int main(void) {
     test_last_message(true, false);
     test_last_message(false, false);
     test_last_message(false, true);
+    test_back_at_once();
     test_reopened_socket_order();
     test_leaving_is_bounded();
     test_same_address();
@@ -2559,10 +2752,12 @@ int main(void) {
     test_pdp_byte_budget();
     test_close_with_unread();
     test_early_connect();
+    test_newer_connection_stays();
     test_limits();
     test_sources_outside_the_network();
     test_stop_ends_everything();
     test_stop_sends_what_waits();
+    test_stop_lets_a_stream_finish();
 #ifdef _WIN32
     WSACleanup();
 #endif
