@@ -595,12 +595,14 @@ typedef struct UtilityDialog {
     uint32_t param;
     uint32_t param_size;      /* the block's size word as InitStart proved it */
     uint32_t result;
+    uint32_t default_answer;  /* message: the button nobody pressed, written at FINISHED; 0 none */
     uint32_t generation;
     int status;
     unsigned kind;
     unsigned work_started : 1;
     unsigned work_done : 1;
     unsigned aborted : 1;     /* sceUtilityMsgDialogAbort was accepted while visible */
+    unsigned updates : 4;     /* Updates taken while RUNNING, up to MSG_DIALOG_ABORT_UPDATE */
     unsigned adhoc_pending : 1; /* netconf: an ad hoc action still runs (hle_net_netconf_adhoc_step) */
     int adhoc_action;         /* that action, and the step's phase */
     int adhoc_phase;
