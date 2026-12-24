@@ -44830,73 +44830,190 @@ static void test_dxt_blocks_match_psp(void) {
     }
 }
 
-/* PSP-GE-FAMILY-002 (#5717), the cells cut-n-*: a flat triangle (2,2) red, (60,2) green, (2,30) blue in a
- * 64x32 buffer, with one or two corners past the near plane and clipping on. The list is the probe's
- * (tests/fixtures/psp_oracle/probe_ge_sample.c, case ge-family-edges); the digest over the whole buffer and
- * the pixel count are what it left on a PSP-3000. Each piece has the mean colour of the edge that is cut. */
+/* The near-plane cut (#5717). Everything here draws into a 64x32 buffer with the state of the probe's
+ * list (tests/fixtures/psp_oracle/probe_ge_sample.c, case ge-family-edges of #5718): flat shading,
+ * clipping on, no texture, culling off unless a caller's extra commands say otherwise. */
+static const uint32_t s_near_cut_state[] = {
+    0x13000000u, 0x9c100000u, 0x9d000040u, 0xd2000003u, 0x9e110000u, 0x9f000040u, 0x15000000u, 0x16007c3fu,
+    0xd4000000u, 0xd5007c3fu, 0xd6000000u, 0xd700ffffu, 0x17000000u, 0x1c000000u, 0x1d000000u, 0x1f000000u,
+    0x20000000u, 0x21000000u, 0x22000000u, 0x23000000u, 0x24000000u, 0x25000000u, 0x26000000u, 0x27000000u,
+    0x28000000u, 0x9b000000u, 0x50000000u, 0xd3000000u, 0xe7000001u, 0xe8000000u, 0xe9000000u, 0xdbff0001u,
+    0xd8000001u, 0xdcff0001u, 0xdd000000u, 0xde000001u, 0xe0000000u, 0xe1000000u, 0xe6000003u, 0x1e000000u,
+    0x3a000000u, 0x3b3f8000u, 0x3b000000u, 0x3b000000u, 0x3b000000u, 0x3b3f8000u, 0x3b000000u, 0x3b000000u,
+    0x3b000000u, 0x3b3f8000u, 0x3b000000u, 0x3b000000u, 0x3b000000u, 0x3c000000u, 0x3d3f8000u, 0x3d000000u,
+    0x3d000000u, 0x3d000000u, 0x3d3f8000u, 0x3d000000u, 0x3d000000u, 0x3d000000u, 0x3d3f8000u, 0x3d000000u,
+    0x3d000000u, 0x3d000000u, 0x3e000000u, 0x3f3f8000u, 0x3f000000u, 0x3f000000u, 0x3f000000u, 0x3f000000u,
+    0x3f3f8000u, 0x3f000000u, 0x3f000000u, 0x3f000000u, 0x3f000000u, 0x3f3f8000u, 0x3f000000u, 0x3f000000u,
+    0x3f000000u, 0x3f000000u, 0x3f3f8000u, 0x42420000u, 0x43418000u, 0x44000000u, 0x45450000u, 0x46450000u,
+    0x47470000u, 0x4c007e00u, 0x4d007f00u, 0x1c000001u, 0x10080000u, 0x01904000u, 0x1200019cu,
+};
+#define NEAR_CUT_FB 0x04100000u
+struct near_cut_vtx { uint32_t colour, x, y, z; };      /* x and y before the viewport */
+static const struct near_cut_vtx s_near_cut_corner[4] = {
+    {0xff0000ffu, 0xbf700000u, 0xbf600000u, 0u},        /* A: (2,2) red */
+    {0xff00ff00u, 0x3f600000u, 0xbf600000u, 0u},        /* B: (60,2) green */
+    {0xffff0000u, 0xbf700000u, 0x3f600000u, 0u},        /* C: (2,30) blue */
+    {0xffffffffu, 0x3f600000u, 0x3f600000u, 0u},        /* D: (60,30) white */
+};
+struct near_cut_picture { uint64_t digest; uint32_t lit; };
+
+/* Draws `n` vertices with the command `draw` after `extra` over a buffer of `clear`, and returns the
+ * digest over the whole buffer and the number of pixels that changed. */
+static struct near_cut_picture near_cut_draw(const struct near_cut_vtx *v, uint32_t n, const uint32_t *extra,
+                                             uint32_t nextra, uint32_t draw, uint32_t clear) {
+    const uint32_t list = 0x08900000u, vtx = 0x08904000u;
+    CpuState cpu;
+    uint32_t at = list;
+    for (uint32_t i = 0; i < 64u * 32u; i++) MEM_W32(NEAR_CUT_FB + 4u * i, clear);
+    for (uint32_t i = 0; i < sizeof(s_near_cut_state) / sizeof(s_near_cut_state[0]); i++, at += 4u)
+        MEM_W32(at, s_near_cut_state[i]);
+    for (uint32_t i = 0; i < nextra; i++, at += 4u) MEM_W32(at, extra[i]);
+    MEM_W32(at, draw);
+    MEM_W32(at + 4u, 0x0f000000u);
+    MEM_W32(at + 8u, 0x0c000000u);
+    for (uint32_t i = 0; i < n; i++) {
+        MEM_W32(vtx + 16u * i, v[i].colour);
+        MEM_W32(vtx + 16u * i + 4u, v[i].x);
+        MEM_W32(vtx + 16u * i + 8u, v[i].y);
+        MEM_W32(vtx + 16u * i + 12u, v[i].z);
+    }
+    memset(&cpu, 0, sizeof(cpu));
+    cpu.r[4] = list;
+    const uint32_t qid = sr_syscall(&cpu, NID_SCE_GE_LIST_ENQUEUE);
+    memset(&cpu, 0, sizeof(cpu));
+    cpu.r[4] = qid;
+    expect((qid & 0xFF000000u) == 0x35000000u && sr_syscall(&cpu, NID_SCE_GE_LIST_SYNC) == 0u,
+           "the near-cut list is accepted and completes");
+    struct near_cut_picture out = {0xcbf29ce484222325ull, 0u};
+    for (uint32_t i = 0; i < 64u * 32u; i++) {
+        const uint32_t px = MEM_R32(NEAR_CUT_FB + 4u * i);
+        out.lit += px != clear;
+        for (uint32_t b = 0; b < 4u; b++) {
+            out.digest ^= (px >> (8u * b)) & 0xffu;
+            out.digest *= 0x100000001b3ull;
+        }
+    }
+    return out;
+}
+
+/* The corners `order` names, the ones in `past` (bit k: corner k) at z -2, behind the near plane. */
+static void near_cut_corners(const uint8_t *order, uint32_t n, uint32_t past, struct near_cut_vtx *v) {
+    for (uint32_t i = 0; i < n; i++) {
+        v[i] = s_near_cut_corner[order[i]];
+        if ((past >> order[i]) & 1u) v[i].z = 0xc0000000u;
+    }
+}
+
+static const uint32_t s_near_cut_cull[2][2] = {{0x1d000001u, 0x9b000000u}, {0x1d000001u, 0x9b000001u}};
+
+/* PSP-GE-FAMILY-002, the cells cut-n-*: the triangle A, B, C with one or two corners past the near plane.
+ * The digest and the pixel count are what a PSP-3000 left. Each piece has the mean colour of the edge that
+ * is cut. The PSP drew them with culling off; that culling, a strip and the reversed order follow the same
+ * rule is this renderer's consistency, not a measurement: culling hides a triangle or leaves it as it is. */
 static void test_ge_flat_near_cut_matches_psp(void) {
-    static const uint32_t words[] = {
-        0x13000000u, 0x9c100000u, 0x9d000040u, 0xd2000003u, 0x9e110000u, 0x9f000040u, 0x15000000u, 0x16007c3fu,
-        0xd4000000u, 0xd5007c3fu, 0xd6000000u, 0xd700ffffu, 0x17000000u, 0x1c000000u, 0x1d000000u, 0x1f000000u,
-        0x20000000u, 0x21000000u, 0x22000000u, 0x23000000u, 0x24000000u, 0x25000000u, 0x26000000u, 0x27000000u,
-        0x28000000u, 0x9b000000u, 0x50000000u, 0xd3000000u, 0xe7000001u, 0xe8000000u, 0xe9000000u, 0xdbff0001u,
-        0xd8000001u, 0xdcff0001u, 0xdd000000u, 0xde000001u, 0xe0000000u, 0xe1000000u, 0xe6000003u, 0x1e000000u,
-        0x3a000000u, 0x3b3f8000u, 0x3b000000u, 0x3b000000u, 0x3b000000u, 0x3b3f8000u, 0x3b000000u, 0x3b000000u,
-        0x3b000000u, 0x3b3f8000u, 0x3b000000u, 0x3b000000u, 0x3b000000u, 0x3c000000u, 0x3d3f8000u, 0x3d000000u,
-        0x3d000000u, 0x3d000000u, 0x3d3f8000u, 0x3d000000u, 0x3d000000u, 0x3d000000u, 0x3d3f8000u, 0x3d000000u,
-        0x3d000000u, 0x3d000000u, 0x3e000000u, 0x3f3f8000u, 0x3f000000u, 0x3f000000u, 0x3f000000u, 0x3f000000u,
-        0x3f3f8000u, 0x3f000000u, 0x3f000000u, 0x3f000000u, 0x3f000000u, 0x3f3f8000u, 0x3f000000u, 0x3f000000u,
-        0x3f000000u, 0x3f000000u, 0x3f3f8000u, 0x42420000u, 0x43418000u, 0x44000000u, 0x45450000u, 0x46450000u,
-        0x47470000u, 0x4c007e00u, 0x4d007f00u, 0x1c000001u, 0x10080000u, 0x01904000u, 0x1200019cu, 0x04030003u,
-        0x0f000000u, 0x0c000000u,
-    };
     static const struct {
         const char *name;
-        uint32_t past;                       /* bit k: corner k is at z -2 */
-        uint64_t psp;
-        uint32_t lit;
+        uint32_t past;
+        struct near_cut_picture psp;
     } cells[] = {
-        {"cut-n-a", 1u, 0xcf8dead4476df941ull, 609u}, {"cut-n-b", 2u, 0x710076c5593b3513ull, 609u},
-        {"cut-n-c", 4u, 0x085a2246e429eb05ull, 609u}, {"cut-n-ab", 3u, 0xda73224d9057e21dull, 203u},
-        {"cut-n-bc", 6u, 0xf2043dc22a3702a7ull, 203u}, {"cut-n-ca", 5u, 0xf31868b2cc8e9ebbull, 203u},
+        {"cut-n-a", 1u, {0xcf8dead4476df941ull, 609u}}, {"cut-n-b", 2u, {0x710076c5593b3513ull, 609u}},
+        {"cut-n-c", 4u, {0x085a2246e429eb05ull, 609u}}, {"cut-n-ab", 3u, {0xda73224d9057e21dull, 203u}},
+        {"cut-n-bc", 6u, {0xf2043dc22a3702a7ull, 203u}}, {"cut-n-ca", 5u, {0xf31868b2cc8e9ebbull, 203u}},
     };
-    static const uint32_t corners[3][3] = {     /* colour, x and y before the viewport */
-        {0xff0000ffu, 0xbf700000u, 0xbf600000u}, {0xff00ff00u, 0x3f600000u, 0xbf600000u},
-        {0xffff0000u, 0xbf700000u, 0x3f600000u},
-    };
-    const uint32_t list = 0x08900000u, vtx = 0x08904000u, fb = 0x04100000u;
-    CpuState cpu;
+    static const uint8_t orders[2][3] = {{0u, 1u, 2u}, {0u, 2u, 1u}};
+    const uint32_t triangle = 0x04030003u, strip4 = 0x04040004u;
     reset_fixture();
     sr_hle_init();
     for (size_t k = 0; k < sizeof(cells) / sizeof(cells[0]); k++) {
-        memset(SR_HOST(fb), 0, 64u * 32u * 4u);
-        for (uint32_t i = 0; i < sizeof(words) / sizeof(words[0]); i++) MEM_W32(list + 4u * i, words[i]);
-        for (uint32_t v = 0; v < 3u; v++) {
-            for (uint32_t w = 0; w < 3u; w++) MEM_W32(vtx + 16u * v + 4u * w, corners[v][w]);
-            MEM_W32(vtx + 16u * v + 12u, (cells[k].past >> v) & 1u ? 0xc0000000u : 0u);
-        }
-        memset(&cpu, 0, sizeof(cpu));
-        cpu.r[4] = list;
-        const uint32_t qid = sr_syscall(&cpu, NID_SCE_GE_LIST_ENQUEUE);
-        memset(&cpu, 0, sizeof(cpu));
-        cpu.r[4] = qid;
-        expect((qid & 0xFF000000u) == 0x35000000u && sr_syscall(&cpu, NID_SCE_GE_LIST_SYNC) == 0u,
-               "the near-cut list is accepted and completes");
-        uint64_t digest = 0xcbf29ce484222325ull;
-        uint32_t lit = 0;
-        for (uint32_t i = 0; i < 64u * 32u; i++) {
-            const uint32_t px = MEM_R32(fb + 4u * i);
-            lit += px != 0u;
-            for (uint32_t b = 0; b < 4u; b++) {
-                digest ^= (px >> (8u * b)) & 0xffu;
-                digest *= 0x100000001b3ull;
+        for (uint32_t o = 0; o < 2u; o++) {
+            struct near_cut_vtx v[4];
+            char msg[96];
+            near_cut_corners(orders[o], 3u, cells[k].past, &v[1]);
+            v[0] = v[1];        /* the strip's first triangle has no area, its second is the cell */
+            const struct near_cut_picture off = near_cut_draw(&v[1], 3u, NULL, 0u, triangle, 0u);
+            if (o == 0u) {
+                if (off.digest != cells[k].psp.digest || off.lit != cells[k].psp.lit)
+                    fprintf(stderr, "GE near cut %s: software 0x%016llx (%u pixels), PSP 0x%016llx (%u)\n",
+                            cells[k].name, (unsigned long long)off.digest, (unsigned)off.lit,
+                            (unsigned long long)cells[k].psp.digest, (unsigned)cells[k].psp.lit);
+                expect(off.digest == cells[k].psp.digest && off.lit == cells[k].psp.lit, cells[k].name);
+            }
+            snprintf(msg, sizeof(msg), "%s, order %u: the same number of pixels", cells[k].name, (unsigned)o);
+            expect(off.lit == cells[k].psp.lit, msg);
+            const struct near_cut_picture strip = near_cut_draw(v, 4u, NULL, 0u, strip4, 0u);
+            snprintf(msg, sizeof(msg), "%s, order %u: a strip's odd triangle is the same", cells[k].name, (unsigned)o);
+            expect(strip.digest == off.digest, msg);
+            for (uint32_t cull = 0; cull < 2u; cull++) {
+                const struct near_cut_picture list = near_cut_draw(&v[1], 3u, s_near_cut_cull[cull], 2u, triangle, 0u);
+                const struct near_cut_picture odd = near_cut_draw(v, 4u, s_near_cut_cull[cull], 2u, strip4, 0u);
+                /* A, B, C runs clockwise: CULL 1 keeps it, CULL 0 keeps A, C, B; a strip's odd triangle
+                 * counts as wound the other way. */
+                snprintf(msg, sizeof(msg), "%s, order %u, CULL %u: hidden or unchanged", cells[k].name,
+                         (unsigned)o, (unsigned)cull);
+                expect(cull != o ? list.digest == off.digest : list.lit == 0u, msg);
+                snprintf(msg, sizeof(msg), "%s, order %u, CULL %u: a strip's odd triangle hidden or unchanged",
+                         cells[k].name, (unsigned)o, (unsigned)cull);
+                expect(cull == o ? odd.digest == off.digest : odd.lit == 0u, msg);
             }
         }
-        if (digest != cells[k].psp || lit != cells[k].lit)
-            fprintf(stderr, "GE near cut %s: software 0x%016llx (%u pixels), PSP 0x%016llx (%u)\n", cells[k].name,
-                    (unsigned long long)digest, (unsigned)lit, (unsigned long long)cells[k].psp, (unsigned)cells[k].lit);
-        expect(digest == cells[k].psp && lit == cells[k].lit, cells[k].name);
     }
+}
+
+/* A Bezier patch of one division is the two triangles (A, C, B) and (B, C, D): its cut must be theirs, for
+ * every set of corners past the plane and with culling off and both ways on. */
+static void test_ge_bezier_near_cut_matches_triangles(void) {
+    static const uint8_t tris[6] = {0u, 2u, 1u, 1u, 2u, 3u};
+    static const uint8_t grid[16] = {0u, 0u, 1u, 1u, 0u, 0u, 1u, 1u, 2u, 2u, 3u, 3u, 2u, 2u, 3u, 3u};
+    reset_fixture();
+    sr_hle_init();
+    for (uint32_t past = 1u; past < 15u; past++)
+        for (uint32_t cull = 0; cull < 3u; cull++) {
+            const uint32_t extra[5] = {0x36000101u, 0x37000000u, 0x38000000u, cull ? 0x1d000001u : 0x1d000000u,
+                                       cull == 2u ? 0x9b000001u : 0x9b000000u};
+            struct near_cut_vtx list[6], patch[16];
+            char msg[96];
+            near_cut_corners(tris, 6u, past, list);
+            near_cut_corners(grid, 16u, past, patch);
+            const struct near_cut_picture want = near_cut_draw(list, 6u, extra, 5u, 0x04030006u, 0u);
+            const struct near_cut_picture got = near_cut_draw(patch, 16u, extra, 5u, 0x05000404u, 0u);
+            snprintf(msg, sizeof(msg), "Bezier near cut, corners %x past, culling %u: as the triangles",
+                     (unsigned)past, (unsigned)cull);
+            expect((want.lit != 0u) == (cull != 2u) && got.lit == want.lit && got.digest == want.digest, msg);
+        }
+}
+
+/* Two rules of the cut that no PSP cell shows: the alpha is cut off like the colour (this project's reading of
+ * the colour cells), and a piece with a cut point off the 4096 grid is left out while the other one is drawn
+ * (PPSSPP's rule). */
+static void test_ge_near_cut_alpha_and_grid(void) {
+    static const uint8_t order[3] = {0u, 1u, 2u};
+    static const uint32_t blend[2] = {0x21000001u, 0xdf00002au};     /* FIX 0 and source alpha, over white */
+    struct near_cut_vtx v[3];
+    reset_fixture();
+    sr_hle_init();
+    near_cut_corners(order, 3u, 2u, v);
+    for (uint32_t i = 0; i < 3u; i++) v[i].colour = i == 1u ? 0xff000000u : 0u;
+    const struct near_cut_picture alpha = near_cut_draw(v, 3u, blend, 2u, 0x04030003u, 0xffffffffu);
+    uint32_t other = 0;
+    for (uint32_t i = 0; i < 64u * 32u; i++) {
+        const uint32_t px = MEM_R32(NEAR_CUT_FB + 4u * i);
+        other += px != 0xffffffffu && (px & 0x00ffffffu) != 0x007f7f7fu;
+    }
+    expect(alpha.lit == 609u && other == 0u, "half way between alpha ff and 00 is 7f from either end");
+
+    /* B is far to the right. A's cut point is half way to it, off the grid; C lies just before the plane, so
+     * the cut point on its side is near it. Only the piece C, A, E is drawn, in E's colour. The same cut on
+     * the grid goes first: a corner that is not projected must not show as that one's. */
+    near_cut_corners(order, 3u, 2u, v);
+    (void)near_cut_draw(v, 3u, NULL, 0u, 0x04030003u, 0u);
+    v[1].x = 0x43fa0000u;           /* 500 */
+    v[2].z = 0xbf7f7ceeu;           /* -0.998 */
+    const struct near_cut_picture grid = near_cut_draw(v, 3u, NULL, 0u, 0x04030003u, 0u);
+    uint32_t kept = 0;
+    for (uint32_t i = 0; i < 64u * 32u; i++) kept += (MEM_R32(NEAR_CUT_FB + 4u * i) & 0x00ffffffu) == 0x00fe0000u;
+    if (grid.lit != kept) fprintf(stderr, "GE near cut off the grid: %u pixels, %u in the kept piece's colour\n",
+                                  (unsigned)grid.lit, (unsigned)kept);
+    expect(kept > 300u && grid.lit == kept, "a piece with a cut point off the grid is left out, the other is drawn");
 }
 
 /* ==== GE weight cells (PSP-GE-WEIGHT-001, #343) ====
@@ -85176,6 +85293,8 @@ static int hle_selftest_main(int argc, char **argv) {
     test_ge_linear_filter_stays_inside_region();
     test_ge_raster_cells_match_psp();
     test_ge_flat_near_cut_matches_psp();
+    test_ge_bezier_near_cut_matches_triangles();
+    test_ge_near_cut_alpha_and_grid();
     test_dxt_blocks_match_psp();
     test_ge_weight_cells_match_psp();
     test_ge_alpha_only_clear_keeps_colour_under_dither();

@@ -6020,7 +6020,8 @@ static void clip_lerp_cvtx(const CVtx *a, const CVtx *b, float t, CVtx *o) {
     o->v  = a->v + (b->v - a->v) * t;
     o->fog = a->fog + (b->fog - a->fog) * t;
     /* The colour is truncated, not its difference: half way between ff and 00 a PSP gives 7f from
-     * either end (PSP-GE-FAMILY-002, cut-n-*). */
+     * either end (PSP-GE-FAMILY-002 cut-n-*, #5718: flat triangles, r, g and b). Smooth shading, the
+     * alpha and a cut line, which come through here too, are not measured and take the same rule. */
     o->r = (int)((float)a->r + (float)(b->r - a->r) * t);
     o->g = (int)((float)a->g + (float)(b->g - a->g) * t);
     o->b = (int)((float)a->b + (float)(b->b - a->b) * t);
@@ -6074,14 +6075,21 @@ static int clip_poly_near(const CVtx *in, int n, CVtx *out) {
     return m;
 }
 
-/* The triangles a PSP makes of a triangle the near plane cuts, as indices into clip_poly_near's
- * out[], the corner whose colour flat shading takes last. P is the last visible corner before the
- * outline leaves, L the point where it leaves and E the one where it comes back. (E, P, L) is drawn
- * first, in L's colour; with two visible corners the other one, Q, gives (Q, P, E) in E's colour, so
- * the split runs along P-E. PSP-GE-FAMILY-002 (docs/HARDWARE_ORACLE.md, #5717): one corner past the
- * plane, each of the three in turn, and two corners, each pair in turn. Returns the count, 0 to 2. */
-static int clip_near_tris(const CVtx in[3], int m, int tri[2][3]) {
-    if (m < 3) return 0;
+/* Clips a triangle the near plane cuts and names the triangles a PSP makes of it, as indices into
+ * out[], the corner whose colour flat shading takes last. cv[] is in the rasterizer's order: with
+ * `swapped` the cull rule has exchanged its first two corners. That exchange is this renderer's, so
+ * it is undone for the cut and made again in each piece: turning culling on recolours nothing.
+ * In the submitted outline P is the last visible corner before it leaves, L the point where it
+ * leaves and E the one where it comes back. (E, P, L) is drawn first, in L's colour; with two
+ * visible corners the other one, Q, gives (Q, P, E) in E's colour, so the split runs along P-E.
+ * PSP-GE-FAMILY-002 (#5718, #5717) measured one corner past the plane, each of the three in turn,
+ * and two corners, each pair in turn, with culling off; a cut with culling on, or in a strip, is
+ * not measured. Returns the number of corners in out[]; *tris is 0 to 2. */
+static int clip_near_tris(const CVtx cv[3], int swapped, CVtx out[4], int tri[2][3], int *tris) {
+    const CVtx in[3] = { cv[swapped ? 1 : 0], cv[swapped ? 0 : 1], cv[2] };
+    const int m = clip_poly_near(in, 3, out);
+    *tris = 0;
+    if (m < 3) return m;
     int at = 0, leave = -1, enter = -1, before = -1;
     for (int i = 0; i < 3; i++) {       /* the walk of clip_poly_near */
         const int ain = clip_d_nearz(&in[i]) >= 0.0f, bin = clip_d_nearz(&in[(i + 1) % 3]) >= 0.0f;
@@ -6089,11 +6097,14 @@ static int clip_near_tris(const CVtx in[3], int m, int tri[2][3]) {
         if (ain && !bin) { before = at - 1; leave = at++; }
         else if (!ain && bin) enter = at++;
     }
-    if (leave < 0 || enter < 0) return 0;
-    tri[0][0] = enter; tri[0][1] = before; tri[0][2] = leave;
-    if (m == 3) return 1;
-    tri[1][0] = 6 - enter - before - leave; tri[1][1] = before; tri[1][2] = enter;
-    return 2;
+    if (leave < 0 || enter < 0) return m;
+    const int a = swapped ? 1 : 0, b = 1 - a;
+    tri[0][a] = enter; tri[0][b] = before; tri[0][2] = leave;
+    *tris = 1;
+    if (m == 3) return m;
+    tri[1][a] = 6 - enter - before - leave; tri[1][b] = before; tri[1][2] = enter;
+    *tris = 2;
+    return m;
 }
 
 static int s_gelog = -1;
@@ -6836,7 +6847,8 @@ static int model_to_through(const ModelVtx *m,Vtx *v){
 static void submit_model_triangle(const ModelVtx *a,const ModelVtx *b,const ModelVtx *c,int through){
     if(through){Vtx x,y,z;if(!model_to_through(a,&x)||!model_to_through(b,&y)||!model_to_through(c,&z))return;raster_tri_and_wings(&x,&y,&z,0);return;}
     CVtx cv[3],cl[4];transform_model_vtx_clip(a,&cv[0]);transform_model_vtx_clip(b,&cv[1]);transform_model_vtx_clip(c,&cv[2]);
-    if(ge.cull_enable&&!ge.clear&&(ge.cull&1)==0){CVtx t=cv[0];cv[0]=cv[1];cv[1]=t;}
+    const int swapped=ge.cull_enable&&!ge.clear&&(ge.cull&1)==0;
+    if(swapped){CVtx t=cv[0];cv[0]=cv[1];cv[1]=t;}
     /* Non-finite first, exactly as the triangle path above: a NaN clip position, screen
      * position or lit colour passes every test below. */
     if(cv[0].nf||cv[1].nf||cv[2].nf){s_stat.nonfinite++;return;}
@@ -6847,9 +6859,8 @@ static void submit_model_triangle(const ModelVtx *a,const ModelVtx *b,const Mode
         if(cv[0].cw<=NEAR_W||cv[1].cw<=NEAR_W||cv[2].cw<=NEAR_W)return;
         Vtx x,y,z;project_cvtx(&cv[0],&x);project_cvtx(&cv[1],&y);project_cvtx(&cv[2],&z);raster_tri_and_wings(&x,&y,&z,1);
     }else{
-        int n=clip_poly_near(cv,3,cl);Vtx p[4];int bad[4]={1,1,1,1};
+        int tri[2][3],tris;const int n=clip_near_tris(cv,swapped,cl,tri,&tris);Vtx p[4];int bad[4]={1,1,1,1};
         for(int i=0;i<n&&i<4;i++){bad[i]=cl[i].nf||cl[i].cw<=NEAR_W||clip_vtx_out_of_range(&cl[i]);if(!bad[i])project_cvtx(&cl[i],&p[i]);}
-        int tri[2][3];const int tris=clip_near_tris(cv,n,tri);
         for(int i=0;i<tris;i++)if(!bad[tri[i][0]]&&!bad[tri[i][1]]&&!bad[tri[i][2]])raster_tri_and_wings(&p[tri[i][0]],&p[tri[i][1]],&p[tri[i][2]],1);
     }
 }
@@ -8208,10 +8219,9 @@ static void draw_prim_xform_triangles(const DrawPrimCtx *c, int rt) {
          * every second strip triangle is culled wrongly and back faces leak through —
          * meshes dissolve into scattered triangles. The last vertex (provoking, used
          * for flat shading) stays in place. */
-        if (ge.cull_enable && !ge.clear) {
-            int flip = ((ge.cull & 1) == 0) ^ ((type == 4) ? (i & 1) : 0);
-            if (flip) { CVtx t = cv[0]; cv[0] = cv[1]; cv[1] = t; }
-        }
+        const int swapped = ge.cull_enable && !ge.clear &&
+                            (((ge.cull & 1) == 0) ^ ((type == 4) ? (i & 1) : 0));
+        if (swapped) { CVtx t = cv[0]; cv[0] = cv[1]; cv[1] = t; }
 
         /* PSP triangle acceptance (PPSSPP Clipper::ProcessTriangle). The hardware DROPS
          * whole triangles rather than clipping when vertices leave the screen grid or the
@@ -8249,9 +8259,9 @@ static void draw_prim_xform_triangles(const DrawPrimCtx *c, int rt) {
         }
         if (dec != D_DRAW && dec != D_NONFINITE) s_stat.nearclip++;
         if (dec == D_NONFINITE) s_stat.nonfinite++;
-        int clip_m = -1;
+        int clip_m = -1, tri[2][3], tris = 0;
         if (dec == D_CLIP)
-            clip_m = clip_poly_near(cv, 3, cl);
+            clip_m = clip_near_tris(cv, swapped, cl, tri, &tris);
         if (acceptance_started)
             primitive_profile_end(GE_PRIM_PROFILE_CLIPPING_ACCEPTANCE, acceptance_started);
         /* Motion tap: every assembled triangle with its decision, dropped ones included, so a
@@ -8339,8 +8349,6 @@ static void draw_prim_xform_triangles(const DrawPrimCtx *c, int rt) {
                     fprintf(stderr, "TRICLP f=%" PRIu32 " d=%" PRIu32 " i=%d m=%d%s\n",
                             s_ge_frame, s_rt_draw, i, m, buf);
                 }
-                int tri[2][3];
-                const int tris = clip_near_tris(cv, m, tri);
                 for (int k = 0; k < tris; k++)
                     if (!bad[tri[k][0]] && !bad[tri[k][1]] && !bad[tri[k][2]]) {
                         if (s_motion_tap) s_motion_tap->fan(s_motion_tap->user, k);
