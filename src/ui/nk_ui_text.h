@@ -665,6 +665,7 @@ NkUiTextBackend nk_ui_text_fixed(void);
 #define NK_UI_EN_REMOVE_SAVES_USAGE_FORMAT "Saves and game data use %s. Backups are copies on this device."
 #define NK_UI_EN_REMOVE_SAVES_EMPTY_FORMAT "%s"
 #define NK_UI_EN_REMOVE_SAVES_EMPTY "No current saves found here."
+#define NK_UI_EN_REMOVE_SAVES_PART_UNREAD "Couldn't read all of this game's saves."
 #define NK_UI_EN_REMOVE_SAVES_BACKUP_FALLBACK "this backup"
 #define NK_UI_EN_REMOVE_SAVES_RESTORE_FORMAT "Restore the backup from %s?"
 #define NK_UI_EN_REMOVE_SAVES_REPLACE_FORMAT "A save named %s is already here. Replace it?"

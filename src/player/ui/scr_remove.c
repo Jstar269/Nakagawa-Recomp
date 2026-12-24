@@ -228,7 +228,9 @@ PlayerUiAction player_ui_screen_saves(NkUi *ui, const PlayerUiSavesModel *model)
     scr_flow_eyebrow(ui, FLOW_MARK_DIAMOND, NK_UI_STR(REMOVE_SAVES_HEADING), theme->accent_dark);
     nk_ui_text_role(ui, FLOW_ID_TITLE, safe_text(model->title, NK_UI_STR(REMOVE_SAVES_GAME_FALLBACK)), NK_UI_TYPE_TITLE,
                     theme->paper);
-    if (model->has_saves) {
+    if (model->saves_part_unread) {
+        (void)snprintf(text, sizeof(text), "%s", NK_UI_STR(REMOVE_SAVES_PART_UNREAD));
+    } else if (model->has_saves) {
         scr_flow_bytes(size, sizeof(size), model->saves_bytes);
         (void)snprintf(text, sizeof(text),
                        NK_UI_STR(REMOVE_SAVES_USAGE_FORMAT),

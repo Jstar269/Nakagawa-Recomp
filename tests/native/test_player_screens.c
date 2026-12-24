@@ -17637,6 +17637,22 @@ static void test_saves_dialog(void) {
           "a game with nothing saved says so");
     action = activate_saves_button(PLAYER_UI_ID_SAVES_BACK_UP, &saves);
     CHECK(action.kind == PLAYER_UI_ACTION_NONE, "no saves keeps Back up saves off");
+    /* #5948: saves that could not be read are not "no saves", and Back up stays on for them. */
+    for (int can_back_up = 0; can_back_up < 2; ++can_back_up) {
+        PlayerUiSavesModel unread = saves;
+        unread.has_saves = can_back_up != 0;
+        unread.saves_part_unread = true;
+        nk_ui_begin(ui, 0.0);
+        (void)player_ui_screen_saves(ui, &unread);
+        (void)end_frame(ui);
+        (void)dump_frame(ui, dump, sizeof(dump));
+        CHECK(dump_says(dump, NK_UI_EN_REMOVE_SAVES_PART_UNREAD) &&
+                  !dump_says(dump, NK_UI_EN_REMOVE_SAVES_EMPTY),
+              "saves that could not be read are not called missing");
+        action = activate_saves_button(PLAYER_UI_ID_SAVES_BACK_UP, &unread);
+        CHECK((saves_op(action) == PLAYER_UI_SAVES_BACK_UP) == (can_back_up != 0),
+              "Back up saves is on for a save folder that was read in part");
+    }
     check_saves_folder(ui, saves);
     nk_ui_destroy(ui);
 }

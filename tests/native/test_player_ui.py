@@ -2469,6 +2469,7 @@ class NativePlayerUiTests(unittest.TestCase):
         cover_cache: dict[str, bytes] | None = None,
         save_backups: dict[str, tuple[str, ...]] | None = None,
         save_fixture: dict[str, bytes] | None = None,
+        save_pipe: str | None = None,
         hold_stick_lock: bool = False,
         expect_failure: bool = False,
         runtime_root_arg: str | None = None,
@@ -2873,6 +2874,8 @@ class NativePlayerUiTests(unittest.TestCase):
                     path = saves / name
                     path.parent.mkdir(parents=True, exist_ok=True)
                     path.write_bytes(data)
+                if save_pipe is not None:
+                    os.mkfifo(saves / save_pipe)
 
             # Arguments a shortcut, "Open with" or a dragged file put on the command line.
             args.extend(extra_args)
@@ -4806,6 +4809,26 @@ class NativePlayerUiTests(unittest.TestCase):
                 self.assertTrue(shown.startswith(before) and shown.endswith(after), shown)
                 path = shown[len(before):-len(after)].replace("\\", "/")
                 self.assertTrue(path.endswith("/dedicated-data-root/saves/" + "".join(record.split())), path)
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "this host has no named pipes")
+    def test_next_ui_saves_that_cannot_be_read_are_not_missing(self) -> None:
+        """#5948: a save folder that can't be read whole is not shown as "no saves": the card says
+        so and opens on Back up saves, which names the save it can't read. The named pipe stands
+        for any entry the folder's listing cannot size."""
+        prefix = "[PLAYER_UI_TEST] page_text "
+        unit = "TEST00005/PSP/SAVEDATA/TEST00005_SLOT"
+        run = self.next_ui_run(
+            "library",
+            ("WAIT_MS=200", "KEY_RETURN", "WAIT_MS=200", "KEY_RETURN", "WAIT_MS=300",
+             "KEY_RETURN", "WAIT_MS=300"),
+            dedicated_data_root=True, save_fixture={f"{unit}/EMPTY.BIN": b""},
+            save_pipe=f"{unit}/PIPE.BIN", env_extra={"NK_UI_TEST_PAGE_TEXT": "1"})
+        shown = [" ".join(line[len(prefix):].split()) for line in str(run["stdout"]).splitlines()
+                 if line.startswith(prefix)]
+        self.assertTrue(any("Couldn't read all of this game's saves." in page for page in shown), shown)
+        self.assertFalse(any("No current saves found here." in page for page in shown), shown)
+        self.assertIn("The saves could not be backed up.", shown[-1])
+        self.assertIn("TEST00005_SLOT", shown[-1])
 
     def test_next_ui_add_save_picker_and_replacement(self) -> None:
         """A desktop pick is borrowed through the entire confirmation and survives either answer."""

@@ -112,6 +112,10 @@ int nk_rename_noreplace_utf8(const char *from, const char *to) {
     return error == ERROR_ALREADY_EXISTS || error == ERROR_FILE_EXISTS ? 1 : -1;
 }
 
+int nk_rename_noreplace_locked_utf8(const char *from, const char *to) {
+    return nk_rename_noreplace_utf8(from, to);
+}
+
 int nk_rename_wait_utf8(const char *from, const char *to) {
     const ULONGLONG start = GetTickCount64();
     for (;;) {
@@ -510,6 +514,31 @@ static bool reparse_tag_is_link(DWORD tag) {
     return tag == IO_REPARSE_TAG_SYMLINK || tag == IO_REPARSE_TAG_MOUNT_POINT;
 }
 
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+static bool s_test_no_file_ids;
+
+void nk_platform_test_set_no_file_ids(bool refuse) {
+    s_test_no_file_ids = refuse;
+}
+#endif
+
+static BOOL listing_read(HANDLE folder, FILE_INFO_BY_HANDLE_CLASS level, void *out, DWORD size) {
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+    if (s_test_no_file_ids && level != FileFullDirectoryInfo &&
+        level != FileFullDirectoryRestartInfo) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+#endif
+    return GetFileInformationByHandleEx(folder, level, out, size);
+}
+
+/* What a file system answers a listing level it does not have with. */
+static bool listing_level_missing(DWORD error) {
+    return error == ERROR_INVALID_PARAMETER || error == ERROR_NOT_SUPPORTED ||
+           error == ERROR_INVALID_LEVEL || error == ERROR_INVALID_FUNCTION;
+}
+
 /* One folder handle returns names, sizes, attributes and file IDs in batches, so
    the walk makes no call per file. */
 bool nk_platform_list_dir_sized(const char *dir, NkDirSizedFn fn, NkDirFileFn skipped_name,
@@ -537,26 +566,25 @@ bool nk_platform_list_dir_sized(const char *dir, NkDirSizedFn fn, NkDirFileFn sk
     }
     if (handle != INVALID_HANDLE_VALUE && GetFileInformationByHandle(handle, &folder)) {
         /* 128-bit file IDs (ReFS needs them); a file system without that level
-           gives NTFS's 64-bit IDs. */
+           gives NTFS's 64-bit IDs, and one without file IDs gives names and sizes. */
         FILE_INFO_BY_HANDLE_CLASS level = FileIdExtdDirectoryInfo;
-        bool extended = true, first = true, stopped = false;
+        bool extended = true, plain = false, first = true, stopped = false;
         ok = true;
         while (!stopped) {
-            if (!GetFileInformationByHandleEx(handle, level, listing, LISTING_BYTES)) {
+            if (!listing_read(handle, level, listing, LISTING_BYTES)) {
                 DWORD error = GetLastError();
                 if (error == ERROR_NO_MORE_FILES || (first && error == ERROR_FILE_NOT_FOUND)) break;
-                if (first && extended && (error == ERROR_INVALID_PARAMETER ||
-                                          error == ERROR_NOT_SUPPORTED ||
-                                          error == ERROR_INVALID_LEVEL)) {
+                if (first && !plain && listing_level_missing(error)) {
+                    plain = !extended;
                     extended = false;
-                    level = FileIdBothDirectoryRestartInfo;
+                    level = plain ? FileFullDirectoryRestartInfo : FileIdBothDirectoryRestartInfo;
                     continue;
                 }
                 ok = false;
                 break;
             }
             first = false;
-            if (!extended) level = FileIdBothDirectoryInfo;
+            if (!extended) level = plain ? FileFullDirectoryInfo : FileIdBothDirectoryInfo;
             for (size_t offset = 0u; offset < LISTING_BYTES;) {
                 const unsigned char *at = listing + offset;
                 DWORD next, attributes, name_bytes, tag;
@@ -575,6 +603,15 @@ bool nk_platform_list_dir_sized(const char *dir, NkDirSizedFn fn, NkDirFileFn sk
                     wide = info->FileName;
                     memcpy(&entry.id_low, info->FileId.Identifier, 8u);
                     memcpy(&entry.id_high, info->FileId.Identifier + 8, 8u);
+                } else if (plain) {
+                    const FILE_FULL_DIR_INFO *info = (const FILE_FULL_DIR_INFO *)at;
+                    next = info->NextEntryOffset;
+                    attributes = info->FileAttributes;
+                    name_bytes = info->FileNameLength;
+                    /* EaSize holds the reparse tag here too (MS-FSCC 2.4.14). */
+                    tag = info->EaSize;
+                    end = info->EndOfFile.QuadPart;
+                    wide = info->FileName;
                 } else {
                     const FILE_ID_BOTH_DIR_INFO *info = (const FILE_ID_BOTH_DIR_INFO *)at;
                     next = info->NextEntryOffset;
@@ -591,7 +628,14 @@ bool nk_platform_list_dir_sized(const char *dir, NkDirSizedFn fn, NkDirFileFn sk
                                                               units, name, (int)sizeof(name) - 1,
                                                               NULL, NULL)
                                         : 0;
-                /* A name this build cannot carry fails the listing, as in the strict walk. */
+                /* Windows allows a name with half a UTF-16 pair, which has no UTF-8 form and so
+                   no path here: the entry is one the listing cannot size, its bad half shown as
+                   U+FFFD. */
+                const bool usable = written > 0;
+                if (!usable && units > 0) {
+                    written = WideCharToMultiByte(CP_UTF8, 0, wide, units, name,
+                                                  (int)sizeof(name) - 1, NULL, NULL);
+                }
                 if (written <= 0) {
                     ok = false;
                     stopped = true;
@@ -601,7 +645,9 @@ bool nk_platform_list_dir_sized(const char *dir, NkDirSizedFn fn, NkDirFileFn sk
                 if (strcmp(name, ".") != 0 && strcmp(name, "..") != 0) {
                     bool sized = true;
                     entry.name = name;
-                    if (attributes & FILE_ATTRIBUTE_REPARSE_POINT) {
+                    if (!usable) {
+                        sized = false;
+                    } else if (attributes & FILE_ATTRIBUTE_REPARSE_POINT) {
                         sized = reparse_tag_is_link(tag);
                         entry.kind = NK_DIR_ENTRY_LINK;
                         entry.id_low = entry.id_high = 0u;
@@ -656,10 +702,10 @@ static bool tree_tally_add(NkTreeTally *tally, const NkTreeName *name) {
     return true;
 }
 
-/* An entry the listing cannot size counts as nothing. */
+/* An entry the listing cannot size adds no bytes. */
 static bool tree_tally_skipped(const char *name, void *ctx) {
     (void)name;
-    (void)ctx;
+    ((TreeTallyWalk *)ctx)->tally->unsized++;
     return true;
 }
 
@@ -715,10 +761,11 @@ bool nk_platform_tree_tally(NkTreeTally *tally, const char *path, const char *sk
     TreeTallyWalk w;
     uint64_t size = 0u, name_bytes;
     NkEntryKind kind = NK_ENTRY_UNKNOWN;
-    size_t count;
+    size_t count, unsized;
     bool ok = false;
     if (!tally || !path || !*path || walk >= 32u) return false;
     count = tally->count;
+    unsized = tally->unsized;
     name_bytes = tally->name_bytes;
     memset(&w, 0, sizeof(w));
     w.cap = TREE_PATH_CAP * 3u;
@@ -751,6 +798,7 @@ bool nk_platform_tree_tally(NkTreeTally *tally, const char *path, const char *sk
     free(tree.path);
     if (!ok) {
         tally->count = count;
+        tally->unsized = unsized;
         tally->name_bytes = name_bytes;
     }
     return ok;
