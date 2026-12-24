@@ -1773,6 +1773,20 @@ done:
 }
 #endif
 
+bool nk_update_download_unchanged(const char *zip_path, const NkUpdateArchiveIdentity *identity) {
+#if defined(UPDATE_INSTALL_WINDOWS) || defined(UPDATE_INSTALL_LINUX)
+    ArchiveProblem problem;
+    FILE *verified = open_verified_archive(zip_path, identity, &problem);
+    if (!verified) return false;
+    fclose(verified);
+    return true;
+#else
+    (void)zip_path;
+    (void)identity;
+    return false;
+#endif
+}
+
 bool nk_update_install(const char *zip_path, const char *target_dir, const char *log_path,
                        const NkUpdateArchiveIdentity *identity, NkUpdateError *error) {
     clear_error(error);

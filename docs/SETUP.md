@@ -2387,7 +2387,10 @@ one top folder, or loses a file its `SHA256SUMS.txt` lists, and removes what it 
 The new version finds your library, saves and settings in the per-user folders by default. In portable mode,
 follow the [copy and verification steps](#portable-mode-portabletxt) before removing the old version.
 The player checks when asked or at startup if **Check at start** is on. The Updates page shows manual check
-errors. Failures returned by the startup check worker go to the developer log.
+errors. Failures returned by the startup check worker go to the developer log. A finished download stays on
+the Updates page until Nakagawa closes: opening the page again checks GitHub and hashes the file, and **INSTALL**
+stays while the file is as it was verified and no newer release is out. If that check fails, the
+failure goes to the developer log and the download stays.
 
 On Linux (Experimental until it has run on a real Linux desktop) the check and the download make the same
 requests to the same hosts through the system's libcurl, which the player loads when the first request is made

@@ -260,6 +260,11 @@ bool nk_update_error_distrusts_release(const char *code);
    (UPDATE_DOWNLOAD_REMOVED) or could not be read (UPDATE_INSTALL_ARCHIVE_UNVERIFIED). */
 bool nk_update_error_leaves_checked_download(const char *code);
 
+/* Whether zip_path is still the file nk_update_download checked: the check nk_update_install
+   makes before it unpacks, here without changing or deleting anything. False on a host that
+   cannot install. */
+bool nk_update_download_unchanged(const char *zip_path, const NkUpdateArchiveIdentity *identity);
+
 /* The folder Install unpacks zip_name into: beside the running version's folder
    when the player runs from a release folder's bin folder (exe_dir: <install>/bin, with
    the Windows ZIP's START HERE.txt in <install>, or on Linux the SHA256SUMS.txt every

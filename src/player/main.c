@@ -2034,6 +2034,7 @@ typedef struct {
     char log_path[NK_MAX_PATH];
     bool ok;
     NkUpdateCheckResult check;
+    bool download_good;          /* a check: zip_path is still the download of `release` */
     NkUpdateError error;
 } PlayerUpdateJob;
 
@@ -2066,6 +2067,9 @@ static int SDLCALL player_update_thread_main(void *userdata) {
             /* NULL: this build's platform, on the Early Release channel. */
             job->ok = nk_update_check(NULL, job->transport, job->transport_context,
                                       NK_PLAYER_VERSION, &job->check, &job->error);
+            /* The download an earlier step left, checked as Install checks it again. */
+            job->download_good = job->zip_path[0] != '\0' &&
+                                 nk_update_download_unchanged(job->zip_path, &job->archive_identity);
             break;
         case PLAYER_UPDATE_JOB_DOWNLOAD:
             job->ok = nk_update_download(job->transport, job->transport_context, &job->release,
@@ -2188,6 +2192,20 @@ static void player_update_start(PlayerApp *app, PlayerUpdateJobKind kind) {
                        : kind == PLAYER_UPDATE_JOB_DOWNLOAD ? "update download" : "update install");
 }
 
+/* Whether a finished check leaves the download made before it (#5920): the file is as it was
+   checked, and the newest release still lists that file or the check failed. A newer
+   release, a replaced file or a release taken back forgets it. */
+static bool player_update_keeps_download(const PlayerUpdateJob *job) {
+    const NkUpdateRelease *newest = &job->check.newest;
+    if (job->kind != PLAYER_UPDATE_JOB_CHECK || !job->download_good) return false;
+    if (!job->ok) return true;
+    return job->check.newer && newest->has_zip && strcmp(newest->tag, job->release.tag) == 0 &&
+           strcmp(newest->zip_name, job->release.zip_name) == 0 &&
+           newest->zip_size == job->archive_identity.size_bytes &&
+           (!newest->zip_digest[0] ||
+            strcmp(newest->zip_digest, job->archive_identity.sha256) == 0);
+}
+
 /* The main loop's half: progress, then the finished step's result. */
 static void player_update_poll(PlayerApp *app) {
     PlayerUpdateJob *job = s_update_job;
@@ -2201,6 +2219,18 @@ static void player_update_poll(PlayerApp *app) {
     if (!job->ok) {
         player_dev_log_add(app, "update", "%s: %s%s%s", job->error.code, job->error.message,
                            job->error.detail[0] ? " Transport: " : "", job->error.detail);
+    }
+    if (player_update_keeps_download(job)) {
+        /* As the download left it, so the page offers Install, which checks the file once more. */
+        if (job->ok) app->update.check = job->check;
+        else app->update.check.newest = job->release;
+        app->update.check.newer = true;
+        snprintf(app->update.zip_path, sizeof(app->update.zip_path), "%s", job->zip_path);
+        app->update.archive_identity = job->archive_identity;
+        app->update.received_bytes = job->release.zip_size;
+        app->update.phase = PLAYER_UPDATE_DOWNLOADED;
+        player_dev_log_add(app, "update", "the download of %s is kept", job->release.tag);
+    } else if (!job->ok) {
         if (job->kind == PLAYER_UPDATE_JOB_CHECK && app->update.from_start) {
             /* The check at start never shows a failure; Check for updates does. */
             app->update.phase = PLAYER_UPDATE_IDLE;

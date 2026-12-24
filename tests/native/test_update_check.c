@@ -3710,9 +3710,12 @@ static void test_install_checks_the_zip_again(void) {
     assert(file && !shared);
     assert(nk_fopen_utf8(archive, "ab") == NULL && nk_remove_utf8(archive) != 0);
     fclose(file);
+    assert(nk_update_download_unchanged(archive, &identity));
 
-    /* Another release archive, valid in itself. */
+    /* Another release archive, valid in itself. The check without an install (#5920) only
+       says so. */
     write_release_archive(archive, "\r\n");
+    assert(!nk_update_download_unchanged(archive, &identity) && nk_platform_file_exists(archive));
     assert(!nk_update_install(archive, target, log_path, &identity, &error));
     assert(strcmp(error.code, "UPDATE_HASH_MISMATCH") == 0);
     assert(nk_platform_path_missing(archive) && nk_platform_path_missing(target));
@@ -4102,6 +4105,9 @@ static void test_linux_install_findings(void) {
     tar_write_gzip(&tar, archive);
     assert(fixture_archive_identity(archive, &other));
     assert(other.size_bytes == identity.size_bytes && strcmp(other.sha256, identity.sha256) != 0);
+    /* The same check without an install (#5920) leaves the file alone, right or wrong. */
+    assert(nk_update_download_unchanged(archive, &other));
+    assert(!nk_update_download_unchanged(archive, &identity) && nk_platform_file_exists(archive));
     identity_ok = !nk_update_install(archive, target, log, &identity, &error) &&
                   strcmp(error.code, "UPDATE_HASH_MISMATCH") == 0 &&
                   strstr(error.message, "Nakagawa deleted it") != NULL &&
