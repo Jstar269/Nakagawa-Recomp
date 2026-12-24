@@ -1976,6 +1976,9 @@ def _sp_walk_pass(elf, start, insns, labels, ranges, known, work, notes=None,
             return None
         return known[which].get(addr, {})
 
+    def undecided(regs, reg):
+        return _LOADED + reg not in regs and _UNLOADED + reg not in regs
+
     def step(addr, w, regs, slots, before):
         # One word's effect (_frame_step), with what it adds to the notes and their keys.
         after, kept = _frame_step(w, regs, slots, before)
@@ -1983,8 +1986,7 @@ def _sp_walk_pass(elf, start, insns, labels, ranges, known, work, notes=None,
         if _OWN_SP not in regs and _NO_FRAME not in regs and (
                 moves or (w >> 26 == 0x23 and rt(w) == 29)):
             notes.again.add(addr)
-        if (moves and source not in regs and _LOADED + source not in regs
-                and _UNLOADED + source not in regs):
+        if moves and source not in regs and undecided(regs, source):
             if not exact or source in notes.sources:
                 notes.mixed.add(addr)
             if addr in (notes.mixed if exact else mixed):
@@ -1994,14 +1996,15 @@ def _sp_walk_pass(elf, start, insns, labels, ranges, known, work, notes=None,
             return after, kept
         if _OWN_SP in regs and _OWN_SP not in after and regs.get(29) != 0:
             after.pop(_NO_FRAME, None)
+        # Only the meet of two ways leaves a register with neither mark: a copy hands that on.
+        copies_mixed = source in notes.sources and source not in regs and undecided(regs, source)
         for reg in notes.sources & _walk_writes(w):
-            if _LOADED + reg not in after and (
-                    source not in notes.sources or source in regs or _UNLOADED + source in regs):
-                after[_UNLOADED + reg] = 0
-            else:
-                after.pop(_UNLOADED + reg, None)
+            after.pop(_UNLOADED + reg, None)
+            if _LOADED + reg in after:
                 if w >> 26 == 0x23:
                     notes.loads.add(addr)
+            elif not copies_mixed:
+                after[_UNLOADED + reg] = 0
         return after, kept
 
     def leave(addr, regs):
@@ -2091,7 +2094,8 @@ def _sp_walk_pass(elf, start, insns, labels, ranges, known, work, notes=None,
             notes.calls.add(addr)
             for reg in notes.sources:
                 # The callee may leave any other register changed: it holds no loaded word.
-                if reg not in _CALL_SAVED_GPRS or _UNLOADED + reg in after[0]:
+                if _LOADED + reg not in kept and (
+                        reg not in _CALL_SAVED_GPRS or not undecided(after[0], reg)):
                     kept[_UNLOADED + reg] = 0
             reach(addr + 8, kept, after[1])
         else:
@@ -5901,9 +5905,8 @@ def emit_function(elf, start, ranges, known, resume_owners=None, resumable=False
     # its alloca from eh_return's move, and the census leaves it unwrapped either way, so its
     # TAIL records carry the restore it still owes (third review of #3589). A checked subu
     # (_raises_sp_by_a_known_register) is such a move too: it may free part of an alloca and
-    # stay in the frame, as the same move written `addu` does (#3858). So may the shapes of
-    # _SpNotes: only the run tells whether the body came back, or loaded what it moved (#5961).
-    sp_kept = bool(guest_exits) and (not stack_census or bool(notes.again or notes.mixed) or any(
+    # stay in the frame, as the same move written `addu` does (#3858).
+    sp_kept = bool(guest_exits) and (not stack_census or any(
         _adjusts_sp_by_register(read32(elf, a)) or _subtracts_from_sp(read32(elf, a))
         for a in foreign_loads))
     if guest_exits:
@@ -5914,6 +5917,9 @@ def emit_function(elf, start, ranges, known, resume_owners=None, resumable=False
         else:
             # The census leaves such a body unwrapped, so its other exits keep their restore.
             stack_census = False
+    # Only the run tells whether a body of _SpNotes came back, or loaded what it moved (#5961),
+    # so the census keeps the run-time verdict there too.
+    sp_kept = sp_kept or bool(notes.again or notes.mixed)
     if start in labels:
         _refuse_argument_site_on_a_loop(start)
     _check_delay_slot_labels(elf, start, insns, labels, continuations, ranges)
