@@ -3100,6 +3100,18 @@ static bool move_recover_promoted(const NkMemstickPaths *paths, const NkMemstick
     return nk_platform_sync_dir(paths->saves);
 }
 
+/* move_match_inventory_with_stick stops at the first folder that differs, so a changed one can
+   hide one that can't be read. */
+static bool move_sources_readable(const NkMemstickPaths *paths, const NkMemstickSavePlan *plan) {
+    NkMemstickSavePlan current;
+    if (!move_rescan(paths, plan, &current)) return false;
+    bool readable = true;
+    for (size_t i = 0; readable && i < current.source_count; ++i)
+        readable = current.sources[i].status != NK_MEMSTICK_PLAN_SOURCE_UNREADABLE;
+    nk_memstick_save_plan_free(&current);
+    return readable;
+}
+
 static bool move_promote(const NkMemstickPaths *paths, const NkMemstickSavePlan *plan,
                           const char *directory, const char *hash, NkMemstickLayout *layout,
                           char *err, size_t err_size) {
@@ -3110,10 +3122,14 @@ static bool move_promote(const NkMemstickPaths *paths, const NkMemstickSavePlan 
             layout_error(err, err_size, "MIGRATION_DESTINATION_CONFLICT");
             return false;
         }
+        /* A stop after the rename, and the stick is whole. An old folder that changed since is an
+           older player's later save, as after a finished move: Bring In offers it. Refusing here
+           left no way on, since the stick is in place (#5572). */
         NkMemstickCollisionResult inventory = move_match_inventory_with_stick(paths, plan, true);
-        if (inventory != NK_MEMSTICK_COLLISION_COPIED) {
-            layout_error(err, err_size, "%s", inventory == NK_MEMSTICK_COLLISION_SOURCE_CHANGING
-                         ? "MIGRATION_SOURCE_CHANGING" : "MIGRATION_SOURCE_UNREADABLE");
+        if (inventory != NK_MEMSTICK_COLLISION_COPIED &&
+            (inventory != NK_MEMSTICK_COLLISION_SOURCE_CHANGING ||
+             !move_sources_readable(paths, plan))) {
+            layout_error(err, err_size, "MIGRATION_SOURCE_UNREADABLE");
             return false;
         }
     } else {
@@ -3975,8 +3991,19 @@ NkMemstickCollisionResult nk_memstick_savedata_bring_in_offer(const char *saves_
 
 /* ---- Saves an older Nakagawa wrote after the first move (#4585) ---- */
 
+static NkMemstickCollisionResult changed_file_time(const char *path, NkFileWriteTime *written_at) {
+    if (nk_platform_path_missing(path)) return NK_MEMSTICK_COLLISION_JOURNAL_MISSING;
+    FILE *file = nk_platform_open_regular_file(path);
+    if (!file) return NK_MEMSTICK_COLLISION_JOURNAL_DAMAGED;
+    bool ok = nk_platform_file_write_time(file, written_at);
+    ok = fclose(file) == 0 && ok;
+    return ok ? NK_MEMSTICK_COLLISION_COPIED : NK_MEMSTICK_COLLISION_IO;
+}
+
 /* When the move finished with `source`: the write time of the record it names under
- * .nakagawa-migration/, which the move writes once, at the promotion, and never rewrites. */
+ * .nakagawa-migration/, which the move writes once, at the promotion, and never rewrites. When
+ * the move stopped before that record and a later start wrote it, the promotion's marker is
+ * the older one and counts (#5572): saves written in between are later than the move. */
 static NkMemstickCollisionResult changed_moved_at(const NkMemstickPaths *paths,
                                                   const NkMemstickSource *source,
                                                   NkFileWriteTime *moved_at) {
@@ -3992,12 +4019,14 @@ static NkMemstickCollisionResult changed_moved_at(const NkMemstickPaths *paths,
         memcpy(path, next, sizeof(path));
         part += length + (part[length] == '/');
     }
-    if (nk_platform_path_missing(path)) return NK_MEMSTICK_COLLISION_JOURNAL_MISSING;
-    FILE *file = nk_platform_open_regular_file(path);
-    if (!file) return NK_MEMSTICK_COLLISION_JOURNAL_DAMAGED;
-    bool ok = nk_platform_file_write_time(file, moved_at);
-    ok = fclose(file) == 0 && ok;
-    return ok ? NK_MEMSTICK_COLLISION_COPIED : NK_MEMSTICK_COLLISION_IO;
+    NkMemstickCollisionResult result = changed_file_time(path, moved_at);
+    NkFileWriteTime promoted;
+    if (result == NK_MEMSTICK_COLLISION_COPIED &&
+        layout_join(paths->migration, SAVEDATA_MOVE_JOURNAL, path) &&
+        layout_join(path, SAVEDATA_MOVE_PROMOTION, next) &&
+        changed_file_time(next, &promoted) == NK_MEMSTICK_COLLISION_COPIED &&
+        unit_compare_times(promoted, *moved_at) < 0) *moved_at = promoted;
+    return result;
 }
 
 /* The latest write of any file in the unit, or none for an empty folder. */

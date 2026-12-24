@@ -818,7 +818,12 @@ bool player_merge_readded_game(const GameRecord *existing, GameRecord *incoming)
         strcmp(existing->disc_version, incoming->disc_version) != 0 ||
         existing->iso_size_bytes != incoming->iso_size_bytes) return false;
     bool merged = false;
-    if (existing->assets_staged && !incoming->assets_staged && existing->prepared_root[0]) {
+    /* An image patched in place or replaced by one of the same size has other files (#5570).
+       With the same checksum it is the same image, whatever its write time says. */
+    const bool same_content = existing->content_sha1[0] &&
+                              strcmp(existing->content_sha1, incoming->content_sha1) == 0;
+    if (existing->assets_staged && !incoming->assets_staged && existing->prepared_root[0] &&
+        (same_content || !player_stage_image_changed(existing->prepared_root, incoming->iso_path))) {
         incoming->assets_staged = true;
         incoming->is_prepared = existing->is_prepared;
         snprintf(incoming->prepared_root, sizeof(incoming->prepared_root), "%s",
@@ -1723,6 +1728,7 @@ void player_app_settings_init_default(PlayerSettings *settings) {
     settings->share_system_libraries = true;
     settings->build_speed = PACKAGE_BUILD_SPEED_BALANCED;
     settings->check_updates_at_start = false;
+    settings->update_question_asked = false;
     settings->discord_presence = false;
     settings->achievements_enabled = false;
     settings->download_cover_art = false;
@@ -2566,6 +2572,11 @@ NkResult player_app_load_settings(PlayerApp *app, const char *file_path) {
     if (update_node && nk_json_get_bool(update_node, &update_val)) {
         app->settings.check_updates_at_start = update_val;
     }
+    NkJsonNode *update_asked_node = nk_json_obj_get(root, "update_question_asked");
+    bool update_asked_val = false;
+    if (update_asked_node && nk_json_get_bool(update_asked_node, &update_asked_val)) {
+        app->settings.update_question_asked = update_asked_val;
+    }
 
     /* Discord status: off unless the file says true. A build without a Discord application
        ID keeps the stored choice but never acts on it (player_app_discord_tick). */
@@ -2608,13 +2619,17 @@ NkResult player_app_load_settings(PlayerApp *app, const char *file_path) {
             app->settings.online_play_consent[0] = '\0';
         }
         /* An answer to an older card (a file with no version is from before 2) did not agree to
-           what the card says now, so Online play reads as off until it is answered again. */
+           what the card says now, so Online play reads as off until it is answered again. The
+           question stays in the file until the card was shown (online_play_ask_again). */
         int64_t card = 0;
+        bool ask_again = false;
+        (void)nk_json_get_bool(nk_json_obj_get(root, "online_play_ask_again"), &ask_again);
         if (!nk_json_get_int64(nk_json_obj_get(root, "online_play_consent_card"), &card) ||
             card < PLAYER_ONLINE_PLAY_CARD) {
-            app->online_play_ask_again = player_app_online_play_consented(&app->settings);
+            if (player_app_online_play_consented(&app->settings)) ask_again = true;
             app->settings.online_play_consent[0] = '\0';
         }
+        app->online_play_ask_again = ask_again && !player_app_online_play_consented(&app->settings);
         if (app->settings.online_play && !player_app_online_play_consented(&app->settings)) {
             app->settings.online_play = false;
             app->settings.online_play_consent[0] = '\0';
@@ -2955,6 +2970,7 @@ NkResult player_app_save_settings(const PlayerApp *app, const char *file_path) {
     player_settings_write_string(f, "online_play_server", app->settings.online_play_server);
     player_settings_write_string(f, "online_play_consent", app->settings.online_play_consent);
     fprintf(f, "  \"online_play_consent_card\": %d,\n", PLAYER_ONLINE_PLAY_CARD);
+    fprintf(f, "  \"online_play_ask_again\": %s,\n", app->online_play_ask_again ? "true" : "false");
     fprintf(f, "  \"online_play_port_offset\": %u,\n",
             (unsigned)app->settings.online_play_port_offset);
     fprintf(f, "  \"local_play\": %s,\n", app->settings.local_play ? "true" : "false");
@@ -2996,6 +3012,8 @@ NkResult player_app_save_settings(const PlayerApp *app, const char *file_path) {
             package_build_speed_key(app->settings.build_speed));
     fprintf(f, "  \"check_updates_at_start\": %s,\n",
             app->settings.check_updates_at_start ? "true" : "false");
+    fprintf(f, "  \"update_question_asked\": %s,\n",
+            app->settings.update_question_asked ? "true" : "false");
     fprintf(f, "  \"discord_presence\": %s,\n",
             app->settings.discord_presence ? "true" : "false");
     fprintf(f, "  \"achievements_enabled\": %s,\n",
@@ -4885,6 +4903,7 @@ void player_app_enhanced_page_cycle_part(PlayerApp *app, int part) {
 void player_app_toggle_update_check_at_start(PlayerApp *app) {
     if (!app) return;
     app->settings.check_updates_at_start = !app->settings.check_updates_at_start;
+    app->settings.update_question_asked = true;
     player_dev_log_add(app, "settings", "check for updates at start %s",
                        app->settings.check_updates_at_start ? "on" : "off");
     maybe_persist_settings(app);
@@ -5304,7 +5323,6 @@ bool player_app_online_counts_allowed(const PlayerApp *app) {
 
 bool player_app_online_play_ask_again(PlayerApp *app) {
     if (!app || !app->online_play_ask_again) return false;
-    app->online_play_ask_again = false;
     return player_app_open_online_play_card(app, app->settings.online_play_server);
 }
 
@@ -5326,6 +5344,10 @@ bool player_app_open_online_play_card(PlayerApp *app, const char *server) {
     app->local_play_card_address[0] = '\0';
     player_dev_log_add(app, "settings", "online play consent card opened for %s", server);
     player_app_set_view(app, VIEW_ONLINE_PLAY_CARD);
+    if (app->online_play_ask_again) {   /* asked now: not again in a later session */
+        app->online_play_ask_again = false;
+        maybe_persist_settings(app);
+    }
     return true;
 }
 
@@ -6173,14 +6195,16 @@ bool player_app_plan_game_removal(const PlayerApp *app, int game_index,
            discs/expanded references only point at it; a missing image is expanded again. */
         ok = player_removal_add(plan, PLAYER_REMOVAL_EXTRACTED, PLAYER_REMOVAL_DISC_COPY, NULL,
                                 data_root, "discs", disc, NULL) && ok;
-        /* A disc copy that stopped part way leaves these beside it. */
+        /* A disc copy that stopped part way leaves these beside it. The saves can be in one of
+           them until the next setup puts it back (#5614). */
         char staging[NK_MAX_DISC_ID_LEN + 24];
-        snprintf(staging, sizeof(staging), ".staging_%s", disc);
-        ok = player_removal_add(plan, PLAYER_REMOVAL_EXTRACTED, PLAYER_REMOVAL_ALWAYS, NULL,
-                                data_root, "games", staging, NULL) && ok;
-        snprintf(staging, sizeof(staging), ".staging_%s.retired", disc);
-        ok = player_removal_add(plan, PLAYER_REMOVAL_EXTRACTED, PLAYER_REMOVAL_ALWAYS, NULL,
-                                data_root, "games", staging, NULL) && ok;
+        for (int retired = 0; retired < 2; retired++) {
+            snprintf(staging, sizeof(staging), ".staging_%s%s", disc, retired ? ".retired" : "");
+            ok = player_removal_add(plan, PLAYER_REMOVAL_EXTRACTED, PLAYER_REMOVAL_ALWAYS,
+                                    "memstick", data_root, "games", staging, NULL) && ok;
+            ok = player_removal_add(plan, PLAYER_REMOVAL_EXTRACTED, PLAYER_REMOVAL_SAVES, NULL,
+                                    data_root, "games", staging, "memstick") && ok;
+        }
     }
     if (have_saves) {
         PlayerSaveUnitSummary units;
@@ -8958,6 +8982,15 @@ void player_launch_work_run(PlayerLaunchWork *work) {
                                    player_game_has_timing_package(game),
                                    work->headless_accept_presented_frames > 0u, &session->config,
                                    &ace);
+        if (strstr(session->config.ace_spec, ";wideshape=") &&
+            !nk_launch_runtime_reads_wide_shape(session->executable_path)) {
+            /* This game was built before the picture shapes (#5727): it gets the line it knows. */
+            ace.part[PLAYER_PART_WIDE_SHAPE] = ACE_WIDE_SHAPE_ADAPTIVE;
+            (void)player_play_launch_line(&ace, session->config.ace_spec,
+                                          sizeof(session->config.ace_spec));
+            printf("[PLAYER] %s was built before Picture shape existed: Widescreen follows the "
+                   "window. Rebuild the game to use the chosen shape.\n", game->disc_id);
+        }
         work->play_mode = ace.on ? ace.mode : PLAYER_PLAY_AUTHENTIC;
         if (ace.on && ace.ssaa_lowered) {
             printf("[PLAYER] Supersampling 4x runs at 2x at render scale %dx: 4x anyway is not "
@@ -9857,7 +9890,9 @@ static NkResult player_resolve_input_profile(PlayerApp *app, const GameRecord *g
         if (app->input_settings.profile_path[0]) {
             snprintf(out, out_size, "%s", app->input_settings.profile_path);
         }
-        return NK_OK;
+        if (!input_settings_file_newer_than_mapping(&app->input_settings)) return NK_OK;
+        /* That file is of a schema only the newest games read, and this mapping does not need
+         * it: the disc gets a file of its own, which an older game reads too (#5727). */
     }
 
     char path[NK_MAX_PATH] = {0};
@@ -15526,6 +15561,12 @@ bool player_app_adopt_profile_executable(PlayerApp *app, int game_index) {
 
 void player_app_start_setup_wizard(PlayerApp *app) {
     if (!app) return;
+    if (app->wizard.is_extracting) {
+        /* The running copy belongs to the game it started with: a fresh wizard would take
+           another disc, and the finished copy would be entered for that one (#5586). */
+        app->active_view = VIEW_SETUP_WIZARD;
+        return;
+    }
     app->content_flow_serial++;
     memset(&app->wizard, 0, sizeof(app->wizard));
     app->wizard.step = WIZARD_STEP_WELCOME;
@@ -21199,6 +21240,25 @@ bool player_app_nickname_prompt_answer(PlayerApp *app, const char *nickname) {
     player_dev_log_add(app, "settings", "nickname prompt answered: %s", nickname ? "Save" : "Skip");
     maybe_persist_settings(app);
     return true;
+}
+
+bool player_app_update_question_visible(const PlayerApp *app) {
+    return app && !app->settings.update_question_asked &&
+           !app->settings.check_updates_at_start && !app->update_question_held &&
+           !app->settings_newer_schema && !app->settings_unreadable &&
+           !player_app_nickname_prompt_visible(app) &&
+           player_view_shows_library(app->active_view) &&
+           !app->is_game_running && !app->launch_pending && !app->build_session.is_building &&
+           !player_rebuild_queue_running(app) && !app->wizard.is_extracting;
+}
+
+void player_app_update_question_answer(PlayerApp *app, bool yes) {
+    if (!app) return;
+    app->settings.update_question_asked = true;
+    if (yes) app->settings.check_updates_at_start = true;
+    player_dev_log_add(app, "settings", "question about newer versions answered: %s",
+                       yes ? "Yes" : "No");
+    maybe_persist_settings(app);
 }
 
 bool player_app_set_nickname(PlayerApp *app, const char *nickname) {
