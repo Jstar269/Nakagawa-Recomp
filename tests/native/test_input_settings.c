@@ -79,7 +79,11 @@ static void test_controller_name(void) {
         {"Xbox Elite Wireless Controller", 0x1234, 0x0b05, "Xbox Elite Wireless Controller"},
         {"Xbox Elite Wireless Controller", 0, 0, "Xbox Elite Wireless Controller"},
         {"Studio Pad", 0, 0, "Studio Pad"},
+        /* 02ff stands for any Xbox One pad that comes through XInput, an Elite Series 2 on a
+           USB cable among them (#4312): no name may be made from it. */
         {"Xbox One Controller", 0x045e, 0x02ff, "Xbox One Controller"},
+        {NULL, 0x045e, 0x02ff, ""},
+        {"", 0x045e, 0x02ff, ""},
         /* Unnamed pads use the localized fallback in each UI context. */
         {NULL, 0, 0, ""},
         {"", 0, 0, ""},
