@@ -3807,9 +3807,9 @@ static void player_ui_nk_apply_action(PlayerRun *run, PlayerApp *app,
         return;
     }
     if (action->kind == PLAYER_UI_ACTION_ERROR_RETRY) {
-        /* Restart game or Try again: the same launch and build the Library
-           runs. A game that has left the library returns there. */
-        if (!player_app_retry_from_error(app)) player_app_set_view(app, VIEW_LIBRARY);
+        /* Restart game or Try again: the same launch and build the Library runs. What it
+           shows stays: a new card, or the one that says the game has left the library. */
+        (void)player_app_retry_from_error(app);
         return;
     }
     if (action->kind == PLAYER_UI_ACTION_ERROR_COPY) {

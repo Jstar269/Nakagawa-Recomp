@@ -151,6 +151,7 @@ NkUiTextBackend nk_ui_text_fixed(void);
 #define NK_UI_EN_ERROR_TITLE_DATA_MISSING_MESSAGE "This game's files are missing. Add the disc again to put them back."
 #define NK_UI_EN_ERROR_LAUNCH_DETAILS_MESSAGE "Nakagawa couldn't save the game's launch details, so the game was not started. Check that the cache folder in the details has free space and can be written to, then try again."
 #define NK_UI_EN_ERROR_CACHE_FOLDER_FORMAT "Cache folder: %s"
+#define NK_UI_EN_ERROR_GAME_LEFT_LIBRARY "This game is no longer in your library. Add it again to play it."
 #define NK_UI_EN_ERROR_SAVES_PATH_TOO_LONG_STEP_MESSAGE "The game wasn't started: Nakagawa's folder path is too long for your saves to move to the shared Memory Stick. Your saves were not changed. Close Nakagawa and copy its folder to a shorter path, such as one near the top of a drive. MIGRATION_PATH_TOO_LONG in docs/FAILURE_CODES.md says which folders to copy."
 #define NK_UI_EN_ERROR_HOMEBREW_FOLDER_TAKEN_STEP_MESSAGE "The shared Memory Stick already has a folder with this name that belongs to another program or that Nakagawa can't read, so this game wasn't started. To play it, move that folder (named in the details) out of PSP/GAME, then try again."
 #define NK_UI_EN_ERROR_FACTORY_RESET_UNVERIFIED_MESSAGE "Nakagawa can't verify that it can safely move the folders in use here, so nothing was moved. To start over, close Nakagawa and move the folders named in the details somewhere else yourself."

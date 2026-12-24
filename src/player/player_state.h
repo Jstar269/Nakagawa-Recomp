@@ -832,6 +832,16 @@ typedef enum {
                                          card names (leave_out_saves) out of the first move */
 } PlayerErrorRetry;
 
+/* The choices one start runs with ("Play without the pack", "Start without these saves", Add and
+   Replace and play for a build from the inbox). They belong to that start alone. */
+typedef struct {
+    bool without_pack;
+    bool add_build;
+    bool replace_package;
+    bool leave_out_unreadable;
+    char leave_out_saves[NK_LAUNCH_STICK_FOLDERS_CAPACITY]; /* one per line, "" for none */
+} PlayerLaunchChoices;
+
 typedef struct {
     char error_code[48]; /* PACKAGE_REBUILD_NOT_INCOMPATIBLE is 32 characters */
     char title[128];
@@ -877,6 +887,10 @@ typedef struct {
        these saves"; "" for any other card. Folder names only, never a path. */
     char leave_out_saves[NK_LAUNCH_STICK_FOLDERS_CAPACITY];
     bool leave_out_unreadable;
+    /* The choices the refused start of this card ran with (#5912). The card's own retry adds its
+       choice to them, so two refusals can both be answered; nothing else reads them, so they end
+       with the card. */
+    PlayerLaunchChoices launch_choices;
 } ErrorState;
 
 typedef enum {
@@ -2267,9 +2281,10 @@ bool player_error_leads_with_message(const ErrorState *error);
 const char *player_error_card_details(const ErrorState *error);
 /* "Restart game", "Try again", or NULL when the card has no retry action. */
 const char *player_error_retry_label(const ErrorState *error);
-/* Run the card's retry action. False when it has none or its game is gone.
-   Restart game asks for the launch (player_app_request_launch); Try again
-   starts the build. */
+/* Run the card's retry action. False when it has none or its game is gone, which a card of
+   its own then says. True once the action ran: Restart game asks for the launch
+   (player_app_request_launch), Try again starts the build, and a new refusal shows its own
+   card (#5912). */
 bool player_app_retry_from_error(PlayerApp *app);
 /* The report Copy details puts on the clipboard: version, problem, code, game,
    disc ID and version, stage, details, log file, the system, the renderer,
@@ -3084,6 +3099,7 @@ typedef struct {
     bool add_android_package;
     /* This launch replaces the installed package with the inbox's first (#4498). */
     bool replace_android_package;
+    bool without_pack; /* the user answered Play without the pack */
     bool replace_refused; /* that replace failed: package_error is its reason */
     PlayerLaunchStep failed_step;
     NkResult result;
@@ -3928,12 +3944,17 @@ void player_app_refresh_cover_art_cache(PlayerApp *app);
 void player_app_toggle_download_cover_art(PlayerApp *app);
 /* Settings > Online and developer options: the Cheats switch (#2639), stored. */
 void player_app_toggle_cheats(PlayerApp *app);
+/* The card of the build session's own build, which Try again builds again. */
 void player_app_set_build_error(
     PlayerApp *app,
     const char *failed_stage,
     const char *boundary_text,
     const char *log_file_path
 );
+/* The card of a build refused before a session of its own began, when build_session is still an
+   earlier build's (#5912): about `game`, or about none (NULL). Try again is offered with `retry`. */
+void player_app_set_build_refusal(PlayerApp *app, const GameRecord *game, bool retry,
+                                  const char *reason);
 
 
 /* Online and developer options. None of these opens a connection: they record

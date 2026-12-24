@@ -14602,6 +14602,14 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual(frames[0]["error_title"], "Build_not_started")
         self.assertEqual(frames[0]["error_badge"], "Build_not_started")
         self.assertEqual(frames[0]["error_retry"], "Try_again")
+        # Try again with the reason still there keeps a card on the screen (#5912). Failing
+        # before: the library opened over it.
+        again = self.run_player("library", ("WAIT_MS=50", "KEY_RIGHT", "KEY_RETURN", "WAIT_MS=300"),
+                                error_code="PACKAGE_BUILD_REFUSED")
+        again_frames = again["frames"]
+        assert isinstance(again_frames, list)
+        self.assertIn(str(0x4202), self.focus_trail(again), "Right reaches Try again")
+        self.assertEqual(again_frames[-1]["view"], "error", again["stdout"])
         # Every code the player raises has its own badge (#2007)...
         named = self.run_player("library", ("WAIT_MS=50",), error_code="PYTHON_NOT_FOUND")
         named_frames = named["frames"]

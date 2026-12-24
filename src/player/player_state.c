@@ -6753,6 +6753,7 @@ void player_app_set_error(PlayerApp *app, const char *code, const char *title, c
     app->last_error.launch_package[0] = '\0';
     app->last_error.launch_runtime_source[0] = '\0';
     app->last_error.leave_out_saves[0] = '\0';
+    memset(&app->last_error.launch_choices, 0, sizeof(app->last_error.launch_choices));
     app->add_build_ask.visible = false; /* a card over the question ends it */
     app->active_view = VIEW_ERROR;
     player_dev_log_add(app, "error", "%s: %s", app->last_error.error_code,
@@ -7146,6 +7147,27 @@ const char *player_error_retry_label(const ErrorState *error) {
 }
 
 static bool player_app_delete_kept_from_error(PlayerApp *app);
+static void player_app_queue_launch(PlayerApp *app, int game_index);
+
+/* Arms a card's choices with the request it just made, and only with that: a request refused
+   (its package rebuilding) or turned into a question leaves nothing for a later launch. */
+static void player_app_arm_launch_choices(PlayerApp *app, int index,
+                                          const PlayerLaunchChoices *choices) {
+    char key[PLAYER_DISC_ID_KEY_LEN];
+    if (!app->request_launch || app->request_launch_index != index ||
+        !player_disc_id_key(app->games[index].disc_id, key)) return;
+    if (choices->without_pack)
+        memcpy(app->launch_without_pack, key, sizeof(app->launch_without_pack));
+    if (choices->add_build) memcpy(app->launch_add_build, key, sizeof(app->launch_add_build));
+    if (choices->replace_package)
+        memcpy(app->launch_replace_package, key, sizeof(app->launch_replace_package));
+    if (choices->leave_out_saves[0]) {
+        memcpy(app->launch_leave_out_key, key, sizeof(app->launch_leave_out_key));
+        app->launch_leave_out_unreadable = choices->leave_out_unreadable;
+        snprintf(app->launch_leave_out_saves, sizeof(app->launch_leave_out_saves), "%s",
+                 choices->leave_out_saves);
+    }
+}
 
 bool player_app_retry_from_error(PlayerApp *app) {
     if (!app || !player_error_retry_label(&app->last_error)) return false;
@@ -7155,7 +7177,11 @@ bool player_app_retry_from_error(PlayerApp *app) {
     /* The card's own image: by the disc ID alone a retry could start the other
        image of it (audit 2026-11-17). */
     int index = player_app_error_subject_index(app, &app->last_error);
-    if (index < 0) return false;
+    if (index < 0) {
+        player_app_set_error(app, "LIBRARY_TITLE_NOT_FOUND", "Game not found in library",
+                             NK_UI_STR(ERROR_GAME_LEFT_LIBRARY), "Back to library", VIEW_LIBRARY);
+        return false;
+    }
     PlayerErrorRetry retry = app->last_error.retry;
     player_dev_log_add(app, "error", "%s: %s for %s", app->last_error.error_code,
                        retry == PLAYER_ERROR_RETRY_RESTART_GAME    ? "restart"
@@ -7165,40 +7191,30 @@ bool player_app_retry_from_error(PlayerApp *app) {
                        app->last_error.subject_disc_id);
     app->selected_game_index = index;
     player_app_set_view(app, VIEW_LIBRARY);
+    if (retry == PLAYER_ERROR_RETRY_BUILD) {
+        /* A new refusal has its own card, which stays (#5912). */
+        (void)player_app_start_package_build(app, index);
+        return true;
+    }
+    /* The same launch PLAY runs, on the event loop's launch worker, with what the refused start
+       was told and this card's own choice. */
+    PlayerLaunchChoices choices = app->last_error.launch_choices;
     if (retry == PLAYER_ERROR_RETRY_WITHOUT_PACK) {
-        /* This one launch leaves the pack out; the stored choice stays for the next. It is armed
-           only once the launch is asked for, so a request refused here (its package rebuilding)
-           leaves nothing behind for a later launch. */
-        char key[PLAYER_DISC_ID_KEY_LEN];
-        if (!player_disc_id_key(app->games[index].disc_id, key)) return false;
-        player_app_request_launch(app, index);
-        if (app->request_launch && app->request_launch_index == index)
-            memcpy(app->launch_without_pack, key, sizeof(app->launch_without_pack));
-        return true;
-    }
-    if (retry == PLAYER_ERROR_RETRY_WITHOUT_SAVES) {
+        /* This one launch leaves the pack out; the stored choice stays for the next. */
+        choices.without_pack = true;
+    } else if (retry == PLAYER_ERROR_RETRY_WITHOUT_SAVES) {
         /* The user chose it on the card that named the folders: this launch records exactly
-           those as left-by-choice before it plans the first move again (#2744). */
-        char key[PLAYER_DISC_ID_KEY_LEN];
-        if (!player_disc_id_key(app->games[index].disc_id, key)) return false;
-        const bool unreadable = app->last_error.leave_out_unreadable;
-        char folders[sizeof(app->launch_leave_out_saves)];
-        snprintf(folders, sizeof(folders), "%s", app->last_error.leave_out_saves);
-        player_app_request_launch(app, index);
-        if (app->request_launch && app->request_launch_index == index) {
-            memcpy(app->launch_leave_out_key, key, sizeof(app->launch_leave_out_key));
-            app->launch_leave_out_unreadable = unreadable;
-            snprintf(app->launch_leave_out_saves, sizeof(app->launch_leave_out_saves), "%s",
-                     folders);
-        }
-        return true;
+           those as left-by-choice before it plans the first move again (#2744). A folder an
+           earlier card named is on record by now. */
+        choices.leave_out_unreadable = app->last_error.leave_out_unreadable;
+        snprintf(choices.leave_out_saves, sizeof(choices.leave_out_saves), "%s",
+                 app->last_error.leave_out_saves);
     }
-    if (retry == PLAYER_ERROR_RETRY_RESTART_GAME) {
-        /* The same launch PLAY runs, on the event loop's launch worker. */
-        player_app_request_launch(app, index);
-        return true;
-    }
-    return player_app_start_package_build(app, index);
+    /* Add was answered for this start: the question is not asked again. */
+    if (choices.add_build) player_app_queue_launch(app, index);
+    else player_app_request_launch(app, index);
+    player_app_arm_launch_choices(app, index, &choices);
+    return true;
 }
 
 /* The runtime's last-resort reporter's header (src/rt/driver.c, sr_crash_filter). A
@@ -8426,6 +8442,18 @@ static void player_error_set_launch_subject(PlayerApp *app, const GameRecord *ga
     app->last_error.retry = retry;
 }
 
+/* Keeps on a refused start's card what that start was told, for the card's own retry (#5912).
+   A build it already installed from the inbox needs no Add again. */
+static void player_error_keep_launch_choices(PlayerApp *app, const PlayerLaunchWork *work) {
+    PlayerLaunchChoices *choices = &app->last_error.launch_choices;
+    choices->without_pack = work->without_pack;
+    choices->add_build = work->add_android_package && !work->installed_android_package;
+    choices->replace_package = work->replace_android_package && !work->installed_android_package;
+    choices->leave_out_unreadable = work->stick_leave_out_unreadable;
+    snprintf(choices->leave_out_saves, sizeof(choices->leave_out_saves), "%s",
+             work->stick_leave_out);
+}
+
 /* Copies a boundary reason into the error card. The card holds a whole launcher reason; a
  * longer one is shortened there and written whole to stderr, so it is never silently lost. */
 _Static_assert(sizeof(((ErrorState *)0)->boundary_text) >=
@@ -8466,8 +8494,8 @@ bool player_app_launch_begin(PlayerApp *app, int game_index, PlayerLaunchWork *w
     /* "Play without the pack" covers this launch only, so it is taken now, whatever follows. */
     char game_key[PLAYER_DISC_ID_KEY_LEN];
     const bool have_key = player_disc_id_key(game->disc_id, game_key);
-    const bool without_pack = have_key && app->launch_without_pack[0] &&
-                              strcmp(app->launch_without_pack, game_key) == 0;
+    work->without_pack = have_key && app->launch_without_pack[0] &&
+                         strcmp(app->launch_without_pack, game_key) == 0;
     /* So does Add in the question about the inbox's build; "Replace and play" (#4498) needs it. */
     work->add_android_package = have_key && app->launch_add_build[0] &&
                                 strcmp(app->launch_add_build, game_key) == 0;
@@ -8505,7 +8533,7 @@ bool player_app_launch_begin(PlayerApp *app, int game_index, PlayerLaunchWork *w
        longer reads is never used, whole or in part (contract section 6). The card says why and
        offers "Play without the pack", which starts this run with the pack left out and keeps the
        stored choice. The acceptance checkpoint runs authentic, so it has no pack. */
-    if (app->headless_accept_presented_frames == 0u && !without_pack) {
+    if (app->headless_accept_presented_frames == 0u && !work->without_pack) {
         PlayerPlayResolved play;
         player_play_resolve(&app->settings, game->disc_id, &play);
         const char *pack = play.on && play.part[PLAYER_PART_TEXPACK] == 1
@@ -8528,6 +8556,7 @@ bool player_app_launch_begin(PlayerApp *app, int game_index, PlayerLaunchWork *w
                 snprintf(app->last_error.subject_iso_path,
                          sizeof(app->last_error.subject_iso_path), "%s", game->iso_path);
                 app->last_error.retry = PLAYER_ERROR_RETRY_WITHOUT_PACK;
+                player_error_keep_launch_choices(app, work);
             }
             return false;
         }
@@ -8548,7 +8577,7 @@ bool player_app_launch_begin(PlayerApp *app, int game_index, PlayerLaunchWork *w
     if (work->settings.save_backup_keep > 0) {
         player_app_save_stamp_now(work->save_backup_stamp, sizeof(work->save_backup_stamp));
     }
-    if (without_pack && player_settings_title_pack(&work->settings, game->disc_id)) {
+    if (work->without_pack && player_settings_title_pack(&work->settings, game->disc_id)) {
         /* Only this launch's copy forgets the pack, so the runtime gets no folder and texpack is
            off on its line; the stored choice is unchanged. */
         (void)title_pack_store(&work->settings, game_key, NULL);
@@ -8635,8 +8664,6 @@ static const char *player_android_package_inbox(const char *root, const GameReco
         !nk_platform_path_missing(path)) return NULL;
     return nk_title_manifest_inbox_ready(inbox, disc) ? inbox : NULL;
 }
-
-static void player_app_queue_launch(PlayerApp *app, int game_index);
 
 bool player_app_android_package_available(const PlayerApp *app, const GameRecord *game) {
     char root[NK_MAX_PATH];
@@ -9312,6 +9339,7 @@ static bool player_app_stick_start_failure(PlayerApp *app, const PlayerLaunchWor
         app->last_error.leave_out_unreadable =
             player_stick_reason_names(reason, "MIGRATION_SOURCE_UNREADABLE");
         app->last_error.retry = PLAYER_ERROR_RETRY_WITHOUT_SAVES;
+        player_error_keep_launch_choices(app, work);
     }
     return true;
 }
@@ -9451,6 +9479,7 @@ bool player_app_launch_finish(PlayerApp *app, PlayerLaunchWork *work) {
                                           : "The operating system could not start the game's program.");
         /* The card says to try again and to report it: both are buttons (#5056). */
         player_error_set_launch_subject(app, &work->game, PLAYER_ERROR_RETRY_RESTART_GAME);
+        player_error_keep_launch_choices(app, work);
         return false;
     }
 
@@ -10873,7 +10902,8 @@ static bool player_app_start_package_build_view(PlayerApp *app, int game_index,
     GameRecord target;
     bool pinned = queued && queued->pinned;
     if (pinned && !player_rebuild_target(app, game_index, queued->variant, &target)) {
-        player_app_set_build_error(app, "preflight", "This build is no longer available.", "");
+        player_app_set_build_refusal(app, &app->games[game_index], false,
+                                     "This build is no longer available.");
         return false;
     }
     if (!android_apk && !pinned && player_app_title_60hz_blocked(app, game_index)) {
@@ -10889,7 +10919,9 @@ static bool player_app_start_package_build_view(PlayerApp *app, int game_index,
         const PlayerPreflightCheck *blocker =
             player_app_package_build_preflight_blocker(app, game_index);
         if (blocker) {
-            player_app_set_build_error(app, "preflight", blocker->message, "");
+            /* Try again is this PC's build: not the one for Android, nor the queue's (#5056). */
+            player_app_set_build_refusal(app, &app->games[game_index], !android_apk && !queued,
+                                         blocker->message);
             nk_shared_text_copy(app->last_error.message, sizeof(app->last_error.message),
                                 player_preflight_plain_message(blocker),
                                 NK_SHARED_TEXT_COPY_TRUNCATE);
@@ -11077,6 +11109,17 @@ static bool player_app_start_package_build_view(PlayerApp *app, int game_index,
                 app, "PACKAGE_BUILD_IN_PROGRESS", "Build already running",
                 "A build is already running. Wait for it to finish before starting another.",
                 "Back to build", VIEW_BUILDING_PACKAGE);
+            return false;
+        }
+        /* The card below tells how this session ended, so the main loop doesn't put its general
+           card over it (#5912). A build for Android also ends in its dialog, once. */
+        if (!android_apk)
+            app->build_outcome_handled_generation = app->build_session.session_generation;
+        if (!android_apk && res != NK_ERROR_PROCESS_SPAWN && app->build_session.is_failed) {
+            /* Stopped before the builder's program was asked for: its reason is the session's. */
+            player_app_set_build_error(app, "build", app->build_session.failure_boundary,
+                                       app->build_session.log_file_path);
+            if (queued) app->last_error.retry = PLAYER_ERROR_RETRY_NONE;
             return false;
         }
         NkSpawnBlockReport block;
@@ -15427,6 +15470,17 @@ void player_app_set_build_error(
     if (log_file_path) {
         snprintf(app->last_error.log_file_path, sizeof(app->last_error.log_file_path), "%s", log_file_path);
     }
+}
+
+void player_app_set_build_refusal(PlayerApp *app, const GameRecord *game, bool retry,
+                                  const char *reason) {
+    if (!app) return;
+    player_app_set_build_error(app, "preflight", reason, "");
+    snprintf(app->last_error.subject_disc_id, sizeof(app->last_error.subject_disc_id), "%s",
+             game ? game->disc_id : "");
+    snprintf(app->last_error.subject_iso_path, sizeof(app->last_error.subject_iso_path), "%s",
+             game ? game->iso_path : "");
+    app->last_error.retry = game && retry ? PLAYER_ERROR_RETRY_BUILD : PLAYER_ERROR_RETRY_NONE;
 }
 
 void player_app_set_package_revalidation_error(PlayerApp *app, const char *reason,
@@ -20759,7 +20813,7 @@ bool player_app_rebuild_packages(PlayerApp *app, const char *disc_id) {
     if (!app) return false;
     PlayerRebuildQueue *next = malloc(sizeof(*next));
     if (!next) {
-        player_app_set_build_error(app, "preflight", "Not enough memory for the build queue.", "");
+        player_app_set_build_refusal(app, NULL, false, "Not enough memory for the build queue.");
         return false;
     }
     *next = app->rebuild_queue;
@@ -20788,8 +20842,8 @@ bool player_app_rebuild_packages(PlayerApp *app, const char *disc_id) {
             }
             if (next->count >= MAX_LIBRARY_GAMES) {
                 free(next);
-                player_app_set_build_error(app, "preflight",
-                    "The queue is full. Rebuild fewer games at a time.", "");
+                player_app_set_build_refusal(app, NULL, false,
+                    "The queue is full. Rebuild fewer games at a time.");
                 return false;
             }
             PlayerRebuildEntry *entry = &next->entries[next->count++];
@@ -21070,18 +21124,10 @@ void player_app_rebuild_queue_step(PlayerApp *app) {
         player_dev_log_add(app, "rebuild", "%s: %s started", entry->disc_id,
                            entry->kind == PLAYER_QUEUE_BUILD ? "build" : "rebuild");
         bool in_setup = app->active_view == VIEW_SETUP_WIZARD;
-        uint64_t previous_generation = app->build_session.session_generation;
         if (!player_app_start_package_build_view(app, index, false, NULL, entry)) {
             if (in_setup && app->active_view == VIEW_ERROR) {
                 queue->deferred_start_error = app->last_error;
                 app->active_view = VIEW_SETUP_WIZARD;
-                /* A failed spawn also marks the new session failed. Its card
-                   is already saved; don't report it again next frame. A
-                   refusal before session creation leaves the old outcome alone. */
-                const PackageBuildSession *session = &app->build_session;
-                if (session->is_failed && session->session_generation != previous_generation) {
-                    app->build_outcome_handled_generation = session->session_generation;
-                }
             }
             entry->state = PLAYER_REBUILD_PENDING;
             queue->paused = true;

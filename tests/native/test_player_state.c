@@ -9991,6 +9991,72 @@ static void test_build_queue_waits_for_own_build_check(PlayerApp *app, const cha
            "PASS\n");
 }
 
+/* #5912: the card of a build that did not start stays, is about its own game, and Try again
+   tries that game. On entry the builder of game 3 can't be started and its card is up; game 0
+   builds. The first check also covers a builder that Windows blocks: both cards are shown at the
+   same place, and only Windows can block one.
+   Failing before: the next frame put the general build card over the first card; Try again with
+   the reason still there gave false, so main.c opened the library over the new card; and the
+   refusal of game 0 named game 3, the last build's. */
+static void test_build_cards_keep_their_game(PlayerApp *app) {
+    static char report[PLAYER_ERROR_DETAILS_MAX + 4096];
+    char moved[MAX_PATH_LEN + 8];
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        if (attempt) assert(player_app_retry_from_error(app));
+        for (int frame = 0; frame < 2; ++frame) {
+            assert(!player_app_apply_build_outcome(app));
+            assert(app->active_view == VIEW_ERROR);
+            assert(strcmp(app->last_error.error_code, "SPAWN_FAILED") == 0);
+        }
+    }
+
+    /* Game 0's disc is missing: refused before a session of its own. */
+    assert(strcmp(app->build_session.disc_id, app->games[3].disc_id) == 0);
+    snprintf(moved, sizeof(moved), "%s.away", app->games[0].iso_path);
+    assert(nk_rename_utf8(app->games[0].iso_path, moved) == 0);
+    player_app_set_view(app, VIEW_LIBRARY);
+    assert(!player_app_start_package_build(app, 0));
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        if (attempt) assert(player_app_retry_from_error(app));
+        assert(app->active_view == VIEW_ERROR && app->selected_game_index == (attempt ? 0 : 3));
+        assert(strcmp(app->last_error.error_code, "PACKAGE_BUILD_REFUSED") == 0);
+        assert(strcmp(app->last_error.subject_disc_id, app->games[0].disc_id) == 0);
+        assert(strcmp(app->last_error.subject_iso_path, app->games[0].iso_path) == 0);
+        assert(strcmp(player_error_retry_label(&app->last_error), "Try again") == 0);
+        assert(player_app_format_error_report(app, "test", report, sizeof(report)) > 0);
+        assert(strstr(report, app->games[0].disc_id) != NULL);
+        assert(strstr(report, app->games[3].disc_id) == NULL);
+    }
+    /* The disc is back: Try again builds game 0. */
+    assert(nk_rename_utf8(moved, app->games[0].iso_path) == 0);
+    nk_ps_set_env("NAKAGAWA_TEST_PACKAGE_REBUILD_MODE", "running");
+    assert(player_app_retry_from_error(app));
+    assert(app->active_view == VIEW_BUILDING_PACKAGE && app->build_session.is_building);
+    assert(strcmp(app->build_session.disc_id, app->games[0].disc_id) == 0);
+    player_app_cancel_package_build(app);
+    poll_player_package_build_to_terminal(app);
+    assert(app->build_session.is_cancelled && player_app_apply_build_outcome(app));
+    nk_ps_set_env("NAKAGAWA_TEST_PACKAGE_REBUILD_MODE", "reuse");
+
+    /* A refusal about no game names none and offers no Try again. */
+    player_app_set_build_refusal(app, NULL, true, "The queue is full.");
+    assert(strcmp(app->last_error.error_code, "PACKAGE_BUILD_REFUSED") == 0);
+    assert(!app->last_error.subject_disc_id[0] && !player_error_retry_label(&app->last_error));
+
+    /* The card's game has left the library: Try again says so and starts nothing. */
+    player_app_set_build_refusal(app, &app->games[0], true, "A synthetic reason.");
+    snprintf(app->last_error.subject_disc_id, sizeof(app->last_error.subject_disc_id), "ULUS90009");
+    app->last_error.subject_iso_path[0] = '\0';
+    assert(!player_app_retry_from_error(app));
+    assert(app->active_view == VIEW_ERROR && !app->build_session.is_building);
+    assert(strcmp(app->last_error.error_code, "LIBRARY_TITLE_NOT_FOUND") == 0);
+    assert(strcmp(app->last_error.message, NK_UI_STR(ERROR_GAME_LEFT_LIBRARY)) == 0);
+    assert(player_error_retry_label(&app->last_error) == NULL);
+    player_app_error_recover(app);
+    assert(app->active_view == VIEW_LIBRARY);
+    printf("[PLAYER_STATE_TEST] a build's card stays and keeps its own game PASS\n");
+}
+
 /* Start the first game from its page or the queue with no build tools on PATH or, on
    Windows, in the data root. PATH comes back before any child starts. */
 static void start_without_build_tools(PlayerApp *app, const char *user_root, bool standalone) {
@@ -10730,6 +10796,7 @@ static void test_build_queue_tool_download(PlayerApp *app, const char *user_root
         assert(app->last_error.retry == PLAYER_ERROR_RETRY_BUILD);
         assert(strcmp(app->last_error.subject_disc_id, app->games[3].disc_id) == 0);
         assert(strcmp(app->last_error.subject_iso_path, app->games[3].iso_path) == 0);
+        test_build_cards_keep_their_game(app);
         /* A build for Android stopped the same way (its log has its own name) offers none:
            Try again would start the build for this PC. */
         assert(test_remove_tree(blocked));
@@ -17905,7 +17972,7 @@ static void test_release_install_build_starts_no_outside_python(const char *self
         assert(strstr(app->last_error.details, tools_folder));
         const char *retry = player_error_retry_label(&app->last_error);
         assert(retry && strcmp(retry, "Try again") == 0);
-        assert(!player_app_retry_from_error(app));
+        assert(player_app_retry_from_error(app)); /* and the new refusal's card stays */
         assert(app->active_view == VIEW_ERROR &&
                strcmp(app->last_error.error_code, "BUILD_TOOLS_UNCHECKED") == 0);
         assert(!app->prerequisite_job_started && !app->prerequisite_fetcher_started);
@@ -17925,7 +17992,8 @@ static void test_release_install_build_starts_no_outside_python(const char *self
     assert(strstr(app->last_error.message, "Remove build tools"));
     player_app_set_view(app, VIEW_LIBRARY);
     for (int attempt = 0; attempt < 2; ++attempt) {
-        assert(!(attempt ? player_app_retry_from_error(app) : player_app_start_package_build(app, 0)));
+        if (attempt) assert(player_app_retry_from_error(app));
+        else assert(!player_app_start_package_build(app, 0));
         assert(app->active_view == VIEW_ERROR && !app->build_session.is_building);
         assert(strcmp(app->last_error.error_code, "BUILD_TOOLS_BLOCKED") == 0);
         assert(strstr(app->last_error.details, tools_folder));
@@ -26315,6 +26383,26 @@ static void test_play_mode_texpack_settings(void) {
         assert(!player_app_launch_begin(app, 0, work));
         assert(strcmp(app->last_error.error_code, "TEXTURE_PACK_REFUSED") == 0 &&
                app->launch_without_pack[0] == '\0');
+        /* #5912: Add was answered before the pack was refused. Play without the pack keeps that
+           answer, and Replace with it; the next ordinary request has none of them. */
+        assert(player_app_retry_from_error(app));
+        assert(app->launch_without_pack[0] && !app->launch_add_build[0]);
+        for (int replace = 0; replace < 2; ++replace) {
+            player_app_request_launch(app, 0);
+            snprintf(app->launch_add_build, sizeof(app->launch_add_build), "TEST95001");
+            if (replace) snprintf(app->launch_replace_package, sizeof(app->launch_replace_package),
+                                  "TEST95001");
+            memset(work, 0, sizeof(*work));
+            assert(!player_app_launch_begin(app, 0, work));
+            assert(!app->launch_add_build[0] && !app->launch_replace_package[0]);
+            assert(player_app_retry_from_error(app));
+            assert(app->request_launch && app->launch_without_pack[0] && app->launch_add_build[0]);
+            assert((app->launch_replace_package[0] != '\0') == (replace != 0));
+            player_app_request_launch(app, 0);
+            assert(!app->launch_without_pack[0] && !app->launch_add_build[0] &&
+                   !app->launch_replace_package[0]);
+        }
+        app->request_launch = false;
         app->last_error.error_code[0] = '\0';
         free(work);
     }
@@ -30275,6 +30363,96 @@ static void memstick_stock_request_choices(const char *root, const NkGameEntry *
     free(app);
 }
 
+/* #5912: a start refused for its texture pack and for an old save folder. Both cards are
+   answered once each, in this order, and the game starts; what was chosen ends with that start.
+   Leaving a card, or a start of another game, ends the choices too.
+   Failing before: Start without these saves led back to the pack's card. */
+static void memstick_stock_two_refusals(const char *root, const NkGameEntry *game,
+                                        const NkMemstickPaths *paths, const char *own) {
+    const char sep = nk_platform_path_separator();
+    char pack[NK_MAX_PATH], ini[NK_MAX_PATH + 32];
+    PlayerApp *app = calloc(1u, sizeof(*app));
+    PlayerLaunchWork *work = calloc(1u, sizeof(*work));
+    assert(app && work);
+    nk_library_init(&app->library);
+    assert(nk_library_add_or_update(&app->library, game) == NK_OK);
+    NkGameEntry other_game = *game;
+    snprintf(other_game.disc_id, sizeof(other_game.disc_id), "TEST05555");
+    snprintf(other_game.iso_path, sizeof(other_game.iso_path), "%s%cother.iso", root, sep);
+    assert(nk_library_add_or_update(&app->library, &other_game) == NK_OK);
+    player_app_sync_library(app);
+    player_app_set_runtime_root(app, root);
+    player_app_settings_init_default(&app->settings);
+    app->settings.enhanced.library = PLAYER_PLAY_ENHANCED;
+    const int index = player_app_find_added_game(app, game);
+    const int other = player_app_find_added_game(app, &other_game);
+    assert(index >= 0 && other >= 0);
+    snprintf(pack, sizeof(pack), "%s%ctwo-refusals-pack", root, sep);
+    assert(nk_platform_mkdir_p(pack));
+    snprintf(ini, sizeof(ini), "%s%ctextures.ini", pack, sep);
+    write_text_file(ini, "[options]\nhash = quick\n");
+    assert(player_app_set_title_pack(app, index, pack));
+    assert(nk_platform_remove_tree(pack, NULL)); /* its drive is gone */
+    assert(nk_platform_mkdir_p(paths->saves));
+    write_text_file(own, "not a folder");
+
+    /* leave 0: the card is left with Back. 1: another game is started. 2: both are answered. */
+    for (int leave = 0; leave < 3; ++leave) {
+        assert(!player_app_launch_game(app, index));
+        assert(strcmp(app->last_error.error_code, "TEXTURE_PACK_REFUSED") == 0);
+        assert(player_app_retry_from_error(app));
+        assert(player_app_take_launch_request(app, false) == index);
+        assert(!player_app_launch_game(app, index));
+        assert(strcmp(app->last_error.error_code, "SAVES_NOT_MOVED") == 0);
+        assert(app->last_error.launch_choices.without_pack && !app->launch_without_pack[0]);
+        if (leave == 0) {
+            player_app_error_recover(app);
+            player_app_request_launch(app, index);
+        } else {
+            assert(player_app_retry_from_error(app));
+            assert(app->launch_without_pack[0] && app->launch_leave_out_saves[0]);
+            if (leave == 1) player_app_request_launch(app, other);
+        }
+        if (leave < 2) {
+            assert(app->request_launch && !app->launch_without_pack[0]);
+            assert(!app->launch_leave_out_key[0] && !app->launch_leave_out_saves[0]);
+            player_app_discard_launch_request(app);
+        }
+    }
+    assert(player_app_take_launch_request(app, false) == index);
+    if (!player_app_launch_game(app, index))
+        fprintf(stderr, "two refusals: %s: %s\n", app->last_error.error_code,
+                app->launch_session.last_error);
+    assert(app->is_game_running);
+    assert(nk_launch_wait(&app->launch_session, 10000) == 0);
+    nk_launch_stop(&app->launch_session);
+    app->is_game_running = false;
+    NkMemstickLayout layout;
+    assert(nk_memstick_layout_read(paths->saves, &layout, NULL, 0u) == NK_MEMSTICK_LAYOUT_OK);
+    const NkMemstickSource *source = nk_memstick_layout_find_source(&layout, game->disc_id);
+    assert(source && source->status == NK_MEMSTICK_SOURCE_LEFT_BY_CHOICE);
+    nk_memstick_layout_free(&layout);
+
+    /* The game started, so Restart game on its stop card starts it with none of the choices. */
+    player_app_set_game_stop_error(app, "RUNTIME_ERROR_EXIT", NULL, 0u, 3, 9000u, game->disc_id,
+                                   NULL);
+    assert(player_app_retry_from_error(app));
+    assert(app->request_launch && !app->launch_without_pack[0] && !app->launch_leave_out_saves[0]);
+
+    /* The next ordinary start reads the pack again. */
+    player_app_request_launch(app, index);
+    assert(!app->launch_without_pack[0] && !app->launch_leave_out_saves[0]);
+    assert(player_app_take_launch_request(app, false) == index);
+    assert(!player_app_launch_begin(app, index, work));
+    assert(strcmp(app->last_error.error_code, "TEXTURE_PACK_REFUSED") == 0);
+    assert(!work->stick_leave_out[0] && !app->last_error.launch_choices.without_pack &&
+           !app->last_error.launch_choices.leave_out_saves[0]);
+    assert(nk_platform_remove_tree(paths->saves, NULL));
+    free(work);
+    free(app);
+    puts("[PLAYER_STATE_TEST] both refusals of one start are answered once PASS");
+}
+
 static void test_memstick_stock_entry(const char *self) {
     native_test_create_root("memstick-stock-entry");
     native_test_isolate_user_data_roots();
@@ -30347,6 +30525,7 @@ static void test_memstick_stock_entry(const char *self) {
     native_test_set_env("NK_REPEAT_LAUNCH_ABORT", "");
     native_test_set_env("NK_REPEAT_LAUNCH_EXIT_CODE", "0");
     memstick_stock_request_choices(root, &game, &paths, own);
+    memstick_stock_two_refusals(root, &game, &paths, own);
     assert(nk_remove_utf8(report) == 0);
     native_test_set_env("NK_REPEAT_LAUNCH_HOLD_OPEN", "1");
 
