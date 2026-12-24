@@ -12766,6 +12766,13 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertNotIn("pick_taken what=disc", str(run["stdout"]), "the reply was not taken")
         self.assertEqual((frames[-1]["next_route"], frames[-1]["view"]), ("2", "library"),
                          "the game's page stays as it was")
+        # Back on the library, the launcher says that the disc was not added (#5909).
+        run = self.next_ui_run(
+            "library", ("WAIT_MS=500", "KEY_O", "WAIT_MS=200", "KEY_RETURN", "WAIT_MS=300",
+                        f"PICK_FILE={iso}", "WAIT_MS=200", "KEY_ESCAPE", "WAIT_MS=300"),
+            wait_background=True, library_titles=1, timeout=120.0)
+        notices = [line for line in str(run["stdout"]).splitlines() if "] library_notice frame=" in line]
+        self.assertTrue(notices and "The disc you chose wasn't added" in notices[-1], notices)
 
     def test_a_disc_pick_comes_after_the_launchers_question(self) -> None:
         """#5909: the launcher asks something while the file window is open, then the player chooses a

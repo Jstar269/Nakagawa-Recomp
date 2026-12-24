@@ -5785,7 +5785,7 @@ static void test_a_new_drop_keeps_the_waiting_files(void) {
     }
     assert(!player_app_drop_finish(app));
     assert(app->drop_count == PLAYER_DROP_QUEUE_MAX);
-    assert(strstr(app->drop_notice, "Only 16 files can wait at a time. Drop the other 2 again.") != NULL);
+    assert(strstr(app->drop_notice, "Only 16 files can wait at a time, so 2 didn't fit. Drop the rest again.") != NULL);
     assert(player_app_drop_take(app, path, sizeof(path)) && strcmp(path, "/drops/5.iso") == 0);
     drop_open_all(app);
 
