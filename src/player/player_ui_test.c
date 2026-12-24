@@ -1740,7 +1740,7 @@ void player_ui_test_prepare_app(PlayerUiTest *t, PlayerApp *app) {
     if (recording && recording[0]) {
         snprintf(app->recording_disc, sizeof(app->recording_disc), "%s", recording);
         snprintf(app->recording_path, sizeof(app->recording_path),
-                 "D:/Games/Nakagawa/data/logs/recordings/%s-20261223-120000.nkrec", recording);
+                 "/games/nakagawa/data/logs/recordings/%s-20261223-120000.nkrec", recording);
         app->recording_state = PLAYER_RECORDING_CUT_SHORT;
         app->recording_bytes = 12u * 1024u * 1024u;
     }
