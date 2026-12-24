@@ -18,13 +18,16 @@ the player UI test makes its compressed image the same way.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
 import shutil
 import struct
+import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from types import SimpleNamespace
 from typing import Callable, ClassVar
@@ -158,6 +161,30 @@ def _have_compiler() -> bool:
     return bool(os.environ.get("CC") or shutil.which("gcc") or shutil.which("cc"))
 
 
+def stop_import(image: Path, data_root: Path, blocked: Path,
+                reached: Callable[[], bool]) -> None:
+    """Kill an import of image (SIGKILL, as a crash or a power cut ends it) just before it
+    writes the record blocked, once reached says that the step before is on the disk. A pipe that
+    nobody reads stands where the record's temporary file goes, so the import cannot get
+    past it."""
+    pipe = Path(f"{blocked}.tmp")
+    pipe.parent.mkdir(parents=True, exist_ok=True)
+    os.mkfifo(pipe)
+    child = subprocess.Popen(
+        [str(disc_expand_tool.find_or_build_tool()), "import", "--data-root", str(data_root),
+         str(image)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        deadline = time.monotonic() + 60
+        while not reached():
+            if child.poll() is not None or time.monotonic() > deadline:
+                raise AssertionError(f"the import did not stop before {blocked.name}")
+            time.sleep(0.005)
+    finally:
+        child.kill()
+        child.wait()
+        pipe.unlink()
+
+
 def expanded_name_pattern(extension: str) -> str:
     """The per-title expansion's name: <DISC_ID>.<16 hex digits of the source's
     fingerprint>.<extension>.iso (src/core/nk_disc_expand.h)."""
@@ -221,6 +248,81 @@ class DiscExpandToolTests(unittest.TestCase):
                 again = disc_expand_tool.import_image(image, data_root)
                 self.assertTrue(again["reused"])
                 self.assertEqual(again["iso_path"], first["iso_path"])
+
+    def _short_and_records(self, data_root: Path, image: Path) -> tuple[Path, Path, Path]:
+        """The short name image's expansion takes under data_root, its .source and its ref."""
+        identity = hashlib.sha256(image.read_bytes()).hexdigest()
+        iso = data_root / "discs" / "TEST00042" / f"TEST00042.{identity[:16]}.cso.iso"
+        return iso, Path(f"{iso}.source"), data_root / "discs" / "expanded" / f"{identity}.ref"
+
+    def _assert_one_recorded_image(self, data_root: Path, image: Path) -> None:
+        iso, source, ref = self._short_and_records(data_root, image)
+        self.assertEqual(sorted(p.name for p in iso.parent.iterdir()), [iso.name, source.name])
+        self.assertEqual(iso.read_bytes(), self.iso)
+        self.assertEqual(source.read_text("ascii"), f"sha256:{ref.stem}\n")
+        self.assertEqual(ref.read_text("ascii"), f"TEST00042 {iso.name}\n")
+        self.assertEqual(list(ref.parent.glob("*.iso*")), [])
+
+    @unittest.skipIf(sys.platform == "win32", "the import is stopped at a POSIX named pipe")
+    def test_an_import_killed_between_its_steps_leaves_one_image(self) -> None:
+        """#5809: an import killed after the move, or after its ref, and the file added again,
+        by one import or by two at once."""
+        image = self.images["cso"]
+        for step in ("move", "ref"):
+            for adds in (1, 2):
+                with self.subTest(after=step, adds=adds):
+                    data_root = self.root / f"killed-{step}-{adds}"
+                    iso, source, ref = self._short_and_records(data_root, image)
+                    if step == "move":
+                        stop_import(image, data_root, ref, iso.exists)
+                    else:
+                        stop_import(image, data_root, source, ref.exists)
+                    self.assertTrue(iso.is_file())
+                    self.assertFalse(source.exists())
+                    self.assertEqual(ref.exists(), step == "ref")
+                    tool = str(disc_expand_tool.find_or_build_tool())
+                    running = [subprocess.Popen(
+                        [tool, "import", "--data-root", str(data_root), str(image)],
+                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+                        for _ in range(adds)]
+                    output = [child.communicate(timeout=60)[0] for child in running]
+                    self.assertIn(0, [child.returncode for child in running], output)
+                    for child, text in zip(running, output, strict=True):
+                        if child.returncode != 0:
+                            self.assertIn("DISC_IMAGE_IMPORT_BUSY", text)
+                    self._assert_one_recorded_image(data_root, image)
+                    self.assertTrue(disc_expand_tool.import_image(image, data_root)["reused"])
+
+    def test_an_image_without_a_record_is_replaced_only_when_it_is_this_files(self) -> None:
+        """#5809: the state a stopped import leaves, made by hand, and images under the same
+        name that are not this file's expansion: one other byte, the last one, or cut short."""
+        image = self.images["cso"]
+        for with_ref in (False, True):
+            with self.subTest(own_image=True, with_ref=with_ref):
+                data_root = self.root / f"unrecorded-own-{with_ref}"
+                iso, source, ref = self._short_and_records(data_root, image)
+                disc_expand_tool.import_image(image, data_root)
+                source.unlink()
+                if not with_ref:
+                    ref.unlink()
+                again = disc_expand_tool.import_image(image, data_root)
+                self.assertEqual(Path(again["iso_path"]), iso)
+                self._assert_one_recorded_image(data_root, image)
+        strangers = {"last-byte": self.iso[:-1] + bytes([self.iso[-1] ^ 1]),
+                     "short": self.iso[:-SECTOR], "empty": b""}
+        for name, stranger in strangers.items():
+            with self.subTest(stranger=name):
+                data_root = self.root / f"unrecorded-{name}"
+                iso, source, ref = self._short_and_records(data_root, image)
+                iso.parent.mkdir(parents=True)
+                iso.write_bytes(stranger)
+                added = Path(disc_expand_tool.import_image(image, data_root)["iso_path"])
+                self.assertEqual(added.name, f"TEST00042.{ref.stem}.cso.iso")
+                self.assertEqual(added.read_bytes(), self.iso)
+                self.assertEqual(iso.read_bytes(), stranger)
+                self.assertFalse(source.exists())
+                self.assertTrue(disc_expand_tool.import_image(image, data_root)["reused"])
+                self.assertEqual(iso.read_bytes(), stranger)
 
     def test_iso_inspect_reads_each_format_as_its_iso(self) -> None:
         plain = inspect_iso(self.iso_path)
@@ -594,6 +696,50 @@ class PrototypeExpansionFollowsItsEntryKeyTests(unittest.TestCase):
             root, iso, "DISC_IMAGE_WRITE_FAILED",
             lambda: disc_expand_tool.import_image(self.image, root))
         self.assertFalse(long_name.exists(), "nothing is left at the name it was moved to")
+
+    @unittest.skipIf(sys.platform == "win32", "the import is stopped at a POSIX named pipe")
+    def test_a_move_killed_between_its_steps_leaves_one_image(self) -> None:
+        """#5809: the move to the entry's folder killed after the image moved, or after its
+        ref, and the file added again."""
+        for step in ("move", "ref"):
+            with self.subTest(after=step):
+                root, iso, first = self._expanded_under_v2(f"move-killed-{step}")
+                expanded = iso.read_bytes()
+                target = self._destination(root, iso)
+                source = Path(f"{target}.source")
+                ref = root / "discs" / "expanded" / f"{first['identity']}.ref"
+                if step == "move":
+                    stop_import(self.image, root, ref, target.exists)
+                else:
+                    moved_ref = f"{self.v1_key} {target.name}\n"
+                    stop_import(self.image, root, source,
+                                lambda ref=ref, want=moved_ref: ref.read_text("ascii") == want)
+                self.assertFalse(iso.exists())
+                self.assertFalse(source.exists())
+                again = disc_expand_tool.import_image(self.image, root)
+                self.assertEqual(Path(str(again["iso_path"])), target)
+                self.assertEqual(sorted((root / "discs").rglob("*.iso")), [target])
+                self.assertEqual(target.read_bytes(), expanded)
+                self.assertEqual(source.read_text("ascii"), f"sha256:{first['identity']}\n")
+                self.assertEqual(ref.read_text("ascii"), f"{self.v1_key} {target.name}\n")
+                self.assertTrue(disc_expand_tool.import_image(self.image, root)["reused"])
+
+    def test_a_move_replaces_an_unrecorded_image_only_when_it_is_the_same(self) -> None:
+        """#5809: an image without a record under the name the move takes."""
+        for same in (True, False):
+            with self.subTest(same=same):
+                root, iso, first = self._expanded_under_v2(f"move-unrecorded-{same}")
+                expanded = iso.read_bytes()
+                there = expanded if same else expanded[:-1] + bytes([expanded[-1] ^ 1])
+                short = self._destination(root, iso)
+                short.parent.mkdir(parents=True)
+                short.write_bytes(there)
+                moved = disc_expand_tool.import_image(self.image, root)
+                target = short if same else self._destination(root, iso, str(first["identity"]))
+                self.assertEqual((Path(str(moved["iso_path"])), moved["reused"]), (target, True))
+                self.assertEqual(target.read_bytes(), expanded)
+                self.assertEqual(short.read_bytes(), there)
+                self.assertEqual(sorted((root / "discs").rglob("*.iso")), sorted({short, target}))
 
     def test_an_old_folder_that_holds_another_file_is_left_alone(self) -> None:
         """Review S2 of PR #2855: the folder the expansion leaves is removed only when it
