@@ -5732,7 +5732,9 @@ class NativePlayerUiTests(unittest.TestCase):
              "KEY_DOWN", "KEY_RETURN", "WAIT_MS=300",     # Server: the picker
              "KEY_DOWN", "KEY_RETURN", "WAIT_MS=100",     # its second row: that server's card
              "KEY_LEFT", "KEY_RETURN", "WAIT_MS=100",     # TURN ON for it
-             "KEY_DOWN", "KEY_DOWN", "KEY_RETURN", "WAIT_MS=100",   # Port offset's editor
+             # Play with PSP and PPSSPP players, on by default: off (#4952).
+             "KEY_DOWN", "KEY_DOWN", "KEY_RETURN", "WAIT_MS=100",
+             "KEY_DOWN", "KEY_RETURN", "WAIT_MS=100",     # Port offset's editor
              "TEXT=99999", "KEY_RETURN", "WAIT_MS=100",   # five digits, above 65535: refused
              "KEY_ESCAPE", "WAIT_MS=100",
              "KEY_RETURN", "WAIT_MS=100",
@@ -5763,6 +5765,10 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual(settings.get("online_play_server"), "relay.arenaanywhere.site")
         self.assertEqual(settings.get("online_play_consent"), "relay.arenaanywhere.site")
         self.assertEqual(settings.get("online_play_port_offset"), 12345)
+        self.assertIs(settings.get("multiplayer_cross_play"), False)
+        nav_settings = nav["settings"]
+        assert isinstance(nav_settings, dict)
+        self.assertIsNot(nav_settings.get("multiplayer_cross_play"), False)
         self.assertEqual(settings.get("network_mode"), "offline")
         trail = self.focus_trail(run)
         self.assertEqual(trail[-1], focus["online_play_port"],
