@@ -304,7 +304,9 @@ UNDEFINED-layout image and published a PPM under a `.png` name. It is gone. In i
   VSync-on video recording repeats the previous picture at that VBLANK. Two kinds of present
   still wait: a frame an armed file or evidence capture is waiting for (the picture probe is not
   one), and every present in a deterministic-clock or turbo run (`SR_DETERMINISTIC_CLOCK=1`,
-  `SR_NOVBPACE=1`), which has no real-time clock to protect and keeps every frame. `fbcap-selftest` covers the presenter-neutral service itself
+  `SR_NOVBPACE=1`), which has no real-time clock to protect and keeps every frame. `vkQueuePresentKHR` itself has no
+  no-wait form, so smooth motion makes no in-between and no held present while `sdl3vk_present_backlog` counts two
+  or more unfinished present submissions (contract section 10.6). `fbcap-selftest` covers the presenter-neutral service itself
   without a GPU.
 
 ## Widescreen Fill wings (#1881)

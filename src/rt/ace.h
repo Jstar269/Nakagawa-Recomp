@@ -618,6 +618,12 @@ uint64_t ace_pace_held_shown(AcePace *p);
  * to be shown after the newer ones. */
 void ace_pace_held_missed(AcePace *p, int retry);
 
+/* A flip while smooth motion has stepped aside (AceStep) and no frame is held: its present shows
+ * the frame as it comes, as with smooth motion off, and the pass keeps no copy. The frame still
+ * counts, so the first frame after the pause is not paired with one from before it
+ * (ace_pace_take makes it KEEP, counted in `unpaired`). */
+void ace_pace_aside(AcePace *p, int new_frame, uint64_t now_ns);
+
 typedef enum {
     ACE_PRESENT_REAL = 0,  /* the flip's own frame */
     ACE_PRESENT_BETWEEN,   /* an in-between */
@@ -675,6 +681,87 @@ void ace_smooth_flip_busy(void);
 void ace_smooth_note_present(AcePresentKind kind, uint64_t now_ns);
 void ace_pace_stats(AcePaceStats *out);
 void ace_pace_stats_add(AcePaceStats *s, AcePresentKind kind, uint64_t now_ns);
+
+/* ---- smooth motion: stepping aside when the device cannot keep up ---------------------------- */
+
+/* An in-between is extra work for the graphics chip, and the held present after it is one more for
+ * the display. A device that has no room for them shows fewer pictures than it would without, and
+ * a present that blocks holds up the thread that also makes the sound (#5721). This rule watches
+ * for that and makes fewer in-betweens, at last none, then tries again after a pause.
+ *
+ * It is arithmetic on what it is told and reads no clock. Time is cut into slices of a quarter
+ * second. A slice is slow when an eighth or more of its real frames had trouble: never shown,
+ * shown more than ACE_STEP_LATE_NS after their in-between, or their in-between dropped because
+ * the graphics chip was behind. It is dear when its in-betweens took the graphics chip more than
+ * their share each: half of the time between two presented pictures, since the game's own
+ * drawing needs the rest. Three slow or three dear slices of the newest four are too many. So a
+ * steady shortage is answered in about a second, and one hitch of up to a slice, which spoils two
+ * slices at most, never is.
+ *
+ * Each step down halves the in-betweens between two real frames, so the one of smooth=x2 becomes
+ * none. The pause before the next try starts at ACE_STEP_PAUSE_NS and doubles up to
+ * ACE_STEP_PAUSE_MAX_NS. It starts over once a try has lasted a minute and as long as the pause
+ * before it. */
+#define ACE_STEP_SLICE_NS 250000000ull
+#define ACE_STEP_SLICES 4u
+#define ACE_STEP_BAD_SLICES 3u
+#define ACE_STEP_MIN_FRAMES 4u          /* a slice with fewer real frames is not judged */
+#define ACE_STEP_LATE_NS 25025000ull    /* one and a half VBLANKs; a held frame is due after one */
+#define ACE_STEP_PAUSE_NS 10000000000ull
+#define ACE_STEP_PAUSE_MAX_NS 640000000000ull
+#define ACE_STEP_SETTLED_NS 60000000000ull
+typedef enum { ACE_STEP_NONE = 0, ACE_STEP_SLOW, ACE_STEP_DEAR, ACE_STEP_WHYS } AceStepWhy;
+
+typedef struct {
+    uint32_t full;          /* in-betweens between two real frames when nothing is wrong */
+    uint32_t now;           /* how many may be made; 0: smooth motion has stepped aside */
+    uint64_t pair_ns;       /* the time between two real frames */
+    int open;               /* a slice is running */
+    uint64_t slice_ns;      /* when it began */
+    uint32_t frames, trouble;
+    uint64_t cost_ns;
+    uint32_t costs;
+    uint32_t slow, dear;    /* one bit for each of the newest slices, the newest lowest */
+    uint64_t pause_ns;      /* the latest pause, 0 before the first */
+    uint64_t retry_ns;      /* when to try more again, while now < full */
+    uint64_t since_ns;      /* when the present number was first tried */
+    int started;
+    uint64_t steps[ACE_STEP_WHYS]; /* steps down, by reason */
+} AceStep;
+
+void ace_step_reset(AceStep *s, uint32_t full, uint64_t pair_ns);
+/* A new real frame was flipped at now_ns; `trouble` real frames were found lost, late or without
+ * their in-between since the last call. Returns the reason for a step down, ACE_STEP_NONE
+ * otherwise; `now` holds the number after a step down or a new try. */
+AceStepWhy ace_step_frame(AceStep *s, uint64_t now_ns, uint32_t trouble);
+/* An in-between took the graphics chip `ns`. */
+void ace_step_cost(AceStep *s, uint64_t ns);
+/* The frames that come next say nothing about the ones before (another frame rate, a pause, fast
+ * forward): the open slice and the ones kept are dropped. The pause goes on. */
+void ace_step_break(AceStep *s);
+/* What an in-between may take now. */
+uint64_t ace_step_share_ns(const AceStep *s);
+
+/* The run's rule. It judges only while the scheduler paces the guest to real time and the title
+ * holds 30, so a deterministic-clock run keeps every in-between whatever the host's speed. */
+/* The flip's in-between was dropped: the graphics chip had not finished the presents before. */
+void ace_smooth_note_dropped(void);
+/* The graphics time of an in-between that reached the screen. */
+void ace_smooth_note_cost(uint64_t gpu_ns);
+/* The host time one present of an in-between or a held frame took from its show pass to its end:
+ * recording, submission and vkQueuePresentKHR, on the thread that runs the game. */
+void ace_smooth_note_present_time(uint64_t host_ns);
+/* 1 once in a run, after smooth motion first stepped aside: the player is told then. */
+int ace_smooth_aside_notice(void);
+typedef struct {
+    uint64_t steps[ACE_STEP_WHYS];
+    uint64_t dropped;
+    uint64_t cost_count, cost_sum_ns, cost_max_ns;
+    uint64_t present_count, present_sum_ns, present_max_ns;
+    uint64_t aside_ns;      /* with no in-betweens, up to the newest flip */
+    int aside;              /* now */
+} AceStepStats;
+void ace_step_stats(AceStepStats *out);
 
 /* ---- smooth motion: what an in-between moved ------------------------------------------------- */
 

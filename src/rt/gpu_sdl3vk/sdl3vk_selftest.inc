@@ -5132,6 +5132,16 @@ static int sdl3vk_present_pacing_selftest(void) {
     const int cursor_before = s_frame_cursor;
     const uint64_t slot_busy_before = s_present_busy_slot;
     const int pending_result = sdl3vk_present_rgba(px);
+    /* Every slot reads unfinished; runs that may wait for the display report no backlog. */
+    const int backlog = sdl3vk_present_backlog();
+    sdl3vk_set_present_nowait(0);
+    const int backlog_waiting = sdl3vk_present_backlog();
+    sdl3vk_set_present_nowait(1);
+    if (backlog != PRESENT_FRAMES || backlog_waiting != 0) {
+        fprintf(stderr, "pacing: with every slot pending the backlog read %d, and %d with no-wait off (want %d "
+                        "and 0)\n", backlog, backlog_waiting, PRESENT_FRAMES);
+        ok = 0;
+    }
     const int slot_acquires = s_pace_test_acquires - acquires_before;
     const int slot_cursor = s_frame_cursor;
     const uint64_t slot_counted = s_present_busy_slot - slot_busy_before;
@@ -5245,6 +5255,12 @@ static int sdl3vk_present_completed_selftest(void) {
     sdl3vk_set_present_nowait(0);
     /* Every fence waited: the count is the newest submission. */
     const int all = wait_all_present_frames();
+    sdl3vk_set_present_nowait(1);
+    if (sdl3vk_present_backlog() != 0) {
+        fprintf(stderr, "show done: every fence waited, and a backlog of %d\n", sdl3vk_present_backlog());
+        ok = 0;
+    }
+    sdl3vk_set_present_nowait(0);
     if (pending != SDL3VK_PRESENT_DISPLAY_BUSY || s_done_test_calls != calls_before ||
         completed_pending != completed_before || !all ||
         sdl3vk_present_completed() != s_present_submitted) {

@@ -574,6 +574,18 @@ static int poll_present_frame(PresentFrame *f) {
     return wait_present_frame(f) ? 1 : -1;
 }
 
+int sdl3vk_present_backlog(void) {
+    int n = 0;
+    if (!s_present_nowait || !s_dev || s_renderer_terminal) return 0;
+    for (int i = 0; i < PRESENT_FRAMES; i++) {
+        if (!s_frame[i].submitted) continue;
+        const VkResult r = s_fence_status_fn ? s_fence_status_fn(s_dev, s_frame[i].fence)
+                                             : vkGetFenceStatus(s_dev, s_frame[i].fence);
+        n += r == VK_NOT_READY;
+    }
+    return n;
+}
+
 static int wait_all_present_frames(void) {
     for(int i=0;i<PRESENT_FRAMES;i++)if(!wait_present_frame(&s_frame[i]))return 0;
     return 1;

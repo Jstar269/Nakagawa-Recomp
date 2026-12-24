@@ -566,6 +566,11 @@ static int memory_notice_dismiss(MemoryNotice *n) {
 static AcePresentKind s_ace_present_kind;
 static AceShow s_ace_show_pending;     /* what the show pass showed, until its present ends */
 static uint64_t s_ace_between_serial;  /* the in-between it showed, for its measurement */
+static uint64_t s_ace_show_ns;         /* when the show pass ran */
+/* Smooth motion's own work steps back while this many earlier presents are unfinished on the GPU:
+ * more of it would only queue behind them, and a full queue blocks the thread that runs the game
+ * and feeds the sound (#5721). */
+#define GUI_ACE_BACKLOG 2
 static AceMotionQueue s_ace_motion_queue;
 /* Software keys are part of a real picture. The next upload reuses its
  * map, so keep a copy with the frame that smooth motion holds. */
@@ -583,10 +588,12 @@ static void gui_ace_collect_motion(void) {
     uint64_t serial;
     while ((serial = ace_motion_queue_due(&s_ace_motion_queue, sdl3vk_present_completed())) != 0u) {
         AceSmoothMotion m;
-        if (ace_smooth_motion(s_ace_smooth, serial, &m))
+        if (ace_smooth_motion(s_ace_smooth, serial, &m)) {
             ace_smooth_note_motion(m.moving, m.eq_old, m.eq_new, m.sum_old, m.sum_new, m.novel);
-        else
+            if (m.gpu_ns) ace_smooth_note_cost(m.gpu_ns);
+        } else {
             ace_smooth_note_motion_unread();
+        }
     }
 }
 
@@ -594,6 +601,7 @@ static void *gui_ace_show_pass(void *cmd, void *src, int *w, int *h, const OskHi
     VkCommandBuffer vk_cmd = (VkCommandBuffer)cmd;
     s_ace_present_kind = ACE_PRESENT_REAL;
     s_ace_show_pending = ACE_SHOW_REAL;
+    s_ace_show_ns = SDL_GetTicksNS();
     gui_ace_collect_motion();
     /* What the pass changes is kept until its present ends: undone if it is never submitted. */
     ace_smooth_begin(s_ace_smooth);
@@ -615,6 +623,11 @@ static void *gui_ace_show_pass(void *cmd, void *src, int *w, int *h, const OskHi
     if (*keyboard && show != ACE_SHOW_OWED) {
         ace_smooth_untake();
         return NULL;
+    }
+    /* No room for an in-between now: the real frame is shown at its flip, and nothing is held. */
+    if (show == ACE_SHOW_BETWEEN && sdl3vk_present_backlog() >= GUI_ACE_BACKLOG) {
+        show = ACE_SHOW_KEEP;
+        ace_smooth_note_dropped();
     }
     VkImage between = VK_NULL_HANDLE;
     if (show != ACE_SHOW_REAL) {
@@ -668,6 +681,8 @@ static void *gui_ace_show_pass(void *cmd, void *src, int *w, int *h, const OskHi
 static void gui_ace_show_done(int result, uint64_t submission) {
     const AceShow shown = s_ace_show_pending;
     s_ace_show_pending = ACE_SHOW_REAL;
+    if (submission && s_ace_present_kind != ACE_PRESENT_REAL)
+        ace_smooth_note_present_time(SDL_GetTicksNS() - s_ace_show_ns);
     if (!submission) {
         ace_smooth_discard(s_ace_smooth);
         ace_smooth_untake();
@@ -708,6 +723,8 @@ static void gui_ace_presented(int accepted, int display_busy) {
         if (s_ace_smooth && s_ace_present_kind == ACE_PRESENT_BETWEEN) sr_videorec_frame_keep();
     }
     if (display_busy) ace_smooth_flip_busy();
+    if (ace_smooth_aside_notice())
+        gui_toast("Smooth motion is off for now", "This device can't keep up with it. It will be tried again later.");
 }
 
 /* ---- what the GPU GE renderer hands to the software renderer (#2151) -------------------------
@@ -3045,6 +3062,12 @@ void gui_ace_vblank(uint32_t vcount) {
     if (sr_osk_overlay_active()) gui_claim_keyboard();
     if (!s_ace_smooth || s_quit_requested || !s_on || !s_sdl3 || s_offscreen ||
         sr_capture_is_armed()) return;
+    /* The one present smooth motion adds. With the GPU behind it would block here: the frame stays
+     * owed, as when the display is busy, and the next flip shows it if no VBLANK does. */
+    if (sdl3vk_present_backlog() >= GUI_ACE_BACKLOG) {
+        ace_smooth_held_missed(1);
+        return;
+    }
     gui_host_toast_poll(); /* the toast's message and badge, outside the UI pass */
     int result = sdl3vk_present_held();
     sync_sdl_input();
@@ -4980,6 +5003,9 @@ uint64_t ace_smooth_between_serial(const AceBetween *s) { (void)s; return s_stub
 const AceSmoothAux *ace_hud_take(VkImage src) { (void)src; return NULL; }
 void ace_hud_stats(AceSmoothAuxStats *out) { (void)out; }
 uint64_t sdl3vk_present_completed(void) { return s_stub_smooth.completed; }
+/* The GPU's backlog at the present's VBLANK, when a run sets one. */
+static int (*s_stub_backlog_at)(uint32_t v);
+int sdl3vk_present_backlog(void) { return s_stub_backlog_at && s_busy ? s_stub_backlog_at(s_busy->vcount) : 0; }
 void sr_videorec_frame_keep(void) { if (s_busy) s_busy->keeps++; }
 
 /* A record read before the presenter saw its submission finish may be torn: that fails the test.
@@ -5127,6 +5153,7 @@ static void busy_run_cadence(BusyRun *r, int reflip, const BusyCadence *c, int (
     uint32_t v = 0;
     for (int n = 0; n < BUSY_FRAMES; n++) {
         busy_set_vcount(r, c, v);
+        if (s_stub_backlog_at) ace_note_display_vblank(1, 1);
         if (c->flip_after) gui_ace_vblank(v);
         ace_note_target_draw(BUSY_FB);
         (void)ace_flip(BUSY_FB, 512u * 272u * 4u, v, now);
@@ -5141,6 +5168,7 @@ static void busy_run_cadence(BusyRun *r, int reflip, const BusyCadence *c, int (
         const uint32_t next = n + 1 < BUSY_FRAMES ? c->gap[n + 1] : 2u;
         for (uint32_t k = 1; k < next; k++) {
             busy_set_vcount(r, c, v);
+            if (s_stub_backlog_at) ace_note_display_vblank(1, 1);
             if (reflip && k == 1) {
                 (void)ace_flip(BUSY_FB, 512u * 272u * 4u, v, now);
                 if (present_slot_due_at(now)) busy_flip(n);
@@ -5162,6 +5190,8 @@ static void busy_run(BusyRun *r, int reflip, int (*busy_at)(uint32_t), uint32_t 
 }
 
 static int busy_never(uint32_t v) { (void)v; return 0; }
+static int backlog_one_held(uint32_t v) { return v == 401u ? 2 : 1; }    /* frame 200's held present */
+static int backlog_from_300(uint32_t v) { return v >= 300u ? 2 : 1; }
 static int busy_one_held(uint32_t v) { return v == 401u; }          /* frame 200's held present */
 static int busy_keyboard_held(uint32_t v) { return v == 401u || v == 403u || v == 405u; }
 static int busy_every_odd(uint32_t v) { return v >= 301u && (v & 1u); }
@@ -5646,6 +5676,46 @@ static void cadence_returns_to_30(void) {
             busy_check_motion(&r, 0u);
         }
     }
+}
+
+/* A graphics chip that falls behind (#5721), in a run paced to real time. */
+static void selftest_smooth_steps_aside(void) {
+    BusyRun r;
+    AcePaceStats st;
+    AceStepStats step;
+    char head[GUI_TOAST_HEAD_MAX], text[GUI_TOAST_TEXT_MAX];
+    while (gui_toast_take(head, sizeof head, text, sizeof text)) {}
+    for (int reflip = 0; reflip <= 1; reflip++) {
+        /* Behind at one held present: no present is made, frame 200 stays owed, and the next flip
+         * shows it, as when the display is busy. A re-flip is the title's own present and goes on. */
+        s_stub_backlog_at = backlog_one_held;
+        busy_run(&r, reflip, busy_never, BUSY_NO_FAIL, 0, 0u);
+        ace_pace_stats(&st);
+        ace_step_stats(&step);
+        assert(busy_count(r.real, 0, BUSY_FRAMES) == BUSY_FRAMES && r.order_ok && st.superseded == 0u);
+        assert(r.real_at[200] == (reflip ? 401u : 402u) && st.busy == (reflip ? 0u : 1u));
+        assert(!step.aside && !step.dropped && !gui_toast_take(head, sizeof head, text, sizeof text));
+        assert(step.present_count >= (uint64_t)busy_sum(r.between));
+
+        /* Behind from frame 150 on: no in-between is made, each frame is shown at its own flip, and
+         * within a second or so smooth motion steps aside, once, and tells the player. */
+        s_stub_backlog_at = backlog_from_300;
+        busy_run(&r, reflip, busy_never, BUSY_NO_FAIL, 0, 0u);
+        ace_pace_stats(&st);
+        ace_step_stats(&step);
+        assert(busy_count(r.real, 0, BUSY_FRAMES) == BUSY_FRAMES && r.order_ok && st.superseded == 0u);
+        assert(r.between[149] && !busy_count(r.between, 150, BUSY_FRAMES) && r.gaps == 0);
+        for (int n = 150; n < BUSY_FRAMES; n++) assert(r.real_at[n] == 2u * (uint32_t)n);
+        assert(step.aside && step.steps[ACE_STEP_SLOW] == 1u && step.dropped >= 20u && step.dropped <= 40u);
+        /* The pass kept no copy of the frames after that. */
+        assert(s_stub_smooth.newest < 150 + 40);
+        assert(gui_toast_take(head, sizeof head, text, sizeof text));
+        assert(strcmp(head, "Smooth motion is off for now") == 0);
+        assert(!gui_toast_take(head, sizeof head, text, sizeof text));
+        busy_check_motion(&r, 0u);
+    }
+    s_stub_backlog_at = NULL;
+    g_ace_on = 0;
 }
 
 static void selftest_consecutive_flips_are_not_held(void) {
@@ -7017,6 +7087,7 @@ int main(int argc, char **argv) {
     selftest_stick_dead_zone_from_profile();
     selftest_busy_display_keeps_real_frames();
     selftest_consecutive_flips_are_not_held();
+    selftest_smooth_steps_aside();
     selftest_render_fallback_rule(argc, argv);
     selftest_render_path_features();
     selftest_render_fallback_line();

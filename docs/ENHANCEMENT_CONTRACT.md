@@ -1263,6 +1263,27 @@ below). The code is `src/rt/gpu_sdl3vk/ace_smooth.c`, its shaders and the pure p
   window closes, or when the renderer can present nothing any more. `presents.busy` counts the held presents the
   display could not take or that failed and were tried again, and `presents.superseded` every held frame that never
   reached the screen.
+- **An extra picture never queues behind a busy graphics chip** (#5721). While the guest is paced to real time, the
+  show pass asks how many earlier presents the GPU has not finished (`sdl3vk_present_backlog`, a fence status read
+  that never waits). One is usual. With two, the flip shows its real frame at once, with no in-between and nothing
+  held, counted in `smooth_motion.dropped`. A held frame's own VBLANK then makes no present, and the frame stays owed
+  as above. This matters for the sound too: every present runs on the thread that runs the game, and a
+  `vkQueuePresentKHR` that blocks there keeps the game from handing over its next block of sound. What is left is the
+  flip's own present, which a run without smooth motion makes as well.
+- **It steps aside when the device can't keep up** (#5721; `AceStep` in `src/rt/ace.c`). The rule is arithmetic on
+  what it is told, in slices of a quarter second, and judges only steady 30 FPS stretches of a run paced to real time.
+  A slice is *slow* when an eighth or more of its real frames never reached the screen, reached it more than one and a
+  half VBLANKs after their in-between, or had their in-between dropped as above. A slice *costs* too much when its
+  in-betweens took the graphics chip more than 8.3 ms each on average: half of a refresh, since the game's own drawing
+  needs the rest. Three such slices of the newest four, for the same reason, and no in-betweens are made. So a steady
+  shortage is answered in about a second, and one hitch of up to a quarter second never is.
+  - While aside, each frame is shown at its flip and the pass copies nothing, as with the feature off. A frame held or
+    owed at that moment is still shown first. On a display that takes no present but the flips', each flip then goes on
+    showing the frame before its own.
+  - It tries again after 10 seconds. Each further pause is twice as long, up to 640 seconds, and starts over at 10 once
+    a try has lasted a minute and as long as the pause before it. The first frame of a try has no partner, so it is shown
+    as it is and counted in `presents.unpaired`.
+  - The player is told once a run, in the toast. The log has an `ACE_SMOOTH:` line for each step and each try.
 - **Only consecutive frames.** An in-between is made of a frame and the one flipped just before it. When that one
   never reached a present (the presenter's slot rule dropped its flip on a busy PC, or the present failed; one
   that failed before its submission has the pass's record of that frame undone, since its commands never ran), the
@@ -1286,7 +1307,7 @@ below). The code is `src/rt/gpu_sdl3vk/ace_smooth.c`, its shaders and the pure p
   frames where not holding it would give up one.
 - **Never off without saying so, and never more than it moved.** The setting's description says it smooths
   steady 30 FPS scenes only where it can follow the motion. With the speed readout on, its text ends with
-  `SMOOTH n`, or with `SMOOTH OFF` for a second in which no in-between was shown: another frame rate, a PC that
+  `SMOOTH n`, or with `SMOOTH OFF` for a second in which no in-between was shown: another frame rate, a device that
   cannot keep up, or no Vulkan device for it. `n` counts what moved, not what was presented: the real pictures
   that reached the screen in that second (the held frames and any new frame shown as it is; a present the
   presenter dropped is not counted), plus each in-between by its measured weight (next item). A scene whose
@@ -1307,6 +1328,13 @@ below). The code is `src/rt/gpu_sdl3vk/ace_smooth.c`, its shaders and the pure p
   few of a run are not read. A device that cannot build the measure pass has no smooth motion for the run, and the
   report says it is unavailable. The report's `smooth_motion` block holds the run's totals (`measured`,
   `unread`, `moving_px`, `old_px`, `new_px`, `novel_px`), the pooled `phase` and the mean `weight`.
+- **What an in-between costs.** Two timestamps around the search, the compose and the measure give each in-between's
+  graphics time, read with its measurement and never waited for. The copy of the frame before them is not counted. The
+  `smooth_motion` block holds `gpu_ms` (`count`, `mean`, `max`; absent on a queue without timestamps) and `present_ms`:
+  the host time of the in-between and held presents, from the show pass to the present's end, `vkQueuePresentKHR`
+  included. It also holds `dropped` and `stepped_aside`: the steps by reason (`slow`, `cost`), the `seconds` without
+  in-betweens, and for the `first` eight steps when they came (`at_s`), why, how many in-betweens between two frames
+  were `left`, and the pause (`pause_s`).
 - **Recording.** A run recording (`SR_VIDEOREC_DIR`) holds what the window shows, in-betweens included: the recorder
   keeps each in-between for its own VBLANK and writes the held real frame at the next one. Its `frames.csv` and
   `logic.srt` still count only the game's own flips.

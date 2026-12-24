@@ -1565,7 +1565,9 @@ W_DESTROY(DestroyBuffer, VkBuffer)
 W_DESTROY(DestroySampler, VkSampler)
 W_DESTROY(DestroyDescriptorSetLayout, VkDescriptorSetLayout)
 W_DESTROY(DestroyDescriptorPool, VkDescriptorPool)
+W_CREATE(CreateQueryPool, VkQueryPoolCreateInfo, VkQueryPool)
 W_DESTROY(DestroyPipelineLayout, VkPipelineLayout)
+W_DESTROY(DestroyQueryPool, VkQueryPool)
 #undef W_CREATE
 #undef W_DESTROY
 
@@ -1617,7 +1619,8 @@ static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL w_GetDeviceProcAddr(VkDevice d, 
         W_ENTRY(CreatePipelineLayout), W_ENTRY(DestroyImage), W_ENTRY(FreeMemory),
         W_ENTRY(DestroyImageView), W_ENTRY(DestroyBuffer), W_ENTRY(DestroySampler),
         W_ENTRY(DestroyDescriptorSetLayout), W_ENTRY(DestroyDescriptorPool),
-        W_ENTRY(DestroyPipelineLayout), W_ENTRY(DeviceWaitIdle),
+        W_ENTRY(DestroyPipelineLayout), W_ENTRY(DeviceWaitIdle), W_ENTRY(CreateQueryPool),
+        W_ENTRY(DestroyQueryPool),
 #undef W_ENTRY
     };
     for (size_t i = 0; i < sizeof(k_wrapped) / sizeof(k_wrapped[0]); i++)
@@ -1675,6 +1678,57 @@ static void cell_failed_create(void) {
     w_reset();
     DestroyImage(g.device, src.image, NULL);
     FreeMemory(g.device, src.memory, NULL);
+}
+
+/* times: every in-between of the ring has its graphics time on a queue with timestamps. A pass whose
+ * query pool cannot be made (the last thing ace_smooth_create makes) still makes in-betweens, the
+ * same bytes, and their measure says 0: not timed. */
+static void cell_times(void) {
+    const int w = 480, h = 272;
+    VkQueueFamilyProperties qf[16];
+    uint32_t nq = 16;
+    ((PFN_vkGetPhysicalDeviceQueueFamilyProperties)g.gipa(g.instance, "vkGetPhysicalDeviceQueueFamilyProperties"))(
+        g.physical, &nq, qf);
+    const int has_times = g.family < nq && qf[g.family].timestampValidBits != 0u;
+    static uint32_t timed[480 * 272];
+    w_reset();
+    for (int fail = 0; fail < 2; fail++) {
+        Source src;
+        memset(&src, 0, sizeof(src));
+        const int last = w_.creates;
+        w_reset();
+        w_.fault_at = fail ? last : 0;
+        char error[160] = "";
+        AceBetween *s = smooth_wrapped(error, sizeof(error));
+        CHECK(s != NULL, "times: create failed: %s", error);
+        if (!s || !source_make(&src, w, h)) { CHECK(0, "times setup failed"); ace_smooth_destroy(s); return; }
+        const int made = w_.creates;
+        paint(w, h, 1, 0, 200, 1);
+        source_fill(&src, w, h, 1);
+        (void)feed(s, &src, w, h, 1);
+        VkImage mid = VK_NULL_HANDLE;
+        for (int i = 0; i < ACE_SMOOTH_MOTION_RING + 2; i++) {
+            paint(w, h, 1, 0, i & 1 ? 200 : 216, 1);
+            source_fill(&src, w, h, 0);
+            mid = feed(s, &src, w, h, 1);
+            AceSmoothMotion m;
+            memset(&m, 0xFF, sizeof(m));
+            const int read = mid && ace_smooth_motion(s, (uint64_t)i + 1u, &m);
+            CHECK(read && (fail || !has_times ? m.gpu_ns == 0u : m.gpu_ns > 0u && m.gpu_ns < 10000000000ull),
+                  "times%s: in-between %d: read %d, %llu ns", fail ? " (no query pool)" : "", i + 1, read,
+                  (unsigned long long)m.gpu_ns);
+        }
+        image_read(mid, w, h);
+        if (!fail) memcpy(timed, g.map, sizeof(timed));
+        else CHECK(memcmp(timed, g.map, sizeof(timed)) == 0, "times: the timestamps changed the in-between");
+        DeviceWaitIdle(g.device);
+        ace_smooth_destroy(s);
+        DestroyImage(g.device, src.image, NULL);
+        FreeMemory(g.device, src.memory, NULL);
+        CHECK(w_.poison_destroyed == 0, "times: an undefined query pool was destroyed");
+        w_.creates = made;
+    }
+    w_reset();
 }
 
 /* pool-sizes: a set takes a descriptor for every binding of its layout, written or not, so the pool
@@ -1770,6 +1824,7 @@ int main(int argc, char **argv) {
     if (!w_.gdpa) CHECK(0, "no vkGetDeviceProcAddr for the wrapped device");
     else {
         cell_failed_create();
+        cell_times();
         cell_pool_sizes();
         cell_size_fail();
     }
