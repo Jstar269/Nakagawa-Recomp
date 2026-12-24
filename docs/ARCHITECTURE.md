@@ -441,6 +441,60 @@ Neither path should be described as an external PSP oracle.
 | `vfpu_interp.c` | Single-instruction VFPU interpreter using the pinned lookup tables in `assets/vfpu/` |
 | `vfpu_fuzz.c` | Differential harness for translated VFPU behavior versus runtime/reference behavior |
 
+### Host-neutral parts and their seams
+
+Four parts of the player and the runtime do work that is not specific to the PSP: reading disc
+images, mapping host input, fitting and saving pictures, and delivering sound. This is the map of
+where each one can be used alone and what still ties it down
+([#4968](https://github.com/Jstar269/nakagawa-recomp/issues/4968)). It describes the code as it is;
+it does not promise a stable API to other projects.
+
+**Usable alone** means that the unit and every project header it includes reach no guest state
+(`recomp.h`, `hle_internal.h`), no player state (`player_state.h`) and no SDL3 or Vulkan header.
+`TestHostNeutralSeamMap` in `tools/test_lint_docs.py` checks that for each file in this table.
+
+| Part | Unit | Interface | Also needs at link time |
+| --- | --- | --- | --- |
+| Disc image | `src/core/nk_iso.c` | `nk_iso.h`: `nk_iso_reader_open`, `_lookup`, `_read`, `_list`, `_close` | The platform layer and `nk_shared_helpers.c`; the title catalog too, unless built with `NK_ISO_NO_PLAYER_EXTRAS` |
+| Disc image | `src/core/nk_disc_expand.c` | `nk_disc_expand.h`: `nk_disc_expand_file`, `nk_disc_file_identity` | `nk_iso.c` and what it needs, and the inflater (`nk_psp_inflate.c`) |
+| Disc image | `src/core/nk_disc_chd.c` | `nk_disc_chd.h`: registers the CHD backend | `nk_disc_expand.c` and the vendored libchdr |
+| Disc image | `src/core/nk_disc_verify.c` | `nk_disc_verify.h`: `nk_disc_hash_file` and the disc list | The inflater, `nk_json.c`, `nk_shared_helpers.c`, the platform layer |
+| Input | `src/core/nk_input_profile.c` | `nk_input_profile.h`: the profile file and the `nk_input_profile_eval_*` functions | `nk_json.c`, the platform layer |
+| Input | `src/player/input_settings.c` | `input_settings.h`: capture, conflicts, calibration | `nk_input_profile.c`, `nk_json.c`, `nk_shared_helpers.c`, the platform layer |
+| Presentation | `src/rt/fbcap.c` | `fbcap.h`: `sr_png_encode_rgba`, `sr_png_encode_bound`, `sr_file_publish_new` | The platform layer |
+| Audio | `src/rt/audio_resample.c` | `audio_resample.h`: `sr_audio_resampler_init`, `_push`, `_pull`, `_reset`, `_destroy` | Nothing |
+
+The platform layer is `nk_platform.h` with `nk_platform_win32.c`, `nk_platform_posix.c` or
+`nk_platform_n3ds.c`.
+
+What stays with its present owner, and what is still tied:
+
+- **Disc image.** The ISO9660 parser is already shared: `src/rt/iso_public.c` compiles `nk_iso.c`
+  into the runtime and adds the guest's `disc0:` paths, which stay there. `src/player/iso_reader.c`
+  adds the launcher's result types and includes `player_state.h`, so another tool should call
+  `nk_iso.h` instead. `src/rt/archive_vfs.c` reads a title's archives, not disc images.
+- **Input.** The device snapshot has no type of its own. It is two arrays, `host_buttons` and
+  `host_axes`, that the runtime (`sdl3vk.c`) and the launcher (`main.c`) each fill from SDL3 and
+  hand to the profile code. The conflict and calibration code is in the player's folder but needs
+  none of its screens. `src/rt/hle_input.c` keeps the PSP pad: sampling, latches and `sceCtrl`.
+- **Presentation.** The PNG encoder keeps no state. The rest of `fbcap.c` is the capture service,
+  which holds one capture for the whole process. The rectangle math (`sdl3vk_present_plan`,
+  `sdl3vk_present_plan_inset`, `sdl3vk_present_needs_clear`) needs no device, but it lives in
+  `src/rt/gpu_sdl3vk/sdl3vk.c`, returns a type of that backend, and its header includes `recomp.h`.
+  Windows, swapchains and the present calls stay with the host.
+- **Audio.** The resampler always converts to 44100 Hz stereo. `src/rt/audio_sdl3.c` joins the queues,
+  the limiter, the pause fades and the SDL3 device for the PSP's nine mixer inputs, and reports to
+  `perf.h`; there is no separate PCM ring. `src/rt/hle_audio.c` keeps the PSP's channels, voices and
+  mixing.
+
+`PORTABLE_CORE_SRCS` in `mk/runtime_sources.mk` is a different list: the runtime files that compile
+without SDL3, PSP emulation included. A file's place there says nothing about this map.
+
+**Before a part moves.** Name the second program that will use it. Move the smallest unit that program
+needs, keep the behavior, and run both programs against the same interface in a test. The rectangle
+math is the smallest move left. A unit that writes a file keeps its finish-then-rename step, so a
+failed write never replaces a good file.
+
 ## `src/ref/` — Reference Interpreter
 
 The separate C++ interpreter provides an independent execution implementation for verification

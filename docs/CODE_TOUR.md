@@ -21,6 +21,9 @@ because they change with every pull request.
 | `Makefile`, `mk/` | GNU Make | The build. The top-level `Makefile` includes one `mk/*.mk` file per concern, for example `mk/runtime_sources.mk` (what goes into a game's executable) and `mk/selftests.mk` (the native self-tests). |
 | `build/` | generated | Generated C and objects. Never committed, never edited by hand. |
 
+Some of these files can be used without the rest of the player or runtime:
+[Host-neutral parts and their seams](ARCHITECTURE.md#host-neutral-parts-and-their-seams) lists them.
+
 ## 1. The user adds a disc
 
 The player starts in `main()` in `src/player/main.c`, which reads as four stages: start-up

@@ -648,6 +648,57 @@ class TestDocTruthInvariants(unittest.TestCase):
             self.assertEqual(lint_toolchain_baseline_marker(root), [])
 
 
+class TestHostNeutralSeamMap(unittest.TestCase):
+    """docs/ARCHITECTURE.md's map of host-neutral parts holds in the source (#4968)."""
+
+    HEADING = "### Host-neutral parts and their seams\n"
+    #: Headers that tie a unit to the guest, the player or a host window, GPU or audio device.
+    TIED = re.compile(r"(?:^|/)(?:recomp|hle_internal|player_state)\.h$|^(?:SDL3|vulkan)/")
+    INCLUDE = re.compile(r'^[ \t]*#[ \t]*include[ \t]*[<"]([^>"]+)[>"]', re.MULTILINE)
+
+    def mapped_units(self) -> list[str]:
+        text = (ROOT / "docs" / "ARCHITECTURE.md").read_text(encoding="utf-8")
+        self.assertEqual(text.count(self.HEADING), 1, "the seam map is missing")
+        section = re.split(r"^#{2,3} ", text.split(self.HEADING)[1], maxsplit=1, flags=re.MULTILINE)[0]
+        return re.findall(r"^\| [^|]+ \| `(src/[^`]+\.c)` \|", section, re.MULTILINE)
+
+    def ties(self, unit: str) -> list[str]:
+        """Each tied header that ``unit`` reaches through project includes, with its includer."""
+        found: list[str] = []
+        seen: set[pathlib.Path] = set()
+        queue = [ROOT / unit]
+        while queue:
+            path = queue.pop().resolve()
+            if path in seen:
+                continue
+            seen.add(path)
+            for name in self.INCLUDE.findall(path.read_text(encoding="utf-8")):
+                if self.TIED.search(name):
+                    found.append(f"{path.relative_to(ROOT).as_posix()} includes {name}")
+                    continue
+                for folder in (path.parent, ROOT / "src/core", ROOT / "src/rt"):
+                    if (folder / name).is_file():
+                        queue.append(folder / name)
+                        break
+        return found
+
+    def test_every_mapped_unit_is_free_of_guest_player_and_device_headers(self) -> None:
+        units = self.mapped_units()
+        self.assertGreaterEqual(len(units), 8, units)
+        for unit in units:
+            with self.subTest(unit=unit):
+                self.assertEqual(self.ties(unit), [])
+
+    def test_the_scan_sees_the_ties_the_map_names(self) -> None:
+        for unit, header in (
+            ("src/player/iso_reader.c", "player_state.h"),
+            ("src/rt/gpu_sdl3vk/sdl3vk.h", "recomp.h"),
+            ("src/rt/audio_sdl3.c", "SDL3/SDL.h"),
+        ):
+            with self.subTest(unit=unit):
+                self.assertTrue(any(tie.endswith(header) for tie in self.ties(unit)), self.ties(unit))
+
+
 class TestHleCensusDocGuard(unittest.TestCase):
     """A CURRENT page may not hand-write HLE census counts as live state.
 
