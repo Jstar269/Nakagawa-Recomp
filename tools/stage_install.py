@@ -26,7 +26,8 @@ Only a folder this tool created (it holds a ``.nakagawa-install.json`` that pass
 checks ``--uninstall`` applies) is ever replaced, so pointing ``--dest`` at an unrelated
 folder fails closed. Staging again over a portable install (a ``bin/portable.txt``) moves
 ``bin/portable.txt`` and ``bin/data`` into the new ``bin/``, also out of a ``bin.old`` a
-crashed update left, so an update never deletes the user's data. A folder the
+crashed update left, so an update never deletes the user's data. An update that cannot put
+every part in place puts the old copy back whole (#5962). A folder the
 Windows installer set up (it holds ``unins000.exe``) is refused for staging and for
 ``--uninstall`` (``INSTALL_DESTINATION_INSTALLER_OWNED``), and a shortcut that starts a
 different existing copy is never replaced (``INSTALL_SHORTCUT_OTHER_COPY``, checked for
@@ -333,7 +334,20 @@ def _check_destination(dest: Path) -> None:
     raise InstallError("INSTALL_DESTINATION_INVALID: the install must be outside the source tree")
 
 
-def _carry_entries(old: Path, final: Path, carry: tuple[str, ...]) -> None:
+class _MoveFailed(Exception):
+    """A rename of an update failed; the text says which one."""
+
+
+def _move(source: Path, target: Path, what: str, moves: list[tuple[Path, Path]]) -> None:
+    """Rename ``source`` to ``target`` and note it in ``moves``, so that it can be undone."""
+    try:
+        source.rename(target)
+    except OSError as exc:
+        raise _MoveFailed(f"{what} ({exc})") from exc
+    moves.append((source, target))
+
+
+def _carry_entries(old: Path, final: Path, carry: tuple[str, ...], moves: list[tuple[Path, Path]]) -> None:
     """Move each ``carry`` entry of ``old`` into ``final``. One both hold is refused untouched."""
     for name in carry:
         source = old / name
@@ -345,61 +359,101 @@ def _carry_entries(old: Path, final: Path, carry: tuple[str, ...]) -> None:
                 f"INSTALL_PORTABLE_DATA_CONFLICT: both {source} and {target} exist; a crashed update "
                 "left two copies of the portable data. Keep the one you want, move the other out of "
                 "the install, and run the install again")
-        try:
-            source.rename(target)
-        except OSError as exc:
-            raise InstallError(
-                f"INSTALL_IN_USE: {source} could not be moved into {final} ({exc}); close the player "
-                "and run the install again") from exc
+        _move(source, target, f"{name} could not be moved into the new {final.name} folder", moves)
 
 
-def _replace_owned(staged: Path, final: Path, carry: tuple[str, ...] = ()) -> None:
-    """Swap a freshly staged folder into place; the old copy is removed only after.
+def _old_name(final: Path) -> Path:
+    return final.with_name(final.name + ".old")
 
-    The ``carry`` entries (the portable marker and data folder in ``bin/``) belong to the user:
-    they move from the replaced copy into the new one before it is removed. A leftover ``.old``
-    copy from a crashed update hands its entries on the same way, so an update never deletes them.
-    When the new folder cannot take the name, the old copy gets it back (#5962)."""
-    old = final.with_name(final.name + ".old")
-    if old.exists():
-        if not final.exists():
-            # An update stopped between the two renames: the leftover is the only copy.
-            try:
-                old.rename(final)
-            except OSError as exc:
-                raise InstallError(
-                    f"INSTALL_IN_USE: {old} could not be renamed to {final.name} ({exc}); close the "
-                    "player and run the install again") from exc
-        else:
-            _carry_entries(old, final, carry)
-            shutil.rmtree(old)
-    if final.exists():
-        try:
-            final.rename(old)
-        except OSError as exc:
-            raise InstallError(
-                f"INSTALL_IN_USE: {final} could not be replaced ({exc}); close the player "
-                "and run the install again"
-            ) from exc
+
+def _recover_leftover(final: Path, carry: tuple[str, ...]) -> None:
+    """Deal with the ``.old`` copy a crashed update left, so that its name is free."""
+    old = _old_name(final)
+    if not old.exists():
+        return
     try:
-        staged.rename(final)
-    except OSError as exc:
-        if not old.exists():
-            raise InstallError(f"INSTALL_IN_USE: the new {final.name} folder could not be moved into place "
-                               f"({exc}). Run the install again") from exc
-        try:
-            old.rename(final)
-        except OSError as undo:
-            raise InstallError(
-                f"INSTALL_OLD_COPY_MOVED: the new {final.name} folder could not be moved into place ({exc}), "
-                f"and the old one could not be put back ({undo}). The old one is in {old}. Run the install "
-                f"again, or rename that folder to {final.name}") from exc
-        raise InstallError(f"INSTALL_IN_USE: the new {final.name} folder could not be moved into place ({exc}). "
-                           "The old one is still there. Run the install again") from exc
-    if old.exists():
-        if carry:
-            _carry_entries(old, final, carry)
-        shutil.rmtree(old)
+        if final.exists():
+            _carry_entries(old, final, carry, [])
+            try:
+                shutil.rmtree(old)
+            except OSError as exc:
+                raise _MoveFailed(f"{old} could not be removed ({exc})") from exc
+        else:
+            # The update stopped between its renames: the leftover is the only copy.
+            _move(old, final, f"{old} could not be renamed to {final.name}", [])
+    except _MoveFailed as exc:
+        raise InstallError(f"INSTALL_IN_USE: {exc}; close the player and run the install again") from exc
+
+
+def _undo_swaps(swapped: list[tuple[Path, list[tuple[Path, Path]]]]) -> list[tuple[Path, OSError]]:
+    """Take the renames of every folder back, the last one first; return the folders that stay changed.
+
+    A folder's first rename that fails ends its undo: the user's data may still be in the new folder,
+    which must then not go back to the staging folder, where it would be deleted."""
+    stuck = []
+    for final, moves in reversed(swapped):
+        for source, target in reversed(moves):
+            try:
+                target.rename(source)
+            except OSError as exc:
+                stuck.append((final, exc))
+                break
+    return stuck
+
+
+def _replace_owned(folders: list[tuple[Path, Path, tuple[str, ...]]], files: list[tuple[Path, Path]]) -> None:
+    """Put a freshly staged copy in place, whole or not at all (#5962).
+
+    ``folders`` are (staged, final, carry). The ``carry`` entries (the portable marker and data folder
+    in ``bin/``) belong to the user: they move from the replaced folder into the new one. A leftover
+    ``.old`` folder from a crashed update hands its entries on the same way, so an update never deletes
+    them. ``files`` are (staged, final) and come last. When any step fails, every folder is put back,
+    so the player and its source always stay a pair; the old folders are removed only after the last step."""
+    for _staged, final, carry in folders:
+        _recover_leftover(final, carry)
+    had_old = any(final.exists() for _staged, final, _carry in folders)
+    swapped: list[tuple[Path, list[tuple[Path, Path]]]] = []
+    try:
+        for staged, final, _carry in folders:
+            moves: list[tuple[Path, Path]] = []
+            swapped.append((final, moves))
+            if final.exists():
+                _move(final, _old_name(final), f"{final} could not be replaced", moves)
+            _move(staged, final, f"the new {final.name} folder could not be moved into place", moves)
+        for (_staged, final, carry), (_final, moves) in zip(folders, swapped, strict=True):
+            _carry_entries(_old_name(final), final, carry, moves)
+        for staged, final in files:
+            try:
+                os.replace(staged, final)
+            except OSError as exc:
+                raise _MoveFailed(f"the new {final.name} could not be moved into place ({exc})") from exc
+    except BaseException as exc:
+        stuck = _undo_swaps(swapped)
+        if stuck:
+            details = []
+            for final, undo in stuck:
+                old = _old_name(final)
+                detail = f"The {final.name} folder could not be put back ({undo})."
+                if old.exists():
+                    detail += f" The old one is in {old}."
+                    if not final.exists():
+                        detail += f" You can also rename that folder to {final.name}."
+                details.append(detail)
+            raise InstallError(f"INSTALL_OLD_COPY_MOVED: {str(exc) or type(exc).__name__}. Close the player and run the "
+                               f"install again. {' '.join(details)}") from exc
+        if isinstance(exc, _MoveFailed):
+            still = "The old one is still there. " if had_old else ""
+            raise InstallError(f"INSTALL_IN_USE: {exc}. {still}Close the player and run the install again") from exc
+        raise
+    for _staged, final, _carry in folders:
+        old = _old_name(final)
+        if old.exists():
+            try:
+                shutil.rmtree(old)
+            except OSError as exc:
+                # The new copy is complete, so this is no failure.
+                print(f"stage_install: WARNING: {old} could not be removed ({exc}); the next install or "
+                      "--uninstall removes it", file=sys.stderr)
 
 
 def stage_install(dest: Path, player: Path, *, repo: Path = ROOT,
@@ -483,19 +537,20 @@ def stage_install(dest: Path, player: Path, *, repo: Path = ROOT,
             "staged_at": datetime.now(timezone.utc).replace(microsecond=0).isoformat(),
         }
         if not (dest / MARKER).is_file():
-            # A first install is marked before its swaps: one that fails between them leaves
+            # A first install is marked before its swaps: one that is stopped between them leaves
             # bin/ without source/, and only a marked folder can be staged again or uninstalled.
             _write_marker(dest, record)
-        _replace_owned(bin_dir, dest / "bin", carry=(PORTABLE_DATA_LEAF, PORTABLE_MARKER))
-        _replace_owned(stage / "source", dest / "source")
-        os.replace(stage / "nakagawa.ico", dest / "nakagawa.ico")
+        _write_marker(stage, record)
+        # The marker is last: it names the player, so it changes only together with bin/.
+        _replace_owned([(bin_dir, dest / "bin", (PORTABLE_DATA_LEAF, PORTABLE_MARKER)),
+                        (stage / "source", dest / "source", ())],
+                       [(stage / name, dest / name) for name in ("nakagawa.ico", MARKER)])
     except BaseException:
         # Whatever holds a staged file may also stop its removal; that must not replace the error that
         # says what happened. --uninstall removes a .staging-* folder that stays.
         shutil.rmtree(stage, ignore_errors=True)
         raise
     shutil.rmtree(stage)
-    _write_marker(dest, record)
     return record
 
 
@@ -719,17 +774,18 @@ def check_desktop_entry(dest: Path, arguments: str, player_name: str) -> None:
     current = desktop_entry_player(entry)
     if current is not None and _in_this_bin(current, dest):
         return
-    if current is not None and current.is_file():
-        raise InstallError(
-            f"INSTALL_DESKTOP_ENTRY_OTHER_COPY: {entry} starts {current}, another copy that is "
-            "still there; remove that copy's entry first (--remove-desktop-entry with its folder "
-            "as --dest)"
-        )
-    # Every release of this tool wrote the player's folder as Path.
+    # Every release of this tool wrote the player's folder as Path. Without it the entry is the user's own, and
+    # the advice to remove another copy's entry would delete it.
     if current is None or _desktop_entry_value(entry, "Path") != str(current.parent):
         raise InstallError(
             f"INSTALL_DESKTOP_ENTRY_NOT_OURS: {entry} is a menu entry this tool did not write. "
             "Nothing was changed. Move or rename that file, then try again"
+        )
+    if current.is_file():
+        raise InstallError(
+            f"INSTALL_DESKTOP_ENTRY_OTHER_COPY: {entry} starts {current}, another copy that is "
+            "still there; remove that copy's entry first (--remove-desktop-entry with its folder "
+            "as --dest)"
         )
 
 
@@ -1020,7 +1076,7 @@ def _shell_path(path: Path) -> str:
 
 def read_shortcut_app_id(shortcut: Path) -> str:
     """The AppUserModelID a .lnk carries, or "" when it has none (Windows only)."""
-    if os.name != "nt":
+    if not IS_WINDOWS:
         raise InstallError("INSTALL_SHORTCUT_UNSUPPORTED: shortcuts are read on Windows only")
     environment = {**os.environ, "NK_LNK": _shell_path(shortcut), "NK_APP_ID_CS": _APP_ID_CSHARP}
     result = _run_powershell(_READ_APP_ID_SCRIPT, "INSTALL_SHORTCUT_UNREADABLE", environment)
@@ -1038,7 +1094,7 @@ _READ_TARGET_SCRIPT = (
 
 def read_shortcut_target(shortcut: Path) -> str:
     """The program a .lnk starts, or "" when it cannot be read (Windows only)."""
-    if os.name != "nt":
+    if not IS_WINDOWS:
         raise InstallError("INSTALL_SHORTCUT_UNSUPPORTED: shortcuts are read on Windows only")
     result = _run_powershell(_READ_TARGET_SCRIPT, "INSTALL_SHORTCUT_UNREADABLE",
                              {**os.environ, "NK_LNK": _shell_path(shortcut)})
@@ -1100,7 +1156,7 @@ def write_shortcut(shortcut: Path, dest: Path, arguments: str = DEFAULT_ARGUMENT
                    player_name: str = "nakagawa_player.exe") -> None:
     """Write a .lnk that starts bin/<player_name> the way Explorer does, with the
     player's AppUserModelID. Refuses to replace another copy's shortcut."""
-    if os.name != "nt":
+    if not IS_WINDOWS:
         raise InstallError("INSTALL_SHORTCUT_UNSUPPORTED: shortcuts are written on Windows only")
     dest = dest.resolve()
     _check_shortcut_not_another_copys(shortcut, dest)

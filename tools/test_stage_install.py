@@ -100,6 +100,30 @@ def _nested_stager(target: Path) -> list[str]:
     return sorted(_fake_stager(target) + nested)
 
 
+@contextlib.contextmanager
+def _failing_moves(blocked):
+    """Every rename or replace for which ``blocked(source, target)`` is true fails, as when another program
+    holds a file."""
+    real_rename, real_replace = Path.rename, os.replace
+
+    def rename(source, target):
+        if blocked(source, Path(target)):
+            raise PermissionError(13, "held by another program")
+        return real_rename(source, target)
+
+    def replace(source, target, **options):
+        if blocked(Path(source), Path(target)):
+            raise PermissionError(13, "held by another program")
+        return real_replace(source, target, **options)
+
+    with mock.patch.object(Path, "rename", rename), mock.patch.object(os, "replace", replace):
+        yield
+
+
+def _staged(path: Path) -> bool:
+    return path.parent.name.startswith(".staging-")
+
+
 class FixtureRepoTests(unittest.TestCase):
     def test_fixture_repo_ignores_an_inherited_git_dir_and_index(self):
         """A suite run from a Git hook inherits GIT_DIR and GIT_INDEX_FILE; the fixture commit must still land
@@ -162,19 +186,13 @@ class InstallTests(unittest.TestCase):
     def test_a_first_install_interrupted_between_its_swaps_stays_owned(self):
         """A fresh folder that got its new bin/ but not source/ can still be staged again or uninstalled."""
         dest = self.root / "install"
-        real = stage_install._replace_owned
-        calls = []
 
-        def second_swap_fails(staged, final, carry=()):
-            calls.append(final.name)
-            if len(calls) == 2:
-                raise stage_install.InstallError("INSTALL_IN_USE: injected for the test")
-            real(staged, final, carry)
+        def blocked(source, target):
+            # source/ cannot take its place and bin/ cannot go back, which is also what a stopped run leaves.
+            return (source.name, target.name) == ("source", "source") or (source.name == "bin" and _staged(target))
 
-        with mock.patch.object(stage_install, "_replace_owned", second_swap_fails), \
-                self.assertRaisesRegex(stage_install.InstallError, "INSTALL_IN_USE"):
+        with _failing_moves(blocked), self.assertRaisesRegex(stage_install.InstallError, "INSTALL_OLD_COPY_MOVED"):
             stage_install.stage_install(dest, self.player, repo=self.repo, stage_dlls=_fake_stager)
-        self.assertEqual(calls, ["bin", "source"])
         self.assertTrue((dest / "bin" / "nakagawa_player.exe").is_file())
         self.assertFalse((dest / "source").exists())
         self.assertIn(dest.resolve() / "bin", stage_install.plan_uninstall(dest)["remove"])
@@ -229,6 +247,72 @@ class InstallTests(unittest.TestCase):
         stage_install.stage_install(dest, self.player, repo=self.repo, stage_dlls=_fake_stager)
         self.assertEqual((dest / "bin" / "nakagawa_player.exe").read_bytes(), b"player v2")
         self.assertFalse(old.exists())
+
+    def test_a_first_install_that_fails_leaves_no_half_copy(self):
+        dest = self.root / "install"
+        with _failing_moves(lambda source, target: _staged(source) and target.name == "source"), \
+                self.assertRaises(stage_install.InstallError) as refused:
+            stage_install.stage_install(dest, self.player, repo=self.repo, stage_dlls=_fake_stager)
+        self.assertIn("INSTALL_IN_USE: the new source folder", str(refused.exception))
+        self.assertNotIn("old one", str(refused.exception))
+        self.assertEqual([path.name for path in dest.iterdir()], [stage_install.MARKER])
+        stage_install.stage_install(dest, self.player, repo=self.repo, stage_dlls=_fake_stager)
+        self.assertTrue((dest / "source" / "tools" / "nk_cli.py").is_file())
+
+    def test_a_new_bin_that_cannot_go_back_is_named_and_the_users_data_is_never_deleted(self):
+        """The undo fails too. The data already in the new bin/ must not follow it into the staging folder,
+        which is deleted."""
+        for stuck in ("data", "bin"):
+            with self.subTest(stuck=stuck):
+                dest = self.root / f"install-{stuck}"
+                self.player.write_bytes(b"player")
+                stage_install.stage_install(dest, self.player, repo=self.repo, stage_dlls=_fake_stager)
+                self._make_portable(dest / "bin")
+                self.player.write_bytes(b"player v2")
+
+                def blocked(source, target, stuck=stuck):
+                    if source.name == "portable.txt":
+                        return target.parent.name == "bin"
+                    if stuck == "data":
+                        return source.name == "data" and target.parent.name == "bin.old"
+                    return source.name == "bin" and _staged(target)
+
+                with _failing_moves(blocked), self.assertRaises(stage_install.InstallError) as refused:
+                    stage_install.stage_install(dest, self.player, repo=self.repo, stage_dlls=_fake_stager)
+                message = str(refused.exception)
+                self.assertIn("INSTALL_OLD_COPY_MOVED: portable.txt could not be moved into the new bin folder", message)
+                self.assertIn(f"The old one is in {dest.resolve() / 'bin.old'}.", message)
+                self.assertNotIn("rename that folder", message)  # a new bin/ is in the way
+                self.assertEqual((dest / "bin.old" / "nakagawa_player.exe").read_bytes(), b"player")
+                holder = dest / ("bin" if stuck == "data" else "bin.old")
+                self.assertEqual((holder / "data" / "saves" / "UCUS00000.sav").read_bytes(), b"save")
+                self.assertFalse((dest / "source.old").exists())
+                stage_install.stage_install(dest, self.player, repo=self.repo, stage_dlls=_fake_stager)
+                self._assert_portable_kept(dest)
+
+    def test_an_old_folder_that_cannot_be_deleted_is_no_failed_update(self):
+        dest = self.root / "install"
+        stage_install.stage_install(dest, self.player, repo=self.repo, stage_dlls=_fake_stager)
+        self.player.write_bytes(b"player v2")
+        real = shutil.rmtree
+
+        def rmtree(path, *args, **kwargs):
+            if Path(path).name == "bin.old":
+                raise PermissionError(13, "held by another program")
+            return real(path, *args, **kwargs)
+
+        err = io.StringIO()
+        with mock.patch.object(shutil, "rmtree", rmtree):
+            with contextlib.redirect_stderr(err):
+                stage_install.stage_install(dest, self.player, repo=self.repo, stage_dlls=_fake_stager)
+            self.assertIn(f"WARNING: {dest.resolve() / 'bin.old'} could not be removed", err.getvalue())
+            self.assertEqual((dest / "bin" / "nakagawa_player.exe").read_bytes(), b"player v2")
+            # Still held at the next try: refused by name, with the copy untouched.
+            with self.assertRaisesRegex(stage_install.InstallError, "INSTALL_IN_USE: .* could not be removed"):
+                stage_install.stage_install(dest, self.player, repo=self.repo, stage_dlls=_fake_stager)
+        self.assertEqual((dest / "bin" / "nakagawa_player.exe").read_bytes(), b"player v2")
+        stage_install.stage_install(dest, self.player, repo=self.repo, stage_dlls=_fake_stager)
+        self.assertFalse((dest / "bin.old").exists())
 
     def test_a_staged_folder_that_cannot_be_removed_does_not_hide_the_error(self):
         dest = self.root / "install"
@@ -381,6 +465,37 @@ class InstallTests(unittest.TestCase):
         self.assertEqual(Path(values["NK_TARGET"]), self.root / "install" / "bin" / "my player.exe")
         self.assertEqual(Path(values["NK_WORKDIR"]), self.root / "install" / "bin")
         self.assertEqual(values["NK_ARGS"], "--x")
+
+    def test_the_written_shortcut_starts_the_player_it_is_given(self):
+        """The writer hands the name on to PowerShell; a stand-in for it runs on every host."""
+        link = self.root / "Nak.lnk"
+        seen = []
+
+        def run(command, *, env, **_options):
+            seen.append(env)
+            link.write_bytes(b"synthetic shortcut")
+            return subprocess.CompletedProcess(command, 0, stdout=b"", stderr=b"")
+
+        with mock.patch.object(stage_install, "IS_WINDOWS", True), \
+                mock.patch.object(stage_install.subprocess, "run", run):
+            stage_install.write_shortcut(link, self.root / "install", "--x", "my player.exe")
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(Path(seen[0]["NK_TARGET"]), (self.root / "install" / "bin" / "my player.exe").resolve())
+        self.assertEqual(seen[0]["NK_ARGS"], "--x")
+
+    def test_a_program_of_this_bin_is_known_by_another_spelling_of_its_folder(self):
+        """Windows gives a shortcut's target with other letter case or a short name; a link stands in for that."""
+        real = self.root / "Install"
+        (real / "bin").mkdir(parents=True)
+        with mock.patch.object(os.path, "normcase", str.lower):
+            self.assertTrue(stage_install._in_this_bin(self.root / "INSTALL" / "BIN" / "player.exe", real))
+            self.assertFalse(stage_install._in_this_bin(self.root / "other" / "bin" / "player.exe", real))
+        try:
+            os.symlink(real, self.root / "alias", target_is_directory=True)
+        except (OSError, NotImplementedError) as exc:
+            self.skipTest(f"this host cannot make a symbolic link: {exc}")
+        self.assertTrue(stage_install._in_this_bin(self.root / "alias" / "bin" / "player.exe", real))
+        self.assertTrue(stage_install._in_this_bin(real / "bin" / "player.exe", self.root / "alias"))
 
     @unittest.skipUnless(os.name == "nt", "Windows shortcuts")
     def test_shortcut_targets_the_installed_player(self):
@@ -1447,8 +1562,13 @@ class LinuxInstallTests(unittest.TestCase):
         self.assertEqual(self._stage_main(dest)[0], 0)
         before = self._tree(dest)
         self._entry().parent.mkdir(parents=True)
+        tool = self.root / "mine" / "bin" / "tool"  # still there, but no copy of this program
+        tool.parent.mkdir(parents=True)
+        tool.write_bytes(b"tool")
         head = "[Desktop Entry]\nType=Application\nName=Mine\nExec=nakagawa_player --fullscreen\n"
         for name, tail in {"no TryExec": "", "no folder": "TryExec=nakagawa_player\n",
+                           "a relative folder": f"TryExec={Path('bin', 'nakagawa_player')}\nPath=bin\n",
+                           "a program of another folder": f"TryExec={tool}\n",
                            "a program that is gone": f"TryExec={self.root / 'gone' / 'nakagawa_player'}\n"}.items():
             for flag in ("--desktop-shortcut", "--start-menu-shortcut", "--add-desktop-entry"):
                 with self.subTest(entry=name, flag=flag):
@@ -1459,6 +1579,52 @@ class LinuxInstallTests(unittest.TestCase):
                     self.assertEqual(self._entry().read_text(encoding="utf-8"), head + tail)
                     self.assertFalse(self._icon().exists())
                     self.assertEqual(self._tree(dest), before)
+
+    def test_an_update_that_fails_at_any_step_leaves_the_old_copy_whole(self):
+        """#5962: bin/ was final before source/ was tried, so the new player stayed beside the old source, and
+        after a renamed player the menu entry started a file that was gone."""
+        dest = self.root / "install"
+        self.assertEqual(self._stage_main(dest, "--desktop-shortcut")[0], 0)
+        old_player = dest.resolve() / "bin" / self.player.name
+        (dest / "bin" / "data").mkdir()
+        (dest / "bin" / "data" / "save.sav").write_bytes(b"save")
+        (dest / "bin" / "portable.txt").write_bytes(b"")
+        before, entry = self._tree(dest), self._entry().read_bytes()
+        self.player = self.player.rename(self.root / "example-player")
+        player_v2 = self.player.read_bytes() + b"v2"
+        self.player.write_bytes(player_v2)
+        (self.repo / "tools" / "nk_cli.py").write_text("print('v2')\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(self.repo), "commit", "-q", "-a", "-m", "v2"], check=True,
+                       env=_fixture_git_env(), capture_output=True)
+        steps = {
+            "bin to bin.old": lambda source, target: (source.name, target.name) == ("bin", "bin.old"),
+            "new bin": lambda source, target: _staged(source) and target.name == "bin",
+            "source to source.old": lambda source, target: (source.name, target.name) == ("source", "source.old"),
+            "new source": lambda source, target: _staged(source) and target.name == "source",
+            "data": lambda source, target: source.name == "data" and target.parent.name == "bin",
+            "portable.txt": lambda source, target: source.name == "portable.txt" and target.parent.name == "bin",
+            "icon": lambda source, target: _staged(source) and target.name == "nakagawa.ico",
+            "marker": lambda source, target: _staged(source) and target.name == stage_install.MARKER,
+        }
+        for name, blocked in steps.items():
+            with self.subTest(step=name):
+                with _failing_moves(blocked):
+                    status, _out, err = self._stage_main(dest, "--desktop-shortcut")
+                self.assertEqual(status, 1)
+                self.assertIn("INSTALL_IN_USE", err)
+                self.assertIn("The old one is still there.", err)
+                after = self._tree(dest)  # megabytes: name what differs, never print it
+                self.assertEqual([path for path in sorted(before.keys() | after.keys())
+                                  if before.get(path) != after.get(path)], [])
+                self.assertEqual(self._entry().read_bytes(), entry)
+                self.assertEqual(stage_install.desktop_entry_player(self._entry()), old_player)
+                self.assertEqual([path.name for path in dest.iterdir() if path.name.startswith(".staging")
+                                  or path.name.endswith(".old")], [])
+        self.assertEqual(self._stage_main(dest, "--desktop-shortcut")[0], 0)
+        self.assertEqual((dest / "bin" / "example-player").read_bytes(), player_v2)
+        self.assertEqual((dest / "source" / "tools" / "nk_cli.py").read_text(encoding="utf-8"), "print('v2')\n")
+        self.assertEqual((dest / "bin" / "data" / "save.sav").read_bytes(), b"save")
+        self.assertFalse((dest / "bin.old").exists() or (dest / "source.old").exists())
 
     def test_a_percent_sign_is_refused_before_the_old_copy_is_touched(self):
         """#5962: the refusal came from the entry writer, after bin/ and source/ were replaced."""
