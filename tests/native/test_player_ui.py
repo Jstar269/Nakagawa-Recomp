@@ -13067,10 +13067,12 @@ class NativePlayerUiTests(unittest.TestCase):
                          f"sha1=\"{hashlib.sha1(iso).hexdigest()}\"/></game>\n</datafile>\n")
             down, up = ("KEY_DOWN", "WAIT_MS=120"), ("KEY_UP", "WAIT_MS=120")
             # Add the disc, open its page (the library's third tile), then down into the
-            # ENHANCEMENTS card and back up to Play mode, the card's first row.
+            # ENHANCEMENTS card, back up to Enhanced options and left to Play mode, in the card's
+            # first row.
             opened = ("WAIT_VIEW=experimental|unsupported|supported|error,15000", "WAIT_MS=100",
                       "KEY_RETURN", "WAIT_MS=400", "KEY_RIGHT", "WAIT_MS=100", "KEY_RIGHT",
-                      "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=400") + down * 4 + up * 2
+                      "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=400") + down * 4 + up * 2 + (
+                          "KEY_LEFT", "WAIT_MS=120")
             # Ace saved for the title with 60 FPS off, and every Enhanced part set, so the
             # card's description runs to several lines.
             parts = {"ssaa": "2", "texscale": "2", "depth": "32", "upscale": "fsr1",
@@ -13162,8 +13164,8 @@ class NativePlayerUiTests(unittest.TestCase):
                   "KEY_RETURN", "WAIT_MS=400", "KEY_RIGHT", "WAIT_MS=100", "KEY_RIGHT",
                   "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=400")
         # Down past the action row's wrapped line to the Fonts card's GET FONTS FROM MY PSP,
-        # below the action row since PLAY first (#4890), up to the action row and down again.
-        before = ("PAD_DPAD_DOWN", pause) * 2 + ("PAD_DPAD_UP", pause, "PAD_DPAD_DOWN", pause)
+        # below the action row since PLAY first (#4890), up to BUILD PACKAGE and down again.
+        before = ("PAD_DPAD_DOWN", pause) * 2 + ("PAD_DPAD_UP", pause) + ("PAD_DPAD_DOWN", pause) * 2
         # The declaration arrives; the held disc check reads it and the offer replaces the
         # Fonts card while focus sits on GET FONTS. Then down the whole page and back up.
         # The wait is on the check's end and a frame drawn after it, however long the check
