@@ -360,6 +360,150 @@ static void test_session(void) {
     sr_msgdialog_overlay_set_host(0);
 }
 
+/* After a message that was long, empty or could not be shown, an ordinary question and a save list
+ * open and wait as before (#5931). */
+static void next_dialogs_wait(const char *after) {
+    static const DialogUiLines one = { 0, 1, 1 };
+    char what[128];
+    snprintf(what, sizeof what, "session: after %s an ordinary question waits for its answer", after);
+    CHECK(sr_dialog_ui_msg_open(units("Delete?"), 0, 0u, 0x10u, 0) == 1 && sr_dialog_ui_msg_top() == 0, what);
+    sr_dialog_ui_msg_lines(&one);
+    sr_dialog_ui_drawn(1);
+    sr_dialog_ui_pad(0u, 0u);
+    CHECK(sr_msgdialog_overlay_poll() == 0 && sr_msgdialog_overlay_active(), what);
+    sr_dialog_ui_pad(0u, MSGDIALOG_BTN_CROSS);
+    CHECK(sr_msgdialog_overlay_poll() == 1, what);
+    snprintf(what, sizeof what, "session: after %s a save list waits for its answer", after);
+    CHECK(sr_savelist_overlay_open_request(SAVELIST_MODE_LOAD, s_rows, 3, 0) == 1, what);
+    sr_dialog_ui_drawn(1);
+    CHECK(sr_savelist_overlay_poll(NULL, 0) == 0 && sr_savelist_overlay_active(), what);
+    sr_savelist_overlay_abandon();
+}
+
+/* MUTANT: sr_dialog_ui_unshown sets s_draw_failed -- the next question does not open.
+ * MUTANT: Cross on Yes answers before the end was shown -- the burst answers Yes.
+ * MUTANT: a Cross that moved the text on stays held in the overlay -- it answers at the end. */
+static void test_long_messages(void) {
+    DialogUiLines lines = { 0, 14, 60 };
+    sr_msgdialog_overlay_set_host(1);
+    sr_dialog_ui_reset_draw_failed();
+
+    /* 60 lines, 14 at once, the cursor on Yes. */
+    CHECK(sr_dialog_ui_msg_open(units("Long"), 0, 0u, 0x10u, 0) == 1 && !sr_dialog_ui_msg_scrolls(),
+          "long: opens; nothing scrolls before a frame showed it");
+    sr_dialog_ui_msg_lines(&lines);
+    sr_dialog_ui_drawn(1);
+    CHECK(sr_dialog_ui_msg_scrolls() && sr_dialog_ui_msg_top() == 0, "long: scrolls from its first line");
+    sr_dialog_ui_key(MSGDIALOG_KEY_UP);
+    CHECK(sr_dialog_ui_msg_top() == 0, "long: Up stops at the first line");
+    sr_dialog_ui_key(MSGDIALOG_KEY_DOWN);
+    sr_dialog_ui_pad(MSGDIALOG_BTN_DOWN, 0u);
+    sr_dialog_ui_pad(MSGDIALOG_BTN_DOWN, 0u);
+    sr_dialog_ui_pad(0u, MSGDIALOG_BTN_DOWN);
+    CHECK(sr_dialog_ui_msg_top() == 3 && sr_msgdialog_overlay_view()->cursor == 0,
+          "long: each Down press moves one line and leaves the cursor");
+    sr_dialog_ui_pad(0u, MSGDIALOG_BTN_RIGHT);
+    CHECK(sr_msgdialog_overlay_view()->cursor == 1, "long: Right still moves to No");
+    sr_dialog_ui_pad(0u, MSGDIALOG_BTN_LEFT | MSGDIALOG_BTN_CROSS);
+    CHECK(sr_msgdialog_overlay_active() && sr_msgdialog_overlay_view()->cursor == 0,
+          "long: one sample cannot move to Yes and confirm what was not read");
+    sr_dialog_ui_pad(MSGDIALOG_BTN_CROSS, 0u);
+    CHECK(sr_msgdialog_overlay_active() && sr_dialog_ui_msg_top() == 16,
+          "long: Cross on Yes before the end moves on, one line kept in view");
+    for (int i = 0; i < 6; i++) sr_dialog_ui_key(MSGDIALOG_KEY_SELECT);
+    CHECK(sr_msgdialog_overlay_active() && sr_dialog_ui_msg_top() == 46,
+          "long: a burst of Cross ends at the last lines and answers nothing");
+    lines.first = 46;
+    sr_dialog_ui_msg_lines(&lines);
+    sr_dialog_ui_drawn(1);
+    sr_dialog_ui_pad(MSGDIALOG_BTN_CROSS, 0u);
+    CHECK(sr_msgdialog_overlay_active(), "long: a Cross held until the end came into view does not answer");
+    sr_dialog_ui_pad(0u, 0u);
+    sr_dialog_ui_pad(MSGDIALOG_BTN_CROSS, 0u);
+    CHECK(sr_msgdialog_overlay_poll() == 1, "long: once the end was shown, Cross answers Yes");
+    sr_dialog_ui_pad(0u, 0u);
+    next_dialogs_wait("60 lines");
+
+    /* No and Circle answer without reading on. */
+    lines.first = 0;
+    CHECK(sr_dialog_ui_msg_open(units("Long"), 0, 0u, 0x110u, 0) == 1, "long: default No opens");
+    sr_dialog_ui_msg_lines(&lines);
+    sr_dialog_ui_drawn(1);
+    sr_dialog_ui_key(MSGDIALOG_KEY_SELECT);
+    CHECK(sr_msgdialog_overlay_poll() == 2, "long: Cross on No answers at once");
+    CHECK(sr_dialog_ui_msg_open(units("Long"), 0, 0u, 0x10u, 0) == 1, "long: opens again");
+    sr_dialog_ui_msg_lines(&lines);
+    sr_dialog_ui_drawn(1);
+    sr_dialog_ui_pad(0u, MSGDIALOG_BTN_CIRCLE);
+    CHECK(sr_msgdialog_overlay_poll() == 2, "long: Circle answers No at once");
+
+    /* The stick: held from before the message it waits for its middle, then moves at once and
+     * repeats while it is held. A held Down only repeats: its press moved the text. */
+    CHECK(sr_dialog_ui_msg_open(units("Long"), 0, 0u, 0u, 0) == 1, "long: a notice opens");
+    sr_dialog_ui_msg_lines(&lines);
+    sr_dialog_ui_drawn(1);
+    for (int i = 0; i < 40; i++) sr_dialog_ui_scroll_held(0u, 255u);
+    CHECK(sr_dialog_ui_msg_top() == 0, "long: a stick held from before the message does nothing");
+    sr_dialog_ui_scroll_held(0u, 128u);
+    sr_dialog_ui_scroll_held(0u, 255u);
+    CHECK(sr_dialog_ui_msg_top() == 1, "long: the stick moves the text");
+    for (int i = 0; i < 25; i++) sr_dialog_ui_scroll_held(0u, 255u);
+    CHECK(sr_dialog_ui_msg_top() == 3, "long: and keeps moving it while it is held");
+    sr_dialog_ui_scroll_held(0u, 128u);
+    sr_dialog_ui_scroll_held(0u, 0u);
+    CHECK(sr_dialog_ui_msg_top() == 2, "long: the stick moves it up");
+    sr_dialog_ui_scroll_held(0u, 140u);
+    sr_dialog_ui_scroll_held(MSGDIALOG_BTN_DOWN, 128u);
+    CHECK(sr_dialog_ui_msg_top() == 2, "long: a held Down waits for its delay");
+    for (int i = 0; i < 20; i++) sr_dialog_ui_scroll_held(MSGDIALOG_BTN_DOWN, 128u);
+    CHECK(sr_dialog_ui_msg_top() == 3, "long: then it repeats");
+    /* The window grew: everything shows, and the text starts at its first line again. */
+    lines = (DialogUiLines){ 0, 60, 60 };
+    sr_dialog_ui_msg_lines(&lines);
+    CHECK(!sr_dialog_ui_msg_scrolls() && sr_dialog_ui_msg_top() == 0, "long: a larger window ends the scroll");
+    sr_dialog_ui_key(MSGDIALOG_KEY_SELECT);
+    CHECK(sr_msgdialog_overlay_poll() == 1, "long: a notice is confirmed");
+
+    /* 12 lines that show whole, and no text at all: questions like any other. */
+    lines = (DialogUiLines){ 0, 12, 12 };
+    CHECK(sr_dialog_ui_msg_open(units("Twelve"), 0, 0u, 0x10u, 0) == 1, "12 lines: opens");
+    sr_dialog_ui_msg_lines(&lines);
+    sr_dialog_ui_drawn(1);
+    sr_dialog_ui_key(MSGDIALOG_KEY_DOWN);
+    CHECK(sr_msgdialog_overlay_view()->cursor == 1, "12 lines: Down moves the cursor as before");
+    sr_dialog_ui_key(MSGDIALOG_KEY_SELECT);
+    CHECK(sr_msgdialog_overlay_poll() == 2, "12 lines: answered No by the person");
+    next_dialogs_wait("12 lines");
+    lines = (DialogUiLines){ 0, 0, 0 };
+    CHECK(sr_dialog_ui_msg_open(units(""), 0, 0u, 0x10u, 0) == 1, "no text: opens");
+    sr_dialog_ui_msg_lines(&lines);
+    sr_dialog_ui_drawn(1);
+    CHECK(sr_msgdialog_overlay_active(), "no text: waits");
+    sr_dialog_ui_key(MSGDIALOG_KEY_SELECT);
+    CHECK(sr_msgdialog_overlay_poll() == 1, "no text: answered by the person");
+    next_dialogs_wait("no text");
+
+    /* A question the display cannot show whole is answered No, alone; a list closes without a
+     * choice. */
+    CHECK(sr_dialog_ui_msg_open(units("Unshown"), 0, 0u, 0x10u, 0) == 1, "unshown: opens");
+    sr_dialog_ui_unshown("selftest: no room");
+    CHECK(!sr_dialog_ui_active() && !sr_dialog_ui_draw_failed() && sr_msgdialog_overlay_poll() == 2,
+          "unshown: answered No, and the display did not fail");
+    next_dialogs_wait("a question that was not shown");
+    CHECK(sr_savelist_overlay_open_request(SAVELIST_MODE_SAVE, s_rows, 3, 0) == 1, "unshown: a list opens");
+    sr_dialog_ui_drawn(1);
+    sr_dialog_ui_key(MSGDIALOG_KEY_SELECT);
+    sr_dialog_ui_key(MSGDIALOG_KEY_LEFT);
+    sr_dialog_ui_key(MSGDIALOG_KEY_SELECT);
+    sr_dialog_ui_unshown("selftest: a character of the save's title");
+    CHECK(!sr_dialog_ui_active() && !sr_dialog_ui_draw_failed() && sr_savelist_overlay_poll(NULL, 0) == 0,
+          "unshown: an overwrite question nobody saw chooses nothing");
+    next_dialogs_wait("a list whose question was not shown");
+
+    sr_dialog_ui_reset_draw_failed();
+    sr_msgdialog_overlay_set_host(0);
+}
+
 int main(void) {
     rows_build();
     test_policy();
@@ -368,6 +512,7 @@ int main(void) {
     test_list_open_limits();
     test_list_pad();
     test_session();
+    test_long_messages();
     printf("dialog-ui-selftest: %d checks, %d failures\n", s_checks, s_failures);
     return s_failures ? 1 : 0;
 }

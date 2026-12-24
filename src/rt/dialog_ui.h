@@ -146,6 +146,43 @@ int sr_dialog_ui_active(void);
 /* A Yes/No message is awaiting its first complete presentation. It takes no answer yet. */
 int sr_dialog_ui_msg_awaiting_draw(void);
 
+/* A message longer than its panel scrolls (#5931). The presenter wraps it, so it says after a
+ * present which of its lines were shown; the session keeps the first line to show next. */
+typedef struct {
+    int first;                   /* the first line shown, from 0 */
+    int shown;                   /* lines shown at once */
+    int total;                   /* lines the message wraps to; more than `shown` when it scrolls */
+} DialogUiLines;
+
+/* What a present did with the open message dialog or save list. FAILED is the display's: the
+ * device, the pass, a framebuffer or the fonts did not work, so no later dialog can be shown
+ * either. NO_ROOM and NO_GLYPH are this one question's: the display drew, and the next dialog can
+ * be shown (#5931). */
+typedef enum {
+    DIALOG_UI_FAILED = 0,
+    DIALOG_UI_DRAWN,
+    DIALOG_UI_NO_ROOM,               /* the window is too small for the question and its buttons */
+    DIALOG_UI_NO_GLYPH               /* the UI fonts have no picture for one of its characters */
+} DialogUiResult;
+typedef struct {
+    DialogUiResult result;
+    DialogUiLines lines;                 /* the message's lines: which of how many were shown */
+} DialogUiReport;
+
+/* The open message's lines as the frame about to be acknowledged by sr_dialog_ui_drawn(1) showed
+ * them. While it scrolls, Up and Down move the text and Left and Right the cursor; and Yes is
+ * taken only once the message's end was shown: until then Cross on Yes moves on to the next
+ * lines, so nobody confirms a question they have not seen whole. No and Circle always answer. */
+void sr_dialog_ui_msg_lines(const DialogUiLines *lines);
+/* The message's first line to show. */
+int sr_dialog_ui_msg_top(void);
+/* 1 while the open message scrolls. */
+int sr_dialog_ui_msg_scrolls(void);
+/* Feed the held buttons and the left stick's vertical byte (128 is the middle) every vblank: a
+ * long message moves with the stick, and keeps moving while the stick, Up or Down is held. What
+ * was held when the message opened does nothing until it is let go. */
+void sr_dialog_ui_scroll_held(uint32_t held, uint8_t stick_y);
+
 /* Pad and keyboard input for whichever dialog is open. The pad is fed every vblank, open or
  * not, so both sessions keep their held state current. */
 void sr_dialog_ui_pad(uint32_t scripted, uint32_t pulses);
@@ -160,6 +197,10 @@ void sr_dialog_ui_key(MsgDialogKey key);
 void sr_dialog_ui_drawn(int drawn);
 /* Latch the reason the host cannot show dialogs and abandon any open dialog. */
 void sr_dialog_ui_abandon(const char *why);
+
+/* The display works but cannot show the open question whole (`why`): close this one alone, with
+ * the answer an abandoned dialog gets, and say so once. The next dialog opens as usual (#5931). */
+void sr_dialog_ui_unshown(const char *why);
 
 /* 1 once a present failed to draw an open dialog in this run. */
 int sr_dialog_ui_draw_failed(void);
