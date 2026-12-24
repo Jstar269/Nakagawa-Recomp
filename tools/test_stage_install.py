@@ -181,6 +181,68 @@ class InstallTests(unittest.TestCase):
         stage_install.stage_install(dest, self.player, repo=self.repo, stage_dlls=_fake_stager)
         self.assertTrue((dest / "source" / "tools" / "nk_cli.py").is_file())
 
+    def _update_with_failing_renames(self, dest: Path, *broken: str) -> str:
+        """Stage v2 over ``dest`` while every rename whose source folder is named in ``broken`` and whose
+        new name is ``bin`` fails, as when a virus scanner holds a file; return the refusal."""
+        self.player.write_bytes(b"player v2")
+        real = Path.rename
+
+        def rename(source, target):
+            if Path(target).name == "bin" and source.name in broken:
+                raise PermissionError(13, "held by another program")
+            return real(source, target)
+
+        with mock.patch.object(Path, "rename", rename), \
+                self.assertRaises(stage_install.InstallError) as refused:
+            stage_install.stage_install(dest, self.player, repo=self.repo, stage_dlls=_fake_stager)
+        self.assertEqual([path.name for path in dest.iterdir() if path.name.startswith(".staging")], [])
+        return str(refused.exception)
+
+    def test_an_update_whose_second_rename_fails_puts_the_old_copy_back(self):
+        """#5962: bin/ was gone until the next try."""
+        dest = self.root / "install"
+        stage_install.stage_install(dest, self.player, repo=self.repo, stage_dlls=_fake_stager)
+        self._make_portable(dest / "bin")
+        message = self._update_with_failing_renames(dest, "bin")
+        self.assertIn("INSTALL_IN_USE", message)
+        self.assertIn("The old one is still there", message)
+        self.assertEqual((dest / "bin" / "nakagawa_player.exe").read_bytes(), b"player")
+        self.assertTrue((dest / "bin" / "data" / "saves" / "UCUS00000.sav").is_file())
+        self.assertFalse((dest / "bin.old").exists())
+        stage_install.stage_install(dest, self.player, repo=self.repo, stage_dlls=_fake_stager)
+        self._assert_portable_kept(dest)
+
+    def test_an_update_that_cannot_put_the_old_copy_back_says_where_it_is_and_never_deletes_it(self):
+        dest = self.root / "install"
+        stage_install.stage_install(dest, self.player, repo=self.repo, stage_dlls=_fake_stager)
+        old = dest.resolve() / "bin.old"
+        message = self._update_with_failing_renames(dest, "bin", "bin.old")
+        self.assertIn("INSTALL_OLD_COPY_MOVED", message)
+        self.assertIn(f"The old one is in {old}.", message)
+        self.assertEqual((old / "nakagawa_player.exe").read_bytes(), b"player")
+        # The next try found no bin/ and deleted the leftover, the only copy, before its own renames.
+        self.assertIn(str(old), self._update_with_failing_renames(dest, "bin", "bin.old"))
+        self.assertEqual((old / "nakagawa_player.exe").read_bytes(), b"player")
+        # A try that can rename the leftover back but not the new folder ends with the old copy in place.
+        self.assertIn("The old one is still there", self._update_with_failing_renames(dest, "bin"))
+        self.assertEqual((dest / "bin" / "nakagawa_player.exe").read_bytes(), b"player")
+        stage_install.stage_install(dest, self.player, repo=self.repo, stage_dlls=_fake_stager)
+        self.assertEqual((dest / "bin" / "nakagawa_player.exe").read_bytes(), b"player v2")
+        self.assertFalse(old.exists())
+
+    def test_a_staged_folder_that_cannot_be_removed_does_not_hide_the_error(self):
+        dest = self.root / "install"
+        real = os.unlink
+
+        def unlink(path, *args, **kwargs):
+            if os.path.basename(path) == "SDL3.dll":
+                raise PermissionError(13, "held by another program")
+            return real(path, *args, **kwargs)
+
+        with mock.patch.object(stage_install, "_replace_owned", side_effect=stage_install.InstallError("INJECTED")), \
+                mock.patch.object(os, "unlink", unlink), self.assertRaisesRegex(stage_install.InstallError, "INJECTED"):
+            stage_install.stage_install(dest, self.player, repo=self.repo, stage_dlls=_fake_stager)
+
     @staticmethod
     def _make_portable(bin_dir: Path) -> None:
         (bin_dir / "data" / "saves").mkdir(parents=True)
@@ -313,6 +375,12 @@ class InstallTests(unittest.TestCase):
         self.assertEqual(len(calls), 1)
         self.assertIs(calls[0].get("runtime_manifest"), True)
 
+    def test_a_shortcut_starts_the_player_by_its_own_file_name(self):
+        """#5962: the shortcut named nakagawa_player.exe whatever the staged file was called."""
+        values = stage_install.shortcut_values(self.root / "Nak.lnk", self.root / "install", "--x", "my player.exe")
+        self.assertEqual(Path(values["NK_TARGET"]), self.root / "install" / "bin" / "my player.exe")
+        self.assertEqual(Path(values["NK_WORKDIR"]), self.root / "install" / "bin")
+        self.assertEqual(values["NK_ARGS"], "--x")
 
     @unittest.skipUnless(os.name == "nt", "Windows shortcuts")
     def test_shortcut_targets_the_installed_player(self):
@@ -433,6 +501,49 @@ class ShortcutRefusalThroughMainTests(unittest.TestCase):
         recorder.assert_not_called()
         self.assertFalse((self.root / "install").exists())
 
+    def test_a_shortcut_that_cannot_be_read_is_refused_before_staging(self):
+        """#5962: it may be the user's own, and it was replaced."""
+        (self.root / "Desktop").mkdir()
+        shortcut = self.root / "Desktop" / stage_install.SHORTCUT_NAME
+        shortcut.write_bytes(b"lnk")
+        with mock.patch.object(self, "_target", return_value=""):
+            status, err, staging, writer, _recorder = self._run("--desktop-shortcut")
+        self.assertEqual(status, 1)
+        self.assertIn(f"INSTALL_SHORTCUT_UNREADABLE: could not read what {shortcut} starts.", err)
+        staging.assert_not_called()
+        writer.assert_not_called()
+
+    def test_this_copys_shortcut_is_replaced_and_starts_the_player_by_its_name(self):
+        bin_dir = self.root / "install" / "bin"
+        bin_dir.mkdir(parents=True)
+        (bin_dir / "nakagawa_player.exe").write_bytes(b"MZ")  # the player before it was renamed
+        (self.root / "Desktop").mkdir()
+        (self.root / "Desktop" / stage_install.SHORTCUT_NAME).write_bytes(b"lnk")
+        with mock.patch.object(self, "_target", return_value=str(bin_dir / "nakagawa_player.exe")):
+            status, err, _staging, writer, _recorder = self._run("--desktop-shortcut")
+        self.assertEqual((status, err), (0, ""))
+        self.assertEqual(writer.call_args.args[3], "player.exe")
+
+    def test_a_restage_with_another_player_name_does_not_leave_a_dead_shortcut(self):
+        """The Windows half of #3921, which matters once a shortcut names the player's real file."""
+        install = self.root / "install"
+        (install / "bin").mkdir(parents=True)
+        (install / "bin" / "old name.exe").write_bytes(b"MZ")
+        shortcut = self.root / "Start" / stage_install.SHORTCUT_NAME
+        shortcut.parent.mkdir()
+        shortcut.write_bytes(b"lnk")
+        (install / stage_install.MARKER).write_text(json.dumps({"integration": [str(shortcut)]}), encoding="utf-8")
+        with mock.patch.object(self, "_target", return_value=str(install / "bin" / "old name.exe")):
+            for flags in ((), ("--desktop-shortcut",)):
+                with self.subTest(flags=flags):
+                    status, err, staging, _writer, _recorder = self._run(*flags)
+                    self.assertEqual(status, 1)
+                    self.assertIn(f"INSTALL_SHORTCUT_STALE: {shortcut} starts ", err)
+                    staging.assert_not_called()
+            status, err, _staging, writer, _recorder = self._run("--start-menu-shortcut")
+        self.assertEqual((status, err), (0, ""))
+        self.assertEqual(writer.call_args.args[0], shortcut)
+
     def test_a_relative_custom_shortcut_is_recorded_as_an_absolute_path(self):
         """--uninstall accepts only an absolute recorded path, so a relative --shortcut is recorded absolute."""
         with contextlib.chdir(self.root):
@@ -464,7 +575,7 @@ class ShortcutFlagTests(unittest.TestCase):
         self.written: list[Path] = []
         self.recorded: list[list[Path]] = []
 
-        def fake_write(shortcut, dest, arguments=stage_install.DEFAULT_ARGUMENTS):
+        def fake_write(shortcut, dest, arguments, player_name):
             self.written.append(Path(shortcut))
 
         def fake_record(dest, paths):
@@ -1242,6 +1353,125 @@ class LinuxInstallTests(unittest.TestCase):
         self.assertEqual(self._run_main("--dest", str(moved), "--add-desktop-entry")[0], 0)
         self.assertEqual(stage_install.desktop_entry_player(self._entry()),
                          (moved / "bin" / "nakagawa_player").resolve())
+
+    def _stage_main(self, dest: Path, *flags: str) -> tuple[int, str, str]:
+        """``--dest <dest>`` through main() from the fixture repository."""
+        real_stage = stage_install.stage_install
+
+        def stage_with_fixture(target, source, **kwargs):
+            return real_stage(target, source, repo=self.repo, **kwargs)
+
+        with mock.patch.object(stage_install, "stage_install", side_effect=stage_with_fixture):
+            return self._run_main("--dest", str(dest), "--player", str(self.player), *flags)
+
+    def test_uninstalling_one_copy_leaves_the_entry_of_another(self):
+        """#5962: A, then B, whose install writes the same entry name; A's uninstall took B's entry."""
+        first, second = self.root / "A", self.root / "B"
+        self.assertEqual(self._stage_main(first, "--desktop-shortcut")[0], 0)
+        original = self._entry().read_bytes()
+        # While A is there and has the entry, B doesn't take it, and is not staged either.
+        status, _out, err = self._stage_main(second, "--desktop-shortcut")
+        self.assertEqual(status, 1)
+        self.assertIn("INSTALL_DESKTOP_ENTRY_OTHER_COPY", err)
+        self.assertEqual(self._entry().read_bytes(), original)
+        self.assertFalse(second.exists())
+        # The user deletes A's entry by hand, or an earlier version let B take it: A's marker still lists it.
+        self._entry().unlink()
+        self.assertEqual(self._stage_main(second, "--desktop-shortcut")[0], 0)
+        entry, icon = self._entry().read_bytes(), self._icon().read_bytes()
+        summary = stage_install.uninstall(first)
+        self.assertFalse(first.exists())
+        self.assertEqual(self._entry().read_bytes(), entry)
+        self.assertEqual(self._icon().read_bytes(), icon)
+        self.assertEqual(summary["removed_integration"], [])
+        self.assertEqual(summary["skipped_integration"], [str(self._entry()), str(self._icon())])
+        # B's own uninstall still removes both.
+        summary = stage_install.uninstall(second)
+        self.assertEqual(summary["removed_integration"], [str(self._entry()), str(self._icon())])
+        self.assertFalse(self._entry().exists() or self._icon().exists())
+
+    def test_uninstalling_a_renamed_program_removes_its_entry(self):
+        """#5962: a build with its own name writes an entry of that name, which an uninstall run with the
+        default name skipped. The player's file name doesn't matter either."""
+        dest = self.root / "install"
+        self.player = self.player.rename(self.root / "example-player")
+        with mock.patch.object(stage_install, "DESKTOP_ENTRY_NAME", "example-fork.desktop"), \
+                mock.patch.object(stage_install, "DESKTOP_ICON_NAME", "example-fork.png"):
+            self.assertEqual(self._stage_main(dest, "--desktop-shortcut")[0], 0)
+        entry = self._entry().with_name("example-fork.desktop")
+        icon = self._icon().with_name("example-fork.png")
+        self.assertEqual(stage_install.desktop_entry_player(entry), dest.resolve() / "bin" / "example-player")
+        self.assertTrue(icon.is_file())
+        summary = stage_install.uninstall(dest)
+        self.assertEqual(summary["removed_integration"], [str(entry), str(icon)])
+        self.assertFalse(entry.exists() or icon.exists())
+
+    def test_an_install_of_v0_0_4_uninstalls_with_its_entry_and_icon(self):
+        """v0.0.4 recorded the same paths and wrote nakagawa_player in the entry whatever the player's name."""
+        dest = self.root / "install"
+        self.player = self.player.rename(self.root / "example-player")
+        self.assertEqual(self._stage_main(dest)[0], 0)
+        bin_dir = dest.resolve() / "bin"
+        escape = stage_install._entry_string  # changes nothing in a Linux path like this one
+        for path in (self._entry(), self._icon()):
+            path.parent.mkdir(parents=True)
+        self._entry().write_text(
+            "[Desktop Entry]\nType=Application\nName=Nakagawa Recomp\nComment=Nakagawa Recomp player\n"
+            f'Exec="{bin_dir}/nakagawa_player"\nTryExec={escape(str(bin_dir / "nakagawa_player"))}\nPath={escape(str(bin_dir))}\n'
+            f"Icon={self._icon()}\nStartupWMClass=nakagawa-recomp\nTerminal=false\nCategories=Game;\n",
+            encoding="utf-8")
+        self._icon().write_bytes(b"icon")
+        stage_install.record_integration(dest, [self._entry(), self._icon()])
+        summary = stage_install.uninstall(dest)
+        self.assertEqual(summary["removed_integration"], [str(self._entry()), str(self._icon())])
+        self.assertEqual(summary["skipped_integration"], [])
+        self.assertFalse(dest.exists() or self._entry().exists() or self._icon().exists())
+
+    def test_an_icon_goes_when_its_entry_was_deleted_by_hand_and_an_edited_marker_deletes_no_picture(self):
+        dest = self.root / "install"
+        self.assertEqual(self._stage_main(dest, "--desktop-shortcut")[0], 0)
+        self._entry().unlink()
+        pictures = [self._icon().with_name("another-program.png"), self.root / stage_install.DESKTOP_ICON_NAME]
+        for picture in pictures:
+            picture.write_bytes(b"picture")
+        stage_install.record_integration(dest, pictures)
+        summary = stage_install.uninstall(dest)
+        self.assertEqual(summary["removed_integration"], [str(self._icon())])
+        self.assertEqual(summary["skipped_integration"], [str(picture) for picture in pictures])
+        self.assertTrue(all(picture.is_file() for picture in pictures))
+
+    def test_a_users_own_entry_stops_an_install_before_it_changes_anything(self):
+        """#5962: --desktop-shortcut replaced any entry of the name, and --add-desktop-entry one that names
+        its program without a folder."""
+        dest = self.root / "install"
+        self.assertEqual(self._stage_main(dest)[0], 0)
+        before = self._tree(dest)
+        self._entry().parent.mkdir(parents=True)
+        head = "[Desktop Entry]\nType=Application\nName=Mine\nExec=nakagawa_player --fullscreen\n"
+        for name, tail in {"no TryExec": "", "no folder": "TryExec=nakagawa_player\n",
+                           "a program that is gone": f"TryExec={self.root / 'gone' / 'nakagawa_player'}\n"}.items():
+            for flag in ("--desktop-shortcut", "--start-menu-shortcut", "--add-desktop-entry"):
+                with self.subTest(entry=name, flag=flag):
+                    self._entry().write_text(head + tail, encoding="utf-8")
+                    status, _out, err = self._stage_main(dest, flag)
+                    self.assertEqual(status, 1)
+                    self.assertIn(f"INSTALL_DESKTOP_ENTRY_NOT_OURS: {self._entry()} ", err)
+                    self.assertEqual(self._entry().read_text(encoding="utf-8"), head + tail)
+                    self.assertFalse(self._icon().exists())
+                    self.assertEqual(self._tree(dest), before)
+
+    def test_a_percent_sign_is_refused_before_the_old_copy_is_touched(self):
+        """#5962: the refusal came from the entry writer, after bin/ and source/ were replaced."""
+        dest = self.root / "100% games"
+        status, _out, err = self._stage_main(dest, "--desktop-shortcut")
+        self.assertEqual(status, 1)
+        self.assertIn("INSTALL_DESKTOP_ENTRY_PERCENT", err)
+        self.assertFalse(dest.exists())
+        # Without an entry the folder is fine, and a refused update leaves that copy as it was.
+        self.assertEqual(self._stage_main(dest)[0], 0)
+        before = self._tree(dest)
+        self.assertIn("INSTALL_DESKTOP_ENTRY_PERCENT", self._stage_main(dest, "--desktop-shortcut")[2])
+        self.assertEqual(self._tree(dest), before)
 
     def test_remove_desktop_entry_removes_only_this_folders_entry(self):
         first = self._unpacked_archive("first")
@@ -2634,7 +2864,15 @@ class UninstallTests(unittest.TestCase):
         self.shortcuts = self.root / "Programs"
         self.shortcuts.mkdir()
         self.lnk = self.shortcuts / stage_install.SHORTCUT_NAME
-        self.lnk.write_bytes(b"lnk")
+        # Only Windows writes and reads a real .lnk; here each one holds the path of what it starts.
+        self.lnk.write_text(str(self.dest / "bin" / "nakagawa_player.exe"), encoding="utf-8")
+        for patcher in (
+            mock.patch.object(stage_install, "IS_WINDOWS", True),
+            mock.patch.object(stage_install, "read_shortcut_target",
+                              side_effect=lambda shortcut: shortcut.read_text(encoding="utf-8")),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
         stage_install.record_integration(self.dest, [self.lnk])
 
     def _user_files(self):
@@ -2647,6 +2885,26 @@ class UninstallTests(unittest.TestCase):
         self.assertFalse(self.lnk.exists())
         self.assertEqual(summary["removed_integration"], [str(self.lnk)])
         self.assertEqual(summary["left_in_folder"], [])
+
+    def test_a_shortcut_that_starts_another_copy_or_cannot_be_read_stays(self):
+        """#5962: another copy installed later writes the same shortcut name."""
+        for name, target in (("another copy", str(self.root / "B" / "bin" / "nakagawa_player.exe")),
+                             ("unreadable", "")):
+            with self.subTest(target=name):
+                self.lnk.write_text(target, encoding="utf-8")
+                summary = stage_install.uninstall(self.dest, dry_run=True)
+                self.assertEqual(summary["removed_integration"], [])
+                self.assertEqual(summary["skipped_integration"], [str(self.lnk)])
+        stage_install.uninstall(self.dest)
+        self.assertFalse(self.dest.exists())
+        self.assertTrue(self.lnk.is_file())
+
+    def test_a_v0_0_4_shortcut_of_a_renamed_player_is_removed(self):
+        """v0.0.4 wrote nakagawa_player.exe as the target even when the player had another name."""
+        self._rewrite_marker(lambda record: record.update(player="bin/example.exe"))
+        (self.dest / "bin" / "nakagawa_player.exe").rename(self.dest / "bin" / "example.exe")
+        self.assertEqual(stage_install.uninstall(self.dest)["removed_integration"], [str(self.lnk)])
+        self.assertFalse(self.lnk.exists())
 
     def test_never_touches_the_per_user_folders(self):
         before = self._user_files()
@@ -2843,8 +3101,9 @@ class UninstallTests(unittest.TestCase):
             summary = stage_install.uninstall(self.dest)
         self.assertTrue(custom.is_file())
         self.assertTrue(notes.is_file())
-        self.assertCountEqual(summary["skipped_integration"], [str(custom), str(notes)])
-        reader.assert_called_once_with(custom)  # never asked what a file that is no .lnk starts
+        self.assertCountEqual(summary["skipped_integration"], [str(self.lnk), str(custom), str(notes)])
+        # Never asked what a file that is no .lnk starts.
+        self.assertEqual([call.args[0] for call in reader.call_args_list], [self.lnk, custom])
 
     def _rewrite_marker(self, change):
         marker = self.dest / stage_install.MARKER

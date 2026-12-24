@@ -482,8 +482,9 @@ Showing files on the Saves page is not enough.
   program folder if you still want to remove it. Per-user data and shortcuts outside it stay in place.
 - A folder made by `tools/stage_install.py --dest`: run
   `python tools/stage_install.py --uninstall --dest "<folder>"` (add `--dry-run` to see the list first). It removes
-  managed entries such as `bin\`, `source\` and eligible shortcuts and desktop entries from the install
-  record. Move files you added inside managed directories before uninstalling. In a regular `bin` directory
+  managed entries such as `bin\`, `source\`, and the shortcuts and desktop entries from the install
+  record that still start this copy. One that starts another copy, or that it cannot read, stays and is listed
+  under `skipped_integration`. Move files you added inside managed directories before uninstalling. In a regular `bin` directory
   the uninstaller keeps `data` and `portable.txt`, each also without the other. It also keeps entries with those
   names in a regular `bin.old` directory left by an interrupted update. On Windows the names are matched
   without regard to letter case. On Linux the names must match exactly. The install marker stays when any
@@ -599,8 +600,8 @@ Make or Python; `BUILD_LIBRARIES_MISSING` for Vulkan or SDL3, whose Fedora packa
    install folder with a percent sign (GNOME does not start such an entry), a line break or another control
    character other than a tab (an entry cannot hold one), and a symbolic link on the way to the entry or the icon
    ([#4348](https://github.com/Jstar269/nakagawa-recomp/issues/4348) tracks a gap in that link check). It does not
-   replace an entry that has no `TryExec` line, which it did not write, or the entry of another copy whose player is
-   still there. If you move the folder, run it again.
+   replace a menu entry of your own with that file name, or the entry of another copy whose player is
+   still there; it names the file that is in the way. If you move the folder, run it again.
 
 **Where things live.** Your settings, data and saves are in `~/.local/share/Nakagawa` (or
 `$XDG_DATA_HOME/Nakagawa`), the cache in `~/.cache/nakagawa-recomp` and the logs in
@@ -1294,7 +1295,7 @@ an entry under Apps & features. It makes no network call.
 - **One copy per shortcut name:** the installer and `tools/stage_install.py` write the same Start-menu shortcut, so
   Setup refuses to install while a shortcut of that name starts another copy (for example one made by
   `stage_install.py`), and `stage_install.py --shortcut`, `--start-menu-shortcut` and `--desktop-shortcut` refuse to
-  replace a shortcut that starts another existing copy (a shortcut whose program is gone is replaced). Uninstall or
+  replace a shortcut that starts another existing copy or that cannot be read (a shortcut whose program is gone is replaced). Uninstall or
   delete that copy and its shortcut first. The two also never share a folder: Setup refuses a folder
   `stage_install.py` set up, and `stage_install.py` refuses a folder with Setup's `unins000.exe`
   (`INSTALL_DESTINATION_INSTALLER_OWNED`).

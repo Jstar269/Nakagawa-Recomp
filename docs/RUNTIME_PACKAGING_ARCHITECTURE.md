@@ -1124,8 +1124,8 @@ only; the per-user folders above stay until the user deletes them.
   title inputs are not keyed on an epoch and survive.
 * **Uninstall removes only what the install wrote.** `python tools/stage_install.py --uninstall --dest
   <folder>` removes `bin/`, `source/`, the icon, the install marker and the shortcuts and desktop entries the
-  marker records, and nothing else: it never reads or deletes the per-user folders above, a file
-  the user added beside the install survives, a recorded path with a name the tool does not write is skipped, and
+  marker records that still start this copy, and nothing else: it never reads or deletes the per-user folders above, a file
+  the user added beside the install survives, a recorded shortcut of another copy is skipped, and
   a folder with no marker is refused. In portable mode `bin/data` and `bin/portable.txt` stay. An unpacked ZIP is
   removed by deleting its folder. `tools/test_stage_install.py` (`UninstallTests`) covers each rule. The
   `Setup.exe` uninstaller follows the same rule: it removes what Setup installed and keeps the per-user folders
