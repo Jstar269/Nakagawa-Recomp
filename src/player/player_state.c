@@ -10847,6 +10847,16 @@ static bool player_app_start_package_build_view(PlayerApp *app, int game_index,
             "Back to library", VIEW_LIBRARY);
         return false;
     }
+    /* Starting here would take the session from a finished build whose package check has not
+       reported, and a queued one would wait again with the queue paused (#5910). */
+    if (player_app_build_check_outstanding(app)) {
+        player_app_set_error(
+            app, "PACKAGE_BUILD_IN_PROGRESS", "Last build still being checked",
+            "Nakagawa is still checking the build that just finished. Wait a moment, then "
+            "start the build again.",
+            "Back to library", VIEW_LIBRARY);
+        return false;
+    }
     if (game_index < 0 || game_index >= app->game_count) return false;
     /* A build for Android is the stock package, so the entry's enhancement has no say. */
     GameRecord target;
@@ -11616,6 +11626,13 @@ bool player_app_prereq_start_fetch(PlayerApp *app, const char *python_path,
     if (app->build_session.is_building || app->build_session.stop_pending) {
         player_app_prereq_fail(app, "PACKAGE_BUILD_IN_PROGRESS",
             "A build is already running. Wait for it to finish before starting another.");
+        return false;
+    }
+    /* Nor may the fetcher take the session from a finished build that is still checked. */
+    if (player_app_build_check_outstanding(app)) {
+        player_app_prereq_fail(app, "PACKAGE_BUILD_IN_PROGRESS",
+            "Nakagawa is still checking the build that just finished. Wait a moment, then try "
+            "again.");
         return false;
     }
     app->prerequisite_session_generation = app->build_session.session_generation;

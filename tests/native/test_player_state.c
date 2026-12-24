@@ -12301,10 +12301,10 @@ typedef enum {
     CHECK_HELD, CHECK_LAST, CHECK_HELD_LAST, CHECK_REMOVED
 } QueueCheckCase;
 
-/* The build queue's game leaves the library, moves or gets a second image while its finished
-   build's package check is outstanding (#4485). Taking the check and the generation a worker
-   carries are the calls of the player loop (main.c); no worker runs here. */
-static void test_queue_check_case(const char *root, QueueCheckCase scenario) {
+static const char *const queue_check_ids[] = {"TEST00071", "TEST00072", "TEST00073"};
+
+/* A launcher with the first `games` synthetic discs, none with a package. */
+static PlayerApp *queue_check_app(const char *root, int games) {
     PlayerApp *app = calloc(1, sizeof(*app));
     assert(app);
     char path[NATIVE_TEST_PATH_MAX];
@@ -12315,27 +12315,37 @@ static void test_queue_check_case(const char *root, QueueCheckCase scenario) {
     snprintf(path, sizeof(path), "%s%clibrary.json", root, sep);
     assert(strlen(path) < sizeof(app->library.library_path));
     memcpy(app->library.library_path, path, strlen(path) + 1u);
-    static const char *const ids[] = {"TEST00071", "TEST00072"};
-    for (int i = 0; i < 2; ++i) {
+    for (int i = 0; i < games; ++i) {
+        const char *id = queue_check_ids[i];
         GameRecord game = {0};
-        snprintf(game.disc_id, sizeof(game.disc_id), "%s", ids[i]);
+        snprintf(game.disc_id, sizeof(game.disc_id), "%s", id);
         snprintf(game.title_name, sizeof(game.title_name), "Check %d", i);
         snprintf(game.title_id, sizeof(game.title_id), "experimental-test0007%d", i + 1);
         snprintf(game.selected_executable, sizeof(game.selected_executable), "EBOOT.BIN");
         snprintf(path, sizeof(path), "%s%c%d.iso", root, sep, i);
         assert(strlen(path) < sizeof(game.iso_path));
         memcpy(game.iso_path, path, strlen(path) + 1u);
-        write_player_package_preflight_iso(path, ids[i], game.title_name, false);
+        write_player_package_preflight_iso(path, id, game.title_name, false);
         game.iso_size_bytes = (uint64_t)nk_platform_get_file_size(path);
         game.is_experimental = true;
         game.executable_eboot_kind = NK_ISO_EXEC_MIPS_ELF32;
         game.executable_selection = NK_ISO_EXEC_SELECTION_EBOOT;
-        write_experimental_profile_fixture(root, ids[i], game.title_id, "EBOOT.BIN", FIXTURE_SHA256);
+        write_experimental_profile_fixture(root, id, game.title_id, "EBOOT.BIN", FIXTURE_SHA256);
         assert(nk_library_add_or_update(&app->library, &game) == NK_OK);
     }
     assert(nk_library_save(&app->library, app->library.library_path) == NK_OK);
     player_app_sync_library(app);
     player_app_set_view(app, VIEW_LIBRARY);
+    return app;
+}
+
+/* The build queue's game leaves the library, moves or gets a second image while its finished
+   build's package check is outstanding (#4485). Taking the check and the generation a worker
+   carries are the calls of the player loop (main.c); no worker runs here. */
+static void test_queue_check_case(const char *root, QueueCheckCase scenario) {
+    const char *const *ids = queue_check_ids;
+    const char sep = nk_platform_path_separator();
+    PlayerApp *app = queue_check_app(root, 2);
     GameRecord other = app->games[player_app_find_game_by_disc_id(app, ids[0])];
     assert(nk_shared_path_join(other.iso_path, sizeof(other.iso_path), root, "other.iso", sep,
                                NK_SHARED_PATH_JOIN_ALWAYS, NK_SHARED_PATH_REQUIRE_FIT));
@@ -12381,6 +12391,7 @@ static void test_queue_check_case(const char *root, QueueCheckCase scenario) {
            finished build must not end in the card for one that is not. */
         app->games[index].enhancement_package_id[0] = '\0';
         app->rebuild_queue.active = false;
+        player_app_build_check_reported(app);
         assert(player_app_start_package_build(app, index) && app->build_session.is_building);
         poll_player_package_build_to_terminal(app);
         assert(player_app_build_ready_for_check(app) && !player_app_rebuild_queue_owns_build(app));
@@ -12518,6 +12529,68 @@ static void test_queue_check_case(const char *root, QueueCheckCase scenario) {
     assert(!queue->active);
     free(app);
 }
+
+/* #5910: the cases below step a queue of synthetic discs as main.c does. */
+static int queue_case_game(const PlayerApp *app, int i) {
+    int index = player_app_find_game_by_disc_id(app, queue_check_ids[i]);
+    assert(index >= 0);
+    return index;
+}
+
+static PlayerApp *queue_case_begin(const char *root, int games) {
+    PlayerApp *app = queue_check_app(root, games);
+    int length = snprintf(app->settings_path, sizeof(app->settings_path), "%s%csettings.json",
+                          root, nk_platform_path_separator());
+    assert(length > 0 && (size_t)length < sizeof(app->settings_path));
+    memset(&app->rebuild_queue, 0, sizeof(app->rebuild_queue));
+    assert(player_app_rebuild_queue_save(app));
+    return app;
+}
+
+static void queue_case_end(PlayerApp *app) {
+    memset(&app->rebuild_queue, 0, sizeof(app->rebuild_queue));
+    assert(player_app_rebuild_queue_save(app));
+    free(app);
+}
+
+static bool queue_case_builds(const PlayerApp *app, int i) {
+    return app->build_session.is_building && player_app_rebuild_queue_owns_build(app) &&
+           strcmp(app->build_session.disc_id, queue_check_ids[i]) == 0;
+}
+
+/* A build started by hand while the queue's last one is still checked took its session, so
+   the queue put that one back and paused. It says to wait instead. */
+static void test_queue_case_build_during_check(const char *root) {
+    PlayerApp *app = queue_case_begin(root, 2);
+    PlayerRebuildQueue *queue = &app->rebuild_queue;
+    char disc[MAX_DISC_ID_LEN] = "";
+    uint64_t taken = 0;
+    int card = -1;
+    assert(player_app_build_queue_add(app, queue_case_game(app, 0)));
+    player_app_rebuild_queue_step(app);
+    assert(queue_case_builds(app, 0));
+    poll_player_package_build_to_terminal(app);
+    assert(player_app_take_build_check(app, disc, &taken, &card));
+    assert(player_app_build_check_outstanding(app));
+
+    assert(!player_app_start_package_build(app, queue_case_game(app, 1)));
+    assert(app->active_view == VIEW_ERROR && app->last_error.return_view == VIEW_LIBRARY);
+    assert(strcmp(app->last_error.title, "Last build still being checked") == 0);
+    /* Nor does a tools download that is retried now take it. */
+    assert(!player_app_prereq_start_fetch(app, "python", "nk_cli.py", root, root));
+    assert(app->build_session.session_generation == taken);
+    player_app_set_view(app, VIEW_LIBRARY);
+    player_app_rebuild_queue_step(app);
+    assert(queue->active && !queue->paused && queue->entries[0].state == PLAYER_REBUILD_ACTIVE);
+
+    player_app_rebuild_queue_build_checked(app, true);
+    assert(queue->entries[0].state == PLAYER_REBUILD_DONE && !queue->active);
+    assert(player_app_start_package_build(app, queue_case_game(app, 1)));
+    assert(app->build_session.is_building);
+    poll_player_package_build_to_terminal(app);
+    queue_case_end(app);
+    puts("[PLAYER_STATE_TEST] a build by hand waits for the queue's package check PASS");
+}
 #endif
 
 static void test_queue_removed_during_check(const char *self) {
@@ -12547,6 +12620,7 @@ static void test_queue_removed_during_check(const char *self) {
     nk_ps_set_env("NAKAGAWA_TEST_PACKAGE_REBUILD_MODE", "reuse");
     for (int scenario = CHECK_MOVED; scenario <= CHECK_REMOVED; ++scenario)
         test_queue_check_case(root, (QueueCheckCase)scenario);
+    test_queue_case_build_during_check(root);
     restore_environment_value("PATH", old_path, had_path);
     restore_environment_value("PYTHON", old_python, had_python);
     restore_environment_value("NAKAGAWA_TEST_PACKAGE_REBUILD_MODE", old_mode, had_mode);
@@ -13006,6 +13080,7 @@ static void test_back_before_build_poll(PlayerApp *app) {
     nk_ps_set_env("NAKAGAWA_TEST_PACKAGE_REBUILD_MODE", "reuse");
     assert(player_app_start_package_build(app, 0));
     back_before_first_build_poll(app, 0);
+    player_app_build_check_reported(app);
 
     nk_ps_set_env("NAKAGAWA_TEST_PACKAGE_REBUILD_MODE", "fail-after-pass");
     assert(player_app_start_package_build(app, 0));
