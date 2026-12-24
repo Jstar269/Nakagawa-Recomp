@@ -1666,6 +1666,7 @@ NkResult nk_launch_prepare_session_with_declarations(
     session->config.resolution_scale = 1;
     session->config.present_scaling = NK_PRESENT_SCALING_SHARP;
     session->config.present_upscale = NK_PRESENT_UPSCALE_OFF;
+    session->config.fast_forward_speed = 3;
     session->config.fps_cap = -1;
     session->config.fullscreen = false;
     session->config.vsync = true;
@@ -2668,6 +2669,7 @@ static NkResult launch_start_child(NkLaunchSession *session) {
     char env_disc_id[NK_MAX_DISC_ID_LEN + 16];
     char env_ace[sizeof(session->config.ace_spec) + 8];
     char env_ace_report[NK_MAX_PATH + 16];
+    char env_ff_speed[32];
     char env_texpack[NK_MAX_PATH + 24];
     char env_ui_root[NK_MAX_PATH + 16];
     char env_launcher_display[96];
@@ -2925,6 +2927,10 @@ static NkResult launch_start_child(NkLaunchSession *session) {
         }
         envp[env_count++] = env_ace;
         envp[env_count++] = load_auto ? "SR_ACE_LOAD_AUTO=1" : "SR_ACE_LOAD_AUTO=0";
+        const int ff_speed = session->config.fast_forward_speed;
+        snprintf(env_ff_speed, sizeof(env_ff_speed), "SR_FAST_FORWARD_SPEED=%d",
+                 ace_on && ff_speed >= 2 && ff_speed <= 8 ? ff_speed : 3);
+        envp[env_count++] = env_ff_speed;
         /* Always set too: empty unless this Ace run has a report path, so an inherited path
            can never receive (and replace a file with) the runtime's report. */
         snprintf(env_ace_report, sizeof(env_ace_report), "SR_ACE_REPORT=%s",

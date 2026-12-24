@@ -1336,6 +1336,8 @@ NkUiTextBackend nk_ui_text_fixed(void);
 #define NK_UI_EN_ADAPTER_LOADING_AUTOMATIC "Automatic"
 #define NK_UI_EN_ADAPTER_LOADING_SHORT_WAITS "Short waits (Ace)"
 #define NK_UI_EN_ADAPTER_LOADING_DESCRIPTION "Automatic speeds up disc loading while the game is silent. Rebuild older builds to use it. Short waits skips the loading waits named in an Ace build, which changes the game's timing."
+#define NK_UI_EN_ADAPTER_FAST_FORWARD_SPEED "Fast forward speed"
+#define NK_UI_EN_ADAPTER_FAST_FORWARD_DESCRIPTION "How fast a game runs while you hold Tab or turn fast forward on with F9. Rebuild older builds to use it."
 #define NK_UI_EN_ADAPTER_LOADING_ACE_REQUIRED "Short waits works only in Ace, with a build that names the game's loading waits. Automatic also works in Enhanced."
 #define NK_UI_EN_ADAPTER_MODE_ACE_DESCRIPTION "Ace is Enhanced plus this game's own 60 FPS game logic."
 #define NK_UI_EN_ADAPTER_TEXPACK_NONE "None"

@@ -335,6 +335,7 @@ static int write_launch_environment_probe(void) {
     const char *reduce_motion = getenv("SR_REDUCE_MOTION");
     const char *ace = getenv("SR_ACE");
     const char *ace_load_auto = getenv("SR_ACE_LOAD_AUTO");
+    const char *ff_speed = getenv("SR_FAST_FORWARD_SPEED");
     const char *ace_report = getenv("SR_ACE_REPORT");
     const char *texpack = getenv("SR_TEX_REPLACE");
     const char *texdump = getenv("SR_TEX_DUMP");
@@ -381,6 +382,7 @@ static int write_launch_environment_probe(void) {
                      "SR_REDUCE_MOTION=%s\n"
                      "SR_ACE=%s\n"
                      "SR_ACE_LOAD_AUTO=%s\n"
+                     "SR_FAST_FORWARD_SPEED=%s\n"
                      "SR_ACE_REPORT=%s\n"
                      "SR_TEX_REPLACE=%s\n"
                      "SR_TEX_DUMP=%s\n"
@@ -423,6 +425,7 @@ static int write_launch_environment_probe(void) {
                      reduce_motion ? reduce_motion : "<unset>",
                      ace ? ace : "<unset>",
                      ace_load_auto ? ace_load_auto : "<unset>",
+                     ff_speed ? ff_speed : "<unset>",
                      ace_report ? ace_report : "<unset>",
                      texpack ? texpack : "<unset>",
                      texdump ? texdump : "<unset>",
@@ -1370,8 +1373,29 @@ static void test_no_iso_child_environment(const char *test_executable,
             snprintf(expected, sizeof(expected), "SR_ACE=%s\n", session.config.ace_spec);
             assert(strstr(observed, expected) && strstr(observed, "SR_ACE_LOAD_AUTO=0\n"));
         }
+        /* The fast-forward speed (#2579) rides beside the line, never on it; a value outside 2 to 8
+           and an Authentic run export the default, over an inherited one. */
+        bool had_ff_speed;
+        char *old_ff_speed = capture_environment_value("SR_FAST_FORWARD_SPEED", &had_ff_speed);
+        assert(session.config.fast_forward_speed == 3);
+        static const struct { int chosen; const char *sent; } speeds[] = {
+            {3, "3"}, {2, "2"}, {8, "8"}, {1, "3"}, {9, "3"}, {0, "3"},
+        };
+        snprintf(session.config.ace_spec, sizeof(session.config.ace_spec), "v1;tier=enhanced;%s", rest);
+        for (size_t i = 0; i < sizeof(speeds) / sizeof(speeds[0]); ++i) {
+            session.config.fast_forward_speed = speeds[i].chosen;
+            set_environment_value("SR_FAST_FORWARD_SPEED", "5");
+            run_probe(&session, report_path, observed, sizeof(observed));
+            snprintf(expected, sizeof(expected), "\nSR_FAST_FORWARD_SPEED=%s\n", speeds[i].sent);
+            assert(strstr(observed, expected) && !strstr(session.config.ace_spec, "ffspeed"));
+        }
+        session.config.fast_forward_speed = 8;
         snprintf(session.config.ace_spec, sizeof(session.config.ace_spec), "off");
         run_probe(&session, report_path, observed, sizeof(observed));
+        assert(strstr(observed, "\nSR_FAST_FORWARD_SPEED=3\n") != NULL);
+        restore_environment_value("SR_FAST_FORWARD_SPEED", old_ff_speed, had_ff_speed);
+        free(old_ff_speed);
+        session.config.fast_forward_speed = 3;
         assert(strstr(observed, "SR_ACE=off\n") && strstr(observed, "SR_ACE_LOAD_AUTO=0\n"));
         session.config.headless_accept_presented_frames = 3u;
         run_probe(&session, report_path, observed, sizeof(observed));

@@ -8534,6 +8534,72 @@ static void test_fast_forward_paces_the_guest_clock(void) {
     g_ace_on = ace_was;
 }
 
+/* #2579: SR_FAST_FORWARD_SPEED chooses the speed the keys turn on, 2 to 8, and 3 without it. Guest
+ * time is continuous where it starts and stops, whatever the speed; an Authentic run and the
+ * deterministic and turbo clocks have none; automatic loading speed keeps its own.
+ * MUTANT: use SCHED_FAST_FORWARD_SPEED in vblank_pace -- every speed but 3 fails.
+ * MUTANT: do not clamp -- 1, 9 and -4 run at those speeds. */
+static void test_fast_forward_speed_is_a_setting(void) {
+    static const struct { const char *text; int number; uint32_t speed; } cells[] = {
+        {NULL, 1, 3u}, {"", 1, 3u}, {"2", 1, 2u}, {"5", 1, 5u}, {"8", 1, 8u}, {"1", 1, 2u},
+        {"0", 1, 2u}, {"-4", 1, 2u}, {"9", 1, 8u}, {"99999999999999999999", 1, 8u},
+        {"fast", 0, 3u}, {"4x", 0, 3u},
+    };
+    const int ace_was = g_ace_on;
+    for (size_t i = 0; i < sizeof cells / sizeof cells[0]; i++) {
+        uint32_t speed = 0u;
+        expect(sched_ff_speed_parse(cells[i].text, &speed) == cells[i].number &&
+                   speed == cells[i].speed,
+               "fast-forward speed: a number goes to the nearest of 2 to 8, anything else to 3");
+        pause_test_set_env("SR_FAST_FORWARD_SPEED", cells[i].text);
+        sched_ff_setup();
+        pause_test_set_env("SR_FAST_FORWARD_SPEED", NULL);
+        expect(s_ff_setting == cells[i].speed, "fast-forward speed: read from the environment");
+
+        reset_sched();
+        ff_reset();
+        begin_clock_fixture(1, 0u);
+        disable_vblank_sources();
+        s_det_clock = 0;
+        g_ace_on = 1;
+        set_host_us(1000u);
+        ace_ff_hold(1);
+        const uint64_t before = pace_ns();
+        s_vbl_next_ns = 0u;                 /* overdue: no wait at the switch */
+        vblank_pace();
+        expect(sched_fast_forward_speed() == speed && pace_ns() == before,
+               "fast-forward speed: guest time is continuous where it starts");
+        g_test_host_ns += 7000000u;
+        expect(pace_ns() == before + 7000000ull * speed,
+               "fast-forward speed: guest time runs that many times the host clock");
+        const uint64_t at_stop = pace_ns();
+        ace_ff_hold(0);
+        s_vbl_next_ns = 0u;
+        vblank_pace();
+        expect(sched_fast_forward_speed() == 1u && pace_ns() == at_stop,
+               "fast-forward speed: guest time is continuous where it stops");
+    }
+
+    s_ff_setting = 5u;
+    for (int i = 0; i < 3; i++) {           /* Authentic, the deterministic clock, the turbo clock */
+        reset_sched();
+        ff_reset();
+        begin_clock_fixture(i != 2, 0u);
+        disable_vblank_sources();
+        g_ace_on = i != 0;
+        s_det_clock = i == 1;
+        ace_ff_hold(1);
+        vblank_pace();
+        expect(sched_fast_forward_speed() == 1u,
+               "fast-forward speed: none in Authentic or on the deterministic or turbo clock");
+        s_det_clock = 0;
+    }
+    ff_reset();
+    s_ff_setting = SCHED_FAST_FORWARD_SPEED;
+    s_host_ns_fn = NULL;
+    g_ace_on = ace_was;
+}
+
 /* S19 (#4657): the away hold of #4515 with fast forward on. Both lifecycle edges come in one poll
  * while guest time runs SCHED_FAST_FORWARD_SPEED times the host clock. The guest clock stands where
  * the game left it, not the time away times the speed on: the read before the boundary leaves the
@@ -9234,6 +9300,7 @@ int main(int argc, char **argv) {
     test_module_start_thread_is_deleted_on_return();
     test_paced_vtime_is_host_anchored();
     test_fast_forward_paces_the_guest_clock();
+    test_fast_forward_speed_is_a_setting();
     test_pause_s19_away_hold_at_fast_forward_speed();
     test_auto_load_clock_gates_and_stops();
     test_preempt_timer_deadline_is_a_host_time_after_fast_forward();

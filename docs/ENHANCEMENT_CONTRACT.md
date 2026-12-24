@@ -2382,13 +2382,19 @@ window's keys turn it on, and it never runs in an Authentic run.
   key counts while the on-screen keyboard has the keys. The scheduler applies a key's change at its next VBLANK
   (`src/rt/sched.c`, `sched_fast_forward_*` in `src/rt/recomp.h`); the pause stops fast forward at once, and a toggle
   still on starts it again at the first VBLANK after the pause. The pause menu's controls page lists both keys.
-- **What runs fast.** The paced clock samples guest time from the host monotonic clock run at
-  `SCHED_FAST_FORWARD_SPEED` (3) times its rate, re-anchored at each change so guest time is continuous. VBLANKs, timed
+- **Speed.** `SR_FAST_FORWARD_SPEED`, 2 to 8 times normal speed and 3 without it (`SCHED_FAST_FORWARD_SPEED`); a
+  number outside that takes the nearest, any other text the default, each with a log line. The launcher always exports
+  it from **Fast forward speed** on the Advanced tab, set for the library or for one game, beside the `SR_ACE` line and
+  not on it: a runtime built before the setting refuses a line with a key it does not know, while it ignores the
+  variable and keeps 3x. Automatic loading speed (10.15.1) keeps its own 16x: it runs only while a silent load does,
+  where nobody plays, so the speed a player can follow is not the one it needs.
+- **What runs fast.** The paced clock samples guest time from the host monotonic clock run at the chosen speed
+  times its rate, re-anchored at each change so guest time is continuous. VBLANKs, timed
   waits and the RTC all follow that one clock, so the guest sees the events it always sees, in the same order and at
   the same guest times, only sooner in wall time. A host that cannot keep up skips VBLANK slots, as it does at normal
   speed.
-- **What the guest sees differently.** Its clock runs ahead of wall time by twice the time fast forward was on (two
-  extra seconds of guest time for each second at 3x). The host audio device is given no audio while it runs. The
+- **What the guest sees differently.** Its clock runs ahead of wall time by the extra speed for as long as fast
+  forward was on (at 3x, two extra seconds of guest time for each second). The host audio device is given no audio while it runs. The
   blocking audio outputs and the queue depth the guest reads come from the same guest-time model as under the
   deterministic clock, seeded with the host queue's depth when fast forward starts, so the game paces its sound as it
   would on a PSP. When it stops, the guest reads the host queue again, which drained while nothing was pushed.
@@ -2397,13 +2403,15 @@ window's keys turn it on, and it never runs in an Authentic run.
   LIMITED in the report, and the first full second at normal speed brings the readout back (`ace_note_fast_forward`
   in `src/rt/ace.h`). Smooth motion makes no in-betweens while it runs (section 10.6), so the report's
   `smooth_motion` block and in-between count hold only pictures made at normal speed.
-- **Limit.** With **Frame pacing** set to no extra cap and vsync on, each present waits for the display, so fast
-  forward runs no faster than the display's refresh allows: about 1x on a 60 Hz display. Under the default PSP
-  timing, presents beyond the scanout rate are dropped and the guest never waits on them.
+- **Presents.** The guest does not wait for the display. Under the default PSP timing, presents beyond the scanout rate
+  are dropped (`present_slot_due` in `src/rt/gui.c`). With **Frame pacing** set to no extra cap, a frame that VSync has
+  no free image for is dropped too, as on every paced run (`gui_frame_may_skip_busy_display`). A frame that a file
+  capture has asked for still waits. The speed reached with VSync on is not measured here.
 - **Never.** It is off in an Authentic run, under the deterministic clock (`SR_DETERMINISTIC_CLOCK`, and with it
   recordings and replays), on the turbo clock (`SR_NOVBPACE=1`) and during the pause. Until it first starts, the paced
-  clock is the host clock exactly. Each start and stop prints one `FAST_FORWARD: on` or `FAST_FORWARD: off` line.
-- **Tests.** `sched-selftest` pins the rate, the continuity, the VBLANK wait, the pause, and the refusals in an
+  clock is the host clock exactly. Each start prints one `FAST_FORWARD: on 3x` line, with the speed, and each stop one
+  `FAST_FORWARD: off`.
+- **Tests.** `sched-selftest` pins the rate, the setting and its limits, the continuity, the VBLANK wait, the pause, and the refusals in an
   Authentic run, on the turbo clock and by the gate's deterministic term (a deterministic run has no paced clock, so
   its VBLANK returns where the turbo clock's does). `hle-thread-selftest` pins the audio: no host push from either
   output path, the guest queue seeded from the host's depth once per run and draining in guest time, and the host

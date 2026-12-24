@@ -1864,6 +1864,7 @@ static uint64_t host_now_ns(void) {
  * its rate changes. The pause runs at speed 1, so its host-interval anchor shifts stay exact.
  * Waits convert a paced interval back to host time with pace_to_host_ns(). */
 static uint32_t s_ff_speed = 1u;
+static uint32_t s_ff_setting = SCHED_FAST_FORWARD_SPEED;   /* what the keys turn on (pace_setup) */
 static uint64_t s_ff_host_anchor_ns;
 static uint64_t s_ff_pace_anchor_ns;
 static uint32_t s_ff_epoch;
@@ -1897,7 +1898,31 @@ static void pace_set_speed(uint32_t speed) {
     /* The preemption timer's deadline is a host time converted at the old speed. */
     sched_preempt_timer_rearm();
     ace_note_fast_forward(speed > 1u);
-    fprintf(stderr, "FAST_FORWARD: %s\n", speed > 1u ? "on" : "off");
+    if (speed > 1u) fprintf(stderr, "FAST_FORWARD: on %ux\n", (unsigned)speed);
+    else fprintf(stderr, "FAST_FORWARD: off\n");
+}
+
+/* SR_FAST_FORWARD_SPEED: a whole number, taken to the nearest of SCHED_FAST_FORWARD_MIN to _MAX;
+ * unset or empty is the default. Returns 0 for a text that is not a number, which keeps it too. */
+static int sched_ff_speed_parse(const char *text, uint32_t *speed) {
+    *speed = SCHED_FAST_FORWARD_SPEED;
+    if (!text || !text[0]) return 1;
+    char *end = NULL;
+    const long v = strtol(text, &end, 10);
+    if (end == text || *end != '\0') return 0;
+    *speed = v < (long)SCHED_FAST_FORWARD_MIN ? SCHED_FAST_FORWARD_MIN
+           : v > (long)SCHED_FAST_FORWARD_MAX ? SCHED_FAST_FORWARD_MAX : (uint32_t)v;
+    return 1;
+}
+
+static void sched_ff_setup(void) {
+    const char *text = getenv("SR_FAST_FORWARD_SPEED");
+    const int number = sched_ff_speed_parse(text, &s_ff_setting);
+    char used[16];
+    snprintf(used, sizeof used, "%u", (unsigned)s_ff_setting);
+    if (text && text[0] && strcmp(text, used) != 0)
+        fprintf(stderr, "SR_FAST_FORWARD_SPEED: '%.16s' is not %s; %sx is used\n", text,
+                number ? "2 to 8" : "a number from 2 to 8", used);
 }
 
 int sched_fast_forward_on(void) { return s_ff_speed > 1u; }
@@ -2032,6 +2057,7 @@ static void pace_setup(void) {
     }
     s_det_clock = det;
     s_pace_on = det ? 0 : paced;
+    sched_ff_setup();
     if (det)
         fprintf(stderr, "pace_setup: s_pace_on = %d (SR_NOVBPACE = %s) deterministic_clock = 1 slice_us = %llu\n",
                 s_pace_on, e ? e : "<unset>", (unsigned long long)s_det_slice_us);
@@ -2062,7 +2088,7 @@ static int sched_auto_load_manual_requested(void) {
     if (!ace_ff_requested()) return 0;
     sched_auto_load_set(0);
     if (!s_pause_requested && !s_pause_active && !s_auto_load_quitting)
-        pace_set_speed(SCHED_FAST_FORWARD_SPEED);
+        pace_set_speed(s_ff_setting);
     return 1;
 }
 
@@ -2087,7 +2113,7 @@ static void sched_auto_load_vblank(void) {
     if (s_auto_load_disc_ticks) --s_auto_load_disc_ticks;
     if (s_auto_load_audio_ticks) --s_auto_load_audio_ticks;
     if (sched_auto_load_manual_requested()) return;
-    if (s_ff_speed == SCHED_FAST_FORWARD_SPEED) pace_set_speed(1u);
+    if (s_ff_speed == s_ff_setting) pace_set_speed(1u);
     const int allowed = recent_disc && quiet && !s_auto_load_input && can_run;
     if (!allowed) {
         sched_auto_load_set(0);
@@ -2419,7 +2445,7 @@ static void vblank_pace(void) {
         (void)sched_auto_load_manual_requested();
     else
         pace_set_speed(g_ace_on && !s_det_clock && !s_pause_active && ace_ff_requested()
-                           ? SCHED_FAST_FORWARD_SPEED : 1u);
+                           ? s_ff_setting : 1u);
     uint64_t now = pace_ns();
     if (s_vbl_next_ns > now) {
         uint64_t wait_started = sr_perf_now_ns();

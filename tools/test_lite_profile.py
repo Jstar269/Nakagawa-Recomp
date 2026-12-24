@@ -85,6 +85,8 @@ LEFT_ALONE = {
     # Inert while the table fixes SR_ADHOC_ENABLED=0 and SR_CHEATS=0.
     "online-play and cheat details": ("SR_ADHOC_OFF_FILE", "SR_ADHOC_PORT_OFFSET", "SR_ADHOC_SERVER",
                                       "SR_CHEATS_CHOICES", "SR_CHEATS_FILE", "SR_LOCAL_PLAY_HOST"),
+    # Inert while the table fixes SR_ACE=off: an Authentic run has no fast forward.
+    "fast forward": ("SR_FAST_FORWARD_SPEED",),
     # The game a Lite build is, and the folders and files it runs from and writes to.
     "the game and its paths": ("SR_BOOT_EVENT_FILE", "SR_BOOT_PATH", "SR_CODE_CAPTURE", "SR_DATAROOT",
                                "SR_DISC_ID", "SR_FONTDIR", "SR_FSDIR", "SR_GAME_TITLE",

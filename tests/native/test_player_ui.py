@@ -7514,13 +7514,13 @@ class NativePlayerUiTests(unittest.TestCase):
         ("Sound", (6, 18)),
         ("Controls", (10,)),
         ("On-screen", (2, 3)),
-        ("Advanced", (7, 8, 11, 16, 17)),
+        ("Advanced", (7, 8, 11, 16, 17, 23)),
     )
     ENHANCED_TABS = ("enhanced_picture", "enhanced_motion", "enhanced_sound",
                      "enhanced_controls", "enhanced_on_screen", "enhanced_advanced")
     ENHANCED_PART_KEYS = ("af", "text", "readout", "notice", "wide", "smooth", "sas", "tess",
                           "cull", "upscale", "stick", "load", "twin", "ssaa", "mips", "texpack",
-                          "pad", "shadow", "peak", "texscale", "smart2d", "depth")
+                          "pad", "shadow", "peak", "texscale", "smart2d", "depth", "wideshape", "ffspeed")
     OPEN_ENHANCED = ("WAIT_MS=100",) + ("KEY_DOWN",) * 4 + ("KEY_RETURN", "WAIT_MS=150")
 
     def test_next_ui_enhanced_preset_edit_uses_the_displayed_value(self) -> None:
@@ -7591,7 +7591,7 @@ class NativePlayerUiTests(unittest.TestCase):
                 "Sound:sas,peak",
                 "Controls:stick",
                 "On-screen:readout,notice",
-                "Advanced:tess,cull,load,pad,shadow",
+                "Advanced:tess,cull,load,pad,shadow,ffspeed",
             ],
             "every part is under the tab that names it on the strip, in the order shown",
         )
@@ -7602,8 +7602,9 @@ class NativePlayerUiTests(unittest.TestCase):
             "the table the walks use is that order")
         flattened = [part for _, parts in self.ENHANCED_GROUPS for part in parts]
         self.assertEqual(len(flattened), len(set(flattened)), "a part is assigned once")
-        self.assertEqual(set(flattened), set(range(len(self.ENHANCED_PART_KEYS))),
-                         "the table covers every part")
+        # Picture shape is on the page only while Widescreen is on (the test below).
+        self.assertEqual(set(flattened) | {self.ENHANCED_PART_KEYS.index("wideshape")},
+                         set(range(len(self.ENHANCED_PART_KEYS))), "the table covers every part")
         pages = self.enhanced_pages(run)
         self.assertTrue(pages, run["stdout"])
         self.assertEqual([key for key in pages[-1] if key in self.ENHANCED_PART_KEYS],
@@ -7698,7 +7699,7 @@ class NativePlayerUiTests(unittest.TestCase):
                 "texscale": "off", "smart2d": "off", "depth": "off", "text": "off",
                 "smooth": "off",
                 "sas": "off", "peak": "off", "stick": "off", "tess": "off",
-                "cull": "off", "load": "off", "pad": "off", "shadow": "off",
+                "cull": "off", "load": "off", "pad": "off", "shadow": "off", "ffspeed": "3",
                 "readout": "off", "notice": "off",
             },
         }

@@ -2916,11 +2916,13 @@ int sr_vblank_quantum_due(void);
 int sched_clock_deterministic(void);
 /* Fast forward (docs/ENHANCEMENT_CONTRACT.md section 10.15). While the game window's keys ask
  * for it (ace_ff_requested(), ace.h) in an Enhanced or Ace run on the paced clock, guest time,
- * VBLANKs and timed waits run SCHED_FAST_FORWARD_SPEED times as fast as the host clock, and the
+ * VBLANKs and timed waits run at the chosen multiple of the host clock's rate, and the
  * host audio device is given no audio. It is off during the pause, and it never runs in an
  * Authentic run or under the deterministic or turbo clocks: there the keys change nothing and
  * pacing is as before. The scheduler applies a change at its next VBLANK. */
-#define SCHED_FAST_FORWARD_SPEED 3u
+#define SCHED_FAST_FORWARD_SPEED 3u   /* the default; SR_FAST_FORWARD_SPEED chooses MIN to MAX */
+#define SCHED_FAST_FORWARD_MIN 2u
+#define SCHED_FAST_FORWARD_MAX 8u
 /* 1 while guest time runs fast. */
 int sched_fast_forward_on(void);
 /* The speed guest time runs at: 1, or the fast-forward speed. */
