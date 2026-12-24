@@ -40,6 +40,9 @@
 /* The most save folders one run's notice names as refused by save recovery (#4584); the notice
    says how many more there were. */
 #define PLAYER_SAVE_REFUSED_MAX 4u
+/* Those names in one list, and how many more. */
+#define PLAYER_SAVE_REFUSED_NAMES_MAX \
+    (PLAYER_SAVE_REFUSED_MAX * (NK_SAVEDATA_EVENT_NAME_MAX + 2u) + 64u)
 
 /* The most old save folders the player keeps as changed after the move (#4585); the library
    notice says how many more games there were. */
@@ -1631,7 +1634,11 @@ struct PlayerApp {
     /* Why the library shows no saved games although library.json exists (a newer
      * player wrote it), or an empty string. Shown on the Library screen. */
     char library_notice[192];
-    bool save_backup_failed;   /* one library notice for the latest launch */
+    /* The backup before play of save_backup_disc_id failed: save_backup_notice names the game and
+     * why on the library, until a backup of that game works or it leaves the library. */
+    bool save_backup_failed;
+    char save_backup_disc_id[NK_MAX_DISC_ID_LEN];
+    char save_backup_notice[768];
     /* The earlier data folders of a Linux or macOS install are in use and the new one exists too
      * (#324, nk_data_layout_notice): both named, for the whole run, or an empty string. Shown on
      * the Library screen. */
@@ -1664,7 +1671,8 @@ struct PlayerApp {
     /* After a run whose save recovery refused a save folder and had not recovered it by the end
      * of the run (#4584, BOOT_EVENT phase=savedata_recovery_refused): the game, the save folders
      * by name (never a path), that their files were kept and what to do, as the library shows it
-     * once. */
+     * once. It ends sooner when each of those saves was restored, or when a later run of the game
+     * leaves none of them unfinished. */
     char save_refused_notice[768];
     bool save_refused_notice_visible; /* the library has shown it; leaving it clears it */
     /* A cancel that returns to the library (#4884): the build tools download, a build, or a
@@ -1691,6 +1699,14 @@ struct PlayerApp {
     size_t save_refused_count;
     size_t save_refused_cap;
     unsigned long save_refused_total;
+    /* What save_refused_notice is about: the game, and the saves still refused, which a restore or
+     * a later run of the game takes off (#5918). save_noted_unnamed counts the ones the run had no
+     * memory left to name. Freed with the notice. */
+    char (*save_noted)[NK_SAVEDATA_EVENT_NAME_MAX];
+    size_t save_noted_count;
+    unsigned long save_noted_unnamed;
+    char save_noted_disc_id[NK_MAX_DISC_ID_LEN];
+    char save_noted_title[NK_MAX_TITLE_LEN];
 
     /* Window & layout metrics */
     int window_width;
@@ -2213,7 +2229,7 @@ void player_app_drop_show_refusal(PlayerApp *app);
    a new disc image while a worker owns the current game's files). */
 void player_app_drop_discard(PlayerApp *app, const char *reason);
 /* The Library screen's one notice line into out: the content import notice, a failed automatic
-   save backup before the latest Play (save_backup_failed, #3405), the data folder notice, the
+   save backup before play (save_backup_notice, #3405), the data folder notice, the
    library file's notice, the drop summary, what the command line had that was ignored
    (cli_notice), the first move's kept copies (#2744), the saves the last run's recovery
    refused (#4584), the last cancel (#4884), a game removed with its saves (#5918) and the games an
@@ -2221,7 +2237,7 @@ void player_app_drop_discard(PlayerApp *app, const char *reason);
    Empty when none is set; a notice that does not fit whole is cut at the end of out, which
    PLAYER_LIBRARY_NOTICES_MAX bytes never does. */
 #define PLAYER_LIBRARY_NOTICES_MAX \
-    (sizeof(NK_UI_STR(ADAPTER_SAVE_BACKUP_FAILED)) + \
+    (sizeof(((PlayerApp *)0)->save_backup_notice) + \
      sizeof(((PlayerApp *)0)->content_import_notice) + \
      sizeof(((PlayerApp *)0)->data_folder_notice) + sizeof(((PlayerApp *)0)->library_notice) + \
      sizeof(((PlayerApp *)0)->drop_notice) + sizeof(((PlayerApp *)0)->cli_notice) + \
@@ -3101,7 +3117,7 @@ typedef struct {
     NkLaunchDataRootStatus data_root_status;
     char package_error[2048];
     char data_root_reason[1024];
-    char save_backup_error[256];
+    char save_backup_error[512];
     bool save_backup_redirected;
     /* The play mode the session runs in (Authentic, Enhanced or Ace). */
     PlayerPlayMode play_mode;

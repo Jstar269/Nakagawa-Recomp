@@ -1427,7 +1427,7 @@ NkUiTextBackend nk_ui_text_fixed(void);
 #define NK_UI_EN_ADAPTER_SAVES_BACKUP_BEFORE_ADD "Before adding a save"
 #define NK_UI_EN_ADAPTER_SAVES_BACKUP_BEFORE_REMOVE "Before a removal"
 #define NK_UI_EN_ADAPTER_SAVES_BACKUP_BEFORE_LAUNCH "Before play"
-#define NK_UI_EN_ADAPTER_SAVE_BACKUP_FAILED "Automatic save backup failed. See the developer log."
+#define NK_UI_EN_ADAPTER_SAVE_BACKUP_FAILED_FORMAT "The saves of %s couldn't be backed up before play. %s To try again, choose Back up saves on the game's Saves page."
 #define NK_UI_EN_ADAPTER_SAVES_BACKUP_DETAIL "%s \xC2\xB7 %s"
 #define NK_UI_EN_ADAPTER_STEAM_ACCOUNT_FALLBACK "Account %s"
 #define NK_UI_EN_ADAPTER_SAVES_ADD_RESULT "%s %s.%s%s"

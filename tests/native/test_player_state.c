@@ -24816,6 +24816,74 @@ static void test_save_recovery_refused_notice(void) {
          "run PASS");
 }
 
+/* The fixture's run ends as one of disc `disc` on the shared stick. */
+static void save_refused_stick_run_ends(StickFixture *s, const char *disc) {
+    NkLaunchSession *session = &s->app->launch_session;
+    snprintf(session->memstick_root, sizeof(session->memstick_root), "%s", s->paths.stick);
+    snprintf(session->disc_id, sizeof(session->disc_id), "%s", disc);
+    player_app_stop_game(s->app);
+}
+
+/* #5918: the notice about refused saves ends when they are restored, or when a later run of the
+   same game leaves nothing unfinished in them; another game's run, or a run that did not touch the
+   save, settles nothing. Failing before: it stayed after the restore and after every later run,
+   as long as the library was open. */
+static void test_save_refused_notice_ends_when_settled(void) {
+    StickFixture s;
+    PlayerLaunchWork *work = (PlayerLaunchWork *)calloc(1, sizeof(*work));
+    char good[NK_MAX_PATH], kept[NK_MAX_PATH], error[NK_MAX_PATH * 2 + 512];
+    char first[96], second[96], events[512] = "";
+    static const char played[] = "BOOT_EVENT phase=first_frame source=gpu presented=1\n";
+    stick_fixture_make(&s, "SVN05918");
+    assert(work);
+    player_app_set_view(s.app, VIEW_LIBRARY);
+    snprintf(first, sizeof(first), "%s/DATA.BIN", s.own_new);
+    stick_test_file(s.paths.stick, first, "second save");
+    assert(player_app_back_up_saves(s.app, 0, "20261224-100000", PLAYER_SAVE_BACKUP_MANUAL, good,
+                                    sizeof(good), error, sizeof(error)) == PLAYER_SAVES_DONE);
+    snprintf(first, sizeof(first), "%s/.nakagawa-prev-DATA.BIN", s.own);
+    snprintf(second, sizeof(second), "%s/.nakagawa-journal", s.own_new);
+    stick_test_file(s.paths.stick, first, "half a save");
+    stick_test_file(s.paths.stick, second, "half a save");
+    save_refused_append(events, sizeof(events), "savedata_recovery_refused", "SVN05918DATA00", 1u);
+    save_refused_append(events, sizeof(events), "savedata_recovery_refused", "SVN05918DATA01", 2u);
+
+    save_refused_run(s.app, work, events);
+    save_refused_stick_run_ends(&s, "SVN05918");
+    assert(strstr(s.app->save_refused_notice, "SVN05918DATA00, SVN05918DATA01"));
+    char notice[sizeof(s.app->save_refused_notice)];
+    snprintf(notice, sizeof(notice), "%s", s.app->save_refused_notice);
+
+    /* A clean run that never touched them leaves them refused: the notice is still true. */
+    save_refused_run(s.app, work, played);
+    save_refused_stick_run_ends(&s, "SVN05918");
+    save_refused_expect(s.app, notice, "a run that left the saves unfinished settles nothing");
+
+    /* A later run finished the second one: only the first is still named. A copy recovery put
+       aside is no reason to keep it. */
+    char path[NK_MAX_PATH * 3];
+    stick_test_path(path, sizeof(path), s.paths.stick, second);
+    assert(nk_remove_utf8(path) == 0);
+    snprintf(second, sizeof(second), "%s/.nakagawa-kept-0-DATA.BIN", s.own_new);
+    stick_test_file(s.paths.stick, second, "kept aside");
+    save_refused_run(s.app, work, played);
+    save_refused_stick_run_ends(&s, "RMV01305");
+    save_refused_expect(s.app, notice, "another game's run settles nothing");
+    save_refused_run(s.app, work, played);
+    save_refused_stick_run_ends(&s, "SVN05918");
+    assert(strstr(s.app->save_refused_notice, "SVN05918DATA00") &&
+           !strstr(s.app->save_refused_notice, "SVN05918DATA01"));
+
+    /* The restored save ends it. */
+    assert(player_app_restore_saves(s.app, 0, good, "20261224-100100", kept, sizeof(kept), error,
+                                    sizeof(error)) == PLAYER_SAVES_DONE);
+    save_refused_expect(s.app, "", "a restored save is settled");
+    assert(s.app->save_noted == NULL && !s.app->save_refused_notice_visible);
+    free(work);
+    stick_fixture_free(&s);
+    puts("[PLAYER_STATE_TEST] the notice about refused saves ends when they are settled PASS");
+}
+
 static void test_graphics_preset_twin_refusal(const char *event_path) {
     const char *normal =
         "Ultra is used in Enhanced and Ace, with crisp text, FSR 1 and full 32-bit color on. Authentic uses your settings.";
@@ -30770,7 +30838,7 @@ static void test_library_notices_all_fit(void) {
     FILL_NOTICE(removed_notice, 'j');
     FILL_NOTICE(older_saves_notice, 'i');
 #undef FILL_NOTICE
-    app->save_backup_failed = true;
+    memset(app->save_backup_notice, 'k', sizeof(app->save_backup_notice) - 1u);
     player_app_library_notices_join(app, joined, sizeof(joined));
     const char *last = strrchr(joined, ' ');
     assert(last && strcmp(last + 1, app->older_saves_notice) == 0);
@@ -32598,6 +32666,29 @@ static void test_automatic_launch_save_backups(const char *self) {
     saves_test_launch(app, saves);
     player_saves_test_fail_rename(0);
     assert(app->save_backup_failed);
+    /* #5918: the library names the game and the reason, not the developer log. */
+    {
+        static char joined[PLAYER_LIBRARY_NOTICES_MAX];
+        player_app_library_notices_join(app, joined, sizeof(joined));
+        assert(app->games[0].title_name[0] && strstr(joined, app->games[0].title_name));
+        assert(strstr(joined, "The backup could not be saved as ") &&
+               strstr(joined, "Back up saves") && !strstr(joined, "developer log"));
+        /* Another game's launch settles nothing; a backup of this one does. */
+        PlayerLaunchWork *work = (PlayerLaunchWork *)calloc(1, sizeof(*work));
+        assert(work);
+        snprintf(work->game.disc_id, sizeof(work->game.disc_id), "TEST59189");
+        work->failed_step = PLAYER_LAUNCH_STEP_PACKAGE;
+        assert(!player_app_launch_finish(app, work) && app->save_backup_failed);
+        free(work);
+        player_app_set_view(app, VIEW_LIBRARY);
+        assert(player_app_back_up_saves(app, 0, "20260101-000005", PLAYER_SAVE_BACKUP_MANUAL,
+                                        manual, sizeof(manual), error, sizeof(error)) ==
+               PLAYER_SAVES_DONE);
+        assert(!app->save_backup_failed);
+        assert(remove(manual) == 0);
+        player_app_library_notices_join(app, joined, sizeof(joined));
+        assert(!strstr(joined, app->games[0].title_name));
+    }
     assert(dev_log_count(app, "SAVE_BACKUP_FAILED") == failures_before + 1u);
     assert(saves_test_entries_containing(backups, "-before-launch") == 3u);
     assert(saves_test_entries_containing(backups, ".part") == 0u);
@@ -32866,6 +32957,8 @@ static void test_automatic_launch_save_backups_shared_stick(const char *self) {
         assert(app->save_backup_failed);
         assert(dev_log_count(app, "SAVE_BACKUP_FAILED") == failed_before + 1u);
         assert(dev_log_count(app, "STICK_IN_USE") > in_use_before);
+        assert(strstr(app->save_backup_notice, "The shared Memory Stick is in use") &&
+               !strstr(app->save_backup_notice, "STICK_IN_USE"));
         assert(dev_log_contains(app, "Nothing was backed up."));
         assert(dev_log_count(app, "started ") == started_before);
         assert(saves_test_entries_containing(backups, "-before-launch") == 3u);
@@ -33453,6 +33546,7 @@ int main(int argc, char **argv) {
     test_saves_interrupted_swaps();
     test_saves_ready_stick_restore_stops_part_way();
 #endif
+    test_save_refused_notice_ends_when_settled();
     test_older_saves_after_move();
     test_older_saves_more_text();
     test_library_notices_all_fit();
