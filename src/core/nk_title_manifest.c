@@ -7638,6 +7638,16 @@ static bool android_copy_walk(AndroidCopyWalk *walk) {
 
 static const char *const s_android_copy_kinds[2] = {"packages", "title-input-identities"};
 
+/* True when `base` still holds either of the disc's two folders. */
+static bool android_copy_left(const char *base, const char *disc) {
+    for (size_t i = 0u; i < 2u; i++) {
+        char relative[48], path[NK_MAX_PATH * 2];
+        snprintf(relative, sizeof(relative), "%s/%s", s_android_copy_kinds[i], disc);
+        if (!package_join_path(path, sizeof(path), base, relative) || !nk_platform_path_missing(path)) return true;
+    }
+    return false;
+}
+
 /* True when `base` holds the disc's two folders, reached through no link, with the build whose
  * completion record has `digest` in them and nothing besides its own files. */
 static bool android_copy_is_whole(const char *base, const char *disc, const char *digest) {
@@ -7691,9 +7701,11 @@ static bool android_copy_move(const char *from, const char *to, const char *disc
  * and the title page says how much space it takes. The two folders leave the inbox before
  * anything in them is deleted: a killed run never leaves half a copy there, and what it leaves in
  * .unpack is cleared like an interrupted unpack's. They are checked again after the move, so a
- * file added meanwhile goes back with the rest. */
+ * file added meanwhile goes back with the rest. What cannot go back leaves .unpack, which the next
+ * start or file clears, for the inbox's `kept` folder, which nothing clears. */
 static void android_inbox_copy_remove(const char *inbox, const char *disc, const char *digest) {
     char unpack[NK_MAX_PATH * 2], stage[NK_MAX_PATH * 2], record[NK_MAX_PATH * 2], leaf[24];
+    char kept[NK_MAX_PATH * 2], target[NK_MAX_PATH * 2];
     if (!android_record_names(inbox, ANDROID_UNPACK_RECORDS, disc, digest)) return;
     if (!android_copy_is_whole(inbox, disc, digest)) {
         printf("[PLAYER] %s: the inbox copy holds other files too, so it stays.\n", disc);
@@ -7702,22 +7714,27 @@ static void android_inbox_copy_remove(const char *inbox, const char *disc, const
     if (!package_join_path(unpack, sizeof(unpack), inbox, ".unpack") || !bundle_stage_name(leaf) ||
         !package_join_path(stage, sizeof(stage), unpack, leaf) ||
         !nk_platform_mkdir_p_private(stage)) return;
-    bool keep = false;
+    bool whole = false;
     if (android_copy_move(inbox, stage, disc)) {
 #if defined(NK_TITLE_MANIFEST_TEST_SEAMS)
         if (nk_title_manifest_test_inbox_copy_moved) nk_title_manifest_test_inbox_copy_moved(stage);
 #endif
-        if (android_copy_is_whole(stage, disc, digest)) {
+        whole = android_copy_is_whole(stage, disc, digest);
+        if (whole) {
             if (android_record_path(inbox, ANDROID_UNPACK_RECORDS, disc, "", record, sizeof(record)))
                 (void)nk_remove_utf8(record);
             printf("[PLAYER] %s: the inbox copy was imported and is removed.\n", disc);
         } else {
-            keep = !android_copy_move(stage, inbox, disc);
+            (void)android_copy_move(stage, inbox, disc);
         }
     }
-    if (keep)
-        fprintf(stderr, "[PLAYER] %s: the inbox copy could not be put back; it is in %s\n", disc, stage);
-    else if (!nk_platform_remove_tree(stage, NULL))
+    if (!whole && android_copy_left(stage, disc)) {
+        const bool out = package_join_path(kept, sizeof(kept), inbox, "kept") &&
+                         package_join_path(target, sizeof(target), kept, leaf) &&
+                         nk_platform_mkdir_p_private(kept) && nk_rename_noreplace_utf8(stage, target) == 0;
+        fprintf(stderr, "[PLAYER] %s: the inbox copy could not be put back; it is in %s\n", disc,
+                out ? target : stage);
+    } else if (!nk_platform_remove_tree(stage, NULL))
         fprintf(stderr, "[PLAYER] %s: the inbox copy could not be removed.\n", disc);
     (void)nk_platform_remove_empty_dir(unpack);
 }

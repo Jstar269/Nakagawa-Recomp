@@ -579,7 +579,9 @@ its completion record. When **Import and play** or **Replace and play** has chec
 the app removes the game's two folders from the inbox, so the game is not stored twice
 ([#4577](https://github.com/Jstar269/nakagawa-recomp/issues/4577)). It removes nothing when the record is missing or
 names another build, as for folders copied there by `adb` or a file manager, or when a folder holds a link or
-anything that is not on the package's own list; the whole copy then stays.
+anything that is not on the package's own list; the whole copy then stays. If a file is added while the folders
+are being removed and they cannot be put back, the copy moves to `kept/` in the inbox, which the app never clears,
+and the log names the folder.
 
 #### Build the package on the PC (Experimental)
 

@@ -7383,6 +7383,40 @@ static void android_inbox_add_after_move(const char *stage) {
     write_text_file(added, "added meanwhile");
 }
 
+/* The same, and a person copies the game's folder to the inbox again, so nothing can go back. */
+static void android_inbox_add_and_block(const char *stage) {
+    char again[NK_MAX_PATH * 2];
+    android_inbox_add_after_move(stage);
+    int n = snprintf(again, sizeof(again), "%s/../../packages/%s", stage, g_inbox_moved_disc);
+    assert(n > 0 && (size_t)n < sizeof(again) && nk_platform_mkdir_p_private(again));
+}
+
+static bool android_inbox_kept_entry(const char *name, bool is_dir, void *ctx) {
+    char *found = ctx;
+    assert(is_dir && !found[0]); /* one folder, for the one copy */
+    snprintf(found, 64u, "%s", name);
+    return true;
+}
+
+/* Nothing of a copy that could not go back is lost, also after the next start's clean-up. */
+static void android_inbox_copy_is_kept(const char *inbox, const char *disc) {
+    char kept[NK_MAX_PATH * 2], path[NK_MAX_PATH * 3], name[64] = "";
+    static const char *const files[] = {"packages/%s/mine.txt", "packages/%s/completion-manifest.json",
+                                        "title-input-identities/%s/title-input-identity.json"};
+    nk_title_manifest_clear_android_unpack(inbox);
+    assert(snprintf(kept, sizeof(kept), "%s/kept", inbox) > 0);
+    assert(nk_platform_dir_exists(kept));
+    assert(nk_platform_list_dir(kept, android_inbox_kept_entry, name) && name[0]);
+    for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); i++) {
+        char relative[96];
+        snprintf(relative, sizeof(relative), files[i], disc);
+        assert(snprintf(path, sizeof(path), "%s/%s/%s", kept, name, relative) < (int)sizeof(path));
+        assert(nk_platform_file_exists(path));
+    }
+    /* The folder is not taken for a copy put one level too deep. */
+    assert(nk_title_manifest_inspect_inbox(inbox, disc) != NK_INBOX_NESTED);
+}
+
 /* Another build of the same files takes the copy's place once Import has staged and checked the
    first: only the completion record's bytes tell them apart. `after` is the inbox from then on. */
 typedef struct { const char *inbox, *record; char after[65]; int runs; } AndroidInboxSwap;
@@ -7409,7 +7443,7 @@ static void android_inbox_swap_completion(void *ctx) {
 static void android_inbox_copy_after_import(const char *by_hand, const char *inbox,
                                             const char *destination, const char *file,
                                             const char *disc, const char *title_id, const char *iso) {
-    enum { OWN, BY_HAND, OTHER_RECORD, EXTRA_FILE, EXTRA_FOLDER, EXTRA_IDENTITY, LINK, ADDED_LATE, SWAPPED, CASES };
+    enum { OWN, BY_HAND, OTHER_RECORD, EXTRA_FILE, EXTRA_FOLDER, EXTRA_IDENTITY, LINK, ADDED_LATE, SWAPPED, NO_WAY_BACK, CASES };
     static const char *const kinds[2] = {"packages", "title-input-identities"};
     char folders[2][NK_MAX_PATH * 2], record[NK_MAX_PATH * 2], unpack[NK_MAX_PATH * 2];
     char extra[NK_MAX_PATH * 2], neighbour[NK_MAX_PATH * 2], outside[NK_MAX_PATH * 2];
@@ -7458,12 +7492,13 @@ static void android_inbox_copy_after_import(const char *by_hand, const char *inb
         }
 #if defined(NK_TITLE_MANIFEST_TEST_SEAMS)
         g_inbox_moved_disc = disc;
-        nk_title_manifest_test_inbox_copy_moved = c == ADDED_LATE ? android_inbox_add_after_move : NULL;
+        nk_title_manifest_test_inbox_copy_moved = c == ADDED_LATE ? android_inbox_add_after_move
+            : c == NO_WAY_BACK ? android_inbox_add_and_block : NULL;
         assert(snprintf(extra, sizeof(extra), "%s/completion-manifest.json", folders[0]) > 0);
         AndroidInboxSwap swap = {.inbox = inbox, .record = extra};
         if (c == SWAPPED) nk_title_manifest_test_set_validation_checkpoint(android_inbox_swap_completion, &swap);
 #else
-        if (c == ADDED_LATE || c == SWAPPED) continue;
+        if (c == ADDED_LATE || c == SWAPPED || c == NO_WAY_BACK) continue;
 #endif
         bundle_test_tree_digest(inbox, before);
         bool imported = nk_title_manifest_import_android_package(inbox, destination, disc, title_id,
@@ -7478,6 +7513,14 @@ static void android_inbox_copy_after_import(const char *by_hand, const char *inb
 #endif
         if (!imported) fprintf(stderr, "inbox copy case %d: %s\n", c, reason);
         assert(imported);
+#if defined(NK_TITLE_MANIFEST_TEST_SEAMS)
+        if (c == NO_WAY_BACK) {
+            /* Failing before: it stayed in .unpack, and the clean-up deleted the added file. */
+            android_inbox_copy_is_kept(inbox, disc);
+            assert(nk_platform_path_missing(unpack) && nk_platform_file_exists(neighbour));
+            continue;
+        }
+#endif
         if (nk_platform_path_missing(folders[0]) != !stays || nk_platform_path_missing(folders[1]) != !stays)
             fprintf(stderr, "inbox copy case %d: the copy %s\n", c, stays ? "went" : "stayed");
         for (size_t i = 0; i < 2; i++) assert(nk_platform_path_missing(folders[i]) == !stays);
