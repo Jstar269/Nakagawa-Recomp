@@ -175,6 +175,177 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         ],
         "limitation": "PPSSPP-derived, not PSP-measured. Bytes used are the leading zero bytes plus the frame, as PPSSPP's bundled FFmpeg and JPCSP both report (a PPSSPP build on libavcodec 57.48.101 or later reports the whole window). A non-header start, too few bytes or an ID3v1 tag returns 0 with no PCM as in PPSSPP, where JPCSP returns 0x80672001. A frame running past the 4096-byte window stops by name. A reserved handle without low-level Init decodes with its own decoder. Bad pointers return -1, and the 4096 source bytes and 4608 PCM bytes must be mapped (runtime safety policy).",
     },
+    "h_Mp3InitResource": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/audio/mp3/initresource.expected (e37443a6, recorded on a PSP): 0 once and twice",
+            "tests/native/hle_thread_selftest.c:test_mp3_stream_lifecycle",
+            "tests/native/hle_thread_selftest.c:test_mp3_error_paths",
+        ],
+        "limitation": "both recorded results are reproduced; the caller's wait of 200 us is PPSSPP's, not measured",
+    },
+    "h_Mp3TermResource": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/audio/mp3/initresource.expected (e37443a6, recorded on a PSP): 0 once, twice and three times; a reserve after it 0x80671201",
+            "tests/native/hle_thread_selftest.c:test_mp3_stream_lifecycle",
+            "tests/native/hle_thread_selftest.c:test_mp3_error_paths",
+        ],
+        "limitation": "the recorded results are reproduced and every handle is freed; the caller's wait of 100 us is PPSSPP's, not measured",
+    },
+    "h_Mp3ReserveMp3Handle": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/audio/mp3/reserve.expected (e37443a6, recorded on a PSP): two handles, then 0x80671201; a start at or past the end 0x80671003; a NULL block reserves a bare handle",
+            "tests/native/hle_thread_selftest.c:test_mp3_error_paths",
+            "tests/native/hle_thread_selftest.c:test_mp3_stream_lifecycle",
+        ],
+        "limitation": "the recorded handles and refusals are reproduced; an unreadable block, which crashes a PSP, answers 0x80000103, PPSSPP's choice",
+    },
+    "h_Mp3ReleaseMp3Handle": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/audio/mp3/release.expected (e37443a6, recorded on a PSP): 0 for a handle, a second release and an unused number; 0x80671001 for -1 and 2",
+            "tests/native/hle_thread_selftest.c:test_mp3_error_paths",
+            "tests/native/hle_thread_selftest.c:test_mp3_stream_lifecycle",
+        ],
+        "limitation": "the recorded results are reproduced; releasing a low-level handle is PPSSPP-derived",
+    },
+    "h_Mp3Init": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/audio/mp3/init.expected (e37443a6, recorded on a PSP): 0x80671102 for an unreserved or bare handle, 0x807F00FD with no frame header, 0 for MPEG-1 layer III",
+            "tests/native/hle_thread_selftest.c:test_mp3_error_paths",
+            "tests/native/hle_thread_selftest.c:test_mp3_stream_lifecycle",
+        ],
+        "limitation": "the recorded handle and header refusals are reproduced; the sample rates each SDK version accepts and the caller's wait follow PPSSPP",
+    },
+    "h_Mp3Decode": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/audio/mp3/stream.expected (e37443a6, recorded on a PSP): 4608 bytes a frame, alternating halves, 0x480 samples more each time",
+            "tests/native/hle_thread_selftest.c:test_mp3_stream_lifecycle",
+            "tests/native/hle_thread_selftest.c:test_mp3_error_paths",
+        ],
+        "limitation": "the frame size, the halves and the sample count follow the recording; the samples come from the host decoder, an unmapped output pointer is refused without a measurement, and the caller's wait is PPSSPP's",
+    },
+    "h_Mp3CheckStreamDataNeeded": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/audio/mp3/checkneeded.expected (e37443a6, recorded on a PSP): 1 on an empty buffer, 0 on a full one, 0x80671102 for an unreserved or bare handle, 0x80671001 for -1 and 2",
+            "tests/native/hle_thread_selftest.c:test_mp3_stream_lifecycle",
+            "tests/native/hle_thread_selftest.c:test_mp3_error_paths",
+        ],
+        "limitation": "the recorded results are reproduced; a handle opened by the low-level calls is recorded, and has no test here",
+    },
+    "h_Mp3GetInfoToAddStreamData": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/audio/mp3/infotoadd.expected (e37443a6, recorded on a PSP): the place, size and file position before and after adding half and the rest; NULL pointers accepted",
+            "tests/native/hle_thread_selftest.c:test_mp3_stream_lifecycle",
+        ],
+        "limitation": "the recorded sequence is reproduced on the project's own tone file; an unmapped pointer is skipped, PPSSPP's choice",
+    },
+    "h_Mp3NotifyAddStreamData": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/audio/mp3/notifyadd.expected (e37443a6, recorded on a PSP): 0 for sizes 0, -1 and 1, which move the count by that much; 0x80671102 for an unreserved or bare handle",
+            "tests/native/hle_thread_selftest.c:test_mp3_notify_past_area_end_reported",
+            "tests/native/hle_thread_selftest.c:test_mp3_stream_lifecycle",
+        ],
+        "limitation": "the count follows the size as recorded; bytes past the stream area are not taken and are reported by name, which is not measured",
+    },
+    "h_Mp3ResetPlayPosition": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/audio/mp3/stream.expected (e37443a6, recorded on a PSP): the file read to its end and played again",
+            "tests/native/hle_thread_selftest.c:test_mp3_stream_lifecycle",
+        ],
+        "limitation": "rewinds to the stream's start and clears the sample count; the refusals before sceMp3Init follow PPSSPP and have no recorded cell cited here",
+    },
+    "h_Mp3ResetPlayPositionByFrame": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/audio/mp3/resetposbyframe.expected (e37443a6, recorded on a PSP): frame 0 starts at the first byte, any other one byte before its nominal place",
+            "tests/native/hle_thread_selftest.c:test_mp3_stream_lifecycle",
+        ],
+        "limitation": "the byte positions follow the recording for the tested frame; the refusal of a frame past the end is source-tested",
+    },
+    "h_Mp3SetLoopNum": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/audio/mp3/setloopnum.expected (e37443a6, recorded on a PSP): 0, with values below 0 read back as -1; 0x80671102 for an unreserved or bare handle",
+            "tests/native/hle_thread_selftest.c:test_mp3_stream_lifecycle",
+        ],
+        "limitation": "0 is pinned; the negative values are implemented as recorded and have no test; a handle opened by the low-level calls is recorded, and has no test here",
+    },
+    "h_Mp3GetLoopNum": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/audio/mp3/getloopnum.expected (e37443a6, recorded on a PSP): -1 for a new handle, the value set otherwise; 0x80671102 for an unreserved or bare handle",
+            "tests/native/hle_thread_selftest.c:test_mp3_stream_lifecycle",
+        ],
+        "limitation": "the new handle's -1 and a set 0 are pinned; a handle opened by the low-level calls is recorded, and has no test here",
+    },
+    "h_Mp3GetFrameNum": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/audio/mp3/getframenum.expected (e37443a6, recorded on a PSP): 875 frames for the test file; 0x80671103 before sceMp3Init",
+            "tests/native/hle_thread_selftest.c:test_mp3_stream_lifecycle",
+        ],
+        "limitation": "the count is estimated from the stream's size and the first frame's bit rate, which agrees with the recording's headers; a variable bit rate is not covered; a handle opened by the low-level calls is recorded, and has no test here",
+    },
+    "h_Mp3GetSumDecodedSample": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/audio/mp3/getsumdecoded.expected (e37443a6, recorded on a PSP): 0 after init and 1152 more for each frame",
+            "tests/native/hle_thread_selftest.c:test_mp3_stream_lifecycle",
+            "tests/native/hle_thread_selftest.c:test_mp3_error_paths",
+        ],
+        "limitation": "the recorded counts are reproduced; a handle opened by the low-level calls is recorded, and has no test here",
+    },
+    "h_Mp3GetMp3ChannelNum": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/audio/mp3/getchannel.expected (e37443a6, recorded on a PSP): 2 for stereo, joint stereo and dual channel, 1 for mono; 0x80671103 before sceMp3Init",
+            "tests/native/hle_thread_selftest.c:test_mp3_stream_lifecycle",
+            "tests/native/hle_thread_selftest.c:test_mp3_error_paths",
+        ],
+        "limitation": "stereo and the refusal are pinned; a handle opened by the low-level calls is recorded, and has no test here",
+    },
+    "h_Mp3GetBitRate": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/audio/mp3/getbitrate.expected (e37443a6, recorded on a PSP): the header's bit rate in kbps; 0x80671103 before sceMp3Init",
+            "tests/native/hle_thread_selftest.c:test_mp3_stream_lifecycle",
+        ],
+        "limitation": "one bit rate is pinned; the recorded table's other rates and the refused free format have no test; a handle opened by the low-level calls is recorded, and has no test here",
+    },
+    "h_Mp3GetMaxOutputSample": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/audio/mp3/getmaxoutput.expected (e37443a6, recorded on a PSP): 1152 for every MPEG-1 channel mode; 0x80671103 before sceMp3Init",
+            "tests/native/hle_thread_selftest.c:test_mp3_stream_lifecycle",
+        ],
+        "limitation": "1152 is pinned; the value for MPEG-2 is not recorded; a handle opened by the low-level calls is recorded, and has no test here",
+    },
+    "h_Mp3GetSamplingRate": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/audio/mp3/getsamplerate.expected (e37443a6, recorded on a PSP): 44100 for a 44.1 kHz stream; 0x80671103 before sceMp3Init",
+            "tests/native/hle_thread_selftest.c:test_mp3_stream_lifecycle",
+            "tests/native/hle_thread_selftest.c:test_mp3_error_paths",
+        ],
+        "limitation": "44100 and, with a newer SDK version set, 48000 are pinned; the 48000 cell is PPSSPP-derived; a handle opened by the low-level calls is recorded, and has no test here",
+    },
+    "h_Mp3GetMPEGVersion": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/audio/mp3/getmpegversion.expected (e37443a6, recorded on a PSP): 3 for MPEG-1; 0x80671102 before sceMp3Init",
+            "tests/native/hle_thread_selftest.c:test_mp3_stream_lifecycle",
+        ],
+        "limitation": "the version 3 and the refusal are pinned; a handle opened by the low-level calls is recorded, and has no test here",
+    },
     "h_ReferProfilerNull": {
         "status": "partial",
         "limitation": "no profiler is modeled, so both sceKernelReferThreadProfiler and sceKernelReferGlobalProfiler always report NULL, like firmware with profiling off; NULL-ness on retail firmware is not hardware-measured",
@@ -247,6 +418,221 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "PSPAutotests tests/sysmem/memblock.expected lines 9 and 25 to 33 (774dfddc467ae0cbb7d3d8b22fc271f74135cd38, a third-party recording made on a PSP): type 1 allocates, and a second type-1 block lies its size rounded up to 0x100 below the first",
         ],
         "limitation": "types 0 (Low, the partition's bump and free-list path) and 1 (High, from the top of the arena thread stacks share, 0x100 granularity) allocate, and the type, size, option-size and NULL-name codes are pspautotests-recorded; in a partition based below the runtime stacks a High block lies above the bump region, so the free sizes, which measure that region, do not count it (#2640); the code for an unmapped name or option pointer is uOFW's 0x800200D3, not measured; memory-block UIDs are separate from partition-block UIDs here, while the PSP shares them (memblock.expected Partition usage); the runtime records at most 4096 live blocks, and a request past that stops by name because how many blocks a PSP allows is not measured (#4614)",
+    },
+    "h_AtracGetAtracID": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/audio/atrac/ids.expected (e37443a6, recorded on a PSP): after sceAtracReinit(n, m) that many ids of each kind, lowest first",
+            "tests/native/hle_thread_selftest.c:test_atrac_context_abi",
+            "tests/native/hle_thread_selftest.c:test_atrac_aa3_and_reinit_1379",
+        ],
+        "limitation": "after a sceAtracReinit the ids follow the recording; before one, all eight slots take either kind here where the PSP starts with two for ATRAC3+ and two for ATRAC3",
+    },
+    "h_AtracReinit": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/audio/atrac/ids.expected (e37443a6, recorded on a PSP): 0 inside the budget, 0x80000022 beyond it with the ids that fit, 0x80000021 while an id is in use",
+            "tests/native/hle_thread_selftest.c:test_atrac_aa3_and_reinit_1379",
+        ],
+        "limitation": "the recorded budget and codes are reproduced; the memory the library takes for its contexts is not modeled",
+    },
+    "h_AtracReleaseAtracID": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/audio/atrac/ids.expected (e37443a6, recorded on a PSP): a released id is handed out again",
+            "tests/native/hle_thread_selftest.c:test_atrac_context_abi",
+        ],
+        "limitation": "0 for an id in use and 0x80630005 otherwise; a release while another thread decodes is not measured",
+    },
+    "h_AtracSetData": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/audio/atrac/setdata.expected (e37443a6, recorded on a PSP): 0x80630005 for an id not in use, 0x80630011 for no bytes, 0x80630006 for zeroed data",
+            "tests/native/hle_thread_selftest.c:test_atrac_context_abi",
+            "tests/native/hle_thread_selftest.c:test_at3_set_data_delay_2048_1096",
+        ],
+        "limitation": "the recorded refusals are reproduced for RIFF tracks; a track of the other kind than the id (0x80630007) has no test here",
+    },
+    "h_AtracSetDataAndGetID": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/audio/atrac/setdata.expected (e37443a6, recorded on a PSP): 0x80630006 for zeroed data, an id otherwise",
+            "tests/native/hle_thread_selftest.c:test_atrac_context_abi",
+            "tests/native/hle_thread_selftest.c:test_atrac_stream_ring_wrap",
+        ],
+        "limitation": "a refused track keeps no id; tracks other than RIFF ATRAC3 and ATRAC3+ are refused",
+    },
+    "h_AtracSetHalfwayBuffer": {
+        "status": "partial",
+        "evidence": [
+            "public ABI (PSPSDK pspatrac3.h)",
+            "tests/native/hle_thread_selftest.c:test_atrac_set_entry_points_1379",
+        ],
+        "limitation": "no recorded cell: the prefix and buffer sizes are kept apart, a prefix larger than the buffer answers 0x80630013 and a refusal changes nothing, all source-tested",
+    },
+    "h_AtracSetHalfwayBufferAndGetID": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/audio/atrac/getremainframe.expected (e37443a6, recorded on a PSP): the frames left for each halfway size",
+            "tests/native/hle_thread_selftest.c:test_atrac_set_entry_points_1379",
+        ],
+        "limitation": "the halfway buffer, its completion and its refusal are source-tested on the project's own track; the recorded sizes are not replayed",
+    },
+    "h_AtracSetMOutData": {
+        "status": "partial",
+        "evidence": [
+            "public ABI (PSPSDK pspatrac3.h)",
+            "tests/native/hle_thread_selftest.c:test_atrac_set_entry_points_1379",
+        ],
+        "limitation": "no recorded cell: a mono track gives mono output and a stereo one answers 0x80630019, source-tested",
+    },
+    "h_AtracSetMOutDataAndGetID": {
+        "status": "partial",
+        "evidence": [
+            "public ABI (PSPSDK pspatrac3.h)",
+            "tests/native/hle_thread_selftest.c:test_atrac_set_entry_points_1379",
+            "tests/native/hle_thread_selftest.c:test_atrac_mono_track_decodes_stereo",
+        ],
+        "limitation": "no recorded cell: a mono track gives mono output and a stereo one answers 0x80630019, source-tested",
+    },
+    "h_AtracSetMOutHalfwayBuffer": {
+        "status": "partial",
+        "evidence": [
+            "public ABI (PSPSDK pspatrac3.h)",
+            "tests/native/hle_thread_selftest.c:test_atrac_set_entry_points_1379",
+        ],
+        "limitation": "no recorded cell: a halfway buffer with mono output, and 0x80630019 for a stereo track, source-tested",
+    },
+    "h_AtracSetMOutHalfwayBufferAndGetID": {
+        "status": "partial",
+        "evidence": [
+            "public ABI (PSPSDK pspatrac3.h)",
+            "tests/native/hle_thread_selftest.c:test_atrac_set_entry_points_1379",
+        ],
+        "limitation": "no recorded cell: a halfway buffer with mono output, and 0x80630019 for a stereo track, source-tested",
+    },
+    "h_AtracGetRemainFrame": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/audio/atrac/getremainframe.expected (e37443a6, recorded on a PSP): -1 with all data in memory, the frames left otherwise, 0x80630005 for an unused id",
+            "tests/native/hle_thread_selftest.c:test_atrac_context_abi",
+            "tests/native/hle_thread_selftest.c:test_atrac_reset_refill_stream",
+        ],
+        "limitation": "all-data, halfway and streamed counts are source-tested; the recorded codes for a context with no data (0x80630010) and for a low-level one (0x80630031, 0x80630040) are not produced here",
+    },
+    "h_AtracGetSoundSample": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/audio/atrac/getsoundsample.expected (e37443a6, recorded on a PSP): the end sample, with the loop's start and end or -1 for each",
+            "tests/native/hle_thread_selftest.c:test_atrac_context_abi",
+        ],
+        "limitation": "the end sample is pinned; an unused id answers 0x80630005 here where the PSP recorded 0x80630010, and the recorded codes for a context with no data (0x80630010) and for a low-level one (0x80630031, 0x80630040) are not produced here",
+    },
+    "h_AtracGetStreamDataInfo": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/audio/atrac/replay.expected (e37443a6, recorded on a PSP): the write place, room and file position through a streamed file",
+            "tests/native/hle_thread_selftest.c:test_atrac_stream_ring_wrap",
+            "tests/native/hle_thread_selftest.c:test_atrac_reset_refill_stream",
+            "tests/native/hle_thread_selftest.c:test_atrac_context_abi",
+        ],
+        "limitation": "the ring's wrap and refill are source-tested on the project's own track; the recorded offsets are not replayed, and an unmapped pointer is skipped",
+    },
+    "h_AtracGetSecondBufferInfo": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/audio/atrac/second/getinfo.expected (e37443a6, recorded on a PSP): 0x80630022 with 0 and 0 when no second buffer is needed, 0x80630005 for an unused id",
+            "tests/native/hle_thread_selftest.c:test_td24d_hle_batch",
+        ],
+        "limitation": "the not-needed and unused-id cells are pinned; the recorded position and size of a track looping in its middle have no test, and the recorded codes for a context with no data (0x80630010) and for a low-level one (0x80630031, 0x80630040) are not produced here",
+    },
+    "h_AtracIsSecondBufferNeeded": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/audio/atrac/second/needed.expected (e37443a6, recorded on a PSP): 0 for halfway, unlooped and end-looped tracks, 1 for a track looping in its middle",
+            "tests/native/hle_thread_selftest.c:test_td24c_atrac_info_batch",
+            "tests/native/hle_thread_selftest.c:test_atrac_set_entry_points_1379",
+        ],
+        "limitation": "answers 1 while a streamed track has bytes left to feed, where the PSP recorded 0 for an unlooped stream; the recorded codes for a context with no data (0x80630010) and for a low-level one (0x80630031, 0x80630040) are not produced here",
+    },
+    "h_AtracGetBufferInfoForResetting": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/audio/atrac/resetpos.expected (e37443a6, recorded on a PSP): 0x80630005 with the record untouched for an id not in use, the refill's record otherwise",
+            "tests/native/hle_thread_selftest.c:test_atrac_reset_refill_stream",
+            "tests/native/hle_thread_selftest.c:test_td24d_hle_batch",
+        ],
+        "limitation": "the refill at sample 0 and the refusals are source-tested; the recorded records of other samples are not replayed; both spellings share this handler",
+    },
+    "h_AtracGetChannel": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/audio/atrac/c0mono.expected (e37443a6, recorded on a PSP): 1 for a mono header, 2 for a stereo one",
+            "tests/native/hle_thread_selftest.c:test_td24c_atrac_info_batch",
+            "tests/native/hle_thread_selftest.c:test_atrac_mono_track_decodes_stereo",
+        ],
+        "limitation": "the header's count is reported; a context with no track answers 0 with a count of 0, which is not measured",
+    },
+    "h_AtracGetOutputChannel": {
+        "status": "partial",
+        "evidence": [
+            "public ABI (PSPSDK pspatrac3.h)",
+            "tests/native/hle_thread_selftest.c:test_td24c_atrac_info_batch",
+            "tests/native/hle_thread_selftest.c:test_atrac_mono_track_decodes_stereo",
+        ],
+        "limitation": "no recorded cell cited: 1 for a mono track set by an MOut call and 2 otherwise, matching the samples the decoder writes, source-tested",
+    },
+    "h_AtracGetBitrate": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/audio/atrac/replay.expected (e37443a6, recorded on a PSP): 64 for the 64 kbps test file",
+            "tests/native/hle_thread_selftest.c:test_td24c_atrac_info_batch",
+        ],
+        "limitation": "taken from the header's bytes per second; whether the PSP derives it from the frame size instead is not measured",
+    },
+    "h_AtracGetMaxSample": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/audio/atrac/replay.expected (e37443a6, recorded on a PSP): 2048 for an ATRAC3+ track",
+            "tests/native/hle_thread_selftest.c:test_at3_synthetic_decode_bookkeeping",
+            "tests/native/hle_thread_selftest.c:test_atrac_set_entry_points_1379",
+        ],
+        "limitation": "2048 for ATRAC3+ is recorded, 1024 for ATRAC3 is source-tested",
+    },
+    "h_AtracSetLoopNum": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/audio/atrac/replay.expected (e37443a6, recorded on a PSP): 0x80630021 for a track with no loop",
+            "tests/native/hle_thread_selftest.c:test_atrac_loop_end_follows_loop_num",
+            "tests/native/hle_thread_selftest.c:test_atrac_set_loop_num_bad_id",
+        ],
+        "limitation": "the count drives the loop and an unused id answers 0x80630005; a track with no loop answers 0 here where the PSP recorded 0x80630021",
+    },
+    "h_AtracGetContextAddress": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/audio/atrac/reset2.expected (e37443a6, recorded on a PSP): fields read through the context address",
+            "tests/native/hle_thread_selftest.c:test_atrac_guest_context_322",
+            "tests/native/hle_thread_selftest.c:test_atrac_context_ids_loadexec_322",
+            "tests/native/hle_thread_selftest.c:test_atrac_context_state_write_322",
+        ],
+        "limitation": "the fields SAS and games read are kept in guest memory; an unused id answers 0x80630003, which is not measured, and the rest of the record is not modeled",
+    },
+    "h_AtracSetAA3DataAndGetID": {
+        "status": "partial",
+        "evidence": [
+            "public ABI (PSPSDK pspatrac3.h)",
+            "tests/native/hle_thread_selftest.c:test_atrac_aa3_and_reinit_1379",
+        ],
+        "limitation": "no AA3 track plays: a well-formed one is refused with 0x80630006 and a malformed one with its own code, and no id is kept; nothing here is measured",
+    },
+    "h_AtracSetAA3HalfwayBufferAndGetID": {
+        "status": "partial",
+        "evidence": [
+            "public ABI (PSPSDK pspatrac3.h)",
+            "tests/native/hle_thread_selftest.c:test_atrac_aa3_and_reinit_1379",
+        ],
+        "limitation": "no AA3 track plays: a well-formed one is refused with 0x80630006 and a malformed one with its own code, and no id is kept; nothing here is measured",
     },
     "h_GetMemoryBlockAddr": {
         "status": "partial",
@@ -355,6 +741,98 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         ],
         "limitation": "returns the measured 18 for a live library whether or not every index has a served font; a library handle that is not live and a NULL error pointer are not measured and stop the run by name",
     },
+    "h_FontNewLib": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/font/newlib.expected (e37443a6, recorded on a PSP): counts above 9 ask for the block of 9 fonts; missing callbacks answer 0x80460003 and a failed allocation 0x80460001",
+            "tests/native/hle_thread_selftest.c:test_font_lib_lifecycle",
+            "tests/native/hle_thread_selftest.c:test_font_measured_contract",
+        ],
+        "limitation": "the clamped font count and the refused allocation are pinned and missing callbacks answer 0x80460003 as recorded; a block that overlaps a live library or ends past memory is refused without a measurement, and the library's layout beyond the words the tests read is not PSP-checked",
+    },
+    "h_FontDoneLib": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/font/resolution.expected (e37443a6, recorded on a PSP): a library that was closed is still accepted by later calls",
+            "tests/native/hle_thread_selftest.c:test_font_lib_lifecycle",
+            "tests/native/hle_thread_selftest.c:test_font_error_ptr_and_done_lib",
+        ],
+        "limitation": "retires the library and any open font and frees each block once; a second call answers 0x80460002, which is not measured, and later calls on the closed library are refused or stop by name here where the recording still accepts them",
+    },
+    "h_FontOpen": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/font/open.expected (e37443a6, recorded on a PSP): 0x80460002 for a NULL library, 0x80460003 for index -1 and 50, 0x80460009 for a fifth open",
+            "tests/native/hle_thread_selftest.c:test_font_measured_contract",
+        ],
+        "limitation": "the recorded refusals and the four opens that share one handle are reproduced; the open mode is accepted and ignored, and the amount of memory asked from the allocator per font does not follow the recording",
+    },
+    "h_FontOpenUserMemory": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/font/openmem.expected (e37443a6, recorded on a PSP): 0x80460002 for a NULL library, 0x80460003 for a NULL buffer or size 0; sizes -1 and half the file open",
+            "tests/native/hle_thread_selftest.c:test_font_lib_lifecycle",
+        ],
+        "limitation": "a complete font in memory opens and a NULL library is refused; a size of -1 or one shorter than the font opens on the PSP and is refused here, and a NULL buffer or size 0 answers 0x8046000A here where the PSP recorded 0x80460003",
+    },
+    "h_FontOpenUserFile": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/font/openfile.expected (e37443a6, recorded on a PSP): 0x80460002 for a NULL library, and mode 0 reads through the library's callbacks",
+            "tests/native/hle_thread_selftest.c:test_font_lib_lifecycle",
+        ],
+        "limitation": "mode 1 opens a file the runtime serves; mode 0, which the recording reads through the game's own open, seek and read callbacks, is refused by name with 0x80010086",
+    },
+    "h_FontClose": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/font/open.expected (e37443a6, recorded on a PSP): an open font closes and its number of opens goes down",
+            "tests/native/hle_thread_selftest.c:test_font_measured_contract",
+            "tests/native/hle_thread_selftest.c:test_font_glyph_image_and_handles",
+        ],
+        "limitation": "one close per open, and the last one frees the font once; a close of a closed or unknown handle answers 0x80460003, which is not measured",
+    },
+    "h_FontGetFontInfo": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/font/fontinfo.expected (e37443a6, recorded on a PSP): 0x80460003 for a NULL font or a missing output; a closed font still answers",
+            "tests/native/hle_thread_selftest.c:test_font_lib_lifecycle",
+        ],
+        "limitation": "the NULL refusals are reproduced; a closed font is refused here where the recording still answers it, and the 0x108-byte record's values are those of the served font file",
+    },
+    "h_FontGetCharInfo": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/font/charinfo.expected (e37443a6, recorded on a PSP): 0x80460003 for a NULL font or a missing output; characters the font lacks take the alternate character",
+            "tests/native/hle_thread_selftest.c:test_font_measured_contract",
+            "tests/native/hle_thread_selftest.c:test_font_lib_lifecycle",
+        ],
+        "limitation": "the NULL refusals are reproduced; a closed font is refused here where the recording still answers it, and the metrics are those of the served font file",
+    },
+    "h_FontGetCharGlyphImage": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/font/charglyphimage.expected (e37443a6, recorded on a PSP): 0x80460003 for a NULL font; the drawn pixels of the system font",
+            "tests/native/hle_thread_selftest.c:test_font_glyph_image_and_handles",
+        ],
+        "limitation": "the NULL refusal and drawing in 4, 8, 24 and 32-bit formats are implemented; a closed font is refused here where the recording still draws, the pixels are those of the served font file, and an unusable image, bitmap or format stops by name",
+    },
+    "h_FontFindOptimumFont": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/font/optimum.expected (e37443a6, recorded on a PSP): 0 with 0x80460002 for a NULL library or style, and the index chosen for each size and style",
+            "tests/native/hle_thread_selftest.c:test_font_measured_contract",
+        ],
+        "limitation": "the recorded refusals and the tested choices are reproduced among the fonts this runtime serves; a closed library, which the recording still answers, stops by name",
+    },
+    "h_FontSetResolution": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/font/resolution.expected (e37443a6, recorded on a PSP): 1 and infinity answer 0, -1, 0, -1/128 and -infinity 0x80460003, a NULL library 0x80460002",
+            "tests/native/hle_thread_selftest.c:test_font_measured_contract",
+        ],
+        "limitation": "the recorded values are reproduced; a pair with one bad value and NaN are refused without a measurement, and a closed library, which the recording still answers, stops by name",
+    },
     "h_FontSetAltCharacterCode": {
         "status": "partial",
         "evidence": [
@@ -372,6 +850,97 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         ],
         "limitation": "the return codes follow the measured states, and INIT ends on the vblank after InitStart (#1386); Update does not drive the keyboard, whose text is collected from GetStatus (#281), and Update in FINISHED returns 0, which is not measured (#341)",
     },
+    "h_OskInitStart": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/utility/dialog/sizes.expected (e37443a6, recorded on a PSP): only 0x40 and 0x44 are accepted from 0 to 0x800, the rest answer INVALID_PARAM_SIZE",
+            "tests/native/hle_thread_selftest.c:test_osk_parameter_sizes",
+            "tests/native/hle_thread_selftest.c:test_utility_dialog_single_slot",
+        ],
+        "limitation": "the recorded sizes and the claim on the one dialog slot are reproduced; a refusal while another dialog is active is recorded for the message and Game Sharing dialogs, not for this one, and the parameter block's fields are not measured",
+    },
+    "h_OskGetStatus": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/utility/dialog/status.expected (e37443a6, recorded on a PSP): WRONG_TYPE while no keyboard has started",
+            "#363 (PSP-3000 measurements, comments 6330742629 and 6331070692): the keyboard's states around Update and ShutdownStart",
+            "tests/native/hle_thread_selftest.c:test_osk_update_and_shutdown_init_states",
+        ],
+        "limitation": "the states follow the measured sequence; how many frames each lasts, and the text the player's own keyboard returns, are the runtime's",
+    },
+    "h_OskShutdown": {
+        "status": "partial",
+        "evidence": [
+            "#363 (PSP-3000 measurements, comments 6330742629 and 6331070692): 0x80110005 before a keyboard starts, 0x80110001 in INIT, VISIBLE and NONE after use, 0 in QUIT",
+            "tests/native/hle_thread_selftest.c:test_osk_update_and_shutdown_init_states",
+        ],
+        "limitation": "the return codes follow the measured states; a second ShutdownStart in FINISHED answers 0 here, which is not measured",
+    },
+    "h_MsgDialogInit": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/utility/dialog/sizes.expected (e37443a6, recorded on a PSP): only 0x23C, 0x244 and 0x2C4 are accepted from 0 to 0x800, the rest answer INVALID_PARAM_SIZE",
+            "PSPAutotests tests/utility/dialog/status.expected (e37443a6, recorded on a PSP): INVALID_STATUS while a savedata dialog is active, a bad size changes no dialog",
+            "tests/native/hle_thread_selftest.c:test_utility_dialog_single_slot",
+            "tests/native/hle_thread_selftest.c:test_msg_dialog_abort_sequence",
+        ],
+        "limitation": "the recorded sizes, the one dialog slot and the refusal while another dialog is active are reproduced; sizes above 0x800 and the dialog's option bits are not measured",
+    },
+    "h_NetDialogInit": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/utility/dialog/sizes.expected (e37443a6, recorded on a PSP): only 0x38, 0x40 and 0x44 are accepted from 0 to 0x800, the rest answer INVALID_PARAM_SIZE",
+            "tests/native/hle_thread_selftest.c:test_netconf_parameter_sizes",
+            "tests/native/hle_thread_selftest.c:test_utility_dialog_single_slot",
+        ],
+        "limitation": "the recorded sizes and the one dialog slot are reproduced; the refusal while another dialog is active is recorded for the message and Game Sharing dialogs only, and the timing captures of PSP-HLE-UTILITY-DIALOG-002 are not measurements",
+    },
+    "h_GamedataDialogInit": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/utility/dialog/sizes.expected (e37443a6, recorded on a PSP): only 0x590 and 0x598 are accepted from 0 to 0x800, the rest answer INVALID_PARAM_SIZE",
+            "tests/native/hle_thread_selftest.c:test_storage_dialog_parameter_sizes",
+            "tests/native/hle_thread_selftest.c:test_utility_dialog_single_slot",
+        ],
+        "limitation": "the recorded sizes and the one dialog slot are reproduced; the parameter block's fields and the refusal while another dialog is active are not measured for this dialog",
+    },
+    "h_SharingDialogInit": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/utility/dialog/sizes.expected (e37443a6, recorded on a PSP): only 0x50, 0x54 and 0x64 are accepted from 0 to 0x800, the rest answer INVALID_PARAM_SIZE",
+            "PSPAutotests tests/utility/dialog/status.expected (e37443a6, recorded on a PSP): a bad size answers INVALID_PARAM_SIZE when idle and INVALID_STATUS while a savedata dialog is active",
+            "tests/native/hle_thread_selftest.c:test_storage_dialog_parameter_sizes",
+            "tests/native/hle_thread_selftest.c:test_utility_dialog_single_slot",
+            "tests/native/hle_thread_selftest.c:test_game_sharing_dialog_refused",
+        ],
+        "limitation": "the recorded sizes and the busy check before the size check are reproduced; no program is ever shared, so the dialog then finishes with an error, whose value is not measured",
+    },
+    "h_SavedataInitStart": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/utility/dialog/sizes.expected (e37443a6, recorded on a PSP): only 0x5C8, 0x5DC and 0x600 are accepted from 0 to 0x800, the rest answer INVALID_PARAM_SIZE",
+            "PSPAutotests tests/utility/dialog/status.expected (e37443a6, recorded on a PSP): INVALID_STATUS while a savedata dialog is running or finished",
+            "docs/HARDWARE_ORACLE.md (PSP-HLE-SAVEDATA-GETSIZE-001: getsize-missing-secure, getsize-missing-null)",
+            "tests/native/hle_thread_selftest.c:test_utility_dialog_single_slot",
+        ],
+        "limitation": "the recorded sizes, the one dialog slot and the refusal while it is taken are reproduced; the mode's work and result belong to the later calls, and the other fields of the parameter block are not checked here",
+    },
+    "h_ImposeGetLanguageMode": {
+        "status": "partial",
+        "evidence": [
+            "public ABI (PSPSDK pspimpose_driver.h: sceImposeGetLanguageMode)",
+            "tests/native/hle_thread_selftest.c:test_impose_language_mode_pair",
+        ],
+        "limitation": "no PSP measurement: reports the language and confirm button of the system settings, or the pair last set; an unwritable pointer is skipped and the call answers 0",
+    },
+    "h_ImposeSetLanguageMode": {
+        "status": "partial",
+        "evidence": [
+            "public ABI (PSPSDK pspimpose_driver.h: sceImposeSetLanguageMode)",
+            "tests/native/hle_thread_selftest.c:test_impose_language_mode_pair",
+        ],
+        "limitation": "no PSP measurement: stores any language and button value without a range check, and no menu reads it",
+    },
     "h_NetInit": {
         "status": "partial",
         "evidence": [
@@ -379,6 +948,141 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "PSPAutotests tests/net (70e72391, recorded on a PSP): sceNetInit(0x20000, 0x20, 0x1000, 0x20, 0x1000) returns 0 in every net test with no access point connected, and again after sceNetTerm (net/adhoc/socketids)",
         ],
         "limitation": "the library's state and its pool (from the user partition) only: no network stack, no socket and no host network API; the SceNetCallout and SceNetNetintr threads are not created; the PSP results were recorded with the WLAN switch on, and with the console profile's switch off sceNetInit still returns 0 (UNMEASURED; PPSSPP does not consult the switch either); the pool-size and priority codes, the pool's placement and the Init failure codes follow PPSSPP (a behaviour reference, UNMEASURED); a second Init without Term starts over with one pool, but checks its arguments before releasing the first pool, unlike PPSSPP (the PSP's order is UNMEASURED); a pool size whose 256-byte rounding passes 4 GB is refused with NO_MEMORY; core re-Init while Inet is active stops by name",
+    },
+    "h_NetAdhocctlInit": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/net/adhoc/adhocctl.expected (e37443a6, recorded on a PSP): stacks under 0xC00 0x80410B13, priorities 0 and 0x80 0x80020193, a NULL id or type 3 0x80410B04, a second init 0x80410B07",
+            "docs/HARDWARE_ORACLE.md (PSP-HLE-ADHOCCTL-SWITCH-001: adhocsw-init)",
+            "tests/native/hle_thread_selftest.c:test_adhocctl_lone_console",
+        ],
+        "limitation": "the recorded results are reproduced; the order of the argument checks and the other id types are not measured, and an unmeasured form stops by name",
+    },
+    "h_NetAdhocctlTerm": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/net/adhoc/adhocctl.expected (e37443a6, recorded on a PSP): 0 before init, after init and again",
+            "docs/HARDWARE_ORACLE.md (PSP-HLE-ADHOCCTL-SWITCH-001: adhocsw-term)",
+            "tests/native/hle_thread_selftest.c:test_adhocctl_lone_console",
+            "tests/native/hle_thread_selftest.c:test_adhocctl_teardown",
+        ],
+        "limitation": "the recorded results are reproduced; a term while a request is in flight is not measured and stops by name",
+    },
+    "h_NetAdhocctlAddHandler": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/net/adhoc/adhocctl.expected (e37443a6, recorded on a PSP): ids from 0, four in all, then 0x80410B12; NULL 0x80410B04; 0x80410B08 before init",
+            "docs/HARDWARE_ORACLE.md (PSP-HLE-ADHOCCTL-SWITCH-001: adhocsw-handler)",
+            "tests/native/hle_thread_selftest.c:test_adhocctl_lone_console",
+        ],
+        "limitation": "the recorded results are reproduced; which id a freed place gives back is not measured",
+    },
+    "h_NetAdhocctlDelHandler": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/net/adhoc/adhocctl.expected (e37443a6, recorded on a PSP): 0 for a registered id, 0x80410B06 for 100 and -1, 0x80410B08 when not initialized",
+            "docs/HARDWARE_ORACLE.md (PSP-HLE-ADHOCCTL-SWITCH-001: adhocsw-term)",
+            "tests/native/hle_thread_selftest.c:test_adhocctl_lone_console",
+        ],
+        "limitation": "the recorded results are reproduced; an id from 0 to 3 that holds no handler is not measured and stops by name",
+    },
+    "h_NetAdhocctlGetState": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/net/adhoc/adhocctl.expected (e37443a6, recorded on a PSP): 0x80410B08 with the output untouched before init, then 0 out of a group and 1 in one",
+            "docs/HARDWARE_ORACLE.md (PSP-HLE-ADHOCCTL-SWITCH-001: adhocsw-handler)",
+            "tests/native/hle_thread_selftest.c:test_adhocctl_lone_console",
+        ],
+        "limitation": "the recorded results are reproduced; an unusable output pointer is not measured and stops by name",
+    },
+    "h_NetAdhocctlGetAdhocId": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/net/adhoc/adhocctl.expected (e37443a6, recorded on a PSP): the 13 bytes passed to init",
+            "tests/native/hle_thread_selftest.c:test_adhocctl_lone_console",
+        ],
+        "limitation": "the recorded bytes are reproduced; the padding after them and an unusable pointer are not measured",
+    },
+    "h_NetAdhocctlCreate": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/net/adhoc/adhocctl.expected (e37443a6, recorded on a PSP): 0, then event 1 and state 1; dashes, spaces and underscores 0x80410B04; an error event when already in a group",
+            "PSPAutotests tests/net/adhoc/ctlinit.expected (e37443a6, recorded on a PSP): a second request while one is in flight 0x80410B10",
+            "docs/HARDWARE_ORACLE.md (PSP-HLE-ADHOCCTL-SWITCH-001: adhocsw-create)",
+            "tests/native/hle_thread_selftest.c:test_adhocctl_lone_console",
+        ],
+        "limitation": "a lone console's results and event are reproduced, the event's time within the recorded range; online play and Local play go through the project's own transport, whose timing is not a PSP's; the WLAN-off run measured results only, and its events are not modeled from it",
+    },
+    "h_NetAdhocctlConnect": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/net/adhoc/adhocctl.expected (e37443a6, recorded on a PSP): 0, then event 1 and state 1; an error event when already in a group",
+            "PSPAutotests tests/net/adhoc/abandon.expected (e37443a6, recorded on a PSP): a disconnect right after it 0x80410B10, and the connect still completes",
+            "docs/HARDWARE_ORACLE.md (PSP-HLE-ADHOCCTL-SWITCH-001: adhocsw-connect)",
+            "tests/native/hle_thread_selftest.c:test_adhocctl_lone_console",
+        ],
+        "limitation": "a lone console's results and event are reproduced; joining another console goes through the project's own transport, whose timing is not a PSP's; the WLAN-off run measured results only, and its events are not modeled from it",
+    },
+    "h_NetAdhocctlScan": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/net/adhoc/adhocctl.expected (e37443a6, recorded on a PSP): 0, then event 3 and state 0 with an empty list",
+            "PSPAutotests tests/net/adhoc/scanstate.expected (e37443a6, recorded on a PSP): state 2 until the event, 772 to 781 ms after the call",
+            "docs/HARDWARE_ORACLE.md (PSP-HLE-ADHOCCTL-SWITCH-001: adhocsw-scan)",
+            "tests/native/hle_thread_selftest.c:test_adhocctl_lone_console",
+        ],
+        "limitation": "an empty scan's results, states and event are reproduced; found groups come from the project's own transport and are not measured; the WLAN-off run measured results only, and its events are not modeled from it",
+    },
+    "h_NetAdhocctlDisconnect": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/net/adhoc/adhocctl.expected (e37443a6, recorded on a PSP): 0, then event 2 and state 0, in and out of a group",
+            "PSPAutotests tests/net/adhoc/abandon.expected (e37443a6, recorded on a PSP): 0x80410B10 while a create or connect is in flight",
+            "docs/HARDWARE_ORACLE.md (PSP-HLE-ADHOCCTL-SWITCH-001: adhocsw-create-leave, adhocsw-connect-leave)",
+            "tests/native/hle_thread_selftest.c:test_adhocctl_lone_console",
+        ],
+        "limitation": "the recorded results are reproduced; how long the event takes out of a group is known only as under 500 ms; the WLAN-off run measured results only, and its events are not modeled from it",
+    },
+    "h_NetAdhocctlGetScanInfo": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/net/adhoc/adhocctl.expected (e37443a6, recorded on a PSP): 0 with a size of 0 when nothing was found",
+            "docs/HARDWARE_ORACLE.md (PSP-HLE-ADHOCCTL-SWITCH-001: adhocsw-scan-info)",
+            "tests/native/hle_thread_selftest.c:test_adhocctl_lone_console",
+        ],
+        "limitation": "the empty list is recorded; the 28-byte entries of a found group follow PPSSPP and are not measured",
+    },
+    "h_NetAdhocctlGetPeerList": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/net/adhoc/adhocctl.expected (e37443a6, recorded on a PSP): 0x80410682 with a size of 0 out of a group, 0 with a size of 0 alone in one",
+            "tests/native/hle_thread_selftest.c:test_adhocctl_lone_console",
+        ],
+        "limitation": "a lone console's list is recorded; the entries of other players follow PPSSPP and are not measured",
+    },
+    "h_NetAdhocctlGetPeerInfo": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/net/adhoc/adhocctl.expected (e37443a6, recorded on a PSP): 0x80410716 for the console's own address and for an unknown one",
+            "tests/native/hle_thread_selftest.c:test_adhocctl_lone_console",
+        ],
+        "limitation": "a lone console's results are recorded; another player's record follows PPSSPP and is not measured",
+    },
+    "h_WlanGetEtherAddr": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/net/adhoc/scanstate.expected (e37443a6, recorded on a PSP): 0 with the switch on",
+            "tests/native/hle_thread_selftest.c:test_console_profile_identity",
+        ],
+        "limitation": "answers 0 with the address of the console profile, never a real one's; the refusal of NULL or an unwritable output is not measured",
+    },
+    "h_OpenPSIDGetOpenPSID": {
+        "status": "partial",
+        "evidence": [
+            "public ABI (PSPSDK pspopenpsid.h: sceOpenPSIDGetOpenPSID)",
+            "tests/native/hle_thread_selftest.c:test_console_profile_identity",
+        ],
+        "limitation": "no PSP measurement: answers 0 with the 16 bytes of the console profile, never a real console's; the refusal of NULL or an unwritable output is the runtime's",
     },
     "h_NetTerm": {
         "status": "partial",
@@ -638,6 +1342,38 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         ],
         "limitation": "records utility module state only; the user-partition memory a real module occupies is not reserved; IDs and dependencies follow PPSSPP, not measured on this project's PSP",
     },
+    "h_UtilityLoadAvModule": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/jpeg/init.expected (e37443a6, recorded on a PSP): sceUtilityLoadAvModule of AVCODEC answers 0",
+            "tests/native/hle_thread_selftest.c:test_utility_av_module_state",
+        ],
+        "limitation": "module state only: the codes for a bad id, a load twice and ATRAC3+ before AVCODEC are not measured; no firmware module is loaded",
+    },
+    "h_UtilityUnloadAvModule": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/jpeg/init.expected (e37443a6, recorded on a PSP): sceUtilityUnloadAvModule of a loaded AVCODEC answers 0",
+            "tests/native/hle_thread_selftest.c:test_utility_av_module_state",
+        ],
+        "limitation": "module state only: the codes for a bad id and for a module that is not loaded are not measured; no firmware module is unloaded",
+    },
+    "h_UtilityLoadUsbModule": {
+        "status": "partial",
+        "evidence": [
+            "public ABI (PSPSDK psputility_usbmodules.h: sceUtilityLoadUsbModule)",
+            "tests/native/hle_thread_selftest.c:test_utility_usb_module_state",
+        ],
+        "limitation": "no PSP measurement: module state only, no USB device is modeled; the bad-id and loaded-twice codes are the ones of the other utility loaders",
+    },
+    "h_UtilityUnloadUsbModule": {
+        "status": "partial",
+        "evidence": [
+            "public ABI (PSPSDK psputility_usbmodules.h: sceUtilityUnloadUsbModule)",
+            "tests/native/hle_thread_selftest.c:test_utility_usb_module_state",
+        ],
+        "limitation": "no PSP measurement: module state only, no USB device is modeled; the not-loaded code is the one of the other utility loaders",
+    },
     "h_UtilityUnloadModule": {
         "status": "partial",
         "evidence": [
@@ -673,6 +1409,109 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "tests/native/hle_thread_selftest.c:test_runtime_placed_modules",
         ],
         "limitation": "host HLE player; numPcmStreams is always 0 because the stream table has no LPCM class; the width/height outputs are written only when the loaded libpsmfplayer module's exported module_sdk_version is 0x03090510 (a firmware-loaded player records no build); lastFrameTs assumes the 3003-tick 29.97 fps picture step; the ILLEGAL_ADDR refusals follow PPSSPP (the PSP faults there); not measured on this project's PSP (#308)",
+    },
+    "h_PsmfSetTempBuf": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/video/psmfplayer/settempbuf.expected (e37443a6, recorded on a PSP): 0 in INIT for any pointer, 0x80616008 below 0x10000 bytes, 0x80616001 for a deleted player or a set movie",
+            "tests/native/psmf_media_selftest.c:test_player_temp_buf_config_and_break_cells",
+        ],
+        "limitation": "every recorded cell is reproduced; the player never uses the buffer here",
+    },
+    "h_PsmfConfig": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/video/psmfplayer/configplayer.expected (e37443a6, recorded on a PSP): 0 in every live state, 0x80616006 for a key other than 0 and 1, 0x80616008 for a bad value",
+            "tests/native/psmf_media_selftest.c:test_player_temp_buf_config_and_break_cells",
+            "tests/native/psmf_media_selftest.c:test_player_config_and_break_while_playing",
+        ],
+        "limitation": "the recorded keys and values are reproduced; when a change during play takes effect is not measured",
+    },
+    "h_PsmfBreak": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/video/psmfplayer/break.expected (e37443a6, recorded on a PSP): 0 in every live state, which it keeps, and 0x80616001 for a deleted player",
+            "tests/native/psmf_media_selftest.c:test_player_temp_buf_config_and_break_cells",
+            "tests/native/psmf_media_selftest.c:test_player_config_and_break_while_playing",
+        ],
+        "limitation": "the recorded results are reproduced; what a waiting reader sees when the break comes is not measured",
+    },
+    "h_PsmfCreate": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/video/psmfplayer/create.expected (e37443a6, recorded on a PSP): 0x80616005 for a buffer under 0x285800 bytes, 0x80616008 for a priority outside 16 to 109",
+            "tests/native/psmf_media_selftest.c:test_player_temp_buf_config_and_break_cells",
+            "tests/native/psmf_media_selftest.c:test_player_handle_word",
+        ],
+        "limitation": "the recorded limits are the ones checked, though no test pins their ends; a second player answers 0x80618005 on the PSP, while here a create over a live player replaces it and another one is allowed",
+    },
+    "h_PsmfDelete": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/video/psmfplayer/delete.expected (e37443a6, recorded on a PSP): 0 in every live state, 0x80616001 the second time",
+            "tests/native/psmf_media_selftest.c:test_player_temp_buf_config_and_break_cells",
+        ],
+        "limitation": "the recorded results are reproduced for the states the test reaches; the caller's wait is the runtime's",
+    },
+    "h_PsmfStatus": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/video/psmfplayer/getcurrentstatus.expected (e37443a6, recorded on a PSP): 1 in INIT, 2 in STANDBY, 4 while playing, 0x200 when finished, 0x80616001 for a deleted player",
+            "tests/native/psmf_media_selftest.c:test_player_temp_buf_config_and_break_cells",
+            "tests/native/psmf_media_selftest.c:test_player_config_and_break_while_playing",
+        ],
+        "limitation": "the recorded states are reproduced; how long each lasts is not measured here",
+    },
+    "h_PsmfStop": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/video/psmfplayer/stop.expected (e37443a6, recorded on a PSP): 0 while playing or finished, then STANDBY; 0x80616001 in every other state",
+            "tests/native/hle_thread_selftest.c:test_psmf_get_current_pts_after_stop_stops_by_name",
+        ],
+        "limitation": "the recorded states are the ones checked; the finished cell has no test, and the caller's wait is the runtime's",
+    },
+    "h_PsmfRelease": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/video/psmfplayer/releasepsmf.expected (e37443a6, recorded on a PSP): 0 from STANDBY on, then INIT; 0x80616001 in INIT and for a deleted player",
+            "tests/native/hle_thread_selftest.c:test_psmf_get_current_pts_after_stop_stops_by_name",
+            "tests/native/psmf_media_selftest.c:test_player_get_psmf_info",
+        ],
+        "limitation": "the recorded states are the ones checked; the refusals have no test through this NID",
+    },
+    "h_PsmfAudioOutSize": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/video/psmfplayer/getaudiooutsize.expected (e37443a6, recorded on a PSP): 8192 in every live state, 0x80616001 for a deleted player",
+            "tests/native/hle_thread_selftest.c:test_runtime_placed_guest_owned_library",
+        ],
+        "limitation": "the recorded value and refusal are the ones returned; a movie with no sound is not recorded, and the cited test covers only which module owns the call",
+    },
+    "h_PsmfSetPsmf": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/video/psmfplayer/setpsmf.expected (e37443a6, recorded on a PSP): 0 and STANDBY; 0x80616001 when deleted or already set, 0x80616008 for a NULL name, 0x800200D2 for a file that is missing or no movie",
+            "tests/native/hle_thread_selftest.c:test_psmf_set_psmf_and_change_play_mode",
+        ],
+        "limitation": "a movie on the disc is opened; a missing file and one that is no movie answer 0x80616008 here where the PSP recorded 0x800200D2",
+    },
+    "h_PsmfSetPsmfCB": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/video/psmfplayer/setpsmf.expected (e37443a6, recorded on a PSP): the CB block, the same results as scePsmfPlayerSetPsmf",
+            "tests/native/psmf_media_selftest.c:test_player_handle_word",
+            "tests/native/hle_thread_selftest.c:test_psmf_rejected_stream_names_the_boundary",
+        ],
+        "limitation": "a movie on the disc is opened; callbacks are not run during the open, and a missing file and one that is no movie answer 0x80616008 here where the PSP recorded 0x800200D2",
+    },
+    "h_PsmfChangePlayMode": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/video/psmfplayer/playmode.expected (e37443a6, recorded on a PSP): the mode and speed read back after a start in each mode",
+            "PPSSPP 3f40ddc8 Core/HLE/scePsmf.cpp scePsmfPlayerChangePlayMode, the checks and their order; derived, not PSP-measured",
+            "tests/native/hle_thread_selftest.c:test_psmf_set_psmf_and_change_play_mode",
+        ],
+        "limitation": "the refusals are PPSSPP-derived; pause silences the sound, and slow, step, forward and rewind keep the normal picture order",
     },
     "h_PsmfGetCurrentPts": {
         "status": "partial",
@@ -722,6 +1561,169 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "tests/native/psmf_media_selftest.c:test_mpeg_atrac_au_decode",
         ],
         "limitation": "one ATRAC3+ frame per call from an audio-only demux of the ring bytes the game fed; NO_DATA when none is demultiplexed; the AU clock is the media-engine model (first timestamp + 4180 per decoded block), not the stream's PES time; the ES buffer is a handle, as in PPSSPP, and is not written; not measured on this project's PSP",
+    },
+    "h_MpegCreate": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/video/mpeg/basic.expected (e37443a6, recorded on a PSP): 0, and the handle's memory starts with LIBMPEG",
+            "tests/native/psmf_media_selftest.c:test_mpeg_ringbuffer_available_needs_a_live_context",
+            "tests/native/hle_thread_selftest.c:test_mpeg_create_refused_in_interrupt",
+        ],
+        "limitation": "a create with enough memory and a sound ring answers 0; the codes for too little memory, a ninth context and a bad ring are not measured, and only the first fields of the PSP's context are written",
+    },
+    "h_MpegInit": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/video/pmf/pmf.expected (e37443a6, recorded on a PSP): 0",
+            "tests/native/psmf_media_selftest.c:test_mpeg_ringbuffer_available_needs_a_live_context",
+        ],
+        "limitation": "a first call answers 0; a second call, or one with no AV module loaded, is not measured",
+    },
+    "h_MpegQueryMemSize": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/video/mpeg/basic.expected (e37443a6, recorded on a PSP): 0x10000",
+        ],
+        "limitation": "the recorded size for mode 0 is returned whatever the mode; no test here enters it through its NID",
+    },
+    "h_MpegRegistStream": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/video/mpeg/basic.expected (e37443a6, recorded on a PSP): a nonzero stream handle for the video and for the ATRAC stream",
+            "tests/native/psmf_media_selftest.c:test_mpeg_feed_end_without_stream_size",
+        ],
+        "limitation": "a handle is returned for each stream, numbered here from a counter where the PSP's are offsets into the context; unknown stream types and a ninth stream are not measured",
+    },
+    "h_MpegDelete": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/video/mpeg/ringbuffer/avail.expected (e37443a6, recorded on a PSP): a ring whose context was deleted answers 0x80618009",
+            "tests/native/psmf_media_selftest.c:test_mpeg_ringbuffer_available_needs_a_live_context",
+        ],
+        "limitation": "a live context is torn down and answers 0; the result for an unknown handle, -1, is PPSSPP's",
+    },
+    "h_MpegQueryStreamOffset": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/video/mpeg/basic.expected (e37443a6, recorded on a PSP): 0 with the header's offset, 0x800",
+            "tests/native/psmf_media_selftest.c:test_mpeg_feed_end_without_stream_size",
+        ],
+        "limitation": "the header's offset is reported; the refusals of a bad magic, version or offset follow PPSSPP",
+    },
+    "h_MpegQueryStreamSize": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/video/mpeg/basic.expected (e37443a6, recorded on a PSP): 0 with the header's stream size",
+            "tests/native/psmf_media_selftest.c:test_mpeg_es_buffers_and_size_queries",
+        ],
+        "limitation": "the header's size is reported; the refusals are PPSSPP-derived and a non-NULL unmapped address is not measured",
+    },
+    "h_MpegMallocAvcEsBuf": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/video/mpeg/basic.expected (e37443a6, recorded on a PSP): the first call on a context returns 1",
+            "tests/native/psmf_media_selftest.c:test_mpeg_es_buffers_and_size_queries",
+        ],
+        "limitation": "the first buffer is recorded; the second and the 0 for a third are PPSSPP-derived",
+    },
+    "h_MpegFreeAvcEsBuf": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/video/mpeg/decodeend.expected (e37443a6, recorded on a PSP): 0 for an allocated buffer",
+            "tests/native/psmf_media_selftest.c:test_mpeg_es_buffers_and_size_queries",
+        ],
+        "limitation": "a freed buffer is handed out again; the results for index 0 and for others are PPSSPP-derived",
+    },
+    "h_MpegInitAu": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/video/mpeg/basic.expected (e37443a6, recorded on a PSP): 0 for a video buffer and for an ATRAC one",
+            "tests/native/psmf_media_selftest.c:test_mpeg_es_buffers_and_size_queries",
+        ],
+        "limitation": "the results are recorded; the six words written to the access unit are PPSSPP-derived",
+    },
+    "h_MpegQueryAtracEsSize": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/video/mpeg/basic.expected (e37443a6, recorded on a PSP): 0 with 0x840 and 0x2000",
+            "tests/native/psmf_media_selftest.c:test_mpeg_es_buffers_and_size_queries",
+        ],
+        "limitation": "the recorded sizes are reproduced; the refusal of an unusable output word is PPSSPP-derived",
+    },
+    "h_MpegAvcDecodeStop": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/video/mpeg/decodeend.expected (e37443a6, recorded on a PSP): 0, with status 1 for the held picture on the first call and 0 after",
+            "tests/native/psmf_media_selftest.c:test_mpeg_es_buffers_and_size_queries",
+        ],
+        "limitation": "status 0 with nothing held is pinned; the picture the PSP hands over on the first call is not delivered through this call, and an unusable address answers PPSSPP's -1",
+    },
+    "h_MpegRingbufferQueryMemSize": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/video/mpeg/ringbuffer/memsize.expected (e37443a6, recorded on a PSP): 2152 bytes a packet",
+            "tests/native/psmf_media_selftest.c:test_mpeg_es_buffers_and_size_queries",
+        ],
+        "limitation": "the recorded sizes are reproduced up to the 32-bit limit; past it the PSP wraps and this handler answers 0xFFFFFFFF",
+    },
+    "h_MpegRingbufferQueryPackNum": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/video/mpeg/ringbuffer/packnum.expected (e37443a6, recorded on a PSP): the size divided by 2152",
+            "tests/native/psmf_media_selftest.c:test_mpeg_es_buffers_and_size_queries",
+        ],
+        "limitation": "the recorded division is reproduced for every recorded size",
+    },
+    "h_MpegRingbufferConstruct": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/video/mpeg/ringbuffer/construct.expected (e37443a6, recorded on a PSP): counters at 0, the end 2048 bytes a packet past the start, 0x80610022 when the memory is too small",
+            "tests/native/psmf_media_selftest.c:test_mpeg_ringbuffer_available_needs_a_live_context",
+        ],
+        "limitation": "a ring that fits its memory is laid out as recorded; packet counts whose size overflows are accepted by the PSP and refused here",
+    },
+    "h_MpegRingbufferAvailable": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/video/mpeg/ringbuffer/avail.expected (e37443a6, recorded on a PSP): the total less the packets held, and 0x80618009 once the context is deleted",
+            "tests/native/psmf_media_selftest.c:test_mpeg_ringbuffer_available_needs_a_live_context",
+        ],
+        "limitation": "the recorded cells are reproduced; an unusable ring address is not measured",
+    },
+    "h_MpegRingbufferDestruct": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/video/mpeg/ringbuffer/destruct.expected (e37443a6, recorded on a PSP): 0 for a ring, a second call, an invalid ring and NULL, with the counters left as they were",
+            "tests/native/hle_thread_selftest.c:test_td24d_hle_batch",
+        ],
+        "limitation": "a ring answers 0; its three counters are cleared here where the PSP recorded them unchanged, and NULL answers 0x80020003 where the PSP recorded 0",
+    },
+    "h_MpegRingbufferPut": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/video/mpeg/basic.expected (e37443a6, recorded on a PSP): the callback is asked for 24 packets and the call returns 24",
+            "tests/native/psmf_media_selftest.c:test_mpeg_put_rereads_ring_after_callback",
+            "tests/native/psmf_media_selftest.c:test_mpeg_put_refusals_are_named",
+        ],
+        "limitation": "the callback and the count taken are source-tested; the results for a malformed ring are not measured and are named",
+    },
+    "h_MpegGetAvcAu": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/video/mpeg/basic.expected (e37443a6, recorded on a PSP): 0 while units are left",
+            "PSPAutotests tests/video/mpeg/decodeend.expected (e37443a6, recorded on a PSP): 0x80618001 at the end of the stream",
+            "tests/native/psmf_media_selftest.c:test_mpeg_get_avc_au_refusals",
+            "tests/native/psmf_media_selftest.c:test_mpeg_feed_end_without_stream_size",
+        ],
+        "limitation": "units and the end of the stream are source-tested on the project's own movie; the caller's wait and the refusals follow PPSSPP",
+    },
+    "h_MpegAvcDecodeMode": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/video/pmf/pmf.expected (e37443a6, recorded on a PSP): 0 for a valid mode",
+            "tests/native/psmf_media_selftest.c:test_mpeg_ycbcr_measured_contract",
+        ],
+        "limitation": "pixel modes 0 to 3 are stored; the first word of the record is not used, and the refusals are not measured",
     },
     "h_MpegAtracDecode": {
         "status": "partial",
@@ -862,6 +1864,147 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "tests/native/hle_thread_selftest.c:test_sas_mix_psp_sas_003_volume_cells",
         ],
         "limitation": "this status covers the measured cells only: in PSP-SAS-003 (one acceptance-eligible launch on a PSP-3000, system software 6.61, game context, of the probe built from 3872796c) __sceSasSetVolume sets voice 0 of a fresh core of grain 256, which plays a flat VAG held at the envelope's top, and the probe reads the grain after four warm-up grains; the selftest replays those calls and asserts the published words: with no volume set after the core's init every plane peaks at 0x06fe (output mode 0 and raw mode 1), 0 on all four sides is silent, 0x800 gives 0x037f, (0, 0, 0x1000, 0x1000) in raw mode leaves the dry planes 0 and the send planes at 0x06fe, -0x1000 on any side returns 0 and plays that side inverted, +0x1001 and -0x1001 on any side return 0x80420018 and keep the previous volume (0x800, so 0x037f on every plane), and a second init of the core after it restores 0x06fe; the handler already answered all of these, so #2807 changes no code here; the inverted value is not claimed: the PSP plays 0xf901 and this runtime 0xf902, because its mixer (__sceSasCore, unreviewed) applies the envelope to the sample before the volume; other volumes, the core and voice-index refusals, a call on a sounding voice, the XMB context and other consoles are unmeasured and not reviewed here (#2807)",
+    },
+    "h_AudioSetChannelDataLen": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/audio/sceaudio/datalen.expected (e37443a6, recorded on a PSP): multiples of 64 from 64 to 65472 answer 0, other lengths 0x80260006, a bad channel 0x80260003 and an unreserved one 0x80260001",
+            "PSPAutotests tests/audio/blocking/errors.expected (e37443a6, recorded on a PSP): an unreserved channel with a bad length answers 0x80260006",
+            "tests/native/hle_thread_selftest.c:test_audio_regular_contract_safety",
+        ],
+        "limitation": "each recorded code is reproduced on its own; an unreserved channel with a bad length answers 0x80260001 here where the PSP recorded 0x80260006",
+    },
+    "h_AudioChangeChannelConfig": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/audio/blocking/errors.expected (e37443a6, recorded on a PSP): formats 0 and 0x10 answer 0, others 0x80260007, a bad channel 0x80260003 and an unreserved one 0x80260008",
+            "tests/native/hle_thread_selftest.c:test_audio_regular_contract_safety",
+        ],
+        "limitation": "formats and the bad channel follow the recording; an unreserved channel answers 0x80260001 here where the PSP recorded 0x80260008",
+    },
+    "h_AudioChangeChannelVolume": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/audio/blocking/errors.expected (e37443a6, recorded on a PSP): volumes above 0xFFFF answer 0x8026000B, a negative one 0, a bad channel 0x80260003 and an unreserved channel 0",
+            "tests/native/hle_thread_selftest.c:test_td24b_cheap_hle_batch",
+        ],
+        "limitation": "the levels are stored and nothing mixes with them; an unreserved channel (0x80260001), a negative volume and volumes from 0x8001 to 0xFFFF (0x8026000B) are refused here where the PSP recorded 0",
+    },
+    "h_AudioOutput2ChangeLength": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/audio/blocking/errors.expected (e37443a6, recorded on a PSP): 17 to 4111 samples answer 0, others 0x80260006, an unreserved channel 0x80260008, and an unreserved one with a bad length 0x80260006",
+            "PSPAutotests tests/audio/output2/changelength.expected (e37443a6, recorded on a PSP): the change while a block plays and the rest it leaves",
+            "tests/native/hle_thread_selftest.c:test_audio_output2_change_length",
+        ],
+        "limitation": "the recorded range and codes are reproduced; an unreserved channel with a bad length answers 0x80260008 here where the PSP recorded 0x80260006, and the rest after a change while a block plays is not pinned",
+    },
+    "h_SasInit": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/audio/sascore/sascore.expected (e37443a6, recorded on a PSP): a NULL or unaligned core 0x80420005, bad grains 0x80420001, voices 0x80420002, output modes 0x80420003, rates 0x80420004; a second init 0",
+            "tests/native/hle_thread_selftest.c:test_sas_init_codes_and_set_grain",
+            "tests/native/hle_thread_selftest.c:test_sas_reinit_is_a_fresh_init",
+        ],
+        "limitation": "the recorded codes are reproduced, one bad argument at a time; the order when several are bad is not measured, and one core is kept, so initializing a second core replaces the first where the PSP keeps both",
+    },
+    "h_SasSetNoise": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/audio/sascore/noise.expected (e37443a6, recorded on a PSP): -1 answers 0x80420011, 0 and up 0, voices -1 and 32 0x80420010",
+            "tests/native/hle_thread_selftest.c:test_sas_state_contracts",
+        ],
+        "limitation": "a noise voice plays without a source; the generated noise itself and the frequency's upper end have no test against the recording",
+    },
+    "h_SasSetKeyOff": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/audio/sascore/keyoff.expected (e37443a6, recorded on a PSP): 0 for a playing voice; 0x80420016 for a voice with no source, not keyed on or paused; voices -1 and 32 0x80420010",
+            "tests/native/hle_thread_selftest.c:test_sas_pause_flags_and_paused_voice",
+            "tests/native/hle_thread_selftest.c:test_sas_envelope_curve_paths_and_refusals",
+        ],
+        "limitation": "a playing voice goes to its release; a voice with no source, not keyed on or paused answers 0 here where the PSP recorded 0x80420016",
+    },
+    "h_SasSetPause": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/audio/sascore/pause.expected (e37443a6, recorded on a PSP): 1, 2, -1 and 0x80000000 pause, 0 resumes, twice changes nothing, and a paused voice keeps its height",
+            "tests/native/hle_thread_selftest.c:test_sas_pause_flags_and_paused_voice",
+        ],
+        "limitation": "the recorded cells are reproduced for voice 0; masks of several voices are PPSSPP-derived",
+    },
+    "h_SasGetPauseFlag": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/audio/sascore/pause.expected (e37443a6, recorded on a PSP): the paused voice's bit after each pause and resume",
+            "tests/native/hle_thread_selftest.c:test_sas_pause_flags_and_paused_voice",
+        ],
+        "limitation": "the recorded cells are reproduced for voice 0; masks of several voices are PPSSPP-derived",
+    },
+    "h_SasGetOutputmode": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/audio/sascore/outputmode.expected (e37443a6, recorded on a PSP): modes 0 and 1 read back",
+            "tests/native/hle_thread_selftest.c:test_sas_reinit_is_a_fresh_init",
+        ],
+        "limitation": "reads the mode last set by an init or __sceSasSetOutputmode; a core that is not initialized is not measured",
+    },
+    "h_SasSetOutputmode": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/audio/sascore/outputmode.expected (e37443a6, recorded on a PSP): 0 and 1 answer 0, others 0x80420003",
+            "tests/native/hle_thread_selftest.c:test_sas_reverb_first_active_request",
+        ],
+        "limitation": "modes 0 and 1 are stored as recorded; any other mode answers 0x80420016 here where the PSP recorded 0x80420003",
+    },
+    "h_SasSetGrain": {
+        "status": "partial",
+        "evidence": [
+            "PPSSPP caa91b54b53585811b0fd84405ea04aec72a952b Core/HLE/sceSas.cpp sceSasSetGrain, the bounds of the init; derived, not PSP-measured",
+            "tests/native/hle_thread_selftest.c:test_sas_init_codes_and_set_grain",
+        ],
+        "limitation": "no PSP cell measures the argument check: the grains and the code 0x80420001 are those recorded for __sceSasInit; the next __sceSasCore writes that many frames",
+    },
+    "h_SasGetGrain": {
+        "status": "partial",
+        "evidence": [
+            "public ABI (PSPSDK pspsascore.h: __sceSasGetGrain)",
+            "tests/native/hle_thread_selftest.c:test_sas_init_codes_and_set_grain",
+            "tests/native/hle_thread_selftest.c:test_sas_reinit_is_a_fresh_init",
+        ],
+        "limitation": "no PSP measurement: reads the grain last set by an init or __sceSasSetGrain",
+    },
+    "h_SasRevType": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/audio/reverb/basic.expected (e37443a6, recorded on a PSP): -1 to 8 answer 0, others 0x80420020",
+            "tests/native/hle_thread_selftest.c:test_sas_reverb_first_active_request",
+        ],
+        "limitation": "the recorded range is reproduced; no reverb is produced, and the first active request is reported by name",
+    },
+    "h_SasRevParam": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/audio/reverb/basic.expected (e37443a6, recorded on a PSP): delay and feedback 0 to 127 answer 0, others 0x80420022 and 0x80420021",
+            "tests/native/hle_thread_selftest.c:test_sas_reverb_first_active_request",
+        ],
+        "limitation": "0 to 127 and the refusals follow the recording, except that 128 is accepted here where the PSP refused it; no reverb is produced",
+    },
+    "h_SasRevEVOL": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/audio/reverb/volume.expected (e37443a6, recorded on a PSP): the wet volume's effect on the output",
+            "tests/native/hle_thread_selftest.c:test_sas_reverb_first_active_request",
+        ],
+        "limitation": "volumes 0 to 0x1000 are stored and others answer 0x80420023; no reverb is produced, so the recorded output is not reproduced, and the first active request is reported by name",
+    },
+    "h_SasRevVON": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/audio/reverb/volume.expected (e37443a6, recorded on a PSP): the dry and wet switches' effect on the output",
+            "tests/native/hle_thread_selftest.c:test_sas_reverb_first_active_request",
+        ],
+        "limitation": "the two switches are stored; no reverb is produced, so the recorded output is not reproduced, and the first active request is reported by name",
     },
     # sceDmacMemcpy / sceDmacTryMemcpy. The measured contract is implemented and
     # regression-tested through production dispatch: the illegal-size and
@@ -1222,6 +2365,22 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "tests/native/hle_thread_selftest.c:test_std_handles_unmeasured_are_named",
         ],
         "limitation": "returns 0x00938a15; PSP-HLE-STDIO-001 recorded this kernel UID on one PSP-3000 in both measured launch contexts, which agree on it (from the XMB on boots 135 and 222, in the game context on boot 200; ARK-5 5.1.0 and 5.2.0), every launch through PSPLink, whose tty the handle is; its value on a launch without PSPLink, on another console and on other system software is unmeasured; measured in both contexts and reproduced through the handle: a one-byte sceIoWrite returns 1 and the import returns the same handle after the write and after the close; sceIoClose is refused and closes nothing in both contexts, with 0x800200d1 from the XMB and 0x80020325 in the game context (one launch); the runtime answers the game context's 0x80020325 because it starts its programs as games; unmeasured in either context: a write of more than one byte and sceIoWriteAsync (both return the count), sceIoRead, sceIoLseek, sceIoLseek32 and sceIoIoctl (the runtime's earlier standard-stream error 0x80010009, not a PSP result), and sceIoCloseAsync, which stops at the named boundary IO_STD_HANDLE_OPERATION (0x80010086) (#341)",
+    },
+    "h_GetGPI": {
+        "status": "partial",
+        "evidence": [
+            "public ABI (PSPSDK psputils.h: sceKernelGetGPI)",
+            "tests/native/hle_thread_selftest.c:test_td24d_hle_batch",
+        ],
+        "limitation": "no PSP measurement: a retail PSP has no input switches connected, so the value is 0",
+    },
+    "h_SetGPO": {
+        "status": "partial",
+        "evidence": [
+            "public ABI (PSPSDK psputils.h: sceKernelSetGPO)",
+            "tests/native/hle_thread_selftest.c:test_td24d_hle_batch",
+        ],
+        "limitation": "no PSP measurement: the value is stored and drives no output, as on a console with no debug LEDs",
     },
     "h_KernelStderr": {
         "status": "partial",
@@ -1671,6 +2830,14 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         ],
         "limitation": "adds the sign-extended 32-bit week count times 604800000000 modulo 2^64 and returns 0, a wrap past year 1 or 9999 included (pspautotests-recorded, the fixed rows; the autotest's loop rows are not checked); a NULL or unmapped source or destination is not measured and stops the run by name",
     },
+    "h_RtcFormatRFC2822Local": {
+        "status": "partial",
+        "evidence": [
+            "PPSSPP 7fab97c05f9568b17ac79c235b945f568eaf6384, the text and the -1 for an unusable address; derived, not PSP-measured",
+            "tests/native/hle_thread_selftest.c:test_rtc_rfc2822_local",
+        ],
+        "limitation": "PPSSPP-derived, not PSP-measured: one date and time zone are pinned; years past 9999 and negative time zones are not covered",
+    },
     "h_RtcGetDayOfWeek": {
         "status": "partial",
         "evidence": [
@@ -1729,6 +2896,88 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         "with 0x80000103 and preserves the module (#2397). Other first-argument and argument-block forms, "
         "a call from the module_start thread, sibling threads, no stop entry and a nonzero module_stop "
         "return remain unmeasured (#341)",
+    },
+    "h_LoadModule": {
+        "status": "partial",
+        "evidence": [
+            "docs/HARDWARE_ORACLE.md (PSP-HLE-MODULE-NOSTART-001: nostart-load-query, nostart-reload-loaded, nostart-reload-started, nostart-reload-after-unload)",
+            "uOFW src/kd/modulemgr/loadModule.c (the path is opened in the caller's context, then the device is asked whether a module may load)",
+            "tests/native/hle_thread_selftest.c:test_guest_module_load_binding",
+        ],
+        "limitation": "a file that opens and is declared or host-served answers a module UID; the measured cells are start-less helpers in the XMB context; the refusal to load from the Memory Stick in a disc game, the option block and every load error are not measured, and an undeclared module is served by the host or named, not executed",
+    },
+    "h_StartModule": {
+        "status": "partial",
+        "evidence": [
+            "docs/HARDWARE_ORACLE.md (PSP-HLE-MODULE-NOSTART-001: nostart-start, nostart-start-twice)",
+            "docs/HARDWARE_ORACLE.md (PSP-HLE-SELFSTOP-001: self-stop-arg0, self-stop-arg1)",
+            "PSPAutotests tests/modules/startresult/startresult.expected (e37443a6, recorded on a PSP): module_start returning 0 answers the module id and writes status 0",
+            "tests/native/hle_thread_selftest.c:test_real_module_start_lifecycle",
+            "tests/native/hle_thread_selftest.c:test_prx_stop_entry_boundaries",
+        ],
+        "limitation": "a start answers the module UID, and a start-less module refuses a second start; where module_start returns 1, 2 or a negative value the PSP recorded 0, 2 or 0x800200D2 as the result and the module gone, while this handler still answers the UID and keeps it loaded; the option block's recorded refusals and a second start of a module that has a module_start are not pinned or measured",
+    },
+    "h_StopModule_Trace": {
+        "status": "partial",
+        "evidence": [
+            "docs/HARDWARE_ORACLE.md (PSP-HLE-MODULE-NOSTART-001: nostart-stop-unload, nostart-stop-loaded, stoponly-stop-unload)",
+            "PSPAutotests tests/modules/startresult/startresult.expected (e37443a6, recorded on a PSP): module_stop returning 0 answers 0 with status 0",
+            "tests/native/hle_thread_selftest.c:test_real_module_start_lifecycle",
+            "tests/native/hle_thread_selftest.c:test_prx_stop_entry_boundaries",
+        ],
+        "limitation": "a stop answers 0, writes the status only when module_stop ran, and answers 0x80020134 before a start; where module_stop returns 1, 2 or a negative value the PSP recorded 0x80020136, 2 or 0x800200D2 with the module still started, while the test here pins 0 for a nonzero status; an unknown module's code is not measured",
+    },
+    "h_UnloadModule_Trace": {
+        "status": "partial",
+        "evidence": [
+            "docs/HARDWARE_ORACLE.md (PSP-HLE-MODULE-NOSTART-001: nostart-unload-started, nostart-stop-unload, nostart-lib-unload-started, stoponly-unload-started, stoponly-stop-unload)",
+            "tests/native/hle_thread_selftest.c:test_real_module_start_lifecycle",
+            "tests/native/hle_thread_selftest.c:test_late_prx_unload_reload_lifecycle",
+        ],
+        "limitation": "a started module is refused with 0x80020138 and stays loaded, as measured; a successful unload answers 0 here where the PSP measured the module's UID; an unknown module's code and an unload with a thread still running are not measured",
+    },
+    "h_QueryModuleInfo": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/modules/queryinfo/queryinfo.expected (e37443a6, recorded on a PSP): sizes before and after an SDK version is set, the 0x40 and 0x60 records, 0x800200D3 for NULL before the id check and 0x8002012E for an invalid id",
+            "docs/HARDWARE_ORACLE.md (PSP-HLE-MODULE-NOSTART-001: nostart-load-query, stoponly-load-query)",
+            "tests/native/hle_thread_selftest.c:test_query_module_info_answers_main_module_record",
+        ],
+        "limitation": "the recorded sizes, refusals and their order are reproduced for the main module and placed modules; a module the runtime did not place has no record and is refused by name; interrupt context is not measured",
+    },
+    "h_GetModuleIdByAddress": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/modules/selfunload/selfunload.expected (e37443a6, recorded on a PSP): an address in a module's text answers that module, one past its end or 0 answers 0x8002012E, a kernel address 0x800200D3",
+            "docs/HARDWARE_ORACLE.md (PSP-HLE-SELFSTOP-001: self-stop-arg0, self-stop-arg1)",
+            "tests/native/hle_thread_selftest.c:test_module_id_queries_resolve_owning_module",
+        ],
+        "limitation": "owned, unowned and unloaded addresses follow the recordings; a kernel address answers 0x8002012E here where the PSP recorded 0x800200D3",
+    },
+    "h_GetModuleId": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/modules/selfunload/selfunload.expected (e37443a6, recorded on a PSP): a call from a child module's code answers the child",
+            "tests/native/hle_thread_selftest.c:test_module_id_queries_resolve_owning_module",
+        ],
+        "limitation": "the caller is found by its return address, as the recording's child is; a call from code no module owns answers 0x8002012E, which is not measured",
+    },
+    "h_RegisterExitCallback": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/threads/callbacks/exit.expected (e37443a6, recorded on a PSP): before SDK 3.95 every id answers 0; from 3.95 on, NULL, invalid and deleted ids answer 0x800200D2",
+            "tests/native/hle_thread_selftest.c:test_quit_request_notifies_registered_exit_callback",
+            "tests/native/hle_thread_selftest.c:test_imports_20261102_measured_contracts",
+        ],
+        "limitation": "both recorded SDK behaviors are implemented, and the player's quit runs the registered callback; when the HOME menu does so on a PSP is not measured here",
+    },
+    "h_StopUnloadSelfModuleWithStatus": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/modules/selfunload/selfunload.expected (e37443a6, recorded on a PSP): the caller's exit status is the status passed, the call does not return and the module is gone",
+            "tests/native/hle_thread_selftest.c:test_module_stop_join_failure_keeps_stop_single",
+        ],
+        "limitation": "only the calling thread ends, with the status passed; module_stop does not run, the module's other threads keep running and its memory stays, where the PSP recorded one module_stop call and the module gone; the recorded refusal when module_stop returns 2 is not modeled",
     },
     "h_LoadExecForUser_362A956B": {
         "status": "partial",
@@ -1891,6 +3140,15 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "docs/HARDWARE_ORACLE.md (PSP-HLE-KERNEL-STATUS-001 FPL create, exhaustion, status, free and delete cells)",
         ],
         "limitation": "ordinary allocation, one finite timeout, one-waiter hand-off, delete wake, and measured block/status layout are covered; invalid output pointers, negative timeout handling, and multiple-waiter ordering are not measured",
+    },
+    "h_AllocateFplCB": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/intr/waits.expected (e37443a6, recorded on a PSP): 0x800201A7 with interrupts or dispatch disabled, for a bad and a valid pool",
+            "PSPAutotests tests/threads/callbacks/waittypes.expected (e37443a6, recorded on a PSP): fpl block: release, delete, cancel and timeout around a callback",
+            "tests/native/hle_thread_selftest.c:test_allocate_fpl_context_precedence",
+        ],
+        "limitation": "the test pins the context refusal ahead of the pool lookup and an immediate allocation; the callback cells of the recording, timeouts and several waiters have no test through this NID",
     },
     "h_AllocateVpl": {
         "status": "partial",
@@ -2104,6 +3362,15 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         ],
         "limitation": "the cited cell covers a blocked receiver served by a sender; empty/short receive result sizes, invalid pointers, timeout precedence, and multiple-receiver ordering are not established",
     },
+    "h_ReceiveMsgPipeCB": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/intr/waits.expected (e37443a6, recorded on a PSP): a bad size answers 0x800200D3 before the context check, a valid pipe 0x800201A7 with interrupts or dispatch disabled",
+            "PSPAutotests tests/threads/callbacks/waittypes.expected (e37443a6, recorded on a PSP): msgpipe receive block: release, delete, cancel and timeout around a callback",
+            "tests/native/hle_thread_selftest.c:test_msgpipe_blocking",
+        ],
+        "limitation": "the test pins the immediate transfer, the zero-timeout 0x800201A8, the size and buffer refusals and the unchanged pipe after a refusal; the callback cells of the recording and the order of several receivers have no test through this NID",
+    },
     "h_ReferEventFlagStatus": {
         "status": "partial",
         "evidence": [
@@ -2141,6 +3408,15 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         ],
         "limitation": "the cited cells cover no-room refusal, oversize refusal, and a receiver served by a sender; result-size pointers, timeout behavior, multi-waiter ordering, and all mode/error-precedence combinations are not established",
     },
+    "h_SendMsgPipeCB": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/intr/waits.expected (e37443a6, recorded on a PSP): a bad size answers 0x800200D3 before the context check, a valid pipe 0x800201A7 with interrupts or dispatch disabled",
+            "PSPAutotests tests/threads/callbacks/waittypes.expected (e37443a6, recorded on a PSP): msgpipe send block: release, delete, cancel and timeout around a callback",
+            "tests/native/hle_thread_selftest.c:test_msgpipe_blocking",
+        ],
+        "limitation": "the test pins the immediate transfer, a callback-aware block on a full pipe and its wake by a receiver; the callback cells of the recording and the order of several senders have no test through this NID",
+    },
     "h_SetEventFlag": {
         "status": "partial",
         "evidence": [
@@ -2165,6 +3441,40 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "docs/HARDWARE_ORACLE.md (Kernel-object semantics, PSP-B3-01: SleepThread and wakeup sequence)",
         ],
         "limitation": "the cited cell covers a helper sleeping and resuming after a wakeup; no-current-thread, disabled-dispatch precedence, callbacks during sleep, and other wake races are not established",
+    },
+    "h_SleepThreadCB": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/intr/waits.expected (e37443a6, recorded on a PSP): 0x800201A7 with interrupts or dispatch disabled",
+            "PSPAutotests tests/threads/callbacks/releasewait.expected (e37443a6, recorded on a PSP): a thread asleep here with no callback returns 0x800201AA when released, and 0 when the release comes while its callback waits",
+            "tests/native/hle_thread_selftest.c:test_can_not_wait_semantics",
+        ],
+        "limitation": "the test pins the context refusal and that it consumes no wakeup; callback delivery during the sleep and the release cells have no test through this NID; a sleep with a stored wakeup in a refusing context is not measured",
+    },
+    "h_CancelWakeupThread": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/threads/callbacks/afterwait.expected (e37443a6, recorded on a PSP): one stored wakeup: the call with thread 0 returns 1",
+            "tests/native/hle_thread_selftest.c:test_cancel_wakeup_and_run_status_unknown_thread",
+        ],
+        "limitation": "the recording covers thread 0 with one stored wakeup only; the unknown-thread code and clearing another thread's wakeups are source-tested, not measured",
+    },
+    "h_GetThreadPriority": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/threads/scheduling/mutexhandoff.expected (e37443a6, recorded on a PSP): the calling thread's priority read before and during a mutex hand-off",
+            "tests/native/hle_thread_selftest.c:test_get_thread_current_priority",
+        ],
+        "limitation": "returns the scheduler's current priority of the calling thread, as sceKernelChangeThreadPriority last set it (PPSSPP-derived); a call from interrupt context is not measured",
+    },
+    "h_ReferThreadRunStatus": {
+        "status": "partial",
+        "evidence": [
+            "public ABI (PSPSDK pspthreadman.h: sceKernelReferThreadRunStatus, SceKernelThreadRunStatus)",
+            "tests/native/hle_thread_selftest.c:test_cancel_wakeup_and_run_status_unknown_thread",
+            "tests/native/hle_thread_selftest.c:test_refer_run_and_callback_status_check_their_span",
+        ],
+        "limitation": "no PSP measurement: the unknown-thread code, its place before the output check and the refused spans are PPSSPP-derived and source-tested; the size word is not read, the full 0x2c-byte record is always written, and the run clocks and preemption counters are modeled",
     },
     "h_TryLockMutex": {
         "status": "partial",
@@ -2202,6 +3512,17 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         ],
         "limitation": "the cited cells cover the named signal/cancel outcomes and selected wait modes; an unknown UID, or a UID of another kernel-object kind, returns 0x8002019A; other mode, pointer, and multi-waiter precedence is not established",
     },
+    "h_WaitEventFlagCB": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/threads/callbacks/waittypes.expected (e37443a6, recorded on a PSP): event flag block: release, delete (0x800201B5), cancel (0x800201A9) and timeout (0x800201A8, 0 left) around a callback",
+            "PSPAutotests tests/intr/waits.expected (e37443a6, recorded on a PSP): an invalid mode answers 0x80020195 and an unmatched valid flag 0x800201A7 with interrupts or dispatch disabled",
+            "tests/native/hle_thread_selftest.c:test_can_not_wait_semantics",
+            "tests/native/hle_thread_selftest.c:test_evf_cb_immediate",
+            "tests/native/hle_thread_selftest.c:test_evf_typed_uids_and_delete",
+        ],
+        "limitation": "with interrupts or dispatch disabled the recording answers 0x800201A7 for a bad flag and for an already-set pattern too, while this handler answers 0x8002019A and 0 there; timeout durations and several waiters are not pinned",
+    },
     "h_WaitSema": {
         "status": "partial",
         "evidence": [
@@ -2209,6 +3530,17 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "docs/HARDWARE_ORACLE.md (Kernel-object semantics, PSP-B1-01: semaphore count and wait results)",
         ],
         "limitation": "the cited cells cover selected count, signal/cancel, and timeout outcomes; invalid timeout pointers, negative counts, general multi-waiter ordering, and all error-precedence cases are not established; the time left written back after a satisfied timed wait is PPSSPP-derived, not PSP-measured",
+    },
+    "h_WaitSemaCB": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/intr/waits.expected (e37443a6, recorded on a PSP): 0x800201A7 with interrupts or dispatch disabled, for a bad semaphore, a bad count and a valid wait",
+            "PSPAutotests tests/threads/callbacks/waittypes.expected (e37443a6, recorded on a PSP): sema block: release, delete (0x800201B5), cancel (0x800201A9) and timeout (0x800201A8, 0 left) around a callback",
+            "tests/native/hle_thread_selftest.c:test_can_not_wait_semantics",
+            "tests/native/hle_thread_selftest.c:test_wait_sema_count_validation",
+            "tests/native/hle_thread_selftest.c:test_sema_timed_wait_writes_time_left",
+        ],
+        "limitation": "the tests pin the context refusals, one callback before a block, a delete from and after the callback, and a signalled wake; the time left after a satisfied timed wait is PPSSPP-derived, and timeout durations, several waiters and a callback that waits itself are not pinned",
     },
     "h_WakeupThread": {
         "status": "partial",
@@ -2225,6 +3557,52 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "docs/HARDWARE_ORACLE.md (PSP-HLE-VTIMER-002: system-clock reads around the bounded delay)",
         ],
         "limitation": "the two system-clock reads advanced 220,608 around a bounded 20 ms delay, but host0 logging offset the intervals and the VTimer/system-clock deltas agree only within about 8%; this is consistent with the microsecond unit but does not establish a precise rate or absolute system-time values",
+    },
+    "h_DelaySysClockThread": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/intr/waits.expected (e37443a6, recorded on a PSP): 0x800201A7 with interrupts or dispatch disabled",
+            "public ABI (PSPSDK pspthreadman.h: sceKernelDelaySysClockThread, a SceKernelSysClock pointer)",
+            "tests/native/hle_thread_selftest.c:test_can_not_wait_semantics",
+            "tests/native/hle_thread_selftest.c:test_issue339_sysclock_delay_dispatch",
+        ],
+        "limitation": "waits the full 64-bit microsecond value; the context refusal is recorded, the NULL pointer's 0x800200D3 and the delay's length are source-tested, not measured",
+    },
+    "h_DelaySysClockThreadCB": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/intr/waits.expected (e37443a6, recorded on a PSP): 0x800201A7 with interrupts or dispatch disabled",
+            "public ABI (PSPSDK pspthreadman.h: sceKernelDelaySysClockThreadCB, a SceKernelSysClock pointer)",
+            "tests/native/hle_thread_selftest.c:test_can_not_wait_semantics",
+            "tests/native/hle_thread_selftest.c:test_issue339_callback_wait_dispatch",
+        ],
+        "limitation": "runs a pending callback, then waits the full duration; the context refusal is recorded, the callback order and the delay's length are source-tested, not measured",
+    },
+    "h_LibcClock": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/misc/libc.expected (e37443a6, recorded on a PSP): sceKernelLibcClock: OK (the value advances)",
+            "tests/native/hle_thread_selftest.c:test_time_domains_are_coherent",
+            "tests/native/hle_thread_selftest.c:test_delay_advances_unified_timeline",
+        ],
+        "limitation": "returns the low word of the runtime's microsecond clock; the recording shows only that the value advances, not its origin or rate",
+    },
+    "h_LibcTime": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/misc/libc.expected (e37443a6, recorded on a PSP): sceKernelLibcTime: a NULL pointer returns the time and writes nothing, a valid one returns and writes it, an invalid one returns 0",
+            "tests/native/hle_thread_selftest.c:test_time_domains_are_coherent",
+        ],
+        "limitation": "NULL and valid pointers follow the recording; an invalid pointer answers 0x80000103 here where the PSP recorded 0",
+    },
+    "h_LibcGettimeofday": {
+        "status": "partial",
+        "evidence": [
+            "public ABI (PSPSDK psputils.h: sceKernelLibcGettimeofday)",
+            "tests/native/hle_thread_selftest.c:test_time_domains_are_coherent",
+            "tests/native/hle_thread_selftest.c:test_bulk_clock_reads_are_side_effect_free",
+        ],
+        "limitation": "no PSP measurement: the seconds and microseconds come from the RTC clock, the timezone record's shape and the refusal of an unwritable span are the runtime's own",
     },
     # Interrupt-enable predicate: returns 1 when the CPU interrupt state is enabled. The selftest
     # reads it before and after SuspendIntr/ResumeIntr in the production scheduler path.
@@ -2350,6 +3728,14 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         ],
         "limitation": "the syncType 1 peeks (paused 4, stalled 3, 0x80000100 for an unknown id, a reset-removed list or a list after a sceGeDrawSync(0)), the 0x80000107 for other sync types and the syncType 0 results (0 at once for a completed list, no return for a list a reset removed) are measured (PSP-GE-CONTROL-001, PSP-GE-SYNC-001); the queued peek 1 follows uofw unmeasured; a completed list's peek before any sceGeDrawSync(0) read 0 in one PSP launch and often 0x80000100 in others, and the runtime keeps 0 until a sceGeDrawSync(0); command-boundary timing is not measured",
     },
+    "h_GeGetCmd": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/gpu/ge/get.expected (e37443a6, recorded on a PSP): the values set by a list read back; an index below 0 or above 255 answers 0x80000102",
+            "tests/native/hle_thread_selftest.c:test_ge_guest_sentinel",
+        ],
+        "limitation": "commands run by a list read back as recorded; an index outside 0..255 answers 0x800001FE here where the PSP recorded 0x80000102; readings while a list runs are not measured",
+    },
     "h_GeDrawSync": {
         "status": "partial",
         "evidence": [
@@ -2403,6 +3789,16 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "tests/native/hle_thread_selftest.c:test_wait_thread_end_blocking_and_resume",
         ],
         "limitation": "the cells join a worker that exits at once (return, ExitThread or ExitDeleteThread with four status values) with a NULL timeout; a join that blocks on a running thread, timeouts, multiple joiners and the remaining-time write are source-selftested only",
+    },
+    "h_WaitThreadEndCB": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/intr/waits.expected (e37443a6, recorded on a PSP): a bad thread answers 0x80020197 in every context, a running one 0x800201A7 with interrupts or dispatch disabled",
+            "PSPAutotests tests/threads/scheduling/waittimeouts.expected (e37443a6, recorded on a PSP): WaitThreadEndCB timeouts answer 0x800201A8",
+            "tests/native/hle_thread_selftest.c:test_can_not_wait_semantics",
+            "tests/native/hle_thread_selftest.c:test_wait_thread_end_cb_execution",
+        ],
+        "limitation": "with interrupts or dispatch disabled a thread that is not running answers 0x800201A7 in the recording and 0x800201A2 here; the callback-aware join and the target's exit status are pinned, a callback during the join and the timeouts are not",
     },
     "h_UmdCheckMedium": {
         "status": "partial",
@@ -2504,6 +3900,16 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         ],
         "limitation": "uncontended and recursive acquisition, blocking until the owner's hand-off, the self-held non-recursive refusal and the timeout code follow the recorded cells; invalid workareas, a count of 0 or below, an unwritable timeout pointer, callback delivery during the wait, interrupt context and several-waiter ordering are not measured (#341)",
     },
+    "h_LockLwMutexCB": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/threads/lwmutex/callbacks.expected (e37443a6, recorded on a PSP): a pending callback runs before the lock blocks; the lock then answers 0 after a release, 0x800201B5 after a delete and 0x800201A8 with 0 left after a timeout",
+            "PSPAutotests tests/threads/scheduling/waittimeouts.expected (e37443a6, recorded on a PSP): LockLwMutexCB timeouts of 0 to 1000 us answer 0x800201A8",
+            "tests/native/hle_thread_selftest.c:test_lock_lwmutex_cb_runs_callbacks",
+            "tests/native/hle_thread_selftest.c:test_lock_lwmutex_cb_overflow_after_callback",
+        ],
+        "limitation": "the tests pin the callback before the block, the hand-off after an unlock and the recursion refusal after a callback took a level; the recorded uncontended lock leaves a pending callback pending, and that cell, a delete from the callback and the timeout durations have no test here; both NIDs share this handler and only sceKernelLockLwMutexCB is recorded",
+    },
     "h_CpuSuspendIntr": {
         "status": "partial",
         "evidence": [
@@ -2555,6 +3961,15 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "tests/native/hle_thread_selftest.c:test_vcount_tracks_elapsed_source_periods",
         ],
         "limitation": "the masked-window freeze and the resume credit are measured; the value is the count last updated at a service point, so a VBLANK edge already passed but not yet delivered can be missing, which a live register read would not show (#341)",
+    },
+    "h_DisplayGetCurrentHcount": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/display/hcount.expected (e37443a6, recorded on a PSP): 286 lines a frame on average, a lowest reading of 1 and at most 14 inside the vblank",
+            "tests/native/hle_thread_selftest.c:test_display_clock_reads_are_observational",
+            "tests/native/hle_thread_selftest.c:test_display_queries_do_not_progress_display",
+        ],
+        "limitation": "counts 0 to 285 from the scheduler's 286-line frame where the recording's lowest reading is 1; PSP-DISPLAY-004 lists the call but publishes no line value, so the line at a given moment is not measured by this project",
     },
     "h_SetVTimerHandler": {
         "status": "partial",
@@ -3013,6 +4428,22 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         ],
         "limitation": "only the game-disc type 0x10 is reported; video and audio discs are not modelled (#341)",
     },
+    "h_UmdReplaceProhibit": {
+        "status": "partial",
+        "evidence": [
+            "public ABI (PSPSDK pspumd.h: sceUmdReplaceProhibit)",
+            "tests/native/hle_thread_selftest.c:test_umd_replace_permission_and_disc_info",
+        ],
+        "limitation": "no PSP measurement: returns 0 and stores the setting; nothing in the runtime opens the tray, so the stored value refuses no disc change",
+    },
+    "h_UmdReplacePermit": {
+        "status": "partial",
+        "evidence": [
+            "public ABI (PSPSDK pspumd.h: sceUmdReplacePermit)",
+            "tests/native/hle_thread_selftest.c:test_umd_replace_permission_and_disc_info",
+        ],
+        "limitation": "no PSP measurement: returns 0 and stores the setting; nothing in the runtime opens the tray, so no disc change follows",
+    },
     "h_UmdRegisterUMDCallBack": {
         "status": "partial",
         "evidence": [
@@ -3043,6 +4474,14 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "tests/native/hle_thread_selftest.c:test_psp_mutex",
         ],
         "limitation": "the recorded counts and the waiters' wake code are reproduced; the order of the count and the recursion refusals is not measured (#341)",
+    },
+    "h_DeleteMutex": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/threads/mutex/delete.expected (e37443a6, recorded on a PSP): NULL, invalid and deleted ids 0x800201C3; a blocked waiter leaves with 0x800201B5, and a higher-priority one runs before the delete returns",
+            "tests/native/hle_thread_selftest.c:test_mutex_departure_schedules_released_waiter",
+        ],
+        "limitation": "the recorded id refusals, the waiter's wake code and the switch to a higher-priority waiter are reproduced; PSP-MUTEX-001 calls it only as teardown and publishes no result; several waiters, interrupt context and a delete from a callback are not measured",
     },
     "h_PollSema": {
         "status": "partial",
@@ -3176,6 +4615,14 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         ],
         "limitation": "the recorded results are reproduced (#341)",
     },
+    "h_ReferCallbackStatus": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/threads/callbacks/refer.expected (e37443a6, recorded on a PSP): every nonzero size word writes the 56-byte record and answers 0, a size of 0 writes nothing and answers 0, and NULL, invalid and deleted ids answer 0x800201A1",
+            "tests/native/hle_thread_selftest.c:test_refer_run_and_callback_status_check_their_span",
+        ],
+        "limitation": "the recorded sizes, fields and id refusals are reproduced; a NULL info pointer answers 0 and an unmapped one ILLEGAL_ADDR, neither of which is measured",
+    },
     "h_GetCallbackCount": {
         "status": "partial",
         "evidence": [
@@ -3288,6 +4735,22 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         ],
         "limitation": "this status covers the PSP-CACHE-001 cache-wball cell only: after 0xDEADBEEF is stored through the cached address of the second word of a 64-byte-aligned buffer, sceKernelDcacheWritebackAll() returns to its caller and the same word read through the uncached alias (the address with 0x40000000 set) is 0xDEADBEEF; PSP-CACHE-001 recorded that on one PSP-3000 (system software 6.61, ARK-5.1.0) in the 2026-10-10 campaign launch of f6ccfb33 and again in the acceptance-eligible 2026-10-15 requalification launch of f2d6c91a, and the selftest makes the same store, call and read through sr_syscall; the probe discards the call's return value, so the 0 the runtime returns is not measured; guest RAM is one coherent array here, so the alias reads the stored word whatever this call does, and the only handler behaviour the selftest can check is that the call comes back without a named stop; the renderer notice the handler sends, lines other than the probe's, and data the cache would have held stale are not measured and not reviewed here (#2807)",
     },
+    "h_DcacheWritebackInvalidateAll": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/misc/dcache.expected (e37443a6, recorded on a PSP): sceKernelDcacheWritebackInvalidateAll returns 0",
+            "tests/native/hle_thread_selftest.c:test_dcache_maintenance_notifies_renderer",
+        ],
+        "limitation": "the return value is recorded; guest memory is one coherent array, so no line is written back or dropped, and the test pins the renderer notice, a project behavior",
+    },
+    "h_DcacheWritebackInvalidateRange": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/misc/dcache.expected (e37443a6, recorded on a PSP): 0 for NULL, a valid range and a size of 0x7FFFFFFF; 0x80000104 for a size with the top bit set",
+            "tests/native/hle_thread_selftest.c:test_dcache_maintenance_notifies_renderer",
+        ],
+        "limitation": "a valid range returns 0 as recorded; a size with the top bit set answers 0 here where the PSP recorded 0x80000104; guest memory is one coherent array, so no line is written back or dropped",
+    },
     "h_IoIoctl": {
         "status": "partial",
         "evidence": [
@@ -3297,6 +4760,22 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "tests/native/hle_thread_selftest.c:test_io_ioctl_disc0_seek_range_and_position",
         ],
         "limitation": "this status covers the sceIoIoctl cells of PSP-HLE-IO-SEEK-001 and PSP-HLE-IO-OPEN-001 only: on a probe-owned 16-byte Memory Stick file opened read-write, the seek 0x01010005 (a 16-byte record: the offset, a reserved word of 0, SEEK_SET; no output) to -1, 8, 16 and 32 from a position of 0, and the queries 0x01020004, 0x01020003, 0x01020006 and 0x01020007 (no input, an 8-byte output) from a position of 8 and 0x01030008 (no input, a 4-byte output) from a position of 0, each return 0x80020325 and change neither the position, the output nor the file; on disc0:/UMD_DATA.BIN opened read-only, from a position of 8, the same seek to -1 and to the size + 1 returns 0x80010005 and to the size returns 0, and the position query 0x01020004 with an 8-byte output returns 0 and writes only the low out word; PSP-HLE-IO-SEEK-001 recorded that on one PSP-3000 (system software 6.6.0 as reported by pspver) in one acceptance-eligible launch in the XMB context (boot 156, the probe built from 59520eb0, 2026-11-08), and the selftest makes the same calls through sr_syscall (test_io_memory_stick_cells_through_syscall for the Memory Stick file, a synthetic 2048-byte disc file for disc0:); the record publishes neither the low out word's value nor the position after a disc0: seek, so the selftest's positions are runtime checks; the selftest also runs Memory Stick offsets and buffer sizes the probe did not, which the runtime refuses the same way, unmeasured; PSP-HLE-IO-OPEN-001 measures on a read-only ms0: file that 0x01010005 with SEEK_CUR, SEEK_END, a nonzero reserved word and a short or missing input, 0x01020004 with a short output or an input, 0x01020007 with a short output, 0x01030008 with an input, and 0x01020001, 0x01020002, 0x01d20001, 0x01f30003 and 0x01f100a6 in one form each return 0x80020325 with the position and output unchanged; refusing every other form of these commands the same way, an unreadable pointer included, is inferred; it also measures 0x80020325 for the PGD commands 0x04100001, 0x04100002 and 0x04100010 on a file that is not a PGD, opened without the protected-file flag, where the runtime still gives its PPSSPP-derived PGD answers, because no cell measures a file opened with that flag; every other command (the DRM commands among them, PPSSPP-derived), other devices and files are not measured and not reviewed here; sceIoIoctlAsync is a separate handler (#2807)",
+    },
+    "h_IoAssign": {
+        "status": "partial",
+        "evidence": [
+            "public ABI (PSPSDK pspiofilemgr.h: sceIoAssign)",
+            "tests/native/hle_thread_selftest.c:test_io_assign_through_syscall",
+        ],
+        "limitation": "no PSP measurement: only the Memory Stick's fatms0: name is mounted, read and write; names assigned from boot, malformed names and kernel pointers are refused with the kernel's codes, and any other mount is refused by name with 0x80010086",
+    },
+    "h_IoUnassign": {
+        "status": "partial",
+        "evidence": [
+            "public ABI (PSPSDK pspiofilemgr.h: sceIoUnassign)",
+            "tests/native/hle_thread_selftest.c:test_io_assign_through_syscall",
+        ],
+        "limitation": "no PSP measurement: removes a name the game assigned, whose paths then answer 0x80020321; a device assigned from boot is refused by name with 0x80010086",
     },
 }
 
@@ -3608,6 +5087,49 @@ class FindingWaiver(TypedDict):
 
 
 WAIVERS: tuple[FindingWaiver, ...] = ()
+
+# Issue #2807 acceptance: a dedicated handler that stays `unreviewed` says here what its review
+# still needs. tools/test_hle_manifest.py fails when an unreviewed handler has no line. Drop a
+# handler's line in the change that gives it a status.
+UNREVIEWED_REASONS: dict[str, str] = {
+    "h_AtracAddStreamData": "#5344 and #5844 change the ATRAC buffer and end-of-track rules; review against addstreamdata.expected once they land",
+    "h_AtracDecodeData": "#5344 changes the last call of a track; the PSP-AT3-002 cells cited at the handler have no record in docs/HARDWARE_ORACLE.md yet",
+    "h_AtracEndEntry": "counts the call and answers 0; what the PSP frees, and its result while an id is in use, need a PSP measurement",
+    "h_AtracGetInternalErrorInfo": "#5844 changes it; no recorded cell reads a stored decoder error",
+    "h_AtracGetLoopStatus": "#5844 changes it; review against atractest.expected once it lands",
+    "h_AtracGetNextDecodePosition": "#5844 changes it; the PSP-AT3-002 cells cited at the handler have no record in docs/HARDWARE_ORACLE.md yet",
+    "h_AtracGetNextSample": "#5344 changes it; the PSP-AT3-002 cells cited at the handler have no record in docs/HARDWARE_ORACLE.md yet",
+    "h_AtracResetPlayPosition": "#5844 changes it; review against resetpos.expected once it lands",
+    "h_AtracSetSecondBuffer": "#5844 changes it; review against second/setbuffer.expected once it lands",
+    "h_AudioOutputPanned": "#5793 changes it; review against blocking/errors.expected once it lands",
+    "h_CacheInvalidateAllOther": "serves sceKernelIcacheInvalidateAll and sceKernelIcacheClearAll; the result of each needs a PSP measurement",
+    "h_CacheInvalidateRangeOther": "the results for a NULL, misaligned or oversized range need a PSP measurement",
+    "h_CreateNotifyCallback": "the NID does not derive from this name, so the real function must be identified first",
+    "h_DeleteNotifyCallback": "the NID does not derive from this name, so the real function must be identified first",
+    "h_IoRename": "#5715 and #5764 carry its PSP measurements and tests; review it on those",
+    "h_KernelPrintf": "the return value, and the result for an unreadable format, need a PSP measurement",
+    "h_LoadExec": "#5751 changes it; the refusals and what the next program receives need a PSP measurement",
+    "h_LoadModuleByID": "no recorded cell and no test enters it through its NID; a load by descriptor needs both",
+    "h_ModuleStreamWrite": "#5787 corrects its name and return value",
+    "h_MpegAvcDecode": "its picture and wait come from the host decoder and PPSSPP; the call must be compared with mpeg/basic.expected and avcdetail.expected on a movie the project owns",
+    "h_MpegAvcDecodeFlush": "only its 0 is recorded; what the decoder drops needs a PSP measurement",
+    "h_MpegFinish": "no recording prints its result; one with a live context needs a PSP measurement",
+    "h_MpegFlushAllStream": "only its 0 is recorded; what happens to the ring and the open unit needs a PSP measurement",
+    "h_MpegFlushStream": "answers 0 and flushes nothing; what the PSP drops needs a PSP measurement",
+    "h_MpegUnRegistStream": "no recording prints its result, and an unknown handle needs a PSP measurement",
+    "h_PsmfStart": "#5793 and #5804 change it; review against psmfplayer/start.expected once they land",
+    "h_PsmfUpdate": "#5793 changes it; review against psmfplayer/update.expected once it lands",
+    "h_SasCore": "its mix and envelope differ from PSP-SAS-002 and PSP-SAS-003 where the self-test prints KNOWN DEVIATION; #5747 changes it",
+    "h_SasGetAllEnvelopeHeights": "#5747 changes it; review against sascore/getheight.expected once it lands",
+    "h_SasGetEndFlag": "#5747 changes it; review against PSP-SAS-001 and PSP-SAS-002 once it lands",
+    "h_SasGetEnvelopeHeight": "the exponential attack at grain 0 differs from PSP-SAS-002, as the self-test prints; #5747 changes the envelope",
+    "h_SasSetKeyOn": "#5747 changes it; review against sascore/keyon.expected once it lands",
+    "h_SasSetPitch": "the mixer plays a pitched voice differently from PSP-SAS-003, as the self-test prints; #5747 changes it",
+    "h_SasSetSimpleADSR": "one word pair's end flag differs from PSP-SAS-002, as the self-test prints; #5747 changes the envelope",
+    "h_SasSetVoice": "the mixer has no key-on delay where PSP-SAS-003 measures one; sascore/vag.expected also accepts addresses and sizes this handler refuses",
+    "h_SasSetVoicePCM": "#5747 changes it; review against sascore/pcm.expected once it lands",
+    "h_TotalFreeMemSize": "#5814 changes it and gives it a status",
+}
 
 # Issue #341 acceptance: no handler the public profile-zero guest imports stays
 # silently `unreviewed`. These are the NIDs the guest built from
