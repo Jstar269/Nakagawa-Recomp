@@ -148,6 +148,58 @@ static int test_owns_horizontal(void) {
     return 1;
 }
 
+/* A frame of a 200 px page under a tab (1): a button (2), then a 500 px list to read (3), the
+   page's last entry. */
+static void read_list_frame(NkUiFocusGraph *g, float *scroll_y) {
+    NkUiFocusScroller page = {400u, {0.0f, 50.0f, 300.0f, 200.0f}, 0.0f, 0.0f, 300.0f, 560.0f, 0u};
+    NkUiFocusScrollRequest request;
+    while (nk_ui_focus_take_scroll(g, &request)) *scroll_y = request.scroll_y;
+    page.scroll_y = *scroll_y;
+    nk_ui_focus_begin_frame(g);
+    (void)nk_ui_focus_register_scroller(g, &page);
+    reg(g, 1u, 0.0f, 0.0f, 100.0f, 40.0f, 0u, NK_UI_SCOPE_ROOT, 0u);
+    reg(g, 2u, 0.0f, 50.0f - *scroll_y, 100.0f, 40.0f, 0u, NK_UI_SCOPE_ROOT, 400u);
+    reg(g, 3u, 0.0f, 110.0f - *scroll_y, 300.0f, 500.0f,
+        NK_UI_FOCUS_READS | NK_UI_FOCUS_OWNS_HORIZONTAL | NK_UI_FOCUS_NO_DEFAULT,
+        NK_UI_SCOPE_ROOT, 400u);
+    nk_ui_focus_end_frame(g);
+}
+
+/* A list to read taller than its page (#5916): Down lands on its top, scrolls it a step at a
+   time and rests at its end when nothing follows; Up reads back and leaves it at its top. No
+   sideways move and no pointer press lands on it. */
+static int test_list_to_read(void) {
+    NkUiFocusGraph *g = nk_ui_focus_graph_create();
+    float scroll = 0.0f, before;
+    int moves;
+    CHECK(g != NULL, "create graph");
+    read_list_frame(g, &scroll);
+    CHECK(nk_ui_focus_current(g) == 1u, "the first control has the focus");
+    CHECK(nk_ui_focus_move(g, NK_UI_DIR_RIGHT) == 0u, "right does not land on the list");
+    CHECK(!nk_ui_focus_accepts_pointer(g, 3u) && nk_ui_focus_accepts_pointer(g, 2u),
+          "a pointer presses the button, never the list");
+    CHECK(nk_ui_focus_move(g, NK_UI_DIR_DOWN) == 2u, "down reaches the button");
+    CHECK(nk_ui_focus_move(g, NK_UI_DIR_DOWN) == 3u, "and then the list");
+    read_list_frame(g, &scroll);
+    CHECK(scroll == 60.0f, "the list shows from its top");
+    for (moves = 0; moves < 20; ++moves) {
+        before = scroll;
+        CHECK(nk_ui_focus_move(g, NK_UI_DIR_DOWN) == 0u && nk_ui_focus_current(g) == 3u,
+              "down stays on the list");
+        read_list_frame(g, &scroll);
+        CHECK(scroll >= before && scroll - before <= 72.0f, "and reads one step on");
+    }
+    CHECK(scroll == 360.0f, "until its end shows, and rests there");
+    for (moves = 0; moves < 20 && nk_ui_focus_current(g) == 3u; ++moves) {
+        (void)nk_ui_focus_move(g, NK_UI_DIR_UP);
+        read_list_frame(g, &scroll);
+    }
+    CHECK(moves == 6 && nk_ui_focus_current(g) == 2u && scroll == 0.0f,
+          "up reads back in as many steps and leaves the list at its top");
+    nk_ui_focus_graph_destroy(g);
+    return 1;
+}
+
 /* A page of option rows under a tab strip (Settings > Enhanced): each row owns left and
    right and holds pointer-only choices, and the rows beside the strip name its active tab.
    Ids: 1 the play mode row; 11 to 14 the tabs, 11 active; 21 and 22 the rows, with the
@@ -2966,6 +3018,7 @@ int main(int argc, char **argv) {
         }
     }
     if (!test_grid() || !test_no_default_entry() || !test_owns_horizontal() ||
+        !test_list_to_read() ||
         !test_pointer_only_and_named_neighbours() || !test_named_beside() ||
         !test_ragged_row() || !test_scroll_into_view() || !test_scroll_into_view_shows_the_ring() ||
         !test_focus_shows_its_context() || !test_press_leaves_the_context() ||

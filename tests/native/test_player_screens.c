@@ -8521,6 +8521,13 @@ static void test_title_achievements_read_with_the_keys(void) {
         offset = achievements_frame(ui, NK_UI_EV_PAGE, NK_UI_DIR_RIGHT, NULL);
         CHECK(offset - before > 300.0f && nk_ui_focused(ui) == list,
               "Page Down scrolls it back, and the focus stays");
+        for (reads = 0; nk_ui_focused(ui) == list && reads < 600; ++reads) {
+            offset = achievements_frame(ui, NK_UI_EV_NAV, NK_UI_DIR_UP, NULL);
+        }
+        CHECK(nk_ui_focused(ui) == PLAYER_UI_ID_TITLE_PRIMARY,
+              "Up leaves the list at its top for the page's buttons, not the top bar");
+        for (int page = 0; page < 3; ++page)
+            offset = achievements_frame(ui, NK_UI_EV_PAGE, NK_UI_DIR_RIGHT, NULL);
         before = offset;
         for (int press = 1; press >= 0; --press) {
             NkUiEvent click;
