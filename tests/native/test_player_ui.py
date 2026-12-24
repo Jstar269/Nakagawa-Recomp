@@ -14429,8 +14429,10 @@ class NativePlayerUiTests(unittest.TestCase):
                 post_build_ready=True, wait_background=True,
                 env_extra={"NK_UI_TEST_GAME_RUNNING": "TEST00006", "NK_UI_TEST_GAME_EVENTS": str(path),
                            "NK_UI_TEST_GAME_EVENTS_IN_LIBRARY": "1"})
-        self.assertEqual(self.screens(run)[-1], ("ready_library", self.TITLE_VIEW[1]))
-        draws = re.findall(r"title_draw running=0 (.*)", str(run["stdout"]))
+        # The page is up until the game ends; then the card of a stopped game takes over.
+        screens = self.screens(run)
+        self.assertEqual([screens[-2], screens[-1][0]], [("ready_library", self.TITLE_VIEW[1]), "error"])
+        draws = re.findall(r"title_draw running=1 (.*)", str(run["stdout"]))
         self.assertTrue(draws and "unsupported-import-scetest" in draws[-1], draws[-1:])
 
     def test_startup_stop_rejects_malformed_issue(self) -> None:
@@ -14453,7 +14455,7 @@ class NativePlayerUiTests(unittest.TestCase):
                       "SEMANTIC_BOUNDARY: bad/path: ignored\n",
                       "BOOT_EVENT phase=first_frame source=cpu nonzero_pixels=0 total_pixels=12 t_ns=1\n"
                       "SEMANTIC_BOUNDARY: LATE: ignored\n",
-                      self.STARTUP_STOP + "\n"
+                      "SEMANTIC_BOUNDARY: RECOVERED: ignored\n"
                       "BOOT_EVENT phase=first_frame source=gpu presented=1 t_ns=123\r\n",
                       "BOOT_EVENT phase=first_frame source=gpu presented=1\nSEMANTIC_BOUNDARY: LATE: ignored\n",
                       "SEMANTIC_BOUNDARY: RECOVERED: ignored\n"
@@ -14462,6 +14464,10 @@ class NativePlayerUiTests(unittest.TestCase):
                 live, ended = self.startup_stop_draws(lines)
                 self.assertNotIn("QUIT TO LIBRARY", live.upper())
                 self.assertIn("READY", ended.upper())
+        # A frame after the stop event takes the notice away.
+        live, _ = self.startup_stop_draws(
+            self.STARTUP_STOP + "\nBOOT_EVENT phase=first_frame source=gpu presented=1\n")
+        self.assertNotIn("QUIT TO LIBRARY", live.upper())
 
     def test_stop_game_asks_first(self) -> None:
         """The walkthrough: STOP GAME ended the game at once. It asks first.
