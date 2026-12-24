@@ -14496,6 +14496,40 @@ static void test_hard_links_count_once(void) {
     printf("PASS: a hard-linked file counts once, and only where deleting frees it\n");
 }
 
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+/* #4892: the build cache's row adds two folders. The second fails after its walk has met another
+   name of a file of the first, whatever order the host lists in and whoever runs the test: that
+   name is taken out again, so the file still has a name outside what was read and counts
+   nothing. */
+static void test_removal_row_with_an_unreadable_folder(void) {
+    char broken[NK_MAX_PATH * 2], first[NK_MAX_PATH * 2], second[NK_MAX_PATH * 3];
+    RemovalFixture f;
+    PlayerRemovalPlan plan;
+    PlayerApp *app;
+    removal_fixture_make(&f, "RMV04892");
+    removal_test_path(first, sizeof(first), f.cache_packages, "objects.bin", NULL, NULL);
+    removal_test_path(broken, sizeof(broken), f.cache_bringup, "broken", NULL, NULL);
+    assert(nk_platform_mkdir_p(broken));
+    removal_test_path(second, sizeof(second), broken, "alias.bin", NULL, NULL);
+    removal_test_link(first, second);
+    app = removal_test_app(&f, "RMV04892");
+    assert(player_app_plan_game_removal(app, 0, &plan));
+    assert(plan.kind_bytes[PLAYER_REMOVAL_BUILD_CACHE] == 300u);
+    nk_platform_test_break_listing("broken");
+    assert(player_app_plan_game_removal(app, 0, &plan));
+    nk_platform_test_break_listing(NULL);
+    assert(plan.kind_bytes[PLAYER_REMOVAL_BUILD_CACHE] == 0u);
+    assert(plan.kind_bytes[PLAYER_REMOVAL_PACKAGE] == 3000u);
+    assert(nk_platform_remove_tree(f.package, NULL) && nk_platform_remove_tree(f.games, NULL) &&
+           nk_platform_remove_tree(f.cache_packages, NULL) &&
+           nk_platform_remove_tree(f.cache_bringup, NULL) &&
+           nk_platform_remove_tree(f.saves, NULL));
+    remove(app->library.library_path);
+    free(app);
+    printf("PASS: a folder that fails part way leaves nothing of itself in its row\n");
+}
+#endif
+
 /* Each file the tally reports was met by walk 0 alone, under every name it has. */
 static void tally_test_sum(uint64_t bytes, uint32_t walks, bool every_name, void *ctx) {
     assert(walks == 1u && every_name);
@@ -14620,40 +14654,6 @@ static void test_tree_tally_keeps_what_it_can_read(void) {
     printf("PASS: the tally counts a file it cannot open, and a failed walk keeps nothing%s\n",
            rolled_back ? "" : " (failed-walk case skipped)");
 }
-
-#if defined(NK_PLAYER_STATE_TEST_SEAMS)
-/* #4892: the build cache's row adds two folders. The second fails after its walk has met another
-   name of a file of the first, whatever order the host lists in and whoever runs the test: that
-   name is taken out again, so the file still has a name outside what was read and counts
-   nothing. */
-static void test_removal_row_with_an_unreadable_folder(void) {
-    char broken[NK_MAX_PATH * 2], first[NK_MAX_PATH * 2], second[NK_MAX_PATH * 3];
-    RemovalFixture f;
-    PlayerRemovalPlan plan;
-    PlayerApp *app;
-    removal_fixture_make(&f, "RMV04892");
-    removal_test_path(first, sizeof(first), f.cache_packages, "objects.bin", NULL, NULL);
-    removal_test_path(broken, sizeof(broken), f.cache_bringup, "broken", NULL, NULL);
-    assert(nk_platform_mkdir_p(broken));
-    removal_test_path(second, sizeof(second), broken, "alias.bin", NULL, NULL);
-    removal_test_link(first, second);
-    app = removal_test_app(&f, "RMV04892");
-    assert(player_app_plan_game_removal(app, 0, &plan));
-    assert(plan.kind_bytes[PLAYER_REMOVAL_BUILD_CACHE] == 300u);
-    nk_platform_test_break_listing("broken");
-    assert(player_app_plan_game_removal(app, 0, &plan));
-    nk_platform_test_break_listing(NULL);
-    assert(plan.kind_bytes[PLAYER_REMOVAL_BUILD_CACHE] == 0u);
-    assert(plan.kind_bytes[PLAYER_REMOVAL_PACKAGE] == 3000u);
-    assert(nk_platform_remove_tree(f.package, NULL) && nk_platform_remove_tree(f.games, NULL) &&
-           nk_platform_remove_tree(f.cache_packages, NULL) &&
-           nk_platform_remove_tree(f.cache_bringup, NULL) &&
-           nk_platform_remove_tree(f.saves, NULL));
-    remove(app->library.library_path);
-    free(app);
-    printf("PASS: a folder that fails part way leaves nothing of itself in its row\n");
-}
-#endif
 
 #if defined(_WIN32) || defined(_WIN64)
 /* Walkthrough blocker #4: Remove from library on a package cache deeper than
@@ -33667,12 +33667,12 @@ int main(int argc, char **argv) {
     test_stage_discard_removes_a_deep_tree();
     test_tree_helpers_walk_a_deep_tree();
     test_hard_links_count_once();
-    test_tree_tally_keeps_what_it_can_read();
 #if defined(NK_PLAYER_STATE_TEST_SEAMS)
     test_removal_row_with_an_unreadable_folder();
 #else
     note_case_not_run("a removal row with an unreadable folder needs NK_PLAYER_STATE_TEST_SEAMS");
 #endif
+    test_tree_tally_keeps_what_it_can_read();
 #if defined(_WIN32) || defined(_WIN64)
     test_remove_tree_deeper_than_max_path();
 #endif
