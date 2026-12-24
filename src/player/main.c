@@ -8098,8 +8098,9 @@ static void player_run_init(PlayerRun *run) {
     player_app_init(&run->app);
     run->app.news_available = player_ui_test_news_transport() != NULL ||
                               package_builder_native_transport() != NULL;
-    run->app.cover_art_available = player_ui_test_cover_art_transport() != NULL ||
-                                   package_builder_native_transport() != NULL;
+    run->app.cover_art_available = !player_ui_test_cover_art_no_transport() &&
+                                   (player_ui_test_cover_art_transport() != NULL ||
+                                    package_builder_native_transport() != NULL);
     snprintf(run->app.player_version, sizeof(run->app.player_version), "%s", NK_PLAYER_VERSION);
     player_note_data_layout(&run->app);
     const char *executable_directory = SDL_GetBasePath();

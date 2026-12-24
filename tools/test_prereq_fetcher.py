@@ -2621,8 +2621,9 @@ class TestNetworkEgressAllowlist(unittest.TestCase):
         self.assertIn("run->app.news_available = player_ui_test_news_transport() != NULL ||\n"
                       "                              package_builder_native_transport() != NULL;",
                       source)
-        self.assertIn("run->app.cover_art_available = player_ui_test_cover_art_transport() != NULL ||\n"
-                      "                                   package_builder_native_transport() != NULL;",
+        self.assertIn("run->app.cover_art_available = !player_ui_test_cover_art_no_transport() &&\n"
+                      "                                   (player_ui_test_cover_art_transport() != NULL ||\n"
+                      "                                    package_builder_native_transport() != NULL);",
                       source)
         self.assertEqual(len(calls), 1)
         # Every request names this player in the form RetroAchievements documents, made once by

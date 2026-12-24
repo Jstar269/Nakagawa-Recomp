@@ -8353,6 +8353,22 @@ class NativePlayerUiTests(unittest.TestCase):
             self.assertIn("[PLAYER_UI_TEST] next_ui_cover_art index=2 width=2 height=2",
                           str(offline_hit["stdout"]))
 
+            # #5663: On in a build with no transport, nothing is requested: a disc with no cached
+            # cover settles on its icon, one with a cached cover still shows it.
+            for cached in (False, True):
+                with self.subTest(no_transport_cached=cached):
+                    no_transport = self.next_ui_run(
+                        "library", add_events, drop_bytes=("source-owned.iso", iso),
+                        disc_list=disc_list, settings={"download_cover_art": True},
+                        cover_cache={f"{sha1}.png": cover_png} if cached else None,
+                        env_extra={"NK_UI_TEST_COVER_ART_DIR": str(cover_dir),
+                                   "NK_UI_TEST_COVER_ART_NO_TRANSPORT": "1"},
+                    )
+                    out = str(no_transport["stdout"])
+                    self.assertNotIn("cover_art_request=", out)
+                    self.assertIn("[PLAYER_UI_TEST] next_ui_disc_icon index=2 width=1 height=1", out)
+                    self.assertEqual("next_ui_cover_art index=2" in out, cached, out)
+
             clear_run = self.next_ui_run(
                 "build-cache",
                 ("WAIT_MS=100", "KEY_TAB", "KEY_TAB", "KEY_TAB", "KEY_TAB", "KEY_RETURN",

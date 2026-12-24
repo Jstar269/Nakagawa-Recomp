@@ -3424,6 +3424,12 @@ PackageHttpOpen player_ui_test_cover_art_transport(void) {
     return player_cover_art_test_open;
 }
 
+/* NK_UI_TEST_COVER_ART_NO_TRANSPORT: the player starts as a build with no HTTPS transport does
+   (#5663), on any host. A request it still made would print cover_art_request above. */
+bool player_ui_test_cover_art_no_transport(void) {
+    return getenv("NK_UI_TEST_COVER_ART_NO_TRANSPORT") != NULL;
+}
+
 /* The Online play list (#1139): NK_UI_TEST_ADHOC_LIST names the file served for PPSSPP's list
    URL. Without it the download fails, as one that cannot reach the server; nothing goes online. */
 static bool player_adhoc_list_test_open(void *context, const char *url, const char *allowed_hosts,
