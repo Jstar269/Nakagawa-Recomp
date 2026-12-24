@@ -2374,9 +2374,10 @@ are present at build time (committing them is an owner step, tracked in
 `linux-x64.tar.gz` archive), and it keeps the
 file in the `downloads` folder of Nakagawa's data folder (on Windows `%LOCALAPPDATA%\Nakagawa\data\downloads`) only
 if its SHA-256 matches that signed checksum file, and GitHub's own checksum of the ZIP when GitHub lists
-one; on any mismatch the file is deleted. A release without both signatures, a signature that doesn't
-match, or a build without both signing keys gets no download from the player: the Updates page offers the release
-page instead. **INSTALL** is a separate click: it unpacks the checked file into a new folder
+one; on any mismatch the file is deleted. A release without both signatures or a build without both signing keys
+gets no download from the player: the Updates page offers the release page instead. A signature that doesn't match
+or that was made with another key gets no download either, and the page then doesn't offer the release page.
+**INSTALL** is a separate click: it unpacks the checked file into a new folder
 beside the running version (or in the downloads folder when Nakagawa doesn't run from a release folder) and
 tells you to start the new `bin\nakagawa_player.exe` (on Linux, `bin/nakagawa_player`) yourself. It never
 replaces the running version. Windows' own `tar.exe` unpacks the ZIP. On Linux x86-64 (Experimental until it
