@@ -545,6 +545,12 @@ int player_ui_test_next_event(const char *script, size_t *cursor,
             : PLAYER_UI_TEST_ACTION_SYNC_DURING_BUILD_CHECK;
         return 1;
     }
+    /* The next build for Android of the first game has failed, with a long reason. */
+    if (strcmp(token, "ANDROID_BUILD_FAILS") == 0) {
+        event->type = SDL_EVENT_USER;
+        event->user.code = PLAYER_UI_TEST_ACTION_ANDROID_BUILD_FAILS;
+        return 1;
+    }
     if (strncmp(token, "BUILD_RUNNING_CARD=", 19) == 0) {
         static const char *const kinds[] = {"pc", "android", "android-gone", "android-done",
                                             "android-failed", "android-cancelled"};
@@ -966,6 +972,23 @@ static bool player_ui_test_build_running_card(PlayerApp *app, unsigned kind) {
     }
     return !started && app->active_view == VIEW_ERROR &&
            strcmp(app->last_error.error_code, "PACKAGE_BUILD_IN_PROGRESS") == 0;
+}
+
+static bool player_ui_test_android_build_fails(PlayerApp *app) {
+    if (app->game_count < 1) return false;
+    const GameRecord *game = &app->games[0];
+    PackageBuildSession *build = &app->build_session;
+    size_t used = 0u;
+    package_builder_init_session(build, game->disc_id, game->title_name);
+    snprintf(build->iso_path, sizeof(build->iso_path), "%s", game->iso_path);
+    snprintf(build->android_apk_path, sizeof(build->android_apk_path), "synthetic.apk");
+    while (used < 450u) {
+        used += (size_t)snprintf(build->failure_boundary + used,
+                                 sizeof(build->failure_boundary) - used,
+                                 "A synthetic step of the build stopped. ");
+    }
+    build->is_failed = true;
+    return true;
 }
 
 const char *player_ui_test_view_name(PlayerView view) {
@@ -2444,6 +2467,14 @@ void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *win
                    scripted_event.user.code == PLAYER_UI_TEST_ACTION_BUILD_RUNNING_CARD) {
             if (!player_ui_test_build_running_card(app, scripted_event.user.windowID)) {
                 fprintf(stderr, "[PLAYER_UI_TEST] the Build already running card did not open\n");
+                t->failed = true;
+                t->quit_queued = true;
+                *running = false;
+            }
+        } else if (scripted_event.type == SDL_EVENT_USER &&
+                   scripted_event.user.code == PLAYER_UI_TEST_ACTION_ANDROID_BUILD_FAILS) {
+            if (!player_ui_test_android_build_fails(app)) {
+                fprintf(stderr, "[PLAYER_UI_TEST] no game to fail a build for Android of\n");
                 t->failed = true;
                 t->quit_queued = true;
                 *running = false;

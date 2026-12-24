@@ -7181,6 +7181,21 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                    (unsigned)focus, (int)route, drawn, whole);
         }
     }
+    {
+        /* The page and how far its card is scrolled, each time one of them changes. */
+        static unsigned reported_page;
+        static int reported_offset = -1;
+        NkUiRect card;
+        NkUiScrollState scroll;
+        if (nk_ui_element_rect(player->ui, FLOW_ID_CARD, &card) &&
+            nk_ui_scroll_state(player->ui, FLOW_ID_CARD, &scroll) &&
+            (player->open_page != reported_page || (int)scroll.offset != reported_offset)) {
+            reported_page = player->open_page;
+            reported_offset = (int)scroll.offset;
+            printf("[PLAYER_UI_TEST] next_ui_card_scroll page=%u offset=%d max=%d\n",
+                   reported_page, reported_offset, (int)scroll.max_offset);
+        }
+    }
     player_ui_report_enhanced_panel(player, draw_list);
     if (getenv("NK_UI_TEST_GAME_EVENTS") && route == PLAYER_UI_ROUTE_TITLE) {
         printf("[PLAYER_UI_TEST] title_draw running=%d ", app->is_game_running);

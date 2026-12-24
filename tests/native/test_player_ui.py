@@ -12546,6 +12546,67 @@ class NativePlayerUiTests(unittest.TestCase):
             self.assertIn("building_package", [frame["view"] for frame in frames])
             self.assertNotIn(self.ROUTE_ANDROID, [frame["next_route"] for frame in frames])
 
+    # The wheel turned over a card until its end, at 960 x 540 with 150% text.
+    CARD_TO_ITS_END = (("MOUSE_MOVE=480,250",) + ("MOUSE_WHEEL=-3", "WAIT_MS=60") * 8 +
+                       ("WAIT_LAID_OUT=5000",))
+
+    @staticmethod
+    def card_scrolls(run: dict[str, object]) -> list[tuple[int, int, int]]:
+        """The card pages in the order drawn: each time the page or its card's scroll changed,
+        the page, how far the card is scrolled and how far it can be."""
+        return [(int(page), int(offset), int(most)) for page, offset, most in re.findall(
+            r"^\[PLAYER_UI_TEST\] next_ui_card_scroll page=(\d+) offset=(\d+) max=(\d+)\r?$",
+            str(run["stdout"]), re.M)]
+
+    def test_a_card_page_opens_at_its_top_after_a_scrolled_one(self) -> None:
+        """#4817: the Port offset editor, a card taller than the window, opens at its top from the
+        Online play page scrolled to its end. Card pages share one card, so without the launcher's
+        own call the editor keeps that scroll."""
+        run = self.next_ui_run(
+            "online-play-settings",
+            ("WAIT_LAID_OUT=5000",) + ("KEY_DOWN", "WAIT_MS=60") * 2 + self.CARD_TO_ITS_END +
+            ("KEY_RETURN", "WAIT_MS=200", "WAIT_LAID_OUT=5000"),
+            width=960, height=540,
+            settings={"text_size": 150, "nickname": "Player", "nickname_asked": True,
+                      "online_play": True, "online_play_server": "socom.cc",
+                      "online_play_consent": "socom.cc"})
+        scrolls = self.card_scrolls(run)
+        first, last = scrolls[0][0], scrolls[-1][0]
+        self.assertNotEqual(first, last, f"the editor opened: {scrolls}")
+        before = [scroll for scroll in scrolls if scroll[0] == first]
+        opened = [scroll for scroll in scrolls if scroll[0] == last]
+        self.assertGreater(before[-1][1], 0, f"the page before was left scrolled: {scrolls}")
+        self.assertGreater(opened[-1][2], 0, f"the editor is taller than its card: {scrolls}")
+        self.assertEqual({offset for _, offset, _ in opened}, {0}, scrolls)
+
+    def test_android_result_card_shows_its_folder_and_the_next_stage_opens_at_its_top(self) -> None:
+        """#5359: Show more on the built export's card shows the export's folder, and Show less
+        takes its place. #4817: with that card scrolled to its end, the card of a build that
+        failed next opens at its top, though both are one page."""
+        run = self.next_ui_run(
+            "library", ("WAIT_MS=1000", "BUILD_RUNNING_CARD=android-done", "WAIT_LAID_OUT=5000",
+                        "KEY_RETURN", "WAIT_MS=200", "WAIT_LAID_OUT=5000", "KEY_RIGHT",
+                        "WAIT_MS=60", "KEY_RETURN", "WAIT_MS=100", "WAIT_LAID_OUT=5000") +
+            self.CARD_TO_ITS_END + ("ANDROID_BUILD_FAILS", "WAIT_MS=300", "WAIT_LAID_OUT=5000"),
+            width=960, height=540, wait_background=True, library_titles=2, timeout=120.0,
+            settings={"text_size": 150}, env_extra={"NK_UI_TEST_PAGE_TEXT": "1"})
+        # A path may break across lines, which this output joins with a space.
+        pages = [line.replace(" ", "").replace("\\", "/")
+                 for line in str(run["stdout"]).splitlines()
+                 if line.startswith("[PLAYER_UI_TEST] page_text ")]
+        folder = "exports/android/SCAL00000"
+        ready = [page for page in pages if "SHOWMORE" in page or "SHOWLESS" in page]
+        self.assertTrue(ready, "the result card opened")
+        self.assertIn("SHOWMORE", ready[0])
+        self.assertNotIn(folder, ready[0], "the folder is behind Show more")
+        self.assertTrue([page for page in ready if "SHOWLESS" in page and folder in page],
+                        "Show more shows the export's folder")
+        self.assertIn("Asyntheticstepofthebuildstopped.", pages[-1])
+        scrolls = self.card_scrolls(run)
+        self.assertEqual(scrolls[-1][1], 0, f"the failed build's card opens at its top: {scrolls}")
+        self.assertGreater(scrolls[-1][2], 0, f"and is taller than the window: {scrolls}")
+        self.assertGreater(scrolls[-2][1], 0, f"the card before was left scrolled: {scrolls}")
+
     def test_a_view_that_opens_first_drops_the_android_dialog_request(self) -> None:
         """#5427: a view that opens between Back to build and the next frame takes the place of
         the Build for Android dialog. Here S opens Settings, and leaving it shows the library
