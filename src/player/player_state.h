@@ -1653,6 +1653,8 @@ struct PlayerApp {
     char drop_long_name[96]; /* the first of them, by its file name */
     bool drop_long_pending;  /* a lone file was refused for its path; player_app_drop_show_refusal says so */
     bool drop_active;        /* between player_app_drop_begin and player_app_drop_finish */
+    bool drop_held;          /* dropped over the nickname question, which goes first (#4650) */
+    PlayerView drop_held_view; /* the view it was dropped on, where it opens afterwards */
     char drop_notice[512];
     bool drop_notice_visible; /* the library has shown it; leaving the library clears it */
     /* What a start that opens the launcher ignored on its command line (an unknown option, or a

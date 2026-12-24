@@ -5387,6 +5387,66 @@ class NativePlayerUiTests(unittest.TestCase):
         assert isinstance(saved, dict)
         self.assertEqual(saved.get("nickname"), "x" * 32, "the editor keeps the first 32 bytes")
 
+    def test_next_ui_other_actions_wait_for_the_nickname_question(self) -> None:
+        """#4650: while the first-launch nickname prompt or the editor in Settings is open, F12 and
+        Select + R do not open the developer log and a dropped file does not open under it. The
+        dropped file opens as soon as the question is answered, and F12 works again.
+        Failing before: the log or the file's card replaced the page behind the question."""
+        editor = ("WAIT_MS=100", *self.DISCORD_ROW_DOWNS, "KEY_DOWN", "KEY_RETURN", "WAIT_MS=100")
+        openings: tuple[tuple[str, tuple[str, ...], dict[str, object], str], ...] = (
+            ("nickname-prompt", ("WAIT_MS=300",), {"developer_mode": True}, "library"),
+            ("online-settings", editor, {"developer_mode": True, "nickname_asked": True},
+             "online_settings"),
+        )
+        disc, folder = "DROP_FILE=Z:/dropped/missing.iso", "DROP_FILE=Z:/dropped/folder"
+        long_path = "DROP_FILE=Z:/" + "folder/" * 80 + "missing.iso"
+        batch = ("DROP_BEGIN", disc, "DROP_FILE=Z:/dropped/second.iso", "DROP_COMPLETE")
+        log = "developer_log"
+        cases: tuple[tuple[str, tuple[str, ...], str, str, str], ...] = (
+            # name, the action, then what shows once the question is closed, its error, what waits
+            ("F12", ("KEY_F12",), "", "NONE", "0"),
+            ("Select + R", ("PAD_BACK_HOLD", "PAD_RIGHT_SHOULDER", "PAD_BACK_UP"), "", "NONE", "0"),
+            ("disc", (disc,), "error", "SOURCE_NOT_FOUND", "1"),
+            ("folder", (folder,), "error", "SOURCE_NOT_FOUND", "1"),
+            ("long path", (long_path,), "error", "DISC_PATH_TOO_LONG", "0"),
+            ("two discs", batch, "error", "SOURCE_NOT_FOUND", "2"),
+        )
+        for view, opening, settings, page in openings:
+            for name, action, after, error, waiting in cases:
+                with self.subTest(view=view, action=name):
+                    asked = (*opening, *action, "WAIT_MS=100")
+                    run = self.next_ui_run(view, (*asked, "KEY_ESCAPE", "WAIT_MS=200"),
+                                           settings=settings)
+                    frames = run["frames"]
+                    assert isinstance(frames, list)
+                    during = [f for f in frames if int(f["script_step"]) <= len(asked)]
+                    self.assertEqual({f["view"] for f in during}, {page}, run["stdout"])
+                    self.assertEqual(during[-1]["drop_pending"], waiting)
+                    self.assertEqual(frames[-1]["view"], after or page)
+                    self.assertEqual(frames[-1]["error"], error)
+                    # Only the first of several opens; the others wait for the library, as always.
+                    self.assertEqual(frames[-1]["drop_pending"], "1" if waiting == "2" else "0")
+            with self.subTest(view=view, action="F12 after the answer"):
+                run = self.next_ui_run(
+                    view, (*opening, "KEY_ESCAPE", "WAIT_MS=200", "KEY_F12", "WAIT_MS=100"),
+                    settings=settings)
+                self.assertEqual([shown for shown, _ in self.screens(run)], [page, log])
+
+    def test_next_ui_a_late_disc_reply_leaves_the_nickname_editor_alone(self) -> None:
+        """#4650: a disc picker asked for on the library that answers only while Settings' nickname
+        editor is open changes nothing, then or after the editor closes."""
+        run = self.next_ui_run(
+            "library",
+            ("KEY_O", "WAIT_MS=100", "KEY_S", "WAIT_MS=200", "WAIT_LAID_OUT=5000",
+             *self.TO_SETTINGS_BUTTONS, "KEY_LEFT", "KEY_RETURN", "WAIT_MS=100",
+             *self.DISCORD_ROW_DOWNS, "KEY_DOWN", "KEY_RETURN", "WAIT_MS=100",
+             "PICK_FILE=Z:/picked/missing.iso", "WAIT_MS=100", "KEY_ESCAPE", "WAIT_MS=200"))
+        self.assertIn("pick_file answered", str(run["stdout"]))
+        self.assertIn(self.NICKNAME_KEY_Q, self.focus_trail(run))
+        self.assertEqual([view for view, _ in self.screens(run)],
+                         ["library", "settings", "online_settings"])
+        self.assertIn("PICK_DROPPED", str(run["stderr"]))
+
     # What the owner's report (#4758) is about: nothing that goes online, deletes or records is on
     # unless the player turned it on.
     NOTHING_ON = ("developer_mode", "online_play", "online_play_consented", "cover_art", "cheats",

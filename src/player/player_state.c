@@ -6544,6 +6544,7 @@ void player_app_drop_begin(PlayerApp *app) {
     app->drop_too_long = 0;
     app->drop_long_name[0] = '\0';
     app->drop_long_pending = false;
+    app->drop_held = false;
     app->drop_active = true;
     app->drop_notice[0] = '\0';
     app->drop_notice_visible = false;
@@ -6682,6 +6683,7 @@ void player_app_drop_discard(PlayerApp *app, const char *reason) {
     app->drop_too_long = 0;
     app->drop_long_name[0] = '\0';
     app->drop_long_pending = false;
+    app->drop_held = false;
     app->drop_active = false;
     app->drop_notice[0] = '\0';
     app->drop_notice_visible = false;
