@@ -2729,6 +2729,16 @@ typedef struct SrAwayPeriod {
     uint64_t start_ns;
     uint64_t end_ns;
 } SrAwayPeriod;
+/* One game picture, in host time (SDL_GetTicksNS): handed over for the screen, and shown on it. */
+typedef struct SrShown {
+    uint64_t queued_ns;
+    uint64_t shown_ns;
+} SrShown;
+/* The screen the window's pictures reach (SrPauseHost.take_shown). */
+typedef struct SrScreen {
+    uint64_t period_ns;   /* the refresh period its mode names; 0: no screen to pace by */
+    uint32_t epoch;       /* changes with the screen, its mode and the swapchain */
+} SrScreen;
 typedef struct SrPauseHost {
     void (*audio_enter)(void);
     void (*audio_leave)(void);
@@ -2759,6 +2769,12 @@ typedef struct SrPauseHost {
      * supplies only one gets neither called. */
     int (*audio_hold)(void);
     int (*audio_release)(void);
+    /* The pace of an Enhanced or Ace run on a 60 Hz screen (#5856, sched.c pace_follow_screen).
+     * take_shown fills *screen and moves the game pictures shown on it since the last call into
+     * out[0..cap), oldest first; it returns how many. audio_rate has the output play `rate` times
+     * as fast, so that the sound keeps up with guest time. */
+    unsigned (*take_shown)(SrShown *out, unsigned cap, SrScreen *screen);
+    void (*audio_rate)(double rate);
 } SrPauseHost;
 extern const SrPauseHost *sr_sched_pause_host;
 /* The window's pause presenter (src/rt/gui.c, C9b). gui_pause_presenter is 1 when the

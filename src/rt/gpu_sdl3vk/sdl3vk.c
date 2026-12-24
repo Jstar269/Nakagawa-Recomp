@@ -593,6 +593,135 @@ static void destroy_present_semaphores(void) {
     }
 }
 
+/* ---- when each game picture reached the screen (#5856) -------------------------------------------
+ * The scheduler paces an Enhanced or Ace run by the screen (sched.c pace_follow_screen), so it needs
+ * the screen's own refreshes. When a present returns says nothing of them: a present never waits,
+ * so its times only repeat the game's pace. With VK_KHR_present_id and VK_KHR_present_wait each
+ * game frame carries an id, and one thread waits for each id in turn and notes when it was shown.
+ * Without them, without VSync (FIFO) and in an Authentic run nothing is reported and no thread
+ * runs. The thread is the only user of these fields besides the presenter's, under s_shown_mutex.
+ * vkWaitForPresentKHR may run beside the presenter's own calls on the swapchain, except its
+ * destruction, which shown_leave_swapchain() comes before. */
+#define SHOWN_WAIT_NS 20000000ull   /* the longest the presenter can wait for the thread */
+static int             s_present_ids;            /* the device has both features on */
+static PFN_vkWaitForPresentKHR s_wait_for_present;
+static uint64_t        s_present_id;             /* the newest id given; they run on across swapchains */
+static int             s_shown_fifo;             /* the swapchain waits for the screen's refresh */
+static SDL_Thread     *s_shown_thread;
+static SDL_Mutex      *s_shown_mutex;
+static SDL_Condition  *s_shown_cond;
+static VkSwapchainKHR  s_shown_swap;             /* what the thread waits on; none: it rests */
+static uint64_t        s_shown_newest, s_shown_done;   /* ids presented to it, and settled */
+static int             s_shown_waiting, s_shown_quit;
+static SrShown         s_shown[64];              /* not taken yet, oldest first */
+static unsigned        s_shown_n;
+static uint64_t        s_shown_queued_ns[16];    /* when each of the newest ids was presented */
+static uint32_t        s_screen_epoch;
+static int             s_screen_stale = 1;       /* the screen or its mode may have changed */
+static uint64_t        s_screen_period_ns;
+
+static void shown_wait_next(void) {   /* s_shown_mutex is held */
+    const VkSwapchainKHR swap = s_shown_swap;
+    const uint64_t id = s_shown_done + 1u;
+    s_shown_waiting = 1;
+    SDL_UnlockMutex(s_shown_mutex);
+    const VkResult r = s_wait_for_present(s_dev, swap, id, SHOWN_WAIT_NS);
+    const uint64_t now = SDL_GetTicksNS();
+    SDL_LockMutex(s_shown_mutex);
+    s_shown_waiting = 0;
+    SDL_BroadcastCondition(s_shown_cond);
+    if (swap != s_shown_swap || r == VK_TIMEOUT) return;
+    if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) {   /* lost or out of date: the present says so */
+        s_shown_done = s_shown_newest;
+        return;
+    }
+    s_shown_done = id;
+    if (s_shown_newest - id < 16u && s_shown_n < sizeof s_shown / sizeof s_shown[0])
+        s_shown[s_shown_n++] = (SrShown){ s_shown_queued_ns[id % 16u], now };
+}
+
+static int SDLCALL shown_main(void *unused) {
+    (void)unused;
+    (void)SDL_SetCurrentThreadPriority(SDL_THREAD_PRIORITY_HIGH);   /* refused: the times jitter more */
+    SDL_LockMutex(s_shown_mutex);
+    while (!s_shown_quit) {
+        if (s_shown_swap && s_shown_done < s_shown_newest) shown_wait_next();
+        else SDL_WaitCondition(s_shown_cond, s_shown_mutex);
+    }
+    SDL_UnlockMutex(s_shown_mutex);
+    return 0;
+}
+
+/* The frame with s_present_id was handed to the presentation engine. */
+static void shown_presented(uint64_t queued_ns) {
+    if (!s_shown_thread || !s_shown_fifo) return;
+    SDL_LockMutex(s_shown_mutex);
+    s_shown_swap = s_swap;
+    /* An id whose present failed is never shown; the wait for the next one skips it. */
+    if (s_shown_done == s_shown_newest) s_shown_done = s_present_id - 1u;
+    s_shown_newest = s_present_id;
+    s_shown_queued_ns[s_present_id % 16u] = queued_ns;
+    SDL_BroadcastCondition(s_shown_cond);
+    SDL_UnlockMutex(s_shown_mutex);
+}
+
+/* Before the swapchain goes: returns once the thread is off it. */
+static void shown_leave_swapchain(void) {
+    if (!s_shown_thread) return;
+    SDL_LockMutex(s_shown_mutex);
+    s_shown_swap = VK_NULL_HANDLE;
+    s_shown_done = s_shown_newest = s_present_id;
+    s_shown_n = 0;
+    while (s_shown_waiting) SDL_WaitCondition(s_shown_cond, s_shown_mutex);
+    SDL_UnlockMutex(s_shown_mutex);
+}
+
+static void shown_stop(void) {
+    if (s_shown_thread) {
+        shown_leave_swapchain();
+        SDL_LockMutex(s_shown_mutex);
+        s_shown_quit = 1;
+        SDL_BroadcastCondition(s_shown_cond);
+        SDL_UnlockMutex(s_shown_mutex);
+        SDL_WaitThread(s_shown_thread, NULL);
+    }
+    SDL_DestroyCondition(s_shown_cond);
+    SDL_DestroyMutex(s_shown_mutex);
+    s_shown_thread = NULL;
+    s_shown_cond = NULL;
+    s_shown_mutex = NULL;
+    s_shown_quit = s_shown_fifo = s_present_ids = 0;
+    s_wait_for_present = NULL;
+    s_present_id = s_shown_newest = s_shown_done = 0;
+    s_shown_n = 0;
+    s_screen_stale = 1;
+}
+
+/* Once the device exists. A thread that cannot start leaves the pace as it is on a PSP. */
+static void shown_start(void) {
+    if (!s_present_ids) return;
+    s_shown_mutex = SDL_CreateMutex();
+    s_shown_cond = SDL_CreateCondition();
+    if (s_shown_mutex && s_shown_cond && s_wait_for_present)
+        s_shown_thread = SDL_CreateThread(shown_main, "nk-shown", NULL);
+    if (!s_shown_thread)
+        fprintf(stderr, "sdl3vk: the screen's refreshes are not measured (%s)\n",
+                s_wait_for_present ? SDL_GetError() : "no vkWaitForPresentKHR");
+}
+
+/* Whether the device is asked for present ids and waits: in an Enhanced or Ace run with VSync. */
+static int shown_wanted(int have_present_id, int have_present_wait) {
+    const char *vs = getenv("SR_VSYNC");
+    if (!g_ace_on || !have_present_id || !have_present_wait || (vs && vs[0] && atoi(vs) == 0)) return 0;
+    VkPhysicalDevicePresentIdFeaturesKHR id = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_FEATURES_KHR };
+    VkPhysicalDevicePresentWaitFeaturesKHR wait = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_WAIT_FEATURES_KHR, .pNext = &id };
+    VkPhysicalDeviceFeatures2 f2 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &wait };
+    vkGetPhysicalDeviceFeatures2(s_pdev, &f2);
+    return id.presentId != VK_FALSE && wait.presentWait != VK_FALSE;
+}
+
 /* Queue-idle fault seam for the selftest: a nonzero VkResult stands in for the next wait. */
 static VkResult s_idle_fault_result = VK_SUCCESS;
 
@@ -602,6 +731,7 @@ static VkResult s_idle_fault_result = VK_SUCCESS;
  * A failed wait (device lost, out of memory) proves nothing idle: the swapchain is then neither
  * replaced nor destroyed, and the renderer is terminal (#1377). */
 static int wait_swapchain_unused(void) {
+    shown_leave_swapchain();
     if (!wait_all_present_frames()) {
         fprintf(stderr, "sdl3vk: a present frame's fence wait failed; the swapchain is kept\n");
     } else {
@@ -1082,6 +1212,8 @@ static int create_swapchain(void) {
         return 0;
     }
     s_swap = made;
+    s_shown_fifo = sci.presentMode == VK_PRESENT_MODE_FIFO_KHR;
+    s_screen_stale = 1;
 #if defined(__ANDROID__)
     /* What the surface reported and what the swapchain was made with: the facts a rotated
      * display turns on. Desktop output stays as it was unless the surface is turned. */
@@ -2122,16 +2254,20 @@ int sdl3vk_init(const char *title) {
             if (nx) xs = (VkExtensionProperties *)calloc(nx, sizeof(*xs));
             else extensions_known = 1;
         }
-        int have = 0, have_interlock = 0;
+        int have = 0, have_interlock = 0, have_present_id = 0, have_present_wait = 0;
         if (xs && vkEnumerateDeviceExtensionProperties(s_pdev, NULL, &nx, xs) == VK_SUCCESS) {
             extensions_known = 1;
             for (uint32_t i = 0; i < nx; i++) {
                 if (strcmp(xs[i].extensionName, VK_KHR_SHADER_FLOAT_CONTROLS_EXTENSION_NAME) == 0) have = 1;
                 if (strcmp(xs[i].extensionName, VK_EXT_FRAGMENT_SHADER_INTERLOCK_EXTENSION_NAME) == 0)
                     have_interlock = 1;
+                if (strcmp(xs[i].extensionName, VK_KHR_PRESENT_ID_EXTENSION_NAME) == 0) have_present_id = 1;
+                if (strcmp(xs[i].extensionName, VK_KHR_PRESENT_WAIT_EXTENSION_NAME) == 0)
+                    have_present_wait = 1;
             }
         }
         free(xs);
+        s_present_ids = shown_wanted(have_present_id, have_present_wait);
         s_feature_support.extensions_known = extensions_known != 0;
         s_feature_support.float_controls = have != 0;
         s_feature_support.interlock = have_interlock != 0;
@@ -2189,11 +2325,15 @@ int sdl3vk_init(const char *title) {
             s_feature_support.denorm_preserve_f32 = s_denorm_preserve_f32 != 0;
         }
     }
-    const char *dev_ext[3] = { VK_KHR_SWAPCHAIN_EXTENSION_NAME };
+    const char *dev_ext[5] = { VK_KHR_SWAPCHAIN_EXTENSION_NAME };
     uint32_t dev_ext_n = 1u;
     if (s_denorm_preserve_f32) dev_ext[dev_ext_n++] = VK_KHR_SHADER_FLOAT_CONTROLS_EXTENSION_NAME;
     if (s_dst_read == SDL3VK_DST_READ_INTERLOCK)
         dev_ext[dev_ext_n++] = VK_EXT_FRAGMENT_SHADER_INTERLOCK_EXTENSION_NAME;
+    if (s_present_ids) {
+        dev_ext[dev_ext_n++] = VK_KHR_PRESENT_ID_EXTENSION_NAME;
+        dev_ext[dev_ext_n++] = VK_KHR_PRESENT_WAIT_EXTENSION_NAME;
+    }
     VkDeviceCreateInfo dci = { .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO };
     dci.queueCreateInfoCount = 1;
     dci.pQueueCreateInfos = &qci;
@@ -2237,11 +2377,23 @@ int sdl3vk_init(const char *title) {
         dci.pNext = &f2_on;
         dci.pEnabledFeatures = NULL;
     }
+    VkPhysicalDevicePresentIdFeaturesKHR present_id_on = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_FEATURES_KHR, .presentId = VK_TRUE };
+    VkPhysicalDevicePresentWaitFeaturesKHR present_wait_on = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_WAIT_FEATURES_KHR, .pNext = &present_id_on,
+        .presentWait = VK_TRUE };
+    if (s_present_ids) {
+        present_id_on.pNext = (void *)dci.pNext;
+        dci.pNext = &present_wait_on;
+    }
     s_dev_extensions = dci.enabledExtensionCount;
     s_dev_features = dci.pEnabledFeatures != NULL;
     s_dev_features2 = dci.pNext != NULL;
     INIT_VK(vkCreateDevice(s_pdev, &dci, NULL, &s_dev));
     vkGetDeviceQueue(s_dev, s_qfam, 0, &s_queue);
+    if (s_present_ids)
+        s_wait_for_present = (PFN_vkWaitForPresentKHR)vkGetDeviceProcAddr(s_dev, "vkWaitForPresentKHR");
+    shown_start();
 
     VkCommandPoolCreateInfo cpi = { .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO };
     cpi.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
@@ -3197,6 +3349,10 @@ static void poll_input_on_this_stack(void *arg) {
             s_app_background = 0;
             if (s_pause_request == SDL3VK_PAUSE_REQUEST_BACKGROUND)
                 s_pause_request = SDL3VK_PAUSE_REQUEST_NONE;
+            break;
+        case SDL_EVENT_WINDOW_DISPLAY_CHANGED:
+        case SDL_EVENT_DISPLAY_CURRENT_MODE_CHANGED:
+            s_screen_stale = 1;
             break;
         case SDL_EVENT_SCREEN_KEYBOARD_SHOWN: s_screen_keyboard_shown = 1; break;
         case SDL_EVENT_SCREEN_KEYBOARD_HIDDEN: s_screen_keyboard_shown = 0; break;
@@ -5055,7 +5211,15 @@ static int present_common(VkImage src, int srcw, int srch, const uint32_t *uploa
         pi.swapchainCount = 1;
         pi.pSwapchains = &s_swap;
         pi.pImageIndices = &idx;
+        const uint64_t present_id = s_present_id + 1u;
+        const VkPresentIdKHR pid = { .sType = VK_STRUCTURE_TYPE_PRESENT_ID_KHR,
+                                     .swapchainCount = 1, .pPresentIds = &present_id };
+        if (s_present_ids) {
+            pi.pNext = &pid;
+            s_present_id = present_id;
+        }
 
+        const uint64_t queued_ns = SDL_GetTicksNS();
         VkResult pr = VK_SUCCESS;
         if (s_present_fault_armed) {
             s_present_fault_armed = 0;
@@ -5082,7 +5246,10 @@ static int present_common(VkImage src, int srcw, int srch, const uint32_t *uploa
         int did_present = 0;
         const char *disp_why = NULL;
         PresentDisposition disp = classify_present(pr, &did_present, &disp_why);
-        if (did_present) s_surface_proven = 1;
+        if (did_present) {
+            s_surface_proven = 1;
+            shown_presented(queued_ns);
+        }
 
         switch (disp) {
         case PRESENT_OK:
@@ -5462,6 +5629,31 @@ uint64_t sdl3vk_display_period_ns(void) {
     const SDL_DisplayMode *mode = SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(s_win));
     if (!mode || mode->refresh_rate <= 0.0f) return 0;
     return (uint64_t)(1000000000.0 / (double)mode->refresh_rate);
+}
+
+unsigned sdl3vk_take_shown(SrShown *out, unsigned cap, SrScreen *screen) {
+    unsigned n = 0;
+    if (s_screen_stale) {
+        /* What was shown before the change goes with it. */
+        s_screen_stale = 0;
+        s_screen_epoch++;
+        s_screen_period_ns = sdl3vk_display_period_ns();
+        cap = 0;
+    }
+    screen->epoch = s_screen_epoch;
+    screen->period_ns = s_shown_thread && s_shown_fifo && !sr_videorec_active() ? s_screen_period_ns : 0u;
+    if (!s_shown_thread) return 0;
+    SDL_LockMutex(s_shown_mutex);
+    if (!cap || !screen->period_ns) {
+        s_shown_n = 0;
+    } else {
+        n = s_shown_n < cap ? s_shown_n : cap;
+        memcpy(out, s_shown, n * sizeof(*out));
+        s_shown_n -= n;
+        memmove(s_shown, s_shown + n, s_shown_n * sizeof(*out));
+    }
+    SDL_UnlockMutex(s_shown_mutex);
+    return n;
 }
 
 int sdl3vk_overlay_extent(int *w, int *h, int *rgba) {
@@ -6443,6 +6635,7 @@ static void shutdown_on_this_stack(void *unused) {
         if (idle != VK_SUCCESS)
             fprintf(stderr, "sdl3vk: shutdown vkQueueWaitIdle failed: %d\n", (int)idle);
     }
+    shown_stop();
     destroy_swapchain();
     destroy_present_semaphores();
     s_swap_n = 0;

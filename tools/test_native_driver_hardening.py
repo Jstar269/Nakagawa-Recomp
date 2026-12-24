@@ -288,6 +288,7 @@ void sr_audio_pause_leave(void) {{}}
 int sr_audio_pause_script_ready(void) {{ return 1; }}
 /* A held window pump stops and restarts the device (#4335); no device here. */
 int sr_audio_host_hold(void) {{ return 0; }}
+void sr_audio_set_rate(double rate) {{ (void)rate; }}
 int sr_audio_host_release(void) {{ return 1; }}
 /* No audio backend in this harness: Ace Mode's peak=limit is refused (driver.c never confirms it). */
 int sr_audio_set_true_peak_limiter(int on) {{ (void)on; return 0; }}

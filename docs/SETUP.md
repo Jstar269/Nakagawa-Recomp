@@ -1715,8 +1715,9 @@ The manager also takes `-GuestProfilePeriod N` (default 3,600 vblanks) to contro
 captures for duration-limited runs; `0` disables periodic dumps.
 
 When `SR_FPS_CAP` is unset or `native`, the runtime caps host presentation to the PSP's
-60000/1001 Hz display scanout, so repeated guest framebuffer submissions within one
-scanout do no extra GPU/WSI work. The scheduler and PSP vblank continue at that rate,
+60000/1001 Hz display scanout, or to the screen's rate while an Enhanced or Ace run follows it
+([contract](ENHANCEMENT_CONTRACT.md#10152-the-pace-on-a-60-hz-screen)), so repeated guest framebuffer
+submissions within one scanout do no extra GPU/WSI work. The scheduler and PSP vblank continue at that rate,
 and scenes below the cap are not delayed. `python tools/nk_cli.py launch` prints its planned cap and defaults
 to `native`. Set `SR_FPS_CAP=0` for uncapped diagnostics or A/B measurement. A positive integer selects a host
 presentation cap in frames per second. The runtime caps values above 240 at 240.

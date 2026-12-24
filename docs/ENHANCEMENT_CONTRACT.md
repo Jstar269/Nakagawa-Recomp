@@ -2437,6 +2437,33 @@ choice applies the package-declared waits in section 11.3.10.
 The runtime logs `AUTO_LOAD: on` and `AUTO_LOAD: off` at clock transitions. If no eligible load occurs,
 the exit report records that reason. The `load_waits_skipped` counter belongs to package-declared waits.
 
+#### 10.15.2. The Pace on a 60 Hz Screen
+
+A PSP shows 60000/1001 pictures a second and most screens 60, so at the PSP's own rate one picture stays on the
+screen twice as long about every 17 seconds. In an Enhanced or Ace run one VBLANK period takes the screen's own
+period times a whole number (120, 180 and 240 Hz screens included), when that is within 0.6 % of the PSP's
+([#5856](https://github.com/Jstar269/nakagawa-recomp/issues/5856), `pace_follow_screen` in `src/rt/sched.c`). There
+is no setting. An Authentic run keeps the PSP's rate exactly.
+
+- **What changes.** Only the host time that guest time takes. The guest still counts 60000/1001 VBLANKs in each
+  second of its own clock, and every wait, movie, network and RTC time follows that clock, so on a 60 Hz screen an
+  hour of wall time is an hour and 3.6 seconds in the game. The present cap uses the same period. The sound plays
+  as much faster (`sr_audio_set_rate`), so its queue keeps its depth.
+- **How the screen is measured.** By the times at which the game's pictures reached it, from `VK_KHR_present_wait`.
+  The rate its mode names can be rounded and only serves to count refreshes. Four seconds of pictures that lie on
+  one line give the first figure, and it is fitted again every four seconds. The pace also leans, by at most 0.1 %,
+  towards handing pictures over two thirds of a refresh ahead of the one that shows them; an equal rate alone could
+  hold them right at a refresh, where a little jitter makes every few pictures late.
+- **When it does not apply.** VSync off, a graphics driver without `VK_KHR_present_id` and `VK_KHR_present_wait`,
+  another rate (59, 61, 144 Hz), a screen with a variable rate, fast forward, online ad hoc play (both sides run at the
+  same speed), a video recording, and the deterministic and turbo clocks. Another screen, mode or swapchain puts the
+  PSP's rate back, without a jump of guest time, until the screen is measured again.
+- **Log.** `PACE: follows the screen, measured at <n> Hz` and `PACE: the PSP's own rate`, at each change.
+- **Evidence.** `sched-selftest` plays ten minutes on made-up screens at 59, 59.94, 59.99, 60, 61, 119.95, 120, 144
+  and 240 Hz and on variable ones: no uneven picture on a followed screen, about 35 at the PSP's rate on a 60 Hz
+  one. `gui-present-selftest`, `audio-selftest` and `gpu-capture-selftest` check the present cap, the sound's rate
+  and the measuring thread. A real screen is not measured yet.
+
 ### 10.16. Smooth Far Textures (Host Mip Chains)
 
 Most PSP games give a texture one level and let the GE sample it with a bilinear filter however small it is drawn

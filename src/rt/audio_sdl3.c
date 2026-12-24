@@ -574,6 +574,29 @@ void sr_audio_dump_finish(void) {
     sr_audio_dump_stop(s_device_id);
 }
 
+/* The rate the streams are played at, as the sample rate their input counts as. The scheduler
+ * asks for up to 0.6 % more or less than SR_AUDIO_SAMPLE_RATE while the game's pace follows the
+ * screen (sched.c pace_follow_screen, #5856): the guest then makes that much more or less sound in
+ * a second, and the queue keeps its depth. SDL turns the ratio back into whole Hz by cutting off
+ * the fraction, so half a Hz is added; what is left is at most 11 millionths, less than two
+ * devices' clocks differ by. */
+static int s_rate_hz = SR_AUDIO_SAMPLE_RATE;
+
+static void sr_audio_apply_rate(void) {
+    const float ratio = s_rate_hz == SR_AUDIO_SAMPLE_RATE
+                            ? 1.0f : ((float)s_rate_hz + 0.5f) / (float)SR_AUDIO_SAMPLE_RATE;
+    for (int i = 0; i < SR_AUDIO_CHANNELS; i++)
+        if (!SDL_SetAudioStreamFrequencyRatio(s_streams[i], ratio))
+            fprintf(stderr, "audio: channel %d keeps its rate: %s\n", i, SDL_GetError());
+}
+
+void sr_audio_set_rate(double rate) {
+    const int hz = (int)(rate * SR_AUDIO_SAMPLE_RATE + 0.5);
+    if (hz == s_rate_hz) return;
+    s_rate_hz = hz;
+    if (s_audio_state == AUDIO_STATE_ACTIVE) sr_audio_apply_rate();
+}
+
 /* The streams, the device and the audio subsystem reference an open took. */
 static void sr_audio_release_device(void) {
     for (int i = 0; i < SR_AUDIO_CHANNELS; i++) {
@@ -1033,6 +1056,7 @@ int sr_audio_init(void) {
 
     s_audio_state = AUDIO_STATE_ACTIVE;
     s_audio_opened = 1;
+    if (s_rate_hz != SR_AUDIO_SAMPLE_RATE) sr_audio_apply_rate();
     sr_audio_dump_start(s_device_id);
     if (!s_reported_init) {
         const char *driver = SDL_GetCurrentAudioDriver();
@@ -1831,6 +1855,7 @@ static void test_reset(void) {
     s_device_named = 0;
     s_device_name[0] = '\0';
     s_audio_opened = 0;
+    s_rate_hz = SR_AUDIO_SAMPLE_RATE;
     memset(&s_stats, 0, sizeof(s_stats));
     memset(s_push_marks, 0, sizeof(s_push_marks));
     s_host_hold_paused = 0;
@@ -2423,6 +2448,56 @@ static void test_push_silence_is_not_a_push(void) {
 }
 
 /* Master-volume gain mapping (SR_MASTER_VOLUME): pure, window-free. */
+/* #5856: the streams play as much faster as the game's pace does. SDL's own conversion is asked,
+ * on a stream like the output's: ten seconds of device time take 441441 frames at a 60 Hz screen's
+ * rate, 441000 at the PSP's, and the rate goes on across a pause and a new open.
+ *
+ * MUTANT: drop the half Hz in sr_audio_apply_rate -- 44101 Hz plays as 44100. */
+static double test_rate_frames_taken(void) {
+    static const int16_t block[4410 * 2];
+    static int16_t out[441 * 2];
+    double taken = 0.0;
+    assert(SDL_ClearAudioStream(s_streams[3]));
+    for (int i = 0; i < 1000; i++) {   /* 441-frame pulls, 10 ms each */
+        if (SDL_GetAudioStreamQueued(s_streams[3]) < 4410 * 4)
+            assert(SDL_PutAudioStreamData(s_streams[3], block, (int)sizeof(block)));
+        const int before = SDL_GetAudioStreamQueued(s_streams[3]);
+        assert(SDL_GetAudioStreamData(s_streams[3], out, (int)sizeof(out)) == (int)sizeof(out));
+        taken += (double)(before - SDL_GetAudioStreamQueued(s_streams[3])) / 4.0;
+    }
+    return taken;
+}
+
+static void test_rate_follows_the_pace(void) {
+    test_reset();
+    SDL_SetHintWithPriority(SDL_HINT_AUDIO_DRIVER, "dummy", SDL_HINT_OVERRIDE);
+    assert(sr_audio_init() == 0);
+    assert(SDL_PauseAudioDevice(s_device_id));
+    SDL_AudioSpec spec = { SDL_AUDIO_S16LE, 2, SR_AUDIO_SAMPLE_RATE };
+    SDL_UnbindAudioStream(s_streams[3]);   /* the test pulls in the device's place */
+    assert(SDL_SetAudioStreamFormat(s_streams[3], &spec, &spec));
+    assert(test_rate_frames_taken() == 441000.0);
+    static const int hz[] = { 44101, 44144, 43900, 44099 };
+    for (size_t i = 0; i < sizeof hz / sizeof hz[0]; i++) {
+        sr_audio_set_rate((double)hz[i] / 44100.0);
+        assert(fabs(test_rate_frames_taken() - 10.0 * hz[i]) < 12.0);
+    }
+    sr_audio_set_rate(1.001);
+    sr_audio_pause_enter();
+    sr_audio_pause_leave();
+    assert(fabs(test_rate_frames_taken() - 441441.0) < 12.0);
+    sr_audio_set_rate(1.0);
+    assert(SDL_GetAudioStreamFrequencyRatio(s_streams[3]) == 1.0f);
+
+    /* A rate set before the output opens holds from its first pull. */
+    test_reset();
+    sr_audio_set_rate(1.001);
+    assert(sr_audio_init() == 0);
+    for (int i = 0; i < SR_AUDIO_CHANNELS; i++)
+        assert(SDL_GetAudioStreamFrequencyRatio(s_streams[i]) > 1.0009f);
+    printf("test_rate_follows_the_pace: PASS\n");
+}
+
 static void test_master_volume_gain(void) {
     assert(sr_audio_master_gain(0) == 0.0f);
     assert(sr_audio_master_gain(-5) == 0.0f);
@@ -3469,6 +3544,7 @@ int main(int argc, char **argv) {
     test_played_dry_is_exact_and_per_channel();
     test_auto_load_keeps_dry_audio();
     test_push_silence_is_not_a_push();
+    test_rate_follows_the_pace();
     test_pause_stash_failure_is_visible();
     test_dump_conversion();
     test_dump_wav_header();

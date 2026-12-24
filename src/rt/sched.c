@@ -1862,29 +1862,51 @@ static uint64_t host_now_ns(void) {
  * and pace_ns() is host_now_ns() exactly, so a run that never uses it paces as before. A
  * speed change re-anchors at the current paced time, so guest time stays continuous and only
  * its rate changes. The pause runs at speed 1, so its host-interval anchor shifts stay exact.
- * Waits convert a paced interval back to host time with pace_to_host_ns(). */
+ * Waits convert a paced interval back to host time with pace_to_host_ns().
+ *
+ * One VBLANK period of guest time takes s_pace_period3 of host time, in thirds of a nanosecond,
+ * so the PSP's own 1001/60 ms is a whole number. It is the PSP's except while the pace follows
+ * the screen (pace_follow_screen, #5856); guest time counts 60000/1001 VBLANKs a second always. */
+#define PACE_PSP_PERIOD3 50050000u
+static uint32_t s_pace_period3 = PACE_PSP_PERIOD3;
 static uint32_t s_ff_speed = 1u;
 static uint64_t s_ff_host_anchor_ns;
 static uint64_t s_ff_pace_anchor_ns;
 static uint32_t s_ff_epoch;
 
 static uint64_t pace_ns_at(uint64_t host_ns) {
-    if (s_ff_speed == 1u && s_ff_pace_anchor_ns == s_ff_host_anchor_ns) return host_ns;
-    const uint64_t since = host_ns > s_ff_host_anchor_ns ? host_ns - s_ff_host_anchor_ns : 0u;
+    if (s_ff_speed == 1u && s_pace_period3 == PACE_PSP_PERIOD3 &&
+        s_ff_pace_anchor_ns == s_ff_host_anchor_ns) return host_ns;
+    uint64_t since = host_ns > s_ff_host_anchor_ns ? host_ns - s_ff_host_anchor_ns : 0u;
+    if (s_pace_period3 != PACE_PSP_PERIOD3)
+        since = since / s_pace_period3 * PACE_PSP_PERIOD3 +
+                since % s_pace_period3 * PACE_PSP_PERIOD3 / s_pace_period3;
     return s_ff_pace_anchor_ns + since * s_ff_speed;
 }
 
 static uint64_t pace_ns(void) { return pace_ns_at(host_now_ns()); }
 
+/* Rounded up while the pace follows the screen: a wait that ended a nanosecond short of a VBLANK
+ * would find it not due and wait out the next period too. */
 static uint64_t pace_to_host_ns(uint64_t pace_interval_ns) {
-    return pace_interval_ns / s_ff_speed;
+    const uint64_t ns = pace_interval_ns / s_ff_speed;
+    if (s_pace_period3 == PACE_PSP_PERIOD3) return ns;
+    const uint64_t whole = ns / PACE_PSP_PERIOD3;
+    if (whole >= UINT64_MAX / s_pace_period3) return UINT64_MAX;
+    return whole * s_pace_period3 +
+           (ns % PACE_PSP_PERIOD3 * s_pace_period3 + PACE_PSP_PERIOD3 - 1u) / PACE_PSP_PERIOD3;
+}
+
+/* Before the rate changes: guest time goes on from where it stands. */
+static void pace_rebase(void) {
+    const uint64_t host = host_now_ns();
+    s_ff_pace_anchor_ns = pace_ns_at(host);
+    s_ff_host_anchor_ns = host;
 }
 
 static void pace_set_speed(uint32_t speed) {
     if (speed == s_ff_speed) return;
-    const uint64_t host = host_now_ns();
-    s_ff_pace_anchor_ns = pace_ns_at(host);
-    s_ff_host_anchor_ns = host;
+    pace_rebase();
     if (g_ace_on && speed == 1u) {
         /* Owed episodes and any as-yet unlatched edges through this
          * virtual time came from the old pace. Delivery still runs normally. */
@@ -1898,6 +1920,208 @@ static void pace_set_speed(uint32_t speed) {
     sched_preempt_timer_rearm();
     ace_note_fast_forward(speed > 1u);
     fprintf(stderr, "FAST_FORWARD: %s\n", speed > 1u ? "on" : "off");
+}
+
+/* ---- one step of the game on one refresh of the screen (#5856) -------------------------------
+ * A PSP shows 60000/1001 pictures a second and most screens 60, so about every 17 seconds one
+ * picture stays on the screen for two refreshes. In an Enhanced or Ace run one VBLANK period then
+ * takes the screen's own period times a whole number, when that is within 0.6 % of the PSP's. Only
+ * the host time of guest time changes; the sound goes with it (audio_rate).
+ *
+ * The screen is measured, because the rate its mode names can be rounded. The presenter reports
+ * when each picture was handed over and when it reached the screen (SrPauseHost.take_shown). The
+ * second lies on the screen's refreshes whatever the game's pace is; the first only repeats that
+ * pace. The mode's rate serves to count the refreshes between two pictures, and a line through
+ * (refreshes, time) gives the period. It counts once it covers SCREEN_SPAN_NS and the pictures lie
+ * on it, and it is fitted again each time that much more has passed.
+ *
+ * An equal rate alone would hold the pictures wherever they were against the refreshes, and just
+ * before one a little jitter shows every few pictures late, for good. So the pace also leans
+ * towards handing them over two thirds of a period ahead of a refresh (`lean`, at most 0.1 %).
+ *
+ * A screen with a variable rate shows a picture when it comes, so it measures as the pace itself:
+ * a period within SCREEN_SAME of the PSP's is not followed. Pictures off the line, a period that
+ * moves by more than SCREEN_MOVED while it is followed, and another screen, mode or swapchain all
+ * put the PSP's period back in force, and the measurement starts over. */
+#define SCREEN_SPAN_NS 4000000000ull
+#define SCREEN_GAP_NS   500000000ull   /* without a picture for longer, the count starts over */
+#define SCREEN_FOLLOW 0.006
+#define SCREEN_SAME   0.0001
+#define SCREEN_MOVED  0.0002
+#define SCREEN_LEAN_MAX 0.001
+#define SCREEN_LEAN_NS 8e9             /* a phase error is worked off at this rate */
+enum { SCREEN_PICTURES = 2048, SCREEN_MIN_PICTURES = 50, SCREEN_STRAYS_IN_A_ROW = 8 };
+
+typedef struct {
+    SrScreen screen;
+    SrShown  pic[SCREEN_PICTURES];
+    uint64_t refresh[SCREEN_PICTURES];   /* the refresh each was shown on, counted from the first */
+    unsigned n, fitted, strays, strays_in_a_row;   /* fitted: pictures the last fit saw */
+    uint64_t next_fit_ns;
+    double   period_ns;                  /* what the pace follows; 0: nothing */
+    double   first_ns;                   /* the period it began to follow */
+    double   lean;                       /* the share the pace is slower by, to move the phase */
+} ScreenMeter;
+static ScreenMeter s_screen;
+
+static void screen_restart(ScreenMeter *m) {
+    m->n = m->fitted = m->strays = m->strays_in_a_row = 0u;
+    m->lean = 0.0;
+}
+
+static void screen_forget(ScreenMeter *m) {
+    screen_restart(m);
+    m->period_ns = 0.0;
+}
+
+/* The refreshes of the screen in one VBLANK period. */
+static double screen_refreshes(double period_ns) {
+    return (double)(unsigned)((double)PACE_PSP_PERIOD3 / 3.0 / period_ns + 0.5);
+}
+
+/* Least squares over the pictures. Returns the period, or 0 when they do not lie on one, and in
+ * *ahead how long before a refresh the pictures since the last fit were handed over, in periods. */
+static double screen_fit(const ScreenMeter *m, double *ahead) {
+    const double n = (double)m->n, named = (double)m->screen.period_ns;
+    const uint64_t t0 = m->pic[0].shown_ns, r0 = m->refresh[0];
+    double mx = 0.0, my = 0.0, sxx = 0.0, sxy = 0.0, off = 0.0;
+    for (unsigned i = 0; i < m->n; i++) {
+        mx += (double)(m->refresh[i] - r0) / n;
+        my += (double)(m->pic[i].shown_ns - t0) / n;
+    }
+    for (unsigned i = 0; i < m->n; i++) {
+        const double x = (double)(m->refresh[i] - r0) - mx;
+        sxx += x * x;
+        sxy += x * ((double)(m->pic[i].shown_ns - t0) - my);
+    }
+    const double period = sxy / sxx;
+    for (unsigned i = 0; i < m->n; i++) {
+        const double y = (double)(m->pic[i].shown_ns - t0) - my -
+                         period * ((double)(m->refresh[i] - r0) - mx);
+        off += y * y;
+    }
+    /* The pictures' distance from the line: 1 ms, or an eighth of a short period. */
+    const double limit = named / 8.0 < 1e6 ? named / 8.0 : 1e6;
+    if (off / n > limit * limit || period < named * 0.98 || period > named * 1.02) return 0.0;
+
+    /* The phase is a position on a circle: each picture's is taken as near the first one's as it
+     * goes, so that pictures on both sides of a refresh do not average out to the middle. */
+    double base = 0.0, sum = 0.0;
+    for (unsigned i = m->fitted; i < m->n; i++) {
+        double p = ((double)(int64_t)(m->pic[i].queued_ns - t0) - my) / period + mx;
+        if (i == m->fitted) base = p;
+        p -= base;
+        p -= (double)(int64_t)p;
+        sum += p > 0.5 ? p - 1.0 : p < -0.5 ? p + 1.0 : p;
+    }
+    double at = base + sum / (double)(m->n - m->fitted);
+    at -= (double)(int64_t)at;
+    *ahead = at > 0.0 ? 1.0 - at : -at;
+    return period;
+}
+
+static void screen_measure(ScreenMeter *m) {
+    double ahead = 0.0;
+    const double period = m->n - m->fitted >= SCREEN_MIN_PICTURES && m->strays * 10u <= m->n
+                              ? screen_fit(m, &ahead) : 0.0;
+    const double pace = screen_refreshes(period > 0.0 ? period : 1e9) * period * 3.0 / PACE_PSP_PERIOD3 - 1.0;
+    const double moved = m->period_ns > 0.0 ? period / m->first_ns - 1.0 : 0.0;
+    m->strays = 0u;
+    if (period <= 0.0 || pace < -SCREEN_FOLLOW || pace > SCREEN_FOLLOW ||
+        moved < -SCREEN_MOVED || moved > SCREEN_MOVED ||
+        (m->period_ns <= 0.0 && pace > -SCREEN_SAME && pace < SCREEN_SAME)) {
+        screen_forget(m);
+        return;
+    }
+    if (m->period_ns <= 0.0) m->first_ns = period;
+    m->period_ns = period;
+    m->fitted = m->n;
+    /* Too far ahead: a longer period brings the next pictures nearer to the refresh. Never the
+     * short way across one: that crossing is the uneven picture this is here to avoid. */
+    m->lean = (ahead - 2.0 / 3.0) * period / SCREEN_LEAN_NS;
+    if (m->lean > SCREEN_LEAN_MAX) m->lean = SCREEN_LEAN_MAX;
+    if (m->lean < -SCREEN_LEAN_MAX) m->lean = -SCREEN_LEAN_MAX;
+}
+
+static void screen_shown(ScreenMeter *m, SrShown pic) {
+    const uint64_t named = m->screen.period_ns;
+    uint64_t refreshes = 0u;
+    if (m->n) {
+        const uint64_t last = m->pic[m->n - 1u].shown_ns;
+        const uint64_t gap = pic.shown_ns > last ? pic.shown_ns - last : 0u;
+        refreshes = (gap + named / 2u) / named;
+        if (!refreshes) return;   /* one of the two was noticed late */
+        const uint64_t at = refreshes * named;
+        if (gap > SCREEN_GAP_NS) {
+            screen_restart(m);
+        } else if ((gap > at ? gap - at : at - gap) > named / 4u) {
+            m->strays++;
+            if (++m->strays_in_a_row >= SCREEN_STRAYS_IN_A_ROW) screen_forget(m);
+            return;
+        }
+    }
+    m->strays_in_a_row = 0u;
+    if (m->n == SCREEN_PICTURES) {   /* the older half goes */
+        const unsigned half = SCREEN_PICTURES / 2u;
+        memmove(m->pic, m->pic + half, half * sizeof(m->pic[0]));
+        memmove(m->refresh, m->refresh + half, half * sizeof(m->refresh[0]));
+        m->n = half;
+        m->fitted = m->fitted > half ? m->fitted - half : 0u;
+    }
+    m->refresh[m->n] = m->n ? m->refresh[m->n - 1u] + refreshes : 0u;
+    m->pic[m->n] = pic;
+    if (!m->n++) m->next_fit_ns = pic.shown_ns + SCREEN_SPAN_NS;
+    if (pic.shown_ns < m->next_fit_ns) return;
+    m->next_fit_ns = pic.shown_ns + SCREEN_SPAN_NS;
+    screen_measure(m);
+}
+
+/* The host time one VBLANK period takes on the measured screen; the PSP's while none is followed. */
+static uint32_t screen_pace_period3(const ScreenMeter *m) {
+    if (m->period_ns <= 0.0) return PACE_PSP_PERIOD3;
+    return (uint32_t)(3.0 * screen_refreshes(m->period_ns) * m->period_ns * (1.0 + m->lean) + 0.5);
+}
+
+static void pace_set_period(uint32_t period3) {
+    if (period3 == s_pace_period3) return;
+    if (period3 == PACE_PSP_PERIOD3)
+        fprintf(stderr, "PACE: the PSP's own rate\n");
+    else if (s_pace_period3 == PACE_PSP_PERIOD3)
+        fprintf(stderr, "PACE: follows the screen, measured at %.3f Hz\n", 1e9 / s_screen.period_ns);
+    pace_rebase();
+    s_pace_period3 = period3;
+    sched_preempt_timer_rearm();   /* its deadline is a host time converted at the old rate */
+    if (sr_sched_pause_host && sr_sched_pause_host->audio_rate)
+        sr_sched_pause_host->audio_rate((double)PACE_PSP_PERIOD3 / (double)period3);
+}
+
+/* Online play and Local play are set for a whole run. */
+static int sched_room_play(void) {
+    const char *on = getenv("SR_ADHOC_ENABLED");
+    return on && strcmp(on, "1") == 0;
+}
+
+/* At each paced VBLANK, once the speed is settled. Fast forward and a room (where both sides run
+ * at the same speed) keep the PSP's period; the presenter reports no screen without VSync or while
+ * a video is recorded; the deterministic and turbo clocks never come here. */
+static void pace_follow_screen(void) {
+    uint32_t period3 = PACE_PSP_PERIOD3;
+    if (g_ace_on && sr_sched_pause_host && sr_sched_pause_host->take_shown) {
+        SrShown shown[32];
+        SrScreen screen;
+        unsigned n;
+        do {
+            n = sr_sched_pause_host->take_shown(shown, 32u, &screen);
+            if (screen.period_ns != s_screen.screen.period_ns || screen.epoch != s_screen.screen.epoch) {
+                s_screen.screen = screen;
+                screen_forget(&s_screen);
+            }
+            for (unsigned i = 0; screen.period_ns && i < n; i++) screen_shown(&s_screen, shown[i]);
+        } while (n == 32u);
+        if (s_ff_speed == 1u && !s_det_clock && !s_pause_active && !sched_room_play())
+            period3 = screen_pace_period3(&s_screen);
+    }
+    pace_set_period(period3);
 }
 
 int sched_fast_forward_on(void) { return s_ff_speed > 1u; }
@@ -2074,8 +2298,7 @@ static void sched_auto_load_vblank(void) {
     if (!s_auto_load_checked) {
         s_auto_load_checked = 1;
         pace_setup();
-        const char *online = getenv("SR_ADHOC_ENABLED");
-        if (s_det_clock || !s_pace_on || (online && strcmp(online, "1") == 0)) {
+        if (s_det_clock || !s_pace_on || sched_room_play()) {
             ace_feature_unavailable(ACE_FEATURE_LOAD, s_det_clock ? "deterministic clock"
                 : !s_pace_on ? "turbo clock" : "online play enabled");
             return;
@@ -2108,7 +2331,7 @@ static void sched_auto_load_vblank(void) {
  * itself at the last VBLANK latch (shifted only by a pause, which stops guest time too), and
  * one period after it caps the deadline, so no deadline is ever more than a period out. */
 uint64_t sched_host_now_ns(void) { return host_now_ns(); }
-uint64_t sched_vblank_period_ns(void) { return 16683333u; }   /* 1001/60 ms, 59.94 Hz */
+uint64_t sched_vblank_period_ns(void) { return s_pace_period3 / 3u; }   /* 1001/60 ms, or the screen's */
 uint64_t sched_vblank_deadline_ns(void) {
     pace_setup();
     if (s_pace_on <= 0 || !s_vbl_latch_ns || s_vbl_next_us == UINT64_MAX ||
@@ -2420,6 +2643,7 @@ static void vblank_pace(void) {
     else
         pace_set_speed(g_ace_on && !s_det_clock && !s_pause_active && ace_ff_requested()
                            ? SCHED_FAST_FORWARD_SPEED : 1u);
+    pace_follow_screen();
     uint64_t now = pace_ns();
     if (s_vbl_next_ns > now) {
         uint64_t wait_started = sr_perf_now_ns();
@@ -6668,8 +6892,9 @@ static void sched_pause_end(uint64_t t0, int reason) {
         fflush(stderr);
         s_pause_clock_regression_reported = 1;
     }
-    /* The pause runs at speed 1 (sched_pause_begin), so its paced interval is its host one. */
-    sched_pause_exclude(delta_ns, delta_ns);
+    /* The rate does not change while paused (sched_pause_begin), so the paced clock gives the
+     * paced interval: the host one, but for a pace that follows the screen. */
+    sched_pause_exclude(delta_ns, delta_ns ? pace_ns_at(t1) - pace_ns_at(t0) : 0u);
     if (s_pause_count == UINT64_MAX) {
         fprintf(stderr, "SR_PAUSE: pause diagnostics overflow\n");
         fflush(stderr);

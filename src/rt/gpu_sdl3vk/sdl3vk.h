@@ -650,6 +650,10 @@ int  sdl3vk_set_present_scaling(int mode);
 int  sdl3vk_window_scales(float *display_scale, float *pixels_per_point);
 /* The refresh period of the display the window is on, in ns; 0 when SDL does not know it. */
 uint64_t sdl3vk_display_period_ns(void);
+/* When the game's pictures reached that display, for the scheduler (SrPauseHost.take_shown). The
+ * period is 0 where that is not measured: an Authentic run, VSync off, a device without
+ * VK_KHR_present_wait, and while a video is recorded. */
+unsigned sdl3vk_take_shown(SrShown *out, unsigned cap, SrScreen *screen);
 
 /* Host input profile mapping and evaluation (#357). */
 void sdl3vk_map_gamepad(

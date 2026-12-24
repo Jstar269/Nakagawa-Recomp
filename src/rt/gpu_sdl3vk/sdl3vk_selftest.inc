@@ -5047,6 +5047,106 @@ static int sdl3vk_image_fence_selftest(void) {
     return ok;
 }
 
+/* ---- when each picture reached the screen (#5856) ---------------------------------------------
+ * The production thread and hand-over, with a pretend screen in vkWaitForPresentKHR's place, so no
+ * device with VK_KHR_present_wait is needed. */
+static SDL_AtomicInt s_shown_test_upto;   /* the newest id on the pretend screen */
+
+static VKAPI_ATTR VkResult VKAPI_CALL shown_test_wait(VkDevice dev, VkSwapchainKHR swap, uint64_t id,
+                                                     uint64_t timeout_ns) {
+    (void)dev; (void)swap;
+    const uint64_t until = SDL_GetTicksNS() + timeout_ns;
+    do {
+        if (id <= (uint64_t)SDL_GetAtomicInt(&s_shown_test_upto)) return VK_SUCCESS;
+        SDL_DelayNS(500000u);
+    } while (SDL_GetTicksNS() < until);
+    return VK_TIMEOUT;
+}
+
+/* Pictures within a second at most; 0 when none came in `ms`. */
+static unsigned shown_test_take(SrShown *out, SrScreen *screen, unsigned ms) {
+    for (unsigned i = 0; i < ms; i++) {
+        const unsigned n = sdl3vk_take_shown(out, 8u, screen);
+        if (n) return n;
+        SDL_DelayNS(1000000u);
+    }
+    return 0u;
+}
+
+static void shown_test_present(uint64_t queued_ns) {
+    s_present_id++;
+    shown_presented(queued_ns);
+}
+
+static int sdl3vk_shown_selftest(void) {
+    if (s_shown_thread) return 1;   /* a real one runs: this is no Authentic run */
+    const VkSwapchainKHR saved_swap = s_swap;
+    const int saved_fifo = s_shown_fifo;
+    SrShown got[8];
+    SrScreen screen = { 0u, 0u };
+    int ok = 1;
+#define SHOWN_CHECK(cond, what) do { if (!(cond)) { ok = 0; \
+        fprintf(stderr, "shown selftest: %s\n", (what)); } } while (0)
+    SHOWN_CHECK(sdl3vk_take_shown(got, 8u, &screen) == 0u && !screen.period_ns,
+                "a run that measures nothing named a screen");
+    s_swap = (VkSwapchainKHR)(uintptr_t)0x5856u;
+    s_present_ids = 1;
+    s_wait_for_present = shown_test_wait;
+    SDL_SetAtomicInt(&s_shown_test_upto, 0);
+    shown_start();
+    s_shown_fifo = 1;
+    s_screen_stale = 0;
+    s_screen_period_ns = 16666667u;
+    SHOWN_CHECK(s_shown_thread != NULL, "the thread did not start");
+
+    shown_test_present(1000u);
+    shown_test_present(2000u);
+    SHOWN_CHECK(shown_test_take(got, &screen, 40u) == 0u, "a picture was reported before it was shown");
+    SHOWN_CHECK(screen.period_ns == 16666667u, "the screen's period was not reported");
+    uint64_t before = SDL_GetTicksNS();
+    SDL_SetAtomicInt(&s_shown_test_upto, 1);
+    SHOWN_CHECK(shown_test_take(got, &screen, 1000u) == 1u && got[0].queued_ns == 1000u &&
+                    got[0].shown_ns >= before && got[0].shown_ns <= SDL_GetTicksNS(),
+                "the first picture's times");
+    SDL_SetAtomicInt(&s_shown_test_upto, 2);
+    SHOWN_CHECK(shown_test_take(got, &screen, 1000u) == 1u && got[0].queued_ns == 2000u,
+                "the second picture's times");
+
+    s_present_id++;   /* a present that failed: its id is never shown */
+    shown_test_present(4000u);
+    SDL_SetAtomicInt(&s_shown_test_upto, 4);
+    SHOWN_CHECK(shown_test_take(got, &screen, 1000u) == 1u && got[0].queued_ns == 4000u &&
+                    shown_test_take(got, &screen, 40u) == 0u,
+                "the picture after a failed present");
+
+    /* The swapchain goes while the thread waits on it: it is off it on return, and what was
+     * waiting there is not reported. MUTANT: drop shown_leave_swapchain's wait. */
+    shown_test_present(5000u);
+    SDL_DelayNS(5000000u);
+    shown_leave_swapchain();
+    SHOWN_CHECK(!s_shown_waiting, "the thread still waits on a swapchain that goes");
+    SDL_SetAtomicInt(&s_shown_test_upto, 5);
+    SHOWN_CHECK(shown_test_take(got, &screen, 40u) == 0u, "a picture of the old swapchain was reported");
+
+    const uint32_t epoch = screen.epoch;
+    s_screen_stale = 1;
+    shown_test_present(6000u);
+    SDL_SetAtomicInt(&s_shown_test_upto, 6);
+    SDL_DelayNS(20000000u);
+    SHOWN_CHECK(sdl3vk_take_shown(got, 8u, &screen) == 0u && screen.epoch != epoch,
+                "another screen kept the old one's pictures or its epoch");
+    s_screen_period_ns = 16666667u;
+    s_shown_fifo = 0;
+    SHOWN_CHECK(sdl3vk_take_shown(got, 8u, &screen) == 0u && !screen.period_ns,
+                "a screen was named without VSync");
+#undef SHOWN_CHECK
+    shown_stop();
+    s_swap = saved_swap;
+    s_shown_fifo = saved_fifo;
+    if (ok) printf("gpu capture selftest: shown pictures OK (pretend screen)\n");
+    return ok;
+}
+
 static int sdl3vk_present_pacing_selftest(void) {
     static uint32_t px[PSP_W * PSP_H];
     const uint64_t period = 16683333u;   /* one guest VBLANK, 1001/60000 s */
@@ -5570,6 +5670,12 @@ static int sdl3vk_capture_selftest_body(void) {
     /* ---- the swapchain image's fence bookkeeping (#4303); no Vulkan needed --------- */
     if (!sdl3vk_image_fence_selftest()) {
         fprintf(stderr, "gpu capture selftest: image fence selftest failed\n");
+        return 1;
+    }
+
+    /* ---- when each picture reached the screen (#5856); no Vulkan needed ------------- */
+    if (!sdl3vk_shown_selftest()) {
+        fprintf(stderr, "gpu capture selftest: shown pictures selftest failed\n");
         return 1;
     }
 
