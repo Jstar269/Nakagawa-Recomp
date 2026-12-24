@@ -3091,6 +3091,7 @@ int gui_present(uint32_t fbaddr, int fmt, uint32_t stride) {
             return 0;
         }
         convert_fb(fbaddr, fmt, stride);
+        if (sr_perf_content_on) sr_perf_content_frame(s_px, PSP_W, PSP_H, PSP_W);
         s_offscreen_frames++;
         static int s_present_trace = -1;   /* SR_PRESENT_TRACE, read once */
         if (s_present_trace < 0) s_present_trace = getenv("SR_PRESENT_TRACE") != NULL;
@@ -3106,6 +3107,7 @@ int gui_present(uint32_t fbaddr, int fmt, uint32_t stride) {
     }
 
     int accepted = 1;
+    const uint32_t *content = NULL;   /* the shown frame's host pixels (SR_CONTENT_CADENCE) */
 #ifdef SR_SDL3VK
     int gpu_action = GUI_GPU_TRY_CPU;   /* what the GPU present did */
     int cpu_result = GUI_CPU_NOT_RUN;   /* what the CPU present returned, when one ran */
@@ -3225,6 +3227,7 @@ int gui_present(uint32_t fbaddr, int fmt, uint32_t stride) {
         /* Shown: the buffer's next draw begins a new frame and clears its canvas. */
         if (wide_cols && cpu_result == 1) ge_wide_shown(fbaddr);
 #endif
+        content = s_px;
         sync_sdl_input();
         if (cpu_result == 0) gui_quit_request();
         if (cpu_result == SDL3VK_PRESENT_DISPLAY_BUSY && sr_perf_enabled) sr_perf_present_busy();
@@ -3247,6 +3250,7 @@ int gui_present(uint32_t fbaddr, int fmt, uint32_t stride) {
         return 0;
     }
     convert_fb(fbaddr, fmt, stride);
+    content = s_px;
     if (!gdi_blit()) {
         sr_capture_fail("GDI present failed");
         return 0;
@@ -3263,6 +3267,8 @@ int gui_present(uint32_t fbaddr, int fmt, uint32_t stride) {
 #ifdef SR_SDL3VK
 pace:
 #endif
+    /* A frame the GPU showed from its own image has no host pixels: counted as not sampled. */
+    if (accepted && sr_perf_content_on) sr_perf_content_frame(content, PSP_W, PSP_H, PSP_W);
 #if defined(SR_SDL3VK) && !defined(SR_GUI_PRESENT_SELFTEST)
     if (accepted && s_ace_ui_ready && !s_ace_first_frame_ns) s_ace_first_frame_ns = SDL_GetTicksNS();
 #endif
@@ -3502,6 +3508,8 @@ static NkOverlayProfile s_pause_profile;
 static SrPerfLiveRow s_pause_profile_rows[SR_PERF_LIVE_ROWS];
 static char          s_pause_profile_top[2][64];
 #endif
+static char s_pause_profile_content[64];
+static char s_pause_profile_hot[NK_OVERLAY_PROFILE_HOT_BLOCKS][2][64];   /* label, value */
 _Static_assert((int)GE_VRAM_VIEW_DISPLAY == (int)NK_OVERLAY_VRAM_DISPLAY &&
                    (int)GE_VRAM_VIEW_DRAW == (int)NK_OVERLAY_VRAM_DRAW &&
                    (int)GE_VRAM_VIEW_DEPTH == (int)NK_OVERLAY_VRAM_DEPTH &&
@@ -3612,7 +3620,7 @@ static void gui_pause_describe_profile(void) {
     NkOverlayProfile *p = &s_pause_profile;
     const SrPerfHistory *history = sr_perf_history();
     int was_on = sr_perf_enabled;
-    unsigned rows;
+    unsigned rows, hot_rows = 0;
     size_t bars;
     memset(p, 0, sizeof(*p));
     if (!was_on) sr_perf_enable_counters();
@@ -3632,6 +3640,34 @@ static void gui_pause_describe_profile(void) {
         p->rows[p->row_count].value = s_pause_profile_top[direction];
         p->row_count++;
     }
+    if (rows) {
+        /* SR_CONTENT_CADENCE's counts, when the interval has any. */
+        const SrPerfLiveInterval *iv = sr_perf_history_at(history, 0);
+        if (iv->content_changed + iv->content_repeated + iv->content_missing) {
+            snprintf(s_pause_profile_content, sizeof(s_pause_profile_content),
+                     "%llu changed  %llu repeated  %llu not sampled",
+                     (unsigned long long)iv->content_changed, (unsigned long long)iv->content_repeated,
+                     (unsigned long long)iv->content_missing);
+            p->rows[p->row_count].label = "Picture";
+            p->rows[p->row_count].value = s_pause_profile_content;
+            p->row_count++;
+        }
+    }
+    if (rows) {
+        /* The SR_PROFILE counts, when this run has them: how often each block was entered. */
+        SrProfBlock hot[NK_OVERLAY_PROFILE_HOT_BLOCKS];
+        uint64_t total;
+        hot_rows = sr_profile_top_blocks(hot, NK_OVERLAY_PROFILE_HOT_BLOCKS, &total);
+        for (unsigned i = 0; i < hot_rows; i++) {
+            char *label = s_pause_profile_hot[i][0], *value = s_pause_profile_hot[i][1];
+            snprintf(label, sizeof(s_pause_profile_hot[i][0]), "Hot block %u", i + 1u);
+            snprintf(value, sizeof(s_pause_profile_hot[i][1]), "0x%08X  %.1f%% of block entries",
+                     (unsigned)hot[i].pc, 100.0 * (double)hot[i].count / (double)total);
+            p->rows[p->row_count].label = label;
+            p->rows[p->row_count].value = value;
+            p->row_count++;
+        }
+    }
     bars = history->count < NK_OVERLAY_PROFILE_BARS ? history->count : NK_OVERLAY_PROFILE_BARS;
     for (size_t i = 0; i < bars; i++) {
         const SrPerfLiveInterval *iv = sr_perf_history_at(history, (unsigned)(bars - 1u - i));
@@ -3643,7 +3679,9 @@ static void gui_pause_describe_profile(void) {
         p->bars[p->bar_count][NK_OVERLAY_PROFILE_IDLE] = (float)((double)iv->idle_ns / wall);
         p->bar_count++;
     }
-    p->note = rows ? "The last closed second; the transition PCs cover the whole run. In "
+    p->note = hot_rows ? "The last closed second; the transition PCs and hot blocks cover the whole "
+                         "run. Hot blocks are counted by entries, not by time."
+          : rows ? "The last closed second; the transition PCs cover the whole run. In "
                      "developer mode F3 shows these rows live."
           : was_on ? "Resume for a second: the counters close an interval each second."
                    : "The counters start now. Resume the game, then pause again.";
@@ -6382,6 +6420,16 @@ unsigned sr_perf_top_transitions(unsigned direction, SrPerfTopPc *out, unsigned 
     return 1;
 }
 
+/* recomp.c's block counts: none until the test sets some. */
+static unsigned s_stub_hot_blocks;
+unsigned sr_profile_top_blocks(SrProfBlock *out, unsigned max, uint64_t *total) {
+    assert(max == NK_OVERLAY_PROFILE_HOT_BLOCKS && s_stub_hot_blocks <= max);
+    for (unsigned i = 0; i < s_stub_hot_blocks; i++)
+        out[i] = (SrProfBlock){ 0x08900000u + 4u * i, 500u - 100u * i };
+    *total = s_stub_hot_blocks ? 1000u : 0u;
+    return s_stub_hot_blocks;
+}
+
 static void selftest_pause_profile(void) {
     const NkOverlayProfile *p = &s_pause_profile;
     const int was_enabled = sr_perf_enabled;
@@ -6403,6 +6451,21 @@ static void selftest_pause_profile(void) {
     assert(p->bars[0][NK_OVERLAY_PROFILE_CPU] == 0.1f && p->bars[0][NK_OVERLAY_PROFILE_GE_WAIT] == 0.2f);
     assert(p->bars[0][NK_OVERLAY_PROFILE_PRESENT] == 0.3f && p->bars[0][NK_OVERLAY_PROFILE_IDLE] == 0.4f);
     assert(p->bars[1][NK_OVERLAY_PROFILE_CPU] == 0.5f);
+    assert(!strstr(p->note, "Hot blocks"));
+    s_stub_hot_blocks = NK_OVERLAY_PROFILE_HOT_BLOCKS;   /* a run with SR_PROFILE */
+    gui_pause_describe_profile();
+    assert(p->row_count == NK_OVERLAY_PROFILE_ROWS - 1u && strstr(p->note, "Hot blocks"));
+    assert(strcmp(p->rows[10].label, "Hot block 1") == 0);
+    assert(strcmp(p->rows[10].value, "0x08900000  50.0% of block entries") == 0);
+    assert(strcmp(p->rows[12].label, "Hot block 3") == 0);
+    assert(strcmp(p->rows[12].value, "0x08900008  30.0% of block entries") == 0);
+    s_stub_history.slot[1].content_changed = 20u;        /* and with SR_CONTENT_CADENCE */
+    s_stub_history.slot[1].content_repeated = 39u;
+    s_stub_history.slot[1].content_missing = 1u;
+    gui_pause_describe_profile();
+    assert(p->row_count == NK_OVERLAY_PROFILE_ROWS && strcmp(p->rows[10].label, "Picture") == 0);
+    assert(strcmp(p->rows[10].value, "20 changed  39 repeated  1 not sampled") == 0);
+    assert(strcmp(p->rows[11].label, "Hot block 1") == 0);
     sr_perf_enabled = was_enabled;
     fprintf(stderr, "gui-present-selftest: developer pages' profile model OK\n");
 }

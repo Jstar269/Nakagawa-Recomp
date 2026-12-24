@@ -1605,6 +1605,13 @@ static void test_developer_pages_fit(void) {
     NkOverlayVram vram = synthetic_vram();
     NkOverlayProfile profile = synthetic_profile();
     profile.bar_count = NK_OVERLAY_PROFILE_BARS;
+    /* Every row a run can have, SR_PROFILE's hot blocks included, and their longer note. */
+    while (profile.row_count < NK_OVERLAY_PROFILE_ROWS) {
+        profile.rows[profile.row_count].label = "Hot block 3";
+        profile.rows[profile.row_count++].value = "0x08804120  100.0% of block entries";
+    }
+    profile.note = "The last closed second; the transition PCs and hot blocks cover the whole run. "
+                   "Hot blocks are counted by entries, not by time.";
     for (size_t s = 0; s < sizeof(sizes) / sizeof(sizes[0]); ++s) {
         NkUi *ui = overlay_ui(sizes[s].w, sizes[s].h, sizes[s].scale);
         NkOverlayModel model = base_model((float)sizes[s].w / sizes[s].scale,

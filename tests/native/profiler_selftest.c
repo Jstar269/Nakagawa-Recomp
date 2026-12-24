@@ -380,6 +380,79 @@ static void test_summary_path_beside_the_csv(void) {
 #endif
 }
 
+/* The content cadence (#314): a repeated picture, a changed one, a frame whose only difference is
+ * its row stride, the words past the width or the top byte, and a frame with no host pixels, each
+ * counted as what it is; presents and VBLANKs stay what the run fed. Then the observer's host time
+ * per frame, off and on (printed, not bounded: a busy host may take any time). */
+static void test_content_cadence(void) {
+    enum { W = 480, H = 272, WIDE = 512 };
+    static uint32_t tight[W * H], wide[WIDE * H];
+    for (uint32_t y = 0; y < H; y++) {
+        for (uint32_t x = 0; x < WIDE; x++) {
+            const uint32_t rgb = (x * 0x010307u + y * 0x030501u) & 0x00FFFFFFu;
+            if (x < W) tight[y * W + x] = rgb;
+            wide[y * WIDE + x] = x < W ? rgb | 0xFF000000u : 0xDEADBEEFu;   /* other alpha, padding */
+        }
+    }
+    set_env("SR_PERF", "1");
+    set_env("SR_CONTENT_CADENCE", "1");
+    sr_perf_test_reinit();
+    sr_perf_test_set_report_sink(capture_report_line);
+    s_report_count = 0;
+    static const struct { int wide, change, missing; } frames[] = {
+        {0, 0, 0},   /* the first picture: changed */
+        {0, 0, 0},   /* the same: repeated */
+        {1, 0, 0},   /* another stride, alpha and padding: repeated */
+        {0, 1, 0},   /* one pixel, one step of blue: changed */
+        {0, 0, 1},   /* on the GPU only: missing */
+        {0, 0, 0},   /* as before the missing one: repeated */
+    };
+    for (unsigned i = 0; i < sizeof frames / sizeof frames[0]; i++) {
+        sr_perf_vblank();
+        sr_perf_present_done(0, 1);
+        if (frames[i].change) tight[W * H - 1u] ^= 1u;
+        if (frames[i].missing) sr_perf_content_frame(NULL, W, H, W);
+        else if (frames[i].wide) sr_perf_content_frame(wide, W, H, WIDE);
+        else sr_perf_content_frame(tight, W, H, W);
+    }
+    sr_perf_present_busy();
+    sr_perf_present_skip();
+    sr_perf_present_skip();
+    sr_perf_test_force_report();
+    static const char want[] = "PERF_CONTENT vblanks=6 presents=6 new_frames=0 present_busy=1 "
+                               "present_skips=2 changed=2 repeated=3 missing=1\n";
+    int found = 0;
+    for (int i = 0; i < s_report_count && i < REPORT_LINES; i++)
+        found += strcmp(s_report_lines[i], want) == 0;
+    CHECK(found == 1, "PERF_CONTENT: %d lines read \"%.*s\"", found, (int)sizeof want - 2, want);
+    const SrPerfLiveInterval *iv = sr_perf_history_at(sr_perf_history(), 0);
+    CHECK(iv && iv->content_changed == 2u && iv->content_repeated == 3u && iv->content_missing == 1u,
+          "the live interval holds the content counts");
+
+    uint64_t ns[2];
+    for (int on = 0; on < 2; on++) {
+        sr_perf_content_on = on;
+        const uint64_t start = sr_exec_now_ns();
+        for (int i = 0; i < 200; i++) sr_perf_content_frame(tight, W, H, W);
+        ns[on] = (sr_exec_now_ns() - start) / 200u;
+    }
+    printf("profiler selftest: content cadence costs %.3f us a frame off, %.3f us on (480x272)\n",
+           (double)ns[0] / 1000.0, (double)ns[1] / 1000.0);
+
+    /* Off (the default): no line and no count. */
+    set_env("SR_CONTENT_CADENCE", NULL);
+    sr_perf_test_reinit();
+    s_report_count = 0;
+    sr_perf_content_frame(tight, W, H, W);
+    sr_perf_test_force_report();
+    sr_perf_test_set_report_sink(NULL);
+    for (int i = 0; i < s_report_count && i < REPORT_LINES; i++)
+        CHECK(!strstr(s_report_lines[i], "PERF_CONTENT"), "PERF_CONTENT printed with the switch off");
+    iv = sr_perf_history_at(sr_perf_history(), 0);
+    CHECK(iv && !iv->content_changed && !iv->content_repeated && !iv->content_missing,
+          "nothing is counted with the switch off");
+}
+
 /* Audit 2026-11-17: shutdown writes the run's final attribution totals. It marked the counters shut
  * down before its forced report, which then returned at once, so the totals a run ended with were
  * the last periodic report's (at most once a minute), or none. */
@@ -1468,6 +1541,7 @@ int main(void) {
     test_per_frame_gpu_columns();
     test_top_transitions_keep_a_late_hot_pc();
     test_summary_path_beside_the_csv();
+    test_content_cadence();
     test_shutdown_writes_final_attribution();
     sr_perf_shutdown();
     test_process_end_reports();
@@ -1523,6 +1597,28 @@ int main(void) {
     sr_profile_block(4);
     CHECK(sr_profile_test_block_count(4) == 1,
           "ordinary PC count=%" PRIu64 " (expected 1)", sr_profile_test_block_count(4));
+
+    /* The hottest blocks (#314): most entered first, equal counts by address, PC zero a block like
+     * any other, the total over every block and not only the ones listed; nothing when off. */
+    {
+        SrProfBlock top[3];
+        uint64_t total = 99u;
+        for (int i = 0; i < 5; i++) sr_profile_block(0x08804100u);
+        for (int i = 0; i < 2; i++) sr_profile_block(0x08804000u);
+        CHECK(sr_profile_top_blocks(top, 3u, &total) == 3u && total == 10u,
+              "hot blocks: total %" PRIu64 " (expected 10)", total);
+        CHECK(top[0].pc == 0x08804100u && top[0].count == 5u, "hot blocks: the hottest is first");
+        CHECK(top[1].pc == 0u && top[1].count == 2u && top[2].pc == 0x08804000u && top[2].count == 2u,
+              "hot blocks: equal counts are in address order");
+        CHECK(sr_profile_top_blocks(top, 1u, &total) == 1u && top[0].pc == 0x08804100u && total == 10u,
+              "hot blocks: a short list holds the hottest and the whole total");
+        g_prof_enabled = 0;
+        CHECK(sr_profile_top_blocks(top, 3u, &total) == 0u && total == 0u,
+              "hot blocks: none with the profiler off");
+        g_prof_enabled = 1;
+        sr_profile_test_reset();
+        for (int i = 0; i < 2; i++) sr_profile_block(0u);
+    }
 
     /* The hash table deliberately bounds a lookup to 64 probes. Multiples of the table size
      * have identical low hash bits, so this fills one probe window deterministically. */

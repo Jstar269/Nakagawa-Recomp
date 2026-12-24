@@ -2946,6 +2946,15 @@ void sr_profile_dump(void);
  * SR_PROFILE_DUMP_VBLANKS dumps call sr_profile_dump. */
 void sr_profile_dump_final(void);
 void sr_profile_block(uint32_t target_pc);
+/* The blocks entered most often since SR_PROFILE turned the counts on, most first (equal counts by
+ * address), for the pause menu's Profile page (#314). Writes up to `max` and returns how many;
+ * *total gets the entries of every counted block. 0, and a total of 0, with profiling off. Reads
+ * the whole table: call it on the scheduler thread while the guest is stopped. */
+typedef struct SrProfBlock {
+    uint32_t pc;
+    uint64_t count;
+} SrProfBlock;
+unsigned sr_profile_top_blocks(SrProfBlock *out, unsigned max, uint64_t *total);
 /* Test accessors: defined only in SR_PROFILER_SELFTEST builds (recomp.c), but
  * declared unconditionally so no translation unit ever sees an implicit
  * declaration under any flag combination. */

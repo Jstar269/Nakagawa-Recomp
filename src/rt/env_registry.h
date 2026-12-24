@@ -74,6 +74,7 @@
     X("SR_CHEATS_CHOICES", "path", "unset (the cheat file decides)", "cheats.c", "The Cheats panel's saved choices: a cheat is on only when they name it; the launcher names cheats/<DISC-ID>.choices, or exports it empty (#2639).") \
     X("SR_CHEATS_FILE", "path", "unset (no cheats)", "cheats.c", "The CWCheat file SR_CHEATS=1 reads; the launcher names cheats/<DISC-ID>.ini in the user data folder, or the --cheats-file path.") \
     X("SR_CODE_CAPTURE", "path", "unset (no capture written)", "recomp.c", "Folder to which a run stopped by a call into unowned RAM writes the code around the target, for tools/code_capture.py (#1933).") \
+    X("SR_CONTENT_CADENCE", "flag-nonzero", "off", "perf.c", "With the performance counters on, counts the shown frames whose picture changed, repeated or could not be sampled; never reads the GPU back.") \
     X("SR_DATAROOT", "path", "unset", "hle_thread_selftest.c", "Extracted data root directory used to serve guest files from the host; the self-test saves and restores it.") \
     X("SR_DEBUG", "list", "unset (legacy per-subsystem variables decide)", "debug.h,hle.c", "Bitmask (strtoul, base 0) selecting debug log categories; 0x08 also enables GE display-list dumping.") \
     X("SR_DEBUG_THREAD_LOG", "flag-presence", "off", "hle_kernel_interrupt.c", "Diagnostic switch read in hle_kernel_interrupt.c for thread and interrupt logging.") \

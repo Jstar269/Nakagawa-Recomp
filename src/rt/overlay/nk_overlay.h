@@ -183,7 +183,8 @@ void nk_overlay_vram_step(NkOverlayVramSurface *view, int dir);
 const char *nk_overlay_vram_format_name(uint32_t format);
 
 /* The Profile page: labelled rows and a bar per closed telemetry interval. */
-#define NK_OVERLAY_PROFILE_ROWS 10u
+#define NK_OVERLAY_PROFILE_HOT_BLOCKS 3u   /* rows of the most entered blocks (SR_PROFILE) */
+#define NK_OVERLAY_PROFILE_ROWS (11u + NK_OVERLAY_PROFILE_HOT_BLOCKS)
 #define NK_OVERLAY_PROFILE_BARS 60u
 typedef enum {
     NK_OVERLAY_PROFILE_CPU = 0,   /* the PERF line's cpu_ms share of the interval */

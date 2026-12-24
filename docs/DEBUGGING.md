@@ -245,6 +245,24 @@ python tools/perf_attribution.py --diff a.json a.log b.json b.log --format json
 The tool's docstring defines flips, re-presents, vblanks per new frame, implied fps and the
 `cpu_ms`, `ge_cpu_ms` and `aot_ms` shares. Those cost shares overlap and must not be added together.
 
+### Picture changes (`SR_CONTENT_CADENCE`)
+
+`SR_CONTENT_CADENCE=1` beside `SR_PERF=1` adds a `PERF_CONTENT` line each second. It tells a present
+from a picture that changed, which `new_frames` cannot: a game that redraws the same picture makes a
+new frame. The line gives the interval's `vblanks`, `presents`, `new_frames`, the frames not shown
+(`present_busy`, `present_skips`), and, of the frames shown, how many `changed` the picture,
+`repeated` it, or are `missing`.
+
+- Only the colours of the 480 x 272 picture count: not alpha, the framebuffer's stride or padding.
+- It hashes the pixels a presenter already converted on the CPU and never reads the GPU back. A frame
+  the GPU rasterizer shows from its own image is `missing`, so with GPU rendering most frames are; the
+  software renderer (without `SR_GPU_GE=1`) and the offscreen sink sample every one.
+- With frames missing in between, `changed` is a lower bound: a sample is compared with the last
+  frame sampled. The first sample counts as `changed`.
+- The counts are of the guest's frame, the on-screen keyboard included; no pixels are stored or written.
+- It costs host time on the game's thread for each sampled frame, which `frame_work_*` includes, and
+  touches no guest clock. `profiler-selftest` prints that cost off and on. Off, a present makes one test.
+
 ### Route load windows and same-run A/B (#2574)
 
 Use the existing state-gated route to choose one-based step-completion ordinals. Each window
@@ -2831,6 +2849,10 @@ player and game behave as they do for everyone ([#314](https://github.com/Jstar2
   swizzled, palette or compressed one is refused with a pointer to `nk_cli vram`.
 - **Profile page.** The pause menu's `Profile` shows the profile HUD's rows, both directions' hottest transition PC
   and up to 60 bars. Opening it turns the counters on if nothing had; they then collect while the game runs.
+  A run started with `SR_PROFILE=1` also lists its three hottest blocks: how often each was entered, as a share of
+  every block entry since the start. Entries are not time: a short block in a loop leads a long one that runs once.
+  With `SR_CONTENT_CADENCE=1` a `Picture` row gives the last second's content counts
+  ([`PERF_CONTENT`](#picture-changes-sr_content_cadence)).
 
 ## Quick recipes
 

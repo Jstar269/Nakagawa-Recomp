@@ -121,6 +121,9 @@ typedef struct SrPerfMetrics {
     uint64_t vblanks;
     uint64_t presents;
     uint64_t new_frames;            /* presents of a buffer other than the previous present's, or of one rendered to since */
+    uint64_t content_changed;       /* shown frames whose colours differ from the last sampled (SR_CONTENT_CADENCE) */
+    uint64_t content_repeated;      /* ... whose colours are the same */
+    uint64_t content_missing;       /* ... with no host pixels to sample */
     uint64_t new_frame_intervals;   /* new frames with a previous new frame to measure from */
     uint64_t new_frame_vblanks;     /* VBLANKs summed over those intervals */
     uint64_t new_frame_iv[SR_PERF_FRAME_IV_COUNT];   /* those intervals by VBLANK count */
@@ -260,6 +263,11 @@ typedef struct SrPerfState {
 } SrPerfState;
 
 static SrPerfState s_perf;
+/* SR_CONTENT_CADENCE (perf.h): the last sampled frame's digest, once there is one. */
+int sr_perf_content_on;
+static uint64_t s_content_digest;
+static int s_content_sampled;
+
 /* The closed intervals the live view reads (#314). Outside s_perf so a fresh init starts it
  * empty on its own terms (sr_perf_history_reset), and filled only where the PERF line is. */
 static SrPerfHistory s_history;
@@ -1341,6 +1349,19 @@ static void perf_emit_audio_queue(const SrPerfMetrics *m) {
     }
 }
 
+/* PERF_CONTENT (SR_CONTENT_CADENCE): the interval's VBLANKs, the presents that reached the window
+ * and those that did not (present_busy, present_skips), and of the shown ones how many changed the
+ * picture, repeated it or could not be sampled. */
+static void perf_emit_content(const SrPerfMetrics *m) {
+    if (!sr_perf_content_on) return;
+    perf_emit_format("PERF_CONTENT vblanks=%llu presents=%llu new_frames=%llu present_busy=%llu "
+                     "present_skips=%llu changed=%llu repeated=%llu missing=%llu\n",
+                     (unsigned long long)m->vblanks, (unsigned long long)m->presents,
+                     (unsigned long long)m->new_frames, (unsigned long long)m->present_busy,
+                     (unsigned long long)m->present_skips, (unsigned long long)m->content_changed,
+                     (unsigned long long)m->content_repeated, (unsigned long long)m->content_missing);
+}
+
 static void report_if_due(uint64_t now) {
     if (!s_perf.enabled || s_perf.shutdown) return;
     if (!s_perf.interval_start_ns) {
@@ -1379,6 +1400,9 @@ static void report_if_due(uint64_t now) {
         live.presents = m.presents;
         live.new_frames = m.new_frames;
         live.vblanks = m.vblanks;
+        live.content_changed = m.content_changed;
+        live.content_repeated = m.content_repeated;
+        live.content_missing = m.content_missing;
         live.aot_ns = m.aot_ns;
         live.interp_ns = m.interp_ns;
         live.aot_to_interp = m.aot_to_interp;
@@ -1422,6 +1446,7 @@ static void report_if_due(uint64_t now) {
     perf_emit_ge_frontend(&m);
     perf_emit_audio_queue(&m);
     perf_emit_pacing(&m);
+    perf_emit_content(&m);
     }
     if (s_perf.csv) {
         csv_row(s_perf.csv, &m, s_perf.total_vblanks, wall_ns);
@@ -1750,6 +1775,8 @@ void sr_perf_init(void) {
     sr_perf_history_reset(&s_history);
     s_perf.initialized = 1;
     s_perf_stderr_enabled = env_on("SR_PERF");
+    sr_perf_content_on = env_on("SR_CONTENT_CADENCE");
+    s_content_sampled = 0;
     /* An output path alone turns the counters on, unless SR_PERF says 0: that is how a benchmark
      * measures the runtime with the profiler off (tools/run_perf_benchmarks.py). */
     const char *perf = getenv("SR_PERF");
@@ -2294,6 +2321,27 @@ void sr_perf_present_frame(uint32_t buffer, uint32_t bytes, uint32_t vcount) {
     s_perf.frame_cpu_valid = cpu_valid;
     s_perf.last_frame_cpu_ns = cpu_ns;
     s_perf.last_frame_wall_ns = wall_ns;
+}
+
+void sr_perf_content_frame(const uint32_t *px, uint32_t width, uint32_t height, uint32_t stride) {
+    if (!sr_perf_content_on || !s_perf.enabled || s_perf.shutdown) return;
+    if (!px || !width || !height || stride < width) {
+        ADD(content_missing, 1);
+        return;
+    }
+    /* FNV-1a's step on whole pixels, with a shift so that high bits reach the low ones. */
+    uint64_t digest = 1469598103934665603ull;
+    for (uint32_t y = 0; y < height; y++) {
+        const uint32_t *row = px + (size_t)y * stride;
+        for (uint32_t x = 0; x < width; x++) {
+            digest = (digest ^ (row[x] & 0x00FFFFFFu)) * 1099511628211ull;
+            digest ^= digest >> 32;
+        }
+    }
+    if (s_content_sampled && digest == s_content_digest) ADD(content_repeated, 1);
+    else ADD(content_changed, 1);
+    s_content_digest = digest;
+    s_content_sampled = 1;
 }
 
 void sr_perf_aot_begin(uint32_t pc) {
