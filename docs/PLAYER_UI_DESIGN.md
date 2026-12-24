@@ -1029,7 +1029,9 @@ say affected frames used normal scaling, since another size can still work. Full
 failures name the missing colour/depth copy capability, failed startup or failed extra-buffer
 allocation (by the GPU or the software renderer, including a GPU refusal followed by a software
 fallback) and say native colour is used; a reason this launcher does not know still says Full
-32-bit colour could not be used. When both fail, both complete messages appear as
+32-bit colour could not be used. When the GPU renderer does not start, the software renderer draws
+at 1x, and the panel names the scale the preset asked for; without Vulkan FSR 1 did not run either.
+When several fail, every complete message appears as
 paragraphs in the existing wrapping and scrolling detail panel. These are session notes, never
 edits to the saved preset, and a fresh launch clears them. A title's explicit off switch and
 Authentic mode suppress a refusal note for an unrequested part.

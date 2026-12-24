@@ -339,11 +339,12 @@ window is larger than the game's picture, and where the graphics card can't run 
 other Enhanced options, such as **Smooth motion**, **Widescreen** and **Texture filtering**, stay as you set them under
 every preset.
 
-If a session cannot use a preset's FSR 1 or Full 32-bit colour, focus **Graphics preset** to read
+If a session cannot use a preset's resolution, FSR 1 or Full 32-bit colour, focus **Graphics preset** to read
 the reason in its detail panel. The preset stays selected and saved. A Full 32-bit colour refusal
-uses native colour; an FSR 1 startup refusal uses normal scaling. If FSR 1 starts but cannot make
+uses native colour; an FSR 1 startup refusal uses normal scaling; without the GPU renderer the game
+is drawn at 1x. If FSR 1 starts but cannot make
 an image at a later size, the note says that affected frames used normal scaling; another size may
-still work. Both reasons appear when both parts fail. Starting a new session clears these session
+still work. Every reason appears when several parts fail. Starting a new session clears these session
 notes. An Authentic launch or a game's explicit Full 32-bit colour **Off** does not produce a
 preset-refusal note for that part.
 

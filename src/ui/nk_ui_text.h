@@ -999,6 +999,7 @@ NkUiTextBackend nk_ui_text_fixed(void);
 #define NK_UI_EN_SETTINGS_PRESET_FSR1_SIZE_REFUSED "%s stays selected. An FSR 1 frame exceeded the GPU image limit. Affected frames used normal scaling."
 #define NK_UI_EN_SETTINGS_PRESET_FSR1_ALLOCATION_REFUSED "%s stays selected. FSR 1 could not create an image or its memory. Affected frames used normal scaling."
 #define NK_UI_EN_SETTINGS_PRESET_FSR1_UNKNOWN_REFUSED "%s stays selected. FSR 1 could not be used."
+#define NK_UI_EN_SETTINGS_PRESET_SCALE_REFUSED "The GPU renderer did not start. This session runs at 1x instead of %dx."
 #define NK_UI_EN_SETTINGS_PRESET_TWIN_REFUSED "%s stays selected. %s"
 #define NK_UI_EN_SETTINGS_PRESET_TWIN_FORMAT_REFUSED "Full 32-bit color is off: this GPU cannot copy its color and depth buffers. This session uses native color."
 #define NK_UI_EN_SETTINGS_PRESET_TWIN_STARTUP_REFUSED "Full 32-bit color could not start. This session uses native color."

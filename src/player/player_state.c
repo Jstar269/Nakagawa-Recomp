@@ -3185,6 +3185,24 @@ bool player_app_graphics_preset_note(const PlayerApp *app, char *out, size_t cap
             return false;
         }
     }
+    /* The software renderer draws at 1x whatever was asked. */
+    if (app->scale_session_preset == player_app_graphics_preset(app) && app->render_path_known &&
+        app->render_path.fallback != NK_RENDER_FALLBACK_NONE && !app->render_path.gpu_ge) {
+        char detail[128];
+        size_t used = strlen(out);
+        int n = snprintf(detail, sizeof(detail), NK_UI_STR(SETTINGS_PRESET_SCALE_REFUSED),
+                         app->scale_session_asked);
+        if (n > 0 && (size_t)n < sizeof(detail)) {
+            n = used ? snprintf(out + used, cap - used, "\n\n%s", detail)
+                     : snprintf(out, cap, NK_UI_STR(SETTINGS_PRESET_TWIN_REFUSED), row->label, detail);
+        } else {
+            n = 0;
+        }
+        if (n <= 0 || (size_t)n >= cap - used) {
+            out[0] = '\0';
+            return false;
+        }
+    }
     if (row->part[PLAYER_PART_TWIN] == 1 &&
         app->twin_session_preset == player_app_graphics_preset(app) &&
         app->twin_session_refusal != NK_TWIN_REFUSAL_NONE) {
@@ -8322,6 +8340,8 @@ static bool player_prepare_boot_event_file(PlayerApp *app) {
     app->fsr1_session_refusal = NK_FSR1_REFUSAL_NONE;
     app->twin_session_preset = PLAYER_PRESET_CUSTOM;
     app->twin_session_refusal = NK_TWIN_REFUSAL_NONE;
+    app->scale_session_preset = PLAYER_PRESET_CUSTOM;
+    app->scale_session_asked = 0;
     player_save_refusals_clear(app);
     app->render_path_disc[0] = '\0';
     app->render_effects = 0u;
@@ -9451,6 +9471,11 @@ bool player_app_launch_finish(PlayerApp *app, PlayerLaunchWork *work) {
         if (requested.on && requested.part[PLAYER_PART_TWIN] == 1)
             app->twin_session_preset = work->settings.graphics_preset;
     }
+    if (work->play_mode != PLAYER_PLAY_AUTHENTIC && preset &&
+        app->launch_session.config.resolution_scale > 1) {
+        app->scale_session_preset = work->settings.graphics_preset;
+        app->scale_session_asked = app->launch_session.config.resolution_scale;
+    }
     app->running_start_ms = (int64_t)time(NULL) * 1000;
     /* The library may have changed while the work ran: find the game again. */
     if (game_index < 0 || game_index >= app->game_count ||
@@ -10272,6 +10297,13 @@ void player_app_consume_render_path_line(PlayerApp *app, const char *line) {
     if (app->render_path_known || !nk_render_path_event_parse(line, &path)) return;
     app->render_path = path;
     app->render_path_known = true;
+    /* FSR 1 is a Vulkan pass: without that presenter it never ran, and the runtime, which did
+       not get as far as making it, writes no refusal of its own. */
+    if (!path.vulkan && path.fallback != NK_RENDER_FALLBACK_NONE &&
+        app->fsr1_session_preset != PLAYER_PRESET_CUSTOM &&
+        app->fsr1_session_refusal == NK_FSR1_REFUSAL_NONE) {
+        app->fsr1_session_refusal = NK_FSR1_REFUSAL_STARTUP;
+    }
     player_update_render_notice(app);
     char features[384];
     (void)nk_render_features_format(path.missing_features, features, sizeof(features));

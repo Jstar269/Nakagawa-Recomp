@@ -24922,6 +24922,78 @@ static void test_graphics_preset_twin_refusal(const char *event_path) {
     puts("[PLAYER_STATE_TEST] full colour runtime refusal preserves the saved preset PASS");
 }
 
+/* A preset's render scale needs the GPU renderer: where it did not start, the software renderer
+ * drew the session at 1x, and the card names the scale it lost and why (#2150). */
+static void test_graphics_preset_scale_refusal(void) {
+    static const char software[] =
+        "BOOT_EVENT phase=render_path presenter=vulkan ge=software fallback=software_ge t_ns=90\n";
+    static const char gdi[] =
+        "BOOT_EVENT phase=render_path presenter=gdi ge=software fallback=gdi_presenter t_ns=90\n";
+    static const char gpu[] =
+        "BOOT_EVENT phase=render_path presenter=vulkan ge=gpu fallback=none t_ns=90\n";
+    PlayerApp *app = (PlayerApp *)calloc(1, sizeof(*app));
+    PlayerLaunchWork *work = (PlayerLaunchWork *)calloc(1, sizeof(*work));
+    assert(app && work);
+    player_app_settings_init_default(&app->settings);
+    app->game_count = 1;
+    snprintf(app->games[0].disc_id, sizeof(app->games[0].disc_id), "%s", "TEST92150");
+    snprintf(app->games[0].title_name, sizeof(app->games[0].title_name), "%s", "Scale preset fixture");
+    app->games[0].is_sample = true;
+
+    char note[512], normal[512], detail[128], want[512];
+    for (int preset = PLAYER_PRESET_LOW; preset < PLAYER_PRESET_COUNT; ++preset) {
+        const PlayerGraphicsPresetRow *row = player_graphics_preset_row(preset);
+        player_app_apply_graphics_preset(app, preset);
+        graphics_preset_boot_fixture(app, work, PLAYER_PLAY_ENHANCED, gpu);
+        assert(player_app_graphics_preset_note(app, normal, sizeof(normal)));
+        assert(strstr(normal, " is used in Enhanced and Ace") != NULL);
+        graphics_preset_boot_fixture(app, work, PLAYER_PLAY_ENHANCED, software);
+        assert(player_app_graphics_preset_note(app, note, sizeof(note)));
+        if (row->resolution_scale == 1) {
+            assert(strcmp(note, normal) == 0); /* 1x is what it asked for */
+        } else {
+            snprintf(detail, sizeof(detail), NK_UI_STR(SETTINGS_PRESET_SCALE_REFUSED),
+                     row->resolution_scale);
+            snprintf(want, sizeof(want), NK_UI_STR(SETTINGS_PRESET_TWIN_REFUSED), row->label, detail);
+            if (strcmp(note, want) != 0) {
+                fprintf(stderr, "[PLAYER_STATE_TEST] the lost render scale did not reach the preset "
+                                "note: %s\n", note);
+                exit(1);
+            }
+            /* The fit check is exact, as for the other refusals. */
+            assert(!player_app_graphics_preset_note(app, note, strlen(want)) && note[0] == '\0');
+            assert(player_app_graphics_preset_note(app, note, strlen(want) + 1u));
+        }
+        /* The saved choice and what was asked for stay. */
+        assert(player_app_graphics_preset(app) == preset);
+        assert(app->launch_session.config.resolution_scale == row->resolution_scale);
+        /* A session the preset did not set up says nothing about it. */
+        graphics_preset_boot_fixture(app, work, PLAYER_PLAY_AUTHENTIC, software);
+        assert(player_app_graphics_preset_note(app, note, sizeof(note)) && strcmp(note, normal) == 0);
+        graphics_preset_boot_fixture(app, work, PLAYER_PLAY_ENHANCED, NULL);
+        assert(player_app_graphics_preset_note(app, note, sizeof(note)) && strcmp(note, normal) == 0);
+    }
+
+    /* Without Vulkan FSR 1 did not run either, and Ultra's full colour can fail as well: every
+       lowered setting is named, each once. Another preset does not inherit the result. */
+    player_app_apply_graphics_preset(app, PLAYER_PRESET_ULTRA);
+    char events[256];
+    snprintf(events, sizeof(events), "%sBOOT_EVENT phase=twin_refused reason=allocation_failed\n", gdi);
+    graphics_preset_boot_fixture(app, work, PLAYER_PLAY_ENHANCED, events);
+    snprintf(detail, sizeof(detail), NK_UI_STR(SETTINGS_PRESET_SCALE_REFUSED), 4);
+    int n = snprintf(want, sizeof(want), NK_UI_STR(SETTINGS_PRESET_FSR1_STARTUP_REFUSED), "Ultra");
+    assert(n > 0 && (size_t)n < sizeof(want));
+    n = snprintf(want + n, sizeof(want) - (size_t)n, "\n\n%s\n\n%s", detail,
+                 NK_UI_STR(SETTINGS_PRESET_TWIN_ALLOCATION_REFUSED));
+    assert(n > 0 && player_app_graphics_preset_note(app, note, sizeof(note)));
+    assert(strcmp(note, want) == 0);
+    player_app_apply_graphics_preset(app, PLAYER_PRESET_HIGH);
+    assert(player_app_graphics_preset_note(app, note, sizeof(note)) && strstr(note, "High is used"));
+    free(app);
+    free(work);
+    puts("[PLAYER_STATE_TEST] a render scale the device cannot draw is named on the preset card PASS");
+}
+
 static void test_graphics_presets(void) {
     char sep = nk_platform_path_separator();
     char cache_root[512], root[700], path[800];
@@ -33476,6 +33548,7 @@ int main(int argc, char **argv) {
     test_graphics_presets();
     test_graphics_preset_fsr1_refusal();
     test_graphics_preset_twin_refusal(NULL);
+    test_graphics_preset_scale_refusal();
     test_save_recovery_refused_notice();
     test_play_mode_line_parses_in_runtime();
     test_play_mode_line_room();
