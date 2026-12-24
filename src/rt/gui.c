@@ -1403,6 +1403,8 @@ static void gui_release_presenter(void);
  * once, and the keyboard keeps today's path; cheats are then refused (gui_cheats_marker_init). */
 #define ACE_NOTICE_NS 3000000000ull              /* the launch notice stays 3 s */
 #define HOST_TOAST_NS 3000000000ull              /* a local host message stays 3 s */
+#define HOST_TOAST_LONG_NS 6000000000ull         /* and one of three lines 6 s, to be read */
+#define HOST_TOAST_LONG_CHARS 80u
 #ifndef SR_GUI_PRESENT_SELFTEST
 static NkOverlayFonts *s_ace_fonts;
 static int s_ui_ready;                            /* the UI exists and its pass is registered */
@@ -1480,7 +1482,8 @@ static int gui_runtime_toast_begin(uint64_t now) {
     s_host_toast_is_completed = 0;
     s_host_toast_is_loaded = 0;
     s_host_toast_detail[0] = '\0';
-    s_host_toast_until_ns = now <= UINT64_MAX - HOST_TOAST_NS ? now + HOST_TOAST_NS : UINT64_MAX;
+    const uint64_t stays = strlen(text) > HOST_TOAST_LONG_CHARS ? HOST_TOAST_LONG_NS : HOST_TOAST_NS;
+    s_host_toast_until_ns = now <= UINT64_MAX - stays ? now + stays : UINT64_MAX;
     fprintf(stderr, "TOAST: shown: %s: %s\n", head, text);
     return 1;
 }
