@@ -1534,7 +1534,9 @@ $(HIDDEN_WINDOW_TARGETS): export SR_WINDOW_HIDDEN ?= 1
 # textures one lookup destroys, tex-evict-draw draws with textures that are then evicted (under the
 # validation layer, which also finds any left at device destroy), tex-evict-submit-fail fails the
 # submit an eviction waits for (the same), tex-evict-fail injects a failed eviction wait, and submit-fail injects a failed queue submit, after which the backend records
-# nothing more. Last, init-fail runs gegpu_init with depth=32 and a failure injected after every
+# nothing more. device-lost (#5857) then loses the graphics device at every place of the GE that can
+# see it, and restarts it, under the validation layer, with and without the native twin and on each
+# destination-read path: the second frame after a restart must equal a run without a loss. Last, init-fail runs gegpu_init with depth=32 and a failure injected after every
 # part is set up: the Ace report must find no part confirmed by the failed init.
 # Selected legs run under the Khronos validation layer with synchronization validation on
 # (`--validation`, #3479), where an error the layer reports fails the leg: rtt-vram-view (a target
@@ -1829,6 +1831,9 @@ gpu-coherence-selftest: $(GPU_COHERENCE_BIN)
 	$(GPU_COHERENCE_RUN) --validation --case tex-evict-submit-fail
 	$(GPU_COHERENCE_RUN) --case tex-evict-fail
 	$(GPU_COHERENCE_RUN) --case submit-fail
+	$(GPU_COHERENCE_RUN) --validation --case device-lost
+	$(GPU_COHERENCE_RUN) --validation --scale 2 --twin native --case device-lost
+	$(GPU_COHERENCE_RUN) --validation --dst-read snapshot --case device-lost
 	$(GPU_COHERENCE_RUN) --depth 32 --init-fail
 	$(GPU_COHERENCE_RUN) --twin-refusal format $(BUILD_DIR)/preset-twin-format.events
 	$(GPU_COHERENCE_RUN) --twin-refusal startup $(BUILD_DIR)/preset-twin-startup.events

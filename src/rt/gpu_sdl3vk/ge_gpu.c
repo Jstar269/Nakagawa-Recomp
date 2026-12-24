@@ -1168,8 +1168,38 @@ static uint16_t depth_texel(const void *map, size_t i) {
     return (uint16_t)(v * 65535.0f + 0.5f);
 }
 
-#define VKC(expr) do { VkResult vr_ = (expr); if (vr_ != VK_SUCCESS) { \
-    fprintf(stderr, "gegpu: %s failed: %d\n", #expr, (int)vr_); return 0; } } while (0)
+/* Whether a Vulkan call failed. A lost device (#5857) is reported to the presenter, whose restart
+ * ends in gegpu_shutdown and gegpu_init; until then nothing more is recorded, submitted or read
+ * back (sdl3vk_device_lost), and nothing on the device counts as in use. */
+static int ge_vk_failed(VkResult vr, const char *call) {
+    if (vr == VK_ERROR_DEVICE_LOST) sdl3vk_device_lost_at(call);
+    return vr != VK_SUCCESS;
+}
+
+#define VKC_AS(call, expr) do { VkResult vr_ = (expr); if (ge_vk_failed(vr_, "the GE's " call)) { \
+    fprintf(stderr, "gegpu: %s failed: %d\n", call, (int)vr_); return 0; } } while (0)
+#define VKC(expr) VKC_AS(#expr, expr)
+
+/* The coherence selftest's device-lost cell: the next call at `at` is not made and reports a lost
+ * device. GE_VK is the call itself in every other build. */
+enum { LOSE_NOWHERE, LOSE_SUBMIT, LOSE_SLOT_WAIT, LOSE_DRAIN_WAIT, LOSE_PRESENT_SUBMIT,
+       LOSE_READBACK_WAIT, LOSE_READBACK_POLL, LOSE_IMAGE_MEMORY };
+#ifdef SR_GPU_COHERENCE_SELFTEST
+static int s_selftest_lose = LOSE_NOWHERE;
+static int selftest_loses(int at) {
+    if (s_selftest_lose != at) return 0;
+    s_selftest_lose = LOSE_NOWHERE;
+    sdl3vk_device_lost_made_up();
+    return 1;
+}
+#define GE_VK(at, expr) (selftest_loses(at) ? VK_ERROR_DEVICE_LOST : (expr))
+/* A readback that must be waited for is one still running when it is looked at. */
+#define READBACK_STATUS(fence) (s_selftest_lose == LOSE_READBACK_WAIT ? VK_NOT_READY \
+                                                                      : vkGetFenceStatus(s_dev, (fence)))
+#else
+#define GE_VK(at, expr) (expr)
+#define READBACK_STATUS(fence) vkGetFenceStatus(s_dev, (fence))
+#endif
 
 static inline uint64_t cpu_profile_now(void) {
     return s_cpu_profile ? SDL_GetTicksNS() : 0;
@@ -1272,7 +1302,7 @@ static int make_buffer(VkDeviceSize size, VkBufferUsageFlags usage, VkBuffer *bu
     const int allocated = vr == VK_SUCCESS;
     if (vr == VK_SUCCESS) vr = vkBindBufferMemory(s_dev, *buf, *mem, 0);
     if (vr == VK_SUCCESS && map) vr = vkMapMemory(s_dev, *mem, 0, VK_WHOLE_SIZE, 0, map);
-    if (vr != VK_SUCCESS) {
+    if (ge_vk_failed(vr, "a GE buffer's memory")) {
         fprintf(stderr, "gegpu: a buffer's memory could not be allocated, bound or mapped: %d\n", (int)vr);
         if (allocated) vkFreeMemory(s_dev, *mem, NULL);
         vkDestroyBuffer(s_dev, *buf, NULL);
@@ -1312,13 +1342,13 @@ static int make_image_quiet(uint32_t w, uint32_t h, uint32_t levels, VkFormat fm
     mai.memoryTypeIndex = find_mem(mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
 #ifdef SR_GPU_COHERENCE_SELFTEST
     const VkResult vr_alloc = s_selftest_alloc_fail > 0 ? (s_selftest_alloc_fail--, VK_ERROR_OUT_OF_DEVICE_MEMORY)
-                                                        : vkAllocateMemory(s_dev, &mai, NULL, mem);
+                            : GE_VK(LOSE_IMAGE_MEMORY, vkAllocateMemory(s_dev, &mai, NULL, mem));
 #else
     const VkResult vr_alloc = vkAllocateMemory(s_dev, &mai, NULL, mem);
 #endif
     VkResult vr = vr_alloc;
     if (vr == VK_SUCCESS) vr = vkBindImageMemory(s_dev, *img, *mem, 0);
-    if (vr != VK_SUCCESS) {
+    if (ge_vk_failed(vr, "a GE image's memory")) {
         fail->call = vr_alloc != VK_SUCCESS ? "vkAllocateMemory" : "vkBindImageMemory";
         fail->vr = vr;
         if (vr_alloc == VK_SUCCESS) vkFreeMemory(s_dev, *mem, NULL);
@@ -1577,6 +1607,13 @@ static const char *const s_ts_reason_name[SR_PERF_GE_REASON_COUNT] = {
     "readback_transition", "transfer_blit", "init", "mixed",
 };
 
+/* What a submission holds, for the line that names a lost device's last work. */
+static const char *const s_gpu_work_name[SR_PERF_GE_REASON_COUNT] = {
+    "a batch of the game's draws", "a copy of a drawn picture", "a texture upload", "a picture upload",
+    "a depth upload", "a depth readback", "a picture readback", "a block transfer", "the GE's set-up",
+    "a batch of the game's draws and copies",
+};
+
 /* Creates the query pool; 0 when the queue has no timestamps. Called before any recording. */
 static int ts_setup(uint32_t queue_family) {
     if (s_ts_on) return 1;
@@ -1639,8 +1676,9 @@ static void ts_collect(SubmitSlot *slot) {
     uint64_t v[TS_PER_SLOT];
     const uint32_t n = slot->ts_n;
     slot->ts_n = 0;
-    if (vkGetQueryPoolResults(s_dev, s_ts_pool, ts_base(slot), n, sizeof(v[0]) * n, v, sizeof v[0],
-                              VK_QUERY_RESULT_64_BIT) != VK_SUCCESS) return;
+    if (ge_vk_failed(vkGetQueryPoolResults(s_dev, s_ts_pool, ts_base(slot), n, sizeof(v[0]) * n, v,
+                                           sizeof v[0], VK_QUERY_RESULT_64_BIT),
+                     "the GE's vkGetQueryPoolResults")) return;
     for (uint32_t i = 1; i < n; i++) {
         uint64_t ticks = ((v[i] & s_ts_mask) - (v[i - 1u] & s_ts_mask)) & s_ts_mask;
         unsigned r = slot->ts_kind[i - 1u] < SR_PERF_GE_REASON_COUNT ? slot->ts_kind[i - 1u]
@@ -1682,9 +1720,11 @@ static void ts_note_present(void) {
 
 static int cmd_wait_slot(SubmitSlot *slot, GeGpuReplayBoundaryKind boundary) {
     if (!slot || !slot->in_flight) return 1;
+    if (sdl3vk_device_lost()) return 0;   /* what it wrote is lost */
     uint64_t perf_started = sr_perf_now_ns();
     uint64_t wait_started = SDL_GetTicksNS();
-    VKC(vkWaitForFences(s_dev, 1, &slot->fence, VK_TRUE, UINT64_MAX));
+    VKC_AS("vkWaitForFences",
+           GE_VK(LOSE_SLOT_WAIT, vkWaitForFences(s_dev, 1, &slot->fence, VK_TRUE, UINT64_MAX)));
     uint64_t waited = SDL_GetTicksNS() - wait_started;
     if (g_ace_on) ace_note_gpu_wait(waited);   /* the speed readout's GPU LIMITED verdict */
     ts_collect(slot);
@@ -1731,7 +1771,8 @@ static int cmd_drain_slots(GeGpuReplayBoundaryKind boundary) {
      * one queue, so it also preserves render -> copy -> next-render ordering. */
     uint64_t perf_started = sr_perf_now_ns();
     uint64_t wait_started = SDL_GetTicksNS();
-    VKC(vkWaitForFences(s_dev, count, fences, VK_TRUE, UINT64_MAX));
+    VKC_AS("vkWaitForFences of all submissions",
+           GE_VK(LOSE_DRAIN_WAIT, vkWaitForFences(s_dev, count, fences, VK_TRUE, UINT64_MAX)));
     uint64_t waited = SDL_GetTicksNS() - wait_started;
     if (g_ace_on) ace_note_gpu_wait(waited);   /* the speed readout's GPU LIMITED verdict */
     replay_note_wait(boundary, waited);
@@ -1768,7 +1809,14 @@ static int cmd_drain_slots(GeGpuReplayBoundaryKind boundary) {
 /* Submit the open recording and wait for everything. Nothing is open or in flight then, so every
  * number is over, one an abandoned recording took (cmd_abandon_recording) included. */
 static int cmd_drain(GeGpuReplayBoundaryKind boundary) {
-    if (!cmd_drain_slots(boundary)) return 0;
+    if (sdl3vk_device_lost() || !cmd_drain_slots(boundary)) {
+        if (!sdl3vk_device_lost()) return 0;
+        /* A lost device uses nothing any more: every object may go, and no wait would end. What the
+         * recordings wrote is lost, so a readback after this drain still fails (cmd_begin). */
+        s_cmd_slot = NULL;
+        s_cmd = VK_NULL_HANDLE;
+        for (int i = 0; i < SUBMIT_FRAMES; i++) s_submit[i].in_flight = 0;
+    }
     s_submit_done = s_submit_serial;
     return 1;
 }
@@ -1778,8 +1826,9 @@ static int cmd_drain(GeGpuReplayBoundaryKind boundary) {
 static void submit_poll_done(void) {
     for (int i = 0; i < SUBMIT_FRAMES; i++) {
         const SubmitSlot *slot = &s_submit[i];
-        if (slot->in_flight && slot->serial > s_submit_done && vkGetFenceStatus(s_dev, slot->fence) == VK_SUCCESS)
-            s_submit_done = slot->serial;
+        if (!slot->in_flight || slot->serial <= s_submit_done || sdl3vk_device_lost()) continue;
+        const VkResult vr = vkGetFenceStatus(s_dev, slot->fence);
+        if (vr != VK_NOT_READY && !ge_vk_failed(vr, "the GE's vkGetFenceStatus")) s_submit_done = slot->serial;
     }
 }
 
@@ -1796,7 +1845,7 @@ static VkResult s_selftest_submit_result = VK_SUCCESS;
 /* Start a fresh scoped command buffer. The selected slot cannot be reset until its fence
  * retires, which also protects every vertex-arena range previously submitted in it. */
 static int cmd_begin_fresh(void) {
-    if (s_cmd_failed) return 0;
+    if (s_cmd_failed || sdl3vk_device_lost()) return 0;
     SubmitSlot *slot = &s_submit[s_async_submit ? s_submit_cursor : 0];
     if (!cmd_wait_slot(slot, GEGPU_BOUNDARY_OTHER)) return 0;
     /* A synchronous boundary can retire earlier queue work without acquiring every
@@ -1822,8 +1871,10 @@ static int cmd_begin_fresh(void) {
  * and s_cmd_failed stops every later recording. It still takes the number it would have been
  * submitted under: objects retired behind it wait for that number (tex_evict_lru, tex_xs_retire). */
 static int cmd_abandon_recording(const char *what, VkResult vr) {
-    fprintf(stderr, "gegpu: %s failed: %d: the GE recording is dropped and no further GPU work is "
-            "recorded this run\n", what, (int)vr);
+    (void)ge_vk_failed(vr, what);
+    if (!sdl3vk_device_lost())
+        fprintf(stderr, "gegpu: %s failed: %d: the GE recording is dropped and no further GPU work is "
+                "recorded this run\n", what, (int)vr);
     s_cmd_slot = NULL;
     s_cmd = VK_NULL_HANDLE;
     s_cmd_failed = 1;
@@ -1834,6 +1885,7 @@ static int cmd_abandon_recording(const char *what, VkResult vr) {
 static int cmd_finish_submit(SrPerfGeReason reason, int defer) {
     SubmitSlot *slot = s_cmd_slot;
     if (!slot) return 0;
+    if (sdl3vk_device_lost()) return cmd_abandon_recording("vkQueueSubmit", VK_ERROR_DEVICE_LOST);
     ts_end(slot, reason);
     VkResult vr = vkEndCommandBuffer(s_cmd);
     if (vr != VK_SUCCESS) return cmd_abandon_recording("vkEndCommandBuffer", vr);
@@ -1841,14 +1893,16 @@ static int cmd_finish_submit(SrPerfGeReason reason, int defer) {
     si.commandBufferCount = 1; si.pCommandBuffers = &s_cmd;
     uint64_t submit_started = SDL_GetTicksNS();
     uint64_t perf_submit_started = sr_perf_now_ns();
+    sdl3vk_note_gpu_work(s_gpu_work_name[reason < SR_PERF_GE_REASON_COUNT ? reason : SR_PERF_GE_MIXED_DRAIN],
+                         slot->recorded_ops ? slot->recorded_ops : 1u);
 #ifdef SR_GPU_COHERENCE_SELFTEST
     if (s_selftest_submit_result != VK_SUCCESS) {
         vr = s_selftest_submit_result;
         s_selftest_submit_result = VK_SUCCESS;
     } else
 #endif
-    vr = vkQueueSubmit(s_queue, 1, &si, slot->fence);
-    if (vr != VK_SUCCESS) return cmd_abandon_recording("vkQueueSubmit", vr);
+    vr = GE_VK(LOSE_SUBMIT, vkQueueSubmit(s_queue, 1, &si, slot->fence));
+    if (vr != VK_SUCCESS) return cmd_abandon_recording("the GE's vkQueueSubmit", vr);
     if (perf_submit_started) sr_perf_vulkan_submit(perf_submit_started);
     replay_note_submit(reason, SDL_GetTicksNS() - submit_started);
     if (sr_perf_enabled) sr_perf_ge_submit(reason);
@@ -2194,17 +2248,24 @@ static int write_guest_fb(const uint32_t *src, uint32_t fba, uint32_t stride, ui
 /* Returns 1 when retired, 0 while still in flight, and -1 on a Vulkan error. */
 static int readback_finish(ReadbackSlot *r, int wait, int allow_commit) {
     if (!r->pending) return 1;
+    if (sdl3vk_device_lost()) {   /* its bytes are lost, and nothing is waited for */
+        r->pending = r->commit = 0;
+        r->target = NULL;
+        r->image = VK_NULL_HANDLE;
+        s_readback_commit_failures++;
+        return -1;
+    }
     uint64_t wait_started = wait ? sr_perf_now_ns() : 0;
     const uint64_t ace_from = wait && g_ace_on ? SDL_GetTicksNS() : 0u;
-    VkResult vr = wait ? vkWaitForFences(s_dev, 1, &r->fence, VK_TRUE, UINT64_MAX)
-                       : vkGetFenceStatus(s_dev, r->fence);
+    VkResult vr = wait ? GE_VK(LOSE_READBACK_WAIT, vkWaitForFences(s_dev, 1, &r->fence, VK_TRUE, UINT64_MAX))
+                       : GE_VK(LOSE_READBACK_POLL, READBACK_STATUS(r->fence));
     if (wait && g_ace_on) ace_note_gpu_wait(SDL_GetTicksNS() - ace_from);
     if (wait && wait_started) {
         sr_perf_vulkan_wait(wait_started, 1);
         sr_perf_ge_wait(wait_started, SR_PERF_GE_TARGET_READBACK_TRANSITION);
     }
     if (vr == VK_NOT_READY) return 0;
-    if (vr != VK_SUCCESS) {
+    if (ge_vk_failed(vr, "a picture readback's fence")) {
         fprintf(stderr, "gegpu: readback fence failed: %d\n", (int)vr);
         s_readback_commit_failures++;
         return -1;
@@ -2616,7 +2677,8 @@ static VkPipeline pipe_create(const PipeKey *k, int rmw) {
         if (cache != VK_NULL_HANDLE && cache == s_pcache) s_pcache_through++;   /* the handle the call took */
     }
     if (perf_started) sr_perf_vulkan_pipeline(perf_started);
-    if (r != VK_SUCCESS) fprintf(stderr, "gegpu: pipeline create failed: %d\n", (int)r);
+    if (ge_vk_failed(r, "vkCreateGraphicsPipelines"))
+        fprintf(stderr, "gegpu: pipeline create failed: %d\n", (int)r);
     if (s_cpu_profile) {
         cpu_profile_add(GEGPU_CPU_PIPELINE_CREATE, profile_started);
         if (r == VK_SUCCESS) s_cpu_profile_stats.pipeline_creations++;
@@ -4014,6 +4076,7 @@ static int target_prepare_present(Target *t) {
     }
 
     ReadbackSlot *r = readback_acquire();
+    if (sdl3vk_device_lost()) return 0;
     if (!r) {
         /* The ring being full is exceptional.  Preserve correctness with a scoped
          * target readback/transition instead of a device-wide drain. */
@@ -4041,7 +4104,9 @@ static int target_prepare_present(Target *t) {
     si.commandBufferCount = 1; si.pCommandBuffers = &r->cmd;
     uint64_t submit_started = SDL_GetTicksNS();
     uint64_t perf_submit_started = sr_perf_now_ns();
-    if (vkQueueSubmit(s_queue, 1, &si, r->fence) != VK_SUCCESS) {
+    sdl3vk_note_gpu_work("the shown picture's readback", 1u);
+    if (ge_vk_failed(GE_VK(LOSE_PRESENT_SUBMIT, vkQueueSubmit(s_queue, 1, &si, r->fence)),
+                     "the shown picture's vkQueueSubmit")) {
         t->layout = old_layout;
         return 0;
     }
@@ -10721,7 +10786,27 @@ static int vram_read_meets_depth(const DepthEnt *d, uint32_t addr, uint32_t byte
     return d->used && d->guest_dirty && depth_span_overlaps(d, addr, bytes);
 }
 
+/* A CPU access to VRAM needs pixels or depth only the lost device had (#5857). They are gone, so
+ * the access goes on with the bytes guest VRAM holds, and the game's next frame draws them anew. A
+ * refusal here would end the run (ge_vram_coherence_failure) before the graphics could be made
+ * again. Said once for each loss. */
+static int vram_access_after_loss(uint32_t addr, uint32_t bytes) {
+    static unsigned s_said_loss;
+    if (!sdl3vk_device_lost()) return 0;
+    if (s_said_loss != sdl3vk_device_losses()) {
+        s_said_loss = sdl3vk_device_losses();
+        fprintf(stderr, "gegpu: the game reached for a picture that was lost with the graphics device "
+                "(0x%08x, %u bytes); it gets what the PSP's own video memory holds\n", addr, bytes);
+    }
+    return 1;
+}
+
+static int hook_vram_read_current(uint32_t addr, uint32_t bytes);
 static int hook_vram_read(uint32_t addr, uint32_t bytes) {
+    return hook_vram_read_current(addr, bytes) || vram_access_after_loss(addr, bytes);
+}
+
+static int hook_vram_read_current(uint32_t addr, uint32_t bytes) {
     if (!s_ready || !bytes) return 1;
     uint64_t read0 = SR_PHYS(addr);
     uint64_t read1 = read0 + bytes;
@@ -10752,7 +10837,12 @@ static int hook_vram_read_quiet(uint32_t addr, uint32_t bytes) {
     return 1;
 }
 
+static int hook_vram_write_prepare_current(uint32_t addr, uint32_t bytes);
 static int hook_vram_write_prepare(uint32_t addr, uint32_t bytes) {
+    return hook_vram_write_prepare_current(addr, bytes) || vram_access_after_loss(addr, bytes);
+}
+
+static int hook_vram_write_prepare_current(uint32_t addr, uint32_t bytes) {
     if (!s_ready || !is_vram(addr)) return 1;
     if (s_nbatch && !submit_pending()) return 0;
     for (int i = 0; i < MAX_DEP; i++) {
@@ -12056,11 +12146,12 @@ int gegpu_init(void) {
     s_dev = VK_NULL_HANDLE;   /* set by the first step, once sdl3vk lends its device */
     s_twin_refusal = NK_TWIN_REFUSAL_NONE;
     s_twin_refusal_reported = 0;
+    s_twin_unavailable = 0;   /* another graphics card than before may have it (#5857) */
     if (gegpu_init_parts()) return 1;
     /* A failed init leaves nothing behind (the host falls back to the software renderer and
      * sdl3vk later destroys the device): what its steps made goes once the device is idle. */
     if (s_dev) {
-        (void)vkDeviceWaitIdle(s_dev);
+        if (!sdl3vk_device_lost()) (void)vkDeviceWaitIdle(s_dev);
         gegpu_release();
     }
     return 0;
@@ -12074,8 +12165,9 @@ void gegpu_shutdown(void) {
         (void)readback_finish(&s_readback[i], 1, 0);
     /* Presentation uses the same device but owns separate fences/semaphores. Shutdown is
      * a real resource-lifetime boundary, so retire all device work before destroying any
-     * object that a recorded command or descriptor can reference. */
-    (void)vkDeviceWaitIdle(s_dev);
+     * object that a recorded command or descriptor can reference. A lost device has none left. */
+    const int lost = sdl3vk_device_lost();
+    if (!lost) (void)vkDeviceWaitIdle(s_dev);
     stats_emit(1);
     {
         char failures[256];
@@ -12087,10 +12179,12 @@ void gegpu_shutdown(void) {
                         "while a picture was held stayed GE frames; %llu notes dropped\n",
                 s_cnt_movie_present_tex, s_cnt_movie_present_target, s_cnt_movie_tex, s_cnt_movie_present_ge,
                 (unsigned long long)sr_movie_dropped());
-    pcache_close(1);   /* the device is idle: every pipeline this run made is in the cache */
+    /* The device is idle: every pipeline this run made is in the cache. A lost device's cache is
+     * not kept, as the pipelines that lost it may be in it; the file stays as it was. */
+    pcache_close(!lost);
     if (s_ts_on) {
         /* The device is idle: the recordings still marked in flight have their times too. */
-        for (uint32_t i = 0; i < SUBMIT_FRAMES; i++)
+        for (uint32_t i = 0; i < SUBMIT_FRAMES && !lost; i++)
             if (s_submit[i].in_flight) ts_collect(&s_submit[i]);
         for (int i = 0; i < SR_PERF_GE_REASON_COUNT; i++) s_ts_total_ns[i] += s_ts_ns[i];
         ts_report(1);
@@ -12261,4 +12355,10 @@ static void gegpu_release(void) {
     s_snap_srcgen = 0;
     s_tsnap_src = NULL;
     s_cur = NULL;
+    s_nbatch = s_nwbatch = s_nverts = 0;
+    s_wing_dst = NULL;
+    s_tmpl_ok = 0;   /* the state template names a descriptor set and a pipeline */
+    s_flushgen++;
+    s_tex_cur = NULL;
+    s_tex_plain_set = VK_NULL_HANDLE;
 }
