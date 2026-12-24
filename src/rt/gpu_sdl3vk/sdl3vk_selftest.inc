@@ -2005,8 +2005,8 @@ static int sdl3vk_text_keys_selftest(void) {
     tkey_set(SDL_SCANCODE_RETURN, false);
     (void)mbtn_test_sample(&lx, &ly);
 
-    /* Real event pairs, through poll_input, with the OSK owning the keyboard. ENTER is
-     * the queue action the GUI dispatches as selecting the highlighted cell. */
+    /* Real event pairs, through poll_input, with the OSK owning the keyboard. A letter set to
+     * Cross types once per press and once per auto-repeat, and selects nothing (#5932). */
     sdl3vk_set_text_claim(SDL3VK_TEXT_OSK);
     for (int remap = 0; remap <= 1; remap++) {
         if (remap) s_input_profile.psp_keys[NK_PSP_BTN_CROSS].primary = SDL_SCANCODE_V;
@@ -2019,25 +2019,26 @@ static int sdl3vk_text_keys_selftest(void) {
         seen = mbtn_test_sample(&lx, &ly);
         int n = sdl3vk_take_key_events(kev, 8);
         TKEY_CHECK(seen == 0, "%s Cross reached the guest (0x%x)", letter, seen);
-        TKEY_CHECK(n == 1 && kev[0].key == SDL3VK_KEY_ENTER,
-                   "%s Cross: expected one select and no text, got %d event(s), first %d",
+        TKEY_CHECK(n == 1 && kev[0].key == SDL3VK_KEY_TEXT && kev[0].codepoint == (uint32_t)letter[0],
+                   "%s Cross: expected its letter and no select, got %d event(s), first %d",
                    letter, n, n > 0 ? kev[0].key : -1);
 
         tkey_event(sc, key, SDL_KMOD_LSHIFT, true, true);
         tkey_text(remap ? "V" : "X");
         seen = mbtn_test_sample(&lx, &ly);
         n = sdl3vk_take_key_events(kev, 8);
-        TKEY_CHECK(seen == 0 && n == 0, "%s Cross repeat: guest=0x%x, queued %d event(s)",
+        TKEY_CHECK(seen == 0 && n == 1 && kev[0].key == SDL3VK_KEY_TEXT &&
+                       kev[0].codepoint == (remap ? 'V' : 'X'), "%s Cross repeat: guest=0x%x, queued %d event(s)",
                    letter, seen, n);
         tkey_event(sc, key, SDL_KMOD_NONE, false, false);
     }
     {
         static const struct { SDL_Scancode sc; SDL_Keycode key; const char *text; int want; } pad[] = {
-            { SDL_SCANCODE_Q,      SDLK_Q,      "q", SDL3VK_KEY_CASE },
-            { SDL_SCANCODE_Z,      SDLK_Z,      "z", SDL3VK_KEY_ESCAPE },
-            { SDL_SCANCODE_RETURN, SDLK_RETURN, NULL, SDL3VK_KEY_TAB },
+            { SDL_SCANCODE_Q,      SDLK_Q,      "q", SDL3VK_KEY_TEXT },
+            { SDL_SCANCODE_Z,      SDLK_Z,      "z", SDL3VK_KEY_TEXT },
+            { SDL_SCANCODE_RETURN, SDLK_RETURN, NULL, SDL3VK_KEY_ENTER },
             { SDL_SCANCODE_UP,     SDLK_UP,     NULL, SDL3VK_KEY_UP },
-            { SDL_SCANCODE_A,      SDLK_A,      "a", SDL3VK_KEY_NONE },  /* Square has no OSK action */
+            { SDL_SCANCODE_A,      SDLK_A,      "a", SDL3VK_KEY_TEXT },
         };
         for (size_t i = 0; i < sizeof pad / sizeof pad[0]; i++) {
             Sdl3VkKeyEvent kev[8];
@@ -2046,7 +2047,7 @@ static int sdl3vk_text_keys_selftest(void) {
             tkey_event(pad[i].sc, pad[i].key, SDL_KMOD_NONE, false, false);
             seen = mbtn_test_sample(&lx, &ly);
             const int n = sdl3vk_take_key_events(kev, 8);
-            TKEY_CHECK(seen == 0 && (pad[i].want ? n == 1 && kev[0].key == pad[i].want : n == 0),
+            TKEY_CHECK(seen == 0 && n == 1 && kev[0].key == pad[i].want,
                        "bound key %d: guest=0x%x, queued %d event(s), first %d, expected %d",
                        pad[i].sc, seen, n, n > 0 ? kev[0].key : -1, pad[i].want);
         }
@@ -2083,7 +2084,7 @@ static int sdl3vk_text_keys_selftest(void) {
     nk_input_profile_init_default(&s_input_profile);
     {
         const SDL_Keymod sh = SDL_KMOD_LSHIFT;
-        const TkeyWant select[] = { { SDL3VK_KEY_ENTER, 0 } };
+        const TkeyWant typed_x[] = { { SDL3VK_KEY_TEXT, 'x' } };
         /* Android soft keyboard: SDLInputConnection.updateText sends each ASCII character as a
          * made-up key-down and key-up (SDL_SendKeyboardUnicodeKey, raw 0; Shift around a
          * capital), then the whole string as one text (nativeCommitText). One commit "zx",
@@ -2139,7 +2140,7 @@ static int sdl3vk_text_keys_selftest(void) {
         tkey_text("x");
         tkey_raw_event(SDL_SCANCODE_X, SDLK_X, SDL_KMOD_NONE, false, false, 0x2D);
         (void)mbtn_test_sample(&lx, &ly);
-        TKEY_CHECK(tkey_queued("windows (key-down, text, key-up)", select, 1), "see above");
+        TKEY_CHECK(tkey_queued("windows (key-down, text, key-up)", typed_x, 1), "see above");
         /* X11 without an input method: one X11_HandleKeyEvent sends the key-down (raw: the X
          * keycode) and its text; the key-up comes later. */
         tkey_raw_event(SDL_SCANCODE_X, SDLK_X, SDL_KMOD_NONE, true, false, 53);
@@ -2147,13 +2148,12 @@ static int sdl3vk_text_keys_selftest(void) {
         (void)mbtn_test_sample(&lx, &ly);
         tkey_raw_event(SDL_SCANCODE_X, SDLK_X, SDL_KMOD_NONE, false, false, 53);
         (void)mbtn_test_sample(&lx, &ly);
-        TKEY_CHECK(tkey_queued("x11 without an input method (key-down and text, key-up later)", select, 1),
+        TKEY_CHECK(tkey_queued("x11 without an input method (key-down and text, key-up later)", typed_x, 1),
                    "see above");
         /* X11 with an input method: a key it takes sends no key-down (X11_XFilterEvent); its
          * commit comes as text alone, which types. */
         tkey_text("x");
         (void)mbtn_test_sample(&lx, &ly);
-        const TkeyWant typed_x[] = { { SDL3VK_KEY_TEXT, 'x' } };
         TKEY_CHECK(tkey_queued("x11 with an input method (text alone)", typed_x, 1), "see above");
 
         /* Android hardware keyboard: SDLActivity.handleKeyEvent sends the key-down (raw: the
@@ -2167,50 +2167,36 @@ static int sdl3vk_text_keys_selftest(void) {
             tkey_text("x");
             tkey_raw_event(SDL_SCANCODE_X, SDLK_X, SDL_KMOD_NONE, false, false, 52);
             seen = mbtn_test_sample(&lx, &ly);
-            TKEY_CHECK(tkey_queued(seq, select, 1) && seen == 0, "%s: guest 0x%x", seq, seen);
+            TKEY_CHECK(tkey_queued(seq, typed_x, 1) && seen == 0, "%s: guest 0x%x", seq, seen);
         }
 
-        /* The drop's bounds: a different character after the key types; a text after its key-up
-         * types; the same character committed later with no key types. */
-        tkey_raw_event(SDL_SCANCODE_X, SDLK_X, SDL_KMOD_NONE, true, false, 52);
-        tkey_text("y");
-        tkey_raw_event(SDL_SCANCODE_X, SDLK_X, SDL_KMOD_NONE, false, false, 52);
-        tkey_text("x");
-        tkey_raw_event(SDL_SCANCODE_X, SDLK_X, SDL_KMOD_NONE, true, false, 52);
-        tkey_raw_event(SDL_SCANCODE_X, SDLK_X, SDL_KMOD_NONE, false, false, 52);
-        tkey_text("x");
-        (void)mbtn_test_sample(&lx, &ly);
-        const TkeyWant bounds[] = { { SDL3VK_KEY_ENTER, 0 }, { SDL3VK_KEY_TEXT, 'y' }, { SDL3VK_KEY_TEXT, 'x' },
-                                    { SDL3VK_KEY_ENTER, 0 }, { SDL3VK_KEY_TEXT, 'x' } };
-        TKEY_CHECK(tkey_queued("drop bounds (other character; text after the key-up)", bounds, 5), "see above");
-
-        /* A dead key bound in the profile (here the grave key as Cross): it acts on its
-         * key-down; the character it composes with the next key types. */
+        /* A dead key bound in the profile (here the grave key as Cross) presses nothing;
+         * the character it composes with the next key types. Some platforms give it no key code. */
         s_input_profile.psp_keys[NK_PSP_BTN_CROSS].secondary = SDL_SCANCODE_GRAVE;
-        tkey_raw_event(SDL_SCANCODE_GRAVE, SDLK_GRAVE, SDL_KMOD_NONE, true, false, 0x29);
-        tkey_raw_event(SDL_SCANCODE_GRAVE, SDLK_GRAVE, SDL_KMOD_NONE, false, false, 0x29);
+        tkey_raw_event(SDL_SCANCODE_GRAVE, SDLK_UNKNOWN, SDL_KMOD_NONE, true, false, 0x29);
+        tkey_raw_event(SDL_SCANCODE_GRAVE, SDLK_UNKNOWN, SDL_KMOD_NONE, false, false, 0x29);
         tkey_raw_event(SDL_SCANCODE_E, SDLK_E, SDL_KMOD_NONE, true, false, 0x12);
         tkey_text("\xC3\xA8");
         tkey_raw_event(SDL_SCANCODE_E, SDLK_E, SDL_KMOD_NONE, false, false, 0x12);
         (void)mbtn_test_sample(&lx, &ly);
-        const TkeyWant dead[] = { { SDL3VK_KEY_ENTER, 0 }, { SDL3VK_KEY_TEXT, 0xE8u } };
-        TKEY_CHECK(tkey_queued("dead key bound (key-down, key-up, no text)", dead, 2), "see above");
-        /* The same dead key held while the next key composes the accent alone (space): that
-         * key's key-down ends the drop, so its "`" types. */
+        const TkeyWant dead[] = { { SDL3VK_KEY_TEXT, 0xE8u } };
+        TKEY_CHECK(tkey_queued("dead key bound (key-down, key-up, no text)", dead, 1), "see above");
+        /* The same dead key held while the next key composes the accent alone (space). */
         tkey_raw_event(SDL_SCANCODE_GRAVE, SDLK_GRAVE, SDL_KMOD_NONE, true, false, 0x29);
         tkey_raw_event(SDL_SCANCODE_SPACE, SDLK_SPACE, SDL_KMOD_NONE, true, false, 0x39);
         tkey_text("`");
         tkey_raw_event(SDL_SCANCODE_SPACE, SDLK_SPACE, SDL_KMOD_NONE, false, false, 0x39);
         tkey_raw_event(SDL_SCANCODE_GRAVE, SDLK_GRAVE, SDL_KMOD_NONE, false, false, 0x29);
         (void)mbtn_test_sample(&lx, &ly);
-        const TkeyWant dead_held[] = { { SDL3VK_KEY_ENTER, 0 }, { SDL3VK_KEY_TEXT, '`' } };
-        TKEY_CHECK(tkey_queued("dead key bound and held (key-down, next key's key-down, text)", dead_held, 2),
+        const TkeyWant dead_held[] = { { SDL3VK_KEY_TEXT, '`' } };
+        TKEY_CHECK(tkey_queued("dead key bound and held (key-down, next key's key-down, text)", dead_held, 1),
                    "see above");
         nk_input_profile_init_default(&s_input_profile);
 
         /* A profile binding keypad 2 as Cross (raw: the Windows scan code 0x50). With NumLock on
          * the platform types "2" (WM_CHAR, XLookupString, commitText), 0, 1 or 3 polls after the
-         * key-down: it selects and the 2 is not typed. */
+         * key-down: it types and selects nothing. */
+        const TkeyWant kp_two[] = { { SDL3VK_KEY_TEXT, '2' } };
         s_input_profile.psp_keys[NK_PSP_BTN_CROSS].secondary = SDL_SCANCODE_KP_2;
         for (int gap = 0; gap <= 3; gap += gap ? 2 : 1) {
             char seq[80];
@@ -2220,15 +2206,15 @@ static int sdl3vk_text_keys_selftest(void) {
             tkey_text("2");
             tkey_raw_event(SDL_SCANCODE_KP_2, SDLK_KP_2, SDL_KMOD_NUM, false, false, 0x50);
             (void)mbtn_test_sample(&lx, &ly);
-            TKEY_CHECK(tkey_queued(seq, select, 1), "see above");
+            TKEY_CHECK(tkey_queued(seq, kp_two, 1), "see above");
         }
-        /* NumLock off: keypad 2 is Down and types nothing, so nothing is armed, and a 2 that
+        /* NumLock off: keypad 2 types nothing, so it keeps its button, and a 2 that
          * then arrives (an input method's commit, before the key is let go) types. */
         tkey_raw_event(SDL_SCANCODE_KP_2, SDLK_KP_2, SDL_KMOD_NONE, true, false, 0x50);
         tkey_text("2");
         tkey_raw_event(SDL_SCANCODE_KP_2, SDLK_KP_2, SDL_KMOD_NONE, false, false, 0x50);
         (void)mbtn_test_sample(&lx, &ly);
-        const TkeyWant kp_off[] = { { SDL3VK_KEY_ENTER, 0 }, { SDL3VK_KEY_TEXT, '2' } };
+        const TkeyWant kp_off[] = { { SDL3VK_KEY_SELECT, 0 }, { SDL3VK_KEY_TEXT, '2' } };
         TKEY_CHECK(tkey_queued("keypad 2 bound, NumLock off (acts, a later 2 types)", kp_off, 2), "see above");
         /* An unbound keypad digit still types. */
         tkey_raw_event(SDL_SCANCODE_KP_5, SDLK_KP_5, SDL_KMOD_NUM, true, false, 0x4C);
@@ -2239,7 +2225,7 @@ static int sdl3vk_text_keys_selftest(void) {
         TKEY_CHECK(tkey_queued("keypad 5 unbound, NumLock on (types)", kp_unbound, 1), "see above");
 
         /* The keypad operators type their signs with or without NumLock. A Cross binding
-         * selects the highlighted cell once without typing the sign, even across polls. */
+         * types the sign once and selects nothing, even across polls. */
         static const struct { SDL_Scancode sc; SDL_Keycode key; const char *text; } kp_ops[] = {
             { SDL_SCANCODE_KP_DIVIDE,   SDLK_KP_DIVIDE,   "/" },
             { SDL_SCANCODE_KP_MULTIPLY, SDLK_KP_MULTIPLY, "*" },
@@ -2259,14 +2245,156 @@ static int sdl3vk_text_keys_selftest(void) {
                     tkey_text(kp_ops[op].text);
                     tkey_event(kp_ops[op].sc, kp_ops[op].key, mod, false, false);
                     (void)mbtn_test_sample(&lx, &ly);
-                    TKEY_CHECK(tkey_queued(seq, select, 1), "see above");
+                    const TkeyWant sign[] = { { SDL3VK_KEY_TEXT, (uint32_t)kp_ops[op].text[0] } };
+                    TKEY_CHECK(tkey_queued(seq, sign, 1), "see above");
                 }
             }
         }
         nk_input_profile_init_default(&s_input_profile);
 
-        /* A Windows input method composing: the editing keys still edit and a bound key does
-         * not act. (X11's XIM sends no key-down for a key it takes.) */
+        /* A whole name, Shift and Space included, types as it is spelled under the standard
+         * controls, and under a profile that sets its letters, Space and both Shift keys to the
+         * buttons that would select, cancel and finish (#5932). */
+        for (int profile = 0; profile <= 1; profile++) {
+            static const struct { SDL_Scancode sc; SDL_Keycode key; const char *text; } name[] = {
+                { SDL_SCANCODE_Z, SDLK_Z, "Z" }, { SDL_SCANCODE_A, SDLK_A, "a" },
+                { SDL_SCANCODE_X, SDLK_X, "x" }, { SDL_SCANCODE_SPACE, SDLK_SPACE, " " },
+                { SDL_SCANCODE_W, SDLK_W, "w" }, { SDL_SCANCODE_A, SDLK_A, "a" },
+                { SDL_SCANCODE_S, SDLK_S, "s" },
+            };
+            TkeyWant want[7];
+            if (profile) {
+                s_input_profile.psp_keys[NK_PSP_BTN_CROSS].primary = SDL_SCANCODE_A;
+                s_input_profile.psp_keys[NK_PSP_BTN_CROSS].secondary = SDL_SCANCODE_RSHIFT;
+                s_input_profile.psp_keys[NK_PSP_BTN_CIRCLE].primary = SDL_SCANCODE_LSHIFT;
+                s_input_profile.psp_keys[NK_PSP_BTN_CIRCLE].secondary = SDL_SCANCODE_S;
+                s_input_profile.psp_keys[NK_PSP_BTN_START].primary = SDL_SCANCODE_SPACE;
+                s_input_profile.psp_keys[NK_PSP_BTN_START].secondary = SDL_SCANCODE_CAPSLOCK;
+            }
+            for (size_t i = 0; i < 7; i++) {
+                const SDL_Keymod mod = i == 0 ? sh : SDL_KMOD_NONE;
+                if (i == 0) {
+                    tkey_event(SDL_SCANCODE_LSHIFT, SDLK_LSHIFT, sh, true, false);
+                    tkey_event(SDL_SCANCODE_RSHIFT, SDLK_RSHIFT, SDL_KMOD_SHIFT, true, false);
+                    tkey_event(SDL_SCANCODE_CAPSLOCK, SDLK_CAPSLOCK, SDL_KMOD_SHIFT, true, false);
+                }
+                tkey_event(name[i].sc, name[i].key, mod, true, false);
+                tkey_text(name[i].text);
+                tkey_event(name[i].sc, name[i].key, mod, false, false);
+                if (i == 0) {
+                    tkey_event(SDL_SCANCODE_CAPSLOCK, SDLK_CAPSLOCK, SDL_KMOD_SHIFT, false, false);
+                    tkey_event(SDL_SCANCODE_RSHIFT, SDLK_RSHIFT, sh, false, false);
+                    tkey_event(SDL_SCANCODE_LSHIFT, SDLK_LSHIFT, SDL_KMOD_NONE, false, false);
+                }
+                want[i] = (TkeyWant){ SDL3VK_KEY_TEXT, (uint32_t)name[i].text[0] };
+            }
+            seen = mbtn_test_sample(&lx, &ly);
+            TKEY_CHECK(tkey_queued(profile ? "Zax was, other controls" : "Zax was, standard controls", want, 7) &&
+                           seen == 0, "the name did not type as spelled (guest 0x%x)", seen);
+            nk_input_profile_init_default(&s_input_profile);
+        }
+
+        /* The editing keys keep their meaning whatever button they are set to. */
+        {
+            static const struct { SDL_Scancode sc; SDL_Keycode key; int want; } edits[] = {
+                { SDL_SCANCODE_UP, SDLK_UP, SDL3VK_KEY_UP },
+                { SDL_SCANCODE_DOWN, SDLK_DOWN, SDL3VK_KEY_DOWN },
+                { SDL_SCANCODE_LEFT, SDLK_LEFT, SDL3VK_KEY_LEFT },
+                { SDL_SCANCODE_RIGHT, SDLK_RIGHT, SDL3VK_KEY_RIGHT },
+                { SDL_SCANCODE_HOME, SDLK_HOME, SDL3VK_KEY_HOME },
+                { SDL_SCANCODE_END, SDLK_END, SDL3VK_KEY_END },
+                { SDL_SCANCODE_BACKSPACE, SDLK_BACKSPACE, SDL3VK_KEY_BACKSPACE },
+                { SDL_SCANCODE_DELETE, SDLK_DELETE, SDL3VK_KEY_BACKSPACE },
+                { SDL_SCANCODE_RETURN, SDLK_RETURN, SDL3VK_KEY_ENTER },
+                { SDL_SCANCODE_KP_ENTER, SDLK_KP_ENTER, SDL3VK_KEY_ENTER },
+                { SDL_SCANCODE_ESCAPE, SDLK_ESCAPE, SDL3VK_KEY_ESCAPE },
+                { SDL_SCANCODE_TAB, SDLK_TAB, SDL3VK_KEY_TAB },
+            };
+            static const int buttons[] = { NK_PSP_BTN_CIRCLE, NK_PSP_BTN_LTRIGGER };
+            for (size_t b = 0; b < 2; b++)
+                for (size_t i = 0; i < sizeof edits / sizeof edits[0]; i++) {
+                    nk_input_profile_init_default(&s_input_profile);
+                    for (int k = 0; k < NK_PSP_BTN_COUNT; k++)
+                        if (s_input_profile.psp_keys[k].primary == (int)edits[i].sc)
+                            s_input_profile.psp_keys[k].primary = NK_HOST_KEY_NONE;
+                    s_input_profile.psp_keys[buttons[b]].primary = edits[i].sc;
+                    tkey_event(edits[i].sc, edits[i].key, SDL_KMOD_NONE, true, false);
+                    tkey_event(edits[i].sc, edits[i].key, SDL_KMOD_NONE, false, false);
+                    (void)mbtn_test_sample(&lx, &ly);
+                    const TkeyWant want[] = { { edits[i].want, 0 } };
+                    TKEY_CHECK(tkey_queued("editing key set to a button", want, 1), "key %d", edits[i].sc);
+                }
+        }
+
+        /* A key that types nothing presses its button. Shift and a keypad digit without NumLock
+         * press none that ends the entry. */
+        {
+            static const struct { int button; SDL_Scancode sc; SDL_Keycode key; int want; } plain[] = {
+                { NK_PSP_BTN_CROSS, SDL_SCANCODE_F5, SDLK_F5, SDL3VK_KEY_SELECT },
+                { NK_PSP_BTN_CIRCLE, SDL_SCANCODE_F5, SDLK_F5, SDL3VK_KEY_ESCAPE },
+                { NK_PSP_BTN_START, SDL_SCANCODE_F5, SDLK_F5, SDL3VK_KEY_TAB },
+                { NK_PSP_BTN_SQUARE, SDL_SCANCODE_F5, SDLK_F5, SDL3VK_KEY_NONE },
+                { NK_PSP_BTN_LTRIGGER, SDL_SCANCODE_LSHIFT, SDLK_LSHIFT, SDL3VK_KEY_CASE },
+                { NK_PSP_BTN_CROSS, SDL_SCANCODE_LSHIFT, SDLK_LSHIFT, SDL3VK_KEY_NONE },
+                { NK_PSP_BTN_CIRCLE, SDL_SCANCODE_LSHIFT, SDLK_LSHIFT, SDL3VK_KEY_NONE },
+                { NK_PSP_BTN_LEFT, SDL_SCANCODE_KP_4, SDLK_KP_4, SDL3VK_KEY_LEFT },
+                { NK_PSP_BTN_CIRCLE, SDL_SCANCODE_KP_4, SDLK_KP_4, SDL3VK_KEY_NONE },
+                { NK_PSP_BTN_START, SDL_SCANCODE_KP_4, SDLK_KP_4, SDL3VK_KEY_NONE },
+            };
+            for (size_t i = 0; i < sizeof plain / sizeof plain[0]; i++) {
+                nk_input_profile_init_default(&s_input_profile);
+                s_input_profile.psp_keys[NK_PSP_BTN_SELECT].primary = NK_HOST_KEY_NONE;
+                s_input_profile.psp_keys[plain[i].button].secondary = plain[i].sc;
+                tkey_event(plain[i].sc, plain[i].key, SDL_KMOD_NONE, true, false);
+                tkey_event(plain[i].sc, plain[i].key, SDL_KMOD_NONE, false, false);
+                (void)mbtn_test_sample(&lx, &ly);
+                const TkeyWant want[] = { { plain[i].want, 0 } };
+                TKEY_CHECK(tkey_queued("key that types nothing", want, plain[i].want != SDL3VK_KEY_NONE),
+                           "case %u", (unsigned)i);
+            }
+            nk_input_profile_init_default(&s_input_profile);
+        }
+
+        /* Keys held for the game as the keyboard opens: their auto-repeat neither types nor
+         * moves, also when its text comes some polls later. Another key types at once, and the
+         * held one does when it is pressed anew. Still held as the keyboard closes, it is no
+         * button of the game's. */
+        sdl3vk_set_text_claim(SDL3VK_TEXT_NONE);
+        tkey_event(SDL_SCANCODE_X, SDLK_X, SDL_KMOD_NONE, true, false);
+        tkey_event(SDL_SCANCODE_DOWN, SDLK_DOWN, SDL_KMOD_NONE, true, false);
+        (void)mbtn_test_sample(&lx, &ly);
+        sdl3vk_set_text_claim(SDL3VK_TEXT_OSK);
+        for (int gap = 0; gap <= 1; gap++) {
+            tkey_event(SDL_SCANCODE_X, SDLK_X, SDL_KMOD_NONE, true, true);
+            if (gap) (void)mbtn_test_sample(&lx, &ly);
+            tkey_text("x");
+            tkey_event(SDL_SCANCODE_DOWN, SDLK_DOWN, SDL_KMOD_NONE, true, true);
+        }
+        seen = mbtn_test_sample(&lx, &ly);
+        TKEY_CHECK(tkey_queued("keys held as the keyboard opened", NULL, 0) && seen == 0, "guest 0x%x", seen);
+        tkey_event(SDL_SCANCODE_X, SDLK_X, SDL_KMOD_NONE, true, true);
+        tkey_event(SDL_SCANCODE_B, SDLK_B, SDL_KMOD_NONE, true, false);
+        tkey_text("b");
+        tkey_event(SDL_SCANCODE_B, SDLK_B, SDL_KMOD_NONE, false, false);
+        tkey_event(SDL_SCANCODE_X, SDLK_X, SDL_KMOD_NONE, false, false);
+        tkey_event(SDL_SCANCODE_X, SDLK_X, SDL_KMOD_NONE, true, false);
+        tkey_text("x");
+        tkey_event(SDL_SCANCODE_X, SDLK_X, SDL_KMOD_NONE, true, true);
+        tkey_text("x");
+        (void)mbtn_test_sample(&lx, &ly);
+        const TkeyWant anew[] = { { SDL3VK_KEY_TEXT, 'b' }, { SDL3VK_KEY_TEXT, 'x' }, { SDL3VK_KEY_TEXT, 'x' } };
+        TKEY_CHECK(tkey_queued("another key, then the held key anew", anew, 3), "see above");
+        sdl3vk_set_text_claim(SDL3VK_TEXT_NONE);
+        tkey_event(SDL_SCANCODE_X, SDLK_X, SDL_KMOD_NONE, true, true);
+        seen = mbtn_test_sample(&lx, &ly);
+        TKEY_CHECK(seen == 0, "keys held as the keyboard closed reached the game (0x%x)", seen);
+        tkey_event(SDL_SCANCODE_X, SDLK_X, SDL_KMOD_NONE, false, false);
+        tkey_event(SDL_SCANCODE_DOWN, SDLK_DOWN, SDL_KMOD_NONE, false, false);
+        (void)mbtn_test_sample(&lx, &ly);
+        sdl3vk_set_text_claim(SDL3VK_TEXT_OSK);
+
+        /* A Windows input method composing: Backspace still edits, a bound key does not act, and
+         * Esc, Enter and Tab do not end the entry. (X11's XIM sends no key-down for a key it takes.) */
         SDL_Event edit = { .edit = { .type = SDL_EVENT_TEXT_EDITING, .text = "k" } };
         SDL_PushEvent(&edit);
         tkey_mod_event(SDL_SCANCODE_BACKSPACE, SDLK_BACKSPACE, SDL_KMOD_NONE, true);
@@ -2274,11 +2402,13 @@ static int sdl3vk_text_keys_selftest(void) {
         tkey_set(SDL_SCANCODE_X, true); tkey_set(SDL_SCANCODE_X, false);
         tkey_mod_event(SDL_SCANCODE_ESCAPE, SDLK_ESCAPE, SDL_KMOD_NONE, true);
         tkey_mod_event(SDL_SCANCODE_ESCAPE, SDLK_ESCAPE, SDL_KMOD_NONE, false);
+        tkey_mod_event(SDL_SCANCODE_RETURN, SDLK_RETURN, SDL_KMOD_NONE, true);
+        tkey_mod_event(SDL_SCANCODE_RETURN, SDLK_RETURN, SDL_KMOD_NONE, false);
         edit.edit.text = "";
         SDL_PushEvent(&edit);
         (void)mbtn_test_sample(&lx, &ly);
-        const TkeyWant composing[] = { { SDL3VK_KEY_BACKSPACE, 0 }, { SDL3VK_KEY_ESCAPE, 0 } };
-        TKEY_CHECK(tkey_queued("ime composing (editing keys during a composition)", composing, 2), "see above");
+        const TkeyWant composing[] = { { SDL3VK_KEY_BACKSPACE, 0 } };
+        TKEY_CHECK(tkey_queued("ime composing (editing keys during a composition)", composing, 1), "see above");
 
         /* X11 AltGr (SDL_KMOD_MODE), as Windows' Ctrl+Alt: the AltGr character types. */
         tkey_mod_event(SDL_SCANCODE_Q, SDLK_Q, SDL_KMOD_MODE, true);
@@ -2329,7 +2459,7 @@ static int sdl3vk_text_keys_selftest(void) {
         }
     }
 
-    /* Enter (#4003): a physical keyboard's Enter types the highlighted key (ENTER), as before;
+    /* Enter (#4003): a physical keyboard's Enter stays ENTER, which the keyboard judges;
      * while the system screen keyboard is shown (Android's soft keyboard, which sends its Enter
      * or Done as SDLK_RETURN), Enter and keypad Enter finish the field (DONE). Its HIDDEN event
      * gives the physical meaning back. Through the real poll, with SDL's own keyboard events. */

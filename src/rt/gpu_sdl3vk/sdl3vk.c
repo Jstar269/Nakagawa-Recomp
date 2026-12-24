@@ -2582,10 +2582,11 @@ static int screen_keyboard_shown(void) {
 }
 
 /* The editing keys the keyboard uses. Auto-repeat is kept for the movement and backspace
- * keys, as on a real keyboard. An unbound physical Enter types the highlighted key,
- * as Cross does; the system screen keyboard's Enter (Android's soft keyboard
- * sends its Enter or Done as SDLK_RETURN) is that keyboard's "finished", so it is DONE (#4003):
- * a touch-only player has no other way to answer, and the grid's own OK row is under it. */
+ * keys, as on a real keyboard. The text has no caret, so Delete is Backspace. The on-screen
+ * keyboard decides what a physical Enter does (osk_overlay.h); the system screen keyboard's Enter
+ * (Android's soft keyboard sends its Enter or Done as SDLK_RETURN) is that keyboard's "finished",
+ * so it is DONE (#4003): a touch-only player has no other way to answer, and the grid's own OK
+ * row is under it. */
 static int text_entry_key(SDL_Keycode k, int screen_keyboard, int *repeats) {
     *repeats = 0;
     switch (k) {
@@ -2593,7 +2594,10 @@ static int text_entry_key(SDL_Keycode k, int screen_keyboard, int *repeats) {
     case SDLK_DOWN:      *repeats = 1; return SDL3VK_KEY_DOWN;
     case SDLK_LEFT:      *repeats = 1; return SDL3VK_KEY_LEFT;
     case SDLK_RIGHT:     *repeats = 1; return SDL3VK_KEY_RIGHT;
-    case SDLK_BACKSPACE: *repeats = 1; return SDL3VK_KEY_BACKSPACE;
+    case SDLK_HOME:      return SDL3VK_KEY_HOME;
+    case SDLK_END:       return SDL3VK_KEY_END;
+    case SDLK_BACKSPACE:
+    case SDLK_DELETE:    *repeats = 1; return SDL3VK_KEY_BACKSPACE;
     case SDLK_RETURN:
     case SDLK_KP_ENTER:  return screen_keyboard ? SDL3VK_KEY_DONE : SDL3VK_KEY_ENTER;
     case SDLK_ESCAPE:    return SDL3VK_KEY_ESCAPE;
@@ -2649,14 +2653,14 @@ static uint32_t keyboard_button(SDL_Scancode sc) {
     return sdl3vk_map_key(prof, (int)sc);
 }
 
-/* Match the OSK's pad actions. A bound button with no OSK action still owns its key. */
+/* Match the OSK's pad actions. */
 static void queue_osk_buttons(uint32_t buttons, bool repeat) {
     static const struct { uint32_t bit; int key; bool repeats; } map[] = {
         { NK_PSP_BTN_UP_BIT,       SDL3VK_KEY_UP,     true },
         { NK_PSP_BTN_DOWN_BIT,     SDL3VK_KEY_DOWN,   true },
         { NK_PSP_BTN_LEFT_BIT,     SDL3VK_KEY_LEFT,   true },
         { NK_PSP_BTN_RIGHT_BIT,    SDL3VK_KEY_RIGHT,  true },
-        { NK_PSP_BTN_CROSS_BIT,    SDL3VK_KEY_ENTER,  false },
+        { NK_PSP_BTN_CROSS_BIT,    SDL3VK_KEY_SELECT, false },
         { NK_PSP_BTN_CIRCLE_BIT,   SDL3VK_KEY_ESCAPE, false },
         { NK_PSP_BTN_START_BIT,    SDL3VK_KEY_TAB,    false },
         { NK_PSP_BTN_LTRIGGER_BIT, SDL3VK_KEY_CASE,   false },
@@ -2668,66 +2672,85 @@ static void queue_osk_buttons(uint32_t buttons, bool repeat) {
     }
 }
 
-/* The character a bound key types under the current layout and modifiers, or 0 when it types
- * none or its text is not known. The keypad keys have keycodes of their own: its operators
- * type their sign; its digits and point type only with NumLock on, and with Shift held as well
- * the platform may turn them into the navigation keys, so their text is not known then. The
- * point is armed as '.', so a layout whose keypad point types ',' still types it. */
-static uint32_t osk_key_echo(const SDL_KeyboardEvent *key) {
-    const SDL_Keycode ch = SDL_GetKeyFromScancode(key->scancode, key->mod, false);
-    switch (ch) {
-    case SDLK_KP_DIVIDE:   return '/';
-    case SDLK_KP_MULTIPLY: return '*';
-    case SDLK_KP_MINUS:    return '-';
-    case SDLK_KP_PLUS:     return '+';
-    default: break;
-    }
-    if (ch >= SDLK_KP_1 && ch <= SDLK_KP_PERIOD) {
-        if ((key->mod & (SDL_KMOD_NUM | SDL_KMOD_SHIFT)) != SDL_KMOD_NUM) return 0;
-        return ch == SDLK_KP_PERIOD ? '.' : ch == SDLK_KP_0 ? '0' : '1' + (uint32_t)(ch - SDLK_KP_1);
-    }
-    return ch >= 0x20 && ch != 0x7F && ch <= 0x10FFFF ? ch : 0;
+/* Whether a key is one that types a letter, a digit or a sign, so that its text event says what it
+ * does. The writing block counts by its place: a dead key, and a key whose character needs AltGr,
+ * may have no printable key code. The keypad's digits and point type with Num Lock on; with Shift
+ * the platform decides (X11 swaps the two meanings), so they are left to their text then too. */
+static bool osk_key_types(const SDL_KeyboardEvent *key) {
+    const SDL_Scancode sc = key->scancode;
+    if (sc >= SDL_SCANCODE_KP_1 && sc <= SDL_SCANCODE_KP_PERIOD)
+        return (key->mod & (SDL_KMOD_NUM | SDL_KMOD_SHIFT)) != 0;
+    return (sc >= SDL_SCANCODE_A && sc <= SDL_SCANCODE_0) ||
+           (sc >= SDL_SCANCODE_SPACE && sc <= SDL_SCANCODE_SLASH) ||
+           (sc >= SDL_SCANCODE_KP_DIVIDE && sc <= SDL_SCANCODE_KP_PLUS) ||
+           sc == SDL_SCANCODE_NONUSBACKSLASH || sc == SDL_SCANCODE_INTERNATIONAL1 ||
+           sc == SDL_SCANCODE_INTERNATIONAL3 || sc == SDL_SCANCODE_KP_EQUALS ||
+           sc == SDL_SCANCODE_KP_COMMA ||
+           (key->key >= 0x20 && key->key != SDLK_DELETE && key->key <= 0x10FFFF);
+}
+
+/* The buttons a key that types nothing may press. Shift and the lock keys are pressed on the way
+ * to a character, and a keypad digit without Num Lock is easily meant as one: none of them ends
+ * the entry, and Shift or a lock adds no highlighted key to the name either. */
+static uint32_t osk_key_buttons(SDL_Scancode sc) {
+    uint32_t refused = 0;
+    if (sc == SDL_SCANCODE_LSHIFT || sc == SDL_SCANCODE_RSHIFT || sc == SDL_SCANCODE_CAPSLOCK ||
+        sc == SDL_SCANCODE_NUMLOCKCLEAR)
+        refused = NK_PSP_BTN_CIRCLE_BIT | NK_PSP_BTN_START_BIT | NK_PSP_BTN_CROSS_BIT;
+    else if (sc >= SDL_SCANCODE_KP_1 && sc <= SDL_SCANCODE_KP_PERIOD)
+        refused = NK_PSP_BTN_CIRCLE_BIT | NK_PSP_BTN_START_BIT;
+    return keyboard_button(sc) & ~refused;
 }
 
 /* Modifiers under which a key types or edits instead of acting (paste, AltGr, menu keys). */
 #define OSK_TYPING_MODS (SDL_KMOD_CTRL | SDL_KMOD_GUI | SDL_KMOD_ALT | SDL_KMOD_MODE)
 
-/* A bound key while the on-screen keyboard is open (#4234). A key a person pressed carries its
- * platform key code in raw (a Windows scan code, an X11 keycode, an Android keycode); a key SDL
- * makes up for a soft keyboard's character carries raw 0 (SDL_SendKeyboardUnicodeKey), and only
- * types. A pressed key acts on its key-down, and the character it types is dropped: every SDL
- * path sends that text before the key's key-up (WM_CHAR, X11_HandleKeyEvent,
- * SDLActivity.handleKeyEvent's commitText), however many polls later. So the drop waits for the
- * first text event, and ends at the key's key-up, the next key-down, a focus loss or a claim
- * change; a different character is never dropped. */
-static struct {
-    bool         armed;
-    SDL_Scancode scancode;
-    char         text[5];
-    SDL_WindowID window;
-} s_osk_drop;
+/* The keys that were down as the on-screen keyboard opened, each until it is let go or pressed
+ * anew: the press was the game's, so its auto-repeat neither types nor moves. Every SDL path sends
+ * a repeat's text after its key-down, on Android possibly some polls later; s_osk_held_text is set
+ * between the two. */
+static bool s_osk_held[NK_HOST_KEY_MOUSE_FIRST];
+static bool s_osk_held_text;
 
 static void osk_key_reset(void) {
-    s_osk_drop.armed = false;
+    memset(s_osk_held, 0, sizeof s_osk_held);
+    s_osk_held_text = false;
     s_text_composing = false;
 }
 
-static void osk_bound_key(const SDL_KeyboardEvent *key, uint32_t buttons) {
-    const uint32_t ch = osk_key_echo(key);
-    queue_osk_buttons(buttons, key->repeat);
-    s_osk_drop.armed = ch != 0;
-    if (!ch) return;
-    *SDL_UCS4ToUTF8(ch, s_osk_drop.text) = '\0';
-    s_osk_drop.scancode = key->scancode;
-    s_osk_drop.window = key->windowID;
+static void osk_hold_open_keys(void) {
+    int count = 0;
+    const bool *down = s_key_state_fn ? s_key_state_fn(&count) : SDL_GetKeyboardState(&count);
+    for (int i = 0; down && i < count && i < NK_HOST_KEY_MOUSE_FIRST; i++) s_osk_held[i] = down[i];
 }
 
-/* The first text after a pressed bound key: its own character is dropped, anything else types.
- * Returns 1 when the text was dropped. */
-static int osk_key_text(const SDL_TextInputEvent *t) {
-    if (!s_osk_drop.armed) return 0;
-    s_osk_drop.armed = false;
-    return s_osk_drop.window == t->windowID && strcmp(s_osk_drop.text, t->text) == 0;
+/* A key-down while the on-screen keyboard is open (#4234, #5932). A key that types is left to its
+ * text event, whatever button the profile gives it, so one press never both types and acts. The
+ * editing keys keep their meaning in every profile. Any other key presses its button. Returns true
+ * when the key is done with. */
+static bool osk_key_down(const SDL_KeyboardEvent *key) {
+    const int sc = (int)key->scancode;
+    int repeats;
+    s_osk_held_text = false;
+    if (sc >= 0 && sc < NK_HOST_KEY_MOUSE_FIRST && s_osk_held[sc]) {
+        if (key->repeat) {
+            s_osk_held_text = osk_key_types(key);
+            return true;
+        }
+        s_osk_held[sc] = false;
+    }
+    const int editing = text_entry_key(key->key, screen_keyboard_shown(), &repeats);
+    /* While an input method composes, Enter, Esc and Tab are the composition's: they do not end
+     * the entry. */
+    if (s_text_composing)
+        return editing == SDL3VK_KEY_ENTER || editing == SDL3VK_KEY_ESCAPE || editing == SDL3VK_KEY_TAB;
+    /* A key SDL makes up for a soft keyboard's character carries raw 0
+     * (SDL_SendKeyboardUnicodeKey); it types or edits, and presses nothing. */
+    if (editing != SDL3VK_KEY_NONE || key->raw == 0 || (key->mod & OSK_TYPING_MODS) || osk_key_types(key))
+        return false;
+    if (!keyboard_button(key->scancode)) return false;
+    queue_osk_buttons(osk_key_buttons(key->scancode), key->repeat);
+    return true;        /* a button the keyboard has no use for still owns its key */
 }
 
 static uint32_t gamepad_button(Uint8 button) {
@@ -3253,20 +3276,7 @@ static void poll_input_on_this_stack(void *arg) {
         }
         switch (ev.type) {
         case SDL_EVENT_KEY_DOWN:
-            s_osk_drop.armed = false;
-            /* While an input method composes, every key is the composition's. A made-up key
-             * (raw 0) types, or edits as its key does. */
-            if (s_text_claim == SDL3VK_TEXT_OSK && !s_text_composing && ev.key.raw != 0) {
-                const bool soft_enter = (ev.key.key == SDLK_RETURN || ev.key.key == SDLK_KP_ENTER) &&
-                                        screen_keyboard_shown();
-                if (!soft_enter && !(ev.key.mod & OSK_TYPING_MODS)) {
-                    const uint32_t buttons = keyboard_button(ev.key.scancode);
-                    if (buttons) {
-                        osk_bound_key(&ev.key, buttons);
-                        break;
-                    }
-                }
-            }
+            if (s_text_claim == SDL3VK_TEXT_OSK && osk_key_down(&ev.key)) break;
             /* Esc and F1 ask for the pause and are consumed. While the on-screen keyboard is
              * open Esc cancels it instead; F1 still asks, and the scheduler refuses with the
              * keyboard reason. */
@@ -3301,14 +3311,19 @@ static void poll_input_on_this_stack(void *arg) {
             }
             break;
         case SDL_EVENT_KEY_UP:
-            /* The key's text would have come by now: a later one is not its. */
-            if (s_osk_drop.armed && ev.key.scancode == s_osk_drop.scancode) s_osk_drop.armed = false;
+            if ((int)ev.key.scancode >= 0 && (int)ev.key.scancode < NK_HOST_KEY_MOUSE_FIRST &&
+                s_osk_held[ev.key.scancode]) {
+                /* The key's text would have come by now: a later one is not its. */
+                s_osk_held[ev.key.scancode] = false;
+                s_osk_held_text = false;
+            }
             break;
         case SDL_EVENT_TEXT_EDITING:
             if (s_text_claim == SDL3VK_TEXT_OSK) s_text_composing = ev.edit.text && *ev.edit.text;
             break;
         case SDL_EVENT_TEXT_INPUT:
-            if (s_text_claim && !osk_key_text(&ev.text)) queue_text_utf8(ev.text.text);
+            if (s_text_claim && !s_osk_held_text) queue_text_utf8(ev.text.text);
+            s_osk_held_text = false;
             s_text_composing = false;
             break;
         case SDL_EVENT_MOUSE_MOTION:
@@ -3719,6 +3734,7 @@ void sdl3vk_set_text_claim(int mode) {
     s_keyboard.width = 0;
     s_text_claim = mode;
     osk_key_reset();
+    if (mode == SDL3VK_TEXT_OSK) osk_hold_open_keys();
     if (on == was_on) return;     /* a dialog handing over to the keyboard keeps the claim */
     if (on) {
         s_key_head = 0;

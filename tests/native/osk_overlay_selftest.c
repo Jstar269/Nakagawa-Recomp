@@ -143,6 +143,41 @@ static void test_navigation(void) {
           "up from SPACE lands on the nearest row-5 key ('\\'')");
 }
 
+/* A keyboard's Enter: it finishes a typed name, and types the highlighted key once the highlight
+ * was moved after the last typed character (#5932). Home and End are the ends of a row. */
+static void test_keyboard_enter(void) {
+    OskOverlay o;
+    osk_overlay_reset(&o);
+    osk_overlay_open(&o, NULL, NULL, 16, 0);
+    for (const char *p = "Zax was"; *p; p++) osk_overlay_type(&o, (uint32_t)(unsigned char)*p);
+    CHECK(text_is(&o, "Zax was"), "a typed name reaches the field as spelled");
+    CHECK(osk_overlay_press(&o, OSK_KEY_ENTER) && o.status == OSK_OVERLAY_CONFIRMED && text_is(&o, "Zax was"),
+          "Enter with nothing moved finishes and adds nothing");
+
+    osk_overlay_open(&o, NULL, NULL, 16, 0);
+    osk_overlay_press(&o, OSK_KEY_LEFT);
+    CHECK(o.moved == 0, "an arrow stopped by the grid's edge moves nothing");
+    osk_overlay_press(&o, OSK_KEY_RIGHT);
+    CHECK(osk_overlay_press(&o, OSK_KEY_ENTER) && osk_overlay_press(&o, OSK_KEY_ENTER) &&
+              o.status == OSK_OVERLAY_OPEN && text_is(&o, "BB"),
+          "Enter after an arrow types the highlighted key, each time");
+    osk_overlay_type(&o, 'c');
+    CHECK(osk_overlay_press(&o, OSK_KEY_ENTER) && o.status == OSK_OVERLAY_CONFIRMED && text_is(&o, "BBc"),
+          "Enter after a typed character finishes");
+
+    osk_overlay_open(&o, NULL, NULL, 16, 0);
+    CHECK(osk_overlay_press(&o, OSK_KEY_END) && o.cursor == 19, "End highlights the row's last key");
+    CHECK(osk_overlay_press(&o, OSK_KEY_HOME) && o.cursor == CELL_A, "Home highlights the row's first key");
+    CHECK(osk_overlay_press(&o, OSK_KEY_HOME) == 0, "Home on the first key moves nothing");
+    CHECK(osk_overlay_press(&o, OSK_KEY_ENTER) && text_is(&o, "A"), "Enter after End and Home types A");
+    for (int i = 0; i < 5; i++) osk_overlay_press(&o, OSK_KEY_DOWN);
+    osk_overlay_press(&o, OSK_KEY_END);
+    CHECK(o.cursor == CELL_OK && osk_overlay_press(&o, OSK_KEY_ENTER) && o.status == OSK_OVERLAY_CONFIRMED &&
+              text_is(&o, "A"), "Enter on OK finishes");
+    osk_overlay_open(&o, NULL, NULL, 16, 0);
+    CHECK(o.moved == 0, "a new field starts with nothing moved");
+}
+
 static void test_typing_and_case(void) {
     OskOverlay o;
     osk_overlay_reset(&o);
@@ -399,6 +434,7 @@ static void test_session(void) {
 int main(void) {
     test_open_and_cells();
     test_navigation();
+    test_keyboard_enter();
     test_typing_and_case();
     test_length_limit_and_unicode();
     test_cancel_confirm_and_answer();

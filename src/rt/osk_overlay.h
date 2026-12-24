@@ -5,12 +5,16 @@
  * answer, driven by the same non-blocking request as the native box (osk_text_entry.h).
  *
  * The keyboard is a grid of keys: digits, letters, symbols, then a row with CASE, SPACE,
- * BKSP, CANCEL and OK. A person moves the highlight (d-pad, arrow keys), types the
- * highlighted key (Cross, or Enter on a keyboard) and leaves with Start (OK) or Circle
- * (CANCEL). A physical keyboard also types directly. Every answer is a UTF-16 string of at
- * most cap - 1 units, where cap is the guest's own buffer size (the OSK parameters bound it),
- * and the field's inputtype (SceUtilityOskData.inputtype, public PSPSDK layout) limits which
- * Latin characters the grid and the keyboard accept.
+ * BKSP, CANCEL and OK. A person with a pad moves the highlight (d-pad), types the highlighted
+ * key (Cross) and leaves with Start (OK) or Circle (CANCEL). A physical keyboard types every
+ * letter, digit and sign directly, also those the controls profile sets to PSP buttons. Its
+ * arrows, Home and End move the highlight, Backspace and Delete delete, Tab answers and Esc
+ * cancels. Enter types the highlighted key when the highlight was moved after the last typed
+ * character, and answers otherwise.
+ *
+ * Every answer is a UTF-16 string of at most cap - 1 units, where cap is the guest's own buffer
+ * size (the OSK parameters bound it), and the field's inputtype (SceUtilityOskData.inputtype,
+ * public PSPSDK layout) limits which Latin characters the grid and the keyboard accept.
  *
  * Two layers live here:
  *   - the instance API (osk_overlay_*) is pure C with no host dependency, so the state
@@ -46,10 +50,13 @@ typedef enum {
     OSK_KEY_DOWN,
     OSK_KEY_LEFT,
     OSK_KEY_RIGHT,
-    OSK_KEY_SELECT,    /* type the highlighted key (Cross, Enter) */
+    OSK_KEY_HOME,      /* the first key of the row */
+    OSK_KEY_END,       /* the last key of the row */
+    OSK_KEY_SELECT,    /* type the highlighted key (Cross) */
+    OSK_KEY_ENTER,     /* keyboard Enter: SELECT after the highlight moved, else CONFIRM */
     OSK_KEY_CANCEL,    /* leave without an answer (Circle, Esc) */
     OSK_KEY_CONFIRM,   /* answer with the text so far (Start, Tab) */
-    OSK_KEY_BACKSPACE, /* delete the last character (keyboard Backspace) */
+    OSK_KEY_BACKSPACE, /* delete the last character (keyboard Backspace, Delete) */
     OSK_KEY_CASE       /* switch letter case where both cases are allowed (L, R) */
 } OskKey;
 
@@ -107,6 +114,7 @@ typedef struct {
     uint16_t text[OSK_OVERLAY_TEXT_MAX];     /* the text so far, UTF-16, NUL-terminated */
     int      len;                            /* units in text, terminator excluded */
     int      cursor;                         /* index of the highlighted cell */
+    int      moved;                          /* the highlight moved since text was typed or tapped */
     int      lower;                          /* letters are typed in lower case */
     uint32_t pad_prev;                       /* scripted pad bits seen by the last update */
 } OskOverlay;
