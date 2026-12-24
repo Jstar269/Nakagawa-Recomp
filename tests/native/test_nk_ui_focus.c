@@ -1458,6 +1458,7 @@ static int test_stand_in_changes_nothing(void) {
     static const uint32_t before[6] = {DFLT, 0u, 0u, 0u, 0u, 0u};
     static const uint32_t other[8] = {STAND_IN_GONE, STAND_IN_GONE, STAND_IN_GONE, STAND_IN_GONE,
                                       STAND_IN_GONE, STAND_IN_GONE, 0u, DFLT | SET};
+    static const uint32_t card[5] = {STAND_IN_GONE, DFLT, STAND_IN_GONE, STAND_IN_GONE, 0u};
     size_t i;
     for (i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
         NkUiFocusGraph *g = nk_ui_focus_graph_create();
@@ -1478,6 +1479,15 @@ static int test_stand_in_changes_nothing(void) {
         stand_in_frame(g, before, 6u, true);
         stand_in_frame(g, other, 8u, true);
         CHECK(nk_ui_focus_current(g) == 8u, "another page starts on its DEFAULT");
+        nk_ui_focus_graph_destroy(g);
+        /* A card in the same container with a button or two of that page: another page too. */
+        g = nk_ui_focus_graph_create();
+        CHECK(g != NULL, "create graph");
+        stand_in_frame(g, before, 6u, true);
+        CHECK(nk_ui_focus_set(g, 4u), "focus row 4");
+        stand_in_frame(g, before, 6u, true);
+        stand_in_frame(g, card, 5u, true);
+        CHECK(nk_ui_focus_current(g) == 2u, "and so does a card");
         nk_ui_focus_graph_destroy(g);
     }
     {

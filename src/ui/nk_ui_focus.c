@@ -72,8 +72,8 @@ struct NkUiFocusGraph {
     NkUiId last;
     NkUiRect last_rect;
     NkUiId last_scroller;
-    /* The entries inside a scroll container as the last frame ended: a page whose others are
-       still there is the same page. */
+    /* The entries inside a scroll container as the last frame ended: a page that still has
+       most of them is the same page. */
     NkUiId *last_page;
     size_t last_page_count;
     size_t last_page_capacity;
@@ -690,18 +690,26 @@ static NkUiId nk_ui_focus_nearest(const NkUiFocusGraph *graph, int scope, NkUiId
 }
 
 /* Whether this frame still draws the page control `lost` was on: the control itself, turned
-   off, or another one of that page. The container is not enough, since screens share ids. */
+   off, or at least half of the others that were in a container with it. Neither the container
+   nor one control is enough: screens share container ids, and a card can have a button of the
+   page before it (the pause menu's RESUME). */
 static bool nk_ui_focus_same_page(const NkUiFocusGraph *graph, NkUiId lost) {
+    size_t others = 0u;
+    size_t kept = 0u;
     size_t i;
     if (nk_ui_focus_find(graph->entries, graph->count, lost) >= 0) {
         return true;
     }
     for (i = 0; i < graph->last_page_count; ++i) {
+        if (graph->last_page[i] == lost) {
+            continue;
+        }
+        ++others;
         if (nk_ui_focus_find(graph->entries, graph->count, graph->last_page[i]) >= 0) {
-            return true;
+            ++kept;
         }
     }
-    return false;
+    return kept > 0u && kept * 2u >= others;
 }
 
 /* Remembers the focused entry and its page for nk_ui_focus_stand_in. */
