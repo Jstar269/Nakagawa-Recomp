@@ -22172,6 +22172,85 @@ static void test_savedata_list_acts_on_what_it_showed(void) {
     sdt_root_end(root, old);
 }
 
+/* A LISTSAVE list opened while something other than a folder has SLOT1's name, so the row is shown
+ * as unavailable, and a whole save holding "OLD" that is back there before the person says Yes to
+ * the overwrite. Returns 1 when all of that is in place and the question is answered. */
+static int sdt_save_onto_unavailable_row(CpuState *cpu, const char *root) {
+    static const char *const listed[] = { "SLOT1", NULL };
+    const SaveListOverlay *view = sr_savelist_overlay_view();
+    char base[512], slot[600];
+    snprintf(base, sizeof(base), "%s/PSP/SAVEDATA", root);
+    snprintf(slot, sizeof(slot), "%s/NKLISTSLOT1", base);
+    nk_platform_remove_tree(slot, NULL);
+    nk_platform_mkdir_p(base);
+    int ok = sdt_write(slot, "HELD", 4u);
+    sdt_list(5u /* LISTSAVE */, 1u, "SLOT1", listed);
+    sd_ui_save_text("NEW");
+    ok = sd_ui_open(cpu) == 2u && view->count == 1 && !strcmp(view->rows[0].when, "Unavailable") && ok;
+    ok = remove(slot) == 0 && sdt_plant_list(root, "SLOT1", "OLD", (time_t)1100000000) && ok;
+    sd_ui_choose_yes(cpu);
+    return ok;
+}
+
+/* #5893: the person saves to a row shown as unavailable, and the save there can be read by then.
+ * They were never shown what is in it, so the version the new save replaces is kept as a copy.
+ * MUTANT: pass the row's `exists` (-1) on as "held a save" -- no copy is kept. */
+static void test_savedata_list_unavailable_row_keeps_the_save(void) {
+    static const char root[] = HLE_BUILD_ROOT "/hle_savedata_list_unavailable";
+    char *old = sdt_root_begin(root);
+    char slot[512], data[600], kept[600], prev[600], text[64];
+    CpuState cpu;
+    sr_hle_init();
+    sr_hle_test_register_iofilemgr();
+    sr_hle_test_osk_slot_reset();
+    s_osk_test_pulse = 0u;
+    s_test_dialog_host = 1;
+    snprintf(slot, sizeof(slot), "%s/PSP/SAVEDATA/NKLISTSLOT1", root);
+    snprintf(data, sizeof(data), "%s/DATA.BIN", slot);
+    snprintf(kept, sizeof(kept), "%s/.nakagawa-kept-replaced-DATA.BIN", slot);
+    snprintf(prev, sizeof(prev), "%s/.nakagawa-prev-DATA.BIN", slot);
+
+    sr_savedata_test_fault(SDT_FAULT_ONCE, 1 << 30);           /* count the steps, fail none */
+    expect(sdt_save_onto_unavailable_row(&cpu, root) && sd_ui_frame(&cpu, 0u) == 3u &&
+               MEM_R32(SDT_PARAM + 0x1cu) == 0u && sdt_read(data, text, sizeof(text)) &&
+               !strcmp(text, "NEW"),
+           "a LISTSAVE onto a row shown as unavailable saves once the save can be read again");
+    expect(sdt_read(kept, text, sizeof(text)) && !strcmp(text, "OLD"),
+           "and the save it replaces, which the person was never shown, is kept as a copy");
+    const int total = sr_savedata_test_fault_ops();
+    sr_savedata_test_fault(SDT_FAULT_OFF, 0);
+    sr_hle_test_osk_slot_reset();
+
+    /* The host refuses every change from step k on. A copy that cannot be made refuses the save:
+     * whatever k is, the old bytes are still there, and under their own name after a refusal. */
+    int ran = 0, whole = 0;
+    for (int k = 1; k <= total; k++) {
+        char live[64], copy[64], before[64];
+        sr_savedata_test_fault(SDT_FAULT_FROM, k);
+        const int answered = sdt_save_onto_unavailable_row(&cpu, root) && sd_ui_frame(&cpu, 0u) == 3u;
+        const uint32_t result = MEM_R32(SDT_PARAM + 0x1cu);
+        sr_savedata_test_fault(SDT_FAULT_OFF, 0);
+        sr_hle_test_osk_slot_reset();
+        /* A LOAD settles what the stopped SAVE left, as the game's next call does. */
+        const int loads = sdt_list_load(0u, "SLOT1", NULL) == 0u;
+        const int has_live = sdt_read(data, live, sizeof(live));
+        const int has_copy = sdt_read(kept, copy, sizeof(copy)) && !strcmp(copy, "OLD");
+        const int has_prev = sdt_read(prev, before, sizeof(before)) && !strcmp(before, "OLD");
+        const int ok = answered && loads && has_live &&
+                       (!strcmp(live, "OLD") || (result == 0u && (has_copy || has_prev)));
+        if (!ok) printf("  step %d of %d: result 0x%08x, the old save is lost\n", k, total, (unsigned)result);
+        sr_hle_test_osk_slot_reset();
+        ran++;
+        whole += ok;
+    }
+    expect(total > 10 && ran == total && whole == total,
+           "a host that stops the SAVE at any step never loses the save behind an unavailable row");
+
+    s_test_dialog_host = 0;
+    sr_hle_test_osk_slot_reset();
+    sdt_root_end(root, old);
+}
+
 /* #1387: listing times are the same on every host. A save's time is its PARAM.SFO's
  * modification time; created, accessed and modified all carry it; and it is shown in the
  * console's time zone (here +9:00, no daylight saving), never the host's. 1000000000 is
@@ -22381,8 +22460,9 @@ static void test_savedata_listing_time_extremes(void) {
     sdt_root_end(root, old);
 }
 
-/* A PARAM.SFO holding only SAVEDATA_PARAMS, whose first byte is the encryption mode. */
-static int sdt_plant_sfo(const char *root, const char *leaf, uint8_t crypt_mode) {
+/* A PARAM.SFO, spelled `name`, holding only SAVEDATA_PARAMS, whose first byte is the encryption
+ * mode. */
+static int sdt_plant_sfo_as(const char *root, const char *leaf, const char *name, uint8_t crypt_mode) {
     uint8_t b[180];
     memset(b, 0, sizeof(b));
     memcpy(b, "\0PSF", 4);
@@ -22396,9 +22476,13 @@ static int sdt_plant_sfo(const char *root, const char *leaf, uint8_t crypt_mode)
     b[52] = crypt_mode;
     char dir[512], path[600];
     snprintf(dir, sizeof(dir), "%s/PSP/SAVEDATA/%s", root, leaf);
-    snprintf(path, sizeof(path), "%s/PARAM.SFO", dir);
+    snprintf(path, sizeof(path), "%s/%s", dir, name);
     nk_platform_mkdir_p(dir);
     return sdt_write(path, b, sizeof(b));
+}
+
+static int sdt_plant_sfo(const char *root, const char *leaf, uint8_t crypt_mode) {
+    return sdt_plant_sfo_as(root, leaf, "PARAM.SFO", crypt_mode);
 }
 
 /* #1387: the secure modes store unencrypted files, and a save a PSP encrypted is refused,
@@ -22480,6 +22564,51 @@ static void test_savedata_encrypted_save_refused(void) {
         expect(s_test_toasts == toasts + 2u &&
                    strstr(s_test_toast_text, "NKDAMAGEDSLOT is a PSP save") != NULL,
                "a save with an unreadable PARAM.SFO is said once in the game too");
+    }
+
+    /* #5893: a copy to a case-sensitive host can spell the file "param.sfo", alone or beside a
+     * PARAM.SFO of its own. The save is protected when any of them is marked encrypted. On a host
+     * that ignores case the second file written replaces the first, and it is the encrypted one.
+     * MUTANT: savedata_crypt_mode reads "PARAM.SFO" alone -- the first two saves are replaced,
+     * erased and deleted. */
+    {
+        static const struct { const char *save, *plain, *crypt; } spelled[] = {
+            { "LOWER", NULL, "param.sfo" }, { "BOTHLOW", "PARAM.SFO", "param.sfo" },
+            { "BOTHCAP", "param.sfo", "PARAM.SFO" } };
+        for (size_t i = 0; i < sizeof(spelled) / sizeof(spelled[0]); i++) {
+            char leaf[64], what[160];
+            snprintf(leaf, sizeof(leaf), "NKCASE%s", spelled[i].save);
+            snprintf(path, sizeof(path), "%s/PSP/SAVEDATA/%s/DATA.BIN", root, leaf);
+            const int planted = sdt_plant(root, leaf, "DATA.BIN", "CIPHER") &&
+                (!spelled[i].plain || sdt_plant_sfo_as(root, leaf, spelled[i].plain, 0u)) &&
+                sdt_plant_sfo_as(root, leaf, spelled[i].crypt, 0x41u);
+            sdt_param(3u /* SAVE */, "NKCASE", spelled[i].save, "DATA.BIN");
+            fd_guest_copy(SDT_BUF, "OVER", 4u);
+            MEM_W32(SDT_PARAM + 0x7cu, 4u);
+            const uint32_t saved = sr_savedata_execute(SDT_PARAM);
+            sdt_param(20u /* ERASE */, "NKCASE", spelled[i].save, "DATA.BIN");
+            const uint32_t erased = sr_savedata_execute(SDT_PARAM);
+            sdt_param(10u /* DELETE */, "NKCASE", spelled[i].save, "");
+            const uint32_t deleted = sr_savedata_execute(SDT_PARAM);
+            sdt_param(2u /* LOAD */, "NKCASE", spelled[i].save, "DATA.BIN");
+            const uint32_t loaded = sr_savedata_execute(SDT_PARAM);
+            snprintf(what, sizeof(what), "an encrypted save marked by %s%s is never replaced, erased, "
+                     "deleted or loaded", spelled[i].crypt, spelled[i].plain ? " beside a plain one" : "");
+            expect(planted && saved == 0x80110385u && erased == 0x80110321u && deleted == 0x80110345u &&
+                       loaded == 0x80110306u && sdt_loaded()[0] == 0 &&
+                       sdt_read(path, text, sizeof(text)) && !strcmp(text, "CIPHER"), what);
+        }
+        /* A plain save spelled that way is still an ordinary one. */
+        snprintf(path, sizeof(path), "%s/PSP/SAVEDATA/NKCASEPLAIN/DATA.BIN", root);
+        expect(sdt_plant(root, "NKCASEPLAIN", "DATA.BIN", "PLAIN") &&
+                   sdt_plant_sfo_as(root, "NKCASEPLAIN", "param.sfo", 0u),
+               "an unencrypted save with a param.sfo can be planted");
+        sdt_param(2u, "NKCASE", "PLAIN", "DATA.BIN");
+        expect(sr_savedata_execute(SDT_PARAM) == 0u && !strcmp(sdt_loaded(), "PLAIN"),
+               "an unencrypted save whose file is called param.sfo loads");
+        sdt_param(10u, "NKCASE", "PLAIN", "");
+        expect(sr_savedata_execute(SDT_PARAM) == 0u && !nk_platform_file_exists(path),
+               "and it can be deleted");
     }
     (void)dir;
     sdt_root_end(root, old);
@@ -85008,6 +85137,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_savedata_list_in_window();
     test_dialog_draw_failure_releases_pad_and_pause();
     test_savedata_list_acts_on_what_it_showed();
+    test_savedata_list_unavailable_row_keeps_the_save();
     test_savedata_listing_times();
     test_savedata_listing_time_extremes();
     test_savedata_encrypted_save_refused();
