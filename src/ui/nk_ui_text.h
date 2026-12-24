@@ -95,6 +95,7 @@ NkUiTextBackend nk_ui_text_fixed(void);
 #define NK_UI_EN_DEVLOG_INSPECTOR_OFF "Layout inspector: Off"
 #define NK_UI_EN_ERROR_PROMPT_SELECT "Select"
 #define NK_UI_EN_ERROR_BACK_TO_LIBRARY "Back to library"
+#define NK_UI_EN_ERROR_PROMPT_BACK "Back"
 #define NK_UI_EN_ERROR_BADGE "Error"
 #define NK_UI_EN_ERROR_TITLE "Something went wrong"
 #define NK_UI_EN_ERROR_FAILED_STAGE_FORMAT "Failed stage: %s"
