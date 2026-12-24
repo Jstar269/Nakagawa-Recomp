@@ -36,9 +36,9 @@ does not make this file stale. `--details` prints them to stdout.
 
 ## Summary
 
-- helpers: **583** (declared in `recomp.h`: 498)
-- reach class: emitter-reached 97, production-runtime-only 443, selftest-only 0, address-only 8, none 35
-- provenance class of the home definition: declared-only 1, project_authored_attested 85, upstream_derived 497
+- helpers: **584** (declared in `recomp.h`: 499)
+- reach class: emitter-reached 97, production-runtime-only 444, selftest-only 0, address-only 8, none 35
+- provenance class of the home definition: declared-only 1, project_authored_attested 85, upstream_derived 498
 
 ## Helpers
 
@@ -562,6 +562,7 @@ does not make this file stale. `--details` prints them to stdout.
 | `sr_trace_close` | `rt/recomp.c` | yes | production-runtime-only | `rt/recomp.c`: upstream_derived |
 | `sr_trace_open` | `rt/recomp.c` | yes | production-runtime-only | `rt/recomp.c`: upstream_derived |
 | `sr_unimplemented` | `rt/recomp.c` | yes | emitter-reached (direct) | `rt/recomp.c`: upstream_derived |
+| `sr_utf8_env_alloc` | `rt/hle.c` | yes | production-runtime-only | `rt/hle.c`: upstream_derived |
 | `sr_vblank_dispatch_registered` | `rt/hle.c` | yes | production-runtime-only | `rt/hle.c`: upstream_derived |
 | `sr_vblank_quantum_due` | `rt/sched.c` | yes | production-runtime-only | `rt/sched.c`: upstream_derived |
 | `sr_vblank_tick` | `rt/hle_display.c` | yes | production-runtime-only | `rt/hle_display.c`: upstream_derived |
