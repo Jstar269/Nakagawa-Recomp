@@ -29337,6 +29337,122 @@ static void test_content_uri_font_transaction(void) {
 }
 #endif
 
+#ifdef NK_PLAYER_STATE_TEST_SEAMS
+/* A copy of the font cache as it is when each manifest is about to be written: what a crash there
+   leaves behind. */
+typedef struct {
+    char live[NK_MAX_PATH];
+    char copy[2][NK_MAX_PATH];
+    int writes;
+} TestFontCrash;
+
+static void test_font_crash_name(char *out, size_t size, const char *dir, const char *name) {
+    int n = snprintf(out, size, "%s%c%s", dir, nk_platform_path_separator(), name);
+    assert(n > 0 && (size_t)n < size);
+}
+
+static void test_font_crash_snapshot(const char *staging, void *ctx) {
+    static const char *const names[] = {
+        "manifest.json", NK_FONT_SLOT_JAPANESE_FILE, NK_FONT_SLOT_LATIN_FILE, "ltn3.pgf"
+    };
+    TestFontCrash *crash = (TestFontCrash *)ctx;
+    (void)staging;
+    assert(crash->writes < 2);
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        char from[NK_MAX_PATH * 2], to[NK_MAX_PATH * 2];
+        static uint8_t bytes[16384];
+        test_font_crash_name(from, sizeof(from), crash->live, names[i]);
+        test_font_crash_name(to, sizeof(to), crash->copy[crash->writes], names[i]);
+        FILE *f = nk_fopen_utf8(from, "rb");
+        assert(f);
+        size_t length = fread(bytes, 1, sizeof(bytes), f);
+        assert(length > 0 && length < sizeof(bytes) && fclose(f) == 0);
+        write_binary_file(to, bytes, length);
+    }
+    crash->writes++;
+}
+
+/* The list vouches for every font file in the cache, and the Japanese one is (or is not) the
+   replacement that the import brought. */
+static void test_font_crash_expect(const char *root, bool replaced) {
+    char error[NK_FONT_TEXT_MAX];
+    NkFontSlotState states[NK_FONT_SLOT_COUNT];
+    NkFontLatinResolution latin;
+    assert(nk_font_check_cache(root, error, sizeof(error)) == NK_FONT_STATUS_OK);
+    nk_font_slot_states(root, NULL, states);
+    assert(states[NK_FONT_SLOT_JAPANESE].source == NK_FONT_SOURCE_USER);
+    assert(states[NK_FONT_SLOT_LATIN].source == NK_FONT_SOURCE_USER);
+    assert(states[NK_FONT_SLOT_JAPANESE].replacement == replaced);
+    assert(nk_font_resolve_latin_index(root, NULL, 3, &latin) && latin.served_index == 3);
+}
+
+/* #5949: replacing a font puts its new bytes in place before the list is written again. A crash
+   between the two leaves a list that still vouches for every font. */
+static void test_font_replacement_survives_a_crash(void) {
+    const char *base = native_test_get_root();
+    char root[3][NK_MAX_PATH], folder[NK_MAX_PATH], file[NK_MAX_PATH * 2], error[256];
+    static char text[16384];
+    static NkFontImportResult result;
+    static TestFontCrash crash;
+    memset(&crash, 0, sizeof(crash));
+    test_font_crash_name(root[0], sizeof(root[0]), base, "font-crash-live");
+    test_font_crash_name(root[1], sizeof(root[1]), base, "font-crash-before");
+    test_font_crash_name(root[2], sizeof(root[2]), base, "font-crash-after");
+    assert(nk_font_get_cache_dir(root[0], crash.live, sizeof(crash.live)));
+    for (int i = 0; i < 2; i++) {
+        assert(nk_font_get_cache_dir(root[i + 1], crash.copy[i], sizeof(crash.copy[i])));
+        assert(nk_platform_mkdir_p_private(crash.copy[i]));
+    }
+    test_font_crash_name(folder, sizeof(folder), base, "font-crash-source");
+    assert(nk_platform_mkdir_p(folder));
+    test_font_crash_name(file, sizeof(file), folder, "jpn0.pgf");
+    write_binary_file(file, kGoldenJapanesePgf, sizeof(kGoldenJapanesePgf));
+    test_font_crash_name(file, sizeof(file), folder, "latin.pgf");
+    write_binary_file(file, kGoldenLatinPgf, sizeof(kGoldenLatinPgf));
+    test_font_crash_name(file, sizeof(file), folder, "ltn3.pgf");
+    write_binary_file(file, kGoldenLatinPgf, sizeof(kGoldenLatinPgf));
+    assert(nk_font_import_folder(root[0], folder, NULL, &result, error, sizeof(error)));
+    assert(result.imported_count == 3);
+
+    write_binary_file(file, kGoldenStandInLatinPgf, sizeof(kGoldenStandInLatinPgf));
+    test_font_crash_name(file, sizeof(file), folder, "jpn0.pgf");
+    write_binary_file(file, kGoldenStandInJapanesePgf, sizeof(kGoldenStandInJapanesePgf));
+    nk_font_test_on_manifest_stage(test_font_crash_snapshot, &crash);
+    assert(nk_font_import_folder(root[0], folder, NULL, &result, error, sizeof(error)));
+    nk_font_test_on_manifest_stage(NULL, NULL);
+    test_font_crash_expect(root[0], true);
+    /* The last write comes after the files have their new bytes. */
+    assert(crash.writes >= 1);
+    test_font_crash_expect(root[crash.writes], true);
+    assert(crash.writes == 2);
+    test_font_crash_expect(root[1], false);
+
+    /* The same list with the first file not yet replaced: a crash between two renames. */
+    test_font_crash_name(file, sizeof(file), crash.copy[1], NK_FONT_SLOT_JAPANESE_FILE);
+    write_binary_file(file, kGoldenJapanesePgf, sizeof(kGoldenJapanesePgf));
+    test_font_crash_expect(root[2], false);
+    /* Any other bytes are still refused. */
+    write_binary_file(file, kGoldenStandInKoreanPgf, sizeof(kGoldenStandInKoreanPgf));
+    assert(nk_font_check_cache(root[2], error, sizeof(error)) == NK_FONT_STATUS_INVALID);
+    write_binary_file(file, kGoldenJapanesePgf, sizeof(kGoldenJapanesePgf));
+
+    /* The next import settles the list: it names one set of bytes for each font again. */
+    test_font_crash_name(file, sizeof(file), crash.copy[1], "manifest.json");
+    for (int pass = 0; pass < 2; pass++) {
+        FILE *f = nk_fopen_utf8(file, "rb");
+        assert(f);
+        size_t length = fread(text, 1, sizeof(text) - 1u, f);
+        assert(length < sizeof(text) - 1u && fclose(f) == 0);
+        text[length] = '\0';
+        assert((strstr(text, "\"next_size\": ") != NULL) == (pass == 0));
+        assert((strstr(text, "\"next_sha256\": \"") != NULL) == (pass == 0));
+        if (pass == 0)
+            assert(nk_font_import_named_file(root[2], folder, "latin.pgf", &result, error, sizeof(error)));
+        test_font_crash_expect(root[2], false);
+    }
+}
+#endif
+
 static bool test_content_uri_import_verified(const char *only) {
     static const struct {
         const char *name;
@@ -33472,6 +33588,10 @@ int main(int argc, char **argv) {
         return 0;
     }
 
+#ifdef NK_PLAYER_STATE_TEST_SEAMS
+    test_font_replacement_survives_a_crash();
+    puts("Player font replacement crash PASS");
+#endif
     test_fonts_disc_action(NULL);
     test_disc_font_import_steps();
     test_remove_moved_build_tools();

@@ -437,6 +437,70 @@ class FontProvisioningTests(unittest.TestCase):
                 self.assertEqual(inspect_font_cache(user_data_root=user_data)[0], "OK")
                 remove_imports(user_data_root=user_data)
 
+    def test_a_crash_while_a_font_is_replaced_leaves_a_manifest_that_vouches_for_it(self) -> None:
+        class Crash(BaseException):
+            pass
+
+        old = {"jpn0.pgf": japanese_pgf(), "latin.pgf": latin_pgf(),
+               "ltn3.pgf": latin_strike_pgf("Nakagawa Latin Old", 7 * 64)}
+        new = {"latin.pgf": latin_strike_pgf("Nakagawa Latin Generic", 9 * 64),
+               "ltn3.pgf": latin_strike_pgf("Nakagawa Latin New", 8 * 64)}
+        real_replace = os.replace
+        # Stop before replacement 0 (the first manifest), 1, 2 (the fonts) and 3 (the last manifest).
+        for stop in range(4):
+            with self.subTest(stop=stop):
+                user_data = self.temp_path / f"ud-{stop}"
+                import_fonts(self._folder(f"old-{stop}", old), user_data_root=user_data)
+                cache = get_font_cache_dir(user_data)
+                done: list[str] = []
+
+                def crash(source, target, *, done=done, stop=stop) -> None:
+                    if len(done) == stop:
+                        raise Crash
+                    done.append(Path(target).name)
+                    real_replace(source, target)
+
+                changed = self._folder(f"new-{stop}", new)
+                with mock.patch.object(fonts_module.os, "replace", crash), self.assertRaises(Crash):
+                    import_fonts(changed, user_data_root=user_data)
+                fonts_module._load_manifest_cached.cache_clear()
+                fonts_module._inspect_file_cached.cache_clear()
+                self.assertEqual(inspect_font_cache(user_data_root=user_data)[0], "OK")
+                self.assertEqual(done, ["manifest.json", "nkltn.pgf", "ltn3.pgf"][:stop])
+                self.assertEqual((cache / "nkltn.pgf").read_bytes() == new["latin.pgf"], stop >= 2)
+                self.assertEqual((cache / "ltn3.pgf").read_bytes() == new["ltn3.pgf"], stop >= 3)
+                text = (cache / "manifest.json").read_text(encoding="utf-8")
+                self.assertEqual('"next_size": ' in text and '"next_sha256": "' in text, stop >= 1)
+                # Other bytes are still refused.
+                held = (cache / "ltn3.pgf").read_bytes()
+                (cache / "ltn3.pgf").write_bytes(latin_strike_pgf("Nakagawa Latin Other", 6 * 64))
+                self.assertEqual(inspect_font_cache(user_data_root=user_data)[0], "INVALID")
+                (cache / "ltn3.pgf").write_bytes(held)
+                # The next import of another font settles the list.
+                import_fonts(self._folder(f"third-{stop}", {"kr0.pgf": korean_pgf()}), user_data_root=user_data)
+                self.assertNotIn('"next_', (cache / "manifest.json").read_text(encoding="utf-8"))
+                self.assertEqual(inspect_font_cache(user_data_root=user_data)[0], "OK")
+
+    def test_a_failed_replacement_puts_the_old_manifest_back(self) -> None:
+        user_data = self.temp_path / "ud"
+        import_fonts(self._folder("old", {"a.pgf": japanese_pgf(), "b.pgf": latin_pgf()}), user_data_root=user_data)
+        cache = get_font_cache_dir(user_data)
+        before = {path.name: path.read_bytes() for path in cache.iterdir()}
+        real_replace = os.replace
+        calls: list[str] = []
+
+        def refuse_second(source, target) -> None:
+            calls.append(Path(target).name)
+            if len(calls) == 2:
+                raise PermissionError(13, "held by another program")
+            real_replace(source, target)
+
+        changed = self._folder("new", {"b.pgf": latin_strike_pgf("Nakagawa Latin New", 8 * 64)})
+        with mock.patch.object(fonts_module.os, "replace", refuse_second), self.assertRaises(FontImportError):
+            import_fonts(changed, user_data_root=user_data)
+        self.assertEqual(calls[:2], ["manifest.json", "nkltn.pgf"])
+        self.assertEqual({path.name: path.read_bytes() for path in cache.iterdir()}, before)
+
     def test_project_font_serves_a_slot_with_no_user_font(self) -> None:
         user_data = self.temp_path / "ud"
         project = self.temp_path / "project"

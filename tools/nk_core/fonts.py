@@ -14,6 +14,7 @@ Nothing here reads keys, decrypts, or uploads. The user brings their own font fi
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import contextlib
 import functools
 import hashlib
 import json
@@ -902,6 +903,17 @@ def _reject_duplicate_keys(pairs: List[Tuple[str, Any]]) -> Dict[str, Any]:
     return result
 
 
+def _entry_next(entry: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """An entry's next_size and next_sha256: the bytes an import was about to put in place of its
+    file (FontNext in src/core/nk_font.c). {} when there are none, None when they are wrong."""
+    if "next_size" not in entry and "next_sha256" not in entry:
+        return {}
+    size, sha = entry.get("next_size"), entry.get("next_sha256")
+    if type(size) is not int or size <= 0 or not isinstance(sha, str) or len(sha) != 64:
+        return None
+    return {"next_size": size, "next_sha256": sha}
+
+
 def _load_manifest_uncached(path: Path) -> Tuple[str, str, Dict[str, Dict[str, Any]]]:
     """Return (status, message, entries) with entries keyed by slot id.
 
@@ -944,11 +956,12 @@ def _load_manifest_uncached(path: Path) -> Tuple[str, str, Dict[str, Dict[str, A
             and len(sha) == 64
             and entry.get("source") == MANIFEST_SOURCE_USER
         )
-        if not ok or slot is None:
+        pending = _entry_next(entry) if ok else None
+        if pending is None or slot is None:
             return "INVALID", (
                 f"PSP font manifest has an entry this build does not accept; {MANIFEST_DAMAGED_STEP}"
             ), {}
-        entries[slot] = {"size": size, "sha256": sha}
+        entries[slot] = {"size": size, "sha256": sha, **pending}
     latin_indices = manifest.get("latin_indices", {})
     if not isinstance(latin_indices, dict):
         return "INVALID", f"PSP font manifest has invalid Latin index entries; {MANIFEST_DAMAGED_STEP}", {}
@@ -971,11 +984,12 @@ def _load_manifest_uncached(path: Path) -> Tuple[str, str, Dict[str, Dict[str, A
             and len(sha) == 64
             and entry.get("source") == MANIFEST_SOURCE_USER
         )
-        if not ok:
+        pending = _entry_next(entry) if ok else None
+        if pending is None:
             return "INVALID", (
                 f"PSP font manifest has a Latin index entry this build does not accept; {MANIFEST_DAMAGED_STEP}"
             ), {}
-        entries[f"latin_index_{index}"] = {"index": index, "size": size, "sha256": sha}
+        entries[f"latin_index_{index}"] = {"index": index, "size": size, "sha256": sha, **pending}
     if not entries:
         return "INVALID", f"PSP font manifest lists no files; {MANIFEST_DAMAGED_STEP}", {}
     return "OK", "Imported PSP fonts are listed in the manifest.", entries
@@ -1019,6 +1033,13 @@ def _load_manifest(cache_dir: Path) -> Tuple[str, str, Dict[str, Dict[str, Any]]
         return "INVALID", "PSP font manifest cannot be read; try again.", {}
 
 
+def _entry_vouches(info: Dict[str, Any], entry: Dict[str, Any]) -> bool:
+    """The file is the entry's own, or the one an interrupted import was putting in its place."""
+    return (info["size"], info["sha256"]) in (
+        (entry["size"], entry["sha256"]), (entry.get("next_size"), entry.get("next_sha256"))
+    )
+
+
 def _check_slot_file(cache_dir: Path, slot: str, entry: Dict[str, Any]) -> Tuple[bool, str]:
     """Check a manifest entry against its file: present, size and SHA-256, accepted, right slot."""
     path = cache_dir / SLOT_FILES[slot]
@@ -1032,7 +1053,7 @@ def _check_slot_file(cache_dir: Path, slot: str, entry: Dict[str, Any]) -> Tuple
         return False, f"the reader refused it: {info['refusal']}"
     if info["slot"] != slot:
         return False, f"it does not name the {SLOT_ROLES[slot]} slot"
-    if info["size"] != entry["size"] or info["sha256"] != entry["sha256"]:
+    if not _entry_vouches(info, entry):
         return False, "its size or SHA-256 differs from the manifest"
     return True, ""
 
@@ -1050,7 +1071,7 @@ def _check_latin_index_file(cache_dir: Path, index: int, entry: Dict[str, Any]) 
         return False, f"the reader refused it: {info['refusal']}"
     if info["slot"] != "latin":
         return False, "it does not name the Latin slot"
-    if info["size"] != entry["size"] or info["sha256"] != entry["sha256"]:
+    if not _entry_vouches(info, entry):
         return False, "its size or SHA-256 differs from the manifest"
     return True, ""
 
@@ -1287,6 +1308,7 @@ def _write_manifest(cache_dir: Path, entries: Dict[str, Dict[str, Any]]) -> None
             "sha256": entries[slot]["sha256"],
             "source": MANIFEST_SOURCE_USER,
             "reader_version": READER_VERSION,
+            **(_entry_next(entries[slot]) or {}),
         }
     latin_indices = {}
     for index, name in enumerate(LATIN_INDEX_FILES):
@@ -1300,6 +1322,7 @@ def _write_manifest(cache_dir: Path, entries: Dict[str, Dict[str, Any]]) -> None
             "sha256": entry["sha256"],
             "source": MANIFEST_SOURCE_USER,
             "reader_version": READER_VERSION,
+            **(_entry_next(entry) or {}),
         }
     manifest = {
         "schema_version": MANIFEST_SCHEMA_VERSION,
@@ -1370,6 +1393,36 @@ def _restore_font_file(target: Path, backup: Path | None) -> None:
     finally:
         if temporary is not None:
             temporary.unlink(missing_ok=True)
+
+
+def _sync_folder(folder: Path) -> None:
+    """Put the folder's names on the disk, where the system can (nk_platform_sync_dir)."""
+    try:
+        handle = os.open(folder, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(handle)
+    except OSError:
+        pass
+    finally:
+        os.close(handle)
+
+
+def _settle_entries(cache_dir: Path, entries: Dict[str, Dict[str, Any]]) -> None:
+    """Keep the bytes each file holds after an import that stopped before its last manifest
+    (font_settle_entry). An entry whose file is neither, or cannot be read, stays as it is."""
+    for key, entry in entries.items():
+        if "next_size" not in entry:
+            continue
+        name = LATIN_INDEX_FILES[entry["index"]] if "index" in entry else SLOT_FILES[key]
+        try:
+            info = _inspect_path(cache_dir / name)
+        except (OSError, RuntimeError):
+            continue
+        if _entry_vouches(info, entry):
+            entry.update(size=info["size"], sha256=info["sha256"])
+            del entry["next_size"], entry["next_sha256"]
 
 
 def _import_fonts_unlocked(
@@ -1514,6 +1567,18 @@ def _import_fonts_unlocked(
         raise
 
     entries = {slot: dict(entry) for slot, entry in previous.items()}
+    _settle_entries(cache_dir, entries)
+    # A listed font that gets new bytes: the manifest names both before the first replacement, so
+    # a crash before it is written again leaves no file it does not vouch for.
+    interim = {key: dict(entry) for key, entry in entries.items()}
+    replacing = False
+    for key, index in [*selected.items(), *((f"latin_index_{i}", at) for i, at in selected_latin.items())]:
+        info = checked[files[index]["name"]]
+        if key in interim and interim[key]["sha256"] != info["sha256"]:
+            interim[key].update(next_size=info["size"], next_sha256=info["sha256"])
+            replacing = True
+    manifest_path = cache_dir / MANIFEST_NAME
+    manifest_backup: Path | None = None
     backups: Dict[Path, Path | None] = {}
     replaced: List[Path] = []
     try:
@@ -1523,7 +1588,12 @@ def _import_fonts_unlocked(
             backup_dir = Path(backup_name)
             for _tmp, target in staged:
                 backups[target] = _backup_font_file(target, backup_dir)
+            if replacing:
+                manifest_backup = _backup_font_file(manifest_path, backup_dir)
             try:
+                if replacing:
+                    _write_manifest(cache_dir, interim)
+                    _sync_folder(cache_dir)
                 for tmp, target in staged:
                     os.replace(tmp, target)
                     replaced.append(target)
@@ -1548,6 +1618,11 @@ def _import_fonts_unlocked(
                         _restore_font_file(target, backups[target])
                     except OSError as restore_exc:
                         rollback_error = restore_exc
+                if manifest_backup is not None and rollback_error is None:
+                    # Left as it is, the manifest still vouches for every file.
+                    with contextlib.suppress(OSError):
+                        _restore_font_file(manifest_path, manifest_backup)
+                    _load_manifest_cached.cache_clear()
                 _inspect_file_cached.cache_clear()
                 if rollback_error is not None:
                     raise FontImportError(
