@@ -1519,8 +1519,8 @@ def _validate_data_files(data_files: Any, *, rng_unmodified: bool = False) -> No
 # This section is the format only (contract section 9.11): what a version 2 declaration may
 # say, and its published form. A site's instruction is not read here, so every rule that
 # depends on the instruction (which count needs a bound, whether an image fits) belongs to the
-# planner, a later change; until then a build refuses a version 2 package by name
-# (refuse_version_2_build).
+# planner, tools/timing_package.py. That module imports this one, never the reverse; the version 1
+# resolvers below refuse a version 2 package by name (refuse_version_2_build).
 
 SCHEMA_VERSION_2 = 2
 SUPPORTED_SCHEMA_VERSIONS = (SUPPORTED_SCHEMA_VERSION, SCHEMA_VERSION_2)
@@ -1620,8 +1620,7 @@ _V2_SITE_ONLY_KEYS = frozenset({
     "intervals", "stock_intervals", "gate_phase", "split", "bound", "field_type", "order", "role", "unit",
     "rounding", "note",
 })
-V2_SITE_KEYS = ((SITE_KEYS - {"clip_register", "clip_offsets", "odd_phase_condition", "counter_site",
-                              "follows_gate", "runs_on_press", "press_flag_offset"})
+V2_SITE_KEYS = ((SITE_KEYS - {"clip_register", "clip_offsets", "odd_phase_condition", "counter_site"})
                 | _V2_SITE_ONLY_KEYS | {"off_phase_condition"})
 _V2_DATA_SITE_ONLY_KEYS = frozenset({"intervals", "bound", "role", "unit", "rounding", "note"})
 V2_DATA_SITE_KEYS = DATA_SITE_KEYS | _V2_DATA_SITE_ONLY_KEYS
@@ -2195,12 +2194,12 @@ def _validate_package_v2(data: dict[str, Any]) -> dict[str, Any]:
 
 
 def refuse_version_2_build(pkg_data: Any) -> None:
-    """Refuse to build a version 2 package, by name. This build validates and publishes the
-    format; the planner for a stock interval other than version 1's is a later change (#3291),
-    and no version 1 rewrite is ever applied to a version 2 site."""
+    """Refuse a version 2 package in a version 1 resolver, by name. tools/timing_package.py plans
+    version 2 (#3291); no version 1 rewrite is ever applied to a version 2 site."""
     if isinstance(pkg_data, Mapping) and pkg_data.get("schema_version") == SCHEMA_VERSION_2:
-        fail("schema_version", "version_2_not_built: this build validates and publishes a schema_version 2 "
-                               "package but cannot build one yet; no site was rewritten (fail-closed refusal)")
+        fail("schema_version", "version_2_not_built: this resolver reads schema_version 1; "
+                               "tools/timing_package.py plans a schema_version 2 package; "
+                               "no site was rewritten (fail-closed refusal)")
 
 
 def compute_stock_words_digest(words: Sequence[int]) -> str:
@@ -5657,6 +5656,7 @@ def draft_timing_package(
     imports: Mapping[int, int],
     *,
     function_starts: Sequence[int] = (),
+    stock_intervals: Sequence[int] = (2,),
 ) -> dict[str, Any]:
     """Find the frame-pacing waits a 60 Hz package starts from, in one executable.
 
@@ -5668,6 +5668,9 @@ def draft_timing_package(
       sub-interrupt handler), that the wait compares with `slti/sltiu rX, 2`, and that the
       wait clears with `sw zero`;
     * `sceDisplayWaitVblankStartMulti(2)` (or its CB form), with the 2 loaded into `a0`.
+
+    `stock_intervals` names the intervals to look for in place of 2 (a version 2 draft takes
+    2 to 8); each site carries the one it was found with as `stock_interval`.
 
     Waits that neither form explains (for example two plain `sceDisplayWaitVblankStart`
     calls per frame) are listed for review, since no transform rewrites them. The routines
@@ -5706,7 +5709,7 @@ def draft_timing_package(
                 nxt = words.get(addr + 4 * k, 0)
                 if (nxt >> 21) & 31 != rt:
                     continue
-                if nxt >> 26 in (0x0A, 0x0B) and _sx16(nxt & 0xFFFF) == 2:
+                if nxt >> 26 in (0x0A, 0x0B) and _sx16(nxt & 0xFFFF) in stock_intervals:
                     polls.setdefault(counter, []).append(addr + 4 * k)
                 elif nxt >> 26 == 0x09 and _sx16(nxt & 0xFFFF) == 1:
                     increments.setdefault(counter, []).append(addr + 4 * k)
@@ -5741,6 +5744,7 @@ def draft_timing_package(
                 "address": site,
                 "function": fn,
                 "insn_offset": site - fn,
+                "stock_interval": _sx16(words[site] & 0xFFFF),
                 "counter": counter,
                 "increments": sorted(increments[counter]),
                 "clears": sorted(clears[counter]),
@@ -5755,11 +5759,13 @@ def draft_timing_package(
                 word = words.get(site)
                 if word is None or (word >> 16) & 31 != 4 or (word >> 21) & 31 != 0:
                     continue
-                if word >> 26 in (0x09, 0x0D) and word & 0xFFFF == 2:
+                interval = word & 0xFFFF
+                if word >> 26 in (0x09, 0x0D) and interval in stock_intervals:
                     fn = function_of(site)
                     if fn is not None:
-                        pacing.append({"kind": "wait_multi_2", "address": site, "function": fn,
-                                       "insn_offset": site - fn, "api": VBLANK_WAIT_MULTI_NIDS[nid]})
+                        pacing.append({"kind": f"wait_multi_{interval}", "address": site, "function": fn,
+                                       "insn_offset": site - fn, "stock_interval": interval,
+                                       "api": VBLANK_WAIT_MULTI_NIDS[nid]})
                         explained_waits.add(call)
                     break
                 if _gpr_written(word) == 4:
