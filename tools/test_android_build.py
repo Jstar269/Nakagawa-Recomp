@@ -1868,7 +1868,7 @@ class AndroidAppContractTests(unittest.TestCase):
             (work / "stop.c").write_text(harness, encoding="utf-8")
             subprocess.run(["cc", "-std=gnu11", "-Wall", "-Werror", "-I", str(ROOT / "src" / "core"),
                             str(work / "stop.c"), "-o", str(work / "stop")], check=True)
-            for delay in ("-300", "0", "400", "1500", "never", "blocked"):
+            for delay in ("-300", "0", "400", "1500", "never", "blocked", "race"):
                 with self.subTest(pid_after_ms=delay):
                     cache = work / f"cache{delay}"
                     cache.mkdir()
@@ -5073,7 +5073,7 @@ int main(int argc, char **argv) { return nk_android_title_main(argc, argv); }
 # The Android backend's process calls and nk_launch.c's session calls, taken from their files, with
 # a forked stand-in for the title's process. argv: the cache folder, then when that process comes
 # up, in milliseconds from the stop ("never": it does not; "blocked": after 1300 ms, and the
-# ".stop" file cannot be made). It follows TitleLibrary.recordStart: its pid first, then the look.
+# ".stop" file cannot be made; "race": just before the ".stop" file is made, so it finds none). It follows TitleLibrary.recordStart: its pid first, then the look.
 _TITLE_STOP_HARNESS = r"""
 #define _GNU_SOURCE
 #include "nk_launch.h"
@@ -5102,17 +5102,34 @@ static bool posix_child_priority(const NkProcessHandle *process, NkProcessPriori
     (void)process; (void)out; abort();
 }
 static void launch_stick_give_back(NkLaunchSession *session) { (void)session; }
-// BACKEND
-// LAUNCH
-
 static void pause_ms(long ms) {
     struct timespec t = { ms / 1000, (ms % 1000) * 1000000L };
     while (nanosleep(&t, &t) != 0 && errno == EINTR) {}
 }
+/* "race": the ".stop" file is made only once the title has recorded its pid and looked. */
+static pid_t s_racer = -1;
+static int stop_file_open(const char *path, int flags, mode_t mode) {
+    if (s_racer > 0) {
+        (void)kill(s_racer, SIGUSR1);
+        pause_ms(400);
+        s_racer = -1;
+    }
+    return open(path, flags, mode);
+}
+#define open stop_file_open
+// BACKEND
+// LAUNCH
+#undef open
 
-static void title(long ms, bool ignores_stop) {
+static void title(long ms, bool ignores_stop, bool races) {
     char pid_file[NK_MAX_PATH], temp[NK_MAX_PATH + 8], stop[NK_MAX_PATH];
     pause_ms(ms);
+    sigset_t go;
+    int got = 0;
+    sigemptyset(&go);
+    sigaddset(&go, SIGUSR1);
+    alarm(30);   /* a failed test does not leave it behind */
+    if (races && sigwait(&go, &got) != 0) _exit(2);
     snprintf(pid_file, sizeof(pid_file), "%s/title-launch-%d-1.pid", s_cache, (int)getppid());
     snprintf(stop, sizeof(stop), "%s/title-launch-%d-1.stop", s_cache, (int)getppid());
     snprintf(temp, sizeof(temp), "%s.tmp", pid_file);
@@ -5122,8 +5139,7 @@ static void title(long ms, bool ignores_stop) {
     fclose(f);
     if (rename(temp, pid_file) != 0) _exit(2);
     if (!ignores_stop && access(stop, F_OK) == 0) _exit(0);
-    alarm(30);   /* it plays; a failed test does not leave it behind */
-    for (;;) pause();
+    for (;;) pause();   /* it plays */
 }
 
 int main(int argc, char **argv) {
@@ -5134,12 +5150,18 @@ int main(int argc, char **argv) {
     const long delay = blocked ? 1300 : atol(argv[2]);
     char stop[NK_MAX_PATH];
     if (blocked && (!android_launch_file(1u, "stop", stop, sizeof(stop)) || mkdir(stop, 0700) != 0)) return 2;
+    const bool races = strcmp(argv[2], "race") == 0;
+    sigset_t go;
+    sigemptyset(&go);
+    sigaddset(&go, SIGUSR1);
+    sigprocmask(SIG_BLOCK, &go, NULL);
     pid_t child = -1;
     if (strcmp(argv[2], "never") != 0) {
         child = fork();
         if (child < 0) return 2;
-        if (child == 0) title(delay > 0 ? delay : 0, blocked);
+        if (child == 0) title(delay > 0 ? delay : 0, blocked, races);
     }
+    if (races) s_racer = child;
     if (delay < 0) pause_ms(-delay);
     static NkLaunchSession session;
     session.is_running = true;
