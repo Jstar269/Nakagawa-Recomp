@@ -1362,6 +1362,10 @@ static int adhocctl_attach_online_transport(const uint8_t id13[13], uint32_t *ou
             if (out_err) *out_err = SCE_NET_ERROR_NO_SPACE;
             return 0;
         }
+        /* Nakagawa's mark on the name the server gets (#5842), when the launcher asks for it: the
+         * relay client adds it, so the registry and the game keep the plain nickname. */
+        const char *name_mark = getenv("SR_ADHOC_NAME_MARK");
+        nk_relay_client_set_name_mark(s_adhoc_relay_client, name_mark && strcmp(name_mark, "1") == 0);
         if (!s_adhoc_exit_hooked) {
             s_adhoc_exit_hooked = 1;
             (void)atexit(adhoc_process_exit);

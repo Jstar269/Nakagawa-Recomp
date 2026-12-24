@@ -2888,6 +2888,9 @@ static NkResult launch_start_child(NkLaunchSession *session) {
         snprintf(env_local_play_host, sizeof(env_local_play_host), "SR_LOCAL_PLAY_HOST=%s",
                  hosting ? session->config.local_play_host : "");
         envp[env_count++] = env_adhoc_enabled;
+        /* Nakagawa's mark on the name (#5842): never for a game that hosts Local play. */
+        envp[env_count++] = adhoc_ok && session->config.online_play_name_mark && !hosting
+            ? "SR_ADHOC_NAME_MARK=1" : "SR_ADHOC_NAME_MARK=0";
         envp[env_count++] = env_adhoc_server;
         envp[env_count++] = env_adhoc_offset;
         envp[env_count++] = env_adhoc_off_file;

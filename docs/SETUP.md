@@ -2255,11 +2255,15 @@ server, opens the card, which names that exact server and lists what is sent, wi
 Its two connections are **unencrypted plain TCP** with no sign-in: lobby port `27312` and data
 relay port `27313` by default, so anyone on the network path or operating the server can read the
 traffic. Only the ID of the game you start, the console nickname (your **Nickname** setting, or
-the one a game saved in its place, as a PSP game can), the random console ID (a MAC address
+the one a game saved in its place, as a PSP game can) with Nakagawa's mark, the random console ID (a MAC address
 Nakagawa made, never the PC's), the name of the ad hoc group (room) the game makes or joins, and
 the game's PDP/PTP packets are sent (`ONLINE_FEATURES.md` details the exact protocol); no game
-files, saves, guest memory, host paths, or PC identifiers are sent. **New console ID** replaces
-that random ID. The advanced **Port offset** (default `10000`, the value PPSSPP uses) shifts the
+files, saves, guest memory, host paths, or PC identifiers are sent. The mark is two spaces after the
+name, the same for every player ([#5842](https://github.com/Jstar269/nakagawa-recomp/issues/5842)). It lets
+Nakagawa players be counted in the servers' public status lists, holds no ID and says nothing else. A
+name longer than 30 bytes goes without it, and Local play never sends it. If you turned Online play on
+in a version whose card did not name the mark, it reads as off until you select **TURN ON** again.
+**New console ID** replaces that random ID. The advanced **Port offset** (default `10000`, the value PPSSPP uses) shifts the
 game's ports on the relay; players who want to play together need the same value. Turning Online
 play off ends every connection of a running game within a moment (the lobby and each of the
 game's data streams, even after the lobby was lost), and the game opens no new one until it is
@@ -2267,8 +2271,8 @@ started again. Custom server entries stay local in `settings.json`. When Online 
 both off, no host socket opens and strictly-online ad hoc imports stay fail-closed.
 
 The card, the turn-off and the masking of inherited values are the player's. It always sets
-`SR_ADHOC_ENABLED`, `SR_ADHOC_SERVER`, `SR_ADHOC_PORT_OFFSET` and `SR_ADHOC_OFF_FILE` for the game
-it starts (`src/core/nk_launch.c`), off unless Online play or Local play is on, so an inherited value
+`SR_ADHOC_ENABLED`, `SR_ADHOC_NAME_MARK`, `SR_ADHOC_SERVER`, `SR_ADHOC_PORT_OFFSET` and
+`SR_ADHOC_OFF_FILE` for the game it starts (`src/core/nk_launch.c`), off unless Online play or Local play is on, so an inherited value
 never turns either on. A developer who runs a game executable directly with `SR_ADHOC_ENABLED=1` and
 `SR_ADHOC_SERVER` set connects to that server without the card, and without a turn-off file
 (`SR_ADHOC_OFF_FILE`) nothing but closing the game ends the connection.

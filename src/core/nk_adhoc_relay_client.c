@@ -27,6 +27,7 @@
  *     its own Winsock reference and a destroyed client's pending lookup runs on detached.
  *   - 2026-11-20: a PDP socket whose queue is full leaves the rest of its stream unread instead
  *     of dropping datagrams; nk_relay_client_is_shut_down.
+ *   - 2026-12-23: Nakagawa's mark on the login's nickname, taken off the names received (#5842).
  */
 
 #ifndef _WIN32
@@ -215,6 +216,7 @@ struct NkAdhocRelayClient {
     uint16_t lobby_port;
     uint16_t data_port;
     uint16_t port_offset;
+    bool name_mark;
     int wsa_started;
 
     struct sockaddr_storage lobby_addr;
@@ -844,6 +846,7 @@ static void parse_lobby_rx(NkAdhocRelayClient *c) {
         }
         chan_consume_rx(&c->lobby, (size_t)used);
         if (ev.kind == NK_LOBBY_CONNECT_BSSID) c->in_group = 1;
+        if (ev.kind == NK_LOBBY_CONNECT && c->name_mark) nk_relay_name_remove_mark(ev.nickname);
         if (ev.kind == NK_LOBBY_SCAN_COMPLETE) c->scanning = 0;
         if (ev.kind != NK_LOBBY_CHAT) queue_lobby_event(c, &ev);
     }
@@ -1080,6 +1083,9 @@ static int rc_login(NkAdhocTransport *t, const uint8_t mac[NK_RELAY_MAC_LEN], co
                     const char *product) {
     NkAdhocRelayClient *c = as_client(t);
     if (!c || !mac || !nickname || !product) return NK_NET_BAD_ARG;
+    /* The name as the server gets it. A name too long for the mark goes without it. */
+    char marked[NK_RELAY_NICKNAME_LEN + 1u];
+    if (c->name_mark && nk_relay_name_add_mark(marked, nickname)) nickname = marked;
     uint8_t frame[NK_LOBBY_LOGIN_SIZE];
     if (nk_lobby_login(frame, mac, nickname, product) != NK_LOBBY_LOGIN_SIZE) return NK_NET_BAD_ARG;
     /* A client that was shut down stays down: its reason stays the last error. */
@@ -1530,6 +1536,10 @@ void nk_relay_client_destroy(NkAdhocRelayClient *client) {
     if (client->wsa_started) WSACleanup();
 #endif
     free(client);
+}
+
+void nk_relay_client_set_name_mark(NkAdhocRelayClient *client, bool on) {
+    if (client) client->name_mark = on;
 }
 
 NkAdhocTransport *nk_relay_client_transport(NkAdhocRelayClient *client) {

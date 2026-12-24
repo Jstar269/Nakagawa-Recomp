@@ -33837,7 +33837,7 @@ int main(int argc, char **argv) {
         snprintf(applied.online_play_consent, sizeof(applied.online_play_consent), "%s", "socom.cc");
         applied.online_play_port_offset = 12345u;
         player_app_apply_settings_to_session(&applied, &cfg);
-        assert(cfg.online_play == true);
+        assert(cfg.online_play == true && cfg.online_play_name_mark);
         assert(strcmp(cfg.online_play_server, "socom.cc") == 0);
         assert(cfg.online_play_port_offset == 12345u);
         applied.online_play_port_offset = 70000u;
@@ -38214,11 +38214,43 @@ int main(int argc, char **argv) {
                         "{\"schema_version\": 2, \"online_play\": true, "
                         "\"online_play_server\": \"socom.cc\", "
                         "\"online_play_consent\": \"relay.arenaanywhere.site\", "
+                        "\"online_play_consent_card\": 2, "
                         "\"online_play_port_offset\": \"10000\"}");
         player_app_init(s_app2);
         assert(player_app_load_settings(s_app2, test_settings_path) == NK_OK);
         assert(!s_app2->settings.online_play && s_app2->settings.online_play_consent[0] == '\0');
         assert(s_app2->settings.online_play_port_offset == NK_RELAY_PORT_OFFSET);
+        /* A server the player agreed to on an older card, which did not name the mark on the name
+           (#5842): off until the card is answered again. Its page opens the card once. */
+        for (int newer = 0; newer <= 1; ++newer) {
+            write_text_file(test_settings_path, newer
+                            ? "{\"schema_version\": 2, \"online_play\": true, "
+                              "\"online_play_server\": \"relay.example.org\", "
+                              "\"online_play_consent_card\": 2, "
+                              "\"online_play_consent\": \"relay.example.org\"}"
+                            : "{\"schema_version\": 2, \"online_play\": true, "
+                              "\"online_play_server\": \"relay.example.org\", "
+                              "\"online_play_consent\": \"relay.example.org\"}");
+            NkRuntimeConfig launch;
+            memset(&launch, 0, sizeof(launch));
+            player_app_init(s_app2);
+            assert(player_app_load_settings(s_app2, test_settings_path) == NK_OK);
+            s_app2->settings_path[0] = '\0';
+            assert(s_app2->settings.online_play == (newer == 1));
+            player_app_apply_settings_to_session(&s_app2->settings, &launch);
+            assert(launch.online_play == (newer == 1) && launch.online_play_name_mark == (newer == 1));
+            assert(strcmp(s_app2->settings.online_play_server, "relay.example.org") == 0);
+            assert(player_app_online_play_ask_again(s_app2) == (newer == 0));
+            assert(!player_app_online_play_ask_again(s_app2));
+            if (newer) continue;
+            assert(s_app2->active_view == VIEW_ONLINE_PLAY_CARD);
+            assert(strcmp(s_app2->online_play_card_server, "relay.example.org") == 0);
+            assert(player_app_online_play_turn_on(s_app2));
+            assert(player_app_save_settings(s_app2, test_settings_path) == NK_OK);
+            player_app_init(s_app2);
+            assert(player_app_load_settings(s_app2, test_settings_path) == NK_OK);
+            assert(s_app2->settings.online_play && !player_app_online_play_ask_again(s_app2));
+        }
         /* Turning it off while a game runs makes the file the runtime watches
            (SR_ADHOC_OFF_FILE), so the running game's connection ends. */
         {
@@ -38351,7 +38383,8 @@ int main(int argc, char **argv) {
                     "{\"schema_version\": 2, \"local_play\": true, "
                     "\"local_play_address\": \"192.168.1.20\", "
                     "\"local_play_consent\": \"192.168.1.20\", \"online_play\": true, "
-                    "\"online_play_server\": \"socom.cc\", \"online_play_consent\": \"socom.cc\"}"};
+                    "\"online_play_server\": \"socom.cc\", \"online_play_consent\": \"socom.cc\", "
+                    "\"online_play_consent_card\": 2}"};
                 for (size_t i = 0u; i < sizeof(files) / sizeof(files[0]); ++i) {
                     write_text_file(test_settings_path, files[i]);
                     player_app_init(s_app2);

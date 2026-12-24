@@ -51,7 +51,8 @@
  * Local play's address rules at the end of the file (nk_relay_parse_ipv4,
  * nk_relay_parse_ipv4_prefix, nk_relay_lan_address_ok, nk_relay_lan_peer_ok and
  * nk_relay_lan_join_ok; #4085, 2026-12-16) are this project's own: the player, the launcher and the
- * runtime check a Local play address with the same code the host does. */
+ * runtime check a Local play address with the same code the host does. So is Nakagawa's mark
+ * (nk_relay_name_has_mark, nk_relay_name_add_mark and nk_relay_name_remove_mark; #5842, 2026-12-23). */
 
 #include "nk_adhoc_relay.h"
 
@@ -112,6 +113,26 @@ bool nk_relay_nickname_ok(const char *nickname) {
 
 bool nk_relay_nickname_field_ok(const uint8_t field[NK_RELAY_NICKNAME_LEN]) {
     return field != NULL && field[0] != 0u;
+}
+
+bool nk_relay_name_has_mark(const char *name, size_t len) {
+    return name != NULL && len > NK_RELAY_NAME_MARK_LEN && len <= NK_RELAY_MARKED_NAME_MAX &&
+           name[len - 1u] == ' ' && name[len - 2u] == ' ';
+}
+
+bool nk_relay_name_add_mark(char out[NK_RELAY_NICKNAME_LEN + 1u], const char *name) {
+    out[0] = '\0';
+    if (!nk_relay_nickname_ok(name)) return false;
+    const size_t len = strlen(name); /* at most NK_RELAY_NICKNAME_LEN, checked */
+    memcpy(out, name, len + 1u);
+    if (len + NK_RELAY_NAME_MARK_LEN > NK_RELAY_MARKED_NAME_MAX) return false;
+    memcpy(out + len, "  ", NK_RELAY_NAME_MARK_LEN + 1u); /* the mark and the terminator */
+    return true;
+}
+
+void nk_relay_name_remove_mark(char *name) {
+    const size_t len = name ? strlen(name) : 0u;
+    if (nk_relay_name_has_mark(name, len)) memset(name + len - NK_RELAY_NAME_MARK_LEN, 0, NK_RELAY_NAME_MARK_LEN);
 }
 
 size_t nk_lobby_login(uint8_t out[NK_LOBBY_LOGIN_SIZE], const uint8_t mac[NK_RELAY_MAC_LEN],

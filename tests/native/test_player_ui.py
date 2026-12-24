@@ -5372,7 +5372,10 @@ class NativePlayerUiTests(unittest.TestCase):
         for name, settings in (
             ("no consent", {"online_play": True, "online_play_server": "socom.cc"}),
             ("another server's consent", {"online_play": True, "online_play_server": "socom.cc",
-                                          "online_play_consent": "elsewhere.example"}),
+                                          "online_play_consent": "elsewhere.example",
+                                          "online_play_consent_card": 2}),
+            ("an answer to an older card", {"online_play": True, "online_play_server": "socom.cc",
+                                            "online_play_consent": "socom.cc"}),
         ):
             with self.subTest(name):
                 run = self.next_ui_run("online-settings", ("WAIT_MS=100",), settings=settings)
@@ -5380,6 +5383,14 @@ class NativePlayerUiTests(unittest.TestCase):
                 assert isinstance(frames, list)
                 self.assertEqual({frame["online_play"] for frame in frames}, {"0"})
                 self.assertEqual({frame["online_play_consented"] for frame in frames}, {"0"})
+        # #5842: the card says more now, so the page opens it again after an answer to an older one.
+        for card, view in ((None, "online_play_card"), (2, "online_play_settings")):
+            with self.subTest(card=card):
+                older = {"nickname": "Player", "nickname_asked": True, "online_play": True,
+                         "online_play_server": "socom.cc", "online_play_consent": "socom.cc",
+                         **({} if card is None else {"online_play_consent_card": card})}
+                run = self.next_ui_run("online-play-settings", ("WAIT_MS=100",), settings=older)
+                self.assertEqual(self.screens(run)[-1][0], view, run["stdout"])
 
     def test_next_ui_back_held_a_normal_click_goes_back_once(self) -> None:
         """#4758: BACK on Settings > Online and developer options sits where ONLINE AND DEVELOPER
@@ -5789,7 +5800,8 @@ class NativePlayerUiTests(unittest.TestCase):
         consented = self.next_ui_run(
             "online-play-servers", ("WAIT_MS=300",),
             settings={"nickname": "Player", "nickname_asked": True, "online_play": True,
-                      "online_play_server": "socom.cc", "online_play_consent": "socom.cc"})
+                      "online_play_server": "socom.cc", "online_play_consent": "socom.cc",
+                      "online_play_consent_card": 2})
         self.assertIn("adhoc_list_request=https://metadata.ppsspp.org/adhoc-servers.json",
                       str(consented["stdout"]))
         # A settings file that says on without the card's answer is off: the picker asks for
@@ -5863,7 +5875,7 @@ class NativePlayerUiTests(unittest.TestCase):
         reason = "Live list unavailable: this version has no secure web connection."
         settings = {"nickname": "Player", "nickname_asked": True}
         consented = {**settings, "online_play": True, "online_play_server": "socom.cc",
-                     "online_play_consent": "socom.cc"}
+                     "online_play_consent": "socom.cc", "online_play_consent_card": 2}
         prefix = "[PLAYER_UI_TEST] page_text "
 
         def drawn(run: dict[str, object]) -> str:
@@ -5894,7 +5906,8 @@ class NativePlayerUiTests(unittest.TestCase):
         Online play card for it; NOT NOW leaves the server and its consent as they were, and
         only TURN ON on that card makes it the server."""
         on = {"nickname": "Player", "nickname_asked": True, "online_play": True,
-              "online_play_server": "socom.cc", "online_play_consent": "socom.cc"}
+              "online_play_server": "socom.cc", "online_play_consent": "socom.cc",
+              "online_play_consent_card": 2}
         listed = {"servers": [{"name": "Any relay", "host": "relay-any.example.org",
                                "location": "Testland", "data_mode": "AemuPostoffice"}]}
         # Five shipped rows, the own server's, its Port offset (#5052), then the list's only row.
