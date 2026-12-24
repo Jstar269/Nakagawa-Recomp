@@ -3192,6 +3192,7 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
             if (discord_row) nav.order[nav.count++] = PLAYER_UI_ID_SETTINGS_DISCORD;
             nav.order[nav.count++] = PLAYER_UI_ID_SETTINGS_NICKNAME;
             nav.order[nav.count++] = PLAYER_UI_ID_SETTINGS_ONLINE_PLAY;
+            nav.order[nav.count++] = PLAYER_UI_ID_SETTINGS_CROSS_PLAY;
             nav.order[nav.count++] = PLAYER_UI_ID_SETTINGS_LOCAL_PLAY_TOGGLE;
             nav.order[nav.count++] = PLAYER_UI_ID_SETTINGS_COVER_ART;
             if (news_row) nav.order[nav.count++] = PLAYER_UI_ID_SETTINGS_NEWS;
@@ -3236,6 +3237,22 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                                  settings_online_play_name(model), online_play_value, online_play_sentence,
                                  model->online_play, inner - 32.0f, &column)) {
                 *result = settings_op(PLAYER_UI_SETTINGS_OPEN_ONLINE_PLAY);
+            }
+            column.down = settings_online_down(&nav, PLAYER_UI_ID_SETTINGS_CROSS_PLAY);
+            {
+                /* Whom Online play and Local play let in (#4952). Its long name would widen every
+                   row's button column, so it keeps out of that and has the full row, as Show news. */
+                const WizardRow cross_row = {NK_UI_STR(SETTINGS_CROSS_PLAY), settings_on_off(model->cross_play),
+                                             NK_UI_STR(SETTINGS_CROSS_PLAY_EXPLANATION)};
+                WizardColumn cross = scr_wizard_column(ui, &cross_row, 1u, inner - 32.0f, false);
+                if (cross.cell < column.cell) cross.cell = column.cell;
+                cross.down = column.down;
+                cross.stacked = true;
+                if (scr_wizard_switch(ui, PLAYER_UI_ID_SETTINGS_CROSS_PLAY, SET_ID_TEXT + 0x61Cu,
+                                      cross_row.name, cross_row.sentence, model->cross_play,
+                                      inner - 32.0f, &cross)) {
+                    *result = settings_op(PLAYER_UI_SETTINGS_TOGGLE_CROSS_PLAY);
+                }
             }
             column.down = settings_online_down(&nav, PLAYER_UI_ID_SETTINGS_LOCAL_PLAY_TOGGLE);
             if (scr_wizard_switch(ui, PLAYER_UI_ID_SETTINGS_LOCAL_PLAY_TOGGLE, SET_ID_TEXT + 0x618u,

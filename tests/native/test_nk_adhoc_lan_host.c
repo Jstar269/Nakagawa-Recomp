@@ -791,141 +791,138 @@ static const NkLobbyEvent *join_answer(Rig *r, NkAdhocTransport *t, Events *e) {
     return e->n && e->ev[e->n - 1u].kind == NK_LOBBY_CONNECT_BSSID ? &e->ev[e->n - 1u] : NULL;
 }
 
-/* A room holds one 60 FPS setting, one cheats setting and one build (#4952): a client whose room tag
- * does not match a member's is refused by reason, the members hear nothing of it, and it stays logged
- * in and may join again. A client with no tag (a PSP, PPSSPP, an older Nakagawa) joins stock games. */
-static void test_room_refuses_other_mode_and_build(void) {
+/* Who sees whom in a Local play room (#4952): the members of a room hear nothing of a joiner whose room
+ * tag does not match theirs, nor of its leave; a joiner with a tag sees those who match and learns why
+ * the others are hidden; one with no tag (a PSP, PPSSPP, an older Nakagawa) sees the stock games. */
+static void test_room_hides_who_does_not_match(void) {
     static const NkRoomTag stock = {NK_ROOM_MODE_STOCK, {1, 1, 1, 1, 1, 1, 1, 1}};
     static const NkRoomTag sixty = {NK_ROOM_MODE_60FPS, {1, 1, 1, 1, 1, 1, 1, 1}};
     static const NkRoomTag newer = {NK_ROOM_MODE_STOCK, {2, 2, 2, 2, 2, 2, 2, 2}};
-    const NkRoomTag *const tags[5] = {NULL, &stock, &sixty, &newer, &stock};
-    const uint8_t *const macs[5] = {MAC_A, MAC_B, MAC_C, MAC_D, MAC_E};
-    static const char *const nicks[5] = {"NoTag", "Stock", "Sixty", "Newer", "Same"};
-    Rig r;
-    if (!rig_start(&r, NULL)) return;
-    NkAdhocTransport *t[5];
-    Events ev[5];
-    memset(ev, 0, sizeof ev);
-    for (unsigned i = 0u; i < 5u; i++) {
-        t[i] = rig_client(&r);
-        nk_relay_client_set_room_tag(r.c[i], tags[i]);
-        CHECK(t[i] && t[i]->ops->login(t[i], macs[i], nicks[i], PRODUCT) == NK_NET_OK, "%s logs in", nicks[i]);
-    }
-    SPIN_UNTIL(&r, stats(&r).players == 5u, 3000u);
-
-    /* The room's creator has no tag, so the check is against every member, not the creator. */
-    const NkLobbyEvent *a = join_answer(&r, t[0], &ev[0]);
-    CHECK(a && a->refused == NK_ROOM_MATCH && a->bssid[0] == 0x02u, "a client with no tag makes the room");
-    a = join_answer(&r, t[1], &ev[1]);
-    CHECK(a && a->refused == NK_ROOM_MATCH && find_connect(&ev[1], MAC_A), "a tagged one joins it");
-    SPIN_UNTIL(&r, (take(t[0], &ev[0]), find_connect(&ev[0], MAC_B) != NULL), 2000u);
-    CHECK(find_connect(&ev[0], MAC_B) && strcmp(find_connect(&ev[0], MAC_B)->nickname, "Stock") == 0,
-          "its member hears its name");
-    CHECK(find_connect(&ev[0], MAC_B) && find_connect(&ev[0], MAC_B)->has_tag &&
-              memcmp(&find_connect(&ev[0], MAC_B)->tag, &stock, sizeof stock) == 0 &&
-              find_connect(&ev[1], MAC_A) && !find_connect(&ev[1], MAC_A)->has_tag,
-          "and its tag, which a client with none does not get by it");
-    ev[0].n = ev[1].n = 0u;
-
-    a = join_answer(&r, t[2], &ev[2]);
-    CHECK(a && a->refused == NK_ROOM_OTHER_MODE && ev[2].n == 1u, "the other play mode is refused, by name");
-    a = join_answer(&r, t[3], &ev[3]);
-    CHECK(a && a->refused == NK_ROOM_OTHER_BUILD && ev[3].n == 1u, "the other build is refused, by name");
-    a = join_answer(&r, t[3], &ev[3]);
-    CHECK(a && a->refused == NK_ROOM_OTHER_BUILD, "asking again gets the same answer");
-    /* A client that gave the join up before the answer came sends a leave. */
-    CHECK(t[3]->ops->disconnect(t[3]) == NK_NET_OK, "a late leave is sent");
-    CHECK(t[3]->ops->scan(t[3]) == NK_NET_OK, "and a scan");
-    SPIN_UNTIL(&r, (take(t[3], &ev[3]), count_kind(&ev[3], NK_LOBBY_SCAN_COMPLETE) == 1u), 2000u);
-    CHECK(count_kind(&ev[3], NK_LOBBY_SCAN) == 1u, "the refused player stays logged in and sees the room");
-    take(t[0], &ev[0]);
-    take(t[1], &ev[1]);
-    CHECK(ev[0].n == 0u && ev[1].n == 0u, "the members hear nothing of the refused joins");
-
-    a = join_answer(&r, t[4], &ev[4]);
-    CHECK(a && a->refused == NK_ROOM_MATCH && find_connect(&ev[4], MAC_A) && find_connect(&ev[4], MAC_B) &&
-              count_kind(&ev[4], NK_LOBBY_CONNECT) == 2u,
-          "the same mode and build joins, and finds the two members alone");
-    NkLanHostStats s = stats(&r);
-    CHECK(s.joins_refused == 3u && s.players == 5u && s.groups == 1u && s.closed_wrong_state == 0u,
-          "three joins refused, nobody closed (%u, %u players, %u groups, %u wrong state)",
-          s.joins_refused, s.players, s.groups, s.closed_wrong_state);
-    CHECK(log_has("60 FPS game logic") && log_has("another Nakagawa build"), "the host logs each reason");
-
-    /* Once the room is empty its next maker decides. */
-    for (unsigned i = 0u; i < 5u; i++)
-        if (i != 2u && i != 3u) t[i]->ops->disconnect(t[i]);
-    SPIN_UNTIL(&r, stats(&r).groups == 0u, 2000u);
-    a = join_answer(&r, t[2], &ev[2]);
-    CHECK(a && a->refused == NK_ROOM_MATCH, "the refused player may make the room itself");
-    ev[2].n = 0u;
-    take(t[0], &ev[0]); /* the leaves of the old room */
-    a = join_answer(&r, t[0], &ev[0]);
-    CHECK(a && a->bssid[0] == 0u && a->bssid[5] == NK_ROOM_STOCK_ONLY && ev[0].n == 1u,
-          "a client with no tag cannot join 60 FPS, and hears of nobody");
-    a = join_answer(&r, t[1], &ev[1]);
-    CHECK(a && a->refused == NK_ROOM_OTHER_MODE, "nor can the stock game");
-    take(t[2], &ev[2]);
-    CHECK(ev[2].n == 0u && stats(&r).closed_wrong_state == 0u, "and the room hears nothing");
-    rig_stop(&r);
-}
-
-/* The same for cheats, both ways round, and for a client with no tag that is there first. */
-static void test_room_refuses_cheats(void) {
-    static const NkRoomTag stock = {NK_ROOM_MODE_STOCK, {1, 1, 1, 1, 1, 1, 1, 1}};
     static const NkRoomTag cheats = {NK_ROOM_MODE_CHEATS, {1, 1, 1, 1, 1, 1, 1, 1}};
-    static const struct { const NkRoomTag *first, *later; NkRoomMismatch why; const char *log; } cases[] = {
-        {&stock, &cheats, NK_ROOM_CHEATS_HERE, "it has cheats on"},
-        {&cheats, &stock, NK_ROOM_CHEATS_THERE, "the room has cheats on"},
-        {NULL, &cheats, NK_ROOM_STOCK_ONLY, "a PSP or PPSSPP"},
-        {&cheats, &cheats, NK_ROOM_MATCH, NULL},
+    const uint8_t *const macs[5] = {MAC_A, MAC_B, MAC_C, MAC_D, MAC_E};
+    static const char *const nicks[5] = {"PlayerA", "PlayerB", "PlayerC", "PlayerD", "PlayerE"};
+    /* In the order they join. `only_tagged` is "Play with PSP and PPSSPP players" off; `sees` has a bit
+     * for each player seen, by both sides unless it is in `silent` (seen, and answers nobody). */
+    static const struct {
+        const char *what;
+        struct { const NkRoomTag *tag; bool only_tagged; unsigned sees; NkRoomMismatch why; } p[5];
+        unsigned silent[5];
+        const char *log;
+    } cases[] = {
+        {"every kind", {{NULL, false, 0x1au, NK_ROOM_MATCH}, {&stock, false, 0x11u, NK_ROOM_MATCH},
+                        {&sixty, false, 0u, NK_ROOM_OTHER_MODE}, {&newer, false, 0x01u, NK_ROOM_OTHER_MODE},
+                        {&stock, false, 0x03u, NK_ROOM_OTHER_BUILD}}, {0u}, "different Nakagawa builds"},
+        {"60 FPS makes the room", {{&sixty, false, 0x10u, NK_ROOM_MATCH}, {NULL, false, 0x04u, NK_ROOM_MATCH},
+                                   {&stock, false, 0x02u, NK_ROOM_OTHER_MODE}, {&cheats, false, 0u, NK_ROOM_CHEATS_HERE},
+                                   {&sixty, false, 0x01u, NK_ROOM_OTHER_MODE}}, {0u}, "60 FPS game logic is not set"},
+        {"cheats", {{&cheats, false, 0x04u, NK_ROOM_MATCH}, {&stock, false, 0x18u, NK_ROOM_CHEATS_THERE},
+                    {&cheats, false, 0x01u, NK_ROOM_CHEATS_HERE}, {&stock, false, 0x12u, NK_ROOM_CHEATS_THERE},
+                    {&stock, false, 0x0au, NK_ROOM_CHEATS_THERE}}, {0u}, "one has cheats on"},
+        {"the switch off", {{&stock, true, 0x18u, NK_ROOM_MATCH}, {NULL, false, 0x10u, NK_ROOM_MATCH},
+                            {&newer, true, 0u, NK_ROOM_TAGGED_ONLY}, {&stock, true, 0x11u, NK_ROOM_OTHER_BUILD},
+                            {&stock, false, 0x0bu, NK_ROOM_OTHER_BUILD}}, {0u, 0x0du, 0u, 0u, 0u}, NULL},
     };
-    for (size_t i = 0u; i < sizeof cases / sizeof cases[0]; i++) {
+    for (size_t c = 0u; c < sizeof cases / sizeof cases[0]; c++) {
+        const char *const what = cases[c].what;
         Rig r;
         if (!rig_start(&r, NULL)) return;
-        NkAdhocTransport *ta = rig_client(&r);
-        NkAdhocTransport *tb = rig_client(&r);
-        nk_relay_client_set_room_tag(r.c[0], cases[i].first);
-        nk_relay_client_set_room_tag(r.c[1], cases[i].later);
-        CHECK(ta->ops->login(ta, MAC_A, "A", PRODUCT) == NK_NET_OK && tb->ops->login(tb, MAC_B, "B", PRODUCT) == NK_NET_OK,
-              "both log in");
-        SPIN_UNTIL(&r, stats(&r).players == 2u, 3000u);
-        Events ea, eb;
-        memset(&ea, 0, sizeof ea);
-        memset(&eb, 0, sizeof eb);
-        (void)join_answer(&r, ta, &ea);
-        const NkLobbyEvent *a = join_answer(&r, tb, &eb);
-        CHECK(a && a->refused == cases[i].why && (!cases[i].log || log_has(cases[i].log)),
-              "cheats case %u: the answer and the log say why", (unsigned)i);
+        NkAdhocTransport *t[5];
+        Events ev[5];
+        int pdp[5];
+        for (unsigned i = 0u; i < 5u; i++) {
+            t[i] = rig_client(&r);
+            nk_relay_client_set_room_tag(r.c[i], cases[c].p[i].tag, !cases[c].p[i].only_tagged);
+            CHECK(t[i] && t[i]->ops->login(t[i], macs[i], nicks[i], PRODUCT) == NK_NET_OK, "%s: %s logs in", what, nicks[i]);
+            pdp[i] = t[i]->ops->pdp_open(t[i], 0x500u);
+        }
+        SPIN_UNTIL(&r, stats(&r).players == 5u && stats(&r).data_conns == 5u, 3000u);
+        rig_spin(&r, 30u);
+        for (unsigned i = 0u; i < 5u; i++) {
+            const NkLobbyEvent *a = join_answer(&r, t[i], &ev[i]);
+            const NkRoomMismatch want = cases[c].p[i].why;
+            CHECK(a && a->bssid[0] == 0x02u && a->hidden == want, "%s: %s joins, and reads reason %d (%d)", what,
+                  nicks[i], (int)want, a ? (int)a->hidden : -1);
+        }
+        for (int step = 0; step < 50; step++) {
+            rig_spin(&r, 1u);
+            for (unsigned i = 0u; i < 5u; i++) take(t[i], &ev[i]);
+        }
+        for (unsigned i = 0u; i < 5u; i++) {
+            const unsigned seen = cases[c].p[i].sees | cases[c].silent[i];
+            for (unsigned o = 0u; o < 5u; o++) {
+                if (o == i) continue;
+                const NkLobbyEvent *e = find_connect(&ev[i], macs[o]);
+                CHECK((e != NULL) == ((seen >> o & 1u) != 0u), "%s: %s %s %s", what, nicks[i],
+                      seen >> o & 1u ? "hears of" : "does not hear of", nicks[o]);
+                if (e) CHECK(strcmp(e->nickname, nicks[o]) == 0, "%s: by its name", what);
+                /* A datagram each way, with the sender's number in it. */
+                const uint8_t from = (uint8_t)o;
+                (void)t[o]->ops->pdp_send(t[o], pdp[o], macs[i], 0x500u, &from, 1u);
+            }
+        }
+        unsigned got[5] = {0u};
+        for (int step = 0; step < 200; step++) {
+            rig_spin(&r, 1u);
+            for (unsigned i = 0u; i < 5u; i++) {
+                uint8_t mac[6], from = 0xffu;
+                uint16_t port;
+                uint32_t len = 0u;
+                if (t[i]->ops->pdp_recv(t[i], pdp[i], mac, &port, &from, 1u, &len) == NK_NET_OK && from < 5u)
+                    got[i] |= 1u << from;
+            }
+        }
+        for (unsigned i = 0u; i < 5u; i++)
+            CHECK(got[i] == cases[c].p[i].sees, "%s: %s gets data from 0x%02x alone (0x%02x)", what, nicks[i],
+                  cases[c].p[i].sees, got[i]);
+        CHECK(stats(&r).groups == 1u && stats(&r).players == 5u && (!cases[c].log || log_has(cases[c].log)),
+              "%s: one room, nobody closed, and the host's log says why", what);
+
+        /* Each one's leave is heard by those who heard of it. */
+        for (unsigned gone = 0u; gone < 5u; gone++) {
+            for (unsigned i = 0u; i < 5u; i++) ev[i].n = 0u;
+            CHECK(t[gone]->ops->disconnect(t[gone]) == NK_NET_OK, "%s: %s leaves", what, nicks[gone]);
+            for (int step = 0; step < 50; step++) {
+                rig_spin(&r, 1u);
+                for (unsigned i = 0u; i < 5u; i++) take(t[i], &ev[i]);
+            }
+            for (unsigned i = gone + 1u; i < 5u; i++) {
+                const unsigned seen = cases[c].p[i].sees | cases[c].silent[i];
+                CHECK(ev[i].n == (seen >> gone & 1u), "%s: %s %s it", what, nicks[i],
+                      seen >> gone & 1u ? "hears" : "does not hear");
+            }
+        }
+        CHECK(stats(&r).groups == 0u && stats(&r).closed_wrong_state == 0u, "%s: the room is empty", what);
         rig_stop(&r);
     }
 }
 
-/* The one allowed leave is the refused join's: a second, or one with no refusal, is still a packet
- * its state does not take. */
-static void test_leave_after_refusal_is_one(void) {
-    static const NkRoomTag stock = {NK_ROOM_MODE_STOCK, {0}};
-    static const NkRoomTag sixty = {NK_ROOM_MODE_60FPS, {0}};
-    Rig r;
-    if (!rig_start(&r, NULL)) return;
-    NkAdhocTransport *ta = rig_client(&r);
-    NkAdhocTransport *tb = rig_client(&r);
-    nk_relay_client_set_room_tag(r.c[0], &stock);
-    nk_relay_client_set_room_tag(r.c[1], &sixty);
-    CHECK(ta->ops->login(ta, MAC_A, "A", PRODUCT) == NK_NET_OK && tb->ops->login(tb, MAC_B, "B", PRODUCT) == NK_NET_OK,
-          "both log in");
-    SPIN_UNTIL(&r, stats(&r).players == 2u, 3000u);
-    Events ea, eb;
-    memset(&ea, 0, sizeof ea);
-    memset(&eb, 0, sizeof eb);
-    (void)join_answer(&r, ta, &ea);
-    const NkLobbyEvent *a = join_answer(&r, tb, &eb);
-    CHECK(a && a->refused == NK_ROOM_OTHER_MODE, "modes are compared when no build is known");
-    tb->ops->disconnect(tb);
-    tb->ops->disconnect(tb);
-    SPIN_UNTIL(&r, stats(&r).closed_wrong_state == 1u, 2000u);
-    CHECK(stats(&r).closed_wrong_state == 1u && stats(&r).players == 1u, "a second leave closes the connection");
-    rig_stop(&r);
+/* The members hear nothing of a hidden player on the wire either: the host itself keeps quiet, for a
+ * player with no tag has no client that could hide anybody. */
+static void test_host_keeps_quiet_to_players_without_tag(void) {
+    static const NkRoomTag sixty = {NK_ROOM_MODE_60FPS, {1, 1, 1, 1, 1, 1, 1, 1}};
+    for (int plain_first = 0; plain_first < 2; plain_first++) {
+        Rig r;
+        if (!rig_start(&r, NULL)) return;
+        NkAdhocTransport *plain = rig_client(&r), *tagged = rig_client(&r);
+        nk_relay_client_set_room_tag(r.c[1], &sixty, true);
+        CHECK(plain->ops->login(plain, MAC_A, "Plain", PRODUCT) == NK_NET_OK &&
+                  tagged->ops->login(tagged, MAC_B, "Sixty", PRODUCT) == NK_NET_OK, "both log in");
+        SPIN_UNTIL(&r, stats(&r).players == 2u, 3000u);
+        Events ep, et;
+        memset(&ep, 0, sizeof ep);
+        if (plain_first) (void)join_answer(&r, plain, &ep);
+        const NkLobbyEvent *a = join_answer(&r, tagged, &et);
+        CHECK(a && a->hidden == (plain_first ? NK_ROOM_STOCK_ONLY : NK_ROOM_MATCH) && et.n == 1u, "60 FPS joins alone");
+        if (!plain_first) (void)join_answer(&r, plain, &ep);
+        tagged->ops->disconnect(tagged);
+        for (int step = 0; step < 50; step++) {
+            rig_spin(&r, 1u);
+            take(plain, &ep);
+        }
+        CHECK(ep.n == 1u && ep.ev[0].kind == NK_LOBBY_CONNECT_BSSID && stats(&r).joins_hidden == 1u,
+              "the player with no tag hears of its room, and of nobody coming or going");
+        rig_stop(&r);
+    }
 }
 
 /* ---- timeouts ------------------------------------------------------------------------------ */
@@ -2283,9 +2280,8 @@ int main(void) {
     test_two_real_clients();
     test_ptp_send_then_close();
     test_four_real_clients();
-    test_room_refuses_other_mode_and_build();
-    test_room_refuses_cheats();
-    test_leave_after_refusal_is_one();
+    test_room_hides_who_does_not_match();
+    test_host_keeps_quiet_to_players_without_tag();
     test_idle_timeout_and_stalled_host();
     test_hostile_lobby();
     test_slow_lobby_reader();

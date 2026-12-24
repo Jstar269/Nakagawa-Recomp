@@ -794,7 +794,7 @@ static struct {
                                 send (this project's, after abandoned_joins: PPSSPP's scan has no
                                 timeout) */
     int lobby_lost_reported; /* logged dead-lobby warning once for this session */
-    unsigned refusals_shown; /* one bit per NkRoomMismatch shown to the player this session */
+    unsigned reasons_shown;  /* one bit per NkRoomMismatch shown to the player this session */
     unsigned error_events;   /* ALREADY_CONNECTED events still to deliver */
     struct { int used; uint32_t fn, arg; } handlers[ADHOCCTL_HANDLERS];
 } s_adhocctl;
@@ -1067,21 +1067,20 @@ static void adhocctl_call_handlers(CpuState *s, uint32_t gen, uint32_t sp, uint3
 }
 
 #ifndef __3DS__
-/* The game in this console does not match the room (#4952): the relay client left it before anyone's
- * data passed, or Local play's host refused it, and this console is in no group. The game's handlers
- * get the event and error of a join nobody answered (adhoc_pump_lobby's timeout, the same UNMEASURED
- * model), since a PSP has no refusal of this kind; the player is told why, once per reason in
- * each ad hoc session, as a game may ask again and again. */
-static void adhoc_join_refused(CpuState *s, uint32_t gen, uint32_t sp, uint32_t gp, NkRoomMismatch why) {
+/* This game joined a room where some players are hidden from it (#4952, nk_adhoc_relay_client.h). For
+ * the game they are not there, as consoles out of radio range are not; the player is told why, once
+ * per reason in each ad hoc session, as a game may join again and again. */
+static void adhoc_tell_hidden(NkRoomMismatch why) {
     const char *text = "Update Nakagawa on every device and rebuild the game.";
     const char *log = "a player's game comes from another Nakagawa build";
     switch (why) {
+    case NK_ROOM_MATCH: return;
     case NK_ROOM_OTHER_MODE:
         text = "Set 60 FPS the same on every device.";
         log = "a player's game runs with another 60 FPS game logic setting";
         break;
     case NK_ROOM_CHEATS_HERE:
-        text = "Turn cheats off to play online.";
+        text = "Turn cheats off to play with them.";
         log = "this game has cheats on and a player's has not";
         break;
     case NK_ROOM_CHEATS_THERE:
@@ -1093,21 +1092,17 @@ static void adhoc_join_refused(CpuState *s, uint32_t gen, uint32_t sp, uint32_t 
         log = "a player sent no room tag (a PSP, PPSSPP or an older Nakagawa, or a server that cuts the "
               "nickname field), and this is not the stock game";
         break;
-    case NK_ROOM_MATCH:
-    case NK_ROOM_OTHER_BUILD:
+    case NK_ROOM_TAGGED_ONLY:
+        text = "\"Play with PSP and PPSSPP players\" is off in Settings.";
+        log = "a player sent no room tag (a PSP, PPSSPP or an older Nakagawa, or a server that cuts the "
+              "nickname field), and SR_ADHOC_CROSS_PLAY is 0";
         break;
+    case NK_ROOM_OTHER_BUILD: break;
     }
-    fprintf(stderr, "HLE: ad hoc: not in the room: %s\n", log);
-    if (!(s_adhocctl.refusals_shown & (1u << why))) {
-        s_adhocctl.refusals_shown |= 1u << why;
-        gui_toast("Can't join the room", text);
-    }
-    s_adhocctl.lobby_group = 0;
-    s_adhocctl.state = 0;
-    s_adhocctl.request = ADHOCCTL_REQ_NONE;
-    s_adhocctl.request_due = 0u;
-    memset(s_adhoc_peers, 0, sizeof(s_adhoc_peers));
-    adhocctl_call_handlers(s, gen, sp, gp, ADHOCCTL_EVENT_ERROR, SCE_NET_ADHOCCTL_ERROR_TIMEOUT);
+    fprintf(stderr, "HLE: ad hoc: the game does not see every player in the room: %s\n", log);
+    if (s_adhocctl.reasons_shown & (1u << why)) return;
+    s_adhocctl.reasons_shown |= 1u << why;
+    gui_toast("Some players are hidden", text);
 }
 
 static void adhoc_pump_lobby(CpuState *s, uint32_t gen, uint32_t sp, uint32_t gp) {
@@ -1189,13 +1184,10 @@ static void adhoc_pump_lobby(CpuState *s, uint32_t gen, uint32_t sp, uint32_t gp
                 }
                 break;
             }
-            if (ev[i].refused != NK_ROOM_MATCH) {
-                adhoc_join_refused(s, gen, sp, gp, ev[i].refused);
-                break;
-            }
             memcpy(s_adhocctl.bssid, ev[i].bssid, 6u);
             s_adhocctl.state = 1;
             s_adhocctl.request = ADHOCCTL_REQ_NONE;
+            adhoc_tell_hidden(ev[i].hidden);
             adhocctl_call_handlers(s, gen, sp, gp, ADHOCCTL_EVENT_CONNECT, 0u);
             break;
         default:
@@ -1347,7 +1339,7 @@ static void adhocctl_teardown(void) {
     s_adhocctl.abandoned_joins = 0;
     s_adhocctl.abandoned_scans = 0;
     s_adhocctl.lobby_lost_reported = 0;
-    s_adhocctl.refusals_shown = 0u;
+    s_adhocctl.reasons_shown = 0u;
     s_adhocctl.thread_uid = 0u;
     s_adhocctl.state = 0;
     s_adhocctl.request = ADHOCCTL_REQ_NONE;
@@ -1431,7 +1423,9 @@ static int adhocctl_attach_online_transport(const uint8_t id13[13], uint32_t *ou
             (void)atexit(adhoc_process_exit);
         }
         const NkRoomTag tag = adhoc_room_tag();
-        nk_relay_client_set_room_tag(s_adhoc_relay_client, &tag);
+        /* "Play with PSP and PPSSPP players", on unless the launcher says 0. */
+        const char *cross = getenv("SR_ADHOC_CROSS_PLAY");
+        nk_relay_client_set_room_tag(s_adhoc_relay_client, &tag, !cross || strcmp(cross, "0") != 0);
         t = nk_relay_client_transport(s_adhoc_relay_client);
     }
     s_adhoc_active_transport = t;
@@ -1807,9 +1801,8 @@ int hle_net_netconf_adhoc_step(int action, uint32_t group_addr, int *phase, uint
     if (*phase == NETCONF_PHASE_JOINING) {
         if (s_adhocctl.request == ADHOCCTL_REQ_CREATE || s_adhocctl.request == ADHOCCTL_REQ_CONNECT)
             return HLE_NETCONF_ADHOC_WAITING;
-        /* The request ended without the console in the group: it timed out, the game does
-         * not match the room or the lobby was lost, and the game's handlers were told
-         * (adhoc_pump_lobby). *error stays 0. */
+        /* The request ended without the console in the group: it timed out or the lobby was
+         * lost, and the game's handlers were told (adhoc_pump_lobby). *error stays 0. */
         return HLE_NETCONF_ADHOC_FAILED;
     }
     uint8_t group[8];

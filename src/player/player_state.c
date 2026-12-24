@@ -1734,6 +1734,7 @@ void player_app_settings_init_default(PlayerSettings *settings) {
              NK_ADHOC_DEFAULT_SERVER);
     settings->online_play_consent[0] = '\0';
     settings->online_play_port_offset = NK_RELAY_PORT_OFFSET;
+    settings->cross_play = true;
     settings->local_play = false;
     settings->local_play_address[0] = '\0';
     settings->local_play_consent[0] = '\0';
@@ -2640,6 +2641,12 @@ NkResult player_app_load_settings(PlayerApp *app, const char *file_path) {
         }
     }
     {
+        /* Play with PSP and PPSSPP players (#4952): on unless the file says false. */
+        NkJsonNode *cross_node = nk_json_obj_get(root, "cross_play");
+        bool cross_val = true;
+        if (cross_node && nk_json_get_bool(cross_node, &cross_val)) app->settings.cross_play = cross_val;
+    }
+    {
         /* Local play (#4085): on only with the card's answer for the exact address and role,
            and never with Online play. An address it would refuse is dropped. */
         NkJsonNode *local_node = nk_json_obj_get(root, "local_play");
@@ -2963,6 +2970,7 @@ NkResult player_app_save_settings(const PlayerApp *app, const char *file_path) {
     player_settings_write_string(f, "online_play_consent", app->settings.online_play_consent);
     fprintf(f, "  \"online_play_port_offset\": %u,\n",
             (unsigned)app->settings.online_play_port_offset);
+    fprintf(f, "  \"cross_play\": %s,\n", app->settings.cross_play ? "true" : "false");
     fprintf(f, "  \"local_play\": %s,\n", app->settings.local_play ? "true" : "false");
     player_settings_write_string(f, "local_play_address", app->settings.local_play_address);
     player_settings_write_string(f, "local_play_consent", app->settings.local_play_consent);
@@ -5354,6 +5362,14 @@ bool player_app_set_online_play_port_offset(PlayerApp *app, const char *text) {
 refused:
     player_dev_log_add(app, "settings", "online play port offset refused: not 0 to 65535");
     return false;
+}
+
+void player_app_toggle_cross_play(PlayerApp *app) {
+    if (!app) return;
+    app->settings.cross_play = !app->settings.cross_play;
+    player_dev_log_add(app, "settings", "play with PSP and PPSSPP players %s, from the next game started",
+                       app->settings.cross_play ? "on" : "off");
+    maybe_persist_settings(app);
 }
 
 /* Local play (#4085, Experimental): the same consent rule as Online play's, for an address
@@ -9802,6 +9818,7 @@ void player_app_apply_settings_to_session(const PlayerSettings *settings,
     config->online_play = player_app_online_play_consented(settings);
     config->online_play_port_offset = settings->online_play_port_offset <= 65535u
         ? settings->online_play_port_offset : NK_RELAY_PORT_OFFSET;
+    config->cross_play = settings->cross_play;
     if (config->online_play) {
         snprintf(config->online_play_server, sizeof(config->online_play_server), "%s",
                  settings->online_play_server);

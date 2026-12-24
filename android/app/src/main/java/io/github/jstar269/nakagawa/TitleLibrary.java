@@ -111,9 +111,8 @@ final class TitleLibrary {
             Arrays.asList(
                     "NK_INPUT_PROFILE", "PSP_ISO", "PSP_VFPU_TABLES", "SDL_VIDEODRIVER",
                     "SDL_VIDEO_DRIVER", "SR_ACE", "SR_ACE_LOAD_AUTO", "SR_ACE_REPORT",
-                    "SR_ADHOC_BUILD", "SR_ADHOC_ENABLED", "SR_ADHOC_OFF_FILE",
-                    "SR_ADHOC_PORT_OFFSET",
-                    "SR_ADHOC_SERVER", "SR_BOOT_EVENT_FILE", "SR_BOOT_PATH", "SR_CHEATS",
+                    "SR_ADHOC_BUILD", "SR_ADHOC_CROSS_PLAY", "SR_ADHOC_ENABLED", "SR_ADHOC_OFF_FILE",
+                    "SR_ADHOC_PORT_OFFSET", "SR_ADHOC_SERVER", "SR_BOOT_EVENT_FILE", "SR_BOOT_PATH", "SR_CHEATS",
                     "SR_CHEATS_CHOICES", "SR_CHEATS_FILE", "SR_CODE_CAPTURE", "SR_DATAROOT",
                     "SR_DEBUG", "SR_DEVELOPER_MODE", "SR_DISC_ID", "SR_EXPERIMENTAL_60HZ",
                     "SR_FONTDIR", "SR_FPS_CAP", "SR_FSDIR", "SR_FULLSCREEN", "SR_GAME_TITLE",

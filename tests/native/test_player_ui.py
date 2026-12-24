@@ -5228,6 +5228,7 @@ class NativePlayerUiTests(unittest.TestCase):
         "online_play": str(0x456C), "online_play_toggle": str(0x456D),
         "online_play_preset": str(0x456E), "online_play_server": str(0x456F),
         "online_play_port": str(0x4567), "local_play_toggle": str(0x4710),
+        "cross_play": str(0x4713),
         "discord": str(0x4556),
         "cover_art": str(0x4563), "refresh_cover_art": str(0x4564),
         "build_cache": str(0x451A), "share_libraries": str(0x451B),
@@ -5360,7 +5361,8 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assert_nothing_on(fresh, "on a fresh data folder")
         for name, settings in (
             ("no consent", {"online_play": True, "online_play_server": "socom.cc"}),
-            ("another server's consent", {"online_play": True, "online_play_server": "socom.cc",
+            ("another server's consent", {"multiplayer_card_version": 2, "online_play": True,
+                                          "online_play_server": "socom.cc",
                                           "online_play_consent": "elsewhere.example"}),
         ):
             with self.subTest(name):
@@ -5535,7 +5537,7 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertIn(f"MOUSE_ON control={cheat_db} outside window", str(run["stderr"]))
         self.assertIn("Invalid synthetic event script", str(run["stderr"]), run["stdout"])
 
-        rows_below = (8 if os.name == "nt" else 7) + len(self.DISCORD_ROW_FOCUS)
+        rows_below = (9 if os.name == "nt" else 8) + len(self.DISCORD_ROW_FOCUS)
         scroll = ("KEY_DOWN", "WAIT_MS=40") * rows_below + laid_out
         visible = self.next_ui_run("online-settings", laid_out + scroll + aim,
                                     settings=settings, **compact)
@@ -5778,7 +5780,7 @@ class NativePlayerUiTests(unittest.TestCase):
         consented = self.next_ui_run(
             "online-play-servers", ("WAIT_MS=300",),
             settings={"nickname": "Player", "nickname_asked": True, "online_play": True,
-                      "online_play_server": "socom.cc", "online_play_consent": "socom.cc"})
+                      "multiplayer_card_version": 2, "online_play_server": "socom.cc", "online_play_consent": "socom.cc"})
         self.assertIn("adhoc_list_request=https://metadata.ppsspp.org/adhoc-servers.json",
                       str(consented["stdout"]))
         # A settings file that says on without the card's answer is off: the picker asks for
@@ -5786,7 +5788,7 @@ class NativePlayerUiTests(unittest.TestCase):
         unconsented = self.next_ui_run(
             "online-play-servers", ("WAIT_MS=300",),
             settings={"nickname": "Player", "nickname_asked": True, "online_play": True,
-                      "online_play_server": "socom.cc"})
+                      "multiplayer_card_version": 2, "online_play_server": "socom.cc"})
         self.assertNotIn("adhoc_list_request", str(unconsented["stdout"]))
 
         # With Online play off the picker shows no list and asks for nothing.
@@ -5802,24 +5804,25 @@ class NativePlayerUiTests(unittest.TestCase):
         stale = self.next_ui_run(
             "online-play-settings", ("WAIT_MS=100",),
             settings={"nickname": "Player", "nickname_asked": True, "online_play": True,
-                      "online_play_server": "socom.cc"})
+                      "multiplayer_card_version": 2, "online_play_server": "socom.cc"})
         stale_frames = stale["frames"]
         assert isinstance(stale_frames, list)
         self.assertEqual(stale_frames[0]["online_play"], "0")
 
         # Focus moves Developer -> (Discord status, on Windows) -> Nickname -> Online play ->
-        # Local play -> Download cover art -> News -> Cheats.
+        # Play with PSP and PPSSPP players -> Local play -> Download cover art -> News -> Cheats.
         order = self.next_ui_run(
             "online-settings",
             ("WAIT_MS=100",) + self.DISCORD_ROW_DOWNS +
             ("KEY_DOWN", "WAIT_MS=50", "KEY_DOWN", "WAIT_MS=50", "KEY_DOWN", "WAIT_MS=50",
-             "KEY_DOWN", "WAIT_MS=50", "KEY_DOWN", "WAIT_MS=50", "KEY_DOWN", "WAIT_MS=100"),
+             "KEY_DOWN", "WAIT_MS=50", "KEY_DOWN", "WAIT_MS=50", "KEY_DOWN", "WAIT_MS=50",
+             "KEY_DOWN", "WAIT_MS=100"),
             settings={"nickname": "Player", "nickname_asked": True},
         )
         self.assertEqual(
             self.focus_trail(order),
             [focus["developer"], *self.DISCORD_ROW_FOCUS, self.SETTINGS_NICKNAME,
-             focus["online_play"], focus["local_play_toggle"], focus["cover_art"],
+             focus["online_play"], focus["cross_play"], focus["local_play_toggle"], focus["cover_art"],
              self.SETTINGS_NEWS, self.SETTINGS_CHEATS],
         )
 
@@ -5851,7 +5854,8 @@ class NativePlayerUiTests(unittest.TestCase):
                    "came with Nakagawa.")
         reason = "Live list unavailable: this version has no secure web connection."
         settings = {"nickname": "Player", "nickname_asked": True}
-        consented = {**settings, "online_play": True, "online_play_server": "socom.cc",
+        consented = {**settings, "multiplayer_card_version": 2, "online_play": True,
+                     "online_play_server": "socom.cc",
                      "online_play_consent": "socom.cc"}
         prefix = "[PLAYER_UI_TEST] page_text "
 
@@ -5883,7 +5887,8 @@ class NativePlayerUiTests(unittest.TestCase):
         Online play card for it; NOT NOW leaves the server and its consent as they were, and
         only TURN ON on that card makes it the server."""
         on = {"nickname": "Player", "nickname_asked": True, "online_play": True,
-              "online_play_server": "socom.cc", "online_play_consent": "socom.cc"}
+              "multiplayer_card_version": 2, "online_play_server": "socom.cc",
+              "online_play_consent": "socom.cc"}
         listed = {"servers": [{"name": "Any relay", "host": "relay-any.example.org",
                                "location": "Testland", "data_mode": "AemuPostoffice"}]}
         # Five shipped rows, the own server's, its Port offset (#5052), then the list's only row.
@@ -6416,7 +6421,7 @@ class NativePlayerUiTests(unittest.TestCase):
         focus = self.SETTINGS_FOCUS
         to_switch = (("WAIT_MS=100",) + self.TO_SETTINGS_BUTTONS +
                      ("KEY_LEFT", "KEY_RETURN", "WAIT_MS=100", "WAIT_LAID_OUT=5000") +
-                     ("KEY_DOWN",) * (7 + len(self.DISCORD_ROW_FOCUS)) +
+                     ("KEY_DOWN",) * (8 + len(self.DISCORD_ROW_FOCUS)) +
                      ("WAIT_MS=100", "KEY_RETURN", "WAIT_MS=200"))
         not_now = self.next_ui_run("settings", to_switch + ("KEY_RETURN", "WAIT_MS=200"))
         said = self.achievements_said(not_now)
@@ -6429,9 +6434,9 @@ class NativePlayerUiTests(unittest.TestCase):
             return
         at = trail.index(self.SETTINGS_ACHIEVEMENTS)
         self.assertEqual(
-            trail[at - 7 - len(self.DISCORD_ROW_FOCUS):at + 2],
+            trail[at - 8 - len(self.DISCORD_ROW_FOCUS):at + 2],
             [focus["developer"], *self.DISCORD_ROW_FOCUS, self.SETTINGS_NICKNAME,
-             focus["online_play"], focus["local_play_toggle"], self.SETTINGS_COVER_ART,
+             focus["online_play"], focus["cross_play"], focus["local_play_toggle"], self.SETTINGS_COVER_ART,
              self.SETTINGS_NEWS, self.SETTINGS_CHEATS, self.SETTINGS_ACHIEVEMENTS,
              self.ACHIEVEMENTS_NOT_NOW],
             "the keyboard reaches the Achievements switch, and the card opens on NOT NOW")
@@ -6572,7 +6577,7 @@ class NativePlayerUiTests(unittest.TestCase):
         """Settings, then Online and developer, then a press on the Achievements switch."""
         return (("WAIT_MS=100",) + self.TO_SETTINGS_BUTTONS +
                 ("KEY_LEFT", "KEY_RETURN", "WAIT_MS=100", "WAIT_LAID_OUT=5000") +
-                ("KEY_DOWN",) * (7 + len(self.DISCORD_ROW_FOCUS)) +
+                ("KEY_DOWN",) * (8 + len(self.DISCORD_ROW_FOCUS)) +
                 ("WAIT_MS=100", "KEY_RETURN", "WAIT_MS=200"))
 
     def achievements_sign_in_from_files(self, answer: bytes | None,
@@ -8272,12 +8277,11 @@ class NativePlayerUiTests(unittest.TestCase):
 
             # 2. Opt-in switch on Online and developer persists download_cover_art == True
             #    (Developer -> Discord status on Windows -> Nickname -> Online play ->
-            #    Local play -> Download cover art).
+            #    Play with PSP and PPSSPP players -> Local play -> Download cover art).
             opt_in = self.next_ui_run(
                 "online-settings",
                 ("WAIT_MS=100",) + self.DISCORD_ROW_DOWNS +
-                ("KEY_DOWN", "KEY_DOWN", "KEY_DOWN", "KEY_DOWN", "KEY_RETURN", "WAIT_MS=200",
-                 "KEY_ESCAPE", "WAIT_MS=100"),
+                ("KEY_DOWN",) * 5 + ("KEY_RETURN", "WAIT_MS=200", "KEY_ESCAPE", "WAIT_MS=100"),
             )
             self.assertIn(self.SETTINGS_FOCUS["cover_art"], self.focus_trail(opt_in))
             saved = opt_in["settings"]
@@ -8371,11 +8375,11 @@ class NativePlayerUiTests(unittest.TestCase):
         )
         if isinstance(untouched["settings"], dict):
             self.assertIsNot(untouched["settings"].get("cheats"), True)
-        # Developer -> Discord status (Windows) -> Nickname -> Online play -> Local play
-        # -> Download cover art -> News -> Cheats.
+        # Developer -> Discord status (Windows) -> Nickname -> Online play -> Play with PSP and
+        # PPSSPP players -> Local play -> Download cover art -> News -> Cheats.
         turned_on = self.next_ui_run(
             "online-settings",
-            ("WAIT_MS=100",) + self.DISCORD_ROW_DOWNS + ("KEY_DOWN",) * 6
+            ("WAIT_MS=100",) + self.DISCORD_ROW_DOWNS + ("KEY_DOWN",) * 7
             + ("KEY_RETURN", "WAIT_MS=200", "KEY_ESCAPE", "WAIT_MS=100"),
         )
         saved = turned_on["settings"]
@@ -8397,7 +8401,7 @@ class NativePlayerUiTests(unittest.TestCase):
                       "WAIT_MS=500")
         # The rows under Developer mode; the switch for Achievements is disabled off Windows, and
         # a Windows build has the Discord status row (#4896).
-        rows_below = (8 if os.name == "nt" else 7) + len(self.DISCORD_ROW_FOCUS)
+        rows_below = (9 if os.name == "nt" else 8) + len(self.DISCORD_ROW_FOCUS)
         to_last_row = ("KEY_DOWN", "WAIT_MS=40") * rows_below
         for text_size in (100, 150):
             settings = {"text_size": text_size} if text_size != 100 else None
@@ -8459,7 +8463,7 @@ class NativePlayerUiTests(unittest.TestCase):
             # database.
             open_page = (
                 ("WAIT_LAID_OUT=5000",)
-                + ("KEY_DOWN",) * ((8 if os.name == "nt" else 7) + len(self.DISCORD_ROW_FOCUS))
+                + ("KEY_DOWN",) * ((9 if os.name == "nt" else 8) + len(self.DISCORD_ROW_FOCUS))
                 + ("KEY_RETURN", "WAIT_VIEW=cheat_db,5000", "WAIT_LAID_OUT=5000")
             )
             first_click = ("KEY_RETURN", "WAIT_VIEW=cheat_db_confirm,5000", "WAIT_LAID_OUT=5000")
@@ -8555,7 +8559,7 @@ class NativePlayerUiTests(unittest.TestCase):
             return re.findall(r"next_ui_cheat_db (ok=.*)", str(run["stdout"]))
 
         open_page = (
-            ("WAIT_LAID_OUT=5000",) + ("KEY_DOWN",) * (8 if os.name == "nt" else 7)
+            ("WAIT_LAID_OUT=5000",) + ("KEY_DOWN",) * (9 if os.name == "nt" else 8)
             + self.DISCORD_ROW_DOWNS
             + ("KEY_RETURN", "WAIT_VIEW=cheat_db,5000", "WAIT_LAID_OUT=5000")
         )

@@ -16518,7 +16518,7 @@ static int fair_step(CpuState *cpu, NkAdhocTransport *tp) {
     NkLobbyEvent ev[8];
     int in = 0;
     const size_t n = tp->ops->take_events(tp, ev, 8u);
-    for (size_t i = 0u; i < n; i++) in |= ev[i].kind == NK_LOBBY_CONNECT_BSSID && ev[i].refused == NK_ROOM_MATCH;
+    for (size_t i = 0u; i < n; i++) in |= ev[i].kind == NK_LOBBY_CONNECT_BSSID;
     cpu->r[4] = 2000u;
     (void)sr_syscall(cpu, NID_SCE_KERNEL_DELAY_THREAD);
 #ifdef _WIN32
@@ -16530,28 +16530,35 @@ static int fair_step(CpuState *cpu, NkAdhocTransport *tp) {
 }
 
 /* Online play against a relay that is no Nakagawa: another player has the room, then this game asks
- * for it. The game gets the event of a join, or of one nobody answered; the player gets the reason. */
+ * for it, with "Play with PSP and PPSSPP players" on (the default) and off. The game always gets the
+ * room; a player who does not match is not in its peer list, and the player reads why. */
 static void fair_main_fn(CpuState *cpu) {
     static const NkRoomTag stock = {NK_ROOM_MODE_STOCK, {0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef}};
     static const NkRoomTag sixty = {NK_ROOM_MODE_60FPS, {0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef}};
     static const NkRoomTag cheat = {NK_ROOM_MODE_CHEATS, {0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef}};
     static const struct {
         const NkRoomTag *other;
-        const char *build;
+        const char *build, *cross_play; /* SR_ADHOC_CROSS_PLAY; NULL: not set, so on */
         int timing, cheats;
         const char *says; /* NULL: they play */
     } cases[] = {
-        {&stock, "0123456789abcdef", 0, 0, NULL},
-        {&sixty, "0123456789abcdef", 1, 0, NULL},
-        {&cheat, "0123456789abcdef", 0, 1, NULL},
-        {NULL, "0123456789abcdef", 0, 0, NULL},
-        {&stock, "0123456789abcdef", 1, 0, "Set 60 FPS the same on every device."},
-        {&stock, "0123456789abcdef", 0, 1, "Turn cheats off to play online."},
-        {&cheat, "0123456789abcdef", 0, 0, "Players in this room have cheats on, and yours are off."},
-        {&stock, "fedcba9876543210", 0, 0, "Update Nakagawa on every device and rebuild the game."},
-        {&stock, NULL, 0, 0, "Update Nakagawa on every device and rebuild the game."},
-        {NULL, "0123456789abcdef", 1, 0, "Turn 60 FPS and cheats off to play with a PSP or PPSSPP."},
-        {NULL, "0123456789abcdef", 0, 1, "Turn 60 FPS and cheats off to play with a PSP or PPSSPP."},
+        {&stock, "0123456789abcdef", NULL, 0, 0, NULL},
+        {&sixty, "0123456789abcdef", NULL, 1, 0, NULL},
+        {&cheat, "0123456789abcdef", NULL, 0, 1, NULL},
+        {NULL, "0123456789abcdef", NULL, 0, 0, NULL},
+        {NULL, "0123456789abcdef", "1", 0, 0, NULL},
+        {&stock, "0123456789abcdef", NULL, 1, 0, "Set 60 FPS the same on every device."},
+        {&stock, "0123456789abcdef", NULL, 0, 1, "Turn cheats off to play with them."},
+        {&cheat, "0123456789abcdef", NULL, 0, 0, "Players in this room have cheats on, and yours are off."},
+        {&stock, "fedcba9876543210", "1", 0, 0, "Update Nakagawa on every device and rebuild the game."},
+        {&stock, NULL, NULL, 0, 0, "Update Nakagawa on every device and rebuild the game."},
+        {NULL, "0123456789abcdef", "1", 1, 0, "Turn 60 FPS and cheats off to play with a PSP or PPSSPP."},
+        {NULL, "0123456789abcdef", NULL, 0, 1, "Turn 60 FPS and cheats off to play with a PSP or PPSSPP."},
+        {&stock, "0123456789abcdef", "0", 0, 0, NULL},
+        {&sixty, "0123456789abcdef", "0", 1, 0, NULL},
+        {&stock, "fedcba9876543210", "0", 0, 0, "Update Nakagawa on every device and rebuild the game."},
+        {NULL, "0123456789abcdef", "0", 0, 0, "\"Play with PSP and PPSSPP players\" is off in Settings."},
+        {NULL, "0123456789abcdef", "0", 1, 0, "\"Play with PSP and PPSSPP players\" is off in Settings."},
     };
     static const uint8_t peer_mac[6] = {0x02u, 0x33u, 0x44u, 0x55u, 0x66u, 0x78u};
     static const uint8_t grp[8] = {'F', 'A', 'I', 'R', 'R', 'O', 'O', 'M'};
@@ -16562,7 +16569,7 @@ static void fair_main_fn(CpuState *cpu) {
         NkAdhocRelayConfig pcfg = {"127.0.0.1", s_fair_srv->lobby_port, s_fair_srv->data_port, 0u};
         NkAdhocRelayClient *peer = nk_relay_client_create(&pcfg);
         NkAdhocTransport *tp = nk_relay_client_transport(peer);
-        nk_relay_client_set_room_tag(peer, cases[c].other);
+        nk_relay_client_set_room_tag(peer, cases[c].other, true);
         int peer_in = 0;
         expect(tp->ops->login(tp, peer_mac, "Other", "TEST00004") == NK_NET_OK && tp->ops->connect(tp, grp) == NK_NET_OK,
                "fair: the other player asks for the room");
@@ -16573,6 +16580,7 @@ static void fair_main_fn(CpuState *cpu) {
         for (uint32_t i = 0u; i < 4u; i++) MEM_W8(ADH_ID + i, 0u);
         for (uint32_t i = 0u; i < 9u; i++) MEM_W8(ADH_ID + 4u + i, (uint8_t)product[i]);
         hle_test_setenv("SR_ADHOC_BUILD", cases[c].build);
+        hle_test_setenv("SR_ADHOC_CROSS_PLAY", cases[c].cross_play);
         g_timing_package_on = cases[c].timing;
         cheat_path[0] = '\0';
         if (cases[c].cheats) {
@@ -16587,17 +16595,16 @@ static void fair_main_fn(CpuState *cpu) {
         expect(adh(ADH_NID_CONNECT, adh_name(0, "FAIRROOM"), 0u, 0u) == 0u, "fair: Connect returns 0");
         for (int w = 0; w < 2000 && s_adh_events == 0u; w++) (void)fair_step(cpu, tp);
         const int joined = s_adh_events >= 1u && ADH_AT(0).event == 1 && ADH_AT(0).error == 0u && adh_state() == 1u;
-        const int refused = s_adh_events >= 1u && ADH_AT(0).event == 0 && ADH_AT(0).error == 0x80410b05u && adh_state() == 0u;
-        snprintf(msg, sizeof(msg), "fair case %u: the game %s (state=%u events=%u)", (unsigned)c,
-                 cases[c].says ? "is told that the join failed" : "is in the room", adh_state(), s_adh_events);
-        expect(cases[c].says ? refused : joined, msg);
+        snprintf(msg, sizeof(msg), "fair case %u: the game is in the room (state=%u events=%u)", (unsigned)c,
+                 adh_state(), s_adh_events);
+        expect(joined, msg);
         MEM_W32(ADH_P2_LEN, 512u);
         const uint32_t peers = adh(0xe162cb14u /* GetPeerList */, ADH_P2_LEN, ADH_P2_BUF, 0u);
-        expect(cases[c].says ? peers == 0x80410682u || MEM_R32(ADH_P2_LEN) == 0u
-                             : peers == 0u && MEM_R32(ADH_P2_LEN) == 152u,
-               "fair: the other player is listed only in the room");
+        snprintf(msg, sizeof(msg), "fair case %u: the other player is %s (0x%08x, %u bytes)", (unsigned)c,
+                 cases[c].says ? "not listed" : "listed", peers, MEM_R32(ADH_P2_LEN));
+        expect(peers == 0u && MEM_R32(ADH_P2_LEN) == (cases[c].says ? 0u : 152u), msg);
         snprintf(msg, sizeof(msg), "fair case %u: the player reads \"%s\"", (unsigned)c, s_test_toast_text);
-        expect(cases[c].says ? s_test_toasts == toasts + 1u && strcmp(s_test_toast_head, "Can't join the room") == 0 &&
+        expect(cases[c].says ? s_test_toasts == toasts + 1u && strcmp(s_test_toast_head, "Some players are hidden") == 0 &&
                                    strcmp(s_test_toast_text, cases[c].says) == 0
                              : s_test_toasts == toasts, msg);
         expect(adh(ADH_NID_TERM, 0u, 0u, 0u) == 0u, "fair: AdhocctlTerm returns 0");
@@ -16627,6 +16634,7 @@ static void test_adhoc_room_rule(void) {
     if (srv.running) {
         char srv_spec[64];
         char *build = hle_test_env_save("SR_ADHOC_BUILD");
+        char *cross_play = hle_test_env_save("SR_ADHOC_CROSS_PLAY");
         snprintf(srv_spec, sizeof(srv_spec), "127.0.0.1:%u,%u", (unsigned)srv.lobby_port, (unsigned)srv.data_port);
         s_fair_srv = &srv;
         s_fair_done = 0;
@@ -16637,12 +16645,13 @@ static void test_adhoc_room_rule(void) {
         hle_net_reset();
         adh_run(ADH_P2_MAIN, fair_main_fn);
         expect(s_fair_done == 1, "fair: every case ran");
-        expect(srv.kicked == 0, "fair: no game left a room twice");
+        expect(srv.kicked == 0, "fair: the lobby put nobody out");
         hle_net_reset();
         hle_test_setenv("SR_ADHOC_ENABLED", NULL);
         hle_test_setenv("SR_ADHOC_SERVER", NULL);
         hle_test_setenv("SR_ADHOC_PORT_OFFSET", NULL);
         hle_test_env_restore("SR_ADHOC_BUILD", build);
+        hle_test_env_restore("SR_ADHOC_CROSS_PLAY", cross_play);
         adh_fixture_end(loaded_end);
         mr_stop(&srv);
         s_fair_srv = NULL;
@@ -79535,7 +79544,7 @@ enum {
     ADH2P_ROLE_HOST = 1,
     ADH2P_ROLE_JOIN = 2,
     ADH2P_ROLE_OFFLINE = 3,
-    ADH2P_ROLE_REFUSED = 4,   /* asks for the room with another build, then another 60 FPS setting */
+    ADH2P_ROLE_HIDDEN = 4,    /* joins the room with another build, then another 60 FPS setting */
     ADH2P_WAIT_MS = 20000,    /* host time either child waits for the other at each meeting point */
     ADH2P_CHILD_MS = 90000,   /* host time the parent gives each child before stopping it */
     ADH2P_PORTS_TAKEN = 75,   /* a hosting child's exit status: another program bound a port it was given */
@@ -79763,10 +79772,10 @@ static int adh2p_request_ended(int events) {
     return s_adh_events >= (uint32_t)events;
 }
 
-/* A game whose build, then whose play mode, is not the room's (#4952): the host refuses each join, the
- * game's handler gets the ERROR event of a join that failed, the console stays out of the group with
- * no peer, and the player is told why once for each ad hoc session however often the game asks. */
-static void adh2p_refused_fn(CpuState *cpu) {
+/* A game whose build, then whose play mode, is not the room's (#4952): it has the room, as if nobody
+ * else were in it, and the player is told why once for each ad hoc session however often the game joins.
+ * The hosting child, which waits for one peer, never sees it. */
+static void adh2p_hidden_fn(CpuState *cpu) {
     static const struct { const char *build; int timing; const char *says; } cases[] = {
         {"fedcba9876543210", 0, "Update Nakagawa on every device"},
         {"0123456789abcdef", 1, "Set 60 FPS the same"},
@@ -79775,36 +79784,32 @@ static void adh2p_refused_fn(CpuState *cpu) {
     char msg[240];
     for (uint32_t i = 0u; i < 4u; i++) MEM_W8(ADH_ID + i, 0u);
     for (uint32_t i = 0u; i < 9u; i++) MEM_W8(ADH_ID + 4u + i, (uint8_t)product[i]);
-    expect(net_call(ADH_NID_NET_INIT, 0x20000u, 0x20u, 0x1000u, 0x20u, 0x1000u) == 0u, "refused join: sceNetInit returns 0");
+    expect(net_call(ADH_NID_NET_INIT, 0x20000u, 0x20u, 0x1000u, 0x20u, 0x1000u) == 0u, "hidden join: sceNetInit returns 0");
     for (size_t c = 0u; c < sizeof(cases) / sizeof(cases[0]); c++) {
         const unsigned toasts = s_test_toasts;
         hle_test_setenv("SR_ADHOC_BUILD", cases[c].build);
         g_timing_package_on = cases[c].timing;
         s_adh_events = 0u;
         expect(adh_init(0x2000u, 0x30u, ADH_ID) == 0u && adh(ADH_NID_ADD_HANDLER, ADH_HANDLER, 0u, 0u) == 0u,
-               "refused join: AdhocctlInit and AddHandler return 0");
-        for (int ask = 1; ask <= 2; ask++) {
-            expect(adh(ADH_NID_CONNECT, adh_name(0, "NKTWOPRC"), 0u, 0u) == 0u, "refused join: Connect returns 0");
-            const uint64_t asked = sr_host_monotonic_ms();
-            const int ended = adh2p_wait(cpu, adh2p_request_ended, ask);
-            snprintf(msg, sizeof(msg), "refused join %s, ask %d: the handler gets ERROR (0) with TIMEOUT at the "
-                     "host's answer, not after a wait, and the state is DISCONNECTED (state=%u events=%u %u ms)",
-                     cases[c].says, ask, adh_state(), s_adh_events, (unsigned)(sr_host_monotonic_ms() - asked));
-            expect(ended && ADH_AT(ask - 1).event == 0 && ADH_AT(ask - 1).error == 0x80410b05u && adh_state() == 0u,
-                   msg);
+               "hidden join: AdhocctlInit and AddHandler return 0");
+        for (int ask = 0; ask < 2; ask++) {
+            expect(adh(ADH_NID_CONNECT, adh_name(0, "NKTWOPRC"), 0u, 0u) == 0u, "hidden join: Connect returns 0");
+            const int joined = adh2p_wait(cpu, adh2p_request_ended, 2 * ask + 1);
+            snprintf(msg, sizeof(msg), "hidden join %s, ask %d: the game has the room (state=%u events=%u)",
+                     cases[c].says, ask, adh_state(), s_adh_events);
+            expect(joined && ADH_AT(2 * ask).event == 1 && ADH_AT(2 * ask).error == 0u && adh_state() == 1u, msg);
+            MEM_W32(ADH_P2_LEN, 512u);
+            expect(adh(ADH_NID_PEER_LIST, ADH_P2_LEN, ADH_P2_BUF, 0u) == 0u && MEM_R32(ADH_P2_LEN) == 0u,
+                   "hidden join: with nobody in it");
+            expect(adh(ADH_NID_DISCONNECT, 0u, 0u, 0u) == 0u && adh2p_wait(cpu, adh2p_request_ended, 2 * ask + 2) &&
+                       ADH_AT(2 * ask + 1).event == 2 && ADH_AT(2 * ask + 1).error == 0u,
+                   "hidden join: Disconnect gives the DISCONNECT event with error 0");
         }
-        MEM_W32(ADH_P2_LEN, 512u);
-        expect(adh(ADH_NID_PEER_LIST, ADH_P2_LEN, ADH_P2_BUF, 0u) == 0x80410682u,
-               "refused join: GetPeerList answers as out of a group");
-        snprintf(msg, sizeof(msg), "refused join: the player is told once, and why (%u: %s: %s)",
+        snprintf(msg, sizeof(msg), "hidden join: the player is told once, and why (%u: %s: %s)",
                  s_test_toasts - toasts, s_test_toast_head, s_test_toast_text);
-        expect(s_test_toasts == toasts + 1u && strcmp(s_test_toast_head, "Can't join the room") == 0 &&
+        expect(s_test_toasts == toasts + 1u && strcmp(s_test_toast_head, "Some players are hidden") == 0 &&
                    strstr(s_test_toast_text, cases[c].says), msg);
-        /* A leave after the refusal closes nothing: the host still answers. */
-        expect(adh(ADH_NID_DISCONNECT, 0u, 0u, 0u) == 0u && adh2p_wait(cpu, adh2p_request_ended, 3) &&
-                   ADH_AT(2).event == 2 && ADH_AT(2).error == 0u,
-               "refused join: Disconnect gives the DISCONNECT event with error 0");
-        expect(adh(ADH_NID_TERM, 0u, 0u, 0u) == 0u, "refused join: AdhocctlTerm returns 0");
+        expect(adh(ADH_NID_TERM, 0u, 0u, 0u) == 0u, "hidden join: AdhocctlTerm returns 0");
     }
     g_timing_package_on = 0;
     (void)net_call(ADH_NID_NET_TERM, 0u, 0u, 0u, 0u, 0u);
@@ -79857,7 +79862,7 @@ static int run_adhoc_two_process_child(int role, bool local) {
     s_adh2p_ports_taken = 0;
     s_adh2p_local_ready = ready;
     adh_run(ADH_P2_MAIN, role == ADH2P_ROLE_OFFLINE   ? adh2p_offline_fn
-                         : role == ADH2P_ROLE_REFUSED ? adh2p_refused_fn : adh2p_main_fn);
+                         : role == ADH2P_ROLE_HIDDEN  ? adh2p_hidden_fn : adh2p_main_fn);
     s_adh2p_local_ready = NULL;
     free(ready);
     hle_net_reset();
@@ -80038,8 +80043,8 @@ static bool adh2p_free_ports(uint16_t *lobby, uint16_t *data) {
     return found;
 }
 
-/* The first process hosts Local play on two free loopback ports, one of another build and play mode is
- * refused its room, and one like it joins. When
+/* The first process hosts Local play on two free loopback ports, one of another build and play mode
+ * comes and goes unseen, and one like it joins. When
  * another program binds one of those ports before the host does, the host exits with
  * ADH2P_PORTS_TAKEN and the test starts it again on fresh ports, at most ADH2P_PORT_TRIES times. */
 static void test_local_play_two_process(const char *self) {
@@ -80089,20 +80094,20 @@ static void test_local_play_two_process(const char *self) {
     snprintf(msg, sizeof(msg), "local play two-process: the host process created the group "
              "(another program took a port on %d of %d tries)", taken, tries);
     expect(group_ready, msg);
-    /* First a game the room refuses, to its end; the hosting child then expects one peer, the
-     * joiner, so it never sees the refused one. */
-    int refused_rc = -1;
+    /* First a game that does not match, to its end; the hosting child then expects one peer, the
+     * joiner, so it never sees the hidden one. */
+    int hidden_rc = -1;
     if (group_ready && hle_test_setenv("SR_LOCAL_PLAY_HOST", NULL)) {
-        Adh2pChild refused = {0};
-        adh2p_spawn(&refused, self, "--local-play-two-process-refused");
-        refused_rc = adh2p_reap(&refused, ADH2P_CHILD_MS);
+        Adh2pChild hidden = {0};
+        adh2p_spawn(&hidden, self, "--local-play-two-process-hidden");
+        hidden_rc = adh2p_reap(&hidden, ADH2P_CHILD_MS);
         adh2p_spawn(&join, self, "--local-play-two-process-join");
     }
     for (size_t i = 0; i < sizeof(env) / sizeof(env[0]); i++) hle_test_env_restore(env[i], saved[i]);
     const int host_rc = adh2p_reap(&host, ADH2P_CHILD_MS);
     const int join_rc = adh2p_reap(&join, ADH2P_CHILD_MS);
-    snprintf(msg, sizeof(msg), "local play two-process: the refused runtime passes all guest checks (exit %d)", refused_rc);
-    expect(refused_rc == 0, msg);
+    snprintf(msg, sizeof(msg), "local play two-process: the hidden runtime passes all guest checks (exit %d)", hidden_rc);
+    expect(hidden_rc == 0, msg);
     snprintf(msg, sizeof(msg), "local play two-process: the hosting runtime passes all guest checks (exit %d)", host_rc);
     expect(host_rc == 0, msg);
     snprintf(msg, sizeof(msg), "local play two-process: the joining runtime passes all guest checks (exit %d)", join_rc);
@@ -84246,8 +84251,8 @@ static int hle_selftest_main(int argc, char **argv) {
         return run_adhoc_two_process_child(ADH2P_ROLE_HOST, true);
     if (argc > 1 && strcmp(argv[1], "--local-play-two-process-join") == 0)
         return run_adhoc_two_process_child(ADH2P_ROLE_JOIN, true);
-    if (argc > 1 && strcmp(argv[1], "--local-play-two-process-refused") == 0)
-        return run_adhoc_two_process_child(ADH2P_ROLE_REFUSED, true);
+    if (argc > 1 && strcmp(argv[1], "--local-play-two-process-hidden") == 0)
+        return run_adhoc_two_process_child(ADH2P_ROLE_HIDDEN, true);
     if (argc > 1 && strcmp(argv[1], "--local-play-two-process") == 0) {
         test_local_play_two_process(argv[0]);
         fprintf(stderr, "local-play-two-process: %d checks, %d failures\n", s_checks, s_failures);

@@ -33909,7 +33909,12 @@ int main(int argc, char **argv) {
         assert(cfg.online_play == false && cfg.online_play_server[0] == '\0');
         snprintf(applied.online_play_consent, sizeof(applied.online_play_consent), "%s", "socom.cc");
         applied.online_play_port_offset = 12345u;
+        applied.cross_play = false;
         player_app_apply_settings_to_session(&applied, &cfg);
+        assert(!cfg.cross_play);
+        applied.cross_play = true;
+        player_app_apply_settings_to_session(&applied, &cfg);
+        assert(cfg.cross_play);
         assert(cfg.online_play == true);
         assert(strcmp(cfg.online_play_server, "socom.cc") == 0);
         assert(cfg.online_play_port_offset == 12345u);
@@ -33943,6 +33948,11 @@ int main(int argc, char **argv) {
             player_app_apply_settings_to_session(&applied, &cfg);
             assert(cfg.online_play && strcmp(cfg.online_play_server, "192.168.1.20") == 0);
             assert(strcmp(cfg.local_play_host, "192.168.1.20/24") == 0);
+            assert(cfg.cross_play);
+            applied.cross_play = false; /* Local play follows the same switch (#4952) */
+            player_app_apply_settings_to_session(&applied, &cfg);
+            assert(cfg.online_play && !cfg.cross_play);
+            applied.cross_play = true;
             assert(cfg.online_play_port_offset == NK_RELAY_PORT_OFFSET);
             snprintf(applied.local_play_address, sizeof(applied.local_play_address), "%s",
                      "10.0.0.7");
@@ -38117,6 +38127,7 @@ int main(int argc, char **argv) {
             /* The booleans that are on in a fresh file, none of which connects anywhere. */
             static const char *const on_by_default[] = {
                 "vsync", "share_system_libraries", "launcher_game_music",
+                "cross_play", /* whom Online play and Local play let in; both are off (#4952) */
             };
             assert(s_app2->settings.network_mode == NK_NETWORK_MODE_OFFLINE);
             assert(s_app2->settings.online_play_consent[0] == '\0');
@@ -38260,6 +38271,39 @@ int main(int argc, char **argv) {
         assert(strcmp(s_app2->settings.online_play_consent, "127.0.0.1:27312,27313") == 0);
         assert(s_app2->settings.online_play_port_offset == 12345u);
         assert(s_app2->settings.network_mode == NK_NETWORK_MODE_OFFLINE);
+        /* Play with PSP and PPSSPP players (#4952): on for a new player and for a file without the
+           key or with no boolean there, off only when the player turned it off, which is kept. */
+        {
+            static const struct { const char *file; bool on; } files[] = {
+                {"{\"schema_version\": 2}", true},
+                {"{\"schema_version\": 2, \"cross_play\": \"no\"}", true},
+                {"{\"schema_version\": 2, \"cross_play\": true}", true},
+                {"{\"schema_version\": 2, \"cross_play\": false}", false},
+            };
+            char *kept = read_text_file(test_settings_path);
+            assert(kept != NULL && s_app2->settings.cross_play);
+            for (size_t f = 0u; f < sizeof(files) / sizeof(files[0]); ++f) {
+                write_text_file(test_settings_path, files[f].file);
+                player_app_init(s_app2);
+                assert(s_app2->settings.cross_play);
+                assert(player_app_load_settings(s_app2, test_settings_path) == NK_OK);
+                assert(s_app2->settings.cross_play == files[f].on);
+                /* The switch turns it over and saves it. */
+                assert(strlen(test_settings_path) < sizeof(s_app2->settings_path));
+                memcpy(s_app2->settings_path, test_settings_path, strlen(test_settings_path) + 1u);
+                player_app_toggle_cross_play(s_app2);
+                assert(s_app2->settings.cross_play == !files[f].on);
+                player_app_init(s_app2);
+                assert(player_app_load_settings(s_app2, test_settings_path) == NK_OK);
+                assert(s_app2->settings.cross_play == !files[f].on);
+                assert(!s_app2->settings.online_play && !s_app2->settings.local_play);
+            }
+            player_app_toggle_cross_play(NULL);
+            write_text_file(test_settings_path, kept);
+            free(kept);
+            player_app_init(s_app2);
+            assert(player_app_load_settings(s_app2, test_settings_path) == NK_OK);
+        }
         /* An answer to a card that did not name all that is sent now does not count (#4952): the
            same file without the card's number, or with an older one, reads as off. */
         {

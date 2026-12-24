@@ -49,6 +49,7 @@
     X("SR_ACE_SMOOTH_DEPTH", "string", "on", "gpu_sdl3vk/ace_hud.c", "Exactly 0 stops Ace Smooth reading the GE's depth for its in-betweens.") \
     X("SR_ACE_SMOOTH_HUD", "string", "on", "gpu_sdl3vk/ace_hud.c", "Exactly 0 stops Ace Smooth reading the HUD mask of through-mode draws for its in-betweens.") \
     X("SR_ADHOC_BUILD", "string", "unset (the build is not known)", "hle_network.c", "Online play and Local play: the game's build as 16 hex digits, for the room tag; only the same one shares a room, and no other value matches any.") \
+    X("SR_ADHOC_CROSS_PLAY", "string", "1 (on)", "hle_network.c", "Online play and Local play: exactly 0 hides every player without a room tag (a PSP, PPSSPP, an older Nakagawa) from the game.") \
     X("SR_ADHOC_ENABLED", "string", "0 (off)", "hle_network.c", "Enables opt-in online ad hoc play only when set to 1; any other value keeps all host network sockets closed and online APIs refused.") \
     X("SR_ADHOC_OFF_FILE", "path", "unset (Online play stays on for the run)", "hle_network.c", "File the launcher creates when Online play is turned off during a run; once it exists, every relay connection ends and none is made again.") \
     X("SR_ADHOC_PORT_OFFSET", "number", "10000", "hle_network.c", "Optional port offset added to relay data ports for PPSSPP and community server compatibility (default 10000).") \

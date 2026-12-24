@@ -52,8 +52,7 @@
  * nk_relay_parse_ipv4_prefix, nk_relay_lan_address_ok, nk_relay_lan_peer_ok and
  * nk_relay_lan_join_ok; #4085, 2026-12-16) are this project's own: the player, the launcher and the
  * runtime check a Local play address with the same code the host does. So is the room tag
- * (nk_room_tag_*, nk_lobby_join_refusal and nk_lobby_refusal_reason; #4952, 2026-12-23 and
- * 2026-12-24). */
+ * (nk_room_tag_*; #4952, 2026-12-23 and 2026-12-24). */
 
 #include "nk_adhoc_relay.h"
 
@@ -191,35 +190,23 @@ bool nk_room_tag_get(const uint8_t field[NK_RELAY_NICKNAME_LEN], NkRoomTag *tag)
     return true;
 }
 
-NkRoomMismatch nk_room_tag_compare(const NkRoomTag *joining, const NkRoomTag *other) {
+NkRoomMismatch nk_room_tag_compare(const NkRoomTag *own, const NkRoomTag *other, bool cross_play) {
     static const uint8_t unknown[NK_ROOM_TAG_BUILD_LEN] = {0u};
-    if (!joining || !other) {
-        const NkRoomTag *const tagged = joining ? joining : other;
+    if (own && !other && !cross_play) return NK_ROOM_TAGGED_ONLY;
+    if (!own || !other) {
+        const NkRoomTag *const tagged = own ? own : other;
         return !tagged || tagged->mode == NK_ROOM_MODE_STOCK ? NK_ROOM_MATCH : NK_ROOM_STOCK_ONLY;
     }
     /* A bit no version has set so far: another version, or a damaged tag. */
-    if ((joining->mode | other->mode) & ~(NK_ROOM_MODE_60FPS | NK_ROOM_MODE_CHEATS))
+    if ((own->mode | other->mode) & ~(NK_ROOM_MODE_60FPS | NK_ROOM_MODE_CHEATS))
         return NK_ROOM_OTHER_BUILD;
-    const int differ = joining->mode ^ other->mode;
+    const int differ = own->mode ^ other->mode;
     if (differ & NK_ROOM_MODE_60FPS) return NK_ROOM_OTHER_MODE;
-    if (differ) return joining->mode & NK_ROOM_MODE_CHEATS ? NK_ROOM_CHEATS_HERE : NK_ROOM_CHEATS_THERE;
-    if (memcmp(joining->build, unknown, sizeof unknown) == 0 ||
-        memcmp(joining->build, other->build, sizeof unknown) != 0)
+    if (differ) return own->mode & NK_ROOM_MODE_CHEATS ? NK_ROOM_CHEATS_HERE : NK_ROOM_CHEATS_THERE;
+    if (memcmp(own->build, unknown, sizeof unknown) == 0 ||
+        memcmp(own->build, other->build, sizeof unknown) != 0)
         return NK_ROOM_OTHER_BUILD;
     return NK_ROOM_MATCH;
-}
-
-void nk_lobby_join_refusal(uint8_t out[NK_LOBBY_S2C_CONNECT_BSSID_SIZE], NkRoomMismatch why) {
-    memset(out, 0, NK_LOBBY_S2C_CONNECT_BSSID_SIZE);
-    out[0] = NK_LOBBY_CONNECT_BSSID;
-    out[NK_LOBBY_S2C_CONNECT_BSSID_SIZE - 1u] = (uint8_t)why;
-}
-
-NkRoomMismatch nk_lobby_refusal_reason(const uint8_t bssid[NK_RELAY_MAC_LEN]) {
-    static const uint8_t none[NK_RELAY_MAC_LEN - 1u] = {0u};
-    if (memcmp(bssid, none, sizeof none) != 0 || bssid[NK_RELAY_MAC_LEN - 1u] == 0u) return NK_ROOM_MATCH;
-    const uint8_t why = bssid[NK_RELAY_MAC_LEN - 1u];
-    return why <= NK_ROOM_STOCK_ONLY ? (NkRoomMismatch)why : NK_ROOM_OTHER_BUILD;
 }
 
 /* The whole 128-byte field, which a server may send with no terminator, then one. */

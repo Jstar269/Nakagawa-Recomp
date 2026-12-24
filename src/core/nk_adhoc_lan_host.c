@@ -33,8 +33,9 @@
  *   - A nickname and a group name are sent on with the bytes after their first zero byte zeroed.
  *     A room tag there (nk_adhoc_relay.h; #4952) goes on with the name, so each player's game can
  *     compare it as it does online.
- *   - A join that does not match a member gets a refusal in place of the group's BSSID, and one
- *     leave after it is ignored (the client may have given the join up before it read the answer).
+ *   - Two players whose games do not match do not hear of each other (host_join; #4952). Only a
+ *     joiner with a tag still hears of such a member: its own client hides it and says why. The data
+ *     relay passes nothing between the two.
  *   - CHAT is read and dropped: the project's client shows no chat, so the host relays none.
  *   - The idle timeout runs on the host's own clock, which advances at most LAN_HOST_CLOCK_STEP_MS
  *     per pump: a host that stalls (a paused game, a slow frame) does not count the stall as its
@@ -257,7 +258,6 @@ typedef struct Player {
     int group; /* index, or -1 */
     bool has_tag;
     NkRoomTag tag;
-    bool join_refused; /* the last join was refused, and no leave has come since */
 } Player;
 
 typedef struct Group {
@@ -627,8 +627,13 @@ static void send_connect(NkLanHost *h, Player *to, const Player *who, uint64_t n
     lobby_send(h, to, pkt, sizeof pkt, now);
 }
 
+static NkRoomMismatch room_mismatch(const Player *a, const Player *b) {
+    return nk_room_tag_compare(a->has_tag ? &a->tag : NULL, b->has_tag ? &b->tag : NULL, true);
+}
+
 /* disconnect_user for a player in a group: it leaves the member list, each remaining member
- * (newest first) hears OPCODE_DISCONNECT with its id, and an empty group is deleted. */
+ * (newest first) that heard of it hears OPCODE_DISCONNECT with its id, and an empty group is
+ * deleted. Heard of it: it matches, or has a tag and came later (host_join). */
 static void host_leave(NkLanHost *h, int pi, uint64_t now) {
     Player *p = &h->players[pi];
     if (p->group < 0) return;
@@ -642,7 +647,11 @@ static void host_leave(NkLanHost *h, int pi, uint64_t now) {
     uint8_t pkt[NK_LOBBY_S2C_DISCONNECT_SIZE];
     pkt[0] = NK_LOBBY_DISCONNECT;
     put_u32le(pkt + 1, p->id);
-    for (unsigned i = 0u; i < g->count; i++) lobby_send(h, &h->players[g->members[i]], pkt, sizeof pkt, now);
+    for (unsigned i = 0u; i < g->count; i++) {
+        Player *member = &h->players[g->members[i]];
+        if (room_mismatch(p, member) == NK_ROOM_MATCH || (member->has_tag && i < at))
+            lobby_send(h, member, pkt, sizeof pkt, now);
+    }
     if (g->count == 0u) memset(g, 0, sizeof *g);
     p->group = -1;
 }
@@ -664,32 +673,9 @@ static bool bssid_number_in_use(const NkLanHost *h, uint32_t low) {
     return false;
 }
 
-/* Whether the player's game can play with every member's (this project's rule, #4952). When not, the
- * player gets the refusal and the group is left as it is. */
-static bool room_tag_ok(NkLanHost *h, Player *p, const Group *g, uint64_t now) {
-    NkRoomMismatch why = NK_ROOM_MATCH;
-    for (unsigned i = 0u; i < g->count && why == NK_ROOM_MATCH; i++) {
-        const Player *member = &h->players[g->members[i]];
-        why = nk_room_tag_compare(p->has_tag ? &p->tag : NULL, member->has_tag ? &member->tag : NULL);
-    }
-    if (why == NK_ROOM_MATCH) return true;
-    uint8_t pkt[NK_LOBBY_S2C_CONNECT_BSSID_SIZE];
-    nk_lobby_join_refusal(pkt, why);
-    lobby_send(h, p, pkt, sizeof pkt, now);
-    p->join_refused = true;
-    if (h->st.joins_refused++ < LAN_HOST_LOG_PER_REASON)
-        host_log(h, "Local play host: a player's join was refused: %s",
-                 why == NK_ROOM_OTHER_MODE     ? "its 60 FPS game logic is not set as the room's"
-                 : why == NK_ROOM_OTHER_BUILD  ? "its game comes from another Nakagawa build"
-                 : why == NK_ROOM_CHEATS_HERE  ? "it has cheats on"
-                 : why == NK_ROOM_CHEATS_THERE ? "the room has cheats on"
-                                               : "a PSP or PPSSPP and a game with 60 FPS game logic or "
-                                                 "cheats cannot share a room");
-    return false;
-}
-
 /* connect_user. For each member already in the group, newest first: the member hears of the
- * joiner, then the joiner of the member. The joiner then heads the member list and hears the
+ * joiner, then the joiner of the member, if their games match (#4952; when not, only a joiner with a
+ * tag hears, and the member nothing). The joiner then heads the member list and hears the
  * group's BSSID. A new group gets a BSSID of its own. */
 static void host_join(NkLanHost *h, int pi, const uint8_t raw[NK_RELAY_GROUP_LEN], uint64_t now) {
     Player *p = &h->players[pi];
@@ -703,8 +689,6 @@ static void host_join(NkLanHost *h, int pi, const uint8_t raw[NK_RELAY_GROUP_LEN
             memcmp(g->name, name, NK_RELAY_GROUP_LEN) == 0)
             gi = (int)i;
     }
-    p->join_refused = false;
-    if (gi >= 0 && !room_tag_ok(h, p, &h->groups[gi], now)) return;
     for (unsigned i = 0u; i < NK_LAN_HOST_MAX_LOBBY && gi < 0; i++) {
         Group *g = &h->groups[i];
         if (g->used) continue;
@@ -731,11 +715,21 @@ static void host_join(NkLanHost *h, int pi, const uint8_t raw[NK_RELAY_GROUP_LEN
         return;
     }
     Group *g = &h->groups[gi];
+    NkRoomMismatch hidden = NK_ROOM_MATCH;
     for (unsigned i = 0u; i < g->count; i++) {
         Player *member = &h->players[g->members[i]];
-        send_connect(h, member, p, now);
-        send_connect(h, p, member, now);
+        const NkRoomMismatch why = room_mismatch(p, member);
+        if (why == NK_ROOM_MATCH) send_connect(h, member, p, now);
+        else hidden = why;
+        if (why == NK_ROOM_MATCH || p->has_tag) send_connect(h, p, member, now);
     }
+    if (hidden != NK_ROOM_MATCH && h->st.joins_hidden++ < LAN_HOST_LOG_PER_REASON)
+        host_log(h, "Local play host: a player and a member of its room do not see each other: %s",
+                 hidden == NK_ROOM_OTHER_MODE     ? "their 60 FPS game logic is not set the same"
+                 : hidden == NK_ROOM_OTHER_BUILD  ? "their games come from different Nakagawa builds"
+                 : hidden == NK_ROOM_STOCK_ONLY   ? "one is a PSP or PPSSPP, and the other has 60 FPS "
+                                                    "game logic or cheats on"
+                                                  : "one has cheats on and the other has not");
     for (unsigned i = g->count; i > 0u; i--) g->members[i] = g->members[i - 1u];
     g->members[0] = pi;
     g->count++;
@@ -819,7 +813,6 @@ static void host_login(NkLanHost *h, int pi, const uint8_t *pkt) {
     memcpy(p->product, product, sizeof p->product);
     p->has_tag = nk_room_tag_get(name, &p->tag);
     if (p->has_tag) nk_room_tag_put(p->name, &p->tag);
-    p->join_refused = false;
     p->group = -1;
     p->id = new_player_id(h);
     p->state = LOBBY_PLAYER;
@@ -876,8 +869,7 @@ static void lobby_process(NkLanHost *h, int pi, uint64_t now) {
             else host_join(h, pi, pkt + 1, now);
             break;
         case NK_LOBBY_DISCONNECT:
-            if (p->join_refused) p->join_refused = false;
-            else if (p->group < 0) link_mark(l, WHY_WRONG_STATE);
+            if (p->group < 0) link_mark(l, WHY_WRONG_STATE);
             else host_leave(h, pi, now);
             break;
         case NK_LOBBY_SCAN:
@@ -908,10 +900,11 @@ static bool data_bound(const DataConn *d) {
            d->state == DATA_STREAM;
 }
 
-static bool same_game(const NkLanHost *h, const DataConn *a, const DataConn *b) {
+/* Whether the two ends' players play together: one game, and games that match (#4952). */
+static bool play_together(const NkLanHost *h, const DataConn *a, const DataConn *b) {
     const Player *pa = data_owner(h, a);
     const Player *pb = data_owner(h, b);
-    return pa && pb && strcmp(pa->product, pb->product) == 0;
+    return pa && pb && strcmp(pa->product, pb->product) == 0 && room_mismatch(pa, pb) == NK_ROOM_MATCH;
 }
 
 /* Closes the other bound connection of the same player in `state` on the same local port (and,
@@ -957,7 +950,7 @@ static void data_start(NkLanHost *h, int di, uint64_t now) {
         for (unsigned i = 0u; i < NK_LAN_HOST_MAX_DATA; i++) {
             DataConn *o = &h->data[i];
             if (o->state == DATA_LISTEN && !o->link.closing && o->sport == d->dport &&
-                memcmp(o->src, d->dst, NK_RELAY_MAC_LEN) == 0 && same_game(h, o, d))
+                memcmp(o->src, d->dst, NK_RELAY_MAC_LEN) == 0 && play_together(h, o, d))
                 li = (int)i;
         }
         if (li < 0) {
@@ -989,7 +982,7 @@ static void data_start(NkLanHost *h, int di, uint64_t now) {
             DataConn *o = &h->data[i];
             if (o->state == DATA_CONNECT_WAIT && !o->link.closing && o->sport == d->dport &&
                 o->dport == d->sport && memcmp(o->src, d->dst, NK_RELAY_MAC_LEN) == 0 &&
-                memcmp(o->dst, d->src, NK_RELAY_MAC_LEN) == 0 && same_game(h, o, d) &&
+                memcmp(o->dst, d->src, NK_RELAY_MAC_LEN) == 0 && play_together(h, o, d) &&
                 (ci < 0 || o->serial > h->data[ci].serial))
                 ci = (int)i;
         }
@@ -1097,7 +1090,7 @@ static bool budget_take(NkLanHost *h, int di, size_t bytes) {
 }
 
 /* PDP frames: the receiver's MAC and port, the size, the datagram. Each goes to the PDP socket of
- * a player of the same game at that MAC and port, with the sender's MAC and port in its header.
+ * a player of the same game (play_together) at that MAC and port, with the sender's MAC and port in its header.
  * No socket there, or a receiver whose queue is full, drops it, as UDP does. */
 static void data_pdp(NkLanHost *h, int di, uint64_t now) {
     DataConn *d = &h->data[di];
@@ -1129,7 +1122,7 @@ static void data_pdp(NkLanHost *h, int di, uint64_t now) {
             for (unsigned i = 0u; i < NK_LAN_HOST_MAX_DATA && ri < 0; i++) {
                 const DataConn *o = &h->data[i];
                 if (o->state == DATA_PDP && !o->link.closing && o->sport == port &&
-                    memcmp(o->src, mac, NK_RELAY_MAC_LEN) == 0 && same_game(h, o, d))
+                    memcmp(o->src, mac, NK_RELAY_MAC_LEN) == 0 && play_together(h, o, d))
                     ri = (int)i;
             }
         }

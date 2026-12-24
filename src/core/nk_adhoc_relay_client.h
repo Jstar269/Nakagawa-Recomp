@@ -27,24 +27,23 @@ typedef struct NkAdhocRelayConfig {
 NkAdhocRelayClient *nk_relay_client_create(const NkAdhocRelayConfig *cfg);
 void nk_relay_client_destroy(NkAdhocRelayClient *client);
 
-/* One 60 FPS setting, one cheats setting and one build in a room (#4952). After this call, made
- * while logged out, each login carries this game's room tag, and the client keeps the rule, which
- * needs nothing from the server but the order in which it already answers:
- *  - The later player checks. The lobby takes joins one after another and tells a joiner of every
- *    member before it sends the group's BSSID, so a CONNECT before our BSSID names a player who was
- *    there first, and one after it names a player who came later. Two joins at once have an order
- *    too: the server's.
- *  - A member we do not match: the client leaves before it hands out anything of the room. The
- *    game's event is one CONNECT_BSSID with `refused` set, and no member.
- *  - A newcomer who does not match us leaves by the same rule, and the caller never hears of it. A
- *    PSP or PPSSPP does not know the rule and may stay: it is kept out of our view for as long.
- *  - Nothing passes meanwhile: datagrams wait until the join is decided, and those to and from a
- *    player kept out are dropped, as are its stream connects.
- *  - The tag is the login's, so a change counts from the next login. A player who comes back joins
- *    again and is then the later one.
- * A Local play host that refuses a join by itself (nk_adhoc_lan_host.h) reads the same way. Without
- * this call, or with NULL, the login carries no tag and nothing is checked. */
-void nk_relay_client_set_room_tag(NkAdhocRelayClient *client, const NkRoomTag *tag);
+/* Who plays with whom in a room (#4952): Nakagawa players with one 60 FPS setting, one cheats setting
+ * and one build, and, when cross_play is true, players without a room tag (a PSP, PPSSPP, an older
+ * Nakagawa) while this game is a stock one. After this call, made while logged out, each login carries
+ * this game's room tag, and the client hides every player of a room who does not match
+ * (nk_room_tag_compare):
+ *  - The caller never hears of a hidden player: not of its coming, not of its leave. Nobody is
+ *    refused a room and nobody leaves one, so a room that plays goes on whoever comes.
+ *  - No data passes either way. Nothing goes to a hidden player, and what arrives reaches the game
+ *    only from a player the lobby has named and who matches. While a join is unanswered it waits for
+ *    the names; before the first join of a login no name is known and nothing is checked.
+ *  - The later player reads why. The lobby names every member to a joiner before it sends the
+ *    group's BSSID, so that event says, in `hidden`, why the first hidden member is hidden.
+ *  - Two tagged players compare the same two tags, so they hide each other. A player without a tag
+ *    cannot hide anybody: it has a silent member in its list until that one leaves.
+ *  - The tag and cross_play are fixed at the login. cross_play is not sent.
+ * Without this call, or with a NULL tag, the login carries no tag and nobody is hidden. */
+void nk_relay_client_set_room_tag(NkAdhocRelayClient *client, const NkRoomTag *tag, bool cross_play);
 
 NkAdhocTransport *nk_relay_client_transport(NkAdhocRelayClient *client);
 bool nk_relay_client_lobby_connected(const NkAdhocRelayClient *client);

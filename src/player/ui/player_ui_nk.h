@@ -838,6 +838,7 @@ typedef enum {
     PLAYER_UI_SETTINGS_EDIT_ACHIEVEMENTS_PASSWORD, /* its Password: the editor, masked */
     PLAYER_UI_SETTINGS_ACHIEVEMENTS_SUBMIT,      /* its SIGN IN: the password is sent once */
     PLAYER_UI_SETTINGS_ACHIEVEMENTS_SIGN_IN_CANCEL, /* its CANCEL (and Back): the form is wiped */
+    PLAYER_UI_SETTINGS_TOGGLE_CROSS_PLAY,        /* Play with PSP and PPSSPP players (#4952) */
     PLAYER_UI_SETTINGS_TOGGLE_LOCAL_PLAY,        /* Local play (#4085): Off opens its card */
     PLAYER_UI_SETTINGS_LOCAL_PLAY_HOST_HERE,     /* its card's HOST HERE: the next own address */
     PLAYER_UI_SETTINGS_LOCAL_PLAY_JOIN,          /* its card's JOIN ANOTHER DEVICE: the editor */
@@ -1104,6 +1105,7 @@ typedef struct {
     bool online_play_console_id_locked;   /* a game runs: New console ID waits */
     const char *online_play_console_note; /* the last New console ID's result, or NULL */
     const char *online_play_port_offset;  /* "10000" */
+    bool cross_play;                      /* Play with PSP and PPSSPP players (#4952) */
     /* The card: the exact server it names and the nickname it sends. */
     const char *online_play_card_server;
     /* What the card's server reads as (nk_adhoc_relay_parse_server): the host and the two
@@ -1748,6 +1750,7 @@ enum {
     PLAYER_UI_ID_SETTINGS_LOCAL_PLAY_TOGGLE = 0x4710u, /* Online play page: Local play switch */
     PLAYER_UI_ID_LOCAL_PLAY_HOST_HERE = 0x4711u,       /* the Local play card's HOST HERE */
     PLAYER_UI_ID_LOCAL_PLAY_JOIN = 0x4712u,            /* its JOIN ANOTHER DEVICE */
+    PLAYER_UI_ID_SETTINGS_CROSS_PLAY = 0x4713u,        /* Settings > Online: Play with PSP and PPSSPP players */
     PLAYER_UI_ID_ONLINE_PLAY_SERVER_BASE = 0x4B00u    /* + the picker's row */
 };
 

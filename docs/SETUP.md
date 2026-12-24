@@ -2244,8 +2244,10 @@ the one a game saved in its place, as a PSP game can), the random console ID (a 
 Nakagawa made, never the PC's), the name of the ad hoc group (room) the game makes or joins, the
 **room tag** (an ID of the Nakagawa source the game's package was built from, and whether its 60 FPS game
 logic and cheats are on), and the game's PDP/PTP packets are sent (`ONLINE_FEATURES.md` details the exact
-protocol). The server and the others in the room receive the tag. Nakagawa players share a room only with the
-same tag, and PSP and PPSSPP players only with stock games
+protocol). The server and the others in the room receive the tag. Nakagawa
+players see only others with the same tag, and PSP and PPSSPP players only while 60 FPS game logic and cheats are
+off. The switch
+**Play with PSP and PPSSPP players**, on by default, turned off leaves only players with the same tag
 ([the rule, and the servers that cannot carry it](ONLINE_FEATURES.md#same-game-in-a-room)). No game files, saves, guest memory, host paths, or PC identifiers are sent. **New console ID** replaces
 that random ID. The advanced **Port offset** (default `10000`, the value PPSSPP uses) shifts the
 game's ports on the relay; players who want to play together need the same value. Turning Online
@@ -2255,8 +2257,8 @@ started again. Custom server entries stay local in `settings.json`. When Online 
 both off, no host socket opens and strictly-online ad hoc imports stay fail-closed.
 
 The card, the turn-off and the masking of inherited values are the player's. It always sets
-`SR_ADHOC_ENABLED`, `SR_ADHOC_SERVER`, `SR_ADHOC_PORT_OFFSET`, `SR_ADHOC_OFF_FILE` and `SR_ADHOC_BUILD` for the game
-it starts (`src/core/nk_launch.c`), off unless Online play or Local play is on, so an inherited value
+`SR_ADHOC_ENABLED`, `SR_ADHOC_SERVER`, `SR_ADHOC_PORT_OFFSET`, `SR_ADHOC_OFF_FILE`, `SR_ADHOC_BUILD` and
+`SR_ADHOC_CROSS_PLAY` for the game it starts (`src/core/nk_launch.c`), off unless Online play or Local play is on, so an inherited value
 never turns either on. A developer who runs a game executable directly with `SR_ADHOC_ENABLED=1` and
 `SR_ADHOC_SERVER` set connects to that server without the card, and without a turn-off file
 (`SR_ADHOC_OFF_FILE`) nothing but closing the game ends the connection.
@@ -2302,9 +2304,9 @@ since the host's clock advances only while its game runs. Local play and Online 
 together: turning either on turns the other off. Turning Local play off ends a running game's room
 the same way as Online play's turn-off. The launcher exports `SR_LOCAL_PLAY_HOST` (the hosting
 address and prefix) beside `SR_ADHOC_ENABLED` and `SR_ADHOC_SERVER`, empty unless this launch
-hosts, so an inherited value never makes a game listen. The room tag and its
-rule are Online play's, and the host also refuses a join that does not match. `network_mode` stays `"offline"`; Local play has its
-own `settings.json` keys (`local_play`, `local_play_address`, `local_play_consent`).
+hosts, so an inherited value never makes a game listen. The room tag, its
+rule and its switch are Online play's, and the host also keeps players who do not match apart. `network_mode` stays `"offline"`;
+Local play has its own `settings.json` keys (`local_play`, `local_play_address`, `local_play_consent`).
 
 The disc check needs no connection either: Redump's PSP list ships beside the player
 (`assets/redump/`), and a newer list is one you download yourself and import

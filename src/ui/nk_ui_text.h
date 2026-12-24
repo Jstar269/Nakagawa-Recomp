@@ -859,6 +859,8 @@ NkUiTextBackend nk_ui_text_fixed(void);
 #define NK_UI_EN_SETTINGS_COVER_ART_EXPLANATION "Downloads box art from thumbnails.libretro.com for discs in Redump's list. Others keep disc art."
 #define NK_UI_EN_SETTINGS_CREATE_AGAIN "Create again"
 #define NK_UI_EN_SETTINGS_CREATE_THE_REPORT "Create the report"
+#define NK_UI_EN_SETTINGS_CROSS_PLAY "Play with PSP and PPSSPP players"
+#define NK_UI_EN_SETTINGS_CROSS_PLAY_EXPLANATION "Also lets in players on other PSP recompilation projects. Works while 60 FPS and cheats are off. Turn this off to play only with others on the same Nakagawa version."
 #define NK_UI_EN_SETTINGS_CURRENT "Current"
 #define NK_UI_EN_SETTINGS_DECREASE "-"
 #define NK_UI_EN_SETTINGS_DEFAULT_RESOLUTION "2x"

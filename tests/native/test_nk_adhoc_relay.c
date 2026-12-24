@@ -176,51 +176,46 @@ static void test_room_tag(void) {
     CHECK(!nk_room_tag_parse_build(NULL, build), "NULL is no build");
 
     NkRoomTag other = stock;
-    CHECK(nk_room_tag_compare(&stock, &other) == NK_ROOM_MATCH, "the same mode and build match");
+    CHECK(nk_room_tag_compare(&stock, &other, true) == NK_ROOM_MATCH, "the same mode and build match");
     other.build[7]++;
-    CHECK(nk_room_tag_compare(&stock, &other) == NK_ROOM_OTHER_BUILD, "another build does not");
+    CHECK(nk_room_tag_compare(&stock, &other, true) == NK_ROOM_OTHER_BUILD, "another build does not");
     other.mode = NK_ROOM_MODE_60FPS;
-    CHECK(nk_room_tag_compare(&stock, &other) == NK_ROOM_OTHER_MODE, "the mode is named first");
+    CHECK(nk_room_tag_compare(&stock, &other, true) == NK_ROOM_OTHER_MODE, "the mode is named first");
     other.mode = NK_ROOM_MODE_CHEATS;
-    CHECK(nk_room_tag_compare(&stock, &other) == NK_ROOM_CHEATS_THERE &&
-              nk_room_tag_compare(&other, &stock) == NK_ROOM_CHEATS_HERE, "then cheats, by whose they are");
+    CHECK(nk_room_tag_compare(&stock, &other, true) == NK_ROOM_CHEATS_THERE &&
+              nk_room_tag_compare(&other, &stock, true) == NK_ROOM_CHEATS_HERE, "then cheats, by whose they are");
     memset(other.build, 0, sizeof other.build);
     other.mode = NK_ROOM_MODE_60FPS;
-    CHECK(nk_room_tag_compare(&stock, &other) == NK_ROOM_OTHER_MODE, "a mode counts without a build");
+    CHECK(nk_room_tag_compare(&stock, &other, true) == NK_ROOM_OTHER_MODE, "a mode counts without a build");
     other.mode = NK_ROOM_MODE_STOCK;
-    CHECK(nk_room_tag_compare(&stock, &other) == NK_ROOM_OTHER_BUILD &&
-              nk_room_tag_compare(&other, &stock) == NK_ROOM_OTHER_BUILD &&
-              nk_room_tag_compare(&other, &other) == NK_ROOM_OTHER_BUILD, "a build not known matches none");
+    CHECK(nk_room_tag_compare(&stock, &other, true) == NK_ROOM_OTHER_BUILD &&
+              nk_room_tag_compare(&other, &stock, true) == NK_ROOM_OTHER_BUILD &&
+              nk_room_tag_compare(&other, &other, true) == NK_ROOM_OTHER_BUILD, "a build not known matches none");
     for (unsigned mode = 4u; mode < 256u; mode++) {
         other = stock;
         other.mode = (uint8_t)mode;
-        CHECK(nk_room_tag_compare(&stock, &other) == NK_ROOM_OTHER_BUILD &&
-                  nk_room_tag_compare(&other, &stock) == NK_ROOM_OTHER_BUILD, "mode %u is another version's", mode);
+        CHECK(nk_room_tag_compare(&stock, &other, true) == NK_ROOM_OTHER_BUILD &&
+                  nk_room_tag_compare(&other, &stock, true) == NK_ROOM_OTHER_BUILD, "mode %u is another version's", mode);
     }
     /* A player with no tag runs the stock game. */
-    CHECK(nk_room_tag_compare(NULL, NULL) == NK_ROOM_MATCH && nk_room_tag_compare(&stock, NULL) == NK_ROOM_MATCH &&
-              nk_room_tag_compare(NULL, &stock) == NK_ROOM_MATCH, "it plays with a stock game of any build");
+    CHECK(nk_room_tag_compare(NULL, NULL, true) == NK_ROOM_MATCH && nk_room_tag_compare(&stock, NULL, true) == NK_ROOM_MATCH &&
+              nk_room_tag_compare(NULL, &stock, true) == NK_ROOM_MATCH, "it plays with a stock game of any build");
     for (unsigned mode = 1u; mode < 4u; mode++) {
         other.mode = (uint8_t)mode;
-        CHECK(nk_room_tag_compare(&other, NULL) == NK_ROOM_STOCK_ONLY &&
-                  nk_room_tag_compare(NULL, &other) == NK_ROOM_STOCK_ONLY, "and not with mode %u", mode);
+        CHECK(nk_room_tag_compare(&other, NULL, true) == NK_ROOM_STOCK_ONLY &&
+                  nk_room_tag_compare(NULL, &other, true) == NK_ROOM_STOCK_ONLY, "and not with mode %u", mode);
     }
 
-    uint8_t answer[NK_LOBBY_S2C_CONNECT_BSSID_SIZE];
-    NkLobbyEvent ev;
-    nk_lobby_join_refusal(answer, NK_ROOM_OTHER_BUILD);
-    CHECK(nk_lobby_parse(answer, sizeof answer, &ev) == 7 && ev.kind == NK_LOBBY_CONNECT_BSSID &&
-              ev.refused == NK_ROOM_MATCH && nk_lobby_refusal_reason(ev.bssid) == NK_ROOM_OTHER_BUILD,
-          "a refusal is a CONNECT_BSSID that names its reason; the codec alone does not judge it");
-    for (int why = NK_ROOM_OTHER_MODE; why <= NK_ROOM_STOCK_ONLY; why++) {
-        nk_lobby_join_refusal(answer, (NkRoomMismatch)why);
-        CHECK(nk_lobby_refusal_reason(answer + 1) == (NkRoomMismatch)why, "reason %d", why);
+    /* "Play with PSP and PPSSPP players" off: no player with no tag, whatever this game's own mode, and
+     * nothing else changes. */
+    for (unsigned mode = 0u; mode < 4u; mode++) {
+        other = stock;
+        other.mode = (uint8_t)mode;
+        CHECK(nk_room_tag_compare(&other, NULL, false) == NK_ROOM_TAGGED_ONLY, "off, mode %u: no player with no tag", mode);
+        CHECK(nk_room_tag_compare(&other, &other, false) == NK_ROOM_MATCH, "off, mode %u: the same tag matches", mode);
+        CHECK(nk_room_tag_compare(&other, &stock, false) == nk_room_tag_compare(&other, &stock, true),
+              "off, mode %u: another tag reads as with it on", mode);
     }
-    answer[6] = 9u;
-    CHECK(nk_lobby_refusal_reason(answer + 1) == NK_ROOM_OTHER_BUILD, "a reason not known is another build");
-    answer[6] = 0u;
-    CHECK(nk_lobby_refusal_reason(answer + 1) == NK_ROOM_MATCH &&
-              nk_lobby_refusal_reason(k_mac) == NK_ROOM_MATCH, "no other address is a refusal");
 }
 
 static void test_lobby_requests(void) {

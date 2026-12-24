@@ -1672,6 +1672,7 @@ NkResult nk_launch_prepare_session_with_declarations(
     session->config.ace_report_path[0] = '\0';
     snprintf(session->config.nickname, sizeof(session->config.nickname), "%s", NK_NICKNAME_DEFAULT);
     session->config.online_play_port_offset = NK_RELAY_PORT_OFFSET;
+    session->config.cross_play = true;
 
     NkRuntimePackageInfo package_info;
     char package_error[1024] = "";
@@ -2918,6 +2919,7 @@ static NkResult launch_start_child(NkLaunchSession *session) {
         if (adhoc_ok) launch_adhoc_build(session, build);
         snprintf(env_adhoc_build, sizeof(env_adhoc_build), "SR_ADHOC_BUILD=%s", build);
         envp[env_count++] = env_adhoc_build;
+        envp[env_count++] = session->config.cross_play ? "SR_ADHOC_CROSS_PLAY=1" : "SR_ADHOC_CROSS_PLAY=0";
     }
     /* The overlay resolves Automatic against the system as it draws, just like the launcher. */
     envp[env_count++] = session->config.reduce_motion == NK_REDUCE_MOTION_ON ? "SR_REDUCE_MOTION=on"

@@ -40,14 +40,15 @@ Developer mode switch starts off. Skipping the step keeps developer mode off.
 ## Settings > Online and developer
 
 The rows include **Developer mode**, **Discord status** in a build that can show it, **Nickname**, **Online play**,
-**Local play**, **Download cover art**, **Show news** in a build that can load the news, **Cheats**,
-**Achievements** where it can run, and **Cheat database**. The page says "Turn on online features in Settings."
-Where RetroAchievements can run, it instead says "RetroAchievements stays off until you turn it on and agree to
-what is sent." When **Achievements** is on, the page shows the account row and skips the hint.
+**Play with PSP and PPSSPP players**, **Local play**, **Download cover art**, **Show news** in a build that can load
+the news, **Cheats**, **Achievements** where it can run, and **Cheat database**. The page says "Turn on online features
+in Settings." Where RetroAchievements can run, it instead says "RetroAchievements stays off until you turn it on and
+agree to what is sent." When **Achievements** is on, the page shows the account row and skips the hint.
 
 | Switch or setting | Default | What it does |
 | --- | --- | --- |
 | Developer mode (`developer_mode`) | Off | Shows a local developer log, and on Android the import folder's path on the page of a game with no package. |
+| Play with PSP and PPSSPP players (`cross_play`) | On | Lets players without a room tag into Online play and Local play while 60 FPS game logic and cheats are off ([the rule](#same-game-in-a-room)). Turns nothing on and sends nothing. |
 | Show news (`online_news`) | Off | "Get the latest information on Nakagawa Recomp!", with the details line "Reads the news from raw.githubusercontent.com." |
 | `online_reports` | Off | Reserved for in-player reports. |
 | `news_area_version` | Written as `1` | Records the version of the news consent in this file. |
@@ -482,7 +483,7 @@ default 10000).
     for deterministic two-console selftests, and `src/core/nk_adhoc_relay_client.c/.h` implements the non-blocking
     plain-TCP `aemu_postoffice` / PPSSPP relay client (`relay-client-selftest`).
   - **Config seam & tests:** the launcher always exports `SR_ADHOC_ENABLED`, `SR_ADHOC_SERVER`,
-    `SR_ADHOC_PORT_OFFSET`, `SR_ADHOC_OFF_FILE`, `SR_LOCAL_PLAY_HOST` and `SR_ADHOC_BUILD`
+    `SR_ADHOC_PORT_OFFSET`, `SR_ADHOC_OFF_FILE`, `SR_LOCAL_PLAY_HOST`, `SR_ADHOC_BUILD` and `SR_ADHOC_CROSS_PLAY`
     (`src/core/nk_launch.c`), so an inherited value never turns Online play or Local play on: with **Online play**
     on, `1`, the server, the user's **Port offset** and the turn-off marker file; with **Local play** on, `1`, the room's address as the server,
     the default port offset `10000` and the same marker file, and on the hosting device `SR_LOCAL_PLAY_HOST` with
@@ -528,8 +529,14 @@ default 10000).
 ### Same game in a room
 
 Online play and Local play share one rule ([#4952](https://github.com/Jstar269/nakagawa-recomp/issues/4952)):
-**Nakagawa players share a room only when their build, their 60 FPS game logic and their cheats setting are the same.
-A PSP or PPSSPP player shares a room only with stock games: 60 FPS game logic and cheats off.**
+**Nakagawa players see each other in a room only when their build, their 60 FPS game logic and their cheats setting
+are the same. A player without a room tag (a PSP, PPSSPP, another recompilation project that speaks the protocol, or
+an older Nakagawa) sees and is seen by stock games: 60 FPS game logic and cheats off.**
+
+The switch **Play with PSP and PPSSPP players** (Settings > Online and developer, `cross_play` in `settings.json`, on
+by default and on for a file without the key) is for the second sentence. Off, a game sees only players with its own
+tag. It is a choice of whom to play with: it is compared on the device, never sent, and contacts nothing. It counts from
+the next game started (`SR_ADHOC_CROSS_PLAY`).
 
 It is a courtesy between honest players, so that nobody plays an unfair or drifting match by accident. It is no
 protection: a changed program can send any tag, and one that sends none is taken for a PSP.
@@ -544,19 +551,22 @@ protection: a changed program can send any tag, and one that sends none is taken
     known (a game run outside a package), match nobody.
   - A tag comes from a stranger. Its place, mark and values are checked, it is only compared, and nothing of it is
     shown, logged, or used as a path or a format.
-- **Who gives way.** The later player. The lobby takes joins one at a time and tells a joiner of every member before it
-  sends the room's BSSID, so a member named before it was there first, and one named after it came later. Two joins at
-  once also have an order: the server's.
-  - The later player's game compares itself with every member. On a mismatch it leaves before it learns of anybody or
-    any data passes; the game is told that the join failed, as when nobody answers, and the card "Can't join the room"
-    says why, once for each reason in an ad hoc session.
-  - The players in the room go on. Their games never hear of a player who does not match.
-  - A PSP, PPSSPP or older Nakagawa does not know the rule, so it can stay in a room of 60 FPS or cheating games. Those
-    games do not see it and drop its data, and it finds nobody who answers. While it stays, a matching Nakagawa player
-    who comes after it cannot join either.
-- **Changes and reconnects.** 60 FPS game logic and cheats are fixed when a game starts, and the tag is sent with each
-  login, so a changed setting counts from the next start. A player who drops out and comes back joins again, and is then
-  the later one.
+- **No match means invisible.** The relay client compares its own tag with every player the lobby names. One that does
+  not match never reaches the game: it is in no peer list, its coming and going are not told, nothing is sent to it, and
+  nothing it sends arrives. Data from a player the lobby has not named yet is dropped too.
+  - The room goes on whoever comes, and two groups that don't match can use the same room name side by side. Nobody
+    leaves a room over a mismatch: one PSP in a 60 FPS room would then keep every later matching player out, and a
+    game that asks again and again would come and go in the others' lists each time.
+  - The later player reads why. The lobby names every member to a joiner before it sends the room's BSSID, so a
+    player named before it was there first. The message "Some players are hidden" gives the reason, once for each
+    reason in an ad hoc session. The players already in the room see no message.
+  - A PSP, PPSSPP or older Nakagawa cannot hide anybody. On a server, a hidden Nakagawa player stays in its list and
+    never answers. Local play's host keeps the two apart itself.
+  - The switch is each player's own. With a PSP in the room, a player with it off sees one player fewer than a
+    matching player with it on.
+- **Changes and reconnects.** 60 FPS game logic, cheats and the switch are fixed when a game starts, and the tag is sent
+  with each login, so a changed setting counts from the next start. A player who drops out and comes back joins again,
+  and is then the later one.
 - **Which servers pass the tag on.** Read from their public source on 2026-12-24; no server was contacted.
   - PPSSPP's server (`Core/HLE/proAdhocServer.cpp` at `3bc60270` and v1.20.3, GPL-2.0-or-later) and the original aemu
     server (`pspnet_adhocctl_server/user.c` of [Kethen/aemu](https://github.com/Kethen/aemu) at `f6bc457e`, PRO ONLINE,
@@ -564,7 +574,8 @@ protection: a changed program can send any tag, and one that sends none is taken
   - **aemu_postoffice's own lobby cuts it at the zero byte** (`adhocctl/server_cpp/client.cpp` of
     [Kethen/aemu_postoffice](https://github.com/Kethen/aemu_postoffice) at `02abf18f`, `5605688f` and `d7450eea`,
     GPL-3.0-only). Behind it every Nakagawa player looks like a PSP: stock games play together whatever their
-    build, and a game with 60 FPS game logic or cheats cannot join anybody, not even a game like itself.
+    build, and a game with 60 FPS game logic or cheats, or with the switch off, sees nobody, not even a game like
+    itself.
   - Which of these programs `socom.cc`, the ArenaAnywhere relays or any other listed server runs is not known. No
     public source of an ArenaAnywhere lobby was found.
 - **An older card's answer does not count.** The Online play and Local play cards name the build ID and the two
@@ -595,9 +606,10 @@ client already speaks, so the same client serves Local play and Online play.
   Every byte from a socket is hostile: a state machine per connection, bounded packet sizes, peers (16 players),
   connections, queued bytes and rates, handshake, idle and slow-reader timeouts, and no path from a packet to a
   file, a host call, guest memory or an outbound connection.
-- **The same game for everyone.** [The rule of a room](#same-game-in-a-room) holds here too. The host also checks each
-  join against every member and refuses one that does not match, so the members hear nothing of it. It passes the room
-  tag on with the nickname, as a server does.
+- **The same game for everyone.** [The rule of a room](#same-game-in-a-room) and its switch hold here too. The host
+  passes the room tag on with the nickname, as a server does, and also keeps players who don't match apart itself:
+  the members hear nothing of such a joiner, not even on a PSP, and no data passes between them. It does not know who
+  turned the switch off; that player's own client does the hiding.
 - **Pauses.** The host is pumped with the game's own ad hoc threads, and its clock advances at most 250 ms a pump,
   so while the hosting game is paused the room waits and nobody is timed out for it. A joining player whose game
   stays paused longer than the idle limit (15 seconds) leaves the room, as a PSP that stops answering does.

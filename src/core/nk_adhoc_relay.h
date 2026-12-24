@@ -104,15 +104,15 @@ typedef struct NkRoomTag {
     uint8_t mode;
     uint8_t build[NK_ROOM_TAG_BUILD_LEN]; /* all zero: not known */
 } NkRoomTag;
-/* Why two games cannot share a room, for the one that asks to join. The value is also the last
- * byte of a Local play host's refusal. */
+/* Why a game does not see another player. */
 typedef enum NkRoomMismatch {
     NK_ROOM_MATCH = 0,
     NK_ROOM_OTHER_MODE = 1,
     NK_ROOM_OTHER_BUILD = 2,
-    NK_ROOM_CHEATS_HERE = 3,  /* the joining game has cheats on, the other does not */
+    NK_ROOM_CHEATS_HERE = 3,  /* this game has cheats on, the other does not */
     NK_ROOM_CHEATS_THERE = 4, /* the other way round */
-    NK_ROOM_STOCK_ONLY = 5    /* one of the two has no tag, and the other is not the stock game */
+    NK_ROOM_STOCK_ONLY = 5,   /* one of the two has no tag, and the other is not the stock game */
+    NK_ROOM_TAGGED_ONLY = 6   /* the other has no tag, and this player plays only with those who do */
 } NkRoomMismatch;
 
 /* The checks PPSSPP's ad hoc server makes of a LOGIN packet (login_user_data), in its order:
@@ -150,15 +150,10 @@ bool nk_room_tag_parse_build(const char *text, uint8_t build[NK_ROOM_TAG_BUILD_L
 void nk_room_tag_put(uint8_t field[NK_RELAY_NICKNAME_LEN], const NkRoomTag *tag);
 /* The tag of a nickname field; false, with *tag all zero, when it carries none. */
 bool nk_room_tag_get(const uint8_t field[NK_RELAY_NICKNAME_LEN], NkRoomTag *tag);
-/* Whether the joining game can play with another; NULL is a player with no tag. The mode is
- * compared first, then the build. A build that is not known matches none. */
-NkRoomMismatch nk_room_tag_compare(const NkRoomTag *joining, const NkRoomTag *other);
-/* The host's answer to a join it refuses: a CONNECT_BSSID, as every join gets one, whose address
- * is zero but for the reason, which no group has. why is not NK_ROOM_MATCH. */
-void nk_lobby_join_refusal(uint8_t out[NK_LOBBY_S2C_CONNECT_BSSID_SIZE], NkRoomMismatch why);
-/* The reason such an address carries, or NK_ROOM_MATCH for any other. A reason this version does
- * not know came from another build. */
-NkRoomMismatch nk_lobby_refusal_reason(const uint8_t bssid[NK_RELAY_MAC_LEN]);
+/* Whether this game can play with another; NULL is a player with no tag. The mode is compared
+ * first, then the build. A build that is not known matches none. cross_play is this player's own
+ * choice ("Play with PSP and PPSSPP players"): false lets no player without a tag match. */
+NkRoomMismatch nk_room_tag_compare(const NkRoomTag *own, const NkRoomTag *other, bool cross_play);
 
 typedef struct NkLobbyEvent {
     NkLobbyOpcode kind;
@@ -169,8 +164,8 @@ typedef struct NkLobbyEvent {
     uint32_t peer_id;                            /* CONNECT, DISCONNECT: the server's id */
     bool has_tag;                                /* CONNECT: the nickname field carries a room tag */
     NkRoomTag tag;
-    NkRoomMismatch refused;                      /* CONNECT_BSSID from a client with a room tag:
-                                                  * this game is not in the room, and why */
+    NkRoomMismatch hidden;                       /* CONNECT_BSSID from a client with a room tag: why
+                                                  * it hides a player who was in the room first */
 } NkLobbyEvent;
 
 #define NK_LOBBY_NEED_MORE 0
