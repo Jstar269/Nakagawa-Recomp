@@ -49,9 +49,31 @@ def synthetic_pe(marker: str) -> bytes:
     return bytes(image) + marker.encode("ascii")
 
 CAPTION_HARNESS = r'''
+#include <stdlib.h>
+/* recomp.h's free of the title it read: the bytes are spoiled, so a use after it shows. */
+void title_free(void *value);
+#define free(value) title_free(value)
 #include "recomp.h"
+#undef free
 #include <string.h>
+#include <wchar.h>
 static int fails;
+/* hle.c's reader, answering `env_value` for SR_GAME_TITLE alone. */
+static const char *env_value;
+static char env_bytes[64];
+static int env_reads, env_frees;
+int sr_utf8_env_alloc(const wchar_t *name, char **value_out, int *present_out) {
+    *present_out = env_value && wcscmp(name, L"SR_GAME_TITLE") == 0;
+    *value_out = *present_out ? strcpy(env_bytes, env_value) : NULL;
+    env_reads += *present_out;
+    return 1;
+}
+void title_free(void *value) {
+    if (value == env_bytes) { memset(env_bytes, '!', sizeof env_bytes - 1); env_frees++; }
+}
+#define EXPECT_ENV(value, want) do { char o[SR_WINDOW_TITLE_GAME_MAX + 1]; env_value = value; \
+    size_t n = sr_window_title_from_env(o, sizeof o); \
+    if (strcmp(o, want) || n != strlen(want)) { printf("FAIL env %s -> [%s]\n", #value, o); fails++; } } while (0)
 #define MONSTER_HUNTER \
     "\xe3\x83\xa2\xe3\x83\xb3\xe3\x82\xb9\xe3\x82\xbf\xe3\x83\xbc\xe3\x83\x8f\xe3\x83\xb3" \
     "\xe3\x82\xbf\xe3\x83\xbc\xe3\x83\x9d\xe3\x83\xbc\xe3\x82\xbf\xe3\x83\x96\xe3\x83\xab"
@@ -83,6 +105,12 @@ int main(void) {
     for (int i = 0; i < 60; i++) memcpy(big + i * 3, "\xe3\x82\xb2", 3);
     sr_window_title_format(big, o, sizeof o);
     if (sr_window_title_utf8_len((const unsigned char *)o + strlen(o) - 3) != 3) { puts("FAIL split"); fails++; }
+    EXPECT_ENV("Ast\xc3\xa9rix", "Ast\xc3\xa9rix");
+    EXPECT_ENV("  A\n B", "A B");
+    EXPECT_ENV(NULL, "");
+    if (env_reads != 2 || env_frees != 2) {
+        printf("FAIL %d title(s) read, %d freed\n", env_reads, env_frees); fails++;
+    }
     char tiny[8]; sr_window_title_format("abc", tiny, sizeof tiny);
     if (strcmp(tiny, "Nakagaw")) { puts("FAIL tiny"); fails++; }
     return fails;
@@ -855,11 +883,12 @@ class TestHleFontSpecTable(unittest.TestCase):
 
     def test_window_caption_wiring(self):
         """The launcher hands the title over as Unicode. The narrow getenv would give the PC's code
-        page on Windows, whose bytes the sanitiser drops, so both readers take the UTF-8 value
-        (#5636; test_env_registry refuses a narrow read anywhere in the runtime)."""
-        for name in ("driver.c", "gui.c"):
-            source = (ROOT / "src" / "rt" / name).read_text(encoding="utf-8")
-            self.assertIn('sr_utf8_env_alloc(L"SR_GAME_TITLE"', source, name)
+        page on Windows, whose bytes the sanitiser drops, so the caption and the pause menu both
+        take sr_window_title_from_env's UTF-8 value (#5636; test_env_registry refuses a narrow read
+        anywhere in the runtime, and test_native_driver_hardening checks the caption gui_init gets)."""
+        gui = (ROOT / "src" / "rt" / "gui.c").read_text(encoding="utf-8")
+        self.assertRegex(gui, r"\(void\)sr_window_title_from_env\(game_title, sizeof\(game_title\)\);\s+"
+                              r"model\.title_name = game_title;")
         launch = (ROOT / "src" / "core" / "nk_launch.c").read_text(encoding="utf-8")
         self.assertIn('"SR_GAME_TITLE=%s", session->game_title', launch)
         self.assertIn('"%s", game->title_name', launch)

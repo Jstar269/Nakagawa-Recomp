@@ -969,11 +969,9 @@ have_image:;
     for (int i = 1; i < argc; i++) if (strcmp(argv[i], "--sched") == 0) use_sched = 1;
     for (int i = 1; i < argc; i++) if (strcmp(argv[i], "--gui") == 0) {
         char caption[SR_WINDOW_TITLE_CAP];
-        char *game_title = NULL;
-        int game_title_present = 0;
-        (void)sr_utf8_env_alloc(L"SR_GAME_TITLE", &game_title, &game_title_present);
+        char game_title[SR_WINDOW_TITLE_GAME_MAX + 1];
+        (void)sr_window_title_from_env(game_title, sizeof(game_title));
         sr_window_title_format(game_title, caption, sizeof(caption));
-        free(game_title);
         gui_init(caption);
         gui_requested = 1;
         use_sched = 1;

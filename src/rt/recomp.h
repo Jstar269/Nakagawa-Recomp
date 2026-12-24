@@ -2490,8 +2490,8 @@ uint32_t ge_get_cmd(uint32_t cmd);
 /* Window caption for the running game: "<SR_APP_TITLE> - <game title>". The launcher hands the
  * title of the user's own disc (PARAM.SFO TITLE) to the runtime in SR_GAME_TITLE; these turn it
  * into a safe caption. No game names live here: with no title, or one that sanitises to nothing,
- * the caption is the plain SR_APP_TITLE. Read SR_GAME_TITLE with sr_utf8_env_alloc: on Windows the
- * narrow getenv gives the PC's code page, whose bytes sr_window_title_sanitize drops (#5636). */
+ * the caption is the plain SR_APP_TITLE. Read SR_GAME_TITLE with sr_window_title_from_env: on Windows
+ * the narrow getenv gives the PC's code page, whose bytes sr_window_title_sanitize drops (#5636). */
 #define SR_WINDOW_TITLE_APP SR_APP_TITLE
 #define SR_WINDOW_TITLE_GAME_MAX 96   /* bytes of game title kept, on a character boundary */
 #define SR_WINDOW_TITLE_CAP (sizeof(SR_WINDOW_TITLE_APP) + 3 + SR_WINDOW_TITLE_GAME_MAX + 1)
@@ -2546,6 +2546,17 @@ static inline size_t sr_window_title_sanitize(const char *raw, char *out, size_t
         p += len;
     }
     out[n] = '\0';
+    return n;
+}
+
+/* The launcher's SR_GAME_TITLE as sr_window_title_sanitize leaves it: empty when unset or unreadable.
+ * Returns the byte length. */
+static inline size_t sr_window_title_from_env(char *out, size_t cap) {
+    char *raw = NULL;
+    int present = 0;
+    (void)sr_utf8_env_alloc(L"SR_GAME_TITLE", &raw, &present);
+    size_t n = sr_window_title_sanitize(raw, out, cap);
+    free(raw);
     return n;
 }
 

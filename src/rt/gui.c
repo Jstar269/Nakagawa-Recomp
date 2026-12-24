@@ -1385,7 +1385,32 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l) {
     if (m == WM_KEYDOWN && w == VK_ESCAPE) { PostQuitMessage(0); return 0; }
     /* F1 hides the render notice (#2151): this window has no pause menu to do it. */
     if (m == WM_KEYDOWN && w == VK_F1) { gui_render_notice_dismiss(); return 0; }
-    return DefWindowProc(h, m, w, l);
+    return DefWindowProcW(h, m, w, l);
+}
+
+/* The GDI window is a Unicode one, so its caption keeps the letters outside the PC's code page
+ * (#5636). That takes the W function for the class, the window and the default procedure alike: a
+ * class registered with RegisterClassA makes an ANSI window whatever creates it.
+ * Returns 0, or the Win32 error that refused the class. */
+static DWORD gdi_window_class_register(void) {
+    WNDCLASSW wc = {0};
+    wc.lpfnWndProc = wndproc;
+    wc.hInstance = GetModuleHandleW(NULL);
+    wc.lpszClassName = L"psp_recomp";
+    wc.hCursor = LoadCursor(0, IDC_ARROW);
+    DWORD error = RegisterClassW(&wc) ? 0u : GetLastError();
+    /* A class left by an earlier gui_init is still the one this window needs. */
+    return error == ERROR_CLASS_ALREADY_EXISTS ? 0u : error;
+}
+
+/* `title` is UTF-8, bounded by SR_WINDOW_TITLE_CAP as sr_window_title_format makes it; one that
+ * does not convert leaves the plain SR_APP_TITLE. NULL as CreateWindowW, with its last error. */
+static HWND gdi_window_create(const char *title, DWORD style, int x, int y, int w, int h) {
+    WCHAR caption[SR_WINDOW_TITLE_CAP];   /* UTF-16 never takes more units than UTF-8 takes bytes */
+    const int cap = (int)(sizeof(caption) / sizeof(caption[0]));
+    if (!title || !MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, title, -1, caption, cap))
+        MultiByteToWideChar(CP_UTF8, 0, SR_APP_TITLE, -1, caption, cap);
+    return CreateWindowW(L"psp_recomp", caption, style, x, y, w, h, 0, 0, GetModuleHandleW(NULL), 0);
 }
 #endif /* _WIN32: the keyboard fallback and the window class are Win32-only */
 
@@ -2634,14 +2659,7 @@ void gui_init(const char *title) {
     }
 #endif
 #ifdef _WIN32
-    WNDCLASSA wc = {0};
-    wc.lpfnWndProc = wndproc;
-    wc.hInstance = GetModuleHandleA(0);
-    wc.lpszClassName = "psp_recomp";
-    wc.hCursor = LoadCursor(0, IDC_ARROW);
-    /* A class left by an earlier gui_init is still the one this window needs. */
-    DWORD class_error = RegisterClassA(&wc) ? 0u : GetLastError();
-    if (class_error == ERROR_CLASS_ALREADY_EXISTS) class_error = 0u;
+    const DWORD class_error = gdi_window_class_register();
     RECT r = {0, 0, PSP_W * 2, PSP_H * 2};
     AdjustWindowRect(&r, WS_OVERLAPPEDWINDOW, FALSE);
     /* Centred on the monitor that holds the launcher window, as the SDL presenter does
@@ -2676,9 +2694,9 @@ void gui_init(const char *title) {
      * window on the desktop (#3347). Not visible, it is not raised for the launcher either. */
     const char *hidden_env = getenv("SR_WINDOW_HIDDEN");
     const bool window_hidden = hidden_env && hidden_env[0] && strcmp(hidden_env, "0") != 0;
-    s_hwnd = CreateWindowA("psp_recomp", title ? title : SR_APP_TITLE,
+    s_hwnd = gdi_window_create(title,
         WS_OVERLAPPEDWINDOW | (window_hidden ? 0 : WS_VISIBLE), win_x, win_y,
-        r.right - r.left, r.bottom - r.top, 0, 0, GetModuleHandleA(0), 0);
+        r.right - r.left, r.bottom - r.top);
     if (!s_hwnd) {
         /* No window, so none is claimed: the refusal is reported and s_on stays 0, as on a
          * host without GDI. The guest keeps running and framebuffer capture keeps working,
@@ -2970,10 +2988,10 @@ void gui_pump(void) {
 #endif
 #ifdef _WIN32
     MSG msg;
-    while (PeekMessageA(&msg, 0, 0, 0, PM_REMOVE)) {
+    while (PeekMessageW(&msg, 0, 0, 0, PM_REMOVE)) {
         if (msg.message == WM_QUIT) { gui_quit_request(); continue; }
         TranslateMessage(&msg);
-        DispatchMessageA(&msg);
+        DispatchMessageW(&msg);
         if (sched_auto_load_enabled())
             sched_auto_load_host_input(read_keys(), 128u, 128u);
     }
@@ -3751,11 +3769,7 @@ static int gui_pause_compose(int w, int h, int rgba) {
         gui_pause_describe_controls();
         memset(&model, 0, sizeof(model));
         /* The launcher's SR_GAME_TITLE, cleaned as the window caption cleans it. */
-        char *title_env = NULL;
-        int title_present = 0;
-        (void)sr_utf8_env_alloc(L"SR_GAME_TITLE", &title_env, &title_present);
-        (void)sr_window_title_sanitize(title_env, game_title, sizeof(game_title));
-        free(title_env);
+        (void)sr_window_title_from_env(game_title, sizeof(game_title));
         model.title_name = game_title;
         model.disc_id = getenv("SR_DISC_ID");
         model.scaling = gui_pause_scaling_to_overlay(sdl3vk_present_scaling());

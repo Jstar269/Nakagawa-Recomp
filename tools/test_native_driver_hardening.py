@@ -127,6 +127,7 @@ class TestNativeDriverHardening(unittest.TestCase):
 #define _CRT_SECURE_NO_WARNINGS
 #define SR_SELFTEST_ONLY
 #include "{DRIVER_C.as_posix()}"
+#include <wchar.h>
 
 static uint8_t g_mock_ram[0x0c000000];
 uint8_t *g_mem = g_mock_ram + 0x08000000;
@@ -253,7 +254,8 @@ void dispatch_from_host(CpuState *s, uint32_t entry) {{
 }}
 int sr_trace_open(const char *path, const char *title, uint32_t entry) {{ (void)path; (void)title; (void)entry; return 0; }}
 void sr_trace_close(void) {{ g_trace_close_calls++; }}
-void gui_init(const char *title) {{ (void)title; }}
+static char g_caption[SR_WINDOW_TITLE_CAP];   /* the caption gui_init got */
+void gui_init(const char *title) {{ snprintf(g_caption, sizeof(g_caption), "%s", title); }}
 /* #4545: gui_init refused the display (the "display_refused" mode sets it). */
 static int g_display_refused = 0;
 int gui_display_refused(void) {{ return g_display_refused; }}
@@ -378,12 +380,14 @@ int sr_host_data_prepare(void) {{
     return 4; /* SR_DATA_STATE_DISABLED */
 }}
 size_t sr_host_data_entry_count(void) {{ return 0; }}
-/* The launcher's game title (hle.c reads it as UTF-8): unset, and this harness's gui_init drops it. */
+/* The launcher's game title (hle.c reads it as UTF-8): unset unless the "caption" mode names one. */
+static const char *g_game_title = NULL;
 int sr_utf8_env_alloc(const wchar_t *name, char **value_out, int *present_out) {{
-    (void)name;
     *value_out = NULL;
-    *present_out = 0;
-    return 1;
+    *present_out = g_game_title && wcscmp(name, L"SR_GAME_TITLE") == 0;
+    if (!*present_out) return 1;
+    *value_out = malloc(strlen(g_game_title) + 1);
+    return *value_out && strcpy(*value_out, g_game_title);
 }}
 /* No SAS mixer in this harness: Ace Mode's sas=sinc is refused (driver.c never confirms it). */
 int sr_hle_sas_set_band_limited(int on) {{ (void)on; return 0; }}
@@ -830,6 +834,24 @@ int main(int argc, char **argv) {{
         return result;
     }}
 
+    if (strcmp(mode, "caption") == 0) {{
+        /* #5636: the title the launcher hands over reaches the window whole, and a launch
+         * without one gets the plain name. */
+        if (argc < 4) return 137;
+        const int titled = strcmp(argv[3], "titled") == 0;
+        const char *want = titled ? "Nakagawa Recomp - Ast\\xc3\\xa9rix" : "Nakagawa Recomp";
+        if (titled) g_game_title = "Ast\\xc3\\xa9rix";
+        char *argv_fake[] = {{
+            "driver", "--image", argv[2], "0x08000000", "0x08000010", "none", "none", "--gui"
+        }};
+        int result = driver_main(8, argv_fake);
+        if (strcmp(g_caption, want) != 0) {{
+            fprintf(stderr, "gui_init got the caption [%s], want [%s]\\n", g_caption, want);
+            return 138;
+        }}
+        return result;
+    }}
+
     if (strcmp(mode, "audio_open_sched") == 0) {{
         /* #2361: the scheduler path opens the host audio device once, after the scheduler
          * thread is raised (sched_preempt_timer_start), before the guest's first instruction,
@@ -1180,6 +1202,13 @@ int main(int argc, char **argv) {{
                             capture_output=True, text=True, timeout=60,
                         )
                         self.assertEqual(shown.returncode, status, shown.stderr + shown.stdout)
+            for title in ("titled", "untitled"):
+                with self.subTest(caption=title):
+                    caption = subprocess.run(
+                        [str(exe), "caption", str(sample_img), title],
+                        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60,
+                    )
+                    self.assertEqual(caption.returncode, 0, caption.stderr + caption.stdout)
             # 6d. A scheduler run whose module_start thread could not be created ran no guest
             # thread: the driver ends it with status 2, never as a run that returned (exit 0).
             no_entry_env = os.environ.copy()
