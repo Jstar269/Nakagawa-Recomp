@@ -610,13 +610,11 @@ typedef struct PackageHttpCallSlot {
 bool package_http_call_begin(PackageHttpCancel *cancel, PackageHttpCallSlot *slot);
 bool package_http_call_end(PackageHttpCancel *cancel, PackageHttpCallSlot *slot);
 void package_http_call_release(PackageHttpCancel *cancel, PackageHttpCallSlot *slot);
-#if defined(_WIN32) || defined(_WIN64)
 /* package_http_call_end for a call that returned `worked`, which also keeps why it failed: error
  * is GetLastError's number, read before anything else can change it, or 0 when the call worked.
- * False when the call failed or a cancel came. */
+ * False when the call failed or a cancel came. Windows only: no other host defines it. */
 bool package_http_call_finish(PackageHttpCancel *cancel, PackageHttpCallSlot *slot, bool worked,
                               uint32_t *error);
-#endif
 
 /* The reason a request that failed with WinHTTP's `error` (GetLastError) gives the developer log
  * as PackageHttpResponse.failure: fixed words for a timeout, a host name not found, no
