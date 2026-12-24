@@ -451,6 +451,36 @@ int  sdl3vk_wait_image(void *vk_image);
  * replaced (#360), and only a replacement that fails in the foreground is. */
 int  sdl3vk_renderer_terminal(void);
 
+/* ---- a lost graphics device (#5857) ----
+ * 1 while the renderer is terminal because the device was lost (VK_ERROR_DEVICE_LOST: the driver
+ * restarted, or the graphics card is gone) and sdl3vk_device_restart may bring it back; 0 once
+ * that gave up, and for every other terminal renderer. */
+int  sdl3vk_device_lost(void);
+/* Every caller of Vulkan reports a VK_ERROR_DEVICE_LOST here, with the step that saw it. The first
+ * report prints the one line that names the step and the last work given to the device (the last
+ * sdl3vk_note_gpu_work: what, and of how many operations), and makes the renderer terminal. */
+void sdl3vk_device_lost_at(const char *step);
+void sdl3vk_note_gpu_work(const char *what, unsigned ops);
+/* Losses since sdl3vk_init, and the last one in words ("" before the first): the crash report. */
+unsigned sdl3vk_device_losses(void);
+const char *sdl3vk_device_loss_text(void);
+/* A fault seam's own: the next loss reported is made up, and the device still works. */
+void sdl3vk_device_lost_made_up(void);
+
+/* Who else holds objects on the device. release gives them all back, may be called again after
+ * itself, and must wait for nothing; make takes them again from the new device (sdl3vk_get_vk), and
+ * returns 0 when one the run cannot do without could not be made. */
+typedef struct Sdl3VkDeviceUsers {
+    void (*release)(void);
+    int  (*make)(void);
+} Sdl3VkDeviceUsers;
+/* Makes the graphics again after a lost device: the users' objects and the presenter's go, the
+ * graphics card is chosen anew, and all of it is made again, trying at most once a second and ten
+ * times in all. It returns when that ended, with the window's events taken meanwhile; the caller
+ * holds the guest's time. 1: working again (the window is black until the next present); 0: the
+ * window was closed; -1: given up, and the renderer is terminal for good. */
+int  sdl3vk_device_restart(const Sdl3VkDeviceUsers *users);
+
 /* A guest present's result when the presentation engine cannot take a frame now: every
  * swapchain image, or the present frame it would reuse, is still held by the display. The frame
  * is not shown and nothing failed; the window keeps the last frame it has. Returned while

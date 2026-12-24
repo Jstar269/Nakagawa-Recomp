@@ -3901,6 +3901,251 @@ static int sdl3vk_lifecycle_selftest(void) {
     return 0;
 }
 
+/* ---- the graphics again after a lost device (#5857) -----------------------------------------
+ * Each place of the presenter that can meet VK_ERROR_DEVICE_LOST gets it made up once, in a game's
+ * present and in the pause menu's: one line names the loss, sdl3vk_device_restart makes the graphics
+ * again, and the pictures shown after it are those of a run that lost nothing. Then two losses in a
+ * row, one that never ends (the driver does not come back, or loses every new device at once), the
+ * second between two tries, and a window closed while it waits. All of it runs under the validation
+ * layer, which reports an object of the old device that is used, or left behind. */
+static unsigned s_restart_test_released, s_restart_test_made;
+static unsigned s_restart_test_lose;   /* the coming makes whose new device is lost at once */
+
+static void restart_test_release(void) { s_restart_test_released++; }
+
+static int restart_test_make(void) {
+    Sdl3VkInfo vi;
+    if (!sdl3vk_get_vk(&vi)) return 0;
+    s_restart_test_made++;
+    if (!s_restart_test_lose) return 1;
+    s_restart_test_lose--;
+    sdl3vk_device_lost_made_up();
+    sdl3vk_device_lost_at("a selftest's work on the new device");
+    return 1;   /* the user says all is well: the loss alone must fail the try */
+}
+
+static const Sdl3VkDeviceUsers k_restart_test_users = { restart_test_release, restart_test_make };
+
+/* Presents `px`, captured, and hashes the file: the picture the presenter was given to show. */
+static uint64_t restart_test_picture(const uint32_t *px) {
+    const char *path = "selftest_restart.ppm";
+    uint64_t h = 0;
+    if (sr_capture_arm(path) && sdl3vk_present_rgba(px) == 1 && sr_capture_result() == 1) {
+        FILE *f = fopen(path, "rb");
+        int c;
+        h = UINT64_C(0xcbf29ce484222325);
+        while (f && (c = fgetc(f)) != EOF) { h ^= (uint64_t)c; h *= UINT64_C(0x100000001b3); }
+        if (f) fclose(f);
+        else h = 0;
+    }
+    remove(path);
+    return h;
+}
+
+/* The pause menu's two layers, uploaded and shown: sdl3vk_present_overlay_layers' result. */
+static int restart_test_overlay(int single) {
+    int w = 0, h = 0, rgba = 0;
+    if (sdl3vk_overlay_extent(&w, &h, &rgba) != 1) return -9;
+    uint32_t *layer = (uint32_t *)calloc((size_t)w * (size_t)h, 4u);
+    if (!layer) return -9;
+    const int r = single ? sdl3vk_present_overlay(layer, w * 4)
+                         : sdl3vk_present_overlay_layers(layer, w * 4, layer, w * 4, w, h);
+    free(layer);
+    return r;
+}
+
+static int sdl3vk_restart_selftest(void) {
+    enum { GAME, MENU, MENU_ONE_IMAGE, IDLE };
+    static const struct { const char *name; int where, step; } cases[] = {
+        { "game: frame fence wait",  GAME, PSTEP_FRAME_WAIT },
+        { "game: acquire",           GAME, PSTEP_ACQUIRE },
+        { "game: image fence wait",  GAME, PSTEP_IMAGE_WAIT },
+        { "game: submit",            GAME, PSTEP_SUBMIT },
+        { "game: present",           GAME, PSTEP_PRESENT },
+        { "menu: upload submit",     MENU, PSTEP_OVL_SUBMIT },
+        { "menu: upload fence wait", MENU, PSTEP_OVL_WAIT },
+        { "menu: frame fence wait",  MENU, PSTEP_FRAME_WAIT },
+        { "menu: acquire",           MENU, PSTEP_ACQUIRE },
+        { "menu: image fence wait",  MENU, PSTEP_IMAGE_WAIT },
+        { "menu: submit",            MENU, PSTEP_SUBMIT },
+        { "menu: present",           MENU, PSTEP_PRESENT },
+        { "one image: upload submit",     MENU_ONE_IMAGE, PSTEP_OVL_SUBMIT },
+        { "one image: upload fence wait", MENU_ONE_IMAGE, PSTEP_OVL_WAIT },
+        { "one image: acquire",           MENU_ONE_IMAGE, PSTEP_ACQUIRE },
+        { "one image: submit",            MENU_ONE_IMAGE, PSTEP_SUBMIT },
+        { "one image: present",           MENU_ONE_IMAGE, PSTEP_PRESENT },
+        { "swapchain rebuild: queue idle", IDLE, PSTEP_NONE },
+    };
+    static uint32_t px[PSP_W * PSP_H], px2[PSP_W * PSP_H];
+    for (uint32_t i = 0; i < PSP_W * PSP_H; i++) {
+        px[i] = 0xff000000u | (i * 2654435761u >> 8);
+        px2[i] = px[i] ^ 0x00ffffffu;
+    }
+    if (!sdl3vk_init("Nakagawa GPU restart selftest")) return cap_test_init_failed();
+    const int errors = sdl3vk_validation_error_count();
+    int ok = 1;
+    const uint64_t want = restart_test_picture(px), want2 = restart_test_picture(px2);
+    const uint64_t saved_interval = s_restart_interval_ns;
+    s_restart_interval_ns = 0;
+    const int ncases = (int)(sizeof cases / sizeof cases[0]);
+    for (int i = 0; ok && i < ncases; i++) {
+        s_restart_tries = 0;
+        s_terminal_lines = 0;
+        s_restart_test_released = s_restart_test_made = 0;
+        int warm = want != 0 && want2 != 0 && want != want2;
+        for (int k = 0; k < PRESENT_FRAMES; k++) warm &= sdl3vk_present_rgba(px) == 1;
+        /* The menu's upload waits for every frame, so a frame or an image is left to wait for only
+         * when it shows its last picture again. */
+        const int again = cases[i].where == MENU &&
+                          (cases[i].step == PSTEP_FRAME_WAIT || cases[i].step == PSTEP_IMAGE_WAIT);
+        if (again) for (int k = 0; k < PRESENT_FRAMES + 1; k++)
+            warm &= (k ? sdl3vk_present_overlay_layers(NULL, 0, NULL, 0, 0, 0) : restart_test_overlay(0)) == 1;
+        if (cases[i].step == PSTEP_IMAGE_WAIT)
+            for (uint32_t k = 0; k < s_swap_n; k++)
+                s_swap_img_fence[k] = s_frame[(s_frame_cursor + 1) % PRESENT_FRAMES].fence;
+        const unsigned losses = sdl3vk_device_losses();
+        s_pstep_fault = cases[i].step;
+        s_pstep_fault_result = VK_ERROR_DEVICE_LOST;
+        int got = 0;
+        if (cases[i].where == IDLE) {
+            s_idle_fault_result = VK_ERROR_DEVICE_LOST;
+            got = create_swapchain() ? 1 : -1;
+        } else {
+            for (int k = 0; k < 8 && !got; k++) {
+                const int shown = cases[i].where == GAME ? sdl3vk_present_rgba(px)
+                                : again ? sdl3vk_present_overlay_layers(NULL, 0, NULL, 0, 0, 0)
+                                : restart_test_overlay(cases[i].where == MENU_ONE_IMAGE);
+                if (s_pstep_fault == PSTEP_NONE) got = shown;
+            }
+        }
+        const int reached = s_pstep_fault == PSTEP_NONE;
+        s_pstep_fault = PSTEP_NONE;
+        const int lost = sdl3vk_device_lost(), terminal = sdl3vk_renderer_terminal();
+        const unsigned lines = s_terminal_lines;
+        const int named = strstr(sdl3vk_device_loss_text(), "VK_ERROR_DEVICE_LOST; the last work") != NULL;
+        const int refused = sdl3vk_present_rgba(px);
+        const int back = sdl3vk_device_restart(&k_restart_test_users);
+        const int fresh = s_dev != VK_NULL_HANDLE && s_restart_test_made == 1u && s_restart_test_released == 1u;
+        const int menu = cases[i].where == GAME ? 1 : restart_test_overlay(cases[i].where == MENU_ONE_IMAGE);
+        const uint64_t a = restart_test_picture(px), b = restart_test_picture(px2);
+        if (!warm || !reached || got != -1 || !lost || !terminal || lines != 1u || !named ||
+            sdl3vk_device_losses() != losses + 1u || refused != -1 || back != 1 || !fresh || menu != 1 ||
+            a != want || b != want2 || sdl3vk_renderer_terminal() || sdl3vk_device_lost()) {
+            fprintf(stderr, "restart: '%s': warm=%d reached=%d result=%d (want -1) lost=%d terminal=%d in "
+                            "%u line(s), named=%d refused=%d restart=%d (want 1) users made=%u released=%u "
+                            "menu after=%d pictures %s\n", cases[i].name, warm, reached, got, lost, terminal,
+                    lines, named, refused, back, s_restart_test_made, s_restart_test_released, menu,
+                    a == want && b == want2 ? "equal" : "DIFFER");
+            ok = 0;
+        }
+    }
+    /* Twice in a row: the graphics just made again are lost at the next present. */
+    if (ok) {
+        s_restart_tries = 0;
+        int back = 1;
+        for (int k = 0; k < 2; k++) {
+            sdl3vk_present_fault_inject(VK_ERROR_DEVICE_LOST);
+            back &= sdl3vk_present_rgba(px) == -1 && sdl3vk_device_restart(&k_restart_test_users) == 1;
+        }
+        const uint64_t a = restart_test_picture(px);
+        if (!back || a != want || s_restart_tries != 2u) {
+            fprintf(stderr, "restart: twice in a row: back=%d tries=%u (want 2) picture %s\n", back,
+                    s_restart_tries, a == want ? "equal" : "DIFFERS");
+            ok = 0;
+        }
+    }
+    /* A driver that needs a while: two tries fail, the third works, one interval between each two. */
+    if (ok) {
+        s_restart_tries = 0;
+        s_restart_try_ns = 0;
+        s_restart_interval_ns = UINT64_C(60000000);
+        s_restart_fail_tries = 2;
+        sdl3vk_present_fault_inject(VK_ERROR_DEVICE_LOST);
+        (void)sdl3vk_present_rgba(px);
+        SDL_Event tap;
+        SDL_zero(tap);
+        tap.type = SDL_EVENT_KEY_DOWN;
+        tap.key.scancode = SDL_SCANCODE_RETURN;
+        tap.key.key = SDLK_RETURN;
+        tap.key.down = true;
+        sdl3vk_init_input_profile();
+        sdl3vk_set_text_claim(SDL3VK_TEXT_OSK);
+        const int keys = s_key_count;
+        const int pushed = SDL_PushEvent(&tap);
+        const uint64_t t0 = SDL_GetTicksNS();
+        const int back = sdl3vk_device_restart(&k_restart_test_users);
+        const uint64_t took = SDL_GetTicksNS() - t0;
+        const int kept = s_key_count != keys;
+        sdl3vk_set_text_claim(0);
+        if (!pushed || back != 1 || s_restart_tries != 3u || took < UINT64_C(120000000) || kept ||
+            restart_test_picture(px) != want) {
+            fprintf(stderr, "restart: two failed tries: restart=%d tries=%u (want 3) after %llu ms (want "
+                            "120 or more), a key pressed meanwhile kept=%d (want 0)\n", back,
+                    s_restart_tries, (unsigned long long)(took / 1000000u), kept);
+            ok = 0;
+        }
+        s_restart_interval_ns = 0;
+    }
+    /* For ever: no driver comes back, or every new device is lost at once. The tries end, the
+     * renderer is terminal for good, and nothing of it is left. */
+    for (int c = 0; ok && c < 2; c++) {
+        if (!s_dev) {
+            sdl3vk_shutdown();
+            if (!sdl3vk_init("Nakagawa GPU restart selftest")) { ok = 0; break; }
+        }
+        s_restart_tries = 0;
+        s_restart_test_made = 0;
+        if (c == 0) s_restart_fail_tries = 1000;
+        else s_restart_test_lose = 1000;
+        sdl3vk_present_fault_inject(VK_ERROR_DEVICE_LOST);
+        (void)sdl3vk_present_rgba(px);
+        const int back = sdl3vk_device_restart(&k_restart_test_users);
+        s_restart_fail_tries = s_restart_test_lose = 0;
+        const int again = sdl3vk_device_restart(&k_restart_test_users);
+        const unsigned made = s_restart_test_made;
+        if (back != -1 || again != -1 || s_restart_tries != RESTART_TRIES || sdl3vk_device_lost() ||
+            !sdl3vk_renderer_terminal() || s_dev || s_inst || sdl3vk_present_rgba(px) != -1 ||
+            made != (c ? RESTART_TRIES : 0u) || sdl3vk_overlay_extent(NULL, NULL, NULL) != -1) {
+            fprintf(stderr, "restart: for ever (%s): restart=%d then %d (want -1, -1) after %u tries (want "
+                            "%u) lost=%d terminal=%d device kept=%d users made %u time(s)\n",
+                    c ? "each new device lost" : "no driver", back, again, s_restart_tries, RESTART_TRIES,
+                    sdl3vk_device_lost(), sdl3vk_renderer_terminal(), s_dev != VK_NULL_HANDLE, made);
+            ok = 0;
+        }
+    }
+    /* The window closed while the next try is waited for: the restart ends at once. */
+    if (ok) {
+        sdl3vk_shutdown();
+        if (!sdl3vk_init("Nakagawa GPU restart selftest")) ok = 0;
+        s_restart_interval_ns = UINT64_C(60000000000);
+        s_restart_try_ns = SDL_GetTicksNS();
+        sdl3vk_present_fault_inject(VK_ERROR_DEVICE_LOST);
+        (void)sdl3vk_present_rgba(px);
+        SDL_Event quit_ev;
+        SDL_zero(quit_ev);
+        quit_ev.type = SDL_EVENT_QUIT;
+        const int pushed = SDL_PushEvent(&quit_ev);
+        const int back = sdl3vk_device_restart(&k_restart_test_users);
+        if (!pushed || back != 0 || s_restart_tries != 0u || sdl3vk_poll() != 0) {
+            fprintf(stderr, "restart: window closed while waiting: restart=%d (want 0) tries=%u (want 0)\n",
+                    back, s_restart_tries);
+            ok = 0;
+        }
+    }
+    s_restart_interval_ns = saved_interval;
+    s_restart_fail_tries = s_restart_test_lose = 0;
+    sdl3vk_shutdown();
+    if (lifecycle_live_objects() != 0 || sdl3vk_validation_error_count() != errors) {
+        fprintf(stderr, "restart: %d object(s) alive after shutdown, %d validation error(s)\n",
+                lifecycle_live_objects(), sdl3vk_validation_error_count() - errors);
+        ok = 0;
+    }
+    if (!ok) return 1;
+    printf("gpu restart selftest: %d places that lose the device OK; twice in a row, a slow driver, no "
+           "driver, every new device lost, and a closed window OK\n", ncases);
+    return 0;
+}
+
 /* ---- window-surface loss (#360) -----------------------------------------------------------
  * Android destroys the window's surface when the app goes to the background and makes a new one
  * when it comes back. A lost surface is replaced: the old swapchain and VkSurfaceKHR go, a new
@@ -5643,6 +5888,8 @@ static int sdl3vk_capture_selftest_body(void) {
     if (!terminal_fault || !terminal_fault[0]) {
         int lifecycle = sdl3vk_lifecycle_selftest();
         if (lifecycle != 0) return lifecycle;
+        const int restart = sdl3vk_restart_selftest();
+        if (restart != 0) return restart;
         /* A failure here fails the run, once the capture cases below have run too. */
         int surface = sdl3vk_surface_selftest();
         if (surface == 77) return surface;
