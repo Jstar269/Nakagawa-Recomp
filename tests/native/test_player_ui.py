@@ -5457,6 +5457,42 @@ class NativePlayerUiTests(unittest.TestCase):
                                  ["settings", "online_settings"])
                 self.assert_nothing_on(run)
 
+    @staticmethod
+    def settings_sentences(run: dict[str, object]) -> list[str]:
+        """What the line above the main Settings page's prompt bar said, each time it changed,
+        without the empty line of the first frame, before anything has focus."""
+        said = re.findall(r"^\[PLAYER_UI_TEST\] settings_help text=(.*?)\r?$", str(run["stdout"]), re.M)
+        return said[1:] if said and not said[0] else said
+
+    def test_next_ui_settings_says_what_the_row_does(self) -> None:
+        """#4546: the main Settings page says in one sentence what the row the player is at does.
+        It follows the arrow keys, a controller and the mouse, a key takes over from a mouse that
+        rests on a row, and the page's buttons, which are no settings, say nothing. Under touch,
+        which shows no focus, it is empty until a row is touched and then stays with it."""
+        catalog = (ROOT / "src/ui/nk_ui_text.h").read_text(encoding="utf-8")
+        rows = dict(re.findall(r'^#define NK_UI_EN_SETTINGS_HELP_(\w+) "(.*)"$', catalog, re.M))
+        self.assertEqual(len(set(rows.values())), len(rows), "no two rows share a sentence")
+        self.assertGreaterEqual(len(rows), 15)
+        focus = self.SETTINGS_FOCUS
+        run = self.next_ui_run("settings", (
+            "WAIT_LAID_OUT=5000", "KEY_DOWN", "WAIT_MS=60", "PAD_DPAD_DOWN", "WAIT_MS=60",
+            f"MOUSE_ON={focus['launcher_music']}", "WAIT_MS=60", "KEY_DOWN", "WAIT_MS=60",
+            f"MOUSE_ON={focus['save_backups_up']}", "WAIT_MS=60") + self.TO_SETTINGS_BUTTONS +
+            ("WAIT_MS=200",))
+        self.assertEqual(self.settings_sentences(run)[:7], [
+            rows["RESOLUTION"], rows["VSYNC"], rows["GAME_FULLSCREEN"], rows["LAUNCHER_MUSIC"],
+            rows["SCALING"], rows["SAVE_BACKUPS"], rows["PLAY_MODE"]])
+        self.assertEqual(self.settings_sentences(run)[-1], "", "a page button says nothing")
+        # The tap at the prompt bar's empty left end makes touch the active input.
+        touched = self.next_ui_run("settings", (
+            "WAIT_LAID_OUT=5000", "MOUSE_MOVE=100,692", "TOUCH_DOWN", "TOUCH_UP", "WAIT_MS=200",
+            f"MOUSE_ON={focus['vsync']}", "TOUCH_DOWN", "TOUCH_UP", "WAIT_MS=200",
+            f"MOUSE_ON={focus['music_volume_up']}", "TOUCH_DOWN", "TOUCH_UP", "WAIT_MS=200"))
+        said = self.settings_sentences(touched)
+        self.assertEqual(said[0], rows["RESOLUTION"], "before the first touch, focus names the row")
+        self.assertEqual([said[1], said[-1]], ["", rows["MUSIC_VOLUME"]])
+        self.assertIn(rows["VSYNC"], said)
+
     def press_then_change_page(self, start_view: str, press: int, change: tuple[str, ...],
                                release: int, *, env: dict[str, str] | None = None,
                                **kwargs: object) -> dict[str, object]:

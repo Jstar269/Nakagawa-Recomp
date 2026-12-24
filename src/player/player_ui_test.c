@@ -2769,8 +2769,9 @@ void player_ui_test_begin_frame(PlayerUiTest *t, SDL_Window *window, PlayerApp *
         ? player_app_ui_test_validation_calls() : 0;
 }
 
-/* The text a frame drew, with each text run joined by a space. */
-static const char *player_ui_test_drawn_text(uint64_t *out_hash) {
+/* The text a frame drew, with each text run joined by a space: element `id`'s alone, or every
+   element's for 0. */
+static const char *player_ui_test_drawn_text_of(unsigned id, uint64_t *out_hash) {
     static char dump[256u * 1024u];
     static char text[64u * 1024u];
     uint64_t hash = UINT64_C(1469598103934665603);
@@ -2787,6 +2788,7 @@ static const char *player_ui_test_drawn_text(uint64_t *out_hash) {
         close = end;
         while (close > line && close[-1] != '"') --close;
         if (end - line > 14 && strncmp(line + 9, "TEXT ", 5) == 0 && open != NULL &&
+            (id == 0u || strtoul(line, NULL, 16) == id) &&
             close - 1 > open) {
             if (used > 0u && used + 1u < sizeof(text)) text[used++] = ' ';
             for (const char *c = open + 1; c < close - 1 && used + 1u < sizeof(text); ++c) {
@@ -2806,6 +2808,25 @@ static const char *player_ui_test_drawn_text(uint64_t *out_hash) {
     }
     *out_hash = hash;
     return text;
+}
+
+static const char *player_ui_test_drawn_text(uint64_t *out_hash) {
+    return player_ui_test_drawn_text_of(0u, out_hash);
+}
+
+/* #4546: what the main Settings page says about the row the player is at, each time it changes. */
+static void player_ui_test_report_settings_help(const PlayerApp *app) {
+    static uint64_t last_hash;
+    uint64_t hash;
+    if (g_ui_test_next_ui == NULL || app->active_view != VIEW_SETTINGS) {
+        last_hash = 0u;
+        return;
+    }
+    const char *text = player_ui_test_drawn_text_of(PLAYER_UI_ID_SETTINGS_HELP, &hash);
+    if (hash == last_hash) return;
+    last_hash = hash;
+    printf("[PLAYER_UI_TEST] settings_help text=%s\n", text);
+    fflush(stdout);
 }
 
 /* #4583: a run asserts what the Updates page told the player about the data. */
@@ -2895,6 +2916,7 @@ void player_ui_test_end_frame(PlayerUiTest *t, const PlayerApp *app, SDL_Rendere
     if (t->mode) {
         player_ui_test_report_update_text(app);
         player_ui_test_report_about_text();
+        player_ui_test_report_settings_help(app);
         player_ui_test_report_queue_text(app);
         player_ui_test_report_leave_text();
         t->frame++;

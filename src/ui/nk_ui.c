@@ -2778,6 +2778,15 @@ bool nk_ui_element_rect(const NkUi *ui, NkUiId id, NkUiRect *out) {
     return ui != NULL && out != NULL && nk_ui_clay_element_rect(ui->clay, id, out);
 }
 
+bool nk_ui_pointer_at(const NkUi *ui, float *x, float *y) {
+    if (ui == NULL || x == NULL || y == NULL || !ui->pointer_hover || !ui->pointer_inside) {
+        return false;
+    }
+    *x = ui->pointer_x;
+    *y = ui->pointer_y;
+    return true;
+}
+
 bool nk_ui_scroll_in_motion(const NkUi *ui) {
     return ui != NULL && ui->scroll_moving;
 }
