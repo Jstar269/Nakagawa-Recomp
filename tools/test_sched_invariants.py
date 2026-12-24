@@ -948,6 +948,8 @@ class HostCallbackEntryAuditTests(unittest.TestCase):
         # the runtime thread, where it runs inside a pump and no guest thread runs. It reads no
         # guest memory: it marks the pump held and stops the audio device, and the scheduler
         # takes the hold out of the guest timeline when the pump returns, on that same thread.
+        # The app's background and foreground events it takes on any thread, into a locked record
+        # that the runtime thread's next poll reads (#5929).
         ("src/rt/gpu_sdl3vk/sdl3vk.c", "SDL_AddEventWatch"),
     }
 

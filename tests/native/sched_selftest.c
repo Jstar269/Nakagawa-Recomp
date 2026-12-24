@@ -8408,6 +8408,178 @@ static void test_pause_s19_away_hold_at_fast_forward_speed(void) {
     g_ace_on = ace_was;
 }
 
+/* S24 (#5929): leaving the app as Android's presenter tells it. The poll that sees the app leave
+ * returns, so backgrounded() shows it; SDL holds the next poll until the app is back or closed; and
+ * that poll reports the whole trip, whether or not a pause was open for it. In each case the guest
+ * clock after the trip is the clock before it, and the trip is one hold.
+ *
+ * MUTANT: count a period reported inside an open pause (drop the s_pause_active checks in
+ *   sched_away_take and sched_away_settle) -- the hold is taken out twice.
+ * MUTANT: drop the floor in pace_setup -- the START_LATE clock runs from before its own epoch.
+ * MUTANT: report no trip whose background showed between two polls (the presenter before #5929) --
+ *   the DISPATCH_OFF game gets the two seconds. */
+#define S24_AWAY_NS 2000000000ull
+static int g_s24_away, g_s24_closes, g_s24_quit;
+static uint64_t g_s24_left_ns, g_s24_quit_deadline_us;
+static unsigned g_s24_held_polls;
+
+static int s24_backgrounded(void) { return g_s24_away && !g_s24_quit; }
+static int s24_stop_requested(void) {
+    /* A quit gives the guest a window of its own time for its exit callback (hle.c). */
+    return g_pause_test_stop || (g_s24_quit && s_vtime_us >= g_s24_quit_deadline_us);
+}
+static void s24_leave(void) {
+    g_s24_away = 1;
+    g_s24_left_ns = g_test_host_ns;
+}
+/* The poll SDL holds. One that no return or close ends would run for ever, so the count is kept. */
+static void s24_held_poll(void) {
+    if (!s24_backgrounded()) return;
+    g_s24_held_polls++;
+    g_test_host_ns += S24_AWAY_NS;
+    if (g_s24_closes) {
+        g_s24_quit = 1;
+        g_s24_quit_deadline_us = s_vtime_us + 5000000u;
+    } else {
+        g_s24_away = 0;
+    }
+    test_report_away(g_s24_left_ns, g_test_host_ns);
+}
+
+static SrPauseHost g_s24_host;
+static void s24_begin(void) {
+    hold_test_reset();
+    ff_reset();
+    disable_vblank_sources();
+    g_s24_host = s_pause_test_host;
+    g_s24_host.backgrounded = s24_backgrounded;
+    g_s24_host.drain = s24_held_poll;
+    g_s24_host.take_away_periods = pause_test_take_away;
+    sr_sched_pause_host = &g_s24_host;
+    g_test_away_n = 0u;
+    g_s24_away = g_s24_closes = g_s24_quit = 0;
+    g_s24_held_polls = 0u;
+    vtime_refresh();
+}
+static void s24_end(void) {
+    hold_test_done();
+    ff_reset();
+    sr_sched_pause_host = NULL;
+    sr_sched_stop_requested = NULL;
+    s_host_ns_fn = NULL;
+}
+
+static uint64_t g_s24_seen_us;
+static void s24_read_and_stop(CpuState *s) {
+    (void)s;
+    vtime_refresh();
+    g_s24_seen_us = s_vtime_us;
+    g_pause_test_stop = 1;
+}
+
+static void s24_dispatch_off_body(CpuState *s) {
+    const uint64_t MS = 1000000ull;
+    s_dispatch_enabled = 0;
+    s24_leave();                                     /* a present's poll sees the app leave */
+    sr_yield(s);
+    expect(sched_pause_count() == 0u, "S24 a game with thread switching off is not paused there");
+    g_test_host_ns += 3u * MS;                       /* it goes on, and reads the clock */
+    vtime_refresh();
+    const uint64_t seen_us = s_vtime_us;
+    s24_held_poll();                                 /* its next present is held until the return */
+    vtime_refresh();
+    expect(s_vtime_us == seen_us && host_us() == seen_us,
+           "S24 with thread switching off the held poll is no guest time");
+    sr_yield(s);
+    expect(sched_pause_count() == 0u, "S24 the hold still waits for thread switching");
+    s_dispatch_enabled = 1;
+    sr_yield(s);
+    vtime_refresh();
+    expect(sched_pause_count() == 1u && s_vtime_us == seen_us &&
+           sched_pause_total_ns() == S24_AWAY_NS,
+           "S24 once switching is on, one hold takes out the time after the last read");
+    g_s24_seen_us = s_vtime_us;
+    g_pause_test_stop = 1;
+}
+
+static void test_pause_s24_leaving_the_app(void) {
+    enum { START, START_LATE, FAST_FORWARD, LOADEXEC, DISPATCH_OFF, CLOSED, CASES };
+    static const char *const names[CASES] = {
+        "before the game's first instruction", "before the game's clock starts",
+        "during fast forward", "just before the next program", "with thread switching off",
+        "and closing it" };
+    const uint64_t MS = 1000000ull;
+    const int ace_was = g_ace_on;
+    char message[160];
+    for (int c = 0; c < CASES; c++) {
+        s24_begin();
+        uint64_t want_us = s_vtime_us;
+        sr_sched_stop_requested = s24_stop_requested;
+        g_test_body = s24_read_and_stop;
+        g_s24_seen_us = UINT64_MAX;
+        switch (c) {
+        case START:
+            s24_leave();
+            (void)sched_run(QP_ENTRY, 0u, 0u);
+            break;
+        case START_LATE:
+            /* The first pump of the run sees the app leave, and only then is the clock set up. */
+            pause_test_set_env("SR_NOVBPACE", NULL);
+            s_away_floor_ns = 0u;
+            s24_leave();
+            g_test_host_ns += 7u * MS;
+            s_pace_on = -1;
+            pace_setup();
+            s_vtime_us = 0u;
+            disable_vblank_sources();
+            s24_held_poll();
+            want_us = 0u;
+            (void)sched_run(QP_ENTRY, 0u, 0u);
+            break;
+        case FAST_FORWARD:
+            g_ace_on = 1;
+            ace_ff_toggle();
+            vblank_pace();
+            vtime_refresh();
+            want_us = s_vtime_us;
+            expect(sched_fast_forward_speed() == SCHED_FAST_FORWARD_SPEED, "S24 fast forward is on");
+            s24_leave();
+            (void)sched_run(QP_ENTRY, 0u, 0u);
+            expect(ace_ff_requested(), "S24 fast forward is still asked for after the return");
+            break;
+        case LOADEXEC:
+            s24_leave();
+            expect(sched_reset_for_loadexec(), "S24 LoadExec resets the scheduler while the app is away");
+            (void)sched_run(LOAD_EXEC_RESET_NEXT_ENTRY, 0u, 0u);
+            break;
+        case DISPATCH_OFF:
+            g_test_body = s24_dispatch_off_body;
+            want_us += 3000u;
+            (void)sched_run(QP_ENTRY, 0u, 0u);
+            break;
+        default:
+            g_s24_closes = 1;
+            s24_leave();
+            (void)sched_run(QP_ENTRY, 0u, 0u);
+            expect(g_s24_quit && s_vtime_us < g_s24_quit_deadline_us,
+                   "S24 a closed game gets its own time to finish");
+            g_pause_test_stop = 0;
+            g_test_host_ns += 5000u * MS;
+            vtime_refresh();
+            expect(!sched_pause_pending() && s24_stop_requested(),
+                   "S24 a closed game that does not finish is stopped after that time");
+            break;
+        }
+        (void)snprintf(message, sizeof message, "S24 leaving %s moves no guest time", names[c]);
+        expect(g_s24_seen_us == want_us, message);
+        (void)snprintf(message, sizeof message, "S24 leaving %s is one hold", names[c]);
+        expect(sched_pause_count() == 1u && sched_pause_total_ns() == S24_AWAY_NS &&
+               g_s24_held_polls == 1u && !sched_pause_pending() && !g_test_away_n, message);
+        s24_end();
+        g_ace_on = ace_was;
+    }
+}
+
 static int g_auto_load_silent = 1;
 static int auto_load_silent_fixture(void) { return g_auto_load_silent; }
 
@@ -9150,6 +9322,7 @@ int main(int argc, char **argv) {
     test_pause_s14_idle_vblank_request_enters_before_guest_resumes();
     test_pause_s15_scripted_length_with_presenter_frame();
     test_pause_s16_background_ownership();
+    test_pause_s24_leaving_the_app();
     test_pause_s17_both_edges_in_one_poll();
     test_pause_s18_away_and_held_pump_overlap();
     test_pause_s20_away_never_takes_back_a_read_clock();
