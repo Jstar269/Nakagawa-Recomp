@@ -5177,6 +5177,7 @@ typedef struct {
     char disc_id[MAX_DISC_ID_LEN];
     char sha1[41];
     char crc32[9];
+    bool had_picture;       /* a refresh: a cover was there when the batch was made */
     NkCoverArtStatus status;
 } PlayerCoverArtWorkItem;
 
@@ -5341,10 +5342,11 @@ static void player_cover_art_unlock_cache(PlayerCoverArt *cover_art) {
     if (cover_art && cover_art->cache_mutex) SDL_UnlockMutex(cover_art->cache_mutex);
 }
 
-static void player_cover_art_tick(PlayerApp *app, PlayerCoverArt *cover_art) {
+static void player_cover_art_tick(PlayerApp *app, PlayerCoverArt *cover_art, PlayerUiNk *next_ui) {
     if (!app || !cover_art) return;
     player_cover_art_reap(cover_art);
     if (!app->settings.download_cover_art) {
+        app->cover_art_refresh.active = false;
         if (cover_art->job) {
             player_cover_art_retire(cover_art);
             for (int g = 0; g < app->game_count; g++) {
@@ -5359,6 +5361,7 @@ static void player_cover_art_tick(PlayerApp *app, PlayerCoverArt *cover_art) {
     if (cover_art->job && SDL_GetAtomicInt(&cover_art->job->done) != 0) {
         PlayerCoverArtJob *job = cover_art->job;
         bool downloaded_any = false;
+        bool replaced_any = false;
         if (job->thread) {
             SDL_WaitThread(job->thread, NULL);
             job->thread = NULL;
@@ -5366,28 +5369,15 @@ static void player_cover_art_tick(PlayerApp *app, PlayerCoverArt *cover_art) {
         if (job->generation == app->cover_art_generation) {
             for (size_t i = 0u; i < job->count; i++) {
                 const PlayerCoverArtWorkItem *item = &job->items[i];
-                if (item->status == NK_COVER_ART_UNSUPPORTED) app->cover_art_available = false;
                 if (item->status == NK_COVER_ART_OK) {
                     downloaded_any = true;
-                } else if (item->status != NK_COVER_ART_CANCELLED) {
-                    /* Not requested again this session (a library sync resets
-                       cover_art_state); Refresh forgets it. */
-                    (void)nk_cover_art_misses_add(&app->cover_art_misses, item->sha1);
+                    if (item->had_picture) replaced_any = true;
                 }
-                for (int g = 0; g < app->game_count; g++) {
-                    if (strcmp(app->games[g].content_sha1, item->sha1) != 0) continue;
-                    if (item->status == NK_COVER_ART_OK) {
-                        app->cover_art_state[g] = PLAYER_COVER_CACHED;
-                    } else if (item->status == NK_COVER_ART_CANCELLED) {
-                        if (app->cover_art_state[g] == PLAYER_COVER_FETCHING) {
-                            app->cover_art_state[g] = PLAYER_COVER_UNCHECKED;
-                        }
-                    } else if (app->cover_art_state[g] == PLAYER_COVER_FETCHING) {
-                        app->cover_art_state[g] = PLAYER_COVER_UNAVAILABLE;
-                    }
-                }
+                player_app_cover_art_result(app, item->sha1, item->status, item->had_picture);
             }
             if (downloaded_any) player_app_request_storage_sizes(app, false, true);
+            /* A replaced cover has the same path: the library reads it again. */
+            if (replaced_any) player_ui_nk_invalidate_cover_art(next_ui);
         }
         free(job);
         cover_art->job = NULL;
@@ -5401,17 +5391,24 @@ static void player_cover_art_tick(PlayerApp *app, PlayerCoverArt *cover_art) {
     for (int g = 0; g < app->game_count; g++) {
         const GameRecord *game = &app->games[g];
         if (game->disc_verification != NK_DISC_TIER_VERIFIED_RETAIL ||
-            game->content_sha1[0] == '\0' ||
-            app->cover_art_state[g] != PLAYER_COVER_UNCHECKED) {
+            game->content_sha1[0] == '\0') {
             continue;
         }
+        if (player_app_cover_art_refresh_due(app, game->content_sha1)) {
+            any_unchecked = true;
+            continue;
+        }
+        if (app->cover_art_state[g] != PLAYER_COVER_UNCHECKED) continue;
         if (nk_cover_art_misses_contains(&app->cover_art_misses, game->content_sha1)) {
             app->cover_art_state[g] = PLAYER_COVER_UNAVAILABLE;
             continue;
         }
         any_unchecked = true;
     }
-    if (!any_unchecked) return;
+    if (!any_unchecked) {
+        player_app_finish_cover_art_refresh(app);
+        return;
+    }
 
     /* Check the local cache once per disc and gather missing verified discs. */
     char data_root[NK_MAX_PATH];
@@ -5424,6 +5421,8 @@ static void player_cover_art_tick(PlayerApp *app, PlayerCoverArt *cover_art) {
                 app->cover_art_state[g] = PLAYER_COVER_UNAVAILABLE;
             }
         }
+        app->cover_art_refresh.failed++;
+        player_app_finish_cover_art_refresh(app);
         return;
     }
 
@@ -5434,13 +5433,16 @@ static void player_cover_art_tick(PlayerApp *app, PlayerCoverArt *cover_art) {
             game->content_sha1[0] == '\0') {
             continue;
         }
-        if (app->cover_art_state[g] != PLAYER_COVER_UNCHECKED) continue;
+        /* A refresh asks for every cover again and keeps showing the ones there. */
+        const bool refresh = player_app_cover_art_refresh_due(app, game->content_sha1);
+        if (app->cover_art_state[g] != PLAYER_COVER_UNCHECKED && !refresh) continue;
         char cache_path[NK_MAX_PATH];
-        if (nk_cover_art_cache_path(data_root, game->content_sha1,
-                                    cache_path, sizeof(cache_path)) &&
-            nk_platform_file_exists(cache_path)) {
+        const bool there = nk_cover_art_cache_path(data_root, game->content_sha1,
+                                                   cache_path, sizeof(cache_path)) &&
+                           nk_platform_file_exists(cache_path);
+        if (there) {
             app->cover_art_state[g] = PLAYER_COVER_CACHED;
-            continue;
+            if (!refresh || !app->cover_art_available) continue;
         }
         if (!app->cover_art_available) {
             /* Where covers can't download, no request is made and no worker starts (#5663). */
@@ -5466,18 +5468,22 @@ static void player_cover_art_tick(PlayerApp *app, PlayerCoverArt *cover_art) {
                 break;
             }
         }
-        app->cover_art_state[g] = PLAYER_COVER_FETCHING;
+        if (!there) app->cover_art_state[g] = PLAYER_COVER_FETCHING;
         if (!seen && batch->count < PLAYER_COVER_ART_BATCH_MAX) {
             PlayerCoverArtWorkItem *slot = &batch->items[batch->count++];
             snprintf(slot->disc_id, sizeof(slot->disc_id), "%s", game->disc_id);
             snprintf(slot->sha1, sizeof(slot->sha1), "%s", game->content_sha1);
             snprintf(slot->crc32, sizeof(slot->crc32), "%s", game->content_crc32);
-        } else if (!seen) {
+            slot->had_picture = there;
+        } else if (!seen && !there) {
             app->cover_art_state[g] = PLAYER_COVER_UNCHECKED;
         }
     }
 
-    if (!batch) return;
+    if (!batch) {
+        player_app_finish_cover_art_refresh(app);
+        return;
+    }
     if (batch->count == 0u) {
         free(batch);
         return;
@@ -5490,7 +5496,12 @@ static void player_cover_art_tick(PlayerApp *app, PlayerCoverArt *cover_art) {
         batch->thread = SDL_CreateThread(cover_art_thread_main, "nakagawa-cover-art", batch);
     }
     if (!batch->thread) {
-        /* No mutex or no thread: settle these discs until the next library sync. */
+        /* No mutex or no thread: settle these discs until the next library sync, and a
+           refresh for good. */
+        for (size_t i = 0u; app->cover_art_refresh.active && i < batch->count; i++) {
+            player_app_cover_art_result(app, batch->items[i].sha1, NK_COVER_ART_IO_ERROR,
+                                        batch->items[i].had_picture);
+        }
         for (int g = 0; g < app->game_count; g++) {
             if (app->cover_art_state[g] == PLAYER_COVER_FETCHING) {
                 app->cover_art_state[g] = PLAYER_COVER_UNAVAILABLE;
@@ -10062,22 +10073,17 @@ static void player_frame_requests(PlayerRun *run) {
     start_disc_check_job(app, &run->disc_check_job);
 
     if (app->request_cover_art_refresh) {
-        /* Refresh never waits on this thread: it cancels the running batch,
-           hides cached covers, and deletes the cache on the first frame where
-           neither a cancelled batch is writing a PNG nor the disc-art worker
-           has a cover file open (Windows refuses to delete an open file). */
+        /* Refresh never waits on this thread: it cancels the running batch and starts over
+           with every cover, on the first frame where the disc-art worker has no cover file
+           open (Windows refuses to replace an open file). The covers there stay shown. */
         player_cover_art_retire(&run->cover_art);
-        memset(app->cover_art_state, 0, sizeof(app->cover_art_state));
-        player_ui_nk_invalidate_cover_art(run->next_ui);
-        if (!player_ui_nk_cover_art_reading(run->next_ui) &&
-            player_cover_art_try_lock_cache(&run->cover_art)) {
+        if (!player_ui_nk_cover_art_reading(run->next_ui)) {
             app->request_cover_art_refresh = false;
-            player_app_refresh_cover_art_cache(app);
-            player_cover_art_unlock_cache(&run->cover_art);
+            player_app_refresh_cover_art(app);
         }
     }
     if (!app->request_cover_art_refresh) {
-        player_cover_art_tick(app, &run->cover_art);
+        player_cover_art_tick(app, &run->cover_art, run->next_ui);
     } else {
         player_cover_art_reap(&run->cover_art);
     }

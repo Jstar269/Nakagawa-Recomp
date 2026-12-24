@@ -2244,7 +2244,7 @@ PlayerUiNk *player_ui_nk_create(struct SDL_Renderer *renderer,
    support player_ui_nk_create needs, so it can never succeed here. */
 bool player_ui_nk_built_with_launcher(void);
 void player_ui_nk_destroy(PlayerUiNk *player);
-/* Clear decoded cached box art thumbnails when Refresh cover art empties the cache. */
+/* Clear decoded box art thumbnails after a refresh replaced one of the cached covers. */
 void player_ui_nk_invalidate_cover_art(PlayerUiNk *player);
 /* True while the disc-art worker may still hold a cached cover file open. */
 bool player_ui_nk_cover_art_reading(const PlayerUiNk *player);

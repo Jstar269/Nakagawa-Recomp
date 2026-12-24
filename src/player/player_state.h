@@ -1278,6 +1278,19 @@ typedef enum {
     PLAYER_COVER_UNAVAILABLE
 } PlayerCoverArtState;
 
+/* One press of Refresh cover art, from the press until every verified disc has its answer. */
+typedef struct {
+    bool active;
+    NkCoverArtMisses done;  /* the discs answered so far; a library sync does not lose them */
+    int updated;            /* a new picture is in place */
+    int unchanged;          /* the source has the same picture */
+    int kept;               /* the person's own picture stays */
+    int missing;            /* the source has no picture, or no list names the disc */
+    int unreachable;        /* no whole answer */
+    int failed;             /* a damaged or refused answer, or one that couldn't be saved */
+    char result[160];       /* how it went, while the page that says so is closed */
+} PlayerCoverArtRefresh;
+
 struct PlayerApp {
     PlayerView active_view;
     struct {
@@ -1602,14 +1615,15 @@ struct PlayerApp {
        Settings > Build tools and cache alone (#4762, #4763). Another action or leaving the
        page clears it (player_app_set_view). Includes the folder of moved build tools. */
     char settings_result[NK_MAX_PATH + 128];
-    /* Cover art cache state (#2632): generation bumps on cache refresh/clear so UI
-       thumbnails invalidate and missing covers re-check once; size_label backs
+    /* Cover art cache state (#2632): a refresh bumps the generation, so a batch started
+       before it no longer counts, and missing covers are asked for once more; size_label backs
        Settings > Build tools and cache without stat'ing every frame. */
     uint8_t cover_art_state[MAX_LIBRARY_GAMES];
     uint64_t cover_art_generation;
     /* Discs with no cover art found this session: a library sync resets
        cover_art_state, so these are not requested again until Refresh. */
     NkCoverArtMisses cover_art_misses;
+    PlayerCoverArtRefresh cover_art_refresh;
     /* A request also invalidates an older result still on the worker. Empty
        labels mean the size is unknown, never zero. */
     bool measure_build_storage;
@@ -3939,8 +3953,18 @@ void player_app_clear_shared_library_cache(PlayerApp *app);
    downloaded tools, covers for the cover art cache. Their labels read
    "Measuring…" until the result lands. */
 void player_app_request_storage_sizes(PlayerApp *app, bool build, bool covers);
-/* Clear cached box art so covers can download again when viewed (#2632). */
-void player_app_refresh_cover_art_cache(PlayerApp *app);
+/* Refresh cover art: every verified disc's cover is downloaded again, and each old one stays
+   until its new one has arrived. Where nothing can download, it says so and starts nothing. */
+void player_app_refresh_cover_art(PlayerApp *app);
+/* Whether the running refresh has still to ask for this disc's cover. */
+bool player_app_cover_art_refresh_due(const PlayerApp *app, const char *sha1);
+/* Takes one disc's answer: what the library shows, the developer log and the refresh's count.
+   had_picture: a cover was there when it was asked for. */
+void player_app_cover_art_result(PlayerApp *app, const char *sha1, NkCoverArtStatus status,
+                                 bool had_picture);
+/* Every disc has its answer: the refresh ends and Build tools and cache says how it went, or
+   says it when the page opens next. */
+void player_app_finish_cover_art_refresh(PlayerApp *app);
 void player_app_toggle_download_cover_art(PlayerApp *app);
 /* Settings > Online and developer options: the Cheats switch (#2639), stored. */
 void player_app_toggle_cheats(PlayerApp *app);

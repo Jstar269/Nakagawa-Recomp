@@ -3421,6 +3421,14 @@ static bool player_cover_art_test_open(void *context, const char *url, const cha
                  decoded_name) >= (int)sizeof(path)) {
         return false;
     }
+    /* A folder is a server that answers: a name it does not have is a 404. No folder is no
+       connection, and so is a picture named "<name>.down" there. */
+    if (nk_platform_dir_exists(dir) && !nk_platform_file_exists(path)) {
+        char down[NK_MAX_PATH + 8];
+        snprintf(down, sizeof(down), "%s.down", path);
+        if (!nk_platform_file_exists(down)) out->http_status = 404;
+        return false;
+    }
     return player_ui_test_file_response(path, url, out);
 }
 
