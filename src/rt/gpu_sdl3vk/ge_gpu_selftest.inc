@@ -38,6 +38,7 @@ static void coherence_reset_targets(void) {
     s_cur = NULL;
     for (int i = 0; i < MAX_TGT; i++)
         if (s_tgts[i].used) target_destroy(&s_tgts[i]);
+    vram_pages_check("a case freed its targets");
     s_tmpl_ok = 0;
     s_soft_last.on = 0;                  /* a fresh scene: ge.c drew nothing last */
 }
@@ -3933,6 +3934,49 @@ static int coherence_run_texture_clean_page_index(void) {
     }
     printf("gpu coherence selftest: PASS %-22s clean=1 quiet=1 invalidations=2\n", "texture-clean-page-index");
     coherence_reset_targets();
+    return 1;
+}
+
+/* The page table of the slots (#4664). A CPU store looks only at the slots its pages name, so a slot
+ * whose bytes grow must be named by its new pages at once: a target of stride 256 taken again at
+ * stride 512 covers twice the bytes, and a store into the new half must reach its image. A page no
+ * slot covers names none, and a freed slot leaves none behind. Every hook call of this build also
+ * compares the whole table with the slots (vram_pages_check). */
+static int coherence_run_vram_page_slots(void) {
+    const char *name = "vram-page-slots";
+    const uint32_t fba = 0x00100000u, base = 0x04000000u | fba, empty = 0x001C0000u;
+    const uint32_t at = (200u * 512u + 300u) * 4u, want = 0x00123456u;
+    coherence_reset_depths();
+    memset(SR_HOST(base), 0, 512u * FB_H * 4u);
+    sr_gpu_vram_dirty(base, 512u * FB_H * 4u);
+    ge_set_gpu_hooks(&k_hooks);
+    Target *t = target_color_acquire(fba, 256u, 3u, 1);
+    const uint32_t narrow = vram_page_slots(fba + at, 4u), made = vram_page_slots(fba, 4u);
+    if (t) t = target_color_acquire(fba, 512u, 3u, 1);
+    if (!t) {
+        fprintf(stderr, "gpu coherence selftest [%s]: setup failed\n", name);
+        coherence_reset_depths();
+        return 0;
+    }
+    const uint32_t bit = 1u << (uint32_t)(t - s_tgts);
+    const uint32_t wide = vram_page_slots(fba + at, 4u), none = vram_page_slots(empty, 4u);
+    memcpy(SR_HOST(base + at), &want, sizeof want);
+    sr_gpu_vram_dirty(base + at, sizeof want);
+    int ok = target_sync_cpu_writes(t);
+    memset(SR_HOST(base + at), 0, sizeof want);          /* only the image holds the store now */
+    coherence_image_newer(t);
+    uint32_t got = 0u;
+    ok = ok && target_readback(t);
+    memcpy(&got, SR_HOST(base + at), sizeof got);
+    coherence_reset_depths();
+    const uint32_t freed = vram_page_slots(fba + at, 4u);
+    if (!ok || made != bit || narrow != 0u || wide != bit || none != 0u || freed != 0u || (got & 0x00FFFFFFu) != want) {
+        fprintf(stderr, "gpu coherence selftest [%s]: slots of the first page=%05x (want %05x), of the grown half at "
+                "stride 256=%05x and 512=%05x (want 0, %05x), of an empty page=%05x, freed=%05x (want 0, 0); the store "
+                "into the grown half reads back as %06x, want %06x\n", name, made, bit, narrow, wide, bit, none, freed, got & 0x00FFFFFFu, want);
+        return 0;
+    }
+    printf("gpu coherence selftest: PASS %-22s fmt=3 stride=256 to 512 scale=%d\n", name, s_scale);
     return 1;
 }
 
@@ -10146,6 +10190,7 @@ static void coherence_reset_depths(void) {
     coherence_reset_targets();
     (void)cmd_drain(GEGPU_BOUNDARY_LIFETIME);
     depth_slots_release();   /* as gegpu_release frees them: slots not used included */
+    vram_pages_check("a case freed its depth buffers");
 }
 
 /* Depth newer than guest VRAM survives eviction. A draw that writes depth marks its surface
@@ -21438,6 +21483,7 @@ static int coherence_selftest_cases(void) {
         if (strcmp(only, "submit-batch") == 0) return coherence_run_submit_batch();   /* the snapbar mutants */
         if (strcmp(only, "depth-evict-newer") == 0) return coherence_run_depth_evict_newer();
         if (strcmp(only, "depth-zbp-switch") == 0) return coherence_run_depth_zbp_switch();
+        if (strcmp(only, "vram-page-slots") == 0) return coherence_run_vram_page_slots();
         if (strcmp(only, "depth-zbw-switch") == 0) return coherence_run_depth_zbw_switch();
         if (strcmp(only, "depth-evict-overlap") == 0) return coherence_run_depth_evict_overlap();
         if (strcmp(only, "depth-evict-holder") == 0) return coherence_run_depth_evict_holder();
@@ -21562,6 +21608,7 @@ static int coherence_selftest_cases(void) {
     if (!coherence_run_upload_sequence()) ok = 0;
     if (!coherence_run_texture_dirty_same_state()) ok = 0;
     if (!coherence_run_texture_clean_page_index()) ok = 0;
+    if (!coherence_run_vram_page_slots()) ok = 0;
     if (!coherence_run_texture_ram_unnotified_change()) ok = 0;
     if (!coherence_run_texture_ram_dcache_line()) ok = 0;
     if (!coherence_run_texture_ram_linear_tail()) ok = 0;

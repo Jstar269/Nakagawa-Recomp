@@ -872,6 +872,23 @@ static int tex_quiet_pages(uint64_t p0, uint64_t p1) {
     return 1;
 }
 
+#ifdef SR_GPU_COHERENCE_SELFTEST
+/* What the index said of the pages [p0, p1] (clean, else quiet) against every entry. */
+static void tex_pages_check(uint64_t p0, uint64_t p1, int clean) {
+    for (int i = 0; i < s_tex_n; i++) {
+        const TexEnt *e = &s_tex[i];
+        if (!(clean || e->content_valid) ||
+            !tex_ent_overlaps(e, p0 << TEX_CLEAN_PAGE_SHIFT, (p1 + 1u) << TEX_CLEAN_PAGE_SHIFT)) continue;
+        fprintf(stderr, "gpu coherence selftest: FAIL a CPU store: the texture index calls pages 0x%05llx to 0x%05llx "
+                "%s, texture 0x%08x reads them\n", (unsigned long long)p0, (unsigned long long)p1,
+                clean ? "clean" : "quiet", e->addr);
+        exit(EXIT_FAILURE);
+    }
+}
+#else
+#define tex_pages_check(p0, p1, clean) ((void)0)
+#endif
+
 /* An entry became valid (created, revalidated or re-uploaded): no page is known quiet. */
 static void tex_note_valid(void) {
     if (++s_tex_valid_gen == 0u) {          /* wrapped: no stale mark may match again */
@@ -1038,6 +1055,17 @@ static int target_in_slots(const Target *t) {
     return a >= lo && a < hi;
 }
 static DepthEnt s_deps[MAX_DEP];
+/* Which slots cover each 4 KiB page of VRAM (#4664): bit i a used slot of s_tgts, bit
+ * VRAM_PAGE_DEP + i a used one of s_deps, whatever the state of its image. The hooks run for every CPU
+ * access to VRAM and look only at the slots of the pages it touches, most often none. A slot's bytes
+ * follow from its key alone, so vram_pages_update rebuilds the table wherever a slot is keyed, keyed
+ * anew or cleared; the coherence selftest's build compares it with the slots in every hook call. */
+#define VRAM_PAGE_SHIFT 12u
+#define VRAM_PAGES (0x00200000u >> VRAM_PAGE_SHIFT)
+#define VRAM_PAGE_DEP MAX_TGT
+_Static_assert(MAX_TGT + MAX_DEP <= 32, "every slot has its bit in s_vram_page");
+static uint32_t s_vram_page[VRAM_PAGES];
+static uint32_t s_slots_used;              /* the bits of every used slot */
 static Target  *s_cur = NULL;              /* target of the pending batches */
 static uint64_t s_lru = 1;
 
@@ -2082,6 +2110,61 @@ static uint32_t tgt_rows(const Target *t) { return target_rows(t->fba, t->stride
 static uint64_t tgt_span_bytes(const Target *t) {
     return (uint64_t)t->stride * tgt_rows(t) * (t->fmt == 3u ? 4u : 2u);
 }
+
+/* The slot bits of the pages that hold VRAM offsets [off, off + bytes), `off` inside VRAM. */
+static uint32_t vram_page_slots(uint32_t off, uint32_t bytes) {
+    const uint64_t last = ((uint64_t)off + bytes - 1u) >> VRAM_PAGE_SHIFT;
+    uint32_t slots = 0;
+    for (uint32_t p = off >> VRAM_PAGE_SHIFT; p <= last && p < VRAM_PAGES; p++) slots |= s_vram_page[p];
+    return slots;
+}
+
+static void vram_pages_put(uint32_t *page, uint64_t off0, uint64_t off1, uint32_t bit) {
+    if (off0 >= off1) return;
+    for (uint64_t p = off0 >> VRAM_PAGE_SHIFT; p <= (off1 - 1u) >> VRAM_PAGE_SHIFT && p < VRAM_PAGES; p++)
+        page[p] |= bit;
+}
+
+/* Fill `page` from the slots; returns the bits of the used ones. */
+static uint32_t vram_pages_build(uint32_t *page) {
+    uint32_t used = 0;
+    memset(page, 0, sizeof s_vram_page);
+    for (uint32_t i = 0; i < MAX_TGT; i++) {
+        const Target *t = &s_tgts[i];
+        if (!t->used) continue;
+        used |= 1u << i;
+        vram_pages_put(page, t->fba, t->fba + tgt_span_bytes(t), 1u << i);
+    }
+    for (uint32_t i = 0; i < MAX_DEP; i++) {
+        const DepthEnt *d = &s_deps[i];
+        if (!d->used) continue;
+        used |= 1u << (VRAM_PAGE_DEP + i);
+        vram_pages_put(page, d->first - 0x04000000u, d->end - 0x04000000u, 1u << (VRAM_PAGE_DEP + i));
+    }
+    return used;
+}
+
+/* A slot of s_tgts or s_deps was keyed, keyed anew or cleared. */
+static void vram_pages_update(void) { s_slots_used = vram_pages_build(s_vram_page); }
+
+#ifdef SR_GPU_COHERENCE_SELFTEST
+/* The table against every slot, at the call `where` names. */
+static void vram_pages_check(const char *where) {
+    static uint32_t want[VRAM_PAGES];
+    const uint32_t used = vram_pages_build(want);
+    uint32_t p = 0;
+    while (p < VRAM_PAGES && want[p] == s_vram_page[p]) p++;
+    if (p == VRAM_PAGES && used == s_slots_used) return;
+    fprintf(stderr, "gpu coherence selftest: FAIL %s: a slot changed its key without vram_pages_update "
+            "(used slots %05x, the table has %05x", where, used, s_slots_used);
+    if (p < VRAM_PAGES)
+        fprintf(stderr, "; VRAM page 0x%06x: %05x, the table has %05x", p << VRAM_PAGE_SHIFT, want[p], s_vram_page[p]);
+    fprintf(stderr, ")\n");
+    exit(EXIT_FAILURE);
+}
+#else
+#define vram_pages_check(where) ((void)0)
+#endif
 
 static GeGpuFbDescriptor target_descriptor(uint32_t fba, uint32_t stride, uint32_t fmt) {
     GeGpuFbDescriptor d;
@@ -4778,6 +4861,7 @@ static void target_destroy(Target *t) {
     if (t->img) vkDestroyImage(s_dev, t->img, NULL);
     if (t->mem) vkFreeMemory(s_dev, t->mem, NULL);
     memset(t, 0, sizeof(*t));
+    vram_pages_update();
 }
 
 static Target *target_find_by_fba(uint32_t fba) {
@@ -4842,6 +4926,7 @@ static void target_rekey(Target *t, uint32_t stride, uint32_t fmt) {
     if (s_tsnap_src == t) s_tsnap_src = NULL;
     t->stride = stride;
     t->fmt = fmt;
+    vram_pages_update();
     t->gpu_valid = 0;
     t->cpu_n = 0;
     t->draw_x0 = t->draw_y0 = t->draw_x1 = t->draw_y1 = 0;
@@ -4877,6 +4962,7 @@ static Target *target_color_acquire(uint32_t fba, uint32_t stride, uint32_t fmt,
         memset(t, 0, sizeof(*t));
         s_cnt_target_made++;
         t->fba = fba; t->stride = stride; t->fmt = fmt; t->used = 1;
+        vram_pages_update();
         t->layout = VK_IMAGE_LAYOUT_UNDEFINED;
         /* STORAGE_BIT only on the interlock path (#2109): the RMW batches store into the image. */
         s_target_usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
@@ -5065,6 +5151,7 @@ static int depth_slot_free(DepthEnt *d) {
             h->dep = NULL;
         }
     memset(d, 0, sizeof(*d));
+    vram_pages_update();
     return 1;
 }
 
@@ -5081,6 +5168,7 @@ static void depth_slots_release(void) {
         twin_depth_free(d);
         memset(d, 0, sizeof(*d));
     }
+    vram_pages_update();
 }
 
 static DepthEnt *depth_acquire(uint32_t zba, uint32_t zstride) {
@@ -5131,6 +5219,7 @@ static DepthEnt *depth_acquire(uint32_t zba, uint32_t zstride) {
      * this just avoids garbage on the very first frame */
     if (!depth_from_cpu(d)) goto fail;
     d->zba = zba; d->first = first; d->end = end; d->used = 1;
+    vram_pages_update();
     return d;
 fail:
     (void)depth_slot_free(d);   /* else its images stay, freed before the slot is next made */
@@ -10639,9 +10728,11 @@ static void hook_vram_dirty(uint32_t addr, uint32_t bytes) {
     int indexed = page1 < TEX_CLEAN_PAGES;
     int scan = 1;
     if (indexed && tex_clean_pages(page0, page1)) {
+        tex_pages_check(page0, page1, 1);
         scan = 0;                          /* no entry reads these pages */
         s_cnt_tex_clean_skips++;
     } else if (indexed && tex_quiet_pages(page0, page1)) {
+        tex_pages_check(page0, page1, 0);
         scan = 0;                          /* every entry reading them is already invalid */
         s_tmpl_ok = 0;
         s_cnt_tex_quiet_skips++;
@@ -10674,15 +10765,17 @@ static void hook_vram_dirty(uint32_t addr, uint32_t bytes) {
     }
     if (!is_vram(canonical_addr)) return;
     uint32_t a0 = vram_off(canonical_addr);
-    for (int i = 0; i < MAX_DEP; i++) {
+    vram_pages_check("a CPU store");
+    const uint32_t slots = vram_page_slots(a0, bytes);
+    for (uint32_t i = 0, left = slots >> VRAM_PAGE_DEP; left; i++, left >>= 1) {
         DepthEnt *d = &s_deps[i];
-        if (!d->used || !depth_span_overlaps(d, canonical_addr, bytes)) continue;
+        if (!(left & 1u) || !depth_span_overlaps(d, canonical_addr, bytes)) continue;
         d->cpu_dirty = 1;
         d->guest_dirty = 0;
     }
-    for (int i = 0; i < MAX_TGT; i++) {
+    for (uint32_t i = 0, left = slots & ((1u << VRAM_PAGE_DEP) - 1u); left; i++, left >>= 1) {
         Target *t = &s_tgts[i];
-        if (!t->used || !t->gpu_valid) continue;
+        if (!(left & 1u) || !t->gpu_valid) continue;
         uint32_t flen = (uint32_t)tgt_span_bytes(t);
         if (a0 < t->fba + flen && t->fba < a0 + bytes) {
             /* Held until the GE next uses the target (target_sync_cpu_writes). A readback
@@ -10723,6 +10816,8 @@ static int hook_vram_read(uint32_t addr, uint32_t bytes) {
     uint64_t read1 = read0 + bytes;
     /* Offsets from the start of VRAM; a read below it wraps to where no target lies. */
     const uint64_t off0 = read0 - UINT64_C(0x04000000), off1 = read1 - UINT64_C(0x04000000);
+    vram_pages_check("a CPU read");
+    if (off0 < GEGPU_VRAM_BYTES && !vram_page_slots((uint32_t)off0, bytes)) return 1;
     if (vram_read_meets_queued(off0, off1, addr, bytes) && !submit_pending()) return 0;
     for (int i = 0; i < MAX_TGT; i++) {
         Target *t = &s_tgts[i];
@@ -10740,6 +10835,7 @@ static int hook_vram_read(uint32_t addr, uint32_t bytes) {
 static int hook_vram_read_quiet(uint32_t addr, uint32_t bytes) {
     if (!s_ready || !bytes) return 1;
     const uint64_t off0 = SR_PHYS(addr) - UINT64_C(0x04000000), off1 = off0 + bytes;
+    if (off0 < GEGPU_VRAM_BYTES && !vram_page_slots((uint32_t)off0, bytes)) return 1;
     if (vram_read_meets_queued(off0, off1, addr, bytes)) return 0;
     for (int i = 0; i < MAX_TGT; i++)
         if (vram_read_meets_drawn(&s_tgts[i], off0, off1)) return 0;
@@ -10751,6 +10847,8 @@ static int hook_vram_read_quiet(uint32_t addr, uint32_t bytes) {
 static int hook_vram_write_prepare(uint32_t addr, uint32_t bytes) {
     if (!s_ready || !is_vram(addr)) return 1;
     if (s_nbatch && !submit_pending()) return 0;
+    vram_pages_check("the preparation of a CPU store");
+    if (!(vram_page_slots(vram_off(addr), bytes) >> VRAM_PAGE_DEP)) return 1;
     for (int i = 0; i < MAX_DEP; i++) {
         DepthEnt *d = &s_deps[i];
         if (d->used && d->guest_dirty && depth_span_overlaps(d, addr, bytes) &&
@@ -10761,12 +10859,13 @@ static int hook_vram_write_prepare(uint32_t addr, uint32_t bytes) {
 
 static int hook_vram_pending(void) {
     if (s_nbatch) return 1;
-    for (int i = 0; i < MAX_TGT; i++) {
-        const Target *t = &s_tgts[i];
-        if (t->used && t->gpu_valid && t->clean_gen != t->render_gen) return 1;
+    vram_pages_check("the pending query");
+    for (uint32_t i = 0, left = s_slots_used; left; i++, left >>= 1) {
+        if (!(left & 1u)) continue;
+        if (i >= VRAM_PAGE_DEP) {
+            if (s_deps[i - VRAM_PAGE_DEP].guest_dirty) return 1;
+        } else if (s_tgts[i].gpu_valid && s_tgts[i].clean_gen != s_tgts[i].render_gen) return 1;
     }
-    for (int i = 0; i < MAX_DEP; i++)
-        if (s_deps[i].used && s_deps[i].guest_dirty) return 1;
     return 0;
 }
 
