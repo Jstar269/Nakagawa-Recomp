@@ -27,8 +27,8 @@ that an HLE NID routed to a generic success handler is always `unverified`.
 | `hardware-measured` | 64 | 77 |
 | `ppsspp-derived` | 203 | 88 |
 | `game-route` | 0 | 0 |
-| `synthetic` | 435 | 187 |
-| `unverified` | 29 | 22 |
+| `synthetic` | 436 | 187 |
+| `unverified` | 28 | 22 |
 | total | 731 | 374 |
 
 The VFPU census also lists 301 forms the runtime refuses at the
@@ -152,7 +152,7 @@ a title that translates none has generated code unchanged.
 | `0x109f50bc` | `sceIoOpen` | io | `hardware-measured` | PSP oracle PSP-IO-001 |
 | `0x10f3bb61` | `memset` | kernel_utils | `synthetic` | HLE selftest dispatch |
 | `0x110dec9a` | `sceKernelUSec2SysClock` | kernel_time | `synthetic` | HLE selftest dispatch |
-| `0x1117c65f` | `sceIoRmdir` | io | `synthetic` | registry evidence `tests/native/hle_thread_selftest.c:test_io_async_and_path_imports` |
+| `0x1117c65f` | `sceIoRmdir` | io | `synthetic` | HLE selftest dispatch |
 | `0x1181e963` | `sceKernelDelaySysClockThreadCB` | kernel_thread | `synthetic` | HLE selftest dispatch |
 | `0x132f1eca` | `sceAtracReinit` | audio_codec | `ppsspp-derived` | sceAtrac block: stream bookkeeping ported from PPSSPP sceAtrac.cpp |
 | `0x13407f13` | `sceMpegRingbufferDestruct` | mpeg | `ppsspp-derived` | sceMpeg banner: wrappers over the PPSSPP sceMpeg port in src/rt/mpeg.c |
@@ -357,7 +357,7 @@ a title that translates none has generated code unchanged.
 | `0x542ad630` | `sceKernelSetVTimerTime` | kernel_time | `synthetic` | HLE selftest dispatch |
 | `0x54f5fb11` | `sceIoDevctl` | io | `ppsspp-derived` | handler comment names PPSSPP; registry notes name PPSSPP |
 | `0x55c20a00` | `sceKernelCreateEventFlag` | kernel_sync | `synthetic` | HLE selftest dispatch |
-| `0x55f4717d` | `sceIoChdir` | io | `synthetic` | registry evidence `tests/native/hle_thread_selftest.c:test_io_async_and_path_imports` |
+| `0x55f4717d` | `sceIoChdir` | io | `synthetic` | HLE selftest dispatch |
 | `0x56202973` | `sceUmdWaitDriveStatWithTimer` | umd | `synthetic` | conformance cells and HLE selftest dispatch |
 | `0x5622b7c1` | `sceAtracSetAA3DataAndGetID` | audio_codec | `ppsspp-derived` | sceAtrac block: stream bookkeeping ported from PPSSPP sceAtrac.cpp |
 | `0x56c039b5` | `sceKernelCreateVpl` | kernel_memory | `synthetic` | HLE selftest dispatch; unlinked hardware note |
@@ -451,7 +451,7 @@ a title that translates none has generated code unchanged.
 | `0x769bebb6` | `sceMpegRingbufferQueryPackNum` | mpeg | `ppsspp-derived` | sceMpeg banner: wrappers over the PPSSPP sceMpeg port in src/rt/mpeg.c |
 | `0x76f01aca` | `__sceSasSetKeyOn` | audio | `synthetic` | HLE selftest dispatch |
 | `0x773dd3a3` | `sceDisplayGetCurrentHcount` | display | `ppsspp-derived` | handler comment names PPSSPP |
-| `0x779103a0` | `sceIoRename` | io | `unverified` | no recorded evidence |
+| `0x779103a0` | `sceIoRename` | io | `synthetic` | HLE selftest dispatch |
 | `0x779242a2` | `sceRtcConvertLocalTimeToUTC` | rtc | `synthetic` | HLE selftest dispatch |
 | `0x77ed8b3a` | `sceDisplayWaitVblankStartMultiCB` | display | `synthetic` | HLE selftest dispatch; PSP-measured cells only: `sceDisplayWaitVblankStartMultiCB(1u)` argument 1 from a user thread (PSP-KERNEL-MISC-001 `display-basic`) |
 | `0x780f88d1` | `sceAtracGetAtracID` | audio_codec | `ppsspp-derived` | sceAtrac block: stream bookkeeping ported from PPSSPP sceAtrac.cpp |
@@ -635,7 +635,7 @@ a title that translates none has generated code unchanged.
 | `0xb7d098c6` | `sceKernelCreateMutex` | kernel_sync | `synthetic` | HLE selftest dispatch; unlinked hardware note |
 | `0xb7e1d8e7` | `sceAudioChangeChannelVolume` | audio | `ppsspp-derived` | handler comment names PPSSPP |
 | `0xb7f46618` | `sceKernelLoadModuleByID` | kernel_module | `unverified` | no recorded evidence |
-| `0xb8a740f4` | `sceIoChstat` | io | `synthetic` | registry evidence `tests/native/hle_thread_selftest.c:test_io_async_and_path_imports` |
+| `0xb8a740f4` | `sceIoChstat` | io | `synthetic` | HLE selftest dispatch |
 | `0xb8d7b3fb` | `scePowerSetBusClockFrequency` | power | `synthetic` | HLE selftest dispatch |
 | `0xb9685118` | `sceNetAdhocGetPtpStat` | network | `ppsspp-derived` | sceNetAdhoc block (#1139): derived-translated from PPSSPP rev 3bc60270 (fail-closed offline); registry notes name PPSSPP |
 | `0xb9848a74` | `scePsmfPlayerGetAudioData` | mpeg | `unverified` | no recorded evidence |

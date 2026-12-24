@@ -5060,7 +5060,7 @@ static void test_io_async_and_path_imports(void) {
         CALLBACK_NAME_ADDR = 0x09014000u,
         SCE_KERNEL_ERROR_ASYNC_BUSY = 0x80020329u,
         IO_ERROR_FUNCTION_NOT_SUPPORTED = 0x80010086u,
-        IO_ERROR_DIRECTORY_NOT_EMPTY = 0x8001005au,
+        IO_ERROR_ACCESS_DENIED = 0x8001000du,
     };
     static const char async_guest[] = "ms0:/NAKAGAWA_IO_ASYNC.TXT";
     static const char priority_guest[] = "ms0:/NAKAGAWA_IO_ASYNC_PRIORITY.TXT";
@@ -5431,7 +5431,7 @@ static void test_io_async_and_path_imports(void) {
     fd_guest_copy(PATH_ADDR, directory_guest, sizeof(directory_guest));
     memset(&cpu, 0, sizeof(cpu));
     cpu.r[4] = PATH_ADDR;
-    expect(sr_hle_test_io_rmdir(&cpu) == IO_ERROR_DIRECTORY_NOT_EMPTY,
+    expect(sr_hle_test_io_rmdir(&cpu) == IO_ERROR_ACCESS_DENIED,
            "sceIoRmdir refuses to delete a directory that still contains a file");
     fd_set_path(&cpu, PATH_ADDR, relative_file);
     expect(sr_hle_test_io_remove(&cpu) == 0u, "sceIoRemove resolves the relative CWD path");
@@ -9229,6 +9229,121 @@ static void test_ms0_letter_case_and_folder_rename(void) {
     expect(nk_platform_file_exists(sfo) && names_spellings("ms0:/PSP", "savedata") == 1 &&
                names_spellings("ms0:/PSP/savedata", "nkcase000slot0") == 1,
            "#5623 the save's folder and PARAM.SFO stay the same files");
+#endif
+    nk_platform_remove_tree(ms_root, NULL);
+    hle_test_env_restore("SR_MEMSTICK", saved_ms);
+    sr_hle_init();
+}
+
+/* #5641: what a PSP answers for a delete (PSPAutotests io/file/file.expected, "Mkdir", "Remove"
+ * and "Rmdir"), and what counts as a file the game still has open. */
+static void test_ms0_remove_and_rmdir_results(void) {
+    enum { DENIED = 0x8001000du, MISSING = 0x80010002u, NO_DEVICE = 0x80020321u,
+           INVALID = 0x80010016u, OPEN_ASYNC = 0x89aa9906u, CLOSE_ASYNC = 0xff5940b6u,
+           WAIT_ASYNC = 0xe23eec33u, WRONLY = 0x0002u, RDWR = 0x0003u };
+    static const char ms_root[] = HLE_BUILD_ROOT "/hle_ms0_remove";
+    static const char file[] = "ms0:/DIR/OPEN.BIN";
+    char *saved_ms = hle_test_env_save("SR_MEMSTICK");
+    nk_platform_remove_tree(ms_root, NULL);
+    nk_platform_mkdir_p(ms_root);
+    hle_test_setenv("SR_MEMSTICK", ms_root);
+    sr_hle_init();
+
+    /* The recorded rows but the open file. */
+    expect(names_call(NAMES_MKDIR, "ms0:/DIR", 0777u, 0u) == 0u && names_write(file, "kept"),
+           "the remove fixture is made");
+    expect(names_call(NAMES_REMOVE, "ms0:/DIR", 0u, 0u) == DENIED,
+           "#5641 sceIoRemove of a folder is 0x8001000d");
+    expect(names_call(NAMES_RMDIR, "ms0:/DIR", 0u, 0u) == DENIED && names_read_is(file, "kept"),
+           "#5641 sceIoRmdir of a folder that is not empty is 0x8001000d");
+    expect(names_call(NAMES_RMDIR, file, 0u, 0u) == DENIED && names_read_is(file, "kept"),
+           "#5641 sceIoRmdir of a file is 0x8001000d");
+    expect(names_call(NAMES_REMOVE, "nodev0:/file", 0u, 0u) == NO_DEVICE,
+           "#5641 sceIoRemove on a device that does not exist is 0x80020321");
+    expect(names_call(NAMES_RMDIR, "nodev0:/sub", 0u, 0u) == NO_DEVICE,
+           "#5641 sceIoRmdir on a device that does not exist is 0x80020321");
+    expect(names_call(NAMES_MKDIR, "nodev0:/sub", 0777u, 0u) == NO_DEVICE,
+           "#5641 sceIoMkdir on a device that does not exist is 0x80020321");
+    /* The edge of that answer: no record covers a delete on a PSP's other devices. */
+    expect(names_call(NAMES_REMOVE, "disc0:/file", 0u, 0u) == INVALID &&
+               names_call(NAMES_RMDIR, "UMD0:/sub", 0u, 0u) == INVALID &&
+               names_call(NAMES_MKDIR, "host0:/sub", 0777u, 0u) == INVALID &&
+               names_call(NAMES_REMOVE, "msstor0p1:/file", 0u, 0u) == INVALID,
+           "#5641 a PSP's other devices keep the answer they had");
+    expect(names_call(NAMES_REMOVE, "ms0:/DIR/NONE.BIN", 0u, 0u) == MISSING &&
+               names_call(NAMES_REMOVE, "ms0:/NODIR/FILE", 0u, 0u) == MISSING &&
+               names_call(NAMES_RMDIR, "ms0:/NODIR", 0u, 0u) == MISSING,
+           "#5641 a missing name stays 0x80010002");
+
+    /* An open file, whatever it was opened for. */
+    static const uint32_t modes[] = {NAMES_RDONLY, WRONLY, RDWR};
+    for (size_t i = 0; i < sizeof(modes) / sizeof(modes[0]); i++) {
+        const uint32_t fd = names_call(NAMES_OPEN, file, modes[i], 0u);
+        expect(fd < 64u && names_call(NAMES_REMOVE, file, 0u, 0u) == DENIED && names_read_is(file, "kept"),
+               "#5641 sceIoRemove of a file the game has open is 0x8001000d and the file stays");
+        expect(names_call(NAMES_REMOVE, "fatms0:/dir/open.bin", 0u, 0u) == DENIED,
+               "#5641 an open file is found through the other device name and other letter case");
+        expect(names_fd_call(NAMES_CLOSE, fd, 0u, 0u) == 0u, "the open-file fixture closes");
+    }
+    /* Another file's descriptor does not count. */
+    expect(names_write("ms0:/DIR/OPEN.BI", "x") && names_write("ms0:/DIR/OPEN.BIN2", "x"),
+           "the neighbour fixtures are made");
+    uint32_t held = names_call(NAMES_OPEN, file, NAMES_RDONLY, 0u);
+    expect(held < 64u && names_call(NAMES_REMOVE, "ms0:/DIR/OPEN.BI", 0u, 0u) == 0u &&
+               names_call(NAMES_REMOVE, "ms0:/DIR/OPEN.BIN2", 0u, 0u) == 0u,
+           "#5641 sceIoRemove of a file beside an open one succeeds");
+    /* Two descriptors: the last close frees the file. */
+    uint32_t second = names_call(NAMES_OPEN, file, NAMES_RDONLY, 0u);
+    expect(second < 64u && second != held && names_fd_call(NAMES_CLOSE, held, 0u, 0u) == 0u &&
+               names_call(NAMES_REMOVE, file, 0u, 0u) == DENIED,
+           "#5641 one of two descriptors closed leaves the file open");
+    expect(names_fd_call(NAMES_CLOSE, second, 0u, 0u) == 0u && names_call(NAMES_REMOVE, file, 0u, 0u) == 0u &&
+               names_stat(file) == MISSING,
+           "#5641 closing the last descriptor makes sceIoRemove work again");
+
+    /* An asynchronous open, before and after its result is read, and its asynchronous close. */
+    expect(names_write(file, "kept"), "the asynchronous fixture is made");
+    held = names_call(OPEN_ASYNC, file, NAMES_RDONLY, 0u);
+    expect(held < 64u && names_call(NAMES_REMOVE, file, 0u, 0u) == DENIED,
+           "#5641 a file whose asynchronous open is pending counts as open");
+    expect(names_fd_call(WAIT_ASYNC, held, NAMES_STAT, 0u) == 0u &&
+               names_call(NAMES_REMOVE, file, 0u, 0u) == DENIED && names_read_is(file, "kept"),
+           "#5641 a file opened asynchronously counts as open");
+    expect(names_fd_call(CLOSE_ASYNC, held, 0u, 0u) == 0u &&
+               names_fd_call(WAIT_ASYNC, held, NAMES_STAT, 0u) == 0u &&
+               names_call(NAMES_REMOVE, file, 0u, 0u) == 0u,
+           "#5641 a finished asynchronous close makes sceIoRemove work again");
+
+    /* A rename takes the open descriptor along. */
+    expect(names_write(file, "kept"), "the rename fixture is made");
+    held = names_call(NAMES_OPEN, file, NAMES_RDONLY, 0u);
+    expect(held < 64u && names_rename(file, "ms0:/DIR/NEW.BIN") == 0u && names_write(file, "other") &&
+               names_call(NAMES_REMOVE, "ms0:/DIR/NEW.BIN", 0u, 0u) == DENIED &&
+               names_call(NAMES_REMOVE, file, 0u, 0u) == 0u,
+           "#5641 an open file that was renamed counts as open under its new name only");
+#ifndef _WIN32
+    /* On Windows the host decides whether a folder that holds an open file can move. */
+    expect(names_rename("ms0:/DIR", "ms0:/DIR2") == 0u &&
+               names_call(NAMES_REMOVE, "ms0:/DIR2/NEW.BIN", 0u, 0u) == DENIED,
+           "#5641 a file in a renamed folder counts as open under the folder's new name");
+    expect(names_fd_call(NAMES_CLOSE, held, 0u, 0u) == 0u &&
+               names_call(NAMES_REMOVE, "ms0:/DIR2/NEW.BIN", 0u, 0u) == 0u,
+           "#5641 and is removed once closed");
+    /* Two host files that differ only in case are two files. */
+    char host[512];
+    fd_host_path(host, sizeof(host), "ms0:/DIR2/twin.txt");
+    names_put_host(host, "lower");
+    fd_host_path(host, sizeof(host), "ms0:/DIR2/TWIN.TXT");
+    names_put_host(host, "upper");
+    if (names_spellings("ms0:/DIR2", "twin.txt") == 2) {
+        held = names_call(NAMES_OPEN, "ms0:/DIR2/twin.txt", NAMES_RDONLY, 0u);
+        expect(held < 64u && names_call(NAMES_REMOVE, "ms0:/DIR2/twin.txt", 0u, 0u) == DENIED &&
+                   names_call(NAMES_REMOVE, "ms0:/DIR2/TWIN.TXT", 0u, 0u) == 0u &&
+                   names_fd_call(NAMES_CLOSE, held, 0u, 0u) == 0u,
+               "#5641 only the spelling that is open is refused when the folder holds both");
+    }
+#else
+    expect(names_fd_call(NAMES_CLOSE, held, 0u, 0u) == 0u, "the renamed fixture closes");
 #endif
     nk_platform_remove_tree(ms_root, NULL);
     hle_test_env_restore("SR_MEMSTICK", saved_ms);
@@ -85083,6 +85198,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_main_function_exports_link_from_boot();
     test_umd_io_console_model();
     test_ms0_letter_case_and_folder_rename();
+    test_ms0_remove_and_rmdir_results();
     test_ms0_unified_namespace();
 #ifdef _WIN32
     test_ms0_rename_open_handle();
