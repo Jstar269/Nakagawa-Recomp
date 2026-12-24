@@ -17082,12 +17082,29 @@ static void test_setting_label_holds_a_long_value(void) {
     nk_ui_destroy(ui);
 }
 
+static const NkUiDrawList *g_remove_draw;
+/* The disc line of the Remove dialog's last frame: the warning, in its color and with no check
+   mark, or the sentence that the image stays, with one. */
+static bool remove_disc_line_is(NkUi *ui, const NkUiDrawList *draw, const char *dump, bool warns) {
+    const uint32_t want = warns ? nk_ui_theme(ui)->warning : nk_ui_theme(ui)->ready;
+    bool seen = false;
+    for (uint32_t i = 0u; draw != NULL && i < draw->ncmd; ++i) {
+        if (draw->cmd[i].kind != NK_UI_DRAW_TEXT || draw->cmd[i].element_id != FLOW_ID_DETAILS) continue;
+        seen = true;
+        if (draw->cmd[i].rgba_pm != want) return false;
+    }
+    return seen &&
+           dump_says(dump, warns ? NK_UI_EN_REMOVE_DISC_DELETED
+                                 : FLOW_MARK_CHECK NK_UI_EN_REMOVE_DISC_UNTOUCHED) &&
+           !dump_says(dump, warns ? FLOW_MARK_CHECK NK_UI_EN_REMOVE_DISC_DELETED
+                                  : NK_UI_EN_REMOVE_DISC_DELETED);
+}
+
 /* #1304: Remove from library sits on a disc's title page, never a showcase
    demo's, and asks first: the dialog lists what Nakagawa built with sizes,
-   warns that disc images can be deleted, and keeps the saves unless their box is ticked. */
+   warns when a disc image goes, and keeps the saves unless their box is ticked. */
 static void test_remove_from_library(void) {
     static char dump[CASE_DUMP_CAP];
-    static const char disc_warning[] = NK_UI_EN_REMOVE_DISC_UNTOUCHED;
     static const PlayerUiRemoveItem items[] = {
         {"Built package", 3u * 1024u * 1024u}, {"Build cache", 512u * 1024u},
         {"Disc files Nakagawa copied", 40u * 1024u * 1024u}
@@ -17140,7 +17157,7 @@ static void test_remove_from_library(void) {
     remove.logical_height = 800.0f;
     nk_ui_begin(ui, 0.0);
     (void)player_ui_screen_remove(ui, &remove);
-    (void)end_frame(ui);
+    g_remove_draw = end_frame(ui);
     (void)dump_frame(ui, dump, sizeof(dump));
     CHECK(strstr(dump, "Remove Synthetic Untested Fixture?") != NULL,
           "the dialog names the game");
@@ -17150,8 +17167,8 @@ static void test_remove_from_library(void) {
               strstr(dump, "40.0 MB") != NULL,
           "the dialog lists each item with its size");
     CHECK(strstr(dump, "FREES 43.5 MB") != NULL, "the dialog totals the files listed");
-    CHECK(dump_says(dump, disc_warning),
-          "the dialog warns to back up disc images before removing the game");
+    CHECK(remove_disc_line_is(ui, g_remove_draw, dump, false),
+          "with no copy to delete, a check mark says the disc image is not touched");
     CHECK(strstr(dump, "Your saves stay.") != NULL &&
               !dump_says(dump, "backs up saves before deleting them") &&
               !dump_says(dump, "will be deleted too"),
@@ -17175,7 +17192,7 @@ static void test_remove_from_library(void) {
     remove.delete_saves = true;
     nk_ui_begin(ui, 0.0);
     (void)player_ui_screen_remove(ui, &remove);
-    (void)end_frame(ui);
+    g_remove_draw = end_frame(ui);
     (void)dump_frame(ui, dump, sizeof(dump));
     CHECK(dump_says(dump, "Nakagawa backs up saves before deleting them. "
                          "Shared saves and saves it cannot match to this game can stay."),
@@ -17188,13 +17205,13 @@ static void test_remove_from_library(void) {
     remove.delete_disc_copy = true;
     nk_ui_begin(ui, 0.0);
     (void)player_ui_screen_remove(ui, &remove);
-    (void)end_frame(ui);
+    g_remove_draw = end_frame(ui);
     (void)dump_frame(ui, dump, sizeof(dump));
     CHECK(strstr(dump, "This can remove the copied disc and decrypted files,") != NULL &&
               strstr(dump, "including files you added.") != NULL,
           "a ticked disc copy box warns about manually added files too");
-    CHECK(dump_says(dump, disc_warning),
-          "the disc-image backup warning still shows with the disc copy box ticked");
+    CHECK(remove_disc_line_is(ui, g_remove_draw, dump, true),
+          "with the disc copy box ticked, the line is a warning and has no check mark");
     /* Audit F-7ec512c1: the ticked disc copy (5.0 MB) is freed too, so the total counts
        it. Failing-before: the total stayed at the built files' 43.5 MB. */
     CHECK(strstr(dump, "FREES 48.5 MB") != NULL &&
@@ -17221,7 +17238,7 @@ static void test_remove_from_library(void) {
     remove.files_shared = true;
     nk_ui_begin(ui, 0.0);
     (void)player_ui_screen_remove(ui, &remove);
-    (void)end_frame(ui);
+    g_remove_draw = end_frame(ui);
     (void)dump_frame(ui, dump, sizeof(dump));
     CHECK(strstr(dump, "DISC COPY") == NULL, "files another image uses offer no disc copy box");
     remove.files_shared = false;
@@ -17232,22 +17249,22 @@ static void test_remove_from_library(void) {
     remove.delete_saves = false;
     nk_ui_begin(ui, 0.0);
     (void)player_ui_screen_remove(ui, &remove);
-    (void)end_frame(ui);
+    g_remove_draw = end_frame(ui);
     (void)dump_frame(ui, dump, sizeof(dump));
     CHECK(strstr(dump, "no built files listed for removal.") != NULL &&
               strstr(dump, "No saves are listed for removal.") != NULL &&
-              dump_says(dump, disc_warning),
-          "a game with nothing listed says so and keeps the disc-image warning");
+              remove_disc_line_is(ui, g_remove_draw, dump, false),
+          "a game with nothing listed says so, and that the disc image is not touched");
     remove.imported_discs[0] = "first.iso";
     remove.imported_discs[1] = "second.iso";
     remove.item_count = sizeof(items) / sizeof(items[0]);
     nk_ui_begin(ui, 0.0);
     (void)player_ui_screen_remove(ui, &remove);
-    (void)end_frame(ui);
+    g_remove_draw = end_frame(ui);
     (void)dump_frame(ui, dump, sizeof(dump));
     CHECK(strstr(dump, "Imported disc copy to delete: first.iso") != NULL &&
               strstr(dump, "Imported disc copy to delete: second.iso") != NULL &&
-              dump_says(dump, disc_warning),
+              remove_disc_line_is(ui, g_remove_draw, dump, true),
           "each imported disc copy Remove deletes is named, beside the disc-image warning");
     CHECK(strstr(dump, "Built package") != NULL && strstr(dump, "3.0 MB") != NULL &&
               strstr(dump, "Build cache") != NULL && strstr(dump, "512.0 KB") != NULL,
