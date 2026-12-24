@@ -561,6 +561,10 @@ typedef struct GeGpuHooks {
      * and invalidates nothing.
      * NULL: the caller asks vram_read for every read. */
     int  (*vram_read_quiet)(uint32_t addr, uint32_t bytes);
+    /* ge.c wrote its depth buffer of the surface (base, stride) to the guest bytes [first,
+     * first + bytes): the backend's other depth surfaces over them hold older values. NULL: the
+     * backend keeps none. */
+    void (*depth_written)(uint32_t base, uint32_t stride, uint32_t first, uint32_t bytes);
 } GeGpuHooks;
 
 /* ---- GPU transform and lighting (#318) ----------------------------------------------------

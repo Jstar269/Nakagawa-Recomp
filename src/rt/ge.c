@@ -1264,6 +1264,9 @@ int ge_zbuf_materialize_current(void) {
     for (uint32_t y = 0; y < 272u; y++)
         if (!ge_zbuf_copy_row(y, s_zbuf_guest_base, s_zbuf_guest_stride, 1)) return 0;
     s_zbuf_guest_dirty = 0;
+    if (s_gpu && s_gpu->depth_written)
+        s_gpu->depth_written(s_zbuf_guest_base, s_zbuf_guest_stride, s_zbuf_guest_first,
+                             s_zbuf_guest_end - s_zbuf_guest_first);
     return 1;
 }
 

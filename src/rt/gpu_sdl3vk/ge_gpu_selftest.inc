@@ -10517,6 +10517,8 @@ typedef struct {
     int access;
     uint32_t at, bytes;                        /* SDA_SCAN: a word of each 1024 bytes of [at, at + bytes) */
     uint32_t value;
+    uint32_t zbw;                              /* 0: 512 */
+    int queued;                                /* what is queued stays so: the step's access comes first */
 } SdaStep;
 
 /* The guest address of depth pixel (x, y) of a buffer of stride 512 at `zbp`. */
@@ -10551,7 +10553,7 @@ static void sda_draw(const SdaStep *s) {
     DL_EMIT(0x9C, s->fbp);
     DL_EMIT(0x9D, 512u | ((s->fbp & 0xFF000000u) >> 8));
     DL_EMIT(0x9E, s->zbp);
-    DL_EMIT(0x9F, 512u | ((s->zbp & 0xFF000000u) >> 8));
+    DL_EMIT(0x9F, (s->zbw ? s->zbw : 512u) | ((s->zbp & 0xFF000000u) >> 8));
     DL_EMIT(0xD2, s->fmt);
     for (uint32_t cmd = 0x1Du; cmd <= 0x28u; cmd++) DL_EMIT(cmd, 0);
     DL_EMIT(0xE8, 0);
@@ -10611,7 +10613,7 @@ static int sda_run(const SdaStep *steps, int n, int gpu, uint64_t *loads, uint8_
         if (gpu && s->how == SDA_SOFT) ge_set_gpu_hooks(&soft);
         if (s->fbp) sda_draw(s);
         ge_set_gpu_hooks(gpu ? &k_hooks : NULL);
-        if (gpu && s_nbatch && !submit_pending()) return 0;
+        if (gpu && s_nbatch && !s->queued && !submit_pending()) return 0;
         if (gpu && s->how == SDA_BLIT && s_cnt_xferblit != blits + 1ul) return 0;
         if (gpu && s->access == SDA_FLUSH && !gegpu_capture_materialize()) return 0;
         if (s->access == SDA_STORE) {
@@ -10726,6 +10728,114 @@ static int coherence_run_depth_small_access(void) {
         printf("gpu coherence selftest: PASS %-22s draws=%d accesses=%d bytes=%llu of %llu scan=%lu scale=%d moving=%d\n", name,
                N, N, copied, (unsigned long long)n * FB_H * row, scan, s_scale, moving);
     coherence_reset_depths();
+    return ok;
+}
+
+/* A colour target or another depth buffer shares the lower rows of a depth buffer, and an access takes
+ * only some rows of it, or finds that its own are not owed. The rows not taken are older than what is
+ * drawn over them next, and older than what the other surface already held when the access came. */
+static int coherence_run_depth_partial_order(void) {
+    const uint32_t low = sda_px(SDA_Z, 40u, 4u), inner = SDA_Z + 0x20000u, pixel = inner + (20u * 512u + 30u) * 2u;
+    const SdaStep depth = { .fbp = SDA_C, .fmt = 3u, .zbp = SDA_Z, .test = SDA_ALWAYS, .write = 1, .x1 = 480, .y1 = 272,
+                            .z = 0x4321u, .color = 0xFF102030u };
+    const SdaStep over = { .fbp = inner, .fmt = 0u, .zbp = 0x04190000u, .test = SDA_ALWAYS, .x0 = 20, .y0 = 10, .x1 = 90,
+                           .y1 = 40, .color = 0xFF00FF00u };
+    const SdaStep load = { .access = SDA_LOAD, .at = low }, load_pixel = { .access = SDA_LOAD, .at = pixel };
+    const SdaStep store = { .access = SDA_STORE, .at = low, .bytes = 2u, .value = 0x6666u };
+    SdaStep held = over;                       /* the target is made and its bytes are in guest VRAM */
+    held.color = 0xFF0000FFu;
+    held.access = SDA_SCAN;
+    held.at = inner;
+    held.bytes = 0x10000u;
+    SdaStep some = depth;                      /* depth in rows 140 to 180 alone, 12 to 52 of the target */
+    some.y0 = 140;
+    some.y1 = 180;
+    int ok = 1;
+    {   /* the target holds newer pixels when the access comes */
+        SdaStep s[5] = { held, depth, over, load, load_pixel };
+        ok = sda_compare("depth-order-target-newer", s, 5) && ok;
+        s[3] = store;
+        ok = sda_compare("depth-order-target-newer-store", s, 5) && ok;
+    }
+    {   /* the access finds none of its rows owed, then the target is drawn: a load, a store, and the
+         * depth still queued when the access comes */
+        SdaStep s[4] = { held, some, load, over };
+        ok = sda_compare("depth-order-not-owed", s, 4) && ok;
+        s[2] = store;
+        ok = sda_compare("depth-order-not-owed-store", s, 4) && ok;
+        s[2] = load;
+        s[1].queued = s[2].queued = 1;
+        ok = sda_compare("depth-order-not-owed-queued", s, 4) && ok;
+    }
+    {   /* the depth was drawn on both sides of the target, away from its pixels the second time */
+        SdaStep again = depth;
+        again.x0 = 200;
+        again.y0 = 140;
+        again.y1 = 180;
+        const SdaStep s[5] = { held, depth, over, again, store };
+        ok = sda_compare("depth-order-both-sides", s, 5) && ok;
+    }
+    {   /* a target made after the access takes the depth for the pixels it does not draw: a picture of it
+         * shows them */
+        const SdaStep s[4] = { depth, load, over, { .fbp = SDA_C, .fmt = 3u, .zbp = 0x04190000u, .test = SDA_ALWAYS,
+                                                    .x1 = 256, .y1 = 128, .color = 0xFFFFFFFFu, .tex = inner } };
+        ok = sda_compare("depth-order-target-made", s, 4) && ok;
+    }
+    {   /* ge.c writes its own depth of another buffer over the rows; a store into the first buffer then
+         * makes the next draw take all of them from guest VRAM */
+        SdaStep soft = depth, first = depth, tested = depth;
+        first.access = SDA_LOAD;
+        first.at = inner;
+        soft.zbp = inner;
+        soft.z = 0x2222u;
+        soft.y0 = 20;
+        soft.y1 = 60;
+        soft.how = SDA_SOFT;
+        soft.access = SDA_SCAN;
+        soft.at = inner;
+        soft.bytes = 0x20000u;
+        tested.test = SDA_GREATER;
+        tested.z = 0x3000u;
+        const SdaStep s[4] = { first, soft, store, tested };
+        ok = sda_compare("depth-order-soft-depth", s, 4) && ok;
+    }
+    {   /* a depth buffer 256 wide: its rows are narrower than the image, whose columns past the stride hold
+         * the bytes of the next row. A store must bring those along, first with every row owed and then
+         * with none, and a draw over the whole width tests them (it writes none: ge.c would put the columns
+         * past the stride into the next row). */
+        SdaStep wide = depth, tested = depth, put = store, first = load;
+        wide.zbw = tested.zbw = 256u;
+        wide.x1 = 256;
+        tested.test = SDA_GREATER;
+        tested.z = 0x5000u;
+        tested.write = 0;
+        tested.color = 0xFF778899u;
+        put.at = (SDA_Z + (96u * 256u + 20u) * 2u) ^ 0x2040u;   /* row 95 is in another 16 KiB block */
+        put.value = 0x7777u;
+        first.at = put.at;
+        const SdaStep s[4] = { wide, put, tested, load }, t[5] = { wide, first, put, tested, load };
+        ok = sda_compare("depth-order-narrow", s, 4) && ok;
+        ok = sda_compare("depth-order-narrow-read", t, 5) && ok;
+    }
+    {   /* a texture through the reordering view decodes in pieces of up to 64 bytes, but its depth is read
+         * back for the whole range, never for a piece */
+        const SdaStep s[2] = { depth, { .fbp = SDA_C, .fmt = 3u, .zbp = 0x04190000u, .test = SDA_ALWAYS, .x1 = 256,
+                                        .y1 = 128, .color = 0xFFFFFFFFu, .tex = SDA_Z | 0x00200000u } };
+        uint8_t *out = (uint8_t *)malloc(SDA_ZSPAN + SDA_CSPAN);
+        uint64_t loads;
+        unsigned long pieces = 0;
+        for (int c = 0; c < DEPTH_RB_ACCESSES; c++) pieces -= s_cnt_depth_rb_size[c][0] + s_cnt_depth_rb_size[c][1];
+        const int ran = out && sda_run(s, 2, 1, &loads, out);
+        for (int c = 0; c < DEPTH_RB_ACCESSES; c++) pieces += s_cnt_depth_rb_size[c][0] + s_cnt_depth_rb_size[c][1];
+        free(out);
+        if (!ran || pieces) {
+            fprintf(stderr, "gpu coherence selftest [depth-order-view]: a texture of the depth took %lu readbacks for its "
+                    "pieces (want 0), ran=%d\n", pieces, ran);
+            ok = 0;
+        }
+    }
+    coherence_reset_depths();
+    if (ok) printf("gpu coherence selftest: PASS %-22s scale=%d\n", "depth-partial-order", s_scale);
     return ok;
 }
 
@@ -21880,6 +21990,7 @@ static int coherence_selftest_cases(void) {
         if (strcmp(only, "depth-zbp-switch") == 0) return coherence_run_depth_zbp_switch();
         if (strcmp(only, "depth-small-access") == 0) return coherence_run_depth_small_access();
         if (strcmp(only, "depth-partial-users") == 0) return coherence_run_depth_partial_users();
+        if (strcmp(only, "depth-partial-order") == 0) return coherence_run_depth_partial_order();
         if (strcmp(only, "depth-readback-causes") == 0) return coherence_run_depth_readback_causes();
         if (strcmp(only, "vram-page-slots") == 0) return coherence_run_vram_page_slots();
         if (strcmp(only, "depth-zbw-switch") == 0) return coherence_run_depth_zbw_switch();
@@ -22088,6 +22199,7 @@ static int coherence_selftest_cases(void) {
     if (!coherence_run_depth_readback_causes()) ok = 0;
     if (!coherence_run_depth_small_access()) ok = 0;
     if (!coherence_run_depth_partial_users()) ok = 0;
+    if (!coherence_run_depth_partial_order()) ok = 0;
     if (!coherence_run_depth_evict_overlap()) ok = 0;
     if (!coherence_run_depth_evict_holder()) ok = 0;
     if (!coherence_run_twin_gate()) ok = 0;

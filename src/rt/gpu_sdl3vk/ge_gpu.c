@@ -444,8 +444,9 @@ typedef struct {
     DepthRows image_has;
     int guest_dirty;                       /* guest VRAM is older than the image in the rows not in: */
     DepthRows guest_has;
-    int read_back;                         /* rows were read back since depth was last drawn: the rest,
-                                            * if any, goes in one piece (depth_finish_partial) */
+    int read_back;                         /* guest VRAM was accessed in the span since depth was last
+                                            * drawn: what it is still owed is older than anything drawn
+                                            * over it now, and goes in one piece (depth_finish_partial) */
     int guest_moved;                       /* the renderer wrote guest VRAM in the span and the image
                                             * was not told: a CPU store uploads every row */
     /* The host twin's depth (s_twin only), at the twin's scale, tested by the twin's pass.
@@ -5160,16 +5161,26 @@ static void depth_note_stored(DepthEnt *d, int y0, int y1) {
     depth_rows_put(&d->image_has, y0, y1, 0);
 }
 
+/* The guest bytes [first, first + bytes) changed without a CPU store, and `d` does not hold them. */
+static void depth_note_moved(DepthEnt *d, uint32_t first, uint32_t bytes) {
+    if (!d->used || !depth_span_overlaps(d, first, bytes)) return;
+    d->guest_moved = 1;
+    if (d->cpu_dirty) depth_stale_but_owed(d);
+}
+
 /* The renderer wrote the guest bytes [first, first + bytes) from an image, `by`'s if a depth buffer's:
  * ge.c's copy of depth there goes, and every other depth image over them no longer matches. */
 static void depth_guest_rewritten(const DepthEnt *by, uint32_t first, uint32_t bytes) {
     ge_zbuf_invalidate_guest_span(first, bytes);
-    for (int i = 0; i < MAX_DEP; i++) {
-        DepthEnt *d = &s_deps[i];
-        if (d == by || !d->used || !depth_span_overlaps(d, first, bytes)) continue;
-        d->guest_moved = 1;
-        if (d->cpu_dirty) depth_stale_but_owed(d);
-    }
+    for (int i = 0; i < MAX_DEP; i++)
+        if (&s_deps[i] != by) depth_note_moved(&s_deps[i], first, bytes);
+}
+
+/* ge.c wrote its depth of the surface (base, stride) to the guest bytes [first, first + bytes). The image
+ * of that surface is the one ge.c's copy came from; every other depth image over them no longer matches. */
+static void hook_depth_written(uint32_t base, uint32_t stride, uint32_t first, uint32_t bytes) {
+    for (int i = 0; s_ready && i < MAX_DEP; i++)
+        if (s_deps[i].zba != vram_off(base) || s_deps[i].zstride != stride) depth_note_moved(&s_deps[i], first, bytes);
 }
 
 /* Bring the image's stale rows up to date from s_zbuf: every row for a surface just made, whose
@@ -5335,8 +5346,8 @@ static void depth_access_rows(const DepthEnt *d, uint32_t addr, uint32_t bytes, 
     *y0 = r0 < (uint64_t)*y1 ? (int)r0 : *y1;
 }
 
-/* A VRAM access touches rows of `d` that guest VRAM is owed. */
-static int vram_read_meets_depth(const DepthEnt *d, uint32_t addr, uint32_t bytes) {
+/* Guest VRAM is owed rows of `d` that [addr, addr + bytes) can touch. */
+static int depth_owes_span(const DepthEnt *d, uint32_t addr, uint32_t bytes) {
     if (!d->used || !d->guest_dirty || !depth_span_overlaps(d, addr, bytes)) return 0;
     int y0, y1;
     depth_access_rows(d, addr, bytes, &y0, &y1);
@@ -5345,13 +5356,13 @@ static int vram_read_meets_depth(const DepthEnt *d, uint32_t addr, uint32_t byte
 
 /* Before anything but a depth buffer's own draws and the VRAM hooks uses the guest bytes [first,
  * first + bytes), or draws over them. An access may have read back only its own rows of a depth buffer
- * that covers them: if any of these bytes is still owed, and no depth was drawn since, the rest of its
+ * that covers them, or none: if any of these bytes is still owed, and no depth was drawn since, its
  * rows follow, and the bytes are what a readback of the whole buffer would have left. Queued batches
  * stay queued: their depth is drawn after this. */
 static int depth_finish_partial(uint32_t first, uint32_t bytes, const DepthEnt *except) {
     for (int i = 0; i < MAX_DEP; i++) {
         DepthEnt *d = &s_deps[i];
-        if (d == except || !d->used || !d->read_back || !vram_read_meets_depth(d, first, bytes)) continue;
+        if (d == except || !d->used || !d->read_back || !depth_owes_span(d, first, bytes)) continue;
         if (!depth_readback_rows(d, 0, FB_H, DEPTH_RB_REST, 0u)) return 0;
     }
     return 1;
@@ -11063,9 +11074,9 @@ static int vram_read_meets_queued(uint64_t off0, uint64_t off1, uint32_t addr, u
     const SnapRect q = pending_box();
     if (s_cur->used && s_cur->gpu_valid && target_box_hit(s_cur, q.x0, q.y0, q.x1, q.y1, off0, off1)) return 1;
     if (!s_cur->dep || !depth_span_overlaps(s_cur->dep, addr, bytes)) return 0;
-    int y0, y1, moves = 0;
-    depth_access_rows(s_cur->dep, addr, bytes, &y0, &y1);
-    for (uint32_t i = 0; q.y0 < y1 && y0 < q.y1 && i < s_nbatch && !moves; i++) moves = batch_moves_depth(&s_batch[i]);
+    /* In any row: queued depth was drawn before the access, which depth_readback_access notes. */
+    int moves = 0;
+    for (uint32_t i = 0; i < s_nbatch && !moves; i++) moves = batch_moves_depth(&s_batch[i]);
     return moves;
 }
 
@@ -11073,14 +11084,35 @@ static int vram_read_meets_drawn(const Target *t, uint64_t off0, uint64_t off1) 
     return t->used && t->gpu_valid && t->clean_gen != t->render_gen && target_drawn_hit(t, off0, off1);
 }
 
-/* Read back what a VRAM access inside the span of `d` needs: its rows. A store into a surface that is
- * uploaded whole afterwards (depth_note_stored) needs every row. A second access that finds rows owed
- * with no depth drawn since the first takes the rest, so a scan of the buffer costs two readbacks. */
+/* An access inside the span of `d` has something to do: rows to read back, or read_back to set. */
+static int vram_read_meets_depth(const DepthEnt *d, uint32_t addr, uint32_t bytes) {
+    if (!d->used || !d->guest_dirty || !depth_span_overlaps(d, addr, bytes)) return 0;
+    return !d->read_back || depth_owes_span(d, addr, bytes);
+}
+
+/* Another surface holds pixels or depth newer than guest VRAM in the span of `d`. */
+static int depth_span_contested(const DepthEnt *d) {
+    for (int i = 0; i < MAX_TGT; i++)
+        if (vram_read_meets_drawn(&s_tgts[i], d->first - 0x04000000u, d->end - 0x04000000u)) return 1;
+    for (int i = 0; i < MAX_DEP; i++)
+        if (&s_deps[i] != d && depth_owes_span(&s_deps[i], d->first, d->end - d->first)) return 1;
+    return 0;
+}
+
+/* Read back what a VRAM access inside the span of `d` needs: its rows. The rest is written before
+ * anything is drawn over it (read_back), so every row goes now if another surface already holds
+ * newer bytes there: its own write-back, which can come at any time, must land on top. A store into
+ * a surface that is uploaded whole afterwards (depth_note_stored) needs every row. A second access
+ * that finds rows owed with no depth drawn since the first takes the rest, so a scan of the buffer
+ * costs two readbacks. */
 static int depth_readback_access(DepthEnt *d, uint32_t addr, uint32_t bytes, int store) {
     int y0, y1;
     depth_access_rows(d, addr, bytes, &y0, &y1);
-    const int whole = store && (d->zstride != FB_W || d->guest_moved);
-    if (!depth_rows_owed(d, whole ? 0 : y0, whole ? FB_H : y1)) return 1;
+    const int whole = (store && (d->zstride != FB_W || d->guest_moved)) || (!d->read_back && depth_span_contested(d));
+    if (!depth_rows_owed(d, whole ? 0 : y0, whole ? FB_H : y1)) {
+        d->read_back = 1;
+        return 1;
+    }
     if (whole || d->read_back) { y0 = 0; y1 = FB_H; }
     const int ge = sr_rt_phase == SR_RT_PHASE_GE;   /* the display list's own access */
     return depth_readback_rows(d, y0, y1, store ? (ge ? DEPTH_RB_GE_WRITE : DEPTH_RB_CPU_STORE)
@@ -11738,6 +11770,7 @@ static const GeGpuHooks k_hooks = {
     hook_tri, hook_sprite, hook_line, hook_point, gegpu_flush, hook_vram_dirty, hook_xfer,
     gegpu_capture_materialize, hook_vram_read, hook_vram_write_prepare, hook_vram_pending,
     hook_tnl_prim, hook_wing_tri, hook_wing_sprite, hook_vram_read_quiet,
+    hook_depth_written,
 };
 
 /* Supersampling's size check (ENHANCEMENT_CONTRACT.md 10.21). SSAA_EST_TARGETS is the render
