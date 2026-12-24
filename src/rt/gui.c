@@ -62,7 +62,7 @@ void flash0_user_data_root(char *dst, size_t capacity);
 #ifdef SR_GUI_PRESENT_SELFTEST
 #include "overlay/nk_overlay.h"  /* the pause display rows' actions and pacing choices */
 #ifdef SR_SDL3VK
-bool nk_overlay_system_choice(const char *choice, bool system);
+#include "overlay/overlay_host.h" /* the VRAM page's window, which the selftest supplies */
 #endif
 #endif
 #ifdef _WIN32
@@ -3484,6 +3484,24 @@ static void gui_pause_describe_controls(void) {
                                  nk_overlay_host_pad_family(s_pause_host));
 }
 
+#endif /* SR_SDL3VK */
+#endif /* !SR_GUI_PRESENT_SELFTEST */
+
+/* The developer pages' models (#314). gui-present-selftest compiles these functions too and runs
+ * them against stubs of ge.c, recomp.c, perf.c and the page's window, with its own copies of the
+ * pause state they fill. */
+#if defined(SR_SDL3VK) && !defined(SR_GUI_DIALOG_RENDER_SELFTEST)
+#ifdef SR_GUI_PRESENT_SELFTEST
+static struct { uint32_t addr; int fmt; uint32_t stride; int valid; } s_shown_fb;
+static NkOverlayHost *s_pause_host;
+static NkOverlayVram s_pause_vram;
+static NkOverlayVramCapture s_pause_vram_captures[NK_OVERLAY_VRAM_CAPTURES];
+static NkUiImage     s_pause_vram_image;
+static uint32_t     *s_pause_vram_px;
+static NkOverlayProfile s_pause_profile;
+static SrPerfLiveRow s_pause_profile_rows[SR_PERF_LIVE_ROWS];
+static char          s_pause_profile_top[2][64];
+#endif
 _Static_assert((int)GE_VRAM_VIEW_DISPLAY == (int)NK_OVERLAY_VRAM_DISPLAY &&
                    (int)GE_VRAM_VIEW_DRAW == (int)NK_OVERLAY_VRAM_DRAW &&
                    (int)GE_VRAM_VIEW_DEPTH == (int)NK_OVERLAY_VRAM_DEPTH &&
@@ -3631,6 +3649,10 @@ static void gui_pause_describe_profile(void) {
                    : "The counters start now. Resume the game, then pause again.";
 }
 
+#endif /* SR_SDL3VK && !SR_GUI_DIALOG_RENDER_SELFTEST */
+
+#ifndef SR_GUI_PRESENT_SELFTEST
+#ifdef SR_SDL3VK
 /* The Settings page's Dump textures row (ge_gpu.h, gegpu_texdump_start): on writes the textures
  * the game draws from now on into <user data>/texdump/<disc ID>; a refused start says why on the
  * row and in the log. */
@@ -6169,6 +6191,223 @@ static void selftest_gdi_notice(const char *argv0) {
 }
 #endif
 
+#ifdef SR_SDL3VK
+/* ---- the pause menu's developer pages (#314) --------------------------------------------
+ * gui_pause_describe_vram and gui_pause_decode_vram against stubs of ge.c: every field ge.c
+ * names reaches the page's model at its own place, and the page's window reaches the right
+ * decoder unchanged. Every number is distinct, so two fields swapped fail. */
+static GeVramSources s_stub_vram_now, s_stub_vram_taken[GE_VRAM_CAPTURE_MAX];
+static uint32_t s_stub_vram_shown[4];
+static unsigned s_stub_vram_count, s_stub_vram_infos;
+static NkOverlayVramView s_stub_vram_view;
+static int s_stub_vram_view_open;
+static GeVramWindow s_stub_vram_window;
+static int s_stub_vram_result, s_stub_vram_texture, s_stub_vram_index;
+static unsigned s_stub_vram_decodes;
+
+const NkOverlayVramView *nk_overlay_host_vram_view(const NkOverlayHost *host) {
+    (void)host;
+    return s_stub_vram_view_open ? &s_stub_vram_view : NULL;
+}
+void ge_vram_view_sources(uint32_t addr, uint32_t stride, uint32_t fmt, int valid, GeVramSources *out) {
+    s_stub_vram_shown[0] = addr;
+    s_stub_vram_shown[1] = stride;
+    s_stub_vram_shown[2] = fmt;
+    s_stub_vram_shown[3] = (uint32_t)valid;
+    *out = s_stub_vram_now;
+}
+unsigned ge_vram_capture_count(void) { return s_stub_vram_count; }
+int ge_vram_capture_info(unsigned index, uint32_t *vblank, GeVramSources *sources) {
+    if (index >= s_stub_vram_infos) return 0;
+    *vblank = 1000u + index;
+    *sources = s_stub_vram_taken[index];
+    return 1;
+}
+static int selftest_vram_decode(int index, int texture, const GeVramWindow *window, uint32_t *out,
+                                size_t capacity, uint32_t *width, uint32_t *height) {
+    assert(out == s_pause_vram_px &&
+           capacity == (size_t)GE_VRAM_VIEW_MAX_WIDTH * GE_VRAM_VIEW_MAX_HEIGHT);
+    s_stub_vram_decodes++;
+    s_stub_vram_index = index;
+    s_stub_vram_texture = texture;
+    s_stub_vram_window = *window;
+    if (s_stub_vram_result != GE_VRAM_VIEW_SHOWN) return s_stub_vram_result;
+    out[0] = 0xff112233u;
+    out[capacity - 1u] = 0xff445566u;   /* the whole buffer it was offered is there */
+    *width = 37u;
+    *height = 19u;
+    return GE_VRAM_VIEW_SHOWN;
+}
+int ge_vram_view_decode(int texture, const GeVramWindow *window, uint32_t *out, size_t capacity,
+                        uint32_t *width, uint32_t *height) {
+    return selftest_vram_decode(-1, texture, window, out, capacity, width, height);
+}
+int ge_vram_capture_decode(unsigned index, int texture, const GeVramWindow *window, uint32_t *out,
+                           size_t capacity, uint32_t *width, uint32_t *height) {
+    return selftest_vram_decode((int)index, texture, window, out, capacity, width, height);
+}
+
+uint64_t nk_ui_image_new_serial(void) {
+    static uint64_t serial;
+    return ++serial;
+}
+
+static GeVramSources selftest_vram_sources(uint32_t seed, unsigned absent, int swizzled) {
+    GeVramSources s;
+    memset(&s, 0, sizeof(s));
+    for (uint32_t i = 0; i < GE_VRAM_VIEW_SOURCES; i++) {
+        const uint32_t base = seed + i * 10u;
+        s.window[i] = (GeVramWindow){ base + 1u, base + 2u, base + 3u, base + 4u, base + 5u };
+        s.present[i] = i != absent;
+    }
+    s.texture_swizzled = (uint8_t)swizzled;
+    return s;
+}
+
+static void selftest_vram_sources_match(uint32_t seed, unsigned absent, int swizzled,
+                                        const NkOverlayVramSurface *sources, const bool *present,
+                                        bool got_swizzled) {
+    for (uint32_t i = 0; i < GE_VRAM_VIEW_SOURCES; i++) {
+        const uint32_t base = seed + i * 10u;
+        assert(sources[i].addr == base + 1u && sources[i].stride == base + 2u);
+        assert(sources[i].width == base + 3u && sources[i].height == base + 4u);
+        assert(sources[i].format == base + 5u);
+        assert(present[i] == (i != absent));
+    }
+    assert(got_swizzled == (swizzled != 0));
+}
+
+static void selftest_pause_vram_describe(void) {
+    s_shown_fb.addr = 0x04044000u;
+    s_shown_fb.stride = 512u;
+    s_shown_fb.fmt = 3;
+    s_shown_fb.valid = 1;
+    s_stub_vram_now = selftest_vram_sources(100u, 2u, 1);
+    s_stub_vram_taken[0] = selftest_vram_sources(200u, 0u, 0);
+    s_stub_vram_taken[1] = selftest_vram_sources(300u, 3u, 1);
+    s_stub_vram_count = s_stub_vram_infos = 2u;
+    gui_pause_describe_vram();
+    assert(s_stub_vram_shown[0] == 0x04044000u && s_stub_vram_shown[1] == 512u);
+    assert(s_stub_vram_shown[2] == 3u && s_stub_vram_shown[3] == 1u);
+    selftest_vram_sources_match(100u, 2u, 1, s_pause_vram.sources, s_pause_vram.present,
+                                s_pause_vram.texture_swizzled);
+    assert(s_pause_vram.capture_count == 2u && s_pause_vram.captures == s_pause_vram_captures);
+    for (unsigned i = 0; i < 2u; i++) {
+        const NkOverlayVramCapture *c = &s_pause_vram.captures[i];
+        assert(c->vblank == 1000u + i);
+        selftest_vram_sources_match(200u + 100u * i, i ? 3u : 0u, i ? 1 : 0, c->sources, c->present,
+                                    c->texture_swizzled);
+    }
+    /* A capture ge.c no longer names ends the list; none leaves the page without a Capture row. */
+    s_stub_vram_infos = 1u;
+    gui_pause_describe_vram();
+    assert(s_pause_vram.capture_count == 1u);
+    s_stub_vram_count = s_stub_vram_infos = 0u;
+    gui_pause_describe_vram();
+    assert(s_pause_vram.capture_count == 0u && s_pause_vram.captures == NULL);
+}
+
+static void selftest_pause_vram_decode(void) {
+    static const int refusals[] = {
+        GE_VRAM_VIEW_UNREADABLE, GE_VRAM_VIEW_TEXTURE_REFUSED, GE_VRAM_VIEW_NO_ROOM,
+        GE_VRAM_VIEW_CAPTURE_LOST, GE_VRAM_VIEW_CAPTURE_TEXTURE
+    };
+    /* No page, or a page with no window yet, decodes nothing. */
+    s_stub_vram_view_open = 0;
+    gui_pause_decode_vram();
+    s_stub_vram_view_open = 1;
+    memset(&s_stub_vram_view, 0, sizeof(s_stub_vram_view));
+    gui_pause_decode_vram();
+    assert(s_stub_vram_decodes == 0u && !s_pause_vram.image && !s_pause_vram.note);
+
+    s_stub_vram_view.chosen = true;
+    s_stub_vram_view.view = (NkOverlayVramSurface){ 0x04001000u, 256u, 240u, 136u, 1u };
+    for (int capture = 0; capture <= 2; capture += 2) {
+        for (int source = 0; source <= NK_OVERLAY_VRAM_CUSTOM; source++) {
+            const uint64_t serial = s_pause_vram_image.serial;
+            s_stub_vram_view.source = source;
+            s_stub_vram_view.capture = capture;
+            s_stub_vram_result = GE_VRAM_VIEW_SHOWN;
+            gui_pause_decode_vram();
+            assert(s_stub_vram_index == capture - 1);   /* -1: guest memory now */
+            assert(s_stub_vram_texture == (source == NK_OVERLAY_VRAM_TEXTURE));
+            assert(s_stub_vram_window.addr == 0x04001000u && s_stub_vram_window.stride == 256u);
+            assert(s_stub_vram_window.width == 240u && s_stub_vram_window.height == 136u);
+            assert(s_stub_vram_window.format == 1u);
+            assert(s_pause_vram.image == &s_pause_vram_image && !s_pause_vram.note);
+            assert(s_pause_vram_image.width == 37u && s_pause_vram_image.height == 19u);
+            assert(s_pause_vram_image.rgba_pm == (uint8_t *)s_pause_vram_px);
+            assert(s_pause_vram_image.serial != serial);   /* the page uploads the new picture */
+        }
+        /* A refusal takes the previous picture away and says why. */
+        for (size_t i = 0; i < sizeof(refusals) / sizeof(refusals[0]); i++) {
+            s_stub_vram_result = refusals[i];
+            gui_pause_decode_vram();
+            assert(!s_pause_vram.image && s_pause_vram.note && s_pause_vram.note[0]);
+        }
+    }
+    assert(s_stub_vram_decodes == 2u * (NK_OVERLAY_VRAM_CUSTOM + 1u + 5u));
+    free(s_pause_vram_px);
+    s_pause_vram_px = NULL;
+    s_pause_vram.image = NULL;
+    fprintf(stderr, "gui-present-selftest: developer pages' VRAM model and decode OK\n");
+}
+
+/* gui_pause_describe_profile against stubs of perf.c: the counters come on once, the rows and the
+ * bars of the closed intervals reach the page (bars oldest first), and nothing but the note shows
+ * before an interval has closed. */
+static SrPerfHistory s_stub_history;
+static unsigned s_stub_counters_on;
+void sr_perf_enable_counters(void) {
+    s_stub_counters_on++;
+    sr_perf_enabled = 1;
+}
+const SrPerfHistory *sr_perf_history(void) { return &s_stub_history; }
+const SrPerfLiveInterval *sr_perf_history_at(const SrPerfHistory *history, unsigned age) {
+    assert(history == &s_stub_history);
+    return age < history->count ? &history->slot[history->count - 1u - age] : NULL;
+}
+unsigned sr_perf_live_rows(const SrPerfLiveInterval *interval, SrPerfLiveRow *rows, unsigned max) {
+    assert(max == SR_PERF_LIVE_ROWS);
+    if (!interval) return 0;
+    for (unsigned i = 0; i < SR_PERF_LIVE_ROWS; i++) {
+        snprintf(rows[i].label, sizeof(rows[i].label), "row %u", i);
+        snprintf(rows[i].value, sizeof(rows[i].value), "value %u", i);
+    }
+    return SR_PERF_LIVE_ROWS;
+}
+unsigned sr_perf_top_transitions(unsigned direction, SrPerfTopPc *out, unsigned max) {
+    assert(max == 1u && direction < 2u);
+    *out = (SrPerfTopPc){ 0x08804000u + direction, 5u + direction, 0u, "stale-block" };
+    return 1;
+}
+
+static void selftest_pause_profile(void) {
+    const NkOverlayProfile *p = &s_pause_profile;
+    const int was_enabled = sr_perf_enabled;
+    sr_perf_enabled = 0;
+    gui_pause_describe_profile();
+    assert(s_stub_counters_on == 1u && p->row_count == 0u && p->bar_count == 0u && p->note[0]);
+    gui_pause_describe_profile();
+    assert(s_stub_counters_on == 1u);   /* on already: left alone */
+    s_stub_history.count = 2u;
+    s_stub_history.slot[0] = (SrPerfLiveInterval){ .wall_ns = 1000u, .cpu_ns = 100u,
+        .ge_wait_ns = 200u, .present_ns = 300u, .idle_ns = 400u };
+    s_stub_history.slot[1] = (SrPerfLiveInterval){ .wall_ns = 1000u, .cpu_ns = 500u };
+    gui_pause_describe_profile();
+    assert(p->row_count == SR_PERF_LIVE_ROWS + 2u);
+    assert(strcmp(p->rows[7].label, "row 7") == 0 && strcmp(p->rows[7].value, "value 7") == 0);
+    assert(strcmp(p->rows[8].value, "0x08804000 x5 stale-block") == 0);
+    assert(strcmp(p->rows[9].value, "0x08804001 x6 stale-block") == 0);
+    assert(p->bar_count == 2u);
+    assert(p->bars[0][NK_OVERLAY_PROFILE_CPU] == 0.1f && p->bars[0][NK_OVERLAY_PROFILE_GE_WAIT] == 0.2f);
+    assert(p->bars[0][NK_OVERLAY_PROFILE_PRESENT] == 0.3f && p->bars[0][NK_OVERLAY_PROFILE_IDLE] == 0.4f);
+    assert(p->bars[1][NK_OVERLAY_PROFILE_CPU] == 0.5f);
+    sr_perf_enabled = was_enabled;
+    fprintf(stderr, "gui-present-selftest: developer pages' profile model OK\n");
+}
+#endif
+
 /* ---- the CPU presenters' framebuffer span (display_cpu_source_current) ------------------
  * convert_fb_pixels reads PSP_W pixels from each of PSP_H rows, stride pixels apart. The span
  * the presenters validate must hold all of them, also for a stride under PSP_W, which
@@ -6993,6 +7232,9 @@ int main(int argc, char **argv) {
     selftest_pause_display_rows();
 #ifdef SR_SDL3VK
     selftest_pause_notice_layout_and_paint(argv[0]);
+    selftest_pause_vram_describe();
+    selftest_pause_vram_decode();
+    selftest_pause_profile();
 #endif
 
     selftest_jittered_scanout_flips_are_all_presented();

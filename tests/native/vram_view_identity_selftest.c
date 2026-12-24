@@ -11,7 +11,8 @@
  * ge_vram_view_decode (ge_shared.h); this test runs those two functions as gui_pause_describe_vram
  * and gui_pause_decode_vram call them, checks which buffer, stride, size and format each source
  * names, and decodes every source the page offers plus a window stepped off the display one.
- * What gui.c adds around them is a field-for-field copy into the page's model.
+ * What gui.c adds around them, a field-for-field copy into the page's model, is
+ * gui-present-selftest's.
  *
  * On the Vulkan backend those reads go through sr_guest_copy_in, which materialises
  * GPU-resident targets into guest VRAM and applies CPU stores the backend was still holding. A
