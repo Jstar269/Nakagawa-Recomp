@@ -2081,8 +2081,13 @@ void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *win
             app->child_first_frame = false;
         }
     }
-    if (app->active_view == VIEW_ONLINE_SETTINGS && app->cheat_db.busy) {
-        SDL_SetAtomicInt(&s_ui_test_cheat_db_background, 1);
+    if (app->cheat_db.busy) {
+        /* 1: a cheat database job runs while another page shows; 2: its page shows again. */
+        const int background = SDL_GetAtomicInt(&s_ui_test_cheat_db_background);
+        const bool page = app->active_view == VIEW_CHEAT_DB || app->active_view == VIEW_CHEAT_DB_BUSY;
+        if (page ? background == 1 : background == 0) {
+            SDL_SetAtomicInt(&s_ui_test_cheat_db_background, background + 1);
+        }
     }
     uint64_t ui_test_now = SDL_GetTicks();
     bool ui_test_block_script = false;
@@ -3448,7 +3453,19 @@ bool player_ui_test_adhoc_list_no_transport(void) {
     return getenv("NK_UI_TEST_ADHOC_LIST_NO_TRANSPORT") != NULL;
 }
 
-/* Every request from the regression build arrives here, even without a fixture. */
+/* Holds only the fake answer until the page was really left (1) or opened again (2). */
+static bool player_cheat_db_test_wait(int background) {
+    const uint64_t expired = SDL_GetTicks() + 10000u;
+    while (SDL_GetAtomicInt(&s_ui_test_cheat_db_background) < background) {
+        if (SDL_GetTicks() >= expired) return false;
+        SDL_Delay(1u);
+    }
+    return true;
+}
+
+/* Every request from the regression build arrives here, even without a fixture.
+   NK_UI_TEST_CHEAT_DB_LIST_WAIT=left or =back holds the list's answer until the page was left,
+   or until it was left and opened again. */
 static bool player_cheat_db_test_open(void *context, const char *url, const char *allowed_host,
                                      PackageHttpResponse *out) {
     const PackageHttpOptions *options = (const PackageHttpOptions *)context;
@@ -3461,16 +3478,11 @@ static bool player_cheat_db_test_open(void *context, const char *url, const char
     if (!url || !allowed_host || strcmp(allowed_host, NK_CHEAT_DB_HOST) != 0 ||
         strcmp(user_agent, NK_CHEAT_DB_USER_AGENT) != 0) return false;
     if (strcmp(url, NK_CHEAT_DB_SOURCES_URL) == 0) {
+        const char *wait = getenv("NK_UI_TEST_CHEAT_DB_LIST_WAIT");
+        if (wait && !player_cheat_db_test_wait(strcmp(wait, "back") == 0 ? 2 : 1)) return false;
         path = getenv("NK_UI_TEST_CHEAT_DB_LIST");
     } else if (database_url && strcmp(url, database_url) == 0) {
-        if (getenv("NK_UI_TEST_CHEAT_DB_WAIT_FOR_BACK")) {
-            /* Hold only the fake response until the real Back action leaves the screen. */
-            uint64_t expired = SDL_GetTicks() + 10000u;
-            while (SDL_GetAtomicInt(&s_ui_test_cheat_db_background) == 0) {
-                if (SDL_GetTicks() >= expired) return false;
-                SDL_Delay(1u);
-            }
-        }
+        if (getenv("NK_UI_TEST_CHEAT_DB_WAIT_FOR_BACK") && !player_cheat_db_test_wait(1)) return false;
         path = getenv("NK_UI_TEST_CHEAT_DB_FILE");
     }
     return path && path[0] && player_ui_test_file_response(path, url, out);

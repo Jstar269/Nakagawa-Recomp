@@ -2452,20 +2452,21 @@ static void player_cheat_db_say(PlayerApp *app, NkCheatDbStatus status,
     app->cheat_db.status_ok = status == NK_CHEAT_DB_OK;
 }
 
+static void player_cheat_db_clear_status(PlayerApp *app) {
+    app->cheat_db.status[0] = '\0';
+    app->cheat_db.detail[0] = '\0';
+    app->cheat_db.status_ok = false;
+}
+
 static void player_cheat_db_open(PlayerApp *app) {
     app->cheat_db.download_available = player_ui_test_cheat_db_transport() != NULL ||
                                        package_builder_native_transport() != NULL;
     /* A result already shown is not repeated on a later visit. One that arrived while the page
-       was closed (a download left running with Back) is shown once; a job still running keeps
-       its own line. */
-    if (!app->cheat_db.busy && app->cheat_db.status_seen) {
-        app->cheat_db.status[0] = '\0';
-        app->cheat_db.detail[0] = '\0';
-        app->cheat_db.status_ok = false;
-    }
-    app->cheat_db.status_seen = true;
+       was closed is shown once (player_cheat_db_show); a job still running keeps its own line
+       and its own Cancel or Back. */
+    if (!app->cheat_db.busy && app->cheat_db.status_seen) player_cheat_db_clear_status(app);
     player_cheat_db_refresh_installed(app);
-    player_app_set_view(app, VIEW_CHEAT_DB);
+    player_app_set_view(app, app->cheat_db.busy ? VIEW_CHEAT_DB_BUSY : VIEW_CHEAT_DB);
 }
 
 static void player_cheat_db_cancel_job(PlayerCheatDbJob *job) {
@@ -2477,7 +2478,7 @@ static void player_cheat_db_close(PlayerApp *app) {
     if (app->active_view == VIEW_CHEAT_DB_CONFIRM) {
         memset(&app->cheat_db.source, 0, sizeof(app->cheat_db.source));
         app->cheat_db.import_path[0] = '\0';
-        app->cheat_db.status[0] = '\0';
+        player_cheat_db_clear_status(app);
         player_app_set_view(app, VIEW_CHEAT_DB);
     } else if (app->active_view == VIEW_CHEAT_DB_BUSY &&
                s_cheat_db_job && s_cheat_db_job->kind == PLAYER_CHEAT_DB_LIST) {
@@ -2544,6 +2545,21 @@ static bool player_cheat_db_prepare_confirmation(PlayerApp *app) {
     return true;
 }
 
+/* What a job or the file picker left for the page, once the page shows: its result line, or the
+   question about the database found or the file chosen. */
+static void player_cheat_db_show(PlayerApp *app) {
+    if (app->active_view == VIEW_CHEAT_DB_BUSY && !s_cheat_db_job) {
+        player_app_set_view(app, VIEW_CHEAT_DB);
+    }
+    if (app->active_view != VIEW_CHEAT_DB) return;
+    app->cheat_db.status_seen = true;
+    if (app->cheat_db.confirm_waiting) {
+        app->cheat_db.confirm_waiting = false;
+        (void)player_cheat_db_prepare_confirmation(app);
+    }
+}
+
+/* Takes a finished job whichever page shows: the result waits for player_cheat_db_show. */
 static void player_cheat_db_poll(PlayerApp *app) {
     PlayerCheatDbJob *job = s_cheat_db_job;
     if (!job || !SDL_GetAtomicInt(&job->done)) return;
@@ -2551,26 +2567,21 @@ static void player_cheat_db_poll(PlayerApp *app) {
     s_cheat_db_job = NULL;
     app->cheat_db.busy = false;
     app->cheat_db.fetching_sources = false;
-    bool showing = app->active_view == VIEW_CHEAT_DB_BUSY;
-    if (showing) player_app_set_view(app, VIEW_CHEAT_DB);
-    if (job->kind == PLAYER_CHEAT_DB_LIST) {
-        app->cheat_db.status[0] = '\0';
-        if (showing && !player_cheat_db_cancelled(job)) {
-            if (job->result != NK_CHEAT_DB_OK) {
-                player_cheat_db_say(app, job->result, NULL, job->error);
-            } else {
-                /* The source list is ordered. Confirm the first source before using its URL. */
-                app->cheat_db.source = job->sources.sources[0];
-                app->cheat_db.import_path[0] = '\0';
-                (void)player_cheat_db_prepare_confirmation(app);
-            }
-        }
-    } else {
+    app->cheat_db.status_seen = false;
+    if (job->kind != PLAYER_CHEAT_DB_LIST) {
         player_cheat_db_say(app, job->result, &job->counts, job->error);
-        app->cheat_db.status_seen = app->active_view == VIEW_CHEAT_DB ||
-                                    app->active_view == VIEW_CHEAT_DB_BUSY ||
-                                    app->active_view == VIEW_CHEAT_DB_CONFIRM;
+        if (job->result == NK_CHEAT_DB_OK) app->cheat_db.installs++;
         player_cheat_db_refresh_installed(app);
+    } else if (player_cheat_db_cancelled(job)) {
+        player_cheat_db_clear_status(app);
+    } else if (job->result != NK_CHEAT_DB_OK) {
+        player_cheat_db_say(app, job->result, NULL, job->error);
+    } else {
+        /* The source list is ordered. Confirm the first source before using its URL. */
+        player_cheat_db_clear_status(app);
+        app->cheat_db.source = job->sources.sources[0];
+        app->cheat_db.import_path[0] = '\0';
+        app->cheat_db.confirm_waiting = true;
     }
     package_http_cancel_destroy(job->http_cancel);
     free(job);
@@ -2607,14 +2618,15 @@ static void player_cheat_db_poll_picker(PlayerApp *app) {
     if (!result) return;
     SDL_SetAtomicInt(&s_cheat_db_pick_result, 0);
     app->cheat_db.picking = false;
-    if (app->active_view != VIEW_CHEAT_DB) return;
     if (result == 1) {
         memcpy(app->cheat_db.import_path, s_cheat_db_pick, sizeof(app->cheat_db.import_path));
-        (void)player_cheat_db_prepare_confirmation(app);
+        app->cheat_db.confirm_waiting = true;
     } else if (result == 3) {
+        app->cheat_db.status_seen = false;
         player_cheat_db_say(app, NK_CHEAT_DB_IO_ERROR, NULL,
                             "CHEAT_DB_IO_ERROR: the file picker could not read the selected path.");
     }
+    player_cheat_db_show(app);
 }
 
 /* Online play (#1139): the server picker's list and the console ID.
@@ -9566,6 +9578,7 @@ static void player_frame_begin(PlayerRun *run) {
     player_news_poll(app);
     player_online_play_list_poll(app);
     player_cheat_db_poll(app);
+    player_cheat_db_show(app);
     player_report_poll(app);
     player_ui_test_report_update_phase(&run->ui_test, app);
     /* A worker that could not queue its own completion has no other way

@@ -398,6 +398,7 @@ struct PlayerUiNk {
     bool cheats_offered;                /* the title page shown last offers Cheats */
     char cheats_label_disc[NK_MAX_DISC_ID_LEN];
     bool cheats_label_stale;
+    unsigned cheats_label_installs;     /* app->cheat_db.installs at the count */
     uint32_t cheats_label_on;
     /* Add to Steam (#2152): the title the dialog is for, what it found (Steam, the
        accounts, the shortcut), the account chosen and what the last add did. */
@@ -3557,7 +3558,8 @@ static void player_ui_title_cheats(PlayerUiNk *player, const PlayerApp *app, int
         player->cheats_label_disc[0] = '\0';
         return;
     }
-    if (player->cheats_label_stale || strcmp(player->cheats_label_disc, game->disc_id) != 0) {
+    if (player->cheats_label_stale || player->cheats_label_installs != app->cheat_db.installs ||
+        strcmp(player->cheats_label_disc, game->disc_id) != 0) {
         NkCheatPanel list;
         char root[NK_MAX_PATH];
         uint32_t refused = 0u;
@@ -3569,6 +3571,7 @@ static void player_ui_title_cheats(PlayerUiNk *player, const PlayerApp *app, int
         }
         nk_cheat_panel_close(&list);
         (void)snprintf(player->cheats_label_disc, sizeof(player->cheats_label_disc), "%s", game->disc_id);
+        player->cheats_label_installs = app->cheat_db.installs;
         player->cheats_label_stale = false;
     }
     if (player->cheats_label_on > 0u) {

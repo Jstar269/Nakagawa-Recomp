@@ -1066,7 +1066,8 @@ cheat database. Nothing was changed."), `muted` while a download or a check runs
 `CAPTION` `muted` line under it ("Detail: CHEAT_DB_NOT_A_DATABASE: ..."), never part of the explanation. The consent
 text sits right above the buttons it is about. The row is DOWNLOAD (the primary action, the default focus), USE MY OWN
 FILE and BACK, left to right; where the build cannot download, USE MY OWN FILE is the primary one. A result is not
-repeated on the next visit to the page. The confirmation page (source, maintainer and licence, then DOWNLOAD or IMPORT
+repeated on the next visit to the page; one that arrives while another view covers the page, and the question about
+a source found or a file chosen meanwhile, wait until the page shows. The confirmation page (source, maintainer and licence, then DOWNLOAD or IMPORT
 and CANCEL) keeps CANCEL as the default focus.
 
 ### Controller settings (built)

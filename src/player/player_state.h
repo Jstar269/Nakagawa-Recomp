@@ -1285,7 +1285,9 @@ struct PlayerApp {
         char detail[256];   /* a refusal's code and reason, shown small beneath it */
         char installed[16]; /* YYYY-MM-DD the installed database was written; "" when none */
         bool status_ok;     /* the result line is a success */
-        bool status_seen;   /* the page was open when the result came */
+        bool status_seen;   /* the page has shown the result */
+        bool confirm_waiting; /* a database was found or a file chosen: the page asks about it */
+        unsigned installs;  /* databases installed in this run: a game's page counts again */
         bool replace;
         bool download_available;
         bool picking;
