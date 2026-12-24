@@ -1452,6 +1452,7 @@ NkUiTextBackend nk_ui_text_fixed(void);
 #define NK_UI_EN_ADAPTER_SAVES_RESTORE_STOPPED_KEPT_FORMAT "What it replaced is in %s/%s: %s."
 #define NK_UI_EN_ADAPTER_SAVES_RESTORE_STOPPED_BACKUP_FORMAT "The newest backup also has %s."
 #define NK_UI_EN_ADAPTER_SAVES_RESTORE_NOT_RECORDED "Nakagawa couldn't record that these saves belong to this game, so this page may not list all of them."
+#define NK_UI_EN_ADAPTER_SAVES_RESTORE_OTHERS_FORMAT "Restored, but this page does not list them, because another game in your library uses their names: %s."
 #define NK_UI_EN_ADAPTER_SAVES_MOVING "Your saves are being moved to the shared Memory Stick. Try again when the move is done."
 #define NK_UI_EN_ADAPTER_SAVES_MOVE_STOPPED "The move of your saves to the shared Memory Stick isn't finished. Start the game to finish it, then try again."
 #define NK_UI_EN_ADAPTER_SAVES_REPLACE_KEPT_COPIES " If this replaced a save, check Backups or Kept copies for the old save."

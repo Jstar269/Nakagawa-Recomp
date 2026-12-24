@@ -695,8 +695,9 @@ buttons, `BODY_S` `paper` lines list up to four of them, each its path on the st
 size and "shared with another game" when it is, then "and *n* more", and a `muted` line
 counts the saves that belong to no game in the library. BACK UP SAVES archives only the
 title's units, named as on the stick. RESTORE writes the backup's saves that are the
-title's own, belong to no game or are not on the stick, and they are the title's from then
-on; the ones it replaces go whole to
+title's own, belong to no game or are not on the stick. Each one is the title's from then
+on, by its whole name, unless its name makes it another library game's: that one stays the
+other game's, and the result names it. The ones it replaces go whole to
 `Kept copies/<DISC_ID>-restore-<date>`, and the result names the saves it left because
 another game uses them or they are shared. ADD A SAVE puts the save in the stick's
 `PSP/SAVEDATA`; a name that does not start with the game's ID asks "*name* does not

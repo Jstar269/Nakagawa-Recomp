@@ -3124,6 +3124,8 @@ typedef struct {
     char data_root_reason[1024];
     char save_backup_error[512];
     bool save_backup_redirected;
+    /* The newest backup before play holds the saves as they are. False also when none was made. */
+    bool save_backup_worked;
     /* The play mode the session runs in (Authentic, Enhanced or Ace). */
     PlayerPlayMode play_mode;
     /* The shared stick's first move (#2744): the player's version for the layout record, the

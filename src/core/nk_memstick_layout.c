@@ -977,6 +977,7 @@ void nk_memstick_claims_free(NkMemstickClaims *claims) {
     if (!claims) return;
     claims_list_free(claims->game_names, claims->game_name_count);
     claims_list_free(claims->paths, claims->path_count);
+    claims_list_free(claims->save_folders, claims->save_folder_count);
     memset(claims, 0, sizeof(*claims));
 }
 
@@ -1020,18 +1021,31 @@ NkMemstickClaimsResult nk_memstick_claims_add_path(NkMemstickClaims *claims, con
                            path, added);
 }
 
-/* One list member: exactly one array of unique valid strings. */
+NkMemstickClaimsResult nk_memstick_claims_add_save_folder(NkMemstickClaims *claims,
+                                                          const char *name, bool *added) {
+    bool ignored;
+    if (!added) added = &ignored;
+    *added = false;
+    if (!claims || !nk_memstick_claims_game_name_valid(name)) return NK_MEMSTICK_CLAIMS_INVALID;
+    return claims_list_add(&claims->save_folders, &claims->save_folder_count,
+                           NK_MEMSTICK_CLAIMS_MAX_SAVE_FOLDERS, name, added);
+}
+
+typedef NkMemstickClaimsResult (*ClaimsAdd)(NkMemstickClaims *claims, const char *text, bool *added);
+
+/* One list member: exactly one array of at most max unique valid strings, or none when optional. */
 static NkMemstickClaimsResult claims_parse_list(const NkJsonNode *root, const char *key,
-                                                bool paths, NkMemstickClaims *out, char *err,
+                                                bool optional, size_t max, ClaimsAdd add,
+                                                NkMemstickClaims *out, char *err,
                                                 size_t err_size) {
     size_t count = 0u;
     const NkJsonNode *list = object_member(root, key, &count);
+    if (optional && count == 0u) return NK_MEMSTICK_CLAIMS_OK;
     if (count != 1u || list->type != NK_JSON_ARRAY) {
         layout_error(err, err_size, "it needs exactly one %s array", key);
         return NK_MEMSTICK_CLAIMS_DAMAGED;
     }
     size_t items = nk_json_array_count(list);
-    size_t max = paths ? NK_MEMSTICK_CLAIMS_MAX_PATHS : NK_MEMSTICK_CLAIMS_MAX_GAME_NAMES;
     if (items > max) {
         layout_error(err, err_size, "it lists more than %u %s", (unsigned)max, key);
         return NK_MEMSTICK_CLAIMS_DAMAGED;
@@ -1039,9 +1053,7 @@ static NkMemstickClaimsResult claims_parse_list(const NkJsonNode *root, const ch
     for (size_t i = 0; i < items; ++i) {
         const char *text = nk_json_get_string(nk_json_array_get(list, i));
         bool added = false;
-        NkMemstickClaimsResult result = !text ? NK_MEMSTICK_CLAIMS_INVALID
-            : paths ? nk_memstick_claims_add_path(out, text, &added)
-                    : nk_memstick_claims_add_game_name(out, text, &added);
+        NkMemstickClaimsResult result = text ? add(out, text, &added) : NK_MEMSTICK_CLAIMS_INVALID;
         if (result == NK_MEMSTICK_CLAIMS_IO) {
             layout_error(err, err_size, "out of memory");
             return result;
@@ -1109,9 +1121,15 @@ NkMemstickClaimsResult nk_memstick_claims_parse(const char *text, size_t length,
         if (!id_ok || !nk_memstick_claims_init(out, disc_id)) {
             layout_error(err, err_size, "it needs exactly one string disc_id that is a disc ID");
         } else {
-            result = claims_parse_list(root, "game_names", false, out, err, err_size);
+            result = claims_parse_list(root, "game_names", false, NK_MEMSTICK_CLAIMS_MAX_GAME_NAMES,
+                                       nk_memstick_claims_add_game_name, out, err, err_size);
             if (result == NK_MEMSTICK_CLAIMS_OK)
-                result = claims_parse_list(root, "paths", true, out, err, err_size);
+                result = claims_parse_list(root, "paths", false, NK_MEMSTICK_CLAIMS_MAX_PATHS,
+                                           nk_memstick_claims_add_path, out, err, err_size);
+            if (result == NK_MEMSTICK_CLAIMS_OK)
+                result = claims_parse_list(root, "save_folders", true,
+                                           NK_MEMSTICK_CLAIMS_MAX_SAVE_FOLDERS,
+                                           nk_memstick_claims_add_save_folder, out, err, err_size);
         }
     }
     nk_json_free(root);
@@ -1119,26 +1137,27 @@ NkMemstickClaimsResult nk_memstick_claims_parse(const char *text, size_t length,
     return result;
 }
 
-static bool claims_valid(const NkMemstickClaims *claims) {
-    if (!claims || !memchr(claims->disc_id, '\0', sizeof(claims->disc_id)) ||
-        !nk_memstick_claims_disc_id_valid(claims->disc_id) ||
-        claims->game_name_count > NK_MEMSTICK_CLAIMS_MAX_GAME_NAMES ||
-        claims->path_count > NK_MEMSTICK_CLAIMS_MAX_PATHS ||
-        (claims->game_name_count && !claims->game_names) ||
-        (claims->path_count && !claims->paths)) return false;
-    for (size_t i = 0; i < claims->game_name_count; ++i) {
-        if (!nk_memstick_claims_game_name_valid(claims->game_names[i])) return false;
+static bool claims_list_valid(char *const *items, size_t count, size_t max,
+                              bool (*valid)(const char *text)) {
+    if (count > max || (count && !items)) return false;
+    for (size_t i = 0; i < count; ++i) {
+        if (!valid(items[i])) return false;
         for (size_t j = 0; j < i; ++j) {
-            if (ascii_equal_ignoring_case(claims->game_names[j], claims->game_names[i])) return false;
-        }
-    }
-    for (size_t i = 0; i < claims->path_count; ++i) {
-        if (!nk_memstick_claims_path_valid(claims->paths[i])) return false;
-        for (size_t j = 0; j < i; ++j) {
-            if (ascii_equal_ignoring_case(claims->paths[j], claims->paths[i])) return false;
+            if (ascii_equal_ignoring_case(items[j], items[i])) return false;
         }
     }
     return true;
+}
+
+static bool claims_valid(const NkMemstickClaims *claims) {
+    return claims && memchr(claims->disc_id, '\0', sizeof(claims->disc_id)) &&
+           nk_memstick_claims_disc_id_valid(claims->disc_id) &&
+           claims_list_valid(claims->game_names, claims->game_name_count,
+                             NK_MEMSTICK_CLAIMS_MAX_GAME_NAMES, nk_memstick_claims_game_name_valid) &&
+           claims_list_valid(claims->paths, claims->path_count, NK_MEMSTICK_CLAIMS_MAX_PATHS,
+                             nk_memstick_claims_path_valid) &&
+           claims_list_valid(claims->save_folders, claims->save_folder_count,
+                             NK_MEMSTICK_CLAIMS_MAX_SAVE_FOLDERS, nk_memstick_claims_game_name_valid);
 }
 
 static void claims_text_list(LayoutText *text, const char *key, char *const *items, size_t count) {
@@ -1165,6 +1184,8 @@ NkMemstickClaimsResult nk_memstick_claims_format(const NkMemstickClaims *claims,
     text_member(&text, "disc_id", claims->disc_id);
     claims_text_list(&text, "game_names", claims->game_names, claims->game_name_count);
     claims_text_list(&text, "paths", claims->paths, claims->path_count);
+    if (claims->save_folder_count > 0u)
+        claims_text_list(&text, "save_folders", claims->save_folders, claims->save_folder_count);
     text_literal(&text, "\n}\n");
     /* The bounds keep a valid record far below NK_MEMSTICK_CLAIMS_MAX_BYTES; checked anyway, so
        nothing this writes is a record parse refuses. */
@@ -4469,6 +4490,8 @@ static bool owner_rule_claims(const NkMemstickClaims *claims, const NkMemstickOw
     for (size_t i = 0; savedata && i < claims->game_name_count; ++i) {
         if (plan_disc_prefix(key->name, claims->game_names[i])) return true;
     }
+    if (savedata && owner_has_name((const char *const *)claims->save_folders,
+                                   claims->save_folder_count, key->name)) return true;
     size_t unit_length = strlen(unit->path);
     for (size_t i = 0; i < claims->path_count; ++i) {
         const char *path = claims->paths[i];

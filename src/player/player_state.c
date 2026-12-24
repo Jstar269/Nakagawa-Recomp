@@ -8873,6 +8873,7 @@ void player_launch_work_run(PlayerLaunchWork *work) {
     work->result = NK_OK;
     work->save_backup_error[0] = '\0';
     work->save_backup_redirected = false;
+    work->save_backup_worked = false;
     if (!package_root) {
         if (nk_platform_get_app_data_dir(default_root, sizeof(default_root))) {
             package_root = default_root;
@@ -9392,9 +9393,7 @@ bool player_app_launch_finish(PlayerApp *app, PlayerLaunchWork *work) {
         player_app_note_save_backup_failed(app, &work->game, work->save_backup_error);
         player_dev_log_add(app, "saves", "SAVE_BACKUP_FAILED: %s: %s",
                            work->game.disc_id, work->save_backup_error);
-    } else if (work->failed_step == PLAYER_LAUNCH_STEP_NONE ||
-               work->failed_step == PLAYER_LAUNCH_STEP_START) {
-        /* The start got as far as the backup. */
+    } else if (work->save_backup_worked) {
         player_app_settle_save_backup(app, &work->game);
     }
     if (!work->save_backup_error[0] && work->save_backup_redirected) {
@@ -13201,6 +13200,7 @@ static void player_save_backup_snapshot(PlayerLaunchWork *work, const char *fold
     player_saves_snapshot_locked(&work->game, folder, paths, path_count, backups,
                                  work->save_backup_stamp,
                                  (size_t)work->settings.save_backup_keep, error, error_size);
+    work->save_backup_worked = error[0] == '\0';
     nk_platform_file_lock_release(&lock);
 }
 
@@ -14857,51 +14857,71 @@ static void player_restore_say_where(const PlayerRestoreUnit *units, size_t coun
 }
 
 /* The units a restore put on the stick are the game's: they come from its own backup. One that no
-   rule gives it yet (a save whose name does not begin with the disc ID, #5918) goes into the
-   game's claims record, which the Saves page, the backups and Remove all read. The caller holds
-   the stick lock. False when the record could not take one. */
-static bool player_restore_claim(PlayerApp *app, const GameRecord *game, const PlayerStick *stick,
-                                 const PlayerRestoreUnit *units, size_t count) {
+   rule gives to any library game (a save whose name does not begin with the disc ID, #5918) goes
+   into the game's claims record by its whole name, which the Saves page, the backups and Remove
+   all read. One that a rule gives to another library game stays that game's: a claim would make
+   it a shared one. Those are named in others. The caller holds the stick lock. False when the
+   record could not take one. */
+static bool player_restore_claim(PlayerApp *app, int game_index, const PlayerStick *stick,
+                                 const PlayerRestoreUnit *units, size_t count, char *others,
+                                 size_t others_size, size_t *others_count) {
+    const GameRecord *game = &app->games[game_index];
     char file[NK_MAX_PATH];
-    char detail[256] = "";
+    char detail[512] = "";
+    const char *code = NULL;
+    size_t library_count = 0u;
+    PlayerStickLibraryGame *library = player_stick_library_copy(app, &library_count);
+    PlayerStick now = {0};
+    NkMemstickOwnershipResult read = NK_MEMSTICK_OWNERSHIP_IO;
     NkMemstickClaims claims;
     NkMemstickClaimsResult result = NK_MEMSTICK_CLAIMS_OK;
     bool changed = false;
-    bool ok = true;
     int os_error = 0;
     memset(&claims, 0, sizeof(claims));
-    if (!nk_memstick_claims_file(stick->paths.saves, game->disc_id, file)) {
+    /* Who has the units now that they are on the stick. */
+    now.paths = stick->paths;
+    if (library) {
+        read = player_stick_read_units(library, library_count, (size_t)game_index, &now, detail,
+                                       sizeof(detail));
+    }
+    free(library);
+    if (read != NK_MEMSTICK_OWNERSHIP_OK) {
+        code = nk_memstick_ownership_result_code(read);
+    } else if (!nk_memstick_claims_file(stick->paths.saves, game->disc_id, file)) {
         result = NK_MEMSTICK_CLAIMS_INVALID;
     } else {
         result = nk_memstick_claims_read_file(file, &claims, detail, sizeof(detail));
         if (result == NK_MEMSTICK_CLAIMS_ABSENT && nk_memstick_claims_init(&claims, game->disc_id))
             result = NK_MEMSTICK_CLAIMS_OK;
     }
-    for (size_t i = 0; ok && i < count; ++i) {
+    for (size_t i = 0; !code && i < count; ++i) {
+        const char *path = units[i].stick_path;
         const char *name = player_restore_unit_name(&units[i]);
-        const bool save = name != units[i].stick_path;
         bool added = false;
-        if (!units[i].written || units[i].own ||
-            (save && player_saves_name_is_games(name, &stick->units))) continue;
+        if (!units[i].written ||
+            player_stick_find(now.units.units, now.units.unit_count, path)) continue;
+        if (!player_stick_find(now.units.unclaimed, now.units.unclaimed_count, path)) {
+            player_saves_name_note(others, others_size, others_count, name);
+            continue;
+        }
         if (result == NK_MEMSTICK_CLAIMS_OK)
-            result = save ? nk_memstick_claims_add_game_name(&claims, name, &added)
-                          : nk_memstick_claims_add_path(&claims, units[i].stick_path, &added);
-        ok = result == NK_MEMSTICK_CLAIMS_OK;
+            result = name != path ? nk_memstick_claims_add_save_folder(&claims, name, &added)
+                                  : nk_memstick_claims_add_path(&claims, path, &added);
+        if (result != NK_MEMSTICK_CLAIMS_OK) code = nk_memstick_claims_result_code(result);
         changed = changed || added;
     }
+    player_saves_name_note_end(others, others_size, *others_count);
     if (changed) {
-        NkMemstickClaimsResult wrote = nk_memstick_claims_write_file(file, &claims, &os_error);
-        if (wrote != NK_MEMSTICK_CLAIMS_OK) {
-            result = wrote;
-            ok = false;
-        }
+        result = nk_memstick_claims_write_file(file, &claims, &os_error);
+        if (result != NK_MEMSTICK_CLAIMS_OK) code = nk_memstick_claims_result_code(result);
     }
     nk_memstick_claims_free(&claims);
-    if (!ok) {
+    nk_memstick_game_units_free(&now.units);
+    if (code) {
         player_dev_log_add(app, "saves", "%s: the restored saves of %s were not recorded as its own",
-                           nk_memstick_claims_result_code(result), game->disc_id);
+                           code, game->disc_id);
     }
-    return ok;
+    return code == NULL;
 }
 
 /* Restore on a READY stick (player_state.h). Takes the verified reader and closes it. */
@@ -14920,6 +14940,8 @@ static PlayerSavesResult player_saves_restore_stick(PlayerApp *app, int game_ind
     size_t written = 0u;
     size_t skipped = 0u;
     char skipped_note[400] = "";
+    char others_note[400] = "";
+    size_t others = 0u;
     char base[NK_MAX_PATH + 96];
     char staging[NK_MAX_PATH + 128];
     char kept_dir[NK_MAX_PATH + 128];
@@ -15129,7 +15151,8 @@ static PlayerSavesResult player_saves_restore_stick(PlayerApp *app, int game_ind
     }
     if (!keep_staging) (void)nk_platform_remove_tree(staging, NULL);
     if (kept && kept_size && moved_any) snprintf(kept, kept_size, "%s", kept_dir);
-    const bool claimed = player_restore_claim(app, game, &stick, units, count);
+    const bool claimed = player_restore_claim(app, game_index, &stick, units, count,
+                                              others_note, sizeof(others_note), &others);
     if (written < to_write) {
         player_restore_say_where(units, count, written, to_write, kept_dir, error, error_size);
         goto done;
@@ -15144,6 +15167,12 @@ static PlayerSavesResult player_saves_restore_stick(PlayerApp *app, int game_ind
         player_saves_error(error + used, error_size - used,
                            "%sThe change could not be confirmed on the disk, so keep the saves "
                            "in Kept copies.", used ? " " : "");
+    }
+    if (others > 0u && error && error_size) {
+        size_t used = strlen(error);
+        player_saves_error(error + used, error_size - used,
+                           "%s" NK_UI_STR(ADAPTER_SAVES_RESTORE_OTHERS_FORMAT),
+                           used ? " " : "", others_note);
     }
     if (!claimed && error && error_size) {
         size_t used = strlen(error);

@@ -16081,6 +16081,62 @@ static void test_saves_on_a_ready_shared_stick(void) {
 
 /* #3511: another game's own save stays even when there are no shared or unclaimed
    saves to report. Use a separate title for each case so its backups start empty. */
+/* #5918: a restore makes the saves it put back the game's by their whole names, and only those
+   that no other library game has. Failing before: the restored SLOT1 made SLOT10, which was never
+   the game's, the game's too, so Remove with saves deleted it; and a restored save whose name
+   begins with the other game's disc ID became a shared one, which the other game's Restore and
+   Remove then leave. */
+static void test_saves_restore_claims_only_what_it_restored(void) {
+    StickFixture s;
+    PlayerSaveUnit units[8];
+    PlayerSaveUnitSummary summary;
+    char source[NK_MAX_PATH * 2], crafted[NK_MAX_PATH * 2], kept[NK_MAX_PATH], backup[NK_MAX_PATH];
+    char error[NK_MAX_PATH * 2 + 512], expected[512];
+    static const char *const parts[] = {"PSP/SAVEDATA/SLOT1", "PSP/SAVEDATA/RMV01305DATA05"};
+    stick_fixture_make(&s, "SVC05918");
+    stick_test_file(s.paths.stick, "PSP/SAVEDATA/SLOT10/DATA.BIN", "never the game's");
+    removal_test_path(source, sizeof(source), native_test_get_root(), "stickc5918src", NULL, NULL);
+    stick_test_file(source, "PSP/SAVEDATA/SLOT1/DATA.BIN", "restored slot");
+    stick_test_file(source, "PSP/SAVEDATA/RMV01305DATA05/DATA.BIN", "restored other's");
+    stick_test_backup(&s, source, parts, 2u, "20261224-110000", crafted, sizeof(crafted));
+    assert(player_app_restore_saves(s.app, 0, crafted, "20261224-110100", kept, sizeof(kept), error,
+                                    sizeof(error)) == PLAYER_SAVES_DONE);
+    /* The page does not list the other game's, so the result says where it went. */
+    snprintf(expected, sizeof(expected), NK_UI_STR(ADAPTER_SAVES_RESTORE_OTHERS_FORMAT),
+             "RMV01305DATA05");
+    assert(strcmp(error, expected) == 0);
+    /* A name that also begins with SLOT1 and comes later is nobody's too. */
+    stick_test_file(s.paths.stick, "PSP/SAVEDATA/SLOT11/DATA.BIN", "later");
+    assert(player_app_list_save_units(s.app, 0, units, 8u, &summary) == 3u &&
+           summary.shared_count == 1u && summary.unclaimed_count == 3u);
+
+    /* The other game's own: its Back up and Restore take it, and only SHARED01 is shared. */
+    assert(player_app_list_save_units(s.app, 1, units, 8u, &summary) == 3u &&
+           summary.shared_count == 1u);
+    assert(player_app_back_up_saves(s.app, 1, "20261224-110200", PLAYER_SAVE_BACKUP_MANUAL, backup,
+                                    sizeof(backup), error, sizeof(error)) == PLAYER_SAVES_DONE);
+    stick_test_file(s.paths.stick, "PSP/SAVEDATA/RMV01305DATA05/DATA.BIN", "changed");
+    assert(player_app_restore_saves(s.app, 1, backup, "20261224-110300", kept, sizeof(kept), error,
+                                    sizeof(error)) == PLAYER_SAVES_DONE);
+    assert(strstr(error, "SHARED01") && !strstr(error, "RMV01305DATA05"));
+    assert(stick_test_has_text(s.paths.stick, "PSP/SAVEDATA/RMV01305DATA05/DATA.BIN",
+                               "restored other's"));
+
+    /* Remove with saves takes the restored save and none of the others. */
+    const bool removed = player_app_remove_game_and_data(s.app, 0, PLAYER_REMOVE_ALSO_SAVES, error,
+                                                         sizeof(error));
+    if (!removed) fprintf(stderr, "remove: %s\n", error);
+    assert(removed);
+    assert(stick_test_missing(s.paths.stick, "PSP/SAVEDATA/SLOT1"));
+    assert(stick_test_has_text(s.paths.stick, "PSP/SAVEDATA/SLOT10/DATA.BIN", "never the game's"));
+    assert(stick_test_has_text(s.paths.stick, "PSP/SAVEDATA/SLOT11/DATA.BIN", "later"));
+    assert(stick_test_has_text(s.paths.stick, "PSP/SAVEDATA/RMV01305DATA05/DATA.BIN",
+                               "restored other's"));
+    (void)nk_platform_remove_tree(source, NULL);
+    stick_fixture_free(&s);
+    puts("[PLAYER_STATE_TEST] a restore claims only the saves it put back PASS");
+}
+
 static void test_remove_stick_notice(const char *disc, bool shared, bool unclaimed) {
     StickFixture s;
     PlayerSaveUnit units[2];
@@ -16252,6 +16308,9 @@ static void test_saves_refuse_while_the_stick_is_moving(void) {
         player_app_set_view(app, VIEW_LIBRARY);
         assert(strcmp(player_saves_error_split("PSP/SAVEDATA: gone.", named, sizeof(named)),
                       "PSP/SAVEDATA: gone.") == 0 && named[0] == '\0');
+        /* A word in capitals is no code: every code has a '_'. */
+        assert(strcmp(player_saves_error_split("PSP: gone.", named, sizeof(named)),
+                      "PSP: gone.") == 0 && named[0] == '\0');
         assert(player_app_list_save_units(app, 0, NULL, 0u, &summary) == 0u &&
                strcmp(player_saves_error_split(summary.problem, named, sizeof(named)),
                       "The record of the shared Memory Stick (nakagawa-saves.json) is damaged.") == 0);
@@ -16490,6 +16549,19 @@ static void test_saves_ready_stick_restore_stops_part_way(void) {
     assert(stick_test_missing(s.paths.stick, s.own_new));
     assert(saves_test_entries_named(s.f.saves_root, ".SVR02744-restore-") == 0u);
     assert(kept[0] != '\0' && stick_test_has_text(kept, own_data, "changed own"));
+
+    /* Only the third fails: the own save goes back, so nothing is said to be in Kept copies. */
+    stick_test_file(s.paths.stick, own_data, "changed own");
+    player_saves_test_fail_rename(3u);
+    assert(player_app_restore_saves(s.app, 0, crafted, "20261129-110150", kept, sizeof(kept),
+                                    error, sizeof(error)) == PLAYER_SAVES_FAILED);
+    player_saves_test_fail_rename(0u);
+    {
+        static const char end[] = "It is as it was. Saves restored: 0 of 2.";
+        assert(strlen(error) > strlen(end) &&
+               strcmp(error + strlen(error) - strlen(end), end) == 0);
+    }
+    assert(stick_test_has_text(s.paths.stick, own_data, "changed own"));
 
     /* From the third rename on every one fails, so the own save cannot go back either. */
     stick_test_file(s.paths.stick, own_data, "changed again");
@@ -24931,10 +25003,13 @@ static void test_save_refused_notice_ends_when_settled(void) {
     save_refused_expect(s.app, notice, "a run that left the saves unfinished settles nothing");
 
     /* A later run finished the second one: only the first is still named. A copy recovery put
-       aside is no reason to keep it. */
+       aside is no reason to keep it. A run that ended before its first picture settles nothing. */
     char path[NK_MAX_PATH * 3];
     stick_test_path(path, sizeof(path), s.paths.stick, second);
     assert(nk_remove_utf8(path) == 0);
+    save_refused_run(s.app, work, NULL);
+    save_refused_stick_run_ends(&s, "SVN05918");
+    save_refused_expect(s.app, notice, "a run that showed no picture settles nothing");
     snprintf(second, sizeof(second), "%s/.nakagawa-kept-0-DATA.BIN", s.own_new);
     stick_test_file(s.paths.stick, second, "kept aside");
     save_refused_run(s.app, work, played);
@@ -24953,6 +25028,46 @@ static void test_save_refused_notice_ends_when_settled(void) {
     free(work);
     stick_fixture_free(&s);
     puts("[PLAYER_STATE_TEST] the notice about refused saves ends when they are settled PASS");
+}
+
+/* The same in the game's old folder (no shared stick), and the notices of a game that left the
+   library: the Saves page they send the player to is gone with it. */
+static void test_save_notices_end_without_a_stick_or_a_game(void) {
+    RemovalFixture f;
+    PlayerLaunchWork *work = (PlayerLaunchWork *)calloc(1, sizeof(*work));
+    char good[NK_MAX_PATH], kept[NK_MAX_PATH], error[NK_MAX_PATH * 2 + 512], events[256] = "";
+    assert(work);
+    removal_fixture_make(&f, "SVO05918");
+    PlayerApp *app = removal_test_app(&f, "SVO05918");
+    assert(player_app_saves_place(NULL) == PLAYER_SAVES_OLD_FOLDER);
+    stick_test_file(f.saves, "PSP/SAVEDATA/SVO05918DATA00/DATA.BIN", "good");
+    assert(player_app_back_up_saves(app, 0, "20261224-120000", PLAYER_SAVE_BACKUP_MANUAL, good,
+                                    sizeof(good), error, sizeof(error)) == PLAYER_SAVES_DONE);
+    stick_test_file(f.saves, "PSP/SAVEDATA/SVO05918DATA00/.nakagawa-journal", "half a save");
+    save_refused_append(events, sizeof(events), "savedata_recovery_refused", "SVO05918DATA00", 1u);
+    for (int removed = 0; removed < 2; ++removed) {
+        player_app_set_view(app, VIEW_LIBRARY);
+        save_refused_run(app, work, events);
+        snprintf(app->launch_session.disc_id, sizeof(app->launch_session.disc_id), "SVO05918");
+        player_app_stop_game(app);
+        assert(strstr(app->save_refused_notice, "SVO05918DATA00"));
+        if (!removed) {
+            assert(player_app_restore_saves(app, 0, good, "20261224-120100", kept, sizeof(kept),
+                                            error, sizeof(error)) == PLAYER_SAVES_DONE);
+            save_refused_expect(app, "", "a save restored into the old folder is settled");
+        }
+    }
+    app->save_backup_failed = true;
+    snprintf(app->save_backup_disc_id, sizeof(app->save_backup_disc_id), "SVO05918");
+    snprintf(app->save_backup_notice, sizeof(app->save_backup_notice), "not backed up");
+    assert(player_app_remove_game_and_data(app, 0, 0u, error, sizeof(error)));
+    save_refused_expect(app, "", "a removed game's refused saves are not named");
+    assert(!app->save_backup_failed && !app->save_backup_notice[0]);
+    (void)nk_platform_remove_tree(f.saves, NULL);
+    remove(app->library.library_path);
+    free(app);
+    free(work);
+    puts("[PLAYER_STATE_TEST] save notices end in the old folder and with their game PASS");
 }
 
 static void test_graphics_preset_twin_refusal(const char *event_path) {
@@ -32757,6 +32872,11 @@ static void test_automatic_launch_save_backups(const char *self) {
         work->failed_step = PLAYER_LAUNCH_STEP_START;
         assert(!player_app_launch_finish(app, work) && app->save_backup_failed);
         free(work);
+        /* Nor does a start of this one that made no backup, because backups are off. */
+        app->settings.save_backup_keep = 0;
+        saves_test_launch(app, saves);
+        assert(app->save_backup_failed && app->save_backup_notice[0]);
+        app->settings.save_backup_keep = 1;
         player_app_set_view(app, VIEW_LIBRARY);
         assert(player_app_back_up_saves(app, 0, "20260101-000005", PLAYER_SAVE_BACKUP_MANUAL,
                                         manual, sizeof(manual), error, sizeof(error)) ==
@@ -32866,13 +32986,18 @@ static void test_automatic_launch_save_backups(const char *self) {
     assert(nk_platform_mkdir_p(redirected));
     removal_test_path(other_save, sizeof(other_save), redirected, "OTHER.BIN", NULL, NULL);
     write_text_file(other_save, "redirected save");
+    /* The backup of the start above failed, and a start that skips its backup settles nothing. */
+    const bool failed_still = app->save_backup_failed;
+#if defined(NK_SAVES_TEST_SEAMS)
+    assert(failed_still);
+#endif
     set_environment_value("SR_MEMSTICK", redirected);
     size_t skipped_before = dev_log_count(app, "SAVE_BACKUP_SKIPPED");
     size_t failed_before = dev_log_count(app, "SAVE_BACKUP_FAILED");
     saves_test_launch(app, redirected);
     assert(dev_log_count(app, "SAVE_BACKUP_SKIPPED") == skipped_before + 1u);
     assert(dev_log_count(app, "SAVE_BACKUP_FAILED") == failed_before);
-    assert(!app->save_backup_failed);
+    assert(app->save_backup_failed == failed_still);
     assert(dev_log_contains(app, "different save folder"));
     assert(saves_test_has_text(other_save, "redirected save"));
     assert(saves_test_entries_containing(backups, "-before-launch") == 1u);
@@ -33040,6 +33165,13 @@ static void test_automatic_launch_save_backups_shared_stick(const char *self) {
         assert(dev_log_count(app, "started ") == started_before);
         assert(saves_test_entries_containing(backups, "-before-launch") == 3u);
         nk_platform_file_lock_release(&other);
+        /* The advice followed: a manual backup on the stick settles the notice. */
+        char manual[NK_MAX_PATH];
+        assert(player_app_back_up_saves(app, index, "20260101-000004", PLAYER_SAVE_BACKUP_MANUAL,
+                                        manual, sizeof(manual), error, sizeof(error)) ==
+               PLAYER_SAVES_DONE);
+        assert(!app->save_backup_failed && !app->save_backup_notice[0]);
+        assert(remove(manual) == 0);
         puts("AUTO_SAVE_BACKUP shared stick: another holder's lock refuses the backup PASS");
     }
 
@@ -33617,6 +33749,7 @@ int main(int argc, char **argv) {
     test_remove_stick_notice("SVS03511", true, false);
     test_remove_stick_notice("SVU03511", false, true);
     test_remove_stick_notice("SVZ03511", false, false);
+    test_saves_restore_claims_only_what_it_restored();
     test_saves_refuse_while_the_stick_is_moving();
     test_saves_shared_folder_not_made_names_a_step();
 #if defined(NK_SAVES_TEST_SEAMS)
@@ -33624,6 +33757,7 @@ int main(int argc, char **argv) {
     test_saves_ready_stick_restore_stops_part_way();
 #endif
     test_save_refused_notice_ends_when_settled();
+    test_save_notices_end_without_a_stick_or_a_game();
     test_older_saves_after_move();
     test_older_saves_more_text();
     test_library_notices_all_fit();
