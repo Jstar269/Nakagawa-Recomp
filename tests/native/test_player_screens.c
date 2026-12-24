@@ -6222,8 +6222,36 @@ static void test_settings_pages(void) {
           "and from 10 on, how many of them play on Nakagawa");
     CHECK(flow_case_fits(FLOW_PAGE_LIBRARY, 960, 540, dump, sizeof(dump)),
           "the library's player count fits the minimum window");
-    CHECK(flow_case_fits(FLOW_PAGE_LIBRARY, 640, 480, dump, sizeof(dump)),
-          "a window too narrow for it leaves the player count out of the heading row");
+    {
+        /* At 150 % the heading gives way to the count; no card moves with it. */
+        static const int sizes[] = {100, 125, 150};
+        const int saved = g_flow_text_size_pct;
+        for (size_t t = 0u; t < sizeof(sizes) / sizeof(sizes[0]); ++t) {
+            float card_y[2] = {-1.0f, -2.0f};
+            g_flow_text_size_pct = sizes[t];
+            for (int counted = 0; counted < 2; ++counted) {
+                NkUi *ui = NULL;
+                const NkUiDrawList *draw;
+                g_online_players = counted ? 160u : 0u;
+                draw = flow_case_layout(FLOW_PAGE_LIBRARY, 1280, 720, &ui);
+                for (uint32_t i = 0u; draw != NULL && i < draw->ncmd; ++i) {
+                    if (draw->cmd[i].element_id == PLAYER_UI_ID_LIBRARY_ITEM(0u)) {
+                        card_y[counted] = (float)draw->cmd[i].bounds[1];
+                        break;
+                    }
+                }
+                if (ui != NULL) nk_ui_destroy(ui);
+            }
+            CHECK(card_y[0] >= 0.0f && card_y[0] == card_y[1],
+                  "the first card stays where it was when the player count comes");
+        }
+        g_flow_text_size_pct = 150;
+        CHECK(flow_case_fits(FLOW_PAGE_LIBRARY, 640, 480, dump, sizeof(dump)) &&
+                  strstr(dump, "playing online now") == NULL,
+              "a row too narrow for the player count leaves it out");
+        g_flow_text_size_pct = saved;
+        g_online_players = 160u;
+    }
     CHECK(flow_case_fits(FLOW_PAGE_LIBRARY_FIND, 1280, 720, dump, sizeof(dump)) &&
               strstr(dump, "playing online now") == NULL,
           "the find box takes the player count's room");

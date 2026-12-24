@@ -821,6 +821,8 @@ PlayerUiAction player_ui_screen_library(NkUi *ui,
         }
         /* Heading row: the screen name, its count, and the pager when needed. */
         layout = layout_make(NK_UI_LAYOUT_ROW, sizing_grow(), sizing_fit(), NK_UI_SPACE_4);
+        /* The heading's height also where it is left out, so that no card moves with it. */
+        layout.height.min = library_heading_row_height(nk_ui_text_scale(ui));
         layout.align_y = NK_UI_ALIGN_END;
         if (nk_ui_begin_container(ui, LIBRARY_ID_HEAD, &layout, NULL)) {
             const float room = width - 2.0f * gutter;
