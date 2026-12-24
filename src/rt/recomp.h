@@ -2479,6 +2479,10 @@ uint32_t ge_framebuffer(void);
  * (sceGeGetCmd returns SCE_KERNEL_ERROR_INVALID_VALUE); an out-of-range index yields 0,
  * which is indistinguishable from a stored GE_NOP word. */
 uint32_t ge_get_cmd(uint32_t cmd);
+/* The matrix sceGeGetMtx names by `type` (PSPSDK pspge.h PspMatrixType: bones 0 to 7, then these)
+ * as 24-bit float words. Returns the number of words, 12 or 16, or 0 for a type that names none. */
+enum { GE_MTX_WORLD = 8, GE_MTX_VIEW = 9, GE_MTX_PROJECTION = 10, GE_MTX_TEXGEN = 11 };
+uint32_t ge_get_matrix(uint32_t type, uint32_t words[16]);
 
 /* Host presenter front-end (src/rt/gui.c). gui_init selects the interactive window or the explicit
  * offscreen sink; gui_present accepts a frame from sceDisplaySetFrameBuf and samples live input.

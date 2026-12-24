@@ -218,6 +218,9 @@ static uint32_t s_clut_last_bytes, s_clut_max_bytes;
  * derived from registers and cached between commands is keyed on it (light_consts). */
 static uint32_t s_ge_state_serial;
 static uint32_t s_ge_command[256];
+/* The projection matrix as sceGeGetMtx reads it back, 24-bit words. Its 17th and later data words
+ * wrap to the first cells here, while the matrix the GE draws with (ge.proj) drops them. */
+static uint32_t s_ge_proj_readback[16];
 static int s_ge_inited = 0;
 static GeCpuProfileStats s_cpu_profile_stats;
 static int s_cpu_profile = -1;
@@ -1102,10 +1105,15 @@ static float decode_float24(uint32_t data) {
     uint32_t f = data << 8;
     float r; memcpy(&r, &f, 4); return r;
 }
+/* The 24-bit word decode_float24 read. */
+static uint32_t encode_float24(float value) {
+    uint32_t f; memcpy(&f, &value, 4); return f >> 8;
+}
 
 static void ge_state_init(void) {
     s_ge_state_serial++;
     memset(s_ge_command, 0, sizeof(s_ge_command));
+    memset(s_ge_proj_readback, 0, sizeof(s_ge_proj_readback));
     ge.scis_x2 = 479; ge.scis_y2 = 271;
     ge.maxz = 0xFFFF;
     ge.tex_scale_u = ge.tex_scale_v = 1.0f;
@@ -1119,6 +1127,22 @@ uint32_t ge_get_cmd(uint32_t cmd) {
     if (cmd > 0xffu) return 0u;
     if (!s_ge_inited) ge_state_init();
     return s_ge_command[cmd];
+}
+
+uint32_t ge_get_matrix(uint32_t type, uint32_t words[16]) {
+    if (!s_ge_inited) ge_state_init();
+    if (type == GE_MTX_PROJECTION) {
+        memcpy(words, s_ge_proj_readback, sizeof(s_ge_proj_readback));
+        return 16u;
+    }
+    const float *m;
+    if (type < GE_MTX_WORLD) m = ge.bone + 12u * type;
+    else if (type == GE_MTX_WORLD) m = ge.world;
+    else if (type == GE_MTX_VIEW) m = ge.view;
+    else if (type == GE_MTX_TEXGEN) m = ge.tgen;
+    else return 0u;
+    for (uint32_t i = 0; i < 12u; i++) words[i] = encode_float24(m[i]);
+    return 12u;
 }
 
 /* Test-only (hle_thread_selftest): deliberately wrong raster rules, so the PSP cells are shown
@@ -1454,6 +1478,7 @@ uint32_t  ge_zbuf_stride(void) { return zbuf_stride(); }
 void ge_replay_restore(const GeState *state, const uint16_t *zbuf) {
     if (!state || !zbuf) return;
     ge = *state;
+    for (int i = 0; i < 16; i++) s_ge_proj_readback[i] = encode_float24(ge.proj[i]);
     s_ge_state_serial++;
     memcpy(s_zbuf, zbuf, sizeof(s_zbuf));
     s_zbuf_guest_base = state->zbp ? SR_PHYS(state->zbp) : SR_VRAM_CPU_BASE;
@@ -9139,6 +9164,7 @@ static int ge_cmd_matrices_viewport(uint32_t cmd, uint32_t data) {
         case GE_PROJMATRIXDATA:
             s_stat.mw_proj++;
             trace_mtx_write("proj", ge.proj_num, data);
+            s_ge_proj_readback[(uint32_t)ge.proj_num & 15u] = data & 0xFFFFFFu;
             if (ge.proj_num < 16) {
                 float proj_f = decode_float24(data);
                 ge.proj[ge.proj_num] = proj_f;

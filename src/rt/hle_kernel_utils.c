@@ -135,6 +135,54 @@ static uint32_t h_SysclibSnprintf(CpuState *s) {
     return (uint32_t)written;
 }
 
+/* sceKernelUtilsMt19937Init(ctx, seed) and sceKernelUtilsMt19937UInt(ctx): the MT19937 generator,
+ * project-authored from Matsumoto and Nishimura, "Mersenne Twister" (ACM TOMACS 8(1), 1998), and the
+ * initialization of their 2002 revision, which C++ std::mt19937 specifies too. The guest owns the
+ * 2500-byte context (PSPSDK psputils.h SceKernelUtilsMt19937Context): the count, then 624 words.
+ * MEASURED on a PSP-3000 (PSP-HLE-HPRM-002, 2026-12-23): the init returns 0 and leaves the count 0
+ * and the words already advanced once, and each draw raises the count by 1. PSPAutotests
+ * tests/hash/mt19937ctx.expected at 49ed32cd5890d3817d18d253fa7ea95b7faa8279 (recorded on a PSP) has
+ * the same, and a draw changes the words: so a draw advances the word it hands out, not all 624 at
+ * once. Which word changes, and the count after the 624th draw (0 here), are UNMEASURED; the numbers
+ * are the same either way. */
+#define MT19937_N 624u
+#define MT19937_M 397u
+#define MT19937_CTX_BYTES (4u + 4u * MT19937_N)
+
+static uint32_t mt19937_advance(uint32_t word, uint32_t next, uint32_t middle) {
+    const uint32_t y = (word & 0x80000000u) | (next & 0x7fffffffu);
+    return middle ^ (y >> 1) ^ ((y & 1u) ? 0x9908b0dfu : 0u);
+}
+
+static uint32_t h_KernelUtilsMt19937Init(CpuState *s) {
+    uint32_t mt[MT19937_N];
+    /* No bad context was passed on the PSP: this refusal is UNMEASURED. */
+    if (!A0 || !sr_guest_span_writable(A0, MT19937_CTX_BYTES)) return HLE_KERNEL_ERROR_ILLEGAL_ADDR;
+    mt[0] = A1;
+    for (uint32_t i = 1; i < MT19937_N; i++) mt[i] = 1812433253u * (mt[i - 1u] ^ (mt[i - 1u] >> 30)) + i;
+    for (uint32_t i = 0; i < MT19937_N; i++)
+        mt[i] = mt19937_advance(mt[i], mt[(i + 1u) % MT19937_N], mt[(i + MT19937_M) % MT19937_N]);
+    MEM_W32(A0, 0u);
+    for (uint32_t i = 0; i < MT19937_N; i++) MEM_W32(A0 + 4u + 4u * i, mt[i]);
+    return 0u;
+}
+
+static uint32_t h_KernelUtilsMt19937UInt(CpuState *s) {
+    /* Every result is a random number, so a bad context has no error to return. */
+    if (!A0 || !sr_guest_span_writable(A0, MT19937_CTX_BYTES))
+        return hle_unmodelled_stop("sceKernelUtilsMt19937UInt", "with a context that cannot be written, 0x%08x", A0);
+    /* The count is the guest's to overwrite: taken modulo 624, it never leaves the context. */
+    const uint32_t i = MEM_R32(A0) % MT19937_N, words = A0 + 4u;
+    uint32_t y = MEM_R32(words + 4u * i);
+    MEM_W32(words + 4u * i, mt19937_advance(y, MEM_R32(words + 4u * ((i + 1u) % MT19937_N)),
+                                            MEM_R32(words + 4u * ((i + MT19937_M) % MT19937_N))));
+    MEM_W32(A0, (i + 1u) % MT19937_N);
+    y ^= y >> 11;
+    y ^= (y << 7) & 0x9d2c5680u;
+    y ^= (y << 15) & 0xefc60000u;
+    return y ^ (y >> 18);
+}
+
 /* General-purpose I/O pins (TD-24 batch 4). sceKernelSetGPO stores the
  * output latch; sceKernelGetGPI reads the input pins, which are always 0 on
  * retail PSP (see the previous registration comment). The two are independent
@@ -184,6 +232,8 @@ void hle_register_init_kernel_utils_1(void) {
 void hle_register_init_kernel_utils_2(void) {
     sr_hle_register(0x13a5abef, "sceKernelPrintf", h_KernelPrintf);
     sr_hle_register(0xcab439df, "printf", h_KernelPrintf);
+    sr_hle_register(0xe860e75e, "sceKernelUtilsMt19937Init", h_KernelUtilsMt19937Init);
+    sr_hle_register(0x06fb8a63, "sceKernelUtilsMt19937UInt", h_KernelUtilsMt19937UInt);
     hle_register_std_handle_handlers();
 }
 #endif

@@ -104,6 +104,12 @@
     "name": "sceIoMkdir",
     "status": "complete"
   },
+  "0x06fb8a63": {
+    "classification": "dedicated",
+    "handler": "h_KernelUtilsMt19937UInt",
+    "name": "sceKernelUtilsMt19937UInt",
+    "status": "partial"
+  },
   "0x07ec321a": {
     "classification": "dedicated",
     "handler": "h_Mp3ReserveMp3Handle",
@@ -1591,6 +1597,12 @@
     "classification": "dedicated",
     "handler": "h_RtcGetDayOfWeek",
     "name": "sceRtcGetDayOfWeek",
+    "status": "partial"
+  },
+  "0x57c8945b": {
+    "classification": "dedicated",
+    "handler": "h_GeGetMtx",
+    "name": "sceGeGetMtx",
     "status": "partial"
   },
   "0x57fcb733": {
@@ -4011,6 +4023,12 @@
     "name": "__sceSasSetOutputmode",
     "status": "unreviewed"
   },
+  "0xe860e75e": {
+    "classification": "dedicated",
+    "handler": "h_KernelUtilsMt19937Init",
+    "name": "sceKernelUtilsMt19937Init",
+    "status": "partial"
+  },
   "0xe88f759b": {
     "classification": "dedicated",
     "handler": "h_AtracGetInternalErrorInfo",
@@ -4135,6 +4153,12 @@
     "classification": "dedicated",
     "handler": "h_SharingDialogShutdown",
     "name": "sceUtilityGameSharingShutdownStart",
+    "status": "partial"
+  },
+  "0xefd3c963": {
+    "classification": "dedicated",
+    "handler": "h_PowerTick",
+    "name": "scePowerTick",
     "status": "partial"
   },
   "0xf0a26395": {

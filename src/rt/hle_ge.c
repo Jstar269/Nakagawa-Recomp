@@ -138,6 +138,7 @@ static void ge_enqueue_trace_result(CpuState *s, const char *op,
 #define GE_ERROR_LIST_BUSY 0x80000021u /* sceGeListDeQueue on a stalled list; PSP-GE-CONTROL-001, PSP-measured 2026-10-15 (eligible re-run, probe c642039a). On a completed list too: PSP-GE-SYNC-001 ge-list-sync-completed-poll, captured */
 #define GE_ERROR_INVALID_MODE 0x80000107u /* sceGeListSync(qid, 2), sceGeDrawSync(2) and sceGeDrawSync(-1); PSP-GE-SYNC-001 ge-sync-invalid-mode, captured 2026-10-31 */
 #define GE_ERROR_OUT_OF_MEMORY 0x80000022u /* sceGeListEnQueue with all 64 lists in use, sceGeSetCallback with all 16 callbacks set; uofw src/kd/ge/ge.c _sceGeListEnQueue and sceGeSetCallback, UNMEASURED */
+#define GE_ERROR_INVALID_INDEX 0x80000102u /* sceGeGetMtx(12); PSP-HLE-HPRM-002 hk-matrix-12, PSP-measured 2026-12-23 */
 #define GE_ERROR_INVALID_CALLBACK_ID 0x80000100u /* sceGeUnsetCallback with an id outside the 16-entry table; uofw src/kd/ge/ge.c sceGeUnsetCallback, UNMEASURED */
 
 /* Park the calling thread until the next GE list transition. Returns 1 to re-read the
@@ -289,6 +290,23 @@ static uint32_t h_GeGetCmd(CpuState *s) {
     (void)s;
     if (A0 > 0xffu) return 0x800001feu; /* SCE_KERNEL_ERROR_INVALID_VALUE */
     return ge_get_cmd(A0);
+}
+
+/* sceGeGetMtx(type, matrix): copies a GE matrix to guest memory as 24-bit float words (PSPSDK
+ * pspge.h). MEASURED on a PSP-3000 with an idle GE (PSP-HLE-HPRM-002, 2026-12-23): types 0 to 11
+ * return 0 and write 12 words, 16 for the projection, each with a zero top byte; type 12 returns
+ * 0x80000102 and writes nothing. PSPAutotests tests/gpu/ge/get.expected at
+ * 49ed32cd5890d3817d18d253fa7ea95b7faa8279 (recorded on a PSP) gives the values, the same refusal
+ * for -1, and projection data past the 16th word wrapped to the first. Its source notes that a NULL
+ * pointer crashes the PSP, so an output that cannot be written has no answer and stops by name. */
+static uint32_t h_GeGetMtx(CpuState *s) {
+    uint32_t words[16];
+    const uint32_t bytes = ge_get_matrix(A0, words) * 4u;
+    if (!bytes) return GE_ERROR_INVALID_INDEX;
+    if (!A1 || !sr_guest_span_writable(A1, bytes))
+        return hle_unmodelled_stop("sceGeGetMtx", "with an output that cannot be written, 0x%08x", A1);
+    for (uint32_t i = 0; i < bytes; i += 4u) MEM_W32(A1 + i, words[i / 4u]);
+    return 0u;
 }
 
 /* Stall addresses that arrived after the GE already consumed the list. Counted
@@ -1038,6 +1056,7 @@ void hle_register_ge_handlers(void) {
     sr_hle_register(0xb77905ea, "sceGeEdramSetAddrTranslation", h_GeEdramSetAddrTranslation);
     sr_hle_register(0xe0d68148, "sceGeListUpdateStallAddr", h_GeListUpdateStallAddr);
     sr_hle_register(0xdc93cfef, "sceGeGetCmd", h_GeGetCmd);
+    sr_hle_register(0x57c8945b, "sceGeGetMtx", h_GeGetMtx);
 }
 
 /* Registration runs of the shared helpers in hle.c (#307). Each holds one run of this file's

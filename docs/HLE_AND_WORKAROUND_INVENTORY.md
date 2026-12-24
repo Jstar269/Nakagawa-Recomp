@@ -46,13 +46,13 @@ names #341 on every entry and only shrinks: reviewing a handler retires its entr
 <!-- BEGIN GENERATED HLE STATUS CENSUS -->
 ### HLE Semantic Status Census
 
-Registered NIDs: **731** (dedicated **683**, fake_success **3**, controlled_unsupported **45**).
-Semantic handler census: **660** handlers across **30** API families, covering **690** handler-associated NID registrations.
+Registered NIDs: **735** (dedicated **687**, fake_success **3**, controlled_unsupported **45**).
+Semantic handler census: **663** handlers across **30** API families, covering **694** handler-associated NID registrations.
 
 | Semantic Status | Handlers | NID Registrations |
 | :--- | :---: | :---: |
 | `complete` | 14 | 23 |
-| `partial` | 433 | 446 |
+| `partial` | 436 | 450 |
 | `compatibility` | 1 | 1 |
 | `controlled_unsupported` | 3 | 7 |
 | `unreviewed` | 209 | 213 |
@@ -68,11 +68,11 @@ Semantic handler census: **660** handlers across **30** API families, covering *
 | `sceDisplay` | 1 | 15 | 0 | 0 | 1 | 17 | 17 |
 | `sceDmac` | 0 | 2 | 0 | 0 | 0 | 2 | 2 |
 | `sceFont` | 0 | 7 | 0 | 0 | 11 | 18 | 18 |
-| `sceGe` | 2 | 11 | 0 | 0 | 1 | 14 | 14 |
+| `sceGe` | 2 | 12 | 0 | 0 | 1 | 15 | 15 |
 | `sceHprm` | 0 | 4 | 0 | 0 | 0 | 4 | 4 |
 | `sceImpose` | 0 | 0 | 0 | 0 | 2 | 2 | 2 |
 | `sceIo` | 2 | 29 | 0 | 0 | 3 | 34 | 34 |
-| `sceKernel` | 3 | 149 | 0 | 0 | 39 | 191 | 209 |
+| `sceKernel` | 3 | 151 | 0 | 0 | 39 | 193 | 212 |
 | `sceMp3` | 0 | 2 | 0 | 0 | 20 | 22 | 22 |
 | `sceMpeg` | 0 | 12 | 0 | 2 | 26 | 40 | 40 |
 | `sceMpegbase` | 0 | 6 | 0 | 0 | 0 | 6 | 6 |
@@ -89,7 +89,7 @@ Semantic handler census: **660** handlers across **30** API families, covering *
 | `sceVaudio` | 0 | 3 | 0 | 0 | 0 | 3 | 3 |
 | `sceVideocodec` | 0 | 10 | 0 | 0 | 0 | 10 | 10 |
 | `sceWlan` | 0 | 1 | 0 | 0 | 1 | 2 | 3 |
-| **Total** | **14** | **433** | **1** | **3** | **209** | **660** | **690** |
+| **Total** | **14** | **436** | **1** | **3** | **209** | **663** | **694** |
 
 #### Complete Handlers (Evidence-Backed)
 
@@ -399,6 +399,11 @@ Semantic handler census: **660** handlers across **30** API families, covering *
 - **`h_GeEdramSetAddrTranslation`** (`sceGe`): `sceGeEdramSetAddrTranslation` (0xb77905ea)
   - Limitation: replacement-width returns and restoration to boot width 1024 are measured; width 0 as an input, unsupported-width error 0x80000107 (a project choice), and applying the setting to actual GE address translation are not measured
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-GE-EDRAM-001: initial width, 512/1024/2048/4096 replacements, restore and final query)
+- **`h_GeGetMtx`** (`sceGe`): `sceGeGetMtx` (0x57c8945b)
+  - Limitation: an output that cannot be written stops by name (the PSP crashes on a NULL one); what more than 16 data words do to the read-back of the world, view and texture matrices is unmeasured
+  - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-HPRM-002: hk-matrix-*)
+  - Evidence: PSPAutotests tests/gpu/ge/get.expected (49ed32cd5890d3817d18d253fa7ea95b7faa8279, recorded on a PSP): the values of all 12 matrices after more data words than each holds, and 0x80000102 for types -1 and 12
+  - Evidence: tests/native/hle_thread_selftest.c:test_ge_get_matrix
 - **`h_GeListDeQueue`** (`sceGe`): `sceGeListDeQueue` (0x5fb86ab0)
   - Limitation: a stalled list returns BUSY (0x80000021) and stays queued (PSP-GE-CONTROL-001), and so does a completed list until a sceGeDrawSync(0) frees it; an unknown id is 0x80000100 (PSP-GE-SYNC-001, measured); a queued list that has not started is removed and its waiters released, and a freed slot is 0x80000100, following uofw src/kd/ge/ge.c (unmeasured)
   - Evidence: tests/native/hle_thread_selftest.c:test_ge_break_continue
@@ -897,6 +902,16 @@ Semantic handler census: **660** handlers across **30** API families, covering *
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-STDIO-001: stdio-handles, stdio-write-stdout, stdio-close-stdout)
   - Evidence: tests/native/hle_thread_selftest.c:test_std_handles_measured
   - Evidence: tests/native/hle_thread_selftest.c:test_std_handles_unmeasured_are_named
+- **`h_KernelUtilsMt19937Init`** (`sceKernel`): `sceKernelUtilsMt19937Init` (0xe860e75e)
+  - Limitation: the answer to a context that cannot be written is not measured
+  - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-HPRM-002: hk-random-*)
+  - Evidence: PSPAutotests tests/hash/mt19937ctx.expected (49ed32cd5890d3817d18d253fa7ea95b7faa8279, recorded on a PSP): the 2500-byte context, its count and its already advanced words
+  - Evidence: tests/native/hle_thread_selftest.c:test_utils_mt19937
+- **`h_KernelUtilsMt19937UInt`** (`sceKernel`): `sceKernelUtilsMt19937UInt` (0x06fb8a63)
+  - Limitation: which word a draw changes, the count after the 624th draw and a count of 624 or more are not measured; a context that cannot be written stops by name
+  - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-HPRM-002: hk-random-*)
+  - Evidence: PSPAutotests tests/hash/mt19937ctx.expected (49ed32cd5890d3817d18d253fa7ea95b7faa8279, recorded on a PSP): eight numbers for each of two seeds, two contexts interleaved and a copied one
+  - Evidence: tests/native/hle_thread_selftest.c:test_utils_mt19937
 - **`h_LockLwMutex`** (`sceKernel`): `_sceKernelLockLwMutex` (0x7cff8cf3), `sceKernelLockLwMutex` (0xbea46419)
   - Limitation: uncontended and recursive acquisition, blocking until the owner's hand-off, the self-held non-recursive refusal and the timeout code follow the recorded cells; invalid workareas, a count of 0 or below, an unwritable timeout pointer, callback delivery during the wait, interrupt context and several-waiter ordering are not measured (#341)
   - Evidence: docs/HARDWARE_ORACLE.md (Kernel-object semantics, PSP-B1-01 and PSP-B2-01 LwMutex cells: an owner's unlock hands ownership directly to the waiter; a self-held non-recursive timed Lock fails immediately with 0x800201CF)
@@ -933,9 +948,10 @@ Semantic handler census: **660** handlers across **30** API families, covering *
   - Limitation: the result codes are reproduced; the lock count has no PSP-visible effect here because suspend is not modelled (#341)
   - Evidence: PSPAutotests tests/power/power.expected (Lock(0) 0; Lock(1) 0x80000107)
   - Evidence: tests/native/hle_thread_selftest.c:test_td24d_hle_batch
-- **`h_PowerTick`** (`sceKernel`): `sceKernelPowerTick` (0x090ccb3f)
-  - Limitation: only type -1 is measured; the idle timer a tick resets is not modelled (#341)
+- **`h_PowerTick`** (`sceKernel`): `sceKernelPowerTick` (0x090ccb3f), `scePowerTick` (0xefd3c963)
+  - Limitation: serves sceKernelPowerTick and scePowerTick; type -1 is measured on the first, types 0, 1, 2 and 6 on the second; the idle timer a tick resets is not modelled (#341)
   - Evidence: PSPAutotests tests/power/power.expected (Tick(-1) 0)
+  - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-HPRM-002: hk-power-tick)
   - Evidence: tests/native/hle_thread_selftest.c:test_td24d_hle_batch
 - **`h_PowerUnlock`** (`sceKernel`): `sceKernelPowerUnlock` (0x3aee7261)
   - Limitation: Unlock(0) is measured; the 0x80000107 answer for another type is not (#341)
