@@ -14445,6 +14445,18 @@ bool player_app_open_save_folder_path(const PlayerApp *app, int game_index, char
             return false;
         }
         if (nk_platform_dir_exists(out)) return true;
+        /* The record says the stick is ready, but its folder is gone (moved or renamed). A new
+           empty one here would let the next Play start without the saves, so this refuses as
+           Play does (ERROR_SAVES_LAYOUT_DAMAGED_MESSAGE). */
+        if (!nk_platform_dir_exists(paths.stick)) {
+            player_saves_error(error, error_size,
+                               "%s: Nakagawa couldn't verify the shared Memory Stick or its save "
+                               "record. Leave your save folders in place and use Copy details for "
+                               "help. The save folder was not opened.",
+                               nk_memstick_layout_result_code(NK_MEMSTICK_LAYOUT_DAMAGED));
+            out[0] = '\0';
+            return false;
+        }
         /* Making the folder is a write on the stick: it holds the lock. */
         bool io = false;
         if (!player_stick_take_lock(&paths, &lock, &io)) {
