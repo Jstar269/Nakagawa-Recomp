@@ -1995,7 +1995,7 @@ static uint32_t s_synth_libfont_stop_calls;
 static void synth_libfont_module_start(CpuState *s) {
     s_synth_libfont_start_calls++;
     MEM_W32(SYNTH_LIBFONT_READY_WORD, 1u);
-    s->r[2] = 0x55u;
+    s->r[2] = 0u;   /* any other value would unload it (startresult.expected) */
 }
 
 static void synth_libfont_export(CpuState *s) {
@@ -2005,7 +2005,7 @@ static void synth_libfont_export(CpuState *s) {
 
 static void synth_libfont_module_stop(CpuState *s) {
     s_synth_libfont_stop_calls++;
-    s->r[2] = 0x66u;
+    s->r[2] = 0u;
 }
 
 /* Declared here because the module gate checks below assert on the runtime's own stderr. */
@@ -2165,7 +2165,7 @@ static void test_synthetic_libfont_startup(const char *name, const char *guest_p
     expect(startup_ready,
            "guest module_start writes the readiness word exactly once");
     if (startup_ready) {
-        expect(MEM_R32(0x089060c0u) == 0x55u,
+        expect(MEM_R32(0x089060c0u) == 0u,
                "libfont StartModule returns the guest module_start status");
         expect(sr_hle_test_started_export(SYNTH_LIBFONT_EXPORT_NID) ==
                    base + SYNTH_LIBFONT_EXPORT_OFF,
@@ -2197,7 +2197,7 @@ static void test_synthetic_libfont_startup(const char *name, const char *guest_p
         cpu.r[7] = status_addr;
         MEM_W32(status_addr, 0xFFFFFFFFu);
         expect(sr_hle_test_stop_module(&cpu) == 0u &&
-                   s_synth_libfont_stop_calls == 1u && MEM_R32(status_addr) == 0x66u,
+                   s_synth_libfont_stop_calls == 1u && MEM_R32(status_addr) == 0u,
                "libfont StopModule runs the translated module_stop and reports its status");
         expect(sr_hle_test_started_export(SYNTH_LIBFONT_EXPORT_NID) == export_at,
                "a stopped libfont keeps its export linked until unload");
@@ -2438,7 +2438,6 @@ enum {
 };
 #define RT_EXPORT_NID 0x704C0DE1u
 #define RT_START_MARK 0x5157A27Du
-#define RT_STOP_STATUS 0x0000570Bu
 #define RT_PATH_ADDR 0x08906000u
 #define RT_ARG_ADDR 0x08906080u
 #define RT_STATUS_ADDR 0x089060C0u
@@ -2453,6 +2452,16 @@ static unsigned s_rt_start_calls, s_rt_stop_calls;
 static uint32_t s_rt_start_gp, s_rt_start_a0, s_rt_start_a1;
 static uint32_t s_rt_start_words[2];
 
+/* What the module does when a thread runs its RT_QUERY body with a call set: one of the two
+ * self-unload calls, made from the module's own code. The call is taken once. */
+static struct {
+    uint32_t nid, args[4], result, uid_seen;
+    int returned, sibling;   /* sibling: another thread of the module is left ready */
+    uint32_t sibling_uid;
+} s_rt_self;
+static uint32_t s_rt_start_result;
+static uint32_t rt_guest_thread(CpuState *s, uint32_t entry, uint32_t priority);
+
 static void rt_alpha_start(CpuState *s) {
     s_rt_start_calls++;
     s_rt_start_gp = s->r[28];
@@ -2461,17 +2470,31 @@ static void rt_alpha_start(CpuState *s) {
     for (unsigned i = 0; i < 2u; i++)
         s_rt_start_words[i] = s->r[5] && s->r[4] >= (i + 1u) * 4u ? MEM_R32(s->r[5] + i * 4u) : 0u;
     MEM_W32(s_rt_alpha_base + RT_BSS_MARK, RT_START_MARK);
-    s->r[2] = 0u;
+    if (s_rt_self.sibling)
+        s_rt_self.sibling_uid = rt_guest_thread(s, s_rt_alpha_base + RT_QUERY, 0x40u);
+    s->r[2] = s_rt_start_result;
 }
 
 static int s_rt_stop_priority;
+static uint32_t s_rt_stop_result;
 static void rt_alpha_stop(CpuState *s) {
     s_rt_stop_calls++;
     s_rt_stop_priority = sched_current_priority();
-    s->r[2] = RT_STOP_STATUS;
+    s->r[2] = s_rt_stop_result;
 }
 
 static void rt_alpha_query(CpuState *s) {
+    if (s_rt_self.nid) {
+        const uint32_t nid = s_rt_self.nid;
+        s_rt_self.nid = 0u;
+        for (unsigned i = 0; i < 4u; i++) s->r[4u + i] = s_rt_self.args[i];
+        s->r[8] = 0u;
+        s->r[31] = s_rt_alpha_base + RT_QUERY + 8u;
+        s_rt_self.result = sr_syscall(s, nid);
+        s_rt_self.returned = 1;
+        s->r[2] = 0x777u;
+        return;
+    }
     s->r[2] = s->r[4] + MEM_R32(s_rt_alpha_base + RT_BSS_MARK);
 }
 
@@ -2907,6 +2930,222 @@ static uint32_t rt_stop_with_option(uint32_t uid, uint32_t option) {
     cpu.r[7] = RT_STATUS_ADDR;
     cpu.r[8] = option;
     return sr_hle_test_stop_module(&cpu);
+}
+
+/* Creates and starts a guest thread from the current one; returns its UID. */
+static uint32_t rt_guest_thread(CpuState *s, uint32_t entry, uint32_t priority) {
+    title_hle_write_cstr(RT_PATH_ADDR, "worker");
+    s->r[4] = RT_PATH_ADDR; s->r[5] = entry; s->r[6] = priority; s->r[7] = 0x1000u;
+    s->r[8] = 0u; s->r[9] = 0u;
+    const uint32_t uid = sr_syscall(s, 0x446d8de6u);   /* sceKernelCreateThread */
+    s->r[4] = uid; s->r[5] = 0u; s->r[6] = 0u;
+    return sr_syscall(s, 0xf475845du) == 0u ? uid : 0u;   /* sceKernelStartThread */
+}
+
+/* The main program of selfunload.c: it starts a worker in the module's code, or in the main
+ * program's own, joins it and asks whether the module is still there. */
+#define RT_MAIN_ENTRY 0x08907000u
+#define RT_MAIN_WORKER 0x08907040u
+#define RT_MAIN_RA (FIXTURE_LOW_RAM(0x00400000u) - 0x100u)
+static uint32_t s_rt_main_wait;
+
+/* The main program calls sceKernelStopUnloadSelfModuleWithStatus while its pc still shows the
+ * module its last slice ended in. */
+static void rt_main_worker(CpuState *s) {
+    s->pc = s_rt_alpha_base + RT_QUERY;
+    s->r[31] = RT_MAIN_RA;
+    for (unsigned i = 0; i < 4u; i++) s->r[4u + i] = s_rt_self.args[i];
+    s->r[8] = 0u;
+    s_rt_self.nid = 0u;
+    s_rt_self.result = sr_syscall(s, 0x8f2df740u);
+    s_rt_self.returned = 1;
+    s->r[2] = 0x777u;
+}
+
+static uint32_t rt_join(uint32_t thread) {
+    CpuState cpu;
+    memset(&cpu, 0, sizeof(cpu));
+    cpu.r[4] = thread;
+    return sr_syscall(&cpu, 0x278c0df5u);   /* sceKernelWaitThreadEnd */
+}
+
+static uint32_t rt_total_free(void) {
+    CpuState cpu;
+    memset(&cpu, 0, sizeof(cpu));
+    return sr_syscall(&cpu, 0xf919f628u);   /* sceKernelTotalFreeMemSize */
+}
+
+/* Runs on the main program's thread: the worker at `entry` makes the call. */
+static void rt_self_run(uint32_t entry, uint32_t nid, uint32_t status, uint32_t status_ptr) {
+    CpuState cpu;
+    s_rt_self.nid = nid;
+    s_rt_self.args[0] = status;
+    s_rt_self.args[1] = 4u;
+    s_rt_self.args[2] = RT_ARG_ADDR;
+    s_rt_self.args[3] = status_ptr;
+    s_rt_self.result = 0xFFFFFFFFu;
+    s_rt_self.returned = 0;
+    memset(&cpu, 0, sizeof(cpu));
+    if (s_rt_self.sibling)
+        s_rt_self.sibling_uid = rt_guest_thread(&cpu, s_rt_alpha_base + RT_QUERY, 0x40u);
+    /* Weaker than this thread, so the join below waits before the worker makes its call: the call
+     * deletes the worker, and a later join would find no thread. */
+    const uint32_t worker = rt_guest_thread(&cpu, entry, 0x28u);
+    s_rt_main_wait = rt_join(worker);
+    cpu.r[4] = s_rt_alpha_base + RT_QUERY;
+    s_rt_self.uid_seen = sr_syscall(&cpu, 0xd8b73127u);   /* sceKernelGetModuleIdByAddress */
+}
+
+/* A module's own start result and its self-unload, on a module the guest allocator placed.
+ * pspautotests tests/modules/selfunload/selfunload.expected: the caller is module code on a thread
+ * the main program created and joins.
+ * MUTANT: end the thread with module_stop's result -- the 0x1234 and -1 joins fail. MUTANT: unload
+ *   although module_stop returned 1 or 2 -- the module is gone. MUTANT: end only the calling thread
+ *   in sceKernelStopUnloadSelfModuleWithStatus -- the module stays and memory runs down. MUTANT:
+ *   take the caller's module from pc before $ra -- the main program's call unloads the module. */
+static const char *s_rt_self_guest_path;
+static int s_rt_main_done;
+static void rt_self_unload_main(CpuState *main_cpu) {
+    const char *alpha_guest = s_rt_self_guest_path;
+    enum { SELF_STOP = 0xd675ebb8u, SELF_STATUS = 0x8f2df740u, GONE = 0x8002012eu };
+    extern char s_loadexec_program_path[256];
+    static const struct {
+        uint32_t nid, status, stop_result, wait, result, stop_status;
+        int gone;
+        const char *what;
+    } cases[] = {
+        {SELF_STOP, 0x1234u, 0u, 0x1234u, 0u, 0xFFFFFFFFu, 1, "SelfStopUnloadModule, stop 0"},
+        {SELF_STOP, 0x1234u, 1u, 0x777u, 0x80020136u, 0xFFFFFFFFu, 0, "SelfStopUnloadModule, stop 1"},
+        {SELF_STOP, 0x1234u, 2u, 0x777u, 0x80020138u, 0xFFFFFFFFu, 0, "SelfStopUnloadModule, stop 2"},
+        {SELF_STOP, 0xFFFFFFFFu, 0u, 0x800200d2u, 0u, 0xFFFFFFFFu, 1, "SelfStopUnloadModule, status -1"},
+        {SELF_STATUS, 0x1234u, 0u, 0x1234u, 0u, 0u, 1, "StopUnloadSelfModuleWithStatus, stop 0"},
+        {SELF_STATUS, 0x1234u, 2u, 0x777u, 0x80020138u, 2u, 0, "StopUnloadSelfModuleWithStatus, stop 2"},
+    };
+    char msg[160];
+    memset(&s_rt_self, 0, sizeof(s_rt_self));
+    MEM_W32(RT_ARG_ADDR, 0x5678u);
+    s_rt_start_result = 0u;
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        const uint32_t uid = rt_load(alpha_guest, 0u);
+        s_rt_stop_result = 0u;
+        snprintf(msg, sizeof(msg), "self unload: %s: the module starts", cases[i].what);
+        expect(rt_lifecycle(sr_hle_test_start_module, uid, 0u, 0u, 0u) == uid, msg);
+        s_rt_stop_result = cases[i].stop_result;
+        const unsigned stops = s_rt_stop_calls;
+        MEM_W32(RT_STATUS_ADDR, 0xFFFFFFFFu);
+        rt_self_run(s_rt_alpha_base + RT_QUERY, cases[i].nid, cases[i].status, RT_STATUS_ADDR);
+        snprintf(msg, sizeof(msg), "self unload: %s: the joined status is the recorded one", cases[i].what);
+        expect(s_rt_main_wait == cases[i].wait, msg);
+        snprintf(msg, sizeof(msg), "self unload: %s: the call returns only when the module stays", cases[i].what);
+        expect(s_rt_self.returned == !cases[i].gone &&
+                   (cases[i].gone || s_rt_self.result == cases[i].result), msg);
+        snprintf(msg, sizeof(msg), "self unload: %s: module_stop ran once and its status is written", cases[i].what);
+        expect(s_rt_stop_calls == stops + 1u && MEM_R32(RT_STATUS_ADDR) == cases[i].stop_status, msg);
+        snprintf(msg, sizeof(msg), "self unload: %s: the module is gone or still loaded", cases[i].what);
+        expect(s_rt_self.uid_seen == (cases[i].gone ? (uint32_t)GONE : uid) &&
+                   sr_module_code_is_bound(&s_rt_alpha_code, NULL) == !cases[i].gone &&
+                   sr_hle_test_image_count() == (cases[i].gone ? 0u : 1u) &&
+                   sr_hle_test_started_export(RT_EXPORT_NID) ==
+                       (cases[i].gone ? 0u : s_rt_alpha_base + RT_QUERY), msg);
+        s_rt_stop_result = 0u;
+        if (!cases[i].gone)
+            expect(rt_lifecycle(sr_hle_test_stop_module, uid, 0u, 0u, 0u) == 0u &&
+                       rt_lifecycle(sr_hle_test_unload_module, uid, 0u, 0u, 0u) < 0x80000000u,
+                   "self unload: a module that stayed stops and unloads afterwards");
+    }
+
+    /* "StopUnloadSelfModule, kernel status pointer" (the same check, uOFW start-stopModule.c):
+     * refused before module_stop runs. Then the main program's own call: only its thread ends. */
+    uint32_t uid = rt_load(alpha_guest, 0u);
+    expect(rt_lifecycle(sr_hle_test_start_module, uid, 0u, 0u, 0u) == uid,
+           "self unload: the module starts for the main program's cases");
+    unsigned stops = s_rt_stop_calls;
+    rt_self_run(s_rt_alpha_base + RT_QUERY, SELF_STATUS, 0x1234u, 0x88000000u);
+    expect(s_rt_self.returned && s_rt_self.result == 0x800200d3u && s_rt_main_wait == 0x777u &&
+               s_rt_stop_calls == stops && s_rt_self.uid_seen == uid,
+           "self unload: a status pointer in the kernel segment answers 0x800200d3 and stops nothing");
+    s_fixture_loaded_base = RT_MAIN_RA & ~0xFFFu;
+    rt_self_run(RT_MAIN_WORKER, SELF_STATUS, 0x1234u, RT_STATUS_ADDR);
+    s_fixture_loaded_base = UINT32_MAX;
+    expect(!s_rt_self.returned && s_rt_main_wait == 0x1234u &&
+               s_rt_stop_calls == stops && s_rt_self.uid_seen == uid,
+           "self unload: the main program's call ends its own thread only; its other thread and "
+           "the module it was in last go on");
+    snprintf(s_loadexec_program_path, sizeof(s_loadexec_program_path), "%s", alpha_guest);
+    rt_self_run(s_rt_alpha_base + RT_QUERY, SELF_STATUS, 0x1234u, RT_STATUS_ADDR);
+    s_loadexec_program_path[0] = '\0';
+    expect(!s_rt_self.returned && s_rt_main_wait == 0x1234u &&
+               s_rt_stop_calls == stops && s_rt_self.uid_seen == uid,
+           "self unload: a program sceKernelLoadExec booted is the main program too");
+
+    /* Another thread of the module that can still run: the module stops and stays in memory, by
+     * name, until an unload finds the thread gone. */
+    s_rt_self.sibling = 1;
+    rt_capture_begin();
+    rt_self_run(s_rt_alpha_base + RT_QUERY, SELF_STATUS, 0x1234u, RT_STATUS_ADDR);
+    const char *out = rt_capture_end();
+    s_rt_self.sibling = 0;
+    expect(!s_rt_self.returned && s_rt_main_wait == 0x1234u && s_rt_self.uid_seen == uid &&
+               strstr(out, "PRX_SELFSTOP_UNLOAD_DEFERRED_SYNTHETIC") != NULL,
+           "self unload: a ready thread in the image keeps the stopped module in memory, by name");
+    rt_join(s_rt_self.sibling_uid);
+    expect(rt_lifecycle(sr_hle_test_unload_module, uid, 0u, 0u, 0u) < 0x80000000u &&
+               sr_hle_test_image_count() == 0u,
+           "self unload: that module unloads once its thread has ended");
+
+    uid = rt_load(alpha_guest, 0u);
+    s_rt_self.sibling = 1;
+    s_rt_start_result = 1u;
+    rt_capture_begin();
+    const uint32_t started = rt_lifecycle(sr_hle_test_start_module, uid, 0u, 0u, 0u);
+    out = rt_capture_end();
+    s_rt_self.sibling = 0;
+    expect(started == 0u && strstr(out, "PRX_MODULE_START_UNLOAD_ACTIVE_THREAD_SYNTHETIC") != NULL &&
+               sr_hle_test_image_count() == 1u,
+           "self unload: a module_start that returns 1 with a ready thread left keeps the image, by "
+           "name");
+    rt_join(s_rt_self.sibling_uid);
+    expect(rt_lifecycle(sr_hle_test_unload_module, uid, 0u, 0u, 0u) < 0x80000000u &&
+               sr_hle_test_image_count() == 0u,
+           "self unload: that module, too, unloads once its thread has ended");
+
+    /* The same helper again and again, each time gone by itself: the free memory stays the same,
+     * and so does the address it is placed at. */
+    int rounds = 0;
+    uint32_t free_before = 0u, base_before = 0u;
+    static const uint32_t start_results[5] = {1u, 2u, 0xFFFFFFFFu, 0u, 0u};
+    static const uint32_t start_answers[3] = {0u, 2u, 0x800200d2u};
+    for (int i = 0; i < 200; i++) {
+        const int form = i % 5;
+        const uint32_t before = rt_total_free();
+        uid = rt_load(alpha_guest, 0u);
+        if ((uid & 0x80000000u) != 0u) break;
+        if (i == 0) { free_before = before; base_before = s_rt_alpha_base; }
+        if (before != free_before || s_rt_alpha_base != base_before) break;
+        s_rt_start_result = start_results[form];
+        const uint32_t rc = rt_lifecycle(sr_hle_test_start_module, uid, 0u, 0u, 0u);
+        if (rc != (form < 3 ? start_answers[form] : uid)) break;
+        if (form >= 3)
+            rt_self_run(s_rt_alpha_base + RT_QUERY, form == 3 ? SELF_STOP : SELF_STATUS, 0u, 0u);
+        if (sr_hle_test_image_count() != 0u || sr_hle_test_module_count() != 0u ||
+            sr_hle_resolve_late_import(RT_EXPORT_NID) != 0u) break;
+        rounds++;
+    }
+    s_rt_start_result = 0u;
+    expect(rounds == 200 && rt_total_free() == free_before,
+           "self unload: 200 rounds of load, start and self-unload leave the free memory as it was");
+    s_rt_main_done = 1;
+    main_cpu->r[2] = 0u;
+}
+
+static void rt_self_unload_cases(const char *alpha_guest) {
+    sr_test_register_guest_fn(RT_MAIN_ENTRY, rt_self_unload_main);
+    sr_test_register_guest_fn(RT_MAIN_WORKER, rt_main_worker);
+    s_rt_self_guest_path = alpha_guest;
+    s_rt_main_done = 0;
+    sched_run(RT_MAIN_ENTRY, 0u, 0u);
+    expect(s_rt_main_done, "self unload: the main program's thread runs every case to its end");
 }
 
 /* A started module that exports a NID host HLE also serves takes that NID over, and only
@@ -3538,10 +3777,10 @@ static void test_runtime_placed_modules(void) {
            "runtime placement: an unreadable stop option is refused");
 
     /* Stop, then unload: the image, its exports, its dispatch and its memory go. */
-    MEM_W32(RT_STATUS_ADDR, 0u);
+    MEM_W32(RT_STATUS_ADDR, 0xFFFFFFFFu);
     rt_write_stop_option(20u, 2u, 0x30u, 0x00004000u);
     expect(rt_stop_with_option(uid, RT_STOP_OPTION_ADDR) == 0u &&
-               s_rt_stop_calls == 1u && MEM_R32(RT_STATUS_ADDR) == RT_STOP_STATUS &&
+               s_rt_stop_calls == 1u && MEM_R32(RT_STATUS_ADDR) == 0u &&
                s_rt_stop_priority == 0x30,
            "runtime placement: StopModule runs module_stop at the option's priority and "
            "reports its status");
@@ -3572,6 +3811,7 @@ static void test_runtime_placed_modules(void) {
                rt_lifecycle(sr_hle_test_stop_module, uid, 0u, 0u, 0u) == 0u &&
                rt_lifecycle(sr_hle_test_unload_module, uid, 0u, 0u, 0u) == 0u,
            "runtime placement: the reloaded module runs a full lifecycle");
+    rt_self_unload_cases(alpha_guest);
 
     /* The load option: user partition, Low placement; anything else is named. */
     MEM_W32(RT_OPTION_ADDR + 0u, 20u);
@@ -71443,6 +71683,9 @@ static void test_exit_game_ignores_argument_registers(const char *self) {
 #define SYNTH_MOD_STOP        0x089a0040u
 #define SYNTH_MOD_STATUS_ADDR 0x089a0100u
 
+/* What the synthetic module_start and module_stop return: 0 keeps, or stops, the module. */
+static uint32_t s_synth_start_result = 0;
+static uint32_t s_synth_stop_result = 0;
 static uint32_t s_synth_start_calls = 0;
 static uint32_t s_synth_start_a0 = 0;
 static uint32_t s_synth_start_a1 = 0;
@@ -71465,7 +71708,7 @@ static void synth_module_start_fn(CpuState *s) {
     for (unsigned i = 0; i < 3u; i++)
         s_synth_start_arg_words[i] = s->r[5] && s->r[4] >= (i + 1u) * 4u
                                    ? MEM_R32(s->r[5] + i * 4u) : 0u;
-    s->r[2] = 0x42u;
+    s->r[2] = s_synth_start_result;
 }
 
 static uint32_t s_synth_stop_calls = 0;
@@ -71482,7 +71725,7 @@ static void synth_module_stop_fn(CpuState *s) {
     for (unsigned i = 0; i < 3u; i++)
         s_synth_stop_arg_words[i] = s->r[5] && s->r[4] >= (i + 1u) * 4u
                                   ? MEM_R32(s->r[5] + i * 4u) : 0u;
-    s->r[2] = 0x84u;
+    s->r[2] = s_synth_stop_result;
 }
 
 static void test_real_module_start_lifecycle(void) {
@@ -71616,7 +71859,7 @@ static void test_real_module_start_lifecycle(void) {
                "gate on: the module_start thread is deleted once module_start returns "
                "(PSP-MODULE-START-001)");
     }
-    expect(MEM_R32(SYNTH_MOD_STATUS_ADDR) == 0x42u,
+    expect(MEM_R32(SYNTH_MOD_STATUS_ADDR) == 0u,
            "gate on: module_start return status written to status pointer");
 
     memset(&cpu, 0, sizeof(cpu));
@@ -71656,7 +71899,7 @@ static void test_real_module_start_lifecycle(void) {
            "gate on: module_stop runs on a guest thread with a copied argp block");
     expect(s_synth_stop_gp == 0x0aabbccdu,
            "gate on: module_stop thread runs with the module's $gp");
-    expect(MEM_R32(SYNTH_MOD_STATUS_ADDR) == 0x84u,
+    expect(MEM_R32(SYNTH_MOD_STATUS_ADDR) == 0u,
            "gate on: module_stop return status written to status pointer");
 
     /* Unload the stopped module */
@@ -71746,6 +71989,115 @@ static void test_real_module_start_lifecycle(void) {
            "from PSP-HLE-MODULE-NOSTART-001; hardware-unmeasured with a module_start)");
 
     /* Clean up */
+    hle_test_setenv("SR_REAL_MODULE_START", "0");
+    sr_test_guest_fn_reset();
+    sr_hle_test_module_reset();
+}
+
+static uint32_t module_call(uint32_t nid, uint32_t uid) {
+    CpuState cpu;
+    memset(&cpu, 0, sizeof(cpu));
+    cpu.r[4] = uid;
+    cpu.r[7] = SYNTH_MOD_STATUS_ADDR;
+    MEM_W32(SYNTH_MOD_STATUS_ADDR, 0x12345678u);
+    return sr_syscall(&cpu, nid);
+}
+
+/* module_start of a second module, during which the first is stopped and unloaded. */
+#define SYNTH_MOD_START_UNLOADS 0x089a0050u
+static uint32_t s_synth_unload_uid, s_synth_unload_rc;
+static void synth_module_start_unloads_fn(CpuState *s) {
+    s->r[4] = s_synth_unload_uid; s->r[5] = s->r[6] = s->r[7] = s->r[8] = 0u;
+    s_synth_unload_rc = sr_syscall(s, 0xd1ff982au);
+    s->r[4] = s_synth_unload_uid;
+    s_synth_unload_rc |= sr_syscall(s, 0x2e0911aau) & 0x80000000u;
+    s->r[2] = 0u;
+}
+
+/* What sceKernelStartModule and sceKernelStopModule do with the value module_start and
+ * module_stop return: every row of pspautotests tests/modules/startresult/startresult.expected.
+ * MUTANT: answer the UID for a nonzero start -- the rows 1, 2 and negative fail. MUTANT: run
+ *   module_stop before that unload -- its call count changes. MUTANT: count a nonzero stop as
+ *   stopped -- the unload succeeds and the second stop is refused. MUTANT: restart a stopped
+ *   module -- "start after stop" fails. MUTANT: keep the record pointer across the start -- the
+ *   module whose start unloaded another is not found started. */
+static void test_module_start_stop_results(void) {
+    enum { START = 0x50f0c1ecu, STOP = 0xd1ff982au, UNLOAD = 0x2e0911aau };
+    static const struct { uint32_t returned, answer, status; } rows[] = {
+        {1u, 0u, 1u}, {2u, 2u, 2u}, {0xFFFFFFFFu, 0x800200d2u, 0x800200d2u},
+        {0x80001234u, 0x800200d2u, 0x800200d2u},
+    };
+    char msg[160];
+    reset_fixture();
+    sr_hle_init();
+    sr_test_guest_fn_reset();
+    sr_hle_test_module_reset();
+    hle_test_setenv("SR_REAL_MODULE_START", "1");
+    sr_test_register_guest_fn(SYNTH_MOD_START, synth_module_start_fn);
+    sr_test_register_guest_fn(SYNTH_MOD_STOP, synth_module_stop_fn);
+    sr_test_register_guest_fn(SYNTH_MOD_START_UNLOADS, synth_module_start_unloads_fn);
+    s_synth_start_calls = s_synth_stop_calls = 0u;
+
+    for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
+        uint32_t uid = sr_hle_test_register_module("startresult.prx", SYNTH_MOD_START, SYNTH_MOD_STOP);
+        const uint32_t starts = s_synth_start_calls, stops = s_synth_stop_calls;
+        s_synth_start_result = rows[i].returned;
+        uint32_t rc = module_call(START, uid);
+        snprintf(msg, sizeof(msg), "module_start returns %08x: the start answers %08x and unloads the module",
+                 rows[i].returned, rows[i].answer);
+        expect(rc == rows[i].answer && MEM_R32(SYNTH_MOD_STATUS_ADDR) == rows[i].status &&
+                   s_synth_start_calls == starts + 1u && s_synth_stop_calls == stops &&
+                   sr_hle_test_module_count() == 0u, msg);
+        rc = module_call(STOP, uid);
+        expect(rc == SCE_ERROR_MODULE_BAD_ID && MEM_R32(SYNTH_MOD_STATUS_ADDR) == 0x12345678u &&
+                   module_call(UNLOAD, uid) == SCE_ERROR_MODULE_BAD_ID && s_synth_stop_calls == stops,
+               "start result: a later stop and unload find no module and run nothing");
+
+        s_synth_start_result = 0u;
+        uid = sr_hle_test_register_module("stopresult.prx", SYNTH_MOD_START, SYNTH_MOD_STOP);
+        expect(module_call(START, uid) == uid && MEM_R32(SYNTH_MOD_STATUS_ADDR) == 0u,
+               "module_start returns 0: the start answers the UID and writes status 0");
+        s_synth_stop_result = rows[i].returned;
+        rc = module_call(STOP, uid);
+        const uint32_t stop_answer = rows[i].returned == 1u ? 0x80020136u : rows[i].answer;
+        snprintf(msg, sizeof(msg), "module_stop returns %08x: the stop answers %08x",
+                 rows[i].returned, stop_answer);
+        expect(rc == stop_answer && MEM_R32(SYNTH_MOD_STATUS_ADDR) == rows[i].status &&
+                   s_synth_stop_calls == stops + 1u, msg);
+        expect(module_call(UNLOAD, uid) == 0x80020138u,
+               "stop result: the module keeps running, so an unload is refused");
+        s_synth_stop_result = 0u;
+        expect(module_call(STOP, uid) == 0u && MEM_R32(SYNTH_MOD_STATUS_ADDR) == 0u &&
+                   s_synth_stop_calls == stops + 2u,
+               "stop result: a second stop that returns 0 stops it");
+        rc = module_call(START, uid);
+        expect(rc == 0x80020001u && MEM_R32(SYNTH_MOD_STATUS_ADDR) == 0x12345678u &&
+                   s_synth_start_calls == starts + 2u,
+               "start after stop: refused with 0x80020001, no module_start and no status");
+        expect((module_call(UNLOAD, uid) & 0x80000000u) == 0u && sr_hle_test_module_count() == 0u,
+               "start after stop: the stopped module still unloads");
+    }
+
+    /* A start the host skipped returned no value: the module stays, whatever its code would say. */
+    hle_test_setenv("SR_REAL_MODULE_START", "0");
+    s_synth_start_result = 1u;
+    uint32_t starts = s_synth_start_calls;
+    uint32_t skipped = sr_hle_test_register_module("skipped.prx", SYNTH_MOD_START, SYNTH_MOD_STOP);
+    expect(module_call(START, skipped) == skipped && s_synth_start_calls == starts &&
+               sr_hle_test_module_count() == 1u && module_call(START, skipped) == skipped,
+           "start result: a host-skipped module_start unloads nothing and can be asked again");
+    s_synth_start_result = 0u;
+    hle_test_setenv("SR_REAL_MODULE_START", "1");
+    sr_hle_test_module_reset();
+
+    s_synth_unload_uid = sr_hle_test_register_module("first.prx", SYNTH_MOD_START, SYNTH_MOD_STOP);
+    expect(module_call(START, s_synth_unload_uid) == s_synth_unload_uid, "record move: the first module starts");
+    uint32_t second = sr_hle_test_register_module("second.prx", SYNTH_MOD_START_UNLOADS, SYNTH_MOD_STOP);
+    const uint32_t rc = module_call(START, second);
+    expect(rc == second && s_synth_unload_rc == 0u && sr_hle_test_module_count() == 1u &&
+               module_call(STOP, second) == 0u && (module_call(UNLOAD, second) & 0x80000000u) == 0u,
+           "record move: a module whose module_start unloads an older one is itself started");
+
     hle_test_setenv("SR_REAL_MODULE_START", "0");
     sr_test_guest_fn_reset();
     sr_hle_test_module_reset();
@@ -71928,7 +72280,8 @@ static void test_module_stop_join_failure_keeps_stop_single(void) {
            "stop join: module_stop runs once although the caller's join was released");
 
     /* A module_stop thread that ended with status NOT_DORMANT (0x800201A4) has ended: its
-     * status is a value like any other, not a sign that the stop thread still runs.
+     * status is a negative result like any other (startresult.expected: 0x800200D2, and the
+     * module keeps running), not a sign that the stop thread still runs.
      * MUTANT: compare the exit status with NOT_DORMANT again -- the stop is reported as
      *   interrupted, the module stays STOPPING and the second StopModule answers
      *   ALREADY_STOPPING. */
@@ -71941,8 +72294,9 @@ static void test_module_stop_join_failure_keeps_stop_single(void) {
     s_stopjoin_dispatch = 0;
     s_stopjoin_rc[0] = s_stopjoin_rc[1] = 0xFFFFFFFFu;
     sched_run(STOPJOIN_CALLER_ENTRY, 0u, 0u);
-    expect(s_stopjoin_rc[0] == 0u && s_stopjoin_rc[1] == SCE_KERNEL_ERROR_ALREADY_STOPPED,
-           "stop join: a module_stop thread ending with status 0x800201A4 stops the module once");
+    expect(s_stopjoin_rc[0] == 0x800200d2u && s_stopjoin_rc[1] == 0x800200d2u,
+           "stop join: a module_stop thread ending with status 0x800201A4 has ended, and the "
+           "module can be stopped again");
 
     hle_test_setenv("SR_REAL_MODULE_START", "0");
     sr_test_guest_fn_reset();
@@ -72078,8 +72432,7 @@ static void test_module_start_thread_join_boundaries(void) {
     MEM_W32(SYNTH_MOD_STATUS_ADDR, 0xdeadbeefu);
     sched_run(STARTJOIN_CALLER_ENTRY, 0u, 0u);
     expect(s_startjoin_caller_done == 1 && s_startjoin_exit_calls == 1u &&
-               s_startjoin_rc[0] == s_startjoin_uid &&
-               s_startjoin_rc[1] == SCE_KERNEL_ERROR_ALREADY_STARTED,
+               s_startjoin_rc[0] == 0x55u && s_startjoin_rc[1] == SCE_ERROR_MODULE_BAD_ID,
            "start join: a module_start that calls sceKernelExitThread ends its own thread, "
            "not the caller's");
     expect(MEM_R32(SYNTH_MOD_STATUS_ADDR) == 0x55u,
@@ -72093,11 +72446,10 @@ static void test_module_start_thread_join_boundaries(void) {
     MEM_W32(SYNTH_MOD_STATUS_ADDR, 0xdeadbeefu);
     sched_run(STARTJOIN_CALLER_ENTRY, 0u, 0u);
     expect(s_startjoin_caller_done == 1 && s_startjoin_exit_calls == 1u &&
-               s_startjoin_rc[0] == s_startjoin_uid &&
-               s_startjoin_rc[1] == SCE_KERNEL_ERROR_ALREADY_STARTED &&
+               s_startjoin_rc[0] == 0x77u && s_startjoin_rc[1] == SCE_ERROR_MODULE_BAD_ID &&
                MEM_R32(SYNTH_MOD_STATUS_ADDR) == 0x77u,
-           "start join: a module_start that calls sceKernelExitDeleteThread starts the module "
-           "once, with its exit status (uOFW)");
+           "start join: a module_start that calls sceKernelExitDeleteThread runs once, and its "
+           "exit status is the start's result (uOFW)");
 
     /* A NULL block with a length, from a direct call. */
     s_startjoin_uid = sr_hle_test_register_module("startjoin_null_block.prx", SYNTH_MOD_START,
@@ -72189,14 +72541,14 @@ extern uint32_t sr_hle_test_scheduled_call_uid(void);
 static void lifecycle_export_a1_fn(CpuState *s) { s_lifecycle_export_calls_a1++; s->r[2] = 0xa1u; }
 static void lifecycle_export_a2_fn(CpuState *s) { s_lifecycle_export_calls_a2++; s->r[2] = 0xa2u; }
 static void lifecycle_export_b_fn(CpuState *s) { s_lifecycle_export_calls_b++; s->r[2] = 0xb2u; }
-static void lifecycle_start_fn(CpuState *s) { s_lifecycle_start_calls++; s->r[2] = 0x5u; }
+static void lifecycle_start_fn(CpuState *s) { s_lifecycle_start_calls++; s->r[2] = 0u; }
 static void lifecycle_stop_fn(CpuState *s) {
     s_lifecycle_stop_calls++;
     s_lifecycle_stop_thread_uid = sched_current_uid();
     s_lifecycle_stop_gp = s->r[28];
     s_lifecycle_stop_arglen = s->r[4];
     s_lifecycle_stop_argp_word = s->r[5] && s->r[4] >= 4u ? MEM_R32(s->r[5]) : 0u;
-    s->r[2] = 0x6u;
+    s->r[2] = 0u;
 }
 
 #define SELFSTOP_ARG_ADDR 0x08a02000u
@@ -72779,7 +73131,8 @@ static void test_self_stop_unload_measured_forms(void) {
         /* PSP-HLE-SELFSTOP-001's past-RAM cell unloaded with a substituted pointer.
          * The host deliberately refuses an unreadable span instead. */
         {0u, 4u, SR_GUEST_RAM_END, 0x80000103u},
-        {1u, 4u, SELFSTOP_ARG_ADDR, 0x80020002u}, /* Unmeasured first argument of 1 with a block. */
+        /* A status of 1 with an argument block, as selfunload.expected records it for 0x1234. */
+        {1u, 4u, SELFSTOP_ARG_ADDR, 0u},
     };
 
     if (!write_lifecycle_prx(path, 0x51570a0bu)) {
@@ -72841,9 +73194,10 @@ static void test_self_stop_unload_measured_forms(void) {
                    "self-stop: refusal preserves the module, image and export");
         } else {
             expect(!s_selfstop_guest_returned && s_selfstop_guest_result == UINT32_MAX,
-                   cases[i].first ? "self-stop (1, 0, NULL) does not return" : "self-stop (0, 0, NULL) does not return");
-            expect(s_lifecycle_stop_calls == 1u && s_lifecycle_stop_arglen == 0u && s_selfstop_stop_argp == 0u,
-                   "self-stop: module_stop runs once with length zero and a raw null pointer");
+                   cases[i].first ? "self-stop with status 1 does not return" : "self-stop (0, 0, NULL) does not return");
+            expect(s_lifecycle_stop_calls == 1u && s_lifecycle_stop_arglen == cases[i].arglen &&
+                       (s_selfstop_stop_argp == 0u) == (cases[i].argp == 0u),
+                   "self-stop: module_stop runs once with the caller's length, and a raw null pointer for NULL");
             expect(after == 0x8002012eu && sr_hle_test_module_count() == 0u && sr_hle_test_image_count() == 0u &&
                        sr_hle_resolve_late_import(LIFECYCLE_EXPORT_B) == 0u,
                    "self-stop: module, image and export retired and address lookup no longer finds the module");
@@ -85563,6 +85917,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_kernel_nested_join();
     test_kernel_nested_mutex();
     test_real_module_start_lifecycle();
+    test_module_start_stop_results();
     test_prx_stop_entry_boundaries();
     test_module_stop_join_failure_keeps_stop_single();
     test_module_start_thread_join_boundaries();

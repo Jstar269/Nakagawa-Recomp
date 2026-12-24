@@ -1911,6 +1911,20 @@ answer:
     return 0;
 }
 
+/* What module_start or module_stop returned, as the module manager sees it: the exit status of
+ * the entry's thread, where a negative value reads SCE_KERNEL_ERROR_ILLEGAL_ARGUMENT (pspautotests
+ * tests/modules/startresult/startresult.expected, recorded on a PSP: -1 and 0x80001234). */
+static uint32_t module_entry_result(uint32_t status) {
+    return (int32_t)status < 0 ? SCE_KERNEL_ERROR_ILLEGAL_ARGUMENT : status;
+}
+
+/* What a stop answers for that value (startresult.expected): 0 stops the module; 1 is
+ * CAN_NOT_STOP; anything else is answered as it is. After a value other than 0 the module keeps
+ * running and can be stopped again. */
+static uint32_t module_stop_answer(uint32_t result) {
+    return result == 1u ? SCE_KERNEL_ERROR_CAN_NOT_STOP : result;
+}
+
 static uint32_t h_StopModule_Trace(CpuState *s) {
     uint32_t modid = A0;
     LoadedModule *mod = find_loaded_module(modid);
@@ -1994,15 +2008,19 @@ static uint32_t h_StopModule_Trace(CpuState *s) {
     int stop_running = 0;
     uint32_t call_rc = module_stop_thread_invoke(s, mod, stop_thread, arglen, argp, &rv,
                                                  &stop_running);
+    /* Other threads ran meanwhile, and a module that unloads moves the records behind it. */
+    mod = find_loaded_module(modid);
+    if (!mod) return SCE_ERROR_MODULE_BAD_ID;
     if (call_rc != 0u) {
         if (!stop_running) mod->state = MODULE_STATE_STARTED;
         return call_rc;
     }
+    rv = module_entry_result(rv);
     if (status_ptr && sr_guest_span_writable(status_ptr, 4u)) {
         MEM_W32(status_ptr, rv);
     }
-    mod->state = MODULE_STATE_STOPPED;
-    return 0;
+    mod->state = rv == 0u ? MODULE_STATE_STOPPED : MODULE_STATE_STARTED;
+    return module_stop_answer(rv);
 }
 
 static uint32_t h_UnloadModule_Trace(CpuState *s) {
@@ -2060,38 +2078,35 @@ static uint32_t h_UnloadModule_Trace(CpuState *s) {
     return 0;
 }
 
+/* The loaded module whose code issued the call, found as sceKernelGetModuleId finds it: by $ra.
+ * pc shows where the thread's last slice ended, which can be a module it has left, so it decides
+ * only when $ra lies in no module and not in the main program either. */
 static LoadedModule *module_for_guest_pc(const CpuState *s) {
     if (!s) return NULL;
+    LoadedModule *by_pc = NULL;
     for (int i = 0; i < s_nloaded_modules; i++) {
         LoadedModule *mod = &s_loaded_modules[i];
         if (!mod->in_use || mod->state == MODULE_STATE_UNLOADED ||
             mod->image_end <= mod->image_base) continue;
-        if ((s->pc >= mod->image_base && s->pc < mod->image_end) ||
-            (s->r[31] >= mod->image_base && s->r[31] < mod->image_end))
-            return mod;
+        if (s->r[31] >= mod->image_base && s->r[31] < mod->image_end) return mod;
+        if (!by_pc && s->pc >= mod->image_base && s->pc < mod->image_end) by_pc = mod;
     }
-    return NULL;
+    return s->r[31] >= sr_loaded_base() && s->r[31] < sr_loaded_end() ? NULL : by_pc;
 }
 
-/* PSPSDK declares the first argument unnamed. PSP-HLE-SELFSTOP-001 (docs/HARDWARE_ORACLE.md,
- * 2026-11-08, PSP-3000) measured (0, 0, NULL), (1, 0, NULL) and (0, 4, argp past RAM) from a
- * helper module's own thread: each runs module_stop once, unloads the module and never returns.
- * A first argument of 1 is taken only in its measured form, with no argument block; other
- * values stay behind a named refusal until their meaning is measured. */
-static uint32_t h_SelfStopUnloadModule(CpuState *s) {
-    uint32_t unknown = A0;
-    uint32_t arglen = A1;
-    uint32_t argp = A2;
-    LoadedModule *mod = module_for_guest_pc(s);
-    uint32_t current_uid = sched_current_uid();
-    if (unknown > 1u || (unknown == 1u && (arglen != 0u || argp != 0u)) || !mod ||
-        current_uid == 0u || !mod->start_entry_ran ||
-        mod->state != MODULE_STATE_STARTED) {
-        nk_guest_log("PRX_SELFSTOP_UNAVAILABLE_SYNTHETIC: unknown=0x%x module=%s "
-                        "thread=0x%x; refusing unsupported caller state\n",
-                unknown, mod ? mod->path : "none", current_uid);
-        return HLE_KERNEL_ERROR_NOT_IMPLEMENTED;
-    }
+/* The part sceKernelSelfStopUnloadModule and sceKernelStopUnloadSelfModuleWithStatus share: run
+ * module_stop, and when it returns 0 end the calling thread with `status` and unload its module.
+ * pspautotests tests/modules/selfunload/selfunload.expected (recorded on a PSP, the call made by
+ * module code on a thread the main program created): the call does not return, a join on the
+ * thread gives the status (0x1234; -1 reads 0x800200d2), *status_ptr is what module_stop returned
+ * and the module is gone. When module_stop returns 1 the call returns 0x80020136, when it returns
+ * 2 it returns 0x80020138, and the module keeps running. uOFW (start-stopModule.c and modulemgr.c)
+ * shows why: a negative stop answer is returned, any other goes on to the unload, which a module
+ * still started refuses. A negative module_stop result follows from that; it is not recorded. */
+static uint32_t self_stop_unload(CpuState *s, LoadedModule *mod, uint32_t status, uint32_t arglen,
+                                 uint32_t argp, uint32_t status_ptr,
+                                 ModuleEntryThread stop_thread) {
+    const uint32_t modid = mod->uid, thread_uid = sched_current_uid();
     /* Differs from PSP-HLE-SELFSTOP-001: the PSP took (0, 4, argp past RAM) and ran module_stop
      * with an argp of its own choosing, which the record does not give (#2397). Until that value
      * is known, an unreadable argument block is refused by name. */
@@ -2100,6 +2115,57 @@ static uint32_t h_SelfStopUnloadModule(CpuState *s) {
                         "(the argp the PSP hands module_stop here is unmeasured)\n", arglen, argp);
         return SCE_KERNEL_ERROR_ILLEGAL_ADDR;
     }
+    if (mod->module_stop != 0u) {
+        if (sr_lookup(mod->module_stop) == NULL)
+            return SCE_KERNEL_ERROR_CAN_NOT_STOP;
+        mod->state = MODULE_STATE_STOPPING;
+        uint32_t result = 0u;
+        int stop_running = 0;
+        uint32_t rc = module_stop_thread_invoke(s, mod, stop_thread, arglen, argp, &result,
+                                                &stop_running);
+        /* Other threads ran meanwhile, and a module that unloads moves the records behind it. */
+        mod = find_loaded_module(modid);
+        if (!mod) return SCE_ERROR_MODULE_BAD_ID;
+        if (rc != 0u) {
+            if (!stop_running) mod->state = MODULE_STATE_STARTED;
+            return rc;
+        }
+        result = module_entry_result(result);
+        if (status_ptr) MEM_W32(status_ptr, result);
+        if (result != 0u) {
+            mod->state = MODULE_STATE_STARTED;
+            const uint32_t answer = module_stop_answer(result);
+            return (int32_t)answer < 0 ? answer : SCE_KERNEL_ERROR_NOT_REMOVABLE;
+        }
+    } else {
+        fprintf(stderr, "PRX_SELFSTOP_NO_ENTRY_SYNTHETIC: uid=0x%x has no module_stop; "
+                        "treating stop as a no-op\n", modid);
+    }
+    mod->state = MODULE_STATE_STOPPED;
+    s_deferred_self_stop_uid = modid;
+    s_deferred_self_stop_thread_uid = thread_uid;
+    /* The caller is executing from the image being retired. Delete its thread, as uOFW does with
+     * sceKernelExitDeleteThread; the scheduler exit hook releases the image only after this guest
+     * frame is no longer runnable. */
+    sched_exit_current_delete((int32_t)module_entry_result(status));
+    return HLE_KERNEL_ERROR_NOT_IMPLEMENTED;
+}
+
+/* sceKernelSelfStopUnloadModule(status, arglen, argp). PSPSDK declares the first argument unnamed;
+ * it is the status the calling thread ends with (selfunload.expected). PSP-HLE-SELFSTOP-001
+ * (docs/HARDWARE_ORACLE.md, 2026-11-08, PSP-3000) measured (0, 0, NULL), (1, 0, NULL) and (0, 4,
+ * argp past RAM) from a helper module's own thread: each runs module_stop once, unloads the module
+ * and never returns. */
+static uint32_t h_SelfStopUnloadModule(CpuState *s) {
+    LoadedModule *mod = module_for_guest_pc(s);
+    uint32_t current_uid = sched_current_uid();
+    if (!mod || current_uid == 0u || !mod->start_entry_ran ||
+        mod->state != MODULE_STATE_STARTED) {
+        nk_guest_log("PRX_SELFSTOP_UNAVAILABLE_SYNTHETIC: status=0x%x module=%s "
+                        "thread=0x%x; refusing unsupported caller state\n",
+                A0, mod ? mod->path : "none", current_uid);
+        return HLE_KERNEL_ERROR_NOT_IMPLEMENTED;
+    }
     if (mod->image_end > mod->image_base &&
         sched_module_range_busy(mod->image_base, mod->image_end, current_uid)) {
         fprintf(stderr, "PRX_SELFSTOP_SIBLING_THREAD_SYNTHETIC: uid=0x%x has another "
@@ -2107,31 +2173,7 @@ static uint32_t h_SelfStopUnloadModule(CpuState *s) {
                 mod->uid);
         return HLE_KERNEL_ERROR_NOT_IMPLEMENTED;
     }
-
-    uint32_t stop_status = 0u;
-    if (mod->module_stop != 0u) {
-        if (sr_lookup(mod->module_stop) == NULL)
-            return SCE_KERNEL_ERROR_CAN_NOT_STOP;
-        mod->state = MODULE_STATE_STOPPING;
-        int stop_running = 0;
-        uint32_t rc = module_stop_thread_invoke(s, mod, MODULE_STOP_THREAD_DEFAULT, arglen, argp,
-                                                &stop_status, &stop_running);
-        if (rc != 0u) {
-            if (!stop_running) mod->state = MODULE_STATE_STARTED;
-            return rc;
-        }
-    } else {
-        fprintf(stderr, "PRX_SELFSTOP_NO_ENTRY_SYNTHETIC: uid=0x%x has no module_stop; "
-                        "treating stop as a no-op\n", mod->uid);
-    }
-    mod->state = MODULE_STATE_STOPPED;
-    s_deferred_self_stop_uid = mod->uid;
-    s_deferred_self_stop_thread_uid = current_uid;
-    /* The caller is executing from the image being retired. Delete its thread;
-     * the scheduler exit hook releases the image only after this guest frame is
-     * no longer runnable. The terminal result uses the module_stop result. */
-    sched_exit_current_delete((int32_t)stop_status);
-    return HLE_KERNEL_ERROR_NOT_IMPLEMENTED;
+    return self_stop_unload(s, mod, A0, A1, A2, 0u, MODULE_STOP_THREAD_DEFAULT);
 }
 
 int loadexec_manifest_file_safe(const char *file) {
@@ -2283,17 +2325,26 @@ static uint32_t h_RegisterExitCallback(CpuState *s) {
         fprintf(stderr, "CBLOG: registered external-exit callback uid=0x%x\n", cb_uid);
     return 0;
 }
-/* sceKernelStopUnloadSelfModuleWithStatus(status, ...): on hardware the kernel stops the
- * module's threads and reclaims its memory -- control NEVER returns to the caller. The
- * runtime loads exactly one game module and its threads are the only execution surface,
- * so full module-wide dissolution is not reproducible; the faithful-and-safe model is to
- * terminate the CALLING thread with the given status. That preserves the syscall's
- * terminal contract for the caller (returning 0 instead makes the guest panic
- * -- "something wrong" -- because it detects it is still alive after self-destruct),
- * while sibling threads keep running. Historical builds carried launcher/worker
- * keep-alive bypasses here ("silently succeed", "put the caller back to sleep"); those
- * are GONE -- the earlier comments describing them were stale. Behavior is identical for
- * every thread; no role/UID special cases. */
+/* The program that runs: the boot program, which has no module record, or the one the last
+ * sceKernelLoadExec booted, which has one. Any other record is a module a call loaded. */
+static int module_is_main_program(const LoadedModule *mod) {
+    return !mod || (s_loadexec_program_path[0] && strcmp(mod->path, s_loadexec_program_path) == 0);
+}
+
+/* sceKernelStopUnloadSelfModuleWithStatus(status, arglen, argp, int *stop_status, option).
+ *
+ * From a module that a call loaded and that is running, it is self_stop_unload() above, after the
+ * checks selfunload.expected and uOFW give: a status pointer in the kernel segment answers
+ * 0x800200d3 before module_stop runs. When another thread of the module can still run, the module
+ * stays in memory, stopped, and the exit hook names it.
+ *
+ * From the main program, only the CALLING thread ends, with the given status: on hardware the
+ * kernel stops the program and control never returns to the caller, but a title's main module
+ * calls this while its other threads must go on. That keeps the syscall's terminal contract for the
+ * caller (returning 0 instead makes the guest panic, because it detects it is still alive after
+ * self-destruct). A module_start or module_stop thread that calls it ends the same way, and its
+ * status is that entry's result; a PSP's answer there is unmeasured. No thread or UID is a special
+ * case. */
 static uint32_t h_StopUnloadSelfModuleWithStatus(CpuState *s) {
     uint32_t uid = sched_current_uid();
     fprintf(stderr, "HLE: StopUnloadSelfModuleWithStatus uid=0x%x ra=0x%08x\n",
@@ -2303,7 +2354,20 @@ static uint32_t h_StopUnloadSelfModuleWithStatus(CpuState *s) {
             s->r[29] ? MEM_R32(s->r[29] + 0x0c) : 0,
             s->r[29] ? MEM_R32(s->r[29] + 0x10) : 0);
     fflush(stderr);
-    /* Module self-unload is a separate lifecycle contract.  Its status has not
+    LoadedModule *mod = module_for_guest_pc(s);
+    if (uid && !module_is_main_program(mod) && mod->start_entry_ran &&
+        mod->state == MODULE_STATE_STARTED) {
+        const uint32_t status_ptr = A3;
+        if (status_ptr && (((status_ptr | (status_ptr + 4u)) & 0x80000000u) != 0u ||
+                           !sr_guest_span_writable(status_ptr, 4u)))
+            return 0x800200d3u;   /* ILLEGAL_ADDR (module manager's) */
+        ModuleEntryThread stop_thread = MODULE_STOP_THREAD_DEFAULT;
+        uint32_t option_error = read_module_sm_option(stack_arg(s, 0), &stop_thread,
+                                                      &k_module_stop_entry);
+        if (option_error != 0u) return option_error;
+        return self_stop_unload(s, mod, A0, A1, A2, status_ptr, stop_thread);
+    }
+    /* The main program's exit is a separate lifecycle contract.  Its status has not
      * been covered by the ThreadMan exit oracle, so preserve the caller value
      * rather than routing it through the measured ExitThread normalization. */
     sched_exit_current_unchecked((int32_t)A0);
@@ -2420,9 +2484,14 @@ static int module_start_entry_allowed(const LoadedModule *mod, ModuleStartPolicy
  * PSP-3000 (PSP-HLE-SELFSTOP-001, boot 165): in each of the three forms the call returned the
  * UID sceKernelLoadModule had returned for that module. Titles test it: Persona 3 Portable
  * (ULUS10512) loads a module, takes a start result of 0 or less as a failure, unloads the module
- * and tries again. Every start this handler accepts therefore returns the UID; a refusal returns
- * its error. A start whose module_start returned a nonzero status is unmeasured and keeps the
- * same success answer. */
+ * and tries again. A refusal returns its error.
+ *
+ * module_start decides whether its module stays (pspautotests
+ * tests/modules/startresult/startresult.expected, recorded on a PSP): 0 keeps it and answers the
+ * UID. Any other result unloads it without running module_stop, and a later stop or unload of the
+ * UID finds no module; the answer is 0 for 1 ("do not keep me"), 0x800200d2 for a negative result
+ * and the result itself otherwise. The status word holds the result, 0x800200d2 when negative. A
+ * start the host skipped returned no value, so it always keeps the module. */
 static uint32_t h_StartModule(CpuState *s) {
     uint32_t uid = A0;
     uint32_t arglen = A1;
@@ -2440,8 +2509,10 @@ static uint32_t h_StartModule(CpuState *s) {
     case MODULE_STATE_LOADED:
         break;
     case MODULE_STATE_STOPPED:
-        /* Inference, not hardware-measured: a stopped module is restartable. */
-        break;
+        /* A stopped module can only be unloaded: startresult.expected "Start after stop"
+         * answers SCE_KERNEL_ERROR_ERROR, runs no module_start and writes no status. */
+        return reject_module_transition("sceKernelStartModule", uid, mod,
+                                        SCE_KERNEL_ERROR_ERROR);
     case MODULE_STATE_STARTED:
         /* A start the host skipped (startup unavailable, or the module is host-HLE'd)
          * ran no guest code, and titles retry an unavailable startup: take the same
@@ -2549,14 +2620,29 @@ static uint32_t h_StartModule(CpuState *s) {
         uint32_t call_rc = module_entry_thread_invoke(s, mod, mod->module_start,
                                                       &k_module_start_entry, start_thread,
                                                       arglen, argp, &rv, &start_running);
+        /* Other threads ran meanwhile, and a module that unloads moves the records behind it. */
+        mod = find_loaded_module(uid);
+        if (!mod) return SCE_ERROR_MODULE_BAD_ID;
         if (call_rc != 0u) {
             if (!start_running) mod->state = previous_state;
             return call_rc;
         }
-        mark_module_started(mod->module_start);
+        rv = module_entry_result(rv);
         if (status_ptr && sr_guest_span_writable(status_ptr, 4u)) {
             MEM_W32(status_ptr, rv);
         }
+        if (rv != 0u) {
+            nk_guest_log("sceKernelStartModule(uid=0x%x, path='%s') -> module_start returned "
+                            "0x%x; unloading the module\n", uid, mod->path, rv);
+            mod->start_entry_ran = 1;
+            mod->state = MODULE_STATE_STOPPED;
+            if (!hle_module_release(mod))
+                fprintf(stderr, "PRX_MODULE_START_UNLOAD_ACTIVE_THREAD_SYNTHETIC: uid=0x%x "
+                                "module_start returned 0x%x but left a ready/running thread in "
+                                "the image; keeping it in memory, stopped\n", uid, rv);
+            return rv == 1u ? 0u : rv;
+        }
+        mark_module_started(mod->module_start);
         mod->start_entry_ran = 1;
         mod->state = MODULE_STATE_STARTED;
         return uid;

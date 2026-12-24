@@ -1019,9 +1019,11 @@ Semantic handler census: **660** handlers across **30** API families, covering *
   - Evidence: tests/native/hle_thread_selftest.c:test_rotate_equal_priority_yields_to_peers
   - Evidence: tests/native/sched_selftest.c:test_rotate_ready_queue_moves_head_behind_peers
 - **`h_SelfStopUnloadModule`** (`sceKernel`): `sceKernelSelfStopUnloadModule` (0xd675ebb8)
-  - Limitation: only (0, 0, NULL) and (1, 0, NULL) from a started helper's own thread are reproduced: module_stop runs once with length zero and a null pointer, the caller does not resume, and address lookup returns 0x8002012e after unload. For (0, 4, argp past RAM) the PSP ran module_stop with a substituted pointer and unloaded; the runtime refuses the span with 0x80000103 and preserves the module (#2397). Other first-argument and argument-block forms, a call from the module_start thread, sibling threads, no stop entry and a nonzero module_stop return remain unmeasured (#341)
+  - Limitation: the measured (0, 0, NULL) and (1, 0, NULL) and the recorded argument-block forms are reproduced: module_stop runs once, the caller does not resume, and address lookup returns 0x8002012e after unload. For (0, 4, argp past RAM) the PSP ran module_stop with a substituted pointer and unloaded; the runtime refuses the span with 0x80000103 and preserves the module (#2397). A negative module_stop result follows uOFW; it, a call from the module_start thread, sibling threads and no stop entry remain unmeasured (#341)
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-SELFSTOP-001: self-stop-arg0, self-stop-arg1)
+  - Evidence: PSPAutotests tests/modules/selfunload/selfunload.expected (the calling thread ends with the first argument, 0x1234 or 0x800200D2 for -1; module_stop returning 1 answers 0x80020136 and 2 answers 0x80020138, and the module stays)
   - Evidence: tests/native/hle_thread_selftest.c:test_self_stop_unload_measured_forms
+  - Evidence: tests/native/hle_thread_selftest.c:test_runtime_placed_modules
 - **`h_SendMbx`** (`sceKernel`): `sceKernelSendMbx` (0xe9b3061e)
   - Limitation: invalid-message-pointer error class unmeasured; interrupt-context placement unmeasured (#339, #341)
 - **`h_SendMsgPipe`** (`sceKernel`): `sceKernelSendMsgPipe` (0x876dbfad)

@@ -131,9 +131,15 @@ ahead of time without a load address and laid out only when the game loads it
   frees the image. PSP-3000 measurement #1106
   shows module-owned waiters and kernel objects can survive unload, so they remain
   intact; a ready/running continuation into the image is refused with a named
-  synthetic `NOT_IMPLEMENTED` result. `sceKernelSelfStopUnloadModule` runs the same
-  stop path and retires its caller's image only after the caller thread exits; its
-  accepted argument form is synthetic pending hardware measurement.
+  synthetic `NOT_IMPLEMENTED` result. The entries' results follow pspautotests recordings made
+  on a PSP (`modules/startresult`, `modules/selfunload`): a `module_start` that does
+  not return 0 unloads its module, a `module_stop` that does not return 0 leaves it
+  running, and a stopped module cannot be started again. A start the host skipped
+  returned no value and unloads nothing. `sceKernelSelfStopUnloadModule`, and
+  `sceKernelStopUnloadSelfModuleWithStatus` from a module that a call loaded, run the
+  same stop path, end the caller's thread with the status it passed, and retire the
+  image only after that thread exits; from the main program the second call ends only
+  its thread.
 - **Memory policy.** Nothing is reserved for modules at build time and modules need
   not fit together; a main image must lie inside user memory, and a load the
   partition cannot hold fails at run time with `SCE_KERNEL_ERROR_NO_MEMORY`.
@@ -145,9 +151,7 @@ ahead of time without a load address and laid out only when the game loads it
   placement is placed through `alloc_block_high`, and is refused only when the
   partition base lies below the runtime stacks.
 
-Remaining work on this path: module entry return values have no broader start-state
-policy beyond the status output (uOFW stops and unloads a module whose `module_start`
-does not return 0; that case is not measured), a fixed-address module's declared
+Remaining work on this path: a fixed-address module's declared
 `module_start_thread_parameter` is not read, one translation binds one live
 image, fixed `PSP_SMEM_Addr` module placement is not modelled, and the runtime's
 thread stacks and nested-call frames occupy a fixed region near

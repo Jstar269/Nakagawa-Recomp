@@ -1293,6 +1293,7 @@ extern char s_loadexec_program_path[256];
 LoadedModule *find_loaded_module(uint32_t uid);
 LoadedModule *alloc_loaded_module_slot(void);
 void retire_loaded_module(LoadedModule *mod);
+int hle_module_release(LoadedModule *mod);
 extern uint32_t s_last_prx_entry;
 extern uint32_t s_last_prx_stop;
 extern uint32_t s_last_prx_base;

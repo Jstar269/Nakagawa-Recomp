@@ -2828,6 +2828,20 @@ int another_record_references_image(const LoadedModule *mod) {
     return 0;
 }
 
+/* Unload a module that is stopped, as sceKernelUnloadModule does: its code, exports, imports and
+ * memory go, and its UID stops resolving. Waiting threads and kernel objects its code created stay
+ * (#1106). Returns 0, changing nothing, while a ready or running thread continues in the image. */
+int hle_module_release(LoadedModule *mod) {
+    if (mod->image_base && mod->image_end > mod->image_base &&
+        sched_module_range_busy(mod->image_base, mod->image_end, 0u))
+        return 0;
+    mod->state = MODULE_STATE_UNLOADED;
+    if (mod->image_base && !another_record_references_image(mod))
+        unload_prx_image(mod->image_base);
+    retire_loaded_module(mod);
+    return 1;
+}
+
 static void hle_module_thread_exit(uint32_t uid) {
     if (!s_deferred_self_stop_uid || uid != s_deferred_self_stop_thread_uid) return;
     LoadedModule *mod = find_loaded_module(s_deferred_self_stop_uid);
@@ -2835,17 +2849,12 @@ static void hle_module_thread_exit(uint32_t uid) {
     s_deferred_self_stop_uid = 0u;
     s_deferred_self_stop_thread_uid = 0u;
     if (!mod || mod->state != MODULE_STATE_STOPPED) return;
-    if (mod->image_base && mod->image_end > mod->image_base &&
-        sched_module_range_busy(mod->image_base, mod->image_end, 0u)) {
+    if (!hle_module_release(mod)) {
         fprintf(stderr, "PRX_SELFSTOP_UNLOAD_DEFERRED_SYNTHETIC: uid=0x%x still has a "
                         "ready/running image continuation; preserving image and exports\n",
                 modid);
         return;
     }
-    mod->state = MODULE_STATE_UNLOADED;
-    if (mod->image_base && !another_record_references_image(mod))
-        unload_prx_image(mod->image_base);
-    retire_loaded_module(mod);
     fprintf(stderr, "PRX_SELFSTOP_UNLOADED_SYNTHETIC: uid=0x%x caller thread exited; "
                     "retired the stopped module\n", modid);
 }

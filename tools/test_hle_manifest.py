@@ -2173,7 +2173,7 @@ class LiveManifestTests(unittest.TestCase):
             self.assertIn(needle, limitation)
         self.assertNotIn(nid, meta.PROFILE_ZERO_UNREVIEWED_IMPORTS)
 
-    def test_profile_zero_self_stop_cites_only_the_two_reproduced_forms(self) -> None:
+    def test_profile_zero_self_stop_cites_only_the_reproduced_forms(self) -> None:
         nid = 0xD675EBB8
         handler = "h_SelfStopUnloadModule"
         registration = self.regs[nid]
@@ -2187,8 +2187,9 @@ class LiveManifestTests(unittest.TestCase):
         self._assert_cited_cells_are_manifest_cells(evidence)
         self.assertIn(nid, hle_manifest.selftest_dispatched_nids(hle_manifest.SELFTEST_C.read_text(encoding="utf-8")))
         limitation = meta.HANDLER_LIMITATIONS[handler]
+        self.assertTrue(any("selfunload.expected" in reference for reference in evidence))
         for term in ("(0, 0, NULL)", "(1, 0, NULL)", "0x80000103", "past RAM", "module_start thread",
-                     "nonzero module_stop return", "unmeasured"):
+                     "negative module_stop result", "unmeasured"):
             self.assertIn(term, limitation)
         self.assertNotIn(nid, meta.PROFILE_ZERO_UNREVIEWED_IMPORTS)
 

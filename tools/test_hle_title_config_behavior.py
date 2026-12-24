@@ -238,14 +238,13 @@ class HleTitleConfigBehaviorTests(unittest.TestCase):
         self.assertIn("measured on a PSP-3000 running 6.6.1", issue_299)
         self.assertIn("not hardware measured", issue_299)
 
-    def test_stopped_module_restart_comment_is_labeled_as_inference(self):
-        source = hle_sources.text()
-        restart_comment = "\n".join(
-            line for line in source.splitlines()
-            if "stopped module" in line.lower() or "Inference, not" in line
-        )
-        self.assertIn("Inference, not hardware-measured:", restart_comment)
-        self.assertIn("stopped module is restartable", restart_comment)
+    def test_stopped_module_restart_refusal_names_its_recording(self):
+        """A stopped module is not restartable: the refusal cites the recording that settled it."""
+        start = hle_sources.text().split("static uint32_t h_StartModule(CpuState *s) {", 1)[1]
+        stopped = start.split("case MODULE_STATE_STOPPED:", 1)[1].split("case MODULE_STATE_STARTED:", 1)[0]
+        self.assertIn('startresult.expected "Start after stop"', stopped)
+        self.assertIn("SCE_KERNEL_ERROR_ERROR", stopped)
+        self.assertNotIn("Inference, not hardware-measured:", stopped)
 
     def test_generic_header_has_no_migrated_bindings(self):
         config = title_runtime_config.bindings_from_manifest(None)
