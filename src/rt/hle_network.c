@@ -792,7 +792,7 @@ static int adhocctl_inited(void) { return s_adhocctl.inited; }
 
 /* The one place that sets lobby_group, so the speed hold of a room (ace_online_room, #5841) starts
  * and ends with it on every way in and out. A data stream the game still has open after the group is
- * over (after a Disconnect or a lost lobby) does not hold the speed: the game has been told it left. */
+ * over (after a Disconnect) does not hold the speed: the game has been told it left. */
 static void adhocctl_set_lobby_group(int in_group) {
     s_adhocctl.lobby_group = in_group;
     ace_online_room(in_group);
@@ -860,6 +860,9 @@ static void adhoc_fill_nickname(uint8_t out[128]) {
 
 static void adhoc_close_sockets_and_matching(void);
 static void adhoc_detach_transport_slots(void);
+#ifndef __3DS__
+static void adhoc_end_sockets_with_lobby(void);
+#endif
 
 /* Online play turned off in the launcher ends every connection of this run, whether or not the
  * lobby is still up: a game's data streams use their own connections to the relay and outlive a
@@ -1182,12 +1185,14 @@ static void adhoc_pump_lobby(CpuState *s, uint32_t gen, uint32_t sp, uint32_t gp
      * Join or Scan has already returned 0 and ends as one that nobody answered (below), with
      * ADHOCCTL_EVENT_ERROR, a second after its call at the earliest: Hot Shots Tennis waits for ever
      * when it gets a DISCONNECT for a room it was never in. The same goes for a request made after the
-     * loss, until the game runs Term and Init again (adhocctl_start). */
+     * loss, until the game runs Term and Init again (adhocctl_start). A game that ignores the
+     * DISCONNECT learns of the loss from its sockets, which end with the group (#5954). */
     if (is_relay && nk_relay_client_lobby_dead(s_adhoc_relay_client)) {
         const int pending = s_adhocctl.request == ADHOCCTL_REQ_CREATE ||
                             s_adhocctl.request == ADHOCCTL_REQ_CONNECT ||
                             s_adhocctl.request == ADHOCCTL_REQ_SCAN;
         const int had_work = pending || s_adhocctl.state != 0;
+        const int in_group = s_adhocctl.state == 1 && s_adhocctl.request == ADHOCCTL_REQ_NONE;
         adhocctl_set_lobby_group(0);
         s_adhocctl.abandoned_joins = 0; /* as PPSSPP's killAdhocctlClient (proAdhoc.cpp:1351-1352) */
         s_adhocctl.abandoned_scans = 0;
@@ -1201,6 +1206,7 @@ static void adhoc_pump_lobby(CpuState *s, uint32_t gen, uint32_t sp, uint32_t gp
                            s_adhocctl.request_due + ADHOC_UNANSWERED_US)
             return; /* its event comes later */
         if (had_work) {
+            if (in_group) adhoc_end_sockets_with_lobby();
             s_adhocctl.state = 0;
             s_adhocctl.request = ADHOCCTL_REQ_NONE;
             s_adhocctl.request_due = 0u;
@@ -2183,6 +2189,7 @@ typedef struct AdhocSockSlot {
     int transport_handle;
     int transport_lost; /* 1 after adhoc_release_transport detached transport_handle, or once
                            the relay's PDP stream for it answered DEAD */
+    int lobby_lost;     /* open when the lobby was lost in a group: ended for good (#5954) */
     int bcast_drop_logged; /* a broadcast's first undelivered peer was logged */
     int flags;         /* ADHOC_F_ALERT* */
     int alerted_flags;
@@ -2405,6 +2412,36 @@ static void adhoc_close_slot_internal(int id) {
     sk->transport_handle = -1;
 }
 
+#ifndef __3DS__
+/* The lobby was lost while the game was in a group (#5954). The data streams have connections of
+ * their own and may stay open, but the server no longer counts this player in, so a game that
+ * ignores the DISCONNECT event waits on them for ever. Every socket the game holds ends here and
+ * answers as after a lost data stream, whatever connection the game makes later. Datagrams that
+ * arrived can still be read; what a PTP stream held unread is dropped. This project's modelled
+ * error, not PPSSPP's behaviour and UNMEASURED on a PSP. */
+static void adhoc_end_sockets_with_lobby(void) {
+    NkAdhocTransport *t = s_adhoc_active_transport;
+    unsigned ended = 0u;
+    for (int i = 0; i < ADHOC_MAX_SOCKETS; i++) {
+        AdhocSockSlot *sk = &s_adhoc.slots[i];
+        if (!sk->used) continue;
+        sk->lobby_lost = 1;
+        if (!sk->transport_lost) ended++;
+        if (sk->transport_handle < 0) continue;
+        if (sk->type == ADHOC_SOCK_PDP) {
+            adhoc_pdp_fill_queue(sk);
+            (void)t->ops->pdp_close(t, sk->transport_handle);
+        } else {
+            (void)t->ops->ptp_close(t, sk->transport_handle);
+        }
+    }
+    adhoc_detach_transport_slots();
+    if (ended)
+        fprintf(stderr, "HLE: the lobby was lost in a group: the game's %u open ad hoc socket(s) answer "
+                        "DISCONNECTED from now on\n", ended);
+}
+#endif
+
 static void adhoc_pump_all(void) {
     adhoc_apply_turn_off();
 #ifndef __3DS__
@@ -2485,6 +2522,7 @@ static uint32_t adhoc_pdp_send_raw(int id, const uint8_t dst_mac[6], uint16_t dp
     if (!is_broadcast_mac(dst_mac) && is_mac_match(self_mac, dst_mac)) {
         return adhoc_pdp_deliver_local(sk->lport, dport, data, len);
     }
+    if (sk->lobby_lost) return SCE_NET_ADHOC_ERROR_DISCONNECTED;
     if (s_adhocctl.state != 1) return 0u; /* out of a group, datagrams drop silently */
     if (sk->transport_lost || sk->transport_handle < 0) return SCE_NET_ADHOC_ERROR_DISCONNECTED;
     NkAdhocTransport *t = s_adhoc_active_transport;

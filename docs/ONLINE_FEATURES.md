@@ -463,6 +463,11 @@ default 10000).
   shorter loads do nothing. Playing alone is as before, with Online play turned on too, and picture settings
   (resolution, widescreen, textures, smooth motion, VSync) are not affected. The check runs on the player's own
   device, so a person who changes the program can still cheat, and players on other programs are not checked.
+- **A connection lost in a match** ([#5954](https://github.com/Jstar269/nakagawa-recomp/issues/5954)).
+  When the server closes the lobby connection while a game is in a group, the game gets the DISCONNECT event and every
+  ad hoc socket it holds ends: its calls answer "disconnected", as after a lost data stream, and the log says so once.
+  A connection made later does not bring those sockets back. Outside a group the sockets stay as they are. What a
+  PSP's sockets answer here is not measured.
 - **Two connections, both unencrypted.** The protocol is plain TCP. It has no encryption and no sign-in.
   - **Lobby** (port 27312): log in, find groups, join one, and learn who is in it.
   - **Data relay** (port 27313): one connection per ad hoc socket, carrying the game's own packets.
