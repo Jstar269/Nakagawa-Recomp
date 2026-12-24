@@ -610,7 +610,11 @@ static void player_take_picked_file(PlayerApp *app, const char *selected_path) {
 
 static void content_import_poll(PlayerApp *app) {
     PlayerContentImport *job = s_content_import;
-    if (!job) return;
+    if (!job) {
+        /* A Cancel pressed as the copy ended is not the next copy's. */
+        app->content_import_cancel_requested = false;
+        return;
+    }
     bool current = player_app_content_flow_current(app, job->origin, job->wizard_step,
                                                   job->flow_serial);
     const bool cancel = app->content_import_cancel_requested;
