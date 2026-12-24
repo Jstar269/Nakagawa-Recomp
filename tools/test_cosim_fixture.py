@@ -11,6 +11,7 @@ observed to fail in practice or would make a cell pass vacuously.
 from importlib.abc import Loader
 from importlib.machinery import ModuleSpec
 import importlib.util
+import re
 import shutil
 import struct
 import subprocess
@@ -213,20 +214,21 @@ class FpuOracleStructureTests(unittest.TestCase):
                       {cosim.decode_form(w) for w in cosim.cell_layout()["fpu_interp"][1]})
 
 
-@unittest.skipUnless(sys.platform.startswith("linux") and shutil.which("gcc") and shutil.which("make"),
-                     "needs Linux (glibc hides the call this checks), gcc and make")
+@unittest.skipUnless(sys.platform.startswith("linux"), "glibc hides the call this checks")
+@unittest.skipUnless(shutil.which("gcc"), "TOOLCHAIN_MISSING: gcc is required for the prelude regression")
 class MutantPreludeTests(unittest.TestCase):
     def test_a_unit_that_asks_for_gnu_declarations_still_gets_them_after_the_prelude(self):
         # The fp-convert mutants pre-include a header that reads system headers first. Clang
         # refused sr_coro.c's undeclared call then, so all seven were build failures, not kills (#317).
-        flag = subprocess.run(
-            ["make", "-s", "--no-print-directory", "COSIM_FP_CONVERT_PRELUDE=src/rt/fp_convert.h",
-             "--eval=nkprint:;@echo $(COSIM_FP_CONVERT_PRELUDE_FLAG)", "nkprint"],
-            cwd=ROOT, capture_output=True, text=True, check=True).stdout.splitlines()[-1]
-        self.assertIn("-include src/rt/fp_convert.h", flag)
+        makefile = (ROOT / "mk" / "cosim_snapshot.mk").read_text(encoding="utf-8")
+        flags = re.search(r'^COSIM_FP_CONVERT_PRELUDE_FLAG = \$\(if [^,]*,(.*)"\$\(COSIM_FP_CONVERT_PRELUDE\)",\)$',
+                          makefile, re.MULTILINE)
+        assert flags is not None
+        self.assertIn("-include", flags[1])
         build = subprocess.run(
-            ["gcc", "-Werror=implicit-function-declaration", *flag.split(), "-Isrc/rt", "-Isrc/core",
-             "-fsyntax-only", "src/rt/sr_coro.c"], cwd=ROOT, capture_output=True, text=True)
+            ["gcc", "-Werror=implicit-function-declaration", *flags[1].split(), "src/rt/fp_convert.h",
+             "-Isrc/rt", "-Isrc/core", "-fsyntax-only", "src/rt/sr_coro.c"],
+            cwd=ROOT, capture_output=True, text=True)
         self.assertEqual(build.returncode, 0, build.stderr)
 
 
