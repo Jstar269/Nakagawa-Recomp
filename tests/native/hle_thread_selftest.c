@@ -40682,6 +40682,154 @@ static void test_callback_table_reuses_deleted_slots_in_creation_order(void) {
     s_cur = -1;
 }
 
+/* #5797: a thread that ends inside its callback, or is still inside it, does not stop the callback
+ * table from dropping deleted slots. Real scheduler threads; the main thread churns callbacks
+ * after each worker, and once more while a worker sleeps inside its callback. */
+#define CBE_MAIN_ENTRY   0x08a38200u
+#define CBE_WORKER_ENTRY 0x08a38240u
+enum { CBE_EXIT, CBE_EXIT_NESTED, CBE_EXIT_ZERO_DELAY, CBE_TERMINATED, CBE_WAYS };
+static struct { int way; unsigned outer, inner, returned; uint32_t inner_uid, rc; int main_done;
+                size_t len[CBE_WAYS], len_inside; } s_cbe;
+
+static void cbe_end_thread(void) {
+    (void)b1_call(NID_SCE_KERNEL_EXIT_DELETE_THREAD, 0u, 0u, 0u, 0u);
+}
+
+static void cbe_outer_fn(CpuState *cpu) {
+    s_cbe.outer++;
+    if (s_cbe.way == CBE_EXIT_NESTED) {
+        (void)wakeup_notify(s_cbe.inner_uid, 0u);
+        (void)b1_call(hle_selftest_nid("sceKernelDelayThreadCB"), 1000u, 0u, 0u, 0u);
+    } else if (s_cbe.way == CBE_TERMINATED) {
+        (void)b1_call(NID_SCE_KERNEL_DELAY_THREAD, 1000000u, 0u, 0u, 0u);
+    } else {
+        cbe_end_thread();
+    }
+    s_cbe.returned++;   /* never reached: the thread ends inside this callback */
+    cpu->r[2] = 0u;
+}
+
+static void cbe_inner_fn(CpuState *cpu) {
+    s_cbe.inner++;
+    cbe_end_thread();
+    cpu->r[2] = 0u;
+}
+
+static void cbe_worker_fn(CpuState *cpu) {
+    const uint32_t outer = wakeup_create_callback(WAKEUP_FIRST_NAME, "cbe-outer", WAKEUP_FIRST_ENTRY, 0u);
+    s_cbe.inner_uid = wakeup_create_callback(WAKEUP_FIRST_NAME, "cbe-inner", WAKEUP_SECOND_ENTRY, 0u);
+    (void)wakeup_notify(outer, 0u);
+    if (s_cbe.way == CBE_EXIT_ZERO_DELAY)
+        (void)b1_call(hle_selftest_nid("sceKernelDelayThreadCB"), 0u, 0u, 0u, 0u);
+    else
+        (void)b1_call(hle_selftest_nid("sceKernelCheckCallback"), 0u, 0u, 0u, 0u);
+    s_cbe.returned++;
+    cpu->r[2] = 0u;
+}
+
+static size_t cbe_churn(void) {
+    extern size_t s_callbacks_len;   /* the table's length (hle.c) */
+    for (unsigned i = 0; i < 100u; i++)
+        wakeup_delete_callback(wakeup_create_callback(WAKEUP_SECOND_NAME, "cbe-churn", WAKEUP_SECOND_ENTRY, 0u));
+    return s_callbacks_len;
+}
+
+static void cbe_main_fn(CpuState *cpu) {
+    for (s_cbe.way = 0; s_cbe.way < CBE_WAYS; s_cbe.way++) {
+        title_hle_write_cstr(WAKEUP_SECOND_NAME, "cbe-worker");
+        const uint32_t w = b1_call(NID_SCE_KERNEL_CREATE_THREAD, WAKEUP_SECOND_NAME, CBE_WORKER_ENTRY,
+                                   0x18u, 0x1000u);
+        (void)b1_call(NID_SCE_KERNEL_START_THREAD, w, 0u, 0u, 0u);
+        (void)b1_call(NID_SCE_KERNEL_DELAY_THREAD, 5000u, 0u, 0u, 0u);
+        if (s_cbe.way == CBE_TERMINATED) {
+            s_cbe.len_inside = cbe_churn();
+            s_cbe.rc = b1_call(NID_SCE_KERNEL_TERMINATE_DELETE_THREAD, w, 0u, 0u, 0u);
+        }
+        s_cbe.len[s_cbe.way] = cbe_churn();
+    }
+    s_cbe.main_done = 1;
+    cpu->r[2] = 0u;
+}
+
+static void test_callback_table_after_a_thread_ends_inside_a_callback(void) {
+    static const char *const way[CBE_WAYS] = {
+        "sceKernelExitDeleteThread in a callback", "the same in a nested callback",
+        "the same in a callback of sceKernelDelayThreadCB(0)", "a thread terminated inside its callback" };
+    reset_fixture();
+    sr_hle_init();
+    sr_test_guest_fn_reset();
+    sr_test_register_guest_fn(WAKEUP_FIRST_ENTRY, cbe_outer_fn);
+    sr_test_register_guest_fn(WAKEUP_SECOND_ENTRY, cbe_inner_fn);
+    sr_test_register_guest_fn(CBE_WORKER_ENTRY, cbe_worker_fn);
+    sr_test_register_guest_fn(CBE_MAIN_ENTRY, cbe_main_fn);
+    memset(&s_cbe, 0, sizeof s_cbe);
+    s_cbe.rc = 0xffffffffu;
+    sched_run(CBE_MAIN_ENTRY, 0u, 0u);
+    expect(s_cbe.main_done && s_cbe.outer == CBE_WAYS && s_cbe.inner == 1u && s_cbe.returned == 0u &&
+               s_cbe.rc == 0u,
+           "callback exit: every worker ends inside its callback");
+    char msg[192];
+    for (int i = 0; i < CBE_WAYS; i++) {
+        snprintf(msg, sizeof msg, "callback exit: after %s, 100 callbacks created and deleted stay "
+                 "within one growth step (len %zu)", way[i], s_cbe.len[i]);
+        expect(s_cbe.len[i] <= 64u, msg);
+    }
+    snprintf(msg, sizeof msg, "callback exit: a thread asleep inside its callback does not make the "
+             "table grow either (len %zu)", s_cbe.len_inside);
+    expect(s_cbe.len_inside <= 64u, msg);
+    sr_test_guest_fn_reset();
+    s_cur = -1;
+}
+
+/* The single pass of sceKernelDelayThreadCB(0) keeps its place when a body makes the table drop
+ * deleted slots. A deleted callback stands before both, so the second one's slot moves down while
+ * the first runs. A callback the body creates and notifies waits for the next pump. */
+static uint32_t s_cbp_new;
+static void cbp_churn_fn(CpuState *cpu) {
+    wakeup_record(1u, cpu);
+    if (s_cbp_new) return;
+    (void)cbe_churn();
+    s_cbp_new = wakeup_create_callback(WAKEUP_FIRST_NAME, "cbp-new", WAKEUP_SECOND_ENTRY, 0x99u);
+    (void)wakeup_notify(s_cbp_new, 0x77u);
+}
+
+static void test_callback_single_pass_survives_dropped_slots(void) {
+    reset_fixture();
+    sr_hle_init();
+    sr_test_guest_fn_reset();
+    sr_test_register_guest_fn(WAKEUP_FIRST_ENTRY, cbp_churn_fn);
+    sr_test_register_guest_fn(WAKEUP_SECOND_ENTRY, wakeup_second_guest_fn);
+    s_wakeup_log_len = 0u;
+    s_cbp_new = 0u;
+    TCB *owner = fixture_thread(0x3419u, TH_RUNNING, 32);
+    owner->started = 1;
+    s_cur = (int)(owner - s_tcb);
+    (void)cbe_churn();   /* leaves deleted slots at the start of the table */
+    const uint32_t gone = wakeup_create_callback(WAKEUP_FIRST_NAME, "cbp-gone", WAKEUP_FIRST_ENTRY, 0u);
+    const uint32_t first = wakeup_create_callback(WAKEUP_FIRST_NAME, "cbp-first",
+                                                  WAKEUP_FIRST_ENTRY, WAKEUP_FIRST_COMMON);
+    const uint32_t second = wakeup_create_callback(WAKEUP_SECOND_NAME, "cbp-second",
+                                                   WAKEUP_SECOND_ENTRY, WAKEUP_SECOND_COMMON);
+    wakeup_delete_callback(gone);
+    const int slot = sr_callback_find_in_table(second);
+    expect(wakeup_notify(second, WAKEUP_SECOND_NOTIFY) == 0u &&
+               wakeup_notify(first, WAKEUP_FIRST_NOTIFY) == 0u, "callback pass: both are notified");
+    const uint32_t delay_cb = hle_selftest_nid("sceKernelDelayThreadCB");
+    expect(b1_call(delay_cb, 0u, 0u, 0u, 0u) == 0u && sr_callback_find_in_table(second) < slot,
+           "callback pass: the second callback's slot moved while the first one ran");
+    expect(s_wakeup_log_len == 2u && wakeup_log_is(0u, 1u, WAKEUP_FIRST_NOTIFY, WAKEUP_FIRST_COMMON) &&
+               wakeup_log_is(1u, 2u, WAKEUP_SECOND_NOTIFY, WAKEUP_SECOND_COMMON),
+           "callback pass: each callback runs once, in creation order, and the new one does not");
+    expect(b1_call(delay_cb, 0u, 0u, 0u, 0u) == 0u && s_wakeup_log_len == 3u &&
+               wakeup_log_is(2u, 2u, 0x77u, 0x99u),
+           "callback pass: the new callback runs in the next pass");
+    wakeup_delete_callback(first);
+    wakeup_delete_callback(second);
+    wakeup_delete_callback(s_cbp_new);
+    sr_test_guest_fn_reset();
+    s_cur = -1;
+}
+
 /* A player quit request (#1392) notifies the callback registered with
  * sceKernelRegisterExitCallback once, through sr_callback_notify, and its body runs on the
  * owner thread at the next callback-servicing point. A repeat request does not notify again;
@@ -85487,6 +85635,8 @@ static int hle_selftest_main(int argc, char **argv) {
     test_delay_threadcb_zero_bounds_a_self_renotifying_callback();
     test_callback_check_pump_services_pending_in_slot_order();
     test_callback_table_reuses_deleted_slots_in_creation_order();
+    test_callback_table_after_a_thread_ends_inside_a_callback();
+    test_callback_single_pass_survives_dropped_slots();
     test_quit_request_notifies_registered_exit_callback();
     test_quit_stop_decision();
     test_io_devctl_memstick_callback_notify();
