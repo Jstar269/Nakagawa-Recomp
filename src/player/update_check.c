@@ -23,6 +23,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #if defined(_WIN32) || defined(_WIN64)
 #include <windows.h>
@@ -1373,6 +1374,64 @@ static bool remove_staging(const char *staging) {
     return false;
 }
 
+static int move_host_rename(void *context, const char *from, const char *to, int *os_error) {
+    int moved = nk_rename_utf8(from, to);
+    *os_error = moved == 0 ? 0 : nk_platform_last_os_error();
+    (void)context;
+    return moved;
+}
+
+static bool move_host_held(void *context, int os_error) {
+    (void)context;
+    return nk_platform_os_error_is_held(os_error);
+}
+
+static void move_host_pause(void *context, unsigned milliseconds) {
+    (void)context;
+#if defined(_WIN32) || defined(_WIN64)
+    Sleep(milliseconds);
+#else
+    struct timespec pause = {(time_t)(milliseconds / 1000u),
+                             (long)(milliseconds % 1000u) * 1000000L};
+    (void)nanosleep(&pause, NULL);
+#endif
+}
+
+NkUpdateMoveResult nk_update_move_staging(const char *staging, const char *target_dir,
+                                          const NkUpdateMoveHost *host) {
+    static const NkUpdateMoveHost this_computer = {move_host_rename, move_host_held,
+                                                   move_host_pause, NULL};
+    static const unsigned waits_ms[NK_UPDATE_MOVE_TRIES - 1] = {100u,  250u,  500u, 1000u,
+                                                                1000u, 1000u, 1000u};
+    char mark[NK_MAX_PATH];
+    NkUpdateMoveResult result = NK_UPDATE_MOVE_FAILED;
+    if (!staging || !target_dir || !staging_mark_path(staging, mark, sizeof(mark))) return result;
+    if (!host) host = &this_computer;
+    for (unsigned tried = 0u;;) {
+        int os_error = 0;
+        bool held;
+        if (nk_remove_utf8(mark) != 0 && !nk_platform_path_missing(mark)) {
+            /* One written again below can itself be held for a moment. */
+            result = NK_UPDATE_MOVE_MARK_LEFT;
+            held = tried > 0u;
+        } else {
+            if (host->rename(host->context, staging, target_dir, &os_error) == 0) {
+                return NK_UPDATE_MOVE_DONE;
+            }
+            result = NK_UPDATE_MOVE_FAILED;
+            held = host->held(host->context, os_error) && nk_platform_dir_exists(staging) &&
+                   nk_platform_path_missing(target_dir);
+            /* Marked again, so a copy the clean-up cannot remove, or one left by a player closed
+               during the wait, is still Nakagawa's own to remove on the next try. */
+            (void)write_staging_mark(mark);
+        }
+        if (++tried == NK_UPDATE_MOVE_TRIES || !held) break;
+        host->pause(host->context, waits_ms[tried - 1u]);
+    }
+    (void)remove_staging(staging);
+    return result;
+}
+
 bool nk_update_claim_staging(const char *staging, NkUpdateError *error) {
     char mark[NK_MAX_PATH];
     char text[512];
@@ -1965,22 +2024,17 @@ bool nk_update_install(const char *zip_path, const char *target_dir, const char 
 #else
     /* The mark goes before the folder takes the new version's name: the installed
        folder holds exactly the release's files. */
-    if (nk_remove_utf8(staging_mark) != 0) {
-        (void)remove_staging(staging);
-        snprintf(text, sizeof(text),
-                 NK_UI_STR(UPDATE_INSTALL_FINISH_FAILED_BODY), staging);
-        set_error(error, "UPDATE_INSTALL_MOVE_FAILED", NK_UI_STR(UPDATE_TITLE_INSTALL_FAILED), text);
-        return false;
-    }
-    if (nk_rename_utf8(staging, target_dir) != 0) {
-        /* Marked again before the clean-up, so a copy the clean-up cannot remove (a file
-           held open) is still Nakagawa's own to remove on the next try. */
-        (void)write_staging_mark(staging_mark);
-        (void)remove_staging(staging);
-        snprintf(text, sizeof(text),
-                 NK_UI_STR(UPDATE_INSTALL_MOVE_FAILED_BODY), target_dir);
-        set_error(error, "UPDATE_INSTALL_MOVE_FAILED", NK_UI_STR(UPDATE_TITLE_INSTALL_FAILED), text);
-        return false;
+    {
+        NkUpdateMoveResult moved = nk_update_move_staging(staging, target_dir, NULL);
+        if (moved != NK_UPDATE_MOVE_DONE) {
+            if (moved == NK_UPDATE_MOVE_MARK_LEFT) {
+                snprintf(text, sizeof(text), NK_UI_STR(UPDATE_INSTALL_FINISH_FAILED_BODY), staging);
+            } else {
+                snprintf(text, sizeof(text), NK_UI_STR(UPDATE_INSTALL_MOVE_FAILED_BODY), target_dir);
+            }
+            set_error(error, "UPDATE_INSTALL_MOVE_FAILED", NK_UI_STR(UPDATE_TITLE_INSTALL_FAILED), text);
+            return false;
+        }
     }
     return true;
 #endif

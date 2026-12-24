@@ -513,7 +513,8 @@ default. Use **−** and **+** to choose **Off** or one to twenty versions. **Of
 automatic backups. Only **Before play**
 backups count toward this limit. To recover an older version, open the game's **Saves** page,
 find the backup in the list and choose **Restore**. If a backup fails, the game still starts
-and the Library shows a notice. A developer launch using a different Memory Stick folder
+and the Library shows a notice. A save that another program changes during the backup, also on the
+second try, fails it, and the developer log names the file. A developer launch using a different Memory Stick folder
 uses its own saves and skips the automatic backup. If that folder holds files and automatic
 backups are enabled, the developer log records `SAVE_BACKUP_SKIPPED`.
 

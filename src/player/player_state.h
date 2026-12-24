@@ -3087,7 +3087,7 @@ typedef struct {
     NkLaunchDataRootStatus data_root_status;
     char package_error[2048];
     char data_root_reason[1024];
-    char save_backup_error[256];
+    char save_backup_error[384];   /* holds the longest reason with the file it names, whole */
     bool save_backup_redirected;
     /* The play mode the session runs in (Authentic, Enhanced or Ace). */
     PlayerPlayMode play_mode;

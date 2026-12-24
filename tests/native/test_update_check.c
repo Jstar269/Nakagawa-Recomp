@@ -3596,6 +3596,151 @@ static void test_interrupted_install_staging(void) {
     printf("[UPDATE_CHECK_TEST] interrupted install staging: PASS\n");
 }
 
+/* The computer of nk_update_move_staging: refuses the first `refusals` renames, then moves. */
+typedef struct {
+    const char *staging;
+    const char *mark;
+    unsigned refusals;
+    int error;
+    const char *appears;   /* a folder that is there once a rename was refused, or NULL */
+    unsigned renames, pauses, waited_ms;
+} MoveFixture;
+
+#define MOVE_FIXTURE_HELD 32
+#define MOVE_FIXTURE_OTHER 17
+
+static int move_fixture_rename(void *context, const char *from, const char *to, int *os_error) {
+    MoveFixture *fixture = (MoveFixture *)context;
+    /* The folder that takes the new name never carries the mark. */
+    assert(strcmp(from, fixture->staging) == 0 && nk_platform_path_missing(fixture->mark));
+    if (++fixture->renames <= fixture->refusals) {
+        if (fixture->appears) assert(nk_platform_mkdir_p(fixture->appears));
+        *os_error = fixture->error;
+        return -1;
+    }
+    return nk_rename_utf8(from, to);
+}
+
+static bool move_fixture_held(void *context, int os_error) {
+    (void)context;
+    return os_error == MOVE_FIXTURE_HELD;
+}
+
+static void move_fixture_pause(void *context, unsigned milliseconds) {
+    MoveFixture *fixture = (MoveFixture *)context;
+    /* A player closed now leaves a folder the next install knows as its own. */
+    assert(nk_platform_file_exists(fixture->mark));
+    fixture->pauses++;
+    fixture->waited_ms += milliseconds;
+}
+
+#if defined(_WIN32) || defined(_WIN64)
+/* Windows' own refusal, for a file in the folder that is let go in the second wait. */
+typedef struct {
+    FILE *file;
+    unsigned renames, pauses;
+} MoveHeldFile;
+
+static int move_held_rename(void *context, const char *from, const char *to, int *os_error) {
+    int moved = nk_rename_utf8(from, to);
+    *os_error = moved == 0 ? 0 : nk_platform_last_os_error();
+    ((MoveHeldFile *)context)->renames++;
+    return moved;
+}
+
+static bool move_held_held(void *context, int os_error) {
+    (void)context;
+    return nk_platform_os_error_is_held(os_error);
+}
+
+static void move_held_pause(void *context, unsigned milliseconds) {
+    MoveHeldFile *held = (MoveHeldFile *)context;
+    (void)milliseconds;
+    if (++held->pauses == 2u) {
+        fclose(held->file);
+        held->file = NULL;
+    }
+}
+#endif
+
+/* #5900: a program that holds a file of the new version for a moment does not fail the
+   install; one that never lets go, and any other error, does. */
+static void test_move_staging_waits(void) {
+    char sep = nk_platform_path_separator();
+    char staging[NATIVE_TEST_PATH_MAX + 64];
+    char target[NATIVE_TEST_PATH_MAX + 48];
+    char mark[NATIVE_TEST_PATH_MAX + 128];
+    char program[NATIVE_TEST_PATH_MAX + 96];
+    char moved[NATIVE_TEST_PATH_MAX + 64];
+    char moved_mark[NATIVE_TEST_PATH_MAX + 128];
+    NkUpdateError error;
+    MoveFixture fixture;
+    NkUpdateMoveHost host = {move_fixture_rename, move_fixture_held, move_fixture_pause, &fixture};
+    snprintf(target, sizeof(target), "%s%cnakagawa-recomp-0.5.0-windows-x64",
+             native_test_get_root(), sep);
+    snprintf(staging, sizeof(staging), "%s.partial", target);
+    snprintf(mark, sizeof(mark), "%s%c%s", staging, sep, NK_UPDATE_STAGING_MARK);
+    snprintf(program, sizeof(program), "%s%cplayer.exe", staging, sep);
+    snprintf(moved, sizeof(moved), "%s%cplayer.exe", target, sep);
+    snprintf(moved_mark, sizeof(moved_mark), "%s%c%s", target, sep, NK_UPDATE_STAGING_MARK);
+
+    /* Held for two tries. */
+    assert(nk_update_claim_staging(staging, &error));
+    write_file(program);
+    fixture = (MoveFixture){staging, mark, 2u, MOVE_FIXTURE_HELD, NULL, 0u, 0u, 0u};
+    assert(nk_update_move_staging(staging, target, &host) == NK_UPDATE_MOVE_DONE);
+    assert(fixture.renames == 3u && fixture.pauses == 2u);
+    assert(nk_platform_file_exists(moved) && nk_platform_path_missing(moved_mark));
+    assert(nk_platform_path_missing(staging));
+    assert(nk_platform_remove_tree(target, NULL));
+
+    /* Held for good: a fixed number of tries, then the clean-up. */
+    assert(nk_update_claim_staging(staging, &error));
+    write_file(program);
+    fixture = (MoveFixture){staging, mark, 1000u, MOVE_FIXTURE_HELD, NULL, 0u, 0u, 0u};
+    assert(nk_update_move_staging(staging, target, &host) == NK_UPDATE_MOVE_FAILED);
+    assert(fixture.renames == NK_UPDATE_MOVE_TRIES);
+    assert(fixture.pauses == NK_UPDATE_MOVE_TRIES - 1u && fixture.waited_ms <= 10000u);
+    assert(nk_platform_path_missing(staging) && nk_platform_path_missing(target));
+
+    /* Any other error: one try, no wait. */
+    assert(nk_update_claim_staging(staging, &error));
+    fixture = (MoveFixture){staging, mark, 1000u, MOVE_FIXTURE_OTHER, NULL, 0u, 0u, 0u};
+    assert(nk_update_move_staging(staging, target, &host) == NK_UPDATE_MOVE_FAILED);
+    assert(fixture.renames == 1u && fixture.pauses == 0u);
+    assert(nk_platform_path_missing(staging));
+
+    /* Access denied because the new folder's name is taken: waiting would not help. */
+    assert(nk_update_claim_staging(staging, &error));
+    fixture = (MoveFixture){staging, mark, 1000u, MOVE_FIXTURE_HELD, target, 0u, 0u, 0u};
+    assert(nk_update_move_staging(staging, target, &host) == NK_UPDATE_MOVE_FAILED);
+    assert(fixture.renames == 1u && fixture.pauses == 0u);
+    assert(nk_platform_path_missing(staging) && nk_platform_dir_exists(target));
+    assert(nk_platform_remove_tree(target, NULL));
+
+#if defined(_WIN32) || defined(_WIN64)
+    {
+        MoveHeldFile held = {NULL, 0u, 0u};
+        NkUpdateMoveHost windows = {move_held_rename, move_held_held, move_held_pause, &held};
+        assert(nk_update_claim_staging(staging, &error));
+        write_file(program);
+        held.file = nk_fopen_utf8(program, "rb");
+        assert(held.file != NULL);
+        assert(nk_update_move_staging(staging, target, &windows) == NK_UPDATE_MOVE_DONE);
+        assert(held.renames == 3u && held.pauses == 2u);
+        assert(nk_platform_file_exists(moved) && nk_platform_path_missing(moved_mark));
+        assert(nk_platform_remove_tree(target, NULL));
+    }
+#endif
+    /* This computer's own calls. */
+    assert(nk_update_claim_staging(staging, &error));
+    write_file(program);
+    assert(nk_update_move_staging(staging, target, NULL) == NK_UPDATE_MOVE_DONE);
+    assert(nk_platform_file_exists(moved) && nk_platform_path_missing(moved_mark));
+    assert(nk_platform_remove_tree(target, NULL));
+    printf("[UPDATE_CHECK_TEST] the new version's folder waits for a held file: PASS\n");
+}
+
 #if defined(_WIN32) || defined(_WIN64) || (defined(__linux__) && !defined(__ANDROID__))
 static bool fixture_archive_identity(const char *path, NkUpdateArchiveIdentity *identity) {
     FILE *file = nk_fopen_utf8(path, "rb");
@@ -4665,6 +4810,7 @@ int main(int argc, char **argv) {
     test_linux_transport();
     test_install_folder();
     test_interrupted_install_staging();
+    test_move_staging_waits();
 #if defined(_WIN32) || defined(_WIN64)
     test_install_listed_names();
     test_install_checks_the_zip_again();

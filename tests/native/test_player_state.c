@@ -15400,6 +15400,28 @@ static size_t saves_test_backups(PlayerApp *app) {
     return total;
 }
 
+static char s_saves_coming_path[NK_MAX_PATH * 3];
+static unsigned s_saves_coming_calls;
+
+/* A file there at one look of the backup and not at the other, on each try. */
+static void saves_test_file_comes(void) {
+    ++s_saves_coming_calls;
+    if (s_saves_coming_calls == 1u) {
+        write_text_file(s_saves_coming_path, "new");
+    } else {
+        assert(nk_remove_utf8(s_saves_coming_path) == 0);
+    }
+}
+
+static void saves_test_file_goes(void) {
+    ++s_saves_coming_calls;
+    if (s_saves_coming_calls == 1u) {
+        assert(nk_remove_utf8(s_saves_coming_path) == 0);
+    } else {
+        write_text_file(s_saves_coming_path, "back");
+    }
+}
+
 /* #2098 review B1, S2 and S3, through the fault seams (NK_SAVES_TEST_SEAMS): nothing is
    replaced or deleted without a backup that holds every entry and is on the disk; a
    refused rename is undone; a restore that fails part way changes nothing. */
@@ -15495,6 +15517,25 @@ static void test_saves_change_nothing_without_a_whole_backup(void) {
                                             sizeof(error)));
     assert(saves_test_has_text(data_bin, "changed bytes") && app->game_count == 2);
     nk_zip_test_fail(NK_ZIP_SEAM_LIST_FAIL, 0u);
+
+    /* #5900: a file that appears or goes during the backup is a change as well, by name. */
+    for (int gone = 0; gone < 2; ++gone) {
+        removal_test_path(s_saves_coming_path, sizeof(s_saves_coming_path), save_dir, "ZLAST.BIN",
+                          NULL, NULL);
+        if (gone) write_text_file(s_saves_coming_path, "there first");
+        s_saves_coming_calls = 0u;
+        g_nk_zip_test_before_confirm = gone ? saves_test_file_goes : saves_test_file_comes;
+        assert(player_app_back_up_saves(app, 0, "20261105-100550", PLAYER_SAVE_BACKUP_MANUAL,
+                                        backup, sizeof(backup), error, sizeof(error)) ==
+               PLAYER_SAVES_FAILED);
+        g_nk_zip_test_before_confirm = NULL;
+        assert(s_saves_coming_calls == 2u);
+        assert(strstr(error, nk_zip_status_message(NK_ZIP_ERR_CHANGED)) != NULL);
+        assert(strstr(error, "ZLAST.BIN.") != NULL);
+        assert(saves_test_backups(app) == before);
+        assert(saves_test_entries_containing(backups, ".part") == 0u);
+        (void)nk_remove_utf8(s_saves_coming_path);
+    }
 
     /* S3: the restored saves refused at the last rename (renames: the before-restore backup,
        the saves aside, the restored folder in): the old saves go back. */
@@ -32354,6 +32395,28 @@ static void run_memstick_stock_entry(const char *self) {
 
 /* The production launch route starts a synthetic child that writes to its
    Memory Stick. Remove that child marker after each run to isolate each edit. */
+#if defined(NK_SAVES_TEST_SEAMS)
+/* Another program that writes a save between the backup's two looks at it (#5900). */
+static const char *s_saves_writer_path;
+static unsigned s_saves_writer_calls;
+static unsigned s_saves_writer_writes;   /* it stops after so many */
+
+static void saves_test_writer(void) {
+    char text[32];
+    if (++s_saves_writer_calls > s_saves_writer_writes) return;
+    /* Always as long as before: the size alone tells nothing. */
+    snprintf(text, sizeof(text), "write %04u", s_saves_writer_calls);
+    write_text_file(s_saves_writer_path, text);
+}
+
+static void saves_test_writer_start(const char *path, unsigned writes) {
+    s_saves_writer_path = path;
+    s_saves_writer_calls = 0u;
+    s_saves_writer_writes = writes;
+    g_nk_zip_test_before_confirm = saves_test_writer;
+}
+#endif
+
 static void saves_test_launch(PlayerApp *app, const char *folder) {
     assert(player_app_launch_game(app, 0));
     assert(app->is_game_running);
@@ -32536,6 +32599,48 @@ static void test_automatic_launch_save_backups(const char *self) {
     assert(!app->save_backup_failed);
     assert(dev_log_count(app, "SAVE_BACKUP_FAILED") == failures_before + 1u);
     assert(saves_test_entries_containing(backups, "-before-launch") == 1u);
+
+    /* #5900: a program that has the save open for writing, but leaves it alone, does not stop
+       the backup. Only Windows can refuse such a file. */
+    {
+        PlayerSaveBackup snapshot[2];
+        const char *const file = "PSP/SAVEDATA/SVB01883DATA00/EDIT.BIN";
+        write_text_file(renamed, "write 0000");
+        FILE *writer = nk_fopen_utf8(renamed, "r+b");
+        assert(writer != NULL);
+        saves_test_launch(app, saves);
+        fclose(writer);
+        assert(!app->save_backup_failed);
+        assert(player_app_list_save_backups(app, 0, snapshot, 2, NULL) >= 1u);
+        assert(stick_test_zip_text(snapshot[0].path, file, "write 0000"));
+
+        /* It writes once during the backup: the second try holds what it wrote. Failing before:
+           the snapshot held the older bytes and nothing said so. */
+        write_text_file(renamed, "write 9999");
+        saves_test_writer_start(renamed, 1u);
+        saves_test_launch(app, saves);
+        assert(s_saves_writer_calls == 2u && !app->save_backup_failed);
+        assert(player_app_list_save_backups(app, 0, snapshot, 2, NULL) >= 1u);
+        assert(stick_test_zip_text(snapshot[0].path, file, "write 0001"));
+
+        /* It never stops: two tries, no snapshot, the older one kept, the file named, and the
+           game still starts. */
+        char older[NK_MAX_PATH];
+        snprintf(older, sizeof(older), "%s", snapshot[0].path);
+        size_t failed_before = dev_log_count(app, "SAVE_BACKUP_FAILED");
+        write_text_file(renamed, "write 9999");
+        saves_test_writer_start(renamed, 1000u);
+        saves_test_launch(app, saves);
+        g_nk_zip_test_before_confirm = NULL;
+        assert(s_saves_writer_calls == 2u && app->save_backup_failed);
+        assert(dev_log_count(app, "SAVE_BACKUP_FAILED") == failed_before + 1u);
+        assert(dev_log_contains(app, nk_zip_status_message(NK_ZIP_ERR_CHANGED)));
+        assert(dev_log_contains(app, "The file: PSP/SAVEDATA/SVB01883DATA00/EDIT.BIN."));
+        assert(saves_test_entries_containing(backups, "-before-launch") == 1u);
+        assert(nk_platform_file_exists(older));
+        assert(saves_test_entries_containing(backups, ".part") == 0u);
+        puts("AUTO_SAVE_BACKUP a save another program writes PASS");
+    }
 #endif
 
     /* #3623 review: the newest snapshot is stamped ahead of the clock (a clock set back)

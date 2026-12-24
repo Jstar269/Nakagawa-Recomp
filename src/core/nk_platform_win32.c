@@ -2523,14 +2523,14 @@ bool nk_platform_volume_info(const char *path, NkVolumeKind *kind, bool *is_volu
 #define FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS 0x00400000
 #endif
 
-FILE *nk_platform_open_regular_file(const char *path) {
+static FILE *open_regular_file_sharing(const char *path, DWORD share) {
     if (!path || !*path) return NULL;
     WCHAR *wpath = (WCHAR *)malloc(NK_FINAL_PATH_CHARS * sizeof(WCHAR));
     if (!wpath || !utf8_to_wide(path, wpath, NK_FINAL_PATH_CHARS)) {
         free(wpath);
         return NULL;
     }
-    HANDLE handle = CreateFileW(wpath, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING,
+    HANDLE handle = CreateFileW(wpath, GENERIC_READ, share, NULL, OPEN_EXISTING,
                                 FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_SEQUENTIAL_SCAN, NULL);
     free(wpath);
     if (handle == INVALID_HANDLE_VALUE) return NULL;
@@ -2551,6 +2551,14 @@ FILE *nk_platform_open_regular_file(const char *path) {
     FILE *file = _fdopen(fd, "rb");
     if (!file) _close(fd);
     return file;
+}
+
+FILE *nk_platform_open_regular_file(const char *path) {
+    return open_regular_file_sharing(path, FILE_SHARE_READ);
+}
+
+FILE *nk_platform_open_regular_file_shared(const char *path) {
+    return open_regular_file_sharing(path, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE);
 }
 
 bool nk_platform_file_write_time(FILE *file, NkFileWriteTime *out) {
@@ -2916,6 +2924,11 @@ bool nk_platform_os_error_is_disk_full(int os_error) {
 
 bool nk_platform_os_error_is_path_too_long(int os_error) {
     return os_error == ERROR_FILENAME_EXCED_RANGE;
+}
+
+bool nk_platform_os_error_is_held(int os_error) {
+    return os_error == ERROR_SHARING_VIOLATION || os_error == ERROR_LOCK_VIOLATION ||
+           os_error == ERROR_ACCESS_DENIED;
 }
 
 static bool system_font_file_exists(const char *path) {

@@ -723,6 +723,10 @@ bool nk_platform_real_path(const char *path, char *out_path, size_t max_len);
  * the open handle, so the file cannot be swapped for a link between a check and the
  * open. NULL on refusal or failure. */
 FILE *nk_platform_open_regular_file(const char *path);
+/* The same open for a file another program may be writing to. On Windows
+ * nk_platform_open_regular_file refuses such a file, and keeps others from writing while it is
+ * open; this one does neither (#5900). The caller checks that the bytes stayed as they were. */
+FILE *nk_platform_open_regular_file_shared(const char *path);
 
 typedef struct {
     int64_t seconds;
@@ -1153,6 +1157,11 @@ int nk_platform_last_stream_error(void);
 /* Whether an OS error code says that the disk is full, or that a path is too long. */
 bool nk_platform_os_error_is_disk_full(int os_error);
 bool nk_platform_os_error_is_path_too_long(int os_error);
+/* Whether the OS error code of a failed rename can mean that a program has the file, or a file in
+   the folder, open. Win32: a sharing or lock violation, and access denied, which a folder's rename
+   reports for an open file in it, but which can also be a missing permission. POSIX: never, since
+   an open file stops no rename there. */
+bool nk_platform_os_error_is_held(int os_error);
 
 /* The first system UI font file found (Win32: the open-source fonts in the per-user fonts
    folder, then %WINDIR%\Fonts; macOS and Linux: a short table of system font paths).

@@ -101,6 +101,7 @@ typedef enum {
     NK_ZIP_ERR_EXISTS,            /* extraction: the file is in the folder already */
     NK_ZIP_ERR_LEFT_OUT,          /* writing a folder: an entry in it could not be archived */
     NK_ZIP_ERR_INFLATE,           /* a DEFLATE entry's data is damaged (NkZipReadOptions only) */
+    NK_ZIP_ERR_CHANGED,           /* writing a folder: an entry changed meanwhile, twice */
     NK_ZIP_STATUS_COUNT
 } NkZipStatus;
 
@@ -234,7 +235,12 @@ void nk_zip_writer_discard(NkZipWriter *writer);
    cloud service keeps off this computer, an entry that cannot be read, and a
    folder that cannot be listed whole (NK_ZIP_ERR_LEFT_OUT or NK_ZIP_ERR_IO,
    with the folder it was in). On failure no file is left at zip_path. When
-   given, *out_entries and *out_bytes say what went in. */
+   given, *out_entries and *out_bytes say what went in.
+   A file another program has open for writing is read too (#5900). So everything
+   is read a second time once it is in the archive, and an entry that is new, gone
+   or different then makes one more try from the start; when that one finds a
+   change as well, the archive fails with NK_ZIP_ERR_CHANGED and that entry. A
+   finished archive therefore holds the files as they all were at one moment. */
 NkZipStatus nk_zip_write_folder(const char *folder, const char *zip_path, uint16_t dos_date,
                                 uint16_t dos_time, size_t *out_entries, uint64_t *out_bytes,
                                 NkZipError *err);
@@ -287,6 +293,9 @@ typedef enum {
 void nk_zip_test_fail(NkZipSeam seam, unsigned nth);
 unsigned nk_zip_test_calls(NkZipSeam seam);
 void nk_zip_test_reset(void);
+/* Runs between the two times nk_zip_write_folder and nk_zip_write_paths read the files, on
+   each try; NULL: none. */
+extern void (*g_nk_zip_test_before_confirm)(void);
 #endif
 #endif /* NK_ZIP_NO_HOST_IO */
 
