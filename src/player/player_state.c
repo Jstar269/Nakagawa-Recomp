@@ -8801,6 +8801,9 @@ bool player_android_inbox_notice(const GameRecord *checked, const GameRecord *sh
                                  PlayerAndroidInboxNotice *out) {
     memset(out, 0, sizeof(*out));
     if (!player_android_inbox_same_game(checked, shown)) return false;
+    /* A folder that can't be read shows no build, so the page claims none (#5902). The log
+       names it (player_ui_nk_update_inbox). */
+    if (report->result == NK_ANDROID_INBOX_UNREADABLE) return false;
     /* The inbox copy is the build Import or Replace installed before, and the installed build
        that plays has replaced it (#4942): it is older and not needed. One line, and no offer of
        Replace and play, which would switch back to it. The comparison sets this only for a
@@ -8835,8 +8838,6 @@ bool player_android_inbox_notice(const GameRecord *checked, const GameRecord *sh
                         ? NK_UI_STR(TITLE_INBOX_UNKNOWN_INSTALLED)
                         : NK_UI_STR(TITLE_INBOX_UNKNOWN_READ);
         break;
-    /* NONE, SAME and CANCELLED, and UNREADABLE (#5902): a folder that can't be read shows no
-       build, so the page claims none. The log names it (player_ui_nk_update_inbox). */
     default: return false;
     }
     if (report->installed_plays) out->plays = NK_UI_STR(TITLE_INBOX_PLAYS);

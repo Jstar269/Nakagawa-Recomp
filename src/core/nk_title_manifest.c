@@ -6847,6 +6847,23 @@ static bool android_inbox_file_unreadable(const char *base, const char *relative
     return false;
 }
 
+#if defined(NK_TITLE_MANIFEST_TEST_SEAMS)
+bool (*nk_title_manifest_test_folder_denied)(const char *folder);
+#endif
+
+/* True when the system won't say what `folder` holds under `name`: the folder, or one above
+ * it, can't be searched. A name that is not there, or is there, is an answer. */
+static bool android_inbox_folder_denied(const char *folder, const char *name) {
+    char path[NK_MAX_PATH * 2];
+    uint64_t size;
+#if defined(NK_TITLE_MANIFEST_TEST_SEAMS)
+    if (nk_title_manifest_test_folder_denied && nk_title_manifest_test_folder_denied(folder))
+        return true;
+#endif
+    return package_join_path(path, sizeof(path), folder, name) &&
+           nk_platform_inspect_entry(path, &size) == NK_ENTRY_UNKNOWN;
+}
+
 /* The files of one side that the decision reads, and no other: the package's completion
  * record and the files it lists, and the side's identity record. The inbox is read as
  * Import stages it, so a file its record does not list is never looked at. The installed
@@ -7053,23 +7070,6 @@ static bool android_import_record_names(const char *root, const char *disc, cons
                  strcmp(recorded, digest) == 0;
     if (record) json_free(record);
     return names;
-}
-
-#if defined(NK_TITLE_MANIFEST_TEST_SEAMS)
-bool (*nk_title_manifest_test_folder_denied)(const char *folder);
-#endif
-
-/* True when the system won't say what `folder` holds under `name`: the folder, or one above
- * it, can't be searched. A name that is not there, or is there, is an answer. */
-static bool android_inbox_folder_denied(const char *folder, const char *name) {
-    char path[NK_MAX_PATH * 2];
-    uint64_t size;
-#if defined(NK_TITLE_MANIFEST_TEST_SEAMS)
-    if (nk_title_manifest_test_folder_denied && nk_title_manifest_test_folder_denied(folder))
-        return true;
-#endif
-    return package_join_path(path, sizeof(path), folder, name) &&
-           nk_platform_inspect_entry(path, &size) == NK_ENTRY_UNKNOWN;
 }
 
 NkAndroidInboxComparison nk_title_manifest_compare_android_package(

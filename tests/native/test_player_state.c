@@ -6613,6 +6613,11 @@ static void assert_android_inbox_notice(const GameRecord *game, const NkAndroidI
     for (int shared = 0; shared < 2; ++shared) {
         bool shown = player_android_inbox_notice(game, game, report, shared != 0, &notice);
         NkAndroidInboxComparison result = report->result;
+        /* An inbox folder that can't be read shows no build, so the page claims none (#5902). */
+        if (result == NK_ANDROID_INBOX_UNREADABLE) {
+            assert(!shown && !notice.state);
+            continue;
+        }
         /* An inbox copy this app imported before, since replaced (#4942): one line. */
         if (report->inbox_imported && report->installed_plays) {
             assert(shown && strcmp(notice.state, NK_UI_EN_TITLE_INBOX_IMPORTED) == 0);
@@ -6620,7 +6625,7 @@ static void assert_android_inbox_notice(const GameRecord *game, const NkAndroidI
             continue;
         }
         if (result == NK_ANDROID_INBOX_SAME || result == NK_ANDROID_INBOX_NONE ||
-            result == NK_ANDROID_INBOX_CANCELLED || result == NK_ANDROID_INBOX_UNREADABLE) {
+            result == NK_ANDROID_INBOX_CANCELLED) {
             assert(!shown && !notice.state);
             continue;
         }
