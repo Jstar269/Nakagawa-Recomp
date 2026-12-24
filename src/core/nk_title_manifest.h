@@ -548,6 +548,11 @@ void nk_title_manifest_test_set_validation_checkpoint(
 void nk_title_manifest_test_fail_android_file_step(unsigned step);
 /* Folders for which this returns false are as unusable as one another user owns (#5535). */
 extern bool (*nk_title_manifest_test_folder_usable)(const char *path);
+/* What the volume an import copies to says is free, in place of the real answer; false: it
+   cannot be asked (#4932). */
+extern bool (*nk_title_manifest_test_free_space)(const char *path, uint64_t *available);
+/* The errno every write of an import's copy fails with (0 turns it off). */
+extern int nk_title_manifest_test_import_write_error;
 /* Fail the steps of nk_title_manifest_replace_android_package's swap whose bits are set: 1 the
    installed package's move aside, 2 the new one's move into place, 4 the old one's move back
    after that fails, 8 the packages folder's sync after both moves (0 turns it off). */

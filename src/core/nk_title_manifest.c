@@ -13,6 +13,7 @@
 #include "nk_platform.h"
 #include "nk_shared_helpers.h"
 #include <ctype.h>
+#include <errno.h>
 #include <float.h>
 #include <math.h>
 #include <stdarg.h>
@@ -6454,10 +6455,43 @@ static NkRuntimePackageStatus nk_title_manifest_validate_aot_package_checked(
     return NK_RUNTIME_PACKAGE_OK;
 }
 
+/* Why a copy into staging stopped, for the reason the player reads (#4932). */
+typedef struct {
+    bool no_space; /* the device's own error for the write said so */
+    bool missing;  /* `file` is not in the folder it is copied from */
+    char file[NK_MAX_PATH]; /* relative to that folder */
+} PackageCopyProblem;
+
+#if defined(NK_TITLE_MANIFEST_TEST_SEAMS)
+bool (*nk_title_manifest_test_free_space)(const char *path, uint64_t *available);
+int nk_title_manifest_test_import_write_error;
+static bool package_import_free_space(const char *path, uint64_t *available) {
+    return nk_title_manifest_test_free_space ? nk_title_manifest_test_free_space(path, available)
+                                             : nk_platform_available_disk_bytes(path, available);
+}
+static size_t package_import_write(const void *data, size_t count, FILE *output) {
+    if (!nk_title_manifest_test_import_write_error) return fwrite(data, 1, count, output);
+    errno = nk_title_manifest_test_import_write_error;
+    return 0;
+}
+#else
+static bool package_import_free_space(const char *path, uint64_t *available) {
+    return nk_platform_available_disk_bytes(path, available);
+}
+static size_t package_import_write(const void *data, size_t count, FILE *output) {
+    return fwrite(data, 1, count, output);
+}
+#endif
+
 /* Copy into a new, private staging tree. The package validator hashes the
- * copied bytes, so a concurrent edit to the inbox cannot change what Play uses. */
-static bool package_import_copy(const char *from, const char *to, const char *relative) {
+ * copied bytes, so a concurrent edit to the inbox cannot change what Play uses.
+ * A copy that fails says why in `problem`. */
+static bool package_import_copy(const char *from, const char *to, const char *relative,
+                                PackageCopyProblem *problem) {
     char source[NK_MAX_PATH * 2], destination[NK_MAX_PATH * 2], parent[NK_MAX_PATH * 2];
+    snprintf(problem->file, sizeof(problem->file), "%s", relative);
+    problem->missing = package_join_path(source, sizeof(source), from, relative) &&
+                       nk_platform_path_missing(source);
     if (!package_direct_file(from, relative, source, sizeof(source)) ||
         !package_join_path(destination, sizeof(destination), to, relative)) return false;
     const char *slash = strrchr(relative, '/');
@@ -6467,49 +6501,87 @@ static bool package_import_copy(const char *from, const char *to, const char *re
         if (length >= sizeof(subdir)) return false;
         memcpy(subdir, relative, length);
         subdir[length] = '\0';
-        if (!package_join_path(parent, sizeof(parent), to, subdir) ||
-            !nk_platform_mkdir_p_private(parent)) return false;
+        if (!package_join_path(parent, sizeof(parent), to, subdir)) return false;
     } else {
         snprintf(parent, sizeof(parent), "%s", to);
+    }
+    if (!nk_platform_mkdir_p_private(parent)) {
+        problem->no_space = nk_platform_os_error_is_disk_full(nk_platform_last_os_error());
+        return false;
     }
     int64_t size = nk_platform_get_file_size(source);
     if (size < 0) return false;
     FILE *input = nk_platform_open_regular_file(source);
     if (!input) return false;
+    nk_platform_clear_stream_error();
     FILE *output = nk_platform_fopen_private(destination, "wbx");
     bool ok = output != NULL;
     uint8_t buffer[32768];
     while (ok && size > 0) {
         size_t count = size < (int64_t)sizeof(buffer) ? (size_t)size : sizeof(buffer);
         ok = !manifest_cancelled() && fread(buffer, 1, count, input) == count &&
-             fwrite(buffer, 1, count, output) == count;
+             package_import_write(buffer, count, output) == count;
         size -= (int64_t)count;
     }
     if (ok) ok = fgetc(input) == EOF && !ferror(input) && nk_platform_sync_file(output);
-    if (output && fclose(output) != 0) ok = false;
+    /* Read before fclose, which can fail in its own way. */
+    if (!ok) problem->no_space = nk_platform_os_error_is_disk_full(nk_platform_last_stream_error());
+    if (output && fclose(output) != 0 && ok) {
+        problem->no_space = nk_platform_os_error_is_disk_full(nk_platform_last_stream_error());
+        ok = false;
+    }
     fclose(input);
     return ok && nk_platform_sync_dir(parent);
 }
 
-static bool package_import_artifacts(const char *source, const char *destination) {
+/* The completion record in the folder `package`; NULL when it cannot be read. */
+static JsonNode *package_import_completion(const char *package) {
     char path[NK_MAX_PATH * 2], error[128];
     char *text = NULL;
     size_t length = 0;
-    if (!nk_platform_mkdir_p_private(destination) ||
-        !package_import_copy(source, destination, NK_AOT_COMPLETION_MANIFEST) ||
-        !package_direct_file(destination, NK_AOT_COMPLETION_MANIFEST, path, sizeof(path)) ||
-        !package_read_json(path, 1024u * 1024u, NULL, &text, &length, error, sizeof(error))) {
-        return false;
-    }
+    if (!package_direct_file(package, NK_AOT_COMPLETION_MANIFEST, path, sizeof(path)) ||
+        !package_read_json(path, 1024u * 1024u, NULL, &text, &length, error, sizeof(error)))
+        return NULL;
     JsonNode *manifest = json_parse(text, length, error, sizeof(error));
     free(text);
+    return manifest;
+}
+
+/* Adds the size of one file the import copies; one that is not there adds nothing, and the
+ * copy then names it. */
+static void package_import_add_size(const char *from, const char *relative, uint64_t *bytes) {
+    char path[NK_MAX_PATH * 2];
+    int64_t size = package_direct_file(from, relative, path, sizeof(path))
+        ? nk_platform_get_file_size(path) : 0;
+    if (size > 0) *bytes = (uint64_t)size > UINT64_MAX - *bytes ? UINT64_MAX : *bytes + (uint64_t)size;
+}
+
+/* The bytes package_import_artifacts copies: the completion record and the files it lists. */
+static uint64_t package_import_size(const char *source) {
+    uint64_t bytes = 0u;
+    JsonNode *manifest = package_import_completion(source);
+    const JsonNode *artifacts = manifest ? obj_get(manifest, "artifacts") : NULL;
+    package_import_add_size(source, NK_AOT_COMPLETION_MANIFEST, &bytes);
+    for (size_t i = 0; artifacts && artifacts->type == JSON_ARRAY && i < artifacts->u.arr.count; i++) {
+        const char *relative = NULL;
+        if (package_string(obj_get(artifacts->u.arr.items[i], "path"), &relative))
+            package_import_add_size(source, relative, &bytes);
+    }
+    if (manifest) json_free(manifest);
+    return bytes;
+}
+
+static bool package_import_artifacts(const char *source, const char *destination,
+                                     PackageCopyProblem *problem) {
+    if (!package_import_copy(source, destination, NK_AOT_COMPLETION_MANIFEST, problem)) return false;
+    JsonNode *manifest = package_import_completion(destination);
     if (!manifest) return false;
     const JsonNode *artifacts = obj_get(manifest, "artifacts");
     bool ok = artifacts && artifacts->type == JSON_ARRAY && artifacts->u.arr.count != 0;
     for (size_t i = 0; ok && i < artifacts->u.arr.count; i++) {
         const char *relative = NULL;
         ok = package_string(obj_get(artifacts->u.arr.items[i], "path"), &relative) &&
-             package_import_copy(source, destination, relative);
+             package_import_copy(source, destination, relative, problem);
     }
     json_free(manifest);
     return ok && nk_platform_sync_dir(destination);
@@ -6611,8 +6683,7 @@ static PackageImportCheck package_import_check(
          (!package_local_identity_file(user_data_root, disc, existing) ||
           !package_hash_file(identity, expected) || !package_hash_file(existing, actual) ||
           strcmp(expected, actual) != 0))) {
-        snprintf(reason, reason_size,
-                 "The inbox identity could not be installed or conflicts with the library identity.");
+        snprintf(reason, reason_size, "%s", NK_UI_STR(ADAPTER_IMPORT_IDENTITY));
         return PACKAGE_IMPORT_IDENTITY_CONFLICT;
     }
     return PACKAGE_IMPORT_OK;
@@ -7559,6 +7630,14 @@ done:
     return result == BUNDLE_OK;
 }
 
+/* The reason for a copy into staging that failed: free space only when the device named it. */
+static void android_copy_failure(const PackageCopyProblem *problem, char *out, size_t size) {
+    if (problem->no_space) snprintf(out, size, "%s", NK_UI_STR(ADAPTER_IMPORT_NO_SPACE));
+    else snprintf(out, size, problem->missing ? NK_UI_STR(ADAPTER_IMPORT_FILE_MISSING_FORMAT)
+                                              : NK_UI_STR(ADAPTER_IMPORT_FILE_COPY_FORMAT),
+                  problem->file);
+}
+
 /* Import, or Replace (#4498): the inbox package is staged and checked exactly as Import checks
  * it, and the library changes only after that check passes. Replace swaps it for the installed
  * package: the old folder is moved into the staging folder, the new one into its place, and the
@@ -7581,6 +7660,9 @@ static bool android_package_install(
     char leaf[40];
     bool created = false;
     bool keep_staging = false; /* it holds the only copy of the old build */
+    char profile[48];
+    PackageCopyProblem problem = {0};
+    char copy_failure[NK_MAX_PATH + 256];
     if (!inbox || !*inbox || !iso_path || !*iso_path ||
         !nk_manifest_normalize_disc_id(disc_id, disc)) goto done;
     snprintf(package_relative, sizeof(package_relative), "packages/%s", disc);
@@ -7596,25 +7678,42 @@ static bool android_package_install(
         (replace ? !nk_platform_dir_exists(target) || package_path_is_symlink(target) ||
                        !package_path_is_within(user_data_root, target)
                  : !nk_platform_path_missing(target))) goto done;
-    failure = "Could not create private staging for the Android package.";
+    snprintf(profile, sizeof(profile), "experimental/%s/profile.json", disc);
+    /* The whole copy has to fit beside what is there. When the device does not say how much is
+       free, the copy itself finds out. */
+    uint64_t needed = package_import_size(source), available = 0u;
+    package_import_add_size(inbox, identity_relative, &needed);
+    if (is_experimental) package_import_add_size(user_data_root, profile, &needed);
+    if (package_import_free_space(user_data_root, &available) && available < needed) {
+        char need[32], have[32], sizes[160];
+        nk_shared_format_size(need, sizeof(need), needed);
+        nk_shared_format_size(have, sizeof(have), available);
+        snprintf(sizes, sizeof(sizes), NK_UI_STR(ADAPTER_IMPORT_SPACE_FORMAT), need, have);
+        snprintf(copy_failure, sizeof(copy_failure), "%s %s", NK_UI_STR(ADAPTER_IMPORT_NO_SPACE), sizes);
+        failure = copy_failure;
+        goto done;
+    }
+    failure = NK_UI_STR(ADAPTER_IMPORT_STAGING);
     if (!nk_platform_random_bytes(nonce, sizeof(nonce))) goto done;
     snprintf(leaf, sizeof(leaf), ".android-import-%02x%02x%02x%02x%02x%02x%02x%02x",
              (unsigned)nonce[0], (unsigned)nonce[1], (unsigned)nonce[2], (unsigned)nonce[3],
              (unsigned)nonce[4], (unsigned)nonce[5], (unsigned)nonce[6], (unsigned)nonce[7]);
-    failure = NK_UI_STR(ADAPTER_IMPORT_STAGING);
     if (!package_join_path(staging, sizeof(staging), user_data_root, leaf) ||
-        !nk_platform_path_missing(staging) || !nk_platform_mkdir_p_private(staging)) goto done;
-    created = true;
-    failure = NK_UI_STR(ADAPTER_IMPORT_COPY);
-    if (!package_join_path(staged_package, sizeof(staged_package), staging, package_relative) ||
+        !package_join_path(staged_package, sizeof(staged_package), staging, package_relative) ||
         !package_join_path(staged_identity, sizeof(staged_identity), staging, identity_relative) ||
-        !package_import_artifacts(source, staged_package) ||
-        !package_import_copy(inbox, staging, identity_relative)) goto done;
-    if (is_experimental) {
-        char profile[48];
-        snprintf(profile, sizeof(profile), "experimental/%s/profile.json", disc);
-        failure = NK_UI_STR(ADAPTER_IMPORT_PROFILE);
-        if (!package_import_copy(user_data_root, staging, profile)) goto done;
+        !nk_platform_path_missing(staging)) goto done;
+    if (!nk_platform_mkdir_p_private(staging)) {
+        if (nk_platform_os_error_is_disk_full(nk_platform_last_os_error()))
+            failure = NK_UI_STR(ADAPTER_IMPORT_NO_SPACE);
+        goto done;
+    }
+    created = true;
+    if (!package_import_artifacts(source, staged_package, &problem) ||
+        !package_import_copy(inbox, staging, identity_relative, &problem) ||
+        (is_experimental && !package_import_copy(user_data_root, staging, profile, &problem))) {
+        android_copy_failure(&problem, copy_failure, sizeof(copy_failure));
+        failure = copy_failure;
+        goto done;
     }
     NkRuntimePackageInfo info;
     char check_reason[1024];

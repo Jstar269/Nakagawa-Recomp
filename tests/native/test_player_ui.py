@@ -12738,6 +12738,52 @@ class NativePlayerUiTests(unittest.TestCase):
                 self.assertIn("ANDROID_FILE_FAILED", str(run["stderr"]),
                               "the refused file names its code")
 
+    def test_android_title_page_says_what_its_import_folder_holds(self) -> None:
+        """#4932: the page of a game with no package goes by the real look at the import folder:
+        nothing there, the exported folder copied whole, one record missing, or no folder.
+        The core's own test stops at the look's result, and the page's own starts from one."""
+        empty = ("Build this game with Build for Android in Nakagawa on a computer, then choose "
+                 "its .nkandroid file here.")
+        unusable = "The copied folders can't be used. Choose the game's .nkandroid file instead."
+        unavailable = "This app can't import packages on this device."
+        manifest = "packages/{disc}/completion-manifest.json"
+        identity = "title-input-identities/{disc}/title-input-identity.json"
+        cases: tuple[tuple[str, tuple[str, ...] | None, str], ...] = (
+            ("empty", (), empty),
+            ("another game's", (manifest.replace("{disc}", "TEST00099"),
+                                identity.replace("{disc}", "TEST00099")), empty),
+            ("copied one folder too deep", ("export/" + manifest, "export/" + identity), unusable),
+            ("no identity record", (manifest,), unusable),
+            ("no completion record", (identity,), unusable),
+            ("no folder", None, unavailable),
+        )
+        for label, files, sentence in cases:
+            with self.subTest(inbox=label), tempfile.TemporaryDirectory(dir=ROOT) as tmp:
+                session = Path(tmp) / "session.txt"
+                session.write_bytes(b"")
+                inbox = Path(tmp) / "inbox"
+                if files is not None:
+                    inbox.mkdir()
+                for name in files or ():
+                    record = inbox / name.replace("{disc}", "SCAL00000")
+                    record.parent.mkdir(parents=True)
+                    record.write_text("{}", encoding="utf-8")
+                run = self.run_player(
+                    "library", ("WAIT_MS=1000", "KEY_RETURN", "WAIT_MS=500", "WAIT_LAID_OUT=5000"),
+                    wait_background=True, library_titles=1, timeout=120.0,
+                    env_extra={"NK_UI_TEST_ANDROID_TITLE": "1",
+                               "NK_UI_TEST_ANDROID_INBOX": str(inbox),
+                               "NK_UI_TEST_GAME_EVENTS": str(session)})
+                frames = run["frames"]
+                assert isinstance(frames, list)
+                self.assertEqual((frames[-1]["next_route"], frames[-1]["selected_disc"]),
+                                 ("2", "SCAL00000"), "the page of the game without a package")
+                draws = re.findall(r"title_draw running=\d (.*)", str(run["stdout"]))
+                self.assertTrue(draws, "the page was drawn")
+                drawn = " ".join(draws[-1].split())
+                self.assertEqual([text for text in (empty, unusable, unavailable) if text in drawn],
+                                 [sentence], drawn)
+
     def test_android_page_of_an_installed_game_offers_choose_exported_file(self) -> None:
         """#5524: a game with a build keeps Choose exported file, beside PLAY and never the first
         choice, so a newer build can come in; so does one whose build is too old for this player.

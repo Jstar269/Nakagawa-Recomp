@@ -5225,15 +5225,25 @@ static void test_launch_failure_cards_lead_with_a_sentence(void) {
     PlayerLaunchWork *work = (PlayerLaunchWork *)calloc(1, sizeof(PlayerLaunchWork));
     assert(app != NULL && work != NULL);
     nk_library_init(&app->library);
-    assert(strcmp(player_package_not_ready_text(NK_HOST_ANDROID),
+    /* #4932: on a device the card asks for the file "again" only after an import, and names free
+       space only when the import's reason does. */
+    assert(strcmp(player_package_not_ready_text(NK_HOST_ANDROID, true, "Package staging failed."),
                   "Choose the game's .nkandroid file again, then try importing.") == 0);
-    assert(strcmp(player_package_not_ready_text(NK_HOST_WINDOWS),
+    assert(strcmp(player_package_not_ready_text(NK_HOST_ANDROID, true,
+                                                NK_UI_EN_ADAPTER_IMPORT_NO_SPACE " More."),
+                  NK_UI_EN_ADAPTER_IMPORT_FAILED_SPACE) == 0);
+    const char *installed = player_package_not_ready_text(NK_HOST_ANDROID, false,
+                                                          "The build report is missing.");
+    assert(strcmp(installed, NK_UI_EN_ADAPTER_INSTALLED_NOT_READY) == 0);
+    assert(!strstr(installed, "again") && !strstr(installed, "import"));
+    assert(strcmp(player_package_not_ready_text(NK_HOST_WINDOWS, false, ""),
                   "This game isn't ready to start yet. Build or repair its game files, then try again.") == 0);
     work->game_index = -1;
     work->failed_step = PLAYER_LAUNCH_STEP_PACKAGE;
     strcpy(work->package_error, "Package staging failed.");
     assert(!player_app_launch_finish(app, work));
-    assert(strcmp(app->last_error.message, player_package_not_ready_text(nk_platform_host_kind())) == 0);
+    assert(strcmp(app->last_error.message, player_package_not_ready_text(nk_platform_host_kind(), false,
+                                                               work->package_error)) == 0);
     assert(strcmp(app->last_error.boundary_text, work->package_error) == 0);
     /* #4895: this launch names no title that takes its data from the disc, so the card does
        not say to add the disc again. The staging decision test has the title that does. */
@@ -7316,6 +7326,69 @@ static uint8_t *bundle_test_pack(const char *source, const char *disc, size_t *o
     return buf;
 }
 
+#if defined(NK_TITLE_MANIFEST_TEST_SEAMS)
+static int android_staging_left(const char *destination);
+
+static uint64_t g_import_free_bytes;
+static bool g_import_free_known;
+static char g_import_free_asked[NK_MAX_PATH];
+
+static bool android_import_free_space(const char *path, uint64_t *available) {
+    snprintf(g_import_free_asked, sizeof(g_import_free_asked), "%s", path);
+    if (g_import_free_known) *available = g_import_free_bytes;
+    return g_import_free_known;
+}
+
+/* #4932: an import names free space only when space is the cause: the device has less free than
+   the copy takes, or a write failed because the disk is full. With enough free, or when the device
+   does not say how much is, the import goes on: this inbox lacks a guest module, which only the
+   check of the finished copy finds. */
+static void test_android_import_names_free_space(const char *inbox, const char *destination,
+                                                 const char *disc, const char *title_id,
+                                                 const char *iso) {
+    char reason[512], folder[NK_MAX_PATH * 2];
+    uint64_t package_bytes = 0u, identity_bytes = 0u;
+    snprintf(folder, sizeof(folder), "%s/packages/%s", inbox, disc);
+    assert(nk_platform_tree_size(folder, NULL, &package_bytes));
+    snprintf(folder, sizeof(folder), "%s/title-input-identities/%s", inbox, disc);
+    assert(nk_platform_tree_size(folder, NULL, &identity_bytes));
+    const uint64_t needed = package_bytes + identity_bytes;
+    const struct {
+        bool known;
+        uint64_t available;
+        int write_error;
+        const char *says; /* the start of the reason */
+    } cases[] = {
+        {true, needed - 1u, 0, NK_UI_EN_ADAPTER_IMPORT_NO_SPACE " This game needs "},
+        {true, needed, 0, "The packaged guest module is missing"},
+        {false, 0u, 0, "The packaged guest module is missing"},
+        {false, 0u, ENOSPC, NK_UI_EN_ADAPTER_IMPORT_NO_SPACE},
+        {true, needed, EIO, "One of the game's files couldn't be read or copied: completion-manifest.json"},
+    };
+    nk_title_manifest_test_free_space = android_import_free_space;
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        g_import_free_known = cases[i].known;
+        g_import_free_bytes = cases[i].available;
+        g_import_free_asked[0] = '\0';
+        nk_title_manifest_test_import_write_error = cases[i].write_error;
+        assert(!nk_title_manifest_import_android_package(inbox, destination, disc, title_id, false,
+            "EBOOT.BIN", "1.00", iso, SR_CPUSTATE_ABI_VERSION, reason, sizeof(reason)));
+        nk_title_manifest_test_import_write_error = 0;
+        if (strncmp(reason, cases[i].says, strlen(cases[i].says)) != 0) {
+            fprintf(stderr, "Android import space case %zu: %s\n", i, reason);
+            assert(!"the import names its own cause");
+        }
+        const bool space = i == 0u || i == 3u;
+        assert((strstr(reason, "space") != NULL) == space);
+        assert((strcmp(player_package_not_ready_text(NK_HOST_ANDROID, true, reason),
+                       NK_UI_EN_ADAPTER_IMPORT_FAILED_SPACE) == 0) == space);
+        assert(strcmp(g_import_free_asked, destination) == 0 && android_staging_left(destination) == 0);
+    }
+    nk_title_manifest_test_free_space = NULL;
+    puts("[PLAYER_STATE_TEST] Android import names free space only when it is the cause PASS");
+}
+#endif
+
 static void test_android_package_import_validates_before_publish(void) {
     const NkTitleEntry *title = NULL;
     for (int i = 0; i < nk_title_catalog_count && !title; i++) {
@@ -7330,7 +7403,7 @@ static void test_android_package_import_validates_before_publish(void) {
     char root[NK_MAX_PATH], inbox[NK_MAX_PATH + 32], destination[NK_MAX_PATH + 32];
     char iso[NK_MAX_PATH + 32], seed[NK_MAX_PATH + 32], package[NK_MAX_PATH + 60];
     char path[NK_MAX_PATH + 128], library[NK_MAX_PATH + 128], image[NK_MAX_PATH + 128];
-    char installed[NK_MAX_PATH + 74], identity[NK_MAX_PATH + 139], reason[512];
+    char installed[NK_MAX_PATH + 74], identity[NK_MAX_PATH + 139], reason[512], expected_reason[512];
     assert(nk_platform_get_path(NK_PATH_CACHE, root, sizeof(root)));
     snprintf(inbox, sizeof(inbox), "%s/android-import-inbox", root);
     snprintf(destination, sizeof(destination), "%s/android-import-destination", root);
@@ -7383,8 +7456,14 @@ static void test_android_package_import_validates_before_publish(void) {
     assert(nk_rename_utf8(inbox_identity, path) == 0);
     assert(!nk_title_manifest_import_android_package(inbox, destination, disc, title->id,
         false, "EBOOT.BIN", "1.00", iso, SR_CPUSTATE_ABI_VERSION, reason, sizeof(reason)));
-    assert(strstr(reason, "title input identity") && strstr(reason, "free space"));
+    /* The reason names the record, and free space only when space is the cause (#4932). */
+    snprintf(expected_reason, sizeof(expected_reason), NK_UI_EN_ADAPTER_IMPORT_FILE_MISSING_FORMAT,
+             inbox_identity + strlen(inbox) + 1u);
+    assert(strcmp(reason, expected_reason) == 0 && !strstr(reason, "space"));
     assert(nk_rename_utf8(path, inbox_identity) == 0);
+#if defined(NK_TITLE_MANIFEST_TEST_SEAMS)
+    test_android_import_names_free_space(inbox, destination, disc, title->id, iso);
+#endif
     /* The package and its completion record can otherwise agree while omitting a guest module. */
     assert(!nk_title_manifest_import_android_package(inbox, destination, disc, title->id,
         false, "EBOOT.BIN", "1.00", iso, SR_CPUSTATE_ABI_VERSION, reason, sizeof(reason)));

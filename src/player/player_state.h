@@ -3113,7 +3113,10 @@ typedef struct {
 } PlayerLaunchWork;
 
 bool player_app_launch_begin(PlayerApp *app, int game_index, PlayerLaunchWork *work);
-const char *player_package_not_ready_text(NkHostKind host);
+/* The card's sentence for a launch that has no usable package. On a device it asks for the
+   exported file again only when this launch was `importing` one, and names free space only when
+   `reason`, the import's own, does (#4932). */
+const char *player_package_not_ready_text(NkHostKind host, bool importing, const char *reason);
 bool player_app_android_package_available(const PlayerApp *app, const GameRecord *game);
 /* Whether Replace and play can start for the game at `index` now: this host has an inbox, no
    game runs or is starting, and no build of this game runs. The page offers it only then. */
