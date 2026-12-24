@@ -2007,8 +2007,9 @@ static void player_ui_disc_apply(PlayerApp *app, PlayerUiDiscOp op) {
 
 /* ---- Check for updates (update_check.h) -------------------------------------------
    One step at a time runs on a worker thread: the check, the download or the
-   install. Each starts from a click, or once at start when the user turned that
-   on, or with a game's start while Online play is on (#5839); nothing retries or polls. The main loop picks up the result. */
+   install. Each starts from a click, once at start when the user turned that on,
+   or with a game's start while Online play is on (#5839); nothing retries or polls.
+   The main loop picks up the result. */
 
 typedef enum {
     PLAYER_UPDATE_JOB_CHECK,

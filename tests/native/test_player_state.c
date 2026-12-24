@@ -26105,6 +26105,18 @@ static void test_online_start_update_check(void) {
     player_app_set_view(app, VIEW_SETTINGS);
     assert(!app->request_launch && !player_app_online_update_asked(app));
     player_app_set_view(app, VIEW_LIBRARY);
+    /* So does a view that is set without that call: over the question, and over the card. */
+    for (int card = 0; card < 2; ++card) {
+        app->settings.online_play_update_check = card == 0;
+        player_app_request_launch(app, 0);
+        assert(player_app_online_start_step(app, now) == PLAYER_ONLINE_START_WAIT);
+        app->active_view = card == 0 ? VIEW_DEVELOPER_LOG : VIEW_LIBRARY;
+        assert(app->request_launch);
+        assert(player_app_online_start_step(app, now) == PLAYER_ONLINE_START_WAIT);
+        assert(!app->request_launch && app->online_start.phase == PLAYER_ONLINE_START_NONE);
+        app->active_view = VIEW_LIBRARY;
+    }
+    app->settings.online_play_update_check = true;
     /* A release whose files were refused is not offered. */
     snprintf(app->update.refused_tag, sizeof(app->update.refused_tag), "v0.1.2");
     player_app_request_launch(app, 0);

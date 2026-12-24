@@ -9596,6 +9596,15 @@ PlayerOnlineStartStep player_app_online_start_step(PlayerApp *app, uint64_t now_
         !player_app_online_play_consented(&app->settings)) {
         return PLAYER_ONLINE_START_GO;
     }
+    /* A view that came up by itself (an error card, F12's developer log) ends the launch, so
+       nothing starts behind it and no question waits below it. */
+    if (start->phase != PLAYER_ONLINE_START_NONE &&
+        (start->phase == PLAYER_ONLINE_START_CARD
+             ? app->active_view != VIEW_ONLINE_PLAY_CARD
+             : !player_view_shows_library(app->active_view))) {
+        player_app_discard_launch_request(app);
+        return PLAYER_ONLINE_START_WAIT;
+    }
     switch (start->phase) {
     case PLAYER_ONLINE_START_CARD:
     case PLAYER_ONLINE_START_ASKING:

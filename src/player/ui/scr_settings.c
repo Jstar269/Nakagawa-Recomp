@@ -3650,7 +3650,7 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                                 : NK_UI_STR(SETTINGS_ONLINE_CONSENT_SERVER_LIST_SHIPPED),
                             NK_UI_TYPE_BODY_S, theme->paper);
             if (model->update_check_available) {
-                nk_ui_text_role(ui, SET_ID_TEXT + 0x791u,
+                nk_ui_text_role(ui, SET_ID_TEXT + 0x792u,
                                 NK_UI_STR(SETTINGS_ONLINE_CONSENT_UPDATE_CHECK),
                                 NK_UI_TYPE_BODY_S, theme->paper);
             }

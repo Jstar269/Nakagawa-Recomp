@@ -2488,11 +2488,12 @@ class NativePlayerUiTests(unittest.TestCase):
             # ("release") or not ("bare"); or all of them in <scratch>/Nakagawa itself, with
             # no bin folder ("flat"). Its data is then the data folder beside the player.
             # "copy" is the release layout without portable.txt, a copy whose data root
-            # data_root_in_scratch may name.
+            # data_root_in_scratch may name, and "setup" that copy with the Windows installer's
+            # uninstaller beside its bin folder.
             player_exe = PLAYER_EXE
             portable_bin = scratch / "Nakagawa" / "bin"
             if portable_layout is not None:
-                if portable_layout not in ("release", "bare", "flat", "copy"):
+                if portable_layout not in ("release", "bare", "flat", "copy", "setup"):
                     raise ValueError(f"unknown portable layout {portable_layout!r}")
                 if portable_layout == "flat":
                     portable_bin = portable_bin.parent
@@ -2501,9 +2502,11 @@ class NativePlayerUiTests(unittest.TestCase):
                 shutil.copy2(PLAYER_EXE, player_exe)
                 for runtime_dll in PLAYER_EXE.parent.glob("*.dll"):
                     shutil.copy2(runtime_dll, portable_bin / runtime_dll.name)
-                if portable_layout != "copy":
+                if portable_layout == "setup":
+                    (scratch / "Nakagawa" / "unins000.exe").write_bytes(b"")
+                if portable_layout not in ("copy", "setup"):
                     (portable_bin / "portable.txt").write_bytes(b"")
-                if portable_layout in ("release", "copy"):
+                if portable_layout in ("release", "copy", "setup"):
                     (scratch / "Nakagawa" / "START HERE.txt").write_text("synthetic\n", encoding="utf-8")
             elif move_portable_marker:
                 raise ValueError("Moving the portable marker needs a portable copy")
@@ -14436,6 +14439,14 @@ class NativePlayerUiTests(unittest.TestCase):
                     self.assertEqual(requests, [UPDATE_RELEASES_URL])
                     self.assertEqual(screens[-1][0], last, screens)
                     self.assert_started(frames, last == "error", str(screens))
+        with self.subTest("Update in a copy the Windows installer put in place"):
+            run, frames, _, screens = self.online_start_run(
+                *shown, "KEY_RETURN", "WAIT_MS=500", portable_layout="setup")
+            self.assertEqual(re.findall(r"open_url=(\S+)", str(run["stdout"])),
+                             [f"https://github.com/Jstar269/nakagawa-recomp/releases/tag/"
+                              f"v{UPDATE_NEWER_VERSION}"])
+            self.assertEqual(screens[-1], self.TITLE_VIEW)
+            self.assert_started(frames, False, str(screens))
         with self.subTest("Play anyway, then Play again"):
             _, frames, requests, screens = self.online_start_run(
                 *shown, "KEY_RIGHT", "WAIT_MS=100", "KEY_RETURN", "WAIT_VIEW=error,10000",
