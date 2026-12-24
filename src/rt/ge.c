@@ -5845,13 +5845,15 @@ static void project_cvtx(const CVtx *c, Vtx *o) {
     o->r = c->r; o->g = c->g; o->b = c->b; o->a = c->a;
 }
 
-/* Where a PSP puts a transform-mode corner on one axis: `from_centre`, the position times the viewport's
- * scale, is added to the viewport's centre with 16 significant bits, which cuts it off (towards the centre)
- * at the last bit of the larger of the two, and the sum is rounded down to a sixteenth of a pixel. With a
- * centre from 2048 to 4095 that bit is a sixteenth itself. PSP-GE-FAMILY-002 (#5777) for lines: 33 of 58 to
- * 3760 pixels, 18 of them with ends off the grid, half of those drawn from the other end; rounding to the
- * nearest or the lower sixteenth misses up to six pixels of a line. PSP-GE-FAMILY-003 for the centre's last
- * bit (centres 1000, 2048 and 3000, triangles). */
+/* Where a PSP puts the end of a transform-mode line on one axis: `from_centre`, the position times the
+ * viewport's scale, is added to the viewport's centre with 16 significant bits, which cuts it off (towards the
+ * centre) at the last bit of the larger of the two, and the sum is rounded down to a sixteenth of a pixel.
+ * With a centre from 2048 to 4095 that bit is a sixteenth itself.
+ * Measured for lines (PSP-GE-FAMILY-002, #5777) with centres 2048 and 3832 only: 33 lines of 58 to 3760
+ * pixels, 18 of them with ends off the grid, half of those drawn from the other end; rounding to the nearest
+ * or the lower sixteenth misses up to six pixels of a line. For a centre below 2048 the rule is carried over
+ * from triangles and sprites (PSP-GE-FAMILY-003, centres 1000, 2048 and 3000); no line was measured there.
+ * Both records arrive with #5718. */
 static float line_end_grid(float from_centre, float centre) {
     const float larger = fmaxf(fabsf(from_centre), fabsf(centre));
     int e = 0;
@@ -5860,12 +5862,14 @@ static float line_end_grid(float from_centre, float centre) {
     return floorf((truncf(from_centre / bit) * bit + centre) * 16.0f) / 16.0f;
 }
 
+/* The position is multiplied by the scale before the divide by w, as in transform_model_vtx_clip's range check:
+ * times 1/w, or divided first, an end exactly on a pixel row can come out one float step short, and the cut
+ * makes a whole sixteenth of it. What a PSP does with w other than 1 is not measured. */
 static void project_line_cvtx(const CVtx *c, Vtx *o) {
-    const float inv_w = 1.0f / c->cw;
     project_cvtx(c, o);
-    o->x = line_end_grid(c->cx * inv_w * decode_float24(ge.viewport_raw[0]), decode_float24(ge.viewport_raw[3])) -
+    o->x = line_end_grid(c->cx * decode_float24(ge.viewport_raw[0]) / c->cw, decode_float24(ge.viewport_raw[3])) -
            (float)(ge.offsetx & 0xFFFF) / 16.0f;
-    o->y = line_end_grid(c->cy * inv_w * decode_float24(ge.viewport_raw[1]), decode_float24(ge.viewport_raw[4])) -
+    o->y = line_end_grid(c->cy * decode_float24(ge.viewport_raw[1]) / c->cw, decode_float24(ge.viewport_raw[4])) -
            (float)(ge.offsety & 0xFFFF) / 16.0f;
 }
 

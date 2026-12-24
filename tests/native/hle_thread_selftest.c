@@ -44830,26 +44830,43 @@ static void test_dxt_blocks_match_psp(void) {
     }
 }
 
+/* The state of the probe's sloped-line lists (case ge-family-edges of probe_ge_sample.c, which arrives with
+ * #5718): a 64x32 buffer at 0x04100000 and coloured float vertices at 0x08904000 in transform mode. */
+static const uint32_t s_ge_line_words[] = {
+    0x13000000u, 0x9c100000u, 0x9d000040u, 0xd2000003u, 0x9e110000u, 0x9f000040u, 0x15000000u, 0x16007c3fu,
+    0xd4000000u, 0xd5007c3fu, 0xd6000000u, 0xd700ffffu, 0x17000000u, 0x1c000000u, 0x1d000000u, 0x1f000000u,
+    0x20000000u, 0x21000000u, 0x22000000u, 0x23000000u, 0x24000000u, 0x25000000u, 0x26000000u, 0x27000000u,
+    0x28000000u, 0x9b000000u, 0x50000000u, 0xd3000000u, 0xe7000001u, 0xe8000000u, 0xe9000000u, 0xdbff0001u,
+    0xd8000001u, 0xdcff0001u, 0xdd000000u, 0xde000001u, 0xe0000000u, 0xe1000000u, 0xe6000003u, 0x1e000000u,
+    0x3a000000u, 0x3b3f8000u, 0x3b000000u, 0x3b000000u, 0x3b000000u, 0x3b3f8000u, 0x3b000000u, 0x3b000000u,
+    0x3b000000u, 0x3b3f8000u, 0x3b000000u, 0x3b000000u, 0x3b000000u, 0x3c000000u, 0x3d3f8000u, 0x3d000000u,
+    0x3d000000u, 0x3d000000u, 0x3d3f8000u, 0x3d000000u, 0x3d000000u, 0x3d000000u, 0x3d3f8000u, 0x3d000000u,
+    0x3d000000u, 0x3d000000u, 0x3e000000u, 0x3f3f8000u, 0x3f000000u, 0x3f000000u, 0x3f000000u, 0x3f000000u,
+    0x3f3f8000u, 0x3f000000u, 0x3f000000u, 0x3f000000u, 0x3f000000u, 0x3f3f8000u, 0x3f000000u, 0x3f000000u,
+    0x3f000000u, 0x3f000000u, 0x3f3f8000u, 0x42420000u, 0x43418000u, 0x44000000u, 0x45450000u, 0x46450000u,
+    0x47470000u, 0x4c007e00u, 0x4d007f00u, 0x45456f80u, 0x4c00ed80u, 0x10080000u, 0x01904000u, 0x1200019cu,
+};
+
+/* Runs that state, then `extra`, then FINISH and END. */
+static void run_ge_line_list(const uint32_t *extra, uint32_t extra_n, const char *what) {
+    const uint32_t list = 0x08900000u, n = sizeof(s_ge_line_words) / sizeof(s_ge_line_words[0]);
+    CpuState cpu;
+    for (uint32_t i = 0; i < n; i++) MEM_W32(list + 4u * i, s_ge_line_words[i]);
+    for (uint32_t i = 0; i < extra_n; i++) MEM_W32(list + 4u * (n + i), extra[i]);
+    MEM_W32(list + 4u * (n + extra_n), 0x0f000000u);
+    MEM_W32(list + 4u * (n + extra_n + 1u), 0x0c000000u);
+    memset(&cpu, 0, sizeof(cpu));
+    cpu.r[4] = list;
+    const uint32_t qid = sr_syscall(&cpu, NID_SCE_GE_LIST_ENQUEUE);
+    memset(&cpu, 0, sizeof(cpu));
+    cpu.r[4] = qid;
+    expect((qid & 0xFF000000u) == 0x35000000u && sr_syscall(&cpu, NID_SCE_GE_LIST_SYNC) == 0u, what);
+}
+
 /* PSP-GE-FAMILY-002 (#5777), 14 of its 33 lines: sloped lines in transform mode through a 64x32 buffer. The
- * list is the probe's (tests/fixtures/psp_oracle/probe_ge_sample.c, case ge-family-edges); the digest over the
- * whole buffer and the pixel count are what it left on a PSP-3000. The lines longer than 2048 pixels wait for
- * #5674. */
+ * digest over the whole buffer and the pixel count are what the probe's list left on a PSP-3000 (the record
+ * arrives with #5718). The lines longer than 2048 pixels wait for #5674. */
 static void test_ge_sloped_lines_match_psp(void) {
-    static const uint32_t words[] = {
-        0x13000000u, 0x9c100000u, 0x9d000040u, 0xd2000003u, 0x9e110000u, 0x9f000040u, 0x15000000u, 0x16007c3fu,
-        0xd4000000u, 0xd5007c3fu, 0xd6000000u, 0xd700ffffu, 0x17000000u, 0x1c000000u, 0x1d000000u, 0x1f000000u,
-        0x20000000u, 0x21000000u, 0x22000000u, 0x23000000u, 0x24000000u, 0x25000000u, 0x26000000u, 0x27000000u,
-        0x28000000u, 0x9b000000u, 0x50000000u, 0xd3000000u, 0xe7000001u, 0xe8000000u, 0xe9000000u, 0xdbff0001u,
-        0xd8000001u, 0xdcff0001u, 0xdd000000u, 0xde000001u, 0xe0000000u, 0xe1000000u, 0xe6000003u, 0x1e000000u,
-        0x3a000000u, 0x3b3f8000u, 0x3b000000u, 0x3b000000u, 0x3b000000u, 0x3b3f8000u, 0x3b000000u, 0x3b000000u,
-        0x3b000000u, 0x3b3f8000u, 0x3b000000u, 0x3b000000u, 0x3b000000u, 0x3c000000u, 0x3d3f8000u, 0x3d000000u,
-        0x3d000000u, 0x3d000000u, 0x3d3f8000u, 0x3d000000u, 0x3d000000u, 0x3d000000u, 0x3d3f8000u, 0x3d000000u,
-        0x3d000000u, 0x3d000000u, 0x3e000000u, 0x3f3f8000u, 0x3f000000u, 0x3f000000u, 0x3f000000u, 0x3f000000u,
-        0x3f3f8000u, 0x3f000000u, 0x3f000000u, 0x3f000000u, 0x3f000000u, 0x3f3f8000u, 0x3f000000u, 0x3f000000u,
-        0x3f000000u, 0x3f000000u, 0x3f3f8000u, 0x42420000u, 0x43418000u, 0x44000000u, 0x45450000u, 0x46450000u,
-        0x47470000u, 0x4c007e00u, 0x4d007f00u, 0x45456f80u, 0x4c00ed80u, 0x10080000u, 0x01904000u, 0x1200019cu,
-        0x04010002u, 0x0f000000u, 0x0c000000u,
-    };
     static const struct {
         const char *name;
         uint32_t xy[4];                      /* x and y of both ends before the viewport */
@@ -44871,26 +44888,19 @@ static void test_ge_sloped_lines_match_psp(void) {
         {"lg-500", {0xc16c0000u, 0xc1090000u, 0x3f600000u, 0x3f000000u}, 0x0b1ff96687d5c425ull, 60u},
         {"lg-2000", {0xc2768000u, 0xc20f4000u, 0x3f600000u, 0x3f000000u}, 0x0b1ff96687d5c425ull, 60u},
     };
-    const uint32_t list = 0x08900000u, vtx = 0x08904000u, fb = 0x04100000u;
-    CpuState cpu;
+    static const uint32_t prim[] = {0x04010002u};
+    const uint32_t vtx = 0x08904000u, fb = 0x04100000u;
     reset_fixture();
     sr_hle_init();
     for (size_t k = 0; k < sizeof(cells) / sizeof(cells[0]); k++) {
         memset(SR_HOST(fb), 0, 64u * 32u * 4u);
-        for (uint32_t i = 0; i < sizeof(words) / sizeof(words[0]); i++) MEM_W32(list + 4u * i, words[i]);
         for (uint32_t v = 0; v < 2u; v++) {
             MEM_W32(vtx + 16u * v, 0xff4080c0u);
             MEM_W32(vtx + 16u * v + 4u, cells[k].xy[2u * v]);
             MEM_W32(vtx + 16u * v + 8u, cells[k].xy[2u * v + 1u]);
             MEM_W32(vtx + 16u * v + 12u, 0u);
         }
-        memset(&cpu, 0, sizeof(cpu));
-        cpu.r[4] = list;
-        const uint32_t qid = sr_syscall(&cpu, NID_SCE_GE_LIST_ENQUEUE);
-        memset(&cpu, 0, sizeof(cpu));
-        cpu.r[4] = qid;
-        expect((qid & 0xFF000000u) == 0x35000000u && sr_syscall(&cpu, NID_SCE_GE_LIST_SYNC) == 0u,
-               "the sloped line's list is accepted and completes");
+        run_ge_line_list(prim, 1u, "the sloped line's list is accepted and completes");
         uint64_t digest = 0xcbf29ce484222325ull;
         uint32_t lit = 0;
         for (uint32_t i = 0; i < 64u * 32u; i++) {
@@ -44906,6 +44916,92 @@ static void test_ge_sloped_lines_match_psp(void) {
                     (unsigned long long)digest, (unsigned)lit, (unsigned long long)cells[k].psp, (unsigned)cells[k].lit);
         expect(digest == cells[k].psp && lit == cells[k].lit, cells[k].name);
     }
+}
+
+/* Records what the GE hands to a renderer for each line, and draws nothing. */
+static GeVtx s_ge_line_ends[4][2];
+static unsigned s_ge_line_count;
+
+static int ge_line_record_hook(const GeVtx *a, const GeVtx *b, int persp) {
+    (void)persp;
+    if (s_ge_line_count < 4u) {
+        s_ge_line_ends[s_ge_line_count][0] = *a;
+        s_ge_line_ends[s_ge_line_count][1] = *b;
+    }
+    s_ge_line_count++;
+    return 1;
+}
+
+static const GeGpuHooks s_ge_line_record_hooks = {
+    .line = ge_line_record_hook,
+};
+
+static uint32_t ge_float_word(uint32_t op, float v) {
+    uint32_t bits;
+    memcpy(&bits, &v, sizeof(bits));
+    return op << 24 | bits >> 8;
+}
+
+/* The ends of transform-mode lines, as both renderers get them. Not PSP measurements of lines: below a centre
+ * of 2048 the rule is the one measured for triangles and sprites (PSP-GE-FAMILY-003, centre 1000), and a w
+ * other than 1 is not measured at all, so there only an end exactly on a pixel is asked to stay on it. Both
+ * axes get the same viewport and position. */
+static void test_ge_line_ends_on_the_grid(void) {
+    static const struct {
+        const char *name;
+        float scale, centre, w, pos, want;
+    } cells[] = {
+        {"line end 0.03 before centre 1000 rounds down", 16.0f, 1000.0f, 1.0f, -0.03f / 16.0f, 999.9375f},
+        {"line end 0.03 before centre 1000, negative scale", -16.0f, 1000.0f, 1.0f, 0.03f / 16.0f, 999.9375f},
+        {"line end 0.01 before centre 1000 is cut to it", 16.0f, 1000.0f, 1.0f, -0.01f / 16.0f, 1000.0f},
+        {"line end 0.01 before centre 240 rounds down", 16.0f, 240.0f, 1.0f, -0.01f / 16.0f, 239.9375f},
+        {"line end 0.05 before centre 2048 is cut to it", 16.0f, 2048.0f, 1.0f, -0.05f / 16.0f, 2048.0f},
+        {"line end on a pixel, w 41", 16.0f, 2048.0f, 41.0f, 5.125f, 2050.0f},
+        {"line end on a pixel, w 3, scale 240", 240.0f, 2048.0f, 3.0f, 1.5625f, 2173.0f},
+        {"line end on a pixel, w 9, scale 240", 240.0f, 2048.0f, 9.0f, 4.6875f, 2173.0f},
+    };
+    const uint32_t vtx = 0x08904000u;
+    reset_fixture();
+    sr_hle_init();
+    ge_set_gpu_hooks(&s_ge_line_record_hooks);
+    for (size_t k = 0; k < sizeof(cells) / sizeof(cells[0]); k++) {
+        /* patch 0: a line PRIM. patch 1: a flat Bezier patch of lines, whose first line runs from the control
+         * point of row 0 to the one of row 3 (draw_patch, submit_model_line). */
+        for (uint32_t patch = 0; patch < 2u; patch++) {
+            const uint32_t extra[] = {
+                ge_float_word(0x42u, cells[k].scale), ge_float_word(0x43u, cells[k].scale),
+                ge_float_word(0x45u, cells[k].centre), ge_float_word(0x46u, cells[k].centre),
+                0x4c000000u, 0x4d000000u,
+                0x3e00000fu, ge_float_word(0x3fu, cells[k].w),
+                0x36000101u, 0x37000001u,
+                patch ? 0x05000404u : 0x04010002u,
+            };
+            for (uint32_t v = 0; v < 16u; v++) {
+                /* The far end lies 8 pixels on; between them the patch's points only have to be valid. */
+                const uint32_t col = patch ? v % 4u : v, row = patch ? v / 4u : v;
+                const float far_end = cells[k].pos + 8.0f * cells[k].w / fabsf(cells[k].scale);
+                const float x = col ? far_end : cells[k].pos, y = row ? far_end : cells[k].pos;
+                uint32_t xw, yw;
+                memcpy(&xw, &x, sizeof(xw));
+                memcpy(&yw, &y, sizeof(yw));
+                MEM_W32(vtx + 16u * v, 0xff4080c0u);
+                MEM_W32(vtx + 16u * v + 4u, xw);
+                MEM_W32(vtx + 16u * v + 8u, yw);
+                MEM_W32(vtx + 16u * v + 12u, 0u);
+            }
+            memset(s_ge_line_ends, 0, sizeof(s_ge_line_ends));
+            s_ge_line_count = 0;
+            run_ge_line_list(extra, sizeof(extra) / sizeof(extra[0]), "the line ends' list is accepted and completes");
+            const GeVtx *end = &s_ge_line_ends[0][0];
+            const int ok = s_ge_line_count == (patch ? 3u : 1u) && end->x == cells[k].want && end->y == cells[k].want;
+            if (!ok)
+                fprintf(stderr, "GE %s (%s): %u lines, end at %.6f %.6f, want %.6f\n", cells[k].name,
+                        patch ? "patch" : "PRIM", s_ge_line_count, (double)end->x, (double)end->y,
+                        (double)cells[k].want);
+            expect(ok, cells[k].name);
+        }
+    }
+    ge_set_gpu_hooks(NULL);
 }
 
 /* ==== GE weight cells (PSP-GE-WEIGHT-001, #343) ====
@@ -85185,6 +85281,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_ge_linear_filter_stays_inside_region();
     test_ge_raster_cells_match_psp();
     test_ge_sloped_lines_match_psp();
+    test_ge_line_ends_on_the_grid();
     test_dxt_blocks_match_psp();
     test_ge_weight_cells_match_psp();
     test_ge_alpha_only_clear_keeps_colour_under_dither();
