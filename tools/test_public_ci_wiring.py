@@ -6632,6 +6632,43 @@ class WindowsVulkanWiringTests(unittest.TestCase):
             self.assertNotIn("        if:", self._step_text(name), name)
             self.assertIn("          set -euo pipefail", self._step_text(name), name)
 
+    def test_each_step_fails_on_a_skip_make_calls_green(self) -> None:
+        # Each step's own script, with make replaced by the log it would print: make ends with 0 on a skip,
+        # so only the step's check can fail it.
+        bash, reason = _step_bash()
+        if bash is None:
+            self.skipTest(reason)
+        device = 'nk_ui_vk: device "llvmpipe (LLVM 21.1, 256 bits)", validation layer on\n'
+        smoke = ("DISPLAY_SMOKE_VRAMDUMP status=PASS png_pixels=IDENTICAL pipeline_cache_exit=PASS\n",
+                 "DISPLAY_SMOKE_CHEATS-WINDOWED status=PASS frames=6 gdi=PASS vulkan=PASS\n",
+                 "DISPLAY_SMOKE_DISPLAY_REFUSAL status=PASS reads=8 exit=2\n")
+        no_lavapipe = "the drawing test did not run on lavapipe with the validation layer"
+        cases = (
+            (self.DEVICE, device, ""),
+            (self.DEVICE, "SKIP nk-ui-vk-selftest (no Vulkan device)\n", no_lavapipe),
+            (self.DEVICE, device.replace("llvmpipe", "Another GPU"), no_lavapipe),
+            (self.DEVICE, device.replace("layer on", "layer off"), no_lavapipe),
+            (self.SELFTESTS, "PASS fsr1-selftest\n", ""),
+            (self.SELFTESTS, "PASS fsr1-selftest\nSKIP fsr3-pass-selftest (exit 77)\n",
+             "a graphics selftest skipped on lavapipe"),
+            (self.DISPLAY, "".join(smoke), ""),
+            *((self.DISPLAY, "".join(line for line in smoke if line != missing),
+               f"no line '{missing.split(' ', 1)[0]} ") for missing in smoke),
+        )
+        stubs = ('mingw32-make() { cat "$NK_TEST_MAKE_LOG"; }\n'
+                 'cygpath() { printf "%s\\n" "$2"; }\n'
+                 "pwsh() { :; }\n")
+        for name, log, message in cases:
+            with self.subTest(step=name, log=log), tempfile.TemporaryDirectory(prefix="windows vulkan ") as tmp:
+                make_log = Path(tmp) / "make.log"
+                make_log.write_text(log, encoding="utf-8", newline="\n")
+                script = stubs + _step_script(_named_step(self.text, name))
+                done = subprocess.run(
+                    [bash, "--noprofile", "--norc", "-e", "-c", script], capture_output=True, text=True, timeout=60,
+                    env={**os.environ, "RUNNER_TEMP": _bash_path(tmp), "NK_TEST_MAKE_LOG": _bash_path(make_log)})
+                self.assertEqual(done.returncode, 1 if message else 0, done.stdout + done.stderr)
+                self.assertIn(message, done.stderr)
+
     def test_runs_every_selftest_that_honours_the_device_switch(self) -> None:
         # Failing when a new graphics selftest takes NK_UI_VK_REQUIRE and this job does not run it.
         makefiles = "".join((ROOT / "mk" / name).read_text(encoding="utf-8")
