@@ -13092,11 +13092,10 @@ class NativePlayerUiTests(unittest.TestCase):
                          f"crc=\"{zlib.crc32(iso):08x}\" "
                          f"sha1=\"{hashlib.sha1(iso).hexdigest()}\"/></game>\n</datafile>\n")
             down, up = ("KEY_DOWN", "WAIT_MS=120"), ("KEY_UP", "WAIT_MS=120")
-            # Add the disc, open its page (the library's third tile), then down into the
-            # ENHANCEMENTS card and back up to Play mode, the card's first row.
+            # Add the disc, which opens its page, then down into the ENHANCEMENTS card and back
+            # up to Play mode, the card's first row.
             opened = ("WAIT_VIEW=experimental|unsupported|supported|error,15000", "WAIT_MS=100",
-                      "KEY_RETURN", "WAIT_MS=400", "KEY_RIGHT", "WAIT_MS=100", "KEY_RIGHT",
-                      "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=400") + down * 4 + up * 2
+                      "KEY_RETURN", "WAIT_MS=800") + down * 4 + up * 2
             # Ace saved for the title with 60 FPS off, and every Enhanced part set, so the
             # card's description runs to several lines.
             parts = {"ssaa": "2", "texscale": "2", "depth": "32", "upscale": "fsr1",
@@ -13183,10 +13182,9 @@ class NativePlayerUiTests(unittest.TestCase):
                      f"crc=\"{zlib.crc32(iso):08x}\" "
                      f"sha1=\"{hashlib.sha1(iso).hexdigest()}\"/></game>\n</datafile>\n")
         pause = "WAIT_MS=300"
-        # Add the disc, open its page (the library's third tile): BUILD GAME has focus.
+        # Add the disc, which opens its page: BUILD GAME has focus.
         opened = ("WAIT_VIEW=experimental|unsupported|supported|error,15000", "WAIT_MS=100",
-                  "KEY_RETURN", "WAIT_MS=400", "KEY_RIGHT", "WAIT_MS=100", "KEY_RIGHT",
-                  "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=400")
+                  "KEY_RETURN", "WAIT_MS=800")
         # Down past the action row's wrapped line to the Fonts card's GET FONTS FROM MY PSP,
         # below the action row since PLAY first (#4890), up to the action row and down again.
         before = ("PAD_DPAD_DOWN", pause) * 2 + ("PAD_DPAD_UP", pause, "PAD_DPAD_DOWN", pause)
