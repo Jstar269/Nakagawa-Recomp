@@ -25,9 +25,9 @@
  *     literal fast path, and PTP slot reservation before consuming connect frames.
  *   - 2026-11-17: the lobby tries each resolved server address in turn; the DNS worker holds
  *     its own Winsock reference and a destroyed client's pending lookup runs on detached.
+ *     Since 2026-12-23 IPv4 ones come first, and one without an answer gives way to the next.
  *   - 2026-11-20: a PDP socket whose queue is full leaves the rest of its stream unread instead
  *     of dropping datagrams; nk_relay_client_is_shut_down.
- *   - 2026-12-23: IPv4 addresses first, and an address that does not answer gives way to the next.
  */
 
 #ifndef _WIN32
