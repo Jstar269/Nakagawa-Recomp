@@ -109,8 +109,7 @@ NkAdhocListStatus nk_adhoc_list_fetch(PackageHttpOpen transport, void *transport
 /* ---- How many people are playing (#5842) -----------------------------------------------------
  *
  * Many servers of PPSSPP's list publish a status file. It counts everyone on the server, whatever
- * they play on. While Online play is on, and the card the player accepted said so
- * (PlayerSettings.online_play_counts), the launcher asks the selected server for it while the
+ * they play on. While Online play is on, the launcher asks the selected server for it while the
  * library or a game's page is open (NkAdhocCountBoard says when). Only the addresses shipped here
  * are asked, all https://. Nothing is sent but the GET and its user agent.
  *

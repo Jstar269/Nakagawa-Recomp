@@ -942,6 +942,7 @@ NkUiTextBackend nk_ui_text_fixed(void);
 #define NK_UI_EN_SETTINGS_ONLINE_CONSENT_HOST_FORMAT "To do this, Nakagawa connects to %s. It's a community server that Nakagawa doesn't run."
 #define NK_UI_EN_SETTINGS_ONLINE_CONSENT_LEAD "Online play lets this game find players over the internet, like it finds nearby players over local wireless."
 #define NK_UI_EN_SETTINGS_ONLINE_CONSENT_MULTIPLAYER_MESSAGES "- The game's own multiplayer messages."
+#define NK_UI_EN_SETTINGS_ONLINE_CONSENT_NAME_MARK "- Your name gets an invisible mark there, so that Nakagawa players can be counted."
 #define NK_UI_EN_SETTINGS_ONLINE_CONSENT_NICKNAME_FORMAT "- Your Nickname: %s, or the one a game saved instead."
 #define NK_UI_EN_SETTINGS_ONLINE_CONSENT_OPT_IN "Online play is off until you choose TURN ON. Turn it off any time in Settings > Online and developer > Online play. That ends the connection."
 #define NK_UI_EN_SETTINGS_LOCAL_PLAY "Local play"

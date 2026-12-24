@@ -2945,6 +2945,7 @@ static void player_online_play_open_page(PlayerApp *app) {
     app->online_play_notice[0] = '\0';
     app->online_play_console_note[0] = '\0';
     player_online_play_read_console_id(app);
+    if (player_app_online_play_ask_again(app)) return; /* the card says something new */
     player_app_set_view(app, VIEW_ONLINE_PLAY_SETTINGS);
 }
 

@@ -407,7 +407,8 @@ The plan below is the later in-player report.
 Status: opt-in implementation ([#1139](https://github.com/Jstar269/nakagawa-recomp/issues/1139)),
 off by default (`online_play: false` in `settings.json`, `SR_ADHOC_ENABLED=0` in runtime). It is on only while
 `online_play_consent` names the server in `online_play_server`, which only the card's **TURN ON** writes; a file
-that says on without it is read as off. With Online play and [Local play](#local-play) both off,
+that says on without it is read as off. So is one whose `online_play_consent_card` is missing or below the card's
+version, because that answer was to a card that named less: the Online play page then opens the card again. With Online play and [Local play](#local-play) both off,
 zero host sockets open; lone-console `sceNetAdhocctl` follows PSP measurements and strictly online
 ad hoc imports stay named refusals (`0x80010086`). With Online play off and Local play on, those imports run,
 but only to the home-network room Local play's card names.
@@ -453,7 +454,8 @@ default 10000).
   Anyone on the network path can read this traffic. The consent card and `docs/SETUP.md` say so plainly.
 - **What is sent, and nothing else:**
   - to the lobby: the disc ID (for example `ULUS10000`), the console nickname (the registry's
-    `/CONFIG/SYSTEM/owner_name`: the user's **Nickname** setting, or a value a game saved there in its place), the
+    `/CONFIG/SYSTEM/owner_name`: the user's **Nickname** setting, or a value a game saved there in its place) with
+    [Nakagawa's mark](#nakagawas-mark-on-the-name), the
     console profile's MAC address and the group name. The profile's MAC is a random address Nakagawa
     made for that profile, never the PC's.
   - to the data relay: the game's own ad hoc packets, addressed by that MAC and the game's ports.
@@ -486,11 +488,11 @@ default 10000).
     for deterministic two-console selftests, and `src/core/nk_adhoc_relay_client.c/.h` implements the non-blocking
     plain-TCP `aemu_postoffice` / PPSSPP relay client (`relay-client-selftest`).
   - **Config seam & tests:** the launcher always exports `SR_ADHOC_ENABLED`, `SR_ADHOC_SERVER`,
-    `SR_ADHOC_PORT_OFFSET`, `SR_ADHOC_OFF_FILE` and `SR_LOCAL_PLAY_HOST` (`src/core/nk_launch.c`), so an inherited
-    value never turns Online play or Local play on: with **Online play** on, `1`, the server, the user's
-    **Port offset** and the turn-off marker file; with **Local play** on, `1`, the room's address as the server,
-    the default port offset `10000` and the same marker file, and on the hosting device `SR_LOCAL_PLAY_HOST` with
-    that address and its subnet (`a.b.c.d/nn`); otherwise `0` and empty values.
+    `SR_ADHOC_PORT_OFFSET`, `SR_ADHOC_OFF_FILE`, `SR_ADHOC_NAME_MARK` and `SR_LOCAL_PLAY_HOST`
+    (`src/core/nk_launch.c`), so an inherited value never turns Online play or Local play on: with **Online
+    play** on, `1`, the server, the user's **Port offset**, the turn-off marker file and `1` for the name's
+    mark; with **Local play** on, `1`, the room's address as the server, the default port offset `10000` and the
+    same marker file, and on the hosting device `SR_LOCAL_PLAY_HOST` with that address and its subnet (`a.b.c.d/nn`); otherwise `0` and empty values.
     Offline selftests (`make hle-thread-selftest`, which
     builds and runs the whole HLE suite; the built `hle_thread_selftest.exe --adhocctl` runs only its ad hoc cases)
     and local `127.0.0.1` loopback tests (`relay-client-selftest`, `test_adhoc_online_real_tcp_loopback_e2e`,
@@ -545,8 +547,34 @@ server may be asked) and `src/player/main.c` (the worker).
   other game counts for the total only.
 - **What is said.** Only a count above zero. When nobody plays, the game is not in the table or the server gives no
   answer, the page has no line about it.
-- **Consent.** `online_play_counts` in `settings.json` is set by **TURN ON** on a card that says the server is asked.
-  v0.0.4 had Online play with a card that did not say so, and a choice made there asks nobody.
+- **Consent.** The card says that the server is asked. An answer to v0.0.4's card, which did not say so, no longer
+  counts (`online_play_consent_card`, above).
+
+### Nakagawa's mark on the name
+
+Online play ends the name it sends to the server with two spaces
+([#5842](https://github.com/Jstar269/nakagawa-recomp/issues/5842), maintainer decision of 2026-12-23), so that
+Nakagawa's players can be counted in the servers' public status lists. The mark is the same for every player: it
+holds no ID and says only that the program is Nakagawa.
+
+- **Where it is.** The relay client adds it as it makes the login packet, and takes it off the names of the players
+  the server reports. The game, the settings and the saves keep the plain name. Local play never sends it.
+- **Limits.** A name with its mark has at most 32 bytes, the longest nickname the player takes, so a longer name goes
+  without. `nk_relay_name_has_mark` says whether a name from a status list carries it; the name has to come decoded
+  and untrimmed. Another program's name that ends in two spaces counts too, and a status list names only players who
+  are in a group.
+- **What the servers do with a name**, read in their public source. PPSSPP's server (`Core/HLE/proAdhocServer.cpp` at
+  `3bc60270`, GPL-2.0-or-later) and aemu's (`pspnet_adhocctl_server` at `b658b84a`, GPL-3.0-or-later) keep the whole
+  field, send it on in CONNECT, and write the text up to its first zero byte to `status.xml`, escaping only XML
+  characters. aemu_postoffice (`adhocctl/server_cpp` and `server_cpp` at `02abf18f` and `d7450eea`, GPL-3.0-only)
+  keeps the text up to the first zero byte for CONNECT and `data.json`, and refuses a name of 128 bytes. None trims a
+  name. The newer aemu_postoffice can replace a name that its operator's word list matches with `****`, which drops
+  the mark.
+- **What other players see.** PPSSPP and the aemu plugin hand a game the name as the server sent it, so the two
+  spaces are in it. Both find a player by the exact name (`sceNetAdhocctlGetAddrByName`), so a game that sends its own
+  nickname in its messages and looks that up would not find a marked player from there.
+- **Not verified:** a login to a real server, the status list it then shows, and a match with PPSSPP or a PSP. What a
+  host really runs can differ from its public source.
 
 ### Local play
 

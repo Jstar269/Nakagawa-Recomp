@@ -17804,6 +17804,72 @@ static void test_adhoc_online_all_39_handlers_real_tcp(void) {
 #endif
 }
 
+/* ---- #5842 Nakagawa's mark on the name ------------------------------------------------------ */
+static AdhP2MiniRelay *s_mark_srv;
+static bool s_mark_plain; /* the game's own GetParameter held the plain nickname */
+
+static void mark_main_fn(CpuState *cpu) {
+    static const char want[] = "Mark Tester";
+    static const char product[] = "TEST00001";
+    for (uint32_t i = 0u; i < 4u; i++) MEM_W8(ADH_ID + i, 0u);
+    for (uint32_t i = 0u; i < 9u; i++) MEM_W8(ADH_ID + 4u + i, (uint8_t)product[i]);
+    s_adh_events = 0u;
+    const int joins = atomic_load(&s_mark_srv->joins_answered);
+    const bool started = net_call(ADH_NID_NET_INIT, 0x20000u, 0x20u, 0x1000u, 0x20u, 0x1000u) == 0u &&
+                         adh_init(0x2000u, 0x30u, ADH_ID) == 0u &&
+                         adh(ADH_NID_ADD_HANDLER, ADH_HANDLER, 0u, 0u) == 0u &&
+                         adh(ADH_NID_CREATE, adh_name(0, "MARKGRP"), 0u, 0u) == 0u;
+    if (started && mr_wait_join_answered(cpu, s_mark_srv, joins, "name mark"))
+        adh_p2_wait_state(cpu, 1u, 1u);
+    s_mark_plain = started && adh_state() == 1u && adh(ADH_NID_GET_PARAM, ADH_PARAM, 0u, 0u) == 0u;
+    for (uint32_t i = 0u; i < 128u; i++)
+        s_mark_plain = s_mark_plain &&
+                       MEM_R8(ADH_PARAM + 12u + i) == (i < sizeof(want) ? (uint8_t)want[i] : 0u);
+    (void)adh(ADH_NID_TERM, 0u, 0u, 0u);
+    (void)net_call(ADH_NID_NET_TERM, 0u, 0u, 0u, 0u, 0u);
+}
+
+/* The server gets the nickname with the mark only when SR_ADHOC_NAME_MARK is exactly 1, which the
+ * launcher sets for Online play and not for Local play; the game reads the plain nickname. */
+static void test_adhoc_online_name_mark(void) {
+#ifdef _WIN32
+    WSADATA wsa;
+    expect(WSAStartup(MAKEWORD(2, 2), &wsa) == 0, "name mark: WSAStartup");
+#endif
+    static const struct { const char *value, *sent; } k[] = {
+        {"1", "Mark Tester  "}, {"0", "Mark Tester"}, {NULL, "Mark Tester"}, {"11", "Mark Tester"}};
+    AdhP2MiniRelay srv;
+    expect(mr_start(&srv), "name mark: mini relay started");
+    s_mark_srv = &srv;
+    for (size_t i = 0u; srv.running && i < sizeof(k) / sizeof(k[0]); i++) {
+        char spec[64], msg[256];
+        snprintf(spec, sizeof(spec), "127.0.0.1:%u,%u", (unsigned)srv.lobby_port, (unsigned)srv.data_port);
+        srv.last_login_nick[0] = '\0';
+        const uint32_t loaded_end = adh_fixture_begin();
+        hle_test_setenv("SR_ADHOC_ENABLED", "1");
+        hle_test_setenv("SR_ADHOC_SERVER", spec);
+        hle_test_setenv("SR_ADHOC_NAME_MARK", k[i].value);
+        hle_test_setenv("SR_NICKNAME", "Mark Tester");
+        hle_net_reset();
+        adh_run(ADH_P2_MAIN, mark_main_fn);
+        hle_net_reset();
+        hle_test_setenv("SR_ADHOC_ENABLED", NULL);
+        hle_test_setenv("SR_ADHOC_SERVER", NULL);
+        hle_test_setenv("SR_ADHOC_NAME_MARK", NULL);
+        hle_test_setenv("SR_NICKNAME", NULL);
+        adh_fixture_end(loaded_end);
+        snprintf(msg, sizeof(msg), "name mark %s: the server gets \"%s\" (got \"%s\")",
+                 k[i].value ? k[i].value : "unset", k[i].sent, srv.last_login_nick);
+        expect(strcmp(srv.last_login_nick, k[i].sent) == 0, msg);
+        expect(s_mark_plain, "name mark: the game's own nickname has no mark");
+    }
+    if (srv.running) mr_stop(&srv);
+    s_mark_srv = NULL;
+#ifdef _WIN32
+    WSACleanup();
+#endif
+}
+
 extern void sr_hle_test_volatile_mem_reset(void);
 static TCB *fixture_thread(uint32_t uid, int state, int priority);
 
@@ -84699,6 +84765,7 @@ static int hle_selftest_main(int argc, char **argv) {
         test_adhoc_turned_off_ends_data_streams();
         test_adhoc_d8_d9_regressions();
         test_adhoc_online_all_39_handlers_real_tcp();
+        test_adhoc_online_name_mark();
         test_adhoc_two_process_loopback(argv[0]);
         test_local_play_two_process(argv[0]);
         fprintf(stderr, "adhocctl: %d checks, %d failures\n", s_checks, s_failures);
@@ -84948,6 +85015,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_adhoc_turned_off_ends_data_streams();
     test_adhoc_d8_d9_regressions();
     test_adhoc_online_all_39_handlers_real_tcp();
+    test_adhoc_online_name_mark();
     test_adhoc_two_process_loopback(argv[0]);
     test_local_play_two_process(argv[0]);
     test_unregistered_batch_profiler_refer_null();

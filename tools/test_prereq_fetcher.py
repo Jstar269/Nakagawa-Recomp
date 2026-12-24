@@ -2483,9 +2483,7 @@ class TestNetworkEgressAllowlist(unittest.TestCase):
         state = (REPO_ROOT / "src" / "player" / "player_state.c").read_text(encoding="utf-8")
         allowed = state[state.index("bool player_app_online_counts_allowed("):]
         allowed = allowed[:allowed.index("}")]
-        self.assertIn("settings.online_play_counts", allowed)
         self.assertIn("player_app_online_play_consented(&app->settings)", allowed)
-        self.assertIn("settings->online_play_counts = false;", state)
         text = (REPO_ROOT / "src" / "ui" / "nk_ui_text.h").read_text(encoding="utf-8")
         self.assertIn("NK_UI_EN_SETTINGS_ONLINE_CONSENT_PLAYER_COUNT", text)
 

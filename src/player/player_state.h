@@ -551,9 +551,6 @@ typedef struct {
     /* The server the player chose TURN ON for on the consent card. Online play is on only
        while it names online_play_server: a server the card did not name never connects. */
     char online_play_consent[NK_ADHOC_SERVER_MAX_LEN + 1u];
-    /* The card TURN ON was chosen on said that the server is asked how many people play
-       (#5842). A choice made on an older card asks nobody until the card is accepted again. */
-    bool online_play_counts;
     /* Added to the game's ports on the wire (0-65535, default NK_RELAY_PORT_OFFSET).
        Players who want to play together need the same value. */
     uint32_t online_play_port_offset;
@@ -1407,6 +1404,9 @@ struct PlayerApp {
        page's last notice (what changed and when it applies), empty when none. */
     char online_play_card_server[NK_ADHOC_SERVER_MAX_LEN + 1u];
     char online_play_notice[256];
+    /* The settings file's answer to the card is from before PLAYER_ONLINE_PLAY_CARD: Online play
+       read as off, and the next visit to its page opens the card (player_app_online_play_ask_again). */
+    bool online_play_ask_again;
     /* The picker's list (main.c): PPSSPP's, downloaded this session only with Online play on,
        else the copy shipped with the player; and where it came from. Kept in memory only. */
     NkAdhocServerList online_play_list;
@@ -3989,6 +3989,13 @@ void player_app_set_developer_mode(PlayerApp *app, bool on);
    player_app_set_online_play(app, true) opens the card for the chosen server; false turns
    Online play off at once and, while a game runs, ends its connection (SR_ADHOC_OFF_FILE). */
 void player_app_set_online_play(PlayerApp *app, bool on);
+/* The version of what the Online play card says is sent. It goes up when the card names something
+   new, and an answer to an older card no longer counts. 2: Nakagawa's mark on the name
+   and the player count (#5842). */
+#define PLAYER_ONLINE_PLAY_CARD 2
+/* Opens the card for the server in use when the answer on file is to an older card. True once,
+   then false; false when there is nothing new to ask. */
+bool player_app_online_play_ask_again(PlayerApp *app);
 /* Opens the consent card for `server` (host[:lobby[,data]]). A server the relay codec
    refuses is refused here, with a notice, and no card opens. */
 bool player_app_open_online_play_card(PlayerApp *app, const char *server);
@@ -4001,8 +4008,8 @@ void player_app_online_play_not_now(PlayerApp *app);
 bool player_app_set_online_play_port_offset(PlayerApp *app, const char *text);
 /* Whether the settings let a game launched now connect: on, with consent for the server. */
 bool player_app_online_play_consented(const PlayerSettings *settings);
-/* Whether the server may be asked how many people play (#5842): Online play is on, its card said
-   so, and this build can ask. */
+/* Whether the server may be asked how many people play (#5842): Online play is on, and this build
+   can ask. */
 bool player_app_online_counts_allowed(const PlayerApp *app);
 /* Local play (#4085, Experimental): a home network's devices play together, one hosting the
    room (src/core/nk_adhoc_lan_host.h) and the others joining it by its address. Its consent

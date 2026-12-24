@@ -5931,6 +5931,7 @@ static void test_settings_pages(void) {
            drawn once the box is scrolled to it: read the box through to its end. */
         static const char *const told[] = {
             "the ID of the game you start, for example ULUS12345", "- Your Nickname: ",
+            "- Your name gets an invisible mark there,", "be counted.",
             "The people who run the server can see your IP address.",
             "The connection is not encrypted."};
         CHECK(flow_case_text_whole(FLOW_SETTINGS_ONLINE_PLAY_CARD, 960, 540,
@@ -12519,13 +12520,10 @@ static void test_online_play_text_is_never_cut(void) {
     {
         /* #4954: a build that cannot download the list says so on the card, whole, in place
            of the sentence that names the list's host (the case above). */
-        static const char *const shipped[] = {"This version can't", "the list that came"};
-        static const char *const asks[] = {"how many people"};
+        static const char *const shipped[] = {"This version can't", "the list that came",
+                                              "how many people"};
         g_online_play_list_downloadable = false;
         g_flow_text_size_pct = 150;
-        CHECK(!flow_case_text_whole(FLOW_SETTINGS_ONLINE_PLAY_CARD, 960, 540,
-                                    PLAYER_UI_ID_ONLINE_PLAY_CONSENT_TEXT, asks, 1u),
-              "nor does its card say it asks the server for a player count (#5842)");
         CHECK(flow_case_text_whole(FLOW_SETTINGS_ONLINE_PLAY_CARD, 960, 540,
                                    PLAYER_UI_ID_ONLINE_PLAY_CONSENT_TEXT, shipped,
                                    sizeof(shipped) / sizeof(shipped[0])) &&
