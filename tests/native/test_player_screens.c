@@ -637,8 +637,6 @@ static PlayerUiAction draw_disc_case(NkUi *ui, FlowCase which) {
 static const char *const k_font_lines[18];
 static bool g_fonts_missing;
 static bool g_fonts_none_imported;
-/* The Cheats button's words on FLOW_PAGE_TITLE_LONGEST_ENHANCED (#5548), or NULL for no button. */
-static const char *g_flow_title_cheats;
 static bool g_fonts_disc_added;
 static bool g_fonts_details;
 /* A failed import's message on the PSP fonts page, in place of the done one, when set. */
@@ -1546,8 +1544,6 @@ static PlayerUiAction draw_page_case(NkUi *ui, FlowCase which) {
         fixture.enhancement_enabled = ace;
         fixture.enhancement_on = ace;
         memset(&title, 0, sizeof(title));
-        title.cheats_shown = g_flow_title_cheats != NULL;
-        title.cheats_label = g_flow_title_cheats;
         title.title = &fixture;
         title.title_index = 6u;
         title.logical_width = g_flow_width;
@@ -4036,10 +4032,6 @@ static int pseudo_layout_report(bool pseudo) {
             g_storage_measuring = true;
             pseudo_check_flow(FLOW_SETTINGS_BUILD_CACHE, report_case + 2);
             g_storage_measuring = false;
-            /* A game's page with its Cheats button (#5548). */
-            g_flow_title_cheats = NK_UI_STR(TITLE_CHEATS);
-            pseudo_check_flow(FLOW_PAGE_TITLE_LONGEST_ENHANCED, report_case + 7);
-            g_flow_title_cheats = NULL;
             g_enhanced_focus_id = 0u;
             g_enhanced_mode_index = -1;
             g_enhanced_mode_count = 0;
@@ -8414,33 +8406,21 @@ static void test_tall_title_page_scrolls(void) {
           "the tallest title page fits a 1920 x 1200 window with nothing to scroll");
 }
 
-/* #5548: Cheats says Experimental on the game's page, with cheats on too, as the panel's heading
-   and as the first word of its row in Settings, each whole at every text size. */
+/* #5548: Cheats says Experimental in the panel's heading and as the first word of its row in
+   Settings, each whole at every text size. The button on the game's page stays short, so its row
+   does not wrap. */
 static void test_cheats_say_experimental(void) {
-    static char dump[CASE_DUMP_CAP];
     static const struct { int w; int h; } sizes[] = {{1280, 720}, {960, 540}};
     static const char *const row[] = {"Experimental.", "CWCheat", "file", "shows", "a", "marker."};
     const NkUiId sentence = NK_UI_ID(NK_UI_ID_SCREEN_SETTINGS, 0x0010BEu);
     const NkUiId ids[] = {sentence, sentence, sentence, sentence, sentence, sentence};
-    char on[64];
     const int saved = g_flow_text_size_pct;
-    (void)snprintf(on, sizeof(on), NK_UI_STR(TITLE_CHEATS_ON_FORMAT), 12ul);
     for (int pct = 100; pct <= 150; pct += 25) {
         g_flow_text_size_pct = pct;
         for (size_t s = 0u; s < sizeof(sizes) / sizeof(sizes[0]); ++s) {
             const int w = sizes[s].w, h = sizes[s].h;
-            g_flow_title_cheats = NK_UI_STR(TITLE_CHEATS);
-            CHECK(flow_case_fits(FLOW_PAGE_TITLE_LONGEST_ENHANCED, w, h, dump, sizeof(dump)) &&
-                      flow_case_shows_whole(FLOW_PAGE_TITLE_LONGEST_ENHANCED, w, h,
-                                            "CHEATS (EXPERIMENTAL)"),
-                  "the game's page shows Cheats (Experimental) whole");
-            g_flow_title_cheats = on;
-            CHECK(flow_case_fits(FLOW_PAGE_TITLE_LONGEST_ENHANCED, w, h, dump, sizeof(dump)) &&
-                      flow_case_shows_whole(FLOW_PAGE_TITLE_LONGEST_ENHANCED, w, h,
-                                            "CHEATS (EXPERIMENTAL, 12 ON)"),
-                  "the button still says it, and whole, with cheats on");
-            g_flow_title_cheats = NULL;
-            CHECK(flow_case_shows(FLOW_PAGE_CHEATS, w, h, "CHEATS (EXPERIMENTAL)"),
+            CHECK(flow_case_shows_whole(FLOW_PAGE_CHEATS, w, h,
+                                        "\xE2\x97\x86 CHEATS (EXPERIMENTAL)"),
                   "the panel's heading says it");
             /* At 100% some other rows end in an ellipsis on purpose, so only this one is read. */
             CHECK(pct == 100

@@ -1846,7 +1846,7 @@ size limit is refused as too large.
 
 #### The Cheats panel
 
-**Cheats (Experimental)** on a game's page lists the cheats a start would read for that game, from its own
+**Cheats** on a game's page lists the cheats a start would read for that game, from its own
 `<DISC_ID>.ini` or, without one, from its section of the database, four to a page. Each cheat
 shows On or Off and has **Turn on** or **Turn off**. A cheat that cannot run says so and gives
 the reason with the file's line (an unsupported code type, for example); its **Turn on** is off,
