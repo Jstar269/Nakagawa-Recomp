@@ -21288,6 +21288,51 @@ static int wbo_cell(const WboCell *cell) {
     return 1;
 }
 
+/* The same rule over a long mixed run: boxes drawn into X, Y and Z at places a fixed sequence picks, submitted
+ * or left queued, with guest reads and guest stores between them, against a model that keeps the last write of
+ * each pixel. Every read, and every pixel of the shared rows at the end, must be the model's. */
+static int wbo_mixed(void) {
+    enum { STEPS = 600, ROWS = 96, STRIDE = 512 };
+    uint32_t *model = (uint32_t *)calloc((size_t)ROWS * STRIDE, sizeof(*model));
+    if (!model) return 0;
+    coherence_reset_targets();
+    coherence_reset_depths();
+    memset(SR_HOST(0x04000000u), 0, GEGPU_VRAM_BYTES);
+    GeState saved = *s_ge;
+    uint32_t rng = 5937u;
+    int ok = 1, bad = 0;
+    for (int i = 0; ok && i < STEPS && !bad; i++) {
+        rng = rng * 1664525u + 1013904223u;
+        const uint8_t k = (uint8_t)((rng >> 8) % 3u);                /* 128 pixels apart: Z starts at X's x 256 */
+        const int x = 1 + (int)((rng >> 12) % 200u), y = 1 + (int)((rng >> 21) % (ROWS - 9u));
+        const uint32_t at = (uint32_t)y * STRIDE + (uint32_t)x + 128u * k, colour = 0xFF000000u | (uint32_t)(i + 1) * 97u;
+        const uint32_t what = (rng >> 28) & 15u;
+        if (what < 12u) {
+            ge_state_note_external_write();
+            ok = tch_draw(s_wbo_fba[k], 479, 271, x, y, colour, ~0u) && (what < 6u || submit_pending());
+            for (uint32_t p = 0; p < 64u; p++) model[at + (p >> 3) * STRIDE + (p & 7u)] = colour;
+        } else if (what < 14u) {
+            MEM_W32(wbo_at(k, x, y), colour);
+            model[at] = colour;
+        } else {
+            bad = MEM_R32(wbo_at(k, x, y)) != model[at];
+        }
+    }
+    for (uint32_t p = 0; ok && p < (uint32_t)ROWS * STRIDE; p++) bad += MEM_R32(0x04000000u | (s_wbo_fba[0] + p * 4u)) != model[p];
+    *s_ge = saved;
+    free(model);
+    coherence_reset_targets();
+    coherence_reset_depths();
+    if (!ok || bad) {
+        fprintf(stderr, "gpu coherence selftest [write-back-order mixed]: FAIL scale=%d drawn=%d, %d pixel(s) hold an "
+                "older write\n", s_scale, ok, bad);
+        return 0;
+    }
+    printf("gpu coherence selftest: PASS write-back-order mixed %d draws, stores and reads: every pixel holds its last "
+           "write\n", STEPS);
+    return 1;
+}
+
 static int coherence_run_write_back_order(void) {
     /* end of steps: op 0; end of wants: c 0xff */
 #define WBO_END { 0, 0, 0, 0, 0 }
@@ -21349,6 +21394,64 @@ static int coherence_run_write_back_order(void) {
     int ok = 1;
     for (size_t i = 0; i < sizeof cells / sizeof cells[0]; i++)
         if (!wbo_cell(&cells[i])) ok = 0;
+    if (!wbo_mixed()) ok = 0;
+    return ok;
+}
+
+/* stacked-pictures (#5937): two pictures of one 512-pixel 8888 stride, Y some rows below X, each drawn
+ * into in four places every frame and read by nobody. "stacked": Y starts below X's last row, with a
+ * box in each corner of both. "between": Y's boxes lie between X's upper and lower ones. No draw touches
+ * the other picture, so above 1x no frame writes one back, which waits for the GPU: the space between
+ * two draws, and a margin around them, do not count as drawn. Only what X drew before Y was there is
+ * one box, which Y's first draws write back. At 1x the counts are what they were before. Every box
+ * then reads back with its last colour. */
+static int coherence_run_stacked_pictures(void) {
+    const char *name = "stacked-pictures";
+    static const struct { const char *name; uint32_t rows; int y[2][2]; unsigned long at_1x, above; } cells[] = {
+        { "stacked", 136u, { { 1, 128 }, { 1, 128 } }, 5u, 0u },
+        { "between", 96u, { { 1, 200 }, { 10, 90 } }, 11u, 1u },
+    };
+    const uint32_t x = 0x100000u, frames = 6u;
+    int ok = 1;
+    for (size_t c = 0; c < sizeof cells / sizeof cells[0]; c++) {
+        const uint32_t fbas[2] = { x, x + cells[c].rows * 2048u };
+        coherence_reset_targets();
+        coherence_reset_depths();
+        memset(SR_HOST(0x04000000u), 0, GEGPU_VRAM_BYTES);
+        GeState saved = *s_ge;
+        const unsigned long rb0 = s_cnt_readback;
+        const uint64_t waits0 = s_replay_stats.boundary[GEGPU_BOUNDARY_READBACK].waits;
+        int drew = 1, bad = 0;
+        for (uint32_t f = 0; drew && f < frames; f++) {
+            for (uint32_t k = 0; drew && k < 2u; k++)
+                for (int b = 0; drew && b < 4; b++)
+                    drew = tch_draw(fbas[k], 479, 271, b & 1 ? 472 : 1, cells[c].y[k][b >> 1],
+                                    tch_colour(k * 4u + (uint32_t)b, f), ~0u);
+            drew = drew && submit_pending();
+        }
+        const unsigned long readbacks = s_cnt_readback - rb0;
+        const uint64_t waits = s_replay_stats.boundary[GEGPU_BOUNDARY_READBACK].waits - waits0;
+        for (uint32_t k = 0; drew && k < 2u; k++)
+            for (int b = 0; b < 4; b++)
+                for (int i = 0; i < 8; i++) {   /* the box's diagonal */
+                    const uint32_t row = (uint32_t)(cells[c].y[k][b >> 1] + i), col = (b & 1 ? 472u : 1u) + (uint32_t)i;
+                    bad += MEM_R32(0x04000000u | (fbas[k] + (row * 512u + col) * 4u)) !=
+                           tch_colour(k * 4u + (uint32_t)b, frames - 1u);
+                }
+        *s_ge = saved;
+        coherence_reset_targets();
+        coherence_reset_depths();
+        const unsigned long want = s_tscale > 1 ? cells[c].above : cells[c].at_1x;
+        if (!drew || bad || readbacks != want || waits != want) {
+            fprintf(stderr, "gpu coherence selftest [%s %s]: FAIL scale=%d drawn=%d, %d pixels lost their last box, "
+                    "%lu write-backs (want %lu) and %llu waits for a readback over %u frames\n", name, cells[c].name,
+                    s_scale, drew, bad, readbacks, want, (unsigned long long)waits, frames);
+            ok = 0;
+            continue;
+        }
+        printf("gpu coherence selftest: PASS %s %s scale=%d: %lu write-backs over %u frames, every box holds its last "
+               "colour\n", name, cells[c].name, s_scale, readbacks, frames);
+    }
     return ok;
 }
 
@@ -21541,6 +21644,7 @@ static int coherence_selftest_cases(void) {
         if (strcmp(only, "tile-present-commit") == 0) return coherence_run_tile_present_commit();
         if (strcmp(only, "depth-view-dirty") == 0) return coherence_run_depth_view_dirty();
         if (strcmp(only, "write-back-order") == 0) return coherence_run_write_back_order();
+        if (strcmp(only, "stacked-pictures") == 0) return coherence_run_stacked_pictures();
         if (strcmp(only, "xfer-stride") == 0) return coherence_run_xfer_stride();
         if (strcmp(only, "tex-make-fail") == 0) return coherence_run_tex_make_fail();
         if (strcmp(only, "pcache-shader-set") == 0) return coherence_run_pcache_shader_set();
@@ -21627,6 +21731,7 @@ static int coherence_selftest_cases(void) {
     if (!coherence_run_tile_present_commit()) ok = 0;
     if (!coherence_run_depth_view_dirty()) ok = 0;
     if (!coherence_run_write_back_order()) ok = 0;
+    if (!coherence_run_stacked_pictures()) ok = 0;
     if (!coherence_run_xfer_stride()) ok = 0;
     if (!coherence_run_tex_make_fail()) ok = 0;
     if (!coherence_run_pcache_shader_set()) ok = 0;

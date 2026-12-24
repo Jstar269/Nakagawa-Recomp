@@ -449,6 +449,12 @@ typedef struct {
  * applies the held ones. */
 #define TARGET_CPU_SPANS 32
 
+typedef struct { int x0, y0, x1, y1; } SnapRect;   /* guest pixels, half-open; x0 >= x1: empty */
+
+/* Up to DRAW_BOXES boxes of drawn pixels (draw_boxes_add). */
+#define DRAW_BOXES 4
+typedef struct { SnapRect box[DRAW_BOXES]; int n; } DrawBoxes;
+
 /* persistent GE render target */
 typedef struct Target {
     int used;
@@ -480,6 +486,9 @@ typedef struct Target {
      * target's write-back over these bytes reaches this image as one
      * (target_write_back_reaches_others, #3972). */
     int draw_x0, draw_y0, draw_x1, draw_y1;
+    /* Above 1x, the boxes in it that hold the drawn pixels, so the space between two draws is not the
+     * target's (#5937). n is 0 when the whole box counts, as it always does where images are at 1x. */
+    DrawBoxes drawn;
     /* The host twin (s_twin only): a host-only image at the twin's scale that every write to
      * `img` also reaches, drawn with the Enhanced picture options; the presenter shows it.
      * Guest VRAM is read from and written to `img` alone. wgen counts img's writes, tgen the
@@ -558,8 +567,56 @@ static unsigned long long s_cnt_once_batches = 0, s_cnt_once_tris = 0;
 static unsigned long long s_cnt_ordered_merges = 0;
 static VkImageUsageFlags s_target_usage = 0;              /* the last colour target's usage */
 
+static int64_t snap_rect_area(const SnapRect *r) { return (int64_t)(r->x1 - r->x0) * (r->y1 - r->y0); }
+
+/* Add `r` to `d`. Two boxes whose union is no larger than both together become one; with every place
+ * taken, so do the two that `r` grows the least. */
+static void draw_boxes_add(DrawBoxes *d, SnapRect r) {
+    if (r.x0 >= r.x1 || r.y0 >= r.y1) return;
+    for (;;) {
+        int best = -1;
+        int64_t least = 0;
+        SnapRect joined = r;
+        for (int i = 0; i < d->n; i++) {
+            const SnapRect *b = &d->box[i];
+            const SnapRect u = { b->x0 < r.x0 ? b->x0 : r.x0, b->y0 < r.y0 ? b->y0 : r.y0,
+                                 b->x1 > r.x1 ? b->x1 : r.x1, b->y1 > r.y1 ? b->y1 : r.y1 };
+            const int64_t extra = snap_rect_area(&u) - snap_rect_area(b) - snap_rect_area(&r);
+            if (best < 0 || extra < least) { best = i; least = extra; joined = u; }
+        }
+        if (best < 0 || (least > 0 && d->n < DRAW_BOXES)) break;
+        d->box[best] = d->box[--d->n];
+        r = joined;
+    }
+    d->box[d->n++] = r;
+}
+
+/* The boxes that hold every pixel `t` drew since guest VRAM last matched. */
+static DrawBoxes target_draw_boxes(const Target *t) {
+    DrawBoxes d = t->drawn;
+    if (!d.n) draw_boxes_add(&d, (SnapRect){ t->draw_x0, t->draw_y0, t->draw_x1, t->draw_y1 });
+    return d;
+}
+
+/* target_draw_boxes once `t` has drawn `r` (not empty) too: at 1x, the one box around both. */
+static DrawBoxes target_boxes_with(const Target *t, SnapRect r) {
+    DrawBoxes d = { .n = 0 };
+    if (s_tscale > 1) {
+        d = target_draw_boxes(t);
+    } else if (t->draw_x0 < t->draw_x1 && t->draw_y0 < t->draw_y1) {
+        if (t->draw_x0 < r.x0) r.x0 = t->draw_x0;
+        if (t->draw_y0 < r.y0) r.y0 = t->draw_y0;
+        if (t->draw_x1 > r.x1) r.x1 = t->draw_x1;
+        if (t->draw_y1 > r.y1) r.y1 = t->draw_y1;
+    }
+    draw_boxes_add(&d, r);
+    return d;
+}
+
 static void target_note_drawn(Target *t, int x0, int y0, int x1, int y1) {
     if (x0 >= x1 || y0 >= y1) return;
+    if (s_tscale > 1) t->drawn = target_boxes_with(t, (SnapRect){ x0, y0, x1, y1 });
+    else t->drawn.n = 0;
     if (t->draw_x0 >= t->draw_x1 || t->draw_y0 >= t->draw_y1) {
         t->draw_x0 = x0; t->draw_y0 = y0; t->draw_x1 = x1; t->draw_y1 = y1;
         return;
@@ -573,6 +630,7 @@ static void target_note_drawn(Target *t, int x0, int y0, int x1, int y1) {
 static void target_note_clean(Target *t) {
     t->clean_gen = t->render_gen;
     t->draw_x0 = t->draw_y0 = t->draw_x1 = t->draw_y1 = 0;
+    t->drawn.n = 0;
 }
 
 /* Whether the pixels [x0, x1) x [y0, y1) of `t` hold any byte of the VRAM-offset span
@@ -600,7 +658,12 @@ static int target_box_hit(const Target *t, int x0, int y0, int x1, int y1,
 }
 
 static int target_drawn_hit(const Target *t, uint64_t off0, uint64_t off1) {
-    return target_box_hit(t, t->draw_x0, t->draw_y0, t->draw_x1, t->draw_y1, off0, off1);
+    if (!target_box_hit(t, t->draw_x0, t->draw_y0, t->draw_x1, t->draw_y1, off0, off1)) return 0;
+    for (int i = 0; i < t->drawn.n; i++) {
+        const SnapRect *b = &t->drawn.box[i];
+        if (target_box_hit(t, b->x0, b->y0, b->x1, b->y1, off0, off1)) return 1;
+    }
+    return !t->drawn.n;
 }
 
 /* Presentation readbacks use their own command buffer, fence, and persistently mapped
@@ -616,7 +679,6 @@ typedef struct {
     VkImage image;
     uint64_t gen;
     uint32_t fba, stride, fmt;
-    int x0, y0, x1, y1;                    /* the box the commit writes */
     int pending;
     int commit;
 } ReadbackSlot;
@@ -1018,7 +1080,6 @@ static uint64_t s_snap_srcgen = 0;
  * a fresh copy would hold, so submit_pending records a copy only when the boxes meet, when the
  * snapshot holds another target, or when the target changed by any other path (its render_gen
  * moved on without this bookkeeping). */
-typedef struct { int x0, y0, x1, y1; } SnapRect;   /* guest pixels, half-open; x0 >= x1: empty */
 static SnapRect s_snap_dirty;
 static uint64_t s_snap_dirty_gen;
 static int s_snap_tracked;                 /* s_snap_dirty describes s_snap_src */
@@ -2102,7 +2163,7 @@ static int target_rows_cover_scissor(uint32_t fba, uint32_t stride, uint32_t fmt
 
 static Target *target_containing(uint32_t a);
 static int target_readback(Target *t);
-static int target_claim_batches(Target *t, const Batch *arr, uint32_t n);
+static int target_claim_batches(Target *t, const Batch *arr, uint32_t n, DrawBoxes *claimed);
 static int target_write_back_reaches_others(const Target *t);
 
 /* Whether the GE's current texture, when it starts in a target near the end of VRAM, keeps its
@@ -2191,6 +2252,19 @@ static int write_guest_fb(const uint32_t *src, uint32_t fba, uint32_t stride, ui
     return 1;
 }
 
+/* Write the boxes `t` drew to guest VRAM from `map`, a readback of its image as it is now. */
+static int target_write_boxes(const Target *t, const uint32_t *map) {
+    const uint32_t row = t->stride * (t->fmt == 3u ? 4u : 2u);
+    const DrawBoxes d = target_draw_boxes(t);
+    for (int i = 0; i < d.n; i++) {
+        const SnapRect *b = &d.box[i];
+        if (!write_guest_fb(map, t->fba, t->stride, t->fmt, b->x0, b->y0, b->x1, b->y1)) return 0;
+        /* ge.c's cached depth surface over these rows is now stale. */
+        ge_zbuf_invalidate_guest_span(0x04000000u + t->fba + (uint32_t)b->y0 * row, (uint32_t)(b->y1 - b->y0) * row);
+    }
+    return 1;
+}
+
 /* Returns 1 when retired, 0 while still in flight, and -1 on a Vulkan error. */
 static int readback_finish(ReadbackSlot *r, int wait, int allow_commit) {
     if (!r->pending) return 1;
@@ -2213,12 +2287,8 @@ static int readback_finish(ReadbackSlot *r, int wait, int allow_commit) {
     int commit_failed = 0;
     if (allow_commit && r->commit && t && t->used && t->img == r->image &&
         t->gpu_valid && t->render_gen == r->gen) {
-        if (write_guest_fb(r->map, r->fba, r->stride, r->fmt, r->x0, r->y0, r->x1, r->y1)) {
-            /* As target_readback: ge.c's cached depth surface over these rows is now stale. */
-            const uint32_t row = r->stride * (r->fmt == 3u ? 4u : 2u);
-            ge_zbuf_invalidate_guest_span(0x04000000u + r->fba + (uint32_t)r->y0 * row,
-                                          (uint32_t)(r->y1 - r->y0) * row);
-            /* The image is the one copied (render_gen), so its drawn box is the box the commit wrote. */
+        /* The image is the one copied (render_gen), so its drawn boxes are the copy's. */
+        if (target_write_boxes(t, r->map)) {
             if (!target_write_back_reaches_others(t)) commit_failed = 1;
             target_note_clean(t);
             if (sr_perf_enabled) sr_perf_vulkan_readback((uint32_t)readback_bytes(4u));
@@ -3746,13 +3816,27 @@ static int submit_range(Target *t, const Batch *arr, uint32_t b0, uint32_t b1, i
     return ok;
 }
 
+/* Note what the batches arr[i, j) drew into `t`: the boxes the list claimed (target_claim_batches),
+ * which hold t's earlier ones, or one box when it claimed none. */
+static void target_note_batches(Target *t, const Batch *arr, uint32_t i, uint32_t j, const DrawBoxes *claimed) {
+    const SnapRect r = batches_drawn_rect(arr, i, j);
+    if (!claimed->n) { target_note_drawn(t, r.x0, r.y0, r.x1, r.y1); return; }
+    t->drawn.n = 0;
+    for (int k = 0; k < claimed->n; k++) {
+        const SnapRect *b = &claimed->box[k];
+        target_note_drawn(t, b->x0, b->y0, b->x1, b->y1);
+    }
+    t->drawn = *claimed;
+}
+
 /* Render all pending batches into s_cur, as render ops split only where a shader-blend batch
  * needs a fresh destination snapshot (snapshot_stale_for). The copy is recorded between the
  * batches before that batch and the batch itself, which is what a copy taken when its state was
  * built held; every other shader-blend batch reads the snapshot unchanged, because nothing drawn
  * since its copy touches the pixels it reads. Leaves the color image SHADER_READ_ONLY. */
 static int submit_list_ops(Target *t, const Batch *arr, uint32_t n) {
-    if (!target_claim_batches(t, arr, n)) return 0;
+    DrawBoxes claimed;
+    if (!target_claim_batches(t, arr, n, &claimed)) return 0;
     if (n && op_rmw(t, arr, n)) {
         /* An interlock op (#2109): the whole list in one recording, no snapshot copy. */
         SnapRect drawn = batch_rect(&arr[0]);
@@ -3762,8 +3846,7 @@ static int submit_list_ops(Target *t, const Batch *arr, uint32_t n) {
         }
         const int tracked = s_snap_src == t && s_snap_tracked && s_snap_dirty_gen == t->render_gen;
         int ok = submit_range(t, arr, 0, n, 1);
-        const SnapRect noted = batches_drawn_rect(arr, 0, n);
-        target_note_drawn(t, noted.x0, noted.y0, noted.x1, noted.y1);
+        target_note_batches(t, arr, 0, n, &claimed);
         if (ok && tracked) {
             snap_rect_union(&s_snap_dirty, &drawn);
             s_snap_dirty_gen = t->render_gen;
@@ -3798,8 +3881,7 @@ static int submit_list_ops(Target *t, const Batch *arr, uint32_t n) {
         }
         const int tracked = s_snap_src == t && s_snap_tracked && s_snap_dirty_gen == t->render_gen;
         ok = submit_range(t, arr, i, j, 0);
-        const SnapRect noted = batches_drawn_rect(arr, i, j);
-        target_note_drawn(t, noted.x0, noted.y0, noted.x1, noted.y1);
+        target_note_batches(t, arr, i, j, &claimed);
         if (ok && tracked) {
             /* Outside what this op drew, the snapshot still holds the target. */
             snap_rect_union(&s_snap_dirty, &drawn);
@@ -3944,12 +4026,7 @@ static int target_readback(Target *t) {
               VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
     cmd_copy_readback(s_cmd, t->img, VK_IMAGE_ASPECT_COLOR_BIT, s_xfer, 4u);
     if (!cmd_submit_wait(SR_PERF_GE_TARGET_READBACK_TRANSITION)) return 0;
-    const int y0 = t->draw_y0, y1 = t->draw_y1;
-    if (!write_guest_fb((const uint32_t *)s_xfer_map, t->fba, t->stride, t->fmt, t->draw_x0, y0, t->draw_x1, y1))
-        return 0;
-    uint32_t row = t->stride * (t->fmt == 3u ? 4u : 2u);
-    ge_zbuf_invalidate_guest_span(0x04000000u + t->fba + (uint32_t)y0 * row,
-                                  (uint32_t)(y1 - y0) * row);
+    if (!target_write_boxes(t, (const uint32_t *)s_xfer_map)) return 0;
     const int reached = target_write_back_reaches_others(t);
     target_note_clean(t);
     if (sr_perf_enabled) sr_perf_vulkan_readback((uint32_t)readback_bytes(4u));
@@ -4053,7 +4130,6 @@ static int target_prepare_present(Target *t) {
     r->image = t->img;
     r->gen = t->render_gen;
     r->fba = t->fba; r->stride = t->stride; r->fmt = t->fmt;
-    r->x0 = t->draw_x0; r->y0 = t->draw_y0; r->x1 = t->draw_x1; r->y1 = t->draw_y1;
     r->commit = copy;
     r->pending = 1;
     return 1;
@@ -4369,8 +4445,8 @@ static void target_note_cpu_write(Target *t, uint32_t lo, uint32_t hi) {
 
 /* ---- targets that share guest bytes (#3972) ------------------------------------------------
  * The rule: for any guest byte that more than one target holds, guest memory must end with the
- * bytes of the most recent draw that touched that byte. Each target's drawn box is a rectangle that
- * may hold pixels it never drew, so no order of whole-target write-backs keeps the rule. Two
+ * bytes of the most recent draw that touched that byte. Each target's drawn box (above 1x, each of
+ * its boxes, Target.drawn) is a rectangle that may hold pixels it never drew, so no order of whole-target write-backs keeps the rule. Two
  * invariants keep it instead, whatever order the write-backs come in:
  *   1. No guest byte lies in the drawn boxes of two targets: before a target's drawn box grows over
  *      a byte another target's drawn box holds, that target is written back (target_claim_box).
@@ -4403,19 +4479,18 @@ static int target_take_guest_span(Target *o, uint64_t lo, uint64_t hi, int now) 
     return 0;
 }
 
-/* Invariant 2 after `t` wrote its drawn box back to guest VRAM (call before target_note_clean). Only
+/* Invariant 2 after `t` wrote `box`, one it drew, back to guest VRAM (call before target_note_clean). Only
  * the box's bytes changed: outside it, the rows a write-back writes equal guest VRAM already. Each
  * other target takes the box's rows as spans, joined where the bytes between two rows hold none of
  * its own drawn pixels, which are newer than guest VRAM. Invariant 1 keeps those out of the box
  * itself; a row of the box that does hold one is left to that target, whose own write-back has the
  * pixels (as before #3972, when no write-back reached another target). Returns 0 when a target could
  * not take them (it is dropped, said by name). */
-static int target_write_back_reaches_others(const Target *t) {
-    if (!target_in_slots(t)) return 1;
+static int target_box_reaches_others(const Target *t, const SnapRect *box) {
     const uint64_t bpp = t->fmt == 3u ? 4u : 2u, row = (uint64_t)t->stride * bpp;
     const int width = t->stride < FB_W ? (int)t->stride : FB_W, rows = (int)tgt_rows(t);
-    const int x0 = t->draw_x0 > 0 ? t->draw_x0 : 0, x1 = t->draw_x1 < width ? t->draw_x1 : width;
-    const int y0 = t->draw_y0 > 0 ? t->draw_y0 : 0, y1 = t->draw_y1 < rows ? t->draw_y1 : rows;
+    const int x0 = box->x0 > 0 ? box->x0 : 0, x1 = box->x1 < width ? box->x1 : width;
+    const int y0 = box->y0 > 0 ? box->y0 : 0, y1 = box->y1 < rows ? box->y1 : rows;
     if (x0 >= x1 || y0 >= y1) return 1;
     const uint64_t first = t->fba + (uint64_t)y0 * row + (uint64_t)x0 * bpp;
     const uint64_t last = t->fba + (uint64_t)(y1 - 1) * row + (uint64_t)x1 * bpp;
@@ -4440,36 +4515,40 @@ static int target_write_back_reaches_others(const Target *t) {
     return ok;
 }
 
-/* Invariant 1 before `t`'s drawn box grows by the box (x0, y0)-(x1, y1): every other target whose
- * drawn box holds a byte of the grown box is written back, and invariant 2 then puts its pixels in
- * `t`'s image ahead of the draw. The grown box, not the draw's, because the drawn box is a
- * rectangle: it then holds every byte between t's old pixels and the new ones. Returns 0, said by
- * name, when a write-back failed: the draw is not recorded. */
-static int target_claim_box(Target *t, int x0, int y0, int x1, int y1) {
-    if (!target_in_slots(t) || x0 >= x1 || y0 >= y1) return 1;
-    if (t->draw_x0 < t->draw_x1 && t->draw_y0 < t->draw_y1) {
-        if (t->draw_x0 < x0) x0 = t->draw_x0;
-        if (t->draw_y0 < y0) y0 = t->draw_y0;
-        if (t->draw_x1 > x1) x1 = t->draw_x1;
-        if (t->draw_y1 > y1) y1 = t->draw_y1;
-    }
+/* Invariant 2 for every box `t` drew (target_box_reaches_others). */
+static int target_write_back_reaches_others(const Target *t) {
+    if (!target_in_slots(t)) return 1;
+    const DrawBoxes d = target_draw_boxes(t);
+    int ok = 1;
+    for (int i = 0; i < d.n; i++)
+        if (!target_box_reaches_others(t, &d.box[i])) ok = 0;
+    return ok;
+}
+
+/* Invariant 1 before `t` draws into the boxes `want`, which hold its drawn ones: every other target
+ * whose drawn boxes hold a byte of them is written back, and invariant 2 then puts its pixels in
+ * `t`'s image ahead of the draw. The boxes, not the draw's pixels, because a write-back writes whole
+ * boxes: they then hold every byte in them. Returns 0, said by name, when a write-back failed: the
+ * draw is not recorded. */
+static int target_claim_boxes(Target *t, const DrawBoxes *want) {
     const uint64_t bpp = t->fmt == 3u ? 4u : 2u, row = (uint64_t)t->stride * bpp;
     const int width = t->stride < FB_W ? (int)t->stride : FB_W, rows = (int)tgt_rows(t);
-    if (x0 < 0) x0 = 0;
-    if (y0 < 0) y0 = 0;
-    if (x1 > width) x1 = width;
-    if (y1 > rows) y1 = rows;
-    if (x0 >= x1 || y0 >= y1) return 1;
-    const uint64_t first = t->fba + (uint64_t)y0 * row + (uint64_t)x0 * bpp;
-    const uint64_t last = t->fba + (uint64_t)(y1 - 1) * row + (uint64_t)x1 * bpp;
     for (int i = 0; i < MAX_TGT; i++) {
         Target *o = &s_tgts[i];
         if (o == t || !o->used || !o->gpu_valid || o->clean_gen == o->render_gen) continue;
-        if (!target_drawn_hit(o, first, last)) continue;
         int meets = 0;
-        for (int y = y0; y < y1 && !meets; y++) {
-            const uint64_t a = t->fba + (uint64_t)y * row + (uint64_t)x0 * bpp;
-            meets = target_drawn_hit(o, a, a + (uint64_t)(x1 - x0) * bpp);
+        for (int k = 0; k < want->n && !meets; k++) {
+            const SnapRect *b = &want->box[k];
+            const int x0 = b->x0 > 0 ? b->x0 : 0, x1 = b->x1 < width ? b->x1 : width;
+            const int y0 = b->y0 > 0 ? b->y0 : 0, y1 = b->y1 < rows ? b->y1 : rows;
+            if (x0 >= x1 || y0 >= y1) continue;
+            const uint64_t first = t->fba + (uint64_t)y0 * row + (uint64_t)x0 * bpp;
+            const uint64_t last = t->fba + (uint64_t)(y1 - 1) * row + (uint64_t)x1 * bpp;
+            if (!target_drawn_hit(o, first, last)) continue;
+            for (int y = y0; y < y1 && !meets; y++) {
+                const uint64_t a = t->fba + (uint64_t)y * row + (uint64_t)x0 * bpp;
+                meets = target_drawn_hit(o, a, a + (uint64_t)(x1 - x0) * bpp);
+            }
         }
         if (meets && !target_readback(o)) {
             fprintf(stderr, "gegpu: target 0x%06x could not be written back before target 0x%06x drew over its "
@@ -4480,24 +4559,53 @@ static int target_claim_box(Target *t, int x0, int y0, int x1, int y1) {
     return 1;
 }
 
-/* target_claim_box for the box the batches arr[0, n) can draw into `t` (batch_rect). The box is
- * built only when another target with a drawn box shares bytes with `t`. */
-static int target_claim_batches(Target *t, const Batch *arr, uint32_t n) {
+/* target_claim_boxes before `t` draws the box (x0, y0)-(x1, y1). */
+static int target_claim_box(Target *t, int x0, int y0, int x1, int y1) {
+    if (!target_in_slots(t) || x0 >= x1 || y0 >= y1) return 1;
+    const DrawBoxes want = target_boxes_with(t, (SnapRect){ x0, y0, x1, y1 });
+    return target_claim_boxes(t, &want);
+}
+
+/* A batch of more vertices than this is one box: its triangles are not looked at one by one. */
+#define CLAIM_BATCH_VERTS 1536u
+
+/* target_claim_boxes for what the batches arr[0, n) can draw into `t`, when another target shares
+ * bytes with it. At 1x that is one box around them all (batch_rect), and a target with nothing to
+ * write back does not count. Above 1x (#5937) it is the pixels the draws cover (verts_rect_box), a
+ * sprite or two triangles at a time, in up to DRAW_BOXES boxes, so that neither the space between
+ * two draws nor the margin of batch_rect writes a neighbour back in every frame. `claimed` gets
+ * those boxes, for target_note_batches; none when no target shares bytes, and at 1x. */
+static int target_claim_batches(Target *t, const Batch *arr, uint32_t n, DrawBoxes *claimed) {
+    claimed->n = 0;
     if (!n || !target_in_slots(t)) return 1;
     const uint64_t t0 = t->fba, t1 = t0 + tgt_span_bytes(t);
     int shared = 0;
     for (int i = 0; i < MAX_TGT && !shared; i++) {
         const Target *o = &s_tgts[i];
-        shared = o != t && o->used && o->gpu_valid && o->clean_gen != o->render_gen &&
-                 target_drawn_hit(o, t0, t1);
+        if (o == t || !o->used || !o->gpu_valid) continue;
+        shared = s_tscale > 1 ? o->fba < t1 && t0 < o->fba + tgt_span_bytes(o)
+                              : o->clean_gen != o->render_gen && target_drawn_hit(o, t0, t1);
     }
     if (!shared) return 1;
-    SnapRect r = batch_rect(&arr[0]);
-    for (uint32_t j = 1; j < n; j++) {
-        const SnapRect box = batch_rect(&arr[j]);
-        snap_rect_union(&r, &box);
+    if (s_tscale == 1) {
+        SnapRect r = batch_rect(&arr[0]);
+        for (uint32_t j = 1; j < n; j++) {
+            const SnapRect box = batch_rect(&arr[j]);
+            snap_rect_union(&r, &box);
+        }
+        return target_claim_box(t, r.x0, r.y0, r.x1, r.y1);
     }
-    return target_claim_box(t, r.x0, r.y0, r.x1, r.y1);
+    *claimed = target_draw_boxes(t);
+    for (uint32_t j = 0; j < n; j++) {
+        const Batch *b = &arr[j];
+        const uint32_t step = b->key.tnl || b->count > CLAIM_BATCH_VERTS ? b->count : 6u;
+        for (uint32_t k = 0; k < b->count; k += step) {
+            const uint32_t left = b->count - k, c = left < step ? left : step;
+            draw_boxes_add(claimed, b->key.tnl ? tnl_rect(b, b->first, b->count)
+                                               : verts_rect_box(b, b->first + k, c, 1));
+        }
+    }
+    return target_claim_boxes(t, claimed);
 }
 
 /* ---- the host twin (see s_twin) ---------------------------------------------------------- */
@@ -4843,6 +4951,7 @@ static void target_rekey(Target *t, uint32_t stride, uint32_t fmt) {
     t->gpu_valid = 0;
     t->cpu_n = 0;
     t->draw_x0 = t->draw_y0 = t->draw_x1 = t->draw_y1 = 0;
+    t->drawn.n = 0;
     t->tshow = 0;
     t->mv_x0 = t->mv_y0 = t->mv_x1 = t->mv_y1 = 0;
     t->mv_pixels = 0;
@@ -10920,6 +11029,7 @@ int gegpu_replay_reset(void) {
         s_tgts[i].gpu_valid = 0;
         s_tgts[i].clean_gen = 0;
         s_tgts[i].draw_x0 = s_tgts[i].draw_y0 = s_tgts[i].draw_x1 = s_tgts[i].draw_y1 = 0;
+        s_tgts[i].drawn.n = 0;
     }
     for (int i = 0; i < MAX_DEP; i++) s_deps[i].cpu_dirty = 1;
     for (int i = 0; i < s_tex_n; i++) s_tex[i].content_valid = 0;

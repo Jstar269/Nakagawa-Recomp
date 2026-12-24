@@ -1461,8 +1461,9 @@ $(HIDDEN_WINDOW_TARGETS): export SR_WINDOW_HIDDEN ?= 1
 # overlap persistent GPU targets. The harness owns synthetic guest memory only; target
 # acquire, dirty notification, reacquire, and readback all execute ge_gpu.c's real path.
 # The scaled-upload case (#1296), the per-fragment mip level case (#1373), the readback-rows
-# case (#323, also on its SR_GPU_READBACK_FULL reference path), the undrawn-rows case and the
-# widescreen Fill case (#1881) run again alone at render scales 2 and 4; the sprite-scaled and
+# case (#323, also on its SR_GPU_READBACK_FULL reference path), the undrawn-rows case, the
+# widescreen Fill case (#1881) and the write-back-order and stacked-pictures cases (#3972, #5937: pictures
+# that share guest bytes, and the write-backs they cost) run again alone at render scales 2 and 4; the sprite-scaled and
 # uv-edge-clamp cases (#2110) run alone at scales 2, 3 and 4; rtt-scale and rtt-scale-offset (#2052:
 # a quarter-size render target, its own or a sub-rectangle of a larger one, sampled back, linear,
 # at the render scale and not at 1x, then read by the CPU) and rtt-edge (a texture inside a target
@@ -1641,6 +1642,10 @@ gpu-coherence-selftest: $(GPU_COHERENCE_BIN)
 	$(GPU_COHERENCE_RUN) --scale 2 --case target-rekey
 	$(GPU_COHERENCE_RUN) --scale 4 --case target-rekey
 	$(GPU_COHERENCE_RUN) --twin native --scale 2 --case target-rekey
+	$(GPU_COHERENCE_RUN) --scale 2 --case write-back-order
+	$(GPU_COHERENCE_RUN) --scale 4 --case write-back-order
+	$(GPU_COHERENCE_RUN) --scale 2 --case stacked-pictures
+	$(GPU_COHERENCE_RUN) --scale 4 --case stacked-pictures
 	$(GPU_COHERENCE_RUN) --scale 2 --case mip-lod
 	$(GPU_COHERENCE_RUN) --scale 4 --case mip-lod
 	$(GPU_COHERENCE_RUN) --scale 4 --case mip-clut
