@@ -31246,6 +31246,21 @@ static bool memstick_batch_step(void *context, size_t done, size_t total) {
 }
 #endif
 
+#if defined(NK_SAVES_TEST_SEAMS)
+typedef struct {
+    const char *folder;
+    const char *away;
+    int calls;
+} MemstickHeldFolder;
+
+static void memstick_give_back(void *ctx) {
+    MemstickHeldFolder *held = ctx;
+    if (held->calls++) return;
+    assert(nk_remove_utf8(held->folder) == 0 &&
+           nk_rename_noreplace_utf8(held->away, held->folder) == 0);
+}
+#endif
+
 static void test_memstick_stock_restart(const char *self) {
     native_test_create_root("memstick-stock-restart");
     native_test_isolate_user_data_roots();
@@ -31385,6 +31400,38 @@ static void test_memstick_stock_restart(const char *self) {
         memstick_old_files_unchanged(old, 3u);
         memstick_restart_end(&session, &paths);
     }
+
+    /* #5944: the folder can be read again by the second look, within the same start: the copy
+       goes on from where it was, with no restart and no card. */
+#if defined(NK_SAVES_TEST_SEAMS)
+    {
+        char away[NK_MAX_PATH + 32];
+        memstick_restart_fresh(saves, &game, own, retired, sizeof(own), old);
+        memstick_restart_cancel(&game, root, &paths);
+        memstick_join(away, sizeof(away), saves, "held elsewhere");
+        assert(nk_rename_noreplace_utf8(own, away) == 0);
+        write_text_file(own, "not a folder");
+        MemstickHeldFolder held = {own, away, 0};
+        memstick_stock_prepare(&session, &game, root);
+        memstick_stock_steps(0u);
+        nk_launch_test_set_before_second_look(memstick_give_back, &held);
+        started = nk_launch_start(&session);
+        nk_launch_test_set_before_second_look(NULL, NULL);
+        if (started != NK_OK || session.stick_move_restarted)
+            fprintf(stderr, "held for a moment: restarted %d, %s\n",
+                    (int)session.stick_move_restarted, session.last_error);
+        assert(started == NK_OK && !session.stick_move_restarted && held.calls == 1);
+        assert(s_stick_move_first_done == 1u);
+        memstick_assert_ready(saves);
+        memstick_set_aside_name(&paths, aside);
+        assert(!aside[0]);
+        memstick_old_files_unchanged(old, 3u);
+        memstick_restart_end(&session, &paths);
+    }
+#else
+    printf("SKIP a folder readable again at the second look: this build has no "
+           "NK_SAVES_TEST_SEAMS\n");
+#endif
 
     /* No loop: a second change within the same start, after its restart, is refused by name,
        with the folder named for Start without. */

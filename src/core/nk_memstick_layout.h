@@ -263,9 +263,10 @@ bool nk_memstick_plan_savedata(const char *saves_root, const NkMemstickPlanInput
                                size_t input_count, NkMemstickSavePlan *out);
 /* Full legacy migration also collects whole PSP/GAME folders and individual
  * loose files anywhere else. An owned PSP/GAME folder takes priority over an
- * unclaimed version so it cannot silently start another program. A loose file whose
- * path is a folder with files in another source has no staging row: the folder goes
- * to staging and every version of the file to Kept copies. */
+ * unclaimed version so it cannot silently start another program. A folder takes
+ * priority over a loose file of the same path in another source, however new: the
+ * folder goes to staging and every version of the file to Kept copies. When
+ * the folder is not one unit but has rows below it, the file's path has no staging row. */
 bool nk_memstick_plan_legacy(const char *saves_root, const NkMemstickPlanInput *inputs,
                              size_t input_count, const NkMemstickHomebrewOwner *homebrew,
                              size_t homebrew_count, NkMemstickSavePlan *out);
@@ -423,8 +424,8 @@ NkMemstickCollisionResult nk_memstick_savedata_move_progress(const char *saves_r
  * changed, so it asks again if the folder still cannot move. A frozen plan's own rescans leave
  * out every left-by-choice folder it does not list. Bring In offers such a folder's saves on a
  * READY stick (nk_memstick_savedata_bring_in_offer), so the choice can be undone.
- * NK_MEMSTICK_LAYOUT_INVALID when the plan is already frozen (plan.json is there), the stick is READY or a slot is
- * not a folder name the record can hold. */
+ * NK_MEMSTICK_LAYOUT_INVALID when the plan is already frozen (plan.json is there), the stick is
+ * READY or a slot is not a folder name the record can hold. */
 NkMemstickLayoutResult nk_memstick_leave_out_sources(const char *saves_root,
                                                      const char *const *slots, size_t count,
                                                      const char *reason, const char *written_by,

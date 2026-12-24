@@ -1552,6 +1552,14 @@ static int s_test_title_holds_lock = -1;
 void nk_launch_test_set_title_holds_lock(int holds) {
     s_test_title_holds_lock = holds;
 }
+
+static void (*s_test_before_second_look)(void *ctx) = NULL;
+static void *s_test_before_second_look_ctx = NULL;
+
+void nk_launch_test_set_before_second_look(void (*fn)(void *ctx), void *ctx) {
+    s_test_before_second_look = fn;
+    s_test_before_second_look_ctx = ctx;
+}
 #endif
 
 #if defined(NK_PLAYER_STATE_TEST_SEAMS)
@@ -2331,6 +2339,9 @@ static const char *launch_stick_copy_code(NkMemstickCollisionResult result) {
    already copied stays. COPIED: they are as planned after all, and one was only held for a moment.
    CHANGING: the copy has to start again. */
 static NkMemstickCollisionResult launch_stick_look_again(const NkMemstickPaths *paths) {
+#if defined(NK_SAVES_TEST_SEAMS)
+    if (s_test_before_second_look) s_test_before_second_look(s_test_before_second_look_ctx);
+#endif
     NkMemstickSavePlan frozen, now;
     if (nk_memstick_savedata_move_rescan(paths->saves, &frozen, &now) !=
         NK_MEMSTICK_COLLISION_COPIED) return NK_MEMSTICK_COLLISION_SOURCE_CHANGING;

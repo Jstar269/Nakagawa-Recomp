@@ -1940,6 +1940,8 @@ static int plan_candidate_order(const void *left, const void *right) {
     const PlanCandidate *a = left, *b = right;
     int by_key = plan_unit_path_order(&a->unit, &b->unit);
     if (by_key) return by_key;
+    /* A save or program folder goes before a loose file of its name, however new the file is. */
+    if (a->unit.kind != b->unit.kind) return a->unit.kind == NK_MEMSTICK_UNIT_TREE ? -1 : 1;
     if (a->unit.seeded_homebrew != b->unit.seeded_homebrew)
         return a->unit.seeded_homebrew ? -1 : 1;
     if (a->prefix_owner != b->prefix_owner) return a->prefix_owner ? -1 : 1;
