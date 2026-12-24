@@ -599,13 +599,14 @@ play are not on the page: neither uses a server on the internet.
   (`adhoc-net-selftest`) and against a relay server on `127.0.0.1` (`relay-client-selftest` and the real-TCP cases
   of `hle-thread-selftest`), never the internet. Local play's host is tested on `127.0.0.1` with the real relay
   client and hostile peers (`lan-host-selftest`), and in the runtime (`hle-thread-selftest`).
-- **One labelled online smoke check may use the internet,** opt-in only: it runs when the maintainer starts it or on a
-  schedule the maintainer sets, talks only to the project's own host, checks the live update notice's signature
-  and joins the relay. It is never part of the default suite. Without network it reports
-  `NOT_RUN`, not a failure.
-- If the labelled online smoke check is built, the `AGENTS.md` rule that tests never touch the internet becomes:
-  "The default test suite and hosted CI never touch the internet; the labelled online smoke check may, opt-in, and
-  only against the project's own host."
+- **The real services are checked by hand.** Before a release the maintainer runs
+  `python tools/check_online_services.py`. It prints `PASS` or `FAIL` with the reason for each feature, asks the hosts
+  the features use, and also checks what [the page](#check-online-features) can't: that the player's reader accepts
+  the whole cheat database on offer, that a known disc ID leads to a cover, and that the server list parses. It
+  needs a C compiler, because it reads the answers with the player's own code, and it removes what it downloads.
+  Without a connection every line is a `FAIL`. It is not a test: no workflow, Makefile or test runs it against the
+  services, it has no schedule, and it refuses to start in a CI job. It does not check a release's signatures, a
+  RetroAchievements sign-in or a game played online.
 
 ## Policy and code changes this needs
 

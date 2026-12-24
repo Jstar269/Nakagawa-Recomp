@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+from contextlib import redirect_stderr
 import hashlib
 import errno
 import json
@@ -28,6 +29,7 @@ import zipfile
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 REPOSITORY_ROOT_FOR_TESTS = Path(__file__).resolve().parent.parent
 
+import check_online_services  # noqa: E402
 from nk_core.prereq_fetcher import (
     PrerequisiteFetchError,
     default_data_root,
@@ -2032,6 +2034,7 @@ NETWORK_EGRESS_SCOPES = (("src", (".c", ".h", ".cpp", ".hpp")), ("tools", (".py"
 # The player must never invoke one (test_player_runs_no_maintainer_network_tool).
 MAINTAINER_NETWORK_TOOLS = frozenset({
     "tools/audit_public_issue_links.py",  # checks issue links against the GitHub API
+    "tools/check_online_services.py",  # the maintainer's check of the real services (#4759)
     "tools/ci_paths.py",  # reads a pull request's labels in CI
     "tools/ci_trust_verdict.py",  # posts the CI verdict through the GitHub API
     "tools/generate_sbom.py",  # fetches upstream release metadata for the SBOM
@@ -2222,6 +2225,144 @@ class TestNetworkEgressAllowlist(unittest.TestCase):
             with self.subTest(tool=rel):
                 self.assertTrue((REPO_ROOT / rel).is_file(), f"stale maintainer entry: {rel}")
                 self.assertNotIn(PurePosixPath(rel).name, player)
+
+    def test_the_online_services_check_is_run_by_hand_only(self) -> None:
+        """#4759: tools/check_online_services.py contacts real services, so no workflow, Makefile
+        or CMake file names it, and in a CI job it stops before anything is opened."""
+        name = "check_online_services"
+        self.assertTrue((REPO_ROOT / "tools" / f"{name}.py").is_file())
+        files = [REPO_ROOT / "Makefile", REPO_ROOT / "CMakeLists.txt",
+                 *(REPO_ROOT / "mk").glob("*.mk"),
+                 *(path for path in (REPO_ROOT / ".github").rglob("*") if path.is_file())]
+        self.assertGreater(len(files), 10)
+        for path in files:
+            self.assertNotIn(name, path.read_text(encoding="utf-8", errors="replace"), str(path))
+        for variable in ("CI", "GITHUB_ACTIONS"):
+            with patch.dict(os.environ, {variable: "true"}), \
+                    patch.object(check_online_services, "build_reader") as build, \
+                    patch.object(check_online_services.tempfile, "TemporaryDirectory") as made, \
+                    redirect_stderr(io.StringIO()) as said:
+                self.assertEqual(check_online_services.main([]), 2)
+            build.assert_not_called()
+            made.assert_not_called()
+            self.assertIn("never runs in CI", said.getvalue())
+
+    def test_the_online_services_check_reports_each_feature(self) -> None:
+        """#4759: one PASS or FAIL line per feature with its reason, on answers made up here. The
+        player's own readers are replaced; test_..._reads_with_the_players_code runs them."""
+        host = "raw.githubusercontent.com"
+        database = b"_S TEST-00001\n_C0 Off\n"
+        digest = hashlib.sha256(database).hexdigest()
+        constants = {f"{prefix}_{key}": value for prefix, site in (
+            ("cheat", host), ("cover", "thumbnails.libretro.com"), ("list", "metadata.ppsspp.org"),
+            ("news", host), ("update", "api.github.com"))
+            for key, value in (("host", site), ("url", f"https://{site}/{prefix}"),
+                               ("client", f"Test/{prefix}"), ("max", "4096"))}
+        constants.update(cheat_sources_url=f"https://{host}/sources", cheat_sources_max="4096",
+                         relay_server="relay.example", relay_lobby_port="27312",
+                         relay_data_port="27313")
+        answers = {"constants": constants, "cover-url": {"url": "https://thumbnails.libretro.com/x"},
+                   "cover": {"width": "2", "height": "3"},
+                   "server-list": {"servers": "4", "dropped": "1"},
+                   "cheat-sources": {"name": "Fixture", "url": f"https://{host}/db",
+                                     "size": str(len(database)), "sha256": digest},
+                   "cheat-database": {"games": "1", "cheats": "1"},
+                   "news": {"items": "0"}, "releases": {"newest": "v9.9.9"}}
+        asked: list[check_online_services.Request] = []
+        connected: list[tuple[str, int]] = []
+
+        def fetch(request: check_online_services.Request) -> bytes:
+            asked.append(request)
+            return (database if request.url.endswith("/db") else b'{"Success":true,"GameID":0}'
+                    if request.form else b"answer")
+
+        def check(**replaced: Any) -> tuple[bool, str]:
+            asked.clear()
+            connected.clear()
+            out = io.StringIO()
+            with tempfile.TemporaryDirectory() as folder:
+                services = check_online_services.Services(
+                    Path(folder), lambda name, _argument: answers[name],
+                    **{"fetcher": fetch,
+                       "connector": lambda *where: connected.append(where), **replaced})
+                passed = check_online_services.run(services, list(check_online_services.FEATURES),
+                                                   out)
+            return passed, out.getvalue()
+
+        passed, said = check()
+        self.assertTrue(passed, said)
+        self.assertEqual(said.splitlines(), [
+            "PASS Online play: relay.example answers on both ports",
+            "PASS Online play server list: 4 servers, 1 left out",
+            "PASS Cover art: UCUS98711 is Patapon (USA), 2 x 3",
+            "PASS Cheat database: Fixture: 1 games, 1 cheats",
+            "PASS Achievements: retroachievements.org answers; signing in is not checked",
+            "PASS News: 0 items",
+            "PASS Update check: the latest release is v9.9.9"])
+        self.assertEqual(connected, [("relay.example", 27312), ("relay.example", 27313)])
+        self.assertTrue(all(check_online_services.host_allowed(request.url, request.host)
+                            for request in asked))
+        for request in asked:
+            self.assertNotRegex(request.client + (request.form or ""), r"@|u=|t=|p=")
+
+        def refuse(request: check_online_services.Request) -> bytes:
+            raise check_online_services.CheckFailed(f"no answer from {request.host}")
+
+        def closed(host_name: str, port: int) -> None:
+            raise check_online_services.CheckFailed(f"{host_name} port {port} did not answer")
+
+        passed, said = check(fetcher=refuse, connector=closed)
+        self.assertFalse(passed)
+        self.assertEqual([line.split(" ", 1)[0] for line in said.splitlines()], ["FAIL"] * 7)
+        self.assertIn("FAIL Online play: relay.example port 27312 did not answer\n", said)
+        answers["cheat-sources"] = {**answers["cheat-sources"], "sha256": "0" * 64}
+        passed, said = check(disc_id="TEST00000")
+        self.assertFalse(passed)
+        self.assertIn("FAIL Cheat database: the database is not the file the list pins", said)
+        self.assertIn("FAIL Cover art: the bundled Redump list has no disc TEST00000", said)
+
+    def test_the_online_services_check_follows_no_redirect_to_another_host(self) -> None:
+        handler = check_online_services.SameHostRedirects("example.com")
+        request = check_online_services.urllib.request.Request("https://example.com/a")
+        followed = handler.redirect_request(request, io.BytesIO(), 302, "Found", {},
+                                            "https://example.com/b")
+        assert followed is not None
+        self.assertEqual(followed.full_url, "https://example.com/b")
+        for elsewhere in ("https://example.org/b", "http://example.com/b",
+                          "https://example.com.example.org/b", "https://user@example.com/b"):
+            with self.assertRaises(check_online_services.CheckFailed):
+                handler.redirect_request(request, io.BytesIO(), 302, "Found", {}, elsewhere)
+
+    @unittest.skipUnless(shutil.which("gcc"), "TOOLCHAIN_MISSING: the player's readers need gcc")
+    def test_the_online_services_check_reads_with_the_players_code(self) -> None:
+        """#4759: the tool compiles the player's own readers and gives their verdict, on files
+        written here."""
+        with tempfile.TemporaryDirectory() as folder:
+            read = check_online_services.build_reader(Path(folder), "gcc")
+            constants = read("constants", "")
+            self.assertEqual({constants[f"{prefix}_host"] for prefix in
+                              ("cheat", "cover", "list", "news", "update")},
+                             {"raw.githubusercontent.com", ADHOC_LIST_HOST, *COVER_ART_HOSTS,
+                              "api.github.com"})
+            self.assertEqual(read("cheat-sources", str(REPO_ROOT / "assets" /
+                                                       "cheat_db_sources.json"))["size"].isdigit(),
+                             True)
+            self.assertIn("items", read("news", str(REPO_ROOT / "assets" / "news.json")))
+            path = Path(folder) / "answer"
+            path.write_bytes(b"_S TEST-00001\r\n_G Synthetic\r\n_C1 On\r\n"
+                             b"_L 0x20001000 0x00000001\r\n")
+            self.assertEqual(dict(read("cheat-database", str(path))),
+                             {"games": "1", "cheats": "1"})
+            path.write_text(json.dumps({"servers": [{"name": "One", "host": "relay.example",
+                                                     "data_mode": "AemuPostoffice"}]}),
+                            encoding="utf-8")
+            self.assertEqual(read("server-list", str(path))["servers"], "1")
+            path.write_bytes(b"<!DOCTYPE html>")
+            for reader in ("cheat-sources", "cheat-database", "server-list", "cover", "news",
+                           "releases"):
+                with self.subTest(reader=reader), \
+                        self.assertRaises(check_online_services.CheckFailed):
+                    read(reader, str(path))
 
     def test_pinned_downloads_reach_only_the_documented_hosts(self) -> None:
         # Release staging and the consented download fetch only manifest pins over
