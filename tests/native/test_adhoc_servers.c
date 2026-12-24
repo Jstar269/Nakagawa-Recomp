@@ -1089,6 +1089,350 @@ static void test_console_id(void) {
     (void)nk_remove_utf8(path);
 }
 
+/* ---- the player count (#5842): made-up status files only ----------------------------------- */
+
+#define XML_HEAD "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n" \
+                 "<?xml-stylesheet type=\"text/xsl\" href=\"status.xsl\"?>\n"
+static const char k_status_xml[] = XML_HEAD
+    "<prometheus usercount=\"12\">\n"
+    "\t<game name=\"Everybody&apos;s Tennis\" usercount=\"3\">\n"
+    "\t\t<group name=\"ROOM&lt;1\" usercount=\"2\">\n"
+    "\t\t\t<user>SECRETNICK \xE3\x81</user>\n\t\t\t<user></user>\n\t\t</group>\n"
+    "\t\t<group name=\"Groupless\" usercount=\"1\" />\n\t</game>\n"
+    "\t<game name=\"ULUS10100\" usercount=\"4\">\n\t</game>\n"
+    "\t<game name=\"Some Racing Game\" usercount=\"5\">\n\t</game>\n"
+    "\t<game name=\"ULES00001\" usercount=\"0\"/>\n"
+    "</prometheus>";
+static const char k_status_json[] =
+    "{\"name\":\"S\",\"games\":["
+    "{\"name\":\"Any\",\"usercount\":\"7\",\"game_ids\":[\"UCES01420\",\"UCUS98701\",\"x\"],"
+    "\"groups\":[{\"name\":\"R\",\"usercount\":7,\"users\":[{\"name\":\"SECRETNICK \xE3\x81\"}]}]},"
+    "{\"name\":\"Other\",\"usercount\":2,\"game_ids\":[\"ULUS10100\"],\"groups\":[]},"
+    "{\"name\":\"ULJM05800\",\"usercount\":1}]}";
+
+static NkAdhocStatusResult parse_text(NkAdhocStatusFormat format, const char *text,
+                                      NkAdhocStatusReport *out) {
+    return nk_adhoc_status_parse(format, text, strlen(text), out);
+}
+
+static bool report_empty(const NkAdhocStatusReport *report) {
+    return report->players == 0u && report->nakagawa == 0u && report->titles[0] == 0u;
+}
+
+static void test_status_reads_both_forms(void) {
+    NkAdhocStatusReport report;
+    CHECK(parse_text(NK_ADHOC_STATUS_XML, k_status_xml, &report) == NK_ADHOC_STATUS_OK &&
+              report.players == 12u,
+          "the XML form counts every game, known or not (%u)", report.players);
+    CHECK(nk_adhoc_status_players(&report, "UCUS98701") == 3u &&
+              nk_adhoc_status_players(&report, "UCES01420") == 3u,
+          "a name in the title table is its game, in every region");
+    CHECK(nk_adhoc_status_players(&report, "ULUS10100") == 0u &&
+              nk_adhoc_status_players(&report, "") == 0u &&
+              nk_adhoc_status_players(&report, NULL) == 0u &&
+              nk_adhoc_status_players(NULL, "UCUS98701") == 0u,
+          "a game outside the table has no count, nor has no answer");
+    CHECK(parse_text(NK_ADHOC_STATUS_XML, "<prometheus usercount=\"2\"><game name=\"UCJS10101\" "
+                                          "usercount=\"2\"/><game name=\"Everybody's Tennis\" "
+                                          "usercount=\"3\"/></prometheus>", &report) ==
+                  NK_ADHOC_STATUS_OK && nk_adhoc_status_players(&report, "UCUS98701") == 5u,
+          "a server without the game's name writes its disc ID, and the regions are added up");
+    CHECK(parse_text(NK_ADHOC_STATUS_XML, "<prometheus usercount=\"2\"><game name=\"Hot Shots "
+                                          "TENNIS\" usercount=\"2\"/></prometheus>", &report) ==
+                  NK_ADHOC_STATUS_OK && report.players == 2u &&
+              nk_adhoc_status_players(&report, "UCUS98701") == 0u,
+          "a name that is only like the game's is not taken for it");
+
+    CHECK(parse_text(NK_ADHOC_STATUS_JSON, k_status_json, &report) == NK_ADHOC_STATUS_OK &&
+              report.players == 10u,
+          "the JSON form takes a count as a string or a number (%u)", report.players);
+    CHECK(nk_adhoc_status_players(&report, "UCUS98701") == 7u,
+          "a game that lists two of its regions counts once");
+    CHECK(parse_text(NK_ADHOC_STATUS_JSON, "{\"games\":[{\"name\":\"UCES01420\",\"usercount\":1}]}",
+                     &report) == NK_ADHOC_STATUS_OK &&
+              nk_adhoc_status_players(&report, "UCUS98701") == 1u,
+          "a JSON game without IDs is read by its name");
+
+    CHECK(parse_text(NK_ADHOC_STATUS_XML, "<prometheus usercount=\"0\"/>", &report) ==
+                  NK_ADHOC_STATUS_OK && report.players == 0u, "an empty XML server is 0 players");
+    CHECK(parse_text(NK_ADHOC_STATUS_JSON, "{\"games\":[]}", &report) == NK_ADHOC_STATUS_OK &&
+              report.players == 0u, "an empty JSON server is 0 players");
+}
+
+/* Names with Nakagawa's mark are counted by the relay's own rule; the names are made up. */
+static void test_status_counts_marked_names(void) {
+    static const char xml[] =
+        "<prometheus usercount=\"9\"><game name=\"A\" usercount=\"6\"><group name=\"R  \" "
+        "usercount=\"6\"><user mac_address=\"\">Ann  </user><user>B&amp;b  </user><user>Cid </user><user>Dee</user>"
+        "<user>  </user><user>\xE3\x81\x82  </user></group></game>"
+        "<game name=\"B  \" usercount=\"3\"><group name=\"R\" usercount=\"3\">"
+        "<user>&lt;&lt;&lt;&lt;&lt;&lt;&lt;&lt;&lt;&lt;&lt;&lt;&lt;&lt;&lt;&lt;&lt;&lt;&lt;&lt;"
+        "&lt;&lt;&lt;&lt;&lt;&lt;&lt;&lt;&lt;&lt;  </user>"
+        "<user>0123456789012345678901234567890  </user>"
+        "<user>01234567890123456789012345678901234567890123456789012345678901  34567890  </user>"
+        "</group></game></prometheus>";
+    static const char json[] =
+        "{\"games\":[{\"name\":\"A  \",\"usercount\":8,\"game_ids\":[],\"groups\":["
+        "{\"name\":\"R  \",\"users\":[{\"name\":\"Ann  \"},{\"name\":\"\xE3\x81\x82\\u0020 \"},"
+        "{\"name\":\"Cid \"},{\"name\":\"  \"},{\"name\":7},{},\"Dee  \"]},{\"users\":3},4,{}]},"
+        "{\"name\":\"B\",\"usercount\":1,\"groups\":[{\"users\":[{\"name\":\"Eve  \"}]}]}]}";
+    char made[NK_RELAY_NICKNAME_LEN + 1u];
+    char text[256];
+    NkAdhocStatusReport report;
+    CHECK(parse_text(NK_ADHOC_STATUS_XML, xml, &report) == NK_ADHOC_STATUS_OK &&
+              report.players == 9u && report.nakagawa == 4u,
+          "XML: names are decoded, not trimmed, and a room, a game or a long name does not count (%u)",
+          report.nakagawa);
+    CHECK(parse_text(NK_ADHOC_STATUS_JSON, json, &report) == NK_ADHOC_STATUS_OK &&
+              report.players == 9u && report.nakagawa == 3u,
+          "JSON: the same, and a user of another form is passed over (%u)", report.nakagawa);
+    CHECK(nk_relay_name_add_mark(made, "Ann"), "fixture");
+    snprintf(text, sizeof(text), "<prometheus usercount=\"1\"><game name=\"A\" usercount=\"1\"><group "
+                                 "name=\"R\" usercount=\"1\"><user>%s</user></group></game></prometheus>",
+             made);
+    CHECK(parse_text(NK_ADHOC_STATUS_XML, text, &report) == NK_ADHOC_STATUS_OK &&
+              report.nakagawa == 1u, "the mark Online play sends is the one that counts");
+    CHECK(parse_text(NK_ADHOC_STATUS_JSON, "{\"games\":[{\"name\":\"A\",\"usercount\":1,\"groups\":["
+                                           "{\"users\":[{\"name\":\"a  \"},{\"name\":\"b  \"}]}]}]}",
+                     &report) == NK_ADHOC_STATUS_OK && report.nakagawa == 1u,
+          "never more on Nakagawa than there are players");
+}
+
+static void test_status_refusals(void) {
+#define XML_GAME(count) "<prometheus usercount=\"1\"><game name=\"A\" usercount=\"" count \
+                        "\"></game></prometheus>"
+#define JSON_GAME(count) "{\"games\":[{\"name\":\"A\",\"usercount\":" count "}]}"
+    static const struct {
+        NkAdhocStatusFormat format;
+        const char *text;
+    } bad[] = {
+        {NK_ADHOC_STATUS_XML, ""}, {NK_ADHOC_STATUS_XML, "hello"},
+        {NK_ADHOC_STATUS_XML, "{\"games\":[]}"}, {NK_ADHOC_STATUS_XML, "<html></html>"},
+        {NK_ADHOC_STATUS_XML, XML_GAME("-1")}, {NK_ADHOC_STATUS_XML, XML_GAME("+1")},
+        {NK_ADHOC_STATUS_XML, XML_GAME("1.5")}, {NK_ADHOC_STATUS_XML, XML_GAME("")},
+        {NK_ADHOC_STATUS_XML, XML_GAME("many")}, {NK_ADHOC_STATUS_XML, XML_GAME("1000001")},
+        {NK_ADHOC_STATUS_XML, XML_GAME("99999999999999999999")},
+        {NK_ADHOC_STATUS_XML, "<prometheus><game name=\"A\" usercount=\"1\"/></prometheus>"},
+        {NK_ADHOC_STATUS_XML, "<prometheus usercount=\"1\"><game usercount=\"1\"/></prometheus>"},
+        {NK_ADHOC_STATUS_XML, "<prometheus usercount=\"1\"><game name=\"A\"/></prometheus>"},
+        {NK_ADHOC_STATUS_XML, "<prometheus usercount=\"1\" usercount=\"2\"/>"},
+        {NK_ADHOC_STATUS_XML, "<prometheus usercount=\"1\"><user>a</user></prometheus>"},
+        {NK_ADHOC_STATUS_XML, "<prometheus usercount=\"1\"/><prometheus usercount=\"1\"/>"},
+        {NK_ADHOC_STATUS_XML, "<prometheus usercount=\"1\"></game>"},
+        {NK_ADHOC_STATUS_XML, "<prometheus usercount=\"1\"><game name=\"A\" usercount=\"1\">"
+                              "</group></prometheus>"},
+        {NK_ADHOC_STATUS_XML, "<!DOCTYPE a [<!ENTITY b \"c\">]><prometheus usercount=\"1\"/>"},
+        {NK_ADHOC_STATUS_JSON, ""}, {NK_ADHOC_STATUS_JSON, "[]"}, {NK_ADHOC_STATUS_JSON, "{}"},
+        {NK_ADHOC_STATUS_JSON, "{\"games\":{}}"}, {NK_ADHOC_STATUS_JSON, "{\"games\":[1]}"},
+        {NK_ADHOC_STATUS_JSON, JSON_GAME("-1")}, {NK_ADHOC_STATUS_JSON, JSON_GAME("\"-1\"")},
+        {NK_ADHOC_STATUS_JSON, JSON_GAME("1.5")}, {NK_ADHOC_STATUS_JSON, JSON_GAME("\" 1\"")},
+        {NK_ADHOC_STATUS_JSON, JSON_GAME("true")}, {NK_ADHOC_STATUS_JSON, JSON_GAME("null")},
+        {NK_ADHOC_STATUS_JSON, JSON_GAME("[1]")}, {NK_ADHOC_STATUS_JSON, JSON_GAME("1000001")},
+        {NK_ADHOC_STATUS_JSON, "{\"games\":[{\"name\":\"A\"}]}"},
+        {NK_ADHOC_STATUS_JSON, "{\"games\":[{\"name\":1,\"usercount\":1}]}"},
+        {NK_ADHOC_STATUS_JSON, "{\"games\":[{\"name\":\"A\",\"usercount\":1,\"game_ids\":\"B\"}]}"},
+        {NK_ADHOC_STATUS_JSON, "{\"games\":[{\"name\":\"A\",\"usercount\":1,\"game_ids\":[1]}]}"},
+        {NK_ADHOC_STATUS_JSON, "{\"games\":[{\"name\":\"A\",\"usercount\":1,\"groups\":3}]}"},
+        {(NkAdhocStatusFormat)0, "{\"games\":[]}"},
+    };
+#undef XML_GAME
+#undef JSON_GAME
+    NkAdhocStatusReport report;
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        const NkAdhocStatusResult got = parse_text(bad[i].format, bad[i].text, &report);
+        CHECK(got == NK_ADHOC_STATUS_MALFORMED && report_empty(&report),
+              "file %zu is refused whole (%s): %s", i, nk_adhoc_status_result_name(got),
+              bad[i].text);
+    }
+    /* Cut off anywhere, neither form is read; a copy of the exact size shows a read past it. */
+    for (int form = 0; form < 2; form++) {
+        const char *text = form ? k_status_json : k_status_xml;
+        const size_t whole = strlen(text);
+        for (size_t len = 0; len < whole; len++) {
+            char *cut = (char *)malloc(len ? len : 1u);
+            if (!cut) break;
+            memcpy(cut, text, len);
+            const NkAdhocStatusResult got = nk_adhoc_status_parse(
+                form ? NK_ADHOC_STATUS_JSON : NK_ADHOC_STATUS_XML, cut, len, &report);
+            CHECK(got == NK_ADHOC_STATUS_MALFORMED && report_empty(&report),
+                  "form %d cut to %zu bytes is refused", form, len);
+            free(cut);
+        }
+    }
+}
+
+/* `games` games of one player each, in either form. */
+static char *many_games(bool json, size_t games, size_t *len) {
+    const size_t cap = games * 64u + 128u;
+    char *text = (char *)malloc(cap);
+    size_t used = 0u;
+    if (!text) exit(1);
+    used += (size_t)snprintf(text, cap, "%s", json ? "{\"games\":["
+                                                   : "<prometheus usercount=\"1\">");
+    for (size_t i = 0; i < games; i++) {
+        used += (size_t)snprintf(text + used, cap - used,
+                                 json ? "%s{\"name\":\"\",\"usercount\":1,\"game_ids\":[\"ULUS%05zu\"]}"
+                                      : "%s<game name=\"ULUS%05zu\" usercount=\"1\"/>",
+                                 json && i ? "," : "", i);
+    }
+    used += (size_t)snprintf(text + used, cap - used, "%s", json ? "]}" : "</prometheus>");
+    *len = used;
+    return text;
+}
+
+static void test_status_size_limits(void) {
+    NkAdhocStatusReport report;
+    for (int json = 0; json < 2; json++) {
+        const NkAdhocStatusFormat format = json ? NK_ADHOC_STATUS_JSON : NK_ADHOC_STATUS_XML;
+        size_t len = 0u;
+        char *text = many_games(json != 0, 8000u, &len);
+        CHECK(nk_adhoc_status_parse(format, text, len, &report) == NK_ADHOC_STATUS_OK &&
+                  report.players == 8000u,
+              "thousands of games are read (form %d, %zu bytes)", json, len);
+        free(text);
+        text = many_games(json != 0, NK_ADHOC_STATUS_MAX_GAMES + 1u, &len);
+        CHECK(nk_adhoc_status_parse(format, text, len, &report) == NK_ADHOC_STATUS_TOO_LARGE &&
+                  report_empty(&report), "one game over the cap is refused (form %d)", json);
+        free(text);
+    }
+    char *huge = (char *)malloc(NK_ADHOC_STATUS_MAX_BYTES + 1u);
+    if (!huge) exit(1);
+    memset(huge, ' ', NK_ADHOC_STATUS_MAX_BYTES + 1u);
+    CHECK(nk_adhoc_status_parse(NK_ADHOC_STATUS_XML, huge, NK_ADHOC_STATUS_MAX_BYTES + 1u,
+                                &report) == NK_ADHOC_STATUS_TOO_LARGE,
+          "a file over the size cap is refused");
+    CHECK(parse_text(NK_ADHOC_STATUS_JSON,
+                     "{\"games\":[{\"name\":\"A\",\"usercount\":900000},"
+                     "{\"name\":\"B\",\"usercount\":900000}]}", &report) ==
+              NK_ADHOC_STATUS_MALFORMED, "an absurd sum is refused");
+    free(huge);
+}
+
+static void test_status_addresses(void) {
+    static const char *const shipped[] = {"socom.cc", "relay.arenaanywhere.site", "psp.mgn.pub",
+                                          "132.226.189.224", "brazil-01.sprawl-relay.link"};
+    for (size_t i = 0; i < sizeof(shipped) / sizeof(shipped[0]); i++) {
+        const NkAdhocStatusSource *source = nk_adhoc_status_source_for(shipped[i]);
+        CHECK(source && strcmp(source->server, shipped[i]) == 0 &&
+                  package_builder_url_allowed(source->url, source->host),
+              "%s has a shipped address on its own host", shipped[i]);
+    }
+    CHECK(!nk_adhoc_status_source_for("socom.cc:1,2") &&
+              !nk_adhoc_status_source_for("elsewhere.example") && !nk_adhoc_status_source_for(NULL),
+          "a server with its own ports, or an unknown one, has none");
+}
+
+/* A clock the slow server moves: every read takes a second. */
+typedef struct {
+    FakeNet *net;
+    uint64_t limit_reads;
+} SlowServer;
+
+static bool slow_keep_going(void *context) {
+    const SlowServer *slow = (const SlowServer *)context;
+    return slow->net->offset < slow->limit_reads;
+}
+
+static void test_status_fetch(void) {
+    const NkAdhocStatusSource source = {"r.example", NK_ADHOC_STATUS_XML, "s.example",
+                                        "https://s.example/status.xml"};
+    NkAdhocStatusReport report;
+    FakeNet net = net_with(k_status_xml, sizeof(k_status_xml) - 1u);
+#define FETCH(on, src) nk_adhoc_status_fetch(fake_open, &net, NULL, on, src, NULL, NULL, &report)
+    CHECK(FETCH(false, &source) == NK_ADHOC_STATUS_OFF && net.opens == 0,
+          "with Online play off nothing is asked");
+    CHECK(FETCH(true, &source) == NK_ADHOC_STATUS_OK && report.players == 12u && net.opens == 1 &&
+              net.closes == 1 && strcmp(net.url, source.url) == 0 &&
+              strcmp(net.hosts, "s.example") == 0,
+          "one GET, to the server's own host only (%s)", net.hosts);
+    net = net_with(k_status_xml, sizeof(k_status_xml) - 1u);
+    net.answer.final_url = "https://evil.invalid/status.xml";
+    CHECK(FETCH(true, &source) == NK_ADHOC_STATUS_REDIRECTED && net.closes == 1,
+          "an answer from another host is refused");
+    net = net_with(k_status_xml, sizeof(k_status_xml) - 1u);
+    net.answer.has_content_length = true;
+    net.answer.declared_length = NK_ADHOC_STATUS_MAX_BYTES + 1u;
+    CHECK(FETCH(true, &source) == NK_ADHOC_STATUS_TOO_LARGE && net.offset == 0u && net.closes == 1,
+          "a file announced over the cap is refused unread");
+    net = net_with(k_status_xml, sizeof(k_status_xml) - 1u);
+    net.answer.fail_read = true;
+    CHECK(FETCH(true, &source) == NK_ADHOC_STATUS_UNREACHABLE && net.closes == 1,
+          "a failed read is no answer");
+    net = net_with(k_status_xml, sizeof(k_status_xml) - 1u);
+    net.answer.reachable = false;
+    CHECK(FETCH(true, &source) == NK_ADHOC_STATUS_UNREACHABLE, "nor is a server that is down");
+    char *big = (char *)malloc(NK_ADHOC_STATUS_MAX_BYTES + 100u);
+    if (!big) exit(1);
+    memset(big, ' ', NK_ADHOC_STATUS_MAX_BYTES + 100u);
+    net = net_with(big, NK_ADHOC_STATUS_MAX_BYTES + 100u);
+    CHECK(FETCH(true, &source) == NK_ADHOC_STATUS_TOO_LARGE && net.closes == 1,
+          "a file that grows past the cap is refused while reading");
+    free(big);
+#undef FETCH
+    /* A server that sends a byte at a time is left once its time is over. */
+    net = net_with(k_status_xml, sizeof(k_status_xml) - 1u);
+    net.answer.chunk = 1u;
+    SlowServer slow = {&net, 8u};
+    CHECK(nk_adhoc_status_fetch(fake_open, &net, NULL, true, &source, slow_keep_going, &slow,
+                                &report) == NK_ADHOC_STATUS_STOPPED &&
+              net.offset == 8u && net.closes == 1 && report_empty(&report),
+          "a slow server is left after its time (%zu bytes)", net.offset);
+}
+
+static void test_status_when_asked(void) {
+    static const char *const servers[] = {
+        "socom.cc", "psp.mgn.pub", "eahub.eu", "relay-sa.arenaanywhere.site",
+        "relay.arenaanywhere.site", "relay-asia.arenaanywhere.site", "adhoc.gamesnexus.ovh",
+        "cvn-play.top", "cat.wjg.jp"};
+    static NkAdhocCountBoard board;
+    const NkAdhocStatusReport four = {4u, 0u, {3u}};
+    const NkAdhocStatusReport *now;
+    const uint64_t t = 1000u, five = 5u * 60u * 1000u, ten = 2u * five;
+    CHECK(!nk_adhoc_counts_ask(&board, t) && !nk_adhoc_counts_now(&board, t) &&
+              !nk_adhoc_counts_now(NULL, t), "with no server selected nothing is asked or said");
+    nk_adhoc_counts_select(&board, "socom.cc", t);
+    const NkAdhocStatusSource *socom = nk_adhoc_counts_ask(&board, t);
+    CHECK(socom && strcmp(socom->server, "socom.cc") == 0, "the selected server is asked at once");
+    CHECK(!nk_adhoc_counts_now(&board, t), "until it answers nothing is said");
+    nk_adhoc_counts_answer(&board, socom, &four, t);
+    now = nk_adhoc_counts_now(&board, t);
+    CHECK(now && now->players == 4u && nk_adhoc_status_players(now, "UCUS98701") == 3u,
+          "then it has a count");
+    CHECK(!nk_adhoc_counts_ask(&board, t + five - 1u) && nk_adhoc_counts_ask(&board, t + five),
+          "it is asked again after five minutes and not before");
+    CHECK(nk_adhoc_counts_now(&board, t + five + NK_ADHOC_STATUS_TIMEOUT_MS),
+          "its count stays while it is asked again");
+
+    nk_adhoc_counts_answer(&board, socom, NULL, t + five);
+    CHECK(!nk_adhoc_counts_ask(&board, t + five + ten - 1u) &&
+              !nk_adhoc_counts_now(&board, t + NK_ADHOC_STATUS_KEEP_MS),
+          "after a failed answer it is left alone for ten minutes, and an old count goes");
+    CHECK(nk_adhoc_counts_ask(&board, t + five + ten), "and then asked again");
+
+    /* From here `socom` was asked last at t2. */
+    const uint64_t t2 = t + five + ten;
+    nk_adhoc_counts_answer(&board, socom, &four, t2);
+    nk_adhoc_counts_select(&board, "elsewhere.example", t2);
+    CHECK(!nk_adhoc_counts_ask(&board, t2 + five) && !nk_adhoc_counts_now(&board, t2),
+          "a server without an address is not asked, and shows no other server's count");
+    nk_adhoc_counts_select(&board, "socom.cc", t2 + 1u);
+    CHECK(!nk_adhoc_counts_ask(&board, t2 + 1u) && nk_adhoc_counts_now(&board, t2 + 1u),
+          "a server picked again keeps its count and its wait");
+    nk_adhoc_counts_clear(&board);
+    CHECK(!nk_adhoc_counts_now(&board, t2 + 1u) && !nk_adhoc_counts_ask(&board, t2 + 1u),
+          "turning Online play off forgets the count and not the wait");
+
+    /* More servers than the board holds: none is asked twice within its wait. */
+    for (size_t i = 1; i < sizeof(servers) / sizeof(servers[0]); i++) {
+        nk_adhoc_counts_select(&board, servers[i], t2 + 2u);
+        CHECK((nk_adhoc_counts_ask(&board, t2 + 2u) != NULL) == (i < 8u), "server %zu", i);
+    }
+    nk_adhoc_counts_select(&board, "socom.cc", t2 + 2u);
+    CHECK(!nk_adhoc_counts_ask(&board, t2 + 2u), "the first still waits");
+    nk_adhoc_counts_select(&board, servers[8], t2 + five);
+    CHECK(nk_adhoc_counts_ask(&board, t2 + five), "one whose wait is over gives its place away");
+}
+
 int main(void) {
     native_test_create_root("test_adhoc_servers");
     test_fetch_waits_for_online_play();
@@ -1098,6 +1442,13 @@ int main(void) {
     test_hostile_entries();
     test_whole_list_refusals();
     test_shipped_copy();
+    test_status_reads_both_forms();
+    test_status_counts_marked_names();
+    test_status_refusals();
+    test_status_size_limits();
+    test_status_addresses();
+    test_status_fetch();
+    test_status_when_asked();
     test_console_id();
     if (g_failures) {
         fprintf(stderr, "test_adhoc_servers: %d failure(s)\n", g_failures);

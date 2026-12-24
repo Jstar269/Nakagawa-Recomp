@@ -48,8 +48,10 @@ When the user selects **DOWNLOAD**, the player (`src/player/update_check.c`):
 6. fetches the ZIP and keeps it only if its SHA-256 matches, and matches GitHub's own digest of the asset when
    GitHub lists one.
 
-Any failure stops the download with a card in plain words and leaves the release page open to the user:
-`UPDATE_NO_SIGNING_KEY` (this build lacks a key), `UPDATE_SIGNATURE_MISSING` (the release lacks one or both
+Any failure stops the download with a card in plain words. The card offers the release page, except when
+the signature is wrong or made with an unknown key, the ZIP does not match its SHA-256, or the signed checksum and
+GitHub's own disagree: the player does not send anyone to a release it has a reason to distrust. The signature
+codes: `UPDATE_NO_SIGNING_KEY` (this build lacks a key), `UPDATE_SIGNATURE_MISSING` (the release lacks one or both
 signatures; a release signed only the Ed25519 way is refused), `UPDATE_SIGNATURE_UNREADABLE` (a signature file
 is not in its minisign form, or the two are swapped), `UPDATE_SIGNATURE_UNKNOWN_KEY` (signed with another key)
 and `UPDATE_SIGNATURE_INVALID` (the checksum file or the trusted comment was changed). The player checks the
@@ -156,11 +158,11 @@ old one.
 - **Planned change.** Make the new key pair as above and commit the new `.pub`. The first release built with
   the new key is signed with the **old** key, so installed players can download it; every release after it is
   signed with the new key. Players older than that release see "Signed with another key" for later releases
-  and are sent to the release page, so keep the changeover release as the newest one for a while before
+  and get no link to the release page, so keep the changeover release as the newest one for a while before
   publishing the next.
 - **Lost key or password.** Make a new key pair, commit it and sign the next release with it. Installed players
-  refuse that release ("Signed with another key") and offer its release page, so users download it by hand once.
-  Say so in the release notes.
+  refuse that release ("Signed with another key") and don't offer its release page, so users have to download it by
+  hand once, from the project's page on GitHub. Say so in the release notes and where users are told of releases.
 - **Leaked key.** Do the same as for a lost key, and also publish a security advisory naming the leaked key ID.
   A leaked key alone does not let anyone sign an update the player accepts, because the other key's signature
   is still needed; replace it anyway, before the other key could leak too. Players built with the leaked key
@@ -171,7 +173,7 @@ old one.
 
 This is a separate signature. The minisign signatures above protect the player's update download.
 An Authenticode signature is what Windows reads: it names the publisher in the file's Properties and in
-SmartScreen. v0.0.1, v0.0.2, v0.0.3 and v0.0.4 ship without one; the release notes explain the SmartScreen prompt. The procedure below
+SmartScreen. Releases through v0.1.0 lack that signature. The release notes explain the SmartScreen prompt. The procedure below
 applies once the maintainer has a code-signing certificate. It signs on the maintainer's machine:
 no certificate, key or password is in the repository, CI or a script argument.
 

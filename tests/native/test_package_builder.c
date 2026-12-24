@@ -1268,6 +1268,14 @@ static int run_python_probe_stub(int argc, char *argv[]) {
         fprintf(log, "%s\n", argv[0]);
         fclose(log);
     }
+    /* The probe must run isolated, or a module beside the player would run with it; the app's own
+     * Python on Android needs PYTHONHOME, which isolation ignores. */
+#if !defined(__ANDROID__)
+    if (argc < 2 || strcmp(argv[1], "-I") != 0) return 97;
+    argv[1] = argv[0];
+    argc--;
+    argv++;
+#endif
     if (argc != 3 || strcmp(argv[1], "-c") != 0) return 97;
     bool is_315_probe = strcmp(argv[2], probe_315) == 0;
     if (!is_315_probe && strcmp(argv[2], probe_314_or_315) != 0) return 97;
@@ -1754,6 +1762,58 @@ static void test_build_path_leads_with_ucrt64(void) {
     nk_tb_set_env("PATH", saved_path);
     free(saved_path);
 }
+
+#if defined(_WIN32) || defined(_WIN64)
+/* #5558: a PATH folder with a letter outside plain English, as the account of someone called José
+ * puts there, stopped every build: PATH was read in the code page, and the spawn refused it.
+ * The child starts, gets the whole PATH, and a tool in such a folder is found. (Where the system's
+ * code page is UTF-8 this passed before as well.) */
+static void test_build_path_keeps_non_english_folders(void) {
+    printf("[PACKAGE_BUILDER_TEST] Subtest: PATH folders outside plain English reach the build "
+           "(#5558)\n");
+    char root[200];
+    char prefix[NK_MAX_PATH / 2], ucrt_bin[NK_MAX_PATH], headers[NK_MAX_PATH];
+    char named[NK_MAX_PATH], data_root[NK_MAX_PATH], log_dir[NK_MAX_PATH];
+    char path_env[NK_MAX_PATH * 3], expected[NK_MAX_PATH * 4], child_path[NK_MAX_PATH * 4];
+    char found[NK_MAX_PATH];
+    int n = snprintf(root, sizeof(root), "%s\\letters-path", native_test_get_root());
+    assert(n > 0 && (size_t)n < sizeof(root));
+    snprintf(prefix, sizeof(prefix), "%s\\msys64\\ucrt64", root);
+    snprintf(ucrt_bin, sizeof(ucrt_bin), "%s\\bin", prefix);
+    snprintf(headers, sizeof(headers), "%s\\include\\SDL3", prefix);
+    static const char account[] = "Jos\xc3\xa9 \xe4\xb8\xad\xe5\xb7\x9d";
+    snprintf(named, sizeof(named), "%s\\%s\\WindowsApps", root, account);
+    snprintf(data_root, sizeof(data_root), "%s\\data", root);
+    snprintf(log_dir, sizeof(log_dir), "%s\\logs", root);
+    toolchain_path_touch(ucrt_bin, "gcc.exe");
+    toolchain_path_touch(headers, "SDL.h");
+    assert(nk_platform_mkdir_p(data_root));
+    assert(nk_platform_mkdir_p(named));
+    {
+        char tool[NK_MAX_PATH + 32];
+        snprintf(tool, sizeof(tool), "%s\\nk_letters_tool.exe", named);
+        FILE *f = nk_fopen_utf8(tool, "wb");
+        assert(f != NULL && fclose(f) == 0);
+    }
+
+    const wchar_t *before = _wgetenv(L"PATH");
+    wchar_t *saved = before ? _wcsdup(before) : NULL;
+    wchar_t wide[NK_MAX_PATH * 3];
+    snprintf(path_env, sizeof(path_env), "%s;%s", named, ucrt_bin);
+    assert(MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path_env, -1, wide,
+                               (int)(sizeof(wide) / sizeof(wide[0]))) > 0);
+    assert(_wputenv_s(L"PATH", wide) == 0);
+
+    toolchain_path_child_path(data_root, log_dir, child_path, sizeof(child_path));
+    snprintf(expected, sizeof(expected), "%s;%s", ucrt_bin, path_env);
+    assert(strcmp(child_path, expected) == 0);
+    assert(package_builder_find_tool("nk_letters_tool", found, sizeof(found)));
+    assert(strncmp(found, named, strlen(named)) == 0);
+
+    assert(_wputenv_s(L"PATH", saved ? saved : L"") == 0);
+    free(saved);
+}
+#endif
 
 /* Check both the compiler selection and SDK in the same spawned child. A NULL
  * pin means the developer's environment must pass through unchanged. */
@@ -2792,6 +2852,105 @@ static void own_python_case(const char *case_name, const char *install_root,
         assert(!ok);
         assert(found[0] == '\0');
     }
+}
+
+static void replace_tree_write(const char *dir, const char *text) {
+    char path[NATIVE_TEST_PATH_MAX];
+    assert(nk_platform_mkdir_p(dir));
+    bundle_test_path(path, sizeof(path), dir, "python.exe");
+    FILE *file = nk_fopen_utf8(path, "wb");
+    assert(file && fputs(text, file) >= 0 && fclose(file) == 0);
+}
+
+static void replace_tree_expect(const char *dir, const char *text) {
+    char path[NATIVE_TEST_PATH_MAX], found[32] = "";
+    bundle_test_path(path, sizeof(path), dir, "python.exe");
+    FILE *file = nk_fopen_utf8(path, "rb");
+    assert(file && fgets(found, sizeof(found), file) && fclose(file) == 0);
+    assert(strcmp(found, text) == 0);
+}
+
+#if defined(_WIN32) || defined(_WIN64)
+static DWORD WINAPI replace_tree_let_go(void *handle) {
+    Sleep(400);
+    return CloseHandle((HANDLE)handle) ? 0u : 1u;
+}
+
+static HANDLE replace_tree_hold(const char *dir) {
+    char path[NATIVE_TEST_PATH_MAX];
+    bundle_test_path(path, sizeof(path), dir, "python.exe");
+    HANDLE held = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING,
+                              FILE_ATTRIBUTE_NORMAL, NULL);
+    assert(held != INVALID_HANDLE_VALUE);
+    return held;
+}
+#endif
+
+/* #5571: the installed Python was deleted before the new one was moved in, and one failed move
+   left none. Now the old one stays until the new one is in place, and a file that a scanner
+   holds for a moment does not stop the move. */
+static void test_replacing_a_tree_never_leaves_none(void) {
+    printf("[PACKAGE_BUILDER_TEST] Subtest: a new Python takes the old one's place, or the old one stays\n");
+    char root[NATIVE_TEST_PATH_MAX], staged[NATIVE_TEST_PATH_MAX], final[NATIVE_TEST_PATH_MAX];
+    char old[NATIVE_TEST_PATH_MAX];
+    snprintf(root, sizeof(root), "%.200s/replace-tree", native_test_get_root());
+    bundle_test_path(staged, sizeof(staged), root, "python.pending");
+    bundle_test_path(final, sizeof(final), root, "python");
+    bundle_test_path(old, sizeof(old), root, "python.old");
+
+    replace_tree_write(staged, "first");
+    assert(package_builder_replace_tree(staged, final));
+    replace_tree_expect(final, "first");
+    replace_tree_write(staged, "second");
+    assert(package_builder_replace_tree(staged, final));
+    replace_tree_expect(final, "second");
+    assert(nk_platform_path_missing(staged) && nk_platform_path_missing(old));
+
+    /* Nothing to move in: the old one is back. */
+    assert(!package_builder_replace_tree(staged, final));
+    replace_tree_expect(final, "second");
+    assert(nk_platform_path_missing(old));
+    /* A stop between the two moves left it aside: it is put back first. */
+    assert(nk_rename_noreplace_utf8(final, old) == 0);
+    assert(!package_builder_replace_tree(staged, final));
+    replace_tree_expect(final, "second");
+
+#if defined(_WIN32) || defined(_WIN64)
+    /* Held for a moment, the new one or the old one: the move waits. */
+    for (int which = 0; which < 2; which++) {
+        replace_tree_write(staged, which ? "fourth" : "third");
+        HANDLE thread = CreateThread(NULL, 0, replace_tree_let_go,
+                                     replace_tree_hold(which ? final : staged), 0, NULL);
+        assert(thread != NULL);
+        assert(package_builder_replace_tree(staged, final));
+        assert(WaitForSingleObject(thread, INFINITE) == WAIT_OBJECT_0 && CloseHandle(thread));
+        replace_tree_expect(final, which ? "fourth" : "third");
+    }
+    /* Held for good: it fails, and the old one is still there. */
+    replace_tree_write(staged, "fifth");
+    HANDLE held = replace_tree_hold(staged);
+    assert(!package_builder_replace_tree(staged, final));
+    replace_tree_expect(final, "fourth");
+    assert(CloseHandle(held));
+    /* The only whole tree is the one a stop left aside, and it is held for good: it stays whole
+       there, and the new one stays too. Let go, the next call puts it back and goes on. */
+    char extra[NATIVE_TEST_PATH_MAX];
+    bundle_test_path(extra, sizeof(extra), final, "a.dll");
+    FILE *file = nk_fopen_utf8(extra, "wb");
+    assert(file && fclose(file) == 0);
+    assert(nk_rename_noreplace_utf8(final, old) == 0);
+    held = replace_tree_hold(old);
+    assert(!package_builder_replace_tree(staged, final));
+    assert(nk_platform_path_missing(final));
+    replace_tree_expect(old, "fourth");
+    bundle_test_path(extra, sizeof(extra), old, "a.dll");
+    assert(nk_platform_file_exists(extra));
+    replace_tree_expect(staged, "fifth");
+    assert(CloseHandle(held));
+    assert(package_builder_replace_tree(staged, final));
+    replace_tree_expect(final, "fifth");
+#endif
+    assert(native_test_remove_tree(root));
 }
 
 /* #3749: a Windows release install starts only the Python it came with (prereqs/) or the
@@ -5271,6 +5430,8 @@ static void test_prerequisite_fetch_refuses_a_running_session(void) {
 }
 
 int main(int argc, char *argv[]) {
+    /* As the player does: a route test passes folders the PC's code page can't hold (#5618). */
+    (void)nk_platform_init_utf8_main(&argc, &argv);
     if (argc == 2 && strcmp(argv[1], "--child-exit-zero") == 0) return 0;
     if (argc == 2 && strcmp(argv[1], "--child-exit-three") == 0) return 3;
     if (argc == 5 && strcmp(argv[1], "--child-hold-build-lock") == 0) {
@@ -5313,16 +5474,18 @@ int main(int argc, char *argv[]) {
     if (argc > 2 && strcmp(argv[1], "--build-speed-probe") == 0) {
         return run_build_speed_probe(argc, argv);
     }
-    if (argc == 3 && strcmp(argv[1], "-c") == 0) return run_python_probe_stub(argc, argv);
+    if ((argc == 3 && strcmp(argv[1], "-c") == 0) || (argc == 4 && strcmp(argv[2], "-c") == 0))
+        return run_python_probe_stub(argc, argv);
     s_self_executable = argv[0];
     /* Child of test_build_path_leads_with_ucrt64: stands in for python and reports
      * the PATH package_builder_start gave it (argv[1] is the cli_path slot). */
     if (argc >= 3 && strcmp(argv[1], "--print-child-path") == 0 &&
         strcmp(argv[2], "build-package") == 0) {
-        const char *child_path = getenv("PATH");
+        static char child_path[32767u * 3u + 1u]; /* in UTF-8 (#5558) */
         const char *child_vulkan = getenv("VULKAN_SDK");
         const char *child_vk_path = getenv("VK_SDK_PATH");
-        printf("CHILD_PATH=%s\n", child_path ? child_path : "");
+        (void)nk_platform_env_utf8("PATH", child_path, sizeof(child_path));
+        printf("CHILD_PATH=%s\n", child_path);
         /* test_build_vulkan_selection (#4199, #4205). */
         printf("CHILD_VULKAN_SDK=%s\n", child_vulkan ? child_vulkan : "(unset)");
         printf("CHILD_VK_SDK_PATH=%s\n", child_vk_path ? child_vk_path : "(unset)");
@@ -5407,6 +5570,9 @@ int main(int argc, char *argv[]) {
     test_cli_search_order_and_guidance();
     test_toolchain_preflight();
     test_build_path_leads_with_ucrt64();
+#if defined(_WIN32) || defined(_WIN64)
+    test_build_path_keeps_non_english_folders();
+#endif
     test_build_vulkan_selection();
     test_pinned_prerequisite_manifest();
     test_remove_downloaded_tools_preserves_other_app_data();
@@ -5415,6 +5581,7 @@ int main(int argc, char *argv[]) {
     test_clear_shared_library_cache_keeps_other_caches();
     test_bundled_prerequisites();
 #if !defined(__ANDROID__)
+    test_replacing_a_tree_never_leaves_none();
     test_release_install_runs_only_its_own_python();
 #else
     puts("[PACKAGE_BUILDER_TEST] SKIP release-install Python search (#3749): Android runs only "

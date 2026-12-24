@@ -66,7 +66,8 @@ cache live under ``%LOCALAPPDATA%\\Nakagawa`` (on Linux ``~/.local/share/Nakagaw
 ``~/.local/share/nakagawa-recomp`` for an earlier install),
 not in the install. In portable mode (a ``bin/portable.txt``) the data folder
 ``bin/data``, the portable marker and the install marker stay where they are, so the
-user's data is never removed with the program. A recorded path whose name this tool would
+user's data is never removed with the program. ``bin/data`` stays without the marker too
+(#5576). A recorded path whose name this tool would
 not have written is skipped, so an edited marker cannot make it delete another file; the one
 exception is a ``.lnk`` (a ``--shortcut`` of your own name) that starts this install's player. A
 folder with no marker is refused. ``--dry-run`` lists what would go.
@@ -1752,14 +1753,18 @@ def plan_uninstall(dest: Path) -> dict:
     keep: list[Path] = []
     # Use the host's name comparison for paths the player opens by their lowercase names.
     portable_names = (PORTABLE_DATA_LEAF, PORTABLE_MARKER)
-    portable = (dest / "bin" / PORTABLE_MARKER).is_file()
+    portable = False
     for name in OWNED_ENTRIES:
         entry = dest / name
         if not (entry.exists() or entry.is_symlink()):
             continue
-        if name == "bin" and portable and entry.is_dir() and not entry.is_symlink() and not entry.is_junction():
-            # Portable mode: the program goes, the user's data and their marker stay.
-            for child in sorted(entry.iterdir()):
+        inner = (sorted(entry.iterdir()) if name == "bin" and entry.is_dir() and not entry.is_symlink()
+                 and not entry.is_junction() else [])
+        if any(os.path.normcase(child.name) in portable_names for child in inner):
+            # Portable mode: the program goes, the user's data and their marker stay. The data stays
+            # without the marker too: the guide says to set it aside to leave that mode (#5576).
+            portable = True
+            for child in inner:
                 if os.path.normcase(child.name) in portable_names:
                     keep.append(child)
                 else:

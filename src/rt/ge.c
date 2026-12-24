@@ -2670,29 +2670,38 @@ static int tex_coord(int v, int size, int clamp_mode) {
 
 /* ---- DXT block decode (PSP layout: 2-bit index lines FIRST, then the two 565 colors;
  * DXT3/5 append their alpha sub-block AFTER the color sub-block, the reverse of PC DXT).
- * Color endpoints are PSP 565 (r in the low bits) expanded by bit replication, and the
- * 1/3-2/3 mixes use the same integer formulas as PPSSPP's decoder, our reference.
+ * MEASURED on a PSP-3000 (PSP-GE-FAMILY-001, 2026-12-23, 384 texels of 24 generated blocks):
+ * a colour endpoint holds red in its HIGH five bits and blue in the low five, the reverse of
+ * the 5650 texture and frame-buffer format, and its missing low bits are 0, not repeated high
+ * bits; the 1/3-2/3 and 1/2 mixes truncate; and in all three formats a block whose first
+ * colour is not above its second has three colours and black. DXT3's alpha is the nibble << 4.
  * DXT textures are never swizzled: the 4x4 block tiling IS the storage layout. */
 
-static void dxt_color_block(uint32_t base, uint32_t x, uint32_t y, int fourcolor,
+static void dxt_endpoint(uint16_t c, int *r, int *g, int *b) {
+    *r = (c >> 8) & 0xF8;
+    *g = (c >> 3) & 0xFC;
+    *b = (c << 3) & 0xF8;
+}
+
+static void dxt_color_block(uint32_t base, uint32_t x, uint32_t y,
                             int *r, int *g, int *b, int *a) {
     /* base points at the 8-byte color sub-block: u8 lines[4]; u16 color1; u16 color2 */
     uint16_t c1 = MEM_R16(base + 4), c2 = MEM_R16(base + 6);
     int idx = (MEM_R8(base + y) >> (x * 2)) & 3;
-    int r1, g1, b1, a1, r2, g2, b2, a2;
-    unpack_color(c1, 0, &r1, &g1, &b1, &a1);
-    unpack_color(c2, 0, &r2, &g2, &b2, &a2);
+    int r1, g1, b1, r2, g2, b2;
+    dxt_endpoint(c1, &r1, &g1, &b1);
+    dxt_endpoint(c2, &r2, &g2, &b2);
     *a = 255;
     switch (idx) {
         case 0: *r = r1; *g = g1; *b = b1; break;
         case 1: *r = r2; *g = g2; *b = b2; break;
         case 2:
-            if (fourcolor || c1 > c2) { *r = (r1*2+r2)/3; *g = (g1*2+g2)/3; *b = (b1*2+b2)/3; }
-            else                      { *r = (r1+r2)/2;   *g = (g1+g2)/2;   *b = (b1+b2)/2; }
+            if (c1 > c2) { *r = (r1*2+r2)/3; *g = (g1*2+g2)/3; *b = (b1*2+b2)/3; }
+            else         { *r = (r1+r2)/2;   *g = (g1+g2)/2;   *b = (b1+b2)/2; }
             break;
         default:
-            if (fourcolor || c1 > c2) { *r = (r1+r2*2)/3; *g = (g1+g2*2)/3; *b = (b1+b2*2)/3; }
-            else                      { *r = 0; *g = 0; *b = 0; *a = 0; }   /* DXT1 punch-through */
+            if (c1 > c2) { *r = (r1+r2*2)/3; *g = (g1+g2*2)/3; *b = (b1+b2*2)/3; }
+            else         { *r = 0; *g = 0; *b = 0; *a = 0; }   /* DXT1 punch-through; DXT3/5 set a */
             break;
     }
 }
@@ -2703,10 +2712,10 @@ static void sample_dxt(uint32_t base, uint32_t stride, uint32_t u, uint32_t v,
     uint32_t bsize = ge.tex_fmt == 8 ? 8u : 16u;
     uint32_t block = base + ((v / 4) * bpr + (u / 4)) * bsize;
     uint32_t x = u & 3, y = v & 3;
-    dxt_color_block(block, x, y, ge.tex_fmt != 8, r, g, b, a);
+    dxt_color_block(block, x, y, r, g, b, a);
     if (ge.tex_fmt == 9) {           /* DXT3: 4-bit explicit alpha, u16 per row */
         int av = (MEM_R16(block + 8 + y * 2) >> (x * 4)) & 0xF;
-        *a = av * 17;
+        *a = av << 4;
     } else if (ge.tex_fmt == 10) {   /* DXT5: interpolated alpha, endpoints at block end */
         uint64_t bits = (uint64_t)MEM_R32(block + 8) | ((uint64_t)MEM_R16(block + 12) << 32);
         int code = (int)(bits >> (3 * (y * 4 + x))) & 7;

@@ -617,6 +617,15 @@ focus) and ADD, neither of them a danger or primary button. Back is CANCEL, and 
 beside the card, between the two bars. The question goes when its game leaves the library or another card opens. PLAY of
 an installed build never asks, and no setting turns the question off. Prompt bar: MOVE, SELECT, CANCEL.
 
+### Tell me when a newer version is out? (built)
+
+Asked once, over the library, after the nickname prompt (#5840; when it opens:
+[`ONLINE_FEATURES.md`](ONLINE_FEATURES.md#update-check)). The Stop game card's shape: the title "Tell me when a newer
+version is out?", one `BODY_S` line in `paper` ("Nakagawa asks GitHub once each time it starts. You can change this in
+Settings > Updates."), then YES (primary, the first focus) and NO. Back and closing the window are NO. Another view
+over the library takes the question down unanswered, and it comes back with the library. A press made before the card
+was drawn does not answer it. Prompt bar: MOVE, SELECT, NO.
+
 ### Remove from library (built)
 
 A flow card, 640 px wide, opened over the title page. Cancel has the first focus, and Back closes it, as Cancel
@@ -1116,6 +1125,13 @@ on MOUSE AIM. The settings are the keyboard and mouse's: RESET TO DEFAULTS with 
 100%, and with CONTROLLER shown leaves it as set. Every row shows whole in every launcher window at every text size
 (`test_controller_mouse_aim`).
 
+A controller's buttons can be tried on this page without leaving it: LB, RB, Start and a short B only show under Live
+input. B held for a second goes back to Settings, and the prompt bar says `Hold to go back` beside the pad's own B
+glyph. The hold ends when the window loses the focus. Esc and the mouse act at once. While a control waits for its
+button, B is that button and the prompt bar says `Change`; where a key is waited for, any press on the controller ends
+the wait and the bar says `Cancel`. In the calibration B cancels, and in the mouse aiming settings it goes back to the
+keys.
+
 A host input is named by the label the pad shown prints on it, the pause menu's word for that button (#4987):
 `Cross`, `L1` and `L2` on a PlayStation-type pad, `A`, `LB` and `LT` on an Xbox-type one, `B`, `L` and `ZL` on a
 Switch-type one. A pad of no known family gets the label with its other common name in brackets (`A (Cross)`,
@@ -1130,7 +1146,7 @@ one input fit their button whole: at most 20 characters (`INPUT_SETTINGS_BINDING
 Under the cards RESET TO DEFAULTS (the device shown only) and, with a game selected, USE THIS GAME'S OWN MAPPING or
 USE THE GLOBAL MAPPING; BACK sits at the right end, under the stick card. There is no save step: every change is
 written to the input profile as it is made, and a write that fails says so in the status line. The page opens on the
-first binding.
+first binding, with the selected game's own mapping if it has one and the global one otherwise (#5587).
 
 Every row shows its whole name, and its whole binding when that has at most 20 characters, in every launcher window at
 every text size (`test_controller_rows_read_whole`, #5354). Each default binding and each single input is within that;

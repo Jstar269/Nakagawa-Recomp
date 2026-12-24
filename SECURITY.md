@@ -7,8 +7,9 @@ PSP and game inputs as untrusted. Parser and guest-span hardening is tracked in 
 
 | Version | Supported | Status / Support Policy |
 | :--- | :--- | :--- |
-| `main` | :white_check_mark: | Active development line, toward v0.1.0. Fixes for all security reports land here. |
-| `v0.0.4` | :white_check_mark: | Fourth experimental release ([release notes](docs/RELEASE_NOTES_v0.0.4.md)). Fixes land on `main` and ship in the next release; no backported point releases. |
+| `main` | :white_check_mark: | Active development line. Fixes for all security reports land here. |
+| `v0.1.0` | :white_check_mark: | First full release ([release notes](docs/RELEASE_NOTES_v0.1.0.md)). Fixes land on `main` and ship in the next release. |
+| `v0.0.4` | :x: | Fourth experimental release ([release notes](docs/RELEASE_NOTES_v0.0.4.md)). Superseded by `v0.1.0`. It receives no fixes. |
 | `v0.0.3` | :x: | Third experimental release ([release notes](docs/RELEASE_NOTES_v0.0.3.md)). Superseded by `v0.0.4`; it receives no fixes. |
 | `v0.0.2` | :x: | Second experimental release ([release notes](docs/RELEASE_NOTES_v0.0.2.md)). Superseded by `v0.0.3`; it receives no fixes. |
 | `v0.0.1` | :x: | First experimental release ([#278](https://github.com/Jstar269/nakagawa-recomp/issues/278)). Superseded by `v0.0.2`; it receives no fixes. |
@@ -16,7 +17,7 @@ PSP and game inputs as untrusted. Parser and guest-span hardening is tracked in 
 ### Release policy
 
 - The `main` branch remains the primary supported development line.
-- Each release so far is an experimental prerelease milestone, not an LTS or patch-supported line: fixes for security issues identified in a release land on `main` and flow into subsequent releases rather than receiving backported security point releases.
+- Security fixes ship in subsequent releases. There are no backported security point releases.
 - A release stops receiving security updates as soon as the next release is published; move to the newest
   release or to `main` to keep receiving fixes.
 

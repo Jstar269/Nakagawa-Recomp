@@ -364,6 +364,21 @@ def _phase_odd_stmt(rw: dict, site_id: str, addr: int, lle_cpu: bool) -> str:
             f"{rw['phase_table']}u);")
 
 
+def _press_open_lines(rw: dict, addr: int, lle_cpu: bool, skipped: str) -> list[str]:
+    """Declare ``int _nk_press`` for a gated call with runs_on_press (contract section 9.2): 1 when
+    the gate would skip the call (``skipped``) in an update that handed the title a new button
+    press, or, with press_flag_offset, while the title's own flag byte at that offset from the
+    call's $a0 is set. The byte is read as a guest load at the site, only when it decides."""
+    lines = [f"    int _nk_press = {skipped} && sr_enhancement_pad_press();"]
+    if "press_flag" in rw:
+        address = f"s->r[4] + {rw['press_flag']}u"
+        guard = ""
+        if lle_cpu:
+            guard = f"if (sr_cpu_guard_access(s, {address}, 1u, 0, {G(addr)}, 0u, 0u)) return; "
+        lines.append(f"    if ({skipped} && !_nk_press) {{ {guard}_nk_press = MEM_R8({address}) != 0u; }}")
+    return lines
+
+
 def _launch_from_rest_lines(rw: dict, addr: int, lle_cpu: bool, ready: str) -> tuple[list[str], list[str]]:
     """The statements before and after a launch_from_rest_60hz call (contract section 9.2).
 
@@ -5272,15 +5287,27 @@ def _emit_jal(ctx, out, addr, w, ds, dsw):
             # the update count. It makes its alternates only in the update right after one in
             # which it made the stock call, and a second visit in one update repeats that
             # update's choice. On an alternate update each alternate is called in list order
-            # with $a0 as it was after the delay slot and $ra = site + 8.
+            # with $a0 as it was after the delay slot and $ra = site + 8. With follows_gate the
+            # stock call is made on the updates a gate_30hz runs on, so gates inside the gated
+            # function run with it, and also when the site is reached again after a gap.
+            _alternate = "_nk_alt_seen && _nk_alt_last + 1u == _nk_u"
+            _alternate += (" && !nk_enhancement_gate_30hz()" if "follows_gate" in _jal_rw
+                           else " && _nk_alt_stock")
             _resume = (addr + 8) & 0xFFFFFFFF
             _lines = [
                 "    { static uint32_t _nk_alt_last; static unsigned char _nk_alt_seen, _nk_alt_stock;",
                 "      uint32_t _nk_u = nk_enhancement_updates; int _nk_st;",
                 "      if (_nk_alt_seen && _nk_alt_last == _nk_u) _nk_st = _nk_alt_stock;",
-                "      else _nk_st = !(_nk_alt_seen && _nk_alt_last + 1u == _nk_u && _nk_alt_stock);",
+                f"      else _nk_st = !({_alternate});",
                 f"      if (!nk_enhancement_on(){_ready}) _nk_st = 1;",
                 "      _nk_alt_seen = 1u; _nk_alt_last = _nk_u; _nk_alt_stock = (unsigned char)_nk_st;",
+            ]
+            if "press" in _jal_rw:
+                # The press run is an extra one: the phase recorded above is kept, so gates
+                # further down that follow the same updates still run with this site.
+                _lines += _press_open_lines(_jal_rw, addr, bool(lle_cpu), "!_nk_st")
+                _lines.append("      if (_nk_press) _nk_st = 1;")
+            _lines += [
                 "      if (_nk_st) {",
                 _call_stmt,
                 "      } else { uint32_t _nk_a0 = s->r[4];",
@@ -5306,6 +5333,10 @@ def _emit_jal(ctx, out, addr, w, ds, dsw):
                     _lines.append(f"    {_flow_return()}")
             _lines.append("    } }")
             out.extend(_lines)
+        elif "press" in _jal_rw:
+            out.append(f"    {{ int _nk_run = !nk_enhancement_on(){_ready} || nk_enhancement_gate_30hz();")
+            out.extend(_press_open_lines(_jal_rw, addr, bool(lle_cpu), "!_nk_run"))
+            out.append(f"    if (_nk_run || _nk_press) {{\n{_call_stmt}\n    }} }}")
         else:
             out.append(
                 f"    if (!nk_enhancement_on(){_ready} || nk_enhancement_gate_30hz()) {{\n"

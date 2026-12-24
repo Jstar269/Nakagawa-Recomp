@@ -19,6 +19,8 @@ import subprocess
 import tempfile
 from typing import Any, Iterable, Iterator, Mapping, TypedDict
 
+from . import plain_names
+
 
 class _CacheKeyComponents(TypedDict):
     digest: str
@@ -1066,6 +1068,7 @@ def _compiler_query(executable: str, argument: str, env: Mapping[str, str]) -> s
             env=dict(env),
             capture_output=True,
             text=True,
+            errors="replace",
             timeout=60,
             check=False,
         )
@@ -1338,7 +1341,7 @@ def _llvm_tool_identity(tool: str, env: Mapping[str, str], version_flag: str) ->
         raise PackageCacheError(f"the LLVM backend needs {tool}, which is not on PATH")
     try:
         completed = subprocess.run([executable, version_flag], env=dict(env), capture_output=True,
-                                   text=True, timeout=60, check=False)
+                                   text=True, errors="replace", timeout=60, check=False)
     except (OSError, subprocess.SubprocessError) as exc:
         raise PackageCacheError(f"{tool} {version_flag} could not run: {exc}") from exc
     if completed.returncode != 0:
@@ -2507,7 +2510,8 @@ def object_compiler_identity(
         return None
     try:
         completed = subprocess.run(
-            [executable, "-v"], env=env, capture_output=True, text=True, timeout=60, check=False
+            [executable, "-v"], env=env, capture_output=True, text=True, errors="replace",
+            timeout=60, check=False
         )
     except (OSError, subprocess.SubprocessError):
         return None
@@ -2519,7 +2523,8 @@ def object_compiler_identity(
         if identity is None:
             return None
         parts.append(identity)
-    return "\n".join(parts)
+    # ``-v`` names the compiler's own folder, which a build can reach through a junction.
+    return plain_names.real_names("\n".join(parts))
 
 
 def object_cache_key(
@@ -2533,6 +2538,7 @@ def object_cache_key(
     normalized = command.line
     if build_dir:
         normalized = normalized.replace(build_dir, _BUILD_DIR_PLACEHOLDER)
+    normalized = plain_names.real_names(normalized)
     digest = hashlib.sha256()
     for part in (OBJECT_CACHE_KEY_EPOCH, compiler_identity_text, normalized):
         digest.update(part.encode("utf-8"))

@@ -2811,6 +2811,20 @@ static int io_host_parent_dir_exists(const char *hp) {
     return nk_platform_dir_exists(parent);
 }
 
+#ifdef SR_HLE_THREAD_SELFTEST
+/* Test-only seam: runs once between sceIoOpen's failed first try on a Memory Stick file and what
+ * it does next, so a test can change the file there as another program would. */
+static void (*s_test_open_miss_hook)(void);
+void sr_hle_test_set_open_miss_hook(void (*hook)(void)) { s_test_open_miss_hook = hook; }
+static void io_open_missed(void) {
+    void (*hook)(void) = s_test_open_miss_hook;
+    s_test_open_miss_hook = NULL;
+    if (hook) hook();
+}
+#else
+static void io_open_missed(void) {}
+#endif
+
 static uint32_t h_io_open_path_stock(const char *path, uint32_t flags, int forced_slot) {
     /* PSP flags: WRONLY=2, RDWR=3, APPEND=0x100, CREAT=0x200, TRUNC=0x400. */
     if (!path) return 0x80010016u;
@@ -2934,7 +2948,13 @@ static uint32_t h_io_open_path_stock(const char *path, uint32_t flags, int force
                                     nk_platform_path_missing(hp);
 #ifdef _WIN32
         FILE *fp = hp ? ms0_fopen_existence_utf8(hp, mode, existence) : NULL;
-        if (!fp && creating && !exclusive && hp) fp = ms0_fopen_utf8(hp, L"w+b");
+        if (!fp) io_open_missed();
+        if (!fp && creating && !exclusive && hp) {
+            /* Only a missing file is made. The first try also fails on a file another program
+             * holds, which must keep its bytes (#5629); it may be free again now. */
+            fp = ms0_fopen_existence_utf8(hp, L"w+b", MS0_OPEN_NEW);
+            if (!fp) fp = ms0_fopen_existence_utf8(hp, mode, existence);
+        }
         if (!fp && exclusive && hp) {
             FILE *existing = ms0_fopen_utf8(hp, L"rb");
             exclusive_found = existing != NULL;
@@ -2946,9 +2966,14 @@ static uint32_t h_io_open_path_stock(const char *path, uint32_t flags, int force
 #else
         FILE *fp = sr_ms0_classify(path, NULL) == SR_MS0_OWNED ?
                    ms0_fopen_guest_utf8(path, mode, existence, &open_status) : NULL;
+        if (!fp) io_open_missed();
         if (!fp && creating && !exclusive && open_status == SR_CD_NOT_FOUND &&
-            sr_ms0_classify(path, NULL) == SR_MS0_OWNED)
-            fp = ms0_fopen_guest_utf8(path, L"w+b", MS0_OPEN_BY_MODE, &open_status);
+            sr_ms0_classify(path, NULL) == SR_MS0_OWNED) {
+            /* As above: a file another program made since then keeps its bytes. */
+            fp = ms0_fopen_guest_utf8(path, L"w+b", MS0_OPEN_NEW, &open_status);
+            if (!fp && open_status == SR_CD_ALREADY_EXISTS)
+                fp = ms0_fopen_guest_utf8(path, mode, existence, &open_status);
+        }
         exclusive_found = !fp && exclusive && open_status == SR_CD_ALREADY_EXISTS;
 #ifndef SR_CD_BACKEND_3DS
         if (!fp && !writing && !creating && !read_only_create && answer == ANSWER_NONE &&
@@ -3650,8 +3675,8 @@ void sr_hle_test_set_memstick_free_bytes(int mode, uint64_t bytes) {
 #endif
 
 /* Free bytes of the Memory Stick card, from the same figures as the capacity
- * devctl (hle_io.c), so the value never exceeds UINT32_MAX and is what a write
- * can still use. Savedata SIZES/GETSIZE re-express it in their own 32 KiB
+ * devctl (hle_io.c), so the value stays below 2^31 and is never more than a
+ * write can still use. Savedata SIZES/GETSIZE re-express it in their own 32 KiB
  * sectors. Returns 0 when the card or the host volume cannot be queried. */
 int sr_hle_memstick_free_bytes(uint64_t *free_bytes) {
     if (!free_bytes) return 0;

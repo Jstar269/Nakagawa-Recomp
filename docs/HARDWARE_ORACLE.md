@@ -1773,6 +1773,31 @@ One console is one data point; see §11. Nothing here closes issue #70
   The 2026-12-08 attempts of earlier commits took an exception in the enqueue of their first transfer list:
   those lists wrote the texture registers `0xa0`, `0xa8`, `0xa1` and `0xa9` where the transfer registers
   `0xb2` to `0xb5` belong.
+- **PSP-3000 run of `hle-hprm-keys` (2026-12-23 UTC)**: one PSP-3000 with nothing plugged into its headphone socket,
+  XMB context, system software 6.61 (operator-declared; PSPLink `pspver` reports 6.6.0), PSPLink v3.2.1, custom
+  firmware ARK-5 5.2.0 (operator-declared), one launch on boot 358 after a Nakagawa Link restart and the
+  `transport-write` preflight (PSP-TRANSPORT-001 is not re-cited), case 213 in
+  `tests/fixtures/psp_oracle/probe_hle_measure.c` at `e8f96af26` (`hle_hprm_keys.prx` sha256
+  `574117ea6b3d4783494adea2fc96fbba2d9c7e052ce38e31e4211643ff4ff390`). Since then the source
+  gained one progress step before its 0.1 s wait and spells out the matrix row names; the cells are the same. Acceptance-eligible with 0 blockers: 26 records
+  and the done record, all PASS. The raw envelope and host0 log stay in the private run directory.
+
+  | Evidence id | Cells cited | Not cited | Outcome (2026-12-23) |
+  | --- | --- | --- | --- |
+  | `PSP-HLE-HPRM-002` | `hk-exist`, `hk-key-*`, `hk-peek-latch-*`, `hk-read-latch-*`, `hk-power-tick`, `hk-random-*`, `hk-matrix-*`, `hle-hprm-keys-done` | a remote plugged in, a key pressed, an output that cannot be written (none was tried), the matrices' values (the system menu's own) | MEASURED |
+
+  What it establishes (#5678):
+  - *The remote's keys.* `sceHprmIsRemoteExist` and `sceHprmIsHeadphoneExist` return 0 and `sceHprmIsMicrophoneExist` 1.
+    `sceHprmPeekCurrentKey` returns 0 and writes one word, 0. `sceHprmPeekLatch` and `sceHprmReadLatch` return 0 and
+    write four words, all 0, in every order tried.
+  - *`scePowerTick`* returns 0 for types 0, 1, 2 and 6.
+  - *`sceKernelUtilsMt19937Init` and `sceKernelUtilsMt19937UInt`* are the published MT19937. The init returns 0 and leaves
+    the context's count 0 and its 624 words already advanced once; each draw raises the count by 1. Seed 5489 gives
+    `0xd091bb5c`, `0x22ae9ef6`, `0xe7e1faee`; seed 0 `0x8c7f0aac`, `0x97c4aa2f`, `0xb716a675`; seed `0xffffffff`
+    `0x18fe69a3`, `0x1c924122`, `0xe991ec0c`.
+  - *`sceGeGetMtx`* on an idle GE returns 0 for types 0 to 11 and writes 12 words, 16 for type 10, each with a zero top
+    byte. Type 12 returns `0x80000102` and writes nothing.
+
 - **PSP-3000 runs of `hle-io-open-cells` and `cpu-edges` (2026-12-22 UTC)**: one PSP-3000, XMB context, three
   launches of each case, one launch per boot after the `transport-write` preflight (PSP-TRANSPORT-001 is not
   re-cited): `hle-io-open-cells` on boots 335, 337 and 339, `cpu-edges` on boots 336, 338 and 340. Boot 335 was found idle;
@@ -4548,6 +4573,7 @@ not expected PSP values.
 | `hle-io-seek` | `PSP-HLE-IO-SEEK-001` | `MEASURED` (2026-11-08, PSP-3000, boot 156, `59520eb0`; 30 records) | #1380: flash0 seeks (64- and 32-bit), sceIoIoctl file commands, and writes on read-only descriptors. |
 | `hle-io-seek-edges` | `PSP-HLE-IO-SEEK-002` | `MEASURED` (2026-11-11, PSP-3000, boot 192, `1a5157e37`; 24 records) | #1380: flash0 SEEK_CUR and past-0x100000000 seeks, and Memory Stick open-flag and async-write cells on a probe-owned file. |
 | `hle-io-open-cells` | `PSP-HLE-IO-OPEN-001` | `MEASURED` (2026-12-22, PSP-3000, boots 335, 337 and 339, `f9cb9ff68` and `cd8d0a20f`; 83 records, three runs with the same results) | #2811: `ms0:` and `fatms0:` open flags, seeks past 4 GiB off `flash0:`, `sceIoIoctl` forms, async writes on read-only descriptors, and `flash0:` async seeks and other fonts. |
+| `hle-hprm-keys` | `PSP-HLE-HPRM-002` | `MEASURED` (2026-12-23 UTC, PSP-3000, boot 358, `e8f96af26`; 27 records) | #5678: `sceHprmPeekCurrentKey` and the two `sceHprm` latches with no remote plugged in, `scePowerTick`, the Mt19937 pair and `sceGeGetMtx`. |
 | `cpu-edges` | `PSP-CPU-EDGES-001` | `MEASURED` (2026-12-22, PSP-3000, boots 336, 338 and 340, `f9cb9ff68` and `cd8d0a20f`; 38 records, three runs) | #3915: `div`/`divu` edges, `sc` after a store, a syscall or a thread switch, `mtic` against Status.IE, the COP0 Count rate at 222 and 333 MHz, and `sceRegCloseRegistry` on closed and forged handles. |
 | `hle-nickname-limit` | `PSP-HLE-NICKNAME-001` | `MEASURED` (2026-11-08, PSP-3000, boot 155, `07e58170`; 16 records) | W-NET-1 (#2197): the owner_name key type and the nickname string call at eight buffer lengths; no value bytes. |
 | `vfpu-unmodeled` | `PSP-VFPU-UNMODELED-001` | `MEASURED` (2026-11-08, PSP-3000, boot 157, `d1d8558a`; 115 records; the PSP needed its watchdog afterwards) | #326: VFPU forms the runtime refuses (vcrs, vcmov imm3 7, control 255, VFPU9 widths). POWER RISK. |

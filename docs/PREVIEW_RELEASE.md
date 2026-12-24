@@ -5,12 +5,9 @@ sets the version to package. This document does not create a Git tag, GitHub Rel
 
 ## Release version
 
-`v0.0.4` is the fourth experimental release, an interim release of the fixes landed on `main` since `v0.0.3`. Like
-`v0.0.1`, published on 2026-10-28, `v0.0.2`, published on 2026-11-08, and `v0.0.3`, published on 2026-11-15, it is
-built from an exact, reproducible, publication-clean commit on `main`, whose release manifest and player version
-read `0.0.4`. Like `v0.0.3`, `v0.0.4` is published as the portable Windows ZIP only: the Windows installer this
-guide describes is not built or attached for it.
-After it, `main` builds `0.1.0-dev` again, and the next release, [v0.1.0](RELEASE_NOTES_v0.1.0.md), follows the same procedure.
+[v0.1.0](RELEASE_NOTES_v0.1.0.md) is the first full release. It is built from an exact, reproducible,
+publication-clean commit on `main`, whose release manifest and player version read `0.1.0`. After it, `main`
+moves on to the next release, which follows the same procedure.
 Each release follows the procedure below and updates the supported-versions table in
 [`SECURITY.md`](../SECURITY.md#supported-versions). An older proposal for a `0.1.0-preview.1` version is withdrawn.
 
@@ -135,8 +132,8 @@ In the release commit, update every page that names the latest release (keep dow
 - `.github/ISSUE_TEMPLATE/bug_report.yml`: update the example version and placeholder in the `Version` field.
 - `.github/ISSUE_TEMPLATE/smoke_test_report.yml`: update the example version and placeholder in the `Version` field.
 - `docs/STATUS.md`: update the latest release name and its release-notes link.
-- `docs/RELEASE_NOTES_v0.0.4.md`: change `Status: CURRENT` to `Status: HISTORICAL` and link the new release notes.
-- `docs/RELEASE_NOTES_v0.0.1.md`, `docs/RELEASE_NOTES_v0.0.2.md`, `docs/RELEASE_NOTES_v0.0.3.md`: update the header's "The current release is ..." line and notes link.
+- `docs/RELEASE_NOTES_v0.1.0.md`: change `Status: CURRENT` to `Status: HISTORICAL` and link the new release notes.
+- `docs/RELEASE_NOTES_v0.0.1.md`, `docs/RELEASE_NOTES_v0.0.2.md`, `docs/RELEASE_NOTES_v0.0.3.md`, `docs/RELEASE_NOTES_v0.0.4.md`: update the header's "The current release is ..." line and notes link.
 
 After the release is published, follow the release-day steps in [`PUBLISHING.md`](PUBLISHING.md#release-day) for
 every listing outside GitHub.
@@ -523,7 +520,7 @@ silent run never shows):
    a link. Data outside that folder stays as well; [the setup guide](SETUP.md#install-update-and-uninstall-windows)
    lists where it can be.
 5. Uninstall while the player runs: Retry/Cancel appears and nothing is removed until the player is closed.
-6. The SmartScreen text on first run matches the release notes.
+6. The SmartScreen text on first run matches [the first-game guide](FIRST_GAME.md#3-extract-and-start).
 
 The installer is not Authenticode-signed, so Windows SmartScreen may warn on first run; say so in the release
 notes. Attach the installer and its `.sha256`; signing the `.sha256` is optional, because the player never
