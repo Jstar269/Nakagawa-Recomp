@@ -154,8 +154,182 @@ static inline void sr_vfs_fold_guest_key(char *key) {
     }
 }
 
+/* ---- Host names of disc files whose names are not plain ASCII (#3572) ----
+ *
+ * Hosts fold or normalize bytes outside ASCII by rules of their own (NTFS upper-cases through
+ * its volume table, APFS treats NFC and NFD spellings alike), so setup stores such a file under
+ * an ASCII name made from the disc's own bytes, and the runtime turns it back:
+ * - a byte of 0x80 or more, and the second byte of a Shift-JIS pair (sr_vfs_sjis_pair), is
+ *   written as '%' and two upper-case hex digits, and a '%' in such a name as "%25";
+ * - an ASCII name that could itself be a name this rule writes, in any letter case, gets its
+ *   '%' written as "%25" too ("%C3.DAT" is stored as "%25C3.DAT");
+ * - every other ASCII name, "100%.DAT" and "A%41.BIN" included, is stored as it is.
+ * So two names that sr_vfs_strcasecmp tells apart have stored names that differ in more than
+ * letter case, and no list is needed to turn a stored name back. The stager (nk_iso.c) and
+ * stage_host_name in tools/nk_core/iso_inspect.py write the same names. */
+
+/* The longest file name NTFS, APFS and the Linux file systems hold, and a buffer for one. */
+#define SR_VFS_HOST_NAME_LEN 255
+#define SR_VFS_HOST_NAME_CAP (SR_VFS_HOST_NAME_LEN + 1)
+
+static inline int sr_vfs_hex_digit(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    return -1;
+}
+
+/* Turns every escape in `name` back once, into `out` (as large as `name`; may be `name`).
+ * Returns 0 when some '%' does not start an escape the rule writes. */
+static inline int sr_vfs_unescape_name(const char *name, char *out) {
+    int after_lead = 0;   /* the byte before was an escaped Shift-JIS lead byte */
+    while (*name) {
+        if (*name != '%') {
+            *out++ = *name++;
+            after_lead = 0;
+            continue;
+        }
+        int high = sr_vfs_hex_digit(name[1]);
+        int low = high < 0 ? -1 : sr_vfs_hex_digit(name[2]);
+        if (low < 0) return 0;
+        int value = high * 16 + low;
+        int trail = after_lead && value >= 0x40 && value <= 0xfc && value != 0x7f;
+        if (value != '%' && value < 0x80 && !trail) return 0;
+        after_lead = !trail && ((value >= 0x81 && value <= 0x9f) ||
+                                (value >= 0xe0 && value <= 0xfc));
+        *out++ = (char)value;
+        name += 3;
+    }
+    *out = '\0';
+    return 1;
+}
+
+/* Whether the rule above changes `name`: it holds a byte outside ASCII, or it reads as the
+ * stored form of a name that the rule changes. */
+static inline int sr_vfs_name_is_escaped_on_host(const char *name) {
+    char layer[SR_VFS_HOST_NAME_CAP];
+    size_t length = strlen(name);
+    if (length < sizeof(layer)) memcpy(layer, name, length + 1u);
+    for (const char *p = name;; p = layer) {
+        int percent = 0;
+        for (const char *c = p; *c; c++) {
+            if ((unsigned char)*c >= 0x80u) return 1;
+            if (*c == '%') percent = 1;
+        }
+        /* Each turn takes at least two bytes off the name, so this ends. */
+        if (!percent || length >= sizeof(layer) || !sr_vfs_unescape_name(layer, layer)) return 0;
+    }
+}
+
+/* The host file name of one disc name, a path component. Returns 0 when it is longer than a
+ * host can store (SR_VFS_HOST_NAME_LEN); it is never cut. */
+static inline int sr_vfs_host_name_from_disc(const char *name, char out[SR_VFS_HOST_NAME_CAP]) {
+    static const char digits[] = "0123456789ABCDEF";
+    const int escape = sr_vfs_name_is_escaped_on_host(name);
+    size_t used = 0;
+    int trail = 0;
+    for (; *name; name++) {
+        unsigned char c = (unsigned char)*name;
+        if (escape && (trail || c >= 0x80u || c == '%')) {
+            trail = !trail && sr_vfs_sjis_pair(name);
+            if (used + 3u > SR_VFS_HOST_NAME_LEN) return 0;
+            out[used++] = '%';
+            out[used++] = digits[c >> 4];
+            out[used++] = digits[c & 15u];
+        } else {
+            if (used + 1u > SR_VFS_HOST_NAME_LEN) return 0;
+            out[used++] = (char)c;
+        }
+    }
+    out[used] = '\0';
+    return 1;
+}
+
+/* The disc's own name of the host file `host`: `out` for a name the rule wrote, else `host`
+ * itself, so a file that was stored under its plain name keeps it. */
+static inline const char *sr_vfs_disc_name_from_host(const char *host,
+                                                     char out[SR_VFS_HOST_NAME_CAP]) {
+    char again[SR_VFS_HOST_NAME_CAP];
+    if (!strchr(host, '%') || strlen(host) > SR_VFS_HOST_NAME_LEN) return host;
+    return sr_vfs_unescape_name(host, out) && sr_vfs_host_name_from_disc(out, again) &&
+                   strcmp(again, host) == 0
+        ? out : host;
+}
+
+/* The stored form of a '/'-separated disc path (a guest key), component by component, through
+ * *out (malloc'd). Returns 1, 0 when a component is too long for a host to store, so no such
+ * file exists, or -1 when memory runs out. */
+static inline int sr_vfs_host_path_from_disc_alloc(const char *path, char **out) {
+    *out = NULL;
+    size_t length = strlen(path);
+    if (length > (SIZE_MAX - 1u) / 3u) return -1;
+    char *stored = (char *)malloc(length * 3u + 1u);
+    if (!stored) return -1;
+    size_t used = 0;
+    for (;;) {
+        char name[SR_VFS_HOST_NAME_CAP], host[SR_VFS_HOST_NAME_CAP];
+        size_t part = strcspn(path, "/");
+        if (part >= sizeof(name)) {
+            free(stored);
+            return 0;
+        }
+        memcpy(name, path, part);
+        name[part] = '\0';
+        if (!sr_vfs_host_name_from_disc(name, host)) {
+            free(stored);
+            return 0;
+        }
+        size_t host_length = strlen(host);
+        memcpy(stored + used, host, host_length);
+        used += host_length;
+        path += part;
+        if (!*path) break;
+        stored[used++] = *path++;
+    }
+    stored[used] = '\0';
+    *out = stored;
+    return 1;
+}
+
+/* Whether a key outside ASCII is also a name this host could hold as it is: UTF-8. A key in
+ * ASCII has no second spelling, so "%C3.DAT" never opens the file stored for the byte C3. */
+static inline int sr_vfs_has_plain_host_spelling(const char *key) {
+    for (const char *c = key; c && *c; c++) {
+        if ((unsigned char)*c >= 0x80u) return sr_asset_index_valid_utf8(key);
+    }
+    return 0;
+}
+
+/* Turns each component of a relative host path back into the disc's own name, in place: a
+ * disc name is never longer than its stored form. */
+static inline void sr_vfs_disc_path_from_host(char *path) {
+    char *out = path;
+    for (;;) {
+        char name[SR_VFS_HOST_NAME_CAP], disc[SR_VFS_HOST_NAME_CAP];
+        size_t part = 0;
+        while (path[part] && path[part] != '/' && path[part] != '\\')
+            part += sr_vfs_sjis_pair(path + part) ? 2u : 1u;
+        const char *shown = path;
+        size_t shown_length = part;
+        if (part < sizeof(name)) {
+            memcpy(name, path, part);
+            name[part] = '\0';
+            shown = sr_vfs_disc_name_from_host(name, disc);
+            shown_length = strlen(shown);
+        }
+        memmove(out, shown, shown_length);
+        out += shown_length;
+        path += part;
+        *out = *path;
+        if (!*path) return;
+        out++;
+        path++;
+    }
+}
+
 /* Convert an extracted-tree relative path to the guest lookup key and retain
- * the archive variant.  Keeping this in the portable core makes the synthetic
+ * the archive variant.  A name setup stored in its escaped form gives the key of the
+ * disc's own name; an unpacked archive's members keep the names the archive gave them.  Keeping this in the portable core makes the synthetic
  * tree selftest exercise the same key contract as the Windows walker. */
 static inline int sr_asset_index_key_from_rel(const char *relative,
                                               char **key_out, int *variant_out) {
@@ -163,6 +337,7 @@ static inline int sr_asset_index_key_from_rel(const char *relative,
     *key_out = NULL;
     *variant_out = -1;
     const char *key = relative;
+    int in_archive = 0;
     for (const char *scan = relative;;) {
         const char *xb = sr_asset_index_find_ci(scan, ".xb");
         if (!xb) break;
@@ -184,12 +359,14 @@ static inline int sr_asset_index_key_from_rel(const char *relative,
                 variant = (int)parsed_variant;
             *variant_out = variant;
             key = suffix + 3;
+            in_archive = 1;
             break;
         }
         scan = xb + 3;
     }
     char *normalized = sr_asset_index_strdup(key);
     if (!normalized) return 0;
+    if (!in_archive) sr_vfs_disc_path_from_host(normalized);
     sr_vfs_fold_guest_key(normalized);
     *key_out = normalized;
     return 1;
@@ -591,7 +768,8 @@ static inline int sr_asset_index_dir_prefix(const char *dir_key, char *out,
  * mixed case.  The entry's host path preserves the original spelling, and the
  * key's tail and the host path's tail describe the same component sequence, so
  * the child is the component `depth` positions from the end of the host path
- * (depth 1 = last component).  Falls back to the folded key component when the
+ * (depth 1 = last component).  A name setup stored in its escaped form is reported as the
+ * disc spells it, when that is the name the key was made from.  Falls back to the folded key component when the
  * host path cannot supply one, which keeps the listing complete rather than
  * dropping a real entry. */
 static inline void sr_asset_index_child_name(const char *host, size_t depth,
@@ -613,6 +791,14 @@ static inline void sr_asset_index_child_name(const char *host, size_t depth,
                 if (clen > 0u && clen < cap) {
                     memcpy(out, begin, clen);
                     out[clen] = '\0';
+                    char disc[SR_VFS_HOST_NAME_CAP], disc_key[SR_VFS_HOST_NAME_CAP];
+                    if (sr_vfs_disc_name_from_host(out, disc) == disc) {
+                        size_t disc_len = strlen(disc);
+                        memcpy(disc_key, disc, disc_len + 1u);
+                        sr_vfs_fold_guest_key(disc_key);
+                        if (disc_len == folded_len && memcmp(disc_key, folded, folded_len) == 0)
+                            memcpy(out, disc, disc_len + 1u);
+                    }
                     return;
                 }
                 break;

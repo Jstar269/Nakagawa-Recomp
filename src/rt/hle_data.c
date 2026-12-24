@@ -1986,19 +1986,35 @@ static const char *data_loose_key_for_mount(const char *key, const char *mount) 
     return key[mount_len] == '/' ? key + mount_len + 1u : NULL;
 }
 
+/* Open a loose file by the disc's name for it. Setup stores a name outside ASCII in its escaped
+ * form (sr_vfs_host_name_from_disc); a file someone put there under the name itself is still
+ * found, where the host can spell that name. */
+static int data_loose_stored_file_open(const char *root_utf8, const char *key,
+                                       FILE **file_out, uint32_t *size_out) {
+    if (!root_utf8 || !key || !key[0]) return 0;
+    char *stored = NULL;
+    int storable = sr_vfs_host_path_from_disc_alloc(key, &stored);
+    if (storable < 0) return -1;
+    int result = storable ? data_loose_file_open_at(root_utf8, stored, file_out, size_out) : 0;
+    free(stored);
+    if (result == 0 && sr_vfs_has_plain_host_spelling(key))
+        result = data_loose_file_open_at(root_utf8, key, file_out, size_out);
+    return result;
+}
+
 int data_loose_file_open(const char *key, FILE **file_out,
                                 uint32_t *size_out) {
     if (file_out) *file_out = NULL;
     if (size_out) *size_out = 0;
     if (!key || !key[0]) return 0;
-    int primary_result = data_loose_file_open_at(s_data_root_utf8, key,
+    int primary_result = data_loose_stored_file_open(s_data_root_utf8, key,
                                                   file_out, size_out);
     if (primary_result != 0) return primary_result;
     for (size_t i = 0; i < s_data_loose_root_count; i++) {
         const char *relative = data_loose_key_for_mount(key,
                                                         s_data_loose_roots[i].mount);
         if (!relative || !relative[0]) continue;
-        int result = data_loose_file_open_at(s_data_loose_roots[i].host_utf8,
+        int result = data_loose_stored_file_open(s_data_loose_roots[i].host_utf8,
                                              relative, file_out, size_out);
         if (result != 0) return result;
     }

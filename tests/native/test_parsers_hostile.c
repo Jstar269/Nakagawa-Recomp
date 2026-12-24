@@ -3600,37 +3600,108 @@ static void build_stage_data_dir_iso_test(const char *path, const StageDataFile 
     free(image);
 }
 
-/* #3421: the comparison above folds ASCII letter case only. Hosts fold or normalize other
- * bytes by rules of their own (NTFS upper-cases "é" to "É"), so two members that differ there
- * could be written to one host file, the later replacing the earlier. A member name outside
- * ASCII is refused by name before anything is written. */
-static void test_iso_stage_refuses_non_ascii_names(const char *test_dir) {
+/* #3572: hosts fold or normalize bytes outside ASCII by rules of their own (NTFS upper-cases "é"
+ * to "É", APFS treats NFC and NFD alike), so a member with such a name is stored under an ASCII
+ * name made from the disc's bytes, and no two members become one host file. */
+static void test_iso_stage_escapes_non_ascii_names(const char *test_dir) {
     const char sep = nk_platform_path_separator();
     const char *roots[] = { "DATA" };
-    char host_root[700], probe[800];
+    char host_root[700], probe[1100], iso_path[700], log_path[700];
 
-    /* "É.DAT" and "é.DAT" in UTF-8: one host file on NTFS. Refused, nothing written. */
-    StageDataFile pair[2] = { { "\xC3\x89.DAT;1", "AAAA" }, { "\xC3\xA9.DAT;1", "BBBB" } };
-    stage_data_files(test_dir, "non_ascii_pair", pair, 2, roots, NK_ERROR_INVALID_ISO,
-                     host_root, sizeof(host_root), NULL);
+    static const struct { const char *name, *bytes, *stored; } cases[] = {
+        { "\xC3\x89.DAT;1", "NFC", "%C3%89.DAT" },
+        { "\xC3\xA9.DAT;1", "small", "%C3%A9.DAT" },
+        { "E\xCC\x81.DAT;1", "NFD", "E%CC%81.DAT" },
+        { "\x83" "A.DAT;1", "pair A", "%83%41.DAT" },
+        { "\x83" "a.DAT;1", "pair a", "%83%61.DAT" },   /* not the name above in another case */
+        { "\x95\\.DAT;1", "pair 5c", "%95%5C.DAT" },
+        { "%C3%89.DAT;1", "looks escaped", "%25C3%2589.DAT" },
+        { "%c3%a9.DAT;1", "looks escaped too", "%25c3%25a9.DAT" },
+        { "100%.DAT;1", "plain percent", "100%.DAT" },
+        { "A%41.BIN;1", "plain hex", "A%41.BIN" },
+        { "\x83" "B.XB;1", "archive", "%83%42.XB" },
+        { "PLAIN.DAT;1", "plain", "PLAIN.DAT" },
+    };
+    enum { CASES = sizeof(cases) / sizeof(cases[0]) };
+    StageDataFile files[CASES];
+    for (size_t i = 0; i < CASES; i++) {
+        files[i].name = cases[i].name;
+        files[i].bytes = cases[i].bytes;
+    }
+    size_t planned = 0;
+    stage_data_files(test_dir, "non_ascii", files, CASES, roots, NK_OK, host_root,
+                     sizeof(host_root), &planned);
+    assert(planned == CASES + 1u);
+    for (size_t i = 0; i < CASES; i++) {
+        snprintf(probe, sizeof(probe), "%s%cDATA%c%s", host_root, sep, sep, cases[i].stored);
+        assert(host_file_holds(probe, cases[i].bytes));
+    }
+
+    /* A folder's name is stored by the same rule. */
+    StageDataFile beside = { "PLAIN.DAT;1", "plain" };
+    snprintf(iso_path, sizeof(iso_path), "%s%cnon_ascii_dir.iso", test_dir, sep);
+    snprintf(host_root, sizeof(host_root), "%s%cstage_non_ascii_dir", test_dir, sep);
+    build_stage_data_dir_iso_test(iso_path, &beside, 1, "\x83\x5C", "inner");
+    assert(nk_iso_extract_game(iso_path, host_root, roots, 1, NULL, NULL) == NK_OK);
+    snprintf(probe, sizeof(probe), "%s%cDATA%c%%83%%5C%cM.BIN", host_root, sep, sep, sep);
+    assert(host_file_holds(probe, "inner"));
+
+    /* The two rules on a stored name still see it: ASCII letters around the bytes fold, and an
+     * archive's unpack folder is its own. */
+    static const StageDataFile refused[][2] = {
+        { { "a\xC3\x89.DAT;1", "AAAA" }, { "A\xC3\x89.DAT;1", "BBBB" } },
+        { { "\xB1.XB;1", "archive" }, { "\xB1.XB.D;1", "loose" } },
+    };
+    for (size_t i = 0; i < sizeof(refused) / sizeof(refused[0]); i++) {
+        char tag[40];
+        snprintf(tag, sizeof(tag), "non_ascii_refused_%u", (unsigned)i);
+        stage_data_files(test_dir, tag, refused[i], 2, roots, NK_ERROR_INVALID_ISO, host_root,
+                         sizeof(host_root), NULL);
+        assert(!nk_platform_dir_exists(host_root));
+    }
+
+    /* 85 such bytes fill a host's 255 characters. One more, or an archive whose ".d" folder no
+     * longer fits, is refused by name with nothing written; a name is never cut. */
+    char most[96], over[96], archive[96];
+    memset(most, 0xB1, 85);
+    memcpy(most + 85, ";1", 3);
+    memset(over, 0xB1, 86);
+    memcpy(over + 86, ";1", 3);
+    memset(archive, 0xB1, 84);   /* 252 stored characters and ".XB" are 255 */
+    memcpy(archive + 84, ".XB;1", 6);
+    StageDataFile longest = { most, "longest" };
+    stage_data_files(test_dir, "non_ascii_longest", &longest, 1, roots, NK_OK, host_root,
+                     sizeof(host_root), &planned);
+    size_t used = (size_t)snprintf(probe, sizeof(probe), "%s%cDATA%c", host_root, sep, sep);
+    for (size_t i = 0; i < 85; i++)
+        used += (size_t)snprintf(probe + used, sizeof(probe) - used, "%%B1");
+    assert(host_file_holds(probe, "longest"));
+    const char *const too_long[] = { over, archive };
+    for (size_t i = 0; i < 2; i++) {
+        StageDataFile pair[2] = { { "PLAIN.DAT;1", "plain" }, { too_long[i], "long" } };
+        snprintf(log_path, sizeof(log_path), "%s%cnon_ascii_long.log", test_dir, sep);
+        int saved = stage_stderr_begin(log_path);
+        stage_data_files(test_dir, "non_ascii_too_long", pair, 2, roots, NK_ERROR_INVALID_ISO,
+                         host_root, sizeof(host_root), NULL);
+        assert(stage_stderr_end(saved, log_path, "[STAGE_NAME_TOO_LONG] DATA/\\xB1\\xB1"));
+        assert(!nk_platform_dir_exists(host_root));
+    }
+
+    /* A path that is too long only because its name is escaped is measured before the first
+     * write, not met halfway. */
+    char deep_root[4000];
+    build_stage_data_iso_test(iso_path, &longest, 1);
+    snprintf(host_root, sizeof(host_root), "%s%cstage_deep", test_dir, sep);
+    used = (size_t)snprintf(deep_root, sizeof(deep_root), "%s", host_root);
+    while (used < 3850u) {
+        used += (size_t)snprintf(deep_root + used, sizeof(deep_root) - used, "%cdddddddddddddddd",
+                                 sep);
+    }
+    assert(nk_iso_extract_game(iso_path, deep_root, roots, 1, NULL, NULL) ==
+           NK_ERROR_PATH_TOO_LONG);
     assert(!nk_platform_dir_exists(host_root));
-
-    /* One such name alone: whether a host keeps it apart from its ASCII-named siblings is the
-     * host's rule, so it is refused too. */
-    StageDataFile single[2] = { { "CAF\xC3\x89.DAT;1", "AAAA" }, { "CAFE.DAT;1", "BBBB" } };
-    stage_data_files(test_dir, "non_ascii_single", single, 2, roots, NK_ERROR_INVALID_ISO,
-                     host_root, sizeof(host_root), NULL);
-    assert(!nk_platform_dir_exists(host_root));
-
-    /* Control: the same shape in ASCII stages both members. */
-    StageDataFile control[2] = { { "E1.DAT;1", "AAAA" }, { "E2.DAT;1", "BBBB" } };
-    stage_data_files(test_dir, "non_ascii_control", control, 2, roots, NK_OK, host_root,
-                     sizeof(host_root), NULL);
-    snprintf(probe, sizeof(probe), "%s%cDATA%cE1.DAT", host_root, sep, sep);
-    assert(host_file_holds(probe, "AAAA"));
-    snprintf(probe, sizeof(probe), "%s%cDATA%cE2.DAT", host_root, sep, sep);
-    assert(host_file_holds(probe, "BBBB"));
-    printf("[HOSTILE_TEST] ISO staging refuses member names outside ASCII by name.\n");
+    remove(iso_path);
+    printf("[HOSTILE_TEST] ISO staging stores names outside ASCII under their escaped names.\n");
 }
 
 /* #3422: the player unpacks a staged XB archive "FOO.XB" into the folder "FOO.XB.d" beside it.
@@ -4653,7 +4724,7 @@ int main(void) {
     test_iso_stage_refuses_the_extracted_folder(hostile_dir);
     test_iso_stage_deepest_folders_fit_a_small_stack(hostile_dir);
     test_iso_stage_collisions_by_content(hostile_dir);
-    test_iso_stage_refuses_non_ascii_names(hostile_dir);
+    test_iso_stage_escapes_non_ascii_names(hostile_dir);
     test_iso_stage_refuses_xb_folder_names(hostile_dir);
     test_iso_stage_never_replaces_an_existing_file(hostile_dir);
 #if defined(_WIN32) || defined(_WIN64)

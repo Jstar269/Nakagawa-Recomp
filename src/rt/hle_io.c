@@ -200,7 +200,7 @@ static uint32_t hle_io_raw_umd_read(uint32_t fd, uint32_t dst, uint32_t sectors)
 }
 
 #ifdef _WIN32
-static int data_loose_merge_dir(const char *key, SrVfsDirList *list, int *found_out) {
+static int data_loose_merge_host_dir(const char *key, SrVfsDirList *list, int *found_out) {
     if (found_out) *found_out = 0;
     if (!s_data_root_utf8 || !list) return -1;
     char *path = data_loose_path_alloc(s_data_root_utf8, key ? key : "");
@@ -251,12 +251,14 @@ static int data_loose_merge_dir(const char *key, SrVfsDirList *list, int *found_
                     if (child.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) {
                         result = -1;
                     } else {
+                        char disc[SR_VFS_HOST_NAME_CAP];
                         int is_dir = (child.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
                         uint64_t size = is_dir ? 0u : (((uint64_t)child.nFileSizeHigh << 32) |
                                                          child.nFileSizeLow);
                         if (!is_dir && size > UINT32_MAX) {
                             list->skipped++;
-                        } else if (!sr_vfs_dirlist_merge(list, name, is_dir, size)) {
+                        } else if (!sr_vfs_dirlist_merge(list, sr_vfs_disc_name_from_host(name, disc),
+                                                         is_dir, size)) {
                             result = -1;
                         }
                     }
@@ -274,7 +276,7 @@ static int data_loose_merge_dir(const char *key, SrVfsDirList *list, int *found_
     return result;
 }
 #else /* !_WIN32: the same merge over opendir/readdir -------------------------- */
-static int data_loose_merge_dir(const char *key, SrVfsDirList *list, int *found_out) {
+static int data_loose_merge_host_dir(const char *key, SrVfsDirList *list, int *found_out) {
     if (found_out) *found_out = 0;
     if (!s_data_root_utf8 || !list) return -1;
     char *path = data_loose_path_alloc(s_data_root_utf8, key ? key : "");
@@ -311,15 +313,17 @@ static int data_loose_merge_dir(const char *key, SrVfsDirList *list, int *found_
             if (!child) {
                 result = -1;
             } else {
+                char disc_buffer[SR_VFS_HOST_NAME_CAP];
+                const char *disc = sr_vfs_disc_name_from_host(entry->d_name, disc_buffer);
                 struct stat cst;
                 if (lstat(child, &cst) != 0 || S_ISLNK(cst.st_mode) ||
                     !(S_ISDIR(cst.st_mode) || S_ISREG(cst.st_mode))) {
                     result = -1;
                 } else if (S_ISDIR(cst.st_mode)) {
-                    if (!sr_vfs_dirlist_merge(list, entry->d_name, 1, 0u)) result = -1;
+                    if (!sr_vfs_dirlist_merge(list, disc, 1, 0u)) result = -1;
                 } else if ((uint64_t)cst.st_size > UINT32_MAX) {
                     list->skipped++;
-                } else if (!sr_vfs_dirlist_merge(list, entry->d_name, 0,
+                } else if (!sr_vfs_dirlist_merge(list, disc, 0,
                                                  (uint64_t)cst.st_size)) {
                     result = -1;
                 }
@@ -333,6 +337,21 @@ static int data_loose_merge_dir(const char *key, SrVfsDirList *list, int *found_
     return result;
 }
 #endif /* _WIN32 */
+
+/* Merge the loose folder the guest calls `key`, found as data_loose_file_open finds a file. */
+static int data_loose_merge_dir(const char *key, SrVfsDirList *list, int *found_out) {
+    if (!key) key = "";
+    char *stored = NULL;
+    int found = 0, result = 0;
+    int storable = sr_vfs_host_path_from_disc_alloc(key, &stored);
+    if (storable < 0) return -1;
+    if (storable) result = data_loose_merge_host_dir(stored, list, &found);
+    free(stored);
+    if (result == 0 && !found && sr_vfs_has_plain_host_spelling(key))
+        result = data_loose_merge_host_dir(key, list, &found);
+    if (found_out) *found_out = found;
+    return result;
+}
 
 /* A path on a device the game unassigned keeps its NO_SUCH_DEVICE (io_guest_path); the
  * handlers that answer one fixed code for every other unusable path answer that code. */

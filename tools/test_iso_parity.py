@@ -11,6 +11,7 @@ import hashlib
 import io
 import os
 from pathlib import Path
+import random
 import re
 import shutil
 import struct
@@ -690,6 +691,7 @@ class IsoParityTests(unittest.TestCase):
 #include <assert.h>
 #include "nk_iso.h"
 #include "../rt/prx_loader.h"
+#include "../rt/asset_index.h"
 #include "nk_library.h"
 #include "nk_title_manifest.h"
 #include "nk_launch.h"
@@ -723,6 +725,36 @@ static bool harness_file_read(void *context, uint64_t offset, void *dst, uint32_
 int main(int argc, char **argv) {
     if (argc < 2) return 1;
     const char *mode = argv[1];
+
+    if (strcmp(mode, "stage_names") == 0) {
+        /* stage_names, one disc name in hex on each line of standard input: its stored name, and
+         * the stored name turned back, in hex. */
+        char line[1024];
+        while (fgets(line, sizeof(line), stdin)) {
+            char name[512], host[SR_VFS_HOST_NAME_CAP], back[SR_VFS_HOST_NAME_CAP];
+            size_t length = 0;
+            unsigned value = 0;
+            while (sscanf(line + 2 * length, "%2x", &value) == 1) name[length++] = (char)value;
+            name[length] = '\\0';
+            if (!sr_vfs_host_name_from_disc(name, host)) {
+                printf("TOO_LONG\\n");
+                continue;
+            }
+            printf("%s:", host);
+            for (const char *c = sr_vfs_disc_name_from_host(host, back); *c; c++)
+                printf("%02x", (unsigned)(unsigned char)*c);
+            printf("\\n");
+        }
+        return 0;
+    }
+
+    if (strcmp(mode, "stage") == 0) {
+        /* stage <iso> <folder>: the player's own extraction of USRDIR/DATA. */
+        if (argc < 4) return 1;
+        const char *roots[] = { "DATA" };
+        printf("STAGE:%d\\n", (int)nk_iso_extract_game(argv[2], argv[3], roots, 1, NULL, NULL));
+        return 0;
+    }
 
     if (strcmp(mode, "elf_layout") == 0) {
         /* elf_layout <file> <module 0|1>: the shared PSP ELF32/MIPS layout rule. */
@@ -5432,6 +5464,107 @@ int main(int argc, char **argv) {
                 self.assertEqual(fields[1:], ["0", str(entry.lba), str(entry.size), "0"], name)
             else:
                 self.assertEqual(fields[1], "-1", name)
+
+    # Disc names and the names they are stored under (#3572). The runtime's own test,
+    # test_loose_names_outside_ascii in hle_thread_selftest.c, opens the same stored names.
+    STAGE_NAMES: ClassVar[dict[bytes, str]] = {
+        b"PLAIN.DAT": "PLAIN.DAT",
+        b"100%.DAT": "100%.DAT",
+        b"A%41.BIN": "A%41.BIN",
+        b"100%25.DAT": "100%25.DAT",
+        b"\xc3\x89.DAT": "%C3%89.DAT",      # E acute, NFC
+        b"\xc3\xa9.DAT": "%C3%A9.DAT",      # its small letter: one high byte differs
+        b"E\xcc\x81.DAT": "E%CC%81.DAT",    # E acute, NFD
+        b"\x83\x41.DAT": "%83%41.DAT",      # Shift-JIS katakana: the trail is a letter
+        b"\x83\x61.DAT": "%83%61.DAT",
+        b"\x95\x5c.DAT": "%95%5C.DAT",      # and here a backslash
+        b"%C3%89.DAT": "%25C3%2589.DAT",
+        b"%c3%a9.dat": "%25c3%25a9.dat",
+        b"%25C3%2589.DAT": "%2525C3%252589.DAT",
+        b"\xc3%41.DAT": "%C3%2541.DAT",
+    }
+
+    def _native_stage_names(self, names: list[bytes]) -> list[tuple[str, bytes] | None]:
+        """What the C rule stores each name under and turns that back into; None: too long."""
+        res = subprocess.run(
+            [str(self.exe_path), "stage_names"], input="".join(n.hex() + "\n" for n in names),
+            capture_output=True, text=True, encoding="ascii", errors="strict",
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        lines = res.stdout.splitlines()
+        self.assertEqual(len(lines), len(names))
+        found: list[tuple[str, bytes] | None] = []
+        for line in lines:
+            stored, _, back = line.rpartition(":")
+            found.append((stored, bytes.fromhex(back)) if line != "TOO_LONG" else None)
+        return found
+
+    def test_stored_names_are_the_same_in_python_and_c(self) -> None:
+        native = self._native_stage_names(list(self.STAGE_NAMES))
+        for (name, stored), answer in zip(self.STAGE_NAMES.items(), native):
+            with self.subTest(name=name):
+                self.assertEqual(iso_inspect.stage_host_name(name), stored)
+                self.assertEqual(iso_inspect.disc_name_from_stage(stored), name)
+                self.assertEqual(answer, (stored, name))
+
+        # Random names from the bytes the rule turns on, then the length limit on both sides.
+        rng = random.Random(3572)
+        alphabet = b"%%%22558348cCaA41\x83\x95\xc3\x41\x5c."
+        names = [bytes(rng.choices(alphabet, k=rng.randint(1, 12))) for _ in range(20000)]
+        names += [b"A" * 255, b"A" * 256, b"\xb1" * 85, b"\xb1" * 86, b"\xb1" * 84 + b"AAAA"]
+        for name, answer in zip(names, self._native_stage_names(names)):
+            stored = iso_inspect.stage_host_name(name)
+            if stored is None:
+                self.assertIsNone(answer, name)
+                continue
+            self.assertEqual(answer, (stored, name), name)
+            self.assertEqual(iso_inspect.disc_name_from_stage(stored), name)
+        self.assertEqual([iso_inspect.stage_host_name(name) is None for name in names[-5:]],
+                         [False, True, False, True, True])
+
+    def test_disc_with_names_outside_ascii_is_staged_under_the_stored_names(self) -> None:
+        def image(names: list[bytes]) -> Path:
+            """A disc whose USRDIR/DATA holds each name, the file's content its own name."""
+            def folder(own: int, parent: int, *records: bytes) -> list[bytes]:
+                return [_dir_record(b"\0", own, 2048, True), _dir_record(b"\1", parent, 2048, True),
+                        *records]
+            path = self.temp_dir / "names.iso"
+            _write_directory_image(path, 24 + len(names), {
+                17: folder(17, 17, _dir_record(b"PSP_GAME", 18, 2048, True)),
+                18: folder(18, 17, _dir_record(b"SYSDIR", 19, 2048, True),
+                           _dir_record(b"USRDIR", 21, 2048, True)),
+                19: folder(19, 18, _dir_record(b"EBOOT.BIN;1", 20, 5, False)),
+                21: folder(21, 18, _dir_record(b"DATA", 22, 2048, True)),
+                22: folder(22, 21, *(_dir_record(name + b";1", 23 + i, len(name), False)
+                                     for i, name in enumerate(names))),
+            })
+            with path.open("r+b") as stream:
+                stream.seek(16 * 2048)
+                pvd = bytearray(2048)
+                pvd[:7] = b"\x01CD001\x01"
+                pvd[156:190] = _dir_record(b"\0", 17, 2048, True)
+                stream.write(pvd)
+                for i, content in enumerate([b"EBOOT", *names]):
+                    stream.seek((20 if i == 0 else 22 + i) * 2048)
+                    stream.write(content)
+            return path
+
+        def stage(iso_path: Path, folder: Path) -> tuple[str, str]:
+            res = subprocess.run([str(self.exe_path), "stage", str(iso_path), str(folder)],
+                                 capture_output=True, text=True, encoding="utf-8", errors="strict")
+            self.assertEqual(res.returncode, 0, res.stderr)
+            return res.stdout.strip(), res.stderr
+
+        target = self.temp_dir / "staged"
+        self.assertEqual(stage(image(list(self.STAGE_NAMES)), target), ("STAGE:0", ""))
+        found = {path.name: path.read_bytes() for path in (target / "DATA").iterdir()}
+        self.assertEqual(found, {stored: name for name, stored in self.STAGE_NAMES.items()})
+
+        long_target = self.temp_dir / "too_long"
+        status, error = stage(image([b"PLAIN.DAT", b"\xb1" * 86]), long_target)
+        self.assertNotEqual(status, "STAGE:0")
+        self.assertIn("[STAGE_NAME_TOO_LONG] DATA/" + "\\xB1" * 86 + ": ", error)
+        self.assertFalse(long_target.exists())
 
     def test_reader_invalid_iso_fails_open(self) -> None:
         bad_iso = self.temp_dir / "bad.iso"
