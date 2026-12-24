@@ -418,7 +418,8 @@ void nk_ui_push_event(NkUi *ui, const NkUiEvent *event);
    that stops passing events on never hears it let go. Called between frames. */
 void nk_ui_drop_input(NkUi *ui);
 /* A pointer press activates nothing by itself: the release does, when it lands
-   on the control the press landed on. A host calls this when its screen changes,
+   on the control the press landed on and the pointer scrolled nothing between.
+   A press on a list a fling still moves only stops the list. A host calls this when its screen changes,
    so the rest of a click that began on the old screen activates nothing on the
    new one, even a control with the same id in the same place. */
 void nk_ui_cancel_press(NkUi *ui);
@@ -623,7 +624,8 @@ bool nk_ui_scroll_state(const NkUi *ui, NkUiId id, NkUiScrollState *out);
 bool nk_ui_element_rect(const NkUi *ui, NkUiId id, NkUiRect *out);
 bool nk_ui_scroll_in_motion(const NkUi *ui);
 /* The player moved scroll container id in this frame's nk_ui_begin: the wheel, the right
-   stick, a drag or the momentum a drag leaves. Clay pulling the container back inside
+   stick, a drag (a held pointer that has moved content more than 8 px since its press) or the
+   momentum a drag leaves. Clay pulling the container back inside
    content that became shorter, nk_ui_scroll_to and focus brought into view are not the
    player's scrolling. A screen that follows new content until the player scrolls away tells
    the two apart by it. */

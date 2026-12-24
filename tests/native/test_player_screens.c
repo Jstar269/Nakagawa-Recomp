@@ -15354,6 +15354,99 @@ static void test_build_log_following_is_the_players(void) {
     }
 }
 
+/* The pointer over the middle of the build card, `up` px above it, held or not. */
+static void build_card_pointer(NkUi *ui, float up, bool down) {
+    NkUiRect card;
+    NkUiEvent event;
+    CHECK(nk_ui_element_rect(ui, FLOW_ID_BUILD_CONTENT, &card), "the build output has a place");
+    memset(&event, 0, sizeof(event));
+    event.type = NK_UI_EV_POINTER;
+    event.x = card.x + card.w * 0.5f;
+    event.y = card.y + card.h * 0.5f - up;
+    event.down = down;
+    nk_ui_push_event(ui, &event);
+}
+
+/* #5908: with the button held on the output, at rest or with a few px of the hand's jitter
+   either way, the card follows each new line as before the press, and still does once it is let
+   go. A drag past the slop is the player's: the card stays where it put it. */
+static void test_build_log_follows_under_a_held_press(void) {
+    /* The card shows four lines; each new one is taller than the one it pushes out. */
+    static const char *const output[] = {
+        "[preflight] PASS: The game is in order.",
+        "[preflight] PASS: The build tools are ready.",
+        "[extract] PASS: The game's program files are ready, every module the title manifest "
+        "names was found on the disc, and each one matched the size and checksum it lists.",
+        "[compile] START: Compiling the translated code for this PC, which takes a few minutes "
+        "the first time a game is built and much less when only a few parts have changed.",
+        "[compile] FAIL: The compiler stopped on a part of the translated code, so the package "
+        "was not written; Copy details has the whole report to send with an issue. THIRD",
+        "[package] FAIL: A line that comes in while the button is held on the output is "
+        "followed as every line is, whole in view, as it was before the press. FOURTH",
+    };
+    static const float drags[] = {0.0f, 5.0f, -5.0f, -30.0f};
+    for (size_t i = 0; i < sizeof(drags) / sizeof(drags[0]); ++i) {
+        const bool dragged = drags[i] < -8.0f;
+        NkUiViewport vp = launcher_viewport(640, 480, 1.0f);
+        NkUiScale scale = nk_ui_scale_for_viewport(&vp);
+        NkUiTextBackend text = screen_test_text_backend();
+        NkUiConfig config = {.host = NK_UI_HOST_LAUNCHER, .text = &text};
+        PlayerUiBuildModel model = {0};
+        PlayerUiBuildScroll keep = {0.0f, false, false};
+        const NkUiDrawList *draw = NULL;
+        double clock_s = 0.0;
+        float followed;
+        char what[160];
+        text.measure = screen_test_wide_measure;
+        NkUi *ui = screen_ui_create(&config);
+        CHECK(ui != NULL, "create the held build log UI");
+        if (!ui) continue;
+        vp.text_size_pct = 150;
+        nk_ui_set_viewport(ui, &vp);
+        model.logical_width = scale.logical_w;
+        model.logical_height = scale.logical_h;
+        model.title_line = "Synthetic Showcase Scene (TEST00007)";
+        model.stage = 2;
+        model.fraction = -1.0f;
+        model.message = "Compiling the translated game for this PC.";
+        model.speed_line = "Build speed: Balanced. 6 parts at a time, as many as the free "
+                           "memory allows (14.2 GB free).";
+        model.queue_line = "Then 2 more games from the build queue.";
+        model.notice = "Building uses most of your PC's power for a few minutes, so other apps "
+                       "may feel slower until it finishes.";
+        model.scroll = &keep;
+        for (size_t k = 0; k < 4u; ++k) model.lines[k] = output[k];
+        model.line_count = 4u;
+        draw = build_frames(ui, &model, &clock_s);
+        followed = build_card_offset(ui);
+        CHECK(followed > 40.0f && build_text_whole(draw, FLOW_ID_LOG + 4u),
+              "the output scrolls and shows its newest line before the press");
+        build_card_pointer(ui, 0.0f, true);
+        (void)build_frame(ui, &model, &clock_s);
+        build_card_pointer(ui, drags[i], true);
+        for (int frame = 0; frame < 3; ++frame) (void)build_frame(ui, &model, &clock_s);
+        for (size_t line = 1u; line <= 2u; ++line) {
+            const float before = build_card_offset(ui);
+            for (size_t k = 0; k < 4u; ++k) model.lines[k] = output[line + k];
+            draw = build_frames(ui, &model, &clock_s);
+            snprintf(what, sizeof(what), "held and moved %.0f px, new line %zu %s (%.1f to %.1f)",
+                     (double)drags[i], line, dragged ? "leaves the card where the drag put it"
+                                                     : "is followed",
+                     (double)before, (double)build_card_offset(ui));
+            CHECK(dragged ? fabsf(build_card_offset(ui) - before) < 0.5f
+                          : build_card_offset(ui) > before + 0.5f &&
+                                build_text_whole(draw, FLOW_ID_LOG + 4u), what);
+        }
+        CHECK(keep.held == dragged, "only a drag past the slop stops following");
+        followed = build_card_offset(ui);
+        build_card_pointer(ui, drags[i], false);
+        draw = build_frames(ui, &model, &clock_s);
+        CHECK(keep.held == dragged && (dragged || fabsf(build_card_offset(ui) - followed) < 0.5f),
+              "letting go changes neither");
+        nk_ui_destroy(ui);
+    }
+}
+
 /* The review of 93d9ed634 (#4530 round 3): the newest line, a 2047-byte reason with no
    space to break at, is taller than the card. Page Down to the end of the card shows its end
    above the card's own controls, which the following rule did not count as showing it, so
@@ -22197,6 +22290,7 @@ int main(int argc, char **argv) {
         test_build_cancel_visible(pad != 0, false);
     }
     test_build_log_following_is_the_players();
+    test_build_log_follows_under_a_held_press();
     test_build_log_follows_again_at_the_end();
     test_build_bar_shows_compiled_parts();
     test_up_shows_the_top_of_the_page();

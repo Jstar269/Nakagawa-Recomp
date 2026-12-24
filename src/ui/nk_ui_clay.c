@@ -71,6 +71,13 @@ typedef struct {
     } starts[NK_UI_SCROLL_MAX];
     size_t start_count;
     bool transitioning;         /* a transition ran in the last layout */
+    /* The held pointer's drag: the scroll container it moves (a Clay element id, 0 for none),
+       the pointer's y when that container last followed it, how far its content has moved with
+       the pointer since the press, and whether that ever went past NK_UI_CLAY_DRAG_SLOP. */
+    uint32_t drag_id;
+    float drag_y;
+    float drag_moved;
+    bool dragged;
     /* The text styles of the runs since the measure cache was last emptied:
        a run's Clay fontId is its style's index here. */
     NkUiClayTextStyle text_styles[NK_UI_CLAY_TEXT_STYLE_MAX];
@@ -89,6 +96,9 @@ static bool nk_ui_clay_ease(Clay_TransitionCallbackArguments arguments) {
 
 /* Clay moves a scroll container 10 px per unit of wheel delta. */
 #define NK_UI_CLAY_WHEEL_UNIT 10.0f
+/* A press that has moved content by no more than this, in logical px, is still a click: a
+   hand is never quite still. */
+#define NK_UI_CLAY_DRAG_SLOP 8.0f
 
 static Clay_ElementId nk_ui_clay_container_id(NkUiId id) {
     return Clay_GetElementIdWithIndex(CLAY_STRING("nk_ui.container"), id);
@@ -836,6 +846,119 @@ bool nk_ui_clay_text_styled(void *opaque_clay, NkUiId id, const char *text, size
     return true;
 }
 
+/* The scroll data Clay keeps for element id in the current context, or NULL. */
+static Clay__ScrollContainerDataInternal *nk_ui_clay_scroll_data(uint32_t id) {
+    Clay__ScrollContainerDataInternalArray *all =
+        &Clay_GetCurrentContext()->scrollContainerDatas;
+    int32_t i;
+    for (i = 0; id != 0u && i < all->length; ++i) {
+        if (all->internalArray[i].elementId == id && all->internalArray[i].layoutElement != NULL) {
+            return &all->internalArray[i];
+        }
+    }
+    return NULL;
+}
+
+/* The scroll container Clay's wheel and drag go to in the current context: the innermost one
+   under the pointer. NULL for none. */
+static Clay__ScrollContainerDataInternal *nk_ui_clay_scroll_target(void) {
+    Clay_ElementIdArray over = Clay_GetPointerOverIds();
+    Clay__ScrollContainerDataInternal *data = NULL;
+    int32_t i;
+    for (i = over.length - 1; i >= 0 && data == NULL; --i) {
+        data = nk_ui_clay_scroll_data(over.internalArray[i].id);
+    }
+    return data;
+}
+
+/* y as Clay clamps a scroll position: inside the last layout's content. */
+static float nk_ui_clay_scroll_clamp(const Clay__ScrollContainerDataInternal *data, float y) {
+    const float room = data->contentSize.height - data->layoutElement->dimensions.height;
+    return fminf(0.0f, fmaxf(y, room > 0.0f ? -room : 0.0f));
+}
+
+/* Clay puts a dragged container where the drag began plus the pointer's travel. When something
+   else has moved it since it last followed the pointer (nk_ui_clay_scroll_to), or content that
+   grew leaves room for travel past the old end, the drag goes on from where the container is:
+   else the next update would take that move back, or scroll on with the pointer at rest. */
+static void nk_ui_clay_keep_drag(const NkUiClay *clay) {
+    Clay__ScrollContainerDataInternal *data = nk_ui_clay_scroll_data(clay->drag_id);
+    if (data != NULL && data->openThisFrame && data->pointerScrollActive) {
+        const float at = data->scrollOrigin.y + clay->drag_y - data->pointerOrigin.y;
+        if (fabsf(nk_ui_clay_scroll_clamp(data, at) - data->scrollPosition.y) > 0.01f) {
+            data->scrollOrigin.y = data->scrollPosition.y;
+            data->pointerOrigin.y = clay->drag_y;
+            data->momentumTime = 0.0f;
+        }
+    }
+}
+
+/* The pointer, already at the press (nk_ui_clay_set_pointer), went down: starts measuring its
+   drag, and stops every container under it that a fling still moves. Returns whether one was
+   moving: that press only stops it. One whose momentum has run into its end is at rest. */
+bool nk_ui_clay_press(void *opaque_clay) {
+    NkUiClay *clay = (NkUiClay *)opaque_clay;
+    Clay_Context *restore;
+    Clay_ElementIdArray over;
+    Clay__ScrollContainerDataInternal *data;
+    bool stopped = false;
+    int32_t i;
+    if (clay == NULL || clay->context == NULL || clay->frame_open) {
+        return false;
+    }
+    restore = Clay_GetCurrentContext();
+    Clay_SetCurrentContext(clay->context);
+    over = Clay_GetPointerOverIds();
+    for (i = 0; i < over.length; ++i) {
+        data = nk_ui_clay_scroll_data(over.internalArray[i].id);
+        if (data != NULL && data->scrollMomentum.y != 0.0f) {
+            const float next = data->scrollPosition.y + data->scrollMomentum.y;
+            if (nk_ui_clay_scroll_clamp(data, next) != data->scrollPosition.y) stopped = true;
+            data->scrollMomentum.y = 0.0f;
+        }
+    }
+    data = nk_ui_clay_scroll_target();
+    clay->drag_id = data != NULL ? data->elementId : 0u;
+    clay->drag_y = clay->context->pointerInfo.position.y;
+    clay->drag_moved = 0.0f;
+    clay->dragged = false;
+    if (data != NULL && data->pointerScrollActive) {
+        /* Let go and pressed again between two updates: Clay still holds the last drag. */
+        data->scrollOrigin.y = data->scrollPosition.y;
+        data->pointerOrigin.y = clay->drag_y;
+        data->momentumTime = 0.0f;
+    }
+    Clay_SetCurrentContext(restore);
+    return stopped;
+}
+
+/* Whether the held pointer has scrolled something since its press, by more than
+   NK_UI_CLAY_DRAG_SLOP. Counts what the next update would scroll for where the pointer is now,
+   so a quick flick between two frames is a drag as it is over several. */
+bool nk_ui_clay_dragged(void *opaque_clay) {
+    NkUiClay *clay = (NkUiClay *)opaque_clay;
+    Clay_Context *restore;
+    Clay__ScrollContainerDataInternal *data;
+    if (clay == NULL || clay->context == NULL || clay->frame_open || clay->dragged) {
+        return clay != NULL && clay->dragged;
+    }
+    restore = Clay_GetCurrentContext();
+    Clay_SetCurrentContext(clay->context);
+    nk_ui_clay_keep_drag(clay);
+    data = nk_ui_clay_scroll_target();
+    if (data != NULL && data->elementId == clay->drag_id) {
+        const float y = clay->context->pointerInfo.position.y;
+        const float to = data->pointerScrollActive
+            ? data->scrollOrigin.y + y - data->pointerOrigin.y
+            : data->scrollPosition.y + y - clay->drag_y;
+        const float moves = nk_ui_clay_scroll_clamp(data, to) -
+                            nk_ui_clay_scroll_clamp(data, data->scrollPosition.y);
+        clay->dragged = fabsf(clay->drag_moved + moves) > NK_UI_CLAY_DRAG_SLOP;
+    }
+    Clay_SetCurrentContext(restore);
+    return clay->dragged;
+}
+
 /* Tells Clay where the pointer is, between frames, as its lifecycle asks:
    Clay finds the elements under it in the last layout, inside their clip
    containers. down is whether the primary button is held now. */
@@ -976,14 +1099,17 @@ bool nk_ui_clay_debug(void *opaque_clay) {
    the container in ids that moved most has moved. by_player, when not NULL, gets
    for each container in ids how far the wheel, a drag or its momentum moved it:
    Clay also pulls a container back inside content that has become shorter, and
-   that pull is not counted there. */
+   that pull is not counted there, nor is a held pointer's travel until it is a
+   drag (nk_ui_clay_dragged). */
 float nk_ui_clay_update_scroll(void *opaque_clay, const NkUiId *ids, size_t count,
                                float wheel_px, float delta_s, float *by_player) {
     NkUiClay *clay = (NkUiClay *)opaque_clay;
     Clay_Context *restore;
     float before[NK_UI_SCROLL_MAX];
     float inside[NK_UI_SCROLL_MAX];
+    bool follows[NK_UI_SCROLL_MAX];     /* the held pointer already drags it */
     float moved = 0.0f;
+    bool held;
     size_t i;
     if (by_player != NULL) {
         for (i = 0; ids != NULL && i < count && i < NK_UI_SCROLL_MAX; ++i) by_player[i] = 0.0f;
@@ -994,8 +1120,14 @@ float nk_ui_clay_update_scroll(void *opaque_clay, const NkUiId *ids, size_t coun
     }
     restore = Clay_GetCurrentContext();
     Clay_SetCurrentContext(clay->context);
+    nk_ui_clay_keep_drag(clay);
+    held = clay->context->pointerInfo.state == CLAY_POINTER_DATA_PRESSED ||
+           clay->context->pointerInfo.state == CLAY_POINTER_DATA_PRESSED_THIS_FRAME;
     for (i = 0; i < count; ++i) {
+        const Clay__ScrollContainerDataInternal *drag =
+            nk_ui_clay_scroll_data(nk_ui_clay_container_id(ids[i]).id);
         Clay_ScrollContainerData data = Clay_GetScrollContainerData(nk_ui_clay_container_id(ids[i]));
+        follows[i] = held && drag != NULL && drag->pointerScrollActive;
         before[i] = data.found ? data.scrollPosition->y : 0.0f;
         /* Where Clay's own clamp to the last layout's content puts it (as
            Clay_UpdateScrollContainers clamps): the start for the player's part. */
@@ -1009,12 +1141,25 @@ float nk_ui_clay_update_scroll(void *opaque_clay, const NkUiId *ids, size_t coun
     }
     Clay_UpdateScrollContainers(true, (Clay_Vector2){0.0f, wheel_px / NK_UI_CLAY_WHEEL_UNIT},
                                 delta_s);
+    if (held) {
+        const Clay__ScrollContainerDataInternal *target = nk_ui_clay_scroll_target();
+        for (i = 0; i < count; ++i) {
+            const Clay__ScrollContainerDataInternal *drag =
+                nk_ui_clay_scroll_data(nk_ui_clay_container_id(ids[i]).id);
+            if (follows[i] && drag != NULL) clay->drag_moved += drag->scrollPosition.y - inside[i];
+        }
+        if (fabsf(clay->drag_moved) > NK_UI_CLAY_DRAG_SLOP) clay->dragged = true;
+        if (target != NULL) {
+            clay->drag_id = target->elementId;
+            clay->drag_y = clay->context->pointerInfo.position.y;
+        }
+    }
     for (i = 0; i < count; ++i) {
         Clay_ScrollContainerData data = Clay_GetScrollContainerData(nk_ui_clay_container_id(ids[i]));
         if (data.found && fabsf(data.scrollPosition->y - before[i]) > moved) {
             moved = fabsf(data.scrollPosition->y - before[i]);
         }
-        if (data.found && by_player != NULL) {
+        if (data.found && by_player != NULL && (!follows[i] || clay->dragged)) {
             by_player[i] = fabsf(data.scrollPosition->y - inside[i]);
         }
     }

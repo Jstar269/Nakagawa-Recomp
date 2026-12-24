@@ -1280,6 +1280,32 @@ static int test_click_needs_press_and_release_on_one_control(void) {
         activated = draw_button_pair(ui, 10u, 0u);
     }
     CHECK(activated == 0u, "a release away from the pressed button activates nothing");
+
+    /* #5908: a hand that slides on the button while it is down still clicks, and so does one
+       that slides off it and back: nothing here can scroll, so this is no drag. */
+    {
+        static const float slides[] = {20.0f, 300.0f};
+        size_t slide;
+        for (slide = 0u; slide < sizeof(slides) / sizeof(slides[0]); ++slide) {
+            int clicks = 0;
+            push_pointer(ui, 10.0f, 10.0f, true);
+            (void)draw_button_pair(ui, 10u, 0u);
+            push_pointer(ui, slides[slide], 10.0f, true);
+            CHECK(draw_button_pair(ui, 10u, 0u) == 0u, "a slide alone activates nothing");
+            CHECK(nk_ui_pressed(ui, 10u) == (slides[slide] < 100.0f),
+                  "the button looks pressed while the pointer is on it");
+            push_pointer(ui, 20.0f, 10.0f, true);
+            (void)draw_button_pair(ui, 10u, 0u);
+            CHECK(nk_ui_pressed(ui, 10u), "and again once it is back");
+            push_pointer(ui, 20.0f, 10.0f, false);
+            for (frame = 0; frame < 3; ++frame) {
+                activated = draw_button_pair(ui, 10u, 0u);
+                CHECK(activated == 0u || activated == 10u, "only the pressed button acts");
+                clicks += activated == 10u;
+            }
+            CHECK(clicks == 1, "a press that slid and came up on its button clicks once");
+        }
+    }
     nk_ui_destroy(ui);
     return 1;
 }
@@ -1750,13 +1776,15 @@ static int test_scroll_container(void) {
     CHECK(scroll_offset(ui) == 264.0f - NK_UI_FOCUS_RING_OUTSET,
           "row 46, in view but its ring cut at the top, scrolls just enough to show the ring");
 
-    /* A drag: held on row 47 and moved up 70 px, the list follows the pointer
-       and the release on the same row is no click. */
+    /* A drag: held on row 47 and moved up 70 px, the list follows the pointer from where
+       the press's focus ring brought it, and the release on the same row is no click. */
     push_pointer(ui, 50.0f, 80.0f, true);
     (void)draw_scroll_list(ui, NULL);
+    CHECK(scroll_offset(ui) == 252.0f + NK_UI_FOCUS_RING_OUTSET,
+          "the press brings row 47's ring into view");
     push_pointer(ui, 50.0f, 10.0f, true);
     activated = draw_scroll_list(ui, NULL);
-    CHECK(scroll_offset(ui) == 264.0f - NK_UI_FOCUS_RING_OUTSET + 70.0f,
+    CHECK(scroll_offset(ui) == 252.0f + NK_UI_FOCUS_RING_OUTSET + 70.0f,
           "a drag scrolls the list with the pointer");
     push_pointer(ui, 50.0f, 10.0f, false);
     for (frame = 0; frame < 2 && activated == 0u; ++frame) activated = draw_scroll_list(ui, NULL);
@@ -1997,6 +2025,165 @@ static int test_held_click_is_not_a_drag(void) {
     for (frame = 0; frame < 3 && activated == 0u; ++frame) activated = draw_scroll_list(ui, NULL);
     CHECK(activated == 0u, "a pointer that went past the slop while held was a drag, no click");
     nk_ui_destroy(ui);
+    return 1;
+}
+
+/* One frame of the scroll list 1/60 s after the last; counts what it activates. */
+static NkUiId glide_frame(NkUi *ui, int *clicks) {
+    NkUiId activated;
+    g_scroll_now += 1.0 / 60.0;
+    activated = draw_scroll_list(ui, NULL);
+    if (activated != 0u) ++*clicks;
+    return activated;
+}
+
+/* Presses at (x, y), slides to (to_x, to_y), lets go, and returns the clicks that made. */
+static int slide_clicks(NkUi *ui, float x, float y, float to_x, float to_y) {
+    int clicks = 0;
+    int frame;
+    push_pointer(ui, x, y, true);
+    (void)glide_frame(ui, &clicks);
+    push_pointer(ui, to_x, to_y, true);
+    (void)glide_frame(ui, &clicks);
+    push_pointer(ui, to_x, to_y, false);
+    for (frame = 0; frame < 3; ++frame) (void)glide_frame(ui, &clicks);
+    return clicks;
+}
+
+/* #5908: in a list that scrolls, a press is a drag only when the pointer scrolled something.
+   A slide across it, or a pull on a list already at that end, moves nothing and clicks; so
+   does a press under which the list moved by itself, and the drag goes on from there. */
+static int test_only_a_press_that_scrolled_is_a_drag(void) {
+    NkUiTextBackend fixed = nk_ui_text_fixed();
+    NkUiConfig config;
+    NkUi *ui;
+    int clicks = 0;
+    int frame;
+    memset(&config, 0, sizeof(config));
+    config.host = NK_UI_HOST_LAUNCHER;
+    config.text = &fixed;
+    ui = nk_ui_create(&config);
+    CHECK(ui != NULL, "create slide context");
+    set_test_window(ui);
+    for (frame = 0; frame < 3; ++frame) (void)glide_frame(ui, &clicks);
+    CHECK(slide_clicks(ui, 50.0f, 20.0f, 62.0f, 20.0f) == 1 && scroll_offset(ui) == 0.0f,
+          "a slide across a row scrolls nothing and clicks once");
+    CHECK(slide_clicks(ui, 50.0f, 20.0f, 50.0f, 32.0f) == 1 && scroll_offset(ui) == 0.0f,
+          "a pull down on a list at its top scrolls nothing and clicks once");
+    CHECK(slide_clicks(ui, 50.0f, 32.0f, 50.0f, 20.0f) == 0 && scroll_offset(ui) > 11.5f,
+          "a pull up scrolls the list, which is no click");
+
+    /* The whole flick between two frames: the list had no frame to move in. */
+    nk_ui_scroll_to(ui, 30u, 88.0f);
+    for (frame = 0; frame < 200; ++frame) (void)glide_frame(ui, &clicks);
+    nk_ui_scroll_to(ui, 30u, 88.0f);
+    (void)glide_frame(ui, &clicks);
+    clicks = 0;
+    push_pointer(ui, 50.0f, 40.0f, true);
+    (void)glide_frame(ui, &clicks);
+    push_pointer(ui, 50.0f, 10.0f, true);
+    push_pointer(ui, 50.0f, 10.0f, false);
+    for (frame = 0; frame < 3; ++frame) (void)glide_frame(ui, &clicks);
+    CHECK(clicks == 0, "a flick between two frames is no click");
+
+    /* The list moves 10 px by itself under a held press (row 42, 88 to 132 px down). */
+    nk_ui_scroll_to(ui, 30u, 88.0f);
+    (void)glide_frame(ui, &clicks);
+    push_pointer(ui, 50.0f, 30.0f, true);
+    (void)glide_frame(ui, &clicks);
+    nk_ui_scroll_to(ui, 30u, 78.0f);
+    for (frame = 0; frame < 3; ++frame) (void)glide_frame(ui, &clicks);
+    CHECK(scroll_offset(ui) == 78.0f && !nk_ui_scrolled_by_player(ui, 30u),
+          "a held pointer at rest leaves the list where the page put it");
+    push_pointer(ui, 50.0f, 33.0f, true);
+    (void)glide_frame(ui, &clicks);
+    CHECK(scroll_offset(ui) == 75.0f && !nk_ui_scrolled_by_player(ui, 30u),
+          "the pointer's next 3 px move it from there, too little to be the player's scrolling");
+    push_pointer(ui, 50.0f, 33.0f, false);
+    for (frame = 0; frame < 3; ++frame) (void)glide_frame(ui, &clicks);
+    CHECK(clicks == 1, "a press the list moved under by itself still clicks, once");
+    push_pointer(ui, 50.0f, 60.0f, true);
+    (void)glide_frame(ui, &clicks);
+    push_pointer(ui, 50.0f, 48.0f, true);
+    (void)glide_frame(ui, &clicks);
+    CHECK(nk_ui_scrolled_by_player(ui, 30u), "a drag past the slop is the player's scrolling");
+    nk_ui_destroy(ui);
+    return 1;
+}
+
+/* Flicks the scroll list up by `step` px a frame and lets go. */
+static void fling_scroll_list(NkUi *ui, float step, int *clicks) {
+    int frame;
+    push_pointer(ui, 50.0f, 95.0f, true);
+    (void)glide_frame(ui, clicks);
+    for (frame = 1; frame <= 3; ++frame) {
+        push_pointer(ui, 50.0f, 95.0f - step * (float)frame, true);
+        (void)glide_frame(ui, clicks);
+    }
+    push_pointer(ui, 50.0f, 95.0f - step * 3.0f, false);
+    (void)glide_frame(ui, clicks);
+}
+
+/* #5908: a tap on a list that still glides only stops it, lifted at once or later. A press
+   beside the list acts and leaves it gliding, and so does one on a list that has come to rest
+   at its end. */
+static int test_press_during_a_glide_only_stops_it(void) {
+    NkUiTextBackend fixed = nk_ui_text_fixed();
+    NkUiConfig config;
+    int held;
+    memset(&config, 0, sizeof(config));
+    config.host = NK_UI_HOST_LAUNCHER;
+    config.text = &fixed;
+    for (held = 0; held < 2; ++held) {
+        NkUi *ui = nk_ui_create(&config);
+        NkUiId focused;
+        float at;
+        int clicks = 0;
+        int frame;
+        CHECK(ui != NULL, "create glide context");
+        set_test_window(ui);
+        for (frame = 0; frame < 3; ++frame) (void)glide_frame(ui, &clicks);
+        fling_scroll_list(ui, 20.0f, &clicks);
+        CHECK(clicks == 0 && nk_ui_scroll_in_motion(ui), "a flick leaves the list gliding");
+        focused = nk_ui_focused(ui);
+        at = scroll_offset(ui);
+        push_pointer(ui, 50.0f, 50.0f, true);
+        if (held) (void)glide_frame(ui, &clicks);
+        CHECK(!nk_ui_pressed(ui, nk_ui_focused(ui)), "the press shows on no control");
+        push_pointer(ui, 50.0f, 50.0f, false);
+        for (frame = 0; frame < 3; ++frame) (void)glide_frame(ui, &clicks);
+        CHECK(clicks == 0 && nk_ui_focused(ui) == focused, "a tap on a gliding list presses nothing");
+        CHECK(scroll_offset(ui) == at && !nk_ui_scroll_in_motion(ui), "and stops it where it was");
+        CHECK(slide_clicks(ui, 50.0f, 50.0f, 50.0f, 50.0f) == 1, "the next tap clicks");
+
+        /* A list flung into its end is at rest there. */
+        nk_ui_scroll_to(ui, 30u, 250.0f);
+        (void)glide_frame(ui, &clicks);
+        fling_scroll_list(ui, 28.0f, &clicks);
+        for (frame = 0; frame < 3; ++frame) (void)glide_frame(ui, &clicks);
+        CHECK(scroll_offset(ui) == 340.0f && !nk_ui_scroll_in_motion(ui), "the list is at its end");
+        CHECK(slide_clicks(ui, 50.0f, 50.0f, 50.0f, 50.0f) == 1, "a tap there clicks at once");
+
+        /* The card's button floats beside the list, which glides on under its press. */
+        {
+            NkUiRect card;
+            nk_ui_scroll_to(ui, 30u, 0.0f);
+            (void)glide_frame(ui, &clicks);
+            fling_scroll_list(ui, 20.0f, &clicks);
+            g_scroll_card = true;
+            for (frame = 0; frame < 2; ++frame) (void)glide_frame(ui, &clicks);
+            CHECK(nk_ui_element_rect(ui, 71u, &card) && card.x > 200.0f &&
+                  nk_ui_scroll_in_motion(ui), "the card's button is beside the gliding list");
+            clicks = 0;
+            push_pointer(ui, card.x + 4.0f, card.y + 4.0f, true);
+            (void)glide_frame(ui, &clicks);
+            push_pointer(ui, card.x + 4.0f, card.y + 4.0f, false);
+            CHECK(glide_frame(ui, &clicks) == 71u, "a press beside a gliding list acts");
+            CHECK(nk_ui_scroll_in_motion(ui), "and the list glides on");
+            g_scroll_card = false;
+        }
+        nk_ui_destroy(ui);
+    }
     return 1;
 }
 
@@ -4073,6 +4260,8 @@ int main(int argc, char **argv) {
         !test_pointer_respects_clip() || !test_scroll_container() || !test_right_stick_scrolls() ||
         !test_right_stick_picks_its_container() ||
         !test_held_click_is_not_a_drag() ||
+        !test_only_a_press_that_scrolled_is_a_drag() ||
+        !test_press_during_a_glide_only_stops_it() ||
         !test_draw_clips_nest() || !test_draw_text_runs_reused() ||
         !test_modal_card_floats() || !test_dialog_draws_over_page_scroll_bar() ||
         !test_focus_ring_floats() ||
