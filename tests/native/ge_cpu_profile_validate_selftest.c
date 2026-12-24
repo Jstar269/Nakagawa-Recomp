@@ -1137,6 +1137,46 @@ static void test_ge_zbuf_installed_span(void) {
            "the adopted depth layout did not publish the linear depth data");
 }
 
+/* ge.c loads and writes back a depth surface in runs of up to 32 pixels (ge_zbuf_copy_row). Every pixel
+ * must still be the word at its own address under the XOR, also where a row or the surface starts
+ * inside a 64-byte block and where the stride is no multiple of 32, and no other byte may change. */
+static void test_ge_zbuf_row_runs(void) {
+    const char *scenario = "zbuf_row_runs";
+    static const struct { uint32_t base, stride; } surfaces[] = {
+        { 0x04060000u, 512u }, { 0x04060010u, 512u }, { 0x04060030u, 500u }, { 0x04060020u, 33u }, { 0x04062000u, 1u },
+    };
+    static const uint16_t seed_depth[272u * 512u];
+    static uint8_t want[0x48000u];
+    const uint32_t lo = 0x04060000u;
+    for (unsigned i = 0; i < sizeof surfaces / sizeof surfaces[0]; i++) {
+        const uint32_t base = surfaces[i].base, stride = surfaces[i].stride;
+        const GeState seed = { .zbp = base, .zbw = stride };
+        ge_replay_restore(&seed, seed_depth);
+        uint32_t word = 0x9E3779B9u;
+        for (uint32_t a = 0; a < sizeof want; a++) {
+            word = word * 1664525u + 1013904223u;
+            want[a] = (uint8_t)(word >> 24);
+        }
+        memcpy(SR_HOST(lo), want, sizeof want);
+        uint16_t *depth = ge_zbuf_ptr();
+        expect(depth != NULL, scenario, "the surface was refused");
+        if (!depth) return;
+        uint32_t wrong = 0;
+        for (uint32_t p = 0; p < stride * 272u; p++) {
+            const uint32_t at = ((base + 2u * p) ^ 0x2040u) - lo;
+            uint16_t value;
+            memcpy(&value, want + at, sizeof value);
+            wrong += depth[p] != value;
+            depth[p] = value = (uint16_t)(p * 40503u + i);
+            memcpy(want + at, &value, sizeof value);
+        }
+        expect(wrong == 0u, scenario, "a pixel was not loaded from its own address");
+        ge_zbuf_note_external_write();
+        expect(ge_zbuf_materialize_current() && memcmp(SR_HOST(lo), want, sizeof want) == 0, scenario,
+               "the write-back did not put each pixel at its own address, or changed another byte");
+    }
+}
+
 /* Immediate-mode vertices arrive as VSCX/VSCY/VSCZ/VTCS/VTCT/VTCQ/VCV/VFC/VSCV
  * register writes followed by a VAP submit. VAP bit 10:8 names PRIM type 0-6,
  * or 7 to continue the previous stream; bits 23:11 carry the primitive flags
@@ -6363,6 +6403,7 @@ int main(int argc, char **argv) {
     test_ge_list_window_backend();
     test_ge_vertex_cache_benchmark();
     test_ge_zbuf_installed_span();
+    test_ge_zbuf_row_runs();
     test_ge_rgb_only_clear();
     test_ge_rgb_clear_twin();
     test_ge_specular_skip();

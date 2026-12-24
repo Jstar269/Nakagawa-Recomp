@@ -597,13 +597,14 @@ colour targets), the read takes whichever of the two buffers was written last. E
 target's image takes the next value of one count (`cseq`), a batch that writes depth stamps its
 depth buffer with its own (`zseq`), and queued batches are submitted first. Depth written after the
 target last changed makes it a depth read: it commits what a CPU read would (the targets' drawn
-pixels in the span, then the whole depth buffer) and decodes guest VRAM at 1x, through the depth
+pixels in the span, then the rows of depth drawn there) and decodes guest VRAM at 1x, through the depth
 buffer's own address or the 0x04200000 linear view alike (`rtt-depth-alias`). Otherwise the
 target's colour is the newer content and the rules above apply, so a title that leaves its depth
 address on a colour buffer it draws (and writes no depth there) keeps the direct bind
 (`rtt-depth-alias` draws the colour target over the depth buffer's rows and reads it again). The
-choice is per buffer, not per pixel: a depth buffer some batch wrote after the colour target
-changed is read whole, rows that batch did not reach included, as a CPU read of it is; and a
+choice is per buffer, not per pixel: of a depth buffer some batch wrote after the colour target
+changed, every row drawn since it was last written back is taken over the target's pixels, as a CPU
+read of it does (#3322); and a
 colour target that changed after the depth was written is bound whole, its rows where depth was
 written later than its last draw there included (those rows show the target's colour where the
 PSP's VRAM holds depth).

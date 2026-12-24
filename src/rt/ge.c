@@ -1238,6 +1238,21 @@ static uint32_t ge_zbuf_guest_address(uint32_t x, uint32_t y,
     return (base + linear) ^ 0x2040u;
 }
 
+/* Copy row y between s_zbuf and guest VRAM. The XOR changes nothing inside an aligned 64-byte block, so
+ * the pixels that start in one lie side by side: a row goes in runs of up to 32, not pixel by pixel. */
+static int ge_zbuf_copy_row(uint32_t y, uint32_t base, uint32_t stride, int to_guest) {
+    uint16_t *row = s_zbuf + y * stride;
+    for (uint32_t x = 0, run; x < stride; x += run) {
+        const uint32_t addr = ge_zbuf_guest_address(x, y, base, stride);
+        run = (65u - (addr & 63u)) / 2u;
+        if (run > stride - x) run = stride - x;
+        if (!sr_inrange_n(addr, run * 2u)) return 0;
+        if (to_guest) memcpy(SR_HOST_LINEAR(addr), row + x, run * 2u);
+        else memcpy(row + x, SR_HOST_LINEAR(addr), run * 2u);
+    }
+    return 1;
+}
+
 static int ge_zbuf_range_overlaps(uint32_t addr, uint32_t width) {
     if (!s_zbuf_guest_valid || width == 0u) return 0;
     const uint64_t access_end = (uint64_t)addr + width;
@@ -1246,16 +1261,8 @@ static int ge_zbuf_range_overlaps(uint32_t addr, uint32_t width) {
 
 int ge_zbuf_materialize_current(void) {
     if (!s_zbuf_guest_valid || !s_zbuf_guest_dirty) return 1;
-    for (uint32_t y = 0; y < 272u; y++) {
-        uint32_t row = y * s_zbuf_guest_stride;
-        for (uint32_t x = 0; x < s_zbuf_guest_stride; x++) {
-            uint32_t addr = ge_zbuf_guest_address(x, y,
-                                                   s_zbuf_guest_base,
-                                                   s_zbuf_guest_stride);
-            if (!sr_inrange_n(addr, 2u)) return 0;
-            memcpy(SR_HOST_LINEAR(addr), &s_zbuf[row + x], sizeof s_zbuf[row + x]);
-        }
-    }
+    for (uint32_t y = 0; y < 272u; y++)
+        if (!ge_zbuf_copy_row(y, s_zbuf_guest_base, s_zbuf_guest_stride, 1)) return 0;
     s_zbuf_guest_dirty = 0;
     return 1;
 }
@@ -1286,11 +1293,7 @@ int ge_zbuf_prepare_current(void) {
         }
         for (uint32_t y = 0; y < 272u; y++) {
             uint32_t row = y * stride;
-            for (uint32_t x = 0; x < stride; x++) {
-                uint32_t addr = ge_zbuf_guest_address(x, y, base, stride);
-                if (!sr_inrange_n(addr, 2u)) return 0;
-                memcpy(&s_zbuf[row + x], SR_HOST_LINEAR(addr), sizeof s_zbuf[row + x]);
-            }
+            if (!ge_zbuf_copy_row(y, base, stride, 0)) return 0;
             if (stride < 512u)
                 memset(s_zbuf + row + stride, 0,
                        (size_t)(512u - stride) * sizeof s_zbuf[0]);
