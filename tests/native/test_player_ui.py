@@ -4512,6 +4512,25 @@ class NativePlayerUiTests(unittest.TestCase):
                 self.assertEqual(self.last_frame(run)["view"], view, run["stderr"])
                 self.assertFalse(any("Copying the picked file" in text for text in texts[-1:]))
 
+    def test_fonts_picked_during_a_disc_copy_come_after_it(self) -> None:
+        """#5923: the disc's copy goes on while the PSP fonts page is open, so fonts picked there
+        wait for it. The page says so, and they are imported before the disc's card is seen.
+        Failing before: opening Settings ended the disc's copy."""
+        font = ROOT / "build" / "synthetic-picked-font" / "ltn0.pgf"
+        run, texts = self.slow_document_run(
+            "KEY_O", "WAIT_MS=100", f"PICK_FILE={self.DOCUMENT}first.iso", "WAIT_MS=300", "KEY_S",
+            "WAIT_VIEW=settings,5000", "WAIT_LAID_OUT=5000", *self.TO_SETTINGS_BUTTONS,
+            *("KEY_RIGHT",) * 2, "KEY_RETURN", "WAIT_VIEW=psp_fonts,5000", "WAIT_MS=100",
+            "KEY_RIGHT", "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=100", f"PICK_FILE={font}",
+            "WAIT_MS=300", "CONTENT_RELEASE", "WAIT_MS=1000", "ASSERT_VIEW=psp_fonts", "KEY_ESCAPE",
+            "WAIT_VIEW=settings,5000", "KEY_ESCAPE", *self.CARD)
+        waits = "Your fonts are added when the disc you picked has been copied."
+        self.assertTrue(any(waits in text for text in texts), texts[-1])
+        stdout = str(run["stdout"])
+        self.assertLess(0, stdout.find("pick_taken what=fonts"), stdout)
+        self.assertLess(stdout.find("pick_taken what=fonts"), stdout.find("pick_taken what=disc"))
+        self.assertIn("TEST00002", texts[-1])
+
     def test_a_copy_ended_by_leaving_the_setup_step_says_so(self) -> None:
         """#5923: Back in the setup ends the copy that its disc step started. Next shows the step
         again: the copy's line is gone and it says that the import was canceled.
