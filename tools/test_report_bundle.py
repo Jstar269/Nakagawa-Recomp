@@ -447,6 +447,59 @@ class BundleTests(unittest.TestCase):
             for info in archive.infolist():
                 self.assertNotIn(b"synthetic nickname 7", archive.read(info).lower(), info.filename)
 
+    def test_no_file_holds_a_name_that_is_not_plain_ascii(self) -> None:
+        """JSON escapes such a name, and the escaped text hid only a part of it. Every file is
+        checked as written and, when it is JSON, with its strings and keys decoded."""
+        for name in ("J\u00fcrgen", "Andr\u00e9", "\u00dcrsula", "\u674e\u660e",
+                     "\u0418\u0432\u0430\u043d", "O'Brien", "Ren\u00e9 O'Neil"):
+            for home in (f"C:{BS}{USERS}{BS}{name}", f"/{HOMEDIR}/{name}", f"D:{BS}Profiles{BS}{name}"):
+                with self.subTest(name=name, home=home), tempfile.TemporaryDirectory() as temporary:
+                    fx = Fixture(Path(temporary))
+                    sep = "/" if home.startswith("/") else BS
+                    below = f"{home}{sep}Games"
+                    said = {"detail": f"first line\n{name}: {below}", below: "key", name: [name, below]}
+                    for escaped in (True, False):
+                        # A log line can quote JSON; there it is text, not values.
+                        quoted = json.dumps({"by": name, below: [name, below]}, ensure_ascii=escaped)
+                        lines = f"user {name}, {below}\n{quoted}\n"
+                        for log in ("game-TEST00001-last.txt", "game-TEST00001-prev.txt",
+                                    "player-output.txt", "developer-log.txt"):
+                            (fx.logs / log).write_text(lines, encoding="utf-8")
+                        (fx.config / "settings.json").write_text(
+                            json.dumps(said, ensure_ascii=escaped), encoding="utf-8")
+                        (fx.logs / "flight-recorder.json").write_text(json.dumps(
+                            {"build": below, "by": f"line\n{name}", name: 1, below: 2},
+                            ensure_ascii=escaped), encoding="utf-8")
+                        for doctor in (json.dumps(said, indent=2, ensure_ascii=escaped),
+                                       f"no JSON: {name} {below} {quoted}"):
+                            plan = rb.build_plan(
+                                fx.inputs(title_name=f"Title for {name}", build_commit="abc123"),
+                                rb.Identity(home_dirs=(home,), user_names=(name,), host_names=(f"{name}-PC",)),
+                                ROOT, now=NOW, doctor=lambda _root, text=doctor: text,
+                                gpu=lambda who=name: [f"GPU of {who}"], memory=lambda: None)
+                            self.assertEqual(len(plan.entries), 8)
+                            for entry in plan.entries:
+                                self.assert_hides(name, entry)
+                    settings = json.loads(next(e.data for e in plan.entries if e.arcname == "settings/settings.json"))
+                    self.assertEqual(settings, {"detail": f"first line\n<user>: ~{sep}Games",
+                                                f"~{sep}Games": "key", "<user>": ["<user>", f"~{sep}Games"]})
+
+    def assert_hides(self, name: str, entry: rb.BundleEntry) -> None:
+        """Neither the name nor a part of it is in the file: a part is what an escape left over."""
+        text = entry.data.decode("utf-8")
+        shown = [text]
+        if entry.arcname.endswith(".json") or text.startswith("{"):
+            shown.append(json.dumps(json.loads(text), ensure_ascii=False))
+        parts = [name, json.dumps(name)[1:-1], *re.findall(r"[A-Za-z]{3,}", name)]
+        parts += [f"{BS}u{ord(char):04x}" for char in name if ord(char) > 127]
+        for form in shown:
+            for part in parts:
+                self.assertNotIn(part.lower(), form.lower(), msg=entry.arcname)
+
+    def test_keys_that_become_equal_are_all_kept(self) -> None:
+        self.assertEqual(rb._redact_json({"D:/one": 1, "E:/two": 2, "F:/three": [None, 2.5, True]}, IDENTITY),
+                         {"<path>": 1, "<path> (2)": 2, "<path> (3)": [None, 2.5, True]})
+
     def test_flight_recorder_summary_has_sizes_not_contents(self) -> None:
         plan = build(self.fx.inputs())
         with self.written(plan) as archive:
