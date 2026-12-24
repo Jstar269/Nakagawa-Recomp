@@ -1801,6 +1801,8 @@ static int gui_ace_ui_pass(const Sdl3VkUiPass *p) {
             if (edge < NK_UI_MOTION_BASE) f.notice_alpha = (float)(edge / NK_UI_MOTION_BASE);
         }
     }
+    /* The user's movie captions (contract 10.25): words over the frame, never in it. */
+    f.caption = ace_captions_words(now);
     if (s_ace_keyboard_now && p->keyboard_hits) {
         f.keyboard = sr_osk_overlay_view();
         f.keyboard_hits = p->keyboard_hits;
@@ -1994,6 +1996,19 @@ static void gui_ace_ui_init(void) {
     ace_confirm(ACE_FEATURE_TEXT);
     ace_confirm(ACE_FEATURE_READOUT);
     ace_confirm(ACE_FEATURE_NOTICE);
+}
+
+/* Movie captions (contract 10.25) are drawn by the same UI pass, which is made here unless an
+ * earlier step made it. The file is read only when they can be drawn. */
+static void gui_captions_init(void) {
+    char error[256] = "", reason[320], path[1024];
+    if (!g_ace_on || !ace_effective()->captions) return;
+    if (!s_ui_ready && !gui_ui_create(error, sizeof(error))) {
+        snprintf(reason, sizeof(reason), "the in-game UI is unavailable: %s", error);
+        ace_feature_unavailable(ACE_FEATURE_CAPTIONS, reason);
+        return;
+    }
+    ace_captions_init(nk_platform_env_utf8("SR_MOVIE_CAPTIONS", path, sizeof(path)) == 1 ? path : NULL);
 }
 
 /* The on-screen touch pad (#4211) is drawn by the same UI pass, in an authentic run too, where
@@ -2577,6 +2592,7 @@ void gui_init(const char *title) {
                 gui_ace_ui_init();
                 gui_host_toast_init();
                 gui_cheats_marker_init();
+                gui_captions_init();
                 gui_touch_pad_init();
                 gui_ace_smooth_init();
                 gui_wide_init();   /* after smooth motion, which it steps aside for */

@@ -2377,6 +2377,10 @@ the storing pc (`arg0`), the store address (`arg1`), the width and a known bit (
 (`arg3`). `watch` fires at the first change, which may be the first write seen. Use
 `checkpoint:31:N:0` to stop at a later one. The `SR_WATCH:` stderr line is unchanged.
 
+A movie caption that starts (kind 32, `media` class; [movie captions](ENHANCEMENT_CONTRACT.md#1025-movie-captions-captionson))
+carries the cue's number in the caption file, from 1 (`arg0`), the decoded picture it starts at (`arg1`) and the
+decoder's guest address (`arg2`), never the words.
+
 A mode check is arithmetic on the event being recorded. It never sleeps, yields, takes a lock,
 reads the environment or touches the heap. The only extra host work is the one bundle write at
 the freeze. With `SR_FLIGHT_TRIGGER` unset no mode is armed.

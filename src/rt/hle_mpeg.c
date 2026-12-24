@@ -98,6 +98,28 @@ static void psmf_flush(SrPsmfPlayer *p) {
         memset(q, 0, sizeof(*q));
     }
 }
+/* Movie captions (ace.h, contract section 10.25), for this player and for sceMpeg (mpeg.c). They
+ * only read: the picture, guest memory and every result are what they are without them. */
+static void movie_caption_header(uint32_t owner, const uint8_t header[2048]) {
+    uint8_t digest[32];
+    if (!ace_captions_on()) return;
+    sr_vfpu_sha256(header, 2048u, digest);
+    ace_captions_movie(owner, digest);
+}
+void sr_movie_caption_start(uint32_t owner, uint32_t header) {
+    uint8_t bytes[2048];
+    if (!ace_captions_on() || !sr_guest_span_readable(header, sizeof(bytes))) return;
+    for (uint32_t i = 0; i < sizeof(bytes); i++) bytes[i] = (uint8_t)MEM_R8(header + i);
+    movie_caption_header(owner, bytes);
+}
+void sr_movie_caption_picture(uint32_t owner) {
+    uint32_t picture = 0u;
+    const uint32_t cue = ace_captions_picture(owner, &picture);
+    (void)picture;   /* unused where the flight recorder is not built */
+    if (cue)
+        SR_FLIGHT_RECORD_CLASS(SR_FLIGHT_CLASS_MEDIA, SR_FLIGHT_KIND_MEDIA_CAPTION, cue, picture, owner, 0u);
+}
+
 static int psmf_iso_read(void *opaque, uint64_t offset, void *dst, uint32_t capacity, uint32_t *got) {
     SrPsmfPlayer *p = (SrPsmfPlayer *)opaque;
     if (!p || !dst || !got || offset >= p->source.size || offset > UINT32_MAX) { if (got) *got = 0; return SR_PSMF_SOURCE_EOF; }
@@ -427,6 +449,7 @@ static void psmf_media_reset(SrPsmfPlayer *p) {
     p->auPtsHead = p->auPtsCount = 0; p->auPtsLost = 0;
     p->displayPts = 0; p->displayPtsValid = 0; p->videoDrained = 0;
     p->videoFramesOut = p->audioBlocksOut = p->videoErrors = p->audioErrors = 0;
+    ace_captions_rewind(p->guest);
     p->audioUpmixBlocks = p->audioFormatRejects = 0;
     /* Every caller resets or replaces the producer in the same breath, so the named
      * boundary goes with it: a fresh stream may be rejected, and may say so once. */
@@ -445,6 +468,7 @@ void psmf_player_release(SrPsmfPlayer *p) {
      * hold; the LoadExec reset releases all four slots. */
     if (!p->used) { p->h264 = -1; return; }
     sr_movie_forget_owner(p->guest);   /* its pictures are no longer movie frames (#2111) */
+    ace_captions_forget(p->guest);
     psmf_flush(p);
     if (p->producer) { sr_psmf_producer_close(p->producer); p->producer = NULL; }
     if (p->h264 >= 0) { sr_h264_destroy(p->h264); p->h264 = -1; }
@@ -629,6 +653,7 @@ static int psmf_video_take(SrPsmfPlayer *p, uint32_t displaybuf, int bufw,
                               (uint32_t)(info.delivered_format - SR_H264_PIXEL_5650),
                               (uint32_t)info.width, (uint32_t)info.height);
     p->videoFramesOut++;
+    sr_movie_caption_picture(p->guest);
     return 1;
 }
 
@@ -860,6 +885,7 @@ static uint32_t psmf_set_psmf(CpuState *s) {
     p->fileLba = lba;
     p->fileSize = sz;
     p->readOffset = p->streamOffset;
+    movie_caption_header(p->guest, h);
     p->status = PSMF_STATUS_STANDBY;
     p->stoppedAfterStart = 0;
     psmf_flush(p);

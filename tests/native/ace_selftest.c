@@ -2612,6 +2612,106 @@ static void cell_fast_forward_owed(void) {
 
 /* A part's exit stamp (ace_set_exit_report): ace_finish runs it, so it prints on the
    SR_EXIT_AT_VBLANK path that skips the renderer's shutdown. */
+/* ---- movie captions (contract section 10.25): the file and the pictures a cue covers ---------- */
+#define CAP_BR "\\" "n"   /* a cue's own line break: a backslash and an n */
+#define CAP_A "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+#define CAP_B "ffeeddccbbaa99887766554433221100ffeeddccbbaa99887766554433221100"
+static void cell_captions(void) {
+    static const char good[] =
+        "nakagawa-captions 1\r\n# a comment\n\nmovie " CAP_A "\n"
+        "2 4 One line\n5 5 Two\\nlines \\\\ \xc3\xa9\n9 12 Last\n"
+        "movie " CAP_B "\n0 0 First picture";
+    static const struct { const char *body, *why; } bad[] = {
+        {"", "line 1: the first line must be: nakagawa-captions 1"},
+        {"nakagawa-captions 2\n", "line 1: the first line must be: nakagawa-captions 1"},
+        {"nakagawa-captions 1\n", "line 1: the file names no movie"},
+        {"nakagawa-captions 1\n1 2 Words\n", "line 2: a cue before the first movie line"},
+        {"nakagawa-captions 1\nmovie 0011\n", "line 2: a movie is named by 64 lowercase hex digits"},
+        {"nakagawa-captions 1\nmovie " CAP_A "\n", "line 2: the last movie has no cues"},
+        {"nakagawa-captions 1\nmovie " CAP_A "\nmovie " CAP_B "\n", "line 3: the movie before it has no cues"},
+        {"nakagawa-captions 1\nmovie " CAP_A "\n1 2 a\nmovie " CAP_A "\n", "line 4: the movie is named twice"},
+        {"nakagawa-captions 1\nmovie " CAP_A "\n1 a\n", "line 3: a cue is <first picture> <last picture> <words>"},
+        {"nakagawa-captions 1\nmovie " CAP_A "\n-1 2 a\n", "line 3: a cue is <first picture> <last picture> <words>"},
+        {"nakagawa-captions 1\nmovie " CAP_A "\n1 99999999999 a\n",
+         "line 3: a cue is <first picture> <last picture> <words>"},
+        {"nakagawa-captions 1\nmovie " CAP_A "\n3 2 a\n", "line 3: the last picture comes before the first"},
+        {"nakagawa-captions 1\nmovie " CAP_A "\n1 4 a\n4 5 b\n", "line 4: a cue starts before the one above it ends"},
+        {"nakagawa-captions 1\nmovie " CAP_A "\n1 2  \n", "line 3: an empty line in the words"},
+        {"nakagawa-captions 1\nmovie " CAP_A "\n1 2 \n", "line 3: a cue without words"},
+        {"nakagawa-captions 1\nmovie " CAP_A "\n1 2 a" CAP_BR CAP_BR "b\n", "line 3: an empty line in the words"},
+        {"nakagawa-captions 1\nmovie " CAP_A "\n1 2 a" CAP_BR "b" CAP_BR "c" CAP_BR "d\n", "line 3: more than 3 lines of words"},
+        {"nakagawa-captions 1\nmovie " CAP_A "\n1 2 a" "\\" "t\n", "line 3: a \\ is followed by n or \\ only"},
+        {"nakagawa-captions 1\nmovie " CAP_A "\n1 2 a\tb\n", "line 3: a control character in the words"},
+        {"nakagawa-captions 1\nmovie " CAP_A "\n1 2 \xc0\xaf\n", "line 3: the words are not UTF-8"},
+        {"nakagawa-captions 1\nmovie " CAP_A "\n1 2 \xed\xa0\x80\n", "line 3: the words are not UTF-8"},
+        {"nakagawa-captions 1\nmovie " CAP_A "\n1 2 \xe3\x81\n", "line 3: the words are not UTF-8"},
+    };
+    char why[128], longest[512];
+    uint8_t a[32], b[32], other[32];
+    uint32_t picture = 99u;
+    for (int i = 0; i < 32; i++) {
+        a[i] = (uint8_t)((i % 16) * 0x11);
+        b[i] = (uint8_t)(0xff - a[i]);
+        other[i] = 7u;
+    }
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++)
+        CHECK(ace_captions_load(bad[i].body, strlen(bad[i].body), why, sizeof(why)) == 0 &&
+                  strcmp(why, bad[i].why) == 0 && !ace_captions_on(),
+              "caption file %u: \"%s\", want \"%s\"", (unsigned)i, why, bad[i].why);
+    for (int extra = 0; extra < 2; extra++) {
+        int n = snprintf(longest, sizeof(longest), "nakagawa-captions 1\nmovie " CAP_A "\n1 2 ");
+        memset(longest + n, 'x', ACE_CAPTION_WORDS_MAX + (size_t)extra);
+        CHECK(ace_captions_load(longest, (size_t)n + ACE_CAPTION_WORDS_MAX + (size_t)extra, why, sizeof(why)) ==
+                  !extra, "words of %u bytes: \"%s\"", ACE_CAPTION_WORDS_MAX + (unsigned)extra, why);
+    }
+    CHECK(ace_captions_load(good, sizeof(good) - 1u, why, sizeof(why)) == 1 && ace_captions_on(),
+          "a good caption file loads (%s)", why);
+
+    /* Pictures 0 to 13 of the first movie: each cue shows for its own pictures and starts once. */
+    static const char *const want[14] = {NULL, NULL, "One line", "One line", "One line", "Two\nlines \\ \xc3\xa9",
+                                         NULL, NULL, NULL, "Last", "Last", "Last", "Last", NULL};
+    static const uint32_t starts[14] = {0, 0, 1, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 0};
+    uint64_t now = 1000u;
+    for (int run = 0; run < 2; run++) {
+        ace_captions_movie(0x100u, a);
+        for (uint32_t i = 0; i < 14u; i++) {
+            const uint32_t started = ace_captions_picture(0x100u, &picture);
+            const char *words = ace_captions_words(now += 33000000u);
+            CHECK(started == starts[i] && picture == i, "picture %u starts cue %u, want %u", (unsigned)picture,
+                  (unsigned)started, (unsigned)starts[i]);
+            CHECK(want[i] ? words && strcmp(words, want[i]) == 0 : !words, "picture %u shows \"%s\"", (unsigned)i,
+                  words ? words : "nothing");
+            if (i == 3u) {
+                /* The game stops the movie here for a while: the words go, and come back with it. */
+                CHECK(ace_captions_words(now + ACE_CAPTION_STALE_NS) &&
+                          !ace_captions_words(now + ACE_CAPTION_STALE_NS + 1u), "a stopped movie loses its caption");
+            }
+        }
+    }
+    /* Its decoder starts over: the pictures are counted from 0 again. */
+    ace_captions_rewind(0x100u);
+    CHECK(ace_captions_picture(0x100u, &picture) == 0u && picture == 0u, "a rewound movie counts from 0");
+    /* Another decoder, another movie; a movie the file does not name; a decoder that is gone. */
+    ace_captions_movie(0x200u, b);
+    CHECK(ace_captions_picture(0x200u, NULL) == 4u && ace_captions_words(now), "the second movie has its own cues");
+    ace_captions_forget(0x200u);
+    CHECK(!ace_captions_words(now) && ace_captions_picture(0x200u, NULL) == 0u, "a closed decoder shows nothing");
+    ace_captions_movie(0x100u, other);
+    CHECK(ace_captions_picture(0x100u, NULL) == 0u && !ace_captions_words(now), "an unnamed movie shows nothing");
+    CHECK(ace_captions_load(NULL, 0u, NULL, 0u) == 0 && !ace_captions_on(), "no file, no captions");
+
+    /* The run's side: read only with captions=on, and a missing file turns the part off by name. */
+    CHECK(ace_init_spec("off", NULL) == 0, "off");
+    ace_captions_init("no-such-caption-file.txt");
+    CHECK(!ace_captions_on(), "an authentic run reads no caption file");
+    CHECK(ace_init_spec("v1;af=0;text=off;readout=off;notice=off;wide=off;smooth=off;sas=off;tess=off;twin=off;"
+                        "captions=on", NULL) == 1 && ace_effective()->captions == 1, "captions=on is taken");
+    ace_captions_init("no-such-caption-file.txt");
+    CHECK(!ace_captions_on() && ace_effective()->captions == 0 && ace_requested()->captions == 1,
+          "a caption file that cannot be read turns the part off for the run");
+    (void)ace_init_spec("off", NULL);
+}
+
 static int s_exit_reports;
 static void count_exit_report(void) { s_exit_reports++; }
 
@@ -3466,6 +3566,7 @@ int main(int argc, char **argv) {
     cell_fast_forward();
     cell_fast_forward_smooth();
     cell_fast_forward_owed();
+    cell_captions();
     cell_report(argc > 1 ? argv[1] : NULL);
     cell_report_paths(argc > 1 ? argv[1] : NULL);
     cell_feature_keys();

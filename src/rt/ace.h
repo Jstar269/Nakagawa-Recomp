@@ -271,6 +271,48 @@ void ace_confirm(AceFeature feature);
     "partial: more than 4096 widened matrices were in guest memory at once, later matrices were left alone"
 /* Matrix uses the culling hook left alone (its table was full): the report's cull_untracked. */
 void ace_set_cull_untracked(unsigned long n);
+/* ---- movie captions (captions=on, contract section 10.25) ------------------------------------
+ *
+ * The user's own caption file, read once at start, gives cues for movies. A movie is known by the
+ * SHA-256 of the 2048-byte PSMF header the game hands the decoder, and a cue by the numbers of the
+ * decoded pictures it covers, the first being 0. The presenter draws the words over the presented
+ * frame; no decoded picture and no guest byte changes. The file, UTF-8:
+ *
+ *     nakagawa-captions 1
+ *     # a comment
+ *     movie <64 lowercase hex digits>
+ *     <first picture> <last picture> <words>      \n in the words starts a new line, \\ is a \
+ *
+ * A movie's cues come in rising order and do not overlap. Anything else refuses the whole file.
+ * The decoders and the presenter call these on the one thread that runs the guest and presents. */
+#define ACE_CAPTIONS_FILE_MAX (1024u * 1024u)
+#define ACE_CAPTIONS_MOVIES_MAX 256u
+#define ACE_CAPTIONS_CUES_MAX 8192u
+#define ACE_CAPTION_WORDS_MAX 240u        /* bytes of one cue's words */
+#define ACE_CAPTION_LINES_MAX 3u
+/* A caption goes this long after the last decoded picture, so a movie the game dropped without a
+ * word leaves none behind. */
+#define ACE_CAPTION_STALE_NS 2000000000ull
+
+/* Reads a caption file's text. Returns 1, or 0 with nothing loaded and the line and the reason in
+ * `why` (never the file's words). A later call replaces the file; NULL drops it. */
+int ace_captions_load(const char *text, size_t length, char *why, size_t why_cap);
+/* The file SR_MOVIE_CAPTIONS names, for a run with captions=on: loads it, or names what is wrong
+ * and turns the feature off for the run. Does nothing for any other run. */
+void ace_captions_init(const char *path);
+/* 1 while a file is loaded: the decoders hash a header only then. */
+int ace_captions_on(void);
+/* Decoder `owner` (its guest address) starts the movie with this header digest. */
+void ace_captions_movie(uint32_t owner, const uint8_t header_sha256[32]);
+/* `owner` delivered its next picture. Returns the cue that starts showing with it, counted from 1
+ * over the whole file, or 0; *picture (when given) is the picture's number. */
+uint32_t ace_captions_picture(uint32_t owner, uint32_t *picture);
+/* `owner` is gone, or plays its movie again from the start (the next picture is number 0). */
+void ace_captions_forget(uint32_t owner);
+void ace_captions_rewind(uint32_t owner);
+/* The words to show at now_ns, or NULL. They stay valid until the next load. */
+const char *ace_captions_words(uint64_t now_ns);
+
 /* ---- soft shadows: the package's declaration (contract sections 10.23 and 11.3.13) ----------- */
 
 /* Textures one declaration may name. */

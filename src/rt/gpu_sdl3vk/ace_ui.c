@@ -322,13 +322,13 @@ static void keyboard_layout(NkUi *ui, const NkUiTheme *theme, const OskOverlay *
  * words wrapped to at most three lines, and the way to hide it. It does not fade: it stays until
  * the person hides it. */
 static void host_notice_layout(NkUi *ui, const NkUiTheme *theme, const AceUiFrame *f,
-                               float logical_w) {
+                               float logical_w, int fill_above) {
     float chip_w = logical_w - 2.0f * NK_UI_SPACE_4;
     if (chip_w > 440.0f) chip_w = 440.0f;
     const float inner = chip_w - 2.0f * NK_UI_SPACE_3;
     NkUiLayout fill = layout(NK_UI_LAYOUT_ROW, sizing(NK_UI_SIZE_GROW, 0.0f),
                              sizing(NK_UI_SIZE_GROW, 0.0f), 0.0f);
-    if (nk_ui_begin_container(ui, ACE_UI_ID_HOST_FILL, &fill, NULL)) nk_ui_end_container(ui);
+    if (fill_above && nk_ui_begin_container(ui, ACE_UI_ID_HOST_FILL, &fill, NULL)) nk_ui_end_container(ui);
     NkUiLayout row = layout(NK_UI_LAYOUT_ROW, sizing(NK_UI_SIZE_GROW, 0.0f),
                             sizing(NK_UI_SIZE_FIT, 0.0f), 0.0f);
     row.align_x = NK_UI_ALIGN_START;
@@ -359,6 +359,42 @@ static void host_notice_layout(NkUi *ui, const NkUiTheme *theme, const AceUiFram
         nk_ui_end_container(ui);
     }
     nk_ui_end_container(ui);
+}
+
+/* A movie caption: its lines in one chip at the bottom centre, each wrapped between its words. */
+static void caption_layout(NkUi *ui, const NkUiTheme *theme, const AceUiFrame *f, float logical_w) {
+    const float inner = logical_w - 2.0f * NK_UI_SPACE_4 - 2.0f * NK_UI_SPACE_4;
+    NkUiLayout fill = layout(NK_UI_LAYOUT_ROW, sizing(NK_UI_SIZE_GROW, 0.0f),
+                             sizing(NK_UI_SIZE_GROW, 0.0f), 0.0f);
+    if (nk_ui_begin_container(ui, ACE_UI_ID_CAPTION_FILL, &fill, NULL)) nk_ui_end_container(ui);
+    NkUiLayout chip = layout(NK_UI_LAYOUT_COLUMN, sizing(NK_UI_SIZE_FIT, 0.0f),
+                             sizing(NK_UI_SIZE_FIT, 0.0f), 2.0f);
+    chip.padding_left = chip.padding_right = NK_UI_SPACE_4;
+    chip.padding_top = chip.padding_bottom = NK_UI_SPACE_2;
+    chip.align_x = NK_UI_ALIGN_CENTER;
+    NkUiStyle style = chip_style(theme, f->high_contrast, 1.0f);
+    if (!nk_ui_begin_container(ui, ACE_UI_ID_CAPTION, &chip, &style)) return;
+    NkUiTextStyle words = nk_ui_type(NK_UI_TYPE_HEADING, theme->paper);
+    words.wrap = false;
+    int line = 0;
+    for (const char *p = f->caption; *p && line < ACE_UI_CAPTION_LINES;) {
+        char one[256];
+        const size_t n = strcspn(p, "\n");
+        snprintf(one, sizeof(one), "%.*s", (int)n, p);
+        p += n + (p[n] == '\n');
+        const char *rest = one;
+        while (rest[0] && line < ACE_UI_CAPTION_LINES) {
+            const char *shown = words_line(ui, &rest, &words, inner, line + 1 == ACE_UI_CAPTION_LINES);
+            nk_ui_text(ui, ACE_UI_ID_CAPTION_TEXT + (NkUiId)line, shown, &words);
+            line++;
+        }
+    }
+    nk_ui_end_container(ui);
+    NkUiLayout gap = layout(NK_UI_LAYOUT_ROW, sizing(NK_UI_SIZE_GROW, 0.0f),
+                            sizing(NK_UI_SIZE_FIXED, NK_UI_SPACE_2), 0.0f);
+    if (f->host_notice && f->host_notice[0] &&
+        nk_ui_begin_container(ui, ACE_UI_ID_HOST_FILL, &gap, NULL))
+        nk_ui_end_container(ui);
 }
 
 /* The toast's glyphs when it has no badge picture, drawn from the UI's own shapes in a 48 x 48
@@ -1166,8 +1202,11 @@ static int ace_ui_layout_frame(NkUi *ui, const AceUiFrame *f) {
                                  sizing(NK_UI_SIZE_GROW, 0.0f), 0.0f);
         if (nk_ui_begin_container(ui, ACE_UI_ID_FILL, &fill, NULL)) nk_ui_end_container(ui);
         keyboard_layout(ui, theme, f->keyboard, scale.logical_w, scale.logical_h, f->high_contrast);
-    } else if (f->host_notice && f->host_notice[0]) {
-        host_notice_layout(ui, theme, f, scale.logical_w);
+    } else {
+        const int caption = f->caption && f->caption[0];
+        if (caption) caption_layout(ui, theme, f, scale.logical_w);
+        if (f->host_notice && f->host_notice[0])
+            host_notice_layout(ui, theme, f, scale.logical_w, !caption);
     }
     nk_ui_end_container(ui);
     return message_complete;
@@ -1184,6 +1223,7 @@ int ace_ui_frame_wants(const AceUiFrame *f) {
            (f->host_toast && f->host_toast[0] && f->host_toast_alpha > 0.0f) ||
            (f->keyboard && f->keyboard->status == OSK_OVERLAY_OPEN) ||
            dialog_open(f) || save_list_open(f) ||
+           (f->caption && f->caption[0]) ||
            (f->host_notice && f->host_notice[0]) || f->touch_pad != NULL;
 }
 

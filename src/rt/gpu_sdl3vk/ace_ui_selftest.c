@@ -766,6 +766,71 @@ static void cell_cheats_marker(void) {
     nk_ui_destroy(ui);
 }
 
+/* ---- the movie caption (#3401): one chip at the bottom centre, above the render notice --------- */
+static const char k_caption[] = "The first line of a synthetic caption\nand a second line that is long enough to "
+                                "wrap between its words in a small window";
+static void cell_caption(void) {
+    static const struct { int w, h; float scale; } sizes[] = {
+        {960, 544, 1.0f}, {480, 272, 1.0f}, {320, 180, 1.0f}, {640, 1136, 1.0f}, {1920, 1080, 1.5f},
+        {2560, 1080, 1.0f}, {5120, 1440, 2.0f}, {3840, 2160, 2.0f}, {480, 272, 2.0f},
+    };
+    NkUiConfig config;
+    memset(&config, 0, sizeof(config));
+    config.host = NK_UI_HOST_OVERLAY;
+    config.text = &k_shaped;
+    NkUi *ui = nk_ui_create(&config);
+    CHECK(ui != NULL, "nk_ui_create (caption)");
+    if (!ui) return;
+    keyboard_open();
+    for (size_t s = 0; s < sizeof(sizes) / sizeof(sizes[0]); s++) {
+        for (int v = 0; v < 3; v++) {        /* alone, over the render notice, with the keyboard open */
+            AceUiFrame f = frame_full(sizes[s].w, sizes[s].h, sizes[s].scale);
+            f.caption = k_caption;
+            if (v != 2) f.keyboard = NULL;
+            if (v == 1) {
+                f.host_notice_head = k_host_head;
+                f.host_notice = k_host_words;
+                f.host_notice_hint = k_host_hint;
+            }
+            float density = 1.0f;
+            const NkUiDrawList *list = build(ui, &f, &density);
+            int chip[4], words[4], other[4];
+            CHECK(list != NULL, "caption %d %dx%d: the frame was dropped", v, f.pixel_w, f.pixel_h);
+            if (!list) continue;
+            const int found = element_bounds(list, ACE_UI_ID_CAPTION, chip);
+            CHECK(found == (v != 2), "caption %d %dx%d: found=%d", v, f.pixel_w, f.pixel_h, found);
+            if (!found) continue;
+            const int safe = (int)(16.0f * density) - 1, off = chip[0] + chip[2] - f.pixel_w;
+            CHECK(chip[0] >= safe && chip[1] >= safe && chip[2] <= f.pixel_w - safe && chip[3] <= f.pixel_h - safe &&
+                      off >= -2 && off <= 2 && (v == 1 || chip[3] >= f.pixel_h - safe - 3),
+                  "caption %d %dx%d: (%d,%d)-(%d,%d) is not at the bottom centre inside the safe area", v,
+                  f.pixel_w, f.pixel_h, chip[0], chip[1], chip[2], chip[3]);
+            int lines = 0;
+            for (int i = 0; i < ACE_UI_CAPTION_LINES; i++) {
+                if (!element_bounds(list, ACE_UI_ID_CAPTION_TEXT + (NkUiId)i, words)) break;
+                CHECK(words[0] >= chip[0] && words[1] >= chip[1] && words[2] <= chip[2] && words[3] <= chip[3],
+                      "caption %d %dx%d: line %d leaves its chip", v, f.pixel_w, f.pixel_h, i);
+                lines++;
+            }
+            CHECK(lines >= 2, "caption %d %dx%d: %d lines", v, f.pixel_w, f.pixel_h, lines);
+            if (v == 1)
+                CHECK(element_bounds(list, ACE_UI_ID_HOST_NOTICE, other) && chip[3] <= other[1],
+                      "caption %dx%d: it is not above the render notice", f.pixel_w, f.pixel_h);
+        }
+    }
+    AceUiFrame alone;
+    memset(&alone, 0, sizeof(alone));
+    alone.pixel_w = 960;
+    alone.pixel_h = 544;
+    alone.display_scale = 1.0f;
+    alone.caption = k_caption;
+    CHECK(ace_ui_frame_wants(&alone), "a caption alone is not wanted");
+    alone.caption = NULL;
+    CHECK(!ace_ui_frame_wants(&alone), "a frame without a caption is wanted");
+    osk_overlay_reset(&s_keyboard);
+    nk_ui_destroy(ui);
+}
+
 /* ---- the message dialog and the save list (#3389): synthetic messages and rows ---------------- */
 
 static MsgDialogOverlay s_dialog;
@@ -2388,6 +2453,38 @@ static int cell_gpu(const char *dir, const char *fonts_root) {
             }
             nk_ui_destroy(probe);
         }
+        /* A movie caption: its chip is drawn, and every pixel outside it stays the frame's. */
+        {
+            AceUiFrame cf;
+            memset(&cf, 0, sizeof(cf));
+            cf.pixel_w = w;
+            cf.pixel_h = h;
+            cf.display_scale = 1.0f;
+            cf.now_s = 1.0;
+            cf.caption = k_caption;
+            NkUiConfig config;
+            memset(&config, 0, sizeof(config));
+            config.host = NK_UI_HOST_OVERLAY;
+            config.text = text;
+            NkUi *probe = nk_ui_create(&config);
+            float density = 1.0f;
+            const NkUiDrawList *list = probe ? build(probe, &cf, &density) : NULL;
+            int chip[4] = {0, 0, 0, 0};
+            const int laid = list && element_bounds(list, ACE_UI_ID_CAPTION, chip);
+            CHECK(laid && present(ui, &cf, w, h, 0) == 1, "the caption frame did not draw");
+            if (laid) {
+                int outside = 0;
+                for (int y = 0; y < h; y++)
+                    for (int x = 0; x < w; x++)
+                        outside += (x < chip[0] - 1 || x > chip[2] || y < chip[1] - 1 || y > chip[3]) &&
+                                   pixel(w, x, y) != frame_colour;
+                CHECK(outside == 0 && pixel(w, chip[0] + 6, (chip[1] + chip[3]) / 2) != frame_colour,
+                      "the caption changed %d pixels outside its chip", outside);
+                cf.caption = NULL;
+                CHECK(present(ui, &cf, w, h, 0) == 0, "a frame without a caption drew the UI pass");
+            }
+            nk_ui_destroy(probe);
+        }
         /* The cheats marker of an authentic run (#2639): alone at the top left, drawn through
          * the same pass, with the game's frame untouched beside and under it. */
         {
@@ -2527,6 +2624,7 @@ int main(int argc, char **argv) {
     cell_layout();
     cell_logic_notice();
     cell_cheats_marker();
+    cell_caption();
     cell_dialogs();
     cell_touch_pad();
 #if !defined(ACE_UI_SELFTEST_S1)

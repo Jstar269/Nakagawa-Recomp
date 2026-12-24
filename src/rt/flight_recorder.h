@@ -155,7 +155,12 @@ enum {
      * (bits 0-7) and SR_FLIGHT_WATCH_KNOWN (bit 8: every watched byte it covers had a known
      * earlier value, so this is a change rather than the first write the recorder saw), and
      * arg3 is the stored value. A store that rewrites the same bytes records nothing. */
-    SR_FLIGHT_KIND_WATCH_CHANGE = 31u
+    SR_FLIGHT_KIND_WATCH_CHANGE = 31u,
+    /* A movie caption started (media class, ace.h ace_captions_picture): arg0 is the cue's number in
+     * the user's file, from 1, arg1 the decoded picture it starts at, arg2 the decoder's guest
+     * address. Its words are never recorded. */
+    SR_FLIGHT_KIND_MEDIA_CAPTION = 32u,
+    SR_FLIGHT_KIND_LAST = SR_FLIGHT_KIND_MEDIA_CAPTION
 };
 
 enum { SR_FLIGHT_WATCH_KNOWN = 1u << 8 };

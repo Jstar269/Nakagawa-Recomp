@@ -1048,9 +1048,10 @@ section 10.16), `stick` (the title's stick dead zone, 1 to 126, section 11.3.11)
 sections 10.15.1 and 11.3.10), `depth` (`32` or `off`, section 10.20), `ssaa` (`2`, `4` or `off`, section 10.21), `peak` (`limit` or `off`,
 section 10.22), `glyphs` (`on` or `off`, sections 10.13 and 11.3.5), `texpack` (`on` or `off`, section 11.3.4),
 `shadow` (`soft` or `off`, sections 10.23 and 11.3.13), `texscale` (`2` to `6` or `off`) and `smart2d` (`on` or
-`off`, both sections 10.10 and 11.3.3), `files` (`patch` or `off`, section 11.3.14) and `cull` (`on` or `off`,
+`off`, both sections 10.10 and 11.3.3), `files` (`patch` or `off`, section 11.3.14),
+`captions` (`on` or `off`, section 10.25) and `cull` (`on` or `off`,
 section 11.3.6) are the other keys a line may leave out: a missing `mips`, `stick`, `load`, `depth`, `ssaa`, `peak`, `glyphs`, `texpack`, `shadow`,
-`texscale`, `smart2d`, `files` or
+`texscale`, `smart2d`, `files`, `captions` or
 `cull` is off by default, `stick=<counts>`, `load=fast`, `shadow=soft`, `files=patch` and `cull=on` need `tier=ace` (`mips=on`, `depth=32`,
 `ssaa=2|4`, `peak=limit`, `glyphs=on`, `texpack=on`, `texscale=2..6` and `smart2d=on` do not), the launcher writes
 `;mips=on` for an Enhanced or Ace
@@ -1061,9 +1062,9 @@ guard), `;peak=limit` for an Enhanced or Ace
 launch with the Unclipped sound part on, `;texpack=on` for an Enhanced or Ace
 launch with the Texture pack part on for a title that has a pack, and `;texscale=<factor>` and `;smart2d=on` for an
 Enhanced or Ace launch with the Texture scaling or the Smart 2D filter part on, and no launcher writes
-`glyphs` (section 11.3.5) or `files` yet: a line that carries one is written by hand. A line writes
+`glyphs` (section 11.3.5), `files` or `captions` yet: a line that carries one is written by hand. A line writes
 them only when on, in that order, `mips` right after `twin`, `shadow` after `texpack` (and after `pad`, below),
-`texscale`, `smart2d` and then `files` after `shadow`, and `cull` last, so a line with
+`texscale`, `smart2d`, `files` and then `captions` after `shadow`, and `cull` last, so a line with
 them off is the line without them, byte for byte. No environment variable switches a part the line carries:
 `SR_GLYPHS`, `SR_TEX_SCALE` and `SR_SMART_2D`, which once did, are retired, and a run started with one of them set to
 anything stops at once with a line that names the key (sections 10.10 and 10.13). The launcher exports all three
@@ -3022,6 +3023,55 @@ or off: it is a host-window fact, and it changes no guest byte, no capture and n
   scales, alone and beside Ace Mode's chips, and draws it on a Vulkan device, where every pixel outside the chip
   stays the frame's. `gpu-capture-selftest` presents through a UI pass that paints the whole swapchain image and
   checks that the capture is the guest's frame, byte for byte the capture of a present without the pass.
+
+### 10.25. Movie Captions (`captions=on`)
+
+The user's own caption file, shown over a game's movies
+([#3401](https://github.com/Jstar269/nakagawa-recomp/issues/3401)): a translation of a movie that was never
+translated, or subtitles for one that has none. The idea was reported from Lord of Apocalypse Recompiled
+(GPL-3.0-or-later), which writes captions into the decoded picture; this is the project's own implementation, and it
+draws at presentation. The project ships no caption text.
+
+- **Key and off switch.** `captions=on` or `captions=off` on the launch line (section 10.1), an optional key in an
+  Enhanced or an Ace line: a line without it is off, and any other value refuses the line. `SR_MOVIE_CAPTIONS` names
+  the file and is read only with `captions=on`. No launcher writes the key yet: a line that carries it is written by
+  hand. **Status: Experimental.**
+- **The file** is UTF-8 text of at most 1 MiB. Its first line is `nakagawa-captions 1`; a line that begins with `#`
+  and an empty line say nothing.
+
+  ```text
+  nakagawa-captions 1
+  # the opening
+  movie <64 lowercase hex digits>
+  120 209 First line of words\nand a second one
+  240 300 The next caption
+  ```
+
+  `movie` gives the SHA-256 of the 2,048-byte PSMF header the game hands the decoder, which the player's own log prints (below). A cue is the first and the last decoded picture it covers, counted from 0, and its words: at most 240
+  bytes and three lines, with `\n` for a new line and `\\` for a backslash. A movie's cues come in rising order and do
+  not overlap. At most 256 movies and 8,192 cues.
+- **Finding a movie's digest.** With captions on, each movie prints `MOVIE_CAPTIONS: movie <digest> starts (<n> cues)`.
+- **A bad file is refused whole**, by line and reason and never by its words: `ACE_MODE: captions unavailable (the
+  caption file was refused: line 4: a cue starts before the one above it ends)`. The run goes on without captions.
+- **What is drawn.** The words in one chip at the bottom centre of the window, through the in-game UI
+  ([`src/rt/gpu_sdl3vk/ace_ui.h`](../src/rt/gpu_sdl3vk/ace_ui.h)), over the swapchain image. An open keyboard or
+  system dialog takes its place, and the render notice stays under it. A long line wraps, up to
+  six lines in all.
+- **When.** The decoders count the pictures they deliver, through `scePsmfPlayer`, `sceMpegAvcDecode` and the YCbCr
+  calls. A cue shows from the delivery of its first picture to the delivery of the first picture after its last, so it
+  can lead the picture on the screen by the frames the game holds back. It also goes when the movie's decoder is
+  closed or starts again, and two seconds after the last delivered picture, so a paused movie loses its caption until
+  it goes on.
+- **What never changes.** The decoded picture, guest memory, the guest's frame, captures and recordings, and every
+  guest-visible result: a run with captions differs from the same run without them on the swapchain image alone.
+- **Evidence.** The flight recorder's media class records each cue as it starts (kind 32: the cue's number in the
+  file, the picture and the decoder), never its words.
+- **Limits.** Words are drawn with the fonts of the in-game UI, so a character they lack has no picture. A game that runs its own PSMF player module and never gives `sceMpeg` the movie's header has no digest
+  to match, so it gets no captions. A movie that loops without its decoder being flushed keeps counting, so its
+  captions show the first time only. The captions need the Vulkan presenter; the GDI window shows none and says so.
+- **Tests.** `ace-selftest` checks the file format, each refusal and that a cue shows for its pictures alone.
+  `psmf-media-selftest` plays its synthetic movie with and without captions and compares guest memory.
+  `ace-ui-selftest` lays the chip out at every window size and checks that no pixel outside it changes.
 
 ## 11. Guest-Visible Items
 

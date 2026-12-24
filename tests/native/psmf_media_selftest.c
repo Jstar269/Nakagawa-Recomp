@@ -41,6 +41,8 @@
 #include "iso.h"
 #include "videorec.h"
 #include "mpeg.c"
+#include "ace.h"          /* movie captions */
+#include "vfpu_tables.h"  /* sr_vfpu_sha256 */
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -4441,6 +4443,55 @@ static void test_movie_provenance_psmf_player(void) {
     free(image);
 }
 
+/* Movie captions (contract section 10.25) on the same output: with a file that names this movie by
+ * its header's digest the first picture shows its words, and guest memory holds byte for byte what
+ * it holds without the file. Deleting the player takes the words away. */
+static void test_movie_captions_psmf_player(void) {
+    if (!sr_h264_backend_available()) {
+        media_skip("PSMF movie captions need an H.264 backend\n");
+        return;
+    }
+    uint32_t size = 0;
+    uint8_t *image = build_psmf_av(&size, AV_LAYOUT_SPLIT);
+    if (!image) { CHECK(0, "movie captions stream builds"); return; }
+    const size_t arena_bytes = (size_t)GUEST_VRAM_PREFIX_BYTES + ARENA_BYTES;
+    uint8_t digest[32], *plain = (uint8_t *)malloc(arena_bytes);
+    int same = 0;
+    if (!plain) { CHECK(0, "movie captions: memory for the arena's copy"); free(image); return; }
+    char hex[65], file[256], why[128];
+    sr_vfpu_sha256(image, 2048u, digest);
+    for (int i = 0; i < 32; i++) snprintf(hex + 2 * i, 3, "%02x", digest[i]);
+    const int length = snprintf(file, sizeof(file), "nakagawa-captions 1\nmovie %s\n0 0 Synthetic words\n", hex);
+    av_latch_mpeglog();
+    s_player_image = image;
+    s_player_image_size = size;
+    for (int pass = 0; pass < 2; pass++) {
+        lc_prepare_guest();
+        CHECK(ace_captions_load(pass ? file : NULL, (size_t)length, why, sizeof(why)) == pass,
+              "movie-captions: the synthetic file loads");
+        vram_fill_sentinel();
+        MEM_W32(AV_VIDEO + 0, 64u);
+        MEM_W32(AV_VIDEO + 4, k_vram_dests[0].base);
+        CHECK(guest_mpeg_import(AV_NID_CREATE, AV_PLAYER, AV_CREATE, 0, 0, 0) == 0 &&
+                  lc_play_first_picture(AV_PLAYER) && vram_changed_bytes() == 64u * 64u * 4u,
+              "movie-captions: the first picture plays");
+        const char *words = ace_captions_words(1u);
+        CHECK(pass ? words && strcmp(words, "Synthetic words") == 0 : !words,
+              "movie-captions: the first picture shows its words, and only with the file");
+        /* The whole fixture arena, VRAM and RAM, as the first pass left it. */
+        if (pass) same = memcmp(plain, g_mem - GUEST_VRAM_PREFIX_BYTES, arena_bytes) == 0;
+        else memcpy(plain, g_mem - GUEST_VRAM_PREFIX_BYTES, arena_bytes);
+        CHECK(guest_mpeg_import(AV_NID_DELETE, AV_PLAYER, 0, 0, 0, 0) == 0 && !ace_captions_words(1u),
+              "movie-captions: a deleted player shows nothing");
+    }
+    free(plain);
+    CHECK(same, "movie-captions: guest memory is the same with and without captions");
+    (void)ace_captions_load(NULL, 0u, NULL, 0u);
+    s_player_image = NULL;
+    s_player_image_size = 0;
+    free(image);
+}
+
 /* Movie provenance (#2111) on sceMpegAvcCsc: an 8888 conversion notes the w x h picture at the
  * destination, with the context's handle; a 16-bit conversion, whose 32-pixel blocks lie 64 pixels
  * apart, notes nothing; overwriting one pixel of the picture ends its note; sceMpegDelete forgets
@@ -8307,6 +8358,7 @@ int main(int argc, char **argv) {
     test_player_temp_buf_config_and_break_cells();
     test_player_config_and_break_while_playing();
     test_movie_provenance_psmf_player();
+    test_movie_captions_psmf_player();
     test_movie_provenance_mpeg_csc();
     test_psmf_log_tick_instance_isolation();
     test_psmf_av_timing_first_principles();

@@ -6432,7 +6432,7 @@ class TestClipXWiden(unittest.TestCase):
             flip = bytes(b ^ 0x55 for b in stock[64:80])
             refused("bytes the game's file already has there", over(64, stock[64:65] + own))
             refused("bytes the game's file already has there", over(64, own + stock[80:81]))
-            refused("bytes the game's file already has there", over(64, flip + stock[80:88] + b"\x00\x01\x02"))
+            refused("bytes the game's file already has there", over(64, flip + stock[80:88] + bytes(b ^ 0x55 for b in stock[88:92])))
             refused(r"hold a copy of .*story\.bin at offset", over(64, own + stock[1001:1032] + own))
             # Seven equal bytes happen by chance, and a run of one filler byte is nobody's data.
             chance = flip + stock[80:87] + bytes([stock[87] ^ 1])
