@@ -1186,7 +1186,8 @@ typedef enum {
     PLAYER_UI_CONTROLLER_PAGE_CALIBRATE_REST,      /* step 1: leave the stick alone */
     PLAYER_UI_CONTROLLER_PAGE_CALIBRATE_EXTREMES,  /* step 2: move it to its limits */
     PLAYER_UI_CONTROLLER_PAGE_CALIBRATE_RESULT,    /* step 3: accept or cancel */
-    PLAYER_UI_CONTROLLER_PAGE_AIM                  /* the mouse aiming settings (#1791) */
+    PLAYER_UI_CONTROLLER_PAGE_AIM,                 /* the mouse aiming settings (#1791) */
+    PLAYER_UI_CONTROLLER_PAGE_SETUP                /* a controller SDL has no layout for (#2576) */
 } PlayerUiControllerPage;
 
 /* What a controller settings control asks for (PLAYER_UI_ACTION_CONTROLLER).
@@ -1221,7 +1222,11 @@ typedef enum {
     PLAYER_UI_CONTROLLER_AIM_INVERT_X,       /* left and right swap */
     PLAYER_UI_CONTROLLER_AIM_INVERT_Y,       /* up and down swap */
     PLAYER_UI_CONTROLLER_TOGGLE_TOUCH_PAD,
-    PLAYER_UI_CONTROLLER_TOGGLE_CONFIRM      /* the pad button that selects in the menus (#2576) */
+    PLAYER_UI_CONTROLLER_TOGGLE_CONFIRM,     /* the pad button that selects in the menus (#2576) */
+    /* Setting up a controller SDL has no layout for (#2576) */
+    PLAYER_UI_CONTROLLER_SETUP_START,
+    PLAYER_UI_CONTROLLER_SETUP_SKIP,         /* it has no such button */
+    PLAYER_UI_CONTROLLER_SETUP_CANCEL
 } PlayerUiControllerOp;
 
 #define PLAYER_UI_CONTROLLER_BUTTONS 14u   /* INPUT_CONTROL_DIGITAL_COUNT */
@@ -1264,6 +1269,16 @@ typedef struct {
     bool offer_touch_pad;           /* the host has an on-screen pad */
     bool touch_pad_on;
     bool confirm_east;              /* the pad's east button selects in Nakagawa's menus */
+    /* A controller SDL has no layout for (#2576): what the mapping page offers, and on the setup
+       page the step it is on. */
+    const char *setup_offer;        /* the button's label, or NULL */
+    const char *setup_step;         /* "Set up a controller, 3 of 21" */
+    const char *setup_title;        /* "Press the bottom button" */
+    const char *setup_lead;
+    const char *setup_note;         /* why the last press was not taken, or "Now let go", or NULL */
+    bool setup_note_error;
+    bool setup_can_skip;
+    float setup_fraction;           /* 0-1 of the steps */
     const char *status;             /* a binding's note, a load or save problem, or the pad */
     bool status_error;              /* status is something to fix */
     const char *deadzone;           /* "Dead zone 9%" */
@@ -1745,6 +1760,9 @@ enum {
     PLAYER_UI_ID_CONTROLLER_AIM_DONE = 0x4636u,
     PLAYER_UI_ID_CONTROLLER_TOUCH_PAD = NK_UI_ID(NK_UI_ID_SCREEN_CONTROLS, 0x34u),
     PLAYER_UI_ID_CONTROLLER_CONFIRM = NK_UI_ID(NK_UI_ID_SCREEN_CONTROLS, 0x35u),
+    PLAYER_UI_ID_CONTROLLER_SETUP = NK_UI_ID(NK_UI_ID_SCREEN_CONTROLS, 0x36u),
+    PLAYER_UI_ID_CONTROLLER_SETUP_SKIP = NK_UI_ID(NK_UI_ID_SCREEN_CONTROLS, 0x37u),
+    PLAYER_UI_ID_CONTROLLER_SETUP_CANCEL = NK_UI_ID(NK_UI_ID_SCREEN_CONTROLS, 0x38u),
     PLAYER_UI_ID_CONTROLLER_GLYPH_BASE = 0x4640u,    /* + the control, 0-18; not focusable */
     PLAYER_UI_ID_DEVELOPER_LOG_COPY = 0x4701u,
     PLAYER_UI_ID_DEVELOPER_LOG_SAVE = 0x4702u,

@@ -1791,6 +1791,11 @@ Keyboard controls mirror a PSP layout: `X` = Cross/confirm, `Z` = Circle/back, `
 SDL3 gamepads use the south/east/west/north face buttons as Cross/Circle/Square/Triangle.
 In Nakagawa's own menus the bottom (south) button selects and the right (east) one goes back; **Select in menus** in
 **Settings** > **Controller and keyboard** swaps the two there. Games and the PSP's own dialogs don't change.
+A controller that SDL has no layout for does nothing at first. Connect it, open the same page and choose **Set up this
+controller**: Nakagawa asks for its buttons, triggers and sticks one by one, and you skip what it lacks. The layout is
+kept in `gamecontrollerdb.txt` in the settings folder and works in the launcher and in games; **Set up again** replaces
+it. The file has SDL's own mapping format, so you can add lines from elsewhere: a line that can't be used is named in
+the log, and a file over 4 MB is not read.
 Short presses are latched until one PSP controller sample consumes them, so normal taps work
 even while a frame is slow. On Windows, Settings shows an Xbox Elite Series 2 on a USB cable as
 "Xbox One Controller", because Windows gives Nakagawa the same ID for it as for other Xbox One controllers.

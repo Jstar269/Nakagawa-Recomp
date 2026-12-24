@@ -241,6 +241,46 @@ static int player_ui_test_hex_digit(char c) {
     return -1;
 }
 
+/* A joystick SDL has no layout for (#2576): JOY_ATTACH plugs it in, JOY_DETACH pulls it out,
+   JOY_DOWN=<button>, JOY_UP=<button>, JOY_HAT=<value> and JOY_AXIS=<axis>:<value> move it. Its
+   shape is an old USB pad's: 6 axes, 12 buttons, a hat. False for a bad step. */
+static bool player_ui_test_joystick_step(const char *step) {
+    static SDL_JoystickID id;
+    static SDL_Joystick *joystick;
+    int index = 0;
+    int value = 0;
+    if (strcmp(step, "ATTACH") == 0) {
+        SDL_VirtualJoystickDesc desc;
+        if (joystick) return false;
+        /* A headless test window never has the focus. */
+        (void)SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
+        SDL_INIT_INTERFACE(&desc);
+        desc.type = SDL_JOYSTICK_TYPE_UNKNOWN;
+        desc.vendor_id = 0x1234;
+        desc.product_id = 0x5678;
+        desc.naxes = 6;
+        desc.nbuttons = 12;
+        desc.nhats = 1;
+        desc.name = "Player UI test joystick";
+        id = SDL_AttachVirtualJoystick(&desc);
+        joystick = id ? SDL_OpenJoystick(id) : NULL;
+        return joystick != NULL;
+    }
+    if (!joystick) return false;
+    if (strcmp(step, "DETACH") == 0) {
+        SDL_CloseJoystick(joystick);
+        joystick = NULL;
+        return SDL_DetachVirtualJoystick(id);
+    }
+    if (sscanf(step, "DOWN=%d", &index) == 1) return SDL_SetJoystickVirtualButton(joystick, index, true);
+    if (sscanf(step, "UP=%d", &index) == 1) return SDL_SetJoystickVirtualButton(joystick, index, false);
+    if (sscanf(step, "HAT=%d", &value) == 1) return SDL_SetJoystickVirtualHat(joystick, 0, (Uint8)value);
+    if (sscanf(step, "AXIS=%d:%d", &index, &value) == 2) {
+        return SDL_SetJoystickVirtualAxis(joystick, index, (Sint16)value);
+    }
+    return false;
+}
+
 int player_ui_test_next_event(const char *script, size_t *cursor,
                                     SDL_Event *event) {
     if (!script || !cursor || !event) return -1;
@@ -273,6 +313,14 @@ int player_ui_test_next_event(const char *script, size_t *cursor,
         event->type = SDL_EVENT_USER;
         event->user.code = PLAYER_UI_TEST_ACTION_WAIT_MS;
         event->user.windowID = (Uint32)duration;
+        return 1;
+    }
+    if (strncmp(token, "JOY_", 4) == 0) {
+        /* SDL reports the change at its next pump: the step ends after it. */
+        if (!player_ui_test_joystick_step(token + 4)) return -1;
+        event->type = SDL_EVENT_USER;
+        event->user.code = PLAYER_UI_TEST_ACTION_WAIT_MS;
+        event->user.windowID = 60u;
         return 1;
     }
     /* WAIT_LAID_OUT=<timeout ms>: until a frame drawn after this step leaves the
@@ -1165,6 +1213,7 @@ void player_ui_test_report_frame(int frame_number, const PlayerApp *app,
            "picker=%d package_building=%d package_cancelled=%d download_cancel=%d profile_fallback=%d "
            "controller_capturing=%d controller_conflicts=%d calibrating=%d "
            "calib_stage=%d calib_samples=%d calib_elapsed=%d "
+           "pad_setup=%d:%d pad_setup_offer=%d pad_connected=%d "
            "error_details_available=%d "
            "select_binding=%d start_binding=%d circle_binding=%d profile_save_notice=%d "
            "input_scope=%s input_titles=%d input_notice=%d "
@@ -1215,6 +1264,8 @@ void player_ui_test_report_frame(int frame_number, const PlayerApp *app,
            input_settings_is_calibrating(&app->input_settings) ? 1 : 0,
            (int)app->input_settings.calib.stage, app->input_settings.calib.sample_count,
            app->input_settings.calib.elapsed_ms,
+           (int)app->input_settings.pad_setup.stage, app->input_settings.pad_setup.step,
+           (int)app->input_settings.pad_setup_offer, app->settings.controller_connected ? 1 : 0,
            app->last_error.details[0] ? 1 : 0,
            app->input_settings.profile.psp_buttons[INPUT_CONTROL_BTN_SELECT].primary.index,
            app->input_settings.profile.psp_buttons[INPUT_CONTROL_BTN_START].primary.index,

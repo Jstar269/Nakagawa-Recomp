@@ -1123,6 +1123,20 @@ line says that games keep their own buttons: the PSP's dialogs and on-screen key
 prompts name the new buttons at once, the press that made the change counts once, and a remote and the keyboard never
 change.
 
+A controller SDL has no layout for is a joystick to SDL and does nothing (#2576). While one with at least four buttons
+is connected, the status line says "A connected controller isn't recognized. Set it up to use it." and SET UP THIS
+CONTROLLER stands before it. With none, and the controller in use set up here earlier, the button is SET UP AGAIN. It
+opens a 720 px dialog card, as a calibration step does: `SET UP A CONTROLLER, 3 OF 21` in the eyebrow, what to press in
+`TITLE`, a lead, a bar of the steps done, one line kept for the note ("Now let go." in `ready`; "That one is already
+used. Try a different one." or "That wasn't a stick. Push the stick itself." in `error`), a `CAPTION` that says what can
+skip and cancel, then CANCEL, the first focus, and SKIP. The bottom and the right button have no SKIP: without them the
+menus could be neither used nor left. The controller being set up moves nothing on the page; the keyboard, the mouse,
+touch and another controller do. Esc, another page, unplugging it and a minute without a press end it and write
+nothing. An input counts once it is let go and the axes are still, so a trigger that also presses a button is its axis,
+and a button that also moves an axis is the button (`InputPadSetup` in `src/player/input_settings.h`). The layout goes to
+SDL at once and into `<config>/gamecontrollerdb.txt` as one line, in place of an older line of the same controller; the
+launcher and a game read that file at start, and only when there is one.
+
 MOUSE AIM (#1791) opens the mouse aiming settings, which replace the cards with a 720 px dialog card as a calibration
 step does: the mapping they belong to in the eyebrow (`MOUSE AIMING · GLOBAL MAPPING`), a lead that says the mouse
 pushes the PSP stick in a game, that the game keeps the pointer until it is paused, and that a change applies when

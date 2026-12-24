@@ -194,6 +194,12 @@ typedef struct {
     int hat_bit;                    /* 1 up, 2 right, 4 down, 8 left */
 } InputPadSource;
 
+typedef enum {
+    INPUT_PAD_SETUP_OFFER_NONE = 0,
+    INPUT_PAD_SETUP_OFFER_NEW,      /* a joystick with no known layout is connected */
+    INPUT_PAD_SETUP_OFFER_AGAIN     /* the controller in use was set up here */
+} InputPadSetupOffer;
+
 typedef struct {
     InputPadSetupStage stage;
     int step;                       /* InputPadStep */
@@ -280,8 +286,10 @@ typedef struct {
 
     /* Guided calibration state (#357) */
     GuidedCalibrationState calib;
-    /* Setting up a controller SDL has no layout for (#2576) */
+    /* Setting up a controller SDL has no layout for (#2576), and whether one is connected or
+     * the controller in use was set up here and can be set up again. */
     InputPadSetup pad_setup;
+    InputPadSetupOffer pad_setup_offer;
 } InputSettingsState;
 
 /**

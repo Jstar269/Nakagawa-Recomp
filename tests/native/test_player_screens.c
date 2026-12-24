@@ -1075,6 +1075,12 @@ static const PlayerUiBindingGlyph k_stick_key_glyphs[PLAYER_UI_CONTROLLER_STICK_
 /* The confirm button the Controls page shows (#2576): the east one when set. */
 static bool g_flow_confirm_east;
 
+/* A controller SDL has no layout for (#2576): the Controls page's offer, or the setup page. */
+static const char *g_flow_setup_offer;
+static const char *g_flow_setup_title;
+static const char *g_flow_setup_lead;
+static bool g_flow_setup_first;
+
 /* The Android touch pad button on the Controls page (#4239): -1 not offered (a desktop host),
    0 offered and Off, 1 offered and On. */
 static int g_flow_touch_pad = -1;
@@ -1178,6 +1184,18 @@ static PlayerUiAction draw_controller_case(NkUi *ui, FlowCase which) {
     pad.offer_touch_pad = touch_pad >= 0;
     pad.touch_pad_on = touch_pad == 1;
     pad.confirm_east = g_flow_confirm_east;
+    pad.setup_offer = g_flow_setup_offer;
+    if (g_flow_setup_offer != NULL) pad.status = NK_UI_EN_ADAPTER_CONTROL_UNKNOWN_CONTROLLER;
+    if (g_flow_setup_title != NULL) {
+        pad.page = PLAYER_UI_CONTROLLER_PAGE_SETUP;
+        pad.setup_step = "Set up a controller, 21 of 21";
+        pad.setup_title = g_flow_setup_title;
+        pad.setup_lead = g_flow_setup_lead;
+        pad.setup_can_skip = !g_flow_setup_first;
+        pad.setup_note = g_flow_setup_first ? NULL : NK_UI_EN_CONTROLLER_SETUP_TAKEN;
+        pad.setup_note_error = !g_flow_setup_first;
+        pad.setup_fraction = 0.5f;
+    }
     pad.logical_width = g_flow_width;
     pad.logical_height = g_flow_height;
     return player_ui_screen_controller(ui, &pad);
@@ -7557,6 +7575,71 @@ static void test_controller_confirm_button(void) {
     g_flow_confirm_east = false;
     CHECK(activate_flow_button(id, FLOW_CONTROLLER_KEYS).kind == PLAYER_UI_ACTION_NONE,
           "the keyboard's Enter and Esc are not part of it");
+}
+
+/* #2576: a connected controller with no known layout is named on the Controls page beside the
+   button that sets it up, also next to the Android touch pad, and the setup page has every
+   step's words whole; all of it at 960 x 540 with 150 % text. */
+static void test_controller_setup_page(void) {
+    static char dump[CASE_DUMP_CAP];
+    static const struct { const char *title; const char *lead; } steps[] = {
+        {NK_UI_EN_CONTROLLER_SETUP_REST_TITLE, NK_UI_EN_CONTROLLER_SETUP_REST_LEAD},
+        {NK_UI_EN_CONTROLLER_SETUP_SOUTH, NK_UI_EN_CONTROLLER_SETUP_FACE_LEAD},
+        {NK_UI_EN_CONTROLLER_SETUP_RIGHT_SHOULDER, NK_UI_EN_CONTROLLER_SETUP_PRESS_LEAD},
+        {NK_UI_EN_CONTROLLER_SETUP_RIGHT_X, NK_UI_EN_CONTROLLER_SETUP_PUSH_LEAD},
+        {NK_UI_EN_CONTROLLER_SETUP_BACK, NK_UI_EN_CONTROLLER_SETUP_SMALL_LEFT_LEAD},
+        {NK_UI_EN_CONTROLLER_SETUP_START, NK_UI_EN_CONTROLLER_SETUP_SMALL_RIGHT_LEAD},
+        {NK_UI_EN_CONTROLLER_SETUP_GUIDE, NK_UI_EN_CONTROLLER_SETUP_HOME_LEAD}
+    };
+    static const char *const offers[] = {NK_UI_EN_CONTROLLER_SETUP_THIS,
+                                         NK_UI_EN_CONTROLLER_SETUP_THIS_AGAIN};
+    const int saved_text_size_pct = g_flow_text_size_pct;
+    CHECK(activate_flow_button(PLAYER_UI_ID_CONTROLLER_SETUP, FLOW_CONTROLLER).kind ==
+              PLAYER_UI_ACTION_NONE,
+          "nothing to set up, no offer");
+    for (int size = 100; size <= 150; size += 50) {
+        g_flow_text_size_pct = size;
+        for (int touch_pad = -1; touch_pad <= 0; ++touch_pad) {
+            g_flow_touch_pad = touch_pad;
+            for (size_t i = 0u; i < sizeof(offers) / sizeof(offers[0]); ++i) {
+                g_flow_setup_offer = offers[i];
+                CHECK(flow_case_fits(FLOW_CONTROLLER, 960, 540, dump, sizeof(dump)) &&
+                          strstr(dump, i == 0u ? "SET UP THIS CONTROLLER" : "SET UP AGAIN") != NULL,
+                      "the Controls page with its offer fits, the button whole");
+                CHECK(size > 100 || touch_pad >= 0 || dump_holds_words(dump, NK_UI_EN_ADAPTER_CONTROL_UNKNOWN_CONTROLLER),
+                      "the line that says why is whole");
+            }
+        }
+        g_flow_touch_pad = -1;
+        g_flow_setup_offer = NULL;
+        for (size_t i = 0u; i < sizeof(steps) / sizeof(steps[0]); ++i) {
+            g_flow_setup_title = steps[i].title;
+            g_flow_setup_lead = steps[i].lead;
+            g_flow_setup_first = i < 2u;
+            CHECK(flow_case_fits(FLOW_CONTROLLER, 960, 540, dump, sizeof(dump)) &&
+                      dump_holds_words(dump, steps[i].title) && dump_holds_words(dump, steps[i].lead) &&
+                      dump_holds_words(dump, NK_UI_EN_CONTROLLER_SETUP_HOW_TO_STOP),
+                  steps[i].title);
+        }
+        g_flow_setup_title = NULL;
+    }
+    g_flow_text_size_pct = saved_text_size_pct;
+    g_flow_setup_offer = NK_UI_EN_CONTROLLER_SETUP_THIS;
+    CHECK(controller_op_is(activate_flow_button(PLAYER_UI_ID_CONTROLLER_SETUP, FLOW_CONTROLLER),
+                           PLAYER_UI_CONTROLLER_SETUP_START, 0u), "the offer starts the setup");
+    g_flow_setup_offer = NULL;
+    g_flow_setup_title = steps[2].title;
+    g_flow_setup_lead = steps[2].lead;
+    for (int first = 0; first <= 1; ++first) {
+        g_flow_setup_first = first != 0;
+        CHECK(controller_op_is(activate_flow_button(PLAYER_UI_ID_CONTROLLER_SETUP_CANCEL, FLOW_CONTROLLER),
+                               PLAYER_UI_CONTROLLER_SETUP_CANCEL, 0u), "Cancel is always there");
+        CHECK(controller_op_is(activate_flow_button(PLAYER_UI_ID_CONTROLLER_SETUP_SKIP, FLOW_CONTROLLER),
+                               PLAYER_UI_CONTROLLER_SETUP_SKIP, 0u) == !first,
+              "Skip is there but for the two buttons the menus need");
+    }
+    g_flow_setup_title = NULL;
+    g_flow_setup_first = false;
 }
 
 /* #4239: the Android touch pad button. A desktop Controls page has none; on Android it names
@@ -22229,6 +22312,7 @@ int main(int argc, char **argv) {
     test_controller_mouse_aim();
     test_build_cache_up_down_reach_every_control();
     test_controller_confirm_button();
+    test_controller_setup_page();
     test_controller_touch_pad();
     test_controller_rows_read_whole();
     test_controller_long_binding_fits();

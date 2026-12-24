@@ -2175,6 +2175,48 @@ static PlayerUiBindingGlyph player_ui_binding_glyph(const InputBindingGlyph *gly
     return out;
 }
 
+/* The setup page's words for the step it is on (#2576). */
+static void player_ui_pad_setup_model(PlayerUiNk *player, const InputSettingsState *input,
+                                      PlayerUiControllerModel *model) {
+    static const struct { const char *title; const char *lead; } steps[INPUT_PAD_STEP_COUNT] = {
+#define STEP(step, lead) \
+        [INPUT_PAD_STEP_##step] = {NK_UI_STR(CONTROLLER_SETUP_##step), NK_UI_STR(CONTROLLER_SETUP_##lead)}
+        STEP(SOUTH, FACE_LEAD), STEP(EAST, FACE_LEAD),
+        STEP(WEST, PRESS_LEAD), STEP(NORTH, PRESS_LEAD),
+        STEP(DPAD_UP, PRESS_LEAD), STEP(DPAD_DOWN, PRESS_LEAD),
+        STEP(DPAD_LEFT, PRESS_LEAD), STEP(DPAD_RIGHT, PRESS_LEAD),
+        STEP(LEFT_SHOULDER, PRESS_LEAD), STEP(RIGHT_SHOULDER, PRESS_LEAD),
+        STEP(LEFT_TRIGGER, PRESS_LEAD), STEP(RIGHT_TRIGGER, PRESS_LEAD),
+        STEP(BACK, SMALL_LEFT_LEAD), STEP(START, SMALL_RIGHT_LEAD),
+        STEP(LEFT_X, PUSH_LEAD), STEP(LEFT_Y, PUSH_LEAD),
+        STEP(RIGHT_X, PUSH_LEAD), STEP(RIGHT_Y, PUSH_LEAD),
+        STEP(LEFT_STICK, PRESS_LEAD), STEP(RIGHT_STICK, PRESS_LEAD),
+        STEP(GUIDE, HOME_LEAD)
+#undef STEP
+    };
+    const InputPadSetup *setup = &input->pad_setup;
+    const int step = setup->step < INPUT_PAD_STEP_COUNT ? setup->step : INPUT_PAD_STEP_COUNT - 1;
+    model->page = PLAYER_UI_CONTROLLER_PAGE_SETUP;
+    model->setup_title = steps[step].title;
+    model->setup_lead = steps[step].lead;
+    if (setup->stage == INPUT_PAD_SETUP_REST) {
+        model->setup_title = NK_UI_STR(CONTROLLER_SETUP_REST_TITLE);
+        model->setup_lead = NK_UI_STR(CONTROLLER_SETUP_REST_LEAD);
+    }
+    snprintf(player->pad_status, sizeof(player->pad_status), NK_UI_STR(CONTROLLER_SETUP_STEP_FORMAT),
+             step + 1, INPUT_PAD_STEP_COUNT);
+    model->setup_step = player->pad_status;
+    model->setup_fraction = (float)setup->step / (float)INPUT_PAD_STEP_COUNT;
+    model->setup_can_skip = input_settings_pad_setup_can_skip(input);
+    if (setup->stage == INPUT_PAD_SETUP_LET_GO) {
+        model->setup_note = NK_UI_STR(CONTROLLER_SETUP_LET_GO);
+    } else if (setup->note != INPUT_PAD_SETUP_NOTE_NONE) {
+        model->setup_note = setup->note == INPUT_PAD_SETUP_NOTE_TAKEN ? NK_UI_STR(CONTROLLER_SETUP_TAKEN)
+                                                                     : NK_UI_STR(CONTROLLER_SETUP_NO_STICK);
+        model->setup_note_error = true;
+    }
+}
+
 /* The controller settings model, from the player's input_settings state. */
 static PlayerUiAction player_ui_render_controller(PlayerUiNk *player, PlayerApp *app,
                                                   NkUiScale scale) {
@@ -2218,6 +2260,10 @@ static PlayerUiAction player_ui_render_controller(PlayerUiNk *player, PlayerApp 
     model.offer_touch_pad = nk_platform_host_kind() == NK_HOST_ANDROID;
     model.touch_pad_on = !input->profile.touch_pad_off;
     model.confirm_east = app->settings.confirm_east;
+    model.setup_offer = input->pad_setup_offer == INPUT_PAD_SETUP_OFFER_NEW
+        ? NK_UI_STR(CONTROLLER_SETUP_THIS)
+        : input->pad_setup_offer == INPUT_PAD_SETUP_OFFER_AGAIN ? NK_UI_STR(CONTROLLER_SETUP_THIS_AGAIN)
+                                                               : NULL;
     if (model.scope_title) {
         snprintf(player->pad_scope, sizeof(player->pad_scope), NK_UI_STR(ADAPTER_CONTROL_SCOPE_GAME),
                  input_settings_scope_label(input));
@@ -2250,6 +2296,8 @@ static PlayerUiAction player_ui_render_controller(PlayerUiNk *player, PlayerApp 
                  input_settings_control_name(model.capturing),
                  (input_settings_get_capture_remaining_ms(input) + 999) / 1000);
         model.status = player->pad_status;
+    } else if (input->pad_setup_offer == INPUT_PAD_SETUP_OFFER_NEW) {
+        model.status = NK_UI_STR(ADAPTER_CONTROL_UNKNOWN_CONTROLLER);
     } else if (model.keyboard) {
         model.status = NK_UI_STR(ADAPTER_CONTROL_CHOOSE_KEY);
     } else if (app->settings.controller_connected) {
@@ -2281,6 +2329,12 @@ static PlayerUiAction player_ui_render_controller(PlayerUiNk *player, PlayerApp 
     model.aim = player->pad_aim;
     model.aim_speed = player->pad_aim_speed;
     model.aim_smoothing = player->pad_aim_smoothing;
+    if (input_settings_pad_setup_active(input)) {
+        player_ui_pad_setup_model(player, input, &model);
+        model.logical_width = scale.logical_w;
+        model.logical_height = scale.logical_h;
+        return player_ui_screen_controller(player->ui, &model);
+    }
     if (!input_settings_is_calibrating(input) && input_settings_aim_is_open(input)) {
         model.page = PLAYER_UI_CONTROLLER_PAGE_AIM;
         model.logical_width = scale.logical_w;
@@ -2716,6 +2770,8 @@ static PlayerUiAction player_ui_render_flow(PlayerUiNk *player, PlayerApp *app,
 /* The Controls page's screens after the mapping (0): the calibration steps 1 to 3
    (GuidedCalibrationStage), then the mouse aiming settings (#1791). */
 #define PLAYER_UI_CONTROLLER_AIM_SCREEN 4u
+/* Then setting up a controller SDL has no layout for (#2576). */
+#define PLAYER_UI_CONTROLLER_SETUP_SCREEN 5u
 typedef char player_ui_aim_screen_follows_the_calibration_steps[
     PLAYER_UI_CONTROLLER_AIM_SCREEN > (unsigned)CALIBRATION_STAGE_RESULT ? 1 : -1];
 
@@ -2736,7 +2792,9 @@ static unsigned player_ui_flow_screen(const PlayerApp *app) {
         case VIEW_CONTROLLER_SETTINGS:
             /* The calibration steps are 1 to 3; the mouse aiming settings (#1791) are the
                screen after them. */
-            screen += input_settings_is_calibrating(&app->input_settings)
+            screen += input_settings_pad_setup_active(&app->input_settings)
+                ? PLAYER_UI_CONTROLLER_SETUP_SCREEN
+                : input_settings_is_calibrating(&app->input_settings)
                 ? (unsigned)input_settings_get_calibration_stage(&app->input_settings)
                 : input_settings_aim_is_open(&app->input_settings)
                     ? PLAYER_UI_CONTROLLER_AIM_SCREEN
@@ -2809,7 +2867,9 @@ static void player_ui_flow_focus(PlayerUiNk *player, const PlayerApp *app) {
                         : CALIBRATION_STAGE_INACTIVE;
                 bool aiming = stage == CALIBRATION_STAGE_INACTIVE &&
                               input_settings_aim_is_open(&app->input_settings);
-                focus = stage == CALIBRATION_STAGE_REST ? PLAYER_UI_ID_CONTROLLER_CALIBRATION_CANCEL
+                focus = input_settings_pad_setup_active(&app->input_settings)
+                        ? PLAYER_UI_ID_CONTROLLER_SETUP_CANCEL
+                    : stage == CALIBRATION_STAGE_REST ? PLAYER_UI_ID_CONTROLLER_CALIBRATION_CANCEL
                     : stage != CALIBRATION_STAGE_INACTIVE
                         ? PLAYER_UI_ID_CONTROLLER_CALIBRATION_PRIMARY
                     : aiming ? PLAYER_UI_ID_CONTROLLER_AIM_TOGGLE

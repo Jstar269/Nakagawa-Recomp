@@ -2971,6 +2971,8 @@ class NativePlayerUiTests(unittest.TestCase):
                 "scratch": str(scratch),
                 "portable_marker_moved": marker_moved.is_set(),
                 "profile_exists": profile.is_file(),
+                "pad_mappings": next((path.read_text(encoding="utf-8")
+                                      for path in scratch.rglob("gamecontrollerdb.txt")), None),
                 "profile_text": profile.read_text(encoding="utf-8") if profile.is_file() else "",
                 "stdout": completed.stdout,
                 "wall_seconds": wall_seconds,
@@ -8859,6 +8861,101 @@ class NativePlayerUiTests(unittest.TestCase):
                                    "WAIT_MS=150"))
         self.assertEqual(self.screens(out), self.screens(direct),
                          "the library behind Settings asks nothing")
+
+    # A made-up controller SDL has no layout for, one step of its setup after another: buttons 1,
+    # 2, 0 and 3, the hat, the shoulders, two triggers that rest at an end, Select and Start, two
+    # sticks (the left one upside down), then no stick clicks and no Home button.
+    @staticmethod
+    def joy_press(button: int) -> tuple[str, ...]:
+        return (f"JOY_DOWN={button}", f"JOY_UP={button}", "WAIT_MS=260")
+
+    @staticmethod
+    def joy_push(axis: int, value: int, rest: int = 0) -> tuple[str, ...]:
+        return (f"JOY_AXIS={axis}:{value}", f"JOY_AXIS={axis}:{rest}", "WAIT_MS=260")
+
+    # From the Controls page's first button up to the offer beside CONTROLLER and KEYBOARD.
+    TO_PAD_SETUP = ("WAIT_MS=100", "KEY_UP", "KEY_RIGHT", "KEY_RIGHT", "WAIT_MS=60")
+
+    @staticmethod
+    def pad_setup_states(run: dict[str, object]) -> list[str]:
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        return [state for state, _ in itertools.groupby(frame["pad_setup"] for frame in frames)]
+
+    def test_next_ui_sets_up_a_controller_sdl_does_not_know(self) -> None:
+        """#2576: a controller with no known layout does nothing, and the Controls page offers to
+        set it up: its presses answer the steps, the keyboard skips what it lacks, the layout is
+        saved, and the controller then works at once. Failing before: nothing said why it was
+        dead."""
+        steps = self.joy_press(1) + self.joy_press(2) + self.joy_press(0) + self.joy_press(3)
+        for bit in (1, 4, 8, 2):
+            steps += (f"JOY_HAT={bit}", "JOY_HAT=0", "WAIT_MS=260")
+        steps += self.joy_press(4) + self.joy_press(5)
+        steps += self.joy_push(2, 32767, -32768) + self.joy_push(5, 32767, -32768)
+        steps += self.joy_press(8) + self.joy_press(9)
+        steps += self.joy_push(0, 32767) + self.joy_push(1, -32768)
+        steps += self.joy_push(3, 32767) + self.joy_push(4, 32767)
+        run = self.next_ui_run(
+            "controller", ("JOY_ATTACH", "JOY_AXIS=2:-32768", "JOY_AXIS=5:-32768") +
+            self.TO_PAD_SETUP + ("KEY_RETURN", "WAIT_MS=1400") + steps +
+            ("KEY_RIGHT", "KEY_RETURN", "WAIT_MS=60", "KEY_RETURN", "WAIT_MS=60", "KEY_RETURN",
+             "WAIT_MS=200",
+             # It is a controller now: its hat moves the focus, and its right button, held, goes back.
+             "JOY_HAT=4", "JOY_HAT=0", "JOY_DOWN=2", "WAIT_MS=1300", "JOY_UP=2", "WAIT_MS=100"),
+            timeout=60)
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        stdout = str(run["stdout"])
+        self.assertIn("A controller with no known layout is connected", stdout)
+        offers = [offer for offer, _ in itertools.groupby(f["pad_setup_offer"] for f in frames)]
+        self.assertEqual(offers[-2:], ["1", "2"], "then it can be set up again")
+        self.assertEqual([f["pad_connected"] for f in frames if f["pad_setup"] == "2:0"][0], "0")
+        states = self.pad_setup_states(run)
+        self.assertEqual([state for state in states if state.startswith("2:")],
+                         [f"2:{step}" for step in range(21)], "each input answered one step")
+        self.assertIn("A controller's layout is saved in gamecontrollerdb.txt", stdout)
+        self.assertEqual(frames[-1]["pad_connected"], "1")
+        self.assertEqual([view for view, _ in self.screens(run)], ["controller", "settings"])
+        lines = str(run["pad_mappings"]).splitlines()
+        self.assertEqual(len(lines), 1, lines)
+        self.assertRegex(lines[0], r"^[0-9a-f]{32},Player UI test joystick,"
+                         r"a:b1,b:b2,x:b0,y:b3,dpup:h0\.1,dpdown:h0\.4,dpleft:h0\.8,dpright:h0\.2,"
+                         r"leftshoulder:b4,rightshoulder:b5,lefttrigger:a2,righttrigger:a5,"
+                         r"back:b8,start:b9,leftx:a0,lefty:a1~,rightx:a3,righty:a4,platform:\w+,$")
+
+        # The next start reads the file, with a comment and a broken line a person left in it.
+        again = self.next_ui_run(
+            "controller", ("JOY_ATTACH", "WAIT_MS=100", "JOY_HAT=4", "JOY_HAT=0", "WAIT_MS=100"),
+            config_files={"gamecontrollerdb.txt": f"# mine\nnot a mapping\n{lines[0]}\n"})
+        frames = again["frames"]
+        assert isinstance(frames, list)
+        self.assertIn("1 controller layout(s) from gamecontrollerdb.txt", str(again["stdout"]))
+        self.assertIn("gamecontrollerdb.txt line 2 is not used", str(again["stderr"]))
+        self.assertEqual((frames[-1]["pad_connected"], frames[-1]["pad_setup_offer"]), ("1", "2"))
+        self.assertEqual(len(self.focus_trail(again)), 2, "its D-pad moved the focus")
+
+    def test_next_ui_pad_setup_stops_and_leaves_no_file(self) -> None:
+        """#2576: Esc, a click on another page and unplugging the controller each end the setup,
+        and nothing is written. Without such a controller there is no offer, and without a file
+        nothing about one in the log."""
+        begin = ("JOY_ATTACH",) + self.TO_PAD_SETUP + ("KEY_RETURN", "WAIT_MS=1200")
+        begin += self.joy_press(1)
+        for end, view in ((("KEY_ESCAPE",), "controller"), (("JOY_DETACH",), "controller"),
+                          (("KEY_Q",), "about"), (("KEY_RETURN",), "controller")):
+            with self.subTest(end=end):
+                run = self.next_ui_run("controller", begin + end + ("WAIT_MS=150",))
+                frames = run["frames"]
+                assert isinstance(frames, list)
+                self.assertIn("2:1", self.pad_setup_states(run))
+                self.assertEqual(frames[-1]["pad_setup"], "0:0")
+                if view == "controller":
+                    self.assertEqual(frames[-1]["view"], view)
+                self.assertIsNone(run["pad_mappings"])
+        none = self.next_ui_run("controller", ("WAIT_MS=100",))
+        frames = none["frames"]
+        assert isinstance(frames, list)
+        self.assertEqual({f["pad_setup_offer"] for f in frames}, {"0"})
+        self.assertNotIn("gamecontrollerdb", str(none["stdout"]) + str(none["stderr"]))
 
     # From the Controls page's first button to the one that names the menus' select button.
     TO_CONFIRM_BUTTON = ("PAD_DPAD_DOWN",) * 7 + ("WAIT_MS=100",)
