@@ -13010,8 +13010,8 @@ static PlayerSavesResult player_saves_zip_into(PlayerApp *app, const GameRecord 
     }
     if (player_saves_publish(part, path) != 0) {
         (void)nk_remove_utf8(part);
-        player_saves_error(error, error_size, "The backup could not be saved. %s File: %s",
-                           player_saves_step_here(PLAYER_SAVES_STEP_WRITE), path);
+        player_saves_error(error, error_size, "The backup could not be saved as %s. %s", path,
+                           player_saves_step_here(PLAYER_SAVES_STEP_WRITE));
         return PLAYER_SAVES_FAILED;
     }
     /* The archive's bytes are on the disk (nk_zip_write_folder); so is its name before
