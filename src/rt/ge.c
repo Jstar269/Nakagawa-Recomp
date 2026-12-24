@@ -1143,13 +1143,15 @@ static uint32_t s_zbuf_guest_stride;
 /* The installed surface's guest span, [first, end): ge_zbuf_guest_span_bounds of the base and
  * stride above, stored by each path that sets s_zbuf_guest_valid and read only while it is set.
  * Every colour pixel the rasteriser loads or stores and every CPU access to VRAM asks whether it
- * overlaps this span. Looking it up in the thread-local span cache below was a call and a scan
- * per ask; reading these instead cut the software GE's time per frame on a New 3DS by a fifth
- * (#3492). */
+ * overlaps this span, so it is read here and not worked out again: that cut the software GE's
+ * time per frame on a New 3DS by a fifth (#3492). */
 static uint32_t s_zbuf_guest_first, s_zbuf_guest_end;
 static int s_zbuf_guest_valid;
 static int s_zbuf_guest_dirty;
 static int s_zbuf_layout_accepted;   /* ge_zbuf_layout_valid() passed for the cached pair */
+/* The pair ge_zbuf_layout_valid() refused last (stride 0: none). A refused surface is never installed,
+ * so every depth-tested pixel asks again. */
+static uint32_t s_zbuf_refused_base, s_zbuf_refused_stride;
 static int s_zbuf_boundary_reported;
 
 static uint32_t zbuf_stride(void) { return ge.zbw ? ge.zbw : (ge.fbw ? ge.fbw : 512); }
@@ -1180,11 +1182,13 @@ static void ge_xor_range_extremes(uint64_t lo, uint64_t hi, uint64_t mask,
 }
 
 /* The GE XORs bits 6 and 13 of the absolute address of each depth pixel (PSP-3000 6.6.1, measured
- * 2026-10-21 with zbp 0x0ce000). The span is therefore the XOR image of the surface's absolute range. */
-static int ge_zbuf_guest_span_bounds_uncached(uint32_t base, uint32_t stride,
-                                              uint32_t *first, uint32_t *end) {
+ * 2026-10-21 with zbp 0x0ce000). The span is therefore the XOR image of the surface's absolute range.
+ * It walks the range's blocks each time, so whoever asks on every VRAM access keeps the answer:
+ * s_zbuf_guest_first and s_zbuf_guest_end here, DepthEnt in ge_gpu.c (#1296, #4664). */
+int ge_zbuf_guest_span_bounds(uint32_t base, uint32_t stride,
+                              uint32_t *first, uint32_t *end) {
+    if (stride == 0u || stride > 512u || !first || !end) return 0;
     uint32_t pixels = stride * 272u;
-    if (pixels == 0u) return 0;
     uint64_t lo = base;
     uint64_t hi = (uint64_t)base + 2u * ((uint64_t)pixels - 1u);
     uint64_t min_addr, max_addr;
@@ -1194,42 +1198,6 @@ static int ge_zbuf_guest_span_bounds_uncached(uint32_t base, uint32_t stride,
     *first = (uint32_t)min_addr;
     *end = (uint32_t)end64;
     return *first < *end;
-}
-
-/* Every CPU load and store that reaches VRAM asks whether it overlaps a depth surface, so this
- * runs per access while the answer depends only on (base, stride). A few recent pairs are kept per
- * thread (one per live depth surface is typical); before this cache the block walk above was ~6%
- * of a measured title's busy thread (#1296). */
-#define GE_ZBUF_SPAN_CACHE 4u
-typedef struct {
-    uint32_t base, stride, first, end;
-    int ok, used;
-} GeZbufSpanCacheEntry;
-static _Thread_local GeZbufSpanCacheEntry s_zbuf_span_cache[GE_ZBUF_SPAN_CACHE];
-static _Thread_local unsigned s_zbuf_span_cache_next;
-
-int ge_zbuf_guest_span_bounds(uint32_t base, uint32_t stride,
-                              uint32_t *first, uint32_t *end) {
-    if (stride == 0u || stride > 512u || !first || !end) return 0;
-    for (unsigned i = 0; i < GE_ZBUF_SPAN_CACHE; i++) {
-        const GeZbufSpanCacheEntry *e = &s_zbuf_span_cache[i];
-        if (e->used && e->base == base && e->stride == stride) {
-            if (!e->ok) return 0;
-            *first = e->first;
-            *end = e->end;
-            return 1;
-        }
-    }
-    GeZbufSpanCacheEntry *e = &s_zbuf_span_cache[s_zbuf_span_cache_next++ % GE_ZBUF_SPAN_CACHE];
-    e->base = base;
-    e->stride = stride;
-    e->first = e->end = 0u;
-    e->ok = ge_zbuf_guest_span_bounds_uncached(base, stride, &e->first, &e->end);
-    e->used = 1;
-    if (!e->ok) return 0;
-    *first = e->first;
-    *end = e->end;
-    return 1;
 }
 
 static void ge_zbuf_boundary(const char *code, const char *sentence) {
@@ -1301,8 +1269,13 @@ int ge_zbuf_prepare_current(void) {
     if (s_zbuf_layout_accepted && s_zbuf_guest_valid && s_zbuf_guest_base == base &&
         s_zbuf_guest_stride == stride)
         return 1;
+    if (s_zbuf_refused_stride == stride && s_zbuf_refused_base == base) return 0;
     uint32_t first, end;
-    if (!ge_zbuf_layout_valid(base, stride, &first, &end)) return 0;
+    if (!ge_zbuf_layout_valid(base, stride, &first, &end)) {
+        s_zbuf_refused_base = base;
+        s_zbuf_refused_stride = stride;
+        return 0;
+    }
 
     if (!s_zbuf_guest_valid || s_zbuf_guest_base != base ||
         s_zbuf_guest_stride != stride) {

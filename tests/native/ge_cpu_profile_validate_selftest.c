@@ -696,11 +696,11 @@ static void test_ge_texture_mip_levels(void) {
     printf("MIP cases=%u (software rasterizer)\n", (unsigned)(sizeof cases / sizeof cases[0]));
 }
 
-/* The depth-surface span is cached per (base, stride) because every CPU VRAM access asks for it
- * (#1296). Six surfaces cycled through a smaller cache must keep returning their own bounds, each
- * the exact XOR image of the surface's even addresses (widened by at most one byte per end), and an
- * unsupported stride must stay refused after a cached success for the same base. */
-static void test_ge_zbuf_span_bounds_cache(void) {
+/* The span of a depth surface depends only on (base, stride) (#1296, #4664). Six surfaces asked for
+ * in turn must each return their own bounds, the exact XOR image of the surface's even addresses
+ * (widened by at most one byte per end), and an unsupported stride must be refused after a success
+ * for the same base. */
+static void test_ge_zbuf_span_bounds(void) {
     static const struct { uint32_t base, stride; } surfaces[] = {
         { 0x040CE000u, 512u }, { 0x04088000u, 480u }, { 0x04000000u, 512u },
         { 0x04044000u, 256u }, { 0x04110000u, 512u }, { 0x040CC000u, 64u },
@@ -716,9 +716,9 @@ static void test_ge_zbuf_span_bounds_cache(void) {
         }
         uint32_t first = 0u, end = 0u;
         expect(ge_zbuf_guest_span_bounds(surfaces[i].base, surfaces[i].stride, &first, &end),
-               "zbuf_span_cache", "a supported depth surface had no span");
+               "zbuf_span", "a supported depth surface had no span");
         expect(first <= lo && lo - first <= 1u && end >= hi + 2u && end - (hi + 2u) <= 1u,
-               "zbuf_span_cache", "the span is not the XOR image of the surface");
+               "zbuf_span", "the span is not the XOR image of the surface");
         want_first[i] = first;
         want_end[i] = end;
     }
@@ -727,11 +727,11 @@ static void test_ge_zbuf_span_bounds_cache(void) {
             unsigned i = (k * 5u + round) % N;
             uint32_t first = 0u, end = 0u;
             int ok = ge_zbuf_guest_span_bounds(surfaces[i].base, surfaces[i].stride, &first, &end);
-            expect(ok && first == want_first[i] && end == want_end[i], "zbuf_span_cache",
+            expect(ok && first == want_first[i] && end == want_end[i], "zbuf_span",
                    "a repeated query returned another surface's span");
             uint32_t ignored_first, ignored_end;
             expect(!ge_zbuf_guest_span_bounds(surfaces[i].base, 513u, &ignored_first, &ignored_end),
-                   "zbuf_span_cache", "a stride above 512 was accepted after a cached query");
+                   "zbuf_span", "a stride above 512 was accepted after a query for the same base");
         }
     }
 }
@@ -6204,7 +6204,7 @@ int main(int argc, char **argv) {
     }
     g_mem = arena + 0x08000000u;
     test_vram_mirror_cpu_stores();
-    test_ge_zbuf_span_bounds_cache();
+    test_ge_zbuf_span_bounds();
     test_ge_texture_mip_levels();
     test_ge_mip_use_trace_routes();
     test_ge_matrix_cursors();

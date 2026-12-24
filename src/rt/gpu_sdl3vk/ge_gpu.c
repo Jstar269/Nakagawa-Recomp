@@ -430,6 +430,8 @@ static unsigned tex_filter_variant(uint32_t tflt) {
 typedef struct {
     int used;
     uint32_t zba, zstride;                 /* key: zbp & 0x1FFFFF, stride */
+    uint32_t first, end;                   /* the guest bytes it covers, [first, end), set with the key:
+                                            * every CPU access to VRAM is compared with them (#4664) */
     VkImage img; VkDeviceMemory mem; VkImageView view;
     VkImageLayout layout;
     int cpu_dirty;                         /* software fallback changed s_zbuf */
@@ -4979,12 +4981,9 @@ static int depth_to_cpu(DepthEnt *d) {
 
 static int depth_span_overlaps(const DepthEnt *d, uint32_t addr, uint32_t bytes) {
     if (!d || !bytes) return 0;
-    uint32_t low, high;
-    if (!ge_zbuf_guest_span_bounds(0x04000000u + d->zba, d->zstride,
-                                   &low, &high)) return 0;
     uint64_t dirty0 = SR_PHYS(addr);
     uint64_t dirty1 = dirty0 + bytes;
-    return dirty0 < high && low < dirty1;
+    return dirty0 < d->end && d->first < dirty1;
 }
 
 static int depth_readback_to_guest(DepthEnt *d) {
@@ -4994,10 +4993,8 @@ static int depth_readback_to_guest(DepthEnt *d) {
                 "SEMANTIC_BOUNDARY: VRAM_DEPTH_BIT6_UNRESOLVED; depth buffers with bit 6 set are not supported yet: the PSP wrote no depth for zbp 0x0cc040 (2026-10-21).\n");
         return 0;
     }
-    uint32_t depth_first, depth_end;
-    if (d->zba >= GEGPU_VRAM_BYTES ||
-        !ge_zbuf_guest_span_bounds(0x04000000u + d->zba, d->zstride,
-                                   &depth_first, &depth_end) ||
+    const uint32_t depth_first = d->first, depth_end = d->end;
+    if (d->zba >= GEGPU_VRAM_BYTES || depth_first >= depth_end ||
         depth_first < 0x04000000u || depth_end > 0x04200000u)
         return 0;
     if (s_nbatch && !submit_pending()) return 0;
@@ -5122,10 +5119,9 @@ static DepthEnt *depth_acquire(uint32_t zba, uint32_t zstride) {
     if (!make_view(d->img, s_depth_fmt, VK_IMAGE_ASPECT_DEPTH_BIT, &d->view)) goto fail;
     d->layout = VK_IMAGE_LAYOUT_UNDEFINED;
     if (s_twin && !twin_depth_make(d)) { twin_depth_free(d); twin_off_for_run("a depth buffer's twin"); }
+    uint32_t first, end;
+    if (!ge_zbuf_guest_span_bounds(0x04000000u + zba, zstride, &first, &end)) goto fail;
     if (__builtin_expect(g_sr_vram_read_pending, 0)) {
-        uint32_t first, end;
-        if (!ge_zbuf_guest_span_bounds(0x04000000u + zba, zstride,
-                                       &first, &end)) goto fail;
         sr_ge_vram_read_prepare(first, end - first);
         if (!ge_zbuf_prepare_current()) goto fail;
         s_zbuf = ge_zbuf_ptr();
@@ -5134,7 +5130,7 @@ static DepthEnt *depth_acquire(uint32_t zba, uint32_t zstride) {
     /* initialize from the (CPU) software z-buffer once — games clear depth before use,
      * this just avoids garbage on the very first frame */
     if (!depth_from_cpu(d)) goto fail;
-    d->zba = zba; d->used = 1;
+    d->zba = zba; d->first = first; d->end = end; d->used = 1;
     return d;
 fail:
     (void)depth_slot_free(d);   /* else its images stay, freed before the slot is next made */

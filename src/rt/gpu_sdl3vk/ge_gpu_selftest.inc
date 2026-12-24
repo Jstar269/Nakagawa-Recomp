@@ -10364,6 +10364,14 @@ static int coherence_run_depth_zbw_switch(void) {
             ok = 0;
             break;
         }
+        /* Every CPU access to VRAM is compared with the span the entry holds (#4664). */
+        uint32_t first = 0u, end = 0u;
+        if (!ge_zbuf_guest_span_bounds(zb, zbw[i], &first, &end) || d->first != first || d->end != end) {
+            fprintf(stderr, "gpu coherence selftest [%s]: the zbw %u surface holds the span [0x%08x, 0x%08x), "
+                            "its key gives [0x%08x, 0x%08x)\n", name, zbw[i], d->first, d->end, first, end);
+            ok = 0;
+            break;
+        }
         if (!depth_readback_to_guest(d)) {
             fprintf(stderr, "gpu coherence selftest [%s]: readback of the zbw %u surface failed\n", name, zbw[i]);
             ok = 0;
