@@ -1344,11 +1344,11 @@ static void cell_touch_pad(void) {
 /* ---- the notes beside the touch pad (#5939) -------------------------------------------------- */
 
 static const TouchPadCase k_note_cases[] = {
-    {1280, 720, 2.0f, {0.0f, 0.0f, 1280.0f, 720.0f}, "small phone"},
-    {2400, 1080, 2.75f, {110.0f, 0.0f, 2290.0f, 1080.0f}, "phone, camera left"},
-    {2400, 1080, 2.75f, {0.0f, 0.0f, 2290.0f, 1080.0f}, "phone, camera right"},
-    {2208, 1840, 2.625f, {0.0f, 0.0f, 2208.0f, 1840.0f}, "foldable"},
-    {2560, 1600, 2.0f, {0.0f, 0.0f, 2560.0f, 1600.0f}, "tablet"},
+    {1280, 720, 2.0f, {.x = 0.0f, .y = 0.0f, .w = 1280.0f, .h = 720.0f}, "small phone"},
+    {2400, 1080, 2.75f, {.x = 110.0f, .y = 0.0f, .w = 2290.0f, .h = 1080.0f}, "phone, camera left"},
+    {2400, 1080, 2.75f, {.x = 0.0f, .y = 0.0f, .w = 2290.0f, .h = 1080.0f}, "phone, camera right"},
+    {2208, 1840, 2.625f, {.x = 0.0f, .y = 0.0f, .w = 2208.0f, .h = 1840.0f}, "foldable"},
+    {2560, 1600, 2.0f, {.x = 0.0f, .y = 0.0f, .w = 2560.0f, .h = 1600.0f}, "tablet"},
 };
 
 static const struct { NkUiId id; const char *name; } k_notes[] = {
@@ -1478,14 +1478,15 @@ static void notes_beside_touch_pad(const NkUiTextBackend *text) {
     }
     /* No place beside the zones: the note is over the picture's top middle, whole. */
     {
-        static const TouchPadCase square = {600, 600, 1.0f, {0.0f, 0.0f, 600.0f, 600.0f}, "square"};
+        static const TouchPadCase tiny = {640, 420, 1.0f, {.x = 0.0f, .y = 0.0f, .w = 640.0f, .h = 420.0f},
+                                          "tiny"};
         NkTouchPadView view;
-        AceUiFrame f = frame_notes(&square, &view, 32u);
+        AceUiFrame f = frame_notes(&tiny, &view, 32u);
         int b[4] = {0, 0, 0, 0};
         const NkUiDrawList *list = build_at_text_size(ui, &f, 150);
-        CHECK(list && element_bounds(list, ACE_UI_ID_HOST_NOTICE, b), "square: no render notice");
-        CHECK(b[1] <= 20 && abs(b[0] + b[2] - 600) <= 3 && !notes_cut(list),
-              "square: the render notice (%d,%d)-(%d,%d) is not whole at the top middle", b[0], b[1],
+        CHECK(list && element_bounds(list, ACE_UI_ID_HOST_NOTICE, b), "tiny: no render notice");
+        CHECK(b[1] <= 20 && abs(b[0] + b[2] - 640) <= 3 && !notes_cut(list),
+              "tiny: the render notice (%d,%d)-(%d,%d) is not whole at the top middle", b[0], b[1],
               b[2], b[3]);
     }
     /* Without the pad the notes are where they were: the corners. */

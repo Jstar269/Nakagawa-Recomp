@@ -101,9 +101,10 @@ typedef struct {
      * nk_touch_zones(&touch_pad->area), the table fingers are pressed by, drawn over the whole
      * window exactly where a finger presses it, translucent, a zone a finger holds brighter, the
      * face buttons' symbols, the D-pad's arrows, L, R, Select and Start named, and the stick's
-     * knob where the stick is. The notes, the readout and the warnings then stand beside the zones,
-     * not under them (#5939); when no place is free, over the picture's top middle. The presenter gives it (sdl3vk_touch_pad_view) only while
-     * fingers reach the game and no controller is open. */
+     * knob where the stick is. The notes, the readout and the warnings then stand beside the
+     * zones, not under them (#5939); when no place is free, over the picture's top middle. The
+     * presenter gives it (sdl3vk_touch_pad_view) only while fingers reach the game and no
+     * controller is open. */
     const NkTouchPadView *touch_pad;
 } AceUiFrame;
 
