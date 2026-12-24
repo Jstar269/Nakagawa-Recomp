@@ -2060,6 +2060,8 @@ void player_saves_test_fail_sync_dir(unsigned nth);
 /* The same for the deletes of the saves Remove from library moved aside (#4947): the nth from
    now fails and deletes nothing, as a file another program holds would; 0 turns it off. */
 void player_saves_test_fail_remove(unsigned nth);
+/* The same, but the nth delete and every one after it fail. */
+void player_saves_test_fail_removes_from(unsigned nth);
 /* Asked before a removal makes a folder for a save it moves aside (`folder`), and before it moves
    one to `path`. True refuses it, after setting the system's error as the refused call would. */
 extern bool (*g_player_saves_test_refuse_aside)(const char *path, bool folder);

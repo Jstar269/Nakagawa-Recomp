@@ -636,8 +636,8 @@ question comes every time, and no setting answers it. A save that can't be read,
 case: nothing is removed and the error card says why. The saves go together or not at all (#4947): they move aside
 first, by a rename that a full drive has room for too, and when one can't, because a program has a file in it open or
 the drive has no room even for the rename, the others go back, nothing is removed and the error card says why. If a
-save can't go back, or can't be deleted once it is aside, the error card names the folder it is in, and no later
-removal deletes that folder. A backup that finds the saves gone since the removal looked at them stops it too, and
+save can't go back, or can't be deleted once it is aside, the error card names the folder it is in (the first six,
+then "and *N* more"; the developer log has them all), and no later removal deletes that folder. A backup that finds the saves gone since the removal looked at them stops it too, and
 nothing is removed (#4946). A game with nothing
 built and no saves says so. A second box, also unticked every time, reads "Also delete the decrypted files and disc
 copy (*size*)" (#2003): the decrypted files the disc check wrote (`titles/<DISC_ID>/decrypted`, the folder where a

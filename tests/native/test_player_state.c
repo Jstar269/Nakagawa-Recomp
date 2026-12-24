@@ -16065,9 +16065,11 @@ static void test_saves_removal_stops_when_the_backup_finds_nothing(void) {
 #if defined(_WIN32) || defined(_WIN64)
 #define SAVES_TEST_FULL ERROR_DISK_FULL
 #define SAVES_TEST_HELD ERROR_ACCESS_DENIED
+#define SAVES_TEST_LONG ERROR_FILENAME_EXCED_RANGE
 #else
 #define SAVES_TEST_FULL ENOSPC
 #define SAVES_TEST_HELD EACCES
+#define SAVES_TEST_LONG ENAMETOOLONG
 #endif
 typedef struct {
     int folder;
@@ -17110,6 +17112,8 @@ static void test_saves_ready_stick_removal_asks_when_no_backup_can_be_made(void)
             } cases[] = {
                 {{SAVES_TEST_FULL, 0, SAVES_TEST_FULL}, k_full},
                 {{0, SAVES_TEST_FULL, SAVES_TEST_FULL}, k_full},
+                /* Only the folders there is no room for could take a name this long. */
+                {{SAVES_TEST_FULL, 0, SAVES_TEST_LONG}, k_full},
                 {{SAVES_TEST_FULL, 0, SAVES_TEST_HELD}, k_held},
                 {{SAVES_TEST_HELD, 0, 0}, k_held},
                 {{0, SAVES_TEST_HELD, 0}, k_held},
@@ -17292,6 +17296,101 @@ static void test_saves_ready_stick_removal_is_all_or_nothing(void) {
     stick_fixture_free(&s);
     printf("PASS: saves: Remove from library takes all of a game's own saves off the shared stick "
            "or none\n");
+}
+
+typedef struct {
+    const char *text;
+    char name[NK_MAX_PATH];
+} SavesTestFirst;
+
+/* The first entry whose name holds `text`. */
+static bool saves_test_find_first(const char *name, bool is_dir, void *ctx) {
+    SavesTestFirst *first = (SavesTestFirst *)ctx;
+    (void)is_dir;
+    if (first->name[0] || strstr(name, first->text) == NULL) return true;
+    snprintf(first->name, sizeof(first->name), "%s", name);
+    return true;
+}
+
+typedef struct {
+    PlayerApp *app;
+    const char *root;
+    const char *error;
+    size_t left;                   /* folders a removal left */
+    size_t named;                  /* those the message names */
+} SavesTestLeft;
+
+static bool saves_test_left_folder(const char *name, bool is_dir, void *ctx) {
+    SavesTestLeft *seen = (SavesTestLeft *)ctx;
+    char path[NK_MAX_PATH * 2];
+    size_t logged = 0u;
+    (void)is_dir;
+    if (strstr(name, "-remove-") == NULL) return true;
+    removal_test_path(path, sizeof(path), seen->root, name, NULL, NULL);
+    ++seen->left;
+    if (strstr(seen->error, path) != NULL) ++seen->named;
+    for (size_t i = 0; i < player_dev_log_count(seen->app); ++i) {
+        const char *line = player_dev_log_line(seen->app, i);
+        if (strstr(line, "the removal left saves in ") && strstr(line, name)) ++logged;
+    }
+    assert(logged == 1u);
+    return true;
+}
+
+/* #5807: with no room for the folders, each save left aside has a place of its own. The message
+   names six and counts the others, and the developer log has them all.
+   Failing before: the message named six and did not say that there were more. */
+static void test_saves_ready_stick_removal_counts_the_saves_it_does_not_name(void) {
+    for (unsigned deleting = 0u; deleting < 2u; ++deleting) {
+        StickFixture s;
+        SavesTestLeft seen = {0};
+        char error[PLAYER_ERROR_DETAILS_MAX];
+        char save[96];
+        const char *const start = deleting ? "The saves were removed, but "
+                                           : "Not all saves could be deleted, so the game wasn't "
+                                             "removed. Some are now in ";
+        const char *const end = deleting ? " and 3 more couldn't be deleted. Delete it yourself, "
+                                           "then remove the game again. A full backup was made "
+                                           "first."
+                                         : " and 2 more. A full backup was made first.";
+        stick_fixture_make(&s, "SVN05807");
+        for (unsigned i = 1u; i < 9u; ++i) {
+            snprintf(save, sizeof(save), "PSP/SAVEDATA/SVN05807DATA0%u/DATA.BIN", i);
+            stick_test_file(s.paths.stick, save, "own more");
+        }
+        /* The copied disc's own Memory Stick folder would be one more place. */
+        assert(nk_platform_remove_tree(s.f.memstick, NULL));
+        /* Renames: 1 the backup's name, 2 to 9 eight saves aside; the ninth save cannot move, and
+           none can go back. Deletes: 1 the units' folder, never made, then the nine saves. */
+        saves_test_aside_errors(SAVES_TEST_FULL, 0, 0);
+        if (deleting) player_saves_test_fail_removes_from(2u);
+        else player_saves_test_fail_renames_from(10u);
+        assert(!player_app_remove_game_and_data(s.app, 0, PLAYER_REMOVE_ALSO_SAVES, error,
+                                                sizeof(error)));
+        player_saves_test_fail_rename(0u);
+        player_saves_test_fail_remove(0u);
+        saves_test_aside_errors(0, 0, 0);
+        assert(s.app->game_count == 2 && nk_platform_dir_exists(s.f.package));
+        assert(strncmp(error, start, strlen(start)) == 0);
+        assert(strlen(error) > strlen(end) &&
+               strcmp(error + strlen(error) - strlen(end), end) == 0);
+        seen.app = s.app;
+        seen.root = s.f.saves_root;
+        seen.error = error;
+        assert(nk_platform_list_dir(s.f.saves_root, saves_test_left_folder, &seen));
+        assert(seen.left == (deleting ? 9u : 8u) && seen.named == 6u);
+        for (size_t i = 0; i < seen.left; ++i) {
+            SavesTestFirst first = {"-remove-", ""};
+            char path[NK_MAX_PATH * 2];
+            assert(nk_platform_list_dir(s.f.saves_root, saves_test_find_first, &first) &&
+                   first.name[0]);
+            removal_test_path(path, sizeof(path), s.f.saves_root, first.name, NULL, NULL);
+            assert(nk_platform_remove_tree(path, NULL));
+        }
+        assert(saves_test_entries_containing(s.f.saves_root, "-remove-") == 0u);
+        stick_fixture_free(&s);
+    }
+    printf("PASS: saves: a removal counts the saves left aside that its message does not name\n");
 }
 
 /* #4946 on a READY shared stick: the units the restore read are gone when its backup looks, so
@@ -34299,6 +34398,7 @@ int main(int argc, char **argv) {
     test_saves_interrupted_swaps();
     test_saves_ready_stick_removal_asks_when_no_backup_can_be_made();
     test_saves_ready_stick_removal_is_all_or_nothing();
+    test_saves_ready_stick_removal_counts_the_saves_it_does_not_name();
     test_saves_ready_stick_restore_needs_its_backup();
     test_saves_ready_stick_restore_stops_part_way();
 #endif

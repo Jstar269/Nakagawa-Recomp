@@ -12511,10 +12511,17 @@ static bool player_saves_sync_dir(const char *path) {
 
 static unsigned s_saves_remove_calls;
 static unsigned s_saves_remove_fail_at;
+static bool s_saves_remove_fail_after;
 
 void player_saves_test_fail_remove(unsigned nth) {
     s_saves_remove_fail_at = nth;
+    s_saves_remove_fail_after = false;
     s_saves_remove_calls = 0;
+}
+
+void player_saves_test_fail_removes_from(unsigned nth) {
+    player_saves_test_fail_remove(nth);
+    s_saves_remove_fail_after = nth != 0u;
 }
 
 bool (*g_player_saves_test_refuse_aside)(const char *path, bool folder);
@@ -12532,8 +12539,12 @@ static int player_saves_aside_rename(const char *from, const char *to) {
 }
 
 static bool player_saves_remove_tree(const char *path) {
-    if (s_saves_remove_fail_at != 0u && ++s_saves_remove_calls == s_saves_remove_fail_at) {
-        return false;
+    if (s_saves_remove_fail_at != 0u) {
+        ++s_saves_remove_calls;
+        if (s_saves_remove_calls == s_saves_remove_fail_at ||
+            (s_saves_remove_fail_after && s_saves_remove_calls > s_saves_remove_fail_at)) {
+            return false;
+        }
     }
     return nk_platform_remove_tree(path, NULL);
 }
@@ -14676,6 +14687,14 @@ static void player_saves_no_aside_name(PlayerApp *app, const PlayerSavesAside *i
                        item->unit ? item->unit : item->live);
 }
 
+/* Adds a place where a removal left saves: the card names the first six and counts the rest, the
+   log has a line for each. */
+static void player_saves_note_left(PlayerApp *app, char *note, size_t note_size, size_t *named,
+                                   const char *path) {
+    player_saves_name_note(note, note_size, named, path);
+    player_dev_log_add(app, "saves", "the removal left saves in %s", path);
+}
+
 /* The title's shared units and the unclaimed ones stay. Its own ones move aside outside the
    stick, where no game lists them, into one folder, or beside it on a full drive. */
 static bool player_saves_remove_all(PlayerApp *app, const struct PlayerStick *stick,
@@ -14750,12 +14769,13 @@ static bool player_saves_remove_all(PlayerApp *app, const struct PlayerStick *st
         for (size_t i = 0; i < on_stick; ++i) {
             units_left = units_left || (items[i].moved && !items[i].apart);
         }
-        if (units_left) player_saves_name_note(left, sizeof(left), &named, units_aside);
+        if (units_left) player_saves_note_left(app, left, sizeof(left), &named, units_aside);
         else if (on_stick > 0u) (void)nk_platform_remove_tree(units_aside, NULL);
         for (size_t i = 0; i < count; ++i) {
             if (items[i].moved && items[i].apart)
-                player_saves_name_note(left, sizeof(left), &named, items[i].aside);
+                player_saves_note_left(app, left, sizeof(left), &named, items[i].aside);
         }
+        player_saves_name_note_end(left, sizeof(left), named);
         if (moved == PLAYER_SAVES_ASIDE_LEFT) {
             player_saves_error(error, error_size, "Not all saves could be deleted, so the game "
                                "wasn't removed. Some are now in %s.%s", left, backup_note);
@@ -14768,20 +14788,20 @@ static bool player_saves_remove_all(PlayerApp *app, const struct PlayerStick *st
                                "removed. Close programs that use it and try again.",
                                player_saves_aside_name(&items[refused]));
         }
-        player_dev_log_add(app, "saves", "removal stopped at %s%s%s", items[refused].live,
-                           left[0] ? "; not moved back: " : "", left);
+        player_dev_log_add(app, "saves", "removal stopped at %s", items[refused].live);
         goto done;
     }
     if (on_stick > 0u && !player_saves_remove_tree(units_aside))
-        player_saves_name_note(left, sizeof(left), &named, units_aside);
+        player_saves_note_left(app, left, sizeof(left), &named, units_aside);
     for (size_t i = 0; i < count; ++i) {
         if (items[i].moved && items[i].apart && !player_saves_remove_tree(items[i].aside))
-            player_saves_name_note(left, sizeof(left), &named, items[i].aside);
+            player_saves_note_left(app, left, sizeof(left), &named, items[i].aside);
     }
     if (named > 0u) {
+        player_saves_name_note_end(left, sizeof(left), named);
         player_saves_error(error, error_size, "The saves were removed, but %s couldn't be deleted. "
                            "Delete it yourself, then remove the game again.%s", left, backup_note);
-        player_dev_log_add(app, "saves", "removed saves not deleted: %s", left);
+        player_dev_log_add(app, "saves", "removal stopped: saves moved aside could not be deleted");
         goto done;
     }
     *deleted += count;
