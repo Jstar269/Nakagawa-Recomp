@@ -54,7 +54,7 @@ from test_iso_parity import (  # noqa: E402
 from test_import_name_safety import build_synthetic_import_prx  # noqa: E402
 from test_nk_core import launcher_c_source, launcher_english_catalog  # noqa: E402
 from import_fixtures import SYSLIB_EXPORT, build_module_elf  # noqa: E402
-from nk_core import package_cache  # noqa: E402
+from nk_core import package_cache, plain_names  # noqa: E402
 from nk_core.iso_inspect import PBP_BOUNDARY_CODES, runtime_registered_nids  # noqa: E402
 from nk_core.types import TitleProfile  # noqa: E402
 from makefile_text import read_makefile  # noqa: E402
@@ -232,6 +232,17 @@ def shared_object_cache() -> Iterator[None]:
     pinned = without_caller_caches(dict(os.environ))
     pinned[package_cache.OBJECT_CACHE_DIR_ENV] = str(_SHARED_OBJECT_CACHE[0])
     with mock.patch.dict(os.environ, pinned, clear=True):
+        yield
+
+
+@contextlib.contextmanager
+def no_other_folder_names(short: Path | None = None) -> Iterator[None]:
+    """A drive that gives a folder ``short`` as its 8.3 name, and no way to make another one."""
+    with mock.patch.object(plain_names, "NAMES", plain_names.PlainNames()), \
+            mock.patch.object(plain_names, "windows_short_path", return_value=short), \
+            mock.patch.object(plain_names.PlainNames, "_link",
+                              side_effect=plain_names.PlainNameError(
+                                  "Use folders with plain letters and no spaces")):
         yield
 
 
@@ -991,7 +1002,6 @@ class TestProductionSmokePackage(unittest.TestCase):
     def test_make_gets_only_plain_names(self):
         """#5618: Make itself, the folder it runs in and every path it is given, below such a folder."""
         import _winapi
-        from nk_core import plain_names
 
         base = self.root / "Łukasz"
         (base / "tools").mkdir(parents=True)
@@ -1064,19 +1074,17 @@ class TestProductionSmokePackage(unittest.TestCase):
     def test_make_unsafe_output_directory_is_refused_with_remedy(self):
         with mock.patch.dict(os.environ, {}, clear=False):
             os.environ.pop("NK_BUILD_ROOT", None)
-            with mock.patch("title_codegen_plan._windows_short_path", return_value=None):
+            with no_other_folder_names():
                 with self.assertRaises(title_codegen_plan.PackageRouteError) as caught:
                     title_codegen_plan.build_package(
                         self.manifest,
                         manifest_path=self.manifest_path,
                         game_elf=self.fixture_dir / "guest.prx",
                         psp_header=self.fixture_dir / "guest.psp",
-                        output_dir=self.root / "out dir",
+                        output_dir=self.root / "my games" / "pkg",
                     )
                 self.assertEqual(caught.exception.code, "PACKAGE_UNSUPPORTED_PATH")
-                self.assertIn("contains spaces", str(caught.exception))
-                self.assertIn("8.3 short names are unavailable on this volume", str(caught.exception))
-                self.assertIn("set NK_BUILD_ROOT to a folder without spaces", str(caught.exception))
+                self.assertIn("Use folders with plain letters and no spaces", str(caught.exception))
 
     def test_make_unsafe_characters_output_directory_is_refused(self):
         with self.assertRaises(title_codegen_plan.PackageRouteError) as caught:
@@ -1256,8 +1264,7 @@ class TestProductionSmokePackage(unittest.TestCase):
         self.assertFalse(title_codegen_plan._make_unsafe(named.as_posix()), named)
         for unavailable in (None, self.root / "Still Spaced"):
             with (
-                mock.patch.object(title_codegen_plan, "_windows_short_path",
-                                  return_value=unavailable),
+                no_other_folder_names(unavailable),
                 self.assertRaises(title_codegen_plan.PackageRouteError) as caught,
             ):
                 title_codegen_plan._make_safe_directory(spaced, "enhancement data root")
@@ -1414,6 +1421,37 @@ class TestProductionSmokePackage(unittest.TestCase):
         self.assertTrue((spaced_dest / "package.json").is_file())
         self.assertTrue((spaced_dest / "production_smoke.exe").is_file())
         self.assertNotIn(".build-", (spaced_dest / "package.json").read_text(encoding="utf-8"))
+
+    def test_package_builds_below_a_spaced_folder_on_a_drive_without_short_names(self):
+        """#5707: a portable copy on a second drive or a USB stick, and a data folder on Linux."""
+        required = ("mingw32-make", "gcc", "pwsh") if os.name == "nt" else ("make", "gcc")
+        if not all(shutil.which(name) for name in required):
+            self.skipTest(f"SKIP: the production package route requires {', '.join(required)}")
+        self.skip_if_sdl3_toolchain_unavailable()
+        names = plain_names.PlainNames()
+        self.addCleanup(names.close)
+        packages = self.root / "My Games" / "Nakagawa" / "packages"
+        with shared_object_cache(), mock.patch.dict(os.environ, {}, clear=False), \
+                mock.patch.object(plain_names, "NAMES", names), \
+                mock.patch.object(plain_names, "windows_short_path", return_value=None):
+            os.environ.pop("NK_BUILD_ROOT", None)
+            title_codegen_plan.build_package(
+                self.manifest,
+                manifest_path=self.manifest_path,
+                game_elf=self.fixture_dir / "guest.prx",
+                psp_header=self.fixture_dir / "guest.psp",
+                output_dir=packages / "pkg",
+            )
+        self.assertTrue((packages / "pkg" / f"production_smoke{HOST_EXE}").is_file())
+        valid, reason = package_cache.validate_package_cache(packages / "pkg")
+        self.assertTrue(valid, reason)
+        links = names._folder
+        assert links is not None
+        for name in ("package.json", "build-report.json"):
+            text = (packages / "pkg" / name).read_text(encoding="utf-8")
+            self.assertNotIn(links.name, text)
+            self.assertNotIn(".build-", text)
+        self.assertEqual([path.name for path in packages.iterdir()], ["pkg"])
 
     def test_promotion_failure_leaves_no_partial_package(self):
         ws = self.root / "mock_ws"
@@ -6643,7 +6681,7 @@ class TestBringupCaptureRounds(unittest.TestCase):
 
     def test_a_capture_folder_with_no_safe_name_is_a_named_codegen_failure(self):
         case_root = self.root / "data root" / "case"
-        with mock.patch.object(title_codegen_plan, "_windows_short_path", return_value=None):
+        with no_other_folder_names():
             status, report = self._run([("wrote", self.CAPTURE_A)], case_root=case_root)
         self.assertEqual(status, 1)
         # Round 2 never built with a split argument: only round 1's build ran.

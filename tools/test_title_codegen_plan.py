@@ -1946,16 +1946,33 @@ class TitleCodegenPlanTests(unittest.TestCase):
                     res = title_codegen_plan._resolve_make_safe_build_root(spaced_dest)
                     self.assertEqual(res, short_mock)
 
-            # Priority 4: When neither is available, fails with actionable PACKAGE_UNSUPPORTED_PATH
-            with mock.patch.dict(os.environ, {}, clear=False):
+            # Priority 4: when neither is available, a link stands for the folder (#5707)
+            names = plain_names.PlainNames()
+            self.addCleanup(names.close)
+            with mock.patch.dict(os.environ, {}, clear=False), \
+                    mock.patch.object(plain_names, "NAMES", names), \
+                    mock.patch.object(plain_names, "windows_short_path", return_value=None):
                 os.environ.pop("NK_BUILD_ROOT", None)
-                with mock.patch("title_codegen_plan._windows_short_path", return_value=None):
-                    with self.assertRaises(title_codegen_plan.PackageRouteError) as caught:
-                        title_codegen_plan._resolve_make_safe_build_root(spaced_dest)
-                    self.assertEqual(caught.exception.code, "PACKAGE_UNSUPPORTED_PATH")
-                    self.assertIn("contains spaces", str(caught.exception))
-                    self.assertIn("8.3 short names are unavailable on this volume", str(caught.exception))
-                    self.assertIn("set NK_BUILD_ROOT to a folder without spaces", str(caught.exception))
+                with mock.patch.object(tempfile, "mkdtemp", side_effect=PermissionError(13, "denied")), \
+                        self.assertRaises(title_codegen_plan.PackageRouteError) as caught:
+                    title_codegen_plan._resolve_make_safe_build_root(spaced_dest)
+                self.assertEqual(caught.exception.code, "PACKAGE_UNSUPPORTED_PATH")
+                self.assertIn("Use folders with plain letters and no spaces", str(caught.exception))
+                if title_codegen_plan._make_unsafe(plain_names._names_parent().as_posix()):
+                    self.skipTest("SKIP: the folder for the links has no plain name on this host")
+                res = title_codegen_plan._resolve_make_safe_build_root(spaced_dest)
+                self.assertFalse(title_codegen_plan._make_unsafe(res.as_posix()), res)
+                self.assertTrue(os.path.samefile(res, spaced_dest.parent))
+            links = names._folder
+            assert links is not None
+            (spaced_dest.parent / "kept.txt").write_text("kept", encoding="utf-8")
+            names.close()
+            self.assertFalse(links.exists())
+            self.assertTrue((spaced_dest.parent / "kept.txt").is_file())
+
+    def test_a_space_alone_needs_another_name_only_where_make_reads_it(self) -> None:
+        folder = Path("My Games") / "Nakagawa"
+        self.assertIs(plain_names.PlainNames().name(folder), folder)
 
 
 @unittest.skipUnless(sys.platform == "win32", "SKIP: other systems need no other names")

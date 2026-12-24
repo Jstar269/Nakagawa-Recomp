@@ -1249,29 +1249,20 @@ def _make_safe_directory(path: Path, label: str) -> Path:
     """Return a Make-safe name for an input directory that is read in place.
 
     A directory is not copied the way a file input is staged, so a spaced one
-    is named by its Windows 8.3 short-path form. With no safe form it is
-    refused rather than word-split by a recipe.
+    is named by its Windows 8.3 short-path form or a link to it (plain_names).
+    With no safe form it is refused rather than word-split by a recipe.
     """
     resolved = _absolute_path(path, label, make_safe=False)
     if not _make_unsafe(resolved.as_posix()):
         return resolved
-    short = _windows_short_path(resolved)
-    if _needs_plain_name(resolved.as_posix()):
-        short = _plain_name(resolved)
-    if short is not None and not _make_unsafe(short.as_posix()):
-        # Not resolved again: that would expand the alias back to the spaced name.
-        return short
-    # 8.3 short names exist only on Windows, so name what applies on this host.
-    no_safe_form = (
-        "it has no 8.3 short name without them"
-        if os.name == "nt"
-        else "it is read in place and this platform has no short form to use instead"
-    )
-    raise PackageRouteError(
-        "PACKAGE_UNSUPPORTED_PATH",
-        f"{label} {resolved.as_posix()!r} contains spaces or characters the Make recipes "
-        f"cannot quote, and {no_safe_form}; move it to a location without them",
-    )
+    short = None if _needs_plain_name(resolved.as_posix()) else _windows_short_path(resolved)
+    if short is None or _make_unsafe(short.as_posix()):
+        try:
+            short = _plain_name(resolved, no_spaces=True)
+        except PackageRouteError as exc:
+            raise PackageRouteError(exc.code, f"{label}: {exc}") from exc
+    # Not resolved again: that would expand the alias back to the spaced name.
+    return short
 
 
 def _needs_plain_name(rendered: str) -> bool:
@@ -1281,11 +1272,11 @@ def _needs_plain_name(rendered: str) -> bool:
     return needed
 
 
-def _plain_name(path: Path) -> Path:
+def _plain_name(path: Path, *, no_spaces: bool = False) -> Path:
     from nk_core import plain_names  # lazy, as on the rest of the package route
 
     try:
-        named: Path = plain_names.NAMES.name(path)
+        named: Path = plain_names.NAMES.name(path, no_spaces=no_spaces)
         return named
     except plain_names.PlainNameError as exc:
         raise PackageRouteError("PACKAGE_UNSUPPORTED_PATH", str(exc)) from exc
@@ -1315,7 +1306,8 @@ def _resolve_make_safe_build_root(intended_output_dir: Path) -> Path:
     (a) the environment variable NK_BUILD_ROOT, if set and Make-safe;
     (b) on Windows, the 8.3 short-path form of the intended build directory's existing parent,
         if it yields a Make-safe path;
-    (c) otherwise fail with PACKAGE_UNSUPPORTED_PATH and an actionable message.
+    (c) a link to that parent under a plain name (plain_names), as on a drive without 8.3 names;
+    (d) otherwise fail with PACKAGE_UNSUPPORTED_PATH and an actionable message.
     """
     env_root = os.environ.get("NK_BUILD_ROOT")
     if env_root:
@@ -1330,24 +1322,12 @@ def _resolve_make_safe_build_root(intended_output_dir: Path) -> Path:
     parent = intended_output_dir.parent
     if not parent.exists():
         parent.mkdir(parents=True, exist_ok=True)
-    short_parent = _windows_short_path(parent)
-    if _needs_plain_name(parent.as_posix()):
-        short_parent = _plain_name(parent)
-    if short_parent is not None:
-        # Do NOT resolve(): on Windows that expands 8.3 aliases back to the long,
-        # space-containing name. GetShortPathNameW already returns an absolute path.
-        short_rendered = short_parent.as_posix()
-        if not any(ord(c) < 0x20 for c in short_rendered) and not _make_unsafe(short_rendered):
-            return short_parent
-
-    rendered = intended_output_dir.as_posix()
-    reason = "contains spaces" if any(char.isspace() for char in rendered) else "exceeds path length limits"
-    raise PackageRouteError(
-        "PACKAGE_UNSUPPORTED_PATH",
-        f"output-dir {rendered!r} {reason}, 8.3 short names are unavailable "
-        "on this volume, and NK_BUILD_ROOT is unset or invalid; "
-        "set NK_BUILD_ROOT to a folder without spaces",
-    )
+    # Do NOT resolve() either name: on Windows that expands 8.3 aliases back to the long,
+    # space-containing name. GetShortPathNameW already returns an absolute path.
+    short_parent = None if _needs_plain_name(parent.as_posix()) else _windows_short_path(parent)
+    if short_parent is None or _make_unsafe(short_parent.as_posix()):
+        short_parent = _plain_name(parent, no_spaces=True)
+    return short_parent
 
 
 def _promote_package(build_workspace: Path, destination: Path) -> None:

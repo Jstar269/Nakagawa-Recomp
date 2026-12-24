@@ -4550,8 +4550,8 @@ def _package_compile(st):
                     break
             if not path_err:
                 path_err = (
-                    "A build path contains spaces and 8.3 short names are unavailable on this volume; "
-                    "set NK_BUILD_ROOT to a folder without spaces."
+                    "The build tools can't read a folder name. Use folders with plain letters and no "
+                    "spaces for Nakagawa and its data (--user-data-root)."
                 )
             reporter.report("compile", "FAIL", path_err)
             reporter.close()
@@ -8269,7 +8269,7 @@ def _bringup_make_safe_captures(captures: list[Path]) -> list[Path]:
     CODEGEN_USER_ARGS reaches the codegen recipe unquoted (mk/pipeline.mk), so a capture
     folder under a data root with a space (a Windows profile folder whose user name has a space)
     would be split into a truncated path and a stray argument. Such a folder is named by its
-    Windows 8.3 short form, as the planner names a spaced input directory it reads in place;
+    Windows 8.3 short form or a link, as the planner names a spaced input directory it reads in place;
     with no safe form it is refused by name (title_codegen_plan.PackageRouteError,
     PACKAGE_UNSUPPORTED_PATH). The runtime names a capture code_capture_<target>_<hash>.nkcap;
     a file in the folder whose own name is not safe is refused the same way."""

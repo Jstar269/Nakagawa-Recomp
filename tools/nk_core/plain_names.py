@@ -1,12 +1,13 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 the Nakagawa Recomp authors
-"""Names that the build tools on Windows can read, for folders whose own names they can't.
+"""Names that the build tools can read, for folders whose own names they can't.
 
 GNU Make and binutils read names in the PC's code page, and Make passes some recipes through a batch
 file, which cmd.exe reads in the console's. So ``Łukasz`` never arrives on an English PC, and ``José``
 arrives as another name half way. An apostrophe or an ampersand ends a name early. An installation,
 its data and the temporary folder are all below the user folder (#5618).
-GCC itself, Python and the player read such names.
+GCC itself, Python and the player read such names. Make splits a name at a space on every system,
+so a folder that a build writes to gets another name for that too (#5707).
 """
 
 from __future__ import annotations
@@ -16,6 +17,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import sys
 import tempfile
 
@@ -25,13 +27,24 @@ class PlainNameError(RuntimeError):
 
 
 #: What Make, the shell it starts and the compiler's options take for something else than a name. A
-#: space is not here: each route quotes it or names the folder by its 8.3 form itself.
+#: space is not here: most routes quote it, and one that can't asks ``PlainNames.name`` for ``no_spaces``.
 _SPECIAL = frozenset("$%#&|<>^',;`()=[]{}*?")
 
 
 def needs_plain_name(rendered: str) -> bool:
     """Whether a build on Windows has to call this folder or file by another name."""
     return sys.platform == "win32" and (not rendered.isascii() or not _SPECIAL.isdisjoint(rendered))
+
+
+def _has_space(text: str) -> bool:
+    return any(char.isspace() for char in text)
+
+
+def _is_odd(part: str, no_spaces: bool) -> bool:
+    """Whether this part of a path needs another name. ``no_spaces`` is for a path in a Make rule."""
+    if needs_plain_name(part):
+        return True
+    return no_spaces and (_has_space(part) or not _SPECIAL.isdisjoint(part))
 
 
 def windows_short_path(path: Path) -> Path | None:
@@ -63,11 +76,15 @@ class PlainNames:
     """Plain ASCII names for the folders a build uses (#5618).
 
     A folder gets its 8.3 name where that is plain. Windows makes none for a name such as
-    ``Łukasz`` or ``O'Brien``, which it takes for a short one already, so that folder gets a
+    ``Łukasz`` or ``O'Brien``, which it takes for a short one already, and none at all on many
+    second drives and USB sticks (#5707), so that folder gets a
     junction in a new folder of ProgramData. mkdtemp gives that a random name, fails when it exists, and makes it
     with mode 0o700, which on Windows gives access to its owner, the system and administrators
     only. The junctions go when the process ends. A process that was stopped leaves its folder.
     Each folder is noted in the user's temporary folder, and the next build removes the noted ones.
+
+    Other systems have no 8.3 names: there the folder gets a symbolic link in a new private folder of
+    the temporary folder. What a stopped process leaves there goes when the system empties it.
     """
 
     PREFIX = "nakagawa-build-"
@@ -77,47 +94,53 @@ class PlainNames:
         self._folder: Path | None = None
         self._links = 0
 
-    def name(self, path: Path) -> Path:
+    def name(self, path: Path, *, no_spaces: bool = False) -> Path:
         """``path`` under a plain name, itself when it has one. PlainNameError when there is none.
+
+        With ``no_spaces``, a name that Make can also carry in a rule: without a space.
 
         The folder that gets the name is the last one whose own is not plain. What is below it keeps
         its place, so a tool still finds ``../include`` beside its ``bin``.
         """
-        if not needs_plain_name(path.as_posix()):
+        if not _is_odd(path.as_posix(), no_spaces):
             return path
         parts = Path(os.path.abspath(path)).parts
-        last = max(index for index, part in enumerate(parts) if needs_plain_name(part) or " " in part)
+        last = max(index for index, part in enumerate(parts) if _is_odd(part, True))
         folder = Path(*parts[:last + 1])
         key = os.path.normcase(folder)
         if key not in self._names:
             short = windows_short_path(folder)
-            if short is None or needs_plain_name(short.as_posix()) or " " in str(short):
-                short = self._junction(folder)
+            if short is None or _is_odd(short.as_posix(), True):
+                short = self._link(folder)
             self._names[key] = short
         return self._names[key].joinpath(*parts[last + 1:])
 
-    def _junction(self, path: Path) -> Path:
-        if sys.platform != "win32":
-            raise PlainNameError(f"{path} has no other name on this system")
-        import _winapi
+    def _link(self, path: Path) -> Path:
+        """A junction to ``path`` in a new private folder, or a symbolic link outside Windows."""
         import atexit
 
         parent = _names_parent()
         try:
             if self._folder is None:
-                if needs_plain_name(parent.as_posix()):
+                if _is_odd(parent.as_posix(), True):
                     raise OSError("that folder's own name is not plain")
                 for folder in left_over():
                     _remove(folder)
                 self._folder = Path(tempfile.mkdtemp(prefix=f"{self.PREFIX}{os.getpid()}-", dir=parent))
                 atexit.register(self.close)
-                note = _notes() / self._folder.name
-                note.parent.mkdir(exist_ok=True)
-                note.write_text(str(self._folder), encoding="utf-8")
+                if sys.platform == "win32":
+                    note = _notes() / self._folder.name
+                    note.parent.mkdir(exist_ok=True)
+                    note.write_text(str(self._folder), encoding="utf-8")
             # A new number each time: a link that failed may still be there.
             link = self._folder / str(self._links)
             self._links += 1
-            _winapi.CreateJunction(os.path.abspath(path), str(link))
+            if sys.platform == "win32":
+                import _winapi
+
+                _winapi.CreateJunction(os.path.abspath(path), str(link))
+            else:
+                link.symlink_to(os.path.abspath(path), target_is_directory=True)
             # A network folder, say, is accepted as a target and can't be opened.
             if not os.path.samefile(link, path):
                 raise OSError("it does not lead to the folder")
@@ -125,7 +148,7 @@ class PlainNames:
             raise PlainNameError(
                 f"The build tools can't read the folder name {str(path)!r}, and another name for it "
                 f"could not be made in {parent} ({exc.strerror or exc}). Use folders with plain "
-                "letters for Nakagawa and its data (--user-data-root).") from exc
+                "letters and no spaces for Nakagawa and its data (--user-data-root).") from exc
         return link
 
     def close(self) -> None:
@@ -139,6 +162,8 @@ NAMES = PlainNames()
 
 
 def _names_parent() -> Path:
+    if sys.platform != "win32":
+        return Path(os.path.realpath(tempfile.gettempdir()))
     return Path(os.environ.get("ProgramData") or "C:/ProgramData")
 
 
@@ -177,9 +202,11 @@ def _remove(folder: Path) -> None:
     try:
         if _is_own_folder(folder):
             for link in folder.iterdir():
-                # rmdir takes the junction and never what it points to.
+                # rmdir takes the junction, and unlink the link, never what it points to.
                 if link.is_junction():
                     link.rmdir()
+                elif link.is_symlink():
+                    link.unlink()
             folder.rmdir()
         note.unlink(missing_ok=True)
     except OSError:
@@ -192,7 +219,11 @@ def _is_own_folder(folder: Path) -> bool:
     Asked of the folder itself, opened without following a link.
     """
     if sys.platform != "win32":
-        return False
+        try:
+            details = folder.lstat()
+        except OSError:
+            return False
+        return stat.S_ISDIR(details.st_mode) and details.st_uid == os.getuid()
     from ctypes import wintypes
 
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
