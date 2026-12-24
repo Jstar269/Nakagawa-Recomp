@@ -3469,12 +3469,26 @@ static uint32_t vtimer_call_handler(CpuState *s, const VTimer *t, uint64_t sched
     return ret;
 }
 
-/* The scheduler's VTimer interrupt step: run the most overdue handler once. */
-static void vtimer_service_one(void) {
+/* Every handler that is due now, for the scheduler's resume of a masked window. */
+_Static_assert(VTIMER_MAX <= SR_SCHED_VTIMER_DUE_MAX, "the due list holds every VTimer");
+static unsigned vtimer_list_due(SrSchedVtimerDue *out, unsigned max) {
+    const uint64_t now = sched_vtime_us();
+    unsigned n = 0;
+    for (int i = 0; i < VTIMER_MAX && n < max; i++) {
+        const uint64_t d = vtimer_handler_deadline(&s_vtimers[i]);
+        if (d <= now) out[n++] = (SrSchedVtimerDue){ .deadline = d, .uid = s_vtimers[i].uid };
+    }
+    return n;
+}
+
+/* The scheduler's VTimer interrupt step: run one due handler once, the one of timer `only`, or
+ * the most overdue one when `only` is 0. */
+static void vtimer_service_one(uint32_t only) {
     uint64_t now = sched_vtime_us();
     int best = -1;
     uint64_t best_deadline = UINT64_MAX;
     for (int i = 0; i < VTIMER_MAX; i++) {
+        if (only != 0u && s_vtimers[i].uid != only) continue;
         uint64_t d = vtimer_handler_deadline(&s_vtimers[i]);
         if (d <= now && d < best_deadline) { best = i; best_deadline = d; }
     }
@@ -4738,7 +4752,7 @@ void sr_hle_init(void) {
     sched_set_ge_timing_hooks(ge_timing_next_deadline_us, ge_timing_service_due);
     sched_set_ge_waiting_hook(ge_finish_deliver_waiting);
     (void)ge_timing_on();
-    sched_set_vtimer_hooks(vtimer_next_deadline_us, vtimer_service_one);
+    sched_set_vtimer_hooks(vtimer_next_deadline_us, vtimer_list_due, vtimer_service_one);
 #endif
     if (s_hle_registry_full) {
         /* Each dropped handler was named as it was refused. A run without them would stop

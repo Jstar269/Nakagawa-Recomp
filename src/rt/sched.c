@@ -2791,7 +2791,8 @@ static int vblank_event_producible(void) {
  *     (mask-alarms-*; the tie is unmeasured).  VBLANK episodes are delivered ahead of
  *     alarms, except when both came due inside one CpuSuspendIntr window: a PSP runs the
  *     alarm first then, whichever was due first (mask-vbl-alarm, mask-alarm-vbl;
- *     scheduler_service_window_timers).
+ *     scheduler_service_window_timers).  Its handler already reads the VCOUNT that the resume
+ *     credits for the window; what a PSP shows there is unmeasured.
  *   - The handler gets the `common` word in $a0.  Its $v0 is the re-arm period in
  *     microseconds: non-zero re-arms the SAME alarm UID that many microseconds after
  *     the call's SCHEDULED time, not the time it was delivered (docs/HARDWARE_ORACLE.md:
@@ -2944,13 +2945,10 @@ static void scheduler_alarm_deliver(int slot) {
     a->deadline = period > UINT64_MAX - scheduled ? UINT64_MAX : scheduled + period;
 }
 
-/* The interrupt-service loop's alarm step: deliver the most overdue alarm.  Returns 1
- * when one was delivered. */
-static int scheduler_alarm_service_one(void) {
+/* The interrupt-service loop's alarm step: deliver the most overdue alarm, if one is due. */
+static void scheduler_alarm_service_one(void) {
     int slot = scheduler_alarm_due_slot();
-    if (slot < 0) return 0;
-    scheduler_alarm_deliver(slot);
-    return 1;
+    if (slot >= 0) scheduler_alarm_deliver(slot);
 }
 
 /* ---- opt-in GE completion timing (hle.c, SR_GE_TIMING) ---------------------------------
@@ -2960,7 +2958,9 @@ static int scheduler_alarm_service_one(void) {
  * is an interrupt source like an alarm: it is delivered only from
  * scheduler_service_pending(), after any owed VBLANK episode and ahead of alarms, in
  * interrupt context (s_cur == -1), and while somebody waits its deadline is an idle wake
- * source.  hle.c registers the hooks; a build without it keeps them NULL. */
+ * source.  The exception is the resume of a masked window that owes a VBLANK: the timers due
+ * there run first, then the VBLANK, then the completion (scheduler_service_window_timers).
+ * A completion's order against either is an unmeasured choice.  hle.c registers the hooks; a build without it keeps them NULL. */
 static SrSchedGeNextDeadline s_ge_timing_next;
 static SrSchedGeServiceDue s_ge_timing_service;
 
@@ -3008,11 +3008,14 @@ static void scheduler_ge_service(void) {
  * from scheduler_service_pending(), in interrupt context, at the alarms' priority, and while
  * somebody waits its deadline is an idle wake source. */
 static SrSchedVtimerNextDeadline s_vtimer_next;
+static SrSchedVtimerListDue s_vtimer_list_due;
 static SrSchedVtimerServiceOne s_vtimer_service;
 
 void sched_set_vtimer_hooks(SrSchedVtimerNextDeadline next_deadline,
+                            SrSchedVtimerListDue list_due,
                             SrSchedVtimerServiceOne service_one) {
     s_vtimer_next = next_deadline;
+    s_vtimer_list_due = list_due;
     s_vtimer_service = service_one;
 }
 
@@ -3028,11 +3031,11 @@ static int scheduler_vtimer_due(void) {
     return s_vtimer_service && sched_vtimer_next_deadline() <= s_vtime_us;
 }
 
-/* One interrupt episode: the most overdue VTimer handler.  hle.c saves and restores the
- * interrupted register file around the guest handler itself. */
-static void scheduler_vtimer_service(void) {
+/* One interrupt episode: the handler of VTimer `uid` if it is due, or the most overdue one for
+ * uid 0.  hle.c saves and restores the interrupted register file around the guest handler. */
+static void scheduler_vtimer_service(uint32_t uid) {
     int save_cur = s_cur; s_cur = -1;     /* interrupt context: SR_YIELD must not switch */
-    s_vtimer_service();
+    s_vtimer_service(uid);
     s_cur = save_cur;
     sr_cpu_link_clear(s_cpu);
 }
@@ -3153,29 +3156,72 @@ static SchedEndState sched_classify_end(void) {
 }
 
 /* Run the most overdue timer, an alarm or a VTimer handler; the earlier deadline goes first
- * (PSP-HLE-INTR-002, mask-vtimer-alarm and mask-alarm-vtimer). Returns 0 when none is due. */
-static int scheduler_timer_service_one(void) {
+ * (PSP-HLE-INTR-002, mask-vtimer-alarm and mask-alarm-vtimer). */
+static void scheduler_timer_service_one(void) {
     const int alarm = scheduler_alarm_due_slot();
     if (scheduler_vtimer_due() &&
         (alarm < 0 || sched_vtimer_next_deadline() < s_alarms[alarm].deadline)) {
-        scheduler_vtimer_service();
-        return 1;
+        scheduler_vtimer_service(0u);
+    } else {
+        scheduler_alarm_service_one();
     }
-    return scheduler_alarm_service_one();
 }
 
-/* The resume of a CpuSuspendIntr window that owes a VBLANK: the timers due by now run before it
- * (PSP-HLE-INTR-002: 18 of 18 windows, with the alarm due before and after the VBLANK). At most one
- * call per due timer, so an alarm that reschedules itself into the past leaves its later calls to
- * the service loop. A PSP's next call of such an alarm came about 215 us later; how it orders
- * against the VBLANK is unmeasured. */
+/* A timer that is due when a masked window ends. */
+typedef struct {
+    uint64_t deadline;
+    uint64_t order;      /* the tie-break within a kind: an alarm's set order, a VTimer's slot order */
+    uint32_t uid;
+    int is_vtimer;       /* an alarm goes first at equal deadlines, as in the service loop */
+} SchedWindowTimer;
+
+static int sched_window_timer_before(const SchedWindowTimer *a, const SchedWindowTimer *b) {
+    if (a->deadline != b->deadline) return a->deadline < b->deadline;
+    if (a->is_vtimer != b->is_vtimer) return a->is_vtimer < b->is_vtimer;
+    return a->order < b->order;
+}
+
+/* Run the handler of alarm `uid` if it is still armed and due. */
+static void scheduler_alarm_service_uid(uint32_t uid) {
+    for (unsigned i = 0; i < SCHED_ALARM_MAX; i++) {
+        if (s_alarms[i].uid != uid) continue;
+        if (s_alarms[i].deadline <= s_vtime_us) scheduler_alarm_deliver((int)i);
+        return;
+    }
+}
+
+/* The resume of a CpuSuspendIntr window that owes a VBLANK: every alarm and VTimer due at the resume
+ * runs before it, by due time (PSP-HLE-INTR-002: 18 of 18 windows with one alarm, due before or after
+ * the VBLANK). Each gets one call, by UID, so a timer that reschedules itself into the past neither
+ * takes another one's turn nor holds the VBLANK back; its later calls are left to the service loop. A
+ * PSP's next call of such an alarm came about 215 us later; how it orders against the VBLANK is
+ * unmeasured. A timer that an earlier handler cancelled or moved past now is not called. */
 static void scheduler_service_window_timers(void) {
     if (!s_interrupts_enabled || s_servicing_interrupts) return;
-    unsigned due = scheduler_vtimer_due() ? 1u : 0u;
-    for (unsigned i = 0; s_alarm_live && i < SCHED_ALARM_MAX; i++)
-        if (s_alarms[i].uid && s_alarms[i].deadline <= s_vtime_us) due++;
+    SchedWindowTimer due[SCHED_ALARM_MAX + SR_SCHED_VTIMER_DUE_MAX];
+    unsigned n = 0;
+    for (unsigned i = 0; s_alarm_live && i < SCHED_ALARM_MAX; i++) {
+        const SchedAlarm *a = &s_alarms[i];
+        if (a->uid && a->deadline <= s_vtime_us)
+            due[n++] = (SchedWindowTimer){ .deadline = a->deadline, .order = a->seq, .uid = a->uid };
+    }
+    if (scheduler_vtimer_due()) {
+        SrSchedVtimerDue vtimers[SR_SCHED_VTIMER_DUE_MAX];
+        const unsigned count = s_vtimer_list_due(vtimers, SR_SCHED_VTIMER_DUE_MAX);
+        for (unsigned i = 0; i < count; i++)
+            due[n++] = (SchedWindowTimer){ .deadline = vtimers[i].deadline, .order = i,
+                                           .uid = vtimers[i].uid, .is_vtimer = 1 };
+    }
     s_servicing_interrupts = 1;
-    while (due-- && s_interrupts_enabled && scheduler_timer_service_one()) {}
+    while (n && s_interrupts_enabled) {   /* a handler may return with interrupts suspended */
+        unsigned first = 0;
+        for (unsigned i = 1; i < n; i++)
+            if (sched_window_timer_before(&due[i], &due[first])) first = i;
+        const SchedWindowTimer next = due[first];
+        due[first] = due[--n];
+        if (next.is_vtimer) scheduler_vtimer_service(next.uid);
+        else scheduler_alarm_service_uid(next.uid);
+    }
     s_servicing_interrupts = 0;
 }
 
@@ -3203,7 +3249,7 @@ static void scheduler_service_pending(void) {
          * A due GE completion (opt-in model) sits between the two. */
         if (!(s_pending_interrupts & SCHED_INTR_VBLANK) && !s_pending_vblanks) {
             if (scheduler_ge_due()) scheduler_ge_service();
-            else (void)scheduler_timer_service_one();
+            else scheduler_timer_service_one();
             continue;
         }
         s_pending_interrupts &= ~SCHED_INTR_VBLANK;

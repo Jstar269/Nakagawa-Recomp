@@ -11022,7 +11022,7 @@ class IntrCellsRuntimeContractTests(unittest.TestCase):
 
     def test_vtimer_return_below_100us_reschedules_100us_on(self) -> None:
         self.assertIn("#define VTIMER_MIN_DELAY_US 100u", self.hle)
-        body = self._body(self.hle, "static void vtimer_service_one(void)")
+        body = self._body(self.hle, "static void vtimer_service_one(uint32_t only)")
         self.assertIn("t->schedule = scheduled + (delay < VTIMER_MIN_DELAY_US ? VTIMER_MIN_DELAY_US : delay);",
                       body)
 

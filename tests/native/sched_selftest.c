@@ -6366,6 +6366,178 @@ static void test_ge_timing_completion_is_an_idle_wake_source(void) {
            "GE timing: with no hooks registered the scheduler is unchanged");
 }
 
+/* The resume of a window that owes a VBLANK, with several timers due (#325). The log has one letter per
+ * handler call: an alarm's common word, a VTimer's id, 'G' a GE completion, 'V' a VBLANK. */
+enum { WIN_VTIMERS = 2 };
+typedef struct {
+    uint32_t uid, period;     /* the uid is the log letter; a zero period ends the timer */
+    uint64_t deadline;
+} WinVtimer;
+static WinVtimer g_win_vt[WIN_VTIMERS];
+static char g_win_log[32];
+static unsigned g_win_len, g_win_vblanks, g_win_depth, g_win_nested;
+static char g_win_repeats;                 /* the alarm that returns 2000 us; every other one ends */
+static char g_win_masks;                   /* the handler that returns with interrupts suspended */
+static uint32_t g_win_cancels;             /* the alarm the first handler cancels */
+
+static void win_put(char c) {
+    if (g_win_len + 1u < sizeof g_win_log) g_win_log[g_win_len++] = c;
+}
+static void win_put_vblanks(void) {
+    for (; g_win_vblanks < g_test_handler_calls; g_win_vblanks++) win_put('V');
+}
+/* What every timer handler does. It brackets itself with a suspend and a resume, as guest handlers
+ * may: that resume must not start another source inside the handler. */
+static void win_handler(char c) {
+    if (g_win_depth++) g_win_nested++;
+    win_put_vblanks();
+    win_put(c);
+    sched_resume_interrupts(sched_suspend_interrupts());
+    if (g_win_cancels) (void)sched_alarm_cancel(g_win_cancels);
+    g_win_cancels = 0u;
+    if (g_win_masks == c) (void)sched_suspend_interrupts();
+    g_win_depth--;
+}
+static void win_alarm_body(CpuState *s) {
+    const char c = (char)s->r[4];
+    win_handler(c);
+    s->r[2] = g_win_repeats == c ? 2000u : 0u;
+}
+static uint64_t win_vt_next(void) {
+    uint64_t next = SCHED_WAIT_FOREVER;
+    for (unsigned i = 0; i < WIN_VTIMERS; i++)
+        if (g_win_vt[i].uid && g_win_vt[i].deadline < next) next = g_win_vt[i].deadline;
+    return next;
+}
+static unsigned win_vt_list(SrSchedVtimerDue *out, unsigned max) {
+    unsigned n = 0;
+    for (unsigned i = 0; i < WIN_VTIMERS && n < max; i++)
+        if (g_win_vt[i].uid && g_win_vt[i].deadline <= s_vtime_us)
+            out[n++] = (SrSchedVtimerDue){ .deadline = g_win_vt[i].deadline, .uid = g_win_vt[i].uid };
+    return n;
+}
+static void win_vt_service(uint32_t only) {
+    WinVtimer *t = NULL;
+    for (unsigned i = 0; i < WIN_VTIMERS; i++) {
+        WinVtimer *c = &g_win_vt[i];
+        if (!c->uid || c->deadline > s_vtime_us || (only && c->uid != only)) continue;
+        if (!t || c->deadline < t->deadline) t = c;
+    }
+    if (!t) return;
+    const uint64_t scheduled = t->deadline;
+    t->deadline = SCHED_WAIT_FOREVER;
+    win_handler((char)t->uid);
+    if (t->period) t->deadline = scheduled + t->period;
+    else t->uid = 0u;
+}
+static void win_ge_service(void) {
+    win_put_vblanks();
+    win_put('G');
+    g_ge_fake_deadline = SCHED_WAIT_FOREVER;
+}
+
+/* Interrupts suspended at 100 us, a VBLANK due at 16683 us. */
+static uint32_t win_open(void) {
+    alarm_fixture();
+    begin_clock_fixture(1, 0u);
+    g_test_body = win_alarm_body;
+    s_cur = mk(0x24bu, TH_RUNNING, 20);
+    g_test_vblank_handler = 0x00001234u;
+    set_host_us(100u);
+    vtime_refresh();
+    scheduler_service_pending();                   /* the fixture's period due at 0 */
+    g_test_handler_calls = 0u;
+    s_vbl_next_us = 16683u;
+    memset(g_win_vt, 0, sizeof g_win_vt);
+    memset(g_win_log, 0, sizeof g_win_log);
+    g_win_len = g_win_vblanks = g_win_depth = g_win_nested = 0u;
+    g_win_repeats = g_win_masks = 0;
+    g_win_cancels = 0u;
+    g_ge_fake_deadline = SCHED_WAIT_FOREVER;
+    sched_set_vtimer_hooks(win_vt_next, win_vt_list, win_vt_service);
+    sched_set_ge_timing_hooks(ge_fake_next_deadline, win_ge_service);
+    return sched_suspend_interrupts();
+}
+static void win_vtimer(unsigned slot, char id, uint64_t deadline, uint32_t period) {
+    g_win_vt[slot] = (WinVtimer){ .uid = (uint32_t)id, .period = period, .deadline = deadline };
+}
+/* Resume at 20000 us and compare the calls. */
+static void win_close(uint32_t token, const char *calls, const char *what) {
+    set_host_us(20000u);
+    vtime_refresh();
+    expect(s_vblank_masked_pending && g_win_len == 0u, "the window holds every source back");
+    sched_resume_interrupts(token);
+    win_put_vblanks();
+    if (strcmp(g_win_log, calls) != 0)
+        fprintf(stderr, "window calls: got %s, want %s\n", g_win_log, calls);
+    expect(strcmp(g_win_log, calls) == 0, what);
+    expect(g_win_nested == 0u, "no handler of the window runs inside another");
+}
+
+/* MUTANT: count one VTimer, or bound the calls by a number instead of by UID -- the first three cases
+ *   fail; swap the alarm and the VTimer, or their tie -- the order cases fail; leave
+ *   s_servicing_interrupts clear in the window service -- handlers nest; drop its
+ *   s_interrupts_enabled test -- the masking case fails. */
+static void test_each_due_timer_of_a_masked_window_runs_once_before_its_vblank(void) {
+    uint32_t token = win_open();
+    win_vtimer(0, 'x', 4000u, 0u);
+    win_vtimer(1, 'y', 8000u, 0u);
+    win_close(token, "xyV", "two VTimers of one window both run before its VBLANK");
+
+    token = win_open();
+    g_win_repeats = 'a';
+    sched_alarm_set(3900u, ALARM_HANDLER, 'a');    /* due at 4000, then every 2000 */
+    sched_alarm_set(17900u, ALARM_HANDLER, 'b');
+    win_close(token, "abVaaaaaaaa", "a rescheduling alarm does not take a later alarm's turn");
+
+    token = win_open();
+    win_vtimer(0, 'x', 4000u, 8000u);              /* 4000, 12000, 20000 */
+    win_vtimer(1, 'y', 18000u, 0u);
+    win_close(token, "xyVxx", "nor does a rescheduling VTimer take a later VTimer's turn");
+
+    /* mask-vtimer-alarm and mask-alarm-vtimer: by due time, either way round. */
+    token = win_open();
+    win_vtimer(0, 'x', 4000u, 0u);
+    sched_alarm_set(7900u, ALARM_HANDLER, 'a');
+    win_close(token, "xaV", "an earlier VTimer runs before the alarm");
+    token = win_open();
+    win_vtimer(0, 'x', 8000u, 0u);
+    sched_alarm_set(3900u, ALARM_HANDLER, 'a');
+    win_close(token, "axV", "an earlier alarm runs before the VTimer");
+    token = win_open();
+    win_vtimer(0, 'x', 4000u, 0u);
+    sched_alarm_set(3900u, ALARM_HANDLER, 'a');
+    sched_alarm_set(3900u, ALARM_HANDLER, 'b');
+    win_close(token, "abxV", "equal due times keep the service loop's order");
+
+    token = win_open();
+    sched_alarm_set(3900u, ALARM_HANDLER, 'a');
+    g_win_cancels = sched_alarm_set(7900u, ALARM_HANDLER, 'b');
+    sched_alarm_set(8900u, ALARM_HANDLER, 'c');
+    win_close(token, "acV", "an alarm that an earlier handler cancelled is not called");
+
+    /* A handler that returns with interrupts suspended ends the delivery; the rest stays owed. */
+    token = win_open();
+    g_win_masks = 'a';
+    sched_alarm_set(3900u, ALARM_HANDLER, 'a');
+    sched_alarm_set(7900u, ALARM_HANDLER, 'b');
+    win_close(token, "a", "nothing runs after a handler that leaves interrupts suspended");
+    sched_resume_interrupts(1u);
+    win_put_vblanks();
+    expect(g_win_len == 3u && strchr(g_win_log, 'b') && strchr(g_win_log, 'V'),
+           "the next resume delivers the other alarm and the VBLANK");
+
+    /* The runtime's choice, unmeasured on a PSP: a GE completion runs after the window's VBLANK. */
+    token = win_open();
+    g_ge_fake_deadline = 2000u;
+    sched_alarm_set(3900u, ALARM_HANDLER, 'a');
+    win_close(token, "aVG", "a GE completion due in the window follows its VBLANK");
+
+    sched_set_vtimer_hooks(NULL, NULL, NULL);
+    sched_set_ge_timing_hooks(NULL, NULL);
+    s_host_ns_fn = NULL;
+}
+
 /* Turbo idle jump to a VTimer deadline: the jump reaches it and the handler, which releases the
  * only waiter, runs from the service step; the run does not end as a deadlock. The deadline lies
  * beyond the next VBLANK, so the idle wait steps a display period first and the jump in sched_run
@@ -6377,7 +6549,13 @@ static uint64_t g_vtj_deadline = SCHED_WAIT_FOREVER;
 static unsigned g_vtj_calls;
 static int g_vtj_resumed;
 static uint64_t vtj_next_deadline(void) { return g_vtj_deadline; }
-static void vtj_service_one(void) {
+static unsigned vtj_list_due(SrSchedVtimerDue *out, unsigned max) {
+    if (!max || g_vtj_deadline > s_vtime_us) return 0u;
+    out[0] = (SrSchedVtimerDue){ .deadline = g_vtj_deadline, .uid = 1u };
+    return 1u;
+}
+static void vtj_service_one(uint32_t uid) {
+    (void)uid;
     g_vtj_calls++;
     g_vtj_deadline = SCHED_WAIT_FOREVER;
     sched_wake(VTJ_OBJ);
@@ -6395,10 +6573,10 @@ static void test_turbo_jump_services_a_vtimer_deadline(void) {
     g_vtj_deadline = SCHED_WAIT_FOREVER;
     g_vtj_calls = 0;
     g_vtj_resumed = 0;
-    sched_set_vtimer_hooks(vtj_next_deadline, vtj_service_one);
+    sched_set_vtimer_hooks(vtj_next_deadline, vtj_list_due, vtj_service_one);
     g_test_body = vtimer_jump_body;
     sched_run(VTJ_ENTRY, 0u, 0u);
-    sched_set_vtimer_hooks(NULL, NULL);
+    sched_set_vtimer_hooks(NULL, NULL, NULL);
     s_host_ns_fn = NULL;
     expect(g_vtj_calls == 1u, "turbo jump: the VTimer handler runs at its deadline");
     expect(g_vtj_resumed, "turbo jump: the waiter it released resumes instead of a deadlock stop");
@@ -9174,6 +9352,7 @@ int main(int argc, char **argv) {
     test_alarm_cancel_and_ordering();
     test_alarm_waits_for_enabled_interrupts_and_follows_vblank();
     test_alarms_of_a_masked_window_run_before_its_vblank();
+    test_each_due_timer_of_a_masked_window_runs_once_before_its_vblank();
     test_alarm_is_a_wake_source_for_the_idle_scheduler();
     test_ge_timing_completion_is_an_interrupt_source();
     test_ge_timing_completion_is_an_idle_wake_source();

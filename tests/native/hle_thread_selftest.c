@@ -79724,6 +79724,7 @@ static unsigned s_vth_calls;
 static uint32_t s_vth_uid[8], s_vth_common[8], s_vth_returns[8];
 static uint64_t s_vth_sched[8], s_vth_actual[8];
 static int s_vth_intr[8];
+static uint64_t s_vth_episodes[8];   /* VBLANK episodes served before the call */
 static int s_vth_cancel_inside;
 static uint32_t s_vth_cancel_self_rc, s_vth_cancel_zero_rc;
 
@@ -79756,6 +79757,7 @@ static void vth_handler_fn(CpuState *cpu) {
         s_vth_common[n] = cpu->r[7];
         s_vth_intr[n] = sched_is_intr_context();
     }
+    if (n < 8u) s_vth_episodes[n] = s_vblank_episodes_served;
     if (s_vth_cancel_inside) {
         s_vth_cancel_self_rc = vt_call(NID_VT_CANCEL_HANDLER, cpu->r[4], 0u);
         s_vth_cancel_zero_rc = vt_call(NID_VT_CANCEL_HANDLER, 0u, 0u);
@@ -79929,6 +79931,36 @@ static void test_vtimer_handler_return_below_100us_reschedules_100us_on(void) {
     expect(s_vth_calls == 4u && s_vth_uid[3] == vt && s_vth_sched[0] == 10000u &&
                s_vth_sched[1] == 15000u && s_vth_sched[2] == 45000u && s_vth_sched[3] == 46000u,
            "returns of 100 us and more count from the scheduled time as returned");
+    s_cur = -1;
+    s_pace_on = saved_pace;
+}
+
+/* #325 (PSP-HLE-INTR-002 measured one timer with a VBLANK): both VTimers that came due inside a
+ * CpuSuspendIntr window run before the window's VBLANK, one call each, and the first one's later
+ * call after it.
+ * MUTANT: ignore the uid in vtimer_service_one -- the first timer takes the second one's turn. */
+static void test_vtimers_of_a_masked_window_run_before_its_vblank(void) {
+    int saved_pace = s_pace_on;
+    vth_fixture();
+    uint32_t a = vt_create_named("vth-win-a"), b = vt_create_named("vth-win-b");
+    expect(vt_call(NID_VT_START, a, 0u) == 0u && vt_call(NID_VT_START, b, 0u) == 0u,
+           "both timers start");
+    s_vth_returns[0] = 2000u;         /* the first timer's next call, at 6000, is late too */
+    expect(vth_set(a, 4000u, VTH_ENTRY, 0u) == 0u && vth_set(b, 8000u, VTH_ENTRY, 0u) == 0u,
+           "both handlers are set");
+    const uint64_t episodes = s_vblank_episodes_served;
+    const uint32_t token = sched_suspend_interrupts();
+    s_vbl_next_us = 2005000u;
+    s_vtime_us = 2010000u;
+    sched_resume_interrupts(token);
+    s_vbl_next_us = UINT64_MAX;
+    expect(s_vth_calls == 3u && s_vblank_episodes_served == episodes + 1u,
+           "the resume delivers three timer calls and one VBLANK");
+    expect(s_vth_uid[0] == a && s_vth_sched[0] == 4000u && s_vth_uid[1] == b &&
+               s_vth_sched[1] == 8000u && s_vth_episodes[1] == episodes,
+           "each timer has run once before the VBLANK");
+    expect(s_vth_uid[2] == a && s_vth_sched[2] == 6000u && s_vth_episodes[2] == episodes + 1u,
+           "the first timer's late second call follows the VBLANK");
     s_cur = -1;
     s_pace_on = saved_pace;
 }
@@ -84871,6 +84903,7 @@ static int hle_selftest_main(int argc, char **argv) {
         test_vtimer_handler_runs_at_its_schedule_and_reschedules();
         test_vtimer_handler_catches_up_and_refuses_cancel_inside();
         test_vtimer_handler_return_below_100us_reschedules_100us_on();
+        test_vtimers_of_a_masked_window_run_before_its_vblank();
         fprintf(stderr, "vtimer: %d checks, %d failures\n", s_checks, s_failures);
         free(g_mem_base);
         return s_failures ? 1 : 0;
@@ -85251,6 +85284,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_vtimer_handler_runs_at_its_schedule_and_reschedules();
     test_vtimer_handler_catches_up_and_refuses_cancel_inside();
     test_vtimer_handler_return_below_100us_reschedules_100us_on();
+    test_vtimers_of_a_masked_window_run_before_its_vblank();
     test_lwmutex_hardware_codes();
     test_trylock600_cells();
     test_thread_exit_status_zero_uid();

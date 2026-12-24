@@ -1873,7 +1873,7 @@ One console is one data point; see §11. Nothing here closes issue #70
 
   | Evidence id | Cells cited | Not cited | Outcome (2026-12-23) |
   | --- | --- | --- | --- |
-  | `PSP-HLE-INTR-002` | `vbl-register`, `free-*`, `mask-*`, `hold-*`, `vbl-release` | `hle-intr-order-done`; the game context; two alarms with the same due time; GE and other interrupts | MEASURED: 38 records and the done record, all PASS |
+  | `PSP-HLE-INTR-002` | `vbl-register`, `free-*`, `mask-*`, `hold-*`, `vbl-release` | `hle-intr-order-done`; the game context; two timers with the same due time; more than one timer together with a VBLANK; the VCOUNT a timer's handler reads before the window's VBLANK; GE and other interrupts | MEASURED: 38 records and the done record, all PASS |
 
   What it establishes (#325), in all three passes of each cell and on all three boots:
   - *A VBLANK and an alarm that came due inside one `sceKernelCpuSuspendIntr` window:* the alarm's handler runs first
@@ -1887,9 +1887,15 @@ One console is one data point; see §11. Nothing here closes issue #70
     alarm inside another alarm's handler each run after that handler has returned, 70 to 220 us later.
 
   Runtime comparison: `src/rt/sched.c` ran a VBLANK before every due alarm. At the resume of a window that owes a
-  VBLANK it now runs the due timers first (`test_alarms_of_a_masked_window_run_before_its_vblank` in
-  `tests/native/sched_selftest.c`). The other rows match it. Which of the two a PSP takes first when both come due
-  with interrupts enabled is a matter of time order there, and stays as it was here.
+  VBLANK it now runs the due timers first, by due time and one call each
+  (`test_alarms_of_a_masked_window_run_before_its_vblank` and
+  `test_each_due_timer_of_a_masked_window_runs_once_before_its_vblank` in `tests/native/sched_selftest.c`). Which of
+  the two a PSP takes first when both come due with interrupts enabled is a matter of time order there, and stays as it
+  was here. The other rows match in order, with one difference: a rescheduling alarm that fell behind
+  (`mask-alarm-again`) makes all its late calls here before `sceKernelCpuResumeIntr` returns, with no time for the
+  interrupted thread between them. That predates this change and stays open in #325. Three things are this runtime's
+  choice and not measured: several timers before one VBLANK, a GE completion that waited in the window running after its
+  VBLANK and so after those timers, and a timer's handler reading the VCOUNT that the resume has already credited.
 
 - **PSP-3000 single-case run of `hle-io-seek-edges` (2026-11-11 UTC)**: one PSP-3000, XMB context, one launch on
   its own boot (boot 192) after the `transport-write` preflight (PSP-TRANSPORT-001 is not re-cited). Firmware

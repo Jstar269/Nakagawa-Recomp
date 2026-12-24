@@ -3075,11 +3075,19 @@ void     sched_set_ge_timing_hooks(SrSchedGeNextDeadline next_deadline, SrSchedG
  * called. */
 void     sched_set_ge_waiting_hook(SrSchedGeServiceDue deliver_waiting);
 /* VTimer handlers (hle.c): the earliest guest-time deadline of a running VTimer with a
- * handler (UINT64_MAX when none), and the interrupt-service step that runs the most overdue
- * handler once.  With no hooks registered the scheduler behaves as before. */
+ * handler (UINT64_MAX when none), the list of the handlers due now (at most `max`; returns how
+ * many it wrote), and the interrupt-service step that runs one due handler once: the timer `uid`,
+ * or the most overdue one for uid 0.  With no hooks registered the scheduler behaves as before. */
+#define SR_SCHED_VTIMER_DUE_MAX 64u
+typedef struct {
+    uint64_t deadline;
+    uint32_t uid;
+} SrSchedVtimerDue;
 typedef uint64_t (*SrSchedVtimerNextDeadline)(void);
-typedef void (*SrSchedVtimerServiceOne)(void);
+typedef unsigned (*SrSchedVtimerListDue)(SrSchedVtimerDue *out, unsigned max);
+typedef void (*SrSchedVtimerServiceOne)(uint32_t uid);
 void     sched_set_vtimer_hooks(SrSchedVtimerNextDeadline next_deadline,
+                                SrSchedVtimerListDue list_due,
                                 SrSchedVtimerServiceOne service_one);
 /* hle.c's user-partition overlap test: sched.c refuses a thread stack range it reports. */
 typedef int (*SrSchedStackRangeRefusal)(uint32_t base, uint32_t end);
