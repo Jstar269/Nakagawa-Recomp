@@ -788,6 +788,14 @@ static void test_panel(const char *root) {
         "_S TEST-00007\n"
         "_C0 Another game's\n"
         "_L 0x00001005 0x00000005\n";
+    static const char twice_file[] =
+        "_S TEST-00006\n"
+        "_C1 Listed twice\n"
+        "_L 0x00001000 0x00000001\n"
+        "_C0 Another\n"
+        "_L 0x00001006 0x00000006\n"
+        "_C0 Listed twice\n"
+        "_L 0x00001000 0x00000001\n";
     const char sep = nk_platform_path_separator();
     NkCheatPanel panel;
     NkCheatInfo info;
@@ -895,6 +903,24 @@ static void test_panel(const char *root) {
     assert(!panel.chosen && panel.count == 3u && panel.on[1] == 1u);
     assert(nk_cheat_panel_set(&panel, 1u, false, error, sizeof(error)));
     assert(panel.problem[0] == '\0' && panel.chosen && panel.on[0] == 0u && panel.on[1] == 0u);
+    assert(remove(panel.choices) == 0);
+    nk_cheat_panel_close(&panel);
+
+    /* A cheat the file lists twice is one choice: either row turns both on and off. A choice that
+       cannot be saved (a folder stands where its file goes) leaves each row as it was. */
+    put_text(own, twice_file);
+    assert(nk_cheat_panel_open(&panel, root, "TEST00006"));
+    assert(panel.count == 3u && panel.on[0] == 1u && panel.on[1] == 0u && panel.on[2] == 0u);
+    assert(nk_platform_mkdir_p(panel.choices));
+    assert(!nk_cheat_panel_set(&panel, 2u, true, error, sizeof(error)) && strstr(error, "could not be saved"));
+    assert(panel.on[0] == 1u && panel.on[1] == 0u && panel.on[2] == 0u);
+    assert(nk_platform_remove_tree(panel.choices, NULL));
+    assert(nk_cheat_panel_set(&panel, 0u, false, error, sizeof(error)));
+    assert(panel.on[0] == 0u && panel.on[1] == 0u && panel.on[2] == 0u);
+    assert(nk_cheat_panel_set(&panel, 2u, true, error, sizeof(error)));
+    assert(panel.on[0] == 1u && panel.on[1] == 0u && panel.on[2] == 1u);
+    assert(nk_cheat_panel_set(&panel, 2u, false, error, sizeof(error)));
+    assert(panel.on[0] == 0u && panel.on[1] == 0u && panel.on[2] == 0u);
     assert(remove(panel.choices) == 0);
     nk_cheat_panel_close(&panel);
     assert(remove(own) == 0 && remove(database) == 0);
