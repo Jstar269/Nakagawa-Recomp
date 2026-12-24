@@ -343,6 +343,14 @@ static int extensions(const char *path, const char *mode, const char *plain) {
         CHECK(iso_lookup("long name.txt", &lba, &size) == 0 && lba == 31);
         return 0;
     }
+    /* A failed read of the long names is no damage: the next try finds them. */
+    if (!strcmp(mode, "long-io")) {
+        short_at = 21 * 2048;
+        CHECK(iso_list("", 0, &e) == -1);
+        short_at = -1;
+        CHECK(iso_list("SUB", 0, &e) == 1 && !strcmp(e.name, apple));
+        return 0;
+    }
     if (!strcmp(mode, "short") || !strcmp(mode, "error")) {
         CHECK(iso_lookup("MULTI.BIN", &token, &size) == 0 && size == 2052);
         short_at = 34 * 2048;
@@ -1090,6 +1098,9 @@ class TestPublicIsoVfsC(unittest.TestCase):
     def test_continuation_read_failure(self):
         self.run_image(_extension_disc(), "ce-io", "ISO_CE_READ")
 
+    def test_long_name_read_failure(self):
+        self.run_image(_extension_disc(), "long-io", "ISO_DIRECTORY_READ")
+
     def test_section_growth(self):
         tail = (_extended_record(b"MULTI.BIN;1", 30, 2048, 128) * 31
                 + _extended_record(b"MULTI.BIN;1", 34, 4))
@@ -1187,13 +1198,16 @@ class TestPublicIsoVfsC(unittest.TestCase):
         data = (data + root).ljust(140 * 2048 + (1 << 20), b"\0")
         self.run_image(data, "damaged", "ISO_MULTI_EXTENT")
 
-    def test_a_bad_long_name_in_every_section_leaves_the_split_file(self):
+    def test_a_bad_long_name_leaves_the_split_file(self):
         bad = _susp(b"NM", b"\0/x")
-        data = _extension_disc(tail=_extended_record(b"MULTI.BIN;1", 34, 4, system=bad))
-        root = data[20 * 2048:21 * 2048].replace(_extended_record(b"MULTI.BIN;1", 30, 2048, 128),
-                                                 _extended_record(b"MULTI.BIN;1", 30, 2048, 128, bad))
-        data[20 * 2048:21 * 2048] = root[:2048]
-        self.run_image(data, "badlong", "ISO_RR_NAME")
+        # In each section, or in the first one only.
+        for later in (bad, _susp(b"NM", b"\0x")):
+            with self.subTest(later=later):
+                data = _extension_disc(tail=_extended_record(b"MULTI.BIN;1", 34, 4, system=later))
+                root = data[20 * 2048:21 * 2048].replace(_extended_record(b"MULTI.BIN;1", 30, 2048, 128),
+                                                         _extended_record(b"MULTI.BIN;1", 30, 2048, 128, bad))
+                data[20 * 2048:21 * 2048] = root[:2048]
+                self.run_image(data, "badlong", "ISO_RR_NAME")
 
     def test_a_damaged_list_of_long_names_leaves_the_plain_names(self):
         note = b"ISO_MALFORMED_DIRECTORY: disc folder '%s': its list of long file names is damaged; its plain names are used"
