@@ -2279,8 +2279,13 @@ class LiveManifestTests(unittest.TestCase):
         code = re.compile(r"0x8[0-9A-Fa-f]{7}(?![0-9A-Fa-f])")
         constants: dict[str, list[str]] = {}
         bodies: dict[str, list[str]] = {}
-        for path in sorted((ROOT / "src" / "rt").glob("*.[ch]")):
-            text = hle_manifest._strip_comments(path.read_text(encoding="utf-8"))
+        sources = [text for _, text in hle_manifest.runtime_hle_sources()]
+        # What the handlers call or name outside their own files. A code that moves elsewhere fails here.
+        sources += [
+            (ROOT / "src" / "rt" / name).read_text(encoding="utf-8")
+            for name in ("evf.h", "hle_internal.h", "sce_kernel_errors.h", "mpeg.c", "sched.c")
+        ]
+        for text in map(hle_manifest._strip_comments, sources):
             for found in re.finditer(
                 r"(?m)^[ \t]*#[ \t]*define[ \t]+(\w+)(?:\([^)]*\))?[ \t]+((?:.*\\\n)*.*)$", text
             ):
