@@ -1,6 +1,6 @@
 # PROVENANCE.md — `tests/fixtures/homebrew_corpus/`
 
-The public PSP homebrew corpus (#2144) lists open-source PSPSDK sample programs for a smoke test without title patches. **No upstream source is copied into this repository.** The programs ship in the PSPDEV release archive that [`assets/upstream/pspdev.lock.json`](../../../assets/upstream/pspdev.lock.json) already pins by SHA-256 (the same pinned download CI uses for the showcase and profile-zero builds), and `corpus.json` names each file by its Git blob ID. A test (`tools/test_homebrew_corpus.py`) recomputes those IDs from an installed PSPDEV, so a toolchain carrying other bytes fails instead of being used.
+The public PSP homebrew corpus (#2144) lists open-source PSPSDK sample programs, and one SDL program of this project's own, for a smoke test without title patches. **No upstream source is copied into this repository.** The PSPSDK programs ship in the PSPDEV release archive that [`assets/upstream/pspdev.lock.json`](../../../assets/upstream/pspdev.lock.json) already pins by SHA-256 (the same pinned download CI uses for the showcase and profile-zero builds), and `corpus.json` names each file by its Git blob ID. A test (`tools/test_homebrew_corpus.py`) recomputes those IDs from an installed PSPDEV, so a toolchain carrying other bytes fails instead of being used.
 
 ## Upstream source
 
@@ -32,6 +32,7 @@ Kind for every row: **referenced byte-identical**, not copied. Local deltas: non
 - `gu-cube` (Cube Sample): copyright 2005 Jesper Svennevid.
 - `controller-basic` (Basic controller sample): copyright 2005 Donour Sizemore; 2005 James Forshaw; 2005 John Kelley; 2005 Marcus R. Brown.
 - `audio-polyphonic` (Polyphonic sample by Shine): copyright 2005 Frank Buss.
+- `sdl-rect` (SDL Rectangle): copyright 2026 the Nakagawa Recomp authors, GPL-3.0-or-later. No PSPSDK sample uses SDL, so this one is written here.
 
 The former Savedata Sample candidate by weltall is absent from the locked PSPDEV archive. Savedata smoke
 coverage still needs a source that can be verified against its delivery pin.
@@ -42,4 +43,5 @@ coverage still needs a source that can be verified against its delivery pin.
 | --- | --- |
 | `corpus.json` | project-authored: the selection, pins and expected results |
 | `PROVENANCE.md` | project-authored manifest |
+| `sdl-rect/Makefile`, `sdl-rect/main.c` | project-authored: a program for the public SDL 2 interface. It links the SDL 2 of the installed PSPDEV release; no SDL source or binary is in this repository |
 | `tools/homebrew_corpus.py`, `tools/test_homebrew_corpus.py` | project-authored loader, validator and tests |

@@ -162,7 +162,8 @@ custom-firmware-only imports are refused later, when code generation reads the p
 ## Homebrew corpus
 
 The public homebrew corpus ([#2144](https://github.com/Jstar269/nakagawa-recomp/issues/2144)) lists
-three PSPSDK samples shipped in the pinned PSPDEV release. Build a guest ELF with the installed release:
+three PSPSDK samples shipped in the pinned PSPDEV release and one SDL program of this project's own
+([#5678](https://github.com/Jstar269/nakagawa-recomp/issues/5678)). Build a guest ELF with the installed release:
 
 ```sh
 python tools/homebrew_corpus.py build gu-cube --pspdev /usr/local/pspdev --out build/cube.elf
@@ -186,13 +187,14 @@ expected background. It pauses the running sample once and requires a drawn paus
 
 The table shows the results recorded in the corpus manifest.
 
-| Program | PSPSDK sample | Smoke checks | Recorded result |
+| Program | Source | Smoke checks | Recorded result |
 | :--- | :--- | :--- | :--- |
 | `gu-cube` | `gu/cube` | first_frame, nonblank_frame | unmeasured |
+| `sdl-rect` | [`sdl-rect`](../tests/fixtures/homebrew_corpus/sdl-rect/main.c) (project) | first_frame, nonblank_frame | unmeasured |
 | `controller-basic` | `controller/basic` | first_frame, scripted_input | unmeasured |
 | `audio-polyphonic` | `audio/polyphonic` | first_frame, audio_output | unmeasured |
 
-All three guest ELFs built from the pinned PSPDEV release on Ubuntu WSL at `8027a094c`
+The three samples' guest ELFs built from the pinned PSPDEV release on Ubuntu WSL at `8027a094c`
 ([build record in PR #2957](https://github.com/Jstar269/nakagawa-recomp/pull/2957)). At that revision, `gu-cube`
 passed hosted Linux CI with 120 accepted presents
 ([CI job for PR #2957](https://github.com/Jstar269/nakagawa-recomp/actions/runs/45262935674/job/138021471023#step:50:1)).

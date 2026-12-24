@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "description": "Public PSP homebrew corpus for the no-title-hacks smoke (#2144). Sources are not vendored: they ship in the pinned PSPDEV release archive and are byte-identical to the pinned PSPSDK commit.",
+  "description": "Public PSP homebrew corpus for the no-title-hacks smoke (#2144). PSPSDK sources are not vendored: they ship in the pinned PSPDEV release archive and are byte-identical to the pinned PSPSDK commit.",
   "source": {
     "project": "PSPSDK",
     "repository": "https://github.com/pspdev/pspsdk",
@@ -74,6 +74,34 @@
         "status": "UNMEASURED",
         "issue": null,
         "note": "3D triangles through sceGu; the generality proof for the GE path with no title patches."
+      }
+    },
+    {
+      "id": "sdl-rect",
+      "title": "SDL Rectangle",
+      "source": "project",
+      "sample_dir": "sdl-rect",
+      "target": "sdl_rect",
+      "files": [
+        {
+          "path": "sdl-rect/Makefile"
+        },
+        {
+          "path": "sdl-rect/main.c"
+        }
+      ],
+      "shared_files": [],
+      "copyright": [
+        "2026 the Nakagawa Recomp authors"
+      ],
+      "smoke_checks": [
+        "first_frame",
+        "nonblank_frame"
+      ],
+      "expected": {
+        "status": "UNMEASURED",
+        "issue": null,
+        "note": "SDL 2 opens its screen, which starts its headphone-remote thread (#5678), and draws one rectangle."
       }
     },
     {

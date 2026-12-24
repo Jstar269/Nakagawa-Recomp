@@ -7,7 +7,9 @@ The corpus lists open-source PSPSDK sample programs. Their sources are not copie
 this repository: they ship in the PSPDEV release archive that ``assets/upstream/pspdev.lock.json``
 pins by SHA-256, and each file is named here by the Git blob SHA-1 it has at one exact PSPSDK
 commit. ``verify_sources`` recomputes those blob IDs from an installed PSPDEV, so a PSPDEV that
-carries different sources than the pin is reported, never used silently.
+carries different sources than the pin is reported, never used silently. A program with
+``"source": "project"`` is this project's own: its files stand beside ``corpus.json``, and only
+the libraries it links come from the PSPDEV.
 
 Build one guest ELF from an installed copy of the locked PSPDEV release:
 
@@ -36,6 +38,8 @@ PSPDEV_LOCK_PATH = ROOT / "assets" / "upstream" / "pspdev.lock.json"
 #: Licences GPL-3.0-or-later can take in (AGENTS.md Section 4); the corpus admits only these.
 COMPATIBLE_LICENSES = frozenset({"BSD-3-Clause", "BSD-2-Clause", "MIT", "Apache-2.0", "Zlib", "CC0-1.0", "Unlicense"})
 MIN_PROGRAMS = 3
+#: A program's ``source`` when its files are tracked beside the corpus file.
+PROJECT_SOURCE = "project"
 
 _SHA1 = re.compile(r"[0-9a-f]{40}")
 _SHA256 = re.compile(r"[0-9a-f]{64}")
@@ -73,13 +77,17 @@ def _is_contained_relative(path: object) -> TypeGuard[str]:
     return all(part not in ("", ".", "..") for part in path.split("/"))
 
 
-def _check_file_entry(program_id: str, entry: dict[str, Any], seen: set[str]) -> None:
+def _check_file_entry(program_id: str, entry: dict[str, Any], seen: set[str], *, project: bool = False) -> None:
     path = entry.get("path")
     if not _is_contained_relative(path):
         _fail(f"{program_id}: a file path must be relative and stay inside the samples root: {path!r}")
     if path in seen:
         _fail(f"{program_id}: {path} is listed twice")
     seen.add(path)
+    if project:
+        if set(entry) != {"path"}:
+            _fail(f"{program_id}: {path} is tracked here, so its path is all the corpus says of it")
+        return
     if not _SHA1.fullmatch(str(entry.get("git_blob_sha1", ""))):
         _fail(f"{program_id}: {path} has no 40-hex git_blob_sha1")
     upstream = entry.get("upstream_path")
@@ -124,9 +132,12 @@ def validate(corpus: dict[str, Any], lock: dict[str, Any] | None = None) -> None
         if not isinstance(program_id, str) or not _ID.fullmatch(program_id) or program_id in ids:
             _fail(f"program id {program_id!r} is malformed or repeated")
         ids.add(program_id)
+        project = program.get("source") == PROJECT_SOURCE
+        if "source" in program and not project:
+            _fail(f"{program_id}: source must be {PROJECT_SOURCE!r}, or left out for a pinned PSPSDK sample")
         seen: set[str] = set()
         for entry in program.get("files", []) + program.get("shared_files", []):
-            _check_file_entry(program_id, entry, seen)
+            _check_file_entry(program_id, entry, seen, project=project)
         sample_dir = program.get("sample_dir")
         if not isinstance(sample_dir, str) or not sample_dir:
             _fail(f"{program_id}: sample_dir is required")
@@ -177,6 +188,8 @@ def verify_sources(corpus: dict[str, Any], samples_root: Path) -> list[str]:
     root = samples_root.resolve()
     differences: list[str] = []
     for program in corpus["programs"]:
+        if program.get("source") == PROJECT_SOURCE:
+            continue
         for entry in program["files"] + program["shared_files"]:
             try:
                 _pinned_source(entry, root)
@@ -186,7 +199,7 @@ def verify_sources(corpus: dict[str, Any], samples_root: Path) -> list[str]:
 
 
 def build_program(program_id: str, pspdev: Path, out: Path) -> None:
-    """Build a pinned sample's guest ELF in scratch and write it to a new output file."""
+    """Build a corpus program's guest ELF in scratch and write it to a new output file."""
     corpus = load_corpus()
     validate(corpus)
     program = next((item for item in corpus["programs"] if item["id"] == program_id), None)
@@ -205,7 +218,10 @@ def build_program(program_id: str, pspdev: Path, out: Path) -> None:
     with tempfile.TemporaryDirectory(prefix="nk-homebrew-") as temp:
         root = Path(temp)
         for entry in program["files"] + program["shared_files"]:
-            data = _pinned_source(entry, samples_root)
+            if program.get("source") == PROJECT_SOURCE:
+                data = (CORPUS_PATH.parent / entry["path"]).read_bytes()
+            else:
+                data = _pinned_source(entry, samples_root)
             destination = root / entry["path"]
             destination.parent.mkdir(parents=True, exist_ok=True)
             destination.write_bytes(data)
@@ -220,8 +236,8 @@ def build_program(program_id: str, pspdev: Path, out: Path) -> None:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     commands = parser.add_subparsers(dest="command", required=True)
-    build = commands.add_parser("build", help="build one sample's PSP ELF from a locked PSPDEV installation")
-    build.add_argument("program", help="sample ID from the corpus manifest")
+    build = commands.add_parser("build", help="build one program's PSP ELF with a locked PSPDEV installation")
+    build.add_argument("program", help="program ID from the corpus manifest")
     build.add_argument("--pspdev", type=Path, required=True)
     build.add_argument("--out", type=Path, required=True, help="new output ELF file")
     args = parser.parse_args()

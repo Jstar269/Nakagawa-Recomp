@@ -257,6 +257,40 @@ class CorpusPinTests(unittest.TestCase):
         broken["programs"][0]["expected"]["issue"] = 308
         homebrew_corpus.validate(broken)
 
+    def test_a_project_program_is_built_from_the_tracked_files(self) -> None:
+        program = next(item for item in self.corpus["programs"] if item["id"] == "sdl-rect")
+        self.assertEqual(program["source"], homebrew_corpus.PROJECT_SOURCE)
+        folder = homebrew_corpus.CORPUS_PATH.parent
+        tracked = {f"sdl-rect/{path.name}" for path in (folder / "sdl-rect").iterdir()}
+        self.assertEqual({entry["path"] for entry in program["files"]}, tracked)
+
+        def refused(mutate, message: str) -> None:
+            broken = copy.deepcopy(self.corpus)
+            mutate(next(item for item in broken["programs"] if item["id"] == "sdl-rect"))
+            with self.assertRaisesRegex(homebrew_corpus.CorpusError, message):
+                homebrew_corpus.validate(broken)
+
+        refused(lambda p: p.update(source="elsewhere"), "source must be 'project'")
+        refused(lambda p: p.pop("source"), "40-hex git_blob_sha1")
+        refused(lambda p: p["files"][0].update(git_blob_sha1="0" * 40), "its path is all")
+        refused(lambda p: p["files"][0].update(path="../corpus.json"), "inside the samples root")
+
+        with tempfile.TemporaryDirectory(prefix="nk-corpus-project-") as tmp:
+            pspdev, output = Path(tmp) / "pspdev", Path(tmp) / "out.elf"
+            (pspdev / "bin").mkdir(parents=True)
+            for tool in ("psp-gcc", "psp-config"):
+                (pspdev / "bin" / tool).touch()
+
+            def make(argv: list[str], *, cwd: Path, **_: object) -> None:
+                self.assertEqual(argv, ["make", "sdl_rect.elf"])
+                for entry in program["files"]:
+                    self.assertEqual((cwd.parent / entry["path"]).read_bytes(), (folder / entry["path"]).read_bytes())
+                (cwd / "sdl_rect.elf").write_bytes(b"elf")
+
+            with patch.object(homebrew_corpus.subprocess, "run", side_effect=make):
+                homebrew_corpus.build_program("sdl-rect", pspdev, output)
+            self.assertEqual(output.read_bytes(), b"elf")
+
     def test_git_blob_id_matches_git(self) -> None:
         self.assertEqual(homebrew_corpus.git_blob_sha1(b"hello world"),
                          "95d09f2b10159347eece71399a7e2e907ea3df4f")
@@ -553,6 +587,9 @@ class CorpusRecordsTests(unittest.TestCase):
             self.assertIn(pin, self.provenance)
         for program in self.corpus["programs"]:
             for entry in program["files"] + program["shared_files"]:
+                if program.get("source") == homebrew_corpus.PROJECT_SOURCE:
+                    self.assertIn(f"`{entry['path']}`", self.provenance)
+                    continue
                 self.assertIn(entry["git_blob_sha1"], self.provenance, entry["path"])
                 self.assertIn(entry["upstream_path"], self.provenance, entry["path"])
 
