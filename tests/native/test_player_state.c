@@ -9609,6 +9609,30 @@ static void test_build_queue(PlayerApp *app, const char *user_root) {
     queue->entries[1] = queue->entries[2];
     queue->entries[2] = queue->entries[3];
     queue->count = 3;
+    {
+        /* #5910: the same for one version of a game whose image left the library while the
+           game's other version waits too. The disc ID is still there, so only the image tells.
+           The version pressed moves, past the one the screen doesn't show.
+           Failing before: Up changed places with that one, and the screen stayed as it was. */
+        PlayerRebuildEntry kept[3];
+        memcpy(kept, queue->entries, sizeof(kept));
+        assert(strcmp(kept[1].disc_id, "ULUS99998") == 0 && kept[1].image);
+        queue->entries[2] = kept[1];
+        queue->entries[1].pinned = queue->entries[2].pinned = true;
+        queue->entries[1].image = kept[1].image ^ 1u;
+        snprintf(queue->entries[2].variant, sizeof(queue->entries[2].variant), "fixture-60hz");
+        assert(player_app_build_queue_entry_game(app, 1) < 0 &&
+               player_app_build_queue_entry_game(app, 2) >= 0);
+        assert(player_app_build_queue_edit(app, 2, -1));
+        assert(strcmp(queue->entries[0].variant, "fixture-60hz") == 0 &&
+               queue->entries[1].image == (kept[1].image ^ 1u) &&
+               strcmp(queue->entries[2].disc_id, "ULUS99995") == 0);
+        assert(!player_app_build_queue_edit(app, 0, -1));
+        assert(player_app_build_queue_edit(app, 0, 1));
+        assert(strcmp(queue->entries[0].disc_id, "ULUS99995") == 0 &&
+               strcmp(queue->entries[2].variant, "fixture-60hz") == 0);
+        memcpy(queue->entries, kept, sizeof(kept));
+    }
     (void)player_app_rebuild_queue_save(app);
     printf("[PLAYER_STATE_TEST] the build queue reorders PASS\n");
 

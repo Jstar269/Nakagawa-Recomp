@@ -447,7 +447,7 @@ struct PlayerUiNk {
     char queue_follow_disc[MAX_DISC_ID_LEN];
     char queue_follow_variant[NK_MAX_ENHANCEMENT_PACKAGE_ID];
     NkUiId queue_follow_base;
-    bool queue_follow_back;
+    NkUiId queue_follow_button;  /* a button below the rows that takes the focus next, or 0 */
     char build_queue_line[96];   /* the build card's "2 more games wait..." */
     /* After a removal the library focuses the tile that took its place. */
     bool library_focus_pending;
@@ -2414,7 +2414,9 @@ static void player_ui_follow_entry(PlayerUiNk *player, const PlayerRebuildEntry 
 
 /* The build queue (PLAYER_UI_ROUTE_QUEUE): a page of rows, and after Up,
    Down or Remove the focus stays with the game it moved (or, after a
-   removal, the next game's Remove). The changes themselves go to main.c. */
+   removal, the next game's Remove, or Back when one game or none is left to
+   wait). A paging button that turns off hands the focus to the other one.
+   The changes themselves go to main.c. */
 static PlayerUiAction player_ui_render_queue(PlayerUiNk *player, const PlayerApp *app,
                                              NkUiScale scale) {
     static int list[MAX_LIBRARY_GAMES];
@@ -2499,11 +2501,13 @@ static PlayerUiAction player_ui_render_queue(PlayerUiNk *player, const PlayerApp
                                     : PLAYER_UI_ID_QUEUE_REMOVE_BASE;
         }
         nk_ui_focus(player->ui, row->building ? PLAYER_UI_ID_QUEUE_BACK : base + slot);
-    } else if (player->queue_follow_disc[0] != '\0' || player->queue_follow_back) {
+    } else if (player->queue_follow_disc[0] != '\0') {
         nk_ui_focus(player->ui, PLAYER_UI_ID_QUEUE_BACK);
+    } else if (player->queue_follow_button != 0u) {
+        nk_ui_focus(player->ui, player->queue_follow_button);
     }
     player->queue_follow_disc[0] = '\0';
-    player->queue_follow_back = false;
+    player->queue_follow_button = 0u;
     memset(&model, 0, sizeof(model));
     model.rows = player->queue_rows;
     model.row_count = shown;
@@ -2535,19 +2539,27 @@ static PlayerUiAction player_ui_render_queue(PlayerUiNk *player, const PlayerApp
                        player->queue_first + PLAYER_UI_QUEUE_ROW_CAP < total) {
                 player->queue_first += PLAYER_UI_QUEUE_ROW_CAP;
             }
+            /* At either end the pressed button turns off: the other still works. */
+            if (player->queue_first == 0u) {
+                player->queue_follow_button = PLAYER_UI_ID_QUEUE_PAGE_NEXT;
+            } else if (player->queue_first + PLAYER_UI_QUEUE_ROW_CAP >= total) {
+                player->queue_follow_button = PLAYER_UI_ID_QUEUE_PAGE_BACK;
+            }
             result.kind = PLAYER_UI_ACTION_NONE;
         } else if ((op == PLAYER_UI_QUEUE_EARLIER || op == PLAYER_UI_QUEUE_LATER) && at < total) {
             player_ui_follow_entry(player, &queue->entries[list[at]]);
             player->queue_follow_base = op == PLAYER_UI_QUEUE_EARLIER
                 ? PLAYER_UI_ID_QUEUE_UP_BASE : PLAYER_UI_ID_QUEUE_DOWN_BASE;
         } else if (op == PLAYER_UI_QUEUE_REMOVE && at < total) {
-            /* The next game's Remove takes the focus, or the one before. */
+            /* The next game's Remove takes the focus, or the one before; Back when at most
+               one game is left to wait, so a press too many doesn't remove the last. */
             size_t next = at + 1u < total ? at + 1u : at > 0u ? at - 1u : total;
-            if (next < total) {
+            size_t left = total - 1u - (model.building ? 1u : 0u);
+            if (next < total && left > 1u) {
                 player_ui_follow_entry(player, &queue->entries[list[next]]);
                 player->queue_follow_base = PLAYER_UI_ID_QUEUE_REMOVE_BASE;
             } else {
-                player->queue_follow_back = true;
+                player->queue_follow_button = PLAYER_UI_ID_QUEUE_BACK;
             }
         }
         /* Pause and Resume are one button: the focus stays on it. */
@@ -3369,12 +3381,13 @@ static void player_ui_open_android(PlayerUiNk *player, const PlayerApp *app) {
                                                             : PLAYER_UI_ID_ANDROID_CHOOSE;
 }
 
-/* One Build for Android control. Back from the NDK screen is handled by the route. */
+/* One Build for Android control. Leaving the NDK screen is handled by the route. */
 static void player_ui_android_op(PlayerUiNk *player, PlayerApp *app, int index, unsigned op) {
     PlayerAndroidExport *export_state = &app->android_export;
     switch ((PlayerUiAndroidOp)op) {
     case PLAYER_UI_ANDROID_OP_CHOOSE_APK:
-        if (!app->build_session.is_building) export_state->request_apk_picker = true;
+        /* Another build doesn't use this choice, so only the game's own turns the button off. */
+        export_state->request_apk_picker = true;
         break;
     case PLAYER_UI_ANDROID_OP_BUILD:
     case PLAYER_UI_ANDROID_OP_CHECK_AGAIN:
@@ -5857,6 +5870,13 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
         }
         route = nk_ui_router_current(player->router);
     }
+    if (route != PLAYER_UI_ROUTE_ANDROID &&
+        player->android_shown == PLAYER_ANDROID_EXPORT_NDK_MISSING) {
+        /* The dialog was left on the NDK screen, by Back, Esc, B or another page (#5910): that
+           screen is shown again only by the next build that needs it. */
+        player_app_android_export_leave_ndk(app);
+        player->android_shown = PLAYER_ANDROID_EXPORT_IDLE;
+    }
     if (route != PLAYER_UI_ROUTE_TITLE || player_ui_nk_flow_view(app->active_view)) {
         player->ace_offer_disc[0] = '\0';
         player->ace_build.disc_id[0] = '\0';
@@ -6234,7 +6254,7 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                    (PlayerUiQueueOp)action.primary == PLAYER_UI_QUEUE_OPEN) {
             player->queue_first = 0u;
             player->queue_follow_disc[0] = '\0';
-            player->queue_follow_back = false;
+            player->queue_follow_button = 0u;
             nk_ui_router_set_focus(player->router, nk_ui_focused(player->ui));
             (void)nk_ui_router_push(player->router, PLAYER_UI_ROUTE_QUEUE);
             action.kind = PLAYER_UI_ACTION_NONE;
@@ -6889,7 +6909,8 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             PlayerAndroidExport *export_state = &app->android_export;
             const PackageBuildSession *build = &app->build_session;
             PlayerUiAndroidModel model;
-            const char *apk_name = export_state->apk_path;
+            const char *apk_path = export_state->apk_path;
+            const char *apk_name;
             memset(&model, 0, sizeof(model));
             model.title = app->games[index].title_name;
             model.title_index = (size_t)index;
@@ -6911,7 +6932,10 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                 nk_ui_focus(player->ui, player->android_focus);
                 player->android_focus = 0u;
             }
-            for (const char *p = export_state->apk_path; *p != '\0'; ++p) {
+            /* An APK chosen in another game's dialog meanwhile is not this build's. */
+            if (model.stage == PLAYER_UI_ANDROID_BUILDING) apk_path = build->android_apk_path;
+            apk_name = apk_path;
+            for (const char *p = apk_path; *p != '\0'; ++p) {
                 if (*p == '/' || *p == '\\') apk_name = p + 1;
             }
             model.apk_name = apk_name[0] != '\0' ? apk_name : NULL;
@@ -6932,10 +6956,6 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             model.logical_height = scale.logical_h;
             action = player_ui_screen_android(player->ui, &model);
             if (action.kind == PLAYER_UI_ACTION_BACK) {
-                /* The NDK screen is shown again only by the next build that needs it. */
-                if (model.stage == PLAYER_UI_ANDROID_NDK_MISSING) {
-                    player_app_android_export_leave_ndk(app);
-                }
                 (void)nk_ui_router_pop(player->router);
                 action.kind = PLAYER_UI_ACTION_NONE;
             } else if (action.kind == PLAYER_UI_ACTION_ANDROID) {

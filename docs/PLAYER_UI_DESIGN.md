@@ -749,7 +749,7 @@ in `LABEL_S` `muted` over the chosen APK's file name in `DATA`, or "None chosen.
 kept for every game until the player closes. One row of buttons: CHOOSE APK (the system's file picker for `.apk`
 files; `PRIMARY` and the first focus until an APK is chosen), BUILD (`PRIMARY`, off with no APK, the first focus
 once an APK is chosen; once built, a plain BUILD AGAIN) and BACK. While another game builds, a `warning` line says so and BUILD
-is off. The dialog shows its own image's export: the export folder is per disc ID (the app keeps one package per
+is off; CHOOSE APK still works. The dialog shows its own image's export: the export folder is per disc ID (the app keeps one package per
 game), so when another image with the same disc ID has been built since the player started, this image's dialog
 shows nothing built and a `warning` line says that building it replaces the other's. The export is not remembered
 across a restart.
@@ -768,8 +768,9 @@ where its log is (`logs/build_<DISC_ID>_android.log`), with BUILD focused to try
 Without the Android NDK (`ANDROID_NDK_MISSING`, or `ANDROID_NDK_UNUSABLE` for one that doesn't run) the card is one
 screen: ANDROID NDK NEEDED in `TITLE`, a `BODY_S` line naming the version Nakagawa looks for where Android Studio
 installs it (the one the Gradle build pins) and that Nakagawa doesn't download it, a box with the Android Studio steps that install it, then
-CHECK AGAIN (`PRIMARY`, the first focus: it builds again) and BACK, which closes the card. Prompt bar: MOVE, SELECT,
-BACK.
+CHECK AGAIN (`PRIMARY`, the first focus: it builds again) and BACK, which closes the card. While another game builds,
+CHECK AGAIN is off with the same `warning` line, and BACK has the focus. However the card was left, it opens on the
+dialog again. Prompt bar: MOVE, SELECT, BACK.
 
 ### Cheats (built)
 

@@ -547,7 +547,8 @@ int player_ui_test_next_event(const char *script, size_t *cursor,
     }
     if (strncmp(token, "BUILD_RUNNING_CARD=", 19) == 0) {
         static const char *const kinds[] = {"pc", "android", "android-gone", "android-done",
-                                            "android-failed", "android-cancelled"};
+                                            "android-failed", "android-cancelled",
+                                            "android-ndk"};
         for (Uint32 kind = 0; kind < SDL_arraysize(kinds); ++kind) {
             if (strcmp(token + 19, kinds[kind]) != 0) continue;
             event->type = SDL_EVENT_USER;
@@ -938,7 +939,7 @@ bool player_ui_test_start_synthetic_build(PlayerApp *app,
 
 /* The first game builds with no child process, for this PC (kind 0) or for Android (1; 2 when
    that game is not in the library; 3, 4 or 5 when the build is written, fails or is cancelled
-   while the card is up), and Build on the second game raises the card. */
+   while the card is up; 6 when it finds no NDK), and Build on the second game raises the card. */
 static bool player_ui_test_build_running_card(PlayerApp *app, unsigned kind) {
     if (app->game_count < 2) return false;
     const GameRecord *game = &app->games[0];
@@ -961,8 +962,12 @@ static bool player_ui_test_build_running_card(PlayerApp *app, unsigned kind) {
     if (kind >= 3u) {
         build->is_building = false;
         build->is_complete = kind == 3u;
-        build->is_failed = kind == 4u;
+        build->is_failed = kind == 4u || kind == 6u;
         build->is_cancelled = kind == 5u;
+        if (kind == 6u) {
+            snprintf(build->failure_boundary, sizeof(build->failure_boundary),
+                     "ANDROID_NDK_MISSING: synthetic");
+        }
     }
     return !started && app->active_view == VIEW_ERROR &&
            strcmp(app->last_error.error_code, "PACKAGE_BUILD_IN_PROGRESS") == 0;

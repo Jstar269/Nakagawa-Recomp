@@ -12062,6 +12062,77 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual(count, "0")
         self.assertNotIn(cancelled, text, "an emptied queue promises no retry")
 
+    QUEUE_BACK = str(0x4A02)
+    QUEUE_PAGE_BACK = str(0x4A04)
+    QUEUE_PAGE_NEXT = str(0x4A05)
+
+    def paused_queue_run(self, titles: int, *presses: int | str,
+                         gone: tuple[int, ...] = ()) -> tuple[list[dict[str, str]], list[str]]:
+        """Opens the queue page over a paused queue of `titles` games and plays the presses: a
+        control's id is a click on it, a string a key or pad token. Returns the page's frames and
+        the last frame of the run, and the text of each page drawn. A game in `gone` was queued
+        from an image that has since left the library, so the page doesn't show it."""
+        events: list[str] = ["WAIT_LAID_OUT=5000"]
+        for press in (0x4A01, *presses):
+            events += ([f"MOUSE_ON={press}", "WAIT_MS=60", "MOUSE_DOWN", "WAIT_MS=60", "MOUSE_UP"]
+                       if isinstance(press, int) else [press])
+            events += ["WAIT_MS=200", "WAIT_LAID_OUT=5000"]
+        queue = {"format": "nakagawa-rebuild-queue", "schema_version": 4, "titles": [
+            {"disc_id": f"SCAL{index:05d}", "kind": "build", "state": "pending",
+             **({"image": "0000000000000001"} if index in gone else {})}
+            for index in range(titles)]}
+        run = self.next_ui_run("library", tuple(events), library_titles=titles,
+                               config_files={"rebuild-queue.json": json.dumps(queue),
+                                             "rebuild-queue-paused": ""})
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        page = [frame for frame in frames if frame["next_route"] == "10"]
+        self.assertTrue(page, "the library's Queue opens the page")
+        return [*page, frames[-1]], [text for _, _, text in self.queue_texts(run)]
+
+    @staticmethod
+    def queue_order(text: str) -> list[int]:
+        return [int(index) for index in re.findall(r"Synthetic title (\d+)", text)]
+
+    def test_queue_up_and_down_pass_a_game_the_page_does_not_show(self) -> None:
+        """#5910: Up and Down change places with the next game on the page, past one whose image
+        left the library. Failing before: the first press changed places with the hidden game,
+        and the page stayed as it was."""
+        for name, press, order in (("down", 0x4A20, [2, 0]), ("up", 0x4A11, [2, 0])):
+            with self.subTest(name):
+                _, texts = self.paused_queue_run(3, press, gone=(1,))
+                self.assertEqual(self.queue_order(texts[0]), [0, 2])
+                self.assertEqual(self.queue_order(texts[-1]), order)
+
+    def test_queue_paging_ends_on_the_button_that_still_works(self) -> None:
+        """#5910: on the last page Later games is off, so the focus goes to Earlier games, and
+        back on the first page to Later games. One press too many turns a page and moves no
+        game. Failing before: the focus went to a game's button, and the next press moved it."""
+        for confirm in ("KEY_RETURN", "PAD_SOUTH"):
+            with self.subTest(confirm):
+                frames, texts = self.paused_queue_run(5, int(self.QUEUE_PAGE_NEXT))
+                self.assertEqual(self.queue_order(texts[-1]), [4])
+                self.assertEqual(frames[-1]["next_focus"], self.QUEUE_PAGE_BACK)
+                frames, texts = self.paused_queue_run(5, int(self.QUEUE_PAGE_NEXT), confirm)
+                self.assertEqual(self.queue_order(texts[-1]), [0, 1, 2, 3])
+                self.assertEqual(frames[-1]["next_focus"], self.QUEUE_PAGE_NEXT)
+
+    def test_queue_page_opens_on_back_and_ends_a_removal_there(self) -> None:
+        """#5910: the queue page opens on Back, which changes nothing, and so does the last game
+        that waits after a removal: one press too many leaves the page and the game stays.
+        With more games waiting the focus still goes to the next game's Remove.
+        Failing before: the focus was on the only game's Remove."""
+        for titles, presses in ((1, ()), (3, ()), (2, (0x4A30,)), (2, (0x4A31,))):
+            for confirm in ("KEY_RETURN", "PAD_SOUTH"):
+                with self.subTest(titles=titles, presses=presses, confirm=confirm):
+                    frames, _ = self.paused_queue_run(titles, *presses, confirm)
+                    self.assertEqual(frames[-2]["next_focus"], self.QUEUE_BACK)
+                    self.assertEqual(frames[-1]["next_route"], "1", "Back left the page")
+                    self.assertEqual(frames[-1]["rebuild_queue"], str(titles - len(presses)))
+        frames, texts = self.paused_queue_run(3, 0x4A30)
+        self.assertEqual(self.queue_order(texts[-1]), [1, 2])
+        self.assertEqual(frames[-1]["next_focus"], str(0x4A30))
+
     def test_package_built_by_this_nakagawa_is_not_outdated(self) -> None:
         """The player's own build identity matches what package_cache.py records.
 
@@ -12528,6 +12599,42 @@ class NativePlayerUiTests(unittest.TestCase):
             frames = run("pc")
             self.assertIn("building_package", [frame["view"] for frame in frames])
             self.assertNotIn(self.ROUTE_ANDROID, [frame["next_route"] for frame in frames])
+
+    ANDROID_CHECK_AGAIN = str(0x4486)
+
+    def test_every_way_out_of_the_ndk_screen_leaves_it(self) -> None:
+        """#5910: once the Android NDK screen was left with Back, Esc or B, Build for Android
+        opens on Build again. Failing before: after Esc and B it opened on the NDK screen."""
+        for leave in (("KEY_ESCAPE",), ("PAD_EAST",), ("KEY_RIGHT", "WAIT_MS=100", "KEY_RETURN")):
+            with self.subTest(leave=leave[0]):
+                run = self.next_ui_run(
+                    "library", ("WAIT_MS=1000", "BUILD_RUNNING_CARD=android-ndk",
+                                "WAIT_LAID_OUT=5000", "KEY_RETURN", "WAIT_MS=300", *leave,
+                                "WAIT_MS=300", "WAIT_LAID_OUT=5000", "KEY_RETURN", "WAIT_MS=300",
+                                "WAIT_LAID_OUT=5000"),
+                    wait_background=True, library_titles=2, timeout=120.0)
+                frames = run["frames"]
+                assert isinstance(frames, list)
+                stops = [key for key, _ in itertools.groupby(
+                    (frame["next_route"], frame["next_focus"]) for frame in frames)]
+                shown = stops.index((self.ROUTE_ANDROID, self.ANDROID_CHECK_AGAIN))
+                self.assertIn(("2", self.TITLE_ANDROID), stops[shown:], "the dialog closed")
+                self.assertEqual(stops[-1], (self.ROUTE_ANDROID, self.ANDROID_BUILD))
+
+    def test_choose_apk_works_while_another_build_runs(self) -> None:
+        """#5910: while the queue builds a game, Build for Android still takes an APK; only the
+        build waits. Failing before: Choose APK looked usable and did nothing."""
+        apk = str(ROOT / "build" / "synthetic-nakagawa.apk")
+        run = self.next_ui_run(
+            "library", ("WAIT_MS=1000", "KEY_RETURN", "WAIT_MS=300", *self.DOWN_PAST_FONTS,
+                        "KEY_DOWN", "WAIT_MS=80", "KEY_RETURN", "WAIT_MS=200",
+                        "START_OTHER_PACKAGE_BUILD", "WAIT_MS=100", f"PICK_FILE={apk}",
+                        "KEY_RETURN", "WAIT_MS=300"),
+            wait_background=True, library_titles=1, timeout=120.0)
+        self.assertIn("pick_file answered", str(run["stdout"]), "Choose APK asked for the picker")
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        self.assertEqual(frames[-1]["next_route"], self.ROUTE_ANDROID)
 
     def test_a_view_that_opens_first_drops_the_android_dialog_request(self) -> None:
         """#5427: a view that opens between Back to build and the next frame takes the place of

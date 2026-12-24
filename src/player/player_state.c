@@ -20662,14 +20662,13 @@ bool player_app_build_queue_edit(PlayerApp *app, int index, int direction) {
     if (!direction) return player_queue_remove_at(app, index);
     int step = direction < 0 ? -1 : 1;
     int other = index + step;
-    /* Past finished titles, and past waiting ones whose game left the library
-       (the queue screen does not show them), to the next one the screen shows;
-       never past the one building. */
+    /* Past finished titles, and past waiting ones whose game or image left the
+       library (the queue screen does not show them), to the next one the screen
+       shows (player_app_build_queue_entry_game, the rule it lists by); never
+       past the one building. */
     while (other >= 0 && other < queue->count) {
-        const PlayerRebuildEntry *entry = &queue->entries[other];
-        if (entry->state == PLAYER_REBUILD_ACTIVE) break;
-        if (entry->state == PLAYER_REBUILD_PENDING &&
-            player_app_find_game_by_disc_id(app, entry->disc_id) >= 0) {
+        if (queue->entries[other].state == PLAYER_REBUILD_ACTIVE ||
+            player_app_build_queue_entry_game(app, other) >= 0) {
             break;
         }
         other += step;
