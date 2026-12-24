@@ -21876,6 +21876,96 @@ static bool dialog_render_raster_question_mark(void *user, int font, int px, uin
     return dialog_render_raster(user, font, px, glyph, out);
 }
 
+/* An ordinary question and a save list after a message, both shown and answered by the person. */
+static void dialog_render_ordinary(CpuState *cpu, const uint32_t *pixels, const char *after) {
+    static const char root[] = HLE_BUILD_ROOT "/hle_dialog_after_long";
+    static const char *const listed[] = { "SLOT1", "SLOT2", NULL };
+    msg_ui_block(0x2c4u, 0x10u, "Delete this data?");
+    expect(msg_ui_open(cpu) == 2u && sr_msgdialog_overlay_active(), after);
+    gui_dialog_render_test_keys();
+    expect(sdl3vk_present_rgba(pixels) == 1 && msg_ui_frame(cpu, 0u) == 2u &&
+               sr_msgdialog_overlay_active() && !sr_dialog_ui_msg_awaiting_draw(), after);
+    dialog_render_key(SDLK_RETURN);
+    dialog_render_drain_keys();
+    expect(msg_ui_frame(cpu, 0u) == 2u && msg_ui_pressed() == 1u && msg_ui_frame(cpu, 0u) == 3u, after);
+    sr_hle_test_osk_slot_reset();
+
+    char *old = sdt_root_begin(root);
+    sr_hle_test_register_iofilemgr();
+    expect(sdt_plant_list(root, "SLOT1", "ONE", (time_t)1100000000) &&
+               sdt_plant_list(root, "SLOT2", "TWO", (time_t)1500000000), after);
+    sdt_list(4u /* LISTLOAD */, 1u /* FIRSTLIST */, "", listed);
+    expect(sd_ui_open(cpu) == 2u && sr_savelist_overlay_active(), after);
+    gui_dialog_render_test_keys();
+    expect(sdl3vk_present_rgba(pixels) == 1 && sd_ui_frame(cpu, 0u) == 2u && sr_savelist_overlay_active(),
+           after);
+    dialog_render_key(SDLK_DOWN);
+    dialog_render_key(SDLK_RETURN);
+    dialog_render_drain_keys();
+    expect(sd_ui_frame(cpu, 0u) == 2u && sd_ui_frame(cpu, 0u) == 3u && !strcmp(sdt_loaded(), "TWO"), after);
+    sr_hle_test_osk_slot_reset();
+    sdt_root_end(root, old);
+}
+
+/* Messages that do not fit their box, one with no text and a very small window (#5931): each is
+ * shown and waits, Down reads on without choosing, the answer is the person's, and the dialogs
+ * after it work. */
+static void dialog_render_long_messages(CpuState *cpu, const uint32_t *pixels) {
+    static const struct { const char *name; int lines, letters, small; uint32_t options; } cases[] = {
+        { "12 lines", 12, 0, 0, 0x10u }, { "40 lines", 40, 0, 0, 0x110u }, { "40 lines, OK", 40, 0, 0, 0u },
+        { "one word of 300 letters", 0, 300, 0, 0x10u }, { "no text", 0, 0, 0, 0x10u },
+        { "40 lines in a very small window", 40, 0, 1, 0x10u },
+        { "no text in a very small window", 0, 0, 1, 0x10u },
+    };
+    int count = 0;
+    SDL_Window **windows = SDL_GetWindows(&count);
+    expect(windows && count == 1, "renderer long: one window");
+    for (size_t k = 0; k < sizeof cases / sizeof cases[0] && windows && count == 1; k++) {
+        char message[512] = "", what[96];
+        size_t n = 0;
+        snprintf(what, sizeof what, "renderer long: %s", cases[k].name);
+        for (int i = 0; i < cases[k].lines; i++)
+            n += (size_t)snprintf(message + n, sizeof message - n, i ? "\nLine %d" : "Line %d", i + 1);
+        for (int i = 0; i < cases[k].letters; i++) message[i] = (char)('a' + i % 26);
+        if (cases[k].small) {
+            int w = 0, h = 0;
+            expect(SDL_SetWindowSize(windows[0], 200, 113) && SDL_SyncWindow(windows[0]) && sdl3vk_poll() &&
+                       SDL_GetWindowSizeInPixels(windows[0], &w, &h) && w == 200 && h == 113,
+                   "renderer long: the window is very small");
+        }
+        s_test_gui_buttons = 0u;
+        msg_ui_block(0x2c4u, cases[k].options, message);
+        expect(msg_ui_open(cpu) == 2u && sr_msgdialog_overlay_active(), what);
+        gui_dialog_render_test_keys();
+        expect(sdl3vk_present_rgba(pixels) == 1 && msg_ui_frame(cpu, 0u) == 2u &&
+                   sr_msgdialog_overlay_active() && !sr_dialog_ui_draw_failed() &&
+                   msg_ui_pressed() == 0x5a5a5a5au, what);
+        const int start = sr_msgdialog_overlay_view()->cursor;
+        if (cases[k].lines) {
+            /* Down on the keyboard, then on the pad, to the end; the choice stays where it was. */
+            dialog_render_key(SDLK_DOWN);
+            dialog_render_drain_keys();
+            const int first = sr_dialog_ui_msg_first();
+            for (int page = 0; page < 12; page++) {
+                expect(sdl3vk_present_rgba(pixels) == 1 && msg_ui_frame(cpu, NK_PSP_BTN_DOWN_BIT) == 2u &&
+                           osk_latched_buttons(cpu) == 0u, what);
+            }
+            const int last = sr_dialog_ui_msg_first();
+            expect(first > 0 && last >= first && sdl3vk_present_rgba(pixels) == 1 &&
+                       sr_dialog_ui_msg_first() == last && last < cases[k].lines, what);
+        }
+        expect(sr_msgdialog_overlay_active() && sr_msgdialog_overlay_view()->cursor == start &&
+                   !sr_dialog_ui_draw_failed(), what);
+        dialog_render_key(SDLK_RETURN);
+        dialog_render_drain_keys();
+        expect(msg_ui_frame(cpu, 0u) == 2u && msg_ui_pressed() == (start ? 2u : 1u) &&
+                   msg_ui_frame(cpu, 0u) == 3u, what);
+        sr_hle_test_osk_slot_reset();
+        dialog_render_ordinary(cpu, pixels, what);
+    }
+    SDL_free(windows);
+}
+
 /* Use the actual queue and present path, including input polled by the first present and
  * delivered to the dialog afterward. An unread Yes never reaches buttonPressed. */
 static int test_message_dialog_renderer(const char *which) {
@@ -21883,7 +21973,7 @@ static int test_message_dialog_renderer(const char *which) {
     const int no_glyphs = strcmp(which, "msg-no-glyphs") == 0;
     const int partial_glyphs = strcmp(which, "msg-partial-glyphs") == 0;
     const int truncated = strcmp(which, "msg-truncated") == 0;
-    const int complete = strcmp(which, "msg-success") == 0;
+    const int complete = strcmp(which, "msg-success") == 0 || truncated;   /* the rest scrolls (#5931) */
     if (!no_glyphs && !partial_glyphs && !truncated && !complete) return 2;
     if (!sdl3vk_init("Synthetic message dialog")) {
         fprintf(stderr, "SKIP message dialog renderer: SDL3/Vulkan window unavailable\n");
@@ -21932,6 +22022,10 @@ static int test_message_dialog_renderer(const char *which) {
                msg_ui_frame(&cpu, 0u) == 3u && MEM_R32(UTILITY_MSG_PARAM_ADDR + 0x1cu) == 0u,
            complete ? "renderer message: a fresh Return after the full present answers Yes"
                     : "renderer message: the unreadable question returns No like Circle");
+    if (truncated) {
+        sr_hle_test_osk_slot_reset();
+        dialog_render_long_messages(&cpu, pixels);
+    }
     sr_hle_test_osk_slot_reset();
     gui_dialog_render_test_stop();
     sdl3vk_shutdown();

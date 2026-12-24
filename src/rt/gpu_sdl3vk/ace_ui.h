@@ -77,6 +77,8 @@ typedef struct {
      * request that is not open, shows nothing. Only their fields are read: the pad and the
      * keys reach them through the session API, as they reach the keyboard. */
     const MsgDialogOverlay *dialog;
+    int dialog_first;                    /* the line of a long message to put on top */
+    MsgDialogPage *dialog_page;          /* optional output of ace_ui_record: the lines laid out */
     const SaveListOverlay *save_list;
     /* The render notice (gui.c, #2151), in any mode: a heading, what happened in words and how
      * to hide it, in one chip at the bottom left that does not fade. It steps aside while the
@@ -214,6 +216,7 @@ size_t ace_ui_touch_pad_shapes(const NkTouchPadView *view, NkUiShape *out, size_
 #define ACE_UI_ID_DIALOG_BUTTONS ACE_UI_ID(0x404u)
 #define ACE_UI_ID_DIALOG_BUTTON ACE_UI_ID(0x406u)   /* + 2 * button (0 Yes or OK, 1 No), + 1 its label */
 #define ACE_UI_ID_DIALOG_HINT ACE_UI_ID(0x40Au)
+#define ACE_UI_ID_DIALOG_MORE ACE_UI_ID(0x40Bu)     /* where the rest of a long message is */
 #define ACE_UI_ID_DIALOG_TEXT ACE_UI_ID(0x410u)     /* + line, below ACE_UI_DIALOG_LINES */
 #define ACE_UI_ID_SAVE_LIST ACE_UI_ID(0x500u)       /* the panel */
 #define ACE_UI_ID_SAVE_LIST_HEAD ACE_UI_ID(0x501u)
@@ -223,7 +226,7 @@ size_t ace_ui_touch_pad_shapes(const NkTouchPadView *view, NkUiShape *out, size_
 #define ACE_UI_ID_TOUCH_PAD ACE_UI_ID(0x600u)       /* the layer over the whole window */
 #define ACE_UI_ID_TOUCH_PAD_ART ACE_UI_ID(0x601u)   /* its shapes */
 #define ACE_UI_ID_TOUCH_PAD_LABEL ACE_UI_ID(0x610u) /* + 4 * zone: its layer, box and words */
-/* The message wraps to at most this many lines; more ends in an ellipsis. */
+/* The box shows at most this many lines of the message, fewer in a low window; the rest scrolls. */
 #define ACE_UI_DIALOG_LINES 10
 /* The list shows at most this many rows at once and scrolls to keep the cursor in view. */
 #define ACE_UI_SAVE_LIST_ROWS 6

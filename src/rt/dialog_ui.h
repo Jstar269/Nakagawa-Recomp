@@ -140,6 +140,22 @@ int sr_savelist_overlay_active(void);
 /* The list as the presenter draws it. */
 const SaveListOverlay *sr_savelist_overlay_view(void);
 
+/* Which lines of the open message its box shows. The presenter wraps the message, so it says how
+ * many lines there are and how many the box takes. In a message longer than its box Up and Down
+ * turn the page, one line of the last page staying in view, and leave the buttons to Left and
+ * Right. In any other message Up and Down move between the buttons (msgdialog_overlay_press). */
+typedef struct {
+    int first;                         /* the line on top */
+    int shown;                         /* lines the box shows */
+    int lines;                         /* lines of the whole message */
+} MsgDialogPage;
+
+/* The line the next present puts on top. */
+int sr_dialog_ui_msg_first(void);
+
+/* The lines a present drew of the open message. */
+void sr_dialog_ui_msg_page(const MsgDialogPage *page);
+
 /* 1 while the message dialog or the save list waits for the person. */
 int sr_dialog_ui_active(void);
 

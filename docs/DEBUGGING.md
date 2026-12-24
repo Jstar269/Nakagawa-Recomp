@@ -1138,8 +1138,14 @@ for the drawing), and a person answers them:
   with the game's code. On a 708-byte parameter block, option bit `0x80` takes Circle away, so
   the person must choose a button (from PPSSPP's behaviour, not measured on a PSP). A Yes/No
   question only takes input after a frame records its message and both labels and presents
-  successfully. The text check rejects missing glyphs and truncated messages. A partially
+  successfully. The text check rejects missing glyphs. A partially
   clipped draw can still count as recorded. Input from before presentation is discarded.
+- **A long message.** The box shows at most 10 lines, fewer in a low window. When there are more,
+  a line above the buttons says where, and Up and Down turn the page; they then leave the buttons to
+  Left and Right. In a message shown whole, Up and Down move between Yes and No too. The buttons
+  stay in view: in a small window the speed readout, the slowed-logic warning, the launch
+  notice and the toast are left out while the message is open, and only the cheats marker
+  stays. A question with no text shows its buttons and waits.
 - **Save list.** Up and Down choose a row, Cross confirms, Circle cancels the dialog. Saving
   onto a row that already holds a save asks "Overwrite this save data?" first, and a delete
   chosen on the list asks "Delete this save data?"; both questions start on No. A list dialog

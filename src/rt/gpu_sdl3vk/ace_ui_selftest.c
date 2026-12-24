@@ -24,7 +24,8 @@
  *           in the middle of the window inside the safe area, the message's lines and the
  *           buttons inside it, Yes beside No, at most ACE_UI_DIALOG_LINES lines with every
  *           character of a message that has no spaces kept; the list's rows under one another
- *           inside the panel, the cursor's row among them wherever the cursor is; a title too
+ *           inside the panel, the cursor's row among them wherever the cursor is; a message
+ *           longer than its box read whole page by page, its buttons always in view; a title too
  *           long for its row drawn as a whole-character prefix and the three bytes of an
  *           ellipsis, nothing else; a list whose question is up shows the question; a closed
  *           dialog draws nothing.
@@ -851,7 +852,7 @@ static void dialog_check(NkUi *ui, const AceUiFrame *f, const char *what) {
               "[%d,%d,%d,%d]", what, f->pixel_w, f->pixel_h, f->display_scale, line, box[0], box[1], box[2],
               box[3], panel[0], panel[1], panel[2], panel[3]);
     }
-    CHECK(lines >= 1, "%s: the dialog has no message line", what);
+    CHECK((lines >= 1) == (d->error_mode || d->len > 0), "%s: the dialog has %d message lines", what, lines);
     CHECK(element_bounds(list, ACE_UI_ID_DIALOG_BUTTON, box) && modal_inside(box, panel),
           "%s at %dx%d@%.2f: the first button is not inside the panel", what, f->pixel_w, f->pixel_h,
           f->display_scale);
@@ -907,11 +908,72 @@ static const char k_dialog_long[] =
 static const char k_dialog_unbroken[] =
     "ABCDEFGHIJKLMNOPQRSTUVWXYZABCDEFGHIJKLMNOPQRSTUVWXYZABCDEFGHIJKLMNOPQRSTUVWXYZABCDEFGHIJKLMNOPQRSTUVWXYZ";
 
+/* `count` numbered lines, or one word of `count` letters for `word`. */
+static const char *dialog_long_text(int count, int word) {
+    static char text[MSGDIALOG_TEXT_MAX];
+    size_t n = 0;
+    for (int i = 0; i < count && n + 12u < sizeof(text); i++) {
+        if (word) text[n++] = (char)('a' + i % 26);
+        else n += (size_t)snprintf(text + n, sizeof(text) - n, i ? "\nLine %d" : "Line %d", i + 1);
+    }
+    text[n] = '\0';
+    return text;
+}
+
+/* Reads a message as a person does, page by page with Down: on every page the buttons are in the
+ * panel and the panel in the window (dialog_check), a line says whether there is more, and the
+ * pages together hold every character in order (#5931). */
+static void dialog_read(NkUi *ui, AceUiFrame *f, const char *text, uint32_t options, const char *what) {
+    char want[MSGDIALOG_TEXT_MAX], got[MSGDIALOG_TEXT_MAX * 2];
+    size_t nw = 0, ng = 0;
+    int next = 0, pages = 0;
+    MsgDialogPage page = {0, 0, 0};
+    for (const char *p = text; *p; p++)
+        if (*p != ' ' && *p != '\n') want[nw++] = *p;
+    dialog_open_text(text, options);
+    f->dialog = &s_dialog;
+    f->dialog_first = 0;
+    f->dialog_page = &page;
+    do {
+        float density = 1.0f;
+        int box[4];
+        dialog_check(ui, f, what);
+        const NkUiDrawList *list = build(ui, f, &density);
+        CHECK(page.first <= next, "%s at %dx%d@%.2f: lines %d to %d are on no page", what, f->pixel_w,
+              f->pixel_h, f->display_scale, next, page.first);
+        for (uint32_t i = 0; i < list->ncmd; i++) {
+            const NkUiDrawCmd *c = &list->cmd[i];
+            if (c->kind != NK_UI_DRAW_TEXT || c->element_id < ACE_UI_ID_DIALOG_TEXT ||
+                c->element_id >= ACE_UI_ID_DIALOG_TEXT + ACE_UI_DIALOG_LINES ||
+                page.first + (int)(c->element_id - ACE_UI_ID_DIALOG_TEXT) < next) continue;
+            const NkUiTextRun *run = (const NkUiTextRun *)c->custom;
+            for (size_t k = 0; k < run->length && ng < sizeof(got); k++)
+                if ((unsigned char)run->text[k] < 0x80u) got[ng++] = run->text[k];
+        }
+        CHECK(element_bounds(list, ACE_UI_ID_DIALOG_MORE, box) == (page.lines > page.shown),
+              "%s at %dx%d@%.2f: the line about more text is wrong for %d of %d lines", what, f->pixel_w,
+              f->pixel_h, f->display_scale, page.shown, page.lines);
+        next = page.first + page.shown;
+        f->dialog_first = page.first + (page.shown > 1 ? page.shown - 1 : 1);
+    } while (next < page.lines && ++pages < MSGDIALOG_TEXT_MAX);
+    CHECK(ng == nw && memcmp(got, want, nw) == 0, "%s at %dx%d@%.2f: %zu of %zu characters can be read", what,
+          f->pixel_w, f->pixel_h, f->display_scale, ng, nw);
+    /* Past the end, as after a window grew: the last page is shown. */
+    f->dialog_first = 9999;
+    float density = 1.0f;
+    (void)build(ui, f, &density);
+    CHECK(page.first == page.lines - page.shown, "%s: a line past the end is not the last page", what);
+    f->dialog = NULL;
+    f->dialog_page = NULL;
+    f->dialog_first = 0;
+}
+
 static void cell_dialogs(void) {
     static const struct { int w, h; float scale; } sizes[] = {
         {960, 600, 1.0f}, {1280, 800, 1.0f}, {1920, 1200, 1.5f}, {480, 272, 1.0f}, {960, 544, 1.0f},
         {1280, 720, 1.0f}, {2560, 1080, 1.0f}, {5120, 1440, 2.0f}, {480, 272, 2.0f}, {720, 408, 1.5f},
         {320, 180, 1.0f}, {640, 1136, 1.0f}, {3840, 2160, 2.0f}, {1920, 1080, 1.0f},
+        {640, 480, 1.0f}, {640, 480, 1.5f},
     };
     NkUiConfig config;
     memset(&config, 0, sizeof(config));
@@ -941,6 +1003,41 @@ static void cell_dialogs(void) {
         dialog_check(ui, &f, "a question under the chips");
         f.readout = NULL;
         f.cheats_marker = NULL;
+
+        /* Long messages and one without text (#5931), alone and with every note a run can show
+         * at the top. In a small window those notes give way; the cheats marker stays. */
+        for (int notes = 0; notes < 2; notes++) {
+            f.readout = notes ? "100%  30 FPS" : NULL;
+            f.logic_notice = notes ? k_logic : NULL;
+            f.cheats_marker = notes ? k_cheats : NULL;
+            f.notice = notes ? "One part on \xC2\xB7 Another part that is on \xC2\xB7 A third part of the "
+                               "picture \xC2\xB7 A fourth part of the picture \xC2\xB7 The fifth part" : NULL;
+            f.notice_alpha = 1.0f;
+            for (int toast = 0; toast < 2; toast++) {
+                f.host_toast_head = toast ? "Achievement unlocked" : NULL;
+                f.host_toast = toast ? "A synthetic title that is long enough to take all of the three "
+                                       "lines that the toast has for the words of its message" : NULL;
+                f.host_toast_detail = toast ? "25 points" : NULL;
+                f.host_toast_alpha = 1.0f;
+                dialog_read(ui, &f, dialog_long_text(ACE_UI_DIALOG_LINES, 0), 0x10u, "a question of 10 lines");
+                dialog_read(ui, &f, dialog_long_text(12, 0), 0x10u, "a question of 12 lines");
+                dialog_read(ui, &f, dialog_long_text(40, 0), 0x110u, "a question of 40 lines");
+                dialog_read(ui, &f, dialog_long_text(40, 0), 0u, "an OK message of 40 lines");
+                dialog_read(ui, &f, dialog_long_text(300, 1), 0x10u, "a word of 300 letters");
+                dialog_read(ui, &f, "", 0x10u, "a question with no text");
+                dialog_read(ui, &f, "\n\nA question?\n\n\n\n\n\n\n\n\n\n\n\n", 0x10u, "blank lines");
+                CHECK(s_dialog.len > 0, "the last message is not open");
+                f.dialog = &s_dialog;
+                float density = 1.0f;
+                int box[4];
+                CHECK(element_bounds(build(ui, &f, &density), ACE_UI_ID_CHEATS, box) == notes,
+                      "the cheats marker over a message at %dx%d@%.2f is wrong", sizes[s].w, sizes[s].h,
+                      sizes[s].scale);
+                f.dialog = NULL;
+            }
+        }
+        f = frame_modal(sizes[s].w, sizes[s].h, sizes[s].scale);
+        f.dialog = &s_dialog;
 
         /* A message with no spaces is broken between characters: nothing is cut. */
         dialog_open_text(k_dialog_unbroken, 0u);
@@ -2215,6 +2312,57 @@ static void cell_gpu_toast_small(const char *dir, const NkUiTextBackend *text) {
     gpu_close();
 }
 
+/* Long messages as a small window shows them (#5931): each counts as shown on its first and its
+ * last page, and each picture is written to <dir>/ace_ui_selftest_long_<name>.ppm for review. */
+static void cell_gpu_dialog_long(const char *dir, const NkUiTextBackend *text) {
+    static const struct { const char *name; int w, h; float scale; int count, word, last; } cases[] = {
+        {"12_lines_640x480", 640, 480, 1.0f, 12, 0, 0},   {"12_lines_640x480_150", 640, 480, 1.5f, 12, 0, 1},
+        {"40_lines_640x480", 640, 480, 1.0f, 40, 0, 0},   {"40_lines_960x720_150", 960, 720, 1.5f, 40, 0, 1},
+        {"300_letters_640x480", 640, 480, 1.0f, 300, 1, 0}, {"no_text_640x480", 640, 480, 1.0f, 0, 0, 0},
+        {"40_lines_320x180", 320, 180, 1.0f, 40, 0, 0},
+    };
+    for (size_t k = 0; k < sizeof(cases) / sizeof(cases[0]); k++) {
+        const int w = cases[k].w, h = cases[k].h;
+        char why[128] = "", error[256], path[512];
+        if (gpu_open(why, sizeof(why), w, h) <= 0) {
+            gpu_close();
+            printf("ace-ui-selftest: the long messages SKIP (%s)\n", why);
+            return;
+        }
+        AceUiInit init;
+        memset(&init, 0, sizeof(init));
+        init.get_instance_proc_addr = g.gipa;
+        init.instance = g.instance;
+        init.physical_device = g.physical;
+        init.device = g.device;
+        init.queue = g.queue;
+        init.queue_family = g.family;
+        init.frames_in_flight = 1;
+        init.text = text;
+        AceUi *ui = ace_ui_create(&init, error, sizeof(error));
+        CHECK(ui != NULL, "ace_ui_create for %s: %s", cases[k].name, error);
+        if (ui) {
+            AceUiFrame f = frame_modal(w, h, cases[k].scale);
+            f.cheats_marker = k_cheats;
+            f.readout = "100%  30 FPS";
+            dialog_open_text(dialog_long_text(cases[k].count, cases[k].word), 0x10u);
+            f.dialog = &s_dialog;
+            for (int last = 0; last <= cases[k].last; last++) {
+                f.dialog_first = last ? 9999 : 0;
+                CHECK(present(ui, &f, w, h, 0) == 1 && s_dialog_drawn == 1,
+                      "%s: %s page did not count as shown", cases[k].name, last ? "the last" : "the first");
+            }
+            snprintf(path, sizeof(path), "%s%sace_ui_selftest_long_%s.ppm", dir ? dir : "", dir ? "/" : "",
+                     cases[k].name);
+            write_ppm(path, w, h);
+            printf("ace-ui-selftest: a long message written to %s\n", path);
+            ace_ui_destroy(ui);
+        }
+        msgdialog_overlay_reset(&s_dialog);
+        gpu_close();
+    }
+}
+
 /* Whether the pixel at (x, y) is inside the image and still the frame's colour; -1 off the
  * image. */
 static int touch_pad_frame_at(int w, int h, float x, float y, uint32_t frame_colour) {
@@ -2592,6 +2740,7 @@ static int cell_gpu(const char *dir, const char *fonts_root) {
     }
     gpu_close();
     cell_gpu_toast_small(dir, text);
+    cell_gpu_dialog_long(dir, text);
     cell_gpu_touch_pad(dir, text);
 #if defined(NK_UI_WITH_SDL_TTF)
     nk_ui_ttf_destroy(ttf);

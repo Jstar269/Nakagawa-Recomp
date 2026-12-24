@@ -1877,11 +1877,15 @@ static int gui_ace_ui_pass(const Sdl3VkUiPass *p) {
     t.swapchain_gen = p->swapchain_gen;
     {
         int dialog_drawn, notice_drawn;
+        MsgDialogPage page = { 0, 0, 0 };
+        f.dialog_first = sr_dialog_ui_msg_first();
+        f.dialog_page = &page;
         const int drawn = ace_ui_record(s_ace_ui, &t, &f, &dialog_drawn, &notice_drawn);
         char notice_line[256];
         /* A present that asked for the cheats marker and did not get it drawn (the pass, its
          * targets or its vertex data could not be made): the cheats stop (cheats.h). */
         if (f.cheats_marker) sr_cheats_marker_drawn(drawn);
+        if (f.dialog && dialog_drawn) sr_dialog_ui_msg_page(&page);
         /* Keep this frame's dialog result until the presenter reports its disposition. */
         s_ui_dialog_drawn = dialog_drawn;
         s_memory_notice.drawn = memory_shown && notice_drawn;
@@ -6255,6 +6259,8 @@ static char s_stub_ace_ui_last_notice_head[64];
 static char s_stub_ace_ui_last_toast_head[64], s_stub_ace_ui_last_toast[256];
 
 int sr_msgdialog_overlay_active(void) { return s_stub_msg_active; }
+int sr_dialog_ui_msg_first(void) { return 0; }
+void sr_dialog_ui_msg_page(const MsgDialogPage *page) { (void)page; }
 int sr_dialog_ui_msg_awaiting_draw(void) { return 0; }
 int sdl3vk_poll(void) { return 1; }
 uint32_t sdl3vk_take_pad_pulses(void) { return 0u; }

@@ -387,6 +387,15 @@ static NkUiShape s_toast_mark[] = {
 };
 static const int s_toast_mark_ground[] = {0, 1, 0, 0};
 
+#define HOST_TOAST_EDGE 4.0f
+
+/* The width of the toast's words, beside its edge and its icon. */
+static float host_toast_inner(float logical_w) {
+    float chip_w = logical_w - 2.0f * NK_UI_SPACE_4;
+    if (chip_w > ACE_UI_HOST_TOAST_WIDTH) chip_w = ACE_UI_HOST_TOAST_WIDTH;
+    return chip_w - HOST_TOAST_EDGE - ACE_UI_HOST_TOAST_ICON - 3.0f * NK_UI_SPACE_3;
+}
+
 /* The toast: a fixed width (ACE_UI_HOST_TOAST_WIDTH, less where the window is narrower), at the
  * top right where it always stood, on the chip's opaque dark fill so it reads over a bright game
  * frame, with an accent edge down its left side. The icon slot, then the eyebrow in the accent,
@@ -395,11 +404,11 @@ static const int s_toast_mark_ground[] = {0, 1, 0, 0};
 static void host_toast_layout(NkUi *ui, const NkUiTheme *theme, const AceUiFrame *f,
                               float logical_w, int lines) {
     const float a = f->host_toast_alpha;
-    const float edge = 4.0f;
+    const float edge = HOST_TOAST_EDGE;
     float chip_w = logical_w - 2.0f * NK_UI_SPACE_4;
     if (chip_w > ACE_UI_HOST_TOAST_WIDTH) chip_w = ACE_UI_HOST_TOAST_WIDTH;
     const float side = ACE_UI_HOST_TOAST_ICON;
-    const float inner = chip_w - edge - side - 2.0f * NK_UI_SPACE_3 - NK_UI_SPACE_3;
+    const float inner = host_toast_inner(logical_w);
     NkUiLayout row = layout(NK_UI_LAYOUT_ROW, sizing(NK_UI_SIZE_GROW, 0.0f),
                             sizing(NK_UI_SIZE_FIT, 0.0f), 0.0f);
     row.align_x = NK_UI_ALIGN_END;
@@ -512,12 +521,11 @@ static int save_list_open(const AceUiFrame *f) {
 
 /* One line of a message from *rest, as a run measured whole: the whole words that fit `width`,
  * up to a newline. A word wider than the line (text with no spaces, such as Japanese) is broken
- * between characters instead of being cut. On the last line an ellipsis says more follows.
- * Moves *rest past what it took. */
-static const char *message_line(NkUi *ui, const char **rest, const NkUiTextStyle *style, float width,
-                                int last) {
-    static const char ellipsis[] = "\xE2\x80\xA6";
-    char para[1024], run[1024];
+ * between characters instead of being cut. Moves *rest past what it took. */
+#define MESSAGE_RUN 1024
+static void message_line(const NkUi *ui, const char **rest, const NkUiTextStyle *style, float width,
+                         char run[MESSAGE_RUN]) {
+    char para[MESSAGE_RUN];
     const char *text = *rest;
     size_t end = 0;
     while (text[end] && text[end] != '\n') end++;
@@ -525,31 +533,27 @@ static const char *message_line(NkUi *ui, const char **rest, const NkUiTextStyle
     while (n < end && n > 0 && ((unsigned char)text[n] & 0xC0u) == 0x80u) n--;
     memcpy(para, text, n);
     para[n] = '\0';
-    const float room = last ? width - nk_ui_text_width(ui, ellipsis, style) : width;
-    size_t fit = line_of_words(ui, para, style, room);
-    no_break(para, fit, run, sizeof(run) - sizeof(ellipsis));
-    if (fit && nk_ui_text_width(ui, run, style) > room) {
+    size_t fit = line_of_words(ui, para, style, width);
+    no_break(para, fit, run, MESSAGE_RUN);
+    if (fit && nk_ui_text_width(ui, run, style) > width) {
         size_t best = 0, i = 0;
         while (i < fit) {
             size_t next = i + 1u;
             while (next < fit && ((unsigned char)para[next] & 0xC0u) == 0x80u) next++;
-            no_break(para, next, run, sizeof(run) - sizeof(ellipsis));
-            if (best && nk_ui_text_width(ui, run, style) > room) break;
+            no_break(para, next, run, MESSAGE_RUN);
+            if (best && nk_ui_text_width(ui, run, style) > width) break;
             best = next;
             i = next;
         }
         fit = best;
-        no_break(para, fit, run, sizeof(run) - sizeof(ellipsis));
+        no_break(para, fit, run, MESSAGE_RUN);
     }
     const char *after = text + fit;
     while (after[0] == ' ') after++;
     if (after == text + end && after[0] == '\n') after++;
-    if (last && after[0]) {
-        strcat(run, ellipsis);
-    }
     *rest = after;
     /* An empty line keeps its height: a no-break space. */
-    return nk_ui_frame_text(ui, run[0] ? run : "\xC2\xA0");
+    if (!run[0]) memcpy(run, "\xC2\xA0", 3u);
 }
 
 /* The modal panel both dialogs share: raised, with a strong edge, as wide as the window allows. */
@@ -573,14 +577,64 @@ static float dialog_panel_width(float logical_w) {
     return panel_w > 560.0f ? 560.0f : panel_w;
 }
 
-/* The message dialog: an optional heading (the save a question is about), the message wrapped
- * to at most ACE_UI_DIALOG_LINES lines, OK alone or Yes and No with the cursor's highlighted,
- * and the controls. An error dialog shows its code. */
-static int dialog_layout(NkUi *ui, const NkUiTheme *theme, const MsgDialogOverlay *d,
-                         const char *head, float logical_w, int high_contrast) {
+#define DIALOG_BUTTON_H 36.0f
+
+/* A message wrapped for its box: the byte each line starts at in its UTF-8 text, the lines the box
+ * shows and how high the box is with them. An error dialog's message, its code, is one line. */
+typedef struct {
+    uint16_t start[MSGDIALOG_TEXT_MAX];
+    MsgDialogPage page;
+    float height;
+} DialogWords;
+
+static float role_height(const NkUi *ui, NkUiTypeRole role) {
+    const NkUiTextStyle style = nk_ui_type(role, 0u);
+    return nk_ui_line_height(ui, &style);
+}
+
+/* Wraps the message and fits its box into `room`: a longer one shows as many lines as leave the
+ * buttons and the line that says where the rest is in view. */
+static void dialog_words(const NkUi *ui, const MsgDialogOverlay *d, int has_head, float logical_w,
+                         float room, int first, DialogWords *w) {
+    const float inner = dialog_panel_width(logical_w) - 2.0f * NK_UI_SPACE_5;
+    const NkUiTextStyle style = nk_ui_type(NK_UI_TYPE_BODY, 0u);
+    char text[MSGDIALOG_TEXT_MAX * 3 + 4] = "", run[MESSAGE_RUN];
+    int lines = 0, written = 0;          /* `written`: up to the last line with words on it */
+    if (d->error_mode) w->start[lines++] = 0;
+    else (void)utf8_of(d->text, d->len, text, sizeof(text));
+    for (const char *rest = text; rest[0] && lines < MSGDIALOG_TEXT_MAX;) {
+        w->start[lines++] = (uint16_t)(rest - text);
+        message_line(ui, &rest, &style, inner, run);
+        if (strcmp(run, "\xC2\xA0") != 0) written = lines;
+    }
+    const float line_h = nk_ui_line_height(ui, &style) + NK_UI_SPACE_2;
+    const float caption_h = role_height(ui, NK_UI_TYPE_CAPTION);
+    float rest_h = 2.0f * NK_UI_SPACE_4 + NK_UI_SPACE_2 + DIALOG_BUTTON_H + NK_UI_SPACE_2 + caption_h;
+    if (has_head) rest_h += role_height(ui, NK_UI_TYPE_LABEL_S) + NK_UI_SPACE_2;
+    int fit = (int)((room - rest_h) / line_h);
+    if (fit > ACE_UI_DIALOG_LINES) fit = ACE_UI_DIALOG_LINES;
+    if (lines > fit && written) lines = written;   /* nobody scrolls to blank lines at the end */
+    if (lines > fit) {
+        rest_h += caption_h + NK_UI_SPACE_2;
+        fit = (int)((room - rest_h) / line_h);
+        if (fit > ACE_UI_DIALOG_LINES) fit = ACE_UI_DIALOG_LINES;
+        if (fit < 1) fit = 1;
+    }
+    w->page.lines = lines;
+    w->page.shown = lines < fit ? lines : fit;
+    if (first > lines - w->page.shown) first = lines - w->page.shown;
+    w->page.first = first < 0 ? 0 : first;
+    w->height = rest_h + (float)w->page.shown * line_h;
+}
+
+/* The message dialog: an optional heading (the save a question is about), the lines of the
+ * message on its page and, when there are more, where they are; OK alone or Yes and No with the
+ * cursor's highlighted, and the controls. */
+static void dialog_layout(NkUi *ui, const NkUiTheme *theme, const MsgDialogOverlay *d,
+                          const char *head, const DialogWords *w, float logical_w, int high_contrast) {
     const float panel_w = dialog_panel_width(logical_w);
     const float inner = panel_w - 2.0f * NK_UI_SPACE_5;
-    if (!dialog_panel_begin(ui, theme, ACE_UI_ID_DIALOG, panel_w, high_contrast)) return 0;
+    if (!dialog_panel_begin(ui, theme, ACE_UI_ID_DIALOG, panel_w, high_contrast)) return;
 
     if (head && head[0]) {
         NkUiTextStyle head_style = nk_ui_type(NK_UI_TYPE_LABEL_S, theme->muted);
@@ -593,10 +647,22 @@ static int dialog_layout(NkUi *ui, const NkUiTheme *theme, const MsgDialogOverla
     else (void)utf8_of(d->text, d->len, text, sizeof(text));
     NkUiTextStyle words = nk_ui_type(NK_UI_TYPE_BODY, theme->paper);
     words.wrap = false;
-    const char *rest = text;
-    for (int line = 0; line < ACE_UI_DIALOG_LINES && rest[0]; line++)
-        nk_ui_text(ui, ACE_UI_ID_DIALOG_TEXT + (NkUiId)line,
-                   message_line(ui, &rest, &words, inner, line + 1 == ACE_UI_DIALOG_LINES), &words);
+    for (int line = 0; line < w->page.shown; line++) {
+        char run[MESSAGE_RUN];
+        const char *rest = text + w->start[w->page.first + line];
+        message_line(ui, &rest, &words, inner, run);
+        nk_ui_text(ui, ACE_UI_ID_DIALOG_TEXT + (NkUiId)line, nk_ui_frame_text(ui, run), &words);
+    }
+    if (w->page.lines > w->page.shown) {
+        const int above = w->page.first > 0, below = w->page.first + w->page.shown < w->page.lines;
+        NkUiTextStyle more = nk_ui_type(NK_UI_TYPE_CAPTION, theme->accent_dark);
+        more.wrap = false;
+        nk_ui_text(ui, ACE_UI_ID_DIALOG_MORE,
+                   one_line(ui, above && below ? "There is more above and below. Press Up or Down."
+                                : below        ? "There is more below. Press Down."
+                                               : "There is more above. Press Up."),
+                   &more);
+    }
 
     NkUiLayout buttons = layout(NK_UI_LAYOUT_ROW, sizing(NK_UI_SIZE_GROW, 0.0f),
                                 sizing(NK_UI_SIZE_FIT, 0.0f), NK_UI_SPACE_3);
@@ -607,7 +673,7 @@ static int dialog_layout(NkUi *ui, const NkUiTheme *theme, const MsgDialogOverla
         const int count = d->yesno ? 2 : 1;
         for (int i = 0; i < count; i++) {
             NkUiLayout cap = layout(NK_UI_LAYOUT_ROW, sizing(NK_UI_SIZE_FIXED, 120.0f),
-                                    sizing(NK_UI_SIZE_FIXED, 36.0f), 0.0f);
+                                    sizing(NK_UI_SIZE_FIXED, DIALOG_BUTTON_H), 0.0f);
             cap.align_x = NK_UI_ALIGN_CENTER;
             cap.align_y = NK_UI_ALIGN_CENTER;
             NkUiStyle cap_style;
@@ -643,7 +709,6 @@ static int dialog_layout(NkUi *ui, const NkUiTheme *theme, const MsgDialogOverla
                                              &hint, inner, 1)),
                &hint);
     nk_ui_end_container(ui);
-    return !rest[0];
 }
 
 /* `text` as one run no wider than `width`, measured as it is drawn (its spaces no-break): cut
@@ -1034,8 +1099,55 @@ static void touch_pad_layout(NkUi *ui, const AceUiFrame *f, const NkUiScale *sca
     }
 }
 
-static int ace_ui_layout_frame(NkUi *ui, const AceUiFrame *f) {
-    if (!ui || !f) return 0;
+/* How high the toast (host_toast_layout) and the launch notice are, for notes_give_way. */
+static float host_toast_height(const NkUi *ui, const AceUiFrame *f, float logical_w) {
+    const NkUiTextStyle words = nk_ui_type(NK_UI_TYPE_TILE_TITLE, 0u);
+    const char *rest = f->host_toast;
+    float h = 0.0f;
+    if (f->host_toast_head && f->host_toast_head[0]) h += role_height(ui, NK_UI_TYPE_LABEL_S) + 2.0f;
+    for (int line = 0; line < ACE_UI_HOST_TOAST_LINES && rest[0]; line++) {
+        rest += line_of_words(ui, rest, &words, host_toast_inner(logical_w));
+        while (rest[0] == ' ') rest++;
+        h += nk_ui_line_height(ui, &words) + 2.0f;
+    }
+    if (f->host_toast_detail && f->host_toast_detail[0]) h += role_height(ui, NK_UI_TYPE_CAPTION) + 2.0f;
+    if (h < ACE_UI_HOST_TOAST_ICON) h = ACE_UI_HOST_TOAST_ICON;
+    return h + 2.0f * NK_UI_SPACE_3;
+}
+
+static float launch_notice_height(const NkUi *ui, const AceUiFrame *f, float width) {
+    const NkUiTextStyle words = nk_ui_type(NK_UI_TYPE_CAPTION, 0u);
+    int lines = nk_ui_list_line_count(ui, f->notice, &words, width);
+    if (lines > ACE_UI_NOTICE_LINES) lines = ACE_UI_NOTICE_LINES;
+    return 2.0f * NK_UI_SPACE_2 + role_height(ui, NK_UI_TYPE_LABEL_S) +
+           (float)lines * (nk_ui_line_height(ui, &words) + 2.0f);
+}
+
+static float top_chip_height(const NkUi *ui) {
+    return role_height(ui, NK_UI_TYPE_DATA) + 2.0f * (NK_UI_SPACE_1 + 2.0f);
+}
+
+/* Over a game's message the notes at the top show only where `room` is left above its box, so
+ * they never push its buttons out of the window. The cheats marker always shows: the box was
+ * fitted under it. */
+static void notes_give_way(const NkUi *ui, const AceUiFrame *f, float logical_w, float room, int cheats,
+                           int *readout, int *logic, int *notice, int *toast) {
+    const float chip = top_chip_height(ui);
+    float left = cheats ? chip : 0.0f;
+    int *const chips[] = { logic, readout };
+    for (int i = 0; i < 2; i++) {
+        if (!*chips[i]) continue;
+        const float next = left + (left > 0.0f ? NK_UI_SPACE_2 : 0.0f) + chip;
+        if (next > room) *chips[i] = 0;
+        else left = next;
+    }
+    if (*toast && host_toast_height(ui, f, logical_w) > room) *toast = 0;
+    if (*notice && launch_notice_height(ui, f, (logical_w - 2.0f * NK_UI_SPACE_4) * 0.5f) > room) *notice = 0;
+}
+
+/* `page` takes the lines shown of an open message. */
+static void ace_ui_layout_frame(NkUi *ui, const AceUiFrame *f, MsgDialogPage *page) {
+    if (!ui || !f) return;
     const NkUiTheme *theme = nk_ui_theme(ui);
     NkUiViewport vp;
     ace_ui_viewport(f, &vp);
@@ -1050,8 +1162,7 @@ static int ace_ui_layout_frame(NkUi *ui, const AceUiFrame *f) {
     NkUiStyle scrim;
     memset(&scrim, 0, sizeof(scrim));
     scrim.fill_rgba = theme->scrim;
-    if (!nk_ui_begin_container(ui, ACE_UI_ID_ROOT, &root, modal ? &scrim : NULL)) return 0;
-    int message_complete = 1;
+    if (!nk_ui_begin_container(ui, ACE_UI_ID_ROOT, &root, modal ? &scrim : NULL)) return;
     /* The touch pad floats over the whole window, so it moves nothing else. */
     if (f->touch_pad) touch_pad_layout(ui, f, &scale);
 
@@ -1061,6 +1172,20 @@ static int ace_ui_layout_frame(NkUi *ui, const AceUiFrame *f) {
     int show_notice = f->notice && f->notice[0] && f->notice_alpha > 0.0f;
     int show_toast = f->host_toast && f->host_toast[0] && f->host_toast_alpha > 0.0f;
     const int keyboard_open = f->keyboard && f->keyboard->status == OSK_OVERLAY_OPEN;
+    /* The message, or the save list's question about a save. */
+    const MsgDialogOverlay *message = dialog_open(f) ? f->dialog
+        : save_list_open(f) && f->save_list->status == SAVELIST_OVERLAY_CONFIRM ? &f->save_list->confirm
+                                                                               : NULL;
+    DialogWords words;
+    if (message) {
+        const float space = scale.logical_h - 2.0f * NK_UI_SPACE_4;
+        dialog_words(ui, message, message != f->dialog, scale.logical_w,
+                     space - (show_cheats ? top_chip_height(ui) : 0.0f),
+                     message == f->dialog ? f->dialog_first : 0, &words);
+        if (page && message == f->dialog) *page = words.page;
+        notes_give_way(ui, f, scale.logical_w, space - words.height, show_cheats, &show_readout,
+                       &show_logic, &show_notice, &show_toast);
+    }
     NkUiLayout top = layout(NK_UI_LAYOUT_ROW, sizing(NK_UI_SIZE_GROW, 0.0f),
                             sizing(NK_UI_SIZE_FIT, 0.0f), NK_UI_SPACE_3);
     top.align_y = NK_UI_ALIGN_START;
@@ -1150,14 +1275,14 @@ static int ace_ui_layout_frame(NkUi *ui, const AceUiFrame *f) {
                                  sizing(NK_UI_SIZE_GROW, 0.0f), 0.0f);
         if (nk_ui_begin_container(ui, ACE_UI_ID_DIALOG_FILL_TOP, &fill, NULL)) nk_ui_end_container(ui);
         if (dialog_open(f)) {
-            message_complete = dialog_layout(ui, theme, f->dialog, NULL, scale.logical_w, f->high_contrast);
+            dialog_layout(ui, theme, f->dialog, NULL, &words, scale.logical_w, f->high_contrast);
         } else if (f->save_list->status == SAVELIST_OVERLAY_CONFIRM) {
             const SaveListOverlay *l = f->save_list;
 #ifdef SR_GUI_DIALOG_RENDER_SELFTEST
             if (!s_test_scrim_only)
 #endif
             dialog_layout(ui, theme, &l->confirm, save_list_title(&l->rows[l->cursor]),
-                          scale.logical_w, f->high_contrast);
+                          &words, scale.logical_w, f->high_contrast);
         } else {
             save_list_layout(ui, theme, f->save_list, scale.logical_w, f->high_contrast);
         }
@@ -1171,10 +1296,9 @@ static int ace_ui_layout_frame(NkUi *ui, const AceUiFrame *f) {
         host_notice_layout(ui, theme, f, scale.logical_w);
     }
     nk_ui_end_container(ui);
-    return message_complete;
 }
 
-void ace_ui_layout(NkUi *ui, const AceUiFrame *f) { (void)ace_ui_layout_frame(ui, f); }
+void ace_ui_layout(NkUi *ui, const AceUiFrame *f) { ace_ui_layout_frame(ui, f, f ? f->dialog_page : NULL); }
 
 int ace_ui_frame_wants(const AceUiFrame *f) {
     if (!f || f->pixel_w <= 0 || f->pixel_h <= 0) return 0;
@@ -1394,9 +1518,10 @@ void ace_ui_destroy(AceUi *ui) {
 
 /* What a present must draw to count as showing the open dialog. OK-only notices and save lists
  * count when their panels draw. Yes/No messages (#3714) and save-list confirmations (#3507) need
- * the question and both labels, with no character omitted by a missing glyph. A save-list
- * confirmation also needs the save's title. The scrim, panel and hint do not count. */
-#if ACE_UI_DIALOG_LINES - 1 > NK_UI_VK_TRACK_MAX || NK_UI_VK_TRACK_MAX < 4
+ * the lines on show and both labels, with no character omitted by a missing glyph; a question
+ * without text has only its labels. A save-list confirmation also needs the save's title. The
+ * scrim, panel and hint do not count. */
+#if ACE_UI_DIALOG_LINES > NK_UI_VK_TRACK_MAX || NK_UI_VK_TRACK_MAX < 4
 #error "a question's lines and labels must fit one NkUiVkTrack"
 #endif
 static void dialog_track(const AceUiFrame *f, NkUiVkTrack *track) {
@@ -1406,12 +1531,13 @@ static void dialog_track(const AceUiFrame *f, NkUiVkTrack *track) {
     if ((message && f->dialog->yesno) || save_confirm) {
         const MsgDialogOverlay *q = message ? f->dialog : &f->save_list->confirm;
         if (save_confirm) track->required[track->required_count++] = ACE_UI_ID_DIALOG_HEAD;
-        track->required[track->required_count++] = ACE_UI_ID_DIALOG_TEXT;
+        if (q->error_mode || q->len > 0) track->required[track->required_count++] = ACE_UI_ID_DIALOG_TEXT;
         track->required[track->required_count++] = ACE_UI_ID_DIALOG_BUTTON + 1u;
         if (q->yesno) track->required[track->required_count++] = ACE_UI_ID_DIALOG_BUTTON + 3u;
         /* The lines after the first are drawn when the question wraps onto them. */
         for (NkUiId line = 1; line < ACE_UI_DIALOG_LINES; line++)
             track->optional[track->optional_count++] = ACE_UI_ID_DIALOG_TEXT + line;
+        track->optional[track->optional_count++] = ACE_UI_ID_DIALOG_MORE;
     } else if (message) {
         track->required[track->required_count++] = ACE_UI_ID_DIALOG;
     } else if (save_list_open(f)) {
@@ -1462,7 +1588,7 @@ int ace_ui_record(AceUi *ui, const AceUiTarget *t, const AceUiFrame *f,
     nk_ui_set_viewport(ui->ui, &vp);
     nk_ui_vk_set_scale(ui->vk, scale.density);
     nk_ui_begin(ui->ui, f->now_s);
-    const int message_complete = ace_ui_layout_frame(ui->ui, &frame);
+    ace_ui_layout_frame(ui->ui, &frame, f->dialog_page);
     const NkUiDrawList *list = nk_ui_end(ui->ui);
     if (!list) return 0;
     struct VkCommandBuffer_T *cmd = (struct VkCommandBuffer_T *)t->cmd;
@@ -1496,8 +1622,7 @@ int ace_ui_record(AceUi *ui, const AceUiTarget *t, const AceUiFrame *f,
         f->keyboard_hits->field = f->keyboard->field;
     }
     if (dialog_drawn) {
-        *dialog_drawn = !track_notice && result.tracked &&
-                       (message_complete || !dialog_open(f) || !f->dialog->yesno);
+        *dialog_drawn = !track_notice && result.tracked;
     }
     if (notice_drawn) *notice_drawn = track_notice && result.tracked;
     return result.any;

@@ -147,6 +147,7 @@ int savelist_overlay_result(const SaveListOverlay *l, int *row) {
  * one press can never answer both. Scheduler thread only. */
 
 static SaveListOverlay s_list;
+static MsgDialogPage s_msg_page; /* the open message's lines, as last drawn or scrolled since */
 static int s_msg_no_cancel;      /* the open message dialog refuses Circle */
 static int s_msg_shown;          /* the current Yes/No question was presented whole */
 static uint32_t s_unseen_msg_pad; /* held before presentation, until released */
@@ -165,6 +166,7 @@ int sr_dialog_ui_msg_open(const uint16_t *text, int error_mode, uint32_t error_c
     if (s_draw_failed) return 0;
     if (s_list.status != SAVELIST_OVERLAY_IDLE) return 0;
     if (!sr_msgdialog_overlay_open_request(text, error_mode, error_code, options)) return 0;
+    memset(&s_msg_page, 0, sizeof s_msg_page);
     s_msg_no_cancel = no_cancel != 0;
     s_msg_shown = 0;
     return 1;
@@ -216,6 +218,27 @@ static void savelist_session_press(MsgDialogKey key) {
         s_confirm_shown = 0;
 }
 
+int sr_dialog_ui_msg_first(void) { return s_msg_page.first; }
+
+void sr_dialog_ui_msg_page(const MsgDialogPage *page) {
+    if (sr_msgdialog_overlay_active()) s_msg_page = *page;
+}
+
+static int msg_scrolls(void) {
+    return sr_msgdialog_overlay_active() && s_msg_page.lines > s_msg_page.shown;
+}
+
+/* Up or Down in a message longer than its box. Returns 1 when the key was the page's. */
+static int msg_scroll(MsgDialogKey key) {
+    if (!msg_scrolls() || (key != MSGDIALOG_KEY_UP && key != MSGDIALOG_KEY_DOWN)) return 0;
+    if (sr_dialog_ui_msg_awaiting_draw()) return 1;
+    const int step = s_msg_page.shown > 1 ? s_msg_page.shown - 1 : 1;
+    const int last = s_msg_page.lines - s_msg_page.shown;
+    int first = s_msg_page.first + (key == MSGDIALOG_KEY_UP ? -step : step);
+    s_msg_page.first = first < 0 ? 0 : first > last ? last : first;
+    return 1;
+}
+
 void sr_dialog_ui_pad(uint32_t scripted, uint32_t pulses) {
     static const struct { uint32_t bit; MsgDialogKey key; } map[] = {
         { MSGDIALOG_BTN_UP,     MSGDIALOG_KEY_UP },
@@ -232,6 +255,17 @@ void sr_dialog_ui_pad(uint32_t scripted, uint32_t pulses) {
                               ? ~(uint32_t)MSGDIALOG_BTN_CIRCLE : ~(uint32_t)0;
     const int unseen = sr_dialog_ui_msg_awaiting_draw();
     s_unseen_msg_pad = unseen ? scripted : s_unseen_msg_pad & scripted;
+    if (msg_scrolls()) {
+        /* The buttons never see the page's Up and Down, nor does the next dialog until they are
+         * released. */
+        const uint32_t page = MSGDIALOG_BTN_UP | MSGDIALOG_BTN_DOWN;
+        const uint32_t went = page & ((scripted & ~s_unseen_msg_pad &
+                                       ~sr_msgdialog_overlay_view()->pad_prev) | pulses);
+        if (went & MSGDIALOG_BTN_UP) (void)msg_scroll(MSGDIALOG_KEY_UP);
+        if (went & MSGDIALOG_BTN_DOWN) (void)msg_scroll(MSGDIALOG_KEY_DOWN);
+        s_unseen_msg_pad |= scripted & page;
+        pulses &= ~page;
+    }
     sr_msgdialog_overlay_pad_feed(scripted & keep & ~s_unseen_msg_pad, unseen ? 0u : pulses & keep);
     const uint32_t rising = (scripted & ~s_list.pad_prev) | pulses;
     s_list.pad_prev = scripted;
@@ -244,6 +278,7 @@ void sr_dialog_ui_pad(uint32_t scripted, uint32_t pulses) {
 }
 
 void sr_dialog_ui_key(MsgDialogKey key) {
+    if (msg_scroll(key)) return;
     if (sr_msgdialog_overlay_active()) {
         if (sr_dialog_ui_msg_awaiting_draw() || (key == MSGDIALOG_KEY_CANCEL && s_msg_no_cancel)) return;
         sr_msgdialog_overlay_key(key);

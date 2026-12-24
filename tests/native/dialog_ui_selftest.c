@@ -286,6 +286,68 @@ static void test_session(void) {
     sr_dialog_ui_pad(0u, MSGDIALOG_BTN_CIRCLE);
     CHECK(sr_msgdialog_overlay_poll() == 2, "session: the cancel rule is the open dialog's, not the last one's");
 
+    /* A message longer than its box (#5931): Up and Down turn its pages and leave the buttons alone,
+     * at both ends too; Left and Right still choose. */
+    const MsgDialogPage forty = { 0, 8, 40 };
+    CHECK(sr_dialog_ui_msg_open(units("Long?"), 0, 0u, 0x10u, 0) == 1 && sr_dialog_ui_msg_first() == 0,
+          "scroll: a long question opens at its first line");
+    sr_dialog_ui_msg_page(&forty);
+    sr_dialog_ui_key(MSGDIALOG_KEY_DOWN);
+    sr_dialog_ui_pad(MSGDIALOG_BTN_DOWN, MSGDIALOG_BTN_DOWN);
+    CHECK(sr_dialog_ui_msg_first() == 0, "scroll: nothing scrolls before the question is shown");
+    sr_dialog_ui_drawn(1);
+    sr_dialog_ui_pad(MSGDIALOG_BTN_DOWN, 0u);
+    CHECK(sr_dialog_ui_msg_first() == 0, "scroll: Down held through the first draw does not scroll");
+    sr_dialog_ui_pad(0u, 0u);
+    sr_dialog_ui_key(MSGDIALOG_KEY_UP);
+    CHECK(sr_dialog_ui_msg_first() == 0, "scroll: Up at the start stays there");
+    sr_dialog_ui_key(MSGDIALOG_KEY_DOWN);
+    CHECK(sr_dialog_ui_msg_first() == 7, "scroll: Down turns the page and keeps its last line in view");
+    sr_dialog_ui_pad(MSGDIALOG_BTN_DOWN, 0u);
+    sr_dialog_ui_pad(MSGDIALOG_BTN_DOWN, 0u);
+    CHECK(sr_dialog_ui_msg_first() == 14, "scroll: a held Down is one page");
+    sr_dialog_ui_pad(0u, MSGDIALOG_BTN_UP);
+    CHECK(sr_dialog_ui_msg_first() == 7, "scroll: a pad pulse Up goes back a page");
+    for (int i = 0; i < 9; i++) sr_dialog_ui_key(MSGDIALOG_KEY_DOWN);
+    CHECK(sr_dialog_ui_msg_first() == 32, "scroll: the last page ends with the last line");
+    CHECK(sr_msgdialog_overlay_view()->cursor == 0 && sr_msgdialog_overlay_active(),
+          "scroll: no Up or Down moved the button or answered");
+    sr_dialog_ui_pad(0u, MSGDIALOG_BTN_RIGHT);
+    CHECK(sr_msgdialog_overlay_view()->cursor == 1 && sr_dialog_ui_msg_first() == 32,
+          "scroll: Right still chooses No");
+    /* Answered with Down still held: the next question's button does not move until it is pressed
+     * again, and there, with the whole message in its box, Down moves between the buttons. */
+    sr_dialog_ui_pad(MSGDIALOG_BTN_DOWN | MSGDIALOG_BTN_CROSS, 0u);
+    CHECK(sr_msgdialog_overlay_poll() == 2, "scroll: Cross answers the long question");
+    CHECK(sr_dialog_ui_msg_open(units("Short?"), 0, 0u, 0x10u, 0) == 1 && sr_dialog_ui_msg_first() == 0,
+          "scroll: the next question opens at its first line");
+    sr_dialog_ui_drawn(1);
+    sr_dialog_ui_pad(MSGDIALOG_BTN_DOWN, 0u);
+    CHECK(sr_msgdialog_overlay_view()->cursor == 0, "scroll: a held Down does not reach the next question");
+    const MsgDialogPage whole = { 0, 3, 3 };
+    sr_dialog_ui_msg_page(&whole);
+    sr_dialog_ui_pad(0u, 0u);
+    sr_dialog_ui_pad(MSGDIALOG_BTN_DOWN, 0u);
+    CHECK(sr_msgdialog_overlay_view()->cursor == 1 && sr_dialog_ui_msg_first() == 0,
+          "scroll: Down moves the button of a message shown whole");
+    sr_dialog_ui_pad(0u, 0u);
+    sr_dialog_ui_key(MSGDIALOG_KEY_UP);
+    CHECK(sr_msgdialog_overlay_view()->cursor == 0, "scroll: so does Up");
+    sr_msgdialog_overlay_abandon();
+    /* An OK message scrolls as well; the save list keeps its own Up and Down. */
+    CHECK(sr_dialog_ui_msg_open(units("Notice"), 0, 0u, 0u, 0) == 1, "scroll: a long OK message opens");
+    sr_dialog_ui_msg_page(&forty);
+    sr_dialog_ui_drawn(1);
+    sr_dialog_ui_key(MSGDIALOG_KEY_DOWN);
+    CHECK(sr_dialog_ui_msg_first() == 7 && sr_msgdialog_overlay_active(), "scroll: an OK message scrolls");
+    sr_dialog_ui_key(MSGDIALOG_KEY_SELECT);
+    CHECK(sr_msgdialog_overlay_poll() == 1 &&
+              sr_savelist_overlay_open_request(SAVELIST_MODE_LOAD, s_rows, 3, 0) == 1,
+          "scroll: a save list opens after it");
+    sr_dialog_ui_key(MSGDIALOG_KEY_DOWN);
+    CHECK(sr_savelist_overlay_view()->cursor == 1, "scroll: Down moves in the list, not in a closed message");
+    sr_savelist_overlay_abandon();
+
     /* A failed draw abandons any open dialog at once and keeps later dialogs from opening (#3507). */
     sr_dialog_ui_reset_draw_failed();
     CHECK(!sr_dialog_ui_draw_failed(), "session: draw-failed starts clear");
