@@ -3677,6 +3677,7 @@ static bool flow_case_has_scroll(FlowCase which, int width, int height) {
 }
 
 static bool draw_list_rect_for_id(const NkUiDrawList *draw, NkUiId id, int out[4]);
+static bool flow_case_shows_whole(FlowCase which, int width, int height, const char *needle);
 
 /* #5337: in a window too short for the page, a controller goes down to where the page is
    scrolled and back up until Up moves no more: the page's own start (its title, its heading)
@@ -3900,6 +3901,19 @@ static void test_card_buttons_stay_put_as_the_page_opens(void) {
             g_flow_height = 800.0f;
             nk_ui_destroy(ui);
         }
+    }
+    g_flow_text_size_pct = saved_text_size_pct;
+}
+
+/* The build tools question names the size of the download beside its buttons, in view at every
+   text size however many components it lists (#4817). */
+static void test_download_size_shows_with_its_buttons(void) {
+    const int saved_text_size_pct = g_flow_text_size_pct;
+    for (size_t z = 0u; z < sizeof(k_opening_sizes) / sizeof(k_opening_sizes[0]); ++z) {
+        g_flow_text_size_pct = k_opening_sizes[z].pct;
+        CHECK(flow_case_shows_whole(FLOW_CONSENT_FULL, k_opening_sizes[z].w, k_opening_sizes[z].h,
+                                    "TOTAL 612.0 MB ACROSS 35 COMPONENTS"),
+              "the build tools question shows the download's size as it opens");
     }
     g_flow_text_size_pct = saved_text_size_pct;
 }
@@ -22502,6 +22516,7 @@ int main(int argc, char **argv) {
     test_up_shows_the_top_of_the_page();
     test_every_page_opens_at_its_top();
     test_card_buttons_stay_put_as_the_page_opens();
+    test_download_size_shows_with_its_buttons();
     test_library_demos();
     test_library_render_notices();
     test_title_render_notice_full_text();
