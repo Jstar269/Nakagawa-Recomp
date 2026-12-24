@@ -586,6 +586,8 @@ STEAM (the [Add to Steam](#add-to-steam-built) dialog), BUILD FOR ANDROID (EXPER
 button). ADD TO STEAM, BUILD FOR ANDROID and REMOVE FROM LIBRARY are for a disc the user added and are left off the showcase demos;
 ADD TO STEAM is also left off a disc whose ID is not letters, digits, `-` and `_`, which a shortcut cannot name.
 REMOVE FROM LIBRARY is also left off while that game starts or runs, a package builds or a disc is being copied.
+A cancelled build that has not ended yet does not take it away: REMOVE on its card, RESET on the Factory reset card and
+CLEAR SHARED LIBRARY CACHE are off until it has ended, and the card says what they wait for (#5921).
 Prompt bar: MOVE, SELECT, BACK.
 
 ### Stop game (built)

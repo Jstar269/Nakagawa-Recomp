@@ -5948,9 +5948,26 @@ const char *player_app_removal_blocker(const PlayerApp *app, int game_index) {
     if (player_game_is_showcase(game)) return "Showcase demos come with Nakagawa and stay in the library.";
     if (!player_removal_disc_id_ok(game->disc_id)) return "This game's disc ID cannot name a folder.";
     if (app->is_game_running || app->launch_pending) return "Stop the game first.";
-    if (app->build_session.is_building) return "Wait for the package build to finish first.";
     if (app->wizard.is_extracting) return "Wait for the disc copy to finish first.";
+    /* Last: player_app_removal_offered tells the one reason that passes by itself. */
+    if (package_builder_is_alive(&app->build_session)) {
+        const char *stopping = player_app_build_stopping_text(app);
+        return stopping ? stopping : "Wait for the package build to finish first.";
+    }
     return NULL;
+}
+
+const char *player_app_build_stopping_text(const PlayerApp *app) {
+    if (!app || app->build_session.is_building || !package_builder_is_alive(&app->build_session))
+        return NULL;
+    return app->build_session.stop_overdue ? NK_UI_STR(BUILD_STOP_OVERDUE)
+                                           : NK_UI_STR(BUILD_STOPPING);
+}
+
+bool player_app_removal_offered(const PlayerApp *app, int game_index) {
+    const char *blocker = player_app_removal_blocker(app, game_index);
+    const char *stopping = player_app_build_stopping_text(app);
+    return !blocker || (stopping && strcmp(blocker, stopping) == 0);
 }
 
 /* Which opt-in group a removal path belongs to: none (it always goes), the saves, or the
@@ -6066,7 +6083,7 @@ bool player_app_plan_game_removal(const PlayerApp *app, int game_index,
                                   PlayerRemovalPlan *plan) {
     if (!plan) return false;
     memset(plan, 0, sizeof(*plan));
-    if (player_app_removal_blocker(app, game_index) != NULL) return false;
+    if (!player_app_removal_offered(app, game_index)) return false;
     const char *disc = app->games[game_index].disc_id;
     snprintf(plan->disc_id, sizeof(plan->disc_id), "%s", disc);
     const GameRecord *game = &app->games[game_index];
@@ -6384,35 +6401,40 @@ bool player_app_remove_game_and_data(PlayerApp *app, int game_index, unsigned al
             }
         }
     }
-    /* Saves first when they go, so a kept Memory Stick folder never holds up
-       the extracted files around it. On the shared stick only the game's own units go. */
+    /* The saves go last (#5921): a build folder another program holds open then stops the
+       removal with every save in place. Pass 0 deletes what Nakagawa made and keeps the
+       Memory Stick folder inside the extracted files; the stick's units and pass 1 are the
+       saves, on the shared stick only the game's own units; pass 2 is what the kept folder
+       left of the extracted files. The library record goes after all of it, below, so a
+       removal that stopped can be tried again from its card. */
     size_t deleted = 0;
-    if (stick) {
-        bool gone = player_saves_remove_stick_delete(app, stick, &deleted, &stayed_shared,
-                                                     &stayed_unclaimed, error, error_size);
-        player_saves_remove_stick_close(stick);
-        stick = NULL;
-        if (!gone) {
-            if (locked) nk_platform_file_lock_release(&lock);
-            return false;
+    for (int pass = 0; pass < (delete_saves ? 3 : 1); ++pass) {
+        if (pass == 1 && stick) {
+            bool gone = player_saves_remove_stick_delete(app, stick, &deleted, &stayed_shared,
+                                                         &stayed_unclaimed, error, error_size);
+            player_saves_remove_stick_close(stick);
+            stick = NULL;
+            if (!gone) {
+                if (locked) nk_platform_file_lock_release(&lock);
+                return false;
+            }
         }
-    }
-    for (int pass = 0; pass < 2; ++pass) {
         for (size_t i = 0; i < plan.path_count; ++i) {
             const PlayerRemovalPath *entry = &plan.paths[i];
-            if (entry->saves != (pass == 0)) continue;
-            if (entry->saves && !delete_saves) continue;
+            if (entry->saves != (pass == 1)) continue;
+            if (pass == 2 && !entry->keep_child[0]) continue;
             if (entry->disc_copy && !delete_disc_copy) continue;
-            const char *keep = entry->keep_child[0] && !delete_saves ? entry->keep_child : NULL;
+            const char *keep = entry->keep_child[0] && pass == 0 ? entry->keep_child : NULL;
             if (!nk_platform_remove_tree(entry->path, keep)) {
                 if (error && error_size) {
                     snprintf(error, error_size, "%s could not be deleted. Close any program "
                              "using it and try again.", entry->path);
                 }
+                player_saves_remove_stick_close(stick);
                 if (locked) nk_platform_file_lock_release(&lock);
                 return false;
             }
-            ++deleted;
+            if (pass != 2) ++deleted;
         }
     }
     if (locked) nk_platform_file_lock_release(&lock);
@@ -11613,7 +11635,7 @@ bool player_app_prereq_start_fetch(PlayerApp *app, const char *python_path,
     /* Another build holds the session, a Build for Android say. The fetcher would be refused,
        and taking the session's generation first would make that build read as this download,
        so its outcome would be lost (#4655). The card asks for Retry download once it ends. */
-    if (app->build_session.is_building || app->build_session.stop_pending) {
+    if (package_builder_is_alive(&app->build_session)) {
         player_app_prereq_fail(app, "PACKAGE_BUILD_IN_PROGRESS",
             "A build is already running. Wait for it to finish before starting another.");
         return false;
@@ -12321,11 +12343,46 @@ size_t player_app_factory_reset_folders(const PlayerApp *app, char out[][NK_MAX_
     return kept < cap ? kept : cap;
 }
 
+PlayerFactoryResetStep player_app_factory_reset_step(PlayerApp *app, bool busy, bool settling,
+                                                     uint64_t now_ms) {
+    if (!app || !app->request_factory_reset) return PLAYER_FACTORY_RESET_NONE;
+    if (now_ms == 0u) now_ms = 1u;
+    bool left = app->active_view != VIEW_CONFIRM_FACTORY_RESET;
+    if (!left && !busy && settling) {
+        if (app->factory_reset_waiting_since_ms == 0u)
+            app->factory_reset_waiting_since_ms = now_ms;
+        if (now_ms - app->factory_reset_waiting_since_ms < PLAYER_FACTORY_RESET_WAIT_MS)
+            return PLAYER_FACTORY_RESET_WAIT;
+    }
+    app->request_factory_reset = false;
+    app->factory_reset_waiting_since_ms = 0u;
+    if (left) return PLAYER_FACTORY_RESET_NONE;
+    if (!busy && !settling) return PLAYER_FACTORY_RESET_GO;
+    /* A worker may still have a file in the user data open. */
+    player_app_set_error(app, "FACTORY_RESET_BUSY", "Factory reset has to wait",
+                         "Nakagawa Recomp is still checking or setting up a "
+                         "game, or writing a problem report. Wait a moment, "
+                         "then reset again. Nothing was moved.",
+                         "Back to settings", VIEW_SETTINGS);
+    return PLAYER_FACTORY_RESET_NONE;
+}
+
+/* The Python install's worker, by its handle: a new consent card clears
+   prerequisite_job_started while a worker it no longer polls may still write. */
+static bool player_bootstrap_worker_runs(PlayerApp *app) {
+    bool finished = true;
+    if (!app->bootstrap_session.thread_handle) return false;
+    (void)package_builder_bootstrap_python_poll(&app->bootstrap_session, NULL, &finished, NULL,
+                                                NULL, 0, NULL, 0);
+    return !finished;
+}
+
 bool player_app_factory_reset(PlayerApp *app, const char *stamp) {
     if (!app || !stamp || !stamp[0]) return false;
     /* A problem report reads and writes in the user data, and a package age scan reads
        the packages there: either would run on into the moved or the fresh folders. */
-    if (app->is_game_running || app->launch_pending || app->build_session.is_building ||
+    if (app->is_game_running || app->launch_pending ||
+        package_builder_is_alive(&app->build_session) || player_bootstrap_worker_runs(app) ||
         app->prerequisite_job_started || app->prerequisite_fetcher_started ||
         app->update.phase == PLAYER_UPDATE_CHECKING ||
         app->update.phase == PLAYER_UPDATE_DOWNLOADING ||
@@ -15237,8 +15294,9 @@ PlayerSavesResult player_app_add_save(PlayerApp *app, int game_index, const char
 void player_app_clear_shared_library_cache(PlayerApp *app) {
     if (!app) return;
     app->settings_result[0] = '\0';
-    if (app->build_session.is_building) {
-        snprintf(app->settings_result, sizeof(app->settings_result),
+    if (package_builder_is_alive(&app->build_session)) {
+        const char *stopping = player_app_build_stopping_text(app);
+        snprintf(app->settings_result, sizeof(app->settings_result), "%s", stopping ? stopping :
                  "A package is building. Clear the shared library cache when it finishes.");
         return;
     }
@@ -17572,7 +17630,11 @@ void player_app_psn_conversion_begin_for_host(PlayerApp *app, const PlayerPsnPac
     int written;
     if (app == NULL || package == NULL) return;
     app->psn_package = *package;
-    app->psn_conversion_return_view = app->active_view;
+    if (!app->psn_conversion_active) {
+        app->psn_conversion_return_view = app->active_view;
+        app->psn_conversion_return_game = app->inspecting_game;
+        app->psn_conversion_return_selected = app->wizard.iso_selected;
+    }
     app->psn_conversion_active = true;
     app->psn_conversion_requested = true;
     player_app_wizard_reset_extraction(app);
@@ -17630,15 +17692,24 @@ void player_app_psn_conversion_progress(PlayerApp *app, uint64_t done_bytes,
 }
 
 void player_app_psn_conversion_finish(PlayerApp *app) {
-    if (app == NULL) return;
+    if (app == NULL || !app->psn_conversion_active) return;
     app->psn_conversion_active = false;
     app->psn_conversion_requested = false;
     player_app_wizard_reset_extraction(app);
     app->wizard.status_message[0] = '\0';
     app->active_view = app->psn_conversion_return_view;
+    /* The disc the card or the wizard showed, whole, in place of the package's (#5921). */
+    app->inspecting_game = app->psn_conversion_return_game;
+    memset(&app->psn_conversion_return_game, 0, sizeof(app->psn_conversion_return_game));
+    bool have_disc = app->inspecting_game.iso_path[0] != '\0';
     if (app->active_view == VIEW_SETUP_WIZARD) {
         app->wizard.step = WIZARD_STEP_SELECT_GAME;
-        app->wizard.iso_selected = false;
+        app->wizard.iso_selected = app->psn_conversion_return_selected && have_disc;
+    } else if (!have_disc && (app->active_view == VIEW_SUPPORTED_TITLE ||
+                              app->active_view == VIEW_EXPERIMENTAL_TITLE ||
+                              app->active_view == VIEW_UNSUPPORTED_TITLE)) {
+        /* A card with no disc: the picked file's import took it (content_import_poll). */
+        app->active_view = VIEW_LIBRARY;
     }
 }
 

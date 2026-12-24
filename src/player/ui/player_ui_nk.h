@@ -1144,6 +1144,11 @@ typedef struct {
     /* Factory reset (VIEW_CONFIRM_FACTORY_RESET): the folders that move aside */
     const char *reset_folders[PLAYER_UI_RESET_FOLDERS];
     size_t reset_folder_count;
+    /* Reset was pressed and waits for the player's own work to end: its button waits too. */
+    bool reset_waiting;
+    /* What a cancelled build that is still ending makes the player wait for, or NULL: Reset and
+       Clear shared library cache are off while it is set (#5921). */
+    const char *build_stopping;
     int font_own_count;
     const char *font_disc_title;    /* the selected added disc, or NULL */
     bool font_details;
@@ -1890,6 +1895,8 @@ typedef struct {
     const char *imported_discs[2];
     /* Which image leaves when another has its disc ID (#4415), else NULL. */
     const char *image_label;
+    /* What Remove waits for, or NULL: the button is off while it is set. */
+    const char *wait;
     float logical_width;
     float logical_height;
 } PlayerUiRemoveModel;
@@ -2230,6 +2237,9 @@ void player_ui_nk_destroy(PlayerUiNk *player);
 /* Clear decoded cached box art thumbnails when Refresh cover art empties the cache. */
 void player_ui_nk_invalidate_cover_art(PlayerUiNk *player);
 /* True while the disc-art worker may still hold a cached cover file open. */
+/* Whether a worker of the launcher's screens (a game's pictures, its music clip, the package
+   inbox) reads files now, which can be in the user data. */
+bool player_ui_nk_reading_files(const PlayerUiNk *player);
 bool player_ui_nk_cover_art_reading(const PlayerUiNk *player);
 bool player_ui_nk_view_active(const PlayerUiNk *player, const PlayerApp *app);
 /* How long the host's loop may wait for input, at most idle_ms, before it

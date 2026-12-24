@@ -54,19 +54,31 @@ static const char *settings_online_play_name(const PlayerUiSettingsModel *model)
    incomplete measurement must never look like an empty folder. */
 /* A size line with its button at the right edge. `up` and `down` name where an up or a down move
    from the button lands (0: the nearest that way): a button at the edge overlaps no column of
-   the rows above, so by position alone Up and Down pass it by (#4764). */
+   the rows above, so by position alone Up and Down pass it by (#4764). While the button has to
+   wait, `wait` says what for in place of the size, broken to a card `width` wide, so the page
+   keeps its height; else it is NULL (#5921). */
 static bool settings_storage_row(NkUi *ui, NkUiId row_id, NkUiId id, const char *format,
-                                 const char *size, const char *button, NkUiId up, NkUiId down) {
+                                 const char *size, const char *button, NkUiId up, NkUiId down,
+                                 const char *wait, float width) {
     NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_grow(), sizing_fit(), NK_UI_SPACE_3);
     bool activated = false;
     row.align_y = NK_UI_ALIGN_CENTER;
     if (nk_ui_begin_container(ui, row_id, &row, NULL)) {
         char line[128];
-        (void)snprintf(line, sizeof(line), format, safe_text(size, NK_UI_STR(SETTINGS_UNKNOWN)));
-        nk_ui_text_role(ui, row_id + 1u, nk_ui_frame_text(ui, line),
-                        NK_UI_TYPE_BODY_S, nk_ui_theme(ui)->muted);
+        uint32_t flags = NK_UI_BUTTON_SMALL | (wait != NULL ? NK_UI_BUTTON_DISABLED : 0u);
+        if (wait != NULL) {
+            NkUiTextStyle text = nk_ui_type(NK_UI_TYPE_BODY_S, nk_ui_theme(ui)->warning);
+            nk_ui_text(ui, row_id + 1u,
+                       nk_ui_text_break(ui, wait, &text, width - nk_ui_button_width(ui, button, flags) -
+                                                             2.0f * NK_UI_SPACE_3), &text);
+        } else {
+            (void)snprintf(line, sizeof(line), format,
+                           safe_text(size, NK_UI_STR(SETTINGS_UNKNOWN)));
+            nk_ui_text_role(ui, row_id + 1u, nk_ui_frame_text(ui, line),
+                            NK_UI_TYPE_BODY_S, nk_ui_theme(ui)->muted);
+        }
         nk_ui_spacer(ui, row_id + 2u, sizing_grow(), sizing_fixed(1.0f));
-        activated = nk_ui_button_between(ui, id, button, NK_UI_BUTTON_SMALL, up, down);
+        activated = nk_ui_button_between(ui, id, button, flags, up, down);
         nk_ui_end_container(ui);
     }
     return activated;
@@ -4302,21 +4314,22 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                                      NK_UI_STR(SETTINGS_SHARED_CACHE_SIZE_FORMAT),
                                      model->shared_cache_size, NK_UI_STR(SETTINGS_CLEAR_SHARED_LIBRARY_CACHE),
                                      PLAYER_UI_ID_SETTINGS_BUILD_SPEED,
-                                     PLAYER_UI_ID_SETTINGS_REMOVE_TOOLS)) {
+                                     PLAYER_UI_ID_SETTINGS_REMOVE_TOOLS,
+                                     model->build_stopping, inner - 32.0f)) {
                 *result = settings_op(PLAYER_UI_SETTINGS_CLEAR_SHARED_LIBRARIES);
             }
             if (settings_storage_row(ui, SET_ID_TEXT + 0xCDu, PLAYER_UI_ID_SETTINGS_REMOVE_TOOLS,
                                      NK_UI_STR(SETTINGS_TOOLS_SIZE_FORMAT),
                                      model->tools_size, NK_UI_STR(SETTINGS_REMOVE_BUILD_TOOLS),
                                      PLAYER_UI_ID_SETTINGS_CLEAR_LIBRARIES,
-                                     PLAYER_UI_ID_SETTINGS_REFRESH_COVER_ART)) {
+                                     PLAYER_UI_ID_SETTINGS_REFRESH_COVER_ART, NULL, 0.0f)) {
                 *result = settings_op(PLAYER_UI_SETTINGS_OPEN_REMOVE_TOOLS);
             }
             if (settings_storage_row(ui, SET_ID_TEXT + 0xD0u, PLAYER_UI_ID_SETTINGS_REFRESH_COVER_ART,
                                      NK_UI_STR(SETTINGS_COVER_ART_CACHE_SIZE_FORMAT),
                                      model->cover_art_cache_size, NK_UI_STR(SETTINGS_REFRESH_COVER_ART),
                                      PLAYER_UI_ID_SETTINGS_REMOVE_TOOLS,
-                                     PLAYER_UI_ID_SETTINGS_BACK)) {
+                                     PLAYER_UI_ID_SETTINGS_BACK, NULL, 0.0f)) {
                 *result = settings_op(PLAYER_UI_SETTINGS_REFRESH_COVER_ART);
             }
             if (model->notice != NULL && model->notice[0] != '\0') {
@@ -4493,6 +4506,13 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
             }
             nk_ui_end_container(ui);
         }
+        if (model->build_stopping != NULL || model->reset_waiting) {
+            nk_ui_text_role(ui, FLOW_ID_NOTICE,
+                            model->build_stopping != NULL
+                                ? model->build_stopping
+                                : NK_UI_STR(SETTINGS_FACTORY_RESET_WAITING),
+                            NK_UI_TYPE_BODY_S, theme->warning);
+        }
         {
             NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(),
                                          NK_UI_SPACE_3);
@@ -4504,7 +4524,9 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                 }
                 if (model->reset_folder_count > 0u &&
                     nk_ui_button(ui, PLAYER_UI_ID_SETTINGS_CONFIRM_RESET, NK_UI_STR(SETTINGS_RESET),
-                                 NK_UI_BUTTON_DANGER)) {
+                                 NK_UI_BUTTON_DANGER |
+                                     (model->build_stopping != NULL || model->reset_waiting
+                                          ? NK_UI_BUTTON_DISABLED : 0u))) {
                     *result = settings_op(PLAYER_UI_SETTINGS_FACTORY_RESET);
                 }
                 nk_ui_end_container(ui);

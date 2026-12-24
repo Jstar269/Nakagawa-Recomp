@@ -232,6 +232,8 @@ bool player_ui_test_drop_worker_event(void);
 
 /* The package-status worker. */
 void player_ui_test_delay_package_status_worker(bool (*closing)(void *user));
+/* Holds the folder-size worker as a large folder would, until it is cancelled. */
+void player_ui_test_delay_storage_worker(SDL_AtomicInt *cancel);
 void player_ui_test_package_gate_wait(const GameRecord *game);
 void player_ui_test_package_gate_release(void);
 void player_ui_test_package_gate_destroy(void);
@@ -365,6 +367,7 @@ static inline bool player_ui_test_drop_worker_event(void) { return false; }
 static inline void player_ui_test_delay_package_status_worker(bool (*closing)(void *user)) {
     (void)closing;
 }
+static inline void player_ui_test_delay_storage_worker(SDL_AtomicInt *cancel) { (void)cancel; }
 static inline void player_ui_test_catalog_begin(PlayerUiTestCatalog *c) { (void)c; }
 static inline void player_ui_test_package_gate_wait(const GameRecord *game) { (void)game; }
 static inline void player_ui_test_package_gate_release(void) {}

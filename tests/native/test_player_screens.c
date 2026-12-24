@@ -17261,6 +17261,82 @@ static void test_remove_from_library(void) {
     nk_ui_destroy(ui);
 }
 
+/* #5921: what a card's button waits for is on the card, and the button does nothing until then.
+ * Failing before: Remove, Reset and Clear shared library cache worked under a cancelled build
+ * that had not ended yet. */
+static void test_buttons_wait_for_a_canceled_build(void) {
+    static const struct {
+        PlayerUiSettingsPage page;
+        NkUiId button;
+        PlayerUiSettingsOp op;
+    } pages[] = {
+        {PLAYER_UI_SETTINGS_PAGE_FACTORY_RESET, PLAYER_UI_ID_SETTINGS_CONFIRM_RESET,
+         PLAYER_UI_SETTINGS_FACTORY_RESET},
+        {PLAYER_UI_SETTINGS_PAGE_BUILD_CACHE, PLAYER_UI_ID_SETTINGS_CLEAR_LIBRARIES,
+         PLAYER_UI_SETTINGS_CLEAR_SHARED_LIBRARIES}
+    };
+    static const char *const texts[] = {NULL, NK_UI_STR(BUILD_STOPPING),
+                                        NK_UI_STR(BUILD_STOP_OVERDUE),
+                                        NK_UI_STR(SETTINGS_FACTORY_RESET_WAITING)};
+    static char dump[DUMP_CAP];
+    NkUiTextBackend text = screen_test_text_backend();
+    PlayerUiRemoveModel remove;
+    memset(&remove, 0, sizeof(remove));
+    remove.title = "Synthetic Untested Fixture";
+    remove.disc_id = "TEST00005";
+    remove.logical_width = 1280.0f;
+    remove.logical_height = 800.0f;
+    /* t: nothing to wait for, the build ends, it does not end, the player's own work. */
+    for (size_t t = 0u; t < sizeof(texts) / sizeof(texts[0]); ++t) {
+        for (size_t p = 0u; p <= sizeof(pages) / sizeof(pages[0]); ++p) {
+            const bool on_remove = p == sizeof(pages) / sizeof(pages[0]);
+            const bool own_work = t == 3u;
+            NkUiConfig config;
+            NkUiEvent activate;
+            PlayerUiSettingsModel settings;
+            PlayerUiAction result = {PLAYER_UI_ACTION_NONE, PLAYER_UI_PRIMARY_NONE, 0u, -1};
+            if (own_work && p != 0u) continue; /* only Reset waits for that */
+            memset(&config, 0, sizeof(config));
+            config.host = NK_UI_HOST_LAUNCHER;
+            config.text = &text;
+            NkUi *ui = screen_ui_create(&config);
+            CHECK(ui != NULL, "create the waiting-button UI");
+            if (ui == NULL) return;
+            set_test_viewport(ui, 1280, 800);
+            memset(&settings, 0, sizeof(settings));
+            settings.logical_width = 1280.0f;
+            settings.logical_height = 800.0f;
+            settings.reset_folders[0] = "C:/synthetic/Nakagawa/data";
+            settings.reset_folder_count = 1u;
+            settings.build_stopping = own_work ? NULL : texts[t];
+            settings.reset_waiting = own_work;
+            if (!on_remove) settings.page = pages[p].page;
+            remove.wait = texts[t];
+            nk_ui_focus(ui, on_remove ? PLAYER_UI_ID_REMOVE_CONFIRM : pages[p].button);
+            memset(&activate, 0, sizeof(activate));
+            activate.type = NK_UI_EV_ACTIVATE;
+            activate.down = true;
+            nk_ui_push_event(ui, &activate);
+            nk_ui_begin(ui, 0.0);
+            result = on_remove ? player_ui_screen_remove(ui, &remove)
+                               : player_ui_screen_settings(ui, &settings);
+            (void)end_frame(ui);
+            (void)dump_frame(ui, dump, sizeof(dump));
+            if (texts[t] == NULL) {
+                CHECK(on_remove ? result.kind == PLAYER_UI_ACTION_REMOVE_CONFIRM
+                                : settings_op_is(result, pages[p].op),
+                      "with nothing to wait for the button works");
+                CHECK(!dump_says(dump, texts[1]) && !dump_says(dump, texts[3]),
+                      "and the card names no wait");
+            } else {
+                CHECK(result.kind == PLAYER_UI_ACTION_NONE, "the button waits");
+                CHECK(dump_says(dump, texts[t]), "and the card says what for");
+            }
+            nk_ui_destroy(ui);
+        }
+    }
+}
+
 /* Whether the dump has a step chip naming `step` ("5  READY" or a check mark
    then "READY"), as opposed to a text that is the word alone, such as a check's
    "READY" status. */
@@ -22153,6 +22229,7 @@ int main(int argc, char **argv) {
     test_tier_table_matches_the_docs();
     test_setting_label_holds_a_long_value();
     test_remove_from_library();
+    test_buttons_wait_for_a_canceled_build();
     test_saves_dialog();
     test_cheats_panel();
     test_cheats_page_turn_slides_nothing();

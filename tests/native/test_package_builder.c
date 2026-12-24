@@ -4181,6 +4181,12 @@ static void test_cancel_keeps_a_build_that_has_not_ended(void) {
     package_builder_poll(&session, before);
     assert(route_now_ms() - before < 1000u);
     assert(session.stop_pending && session.process.is_active);
+    /* #5921: it is alive for whoever asks, and a wait that lasts is told apart. */
+    assert(package_builder_is_alive(&session) && !session.stop_overdue);
+    package_builder_poll(&session, before + PACKAGE_BUILD_STOP_OVERDUE_MS - 1u);
+    assert(!session.stop_overdue);
+    package_builder_poll(&session, before + PACKAGE_BUILD_STOP_OVERDUE_MS);
+    assert(session.stop_overdue && session.stop_pending);
 
     assert(touch_path(release));
     uint64_t deadline = route_now_ms() + 30000u;
@@ -4188,7 +4194,8 @@ static void test_cancel_keeps_a_build_that_has_not_ended(void) {
         route_pause_ms(20);
         package_builder_poll(&session, route_now_ms());
     }
-    assert(!session.stop_pending);
+    assert(!session.stop_pending && !session.stop_overdue);
+    assert(!package_builder_is_alive(&session));
     assert(session.process.native_handle == NULL && !session.process.is_active);
     assert(session.is_cancelled && !session.is_failed && !session.is_building);
     assert(session.current_stage == PACKAGE_BUILD_STAGE_CANCELLED);

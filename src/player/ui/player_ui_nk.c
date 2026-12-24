@@ -874,6 +874,12 @@ bool player_ui_nk_cover_art_reading(const PlayerUiNk *player) {
     return player != NULL && player_ui_art_reading_cover(player->art);
 }
 
+bool player_ui_nk_reading_files(const PlayerUiNk *player) {
+    return player != NULL &&
+           (player_ui_art_reading(player->art) || player_ui_snd0_decoding(player->snd0) ||
+            player->inbox_check.job != NULL);
+}
+
 static bool player_ui_disc_view(PlayerView view) {
     return view == VIEW_INSPECTING || view == VIEW_SUPPORTED_TITLE ||
            view == VIEW_EXPERIMENTAL_TITLE || view == VIEW_UNSUPPORTED_TITLE;
@@ -1941,6 +1947,8 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
     model.cover_art_cache_size = app->cover_art_cache_size_label[0] || !app->cover_storage_measuring
                                      ? app->cover_art_cache_size_label
                                      : NK_UI_STR(SETTINGS_MEASURING);
+    model.build_stopping = player_app_build_stopping_text(app);
+    model.reset_waiting = app->request_factory_reset;
     model.share_system_libraries = app->settings.share_system_libraries;
     /* A warning about the settings file or the launcher window shows on every Settings page,
        since none of them saves while it stands (#4763). What Clear, Remove or Refresh just did
@@ -4981,7 +4989,7 @@ static PlayerUiPrimaryAction player_ui_fill_title(PlayerUiNk *player,
     }
 #endif
     out->save_folder_enabled = game->disc_id[0] != '\0';
-    out->can_remove = player_app_removal_blocker(app, index) == NULL;
+    out->can_remove = player_app_removal_offered(app, index);
     /* Only the title page offers Add to Steam, so only it pays for the shared
        disc ID scan (player_ui_fill_title_page): the library fills every title
        each frame. */
@@ -6722,9 +6730,9 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
     } else if (route == PLAYER_UI_ROUTE_REMOVE) {
         int index = player_app_resolve_game(app, &player->title_game);
         /* The dialog closes if its title left the library or can no longer
-           be removed (a build or a launch started under it). */
-        if (index < 0 ||
-            player_app_removal_blocker(app, index) != NULL) {
+           be removed (a build or a launch started under it). A cancelled build that is
+           still ending keeps it open: Remove waits for that (#5921). */
+        if (index < 0 || !player_app_removal_offered(app, index)) {
             (void)nk_ui_router_pop(player->router);
         } else {
             PlayerUiRemoveModel model;
@@ -6746,6 +6754,7 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             model.disc_copy_bytes = player->remove_plan.disc_copy_bytes;
             model.delete_disc_copy = player->remove_delete_disc_copy;
             model.files_shared = player->remove_plan.files_shared;
+            model.wait = player_app_build_stopping_text(app);
             for (size_t i = 0; i < sizeof(model.imported_discs) / sizeof(model.imported_discs[0]); i++) {
                 const char *path = player->remove_plan.imported_discs[i];
                 const char *name = path + strlen(path);

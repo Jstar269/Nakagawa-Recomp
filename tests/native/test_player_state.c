@@ -16568,6 +16568,53 @@ static void test_removal_says_when_the_card_stays(void) {
     printf("PASS: remove game and data says when the card could not be removed\n");
 }
 
+/* #5921: Remove with saves meets a build folder that cannot be deleted. The saves are deleted
+ * last, so they are all still there. A file open without delete sharing is such a folder on
+ * Windows, a folder that may not be written elsewhere (root may, so that is NOT_RUN).
+ *
+ * Failing before: the saves were deleted first, and then the removal stopped. */
+static void test_removal_that_stops_keeps_the_saves(void) {
+    RemovalFixture f;
+    char error[NK_MAX_PATH + 256];
+#if defined(_WIN32) || defined(_WIN64)
+    char held_path[NK_MAX_PATH * 2];
+#else
+    if (geteuid() == 0) {
+        note_case_not_run("a build folder that cannot be deleted: root deletes any");
+        return;
+    }
+#endif
+    removal_fixture_make(&f, "RMVE05921");
+    PlayerApp *app = removal_test_app(&f, "RMVE05921");
+#if defined(_WIN32) || defined(_WIN64)
+    removal_test_path(held_path, sizeof(held_path), f.package, "package.json", NULL, NULL);
+    FILE *held = fopen(held_path, "rb");
+    assert(held != NULL);
+#else
+    /* One descriptor for both changes, so they apply to the folder made here. */
+    int package_fd = open(f.package, O_RDONLY | O_DIRECTORY);
+    assert(package_fd >= 0 && fchmod(package_fd, 0500) == 0);
+#endif
+    assert(!player_app_remove_game_and_data(app, 0, PLAYER_REMOVE_ALSO_SAVES, error,
+                                            sizeof(error)));
+    assert(strstr(error, "could not be deleted") != NULL);
+    assert(app->game_count == 2 && nk_platform_dir_exists(f.package));
+    assert(nk_platform_dir_exists(f.saves) && nk_platform_dir_exists(f.memstick));
+#if defined(_WIN32) || defined(_WIN64)
+    fclose(held);
+#else
+    assert(fchmod(package_fd, 0700) == 0 && close(package_fd) == 0);
+#endif
+    /* Tried again from its card, it all goes, the emptied disc folder too. */
+    assert(player_app_remove_game_and_data(app, 0, PLAYER_REMOVE_ALSO_SAVES, error,
+                                           sizeof(error)));
+    assert(!nk_platform_dir_exists(f.package) && !nk_platform_dir_exists(f.saves) &&
+           !nk_platform_dir_exists(f.games) && app->game_count == 1);
+    remove(app->library.library_path);
+    free(app);
+    printf("PASS: a removal with saves that stops part way keeps the saves\n");
+}
+
 /* Audit 2026-11-17: with no library path of its own and a data folder that cannot be
  * named, Remove took no lock and did not read the library file again, so a second image
  * of the disc ID another player had added lost its folders. Nothing is deleted now.
@@ -16849,8 +16896,29 @@ static void test_remove_from_library_deletes_what_nakagawa_built(void) {
     app->is_game_running = false;
     app->build_session.is_building = true;
     assert(player_app_removal_blocker(app, 0) != NULL);
+    assert(!player_app_removal_offered(app, 0));
     app->build_session.is_building = false;
     assert(nk_platform_dir_exists(f.package));
+
+    /* #5921: a cancelled build that has not ended yet holds the removal too, and says so.
+       Remove stays offered, for a card that waits. Failing before: the removal went ahead. */
+    app->build_session.stop_pending = true;
+    assert(!player_app_remove_game_and_data(app, 0, PLAYER_REMOVE_ALSO_SAVES, error,
+                                            sizeof(error)));
+    assert(strcmp(error, NK_UI_STR(BUILD_STOPPING)) == 0);
+    assert(strcmp(player_app_build_stopping_text(app), NK_UI_STR(BUILD_STOPPING)) == 0);
+    assert(player_app_removal_offered(app, 0) && player_app_plan_game_removal(app, 0, &plan));
+    app->build_session.stop_overdue = true;
+    assert(strcmp(player_app_removal_blocker(app, 0), NK_UI_STR(BUILD_STOP_OVERDUE)) == 0);
+    assert(player_app_removal_offered(app, 0));
+    app->is_game_running = true; /* a reason that does not pass by itself */
+    assert(!player_app_removal_offered(app, 0));
+    app->is_game_running = false;
+    assert(nk_platform_dir_exists(f.package) && nk_platform_dir_exists(f.saves) &&
+           nk_platform_dir_exists(f.memstick) && app->game_count == 2);
+    app->build_session.stop_pending = app->build_session.stop_overdue = false;
+    assert(player_app_removal_blocker(app, 0) == NULL &&
+           player_app_build_stopping_text(app) == NULL);
 
     assert(player_app_remove_game_and_data(app, 0, 0u, error, sizeof(error)));
     assert(app->game_count == 1 && strcmp(app->games[0].disc_id, "RMV01305") == 0);
@@ -17231,6 +17299,12 @@ static void test_build_cache_notices_have_one_owner(void) {
                   "A package is building. Clear the shared library cache when it finishes.") == 0);
     assert(nk_platform_file_exists(objects) && nk_platform_dir_exists(libraries));
     app->build_session.is_building = false;
+    /* #5921: a cancelled build may still write there until it has ended. */
+    app->build_session.stop_pending = true;
+    player_app_clear_shared_library_cache(app);
+    assert(strcmp(app->settings_result, NK_UI_STR(BUILD_STOPPING)) == 0);
+    assert(nk_platform_file_exists(objects) && nk_platform_dir_exists(libraries));
+    app->build_session.stop_pending = false;
     player_app_clear_shared_library_cache(app);
     assert(strcmp(app->settings_result,
                   "Shared library cache cleared. The next build compiles its libraries again.") == 0);
@@ -20637,6 +20711,84 @@ static void test_setup_text_by_host(void) {
     assert(ok);
 }
 
+/* #5921: a conversion that is canceled, or fails, gives back what was on screen before it.
+ * Failing before: the card came back with the package's disc ID, title and path, and its Add
+ * to library made an entry that cannot be built. */
+static void test_canceled_conversion_puts_the_disc_back(const PlayerPsnPackage *package) {
+    static const PlayerView cards[] = {VIEW_SUPPORTED_TITLE, VIEW_EXPERIMENTAL_TITLE,
+                                       VIEW_UNSUPPORTED_TITLE};
+    PlayerApp *app = (PlayerApp *)calloc(1, sizeof(PlayerApp));
+    GameRecord shown;
+    assert(app != NULL);
+    memset(&shown, 0, sizeof(shown));
+    snprintf(shown.disc_id, sizeof(shown.disc_id), "ULUS99998");
+    snprintf(shown.title_id, sizeof(shown.title_id), "synthetic-title");
+    snprintf(shown.title_name, sizeof(shown.title_name), "Shown Disc");
+    snprintf(shown.disc_version, sizeof(shown.disc_version), "1.01");
+    snprintf(shown.iso_path, sizeof(shown.iso_path), "shown.iso");
+    snprintf(shown.source_image_path, sizeof(shown.source_image_path), "shown.cso");
+    snprintf(shown.selected_executable, sizeof(shown.selected_executable), "EBOOT.BIN");
+    snprintf(shown.prepared_root, sizeof(shown.prepared_root), "prepared");
+    shown.iso_size_bytes = 123456u;
+    shown.status = NK_STATUS_VERIFIED;
+    shown.is_experimental = true;
+    shown.assets_staged = true;
+    shown.extracted_asset_count = 7;
+    for (size_t i = 0; i < sizeof(cards) / sizeof(cards[0]); ++i) {
+        app->inspecting_game = shown;
+        app->active_view = cards[i];
+        player_app_psn_conversion_begin(app, package);
+        assert(strcmp(app->inspecting_game.disc_id, package->disc_id) == 0);
+        /* A second begin on the way does not take the package for the card's disc. */
+        if (i == 1u) player_app_psn_conversion_begin(app, package);
+        player_app_wizard_cancel(app);
+        player_app_psn_conversion_finish(app);
+        player_app_psn_conversion_canceled(app, "The conversion was canceled.");
+        assert(app->active_view == cards[i]);
+        const GameRecord *back = &app->inspecting_game;
+        assert(strcmp(back->disc_id, shown.disc_id) == 0);
+        assert(strcmp(back->title_id, shown.title_id) == 0);
+        assert(strcmp(back->title_name, shown.title_name) == 0);
+        assert(strcmp(back->disc_version, shown.disc_version) == 0);
+        assert(strcmp(back->iso_path, shown.iso_path) == 0);
+        assert(strcmp(back->source_image_path, shown.source_image_path) == 0);
+        assert(strcmp(back->selected_executable, shown.selected_executable) == 0);
+        assert(strcmp(back->prepared_root, shown.prepared_root) == 0);
+        assert(back->iso_size_bytes == shown.iso_size_bytes && back->status == shown.status);
+        assert(back->is_experimental && back->assets_staged && back->extracted_asset_count == 7);
+        /* And every field not named above. */
+        assert(memcmp(back, &shown, sizeof(shown)) == 0);
+    }
+
+    /* The card's disc is gone (the picked file's import took it): the library, and what the
+       cancel says is on it. */
+    memset(&app->inspecting_game, 0, sizeof(app->inspecting_game));
+    app->active_view = VIEW_EXPERIMENTAL_TITLE;
+    player_app_psn_conversion_begin(app, package);
+    player_app_psn_conversion_finish(app);
+    player_app_psn_conversion_canceled(app, "The conversion was canceled.");
+    assert(app->active_view == VIEW_LIBRARY && app->inspecting_game.disc_id[0] == '\0');
+    assert(app->cancel_notice_visible &&
+           strcmp(app->cancel_notice, "The conversion was canceled.") == 0);
+
+    /* The setup wizard shows its chosen disc again, or none when it had none. */
+    for (int chosen = 0; chosen < 2; ++chosen) {
+        memset(&app->inspecting_game, 0, sizeof(app->inspecting_game));
+        if (chosen) app->inspecting_game = shown;
+        app->active_view = VIEW_SETUP_WIZARD;
+        app->wizard.step = WIZARD_STEP_SELECT_GAME;
+        app->wizard.iso_selected = chosen != 0;
+        player_app_psn_conversion_begin(app, package);
+        player_app_psn_conversion_finish(app);
+        assert(app->active_view == VIEW_SETUP_WIZARD &&
+               app->wizard.step == WIZARD_STEP_SELECT_GAME);
+        assert(app->wizard.iso_selected == (chosen != 0));
+        assert(strcmp(app->inspecting_game.iso_path, chosen ? shown.iso_path : "") == 0);
+    }
+    free(app);
+    printf("[PLAYER_STATE_TEST] a canceled conversion puts the shown disc back PASS\n");
+}
+
 /* A synthetic PSN package imports as its ISO: converted once into
    <data>/discs/<ID>/<ID>.iso byte for byte, with progress, a cancel that keeps
    nothing, reuse of a checked conversion, and the wizard panel returning to
@@ -20972,6 +21124,8 @@ static void test_psn_package_imports_as_its_iso(void) {
     assert(!app->wizard.is_extracting && !app->psn_conversion_active);
     assert(!player_app_wizard_cancel_requested(app));
     free(app);
+
+    test_canceled_conversion_puts_the_disc_back(&package);
 
     /* #5125: an image a packaging tool made (a block its table marks so) stays refused, by
        name and saying what it is, and nothing is kept. */
@@ -33351,6 +33505,7 @@ int main(int argc, char **argv) {
     test_removal_takes_every_enhanced_build();
     test_removal_takes_the_android_import_record();
     test_removal_says_when_the_card_stays();
+    test_removal_that_stops_keeps_the_saves();
     test_removal_without_a_library_file_deletes_nothing();
     test_error_card_names_its_own_image();
     test_boot_event_file_is_deleted_under_non_ascii_folder();
@@ -42587,6 +42742,53 @@ int main(int argc, char **argv) {
         assert(!reset->factory_reset_done && !reset->should_quit);
         for (size_t i = 0; i < 4u; ++i) assert(nk_platform_file_exists(marks[i]));
         reset->is_game_running = false;
+
+        /* #5921: nor under a cancelled build that has not ended. Failing before: the folders
+           moved away under it. */
+        reset->build_session.stop_pending = true;
+        memset(&reset->last_error, 0, sizeof(reset->last_error));
+        assert(!player_app_factory_reset(reset, "20261029-010203"));
+        assert(strcmp(reset->last_error.error_code, "FACTORY_RESET_BUSY") == 0);
+        assert(!reset->factory_reset_done);
+        for (size_t i = 0; i < 4u; ++i) assert(nk_platform_file_exists(marks[i]));
+        reset->build_session.stop_pending = false;
+
+        /* #5921: the event loop's own workers. While a measurement of a folder's size still
+           runs, a pressed Reset waits, with no card; once it has ended the reset may go. */
+        memset(&reset->last_error, 0, sizeof(reset->last_error));
+        assert(player_app_factory_reset_step(reset, false, false, 5u) == PLAYER_FACTORY_RESET_NONE);
+        player_app_set_view(reset, VIEW_CONFIRM_FACTORY_RESET);
+        reset->request_factory_reset = true;
+        assert(player_app_factory_reset_step(reset, false, true, 0u) == PLAYER_FACTORY_RESET_WAIT);
+        assert(player_app_factory_reset_step(reset, false, true, PLAYER_FACTORY_RESET_WAIT_MS) ==
+               PLAYER_FACTORY_RESET_WAIT);
+        assert(reset->request_factory_reset && reset->last_error.error_code[0] == '\0' &&
+               reset->active_view == VIEW_CONFIRM_FACTORY_RESET);
+        assert(player_app_factory_reset_step(reset, false, false, PLAYER_FACTORY_RESET_WAIT_MS) ==
+               PLAYER_FACTORY_RESET_GO);
+        assert(!reset->request_factory_reset && reset->last_error.error_code[0] == '\0');
+        /* A worker that does not end: the card, once the wait's bound is reached. */
+        reset->request_factory_reset = true;
+        assert(player_app_factory_reset_step(reset, false, true, 100u) == PLAYER_FACTORY_RESET_WAIT);
+        assert(player_app_factory_reset_step(reset, false, true,
+                                             100u + PLAYER_FACTORY_RESET_WAIT_MS) ==
+               PLAYER_FACTORY_RESET_NONE);
+        assert(strcmp(reset->last_error.error_code, "FACTORY_RESET_BUSY") == 0 &&
+               !reset->request_factory_reset);
+        /* A job that takes minutes: the card at once. Leaving the page: no reset, no card. */
+        memset(&reset->last_error, 0, sizeof(reset->last_error));
+        player_app_set_view(reset, VIEW_CONFIRM_FACTORY_RESET);
+        reset->request_factory_reset = true;
+        assert(player_app_factory_reset_step(reset, true, false, 1u) == PLAYER_FACTORY_RESET_NONE);
+        assert(strcmp(reset->last_error.error_code, "FACTORY_RESET_BUSY") == 0);
+        memset(&reset->last_error, 0, sizeof(reset->last_error));
+        player_app_set_view(reset, VIEW_CONFIRM_FACTORY_RESET);
+        reset->request_factory_reset = true;
+        assert(player_app_factory_reset_step(reset, false, true, 1u) == PLAYER_FACTORY_RESET_WAIT);
+        player_app_set_view(reset, VIEW_SETTINGS);
+        assert(player_app_factory_reset_step(reset, false, false, 2u) == PLAYER_FACTORY_RESET_NONE);
+        assert(!reset->request_factory_reset && reset->last_error.error_code[0] == '\0');
+        for (size_t i = 0; i < 4u; ++i) assert(nk_platform_file_exists(marks[i]));
 
         /* Audit 2026-11-17: a problem report and a package age scan work in the user
            data too. Failing before: the reset moved the folders out from under both. */

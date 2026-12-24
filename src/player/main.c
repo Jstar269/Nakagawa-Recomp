@@ -65,6 +65,7 @@ static void player_achievements_prepare_launch(PlayerRun *run, PlayerLaunchWork 
 static void player_achievements_stop_channel(PlayerRun *run);
 static void player_achievements_end_frames(PlayerRun *run);
 static void player_achievements_release_channel(PlayerRun *run);
+static void player_run_stop_storage(PlayerRun *run);
 static void player_cheat_db_close(PlayerApp *app);
 
 static const char k_invalid_disc_message[] = NK_UI_STR(ERROR_NOT_A_PSP_DISC);
@@ -3597,6 +3598,8 @@ static void player_ui_nk_apply_action(PlayerRun *run, PlayerApp *app,
             op == PLAYER_UI_SETTINGS_ACHIEVEMENTS_SIGN_IN_CANCEL) {
             player_achievements_settings_action(run, op);
         } else {
+            /* The page measures the folder this deletes. */
+            if (op == PLAYER_UI_SETTINGS_CLEAR_SHARED_LIBRARIES) player_run_stop_storage(run);
             player_ui_settings_apply(app, op, action->title_index, action->choice_index);
         }
         return;
@@ -4759,8 +4762,7 @@ static void finish_psn_job(PlayerApp *app, PlayerPsnJob *job) {
     player_app_psn_conversion_finish(app);
     if (cancelled_import) {
         player_app_finish_content_import(app, false);
-        app->wizard.step = WIZARD_STEP_SELECT_GAME;
-        snprintf(app->wizard.status_message, sizeof(app->wizard.status_message), "Import canceled.");
+        player_app_psn_conversion_canceled(app, "Import canceled.");
         return;
     }
     if (job->ok && job->package.disc_format != NK_DISC_FORMAT_NONE) {
@@ -5099,6 +5101,7 @@ static void player_storage_measure(PlayerStorageJob *job, const char *root, cons
 static int SDLCALL player_storage_worker(void *context) {
     PlayerStorageJob *job = context;
     char data[NK_MAX_PATH], root[NK_MAX_PATH];
+    player_ui_test_delay_storage_worker(&job->cancel);
     bool have_data = nk_platform_resolve_app_data_dir(data, sizeof(data)) &&
                      nk_platform_real_path(data, root, sizeof(root));
     if (job->covers && have_data)
@@ -5112,6 +5115,22 @@ static int SDLCALL player_storage_worker(void *context) {
     }
     SDL_SetAtomicInt(&job->done, 1);
     return 0;
+}
+
+/* Ends the measurement, for whoever deletes or moves the folders it lists: Windows refuses
+   that for a folder being listed. The walk stops at its next entry; this waits up to wait_ms
+   for it. False while the worker still runs. The sizes it was for are asked for again. */
+static bool player_storage_stop(PlayerApp *app, PlayerStorageJob *job, uint32_t wait_ms) {
+    if (!job->thread) return true;
+    SDL_SetAtomicInt(&job->cancel, 1);
+    for (uint64_t until = SDL_GetTicks() + wait_ms; !SDL_GetAtomicInt(&job->done);) {
+        if (SDL_GetTicks() >= until) return false;
+        SDL_Delay(1);
+    }
+    SDL_WaitThread(job->thread, NULL);
+    job->thread = NULL;
+    player_app_request_storage_sizes(app, job->build, job->covers);
+    return true;
 }
 
 /* One worker, with requests coalesced separately for cover downloads and
@@ -5222,9 +5241,15 @@ static int SDLCALL cover_art_thread_main(void *userdata) {
     bool loaded;
     if (!job) return 1;
     memset(&dat, 0, sizeof(dat));
-    loaded = nk_disc_dat_load_active(job->data_root,
+    /* An imported disc list is a file in the data folder: read under the cache lock, so a
+       factory reset that cancelled this batch and then took the lock finds no file of its
+       open (#5921). */
+    job->cache_lock.lock(job->cache_lock.context);
+    loaded = !cover_art_cancelled(job) &&
+             nk_disc_dat_load_active(job->data_root,
                                      job->bundled_dat[0] ? job->bundled_dat : NULL,
                                      &dat, &source, &dat_status);
+    job->cache_lock.unlock(job->cache_lock.context);
     for (size_t i = 0u; i < job->count; i++) {
         if (cover_art_cancelled(job)) {
             job->items[i].status = NK_COVER_ART_CANCELLED;
@@ -10008,7 +10033,9 @@ static void player_frame_requests(PlayerRun *run) {
         request_disc_check_cancel(run->disc_check_job);
     }
     finish_disc_check_job(app, &run->disc_check_job);
-    start_disc_check_job(app, &run->disc_check_job);
+    /* A pressed Factory reset waits for the short jobs to end (player_factory_reset_settling):
+       until it is settled no new one starts here, nor below. */
+    if (!app->request_factory_reset) start_disc_check_job(app, &run->disc_check_job);
 
     if (app->request_cover_art_refresh) {
         /* Refresh never waits on this thread: it cancels the running batch,
@@ -10025,7 +10052,7 @@ static void player_frame_requests(PlayerRun *run) {
             player_cover_art_unlock_cache(&run->cover_art);
         }
     }
-    if (!app->request_cover_art_refresh) {
+    if (!app->request_cover_art_refresh && !app->request_factory_reset) {
         player_cover_art_tick(app, &run->cover_art);
     } else {
         player_cover_art_reap(&run->cover_art);
@@ -10128,11 +10155,13 @@ static void player_frame_requests(PlayerRun *run) {
     player_app_rebuild_queue_step(app);
     run->outdated_scan_job = player_outdated_scan_poll(app, run->outdated_scan_job, false);
 
-    (void)player_package_status_start_next(
-        app, run->next_ui, &run->package_status_job, run->package_status_requested,
-        run->package_status_force_requested, run->build_check_disc_id,
-        run->build_check_session_generation, run->build_check_cache_generation,
-        &run->build_check_pending);
+    if (!app->request_factory_reset) {
+        (void)player_package_status_start_next(
+            app, run->next_ui, &run->package_status_job, run->package_status_requested,
+            run->package_status_force_requested, run->build_check_disc_id,
+            run->build_check_session_generation, run->build_check_cache_generation,
+            &run->build_check_pending);
+    }
     if (run->package_status_job) {
         player_ui_test_catalog_drive(&run->package_status_job->catalog_test);
     }
@@ -10258,6 +10287,39 @@ static void player_frame_game_session(PlayerRun *run) {
     }
 }
 
+/* Clear shared library cache: the measurement of that folder ends first. It stops within an
+   entry or two; a drive that does not answer holds the launcher for a second at most. */
+static void player_run_stop_storage(PlayerRun *run) {
+    (void)player_storage_stop(&run->app, &run->storage, 1000u);
+}
+
+/* Whether a job that can take minutes works in the folders a factory reset moves: the reset
+   does not wait for it. A finished staging or PSN job stays allocated until the next one. */
+static bool player_factory_reset_busy(const PlayerRun *run) {
+    return run->launch_job || s_update_job || run->disc_check_job || s_report_job ||
+           s_cheat_db_job || s_content_import || s_android_file ||
+           (run->staging_job && !run->staging_job->completion_handled) ||
+           (run->psn_job && !run->psn_job->completion_handled);
+}
+
+/* Whether a short job still reads or writes in those folders; the ones that can be are
+   cancelled. Asked each frame until none is left. The news and the server list workers are not
+   here: they open no file in those folders. The launcher music's file is the program's own. */
+static bool player_factory_reset_settling(PlayerRun *run) {
+    bool settling = !player_storage_stop(&run->app, &run->storage, 0u);
+    /* Cancelled, never joined here; a batch that reads the disc list or still writes its last
+       PNG holds the cache mutex, and the reset waits for it like any worker. */
+    player_cover_art_retire(&run->cover_art);
+    if (player_cover_art_try_lock_cache(&run->cover_art)) {
+        player_cover_art_unlock_cache(&run->cover_art);
+    } else {
+        settling = true;
+    }
+    /* The package checks end by themselves, as the reads for the library's pictures do. */
+    return settling || run->package_status_job || run->outdated_scan_job ||
+           player_ui_nk_reading_files(run->next_ui);
+}
+
 /* Draws the frame, then takes the requests the draw made. A launcher no one can see draws
    nothing (player_run_pace, #3740); the requests an event made are still taken. A frame that
    shows what the window already shows is laid out but not presented (#4027); the first one
@@ -10285,25 +10347,15 @@ static void player_frame_render(PlayerRun *run) {
         player_app_discard_launch_request(app);
     }
     if (app->request_factory_reset) {
-        app->request_factory_reset = false;
-        /* Cancelled, never joined here; a batch still writing its last PNG
-           holds the cache mutex, and the reset waits for it like any worker. */
-        player_cover_art_retire(&run->cover_art);
-        bool cover_art_writing = !player_cover_art_try_lock_cache(&run->cover_art);
-        if (!cover_art_writing) player_cover_art_unlock_cache(&run->cover_art);
-        /* A finished staging or PSN job stays allocated until the next one. */
-        if (cover_art_writing ||
-            run->launch_job || run->package_status_job || s_update_job || run->disc_check_job ||
-            run->outdated_scan_job || s_report_job || s_cheat_db_job || s_content_import ||
-            (run->staging_job && !run->staging_job->completion_handled) ||
-            (run->psn_job && !run->psn_job->completion_handled)) {
-            /* A worker may still have a file in the user data open. */
-            player_app_set_error(app, "FACTORY_RESET_BUSY", "Factory reset has to wait",
-                                 "Nakagawa Recomp is still checking or setting up a "
-                                 "game, or writing a problem report. Wait a moment, "
-                                 "then reset again. Nothing was moved.",
-                                 "Back to settings", VIEW_SETTINGS);
-        } else {
+        /* The badge pictures' lock is held over the move: an achievements request on its way
+           then neither reads nor writes one, and the new epoch drops what it wanted to keep. */
+        SDL_Mutex *badges = run->ach_badge_cache_lock;
+        const bool badges_held = !badges || SDL_TryLockMutex(badges);
+        const bool busy = player_factory_reset_busy(run);
+        const bool settling = !busy && (player_factory_reset_settling(run) || !badges_held);
+        if (player_app_factory_reset_step(app, busy, settling, SDL_GetTicks()) ==
+            PLAYER_FACTORY_RESET_GO) {
+            SDL_AddAtomicInt(&run->ach_badge_cache_epoch, 1);
             char stamp[32];
             time_t now = time(NULL);
             struct tm *local = localtime(&now);
@@ -10321,6 +10373,7 @@ static void player_frame_render(PlayerRun *run) {
                 }
             }
         }
+        if (badges && badges_held) SDL_UnlockMutex(badges);
     }
     if (app->request_package_status_retry) {
         app->request_package_status_retry = false;

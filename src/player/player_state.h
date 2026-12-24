@@ -1543,6 +1543,9 @@ struct PlayerApp {
     /* Factory reset's Reset button asked for the reset. The event loop runs
        it, because only it knows which background jobs are still working. */
     bool request_factory_reset;
+    /* When the reset first had to wait for a job (player_app_factory_reset_step); 0: it
+       has not. */
+    uint64_t factory_reset_waiting_since_ms;
     /* The reset moved the user data aside: the player quits without saving
        anything and starts a fresh copy of itself, which opens on a first run. */
     bool factory_reset_done;
@@ -1753,6 +1756,10 @@ struct PlayerApp {
     bool psn_conversion_active;
     bool psn_conversion_requested;
     PlayerView psn_conversion_return_view;
+    /* inspecting_game as it was before the conversion took it for the package, for the card
+       or the wizard the conversion goes back to. */
+    GameRecord psn_conversion_return_game;
+    bool psn_conversion_return_selected;    /* wizard.iso_selected then */
 
     /* Games built by an older Nakagawa, and the Rebuild all queue. */
     PlayerOutdatedState outdated;
@@ -1877,8 +1884,15 @@ typedef struct {
 /* Why a title cannot be removed now, or NULL when it can: a showcase demo,
  * a game that starts or runs, a build or a disc copy in progress. */
 const char *player_app_removal_blocker(const PlayerApp *app, int game_index);
-/* Fills plan with what exists now for the title, with sizes. False when the
- * title cannot be removed or its disc ID is not a plain folder name. */
+/* What a cancelled build that is still ending makes the player wait for, or NULL when there is
+ * none. Remove, Factory reset and Clear shared library cache show it while their button waits,
+ * and the button works again once the build has ended (#5921). */
+const char *player_app_build_stopping_text(const PlayerApp *app);
+/* Whether Remove is offered for a title: nothing blocks it, or only a cancelled build that is
+ * still ending, which the Remove card waits for. */
+bool player_app_removal_offered(const PlayerApp *app, int game_index);
+/* Fills plan with what exists now for the title, with sizes. False when Remove is
+ * not offered for the title (player_app_removal_offered) or its disc ID is not a plain folder name. */
 bool player_app_plan_game_removal(const PlayerApp *app, int game_index,
                                   PlayerRemovalPlan *plan);
 /* This session keeps its library, saves and settings in the portable data folder beside
@@ -1894,8 +1908,10 @@ bool player_app_logs_dir(char *out, size_t out_size);
 #define PLAYER_REMOVE_ALSO_DISC_COPY 2u
 /* Removes the title from the library and deletes what the plan lists; the
  * saves and the disc copy only when `also` names them (PLAYER_REMOVE_ALSO_*).
- * Every folder is checked again just before it goes. On failure the library
- * entry stays and error says what was left; the rest may already be deleted.
+ * Every folder is checked again just before it goes. The built files go first and
+ * the saves last, so a folder that cannot be deleted leaves the saves alone. On
+ * failure the library entry stays and error says what was left; the rest may
+ * already be deleted.
  * With the saves on a READY shared stick (PlayerSavesPlace), the game's units are backed up
  * first and only its own are deleted, under the stick lock; the old per-game folder stays.
  * On success, error and library_notice confirm removal. They report both the game's shared
@@ -3290,7 +3306,9 @@ bool player_psn_package_convert(const PlayerPsnPackage *package,
                                 char *message, size_t message_size);
 /* The wizard's progress panel shows the conversion; the event loop starts the
  * worker once it takes the request. finish restores the view the package was
- * picked from, so the ISO is then imported exactly as a picked disc. */
+ * picked from and the disc that view showed, so the ISO is then imported exactly
+ * as a picked disc, and a cancel or a failure leaves everything as it was. A disc
+ * card whose disc is gone meanwhile goes to the library. */
 void player_app_psn_conversion_begin(PlayerApp *app, const PlayerPsnPackage *package);
 void player_app_psn_conversion_begin_for_host(PlayerApp *app, const PlayerPsnPackage *package,
                                               NkHostKind host);
@@ -3903,7 +3921,8 @@ void player_app_remove_prerequisites(PlayerApp *app);
  * executing report FACTORY_RESET_UNVERIFIED_ROOT before moving anything (#3742).
  * player_app_factory_reset_folders lists the folders that would move (at most
  * `cap`). player_app_factory_reset refuses while
- * a game, a launch, a build or a tool download runs. When one rename
+ * a game, a launch, a build (a cancelled one that has not ended too) or a tool
+ * download runs. When one rename
  * fails it moves the earlier ones back and raises FACTORY_RESET_FAILED naming
  * the folder. On success it sets factory_reset_done and should_quit. `stamp`
  * is the backup suffix (YYYYMMDD-HHMMSS). */
@@ -3914,6 +3933,20 @@ const char *player_factory_reset_unverified_text(NkHostKind host, bool folders_n
 size_t player_app_factory_reset_folders(const PlayerApp *app, char out[][NK_MAX_PATH],
                                         size_t cap);
 bool player_app_factory_reset(PlayerApp *app, const char *stamp);
+/* A pressed Reset (request_factory_reset) waits here for the player's own workers, which only
+ * the event loop knows, so it asks each frame. `busy`: a job that can take minutes runs (an
+ * import, an update download): the FACTORY_RESET_BUSY card, at once. `settling`: a short one
+ * reads or writes in the folders that move: WAIT, and the same card after
+ * PLAYER_FACTORY_RESET_WAIT_MS. Otherwise GO: the request is taken and the caller resets now.
+ * Leaving the page takes the request back. */
+#define PLAYER_FACTORY_RESET_WAIT_MS 10000u
+typedef enum {
+    PLAYER_FACTORY_RESET_NONE = 0,
+    PLAYER_FACTORY_RESET_WAIT,
+    PLAYER_FACTORY_RESET_GO
+} PlayerFactoryResetStep;
+PlayerFactoryResetStep player_app_factory_reset_step(PlayerApp *app, bool busy, bool settling,
+                                                     uint64_t now_ms);
 /* Settings > Build tools and cache: delete the shared library cache and say so. */
 void player_app_clear_shared_library_cache(PlayerApp *app);
 /* Ask the storage worker for new sizes: build for the shared library cache and the

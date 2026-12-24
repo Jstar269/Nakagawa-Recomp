@@ -2955,6 +2955,16 @@ void player_ui_test_delay_package_status_worker(bool (*closing)(void *user)) {
     }
 }
 
+void player_ui_test_delay_storage_worker(SDL_AtomicInt *cancel) {
+    const char *delay_text = getenv("NK_UI_TEST_STORAGE_WORKER_DELAY_MS");
+    if (!delay_text || !delay_text[0]) return;
+    unsigned long delay = strtoul(delay_text, NULL, 10);
+    for (unsigned long waited = 0; waited < delay && !SDL_GetAtomicInt(cancel); waited += 10u)
+        SDL_Delay(10);
+    printf("[PLAYER_UI_TEST] storage_measure ended cancelled=%d\n", SDL_GetAtomicInt(cancel));
+    fflush(stdout);
+}
+
 void player_ui_test_package_gate_wait(const GameRecord *game) {
     if (s_ui_test_package_gate && strcmp(s_ui_test_package_gate_disc, game->disc_id) == 0) {
         SDL_WaitSemaphore(s_ui_test_package_gate);

@@ -229,6 +229,8 @@ typedef enum {
    the reason the build stopped: that stays the build's own. Above it nothing is said,
    whatever the log says. */
 #define PACKAGE_BUILD_DISK_FULL_LIMIT_BYTES (64u * 1024u * 1024u)
+/* How long a cancelled build may take to end before the player is told that it hasn't. */
+#define PACKAGE_BUILD_STOP_OVERDUE_MS 10000u
 
 typedef struct {
     char disc_id[NK_MAX_DISC_ID_LEN];
@@ -306,6 +308,10 @@ typedef struct {
        and until then no build starts in this session and the build tools stay in
        use (#4456). is_building is false meanwhile. */
     bool stop_pending;
+    /* When package_builder_poll first saw that wait, and whether it has lasted
+       PACKAGE_BUILD_STOP_OVERDUE_MS: the build may not end by itself any more. */
+    uint64_t stop_pending_since_ms;
+    bool stop_overdue;
     int exit_code;
     /* The drive the build writes to (the user data root, else the logs folder), and
        what was measured on it when the build failed: disk_nearly_full when fewer than
@@ -887,6 +893,11 @@ NkResult package_builder_start(
 void package_builder_poll(PackageBuildSession *session, uint64_t current_time_ms);
 /* Check for a result before acting on input, without advancing the elapsed clock. */
 void package_builder_refresh(PackageBuildSession *session);
+
+/* Whether a build of this session is still alive: it runs, or it was cancelled and its
+   process has not ended yet. The one question for a new build and for whatever deletes or
+   moves the folders a build writes to (#5921). */
+bool package_builder_is_alive(const PackageBuildSession *session);
 
 /* Terminate child process cleanly and transition to CANCELLED. */
 void package_builder_cancel(PackageBuildSession *session);

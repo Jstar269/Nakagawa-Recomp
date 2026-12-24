@@ -3022,7 +3022,7 @@ NkResult package_builder_start_prerequisite_fetch(
     if (!session || !python_path || !cli_path || !data_root || !data_root[0]) return NK_ERROR_GENERIC;
     /* The session owns its child and progress files, as in package_builder_start: a
      * start on a running session would orphan that child. */
-    if (session->is_building || session->stop_pending) return NK_ERROR_ALREADY_EXISTS;
+    if (package_builder_is_alive(session)) return NK_ERROR_ALREADY_EXISTS;
     (void)bootstrapped_python;
     session->current_stage = PACKAGE_BUILD_STAGE_IDLE;
     session->current_stage_name[0] = '\0';
@@ -4527,7 +4527,7 @@ NkResult package_builder_start(
     /* A running session owns its process handle and progress files. Refuse
        before reset_run_state or path setup can replace that live state; a
        cancelled build that has not ended still owns its handle. */
-    if (session->is_building || session->stop_pending) return NK_ERROR_ALREADY_EXISTS;
+    if (package_builder_is_alive(session)) return NK_ERROR_ALREADY_EXISTS;
     if (!python_path || !cli_path || !session->disc_id[0]) return NK_ERROR_GENERIC;
 
     /* Reset before anything can fail, so a reused session never reports the
@@ -4820,11 +4820,18 @@ static void read_new_progress_lines(PackageBuildSession *session) {
 }
 
 /* A cancelled build that had not ended: reap it once it has, without waiting. */
-static void package_builder_reap_stopped(PackageBuildSession *session) {
-    if (nk_platform_is_process_running(&session->process)) return;
+static void package_builder_reap_stopped(PackageBuildSession *session, uint64_t now_ms) {
+    if (nk_platform_is_process_running(&session->process)) {
+        if (session->stop_pending_since_ms == 0u)
+            session->stop_pending_since_ms = now_ms ? now_ms : 1u;
+        session->stop_overdue = now_ms >= session->stop_pending_since_ms &&
+            now_ms - session->stop_pending_since_ms >= PACKAGE_BUILD_STOP_OVERDUE_MS;
+        return;
+    }
     (void)nk_platform_wait_process(&session->process, 0);
     nk_platform_close_process(&session->process);
     session->stop_pending = false;
+    session->stop_overdue = false;
     package_builder_add_output_line(session, "[build] CANCEL: the stopped build process has ended");
 }
 
@@ -4905,7 +4912,7 @@ static void poll_build_exit(PackageBuildSession *session) {
 void package_builder_poll(PackageBuildSession *session, uint64_t current_time_ms) {
     if (!session) return;
     if (session->stop_pending) {
-        package_builder_reap_stopped(session);
+        package_builder_reap_stopped(session, current_time_ms);
         return;
     }
     if (!session->is_building) return;
@@ -4929,6 +4936,10 @@ void package_builder_refresh(PackageBuildSession *session) {
     poll_build_exit(session);
 }
 
+bool package_builder_is_alive(const PackageBuildSession *session) {
+    return session && (session->is_building || session->stop_pending);
+}
+
 void package_builder_cancel(PackageBuildSession *session) {
     if (!session || !session->is_building) return;
     /* Input precedes the frame poll. A child that already exited owns its
@@ -4949,6 +4960,8 @@ void package_builder_cancel(PackageBuildSession *session) {
             /* Keep the handle: package_builder_poll reaps it once it ends, and the
                build tools stay in use until then (#4456). */
             session->stop_pending = true;
+            session->stop_pending_since_ms = 0u;
+            session->stop_overdue = false;
         } else {
             nk_platform_close_process(&session->process);
         }
