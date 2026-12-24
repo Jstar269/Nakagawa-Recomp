@@ -1062,15 +1062,22 @@ class AndroidAppContractTests(unittest.TestCase):
                 problems = apk_gradle_problems(gradle.rstrip("\n") + "\n" + before + exclusion + "\n", others)
                 self.assertTrue(any(problem.startswith(f"{APK_GRADLE}:{number + offset}:")
                                     for problem in problems), (number + offset, problems))
-        # What a real comment holds does not run, in either style; a string holds no comment.
-        for label, addition in (
-                ("a line comment", "// " + exclusion + "\n"),
-                ("a block comment", "/* " + exclusion + " */\n"),
-                ("a block comment over lines", "/*\n" + exclusion + "\n*/\n"),
-                ("a block comment after a string", 'val a = "//" /* ' + exclusion + " */\n"),
+        # What a real comment holds does not run, in either style; a string holds no comment. The '*/'
+        # in the glob would end a block comment early, so those hold an exclusion without one (#4770),
+        # which is a problem when it does run.
+        plain = 'tasks.named<Sync>("stageBundledAssets") { exclude("LICENSE") }'
+        problems = apk_gradle_problems(gradle.rstrip("\n") + "\n" + plain + "\n", others)
+        self.assertTrue(any(problem.startswith(f"{APK_GRADLE}:{number}:") for problem in problems), problems)
+        for label, addition, code in (
+                ("a line comment", "// " + exclusion + "\n", []),
+                ("a block comment", "/* " + plain + " */\n", []),
+                ("a block comment over lines", "/*\n" + plain + "\n*/\n", []),
+                ("a block comment after a string", 'val a = "//" /* ' + plain + " */\n", ['val a = "//"']),
                 ("a block comment after a line comment on an earlier line",
-                 "// a /* b\n/* " + exclusion + " */\n")):
+                 "// a /* b\n/* " + plain + " */\n", [])):
             with self.subTest(label):
+                # One whole comment: nothing of the exclusion, nor a stray end, is left as code.
+                self.assertEqual([line.strip() for _, line in _gradle_code_lines(addition)], code)
                 self.assertEqual(apk_gradle_problems(gradle.rstrip("\n") + "\n" + addition, others), [])
         # The wiring commented out in either style is named missing; the same line is accepted
         # next to a comment or string that holds comment starts.
