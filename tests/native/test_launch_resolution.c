@@ -6720,6 +6720,53 @@ static void test_memstick_claims_record(const char *base) {
     nk_memstick_claims_free(&claims);
 }
 
+/* A record holding `paths` ('|' between them) after a rename of `from` to `to` (#5891): it lists
+   `want`, says whether it changed, and still is a record. */
+static void claims_fixture_rename(const char *paths, const char *from, const char *to,
+                                  const char *want, NkMemstickClaimsResult want_result) {
+    NkMemstickClaims claims;
+    char list[2048], got[2048] = "";
+    bool changed = false;
+    assert(nk_memstick_claims_init(&claims, "ULUS90001"));
+    snprintf(list, sizeof(list), "%s", paths);
+    for (char *part = strtok(list, "|"); part; part = strtok(NULL, "|"))
+        assert(nk_memstick_claims_add_path(&claims, part, NULL) == NK_MEMSTICK_CLAIMS_OK);
+    assert(nk_memstick_claims_rename_path(&claims, from, to, &changed) == want_result);
+    for (size_t i = 0; i < claims.path_count; ++i) {
+        size_t used = strlen(got);
+        snprintf(got + used, sizeof(got) - used, "%s%s", i ? "|" : "", claims.paths[i]);
+    }
+    if (strcmp(got, want) != 0) fprintf(stderr, "%s to %s: got %s, want %s\n", from, to, got, want);
+    assert(strcmp(got, want) == 0 && changed == (strcmp(paths, want) != 0));
+    char *text = NULL;
+    size_t length = 0u;
+    assert(nk_memstick_claims_format(&claims, &text, &length) == NK_MEMSTICK_CLAIMS_OK);
+    free(text);
+    nk_memstick_claims_free(&claims);
+}
+
+static void test_memstick_claims_rename(void) {
+    puts("[LAUNCH_TEST] The saves claims record follows a renamed file or folder");
+    const NkMemstickClaimsResult ok = NK_MEMSTICK_CLAIMS_OK;
+    claims_fixture_rename("A/S.TMP|B", "A/S.TMP", "A/S.DAT", "A/S.DAT|B", ok);
+    claims_fixture_rename("A/S.TMP|B", "a/s.tmp", "A/S.DAT", "A/S.DAT|B", ok);
+    /* Not listed: nothing is added, and a name that is listed stays. */
+    claims_fixture_rename("A/S.DAT", "A/OTHER", "A/NEW", "A/S.DAT", ok);
+    claims_fixture_rename("A/S.DAT", "A/OTHER", "A/S.DAT", "A/S.DAT", ok);
+    /* Onto a listed name: once in the list. */
+    claims_fixture_rename("A/S.DAT|A/S.TMP|B", "A/S.TMP", "A/S.DAT", "A/S.DAT|B", ok);
+    /* Onto itself, and to other letter case. */
+    claims_fixture_rename("A/S.DAT", "A/S.DAT", "A/S.DAT", "A/S.DAT", ok);
+    claims_fixture_rename("A/S.DAT", "A/S.DAT", "A/s.dat", "A/s.dat", ok);
+    /* A folder takes what is listed below it, and no name that only begins like it. */
+    claims_fixture_rename("D/X|DX|D/E/Y|F", "D", "G/H", "G/H/X|DX|G/H/E/Y|F", ok);
+    /* Into PSP/SAVEDATA it belongs to a save; a name the record cannot hold is refused. */
+    claims_fixture_rename("A|B", "A", "PSP/SAVEDATA/NK/A", "B", ok);
+    claims_fixture_rename("A|B", "A", "caf\xc3\xa9", "B", NK_MEMSTICK_CLAIMS_INVALID);
+    claims_fixture_rename("A|B", "A", "", "B", NK_MEMSTICK_CLAIMS_INVALID);
+    claims_fixture_rename("A|B", "", "C", "A|B", ok);
+}
+
 /* Find `path` among a reader's units. */
 static const NkMemstickOwnedUnit *owner_fixture_find(const NkMemstickOwnedUnit *units,
                                                      size_t count, const char *path) {
@@ -8820,6 +8867,7 @@ int main(int argc, char **argv) {
     test_memstick_changed_after_move(base);
     test_memstick_leave_out_by_choice(base);
     test_memstick_claims_record(base);
+    test_memstick_claims_rename();
     test_memstick_ownership(base);
     test_memstick_first_move_refuses_an_unjournalled_stick(base);
     test_memstick_first_move_names_a_damaged_journal(base);

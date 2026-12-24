@@ -2487,8 +2487,9 @@ int data_archive_guest_path_allowed(const char *guest_path) {
  * With SR_SAVES_CLAIMS naming <saves>/.nakagawa-claims/<DISC_ID>.json, the runtime records the
  * names this game uses on the shared Memory Stick: each savedata gameName of a save it wrote
  * (hle_utility.c) and each file it creates on ms0: outside PSP/SAVEDATA
- * (h_io_open_path_stock). Names only, never save contents. The record is read once, and rewritten only when a new name appears. Unset or
- * empty, nothing is recorded and nothing is printed.
+ * (h_io_open_path_stock), under its new name once the game renames it or a folder above it
+ * (h_IoRename). Names only, never save contents. The record is read once, and rewritten only when
+ * a name appears or changes. Unset or empty, nothing is recorded and nothing is printed.
  *
  * Nothing here changes what the guest's call returns: every outcome is a note on stderr, printed
  * once per run for each code and never holding a path or a save name. A newer or damaged record
@@ -2523,6 +2524,12 @@ void sr_saves_claims_game_name(const char *game_name) {
 /* Never reached: claims_active() is false here. */
 static void claims_created_file(const char *guest_path) {
     (void)guest_path;
+}
+
+void sr_saves_claims_renamed(const char *old_guest, const char *new_guest) {
+    (void)old_guest;
+    (void)new_guest;
+    (void)claims_active();
 }
 
 void sr_hle_test_saves_claims_reset(void) {
@@ -2619,6 +2626,19 @@ static int claims_active(void) {
     return active;
 }
 
+/* Caller holds s_claims_lock and the record is in use. Write it, or name why it is not. */
+static void claims_write_locked(void) {
+    int os_error = 0;
+    NkMemstickClaimsResult result = nk_memstick_claims_write_file(s_claims_path, &s_claims, &os_error);
+    if (result == NK_MEMSTICK_CLAIMS_NEWER || result == NK_MEMSTICK_CLAIMS_DAMAGED) {
+        /* Another program changed the record since it was read: it stays as it is. */
+        claims_note_result(result, 0);
+        s_claims_state = -1;
+    } else if (result != NK_MEMSTICK_CLAIMS_OK) {
+        claims_note_result(NK_MEMSTICK_CLAIMS_IO, os_error);
+    }
+}
+
 /* Record one name: a game name, or a stick path. */
 static void claims_record(int path, const char *name) {
     while (atomic_flag_test_and_set_explicit(&s_claims_lock, memory_order_acquire)) { }
@@ -2626,19 +2646,8 @@ static void claims_record(int path, const char *name) {
         bool added = false;
         NkMemstickClaimsResult result = path ? nk_memstick_claims_add_path(&s_claims, name, &added)
                                              : nk_memstick_claims_add_game_name(&s_claims, name, &added);
-        if (result != NK_MEMSTICK_CLAIMS_OK) {
-            claims_note_result(result, 0);
-        } else if (added) {
-            int os_error = 0;
-            result = nk_memstick_claims_write_file(s_claims_path, &s_claims, &os_error);
-            if (result == NK_MEMSTICK_CLAIMS_NEWER || result == NK_MEMSTICK_CLAIMS_DAMAGED) {
-                /* Another program changed the record since it was read: it stays as it is. */
-                claims_note_result(result, 0);
-                s_claims_state = -1;
-            } else if (result != NK_MEMSTICK_CLAIMS_OK) {
-                claims_note_result(NK_MEMSTICK_CLAIMS_IO, os_error);
-            }
-        }
+        if (result != NK_MEMSTICK_CLAIMS_OK) claims_note_result(result, 0);
+        else if (added) claims_write_locked();
     }
     atomic_flag_clear_explicit(&s_claims_lock, memory_order_release);
 }
@@ -2648,19 +2657,20 @@ void sr_saves_claims_game_name(const char *game_name) {
     if (game_name && game_name[0]) claims_record(0, game_name);
 }
 
-/* A file the guest just created at `guest_path` (ms0: or fatms0:). Its stick path is the part
- * after the device, with '/' between non-empty components; a file under PSP/SAVEDATA belongs to
- * a save and is not recorded here. */
-static void claims_created_file(const char *guest_path) {
+/* The stick path of `guest_path` (ms0: or fatms0:): the part after the device, with '/' between
+ * non-empty components, and empty when it is too long for the record. 0 when it is on another
+ * device; else 1, or 2 for a path under PSP/SAVEDATA. */
+static int claims_stick_path(const char *guest_path,
+                             char path[NK_MEMSTICK_CLAIMS_PATH_MAX_BYTES + 2u]) {
     const char *rel = NULL;
-    if (sr_ms0_classify(guest_path, &rel) != SR_MS0_OWNED || !rel) return;
-    char path[NK_MEMSTICK_CLAIMS_PATH_MAX_BYTES + 2u];
+    if (sr_ms0_classify(guest_path, &rel) != SR_MS0_OWNED || !rel) return 0;
+    const size_t capacity = NK_MEMSTICK_CLAIMS_PATH_MAX_BYTES + 2u;
     size_t length = 0u, components = 0u;
     int too_long = 0, savedata = 0;
     for (const char *part = rel; *part;) {
         size_t span = strcspn(part, "/\\");
         if (span) {
-            if (length + (length ? 1u : 0u) + span >= sizeof(path)) {
+            if (length + (length ? 1u : 0u) + span >= capacity) {
                 too_long = 1;
                 break;
             }
@@ -2680,9 +2690,30 @@ static void claims_created_file(const char *guest_path) {
         if (*part) part++;
     }
     path[length] = '\0';
-    if (savedata == 2 && components > 2u) return;
-    if (too_long) path[0] = '\0';   /* refused by name below, never cut to another path */
-    claims_record(1, path);
+    if (too_long) path[0] = '\0';   /* the record refuses it by name, never cut to another path */
+    return savedata == 2 && components > 2u ? 2 : 1;
+}
+
+/* A file the guest just created at `guest_path`. One under PSP/SAVEDATA belongs to a save and is
+ * not recorded here. */
+static void claims_created_file(const char *guest_path) {
+    char path[NK_MEMSTICK_CLAIMS_PATH_MAX_BYTES + 2u];
+    if (claims_stick_path(guest_path, path) == 1) claims_record(1, path);
+}
+
+/* The guest renamed a file or a folder. What the record lists there moves with it; a file it does
+ * not list is not taken over (nk_memstick_claims_rename_path has the rule). */
+void sr_saves_claims_renamed(const char *old_guest, const char *new_guest) {
+    char from[NK_MEMSTICK_CLAIMS_PATH_MAX_BYTES + 2u], to[NK_MEMSTICK_CLAIMS_PATH_MAX_BYTES + 2u];
+    if (!claims_stick_path(old_guest, from) || !claims_stick_path(new_guest, to)) return;
+    while (atomic_flag_test_and_set_explicit(&s_claims_lock, memory_order_acquire)) { }
+    if (claims_ready_locked()) {
+        bool changed = false;
+        NkMemstickClaimsResult result = nk_memstick_claims_rename_path(&s_claims, from, to, &changed);
+        if (result != NK_MEMSTICK_CLAIMS_OK) claims_note_result(result, 0);
+        if (changed) claims_write_locked();
+    }
+    atomic_flag_clear_explicit(&s_claims_lock, memory_order_release);
 }
 
 /* Forget this run's record and notes (the self-test runs several cases in one process). */

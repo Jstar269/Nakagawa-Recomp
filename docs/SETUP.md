@@ -1021,7 +1021,7 @@ For automated or pre-loaded runs that require installed game data:
   record (`<saves>/.nakagawa-claims/<DISC_ID>.json`, #2744). The runtime
   writes into it, names only, the savedata game names of saves the game wrote
   (never one it only read) and the `ms0:` files
-  outside `PSP/SAVEDATA` that the game creates. Unset or empty, nothing is
+  outside `PSP/SAVEDATA` that the game creates or renames from its own. Unset or empty, nothing is
   recorded.
 - Legacy hierarchical trees under `fs/` are no longer listed or auto-migrated;
   a read-open miss may import a legacy flat `fs/` file once into the unified

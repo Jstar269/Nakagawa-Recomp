@@ -2569,6 +2569,11 @@ static uint32_t ms0_rename_by_handle(const wchar_t *w_old, const wchar_t *w_new,
 }
 #endif /* _WIN32 */
 
+/* After a rename that worked, on every host: what was at `old_guest` is at `new_guest` now. */
+static void io_renamed(const char *old_guest, const char *new_guest) {
+    sr_saves_claims_renamed(old_guest, new_guest);
+}
+
 /* sceIoRename(oldname, newname). Both names resolve beneath the unified
  * Memory Stick root, never the disc. POSIX uses the descriptor-relative
  * renameat extension in vfs_contained.h; Windows keeps its verified-root
@@ -2642,6 +2647,7 @@ static uint32_t h_IoRename(CpuState *s) {
     if (s_test_rename_after_check) s_test_rename_after_check(s_test_rename_after_check_ctx);
 #endif
     uint32_t moved = ms0_rename_by_handle(w_old, w_new, canonical);
+    if (moved == 0u) io_renamed(oldpath, newpath);
     free(w_old);
     free(w_new);
     free(old_hp);
@@ -2719,6 +2725,7 @@ static uint32_t h_IoRename(CpuState *s) {
         st = sr_cd_rename_file(&root, old_rel, new_rel);
         sr_cd_root_close(&root);
     }
+    if (st == SR_CD_OK) io_renamed(old_guest, new_guest);
     return ms0_posix_psp_error(st);
 }
 

@@ -47223,6 +47223,126 @@ static void test_saves_claims_record(void) {
     free(saved_ms);
 }
 
+/* The names the record at `path` lists as stick paths, joined with '|'; "?" when it is no record. */
+static const char *claims_test_paths(const char *path, char out[1024]) {
+    NkMemstickClaims claims;
+    snprintf(out, 1024u, "?");
+    if (nk_memstick_claims_read_file(path, &claims, NULL, 0u) != NK_MEMSTICK_CLAIMS_OK) return out;
+    size_t used = 0u;
+    out[0] = '\0';
+    for (size_t i = 0; i < claims.path_count && used < 1024u; i++)
+        used += (size_t)snprintf(out + used, 1024u - used, "%s%s", i ? "|" : "", claims.paths[i]);
+    nk_memstick_claims_free(&claims);
+    return out;
+}
+
+static uint32_t claims_test_rename(const char *from, const char *to) {
+    CpuState cpu;
+    fd_set_path(&cpu, CLAIMS_DATA_ADDR, to);
+    fd_set_path(&cpu, CLAIMS_PATH_ADDR, from);
+    cpu.r[5] = CLAIMS_DATA_ADDR;
+    return sr_hle_test_io_rename(&cpu);
+}
+
+/* #5891: the record follows a rename, so that Back up, which asks nk_memstick_read_game_units what
+ * is the game's, takes the file along under its new name.
+ *
+ * MUTANT: h_IoRename does not call io_renamed -- the record and the units keep SAVE.TMP's name.
+ * MUTANT: the new name is recorded whatever the old one was -- OTHER2.BIN becomes the game's.
+ * MUTANT: the record follows a rename that failed -- it names NODIR. */
+static void test_saves_claims_follow_a_rename(void) {
+    static const char saves[] = CLAIMS_ROOT "/saves";
+    static const char claims_dir[] = CLAIMS_ROOT "/saves/.nakagawa-claims";
+    static const char record[] = CLAIMS_ROOT "/saves/.nakagawa-claims/ULUS99999.json";
+    char *saved_ms = hle_test_env_save("SR_MEMSTICK");
+    char *saved_claims = hle_test_env_save("SR_SAVES_CLAIMS");
+    char host[NK_MAX_PATH + 64], paths[1024], err[256] = "", log[4096] = "";
+    NkMemstickSavePlan plan;
+    NkMemstickPaths layout;
+    NkFileLock lock;
+
+    /* A stick as the launcher prepares it, with no old saves to move. */
+    nk_platform_remove_tree(CLAIMS_ROOT, NULL);
+    nk_platform_mkdir_p(saves);
+    sr_hle_init();
+    int ready = nk_memstick_layout_paths(saves, &layout) &&
+                nk_memstick_plan_legacy(saves, NULL, 0u, NULL, 0u, &plan);
+    if (ready) {
+        ready = nk_platform_file_lock_acquire(&lock, layout.lock, 0u);
+        if (ready) {
+            ready = nk_memstick_prepare_shared(saves, &plan, "test", err, sizeof(err)) ==
+                    NK_MEMSTICK_SHARED_READY;
+            nk_platform_file_lock_release(&lock);
+        }
+        nk_memstick_save_plan_free(&plan);
+    }
+    expect(ready, "the rename test has a shared stick that is ready");
+    if (!ready) printf("  %s\n", err);
+    snprintf(host, sizeof(host), "%s/PSP/COMMON", layout.stick);
+    nk_platform_mkdir_p(host);
+    snprintf(host, sizeof(host), "%s/PSP/COMMON/OTHER.BIN", layout.stick);
+    claims_test_write(host, "another game's file");
+    hle_test_setenv("SR_MEMSTICK", layout.stick);
+    hle_test_setenv("SR_SAVES_CLAIMS", record);
+    sr_hle_test_saves_claims_reset();
+
+    expect(claims_test_open("ms0:/PSP/COMMON/SAVE.TMP", 0x602u) < 0x80000000u &&
+               strcmp(claims_test_paths(record, paths), "PSP/COMMON/SAVE.TMP") == 0,
+           "a temporary file the game makes is recorded");
+    expect(claims_test_rename("ms0:/PSP/COMMON/SAVE.TMP", "ms0:/PSP/COMMON/SAVE.DAT") == 0u &&
+               strcmp(claims_test_paths(record, paths), "PSP/COMMON/SAVE.DAT") == 0,
+           "#5891 a renamed file is recorded under its new name alone");
+    expect(claims_test_rename("ms0:/PSP/COMMON/OTHER.BIN", "ms0:/PSP/COMMON/OTHER2.BIN") == 0u &&
+               strcmp(claims_test_paths(record, paths), "PSP/COMMON/SAVE.DAT") == 0,
+           "#5891 a file that was not the game's is not taken over by a rename");
+    expect(claims_test_rename("ms0:/PSP/COMMON/SAVE.DAT", "ms0:/NODIR/SAVE.DAT") >= 0x80000000u &&
+               strcmp(claims_test_paths(record, paths), "PSP/COMMON/SAVE.DAT") == 0,
+           "#5891 a rename that fails leaves the record as it was");
+
+    /* What a backup of this game takes. */
+    static const NkMemstickOwnerGame game = { .claims_id = "ULUS99999", .disc_id = "ULUS99999" };
+    NkMemstickGameUnits units;
+    const NkMemstickOwnershipResult read =
+        nk_memstick_read_game_units(saves, &game, 1u, 0u, &units, err, sizeof(err));
+    if (read != NK_MEMSTICK_OWNERSHIP_OK) printf("  units: %s\n", err);
+    expect(read == NK_MEMSTICK_OWNERSHIP_OK && units.unit_count == 1u &&
+               strcmp(units.units[0].path, "PSP/COMMON/SAVE.DAT") == 0 &&
+               units.units[0].owner == NK_MEMSTICK_OWNER_OWN,
+           "#5891 the game's units, which Back up takes, are the renamed file and nothing else");
+    if (read == NK_MEMSTICK_OWNERSHIP_OK) nk_memstick_game_units_free(&units);
+
+    /* A folder: only Windows renames one so far; the record moves exactly when the folder does. */
+    snprintf(host, sizeof(host), "%s/NKDIR", layout.stick);
+    nk_platform_mkdir_p(host);
+    expect(claims_test_open("ms0:/NKDIR/IN.BIN", 0x602u) < 0x80000000u, "a file in a folder is made");
+    const uint32_t folder = claims_test_rename("ms0:/NKDIR", "ms0:/NKDIR2");
+    expect(strcmp(claims_test_paths(record, paths), folder == 0u
+                      ? "PSP/COMMON/SAVE.DAT|NKDIR2/IN.BIN" : "PSP/COMMON/SAVE.DAT|NKDIR/IN.BIN") == 0,
+           "#5891 what the record lists in a folder follows the folder");
+
+    /* The record cannot be written: a file stands where its folder was. Named as after a create,
+     * and the rename stays. */
+    nk_platform_remove_tree(claims_dir, NULL);
+    claims_test_write(claims_dir, "not a folder");
+    FILE *capture = NULL;
+    int saved = -1;
+    const int captured = hle_data_stderr_capture_begin(&capture, &saved);
+    const uint32_t kept = claims_test_rename("ms0:/PSP/COMMON/SAVE.DAT", "ms0:/PSP/COMMON/LAST.DAT");
+    if (captured) (void)hle_data_stderr_capture_end(capture, saved, log, sizeof(log));
+    fputs(log, stderr);
+    snprintf(host, sizeof(host), "%s/PSP/COMMON/LAST.DAT", layout.stick);
+    expect(captured && kept == 0u && !nk_platform_path_missing(host) &&
+               claims_test_count(log, "SAVES_CLAIMS_WRITE_FAILED: ") == 1u && !strstr(log, "LAST.DAT"),
+           "#5891 a record that cannot follow is named once and does not undo the rename");
+
+    hle_test_setenv("SR_SAVES_CLAIMS", saved_claims);
+    hle_test_setenv("SR_MEMSTICK", saved_ms);
+    sr_hle_test_saves_claims_reset();
+    nk_platform_remove_tree(CLAIMS_ROOT, NULL);
+    free(saved_claims);
+    free(saved_ms);
+}
+
 /* #3389: a LISTSAVE the person chose runs inside sceUtilitySavedataUpdate and parks at its first
  * preemption point, like any SAVE (#1296). A stronger thread that runs meanwhile and calls
  * Update must find a dialog whose work is in flight: it stays RUNNING until the SAVE ends, and
@@ -84956,6 +85076,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_ge_list_stops_for_a_stronger_thread();
     test_savedata_thread_ended_inside_a_parked_save();
     test_saves_claims_record();
+    test_saves_claims_follow_a_rename();
     test_savedata_list_choice_parked_save_and_a_second_thread();
     test_umd_read_parks_its_thread_for_the_drives_time();
     test_ge_sync_ids_match_psp();
