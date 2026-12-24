@@ -42,6 +42,16 @@ static struct {
     uint32_t enabled;
 } s_intc;
 
+static SrCpuCycleSource s_cycle_source;
+
+void sr_cpu_set_cycle_source(SrCpuCycleSource source) {
+    s_cycle_source = source;
+}
+
+static uint32_t sr_cpu_cycles(void) {
+    return s_cycle_source ? s_cycle_source() : 0u;
+}
+
 void sr_cpu_lle_set_enabled(int enabled) {
     s_lle_enabled = enabled != 0;
 }
@@ -611,6 +621,9 @@ int sr_cp0_mfc0(
         (void)sr_intc_cpu_pending(s);
         value = s->cop0[SR_CP0_CAUSE];
         break;
+    case SR_CP0_COUNT:
+        value = s->cop0[SR_CP0_COUNT] + sr_cpu_cycles();
+        break;
     default:
         value = s->cop0[rd];
         break;
@@ -668,13 +681,15 @@ int sr_cp0_mtc0(
         /* A software IP bit can make an interrupt deliverable. */
         return sr_cpu_mtc0_safe_point(s, instr_pc);
     case SR_CP0_COUNT:
+        /* Count goes on from the value written. */
+        s->cop0[SR_CP0_COUNT] = value - sr_cpu_cycles();
+        break;
     case SR_CP0_COMPARE:
-        /* Stored plainly. Spec 6.2 routes these through a virtual-time timer
-         * model. The rate is measured: one count per CPU clock cycle at 222
-         * and 333 MHz (PSP-INTR-CAUSE-001, PSP-CPU-EDGES-001). The width, reset
-         * value, rollover and compare rule are not (spec 6.3, Count/Compare
-         * row), so there is no timer: Count does not advance and no Compare
-         * match raises an interrupt. Timer expiry is BLOCKED, not guessed. */
+        /* Stored plainly. The rate of Count is measured: one count per CPU
+         * clock cycle at 222 and 333 MHz (PSP-INTR-CAUSE-001,
+         * PSP-CPU-EDGES-001). Its reset value and the compare rule are not
+         * (spec 6.3, Count/Compare row), so there is no timer: no Compare match
+         * raises an interrupt. Timer expiry is BLOCKED, not guessed. */
         s->cop0[rd] = value;
         break;
     case SR_CP0_PRID:
