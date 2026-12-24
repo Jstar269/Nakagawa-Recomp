@@ -2295,9 +2295,17 @@ class TestNetworkEgressAllowlist(unittest.TestCase):
                           "/usr/lib64", "/lib64", "/usr/lib", "/lib"])
         self.assertRegex(impl, r'snprintf\(path,\s*sizeof\(path\),\s*"%s/%s",\s*'
                                r"k_system_dirs\[j\],\s*k_curl_names\[i\]\)")
-        self.assertRegex(impl, r"if \(!nk_platform_real_path\(path, resolved, sizeof\(resolved\)\) \|\|\s*"
+        self.assertRegex(impl, r"if \(!opener->resolve\(path, resolved, sizeof\(resolved\)\) \|\|\s*"
                                r"!curl_system_path_allowed\(resolved\)\) continue;\s*"
-                               r"library = dlopen\(resolved, RTLD_NOW \| RTLD_LOCAL\);")
+                               r"library = opener->open\(resolved\);")
+        # The player's loader reaches the system through these four and nothing else (#5166).
+        self.assertRegex(impl, r"static const PackageCurlOpener opener = \{nk_platform_real_path, "
+                               r"curl_system_open,\s*curl_system_symbol, dlclose\};")
+        self.assertIn("static void *curl_system_open(const char *path) {\n"
+                      "    return dlopen(path, RTLD_NOW | RTLD_LOCAL);\n}", impl)
+        self.assertEqual(len(re.findall(r"\bpackage_http_curl_load\(", impl)), 2)
+        self.assertIn("return package_http_curl_load(api, &opener) ? "
+                      "CURL_SYSTEM_BOUND : CURL_SYSTEM_MISSING;", impl)
         for path in sorted((REPO_ROOT / "src").rglob("*")):
             if path.is_file() and path.suffix in NETWORK_EGRESS_SCOPES[0][1]:
                 self.assertNotRegex(path.read_text(encoding="utf-8", errors="replace"),
@@ -2332,7 +2340,8 @@ class TestNetworkEgressAllowlist(unittest.TestCase):
         self.assertRegex(request, r'strcmp\(method,\s*"GET"\)\s*!=\s*0\s*\|\|\s*body_size\s*!=\s*0u')
         setup = (REPO_ROOT / "docs" / "SETUP.md").read_text(encoding="utf-8")
         network_use = setup.split("### Network use", 1)[1].split("\n#### ", 1)[0]
-        for words in ("`libcurl.so.4`", "certificate and host name", "beside the executable"):
+        for words in ("`libcurl.so.4`", "certificate and host name", "beside the executable",
+                      "libcurl 7.66 or newer"):
             self.assertIn(words, network_use)
 
     def test_linux_transport_serves_each_feature_only_behind_its_own_control(self) -> None:

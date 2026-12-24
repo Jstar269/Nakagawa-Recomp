@@ -513,7 +513,7 @@ Do not rename, remove or rewrite modules in the original image.
 | `UPDATE_SIGNATURE_UNKNOWN_KEY` | player | The release is signed with a key this build does not know. |
 | `UPDATE_SIGNATURE_UNREADABLE` | player | The release's signature file is not in the expected form. |
 | `UPDATE_START_FAILED` | player | An update step could not start. |
-| `UPDATE_TRANSPORT_MISSING` | player | The Linux player cannot use libcurl. The system library is missing or incomplete, or a libcurl file was found beside the executable. |
+| `UPDATE_TRANSPORT_MISSING` | player | The Linux player cannot use libcurl. The system library is missing, older than 7.66 or incomplete, or a libcurl file was found beside the executable. |
 | `UPDATE_UNPACK_FAILED` | player | The archive tool (Windows' `tar.exe`, or on Linux the system's tar) did not start, or stopped with an error while unpacking. The message names its output file only when the player kept one. The download is left in place, and **Open folder** shows it, to unpack by hand. |
 | `UPDATE_UNPACK_UNAVAILABLE` | player | The archive tool was not found: Windows' `tar.exe`, or on Linux the system's tar in `/usr/bin` or `/bin`. |
 | `UPDATE_VERSION_UNKNOWN` | player | This build carries no version to compare. |

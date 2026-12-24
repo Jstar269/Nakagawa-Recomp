@@ -202,8 +202,8 @@ static void test_fetch_refusals(void) {
             const char *line; /* the end of the one log line */
         } cases[] = {
             {PACKAGE_HTTP_REFUSED_NO_CLIENT, 0, NULL, NK_ADHOC_LIST_NO_CLIENT,
-             "Live list unavailable: Nakagawa couldn't load this device's libcurl. Install it from "
-             "your system's packages, then restart Nakagawa.",
+             "Live list unavailable: Nakagawa couldn't load libcurl 7.66 or newer. Install or update it "
+             "from your system's packages, then restart Nakagawa.",
              "nothing was sent: " PACKAGE_HTTP_REFUSED_NO_CLIENT},
             {PACKAGE_HTTP_REFUSED_LOCAL_CURL, 0, NULL, NK_ADHOC_LIST_LOCAL_CURL,
              "Live list unavailable: a libcurl file is beside the Nakagawa executable. Remove it, "
