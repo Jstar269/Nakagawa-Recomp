@@ -470,6 +470,7 @@ typedef struct Target {
      * [lo, hi) VRAM-offset byte spans (target_note_cpu_write, target_sync_cpu_writes). */
     uint32_t cpu_lo[TARGET_CPU_SPANS], cpu_hi[TARGET_CPU_SPANS];
     int cpu_n;
+    uint64_t cpu_seq;                      /* s_write_seq of the newest of them */
     /* The box [draw_x0, draw_x1) x [draw_y0, draw_y1) the GPU drew since guest VRAM last
      * matched. The GE has no buffer height: FB_H is the image's, and what a title keeps below its
      * target, vertices for one, is not the target's. Nor are the columns beside the box: a title
@@ -500,7 +501,8 @@ typedef struct Target {
      * presenter shows in the twin's place (ssaa_resolve). Made and freed with the twin. */
     VkImage rimg; VkDeviceMemory rmem;
     VkImageLayout rlayout;
-    uint64_t cseq;                         /* s_write_seq of the image's last change (render_gen) */
+    uint64_t cseq;                         /* s_write_seq of the newest pixels in the image: a write-back
+                                            * that reaches it keeps the age of what it wrote back (#5936) */
     /* The box of this frame's movie draws and their unique rectangle pixels, capped at half the
      * screen. The box still controls whether a later complete overwrite hides the movie.
      * mv_clock records the last GE write and mv_closed marks the start of a fresh frame. */
@@ -4170,8 +4172,9 @@ static uint32_t target_dirty_edge_rgba(const DirtyEdgePixel *edges, uint32_t cou
 /* Patch the post-write guest bytes into an overlapping resident target. Pixels outside
  * the dirty byte span remain in the image, so GPU generation G1 survives; covered bytes
  * are decoded from guest generation G2. At scale > 1, each patched guest pixel updates
- * its complete scale x scale device cell, matching target_upload(). */
-static int target_patch_vram_dirty(Target *t, uint32_t dirty_addr, uint32_t dirty_bytes) {
+ * its complete scale x scale device cell, matching target_upload(). `seq` is the age of the
+ * bytes (s_write_seq when they were drawn or stored). */
+static int target_patch_vram_dirty(Target *t, uint32_t dirty_addr, uint32_t dirty_bytes, uint64_t seq) {
     GeGpuFbDescriptor desc = target_descriptor(t->fba, t->stride, t->fmt);
     GeGpuFbSpan guest_span;
     const char *why = NULL;
@@ -4309,7 +4312,8 @@ static int target_patch_vram_dirty(Target *t, uint32_t dirty_addr, uint32_t dirt
     if (!upload_finish(&upload, SR_PERF_GE_TARGET_UPLOAD)) return 0;
 
     t->gpu_valid = 1;
-    t->render_gen++; t->cseq = ++s_write_seq;
+    t->render_gen++;
+    if (seq > t->cseq) t->cseq = seq;
     if (was_clean || (overlap0 == target0 && overlap1 == target1))
         target_note_clean(t);
     s_cnt_upload++;
@@ -4334,7 +4338,7 @@ static int target_sync_cpu_writes(Target *t) {
     s_replay_stats.cpu_write_syncs++;
     for (int i = 0; i < n; i++) {
         if (!t->gpu_valid) break;
-        if (!target_patch_vram_dirty(t, t->cpu_lo[i], t->cpu_hi[i] - t->cpu_lo[i])) {
+        if (!target_patch_vram_dirty(t, t->cpu_lo[i], t->cpu_hi[i] - t->cpu_lo[i], t->cpu_seq)) {
             fprintf(stderr, "gegpu: failed to preserve target across CPU VRAM patch\n");
             t->gpu_valid = 0;
             return 0;
@@ -4343,9 +4347,9 @@ static int target_sync_cpu_writes(Target *t) {
     return 1;
 }
 
-/* Hold one CPU write [lo, hi) for `t` (VRAM offsets), merging it with every span it overlaps
- * or touches. A write needing a span beyond TARGET_CPU_SPANS applies the held ones first. */
-static void target_note_cpu_write(Target *t, uint32_t lo, uint32_t hi) {
+/* Hold one CPU write [lo, hi) for `t` (VRAM offsets), made at s_write_seq `seq`, merging it with
+ * every span it overlaps or touches. A write needing a span beyond TARGET_CPU_SPANS applies the held ones first. */
+static void target_note_cpu_write(Target *t, uint32_t lo, uint32_t hi, uint64_t seq) {
     s_replay_stats.cpu_write_notes++;
     int i = 0;
     while (i < t->cpu_n && t->cpu_hi[i] < lo) i++;
@@ -4359,6 +4363,7 @@ static void target_note_cpu_write(Target *t, uint32_t lo, uint32_t hi) {
         if (!target_sync_cpu_writes(t) || !t->gpu_valid) return;
         i = j = 0;
     }
+    if (!t->cpu_n || seq > t->cpu_seq) t->cpu_seq = seq;
     const int keep = t->cpu_n - j;
     memmove(&t->cpu_lo[i + 1], &t->cpu_lo[j], (size_t)keep * sizeof(t->cpu_lo[0]));
     memmove(&t->cpu_hi[i + 1], &t->cpu_hi[j], (size_t)keep * sizeof(t->cpu_hi[0]));
@@ -4380,11 +4385,12 @@ static void target_note_cpu_write(Target *t, uint32_t lo, uint32_t hi) {
  * So each byte has at most one target that owes it to guest VRAM, and that target's copy is the
  * newest: any other target's later draw over it would have written this one back first. */
 
-/* Make `o` take the guest bytes [lo, hi) that a write-back of another target has just changed.
+/* Make `o` take the guest bytes [lo, hi) that a write-back of another target has just changed, whose
+ * pixels are as old as that target's (`seq`): a write-back draws nothing.
  * `now`: `o` is the current target with batches queued, which were drawn after that target's pixels
  * (invariant 1), so the bytes go into its image before they are recorded; a held CPU write would go
  * after them (target_sync_cpu_writes). Otherwise the bytes are held as a CPU write is. */
-static int target_take_guest_span(Target *o, uint64_t lo, uint64_t hi, int now) {
+static int target_take_guest_span(Target *o, uint64_t lo, uint64_t hi, int now, uint64_t seq) {
     const uint64_t o0 = o->fba, o1 = o0 + tgt_span_bytes(o);
     if (lo < o0) lo = o0;
     if (hi > o1) hi = o1;
@@ -4392,10 +4398,10 @@ static int target_take_guest_span(Target *o, uint64_t lo, uint64_t hi, int now) 
     if (!now) {
         /* A readback of `o` in flight holds its image from before these bytes changed. */
         readback_discard_target(o);
-        target_note_cpu_write(o, (uint32_t)lo, (uint32_t)hi);
+        target_note_cpu_write(o, (uint32_t)lo, (uint32_t)hi, seq);
         return o->gpu_valid;
     }
-    if (target_patch_vram_dirty(o, (uint32_t)lo, (uint32_t)(hi - lo))) return 1;
+    if (target_patch_vram_dirty(o, (uint32_t)lo, (uint32_t)(hi - lo), seq)) return 1;
     fprintf(stderr, "gegpu: target 0x%06x could not take another target's write-back of 0x%06llx..0x%06llx: "
             "it is dropped and seeded again from guest VRAM\n", o->fba, (unsigned long long)lo,
             (unsigned long long)hi);
@@ -4431,13 +4437,81 @@ static int target_write_back_reaches_others(const Target *t) {
             const uint64_t a = t->fba + (uint64_t)y * row + (uint64_t)x0 * bpp, b = a + (uint64_t)(x1 - x0) * bpp;
             const int left = target_drawn_hit(o, a, b);
             if (open && !left && !target_drawn_hit(o, hi, a)) { hi = b; continue; }
-            if (open && !target_take_guest_span(o, lo, hi, now)) ok = 0;
+            if (open && !target_take_guest_span(o, lo, hi, now, t->cseq)) ok = 0;
             open = !left;
             lo = a; hi = b;
         }
-        if (open && o->gpu_valid && !target_take_guest_span(o, lo, hi, now)) ok = 0;
+        if (open && o->gpu_valid && !target_take_guest_span(o, lo, hi, now, t->cseq)) ok = 0;
     }
     return ok;
+}
+
+/* A box of pixels in guest VRAM, whichever target it belongs to: columns [x0, x1) of rows [y0, y1) of the
+ * picture at VRAM offset `fba`, `row` bytes a row and `bpp` a pixel. */
+typedef struct { uint64_t fba, row, bpp; int x0, y0, x1, y1; } VramBox;
+
+static VramBox vram_box(uint32_t fba, uint32_t stride, uint32_t fmt, int x0, int y0, int x1, int y1) {
+    const uint64_t bpp = (fmt & 3u) == 3u ? 4u : 2u;
+    const int width = stride < FB_W ? (int)stride : FB_W, rows = (int)target_rows(fba, stride, fmt);
+    return (VramBox){ fba, (uint64_t)stride * bpp, bpp, x0 > 0 ? x0 : 0, y0 > 0 ? y0 : 0,
+                      x1 < width ? x1 : width, y1 < rows ? y1 : rows };
+}
+
+/* Whether the pixels [x0, x1) x [y0, y1) of `o` hold a byte of `b`, row by row: pictures whose rows only
+ * interleave share none. */
+static int target_box_meets(const Target *o, int x0, int y0, int x1, int y1, const VramBox *b) {
+    if (b->x0 >= b->x1 || b->y0 >= b->y1) return 0;
+    const uint64_t c0 = (uint64_t)b->x0 * b->bpp, c1 = (uint64_t)b->x1 * b->bpp;
+    if (!target_box_hit(o, x0, y0, x1, y1, b->fba + (uint64_t)b->y0 * b->row + c0,
+                        b->fba + (uint64_t)(b->y1 - 1) * b->row + c1)) return 0;
+    for (int y = b->y0; y < b->y1; y++) {
+        const uint64_t a = b->fba + (uint64_t)y * b->row;
+        if (target_box_hit(o, x0, y0, x1, y1, a + c0, a + c1)) return 1;
+    }
+    return 0;
+}
+
+/* Who holds the newest pixels of box `b`? By invariant 1 a target whose drawn box holds a byte of it,
+ * or else guest VRAM. This makes guest VRAM hold them all: each such target but `except`, the
+ * picture the caller is about to use, is written back, and invariant 2 then brings its pixels to `except`
+ * and to every other target. Asked before a box is drawn over (target_claim_box), copied from (hook_xfer)
+ * or shown (gegpu_present); batches queued for the box are the caller's to submit first
+ * (queued_draws_meet). Costs nothing when no other target holds a pixel of the box. Returns 0 when
+ * a write-back failed. */
+static int vram_box_settle(const VramBox *b, const Target *except) {
+    for (int i = 0; i < MAX_TGT; i++) {
+        Target *o = &s_tgts[i];
+        if (o == except || !o->used || !o->gpu_valid || o->clean_gen == o->render_gen) continue;
+        if (!target_box_meets(o, o->draw_x0, o->draw_y0, o->draw_x1, o->draw_y1, b)) continue;
+        if (!target_readback(o)) {
+            fprintf(stderr, "gegpu: target 0x%06x could not be written back before the picture at 0x%06llx, which "
+                    "shares its bytes, was used\n", o->fba, (unsigned long long)b->fba);
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/* Whether a queued batch draws a pixel of box `b`. */
+static int queued_draws_meet(const VramBox *b) {
+    if (!s_nbatch || !s_cur) return 0;
+    const SnapRect q = pending_box();
+    if (!target_box_meets(s_cur, q.x0, q.y0, q.x1, q.y1, b)) return 0;
+    /* pending_box may reach a pixel past the draws: a picture beside the box is not in it. */
+    const SnapRect d = batches_drawn_rect(s_batch, 0, s_nbatch);
+    return target_box_meets(s_cur, d.x0, d.y0, d.x1, d.y1, b);
+}
+
+/* Whether a queued batch samples the image of a target that holds a byte of box `b`. */
+static int queued_samples_meet(const VramBox *b) {
+    const Target *last = NULL;
+    for (uint32_t i = 0; i < s_nbatch + s_nwbatch; i++) {
+        const Target *t = i < s_nbatch ? s_batch[i].tsrc : s_wbatch[i - s_nbatch].tsrc;
+        if (!t || t == last) continue;
+        if (target_box_meets(t, 0, 0, FB_W, (int)tgt_rows(t), b)) return 1;
+        last = t;
+    }
+    return 0;
 }
 
 /* Invariant 1 before `t`'s drawn box grows by the box (x0, y0)-(x1, y1): every other target whose
@@ -4453,31 +4527,10 @@ static int target_claim_box(Target *t, int x0, int y0, int x1, int y1) {
         if (t->draw_x1 > x1) x1 = t->draw_x1;
         if (t->draw_y1 > y1) y1 = t->draw_y1;
     }
-    const uint64_t bpp = t->fmt == 3u ? 4u : 2u, row = (uint64_t)t->stride * bpp;
-    const int width = t->stride < FB_W ? (int)t->stride : FB_W, rows = (int)tgt_rows(t);
-    if (x0 < 0) x0 = 0;
-    if (y0 < 0) y0 = 0;
-    if (x1 > width) x1 = width;
-    if (y1 > rows) y1 = rows;
-    if (x0 >= x1 || y0 >= y1) return 1;
-    const uint64_t first = t->fba + (uint64_t)y0 * row + (uint64_t)x0 * bpp;
-    const uint64_t last = t->fba + (uint64_t)(y1 - 1) * row + (uint64_t)x1 * bpp;
-    for (int i = 0; i < MAX_TGT; i++) {
-        Target *o = &s_tgts[i];
-        if (o == t || !o->used || !o->gpu_valid || o->clean_gen == o->render_gen) continue;
-        if (!target_drawn_hit(o, first, last)) continue;
-        int meets = 0;
-        for (int y = y0; y < y1 && !meets; y++) {
-            const uint64_t a = t->fba + (uint64_t)y * row + (uint64_t)x0 * bpp;
-            meets = target_drawn_hit(o, a, a + (uint64_t)(x1 - x0) * bpp);
-        }
-        if (meets && !target_readback(o)) {
-            fprintf(stderr, "gegpu: target 0x%06x could not be written back before target 0x%06x drew over its "
-                    "bytes: the draw is not recorded\n", o->fba, t->fba);
-            return 0;
-        }
-    }
-    return 1;
+    const VramBox b = vram_box(t->fba, t->stride, t->fmt, x0, y0, x1, y1);
+    if (vram_box_settle(&b, t)) return 1;
+    fprintf(stderr, "gegpu: the draw into target 0x%06x is not recorded\n", t->fba);
+    return 0;
 }
 
 /* target_claim_box for the box the batches arr[0, n) can draw into `t` (batch_rect). The box is
@@ -10684,6 +10737,7 @@ static void hook_vram_dirty(uint32_t addr, uint32_t bytes) {
         d->cpu_dirty = 1;
         d->guest_dirty = 0;
     }
+    const uint64_t seq = ++s_write_seq;
     for (int i = 0; i < MAX_TGT; i++) {
         Target *t = &s_tgts[i];
         if (!t->used || !t->gpu_valid) continue;
@@ -10695,7 +10749,7 @@ static void hook_vram_dirty(uint32_t addr, uint32_t bytes) {
             readback_discard_target(t);
             uint32_t lo = a0 > t->fba ? a0 : t->fba;
             uint32_t hi = a0 + bytes < t->fba + flen ? a0 + bytes : t->fba + flen;
-            target_note_cpu_write(t, lo, hi);
+            target_note_cpu_write(t, lo, hi, seq);
             s_cnt_dirty++;
         }
     }
@@ -10806,18 +10860,29 @@ static int hook_xfer(uint32_t startdata) {
      * width above the stride), which the images do not hold beside it: the CPU path copies it. */
     if (sx + w > src->stride || dx + w > dst->stride || sx + w > FB_W || dx + w > FB_W ||
         sy + h > tgt_rows(src) || dy + h > tgt_rows(dst)) return 0;
+    /* ge.c copies row after row, so a source that shares bytes with the destination is read partly
+     * rewritten; the image copy would read it whole. */
+    const VramBox from = vram_box(src->fba, src->stride, src->fmt, (int)sx, (int)sy, (int)(sx + w), (int)(sy + h));
+    const VramBox to = vram_box(dst->fba, dst->stride, dst->fmt, (int)dx, (int)dy, (int)(dx + w), (int)(dy + h));
+    if (target_box_meets(src, (int)sx, (int)sy, (int)(sx + w), (int)(sy + h), &to)) return 0;
     /* The transfer is the GE's next use of both targets: the CPU writes held for them come first,
      * so the copy reads the source's newer bytes and no held span is later patched from guest VRAM
      * over what it wrote. A failure leaves the target invalid: the CPU path copies guest VRAM. */
     if (!target_sync_cpu_writes(src) || !src->gpu_valid) return 0;
     if (!target_sync_cpu_writes(dst)) return 0;
     if (!dst->gpu_valid && !target_upload(dst)) return 0;   /* seed rows we don't overwrite */
-    if (s_nbatch && (s_cur == src || s_cur == dst)) submit_pending();
-    /* The copy grows dst's drawn box, as a draw does (target_claim_box). Batches queued for a target
-     * sharing dst's bytes were drawn before the copy: they claim their box first. The write-backs
-     * the claim makes reach the two images as held CPU writes, which they take before the copy. */
-    if (s_nbatch && s_cur && s_cur->fba < dst->fba + tgt_span_bytes(dst) &&
-        dst->fba < s_cur->fba + tgt_span_bytes(s_cur) && !submit_pending()) return 0;
+    /* Queued batches were drawn before the copy. They go first when they draw to either target or over the
+     * copied pixels, when they draw to a target that shares dst's bytes (they claim their box before the
+     * copy does), or when they sample what the copy writes. */
+    if ((s_nbatch && s_cur && (s_cur == src || s_cur == dst ||
+                               (s_cur->fba < dst->fba + tgt_span_bytes(dst) &&
+                                dst->fba < s_cur->fba + tgt_span_bytes(s_cur)))) ||
+        queued_draws_meet(&from) || queued_samples_meet(&to)) {
+        if (!submit_pending()) return 0;
+    }
+    /* The copy reads the newest pixels of its source box, and grows dst's drawn box as a draw does. The
+     * write-backs reach the two images as held CPU writes, which they take before the copy. */
+    if (!vram_box_settle(&from, src)) return 0;
     if (!target_claim_box(dst, (int)dx, (int)dy, (int)(dx + w), (int)(dy + h))) return 0;
     if (!target_sync_cpu_writes(src) || !src->gpu_valid) return 0;
     if (!target_sync_cpu_writes(dst) || !dst->gpu_valid) return 0;
@@ -11184,6 +11249,11 @@ int gegpu_present(uint32_t fbaddr, int fmt, uint32_t stride) {
      * GPU-resident; folding them into the VRAM window could alias a real target. */
     if (!is_vram(fbaddr)) { s_cnt_present_cpu++; return GEGPU_PRESENT_NOT_RESIDENT; }
     uint32_t fba = vram_off(fbaddr);
+    /* The display shows guest bytes, so the pixels that a target at another address holds of them are
+     * written back, which also brings them to this address's target. */
+    const VramBox screen = vram_box(fba, stride ? stride : 512u, (uint32_t)fmt, 0, 0, DRAW_W, FB_H);
+    if ((queued_draws_meet(&screen) && !submit_pending()) || !vram_box_settle(&screen, target_find_by_fba(fba)))
+        return GEGPU_PRESENT_TARGET_FAILED;
     /* A display buffer too near the end of VRAM for 272 rows shows rows the target does not hold
      * (target_rows): the CPU presents it from guest VRAM, as before targets there were made, once
      * what the GPU drew there is written back. */

@@ -85,6 +85,13 @@ Enabled with `SR_GPU_GE=1`. Implementation:
   Freeing it and making another drained the device and made those objects again each time. The
   `target-rekey` cell of `gpu-coherence-selftest` checks guest VRAM and every device pixel on both
   sides of each change, at render scales 1, 2 and 4 and with the twin, and that no target is made.
+- Targets at different addresses may share guest bytes. At most one of them owes a byte to guest VRAM, and
+  it holds the newest pixels there (#3972). `vram_box_settle` asks who that is before a box is drawn over,
+  copied by a block transfer or shown, and writes that target back (#5936). A write-back draws nothing: the
+  pixels it brings to another target keep their age, which decides whether a texture read of a place
+  that is colour and depth is a depth read. The `overlap-order` cell of `gpu-coherence-selftest`
+  compares such orders with `ge.c`, and `overlap-plain` checks that frames without overlaps cost no
+  more write-backs, submits or waits.
 - Ordered dithering is reproduced: `psp.frag` adds the GE's 4x4 matrix (the `dith` push
   constant, enabled by flag bit 512) at the guest pixel position, after the shader blend and
   before the 16-bit store quantization, as `ge.c` does. Fixed-function
