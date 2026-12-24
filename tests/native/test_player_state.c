@@ -26760,7 +26760,7 @@ static void test_texture_pack_zip(void) {
     /* While a game runs the pack stays as it is: a finished copy waits, and Remove and another
        choice say why. */
     app->is_game_running = true;
-    assert(!player_app_texpack_zip_can_end(app));
+    assert(!player_app_texpack_zip_can_end(app, false) && !player_app_texpack_zip_can_end(app, true));
     player_app_clear_enhanced_page_pack(app);
     assert(strcmp(app->last_error.title, "Stop the game first") == 0 &&
            nk_platform_file_exists(installed));
@@ -26772,9 +26772,10 @@ static void test_texture_pack_zip(void) {
     assert(!player_app_set_title_pack(app, 0, folder) && nk_platform_file_exists(installed));
     app->is_game_running = false;
     app->active_view = VIEW_PREREQ_PROGRESS;
-    assert(!player_app_texpack_zip_can_end(app));   /* a card would cover another page */
+    /* A card would cover another page; a good pack has none. */
+    assert(!player_app_texpack_zip_can_end(app, true) && player_app_texpack_zip_can_end(app, false));
     app->active_view = VIEW_ACE_SETTINGS;
-    assert(player_app_texpack_zip_can_end(app));
+    assert(player_app_texpack_zip_can_end(app, true));
 
     /* A folder takes the copy's place, and Remove then leaves that folder alone. */
     assert(player_app_set_title_pack(app, 0, folder));

@@ -2881,9 +2881,10 @@ bool player_texpack_zip_run(const PlayerTexpackZipJob *job, char copy_path[NK_MA
 int player_app_texpack_zip_title(const PlayerApp *app);
 void player_app_texpack_zip_begin(PlayerApp *app);
 void player_app_texpack_zip_progress(PlayerApp *app, int percent);
-/* Whether a finished job can end now: no game runs (it may be reading the old pack, and Windows
- * replaces no open file), and the page or the library shows, so a card interrupts nothing else. */
-bool player_app_texpack_zip_can_end(const PlayerApp *app);
+/* Whether a finished job can end now. No game may run: it could be reading the old pack, and Windows
+ * replaces no open file. A refusal (`refused`) also waits for the page or the library, so that its
+ * card interrupts nothing else. */
+bool player_app_texpack_zip_can_end(const PlayerApp *app, bool refused);
 /* The job ended. With copy_path, the checked copy becomes the pack of the game it was picked for
  * (deleted when that game has left the library) and true is returned; with an error, a card shows it. */
 bool player_app_texpack_zip_end(PlayerApp *app, const char *copy_path,

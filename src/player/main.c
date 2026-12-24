@@ -1265,7 +1265,7 @@ static void texpack_zip_poll(PlayerApp *app) {
         return;
     }
     const bool cancelled = SDL_GetAtomicInt(&work->cancelled) != 0;
-    if (!cancelled && !player_app_texpack_zip_can_end(app)) return;
+    if (!cancelled && !player_app_texpack_zip_can_end(app, !work->ok)) return;
     SDL_WaitThread(work->thread, NULL);
     s_texpack_zip = NULL;
     if (cancelled) {
@@ -10501,7 +10501,8 @@ static void player_frame_render(PlayerRun *run) {
         if (cover_art_writing ||
             run->launch_job || run->package_status_job || s_update_job || run->disc_check_job ||
             run->outdated_scan_job || s_report_job || s_cheat_db_job || s_content_import ||
-            s_texpack_zip ||
+            (s_texpack_zip &&
+             SDL_GetAtomicInt(&s_texpack_zip->state) != CONTENT_IMPORT_DONE) ||
             (run->staging_job && !run->staging_job->completion_handled) ||
             (run->psn_job && !run->psn_job->completion_handled)) {
             /* A worker may still have a file in the user data open. */

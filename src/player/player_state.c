@@ -4873,9 +4873,10 @@ void player_app_texpack_zip_progress(PlayerApp *app, int percent) {
     app->texpack_zip.percent = percent > 100 ? 100 : percent;
 }
 
-bool player_app_texpack_zip_can_end(const PlayerApp *app) {
+bool player_app_texpack_zip_can_end(const PlayerApp *app, bool refused) {
     return !app->is_game_running && !app->launch_pending &&
-           (app->active_view == VIEW_LIBRARY || app->active_view == PLAYER_VIEW_READY_LIBRARY ||
+           (!refused || app->active_view == VIEW_LIBRARY ||
+            app->active_view == PLAYER_VIEW_READY_LIBRARY ||
             app->active_view == VIEW_ACE_SETTINGS);
 }
 
