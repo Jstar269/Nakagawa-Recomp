@@ -1182,7 +1182,9 @@ section covers building it and putting it in the APK.
    interrupted build resumes. A later build with the same `--work` runs only the stages that a change
    reaches: a new pin for the sysroot rebuilds the sysroot and what is built against it, not the PC's
    LLVM tools. An updated compiler, CMake, Ninja, Git or shell counts as a change of the stages that
-   use it. The table at the top of `tools/android_toolchain.py` lists each stage's inputs. A `--work`
+   use it. The table at the top of `tools/android_toolchain.py` lists each stage's inputs. If an input
+   changes during a build, a stage that still has to read it stops the build: start it again, finished
+   stages are kept. A change to an input that was already read is built by the next run. A `--work`
    folder from before that table is built once more. Two builds give the same bytes.
 
 2. Bundle it with `-Pnk.toolchain=<scratch>/tc-out -Pnk.abis=arm64-v8a` on the Gradle command

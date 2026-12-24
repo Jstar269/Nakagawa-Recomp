@@ -26,6 +26,7 @@ import sys
 import tarfile
 import tempfile
 import unittest
+from collections.abc import Callable
 from pathlib import Path
 from unittest import mock
 
@@ -141,7 +142,7 @@ class PinTests(unittest.TestCase):
             cfg = _config(Path(tmp))
             cfg.llvm_tarball.write_bytes(b"not llvm")
             with self.assertRaisesRegex(toolchain.ToolchainError, "pinned"):
-                toolchain.extract_source(cfg)
+                toolchain.extract_source(cfg, cfg.identities())
             self.assertFalse(cfg.src.exists())
 
     def test_the_pin_names_one_release(self) -> None:
@@ -278,7 +279,7 @@ class MakeTests(unittest.TestCase):
             cfg = _config(Path(tmp))
             cfg.make_tarball.write_bytes(b"not make")
             with self.assertRaisesRegex(toolchain.ToolchainError, "pinned"):
-                toolchain.stage_make(cfg)
+                toolchain.stage_make(cfg, cfg.identities())
             self.assertFalse(cfg.make_src.exists())
 
     def test_make_is_configured_for_the_device_with_the_project_clang(self) -> None:
@@ -1116,13 +1117,13 @@ class StampTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="nk-tc-test-") as tmp:
             cfg = _config(Path(tmp))
             (cfg.build / "host").mkdir(parents=True)
-            toolchain._mark(cfg.build / "host", cfg.identity("host"))
+            toolchain._mark(cfg.build / "host", cfg.identities()["host"])
             self.assertEqual(self._run_host(cfg), [])
 
     def _run_host(self, cfg: toolchain.Config) -> list[str]:
         ran: list[str] = []
         with mock.patch.object(toolchain, "_run", lambda command, log, what, *a, **k: ran.append(what)):
-            toolchain.stage_host(cfg)
+            toolchain.stage_host(cfg, cfg.identities())
         return ran
 
     def test_a_stage_another_build_finished_is_cleared_and_built_again(self) -> None:
@@ -1133,12 +1134,12 @@ class StampTests(unittest.TestCase):
             folder = cfg.build / "host"
             (folder / "bin").mkdir(parents=True)
             (folder / "bin" / "clang").write_bytes(b"built from the old pins")
-            old = cfg.identity("host")
+            old = cfg.identities()["host"]
             toolchain._mark(folder, old)
             with mock.patch.object(toolchain, "LLVM_VERSION", "99.0.0"):
-                self.assertNotEqual(cfg.identity("host"), old)
+                self.assertNotEqual(cfg.identities()["host"], old)
                 self.assertEqual(self._run_host(cfg), ["host configure", "host build"])
-                self.assertEqual((folder / ".done").read_text(encoding="utf-8"), cfg.identity("host"))
+                self.assertEqual((folder / ".done").read_text(encoding="utf-8"), cfg.identities()["host"])
             self.assertFalse((folder / "bin" / "clang").exists())
 
     def test_a_stamp_that_records_no_identity_is_built_again(self) -> None:
@@ -1155,7 +1156,7 @@ class StampTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="nk-tc-test-") as tmp:
             cfg = _config(Path(tmp))
             folder = cfg.build / "host"
-            toolchain._start(folder, cfg.identity("host"))
+            toolchain._start(folder, cfg.identities()["host"])
             (folder / "half-built.o").write_bytes(b"o")
             self.assertEqual(self._run_host(cfg), ["host configure", "host build"])
             self.assertTrue((folder / "half-built.o").is_file())
@@ -1182,10 +1183,10 @@ class StampTests(unittest.TestCase):
 
             with mock.patch.object(toolchain, "_run", run):
                 with self.assertRaises(FileNotFoundError):   # libc++.a missing: after the headers
-                    toolchain.stage_runtimes(cfg)
+                    toolchain.stage_runtimes(cfg, cfg.identities())
                 libcxx["present"] = True
-                toolchain.stage_runtimes(cfg)
-            self.assertTrue(toolchain._done(cfg.build / "rt", cfg.identity("runtimes")))
+                toolchain.stage_runtimes(cfg, cfg.identities())
+            self.assertTrue(toolchain._done(cfg.build / "rt", cfg.identities()["runtimes"]))
             self.assertTrue((cfg.sysroot / "usr" / "include" / "c++" / "v1" / "vector").is_file())
 
 
@@ -1340,20 +1341,38 @@ class StageInputTests(unittest.TestCase):
 
         functions = {"llvm-source": toolchain.extract_source, "host": toolchain.stage_host,
                      "sysroot": toolchain.stage_sysroot, "runtimes": toolchain.stage_runtimes,
-                     "device": toolchain.stage_device, "make": toolchain.stage_make,
-                     "python": toolchain.stage_python}
-        self.assertEqual({*functions, "make-source"}, set(toolchain.STAGE_READS))
-        with mock.patch.object(toolchain, "_start", side_effect=Started), \
+                     "device": toolchain.stage_device, "make-source": toolchain.stage_make,
+                     "make": toolchain.stage_make, "python": toolchain.stage_python}
+        self.assertEqual(set(functions), set(toolchain.STAGE_READS))
+        identities = self.cfg.identities()
+        with mock.patch.object(toolchain, "_start", side_effect=Started) as start, \
                 mock.patch.object(toolchain, "verify_tarball"), \
                 mock.patch.object(toolchain, "read_python_package"):
             for function in functions.values():
-                function(self.cfg)   # finished: starts nothing
+                function(self.cfg, identities)   # finished: starts nothing
             for stage, function in functions.items():
                 with self.subTest(stage):
                     (self.folders[stage] / ".done").unlink()
+                    if stage == "make-source":   # unpacked only when make is built
+                        (self.folders["make"] / ".done").unlink()
                     with self.assertRaises(Started):
-                        function(self.cfg)
+                        function(self.cfg, identities)
+                    start.assert_called_with(self.folders[stage], identities[stage])
                     self.finish_every_stage()
+
+    def test_a_folder_cleared_half_way_is_not_finished(self) -> None:
+        # Other inputs start the stage, the clearing stops (a file in use), and the old inputs are back.
+        folder = self.folders["host"]
+        old = self.cfg.identities()["host"]
+        toolchain._start(folder, old)
+        toolchain._mark(folder, old)
+        with mock.patch.object(shutil, "rmtree", side_effect=OSError("in use")), \
+                self.assertRaisesRegex(OSError, "in use"):
+            toolchain._start(folder, "other inputs")
+        self.assertFalse(toolchain._done(folder, old))
+        (folder / "left-over.o").write_bytes(b"o")
+        toolchain._start(folder, old)
+        self.assertFalse((folder / "left-over.o").exists())
 
     def test_a_cleared_sysroot_gets_its_libcxx_again(self) -> None:
         # Pins A built everything, pins B stopped inside the sysroot, and A is back: the
@@ -1361,7 +1380,7 @@ class StageInputTests(unittest.TestCase):
         with mock.patch.object(toolchain.android_sysroot, "BIONIC_COMMIT", "0" * 40), \
                 mock.patch.object(toolchain.android_sysroot, "read_bionic", side_effect=OSError("stopped")), \
                 self.assertRaisesRegex(OSError, "stopped"):
-            toolchain.stage_sysroot(self.cfg)
+            toolchain.stage_sysroot(self.cfg, self.cfg.identities())
         self.assertEqual(self.rebuilt(), {"sysroot", "runtimes"})
 
     def test_the_docstring_table_is_the_one_in_use(self) -> None:
@@ -1376,6 +1395,134 @@ class StageInputTests(unittest.TestCase):
                 table.setdefault(stage, []).extend(line[column:].split())
         self.assertEqual({name: tuple(read for read in reads if read != "-") for name, reads in table.items()},
                          toolchain.STAGE_READS)
+
+
+class ChangeDuringBuildTests(unittest.TestCase):
+    """main() with its external steps stubbed: an input that changes under a build is never stamped as built."""
+
+    AFTER_SYSROOT = ["sysroot", "runtimes", "device", "make", "python"]
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory(prefix="nk-tc-test-")
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.build = self.root / "work" / "build"
+        self.script = self.root / "android_sysroot.py"
+        self.script.write_bytes(b"# the script")
+        self.launcher = self.root / "nk_python_launcher.c"
+        self.launcher.write_bytes(b"int main(void) { return 0; }")
+        self.programs = {}
+        for name in ("cmake", "ninja", "host-cc", "host-cxx", "sh"):
+            self.programs[name] = self.root / f"{name}{toolchain.EXE}"
+            self.programs[name].write_bytes(name.encode())
+            self.programs[name].chmod(0o755)
+        for archive, name in (("llvm.tar.xz", f"llvm-project-{toolchain.LLVM_VERSION}.src/llvm/CMakeLists.txt"),
+                              ("make.tar.gz", f"make-{toolchain.MAKE_VERSION}/configure")):
+            with tarfile.open(self.root / archive, "w") as tar:
+                tar.addfile(tarfile.TarInfo(name))
+        self.pins = {"include/a.h": "0" * 64}
+        self.ran: list[str] = []
+        self.changes: dict[str, Callable[[], object]] = {}
+        sysroot = toolchain.android_sysroot
+        package = toolchain.PythonPackage({}, {}, {}, b"psf")
+        for patch in (
+                mock.patch.object(toolchain, "_run", self._run),
+                mock.patch.object(toolchain, "verify_tarball"),
+                mock.patch.object(toolchain, "check_no_ndk_runtime"),
+                mock.patch.object(toolchain, "check_device_executable"),
+                mock.patch.object(toolchain, "read_python_package", lambda _tarball: package),
+                mock.patch.object(toolchain, "PYTHON_LAUNCHER", self.launcher),
+                mock.patch.object(toolchain, "stage_output", lambda _cfg, _out: {}),
+                mock.patch.object(sysroot, "__file__", str(self.script)),
+                mock.patch.object(sysroot, "load_pins", lambda: dict(self.pins)),
+                mock.patch.object(sysroot, "read_bionic", lambda _bionic: {}),
+                mock.patch.object(sysroot, "read_extra", lambda _root, _pins: {}),
+                mock.patch.object(sysroot, "extra_header_entries", lambda _extra: {}),
+                mock.patch.object(sysroot, "header_entries", lambda _files, _extra: {}),
+                mock.patch.object(sysroot, "stub_inputs", lambda _files, _extra: []),
+                mock.patch.object(sysroot, "notice_entries", lambda _files, _extra: {}),
+                mock.patch.object(sysroot, "build_objects", self._build_objects)):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def _step(self, stage: str) -> None:
+        self.ran.append(stage)
+        self.changes.pop(stage, lambda: None)()
+
+    def _build_objects(self, *_args: object) -> dict[str, object]:
+        self._step("sysroot")
+        return {f"{toolchain.SYSROOT_LIB}/crt1.o": toolchain.android_sysroot.Entry(b"o")}
+
+    def _run(self, _command: list[str], _log: Path, what: str, *_args: object) -> None:
+        stage = {"host build": "host", "runtimes build": "runtimes", "device build": "device",
+                 "make build": "make", "building the python launcher": "python"}.get(what)
+        outputs = {"host": [f"host/lib/clang/{toolchain.CLANG_MAJOR}/include/a.h"],
+                   "runtimes": ["rt/libclang_rt.builtins-aarch64.a", "rt-install/include/c++/v1/vector",
+                                "rt-install/lib/libunwind.a", "rt-install/lib/libc++.a"],
+                   "device": ["android/bin/clang", "android/bin/lld"],
+                   "make": ["make/make"], "python": ["python/libnk_python.so"]}
+        if stage is None:
+            return
+        for name in outputs[stage]:
+            (self.build / name).parent.mkdir(parents=True, exist_ok=True)
+            (self.build / name).write_bytes(b"built")
+        self._step(stage)
+
+    def main(self, status: int = 0) -> list[str]:
+        """The stages one run builds; *status* is the exit code it must have."""
+        self.ran = []
+        errors = io.StringIO()
+        paths = {"llvm-tarball": "llvm.tar.xz", "make-tarball": "make.tar.gz", "python-tarball": "python.tar.gz",
+                 "bionic": "bionic", "extra": "extra", "work": "work", "out": "out"}
+        argv = [f"--{name}={self.root / path}" for name, path in paths.items()]
+        argv += [f"--{name}={path}" for name, path in self.programs.items()]
+        with contextlib.redirect_stderr(errors):
+            self.assertEqual(toolchain.main(argv), status, errors.getvalue())
+        self.errors = errors.getvalue()
+        return self.ran
+
+    def test_a_second_run_builds_nothing(self) -> None:
+        self.assertEqual(self.main(), ["host", *self.AFTER_SYSROOT])
+        self.assertEqual(self.main(), [])
+
+    def test_a_pin_changed_after_the_sysroot_rebuilds_what_reads_it(self) -> None:
+        self.changes["device"] = lambda: self.pins.update({"include/b.h": "1" * 64})
+        self.assertEqual(self.main(), ["host", *self.AFTER_SYSROOT])
+        self.assertEqual(self.main(), self.AFTER_SYSROOT)
+        self.assertEqual(self.main(), [])
+
+    def test_a_script_changed_before_its_stage_stops_the_build_there(self) -> None:
+        # The running tool holds the old script: it must not be stamped as the new one.
+        self.changes["host"] = lambda: self.script.write_bytes(b"# another layout")
+        self.assertEqual(self.main(status=1), ["host"])
+        self.assertIn("sysroot: inputs changed while the build ran (scripts)", self.errors)
+        self.assertEqual(self.main(), self.AFTER_SYSROOT)
+
+    def test_a_program_updated_under_its_stage_leaves_no_stamp(self) -> None:
+        ninja = self.programs["ninja"]
+        self.changes["device"] = lambda: ninja.write_bytes(b"updated")
+        self.assertEqual(self.main(status=1), ["host", "sysroot", "runtimes", "device"])
+        self.assertIn("device: inputs changed while the build ran (programs)", self.errors)
+        # Put back, the inputs are the recorded ones again, but the folder is not built from them.
+        ninja.write_bytes(b"ninja")
+        left_over = self.build / "android" / "left-over.o"
+        left_over.write_bytes(b"o")
+        self.assertEqual(self.main(), ["device", "make", "python"])
+        self.assertFalse(left_over.exists())
+
+    def test_every_stage_checks_its_inputs_before_and_after(self) -> None:
+        # No stage may start from, or stamp, inputs that are not the recorded ones.
+        checked: list[str] = []
+        real = toolchain.check_inputs
+
+        def check(cfg: toolchain.Config, stage: str, identity: str) -> None:
+            checked.append(stage)
+            self.assertEqual(json.loads(identity)["stage"], stage)
+            real(cfg, stage, identity)
+
+        with mock.patch.object(toolchain, "check_inputs", check):
+            self.main()
+        self.assertEqual(checked, [stage for stage in ("host", *self.AFTER_SYSROOT) for _ in range(2)])
 
 
 class StageOutputTests(unittest.TestCase):

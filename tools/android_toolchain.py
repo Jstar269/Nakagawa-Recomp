@@ -29,11 +29,16 @@ library folder):
 - `toolchain-manifest.json`, listing every file's SHA-256.
 
 Each stage writes into its own folder under --work. The folder's `.done` stamp holds the stage's
-identity (Config.identity()): the stage's own inputs, and the identity of every stage whose output
+identity (Config.identities()): the stage's own inputs, and the identity of every stage whose output
 it reads. A stage runs only when that stamp is missing or differs, so an interrupted build
 resumes, and a change rebuilds the stages built from it and no others. A stage folder that another
 identity wrote is cleared and built again, so a pin bump that reuses --work never ships the old
 binaries under the new pins.
+
+The identities are taken once, before the first stage. An input that changes while the build runs is
+therefore never recorded as built: finished stages keep the identity they were built from, and a
+stage whose own inputs are no longer the recorded ones stops the build (check_inputs()). The next
+run continues from the finished stages that the change does not reach.
 
     stage        its own inputs                                             reads
     -----------  ---------------------------------------------------------  -----------------------
@@ -56,8 +61,10 @@ updated under the same name counts. A command is recorded whole, with its flags 
 --work that was moved is therefore built again. Where it is unclear whether a stage reads an input,
 the input counts: a needless rebuild costs hours, a missed one leaves a wrong toolchain that
 nobody notices. Not inputs: the paths of the tarballs, the bionic clone and --extra (the content is
-checked against its pin), and --jobs. The steps written in this file around those commands are not
-recorded either: after changing what a stage does, start with an empty --work.
+checked against its pin), and --jobs. Three things can change the output and are not recorded either:
+environment variables (LDFLAGS, say, reaches the host link on Linux), the programs that the named
+ones start themselves (as, ld, the tools make's configure runs), and the steps written in this file
+around those commands. After changing one of them, start with an empty --work.
 
 `stage` always runs. It empties --out first and refuses a non-empty --out that this tool did not
 write. `--jobs` caps the compile jobs; links run one at a time, as one LLVM link can take several GB.
@@ -292,10 +299,6 @@ class Config:
             found[stage] = json.dumps(document, indent=2, sort_keys=True) + "\n"
         return found
 
-    def identity(self, stage: str) -> str:
-        """What *stage*'s output depends on, as the text its folder's stamps hold."""
-        return self.identities()[stage]
-
     def prefix_map_args(self) -> list[str]:
         """Build paths out of the binaries: the source and work folders get fixed names."""
         return [f"-ffile-prefix-map={self.src}=/llvm-src", f"-ffile-prefix-map={self.build}=/llvm-build"]
@@ -344,8 +347,11 @@ def _start(folder: Path, identity: str) -> None:
 
     A folder that another identity started, or that records none, is cleared: its files were
     built from other inputs. One this identity started is kept, so an interrupted stage resumes.
+    The stamps go first: a folder whose clearing stopped half way must not count as finished.
     """
+    (folder / ".done").unlink(missing_ok=True)
     if folder.exists() and _stamp(folder / ".inputs") != identity:
+        (folder / ".inputs").unlink(missing_ok=True)
         shutil.rmtree(folder)
     folder.mkdir(parents=True, exist_ok=True)
     (folder / ".inputs").write_text(identity, encoding="utf-8", newline="\n")
@@ -353,6 +359,26 @@ def _start(folder: Path, identity: str) -> None:
 
 def _mark(folder: Path, identity: str) -> None:
     (folder / ".done").write_text(identity, encoding="utf-8", newline="\n")
+
+
+def check_inputs(cfg: Config, stage: str, identity: str) -> None:
+    """Refuse to build *stage* once its own inputs are no longer the ones *identity* records."""
+    recorded = json.loads(identity)["inputs"]
+    current = json.loads(json.dumps(cfg.own_inputs(stage)))
+    changed = sorted(name for name in recorded if recorded[name] != current[name])
+    if changed:
+        raise ToolchainError(f"{stage}: inputs changed while the build ran ({', '.join(changed)}); "
+                             "start it again, finished stages are kept")
+
+
+def _finish(cfg: Config, stage: str, folder: Path, identity: str) -> None:
+    """Stamp *folder* as finished, unless an input changed under the stage: then none of it is kept."""
+    try:
+        check_inputs(cfg, stage, identity)
+    except ToolchainError:
+        (folder / ".inputs").unlink(missing_ok=True)   # so the next _start() clears it
+        raise
+    _mark(folder, identity)
 
 
 def _run(command: list[str], log: Path, what: str, cwd: Path | None = None,
@@ -366,8 +392,8 @@ def _run(command: list[str], log: Path, what: str, cwd: Path | None = None,
         raise ToolchainError(f"{what} failed ({result.returncode}); see {log}:\n{tail}")
 
 
-def extract_source(cfg: Config) -> None:
-    identity = cfg.identity("llvm-source")
+def extract_source(cfg: Config, identities: dict[str, str]) -> None:
+    identity = identities["llvm-source"]
     if _done(cfg.src, identity):
         return
     verify_tarball(cfg.llvm_tarball)
@@ -447,22 +473,24 @@ def check_no_ndk_runtime(data: bytes, binary: str) -> None:
         raise ToolchainError(f"{binary}: no std::__1 type names, so not linked with the project's libc++")
 
 
-def stage_host(cfg: Config) -> None:
+def stage_host(cfg: Config, identities: dict[str, str]) -> None:
     folder = cfg.build / "host"
-    identity = cfg.identity("host")
+    identity = identities["host"]
     if _done(folder, identity):
         return
+    check_inputs(cfg, "host", identity)
     _start(folder, identity)
     _run(host_configure(cfg), cfg.work / "logs" / "host-configure.log", "host configure")
     _run([cfg.ninja, "-C", str(folder), f"-j{cfg.jobs}", *HOST_TOOLS],
          cfg.work / "logs" / "host-build.log", "host build")
-    _mark(folder, identity)
+    _finish(cfg, "host", folder, identity)
 
 
-def stage_sysroot(cfg: Config) -> None:
-    identity = cfg.identity("sysroot")
+def stage_sysroot(cfg: Config, identities: dict[str, str]) -> None:
+    identity = identities["sysroot"]
     if _done(cfg.sysroot, identity):
         return
+    check_inputs(cfg, "sysroot", identity)
     # The runtimes stage puts libc++ into the sysroot folder, which is cleared here, so it runs
     # again even when its own stamp matches (pins changed, the build was stopped, pins put back).
     (cfg.build / "rt" / ".done").unlink(missing_ok=True)
@@ -489,15 +517,16 @@ def stage_sysroot(cfg: Config) -> None:
         target = cfg.sysroot / path
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(entry.data)
-    _mark(cfg.sysroot, identity)
+    _finish(cfg, "sysroot", cfg.sysroot, identity)
 
 
-def stage_runtimes(cfg: Config) -> None:
+def stage_runtimes(cfg: Config, identities: dict[str, str]) -> None:
     folder = cfg.build / "rt"
     install = cfg.build / "rt-install"
-    identity = cfg.identity("runtimes")
+    identity = identities["runtimes"]
     if _done(folder, identity):
         return
+    check_inputs(cfg, "runtimes", identity)
     _start(folder, identity)
     _start(install, identity)
     if cfg.resource.exists():
@@ -522,14 +551,15 @@ def stage_runtimes(cfg: Config) -> None:
         shutil.rmtree(libcxx_headers)
     shutil.copytree(install / "include" / "c++" / "v1", libcxx_headers)
     shutil.copyfile(install / "lib" / "libc++.a", cfg.sysroot / SYSROOT_LIB / "libc++.a")
-    _mark(folder, identity)
+    _finish(cfg, "runtimes", folder, identity)
 
 
-def stage_device(cfg: Config) -> None:
+def stage_device(cfg: Config, identities: dict[str, str]) -> None:
     folder = cfg.build / "android"
-    identity = cfg.identity("device")
+    identity = identities["device"]
     if _done(folder, identity):
         return
+    check_inputs(cfg, "device", identity)
     _start(folder, identity)
     _run(device_configure(cfg), cfg.work / "logs" / "device-configure.log", "device configure")
     _run([cfg.ninja, "-C", str(folder), f"-j{cfg.jobs}", *DEVICE_TARGETS],
@@ -537,7 +567,7 @@ def stage_device(cfg: Config) -> None:
     for name in ("clang", "lld"):
         binary = (folder / "bin" / name).resolve()
         check_no_ndk_runtime(binary.read_bytes(), str(binary))
-    _mark(folder, identity)
+    _finish(cfg, "device", folder, identity)
 
 
 def make_configure(cfg: Config) -> tuple[list[str], dict[str, str]]:
@@ -571,13 +601,14 @@ def check_device_executable(data: bytes, binary: str, work: Path) -> None:
             raise ToolchainError(f"{binary}: holds the build path {path}")
 
 
-def stage_make(cfg: Config) -> None:
+def stage_make(cfg: Config, identities: dict[str, str]) -> None:
     """GNU make for the device: configure, then make's own build.sh, which needs no make."""
     folder = cfg.build / "make"
-    identity = cfg.identity("make")
+    identity = identities["make"]
     if _done(folder, identity):
         return
-    source_identity = cfg.identity("make-source")
+    check_inputs(cfg, "make", identity)
+    source_identity = identities["make-source"]
     if not _done(cfg.make_src, source_identity):
         verify_tarball(cfg.make_tarball, MAKE_SHA256, MAKE_URL)
         _start(cfg.make_src, source_identity)
@@ -591,7 +622,7 @@ def stage_make(cfg: Config) -> None:
     _run(command, cfg.work / "logs" / "make-configure.log", "make configure", folder, env)
     _run([cfg.sh, "./build.sh"], cfg.work / "logs" / "make-build.log", "make build", folder, env)
     check_device_executable((folder / "make").read_bytes(), str(folder / "make"), cfg.work)
-    _mark(folder, identity)
+    _finish(cfg, "make", folder, identity)
 
 
 def make_source_notice(reference: dict[str, object]) -> str:
@@ -735,12 +766,13 @@ def python_launcher_command(cfg: Config, libraries: list[str]) -> list[str]:
             "-Wl,--no-as-needed", *(f"-l:{name}" for name in libraries), "-Wl,--as-needed"]
 
 
-def stage_python(cfg: Config) -> None:
+def stage_python(cfg: Config, identities: dict[str, str]) -> None:
     """The CPython release's libraries and standard library, and the launcher built against them."""
     folder = cfg.build / "python"
-    identity = cfg.identity("python")
+    identity = identities["python"]
     if _done(folder, identity):
         return
+    check_inputs(cfg, "python", identity)
     package = read_python_package(cfg.python_tarball)
     _start(folder, identity)
     files = [*((f"lib/{name}", data) for name, data in package.libraries.items()),
@@ -752,7 +784,7 @@ def stage_python(cfg: Config) -> None:
     _run(python_launcher_command(cfg, sorted(package.libraries)),
          cfg.work / "logs" / "python-launcher.log", "building the python launcher")
     check_device_executable((folder / "libnk_python.so").read_bytes(), "libnk_python.so", cfg.work)
-    _mark(folder, identity)
+    _finish(cfg, "python", folder, identity)
 
 
 def _tree_entries(root: Path, prefix: str) -> dict[str, android_sysroot.Entry]:
@@ -873,13 +905,14 @@ def main(argv: list[str] | None = None) -> int:
                  args.work.resolve(), args.cmake, args.ninja, args.jobs, args.host_cc, args.host_cxx,
                  args.make_tarball.resolve(), args.sh, args.python_tarball.resolve())
     try:
-        extract_source(cfg)
-        stage_host(cfg)
-        stage_sysroot(cfg)
-        stage_runtimes(cfg)
-        stage_device(cfg)
-        stage_make(cfg)
-        stage_python(cfg)
+        identities = cfg.identities()
+        extract_source(cfg, identities)
+        stage_host(cfg, identities)
+        stage_sysroot(cfg, identities)
+        stage_runtimes(cfg, identities)
+        stage_device(cfg, identities)
+        stage_make(cfg, identities)
+        stage_python(cfg, identities)
         manifest = stage_output(cfg, args.out.resolve())
     except (OSError, subprocess.CalledProcessError, ToolchainError, android_sysroot.SysrootError,
             android_sysroot.android_stubgen.SymbolFileError) as error:
