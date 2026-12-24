@@ -144,6 +144,7 @@
     "test_key_scrub_tools": 0.8,
     "test_library_build": 8.68,
     "test_library_regress": 0.03,
+    "test_library_survey": 2.0,
     "test_library_sweep": 2.43,
     "test_lint_docs": 8.59,
     "test_linux_portable": 0.38,

@@ -158,6 +158,15 @@ class BootGateTests(unittest.TestCase):
         self.assertFalse(events_only["ok"])
         self.assertEqual(events_only["disqualifyingReasons"], ["ace-mode-run"])
 
+    def test_library_survey_run_is_never_boot_evidence(self) -> None:
+        # tools/library_survey.py stamps the first line of its run log (#4011).
+        clean = self.ordered_prefix() + [event("first_frame", source="cpu", nonzero_pixels=9)]
+        self.assertTrue(self.parse(clean)["ok"])
+        result = self.parse(["LIBRARY_SURVEY: on (developer survey, never evidence)\n"] + clean)
+        self.assertFalse(result["ok"])
+        self.assertTrue(result["librarySurvey"])
+        self.assertEqual(result["disqualifyingReasons"], ["library-survey-run"])
+
     def test_direct_timing_package_run_is_never_boot_evidence(self) -> None:
         # A runtime started with SR_EXPERIMENTAL_60HZ=1 runs a timing package's rewritten game
         # logic with no Ace line (#3946). The generated startup says so in the producer's

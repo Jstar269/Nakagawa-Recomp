@@ -564,6 +564,23 @@ four). A title over `--title-timeout` (2,400 s by default) is stopped and record
 holds new titles until it is removed, and a `STOP` file ends the run once the titles already started finish. The
 manifest names your own discs and files, so keep it private.
 
+### Ranking the gaps of a library
+
+`tools/library_survey.py` is for developers and answers which gap to fix first. `collect --out <folder>
+<library-build.json>` reads the launch logs a `library_build.py` run left in its work folder.
+`run --out <folder> --title <name> -- <command ...>` runs one built program instead. Both write a private survey and
+print a table of gaps by how many titles have them; `rank <survey.json> ...` prints one table over several surveys.
+
+A run names its first gap cleanly. When the runtime answers a gap with a PSP error and the game goes on, everything
+after it is **tainted**: a lead to verify, never evidence. A run holds at most four gaps. `boot_gate.py` refuses a
+survey's run log, and `evidence_model.py` gives a tainted record no credit, so a survey can't support a row of the
+tables above. The tool changes nothing in the runtime: an unknown import or an unowned jump still ends the run by
+name. Without a recorded input route a run mostly reaches the title screen, and an import listed as not reached may
+never be called.
+
+The survey and its log name your own games, so keep them private. The table holds gap names and counts only. The tool
+runs only from a Git checkout and isn't part of the player.
+
 ## Library sweep scoreboard
 
 This section is for contributors who run `tools/library_sweep.py` over a library of discs.

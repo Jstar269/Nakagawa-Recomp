@@ -6,7 +6,7 @@
 
 This module does not inspect project artifacts itself. It provides one shared,
 small contract for tools that report whether an observation is heuristic,
-executed, revision-bound, content-validated, stale, or unknown.
+executed, revision-bound, content-validated, stale, tainted, or unknown.
 """
 
 from __future__ import annotations
@@ -31,6 +31,7 @@ _ALLOWED_RECORD_KEYS = {
     "executed",
     "heuristic",
     "content_validated",
+    "tainted",
     "identity",
     "claim",
     "details",
@@ -42,6 +43,7 @@ class EvidenceError(ValueError):
 
 
 class EvidenceGrade(IntEnum):
+    TAINTED = -2
     STALE = -1
     UNKNOWN = 0
     HEURISTIC = 1
@@ -106,6 +108,8 @@ class EvidenceRecord:
     executed: bool = False
     heuristic: bool = False
     content_validated: bool = False
+    #: The run went on past a gap (tools/library_survey.py): a lead to verify, never evidence.
+    tainted: bool = False
     identity: EvidenceIdentity | None = None
     details: str = ""
 
@@ -114,8 +118,9 @@ class EvidenceRecord:
             raise EvidenceError("claim: must be a non-empty string of at most 160 characters")
         if self.claim != self.claim.strip():
             raise EvidenceError("claim: must not have leading or trailing whitespace")
-        if any(type(value) is not bool for value in (self.executed, self.heuristic, self.content_validated)):
-            raise EvidenceError("executed, heuristic, and content_validated must be booleans")
+        if any(type(value) is not bool for value in (self.executed, self.heuristic, self.content_validated,
+                                                self.tainted)):
+            raise EvidenceError("executed, heuristic, content_validated, and tainted must be booleans")
         if not isinstance(self.details, str) or len(self.details) > 2048:
             raise EvidenceError("details: must be a string of at most 2048 characters")
         if self.content_validated and not self.executed:
@@ -138,14 +143,20 @@ class EvidenceRecord:
             executed=value.get("executed", False),
             heuristic=value.get("heuristic", False),
             content_validated=value.get("content_validated", False),
+            tainted=value.get("tainted", False),
             identity=EvidenceIdentity.from_mapping(identity_value) if identity_value is not None else None,
             details=value.get("details", ""),
         )
 
 
 def grade(record: EvidenceRecord, expected: EvidenceIdentity | None = None) -> EvidenceGrade:
-    """Derive the strongest justified grade; identity mismatch is explicitly STALE."""
+    """Derive the strongest justified grade; identity mismatch is explicitly STALE.
 
+    A tainted run is TAINTED whatever else it claims, so no requirement accepts it.
+    """
+
+    if record.tainted:
+        return EvidenceGrade.TAINTED
     if record.heuristic:
         return EvidenceGrade.HEURISTIC
     if not record.executed:

@@ -15,7 +15,8 @@ checks three things per slot:
       paths do; a stub it drops is reported separately as runtime_missing;
   (c) the NID reaches an HLE handler (an sr_hle_register call in src/rt) or the named
       unknown-NID trap in sr_syscall (src/rt/hle.c). The trap is fail-closed, so every
-      NID reaches one of the two. (c) is counted, not gated.
+      NID reaches one of the two. (c) is counted, not gated; trapped_imports names the
+      trapped ones.
 
 A slot failing (a) or (b) is MISSING and carries one reason:
 
@@ -70,7 +71,7 @@ def _is_eboot(path):
 def _empty_record(label, status="ok", detail=""):
     return {
         "image": label, "status": status, "refusal": None, "detail": detail,
-        "stubs": 0, "handled": 0, "trapped": 0,
+        "stubs": 0, "handled": 0, "trapped": 0, "trapped_imports": [],
         "missing": [], "runtime_missing": [], "reasons": {},
     }
 
@@ -184,6 +185,7 @@ def census_image(path, base, *, label, extra_spans=None, handled=frozenset()):
             rec["handled"] += 1
         else:
             rec["trapped"] += 1
+            rec["trapped_imports"].append({"library": library, "nid": nid})
         reason, detail = None, ""
         in_named = analyze.in_ranges(addr, named)
         if not analyzed_ok:
