@@ -6820,6 +6820,69 @@ static void test_android_inbox_copy(void) {
     assert(nk_platform_remove_tree(inbox, NULL));
 }
 
+#if defined(NK_TITLE_MANIFEST_TEST_SEAMS)
+static int android_staging_left(const char *destination);
+
+static uint64_t g_import_free_bytes;
+static bool g_import_free_known;
+static char g_import_free_asked[NK_MAX_PATH];
+
+static bool android_import_free_space(const char *path, uint64_t *available) {
+    snprintf(g_import_free_asked, sizeof(g_import_free_asked), "%s", path);
+    if (g_import_free_known) *available = g_import_free_bytes;
+    return g_import_free_known;
+}
+
+/* #4932: an import names free space only when space is the cause: the device has less free than
+   the copy takes, or a write failed because the disk is full. With enough free, or when the device
+   does not say how much is, the import goes on: this inbox lacks a guest module, which only the
+   check of the finished copy finds. */
+static void test_android_import_names_free_space(const char *inbox, const char *destination,
+                                                 const char *disc, const char *title_id,
+                                                 const char *iso) {
+    char reason[512], folder[NK_MAX_PATH * 2];
+    uint64_t package_bytes = 0u, identity_bytes = 0u;
+    snprintf(folder, sizeof(folder), "%s/packages/%s", inbox, disc);
+    assert(nk_platform_tree_size(folder, NULL, &package_bytes));
+    snprintf(folder, sizeof(folder), "%s/title-input-identities/%s", inbox, disc);
+    assert(nk_platform_tree_size(folder, NULL, &identity_bytes));
+    const uint64_t needed = package_bytes + identity_bytes;
+    const struct {
+        bool known;
+        uint64_t available;
+        int write_error;
+        const char *says; /* the start of the reason */
+    } cases[] = {
+        {true, needed - 1u, 0, NK_UI_EN_ADAPTER_IMPORT_NO_SPACE " This game needs "},
+        {true, needed, 0, "The packaged guest module is missing"},
+        {false, 0u, 0, "The packaged guest module is missing"},
+        {false, 0u, ENOSPC, NK_UI_EN_ADAPTER_IMPORT_NO_SPACE},
+        {true, needed, EIO, "One of the game's files couldn't be read or copied: completion-manifest.json"},
+    };
+    nk_title_manifest_test_free_space = android_import_free_space;
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        g_import_free_known = cases[i].known;
+        g_import_free_bytes = cases[i].available;
+        g_import_free_asked[0] = '\0';
+        nk_title_manifest_test_import_write_error = cases[i].write_error;
+        assert(!nk_title_manifest_import_android_package(inbox, destination, disc, title_id, false,
+            "EBOOT.BIN", "1.00", iso, SR_CPUSTATE_ABI_VERSION, reason, sizeof(reason)));
+        nk_title_manifest_test_import_write_error = 0;
+        if (strncmp(reason, cases[i].says, strlen(cases[i].says)) != 0) {
+            fprintf(stderr, "Android import space case %zu: %s\n", i, reason);
+            assert(!"the import names its own cause");
+        }
+        const bool space = i == 0u || i == 3u;
+        assert((strstr(reason, "space") != NULL) == space);
+        assert((strcmp(player_package_not_ready_text(NK_HOST_ANDROID, true, reason),
+                       NK_UI_EN_ADAPTER_IMPORT_FAILED_SPACE) == 0) == space);
+        assert(strcmp(g_import_free_asked, destination) == 0 && android_staging_left(destination) == 0);
+    }
+    nk_title_manifest_test_free_space = NULL;
+    puts("[PLAYER_STATE_TEST] Android import names free space only when it is the cause PASS");
+}
+#endif
+
 /* ---- The single exported file (#4212): the unpacker reads hostile bytes ---- */
 
 typedef struct {
@@ -7325,69 +7388,6 @@ static uint8_t *bundle_test_pack(const char *source, const char *disc, size_t *o
     }
     return buf;
 }
-
-#if defined(NK_TITLE_MANIFEST_TEST_SEAMS)
-static int android_staging_left(const char *destination);
-
-static uint64_t g_import_free_bytes;
-static bool g_import_free_known;
-static char g_import_free_asked[NK_MAX_PATH];
-
-static bool android_import_free_space(const char *path, uint64_t *available) {
-    snprintf(g_import_free_asked, sizeof(g_import_free_asked), "%s", path);
-    if (g_import_free_known) *available = g_import_free_bytes;
-    return g_import_free_known;
-}
-
-/* #4932: an import names free space only when space is the cause: the device has less free than
-   the copy takes, or a write failed because the disk is full. With enough free, or when the device
-   does not say how much is, the import goes on: this inbox lacks a guest module, which only the
-   check of the finished copy finds. */
-static void test_android_import_names_free_space(const char *inbox, const char *destination,
-                                                 const char *disc, const char *title_id,
-                                                 const char *iso) {
-    char reason[512], folder[NK_MAX_PATH * 2];
-    uint64_t package_bytes = 0u, identity_bytes = 0u;
-    snprintf(folder, sizeof(folder), "%s/packages/%s", inbox, disc);
-    assert(nk_platform_tree_size(folder, NULL, &package_bytes));
-    snprintf(folder, sizeof(folder), "%s/title-input-identities/%s", inbox, disc);
-    assert(nk_platform_tree_size(folder, NULL, &identity_bytes));
-    const uint64_t needed = package_bytes + identity_bytes;
-    const struct {
-        bool known;
-        uint64_t available;
-        int write_error;
-        const char *says; /* the start of the reason */
-    } cases[] = {
-        {true, needed - 1u, 0, NK_UI_EN_ADAPTER_IMPORT_NO_SPACE " This game needs "},
-        {true, needed, 0, "The packaged guest module is missing"},
-        {false, 0u, 0, "The packaged guest module is missing"},
-        {false, 0u, ENOSPC, NK_UI_EN_ADAPTER_IMPORT_NO_SPACE},
-        {true, needed, EIO, "One of the game's files couldn't be read or copied: completion-manifest.json"},
-    };
-    nk_title_manifest_test_free_space = android_import_free_space;
-    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
-        g_import_free_known = cases[i].known;
-        g_import_free_bytes = cases[i].available;
-        g_import_free_asked[0] = '\0';
-        nk_title_manifest_test_import_write_error = cases[i].write_error;
-        assert(!nk_title_manifest_import_android_package(inbox, destination, disc, title_id, false,
-            "EBOOT.BIN", "1.00", iso, SR_CPUSTATE_ABI_VERSION, reason, sizeof(reason)));
-        nk_title_manifest_test_import_write_error = 0;
-        if (strncmp(reason, cases[i].says, strlen(cases[i].says)) != 0) {
-            fprintf(stderr, "Android import space case %zu: %s\n", i, reason);
-            assert(!"the import names its own cause");
-        }
-        const bool space = i == 0u || i == 3u;
-        assert((strstr(reason, "space") != NULL) == space);
-        assert((strcmp(player_package_not_ready_text(NK_HOST_ANDROID, true, reason),
-                       NK_UI_EN_ADAPTER_IMPORT_FAILED_SPACE) == 0) == space);
-        assert(strcmp(g_import_free_asked, destination) == 0 && android_staging_left(destination) == 0);
-    }
-    nk_title_manifest_test_free_space = NULL;
-    puts("[PLAYER_STATE_TEST] Android import names free space only when it is the cause PASS");
-}
-#endif
 
 static void test_android_package_import_validates_before_publish(void) {
     const NkTitleEntry *title = NULL;

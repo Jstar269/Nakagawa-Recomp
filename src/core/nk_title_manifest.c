@@ -6534,6 +6534,14 @@ static bool package_import_copy(const char *from, const char *to, const char *re
     return ok && nk_platform_sync_dir(parent);
 }
 
+/* The reason for a copy into staging that failed: free space only when the device named it. */
+static void android_copy_failure(const PackageCopyProblem *problem, char *out, size_t size) {
+    if (problem->no_space) snprintf(out, size, "%s", NK_UI_STR(ADAPTER_IMPORT_NO_SPACE));
+    else snprintf(out, size, problem->missing ? NK_UI_STR(ADAPTER_IMPORT_FILE_MISSING_FORMAT)
+                                              : NK_UI_STR(ADAPTER_IMPORT_FILE_COPY_FORMAT),
+                  problem->file);
+}
+
 /* The completion record in the folder `package`; NULL when it cannot be read. */
 static JsonNode *package_import_completion(const char *package) {
     char path[NK_MAX_PATH * 2], error[128];
@@ -7628,14 +7636,6 @@ done:
         fprintf(stderr, "[PLAYER] The exported file's staging folder could not be removed.\n");
     if (result != BUNDLE_OK) bundle_say(error, error_size, result);
     return result == BUNDLE_OK;
-}
-
-/* The reason for a copy into staging that failed: free space only when the device named it. */
-static void android_copy_failure(const PackageCopyProblem *problem, char *out, size_t size) {
-    if (problem->no_space) snprintf(out, size, "%s", NK_UI_STR(ADAPTER_IMPORT_NO_SPACE));
-    else snprintf(out, size, problem->missing ? NK_UI_STR(ADAPTER_IMPORT_FILE_MISSING_FORMAT)
-                                              : NK_UI_STR(ADAPTER_IMPORT_FILE_COPY_FORMAT),
-                  problem->file);
 }
 
 /* Import, or Replace (#4498): the inbox package is staged and checked exactly as Import checks
