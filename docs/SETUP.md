@@ -303,7 +303,7 @@ folder. The `saves` folder holds:
 | In `saves/` | What it is |
 | --- | --- |
 | `Memory Stick/` | the shared stick; its `PSP/SAVEDATA` holds saves for games using this stick |
-| `<DISC_ID>/` and the other per-game folders | the Memory Stick of each game in v0.0.1 to v0.0.4. The first shared-stick copy leaves these originals intact. An older player can still read and write them; changes do not sync between these folders and the shared stick. When an older player saves into one after the copy, Nakagawa says so when it starts and marks the game in the library, with the date of that save, and the game's **Saves** page offers **Bring in** ([#4585](https://github.com/Jstar269/nakagawa-recomp/issues/4585)) |
+| `<DISC_ID>/` and the other per-game folders | the Memory Stick of each game in v0.0.1 to v0.0.4. The first shared-stick copy leaves these originals intact. An older player can still read and write them; changes do not sync between these folders and the shared stick. When an older player saves into one after the copy, or makes a new one for a game it had not played before, Nakagawa says so when it starts and marks the game in the library, with the date of that save, and the game's **Saves** page offers **Bring in** ([#4585](https://github.com/Jstar269/nakagawa-recomp/issues/4585)) |
 | `Kept copies/` | a save Nakagawa set aside rather than overwrite: the other copy when two old folders held different versions of one save, and a save that a restore, **Add a save** or **Bring in** replaced or did not make active |
 | `nakagawa-saves.json` | the layout record: whether the stick is in place, and what happened to each old folder |
 | `.nakagawa-migration/`, `.nakagawa-claims/`, `.nakagawa-stick.lock`, `.nakagawa-stick.owner` | Nakagawa's own bookkeeping: the first move's plan and progress, which saves each game made, and the lock below |
@@ -330,6 +330,7 @@ the saves again from the old folders as they are now (`MIGRATION_RESTARTED` in t
 move finishes, the game starts, and from then on each game's Saves page works on its saves on the
 shared stick. When two old folders held different versions of one save, the library says once which
 copy is on the stick and where the other is kept, and the game's Saves page lists its kept copies.
+Two old folders with the same version share one kept copy, which each game's Saves page lists.
 
 **Start without these saves.** If the first copy stops because old folders cannot be read or have changed,
 the game does not start. If Nakagawa knows which folders to skip, it lists them or shows a count.

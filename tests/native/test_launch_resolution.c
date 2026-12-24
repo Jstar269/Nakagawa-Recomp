@@ -6143,6 +6143,88 @@ static void test_memstick_bring_in_supersedes_unpublished(const char *base) {
     assert(!strcmp(offer.name, "Z-NEXT") && offer.decision == NK_MEMSTICK_PLAN_STAGE);
 }
 
+/* #5946: Bring In stopped after the save was in place and before its receipt; then the old folder
+   is deleted. The save already in place, on the stick or in Kept copies, is enough to finish. Other
+   bytes there are refused as before, and a lock file that cannot be opened is no running game. */
+static void test_memstick_bring_in_finishes_without_its_source(const char *base) {
+    puts("[LAUNCH_TEST] Bring In finishes a save that is in place when its old folder is gone");
+    const char *slot = "TEST00007";
+    for (int keep = 0; keep < 2; ++keep) {
+        char root[NK_MAX_PATH], journal[NK_MAX_PATH], receipt[NK_MAX_PATH], path[NK_MAX_PATH];
+        char target[NK_MAX_PATH], relative[NK_MAX_PATH];
+        NkMemstickPaths paths;
+        NkMemstickLayout layout;
+        NkMemstickPlanUnit offer, again;
+        memstick_fixture_path(root, base, keep ? "ms-done-keep" : "ms-done");
+        assert(nk_memstick_layout_paths(root, &paths));
+        memstick_bring_test_write(root, slot, "A-SAVE", "OLD1", "META");
+        memstick_bring_test_write(root, slot, "B-NEXT", "NEXT", "META");
+        memstick_bring_test_write(root, NK_MEMSTICK_STICK_NAME, keep ? "A-SAVE" : "OTHER", "LIVE",
+                                  "MLIV");
+        assert(nk_memstick_layout_init(&layout, NK_MEMSTICK_STATE_READY, "test"));
+        assert(nk_memstick_layout_write(root, &layout, NULL, 0u) == NK_MEMSTICK_LAYOUT_OK);
+        nk_memstick_layout_free(&layout);
+        assert(nk_memstick_savedata_bring_in_offer(root, slot, &offer) ==
+               NK_MEMSTICK_COLLISION_COPIED);
+        assert(!strcmp(offer.name, "A-SAVE") &&
+               offer.decision == (keep ? NK_MEMSTICK_PLAN_KEEP : NK_MEMSTICK_PLAN_STAGE));
+
+        /* A folder in the lock file's place: the reason a start gives, and nothing is written. */
+        assert(nk_platform_path_missing(paths.lock) && nk_platform_mkdir_p(paths.lock));
+        assert(!strcmp(nk_memstick_bring_in_result_code(
+                           nk_memstick_savedata_bring_in(root, slot, &offer)),
+                       "SAVES_LAYOUT_IO"));
+        assert(nk_platform_path_missing(paths.migration));
+        assert(nk_platform_remove_tree(paths.lock, NULL));
+
+        size_t deepest;
+        if (!memstick_bring_in_fits(&paths, slot, "A-SAVE", "PARAM.SFO", keep != 0, &deepest)) {
+            memstick_bring_in_skip_leg("ms-done", root, slot, &paths, &offer, deepest);
+            continue;
+        }
+        assert(nk_memstick_savedata_bring_in(root, slot, &offer) == NK_MEMSTICK_COLLISION_COPIED);
+        BringInReceipts found = {0};
+        memstick_fixture_path(journal, paths.migration, "bring-in/test00007");
+        assert(nk_platform_list_dir(journal, memstick_bring_test_receipt, &found) &&
+               found.count == 1u);
+        memstick_fixture_path(receipt, journal, found.first);
+        char *completed = read_text_file(receipt);
+        assert(completed && nk_remove_utf8(receipt) == 0);
+        memstick_fixture_path(path, root, "TEST00007/PSP/SAVEDATA/A-SAVE");
+        assert(nk_platform_remove_tree(path, NULL));
+        if (keep) {
+            int length = snprintf(relative, sizeof(relative),
+                                  "TEST00007/Bring In/%.64s/PSP/SAVEDATA/A-SAVE/DATA.BIN",
+                                  found.first);
+            assert(length > 0 && (size_t)length < sizeof(relative));
+            memstick_fixture_path(target, paths.kept_copies, relative);
+        } else {
+            memstick_fixture_path(target, paths.stick, "PSP/SAVEDATA/A-SAVE/DATA.BIN");
+        }
+        assert_file_text(target, "OLD1");
+
+        /* Not the recorded bytes: refused, with no receipt and the file as it is. */
+        write_file_utf8(target, "ELSE");
+        assert(nk_memstick_savedata_bring_in(root, slot, &offer) != NK_MEMSTICK_COLLISION_COPIED);
+        assert(nk_platform_path_missing(receipt));
+        assert_file_text(target, "ELSE");
+        write_file_utf8(target, "OLD1");
+
+        assert(nk_memstick_savedata_bring_in_offer(root, slot, &again) ==
+               NK_MEMSTICK_COLLISION_COPIED);
+        assert(!strcmp(again.name, "A-SAVE") && again.decision == offer.decision);
+        assert(nk_memstick_savedata_bring_in(root, slot, &again) == NK_MEMSTICK_COLLISION_COPIED);
+        assert_file_text(receipt, completed);
+        free(completed);
+        assert_file_text(target, "OLD1");
+        /* The game's next save is no longer held up. */
+        assert(nk_memstick_savedata_bring_in_offer(root, slot, &again) ==
+               NK_MEMSTICK_COLLISION_COPIED);
+        assert(!strcmp(again.name, "B-NEXT"));
+        assert(nk_memstick_savedata_bring_in(root, slot, &again) == NK_MEMSTICK_COLLISION_COPIED);
+    }
+}
+
 /* Bring In (#3097) reads the frozen plan of the first move. A whole-stick plan orders its rows
    by parent before name, so the loose file here sorts after the save it follows by name. */
 static void test_memstick_bring_in_after_full_move(const char *base) {
@@ -6413,6 +6495,78 @@ static void test_memstick_changed_after_move(const char *base) {
     assert(memstick_changed_status(saves, slot, kept_record) == NK_MEMSTICK_SOURCE_MOVED);
     assert(!strcmp(kept_record, record_name));
     assert(memstick_changed_find(saves, &entry, &current) == 0u && current);
+}
+
+/* #5946: a game first played in an older Nakagawa after the move. Its old folder is in no plan and
+   not in the layout record, and is found all the same: beside a moved folder, and on a stick whose
+   move had no folder to copy. */
+static void test_memstick_changed_new_folder(const char *base) {
+    puts("[LAUNCH_TEST] An old folder made after the move is found like one that was moved");
+    const uint32_t moved = 1765000000u, before = 1764000000u, later = 1765800000u;
+    for (int with_old = 0; with_old < 2; ++with_old) {
+        char saves[NK_MAX_PATH], path[NK_MAX_PATH], file[NK_MAX_PATH], error[512];
+        memstick_fixture_path(saves, base, with_old ? "ms-new-folder" : "ms-new-only");
+        assert(nk_platform_mkdir_p(saves));
+        if (with_old) memstick_bring_test_write(saves, "TEST02201", "OLD00001", "moved", "PSF");
+        NkMemstickPaths paths;
+        NkFileLock lock;
+        NkMemstickSavePlan plan;
+        assert(nk_memstick_layout_paths(saves, &paths));
+        assert(nk_platform_file_lock_acquire(&lock, paths.lock, 0u));
+        assert(nk_memstick_plan_stock_legacy(saves, NULL, 0u, NULL, 0u, &plan));
+        assert(nk_memstick_prepare_shared(saves, &plan, "test", error, sizeof(error)) ==
+               NK_MEMSTICK_SHARED_READY);
+        nk_memstick_save_plan_free(&plan);
+        nk_platform_file_lock_release(&lock);
+        /* The move's time for a folder it never saw. */
+        memstick_fixture_path(path, paths.migration, "psp-savedata/promotion.json");
+        char *marker = read_text_file(path);
+        assert(marker);
+        memstick_write_aged_file(path, marker, moved);
+        free(marker);
+        char *layout_before = read_text_file(paths.record);
+        assert(layout_before);
+
+        NkMemstickChangedSource entry;
+        bool current = false;
+        assert(memstick_changed_find(saves, &entry, &current) == 0u && current);
+        /* No old folder of a game: another name, and a file with a game's name. */
+        memstick_bring_test_write(saves, "My backup", "NEW00001", "a copy", "PSF");
+        memstick_fixture_path(file, saves, "TEST02203");
+        write_file_utf8(file, "not a folder");
+        /* A save from before the move was not made after it (Bring In still offers it). */
+        memstick_fixture_path(path, saves, "TEST02202/PSP/SAVEDATA/COPIED01");
+        assert(nk_platform_mkdir_p(path));
+        memstick_fixture_path(file, path, "DATA.BIN");
+        memstick_write_aged_file(file, "restored copy", before);
+        assert(memstick_changed_find(saves, &entry, &current) == 0u && current);
+
+        memstick_fixture_path(path, saves, "TEST02202/PSP/SAVEDATA/ANEW0001");
+        assert(nk_platform_mkdir_p(path));
+        memstick_fixture_path(file, path, "DATA.BIN");
+        memstick_write_aged_file(file, "new game's save", later);
+        assert(memstick_changed_find(saves, &entry, &current) == 1u && current);
+        assert(!strcmp(entry.slot, "TEST02202") && !strcmp(entry.name, "ANEW0001") &&
+               entry.saved_at == (int64_t)later && entry.count == 1u);
+        /* The record lists only what the move saw, so there is nothing to mark. */
+        memstick_changed_mark(saves, &paths);
+        assert_file_text(paths.record, layout_before);
+        free(layout_before);
+        assert_file_text(file, "new game's save");
+
+        NkMemstickPlanUnit offer;
+        assert(nk_memstick_savedata_bring_in_offer(saves, "TEST02202", &offer) ==
+               NK_MEMSTICK_COLLISION_COPIED);
+        assert(!strcmp(offer.name, "ANEW0001") && offer.decision == NK_MEMSTICK_PLAN_STAGE);
+        size_t deepest;
+        if (!memstick_bring_in_fits(&paths, "TEST02202", offer.name, "DATA.BIN", false, &deepest)) {
+            memstick_bring_in_skip_leg("ms-new-folder", saves, "TEST02202", &paths, &offer, deepest);
+            continue;
+        }
+        assert(nk_memstick_savedata_bring_in(saves, "TEST02202", &offer) ==
+               NK_MEMSTICK_COLLISION_COPIED);
+        assert(memstick_changed_find(saves, &entry, &current) == 0u && current);
+    }
 }
 
 /* A claims record's text with `count` generated entries in one list (#2744). */
@@ -7901,6 +8055,55 @@ static void test_memstick_set_aside_unfinished_move(const char *base) {
     nk_platform_file_lock_release(&lock);
 }
 
+/* #5946: three old folders with one save. Two hold the same version and lose to the third: both
+   are told, and the one copy kept for them is named for each. A folder whose version is the one on
+   the stick is not. */
+static void test_memstick_kept_copy_for_two_folders(const char *base) {
+    puts("[LAUNCH_TEST] Two old folders with one losing version are both told of its kept copy");
+    static const struct { const char *slot, *text; uint32_t time; } old[] = {
+        {"TEST06101", "losing copy", 1700000000u}, {"TEST06102", "winning copy", 1700005000u},
+        {"TEST06103", "losing copy", 1700001000u}, {"TEST06104", "winning copy", 1700000500u}};
+    char saves[NK_MAX_PATH], path[NK_MAX_PATH], file[NK_MAX_PATH], error[512];
+    memstick_fixture_path(saves, base, "ms-kept-twice");
+    for (size_t i = 0u; i < sizeof(old) / sizeof(old[0]); ++i) {
+        char relative[96];
+        snprintf(relative, sizeof(relative), "%s/PSP/SAVEDATA/COMMON01", old[i].slot);
+        memstick_fixture_path(path, saves, relative);
+        assert(nk_platform_mkdir_p(path));
+        memstick_fixture_path(file, path, "DATA.BIN");
+        memstick_write_aged_file(file, old[i].text, old[i].time);
+    }
+    NkMemstickPaths paths;
+    NkFileLock lock;
+    NkMemstickSavePlan plan;
+    assert(nk_memstick_layout_paths(saves, &paths));
+    assert(nk_platform_file_lock_acquire(&lock, paths.lock, 0u));
+    assert(nk_memstick_plan_stock_legacy(saves, NULL, 0u, NULL, 0u, &plan));
+    assert(nk_memstick_prepare_shared(saves, &plan, "test", error, sizeof(error)) ==
+           NK_MEMSTICK_SHARED_READY);
+    nk_memstick_save_plan_free(&plan);
+    nk_platform_file_lock_release(&lock);
+    memstick_fixture_path(file, paths.stick, "PSP/SAVEDATA/COMMON01/DATA.BIN");
+    assert_file_text(file, "winning copy");
+
+    NkMemstickKeptCopy *kept = NULL;
+    size_t count = 0u;
+    assert(nk_memstick_first_move_kept(saves, &kept, &count) == NK_MEMSTICK_COLLISION_COPIED);
+    assert(count == 2u);
+    /* The newer of the two equal copies is the one that was kept. */
+    assert(!strcmp(kept[0].kept_slot, "TEST06103") && !strcmp(kept[1].kept_slot, "TEST06101"));
+    for (size_t i = 0u; i < count; ++i) {
+        assert(!strcmp(kept[i].path, "PSP/SAVEDATA/COMMON01") &&
+               !strcmp(kept[i].stick_slot, "TEST06102") &&
+               !strcmp(kept[i].store_slot, "TEST06103"));
+    }
+    free(kept);
+    memstick_fixture_path(file, paths.kept_copies, "TEST06103/PSP/SAVEDATA/COMMON01/DATA.BIN");
+    assert_file_text(file, "losing copy");
+    memstick_fixture_path(path, paths.kept_copies, "TEST06101");
+    assert(nk_platform_path_missing(path));
+}
+
 /* UTF-8 spellings of the superscript digits 1, 2, 3 and of an acute accent, kept out of
  * the path literals so each literal reads as a path. */
 #define UTF8_SUP1 "\xC2\xB9"
@@ -8811,6 +9014,7 @@ int main(int argc, char **argv) {
     test_memstick_copies_keep_the_date(base);
     test_memstick_bring_in(base);
     test_memstick_bring_in_supersedes_unpublished(base);
+    test_memstick_bring_in_finishes_without_its_source(base);
     test_memstick_bring_in_names_a_too_long_path(base);
     test_memstick_bring_in_damaged_journal_is_not_a_long_path(base);
     test_memstick_bring_in_checks_nested_folders(base);
@@ -8818,6 +9022,7 @@ int main(int argc, char **argv) {
     test_memstick_loose_occupant_blocks_resume(base);
     test_memstick_bring_in_after_full_move(base);
     test_memstick_changed_after_move(base);
+    test_memstick_changed_new_folder(base);
     test_memstick_leave_out_by_choice(base);
     test_memstick_claims_record(base);
     test_memstick_ownership(base);
@@ -8826,6 +9031,7 @@ int main(int argc, char **argv) {
     test_memstick_promotion_verifies_the_whole_stick(base);
     test_memstick_first_move_names_a_stale_plan(base);
     test_memstick_set_aside_unfinished_move(base);
+    test_memstick_kept_copy_for_two_folders(base);
     test_memstick_stock_plan_source_limit(base);
 #if !defined(_WIN32) && !defined(_WIN64)
     test_memstick_stock_discovery_reports_a_linked_slot(base);

@@ -9132,13 +9132,15 @@ static void player_app_set_kept_copies_notice(PlayerApp *app, const NkLaunchSess
         line += span + (line[span] ? 1u : 0u);
         char *stick = strchr(row, '\t');
         char *kept = stick ? strchr(stick + 1, '\t') : NULL;
-        if (!kept) break;
+        char *store = kept ? strchr(kept + 1, '\t') : NULL;
+        if (!store) break;
         *stick++ = '\0';
         *kept++ = '\0';
+        *store++ = '\0';
         size_t used = strlen(notice);
         char text[sizeof(app->kept_copies_notice)];
         int n = snprintf(text, sizeof(text), NK_UI_STR(STICK_KEPT_NOTICE_LINE_FORMAT), row, stick,
-                         kept, kept, row);
+                         kept, store, row);
         if (n < 0 || (size_t)n + 1u >= size - used) break;
         snprintf(notice + used, size - used, " %s", text);
         ++shown;
@@ -9151,8 +9153,8 @@ static void player_app_set_kept_copies_notice(PlayerApp *app, const NkLaunchSess
         if (strlen(more) + 1u < size - used) snprintf(notice + used, size - used, " %s", more);
     }
     app->kept_copies_notice_visible = app->active_view == VIEW_LIBRARY;
-    printf("[PLAYER] STICK_KEPT_COPIES: %lu saves of the first move are kept beside the shared "
-           "Memory Stick\n", (unsigned long)session->stick_kept_count);
+    printf("[PLAYER] STICK_KEPT_COPIES: %lu saves of the old folders are not on the shared Memory "
+           "Stick; their versions are in Kept copies\n", (unsigned long)session->stick_kept_count);
 }
 
 static bool player_launch_code_is(const char *reason, const char *code) {
@@ -14535,7 +14537,7 @@ size_t player_app_list_kept_copies(const PlayerApp *app, int game_index,
             !player_kept_slot_is(kept[i].kept_slot, game->title_id)) continue;
         char relative[NK_MAX_PATH], path[NK_MAX_PATH * 2];
         int n = snprintf(relative, sizeof(relative), "%s/%s/%s", NK_MEMSTICK_KEPT_COPIES_NAME,
-                         kept[i].kept_slot, kept[i].path);
+                         kept[i].store_slot, kept[i].path);
         if (n < 0 || (size_t)n >= sizeof(relative)) continue;
         snprintf(path, sizeof(path), "%s%c%s", saves, sep, relative);
         for (char *at = path + strlen(saves) + 1u; *at; ++at) {
