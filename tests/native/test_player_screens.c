@@ -525,6 +525,8 @@ static bool g_online_play_picker_off = false;
 /* Show news (#5061): a build with no news transport, and one where Show news is stored On. */
 static bool g_news_unavailable = false;
 static bool g_news_stored_on = false;
+static bool g_cover_art_unavailable = false;
+static bool g_cover_art_stored_on = false;
 
 /* The check rows player_state.c gives a disc, in its words (#1302). */
 static const PlayerUiCheckRow k_disc_rows_ready[] = {
@@ -853,7 +855,8 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
     settings.discord_presence = which == FLOW_SETTINGS_ONLINE_DISCORD_ON;
     settings.news_available = !g_news_unavailable;
     settings.online_news = g_news_stored_on;
-    settings.download_cover_art = false;
+    settings.cover_art_available = !g_cover_art_unavailable;
+    settings.download_cover_art = g_cover_art_stored_on;
     settings.cheats = false;
     settings.shared_cache_size = g_storage_measuring ? NK_UI_STR(SETTINGS_MEASURING) : "42.5 MB";
     settings.tools_size = g_storage_measuring ? NK_UI_STR(SETTINGS_MEASURING) : "12.3 GB";
@@ -6077,6 +6080,7 @@ static void test_settings_pages(void) {
             six.online_play = true;
             six.online_play_row_value = "On (socom.cc)";
             six.download_cover_art = true;
+            six.cover_art_available = true;
             six.online_news = true;
             six.news_available = true;
             six.logical_width = 1280.0f;
@@ -11841,6 +11845,7 @@ static void test_online_page_on_state_and_lead(void) {
         (void)snprintf(value, sizeof value, "On (%s)", model.online_play_server);
         model.online_play_row_value = value;
         model.download_cover_art = true;
+        model.cover_art_available = true;
         model.achievements_available = true;
         model.achievements_enabled = long_host;
         model.logical_width = 1280.0f;
@@ -12408,6 +12413,76 @@ static void test_news_card(void) {
               "the stored-On Show news row can be turned off");
         g_news_stored_on = false;
         g_news_unavailable = false;
+    }
+}
+
+/* #5663: Download cover art is offered only by a build that can download covers. Stored On in one
+   that can't, the row stays so it can be turned off, and says so instead of naming the host. */
+static void test_cover_art_row_asks_the_transport(void) {
+    static char dump[262144];
+    static const struct { int w; int h; } sizes[] = {{640, 480}, {800, 480}, {960, 540}, {1280, 720}};
+    static const int text_sizes[] = {100, 125, 150};
+    /* The button, and the sentence's two ends: it may wrap between them. */
+    static const char *const stored_on[] = {"DOWNLOAD COVER ART: ON", "This version can't",
+                                            "art."};
+    static const FlowCase pages[] = {FLOW_SETTINGS_ONLINE, FLOW_SETTINGS_ONLINE_DEVICE};
+    const int saved = g_flow_text_size_pct;
+    for (size_t p = 0u; p < sizeof(pages) / sizeof(pages[0]); ++p) {
+        /* The transport decides, never the platform: with one, both pages offer the row. */
+        for (int stored = 0; stored < 2; ++stored) {
+            g_cover_art_stored_on = stored != 0;
+            CHECK(dump_flow_case(pages[p], dump, sizeof(dump)) &&
+                      strstr(dump, stored ? "\"DOWNLOAD COVER ART: ON\""
+                                          : "\"DOWNLOAD COVER ART: OFF\"") != NULL &&
+                      strstr(dump, "thumbnails.libretro.com") != NULL &&
+                      !dump_says(dump, NK_UI_STR(SETTINGS_COVER_ART_STORED_ON)),
+                  "a build that can download covers offers the switch and names its host");
+        }
+        g_cover_art_unavailable = true;
+        g_cover_art_stored_on = false;
+        CHECK(dump_flow_case(pages[p], dump, sizeof(dump)) &&
+                  strstr(dump, "DOWNLOAD COVER ART") == NULL &&
+                  strstr(dump, "thumbnails.libretro.com") == NULL &&
+                  activate_flow_button(PLAYER_UI_ID_SETTINGS_COVER_ART, pages[p]).kind ==
+                      PLAYER_UI_ACTION_NONE,
+              "a build with no transport hides Download cover art while it is Off");
+        g_cover_art_stored_on = true;
+        CHECK(dump_flow_case(pages[p], dump, sizeof(dump)) &&
+                  strstr(dump, "\"DOWNLOAD COVER ART: ON\"") != NULL &&
+                  dump_says(dump, NK_UI_STR(SETTINGS_COVER_ART_STORED_ON)) &&
+                  strstr(dump, "thumbnails.libretro.com") == NULL &&
+                  settings_op_is(activate_flow_button(PLAYER_UI_ID_SETTINGS_COVER_ART, pages[p]),
+                                 PLAYER_UI_SETTINGS_TOGGLE_COVER_ART),
+              "stored On in a build with no transport, the row stays, says so and can be turned off");
+        for (size_t t = 0u; t < sizeof(text_sizes) / sizeof(text_sizes[0]); ++t) {
+            g_flow_text_size_pct = text_sizes[t];
+            for (size_t z = 0u; z < sizeof(sizes) / sizeof(sizes[0]); ++z) {
+                char message[128];
+                (void)snprintf(message, sizeof(message),
+                               "the stored-On cover art row is drawn whole at %d x %d, %d%% text",
+                               sizes[z].w, sizes[z].h, text_sizes[t]);
+                CHECK(flow_case_lines_drawn_whole(pages[p], sizes[z].w, sizes[z].h,
+                                                  ONLINE_ROWS_TEST_BOX, stored_on, 3u), message);
+            }
+        }
+        g_flow_text_size_pct = saved;
+        g_cover_art_stored_on = false;
+        g_cover_art_unavailable = false;
+    }
+    {
+        NkUi *ui = NULL;
+        g_cover_art_unavailable = true;
+        (void)flow_case_layout(FLOW_SETTINGS_ONLINE, 1280, 800, &ui);
+        for (int step = 0; ui != NULL && step < 5; ++step) {
+            push_nav(ui, NK_UI_DIR_DOWN);
+            nk_ui_begin(ui, 0.0);
+            (void)draw_flow_case(ui, FLOW_SETTINGS_ONLINE);
+            (void)nk_ui_end(ui);
+        }
+        CHECK(ui != NULL && nk_ui_focused(ui) == PLAYER_UI_ID_SETTINGS_NEWS,
+              "Down from Local play goes to Show news when Download cover art is hidden");
+        if (ui != NULL) nk_ui_destroy(ui);
+        g_cover_art_unavailable = false;
     }
 }
 
@@ -22151,6 +22226,7 @@ int main(int argc, char **argv) {
     test_game_page_text_is_never_cut();
     test_online_play_text_is_never_cut();
     test_news_card();
+    test_cover_art_row_asks_the_transport();
     test_build_cache_moved_tools_folder_is_whole();
     test_online_play_picker_rows();
     test_online_play_picker_cut_row_click();

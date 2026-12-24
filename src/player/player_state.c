@@ -15309,7 +15309,7 @@ void player_app_refresh_cover_art_cache(PlayerApp *app) {
     nk_cover_art_format_size(0u, app->cover_art_cache_size_label,
                              sizeof(app->cover_art_cache_size_label));
     snprintf(app->settings_result, sizeof(app->settings_result), "%s",
-             app->settings.download_cover_art
+             app->settings.download_cover_art && app->cover_art_available
                  ? "Cover art cache cleared. Covers for every verified disc download again now."
                  : "Cover art cache cleared.");
     player_dev_log_add(app, "settings", "cover art cache cleared");

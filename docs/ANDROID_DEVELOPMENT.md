@@ -1333,7 +1333,8 @@ permission is not asked again. An Online play relay on a home-network address is
 asks only at Local play's **TURN ON**.
 
 Nothing else uses the network on Android: the update check, news, cover art and the cheat database have no HTTPS client
-there yet. The update check's install permission (`REQUEST_INSTALL_PACKAGES`, asked for only when the player presses
+there yet, so Settings offers **Download cover art** and **Show news** only while one is stored On, to turn it off.
+The update check's install permission (`REQUEST_INSTALL_PACKAGES`, asked for only when the player presses
 Install) is part of [#5102](https://github.com/Jstar269/nakagawa-recomp/issues/5102). Network state, vibration and
 Wi-Fi multicast, which #5103 also names, are not declared: nothing uses them yet.
 

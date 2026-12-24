@@ -857,6 +857,7 @@ NkUiTextBackend nk_ui_text_fixed(void);
 #define NK_UI_EN_SETTINGS_CONTROLS "Controls"
 #define NK_UI_EN_SETTINGS_COVER_ART_CACHE_SIZE_FORMAT "Cover art cache: %s"
 #define NK_UI_EN_SETTINGS_COVER_ART_EXPLANATION "Downloads box art from thumbnails.libretro.com for discs in Redump's list. Others keep disc art."
+#define NK_UI_EN_SETTINGS_COVER_ART_STORED_ON "This version can't download cover art."
 #define NK_UI_EN_SETTINGS_CREATE_AGAIN "Create again"
 #define NK_UI_EN_SETTINGS_CREATE_THE_REPORT "Create the report"
 #define NK_UI_EN_SETTINGS_CURRENT "Current"

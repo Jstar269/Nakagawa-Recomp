@@ -2354,6 +2354,11 @@ class TestNetworkEgressAllowlist(unittest.TestCase):
         off = tick.index("if (!app->settings.download_cover_art) {")
         self.assertIn("        return;\n    }\n", tick[off:tick.index("\n    }\n", off) + 7])
         self.assertLess(off, tick.index("batch->transport = player_ui_test_cover_art_transport();"))
+        # A build with no transport settles each uncached disc before any batch or worker (#5663).
+        gate = tick.index("if (!app->cover_art_available) {")
+        self.assertIn("app->cover_art_state[g] = PLAYER_COVER_UNAVAILABLE;\n            continue;",
+                      tick[gate:tick.index("}", gate)])
+        self.assertLess(gate, tick.index("batch = (PlayerCoverArtJob *)calloc("))
         # The server list: Online play is off by default, and its consent comes before the
         # one thread that downloads the list.
         self.assertIn("settings->online_play = false;", pstate)
@@ -2605,15 +2610,19 @@ class TestNetworkEgressAllowlist(unittest.TestCase):
                       "    return player_ach_test_request;\n}", ui_test)
         self.assertRegex(ui_test, r"\nstatic bool player_ach_test_request\(void \*options, "
                                   r"const char \*url, const char \*allowed_hosts,")
-        # The second package_builder_native_transport() only asks whether this build can fetch
-        # the news at all (#5061): it sends nothing.
+        # The other package_builder_native_transport() uses only ask, once each, whether this
+        # build can fetch the news (#5061) and covers (#5663) at all: they send nothing.
         self.assertCountEqual(uses, ["package_builder_native_transport_request",
                                      "package_builder_native_transport_request",
                                      "package_builder_native_transport_get_following",
                                      "package_builder_native_transport",
+                                     "package_builder_native_transport",
                                      "package_builder_native_transport"])
         self.assertIn("run->app.news_available = player_ui_test_news_transport() != NULL ||\n"
                       "                              package_builder_native_transport() != NULL;",
+                      source)
+        self.assertIn("run->app.cover_art_available = player_ui_test_cover_art_transport() != NULL ||\n"
+                      "                                   package_builder_native_transport() != NULL;",
                       source)
         self.assertEqual(len(calls), 1)
         # Every request names this player in the form RetroAchievements documents, made once by

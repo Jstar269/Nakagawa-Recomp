@@ -38902,6 +38902,7 @@ int main(int argc, char **argv) {
                only after Refresh forgets it. */
             assert(nk_cover_art_misses_add(&s_app2->cover_art_misses,
                                            "1111111111111111111111111111111111111111"));
+            s_app2->cover_art_available = true;
             player_app_refresh_cover_art_cache(s_app2);
             assert(nk_cover_art_cache_size(data_root, &bytes) && bytes == 0u);
             assert(strcmp(s_app2->cover_art_cache_size_label, "0 KB") == 0);
@@ -38950,6 +38951,11 @@ int main(int argc, char **argv) {
                 printf("[PLAYER_STATE_TEST] a failed cover art clear asks for a new size SKIP (root)\n");
             }
             assert(nk_cover_art_cache_size(data_root, &bytes) && bytes == 0u);
+            /* #5663: On in a build that can't download covers, the note promises no download. */
+            s_app2->cover_art_available = false;
+            assert(s_app2->settings.download_cover_art);
+            player_app_refresh_cover_art_cache(s_app2);
+            assert(strcmp(s_app2->settings_result, "Cover art cache cleared.") == 0);
         }
 
         /* Both opt-in network settings (#1139 and #2632) persist and default to off

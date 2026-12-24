@@ -5405,6 +5405,11 @@ static void player_cover_art_tick(PlayerApp *app, PlayerCoverArt *cover_art) {
             app->cover_art_state[g] = PLAYER_COVER_CACHED;
             continue;
         }
+        if (!app->cover_art_available) {
+            /* A build with no transport makes no request and starts no worker (#5663). */
+            app->cover_art_state[g] = PLAYER_COVER_UNAVAILABLE;
+            continue;
+        }
         if (!batch) {
             batch = (PlayerCoverArtJob *)calloc(1u, sizeof(*batch));
             if (!batch) return;
@@ -8093,6 +8098,8 @@ static void player_run_init(PlayerRun *run) {
     player_app_init(&run->app);
     run->app.news_available = player_ui_test_news_transport() != NULL ||
                               package_builder_native_transport() != NULL;
+    run->app.cover_art_available = player_ui_test_cover_art_transport() != NULL ||
+                                   package_builder_native_transport() != NULL;
     snprintf(run->app.player_version, sizeof(run->app.player_version), "%s", NK_PLAYER_VERSION);
     player_note_data_layout(&run->app);
     const char *executable_directory = SDL_GetBasePath();

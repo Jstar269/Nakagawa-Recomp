@@ -3114,11 +3114,14 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                 NK_UI_STR(SETTINGS_SHOW_NEWS_SENTENCE) "\n" NK_UI_STR(SETTINGS_SHOW_NEWS_DETAILS);
             const char *news_sentence = model->news_available
                 ? k_news_sentence : NK_UI_STR(SETTINGS_SHOW_NEWS_STORED_ON);
+            /* Download cover art, offered as Show news is (#5663). */
+            bool cover_art_row = model->cover_art_available || model->download_cover_art;
+            const char *cover_art_sentence = model->cover_art_available
+                ? NK_UI_STR(SETTINGS_COVER_ART_EXPLANATION)
+                : NK_UI_STR(SETTINGS_COVER_ART_STORED_ON);
             /* One button column for every row the page shows, so a sentence of any of them
                that would be cut makes them all stack. The Nickname button's value is clamped
                to half the column, so only its name counts for the column's width. */
-            static const char k_cover_art_sentence[] =
-                NK_UI_STR(SETTINGS_COVER_ART_EXPLANATION);
             /* Cheats (#2639): the user's own CWCheat file; the game marks a run that applies one. */
             static const char k_cheats_sentence[] =
                 NK_UI_STR(SETTINGS_CHEATS_EXPLANATION);
@@ -3141,9 +3144,11 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                                             online_play_sentence};
             rows[row_count++] = (WizardRow){NK_UI_STR(SETTINGS_LOCAL_PLAY),
                                             settings_on_off(model->local_play), local_play_sentence};
-            rows[row_count++] = (WizardRow){NK_UI_STR(SETTINGS_DOWNLOAD_COVER_ART),
-                                            settings_on_off(model->download_cover_art),
-                                            k_cover_art_sentence};
+            if (cover_art_row) {
+                rows[row_count++] = (WizardRow){NK_UI_STR(SETTINGS_DOWNLOAD_COVER_ART),
+                                                settings_on_off(model->download_cover_art),
+                                                cover_art_sentence};
+            }
             if (news_row) {
                 rows[row_count++] = (WizardRow){NK_UI_STR(SETTINGS_SHOW_NEWS),
                                                 settings_on_off(model->online_news), ""};
@@ -3185,7 +3190,7 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
             nav.order[nav.count++] = PLAYER_UI_ID_SETTINGS_NICKNAME;
             nav.order[nav.count++] = PLAYER_UI_ID_SETTINGS_ONLINE_PLAY;
             nav.order[nav.count++] = PLAYER_UI_ID_SETTINGS_LOCAL_PLAY_TOGGLE;
-            nav.order[nav.count++] = PLAYER_UI_ID_SETTINGS_COVER_ART;
+            if (cover_art_row) nav.order[nav.count++] = PLAYER_UI_ID_SETTINGS_COVER_ART;
             if (news_row) nav.order[nav.count++] = PLAYER_UI_ID_SETTINGS_NEWS;
             nav.order[nav.count++] = PLAYER_UI_ID_SETTINGS_CHEATS;
             if (model->achievements_available || model->achievements_enabled) {
@@ -3236,8 +3241,9 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                 *result = settings_op(PLAYER_UI_SETTINGS_TOGGLE_LOCAL_PLAY);
             }
             column.down = settings_online_down(&nav, PLAYER_UI_ID_SETTINGS_COVER_ART);
-            if (scr_wizard_switch(ui, PLAYER_UI_ID_SETTINGS_COVER_ART, SET_ID_TEXT + 0xB8u,
-                                  NK_UI_STR(SETTINGS_DOWNLOAD_COVER_ART), k_cover_art_sentence,
+            if (cover_art_row &&
+                scr_wizard_switch(ui, PLAYER_UI_ID_SETTINGS_COVER_ART, SET_ID_TEXT + 0xB8u,
+                                  NK_UI_STR(SETTINGS_DOWNLOAD_COVER_ART), cover_art_sentence,
                                   model->download_cover_art, inner - 32.0f, &column)) {
                 *result = settings_op(PLAYER_UI_SETTINGS_TOGGLE_COVER_ART);
             }

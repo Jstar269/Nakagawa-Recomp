@@ -1036,6 +1036,9 @@ typedef struct {
     /* Opt-in cover art (#2632): off by default, plus formatted cache size shown
        under Settings > Build tools and cache. */
     bool download_cover_art;
+    /* The build can download covers (#5663); without it the row shows only while stored On, so it
+       can be turned off, as Show news does. */
+    bool cover_art_available;
     const char *shared_cache_size;
     const char *tools_size;
     const char *cover_art_cache_size;
