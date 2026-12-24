@@ -17509,6 +17509,7 @@ static void test_saves_dialog(void) {
     saves.has_saves = false;
     nk_ui_begin(ui, 0.0);
     (void)player_ui_screen_saves(ui, &saves);
+    (void)end_frame(ui);
     (void)dump_frame(ui, dump, sizeof(dump));
     CHECK(!dump_says(dump, NK_UI_EN_REMOVE_SAVES_EMPTY),
           "a problem reading the saves does not claim that there are none");
