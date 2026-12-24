@@ -52,6 +52,9 @@ CAPTION_HARNESS = r'''
 #include "recomp.h"
 #include <string.h>
 static int fails;
+#define MONSTER_HUNTER \
+    "\xe3\x83\xa2\xe3\x83\xb3\xe3\x82\xb9\xe3\x82\xbf\xe3\x83\xbc\xe3\x83\x8f\xe3\x83\xb3" \
+    "\xe3\x82\xbf\xe3\x83\xbc\xe3\x83\x9d\xe3\x83\xbc\xe3\x82\xbf\xe3\x83\x96\xe3\x83\xab"
 #define EXPECT(raw, want) do { char o[SR_WINDOW_TITLE_CAP]; sr_window_title_format(raw, o, sizeof o); \
     if (strcmp(o, want)) { printf("FAIL %s -> [%s]\n", #raw, o); fails++; } } while (0)
 int main(void) {
@@ -62,6 +65,12 @@ int main(void) {
     EXPECT("\x01\x1b[31m\x7f", "Nakagawa Recomp - [31m");
     EXPECT("  A \n\t B  ", "Nakagawa Recomp - A B");
     EXPECT("caf\xc3\xa9 \xe3\x82\xb2\xe3\x83\xbc\xe3\x83\xa0", "Nakagawa Recomp - caf\xc3\xa9 \xe3\x82\xb2\xe3\x83\xbc\xe3\x83\xa0");
+    /* #5636: the two titles the report names, whole */
+    EXPECT("Ast\xc3\xa9rix & Ob\xc3\xa9lix XXL 2", "Nakagawa Recomp - Ast\xc3\xa9rix & Ob\xc3\xa9lix XXL 2");
+    EXPECT(MONSTER_HUNTER " 3rd", "Nakagawa Recomp - " MONSTER_HUNTER " 3rd");
+    EXPECT("Ast\xc3", "Nakagawa Recomp - Ast");               /* cut in the middle of a letter */
+    EXPECT("Ast\xc3 2", "Nakagawa Recomp - Ast 2");
+    EXPECT("\xe3\x83\xa2\xe3\x83", "Nakagawa Recomp - \xe3\x83\xa2");
     EXPECT("bad\xff\xfe" "ok", "Nakagawa Recomp - badok");
     EXPECT("a\xc0\xaf" "b", "Nakagawa Recomp - ab");           /* overlong */
     EXPECT("a\xed\xa0\x80" "b", "Nakagawa Recomp - ab");       /* surrogate */
@@ -845,8 +854,18 @@ class TestHleFontSpecTable(unittest.TestCase):
             self.assertEqual(r.returncode, 0, r.stdout)
 
     def test_window_caption_wiring(self):
-        driver = (ROOT / "src" / "rt" / "driver.c").read_text(encoding="utf-8")
-        self.assertIn('getenv("SR_GAME_TITLE")', driver)
+        """The launcher hands the title over as Unicode. The narrow getenv would give the PC's code
+        page on Windows, whose bytes the sanitiser drops, so every reader takes the UTF-8 value (#5636)."""
+        narrow = re.compile(r'(?<!\w)(?:secure_)?getenv\s*\(\s*"SR_GAME_TITLE"')
+        readers = []
+        for path in sorted((ROOT / "src").rglob("*")):
+            if path.suffix not in (".c", ".h", ".inc", ".cpp"):
+                continue
+            source = path.read_text(encoding="utf-8")
+            self.assertIsNone(narrow.search(source), f"{path.name} reads SR_GAME_TITLE in the code page")
+            if 'sr_utf8_env_alloc(L"SR_GAME_TITLE"' in source:
+                readers.append(path.name)
+        self.assertEqual(readers, ["driver.c", "gui.c"])
         launch = (ROOT / "src" / "core" / "nk_launch.c").read_text(encoding="utf-8")
         self.assertIn('"SR_GAME_TITLE=%s", session->game_title', launch)
         self.assertIn('"%s", game->title_name', launch)

@@ -378,6 +378,13 @@ int sr_host_data_prepare(void) {{
     return 4; /* SR_DATA_STATE_DISABLED */
 }}
 size_t sr_host_data_entry_count(void) {{ return 0; }}
+/* The launcher's game title (hle.c reads it as UTF-8): unset, and this harness's gui_init drops it. */
+int sr_utf8_env_alloc(const wchar_t *name, char **value_out, int *present_out) {{
+    (void)name;
+    *value_out = NULL;
+    *present_out = 0;
+    return 1;
+}}
 /* No SAS mixer in this harness: Ace Mode's sas=sinc is refused (driver.c never confirms it). */
 int sr_hle_sas_set_band_limited(int on) {{ (void)on; return 0; }}
 int sr_hle_sas_set_wide_mix(int on) {{ (void)on; return 0; }}

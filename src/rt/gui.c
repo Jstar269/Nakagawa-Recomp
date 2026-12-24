@@ -3751,7 +3751,11 @@ static int gui_pause_compose(int w, int h, int rgba) {
         gui_pause_describe_controls();
         memset(&model, 0, sizeof(model));
         /* The launcher's SR_GAME_TITLE, cleaned as the window caption cleans it. */
-        (void)sr_window_title_sanitize(getenv("SR_GAME_TITLE"), game_title, sizeof(game_title));
+        char *title_env = NULL;
+        int title_present = 0;
+        (void)sr_utf8_env_alloc(L"SR_GAME_TITLE", &title_env, &title_present);
+        (void)sr_window_title_sanitize(title_env, game_title, sizeof(game_title));
+        free(title_env);
         model.title_name = game_title;
         model.disc_id = getenv("SR_DISC_ID");
         model.scaling = gui_pause_scaling_to_overlay(sdl3vk_present_scaling());
