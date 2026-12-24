@@ -2763,11 +2763,12 @@ static void player_online_play_list_shutdown(void) {
 
 /* How many people are playing (#5842). While the library or a game's page is open and Online play's
    card said so, a worker asks the selected server when it is due (NkAdhocCountBoard).
-   Turning Online play off ends the request on its way and drops what came. The worker shares its
-   job, as About news' does, so closing the player never waits for it. */
+   Turning Online play off or starting a game ends the request on its way and drops what came. That
+   is no failure of the server, which keeps its usual wait and its last count. The worker shares
+   its job, as About news' does, so closing the player never waits for it. */
 typedef struct {
     SDL_AtomicInt refs;
-    SDL_AtomicInt stop;         /* Online play went off, or the player closes */
+    SDL_AtomicInt stop;         /* Online play went off, a game starts, or the player closes */
     SDL_AtomicInt done;         /* result and report are the worker's until this is set */
     PackageHttpOpen transport;  /* NULL: the native one */
     PackageHttpCancel *cancel;
@@ -2808,6 +2809,11 @@ static void player_counts_stop(void) {
     package_http_cancel(s_count_job->cancel);
 }
 
+/* A game that starts or runs has the connection to itself. */
+static bool player_counts_game(const PlayerApp *app) {
+    return app->launch_pending || app->is_game_running;
+}
+
 /* Each pass: takes the answer that came, and ends a request that is too slow or no longer wanted. */
 static void player_counts_poll(PlayerApp *app) {
     PlayerCountJob *job = s_count_job;
@@ -2818,7 +2824,8 @@ static void player_counts_poll(PlayerApp *app) {
     }
     if (!job) return;
     if (!SDL_GetAtomicInt(&job->done)) {
-        if (!player_counts_keep_going(job)) package_http_cancel(job->cancel);
+        if (player_counts_game(app)) player_counts_stop();
+        else if (!player_counts_keep_going(job)) package_http_cancel(job->cancel);
         return;
     }
     if (!SDL_GetAtomicInt(&job->stop)) {
@@ -2843,8 +2850,7 @@ static void player_counts_page(PlayerApp *app) {
     if (!player_app_online_counts_allowed(app)) return;
     nk_adhoc_counts_select(&s_count_board, app->settings.online_play_server, now);
     app->online_counts = &s_count_board;
-    /* One worker at a time; a game that runs has the connection to itself. */
-    if (s_count_job || app->is_game_running) return;
+    if (s_count_job || player_counts_game(app)) return; /* one worker at a time */
     source = nk_adhoc_counts_ask(&s_count_board, now);
     if (!source) return;
     job = (PlayerCountJob *)calloc(1u, sizeof(*job));

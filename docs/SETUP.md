@@ -2306,8 +2306,8 @@ them play that game. The numbers are the server's own: its public status file co
 PPSSPP or anything else. The request is one plain GET with the user agent `NakagawaRecomp/OnlinePlay` and no
 ID, nickname or game; the server sees your IP address, as any web host does. No other server is asked.
 A server is asked at most once every 5 minutes, and not for 10 minutes after an answer that failed; none is
-asked while a game runs or the window is out of sight. An answer that takes over 8 seconds, is over 512 KiB,
-comes from another host or is not one of the two known forms is refused whole. The files hold players' names:
+asked while a game runs or the window is out of sight, and starting a game ends a request on its way.
+An answer that takes over 8 seconds, is over 512 KiB, comes from another host or is not one of the two known forms is refused whole. The files hold players' names:
 the reader passes over them, only counting those with Nakagawa's mark, and they are never shown, logged or saved.
 From 10 on, the library page also shows how many play on Nakagawa. A server with no HTTPS status address
 shipped with the player has no count.

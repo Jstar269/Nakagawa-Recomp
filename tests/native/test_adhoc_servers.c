@@ -1218,6 +1218,9 @@ static void test_status_refusals(void) {
         {NK_ADHOC_STATUS_XML, "<prometheus usercount=\"1\" usercount=\"2\"/>"},
         {NK_ADHOC_STATUS_XML, "<prometheus usercount=\"1\"><user>a</user></prometheus>"},
         {NK_ADHOC_STATUS_XML, "<prometheus usercount=\"1\"/><prometheus usercount=\"1\"/>"},
+        {NK_ADHOC_STATUS_XML, "<prometheus usercount=\"1\"></game>"},
+        {NK_ADHOC_STATUS_XML, "<prometheus usercount=\"1\"><game name=\"A\" usercount=\"1\">"
+                              "</group></prometheus>"},
         {NK_ADHOC_STATUS_XML, "<!DOCTYPE a [<!ENTITY b \"c\">]><prometheus usercount=\"1\"/>"},
         {NK_ADHOC_STATUS_JSON, ""}, {NK_ADHOC_STATUS_JSON, "[]"}, {NK_ADHOC_STATUS_JSON, "{}"},
         {NK_ADHOC_STATUS_JSON, "{\"games\":{}}"}, {NK_ADHOC_STATUS_JSON, "{\"games\":[1]}"},

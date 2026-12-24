@@ -3442,6 +3442,25 @@ PackageHttpOpen player_ui_test_adhoc_list_transport(void) {
     return player_adhoc_list_test_open;
 }
 
+/* NK_UI_TEST_ADHOC_STATUS_READ_MS: a server that takes this long for each 16 bytes. The close says
+   how much of the file was read, so a test sees whether the player ended the request. */
+static bool player_adhoc_status_test_read(void *context, unsigned char *buffer, size_t capacity,
+                                          size_t *bytes_read) {
+    const char *slow = getenv("NK_UI_TEST_ADHOC_STATUS_READ_MS");
+    if (slow) {
+        SDL_Delay((Uint32)strtoul(slow, NULL, 10));
+        if (capacity > 16u) capacity = 16u;
+    }
+    return player_update_test_read(context, buffer, capacity, bytes_read);
+}
+
+static void player_adhoc_status_test_close(void *context) {
+    PlayerUpdateTestResponse *response = (PlayerUpdateTestResponse *)context;
+    printf("[PLAYER_UI_TEST] adhoc_status_closed whole=%d\n", feof(response->file) ? 1 : 0);
+    fflush(stdout);
+    player_update_test_close(context);
+}
+
 /* The servers' player counts (#5842): NK_UI_TEST_ADHOC_STATUS_DIR holds one made-up status file per
    host, named as the host. A host without one does not answer; nothing goes online. */
 static bool player_adhoc_status_test_open(void *context, const char *url, const char *allowed_hosts,
@@ -3453,10 +3472,12 @@ static bool player_adhoc_status_test_open(void *context, const char *url, const 
     fflush(stdout);
     if (!package_builder_url_allowed(url, allowed_hosts) || !dir || !dir[0]) return false;
     if (snprintf(path, sizeof(path), "%s/%s", dir, allowed_hosts) >= (int)sizeof(path) ||
-        !nk_platform_file_exists(path)) {
+        !nk_platform_file_exists(path) || !player_ui_test_file_response(path, url, out)) {
         return false;
     }
-    return player_ui_test_file_response(path, url, out);
+    out->read = player_adhoc_status_test_read;
+    out->close = player_adhoc_status_test_close;
+    return true;
 }
 
 PackageHttpOpen player_ui_test_adhoc_status_transport(void) {

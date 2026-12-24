@@ -708,8 +708,8 @@ NkAdhocStatusResult nk_adhoc_status_parse(NkAdhocStatusFormat format, const char
     if (format == NK_ADHOC_STATUS_XML) {
         result = parse_status_xml(text, len, out);
     } else if (format == NK_ADHOC_STATUS_JSON) {
-        /* A nickname cut inside a character is not UTF-8. The names are not read and every name in
-           the title table is ASCII, so other bytes stand as '?' instead of refusing the file. */
+        /* A nickname cut inside a character is not UTF-8. Nakagawa's mark and every name in the
+           title table are ASCII, so other bytes stand as '?' instead of refusing the file. */
         char *plain = (char *)malloc(len);
         if (!plain) return NK_ADHOC_STATUS_NO_MEMORY;
         for (size_t i = 0; i < len; i++) plain[i] = (unsigned char)text[i] < 0x80u ? text[i] : '?';
