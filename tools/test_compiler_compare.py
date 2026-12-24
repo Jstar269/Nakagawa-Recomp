@@ -98,6 +98,40 @@ class SemanticOutputTests(unittest.TestCase):
         self.assertEqual(first, second)
         self.assertIn("vaddr=0x08900000 len=0x00002140 SR_HOST=<HOST_ADDR>\n", first)
 
+    def test_the_build_s_digests_and_the_host_s_frame_count_are_not_the_guest_s(self) -> None:
+        texts = [f"generated profile: {digest}\nruntime profile: {digest}\ncodegen profile: {digest}\n"
+                 f"SMOKE set_framebuf=60 host_present={shown} pixels=EXACT\n"
+                 for digest, shown in (("2811e8701199075463a9", "32,31"), ("64d3cee789db6decd65e", "31,32"))]
+        first, second = (compiler_compare._normalise_semantic_output(text, Path("unused")) for text in texts)
+        self.assertEqual(first, second)
+        self.assertIn("set_framebuf=60 host_present=<HOST_TIME> pixels=EXACT", first)
+        self.assertNotEqual(first, compiler_compare._normalise_semantic_output(
+            texts[0].replace("set_framebuf=60", "set_framebuf=59"), Path("unused")))
+
+    def test_programs_without_a_suffix_are_counted_once_and_only_inside_the_trial(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "trial"
+            root.mkdir()
+            for name in ("smoke", "tool.exe", "smoke.o"):
+                (root / name).write_bytes(b"x")
+            (Path(temporary) / "outside").write_bytes(b"x")
+            links = [{"argv": ["-o", str(path)]} for path in
+                     (root / "smoke", root / "smoke", root / "tool.exe", root / "gone", Path(temporary) / "outside")]
+            self.assertEqual({path.name for path in compiler_compare._executables(root, links)},
+                             {"smoke", "tool.exe"})
+
+    def test_every_link_of_an_lld_row_uses_lld(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary, \
+                mock.patch.dict(os.environ, {"NK_COMPILER_COMPARE_EVENTS": str(Path(temporary) / "events.jsonl"),
+                                             "NK_COMPILER_COMPARE_BUILD_ROOT": temporary,
+                                             "NK_COMPILER_COMPARE_LINKER": "lld"}), \
+                mock.patch.object(compiler_compare.subprocess, "Popen") as popen:
+            popen.return_value.wait.return_value = 0
+            popen.return_value.pid = os.getpid()
+            for arguments in (["-o", "helper", "helper.c"], ["-fuse-ld=lld", "-o", "a", "a.o"], ["-c", "a.c"]):
+                compiler_compare._compiler_wrapper(["--_compiler-wrapper", "--compiler", "cc", "--", *arguments])
+        self.assertEqual([call.args[0][1:].count("-fuse-ld=lld") for call in popen.call_args_list], [1, 1, 0])
+
     def test_the_shell_s_complaint_about_the_quoted_wrapper_is_left_out(self) -> None:
         text = "cosim: OK\n/bin/sh: 1: python -I compiler_compare.py --_compiler-wrapper --compiler /x/gcc --: not found\n"
         self.assertEqual(compiler_compare._normalise_semantic_output(text, Path("unused")), "cosim: OK\n")
@@ -975,6 +1009,11 @@ class CompilerCompareTests(unittest.TestCase):
                 ["-O0", "-o", str(root / "fixture.exe"), str(root / "fixture.o")], root,
             )
             self.assertEqual((category, generated), ("link", False))
+            # A Linux program: no suffix, and its objects in a response file.
+            self.assertEqual(compiler_compare._classify_compiler_args(
+                ["-O2", "-o", str(root / "fixture"), f"@{root / 'link.rsp'}"], root), ("link", False))
+            self.assertEqual(compiler_compare._classify_compiler_args(
+                ["-E", str(root / "x.c"), "-o", str(root / "x.i")], root), ("other", False))
 
     def test_semantic_hash_normalizes_trial_build_roots(self) -> None:
         first = compiler_compare._semantic_digest([("display-smoke-run", "PASS: C:/root/a")],

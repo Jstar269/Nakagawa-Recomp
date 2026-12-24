@@ -548,6 +548,10 @@ _GUEST_VFS_PATH_RE = re.compile(
 _HOST_KEYED_PTR_RE = re.compile(r"\b(host_?(?:addr|ptr)=)(?:0x)?[0-9a-fA-F]+\b", re.IGNORECASE)
 # The runtime prints "0x%p", and glibc's %p brings a second 0x.
 _SR_HOST_RE = re.compile(r"SR_HOST=(?:0x)+[0-9a-fA-F]+")
+# build_profile.py's digests cover the compiler, its flags and the build folder, not the guest.
+_BUILD_PROFILE_RE = re.compile(r"^((?:codegen|generated|runtime) profile: )[0-9a-f]+$", re.MULTILINE)
+# How many frames the host presented in each of two paced runs; set_framebuf is the guest's count.
+_HOST_PRESENT_RE = re.compile(r"\bhost_present=\d+(?:,\d+)*")
 _CALL_ADDR_RE = re.compile(r"((?:-> calling|<- returned from) fn )(?:0x)?[0-9a-fA-F]{8,16}")
 _WIDE_HEX_PTR_RE = re.compile(r"(?<![A-Za-z0-9_])0x[0-9a-fA-F]{9,16}\b")
 _WIN_BARE_PTR_RE = re.compile(r"(?<![A-Za-z0-9_])0000(?=[0-9a-fA-F]{12}\b)(?!0{11})[0-9a-fA-F]{12}\b")
@@ -688,7 +692,9 @@ def _normalise_semantic_output(text: str, build_root: Path) -> str:
     result = _SR_HOST_RE.sub("SR_HOST=<HOST_ADDR>", result)
     result = _CALL_ADDR_RE.sub(r"\1<HOST_ADDR>", result)
     result = _TIMING_FIELD_RE.sub(r"\1=<HOST_TIME>", result)
+    result = _HOST_PRESENT_RE.sub("host_present=<HOST_TIME>", result)
     result = result.replace("\r\n", "\n").replace("\r", "\n")
+    result = _BUILD_PROFILE_RE.sub(r"\1<BUILD_PROFILE>", result)
     # The Makefile's compiler probe quotes $(CC), which the wrapper's command line does not survive;
     # the shell's complaint names the compiler and says nothing about the guest.
     return "".join(line for line in result.splitlines(keepends=True) if "--_compiler-wrapper" not in line)
@@ -1010,6 +1016,18 @@ def _byte_total(root: Path, suffix: str) -> int:
     return sum(path.stat().st_size for path in root.rglob(f"*{suffix}") if path.is_file())
 
 
+def _executables(root: Path, links: list[dict[str, Any]]) -> set[Path]:
+    """The trial's programs: every .exe, and what its links wrote, which has no suffix on Linux."""
+    found = {path.resolve() for path in root.rglob("*.exe") if path.is_file()}
+    for event in links:
+        arguments = event.get("argv", [])
+        if "-o" in arguments[:-1]:
+            output = (ROOT / arguments[arguments.index("-o") + 1]).resolve()
+            if output.is_file() and output.is_relative_to(root.resolve()):
+                found.add(output)
+    return found
+
+
 def _trial_summary(events: list[dict[str, Any]], trial_root: Path,
                    semantic_outputs: list[tuple[str, str]], linker: str = "default") -> dict[str, Any]:
     generated = [event for event in events
@@ -1044,7 +1062,7 @@ def _trial_summary(events: list[dict[str, Any]], trial_root: Path,
         for event in links
     })
     object_bytes = _byte_total(trial_root, ".o")
-    executable_bytes = _byte_total(trial_root, ".exe")
+    executable_bytes = sum(path.stat().st_size for path in _executables(trial_root, links))
     if executable_bytes <= 0:
         raise CompareError(f"measurement targets produced no executable in {trial_root}")
     persisted_outputs = _persist_semantic_outputs(trial_root, semantic_outputs)
@@ -1109,6 +1127,7 @@ def _measurement_trials(compiler_path: str, make: str, python: str, settings: di
         measured_env = env.copy()
         measured_env["NK_COMPILER_COMPARE_EVENTS"] = str(events_path)
         measured_env["NK_COMPILER_COMPARE_BUILD_ROOT"] = str(trial_root.resolve())
+        measured_env["NK_COMPILER_COMPARE_LINKER"] = settings.get("LINKER_SELECTION", "default")
         compiler = _wrapper_cc(python, compiler_path)
         outputs: list[tuple[str, str]] = []
         commands: list[list[str]] = []
@@ -1827,8 +1846,8 @@ def _append_event(path: Path, event: dict[str, Any]) -> None:
 def _classify_compiler_args(arguments: list[str], build_root: Path) -> tuple[str, bool]:
     if "-c" in arguments:
         category = "compile"
-    elif "-o" in arguments and any(Path(arg).suffix.lower() in (".o", ".a", ".c", ".obj", ".exe")
-                                   for arg in arguments):
+    elif "-o" in arguments and not {"-E", "-S", "-fsyntax-only"} & set(arguments):
+        # A Linux program has no suffix, and its objects may come in a response file.
         category = "link"
     else:
         return "other", False
@@ -1862,9 +1881,13 @@ def _compiler_wrapper(argv: list[str]) -> int:
     if not parsed._compiler_wrapper:
         raise CompareError("compiler wrapper was invoked without its internal mode flag")
     compiler_path = parsed.compiler
-    command = [compiler_path, *command_args]
     build_root = Path(os.environ.get("NK_COMPILER_COMPARE_BUILD_ROOT", ROOT / "build")).resolve()
     category, generated = _classify_compiler_args(command_args, build_root)
+    if (category == "link" and os.environ.get("NK_COMPILER_COMPARE_LINKER") == "lld"
+            and "-fuse-ld=lld" not in command_args):
+        # A fixture's helper program is linked without LDFLAGS; the row's linker is every link's.
+        command_args = [*command_args, "-fuse-ld=lld"]
+    command = [compiler_path, *command_args]
     event_path = os.environ.get("NK_COMPILER_COMPARE_EVENTS")
     # Warnings are the compiler's words, not the guest's: in the fixture output they would make every
     # two compilers' semantic hashes differ. They go beside the event log, and stay visible on failure.
