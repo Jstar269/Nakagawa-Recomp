@@ -1654,6 +1654,10 @@ static int test_prompt_style_follows_device(void) {
     (void)nk_ui_input_device_change(&in, 9, NK_UI_PAD_SHAPES, true, ev, 4);
     CHECK(nk_ui_input_prompt_style(&in) == NK_UI_PROMPT_SHAPES,
           "a pad connected to a handheld names its own buttons");
+    (void)nk_ui_input_device_change(&in, 7, NK_UI_PAD_LETTERS_A_EAST, true, ev, 4);
+    (void)nk_ui_input_device_change(&in, 7, NK_UI_PAD_LETTERS_A_EAST, false, ev, 4);
+    CHECK(nk_ui_input_prompt_style(&in) == NK_UI_PROMPT_SHAPES,
+          "the pad used last gone, a pad still connected leads before a handheld's own buttons");
     (void)nk_ui_input_device_change(&in, 9, NK_UI_PAD_SHAPES, false, ev, 4);
     CHECK(nk_ui_input_prompt_style(&in) == NK_UI_PROMPT_LETTERS_A_SOUTH,
           "with that pad gone a handheld's own buttons lead again");
