@@ -11,6 +11,8 @@
  * PPSSPP's sceNpDrmEdataSetupKey opens it with no key), read through the
  * caller's reader from a disc member or a Memory Stick file; every size and
  * offset is bounded to the stored file in 64-bit arithmetic.
+ * 2026-12-23 (#5928): a disc member's PGD can start at the offset the game
+ * sets with sceIoIoctl 0x04100002, as in PPSSPP's __IoIoctl.
  * PPSSPP-derived, not PSP-measured. See src/core/PROVENANCE.md.
  */
 
@@ -26,7 +28,8 @@ struct SrPgd {
     NkKeystore *keys;            /* the built-in tables, or NULL when the caller lent its own */
     NkPspCtx ctx;
     uint8_t dkey[16], vkey[16];
-    /* base: where the PGD header starts in the stored file (0 on a disc, 0x90 in an EDAT). */
+    /* base: where the PGD header starts in the stored file (on a disc 0, or the start the game
+     * set; 0x90 in an EDAT). */
     uint32_t member_size, size, block_size, data_offset, base;
     uint8_t *block;
 };
@@ -157,11 +160,11 @@ fail:
     return NULL;
 }
 
-SrPgd *sr_pgd_open(const uint8_t h[0x90], const uint8_t vkey[16],
+SrPgd *sr_pgd_open(const uint8_t h[0x90], const uint8_t vkey[16], uint32_t start,
                    uint32_t member_size, SrPgdError *error) {
     *error = SR_PGD_HEADER_INVALID;
     if (!vkey) return NULL;
-    return pgd_open_at(h, vkey, 0, member_size, NULL, error);
+    return pgd_open_at(h, vkey, start, member_size, NULL, error);
 }
 
 int sr_pgd_is_edata(const uint8_t *head, size_t len) {

@@ -2416,8 +2416,12 @@ char *data_normalize_guest_key(const char *guest_path, int *wanted_variant) {
  * A non-terminal observation means preparation never ran (or has not finished)
  * before guest execution reached a lookup -- the exact early-boot stall this
  * seam exists to prevent. The lookup therefore refuses with ONE bounded
- * diagnostic and never begins, resumes, or waits on a census here. */
+ * diagnostic and never begins, resumes, or waits on a census here.
+ *
+ * The unpacked files stand for the disc's, and the key drops the device name, so a Memory Stick
+ * name is refused first: a missing ms0: file never finds the disc's (#5928). */
 const SrAssetIndexEntry *host_data_lookup(const char *guest_path) {
+    if (sr_ms0_device_path(guest_path)) return NULL;
     int state = atomic_load_explicit(&s_data_state, memory_order_acquire);
     if (state != SR_DATA_STATE_READY) {
         static atomic_int s_data_lookup_warned;
@@ -3403,10 +3407,12 @@ static uint32_t pgd_setup_error(SrPgdError cause, int asynchronous) {
  * PPSSPP's __IoIoctl frees the earlier one before it opens the new one (PPSSPP-derived, not
  * PSP-measured): the member then reads as its plain bytes from offset 0, and the game gets the
  * invalid-header error (SCE_ERROR_PGD_INVALID_HEADER, PPSSPP Core/HLE/ErrorCodes.h). A first
- * setup that fails changes nothing. The dropped view is said once per run, by name in the log
+ * setup that fails changes nothing but the start the game set (0x04100002), which goes back to 0
+ * as in PPSSPP. The dropped view is said once per run, by name in the log
  * and on screen (#4939). */
 static uint32_t pgd_setup_failed(Fd *f, SrPgdError cause, int asynchronous) {
     const uint32_t error = pgd_setup_error(cause, asynchronous);
+    f->pgd_start = 0u;
     if (!f->pgd) return error;
     f->size = sr_pgd_member_size(f->pgd);
     sr_pgd_free(f->pgd);
@@ -3429,7 +3435,7 @@ static uint32_t pgd_setup_failed(Fd *f, SrPgdError cause, int asynchronous) {
  * takes the save-read path). Reference semantics: PPSSPP Core/HLE/sceIo.cpp
  * __IoIoctl (pinned sparse clone, optional local reverse-engineering notes).
  * Implements the plain-file
- * command set and PGD setup at the start of a disc member. Unknown commands
+ * command set and PGD setup in a disc member. Unknown commands
  * print one loud line per unique cmd and return FUNCTION_NOT_SUPPORTED
  * (0x80010086) exactly like the reference fallback. */
 uint32_t h_io_ioctl_args(uint32_t fd, uint32_t cmd, uint32_t in,
@@ -3548,11 +3554,13 @@ static uint32_t io_ioctl_args_mode(uint32_t fd, uint32_t cmd, uint32_t in, uint3
             return pgd_setup_failed(f, SR_PGD_DISC_REQUIRED, asynchronous);
         uint8_t header[0x90], vkey[16];
         uint32_t size = f->pgd ? sr_pgd_member_size(f->pgd) : f->size;
-        if (size < sizeof(header) || iso_read(f->lba, 0, header, sizeof(header)) != sizeof(header))
+        const uint32_t start = f->pgd_start;
+        if (size < sizeof(header) || start > size - (uint32_t)sizeof(header) ||
+            iso_read(f->lba, start, header, sizeof(header)) != sizeof(header))
             return pgd_setup_failed(f, SR_PGD_TRUNCATED, asynchronous);
         for (uint32_t i = 0; i < sizeof(vkey); i++) vkey[i] = (uint8_t)MEM_R8(in + i);
         SrPgdError error;
-        SrPgd *p = sr_pgd_open(header, vkey, size, &error);
+        SrPgd *p = sr_pgd_open(header, vkey, start, size, &error);
         nk_secure_zero(vkey, sizeof(vkey));
         if (!p) return pgd_setup_failed(f, error, asynchronous);
         sr_pgd_free(f->pgd);
@@ -3564,7 +3572,12 @@ static uint32_t io_ioctl_args_mode(uint32_t fd, uint32_t cmd, uint32_t in, uint3
             fprintf(stderr, "HLE: PPSSPP-derived, not PSP-measured: disc PGD setup (0x04100001)\n");
         return 0;
     }
-    case 0x04100002:  /* set PGD offset: header is at file offset 0 for this title */
+    case 0x04100002:  /* set where the protected data starts, for the next 0x04100001 */
+        /* PPSSPP-derived, not PSP-measured (hrydgard/ppsspp
+         * 3bc60270eae3069f13dfbfdb7292a7e1375de6f6, Core/HLE/sceIo.cpp, __IoIoctl): an input of
+         * 4 readable bytes holds the start; any other input is the start itself. The setup reads
+         * the header there, so a start outside the file stops as PGD_TRUNCATED. */
+        f->pgd_start = inlen == 4u && sr_guest_span_readable(in, 4u) ? MEM_R32(in) : in;
         return 0;
     case 0x04100010:  /* get PGD data size */
         return f->pgd ? sr_pgd_data_size(f->pgd) : f->size;

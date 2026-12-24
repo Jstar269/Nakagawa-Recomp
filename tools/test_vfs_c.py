@@ -445,6 +445,47 @@ static int extensions(const char *path, const char *mode, const char *plain) {
         CHECK(iso_list("", 3, &e) == 0);
         return 0;
     }
+    /* 40 folders of one file each: folders read before are kept, up to a bound, until the image
+     * changes (#5928). Reads are counted in bytes of directories. */
+    if (strcmp(mode, "folders") == 0) {
+        char name[32];
+        CHECK(iso_lookup("F00/X.BIN", &lba, &size) == 0 && iso_lookup("F01/X.BIN", &lba, &size) == 0);
+        uint64_t read = nk_iso_reader_directory_bytes_read(s_reader);
+        CHECK(read == 3 * 2048);
+        for (int i = 0; i < 20; i++) {
+            snprintf(name, sizeof(name), "F%02d/X.BIN", i % 2);
+            CHECK(iso_lookup(name, &lba, &size) == 0 && size == (uint32_t)(i % 2 + 1));
+            CHECK(iso_list(i % 2 ? "F00" : "F01", 0, &e) == 1 && e.size == (uint32_t)(2 - i % 2));
+        }
+        CHECK(nk_iso_reader_directory_bytes_read(s_reader) == read);
+        for (int i = 0; i < 40; i++) {
+            snprintf(name, sizeof(name), "F%02d/X.BIN", i);
+            CHECK(iso_lookup(name, &lba, &size) == 0 && size == (uint32_t)(i + 1));
+        }
+        size_t kept = 0;
+        for (size_t i = 0; i < ISO_KEPT_FOLDERS; i++) kept += s_folders[i].used != 0;
+        CHECK(kept == ISO_KEPT_FOLDERS);
+        /* The root and the folders used last stay; the one used longest ago is read again. */
+        read = nk_iso_reader_directory_bytes_read(s_reader);
+        CHECK(read == 41 * 2048);
+        CHECK(iso_lookup("F39/X.BIN", &lba, &size) == 0 && iso_lookup("F10/X.BIN", &lba, &size) == 0);
+        CHECK(nk_iso_reader_directory_bytes_read(s_reader) == read);
+        CHECK(iso_lookup("F00/X.BIN", &lba, &size) == 0 && size == 1);
+        CHECK(nk_iso_reader_directory_bytes_read(s_reader) == read + 2048);
+        /* A big folder makes room by its entries, not by its number. */
+        IsoFolder *place = iso_folder_place(ISO_KEPT_ENTRIES - 1);
+        kept = 0;
+        for (size_t i = 0; i < ISO_KEPT_FOLDERS; i++) kept += s_folders[i].dir.count;
+        CHECK(place && !place->used && kept <= 1);
+        CHECK(iso_folder_place(ISO_KEPT_ENTRIES + 1) != NULL);
+        CHECK(iso_lookup("F00/X.BIN", &lba, &size) == 0);
+        set_env_iso(plain);
+        CHECK(iso_init() == 0 && !s_folder);
+        for (size_t i = 0; i < ISO_KEPT_FOLDERS; i++)
+            CHECK(!s_folders[i].used && !s_folders[i].dir.members && !s_folders[i].path[0]);
+        CHECK(iso_lookup("F00/X.BIN", &lba, &size) == -1);
+        return 0;
+    }
     CHECK(iso_init() == 0 && iso_sector_count(&sectors) == 0 && sectors == 40);
     if (strcmp(mode, "three") == 0) {
         CHECK(iso_lookup("MULTI.BIN", &token, &size) == 0 && size == 4100);
@@ -479,7 +520,14 @@ static int extensions(const char *path, const char *mode, const char *plain) {
     CHECK(iso_lookup("disc0:/sce_lbn1e_size803", &lba, &size) == 0 && lba == 30);
     CHECK(iso_read(lba, 2048, data, 3) == 3 && !memcmp(data, "raw", 3));
     CHECK(iso_lookup("disc0:/sce_lbnFFFFFFFF_size1", &lba, &size) == -1);
-    CHECK(iso_lookup("disc0:/sce_lbn27_size801", &lba, &size) == -1);
+    /* A raw range that starts on the last sector and runs past the end opens, and its read ends
+     * at the end of the image (#5928). One that starts there does not open. */
+    char last[4096];
+    CHECK(iso_lookup("disc0:/sce_lbn27_size1000", &lba, &size) == 0 && lba == 39 && size == 0x1000);
+    CHECK(iso_read(lba, 0, last, size) == 2048 && iso_read(lba, 2048, last, 1) == 0);
+    CHECK(iso_lookup("disc0:/sce_lbn27_sizeFFFFFFFF", &lba, &size) == 0 && size == UINT32_MAX);
+    CHECK(iso_read(lba, UINT32_MAX - 1, last, 1) == 0);
+    CHECK(iso_lookup("disc0:/sce_lbn28_size1", &lba, &size) == -1);
     CHECK(iso_lookup("MULTI.BIN", &lba, &size) == 0 && lba == token);
     set_env_iso(plain);
     CHECK(iso_init() == 0 && iso_sector_count(&sectors) == 0 && sectors == 1024);
@@ -1019,6 +1067,16 @@ class TestPublicIsoVfsC(unittest.TestCase):
         tail = (_extended_record(b"MULTI.BIN;1", 30, 2048, 128) * 31
                 + _extended_record(b"MULTI.BIN;1", 34, 4))
         self.run_image(_extension_disc(tail=tail), "many", "ISO_EXTENSIONS")
+
+    def test_read_folders_are_kept_and_bounded(self):
+        data = _extension_disc() + bytes(41 * 2048)
+        data[17 * 2048] = 255  # primary tree only
+        root = b"".join(_dir_record(b"F%02d" % i, 40 + i, 2048, True) for i in range(40))
+        data[20 * 2048:21 * 2048] = root.ljust(2048, b"\0")
+        for i in range(40):
+            record = _dir_record(b"X.BIN;1", 30, i + 1, False)
+            data[(40 + i) * 2048:(40 + i) * 2048 + len(record)] = record
+        self.run_image(data, "folders", None)
 
     def test_split_short_read(self):
         self.run_image(_extension_disc(), "short", "ISO_EXTENSIONS")

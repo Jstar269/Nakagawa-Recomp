@@ -1347,7 +1347,8 @@ static uint32_t h_io_dopen_path(const char *path) {
     if (overlay_found) d->list.exists = 1;
 
     int wanted_variant = -2;
-    char *norm_key = data_normalize_guest_key(path, &wanted_variant);
+    /* The unpacked files and archives are the disc's: no Memory Stick folder lists them (#5928). */
+    char *norm_key = sr_ms0_device_path(path) ? NULL : data_normalize_guest_key(path, &wanted_variant);
     if (norm_key) {
         if (s_data_archive_mode && data_archive_guest_path_allowed(path)) {
             int loose_found = 0;

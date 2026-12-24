@@ -54,9 +54,19 @@ NkResult iso_read_directory(NkIsoReader *reader, uint32_t dir_lba, uint32_t dir_
 NkIsoReader *s_reader = NULL;
 static char s_current_iso_path[ISO_PATH_CAP] = {0};
 
-static IsoDirectory s_dir;
-static char s_dir_path[512];
-static bool s_dir_valid;
+/* The folders read last, so a lookup reads the disc only for a folder it has not seen lately
+ * (#5928). Bounded by their number and by the entries in all of them (an entry is under 1 KiB); the
+ * folder used longest ago goes first, and all of them go with the image. */
+#define ISO_KEPT_FOLDERS 32u
+#define ISO_KEPT_ENTRIES 16384u
+typedef struct {
+    IsoDirectory dir;
+    char path[512];
+    uint64_t used; /* s_folder_clock at the last use; 0 = free */
+} IsoFolder;
+static IsoFolder s_folders[ISO_KEPT_FOLDERS];
+static uint64_t s_folder_clock;
+static IsoFolder *s_folder; /* the folder iso_directory gave last, or NULL */
 static NkIsoExtent s_joliet;
 static int s_susp_skip = -1;
 
@@ -64,6 +74,30 @@ static void iso_dir_free(IsoDirectory *dir) {
     for (size_t i = 0; i < dir->count; i++) free(dir->members[i].sections);
     free(dir->members);
     *dir = (IsoDirectory){0};
+}
+
+static void iso_folder_free(IsoFolder *folder) {
+    if (folder == s_folder) s_folder = NULL;
+    iso_dir_free(&folder->dir);
+    folder->path[0] = '\0';
+    folder->used = 0;
+}
+
+/* A free place for a folder of `entries` entries, made by letting go of the folders used longest
+ * ago. A folder over the bound by itself is kept alone. */
+static IsoFolder *iso_folder_place(size_t entries) {
+    for (;;) {
+        IsoFolder *place = NULL, *oldest = NULL;
+        size_t kept = 0;
+        for (size_t i = 0; i < ISO_KEPT_FOLDERS; i++) {
+            IsoFolder *f = &s_folders[i];
+            if (!f->used) place = f;
+            else if (!oldest || f->used < oldest->used) oldest = f;
+            kept += f->dir.count;
+        }
+        if (!oldest || (place && kept + entries <= ISO_KEPT_ENTRIES)) return place;
+        iso_folder_free(oldest);
+    }
 }
 
 IsoMember *iso_append(IsoDirectory *dir) {
@@ -84,8 +118,7 @@ static IsoMap *s_maps;
 static size_t s_map_count;
 
 static void iso_clear_image(void) {
-    iso_dir_free(&s_dir);
-    s_dir_valid = false;
+    for (size_t i = 0; i < ISO_KEPT_FOLDERS; i++) iso_folder_free(&s_folders[i]);
     s_joliet = (NkIsoExtent){0};
     s_susp_skip = -1;
     for (size_t i = 0; i < s_map_count; i++) free(s_maps[i].sections);
@@ -459,16 +492,22 @@ static bool iso_merge_joliet(IsoDirectory *dir, IsoDirectory *extra) {
     return true;
 }
 
+/* Make the folder at `path` the current one (s_folder), read from the disc or kept from an
+ * earlier lookup. A folder that can't be read is not kept. */
 static bool iso_directory(const char *path, NkIsoExtent primary, NkIsoExtent joliet) {
-    if (s_dir_valid && !strcmp(path, s_dir_path)) return true;
-    s_dir_valid = false;
-    iso_dir_free(&s_dir);
-    IsoDirectory extra = {0};
-    bool ok = iso_load_tree(&s_dir, primary, false, path) &&
-              iso_load_tree(&extra, joliet, true, path) && iso_merge_joliet(&s_dir, &extra);
+    for (size_t i = 0; i < ISO_KEPT_FOLDERS; i++) {
+        if (s_folders[i].used && !strcmp(path, s_folders[i].path)) {
+            s_folder = &s_folders[i];
+            s_folder->used = ++s_folder_clock;
+            return true;
+        }
+    }
+    IsoDirectory dir = {0}, extra = {0};
+    bool ok = iso_load_tree(&dir, primary, false, path) &&
+              iso_load_tree(&extra, joliet, true, path) && iso_merge_joliet(&dir, &extra);
     iso_dir_free(&extra);
     if (!ok) {
-        iso_dir_free(&s_dir);
+        iso_dir_free(&dir);
         return false;
     }
     static bool reported;
@@ -476,8 +515,10 @@ static bool iso_directory(const char *path, NkIsoExtent primary, NkIsoExtent jol
         fprintf(stderr, "ISO_EXTENSIONS: Experimental directory traversal (PPSSPP-derived, not PSP-measured)\n");
         reported = true;
     }
-    memcpy(s_dir_path, path, strlen(path) + 1);
-    s_dir_valid = true;
+    s_folder = iso_folder_place(dir.count);
+    s_folder->dir = dir;
+    memcpy(s_folder->path, path, strlen(path) + 1);
+    s_folder->used = ++s_folder_clock;
     return true;
 }
 
@@ -485,8 +526,8 @@ static bool iso_directory(const char *path, NkIsoExtent primary, NkIsoExtent jol
  * same rule before offering an alternate spelling to the caller. */
 static IsoMember *iso_find_member(const char *name) {
     IsoMember *alternate = NULL;
-    for (size_t i = 0; i < s_dir.count; i++) {
-        IsoMember *m = &s_dir.members[i];
+    for (size_t i = 0; i < s_folder->dir.count; i++) {
+        IsoMember *m = &s_folder->dir.members[i];
         if (iso_primary_matches(m, name)) return m;
         if (!alternate && iso_alternate_matches(m, name)) alternate = m;
     }
@@ -496,12 +537,12 @@ static IsoMember *iso_find_member(const char *name) {
 /* Resolve under ISO_LOCK, to a file, or with a NULL file to a folder's two extents, which are
  * not read here. Each descent consumes one component and keeps both child extents. */
 static bool iso_resolve(const char *path, IsoMember **file, NkIsoExtent folder[2]) {
-    char copy[sizeof(s_dir_path)];
+    char copy[sizeof(s_folder->path)];
     memcpy(copy, path, strlen(path) + 1);
     char *save = NULL, *part = strtok_r(copy, "/\\", &save);
     NkIsoExtent primary = {s_reader->root_lba, s_reader->root_size};
     NkIsoExtent joliet = s_joliet;
-    char prefix[sizeof(s_dir_path)] = {0};
+    char prefix[sizeof(s_folder->path)] = {0};
     uint32_t ancestors[NK_ISO_MAX_DEPTH * 2];
     size_t count = 0;
     unsigned depth = 0;
@@ -571,7 +612,9 @@ int iso_lookup(const char *guest_path, uint32_t *out_lba, uint32_t *out_size) {
     /* An extent names sectors of the open image, so with no image it is not-found too. */
     uint32_t lba, size;
     if (iso_parse_sector_extent(norm_path, &lba, &size)) {
-        if (!nk_iso_span(s_reader, (NkIsoExtent){lba, size})) {
+        /* The start must be on the disc. A size past the end of the image is kept as asked, and a
+         * read then ends at the end of the image. What a PSP answers there is unmeasured. */
+        if ((uint64_t)lba * SECTOR_SIZE >= s_reader->file_size) {
             nk_iso_refuse("ISO_EXTENT_RANGE");
             ISO_UNLOCK();
             return -1;
@@ -648,7 +691,7 @@ int iso_sector_count(uint32_t *out_sectors) {
 static bool iso_list_name_matches(const IsoMember *m, const char *name) {
     /* At the root, a raw sector path takes precedence even over a primary name. */
     uint32_t lba, size;
-    if (!s_dir_path[0] && iso_parse_sector_extent(name, &lba, &size)) return false;
+    if (!s_folder->path[0] && iso_parse_sector_extent(name, &lba, &size)) return false;
     return iso_find_member(name) == m;
 }
 
@@ -667,20 +710,20 @@ static bool iso_list_member(const IsoMember *m, IsoDirEntry *out) {
 
 /* The folder's entry at a listing index, which passes over its damaged entries, or NULL. */
 static const IsoMember *iso_listed(uint32_t index) {
-    if (!s_dir.damaged) return index < s_dir.count ? &s_dir.members[index] : NULL;
-    for (size_t i = 0; i < s_dir.count; i++)
-        if (!s_dir.members[i].damage && index-- == 0) return &s_dir.members[i];
+    if (!s_folder->dir.damaged) return index < s_folder->dir.count ? &s_folder->dir.members[index] : NULL;
+    for (size_t i = 0; i < s_folder->dir.count; i++)
+        if (!s_folder->dir.members[i].damage && index-- == 0) return &s_folder->dir.members[i];
     return NULL;
 }
 
 int iso_list(const char *guest_path, uint32_t index, IsoDirEntry *out) {
-    char path[sizeof(s_dir_path)];
+    char path[sizeof(s_folder->path)];
     if (!out || !iso_normalize_path(guest_path, path, sizeof(path))) return -1;
     ISO_LOCK();
     int rc = -1;
     NkIsoExtent folder[2];
     if (ensure_reader_locked() == 0 &&
-        ((s_dir_valid && !strcmp(path, s_dir_path)) ||
+        ((s_folder && !strcmp(path, s_folder->path)) ||
          (iso_resolve(path, NULL, folder) && iso_directory(path, folder[0], folder[1])))) {
         const IsoMember *member = iso_listed(index);
         rc = !member ? 0 : iso_list_member(member, out) ? 1 : -1;

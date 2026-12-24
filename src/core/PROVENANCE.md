@@ -175,7 +175,9 @@ it; the phase-1 disc route then runs unchanged.
   already ported in `nk_psp_amctrl.c`. The format notes in `docs/pkg_notes.md` (SHA-256
   `1046ebeeab5d340590ba8d1aa4e9129ba8727326d5656c2db331e64ad9a762b8`) were read for the layout. No line
   was copied, and no key value was added: the reader uses `dnas_key1A90` and the keyvault rows and
-  amctrl constants listed above. LOCAL DELTA: an EDAT that wraps no PGD stops as `EDATA_NOT_DATA`
+  amctrl constants listed above. The start that `0x04100002` sets for a disc member's PGD, by pointer
+  or as the value itself, follows `__IoIoctl` at PPSSPP `3bc60270eae3069f13dfbfdb7292a7e1375de6f6`
+  (#5928; no line copied). LOCAL DELTA: an EDAT that wraps no PGD stops as `EDATA_NOT_DATA`
   where PPSSPP reads it as plain bytes; only the game's own disc member or a Memory Stick file opened
   read-only is decrypted; the PGD's base offset, data offset and padded size are bounded to the stored
   file in 64-bit arithmetic; and each failure is named once (`EDATA_*`). PPSSPP-derived, not

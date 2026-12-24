@@ -797,6 +797,7 @@ typedef struct {
     IoAsyncRequest async;
     FILE *host;
     SrPgd *pgd;
+    uint32_t pgd_start;          /* where the next PGD setup reads the header (0x04100002) */
     SrArchiveVfs *archive_vfs;
     size_t archive_mount;
     size_t archive_entry;
