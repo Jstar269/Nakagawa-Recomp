@@ -1023,7 +1023,7 @@ hle-dialog-render-selftest: hle-dialog-render-selftest-build
 	@for case in scrim-only no-glyphs partial-glyphs recover success terminal-present terminal-submit; do \
 		SR_WINDOW_HIDDEN=1 $(HLE_THREAD_SELFTEST_BIN) --dialog-renderer $$case || exit $$?; \
 	done
-	@status=0; for case in msg-no-glyphs msg-partial-glyphs msg-truncated msg-success; do \
+	@status=0; for case in msg-no-glyphs msg-partial-glyphs msg-truncated msg-success msg-still-picture; do \
 		SR_WINDOW_HIDDEN=1 $(HLE_THREAD_SELFTEST_BIN) --dialog-renderer $$case || status=$$?; \
 	done; exit $$status
 

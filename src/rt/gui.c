@@ -101,7 +101,7 @@ enum {
  * state it fills (SR_GUI_INPUT_PATH) run against the sdl3vk and runtime stubs in the selftest
  * block at the end of this file; each stub the test does not expect to be called fails it. So do
  * smooth motion's show pass and what gui_present does for Ace Mode after its presents, against a
- * stubbed renderer. Upscaler startup and its registered passes run against the FSR API boundary
+ * stubbed renderer, and the repeat of a picture for a dialog, against a stubbed gui_present. Upscaler startup and its registered passes run against the FSR API boundary
  * too, so a missing refusal callback cannot leave the preset silently selected (#2150).
  * The presenters themselves need guest memory, the scheduler, perf telemetry and the Vulkan
  * backend, so they stay out of that binary: a pacing regression must not depend on a stubbed
@@ -473,8 +473,12 @@ static int present_slot_due_at(uint64_t now) {
     return 1;
 }
 
+/* gui_present_again's present is running: gui_present shows the picture and counts nothing. */
+static int s_present_again;
+
+/* A picture repeated for a dialog is always due and leaves the slot to the title's next frame. */
 static int present_slot_due(void) {
-    return present_slot_due_at(SDL_GetTicksNS());
+    return s_present_again || present_slot_due_at(SDL_GetTicksNS());
 }
 
 /* Whether the run is paced to real time by someone other than gui_present: the scheduler's paced
@@ -1918,6 +1922,8 @@ static void gui_ace_ui_done(int presented, int terminal) {
         }
         gui_dialog_draw_result(asked, drawn);
         if (drawn) sr_dialog_ui_drawn(1);
+    } else if (presented && !sr_dialog_ui_active()) {
+        sr_dialog_ui_drawn(1);   /* a dialog that closed is off the window */
     }
 }
 #endif /* SR_SDL3VK */
@@ -3027,10 +3033,13 @@ static void gui_renderer_lost_check(void);
 
 /* gui_present's end with the SDL3 presenter, after whichever present ran (the GPU's, the CPU's
  * or none): Ace's pacing step, the render-fallback window, and the stop of a renderer that has
- * turned terminal (#3741). One step, so the selftest runs the code every flip ends with. */
+ * turned terminal (#3741). One step, so the selftest runs the code every flip ends with. A picture
+ * repeated for a dialog is no flip: only the last of the three applies to it. */
 static void gui_present_end(int accepted, int display_busy) {
-    gui_ace_presented(accepted, display_busy);
-    gui_render_fallback_presented(accepted);
+    if (!s_present_again) {
+        gui_ace_presented(accepted, display_busy);
+        gui_render_fallback_presented(accepted);
+    }
     gui_renderer_lost_check();
 }
 #endif
@@ -3060,6 +3069,28 @@ void gui_ace_vblank(uint32_t vcount) {
     else ace_smooth_held_missed(result == SDL3VK_PRESENT_DISPLAY_BUSY);
 #else
     (void)vcount;
+#endif
+}
+
+/* The picture on screen once more, so that the window shows the system dialog over it as it stands
+ * (recomp.h). Smooth motion's show pass steps aside: it works on the title's frames, and would
+ * keep this one or pair it with the next. */
+int gui_present_again(uint32_t fbaddr, int fmt, uint32_t stride) {
+#ifdef SR_SDL3VK
+    if (!s_on || !s_sdl3 || s_quit_requested || sr_capture_is_armed()) return 0;
+    s_present_again = 1;
+    sdl3vk_set_present_again(1);
+    if (s_ace_smooth) sdl3vk_set_show_pass(NULL);
+    const int shown = gui_present(fbaddr, fmt, stride);
+    if (s_ace_smooth) sdl3vk_set_show_pass(gui_ace_show_pass);
+    sdl3vk_set_present_again(0);
+    s_present_again = 0;
+    return shown;
+#else
+    (void)fbaddr;
+    (void)fmt;
+    (void)stride;
+    return 0;
 #endif
 }
 #endif /* SR_GUI_INPUT_PATH */
@@ -3147,7 +3178,7 @@ int gui_present(uint32_t fbaddr, int fmt, uint32_t stride) {
         gpu_action = gui_gpu_result_action(res);
         if (gpu_action == GUI_GPU_CLOSED) gui_quit_request();
         /* Not shown, not failed: the CPU path must not show it either. */
-        if (gpu_action == GUI_GPU_NOT_SHOWN && sr_perf_enabled) sr_perf_present_busy();
+        if (gpu_action == GUI_GPU_NOT_SHOWN && sr_perf_enabled && !s_present_again) sr_perf_present_busy();
         if (gpu_action == GUI_GPU_SHOWN) {
             /* The GPU fast path never reaches convert_fb, which is the only emitter of
              * the first_frame boot milestone. Without this, boot_gate.py can never pass
@@ -3230,7 +3261,8 @@ int gui_present(uint32_t fbaddr, int fmt, uint32_t stride) {
 #endif
         sync_sdl_input();
         if (cpu_result == 0) gui_quit_request();
-        if (cpu_result == SDL3VK_PRESENT_DISPLAY_BUSY && sr_perf_enabled) sr_perf_present_busy();
+        if (cpu_result == SDL3VK_PRESENT_DISPLAY_BUSY && sr_perf_enabled && !s_present_again)
+            sr_perf_present_busy();
         accepted = cpu_result == 1;
         goto pace;
     }
@@ -3278,6 +3310,7 @@ pace:
         s_shown_fb.stride = stride;
         s_shown_fb.valid = 1;
     }
+    if (s_present_again) return accepted;
     gui_headless_acceptance_record_present(accepted);
     /* Pace to ~60 Hz so the intro/menus play at a watchable speed. Skipped when the scheduler
      * already paces vblanks to real time (the default): pacing twice on unaligned grids makes
@@ -4193,14 +4226,23 @@ static int gui_dialog_ui_make(char *error, size_t error_size) {
 #endif
 
 /* Whether the message dialog and the save list wait on a person (recomp.h; the rule is
- * dialog_ui_wanted). A hidden window, a headless presenter and an automated run answer 0 before
- * anything is made, so their dialogs keep the answer given at once. Failure to make a wanted
- * window UI reports a presenter failure for the dialog's fallback. */
+ * dialog_ui_path). A hidden window, a headless presenter and an automated run answer 0 before
+ * anything is made, so their dialogs keep the answer given at once. A person's window that draws
+ * no dialogs (GDI, or a renderer that has stopped), and failure to make a wanted window UI, report
+ * a presenter failure for the dialog's fallback, so both give the same answer. */
 int gui_dialog_host(void) {
-    if (!gui_dialog_presenter_on() || s_dialog_ui_unavailable) return 0;
-    if (!dialog_ui_wanted(getenv("SR_DIALOG_UI"), gui_interactive(), gui_window_hidden_env(),
-                          gui_dialog_automation()))
+    if (s_dialog_ui_unavailable) return 0;
+    switch (dialog_ui_path(getenv("SR_DIALOG_UI"), gui_interactive(), gui_window_hidden_env(),
+                           gui_dialog_automation(), gui_dialog_presenter_on())) {
+    case DIALOG_UI_AT_ONCE:
         return 0;
+    case DIALOG_UI_UNSHOWN:
+        s_dialog_ui_unavailable = 1;
+        sr_dialog_ui_abandon("this window cannot draw dialogs");
+        return 0;
+    case DIALOG_UI_WINDOW:
+        break;
+    }
     char error[256] = "";
     if (!gui_dialog_ui_make(error, sizeof(error))) {
         s_dialog_ui_unavailable = 1;
@@ -4719,7 +4761,8 @@ SrPauseVerdict sched_pause_request(SrPauseSource source) {
     return (SrPauseVerdict)0;
 }
 int sr_exit_request_stop_due(void) { s_stub_stop_due_calls++; return 0; }
-int sr_capture_is_armed(void) { return 0; }
+static int s_stub_capture_armed;
+int sr_capture_is_armed(void) { return s_stub_capture_armed; }
 
 static void selftest_auto_load_host_poll_veto(void) {
     const unsigned before = s_stub_auto_load_vetoes;
@@ -4830,6 +4873,68 @@ static void selftest_held_present_window_closed_requests_quit(void) {
     gui_ace_vblank(1u);
     s_quit_requested = 0;
     g_ace_on = 0;
+}
+
+/* The picture repeated for a dialog (gui_present_again, #5907) reaches gui_present with the backend
+ * told that it is a repeat and smooth motion's show pass aside, and both are put back after it,
+ * taken or refused. The stub is gui_present as far as that hand-off goes, its end included. */
+static int s_stub_again;                     /* what the backend was last told */
+static Sdl3VkShowPass s_stub_show_pass;
+static int s_stub_gui_present_result = -1;   /* -1: gui_present is not expected */
+static unsigned s_stub_gui_presents;
+void sdl3vk_set_present_again(int on) { s_stub_again = on; }
+void sdl3vk_set_show_pass(Sdl3VkShowPass pass) { s_stub_show_pass = pass; }
+int gui_present(uint32_t address, int format, uint32_t row) {
+    if (s_stub_gui_present_result < 0) selftest_unexpected("gui_present");
+    assert(address == 0x04088000u && format == 1 && row == 512u);
+    assert(s_present_again && s_stub_again && !s_stub_show_pass);
+    s_stub_gui_presents++;
+    gui_present_end(s_stub_gui_present_result, !s_stub_gui_present_result);
+    return s_stub_gui_present_result;
+}
+
+static void selftest_present_again(void) {
+    const int on = s_on, sdl3 = s_sdl3, quit = s_quit_requested, ace = g_ace_on;
+    AceBetween *const smooth = s_ace_smooth;
+    s_on = 1;
+    s_sdl3 = 1;
+    s_quit_requested = 0;
+    g_ace_on = 1;
+    for (int c = 0; c < 4; c++) {            /* smooth motion off and on, refused and taken */
+        s_ace_smooth = c & 2 ? (AceBetween *)&s_stub_held : NULL;
+        s_stub_show_pass = c & 2 ? gui_ace_show_pass : NULL;
+        const Sdl3VkShowPass pass = s_stub_show_pass;
+        s_stub_gui_present_result = c & 1;
+        AcePaceStats before, after;
+        ace_pace_stats(&before);
+        const unsigned calls = s_stub_gui_presents;
+        assert(gui_present_again(0x04088000u, 1, 512u) == (c & 1));
+        assert(s_stub_gui_presents == calls + 1u);
+        assert(!s_present_again && !s_stub_again && s_stub_show_pass == pass);
+        ace_pace_stats(&after);              /* a flip's present would be counted here */
+        assert(!memcmp(before.kind, after.kind, sizeof before.kind));
+    }
+
+    /* It would answer an armed capture with a picture that is no frame of the title's. After a
+     * quit, or without the window that draws dialogs, nothing is presented either. */
+    s_stub_gui_present_result = -1;
+    s_stub_capture_armed = 1;
+    assert(gui_present_again(0x04088000u, 1, 512u) == 0);
+    s_stub_capture_armed = 0;
+    s_quit_requested = 1;
+    assert(gui_present_again(0x04088000u, 1, 512u) == 0);
+    s_quit_requested = 0;
+    s_sdl3 = 0;
+    assert(gui_present_again(0x04088000u, 1, 512u) == 0);
+    s_sdl3 = 1;
+    s_on = 0;
+    assert(gui_present_again(0x04088000u, 1, 512u) == 0);
+    s_on = on;
+    s_sdl3 = sdl3;
+    s_quit_requested = quit;
+    s_ace_smooth = smooth;
+    g_ace_on = ace;
+    s_stub_show_pass = NULL;
 }
 
 /* The game's sample reads the host's stick dead zone with the stick: the larger of the active
@@ -6393,6 +6498,30 @@ static void selftest_dialog_host_wiring(void) {
     assert(gui_dialog_host() == 0);
     s_stub_dialog_presenter = 1;
 
+    /* A person at a window that draws no dialogs (#5899): the presenter failure is reported once.
+     * Nothing is reported for a hidden or automated run, or for SR_DIALOG_UI=0. */
+    {
+        const unsigned makes = s_stub_dialog_ui_makes;
+        s_dialog_ui_unavailable = 0;
+        s_stub_dialog_draw_fails = 0u;
+        s_stub_dialog_presenter = 0;
+        selftest_dialog_env("SR_WINDOW_HIDDEN", "1");
+        assert(gui_dialog_host() == 0 && s_stub_dialog_draw_fails == 0u);
+        selftest_dialog_env("SR_WINDOW_HIDDEN", NULL);
+        selftest_dialog_env("SR_PADSCRIPT", "1");
+        assert(gui_dialog_host() == 0 && s_stub_dialog_draw_fails == 0u);
+        selftest_dialog_env("SR_PADSCRIPT", NULL);
+        selftest_dialog_env("SR_DIALOG_UI", "0");
+        assert(gui_dialog_host() == 0 && s_stub_dialog_draw_fails == 0u);
+        selftest_dialog_env("SR_DIALOG_UI", NULL);
+        assert(gui_dialog_host() == 0 && s_stub_dialog_draw_fails == 1u);
+        assert(gui_dialog_host() == 0 && s_stub_dialog_draw_fails == 1u &&
+               s_stub_dialog_ui_makes == makes);
+        s_dialog_ui_unavailable = 0;
+        s_stub_dialog_draw_fails = 0u;
+        s_stub_dialog_presenter = 1;
+    }
+
     /* SR_DIALOG_UI: 0 never shows the dialogs; 1 shows them in a hidden, scripted run too. */
     selftest_dialog_env("SR_DIALOG_UI", "0");
     assert(gui_dialog_host() == 0);
@@ -6470,6 +6599,16 @@ static void selftest_dialog_host_wiring(void) {
         gui_ace_ui_done(1, 0);
         assert(s_stub_dialog_draw_oks == 1u && s_stub_dialog_draw_fails == 0u &&
                gui_dialog_host() == 1);
+
+        /* A present without a dialog says so once it is shown: a closed one is off the window. */
+        s_stub_msg_active = 0;
+        (void)gui_ace_ui_pass(&pass);
+        gui_ace_ui_done(0, 0);
+        assert(s_stub_dialog_draw_oks == 1u);
+        gui_ace_ui_done(1, 0);
+        assert(s_stub_dialog_draw_oks == 2u && s_stub_dialog_draw_fails == 0u);
+        s_stub_dialog_draw_oks = 1u;
+        s_stub_msg_active = 1;
 
         /* A presented frame that missed the message dialog releases the pad and pause. */
         s_stub_ace_ui_record_result = 0;
@@ -6985,6 +7124,16 @@ int main(int argc, char **argv) {
      * same scanout is dropped. */
     assert(present_slot_due());
     assert(!present_slot_due());
+    /* A repeat for a dialog is shown in a slot already taken, and takes none itself. */
+    {
+        const uint64_t next = s_present_next_ns;
+        s_present_again = 1;
+        assert(present_slot_due() && s_present_next_ns == next);
+        s_present_next_ns = 0;
+        assert(present_slot_due() && s_present_next_ns == 0);
+        s_present_next_ns = next;
+        s_present_again = 0;
+    }
 
     s_present_cap = present_cap_from_value("0");
     assert(present_slot_due());
@@ -7015,6 +7164,7 @@ int main(int argc, char **argv) {
     selftest_display_busy_frames();
     selftest_held_present_passes_a_tap_to_the_game();
     selftest_held_present_window_closed_requests_quit();
+    selftest_present_again();
     selftest_renderer_lost_is_a_named_stop(argv[0]);
     selftest_display_unsupported_is_a_named_stop(argv[0]);
     selftest_stick_dead_zone_from_profile();

@@ -1140,6 +1140,11 @@ for the drawing), and a person answers them:
   question only takes input after a frame records its message and both labels and presents
   successfully. The text check rejects missing glyphs and truncated messages. A partially
   clipped draw can still count as recorded. Input from before presentation is discarded.
+- **A still picture.** When a dialog, a list question or a keyboard field opens, its cursor or text
+  changes, or it closes, the picture already there is shown again at the next VBLANK, so a game that
+  shows no new picture while it waits can still be answered, and the marked button is the one Cross
+  gives. A refused present is tried again at the VBLANK after.
+  The repeat is no game frame: no frame count, capture or recording includes it.
 - **Save list.** Up and Down choose a row, Cross confirms, Circle cancels the dialog. Saving
   onto a row that already holds a save asks "Overwrite this save data?" first, and a delete
   chosen on the list asks "Delete this save data?"; both questions start on No. A list dialog
@@ -1164,10 +1169,11 @@ names a row; one with no save list has `saveName`'s save as its one row, so it d
 save only when `SR_SAVEDATA_LIST_SELECT` names it
 ([#3473](https://github.com/Jstar269/nakagawa-recomp/issues/3473)). `SR_DIALOG_UI=1` shows the dialogs in such a run too, and a route then answers them
 with ordinary `PRESS` steps; `SR_DIALOG_UI=0` never shows them. A window that cannot make the
-in-game UI (its fonts or its Vulkan pass) says so once on stderr and answers at once as well.
-If creating or drawing the UI fails, the current and later cancellable Yes/No questions answer
-No, like Circle. That host fallback is unmeasured on PSP. OK-only and no-cancel dialogs keep
-their default answer.
+in-game UI (its fonts or its Vulkan pass) says so once on stderr and answers at once as well, and so
+does the GDI window, which draws no dialogs. With a person at such a window, the current and later
+Yes/No questions answer No, whatever their default button, and the log names each question
+(`the window could not show the question "..."; answered NO`). That host fallback is unmeasured on a
+PSP. OK-only dialogs keep their default answer.
 
 ### Scripted keyboard answers
 

@@ -234,6 +234,7 @@ static VkResult pstep_after(int step, VkResult r) {
 /* Game-frame presents never wait for the presentation engine while this is set
  * (sdl3vk_set_present_nowait); the s_present_busy_* counts are the frames returned not shown. */
 static int      s_present_nowait = 0;
+static int      s_present_again = 0;   /* sdl3vk_set_present_again */
 static uint64_t s_present_busy_image = 0;  /* acquire: the presentation engine held every image */
 static uint64_t s_present_busy_slot = 0;   /* the frame slot's submission was still pending */
 static uint64_t s_present_busy_surface = 0;  /* the window had no surface (Android background) */
@@ -284,6 +285,7 @@ static VkResult present_acquire(uint64_t timeout, VkSemaphore sem, uint32_t *idx
 }
 
 void sdl3vk_set_present_nowait(int on) { s_present_nowait = on ? 1 : 0; }
+void sdl3vk_set_present_again(int on) { s_present_again = on ? 1 : 0; }
 uint64_t sdl3vk_present_busy_count(void) {
     return s_present_busy_image + s_present_busy_slot + s_present_busy_surface;
 }
@@ -4989,7 +4991,7 @@ static int present_common(VkImage src, int srcw, int srch, const uint32_t *uploa
 
         /* SR_VIDEOREC_DIR: the shown picture, scaled as the window shows it, for the recorder. */
         rec_in_submit = 0;
-        if (rec_on() && sr_videorec_wants_frames()) {
+        if (!s_present_again && rec_on() && sr_videorec_wants_frames()) {
             const char *rec_why = NULL;
             if (rec_record(cmd, f, show, showw, showh, &rec_why)) {
                 rec_in_submit = 1;
@@ -5231,10 +5233,15 @@ fail_quit:
     return 0;
 }
 
+/* The present's host cost, and one more present unless it repeats a picture for a dialog. */
+static void present_done(uint64_t started, int result) {
+    if (started) sr_perf_present_done(started, s_present_again ? 0 : result);
+}
+
 int sdl3vk_present_rgba(const uint32_t *px) {
     uint64_t started = sr_perf_now_ns();
     int result = present_common(VK_NULL_HANDLE, PSP_W, PSP_H, px, NULL);
-    if (started) sr_perf_present_done(started, result);
+    present_done(started, result);
     return result;
 }
 
@@ -5245,7 +5252,7 @@ static int present_upload(const uint32_t *px, int w, int h, const OskHitMap *key
     }
     uint64_t started = sr_perf_now_ns();
     int result = present_common(VK_NULL_HANDLE, w, h, px, keyboard);
-    if (started) sr_perf_present_done(started, result);
+    present_done(started, result);
     return result;
 }
 
@@ -5274,7 +5281,7 @@ int sdl3vk_present_image(void *vk_image) {
     /* 512x272 GE target: only the visible 480x272 region is shown */
     uint64_t started = sr_perf_now_ns();
     int result = present_common((VkImage)vk_image, PSP_W, PSP_H, NULL, NULL);
-    if (started) sr_perf_present_done(started, result);
+    present_done(started, result);
     return result;
 }
 
@@ -5289,7 +5296,7 @@ int sdl3vk_present_image_ex(void *vk_image, int srcw, int srch) {
     }
     uint64_t started = sr_perf_now_ns();
     int result = present_common((VkImage)vk_image, srcw, srch, NULL, NULL);
-    if (started) sr_perf_present_done(started, result);
+    present_done(started, result);
     return result;
 }
 
@@ -5297,7 +5304,7 @@ int sdl3vk_present_held(void) {
     if (!s_show_pass) return 0;
     uint64_t started = sr_perf_now_ns();
     int result = present_common(VK_NULL_HANDLE, PSP_W, PSP_H, NULL, NULL);
-    if (started) sr_perf_present_done(started, result);
+    present_done(started, result);
     return result;
 }
 
