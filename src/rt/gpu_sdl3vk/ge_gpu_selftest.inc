@@ -3199,9 +3199,9 @@ static int coherence_mip_hook_level(const CohMipCase *c, int persp, float rw, in
     return g == 255u - r ? (int)(r >> 6) : -1;
 }
 
-/* Per-fragment levels of detail through the hooks (#1373): psp.frag takes q from the
- * interpolated 1/w in slope mode, and in automatic mode the footprint from the quotient
- * rule raster_tri uses, (d(u/w) - u d(1/w)) / (1/w), per PSP pixel. Only the level is
+/* Per-fragment levels of detail through the hooks (#1373): psp.frag takes a triangle's as
+ * raster_tri does, from the gradient of u/w and v/w per PSP pixel over 1/w (mip-span holds the
+ * cells whose 1/w varies), and a sprite's from its footprint. Only the level is
  * checked, so this also runs alone at SR_GPU_SCALE=2 and 4 (SR_GPU_COHERENCE_CASE=mip-lod),
  * where a device pixel's footprint is 1/scale of a PSP pixel's. */
 static int coherence_run_mip_lod(void) {
@@ -3430,6 +3430,8 @@ static int coherence_run_mip_clut(void) {
     return all;
 }
 
+static int coherence_run_mip_span(void);   /* below, with the transform-mode lists */
+
 static int coherence_run_mip_levels(void) {
     static const CohMipCase cases[] = {
         /* Constant mode: the bias is the level, clamped to the highest level; one half
@@ -3486,6 +3488,7 @@ static int coherence_run_mip_levels(void) {
     if (!coherence_run_mip_level_dirty_same_state()) ok = 0;
     if (!coherence_run_mip_shadow()) ok = 0;
     if (!coherence_run_mip_lod()) ok = 0;
+    if (!coherence_run_mip_span()) ok = 0;
     if (!coherence_run_mip_slope_change()) ok = 0;
     if (!coherence_run_mip_clut()) ok = 0;
     coherence_mip_reset_state();
@@ -6878,6 +6881,177 @@ static void ptp_transform_setup(StpList *l, int outside) {
     stp_emit(l, 0xCD, tfz_f24(1.0f));
     stp_emit(l, 0xCE, tfz_f24(0.6f));
     stp_emit(l, 0xCF, 0x3060C0u);
+}
+
+/* mip-span (#5779): a triangle's automatic and slope levels of detail are one value per span of 4
+ * pixels in a row, from the span's reference pixel, on the GPU as in ge.c raster_tri
+ * (raster_tri_lod_span, PSP-GE-MIP-001). Each cell draws one list of triangles on both and compares
+ * the pictures. Every level of the texture is one colour, so a pixel names its level (or, with a
+ * linear mipmap filter, its blend of two) and no other rule of sampling can differ. The pictures may
+ * differ in coverage at a pixel on a triangle's edge, which one renderer draws and the other leaves
+ * black: those few are counted apart. The random meshes hold triangles of every shape, slivers included, whose
+ * spans start at a left edge or at the scissor's, and whose 1/w differs from vertex to vertex.
+ * Above 1x a device pixel by an edge can belong to a triangle that does not hold the guest pixel's
+ * centre, so only the wall runs there: one triangle whose 1/w changes along x alone, compared inside
+ * its left part, where the device pixel read back must show the 1x level. Software/Vulkan agreement
+ * is not a PSP measurement; hle_thread_selftest.c test_ge_mip_cells_match_psp has those cells. */
+#define MSP_TEX   0x08420000u              /* level L at MSP_TEX + L * 0x4000, 64 x 64 at level 0 */
+#define MSP_VERTS 0x08440000u
+#define MSP_FB    0x04160000u
+#define MSP_TRIS  160u
+
+enum { MSP_RANDOM, MSP_WALL, MSP_THROUGH };
+typedef struct MspCell {
+    const char *name;
+    int mesh;
+    uint32_t mode, bias16, tflt;           /* TEXLEVEL mode and bias, TEXFILTER */
+    float slope;                           /* TEXLODSLOPE */
+    int matrix;                            /* texture map mode 1, with a q that changes per vertex */
+    uint32_t left;                         /* the scissor's first column */
+    int tolerance;
+} MspCell;
+
+static uint32_t msp_level_colour(unsigned level) { return 0xFF000000u | (0x3C3C3Cu * level + 0x101010u); }
+
+static uint32_t msp_list(const MspCell *c) {
+    for (unsigned level = 0; level < 4u; level++) {
+        const unsigned size = 64u >> level;
+        uint32_t *t = (uint32_t *)SR_HOST(MSP_TEX + level * 0x4000u);
+        for (unsigned i = 0; i < size * size; i++)
+            t[i] = msp_level_colour(level);
+    }
+    StpList l;
+    stp_begin(&l, MSP_FB, 3u, 0);
+    stp_emit(&l, 0x24, 0); stp_emit(&l, 0x21, 0);
+    stp_emit(&l, 0xD4, c->left);
+    for (uint32_t level = 0; level < 4u; level++) {
+        const uint32_t addr = MSP_TEX + level * 0x4000u, log2 = 6u - level;
+        stp_emit(&l, 0xA0 + level, addr & 0x00FFFFFFu);
+        stp_emit(&l, 0xA8 + level, (64u >> level) | ((addr & 0xFF000000u) >> 8));
+        stp_emit(&l, 0xB8 + level, (log2 << 8) | log2);
+    }
+    stp_emit(&l, 0xC2, 3u << 16);
+    stp_emit(&l, 0xC8, c->mode | (c->bias16 & 0xFFu) << 16);
+    stp_emit(&l, 0xD0, tfz_f24(c->slope));
+    stp_emit(&l, 0xC0, c->matrix ? 1u | (1u << 8) : 0u);   /* the matrix takes u, v */
+    stp_emit(&l, 0xC3, 3); stp_emit(&l, 0xC6, c->tflt); stp_emit(&l, 0xC7, 0);
+    stp_emit(&l, 0xC9, 3u | (1u << 8));
+    stp_emit(&l, 0x1E, 1);
+    ptp_transform_setup(&l, 0);
+    stp_emit(&l, 0x1F, 0);
+    stp_emit(&l, 0xD6, 0); stp_emit(&l, 0xD7, 0xFFFFu);
+    /* s = 4 u, t = v, q = 0.25 u + 1: ge.c divides at the vertex. */
+    static const float tgen[12] = { 4, 0, 0.25f, 0, 1, 0, 0, 0, 0, 0, 0, 1 };
+    stp_emit(&l, 0x40, 0);
+    for (int k = 0; k < 12; k++) stp_emit(&l, 0x41, tfz_f24(tgen[k]));
+    RawSpriteVtx *v = (RawSpriteVtx *)SR_HOST(MSP_VERTS);
+    const uint32_t n = c->mesh == MSP_WALL ? 3u : MSP_TRIS * 3u;
+    for (uint32_t i = 0; i < n; i++) {
+        const uint32_t h = wrap_hash(0x57790u + i), g = wrap_hash(0x57791u + i * 7u), t = i / 3u;
+        const uint32_t at = wrap_hash(0x57792u + t);
+        /* A third of the triangles are up to 7 pixels wide, a third up to 40, the rest up to 300. */
+        const uint32_t wide = t % 3u == 0u ? 7u : t % 3u == 1u ? 40u : 300u;
+        float x = (float)(at % 440u) + (float)(h % (wide * 16u)) / 16.0f;
+        float y = (float)((at >> 12) % 232u) + (float)((h >> 16) % (120u * 16u)) / 16.0f;
+        float z = -1.2f + (float)(g % 4801u) / 1000.0f;     /* w = 0.5 z + 2: 1.4 to 3.8 */
+        float tu = (float)((g >> 13) & 255u) / 32.0f, tv = (float)(h >> 24) / 32.0f;
+        if (t % 4u == 3u) { x = floorf(x) + 0.5f; y = floorf(y) + 0.5f; }   /* centres lie on edges */
+        if (c->mesh == MSP_WALL) {
+            x = i == 1u ? 480.0f : 0.0f; y = i == 2u ? 272.0f : 0.0f;
+            z = i == 1u ? 3.6f : -1.2f;
+            tu = i == 1u ? 40.0f : 0.0f; tv = i == 2u ? 2.0f : 0.0f;
+        }
+        if (c->mesh == MSP_THROUGH) {
+            v[i] = (RawSpriteVtx){ tu * 16.0f, tv * 16.0f, x, y, 0.0f };
+        } else {
+            const float w = 0.5f * z + 2.0f;
+            v[i] = (RawSpriteVtx){ tu, tv, (x - 240.0f) / 240.0f * w, (136.0f - y) / 136.0f * w, z };
+        }
+    }
+    stp_emit(&l, 0x12, 3u | (3u << 7) | (c->mesh == MSP_THROUGH ? 1u << 23 : 0u));
+    stp_emit(&l, 0x01, MSP_VERTS & 0x00FFFFFFu);
+    stp_emit(&l, 0x04, (3u << 16) | n);
+    stp_emit(&l, 0xC0, 0); stp_emit(&l, 0xC2, 0); stp_emit(&l, 0xC6, 0); stp_emit(&l, 0xC8, 0);
+    stp_emit(&l, 0xD4, 0);
+    stp_emit(&l, 0x1E, 0);
+    stp_end(&l);
+    return 0x08040000u;
+}
+
+static int coherence_run_mip_span(void) {
+    static const MspCell cells[] = {
+        { "auto",          MSP_RANDOM,  0u, 0u,    0x004u, 0.0f,  0, 0u,   0 },
+        { "auto-between",  MSP_RANDOM,  0u, 0xF8u, 0x006u, 0.0f,  0, 0u,   1 },
+        { "slope",         MSP_RANDOM,  2u, 0u,    0x004u, 0.75f, 0, 0u,   0 },
+        { "scissor-left",  MSP_RANDOM,  0u, 0u,    0x006u, 0.0f,  0, 203u, 1 },
+        { "matrix",        MSP_RANDOM,  0u, 0u,    0x006u, 0.0f,  1, 0u,   1 },
+        { "through",       MSP_THROUGH, 0u, 0u,    0x006u, 0.0f,  0, 0u,   1 },
+        { "wall",          MSP_WALL,    0u, 0u,    0x006u, 0.0f,  0, 0u,   1 },
+        { "wall-slope",    MSP_WALL,    2u, 0u,    0x006u, 0.75f, 0, 0u,   1 },
+        { "wall-matrix",   MSP_WALL,    0u, 0x10u, 0x006u, 0.0f,  1, 0u,   1 },
+    };
+    const size_t bytes = (size_t)FB_W * FB_H * 4u;
+    uint32_t *fb = (uint32_t *)SR_HOST(MSP_FB), *gpu = (uint32_t *)malloc(bytes);
+    if (!gpu) { fprintf(stderr, "gpu coherence selftest [mip-span]: no reference buffer\n"); return 0; }
+    const GeState saved = *s_ge;
+    int ok = 1;
+    for (size_t i = 0; i < sizeof cells / sizeof cells[0]; i++) {
+        const MspCell *c = &cells[i];
+        if (s_scale > 1 && c->mesh != MSP_WALL) continue;
+        const uint32_t list = msp_list(c);
+        coherence_reset_targets();
+        memset(fb, 0, bytes);
+        sr_gpu_vram_dirty(MSP_FB, (uint32_t)bytes);
+        ge_set_gpu_hooks(&k_hooks);
+        const unsigned long long fallback0 = s_replay_stats.fallback_prims;
+        ge_run_list(list, 0);
+        const unsigned long long fell = s_replay_stats.fallback_prims - fallback0;
+        GeGpuFbDescriptor desc = { .addr = MSP_FB, .format = 3, .stride = FB_W, .width = 480, .height = 272 };
+        int cell_ok = gegpu_sync_guest_fb(&desc) && fell == 0u;
+        if (cell_ok) {
+            memcpy(gpu, fb, bytes);
+            memset(fb, 0, bytes);
+            ge_set_gpu_hooks(NULL);
+            ge_run_list(list, 0);
+            ge_set_gpu_hooks(&k_hooks);
+        }
+        /* Above 1x: the part of the wall well inside its diagonal. */
+        const unsigned w = s_scale > 1 ? 200u : 480u, h = s_scale > 1 ? 120u : 272u;
+        unsigned drawn = 0, differ = 0, edge = 0, fx = 0, fy = 0;
+        uint32_t seen[8] = { 0 };
+        unsigned colours = 0;
+        for (unsigned y = 0; cell_ok && y < h; y++)
+            for (unsigned x = 0; x < w; x++) {
+                const uint32_t want = fb[y * FB_W + x], got = gpu[y * FB_W + x];
+                if (want) drawn++;
+                if (!want != !got) { edge++; continue; }
+                unsigned k = 0;
+                while (k < colours && seen[k] != want) k++;
+                if (k == colours && colours < 8u) seen[colours++] = want;
+                int d = 0;
+                for (unsigned s = 0; s < 32u; s += 8u) {
+                    const int delta = (int)((got >> s) & 0xFFu) - (int)((want >> s) & 0xFFu);
+                    if (delta < -c->tolerance || delta > c->tolerance) d = 1;
+                }
+                if (d && !differ++) { fx = x; fy = y; }
+            }
+        /* Drawn, and with more than two levels (or blends of them), or the cell proves nothing. */
+        if (!cell_ok || differ || edge > 8u || drawn < 5000u || colours < 3u) {
+            fprintf(stderr, "gpu coherence selftest [mip-span %s]: scale=%d readback=%d fallback=%llu drawn=%u "
+                    "colours=%u%s edge=%u differing=%u, first (%u,%u) gpu=%08x software=%08x\n", c->name, s_scale, cell_ok,
+                    fell, drawn, colours, colours == 8u ? "+" : "", edge, differ, fx, fy, gpu[fy * FB_W + fx],
+                    fb[fy * FB_W + fx]);
+            ok = 0;
+            continue;
+        }
+        printf("gpu coherence selftest: PASS mip-span %-14s scale=%d drawn=%u edge=%u differing=0 (tolerance %d)\n",
+               c->name, s_scale, drawn, edge, c->tolerance);
+    }
+    *s_ge = saved;
+    ge_state_note_external_write();
+    free(gpu);
+    coherence_reset_targets();
+    return ok;
 }
 
 /* Lines on the GPU path. hook_line runs ge.c draw_line_vtx's DDA and draws each pixel's own
@@ -21411,6 +21585,7 @@ static int coherence_selftest_cases(void) {
         if (strcmp(only, "batch-state-elision") == 0) return coherence_run_batch_state_elision();
         if (strcmp(only, "scaled-upload") == 0) return coherence_run_scaled_upload();
         if (strcmp(only, "mip-lod") == 0) return coherence_run_mip_lod();
+        if (strcmp(only, "mip-span") == 0) return coherence_run_mip_span();
         if (strcmp(only, "mip-clut") == 0) return coherence_run_mip_clut();
         if (strcmp(only, "readback-rows") == 0) return coherence_run_readback_rows();
         if (strcmp(only, "sprite-scaled") == 0) return coherence_run_sprite_scaled();

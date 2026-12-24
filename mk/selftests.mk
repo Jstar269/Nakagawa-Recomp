@@ -1643,6 +1643,8 @@ gpu-coherence-selftest: $(GPU_COHERENCE_BIN)
 	$(GPU_COHERENCE_RUN) --twin native --scale 2 --case target-rekey
 	$(GPU_COHERENCE_RUN) --scale 2 --case mip-lod
 	$(GPU_COHERENCE_RUN) --scale 4 --case mip-lod
+	$(GPU_COHERENCE_RUN) --scale 2 --case mip-span
+	$(GPU_COHERENCE_RUN) --scale 4 --case mip-span
 	$(GPU_COHERENCE_RUN) --scale 4 --case mip-clut
 	$(GPU_COHERENCE_RUN) --scale 2 --case readback-rows
 	$(GPU_COHERENCE_RUN) --scale 4 --case readback-rows

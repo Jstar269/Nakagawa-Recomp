@@ -33,7 +33,9 @@ layout(location = 0) noperspective in vec2  v_uv;
 layout(location = 1) noperspective in float v_rw;
 layout(location = 2) noperspective in float v_fog;
 layout(location = 3) noperspective in vec4  v_color;
-layout(location = 4) flat in vec4 v_uvbox;   /* edge clamp range (ge_gpu.c uv_edge_axis) */
+layout(location = 4) flat in uvec4 v_uvbox;  /* raw bits: edge clamp range (ge_gpu.c uv_edge_axis), or a
+                                                triangle's level of detail (ge_gpu.c tri_lod_box) */
+layout(location = 6) flat in vec2 v_vtxa;    /* vertex A of that triangle, in guest pixels */
 
 #ifndef SR_DST_INTERLOCK
 layout(location = 0) out vec4 o_color;
@@ -78,7 +80,7 @@ layout(set = 2, binding = 0) uniform sampler2D u_dst;
  * ge_gpu.c routes here only states whose depth-fail and depth-tested stencil-fail ops
  * are KEEP, so a discard is exact wherever the depth test runs in the pipeline.
  * 16384 per-fragment level of detail (#1373): TEXLEVEL automatic or slope mode, chosen
- * per fragment as ge.c tex_detail16 and ge_tex_level_pick choose it; cfg.y bits 24-31 =
+ * per fragment, or per 4-pixel span of a triangle (#5779), as ge.c tex_detail16 and ge_tex_level_pick choose it; cfg.y bits 24-31 =
  * slope mode | mipmap-linear << 1 | highest level << 2, texenv.a = TEXLODSLOPE,
  * fogcol.a = the TEXLEVEL bias in 1/16 (the sampler spans every level).
  * 32768 constant stencil (ge_gpu.c stencil_fixed_alpha): an 8888 stencil state that reads
@@ -167,6 +169,45 @@ int stencil_op(int op, int old, int ref, int fbfmt) {
  * mantissa bits (PSP-GE-MIP-001). */
 int lod_log16(float f) {
     return int((floatBitsToUint(f) >> 19) & 0xFFFu) - 127 * 16;
+}
+
+/* ge.c raster_tri's edge function of the edge p -> q at `at` (1/16 pixels), positive inside: its sign.
+ * The products need up to 37 bits. */
+int lod_edge(ivec2 p, ivec2 q, ivec2 at) {
+    int ah, al, bh, bl;
+    imulExtended(q.x - p.x, at.y - p.y, ah, al);
+    imulExtended(q.y - p.y, at.x - p.x, bh, bl);
+    if (ah != bh) return ah > bh ? 1 : -1;
+    return al == bl ? 0 : uint(al) > uint(bl) ? 1 : -1;
+}
+
+/* Whether the triangle a, b, c (inside positive, 1/16 pixels) covers the centre of guest pixel `px`,
+ * which lies left of a covered pixel of its row. A centre on an edge is then on a left edge, which
+ * ge.c raster_tri's top-left rule counts as covered. */
+bool lod_covers(ivec2 a, ivec2 b, ivec2 c, ivec2 px) {
+    ivec2 at = px * 16 + 8;
+    return lod_edge(a, b, at) >= 0 && lod_edge(b, c, at) >= 0 && lod_edge(c, a, at) >= 0;
+}
+
+/* The 1/w a transform-mode triangle's level of detail reads (ge.c raster_tri_lod_span,
+ * PSP-GE-MIP-001): at the reference pixel of the fragment's span of 4 guest pixels in a row, its
+ * second pixel, or its first covered pixel when that lies further right. The plane is evaluated from
+ * this fragment's own 1/w and the plane's change per pixel (tri_lod_box). Above 1x the span, its
+ * pixels and their coverage are the 1x picture's, so a level still changes only every 4 guest pixels
+ * along a row, while each device row reads the plane at its own height. */
+float lod_span_q(float scale) {
+    ivec2 px = ivec2(gl_FragCoord.xy) / int(scale);
+    int ref = (px.x & ~3) + 1;
+    if (px.x > ref) {
+        ivec2 a = ivec2(v_vtxa * 16.0);
+        ivec2 b = ivec2(bitfieldExtract(int(v_uvbox.x), 0, 17), bitfieldExtract(int(v_uvbox.y), 0, 17));
+        ivec2 c = ivec2(bitfieldExtract(int(v_uvbox.z), 0, 17),
+                        bitfieldExtract(int((v_uvbox.z >> 17) | (v_uvbox.y >> 26) << 15), 0, 17));
+        if (lod_edge(a, b, c) < 0) { ivec2 t = b; b = c; c = t; }
+        int left = int(bitfieldExtract(v_uvbox.y, 17, 9));   /* the scissor's first column */
+        while (ref < px.x && (ref < left || !lod_covers(a, b, c, ivec2(ref, px.y)))) ref++;
+    }
+    return v_rw + (float(ref) + 0.5 - gl_FragCoord.x / scale) * uintBitsToFloat(v_uvbox.w);
 }
 
 /* An 8-bit alpha on the native lattice of framebuffer format `fbfmt`. */
@@ -264,8 +305,10 @@ void main() {
             /* Above 1x a screen-aligned through-mode primitive carries the coordinates its 1x
              * pixel centres sample (ge_gpu.c, edge clamp): a device sample in an edge pixel's
              * outer half takes the edge pixel's own coordinate instead of reaching past it. */
-            if (v_uvbox.x <= v_uvbox.z) uv.x = clamp(uv.x, v_uvbox.x, v_uvbox.z);
-            if (v_uvbox.y <= v_uvbox.w) uv.y = clamp(uv.y, v_uvbox.y, v_uvbox.w);
+            bool lod_tri = (flags & (16384 | 16)) == (16384 | 16) && (v_uvbox.y >> 31) != 0u;
+            vec4 uvbox = lod_tri ? vec4(1.0, 1.0, 0.0, 0.0) : uintBitsToFloat(v_uvbox);
+            if (uvbox.x <= uvbox.z) uv.x = clamp(uv.x, uvbox.x, uvbox.z);
+            if (uvbox.y <= uvbox.w) uv.y = clamp(uv.y, uvbox.y, uvbox.w);
             vec2 uv_ct = ct_snap(uv);   /* the coordinate the color test's exact texel takes */
             uv = floor(uv * 4096.0 + vec2(0.5)) / 4096.0;
             /* Flags bits 17-19: the bound texture is a scaled copy of the guest's (texture
@@ -339,18 +382,27 @@ void main() {
                 t = (rtt_near || rtt_seam) ? vec4(0.0)    /* fetched below */
                                            : textureGrad(u_tex, uv / pc.texsize.xy, rtt_gdx, rtt_gdy) * 255.0;
             } else if ((flags & 16384) != 0) {
-                /* ge.c tex_detail16: automatic mode is log16 of the footprint (the larger
-                 * squared length of the level-0 texel coordinate's screen derivatives, each
-                 * the quotient rule's (d(u rw) - u d(rw)) / rw, as raster_tri takes them);
-                 * slope mode is 16 + log16(TEXLODSLOPE) - log16(q), q = 1/w. Then
+                /* ge.c tex_detail16. A transform-mode triangle (tri_lod_box) takes one value per
+                 * span of 4 pixels: automatic mode is log16 of the largest gradient of u q and
+                 * v q less log16(q), slope mode 16 + log16(TEXLODSLOPE) - log16(q), with q = 1/w
+                 * at the span's reference pixel. A through-mode triangle has q = 1 and its
+                 * gradient in a free axis of the box. Everything else (sprites, and triangles
+                 * clamped on both axes) has a constant q and takes log16 of the footprint, the
+                 * larger length of the texel coordinate's screen derivatives. Then
                  * ge_tex_level_pick: nearest level (one half up) or level + blend in 1/16,
                  * clamped to the highest level. A level of detail above 0 filters by the
                  * minification field (ge.c shade), and an explicit LOD of 0.25 keeps the
                  * sampler on it while nearest mipmap mode stays on level 0. */
                 int lcfg = (pc.cfg.y >> 24) & 0xFF, lmax = (lcfg >> 2) & 7;
                 int detail16 = int(pc.fogcol.a);
+                float q = lod_tri ? lod_span_q(lod_scale) : v_rw;
+                float rho = uvbox.x > uvbox.z ? uvbox.z : uvbox.y > uvbox.w ? uvbox.w : 0.0;
                 if ((lcfg & 1) != 0) {
-                    detail16 += 16 + lod_log16(pc.texenv.a) - lod_log16(v_rw);
+                    detail16 += 16 + lod_log16(pc.texenv.a) - lod_log16(q);
+                } else if (lod_tri) {
+                    detail16 += int(bitfieldExtract(v_uvbox.x, 17, 12)) - 127 * 16 - lod_log16(q);
+                } else if (rho > 0.0) {
+                    detail16 += lod_log16(rho);
                 } else {
                     vec2 u0 = v_uv / rw;
                     vec2 dx = (duv_dx - u0 * drw_dx) / rw, dy = (duv_dy - u0 * drw_dy) / rw;
@@ -376,7 +428,7 @@ void main() {
                 vec2 gs = 1.0 / (rw * lod_scale * pc.texsize.xy);
                 vec2 gdx = (duv_dx - u0 * drw_dx) * gs, gdy = (duv_dy - u0 * drw_dy) * gs;
                 t = textureGrad(u_tex, uv / pc.texsize.xy, gdx, gdy) * 255.0;
-            } else if (v_uvbox.x <= v_uvbox.z || v_uvbox.y <= v_uvbox.w) {
+            } else if (uvbox.x <= uvbox.z || uvbox.y <= uvbox.w) {
                 /* A clamped primitive (through mode, so rw is 1) takes its footprint from the
                  * unclamped coordinate: a clamped band has the same minification or
                  * magnification as the rest of the primitive instead of a zero footprint. */
