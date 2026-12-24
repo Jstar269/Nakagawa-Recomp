@@ -5926,6 +5926,7 @@ static void test_settings_pages(void) {
            drawn once the box is scrolled to it: read the box through to its end. */
         static const char *const told[] = {
             "the ID of the game you start, for example ULUS12345", "- Your Nickname: ",
+            "- Your name gets an invisible mark there,", "be counted.",
             "The people who run the server can see your IP address.",
             "The connection is not encrypted."};
         CHECK(flow_case_text_whole(FLOW_SETTINGS_ONLINE_PLAY_CARD, 960, 540,
