@@ -1097,6 +1097,46 @@ static void test_lobby_tries_each_resolved_address(void) {
     srv_destroy(&srv);
 }
 
+/* socom.cc has an IPv6 address whose lobby port drops connections without an answer, so a device
+ * with IPv6 never got into a room. A silent address may cost no time when it is an IPv6 one, and
+ * about two seconds when it is an IPv4 one; the game waits five. */
+static void test_lobby_passes_over_a_silent_address(void) {
+    static const struct {
+        NkRelayTestSilentAddr kind;
+        uint64_t least_ms, most_ms;
+        const char *what;
+    } cases[] = {{NK_RELAY_TEST_SILENT_IPV6, 0u, 1500u, "a silent IPv6 address"},
+                 {NK_RELAY_TEST_SILENT_IPV4, 1500u, 4500u, "a silent IPv4 address"}};
+    static const uint8_t mac[6] = {0x02, 0x41, 0x42, 0x43, 0x44, 0x45};
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        TestServer srv;
+        srv_init(&srv);
+        NkAdhocRelayConfig cfg = {"127.0.0.1", srv.lobby_port, srv.data_port, NK_RELAY_PORT_OFFSET};
+        NkAdhocRelayClient *c = nk_relay_client_create(&cfg);
+        CHECK(c != NULL, "%s: client created", cases[i].what);
+        NkAdhocTransport *t = nk_relay_client_transport(c);
+        nk_relay_client_set_silent_addr_for_test(cases[i].kind);
+        const uint64_t start = test_now_ms();
+        CHECK(t->ops->login(t, mac, "Silent", "ULUS10003") == NK_NET_OK, "%s: login queued",
+              cases[i].what);
+        while (test_now_ms() - start < 6000u && !nk_relay_client_lobby_connected(c) &&
+               !nk_relay_client_lobby_dead(c)) {
+            srv_pump(&srv);
+            t->ops->pump(t);
+            test_sleep_ms(2u);
+        }
+        const uint64_t took = test_now_ms() - start;
+        nk_relay_client_set_silent_addr_for_test(NK_RELAY_TEST_SILENT_NONE);
+        CHECK(nk_relay_client_lobby_connected(c), "%s: the lobby connected (error '%s')",
+              cases[i].what, nk_relay_client_last_error(c));
+        CHECK(took >= cases[i].least_ms && took <= cases[i].most_ms, "%s: took %u ms",
+              cases[i].what, (unsigned)took);
+        t->ops->logout(t);
+        nk_relay_client_destroy(c);
+        srv_destroy(&srv);
+    }
+}
+
 /* Audit 2026-11-17 (F-23278c14): a descriptor can reach FD_SETSIZE only when the open-file
  * limit allows it, and a stock Linux shell's soft limit is 1024 (macOS: 256). The case raises
  * the soft limit within the hard limit first and restores it after; where even the hard limit
@@ -1364,6 +1404,7 @@ int main(void) {
     test_pdp_burst_waits_for_queue_room();
     test_ptp_port_reuse();
     test_lobby_tries_each_resolved_address();
+    test_lobby_passes_over_a_silent_address();
     test_posix_high_fd_above_fd_setsize();
     test_async_dns_resolve_nonblocking_and_failure();
     test_destroy_detaches_pending_resolve();
