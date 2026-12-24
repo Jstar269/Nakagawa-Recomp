@@ -845,7 +845,8 @@ typedef enum {
     PLAYER_UI_SETTINGS_OPEN_NEWS_LINK,           /* choice_index names the item */
     PLAYER_UI_SETTINGS_OPEN_DOC_LICENSE,         /* notices: open bundled LICENSE in-app (#4642) */
     PLAYER_UI_SETTINGS_OPEN_DOC_NOTICE,          /* notices: open bundled NOTICE.md in-app */
-    PLAYER_UI_SETTINGS_OPEN_DOC_CREDITS          /* notices: open bundled CREDITS.md in-app */
+    PLAYER_UI_SETTINGS_OPEN_DOC_CREDITS,         /* notices: open bundled CREDITS.md in-app */
+    PLAYER_UI_SETTINGS_TOGGLE_CROSS_PLAY         /* Play with PSP and PPSSPP players (#4952) */
 } PlayerUiSettingsOp;
 
 /* Settings > Enhanced: every PlayerEnhancedPart belongs to one visual group. The macro is the
@@ -1104,6 +1105,7 @@ typedef struct {
     bool online_play_console_id_locked;   /* a game runs: New console ID waits */
     const char *online_play_console_note; /* the last New console ID's result, or NULL */
     const char *online_play_port_offset;  /* "10000" */
+    bool cross_play;                      /* Play with PSP and PPSSPP players (#4952) */
     /* The card: the exact server it names and the nickname it sends. */
     const char *online_play_card_server;
     /* What the card's server reads as (nk_adhoc_relay_parse_server): the host and the two
@@ -1716,6 +1718,7 @@ enum {
     PLAYER_UI_ID_SETTINGS_DOC_LICENSE = 0x45BEu,      /* notices: open bundled LICENSE (#4642) */
     PLAYER_UI_ID_SETTINGS_DOC_NOTICE = 0x45BFu,       /* notices: open bundled NOTICE.md */
     PLAYER_UI_ID_SETTINGS_DOC_CREDITS = 0x45C1u,      /* notices: open bundled CREDITS.md */
+    PLAYER_UI_ID_SETTINGS_CROSS_PLAY = 0x45C2u,       /* Online play: Play with PSP and PPSSPP players */
     PLAYER_UI_ID_CONTROLLER_BUTTON_BASE = 0x4600u,   /* + the control, 0-18 */
     PLAYER_UI_ID_CONTROLLER_DEADZONE_DOWN = 0x4621u,
     PLAYER_UI_ID_CONTROLLER_DEADZONE_UP = 0x4622u,

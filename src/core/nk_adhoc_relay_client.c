@@ -29,7 +29,8 @@
  *     of dropping datagrams; nk_relay_client_is_shut_down.
  *   - 2026-12-23: the room tag in the login, and a join refused for it (#4952).
  *   - 2026-12-24: the client compares the room tags itself, leaves a room it does not match and
- *     keeps out later players who do not match (#4952).
+ *     keeps out later players who do not match (#4952); a join waits for a member who may be about
+ *     to leave under that rule, and players with no tag may be kept out by choice.
  */
 
 #ifndef _WIN32
@@ -149,6 +150,9 @@ static unsigned relay_counter_read(RelayCounter *c) {
  * fill it: what the caller takes makes room, and the BSSID that ends the wait can be read. */
 #define NK_RELAY_MAX_HELD (NK_NET_EVENT_QUEUE / 2u)
 #define NK_RELAY_MAX_KEPT_OUT 16u
+/* How long a join waits for the leave of a member who may be on the way out. Well under the 5 s after
+ * which the HLE layer gives a join up. */
+#define NK_RELAY_RIVAL_WAIT_MS UINT64_C(2000)
 
 /* The addresses a server name resolved to, in resolver order, each with the lobby and data
  * ports. The lobby tries them in turn until one connects (a name with AAAA and A records on a
@@ -247,7 +251,21 @@ struct NkAdhocRelayClient {
     bool refused;             /* that join was refused: no room, and no traffic, until the next */
     bool left_by_rule;        /* the client sent the leave itself: the caller's is not sent again */
     NkRoomMismatch mismatch;  /* the first member of the room being joined that does not match */
-    struct { uint8_t mac[NK_RELAY_MAC_LEN]; uint32_t peer_id; } kept_out[NK_RELAY_MAX_KEPT_OUT];
+    bool no_cross_play;       /* a player with no tag never matches */
+    /* The join being decided, from the members the lobby named before our BSSID. */
+    bool firm;                /* a member who does not match will not leave by itself */
+    unsigned matching_tagged; /* the members who match, */
+    unsigned matching_plain;  /* and those of them with no tag */
+    bool waiting;             /* our BSSID is read, and a rival may still leave */
+    uint64_t wait_until_ms;
+    NkLobbyEvent answer;      /* that BSSID, not handed out yet */
+    struct {
+        uint8_t mac[NK_RELAY_MAC_LEN];
+        uint32_t peer_id;
+        bool left;            /* a leave with its peer id has come: the next one is another's */
+        bool rival;           /* there before us, so it decides our join as long as it stays */
+        bool stock;           /* its tag says stock game */
+    } kept_out[NK_RELAY_MAX_KEPT_OUT];
     unsigned kept_out_count;
     unsigned kept_out_logged;
 
@@ -693,7 +711,7 @@ static void queue_lobby_event(NkAdhocRelayClient *c, const NkLobbyEvent *ev) {
 
 /* The game asked for a room and is neither in it nor refused. */
 static bool room_undecided(const NkAdhocRelayClient *c) {
-    return c->has_room_tag && c->wants_room && !c->refused && c->joins_open > 0u;
+    return c->has_room_tag && c->wants_room && !c->refused && (c->joins_open > 0u || c->waiting);
 }
 
 /* What the lobby sends now answers that join, and not one the game gave up before it: those answers
@@ -702,17 +720,23 @@ static bool room_answering(const NkAdhocRelayClient *c) {
     return room_undecided(c) && c->joins_open == 1u;
 }
 
+static NkRoomMismatch room_compare(const NkAdhocRelayClient *c, const NkRoomTag *theirs) {
+    if (!theirs && c->no_cross_play) return NK_ROOM_NO_CROSS_PLAY;
+    return nk_room_tag_compare(&c->room_tag, theirs);
+}
+
 static void room_reset(NkAdhocRelayClient *c) {
+    if (c->waiting) queue_lobby_event(c, &c->answer); /* each join sent gets its BSSID */
+    c->waiting = false;
+    c->firm = false;
+    c->matching_tagged = 0u;
+    c->matching_plain = 0u;
     c->wants_room = false;
     c->refused = false;
     c->left_by_rule = false;
     c->mismatch = NK_ROOM_MATCH;
     c->kept_out_count = 0u;
     c->ev_held = 0u; /* held events are the caller's again */
-}
-
-static void kept_out_drop(NkAdhocRelayClient *c, unsigned i) {
-    c->kept_out[i] = c->kept_out[--c->kept_out_count];
 }
 
 /* Whether traffic with this player is dropped. A MAC is compared as the HLE layer does (is_mac_match):
@@ -725,45 +749,112 @@ static bool room_keeps_out(const NkAdhocRelayClient *c, const uint8_t mac[NK_REL
     return false;
 }
 
+static void kept_out_forget(NkAdhocRelayClient *c, const uint8_t mac[NK_RELAY_MAC_LEN]) {
+    for (unsigned i = 0u; i < c->kept_out_count; i++) {
+        if (memcmp(c->kept_out[i].mac, mac, NK_RELAY_MAC_LEN) != 0) continue;
+        c->kept_out[i] = c->kept_out[--c->kept_out_count];
+        return;
+    }
+}
+
+static void kept_out_add(NkAdhocRelayClient *c, const NkLobbyEvent *ev, bool rival) {
+    unsigned at;
+    kept_out_forget(c, ev->mac);
+    if (c->kept_out_count < NK_RELAY_MAX_KEPT_OUT) {
+        at = c->kept_out_count++;
+    } else {
+        /* Full: one who has left makes room, else the first. */
+        for (at = 0u; at < NK_RELAY_MAX_KEPT_OUT && !c->kept_out[at].left; at++) {}
+        if (at == NK_RELAY_MAX_KEPT_OUT) at = 0u;
+        if (c->kept_out[at].rival && !c->kept_out[at].left) c->firm = true; /* its leave would be missed */
+    }
+    memcpy(c->kept_out[at].mac, ev->mac, NK_RELAY_MAC_LEN);
+    c->kept_out[at].peer_id = ev->peer_id;
+    c->kept_out[at].left = false;
+    c->kept_out[at].rival = rival;
+    c->kept_out[at].stock = ev->has_tag && ev->tag.mode == NK_ROOM_MODE_STOCK;
+}
+
+/* A member the lobby names before our BSSID. False when it does not match. */
+static bool room_member(NkAdhocRelayClient *c, const NkLobbyEvent *ev) {
+    const NkRoomMismatch why = room_compare(c, ev->has_tag ? &ev->tag : NULL);
+    if (why == NK_ROOM_MATCH) {
+        if (ev->has_tag) c->matching_tagged++;
+        else c->matching_plain++;
+        return true;
+    }
+    if (c->mismatch == NK_ROOM_MATCH) c->mismatch = why;
+    if (ev->has_tag) kept_out_add(c, ev, true);
+    else c->firm = true; /* it does not know the rule */
+    return false;
+}
+
+/* Whether a member who does not match us is still there. */
+static bool room_has_rival(const NkAdhocRelayClient *c) {
+    if (c->firm) return true;
+    for (unsigned i = 0u; i < c->kept_out_count; i++)
+        if (c->kept_out[i].rival && !c->kept_out[i].left) return true;
+    return false;
+}
+
+/* Whether every such member with a tag may be on its way out: its game does not match a member who matches ours,
+ * so one of the two leaves. The order in which a lobby names its members does not say who came first
+ * (PPSSPP's server and Local play's host name the newest first). One who stays for certain (firm) ends
+ * the wait at once, in room_settle. */
+static bool room_rivals_may_leave(const NkAdhocRelayClient *c) {
+    if (c->matching_tagged > 0u) return true;
+    if (c->matching_plain == 0u) return false;
+    for (unsigned i = 0u; i < c->kept_out_count; i++)
+        if (c->kept_out[i].rival && !c->kept_out[i].left && c->kept_out[i].stock) return false;
+    return true;
+}
+
+/* Whether a member held back for the caller has this peer id. */
+static bool room_holds_id(const NkAdhocRelayClient *c, uint32_t peer_id) {
+    for (unsigned i = c->ev_count - c->ev_held; i < c->ev_count; i++) {
+        const NkLobbyEvent *ev = &c->events[(c->ev_head + i) % NK_NET_EVENT_QUEUE];
+        if (ev->kind == NK_LOBBY_CONNECT && ev->peer_id == peer_id) return true;
+    }
+    return false;
+}
+
 /* A CONNECT or DISCONNECT under the rule. False when the caller must not get the event. */
 static bool room_admits(NkAdhocRelayClient *c, const NkLobbyEvent *ev) {
     if (!c->has_room_tag || (ev->kind != NK_LOBBY_CONNECT && ev->kind != NK_LOBBY_DISCONNECT)) return true;
     if (c->refused) return false; /* sent before the lobby read our leave */
     if (ev->kind == NK_LOBBY_DISCONNECT) {
-        /* Several players may share one peer id (a PPSSPP server sends the player's IP address), so
-         * a leave is a kept-out player's first: that one is on its way out. */
+        /* Several players may share one peer id (a PPSSPP server sends the player's IP address), and
+         * then nothing says who left. The leave counts as a kept-out player's first: a Nakagawa
+         * player's own client takes it out, and a wrong guess about a PSP leaves the game a member
+         * who is gone, until the next leave, rather than taking one who still plays. The player
+         * stays kept out, in case the leave was another's. */
         for (unsigned i = 0u; i < c->kept_out_count; i++) {
-            if (c->kept_out[i].peer_id != ev->peer_id) continue;
-            kept_out_drop(c, i);
+            if (c->kept_out[i].left || c->kept_out[i].peer_id != ev->peer_id) continue;
+            c->kept_out[i].left = true;
+            /* A join is not decided on a guess. */
+            if (c->waiting && c->kept_out[i].rival && room_holds_id(c, ev->peer_id)) c->firm = true;
             return false;
         }
         return true;
     }
     if (memcmp(ev->mac, c->mac, NK_RELAY_MAC_LEN) == 0) return true;
-    const NkRoomTag *const theirs = ev->has_tag ? &ev->tag : NULL;
-    if (room_answering(c)) {
-        if (c->mismatch == NK_ROOM_MATCH) c->mismatch = nk_room_tag_compare(&c->room_tag, theirs);
+    if (room_answering(c)) return room_member(c, ev);
+    if (!c->in_group && !c->waiting) return true;
+    /* A newcomer. */
+    const NkRoomMismatch why = room_compare(c, ev->has_tag ? &ev->tag : NULL);
+    if (why == NK_ROOM_MATCH) {
+        kept_out_forget(c, ev->mac);
         return true;
     }
-    if (!c->in_group) return true;
-    /* A newcomer, seen as it sees us. */
-    const NkRoomMismatch why = nk_room_tag_compare(theirs, &c->room_tag);
-    for (unsigned i = 0u; i < c->kept_out_count; i++) {
-        if (memcmp(c->kept_out[i].mac, ev->mac, NK_RELAY_MAC_LEN) != 0) continue;
-        kept_out_drop(c, i);
-        break;
-    }
-    if (why == NK_ROOM_MATCH) return true;
-    if (c->kept_out_count == NK_RELAY_MAX_KEPT_OUT) kept_out_drop(c, 0u);
-    memcpy(c->kept_out[c->kept_out_count].mac, ev->mac, NK_RELAY_MAC_LEN);
-    c->kept_out[c->kept_out_count++].peer_id = ev->peer_id;
+    kept_out_add(c, ev, false);
     if (c->kept_out_logged++ < 4u)
         fprintf(stderr, "ad hoc relay client: a later player's game does not match this one (reason %d), "
                         "so this game does not see that player\n", (int)why);
     return false;
 }
 
-static void room_answered(NkAdhocRelayClient *c, NkLobbyEvent *ev);
+static bool room_answered(NkAdhocRelayClient *c, NkLobbyEvent *ev);
+static void room_settle(NkAdhocRelayClient *c, uint64_t now);
 
 static void free_pdp_queue(RelayPdpSocket *s) {
     for (unsigned i = 0u; i < s->count; i++) {
@@ -927,7 +1018,8 @@ static bool ensure_data_chan_connected(NkAdhocRelayClient *c, TcpChan *ch) {
  * again as it drains the queue. A frame that does not parse ends the session and the bytes after
  * it are discarded, since nothing after it can be framed. */
 static void parse_lobby_rx(NkAdhocRelayClient *c) {
-    while (c->lobby.rx_len > 0u && c->ev_count < NK_NET_EVENT_QUEUE) {
+    /* A BSSID that waits keeps its place in the queue. */
+    while (c->lobby.rx_len > 0u && c->ev_count + (c->waiting ? 1u : 0u) < NK_NET_EVENT_QUEUE) {
         NkLobbyEvent ev;
         const int used = nk_lobby_parse(c->lobby.rx, c->lobby.rx_len, &ev);
         if (used == NK_LOBBY_NEED_MORE) break;
@@ -938,11 +1030,12 @@ static void parse_lobby_rx(NkAdhocRelayClient *c) {
             break;
         }
         chan_consume_rx(&c->lobby, (size_t)used);
-        if (ev.kind == NK_LOBBY_CONNECT_BSSID) room_answered(c, &ev);
+        if (ev.kind == NK_LOBBY_CONNECT_BSSID && !room_answered(c, &ev)) continue;
         if (ev.kind == NK_LOBBY_SCAN_COMPLETE) c->scanning = 0;
         if (ev.kind == NK_LOBBY_CHAT || !room_admits(c, &ev)) continue;
         /* Once one member is held, what follows it is too, so the order stays. */
-        const bool hold = room_answering(c) && (ev.kind == NK_LOBBY_CONNECT || c->ev_held > 0u);
+        const bool hold = (room_answering(c) || c->waiting) &&
+                          (ev.kind == NK_LOBBY_CONNECT || c->ev_held > 0u);
         if (hold && c->ev_held == NK_RELAY_MAX_HELD) {
             c->ev_dropped++;
             continue;
@@ -950,6 +1043,7 @@ static void parse_lobby_rx(NkAdhocRelayClient *c) {
         queue_lobby_event(c, &ev);
         if (hold) c->ev_held++;
     }
+    room_settle(c, monotonic_ms());
 }
 
 static void pump_lobby(NkAdhocRelayClient *c) {
@@ -1247,6 +1341,7 @@ static int rc_login(NkAdhocTransport *t, const uint8_t mac[NK_RELAY_MAC_LEN], co
     c->ev_head = 0u;
     c->ev_count = 0u;
     c->ev_dropped = 0u;
+    c->waiting = false; /* the last session's: its answer is nobody's now */
     room_reset(c);
     c->joins_open = 0u;
     c->last_lobby_tx_ms = monotonic_ms();
@@ -1267,32 +1362,66 @@ static int queue_lobby_cmd(NkAdhocRelayClient *c, const uint8_t *bytes, size_t n
     return NK_NET_OK;
 }
 
-/* A BSSID: the end of the lobby's answer to the oldest open join, all its members already read. For
- * the join the game waits for, the room rule decides here. */
-static void room_answered(NkAdhocRelayClient *c, NkLobbyEvent *ev) {
-    const bool current = room_answering(c);
-    if (c->joins_open > 0u) c->joins_open--;
-    if (!current) {
-        /* No tag, or the answer to a join the game gave up. */
-        if (!c->has_room_tag) c->in_group = 1;
-        return;
-    }
-    ev->refused = nk_lobby_refusal_reason(ev->bssid); /* a Local play host's own answer */
-    if (ev->refused == NK_ROOM_MATCH && c->mismatch != NK_ROOM_MATCH) {
-        uint8_t leave[NK_LOBBY_BARE_SIZE];
-        ev->refused = c->mismatch;
-        (void)nk_lobby_bare(leave, NK_LOBBY_DISCONNECT);
-        c->left_by_rule = true;
-        /* Closing the connection leaves the room too. */
-        if (queue_lobby_cmd(c, leave, sizeof leave) != NK_NET_OK) c->lobby.dead = 1;
-    }
-    if (ev->refused == NK_ROOM_MATCH) {
+/* The room rule's answer to the join the game waits for: `why` goes into its BSSID, and unless it is
+ * NK_ROOM_MATCH the player is out and what was held of the room is dropped. */
+static void room_decide(NkAdhocRelayClient *c, NkLobbyEvent *ev, NkRoomMismatch why) {
+    ev->refused = why;
+    c->waiting = false;
+    if (why == NK_ROOM_MATCH) {
         c->in_group = 1;
     } else {
         c->refused = true;
         c->ev_count -= c->ev_held;
     }
     c->ev_held = 0u;
+}
+
+/* The client leaves the room itself. */
+static void room_leave(NkAdhocRelayClient *c) {
+    uint8_t leave[NK_LOBBY_BARE_SIZE];
+    (void)nk_lobby_bare(leave, NK_LOBBY_DISCONNECT);
+    c->left_by_rule = true;
+    /* Closing the connection leaves the room too. */
+    if (queue_lobby_cmd(c, leave, sizeof leave) != NK_NET_OK) c->lobby.dead = 1;
+}
+
+/* A BSSID: the end of the lobby's answer to the oldest open join, all its members already read. For
+ * the join the game waits for, the room rule decides here, or false is returned and room_settle
+ * decides later. */
+static bool room_answered(NkAdhocRelayClient *c, NkLobbyEvent *ev) {
+    const bool current = room_answering(c);
+    if (c->joins_open > 0u) c->joins_open--;
+    if (!current) {
+        /* No tag, or the answer to a join the game gave up. */
+        if (!c->has_room_tag) c->in_group = 1;
+        return true;
+    }
+    const NkRoomMismatch host = nk_lobby_refusal_reason(ev->bssid); /* a Local play host's own answer */
+    if (host != NK_ROOM_MATCH) {
+        room_decide(c, ev, host);
+    } else if (!room_has_rival(c)) {
+        room_decide(c, ev, NK_ROOM_MATCH);
+    } else if (room_rivals_may_leave(c)) {
+        c->answer = *ev;
+        c->waiting = true;
+        c->wait_until_ms = monotonic_ms() + NK_RELAY_RIVAL_WAIT_MS;
+        return false;
+    } else {
+        room_leave(c);
+        room_decide(c, ev, c->mismatch);
+    }
+    return true;
+}
+
+/* Decides a join that waits, once its rivals are gone or the time is up. */
+static void room_settle(NkAdhocRelayClient *c, uint64_t now) {
+    if (!c->waiting) return;
+    const bool rival = room_has_rival(c);
+    if (rival && !c->firm && now < c->wait_until_ms) return;
+    NkLobbyEvent ev = c->answer;
+    if (rival) room_leave(c);
+    room_decide(c, &ev, rival ? c->mismatch : NK_ROOM_MATCH);
+    queue_lobby_event(c, &ev);
 }
 
 static int rc_logout(NkAdhocTransport *t) {
@@ -1695,6 +1824,10 @@ void nk_relay_client_set_room_tag(NkAdhocRelayClient *client, const NkRoomTag *t
     if (!client) return;
     client->has_room_tag = tag != NULL;
     if (tag) client->room_tag = *tag;
+}
+
+void nk_relay_client_set_cross_play(NkAdhocRelayClient *client, bool on) {
+    if (client) client->no_cross_play = !on;
 }
 
 NkAdhocTransport *nk_relay_client_transport(NkAdhocRelayClient *client) {

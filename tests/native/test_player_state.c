@@ -33944,6 +33944,12 @@ int main(int argc, char **argv) {
             assert(cfg.online_play && strcmp(cfg.online_play_server, "192.168.1.20") == 0);
             assert(strcmp(cfg.local_play_host, "192.168.1.20/24") == 0);
             assert(cfg.online_play_port_offset == NK_RELAY_PORT_OFFSET);
+            /* "Play with PSP and PPSSPP players" (#4952) is one switch for both kinds of play. */
+            assert(cfg.adhoc_cross_play);
+            applied.multiplayer_cross_play = false;
+            player_app_apply_settings_to_session(&applied, &cfg);
+            assert(cfg.online_play && !cfg.adhoc_cross_play);
+            applied.multiplayer_cross_play = true;
             snprintf(applied.local_play_address, sizeof(applied.local_play_address), "%s",
                      "10.0.0.7");
             snprintf(applied.local_play_consent, sizeof(applied.local_play_consent), "%s",
@@ -38117,6 +38123,7 @@ int main(int argc, char **argv) {
             /* The booleans that are on in a fresh file, none of which connects anywhere. */
             static const char *const on_by_default[] = {
                 "vsync", "share_system_libraries", "launcher_game_music",
+                "multiplayer_cross_play", /* who may join, once Online play or Local play is on */
             };
             assert(s_app2->settings.network_mode == NK_NETWORK_MODE_OFFLINE);
             assert(s_app2->settings.online_play_consent[0] == '\0');
@@ -38260,6 +38267,36 @@ int main(int argc, char **argv) {
         assert(strcmp(s_app2->settings.online_play_consent, "127.0.0.1:27312,27313") == 0);
         assert(s_app2->settings.online_play_port_offset == 12345u);
         assert(s_app2->settings.network_mode == NK_NETWORK_MODE_OFFLINE);
+        /* "Play with PSP and PPSSPP players" (#4952): on in a fresh install and in a file from before
+           it, whatever stands there but false; it says from when it counts, and it is kept. */
+        assert(s_app2->settings.multiplayer_cross_play);
+        s_app2->settings_path[0] = '\0';
+        player_app_toggle_multiplayer_cross_play(s_app2);
+        assert(!s_app2->settings.multiplayer_cross_play && s_app2->settings.online_play);
+        assert(strcmp(s_app2->online_play_notice,
+                      "PSP and PPSSPP players can't join from the next game you start.") == 0);
+        assert(player_app_save_settings(s_app2, test_settings_path) == NK_OK);
+        player_app_init(s_app2);
+        assert(s_app2->settings.multiplayer_cross_play);
+        assert(player_app_load_settings(s_app2, test_settings_path) == NK_OK);
+        assert(!s_app2->settings.multiplayer_cross_play && s_app2->settings.online_play);
+        s_app2->settings_path[0] = '\0';
+        player_app_toggle_multiplayer_cross_play(s_app2);
+        assert(s_app2->settings.multiplayer_cross_play);
+        assert(strcmp(s_app2->online_play_notice,
+                      "PSP and PPSSPP players can join from the next game you start.") == 0);
+        assert(player_app_save_settings(s_app2, test_settings_path) == NK_OK);
+        {
+            char *saved = read_text_file(test_settings_path);
+            char *line = saved ? strstr(saved, "\"multiplayer_cross_play\": true") : NULL;
+            assert(line != NULL);
+            memcpy(line + strlen("\"multiplayer_cross_play\": "), "1234", 4u);
+            write_text_file(test_settings_path, saved);
+            player_app_init(s_app2);
+            assert(player_app_load_settings(s_app2, test_settings_path) == NK_OK);
+            assert(s_app2->settings.multiplayer_cross_play);
+            free(saved);
+        }
         /* An answer to a card that did not name all that is sent now does not count (#4952): the
            same file without the card's number, or with an older one, reads as off. */
         {

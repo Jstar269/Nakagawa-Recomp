@@ -112,7 +112,10 @@ typedef enum NkRoomMismatch {
     NK_ROOM_OTHER_BUILD = 2,
     NK_ROOM_CHEATS_HERE = 3,  /* the joining game has cheats on, the other does not */
     NK_ROOM_CHEATS_THERE = 4, /* the other way round */
-    NK_ROOM_STOCK_ONLY = 5    /* one of the two has no tag, and the other is not the stock game */
+    NK_ROOM_STOCK_ONLY = 5,   /* one of the two has no tag, and the other is not the stock game */
+    NK_ROOM_NO_CROSS_PLAY = 6 /* one of the two has no tag, and the other plays with tagged games only
+                               * (its own choice, which no tag says: nk_room_tag_compare never
+                               * answers it) */
 } NkRoomMismatch;
 
 /* The checks PPSSPP's ad hoc server makes of a LOGIN packet (login_user_data), in its order:

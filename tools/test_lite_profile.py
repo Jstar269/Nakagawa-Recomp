@@ -83,7 +83,8 @@ LEFT_ALONE = {
     # What a PSP's owner sets on the console itself.
     "console settings": ("SR_HOST_TIME_ZONE", "SR_NICKNAME"),
     # Inert while the table fixes SR_ADHOC_ENABLED=0 and SR_CHEATS=0.
-    "online-play and cheat details": ("SR_ADHOC_BUILD", "SR_ADHOC_OFF_FILE", "SR_ADHOC_PORT_OFFSET",
+    "online-play and cheat details": ("SR_ADHOC_BUILD", "SR_ADHOC_CROSS_PLAY",
+                                      "SR_ADHOC_OFF_FILE", "SR_ADHOC_PORT_OFFSET",
                                       "SR_ADHOC_SERVER",
                                       "SR_CHEATS_CHOICES", "SR_CHEATS_FILE",
                                       "SR_LOCAL_PLAY_HOST"),

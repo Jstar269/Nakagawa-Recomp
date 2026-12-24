@@ -2892,9 +2892,17 @@ static void settings_local_play_card(NkUi *ui, const PlayerUiSettingsModel *mode
     const NkUiTheme *theme = nk_ui_theme(ui);
     const NkUiTextStyle line_style = nk_ui_type(NK_UI_TYPE_BODY_S, 0u);
     const bool scrolls = settings_card_scroll(ui, FLOW_ID_CARD);
-    char data_line[sizeof(NK_UI_STR(SETTINGS_LOCAL_CONSENT_DATA_FORMAT)) + NK_NICKNAME_MAX_BYTES];
-    snprintf(data_line, sizeof(data_line), NK_UI_STR(SETTINGS_LOCAL_CONSENT_DATA_FORMAT),
-             safe_text(model->nickname, NK_NICKNAME_DEFAULT));
+    char data_line[sizeof(NK_UI_STR(SETTINGS_LOCAL_CONSENT_DATA_FORMAT)) +
+                   sizeof(NK_UI_STR(SETTINGS_LOCAL_CONSENT_DATA_NO_CROSS_PLAY_FORMAT)) +
+                   NK_NICKNAME_MAX_BYTES];
+    if (model->cross_play) {
+        snprintf(data_line, sizeof(data_line), NK_UI_STR(SETTINGS_LOCAL_CONSENT_DATA_FORMAT),
+                 safe_text(model->nickname, NK_NICKNAME_DEFAULT));
+    } else {
+        snprintf(data_line, sizeof(data_line),
+                 NK_UI_STR(SETTINGS_LOCAL_CONSENT_DATA_NO_CROSS_PLAY_FORMAT),
+                 safe_text(model->nickname, NK_NICKNAME_DEFAULT));
+    }
     scr_flow_eyebrow(ui, FLOW_MARK_DIAMOND, NK_UI_STR(SETTINGS_LOCAL_CONSENT_EYEBROW), theme->info);
     nk_ui_text_role(ui, FLOW_ID_TITLE, NK_UI_STR(SETTINGS_LOCAL_PLAY), NK_UI_TYPE_TITLE, theme->paper);
     nk_ui_text_role(ui, FLOW_ID_LEAD, NK_UI_STR(SETTINGS_LOCAL_CONSENT_LEAD), NK_UI_TYPE_BODY_S,
@@ -3437,7 +3445,8 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
         break;
     }
     case PLAYER_UI_SETTINGS_PAGE_ONLINE_PLAY: {
-        /* Online play (#1139): the switch, the server, the console ID and the port offset. The
+        /* Online play (#1139): the switch, the server, who may join besides Nakagawa players
+           (#4952), the console ID and the port offset. The
            switch never turns it on by itself: Off opens the consent card for the server shown. */
         const char *console_line = NK_UI_STR(SETTINGS_ONLINE_PLAY_NO_CONSOLE_ID);
         char console_id_line[160 + sizeof(NK_UI_STR(SETTINGS_ONLINE_PLAY_CONSOLE_ID_FORMAT))];
@@ -3478,12 +3487,18 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
         }
         nk_ui_text_role(ui, FLOW_ID_LEAD, SCR_ONLINE_PLAY_LEAD, NK_UI_TYPE_BODY_S, theme->muted);
         if (scr_wizard_box_begin(ui, 0u)) {
+            const char *cross_sentence = model->cross_play ? NK_UI_STR(SETTINGS_CROSS_PLAY_ON)
+                                                           : NK_UI_STR(SETTINGS_CROSS_PLAY_OFF);
             WizardRow rows[3] = {
                 {NK_UI_STR(SETTINGS_ONLINE_PLAY), settings_on_off(model->online_play), switch_sentence},
                 {NK_UI_STR(SETTINGS_SERVER), server_fits ? server : NK_UI_STR(SETTINGS_CHOOSE), server_sentence},
                 {NK_UI_STR(SETTINGS_PORT_OFFSET), safe_text(model->online_play_port_offset, "10000"),
                  SCR_ONLINE_PLAY_PORT_SENTENCE}
             };
+            /* Its long name would widen the others' buttons too, so it has a column of its own. */
+            const WizardRow cross_row = {NK_UI_STR(SETTINGS_CROSS_PLAY),
+                                         settings_on_off(model->cross_play), cross_sentence};
+            const WizardColumn cross_column = scr_wizard_column(ui, &cross_row, 1u, inner - 32.0f, true);
             /* A sentence two lines cannot hold moves every sentence under its button, at any
                text size; so does a host too long for the button, whose sentence then breaks
                inside the host where it is wider than the row (nk_ui_text_break). */
@@ -3503,6 +3518,11 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                                  SET_ID_TEXT + 0x604u, NK_UI_STR(SETTINGS_SERVER), rows[1].value,
                                  rows[1].sentence, false, inner - 32.0f, &column)) {
                 *result = settings_op(PLAYER_UI_SETTINGS_OPEN_ONLINE_PLAY_SERVERS);
+            }
+            if (scr_wizard_switch(ui, PLAYER_UI_ID_SETTINGS_CROSS_PLAY, SET_ID_TEXT + 0x620u,
+                                  NK_UI_STR(SETTINGS_CROSS_PLAY), cross_sentence, model->cross_play,
+                                  inner - 32.0f, &cross_column)) {
+                *result = settings_op(PLAYER_UI_SETTINGS_TOGGLE_CROSS_PLAY);
             }
             if (scr_wizard_value(ui, PLAYER_UI_ID_SETTINGS_ONLINE_PLAY_PORT,
                                  SET_ID_TEXT + 0x610u, NK_UI_STR(SETTINGS_PORT_OFFSET),
@@ -3642,7 +3662,9 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                             NK_UI_STR(SETTINGS_ONLINE_CONSENT_PEER_IP_VISIBILITY),
                             NK_UI_TYPE_BODY_S, theme->paper);
             nk_ui_text_role(ui, SET_ID_TEXT + 0x791u,
-                            NK_UI_STR(SETTINGS_ONLINE_CONSENT_SAME_GAME),
+                            model->cross_play
+                                ? NK_UI_STR(SETTINGS_ONLINE_CONSENT_SAME_GAME)
+                                : NK_UI_STR(SETTINGS_ONLINE_CONSENT_SAME_GAME_NO_CROSS_PLAY),
                             NK_UI_TYPE_BODY_S, theme->paper);
             nk_ui_text_role(ui, SET_ID_TEXT + 0x789u,
                             NK_UI_STR(SETTINGS_ONLINE_CONSENT_PUBLIC_STATUS),

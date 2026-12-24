@@ -482,7 +482,7 @@ default 10000).
     for deterministic two-console selftests, and `src/core/nk_adhoc_relay_client.c/.h` implements the non-blocking
     plain-TCP `aemu_postoffice` / PPSSPP relay client (`relay-client-selftest`).
   - **Config seam & tests:** the launcher always exports `SR_ADHOC_ENABLED`, `SR_ADHOC_SERVER`,
-    `SR_ADHOC_PORT_OFFSET`, `SR_ADHOC_OFF_FILE`, `SR_LOCAL_PLAY_HOST` and `SR_ADHOC_BUILD`
+    `SR_ADHOC_PORT_OFFSET`, `SR_ADHOC_OFF_FILE`, `SR_LOCAL_PLAY_HOST`, `SR_ADHOC_BUILD` and `SR_ADHOC_CROSS_PLAY`
     (`src/core/nk_launch.c`), so an inherited value never turns Online play or Local play on: with **Online play**
     on, `1`, the server, the user's **Port offset** and the turn-off marker file; with **Local play** on, `1`, the room's address as the server,
     the default port offset `10000` and the same marker file, and on the hosting device `SR_LOCAL_PLAY_HOST` with
@@ -531,6 +531,15 @@ Online play and Local play share one rule ([#4952](https://github.com/Jstar269/n
 **Nakagawa players share a room only when their build, their 60 FPS game logic and their cheats setting are the same.
 A PSP or PPSSPP player shares a room only with stock games: 60 FPS game logic and cheats off.**
 
+The switch **Play with PSP and PPSSPP players** on the Online play page (`multiplayer_cross_play` in `settings.json`,
+`SR_ADHOC_CROSS_PLAY`) is on by default. Off, a player with no tag, whatever program it runs, is a mismatch too, so
+only matching Nakagawa players come together. It counts from the next game you start.
+
+- It is each player's own choice and is not sent, so two matching Nakagawa players meet whatever each has chosen. If a
+  PSP then joins them, the one with the switch on sees it and the other does not.
+- In Local play the hosting device's switch counts for the whole room: off, its host lets no player without a tag in.
+- Behind a server that cuts the tag, a player with the switch off meets nobody.
+
 It is a courtesy between honest players, so that nobody plays an unfair or drifting match by accident. It is no
 protection: a changed program can send any tag, and one that sends none is taken for a PSP.
 
@@ -547,6 +556,9 @@ protection: a changed program can send any tag, and one that sends none is taken
 - **Who gives way.** The later player. The lobby takes joins one at a time and tells a joiner of every member before it
   sends the room's BSSID, so a member named before it was there first, and one named after it came later. Two joins at
   once also have an order: the server's.
+  - A member who does not match the joiner, nor another member who does, may be on its way out by this same rule, with
+    its leave not yet read by the server. The order in which the members are named does not say who was first, so the
+    joiner waits up to 2 seconds for that leave. With it the joiner is in; without it the join fails as below.
   - The later player's game compares itself with every member. On a mismatch it leaves before it learns of anybody or
     any data passes; the game is told that the join failed, as when nobody answers, and the card "Can't join the room"
     says why, once for each reason in an ad hoc session.
@@ -554,6 +566,9 @@ protection: a changed program can send any tag, and one that sends none is taken
   - A PSP, PPSSPP or older Nakagawa does not know the rule, so it can stay in a room of 60 FPS or cheating games. Those
     games do not see it and drop its data, and it finds nobody who answers. While it stays, a matching Nakagawa player
     who comes after it cannot join either.
+  - A server may give players behind one router the same peer id (PPSSPP's sends the IP address), and a leave names
+    only that id. A leave that may be a kept-out player's counts as theirs, and that player stays kept out all the same.
+    So a member who shares the id of a kept-out PSP and leaves can stay in the game's list until the PSP leaves too.
 - **Changes and reconnects.** 60 FPS game logic and cheats are fixed when a game starts, and the tag is sent with each
   login, so a changed setting counts from the next start. A player who drops out and comes back joins again, and is then
   the later one.

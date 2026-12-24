@@ -1734,6 +1734,7 @@ void player_app_settings_init_default(PlayerSettings *settings) {
              NK_ADHOC_DEFAULT_SERVER);
     settings->online_play_consent[0] = '\0';
     settings->online_play_port_offset = NK_RELAY_PORT_OFFSET;
+    settings->multiplayer_cross_play = true;
     settings->local_play = false;
     settings->local_play_address[0] = '\0';
     settings->local_play_consent[0] = '\0';
@@ -2484,13 +2485,15 @@ NkResult player_app_load_settings(PlayerApp *app, const char *file_path) {
     /* network_mode is not read: "offline" is the only mode this build accepts, so
        any stored value, known or not, stays at the offline default. The online
        and developer switches are the user's choices, read as booleans; a value
-       of another type keeps the default (off). An "online_mode" that an older
-       file still holds is ignored: that setting was removed (#4834). */
+       of another type keeps the default (off; on for multiplayer_cross_play). An
+       "online_mode" that an older file still holds is ignored: that setting was
+       removed (#4834). */
     {
-        static const char *const keys[3] = {"online_news", "online_reports", "developer_mode"};
-        bool *fields[3] = {&app->settings.online_news, &app->settings.online_reports,
-                           &app->settings.developer_mode};
-        for (int k = 0; k < 3; ++k) {
+        static const char *const keys[4] = {"online_news", "online_reports", "developer_mode",
+                                             "multiplayer_cross_play"};
+        bool *fields[4] = {&app->settings.online_news, &app->settings.online_reports,
+                           &app->settings.developer_mode, &app->settings.multiplayer_cross_play};
+        for (int k = 0; k < 4; ++k) {
             NkJsonNode *node = nk_json_obj_get(root, keys[k]);
             bool value = false;
             if (node && nk_json_get_bool(node, &value)) *fields[k] = value;
@@ -2963,6 +2966,8 @@ NkResult player_app_save_settings(const PlayerApp *app, const char *file_path) {
     player_settings_write_string(f, "online_play_consent", app->settings.online_play_consent);
     fprintf(f, "  \"online_play_port_offset\": %u,\n",
             (unsigned)app->settings.online_play_port_offset);
+    fprintf(f, "  \"multiplayer_cross_play\": %s,\n",
+            app->settings.multiplayer_cross_play ? "true" : "false");
     fprintf(f, "  \"local_play\": %s,\n", app->settings.local_play ? "true" : "false");
     player_settings_write_string(f, "local_play_address", app->settings.local_play_address);
     player_settings_write_string(f, "local_play_consent", app->settings.local_play_consent);
@@ -5354,6 +5359,18 @@ bool player_app_set_online_play_port_offset(PlayerApp *app, const char *text) {
 refused:
     player_dev_log_add(app, "settings", "online play port offset refused: not 0 to 65535");
     return false;
+}
+
+void player_app_toggle_multiplayer_cross_play(PlayerApp *app) {
+    if (!app) return;
+    app->settings.multiplayer_cross_play = !app->settings.multiplayer_cross_play;
+    snprintf(app->online_play_notice, sizeof(app->online_play_notice), "%s",
+             app->settings.multiplayer_cross_play
+                 ? "PSP and PPSSPP players can join from the next game you start."
+                 : "PSP and PPSSPP players can't join from the next game you start.");
+    player_dev_log_add(app, "settings", "play with PSP and PPSSPP players: %s",
+                       app->settings.multiplayer_cross_play ? "on" : "off");
+    maybe_persist_settings(app);
 }
 
 /* Local play (#4085, Experimental): the same consent rule as Online play's, for an address
@@ -9802,6 +9819,7 @@ void player_app_apply_settings_to_session(const PlayerSettings *settings,
     config->online_play = player_app_online_play_consented(settings);
     config->online_play_port_offset = settings->online_play_port_offset <= 65535u
         ? settings->online_play_port_offset : NK_RELAY_PORT_OFFSET;
+    config->adhoc_cross_play = settings->multiplayer_cross_play;
     if (config->online_play) {
         snprintf(config->online_play_server, sizeof(config->online_play_server), "%s",
                  settings->online_play_server);

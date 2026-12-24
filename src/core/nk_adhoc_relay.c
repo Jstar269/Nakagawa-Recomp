@@ -219,7 +219,7 @@ NkRoomMismatch nk_lobby_refusal_reason(const uint8_t bssid[NK_RELAY_MAC_LEN]) {
     static const uint8_t none[NK_RELAY_MAC_LEN - 1u] = {0u};
     if (memcmp(bssid, none, sizeof none) != 0 || bssid[NK_RELAY_MAC_LEN - 1u] == 0u) return NK_ROOM_MATCH;
     const uint8_t why = bssid[NK_RELAY_MAC_LEN - 1u];
-    return why <= NK_ROOM_STOCK_ONLY ? (NkRoomMismatch)why : NK_ROOM_OTHER_BUILD;
+    return why <= NK_ROOM_NO_CROSS_PLAY ? (NkRoomMismatch)why : NK_ROOM_OTHER_BUILD;
 }
 
 /* The whole 128-byte field, which a server may send with no terminator, then one. */

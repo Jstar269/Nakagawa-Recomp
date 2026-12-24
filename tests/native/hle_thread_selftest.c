@@ -16540,18 +16540,22 @@ static void fair_main_fn(CpuState *cpu) {
         const char *build;
         int timing, cheats;
         const char *says; /* NULL: they play */
+        const char *cross; /* SR_ADHOC_CROSS_PLAY: the player's switch, on when unset */
     } cases[] = {
         {&stock, "0123456789abcdef", 0, 0, NULL},
         {&sixty, "0123456789abcdef", 1, 0, NULL},
         {&cheat, "0123456789abcdef", 0, 1, NULL},
         {NULL, "0123456789abcdef", 0, 0, NULL},
         {&stock, "0123456789abcdef", 1, 0, "Set 60 FPS the same on every device."},
-        {&stock, "0123456789abcdef", 0, 1, "Turn cheats off to play online."},
+        {&stock, "0123456789abcdef", 0, 1, "Turn cheats off to join this room."},
         {&cheat, "0123456789abcdef", 0, 0, "Players in this room have cheats on, and yours are off."},
         {&stock, "fedcba9876543210", 0, 0, "Update Nakagawa on every device and rebuild the game."},
         {&stock, NULL, 0, 0, "Update Nakagawa on every device and rebuild the game."},
         {NULL, "0123456789abcdef", 1, 0, "Turn 60 FPS and cheats off to play with a PSP or PPSSPP."},
         {NULL, "0123456789abcdef", 0, 1, "Turn 60 FPS and cheats off to play with a PSP or PPSSPP."},
+        {NULL, "0123456789abcdef", 0, 0, NULL, "1"},
+        {NULL, "0123456789abcdef", 0, 0, "A PSP or PPSSPP player is in this room. Your settings keep them out.", "0"},
+        {&stock, "0123456789abcdef", 0, 0, NULL, "0"},
     };
     static const uint8_t peer_mac[6] = {0x02u, 0x33u, 0x44u, 0x55u, 0x66u, 0x78u};
     static const uint8_t grp[8] = {'F', 'A', 'I', 'R', 'R', 'O', 'O', 'M'};
@@ -16573,6 +16577,7 @@ static void fair_main_fn(CpuState *cpu) {
         for (uint32_t i = 0u; i < 4u; i++) MEM_W8(ADH_ID + i, 0u);
         for (uint32_t i = 0u; i < 9u; i++) MEM_W8(ADH_ID + 4u + i, (uint8_t)product[i]);
         hle_test_setenv("SR_ADHOC_BUILD", cases[c].build);
+        hle_test_setenv("SR_ADHOC_CROSS_PLAY", cases[c].cross);
         g_timing_package_on = cases[c].timing;
         cheat_path[0] = '\0';
         if (cases[c].cheats) {
@@ -16617,6 +16622,75 @@ static void fair_main_fn(CpuState *cpu) {
     s_fair_done = 1;
 }
 
+/* Local play: this game hosts, and a player with no room tag asks its host for the same room. */
+static NkAdhocRelayConfig s_fair_host;
+static const char *s_fair_cross;
+static void fair_host_fn(CpuState *cpu) {
+    static const uint8_t peer_mac[6] = {0x02u, 0x33u, 0x44u, 0x55u, 0x66u, 0x78u};
+    static const uint8_t grp[8] = {'F', 'A', 'I', 'R', 'R', 'O', 'O', 'M'};
+    const char product[9] = {'T', 'E', 'S', 'T', '0', '0', '0', '0', '4'};
+    const int off = s_fair_cross && strcmp(s_fair_cross, "0") == 0;
+    NkLobbyEvent ev[8];
+    uint8_t answer[6] = {0u};
+    int answered = 0;
+    for (uint32_t i = 0u; i < 4u; i++) MEM_W8(ADH_ID + i, 0u);
+    for (uint32_t i = 0u; i < 9u; i++) MEM_W8(ADH_ID + 4u + i, (uint8_t)product[i]);
+    expect(net_call(ADH_NID_NET_INIT, 0x20000u, 0x20u, 0x1000u, 0x20u, 0x1000u) == 0u &&
+               adh_init(0x2000u, 0x30u, ADH_ID) == 0u && adh(ADH_NID_CONNECT, adh_name(0, "FAIRROOM"), 0u, 0u) == 0u,
+           "fair host: the hosting game asks for its room");
+    NkAdhocRelayClient *peer = nk_relay_client_create(&s_fair_host);
+    NkAdhocTransport *tp = nk_relay_client_transport(peer);
+    for (int w = 0; w < 2000 && adh_state() != 1u; w++) (void)fair_step(cpu, tp);
+    expect(adh_state() == 1u, "fair host: and is in it");
+    expect(tp->ops->login(tp, peer_mac, "Other", "TEST00004") == NK_NET_OK && tp->ops->connect(tp, grp) == NK_NET_OK,
+           "fair host: a player with no tag asks for it");
+    for (int w = 0; w < 2000 && !answered; w++) {
+        const size_t n = tp->ops->take_events(tp, ev, 8u);
+        for (size_t i = 0u; i < n; i++) {
+            if (ev[i].kind != NK_LOBBY_CONNECT_BSSID) continue;
+            answered = 1;
+            memcpy(answer, ev[i].bssid, 6u);
+        }
+        (void)fair_step(cpu, tp);
+    }
+    expect(answered && (off ? answer[0] == 0u && answer[5] == NK_ROOM_NO_CROSS_PLAY : answer[0] != 0u),
+           off ? "fair host: with the switch off the host refuses it" : "fair host: with the switch on it joins");
+    expect(adh(ADH_NID_TERM, 0u, 0u, 0u) == 0u, "fair host: AdhocctlTerm returns 0");
+    nk_relay_client_destroy(peer);
+    (void)net_call(ADH_NID_NET_TERM, 0u, 0u, 0u, 0u, 0u);
+    s_fair_done = 1;
+}
+
+static void test_adhoc_room_rule_host(void) {
+    static const char *const switches[] = {NULL, "0"};
+    for (size_t i = 0u; i < sizeof(switches) / sizeof(switches[0]); i++) {
+        uint16_t lp = 0u, dp = 0u;
+        char spec[64];
+        adh_p2_sock_t a = lp_listen(&lp);
+        adh_p2_sock_t b = lp_listen(&dp);
+        expect(a != ADH_P2_BAD_SOCK && b != ADH_P2_BAD_SOCK, "fair host: two free ports found");
+        if (a != ADH_P2_BAD_SOCK) adh_p2_close_listener(a);
+        if (b != ADH_P2_BAD_SOCK) adh_p2_close_listener(b);
+        snprintf(spec, sizeof(spec), "127.0.0.1:%u,%u", (unsigned)lp, (unsigned)dp);
+        s_fair_host = (NkAdhocRelayConfig){"127.0.0.1", lp, dp, NK_RELAY_PORT_OFFSET};
+        s_fair_cross = switches[i];
+        s_fair_done = 0;
+        const uint32_t loaded_end = adh_fixture_begin();
+        hle_test_setenv("SR_ADHOC_ENABLED", "1");
+        hle_test_setenv("SR_ADHOC_SERVER", spec);
+        hle_test_setenv("SR_LOCAL_PLAY_HOST", "127.0.0.1/8");
+        hle_test_setenv("SR_ADHOC_CROSS_PLAY", switches[i]);
+        hle_net_reset();
+        adh_run(ADH_P2_MAIN, fair_host_fn);
+        expect(s_fair_done == 1, "fair host: the case ran");
+        hle_net_reset();
+        hle_test_setenv("SR_ADHOC_ENABLED", NULL);
+        hle_test_setenv("SR_ADHOC_SERVER", NULL);
+        hle_test_setenv("SR_LOCAL_PLAY_HOST", NULL);
+        adh_fixture_end(loaded_end);
+    }
+}
+
 static void test_adhoc_room_rule(void) {
 #ifdef _WIN32
     WSADATA wsa;
@@ -16627,6 +16701,7 @@ static void test_adhoc_room_rule(void) {
     if (srv.running) {
         char srv_spec[64];
         char *build = hle_test_env_save("SR_ADHOC_BUILD");
+        char *cross = hle_test_env_save("SR_ADHOC_CROSS_PLAY");
         snprintf(srv_spec, sizeof(srv_spec), "127.0.0.1:%u,%u", (unsigned)srv.lobby_port, (unsigned)srv.data_port);
         s_fair_srv = &srv;
         s_fair_done = 0;
@@ -16642,10 +16717,12 @@ static void test_adhoc_room_rule(void) {
         hle_test_setenv("SR_ADHOC_ENABLED", NULL);
         hle_test_setenv("SR_ADHOC_SERVER", NULL);
         hle_test_setenv("SR_ADHOC_PORT_OFFSET", NULL);
-        hle_test_env_restore("SR_ADHOC_BUILD", build);
         adh_fixture_end(loaded_end);
         mr_stop(&srv);
         s_fair_srv = NULL;
+        test_adhoc_room_rule_host();
+        hle_test_env_restore("SR_ADHOC_CROSS_PLAY", cross);
+        hle_test_env_restore("SR_ADHOC_BUILD", build);
     }
 #ifdef _WIN32
     WSACleanup();

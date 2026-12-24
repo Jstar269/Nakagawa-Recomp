@@ -498,6 +498,7 @@ static bool g_pseudo_report_text;
 #endif
 /* A player's own server for the Online play page and card (#1139), or NULL for socom.cc. */
 static const char *g_online_play_host = NULL;
+static bool g_cross_play_off; /* Play with PSP and PPSSPP players (#4952) */
 /* The picker's PPSSPP list is its shipped copy (the download unavailable). */
 static bool g_online_play_list_shipped = false;
 /* Whether the build has a transport for PPSSPP's list (#4954). */
@@ -863,6 +864,7 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
     settings.online_play_console_id = "a4:c1:b2:c3:d4:e5";
     settings.online_play_console_id_shown = true;
     settings.online_play_port_offset = "10000";
+    settings.cross_play = !g_cross_play_off;
     settings.online_play_card_server = "relay-usa.arenaanywhere.site";
     settings.online_play_card_host = "relay-usa.arenaanywhere.site";
     settings.online_play_card_lobby_port = 27312u;
@@ -5264,6 +5266,8 @@ static void test_settings_pages(void) {
          PLAYER_UI_SETTINGS_OPEN_ONLINE_PLAY_SERVERS, "Server opens the picker"},
         {FLOW_SETTINGS_ONLINE_PLAY, PLAYER_UI_ID_SETTINGS_ONLINE_PLAY_PORT,
          PLAYER_UI_SETTINGS_EDIT_ONLINE_PLAY_PORT, "Port offset opens its editor"},
+        {FLOW_SETTINGS_ONLINE_PLAY, PLAYER_UI_ID_SETTINGS_CROSS_PLAY,
+         PLAYER_UI_SETTINGS_TOGGLE_CROSS_PLAY, "Play with PSP and PPSSPP players switches"},
         {FLOW_SETTINGS_ONLINE_PLAY, PLAYER_UI_ID_SETTINGS_CONSOLE_ID,
          PLAYER_UI_SETTINGS_NEW_CONSOLE_ID, "New console ID asks for a new one"},
         {FLOW_SETTINGS_ONLINE_PLAY, PLAYER_UI_ID_SETTINGS_BACK, PLAYER_UI_SETTINGS_BACK,
@@ -5902,7 +5906,9 @@ static void test_settings_pages(void) {
               strstr(dump, "a4:c1:b2:c3:d4:e5") != NULL &&
               strstr(dump, "your device's hardware address") != NULL &&
               strstr(dump, "\"PORT OFFSET: 10000\"") != NULL &&
-              strstr(dump, "\"NEW CONSOLE ID\"") != NULL &&
+              /* The smallest window scrolls to its last buttons. */
+              flow_case_text_whole(FLOW_SETTINGS_ONLINE_PLAY, 960, 540, FLOW_ID_CARD,
+                                   (const char *const[]){"NEW CONSOLE ID"}, 1u) &&
               player_ui_server_accepts(':', NULL) && !player_ui_server_accepts(' ', NULL) &&
               player_ui_port_accepts('7', NULL) && !player_ui_port_accepts('-', NULL),
           "the Online play page says it is not encrypted, shows the server, the random console "
@@ -5946,6 +5952,13 @@ static void test_settings_pages(void) {
         CHECK(flow_case_text_whole(FLOW_SETTINGS_ONLINE_PLAY_CARD, 960, 540, FLOW_ID_CARD,
                                    (const char *const[]){"cheats are off."}, 1u),
               "the Local play card says to its end what everyone in the room needs (#4952)");
+        g_cross_play_off = true;
+        CHECK(flow_case_fits(FLOW_SETTINGS_ONLINE_PLAY_CARD, 960, 540, dump, sizeof(dump)) &&
+                  strstr(dump, "\"JOIN ANOTHER DEVICE\"") != NULL &&
+                  dump_says(dump, "PSP and PPSSPP players can't join: you turned that off.") &&
+                  !dump_says(dump, "PSP and PPSSPP players can join"),
+              "with Play with PSP and PPSSPP players off the Local play card says so");
+        g_cross_play_off = false;
         /* At Larger text it scrolls, as Online play's card does; nothing runs off the window. */
         g_flow_text_size_pct = 150;
         CHECK(flow_case_fits(FLOW_SETTINGS_ONLINE_PLAY_CARD, 960, 540, NULL, 0u),
@@ -12029,6 +12042,41 @@ static void test_online_play_says_the_network_is_refused(void) {
             if (ui != NULL) nk_ui_destroy(ui);
         }
     }
+}
+
+/* #4952: the Online play page's switch "Play with PSP and PPSSPP players", its label and either
+   sentence whole at every size, and the card that says what it means. */
+static void test_online_play_cross_play_switch(void) {
+    static const struct { int w; int h; } sizes[] = {{960, 540}, {1280, 720}};
+    static const int text_sizes[] = {100, 125, 150};
+    static char dump[CASE_DUMP_CAP];
+    const int saved = g_flow_text_size_pct;
+    for (int off = 0; off < 2; ++off) {
+        const char *const whole[] = {off ? "PPSSPP PLAYERS: OFF" : "PPSSPP PLAYERS: ON",
+                                     off ? "Only Nakagawa players" : "They can join while",
+                                     "too."};
+        g_cross_play_off = off != 0;
+        for (size_t t = 0u; t < sizeof(text_sizes) / sizeof(text_sizes[0]); ++t) {
+            g_flow_text_size_pct = text_sizes[t];
+            for (size_t s = 0u; s < sizeof(sizes) / sizeof(sizes[0]); ++s) {
+                char message[160];
+                (void)snprintf(message, sizeof(message),
+                               "the switch, %s, shows whole at %d x %d, %d%% text",
+                               off ? "off" : "on", sizes[s].w, sizes[s].h, text_sizes[t]);
+                CHECK(flow_case_fits(FLOW_SETTINGS_ONLINE_PLAY, sizes[s].w, sizes[s].h, NULL, 0u) &&
+                          flow_case_text_whole(FLOW_SETTINGS_ONLINE_PLAY, sizes[s].w, sizes[s].h,
+                                               FLOW_ID_CARD, whole, 3u),
+                      message);
+            }
+        }
+        g_flow_text_size_pct = 100;
+        CHECK(flow_case_fits(FLOW_SETTINGS_ONLINE_PLAY_CARD, 1280, 800, dump, sizeof(dump)) &&
+                  dump_says(dump, "PSP and PPSSPP players can't join: you turned that off.") == (off != 0) &&
+                  dump_says(dump, "PSP and PPSSPP players can join while") == (off == 0),
+              "the Online play card says whether PSP and PPSSPP players can join");
+    }
+    g_cross_play_off = false;
+    g_flow_text_size_pct = saved;
 }
 
 static void test_online_play_list_heading_gaps(void) {
@@ -22124,6 +22172,7 @@ int main(int argc, char **argv) {
     test_cheat_db_page_draws_its_status();
     test_online_play_device_row_measures_its_own_name();
     test_online_play_says_the_network_is_refused();
+    test_online_play_cross_play_switch();
     test_display_settings_reach_the_design_system();
     test_accessibility_settings_reach_the_design_system();
     test_controller_and_developer_log_pages();

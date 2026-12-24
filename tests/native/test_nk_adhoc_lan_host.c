@@ -146,6 +146,8 @@ typedef struct Rig {
     unsigned nc;
 } Rig;
 
+static bool g_tagged_only; /* the next rig's host has the player's switch off */
+
 static bool rig_start(Rig *r, const NkLanHostLimits *lim) {
     memset(r, 0, sizeof *r);
     g_log_n = 0u;
@@ -155,6 +157,7 @@ static bool rig_start(Rig *r, const NkLanHostLimits *lim) {
     cfg.address = "127.0.0.1";
     cfg.any_port_for_test = true;
     if (lim) cfg.limits = *lim;
+    cfg.tagged_only = g_tagged_only;
     cfg.log = capture_log;
     char err[160];
     r->h = nk_lan_host_start(&cfg, err, sizeof err);
@@ -899,6 +902,70 @@ static void test_room_refuses_cheats(void) {
               "cheats case %u: the answer and the log say why", (unsigned)i);
         rig_stop(&r);
     }
+}
+
+/* Three players of one game with these tags, logged in. */
+static bool rig_three(Rig *r, const NkRoomTag *const tags[3], NkAdhocTransport *t[3]) {
+    const uint8_t *const macs[3] = {MAC_A, MAC_B, MAC_C};
+    if (!rig_start(r, NULL)) return false;
+    for (unsigned i = 0u; i < 3u; i++) {
+        t[i] = rig_client(r);
+        nk_relay_client_set_room_tag(r->c[i], tags[i]);
+        CHECK(t[i]->ops->login(t[i], macs[i], "P", PRODUCT) == NK_NET_OK, "player %u logs in", i);
+    }
+    SPIN_UNTIL(r, stats(r).players == 3u, 3000u);
+    return true;
+}
+
+/* Every member counts, not only the newest: a player with no tag matches stock games of two builds,
+ * which do not match each other. */
+static void test_room_compares_every_member(void) {
+    static const NkRoomTag stock = {NK_ROOM_MODE_STOCK, {1, 1, 1, 1, 1, 1, 1, 1}};
+    static const NkRoomTag newer = {NK_ROOM_MODE_STOCK, {2, 2, 2, 2, 2, 2, 2, 2}};
+    const NkRoomTag *const tags[3] = {&stock, NULL, &newer};
+    Rig r;
+    NkAdhocTransport *t[3];
+    Events ev[3];
+    memset(ev, 0, sizeof ev);
+    if (!rig_three(&r, tags, t)) return;
+    const NkLobbyEvent *a = join_answer(&r, t[0], &ev[0]);
+    CHECK(a && a->refused == NK_ROOM_MATCH, "a stock game makes the room");
+    a = join_answer(&r, t[1], &ev[1]);
+    CHECK(a && a->refused == NK_ROOM_MATCH, "a player with no tag joins it");
+    ev[1].n = 0u;
+    a = join_answer(&r, t[2], &ev[2]);
+    take(t[1], &ev[1]);
+    CHECK(a && a->refused == NK_ROOM_OTHER_BUILD && stats(&r).joins_refused == 1u && ev[1].n == 0u,
+          "the host refuses a stock game of another build, though the newest member matches it");
+    rig_stop(&r);
+}
+
+/* The hosting player's switch "Play with PSP and PPSSPP players" off: no room for a player with no tag,
+ * not even a new one, and nothing changes for tagged players. */
+static void test_host_without_cross_play(void) {
+    static const NkRoomTag stock = {NK_ROOM_MODE_STOCK, {1, 1, 1, 1, 1, 1, 1, 1}};
+    const NkRoomTag *const tags[3] = {NULL, &stock, &stock};
+    Rig r;
+    NkAdhocTransport *t[3];
+    Events ev[3];
+    memset(ev, 0, sizeof ev);
+    g_tagged_only = true;
+    const bool started = rig_three(&r, tags, t);
+    g_tagged_only = false;
+    if (!started) return;
+    const NkLobbyEvent *a = join_answer(&r, t[0], &ev[0]);
+    CHECK(a && a->bssid[0] == 0u && a->bssid[5] == NK_ROOM_NO_CROSS_PLAY && stats(&r).groups == 0u &&
+              log_has("plays without them"), "a player with no tag makes no room");
+    a = join_answer(&r, t[1], &ev[1]);
+    CHECK(a && a->refused == NK_ROOM_MATCH, "a Nakagawa player does");
+    ev[1].n = 0u;
+    a = join_answer(&r, t[0], &ev[0]);
+    take(t[1], &ev[1]);
+    CHECK(a && a->bssid[5] == NK_ROOM_NO_CROSS_PLAY && ev[0].n == 1u && ev[1].n == 0u,
+          "the other cannot join it, and neither hears of the other");
+    a = join_answer(&r, t[2], &ev[2]);
+    CHECK(a && a->refused == NK_ROOM_MATCH && find_connect(&ev[2], MAC_B), "a matching Nakagawa player joins");
+    rig_stop(&r);
 }
 
 /* The one allowed leave is the refused join's: a second, or one with no refusal, is still a packet
@@ -2285,6 +2352,8 @@ int main(void) {
     test_four_real_clients();
     test_room_refuses_other_mode_and_build();
     test_room_refuses_cheats();
+    test_room_compares_every_member();
+    test_host_without_cross_play();
     test_leave_after_refusal_is_one();
     test_idle_timeout_and_stalled_host();
     test_hostile_lobby();

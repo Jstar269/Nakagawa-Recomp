@@ -34,7 +34,8 @@
  * A room is the game's ID and the group name the game chose. A player whose game cannot play with
  * a member's (nk_room_tag_compare, nk_adhoc_relay.h; #4952) is refused the room and stays logged in;
  * a member hears nothing of it. A PSP, PPSSPP or an older Nakagawa sends no tag: it joins a room of
- * stock games, and takes the refusal of any other for a room with nobody in it.
+ * stock games, and takes the refusal of any other for a room with nobody in it. With tagged_only every
+ * join of such a player gets that refusal.
  * Identity is a claim, not authentication: a data connection belongs to the logged-in player whose
  * source address and MAC it names, a duplicate MAC is refused at login, and nicknames with a
  * control character are refused. Traffic is plain TCP: anyone on the same network can read it.
@@ -91,6 +92,7 @@ typedef struct NkLanHostConfig {
     uint16_t lobby_port;   /* 0 -> NK_RELAY_LOBBY_PORT (27312) */
     uint16_t data_port;    /* 0 -> NK_RELAY_DATA_PORT (27313) */
     bool any_port_for_test; /* tests: let the system pick both ports (127.0.0.1 only) */
+    bool tagged_only;      /* no room for a player with no room tag: the hosting player's choice (#4952) */
     NkLanHostLimits limits;
     NkLanHostLogFn log;    /* optional; one line per event worth a log, no newline */
     void *log_ctx;

@@ -195,6 +195,7 @@ typedef struct TestServer {
     int ping_count;
     int cuts_names;   /* keeps a nickname up to its zero byte, as aemu_postoffice's lobby does */
     int hold_bssid;   /* a join's last packet is left for the test to send */
+    int hold_leaves;  /* player i's leave is not read while bit i is set */
     int stray_leaves; /* a leave from outside a group, for which PPSSPP's server logs out */
 } TestServer;
 
@@ -341,6 +342,7 @@ static void srv_pump(TestServer *s) {
                 break;
             }
             if (p->rx_len < need) break;
+            if (op == 0x03u && (s->hold_leaves & (1 << i))) break;
             if (op == 0x00u) {
                 s->ping_count++;
             } else if (op == 0x01u) {
@@ -685,6 +687,15 @@ static void trio_spin(Trio *r) {
     }
 }
 
+/* Until the player hears something: a join may wait 2 s for a member who may be on the way out. */
+static void trio_wait(Trio *r, int who) {
+    for (int i = 0; i < 2000 && r->n[who] == 0u; i++) {
+        trio_spin(r);
+        test_sleep_ms(2u);
+    }
+    trio_spin(r);
+}
+
 /* Logs three players in; a NULL tag is a PSP, PPSSPP or an older Nakagawa. */
 static Trio *trio_start(const NkRoomTag *a, const NkRoomTag *b, const NkRoomTag *c) {
     static const char *const names[3] = {"PlayerA", "PlayerB", "PlayerC"};
@@ -877,6 +888,180 @@ static void test_room_rule_data_waits_for_the_answer(void) {
     }
 }
 
+/* Nor is a stream connect accepted, or refused, before the join is decided. */
+static void test_room_rule_streams_wait_for_the_answer(void) {
+    for (int match = 0; match < 2; match++) {
+        Trio *r = trio_start(NULL, match ? &k_stock : &k_sixty, NULL);
+        trio_join(r, 0);
+        const int listener = r->t[1]->ops->ptp_listen(r->t[1], 0x2000u, 2);
+        r->n[1] = 0u;
+        r->srv.hold_bssid = 1;
+        CHECK(listener >= 0 && r->t[1]->ops->connect(r->t[1], k_room) == NK_NET_OK, "the join is sent");
+        trio_spin(r);
+        CHECK(r->t[0]->ops->ptp_open(r->t[0], 0x2001u, r->mac[1], 0x2000u) >= 0, "a member opens a stream to the joiner");
+        trio_spin(r);
+        CHECK(!r->t[1]->ops->ptp_accept_pending(r->t[1], listener), "it waits");
+        r->srv.hold_bssid = 0;
+        srv_send_s2c_bssid(&r->srv.peers[1], r->srv.group_bssid);
+        trio_spin(r);
+        CHECK(r->t[1]->ops->ptp_accept_pending(r->t[1], listener) == (match != 0),
+              "it is there to accept only for a player who stays");
+        trio_stop(r);
+    }
+}
+
+/* A player who does not match asks, and then one who does, before the server has read the first one's
+ * leave: the second waits for that leave and is in. Whichever of the two others the server names
+ * first. */
+static void test_room_rule_a_member_on_the_way_out(void) {
+    for (int x = 0; x < 2; x++) {
+        const int a = 1 - x;
+        Trio *r = trio_start(a == 0 ? &k_stock : &k_sixty, a == 1 ? &k_stock : &k_sixty, &k_stock);
+        trio_join(r, a);
+        r->srv.hold_leaves = 1 << x;
+        trio_join(r, x);
+        CHECK(r->n[x] == 1u && r->ev[x][0].refused == NK_ROOM_OTHER_MODE && r->srv.peers[x].in_group,
+              "a 60 FPS player is out, and the server does not know it yet");
+        trio_join(r, 2);
+        CHECK(r->n[2] == 0u && r->srv.peers[2].in_group, "a matching player waits");
+        r->srv.hold_leaves = 0;
+        trio_spin(r);
+        CHECK(trio_in(r, 2, 1u) && trio_heard(r, 2, NK_LOBBY_CONNECT, a), "and is in when the leave has come");
+        CHECK(r->n[a] == 1u && trio_heard(r, a, NK_LOBBY_CONNECT, 2), "the room heard only of the matching player");
+        CHECK(trio_data(r, a, 2) && trio_data(r, 2, a) && !trio_data(r, x, 2), "and they play");
+        trio_stop(r);
+    }
+}
+
+/* No leave comes: the member who does not match was there first. The join ends within the wait, and one
+ * given up meanwhile still gets its BSSID, as every join does. */
+static void test_room_rule_a_member_who_stays(void) {
+    Trio *r = trio_start(&k_sixty, NULL, &k_stock);
+    trio_join(r, 0);
+    trio_join(r, 1);
+    trio_join(r, 2);
+    CHECK(r->n[2] == 0u, "a stock game waits in a room with a PSP and a 60 FPS game");
+    CHECK(r->t[2]->ops->disconnect(r->t[2]) == NK_NET_OK, "it gives up");
+    trio_spin(r);
+    CHECK(r->n[2] == 2u && trio_heard(r, 2, NK_LOBBY_CONNECT, 1) && r->ev[2][1].kind == NK_LOBBY_CONNECT_BSSID &&
+              !r->srv.peers[2].in_group, "and gets the answer it no longer waits for");
+    trio_join(r, 2);
+    CHECK(r->n[2] == 0u, "it asks again and waits");
+    trio_wait(r, 2);
+    CHECK(trio_refused(r, 2, NK_ROOM_OTHER_MODE), "and is refused, by the reason of the one who stayed");
+    trio_stop(r);
+
+    /* No wait where nobody is on the way out: another build's stock game and a PSP share a room, */
+    r = trio_start(&k_stock, NULL, &k_newer);
+    trio_join(r, 0);
+    trio_join(r, 1);
+    trio_join(r, 2);
+    CHECK(trio_refused(r, 2, NK_ROOM_OTHER_BUILD), "a stock game of another build is refused at once");
+    trio_stop(r);
+    /* and a PSP stays, whoever else is there. */
+    r = trio_start(NULL, &k_stock, &k_stock);
+    nk_relay_client_set_cross_play(r->c[2], false);
+    trio_join(r, 0);
+    trio_join(r, 1);
+    trio_join(r, 2);
+    CHECK(trio_refused(r, 2, NK_ROOM_NO_CROSS_PLAY), "a player who keeps PSPs out is refused at once");
+    trio_stop(r);
+
+    /* Where all share one peer id, the leave does not say who left, and nobody is let in on a guess. */
+    r = trio_start(&k_stock, &k_sixty, &k_stock);
+    for (int i = 0; i < 3; i++) r->srv.peers[i].peer_id = 1u;
+    trio_join(r, 0);
+    r->srv.hold_leaves = 1 << 1;
+    trio_join(r, 1);
+    trio_join(r, 2);
+    r->srv.hold_leaves = 0;
+    trio_spin(r);
+    CHECK(trio_refused(r, 2, NK_ROOM_OTHER_MODE), "a leave that may be a matching member's decides nothing");
+    trio_stop(r);
+}
+
+/* PPSSPP's server sends a player's IP address as peer id, so two players behind one router share it.
+ * A leave that may be the matching one's never lets the other in. */
+static void test_room_rule_shared_peer_id(void) {
+    Trio *r = trio_start(&k_sixty, &k_sixty, NULL);
+    r->srv.peers[1].peer_id = r->srv.peers[2].peer_id = 7u;
+    trio_join(r, 0);
+    trio_join(r, 1);
+    trio_join(r, 2);
+    CHECK(r->n[0] == 0u, "a player with no tag is kept out");
+    r->t[1]->ops->disconnect(r->t[1]);
+    trio_spin(r);
+    CHECK(!trio_data(r, 2, 0) && !trio_data(r, 0, 2), "it still is after the leave of the player who shares its id");
+    CHECK(r->t[0]->ops->ptp_open(r->t[0], 0u, r->mac[2], 0x2000u) == NK_NET_CONNECTION_REFUSED, "streams too");
+    r->n[0] = 0u;
+    r->t[2]->ops->disconnect(r->t[2]);
+    trio_spin(r);
+    CHECK(r->n[0] == 1u && trio_heard(r, 0, NK_LOBBY_DISCONNECT, 0) && r->ev[0][0].peer_id == 7u,
+          "with the second leave both are gone, and the game hears of it");
+    /* The same player comes back with a game that matches. */
+    r->t[2]->ops->logout(r->t[2]);
+    trio_spin(r);
+    nk_relay_client_set_room_tag(r->c[2], &k_sixty);
+    CHECK(r->t[2]->ops->login(r->t[2], r->mac[2], "PlayerC", "ULUS10391") == NK_NET_OK, "logged in again");
+    r->pdp[2] = r->t[2]->ops->pdp_open(r->t[2], 0x1000u);
+    trio_spin(r);
+    trio_join(r, 2);
+    CHECK(trio_in(r, 2, 1u) && trio_heard(r, 0, NK_LOBBY_CONNECT, 2) && trio_data(r, 2, 0) && trio_data(r, 0, 2),
+          "it is no longer kept out");
+    trio_stop(r);
+}
+
+/* The client remembers 16 players it keeps out. One who has left makes room for another first. */
+static void test_room_rule_many_kept_out(void) {
+    Trio *r = trio_start(&k_sixty, NULL, NULL);
+    trio_join(r, 0);
+    LobbyPeer crowd;
+    memset(&crowd, 0, sizeof crowd);
+    memcpy(crowd.nick, "Crowd", 6u);
+    memcpy(crowd.mac, r->mac[0], 6u);
+    r->n[0] = 0u;
+    for (unsigned i = 0u; i < 18u; i++) {
+        crowd.mac[4] = (uint8_t)i;
+        crowd.peer_id = 1000u + i;
+        srv_send_s2c_connect(&r->srv.peers[0], &crowd);
+        if (i == 15u) srv_send_s2c_disconnect(&r->srv.peers[0], 1005u);
+    }
+    trio_spin(r);
+    CHECK(r->n[0] == 0u, "the game hears of none of them");
+    for (unsigned i = 0u; i < 18u; i++) {
+        crowd.mac[4] = (uint8_t)i;
+        const int h = r->t[0]->ops->ptp_open(r->t[0], 0u, crowd.mac, 0x2000u);
+        /* The 17th took the place of the one who left, and the 18th the first one's. */
+        CHECK((h == NK_NET_CONNECTION_REFUSED) == (i != 0u && i != 5u), "player %u of 18 (%d)", i, h);
+        if (h >= 0) r->t[0]->ops->ptp_close(r->t[0], h);
+    }
+    trio_stop(r);
+}
+
+/* "Play with PSP and PPSSPP players" off: a stock game plays with matching Nakagawa players only. */
+static void test_room_rule_cross_play_off(void) {
+    Trio *r = trio_start(NULL, &k_stock, &k_stock);
+    nk_relay_client_set_cross_play(r->c[1], false);
+    trio_join(r, 0);
+    trio_join(r, 1);
+    CHECK(trio_refused(r, 1, NK_ROOM_NO_CROSS_PLAY), "it leaves a room with a player who has no tag");
+    trio_join(r, 2);
+    CHECK(trio_in(r, 2, 1u), "which a game with the switch on joins");
+    trio_stop(r);
+
+    r = trio_start(&k_stock, NULL, &k_stock);
+    nk_relay_client_set_cross_play(r->c[0], false);
+    trio_join(r, 0);
+    trio_join(r, 1);
+    CHECK(r->n[0] == 0u && !trio_data(r, 1, 0) && !trio_data(r, 0, 1), "in its own room it does not see one");
+    r->t[1]->ops->disconnect(r->t[1]);
+    trio_spin(r);
+    trio_join(r, 2);
+    CHECK(trio_in(r, 2, 1u) && trio_heard(r, 0, NK_LOBBY_CONNECT, 2) && trio_data(r, 0, 2) && trio_data(r, 2, 0),
+          "and plays with a matching Nakagawa player");
+    trio_stop(r);
+}
+
 /* A join given up before its answer is not judged, and the one after it is. */
 static void test_room_rule_join_given_up(void) {
     Trio *r = trio_start(&k_stock, &k_sixty, &k_stock);
@@ -956,6 +1141,7 @@ static void test_room_rule_crowded_room(void) {
         }
         r->n[1] = 0u;
         for (int step = 0; step < 3; step++) trio_spin(r);
+        if (mismatch) trio_wait(r, 1); /* that member never leaves */
         const uint32_t dropped = r->t[1]->ops->events_dropped(r->t[1]);
         if (mismatch) {
             CHECK(trio_refused(r, 1, NK_ROOM_OTHER_MODE), "the hundredth member counts too");
@@ -1690,6 +1876,12 @@ int main(void) {
     test_room_rule_player_without_tag();
     test_room_rule_two_joins_at_once();
     test_room_rule_data_waits_for_the_answer();
+    test_room_rule_streams_wait_for_the_answer();
+    test_room_rule_a_member_on_the_way_out();
+    test_room_rule_a_member_who_stays();
+    test_room_rule_shared_peer_id();
+    test_room_rule_many_kept_out();
+    test_room_rule_cross_play_off();
     test_room_rule_join_given_up();
     test_room_rule_reconnect();
     test_room_rule_server_that_cuts_the_field();

@@ -33,8 +33,9 @@
  *   - A nickname and a group name are sent on with the bytes after their first zero byte zeroed.
  *     A room tag there (nk_adhoc_relay.h; #4952) goes on with the name, so each player's game can
  *     compare it as it does online.
- *   - A join that does not match a member gets a refusal in place of the group's BSSID, and one
- *     leave after it is ignored (the client may have given the join up before it read the answer).
+ *   - A join that does not match a member, or has no tag under tagged_only, gets a refusal in place of
+ *     the group's BSSID, and one leave after it is ignored (the client may have given the join up
+ *     before it read the answer).
  *   - CHAT is read and dropped: the project's client shows no chat, so the host relays none.
  *   - The idle timeout runs on the host's own clock, which advances at most LAN_HOST_CLOCK_STEP_MS
  *     per pump: a host that stalls (a paused game, a slow frame) does not count the stall as its
@@ -304,6 +305,7 @@ struct NkLanHost {
     uint16_t lobby_port;
     uint16_t data_port;
     NkLanHostLimits lim;
+    bool tagged_only;
     NkLanHostLogFn log;
     void *log_ctx;
     int net_ref;
@@ -664,11 +666,12 @@ static bool bssid_number_in_use(const NkLanHost *h, uint32_t low) {
     return false;
 }
 
-/* Whether the player's game can play with every member's (this project's rule, #4952). When not, the
- * player gets the refusal and the group is left as it is. */
+/* Whether the player's game can play with every member's (this project's rule, #4952), g being NULL for
+ * a group that does not exist yet. When not, the player gets the refusal and the group is left as it
+ * is. */
 static bool room_tag_ok(NkLanHost *h, Player *p, const Group *g, uint64_t now) {
-    NkRoomMismatch why = NK_ROOM_MATCH;
-    for (unsigned i = 0u; i < g->count && why == NK_ROOM_MATCH; i++) {
+    NkRoomMismatch why = h->tagged_only && !p->has_tag ? NK_ROOM_NO_CROSS_PLAY : NK_ROOM_MATCH;
+    for (unsigned i = 0u; g && i < g->count && why == NK_ROOM_MATCH; i++) {
         const Player *member = &h->players[g->members[i]];
         why = nk_room_tag_compare(p->has_tag ? &p->tag : NULL, member->has_tag ? &member->tag : NULL);
     }
@@ -683,6 +686,8 @@ static bool room_tag_ok(NkLanHost *h, Player *p, const Group *g, uint64_t now) {
                  : why == NK_ROOM_OTHER_BUILD  ? "its game comes from another Nakagawa build"
                  : why == NK_ROOM_CHEATS_HERE  ? "it has cheats on"
                  : why == NK_ROOM_CHEATS_THERE ? "the room has cheats on"
+                 : why == NK_ROOM_NO_CROSS_PLAY
+                     ? "it is a PSP, PPSSPP or an older Nakagawa, and this device plays without them"
                                                : "a PSP or PPSSPP and a game with 60 FPS game logic or "
                                                  "cheats cannot share a room");
     return false;
@@ -704,7 +709,7 @@ static void host_join(NkLanHost *h, int pi, const uint8_t raw[NK_RELAY_GROUP_LEN
             gi = (int)i;
     }
     p->join_refused = false;
-    if (gi >= 0 && !room_tag_ok(h, p, &h->groups[gi], now)) return;
+    if (!room_tag_ok(h, p, gi >= 0 ? &h->groups[gi] : NULL, now)) return;
     for (unsigned i = 0u; i < NK_LAN_HOST_MAX_LOBBY && gi < 0; i++) {
         Group *g = &h->groups[i];
         if (g->used) continue;
@@ -1488,6 +1493,7 @@ NkLanHost *nk_lan_host_start(const NkLanHostConfig *cfg, char *err, size_t err_c
     if (!h->lim.lobby_packets_per_s) h->lim.lobby_packets_per_s = 256u;
     if (!h->lim.data_frames_per_s) h->lim.data_frames_per_s = 4096u;
     if (!h->lim.data_bytes_per_s) h->lim.data_bytes_per_s = 8u * 1024u * 1024u;
+    h->tagged_only = cfg->tagged_only;
     h->log = cfg->log;
     h->log_ctx = cfg->log_ctx;
     h->next_id = 1u;

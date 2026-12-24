@@ -2245,7 +2245,8 @@ Nakagawa made, never the PC's), the name of the ad hoc group (room) the game mak
 **room tag** (an ID of the Nakagawa source the game's package was built from, and whether its 60 FPS game
 logic and cheats are on), and the game's PDP/PTP packets are sent (`ONLINE_FEATURES.md` details the exact
 protocol). The server and the others in the room receive the tag. Nakagawa players share a room only with the
-same tag, and PSP and PPSSPP players only with stock games
+same tag, and PSP and PPSSPP players only with stock games. **Play with PSP and PPSSPP players**, on by default, keeps
+those players out when it is off, online and in Local play; nothing of it is sent
 ([the rule, and the servers that cannot carry it](ONLINE_FEATURES.md#same-game-in-a-room)). No game files, saves, guest memory, host paths, or PC identifiers are sent. **New console ID** replaces
 that random ID. The advanced **Port offset** (default `10000`, the value PPSSPP uses) shifts the
 game's ports on the relay; players who want to play together need the same value. Turning Online
@@ -2255,7 +2256,8 @@ started again. Custom server entries stay local in `settings.json`. When Online 
 both off, no host socket opens and strictly-online ad hoc imports stay fail-closed.
 
 The card, the turn-off and the masking of inherited values are the player's. It always sets
-`SR_ADHOC_ENABLED`, `SR_ADHOC_SERVER`, `SR_ADHOC_PORT_OFFSET`, `SR_ADHOC_OFF_FILE` and `SR_ADHOC_BUILD` for the game
+`SR_ADHOC_ENABLED`, `SR_ADHOC_SERVER`, `SR_ADHOC_PORT_OFFSET`, `SR_ADHOC_OFF_FILE`, `SR_ADHOC_BUILD` and
+`SR_ADHOC_CROSS_PLAY` for the game
 it starts (`src/core/nk_launch.c`), off unless Online play or Local play is on, so an inherited value
 never turns either on. A developer who runs a game executable directly with `SR_ADHOC_ENABLED=1` and
 `SR_ADHOC_SERVER` set connects to that server without the card, and without a turn-off file

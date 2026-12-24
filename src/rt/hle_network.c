@@ -698,6 +698,13 @@ static void adhoc_lan_host_stop(const char *why) {
     adhoc_lan_host_event("%s", NK_LOCAL_PLAY_ROOM_CLOSED_EVENT);
 }
 
+/* The player's switch "Play with PSP and PPSSPP players" (#4952), on unless the launcher says 0. Off,
+ * players with no room tag stay out, online and in Local play. */
+static bool adhoc_cross_play(void) {
+    const char *value = getenv("SR_ADHOC_CROSS_PLAY");
+    return !value || strcmp(value, "0") != 0;
+}
+
 /* 1 when this run does not host, or hosts already, or the host has just started on `address`
  * (SR_ADHOC_SERVER's host part) with the given ports; 0, with the reason logged, when
  * SR_LOCAL_PLAY_HOST does not name that address or the ports cannot be bound. */
@@ -718,6 +725,7 @@ static int adhoc_lan_host_ensure(const char *address, uint16_t lobby_port, uint1
     cfg.prefix_len = prefix;
     cfg.lobby_port = lobby_port;
     cfg.data_port = data_port;
+    cfg.tagged_only = !adhoc_cross_play();
     cfg.log = adhoc_lan_host_log;
     char err[192];
     s_lan_host = nk_lan_host_start(&cfg, err, sizeof(err));
@@ -1081,7 +1089,7 @@ static void adhoc_join_refused(CpuState *s, uint32_t gen, uint32_t sp, uint32_t 
         log = "a player's game runs with another 60 FPS game logic setting";
         break;
     case NK_ROOM_CHEATS_HERE:
-        text = "Turn cheats off to play online.";
+        text = "Turn cheats off to join this room.";
         log = "this game has cheats on and a player's has not";
         break;
     case NK_ROOM_CHEATS_THERE:
@@ -1092,6 +1100,11 @@ static void adhoc_join_refused(CpuState *s, uint32_t gen, uint32_t sp, uint32_t 
         text = "Turn 60 FPS and cheats off to play with a PSP or PPSSPP.";
         log = "a player sent no room tag (a PSP, PPSSPP or an older Nakagawa, or a server that cuts the "
               "nickname field), and this is not the stock game";
+        break;
+    case NK_ROOM_NO_CROSS_PLAY:
+        text = "A PSP or PPSSPP player is in this room. Your settings keep them out.";
+        log = "a player sent no room tag (a PSP, PPSSPP or an older Nakagawa, or a server that cuts the "
+              "nickname field), and SR_ADHOC_CROSS_PLAY=0";
         break;
     case NK_ROOM_MATCH:
     case NK_ROOM_OTHER_BUILD:
@@ -1432,6 +1445,7 @@ static int adhocctl_attach_online_transport(const uint8_t id13[13], uint32_t *ou
         }
         const NkRoomTag tag = adhoc_room_tag();
         nk_relay_client_set_room_tag(s_adhoc_relay_client, &tag);
+        nk_relay_client_set_cross_play(s_adhoc_relay_client, adhoc_cross_play());
         t = nk_relay_client_transport(s_adhoc_relay_client);
     }
     s_adhoc_active_transport = t;
