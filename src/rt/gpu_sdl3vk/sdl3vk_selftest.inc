@@ -2326,27 +2326,36 @@ static int sdl3vk_text_keys_selftest(void) {
                 }
         }
 
-        /* A key that types nothing presses its button. Shift and a keypad digit without NumLock
-         * press none that ends the entry. */
+        /* A key that types nothing presses its button. Shift, Num Lock and a keypad digit without
+         * NumLock press none that ends the entry. With a modifier that types or edits held (Ctrl,
+         * the system key, Alt, AltGr), such a key presses nothing. */
         {
-            static const struct { int button; SDL_Scancode sc; SDL_Keycode key; int want; } plain[] = {
-                { NK_PSP_BTN_CROSS, SDL_SCANCODE_F5, SDLK_F5, SDL3VK_KEY_SELECT },
-                { NK_PSP_BTN_CIRCLE, SDL_SCANCODE_F5, SDLK_F5, SDL3VK_KEY_ESCAPE },
-                { NK_PSP_BTN_START, SDL_SCANCODE_F5, SDLK_F5, SDL3VK_KEY_TAB },
-                { NK_PSP_BTN_SQUARE, SDL_SCANCODE_F5, SDLK_F5, SDL3VK_KEY_NONE },
-                { NK_PSP_BTN_LTRIGGER, SDL_SCANCODE_LSHIFT, SDLK_LSHIFT, SDL3VK_KEY_CASE },
-                { NK_PSP_BTN_CROSS, SDL_SCANCODE_LSHIFT, SDLK_LSHIFT, SDL3VK_KEY_NONE },
-                { NK_PSP_BTN_CIRCLE, SDL_SCANCODE_LSHIFT, SDLK_LSHIFT, SDL3VK_KEY_NONE },
-                { NK_PSP_BTN_LEFT, SDL_SCANCODE_KP_4, SDLK_KP_4, SDL3VK_KEY_LEFT },
-                { NK_PSP_BTN_CIRCLE, SDL_SCANCODE_KP_4, SDLK_KP_4, SDL3VK_KEY_NONE },
-                { NK_PSP_BTN_START, SDL_SCANCODE_KP_4, SDLK_KP_4, SDL3VK_KEY_NONE },
+            static const struct { int button; SDL_Scancode sc; SDL_Keycode key; int want; SDL_Keymod mod; } plain[] = {
+                { NK_PSP_BTN_CROSS, SDL_SCANCODE_F5, SDLK_F5, SDL3VK_KEY_SELECT, SDL_KMOD_NONE },
+                { NK_PSP_BTN_CIRCLE, SDL_SCANCODE_F5, SDLK_F5, SDL3VK_KEY_ESCAPE, SDL_KMOD_NONE },
+                { NK_PSP_BTN_START, SDL_SCANCODE_F5, SDLK_F5, SDL3VK_KEY_TAB, SDL_KMOD_NONE },
+                { NK_PSP_BTN_SQUARE, SDL_SCANCODE_F5, SDLK_F5, SDL3VK_KEY_NONE, SDL_KMOD_NONE },
+                { NK_PSP_BTN_LTRIGGER, SDL_SCANCODE_LSHIFT, SDLK_LSHIFT, SDL3VK_KEY_CASE, SDL_KMOD_NONE },
+                { NK_PSP_BTN_CROSS, SDL_SCANCODE_LSHIFT, SDLK_LSHIFT, SDL3VK_KEY_NONE, SDL_KMOD_NONE },
+                { NK_PSP_BTN_CIRCLE, SDL_SCANCODE_LSHIFT, SDLK_LSHIFT, SDL3VK_KEY_NONE, SDL_KMOD_NONE },
+                { NK_PSP_BTN_LEFT, SDL_SCANCODE_KP_4, SDLK_KP_4, SDL3VK_KEY_LEFT, SDL_KMOD_NONE },
+                { NK_PSP_BTN_CIRCLE, SDL_SCANCODE_KP_4, SDLK_KP_4, SDL3VK_KEY_NONE, SDL_KMOD_NONE },
+                { NK_PSP_BTN_START, SDL_SCANCODE_KP_4, SDLK_KP_4, SDL3VK_KEY_NONE, SDL_KMOD_NONE },
+                { NK_PSP_BTN_LTRIGGER, SDL_SCANCODE_NUMLOCKCLEAR, SDLK_NUMLOCKCLEAR, SDL3VK_KEY_CASE, SDL_KMOD_NONE },
+                { NK_PSP_BTN_CROSS, SDL_SCANCODE_NUMLOCKCLEAR, SDLK_NUMLOCKCLEAR, SDL3VK_KEY_NONE, SDL_KMOD_NONE },
+                { NK_PSP_BTN_CIRCLE, SDL_SCANCODE_NUMLOCKCLEAR, SDLK_NUMLOCKCLEAR, SDL3VK_KEY_NONE, SDL_KMOD_NONE },
+                { NK_PSP_BTN_START, SDL_SCANCODE_NUMLOCKCLEAR, SDLK_NUMLOCKCLEAR, SDL3VK_KEY_NONE, SDL_KMOD_NONE },
+                { NK_PSP_BTN_CROSS, SDL_SCANCODE_F5, SDLK_F5, SDL3VK_KEY_NONE, SDL_KMOD_LCTRL },
+                { NK_PSP_BTN_CROSS, SDL_SCANCODE_F5, SDLK_F5, SDL3VK_KEY_NONE, SDL_KMOD_LGUI },
+                { NK_PSP_BTN_CROSS, SDL_SCANCODE_F5, SDLK_F5, SDL3VK_KEY_NONE, SDL_KMOD_LALT },
+                { NK_PSP_BTN_CROSS, SDL_SCANCODE_F5, SDLK_F5, SDL3VK_KEY_NONE, SDL_KMOD_MODE },
             };
             for (size_t i = 0; i < sizeof plain / sizeof plain[0]; i++) {
                 nk_input_profile_init_default(&s_input_profile);
                 s_input_profile.psp_keys[NK_PSP_BTN_SELECT].primary = NK_HOST_KEY_NONE;
                 s_input_profile.psp_keys[plain[i].button].secondary = plain[i].sc;
-                tkey_event(plain[i].sc, plain[i].key, SDL_KMOD_NONE, true, false);
-                tkey_event(plain[i].sc, plain[i].key, SDL_KMOD_NONE, false, false);
+                tkey_event(plain[i].sc, plain[i].key, plain[i].mod, true, false);
+                tkey_event(plain[i].sc, plain[i].key, plain[i].mod, false, false);
                 (void)mbtn_test_sample(&lx, &ly);
                 const TkeyWant want[] = { { plain[i].want, 0 } };
                 TKEY_CHECK(tkey_queued("key that types nothing", want, plain[i].want != SDL3VK_KEY_NONE),

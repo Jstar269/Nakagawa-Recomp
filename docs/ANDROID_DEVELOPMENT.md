@@ -1036,10 +1036,11 @@ needs route B.
 - The same rotate, fold and background steps on the launcher.
 - **Name entry.** In a game's text entry (the PSP's own keyboard, such as a new game's name), the
   system keyboard opens. Type a name, then press the system keyboard's Enter or Done: the entry
-  should finish with that name, as OK does. A keyboard plugged in keeps Enter for typing the
-  highlighted key, and Tab finishes. While the system keyboard is open, the window should move up
-  so the game keyboard's bottom row (OK) and the controls line stay above it. Report whether both
-  happen.
+  should finish with that name, as OK does. On a keyboard plugged in, Enter types the highlighted
+  key when the highlight was moved after the last typed character, and finishes otherwise; Tab
+  always finishes. While the system keyboard is open, the window should move up so the game
+  keyboard's bottom row (OK) and the controls line stay above it. Report whether each of these
+  happens.
 - **Back.** While the demo runs, press Back or swipe in from a side edge: the pause menu should
   open, and the demo should keep its place. Back again in the menu goes back or resumes, as Esc
   does on a PC. Before this change, Back could end the demo. Report what Back does on each device,

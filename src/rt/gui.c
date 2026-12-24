@@ -6314,26 +6314,31 @@ int ace_ui_record(AceUi *ui, const AceUiTarget *target, const AceUiFrame *frame,
  * Start gives, so the guest's OSK gets its text; the keyboard's OK row and controls line are the
  * rows kept above the screen keyboard. A dialog takes DONE as its select, and asks for no rows. */
 static void selftest_screen_keyboard_enter_finishes(void) {
-    static const int sent[] = { SDL3VK_KEY_ENTER, SDL3VK_KEY_DONE, SDL3VK_KEY_TAB };
+    static const int sent[] = { SDL3VK_KEY_ENTER, SDL3VK_KEY_DONE, SDL3VK_KEY_TAB,
+                                SDL3VK_KEY_HOME, SDL3VK_KEY_END, SDL3VK_KEY_SELECT };
     s_stub_osk_active = 1;
     s_stub_text_claim_expected = 1;
     s_stub_keys_expected = 1;
     s_stub_key_count = 0;
-    for (int i = 0; i < 3; i++) s_stub_keys[s_stub_key_count++] = (Sdl3VkKeyEvent){ sent[i], 0u, 0 };
+    for (int i = 0; i < 6; i++) s_stub_keys[s_stub_key_count++] = (Sdl3VkKeyEvent){ sent[i], 0u, 0 };
     s_stub_osk_cell = -1;
     s_stub_keys[s_stub_key_count++] = (Sdl3VkKeyEvent){ SDL3VK_KEY_CELL, 37u, 73 };
     s_stub_osk_key_count = s_stub_dialog_key_count = 0;
     gui_claim_keyboard();
-    assert(s_stub_text_claim && s_stub_key_count == 4);
+    assert(s_stub_text_claim && s_stub_key_count == 7);
     sr_gui_feed_keyboard();
     assert(s_stub_text_claim == 1);
     assert(s_stub_text_rows[0] == OSK_PAINT_OK_ROW_TOP && s_stub_text_rows[1] == PSP_H);
     assert(OSK_PAINT_OK_ROW_TOP > 0 && OSK_PAINT_OK_ROW_TOP < PSP_H);
     assert(s_stub_osk_cell == 37);
-    assert(s_stub_osk_key_count == 3 && s_stub_dialog_key_count == 0);
+    assert(s_stub_osk_key_count == 6 && s_stub_dialog_key_count == 0);
     assert(s_stub_osk_keys[0] == OSK_KEY_ENTER);
     assert(s_stub_osk_keys[1] == OSK_KEY_CONFIRM);
     assert(s_stub_osk_keys[2] == OSK_KEY_CONFIRM);
+    /* Home, End and a key set to Cross reach the keyboard as themselves (#5932). */
+    assert(s_stub_osk_keys[3] == OSK_KEY_HOME);
+    assert(s_stub_osk_keys[4] == OSK_KEY_END);
+    assert(s_stub_osk_keys[5] == OSK_KEY_SELECT);
 
     s_stub_osk_active = 0;
     s_stub_msg_active = 1;
