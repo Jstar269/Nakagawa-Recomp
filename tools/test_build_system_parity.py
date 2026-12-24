@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import platform
 import re
 import shutil
 import subprocess
@@ -270,6 +271,36 @@ def effective_ui_flags(command: str) -> tuple[str | None, str | None]:
     return level, contraction
 
 
+def title_objects_without_fp_contract(cmake_text: str) -> list[str]:
+    """The targets nk_add_title_runtime compiles that do not end up with -ffp-contract=off."""
+    body = cmake_text.split("function(nk_add_title_runtime ", 1)[1].split("\nendfunction()", 1)[0]
+    if re.findall(r"set\(fp_contract ([^)]*)\)", body) != ["-ffp-contract=off"]:
+        return ["fp_contract"]
+    targets = re.findall(r"add_library\((\$\{target\}\w*) (?:OBJECT|SHARED)", body)
+    options = [f"{name} {words}" for name, words in
+               re.findall(r"target_compile_options\((\$\{target\}\w*) PRIVATE([^)]*)\)", body)]
+    return [target for target in targets
+            if not any(line.split()[0] == target and "${fp_contract}" in line.split() for line in options)]
+
+
+#: Prints 0 where a*b + c rounds after the multiply and after the add, and 2^-24 where the two are
+#: joined: a*a is 1 + 2^-11 + 2^-24, whose last term the multiply's own rounding drops. "split"
+#: has the two operations in two statements, which GCC joins and Clang does not.
+ROUNDING_PROGRAM = """
+#include <stdio.h>
+static volatile float a = 0x1.001p0f, c = -0x1.002p0f;
+static __attribute__((noinline)) float expression(float x, float y, float z) { return x * y + z; }
+static __attribute__((noinline)) float split(float x, float y, float z) {
+    float product = x * y;
+    return product + z;
+}
+int main(void) {
+    printf("%a %a\\n", (double)expression(a, a, c), (double)split(a, a, c));
+    return 0;
+}
+"""
+
+
 def make_effective_ui_commands(make: str, assignments: list[str], build_root: str) -> dict[str, str]:
     """Each player UI object's compile command as Make would run it with every object rebuilt
     (a dry run), keyed by the source it compiles. The command is what Make expands from the
@@ -431,6 +462,101 @@ class BuildSystemParityTests(unittest.TestCase):
                     self.assertEqual(effective_ui_flags(command), wanted, command)
             self.assertTrue(any("nakagawa_player.dir" in command for command in unit_commands),
                             f"the player target does not compile {unit}")
+
+    def test_every_runtime_and_generated_object_rounds_after_each_operation(self) -> None:
+        """#5863: arm64 has a joined multiply-add, which rounds once where x86-64 rounds twice.
+        Make's own command for every runtime, GE, portable-core and generated object (C and the
+        LLVM route's shim) ends with contraction off, a caller's own flags notwithstanding."""
+        make = self._ui_make_tool()
+        caller = [f"{name}=-O2 -Isrc/rt -ffp-contract=fast"
+                  for name in ("CFLAGS", "GE_CFLAGS", "RECOMP_FLAGS", "PORTABLE_CORE_CFLAGS")]
+        with tempfile.TemporaryDirectory(prefix="nk-fp-contract-") as tmp:
+            root = Path(tmp).resolve()
+            title = root / "title"
+            title.mkdir()
+            for name in ("probe_recomp.c", "probe_recomp_0.c", "probe_recomp_1.ll",
+                         "probe_recomp_funcs.h", "nk_lib_0.c"):
+                (title / name).write_bytes(b"")
+            objects = [(title / name).as_posix() for name in
+                       ("probe_recomp.o", "probe_recomp_0.o", "llvm_abi.bc", "nk_lib_0.o")]
+            for assignments in ([], caller):
+                with self.subTest(assignments=assignments):
+                    dry = subprocess.run(
+                        [make, "-n", "--no-print-directory", "GAME_NAME=probe", "NK_AOT_PREGENERATED=1",
+                         f"BUILD_ROOT={root.as_posix()}", f"BUILD_DIR={title.as_posix()}", *assignments,
+                         "runtime-objects", "portable-core-objects", *objects],
+                        cwd=ROOT, capture_output=True, text=True, timeout=300)
+                    self.assertEqual(dry.returncode, 0, dry.stdout[-2000:] + dry.stderr[-2000:])
+                    commands = [line for line in dry.stdout.replace("\\\n", " ").splitlines()
+                                if re.search(r" -c \S+\.c -o \S+", line)]
+                    self.assertGreater(len(commands), 120)
+                    for source in ("src/rt/ge.c", "src/rt/guest_interp.c", "src/rt/llvm_abi.c",
+                                   "probe_recomp.c", "probe_recomp_0.c", "nk_lib_0.c"):
+                        self.assertTrue(any(f"{source} -o" in line for line in commands), source)
+                    self.assertEqual([line for line in commands
+                                      if effective_ui_flags(line)[1] != "-ffp-contract=off"], [])
+
+    def test_cmake_and_the_3ds_build_round_after_each_operation_too(self) -> None:
+        self.assertEqual(title_objects_without_fp_contract(self.cmake_text), [])
+        for target in ("rt", "ge", "atrac", "h264", "h264_api", "gen"):
+            with self.subTest(target=target):
+                dropped = re.sub(r"(target_compile_options\(\$\{target\}_" + target
+                                 + r" PRIVATE[^)]*?)\$\{fp_contract\}", r"\1", self.cmake_text)
+                self.assertEqual(title_objects_without_fp_contract(dropped), ["${target}_" + target])
+        lite = (ROOT / "mk" / "lite_3ds.mk").read_text(encoding="utf-8").replace("\\\n", " ")
+        flags = re.search(r"^LITE_CFLAGS := (.*)$", lite, re.MULTILINE)
+        self.assertIsNotNone(flags)
+        assert flags is not None
+        self.assertIn("$(FP_CONTRACT_FLAG)", flags.group(1).split())
+        compiles = [line for line in lite.splitlines() if ' -c "$<"' in line]
+        self.assertEqual(len(compiles), 2)
+        for line in compiles:
+            self.assertIn("$(LITE_CFLAGS)", line)
+
+    def _rounding(self, compiler: list[str], runner: list[str]) -> None:
+        """Run ROUNDING_PROGRAM built with the runtime's and the generated code's own flags at -O2
+        (GCC joins from there on, Clang from -O0), and once with contraction on, which must show
+        that the values can tell."""
+        info = subprocess.run(
+            [self._ui_make_tool(), "-s", "--no-print-directory", "NK_INFO_ONLY=1", "GAME_NAME=probe",
+             "RUNTIME_OPT=-O2", "RECOMP_OPT=-O2", "compiler-info"],
+            cwd=ROOT, capture_output=True, text=True, timeout=120, check=True)
+        settings = dict(line.split("=", 1) for line in info.stdout.splitlines() if "=" in line)
+        with tempfile.TemporaryDirectory(prefix="nk-rounding-") as tmp:
+            source, program = Path(tmp) / "rounding.c", Path(tmp) / "rounding.exe"
+            source.write_text(ROUNDING_PROGRAM, encoding="ascii", newline="\n")
+
+            def printed(flags: list[str]) -> list[str]:
+                built = subprocess.run([*compiler, *flags, str(source), "-o", str(program)],
+                                       cwd=ROOT, capture_output=True, text=True, timeout=120)
+                self.assertEqual(built.returncode, 0, built.stderr)
+                return subprocess.run([*runner, str(program)], capture_output=True, text=True,
+                                      timeout=60, check=True).stdout.split()
+
+            self.assertEqual(printed(["-O2", "-ffp-contract=fast"])[0], "0x1p-24")
+            for name in ("CFLAGS", "GE_CFLAGS", "RECOMP_FLAGS"):
+                with self.subTest(flags=name):
+                    # Only the options that decide the arithmetic; the include paths are the host's.
+                    flags = [word for word in settings[name].split()
+                             if re.match(r"-O|-f(?!track-macro|no-var-tracking)|-m", word)]
+                    self.assertEqual(printed(flags), ["0x0p+0", "0x0p+0"], flags)
+
+    def test_a_multiply_and_an_add_round_twice_on_arm64(self) -> None:
+        if platform.machine().lower() in ("aarch64", "arm64"):
+            self._rounding([os.environ.get("CC") or "gcc"], [])
+            return
+        cross, emulator = shutil.which("aarch64-linux-gnu-gcc"), shutil.which("qemu-aarch64")
+        if not cross or not emulator:
+            self.skipTest("this host is not arm64 and has no aarch64-linux-gnu-gcc with qemu-aarch64")
+        self._rounding([cross, "-static"], [emulator])
+
+    def test_a_multiply_and_an_add_round_twice_on_x86_with_fma(self) -> None:
+        """The project's x86-64 baseline has no joined operation, so the flag shows nothing there;
+        -mfma gives the same compiler one, and the rule must still hold."""
+        cpuinfo = Path("/proc/cpuinfo")
+        if not cpuinfo.is_file() or " fma " not in cpuinfo.read_text(encoding="utf-8"):
+            self.skipTest("no x86-64 processor with FMA that /proc/cpuinfo names")
+        self._rounding([os.environ.get("CC") or "gcc", "-mfma"], [])
 
     # Every input of the UI objects' compile command that a build can change without touching a
     # source: (name, the two settings, the object sets a change must rebuild). The list comes from

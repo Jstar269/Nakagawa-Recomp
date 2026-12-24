@@ -1685,6 +1685,10 @@ function(nk_add_title_runtime target package_dir title_id)
         set(elf_visibility -fvisibility=hidden)
     endif()
 
+    # The Makefile's FP_CONTRACT_FLAG, for every object of the title (#5863): arm64 has a joined
+    # multiply-add, and it rounds once where x86-64 rounds twice.
+    set(fp_contract -ffp-contract=off)
+
     # The runtime proper: the Makefile's CFLAGS, with RT_NK_UI_FLAGS and HLE_INCLUDES, which add
     # only include paths and the NK_UI_WITH_* switches the UI files read. The top-level -Werror
     # is the host tests' policy; the Makefile builds the runtime without it.
@@ -1696,7 +1700,7 @@ function(nk_add_title_runtime target package_dir title_id)
         "${root}/third_party/clay" "${root}/src/rt/atrac3p" "${root}/src/rt/atrac3p/libavcodec"
         "${root}/src/rt/atrac3p/libavutil" "${package_dir}")
     target_compile_options(${target}_rt PRIVATE ${runtime_opt} -fno-strict-aliasing -Wno-error
-        ${elf_visibility})
+        ${fp_contract} ${elf_visibility})
     target_compile_definitions(${target}_rt PRIVATE ${rt_defs} NK_UI_WITH_SDL NK_UI_WITH_SDL3
         NK_UI_WITH_SDL_TTF NK_UI_WITH_VULKAN)
     target_link_libraries(${target}_rt PRIVATE SDL3::SDL3)
@@ -1708,7 +1712,8 @@ function(nk_add_title_runtime target package_dir title_id)
     # RT_GE_O: GE_CFLAGS.
     add_library(${target}_ge OBJECT "${root}/${NK_RUNTIME_GE_SOURCE}")
     target_include_directories(${target}_ge PRIVATE "${root}/src/rt")
-    target_compile_options(${target}_ge PRIVATE -O2 -fno-math-errno -Wno-error ${elf_visibility})
+    target_compile_options(${target}_ge PRIVATE -O2 -fno-math-errno -Wno-error ${fp_contract}
+        ${elf_visibility})
     target_compile_definitions(${target}_ge PRIVATE SR_SDL3VK SR_FLIGHT_RECORDER_LINKED)
 
     # The ATRAC3+ import and its bridge: CFLAGS plus the import's include paths.
@@ -1717,7 +1722,7 @@ function(nk_add_title_runtime target package_dir title_id)
         "${root}/src/rt/atrac3p" "${root}/src/rt/atrac3p/libavcodec"
         "${root}/src/rt/atrac3p/libavutil")
     target_compile_options(${target}_atrac PRIVATE ${runtime_opt} -fno-strict-aliasing -Wno-error
-        ${elf_visibility})
+        ${fp_contract} ${elf_visibility})
     target_compile_definitions(${target}_atrac PRIVATE ${rt_defs})
     target_link_libraries(${target}_atrac PRIVATE SDL3::SDL3)
 
@@ -1734,20 +1739,21 @@ function(nk_add_title_runtime target package_dir title_id)
     target_include_directories(${target}_h264 PRIVATE "${root}/src/rt/h264_ffmpeg_sub"
         "${root}/src/rt")
     target_compile_options(${target}_h264 PRIVATE ${runtime_opt} -fno-strict-aliasing -w -std=c11
-        ${h264_symbols} ${elf_visibility})
+        ${h264_symbols} ${fp_contract} ${elf_visibility})
     target_compile_definitions(${target}_h264 PRIVATE ${h264_defs})
     add_library(${target}_h264_api OBJECT ${h264api})
     target_include_directories(${target}_h264_api PRIVATE "${root}/src/rt/h264_ffmpeg_sub"
         "${root}/src/rt")
     target_compile_options(${target}_h264_api PRIVATE ${runtime_opt} -fno-strict-aliasing -Wall
-        -Wextra -Wno-error -std=c11 ${h264_symbols} ${elf_visibility})
+        -Wextra -Wno-error -std=c11 ${h264_symbols} ${fp_contract} ${elf_visibility})
     target_compile_definitions(${target}_h264_api PRIVATE ${h264_defs})
 
     # Generated C: PACKAGE_RECOMP_OPT with RECOMP_FLAGS, and the package directory on the include
     # path. A unit codegen gave a lower level takes it last, so it wins, as RECOMP_UNIT_OPT does.
     add_library(${target}_gen OBJECT ${generated})
     target_include_directories(${target}_gen PRIVATE "${package_dir}" "${root}/src/rt")
-    target_compile_options(${target}_gen PRIVATE ${recomp_opt} ${recomp_flags} ${elf_visibility})
+    target_compile_options(${target}_gen PRIVATE ${recomp_opt} ${recomp_flags} ${fp_contract}
+        ${elf_visibility})
     target_compile_definitions(${target}_gen PRIVATE SR_SDL3VK SR_FLIGHT_RECORDER_LINKED)
     foreach(pair IN LISTS unit_fallbacks)
         string(REGEX MATCH "^(.*)=(-O[0-3sgz]?)$" _ "${pair}")
@@ -1758,6 +1764,8 @@ function(nk_add_title_runtime target package_dir title_id)
         $<TARGET_OBJECTS:${target}_rt> $<TARGET_OBJECTS:${target}_ge>
         $<TARGET_OBJECTS:${target}_atrac> $<TARGET_OBJECTS:${target}_h264>
         $<TARGET_OBJECTS:${target}_h264_api> $<TARGET_OBJECTS:${target}_gen>)
+    # The caller's own sources (android/app adds nk_android_title.c) take the same rule.
+    target_compile_options(${target} PRIVATE ${fp_contract})
     target_link_libraries(${target} PRIVATE SDL3::SDL3 vulkan m)
     if(elf_visibility)
         # The caller's own sources (android/app adds nk_android_title.c) take the same visibility.
