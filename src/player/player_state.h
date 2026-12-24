@@ -1434,6 +1434,9 @@ struct PlayerApp {
     /* A named boundary before first_frame, while the title process can still be alive. */
     char startup_stop[sizeof(((GameRecord *)0)->last_startup_stop)];
     bool startup_stop_open_page;
+    /* The last SEMANTIC_BOUNDARY code before the first frame. The runtime writes such a line for
+       an error it returns to the game too, so it names the stop only once the run has failed. */
+    char startup_reason[sizeof(((GameRecord *)0)->last_startup_stop)];
     bool stalled_game_notice_visible;
     bool stalled_game_notice_dismissed;
     bool stalled_game_notice_raise_requested;

@@ -41227,7 +41227,10 @@ int main(int argc, char **argv) {
         set_environment_value("NK_REPEAT_LAUNCH_STOP_EVENTS", "");
 
         /* #4914: a real child remains alive after a named stop. Neither a
-           watchdog interval nor a nonzero exit is needed to raise the card. */
+           watchdog interval nor a nonzero exit is needed to raise the card.
+           A diagnostic alone is no stop: the runtime writes it for an error it returns to the
+           game, which goes on. Nothing is raised, and stopping that game leaves no stop on its page.
+           MUTANT: the diagnostic counts as a stop: the launcher covers a game that runs. */
         set_environment_value("NK_REPEAT_LAUNCH_STOP_REASON", "hold-without-boot-event");
         const char *startup_events[] = {
             "SEMANTIC_BOUNDARY: PGD_SETUP_UNAVAILABLE: synthetic detail\n",
@@ -41243,9 +41246,9 @@ int main(int argc, char **argv) {
                         rep->is_game_running && !rep->child_first_frame;
             player_app_stop_game(rep);
             assert(fresh && wrote && !ended && live);
-            assert(raised);
+            assert(raised == (i == 1u));
             assert(strcmp(rep->games[first_index].last_startup_stop,
-                          i == 0 ? "PGD_SETUP_UNAVAILABLE" : "unsupported-interpreter-form") == 0);
+                          i == 0 ? "" : "unsupported-interpreter-form") == 0);
             assert(!rep->stalled_game_notice_visible);
         }
         set_environment_value("NK_REPEAT_LAUNCH_STOP_REASON", "");

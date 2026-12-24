@@ -3840,7 +3840,7 @@ class TitleActivity extends Host {
         a.data = new File(args[0]);
         File log = new File(a.data, "cache/player-boot-1-2.events");
         Files.createDirectories(log.getParentFile().toPath());
-        Files.writeString(log.toPath(), "SEMANTIC_BOUNDARY: PGD_SETUP_UNAVAILABLE: detail\n");
+        Files.writeString(log.toPath(), "BOOT_EVENT phase=stop reason=semantic-boundary boundary=unsupported-interpreter-form\n");
         a.watchStartup(log);
         a.mStartupObserver.onEvent(FileObserver.MODIFY, log.getName());
         a.focus = args[1].equals("queued");
@@ -4035,7 +4035,10 @@ class AndroidTitleLibraryTests(unittest.TestCase):
         return out.splitlines()
 
     def test_startup_stop_returns_to_the_launcher_only_before_a_frame(self) -> None:
-        boundary = "SEMANTIC_BOUNDARY: PGD_SETUP_UNAVAILABLE: synthetic detail\n"
+        boundary = ("BOOT_EVENT phase=stop reason=semantic-boundary "
+                    "boundary=unsupported-interpreter-form issue=308\n")
+        self.assertEqual(self._probe("--startup", "SEMANTIC_BOUNDARY: PGD_SETUP_UNAVAILABLE: error returned\n"),
+                         ["WAIT"])
         frame = "BOOT_EVENT phase=first_frame source=gpu presented=1\n"
         self.assertEqual(self._probe("--startup", "BOOT_EVENT phase=window_ready\n",
                                      boundary[:-1], "\n"), ["WAIT", "WAIT", "STOP"])
@@ -4047,8 +4050,8 @@ class AndroidTitleLibraryTests(unittest.TestCase):
                          ["WAIT", "WAIT", "STOP"])
 
     def test_a_title_is_never_covered_by_the_launcher_at_startup(self) -> None:
-        """A SEMANTIC_BOUNDARY line before the first frame can be an error the game handles, so
-        onCreate leaves the watcher off; the tests around this one keep its own rules."""
+        """A stop ends the game's process, which brings the launcher back by itself, so onCreate
+        leaves the watcher off; the tests around this one keep its own rules."""
         source = (ANDROID / "app/src/main/java/io/github/jstar269/nakagawa/TitleActivity.java").read_text(
             encoding="utf-8")
         code = re.sub(r"/\*.*?\*/|//[^\n]*", "", source, flags=re.S)
@@ -4071,7 +4074,7 @@ class AndroidTitleLibraryTests(unittest.TestCase):
     def test_startup_stop_diagnostic_is_not_a_frame(self) -> None:
         self.assertEqual(self._probe(
             "--startup",
-            "SEMANTIC_BOUNDARY: PGD_SETUP_UNAVAILABLE: diagnostic BOOT_EVENT phase=first_frame\n",
+            "BOOT_EVENT phase=stop reason=semantic-boundary boundary=unsupported-interpreter-form\n",
             "BOOT_EVENT phase=first_frame source=gpu presented=1 extra\n",
             "BOOT_EVENT phase=first_frame source=cpu nonzero_pixels=0 total_pixels=12 t_ns=1\r\n"),
             ["STOP", "STOP", "FRAME"])

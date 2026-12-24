@@ -3484,7 +3484,7 @@ static bool player_monitor_game_start(PlayerApp *app, uint64_t now_ms) {
     }
     /* A runtime diagnostic also proves the child reached main. Leave Quit to
        library to the player even when the first boot marker is missing. */
-    if (app->child_boot_event_seen || app->startup_stop[0]) return false;
+    if (app->child_boot_event_seen || app->startup_stop[0] || app->startup_reason[0]) return false;
     if (player_session_has_boot_event(app->boot_event_file_path)) {
         app->child_boot_event_seen = true;
         player_dev_log_add(app, "runtime", "first boot event seen after %llu ms",
@@ -8322,6 +8322,7 @@ static bool player_prepare_boot_event_file(PlayerApp *app) {
 
     app->boot_event_read_offset = 0;
     app->startup_stop[0] = '\0';
+    app->startup_reason[0] = '\0';
     app->startup_stop_open_page = false;
     player_clear_stalled_game_notice(app, false);
     app->stalled_game_restore_game_front_requested = false;
@@ -9908,11 +9909,10 @@ static bool player_semantic_stop_line(const char *line, char *boundary, size_t b
     return true;
 }
 
-/* Only the code at the start of a runtime diagnostic belongs in the UI.
-   The rest of the line can include file names and guest data. */
-static bool player_startup_stop_line(const char *line, char *code, size_t capacity) {
-    unsigned int issue;
-    if (player_semantic_stop_line(line, code, capacity, &issue)) return true;
+/* The code of a SEMANTIC_BOUNDARY diagnostic, which is no stop by itself: a run that stops writes
+   its stop event (player_semantic_stop_line) or ends. Only the code at the start belongs in the UI:
+   the rest of the line can include file names and guest data. */
+static bool player_startup_reason_line(const char *line, char *code, size_t capacity) {
     static const char prefix[] = "SEMANTIC_BOUNDARY: ";
     while (*line == ' ' || *line == '\t') ++line;
     if (strncmp(line, prefix, sizeof(prefix) - 1u) != 0) return false;
@@ -10517,6 +10517,7 @@ static void player_read_boot_events(PlayerApp *app, bool live) {
         return;
     }
 
+    unsigned int issue = 0u;
     uint64_t offset = app->boot_event_read_offset;
     const uint64_t snapshot_end = (uint64_t)file_end;
     char line[PLAYER_BOOT_EVENT_LINE_MAX];
@@ -10532,19 +10533,24 @@ static void player_read_boot_events(PlayerApp *app, bool live) {
                 line[used] = '\0';
                 if (player_boot_event_is_first_frame(line)) {
                     app->child_first_frame = true;
+                    app->startup_reason[0] = '\0';
                     if (app->startup_stop[0]) {
                         app->startup_stop[0] = '\0';
                         app->startup_stop_open_page = false;
                         player_clear_stalled_game_notice(app, live);
                     }
                 } else if (!app->child_first_frame && !app->startup_stop[0] &&
-                           player_startup_stop_line(line, app->startup_stop, sizeof(app->startup_stop))) {
+                           player_semantic_stop_line(line, app->startup_stop,
+                                                     sizeof(app->startup_stop), &issue)) {
                     if (live) {
                         app->stalled_game_notice_visible = true;
                         app->stalled_game_notice_raise_requested = true;
                         app->stalled_game_restore_game_front_requested = false;
                         app->startup_stop_open_page = true;
                     }
+                } else if (!app->child_first_frame) {
+                    (void)player_startup_reason_line(line, app->startup_reason,
+                                                     sizeof(app->startup_reason));
                 }
                 if (live && !app->startup_stop[0]) player_consume_stall_event_line(app, line);
                 player_app_consume_render_path_line(app, line);
@@ -10566,17 +10572,21 @@ static void player_read_boot_events(PlayerApp *app, bool live) {
     fclose(events);
 }
 
+/* The game's page says how its last run stopped while starting. */
+static void player_keep_startup_stop(PlayerApp *app) {
+    if (!app->startup_stop[0]) return;
+    int index = player_app_find_built_game(app, app->launch_session.disc_id, app->running_iso_path);
+    if (index >= 0) {
+        memcpy(app->games[index].last_startup_stop, app->startup_stop, strlen(app->startup_stop) + 1u);
+    }
+}
+
 /* The last read of a run's boot events, once its child has ended or was stopped, and what the
    run leaves the library to say about its saves (#4584). */
 static void player_drain_boot_events(PlayerApp *app) {
     player_read_boot_events(app, false);
     app->startup_stop_open_page = false;
-    if (app->startup_stop[0]) {
-        int index = player_app_find_built_game(app, app->launch_session.disc_id, app->running_iso_path);
-        if (index >= 0) {
-            memcpy(app->games[index].last_startup_stop, app->startup_stop, strlen(app->startup_stop) + 1u);
-        }
-    }
+    player_keep_startup_stop(app);
     player_app_publish_save_refusals(app);
 }
 
@@ -10656,6 +10666,11 @@ bool player_app_monitor_game_session(PlayerApp *app, uint64_t now_ms) {
        window_ready alone is not that: it is written before guest code runs. */
     bool premature_exit = elapsed_ms < 500 && (code != 0 || !app->child_first_frame);
     bool runtime_failed = premature_exit || code != 0 || has_semantic_stop;
+    /* The run failed before its first frame without a stop event: its last diagnostic names why. */
+    if (runtime_failed && !app->startup_stop[0] && app->startup_reason[0]) {
+        memcpy(app->startup_stop, app->startup_reason, sizeof(app->startup_stop));
+        player_keep_startup_stop(app);
+    }
     if (!runtime_failed && app->child_first_frame) player_offer_ace_after_play(app);
     /* Restart game on the card relaunches this one. */
     char stopped_disc_id[sizeof(app->last_error.subject_disc_id)];

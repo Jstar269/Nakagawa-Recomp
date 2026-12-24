@@ -129,8 +129,8 @@ public class TitleActivity extends SDLActivity {
         // edge of the cutout as it applies the fullscreen style, on every supported version.
         // Back pauses the game (the runtime takes SDLK_AC_BACK as Esc); it never ends the run.
         NakagawaHost.sendBackToSdl(this);
-        // watchStartup() is not called: the runtime writes the same line for an error it returns to
-        // a game that goes on, and covering that game pauses it before its first frame.
+        // watchStartup() is not called: a run that really stopped ends its process, which brings the
+        // launcher back, and Quit from the raised launcher leaves the old game's activity in the way.
     }
 
     /* Android pauses the launcher's SDL loop behind this activity. Bring that same

@@ -34,9 +34,9 @@ final class TitleLibrary {
     /** The launcher's session file, up to first_frame. Only the launcher draws the notice.
      * Ignore partial and oversized lines just as player_read_boot_events does. */
     static final class Startup {
+        // Not SEMANTIC_BOUNDARY: the runtime writes it for an error it returns to the game too.
         private static final Pattern STOP = Pattern.compile(
-                "[ \\t]*SEMANTIC_BOUNDARY: [A-Za-z0-9_-]{1,95}([:;].*)?"
-                + "|BOOT_EVENT phase=stop reason=semantic-boundary boundary=[a-z0-9-]{1,95}"
+                "BOOT_EVENT phase=stop reason=semantic-boundary boundary=[a-z0-9-]{1,95}"
                 + "( issue=[1-9][0-9]{0,3})?");
         // gui.c emits one of these two records, optionally timestamped by the shared writer.
         private static final Pattern FRAME = Pattern.compile(
