@@ -29,6 +29,13 @@
  * another device, driver or shader set, is refused with one reason and never reaches the
  * driver. The run then starts an empty cache; nothing here stops a run.
  *
+ * A second kind of file lies beside it with SR_GPU_PREWARM=1 (#2578): the list of the pipeline keys a
+ * title used (nk_pkeys_*), behind the same 64-byte header with its own magic "NKGEPK\0\0" and schema, so
+ * the same device, driver, shader set, size and checksum checks hold. Its data:
+ *   0   4   size of one record
+ *   4   4   how many records follow
+ *   8   ... the records, opaque here: ge_gpu.c checks every field of a key before it uses it
+ *
  * The data is compile results only: it holds no game bytes and changes no rendered pixel. It
  * lives in the per-user cache folder, never in a package or the repository.
  */
@@ -46,6 +53,11 @@
 #define NK_PCACHE_HEADER      64u
 #define NK_PCACHE_MAX_DATA    (256u << 20)    /* larger is refused: no driver writes that much here */
 
+#define NK_PKEYS_SCHEMA       1u              /* raise it when a PipeKey field changes its meaning */
+#define NK_PKEYS_MAX          1024u           /* keys in one list; a title uses a few hundred at most */
+#define NK_PKEYS_MAX_RECORD   256u
+#define NK_PKEYS_MAX_DATA     (8u + NK_PKEYS_MAX * NK_PKEYS_MAX_RECORD)
+
 typedef struct NkPcacheKey {
     uint32_t vendor_id, device_id, driver_version;
     uint8_t  uuid[16];          /* VkPhysicalDeviceProperties.pipelineCacheUUID */
@@ -53,6 +65,7 @@ typedef struct NkPcacheKey {
 } NkPcacheKey;
 
 static const uint8_t k_nk_pcache_magic[8] = { 'N', 'K', 'G', 'E', 'P', 'C', 0, 0 };
+static const uint8_t k_nk_pkeys_magic[8]  = { 'N', 'K', 'G', 'E', 'P', 'K', 0, 0 };
 
 static uint64_t nk_pcache_fnv1a64(uint64_t h, const void *p, size_t n) {
     const uint8_t *b = (const uint8_t *)p;
@@ -80,14 +93,27 @@ static int nk_pcache_file_name(const NkPcacheKey *k, char *out, size_t n) {
     return w > 0 && (size_t)w < n;
 }
 
-/* The file image for `data`: the header above, then the data. NULL when out of memory or when
- * the data is larger than any file nk_pcache_check accepts. The caller frees it. */
-static uint8_t *nk_pcache_pack(const NkPcacheKey *k, const void *data, size_t n, size_t *out_n) {
-    if (n > NK_PCACHE_MAX_DATA) return NULL;
+/* The key list's file name: one per device and title. `disc` is the launcher's SR_DISC_ID, cut to its
+ * letters and digits; a run without one keeps a list of its own. */
+static int nk_pkeys_file_name(const NkPcacheKey *k, const char *disc, char *out, size_t n) {
+    char id[17];
+    size_t len = 0;
+    for (; disc && *disc && len < sizeof id - 1u; disc++)
+        if ((*disc >= '0' && *disc <= '9') || (*disc >= 'A' && *disc <= 'Z') || (*disc >= 'a' && *disc <= 'z'))
+            id[len++] = *disc;
+    id[len] = 0;
+    int w = snprintf(out, n, "gegpu-%08x-%08x-%s.vkpk", (unsigned)k->vendor_id, (unsigned)k->device_id,
+                     len ? id : "nodisc");
+    return w > 0 && (size_t)w < n;
+}
+
+/* A file image of either kind: the header above, then the data. */
+static uint8_t *nk_pcache_pack_kind(const uint8_t magic[8], uint32_t schema, const NkPcacheKey *k,
+                                    const void *data, size_t n, size_t *out_n) {
     uint8_t *buf = (uint8_t *)malloc(NK_PCACHE_HEADER + n);
     if (!buf) return NULL;
-    memcpy(buf, k_nk_pcache_magic, 8);
-    nk_pcache_put32(buf + 8, NK_PCACHE_SCHEMA);
+    memcpy(buf, magic, 8);
+    nk_pcache_put32(buf + 8, schema);
     nk_pcache_put32(buf + 12, k->vendor_id);
     nk_pcache_put32(buf + 16, k->device_id);
     nk_pcache_put32(buf + 20, k->driver_version);
@@ -100,15 +126,39 @@ static uint8_t *nk_pcache_pack(const NkPcacheKey *k, const void *data, size_t n,
     return buf;
 }
 
-/* Checks a whole file image against the key of this run. 1: *data and *data_n are the Vulkan
- * cache data inside buf, safe to hand to vkCreatePipelineCache. 0: *why names the first check
- * that failed, in words for one stderr line. */
-static int nk_pcache_check(const uint8_t *buf, size_t n, const NkPcacheKey *k,
-                           const uint8_t **data, size_t *data_n, const char **why) {
+/* The file image for `data`: the header above, then the data. NULL when out of memory or when
+ * the data is larger than any file nk_pcache_check accepts. The caller frees it. */
+static uint8_t *nk_pcache_pack(const NkPcacheKey *k, const void *data, size_t n, size_t *out_n) {
+    if (n > NK_PCACHE_MAX_DATA) return NULL;
+    return nk_pcache_pack_kind(k_nk_pcache_magic, NK_PCACHE_SCHEMA, k, data, n, out_n);
+}
+
+/* The file image of a key list: `count` records of `record` bytes each. NULL when out of memory or past
+ * what nk_pkeys_check accepts. The caller frees it. */
+static uint8_t *nk_pkeys_pack(const NkPcacheKey *k, const void *records, uint32_t record, uint32_t count,
+                              size_t *out_n) {
+    if (!record || record > NK_PKEYS_MAX_RECORD || count > NK_PKEYS_MAX) return NULL;
+    const size_t n = 8u + (size_t)record * count;
+    uint8_t *data = (uint8_t *)malloc(n);
+    if (!data) return NULL;
+    nk_pcache_put32(data, record);
+    nk_pcache_put32(data + 4, count);
+    if (count) memcpy(data + 8, records, n - 8u);
+    uint8_t *buf = nk_pcache_pack_kind(k_nk_pkeys_magic, NK_PKEYS_SCHEMA, k, data, n, out_n);
+    free(data);
+    return buf;
+}
+
+/* The checks of the header both kinds of file share, against the key of this run. 1: *data and
+ * *data_n are the data inside buf, whole and as it was written. 0: *why. `foreign` is the reason for a
+ * file of another kind. */
+static int nk_pcache_check_kind(const uint8_t *buf, size_t n, const NkPcacheKey *k, const uint8_t magic[8],
+                                uint32_t schema, uint64_t max, const char *foreign,
+                                const uint8_t **data, size_t *data_n, const char **why) {
     *data = NULL; *data_n = 0;
     if (n < NK_PCACHE_HEADER) { *why = "shorter than its header"; return 0; }
-    if (memcmp(buf, k_nk_pcache_magic, 8) != 0) { *why = "not a GE pipeline cache"; return 0; }
-    if (nk_pcache_get32(buf + 8) != NK_PCACHE_SCHEMA) { *why = "another schema version"; return 0; }
+    if (memcmp(buf, magic, 8) != 0) { *why = foreign; return 0; }
+    if (nk_pcache_get32(buf + 8) != schema) { *why = "another schema version"; return 0; }
     if (nk_pcache_get32(buf + 12) != k->vendor_id || nk_pcache_get32(buf + 16) != k->device_id) {
         *why = "made by another GPU"; return 0;
     }
@@ -116,11 +166,25 @@ static int nk_pcache_check(const uint8_t *buf, size_t n, const NkPcacheKey *k,
     if (memcmp(buf + 24, k->uuid, 16) != 0) { *why = "another pipeline cache UUID"; return 0; }
     if (nk_pcache_get64(buf + 40) != k->shader_set) { *why = "made for other shaders"; return 0; }
     const uint64_t size = nk_pcache_get64(buf + 48);
-    if (size > NK_PCACHE_MAX_DATA) { *why = "larger than any cache this build writes"; return 0; }
+    if (size > max) { *why = "larger than any cache this build writes"; return 0; }
     if (n - NK_PCACHE_HEADER < size) { *why = "truncated"; return 0; }
     if (n - NK_PCACHE_HEADER > size) { *why = "longer than its header says"; return 0; }
     const uint8_t *d = buf + NK_PCACHE_HEADER;
     if (nk_pcache_fnv1a64(0, d, (size_t)size) != nk_pcache_get64(buf + 56)) { *why = "checksum mismatch"; return 0; }
+    *data = d; *data_n = (size_t)size;
+    return 1;
+}
+
+/* Checks a whole file image against the key of this run. 1: *data and *data_n are the Vulkan
+ * cache data inside buf, safe to hand to vkCreatePipelineCache. 0: *why names the first check
+ * that failed, in words for one stderr line. */
+static int nk_pcache_check(const uint8_t *buf, size_t n, const NkPcacheKey *k,
+                           const uint8_t **data, size_t *data_n, const char **why) {
+    const uint8_t *d = NULL;
+    size_t size = 0;
+    *data = NULL; *data_n = 0;
+    if (!nk_pcache_check_kind(buf, n, k, k_nk_pcache_magic, NK_PCACHE_SCHEMA, NK_PCACHE_MAX_DATA,
+                              "not a GE pipeline cache", &d, &size, why)) return 0;
     /* VkPipelineCacheHeaderVersionOne */
     if (size < 32) { *why = "the driver's header is missing"; return 0; }
     const uint32_t hsize = nk_pcache_get32(d), hver = nk_pcache_get32(d + 4);
@@ -129,7 +193,24 @@ static int nk_pcache_check(const uint8_t *buf, size_t n, const NkPcacheKey *k,
         memcmp(d + 16, k->uuid, 16) != 0) {
         *why = "the driver's header names another device"; return 0;
     }
-    *data = d; *data_n = (size_t)size;
+    *data = d; *data_n = size;
+    return 1;
+}
+
+/* The same for a key list whose records are `record` bytes. 1: *records holds *count of them inside
+ * buf. A list of records of another size was written by another build. */
+static int nk_pkeys_check(const uint8_t *buf, size_t n, const NkPcacheKey *k, uint32_t record,
+                          const uint8_t **records, uint32_t *count, const char **why) {
+    const uint8_t *d = NULL;
+    size_t size = 0;
+    *records = NULL; *count = 0;
+    if (!nk_pcache_check_kind(buf, n, k, k_nk_pkeys_magic, NK_PKEYS_SCHEMA, NK_PKEYS_MAX_DATA,
+                              "not a GE pipeline key list", &d, &size, why)) return 0;
+    if (size < 8u) { *why = "its counts are missing"; return 0; }
+    const uint32_t rec = nk_pcache_get32(d), cnt = nk_pcache_get32(d + 4);
+    if (!record || rec != record) { *why = "written by another build"; return 0; }
+    if (cnt > NK_PKEYS_MAX || size != 8u + (size_t)rec * cnt) { *why = "its count does not match its size"; return 0; }
+    *records = d + 8; *count = cnt;
     return 1;
 }
 

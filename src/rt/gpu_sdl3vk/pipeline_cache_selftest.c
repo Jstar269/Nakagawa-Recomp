@@ -55,6 +55,20 @@ static void fix_sum(uint8_t *v, size_t n) {
     nk_pcache_put64(v + 56, nk_pcache_fnv1a64(0, v + NK_PCACHE_HEADER, n - NK_PCACHE_HEADER));
 }
 
+/* expect_refused for a key list whose records are `record` bytes. */
+static void expect_list_refused(const char *cell, const uint8_t *buf, size_t n, const NkPcacheKey *k, uint32_t record,
+                                const char *want) {
+    const uint8_t *recs = NULL;
+    uint32_t count = 0;
+    const char *why = NULL;
+    if (nk_pkeys_check(buf, n, k, record, &recs, &count, &why) || recs || count || !why || strcmp(why, want) != 0) {
+        fprintf(stderr, "pipeline cache selftest: FAIL %s: %s (want \"%s\")\n", cell, why ? why : "accepted", want);
+        s_fail++;
+        return;
+    }
+    printf("pipeline cache selftest: PASS %-28s refused: %s\n", cell, why);
+}
+
 int main(int argc, char **argv) {
     if (argc != 2) {
         fprintf(stderr, "usage: pipeline_cache_selftest <scratch folder>\n");
@@ -143,6 +157,54 @@ int main(int argc, char **argv) {
             fprintf(stderr, "pipeline cache selftest: FAIL pack accepted data past the limit\n");
             s_fail++;
         }
+    }
+
+    /* A pipeline key list (#2578): the same header under its own magic, then counted records. */
+    {
+        uint8_t recs[5 * 14];
+        for (size_t i = 0; i < sizeof recs; i++) recs[i] = (uint8_t)(i * 7u);
+        size_t kn = 0;
+        uint8_t *keys = nk_pkeys_pack(&key, recs, 14u, 5u, &kn);
+        const uint8_t *got = NULL;
+        uint32_t count = 0;
+        const char *why = NULL;
+        if (!keys || kn != NK_PCACHE_HEADER + 8u + sizeof recs ||
+            !nk_pkeys_check(keys, kn, &key, 14u, &got, &count, &why) || count != 5u || memcmp(got, recs, sizeof recs)) {
+            fprintf(stderr, "pipeline cache selftest: FAIL a good key list was refused (%s)\n", why ? why : "-");
+            return 1;
+        }
+        printf("pipeline cache selftest: PASS %-28s accepted, %u keys\n", "key list", (unsigned)count);
+        k2 = key; k2.device_id ^= 1u;      expect_list_refused("list: another device", keys, kn, &k2, 14u, "made by another GPU");
+        k2 = key; k2.driver_version += 1u; expect_list_refused("list: another driver", keys, kn, &k2, 14u, "made by another driver version");
+        k2 = key; k2.shader_set ^= 1u;     expect_list_refused("list: other shaders", keys, kn, &k2, 14u, "made for other shaders");
+        expect_list_refused("list: a cache file", good, n, &key, 14u, "not a GE pipeline key list");
+        expect_refused("a key list as the cache", keys, kn, &key, "not a GE pipeline cache");
+        expect_list_refused("list: cut", keys, kn - 1u, &key, 14u, "truncated");
+        expect_list_refused("list: another key size", keys, kn, &key, 13u, "written by another build");
+        uint8_t *v = variant(keys, kn, 0);
+        nk_pcache_put32(v + 8, NK_PKEYS_SCHEMA + 1u);
+        expect_list_refused("list: another schema", v, kn, &key, 14u, "another schema version");
+        memcpy(v, keys, kn);
+        v[kn - 1u] ^= 1u;
+        expect_list_refused("list: corrupt", v, kn, &key, 14u, "checksum mismatch");
+        memcpy(v, keys, kn);
+        nk_pcache_put32(v + NK_PCACHE_HEADER + 4u, 6u); fix_sum(v, kn);
+        expect_list_refused("list: count past its data", v, kn, &key, 14u, "its count does not match its size");
+        nk_pcache_put32(v + NK_PCACHE_HEADER + 4u, 0xFFFFFFFFu); fix_sum(v, kn);
+        expect_list_refused("list: huge count", v, kn, &key, 14u, "its count does not match its size");
+        free(v);
+        char a[96], b[96];
+        const int names = nk_pkeys_file_name(&key, "TEST-00007", a, sizeof a) &&
+                          strcmp(a, "gegpu-000010de-00002206-TEST00007.vkpk") == 0 &&
+                          nk_pkeys_file_name(&key, "../../x", a, sizeof a) && !strchr(a, '/') && !strstr(a, "..") &&
+                          nk_pkeys_file_name(&key, NULL, a, sizeof a) && nk_pkeys_file_name(&key, "", b, sizeof b) &&
+                          strcmp(a, b) == 0 && !nk_pkeys_file_name(&key, "TEST00007", a, 12);
+        size_t zn = 0;
+        if (!names || nk_pkeys_pack(&key, recs, 14u, NK_PKEYS_MAX + 1u, &zn) || nk_pkeys_pack(&key, recs, 0u, 1u, &zn)) {
+            fprintf(stderr, "pipeline cache selftest: FAIL the list's file name or its limits\n");
+            s_fail++;
+        }
+        free(keys);
     }
 
     /* The file round trip, in the scratch folder. */

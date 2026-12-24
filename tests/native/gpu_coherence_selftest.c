@@ -199,6 +199,7 @@ static int validation_clean(void) {
  * makes the device. `--kill-variants 1` sets SR_GPU_KILL_VARIANTS (the discard-free pipelines, #2578).
  * `--startup-check 1|fail` sets SR_GPU_STARTUP_CHECK; with fail the run checks only that the failed
  * check left it to the software renderer.
+ * `--prewarm 1`, with `--pipeline-cache DIR`, sets SR_GPU_PREWARM (pipelines made ahead from DIR's list).
  * `--depth 32` turns Ace Mode on with the line's depth=32 (the 32-bit host depth
  * buffer, #2051), and `--depth-ref PATH` sets SR_GPU_DEPTH_REF, the file host-depth writes in a
  * key-off run and compares against with the key on.
@@ -360,6 +361,7 @@ int main(int argc, char **argv) {
                          : strcmp(argv[i], "--dst-read") == 0 ? "SR_GPU_DST_READ"
                          : strcmp(argv[i], "--kill-variants") == 0 ? "SR_GPU_KILL_VARIANTS"
                          : strcmp(argv[i], "--startup-check") == 0 ? "SR_GPU_STARTUP_CHECK"
+                         : strcmp(argv[i], "--prewarm") == 0 ? "SR_GPU_PREWARM"
                          : strcmp(argv[i], "--ace") == 0 ? "SR_ACE" : NULL;
         if (!name || i + 1 >= argc || !set_env(name, argv[++i])) {
             fprintf(stderr, "usage: gpu_coherence_selftest [--scale N] [--case scaled-upload|mip-lod]\n");

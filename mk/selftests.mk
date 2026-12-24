@@ -1524,9 +1524,11 @@ $(HIDDEN_WINDOW_TARGETS): export SR_WINDOW_HIDDEN ?= 1
 # path the op took), stencil-once with the native twin on the interlock path, and stencil-order
 # with it on the interlock path at scales 1 and 4 and on the snapshot path at 4.
 # gpu-coherence-twin-mutants (below) proves the twin cells kill the twin's mutants. The whole suite
-# runs once more with the discard-free pipelines on (`--kill-variants 1`, #2578), and kill-variants,
+# runs twice more with the discard-free pipelines on (`--kill-variants 1`, #2578) and the list of pipelines made
+# ahead (`--prewarm 1`): the first run writes the list, the second starts its worker from it. kill-variants,
 # which draws each PSP test on both sides of its border, on the snapshot path, where the stencil cells
-# take those pipelines too. startup-check holds the start-up check's pictures to ge.c's and to the
+# take those pipelines too, runs alone there. pipeline-prewarm-cold, -warm and -reject run in that order over one
+# data root. startup-check holds the start-up check's pictures to ge.c's and to the
 # device's on both destination-read paths, and `--startup-check fail` its way back to the software
 # renderer. The pipeline
 # cache (#2149) runs last, as three processes over one empty data root: a cold run saves the
@@ -1821,7 +1823,6 @@ gpu-coherence-selftest: $(GPU_COHERENCE_BIN)
 	$(GPU_COHERENCE_RUN) --twin native --dst-read interlock --scale 4 --case stencil-order
 	$(GPU_COHERENCE_RUN) --twin native --dst-read snapshot --scale 4 --case stencil-order
 	$(GPU_COHERENCE_RUN) --case pipeline-minmax
-	$(GPU_COHERENCE_RUN) --kill-variants 1
 	$(GPU_COHERENCE_RUN) --dst-read snapshot --case kill-variants
 	$(GPU_COHERENCE_RUN) --validation --kill-variants 1 --dst-read snapshot --case kill-variants
 	$(GPU_COHERENCE_RUN) --startup-check 1 --dst-read snapshot --case startup-check
@@ -1835,6 +1836,13 @@ gpu-coherence-selftest: $(GPU_COHERENCE_BIN)
 	$(GPU_COHERENCE_RUN) --pipeline-cache $(BUILD_DIR)/pipeline_cache_test/prewarm --case pipeline-clear-prewarm-cold
 	$(GPU_COHERENCE_RUN) --pipeline-cache $(BUILD_DIR)/pipeline_cache_test/prewarm --case pipeline-clear-prewarm-warm
 	$(GPU_COHERENCE_RUN) --case pipeline-clear-prewarm-retry
+	$(GPU_COHERENCE_RUN) --pipeline-cache $(BUILD_DIR)/pipeline_cache_test/ahead --prewarm 1 --case pipeline-prewarm-cold
+	$(GPU_COHERENCE_RUN) --pipeline-cache $(BUILD_DIR)/pipeline_cache_test/ahead --prewarm 1 --case pipeline-prewarm-warm
+	$(GPU_COHERENCE_RUN) --pipeline-cache $(BUILD_DIR)/pipeline_cache_test/ahead --prewarm 1 --case pipeline-prewarm-reject
+	$(GPU_COHERENCE_RUN) --validation --dst-read snapshot --pipeline-cache $(BUILD_DIR)/pipeline_cache_test/ahead_snap --prewarm 1 --case pipeline-prewarm-cold
+	$(GPU_COHERENCE_RUN) --validation --dst-read snapshot --pipeline-cache $(BUILD_DIR)/pipeline_cache_test/ahead_snap --prewarm 1 --case pipeline-prewarm-warm
+	$(GPU_COHERENCE_RUN) --kill-variants 1 --pipeline-cache $(BUILD_DIR)/pipeline_cache_test/suite --prewarm 1
+	$(GPU_COHERENCE_RUN) --kill-variants 1 --pipeline-cache $(BUILD_DIR)/pipeline_cache_test/suite --prewarm 1
 	$(GPU_COHERENCE_RUN) --validation --case target-image-fail
 	$(GPU_COHERENCE_RUN) --case tex-evict-bound
 	$(GPU_COHERENCE_RUN) --validation --case tex-evict-draw

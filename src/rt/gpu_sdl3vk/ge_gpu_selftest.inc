@@ -17060,6 +17060,7 @@ static int coherence_run_kill_variants(void) {
     uint32_t untested[GR_N];
     memset(untested, 0, sizeof untested);
     int ok = pcache_set_env("SR_GPU_KILL_VARIANTS", "1");
+    prewarm_stop();            /* its worker reads the module released below */
     pcache_drop_pipelines();   /* so the census counts this case's own pipelines */
     kill_variants_release();
     kill_variants_init();
@@ -17301,6 +17302,254 @@ int gegpu_selftest_startup_fail(int started) {
     puts("gpu coherence selftest: PASS startup-fail a pretended wrong picture left the run to the software renderer, "
          "with one line; with the check off the device starts");
     return 1;
+}
+
+/* ---- pipelines made ahead (SR_GPU_PREWARM=1, #2578) --------------------------------------------
+ *   pipeline-prewarm-cold    no list yet: a scene makes its pipelines as its draws need them, and the
+ *                            frames' hash goes to DIR/cache/gegpu/prewarm-frames.txt. Shutdown writes the list.
+ *   pipeline-prewarm-warm    the worker makes the listed pipelines; once it is done the same scene must
+ *                            make none on this thread, take every one, and give the same frames.
+ *   pipeline-prewarm-reject  every kind of refused list, the switches, a key of each field out of range, and
+ *                            a scene drawn while the worker stands in the middle of its first pipeline: the
+ *                            draws make their own without waiting. */
+
+/* Part of the blend matrix, and two stencil cells: on the interlock path they take its pipelines, one
+ * with the depth test in the pipeline and one with it in the shader. *hash: every frame read back. */
+static int prewarm_scene(int blends, uint64_t *hash) {
+    static const struct gr_cell k_cells[2] = {
+        {"st-keep", GR_K_SPRITE, 3u, GR_T_8888, GR_D_PATTERN, 0u, 0x9aff7f20u, {0x24000001u, 0xdcff8007u, 0xdd040000u}},
+        {"st-keep-z", GR_K_SPRITE, 3u, GR_T_8888, GR_D_PATTERN, 0u, 0x9aff7f20u,
+         {0x24000001u, 0xdcff8007u, 0xdd040000u, 0x23000001u, 0xe7000000u}},
+    };
+    uint32_t tex[GR_T_COUNT] = { 0 };
+    tex[GR_T_8888] = 0x08700000u;
+    (void)gr_texture(GR_T_8888, (uint8_t *)SR_HOST(0x08700000u));
+    *hash = 0;
+    int ok = !blends || pcache_scene(1u, hash);
+    GeState saved = *s_ge;
+    for (int i = 0; ok && i < 2; i++) {
+        uint32_t px[GR_N];
+        unsigned long long fell = 0;
+        int sync = 0;
+        ok = gr_vk_draw(&k_cells[i], 1, tex, 0u, px, &fell, &sync) && sync == GEGPU_SYNC_OK && !fell;
+        *hash = nk_pcache_fnv1a64(*hash, px, sizeof px);
+    }
+    *s_ge = saved;
+    coherence_reset_targets();
+    return ok;
+}
+
+/* The worker has left every job of the list: 1, or 0 after 60 seconds. */
+static int prewarm_wait_done(void) {
+    for (int ms = 0; ms < 60000; ms += 2) {
+        int open = 0;
+        for (int i = 0; i < s_prewarm_n; i++) {
+            const int st = atomic_load(&s_prewarm_jobs[i].state);
+            open += st == PREWARM_QUEUED || st == PREWARM_MAKING;
+        }
+        if (!open) return 1;
+        SDL_Delay(2);
+    }
+    return 0;
+}
+
+static int prewarm_ref_path(char *out, size_t n) {
+    char ref[4200];
+    if (!pcache_ref_path(ref, sizeof ref)) return 0;
+    const size_t dir = strlen(ref) - strlen("cold-frames.txt");
+    return snprintf(out, n, "%.*sprewarm-frames.txt", (int)dir, ref) < (int)n;
+}
+
+static int coherence_run_prewarm(int warm) {
+    const char *name = warm ? "pipeline-prewarm-warm" : "pipeline-prewarm-cold";
+    char ref[4200];
+    if (!s_prewarm || !prewarm_ref_path(ref, sizeof ref) || (s_prewarm_n > 0) != warm) {
+        fprintf(stderr, "gpu coherence selftest [%s]: FAIL prewarm on=%d with %d keys (run with --pipeline-cache DIR "
+                        "--prewarm 1, cold and then warm)\n", name, s_prewarm, s_prewarm_n);
+        return 0;
+    }
+    if (warm && !prewarm_wait_done()) {
+        fprintf(stderr, "gpu coherence selftest [%s]: FAIL the worker did not finish\n", name);
+        return 0;
+    }
+    const unsigned long creates0 = s_pcache_creates;
+    const uint64_t ns0 = s_pcache_create_ns;
+    uint64_t hash = 0;
+    if (!prewarm_scene(1, &hash)) {
+        fprintf(stderr, "gpu coherence selftest [%s]: FAIL the scene did not run\n", name);
+        return 0;
+    }
+    const unsigned long creates = s_pcache_creates - creates0;
+    const double ms = (double)(s_pcache_create_ns - ns0) / 1e6;
+    unsigned long long cold_hash = hash;
+    unsigned long cold = creates;
+    FILE *f = nk_fopen_utf8(ref, warm ? "r" : "w");
+    int io = f && (warm ? fscanf(f, "%llx %lu", &cold_hash, &cold) == 2
+                        : fprintf(f, "%016llx %lu\n", (unsigned long long)hash, creates) > 0);
+    if (f) io = fclose(f) == 0 && io;
+    const int rmw = s_rmw_pipe_n[0] && s_rmw_pipe_n[1];
+    const int right = warm ? !creates && s_prewarm_used == cold && !s_prewarm_late
+                           : creates > 0 && !s_prewarm_used && !s_prewarm_late;
+    if (!io || !right || cold_hash != hash || rmw != (s_dst_interlock && !s_depth32)) {
+        fprintf(stderr, "gpu coherence selftest [%s]: FAIL the draws made %lu pipelines and took %lu made ahead (%lu "
+                        "came first); the cold run made %lu; frames %016llx against %016llx; interlock pipelines %d and "
+                        "%d; reference file %s\n", name, creates, s_prewarm_used, s_prewarm_late, cold,
+                (unsigned long long)hash, cold_hash, s_rmw_pipe_n[0], s_rmw_pipe_n[1], io ? "ok" : "failed");
+        return 0;
+    }
+    if (warm)
+        printf("gpu coherence selftest: PASS %-22s the draws made no pipeline and took %lu made ahead, frames identical "
+               "to the cold run\n", name, s_prewarm_used);
+    else
+        printf("gpu coherence selftest: PASS %-22s the draws made %lu pipelines in %.1f ms, frames %016llx\n", name,
+               creates, ms, (unsigned long long)hash);
+    return 1;
+}
+
+/* Opens the list again over `file` (NULL: as it is) with no pipeline left but the clear's. */
+static int prewarm_reopen(const uint8_t *file, size_t n) {
+    const char *why = NULL;
+    prewarm_close(0);
+    pcache_drop_pipelines();
+    for (int m = 0; m < 2; m++) {
+        for (int i = 0; i < s_rmw_pipe_n[m]; i++) vkDestroyPipeline(s_dev, s_rmw_pipes[m][i].pipe, NULL);
+        s_rmw_pipe_n[m] = 0;
+    }
+    if (file && !nk_pcache_write_file(s_prewarm_path, file, n, &why)) return 0;
+    prewarm_open();
+    return 1;
+}
+
+static int prewarm_reject_cell(const char *cell, const uint8_t *file, size_t n, int want_on, int want_discard,
+                               uint64_t want_hash) {
+    const unsigned long discards0 = s_prewarm_discards;
+    uint64_t hash = 0;
+    const int opened = file || !want_discard ? prewarm_reopen(file, n) : 0;
+    const unsigned long creates0 = s_pcache_creates;
+    const int drew = opened && prewarm_scene(0, &hash);
+    if (!drew || s_prewarm != want_on || s_prewarm_n || s_prewarm_thread || s_pcache_creates == creates0 ||
+        s_prewarm_discards - discards0 != (unsigned long)want_discard || hash != want_hash) {
+        fprintf(stderr, "gpu coherence selftest [pipeline-prewarm-reject]: FAIL %s: drew %d, on %d (want %d), %d keys, "
+                        "%lu pipelines made by draws, discarded %lu (want %d), frames %016llx (want %016llx)\n", cell, drew,
+                s_prewarm, want_on, s_prewarm_n, s_pcache_creates - creates0, s_prewarm_discards - discards0,
+                want_discard, (unsigned long long)hash, (unsigned long long)want_hash);
+        return 0;
+    }
+    printf("gpu coherence selftest: PASS %-24s %-22s the run went on\n", "pipeline-prewarm-reject", cell);
+    return 1;
+}
+
+/* Every field one past its last value, and the pairs no run uses. */
+static int prewarm_ranges_ok(void) {
+    const PrewarmRec zero = { .key = { .zfunc = VK_COMPARE_OP_ALWAYS, .cmask = 15u } };
+    static const struct { uint8_t at, top; } k_field[] = {
+        { offsetof(PrewarmRec, key.blend_on), 1 }, { offsetof(PrewarmRec, key.srcf), 14 },
+        { offsetof(PrewarmRec, key.dstf), 14 },    { offsetof(PrewarmRec, key.eq), 4 },
+        { offsetof(PrewarmRec, key.cull), 3 },     { offsetof(PrewarmRec, key.ztest), 1 },
+        { offsetof(PrewarmRec, key.zwrite), 1 },   { offsetof(PrewarmRec, key.zfunc), 7 },
+        { offsetof(PrewarmRec, key.cmask), 15 },   { offsetof(PrewarmRec, key.tnl), 1 },
+        { offsetof(PrewarmRec, key.azero), 1 },    { offsetof(PrewarmRec, key.zbias), 2 },
+        { offsetof(PrewarmRec, key.nokill), 1 },   { offsetof(PrewarmRec, rmw), 2 },
+    };
+    _Static_assert(sizeof k_field / sizeof k_field[0] == sizeof(PrewarmRec), "every byte of a record has its range");
+    int ok = prewarm_rec_valid(&zero);
+    for (size_t i = 0; i < sizeof k_field / sizeof k_field[0]; i++)
+        for (int v = 0; v < 256; v++) {
+            PrewarmRec r = zero;
+            ((uint8_t *)&r)[k_field[i].at] = (uint8_t)v;
+            if (prewarm_rec_valid(&r) == (v <= k_field[i].top)) continue;
+            fprintf(stderr, "gpu coherence selftest [pipeline-prewarm-reject]: FAIL byte %zu of a key takes %d\n", i, v);
+            ok = 0;
+        }
+    PrewarmRec r = zero;
+    r.key.zbias = 1u; r.key.zwrite = 1u; ok = ok && !prewarm_rec_valid(&r);
+    r = zero; r.rmw = 1u; r.key.blend_on = 1u; ok = ok && !prewarm_rec_valid(&r);
+    r = zero; r.rmw = 1u; r.key.nokill = 1u;   ok = ok && !prewarm_rec_valid(&r);
+    return ok;
+}
+
+static int coherence_run_prewarm_reject(void) {
+    const char *name = "pipeline-prewarm-reject";
+    uint64_t small = 0, hash = 0, want = 0;
+    if (!s_prewarm || !prewarm_ranges_ok() || !prewarm_scene(1, &want) || !prewarm_scene(0, &small) || s_pipe_n < 4) {
+        fprintf(stderr, "gpu coherence selftest [%s]: FAIL prewarm is off (run with --pipeline-cache DIR --prewarm 1), "
+                        "a key's range is wrong or the scene did not run\n", name);
+        return 0;
+    }
+    PrewarmRec recs[64];
+    uint32_t count = 0;
+    /* The first key is one the scene draws with (entry 0 is gegpu_init's clear): the held worker makes it. */
+    for (int i = 0; i < s_pipe_n && count < 60u; i++) count = prewarm_put(recs, count, &s_pipes[(i + 1) % s_pipe_n].key, 0);
+    for (int m = 0; m < 2; m++)
+        for (int i = 0; i < s_rmw_pipe_n[m] && count < 64u; i++) count = prewarm_put(recs, count, &s_rmw_pipes[m][i].key, 1 + m);
+    const uint32_t rec = (uint32_t)sizeof(PrewarmRec);
+    size_t n = 0, on = 0, sn = 0, wn = 0, bn = 0;
+    NkPcacheKey other = s_pcache_key, shaders = s_pcache_key;
+    other.driver_version += 1u;
+    shaders.shader_set ^= 1u;
+    uint8_t *good = nk_pkeys_pack(&s_pcache_key, recs, rec, count, &n);
+    uint8_t *driver = nk_pkeys_pack(&other, recs, rec, count, &on);
+    uint8_t *set = nk_pkeys_pack(&shaders, recs, rec, count, &sn);
+    uint8_t *wide = nk_pkeys_pack(&s_pcache_key, recs, rec + 1u, count / 2u, &wn);
+    PrewarmRec saved = recs[1];
+    recs[1].key.cull = 200u;
+    uint8_t *range = nk_pkeys_pack(&s_pcache_key, recs, rec, count, &bn);
+    recs[1] = saved;
+    uint8_t *old = good ? (uint8_t *)malloc(n) : NULL, *corrupt = good ? (uint8_t *)malloc(n) : NULL;
+    static const uint8_t foreign[96] = { 'P', 'K', 3, 4 };
+    int ok = good && driver && set && wide && range && old && corrupt;
+    if (ok) {
+        memcpy(old, good, n);
+        nk_pcache_put32(old + 8, NK_PKEYS_SCHEMA - 1u);
+        memcpy(corrupt, good, n);
+        corrupt[n - 1] ^= 1u;
+        ok = prewarm_reject_cell("foreign file", foreign, sizeof foreign, 1, 1, small) &&
+             prewarm_reject_cell("cut file", good, n - 1u, 1, 1, small) &&
+             prewarm_reject_cell("old schema", old, n, 1, 1, small) &&
+             prewarm_reject_cell("corrupt data", corrupt, n, 1, 1, small) &&
+             prewarm_reject_cell("another driver", driver, on, 1, 1, small) &&
+             prewarm_reject_cell("other shaders", set, sn, 1, 1, small) &&
+             prewarm_reject_cell("another key size", wide, wn, 1, 1, small) &&
+             prewarm_reject_cell("key out of range", range, bn, 1, 1, small);
+        const char *why = NULL;
+        ok = ok && nk_pcache_write_file(s_prewarm_path, good, n, &why);   /* a good list the switches must not read */
+        ok = ok && pcache_set_env("SR_GPU_NO_PREWARM", "1") &&
+             prewarm_reject_cell("SR_GPU_NO_PREWARM=1", NULL, 0, 0, 0, small);
+        ok = pcache_set_env("SR_GPU_NO_PREWARM", NULL) && ok;
+        ok = ok && pcache_set_env("SR_GPU_PREWARM", "0") && prewarm_reject_cell("switch off", NULL, 0, 0, 0, small);
+        ok = pcache_set_env("SR_GPU_PREWARM", "1") && ok;
+    }
+    /* The worker stands in MAKING while the scene draws: this thread claims the rest and waits for nothing. */
+    if (ok) {
+        atomic_store(&s_selftest_prewarm_hold, 1);
+        ok = prewarm_reopen(NULL, 0) && s_prewarm_thread;
+        for (int ms = 0; ok && ms < 10000 && atomic_load(&s_selftest_prewarm_hold) != 2; ms++) SDL_Delay(1);
+        const unsigned long creates0 = s_pcache_creates;
+        const int drew = ok && atomic_load(&s_selftest_prewarm_hold) == 2 && prewarm_scene(1, &hash);
+        const unsigned long creates = s_pcache_creates - creates0;
+        const int held = atomic_load(&s_selftest_prewarm_hold) == 2;
+        prewarm_stop();
+        if (!drew || !held || hash != want || s_prewarm_used || s_prewarm_late != creates || !creates || s_prewarm_made != 1) {
+            fprintf(stderr, "gpu coherence selftest [%s]: FAIL draws before the worker: drew %d, worker held %d, %lu "
+                            "pipelines made, %lu taken, %lu came first, the worker made %d, frames %016llx (want %016llx)\n",
+                    name, drew, held, creates, s_prewarm_used, s_prewarm_late, s_prewarm_made,
+                    (unsigned long long)hash, (unsigned long long)want);
+            ok = 0;
+        } else {
+            printf("gpu coherence selftest: PASS %-24s %-22s %lu draws made their own pipeline and waited for none\n",
+                   name, "draws before the worker", creates);
+        }
+    }
+    /* And the good list loads again: each refusal above was for its own reason. */
+    if (ok) {
+        ok = prewarm_reopen(good, n) && prewarm_wait_done() && prewarm_scene(1, &hash) && hash == want &&
+             (uint32_t)s_prewarm_n == count && s_prewarm_used > 0 && !s_prewarm_late;
+        if (!ok) fprintf(stderr, "gpu coherence selftest [%s]: FAIL the good list did not load again\n", name);
+        else printf("gpu coherence selftest: PASS %-24s %-22s loaded again, %d keys, %lu taken\n", name, "good file",
+                    s_prewarm_n, s_prewarm_used);
+    }
+    free(corrupt); free(old); free(range); free(wide); free(set); free(driver); free(good);
+    return ok;
 }
 
 /* Clears through all-or-nothing pixel masks, one per framebuffer format: the GPU draws them
@@ -21773,6 +22022,9 @@ static int coherence_selftest_cases(void) {
         if (strcmp(only, "pipeline-minmax") == 0) return coherence_run_pipeline_minmax();
         if (strcmp(only, "kill-variants") == 0) return coherence_run_kill_variants();
         if (strcmp(only, "startup-check") == 0) return coherence_run_startup_check();
+        if (strcmp(only, "pipeline-prewarm-cold") == 0) return coherence_run_prewarm(0);
+        if (strcmp(only, "pipeline-prewarm-warm") == 0) return coherence_run_prewarm(1);
+        if (strcmp(only, "pipeline-prewarm-reject") == 0) return coherence_run_prewarm_reject();
         if (strcmp(only, "pipeline-clear-prewarm-cold") == 0) return coherence_run_pipeline_clear_prewarm(0, 0);
         if (strcmp(only, "pipeline-clear-prewarm-warm") == 0) return coherence_run_pipeline_clear_prewarm(1, 0);
         if (strcmp(only, "pipeline-clear-prewarm-retry") == 0) return coherence_run_pipeline_clear_prewarm(0, 1);

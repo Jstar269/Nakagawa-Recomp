@@ -2820,6 +2820,245 @@ static void pipe_index_free(PipeIndex *ix) {
     ix->slot = NULL; ix->cap = ix->used = 0;
 }
 
+/* ---- pipelines made ahead (SR_GPU_PREWARM=1, #2578) -------------------------------------------
+ *
+ * The pipeline cache makes a pipeline quick to build again, but the first draw that needs one still
+ * waits for that build. With the switch on, the keys of the pipelines this title used are kept beside
+ * the cache (nk_pkeys_*, one list per device and SR_DISC_ID), and at the next start one worker thread
+ * makes them while the game loads.
+ *
+ *   SR_GPU_PREWARM     1: on. Anything else, or unset: off, and no list is read or written.
+ *   SR_GPU_NO_PREWARM  1: off, whatever SR_GPU_PREWARM says.
+ *
+ * The hand-over: each job has one atomic state. The worker claims a queued job (QUEUED to MAKING),
+ * makes its pipeline and publishes it (DONE, release). A draw that misses the pipeline table looks for
+ * its key here: a DONE pipeline is taken into the table, a QUEUED job is claimed away from the worker,
+ * and for one still MAKING the draw makes its own, as without the switch. Neither side ever waits; the
+ * worker's late pipeline is destroyed at shutdown, after the join.
+ *
+ * Vulkan's rules (the registry's externsync marks, 1.3.275): vkCreateGraphicsPipelines may run on two
+ * threads with one VkPipelineCache unless the cache was made with EXTERNALLY_SYNCHRONIZED
+ * (VUID-vkCreateGraphicsPipelines-pipelineCache-02876); this one is not. Destroying the cache needs
+ * external synchronization, and so do the modules, layouts and render passes the worker reads:
+ * gegpu_shutdown joins it first.
+ *
+ * The list is data from a file. After the header's checks (pipeline_cache.h) every field of every key
+ * is checked (prewarm_rec_valid), and one bad key refuses the list. A refused list is one line, never
+ * an error; the run then writes its own. A key this run has no use for (another destination-read path,
+ * no GPU T&L, no discard-free module, 16-bit depth) is not made, and stays in the list. */
+enum { PREWARM_QUEUED, PREWARM_MAKING, PREWARM_DONE, PREWARM_FAILED, PREWARM_TAKEN };
+/* One record of the list. `rmw` is pipe_make's: 0 the ordinary pipeline, 1 and 2 the interlock's. */
+typedef struct { PipeKey key; uint8_t rmw; } PrewarmRec;
+_Static_assert(sizeof(PrewarmRec) == sizeof(PipeKey) + 1u, "a record has no padding: it is written as bytes");
+_Static_assert(sizeof(PipeKey) == 13u, "a new PipeKey field needs its range in prewarm_rec_valid");
+typedef struct { PrewarmRec rec; atomic_int state; VkPipeline pipe; } PrewarmJob;
+static int s_prewarm = 0;                      /* on: the list is written at shutdown */
+static PrewarmJob *s_prewarm_jobs = NULL;      /* the loaded list, in its order */
+static int s_prewarm_n = 0;
+static SDL_Thread *s_prewarm_thread = NULL;
+static atomic_int s_prewarm_stop;              /* the worker leaves before its next job */
+static uint64_t s_prewarm_ns = 0;              /* the worker's: read after the join */
+static int s_prewarm_made = 0;
+static unsigned long s_prewarm_used = 0;       /* pipelines draws took */
+static unsigned long s_prewarm_late = 0;       /* draws that came first and made their own */
+static unsigned long s_prewarm_discards = 0;   /* lists refused (selftest) */
+static char s_prewarm_path[4096];
+#ifdef SR_GPU_COHERENCE_SELFTEST
+static atomic_int s_selftest_prewarm_hold;     /* 1: the worker stands in MAKING; it answers with 2 */
+#endif
+
+static int prewarm_rec_valid(const PrewarmRec *r) {
+    const PipeKey *k = &r->key;
+    if (k->blend_on > 1u || k->ztest > 1u || k->zwrite > 1u || k->tnl > 1u || k->azero > 1u || k->nokill > 1u) return 0;
+    if (k->srcf > VK_BLEND_FACTOR_SRC_ALPHA_SATURATE || k->dstf > VK_BLEND_FACTOR_SRC_ALPHA_SATURATE) return 0;
+    if (k->eq > VK_BLEND_OP_MAX || k->zfunc > VK_COMPARE_OP_ALWAYS || k->cull > VK_CULL_MODE_FRONT_AND_BACK) return 0;
+    if (k->cmask > 15u || k->zbias > 2u || (k->zbias && k->zwrite) || r->rmw > 2u) return 0;
+    return !r->rmw || (!k->blend_on && !k->nokill);     /* rmw_refuses, kill_variant_key */
+}
+
+/* Can this run draw with the pipeline? What pipe_make would need is there, and a draw may ask for it. */
+static int prewarm_rec_useful(const PrewarmRec *r) {
+    if (r->rmw && (!s_dst_interlock || (r->rmw == 2 && s_depth32))) return 0;
+    if (r->key.tnl && !s_vs_tnl) return 0;
+    if (r->key.nokill && !s_kill_variants) return 0;
+    return !r->key.zbias || s_depth32;
+}
+
+static int SDLCALL prewarm_worker(void *unused) {
+    (void)unused;
+    (void)SDL_SetCurrentThreadPriority(SDL_THREAD_PRIORITY_LOW);
+    const uint64_t started = SDL_GetTicksNS();
+    for (int i = 0; i < s_prewarm_n && !atomic_load_explicit(&s_prewarm_stop, memory_order_acquire); i++) {
+        PrewarmJob *j = &s_prewarm_jobs[i];
+        int want = PREWARM_QUEUED;
+        if (!atomic_compare_exchange_strong(&j->state, &want, PREWARM_MAKING)) continue;
+#ifdef SR_GPU_COHERENCE_SELFTEST
+        if (atomic_load(&s_selftest_prewarm_hold) == 1) {
+            atomic_store(&s_selftest_prewarm_hold, 2);
+            while (atomic_load(&s_selftest_prewarm_hold) == 2) SDL_Delay(1);
+        }
+#endif
+        const int ok = pipe_make(&j->rec.key, j->rec.rmw, s_pcache, &j->pipe) == VK_SUCCESS;
+        if (!ok) j->pipe = VK_NULL_HANDLE;
+        s_prewarm_made += ok;
+        atomic_store_explicit(&j->state, ok ? PREWARM_DONE : PREWARM_FAILED, memory_order_release);
+    }
+    s_prewarm_ns = SDL_GetTicksNS() - started;
+    return 0;
+}
+
+/* The pipeline made ahead for this key, now the caller's, or VK_NULL_HANDLE: the caller makes it. */
+static VkPipeline prewarm_take(const PipeKey *k, int rmw) {
+    for (int i = 0; i < s_prewarm_n; i++) {
+        PrewarmJob *j = &s_prewarm_jobs[i];
+        if (j->rec.rmw != rmw || memcmp(&j->rec.key, k, sizeof *k) != 0) continue;
+        int want = PREWARM_QUEUED;
+        if (atomic_compare_exchange_strong_explicit(&j->state, &want, PREWARM_TAKEN, memory_order_acquire,
+                                                    memory_order_acquire) || want == PREWARM_MAKING) {
+            s_prewarm_late++;
+            return VK_NULL_HANDLE;
+        }
+        if (want != PREWARM_DONE) return VK_NULL_HANDLE;   /* only this thread leaves DONE */
+        const VkPipeline p = j->pipe;
+        j->pipe = VK_NULL_HANDLE;
+        atomic_store_explicit(&j->state, PREWARM_TAKEN, memory_order_relaxed);
+        s_prewarm_used++;
+        return p;
+    }
+    return VK_NULL_HANDLE;
+}
+
+/* Joins the worker: at most the one pipeline it is making is waited for. */
+static void prewarm_stop(void) {
+    if (!s_prewarm_thread) return;
+    atomic_store_explicit(&s_prewarm_stop, 1, memory_order_release);
+#ifdef SR_GPU_COHERENCE_SELFTEST
+    atomic_store(&s_selftest_prewarm_hold, 0);
+#endif
+    SDL_WaitThread(s_prewarm_thread, NULL);
+    s_prewarm_thread = NULL;
+}
+
+/* Reads the list and starts the worker. After pcache_open, whose key and folder it shares, and after
+ * the last step of gegpu_init that can fail. */
+static void prewarm_open(void) {
+    const char *on = getenv("SR_GPU_PREWARM"), *no = getenv("SR_GPU_NO_PREWARM");
+    s_prewarm = 0;
+    s_prewarm_n = s_prewarm_made = 0;
+    s_prewarm_ns = 0;
+    s_prewarm_used = s_prewarm_late = 0;
+    if (!on || strcmp(on, "1") != 0 || (no && strcmp(no, "1") == 0)) return;
+    char name[96];
+    if (!s_pcache) {
+        fprintf(stderr, "gegpu: pipeline prewarm: unavailable (the pipeline cache is off): running without it\n");
+        return;
+    }
+    const size_t dir = strlen(s_pcache_path) - strlen(s_pcache_name);
+    if (!nk_pkeys_file_name(&s_pcache_key, getenv("SR_DISC_ID"), name, sizeof name) ||
+        snprintf(s_prewarm_path, sizeof s_prewarm_path, "%.*s%s", (int)dir, s_pcache_path, name) >=
+            (int)sizeof s_prewarm_path) {
+        fprintf(stderr, "gegpu: pipeline prewarm: unavailable (the list's path is too long): running without it\n");
+        return;
+    }
+    s_prewarm = 1;
+    uint8_t *buf = NULL;
+    const uint8_t *recs = NULL;
+    size_t n = 0;
+    uint32_t count = 0;
+    const char *why = "unknown";
+    int have = nk_pcache_read_file_max(s_prewarm_path, &buf, &n, &why, (size_t)NK_PCACHE_HEADER + NK_PKEYS_MAX_DATA) &&
+               nk_pkeys_check(buf, n, &s_pcache_key, (uint32_t)sizeof(PrewarmRec), &recs, &count, &why);
+    if (have && count) {
+        s_prewarm_jobs = (PrewarmJob *)calloc(count, sizeof *s_prewarm_jobs);
+        if (!s_prewarm_jobs) { have = 0; why = "out of memory"; }
+    }
+    int useful = 0;
+    for (uint32_t i = 0; have && i < count; i++) {
+        PrewarmJob *j = &s_prewarm_jobs[i];
+        memcpy(&j->rec, recs + (size_t)i * sizeof(PrewarmRec), sizeof(PrewarmRec));
+        if (!prewarm_rec_valid(&j->rec)) { have = 0; why = "a key in it is out of range"; break; }
+        /* The clear pipeline gegpu_init made is there already. */
+        const int make = prewarm_rec_useful(&j->rec) &&
+                         (j->rec.rmw || pipe_index_find(&s_pipe_idx, s_pipes, s_pipe_n, &j->rec.key) < 0);
+        atomic_init(&j->state, make ? PREWARM_QUEUED : PREWARM_TAKEN);
+        useful += make;
+    }
+    free(buf);
+    if (!have) {
+        free(s_prewarm_jobs);
+        s_prewarm_jobs = NULL;
+        if (strcmp(why, "none yet") == 0) {
+            fprintf(stderr, "gegpu: pipeline prewarm: none yet (%s): this run writes it\n", name);
+        } else {
+            s_prewarm_discards++;
+            fprintf(stderr, "gegpu: pipeline prewarm: discarded %s (%s): this run writes a new one\n", name, why);
+        }
+        return;
+    }
+    s_prewarm_n = (int)count;
+    if (useful) {
+        atomic_store(&s_prewarm_stop, 0);
+        s_prewarm_thread = SDL_CreateThread(prewarm_worker, "nk-prewarm", NULL);
+    }
+    fprintf(stderr, "gegpu: pipeline prewarm: %u keys (%s), %d pipelines %s\n", count, name, useful,
+            !useful || s_prewarm_thread ? "to make ahead" : "not made ahead: no thread");
+}
+
+/* Adds a record to the list being written; its new length. */
+static uint32_t prewarm_put(PrewarmRec *out, uint32_t n, const PipeKey *k, int rmw) {
+    if (n >= NK_PKEYS_MAX) return n;
+    out[n].key = *k;
+    out[n].rmw = (uint8_t)rmw;
+    return n + 1u;
+}
+
+/* Stops the worker, writes the list back when `save` and this run used a key it did not hold, prints
+ * the exit line and frees what no draw took. The device must be idle; the pipeline tables must still
+ * hold this run's pipelines. */
+static void prewarm_close(int save) {
+    prewarm_stop();
+    if (!s_prewarm) return;
+    char result[96] = "list not saved";
+    PrewarmRec *recs = save ? (PrewarmRec *)malloc(NK_PKEYS_MAX * sizeof *recs) : NULL;
+    if (recs) {
+        /* This run's keys first, then the loaded ones it did not use: a short run forgets nothing. */
+        uint32_t n = 0;
+        for (int i = 0; i < s_pipe_n; i++) n = prewarm_put(recs, n, &s_pipes[i].key, 0);
+        for (int m = 0; m < 2; m++)
+            for (int i = 0; i < s_rmw_pipe_n[m]; i++) n = prewarm_put(recs, n, &s_rmw_pipes[m][i].key, 1 + m);
+        const uint32_t used = n;
+        int known = 0;
+        for (int i = 0; i < s_prewarm_n; i++) {
+            const PrewarmRec *r = &s_prewarm_jobs[i].rec;
+            uint32_t u = 0;
+            while (u < used && memcmp(&recs[u], r, sizeof *r) != 0) u++;
+            if (u < used) known++;
+            else n = prewarm_put(recs, n, &r->key, r->rmw);
+        }
+        const char *why = "out of memory";
+        size_t fn = 0;
+        if ((uint32_t)known == used) {
+            snprintf(result, sizeof result, "list unchanged, %d keys", s_prewarm_n);
+        } else {
+            uint8_t *file = nk_pkeys_pack(&s_pcache_key, recs, (uint32_t)sizeof(PrewarmRec), n, &fn);
+            if (file && nk_pcache_write_file(s_prewarm_path, file, fn, &why))
+                snprintf(result, sizeof result, "list saved, %u keys", n);
+            else
+                snprintf(result, sizeof result, "list not saved: %s", why);
+            free(file);
+        }
+    }
+    free(recs);
+    fprintf(stderr, "gegpu: pipeline prewarm: exit (%d pipelines made ahead in %.1f ms, %lu used, %lu wanted before "
+            "they were made; %s)\n", s_prewarm_made, (double)s_prewarm_ns / 1e6, s_prewarm_used, s_prewarm_late, result);
+    for (int i = 0; i < s_prewarm_n; i++)
+        if (s_prewarm_jobs[i].pipe) vkDestroyPipeline(s_dev, s_prewarm_jobs[i].pipe, NULL);
+    free(s_prewarm_jobs);
+    s_prewarm_jobs = NULL;
+    s_prewarm_n = 0;
+    s_prewarm = 0;
+}
+
 static VkPipeline pipe_get(const PipeKey *k) {
     uint64_t profile_started = cpu_profile_now();
     /* Fixed-function MIN and MAX ignore both RGB factors. Share the Vulkan
@@ -2852,7 +3091,8 @@ static VkPipeline pipe_get(const PipeKey *k) {
         s_pipe_cap = cap;
     }
     if (!pipe_index_reserve(&s_pipe_idx, s_pipes, s_pipe_n)) return VK_NULL_HANDLE;
-    VkPipeline p = pipe_create(k, 0);
+    VkPipeline p = prewarm_take(k, 0);
+    if (!p) p = pipe_create(k, 0);
     if (!p) return VK_NULL_HANDLE;
     s_cnt_nokill_pipes += k->nokill;
     s_pipes[s_pipe_n].key = *k; s_pipes[s_pipe_n].pipe = p;
@@ -2875,7 +3115,8 @@ static VkPipeline pipe_get_rmw(const PipeKey *k, int zshader) {
         s_rmw_pipe_cap[m] = cap;
     }
     if (!pipe_index_reserve(&s_rmw_pipe_idx[m], s_rmw_pipes[m], s_rmw_pipe_n[m])) return VK_NULL_HANDLE;
-    VkPipeline p = pipe_create(k, 1 + m);
+    VkPipeline p = prewarm_take(k, 1 + m);
+    if (!p) p = pipe_create(k, 1 + m);
     if (!p) return VK_NULL_HANDLE;
     s_rmw_pipes[m][s_rmw_pipe_n[m]].key = *k; s_rmw_pipes[m][s_rmw_pipe_n[m]].pipe = p;
     pipe_index_put(&s_rmw_pipe_idx[m], k, s_rmw_pipe_n[m]);
@@ -12527,6 +12768,7 @@ static int gegpu_init_parts(void) {
     if (s_ace_af) ace_confirm(ACE_FEATURE_AF);       /* ... the one that filters */
     if (s_depth32) ace_confirm(ACE_FEATURE_DEPTH);   /* ... and the one that tests at 32 bits */
     s_ready = 1;
+    prewarm_open();
     ge_set_gpu_hooks(&k_hooks);
     fprintf(stderr, "gegpu: full GPU GE active (persistent targets, %s, states it cannot draw go to the "
                     "software rasterizer, counted by reason)\n",
@@ -12582,6 +12824,7 @@ void gegpu_shutdown(void) {
                         "while a picture was held stayed GE frames; %llu notes dropped\n",
                 s_cnt_movie_present_tex, s_cnt_movie_present_target, s_cnt_movie_tex, s_cnt_movie_present_ge,
                 (unsigned long long)sr_movie_dropped());
+    prewarm_close(1);  /* first: its worker uses the cache */
     pcache_close(1);   /* the device is idle: every pipeline this run made is in the cache */
     if (s_ts_on) {
         /* The device is idle: the recordings still marked in flight have their times too. */

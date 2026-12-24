@@ -1068,7 +1068,9 @@ SKIP line (a leg that refuses the interlock, supersampling or the twin exits 0 w
 that every leg ran. The lavapipe step first requires
 `VK_EXT_fragment_shader_interlock` in the `vulkaninfo` output and fails without it, so the hosted interlock legs
 and mutants always run their path. The
-whole suite runs once more with the discard-free pipelines on (#2578, `--kill-variants 1`), and `kill-variants`, each
+whole suite runs twice more with the discard-free pipelines on (#2578, `--kill-variants 1`) and pipelines made ahead
+(`--prewarm 1`: the first run writes the key list, the second starts from it), `pipeline-prewarm-cold`, `-warm` and
+`-reject` check that list and its worker alone, and `kill-variants`, each
 PSP test drawn on both sides of its border, on the snapshot path, again under the validation layer. `startup-check`
 then holds the start-up check's six pictures to `ge.c` and to the device on both destination-read paths, and
 `--startup-check fail` pretends a wrong picture: the renderer must not start and the software renderer draws. The

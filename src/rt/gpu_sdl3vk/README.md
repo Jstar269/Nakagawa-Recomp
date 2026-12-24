@@ -218,7 +218,8 @@ Enabled with `SR_GPU_GE=1`. Implementation:
   flush + guest-VRAM writeback. Hooks defined in `src/rt/ge_shared.h`.
 - `pipeline_cache.h` — the on-disk Vulkan pipeline cache (#2149): the file's header (GPU,
   driver, pipeline cache UUID and shader set), its checks, and the atomic write. `ge_gpu.c`
-  loads it at start and saves it at exit; `pipeline_cache_selftest.c` checks every refusal.
+  loads it at start and saves it at exit; `pipeline_cache_selftest.c` checks every refusal. The list of
+  pipeline keys `SR_GPU_PREWARM=1` keeps beside it has the same header and checks.
 - `shaders/psp.vert`, `shaders/psp.frag` — compiled by glslc (`GLSLC` in the Makefile)
   into `psp_{vert,frag}.inc` at build time.
 - `shaders/psp_tnl.vert` — the GPU transform-and-lighting vertex stage (`SR_GPU_TNL=1`, #318), a GLSL
@@ -807,6 +808,15 @@ presents and compare with the rule.
   shows for any renderer that did not start. A good device logs one line with the time. `fail` pretends
   a wrong picture; another value is refused and nothing is checked. The check touches no guest memory,
   cache or counter; one that cannot run says so and decides nothing.
+- `SR_GPU_PREWARM=1` — pipelines made ahead (#2578), off by default; `SR_GPU_NO_PREWARM=1` keeps it off
+  whatever this says. The keys of the pipelines a title used are kept in
+  `gegpu-<vendor>-<device>-<disc ID>.vkpk` beside the pipeline cache, behind the same header and checks
+  (GPU, driver, shader set, size, checksum) and a schema of its own, and every field of every key is
+  checked before use. At the next start one low-priority worker thread makes them while the game loads. A
+  draw takes a finished pipeline, and makes its own when the worker has not finished it: it never waits.
+  A refused list is one line and a new list at exit. It needs the pipeline cache. A new `PipeKey` field
+  needs its range in `prewarm_rec_valid`, which a static assertion asks for. One start line and one
+  exit line give the counts.
 - `SR_VIDEO=gdi` — Phase-0 fallback to the classic GDI window.
 - `SR_VULKAN_VALIDATION=1` — enable the `VK_LAYER_KHRONOS_validation` messenger (fail-closed
   if the layer is requested but missing). `gpu-coherence-selftest` fails a leg in which the layer
