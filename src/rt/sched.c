@@ -4270,6 +4270,9 @@ static int s_preempt_timer_mode;
 #if SCHED_HOST_SDL3   /* THREAD mode: only a build with SDL3 has the host thread */
 static SDL_Mutex *s_preempt_timer_mutex;
 static SDL_Condition *s_preempt_timer_cond;
+/* The deadline the timer thread is asleep for, under the mutex: UINT64_MAX while it waits for one,
+ * 0 while it is awake, when it reads the published deadline again before it sleeps. */
+static uint64_t s_preempt_timer_asleep_for_ns;
 #endif
 static uint64_t s_preempt_timer_at_ns = UINT64_MAX;   /* host ns; under the mutex in THREAD mode */
 static uint64_t s_preempt_timer_published = UINT64_MAX;   /* the guest thread's last published value */
@@ -4327,7 +4330,6 @@ static void sched_preempt_timer_publish(int force) {
     if (s_preempt_timer_mode == SCHED_PREEMPT_TIMER_OFF) return;
     const uint64_t at_ns = sched_preempt_timer_host_ns(sched_preempt_timer_target_us());
     if (!force && !s_preempt_timer_spent && at_ns == s_preempt_timer_published) return;
-    const int earlier = force || at_ns < s_preempt_timer_published;
     s_preempt_timer_spent = 0;
     s_preempt_timer_published = at_ns;
     if (s_preempt_timer_mode == SCHED_PREEMPT_TIMER_MANUAL) {
@@ -4337,12 +4339,13 @@ static void sched_preempt_timer_publish(int force) {
 #if SCHED_HOST_SDL3
     SDL_LockMutex(s_preempt_timer_mutex);
     s_preempt_timer_at_ns = at_ns;
-    /* A later deadline needs no wake: the timer thread finds it when its current
-     * wait ends, and goes back to sleep without ending a slice. */
-    if (earlier) SDL_SignalCondition(s_preempt_timer_cond);
+    /* Only a deadline before the one the timer thread is asleep for needs a wake: it finds a later
+     * one when its current wait ends, and goes back to sleep without ending a slice. The last
+     * published value does not say that. Each switch into a thread with no stronger waiter, and each
+     * slice that ends, takes it to "none", so the next switch published the same deadline again as
+     * an earlier one and woke the timer thread for nothing (#4665). */
+    if (at_ns < s_preempt_timer_asleep_for_ns) SDL_SignalCondition(s_preempt_timer_cond);
     SDL_UnlockMutex(s_preempt_timer_mutex);
-#else
-    (void)earlier;   /* no THREAD mode without SDL3: sched_preempt_timer_start never sets it */
 #endif
 }
 
@@ -4396,7 +4399,9 @@ static int SDLCALL sched_preempt_timer_main(void *unused) {
     for (;;) {
         const uint64_t at = s_preempt_timer_at_ns;
         if (at == UINT64_MAX) {
+            s_preempt_timer_asleep_for_ns = UINT64_MAX;
             SDL_WaitCondition(s_preempt_timer_cond, s_preempt_timer_mutex);
+            s_preempt_timer_asleep_for_ns = 0u;
             continue;
         }
         const uint64_t now = SDL_GetTicksNS();
@@ -4409,8 +4414,10 @@ static int SDLCALL sched_preempt_timer_main(void *unused) {
             /* A far deadline: a condition wait that an earlier one can cut short. Its
              * millisecond timeout is coarse, so stop short and finish below. */
             const uint64_t ms = (wait - 3000000u) / 1000000u;
+            s_preempt_timer_asleep_for_ns = at;
             SDL_WaitConditionTimeout(s_preempt_timer_cond, s_preempt_timer_mutex,
                                      ms > INT32_MAX ? INT32_MAX : (int32_t)ms);
+            s_preempt_timer_asleep_for_ns = 0u;
         } else {
             /* A near deadline: a precise host sleep, in steps short enough that a still
              * earlier deadline published meanwhile is seen within one step. */

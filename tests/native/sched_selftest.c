@@ -40,10 +40,20 @@ static void sched_selftest_delay_precise(uint64_t ns);
 static bool sched_selftest_set_priority(SDL_ThreadPriority priority);
 #define SDL_DelayPrecise sched_selftest_delay_precise
 #define SDL_SetCurrentThreadPriority sched_selftest_set_priority
+static void sched_selftest_signal(SDL_Condition *cond);
+#define SDL_SignalCondition sched_selftest_signal
 #define SR_SCHED_TEST_DISPLAY_MATH
 #include "sched.c"   /* white-box: statics (s_tcb, s_ntcb, s_last_pick, ...) visible */
 #undef SDL_DelayPrecise
 #undef SDL_SetCurrentThreadPriority
+#undef SDL_SignalCondition
+
+/* Every wake sched.c sends the preemption timer's thread. */
+static SDL_AtomicInt g_timer_signals;
+static void sched_selftest_signal(SDL_Condition *cond) {
+    if (cond == s_preempt_timer_cond) SDL_AddAtomicInt(&g_timer_signals, 1);
+    SDL_SignalCondition(cond);
+}
 
 /* Every priority request sched.c makes, by thread; the request itself is not passed on. */
 static SDL_AtomicInt g_prio_high_calls;
@@ -2354,6 +2364,66 @@ static void test_paced_host_threads_ask_for_high_priority(void) {
     s_preempt_timer_mode = SCHED_PREEMPT_TIMER_OFF;
     SDL_UnlockMutex(s_preempt_timer_mutex);
     s_pace_on = saved_pace;
+}
+
+/* Wait, at most 5 s, until the timer thread sleeps for `at_ns`. */
+static int timer_thread_sleeps_for(uint64_t at_ns) {
+    const uint64_t give_up = SDL_GetTicksNS() + 5000000000ull;
+    for (;;) {
+        SDL_LockMutex(s_preempt_timer_mutex);
+        const int asleep = s_preempt_timer_asleep_for_ns == at_ns;
+        SDL_UnlockMutex(s_preempt_timer_mutex);
+        if (asleep || SDL_GetTicksNS() >= give_up) return asleep;
+        SDL_Delay(1);
+    }
+}
+
+/* #4665: the timer thread that the case above left parked is woken for a deadline before the one it
+ * sleeps for, and not each time two threads take turns, one of them with a stronger waiter.
+ * MUTANT: compare with the last published deadline -- every turn back to the weak thread wakes it.
+ * MUTANT: never signal -- the first deadline is not taken up, nor is the earlier one. */
+static void test_taking_turns_does_not_wake_the_timer_thread(void) {
+    reset_sched();
+    s_pace_on = 1;
+    s_clock_epoch_ns = 0;
+    s_host_ns_fn = NULL;
+    const int waiter = mk(0x311u, TH_WAIT_DELAY, 16);
+    const int weak = mk(0x312u, TH_READY, 32), strong = mk(0x313u, TH_READY, 10);
+    const uint64_t far_us = SDL_GetTicksNS() / 1000u + 3600000000ull;   /* an hour ahead */
+    s_tcb[waiter].wake = far_us;
+    s_preempt_timer_spent = 0;
+    s_preempt_timer_mode = SCHED_PREEMPT_TIMER_THREAD;
+    expect(timer_thread_sleeps_for(UINT64_MAX), "the timer thread is parked with no deadline");
+    s_cur = weak;
+    sched_preempt_timer_arm();
+    const uint64_t far_ns = s_preempt_timer_published;
+    expect(far_ns != UINT64_MAX && timer_thread_sleeps_for(far_ns),
+           "the first deadline wakes the parked timer thread, which sleeps for it");
+    const int before = SDL_GetAtomicInt(&g_timer_signals);
+    for (int i = 0; i < 100; i++) {
+        s_cur = strong;
+        sched_preempt_timer_arm();
+        s_cur = weak;
+        sched_preempt_timer_arm();
+        sched_preempt_timer_spend();
+        sched_preempt_timer_arm();
+    }
+    expect(SDL_GetAtomicInt(&g_timer_signals) == before && s_preempt_timer_at_ns == far_ns,
+           "100 turns and slice ends keep the deadline without waking the timer thread");
+    atomic_store_explicit(&sr_preempt_due, 0, memory_order_relaxed);
+    s_tcb[waiter].wake = SDL_GetTicksNS() / 1000u + 20000u;
+    sched_preempt_timer_arm();
+    const uint64_t give_up = SDL_GetTicksNS() + 5000000000ull;
+    while (!atomic_load_explicit(&sr_preempt_due, memory_order_relaxed) && SDL_GetTicksNS() < give_up)
+        SDL_Delay(1);
+    expect(SDL_GetAtomicInt(&g_timer_signals) == before + 1 &&
+               atomic_load_explicit(&sr_preempt_due, memory_order_relaxed) == 1,
+           "an earlier deadline wakes it, and it ends the slice then");
+    expect(timer_thread_sleeps_for(UINT64_MAX), "the timer thread parks again");
+    s_preempt_timer_mode = SCHED_PREEMPT_TIMER_OFF;
+    s_preempt_timer_published = UINT64_MAX;
+    atomic_store_explicit(&sr_preempt_due, 0, memory_order_relaxed);
+    reset_sched();
 }
 
 static void test_preempt_point_hands_cpu_over_inside_an_hle_call(void) {
@@ -9264,7 +9334,8 @@ int main(int argc, char **argv) {
     test_pause_s20_reads_that_move_the_floor();
     test_pause_away_reads_only_the_reported_periods();
     test_loadexec_retires_scheduler_world();
-    test_paced_host_threads_ask_for_high_priority();   /* last: leaves a parked timer thread */
+    test_paced_host_threads_ask_for_high_priority();   /* near the end: leaves a parked timer thread */
+    test_taking_turns_does_not_wake_the_timer_thread();   /* uses that thread, and parks it again */
 
     fprintf(stderr, "sched_selftest: title config \"%s\" (valid=0x%x)\n",
             sr_title_config()->source_id, sr_title_config()->valid);
