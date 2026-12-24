@@ -24129,6 +24129,204 @@ int main(void)
             for unit in range(frames * channels):
                 self.assertEqual(track[76 + 152 * unit] >> 2, 0x28)
 
+    def test_the_makefile_and_main_run_the_case_with_the_named_imports(self) -> None:
+        root = Path(__file__).resolve().parents[1]
+        makefile = (root / "tests/fixtures/psp_oracle/Makefile").read_text(encoding="utf-8")
+        block = re.search(r"(?ms)^ifeq \(\$\(CASE\),sas-atrac3\)\n(.*?)^endif$", makefile)
+        if block is None:
+            self.fail("tests/fixtures/psp_oracle/Makefile has no sas-atrac3 LIBS block")
+        self.assertIn("LIBS += -lpspsascore -lpsputility", block.group(1))
+        gate = re.search(r"(?m)^USER_MODE_IMPORT_GATE_ARGS \+= --exact-library sceAtrac3plus=(\S+)$", block.group(1))
+        if gate is None:
+            self.fail("the sas-atrac3 block has no import gate for sceAtrac3plus")
+        # Each import is the NID the runtime names, and the gate lists exactly these.
+        known = {name: int(nid, 16) for nid, name in re.findall(
+            r'\{0x([0-9a-f]{8})u, "(\w+)"\}', (root / "src/rt/nid_names.h").read_text(encoding="utf-8"))}
+        stubs = re.findall(r"(?m)^    SA3_STUB\(0x([0-9A-F]{8}), (\w+)\)$", self.section)
+        self.assertEqual(len(stubs), 7)
+        for nid, name in stubs:
+            self.assertEqual(int(nid, 16), known[name], name)
+        self.assertEqual([f"0x{nid}" for nid, _name in stubs], gate.group(1).split(","))
+        self.assertIn("#elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_SAS_ATRAC3\n    run_sas_atrac3(emulated);",
+                      self.probe[self.probe.index("int main("):])
+
+    @unittest.skipUnless(_HOST_CC, "TOOLCHAIN_MISSING: no host C compiler on PATH")
+    def test_a_host_run_emits_the_registered_stream(self) -> None:
+        """The case itself, built for the host over stand-in PSP calls. The stand-ins model no PSP
+        behaviour: they count, so that each record shows which call its words came from."""
+        stubs = self.section.index("#define SA3_STUB(")
+        section = self.section[:stubs] + self.section[self.section.index(
+            "extern unsigned char *_sceAtracGetContextAddress", stubs):]
+        code = At3SynthSweepTests._shared(self.probe) + section
+        code = "\n".join(line for line in code.splitlines() if not line.startswith(("#if", "#include")))
+        with tempfile.TemporaryDirectory(prefix="sa3_run_host_") as tmp:
+            source = Path(tmp) / "sa3_run.c"
+            source.write_text(_SA3_HOST_CALLS + code + r"""
+int main(void)
+{
+    run_sas_atrac3(0);
+    return s_open == 0 && s_modules == 0 ? s_bad : 9;
+}
+""", encoding="utf-8")
+            exe = str(Path(tmp) / "sa3_run.exe")
+            built = subprocess.run([cast(str, _HOST_CC), "-std=c11", "-O1", "-Wall", "-Wextra", "-Werror",
+                                    "-o", exe, str(source)], capture_output=True, text=True, check=False)
+            self.assertEqual(built.returncode, 0, built.stderr)
+            run = subprocess.run([exe], capture_output=True, text=True, check=False)
+        self.assertEqual(run.returncode, 0, "a call no cell may make, or an ID or module left behind")
+        # Every record in the registered order, with its registered word count, up to the done record.
+        meta = META.format(source="nakagawa", model="none", firmware="none", binary="0" * 64, commit="0" * 40)
+        sequence = parse_golden.parse_campaign_probe_output(meta + run.stdout, "sas-atrac3")
+        spec, counts = CAMPAIGN_PROBE_CASES["sas-atrac3"]
+        self.assertEqual(len(spec.semantic_cases), 379)
+        self.assertEqual({record.status for record in sequence.results.values()}, {"PASS"})
+        words = {name: [int(dict(record.values)[f"out{i}"], 0) for i in range(counts.get(name, 1))]
+                 for name, record in sequence.results.items()}
+        self.assertEqual(words["sas-at3-done"], [379])
+        # Context word 0 counts the core calls, word 1 the binds, word 2 the unbinds.
+        self.assertEqual({when: words[f"sas-at3-ctx-{when}-a"][:3]
+                          for when in ("set", "bind", "core1", "core8", "unset")},
+                         {"set": [0, 0, 0], "bind": [0, 1, 0], "core1": [1, 1, 0], "core8": [8, 1, 0],
+                          "unset": [8, 1, 1]})
+        # The stand-ins number the samples from 1, so the sample records must hold every one in order.
+        for name, grains in (("dec", 16), ("plain", 16), ("delay", 4)):
+            left = [half for r in range(4 * grains) for word in words[f"sas-at3-{name}-p{r:02x}"]
+                    for half in (word & 0xFFFF, word >> 16)]
+            self.assertEqual(left, list(range(1, 256 * grains + 1)), name)
+
+
+#: The calls run_sas_atrac3 makes, for its host run.
+_SA3_HOST_CALLS = r"""
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+typedef uint16_t u16;
+typedef struct { int unused; } SceSasCore;
+enum { PSP_ATRAC_AT3 = 0x1001, PSP_SAS_OUTPUTMODE_STEREO = 0, PSP_SAS_SAMPLE_RATE = 44100,
+       PSP_SAS_ADSR_EVERYTHING = 15, PSP_AV_MODULE_AVCODEC = 0, PSP_AV_MODULE_SASCORE = 1,
+       PSP_AV_MODULE_ATRAC3PLUS = 2 };
+static _Alignas(64) unsigned char s_ctx[2][0x100];
+static unsigned char *s_bound;
+static int s_open, s_modules, s_bad, s_sample, s_decoded;
+static void s_count(unsigned char *ctx, int word)
+{
+    uint32_t v;
+    memcpy(&v, ctx + 4 * word, 4);
+    v++;
+    memcpy(ctx + 4 * word, &v, 4);
+}
+static int sceUtilityLoadAvModule(int m) { s_modules |= 1 << m; return 0; }
+static int sceUtilityUnloadAvModule(int m) { s_modules &= ~(1 << m); return 0; }
+static void sceKernelDcacheWritebackInvalidateAll(void) {}
+static int sceAtracGetAtracID(int codec)
+{
+    if (codec != PSP_ATRAC_AT3) s_bad = 1;
+    if (s_open < 0 || s_open > 1) return -1;
+    memset(s_ctx[s_open], 0, sizeof(s_ctx[0]));
+    s_decoded = 0;
+    return s_open++;
+}
+static int sceAtracSetData(int id, void *data, uint32_t bytes)
+{
+    if (memcmp(data, "RIFF", 4) != 0 || bytes < 76u) s_bad = 2;
+    s_ctx[id][0x80 + 0x15] = 2;
+    return 0;
+}
+static int sceAtracReleaseAtracID(int id)
+{
+    if (s_ctx[id][0x80 + 0x15] == 0x10) s_bad = 3;   /* sasstream: a PSP refuses it */
+    s_open--;
+    return 0;
+}
+static int sceAtracDecodeData(int id, u16 *pcm, int *samples, int *end, int *remain)
+{
+    if (s_ctx[id][0x80 + 0x15] == 0x10) return -1;
+    for (int i = 0; i < 1024; i++) pcm[2 * i] = pcm[2 * i + 1] = (u16)++s_decoded;
+    *samples = 1024;
+    *end = s_decoded == 4096;
+    *remain = -1;
+    return 0;
+}
+static int sceAtracGetRemainFrame(int id, int *remain) { (void)id; (void)remain; return -1; }
+static int sceAtracGetNextSample(int id, int *next) { (void)id; (void)next; return -1; }
+static unsigned char *_sceAtracGetContextAddress(int id) { return s_ctx[id]; }
+static int __sceSasInit(SceSasCore *c, int grain, int voices, int mode, int rate)
+{
+    (void)c;
+    if (grain != 256 || voices != 32 || mode != 0 || rate != 44100) s_bad = 4;
+    s_bound = 0;
+    s_sample = 0;
+    return 0;
+}
+static int __sceSasGetGrain(SceSasCore *c) { (void)c; return 256; }
+static uint32_t __sceSasGetEndFlag(SceSasCore *c) { (void)c; return 0; }
+static int __sceSasGetEnvelopeHeight(SceSasCore *c, int v) { (void)c; (void)v; return 0; }
+static int __sceSasGetPauseFlag(SceSasCore *c) { (void)c; return 0; }
+static int __sceSasSetPause(SceSasCore *c, uint32_t bits, int on) { (void)c; (void)bits; (void)on; return 0; }
+static int __sceSasSetKeyOn(SceSasCore *c, int v) { (void)c; (void)v; return 0; }
+static int __sceSasSetKeyOff(SceSasCore *c, int v) { (void)c; (void)v; return 0; }
+static int __sceSasSetPitch(SceSasCore *c, int v, int p) { (void)c; (void)v; (void)p; return 0; }
+static int __sceSasSetNoise(SceSasCore *c, int v, int f) { (void)c; (void)v; (void)f; return 0; }
+static int __sceSasSetVolume(SceSasCore *c, int v, int l, int r, int sl, int sr)
+{
+    (void)c; (void)v; (void)l; (void)r; (void)sl; (void)sr;
+    return 0;
+}
+static int __sceSasSetADSR(SceSasCore *c, int v, uint32_t mask, int a, int d, int s, int r)
+{
+    (void)c; (void)v; (void)mask; (void)a; (void)d; (void)s; (void)r;
+    return 0;
+}
+static int __sceSasSetVoice(SceSasCore *c, int v, void *vag, int size, int loop)
+{
+    (void)c; (void)v; (void)vag; (void)size; (void)loop;
+    return 0;
+}
+static int __sceSasSetVoicePCM(SceSasCore *c, int v, void *pcm, int n, int loop)
+{
+    (void)c; (void)v; (void)pcm; (void)n; (void)loop;
+    return 0;
+}
+static int __sceSasSetVoiceATRAC3(SceSasCore *c, int v, void *ctx)
+{
+    (void)c; (void)v;
+    if (!ctx || ((uintptr_t)ctx & 63u)) s_bad = 5;
+    s_bound = ctx;
+    s_count(ctx, 1);
+    return 0;
+}
+static int __sceSasConcatenateATRAC3(SceSasCore *c, int v, void *data, int size)
+{
+    (void)c; (void)v; (void)size;
+    if (!data) s_bad = 6;
+    return 0;
+}
+static int __sceSasUnsetATRAC3(SceSasCore *c, int v)
+{
+    (void)c; (void)v;
+    if (s_bound) s_count(s_bound, 2);
+    return 0;
+}
+static int __sceSasCore(SceSasCore *c, void *out)
+{
+    short *s = out;
+    (void)c;
+    for (int f = 0; f < 256; f++) s[2 * f] = s[2 * f + 1] = (short)++s_sample;
+    if (s_bound) s_count(s_bound, 0);
+    return 0;
+}
+static void probe_step(int emulated, const char *id, const char *step)
+{
+    (void)emulated; (void)id; (void)step;
+}
+static void probe_teardown(int emulated) { (void)emulated; }
+static void probe_emit_durable(int emulated, const char *line, size_t length)
+{
+    (void)emulated;
+    (void)fwrite(line, 1, length, stdout);
+}
+"""
+
 
 @unittest.skipUnless(_HOST_CC, "TOOLCHAIN_MISSING: no host C compiler on PATH")
 class At3SynthTrackBuilderHostTests(unittest.TestCase):
