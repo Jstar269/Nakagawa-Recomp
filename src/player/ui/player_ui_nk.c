@@ -4696,6 +4696,12 @@ void player_ui_nk_update_inbox(PlayerUiNk *player, const PlayerApp *app) {
         }
         SDL_WaitThread(job->thread, NULL);
         if (!SDL_GetAtomicInt(&job->cancel) && job->report.result != NK_ANDROID_INBOX_CANCELLED) {
+            /* The page says nothing about a folder it can't read; the log says it once, not on
+               every look (#5902). */
+            if (job->report.result == NK_ANDROID_INBOX_UNREADABLE &&
+                player->inbox_check.report.result != NK_ANDROID_INBOX_UNREADABLE)
+                fprintf(stderr, "[PLAYER] The package-import folder can't be read, so it was not "
+                                "checked for builds.\n");
             player->inbox_check.game = job->game;
             player->inbox_check.report = job->report;
             player->inbox_check.copy = job->copy;

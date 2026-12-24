@@ -8835,6 +8835,8 @@ bool player_android_inbox_notice(const GameRecord *checked, const GameRecord *sh
                         ? NK_UI_STR(TITLE_INBOX_UNKNOWN_INSTALLED)
                         : NK_UI_STR(TITLE_INBOX_UNKNOWN_READ);
         break;
+    /* NONE, SAME and CANCELLED, and UNREADABLE (#5902): a folder that can't be read shows no
+       build, so the page claims none. The log names it (player_ui_nk_update_inbox). */
     default: return false;
     }
     if (report->installed_plays) out->plays = NK_UI_STR(TITLE_INBOX_PLAYS);

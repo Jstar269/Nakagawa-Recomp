@@ -7055,6 +7055,23 @@ static bool android_import_record_names(const char *root, const char *disc, cons
     return names;
 }
 
+#if defined(NK_TITLE_MANIFEST_TEST_SEAMS)
+bool (*nk_title_manifest_test_folder_denied)(const char *folder);
+#endif
+
+/* True when the system won't say what `folder` holds under `name`: the folder, or one above
+ * it, can't be searched. A name that is not there, or is there, is an answer. */
+static bool android_inbox_folder_denied(const char *folder, const char *name) {
+    char path[NK_MAX_PATH * 2];
+    uint64_t size;
+#if defined(NK_TITLE_MANIFEST_TEST_SEAMS)
+    if (nk_title_manifest_test_folder_denied && nk_title_manifest_test_folder_denied(folder))
+        return true;
+#endif
+    return package_join_path(path, sizeof(path), folder, name) &&
+           nk_platform_inspect_entry(path, &size) == NK_ENTRY_UNKNOWN;
+}
+
 NkAndroidInboxComparison nk_title_manifest_compare_android_package(
     const char *inbox, const char *root, const char *disc_id,
     const char *title_id, bool is_experimental, const char *selected_executable,
@@ -7074,6 +7091,13 @@ NkAndroidInboxComparison nk_title_manifest_compare_android_package(
     for (size_t i = 0; i < 2; ++i) {
         if (!package_join_path(paths[i], sizeof(paths[i]), roots[i], relative) ||
             nk_platform_path_missing(paths[i])) return out->result;
+    }
+    /* A folder that can't be read shows no build, so it is not one still arriving (#5902). A
+       file in a folder that can be read is judged below. */
+    if (android_inbox_folder_denied(inbox, relative) ||
+        android_inbox_folder_denied(paths[1], NK_AOT_COMPLETION_MANIFEST)) {
+        out->result = NK_ANDROID_INBOX_UNREADABLE;
+        return out->result;
     }
     PackageComparisonSnapshot snapshots[2] = {0};
     NkRuntimePackageInfo packages[2];

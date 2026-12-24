@@ -409,7 +409,8 @@ typedef enum {
     NK_ANDROID_INBOX_ARRIVING,  /* inbox files missing, or changing while read */
     NK_ANDROID_INBOX_UNUSABLE,  /* complete and unchanged, but Import would refuse it */
     NK_ANDROID_INBOX_BLOCKED,   /* differs, but Import refuses its identity record */
-    NK_ANDROID_INBOX_CANCELLED
+    NK_ANDROID_INBOX_CANCELLED,
+    NK_ANDROID_INBOX_UNREADABLE /* a folder can't be searched: nothing is known of a build */
 } NkAndroidInboxComparison;
 
 /* Why a result is UNKNOWN. READ is looked at again on every check; the others hold for
@@ -556,6 +557,8 @@ void nk_title_manifest_test_set_validation_checkpoint(
 void nk_title_manifest_test_fail_android_file_step(unsigned step);
 /* Folders for which this returns false are as unusable as one another user owns (#5535). */
 extern bool (*nk_title_manifest_test_folder_usable)(const char *path);
+/* Folders for which this returns true can't be searched for the inbox comparison (#5902). */
+extern bool (*nk_title_manifest_test_folder_denied)(const char *folder);
 /* Fail the steps of nk_title_manifest_replace_android_package's swap whose bits are set: 1 the
    installed package's move aside, 2 the new one's move into place, 4 the old one's move back
    after that fails, 8 the packages folder's sync after both moves (0 turns it off). */

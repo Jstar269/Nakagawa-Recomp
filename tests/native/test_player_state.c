@@ -6620,7 +6620,7 @@ static void assert_android_inbox_notice(const GameRecord *game, const NkAndroidI
             continue;
         }
         if (result == NK_ANDROID_INBOX_SAME || result == NK_ANDROID_INBOX_NONE ||
-            result == NK_ANDROID_INBOX_CANCELLED) {
+            result == NK_ANDROID_INBOX_CANCELLED || result == NK_ANDROID_INBOX_UNREADABLE) {
             assert(!shown && !notice.state);
             continue;
         }
@@ -8018,6 +8018,28 @@ static void android_inbox_restore(void *ctx) {
    A file that is there but cannot be opened, or that changes on either side or on the disc
    while the check runs, gives no final result; an oversized identity record is not hashed
    again on every look. */
+/* The folder android_inbox_deny_folder answers for, as if the system refused to search it. */
+static const char *g_android_inbox_denied;
+
+static bool android_inbox_deny_folder(const char *folder) {
+    size_t length = strlen(g_android_inbox_denied);
+    return strncmp(folder, g_android_inbox_denied, length) == 0 &&
+           (folder[length] == '\0' || folder[length] == '/' || folder[length] == '\\');
+}
+
+/* One look at an inbox with a folder that can't be read: its own answer, never final, and no
+   line on the page (#5902). */
+static void assert_android_inbox_unreadable(const char *inbox, const char *root,
+                                            const GameRecord *game) {
+    NkAndroidInboxReport report;
+    NkAndroidInboxComparison result = player_android_package_recheck(
+        inbox, root, g_inbox_library, game, NULL, NULL, NULL, NULL, &report);
+    if (result != NK_ANDROID_INBOX_UNREADABLE)
+        fprintf(stderr, "Unreadable inbox folder gave result %d\n", (int)result);
+    assert(result == NK_ANDROID_INBOX_UNREADABLE && report.result == result && !report.stamp_ok);
+    assert_android_inbox_notice(game, &report);
+}
+
 static void test_android_inbox_results_hold_only_while_read(void) {
     const NkTitleEntry *title = NULL;
     for (int i = 0; i < nk_title_catalog_count && !title; i++) {
@@ -8086,6 +8108,39 @@ static void test_android_inbox_results_hold_only_while_read(void) {
     NkAndroidInboxReport report = assert_android_inbox_probe(inbox, destination, &game, save,
                                                              NK_ANDROID_INBOX_SAME);
     assert(report.installed_plays);
+
+    /* #5902: an inbox the app may not read. Failing before: every installed game said that a
+       build was waiting whose files were missing or still changing. The folders are the inbox,
+       packages/ in it, and this disc's folder. */
+    char packages[NK_MAX_PATH + 48], identities[NK_MAX_PATH + 64];
+    snprintf(packages, sizeof(packages), "%s/packages", inbox);
+    snprintf(identities, sizeof(identities), "%s/title-input-identities", inbox);
+    const char *const denied[] = {inbox, packages, package};
+    nk_title_manifest_test_folder_denied = android_inbox_deny_folder;
+    g_android_inbox_denied = inbox;
+    assert_android_inbox_unreadable(inbox, destination, &game);
+    g_android_inbox_denied = package;
+    assert_android_inbox_unreadable(inbox, destination, &game);
+    nk_title_manifest_test_folder_denied = NULL;
+#if !defined(_WIN32) && !defined(_WIN64)
+    if (geteuid() != 0) {
+        for (size_t i = 0; i < sizeof(denied) / sizeof(denied[0]); ++i) {
+            assert(chmod(denied[i], 0) == 0);
+            assert_android_inbox_unreadable(inbox, destination, &game);
+            assert(chmod(denied[i], 0700) == 0);
+        }
+        /* The build is there and only its record can't be read: the page says so as before. */
+        assert(chmod(identities, 0) == 0);
+        assert(player_android_package_recheck(inbox, destination, g_inbox_library, &game, NULL,
+                                              NULL, NULL, NULL, &report) == NK_ANDROID_INBOX_ARRIVING);
+        assert(chmod(identities, 0700) == 0);
+    } else {
+        puts("[PLAYER_STATE_TEST] SKIP: an inbox folder without permissions, because root may read every folder");
+    }
+#else
+    (void)denied;
+#endif
+    report = assert_android_inbox_probe(inbox, destination, &game, save, NK_ANDROID_INBOX_SAME);
 
     /* A file that is there but cannot be read: the installed image (a false "different
        build" with steps before), the inbox image (a reused "cannot be used"), the library's

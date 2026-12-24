@@ -728,6 +728,10 @@ not confirm" notice, which offers nothing.
   - the installed build's completion record is missing or is not a valid list of files, so the two builds
     cannot be compared.
 
+When the app may not read the inbox, its `packages/` folder or this disc's folder there, it can't tell whether a
+build is in it, so the page says nothing about one, and the player's log says once that the folder can't be read
+([#5902](https://github.com/Jstar269/nakagawa-recomp/issues/5902)).
+
 **Import and play** and **Replace and play** both ask **Add this game build?** first, with **Cancel** in focus. Only
 the launch that follows **Add** installs a build from the inbox (`player_app_add_build_answer`); any other launch
 leaves the inbox alone, and **PLAY** of an installed build does not ask.
