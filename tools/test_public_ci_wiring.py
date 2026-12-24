@@ -463,7 +463,12 @@ class PublicCiWiringTests(unittest.TestCase):
         self.assertIn("showcase.py stage-iso --out-dir (Join-Path $env:RUNNER_TEMP 'installed-player-disc')", disc)
         self.assertIn("if ($LASTEXITCODE -ne 0) { throw", disc)
         self.assertIn("$startDisc = Join-Path $env:RUNNER_TEMP 'installed-player-disc\\TEST00007.iso'", verify)
-        self.assertRegex(verify, r"(?m)tools/verify_installer\.py .* --start-disc \$startDisc$")
+        # The tool's exit code alone would stay 0 if it stopped starting the player, so the step also needs
+        # the last start's name (tools/test_installer.py holds the names) in what the tool printed.
+        self.assertRegex(_uncommented(verify), re.compile(
+            r"""^ +python tools/verify_installer\.py .* --start-disc \$startDisc \| Tee-Object -Variable verified
+ +if \(\$LASTEXITCODE -ne 0\) \{ throw '[^']+' \}
+ +if \(-not \(\$verified -like '\*"refused without SDL3\.dll"\*'\)\) \{ throw '[^']+' \}$""", re.M))
         for name in (disc_name, verify_name):
             fields = _step_fields(_named_step("\n".join(job), name))
             self.assertNotIn("if", fields)

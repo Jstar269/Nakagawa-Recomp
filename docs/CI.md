@@ -207,7 +207,7 @@ The jobs:
   with only Windows' own folders on `PATH` and its data under a temporary folder. Every other Windows start
   in CI has MSYS2 on `PATH`, where a DLL missing from the package goes unnoticed; here it ends the player
   with 0xC0000135, which the tool prints with its meaning. As a control the copy then loses `SDL3.dll` and
-  must end with exactly that code. These starts open no launcher, so they do not load `SDL3_ttf.dll`, which
+  must end with exactly that code, and the step fails unless the tool's output names that control. These starts open no launcher, so they do not load `SDL3_ttf.dll`, which
   the package's runtime manifest covers. `--start-only <folder>` runs the starts alone on an unzipped release.
   Each install runs with Setup's `/LOG=`, and a failed one reports Setup's PrepareToInstall message
   (or the log's last lines) beside its exit code. The job requires

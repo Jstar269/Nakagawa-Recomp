@@ -982,6 +982,52 @@ class VerifierPureTests(unittest.TestCase):
         return unittest.mock.patch.object(
             verify_installer, "os", types.SimpleNamespace(name="nt", environ=os.environ))
 
+    def test_the_whole_check_starts_the_player_it_installed(self):
+        """``--start-disc`` goes from the command line through the install to the starts, and a wrong start fails
+        the check. Setup, its uninstaller and the per-user places are stand-ins, so this runs on every host."""
+        disc = self.root / "TEST00007.iso"
+        disc.write_bytes(b"disc")
+        (self.package / "bin" / "nakagawa_player.exe").write_bytes(b"player")
+        stage_install.write_sha256sums(self.package)
+        shortcut = self.root / f"{verify_installer.DEFAULT_SHORTCUT_NAME}.lnk"
+        entry = []  # the uninstall entry: there while the list holds something
+
+        def run(command, **_kwargs):
+            if Path(command[0]).name == "unins000.exe":
+                entry.clear()
+                shortcut.unlink()
+            elif shortcut.exists():  # another copy's: Setup refuses
+                return subprocess.CompletedProcess(command, 1, "", "")
+            else:
+                folder = Path(next(part for part in command if part.startswith("/DIR=")).removeprefix("/DIR="))
+                shutil.copytree(self.package, folder)
+                (folder / "unins000.exe").write_bytes(b"u")
+                shortcut.write_bytes(b"lnk")
+                entry.append(folder)
+            return subprocess.CompletedProcess(command, 0, "", "")
+
+        def wrong_start(folder, start_disc, _temp):
+            self.assertEqual([folder], entry, "the player was not started from the install")
+            self.assertEqual(start_disc, disc.resolve())
+            raise build_installer.InstallerError("INSTALLER_PLAYER_DOES_NOT_START: synthetic")
+
+        patch = unittest.mock.patch.object
+        with self._as_on_windows(), \
+                unittest.mock.patch.dict(os.environ, {"LOCALAPPDATA": str(self.root / "local")}), \
+                patch(stage_install, "start_menu_folder", return_value=self.root), \
+                patch(stage_install, "write_shortcut", side_effect=lambda path, _folder: path.write_bytes(b"other")), \
+                patch(stage_install, "read_shortcut_app_id", return_value=stage_install.APP_USER_MODEL_ID), \
+                patch(build_installer, "build_installer", return_value={"installer": "older-setup.exe"}), \
+                patch(verify_installer, "_hkcu_key_exists", side_effect=lambda: bool(entry)), \
+                patch(verify_installer, "_hklm_key_exists", return_value=False), \
+                patch(verify_installer.subprocess, "run", side_effect=run), \
+                patch(verify_installer, "check_player_starts", side_effect=wrong_start) as starts, \
+                unittest.mock.patch("sys.stderr", new=io.StringIO()) as err:
+            code = verify_installer.main(["--installer", "setup.exe", "--package-dir", str(self.package),
+                                          "--start-disc", str(disc)])
+        self.assertEqual(starts.call_count, 1, f"the installed player was never started: {err.getvalue()}")
+        self.assertEqual((code, err.getvalue()), (1, "INSTALLER_PLAYER_DOES_NOT_START: synthetic\n"))
+
     def test_start_only_names_a_folder_without_the_player(self):
         disc = self.root / "TEST00007.iso"
         disc.write_bytes(b"disc")

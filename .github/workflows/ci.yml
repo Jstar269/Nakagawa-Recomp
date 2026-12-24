@@ -4650,8 +4650,10 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'The first installer build failed.' }
           $firstSetup = Join-Path $firstOut 'nakagawa-recomp-0.0.0-ci-windows-x64-setup.exe'
           $startDisc = Join-Path $env:RUNNER_TEMP 'installed-player-disc\TEST00007.iso'
-          python tools/verify_installer.py --installer $firstSetup --package-dir $packageDir --start-disc $startDisc
+          python tools/verify_installer.py --installer $firstSetup --package-dir $packageDir --start-disc $startDisc | Tee-Object -Variable verified
           if ($LASTEXITCODE -ne 0) { throw 'The installer verification failed.' }
+          # The last of the starts, by its name in the printed JSON: a green check that started no player fails here.
+          if (-not ($verified -like '*"refused without SDL3.dll"*')) { throw 'The installed player was not started.' }
 
           python tools/build_installer.py --package-dir $packageDir --version 0.0.0-ci --out-dir $secondOut
           if ($LASTEXITCODE -ne 0) { throw 'The second installer build failed.' }
