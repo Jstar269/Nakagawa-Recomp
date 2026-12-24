@@ -377,6 +377,9 @@ static void test_versions(void) {
     assert(compare("0.1.0-dev", "v0.1.0") < 0);
     assert(compare("0.1.0-rc.1", "v0.1.0") < 0);
     assert(compare("0.1.0", "v0.1.0") == 0);
+    /* A build from main after v0.1.0 ranks above that release and below the next one. */
+    assert(compare("0.1.1-dev", "v0.1.0") > 0);
+    assert(compare("0.1.1-dev", "v0.1.1") < 0);
     printf("[UPDATE_CHECK_TEST] versions: PASS\n");
 }
 
