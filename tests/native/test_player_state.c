@@ -12684,6 +12684,53 @@ static void test_queue_case_next_game_is_played(const char *root) {
     puts("[PLAYER_STATE_TEST] the queue goes on past a game that is being played PASS");
 }
 
+static const char queue_case_manifest[] =
+    "{\"schema_version\":1,\"total_download_bytes\":100,\"artifacts\":["
+    "{\"id\":\"gcc\",\"name\":\"Synthetic gcc\",\"version\":\"1\","
+    "\"url\":\"https://example.com/gcc.pkg.tar.zst\",\"allowed_hosts\":[\"example.com\"],"
+    "\"filename\":\"gcc.pkg.tar.zst\",\"size_bytes\":100,"
+    "\"sha256\":\"1111111111111111111111111111111111111111111111111111111111111111\","
+    "\"license\":\"GPL-3.0-or-later\",\"status\":\"ready\"}]}";
+
+/* Try again on the queue's build tools card built the game in the foreground and left the
+   queue paused. It resumes the queue, which builds the version that waited. */
+static void test_queue_case_tools_try_again(const char *root) {
+    PlayerApp *app = queue_case_begin(root, 2);
+    PlayerRebuildQueue *queue = &app->rebuild_queue;
+    char tools[NATIVE_TEST_PATH_MAX];
+    snprintf(tools, sizeof(tools), "%s%cprerequisites", root, nk_platform_path_separator());
+    write_tree_file(root, "assets/prereq_manifest.json", queue_case_manifest);
+    write_text_file(tools, "a file where the tools folder belongs");
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+    package_builder_test_download_available = true;
+#endif
+    for (int i = 0; i < 2; ++i)
+        assert(player_app_build_queue_add(app, queue_case_game(app, i)));
+    player_app_rebuild_queue_step(app);
+    assert(app->active_view == VIEW_ERROR && queue->paused && !app->build_session.is_building);
+    assert(strcmp(app->last_error.error_code, "BUILD_TOOLS_BLOCKED") == 0);
+    assert(strstr(app->last_error.message, "then choose Try again."));
+    const char *label = player_error_retry_label(&app->last_error);
+    assert(label && strcmp(label, "Try again") == 0);
+
+    assert(nk_remove_utf8(tools) == 0);
+    write_tree_file(root, "assets/prereq_manifest.json", "{}");
+    assert(player_app_retry_from_error(app));
+    assert(app->active_view == VIEW_LIBRARY && !queue->paused);
+    player_app_rebuild_queue_step(app);
+    assert(queue_case_builds(app, 0) && app->active_view == VIEW_LIBRARY);
+    queue_case_finish_build(app, true);
+    player_app_rebuild_queue_step(app);
+    assert(queue_case_builds(app, 1));
+    queue_case_finish_build(app, true);
+    assert(!queue->active);
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+    package_builder_test_download_available = false;
+#endif
+    queue_case_end(app);
+    puts("[PLAYER_STATE_TEST] Try again on the queue's build tools card resumes the queue PASS");
+}
+
 /* Rebuild all took a game whose own rebuild was still checked, and built it again: the list
    of outdated games names it until the next scan has ended. */
 static void test_queue_case_not_built_twice(const char *root) {
@@ -12774,6 +12821,7 @@ static void test_queue_removed_during_check(const char *self) {
     test_queue_case_not_built_twice(root);
     test_queue_case_old_notes_go(root);
     test_queue_case_next_game_is_played(root);
+    test_queue_case_tools_try_again(root);
     restore_environment_value("PATH", old_path, had_path);
     restore_environment_value("PYTHON", old_python, had_python);
     restore_environment_value("NAKAGAWA_TEST_PACKAGE_REBUILD_MODE", old_mode, had_mode);

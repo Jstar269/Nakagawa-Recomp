@@ -7117,7 +7117,8 @@ const char *player_error_retry_label(const ErrorState *error) {
     if (!error || !error->subject_disc_id[0]) return NULL;
     switch (error->retry) {
         case PLAYER_ERROR_RETRY_RESTART_GAME: return "Restart game";
-        case PLAYER_ERROR_RETRY_BUILD: return "Try again";
+        case PLAYER_ERROR_RETRY_BUILD:
+        case PLAYER_ERROR_RETRY_QUEUE: return "Try again";
         case PLAYER_ERROR_RETRY_DELETE_KEPT: return "Delete kept copy";
         case PLAYER_ERROR_RETRY_WITHOUT_PACK: return "Play without the pack";
         case PLAYER_ERROR_RETRY_WITHOUT_SAVES:
@@ -7133,6 +7134,13 @@ bool player_app_retry_from_error(PlayerApp *app) {
     if (!app || !player_error_retry_label(&app->last_error)) return false;
     if (app->last_error.retry == PLAYER_ERROR_RETRY_DELETE_KEPT) {
         return player_app_delete_kept_from_error(app);
+    }
+    if (app->last_error.retry == PLAYER_ERROR_RETRY_QUEUE) {
+        /* The queue starts the version that waited, behind the library, and goes on (#5910). */
+        player_dev_log_add(app, "error", "%s: the build queue tries %s again",
+                           app->last_error.error_code, app->last_error.subject_disc_id);
+        player_app_set_view(app, VIEW_LIBRARY);
+        return player_app_build_queue_resume(app);
     }
     /* The card's own image: by the disc ID alone a retry could start the other
        image of it (audit 2026-11-17). */
@@ -10726,10 +10734,11 @@ bool player_app_monitor_game_session(PlayerApp *app, uint64_t now_ms) {
    replace (BLOCKED): neither is offered a download (#4477). The card names the folder and
    what the check found, and says what the player can do, the likely cause first where the
    check knows it (#4562); from a build, Try again checks once more, except for a record
-   the player cannot check, which only Remove build tools changes. */
+   the player cannot check, which only Remove build tools changes. retry says what Try again
+   starts: the build, or the queue it waits in. */
 static bool player_tools_problem(PlayerApp *app, PackageToolsStatus status,
                                  PackageToolsCause cause, const char *root,
-                                 const char *problem, bool settings, bool retry_build) {
+                                 const char *problem, bool settings, PlayerErrorRetry retry) {
     const bool unchecked = status == PACKAGE_TOOLS_UNCHECKED;
     const char *back = settings ? "Back to settings" : "Back to library";
     const PlayerView view = settings ? VIEW_SETTINGS : VIEW_LIBRARY;
@@ -10742,13 +10751,13 @@ static bool player_tools_problem(PlayerApp *app, PackageToolsStatus status,
             : "Nakagawa can't check the list of installed build tools in the folder below, so "
               "it downloaded and changed nothing. Choose Remove build tools in Settings, then "
               "build the game again.";
-        retry_build = false;
+        retry = PLAYER_ERROR_RETRY_NONE;
     } else if (!unchecked && cause == PACKAGE_TOOLS_CAUSE_LINK_TARGET_MISSING) {
         message = settings
             ? "The build tools folder below links to a folder Nakagawa can't find. Connect the "
               "drive it is on, then open these notices again. If that folder is gone, choose "
               "Remove build tools in Settings."
-            : retry_build
+            : retry != PLAYER_ERROR_RETRY_NONE
             ? "The build tools folder below links to a folder Nakagawa can't find. Connect the "
               "drive it is on, then choose Try again. If that folder is gone, choose Remove "
               "build tools in Settings."
@@ -10761,7 +10770,7 @@ static bool player_tools_problem(PlayerApp *app, PackageToolsStatus status,
             ? "Nakagawa couldn't finish checking the build tools in the folder below, so it "
               "downloaded and changed nothing. Make sure the folder's drive is connected and "
               "that you can open the folder, then open these notices again."
-            : retry_build
+            : retry != PLAYER_ERROR_RETRY_NONE
             ? "Nakagawa couldn't finish checking the build tools in the folder below, so it "
               "downloaded and changed nothing. Make sure the folder's drive is connected and "
               "that you can open the folder, then choose Try again."
@@ -10774,7 +10783,7 @@ static bool player_tools_problem(PlayerApp *app, PackageToolsStatus status,
             ? "Something in the build tools folder below is in the way, and downloading the "
               "tools again can't replace it. Move it out of the way, or choose Remove build "
               "tools in Settings, then build a game."
-            : retry_build
+            : retry != PLAYER_ERROR_RETRY_NONE
             ? "Something in the build tools folder below is in the way, and downloading the "
               "tools again can't replace it. Move it out of the way, or choose Remove build "
               "tools in Settings, then choose Try again."
@@ -10795,12 +10804,12 @@ static bool player_tools_problem(PlayerApp *app, PackageToolsStatus status,
                                           back, view);
     player_dev_log_add(app, "build", "%s: %s: %s", app->last_error.error_code, root ? root : "",
                        problem && problem[0] ? problem : "no detail was recorded");
-    if (retry_build && app->build_session.disc_id[0]) {
+    if (retry != PLAYER_ERROR_RETRY_NONE && app->build_session.disc_id[0]) {
         snprintf(app->last_error.subject_disc_id, sizeof(app->last_error.subject_disc_id), "%s",
                  app->build_session.disc_id);
         snprintf(app->last_error.subject_iso_path, sizeof(app->last_error.subject_iso_path), "%s",
                  app->build_session.iso_path);
-        app->last_error.retry = PLAYER_ERROR_RETRY_BUILD;
+        app->last_error.retry = retry;
     }
     return false;
 }
@@ -10956,7 +10965,9 @@ static bool player_app_start_package_build_view(PlayerApp *app, int game_index,
             player_tools_folder(user_data_root, folder, sizeof(folder));
             /* Try again starts this PC's build, so a build for Android offers none. */
             return player_tools_problem(app, tools, cause, folder, problem, false,
-                                        android_apk == NULL);
+                                        android_apk ? PLAYER_ERROR_RETRY_NONE
+                                        : queued    ? PLAYER_ERROR_RETRY_QUEUE
+                                                    : PLAYER_ERROR_RETRY_BUILD);
         }
     }
     bool have_python;
@@ -11804,7 +11815,8 @@ bool player_app_open_prerequisite_about(PlayerApp *app) {
         return player_tools_problem(app, list.status,
                                     bundle == PACKAGE_BUNDLE_VALID ? PACKAGE_TOOLS_CAUSE_NONE
                                                                    : list.cause,
-                                    folder, list.problem, true, false);
+                                    folder, list.problem, true,
+                                    PLAYER_ERROR_RETRY_NONE);
     app->prerequisites.items = list;
     snprintf(app->prerequisites.bundle_root, sizeof(app->prerequisites.bundle_root), "%s",
              bundle_root);
