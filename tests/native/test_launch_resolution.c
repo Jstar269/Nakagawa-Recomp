@@ -6796,7 +6796,7 @@ static void test_memstick_changed_unreadable_new_folder(const char *base) {
     free(found);
 
     /* A look for one folder hides nobody else's save, so it says what is wrong with that one. */
-    NkMemstickChangedLook look = {"TEST02302", NULL, NULL};
+    NkMemstickChangedLook look = {"TEST02302", NULL, NULL, NULL};
     assert(nk_memstick_look_changed_after_move(saves, &look, &found, &count, NULL) ==
            NK_MEMSTICK_COLLISION_SOURCE_UNREADABLE && !found);
     look.slot = "TEST02309";
@@ -6819,7 +6819,7 @@ static void test_memstick_changed_unreadable_new_folder(const char *base) {
         if (!nk_platform_path_missing(path)) assert(nk_platform_remove_tree(path, NULL));
     }
     MemstickLookStop stop = {0u, SIZE_MAX};
-    look = (NkMemstickChangedLook){NULL, memstick_look_stop, &stop};
+    look = (NkMemstickChangedLook){NULL, memstick_look_stop, &stop, NULL};
     assert(nk_memstick_look_changed_after_move(saves, &look, &found, &count, NULL) ==
            NK_MEMSTICK_COLLISION_COPIED && count == 2u);
     free(found);

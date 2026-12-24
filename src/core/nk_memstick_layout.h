@@ -383,11 +383,14 @@ NkMemstickCollisionResult nk_memstick_find_changed_after_move(const char *saves_
  * asked before each folder, each entry and each block of a file: once it says true the look ends
  * with a refusal and nothing in *out, and the caller, which stopped it, knows that this is no
  * answer. A look for one `slot` that cannot be read ends with that folder's result, also when it
- * was made after the move. A NULL look is nk_memstick_find_changed_after_move. */
+ * was made after the move. `passed_over`, when not NULL, is set to how many folders made after
+ * the move could not be read and were passed over: nothing is known of their saves. A NULL look
+ * is nk_memstick_find_changed_after_move. */
 typedef struct {
     const char *slot;
     bool (*stop)(void *context);
     void *context;
+    size_t *passed_over;
 } NkMemstickChangedLook;
 NkMemstickCollisionResult nk_memstick_look_changed_after_move(const char *saves_root,
                                                               const NkMemstickChangedLook *look,

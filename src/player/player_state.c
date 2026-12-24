@@ -14254,12 +14254,13 @@ void player_older_saves_check_run(PlayerOlderSavesCheck *check) {
     player_older_saves_check_release(check);
     check->saves[0] = '\0';
     check->record_current = true;
+    check->passed_over = 0u;
     check->result = NK_MEMSTICK_COLLISION_LAYOUT_BLOCKED;
     NkMemstickPaths paths;
     if (!nk_memstick_layout_resolve_paths(&paths) || nk_platform_path_missing(paths.record))
         return;
     const NkMemstickChangedLook look = {check->slot[0] ? check->slot : NULL, check->stop,
-                                        check->stop_context};
+                                        check->stop_context, &check->passed_over};
     snprintf(check->saves, sizeof(check->saves), "%s", paths.saves);
     check->result = nk_memstick_look_changed_after_move(paths.saves, &look, &check->found,
                                                         &check->count, &check->record_current);
@@ -14333,7 +14334,8 @@ void player_app_older_saves_check_finish(PlayerApp *app, PlayerOlderSavesCheck *
         player_older_saves_record(check);
     }
     if (all) {
-        app->older_saves_state = answered ? PLAYER_OLDER_SAVES_KNOWN : PLAYER_OLDER_SAVES_FAILED;
+        app->older_saves_state = answered && !check->passed_over ? PLAYER_OLDER_SAVES_KNOWN
+                                                                 : PLAYER_OLDER_SAVES_FAILED;
         if (announce) {
             player_app_set_older_saves_notice(app);
             app->older_saves_announced = true;

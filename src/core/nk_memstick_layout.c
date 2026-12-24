@@ -4185,6 +4185,7 @@ NkMemstickCollisionResult nk_memstick_look_changed_after_move(const char *saves_
     *out = NULL;
     *count = 0u;
     if (record_current) *record_current = true;
+    if (look && look->passed_over) *look->passed_over = 0u;
     NkMemstickPaths paths;
     NkMemstickLayout layout;
     NkMemstickCollisionResult result = bring_open(saves_root, &paths, &layout);
@@ -4224,6 +4225,7 @@ NkMemstickCollisionResult nk_memstick_look_changed_after_move(const char *saves_
             fprintf(stderr, "[nakagawa] OLDER_SAVES_FOLDER_SKIPPED: %s: the old save folder %s, "
                     "made after the move, could not be checked\n",
                     nk_memstick_bring_in_result_code(result), source->slot);
+            if (look && look->passed_over) ++*look->passed_over;
             result = NK_MEMSTICK_COLLISION_COPIED;
             continue;
         }

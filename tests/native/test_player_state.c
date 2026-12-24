@@ -31088,6 +31088,35 @@ static void test_older_saves_after_move(void) {
     older = player_app_older_save(app, 1);
     assert(older && older->saved_at == (int64_t)saved);
     assert(strstr(app->older_saves_notice, "Next Fixture") && strstr(app->older_saves_notice, date));
+
+    /* The folder passed over may hold a save: PLAY of its game looks there again, and once it can
+       be read the start is held for the save in it. A game that is announced already is not
+       looked at again. */
+    assert(app->older_saves_state == PLAYER_OLDER_SAVES_FAILED);
+    PlayerLaunchWork *work = (PlayerLaunchWork *)malloc(sizeof(*work));
+    MemstickOldFile readable;
+    const size_t announced = app->older_save_count;
+    assert(work && player_app_launch_begin(app, 1, work) && !work->check_older_save);
+    player_launch_work_release(work);
+    snprintf(app->games[1].disc_id, sizeof(app->games[1].disc_id), "%s", "TEST05947");
+    assert(!player_app_older_save(app, 1));
+    assert(nk_remove_utf8(broken_psp) == 0);
+    memstick_aged_file(&readable, broken, "PSP/SAVEDATA/TEST05947DATA00/DATA.BIN", "readable now",
+                       saved);
+    assert(player_app_launch_begin(app, 1, work) && work->check_older_save &&
+           work->hold_for_older_save);
+    player_launch_work_run(work);
+    assert(work->failed_step == PLAYER_LAUNCH_STEP_OLDER_SAVE);
+    assert(!player_app_launch_finish(app, work) && !app->is_game_running);
+    assert(!strcmp(app->last_error.error_code, "OLDER_SAVE_FOUND"));
+    assert(player_app_older_save(app, 1) && app->older_save_count == announced + 1u);
+    free(work);
+    player_app_set_view(app, VIEW_LIBRARY);
+    memstick_old_files_unchanged(&readable, 1u);
+    /* With every folder readable the answer is whole again. */
+    player_app_check_older_saves(app, false);
+    assert(app->older_saves_state == PLAYER_OLDER_SAVES_KNOWN &&
+           app->older_save_count == announced + 1u);
     assert(nk_platform_remove_tree(broken, NULL) && nk_remove_utf8(plain) == 0);
 
     memstick_old_files_unchanged(&first, 1u);

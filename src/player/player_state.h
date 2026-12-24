@@ -54,7 +54,8 @@ typedef struct {
 /* What app->older_saves says of a game that is not in it (#5919). */
 typedef enum {
     PLAYER_OLDER_SAVES_UNKNOWN = 0, /* not looked yet, or looking: the launcher's worker checks */
-    PLAYER_OLDER_SAVES_FAILED,      /* the check could not read a folder; a later start tries again */
+    PLAYER_OLDER_SAVES_FAILED,      /* the check could not read a folder, or passed over one: PLAY
+                                       looks in the game's own folder */
     PLAYER_OLDER_SAVES_KNOWN        /* it has no such save */
 } PlayerOlderSavesState;
 
@@ -2112,6 +2113,7 @@ typedef struct {
     bool record_current;
     NkMemstickChangedSource *found;
     size_t count;
+    size_t passed_over; /* folders made after the move that could not be read */
 } PlayerOlderSavesCheck;
 void player_older_saves_check_run(PlayerOlderSavesCheck *check);
 /* A check of all folders replaces app->older_saves; one of a single folder changes only that
@@ -2120,8 +2122,8 @@ void player_older_saves_check_run(PlayerOlderSavesCheck *check);
  * nothing else is written, and no save is moved. With `announce`, older_saves_notice names the
  * library games among them. A stick that is not ready has none; a check that could not read the
  * saves says so in the output with its named code, and the games are not called free of one. A
- * check of all folders passes over one made after the move that cannot be read: it is only named
- * in the output. */
+ * check of all folders passes over one made after the move that cannot be read: it keeps what it
+ * found, and PLAY still looks in the folder of a game it found nothing for. */
 void player_app_older_saves_check_finish(PlayerApp *app, PlayerOlderSavesCheck *check,
                                          bool announce);
 void player_older_saves_check_release(PlayerOlderSavesCheck *check);
