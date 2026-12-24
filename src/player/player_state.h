@@ -3167,9 +3167,10 @@ NkInboxCopy player_android_inbox_check(
     const char *inbox, const char *root, const char *library, const GameRecord *game,
     bool (*cancel)(void *user), void (*rechecking)(void *user), void *cancel_user,
     const NkAndroidInboxReport *previous, NkAndroidInboxReport *out);
-/* The player's sentence for a refused Import and play, from the code its reason starts with
+/* The player's sentence for a refused Import and play, or with `replace` for a refused Replace
+   and play, which kept the installed build. It follows from the code the reason starts with
    (nk_title_manifest_import_android_package); NULL for any other reason. */
-const char *player_android_import_refusal_text(const char *reason);
+const char *player_android_import_refusal_text(const char *reason, bool replace);
 bool player_android_inbox_library_path(const PlayerApp *app, char *out, size_t out_size);
 /* What the page shows while a check that found a change runs: a result that offered
    Replace and play or a refusal, or that called the inbox copy an older one

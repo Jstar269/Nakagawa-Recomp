@@ -9375,18 +9375,22 @@ static bool player_app_stick_start_failure(PlayerApp *app, const PlayerLaunchWor
     return true;
 }
 
-const char *player_android_import_refusal_text(const char *reason) {
-    static const struct { const char *code, *text; } refusals[] = {
-        {"ANDROID_IMPORT_NO_BUILD", NK_UI_STR(ADAPTER_IMPORT_NO_BUILD)},
-        {"ANDROID_IMPORT_INSTALLED", NK_UI_STR(ADAPTER_IMPORT_INSTALLED)},
-        {"ANDROID_IMPORT_COPY", NK_UI_STR(ADAPTER_IMPORT_COPY)},
-        {"ANDROID_IMPORT_PROFILE", NK_UI_STR(ADAPTER_IMPORT_PROFILE)},
-        {"ANDROID_IMPORT_UNUSABLE", NK_UI_STR(ADAPTER_IMPORT_UNUSABLE)},
-        {"ANDROID_IMPORT_RECORD", NK_UI_STR(ADAPTER_IMPORT_RECORD)},
-        {"ANDROID_IMPORT_SAVE", NK_UI_STR(ADAPTER_IMPORT_SPACE)},
+const char *player_android_import_refusal_text(const char *reason, bool replace) {
+    /* Replace gives its other refusals in words of its own, without a code (ADAPTER_REPLACE_*). */
+    static const struct { const char *code, *import, *replace; } refusals[] = {
+        {"ANDROID_IMPORT_NO_BUILD", NK_UI_STR(ADAPTER_IMPORT_NO_BUILD),
+         NK_UI_STR(ADAPTER_REPLACE_NO_BUILD)},
+        {"ANDROID_IMPORT_INSTALLED", NK_UI_STR(ADAPTER_IMPORT_INSTALLED), NULL},
+        {"ANDROID_IMPORT_COPY", NK_UI_STR(ADAPTER_IMPORT_COPY), NK_UI_STR(ADAPTER_REPLACE_COPY)},
+        {"ANDROID_IMPORT_PROFILE", NK_UI_STR(ADAPTER_IMPORT_PROFILE),
+         NK_UI_STR(ADAPTER_REPLACE_PROFILE)},
+        {"ANDROID_IMPORT_UNUSABLE", NK_UI_STR(ADAPTER_IMPORT_UNUSABLE), NULL},
+        {"ANDROID_IMPORT_RECORD", NK_UI_STR(ADAPTER_IMPORT_RECORD), NULL},
+        {"ANDROID_IMPORT_SAVE", NK_UI_STR(ADAPTER_IMPORT_SPACE), NK_UI_STR(ADAPTER_REPLACE_SPACE)},
     };
     for (size_t i = 0u; reason && i < sizeof(refusals) / sizeof(refusals[0]); ++i) {
-        if (player_launch_code_is(reason, refusals[i].code)) return refusals[i].text;
+        if (player_launch_code_is(reason, refusals[i].code))
+            return replace ? refusals[i].replace : refusals[i].import;
     }
     return NULL;
 }
@@ -9423,11 +9427,11 @@ bool player_app_launch_finish(PlayerApp *app, PlayerLaunchWork *work) {
                            work->game.disc_id, save_backup_redirected);
     }
     if (work->failed_step == PLAYER_LAUNCH_STEP_PACKAGE) {
-        const char *import = player_android_import_refusal_text(work->package_error);
+        const char *refusal = player_android_import_refusal_text(work->package_error,
+                                                                 work->replace_refused);
         player_app_set_error(app, "RUNTIME_PACKAGE_NOT_READY", "Game not ready",
-                             work->replace_refused
-                                 ? NK_UI_STR(ADAPTER_REPLACE_REFUSED)
-                                 : import ? import
+                             refusal ? refusal
+                                 : work->replace_refused ? NK_UI_STR(ADAPTER_REPLACE_REFUSED)
                                  : player_package_not_ready_text(nk_platform_host_kind()),
                              "Back to library", VIEW_LIBRARY);
         player_set_boundary_text(app, work->package_error[0] ? work->package_error :

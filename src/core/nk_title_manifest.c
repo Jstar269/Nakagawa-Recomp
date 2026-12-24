@@ -7057,7 +7057,8 @@ NkAndroidInboxComparison nk_title_manifest_compare_android_package(
         goto done;
     }
     if (image_after != out->stamp_ok || strcmp(stamp_after, out->stamp) != 0 ||
-        (result != NK_ANDROID_INBOX_SAME &&
+        /* SAME offers Replace and play too when the installed build does not play (#5924). */
+        ((result != NK_ANDROID_INBOX_SAME || !out->installed_plays) &&
          android_inbox_inputs_unreadable(inbox, root, disc, iso_path, is_experimental)) ||
         (check != PACKAGE_IMPORT_INVALID &&
          !package_comparison_still_current(&snapshots[1], inbox, disc, &packages[1])) ||

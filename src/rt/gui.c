@@ -62,6 +62,7 @@ void flash0_user_data_root(char *dst, size_t capacity);
 #ifdef SR_GUI_PRESENT_SELFTEST
 #include "overlay/nk_overlay.h"  /* the pause display rows' actions and pacing choices */
 #ifdef SR_SDL3VK
+#include "overlay/overlay_host.h" /* how the pause menu opens */
 bool nk_overlay_system_choice(const char *choice, bool system);
 #endif
 #endif
@@ -1074,6 +1075,15 @@ static int pause_notice_paint(SDL_Renderer *ren, const PauseNotice *n) {
     }
     ok &= SDL_SetRenderScale(ren, 1.0f, 1.0f);
     return ok;
+}
+
+/* The menu opens for the reason of the pause, with the prompts of what the game was played with:
+ * its pad's, or buttons to tap after a finger (#5924). */
+static void gui_pause_open_pages(NkOverlayHost *host) {
+    nk_overlay_host_open(host, sched_pause_source() == SR_PAUSE_SRC_PAD_LOST
+                                   ? NK_OVERLAY_OPEN_PAD_LOST : NK_OVERLAY_OPEN_USER,
+                         sdl3vk_pad_in_use());
+    if (sdl3vk_last_input_touch()) nk_overlay_host_opened_by_touch(host);
 }
 
 /* While the pause has no pages: Esc or F1 (not a key's repeat) and the pad's back button (east)
@@ -3904,10 +3914,7 @@ void gui_pause_enter(void) {
             fprintf(stderr, "SR_PAUSE: the overlay pages are unavailable (%s); the pause shows the "
                             "frozen frame and says why\n", s_pause_host_error);
     }
-    nk_overlay_host_open(s_pause_host, sched_pause_source() == SR_PAUSE_SRC_PAD_LOST
-                                           ? NK_OVERLAY_OPEN_PAD_LOST : NK_OVERLAY_OPEN_USER,
-                         sdl3vk_pad_in_use());
-    if (sdl3vk_last_input_touch()) nk_overlay_host_opened_by_touch(s_pause_host);
+    gui_pause_open_pages(s_pause_host);
 #endif
 }
 
@@ -4721,6 +4728,40 @@ SrPauseVerdict sched_pause_request(SrPauseSource source) {
 }
 int sr_exit_request_stop_due(void) { s_stub_stop_due_calls++; return 0; }
 int sr_capture_is_armed(void) { return 0; }
+
+/* The pause menu's opening (gui_pause_open_pages): what it was opened with, in order. */
+static int      s_stub_last_touch;
+static unsigned s_stub_menu_opens, s_stub_menu_touches;
+static NkOverlayOpenReason s_stub_menu_reason;
+static uint32_t s_stub_menu_pad;
+SrPauseSource sched_pause_source(void) { return s_stub_sched_pause_source; }
+uint32_t sdl3vk_pad_in_use(void) { return 7u; }
+int sdl3vk_last_input_touch(void) { return s_stub_last_touch; }
+void nk_overlay_host_open(NkOverlayHost *host, NkOverlayOpenReason reason, uint32_t pad_in_use) {
+    (void)host;
+    s_stub_menu_opens++;
+    s_stub_menu_reason = reason;
+    s_stub_menu_pad = pad_in_use;
+    s_stub_menu_touches = 0u;   /* opening starts the menu's input afresh */
+}
+void nk_overlay_host_opened_by_touch(NkOverlayHost *host) { (void)host; s_stub_menu_touches++; }
+
+/* #5924: after a finger's press the menu opens with buttons to tap, after any other with keys. */
+static void selftest_pause_menu_opens_as_played(void) {
+    const SrPauseSource saved = s_stub_sched_pause_source;
+    s_stub_sched_pause_source = SR_PAUSE_SRC_PAD_LOST;
+    s_stub_last_touch = 0;
+    gui_pause_open_pages(NULL);
+    assert(s_stub_menu_opens == 1u && s_stub_menu_reason == NK_OVERLAY_OPEN_PAD_LOST &&
+           s_stub_menu_pad == 7u && s_stub_menu_touches == 0u);
+    s_stub_sched_pause_source = SR_PAUSE_SRC_USER;
+    s_stub_last_touch = 1;
+    gui_pause_open_pages(NULL);
+    assert(s_stub_menu_opens == 2u && s_stub_menu_reason == NK_OVERLAY_OPEN_USER &&
+           s_stub_menu_touches == 1u);
+    s_stub_last_touch = 0;
+    s_stub_sched_pause_source = saved;
+}
 
 static void selftest_auto_load_host_poll_veto(void) {
     const unsigned before = s_stub_auto_load_vetoes;
@@ -7028,6 +7069,7 @@ int main(int argc, char **argv) {
     selftest_screen_keyboard_enter_finishes();
     selftest_memory_notice();
     selftest_runtime_toast();
+    selftest_pause_menu_opens_as_played();
 #endif
     return 0;
 }

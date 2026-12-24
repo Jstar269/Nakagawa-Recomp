@@ -20022,6 +20022,18 @@ static void test_android_pages_offer_only_what_works(void) {
               "on Android Remove is there with a pack, and nothing of a pack without one");
         if (ui != NULL) nk_ui_destroy(ui);
     }
+    /* The Texture pack switch has nothing to draw without a pack, which a PC can choose there. */
+    for (int state = 0; state < 4; ++state) {
+        const bool pc = state >= 2;
+        const NkUiId row = PLAYER_UI_ID_ENHANCED_PART(PLAYER_PART_TEXPACK);
+        g_flow_host = pc ? NK_HOST_WINDOWS : NK_HOST_ANDROID;
+        g_enhanced_texpack_chosen = state % 2 != 0;
+        g_enhanced_focus_id = row;
+        CHECK(flow_case_layout(FLOW_SETTINGS_ACE_TITLE, 1280, 800, &ui) != NULL &&
+                  nk_ui_element_rect(ui, row, &rect) == (pc || g_enhanced_texpack_chosen),
+              "the Texture pack switch is there with a pack, and on a PC without one too");
+        if (ui != NULL) nk_ui_destroy(ui);
+    }
     g_flow_host = NK_HOST_WINDOWS;
     g_enhanced_texpack_chosen = false;
     g_enhanced_focus_id = PLAYER_UI_ID_SETTINGS_TEXPACK_CHOOSE;

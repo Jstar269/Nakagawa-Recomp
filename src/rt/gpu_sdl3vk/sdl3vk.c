@@ -2903,7 +2903,11 @@ int sdl3vk_touch_pad_setting(const char *value) {
 
 /* What the person last pressed something with. Android's own Back is a gesture or a system
  * button, so it says nothing about a keyboard. */
+#if defined(__ANDROID__)
+static int             s_last_input_touch = 1;   /* a phone, before its first press */
+#else
 static int             s_last_input_touch;
+#endif
 
 static void last_input_note(const SDL_Event *ev) {
     switch (ev->type) {

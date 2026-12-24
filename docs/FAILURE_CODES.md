@@ -396,12 +396,12 @@ Do not rename, remove or rewrite modules in the original image.
 | --- | --- | --- |
 | `ANDROID_APK_PICKER_FAILED` | player | Build for Android: the file picker for the Nakagawa APK could not open, or returned a file too deep to read. |
 | `ANDROID_FILE_FAILED` | player | An Android game's page: the exported file could not be picked, copied or unpacked into the package inbox. Nothing was added. |
-| `ANDROID_IMPORT_COPY` | player | Import and play, in the details of a `RUNTIME_PACKAGE_NOT_READY` card. The build or its disc record could not be copied into the app's private staging folder: a listed file is missing, or the device is full. |
+| `ANDROID_IMPORT_COPY` | player | Import and play or Replace and play, in the details of a `RUNTIME_PACKAGE_NOT_READY` card. The build or its disc record could not be copied into the app's private staging folder: a listed file is missing, or the device is full. |
 | `ANDROID_IMPORT_INSTALLED` | player | Import and play, in the details of a `RUNTIME_PACKAGE_NOT_READY` card. The game already has an installed build, which Import does not replace. |
-| `ANDROID_IMPORT_NO_BUILD` | player | Import and play, in the details of a `RUNTIME_PACKAGE_NOT_READY` card. The inbox no longer has a build for the game, or the library entry has no disc image to check it against. |
-| `ANDROID_IMPORT_PROFILE` | player | Import and play, in the details of a `RUNTIME_PACKAGE_NOT_READY` card. An Experimental game's profile could not be copied beside the build for the check. |
+| `ANDROID_IMPORT_NO_BUILD` | player | Import and play or Replace and play, in the details of a `RUNTIME_PACKAGE_NOT_READY` card. The inbox no longer has a build for the game, or the library entry has no disc image to check it against. |
+| `ANDROID_IMPORT_PROFILE` | player | Import and play or Replace and play, in the details of a `RUNTIME_PACKAGE_NOT_READY` card. An Experimental game's profile could not be copied beside the build for the check. |
 | `ANDROID_IMPORT_RECORD` | player | Import and play, in the details of a `RUNTIME_PACKAGE_NOT_READY` card. The build's record of the disc differs from the one the app keeps for the game. |
-| `ANDROID_IMPORT_SAVE` | player | Import and play, in the details of a `RUNTIME_PACKAGE_NOT_READY` card. The staging folder could not be made, or the checked build could not be moved into place. |
+| `ANDROID_IMPORT_SAVE` | player | Import and play or Replace and play, in the details of a `RUNTIME_PACKAGE_NOT_READY` card. The staging folder could not be made, or the checked build could not be moved into place. |
 | `ANDROID_IMPORT_UNUSABLE` | player | Import and play, in the details of a `RUNTIME_PACKAGE_NOT_READY` card. The build failed the package check: damaged, cut short, or made for another disc, device or app version. The rest of the line is the check's own reason. |
 | `ANDROID_APK_REQUIRED` | player | Build for Android: no Nakagawa APK was named, so there is no SDL3 to link the game against. |
 | `ANDROID_APK_UNREADABLE` | player | Build for Android: the file chosen as the Nakagawa APK could not be read as an APK. |

@@ -683,7 +683,8 @@ a removal that was stopped leaves such a folder, and Import takes its place. The
 completion manifest and registered disc. A refusal says what happened and what to do next, one sentence for each
 `ANDROID_IMPORT_*` code ([list](FAILURE_CODES.md#host)); the code and the check's reason are in the details. If accepted,
 the launcher installs the package and attempts to start
-the game through the normal Play path. A different existing identity record is not replaced. Register the matching
+the game through the normal Play path. A different existing identity record is not replaced; only a build
+with the same record is accepted, made from the same disc image with the same version. Register the matching
 disc before importing. Import installs the package without adding the disc or staging its game data; if required
 data is missing, the subsequent launch can still stop.
 
@@ -744,7 +745,9 @@ play** installs the new build. If the device does not confirm the finished swap,
 build is in place, and the game is not started. The button is not shown while a game runs or starts. If the
 app is killed between the two moves, the game has no installed build, the old one stays in the private staging
 folder, and the page offers **Import and play** again. Saves, the library entry, an experimental game's profile
-and the disc's identity record are untouched, and the inbox keeps its copy.
+and the disc's identity record are untouched, and the inbox keeps its copy. A refusal before
+the swap (no build in the inbox, or one that can't be copied or staged) has its own sentence, which says that the
+installed build was kept.
 
 A build on the device also needs a C compiler, GNU Make and CPython in the APK. Android lets an
 app run only the programs it ships in its native library folder, so those would ship there as
