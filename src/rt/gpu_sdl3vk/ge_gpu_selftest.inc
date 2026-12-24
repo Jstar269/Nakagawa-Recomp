@@ -21874,8 +21874,6 @@ static int coherence_selftest_cases(void) {
     if (!coherence_run_tile_box_margin()) ok = 0;
     if (!coherence_run_tile_present_commit()) ok = 0;
     if (!coherence_run_depth_view_dirty()) ok = 0;
-    if (!coherence_run_overlap_order()) ok = 0;
-    if (!coherence_run_overlap_plain()) ok = 0;
     if (!coherence_run_write_back_order()) ok = 0;
     if (!coherence_run_xfer_stride()) ok = 0;
     if (!coherence_run_tex_make_fail()) ok = 0;
@@ -21924,6 +21922,9 @@ static int coherence_selftest_cases(void) {
     if (!coherence_run_rtt_edge()) ok = 0;
     if (!coherence_run_rtt_palette()) ok = 0;
     if (!coherence_run_rtt_depth_alias()) ok = 0;
+    /* After the twin cells: the twin check prints its first eight mismatches, which the twin mutants name. */
+    if (!coherence_run_overlap_order()) ok = 0;
+    if (!coherence_run_overlap_plain()) ok = 0;
     if (!coherence_run_rtt_1x_reads()) ok = 0;
     if (!coherence_run_rtt_vram_view()) ok = 0;
     if (!coherence_run_host_depth()) ok = 0;
