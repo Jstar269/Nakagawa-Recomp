@@ -1307,22 +1307,13 @@ static uint32_t atrac_decode_data(CpuState *s) {
     uint32_t out = A1, decAddr = A2, finAddr = A3, remAddr = stack_arg(s, 0);
     int n = 0, finished = 0;
     /* Past the end of a track that does not loop, the call is refused and nothing is decoded.
-     * Plain AT3 follows #1109. ATRAC3+ takes the same refusal and the same outputs: the code is
-     * PPSSPP-derived, not PSP-measured (hrydgard/ppsspp 3bc60270eae3069f13dfbfdb7292a7e1375de6f6,
-     * Core/HLE/AtracCtx.cpp Atrac::DecodeData returns SCE_ERROR_ATRAC_ALL_DATA_DECODED,
-     * 0x80630024, once currentSample_ >= endSample with loopNum 0, for either codec). */
+     * ATRAC3+ returns 0x80630024 with 0 samples and end flag 1 on every such call, streamed,
+     * halfway and after its last loop.  PSP-recorded: pspautotests 49ed32cd,
+     * tests/audio/atrac/stream.expected.  Plain AT3 follows #1109; its end flag there is not
+     * measured and stays 0. */
     if (a->posSample >= a->endSample && a->loopNum == 0) {
-        if (a->codecType != ATRAC_CODEC_AT3) {
-            static int noted;
-            if (!noted) {
-                noted = 1;
-                fprintf(stderr, "HLE: PPSSPP-derived, not PSP-measured: sceAtracDecodeData on "
-                                "ATRAC3+ ID %u past its end returns 0x%08x\n",
-                        (unsigned)(a - s_atrac), ATRAC_ERROR_DECODE_DATA_AFTER_END);
-            }
-        }
         if (decAddr) MEM_W32(decAddr, 0u);
-        if (finAddr) MEM_W32(finAddr, 0u);
+        if (finAddr) MEM_W32(finAddr, a->codecType == ATRAC_CODEC_AT3PLUS ? 1u : 0u);
         if (remAddr) MEM_W32(remAddr, atrac_remaining_frames(a));
         return ATRAC_ERROR_DECODE_DATA_AFTER_END;
     }
@@ -1641,9 +1632,17 @@ static uint32_t h_AtracGetNextDecodePosition(CpuState *s) {
     if (A1) MEM_W32(A1, (uint32_t)(pos > 0 ? pos : 0));
     return 0;
 }
+/* sceAtracGetSoundSample(id, *endSample, *loopStart, *loopEnd).  The end sample is the number of the
+ * last sample, one less than the fact chunk's count.  PSP-recorded: hrydgard/pspautotests
+ * 49ed32cd5890d3817d18d253fa7ea95b7faa8279, tests/audio/atrac (a behaviour reference; no code is
+ * taken from it): headerfields.expected, counts 60000 (ATRAC3) and 200000 (ATRAC3+) give 59999 and
+ * 199999.  MEASURED for ATRAC3 on a PSP-3000 too (#1096: 176256 gives 176255; #3703).  An ID with
+ * no track answers 0x80630010 and writes nothing (getsoundsample.expected, ATRAC3+; plain ATRAC3
+ * follows, INFERRED). */
 static uint32_t h_AtracGetSoundSample(CpuState *s) {
     Atrac *a = atrac_of(A0); if (!a) return ATRAC_ERROR_BAD_ATRACID;
-    if (A1) MEM_W32(A1, (uint32_t)a->endSample);          /* end sample */
+    if (a->bufferState == 0) return ATRAC_ERROR_NO_DATA;
+    if (A1) MEM_W32(A1, (uint32_t)(a->endSample - 1));    /* the last sample */
     if (A2) MEM_W32(A2, a->loopStartSample >= 0 ? (uint32_t)a->loopStartSample : 0xFFFFFFFFu);
     if (A3) MEM_W32(A3, a->loopEndSample >= 0 ? (uint32_t)a->loopEndSample : 0xFFFFFFFFu);
     return 0;
@@ -1655,9 +1654,25 @@ static uint32_t h_AtracGetLoopStatus(CpuState *s) {
     return 0;
 }
 /* An ID that is out of range, not in use or stopped is refused like every sibling call, so a
- * game that sets the loop count on a released ID is not told it succeeded. */
+ * game that sets the loop count on a released ID is not told it succeeded.
+ * An ATRAC3+ track without a loop is refused with 0x80630021, whatever the count (0 included), and
+ * plays once.  PSP-recorded: pspautotests 49ed32cd, tests/audio/atrac/stream.expected, replay.expected
+ * (count 0, streamed and halfway) and atractest.expected (count 2, loaded whole); the two looped
+ * tracks of stream.expected take their count.  No record has a plain ATRAC3 track, which keeps
+ * taking the count, UNMEASURED. */
+#define ATRAC_ERROR_NO_LOOP_INFORMATION 0x80630021u
 static uint32_t h_AtracSetLoopNum(CpuState *s) {
     Atrac *a = atrac_of(A0); if (!a) return ATRAC_ERROR_BAD_ATRACID;
+    if (a->codecType == ATRAC_CODEC_AT3PLUS && a->bufferState != 0 && a->loopEndSample < 0) {
+        static int noted;
+        if (!noted && A1 != 0u) {
+            noted = 1;
+            fprintf(stderr, "HLE: sceAtracSetLoopNum(%d) on ATRAC3+ ID %u returns 0x%08x: the track has no "
+                            "loop and plays once\n", (int)A1, (unsigned)(a - s_atrac),
+                    ATRAC_ERROR_NO_LOOP_INFORMATION);
+        }
+        return ATRAC_ERROR_NO_LOOP_INFORMATION;
+    }
     a->loopNum = (int)A1;
     atrac_ctx_push(a);
     return 0;

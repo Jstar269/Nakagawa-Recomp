@@ -36975,7 +36975,7 @@ static void test_atrac_context_abi(void) {
     cpu.r[6] = 0x08000044u;
     cpu.r[7] = 0x08000048u;
     expect(sr_syscall(&cpu, NID_SCE_ATRAC_GET_SOUND_SAMPLE) == 0 &&
-           MEM_R32(0x08000040u) == 0x1000u,
+           MEM_R32(0x08000040u) == 0x0fffu,   /* the last of 0x1000 samples */
            "sceAtracSetData preserves the prior context after malformed input");
 
     /* An accepted fact-only prefix is honest linear mode: no frame-size or
@@ -83632,7 +83632,7 @@ int main(int argc, char **argv) {
 /* ---- ATRAC and sceMp3 state, audit 2026-11-17 -----------------------------------------------
  * Production-dispatch regressions. The ATRAC3+ tracks are synthetic (terminator units, as in the
  * ring-wrap fixture), with an optional smpl loop chunk. HOST_TESTED, not PSP_HARDWARE evidence;
- * the ATRAC3+ end and loop rules are PPSSPP-derived, not PSP-measured. */
+ * the ATRAC3+ loop rewind is PPSSPP-derived, not PSP-measured. */
 enum { AU03_ALIGN = 24u, AU03_TRACK = 0x08020000u, AU03_PCM = 0x08030000u,
        AU03_OUT_N = 0x08004100u, AU03_OUT_END = 0x08004104u, AU03_OUT_REMAIN = 0x08004108u,
        AU03_LOOP_OUT = 0x08004110u, AU03_LOOP_FLAG = 0x08004114u };
@@ -83709,7 +83709,8 @@ static void test_atrac_decode_without_frame_grid(void) {
 }
 
 /* Past the end of an ATRAC3+ track that does not loop, DecodeData is refused with 0x80630024 and
- * decodes nothing, as plain AT3 is (frames stored after the fact sample count stay undecoded). */
+ * decodes nothing, as plain AT3 is, and keeps the end flag at 1. Frames stored after the fact sample
+ * count stay undecoded. */
 static void test_atrac3plus_decode_after_end(void) {
     reset_fixture();
     sr_hle_init();
@@ -83724,9 +83725,9 @@ static void test_atrac3plus_decode_after_end(void) {
     expect(r1 == 0u && n1 == 2048u && e1 == 0u && r2 == 0u && n2 == 2048u && e2 == 1u,
            "after end: two frames decode and the second sets the end flag");
     uint32_t r3 = td1096_decode(id, AU03_PCM, AU03_OUT_N, AU03_OUT_END, AU03_OUT_REMAIN);
-    expect(r3 == ATRAC_ERROR_DECODE_DATA_AFTER_END && MEM_R32(AU03_OUT_N) == 0u,
-           "ATRAC3+ DecodeData after the final frame returns 0x80630024 with 0 samples "
-           "(PPSSPP-derived, not PSP-measured)");
+    expect(r3 == ATRAC_ERROR_DECODE_DATA_AFTER_END && MEM_R32(AU03_OUT_N) == 0u && MEM_R32(AU03_OUT_END) == 1u,
+           "ATRAC3+ DecodeData after the final frame returns 0x80630024 with 0 samples and end flag 1 "
+           "(pspautotests stream.expected)");
     (void)td24b_dispatch4(NID_SCE_ATRAC_RELEASE_ID, id, 0u, 0u, 0u);
 }
 
@@ -83938,6 +83939,41 @@ static void test_atrac_set_loop_num_bad_id(void) {
            "sceAtracSetLoopNum on an unused ID is refused (BAD_ATRACID)");
     expect(td24b_dispatch4(NID_SCE_ATRAC_SET_LOOP_NUM_AU03, 9u, 1u, 0u, 0u) == ATRAC_ERROR_BAD_ATRACID,
            "sceAtracSetLoopNum on an out-of-range ID is refused (BAD_ATRACID)");
+}
+
+/* An ATRAC3+ track without a loop refuses every loop count with 0x80630021 and plays once
+ * (pspautotests stream.expected, replay.expected: count 0, streamed; atractest.expected: count 2,
+ * loaded whole). A track with a loop takes it. */
+static void test_atrac3plus_set_loop_num_without_loop(void) {
+    enum { FRAMES = 4u, END = 2u * 2048u, NO_LOOP = 0x80630021u };
+    static const struct { uint32_t streamed, count; const char *what; } rows[] = {
+        {0u, 2u, "sceAtracSetLoopNum(2) on a whole ATRAC3+ track without a loop: 0x80630021, plays once"},
+        {1u, 0u, "sceAtracSetLoopNum(0) on a streamed ATRAC3+ track without a loop: 0x80630021, plays once"},
+        {1u, 0xffffffffu, "sceAtracSetLoopNum(-1) on a streamed ATRAC3+ track without a loop: plays once"},
+    };
+    reset_fixture();
+    sr_hle_init();
+    for (unsigned r = 0; r < sizeof(rows) / sizeof(rows[0]); r++) {
+        const uint32_t size = au03_build_at3p(FRAMES, END, 0u) - (rows[r].streamed ? AU03_ALIGN : 0u);
+        const uint32_t id = td24b_dispatch4(NID_SCE_ATRAC_SET_DATA_AND_GET_ID, AU03_TRACK, size, 0u, 0u);
+        int ok = id < 8u &&
+                 td24b_dispatch4(NID_SCE_ATRAC_SET_LOOP_NUM_AU03, id, rows[r].count, 0u, 0u) == NO_LOOP;
+        MEM_W32(AU03_LOOP_OUT, 0xdeadbeefu);
+        ok = ok && td24b_dispatch4(NID_SCE_ATRAC_GET_LOOP_STATUS_AU03, id, AU03_LOOP_OUT, AU03_LOOP_FLAG,
+                                   0u) == 0u && MEM_R32(AU03_LOOP_OUT) == 0u;
+        for (unsigned c = 0; ok && c < 2u; c++)
+            ok = td1096_decode(id, AU03_PCM, AU03_OUT_N, AU03_OUT_END, AU03_OUT_REMAIN) == 0u &&
+                 MEM_R32(AU03_OUT_END) == c;
+        expect(ok, rows[r].what);
+        if (id < 8u) (void)td24b_dispatch4(NID_SCE_ATRAC_RELEASE_ID, id, 0u, 0u, 0u);
+    }
+    const uint32_t looped = td24b_dispatch4(NID_SCE_ATRAC_SET_DATA_AND_GET_ID, AU03_TRACK,
+                                            au03_build_at3p(FRAMES, END, END - 1u), 0u, 0u);
+    expect(looped < 8u && td24b_dispatch4(NID_SCE_ATRAC_SET_LOOP_NUM_AU03, looped, 2u, 0u, 0u) == 0u &&
+               td24b_dispatch4(NID_SCE_ATRAC_GET_LOOP_STATUS_AU03, looped, AU03_LOOP_OUT, AU03_LOOP_FLAG, 0u) ==
+                   0u && MEM_R32(AU03_LOOP_OUT) == 2u,
+           "sceAtracSetLoopNum(2) on an ATRAC3+ track with a loop is taken");
+    if (looped < 8u) (void)td24b_dispatch4(NID_SCE_ATRAC_RELEASE_ID, looped, 0u, 0u, 0u);
 }
 
 /* sceKernelLoadExec ends the sceMp3 library's state: the next program finds it uninitialized
@@ -85615,6 +85651,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_atrac3plus_missing_frame_without_refill();
     test_atrac_loop_end_follows_loop_num();
     test_atrac_set_loop_num_bad_id();
+    test_atrac3plus_set_loop_num_without_loop();
     test_mp3_loadexec_reset();
     test_mp3_notify_past_area_end_reported();
     test_texdump_finished_by_run_stops(argc > 0 ? argv[0] : NULL);
