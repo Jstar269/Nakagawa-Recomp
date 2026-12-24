@@ -188,7 +188,7 @@ class DiscDecryption:
         if self.tool is None:
             with self._tool_lock:
                 if self.tool is None:
-                    self.tool = decrypt_tool.find_or_build_tool(ROOT)
+                    self.tool = decrypt_tool.find_or_build_tool(ROOT, user_data_root)
         returned: list[dict[str, Any]] = decrypt_tool.decrypt_disc(iso, user_data_root, disc_id, self.tool)
         return returned
 

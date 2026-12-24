@@ -7429,7 +7429,7 @@ def _disc_check(iso_path: Path, user_root: Path, disc_id: str,
         say = print  # looked up now, so a caller that captures print sees these lines
     try:
         rows = decrypt_tool.decrypt_disc(iso_path, user_root, disc_id,
-                                         lambda: decrypt_tool.find_or_build_tool(ROOT))
+                                         lambda: decrypt_tool.find_or_build_tool(ROOT, user_root))
     except (RuntimeError, OSError, ValueError) as exc:
         say(f"The disc check could not run: {exc}")
         return

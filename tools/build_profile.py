@@ -165,7 +165,7 @@ def put_in_place(path: Path | str, data: bytes) -> None:
     A reader finds the old file or the whole new one, never a part of it. Windows refuses to
     replace a file another process has open. Where that file already holds these bytes, as when
     two builds make the same font, only its time is renewed, which is what Make looks at;
-    otherwise the rename is tried again for about two seconds.
+    otherwise, or while it can't be read either, the rename is tried again for about two seconds.
     """
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -177,9 +177,12 @@ def put_in_place(path: Path | str, data: bytes) -> None:
                 os.replace(temporary, path)
                 return
             except PermissionError:
-                if path.is_file() and path.read_bytes() == data:
-                    os.utime(path)
-                    return
+                try:
+                    if path.read_bytes() == data:
+                        os.utime(path)
+                        return
+                except OSError:
+                    pass
                 if not attempts_left:
                     raise
                 time.sleep(0.1)

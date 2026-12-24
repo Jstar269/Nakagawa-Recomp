@@ -1918,11 +1918,40 @@ class TestReadOnlyProgram(unittest.TestCase):
         self.assertTrue((shared / ".sdl3-discovery.mk").is_file())
         self.assertEqual(self._program_files(), self.before)
 
+    def test_an_encrypted_compressed_disc_is_read_beside_a_program_that_never_changes(self) -> None:
+        """The Python tools build a small C program each to expand and to decrypt a disc."""
+        plain = self.root / "sealed.iso"
+        create_test_iso_with_executables(
+            plain, seal_with_builtin_table(self.route.executable_bytes), disc_id=DISC_ID)
+        disc = self.root / "sealed.cso"
+        disc.write_bytes(COMPRESSED_BUILDERS["cso"](plain.read_bytes()))
+        completed = subprocess.run(
+            [sys.executable, str(self.program / "tools" / "nk_cli.py"), "inspect", str(disc),
+             "--root", str(self.user_root)],
+            cwd=self.program, env=self.environment, capture_output=True, text=True, timeout=600,
+        )
+        output = (completed.stdout + completed.stderr)[-4000:]
+        # 2: read to the end, and the synthetic disc is not in the title list.
+        self.assertEqual(completed.returncode, 2, output)
+        self.assertIn("The disc check decrypted 1 of 1 encrypted file(s)", output)
+        decrypted = decrypted_module_dir(self.user_root, DISC_ID)
+        assert decrypted is not None
+        self.assertEqual((decrypted / "EBOOT.elf").read_bytes(), self.route.executable_bytes)
+        tools = self.user_root / "cache" / "build-shared" / "tools"
+        self.assertEqual(sorted(path.name for path in tools.rglob("*") if path.is_file()),
+                         ["nk_decrypt", "nk_disc_expand"])
+        self.assertEqual(self._program_files(), self.before)
+
     def test_a_game_builds_from_a_program_that_never_changes(self) -> None:
         import nk_doctor_checks
         gap = nk_doctor_checks.linux_build_library_gaps(self.environment, make_command="make")
         if gap is not None:
             self.skipTest(f"NOT_RUN: a whole build needs SDL3 and Vulkan: {gap}")
+        # As most discs are: the program is encrypted, and the build decrypts it.
+        create_test_iso_with_modules(
+            self.route.iso_path, seal_with_builtin_table(self.route.executable_bytes),
+            sysdir_modules={}, usrdir_modules={"fixture.prx": self.route.module_bytes},
+            disc_id=DISC_ID)
         completed = subprocess.run(
             [sys.executable, str(self.program / "tools" / "nk_cli.py"), "build-package", DISC_ID,
              "--user-data-root", str(self.user_root)],

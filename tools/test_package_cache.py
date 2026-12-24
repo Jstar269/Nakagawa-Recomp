@@ -3646,6 +3646,81 @@ class SharedBuildRootTests(unittest.TestCase):
         self.assertEqual(keys[1], keys[2])
 
 
+class HelperToolTests(unittest.TestCase):
+    """nk_decrypt and nk_disc_expand, built for the Python tools (#5697)."""
+
+    def setUp(self) -> None:
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.program = Path(scratch.name).resolve() / "program"
+        self.user = Path(scratch.name).resolve() / "user"
+        self.tools = self.user / "cache" / "build-shared" / "tools"
+        self.builds = 0
+
+    def find(self, key: str = "a" * 64, user: Path | None = None, content: bytes = b"tool") -> Path:
+        def build(work: Path, out: Path) -> None:
+            self.builds += 1
+            (work / "part.o").write_bytes(b"object")
+            out.write_bytes(content[:1])
+            # Half written: nobody may find it under a tool's name.
+            self.assertEqual(self.finished(), self.before)
+            out.write_bytes(content)
+
+        self.before = self.finished()
+        return package_cache.find_or_build_helper_tool("nk_tool", key, self.program, user, build)
+
+    def finished(self) -> list[Path]:
+        return sorted(path for path in self.tools.glob("*/*") if path.is_file())
+
+    def test_a_tool_is_built_once_in_the_data_folder_and_appears_whole(self) -> None:
+        tool = self.find(user=self.user)
+        self.assertEqual(tool.parent.parent, self.tools)
+        self.assertEqual(tool.read_bytes(), b"tool")
+        self.assertEqual(self.find(user=self.user), tool)
+        self.assertEqual(self.builds, 1)
+        self.assertEqual(list(self.tools.glob("*/*")), [tool], "only the finished tool stays")
+        self.assertFalse(self.program.exists())
+        # Other sources make another tool; the first may still be running.
+        other = self.find("b" * 64, self.user)
+        self.assertNotEqual(other, tool)
+        self.assertEqual(self.finished(), sorted([tool, other]))
+
+    def test_a_tool_the_program_already_has_is_used(self) -> None:
+        tool = self.find()
+        self.assertEqual(tool.parent.parent, self.program / "build")
+        self.assertEqual(self.find(user=self.user), tool)
+        self.assertEqual(self.builds, 1)
+        self.assertFalse(self.user.exists())
+
+    def test_a_failed_build_leaves_nothing(self) -> None:
+        def build(work: Path, out: Path) -> None:
+            out.write_bytes(b"half")
+            raise RuntimeError("compiler failed")
+
+        with self.assertRaisesRegex(RuntimeError, "compiler failed"):
+            package_cache.find_or_build_helper_tool("nk_tool", "a" * 64, self.program, self.user, build)
+        self.assertEqual(list(self.tools.glob("*/*")), [])
+
+    def test_a_refused_rename_takes_the_other_commands_tool_or_tries_again(self) -> None:
+        """Windows refuses to replace a running program, and to rename a file a scanner holds."""
+        replace = os.replace
+
+        def another_was_first(source, target):
+            Path(target).write_bytes(b"theirs")
+            raise PermissionError
+
+        with mock.patch.object(package_cache.os, "replace", side_effect=another_was_first):
+            self.assertEqual(self.find(user=self.user).read_bytes(), b"theirs")
+        with mock.patch.object(package_cache.time, "sleep"):
+            with mock.patch.object(package_cache.os, "replace",
+                                   side_effect=[PermissionError, mock.DEFAULT], wraps=replace):
+                self.assertEqual(self.find("b" * 64, self.user).read_bytes(), b"tool")
+            with mock.patch.object(package_cache.os, "replace", side_effect=PermissionError):
+                with self.assertRaises(PermissionError):
+                    self.find("c" * 64, self.user)
+        self.assertEqual(len(list(self.tools.glob("*/*"))), 2)
+
+
 class PackageOptimizationTests(unittest.TestCase):
     """A package build compiles the runtime at -O2 and generated code at one measured level
     for every title unless the caller sets one (#1296, #1730); the key names what Make used."""

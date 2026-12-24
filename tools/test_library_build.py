@@ -657,8 +657,9 @@ class LibraryBuildTests(unittest.TestCase):
         count_lock = threading.Lock()
         build_calls = 0
 
-        def find_or_build_tool(_root: Path) -> Path:
+        def find_or_build_tool(_root: Path, user_data_root: Path) -> Path:
             nonlocal build_calls
+            self.assertEqual(user_data_root, self.data)
             with count_lock:
                 build_calls += 1
             try:

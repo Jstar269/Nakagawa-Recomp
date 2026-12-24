@@ -498,13 +498,20 @@ compiles nothing.
   the game's chunks.
 * `<user data>/cache/build-shared/fonts-<digest>/` is Make's `BUILD_ROOT` for a package build
   (`package_cache.shared_build_root`, #5697): the project fonts and the SDL3 lookup, which every
-  build shares. A build needs no write access to the program's own folder; only Python's
-  `__pycache__` folders appear there, where it can write. The digest covers the files the fonts are made from, because Make compares only
+  build shares. The digest covers the files the fonts are made from, because Make compares only
   file times and a newer release's files can be older than an earlier release's fonts. Two builds
   can use the folder at once: each file is written beside its place and renamed into it, and a
   font's PGF, which Make looks at, comes after its licence text and manifest. The folder is no
   part of the package cache key. A `BUILD_ROOT` the caller sets is used as it is, and where Make
   can't take the data folder's name the folder is named the way the build's output folder is.
+* `<user data>/cache/build-shared/tools/` holds `nk_decrypt` and `nk_disc_expand`, which the Python
+  tools build when a disc's program is still encrypted or its image is compressed
+  (`package_cache.find_or_build_helper_tool`). Each has a folder named by a digest of its sources,
+  and a tool is renamed into place once it is whole. One already in the program's `build` folder,
+  as in a source checkout, is used from there.
+
+With these two folders a build needs no write access to the program's own folder. Only Python's
+`__pycache__` folders appear there, where it can write.
 
 None of these folders is shipped, uploaded or shared: all stay in the player's data
 folder like the package entries.
@@ -1077,7 +1084,7 @@ moves all of it into one folder (`nk_platform_set_app_data_dir_override`).
 | `<user data>\title-input-identities\<DISC_ID>\` | the exact local input identity a package must match (Section 5) | `nk_cli` |
 | `<user data>\cache\packages\<DISC_ID>\` | built AOT packages, content-addressed, promoted by rename (Section 6) | `nk_cli` |
 | `<user data>\cache\objects\`, `cache\shared-libraries\` | shared compiled objects and disc libraries (#1306) | `nk_cli` |
-| `<user data>\cache\build-shared\` | the project fonts and SDL3 lookup package builds share (#5697) | `nk_cli` |
+| `<user data>\cache\build-shared\` | the project fonts and SDL3 lookup package builds share, and the tools that decrypt and expand a disc for the Python commands (#5697) | `nk_cli` |
 | `<user data>\fonts\v2\` | fonts imported from the user's own PSP, with `manifest.json` | user |
 | `<user data>\prerequisites\` | the consented per-user prerequisite download (absent when `prereqs/` is bundled) | player |
 | `<user data>\downloads\` | a verified update ZIP and, outside a release folder, its unpacked copy | player |

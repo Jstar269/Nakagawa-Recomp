@@ -4192,6 +4192,17 @@ class SharedBuildFileTests(unittest.TestCase):
         self.assertEqual(self.shared.read_bytes(), b"new")
         self.assertEqual(list(self.shared.parent.iterdir()), [self.shared])
 
+    def test_a_held_file_that_cannot_be_read_either_is_tried_again(self) -> None:
+        self.build_profile.put_in_place(self.shared, b"font")
+        with mock.patch.object(self.build_profile.time, "sleep"), \
+                mock.patch.object(self.build_profile.os, "replace",
+                                  side_effect=[PermissionError, mock.DEFAULT], wraps=os.replace), \
+                mock.patch.object(Path, "read_bytes", side_effect=PermissionError) as read:
+            self.build_profile.put_in_place(self.shared, b"font")
+        self.assertEqual(read.call_count, 1)
+        self.assertEqual(self.shared.read_bytes(), b"font")
+        self.assertEqual(list(self.shared.parent.iterdir()), [self.shared])
+
     def test_the_sdl3_lookup_and_the_font_files_are_put_in_place(self) -> None:
         import nk_doctor_checks as ndc
         with mock.patch.object(ndc, "sdl3_make_fragment", return_value="A := 1\n"), \
