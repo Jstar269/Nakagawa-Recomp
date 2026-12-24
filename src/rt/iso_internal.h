@@ -64,7 +64,8 @@ typedef struct {
     size_t count, capacity;
     bool rr_name, supplementary;
     /* Why the entry can't be read, or NULL. A damaged entry keeps its plain name, so that no
-     * other entry answers for it; it is not listed and opens nothing. */
+     * other entry answers for it; it is not listed and opens nothing. A damaged entry of the long
+     * names keeps its long name while they are read, and is not merged. */
     const char *damage;
 } IsoMember;
 
@@ -72,6 +73,7 @@ typedef struct {
     IsoMember *members;
     size_t count, capacity;
     size_t damaged; /* members with a damage */
+    bool malformed; /* a record's own length is wrong: the list can't be read to its end */
 } IsoDirectory;
 
 typedef struct {

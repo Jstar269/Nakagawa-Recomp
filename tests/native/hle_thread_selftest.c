@@ -6193,6 +6193,11 @@ static void test_io_ioctl_pgd(void) {
         expect(ms_cell_ioctl(fd, 0x04100002u, MS_CELL_IOCTL_OUT, 4u, 0u, 0u) == 0u &&
                    pgd_setup_call(fd, MS_CELL_IOCTL_IN, 16) == invalid,
                "PGD start: a start without a header, or outside the file, fails the setup");
+        /* The failed setup put the start back to 0, so the next one finds a header there. */
+        s_pgd_shift = 0u;
+        expect(pgd_setup_call(fd, MS_CELL_IOCTL_IN, 16) == 0u,
+               "PGD start: a failed setup puts the start back to 0");
+        s_pgd_shift = 0x123u;
         (void)ms_cell_fd_call(MS_CELL_CLOSE, fd, 0, 0);
     }
     s_pgd_shift = 0u;

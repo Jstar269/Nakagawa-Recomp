@@ -411,8 +411,10 @@ static int extensions(const char *path, const char *mode, const char *plain) {
     }
     /* One long name, or the whole list of them, can't be used (#5901): the file has its plain
      * name, and everything else reads as before. */
-    if (strcmp(mode, "badname") == 0 || strcmp(mode, "badlink") == 0 || strcmp(mode, "primary") == 0) {
-        int short_plain = strcmp(mode, "primary") != 0 && strstr(plain, "rr") != NULL;
+    if (strcmp(mode, "badname") == 0 || strcmp(mode, "badlink") == 0 || strcmp(mode, "primary") == 0 ||
+        strcmp(mode, "badlong") == 0) {
+        int long_sub = strcmp(mode, "badlong") == 0; /* SUB's own long names are sound */
+        int short_plain = strcmp(plain, "rr") == 0;
         int link = strcmp(mode, "badlink") == 0;
         CHECK(iso_lookup("MULTI.BIN", &token, &size) == 0 && size == 2052);
         CHECK(iso_read(token, 2045, data, 7) == 7 && !memcmp(data, "AAAtail", 7));
@@ -423,9 +425,32 @@ static int extensions(const char *path, const char *mode, const char *plain) {
         if (!link) CHECK(lba == 31 && iso_read(lba, 0, data, 3) == 3 && !memcmp(data, "raw", 3));
         CHECK(iso_list("", 2, &e) == 1 && e.is_symlink && iso_lookup("LINK", &lba, &size) == -1);
         CHECK(iso_list("", 3, &e) == 1 && !strcmp(e.name, "SUB") && iso_list("", 4, &e) == 0);
-        CHECK(iso_list("SUB", 0, &e) == 1 && !strcmp(e.name, short_plain ? apple : "CAFE_1.TXT"));
+        CHECK(iso_list("SUB", 0, &e) == 1 && !strcmp(e.name, short_plain || long_sub ? apple : "CAFE_1.TXT"));
         CHECK(iso_list("SUB", 1, &e) == 0);
         CHECK(iso_lookup("SUB/CAFE_1.TXT", &lba, &size) == 0 && lba == 32 && size == 5);
+        CHECK(iso_lookup("ghost.txt", &lba, &size) == -1);
+        return 0;
+    }
+    /* SUB holds the plain folder DEEP, whose sector a long name of the root gives for SUB. */
+    if (strcmp(mode, "deep") == 0) {
+        CHECK(iso_lookup("SUB/DEEP/X.BIN", &lba, &size) == 0 && lba == 31 && size == 3);
+        CHECK(iso_list("SUB/DEEP", 0, &e) == 1 && !strcmp(e.name, "X.BIN"));
+        return 0;
+    }
+    /* A folder that only the long names have, and whose list is damaged. */
+    if (strcmp(mode, "longonly") == 0) {
+        CHECK(iso_lookup("MULTI.BIN", &lba, &size) == 0 && iso_is_folder("SUB"));
+        CHECK(iso_list("Extra", 0, &e) == -1 && iso_lookup("Extra/X.BIN", &lba, &size) == -1);
+        return 0;
+    }
+    if (strcmp(mode, "longloop") == 0) {
+        CHECK(iso_is_folder("Extra") && !iso_is_folder("Extra/Loop"));
+        CHECK(iso_list("Extra", 0, &e) == 1 && iso_list("Extra/Loop", 0, &e) == -1);
+        return 0;
+    }
+    if (strcmp(mode, "cycle") == 0) {
+        CHECK(iso_lookup("MULTI.BIN", &lba, &size) == 0);
+        CHECK(!iso_is_folder("SUB") && iso_list("SUB", 0, &e) == -1);
         return 0;
     }
     /* A damaged entry costs itself only (#5901): it isn't listed, and its name opens nothing, not
@@ -465,6 +490,7 @@ static int extensions(const char *path, const char *mode, const char *plain) {
         size_t kept = 0;
         for (size_t i = 0; i < ISO_KEPT_FOLDERS; i++) kept += s_folders[i].used != 0;
         CHECK(kept == ISO_KEPT_FOLDERS);
+        for (size_t i = 0; i < ISO_KEPT_FOLDERS; i++) CHECK(s_folders[i].dir.capacity == s_folders[i].dir.count);
         /* The root and the folders used last stay; the one used longest ago is read again. */
         read = nk_iso_reader_directory_bytes_read(s_reader);
         CHECK(read == 41 * 2048);
@@ -951,6 +977,7 @@ class TestPublicIsoVfsC(unittest.TestCase):
             self.assertIn(note.encode(), result.stderr)
         if mode == "short":
             self.assertNotIn(b"ISO_EXTENT_READ", result.stderr)
+        return result.stderr
 
     def test_plain_system_use(self):
         for system in (b"SPECIAL DATA", b"SP", b"SP\x07\x01\xbe\xef",
@@ -1118,7 +1145,11 @@ class TestPublicIsoVfsC(unittest.TestCase):
                      _extended_record(b"MULTI.BIN;1", 34, 4, 2), _extended_record(b"MULTI.BIN;1", 40, 1),
                      # The sections after a damaged one are no file of their own.
                      _extended_record(b"MULTI.BIN;1", 30, 2047, 128) + final,
-                     _extended_record(b"MULTI.BIN;1", 41, 2048, 128) + final]:
+                     _extended_record(b"MULTI.BIN;1", 41, 2048, 128) + final,
+                     # Nor are they behind another record.
+                     _dir_record(b"\1", 20, 2048, True) + final,
+                     # A later section with a long name that the first one doesn't have.
+                     _extended_record(b"MULTI.BIN;1", 34, 4, system=_susp(b"NM", b"\0other.bin"))]:
             with self.subTest(tail=bytes(tail)):
                 self.run_image(_extension_disc(tail=tail), "damaged", "ISO_MULTI_EXTENT")
         self.run_image(_extension_disc()[:34 * 2048 + 3], "damaged", "ISO_MULTI_EXTENT")
@@ -1132,6 +1163,109 @@ class TestPublicIsoVfsC(unittest.TestCase):
         pos = data.index(b"SUB", 20 * 2048) - 33
         data[pos + 10:pos + 18] = bytes(8)
         self.run_image(data, "damaged-sub", "ISO_DIRECTORY_RANGE")
+        # A split file that is the folder's last record and has no last section.
+        first = _extended_record(b"MULTI.BIN;1", 30, 2048, 128)
+        root = _extension_disc(tail=b"")[20 * 2048:21 * 2048].replace(first, b"")
+        end = root.index(b"SUB") + 3
+        data = _extension_disc()
+        data[20 * 2048:21 * 2048] = (root[:end] + first).ljust(2048, b"\0")
+        self.run_image(data, "damaged", "ISO_MULTI_EXTENT")
+
+    def test_a_split_file_over_4_gib_is_damaged(self):
+        # 4096 sections of 1 MiB, all the same sectors, and 4 bytes: the 32-bit sum would be 4.
+        section = _extended_record(b"MULTI.BIN;1", 140, 1 << 20, 128)
+        sectors = [bytes(section) * 46] * 89 + [bytes(section) * 2 + bytes(_extended_record(b"MULTI.BIN;1", 34, 4))]
+        data = _extension_disc(tail=b"")
+        head = data.index(b"MULTI.BIN;1", 20 * 2048) - 33
+        after = data[head + len(_extended_record(b"MULTI.BIN;1", 30, 2048, 128)):21 * 2048]
+        root = data[20 * 2048:head].ljust(2048, b"\0")
+        root += b"".join(s.ljust(2048, b"\0") for s in sectors) + after.ljust(2048, b"\0")
+        size = _both_endian32(len(root))
+        root[2:10], root[10:18] = _both_endian32(40), size
+        data[16 * 2048 + 158:16 * 2048 + 174] = _both_endian32(40) + size
+        self.assertLessEqual(40 * 2048 + len(root), 140 * 2048)
+        data = (data + root).ljust(140 * 2048 + (1 << 20), b"\0")
+        self.run_image(data, "damaged", "ISO_MULTI_EXTENT")
+
+    def test_a_bad_long_name_in_every_section_leaves_the_split_file(self):
+        bad = _susp(b"NM", b"\0/x")
+        data = _extension_disc(tail=_extended_record(b"MULTI.BIN;1", 34, 4, system=bad))
+        root = data[20 * 2048:21 * 2048].replace(_extended_record(b"MULTI.BIN;1", 30, 2048, 128),
+                                                 _extended_record(b"MULTI.BIN;1", 30, 2048, 128, bad))
+        data[20 * 2048:21 * 2048] = root[:2048]
+        self.run_image(data, "badlong", "ISO_RR_NAME")
+
+    def test_a_damaged_list_of_long_names_leaves_the_plain_names(self):
+        note = b"ISO_MALFORMED_DIRECTORY: disc folder '%s': its list of long file names is damaged; its plain names are used"
+        joliet_multi = 21 * 2048 + 40  # the second record of the Joliet root
+        for offset, value in [(21 * 2048, b"\x0a"), (21 * 2048, b"\xff" * 2048), (joliet_multi, b"\x0a")]:
+            with self.subTest(offset=offset, bytes=len(value)):
+                data = _extension_disc()
+                self.assertIn(data[joliet_multi], range(34, 64))
+                data[offset:offset + len(value)] = value
+                self.assertEqual(self.run_image(data, "primary", "").count(note % b""), 1)
+        data = _extension_disc()
+        data[23 * 2048] = 10
+        self.assertEqual(self.run_image(data, "primary", "").count(note % b"SUB"), 1)
+        # The same damage in the plain list still refuses the folder.
+        data = _extension_disc()
+        data[20 * 2048] = 10
+        self.assertNotIn(b"plain names are used", self.run_image(data, "reject", "ISO_MALFORMED_DIRECTORY"))
+
+    def test_a_cycle_of_long_names_leaves_the_plain_names(self):
+        def disc(joliet_sub):
+            data = _extension_disc()
+            data[21 * 2048 + 2:21 * 2048 + 10] = _both_endian32(joliet_sub)
+            return data
+
+        note = b"ISO_DIRECTORY_CYCLE: disc folder 'SUB': its list of long file names is damaged; its plain names are used"
+        for sector in (21, 20):  # the root's long names, and its plain ones
+            with self.subTest(sector=sector):
+                self.assertEqual(self.run_image(disc(sector), "primary", "").count(note), 1)
+        # A long name that leads to a plain folder further down costs nothing there.
+        data = disc(24)
+        data[22 * 2048:23 * 2048] = _dir_record(b"DEEP", 24, 2048, True).ljust(2048, b"\0")
+        data[24 * 2048:25 * 2048] = _dir_record(b"X.BIN;1", 31, 3, False).ljust(2048, b"\0")
+        self.assertNotIn(b"ISO_DIRECTORY_CYCLE", self.run_image(data, "deep", "ISO_JOLIET_NAME"))
+        # A cycle in the plain folders is still refused.
+        data = _extension_disc()
+        pos = data.index(b"SUB", 20 * 2048) - 33
+        data[pos + 2:pos + 10] = _both_endian32(20)
+        self.assertNotIn(b"plain names are used", self.run_image(data, "cycle", "ISO_DIRECTORY_CYCLE"))
+
+    def test_a_folder_only_the_long_names_have_needs_a_sound_list(self):
+        utf16 = "utf-16-be"
+        root = (_dir_record("Extra".encode(utf16), 24, 2048, True) + _dir_record("Sub".encode(utf16), 23, 2048, True))
+        data = _extension_disc()
+        data[21 * 2048:22 * 2048] = root.ljust(2048, b"\0")
+        data[24 * 2048] = 10
+        self.assertNotIn(b"plain names are used", self.run_image(data, "longonly", "ISO_MALFORMED_DIRECTORY"))
+        loop = _dir_record("Loop".encode(utf16), 21, 2048, True)
+        data[21 * 2048:22 * 2048] = root.ljust(2048, b"\0")
+        data[24 * 2048:24 * 2048 + len(loop)] = loop
+        self.assertNotIn(b"plain names are used", self.run_image(data, "longloop", "ISO_DIRECTORY_CYCLE"))
+
+    def test_a_damaged_long_entry_costs_only_its_long_name(self):
+        def entry(name, *args):
+            return _extended_record(name.encode("utf-16-be"), *args)
+
+        sub, last = entry("Sub", 23, 2048, 2), entry("ghost.txt", 34, 4)
+        first = entry("ghost.txt", 30, 2048, 128)
+        for case, records, note in [
+            ("extent", entry("ghost.txt", 41, 3), "ISO_EXTENT_RANGE"),
+            ("no last section", first, "ISO_MULTI_EXTENT"),
+            ("no last section, not last", first + entry("other.txt", 41, 3), "ISO_MULTI_EXTENT"),
+            ("bad section", first + entry("ghost.txt", 41, 4), "ISO_MULTI_EXTENT"),
+            ("bad first section", entry("ghost.txt", 30, 2047, 128) + last, "ISO_MULTI_EXTENT"),
+            ("bad name between", first + entry("a*b", 31, 3) + last, "ISO_MULTI_EXTENT"),
+            ("file between", first + entry("multi.bin", 35, 3) + last, "ISO_MULTI_EXTENT"),
+        ]:
+            with self.subTest(case=case):
+                data = _extension_disc()
+                data[21 * 2048:22 * 2048] = (sub + records).ljust(2048, b"\0")
+                stderr = self.run_image(data, "badlong", note)
+                self.assertIn(b"damaged entries in its long names: ", stderr)
+                self.assertIn(b"these long names aren't used", stderr)
 
     def test_malformed_extensions(self):
         for options, note in [

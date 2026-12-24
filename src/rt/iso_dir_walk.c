@@ -39,18 +39,26 @@ static const char *iso_record_damage(const uint8_t *r, const uint8_t *first, con
     return NULL;
 }
 
-/* Give up the file last added to `dir`. In the list of long names it goes: its plain name
- * stands. In the primary list its name stays taken (IsoMember.damage). */
-static void iso_give_up(IsoDirectory *dir, IsoMember *m, const char *reason, bool joliet) {
+/* Give up a file of `dir`. Its name stays taken (IsoMember.damage). */
+static void iso_give_up(IsoDirectory *dir, IsoMember *m, const char *reason) {
     free(m->sections);
     m->sections = NULL;
     m->count = m->capacity = 0;
-    if (joliet) {
-        dir->count--;
-        return;
-    }
     m->damage = reason;
     dir->damaged++;
+}
+
+/* Whether a file of this name was given up: its further records, wherever they stand in the
+ * folder, are the rest of it and no file of their own. */
+static bool iso_name_given_up(const IsoDirectory *dir, const char *name) {
+    for (size_t i = 0; dir->damaged && i < dir->count; i++) {
+        const IsoMember *m = &dir->members[i];
+        if (!m->damage) continue;
+        char plain[256];
+        if (!m->supplementary) iso_primary_name(m->original, plain);
+        if (iso_same_name(m->supplementary ? m->info.name : plain, name)) return true;
+    }
+    return false;
 }
 
 /* ECMA-119 9.1. A file section must be followed by another record
@@ -58,8 +66,9 @@ static void iso_give_up(IsoDirectory *dir, IsoMember *m, const char *reason, boo
  *
  * One entry that can't be used costs only itself (#5901): a long name that can't be used leaves
  * the plain name, and a damaged entry is passed over with the rest of its split file. A record
- * whose own length is wrong ends the folder by name, because nothing after it can be found
- * safely; so does a damaged system use field, which could hide that the entry is a link. */
+ * whose own length is wrong ends the list by name, because nothing after it can be found
+ * safely: a plain list refuses its folder, a list of long names is only marked malformed. A
+ * damaged system use field, which could hide that the entry is a link, refuses the folder. */
 static bool iso_records(IsoDirectory *dir, const uint8_t *buf, NkIsoExtent extent,
                         bool joliet, const char *path) {
     const uint8_t *first = NULL; /* the split file being read, and where it starts */
@@ -67,7 +76,6 @@ static bool iso_records(IsoDirectory *dir, const uint8_t *buf, NkIsoExtent exten
     bool plain_only = false;     /* its Rock Ridge name can't be used */
     IsoMember *m = NULL;
     char last[256] = "";         /* the name of the file read last */
-    bool given_up = false;       /* that file is damaged: further records of its name go with it */
     IsoSkipped damaged = {0}, names = {0};
     for (uint32_t pos = 0; pos < extent.size;) {
         const uint8_t *r = buf + pos;
@@ -79,8 +87,9 @@ static bool iso_records(IsoDirectory *dir, const uint8_t *buf, NkIsoExtent exten
         }
         if (length < 34 || length > extent.size - pos || length > SECTOR_SIZE - pos % SECTOR_SIZE ||
             !r[32] || 33u + r[32] > length) {
-            fprintf(stderr, "ISO_MALFORMED_DIRECTORY: directory '%s' has a malformed record at byte %u\n",
-                    path, (unsigned)pos);
+            dir->malformed = true;
+            fprintf(stderr, "ISO_MALFORMED_DIRECTORY: directory '%s' has a malformed record at byte %u%s\n",
+                    path, (unsigned)pos, joliet ? " of its long file names" : "");
             return false;
         }
         bool dot = r[32] == 1 && r[33] <= 1;
@@ -98,10 +107,9 @@ static bool iso_records(IsoDirectory *dir, const uint8_t *buf, NkIsoExtent exten
         bool same = named && iso_same_name(last, name);
         if (first && !same) { /* the split file before this record has no last section */
             iso_skip(&damaged, "ISO_MULTI_EXTENT", first_at);
-            iso_give_up(dir, m, "ISO_MULTI_EXTENT", joliet);
+            iso_give_up(dir, m, "ISO_MULTI_EXTENT");
             first = NULL;
         }
-        if (!same) given_up = false;
         if (dot) {
             NkIsoRockRidge unused = {0};
             if (!joliet && !iso_system_use(r, root_dot, true, &unused)) return false;
@@ -113,7 +121,7 @@ static bool iso_records(IsoDirectory *dir, const uint8_t *buf, NkIsoExtent exten
             continue;
         }
         memcpy(last, name, sizeof(last));
-        if (given_up) continue;
+        if (!first && iso_name_given_up(dir, name)) continue;
 
         NkIsoRockRidge rr = {0};
         NkIsoExtent part = {read_le32(r + 2), read_le32(r + 10)};
@@ -125,7 +133,7 @@ static bool iso_records(IsoDirectory *dir, const uint8_t *buf, NkIsoExtent exten
                                       (!m->rr_name || strcmp(m->info.name, rr.name)))))
                 damage = "ISO_MULTI_EXTENT";
         }
-        if (!first && !(damage && joliet)) {
+        if (!first) {
             m = iso_append(dir);
             if (!m) return nk_iso_refuse("ISO_NO_MEMORY");
             m->supplementary = joliet;
@@ -143,9 +151,8 @@ static bool iso_records(IsoDirectory *dir, const uint8_t *buf, NkIsoExtent exten
         }
         if (damage) {
             iso_skip(&damaged, damage, at);
-            if (first || !joliet) iso_give_up(dir, m, damage, joliet);
+            iso_give_up(dir, m, damage);
             first = NULL;
-            given_up = true;
             continue;
         }
         if (!first && more) {
@@ -158,7 +165,7 @@ static bool iso_records(IsoDirectory *dir, const uint8_t *buf, NkIsoExtent exten
     }
     if (first) {
         iso_skip(&damaged, "ISO_MULTI_EXTENT", first_at);
-        iso_give_up(dir, m, "ISO_MULTI_EXTENT", joliet);
+        iso_give_up(dir, m, "ISO_MULTI_EXTENT");
     }
     if (names.count)
         fprintf(stderr, "%s: disc folder '%s': long file names that can't be used: %u, the first at "
@@ -166,8 +173,9 @@ static bool iso_records(IsoDirectory *dir, const uint8_t *buf, NkIsoExtent exten
                 names.reason, path, names.count, (unsigned)names.at);
     if (damaged.count)
         fprintf(stderr, "%s: disc folder '%s': damaged entries in its %s names: %u, the first at byte "
-                "%u; they can't be opened, the rest can\n",
-                damaged.reason, path, joliet ? "long" : "plain", damaged.count, (unsigned)damaged.at);
+                "%u; %s\n",
+                damaged.reason, path, joliet ? "long" : "plain", damaged.count, (unsigned)damaged.at,
+                joliet ? "these long names aren't used" : "they can't be opened, the rest can");
     return true;
 }
 

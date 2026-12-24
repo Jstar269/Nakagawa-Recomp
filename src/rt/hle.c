@@ -3752,9 +3752,12 @@ static void io_cwd_release_thread(uint32_t thread_uid) {
 }
 
 /* PSP relative file-manager paths resolve against the calling thread's CWD. A path that starts
- * with a slash and names no device is on the CWD's device (PSPAutotests io/cwd: from ms0:,
- * sceIoChdir "/PSP/./GAME" goes to ms0:/PSP/GAME), so it never reaches another device's file of
- * that name (#5928). Without a CWD that names a device it is passed on as it is.
+ * with a slash and names no device is taken to be on the CWD's device, so it never reaches another
+ * device's file of that name (#5928). A PSP does that for sceIoChdir (PSPAutotests io/cwd: from
+ * ms0:, "/PSP/./GAME" goes to ms0:/PSP/GAME), but not for sceIoOpen and sceIoGetstat: with the CWD
+ * on ms0:, "/FOLDER/A.TXT" gave 0x80010002 on a PSP-3000 although the file exists (#5619), and
+ * here it is still found. With the CWD on the disc, and for every other call, it is unmeasured.
+ * Without a CWD that names a device the path is passed on as it is.
  * Device-qualified paths keep their explicit device and never pass through the
  * host filesystem before the existing contained VFS validates them. A resolved path
  * on a device the game unassigned is NO_SUCH_DEVICE (hle_io_assign_path_check). */

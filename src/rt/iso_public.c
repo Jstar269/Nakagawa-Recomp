@@ -451,6 +451,11 @@ static bool iso_same_file(const IsoMember *a, const IsoMember *b) {
            (!a->count || !memcmp(a->sections, b->sections, a->count * sizeof(NkIsoExtent)));
 }
 
+static void iso_plain_names_only(const char *reason, const char *path) {
+    fprintf(stderr, "%s: disc folder '%s': its list of long file names is damaged; its plain names are used\n",
+            reason, path);
+}
+
 /* Never pair directory records by position. Same-name directories can
  * have different sectors. Only a unique, identical file map establishes
  * an alternate spelling. Primary and NM names always remain searchable. */
@@ -458,6 +463,7 @@ static bool iso_merge_joliet(IsoDirectory *dir, IsoDirectory *extra) {
     size_t primary = dir->count;
     for (size_t i = 0; i < extra->count; i++) {
         IsoMember *j = &extra->members[i];
+        if (j->damage) continue;
         IsoMember *match = NULL;
         size_t same = 0;
         bool taken = false;
@@ -492,6 +498,18 @@ static bool iso_merge_joliet(IsoDirectory *dir, IsoDirectory *extra) {
     return true;
 }
 
+/* The long names of the folder at `path`. They only add to the plain list, so a damaged list of
+ * them is left out whole and the plain names stand (#5901). It still refuses a folder that only
+ * the long names have, and one that can't be read or held now: neither is damage. */
+static bool iso_load_long_names(IsoDirectory *extra, NkIsoExtent primary, NkIsoExtent joliet,
+                                const char *path) {
+    if (iso_load_tree(extra, joliet, true, path)) return true;
+    if (!extra->malformed || !primary.size) return false;
+    iso_dir_free(extra);
+    iso_plain_names_only("ISO_MALFORMED_DIRECTORY", path);
+    return true;
+}
+
 /* Make the folder at `path` the current one (s_folder), read from the disc or kept from an
  * earlier lookup. A folder that can't be read is not kept. */
 static bool iso_directory(const char *path, NkIsoExtent primary, NkIsoExtent joliet) {
@@ -504,7 +522,7 @@ static bool iso_directory(const char *path, NkIsoExtent primary, NkIsoExtent jol
     }
     IsoDirectory dir = {0}, extra = {0};
     bool ok = iso_load_tree(&dir, primary, false, path) &&
-              iso_load_tree(&extra, joliet, true, path) && iso_merge_joliet(&dir, &extra);
+              iso_load_long_names(&extra, primary, joliet, path) && iso_merge_joliet(&dir, &extra);
     iso_dir_free(&extra);
     if (!ok) {
         iso_dir_free(&dir);
@@ -514,6 +532,12 @@ static bool iso_directory(const char *path, NkIsoExtent primary, NkIsoExtent jol
     if (!reported && (joliet.size || s_susp_skip >= 0)) {
         fprintf(stderr, "ISO_EXTENSIONS: Experimental directory traversal (PPSSPP-derived, not PSP-measured)\n");
         reported = true;
+    }
+    /* Keep only what is in use, so that ISO_KEPT_ENTRIES bounds the memory too. */
+    IsoMember *fitted = dir.count ? realloc(dir.members, dir.count * sizeof(IsoMember)) : NULL;
+    if (fitted) {
+        dir.members = fitted;
+        dir.capacity = dir.count;
     }
     s_folder = iso_folder_place(dir.count);
     s_folder->dir = dir;
@@ -534,6 +558,8 @@ static IsoMember *iso_find_member(const char *name) {
     return alternate;
 }
 
+static bool iso_same_folder(NkIsoExtent a, NkIsoExtent b) { return a.size && b.size && a.lba == b.lba; }
+
 /* Resolve under ISO_LOCK, to a file, or with a NULL file to a folder's two extents, which are
  * not read here. Each descent consumes one component and keeps both child extents. */
 static bool iso_resolve(const char *path, IsoMember **file, NkIsoExtent folder[2]) {
@@ -543,7 +569,7 @@ static bool iso_resolve(const char *path, IsoMember **file, NkIsoExtent folder[2
     NkIsoExtent primary = {s_reader->root_lba, s_reader->root_size};
     NkIsoExtent joliet = s_joliet;
     char prefix[sizeof(s_folder->path)] = {0};
-    uint32_t ancestors[NK_ISO_MAX_DEPTH * 2];
+    NkIsoExtent above[NK_ISO_MAX_DEPTH][2]; /* the folders passed: plain and long names */
     size_t count = 0;
     unsigned depth = 0;
     while (part) {
@@ -565,19 +591,25 @@ static bool iso_resolve(const char *path, IsoMember **file, NkIsoExtent folder[2
             return true;
         }
         if (!found->info.is_dir) return false;
-        /* At most two live trees per consumed component. */
-        if (primary.size) ancestors[count++] = primary.lba;
-        if (joliet.size) ancestors[count++] = joliet.lba;
+        above[count][0] = primary;
+        above[count++][1] = joliet;
         primary = found->child;
         joliet = found->joliet_child;
-        for (size_t i = 0; i < count; i++) {
-            if ((primary.size && primary.lba == ancestors[i]) ||
-                (joliet.size && joliet.lba == ancestors[i]))
-                return nk_iso_refuse("ISO_DIRECTORY_CYCLE");
-        }
         size_t end = (size_t)(part - copy) + strlen(part);
         memcpy(prefix, path, end);
         prefix[end] = '\0';
+        /* A cycle in the plain folders refuses the folder. One in the long names costs those
+         * names (#5901); the kept entry forgets them, so that is said once. */
+        bool cycle = false;
+        for (size_t i = 0; i < count; i++) {
+            if (iso_same_folder(primary, above[i][0])) return nk_iso_refuse("ISO_DIRECTORY_CYCLE");
+            if (iso_same_folder(joliet, above[i][0]) || iso_same_folder(joliet, above[i][1])) cycle = true;
+        }
+        if (cycle) {
+            if (!primary.size) return nk_iso_refuse("ISO_DIRECTORY_CYCLE");
+            iso_plain_names_only("ISO_DIRECTORY_CYCLE", prefix);
+            joliet = found->joliet_child = (NkIsoExtent){0};
+        }
         part = next;
     }
     if (file) return false;

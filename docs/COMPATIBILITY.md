@@ -438,10 +438,12 @@ read by its plain names. Other type-2 descriptors can still coexist with Joliet.
 
 A long name that a path can't hold is dropped, never changed, and its file keeps its plain name
 (`ISO_RR_NAME`, `ISO_JOLIET_NAME`). A damaged entry whose record length is sound costs only its own
-file (`ISO_MULTI_EXTENT`, `ISO_EXTENT_RANGE`, `ISO_DIRECTORY_RANGE`). A record with a wrong length
-(`ISO_MALFORMED_DIRECTORY`) or damaged Rock Ridge data (`ISO_MALFORMED_SUSP`, `ISO_CE_*`) still
-refuses its whole folder. The launcher reads only the plain names, and still refuses a damaged entry
-in the folders it checks before a build.
+file (`ISO_MULTI_EXTENT`, `ISO_EXTENT_RANGE`, `ISO_DIRECTORY_RANGE`). A record with a wrong length in
+a folder's plain list (`ISO_MALFORMED_DIRECTORY`), plain folders that lead back to themselves
+(`ISO_DIRECTORY_CYCLE`) or damaged Rock Ridge data (`ISO_MALFORMED_SUSP`, `ISO_CE_*`) still refuse
+the whole folder. In a folder's Joliet list the first two cost only its long names: the log says
+so, and the plain names are used. The launcher reads only the plain names, and still refuses a
+damaged entry in the folders it checks before a build.
 
 Each directory record can use up to the smaller of the image size and 512 KiB for SUSP
 continuations. Each area counts for its length or one 2,048-byte sector, whichever is larger.
