@@ -3598,6 +3598,14 @@ class TestPlayerPackageRoute(unittest.TestCase):
             "9179a38d7fac856165c8f9d27c41b522e06be654480e8d0a644d038e55886f85",
         )
 
+    def assert_step_times(self, build_log: str) -> None:
+        """#4265: the log of one build says where its time went and what bound its jobs."""
+        self.assertRegex(build_log, r"(?m)^PACKAGE_BUILD_TIMES: analysis \S+ s, translation \S+ s, "
+                                    r"compile \S+ s, link \S+ s, copy \S+ s, storing objects \S+ s, "
+                                    r"checking \S+ s, total \S+ s; "
+                                    r".*fonts made.*; \d+ compile jobs \(limit: \w+\)$")
+        self.assertRegex(build_log, r"(?m)^PACKAGE_CHECK_TIME: \d+\.\d s to copy, check and install the package$")
+
     def _assert_linux_scripted_package_route(self) -> None:
         if not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
             self.skipTest("NOT_RUN: the Linux player route needs a Vulkan display (Xvfb works)")
@@ -3654,6 +3662,8 @@ class TestPlayerPackageRoute(unittest.TestCase):
         self.assertIn("wait_view actual=building_package result=PASS", played.stdout)
         self.assertIn("wait_package_status result=PASS", played.stdout)
         self.assertIn("Game process exited with code 0", played.stdout)
+        self.assert_step_times((user / "logs" / f"build_{DISC_ID}.log").read_text(
+            encoding="utf-8", errors="replace"))
         log = self.kept_run_log(user)
         self.assertIn(f"phase=guest_start mode=scheduler entry=0x{LOW_FIXED_ADDRESS_BASE:08x}", log)
         self.assertIn("phase=render_path presenter=vulkan", log)
@@ -3693,6 +3703,7 @@ class TestPlayerPackageRoute(unittest.TestCase):
         # The planner logs the job count it chose, and the player's progress stream
         # counted the compiled parts up to every planned part.
         self.assertRegex(build_log, r"PACKAGE_BUILD_JOBS: [1-8] \(")
+        self.assert_step_times(build_log)
         progress_line = re.search(r"^PACKAGE_BUILD_ROUTE progress=(.+)$", built.stdout, re.M)
         self.assertIsNotNone(progress_line, built.stdout[-4000:])
         events = [

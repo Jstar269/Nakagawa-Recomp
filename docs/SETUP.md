@@ -84,6 +84,8 @@ In short: 8 GB of RAM is the minimum and 16 GB is recommended. The details below
   the logical CPU count is one or unknown. An unknown CPU count gives one job even when memory is known.
   Set `NK_PACKAGE_JOBS` before starting the player to override those job limits. The planner clamps an integer
   override to 1–8. `nk_cli.py build-package` accepts the same speeds with `--build-speed`.
+  A finished build's log (`logs/build_<disc ID>.log`) says in its `PACKAGE_BUILD_TIMES` line how long each step took,
+  and which limit set the job count.
 - **Enhanced options page.** The shared Graphics preset and Play mode stay above six tabs: Picture, Motion, Sound,
   Controls, On-screen and Advanced. The same tabs appear on the library and each game's Enhanced options page. Each
   option is one row with all of its values. Up and Down move from row to row, Left and Right change the focused
