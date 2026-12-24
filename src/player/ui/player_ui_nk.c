@@ -2114,6 +2114,14 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
                        model.report_line_count, model.report_file_total, more);
                 fflush(stdout);
             }
+            /* The game the page names, on every new step of its report. */
+            static int reported_step = -1;
+            if ((int)model.report_step != reported_step) {
+                reported_step = (int)model.report_step;
+                printf("[PLAYER_UI_TEST] next_ui_report_game step=%d game=%s\n", reported_step,
+                       model.report_game ? model.report_game : "none");
+                fflush(stdout);
+            }
         }
 #endif
     }

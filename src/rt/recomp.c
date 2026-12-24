@@ -2951,6 +2951,9 @@ int sr_aot_return_boundary_end(CpuState *s) {
         if (result < 0 && s->flow_kind != SR_FLOW_FATAL) {
             s->flow_kind = SR_FLOW_FATAL;
             s->flow_target = target;
+            /* The continuation named and recorded this stop before its flow was raised. */
+            dispatch_note_pending_stop(
+                s, dispatch_semantic_boundary_name((SrGuestInterpResult)result));
             sr_flight_fatal(SR_FLIGHT_KIND_FATAL_DISPATCH, resume_pc - 8u, target, resume_pc);
         }
         return s->flow_kind == SR_FLOW_FATAL;

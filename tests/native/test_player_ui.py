@@ -9761,6 +9761,30 @@ class NativePlayerUiTests(unittest.TestCase):
             self.assertEqual(phases[-1], 2, stdout)
             self.assertIn("about.txt", names)
 
+    def test_problem_report_names_its_game_and_writes_that_games_report(self) -> None:
+        """#5913: the page names the game its report is about in every step, and Create writes
+        the report of that game, not one about no game."""
+        with tempfile.TemporaryDirectory(prefix="nk-report-test-") as tmp:
+            env = {**self.CLI_INSTALL_ROOT, "NK_UI_TEST_REPORT_DATA_ROOT": tmp}
+            run = self.next_ui_run(
+                "problem-report",
+                ("WAIT_REPORT=2|5|6,60000", "KEY_RETURN", "WAIT_REPORT=4|5|6,150000", "WAIT_MS=200"),
+                env_extra=env, library_titles=1, library_first_title_name="Synthetic Report Game")
+            stdout = run["stdout"]
+            assert isinstance(stdout, str)
+            steps, _ = self.problem_report_steps(stdout)
+            phases = [int(step["problem_report"]) for step in steps]
+            if 6 in phases:
+                self.skipTest("no Python interpreter on this host, so the page shows the command")
+            self.assertEqual(phases[-1], 4, stdout)
+            with zipfile.ZipFile(steps[-1]["path"]) as bundle:
+                about = bundle.read("about.txt").decode("utf-8").splitlines()
+            self.assertIn("Title name: Synthetic Report Game", about)
+        named = re.findall(r"^\[PLAYER_UI_TEST\] next_ui_report_game step=(\d) game=(.*?)\r?$",
+                           stdout, re.M)
+        self.assertEqual(named[-1], ("4", "Synthetic Report Game"), stdout)
+        self.assertEqual({game for _, game in named}, {"Synthetic Report Game"}, stdout)
+
     JAPANESE_FONT = ROOT / "assets" / "fonts" / "ui" / "noto-sans-jp" / "NotoSansJP-Regular.ttf"
 
     def library_fonts(self, title_name: str, eager: bool) -> list[dict[str, str]]:

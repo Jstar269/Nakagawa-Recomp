@@ -2935,7 +2935,17 @@ static void test_null_code_pointer_is_not_the_offset0_function(const char *self_
 #define HOSTRET_OUTER_RESUME (HOSTRET_OUTER_CALL_PC + 8u)   /* addiu v1, v1, 0x100 ; jr t1 ; nop */
 /* #5913: an interpreted caller of the stray body: jal HOSTRET_STRAY_ENTRY ; nop. */
 #define HOSTRET_STRAY_CALL_PC (HOSTRET_EXEC_START + 0x70u)
-#define HOSTRET_EXEC_END     (HOSTRET_EXEC_START + 0x80u)
+/* #5913: an interpreted caller of a native body with a frame: jal HOSTRET_FRAME_ENTRY ; nop.
+ * Its callee returns past the span or to code that stops: HOSTRET_FRAME_BAD (no instruction),
+ * HOSTRET_FRAME_NULL (jr zero ; nop) or HOSTRET_PAST_INTERP.
+ * HOSTRET_LOST_CALL_PC calls a native body that loses its call: jal HOSTRET_LOST_ENTRY ; nop. */
+#define HOSTRET_FRAME_ENTRY   0x00670050u
+#define HOSTRET_LOST_ENTRY    0x00670060u
+#define HOSTRET_FRAME_CALL_PC (HOSTRET_EXEC_START + 0x80u)
+#define HOSTRET_FRAME_BAD     (HOSTRET_EXEC_START + 0x90u)
+#define HOSTRET_FRAME_NULL    (HOSTRET_EXEC_START + 0xa0u)
+#define HOSTRET_LOST_CALL_PC  (HOSTRET_EXEC_START + 0xb0u)
+#define HOSTRET_EXEC_END      (HOSTRET_EXEC_START + 0xc0u)
 
 static void hostret_aot_body(CpuState *s) {
     s->r[2] = 0x11u;
@@ -2944,6 +2954,26 @@ static void hostret_aot_body(CpuState *s) {
 
 static void hostret_stray_body(CpuState *s) {
     SR_AOT_RETURN_CAPTURE(s, PROBE_RA);
+}
+
+/* A native caller with a stack frame, whose callee returns to an address that is no live call's
+ * resume. The frame is live again there, so the interpreted caller's boundary runs that address as
+ * the frame's continuation (sr_aot_return_boundary_end, unwinding 3), which stops. */
+static uint32_t hostret_frame_target;
+
+static void hostret_frame_body(CpuState *s) {
+    s->r[29] -= 0x10u;
+    s->r[31] = HOSTRET_RESUME;
+    if (sr_aot_return_boundary_begin(s, HOSTRET_RESUME, HOSTRET_CALL_PC, 1u)) return;
+    SR_AOT_RETURN_CAPTURE(s, hostret_frame_target);
+    if (sr_aot_return_boundary_end(s)) return;
+    s->r[3] += 1u;
+}
+
+/* A body that ends its caller's boundary: that end is AOT_RETURN_TRACKING_CORRUPT, whose fatal
+ * flow records no stop of its own. */
+static void hostret_lost_body(CpuState *s) {
+    (void)sr_aot_return_boundary_end(s);
 }
 
 /* A computed TAIL transfer out of a native body (emit_tail_transfer, resume form). */
@@ -3007,12 +3037,16 @@ static void hostret_setup(void) {
     own_synthetic_aot_word(HOSTRET_TAIL_ENTRY);
     own_synthetic_aot_word(HOSTRET_CALLER_ENTRY);
     own_synthetic_aot_word(HOSTRET_PAST_ENTRY);
+    own_synthetic_aot_word(HOSTRET_FRAME_ENTRY);
+    own_synthetic_aot_word(HOSTRET_LOST_ENTRY);
     own_synthetic_aot_word(PROBE_RA);
     sr_register(HOSTRET_AOT_ENTRY, hostret_aot_body);
     sr_register(HOSTRET_STRAY_ENTRY, hostret_stray_body);
     sr_register(HOSTRET_TAIL_ENTRY, hostret_tail_body);
     sr_register(HOSTRET_CALLER_ENTRY, hostret_caller_body);
     sr_register(HOSTRET_PAST_ENTRY, hostret_past_o_body);
+    sr_register(HOSTRET_FRAME_ENTRY, hostret_frame_body);
+    sr_register(HOSTRET_LOST_ENTRY, hostret_lost_body);
     sr_register(PROBE_RA, interp_handoff_body);
     MEM_W32(HOSTRET_INTERP, 0x24021234u);
     MEM_W32(HOSTRET_INTERP + 4u, 0x03e00008u);
@@ -3033,6 +3067,13 @@ static void hostret_setup(void) {
     MEM_W32(HOSTRET_OUTER_RESUME + 8u, 0x00000000u);
     MEM_W32(HOSTRET_STRAY_CALL_PC, 0x0c000000u | ((HOSTRET_STRAY_ENTRY >> 2) & 0x03ffffffu));
     MEM_W32(HOSTRET_STRAY_CALL_PC + 4u, 0x00000000u);
+    MEM_W32(HOSTRET_FRAME_CALL_PC, 0x0c000000u | ((HOSTRET_FRAME_ENTRY >> 2) & 0x03ffffffu));
+    MEM_W32(HOSTRET_FRAME_CALL_PC + 4u, 0x00000000u);
+    MEM_W32(HOSTRET_FRAME_BAD, 0xffffffffu);
+    MEM_W32(HOSTRET_FRAME_NULL, 0x00000008u);
+    MEM_W32(HOSTRET_FRAME_NULL + 4u, 0x00000000u);
+    MEM_W32(HOSTRET_LOST_CALL_PC, 0x0c000000u | ((HOSTRET_LOST_ENTRY >> 2) & 0x03ffffffu));
+    MEM_W32(HOSTRET_LOST_CALL_PC + 4u, 0x00000000u);
     CHECK(sr_exec_span_register(HOSTRET_EXEC_START, HOSTRET_EXEC_END),
           "host-return executable span registration failed");
 }
@@ -3113,6 +3154,53 @@ static void test_host_entries_return_through_the_host_return_address(const char 
               boot_event_file_names(event_path, "boundary=target-not-executable issue=308"),
           "a later stop was not recorded under its own name (result=%d stops=%d)", result,
           boot_event_file_stops(event_path));
+    remove(event_path);
+
+    /* A native caller with a frame: the bad return runs the frame's continuation, which stops and
+     * names the stop before the fatal flow goes on to the interpreted caller. That is one stop too. */
+    static const struct { uint32_t target, flow_target; const char *event; } frame_stops[] = {
+        { HOSTRET_EXEC_END + 0x100u, HOSTRET_EXEC_END + 0x100u,
+          "boundary=target-not-executable issue=308" },
+        { HOSTRET_FRAME_BAD, HOSTRET_FRAME_BAD, "boundary=unsupported-interpreter-form issue=308" },
+        { HOSTRET_FRAME_NULL, HOSTRET_FRAME_NULL, "boundary=null-code-pointer issue=" },
+        { HOSTRET_PAST_INTERP, HOSTRET_OUTER_RESUME,
+          "boundary=aot-return-target-mismatch issue=1034" },
+    };
+    for (size_t i = 0; i < sizeof frame_stops / sizeof frame_stops[0]; i++) {
+        hostret_frame_target = frame_stops[i].target;
+        set_boot_event_file(event_path);
+        s = hostret_state();
+        /* A live call around it all, where HOSTRET_PAST_INTERP returns to: past its own call. */
+        s.r[11] = HOSTRET_OUTER_RESUME;
+        CHECK(!sr_aot_return_boundary_begin(&s, HOSTRET_OUTER_RESUME, HOSTRET_OUTER_CALL_PC, 1u),
+              "the enclosing call did not begin");
+        result = dispatch_try(&s, HOSTRET_FRAME_CALL_PC);
+        CHECK(sr_aot_return_boundary_end(&s), "the enclosing call went on after a stop");
+        set_boot_event_file("");
+        CHECK(result == SR_GUEST_INTERP_FLOW_FATAL && s.flow_kind == SR_FLOW_FATAL &&
+                  s.flow_target == frame_stops[i].flow_target && s.r[3] == 0u &&
+                  sr_aot_return_boundary_top == NULL,
+              "a bad return into a live frame did not stop (target=0x%08x result=%d flow=%u "
+              "flow_target=0x%08x)",
+              hostret_frame_target, result, s.flow_kind, s.flow_target);
+        CHECK(boot_event_file_stops(event_path) == 1 &&
+                  boot_event_file_names(event_path, frame_stops[i].event),
+              "a bad return into a live frame recorded %d stops, not one with %s",
+              boot_event_file_stops(event_path), frame_stops[i].event);
+        sr_cpu_clear_flow(&s);
+        remove(event_path);
+    }
+    /* A later flow with another target, which nothing named, does not take the last name. */
+    set_boot_event_file(event_path);
+    s = hostret_state();
+    result = dispatch_try(&s, HOSTRET_LOST_CALL_PC);
+    set_boot_event_file("");
+    CHECK(result == SR_GUEST_INTERP_FLOW_FATAL && s.flow_target == HOSTRET_LOST_ENTRY &&
+              boot_event_file_stops(event_path) == 1 &&
+              boot_event_file_names(event_path, "boundary=invalid-control-flow issue=308"),
+          "a flow without a name was not recorded under its own (result=%d stops=%d)", result,
+          boot_event_file_stops(event_path));
+    sr_cpu_clear_flow(&s);
     remove(event_path);
 
     /* Interpreted body (an AOT gap at the entry): the same return, at the call boundary. */

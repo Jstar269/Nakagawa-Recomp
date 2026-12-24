@@ -27628,9 +27628,11 @@ static void test_last_stop_survives_a_library_sync(void) {
     assert(app->games[0].last_startup_stop[0] == '\0');
     assert(strcmp(app->games[1].last_startup_stop, "PGD_SETUP_UNAVAILABLE") == 0);
 
-    /* The disc check fills in the hash of a file that had none. */
+    /* The disc check fills in the hash of a file that had none. Until then the file decides, so
+       the translation still does not take the reason. */
     app->games[1].content_sha1[0] = '\0';
     player_app_sync_library(app);
+    assert(app->games[0].last_startup_stop[0] == '\0');
     assert(app->games[1].content_sha1[0] != '\0');
     assert(strcmp(app->games[1].last_startup_stop, "PGD_SETUP_UNAVAILABLE") == 0);
     /* The same image from another folder is still that game. */
