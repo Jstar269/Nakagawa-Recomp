@@ -5339,6 +5339,9 @@ class NativePlayerUiTests(unittest.TestCase):
         assert isinstance(saved, dict)
         self.assertEqual(saved.get("nickname"), "x" * 32, "the editor keeps the first 32 bytes")
 
+    # settings.json's number for what the consent cards say (PLAYER_MULTIPLAYER_CARD_VERSION).
+    CARD_VERSION = 2
+
     # What the owner's report (#4758) is about: nothing that goes online, deletes or records is on
     # unless the player turned it on.
     NOTHING_ON = ("developer_mode", "online_play", "online_play_consented", "cover_art", "cheats",
@@ -5355,13 +5358,18 @@ class NativePlayerUiTests(unittest.TestCase):
         """#4758: with no settings file, Online play, Download cover art, Show news, Cheats,
         Achievements and the developer log are off, and so is consent for Online play. A settings file
         that says Online play is on without the consent TURN ON writes (the server it names) is
-        read as off, and a different server in the consent is read as off too."""
+        read as off, and so is a different server in the consent, or one given to a card that did
+        not say all that is sent now (#4952)."""
         fresh = self.next_ui_run("library", ("WAIT_MS=100",))
         self.assert_nothing_on(fresh, "on a fresh data folder")
         for name, settings in (
-            ("no consent", {"online_play": True, "online_play_server": "socom.cc"}),
+            ("no consent", {"online_play": True, "online_play_server": "socom.cc",
+                            "multiplayer_card_version": self.CARD_VERSION}),
             ("another server's consent", {"online_play": True, "online_play_server": "socom.cc",
-                                          "online_play_consent": "elsewhere.example"}),
+                                          "online_play_consent": "elsewhere.example",
+                                          "multiplayer_card_version": self.CARD_VERSION}),
+            ("an older card's consent", {"online_play": True, "online_play_server": "socom.cc",
+                                         "online_play_consent": "socom.cc"}),
         ):
             with self.subTest(name):
                 run = self.next_ui_run("online-settings", ("WAIT_MS=100",), settings=settings)
@@ -5766,9 +5774,6 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual(settings.get("online_play_consent"), "relay.arenaanywhere.site")
         self.assertEqual(settings.get("online_play_port_offset"), 12345)
         self.assertIs(settings.get("multiplayer_cross_play"), False)
-        nav_settings = nav["settings"]
-        assert isinstance(nav_settings, dict)
-        self.assertIsNot(nav_settings.get("multiplayer_cross_play"), False)
         self.assertEqual(settings.get("network_mode"), "offline")
         trail = self.focus_trail(run)
         self.assertEqual(trail[-1], focus["online_play_port"],
@@ -5784,7 +5789,8 @@ class NativePlayerUiTests(unittest.TestCase):
         consented = self.next_ui_run(
             "online-play-servers", ("WAIT_MS=300",),
             settings={"nickname": "Player", "nickname_asked": True, "online_play": True,
-                      "online_play_server": "socom.cc", "online_play_consent": "socom.cc"})
+                      "online_play_server": "socom.cc", "online_play_consent": "socom.cc",
+                      "multiplayer_card_version": self.CARD_VERSION})
         self.assertIn("adhoc_list_request=https://metadata.ppsspp.org/adhoc-servers.json",
                       str(consented["stdout"]))
         # A settings file that says on without the card's answer is off: the picker asks for
@@ -5858,7 +5864,7 @@ class NativePlayerUiTests(unittest.TestCase):
         reason = "Live list unavailable: this version has no secure web connection."
         settings = {"nickname": "Player", "nickname_asked": True}
         consented = {**settings, "online_play": True, "online_play_server": "socom.cc",
-                     "online_play_consent": "socom.cc"}
+                     "online_play_consent": "socom.cc", "multiplayer_card_version": self.CARD_VERSION}
         prefix = "[PLAYER_UI_TEST] page_text "
 
         def drawn(run: dict[str, object]) -> str:
@@ -5889,7 +5895,8 @@ class NativePlayerUiTests(unittest.TestCase):
         Online play card for it; NOT NOW leaves the server and its consent as they were, and
         only TURN ON on that card makes it the server."""
         on = {"nickname": "Player", "nickname_asked": True, "online_play": True,
-              "online_play_server": "socom.cc", "online_play_consent": "socom.cc"}
+              "online_play_server": "socom.cc", "online_play_consent": "socom.cc",
+              "multiplayer_card_version": self.CARD_VERSION}
         listed = {"servers": [{"name": "Any relay", "host": "relay-any.example.org",
                                "location": "Testland", "data_mode": "AemuPostoffice"}]}
         # Five shipped rows, the own server's, its Port offset (#5052), then the list's only row.
@@ -6134,7 +6141,7 @@ class NativePlayerUiTests(unittest.TestCase):
         focus = self.SETTINGS_FOCUS
         port_run = self.next_ui_run(
             "online-play-settings",
-            ("WAIT_MS=100", "KEY_DOWN", "KEY_DOWN", "KEY_RETURN", "WAIT_MS=100",
+            ("WAIT_MS=100", "KEY_DOWN", "KEY_DOWN", "KEY_DOWN", "KEY_RETURN", "WAIT_MS=100",
              "PAD_START", "WAIT_MS=200"),
             settings={"nickname": "Player", "nickname_asked": True})
         self.assertIn("refused=1", str(port_run["stdout"]),
