@@ -3544,16 +3544,117 @@ class ObjectCacheTests(unittest.TestCase):
             self.assertEqual(destination.read_bytes(), b"\x01" * 100)
             self.assertFalse(cache.fetch(format(8, "064x"), destination))
 
+            stored_size = cache.path_for(keys[0]).stat().st_size
             unrelated = root / keys[1][:2] / "notes.txt"
             unrelated.write_text("kept", encoding="utf-8")
             # keys[0] was just used, so the oldest unused object goes first.
-            self.assertEqual(cache.prune(200), 1)
+            self.assertEqual(cache.prune(2 * stored_size), 1)
             self.assertFalse(cache.path_for(keys[1]).exists())
             self.assertTrue(cache.path_for(keys[0]).exists())
-            self.assertEqual(cache.size(), 200)
+            self.assertEqual(cache.size(), 2 * stored_size)
             self.assertEqual(cache.clear(), 2)
             self.assertEqual(cache.entries(), [])
             self.assertEqual(unrelated.read_text(encoding="utf-8"), "kept")
+
+    def test_a_damaged_object_is_removed_and_never_handed_out(self) -> None:
+        """#5702: a file with the right name and wrong bytes, such as a power cut leaves."""
+        with tempfile.TemporaryDirectory() as scratch:
+            cache = package_cache.ObjectCache(Path(scratch) / "objects")
+            source = Path(scratch) / "a.o"
+            source.write_bytes(b"object bytes" * 100)
+            key = format(1, "064x")
+            cached = cache.path_for(key)
+            destination = Path(scratch) / "build" / "a.o"
+            self.assertTrue(cache.store(key, source))
+            whole = cached.read_bytes()
+            header = whole[:-len(source.read_bytes())]
+            for name, damage in {
+                "zeros": bytes(len(whole)),
+                "zeros after the digest": header + bytes(len(whole) - len(header)),
+                "cut": whole[:-1],
+                "cut in the digest": whole[:20],
+                "only the digest": header,
+                "a digest of nothing": header.replace(
+                    package_cache.sha256_bytes(source.read_bytes()).encode("ascii"),
+                    package_cache.sha256_bytes(b"").encode("ascii")),
+                "empty": b"",
+                "no digest": source.read_bytes(),
+                "one bit": whole[:-1] + bytes([whole[-1] ^ 1]),
+            }.items():
+                with self.subTest(name):
+                    cached.write_bytes(damage)
+                    before = cache.damaged
+                    self.assertFalse(cache.fetch(key, destination))
+                    self.assertEqual(cache.damaged, before + 1)
+                    self.assertFalse(destination.exists())
+                    self.assertFalse(cached.exists())
+                    self.assertFalse(cache.fetch(key, destination))
+                    self.assertEqual(cache.damaged, before + 1, "a missing object is not damaged")
+                    self.assertTrue(cache.store(key, source))
+                    self.assertTrue(cache.fetch(key, destination))
+                    self.assertEqual(destination.read_bytes(), source.read_bytes())
+                    destination.unlink()
+
+            # Another build has the damaged file open, which Windows does not let go of: it is a
+            # miss all the same, and the new object takes its place.
+            cached.write_bytes(b"")
+            with mock.patch.object(Path, "unlink", side_effect=PermissionError(13, "in use")):
+                self.assertFalse(cache.fetch(key, destination))
+            self.assertTrue(cache.store(key, source))
+            self.assertTrue(cache.fetch(key, destination))
+
+    def test_an_object_is_on_the_disk_before_it_has_its_name(self) -> None:
+        with tempfile.TemporaryDirectory() as scratch:
+            cache = package_cache.ObjectCache(Path(scratch) / "objects")
+            source = Path(scratch) / "a.o"
+            source.write_bytes(b"object bytes")
+            key = format(1, "064x")
+            steps = []
+            fsync, replace = os.fsync, os.replace
+
+            def flushed(descriptor: int) -> None:
+                steps.append(("flush", os.fstat(descriptor).st_size))
+                fsync(descriptor)
+
+            def renamed(old: Any, new: Any) -> None:
+                steps.append(("rename", Path(old).stat().st_size))
+                replace(old, new)
+
+            with mock.patch.object(package_cache.os, "fsync", flushed), \
+                    mock.patch.object(package_cache.os, "replace", renamed):
+                self.assertTrue(cache.store(key, source))
+            size = cache.path_for(key).stat().st_size
+            self.assertEqual(steps, [("flush", size), ("rename", size)])
+
+            # A write that fails leaves no part of an object behind, and the build goes on.
+            other = format(2, "064x")
+            with mock.patch.object(package_cache.os, "fsync", side_effect=OSError(28, "disk full")):
+                self.assertFalse(cache.store(other, source))
+            self.assertEqual([path.name for path in cache.root.rglob("*") if path.is_file()],
+                             [cache.path_for(key).name])
+
+    def test_objects_of_older_versions_are_not_used_and_are_removed(self) -> None:
+        with tempfile.TemporaryDirectory() as scratch:
+            cache = package_cache.ObjectCache(Path(scratch) / "objects")
+            source = Path(scratch) / "a.o"
+            source.write_bytes(b"object bytes")
+            old_key, key = format(1, "064x"), format(2, "064x")
+            old = cache.path_for(old_key).with_suffix(".o")
+            old.parent.mkdir(parents=True)
+            old.write_bytes(b"an object without a digest")
+            unrelated = old.with_name("notes.o")
+            unrelated.write_bytes(b"kept")
+            self.assertTrue(cache.store(key, source))
+
+            self.assertFalse(cache.fetch(old_key, Path(scratch) / "b.o"))
+            self.assertEqual(cache.entries(), [cache.path_for(key)])
+            self.assertEqual(cache.size(), old.stat().st_size + cache.path_for(key).stat().st_size)
+            self.assertEqual(cache.prune(10**9), 1)
+            self.assertFalse(old.exists())
+            self.assertTrue(cache.path_for(key).exists())
+            old.write_bytes(b"an object without a digest")
+            self.assertEqual(cache.clear(), 2)
+            self.assertEqual(unrelated.read_bytes(), b"kept")
 
     def test_limit_and_root(self) -> None:
         self.assertEqual(package_cache.object_cache_limit({}), package_cache.DEFAULT_OBJECT_CACHE_MAX_BYTES)

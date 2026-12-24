@@ -604,6 +604,7 @@ class CompiledObjectReuse:
         self.key_workers = max(1, key_workers if key_workers is not None else self.jobs)
         self.keys: dict[Path, str] = {}
         self.reused: list[Path] = []
+        self.damaged = 0
         self._identities: dict[str, str | None] = {}
 
     @classmethod
@@ -696,8 +697,11 @@ class CompiledObjectReuse:
                 continue
             path = _object_path(command.output, self.cwd)
             self.keys[path] = key
-            if self.cache_for(command).fetch(key, path):
+            cache = self.cache_for(command)
+            damaged_before = cache.damaged
+            if cache.fetch(key, path):
                 self.reused.append(path)
+            self.damaged += cache.damaged - damaged_before
         return list(self.reused)
 
     def library_report(self) -> list[str]:
@@ -821,6 +825,9 @@ def _run_compile_phase(
         )
         reused = set(reuse.fetch())
         print(f"OBJECT_CACHE: reused {len(reused)} of {len(objects)} objects", flush=True)
+        if reuse.damaged:
+            print(f"OBJECT_CACHE: replacing {reuse.damaged} damaged "
+                  f"object{'' if reuse.damaged == 1 else 's'}", flush=True)
         for line in reuse.library_report():
             print(line, flush=True)
         objects = [path for path in objects if path not in reused]

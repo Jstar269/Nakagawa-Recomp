@@ -481,6 +481,12 @@ diagnostics. The runtime
 therefore compiles once and serves every game, and a rebuild of an unchanged game
 compiles nothing.
 
+Each cached file (`<key>.nko`) starts with the SHA-256 of its object and is written to
+the disk before it gets its name. An object that does not match its digest is removed
+and compiled again, and the build log says how many there were. The `.o` files that
+older versions kept in the same folders have no digest: they are never used, and the
+first build that finishes compiling removes them (#5702).
+
 * `<user data>/cache/objects/` holds runtime and game objects.
   `NK_OBJECT_CACHE_MAX_BYTES` bounds it (default 2 GiB, least recently used first).
   `NK_OBJECT_CACHE_DIR=0` turns reuse off for one build.

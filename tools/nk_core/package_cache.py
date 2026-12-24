@@ -2394,7 +2394,14 @@ OBJECT_CACHE_LIMIT_ENV = "NK_OBJECT_CACHE_MAX_BYTES"
 DEFAULT_OBJECT_CACHE_MAX_BYTES = 2 * 1024**3
 OBJECT_CACHE_KEY_EPOCH = "nakagawa-object-cache-v2"
 _OBJECT_CACHE_SHARD_RE = re.compile(r"[0-9a-f]{2}")
-_OBJECT_CACHE_ENTRY_RE = re.compile(r"[0-9a-f]{64}\.o")
+# A cached file is this line, then the object. The digest is the SHA-256 of the object's bytes;
+# in the same file, the two are renamed into place, and removed, together.
+_OBJECT_CACHE_HEADER = b"nakagawa-cached-object-1 %s\n"
+_OBJECT_CACHE_HEADER_BYTES = len(_OBJECT_CACHE_HEADER % (b"0" * 64))
+_OBJECT_CACHE_ENTRY_RE = re.compile(r"[0-9a-f]{64}\.nko")
+# The bare objects that older versions kept in the same folders. Without a digest they are
+# never used; the next prune removes them.
+_OLD_OBJECT_CACHE_ENTRY_RE = re.compile(r"[0-9a-f]{64}\.o")
 _BUILD_DIR_PLACEHOLDER = "<BUILD_DIR>"
 # Options whose value is the next argument.
 _SEPARATE_VALUE_OPTIONS = frozenset(
@@ -2548,54 +2555,74 @@ def object_cache_key(
 
 
 class ObjectCache:
-    """Objects stored as ``<root>/<key[:2]>/<key>.o``; reads and writes never fail a build."""
+    """Objects stored as ``<root>/<key[:2]>/<key>.nko``; reads and writes never fail a build."""
 
     def __init__(self, root: Path | str):
         self.root = Path(root)
+        self.damaged = 0  # cached objects that fetch found damaged
 
     def path_for(self, key: str) -> Path:
         if not _is_cache_digest(key):
             raise PackageCacheError("object cache key must be a SHA-256 digest")
-        return self.root / key[:2] / f"{key}.o"
+        return self.root / key[:2] / f"{key}.nko"
 
     def fetch(self, key: str, destination: Path | str) -> bool:
-        """Copy a cached object to ``destination``; False when there is none."""
+        """Copy a cached object to ``destination``; False when there is none to use.
+
+        A damaged one is removed, so that the compile replaces it. Another build may have
+        replaced it in the meantime; removing that one costs one more compile.
+        """
         cached = self.path_for(key)
-        if cached.is_symlink() or not cached.is_file():
+        try:
+            if cached.is_symlink() or not cached.is_file():
+                return False
+            stored = cached.read_bytes()
+        except OSError:
+            return False
+        data = memoryview(stored)[_OBJECT_CACHE_HEADER_BYTES:]
+        header = _OBJECT_CACHE_HEADER % sha256_bytes(data).encode("ascii")
+        if not data or stored[:_OBJECT_CACHE_HEADER_BYTES] != header:
+            self.damaged += 1
+            try:
+                cached.unlink()
+            except OSError:
+                pass  # In use or gone; store replaces it.
             return False
         destination = Path(destination)
         temporary = destination.with_name(destination.name + ".nkcache-tmp")
         try:
             destination.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(cached, temporary)
+            temporary.write_bytes(data)
             os.replace(temporary, destination)
-            os.utime(cached)  # the most recently used survive pruning
         except OSError:
             temporary.unlink(missing_ok=True)
             return False
+        try:
+            os.utime(cached)  # the most recently used survive pruning
+        except OSError:
+            pass
         return True
 
     def store(self, key: str, source: Path | str) -> bool:
-        """Copy a freshly compiled object into the cache."""
+        """Copy a freshly compiled object into the cache, on the disk before it has its name."""
         cached = self.path_for(key)
         source = Path(source)
-        if source.is_symlink() or not source.is_file() or source.stat().st_size == 0:
-            return False
-        temporary: str | None = None
         try:
-            cached.parent.mkdir(parents=True, exist_ok=True)
-            handle, temporary = tempfile.mkstemp(prefix=".store-", suffix=".tmp", dir=cached.parent)
-            os.close(handle)
-            shutil.copyfile(source, temporary)
-            os.replace(temporary, cached)
+            if source.is_symlink() or not source.is_file():
+                return False
+            data = source.read_bytes()
+            if not data:
+                return False
+            _atomic_write(cached, _OBJECT_CACHE_HEADER % sha256_bytes(data).encode("ascii") + data)
         except OSError:
-            if temporary is not None:
-                Path(temporary).unlink(missing_ok=True)
             return False
         return True
 
     def entries(self) -> list[Path]:
         """Every object the cache wrote; nothing else under the root is ever touched."""
+        return self._files(_OBJECT_CACHE_ENTRY_RE)
+
+    def _files(self, *names: re.Pattern[str]) -> list[Path]:
         if self.root.is_symlink() or not self.root.is_dir():
             return []
         found: list[Path] = []
@@ -2604,7 +2631,7 @@ class ObjectCache:
                 continue
             for entry in shard.iterdir():
                 if (
-                    _OBJECT_CACHE_ENTRY_RE.fullmatch(entry.name)
+                    any(name.fullmatch(entry.name) for name in names)
                     and entry.name.startswith(shard.name)
                     and entry.is_file()
                     and not entry.is_symlink()
@@ -2614,7 +2641,7 @@ class ObjectCache:
 
     def size(self) -> int:
         total = 0
-        for entry in self.entries():
+        for entry in self._files(_OBJECT_CACHE_ENTRY_RE, _OLD_OBJECT_CACHE_ENTRY_RE):
             try:
                 total += entry.stat().st_size
             except OSError:
@@ -2622,7 +2649,11 @@ class ObjectCache:
         return total
 
     def prune(self, max_bytes: int) -> int:
-        """Keep the most recently used objects that fit the byte budget; return removals."""
+        """Keep the most recently used objects that fit the byte budget; return removals.
+
+        Objects without a digest, from older versions, all go.
+        """
+        removed = self._remove(self._files(_OLD_OBJECT_CACHE_ENTRY_RE))
         sized: list[tuple[int, int, Path]] = []
         for entry in self.entries():
             try:
@@ -2632,7 +2663,6 @@ class ObjectCache:
             sized.append((stat.st_mtime_ns, stat.st_size, entry))
         sized.sort(key=lambda item: item[0], reverse=True)
         kept = 0
-        removed = 0
         for _mtime, size, entry in sized:
             if kept + size <= max_bytes:
                 kept += size
@@ -2646,8 +2676,12 @@ class ObjectCache:
 
     def clear(self) -> int:
         """Remove every cached object; return how many."""
+        return self._remove(self._files(_OBJECT_CACHE_ENTRY_RE, _OLD_OBJECT_CACHE_ENTRY_RE))
+
+    @staticmethod
+    def _remove(entries: Iterable[Path]) -> int:
         removed = 0
-        for entry in self.entries():
+        for entry in entries:
             try:
                 entry.unlink()
                 removed += 1

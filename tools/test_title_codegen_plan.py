@@ -2390,6 +2390,46 @@ class CompileObjectReuseTests(unittest.TestCase):
         self.assertEqual(returncode, 0, log)
         self.assertIn("OBJECT_CACHE: reused 0 of 2 objects", log)
 
+    def test_a_damaged_cached_object_costs_one_compile(self) -> None:
+        """#5702: the build that meets it compiles it again, and the next one reuses it."""
+        library = "nk_lib_0123456789abcdef"
+        (self.root / f"{library}.c").write_text("int l(void) { return 7; }\n", encoding="utf-8")
+        libraries = package_cache.ObjectCache(self.root / "libraries")
+
+        def compile(build: str) -> str:
+            returncode, log = self.compile(build, extra=f"{library}.o", library_cache=libraries)
+            self.assertEqual(returncode, 0, log)
+            for name in ("a.o", "b.o", f"{library}.o"):
+                self.assertEqual((self.root / build / name).read_bytes(),
+                                 (self.root / "one" / name).read_bytes(), name)
+            return log
+
+        self.assertNotIn("damaged", compile("one"))
+
+        def zeros(path: Path) -> None:
+            path.write_bytes(bytes(path.stat().st_size))
+
+        def cut(path: Path) -> None:
+            path.write_bytes(path.read_bytes()[:-1])
+
+        def empty(path: Path) -> None:
+            path.write_bytes(b"")
+
+        for damage in (zeros, cut, empty):
+            with self.subTest(damage.__name__):
+                damage(self.cache.entries()[0])
+                log = compile(damage.__name__)
+                self.assertIn("OBJECT_CACHE: reused 2 of 3 objects", log)
+                self.assertIn("OBJECT_CACHE: replacing 1 damaged object\n", log)
+                self.assertIn("OBJECT_CACHE: stored 1 objects", log)
+                log = compile(f"{damage.__name__}-next")
+                self.assertIn("OBJECT_CACHE: reused 3 of 3 objects", log)
+                self.assertNotIn("damaged", log)
+
+        zeros(self.cache.entries()[0])
+        zeros(libraries.entries()[0])
+        self.assertIn("OBJECT_CACHE: replacing 2 damaged objects\n", compile("both"))
+
     def test_keys_are_taken_concurrently_when_make_runs_one_job(self) -> None:
         # A key only preprocesses, so a build that memory limits to one Make job still
         # keys its objects on several CPUs: each key here waits for the other one.
