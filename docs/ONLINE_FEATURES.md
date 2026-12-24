@@ -407,10 +407,11 @@ Status: opt-in implementation ([#1139](https://github.com/Jstar269/nakagawa-reco
 off by default (`online_play: false` in `settings.json`, `SR_ADHOC_ENABLED=0` in runtime). It is on only while
 `online_play_consent` names the server in `online_play_server`, which only the card's **TURN ON** writes; a file
 that says on without it is read as off. So is one whose `online_play_consent_card` is missing or below the card's
-version, because that answer was to a card that named less: the Online play page then opens the card again. With Online play and [Local play](#local-play) both off,
-zero host sockets open; lone-console `sceNetAdhocctl` follows PSP measurements and strictly online
-ad hoc imports stay named refusals (`0x80010086`). With Online play off and Local play on, those imports run,
-but only to the home-network room Local play's card names.
+version, because that answer was to a card that named less: the Online play page then opens the card again.
+`online_play_ask_again` keeps that question in the file until the card was shown once. With Online play and
+[Local play](#local-play) both off, zero host sockets open; lone-console `sceNetAdhocctl` follows PSP measurements and
+strictly online ad hoc imports stay named refusals (`0x80010086`). With Online play off and Local play on, those
+imports run, but only to the home-network room Local play's card names.
 
 A separate switch, **Online play** (**Settings > Online and developer > Online play**), lets games use
 the PSP's ad hoc multiplayer over the internet. It lets games reach other
@@ -540,9 +541,10 @@ holds no ID and says only that the program is Nakagawa.
 - **Where it is.** The relay client adds it as it makes the login packet, and takes it off the names of the players
   the server reports. The game, the settings and the saves keep the plain name. Local play never sends it.
 - **Limits.** A name with its mark has at most 32 bytes, the longest nickname the player takes, so a longer name goes
-  without. `nk_relay_name_has_mark` says whether a name from a status list carries it; the name has to come decoded
-  and untrimmed. Another program's name that ends in two spaces counts too, and a status list names only players who
-  are in a group.
+  without. Such a name of 31 or 32 bytes that itself ends in two spaces reads as marked, so another Nakagawa shows it
+  without them. `nk_relay_name_has_mark` says whether a name from a status list carries it; the name has to come
+  decoded and untrimmed. Another program's name that ends in two spaces counts too, and a status list names only
+  players who are in a group.
 - **What the servers do with a name**, read in their public source. PPSSPP's server (`Core/HLE/proAdhocServer.cpp` at
   `3bc60270`, GPL-2.0-or-later) and aemu's (`pspnet_adhocctl_server` at `b658b84a`, GPL-3.0-or-later) keep the whole
   field, send it on in CONNECT, and write the text up to its first zero byte to `status.xml`, escaping only XML
@@ -552,7 +554,9 @@ holds no ID and says only that the program is Nakagawa.
   the mark.
 - **What other players see.** PPSSPP and the aemu plugin hand a game the name as the server sent it, so the two
   spaces are in it. Both find a player by the exact name (`sceNetAdhocctlGetAddrByName`), so a game that sends its own
-  nickname in its messages and looks that up would not find a marked player from there.
+  nickname in its messages and looks that up would not find a marked player from there. Nakagawa takes the mark off
+  only in a game started by a player and built with a runtime that have it (`SR_ADHOC_NAME_MARK=1`). A package built
+  before that keeps the spaces, as PPSSPP does.
 - **Not verified:** a login to a real server, the status list it then shows, and a match with PPSSPP or a PSP. What a
   host really runs can differ from its public source.
 

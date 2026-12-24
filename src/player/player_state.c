@@ -2608,13 +2608,17 @@ NkResult player_app_load_settings(PlayerApp *app, const char *file_path) {
             app->settings.online_play_consent[0] = '\0';
         }
         /* An answer to an older card (a file with no version is from before 2) did not agree to
-           what the card says now, so Online play reads as off until it is answered again. */
+           what the card says now, so Online play reads as off until it is answered again. The
+           question stays in the file until the card was shown (online_play_ask_again). */
         int64_t card = 0;
+        bool ask_again = false;
+        (void)nk_json_get_bool(nk_json_obj_get(root, "online_play_ask_again"), &ask_again);
         if (!nk_json_get_int64(nk_json_obj_get(root, "online_play_consent_card"), &card) ||
             card < PLAYER_ONLINE_PLAY_CARD) {
-            app->online_play_ask_again = player_app_online_play_consented(&app->settings);
+            if (player_app_online_play_consented(&app->settings)) ask_again = true;
             app->settings.online_play_consent[0] = '\0';
         }
+        app->online_play_ask_again = ask_again && !player_app_online_play_consented(&app->settings);
         if (app->settings.online_play && !player_app_online_play_consented(&app->settings)) {
             app->settings.online_play = false;
             app->settings.online_play_consent[0] = '\0';
@@ -2955,6 +2959,7 @@ NkResult player_app_save_settings(const PlayerApp *app, const char *file_path) {
     player_settings_write_string(f, "online_play_server", app->settings.online_play_server);
     player_settings_write_string(f, "online_play_consent", app->settings.online_play_consent);
     fprintf(f, "  \"online_play_consent_card\": %d,\n", PLAYER_ONLINE_PLAY_CARD);
+    fprintf(f, "  \"online_play_ask_again\": %s,\n", app->online_play_ask_again ? "true" : "false");
     fprintf(f, "  \"online_play_port_offset\": %u,\n",
             (unsigned)app->settings.online_play_port_offset);
     fprintf(f, "  \"local_play\": %s,\n", app->settings.local_play ? "true" : "false");
@@ -5299,7 +5304,6 @@ void player_app_set_online_play(PlayerApp *app, bool on) {
 
 bool player_app_online_play_ask_again(PlayerApp *app) {
     if (!app || !app->online_play_ask_again) return false;
-    app->online_play_ask_again = false;
     return player_app_open_online_play_card(app, app->settings.online_play_server);
 }
 
@@ -5321,6 +5325,10 @@ bool player_app_open_online_play_card(PlayerApp *app, const char *server) {
     app->local_play_card_address[0] = '\0';
     player_dev_log_add(app, "settings", "online play consent card opened for %s", server);
     player_app_set_view(app, VIEW_ONLINE_PLAY_CARD);
+    if (app->online_play_ask_again) {   /* asked now: not again in a later session */
+        app->online_play_ask_again = false;
+        maybe_persist_settings(app);
+    }
     return true;
 }
 

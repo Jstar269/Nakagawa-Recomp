@@ -5384,11 +5384,15 @@ class NativePlayerUiTests(unittest.TestCase):
                 self.assertEqual({frame["online_play"] for frame in frames}, {"0"})
                 self.assertEqual({frame["online_play_consented"] for frame in frames}, {"0"})
         # #5842: the card says more now, so the page opens it again after an answer to an older one.
-        for card, view in ((None, "online_play_card"), (2, "online_play_settings")):
-            with self.subTest(card=card):
+        # A question that earlier sessions saved unasked (online_play_ask_again) opens it too.
+        off = {"online_play": False, "online_play_consent": ""}
+        for card, extra, view in ((None, {}, "online_play_card"), (2, {}, "online_play_settings"),
+                                  (2, {**off, "online_play_ask_again": True}, "online_play_card"),
+                                  (2, {**off, "online_play_ask_again": False}, "online_play_settings")):
+            with self.subTest(card=card, extra=extra):
                 older = {"nickname": "Player", "nickname_asked": True, "online_play": True,
                          "online_play_server": "socom.cc", "online_play_consent": "socom.cc",
-                         **({} if card is None else {"online_play_consent_card": card})}
+                         **({} if card is None else {"online_play_consent_card": card}), **extra}
                 run = self.next_ui_run("online-play-settings", ("WAIT_MS=100",), settings=older)
                 self.assertEqual(self.screens(run)[-1][0], view, run["stdout"])
 

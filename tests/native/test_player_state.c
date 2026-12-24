@@ -38225,15 +38225,16 @@ int main(int argc, char **argv) {
         assert(s_app2->settings.online_play_port_offset == NK_RELAY_PORT_OFFSET);
         /* A server the player agreed to on an older card, which did not name the mark on the name
            (#5842): off until the card is answered again. Its page opens the card once. */
-        for (int newer = 0; newer <= 1; ++newer) {
-            write_text_file(test_settings_path, newer
-                            ? "{\"schema_version\": 2, \"online_play\": true, "
-                              "\"online_play_server\": \"relay.example.org\", "
-                              "\"online_play_consent_card\": 2, "
-                              "\"online_play_consent\": \"relay.example.org\"}"
-                            : "{\"schema_version\": 2, \"online_play\": true, "
-                              "\"online_play_server\": \"relay.example.org\", "
-                              "\"online_play_consent\": \"relay.example.org\"}");
+        static const char *const card_versions[] = {"", "\"online_play_consent_card\": 1, ",
+                                                    "\"online_play_consent_card\": 2, "};
+        for (size_t version = 0u; version < 3u; ++version) {
+            const int newer = version == 2u;
+            char older_file[256];
+            snprintf(older_file, sizeof(older_file),
+                     "{\"schema_version\": 2, \"online_play\": true, "
+                     "\"online_play_server\": \"relay.example.org\", %s"
+                     "\"online_play_consent\": \"relay.example.org\"}", card_versions[version]);
+            write_text_file(test_settings_path, older_file);
             NkRuntimeConfig launch;
             memset(&launch, 0, sizeof(launch));
             player_app_init(s_app2);
@@ -38253,6 +38254,34 @@ int main(int argc, char **argv) {
             player_app_init(s_app2);
             assert(player_app_load_settings(s_app2, test_settings_path) == NK_OK);
             assert(s_app2->settings.online_play && !player_app_online_play_ask_again(s_app2));
+        }
+        /* The question outlives sessions that never visit the page: each one saves on closing.
+           Showing the card answers it for good, also when the player then closes the program;
+           so does the card for another server. */
+        for (int other_server = 0; other_server <= 1; ++other_server) {
+            write_text_file(test_settings_path,
+                            "{\"schema_version\": 2, \"online_play\": true, "
+                            "\"online_play_server\": \"relay.example.org\", "
+                            "\"online_play_consent\": \"relay.example.org\"}");
+            for (int session = 0; session < 3; ++session) {
+                player_app_init(s_app2);
+                assert(player_app_load_settings(s_app2, test_settings_path) == NK_OK);
+                assert(!s_app2->settings.online_play);
+                assert(s_app2->settings.online_play_consent[0] == '\0');
+                assert(player_app_save_settings(s_app2, test_settings_path) == NK_OK);
+            }
+            player_app_init(s_app2);
+            assert(player_app_load_settings(s_app2, test_settings_path) == NK_OK);
+            if (other_server) {
+                assert(!player_app_open_online_play_card(s_app2, "not a host"));  /* no card shown */
+                assert(player_app_open_online_play_card(s_app2, "socom.cc"));
+            } else {
+                assert(player_app_online_play_ask_again(s_app2));
+            }
+            assert(s_app2->active_view == VIEW_ONLINE_PLAY_CARD);
+            player_app_init(s_app2);
+            assert(player_app_load_settings(s_app2, test_settings_path) == NK_OK);
+            assert(!s_app2->settings.online_play && !player_app_online_play_ask_again(s_app2));
         }
         /* Turning it off while a game runs makes the file the runtime watches
            (SR_ADHOC_OFF_FILE), so the running game's connection ends. */
