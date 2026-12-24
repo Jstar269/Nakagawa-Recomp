@@ -2276,6 +2276,7 @@ static uint32_t h_LoadExec(CpuState *s) {
                     current_module->uid);
             return HLE_KERNEL_ERROR_NOT_IMPLEMENTED;
         }
+        const uint32_t current_uid = current_module->uid;
         if (current_module->module_stop != 0u) {
             if (sr_lookup(current_module->module_stop) == NULL)
                 return SCE_KERNEL_ERROR_CAN_NOT_STOP;
@@ -2285,15 +2286,18 @@ static uint32_t h_LoadExec(CpuState *s) {
             uint32_t stop_rc = module_stop_thread_invoke(s, current_module,
                                                          MODULE_STOP_THREAD_DEFAULT, 0u, 0u,
                                                          &stop_status, &stop_running);
+            /* Other threads ran meanwhile, and a module that unloads moves the records behind
+             * it. The record itself stays: a stopping module cannot be unloaded. */
+            current_module = find_loaded_module(current_uid);
             if (stop_rc != 0u) {
-                if (!stop_running) current_module->state = MODULE_STATE_STARTED;
+                if (!stop_running && current_module) current_module->state = MODULE_STATE_STARTED;
                 return stop_rc;
             }
-            current_module->state = MODULE_STATE_STOPPED;
+            if (current_module) current_module->state = MODULE_STATE_STOPPED;
         } else {
             fprintf(stderr, "LOAD_EXEC_CURRENT_MODULE_NO_STOP_SYNTHETIC: uid=0x%x "
                             "has no module_stop entry; continuing replacement\n",
-                    current_module->uid);
+                    current_uid);
             current_module->state = MODULE_STATE_STOPPED;
         }
     }

@@ -3345,6 +3345,76 @@ static void test_runtime_placed_upper_case_libfont(void) {
     remove(libfont_path);
 }
 
+/* sceKernelLoadExec from a loaded module runs its module_stop first, and other threads run
+ * meanwhile. A module that unloads then moves the records behind it, so the call has to find its
+ * caller's record again (#5656).
+ * MUTANT: keep the record pointer across module_stop -- the caller stays STOPPING, and the module
+ *   behind it reads as stopped although it never started. */
+#define LOADEXEC_CALLER_BASE 0x09300000u
+static uint32_t s_loadexec_early_uid, s_loadexec_early_rc;
+static int s_loadexec_returned;
+
+static void loadexec_caller_stop(CpuState *s) {
+    s->r[4] = s_loadexec_early_uid;
+    s_loadexec_early_rc = sr_syscall(s, 0x2e0911aau);   /* sceKernelUnloadModule */
+    s->r[2] = 0u;
+}
+
+static void loadexec_caller_run(CpuState *s) {
+    s->r[4] = RT_PATH_ADDR;
+    s->r[5] = 0u;
+    s->r[31] = LOADEXEC_CALLER_BASE + RT_QUERY;
+    (void)sr_syscall(s, NID_SCE_KERNEL_LOAD_EXEC);
+    s_loadexec_returned = 1;
+}
+
+static void test_loadexec_finds_its_module_again(const char *alpha_guest) {
+    extern void sr_hle_test_partition_reset(void);
+    const uint32_t loaded_end = s_fixture_loaded_end;
+    SrLoadExecRequest request;
+    sr_hle_test_module_reset();
+    s_fixture_loaded_end = 0x08a00000u;   /* a main image in user RAM, as a game's is */
+    sr_hle_test_partition_reset();
+    sr_module_code_reset();
+    sr_module_code_register(&s_rt_alpha_code);
+    hle_test_setenv("SR_REAL_MODULE_START", "1");
+    s_loadexec_early_uid = sr_hle_test_register_module("nk_early.prx", 0u, 0u);
+    const uint32_t caller = sr_hle_test_register_module(
+        "nk_caller.prx", LOADEXEC_CALLER_BASE + RT_START, LOADEXEC_CALLER_BASE + RT_STOP);
+    const uint32_t later = sr_hle_test_register_module("nk_later.prx", 0u, 0u);
+    sr_test_register_guest_fn(LOADEXEC_CALLER_BASE + RT_START, rt_fixed_start);
+    sr_test_register_guest_fn(LOADEXEC_CALLER_BASE + RT_STOP, loadexec_caller_stop);
+    sr_test_register_guest_fn(LOADEXEC_CALLER_BASE + RT_QUERY, loadexec_caller_run);
+    expect(sr_hle_test_set_module_image(caller, LOADEXEC_CALLER_BASE,
+                                        LOADEXEC_CALLER_BASE + RT_MEM_SPAN, 0u) &&
+               rt_lifecycle(sr_hle_test_start_module, caller, 0u, 0u, 0u) == caller,
+           "LoadExec caller: the module that will call it starts");
+
+    s_loadexec_returned = 0;
+    s_loadexec_early_rc = UINT32_MAX;
+    title_hle_write_cstr(RT_PATH_ADDR, alpha_guest);
+    memset(s_cpu, 0, sizeof(*s_cpu));
+    sched_run(LOADEXEC_CALLER_BASE + RT_QUERY, 0u, 0u);
+    memset(&request, 0, sizeof(request));
+    expect(sr_hle_loadexec_take(&request) && !s_loadexec_returned && s_loadexec_early_rc == 0u,
+           "LoadExec caller: the request is queued after module_stop unloaded an earlier module");
+    sr_hle_loadexec_release(&request);
+    expect(sched_reset_for_loadexec(), "LoadExec caller: the scheduler retires the old threads");
+    expect(rt_lifecycle(sr_hle_test_stop_module, caller, 0u, 0u, 0u) ==
+               SCE_KERNEL_ERROR_ALREADY_STOPPED,
+           "LoadExec caller: the calling module is stopped");
+    expect(rt_lifecycle(sr_hle_test_stop_module, later, 0u, 0u, 0u) ==
+               SCE_KERNEL_ERROR_NOT_STARTED,
+           "LoadExec caller: the module recorded behind it keeps its own state");
+
+    hle_test_setenv("SR_REAL_MODULE_START", NULL);
+    sr_test_guest_fn_reset();
+    s_fixture_loaded_end = loaded_end;
+    sr_hle_test_module_reset();
+    sr_hle_test_partition_reset();
+    sr_module_code_reset();
+}
+
 static TCB *fixture_thread(uint32_t uid, int state, int priority);
 static int write_runtime_module_bytes(const char *path, const uint8_t *bytes, size_t size) {
     FILE *f = fopen(path, "wb");
@@ -4179,6 +4249,10 @@ static void test_runtime_placed_modules(void) {
     }
 
     test_runtime_placed_hle_shadow(alpha_guest, alpha_path);
+    expect(write_runtime_module_prx(alpha_path, 1u) &&
+               runtime_module_identity(alpha_path, &s_rt_alpha_code),
+           "LoadExec caller: the declared program is written");
+    test_loadexec_finds_its_module_again(alpha_guest);
     test_runtime_placed_start_thread_parameter(alpha_guest, alpha_path);
     test_runtime_placed_guest_owned_library();
     test_runtime_placed_guest_owned_mpeg();
