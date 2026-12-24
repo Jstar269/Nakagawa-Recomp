@@ -950,8 +950,9 @@ tab scrolls inside the list, with a thin thumb at the list's right edge, and the
 larger text size the panel narrows so that the six tabs stay whole, and a page taller than the window scrolls as a
 whole, as every page does. On the title page, PLAY MODE cycles through LIBRARY DEFAULT, AUTHENTIC, ENHANCED
 and, for games with a usable package, ACE. It sits beside PLAY when Ace is available and in the ENHANCEMENTS
-card otherwise. Its button always names the mode: with no room beside PLAY it starts a new row, and a label wider than the row
-leaves out "(library default)", then "Play mode".
+card otherwise. Its button always names the mode. Where the longest label has no room beside PLAY, the button has a row of its own in
+every mode, so it stays under the pointer as its mode changes; a label wider than the row leaves out "(library
+default)", then "Play mode".
 It uses `PRIMARY` while Enhanced or Ace is in effect and never takes the default focus.
 The card also holds ENHANCED OPTIONS, which opens the same tabs for that game alone, and, while Ace is in effect,
 Ace's 60 FPS switch in the same row (it wraps to the next line when the row is too narrow, and Left and Right still

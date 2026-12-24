@@ -12943,9 +12943,9 @@ class NativePlayerUiTests(unittest.TestCase):
         the focused Play mode button whole above the prompt bar, and Up still reaches the
         card's buttons. Stepping on through Ace removes the offer, and back at the library's
         Authentic the Fonts card is back with Play mode still whole: below PLAY's row since
-        PLAY first (#4890), so Down reaches it."""
+        PLAY first (#4890), so Down reaches it. At 150 % text Play mode has the row under PLAY
+        (#5917): Down reaches it from PLAY, and Up passes PLAY on the way to the card."""
         play = ("WAIT_MS=300", "KEY_RETURN", "WAIT_MS=800", "GAME_EXIT=0", "WAIT_MS=400")
-        to_authentic = ("KEY_RIGHT", "WAIT_MS=200", "KEY_RETURN", "WAIT_MS=600")
         offer = {str(0x2011), str(0x2012)}  # PLAYER_UI_ID_TITLE_TURN_ON_ACE / _ACE_NOT_NOW
         with tempfile.TemporaryDirectory(prefix=".ace-offer-mode-", dir=ROOT) as tmp:
             for width, height, size, through_ace in ((1280, 720, 100, False),
@@ -12953,6 +12953,9 @@ class NativePlayerUiTests(unittest.TestCase):
                                                      (960, 540, 150, True)):
                 label = f"{width}x{height} {size}% through_ace={through_ace}"
                 with self.subTest(label):
+                    under = size == 150
+                    to_authentic = ("KEY_DOWN" if under else "KEY_RIGHT", "WAIT_MS=200",
+                                    "KEY_RETURN", "WAIT_MS=600")
                     steps = to_authentic + (("KEY_RETURN", "WAIT_MS=300") * 3 if through_ace
                                             else ())
                     common = dict(width=width, height=height, post_build_ready=True,
@@ -12972,7 +12975,7 @@ class NativePlayerUiTests(unittest.TestCase):
                     self.assert_focus_ring_clear_of_prompt_bar(shot, label)
                     # Down may first take the action row's wrapped line at 150 % text.
                     move = (("KEY_DOWN", "WAIT_MS=300") * 3 if through_ace
-                            else ("KEY_UP", "WAIT_MS=300"))
+                            else ("KEY_UP", "WAIT_MS=300") * (2 if under else 1))
                     moved = self.next_ui_run("ready", play + steps + move,
                                              **common)  # type: ignore[arg-type]
                     trail = self.focus_trail(moved)

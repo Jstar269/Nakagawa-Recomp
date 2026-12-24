@@ -14,6 +14,7 @@
 #include "nk_ui_draw.h"
 #endif
 
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -673,11 +674,18 @@ bool player_ui_title_offer_seen(const NkUi *ui, const NkUiDrawList *list, bool w
     return drawn;
 }
 
-/* The play mode's button always names the mode in effect. Where the whole label does not fit
-   beside the buttons before it, it starts a row of its own (nk_ui_flow_item). Where it is wider
-   than a row, it leaves out that the mode is the library's default, then the words "Play mode". */
+/* How wide the play mode's button can get, in any mode: what decides its row. */
+static float title_mode_widest(NkUi *ui, uint32_t flags) {
+    return fmaxf(nk_ui_button_width(ui, NK_UI_STR(ADAPTER_TITLE_MODE_LIBRARY_AUTHENTIC), flags),
+                 nk_ui_button_width(ui, NK_UI_STR(ADAPTER_TITLE_MODE_LIBRARY_ENHANCED), flags));
+}
+
+/* The play mode's button always names the mode in effect. Where the longest of its labels does
+   not fit beside the buttons before it, it starts a row of its own, whichever mode is on, so a
+   press that changes the mode leaves it under the pointer. A label wider than a row leaves out
+   that the mode is the library's default, then the words "Play mode". */
 static bool title_mode_button(NkUi *ui, NkUiFlowRow *flow, const PlayerUiTitle *title,
-                              uint32_t size) {
+                              uint32_t size, NkUiId up) {
     const char *label = safe_text(title->ace_label, NK_UI_STR(TITLE_PLAY_MODE));
     const char *mode = safe_text(title->play_badge, NK_UI_STR(ADAPTER_MODE_AUTHENTIC));
     char named[96];
@@ -690,8 +698,13 @@ static bool title_mode_button(NkUi *ui, NkUiFlowRow *flow, const PlayerUiTitle *
         label = named;
         if (nk_ui_button_width(ui, label, flags) > flow->width) label = mode;
     }
-    nk_ui_flow_item(ui, flow, nk_ui_button_width(ui, label, flags));
-    return nk_ui_button(ui, PLAYER_UI_ID_TITLE_ACE, label, flags);
+    {
+        const float drawn = nk_ui_button_width(ui, label, flags);
+        const float widest = fmaxf(drawn, title_mode_widest(ui, flags));
+        nk_ui_flow_item(ui, flow, widest);
+        flow->used -= widest - drawn; /* the next button follows the label drawn */
+    }
+    return nk_ui_button_between(ui, PLAYER_UI_ID_TITLE_ACE, label, flags, up, 0u);
 }
 
 PlayerUiAction player_ui_screen_title(NkUi *ui,
@@ -987,18 +1000,32 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                     uint32_t save_flags = NK_UI_BUTTON_LARGE |
                         (title->save_folder_enabled ? 0u : NK_UI_BUTTON_DISABLED);
                     /* An empty label means there is no action on this host. */
-                    if (!stop_in_stall_card &&
-                        (title->primary_action_label == NULL || title->primary_action_label[0])) {
+                    const bool has_primary = !stop_in_stall_card &&
+                        (title->primary_action_label == NULL || title->primary_action_label[0]);
+                    const bool has_mode = title->ace_shown && model->mode_by_play;
+                    /* Play mode on a row of its own under the first button: a wide button's
+                       middle is far from its neighbours', so by position Up and Down would pass
+                       it by. They are named instead. */
+                    const bool mode_under = has_primary && has_mode &&
+                        nk_ui_button_width(ui, primary, primary_flags) + row.gap +
+                                title_mode_widest(ui, NK_UI_BUTTON_LARGE) > flow.width;
+                    uint32_t mode_row = 0u;
+                    if (has_primary) {
                         nk_ui_flow_item(ui, &flow, nk_ui_button_width(ui, primary, primary_flags));
-                        if (nk_ui_button(ui, PLAYER_UI_ID_TITLE_PRIMARY, primary, primary_flags)) {
+                        if (nk_ui_button_between(ui, PLAYER_UI_ID_TITLE_PRIMARY, primary,
+                                                 primary_flags, 0u,
+                                                 mode_under ? PLAYER_UI_ID_TITLE_ACE : 0u)) {
                             result = action(PLAYER_UI_ACTION_PRIMARY, model->title_index,
                                             title->primary_action);
                         }
                     }
-                    if (title->ace_shown && model->mode_by_play &&
-                        title_mode_button(ui, &flow, title, NK_UI_BUTTON_LARGE)) {
-                        result = action(PLAYER_UI_ACTION_CYCLE_PLAY_MODE, model->title_index,
-                                        PLAYER_UI_PRIMARY_NONE);
+                    if (has_mode) {
+                        if (title_mode_button(ui, &flow, title, NK_UI_BUTTON_LARGE,
+                                              mode_under ? PLAYER_UI_ID_TITLE_PRIMARY : 0u)) {
+                            result = action(PLAYER_UI_ACTION_CYCLE_PLAY_MODE, model->title_index,
+                                            PLAYER_UI_PRIMARY_NONE);
+                        }
+                        mode_row = flow.rows;
                     }
                     /* An older Nakagawa built the package: PLAY stays first,
                        and the package card says why Rebuild appears. */
@@ -1042,7 +1069,10 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                     }
                     /* Saves (#1883): back up, restore, add a save, open the folder. */
                     nk_ui_flow_item(ui, &flow, nk_ui_button_width(ui, NK_UI_STR(TITLE_SAVES), save_flags));
-                    if (nk_ui_button(ui, PLAYER_UI_ID_TITLE_SAVES, NK_UI_STR(TITLE_SAVES), save_flags)) {
+                    if (nk_ui_button_between(ui, PLAYER_UI_ID_TITLE_SAVES, NK_UI_STR(TITLE_SAVES),
+                                             save_flags,
+                                             mode_under && flow.rows == mode_row + 1u
+                                                 ? PLAYER_UI_ID_TITLE_ACE : 0u, 0u)) {
                         result = action(PLAYER_UI_ACTION_OPEN_SAVES, model->title_index,
                                         PLAYER_UI_PRIMARY_NONE);
                     }
@@ -1328,7 +1358,7 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                     row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(), NK_UI_SPACE_3);
                     if (nk_ui_flow_begin(ui, &buttons, TITLE_ID_ACE_ROW, &row, inner)) {
                         if (title->ace_shown && !model->mode_by_play &&
-                            title_mode_button(ui, &buttons, title, 0u)) {
+                            title_mode_button(ui, &buttons, title, 0u, 0u)) {
                             result = action(PLAYER_UI_ACTION_CYCLE_PLAY_MODE, model->title_index,
                                             PLAYER_UI_PRIMARY_NONE);
                         }
