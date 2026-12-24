@@ -1214,6 +1214,22 @@ int sched_is_intr_context(void) {
     return s_cur < 0;
 }
 
+/* A guest handler that a PSP runs in an interrupt, called from a thread's own import (a GE signal
+ * handler, hle_route.c): between the two calls it is an interrupt episode like the scheduler's own.
+ * No thread switch and no other interrupt comes before the handler returns. The caller makes the
+ * switch the handler owes (sched_preempt) once its own state allows one. */
+SrSchedHandlerFrame sched_interrupt_handler_enter(void) {
+    const SrSchedHandlerFrame frame = { s_cur, s_servicing_interrupts };
+    s_cur = -1;
+    s_servicing_interrupts = 1;
+    return frame;
+}
+
+void sched_interrupt_handler_leave(SrSchedHandlerFrame frame) {
+    s_cur = frame.cur;
+    s_servicing_interrupts = frame.servicing;
+}
+
 uint32_t sched_suspend_dispatch(void) {
     if (!s_interrupts_enabled) return 0x80020066u; /* SCE_KERNEL_ERROR_CPUDI */
     uint32_t previous = s_dispatch_enabled ? 1u : 0u;
@@ -1542,7 +1558,15 @@ int sr_vblank_subintr(uint32_t no, uint32_t *handler, uint32_t *arg);
  * paced idle loop resets it every iteration and can never approach it. */
 #define SCHED_IDLE_NO_PROGRESS_LIMIT 64
 
+/* A guest VBLANK handler may ready a thread, so while one is enabled an idle run with no other wake
+ * source goes on, for this many guest VBLANKs on which a handler ran and no thread became ready
+ * (#5926). Then the run ends under the same name as without a handler: a handler that wakes nobody
+ * must not turn a deadlock into an endless wait. The count is of guest VBLANKs, never of host time.
+ * The bound is this runtime's, not the PSP's, where such a program would wait for ever. */
+#define SCHED_IDLE_HANDLER_VBLANK_LIMIT SCHED_IDLE_NO_PROGRESS_LIMIT
+
 static uint64_t s_vbl_count = 0;     /* vblanks delivered so far */
+static uint32_t s_vbl_handler_count; /* ...of them, those on which a guest VBLANK handler ran */
 /* Guest-time stamp of the most recent delivered VBLANK. Retained separately from
  * the scheduled source edge for diagnostics and the interrupt-masked scope rule. */
 static uint64_t s_vbl_last_us = 0;
@@ -2662,6 +2686,7 @@ static void deliver_vblank(void) {
     int save_cur = s_cur; s_cur = -1;    /* interrupt context: SR_YIELD must not switch */
     uint32_t interrupt_fatal_target = 0u;
     int interrupt_fatal = 0;
+    int handler_ran = 0;
     /* Every registered and enabled VBLANK sub-interrupt handler runs on this VBLANK, in
      * sub-interrupt number order whatever order they were registered in: handlers registered
      * on 3, 0, 2 and 1 run as 0, 1, 2, 3 on every VBLANK, each with its own (no, arg)
@@ -2672,6 +2697,7 @@ static void deliver_vblank(void) {
         int sub = sr_vblank_subintr(no, &h, &arg);
         if (sub < 0) break;
         if (sub == 0) continue;
+        handler_ran = 1;
 #if defined(__3DS__) || defined(SR_HLE_THREAD_SELFTEST)
         sched_scanout_invalidate();
 #endif
@@ -2708,6 +2734,7 @@ static void deliver_vblank(void) {
             fflush(stderr);
         }
     }
+    if (handler_ran) s_vbl_handler_count++;
     /* The VBLANK callback hook. sr_vblank_dispatch_registered() is a deliberate no-op (the
      * vblank interrupt dispatches no callbacks); its return-boundary scope stays so that a
      * future hook running guest code is bounded the same way as the handlers above. */
@@ -3060,8 +3087,19 @@ typedef struct {
                               * VBLANK_WAIT_OBJ, or on CTRL_WAIT_OBJ, which the sample
                               * taken at each VBLANK wakes (sr_ctrl_sample) */
     int vblank_can_wake;     /* ...and the source can still fire AND be serviced */
+    int handler_can_wake;    /* a thread waits and an enabled guest VBLANK handler will still run:
+                              * it may ready the thread (sched_run bounds how long it may take) */
     int unwakeable;          /* nothing the runtime can do will ready anyone */
 } SchedIdleState;
+
+/* A guest VBLANK handler is registered and enabled. */
+static int sched_vblank_handler_enabled(void) {
+    uint32_t handler = 0u, arg = 0u;
+    int sub;
+    for (uint32_t no = 0u; (sub = sr_vblank_subintr(no, &handler, &arg)) >= 0; no++)
+        if (sub > 0) return 1;
+    return 0;
+}
 
 static SchedIdleState sched_classify_idle(void) {
     SchedIdleState st;
@@ -3086,7 +3124,11 @@ static SchedIdleState sched_classify_idle(void) {
     /* Object identity alone is not a licence to keep spinning: the source has to
      * still be able to fire and to be serviced. */
     st.vblank_can_wake = st.waiting_on_vblank && vblank_event_producible();
-    st.unwakeable = (st.soonest == SCHED_WAIT_FOREVER) && !st.vblank_can_wake;
+    /* A handler that stopped the run wakes nobody any more. */
+    st.handler_can_wake = any_waiting && vblank_event_producible() &&
+                          s_cpu->flow_kind != SR_FLOW_FATAL && sched_vblank_handler_enabled();
+    st.unwakeable = (st.soonest == SCHED_WAIT_FOREVER) && !st.vblank_can_wake &&
+                    !st.handler_can_wake;
     return st;
 }
 
@@ -6932,6 +6974,7 @@ int sched_run(uint32_t entry, uint32_t arglen, uint32_t argp) {
     /* Idle no-progress accounting; see the guard in the idle path below. */
     uint64_t idle_vbl_mark = s_vbl_count;
     int idle_no_progress = 0;
+    uint32_t handler_vbl_mark = s_vbl_handler_count;   /* when a thread last ran, or had a deadline */
     if (sr_perf_enabled) sr_perf_sched_state(SR_PERF_SCHED_IDLE, 0u);
     for (;;) {
         if (s_guest_reset_requested) break;
@@ -6962,7 +7005,17 @@ int sched_run(uint32_t entry, uint32_t arglen, uint32_t argp) {
             const SchedIdleState idle = sched_classify_idle();
             const uint64_t soonest = idle.soonest;
 
-            if (idle.unwakeable) {
+            /* Only a guest VBLANK handler can still ready a thread (#5926). */
+            const int handler_only = soonest == SCHED_WAIT_FOREVER && !idle.vblank_can_wake;
+            if (!handler_only) handler_vbl_mark = s_vbl_handler_count;
+            const uint32_t handler_vblanks = s_vbl_handler_count - handler_vbl_mark;
+
+            if (idle.unwakeable ||
+                (handler_only && handler_vblanks >= SCHED_IDLE_HANDLER_VBLANK_LIMIT)) {
+                char handler_note[80] = "";
+                if (handler_vblanks)
+                    snprintf(handler_note, sizeof(handler_note),
+                             " (a VBLANK handler ran on %u VBLANKs and woke none)", handler_vblanks);
                 /* Nothing the runtime can still wake: name how the run ends (#3382), then
                  * the thread table. Only a deadlock ends it as a failure. */
                 const SchedEndState end = sched_classify_end();
@@ -6971,7 +7024,8 @@ int sched_run(uint32_t entry, uint32_t arglen, uint32_t argp) {
                                     "is left to run\n");
                 else if (end.kind == SCHED_END_THREADS_ASLEEP)
                     fprintf(stderr, "GUEST_THREADS_ASLEEP: %d guest thread(s) sleep and nothing "
-                                    "left can wake one; nothing is left to run\n", end.asleep);
+                                    "left can wake one%s; nothing is left to run\n",
+                            end.asleep, handler_note);
                 else if (idle.waiting_on_vblank)
                     fprintf(stderr, "GUEST_DEADLOCK: %d guest thread(s) wait and nothing the "
                                     "runtime runs can wake one (a wait on VBLANK, whose source "
@@ -6981,8 +7035,8 @@ int sched_run(uint32_t entry, uint32_t arglen, uint32_t argp) {
                             s_vbl_next_us == UINT64_MAX ? "saturated" : "live");
                 else
                     fprintf(stderr, "GUEST_DEADLOCK: %d guest thread(s) wait and nothing the "
-                                    "runtime runs can wake one; the run stops here (#3382)\n",
-                            end.waiting);
+                                    "runtime runs can wake one%s; the run stops here (#3382)\n",
+                            end.waiting, handler_note);
                 sched_dump_threads();
                 if (s_t111_on && s_t111_n) sr_t111_dump();
                 if (end.kind == SCHED_END_DEADLOCK) {
@@ -7015,6 +7069,9 @@ int sched_run(uint32_t entry, uint32_t arglen, uint32_t argp) {
                 idle_no_progress = 0;
             }
 
+            /* The next pass steps the clock to the next VBLANK (sched_idle_wait) on every clock. */
+            if (handler_only) continue;
+
             if (!s_pace_on) {                     /* turbo: jump the clock over the wait */
                 if (soonest == SCHED_WAIT_FOREVER && idle.vblank_can_wake) {
                     sched_turbo_advance_to_vblank();
@@ -7039,6 +7096,7 @@ int sched_run(uint32_t entry, uint32_t arglen, uint32_t argp) {
         } else {
             idle_no_progress = 0;
             idle_vbl_mark = s_vbl_count;
+            handler_vbl_mark = s_vbl_handler_count;
         }
         /* The idle path above can deliver the VBLANK that latches a pause request
          * (the pause script, a presenter request) and ready that edge's waiter in

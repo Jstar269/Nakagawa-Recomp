@@ -4100,6 +4100,14 @@ static void ge_finish_deliver_waiting(void) {
 static void ge_timing_service_due(void) {
     ge_finish_deliver_masked(s_cpu);
     while (s_ge_timing_drawing) {
+        /* Nothing more completes once a finish callback stopped the run; left drawing, the lists
+         * would stay due for ever. */
+        if (s_cpu->flow_kind == SR_FLOW_FATAL) {
+            fprintf(stderr, "GE_TIMING: %u drawing lists not completed: a finish callback or "
+                            "handler stopped the run\n", s_ge_timing_drawing);
+            s_ge_timing_drawing = 0;
+            return;
+        }
         uint64_t now = sched_vtime_us();
         int best = -1;
         for (int i = 0; i < GE_LIST_MAX; i++) {

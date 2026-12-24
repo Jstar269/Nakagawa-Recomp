@@ -48232,6 +48232,7 @@ static void gsh_sig_fn(CpuState *cpu) {
     case 8: (void)gsw_call(NID_SCE_GE_LIST_DEQUEUE, 0x35000000u, 0u, 0u, 0u); break;
     case 9: (void)gsw_call(NID_SCE_GE_SET_CALLBACK, GSH_CB_NULL, 0u, 0u, 0u); break;
     case 10: (void)gsw_call(NID_SCE_GE_UNSET_CALLBACK, 15u, 0u, 0u, 0u); break;
+    case 11: (void)gsw_call(0xaa73c935u, 0u, 0u, 0u, 0u); break;   /* sceKernelExitThread */
     default: break;
     }
     s_gsh_mark_out = gsw_call(NID_SCE_GE_GET_CMD, 0xcdu, 0u, 0u, 0u);
@@ -48401,9 +48402,9 @@ static void test_ge_signal_handler_dispatch(void) {
     static const char *const apis[] = {
         "", "sceGeListEnQueue", "sceGeListEnQueueHead", "sceGeListUpdateStallAddr", "sceGeListSync",
         "sceGeDrawSync", "sceGeBreak", "sceGeContinue", "sceGeListDeQueue", "sceGeSetCallback",
-        "sceGeUnsetCallback",
+        "sceGeUnsetCallback", "sceKernelExitThread",
     };
-    for (int mode = 1; mode <= 10; mode++) {
+    for (int mode = 1; mode <= 11; mode++) {
         gsh_reset_counts();
         gsh_write_list(GSH_LIST, 2u);
         gsh_write_list(GSH_LIST2, 2u);
@@ -48443,6 +48444,180 @@ static void test_ge_signal_handler_dispatch(void) {
 
     (void)gsw_call(NID_SCE_GE_UNSET_CALLBACK, s_gsh_cbid, 0u, 0u, 0u);
     sr_hle_test_set_compiled_sdk_version(0u);
+    sr_hle_test_ge_lists_reset();
+    sr_test_guest_fn_reset();
+}
+
+/* #5926: a signal handler that readies a stronger thread. The handler runs to its end first, as in
+ * the GE interrupt of a PSP (uofw f7b06231 src/kd/interruptman/start.S, reference only,
+ * UNMEASURED), and the thread runs right after it, with the list table fit for its own list calls.
+ * Before, the thread ran inside the handler's wakeup call, and its first list call stopped the run.
+ * MUTANT: drop sched_interrupt_handler_enter -- 'W' comes between 'S' and 's', and the run stops.
+ * MUTANT: drop ge_signal_take_switch's sched_preempt -- the thread runs only after 'E'. */
+#define GSP_MAIN_ENTRY  0x08949200u
+#define GSP_WAKE_ENTRY  0x08949210u
+enum { GSP_ENQUEUE, GSP_MOVE_STALL };
+static char s_gsp_events[32];
+static unsigned s_gsp_nevents;
+static int s_gsp_mode, s_gsp_intr_ctx;
+static uint32_t s_gsp_wake_uid, s_gsp_qid, s_gsp_main_sync, s_gsp_wake_sync;
+
+static void gsp_event(char what) {
+    if (s_gsp_nevents + 1u < sizeof s_gsp_events) s_gsp_events[s_gsp_nevents++] = what;
+}
+
+static void gsp_signal_fn(CpuState *cpu) {
+    gsp_event('S');
+    s_gsp_intr_ctx = sched_is_intr_context();
+    (void)gsw_call(0xd59ead2fu, s_gsp_wake_uid, 0u, 0u, 0u);   /* sceKernelWakeupThread */
+    gsp_event('s');
+    cpu->r[2] = 0u;
+}
+
+static void gsp_finish_fn(CpuState *cpu) {
+    gsp_event(cpu->r[4] == 0x5678u ? 'F' : 'G');
+    cpu->r[2] = 0u;
+}
+
+static void gsp_wake_fn(CpuState *cpu) {
+    (void)gsw_call(0x9ace131eu, 0u, 0u, 0u, 0u);               /* sceKernelSleepThread */
+    gsp_event('W');
+    uint32_t qid = s_gsp_qid;
+    if (s_gsp_mode == GSP_ENQUEUE)
+        qid = gsw_call(NID_SCE_GE_LIST_ENQUEUE, GSH_LIST2, 0u, s_gsh_cbid, 0u);
+    else
+        (void)gsw_call(NID_SCE_GE_LIST_UPDATE_STALL_ADDR, qid, GSH_LIST + 24u, 0u, 0u);
+    s_gsp_wake_sync = gsw_call(NID_SCE_GE_LIST_SYNC, qid, 0u, 0u, 0u);
+    gsp_event('w');
+    cpu->r[2] = 0u;
+}
+
+static void gsp_main_fn(CpuState *cpu) {
+    s_gsp_wake_uid = gsw_call(NID_SCE_KERNEL_CREATE_THREAD, GSW_NAME, GSP_WAKE_ENTRY, 16u, 0x1000u);
+    (void)gsw_call(NID_SCE_KERNEL_START_THREAD, s_gsp_wake_uid, 0u, 0u, 0u);
+    if (s_gsp_mode == GSP_ENQUEUE) {
+        s_gsp_qid = gsw_call(NID_SCE_GE_LIST_ENQUEUE, GSH_LIST, 0u, s_gsh_cbid, 0u);
+    } else {
+        /* Held at its start, then stalled right behind the SIGNAL's END. */
+        s_gsp_qid = gsw_call(NID_SCE_GE_LIST_ENQUEUE, GSH_LIST, GSH_LIST, s_gsh_cbid, 0u);
+        (void)gsw_call(NID_SCE_GE_LIST_UPDATE_STALL_ADDR, s_gsp_qid, GSH_LIST + 12u, 0u, 0u);
+    }
+    gsp_event('E');
+    s_gsp_main_sync = gsw_call(NID_SCE_GE_LIST_SYNC, s_gsp_qid, 0u, 0u, 0u);
+    cpu->r[2] = 0u;
+}
+
+static void test_ge_signal_handler_wakes_a_stronger_thread(void) {
+    /* A SUSPEND's list still has work left when the thread runs, so the thread's own sync runs it
+     * on ('F' after 'W'); a CONTINUE's list has reached its END and completes first. */
+    static const struct { int mode; unsigned behaviour; const char *events; } cells[] = {
+        {GSP_ENQUEUE, 1u, "SsWFGwE"},    {GSP_ENQUEUE, 2u, "SsFWGwE"},
+        {GSP_MOVE_STALL, 1u, "SsWFwE"}, {GSP_MOVE_STALL, 2u, "SsWFwE"},
+    };
+    char msg[256];
+    for (size_t k = 0; k < sizeof cells / sizeof cells[0]; k++) {
+        reset_fixture();
+        sr_hle_init();
+        sr_test_guest_fn_reset();
+        gsh_reset_counts();
+        title_hle_write_cstr(GSW_NAME, "ge-signal-wake");
+        sr_test_register_guest_fn(GSH_SIG_FN, gsp_signal_fn);
+        sr_test_register_guest_fn(GSH_FIN_FN, gsp_finish_fn);
+        sr_test_register_guest_fn(GSP_MAIN_ENTRY, gsp_main_fn);
+        sr_test_register_guest_fn(GSP_WAKE_ENTRY, gsp_wake_fn);
+        MEM_W32(GSH_CB, GSH_SIG_FN);
+        MEM_W32(GSH_CB + 4u, GSH_SIG_ARG);
+        MEM_W32(GSH_CB + 8u, GSH_FIN_FN);
+        MEM_W32(GSH_CB + 12u, GSH_FIN_ARG);
+        s_gsh_cbid = gsw_call(NID_SCE_GE_SET_CALLBACK, GSH_CB, 0u, 0u, 0u);
+        gsh_write_list(GSH_LIST, cells[k].behaviour);
+        MEM_W32(GSH_LIST2, 0x0f000002u);        /* FINISH 2, END */
+        MEM_W32(GSH_LIST2 + 4u, 0x0c000000u);
+        memset(s_gsp_events, 0, sizeof s_gsp_events);
+        s_gsp_nevents = 0u;
+        s_gsp_mode = cells[k].mode;
+        s_gsp_intr_ctx = 0;
+        s_gsp_main_sync = s_gsp_wake_sync = 0xdeadbeefu;
+        g_worker_uid = SR_ROLE_UID_NONE;
+        const uint32_t stops = sr_hle_test_unmodelled_stops();
+        memset(s_cpu, 0, sizeof(*s_cpu));
+        sched_run(GSP_MAIN_ENTRY, 0u, 0u);
+        snprintf(msg, sizeof msg, "a SIGNAL 0x%02x handler that wakes a stronger thread runs to its end "
+                 "in interrupt context, then the thread %s: events %s, want %s", cells[k].behaviour,
+                 cells[k].mode == GSP_ENQUEUE ? "queues a list" : "moves the same list's stall address",
+                 s_gsp_events, cells[k].events);
+        expect(sr_hle_test_unmodelled_stops() == stops && s_gsp_intr_ctx &&
+                   strcmp(s_gsp_events, cells[k].events) == 0 && s_gsp_main_sync == 0u &&
+                   s_gsp_wake_sync == 0u, msg);
+        (void)gsw_call(NID_SCE_GE_UNSET_CALLBACK, s_gsh_cbid, 0u, 0u, 0u);
+    }
+    sr_hle_test_ge_lists_reset();
+    sr_test_guest_fn_reset();
+}
+
+/* #5926: after a stop inside a signal handler or a finish callback nothing goes on: the list does
+ * not complete, no finish callback runs and no queued list starts.
+ * MUTANT: complete the list whose handler stopped the run -- the CONTINUE cell fails.
+ * MUTANT: let ge_queue_run go on after SR_FLOW_FATAL -- the finish cell fails. */
+static int s_gst_stop_in_finish;
+static void gst_signal_fn(CpuState *cpu) {
+    s_gsh_sig_calls++;
+    cpu->flow_kind = SR_FLOW_FATAL;             /* as a fault inside the handler leaves it */
+}
+static void gst_finish_fn(CpuState *cpu) {
+    s_gsh_fin_calls++;
+    if (s_gst_stop_in_finish) cpu->flow_kind = SR_FLOW_FATAL;
+}
+
+static uint32_t gst_call(CpuState *cpu, uint32_t nid, uint32_t a0, uint32_t a1, uint32_t a2) {
+    cpu->r[4] = a0;
+    cpu->r[5] = a1;
+    cpu->r[6] = a2;
+    cpu->r[7] = 0u;
+    return sr_syscall(cpu, nid);
+}
+
+static void test_ge_nothing_goes_on_after_a_stop_in_a_handler(void) {
+    reset_fixture();
+    sr_hle_init();
+    sr_test_guest_fn_reset();
+    sr_test_register_guest_fn(GSH_SIG_FN, gst_signal_fn);
+    sr_test_register_guest_fn(GSH_FIN_FN, gst_finish_fn);
+    MEM_W32(GSH_CB, GSH_SIG_FN);
+    MEM_W32(GSH_CB + 4u, GSH_SIG_ARG);
+    MEM_W32(GSH_CB + 8u, GSH_FIN_FN);
+    MEM_W32(GSH_CB + 12u, GSH_FIN_ARG);
+    s_gsh_cbid = gsw_call(NID_SCE_GE_SET_CALLBACK, GSH_CB, 0u, 0u, 0u);
+    MEM_W32(GSH_LIST2, 0x0f000002u);            /* FINISH 2, END */
+    MEM_W32(GSH_LIST2 + 4u, 0x0c000000u);
+    char msg[256];
+    for (unsigned behaviour = 0u; behaviour <= 2u; behaviour++) {
+        CpuState cpu;
+        memset(&cpu, 0, sizeof cpu);
+        gsh_reset_counts();
+        gsh_write_list(GSH_LIST, behaviour ? behaviour : 1u);
+        if (!behaviour) MEM_W32(GSH_LIST + 4u, 0u);   /* no SIGNAL: the finish callback stops */
+        if (!behaviour) MEM_W32(GSH_LIST + 8u, 0u);
+        s_gst_stop_in_finish = !behaviour;
+        /* The list waits at its start with another one queued behind it, then runs to its END. */
+        const uint32_t first = gst_call(&cpu, NID_SCE_GE_LIST_ENQUEUE, GSH_LIST, GSH_LIST, s_gsh_cbid);
+        const uint32_t second = gst_call(&cpu, NID_SCE_GE_LIST_ENQUEUE, GSH_LIST2, 0u, s_gsh_cbid);
+        (void)gst_call(&cpu, NID_SCE_GE_LIST_UPDATE_STALL_ADDR, first, 0u, 0u);
+        const int fatal = cpu.flow_kind == SR_FLOW_FATAL;
+        const unsigned sig = s_gsh_sig_calls, fin = s_gsh_fin_calls;
+        const uint32_t first_state = gsw_call(NID_SCE_GE_LIST_SYNC, first, 1u, 0u, 0u);
+        const uint32_t second_state = gsw_call(NID_SCE_GE_LIST_SYNC, second, 1u, 0u, 0u);
+        if (behaviour) {
+            snprintf(msg, sizeof msg, "a SIGNAL 0x%02x handler that stops the run: its list does not "
+                     "complete, no finish callback runs and the queued list does not start", behaviour);
+            expect(fatal && sig == 1u && fin == 0u && first_state == 3u && second_state == 1u, msg);
+        } else {
+            expect(fatal && sig == 0u && fin == 1u && second_state == 1u,
+                   "a finish callback that stops the run: the queued list does not start");
+        }
+    }
+    s_gst_stop_in_finish = 0;
+    (void)gsw_call(NID_SCE_GE_UNSET_CALLBACK, s_gsh_cbid, 0u, 0u, 0u);
     sr_hle_test_ge_lists_reset();
     sr_test_guest_fn_reset();
 }
@@ -49878,6 +50053,38 @@ static void test_ge_timing_blocking_sync_cannot_wait(void) {
     expect(s_ge_tim_calls == 1u && ge_tim_sync(&cpu, NID_SCE_GE_LIST_SYNC, qid, 0u) == 0u &&
                ge_tim_sync(&cpu, NID_SCE_GE_DRAW_SYNC, 0u, 0u) == 0u,
            "GE timing: once the completion is delivered both blocking forms return 0");
+    sr_hle_test_ge_lists_reset();
+    ge_tim_teardown();
+}
+
+/* #5926: a finish callback that stops the run is the last thing the timing model completes: a second
+ * list due at the same time neither completes nor runs its callback, and the service returns.
+ * MUTANT: drop the SR_FLOW_FATAL check in ge_timing_service_due -- the second list completes. */
+static unsigned s_ge_tim_stop_calls;
+static void ge_tim_stop_finish_fn(CpuState *cpu) {
+    s_ge_tim_stop_calls++;
+    cpu->flow_kind = SR_FLOW_FATAL;
+}
+
+static void test_ge_timing_completes_nothing_after_a_stop(void) {
+    CpuState cpu;
+    ge_tim_setup();
+    sr_hle_test_ge_lists_reset();
+    sr_hle_test_ge_timing(1);
+    sr_test_register_guest_fn(GE_TIM_FINISH_FN, ge_tim_stop_finish_fn);
+    s_ge_tim_stop_calls = 0u;
+    ge_tim_write_list(GE_TIM_DL, 0u);
+    s_vtime_us = 1000u;
+    memset(&cpu, 0, sizeof(cpu));
+    (void)ge_tim_enqueue(&cpu, GE_TIM_DL);
+    const uint32_t second = ge_tim_enqueue(&cpu, GE_TIM_DL);
+    s_vtime_us = 2000u;
+    scheduler_service_pending();
+    const int stopped = s_cpu->flow_kind == SR_FLOW_FATAL;
+    s_cpu->flow_kind = 0u;
+    expect(stopped && s_ge_tim_stop_calls == 1u &&
+               ge_tim_sync(&cpu, NID_SCE_GE_LIST_SYNC, second, 1u) == 2u,
+           "GE timing: after a finish callback stops the run no other due list completes");
     sr_hle_test_ge_lists_reset();
     ge_tim_teardown();
 }
@@ -85258,6 +85465,8 @@ static int hle_selftest_main(int argc, char **argv) {
     test_ge_enqueue_busy_uses_the_paused_resume_address();
     test_ge_signal_jump_call_ret();
     test_ge_signal_handler_dispatch();
+    test_ge_signal_handler_wakes_a_stronger_thread();
+    test_ge_nothing_goes_on_after_a_stop_in_a_handler();
     test_ge_list_call_ret_faults_and_long_runs();
     test_ge_block_transfer_unmeasured_stride_is_named();
     test_ge_stopped_run_keeps_the_list_totals();
@@ -85270,6 +85479,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_ge_finish_callback_waits_for_interrupts();
     test_ge_queued_lists_run_in_order();
     test_ge_timing_blocking_sync_cannot_wait();
+    test_ge_timing_completes_nothing_after_a_stop();
     test_ge_enqueue_busy_while_drawing();
     test_volatile_mem_output_preflight();
     test_osk_parameter_sizes();

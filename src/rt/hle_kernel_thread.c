@@ -98,6 +98,10 @@ static uint32_t h_ExitThread(CpuState *s) {
      * exit is part of normal boot teardown, not a libc failure. The exemption is a ROLE
      * test, not a UID-number test: a build with no launcher binding exempts nothing, so
      * an ordinary thread cannot inherit the exemption by its allocated number. */
+    /* A GE signal handler runs in interrupt context (hle_route.c): there is no thread to end. */
+    if (ge_signal_handler_running())
+        return hle_unmodelled_stop("sceKernelExitThread",
+                                   "called while a GE signal handler runs has no measured result");
     int death_wish = sr_libc_death_wish;
     uint32_t uid = sched_current_uid();
     if (sched_uid_is_root(uid) || sched_uid_is_launcher(uid)) {
