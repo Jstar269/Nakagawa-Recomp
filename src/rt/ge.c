@@ -4778,7 +4778,7 @@ static void line_aa_texel(int x, int y, int xmajor, float dist, float *u, float 
 }
 
 /* A line coordinate on the GE's 1/16-pixel grid, rounded to the nearest 1/16: this file's choice,
- * which the measurement cannot distinguish (see the rule above), not the rounding down of a triangle's corner. */
+ * which the measurement cannot distinguish (see the rule above), not the triangle snap's +0.375. */
 static long long line_aa_grid(float v) { return (long long)floorf(v * 16.0f + 0.5f); }
 
 /* The minor-axis distance in pixels from the centre of pixel (major p, minor q) to the line through

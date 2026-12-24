@@ -15,10 +15,10 @@
  * The rules are in motion_tap.h. Pure C: the C library only.
  *
  * The projection, the fog clamp and the colour pack below repeat ge.c's project_corner_cvtx
- * and the backend's put_vert expression for expression; the corner's rounding is ge_shared.h's own. Nothing ties the copies together at
- * build time; motion_build_check does at run time, on every frame, and the tests do: the ge.c
- * half against the production ge.o, motion_backend_vertices against motion_tap_selftest's own
- * restatement of put_vert.
+ * and the backend's put_vert expression for expression; where a corner goes on the grid is
+ * ge_shared.h's own code. Nothing ties the copies together at build time; motion_build_check does
+ * at run time, on every frame, and the tests do: the ge.c half against the production ge.o,
+ * motion_backend_vertices against motion_tap_selftest's own restatement of put_vert.
  */
 #include "motion_tap.h"
 
