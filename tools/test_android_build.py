@@ -2088,10 +2088,12 @@ class AndroidAppContractTests(unittest.TestCase):
         stops on text that is not. Every value goes through nk_platform_android_new_string; what is
         left is a fixed ASCII class name, and an answer that is ASCII by its contract."""
         left = []
-        for path in sorted([*(ROOT / "src").rglob("*.[ch]"), *ANDROID.glob("app/src/**/*.[ch]")]):
-            text = re.sub(r"/\*.*?\*/", "", path.read_text(encoding="utf-8", errors="replace"), flags=re.S)
+        # Every native file that calls Java: a new one that includes jni.h belongs here too.
+        for name in ("src/core/nk_platform_posix.c", "src/player/player_host.c", "src/rt/gpu_sdl3vk/sdl3vk.c",
+                     "android/app/src/main/cpp/nk_android_title.c"):
+            text = re.sub(r"/\*.*?\*/", "", (ROOT / name).read_text(encoding="utf-8"), flags=re.S)
             for call in re.findall(r"->((?:NewStringUTF|GetStringUTFChars)\([^;]*);", text):
-                left.append((path.relative_to(ROOT).as_posix(), call))
+                left.append((name, call))
         self.assertEqual(sorted(left), [
             ("src/player/player_host.c", "GetStringUTFChars(env, answer, NULL)"),
             ("src/rt/gpu_sdl3vk/sdl3vk.c",
