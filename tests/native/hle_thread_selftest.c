@@ -114,6 +114,7 @@ instrumentation is this test's protection against the historical RAM runaway."
 #include <process.h>
 #include <windows.h>          /* the Win32-only fixtures: CreateProcessW respawn, the FindFirstFileW
                                  error classifier, the junction, GetModuleFileNameA */
+#include <winioctl.h>         /* FSCTL_SET_SPARSE: sched.c's lean windows.h leaves it out */
 #else
 #include <arpa/inet.h>
 #include <errno.h>
@@ -30052,6 +30053,32 @@ static void test_direct_xb_read_precedence_and_listing(void) {
     expect(sr_hle_test_io_close(&cpu) == 0u, "the loose override descriptor closes");
 
     static const uint32_t stat_addr = 0x09107000u;
+    /* A "." part names the folder it stands in, on every host: it neither hides a loose file nor
+     * turns a missing one into an I/O error. */
+    static const struct { const char *path; int found; const char *what; } dotted[] = {
+        { "disc0:/PSP_GAME/USRDIR/./data/menu/overridden.to", 1,
+          "a loose file opens and stats with a leading . part" },
+        { "disc0:/PSP_GAME/USRDIR/data/./menu/overridden.to", 1,
+          "a loose file opens and stats with a . part in the middle" },
+        { "disc0:/PSP_GAME/USRDIR/data/menu/./overridden.to", 1,
+          "a loose file opens and stats with a . part before its name" },
+        { "disc0:/PSP_GAME/USRDIR/./data/menu/absent.to", 0,
+          "a missing file with a . part is not found" },
+    };
+    for (size_t i = 0; i < sizeof(dotted) / sizeof(dotted[0]); i++) {
+        fd = disc_route_open(&cpu, dotted[i].path);
+        const int opened = fd >= 3u && fd < 64u;
+        if (opened) {
+            memset(&cpu, 0, sizeof(cpu)); cpu.r[4] = fd;
+            sr_hle_test_io_close(&cpu);
+        }
+        hle_archive_set_path(&cpu, 0x09105000u, dotted[i].path); cpu.r[5] = stat_addr;
+        const uint32_t stat_result = sr_hle_test_io_getstat(&cpu);
+        expect(dotted[i].found
+                   ? opened && stat_result == 0u && MEM_R32(stat_addr + 8u) == 14u
+                   : fd == 0x80010002u && stat_result == 0x80010002u, dotted[i].what);
+    }
+
     hle_archive_set_path(&cpu, 0x09105000u, archive_path); cpu.r[5] = stat_addr;
     expect(sr_hle_test_io_getstat(&cpu) == 0u &&
                MEM_R32(stat_addr + 8u) == 12u,
@@ -30349,7 +30376,7 @@ static void test_indexed_read_refuses_link_planted_after_index(void) {
     CpuState cpu;
     char scratch[MAX_PATH] = "", base[MAX_PATH] = "", root[MAX_PATH] = "", outside[MAX_PATH] = "";
     char primary[MAX_PATH] = "", binding[MAX_PATH + 16] = "", outside_file[MAX_PATH] = "", got[80];
-    char log[1024];
+    char log[1024], cause[32];
     char folder[2][MAX_PATH] = { "", "" }, moved[2][MAX_PATH] = { "", "" }, file[2][MAX_PATH] = { "", "" };
     const char *old_value = getenv("SR_LOOSE_CONTENT_ROOTS");
     char *old_loose = hle_archive_route_env_copy(old_value);
@@ -30401,11 +30428,14 @@ static void test_indexed_read_refuses_link_planted_after_index(void) {
                "an indexed read through a planted link is refused and gives no outside byte");
         expect(sr_hle_test_data_loose_refusal() == SR_DATA_TEST_LOOSE_REFUSED_OUTSIDE,
                "the indexed read is refused as outside the root");
-        expect(hle_archive_route_stat_result(cases[i].guest, &size) == 0x80010005u,
-               "an indexed stat through a planted link is refused");
+        fd = hle_loose_logged(&cpu, cases[i].guest, NULL, 0u, log, sizeof(log));
+        expect(fd == 0x80010005u && strstr(log, "indexed asset is refused for disc0:"),
+               "an indexed stat through a planted link is refused, by name in the log");
         hle_loose_unlink(folder[i]);
-        fd = hle_loose_read(&cpu, cases[i].guest, got, sizeof(got));
-        expect(fd == 0x80010002u, "an indexed file whose folder is gone is still a missing file");
+        fd = hle_loose_logged(&cpu, cases[i].guest, got, sizeof(got), log, sizeof(log));
+        snprintf(cause, sizeof(cause), "(errno=%d)", ENOENT);
+        expect(fd == 0x80010002u && strstr(log, cause),
+               "an indexed file whose folder is gone is still a missing file, and the log says why");
         expect(nk_rename_utf8(moved[i], folder[i]) == 0, "the indexed folder was moved back");
         fd = hle_loose_read(&cpu, cases[i].guest, got, sizeof(got));
         expect(fd >= 3u && fd < 64u && strcmp(got, cases[i].text) == 0,
@@ -30420,12 +30450,31 @@ static void test_indexed_read_refuses_link_planted_after_index(void) {
         expect(hle_archive_route_stat_result(cases[i].guest, &size) == 0x80010005u,
                "an indexed stat of a link in the file's own place is refused");
         hle_loose_unlink(file[i]);
+#ifdef _WIN32
+        /* Another program holds the file without sharing it: the log carries that failure's
+         * errno, not one an earlier call left. */
+        expect(hle_loose_write(file[i], cases[i].text), "the indexed file replaced the link");
+        HANDLE held = CreateFileA(file[i], GENERIC_READ, 0, NULL, OPEN_EXISTING, 0, NULL);
+        expect(held != INVALID_HANDLE_VALUE, "the indexed file is held without sharing");
+        snprintf(cause, sizeof(cause), "(errno=%d)", EACCES);
+        fd = hle_loose_logged(&cpu, cases[i].guest, got, sizeof(got), log, sizeof(log));
+        expect(fd == 0x80010002u && strstr(log, cause),
+               "an open of an indexed file another program holds logs its own errno");
+        fd = hle_loose_logged(&cpu, cases[i].guest, NULL, 0u, log, sizeof(log));
+        expect(fd == 0x80010002u && strstr(log, cause),
+               "a stat of an indexed file another program holds logs its own errno");
+        if (held != INVALID_HANDLE_VALUE) CloseHandle(held);
+#endif
         expect(hle_loose_write(file[i], cases[i].text) && hle_loose_grow_past_guest_limit(file[i]),
                "the indexed file grew past the guest size limit");
         fd = hle_loose_logged(&cpu, cases[i].guest, got, sizeof(got), log, sizeof(log));
         expect(fd == 0x80010005u && got[0] == '\0' &&
                    strstr(log, "indexed asset size is unavailable or exceeds guest limit for disc0:"),
                "an indexed file above the guest size limit is refused and named as such in the log");
+        fd = hle_loose_logged(&cpu, cases[i].guest, NULL, 0u, log, sizeof(log));
+        expect(fd == 0x80010005u &&
+                   strstr(log, "indexed asset size is unavailable or exceeds guest limit for disc0:"),
+               "a stat of an indexed file above the guest size limit names it the same way");
         expect(hle_loose_write(file[i], cases[i].text), "the indexed file was put back");
     }
     hle_test_setenv("SR_DATAROOT", NULL);
@@ -84305,7 +84354,7 @@ static int hle_selftest_main(int argc, char **argv) {
 
     if (argc > 1 && strcmp(argv[1], "--parallel-archive-discovery") == 0) {
         test_archive_discovery_parallel_open_keeps_order();
-    test_loose_walk_checks_files_side_by_side();
+        test_loose_walk_checks_files_side_by_side();
         fprintf(stderr, "parallel-archive-discovery: %d checks, %d failures\n", s_checks, s_failures);
         free(g_mem_base);
         return s_failures ? 1 : 0;

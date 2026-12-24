@@ -3095,9 +3095,13 @@ static uint32_t h_IoGetstat(CpuState *s) {
             uint32_t actual_size = 0;
             int refused = 0;
             if (!data_indexed_file_open(entry, NULL, &actual_size, &refused)) {
+                if (refused) {
+                    data_indexed_refusal_log(path, refused);
+                    return 0x80010005;
+                }
                 nk_guest_log("host_data: indexed asset stat failed for %s (errno=%d)\n",
                         path, errno);
-                return refused ? 0x80010005 : 0x80010002;
+                return 0x80010002;
             }
             if (io_statlog_on())
                 nk_guest_log("Getstat(%s) -> data-root %s size=0x%x\n", path,

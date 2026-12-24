@@ -1941,6 +1941,19 @@ static const char *data_handle_volume(HANDLE h, char out[96]) {
     return out;
 }
 
+/* The Win32 calls below leave errno alone, and the callers' failure lines print it. */
+static int data_errno_from_win32(DWORD error) {
+    switch (error) {
+    case ERROR_FILE_NOT_FOUND:
+    case ERROR_PATH_NOT_FOUND: return ENOENT;
+    case ERROR_ACCESS_DENIED:
+    case ERROR_SHARING_VIOLATION:
+    case ERROR_LOCK_VIOLATION: return EACCES;
+    case ERROR_TOO_MANY_OPEN_FILES: return EMFILE;
+    default: return EIO;
+    }
+}
+
 /* Open `path`, a name under `root_utf8`, for reading: the file the opened handle names must lie
  * in the root. */
 static int data_file_open_below(const char *root_utf8, const char *path,
@@ -1949,7 +1962,9 @@ static int data_file_open_below(const char *root_utf8, const char *path,
     if (!sr_wide_path_alloc(path, &wide)) return SR_DATA_OPEN_FAILED;
     WIN32_FILE_ATTRIBUTE_DATA attributes;
     if (!GetFileAttributesExW(wide, GetFileExInfoStandard, &attributes)) {
+        const DWORD error = GetLastError();
         free(wide);
+        errno = data_errno_from_win32(error);
         return SR_DATA_OPEN_MISSING;
     }
     if (attributes.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) {
@@ -1973,8 +1988,12 @@ static int data_file_open_below(const char *root_utf8, const char *path,
                            OPEN_EXISTING,
                            FILE_ATTRIBUTE_NORMAL | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
                            NULL);
+    const DWORD open_error = h == INVALID_HANDLE_VALUE ? GetLastError() : ERROR_SUCCESS;
     free(wide);
-    if (h == INVALID_HANDLE_VALUE) return SR_DATA_OPEN_FAILED;
+    if (h == INVALID_HANDLE_VALUE) {
+        errno = data_errno_from_win32(open_error);
+        return SR_DATA_OPEN_FAILED;
+    }
     BY_HANDLE_FILE_INFORMATION info;
     wchar_t *root = NULL, *final = NULL;
     char volume[96];
@@ -2069,7 +2088,12 @@ static int data_file_open_below(const char *root_utf8, const char *path,
         char *end = part + strcspn(part, "/");
         char *next = end + strspn(end, "/");
         *end = '\0';
-        if (!strcmp(part, ".") || !strcmp(part, "..")) {
+        /* "." names the folder already open, as Windows reads it; it is no link. */
+        if (!strcmp(part, ".")) {
+            part = next;
+            continue;
+        }
+        if (!strcmp(part, "..")) {
             result = data_loose_refuse(SR_DATA_LOOSE_REFUSED_OUTSIDE);
             break;
         }
@@ -2147,6 +2171,14 @@ int data_indexed_file_open(const SrAssetIndexEntry *entry, FILE **file_out,
         *refused_out = result == SR_DATA_OPEN_REFUSED ? SR_DATA_REFUSED_FILE
                      : result == SR_DATA_OPEN_NO_SIZE ? SR_DATA_REFUSED_SIZE : 0;
     return result == SR_DATA_OPEN_OK;
+}
+
+/* The guest log line for a refused indexed file, one for open and stat. No errno: a refusal is a
+ * decision, not a failed call. */
+void data_indexed_refusal_log(const char *path, int refused) {
+    nk_guest_log(refused == SR_DATA_REFUSED_SIZE
+                     ? "host_data: indexed asset size is unavailable or exceeds guest limit for %s\n"
+                     : "host_data: indexed asset is refused for %s\n", path);
 }
 
 static const char *data_loose_key_for_mount(const char *key, const char *mount) {
@@ -3219,10 +3251,7 @@ static uint32_t h_io_open_path_stock(const char *path, uint32_t flags, int force
                     return (uint32_t)slot;
                 }
                 if (refused) {
-                    nk_guest_log(refused == SR_DATA_REFUSED_SIZE
-                                     ? "host_data: indexed asset size is unavailable or exceeds "
-                                       "guest limit for %s\n"
-                                     : "host_data: indexed asset is refused for %s\n", path);
+                    data_indexed_refusal_log(path, refused);
                     return 0x80010005;
                 }
                 /* An indexed extracted asset must not silently fall through to an

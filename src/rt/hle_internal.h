@@ -1490,6 +1490,7 @@ enum {
 };
 int data_indexed_file_open(const SrAssetIndexEntry *entry, FILE **file_out, uint32_t *size_out,
                            int *refused_out);
+void data_indexed_refusal_log(const char *path, int refused);
 char *data_normalize_guest_key(const char *guest_path, int *wanted_variant);
 const SrAssetIndexEntry *host_data_lookup(const char *guest_path);
 int io_path_equals_ci(const char *path, const char *expected);
