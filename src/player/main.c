@@ -66,6 +66,7 @@ static void player_achievements_stop_channel(PlayerRun *run);
 static void player_achievements_end_frames(PlayerRun *run);
 static void player_achievements_release_channel(PlayerRun *run);
 static void player_cheat_db_close(PlayerApp *app);
+static void player_steam_art_settings_action(PlayerRun *run, PlayerUiSettingsOp op);
 
 static const char k_invalid_disc_message[] = NK_UI_STR(ERROR_NOT_A_PSP_DISC);
 static const char k_ach_credential_target[] = NK_APP_COMPACT_ID "/RetroAchievements";
@@ -86,6 +87,27 @@ static bool player_ach_credential_write(const char *username, const char *token)
 static bool player_ach_credential_delete(void) {
     return PLAYER_UI_TEST_BUILD ? player_ui_test_credential_delete()
                                 : nk_platform_credential_delete(k_ach_credential_target);
+}
+/* The user's own SteamGridDB API key (#2810), kept as the token above is: the PC's credential
+   store or nothing. A UI regression run never touches that store; its key stays in the run. */
+static const char k_steam_art_credential_target[] = NK_APP_COMPACT_ID "/SteamGridDB";
+static const char k_steam_art_credential_user[] = "API key";
+static bool player_steam_art_store_available(void) {
+    return !PLAYER_UI_TEST_BUILD && nk_platform_credential_store_available();
+}
+static bool player_steam_art_credential_read(char *key, size_t key_size) {
+    char user[64];
+    return !PLAYER_UI_TEST_BUILD &&
+           nk_platform_credential_read(k_steam_art_credential_target, user, sizeof(user), key,
+                                       key_size);
+}
+static bool player_steam_art_credential_write(const char *key) {
+    return !PLAYER_UI_TEST_BUILD &&
+           nk_platform_credential_write(k_steam_art_credential_target,
+                                        k_steam_art_credential_user, key);
+}
+static bool player_steam_art_credential_delete(void) {
+    return !PLAYER_UI_TEST_BUILD && nk_platform_credential_delete(k_steam_art_credential_target);
 }
 #define PLAYER_ACH_HTTP_BODY_MAX (4u * 1024u * 1024u)
 /* Badge pictures (nk_ach_request_badge): the decoded ones this run keeps
@@ -1464,6 +1486,8 @@ static void player_go_back(PlayerApp *app, SDL_Window *window, bool *running,
         player_app_online_play_not_now(app);
     } else if (app->active_view == VIEW_ONLINE_PLAY_SERVERS) {
         player_app_set_view(app, VIEW_ONLINE_PLAY_SETTINGS);
+    } else if (app->steam_art_settings_open) {
+        player_app_show_steam_art_settings(app, false);
     } else if (app->active_view == VIEW_ACHIEVEMENTS_CARD) {
         player_app_achievements_card_not_now(app);
     } else if (app->active_view == VIEW_ACHIEVEMENTS_SIGN_IN) {
@@ -3296,6 +3320,8 @@ static void player_ui_settings_apply(PlayerApp *app, PlayerUiSettingsOp op, size
                 player_app_online_play_not_now(app);
             } else if (app->active_view == VIEW_ONLINE_PLAY_SERVERS) {
                 player_app_set_view(app, VIEW_ONLINE_PLAY_SETTINGS);
+            } else if (app->steam_art_settings_open) {
+                player_app_show_steam_art_settings(app, false);
             } else if (app->active_view == VIEW_ACHIEVEMENTS_CARD) {
                 player_app_achievements_card_not_now(app);
             } else if (app->active_view == VIEW_ACHIEVEMENTS_SIGN_IN) {
@@ -3596,6 +3622,12 @@ static void player_ui_nk_apply_action(PlayerRun *run, PlayerApp *app,
             op == PLAYER_UI_SETTINGS_ACHIEVEMENTS_SUBMIT ||
             op == PLAYER_UI_SETTINGS_ACHIEVEMENTS_SIGN_IN_CANCEL) {
             player_achievements_settings_action(run, op);
+        } else if (op == PLAYER_UI_SETTINGS_OPEN_STEAM_ART ||
+                   op == PLAYER_UI_SETTINGS_TAKE_STEAM_ART_KEY ||
+                   op == PLAYER_UI_SETTINGS_STEAM_ART_TURN_ON ||
+                   op == PLAYER_UI_SETTINGS_STEAM_ART_TURN_OFF ||
+                   op == PLAYER_UI_SETTINGS_STEAM_ART_REMOVE_KEY) {
+            player_steam_art_settings_action(run, op);
         } else {
             player_ui_settings_apply(app, op, action->title_index, action->choice_index);
         }
@@ -5460,6 +5492,104 @@ static void player_cover_art_tick(PlayerApp *app, PlayerCoverArt *cover_art) {
     cover_art->job = batch;
 }
 
+/* ---- Opt-in Steam artwork worker (steam_art.h, #2810) ----------------------
+   One request at a time, each from one press on the Find artwork page. The worker owns its task
+   and never touches the app; it and the UI each hold a reference, so closing the player or the
+   page never waits for the network (as About news does). */
+typedef struct {
+    SDL_AtomicInt refs;
+    SDL_AtomicInt done;
+    SDL_AtomicInt cancelled;
+    PackageHttpCancel *http_cancel;
+    NkSteamArtGet get;
+    NkSteamArtTask task;
+} PlayerSteamArtJob;
+
+static void player_steam_art_release(PlayerSteamArtJob *job) {
+    if (SDL_AtomicDecRef(&job->refs)) {
+        nk_steam_art_task_clear(&job->task);
+        package_http_cancel_destroy(job->http_cancel);
+        free(job);
+    }
+}
+
+static bool player_steam_art_cancelled(void *context) {
+    return SDL_GetAtomicInt(&((PlayerSteamArtJob *)context)->cancelled) != 0;
+}
+
+static int SDLCALL player_steam_art_thread(void *context) {
+    PlayerSteamArtJob *job = (PlayerSteamArtJob *)context;
+    PackageHttpOptions options = {NK_STEAM_ART_USER_AGENT, job->http_cancel};
+    SDL_Event event;
+    nk_steam_art_task_run(&job->task, job->get, &options, player_steam_art_cancelled, job);
+    SDL_SetAtomicInt(&job->done, 1);
+    memset(&event, 0, sizeof(event));
+    event.type = SDL_EVENT_USER;
+    SDL_PushEvent(&event);
+    player_steam_art_release(job);
+    return 0;
+}
+
+static void player_steam_art_cancel(PlayerSteamArtJob *job) {
+    if (!job || SDL_GetAtomicInt(&job->cancelled) != 0) return;
+    SDL_SetAtomicInt(&job->cancelled, 1);
+    package_http_cancel(job->http_cancel);
+}
+
+/* Between frames: takes a finished answer, cancels one no longer wanted, and starts the next.
+   Nothing starts with the switch off or without a key (nk_steam_art_page_take). */
+static void player_steam_art_tick(PlayerApp *app, PlayerSteamArtJob **slot, const char *key) {
+    NkSteamArtPage *page = &app->steam_art;
+    PlayerSteamArtJob *job = *slot;
+    if (job && SDL_GetAtomicInt(&job->done) != 0) {
+        /* A name and a step for the log: no text searched for, no address, no key. */
+        player_dev_log_add(app, "steam", "artwork request %u: %s", (unsigned)job->task.work,
+                           nk_steam_art_status_name(job->task.status));
+        nk_steam_art_page_finish(page, &job->task);
+        player_steam_art_release(job);
+        *slot = job = NULL;
+    }
+    if (job && page->cancel) player_steam_art_cancel(job);
+    nk_steam_art_page_tidy(page);
+    if (job || page->wanted == NK_STEAM_ART_WORK_NONE) return;
+    job = (PlayerSteamArtJob *)calloc(1u, sizeof(*job));
+    if (!job) {
+        page->wanted = NK_STEAM_ART_WORK_NONE;
+        page->status = NK_STEAM_ART_NO_MEMORY;
+        return;
+    }
+    SDL_SetAtomicInt(&job->refs, 2);
+    if (nk_steam_art_page_take(page, app->settings.steam_artwork, key, &job->task)) {
+        SDL_Thread *thread = NULL;
+        job->get = player_ui_test_steam_art_get();
+        if (!job->get) {
+            job->http_cancel = package_http_cancel_create();
+            if (job->http_cancel) job->get = nk_steam_art_native_get;
+        }
+        if (job->get) thread = SDL_CreateThread(player_steam_art_thread, "nakagawa-steam-art", job);
+        if (thread) {
+            SDL_DetachThread(thread);
+            *slot = job;
+            return;
+        }
+        job->task.status = NK_STEAM_ART_NO_MEMORY;
+        nk_steam_art_page_finish(page, &job->task);
+    }
+    /* No thread: both references are this one's. */
+    SDL_SetAtomicInt(&job->refs, 1);
+    player_steam_art_release(job);
+}
+
+static void player_steam_art_shutdown(PlayerApp *app, PlayerSteamArtJob **slot) {
+    if (*slot) {
+        player_steam_art_cancel(*slot);
+        player_steam_art_release(*slot);
+        *slot = NULL;
+    }
+    nk_steam_art_page_close(&app->steam_art);
+    nk_steam_art_page_tidy(&app->steam_art);
+}
+
 static void destroy_staging_job(PlayerStagingJob **job_slot) {
     if (!job_slot || !*job_slot) return;
     PlayerStagingJob *job = *job_slot;
@@ -6773,6 +6903,8 @@ struct PlayerRun {
     PlayerPsnJob *psn_job;
     PlayerDiscCheckJob *disc_check_job;
     PlayerCoverArt cover_art;
+    PlayerSteamArtJob *steam_art_job;
+    char steam_art_key[NK_STEAM_ART_KEY_MAX + 1u];   /* the user's own; wiped at shutdown */
     PlayerStorageJob storage;
     PlayerPackageStatusJob *package_status_job;
     PlayerOutdatedScanJob *outdated_scan_job;
@@ -7984,6 +8116,82 @@ static void player_achievements_sign_out(PlayerRun *run) {
                          : "Sign-out could not remove the token from Credential Manager.");
     } else {
         player_achievements_end_account(run, removed);
+    }
+}
+
+/* What the pages may know of the key: its length and where it is kept. */
+static void player_steam_art_key_changed(PlayerRun *run, const char *note) {
+    run->app.steam_art_key_chars = strlen(run->steam_art_key);
+    run->app.steam_art_key_note =
+        note ? note
+        : run->app.steam_art_key_chars == 0u ? NULL
+        : player_steam_art_store_available() ? NK_UI_STR(SETTINGS_STEAM_ART_KEY_STORED)
+                                             : NK_UI_STR(SETTINGS_STEAM_ART_KEY_SESSION);
+}
+
+/* The key the store holds: read at start while the switch is on, else when its page opens. */
+static void player_steam_art_load_key(PlayerRun *run) {
+    if (run->steam_art_key[0] == '\0' && player_steam_art_store_available() &&
+        (!player_steam_art_credential_read(run->steam_art_key, sizeof(run->steam_art_key)) ||
+         !nk_steam_art_key_ok(run->steam_art_key))) {
+        nk_secure_zero(run->steam_art_key, sizeof(run->steam_art_key));
+    }
+    player_steam_art_key_changed(run, NULL);
+}
+
+/* Wipes the key here and in the store. False when the store kept it. */
+static bool player_steam_art_forget_key(PlayerRun *run) {
+    char key[NK_STEAM_ART_KEY_MAX + 1u];
+    bool kept = false;
+    nk_secure_zero(run->steam_art_key, sizeof(run->steam_art_key));
+    if (player_steam_art_store_available() &&
+        !player_steam_art_credential_delete()) {
+        /* Nothing to delete fails too; only a key still there is a failure. */
+        kept = player_steam_art_credential_read(key, sizeof(key));
+        nk_secure_zero(key, sizeof(key));
+    }
+    player_steam_art_key_changed(run, kept ? NK_UI_STR(SETTINGS_STEAM_ART_KEY_NOT_REMOVED) : NULL);
+    return !kept;
+}
+
+/* The key goes to the store only once the switch is on: before that it is the page's. */
+static void player_steam_art_store_key(PlayerRun *run) {
+    const char *note = NULL;
+    if (run->app.settings.steam_artwork && run->steam_art_key[0] &&
+        player_steam_art_store_available() &&
+        !player_steam_art_credential_write(run->steam_art_key)) {
+        note = NK_UI_STR(SETTINGS_STEAM_ART_KEY_NOT_STORED);
+    }
+    player_steam_art_key_changed(run, note);
+}
+
+static void player_steam_art_settings_action(PlayerRun *run, PlayerUiSettingsOp op) {
+    char key[NK_STEAM_ART_KEY_MAX + 1u];
+    if (!run) return;
+    switch (op) {
+    case PLAYER_UI_SETTINGS_OPEN_STEAM_ART:
+        player_steam_art_load_key(run);
+        player_app_show_steam_art_settings(&run->app, true);
+        break;
+    case PLAYER_UI_SETTINGS_TAKE_STEAM_ART_KEY:
+        if (player_ui_nk_take_steam_art_key(run->next_ui, key, sizeof(key)) &&
+            nk_steam_art_key_ok(key)) {
+            memcpy(run->steam_art_key, key, sizeof(key));
+            player_steam_art_store_key(run);
+        }
+        nk_secure_zero(key, sizeof(key));
+        break;
+    case PLAYER_UI_SETTINGS_STEAM_ART_TURN_ON:
+        if (player_app_set_steam_artwork(&run->app, true)) player_steam_art_store_key(run);
+        break;
+    case PLAYER_UI_SETTINGS_STEAM_ART_TURN_OFF:
+        (void)player_app_set_steam_artwork(&run->app, false);
+        break;
+    case PLAYER_UI_SETTINGS_STEAM_ART_REMOVE_KEY:
+        run->app.steam_art.cancel = run->app.steam_art.busy != NK_STEAM_ART_WORK_NONE;
+        (void)player_steam_art_forget_key(run);
+        break;
+    default: break;
     }
 }
 
@@ -9566,6 +9774,7 @@ static void player_frame_begin(PlayerRun *run) {
     player_news_poll(app);
     player_online_play_list_poll(app);
     player_cheat_db_poll(app);
+    player_steam_art_tick(app, &run->steam_art_job, run->steam_art_key);
     player_report_poll(app);
     player_ui_test_report_update_phase(&run->ui_test, app);
     /* A worker that could not queue its own completion has no other way
@@ -10320,6 +10529,16 @@ static void player_frame_render(PlayerRun *run) {
                                                         "Factory reset", message, run->window);
                 }
             }
+            /* The user's SteamGridDB key goes with the settings (#2810). */
+            if (app->factory_reset_done && !player_steam_art_forget_key(run)) {
+                const char *kept = NK_UI_STR(SETTINGS_STEAM_ART_KEY_NOT_REMOVED);
+                fprintf(stderr, "[PLAYER] Factory reset: %s\n", kept);
+                if (run->interactive_window && !app->launch_headless &&
+                    !player_ui_test_active(&run->ui_test)) {
+                    player_host_show_simple_message_box(SDL_MESSAGEBOX_WARNING, "Factory reset",
+                                                        kept, run->window);
+                }
+            }
         }
     }
     if (app->request_package_status_retry) {
@@ -10419,6 +10638,8 @@ static int player_shutdown(PlayerRun *run) {
         SDL_WaitThread(run->storage.thread, NULL);
     }
     player_cover_art_shutdown(&run->cover_art);
+    player_steam_art_shutdown(app, &run->steam_art_job);
+    nk_secure_zero(run->steam_art_key, sizeof(run->steam_art_key));
     if (run->package_status_job) {
         if (run->package_status_job->thread) {
             SDL_WaitThread(run->package_status_job->thread, NULL);
@@ -10541,6 +10762,7 @@ int main(int argc, char *argv[]) {
     if (run.interactive_window && run.screenshot_path == NULL && run.test_view == NULL &&
         !player_ui_test_active(&run.ui_test)) {
         player_achievements_start(&run);
+        if (run.app.settings.steam_artwork) player_steam_art_load_key(&run);
     }
 
     player_loop_start(&run);

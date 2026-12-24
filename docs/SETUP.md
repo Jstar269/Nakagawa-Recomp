@@ -2197,6 +2197,7 @@ runtime can make is listed below, and each is opt-in and off by default.
 | Update download | `github.com`, which redirects to `release-assets.githubusercontent.com` (HTTPS) | Only after a check finds a newer version and you select **DOWNLOAD** | That button, per download |
 | RetroAchievements | `retroachievements.org`, and `media.retroachievements.org` for badge pictures (HTTPS) | Only after you enable **Achievements** in Settings > Online and developer options and accept the consent screen; sign-in, achievement-set, session, unlock and Rich Presence requests follow while it is enabled, and the badge pictures of a loaded set while you are signed in | The Achievements switch and its consent screen |
 | Download cover art | `thumbnails.libretro.com` (HTTPS) | When **Download cover art** is on (Settings > Online and developer, off by default), once per verified Redump disc not yet cached | That switch, and **Refresh cover art** (Settings > Build tools and cache) |
+| Steam artwork | `www.steamgriddb.com` for the search and the lists, `cdn2.steamgriddb.com` for a picture (HTTPS) | Only while **Get Steam artwork from SteamGridDB** is on with your own API key, and then one request for each press on the **Find artwork** page of **Add to Steam**: **Search**, a game, a picture | **Settings > Online and developer > Get Steam artwork from SteamGridDB**, off by default |
 | Show news | `raw.githubusercontent.com` (HTTPS) | The first time you open About after turning **Show news** on or starting with it on, and when you select **Refresh** in the News card | **Settings > Online and developer > Show news**, off by default |
 | Online play (ad hoc relay) | The shipped servers `socom.cc`, `relay.arenaanywhere.site`, `relay-usa.arenaanywhere.site`, `relay-sa.arenaanywhere.site` and `relay-asia.arenaanywhere.site`, a relay server you pick from PPSSPP's list (any host it names), or a server you enter yourself (`27312` lobby, `27313` data, plain TCP) | Only after you select **TURN ON** on the Online play card, which names that exact server, and only while a game that starts PSP ad hoc networking runs | The Online play card; **Settings > Online and developer > Online play** (`online_play` in `settings.json`, off by default) turns it off and ends the connection |
 | Online play server list | `metadata.ppsspp.org` (HTTPS) | Only while Online play is on, when you open the server picker or select **Refresh list** in it | Online play being on; no download starts at start, in the background, or while Online play is off, and one already under way when you turn it off finishes but its list is thrown away |
@@ -2332,6 +2333,32 @@ then the pinned file the list names (today
 full `https://` address on that host is followed, at most five times for each request; any other
 redirect is refused. Nothing is uploaded, and nothing repeats on its own.
 
+**Get Steam artwork from SteamGridDB** (Settings > Online and developer, off by default;
+[#2810](https://github.com/Jstar269/nakagawa-recomp/issues/2810)) lets **Find artwork**, on a game's **Add to
+Steam** page, look for pictures on SteamGridDB. Its settings page names both hosts and what each receives, and
+asks for your own SteamGridDB API key; the project ships none. Three kinds of request exist, each from one press
+and each named `NakagawaRecomp/SteamArtwork`:
+
+- **Search** asks `https://www.steamgriddb.com/api/v2/search/autocomplete/` for the text shown on the page: the
+  game's title, its disc ID or what you typed instead.
+- Choosing a game asks the same host for that game's pictures of one kind (cover, wide cover, background, logo or
+  icon), by SteamGridDB's number for the game. It asks for still PNG pictures and for no adult or joke ones.
+- Choosing a picture loads that one picture from `https://cdn2.steamgriddb.com`. No other picture and no
+  thumbnail is loaded.
+
+Your key goes with the first two, in the `Authorization` header, never in an address, and never to
+`cdn2.steamgriddb.com`. SteamGridDB sees your IP address as any web host does. No game file, save, path or Steam
+account is sent. A redirect is refused, and so is a picture address on any other host. An answer is at most 1 MiB,
+a picture at most 8 MiB, 4096 pixels a side and 8,388,608 pixels in all. **Cancel** drops the request on its way.
+On Windows the key is kept in Windows Credential Manager. Elsewhere Nakagawa has no key store, so it keeps the key
+in memory until it closes and asks again the next time. The key is never written to `settings.json`, a log or a
+problem report. **Remove key** and a factory reset delete it.
+
+A picture you choose is written to Steam's own artwork folder on this device, only while Steam is closed. When
+Steam already has a picture there, Nakagawa asks before it replaces it; a `.jpg` in that place is left alone.
+Without the setting, a key or a connection, the page says what is missing, and the game's own pictures work as
+before.
+
 **Show news** fetches a short list of project news from
 `https://raw.githubusercontent.com/Jstar269/nakagawa-recomp/main/assets/news.json`. The request is a GET
 with the fixed user agent `NakagawaRecomp/News` and no cookie, ID or information about your device or games.
@@ -2404,14 +2431,14 @@ below 1 byte per second for 30 seconds. The speed limit can also apply while wai
 With a synchronous DNS resolver, the lookup can exceed the connection timeout. The player checks for
 cancellation between libcurl calls, so a synchronous lookup can also delay cancellation until it returns.
 The same
-transport carries **Download cover art**, the Online play server list, **Download cheat database** and
+transport carries **Download cover art**, Steam artwork, the Online play server list, **Download cheat database** and
 **Show news** on Linux, each under the control the table names; it sends no POST, so RetroAchievements stays on Windows.
 
 There is no telemetry or crash upload. The `network_mode` entry in
 `settings.json` is reserved and always reads `"offline"`; a build treats any other value as
 offline. `tools/test_prereq_fetcher.py` fails if shipped code outside the explicit egress allowlist
 (`package_builder.c`, `prereq_fetcher.py`, opt-in `nk_adhoc_relay_client.c` and the other modules it
-names) uses a network API, if a pinned download, update check, cover art host, shipped relay preset or
+names) uses a network API, if a pinned download, update check, cover art host, Steam artwork host, shipped relay preset or
 other opt-in feature names a host or port not listed in this section, or if new code calls the native
 download transport without adding its own documented opt-in.
 

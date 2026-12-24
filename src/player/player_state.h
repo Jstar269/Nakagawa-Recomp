@@ -23,6 +23,7 @@
 #include "update_check.h"
 #include "discord_presence.h"
 #include "cover_art.h"
+#include "steam_art.h"
 #include "adhoc_servers.h"
 #include "cheat_db.h"
 #include "news.h"
@@ -598,6 +599,10 @@ typedef struct {
     /* Opt-in cover art (#2632): fetch Redump-matched PSP box art from thumbnails.libretro.com
        to the local cache folder. Off by default. */
     bool download_cover_art;
+    /* Opt-in Steam artwork (#2810): Find artwork on Add to Steam may ask SteamGridDB with the
+       user's own key. False by default; only its consent page turns it on. The key is never in
+       these settings or in this file (steam_art_key in main.c). */
+    bool steam_artwork;
     /* Cheats (#2639): a launch applies the user's CWCheat file for the title,
        cheats/<DISC-ID>.ini in the user data folder, and the game shows a marker while any
        cheat is on (src/rt/cheats.h). Off by default; an optional "cheats" key in the file. */
@@ -1591,6 +1596,12 @@ struct PlayerApp {
        Settings > Build tools and cache alone (#4762, #4763). Another action or leaving the
        page clears it (player_app_set_view). Includes the folder of moved build tools. */
     char settings_result[NK_MAX_PATH + 128];
+    /* Steam artwork (#2810): the Find artwork page, whether its consent page shows over Settings >
+       Online, and what is known of the key: its length and where it is kept, never the key. */
+    NkSteamArtPage steam_art;
+    bool steam_art_settings_open;
+    size_t steam_art_key_chars;
+    const char *steam_art_key_note;
     /* Cover art cache state (#2632): generation bumps on cache refresh/clear so UI
        thumbnails invalidate and missing covers re-check once; size_label backs
        Settings > Build tools and cache without stat'ing every frame. */
@@ -3923,6 +3934,10 @@ void player_app_request_storage_sizes(PlayerApp *app, bool build, bool covers);
 /* Clear cached box art so covers can download again when viewed (#2632). */
 void player_app_refresh_cover_art_cache(PlayerApp *app);
 void player_app_toggle_download_cover_art(PlayerApp *app);
+/* Steam artwork (#2810): opens or closes its page over Settings > Online, and turns it on (only
+   from that page and with a key) or off. Turning it off also drops a request on its way. */
+void player_app_show_steam_art_settings(PlayerApp *app, bool open);
+bool player_app_set_steam_artwork(PlayerApp *app, bool on);
 /* Settings > Online and developer options: the Cheats switch (#2639), stored. */
 void player_app_toggle_cheats(PlayerApp *app);
 void player_app_set_build_error(
@@ -4142,5 +4157,19 @@ PlayerSteamOutcome player_steam_add(PlayerSteamPlan *plan, size_t account,
 size_t player_steam_outcome_text(const PlayerSteamPlan *plan, char *out, size_t out_size);
 /* Whether the outcome is a success the user can act on (ADDED, UPDATED, ALREADY). */
 bool player_steam_outcome_ok(PlayerSteamOutcome outcome);
+
+/* Writes one picture the player chose (#2810) into Steam's folder for this game's shortcut
+ * (nk_steam_write_grid_picture). ASK: a picture is already there and nothing was written; the
+ * player's yes calls again with replace. `text` gets the sentence for the page ("" for ASK). */
+typedef enum {
+    PLAYER_STEAM_PICTURE_SAVED = 0,
+    PLAYER_STEAM_PICTURE_ASK,
+    PLAYER_STEAM_PICTURE_FAILED
+} PlayerSteamPictureResult;
+PlayerSteamPictureResult player_steam_save_picture(const PlayerSteamPlan *plan, size_t account,
+                                                   NkSteamGridSlot slot, const uint8_t *png,
+                                                   size_t png_size, bool replace,
+                                                   NkSteamRunningFn running, char *text,
+                                                   size_t text_size);
 
 #endif /* NAKAGAWA_PLAYER_STATE_H */

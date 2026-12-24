@@ -612,6 +612,15 @@ bool package_builder_native_transport_request(
     void *options, const char *url, const char *allowed_hosts,
     const char *method, const char *content_type,
     const void *body, size_t body_size, PackageHttpResponse *response);
+/* One HTTPS GET that carries the user's own key as "Authorization: Bearer <key>" (#2810). It
+ * goes to key_host and nowhere else: url must name exactly that one host, no redirect is
+ * followed, and whatever status answers comes back for the caller to read. A key that is empty,
+ * longer than PACKAGE_HTTP_KEY_MAX or not visible ASCII sends nothing. The key is never put in
+ * the address, the response or a log. */
+#define PACKAGE_HTTP_KEY_MAX 128u
+bool package_builder_native_transport_get_with_key(
+    void *options, const char *url, const char *key_host, const char *key,
+    PackageHttpResponse *response);
 /* The same GET, except that a redirect to a full https:// URL in allowed_hosts is followed, at
  * most five times, each hop checked against allowed_hosts. Any other redirect is not followed: its
  * Location comes back as response->final_url for the caller's check to refuse. That includes a
@@ -724,10 +733,11 @@ const PackageCurlApi *package_http_curl_system(void);
 typedef struct {
     const PackageCurlApi *api;    /* NULL: refused with PACKAGE_HTTP_REFUSED_NO_CLIENT */
     PackageHttpCancel *cancel;    /* NULL: ended only by its timeouts or its reader's close */
+    const char *key;              /* NULL, or the bearer key of get_with_key above */
 } PackageCurlClient;
 
-/* A PackageHttpGetOnce over libcurl: one anonymous GET with the user agent and nothing else
-   of the caller's. libcurl follows no redirect (the caller's rule decides), speaks HTTPS
+/* A PackageHttpGetOnce over libcurl: one GET with the user agent and nothing else of the
+   caller's but the client's key, when it has one. libcurl follows no redirect (the caller's rule decides), speaks HTTPS
    only, and checks the certificate and the host name: its defaults, asked for by name and
    never turned off. The connect timeout is 15 seconds except during synchronous DNS, and
    libcurl stops a transfer below 1 byte per second for 30 seconds. The body is pulled by the

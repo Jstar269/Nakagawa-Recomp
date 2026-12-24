@@ -27892,6 +27892,46 @@ static void test_add_to_steam_outcomes(void) {
         (void)player_steam_outcome_text(&plan, text, sizeof(text));
         assert(strstr(text, "changed nothing") != NULL);
     }
+    /* Find artwork (#2810): each answer of the write has its sentence, and a picture that is
+       there is asked about and stays until yes. */
+    {
+        static const uint8_t png[] = {
+            0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13, 'I', 'H', 'D', 'R', 0, 0, 0,
+            1, 0, 0, 0, 1, 8, 6, 0, 0, 0, 0x1F, 0x15, 0xC4, 0x89, 0, 0, 0, 0, 'I', 'E', 'N', 'D',
+            0xAE, 0x42, 0x60, 0x82};
+        char grid[NK_MAX_PATH * 2], own[NK_MAX_PATH * 2 + 32];
+        char *kept;
+#define SAVE(slot, replace, running) \
+        player_steam_save_picture(&plan, 0u, slot, png, sizeof(png), replace, running, text, sizeof(text))
+        assert(SAVE(NK_STEAM_GRID_SLOT_PORTRAIT, false, steam_test_running_yes) ==
+               PLAYER_STEAM_PICTURE_FAILED);
+        assert(strcmp(text, NK_UI_EN_STEAM_ART_SAVE_STEAM_RUNNING) == 0);
+        assert(SAVE(NK_STEAM_GRID_SLOT_PORTRAIT, false, steam_test_running_no) ==
+               PLAYER_STEAM_PICTURE_SAVED);
+        assert(strcmp(text, NK_UI_EN_STEAM_ART_SAVED) == 0);
+        snprintf(grid, sizeof(grid), "%s/userdata/%s/config/grid", steam, plan.accounts[0].id);
+        snprintf(own, sizeof(own), "%s/%lup.png", grid,
+                 (unsigned long)nk_steam_shortcut_app_id(plan.exe, plan.app_name));
+        write_text_file(own, "the person's own picture");
+        assert(SAVE(NK_STEAM_GRID_SLOT_PORTRAIT, false, steam_test_running_no) ==
+               PLAYER_STEAM_PICTURE_ASK && text[0] == '\0');
+        kept = read_text_file(own);
+        assert(kept && strcmp(kept, "the person's own picture") == 0);
+        free(kept);
+        assert(SAVE(NK_STEAM_GRID_SLOT_PORTRAIT, true, steam_test_running_no) ==
+               PLAYER_STEAM_PICTURE_SAVED);
+        snprintf(own, sizeof(own), "%s/%lu_logo.jpg", grid,
+                 (unsigned long)nk_steam_shortcut_app_id(plan.exe, plan.app_name));
+        write_text_file(own, "the person's own logo");
+        assert(SAVE(NK_STEAM_GRID_SLOT_LOGO, true, steam_test_running_no) ==
+               PLAYER_STEAM_PICTURE_FAILED && strstr(text, "_logo.jpg") != NULL);
+        assert(player_steam_save_picture(&plan, 9u, NK_STEAM_GRID_SLOT_LOGO, png, sizeof(png), true,
+                                         steam_test_running_no, text, sizeof(text)) ==
+               PLAYER_STEAM_PICTURE_FAILED);
+        assert(strcmp(text, NK_UI_EN_STEAM_ART_SAVE_FAILED) == 0);
+#undef SAVE
+    }
+
     /* An account that is gone since the dialog opened. */
     assert(player_steam_add(&plan, 5u, steam_test_running_no, "20261108-090006") ==
            PLAYER_STEAM_NO_ACCOUNT);
@@ -38846,6 +38886,37 @@ int main(int argc, char **argv) {
                    strstr(saved, "session-cheats") == NULL);
             free(saved);
         }
+
+        /* Opt-in Steam artwork (#2810): off by default and off for anything but true in the
+           file; only its page turns it on, and only with a key; the key is in no file. */
+        player_app_init(s_app2);
+        assert(!s_app2->settings.steam_artwork);
+        write_text_file(test_settings_path,
+                        "{\"schema_version\": 2, \"steam_artwork\": \"yes\"}");
+        assert(player_app_load_settings(s_app2, test_settings_path) == NK_OK);
+        assert(!s_app2->settings.steam_artwork);
+        player_app_show_steam_art_settings(s_app2, true);
+        assert(!s_app2->steam_art_settings_open);   /* a page of Settings > Online only */
+        player_app_set_view(s_app2, VIEW_ONLINE_SETTINGS);
+        s_app2->steam_art_key_chars = 32u;
+        assert(!player_app_set_steam_artwork(s_app2, true) && !s_app2->settings.steam_artwork);
+        player_app_show_steam_art_settings(s_app2, true);
+        s_app2->steam_art_key_chars = 0u;
+        assert(!player_app_set_steam_artwork(s_app2, true) && !s_app2->settings.steam_artwork);
+        s_app2->steam_art_key_chars = 32u;
+        assert(player_app_set_steam_artwork(s_app2, true) && s_app2->settings.steam_artwork);
+        assert(player_app_save_settings(s_app2, test_settings_path) == NK_OK);
+        {
+            char *saved = read_text_file(test_settings_path);
+            assert(saved && strstr(saved, "\"steam_artwork\": true") != NULL &&
+                   strstr(saved, "key_chars") == NULL && strstr(saved, "api_key") == NULL);
+            free(saved);
+        }
+        s_app2->steam_art.busy = NK_STEAM_ART_WORK_SEARCH;
+        assert(player_app_set_steam_artwork(s_app2, false) && !s_app2->settings.steam_artwork);
+        assert(s_app2->steam_art.cancel);   /* off drops the request on its way */
+        player_app_set_view(s_app2, VIEW_SETTINGS);
+        assert(!s_app2->steam_art_settings_open);
 
         /* Opt-in cover art (#2632): off by default, persisted cleanly, toggleable, and
            its cache size / clear helpers inspect only the cover-art cache under user data. */

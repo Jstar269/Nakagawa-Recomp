@@ -40,7 +40,7 @@ Developer mode switch starts off. Skipping the step keeps developer mode off.
 ## Settings > Online and developer
 
 The rows include **Developer mode**, **Discord status** in a build that can show it, **Nickname**, **Online play**,
-**Local play**, **Download cover art**, **Show news** in a build that can load the news, **Cheats**,
+**Local play**, **Download cover art**, **Get Steam artwork from SteamGridDB** on Windows and Linux, **Show news** in a build that can load the news, **Cheats**,
 **Achievements** where it can run, and **Cheat database**. The page says "Turn on online features in Settings."
 Where RetroAchievements can run, it instead says "RetroAchievements stays off until you turn it on and agree to
 what is sent." When **Achievements** is on, the page shows the account row and skips the hint.
@@ -48,6 +48,7 @@ what is sent." When **Achievements** is on, the page shows the account row and s
 | Switch or setting | Default | What it does |
 | --- | --- | --- |
 | Developer mode (`developer_mode`) | Off | Shows a local developer log, and on Android the import folder's path on the page of a game with no package. |
+| Get Steam artwork from SteamGridDB (`steam_artwork`) | Off | Lets **Find artwork** on a game's Add to Steam page ask SteamGridDB, with your own API key. Its page names both hosts and what is sent ([Network use](SETUP.md#network-use)). |
 | Show news (`online_news`) | Off | "Get the latest information on Nakagawa Recomp!", with the details line "Reads the news from raw.githubusercontent.com." |
 | `online_reports` | Off | Reserved for in-player reports. |
 | `news_area_version` | Written as `1` | Records the version of the news consent in this file. |
@@ -569,7 +570,7 @@ client already speaks, so the same client serves Local play and Online play.
 
 - **The default test suite and hosted CI stay offline.** The update check's tests answer from an in-process fake
   transport, with a recorded GitHub release list and synthetic ones signed by TEST-ONLY keys
-  (`tests/native/test_update_check.c`); the cover-art, server-list and RetroAchievements tests also use fake
+  (`tests/native/test_update_check.c`); the cover-art, Steam artwork, server-list and RetroAchievements tests also use fake
   transports or a fake server in the test's own process. The news tests use a loopback HTTP server
   (`tests/native/test_news.c`) and a file-backed UI transport (`tests/native/test_player_ui.py`).
   Settings migration and card layout are covered by `tests/native/test_player_state.c` and
@@ -615,7 +616,7 @@ client already speaks, so the same client serves Local play and Online play.
      `tests/native/test_player_ui.py`.
 2. A small HTTPS client behind a host allowlist. **Built** on Windows: the WinHTTP transport the build-tool download
    uses (`src/player/package_builder.c`) takes each caller's own allowed hosts and serves the update check, cover
-   art, RetroAchievements, the Online play server list, the cheat database and news. Their tests use fake transports or a fake server.
+   art, Steam artwork, RetroAchievements, the Online play server list, the cheat database and news. Their tests use fake transports or a fake server.
    **Built** on Linux (Experimental, #5102): the same file reaches the system's libcurl, loaded at run time, through
    the same redirect rule and host lists; it sends GET only, so it serves the update check and download, cover art,
    the Online play server list, the cheat database and news, and RetroAchievements stays on Windows. Its tests give

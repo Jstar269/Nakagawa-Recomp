@@ -2,6 +2,7 @@
 /* Copyright (C) 2026 the Nakagawa Recomp authors */
 
 /* Unit tests for opt-in libretro cover art (src/player/cover_art.c, #2632).
+ * Steam artwork from SteamGridDB (src/player/steam_art.c, #2810) is tested here too.
  * Most HTTP exchanges use an in-memory fake transport. The route test near the end talks to a
  * server of its own on the loopback address (127.0.0.1, a port the system picks). No test here ever
  * touches the internet (AGENTS.md section 5). */
@@ -29,6 +30,7 @@
 #include "nk_disc_verify.h"
 #include "nk_platform.h"
 #include "nk_ui_image.h"
+#include "steam_art.h"
 #include "native_test_isolation.h"
 
 #ifdef NDEBUG
@@ -574,6 +576,7 @@ typedef struct {
     size_t served;                   /* connections the server accepted */
     char requests[6][512];           /* the request text the server read, per connection */
     char location[512];              /* the last answer's Location header */
+    const char *bearer;              /* the key the next request carries, or NULL */
     LbSock client;
     LbSock conn;
     unsigned char *out;
@@ -790,8 +793,10 @@ static bool lb_get_once(void *context, const char *url, const char *user_agent,
     }
     request_size = (size_t)snprintf(request, sizeof(request),
                                     "GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: %s\r\n"
-                                    "Connection: close\r\n\r\n",
-                                    path, host, user_agent);
+                                    "%s%s%sConnection: close\r\n\r\n",
+                                    path, host, user_agent,
+                                    srv->bearer ? "Authorization: Bearer " : "",
+                                    srv->bearer ? srv->bearer : "", srv->bearer ? "\r\n" : "");
     LB_REQUIRE(request_size < sizeof(request));
     LB_REQUIRE(send(srv->client, request, (int)request_size, LB_SEND_FLAGS) ==
                (int)request_size);
@@ -1167,6 +1172,514 @@ static void test_route_over_loopback(void) {
     printf("[COVER_ART_TEST] route_over_loopback: PASS\n");
 }
 
+/* ---- Steam artwork from SteamGridDB (src/player/steam_art.c, #2810) -------------------------
+   The answers below are written for these tests, in the shape SteamGridDB's own open-source
+   client reads (success, data[], id, name, url, width, height, author.name). */
+#define ART_KEY "a-synthetic-key-for-this-test"
+#define ART_API "https://www.steamgriddb.com/api/v2/"
+#define ART_SEARCH ART_API "search/autocomplete/Synthetic%20Game%3A%20100%25"
+#define ART_LIST ART_API "grids/game/77?mimes=image/png&types=static&nsfw=false&humor=false" \
+                         "&dimensions=600x900"
+#define ART_PICTURE "https://cdn2.steamgriddb.com/grid/one.png"
+
+typedef struct {
+    int status;                    /* 0: no answer */
+    const void *body;
+    size_t size;
+    int64_t declared;              /* -1: the size, -2: none sent */
+    const char *final_url;         /* NULL: the address asked for */
+    const char *refused;
+    bool fail_read;
+} ArtAnswer;
+
+typedef struct {
+    ArtAnswer answer;
+    size_t requests;
+    char url[NK_STEAM_ART_URL_MAX];
+    char host[64];
+    size_t at;
+    int opens;
+    int closes;
+    bool cancel_on_read;
+    bool cancelled;
+} ArtNet;
+
+static bool art_read(void *context, unsigned char *buffer, size_t capacity, size_t *got) {
+    ArtNet *net = (ArtNet *)context;
+    const size_t left = net->answer.size - net->at;
+    if (net->cancel_on_read) net->cancelled = true;
+    if (net->answer.fail_read) return false;
+    *got = left < capacity ? left : capacity;
+    if (*got) memcpy(buffer, (const unsigned char *)net->answer.body + net->at, *got);
+    net->at += *got;
+    return true;
+}
+
+static void art_close(void *context) {
+    ((ArtNet *)context)->closes++;
+}
+
+/* Every request of every test below passes here: only the two hosts are asked, over https, the
+   key goes with a request to the API host and with no other, and never in an address. */
+static bool art_get(void *context, const char *url, const char *allowed_host, const char *key,
+                    PackageHttpResponse *response) {
+    ArtNet *net = (ArtNet *)context;
+    net->requests++;
+    assert(strstr(url, ART_KEY) == NULL);
+    if (strcmp(allowed_host, "www.steamgriddb.com") == 0) {
+        assert(strncmp(url, ART_API, sizeof(ART_API) - 1u) == 0);
+        assert(key != NULL && strcmp(key, ART_KEY) == 0);
+    } else {
+        assert(strcmp(allowed_host, "cdn2.steamgriddb.com") == 0);
+        assert(strncmp(url, "https://cdn2.steamgriddb.com/", 29u) == 0);
+        assert(key == NULL);
+    }
+    snprintf(net->url, sizeof(net->url), "%s", url);
+    snprintf(net->host, sizeof(net->host), "%s", allowed_host);
+    response->refused = net->answer.refused;
+    if (net->answer.status == 0) return false;
+    net->at = 0u;
+    net->opens++;
+    response->http_status = net->answer.status;
+    response->final_url = net->answer.final_url ? net->answer.final_url : net->url;
+    response->has_content_length = net->answer.declared != -2;
+    response->content_length = net->answer.declared >= 0 ? (uint64_t)net->answer.declared
+                                                         : (uint64_t)net->answer.size;
+    response->context = net;
+    response->read = art_read;
+    response->close = art_close;
+    return true;
+}
+
+static bool art_cancelled(void *context) {
+    return ((ArtNet *)context)->cancelled;
+}
+
+static void art_answer(ArtNet *net, int status, const void *body, size_t size) {
+    memset(net, 0, sizeof(*net));
+    net->answer.status = status;
+    net->answer.body = body;
+    net->answer.size = size;
+    net->answer.declared = -1;
+}
+
+/* Runs what the page wants, as the player's worker does, and says what the page then shows. */
+static NkSteamArtStatus art_step(NkSteamArtPage *page, ArtNet *net) {
+    NkSteamArtTask task;
+    if (nk_steam_art_page_take(page, true, ART_KEY, &task)) {
+        assert(nk_steam_art_page_waiting(page));
+        nk_steam_art_task_run(&task, art_get, net, art_cancelled, net);
+        for (size_t i = 0u; i < sizeof(task.key); i++) assert(task.key[i] == '\0');
+        assert(net->opens == net->closes);
+        nk_steam_art_page_finish(page, &task);
+        assert(task.png == NULL && task.preview.rgba_pm == NULL);
+    }
+    nk_steam_art_page_tidy(page);
+    return page->status;
+}
+
+static const char k_art_games[] =
+    "{\"success\":true,\"data\":[{\"id\":77,\"name\":\"Synthetic Game\",\"release_date\":1167609600,"
+    "\"types\":[\"steam\"],\"verified\":true},{\"id\":\"78\",\"name\":\"No number\"},"
+    "{\"id\":79,\"name\":\"Second\\nLine\"}]}";
+static const char k_art_list[] =
+    "{\"success\":true,\"data\":["
+    "{\"id\":1,\"width\":600,\"height\":900,\"url\":\"" ART_PICTURE "\",\"mime\":\"image/png\","
+    "\"thumb\":\"https://cdn2.steamgriddb.com/thumb/one.jpg\",\"author\":{\"name\":\"Someone\"}},"
+    "{\"id\":2,\"width\":600,\"height\":900,\"url\":\"https://example.com/two.png\"},"
+    "{\"id\":3,\"width\":600,\"height\":900,\"url\":\"http://cdn2.steamgriddb.com/three.png\"},"
+    "{\"id\":4,\"width\":600,\"height\":900,\"url\":\"https://cdn2.steamgriddb.com.example.com/4.png\"},"
+    "{\"id\":5,\"width\":600,\"height\":900,\"url\":\"https://cdn2.steamgriddb.com/5.png\",\"nsfw\":true},"
+    "{\"id\":6,\"width\":600,\"height\":900,\"url\":\"https://cdn2.steamgriddb.com/6.png\",\"humor\":true},"
+    "{\"id\":7,\"width\":600,\"height\":900,\"url\":\"https://cdn2.steamgriddb.com/7.webp\","
+    "\"mime\":\"image/webp\"},"
+    "{\"id\":8,\"width\":0,\"height\":900,\"url\":\"https://cdn2.steamgriddb.com/8.png\"}]}";
+
+/* A page brought to the pictures of its game. */
+static void art_page_at_pictures(NkSteamArtPage *page, ArtNet *net) {
+    memset(page, 0, sizeof(*page));
+    nk_steam_art_page_open(page, "Synthetic Game: 100%", "TEST00001");
+    nk_steam_art_page_search(page);
+    art_answer(net, 200, k_art_games, sizeof(k_art_games) - 1u);
+    assert(art_step(page, net) == NK_STEAM_ART_OK && page->stage == NK_STEAM_ART_STAGE_GAMES);
+    nk_steam_art_page_pick_game(page, 0u);
+    art_answer(net, 200, k_art_list, sizeof(k_art_list) - 1u);
+    assert(art_step(page, net) == NK_STEAM_ART_OK && page->stage == NK_STEAM_ART_STAGE_PICTURES);
+}
+
+static void test_steam_art_consent_and_key(void) {
+    static const char *const kBadKeys[] = {NULL, "", "with space", "line\r\nCookie: a", "caf\xC3\xA9"};
+    NkSteamArtPage page;
+    NkSteamArtTask task;
+    ArtNet net;
+    char long_key[NK_STEAM_ART_KEY_MAX + 2u];
+    memset(&page, 0, sizeof(page));
+    art_answer(&net, 200, k_art_games, sizeof(k_art_games) - 1u);
+    /* Opening the page asks for nothing: there is nothing to take before a press. */
+    nk_steam_art_page_open(&page, "Synthetic Game: 100%", "TEST00001");
+    assert(!nk_steam_art_page_take(&page, true, ART_KEY, &task));
+    /* Not turned on: Search sends nothing, and the page says what is missing. */
+    nk_steam_art_page_search(&page);
+    assert(!nk_steam_art_page_take(&page, false, ART_KEY, &task));
+    assert(page.status == NK_STEAM_ART_OFF && !nk_steam_art_page_waiting(&page));
+    /* On, but with no key one header can carry. */
+    for (size_t i = 0u; i < sizeof(kBadKeys) / sizeof(kBadKeys[0]); i++) {
+        nk_steam_art_page_search(&page);
+        assert(!nk_steam_art_page_take(&page, true, kBadKeys[i], &task));
+        assert(page.status == NK_STEAM_ART_NO_KEY);
+    }
+    memset(long_key, 'k', sizeof(long_key) - 1u);
+    long_key[sizeof(long_key) - 1u] = '\0';
+    assert(!nk_steam_art_key_ok(long_key));
+    long_key[NK_STEAM_ART_KEY_MAX] = '\0';
+    assert(nk_steam_art_key_ok(long_key));
+    /* A task without a key sends nothing either, whoever made it. */
+    memset(&task, 0, sizeof(task));
+    task.work = NK_STEAM_ART_WORK_SEARCH;
+    snprintf(task.url, sizeof(task.url), "%s", ART_SEARCH);
+    nk_steam_art_task_run(&task, art_get, &net, NULL, NULL);
+    assert(task.status == NK_STEAM_ART_NO_KEY && net.requests == 0u);
+    /* The native transport is asked for no other pairing of key and host. */
+    {
+        PackageHttpResponse response;
+        assert(!nk_steam_art_native_get(NULL, ART_PICTURE, NK_STEAM_ART_IMAGE_HOST, ART_KEY,
+                                        &response));
+        assert(!nk_steam_art_native_get(NULL, ART_PICTURE, NK_STEAM_ART_API_HOST, ART_KEY,
+                                        &response));
+        assert(!nk_steam_art_native_get(NULL, ART_SEARCH, NK_STEAM_ART_API_HOST, NULL, &response));
+        assert(!nk_steam_art_native_get(NULL, "https://example.com/", "example.com", ART_KEY,
+                                        &response));
+    }
+    printf("[COVER_ART_TEST] steam_art_consent_and_key: PASS\n");
+}
+
+static void test_steam_art_requests(void) {
+    static unsigned char png[ROUTE_PNG_SIZE];
+    const size_t png_size = route_png(png);
+    NkSteamArtPage page;
+    ArtNet net;
+    char url[NK_STEAM_ART_URL_MAX];
+    /* What is sent is the text shown, whole and encoded; blank or path-like text is not sent. */
+    assert(nk_steam_art_search_url("Synthetic Game: 100%", url, sizeof(url)));
+    assert(strcmp(url, ART_SEARCH) == 0);
+    assert(nk_steam_art_search_url("a/../b?c#d", url, sizeof(url)));
+    assert(strcmp(url, ART_API "search/autocomplete/a%2F..%2Fb%3Fc%23d") == 0);
+    assert(!nk_steam_art_search_url("  ", url, sizeof(url)) && url[0] == '\0');
+    assert(!nk_steam_art_search_url("..", url, sizeof(url)));
+    assert(!nk_steam_art_search_url("a\nb", url, sizeof(url)));
+    assert(!nk_steam_art_search_url("a\xFF", url, sizeof(url)));
+    assert(!nk_steam_art_search_url("Synthetic", url, 50u));
+    /* Each kind asks for still PNGs, never adult or joke pictures. */
+    {
+        static const struct { NkSteamGridSlot slot; const char *path; } kinds[] = {
+            {NK_STEAM_GRID_SLOT_PORTRAIT, "grids/game/77?"}, {NK_STEAM_GRID_SLOT_WIDE, "grids/game/77?"},
+            {NK_STEAM_GRID_SLOT_HERO, "heroes/game/77?"}, {NK_STEAM_GRID_SLOT_LOGO, "logos/game/77?"},
+            {NK_STEAM_GRID_SLOT_ICON, "icons/game/77?"}
+        };
+        for (size_t i = 0u; i < sizeof(kinds) / sizeof(kinds[0]); i++) {
+            assert(nk_steam_art_list_url(kinds[i].slot, 77u, url, sizeof(url)));
+            assert(strncmp(url + sizeof(ART_API) - 1u, kinds[i].path, strlen(kinds[i].path)) == 0);
+            assert(strstr(url, "mimes=image/png") && strstr(url, "types=static") &&
+                   strstr(url, "nsfw=false") && strstr(url, "humor=false"));
+        }
+        assert(!nk_steam_art_list_url(NK_STEAM_GRID_SLOT_WIDE, 0u, url, sizeof(url)));
+        assert(!nk_steam_art_list_url((NkSteamGridSlot)99, 77u, url, sizeof(url)));
+    }
+    /* The whole way: one request for each press, and only the picked picture is loaded. */
+    art_page_at_pictures(&page, &net);
+    assert(net.requests == 1u && strcmp(net.url, ART_LIST) == 0);
+    assert(page.game_count == 2u && page.games[0].id == 77u && page.games[0].year == 2007);
+    assert(strcmp(page.games[1].name, "Second Line") == 0 && page.games[1].year == 0);
+    /* Another host, http, a look-alike host, adult, joke, not a PNG and no size: not listed. */
+    assert(page.picture_count == 1u && strcmp(page.pictures[0].url, ART_PICTURE) == 0);
+    assert(strcmp(page.pictures[0].author, "Someone") == 0 && page.png == NULL);
+    art_answer(&net, 200, png, png_size);
+    assert(art_step(&page, &net) == NK_STEAM_ART_OK && net.requests == 0u);
+    nk_steam_art_page_pick_picture(&page, 0u);
+    assert(art_step(&page, &net) == NK_STEAM_ART_OK);
+    assert(net.requests == 1u && strcmp(net.url, ART_PICTURE) == 0);
+    assert(strcmp(net.host, NK_STEAM_ART_IMAGE_HOST) == 0);
+    assert(page.stage == NK_STEAM_ART_STAGE_PICTURE && page.png_size == png_size &&
+           memcmp(page.png, png, png_size) == 0);
+    assert(page.png_width == ROUTE_PNG_W && page.png_height == ROUTE_PNG_H);
+    assert(page.preview.rgba_pm != NULL && page.preview.width <= NK_STEAM_ART_PREVIEW_SIDE);
+    /* Back lets go of it, but only between frames. */
+    assert(nk_steam_art_page_back(&page) && page.stage == NK_STEAM_ART_STAGE_PICTURES);
+    assert(page.png != NULL);
+    nk_steam_art_page_tidy(&page);
+    assert(page.png == NULL && page.preview.rgba_pm == NULL);
+    assert(nk_steam_art_page_back(&page) && nk_steam_art_page_back(&page));
+    assert(page.stage == NK_STEAM_ART_STAGE_ASK && !nk_steam_art_page_back(&page));
+    /* The disc ID instead of the title. */
+    nk_steam_art_page_set_text(&page, page.disc_id);
+    nk_steam_art_page_search(&page);
+    art_answer(&net, 200, k_art_games, sizeof(k_art_games) - 1u);
+    assert(art_step(&page, &net) == NK_STEAM_ART_OK);
+    assert(strcmp(net.url, ART_API "search/autocomplete/TEST00001") == 0);
+    nk_steam_art_page_close(&page);
+    nk_steam_art_page_tidy(&page);
+    printf("[COVER_ART_TEST] steam_art_requests: PASS\n");
+}
+
+static void test_steam_art_errors(void) {
+    static const struct {
+        int http;
+        NkSteamArtStatus search;
+        NkSteamArtStatus picture;
+    } kCodes[] = {
+        {0, NK_STEAM_ART_NOT_REACHED, NK_STEAM_ART_NOT_REACHED},
+        {301, NK_STEAM_ART_OTHER_HOST, NK_STEAM_ART_OTHER_HOST},
+        {302, NK_STEAM_ART_OTHER_HOST, NK_STEAM_ART_OTHER_HOST},
+        {400, NK_STEAM_ART_SERVICE_ERROR, NK_STEAM_ART_SERVICE_ERROR},
+        {401, NK_STEAM_ART_KEY_REFUSED, NK_STEAM_ART_KEY_REFUSED},
+        {403, NK_STEAM_ART_REFUSED, NK_STEAM_ART_REFUSED},
+        {404, NK_STEAM_ART_NOTHING_FOUND, NK_STEAM_ART_PICTURE_GONE},
+        {429, NK_STEAM_ART_TOO_MANY, NK_STEAM_ART_TOO_MANY},
+        {500, NK_STEAM_ART_SERVICE_ERROR, NK_STEAM_ART_SERVICE_ERROR}
+    };
+    static const struct { const char *body; NkSteamArtStatus status; } kBodies[] = {
+        {"", NK_STEAM_ART_BAD_ANSWER},
+        {"<html>login</html>", NK_STEAM_ART_BAD_ANSWER},
+        {"{\"success\":true,\"data\":[", NK_STEAM_ART_BAD_ANSWER},
+        {"[]", NK_STEAM_ART_BAD_ANSWER},
+        {"{\"success\":false,\"errors\":[\"no\"]}", NK_STEAM_ART_BAD_ANSWER},
+        {"{\"success\":true,\"data\":{}}", NK_STEAM_ART_BAD_ANSWER},
+        {"{\"success\":true,\"data\":[]}", NK_STEAM_ART_NOTHING_FOUND},
+        {"{\"success\":true,\"data\":[null,7,{\"id\":-1,\"name\":\"x\"},{\"id\":5}]}",
+         NK_STEAM_ART_NOTHING_FOUND}
+    };
+    static const char kElsewhere[] = "{\"success\":true,\"data\":[{\"id\":1,\"width\":600,"
+                                     "\"height\":900,\"url\":\"https://example.com/1.png\"}]}";
+    NkSteamArtPage page;
+    ArtNet net;
+    /* Every status has a sentence of its own, and no two are the same. */
+    for (int a = NK_STEAM_ART_OFF; a < NK_STEAM_ART_CANCELLED; a++) {
+        const char *text = nk_steam_art_status_text((NkSteamArtStatus)a);
+        assert(text[0] != '\0' && strcmp(nk_steam_art_status_name((NkSteamArtStatus)a), "UNKNOWN"));
+        for (int b = NK_STEAM_ART_OFF; b < a; b++) {
+            assert(strcmp(text, nk_steam_art_status_text((NkSteamArtStatus)b)) != 0);
+        }
+    }
+    for (size_t i = 0u; i < sizeof(kCodes) / sizeof(kCodes[0]); i++) {
+        art_page_at_pictures(&page, &net);
+        nk_steam_art_page_pick_picture(&page, 0u);
+        art_answer(&net, kCodes[i].http, "no", 2u);
+        assert(art_step(&page, &net) == kCodes[i].picture && net.requests == 1u);
+        assert(page.stage == NK_STEAM_ART_STAGE_PICTURES && page.png == NULL);
+        nk_steam_art_page_open(&page, "Synthetic Game", "TEST00001");
+        nk_steam_art_page_search(&page);
+        art_answer(&net, kCodes[i].http, "no", 2u);
+        assert(art_step(&page, &net) == kCodes[i].search && net.requests == 1u);
+        assert(page.stage == NK_STEAM_ART_STAGE_ASK);
+    }
+    for (size_t i = 0u; i < sizeof(kBodies) / sizeof(kBodies[0]); i++) {
+        nk_steam_art_page_search(&page);
+        art_answer(&net, 200, kBodies[i].body, strlen(kBodies[i].body));
+        assert(art_step(&page, &net) == kBodies[i].status);
+    }
+    /* A transport that followed a redirect anyway, one with no client, an answer over the cap
+       by its own word or by its bytes, and one that ends early. */
+    nk_steam_art_page_search(&page);
+    art_answer(&net, 200, k_art_games, sizeof(k_art_games) - 1u);
+    net.answer.final_url = "https://example.com/api/v2/search/autocomplete/x";
+    assert(art_step(&page, &net) == NK_STEAM_ART_OTHER_HOST && net.at == 0u);
+    nk_steam_art_page_search(&page);
+    art_answer(&net, 0, NULL, 0u);
+    net.answer.refused = PACKAGE_HTTP_REFUSED_NO_CLIENT;
+    assert(art_step(&page, &net) == NK_STEAM_ART_NO_CLIENT);
+    nk_steam_art_page_search(&page);
+    art_answer(&net, 200, k_art_games, sizeof(k_art_games) - 1u);
+    net.answer.declared = (int64_t)NK_STEAM_ART_JSON_MAX_BYTES + 1;
+    assert(art_step(&page, &net) == NK_STEAM_ART_TOO_LARGE && net.at == 0u);
+    {
+        char *big = (char *)calloc(1u, NK_STEAM_ART_JSON_MAX_BYTES + 1u);
+        assert(big != NULL);
+        nk_steam_art_page_search(&page);
+        art_answer(&net, 200, big, NK_STEAM_ART_JSON_MAX_BYTES + 1u);
+        net.answer.declared = -2;
+        assert(art_step(&page, &net) == NK_STEAM_ART_TOO_LARGE);
+        free(big);
+    }
+    nk_steam_art_page_search(&page);
+    art_answer(&net, 200, k_art_games, sizeof(k_art_games) - 1u);
+    net.answer.declared = (int64_t)sizeof(k_art_games) + 40;
+    assert(art_step(&page, &net) == NK_STEAM_ART_CUT_SHORT);
+    /* A list whose every address is on another host asks that host for nothing. */
+    nk_steam_art_page_search(&page);
+    art_answer(&net, 200, k_art_games, sizeof(k_art_games) - 1u);
+    assert(art_step(&page, &net) == NK_STEAM_ART_OK);
+    nk_steam_art_page_pick_game(&page, 0u);
+    art_answer(&net, 200, kElsewhere, sizeof(kElsewhere) - 1u);
+    assert(art_step(&page, &net) == NK_STEAM_ART_OTHER_HOST && net.requests == 1u);
+    nk_steam_art_page_close(&page);
+    nk_steam_art_page_tidy(&page);
+    printf("[COVER_ART_TEST] steam_art_errors: PASS\n");
+}
+
+static void test_steam_art_bad_pictures(void) {
+    static const unsigned char kJpeg[] = {0xFFu, 0xD8u, 0xFFu, 0xE0u, 0u, 16u, 'J', 'F', 'I', 'F'};
+    static unsigned char png[ROUTE_PNG_SIZE + 4u];
+    static unsigned char bad[ROUTE_PNG_SIZE];
+    const size_t size = route_png(png);
+    NkSteamArtPage page;
+    ArtNet net;
+    const struct {
+        const void *body;
+        size_t size;
+        NkSteamArtStatus status;
+    } pictures[] = {
+        {kJpeg, sizeof(kJpeg), NK_STEAM_ART_NOT_PNG},
+        {"<html>", 6u, NK_STEAM_ART_NOT_PNG},
+        {png, size - 12u, NK_STEAM_ART_CUT_SHORT},      /* no IEND */
+        {png, 200u, NK_STEAM_ART_CUT_SHORT},
+        {png, size + 4u, NK_STEAM_ART_CUT_SHORT},       /* bytes after it */
+        {bad, size, NK_STEAM_ART_CUT_SHORT}             /* whole chunks, broken pixels */
+    };
+    memcpy(bad, png, size);
+    bad[8u + 25u + 8u] = 0u;   /* the zlib header, right after IDAT's length and type */
+    for (size_t i = 0u; i < sizeof(pictures) / sizeof(pictures[0]); i++) {
+        art_page_at_pictures(&page, &net);
+        nk_steam_art_page_pick_picture(&page, 0u);
+        art_answer(&net, 200, pictures[i].body, pictures[i].size);
+        assert(art_step(&page, &net) == pictures[i].status);
+        assert(page.png == NULL && page.preview.rgba_pm == NULL &&
+               page.stage == NK_STEAM_ART_STAGE_PICTURES);
+    }
+    /* Too many pixels, by its header alone: 4096 x 4096 is within the side cap and over the
+       pixel cap, and 4097 is over the side cap. Nothing is decoded. */
+    memcpy(bad, png, size);
+    put_be32(bad + 16, 4096u);
+    put_be32(bad + 20, 4096u);
+    nk_steam_art_page_pick_picture(&page, 0u);
+    art_answer(&net, 200, bad, size);
+    assert(art_step(&page, &net) == NK_STEAM_ART_TOO_LARGE);
+    put_be32(bad + 16, 4097u);
+    put_be32(bad + 20, 1u);
+    nk_steam_art_page_pick_picture(&page, 0u);
+    art_answer(&net, 200, bad, size);
+    assert(art_step(&page, &net) == NK_STEAM_ART_TOO_LARGE);
+    /* Too many bytes, by its own word, and fewer than it said. */
+    nk_steam_art_page_pick_picture(&page, 0u);
+    art_answer(&net, 200, png, size);
+    net.answer.declared = (int64_t)NK_STEAM_GRID_PICTURE_MAX_BYTES + 1;
+    assert(art_step(&page, &net) == NK_STEAM_ART_TOO_LARGE && net.at == 0u);
+    nk_steam_art_page_pick_picture(&page, 0u);
+    art_answer(&net, 200, png, size);
+    net.answer.declared = (int64_t)size + 1;
+    assert(art_step(&page, &net) == NK_STEAM_ART_CUT_SHORT);
+    nk_steam_art_page_pick_picture(&page, 0u);
+    art_answer(&net, 200, png, size);
+    net.answer.fail_read = true;
+    assert(art_step(&page, &net) == NK_STEAM_ART_CUT_SHORT && page.png == NULL);
+    nk_steam_art_page_close(&page);
+    nk_steam_art_page_tidy(&page);
+    printf("[COVER_ART_TEST] steam_art_bad_pictures: PASS\n");
+}
+
+static void test_steam_art_cancel(void) {
+    static unsigned char png[ROUTE_PNG_SIZE];
+    const size_t size = route_png(png);
+    NkSteamArtPage page;
+    NkSteamArtTask task;
+    ArtNet net;
+    /* Cancelled before it starts: no request. While it reads: nothing is kept. */
+    art_page_at_pictures(&page, &net);
+    nk_steam_art_page_pick_picture(&page, 0u);
+    art_answer(&net, 200, png, size);
+    net.cancelled = true;
+    assert(art_step(&page, &net) == NK_STEAM_ART_CANCELLED && net.requests == 0u);
+    nk_steam_art_page_pick_picture(&page, 0u);
+    art_answer(&net, 200, png, size);
+    net.cancel_on_read = true;
+    assert(art_step(&page, &net) == NK_STEAM_ART_CANCELLED && page.png == NULL);
+    /* Cancel on the page while the request is out: a second press waits, and the late answer
+       of the first is dropped though it arrived whole. */
+    nk_steam_art_page_pick_picture(&page, 0u);
+    art_answer(&net, 200, png, size);
+    assert(nk_steam_art_page_take(&page, true, ART_KEY, &task));
+    nk_steam_art_page_pick_picture(&page, 0u);
+    assert(page.wanted == NK_STEAM_ART_WORK_NONE);   /* busy: the press is not taken */
+    assert(nk_steam_art_page_back(&page) && page.cancel);
+    assert(!nk_steam_art_page_waiting(&page) && page.stage == NK_STEAM_ART_STAGE_PICTURES);
+    nk_steam_art_page_pick_picture(&page, 0u);
+    assert(page.wanted == NK_STEAM_ART_WORK_PICTURE);
+    {
+        NkSteamArtTask second;
+        assert(!nk_steam_art_page_take(&page, true, ART_KEY, &second));
+        nk_steam_art_task_run(&task, art_get, &net, NULL, NULL);
+        assert(task.status == NK_STEAM_ART_OK && task.png != NULL);
+        nk_steam_art_page_finish(&page, &task);
+        assert(page.png == NULL && page.stage == NK_STEAM_ART_STAGE_PICTURES);
+        assert(nk_steam_art_page_take(&page, true, ART_KEY, &second));
+        nk_steam_art_page_close(&page);   /* the page goes while it is out */
+        nk_steam_art_task_run(&second, art_get, &net, NULL, NULL);
+        nk_steam_art_page_finish(&page, &second);
+        assert(page.png == NULL && page.busy == NK_STEAM_ART_WORK_NONE);
+    }
+    printf("[COVER_ART_TEST] steam_art_cancel: PASS\n");
+}
+
+/* The loopback server's side of nk_steam_art_native_get: one GET, no redirect followed, the key
+   as the one header it goes in. */
+static bool lb_steam_art_get(void *context, const char *url, const char *allowed_host,
+                             const char *key, PackageHttpResponse *response) {
+    LbServer *srv = (LbServer *)context;
+    const PackageHttpOptions options = {NK_STEAM_ART_USER_AGENT, NULL};
+    srv->bearer = key;
+    return package_http_open_once(lb_get_once, context, &options, url, allowed_host, response);
+}
+
+static void test_steam_art_over_loopback(void) {
+    static unsigned char png[ROUTE_PNG_SIZE];
+    const LbReply replies[] = {
+        {200, NULL, "application/json", (const unsigned char *)k_art_games, sizeof(k_art_games) - 1u, -1},
+        {200, NULL, "application/json", (const unsigned char *)k_art_list, sizeof(k_art_list) - 1u, -1},
+        {302, "https://example.com/one.png", NULL, (const unsigned char *)"", 0u, -1},
+        {200, NULL, "image/png", png, sizeof(png), -1},
+        {429, NULL, "application/json", (const unsigned char *)"{}", 2u, -1}
+    };
+    static LbServer srv;
+    NkSteamArtPage page;
+    NkSteamArtTask task;
+    assert(route_png(png) == sizeof(png));
+    memset(&page, 0, sizeof(page));
+    lb_start(&srv, replies, sizeof(replies) / sizeof(replies[0]));
+    nk_steam_art_page_open(&page, "Synthetic Game: 100%", "TEST00001");
+    for (size_t step = 0u; step < 5u; step++) {
+        static const NkSteamArtStatus kExpected[] = {NK_STEAM_ART_OK, NK_STEAM_ART_OK,
+                                                     NK_STEAM_ART_OTHER_HOST, NK_STEAM_ART_OK,
+                                                     NK_STEAM_ART_TOO_MANY};
+        if (step == 0u) nk_steam_art_page_search(&page);
+        else if (step == 1u) nk_steam_art_page_pick_game(&page, 0u);
+        else if (step < 4u) nk_steam_art_page_pick_picture(&page, 0u);
+        else {
+            nk_steam_art_page_open(&page, "Again", "TEST00001");
+            nk_steam_art_page_search(&page);
+        }
+        assert(nk_steam_art_page_take(&page, true, ART_KEY, &task));
+        nk_steam_art_task_run(&task, lb_steam_art_get, &srv, NULL, NULL);
+        nk_steam_art_page_finish(&page, &task);
+        assert(page.status == kExpected[step] && srv.served == step + 1u);
+        if (step == 3u) assert(page.png_size == sizeof(png) && !memcmp(page.png, png, sizeof(png)));
+    }
+    /* What went over the wire: the key to the API host only, and the redirect not followed. */
+    for (size_t i = 0u; i < srv.served; i++) {
+        const bool api = strstr(srv.requests[i], "Host: www.steamgriddb.com\r\n") != NULL;
+        assert(api == (i != 2u && i != 3u));
+        assert(api || strstr(srv.requests[i], "Host: cdn2.steamgriddb.com\r\n") != NULL);
+        assert((strstr(srv.requests[i], "Authorization: Bearer " ART_KEY "\r\n") != NULL) == api);
+        assert((strstr(srv.requests[i], ART_KEY) != NULL) == api);
+        assert(strstr(srv.requests[i], "User-Agent: NakagawaRecomp/SteamArtwork\r\n") != NULL);
+    }
+    assert(strstr(srv.requests[0],
+                  "GET /api/v2/search/autocomplete/Synthetic%20Game%3A%20100%25 HTTP/1.1\r\n") ==
+           srv.requests[0]);
+    nk_steam_art_page_close(&page);
+    nk_steam_art_page_tidy(&page);
+    lb_finish(&srv);
+    printf("[COVER_ART_TEST] steam_art_over_loopback: PASS\n");
+}
+
 /* Discs with no cover art this session are remembered by SHA-1 (any case). */
 static void test_session_misses(void) {
     NkCoverArtMisses *misses = (NkCoverArtMisses *)calloc(1u, sizeof(*misses));
@@ -1215,6 +1728,12 @@ int main(void) {
     test_redirect_refused();
     test_cache_lock_and_late_cancel();
     test_route_over_loopback();
+    test_steam_art_consent_and_key();
+    test_steam_art_requests();
+    test_steam_art_errors();
+    test_steam_art_bad_pictures();
+    test_steam_art_cancel();
+    test_steam_art_over_loopback();
     test_session_misses();
 
     native_test_assert_real_config_untouched();

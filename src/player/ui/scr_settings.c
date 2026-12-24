@@ -2973,7 +2973,7 @@ static float settings_consent_text_max(NkUi *ui, NkUiId text, float height) {
    past rows the box has clipped away, and a move down must reach each row in turn. `after` is
    the control under the last row (Developer log while it shows, else BACK). */
 typedef struct {
-    NkUiId order[12];
+    NkUiId order[16];
     size_t count;
     NkUiId after;
 } SettingsOnlineNav;
@@ -3132,6 +3132,8 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
             const char *local_play_sentence =
                 safe_text(model->local_play_sentence, NK_UI_STR(SETTINGS_LOCAL_PLAY_OFF_SENTENCE));
             WizardRow rows[12]; /* includes Discord status, Show news and the account row */
+            /* Steam artwork (#2810): only where Add to Steam can work, or while it is stored On. */
+            const bool steam_art_row = model->steam_art_available || model->steam_art;
             size_t row_count = 0u;
             rows[row_count++] = (WizardRow){NK_UI_STR(SETTINGS_DEVELOPER_MODE),
                                             settings_on_off(model->developer_mode),
@@ -3191,6 +3193,7 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
             nav.order[nav.count++] = PLAYER_UI_ID_SETTINGS_ONLINE_PLAY;
             nav.order[nav.count++] = PLAYER_UI_ID_SETTINGS_LOCAL_PLAY_TOGGLE;
             nav.order[nav.count++] = PLAYER_UI_ID_SETTINGS_COVER_ART;
+            if (steam_art_row) nav.order[nav.count++] = PLAYER_UI_ID_SETTINGS_STEAM_ART;
             if (news_row) nav.order[nav.count++] = PLAYER_UI_ID_SETTINGS_NEWS;
             nav.order[nav.count++] = PLAYER_UI_ID_SETTINGS_CHEATS;
             if (model->achievements_available || model->achievements_enabled) {
@@ -3245,6 +3248,24 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                                   NK_UI_STR(SETTINGS_DOWNLOAD_COVER_ART), k_cover_art_sentence,
                                   model->download_cover_art, inner - 32.0f, &column)) {
                 *result = settings_op(PLAYER_UI_SETTINGS_TOGGLE_COVER_ART);
+            }
+            column.down = settings_online_down(&nav, PLAYER_UI_ID_SETTINGS_STEAM_ART);
+            if (steam_art_row) {
+                /* Its long name would widen every row's button, so it stacks on its own and is
+                   not one of the measured rows above. */
+                const WizardRow steam_art_only = {NK_UI_STR(SETTINGS_STEAM_ART),
+                                                  settings_on_off(model->steam_art), ""};
+                WizardColumn steam_art = scr_wizard_column(ui, &steam_art_only, 1u,
+                                                           inner - 32.0f, false);
+                steam_art.stacked = true;
+                steam_art.down = column.down;
+                if (scr_wizard_value(ui, PLAYER_UI_ID_SETTINGS_STEAM_ART, SET_ID_TEXT + 0xBC0u,
+                                     NK_UI_STR(SETTINGS_STEAM_ART),
+                                     settings_on_off(model->steam_art),
+                                     NK_UI_STR(SETTINGS_STEAM_ART_SENTENCE), model->steam_art,
+                                     inner - 32.0f, &steam_art)) {
+                    *result = settings_op(PLAYER_UI_SETTINGS_OPEN_STEAM_ART);
+                }
             }
             column.down = settings_online_down(&nav, PLAYER_UI_ID_SETTINGS_NEWS);
             if (news_row) {
@@ -3325,6 +3346,105 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
             }
         }
         break;
+    case PLAYER_UI_SETTINGS_PAGE_STEAM_ART: {
+        /* Steam artwork from SteamGridDB (#2810): the only way it turns on. The text names both
+           hosts and everything sent, and scrolls in its own box between the title and the
+           buttons, as RetroAchievements' card does. The model has the key's length only. */
+        const NkUiId consent_text = PLAYER_UI_ID_STEAM_ART_CONSENT_TEXT;
+        const bool scrolls = settings_card_scroll(ui, consent_text);
+        const bool has_key = model->steam_art_key_chars > 0u;
+        char stars[NK_STEAM_ART_KEY_MAX + 1u];
+        size_t star_count = model->steam_art_key_chars;
+        NkUiLayout text_box = layout_make(NK_UI_LAYOUT_COLUMN, sizing_grow(), sizing_fit(),
+                                          NK_UI_DIALOG_GAP);
+        static const char *const sends[] = {
+            NK_UI_STR(SETTINGS_STEAM_ART_SEND_SEARCH),
+            NK_UI_STR(SETTINGS_STEAM_ART_SEND_PICTURE),
+            NK_UI_STR(SETTINGS_STEAM_ART_SEND_IP),
+            NK_UI_STR(SETTINGS_STEAM_ART_NOT_SENT)
+        };
+        /* A long key's stars still fit the row. */
+        if (star_count > 16u) star_count = 16u;
+        memset(stars, '*', star_count);
+        stars[star_count] = '\0';
+        text_box.height.max = settings_consent_text_max(ui, consent_text, height);
+        text_box.scroll = true;
+        scr_flow_eyebrow(ui, FLOW_MARK_DIAMOND, "SteamGridDB", theme->info);
+        nk_ui_text_role(ui, FLOW_ID_TITLE, NK_UI_STR(STEAM_ART_TITLE), NK_UI_TYPE_TITLE,
+                        theme->paper);
+        if (!nk_ui_begin_container(ui, consent_text, &text_box, NULL)) break;
+        if (scrolls) {
+            nk_ui_text_role(ui, SET_ID_TEXT + 0xBD0u, NK_UI_STR(SETTINGS_CONSENT_SCROLL_HINT),
+                            NK_UI_TYPE_CAPTION, theme->muted);
+        }
+        nk_ui_text_role(ui, FLOW_ID_LEAD, NK_UI_STR(SETTINGS_STEAM_ART_LEAD), NK_UI_TYPE_BODY_S,
+                        theme->paper);
+        if (scr_wizard_box_begin(ui, 0u)) {
+            nk_ui_text_role(ui, SET_ID_TEXT + 0xBD1u, NK_UI_STR(SETTINGS_STEAM_ART_DATA_HEADING),
+                            NK_UI_TYPE_BODY, theme->paper);
+            for (size_t i = 0u; i < sizeof(sends) / sizeof(sends[0]); ++i) {
+                nk_ui_text_role(ui, (NkUiId)(SET_ID_TEXT + 0xBD2u + (NkUiId)i), sends[i],
+                                NK_UI_TYPE_BODY_S, theme->paper);
+            }
+            nk_ui_end_container(ui);
+        }
+        nk_ui_end_container(ui); /* consent_text */
+        {
+            const WizardRow key_row = {NK_UI_STR(SETTINGS_STEAM_ART_KEY),
+                                       has_key ? stars : NK_UI_STR(SETTINGS_ENTER),
+                                       NK_UI_STR(SETTINGS_STEAM_ART_KEY_HINT)};
+            WizardColumn column = scr_wizard_column(ui, &key_row, 1u, inner, true);
+            if (scr_wizard_value(ui, PLAYER_UI_ID_STEAM_ART_KEY, SET_ID_TEXT + 0xBC8u, key_row.name,
+                                 key_row.value, key_row.sentence, false, inner, &column)) {
+                *result = settings_op(PLAYER_UI_SETTINGS_EDIT_STEAM_ART_KEY);
+            }
+        }
+        if (model->steam_art_key_note != NULL && model->steam_art_key_note[0] != '\0') {
+            nk_ui_text_role(ui, SET_ID_TEXT + 0xBD8u, model->steam_art_key_note,
+                            NK_UI_TYPE_CAPTION, theme->muted);
+        }
+        {
+            NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(),
+                                         NK_UI_SPACE_3);
+            NkUiFlowRow flow;
+            row.padding_top = NK_UI_SPACE_1;
+            if (nk_ui_flow_begin(ui, &flow, FLOW_ID_ACTIONS, &row, inner)) {
+                const char *leave = model->steam_art ? NK_UI_STR(SETTINGS_BACK)
+                                                     : NK_UI_STR(SETTINGS_NOT_NOW);
+                if (!model->steam_art) {
+                    const uint32_t flags =
+                        NK_UI_BUTTON_PRIMARY | (has_key ? 0u : NK_UI_BUTTON_DISABLED);
+                    nk_ui_flow_item(ui, &flow, nk_ui_button_width(ui, NK_UI_STR(SETTINGS_TURN_ON), flags));
+                    if (nk_ui_button(ui, PLAYER_UI_ID_STEAM_ART_TURN_ON, NK_UI_STR(SETTINGS_TURN_ON),
+                                     flags)) {
+                        *result = settings_op(PLAYER_UI_SETTINGS_STEAM_ART_TURN_ON);
+                    }
+                }
+                nk_ui_flow_item(ui, &flow, nk_ui_button_width(ui, leave, 0u));
+                if (nk_ui_button(ui, PLAYER_UI_ID_STEAM_ART_NOT_NOW, leave, 0u)) {
+                    *result = settings_op(PLAYER_UI_SETTINGS_BACK);
+                }
+                if (model->steam_art) {
+                    nk_ui_flow_item(ui, &flow,
+                                    nk_ui_button_width(ui, NK_UI_STR(SETTINGS_STEAM_ART_TURN_OFF), 0u));
+                    if (nk_ui_button(ui, PLAYER_UI_ID_STEAM_ART_TURN_OFF,
+                                     NK_UI_STR(SETTINGS_STEAM_ART_TURN_OFF), 0u)) {
+                        *result = settings_op(PLAYER_UI_SETTINGS_STEAM_ART_TURN_OFF);
+                    }
+                }
+                if (has_key) {
+                    nk_ui_flow_item(ui, &flow,
+                                    nk_ui_button_width(ui, NK_UI_STR(SETTINGS_STEAM_ART_REMOVE_KEY), 0u));
+                    if (nk_ui_button(ui, PLAYER_UI_ID_STEAM_ART_REMOVE_KEY,
+                                     NK_UI_STR(SETTINGS_STEAM_ART_REMOVE_KEY), 0u)) {
+                        *result = settings_op(PLAYER_UI_SETTINGS_STEAM_ART_REMOVE_KEY);
+                    }
+                }
+                nk_ui_flow_end(ui, &flow);
+            }
+        }
+        break;
+    }
     case PLAYER_UI_SETTINGS_PAGE_CHEAT_DB:
     case PLAYER_UI_SETTINGS_PAGE_CHEAT_DB_CONFIRM: {
         const bool confirm = model->page == PLAYER_UI_SETTINGS_PAGE_CHEAT_DB_CONFIRM;

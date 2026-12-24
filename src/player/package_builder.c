@@ -1111,6 +1111,18 @@ bool package_http_open_once(PackageHttpGetOnce get_once, void *get_context,
 
 static const char k_request_cancelled[] = "refused: the request was canceled";
 
+/* A key fit for one Authorization header: visible ASCII only, so it can neither end the header
+   nor start another. */
+static bool bearer_key_sendable(const char *key) {
+    size_t length = 0u;
+    if (!key) return false;
+    for (; key[length]; length++) {
+        if (length >= PACKAGE_HTTP_KEY_MAX || (unsigned char)key[length] <= 0x20u ||
+            (unsigned char)key[length] >= 0x7fu) return false;
+    }
+    return length > 0u;
+}
+
 #if defined(_WIN32) || defined(_WIN64)
 /* One lock guards whether a cancel came and which slot is in a call: package_http_cancel closes
  * only the handle of a call in progress, and every other close is the request's own
@@ -1329,7 +1341,7 @@ const char *package_builder_native_session_user_agent(const PackageHttpOptions *
 static bool winhttp_open_request(void *context, const char *url, const char *allowed_hosts,
                                  PackageHttpResponse *response, const char *method,
                                  const char *content_type, const void *body, size_t body_size,
-                                 bool follow_redirects, bool require_success) {
+                                 bool follow_redirects, bool require_success, const char *key) {
     const PackageHttpOptions *options = (const PackageHttpOptions *)context;
     WinHttpUserAgent user_agent;
     WCHAR wide_method[16];
@@ -1370,6 +1382,18 @@ static bool winhttp_open_request(void *context, const char *url, const char *all
         }
         header_ptr = headers;
         header_length = (DWORD)-1;
+    }
+    if (key) {
+        /* The header and the request end here: a key never follows a redirect. */
+        static const WCHAR k_prefix[] = L"Authorization: Bearer ";
+        size_t at = sizeof(k_prefix) / sizeof(k_prefix[0]) - 1u;
+        if (follow_redirects || header_ptr != WINHTTP_NO_ADDITIONAL_HEADERS ||
+            !bearer_key_sendable(key)) return false;
+        memcpy(headers, k_prefix, sizeof(k_prefix));
+        for (const char *c = key; *c; c++) headers[at++] = (WCHAR)(unsigned char)*c;
+        headers[at] = L'\0';
+        header_ptr = headers;
+        header_length = (DWORD)at;
     }
     request_body_size = (DWORD)body_size;
     request_body = body_size != 0u ? (LPVOID)body : WINHTTP_NO_REQUEST_DATA;
@@ -1502,7 +1526,7 @@ static bool winhttp_open_request(void *context, const char *url, const char *all
 static bool winhttp_open(void *context, const char *url, const char *allowed_hosts,
                          PackageHttpResponse *response) {
     return winhttp_open_request(context, url, allowed_hosts, response, "GET", NULL, NULL, 0u,
-                                true, true);
+                                true, true, NULL);
 }
 #endif
 
@@ -1569,15 +1593,18 @@ enum {
     NK_CURLOPT_SSL_VERIFYPEER = 64,
     NK_CURLOPT_SSL_VERIFYHOST = 81,
     NK_CURLOPT_NOSIGNAL = 99,
+    NK_CURLOPT_HTTPAUTH = 107,
     NK_CURLOPT_CONNECTTIMEOUT_MS = 156,
     NK_CURLOPT_PROTOCOLS = 181,
     NK_CURLOPT_SUPPRESS_CONNECT_HEADERS = 265,
+    NK_CURLOPT_XOAUTH2_BEARER = 10220,
     NK_CURLOPT_PROTOCOLS_STR = 10318,
     NK_CURLOPT_WRITEFUNCTION = 20011,
     NK_CURLOPT_HEADERFUNCTION = 20079,
     NK_CURLINFO_RESPONSE_CODE = 0x200002,
     NK_CURLINFO_CONTENT_LENGTH_DOWNLOAD_T = 0x60000F,
     NK_CURLPROTO_HTTPS = 2,
+    NK_CURLAUTH_BEARER = 64,
     NK_CURLPAUSE_CONT = 0,
     NK_CURLMSG_DONE = 1,
     NK_CURL_GLOBAL_DEFAULT = 3,
@@ -1974,6 +2001,12 @@ static bool curl_request_open(const PackageCurlClient *client, const char *url,
     request->easy = api->easy_init();
     request->multi = api->multi_init();
     if (!request->easy || !request->multi || !curl_request_configure(request, url, user_agent) ||
+        /* The key as "Authorization: Bearer", from libcurl's own option for it: sent to the
+           server only, never to a proxy, and no redirect is followed. */
+        (client->key &&
+         (!bearer_key_sendable(client->key) ||
+          api->easy_setopt(request->easy, NK_CURLOPT_HTTPAUTH, (long)NK_CURLAUTH_BEARER) != 0 ||
+          api->easy_setopt(request->easy, NK_CURLOPT_XOAUTH2_BEARER, client->key) != 0)) ||
         api->multi_add_handle(request->multi, request->easy) != 0) {
         hop->failure = "libcurl did not take the request";
         curl_request_free(request);
@@ -2108,19 +2141,21 @@ typedef bool (*PackageNativeRequest)(void *context, const char *url, const char 
                                      PackageHttpResponse *response, const char *method,
                                      const char *content_type, const void *body,
                                      size_t body_size, bool follow_redirects,
-                                     bool require_success);
+                                     bool require_success, const char *key);
 #if PACKAGE_HTTP_WINHTTP
 static const PackageHttpOpen k_native_open = winhttp_open;
 static const PackageNativeRequest k_native_request = winhttp_open_request;
 #elif PACKAGE_HTTP_SYSTEM_CURL
 static bool curl_native(void *context, const char *url, const char *allowed_hosts,
-                        PackageHttpResponse *response, bool follow, bool require_success) {
+                        PackageHttpResponse *response, bool follow, bool require_success,
+                        const char *key) {
     const PackageHttpOptions *options = (const PackageHttpOptions *)context;
     PackageCurlClient client;
     bool sidecar;
     if (!response) return false;
     client.api = curl_system_api(&sidecar);
     client.cancel = options ? options->cancel : NULL;
+    client.key = key;
     if (sidecar && !http_cancel_requested(client.cancel)) {
         memset(response, 0, sizeof(*response));
         response->refused = PACKAGE_HTTP_REFUSED_LOCAL_CURL;
@@ -2132,7 +2167,7 @@ static bool curl_native(void *context, const char *url, const char *allowed_host
 
 static bool curl_open(void *context, const char *url, const char *allowed_hosts,
                       PackageHttpResponse *response) {
-    return curl_native(context, url, allowed_hosts, response, true, true);
+    return curl_native(context, url, allowed_hosts, response, true, true, NULL);
 }
 
 /* GET only, in the shapes its callers use: redirects followed, or one request, and the answer
@@ -2141,16 +2176,17 @@ static bool curl_open(void *context, const char *url, const char *allowed_hosts,
 static bool curl_open_request(void *context, const char *url, const char *allowed_hosts,
                               PackageHttpResponse *response, const char *method,
                               const char *content_type, const void *body, size_t body_size,
-                              bool follow_redirects, bool require_success) {
+                              bool follow_redirects, bool require_success, const char *key) {
     (void)content_type;
     (void)body;
     if (!response) return false;
     memset(response, 0, sizeof(*response));
     if (!method || strcmp(method, "GET") != 0 || body_size != 0u ||
-        (require_success && !follow_redirects)) {
+        (require_success && !follow_redirects) || (key && follow_redirects)) {
         return false;
     }
-    return curl_native(context, url, allowed_hosts, response, follow_redirects, require_success);
+    return curl_native(context, url, allowed_hosts, response, follow_redirects, require_success,
+                       key);
 }
 
 static const PackageHttpOpen k_native_open = curl_open;
@@ -2173,7 +2209,17 @@ bool package_builder_native_transport_request(
         return false;
     }
     return k_native_request(options, url, allowed_hosts, response, method, content_type,
-                            body, body_size, false, false);
+                            body, body_size, false, false, NULL);
+}
+
+bool package_builder_native_transport_get_with_key(
+    void *options, const char *url, const char *key_host, const char *key,
+    PackageHttpResponse *response) {
+    if (response) memset(response, 0, sizeof(*response));
+    if (!k_native_request || !response || !key_host || strchr(key_host, ';') ||
+        !allowed_url(url, key_host) || !bearer_key_sendable(key)) return false;
+    return k_native_request(options, url, key_host, response, "GET", NULL, NULL, 0u, false, false,
+                            key);
 }
 
 bool package_builder_native_transport_get_following(
@@ -2183,7 +2229,7 @@ bool package_builder_native_transport_get_following(
         return false;
     }
     return k_native_request(options, url, allowed_hosts, response, "GET", NULL, NULL, 0u,
-                            true, false);
+                            true, false, NULL);
 }
 
 static void prereq_path_too_long(char *code, size_t code_size, char *message,

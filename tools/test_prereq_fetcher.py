@@ -2008,7 +2008,8 @@ ACHIEVEMENTS_VENDORED_TREE = "third_party/rcheevos"
 DISCORD_PRESENCE_PATHS = ("src/player/discord_presence.c", "src/player/discord_presence.h")
 DISCORD_PIPE_PREFIX = "discord-ipc-"
 # The native transport callers: the prerequisite bootstrap (in package_builder.c), the
-# update check, opt-in RetroAchievements requests from main.c, opt-in cover art (#2632), and
+# update check, opt-in RetroAchievements requests from main.c, opt-in cover art (#2632), opt-in
+# Steam artwork (#2810), and
 # the Online play server list (#1139) and About news (#4897). Another caller is a new egress
 # and must name its documented host and opt-in.
 COVER_ART_HOSTS = frozenset({"thumbnails.libretro.com"})
@@ -2017,9 +2018,16 @@ NATIVE_TRANSPORT_CALLERS = frozenset({
     "src/player/update_check.c",
     "src/player/main.c",
     "src/player/cover_art.c",
+    "src/player/steam_art.c",
     "src/player/adhoc_servers.c",
     "src/player/news.c",
 })
+
+# Steam artwork (#2810; owner decisions 2026-11-24 and 2026-11-30): opt-in and off by default. The
+# search and the lists go to the API host with the user's own key, the picked picture comes from the
+# image host without it.
+STEAM_ART_API_HOST = "www.steamgriddb.com"
+STEAM_ART_IMAGE_HOST = "cdn2.steamgriddb.com"
 
 # Shipped code: everything under src/ and the Python the player runs. The player runs
 # tools/nk_cli.py (report, build-package), and BUILD PACKAGE runs the Makefile's
@@ -2079,12 +2087,12 @@ def network_egress_offenders(root: Path) -> list[str]:
     return offenders
 
 
-# The transport's three declarations, in package_builder.h: the download transport, the one
-# request RetroAchievements makes through it (#1316) and the cheat database's GET that follows a
-# redirect within its host (#5244). Any other mention of the names is a use.
+# The transport's four declarations, in package_builder.h: the download transport, the one
+# request RetroAchievements makes through it (#1316), the cheat database's GET that follows a
+# redirect within its host (#5244) and the GET with the user's own key for one host (#2810). Any other mention of the names is a use.
 NATIVE_TRANSPORT_PROTOTYPE = re.compile(
     r"\bPackageHttpOpen\s+package_builder_native_transport\s*\(\s*void\s*\)\s*;"
-    r"|\bbool\s+package_builder_native_transport_(?:request|get_following)\s*\([^;{]*\)\s*;")
+    r"|\bbool\s+package_builder_native_transport_(?:request|get_following|get_with_key)\s*\([^;{]*\)\s*;")
 
 
 def native_transport_callers(root: Path) -> set[str]:
@@ -2101,15 +2109,16 @@ def native_transport_callers(root: Path) -> set[str]:
 
 
 # The platform's credential store (Windows Credential Manager): its read, write and delete. Only the
-# three player_ach_credential_* wrappers in src/player/main.c call them, because a UI regression
-# build's wrappers keep the token in the run's memory instead (#4760). The bare name counts, so a
+# three player_ach_credential_* wrappers and the three player_steam_art_credential_* ones (#2810) in
+# src/player/main.c call them, because in a UI regression build the first keep the token in the run's
+# memory instead (#4760) and the others do nothing. The bare name counts, so a
 # function pointer or a macro alias is found like a call, and so does Windows' own API.
 CREDENTIAL_STORE_USE = re.compile(
     r"\b(?:nk_platform_credential_(?:read|write|delete)|Cred(?:Read|Write|Delete)[AW]?)\b")
 CREDENTIAL_STORE_LAYER = frozenset({"src/core/nk_platform.h", "src/core/nk_platform_posix.c",
                                     "src/core/nk_platform_win32.c"})
 CREDENTIAL_STORE_WRAPPER = re.compile(
-    r"^static bool player_ach_credential_(?:read|write|delete)\([^;{}]*\)\s*\{.*?^}\n",
+    r"^static bool player_(?:ach|steam_art)_credential_(?:read|write|delete)\([^;{}]*\)\s*\{.*?^}\n",
     re.MULTILINE | re.DOTALL)
 
 
@@ -2315,6 +2324,8 @@ class TestNetworkEgressAllowlist(unittest.TestCase):
             "WRITEDATA": "10001", "URL": "10002", "USERAGENT": "10018", "LOW_SPEED_LIMIT": "19",
             "LOW_SPEED_TIME": "20", "HEADERDATA": "10029", "FOLLOWLOCATION": "52",
             "SSL_VERIFYPEER": "64", "SSL_VERIFYHOST": "81", "NOSIGNAL": "99",
+            # The user's own key for one named host (#2810), set for no other request.
+            "HTTPAUTH": "107", "XOAUTH2_BEARER": "10220",
             "CONNECTTIMEOUT_MS": "156", "PROTOCOLS": "181", "SUPPRESS_CONNECT_HEADERS": "265",
             "PROTOCOLS_STR": "10318", "WRITEFUNCTION": "20011", "HEADERFUNCTION": "20079"})
 
@@ -2464,6 +2475,49 @@ class TestNetworkEgressAllowlist(unittest.TestCase):
         pstate = (REPO_ROOT / "src" / "player" / "player_state.c").read_text(encoding="utf-8")
         self.assertIn("settings->download_cover_art = false;", pstate)
 
+    def test_steam_art_reaches_only_its_two_documented_hosts(self) -> None:
+        header = (REPO_ROOT / "src" / "player" / "steam_art.h").read_text(encoding="utf-8")
+        impl = (REPO_ROOT / "src" / "player" / "steam_art.c").read_text(encoding="utf-8")
+        main = (REPO_ROOT / "src" / "player" / "main.c").read_text(encoding="utf-8")
+        builder = (REPO_ROOT / "src" / "player" / "package_builder.c").read_text(encoding="utf-8")
+        pstate = (REPO_ROOT / "src" / "player" / "player_state.c").read_text(encoding="utf-8")
+        hosts = dict(re.findall(r'#define NK_STEAM_ART_(API|IMAGE)_HOST "([^"]*)"', header))
+        self.assertEqual(hosts, {"API": STEAM_ART_API_HOST, "IMAGE": STEAM_ART_IMAGE_HOST})
+        self.assertIn('#define NK_STEAM_ART_API_URL_PREFIX "https://" NK_STEAM_ART_API_HOST "/api/v2/"',
+                      header)
+        self.assertEqual(re.findall(r"https?://[A-Za-z0-9.-]+", impl), [])
+        # The key goes through the one keyed GET, to the API host; the picture's request has none.
+        self.assertEqual(impl.count("package_builder_native_transport_get_with_key("), 1)
+        self.assertRegex(impl, r"package_builder_native_transport_get_with_key\(options, url, "
+                               r"NK_STEAM_ART_API_HOST,\s*key, response\)")
+        self.assertRegex(impl, r'package_builder_native_transport_request\(options, url, '
+                               r'NK_STEAM_ART_IMAGE_HOST, "GET",\s*NULL, NULL, 0u, response\)')
+        self.assertNotIn("get_with_key", main)
+        keyed = builder.split("bool package_builder_native_transport_get_with_key(", 1)[1]
+        keyed = keyed.split("\n}\n", 1)[0]
+        self.assertIn("strchr(key_host, ';')", keyed)
+        self.assertRegex(keyed, r'k_native_request\(options, url, key_host, response, "GET", NULL, '
+                                r"NULL, 0u, false, false,\s*key\)")
+        # Off by default, and one place starts the worker, after the page's own check of the switch
+        # and the key.
+        self.assertIn("settings->steam_artwork = false;", pstate)
+        self.assertEqual(len(re.findall(r"SDL_CreateThread\(player_steam_art_thread", main)), 1)
+        tick = main.split("static void player_steam_art_tick(", 1)[1].split("\n}\n", 1)[0]
+        self.assertLess(tick.index("if (nk_steam_art_page_take(page, app->settings.steam_artwork, key,"),
+                        tick.index("SDL_CreateThread(player_steam_art_thread"))
+        # No key ships, and none is printed or logged.
+        for text in (impl, main, pstate):
+            for call in re.findall(r"\b(?:printf|fprintf|player_dev_log_add)\([^;]*;", text):
+                self.assertNotRegex(call, r"\bsteam_art_key\b|\btask(?:\.|->)key\b")
+        setup = (REPO_ROOT / "docs" / "SETUP.md").read_text(encoding="utf-8")
+        network_use = setup.split("### Network use", 1)[1].split("\n### ", 1)[0]
+        catalog = (REPO_ROOT / "src" / "ui" / "nk_ui_text.h").read_text(encoding="utf-8")
+        consent = "".join(re.findall(r"^#define NK_UI_EN_SETTINGS_STEAM_ART_SEND_\w+ (.+)$", catalog,
+                                     re.MULTILINE))
+        for host in (STEAM_ART_API_HOST, STEAM_ART_IMAGE_HOST):
+            self.assertIn(f"`{host}`", network_use)
+            self.assertIn(host, consent)
+
     def test_achievements_name_only_the_retroachievements_server(self) -> None:
         header = (REPO_ROOT / "src" / "core" / "nk_achievements.h").read_text(encoding="utf-8")
         host = re.search(r'#define NK_ACH_HOST\s+"([^"]*)"', header)
@@ -2556,7 +2610,10 @@ class TestNetworkEgressAllowlist(unittest.TestCase):
         # Only the token the server answers with is stored, never the form's password. It goes
         # through player_ach_credential_write, to the platform's store (in a UI regression build,
         # the run's memory, #4760).
-        writes = re.findall(r"\b(?:nk_platform|player_ach)_credential_write\([^;]*\);", main)
+        # Steam artwork's key (#2810) has a store entry of its own.
+        writes = [call for call in
+                  re.findall(r"\b(?:nk_platform|player_ach)_credential_write\([^;]*\);", main)
+                  if "k_steam_art_credential_target" not in call]
         self.assertTrue(writes)
         for call in writes:
             self.assertIn("token", call)
@@ -2813,8 +2870,10 @@ class TestNetworkEgressAllowlist(unittest.TestCase):
             self.assertRegex(wrapper, rf"return PLAYER_UI_TEST_BUILD\s*"
                                       rf"\?\s*player_ui_test_credential_{op}\([^?:]*\)\s*"
                                       rf":\s*nk_platform_credential_{op}\(k_ach_credential_target")
-        self.assertEqual(len(re.findall(r"\bnk_platform_credential_(?:read|write|delete)\(", main)),
-                         3)
+        stores = re.findall(
+            r"\bnk_platform_credential_(?:read|write|delete)\(\s*(k_\w+)", main)
+        self.assertEqual(sorted(stores), ["k_ach_credential_target"] * 3 +
+                         ["k_steam_art_credential_target"] * 3)
         # The queue is one account's, so the user's Sign out discards what is still waiting
         # (nk_ach_sign_out) and rewrites the file; only the switch turned off keeps the records.
         sign_out = main[main.index("static void player_achievements_end_account"):
@@ -2883,6 +2942,11 @@ class TestNetworkEgressAllowlist(unittest.TestCase):
             wrapper = wrapper[:wrapper.index("\n}\n")]
             self.assertEqual(CREDENTIAL_STORE_USE.findall(wrapper),
                              [f"nk_platform_credential_{op}"])
+            # Steam artwork's (#2810): a UI regression build stops before the store.
+            wrapper = main[main.index(f"static bool player_steam_art_credential_{op}("):]
+            wrapper = wrapper[:wrapper.index("\n}\n")]
+            self.assertRegex(wrapper, rf"return !PLAYER_UI_TEST_BUILD &&\s*"
+                                      rf"nk_platform_credential_{op}\(")
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             for rel, text in (
@@ -3370,13 +3434,13 @@ class TestCheatDatabaseEgress(unittest.TestCase):
         following = builder.split("bool package_builder_native_transport_get_following(", 1)[1]
         following = following.split("\n}\n", 1)[0]
         self.assertRegex(following, r'k_native_request\(options,\s*url,\s*allowed_hosts,\s*response,'
-                                    r'\s*"GET",\s*NULL,\s*NULL,\s*0u,\s*true,\s*false\)')
+                                    r'\s*"GET",\s*NULL,\s*NULL,\s*0u,\s*true,\s*false,\s*NULL\)')
         # The single request, which News and achievements use, still follows none.
         single = builder.split("bool package_builder_native_transport_request(", 1)[1]
         single = single.split("\n}\n", 1)[0]
         self.assertRegex(single, r'k_native_request\(options,\s*url,\s*allowed_hosts,\s*response,'
                                  r'\s*method,\s*content_type,\s*body,\s*body_size,\s*false,'
-                                 r'\s*false\)')
+                                 r'\s*false,\s*NULL\)')
         self.assertIn("PackageHttpOptions options = {NK_CHEAT_DB_USER_AGENT, job->http_cancel};",
                       main)
 

@@ -405,6 +405,9 @@ typedef enum { FLOW_NONE = 0, FLOW_BUILD, FLOW_BUILT, FLOW_BUILD_PARTS, FLOW_CON
                FLOW_SETTINGS_ONLINE_PLAY_SERVERS,
                /* RetroAchievements (#1316): its consent card and its sign-in form. */
                FLOW_SETTINGS_ACHIEVEMENTS_CARD, FLOW_SETTINGS_ACHIEVEMENTS_SIGN_IN,
+               /* Steam artwork (#2810): its page before it is on, and once it is. */
+               FLOW_SETTINGS_STEAM_ART, FLOW_SETTINGS_STEAM_ART_ON,
+               FLOW_SETTINGS_ONLINE_STEAM_ART, /* and the Online page with its row */
                FLOW_SETTINGS_ONLINE_DISCORD_ON, FLOW_SETTINGS_ONLINE_NO_DISCORD,
                FLOW_SETTINGS_NOTICES,
                FLOW_SETTINGS_REMOVE, FLOW_SETTINGS_BUILD_CACHE, FLOW_SETTINGS_FONTS,
@@ -432,6 +435,10 @@ typedef enum { FLOW_NONE = 0, FLOW_BUILD, FLOW_BUILT, FLOW_BUILD_PARTS, FLOW_CON
                FLOW_PAGE_SAVES, FLOW_PAGE_SAVES_RESTORE, FLOW_PAGE_SAVES_REPLACE,
                FLOW_PAGE_TITLE_STEAM, FLOW_PAGE_STEAM, FLOW_PAGE_STEAM_ACCOUNTS,
                FLOW_PAGE_STEAM_BLOCKED, FLOW_PAGE_TITLE_TALL,
+               /* Find artwork (#2810): each stage, a request, a problem and the question. */
+               FLOW_PAGE_STEAM_ART_ASK, FLOW_PAGE_STEAM_ART_NO_KEY, FLOW_PAGE_STEAM_ART_WAIT,
+               FLOW_PAGE_STEAM_ART_GAMES, FLOW_PAGE_STEAM_ART_PICTURES,
+               FLOW_PAGE_STEAM_ART_PICTURE, FLOW_PAGE_STEAM_ART_REPLACE,
                /* Build for Android (#3956): the title page's button, the dialog before an
                   APK is chosen, building, the result card, a failure and the NDK screen. */
                FLOW_PAGE_TITLE_ANDROID, FLOW_PAGE_ANDROID, FLOW_PAGE_ANDROID_BUILDING,
@@ -688,12 +695,15 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
     };
     memset(&settings, 0, sizeof(settings));
     settings.page = which == FLOW_SETTINGS_ONLINE || which == FLOW_SETTINGS_ONLINE_DEVICE ||
+                    which == FLOW_SETTINGS_ONLINE_STEAM_ART ||
                     which == FLOW_SETTINGS_ONLINE_DISCORD_ON ||
                     which == FLOW_SETTINGS_ONLINE_NO_DISCORD
         ? PLAYER_UI_SETTINGS_PAGE_ONLINE
         : which == FLOW_SETTINGS_ONLINE_PLAY ? PLAYER_UI_SETTINGS_PAGE_ONLINE_PLAY
         : which == FLOW_SETTINGS_ONLINE_PLAY_CARD ? PLAYER_UI_SETTINGS_PAGE_ONLINE_PLAY_CARD
         : which == FLOW_SETTINGS_ONLINE_PLAY_SERVERS ? PLAYER_UI_SETTINGS_PAGE_ONLINE_PLAY_SERVERS
+        : which == FLOW_SETTINGS_STEAM_ART || which == FLOW_SETTINGS_STEAM_ART_ON
+            ? PLAYER_UI_SETTINGS_PAGE_STEAM_ART
         : which == FLOW_SETTINGS_ACHIEVEMENTS_CARD ? PLAYER_UI_SETTINGS_PAGE_ACHIEVEMENTS_CARD
         : which == FLOW_SETTINGS_ACHIEVEMENTS_SIGN_IN
             ? PLAYER_UI_SETTINGS_PAGE_ACHIEVEMENTS_SIGN_IN
@@ -870,6 +880,12 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
     settings.online_play_card_host = "relay-usa.arenaanywhere.site";
     settings.online_play_card_lobby_port = 27312u;
     settings.online_play_card_data_port = 27313u;
+    settings.steam_art_available = which == FLOW_SETTINGS_ONLINE_STEAM_ART;
+    if (which == FLOW_SETTINGS_STEAM_ART_ON) {
+        settings.steam_art = true;
+        settings.steam_art_key_chars = 32u;
+        settings.steam_art_key_note = NK_UI_STR(SETTINGS_STEAM_ART_KEY_SESSION);
+    }
     if (which == FLOW_SETTINGS_ACHIEVEMENTS_SIGN_IN) {
         /* The form as Done leaves it: a username, a password of nine characters (the model
            has its length only), or empty (g_ra_form_empty), and no sign-in on its way. */
@@ -1788,6 +1804,57 @@ static PlayerUiAction draw_page_case(NkUi *ui, FlowCase which) {
             "in a basic Windows window. The Internal resolution setting has no effect, and "
             "the game may run slower. Updating the graphics driver may help.";
         return player_ui_screen_title(ui, &title);
+    }
+    if (which >= FLOW_PAGE_STEAM_ART_ASK && which <= FLOW_PAGE_STEAM_ART_REPLACE) {
+        /* #2810: a synthetic title, two games, two pictures and a drawn 40 x 60 picture. */
+        static uint8_t pixels[40u * 60u * 4u];
+        static NkSteamArtPage page;
+        PlayerUiSteamArtModel art;
+        memset(&page, 0, sizeof(page));
+        page.open = true;
+        (void)snprintf(page.title, sizeof(page.title), "Synthetic Untested Fixture");
+        (void)snprintf(page.text, sizeof(page.text), "Synthetic Untested Fixture");
+        page.slot = NK_STEAM_GRID_SLOT_PORTRAIT;
+        page.game_count = 2u;
+        (void)snprintf(page.games[0].name, sizeof(page.games[0].name), "Synthetic Fixture");
+        page.games[0].year = 2007;
+        (void)snprintf(page.games[1].name, sizeof(page.games[1].name),
+                       "Synthetic Fixture: The Quite Unreasonably Long Subtitle of a Second Game");
+        page.picture_count = 2u;
+        page.pictures[0].width = page.pictures[1].width = 600u;
+        page.pictures[0].height = page.pictures[1].height = 900u;
+        (void)snprintf(page.pictures[0].author, sizeof(page.pictures[0].author), "Synthetic Author");
+        page.stage = which == FLOW_PAGE_STEAM_ART_GAMES ? NK_STEAM_ART_STAGE_GAMES
+                     : which == FLOW_PAGE_STEAM_ART_PICTURES ? NK_STEAM_ART_STAGE_PICTURES
+                     : which >= FLOW_PAGE_STEAM_ART_PICTURE ? NK_STEAM_ART_STAGE_PICTURE
+                                                            : NK_STEAM_ART_STAGE_ASK;
+        if (which == FLOW_PAGE_STEAM_ART_WAIT) page.busy = NK_STEAM_ART_WORK_SEARCH;
+        if (page.stage == NK_STEAM_ART_STAGE_PICTURE) {
+            for (size_t i = 0u; i < sizeof(pixels); i += 4u) {
+                pixels[i] = (uint8_t)(i / 4u % 40u * 6u);
+                pixels[i + 1u] = (uint8_t)(i / 160u * 4u);
+                pixels[i + 2u] = 120u;
+                pixels[i + 3u] = 255u;
+            }
+            page.preview.width = 40u;
+            page.preview.height = 60u;
+            page.preview.rgba_pm = pixels;
+            page.preview.serial = 2810u;
+            page.png_width = 600u;
+            page.png_height = 900u;
+        }
+        memset(&art, 0, sizeof(art));
+        art.title = page.title;
+        art.title_index = 3u;
+        art.page = &page;
+        art.ask_replace = which == FLOW_PAGE_STEAM_ART_REPLACE;
+        if (which == FLOW_PAGE_STEAM_ART_NO_KEY) {
+            art.note = NK_UI_STR(STEAM_ART_NO_KEY);
+            art.note_kind = PLAYER_UI_NOTE_WARNING;
+        }
+        art.logical_width = g_flow_width;
+        art.logical_height = g_flow_height;
+        return player_ui_screen_steam_art(ui, &art);
     }
     if (which == FLOW_PAGE_STEAM || which == FLOW_PAGE_STEAM_ACCOUNTS ||
         which == FLOW_PAGE_STEAM_BLOCKED) {
@@ -3300,7 +3367,7 @@ static void test_router(void) {
           !nk_ui_router_push(router, (PlayerUiRoute)0) &&
           !nk_ui_router_replace(router, (PlayerUiRoute)(PLAYER_UI_ROUTE_REMOVE + 1)) &&
           !nk_ui_router_push(router, (PlayerUiRoute)(PLAYER_UI_ROUTE_REMOVE + 1)) &&
-          !nk_ui_router_push(router, (PlayerUiRoute)(PLAYER_UI_ROUTE_ADD_BUILD + 1)),
+          !nk_ui_router_push(router, (PlayerUiRoute)(PLAYER_UI_ROUTE_STEAM_ART + 1)),
           "router refuses routes it does not draw");
     CHECK(nk_ui_router_current(router) == PLAYER_UI_ROUTE_ABOUT &&
           nk_ui_router_depth(router) == 1u, "a refused route leaves the stack alone");
@@ -5305,6 +5372,16 @@ static void test_settings_pages(void) {
          PLAYER_UI_SETTINGS_REFRESH_ONLINE_PLAY_SERVERS, "Refresh list downloads it again"},
         {FLOW_SETTINGS_ONLINE_PLAY_SERVERS, PLAYER_UI_ID_SETTINGS_BACK, PLAYER_UI_SETTINGS_BACK,
          "Back leaves the picker"},
+        {FLOW_SETTINGS_ONLINE_STEAM_ART, PLAYER_UI_ID_SETTINGS_STEAM_ART, PLAYER_UI_SETTINGS_OPEN_STEAM_ART,
+         "the Steam artwork row opens its page"},
+        {FLOW_SETTINGS_STEAM_ART, PLAYER_UI_ID_STEAM_ART_KEY, PLAYER_UI_SETTINGS_EDIT_STEAM_ART_KEY,
+         "API key opens its editor"},
+        {FLOW_SETTINGS_STEAM_ART, PLAYER_UI_ID_STEAM_ART_NOT_NOW, PLAYER_UI_SETTINGS_BACK,
+         "NOT NOW leaves Steam artwork off"},
+        {FLOW_SETTINGS_STEAM_ART_ON, PLAYER_UI_ID_STEAM_ART_TURN_OFF,
+         PLAYER_UI_SETTINGS_STEAM_ART_TURN_OFF, "TURN OFF turns Steam artwork off"},
+        {FLOW_SETTINGS_STEAM_ART_ON, PLAYER_UI_ID_STEAM_ART_REMOVE_KEY,
+         PLAYER_UI_SETTINGS_STEAM_ART_REMOVE_KEY, "REMOVE KEY removes the key"},
         {FLOW_SETTINGS_ONLINE, PLAYER_UI_ID_SETTINGS_COVER_ART, PLAYER_UI_SETTINGS_TOGGLE_COVER_ART,
          "the Download cover art switch toggles it"},
         {FLOW_SETTINGS_ONLINE, PLAYER_UI_ID_SETTINGS_CHEATS, PLAYER_UI_SETTINGS_TOGGLE_CHEATS,
@@ -12557,6 +12634,9 @@ static void test_game_page_text_is_never_cut(void) {
         {FLOW_SETTINGS_ONLINE_PLAY, NULL, 0u, "Settings > Online play", 125},
         {FLOW_SETTINGS_ONLINE_PLAY_CARD, NULL, 0u, "the Online play card", 125},
         {FLOW_SETTINGS_ACHIEVEMENTS_CARD, NULL, 0u, "RetroAchievements' consent card", 125},
+        {FLOW_SETTINGS_ONLINE_STEAM_ART, NULL, 0u, "Settings > Online with Steam artwork", 125},
+        {FLOW_SETTINGS_STEAM_ART, NULL, 0u, "Steam artwork's page", 125},
+        {FLOW_SETTINGS_STEAM_ART_ON, NULL, 0u, "Steam artwork's page once on", 125},
         {FLOW_SETTINGS_ACHIEVEMENTS_SIGN_IN, NULL, 0u, "RetroAchievements' sign-in form", 125},
         {FLOW_SETTINGS_ONLINE_PLAY_SERVERS, NULL, 0u, "the Online play server picker", 125},
         {FLOW_SETTINGS_ONLINE_DISCORD_ON, NULL, 0u, "Settings > Online with Discord status on",
@@ -16206,6 +16286,15 @@ static int capture_screens(const char *directory) {
              PLAYER_UI_ID_ONLINE_PLAY_NOT_NOW},
             {FLOW_SETTINGS_ACHIEVEMENTS_CARD, "settings-achievements-card",
              PLAYER_UI_ID_ACHIEVEMENTS_NOT_NOW},
+            {FLOW_SETTINGS_ONLINE_STEAM_ART, "settings-online-steam-art",
+             PLAYER_UI_ID_SETTINGS_STEAM_ART},
+            {FLOW_SETTINGS_STEAM_ART, "settings-steam-art", PLAYER_UI_ID_STEAM_ART_NOT_NOW},
+            {FLOW_SETTINGS_STEAM_ART_ON, "settings-steam-art-on", PLAYER_UI_ID_STEAM_ART_NOT_NOW},
+            {FLOW_PAGE_STEAM_ART_ASK, "steam-art-ask", PLAYER_UI_ID_STEAM_ART_SEARCH},
+            {FLOW_PAGE_STEAM_ART_NO_KEY, "steam-art-no-key", PLAYER_UI_ID_STEAM_ART_SEARCH},
+            {FLOW_PAGE_STEAM_ART_GAMES, "steam-art-games", PLAYER_UI_ID_STEAM_ART_ROW_BASE},
+            {FLOW_PAGE_STEAM_ART_PICTURES, "steam-art-pictures", PLAYER_UI_ID_STEAM_ART_ROW_BASE},
+            {FLOW_PAGE_STEAM_ART_REPLACE, "steam-art-replace", PLAYER_UI_ID_STEAM_ART_KEEP},
             {FLOW_SETTINGS_ACHIEVEMENTS_SIGN_IN, "settings-achievements-sign-in",
              PLAYER_UI_ID_ACHIEVEMENTS_USERNAME},
             {FLOW_SETTINGS_ONLINE_PLAY_SERVERS, "settings-online-play-servers",
@@ -17811,6 +17900,159 @@ static void test_add_to_steam_dialog(void) {
         CHECK(flow_case_shows(FLOW_PAGE_STEAM_ACCOUNTS, 960, 540, "Steam is running") &&
                   flow_case_shows(FLOW_PAGE_STEAM, 960, 540, "nakagawa-backup-20261108"),
               "at 960 x 540 the result, with its backup's name, is on screen");
+    }
+}
+
+static bool dump_text_says(const char *dump, const char *text);
+
+/* One press on a control of the flow case `which`, as a Find artwork op, or 0. */
+static unsigned steam_art_press(FlowCase which, NkUiId id) {
+    const PlayerUiAction pressed = activate_flow_button(id, which);
+    return pressed.kind == PLAYER_UI_ACTION_STEAM_ART && pressed.title_index == 3u
+               ? (unsigned)pressed.primary : 0u;
+}
+
+/* #2810: Find artwork, a stage at a time. The text that will be sent is on the page before Search;
+   a list names pictures without loading one; a picture that is there is replaced only by Replace,
+   and the question opens on Keep it. The consent page says both hosts and shows no key. */
+static void test_find_artwork(void) {
+    static char dump[CASE_DUMP_CAP];
+    static const FlowCase cases[] = {
+        FLOW_PAGE_STEAM_ART_ASK, FLOW_PAGE_STEAM_ART_NO_KEY, FLOW_PAGE_STEAM_ART_WAIT,
+        FLOW_PAGE_STEAM_ART_GAMES, FLOW_PAGE_STEAM_ART_PICTURES, FLOW_PAGE_STEAM_ART_PICTURE,
+        FLOW_PAGE_STEAM_ART_REPLACE, FLOW_SETTINGS_STEAM_ART, FLOW_SETTINGS_STEAM_ART_ON};
+    NkSteamArtPage page;
+    for (size_t i = 0u; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        CHECK(flow_case_fits(cases[i], 960, 540, dump, sizeof(dump)),
+              "Find artwork and its settings page fit the 960 x 540 minimum window");
+    }
+    CHECK(flow_case_fits(FLOW_PAGE_STEAM_ART_ASK, 1280, 800, dump, sizeof(dump)) &&
+              dump_says(dump, "Synthetic Untested Fixture") &&
+              dump_says(dump, NK_UI_EN_STEAM_ART_TEXT_HINT) &&
+              strstr(dump, "CHOSEN: COVER") != NULL && strstr(dump, "\"SEARCH\"") != NULL,
+          "the first stage shows the text Search sends, where to, and the kind of picture");
+    CHECK(steam_art_press(FLOW_PAGE_STEAM_ART_ASK, PLAYER_UI_ID_STEAM_ART_SEARCH) ==
+                  PLAYER_UI_STEAM_ART_SEARCH &&
+              steam_art_press(FLOW_PAGE_STEAM_ART_ASK, PLAYER_UI_ID_STEAM_ART_TEXT) ==
+                  PLAYER_UI_STEAM_ART_EDIT_TEXT &&
+              steam_art_press(FLOW_PAGE_STEAM_ART_ASK, PLAYER_UI_ID_STEAM_ART_USE_DISC_ID) ==
+                  PLAYER_UI_STEAM_ART_USE_DISC_ID &&
+              steam_art_press(FLOW_PAGE_STEAM_ART_ASK, PLAYER_UI_ID_STEAM_ART_KIND_BASE + 3u) ==
+                  PLAYER_UI_STEAM_ART_KIND_BASE + 3u,
+          "Search, Change, Use the disc ID and a kind each ask for themselves");
+    CHECK(player_ui_steam_art_kind(0u) == NK_STEAM_GRID_SLOT_PORTRAIT &&
+              player_ui_steam_art_kind(3u) == NK_STEAM_GRID_SLOT_LOGO,
+          "a kind's place names its slot");
+    CHECK(flow_case_fits(FLOW_PAGE_STEAM_ART_NO_KEY, 1280, 800, dump, sizeof(dump)) &&
+              dump_says(dump, NK_UI_EN_STEAM_ART_NO_KEY),
+          "a missing key is said in one sentence");
+    CHECK(flow_case_fits(FLOW_PAGE_STEAM_ART_WAIT, 1280, 800, dump, sizeof(dump)) &&
+              strstr(dump, "Searching...") != NULL && strstr(dump, "\"CANCEL\"") != NULL &&
+              strstr(dump, "\"SEARCH\"") == NULL &&
+              activate_flow_button(PLAYER_UI_ID_STEAM_ART_BACK, FLOW_PAGE_STEAM_ART_WAIT).kind ==
+                  PLAYER_UI_ACTION_BACK,
+          "a request on its way offers Cancel and nothing else");
+    CHECK(flow_case_fits(FLOW_PAGE_STEAM_ART_GAMES, 1280, 800, dump, sizeof(dump)) &&
+              strstr(dump, "SYNTHETIC FIXTURE (2007)") != NULL &&
+              steam_art_press(FLOW_PAGE_STEAM_ART_GAMES, PLAYER_UI_ID_STEAM_ART_ROW_BASE + 1u) ==
+                  PLAYER_UI_STEAM_ART_GAME_BASE + 1u,
+          "each game found is a row, with its year when there is one");
+    CHECK(flow_case_fits(FLOW_PAGE_STEAM_ART_PICTURES, 1280, 800, dump, sizeof(dump)) &&
+              strstr(dump, "1. 600 X 900, BY SYNTHETIC AUTHOR") != NULL &&
+              strstr(dump, "\"2. 600 X 900\"") != NULL &&
+              steam_art_press(FLOW_PAGE_STEAM_ART_PICTURES, PLAYER_UI_ID_STEAM_ART_ROW_BASE) ==
+                  PLAYER_UI_STEAM_ART_PICTURE_BASE,
+          "each picture is a row by size and author");
+    CHECK(steam_art_press(FLOW_PAGE_STEAM_ART_PICTURE, PLAYER_UI_ID_STEAM_ART_USE_PICTURE) ==
+              PLAYER_UI_STEAM_ART_USE_PICTURE,
+          "the picked picture has Use this picture");
+    CHECK(flow_case_fits(FLOW_PAGE_STEAM_ART_REPLACE, 1280, 800, dump, sizeof(dump)) &&
+              dump_says(dump, NK_UI_EN_STEAM_ART_REPLACE_QUESTION) &&
+              strstr(dump, "USE THIS PICTURE") == NULL &&
+              steam_art_press(FLOW_PAGE_STEAM_ART_REPLACE, PLAYER_UI_ID_STEAM_ART_KEEP) ==
+                  PLAYER_UI_STEAM_ART_KEEP &&
+              steam_art_press(FLOW_PAGE_STEAM_ART_REPLACE, PLAYER_UI_ID_STEAM_ART_REPLACE) ==
+                  PLAYER_UI_STEAM_ART_REPLACE,
+          "a picture that is there is a question with two answers");
+    memset(&page, 0, sizeof(page));
+    page.stage = NK_STEAM_ART_STAGE_PICTURE;
+    CHECK(player_ui_steam_art_focus(&page, true) == PLAYER_UI_ID_STEAM_ART_KEEP &&
+              player_ui_steam_art_focus(&page, false) == PLAYER_UI_ID_STEAM_ART_USE_PICTURE,
+          "the question opens on Keep it");
+    page.busy = NK_STEAM_ART_WORK_PICTURE;
+    CHECK(player_ui_steam_art_focus(&page, false) == PLAYER_UI_ID_STEAM_ART_BACK,
+          "a request opens on Cancel");
+    CHECK(flow_case_fits(FLOW_SETTINGS_STEAM_ART, 1920, 1080, dump, sizeof(dump)) &&
+              dump_text_says(dump, "To www.steamgriddb.com: your API key") &&
+              dump_text_says(dump, "To cdn2.steamgriddb.com: a request for each picture you pick.") &&
+              strstr(dump, "\"API KEY: ENTER\"") != NULL &&
+              activate_flow_button(PLAYER_UI_ID_STEAM_ART_TURN_ON, FLOW_SETTINGS_STEAM_ART).kind ==
+                  PLAYER_UI_ACTION_NONE,
+          "the consent page names both hosts and what each gets, and needs a key to turn on");
+    CHECK(flow_case_fits(FLOW_SETTINGS_STEAM_ART_ON, 1920, 1080, dump, sizeof(dump)) &&
+              strstr(dump, "\"API KEY: ****************\"") != NULL &&
+              dump_text_says(dump, NK_UI_EN_SETTINGS_STEAM_ART_KEY_SESSION) &&
+              strstr(dump, "\"TURN ON\"") == NULL,
+          "once on, the key is stars and the page says where it is kept");
+    for (int pct = 100; pct <= 150; pct += 50) {
+        const int saved = g_flow_text_size_pct;
+        g_flow_text_size_pct = pct;
+        CHECK(flow_case_shows_whole(FLOW_SETTINGS_STEAM_ART, 960, 540, "TURN ON") &&
+                  flow_case_shows_whole(FLOW_SETTINGS_STEAM_ART, 960, 540, "NOT NOW"),
+              "TURN ON and NOT NOW show whole before any scroll");
+        g_flow_text_size_pct = saved;
+    }
+    {
+        /* Its row on the Online page, after Download cover art and before Show news, where Add
+           to Steam can work; the page without it is every other case's. */
+        NkUi *ui = NULL;
+        CHECK(flow_case_fits(FLOW_SETTINGS_ONLINE, 1280, 800, dump, sizeof(dump)) &&
+                  strstr(dump, "STEAMGRIDDB") == NULL,
+              "a system with no Add to Steam has no Steam artwork row");
+        (void)flow_case_layout(FLOW_SETTINGS_ONLINE_STEAM_ART, 1280, 800, &ui);
+        CHECK(ui != NULL, "lay out the Online page with the Steam artwork row");
+        if (ui == NULL) return;
+        nk_ui_focus(ui, PLAYER_UI_ID_SETTINGS_COVER_ART);
+        for (size_t step = 0u; step < 3u; ++step) {
+            static const NkUiId order[] = {PLAYER_UI_ID_SETTINGS_COVER_ART,
+                                           PLAYER_UI_ID_SETTINGS_STEAM_ART,
+                                           PLAYER_UI_ID_SETTINGS_NEWS};
+            nk_ui_begin(ui, 0.0);
+            (void)draw_flow_case(ui, FLOW_SETTINGS_ONLINE_STEAM_ART);
+            (void)nk_ui_end(ui);
+            CHECK(nk_ui_focused(ui) == order[step], "Down reaches the Steam artwork row in turn");
+            push_nav(ui, NK_UI_DIR_DOWN);
+        }
+        nk_ui_destroy(ui);
+    }
+    {
+        /* The key's editor draws stars only, and no count. */
+        static char typed[NK_STEAM_ART_KEY_MAX + 1u];
+        UiKeyboard keyboard;
+        PlayerUiNicknameModel editor;
+        NkUiConfig config;
+        NkUi *ui;
+        memset(&config, 0, sizeof(config));
+        config.host = NK_UI_HOST_LAUNCHER;
+        ui = screen_ui_create(&config);
+        CHECK(ui != NULL, "create the key editor's UI");
+        if (ui == NULL) return;
+        (void)snprintf(typed, sizeof(typed), "synthetic-key");
+        ui_keyboard_init(&keyboard, typed, NK_STEAM_ART_KEY_MAX, player_ui_steam_key_accepts, NULL);
+        memset(&editor, 0, sizeof(editor));
+        editor.steam_key_mode = true;
+        editor.keyboard = &keyboard;
+        editor.logical_width = 1280.0f;
+        editor.logical_height = 800.0f;
+        set_test_viewport(ui, 1280, 800);
+        nk_ui_begin(ui, 0.0);
+        (void)player_ui_screen_nickname(ui, &editor);
+        (void)end_frame(ui);
+        (void)dump_frame(ui, dump, sizeof(dump));
+        CHECK(strstr(dump, "synthetic-key") == NULL && strstr(dump, "\"*************|\"") != NULL &&
+                  strstr(dump, "bytes") == NULL,
+              "the key's editor shows one star a character, never the key");
+        nk_ui_destroy(ui);
     }
 }
 
@@ -22166,6 +22408,7 @@ int main(int argc, char **argv) {
     test_missing_file_name_stays_in_its_box();
     test_update_page_linux_words();
     test_add_to_steam_dialog();
+    test_find_artwork();
     test_build_for_android_dialog();
     test_android_ready_card_deep_path_and_widths();
     test_wizard_steps_match_the_route();

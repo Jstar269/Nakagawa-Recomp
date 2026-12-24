@@ -577,6 +577,11 @@ PlayerUiAction player_ui_screen_steam(NkUi *ui, const PlayerUiSteamModel *model)
                 result = action(PLAYER_UI_ACTION_STEAM, model->title_index,
                                 (PlayerUiPrimaryAction)PLAYER_UI_STEAM_ADD);
             }
+            nk_ui_flow_item(ui, &flow, nk_ui_button_width(ui, NK_UI_STR(STEAM_ART_FIND), 0u));
+            if (nk_ui_button(ui, PLAYER_UI_ID_STEAM_FIND_ART, NK_UI_STR(STEAM_ART_FIND), 0u)) {
+                result = action(PLAYER_UI_ACTION_STEAM, model->title_index,
+                                (PlayerUiPrimaryAction)PLAYER_UI_STEAM_FIND_ART);
+            }
             nk_ui_flow_item(ui, &flow, nk_ui_button_width(ui, NK_UI_STR(REMOVE_BACK), 0u));
             if (nk_ui_button(ui, PLAYER_UI_ID_STEAM_BACK, NK_UI_STR(REMOVE_BACK), 0u)) {
                 result = action(PLAYER_UI_ACTION_BACK, model->title_index,
@@ -588,6 +593,277 @@ PlayerUiAction player_ui_screen_steam(NkUi *ui, const PlayerUiSteamModel *model)
     if (model->status != NULL && model->status[0] != '\0') {
         nk_ui_text_role(ui, FLOW_ID_STATUS, model->status, NK_UI_TYPE_BODY_S,
                         note_rgba(theme, model->status_kind));
+    }
+    scr_flow_end(ui, "", prompts, 3u);
+    return result;
+}
+
+/* Find artwork (#2810): one stage of the page at a time. */
+static const struct {
+    NkSteamGridSlot slot;
+    const char *label;
+} k_steam_art_kinds[PLAYER_UI_STEAM_ART_KINDS] = {
+    {NK_STEAM_GRID_SLOT_PORTRAIT, NK_UI_STR(STEAM_ART_KIND_PORTRAIT)},
+    {NK_STEAM_GRID_SLOT_WIDE, NK_UI_STR(STEAM_ART_KIND_WIDE)},
+    {NK_STEAM_GRID_SLOT_HERO, NK_UI_STR(STEAM_ART_KIND_HERO)},
+    {NK_STEAM_GRID_SLOT_LOGO, NK_UI_STR(STEAM_ART_KIND_LOGO)},
+    {NK_STEAM_GRID_SLOT_ICON, NK_UI_STR(STEAM_ART_KIND_ICON)}
+};
+
+NkSteamGridSlot player_ui_steam_art_kind(size_t place) {
+    return k_steam_art_kinds[place < PLAYER_UI_STEAM_ART_KINDS ? place : 0u].slot;
+}
+
+NkUiId player_ui_steam_art_focus(const NkSteamArtPage *page, bool ask_replace) {
+    if (page == NULL || page->wanted != NK_STEAM_ART_WORK_NONE ||
+        (page->busy != NK_STEAM_ART_WORK_NONE && !page->cancel)) return PLAYER_UI_ID_STEAM_ART_BACK;
+    switch (page->stage) {
+    case NK_STEAM_ART_STAGE_GAMES:
+        return (NkUiId)(PLAYER_UI_ID_STEAM_ART_ROW_BASE + (NkUiId)page->game);
+    case NK_STEAM_ART_STAGE_PICTURES:
+        return (NkUiId)(PLAYER_UI_ID_STEAM_ART_ROW_BASE + (NkUiId)page->picture);
+    case NK_STEAM_ART_STAGE_PICTURE:
+        return ask_replace ? PLAYER_UI_ID_STEAM_ART_KEEP : PLAYER_UI_ID_STEAM_ART_USE_PICTURE;
+    case NK_STEAM_ART_STAGE_ASK: break;
+    }
+    return PLAYER_UI_ID_STEAM_ART_SEARCH;
+}
+
+static PlayerUiAction steam_art_op(const PlayerUiSteamArtModel *model, unsigned op) {
+    return action(PLAYER_UI_ACTION_STEAM_ART, model->title_index, (PlayerUiPrimaryAction)op);
+}
+
+/* The text Search sends, whole, and the kind of picture. */
+static void steam_art_ask(NkUi *ui, const PlayerUiSteamArtModel *model, float inner,
+                          PlayerUiAction *result) {
+    const NkUiTheme *theme = nk_ui_theme(ui);
+    const NkSteamArtPage *page = model->page;
+    const NkUiTextStyle body = nk_ui_type(NK_UI_TYPE_BODY, theme->paper);
+    NkUiLayout rows = layout_make(NK_UI_LAYOUT_COLUMN, sizing_grow(), sizing_fit(), 6.0f);
+    NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(), NK_UI_SPACE_3);
+    NkUiStyle style = scr_flow_box_style(theme, theme->surface);
+    NkUiFlowRow flow;
+    rows.padding_top = rows.padding_bottom = 8.0f;
+    rows.padding_left = rows.padding_right = 14.0f;
+    if (nk_ui_begin_container(ui, FLOW_ID_ROWS, &rows, &style)) {
+        nk_ui_text_role(ui, FLOW_ID_ITEMS, nk_ui_caps(ui, NK_UI_STR(STEAM_ART_TEXT)),
+                        NK_UI_TYPE_LABEL_S, theme->muted);
+        nk_ui_text_role(ui, FLOW_ID_ITEMS + 1u,
+                        nk_ui_text_break(ui, safe_text(page->text, ""), &body, inner - 28.0f),
+                        NK_UI_TYPE_BODY, theme->paper);
+        nk_ui_text_role(ui, FLOW_ID_ITEMS + 2u, NK_UI_STR(STEAM_ART_TEXT_HINT),
+                        NK_UI_TYPE_CAPTION, theme->muted);
+        nk_ui_end_container(ui);
+    }
+    if (nk_ui_flow_begin(ui, &flow, FLOW_ID_REPORT_ROW, &row, inner)) {
+        static const struct {
+            NkUiId id;
+            const char *label;
+            unsigned op;
+        } k_texts[] = {
+            {PLAYER_UI_ID_STEAM_ART_TEXT, NK_UI_STR(STEAM_ART_CHANGE),
+             PLAYER_UI_STEAM_ART_EDIT_TEXT},
+            {PLAYER_UI_ID_STEAM_ART_USE_TITLE, NK_UI_STR(STEAM_ART_USE_TITLE),
+             PLAYER_UI_STEAM_ART_USE_TITLE},
+            {PLAYER_UI_ID_STEAM_ART_USE_DISC_ID, NK_UI_STR(STEAM_ART_USE_DISC_ID),
+             PLAYER_UI_STEAM_ART_USE_DISC_ID}
+        };
+        for (size_t i = 0u; i < sizeof(k_texts) / sizeof(k_texts[0]); ++i) {
+            const uint32_t flags = NK_UI_BUTTON_SMALL | NK_UI_BUTTON_NOT_DEFAULT;
+            nk_ui_flow_item(ui, &flow, nk_ui_button_width(ui, k_texts[i].label, flags));
+            if (nk_ui_button(ui, k_texts[i].id, k_texts[i].label, flags)) {
+                *result = steam_art_op(model, k_texts[i].op);
+            }
+        }
+        nk_ui_flow_end(ui, &flow);
+    }
+    nk_ui_text_role(ui, FLOW_ID_TOTAL, nk_ui_caps(ui, NK_UI_STR(STEAM_ART_KIND)),
+                    NK_UI_TYPE_LABEL_S, theme->muted);
+    if (nk_ui_flow_begin(ui, &flow, FLOW_ID_DETAILS, &row, inner)) {
+        for (size_t i = 0u; i < PLAYER_UI_STEAM_ART_KINDS; ++i) {
+            const bool chosen = k_steam_art_kinds[i].slot == page->slot;
+            const uint32_t flags = NK_UI_BUTTON_SMALL | NK_UI_BUTTON_NOT_DEFAULT |
+                                   (chosen ? NK_UI_BUTTON_PRIMARY : 0u);
+            char label[64];
+            (void)snprintf(label, sizeof(label), "%s%s",
+                           chosen ? NK_UI_STR(REMOVE_STEAM_CHOSEN_PREFIX) : "",
+                           k_steam_art_kinds[i].label);
+            nk_ui_flow_item(ui, &flow, nk_ui_button_width(ui, label, flags));
+            if (nk_ui_button(ui, (NkUiId)(PLAYER_UI_ID_STEAM_ART_KIND_BASE + (NkUiId)i),
+                             nk_ui_frame_text(ui, label), flags)) {
+                *result = steam_art_op(model, PLAYER_UI_STEAM_ART_KIND_BASE + (unsigned)i);
+            }
+        }
+        nk_ui_flow_end(ui, &flow);
+    }
+}
+
+/* The games or the pictures found, one button a row. The card scrolls when they do not fit. */
+static void steam_art_rows(NkUi *ui, const PlayerUiSteamArtModel *model, float inner,
+                           PlayerUiAction *result) {
+    const NkSteamArtPage *page = model->page;
+    const bool games = page->stage == NK_STEAM_ART_STAGE_GAMES;
+    const size_t count = games ? page->game_count : page->picture_count;
+    NkUiLayout rows = layout_make(NK_UI_LAYOUT_COLUMN, sizing_grow(), sizing_fit(), 6.0f);
+    if (!nk_ui_begin_container(ui, FLOW_ID_ROWS, &rows, NULL)) return;
+    for (size_t i = 0u; i < count; ++i) {
+        const uint32_t flags = NK_UI_BUTTON_SMALL | NK_UI_BUTTON_NOT_DEFAULT;
+        NkUiTextStyle style = nk_ui_type(NK_UI_TYPE_BODY_S, nk_ui_theme(ui)->paper);
+        char label[NK_STEAM_ART_TEXT_MAX + 48u];
+        style.wrap = false;
+        if (games && page->games[i].year > 0) {
+            (void)snprintf(label, sizeof(label), NK_UI_STR(STEAM_ART_GAME_YEAR_FORMAT),
+                           page->games[i].name, page->games[i].year);
+        } else if (games) {
+            (void)snprintf(label, sizeof(label), "%s", page->games[i].name);
+        } else if (page->pictures[i].author[0] != '\0') {
+            (void)snprintf(label, sizeof(label), NK_UI_STR(STEAM_ART_PICTURE_BY_FORMAT),
+                           (unsigned)(i + 1u), (unsigned)page->pictures[i].width,
+                           (unsigned)page->pictures[i].height, page->pictures[i].author);
+        } else {
+            (void)snprintf(label, sizeof(label), NK_UI_STR(STEAM_ART_PICTURE_FORMAT),
+                           (unsigned)(i + 1u), (unsigned)page->pictures[i].width,
+                           (unsigned)page->pictures[i].height);
+        }
+        if (nk_ui_button(ui, (NkUiId)(PLAYER_UI_ID_STEAM_ART_ROW_BASE + (NkUiId)i),
+                         nk_ui_text_clamp(ui, label, &style, inner - 64.0f, 1), flags)) {
+            *result = steam_art_op(model, (games ? PLAYER_UI_STEAM_ART_GAME_BASE
+                                                 : PLAYER_UI_STEAM_ART_PICTURE_BASE) +
+                                              (unsigned)i);
+        }
+    }
+    nk_ui_end_container(ui);
+}
+
+/* The picked picture, whole, with its real size and its author. */
+static void steam_art_picture(NkUi *ui, const PlayerUiSteamArtModel *model) {
+    const NkSteamArtPage *page = model->page;
+    const NkUiTheme *theme = nk_ui_theme(ui);
+    const char *author = page->picture < page->picture_count
+                             ? page->pictures[page->picture].author : "";
+    /* Short enough that the buttons under it stay in a small window. */
+    const float side = model->logical_height > 700.0f ? 260.0f : 150.0f;
+    char line[128];
+    if (page->preview.rgba_pm != NULL) {
+        NkUiImageArt art;
+        memset(&art, 0, sizeof(art));
+        art.contain = &page->preview;
+        art.contain_scale = 1.0f;
+        (void)nk_ui_image_art(ui, FLOW_ID_MESSAGE, sizing_grow(), sizing_fixed(side), &art);
+    }
+    if (author[0] != '\0') {
+        (void)snprintf(line, sizeof(line), NK_UI_STR(STEAM_ART_SIZE_BY_FORMAT),
+                       (unsigned)page->png_width, (unsigned)page->png_height, author);
+    } else {
+        (void)snprintf(line, sizeof(line), NK_UI_STR(STEAM_ART_SIZE_FORMAT),
+                       (unsigned)page->png_width, (unsigned)page->png_height);
+    }
+    nk_ui_text_role(ui, FLOW_ID_DETAILS, line, NK_UI_TYPE_CAPTION, theme->muted);
+}
+
+PlayerUiAction player_ui_screen_steam_art(NkUi *ui, const PlayerUiSteamArtModel *model) {
+    static const NkUiPromptItem prompts[] = {
+        {NK_UI_PROMPT_ACT_MOVE, NK_UI_STR(REMOVE_MOVE)}, {NK_UI_PROMPT_ACT_CONFIRM, NK_UI_STR(REMOVE_SELECT)},
+        {NK_UI_PROMPT_ACT_BACK, NK_UI_STR(REMOVE_BACK)}
+    };
+    PlayerUiAction result = action(PLAYER_UI_ACTION_NONE, 0u, PLAYER_UI_PRIMARY_NONE);
+    const NkUiTheme *theme;
+    const NkSteamArtPage *page;
+    float inner;
+    bool waiting;
+    if (ui == NULL || model == NULL || model->page == NULL) return result;
+    theme = nk_ui_theme(ui);
+    page = model->page;
+    waiting = page->wanted != NK_STEAM_ART_WORK_NONE ||
+              (page->busy != NK_STEAM_ART_WORK_NONE && !page->cancel);
+    inner = scr_flow_begin(ui, model->logical_width > 80.0f ? model->logical_width : 1280.0f,
+                           model->logical_height > 80.0f ? model->logical_height : 800.0f,
+                           640.0f);
+    if (inner <= 0.0f) return result;
+    scr_flow_eyebrow(ui, FLOW_MARK_DIAMOND, NK_UI_STR(STEAM_ART_TITLE), theme->accent_dark);
+    nk_ui_text_role(ui, FLOW_ID_TITLE, safe_text(model->title, NK_UI_STR(REMOVE_SAVES_GAME_FALLBACK)),
+                    NK_UI_TYPE_TITLE, theme->paper);
+    if (waiting) {
+        const NkSteamArtWork work =
+            page->wanted != NK_STEAM_ART_WORK_NONE ? page->wanted : page->busy;
+        nk_ui_text_role(ui, FLOW_ID_LEAD,
+                        work == NK_STEAM_ART_WORK_PICTURE ? NK_UI_STR(STEAM_ART_LOADING)
+                                                          : NK_UI_STR(STEAM_ART_SEARCHING),
+                        NK_UI_TYPE_BODY_S, theme->muted);
+    } else if (page->stage == NK_STEAM_ART_STAGE_ASK) {
+        nk_ui_text_role(ui, FLOW_ID_LEAD, NK_UI_STR(STEAM_ART_ASK_LEAD), NK_UI_TYPE_BODY_S,
+                        theme->muted);
+        steam_art_ask(ui, model, inner, &result);
+    } else if (page->stage == NK_STEAM_ART_STAGE_PICTURE) {
+        steam_art_picture(ui, model);
+        if (model->ask_replace) {
+            nk_ui_text_role(ui, FLOW_ID_NOTICE, NK_UI_STR(STEAM_ART_REPLACE_QUESTION),
+                            NK_UI_TYPE_BODY, theme->paper);
+        }
+    } else {
+        nk_ui_text_role(ui, FLOW_ID_LEAD,
+                        page->stage == NK_STEAM_ART_STAGE_GAMES ? NK_UI_STR(STEAM_ART_GAMES_LEAD)
+                                                                : NK_UI_STR(STEAM_ART_PICTURES_LEAD),
+                        NK_UI_TYPE_BODY_S, theme->muted);
+        steam_art_rows(ui, model, inner, &result);
+    }
+    if (!waiting && model->note != NULL && model->note[0] != '\0') {
+        const NkUiTextStyle style = nk_ui_type(NK_UI_TYPE_BODY_S, 0u);
+        nk_ui_text_role(ui, FLOW_ID_STATUS, nk_ui_text_break(ui, model->note, &style, inner),
+                        NK_UI_TYPE_BODY_S, note_rgba(theme, model->note_kind));
+    }
+    {
+        NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(), NK_UI_SPACE_3);
+        NkUiFlowRow flow;
+        if (nk_ui_flow_begin(ui, &flow, FLOW_ID_ACTIONS, &row, inner)) {
+            const bool picture = !waiting && page->stage == NK_STEAM_ART_STAGE_PICTURE;
+            const char *label = NULL;
+            NkUiId id = 0u;
+            unsigned op = PLAYER_UI_STEAM_ART_NONE;
+            if (picture && model->ask_replace) {
+                nk_ui_flow_item(ui, &flow, nk_ui_button_width(ui, NK_UI_STR(STEAM_ART_KEEP),
+                                                              NK_UI_BUTTON_PRIMARY));
+                if (nk_ui_button(ui, PLAYER_UI_ID_STEAM_ART_KEEP, NK_UI_STR(STEAM_ART_KEEP),
+                                 NK_UI_BUTTON_PRIMARY)) {
+                    result = steam_art_op(model, PLAYER_UI_STEAM_ART_KEEP);
+                }
+                nk_ui_flow_item(ui, &flow, nk_ui_button_width(ui, NK_UI_STR(STEAM_ART_REPLACE), 0u));
+                if (nk_ui_button(ui, PLAYER_UI_ID_STEAM_ART_REPLACE, NK_UI_STR(STEAM_ART_REPLACE),
+                                 NK_UI_BUTTON_NOT_DEFAULT)) {
+                    result = steam_art_op(model, PLAYER_UI_STEAM_ART_REPLACE);
+                }
+            } else {
+                if (picture) {
+                    id = PLAYER_UI_ID_STEAM_ART_USE_PICTURE;
+                    label = NK_UI_STR(STEAM_ART_USE_PICTURE);
+                    op = PLAYER_UI_STEAM_ART_USE_PICTURE;
+                } else if (!waiting && page->stage == NK_STEAM_ART_STAGE_ASK) {
+                    id = PLAYER_UI_ID_STEAM_ART_SEARCH;
+                    label = NK_UI_STR(STEAM_ART_SEARCH);
+                    op = PLAYER_UI_STEAM_ART_SEARCH;
+                }
+                if (label != NULL) {
+                    nk_ui_flow_item(ui, &flow, nk_ui_button_width(ui, label, NK_UI_BUTTON_PRIMARY));
+                    if (nk_ui_button(ui, id, label, NK_UI_BUTTON_PRIMARY)) {
+                        result = steam_art_op(model, op);
+                    }
+                }
+                label = waiting ? NK_UI_STR(STEAM_ART_CANCEL) : NK_UI_STR(STEAM_ART_BACK);
+                nk_ui_flow_item(ui, &flow, nk_ui_button_width(ui, label, 0u));
+                if (nk_ui_button(ui, PLAYER_UI_ID_STEAM_ART_BACK, label, 0u)) {
+                    result = action(PLAYER_UI_ACTION_BACK, model->title_index,
+                                    PLAYER_UI_PRIMARY_NONE);
+                }
+            }
+            nk_ui_flow_end(ui, &flow);
+        }
+    }
+    /* Back goes back one stage, cancels a request, or keeps the picture that is there: the host
+       hands it to this page instead of closing the page. */
+    if (nk_ui_take_event(ui, NK_UI_EV_BACK, NULL)) {
+        result = !waiting && page->stage == NK_STEAM_ART_STAGE_PICTURE && model->ask_replace
+                     ? steam_art_op(model, PLAYER_UI_STEAM_ART_KEEP)
+                     : action(PLAYER_UI_ACTION_BACK, model->title_index, PLAYER_UI_PRIMARY_NONE);
     }
     scr_flow_end(ui, "", prompts, 3u);
     return result;

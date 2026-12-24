@@ -901,6 +901,7 @@ class BuildSystemParityTests(unittest.TestCase):
             "src/player/update_check.c",
             "src/player/discord_presence.c",
             "src/player/cover_art.c",
+            "src/player/steam_art.c",
             "src/player/news.c",
         ]
         self.assertLessEqual(set(expected_player), make_set)

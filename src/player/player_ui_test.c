@@ -3424,6 +3424,46 @@ PackageHttpOpen player_ui_test_cover_art_transport(void) {
     return player_cover_art_test_open;
 }
 
+/* Steam artwork (#2810): a search is answered by search.json, a list by <kind>.json (grids,
+   heroes, logos, icons) and a picture by the file its address ends in, all in
+   NK_UI_TEST_STEAM_ART_DIR. Each request prints its address, its host and whether it carried a
+   key, never the key. */
+static bool player_steam_art_test_get(void *context, const char *url, const char *allowed_host,
+                                      const char *key, PackageHttpResponse *out) {
+    static const char k_api[] = NK_STEAM_ART_API_URL_PREFIX;
+    const char *dir = getenv("NK_UI_TEST_STEAM_ART_DIR");
+    char name[96];
+    char path[NK_MAX_PATH];
+    const char *from;
+    size_t length;
+    (void)context;
+    if (!url || !allowed_host) return false;
+    printf("[PLAYER_UI_TEST] steam_art_request=%s allow=%s key=%d\n", url, allowed_host,
+           key != NULL ? 1 : 0);
+    fflush(stdout);
+    if (!dir || !dir[0]) return false;
+    if (strncmp(url, k_api, sizeof(k_api) - 1u) == 0) {
+        from = url + sizeof(k_api) - 1u;
+        length = strcspn(from, "/");
+        if (snprintf(name, sizeof(name), "%.*s.json", (int)length, from) >= (int)sizeof(name)) {
+            return false;
+        }
+    } else {
+        from = strrchr(url, '/');
+        if (!from || from[1] == '.' || snprintf(name, sizeof(name), "%s", from + 1) >=
+                                           (int)sizeof(name)) return false;
+    }
+    if (snprintf(path, sizeof(path), "%s%c%s", dir, nk_platform_path_separator(), name) >=
+            (int)sizeof(path) ||
+        !player_ui_test_file_response(path, url, out)) return false;
+    out->http_status = 200;
+    return true;
+}
+
+NkSteamArtGet player_ui_test_steam_art_get(void) {
+    return player_steam_art_test_get;
+}
+
 /* The Online play list (#1139): NK_UI_TEST_ADHOC_LIST names the file served for PPSSPP's list
    URL. Without it the download fails, as one that cannot reach the server; nothing goes online. */
 static bool player_adhoc_list_test_open(void *context, const char *url, const char *allowed_hosts,
