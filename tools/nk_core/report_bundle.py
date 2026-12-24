@@ -122,7 +122,7 @@ _OUTSIDE_PATH_START = re.compile(
     # A user folder directly on the server is "\\NAS~" by now.
     r"|" + _UNC_HOST + r"(?=~))"
 )
-# A colon after a lone letter and before a slash is the next drive ("D:\one to E:\two"), and a
+# A colon after a lone letter and before a slash is the next drive in "one drive to another", and a
 # question mark between backslashes the next "\\?\".
 _OUTSIDE_PATH_END = re.compile(r"(?!" + _APOSTROPHE + r")[\r\n\t\"'<>|*,;]|(?<!\\)\?|\?(?!\\)|"
                                r"(?<![^A-Za-z0-9][A-Za-z]):|:(?![\\/])")
