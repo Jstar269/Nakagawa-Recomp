@@ -970,6 +970,10 @@ static bool open_data_chan(NkAdhocRelayClient *c, TcpChan *ch, NkRelayInit type,
     const uint16_t wire_sport = nk_relay_port_out(sport, c->port_offset);
     const uint16_t wire_dport = nk_relay_port_out(dport, c->port_offset);
     if (c->shut_down) return false;
+    if (c->lobby.dead && !c->lobby.connected && !lobby_has_fallback(c)) {
+        ch->dead = 1; /* the lobby never connected: the server knows no player for this socket */
+        return false;
+    }
     if (nk_relay_init(init, type, c->mac, wire_sport, dst_mac, wire_dport) != NK_RELAY_INIT_SIZE)
         return false;
     chan_close(ch);
@@ -1177,10 +1181,10 @@ static int rc_login(NkAdhocTransport *t, const uint8_t mac[NK_RELAY_MAC_LEN], co
         }
     }
 
-    if (c->resolved && !lobby_connect_next(c)) {
-        set_error(c, "could not connect to lobby server");
-        return NK_NET_DEAD;
-    }
+    /* An address given as numbers is connected here, a name later in pump_lobby. A connect that fails
+     * at once, as with no network, ends the same way for both: the login is taken, and the lobby is
+     * dead with its reason, so what the game asks for next ends as after a lost lobby. */
+    if (c->resolved && !lobby_connect_next(c)) set_error(c, "could not connect to lobby server");
     if (!buf_append(&c->lobby.tx, &c->lobby.tx_len, &c->lobby.tx_cap, frame, sizeof(frame),
                     NK_RELAY_CHAN_MAX_BUF)) {
         release_resolve_job(&c->resolve_job);

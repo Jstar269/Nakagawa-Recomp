@@ -1155,6 +1155,51 @@ static void test_lobby_passes_over_a_silent_address(void) {
     }
 }
 
+/* A server given as numbers is connected inside the login. With no network that connect fails at once,
+ * and the login failed with it: Hot Shots Tennis ignored the failed start and stood in an empty room.
+ * By name the same failure comes after the login. Both now take the login and leave a dead lobby, and
+ * the next login connects again. The system refuses a TCP connect to 255.255.255.255 itself, so nothing
+ * is sent: POSIX hosts in the call, Windows just after it, which is the end a name already had.
+ * MUTANT: the login answers NK_NET_DEAD, as before. */
+static void test_numeric_address_that_cannot_connect(void) {
+    static const uint8_t mac[6] = {0x02, 0x51, 0x52, 0x53, 0x54, 0x55};
+    static const uint8_t grp[8] = {'N', 'O', 'N', 'E', 'T', 0, 0, 0};
+#ifdef _WIN32
+    static const char reason[] = "lobby connection failed";
+#else
+    static const char reason[] = "could not connect to lobby server";
+#endif
+    NkAdhocRelayConfig cfg = {"255.255.255.255", 27312u, 27313u, NK_RELAY_PORT_OFFSET};
+    NkAdhocRelayClient *c = nk_relay_client_create(&cfg);
+    CHECK(c != NULL, "no network: client created");
+    NkAdhocTransport *t = nk_relay_client_transport(c);
+    CHECK(t->ops->login(t, mac, "NoNet", "bad") == NK_NET_BAD_ARG,
+          "no network: a bad product code is still refused");
+    for (int round = 0; round < 2; round++) {
+        CHECK(t->ops->login(t, mac, "NoNet", "ULUS10003") == NK_NET_OK, "no network: the login is taken");
+        for (const uint64_t end = test_now_ms() + 3000u;
+             test_now_ms() < end && !nk_relay_client_lobby_dead(c);) {
+            test_sleep_ms(2u);
+            t->ops->pump(t);
+        }
+        CHECK(nk_relay_client_lobby_dead(c) && !nk_relay_client_lobby_connected(c),
+              "no network: the lobby is dead");
+        t->ops->pump(t);
+        CHECK(strcmp(nk_relay_client_last_error(c), reason) == 0,
+              "no network: the reason is kept (got '%s')", nk_relay_client_last_error(c));
+        CHECK(t->ops->scan(t) == NK_NET_DEAD && t->ops->connect(t, grp) == NK_NET_DEAD,
+              "no network: a scan and a join are refused");
+        CHECK(t->ops->pdp_open(t, 0x3300u) == NK_NET_DEAD && t->ops->ptp_listen(t, 0x3301u, 1) == NK_NET_DEAD &&
+                  t->ops->ptp_open(t, 0x3302u, mac, 0x3303u) == NK_NET_CONNECTION_REFUSED,
+              "no network: no socket opens");
+        CHECK(t->ops->logout(t) == NK_NET_OK, "no network: logout ends the session");
+    }
+    nk_relay_client_shutdown(c, "turned off");
+    CHECK(t->ops->login(t, mac, "NoNet", "ULUS10003") == NK_NET_DEAD,
+          "no network: a client that was shut down still refuses");
+    nk_relay_client_destroy(c);
+}
+
 /* Audit 2026-11-17 (F-23278c14): a descriptor can reach FD_SETSIZE only when the open-file
  * limit allows it, and a stock Linux shell's soft limit is 1024 (macOS: 256). The case raises
  * the soft limit within the hard limit first and restores it after; where even the hard limit
@@ -1423,6 +1468,7 @@ int main(void) {
     test_ptp_port_reuse();
     test_lobby_tries_each_resolved_address();
     test_lobby_passes_over_a_silent_address();
+    test_numeric_address_that_cannot_connect();
     test_posix_high_fd_above_fd_setsize();
     test_async_dns_resolve_nonblocking_and_failure();
     test_destroy_detaches_pending_resolve();
