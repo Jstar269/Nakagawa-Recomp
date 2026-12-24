@@ -546,7 +546,7 @@ int player_ui_test_next_event(const char *script, size_t *cursor,
         return 1;
     }
     /* The next build for Android of the first game has failed, with a long reason. */
-    if (strcmp(token, "ANDROID_BUILD_FAILS") == 0) {
+    if (strcmp(token, "ANDROID_BUILD=fails") == 0) {
         event->type = SDL_EVENT_USER;
         event->user.code = PLAYER_UI_TEST_ACTION_ANDROID_BUILD_FAILS;
         return 1;

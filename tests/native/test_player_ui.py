@@ -12587,7 +12587,7 @@ class NativePlayerUiTests(unittest.TestCase):
             "library", ("WAIT_MS=1000", "BUILD_RUNNING_CARD=android-done", "WAIT_LAID_OUT=5000",
                         "KEY_RETURN", "WAIT_MS=200", "WAIT_LAID_OUT=5000", "KEY_RIGHT",
                         "WAIT_MS=60", "KEY_RETURN", "WAIT_MS=100", "WAIT_LAID_OUT=5000") +
-            self.CARD_TO_ITS_END + ("ANDROID_BUILD_FAILS", "WAIT_MS=300", "WAIT_LAID_OUT=5000"),
+            self.CARD_TO_ITS_END + ("ANDROID_BUILD=fails", "WAIT_MS=300", "WAIT_LAID_OUT=5000"),
             width=960, height=540, wait_background=True, library_titles=2, timeout=120.0,
             settings={"text_size": 150}, env_extra={"NK_UI_TEST_PAGE_TEXT": "1"})
         # A path may break across lines, which this output joins with a space.
