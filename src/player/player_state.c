@@ -7597,7 +7597,7 @@ static size_t player_report_match_outside_start(const char *start, const char *p
     size_t device = player_report_match_device_prefix(cur);
     if (device > 0 && isalpha((unsigned char)cur[device]) && cur[device + 1u] == ':') {
         cur += device + 2u;
-    } else if (device > 0 && player_report_ci_prefix(cur + device, "UNC") > 0) {
+    } else if (device > 0 && player_report_ci_prefix(cur + device, "unc") > 0) {
         cur += device + 3u;
     } else if (strncmp(cur, "file:/", 6) == 0) {
         const char *q = cur + 6;
