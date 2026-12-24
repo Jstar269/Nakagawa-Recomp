@@ -97,10 +97,10 @@ class CallSiteTests(unittest.TestCase):
     def setUp(self) -> None:
         _clear_override(self)
 
-    def _ok(self, calls):
+    def _ok(self, calls, stdout="0"):
         def run(command, *a, **k):
             calls.append(list(command))
-            return subprocess.CompletedProcess(command, 0, stdout="0", stderr="")
+            return subprocess.CompletedProcess(command, 0, stdout=stdout, stderr="")
         return run
 
     def test_psp_readiness(self) -> None:
@@ -157,7 +157,7 @@ class CallSiteTests(unittest.TestCase):
         calls: list[list[str]] = []
         with mock.patch.object(nk_powershell.shutil, "which", _which({"pwsh": "P7"})), \
              mock.patch.object(report_bundle.sys, "platform", "win32"), \
-             mock.patch.object(report_bundle.subprocess, "run", self._ok(calls)):
+             mock.patch.object(report_bundle.subprocess, "run", self._ok(calls, b"0")):
             report_bundle._gpu_lines()
         self.assertEqual(calls[0][0], "P7")
 
@@ -308,7 +308,7 @@ class ModuleAnalysisCacheIsolationTests(unittest.TestCase):
 
         def fake_run(command, *args, **kwargs):
             captured["env"] = kwargs.get("env")
-            return subprocess.CompletedProcess(command, 0, stdout="Test GPU | driver 1.0\n", stderr="")
+            return subprocess.CompletedProcess(command, 0, stdout=b"Test GPU | driver 1.0\n", stderr=b"")
 
         with tempfile.TemporaryDirectory(prefix="nk-ps-cache-report-") as tmp:
             local_appdata = Path(tmp) / "localappdata"
