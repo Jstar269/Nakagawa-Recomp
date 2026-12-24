@@ -1533,9 +1533,13 @@ class AndroidAppContractTests(unittest.TestCase):
         self.assertIn("player_stage_prepare_document(uri, name, size, font, &options,", host)
         self.assertIn("if (options.expected_bytes < 0) options.expected_bytes = SDL_GetIOSize(io);", host)
         main = (ROOT / "src/player/main.c").read_text(encoding="utf-8")
-        shutdown = main.split("static void content_import_shutdown(void) {", 1)[1].split("\n}", 1)[0]
+        shutdown = main.split("static void content_import_shutdown(PlayerApp *app) {", 1)[1].split("\n}", 1)[0]
         self.assertLess(shutdown.index("SDL_DetachThread(thread);"), shutdown.index("SDL_WaitThread("))
         self.assertIn("Closing without waiting for the document", shutdown)
+        # A declined copy is read whole before it goes: closing waits for that only so long (#5531).
+        discard = main.split("static void content_import_discard_shutdown(PlayerApp *app) {", 1)[1]
+        self.assertIn("player_wait_done(&s_import_discard->done)", discard.split("\n}", 1)[0])
+        self.assertIn("SDL_DetachThread(s_import_discard->thread);", discard.split("\n}", 1)[0])
         self.assertIn("player_queue_picked_disc((unsigned)(uintptr_t)userdata, filelist[0], false);", main)
         # The font picker's whole list is queued, not its first path alone (#4031).
         self.assertIn("PlayerFontPick *pick = player_font_pick_from_list(filelist);", main)

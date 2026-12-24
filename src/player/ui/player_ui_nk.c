@@ -3185,7 +3185,7 @@ static bool player_ui_open_remove(PlayerUiNk *player, const PlayerApp *app, int 
         job->index = index;
         job->plan = player->remove_plan;
         if (job->app != NULL) {
-            job->thread = SDL_CreateThread(player_ui_remove_sizes_worker, "nakagawa-sizes", job);
+            job->thread = SDL_CreateThread(player_ui_remove_sizes_worker, NULL, job);
         }
     }
     if (job != NULL && job->thread != NULL) {
