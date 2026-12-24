@@ -12,7 +12,8 @@ compiles into a small program in a temporary folder; that needs a C compiler and
 
 It prints PASS or FAIL per feature with the reason, and exits 0 when every feature passed, 1 when
 one failed and 2 when it did not run. Everything it downloads goes into that temporary folder,
-which it removes. It sends the features' own client names, no account and nothing about this PC.
+which it removes. It sends each feature's own client name (for achievements, whose client name says
+which system runs, a name of its own), no account and nothing about this PC.
 Online play is a connection to the server's two ports that is closed again without signing in.
 
 The maintainer runs it. It never runs in CI, in a test or from the player: it stops when it finds
@@ -31,6 +32,7 @@ import argparse
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 import hashlib
+import http.client
 import json
 import os
 from pathlib import Path
@@ -169,7 +171,9 @@ int main(int argc, char **argv) {
                                        NK_UPDATE_CHANNEL_EARLY_RELEASE};
         NkUpdateRelease newest;
         NkUpdateError error;
-        ok = nk_update_parse_releases(&target, text, size, &newest, &error);
+        /* A list with no full release is an answer, as on the player's page: newest is empty. */
+        ok = nk_update_parse_releases(&target, text, size, &newest, &error) ||
+             strcmp(error.code, "UPDATE_NO_RELEASES") == 0;
         say(ok ? "newest" : "reason", ok ? newest.tag : error.code);
     }
     if (!ok && why[0]) say("detail", why);
@@ -181,6 +185,14 @@ int main(int argc, char **argv) {
 
 class CheckFailed(Exception):
     """One feature's check failed; the message is the reason printed after FAIL."""
+
+
+class HttpError(CheckFailed):
+    """The server answered with an HTTP error, whose status is kept."""
+
+    def __init__(self, host: str, status: int) -> None:
+        super().__init__(f"{host} answered HTTP {status}")
+        self.status = status
 
 
 @dataclass(frozen=True)
@@ -231,10 +243,13 @@ def fetch(request: Request) -> bytes:
             declared = answer.headers.get("Content-Length")
     except urllib.error.HTTPError as error:
         error.close()
-        raise CheckFailed(f"{request.host} answered HTTP {error.code}") from error
+        raise HttpError(request.host, error.code) from error
     except OSError as error:
         reason = getattr(error, "reason", None) or error
         raise CheckFailed(f"no answer from {request.host}: {reason}") from error
+    except (http.client.HTTPException, ValueError) as error:
+        # Cut short, not HTTP, or a redirect to no address.
+        raise CheckFailed(f"{request.host} sent an unreadable answer: {error!r}") from error
     if len(body) > request.max_bytes:
         raise CheckFailed(f"{request.host} sent more than {request.max_bytes} bytes")
     if declared is not None and declared.isdigit() and int(declared) != len(body):
@@ -300,13 +315,17 @@ def build_reader(folder: Path, compiler: str) -> Reader:
 
 def redump_name(disc_id: str) -> str:
     """The name the bundled Redump list has for a disc ID, which the cover's address is made of."""
+    wanted = re.sub(r"[ -]", "", disc_id).upper()
+    if not re.fullmatch(r"[A-Z]{4}[0-9]{5}", wanted):
+        raise CheckFailed(f"{disc_id} is not a disc ID such as {DEFAULT_DISC_ID}")
     with zipfile.ZipFile(REPO_ROOT / "assets" / "redump" / "redump-psp.zip") as archive:
         games = ElementTree.fromstring(archive.read(archive.namelist()[0])).iter("game")
     for game in games:
-        serials = re.sub(r"[^A-Z0-9,]", "", (game.findtext("serial") or "").upper()).split(",")
-        if disc_id in (serial[:len(disc_id)] for serial in serials):
+        # "UCUS-98711, UCUS 98711GH": what follows the five digits names an edition, not a disc.
+        serials = re.findall(r"(?:^|,)\s*([A-Z]{4})[- ]?([0-9]{5})", game.findtext("serial") or "")
+        if (wanted[:4], wanted[4:]) in serials:
             return game.get("name", "")
-    raise CheckFailed(f"the bundled Redump list has no disc {disc_id}")
+    raise CheckFailed(f"the bundled Redump list has no disc {wanted}")
 
 
 class Services:
@@ -380,8 +399,16 @@ class Services:
         return f"{self.read('news', str(path))['items']} items"
 
     def updates(self) -> str:
-        path = self.download("update", self.constants["update_url"], "releases.json")
-        return f"the latest release is {self.read('releases', str(path))['newest']}"
+        nothing_yet = f"{self.constants['update_host']} answers; there is no full release yet"
+        try:
+            path = self.download("update", self.constants["update_url"], "releases.json")
+        except HttpError as error:
+            # GitHub's answer while the repository has no full release (nk_update_check).
+            if error.status == 404:
+                return nothing_yet
+            raise
+        newest = self.read("releases", str(path))["newest"]
+        return f"the latest release is {newest}" if newest else nothing_yet
 
 
 FEATURES: Mapping[str, tuple[str, Callable[[Services], str]]] = {

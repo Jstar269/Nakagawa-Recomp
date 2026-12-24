@@ -2321,6 +2321,78 @@ class TestNetworkEgressAllowlist(unittest.TestCase):
         self.assertIn("FAIL Cheat database: the database is not the file the list pins", said)
         self.assertIn("FAIL Cover art: the bundled Redump list has no disc TEST00000", said)
 
+        # No full release yet is an answer, as on the player's page: GitHub's 404, or a list
+        # without one. Any other HTTP error, and a 404 for another feature, is a failure.
+        none_yet = "PASS Update check: api.github.com answers; there is no full release yet\n"
+        for status, line in ((404, none_yet),
+                             (503, "FAIL Update check: api.github.com answered HTTP 503\n")):
+            def answer_error(request: check_online_services.Request, code: int = status) -> bytes:
+                raise check_online_services.HttpError(request.host, code)
+
+            with self.subTest(status=status):
+                _, said = check(fetcher=answer_error)
+                self.assertIn(line, said)
+                self.assertIn(f"FAIL News: {host} answered HTTP {status}\n", said)
+        answers["releases"] = {"newest": ""}
+        self.assertIn(none_yet, check()[1])
+
+    def test_the_online_services_check_names_a_broken_answer(self) -> None:
+        """#4759: an answer cut short, one that is not HTTP and a redirect to no address each give
+        a reason, not a traceback that ends the run. The answers come from 127.0.0.1."""
+        head = b"HTTP/1.1 200 OK\r\nConnection: close\r\n"
+        for answer, reason in (
+            (head + b"Content-Length: 2\r\n\r\nok", None),
+            (head + b"Transfer-Encoding: chunked\r\n\r\n40\r\nshort", "sent an unreadable answer"),
+            (head + b"Content-Length: 40\r\n\r\nshort", "stopped after 5 of 40 bytes"),
+            (b"220 not a web server\r\n", "sent an unreadable answer"),
+            (b"HTTP/1.1 302 Found\r\nLocation: https://[\r\nContent-Length: 0\r\n\r\n",
+             "sent an unreadable answer"),
+            (b"", "no answer from"),
+            (b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n", "answered HTTP 404"),
+        ):
+            with self.subTest(answer=answer), socket.create_server(("127.0.0.1", 0)) as listener:
+                listener.settimeout(10)
+
+                def serve(server: socket.socket = listener, sent: bytes = answer) -> None:
+                    peer, _ = server.accept()
+                    with peer:
+                        peer.settimeout(10)
+                        got = b""
+                        while b"\r\n\r\n" not in got:
+                            part = peer.recv(4096)
+                            if not part:
+                                break
+                            got += part
+                        peer.sendall(sent)
+
+                worker = threading.Thread(target=serve, daemon=True)
+                worker.start()
+                host = f"127.0.0.1:{listener.getsockname()[1]}"
+                request = check_online_services.Request(f"http://{host}/", host, "Test/1", 4096)
+                # The tool asks over https only; the stand-in speaks plain HTTP, with no proxy.
+                with patch.object(check_online_services, "host_allowed", return_value=True), \
+                        patch.dict(os.environ, {"no_proxy": "*"}):
+                    if reason is None:
+                        self.assertEqual(check_online_services.fetch(request), b"ok")
+                    else:
+                        with self.assertRaises(check_online_services.CheckFailed) as failed:
+                            check_online_services.fetch(request)
+                        self.assertIn(reason, str(failed.exception))
+                worker.join(10)
+                self.assertFalse(worker.is_alive())
+
+    def test_the_online_services_check_finds_a_disc_however_its_id_is_typed(self) -> None:
+        for typed in ("UCUS98711", "UCUS-98711", "ucus98711", "ucus 98711"):
+            with self.subTest(typed=typed):
+                self.assertEqual(check_online_services.redump_name(typed), "Patapon (USA)")
+        # "ULUS-10025GH" and "UCES-00786/E" in the list are editions of these discs.
+        for typed in ("ULUS10025", "UCES00786"):
+            self.assertTrue(check_online_services.redump_name(typed))
+        for typed in ("U", "", "UCUS9871", "UCUS987111"):
+            with self.subTest(typed=typed), \
+                    self.assertRaisesRegex(check_online_services.CheckFailed, "is not a disc ID"):
+                check_online_services.redump_name(typed)
+
     def test_the_online_services_check_follows_no_redirect_to_another_host(self) -> None:
         handler = check_online_services.SameHostRedirects("example.com")
         request = check_online_services.urllib.request.Request("https://example.com/a")
@@ -2357,6 +2429,8 @@ class TestNetworkEgressAllowlist(unittest.TestCase):
                                                      "data_mode": "AemuPostoffice"}]}),
                             encoding="utf-8")
             self.assertEqual(read("server-list", str(path))["servers"], "1")
+            path.write_bytes(b"[]")
+            self.assertEqual(dict(read("releases", str(path))), {"newest": ""})
             path.write_bytes(b"<!DOCTYPE html>")
             for reader in ("cheat-sources", "cheat-database", "server-list", "cover", "news",
                            "releases"):

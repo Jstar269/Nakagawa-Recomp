@@ -604,9 +604,9 @@ play are not on the page: neither uses a server on the internet.
   the features use, and also checks what [the page](#check-online-features) can't: that the player's reader accepts
   the whole cheat database on offer, that a known disc ID leads to a cover, and that the server list parses. It
   needs a C compiler, because it reads the answers with the player's own code, and it removes what it downloads.
-  Without a connection every line is a `FAIL`. It is not a test: no workflow, Makefile or test runs it against the
-  services, it has no schedule, and it refuses to start in a CI job. It does not check a release's signatures, a
-  RetroAchievements sign-in or a game played online.
+  Without a connection every line is a `FAIL`; a repository with no full release yet is not one. It is not a test: no
+  workflow, Makefile or test runs it against the services, it has no schedule, and it refuses to start in a CI job.
+  It does not check a release's signatures, a RetroAchievements sign-in or a game played online.
 
 ## Policy and code changes this needs
 
