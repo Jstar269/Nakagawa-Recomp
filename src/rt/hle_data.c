@@ -3480,7 +3480,7 @@ uint32_t h_io_open_path(const char *path, uint32_t flags, int forced_slot) {
         file_patch_bypassed(&s_fds[rc], path)) {
         fprintf(stderr, "ENHANCEMENT_DATA_MISMATCH: %s is patched, but a file outside the disc image "
                         "was opened for it; the run stops here\n", path);
-        sr_run_end(1, "enhancement_data_mismatch", "ENHANCEMENT_DATA_MISMATCH");
+        sr_run_end(1, "file_patch_bypassed", "ENHANCEMENT_DATA_MISMATCH");
     }
     return rc;
 }
