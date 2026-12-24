@@ -3799,9 +3799,7 @@ static void player_ui_nk_apply_action(PlayerRun *run, PlayerApp *app,
         return;
     }
     if (action->kind == PLAYER_UI_ACTION_CANCEL_SAVES_MOVE) {
-        player_app_discard_launch_request(app);
-        /* The launch worker stops after the save it copies and goes back to the library. */
-        if (app->launch_pending && app->stick_move_active) app->stick_move_cancel_requested = true;
+        player_app_cancel_saves_move(app);
         return;
     }
     if (action->kind == PLAYER_UI_ACTION_ERROR_RETRY) {
@@ -5850,14 +5848,16 @@ static int player_launch_job_count(size_t value) {
     return value > (size_t)INT_MAX ? INT_MAX : (int)value;
 }
 
-/* On the worker, between two groups of the first move: publish how far it is, and stop when
-   the user asked to. */
+/* On the worker, between two groups of the first move: publish how far it is and whether the
+   start card shows it, and stop when the user asked to. */
 static bool player_launch_job_move_step(void *context, size_t groups_done, size_t groups_total) {
     PlayerLaunchJob *job = (PlayerLaunchJob *)context;
     SDL_SetAtomicInt(&job->move_done, player_launch_job_count(groups_done));
     SDL_SetAtomicInt(&job->move_total, player_launch_job_count(groups_total));
-    SDL_SetAtomicInt(&job->move_active, 1);
-    return SDL_GetAtomicInt(&job->move_cancel) == 0;
+    const bool cancelled = SDL_GetAtomicInt(&job->move_cancel) != 0;
+    SDL_SetAtomicInt(&job->move_active,
+                     player_launch_move_shown(groups_done, groups_total, cancelled) ? 1 : 0);
+    return !cancelled;
 }
 
 static void player_launch_job_run(PlayerLaunchJob *job) {

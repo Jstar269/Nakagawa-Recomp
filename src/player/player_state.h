@@ -3167,6 +3167,14 @@ bool player_android_inbox_notice(const GameRecord *checked, const GameRecord *sh
                                  PlayerAndroidInboxNotice *out);
 void player_launch_work_run(PlayerLaunchWork *work);
 bool player_app_launch_finish(PlayerApp *app, PlayerLaunchWork *work);
+/* Whether the start card shows the first move of the old saves (#2744), from the step callback's
+   counts: while a group is left to copy, or while a Cancel ends the start. With nothing to move,
+   and once the last copy is done and the start can't be cancelled any more, the card says that
+   the game is starting (#3511). */
+bool player_launch_move_shown(size_t groups_done, size_t groups_total, bool cancelled);
+/* The start card's Cancel: the launch worker stops after the save it copies, and the player goes
+   back to the library. Nothing when the card no longer shows the move. */
+void player_app_cancel_saves_move(PlayerApp *app);
 /* Frees what player_app_launch_begin gave the work, for a work that never reaches
    player_app_launch_finish (a launch dropped at shutdown). Safe to call twice. */
 void player_launch_work_release(PlayerLaunchWork *work);

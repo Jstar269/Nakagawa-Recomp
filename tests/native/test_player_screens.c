@@ -16937,6 +16937,35 @@ static void test_title_with_a_running_game(void) {
     CHECK(strstr(dump, "Starting Synthetic Showcase Scene\xE2\x80\xA6") != NULL &&
               strstr(dump, "The first start can take several seconds.") != NULL,
           "a starting game gets a card naming it");
+    /* #3511: while its old saves are copied first, the card says that, with Cancel; once
+       cancelled it says it is stopping and offers no second Cancel. */
+    {
+        /* scr_title.c's TITLE_ID_MOVE_CANCEL */
+        const NkUiId cancel_id = NK_UI_ID(NK_UI_ID_SCREEN_TITLE, 0x000091u);
+        running.saves_move_active = true;
+        running.saves_move_done = 3ul;
+        running.saves_move_total = 4ul;
+        nk_ui_begin(ui, 0.0);
+        (void)player_ui_screen_title(ui, &model);
+        (void)end_frame(ui);
+        (void)dump_frame(ui, dump, sizeof(dump));
+        CHECK(dump_says(dump, NK_UI_EN_TITLE_SAVES_MOVE_HEADING) &&
+                  strstr(dump, "3 of 4 saves copied") != NULL &&
+                  strstr(dump, "Starting Synthetic Showcase Scene") == NULL,
+              "the start card shows the copy of the old saves");
+        CHECK(activate_title_button(cancel_id, &model).kind == PLAYER_UI_ACTION_CANCEL_SAVES_MOVE,
+              "its Cancel asks to stop the copy");
+        running.saves_move_cancelling = true;
+        nk_ui_begin(ui, 0.0);
+        (void)player_ui_screen_title(ui, &model);
+        (void)end_frame(ui);
+        (void)dump_frame(ui, dump, sizeof(dump));
+        CHECK(dump_says(dump, NK_UI_EN_TITLE_SAVES_MOVE_CANCELLING) &&
+                  activate_title_button(cancel_id, &model).kind == PLAYER_UI_ACTION_NONE,
+              "a cancelled copy says it is stopping, with no second Cancel");
+        running.saves_move_active = running.saves_move_cancelling = false;
+        running.saves_move_done = running.saves_move_total = 0ul;
+    }
     running.package_state = PLAYER_UI_PACKAGE_MISSING;
     running.library_status = "Needs setup";
     nk_ui_begin(ui, 0.0);

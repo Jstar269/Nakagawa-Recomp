@@ -9163,6 +9163,16 @@ static bool player_stick_reason_names(const char *reason, const char *code) {
     return false;
 }
 
+bool player_launch_move_shown(size_t groups_done, size_t groups_total, bool cancelled) {
+    return cancelled || groups_done < groups_total;
+}
+
+void player_app_cancel_saves_move(PlayerApp *app) {
+    if (!app) return;
+    player_app_discard_launch_request(app);
+    if (app->launch_pending && app->stick_move_active) app->stick_move_cancel_requested = true;
+}
+
 /* The shared stick's refusals of a start (#2744), each on its own card, with the code and the
    named reason in the details. None names a path: saves paths stay out of the card, stdout
    and stderr. Cancel of the first move goes back to the library with no card. */

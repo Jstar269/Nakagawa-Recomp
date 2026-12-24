@@ -718,7 +718,7 @@ NkUiTextBackend nk_ui_text_fixed(void);
 #define NK_UI_EN_SAVE_RECOVERY_REFUSED_MORE_FORMAT " and %lu more"
 #define NK_UI_EN_SAVE_RECOVERY_REFUSED_SOME "some of its saves"
 #define NK_UI_EN_REMOVE_SAVES_STICK_DONE "Removed."
-#define NK_UI_EN_REMOVE_SAVES_STICK_STAYED "Removed. On the shared Memory Stick, %lu saves shared with another game and %lu saves that belong to no game stayed."
+#define NK_UI_EN_REMOVE_SAVES_STICK_STAYED "Removed. On the shared Memory Stick, %lu saves shared with another game and %lu saves that belong to no game in your library stayed."
 #define NK_UI_EN_REMOVE_STEAM_ADD "Add to Steam"
 #define NK_UI_EN_REMOVE_STEAM_ADD_NOTE "Adds a Steam shortcut that starts this game directly, for Steam Input and Big Picture. Nakagawa saves a copy, then changes only Steam's list of non-Steam games and shortcut artwork on this device. It " "downloads nothing."
 #define NK_UI_EN_REMOVE_STEAM_STARTS "Starts"

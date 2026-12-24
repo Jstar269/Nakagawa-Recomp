@@ -31245,6 +31245,82 @@ static bool memstick_batch_step(void *context, size_t done, size_t total) {
 }
 #endif
 
+/* What the event loop and the launch worker do with the step callback (main.c), in one thread:
+   the start card's state after each call, and Cancel pressed while save `cancel_at` copies. */
+typedef struct {
+    PlayerApp app;
+    size_t cancel_at; /* SIZE_MAX: never */
+    char shown[16];   /* one letter a call: m the move, s the plain start card */
+    size_t calls;
+} MemstickStartCard;
+
+static bool memstick_start_card_step(void *context, size_t done, size_t total) {
+    MemstickStartCard *card = context;
+    const bool cancelled = card->app.stick_move_cancel_requested;
+    card->app.stick_move_active = player_launch_move_shown(done, total, cancelled);
+    assert(card->calls + 1u < sizeof(card->shown));
+    card->shown[card->calls++] = card->app.stick_move_active ? 'm' : 's';
+    if (done == card->cancel_at) player_app_cancel_saves_move(&card->app);
+    return !cancelled;
+}
+
+/* #3511: the start card says "Copying your saves" only while saves are left to copy, and Cancel
+   reaches the move only then. Before, the heading stayed until the game had started, also for a
+   player with no old saves. */
+static void memstick_start_card_follows_the_move(const NkGameEntry *game, const char *root,
+                                                 const char *saves,
+                                                 const NkMemstickPaths *paths) {
+    static const struct {
+        bool old_saves;
+        size_t cancel_at;
+        const char *shown;
+        bool starts;
+    } cases[] = {
+        {true, SIZE_MAX, "mmmms", true}, /* four groups; the start goes on after the last */
+        {false, SIZE_MAX, "ss", true},   /* no old saves */
+        {true, 1u, "mmm", false},        /* Cancel during the second copy */
+        {true, 3u, "mmmmm", false},      /* Cancel during the last copy still counts */
+        {true, 4u, "mmmms", true},       /* too late: nothing is left to cancel */
+    };
+    MemstickStartCard *card = calloc(1u, sizeof(*card));
+    NkLaunchSession session;
+    assert(card);
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        char own[NK_MAX_PATH + 32], retired[NK_MAX_PATH + 32];
+        MemstickOldFile old[3], fourth;
+        memstick_restart_fresh(saves, game, own, retired, sizeof(own), old);
+        memstick_old_file(&fourth, retired, "PSP/SAVEDATA/FOURTH01/DATA.BIN", "fourth");
+        if (!cases[i].old_saves) {
+            assert(nk_platform_remove_tree(saves, NULL) && nk_platform_mkdir_p(saves));
+        }
+        memset(card, 0, sizeof(*card));
+        card->app.launch_pending = true;
+        card->cancel_at = cases[i].cancel_at;
+        memstick_stock_prepare(&session, game, root);
+        session.stick_move_step = memstick_start_card_step;
+        session.stick_move_context = card;
+        assert((nk_launch_start(&session) == NK_OK) == cases[i].starts);
+        if (strcmp(card->shown, cases[i].shown) != 0)
+            fprintf(stderr, "start card %u: %s\n", (unsigned)i, card->shown);
+        assert(strcmp(card->shown, cases[i].shown) == 0);
+        if (!cases[i].starts) {
+            assert(strcmp(session.last_error, "SAVES_MOVE_CANCELLED") == 0);
+            assert(nk_platform_path_missing(paths->stick));
+            continue;
+        }
+        assert(!card->app.stick_move_cancel_requested);
+        memstick_restart_end(&session, paths);
+        /* The stick is ready now: another start calls nothing. */
+        card->calls = 0u;
+        memstick_stock_prepare(&session, game, root);
+        session.stick_move_step = memstick_start_card_step;
+        session.stick_move_context = card;
+        assert(nk_launch_start(&session) == NK_OK && card->calls == 0u);
+        memstick_restart_end(&session, paths);
+    }
+    free(card);
+}
+
 /* A change made between two steps of the move, at the callback's `call`th call (from 0). */
 typedef struct {
     size_t call;
@@ -31491,6 +31567,7 @@ static void test_memstick_stock_restart(const char *self) {
     assert(strcmp(session.stick_move_folders, "TEST01234") == 0);
     assert(!session.shared_stick_lock.held);
 
+    memstick_start_card_follows_the_move(&game, root, saves, &paths);
     memstick_run_notices_changes(&game, root, saves, &paths);
 #if defined(NK_SAVES_TEST_SEAMS)
     memstick_move_cost_is_linear(&game, root, saves, &paths);
