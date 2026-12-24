@@ -1187,6 +1187,11 @@ static int s_tlspl_highmem_noted;   /* the derived attr 0x4000 placement note ha
 void sr_hle_test_tlspl_highmem_note_reset(void) { s_tlspl_highmem_noted = 0; }
 #endif
 
+void tlspl_table_reset(void) {
+    for (int i = 0; i < TLSPL_MAX; ++i) free(s_tlspls[i].thread_uids);
+    memset(s_tlspls, 0, sizeof(s_tlspls));
+}
+
 /* sceKernelGetTlsAddr with an id that names no pool. A PSP's user-mode call first looks for the
  * block the thread already holds, by a pool slot number it takes from the id, and asks the kernel,
  * which checks the whole id, only without one. pspautotests tests/threads/tls/get.expected at

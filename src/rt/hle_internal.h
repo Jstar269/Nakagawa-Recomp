@@ -1275,6 +1275,7 @@ size_t vpl_slot_count(void);
 VplPool *vpl_slot(size_t index);
 VplPool *vpl_new_slot(void);
 void vpl_table_reset(void);
+void tlspl_table_reset(void);   /* drops every thread-local pool; the caller resets the partition */
 void vpl_release(VplPool *p);
 VplPool *vpl_lookup(uint32_t uid);
 extern TlsplPool s_tlspls[TLSPL_MAX];

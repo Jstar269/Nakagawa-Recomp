@@ -63332,6 +63332,45 @@ static void test_tls_addr_by_slot_number(void) {
     (void)selftest_tlspl_simple(tls2, NID_TLSPL_DELETE);
 }
 
+/* The 16 thread-local pool slots belong to the running program. A program that makes all 16, holds
+ * a block and starts another with LoadExec leaves none of them to the next one. */
+static void test_tlspl_slots_free_after_loadexec(void) {
+    extern void sr_hle_test_partition_reset(void);
+    reset_fixture();
+    sr_hle_test_partition_reset();
+    sr_hle_init();
+    TCB *t = fixture_thread(0x33b3u, TH_RUNNING, 32);
+    if (!t) { expect(0, "LoadExec with thread-local pools: the fixture creates a thread"); return; }
+    s_cur = (int)(t - s_tcb);
+    uint32_t old[WB_TLSPL_MAX];
+    int made = 0;
+    for (int i = 0; i < WB_TLSPL_MAX; i++) {
+        old[i] = wb_tlspl_create("old", 2u, 0u, 0x10u, 2u, 0xdeadbeefu);
+        made += old[i] != 0u && old[i] < 0x80000000u && selftest_tlspl_get_addr(old[i]) != 0u;
+    }
+    expect(made == WB_TLSPL_MAX && wb_tlspl_create("old", 2u, 0u, 0x10u, 2u, 0xdeadbeefu) == 0x800201d1u,
+           "LoadExec with thread-local pools: the old program fills all 16 slots");
+    sr_hle_loadexec_reset_guest_state();
+    MEM_W32(TLSPL_INFO, 60u);
+    int left = 0;
+    for (int i = 0; i < WB_TLSPL_MAX; i++) left += selftest_tlspl_refer(old[i], TLSPL_INFO) != 0x800201d0u;
+    expect(left == 0 && selftest_tlspl_get_addr(0u) == 0u,
+           "LoadExec with thread-local pools: none of the old program's pools is left");
+    uint32_t fresh[WB_TLSPL_MAX];
+    made = 0;
+    for (int i = 0; i < WB_TLSPL_MAX; i++) {
+        fresh[i] = wb_tlspl_create("new", 2u, 0u, 0x10u, 2u, 0xdeadbeefu);
+        MEM_W32(TLSPL_INFO, 60u);
+        made += fresh[i] != 0u && fresh[i] < 0x80000000u &&
+                selftest_tlspl_refer(fresh[i], TLSPL_INFO) == 0u &&
+                MEM_R32(TLSPL_INFO + 40u) == (uint32_t)i && MEM_R32(TLSPL_INFO + 52u) == 2u;
+    }
+    expect(made == WB_TLSPL_MAX,
+           "LoadExec with thread-local pools: the next program makes 16 pools, from slot 0, all free");
+    sr_hle_loadexec_reset_guest_state();
+    sr_hle_test_partition_reset();
+}
+
 static void test_wb_tlspl_vpl_cells(void) {
     extern void sr_hle_test_partition_reset(void);
     reset_fixture();
@@ -85856,6 +85895,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_tlspl_lifecycle_and_thread_isolation();
     test_wb_tlspl_vpl_cells();
     test_tls_addr_by_slot_number();
+    test_tlspl_slots_free_after_loadexec();
     test_tlspl_highmem_pool();
     test_psp_measured_safe_scalar_tls_20261117();
     test_vpl_blocking_waits();
