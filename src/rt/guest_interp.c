@@ -1852,13 +1852,41 @@ static void note_loaded_words(SrLoadedWords *words, const CpuState *s, uint32_t 
     words->value[dest] = s->r[dest];
 }
 
+/* Whether `opcode` sets $sp from memory or from another register, rather than moving it by an
+ * amount: the writes that can bring a run back to a stack it left. */
+static int sets_sp(uint32_t opcode) {
+    if ((opcode >> 26) == 0x23u) return ((opcode >> 16) & 31u) == 29u;
+    uint32_t dest = 0u;
+    const uint32_t source = copy_source(opcode, &dest);
+    return dest == 29u && source != 0u && source != 29u;
+}
+
+/* A run that left its frame for a lower address, another stack, and then sets $sp back between
+ * where it left (`left_sp`) and where the frame was entered is in that frame again: the frame
+ * was live all along, so no other stack holds those addresses. The run then owes its restore as
+ * if it had never left (#5961). A load upwards may be a longjmp, which ends the frame, so none
+ * brings the run back from there (`left_sp` 0). Generated code decides it the same way
+ * (_SP_RETURNS in tools/codegen.py). */
+static int sp_returns_to_frame(uint32_t opcode, uint32_t after, const uint32_t *frame_sp,
+                               int loaded_sp, uint32_t left_sp) {
+    return loaded_sp && left_sp != 0u && frame_sp != NULL && sets_sp(opcode) &&
+           after >= left_sp && after < *frame_sp;
+}
+
 /* A run's $sp load out of its frame bounds its release as a native body's _sp_load_check
  * does: a load below where $sp was leaves every frame, one at or above `frame_sp` the frames
  * whose restore is at or below the $sp it loaded (#1935). `loads` is loads_sp() of the
  * instruction, taken before it ran. */
-static void note_sp_load(int loads, uint32_t before, uint32_t after,
-                         const uint32_t *frame_sp, int *loaded_sp, uint32_t *release_sp) {
+static void note_sp_load(uint32_t opcode, int loads, uint32_t before, uint32_t after,
+                         const uint32_t *frame_sp, int *loaded_sp, uint32_t *release_sp,
+                         uint32_t *left_sp) {
+    if (sp_returns_to_frame(opcode, after, frame_sp, *loaded_sp, *left_sp)) {
+        *loaded_sp = 0;
+        return;
+    }
     if (!sp_load_leaves_frame(loads, before, after, frame_sp)) return;
+    if (frame_sp == NULL || after >= *frame_sp) *left_sp = 0u;
+    else if (!*loaded_sp) *left_sp = before;
     const uint32_t bound = frame_sp == NULL || after < before ? SR_TAIL_RELEASES_ALL : after;
     if (!*loaded_sp || bound > *release_sp) *release_sp = bound;
     *loaded_sp = 1;
@@ -1894,9 +1922,11 @@ static SrGuestInterpResult sr_guest_interp_run_internal(
     uint32_t pc = entry;
     unsigned long long instruction_count = 0u;
     const int log_dispatch = guest_interp_displog();
-    /* Whether this run has loaded $sp out of the stack its frame allocated (#1935). */
+    /* Whether this run has loaded $sp out of the stack its frame allocated (#1935), and has not
+     * come back to it. */
     int loaded_sp = 0;
     uint32_t release_sp = 0u;
+    uint32_t left_sp = 0u;   /* where $sp was when it left (sp_returns_to_frame) */
     SrLoadedWords loaded_words;
     loaded_words.mask = 0u;
     /* A TAIL step's frame is the $sp it was entered at, as a native body's _sp_entry is. */
@@ -2147,7 +2177,8 @@ static SrGuestInterpResult sr_guest_interp_run_internal(
             const int delay_source_loaded = (loaded_words.mask >> delay_source & 1u) != 0u;
             SrGuestInterpResult delay_result = execute_noncontrol(
                 s, pc + 4u, delay_opcode, &delay_store_address, &delay_store_size, fault);
-            note_sp_load(delay_loads_sp, delay_sp, s->r[29], frame_sp, &loaded_sp, &release_sp);
+            note_sp_load(delay_opcode, delay_loads_sp, delay_sp, s->r[29], frame_sp,
+                         &loaded_sp, &release_sp, &left_sp);
             note_loaded_words(&loaded_words, s, delay_opcode, delay_source_loaded);
             s->in_delay_slot = 0u;
             s->next_pc = saved_next_pc;
@@ -2254,7 +2285,8 @@ static SrGuestInterpResult sr_guest_interp_run_internal(
         const int step_source_loaded = (loaded_words.mask >> step_source & 1u) != 0u;
         SrGuestInterpResult result = execute_noncontrol(
             s, pc, opcode, &store_address, &store_size, fault);
-        note_sp_load(step_loads_sp, sp_before, s->r[29], frame_sp, &loaded_sp, &release_sp);
+        note_sp_load(opcode, step_loads_sp, sp_before, s->r[29], frame_sp,
+                     &loaded_sp, &release_sp, &left_sp);
         note_loaded_words(&loaded_words, s, opcode, step_source_loaded);
         if (result != SR_GUEST_INTERP_AOT_HANDOFF) {
             if (result == SR_GUEST_INTERP_EXCEPTION ||

@@ -1504,6 +1504,10 @@ def trace_function(elf, start, ranges, covered, calls, hc, walked=None, unreloca
             if target is not None:
                 if in_ranges(target, ranges):
                     stack.append(target)
+                elif in_ranges(target, file_exec_ranges) and target not in calls:
+                    # A reached branch proves the same executable target as a reached jump.
+                    calls.add(target)
+                    new_calls.append(target)
                 covered.add(pc + 4)
                 # Statically taken branches and a `bal` that is a jump, not a call,
                 # have no fall-through after the delay slot.
