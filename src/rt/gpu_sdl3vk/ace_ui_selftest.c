@@ -997,7 +997,7 @@ static void cell_dialogs(void) {
         {
             unsigned reached = 0;
             save_list_open_rows(SAVELIST_MODE_LOAD, 20, 0);
-            for (int first = 0; first <= 14; first += 7) {
+            for (int first = 0; first <= 15; first += 5) {
                 savelist_overlay_scroll(&s_save_list, first);
                 save_list_check(ui, &f, "a list a finger scrolled");
                 float density = 1.0f;
@@ -1007,7 +1007,7 @@ static void cell_dialogs(void) {
                     reached |= 1u << (dialog_hit_target(&hits, (hits.row[r][0] + hits.row[r][2]) / 2,
                                                         (hits.row[r][1] + hits.row[r][3]) / 2) - DIALOG_TAP_ROW);
             }
-            CHECK(reached == 0xFDFBFu, "the rows reached on the pages from 0, 7 and 14 are 0x%X", reached);
+            CHECK(reached == 0xFFFFFu, "the rows reached on the pages from 0, 5, 10 and the last are 0x%X", reached);
         }
         /* A title too long for its row is cut between characters and ends in an ellipsis. The
          * bytes drawn are checked one by one: a wrong ellipsis literal once drew three stray

@@ -683,7 +683,7 @@ static const char *save_list_title(const SaveListEntry *e) {
 }
 
 /* The save list: what choosing a row does, where the cursor is among the rows, the rows around
- * the cursor (ACE_UI_SAVE_LIST_ROWS at most; they follow the cursor or a finger) and the controls. */
+ * the cursor (ACE_UI_SAVE_LIST_ROWS at most; the window follows the cursor) and the controls. */
 static void save_list_layout(NkUi *ui, const NkUiTheme *theme, const SaveListOverlay *l,
                              float logical_w, int high_contrast) {
     static const char *const heads[] = { "Load save data", "Save data", "Delete save data" };
@@ -701,7 +701,7 @@ static void save_list_layout(NkUi *ui, const NkUiTheme *theme, const SaveListOve
     count_style.wrap = false;
     nk_ui_text(ui, ACE_UI_ID_SAVE_LIST_COUNT, one_line(ui, count), &count_style);
 
-    const int first = savelist_first_row(l);
+    const int first = savelist_first_row(l);   /* or where a finger scrolled to */
     for (int shown = 0; shown < ACE_UI_SAVE_LIST_ROWS && first + shown < l->count; shown++) {
         const SaveListEntry *e = &l->rows[first + shown];
         const int at_cursor = first + shown == l->cursor;

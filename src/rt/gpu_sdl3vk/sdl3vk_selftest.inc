@@ -2718,12 +2718,7 @@ static int touch_test_menu_tap(SDL_TouchID screen, float x, float y) {
     return sdl3vk_take_pause_request();
 }
 
-static void touch_test_app_event(SDL_EventType type) {
-    SDL_Event ev;
-    SDL_zero(ev);
-    ev.type = type;
-    SDL_PushEvent(&ev);
-}
+static void touch_test_app_event(SDL_EventType type);
 
 /* A game's question and save list by touch (#5933): real SDL finger events over a presented
  * picture, down to what the queue hands the dialog. A target answers on the lift, once; sliding
@@ -2938,6 +2933,13 @@ static int touch_test_dialog(SDL_TouchID screen) {
 #undef TAPPED
 #undef SCROLLED
     return ok;
+}
+
+static void touch_test_app_event(SDL_EventType type) {
+    SDL_Event ev;
+    SDL_zero(ev);
+    ev.type = type;
+    SDL_PushEvent(&ev);
 }
 
 static int sdl3vk_touch_controls_selftest(void) {
