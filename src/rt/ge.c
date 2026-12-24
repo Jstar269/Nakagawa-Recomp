@@ -6552,9 +6552,9 @@ int ge_wide_wing_for(int window_w, int window_h) {
 
 int ge_wide_wing_for_shape(int shape, int window_w, int window_h) {
     switch (shape) {
-        case 1: return ge_wide_wing_for(16, 9);
-        case 2: return ge_wide_wing_for(21, 9);
-        case 3: return ge_wide_wing_for(32, 9);
+        case ACE_WIDE_SHAPE_16_9: return ge_wide_wing_for(16, 9);
+        case ACE_WIDE_SHAPE_21_9: return ge_wide_wing_for(21, 9);
+        case ACE_WIDE_SHAPE_32_9: return ge_wide_wing_for(32, 9);
         default: return ge_wide_wing_for(window_w, window_h);
     }
 }

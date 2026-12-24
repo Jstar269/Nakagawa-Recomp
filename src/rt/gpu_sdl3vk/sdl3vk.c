@@ -3133,6 +3133,14 @@ static void pump_held_release_input(void) {
     s_mouse_held = pump_held_mouse_buttons(s_mouse_held, down);
 }
 
+/* A button event queued by a device that lost the selection (a remote a controller just replaced,
+ * #4287) is ignored, Guide included, by the game (#4517) and by an overlay that has the input
+ * (#4766). Events are taken in order, so a press from before the takeover still counts. */
+static bool pad_button_event_is_stale(const SDL_Event *ev) {
+    return (ev->type == SDL_EVENT_GAMEPAD_BUTTON_DOWN || ev->type == SDL_EVENT_GAMEPAD_BUTTON_UP) &&
+           nk_pad_event_is_stale(s_pad ? SDL_GetGamepadID(s_pad) : 0, ev->gbutton.which);
+}
+
 static void poll_input_on_this_stack(void *arg) {
     int *quit = (int *)arg;
     SDL_Event ev;
@@ -3246,7 +3254,9 @@ static void poll_input_on_this_stack(void *arg) {
         /* Keep pumping lifecycle and device events, but never queue background
          * presses for the game, the keyboard or an open menu. */
         if (s_app_background) continue;
-        /* While the overlay has the input every event is its own; nothing reaches the game. */
+        if (pad_button_event_is_stale(&ev)) continue;
+        /* While the overlay has the input every other event is its own; nothing reaches the
+         * game. */
         if (s_claim_sink) {
             s_claim_sink(&ev, s_claim_user);
             continue;
@@ -3331,10 +3341,6 @@ static void poll_input_on_this_stack(void *arg) {
             break;
         }
         case SDL_EVENT_GAMEPAD_BUTTON_DOWN: {
-            /* A press queued by a device that lost the selection (a remote a controller just
-             * replaced, #4287) is ignored, Guide included (#4517). Events are taken in
-             * order, so a press from before the takeover still counts. */
-            if (nk_pad_event_is_stale(s_pad ? SDL_GetGamepadID(s_pad) : 0, ev.gbutton.which)) break;
             /* Guide asks for the pause and is consumed, whatever the profile binds to it. */
             if (ev.gbutton.button == SDL_GAMEPAD_BUTTON_GUIDE) {
                 pause_request_latch(SDL3VK_PAUSE_REQUEST_USER);

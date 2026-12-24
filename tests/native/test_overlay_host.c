@@ -569,6 +569,40 @@ static bool stays_at_rest(void) {
     return true;
 }
 
+/* #5042: a still menu has no next frame, so the pause loop waits for an event; a held direction's
+   is its first repeat, 400 ms after the press, and there is none again once it is let go. */
+static void test_next_wake(void) {
+    SDL_Event e;
+    double pressed_s, at_s = -1.0;
+    nk_overlay_host_open(g_host, NK_OVERLAY_OPEN_USER, 0u);
+    CHECK(nk_overlay_host_next_wake(g_host, 12.5, &at_s) && at_s == 12.5,
+          "next wake: a page just opened is due now");
+    CHECK(settle(), "next wake: draws");
+    CHECK(!nk_overlay_host_next_wake(g_host, (double)SDL_GetTicksNS() / 1e9, &at_s),
+          "next wake: a still menu waits for an event");
+    memset(&e, 0, sizeof(e));
+    e.type = SDL_EVENT_KEY_DOWN;
+    e.key.key = SDLK_DOWN;
+    e.key.down = true;
+    pressed_s = (double)SDL_GetTicksNS() / 1e9;
+    CHECK(nk_overlay_host_event(g_host, (const union SDL_Event *)&e) && settle(),
+          "next wake: a direction is held");
+    CHECK(nk_overlay_host_next_wake(g_host, (double)SDL_GetTicksNS() / 1e9, &at_s) &&
+              at_s >= pressed_s + 0.4 && at_s < pressed_s + 1.4,
+          "next wake: its first repeat");
+    CHECK(!nk_overlay_host_due(g_host, at_s - 0.001) && nk_overlay_host_due(g_host, at_s),
+          "next wake: due at that time and not before");
+    e.type = SDL_EVENT_KEY_UP;
+    e.key.down = false;
+    (void)nk_overlay_host_event(g_host, (const union SDL_Event *)&e);
+    CHECK(settle() && !nk_overlay_host_next_wake(g_host, (double)SDL_GetTicksNS() / 1e9, &at_s),
+          "next wake: none once it is let go");
+    nk_overlay_host_close(g_host);
+    CHECK(!nk_overlay_host_next_wake(g_host, 0.0, &at_s) &&
+              !nk_overlay_host_next_wake(NULL, 0.0, &at_s),
+          "next wake: none while closed");
+}
+
 /* #5408: a controller plugged in during the pause replaces the remote in use. The game's input
    opens the controller and closes the remote (pad_consider in src/rt/gpu_sdl3vk/sdl3vk.c), and
    the overlay hears only of the arrival. Failing before: the closed remote stayed listed, so
@@ -1215,6 +1249,7 @@ int main(int argc, char **argv) {
     test_prompts_follow_the_pad_in_use();
     test_pad_lost_hears_the_pads_the_game_opens();
     test_both_controls_pages_name_one_pad();
+    test_next_wake();
     test_controller_replaces_a_remote();
     test_a_replaced_remote_is_not_heard();
     test_reduce_motion_follows_the_player();
