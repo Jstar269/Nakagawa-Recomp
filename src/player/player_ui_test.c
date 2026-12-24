@@ -3397,17 +3397,38 @@ static bool player_cover_art_test_decode_name(const char *encoded, char *out, si
     return strcmp(out, ".") != 0 && strcmp(out, "..") != 0 && strstr(out, "..") == NULL;
 }
 
+/* NK_UI_TEST_COVER_ART_STALL: a server that takes the request and never answers (#5665). Only the
+   request's own cancel ends the wait before the 45 seconds WinHTTP would take, seen as the native
+   transport sees it, between two calls on the request's handle. */
+static bool player_cover_art_test_stall(const PackageHttpOptions *options) {
+    int handle = 0;
+    PackageHttpCallSlot slot = {&handle, NULL, false};
+    PackageHttpCancel *cancel = options ? options->cancel : NULL;
+    const uint64_t gives_up = SDL_GetTicks() + 45000u;
+    while (SDL_GetTicks() < gives_up) {
+        if (!package_http_call_begin(cancel, &slot) || !package_http_call_end(cancel, &slot)) {
+            printf("[PLAYER_UI_TEST] cover_art_stall=canceled\n");
+            fflush(stdout);
+            return false;
+        }
+        SDL_Delay(10);
+    }
+    printf("[PLAYER_UI_TEST] cover_art_stall=timed_out\n");
+    fflush(stdout);
+    return false;
+}
+
 static bool player_cover_art_test_open(void *context, const char *url, const char *allowed_hosts,
                                        PackageHttpResponse *out) {
     static const char kPrefix[] = NK_COVER_ART_BOXARTS_URL_PREFIX;
     const char *dir = getenv("NK_UI_TEST_COVER_ART_DIR");
     char decoded_name[512];
     char path[NK_MAX_PATH];
-    (void)context;
     if (!url || strncmp(url, kPrefix, sizeof(kPrefix) - 1u) != 0) return false;
     if (!allowed_hosts || strcmp(allowed_hosts, NK_COVER_ART_HOST) != 0) return false;
     printf("[PLAYER_UI_TEST] cover_art_request=%s\n", url);
     fflush(stdout);
+    if (getenv("NK_UI_TEST_COVER_ART_STALL")) return player_cover_art_test_stall(context);
     if (!dir || !dir[0]) return false;
     if (!player_cover_art_test_decode_name(url + (sizeof(kPrefix) - 1u),
                                            decoded_name, sizeof(decoded_name))) {

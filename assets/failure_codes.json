@@ -2209,6 +2209,12 @@
         "player"
       ]
     },
+    "UPDATE_PROXY_SIGN_IN": {
+      "stage": "host",
+      "in": [
+        "player"
+      ]
+    },
     "UPDATE_REDIRECT_REJECTED": {
       "stage": "host",
       "in": [

@@ -3,7 +3,8 @@
 
 /* Unit tests for opt-in libretro cover art (src/player/cover_art.c, #2632).
  * Most HTTP exchanges use an in-memory fake transport. The route test near the end talks to a
- * server of its own on the loopback address (127.0.0.1, a port the system picks). No test here ever
+ * server of its own on the loopback address (127.0.0.1, a port the system picks), and so does the
+ * stalled-connection test, over the player's own Linux transport. No test here ever
  * touches the internet (AGENTS.md section 5). */
 
 #if !defined(_WIN32) && !defined(_WIN64)
@@ -21,6 +22,7 @@
 #  include <errno.h>
 #  include <fcntl.h>
 #  include <netinet/in.h>
+#  include <pthread.h>
 #  include <sys/socket.h>
 #  include <unistd.h>
 #endif
@@ -1167,6 +1169,85 @@ static void test_route_over_loopback(void) {
     printf("[COVER_ART_TEST] route_over_loopback: PASS\n");
 }
 
+#if defined(__linux__) && !defined(__ANDROID__)
+/* The server's side of the stalled connection: takes it, reads nothing and answers nothing, then
+   cancels the request as the UI thread does, the flag first. */
+typedef struct {
+    LbServer srv;
+    PackageHttpCancel *http_cancel;
+    pthread_mutex_t mutex;
+    bool cancelled;
+    struct timespec cancelled_at;
+} StalledServer;
+
+static bool stalled_is_cancelled(void *context) {
+    StalledServer *stalled = (StalledServer *)context;
+    pthread_mutex_lock(&stalled->mutex);
+    bool cancelled = stalled->cancelled;
+    pthread_mutex_unlock(&stalled->mutex);
+    return cancelled;
+}
+
+static void *stalled_accept_then_cancel(void *context) {
+    StalledServer *stalled = (StalledServer *)context;
+    stalled->srv.conn = accept(stalled->srv.listener, NULL, NULL);
+    LB_REQUIRE(stalled->srv.conn != LB_INVALID);
+    clock_gettime(CLOCK_MONOTONIC, &stalled->cancelled_at);
+    pthread_mutex_lock(&stalled->mutex);
+    stalled->cancelled = true;
+    pthread_mutex_unlock(&stalled->mutex);
+    package_http_cancel(stalled->http_cancel);
+    return NULL;
+}
+#endif
+
+/* #5665: a cover whose server takes the connection and never answers held the player's close until
+   the transport gave up. This is the player's own transport, the system's libcurl: it takes HTTPS
+   to a named host only, so the loopback server stands where https_proxy points and nothing leaves
+   the machine. 5 seconds is generous for a busy PC and far below the 15 the connection may take. */
+static void test_cancel_ends_a_stalled_native_request(void) {
+#if defined(__linux__) && !defined(__ANDROID__)
+    StalledServer stalled;
+    PackageHttpOptions options = {NK_COVER_ART_USER_AGENT, NULL};
+    char data_root[NK_MAX_PATH];
+    char dest[NK_MAX_PATH];
+    char proxy[64];
+    struct timespec ended;
+    pthread_t server;
+    if (!package_http_curl_system()) {
+        printf("[COVER_ART_TEST] cancel_ends_a_stalled_native_request: SKIP (no system libcurl)\n");
+        return;
+    }
+    memset(&stalled, 0, sizeof(stalled));
+    assert(pthread_mutex_init(&stalled.mutex, NULL) == 0);
+    options.cancel = stalled.http_cancel = package_http_cancel_create();
+    assert(options.cancel);
+    assert(nk_platform_get_app_data_dir(data_root, sizeof(data_root)));
+    assert(nk_cover_art_cache_path(data_root, "5555555555555555555555555555555555555555", dest,
+                                   sizeof(dest)));
+    lb_start(&stalled.srv, NULL, 0u);
+    snprintf(proxy, sizeof(proxy), "http://127.0.0.1:%u", (unsigned)stalled.srv.port);
+    assert(setenv("https_proxy", proxy, 1) == 0);
+    assert(unsetenv("no_proxy") == 0 && unsetenv("NO_PROXY") == 0);
+    assert(pthread_create(&server, NULL, stalled_accept_then_cancel, &stalled) == 0);
+
+    assert(nk_cover_art_fetch_url(NULL, &options, TEST_BOXART_URL, NK_COVER_ART_HOST, dest,
+                                  stalled_is_cancelled, &stalled, NULL) == NK_COVER_ART_CANCELLED);
+    clock_gettime(CLOCK_MONOTONIC, &ended);
+    assert(pthread_join(server, NULL) == 0);
+    assert(ended.tv_sec - stalled.cancelled_at.tv_sec < 5);
+    assert(!file_exists(dest));
+
+    assert(unsetenv("https_proxy") == 0);
+    lb_finish(&stalled.srv);
+    package_http_cancel_destroy(options.cancel);
+    pthread_mutex_destroy(&stalled.mutex);
+    printf("[COVER_ART_TEST] cancel_ends_a_stalled_native_request: PASS\n");
+#else
+    printf("[COVER_ART_TEST] cancel_ends_a_stalled_native_request: SKIP (Linux's transport only)\n");
+#endif
+}
+
 /* Discs with no cover art this session are remembered by SHA-1 (any case). */
 static void test_session_misses(void) {
     NkCoverArtMisses *misses = (NkCoverArtMisses *)calloc(1u, sizeof(*misses));
@@ -1215,6 +1296,7 @@ int main(void) {
     test_redirect_refused();
     test_cache_lock_and_late_cancel();
     test_route_over_loopback();
+    test_cancel_ends_a_stalled_native_request();
     test_session_misses();
 
     native_test_assert_real_config_untouched();

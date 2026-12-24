@@ -506,6 +506,7 @@ Do not rename, remove or rewrite modules in the original image.
 | `UPDATE_NO_WINDOWS_ZIP` | player | The release has no download for this system (the Windows ZIP, or the Linux archive; the code keeps its first name). |
 | `UPDATE_OFFLINE` | player | GitHub could not be reached. |
 | `UPDATE_PLATFORM_UNSUPPORTED` | player | This step of updating is not built for this system: the check and the download work on Windows and Linux, Install on Windows and Linux x86-64. |
+| `UPDATE_PROXY_SIGN_IN` | player | The network's proxy asks for a sign-in (HTTP 407), which Nakagawa cannot give. |
 | `UPDATE_REDIRECT_REJECTED` | player | GitHub redirected to a host the updater does not use. |
 | `UPDATE_SAVE_FAILED` | player | The download could not be saved. |
 | `UPDATE_SIGNATURE_INVALID` | player | The release's signature does not match its checksum file. |
