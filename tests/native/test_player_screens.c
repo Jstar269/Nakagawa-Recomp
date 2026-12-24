@@ -6010,6 +6010,7 @@ static void test_settings_pages(void) {
             PLAYER_UI_ID_SETTINGS_NEWS,
             PLAYER_UI_ID_SETTINGS_CHEATS,
             PLAYER_UI_ID_SETTINGS_CHEAT_DB,
+            PLAYER_UI_ID_SETTINGS_ONLINE_CHECK,
             PLAYER_UI_ID_SETTINGS_DEVELOPER_LOG
         };
         NkUi *ui = NULL;
@@ -6051,6 +6052,7 @@ static void test_settings_pages(void) {
             PLAYER_UI_ID_SETTINGS_NEWS,
             PLAYER_UI_ID_SETTINGS_CHEATS,
             PLAYER_UI_ID_SETTINGS_CHEAT_DB,
+            PLAYER_UI_ID_SETTINGS_ONLINE_CHECK,
             PLAYER_UI_ID_SETTINGS_DEVELOPER_LOG
         };
         memset(&config, 0, sizeof(config));
@@ -11992,6 +11994,41 @@ static void test_cheat_db_page_draws_its_status(void) {
               draw_text_is(draw, status, "That file isn't a cheat database. Nothing was changed.") &&
               draw_text_is(draw, detail, "Detail: CHEAT_DB_NOT_A_DATABASE: no _S line"),
           "after a refusal the page draws the installed day, the refusal and its code as a detail");
+    if (ui != NULL) nk_ui_destroy(ui);
+}
+
+/* #4759: Check online features draws each feature's line, a failure's code as a detail under it,
+   and one button that starts the check or, while it runs, cancels it. */
+static void test_online_check_page_draws_each_line(void) {
+    PlayerUiSettingsModel model;
+    const NkUiDrawList *draw;
+    static char dump[262144];
+    NkUi *ui = NULL;
+    memset(&model, 0, sizeof(model));
+    model.page = PLAYER_UI_SETTINGS_PAGE_ONLINE_CHECK;
+    model.logical_width = 960.0f;
+    model.logical_height = 540.0f;
+    model.online_check[0] = (PlayerUiOnlineCheckLine){"Online play", "Connected to the server", "",
+                                                      PLAYER_UI_ONLINE_CHECK_GOOD};
+    model.online_check[1] = (PlayerUiOnlineCheckLine){"Cover art", "Couldn't connect.",
+                                                      "NOT_REACHED", PLAYER_UI_ONLINE_CHECK_BAD};
+    model.online_check[2] = (PlayerUiOnlineCheckLine){"Cheat database", "Off", "",
+                                                      PLAYER_UI_ONLINE_CHECK_QUIET};
+    draw = settings_model_layout(&model, &ui);
+    CHECK(draw_shows(draw, "Online play: Connected to the server") &&
+              draw_shows(draw, "Cover art: Couldn't connect.") &&
+              draw_shows(draw, "Detail: NOT_REACHED") && draw_shows(draw, "Cheat database: Off") &&
+              draw_runs_holding(draw, "Detail:") == 1u,
+          "Check online features draws one line per feature and a failure's code under it");
+    CHECK(ui != NULL && nk_ui_dump(ui, dump, sizeof(dump)) > 0u &&
+              strstr(dump, "\"CHECK NOW\"") != NULL && strstr(dump, "\"CANCEL\"") == NULL,
+          "Check online features offers CHECK NOW");
+    if (ui != NULL) nk_ui_destroy(ui);
+    model.online_check_running = true;
+    (void)settings_model_layout(&model, &ui);
+    CHECK(ui != NULL && nk_ui_dump(ui, dump, sizeof(dump)) > 0u &&
+              strstr(dump, "\"CHECK NOW\"") == NULL && strstr(dump, "\"CANCEL\"") != NULL,
+          "while a check runs its button cancels it");
     if (ui != NULL) nk_ui_destroy(ui);
 }
 
@@ -22125,6 +22162,7 @@ int main(int argc, char **argv) {
     test_settings_pages();
     test_settings_notice_on_every_page();
     test_cheat_db_page_draws_its_status();
+    test_online_check_page_draws_each_line();
     test_online_play_device_row_measures_its_own_name();
     test_display_settings_reach_the_design_system();
     test_accessibility_settings_reach_the_design_system();

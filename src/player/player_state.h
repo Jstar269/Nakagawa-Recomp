@@ -182,8 +182,42 @@ typedef enum {
     VIEW_ACHIEVEMENTS_SIGN_IN,  /* RetroAchievements' sign-in form (#1316) */
     VIEW_CHEAT_DB,
     VIEW_CHEAT_DB_CONFIRM,
-    VIEW_CHEAT_DB_BUSY          /* Last value; the UI harness's view mask has 32 bits. */
+    VIEW_CHEAT_DB_BUSY,
+    VIEW_ONLINE_CHECK           /* Settings > Online and developer: Check online features (#4759).
+                                   Last value; the UI harness's view mask has 64 bits. */
 } PlayerView;
+
+/* "Check online features" (#4759): one line per feature that goes online, in this order. */
+typedef enum {
+    PLAYER_ONLINE_CHECK_ONLINE_PLAY = 0,
+    PLAYER_ONLINE_CHECK_COVER_ART,
+    PLAYER_ONLINE_CHECK_CHEAT_DB,
+    PLAYER_ONLINE_CHECK_ACHIEVEMENTS,
+    PLAYER_ONLINE_CHECK_NEWS,
+    PLAYER_ONLINE_CHECK_UPDATES,
+    PLAYER_ONLINE_CHECK_COUNT
+} PlayerOnlineCheckFeature;
+
+typedef enum {
+    PLAYER_ONLINE_CHECK_OFF = 0,        /* the feature is off: never contacted */
+    PLAYER_ONLINE_CHECK_READY,          /* on, not checked yet */
+    PLAYER_ONLINE_CHECK_RUNNING,
+    PLAYER_ONLINE_CHECK_OK,
+    PLAYER_ONLINE_CHECK_NOT_SIGNED_IN,  /* Achievements without a stored sign-in: nothing sent */
+    PLAYER_ONLINE_CHECK_UNAVAILABLE,    /* this device cannot run it: nothing sent */
+    PLAYER_ONLINE_CHECK_NO_CLIENT,      /* Linux: no libcurl to use; nothing sent */
+    PLAYER_ONLINE_CHECK_LOCAL_CURL,     /* Linux: a libcurl beside the program; nothing sent */
+    PLAYER_ONLINE_CHECK_NOT_REACHED,
+    PLAYER_ONLINE_CHECK_BAD_ANSWER,
+    PLAYER_ONLINE_CHECK_TIMED_OUT,
+    PLAYER_ONLINE_CHECK_CANCELLED,
+    PLAYER_ONLINE_CHECK_NOT_STARTED     /* no worker could start */
+} PlayerOnlineCheckState;
+
+typedef struct {
+    PlayerOnlineCheckState state;
+    char detail[160];                   /* a failure's code and reason, shown small; "" else */
+} PlayerOnlineCheckLine;
 
 /* "255.255.255.255/32" and its terminator. */
 #define PLAYER_LOCAL_PLAY_ADDRESS_MAX 20u
@@ -1292,6 +1326,12 @@ struct PlayerApp {
         bool busy;
         bool fetching_sources;
     } cheat_db;
+    struct {
+        PlayerOnlineCheckLine lines[PLAYER_ONLINE_CHECK_COUNT];
+        bool running;
+        bool start_requested;   /* CHECK NOW; the frame starts the workers (main.c) */
+        bool cancel_requested;
+    } online_check;
     GameRecord games[MAX_LIBRARY_GAMES];
     PlayerRuntimePackageCacheEntry runtime_package_cache[MAX_LIBRARY_GAMES];
     PlayerRuntimePackageWorkerFailure runtime_package_worker_failures[MAX_LIBRARY_GAMES];
@@ -3923,6 +3963,16 @@ void player_app_request_storage_sizes(PlayerApp *app, bool build, bool covers);
 /* Clear cached box art so covers can download again when viewed (#2632). */
 void player_app_refresh_cover_art_cache(PlayerApp *app);
 void player_app_toggle_download_cover_art(PlayerApp *app);
+/* Check online features (#4759). Whether the user has turned the feature on: the cheat database,
+   which has no switch of its own, counts as on while Cheats is on, and the update check while
+   Check at start is. */
+bool player_app_online_check_on(const PlayerApp *app, PlayerOnlineCheckFeature feature);
+/* Every line back to Off or not checked yet, as the page opens and as a check starts. */
+void player_app_online_check_reset(PlayerApp *app);
+/* The line's name and its sentence, in plain words. */
+const char *player_online_check_name(PlayerOnlineCheckFeature feature);
+const char *player_online_check_text(PlayerOnlineCheckFeature feature,
+                                     PlayerOnlineCheckState state);
 /* Settings > Online and developer options: the Cheats switch (#2639), stored. */
 void player_app_toggle_cheats(PlayerApp *app);
 void player_app_set_build_error(

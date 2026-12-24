@@ -161,7 +161,7 @@ typedef struct PlayerUiTest {
     int wait_music_state;        /* the PlayerUiMusicState that ends the wait */
     int wait_layout_frame;       /* the frame count when WAIT_LAID_OUT began */
     uint64_t wait_deadline;
-    uint32_t wait_view_mask;
+    uint64_t wait_view_mask;
     bool fake_game_running;
     bool modal_expose_before_render;
     bool window_minimized;   /* WINDOW_MINIMIZED until WINDOW_RESTORED */
@@ -279,6 +279,10 @@ PackageHttpOpen player_ui_test_adhoc_list_transport(void);
 bool player_ui_test_adhoc_list_no_transport(void);
 PackageHttpOpen player_ui_test_cheat_db_transport(void);
 PackageHttpOpen player_ui_test_news_transport(void);
+/* "Check online features" (#4759): whether its connection to a relay may be opened, and the time
+   one feature gets (NK_UI_TEST_ONLINE_CHECK_LIMIT_MS shortens it). */
+bool player_ui_test_relay_check_allowed(const char *host, unsigned lobby_port);
+uint32_t player_ui_test_online_check_limit_ms(uint32_t limit_ms);
 /* RetroAchievements (#4760): every request answered from NK_UI_TEST_ACH_DIR's files, never
    sent; whether that folder is named, so the run lets the client start against them; and the
    token kept in the run's memory, never in the PC's credential store. */
@@ -437,6 +441,12 @@ static inline PackageHttpOpen player_ui_test_adhoc_list_transport(void) { return
 static inline bool player_ui_test_adhoc_list_no_transport(void) { return false; }
 static inline PackageHttpOpen player_ui_test_cheat_db_transport(void) { return NULL; }
 static inline PackageHttpOpen player_ui_test_news_transport(void) { return NULL; }
+static inline bool player_ui_test_relay_check_allowed(const char *host, unsigned lobby_port) {
+    (void)host;
+    (void)lobby_port;
+    return true;
+}
+static inline uint32_t player_ui_test_online_check_limit_ms(uint32_t limit_ms) { return limit_ms; }
 static inline PlayerUiTestHttpRequest player_ui_test_achievements_transport(void) {
     return NULL;
 }

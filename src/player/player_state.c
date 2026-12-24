@@ -15276,6 +15276,75 @@ void player_app_toggle_download_cover_art(PlayerApp *app) {
     maybe_persist_settings(app);
 }
 
+bool player_app_online_check_on(const PlayerApp *app, PlayerOnlineCheckFeature feature) {
+    if (!app) return false;
+    switch (feature) {
+        case PLAYER_ONLINE_CHECK_ONLINE_PLAY: return player_app_online_play_consented(&app->settings);
+        case PLAYER_ONLINE_CHECK_COVER_ART: return app->settings.download_cover_art;
+        case PLAYER_ONLINE_CHECK_CHEAT_DB: return app->settings.cheats;
+        case PLAYER_ONLINE_CHECK_ACHIEVEMENTS: return app->settings.achievements_enabled;
+        case PLAYER_ONLINE_CHECK_NEWS: return app->settings.online_news;
+        case PLAYER_ONLINE_CHECK_UPDATES: return app->settings.check_updates_at_start;
+        case PLAYER_ONLINE_CHECK_COUNT: break;
+    }
+    return false;
+}
+
+void player_app_online_check_reset(PlayerApp *app) {
+    if (!app) return;
+    for (int i = 0; i < PLAYER_ONLINE_CHECK_COUNT; i++) {
+        PlayerOnlineCheckLine *line = &app->online_check.lines[i];
+        line->state = player_app_online_check_on(app, (PlayerOnlineCheckFeature)i)
+                          ? PLAYER_ONLINE_CHECK_READY : PLAYER_ONLINE_CHECK_OFF;
+        line->detail[0] = '\0';
+    }
+}
+
+const char *player_online_check_name(PlayerOnlineCheckFeature feature) {
+    switch (feature) {
+        case PLAYER_ONLINE_CHECK_ONLINE_PLAY: return NK_UI_STR(SETTINGS_ONLINE_PLAY);
+        case PLAYER_ONLINE_CHECK_COVER_ART: return NK_UI_STR(SETTINGS_ONLINE_CHECK_COVER_ART);
+        case PLAYER_ONLINE_CHECK_CHEAT_DB: return NK_UI_STR(SETTINGS_CHEAT_DB);
+        case PLAYER_ONLINE_CHECK_ACHIEVEMENTS: return NK_UI_STR(SETTINGS_ACHIEVEMENTS);
+        case PLAYER_ONLINE_CHECK_NEWS: return NK_UI_STR(SETTINGS_ONLINE_CHECK_NEWS);
+        case PLAYER_ONLINE_CHECK_UPDATES: return NK_UI_STR(SETTINGS_ONLINE_CHECK_UPDATES);
+        case PLAYER_ONLINE_CHECK_COUNT: break;
+    }
+    return "";
+}
+
+const char *player_online_check_text(PlayerOnlineCheckFeature feature,
+                                     PlayerOnlineCheckState state) {
+    const bool play = feature == PLAYER_ONLINE_CHECK_ONLINE_PLAY;
+    switch (state) {
+        case PLAYER_ONLINE_CHECK_OFF:
+            return feature == PLAYER_ONLINE_CHECK_CHEAT_DB
+                       ? NK_UI_STR(SETTINGS_ONLINE_CHECK_OFF_CHEATS)
+                   : feature == PLAYER_ONLINE_CHECK_UPDATES
+                       ? NK_UI_STR(SETTINGS_ONLINE_CHECK_OFF_UPDATES)
+                       : NK_UI_STR(SETTINGS_ONLINE_CHECK_OFF);
+        case PLAYER_ONLINE_CHECK_READY: return NK_UI_STR(SETTINGS_ONLINE_CHECK_READY);
+        case PLAYER_ONLINE_CHECK_RUNNING: return NK_UI_STR(SETTINGS_ONLINE_CHECK_RUNNING);
+        case PLAYER_ONLINE_CHECK_OK:
+            return play || feature == PLAYER_ONLINE_CHECK_ACHIEVEMENTS
+                       ? NK_UI_STR(SETTINGS_ONLINE_CHECK_CONNECTED)
+                       : NK_UI_STR(SETTINGS_ONLINE_CHECK_WORKING);
+        case PLAYER_ONLINE_CHECK_NOT_SIGNED_IN:
+            return NK_UI_STR(SETTINGS_ONLINE_CHECK_NOT_SIGNED_IN);
+        case PLAYER_ONLINE_CHECK_UNAVAILABLE: return NK_UI_STR(SETTINGS_ONLINE_CHECK_UNAVAILABLE);
+        case PLAYER_ONLINE_CHECK_NO_CLIENT: return NK_UI_STR(SETTINGS_ONLINE_CHECK_NO_CLIENT);
+        case PLAYER_ONLINE_CHECK_LOCAL_CURL: return NK_UI_STR(SETTINGS_ONLINE_CHECK_LOCAL_CURL);
+        case PLAYER_ONLINE_CHECK_NOT_REACHED:
+            return play ? NK_UI_STR(SETTINGS_ONLINE_CHECK_RELAY_NOT_REACHED)
+                        : NK_UI_STR(SETTINGS_ONLINE_CHECK_NOT_REACHED);
+        case PLAYER_ONLINE_CHECK_BAD_ANSWER: return NK_UI_STR(SETTINGS_ONLINE_CHECK_BAD_ANSWER);
+        case PLAYER_ONLINE_CHECK_TIMED_OUT: return NK_UI_STR(SETTINGS_ONLINE_CHECK_TIMED_OUT);
+        case PLAYER_ONLINE_CHECK_CANCELLED: return NK_UI_STR(SETTINGS_ONLINE_CHECK_CANCELLED);
+        case PLAYER_ONLINE_CHECK_NOT_STARTED: return NK_UI_STR(SETTINGS_ONLINE_CHECK_NOT_STARTED);
+    }
+    return "";
+}
+
 void player_app_refresh_cover_art_cache(PlayerApp *app) {
     char data_root[NK_MAX_PATH];
     char code[48];

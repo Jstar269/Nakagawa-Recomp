@@ -195,6 +195,8 @@ PLAYER_NOT_CODES = {
     # error code, which the Refresh notice replaces with its own text; neither reaches the problem report
     "COVER_ART_CLEAR_FAILED", "INVALID_PNG", "IO_ERROR", "NOT_FOUND", "NO_MATCH", "REDIRECT_REFUSED",
     "TOO_LARGE",
+    # Check online features (#4759): the detail under a line that failed, on that page only
+    "CUT_SHORT", "CUT_SHORT_OR_TOO_LARGE", "NOT_A_PICTURE", "NOT_REACHED", "OTHER_HOST", "UNREADABLE",
     # Remove build tools with no download folder: a success the Settings notice words itself
     # (#4798); it never reaches the problem report
     "TOOLS_NOT_DOWNLOADED",

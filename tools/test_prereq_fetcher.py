@@ -2371,7 +2371,8 @@ class TestNetworkEgressAllowlist(unittest.TestCase):
             label = re.findall(r"case (PLAYER_UI_SETTINGS_\w+):", main[:call])[-1]
             self.assertIn(label, {"PLAYER_UI_SETTINGS_FETCH_CHEAT_DB_SOURCES",
                                   "PLAYER_UI_SETTINGS_CONFIRM_CHEAT_DB"})
-        self.assertEqual(len(re.findall(r"\bplayer_cheat_db_native_get\b", main)), 2)
+        # Its definition, the two buttons' job, and Check online features (below).
+        self.assertEqual(len(re.findall(r"\bplayer_cheat_db_native_get\b", main)), 3)
         # News: off by default, and the one place that starts its thread returns first when the
         # switch is off.
         self.assertIn("settings->online_news = false;", pstate)
@@ -2379,7 +2380,32 @@ class TestNetworkEgressAllowlist(unittest.TestCase):
         self.assertLess(news.index("if (!app->news_available || !app->settings.online_news ||"),
                         news.index("SDL_CreateThread(player_news_thread"))
         self.assertEqual(len(re.findall(r"SDL_CreateThread\(player_news_thread", main)), 1)
-        self.assertEqual(len(re.findall(r"\bplayer_news_native_get\b", main)), 2)
+        self.assertEqual(len(re.findall(r"\bplayer_news_native_get\b", main)), 3)
+
+    def test_online_check_contacts_only_what_is_on_after_its_button(self) -> None:
+        """#4759: Check online features starts a worker only after its button, and only for a
+        feature that is on: the Off answer comes before any transport is looked at."""
+        main = (REPO_ROOT / "src" / "player" / "main.c").read_text(encoding="utf-8")
+        requests = [found.start() for found in
+                    re.finditer(r"online_check\.start_requested = true;", main)]
+        self.assertEqual(len(requests), 1)
+        self.assertEqual(re.findall(r"case (PLAYER_UI_SETTINGS_\w+):", main[:requests[0]])[-1],
+                         "PLAYER_UI_SETTINGS_START_ONLINE_CHECK")
+        self.assertEqual(len(re.findall(r"\bplayer_online_check_start\(app\)", main)), 1)
+        self.assertIn("if (app->online_check.start_requested && !cancel) "
+                      "player_online_check_start(app);", main)
+        self.assertEqual(len(re.findall(r"SDL_CreateThread\(player_online_check_thread", main)), 1)
+        start = main.split("static void player_online_check_start(", 1)[1]
+        self.assertLess(start.index("if (ready == PLAYER_ONLINE_CHECK_READY &&"),
+                        start.index("SDL_CreateThread(player_online_check_thread"))
+        prepare = main.split("static PlayerOnlineCheckState player_online_check_prepare(", 1)[1]
+        self.assertTrue(prepare.split("{\n", 1)[1].startswith(
+            "    if (!player_app_online_check_on(app, job->feature)) "
+            "return PLAYER_ONLINE_CHECK_OFF;\n"))
+        # Each request names a host the feature already has, never one of its own.
+        check = main[main.index("/* Check online features (#4759): CHECK NOW on its page."):
+                     main.index("static void player_online_check_shutdown(void) {")]
+        self.assertNotRegex(check, r"https?://")
 
     def test_adhoc_relay_defaults_stay_opt_in_and_documented(self) -> None:
         header = (REPO_ROOT / "src" / "core" / "nk_adhoc_relay.h").read_text(encoding="utf-8")
@@ -2607,11 +2633,11 @@ class TestNetworkEgressAllowlist(unittest.TestCase):
                                   r"const char \*url, const char \*allowed_hosts,")
         # The second package_builder_native_transport() only asks whether this build can fetch
         # the news at all (#5061): it sends nothing.
-        self.assertCountEqual(uses, ["package_builder_native_transport_request",
-                                     "package_builder_native_transport_request",
-                                     "package_builder_native_transport_get_following",
-                                     "package_builder_native_transport",
-                                     "package_builder_native_transport"])
+        # Check online features (#4759) adds its one RetroAchievements request and the native GET
+        # of cover art, the cheat database and the update check.
+        self.assertCountEqual(uses, ["package_builder_native_transport_request"] * 3 +
+                                    ["package_builder_native_transport_get_following"] +
+                                    ["package_builder_native_transport"] * 5)
         self.assertIn("run->app.news_available = player_ui_test_news_transport() != NULL ||\n"
                       "                              package_builder_native_transport() != NULL;",
                       source)

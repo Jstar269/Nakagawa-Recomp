@@ -3200,6 +3200,7 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                 nav.order[nav.count++] = PLAYER_UI_ID_SETTINGS_ACHIEVEMENTS_ACCOUNT;
             }
             nav.order[nav.count++] = PLAYER_UI_ID_SETTINGS_CHEAT_DB;
+            nav.order[nav.count++] = PLAYER_UI_ID_SETTINGS_ONLINE_CHECK;
             column.down = settings_online_down(&nav, PLAYER_UI_ID_SETTINGS_DEVELOPER);
             if (scr_wizard_switch(ui, PLAYER_UI_ID_SETTINGS_DEVELOPER, SET_ID_TEXT + 0x90u,
                               NK_UI_STR(SETTINGS_DEVELOPER_MODE), WIZARD_DEVELOPER_SENTENCE,
@@ -3301,6 +3302,22 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                                  false, inner - 32.0f, &column)) {
                 *result = settings_op(PLAYER_UI_SETTINGS_OPEN_CHEAT_DB);
             }
+            {
+                /* Its name is longer than the others', so it has a width of its own and its
+                   sentence under it, and the rows above stay where they are. */
+                const WizardRow check_row = {NK_UI_STR(SETTINGS_ONLINE_CHECK),
+                                             NK_UI_STR(LIBRARY_OPEN),
+                                             NK_UI_STR(SETTINGS_ONLINE_CHECK_SENTENCE)};
+                WizardColumn check = scr_wizard_column(ui, &check_row, 1u, inner - 32.0f, false);
+                if (check.cell < column.cell) check.cell = column.cell;
+                check.stacked = true;
+                check.down = settings_online_down(&nav, PLAYER_UI_ID_SETTINGS_ONLINE_CHECK);
+                if (scr_wizard_value(ui, PLAYER_UI_ID_SETTINGS_ONLINE_CHECK, SET_ID_TEXT + 0xFCu,
+                                     check_row.name, check_row.value, check_row.sentence, false,
+                                     inner - 32.0f, &check)) {
+                    *result = settings_op(PLAYER_UI_SETTINGS_OPEN_ONLINE_CHECK);
+                }
+            }
             nk_ui_end_container(ui);
         }
         if (rows_open) nk_ui_end_container(ui); /* SET_ID_ONLINE_ROWS */
@@ -3312,19 +3329,73 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                 /* An up move from BACK lands on the last row, though the box has it clipped
                    away below BACK. */
                 if (nk_ui_button_between(ui, PLAYER_UI_ID_SETTINGS_BACK, NK_UI_STR(SETTINGS_BACK),
-                                         NK_UI_BUTTON_PRIMARY, PLAYER_UI_ID_SETTINGS_CHEAT_DB, 0u)) {
+                                         NK_UI_BUTTON_PRIMARY, PLAYER_UI_ID_SETTINGS_ONLINE_CHECK, 0u)) {
                     *result = settings_op(PLAYER_UI_SETTINGS_BACK);
                 }
                 if (model->developer_mode &&
                     nk_ui_button_between(ui, PLAYER_UI_ID_SETTINGS_DEVELOPER_LOG,
                                          NK_UI_STR(SETTINGS_OPEN_DEVELOPER_LOG_F12), 0u,
-                                         PLAYER_UI_ID_SETTINGS_CHEAT_DB, 0u)) {
+                                         PLAYER_UI_ID_SETTINGS_ONLINE_CHECK, 0u)) {
                     *result = settings_op(PLAYER_UI_SETTINGS_OPEN_DEVELOPER_LOG);
                 }
                 nk_ui_end_container(ui);
             }
         }
         break;
+    case PLAYER_UI_SETTINGS_PAGE_ONLINE_CHECK: {
+        /* Check online features (#4759): one line per feature, "Name: state", in its colour,
+           with a failure's code small under it. */
+        const NkUiTextStyle body = nk_ui_type(NK_UI_TYPE_BODY_S, theme->paper);
+        const NkUiTextStyle caption = nk_ui_type(NK_UI_TYPE_CAPTION, theme->muted);
+        const float text_width = inner - 2.0f * NK_UI_SPACE_4;
+        scr_flow_eyebrow(ui, FLOW_MARK_DIAMOND, NK_UI_STR(SETTINGS_SECTION), theme->accent_dark);
+        nk_ui_text_role(ui, FLOW_ID_TITLE, NK_UI_STR(SETTINGS_ONLINE_CHECK), NK_UI_TYPE_TITLE,
+                        theme->paper);
+        nk_ui_text_role(ui, FLOW_ID_LEAD, NK_UI_STR(SETTINGS_ONLINE_CHECK_LEAD), NK_UI_TYPE_BODY_S,
+                        theme->muted);
+        if (scr_wizard_box_begin(ui, 0u)) {
+            for (size_t i = 0u; i < PLAYER_UI_ONLINE_CHECK_LINES; ++i) {
+                const PlayerUiOnlineCheckLine *line = &model->online_check[i];
+                const uint32_t color = line->tone == PLAYER_UI_ONLINE_CHECK_GOOD ? theme->ready
+                    : line->tone == PLAYER_UI_ONLINE_CHECK_BAD ? theme->error
+                    : line->tone == PLAYER_UI_ONLINE_CHECK_PLAIN ? theme->paper : theme->muted;
+                char text[256];
+                if (line->name == NULL) continue;
+                snprintf(text, sizeof(text), NK_UI_STR(FORM_NAME_VALUE_FORMAT), line->name,
+                         safe_text(line->text, ""));
+                nk_ui_text_role(ui, SET_ID_TEXT + 0xC00u + (NkUiId)i,
+                                nk_ui_text_break(ui, text, &body, text_width), NK_UI_TYPE_BODY_S,
+                                color);
+                if (line->detail && line->detail[0]) {
+                    char detail[224];
+                    snprintf(detail, sizeof(detail), NK_UI_STR(SETTINGS_CHEAT_DB_DETAIL_FORMAT),
+                             line->detail);
+                    nk_ui_text_role(ui, SET_ID_TEXT + 0xC10u + (NkUiId)i,
+                                    nk_ui_text_break(ui, detail, &caption, text_width),
+                                    NK_UI_TYPE_CAPTION, theme->muted);
+                }
+            }
+            nk_ui_end_container(ui);
+        }
+        NkUiLayout actions = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(),
+                                         NK_UI_SPACE_3);
+        actions.padding_top = NK_UI_SPACE_1;
+        if (nk_ui_begin_container(ui, FLOW_ID_ACTIONS, &actions, NULL)) {
+            if (nk_ui_button(ui, PLAYER_UI_ID_ONLINE_CHECK_START,
+                             model->online_check_running ? NK_UI_STR(SETTINGS_CANCEL)
+                                                         : NK_UI_STR(SETTINGS_ONLINE_CHECK_START),
+                             NK_UI_BUTTON_PRIMARY)) {
+                *result = settings_op(model->online_check_running
+                                          ? PLAYER_UI_SETTINGS_CANCEL_ONLINE_CHECK
+                                          : PLAYER_UI_SETTINGS_START_ONLINE_CHECK);
+            }
+            if (nk_ui_button(ui, PLAYER_UI_ID_SETTINGS_BACK, NK_UI_STR(SETTINGS_BACK), 0u)) {
+                *result = settings_op(PLAYER_UI_SETTINGS_BACK);
+            }
+            nk_ui_end_container(ui);
+        }
+        break;
+    }
     case PLAYER_UI_SETTINGS_PAGE_CHEAT_DB:
     case PLAYER_UI_SETTINGS_PAGE_CHEAT_DB_CONFIRM: {
         const bool confirm = model->page == PLAYER_UI_SETTINGS_PAGE_CHEAT_DB_CONFIRM;

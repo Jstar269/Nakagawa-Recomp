@@ -41,7 +41,8 @@ Developer mode switch starts off. Skipping the step keeps developer mode off.
 
 The rows include **Developer mode**, **Discord status** in a build that can show it, **Nickname**, **Online play**,
 **Local play**, **Download cover art**, **Show news** in a build that can load the news, **Cheats**,
-**Achievements** where it can run, and **Cheat database**. The page says "Turn on online features in Settings."
+**Achievements** where it can run, **Cheat database**, and
+[**Check online features**](#check-online-features). The page says "Turn on online features in Settings."
 Where RetroAchievements can run, it instead says "RetroAchievements stays off until you turn it on and agree to
 what is sent." When **Achievements** is on, the page shows the account row and skips the hint.
 
@@ -564,6 +565,27 @@ client already speaks, so the same client serves Local play and Online play.
   home network until the player allows Nearby devices. **TURN ON** asks for it, with one sentence why; refused,
   Local play stays on and its row says it can't connect until Nearby devices is allowed
   ([Permissions](ANDROID_DEVELOPMENT.md#permissions-5103), [#5103](https://github.com/Jstar269/nakagawa-recomp/issues/5103)).
+
+## Check online features
+
+Built, Experimental ([#4759](https://github.com/Jstar269/nakagawa-recomp/issues/4759)): the last row of Settings >
+Online and developer opens a page with one line per feature. Nothing is sent until **CHECK NOW**. It then checks
+only the features that are on, each with the host it already uses, and drops every answer: it writes no file,
+changes no setting and does not touch what the feature's own page shows. A feature that is off says **Off** and is
+not contacted. The code is in `src/player/main.c` (`player_online_check_start`).
+
+| Line | On when | What is sent |
+| --- | --- | --- |
+| Online play | Online play is on for the chosen server | One TCP connection to the server's lobby port, then one to its data port, each closed again. No login and no other byte (`nk_relay_probe`); the server sees this network's address, as the Online play card says. |
+| Cover art | **Download cover art** is on | The start of one cover that is the same for everyone (Patapon), so the request names no game of yours. |
+| Cheat database | **Cheats** is on (the database has no switch of its own) | The list of sources, then the start of the file it names first. The rest is not downloaded. |
+| Achievements | **Achievements** is on and a sign-in is stored; without one it says **Not signed in** and nothing is sent | RetroAchievements' look-up of a game by its hash, with a hash of 32 zeros. No name and no token, so it does not check the sign-in itself. |
+| News | **Show news** is on | The news request of About. |
+| Update check | **Check at start** is on | The request of **CHECK FOR UPDATES**. |
+
+Each feature has 20 seconds. **CANCEL**, leaving the page and closing Nakagawa end the check without waiting for a
+request. A failure is one sentence that says what to do, with its code small under it. Discord status and Local
+play are not on the page: neither uses a server on the internet.
 
 ## Testing online features
 

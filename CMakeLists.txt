@@ -1148,6 +1148,7 @@ if(BUILD_PLAYER)
         src/player/cover_art.c
         src/player/adhoc_servers.c
         src/core/nk_adhoc_lan_host.c
+        src/core/nk_adhoc_relay_client.c
         src/player/cheat_db.c
         src/player/news.c
         ${NK_UI_CORE_SOURCES}

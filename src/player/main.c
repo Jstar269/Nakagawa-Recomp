@@ -54,6 +54,7 @@
 #include "nk_json.h"
 #include "player_host.h"
 #include "nk_achievements.h"
+#include "nk_adhoc_relay_client.h"
 #include "nk_psp_keystore.h"
 #include "nk_ui_image.h"
 #include "nk_ui_text.h"
@@ -1458,7 +1459,8 @@ static void player_go_back(PlayerApp *app, SDL_Window *window, bool *running,
     } else if (app->active_view == VIEW_CHEAT_DB || app->active_view == VIEW_CHEAT_DB_BUSY ||
                app->active_view == VIEW_CHEAT_DB_CONFIRM) {
         player_cheat_db_close(app);
-    } else if (app->active_view == VIEW_ONLINE_PLAY_SETTINGS) {
+    } else if (app->active_view == VIEW_ONLINE_PLAY_SETTINGS ||
+               app->active_view == VIEW_ONLINE_CHECK) {
         player_app_set_view(app, VIEW_ONLINE_SETTINGS);
     } else if (app->active_view == VIEW_ONLINE_PLAY_CARD) {
         player_app_online_play_not_now(app);
@@ -2761,6 +2763,404 @@ static void player_online_play_list_shutdown(void) {
     s_adhoc_list_job = NULL;
 }
 
+/* Check online features (#4759): CHECK NOW on its page. One worker per feature that is on, each
+   with its own time limit, sends one small request of the kind the feature sends itself, to the
+   host it already uses, and drops the answer: nothing is written and no setting changes. A
+   feature that is off gets no worker. As with the news, the worker and the frame each hold a
+   reference, so CANCEL, leaving the page, the time limit and closing the player never wait for
+   one: its request is cancelled, and it frees itself when it ends. */
+#define PLAYER_ONLINE_CHECK_LIMIT_MS 20000u
+/* The one cover the check asks for: a disc of the bundled Redump list, so that the request says
+   nothing about the user's games. */
+#define PLAYER_ONLINE_CHECK_COVER "Patapon (USA)"
+#define PLAYER_ONLINE_CHECK_BODY_MAX 4096u
+
+typedef struct {
+    SDL_AtomicInt refs;
+    SDL_AtomicInt done;
+    SDL_AtomicInt cancelled;
+    PackageHttpCancel *cancel;
+    PackageHttpOpen transport;           /* the features that download with a GET */
+    PlayerOnlineCheckFeature feature;
+    uint32_t limit_ms;
+    uint64_t deadline_ms;                /* SDL_GetTicks */
+    char host[NK_ADHOC_SERVER_MAX_LEN + 1u];
+    uint16_t lobby_port;
+    uint16_t data_port;
+    char user_agent[NK_ACH_USER_AGENT_MAX];
+    bool unopened;                       /* the worker's: a request got no answer; line says why */
+    PlayerOnlineCheckLine line;          /* the worker's result, read after done */
+} PlayerOnlineCheckJob;
+
+static PlayerOnlineCheckJob *s_online_check_jobs[PLAYER_ONLINE_CHECK_COUNT];
+
+static void player_online_check_release(PlayerOnlineCheckJob *job) {
+    if (SDL_AtomicDecRef(&job->refs)) {
+        package_http_cancel_destroy(job->cancel);
+        free(job);
+    }
+}
+
+static bool player_online_check_cancelled(void *context) {
+    return SDL_GetAtomicInt(&((PlayerOnlineCheckJob *)context)->cancelled) != 0;
+}
+
+static void player_online_check_result(PlayerOnlineCheckJob *job, PlayerOnlineCheckState state,
+                                       const char *detail) {
+    job->line.state = state;
+    snprintf(job->line.detail, sizeof(job->line.detail), "%s", detail ? detail : "");
+}
+
+/* A request the transport did not answer: refused before it was sent, answered with an HTTP
+   error, or no answer. */
+static void player_online_check_unopened(PlayerOnlineCheckJob *job,
+                                         const PackageHttpResponse *response) {
+    char code[32];
+    if (response->refused && strcmp(response->refused, PACKAGE_HTTP_REFUSED_NO_CLIENT) == 0) {
+        player_online_check_result(job, PLAYER_ONLINE_CHECK_NO_CLIENT, NULL);
+    } else if (response->refused &&
+               strcmp(response->refused, PACKAGE_HTTP_REFUSED_LOCAL_CURL) == 0) {
+        player_online_check_result(job, PLAYER_ONLINE_CHECK_LOCAL_CURL, NULL);
+    } else if (response->http_status != 0) {
+        snprintf(code, sizeof(code), "HTTP_%d", response->http_status);
+        player_online_check_result(job, PLAYER_ONLINE_CHECK_BAD_ANSWER, code);
+    } else {
+        player_online_check_result(job, PLAYER_ONLINE_CHECK_NOT_REACHED, "NOT_REACHED");
+    }
+}
+
+/* The transport each GET of the check goes through: the feature's own, with why a request got no
+   answer kept as the job's result, since the readers above it (cheat_db.h, news.h) name every
+   such failure the same. */
+typedef struct {
+    PackageHttpOptions options;
+    PlayerOnlineCheckJob *job;
+} PlayerOnlineCheckGet;
+
+static bool player_online_check_get(void *context, const char *url, const char *allowed_hosts,
+                                    PackageHttpResponse *response) {
+    PlayerOnlineCheckGet *get = context;
+    get->job->unopened = !get->job->transport(&get->options, url, allowed_hosts, response);
+    if (get->job->unopened) player_online_check_unopened(get->job, response);
+    return !get->job->unopened;
+}
+
+/* Opens url, which must be answered with 200 from host, and reads its first bytes into head;
+   the rest is never asked for. False with the job's result set. announced is the file's size
+   when the answer gives one, else 0. */
+static bool player_online_check_head(PlayerOnlineCheckJob *job, const char *user_agent,
+                                     const char *url, const char *host, unsigned char *head,
+                                     size_t wanted, uint64_t *announced) {
+    PlayerOnlineCheckGet get = {{user_agent, job->cancel}, job};
+    PackageHttpResponse response;
+    size_t used = 0u;
+    char code[32];
+    memset(&response, 0, sizeof(response));
+    if (!player_online_check_get(&get, url, host, &response)) return false;
+    if (!response.final_url || !package_builder_url_allowed(response.final_url, host)) {
+        player_online_check_result(job, PLAYER_ONLINE_CHECK_BAD_ANSWER, "OTHER_HOST");
+    } else if (response.http_status != 0 && response.http_status != 200) {
+        snprintf(code, sizeof(code), "HTTP_%d", response.http_status);
+        player_online_check_result(job, PLAYER_ONLINE_CHECK_BAD_ANSWER, code);
+    } else {
+        bool reading = response.read != NULL;
+        while (reading && used < wanted && !player_online_check_cancelled(job)) {
+            size_t got = 0u;
+            reading = response.read(response.context, head + used, wanted - used, &got);
+            if (got == 0u) break;
+            used += got;
+        }
+        if (used < wanted) {
+            player_online_check_result(job, PLAYER_ONLINE_CHECK_BAD_ANSWER, "CUT_SHORT");
+        }
+        *announced = response.has_content_length ? response.content_length : 0u;
+    }
+    if (response.close) response.close(response.context);
+    return used == wanted;
+}
+
+static void player_online_check_cover(PlayerOnlineCheckJob *job) {
+    unsigned char head[33];              /* the PNG signature and its IHDR chunk */
+    char url[NK_COVER_ART_URL_MAX];
+    uint64_t announced = 0u;
+    if (!nk_cover_art_boxart_url(PLAYER_ONLINE_CHECK_COVER, url, sizeof(url)) ||
+        !player_online_check_head(job, NK_COVER_ART_USER_AGENT, url, NK_COVER_ART_HOST, head,
+                                  sizeof(head), &announced)) return;
+    if (announced > NK_COVER_ART_MAX_BYTES) {
+        player_online_check_result(job, PLAYER_ONLINE_CHECK_BAD_ANSWER, "TOO_LARGE");
+    } else if (!nk_cover_art_validate_png_header(head, sizeof(head), NK_COVER_ART_MAX_SIDE, NULL,
+                                                 NULL)) {
+        player_online_check_result(job, PLAYER_ONLINE_CHECK_BAD_ANSWER, "NOT_A_PICTURE");
+    } else {
+        player_online_check_result(job, PLAYER_ONLINE_CHECK_OK, NULL);
+    }
+}
+
+/* The page's own two requests: the list of sources, then the start of the file it names first. */
+static void player_online_check_cheat_db(PlayerOnlineCheckJob *job) {
+    PlayerOnlineCheckGet get = {{NK_CHEAT_DB_USER_AGENT, job->cancel}, job};
+    NkCheatDbSources sources;
+    unsigned char head[64];
+    uint64_t announced = 0u;
+    const NkCheatDbStatus status = nk_cheat_db_fetch_sources(player_online_check_get, &get,
+                                                             &sources, NULL, 0u);
+    if (job->unopened) return;
+    if (status != NK_CHEAT_DB_OK) {
+        player_online_check_result(job, PLAYER_ONLINE_CHECK_BAD_ANSWER,
+                                   nk_cheat_db_status_name(status));
+        return;
+    }
+    const NkCheatDbSource *source = &sources.sources[0];
+    const size_t wanted = source->size < sizeof(head) ? (size_t)source->size : sizeof(head);
+    if (player_online_check_cancelled(job) ||
+        !player_online_check_head(job, NK_CHEAT_DB_USER_AGENT, source->url, NK_CHEAT_DB_HOST, head,
+                                  wanted, &announced)) return;
+    if (announced != 0u && announced != source->size) {
+        player_online_check_result(job, PLAYER_ONLINE_CHECK_BAD_ANSWER,
+                                   nk_cheat_db_status_name(NK_CHEAT_DB_SIZE_MISMATCH));
+    } else {
+        player_online_check_result(job, PLAYER_ONLINE_CHECK_OK, NULL);
+    }
+}
+
+static void player_online_check_achievements(PlayerOnlineCheckJob *job) {
+    PackageHttpOptions options = {job->user_agent, job->cancel};
+    PackageHttpResponse response;
+    PlayerUiTestHttpRequest send = player_ui_test_achievements_transport();
+    char url[256];
+    char post[96];
+    char type[64];
+    unsigned char body[PLAYER_ONLINE_CHECK_BODY_MAX];
+    size_t used = 0u;
+    char code[32];
+    if (!send) send = package_builder_native_transport_request;
+    if (!nk_ach_check_request(url, sizeof(url), post, sizeof(post), type, sizeof(type))) {
+        player_online_check_result(job, PLAYER_ONLINE_CHECK_NOT_STARTED, NULL);
+        return;
+    }
+    memset(&response, 0, sizeof(response));
+    if (!send(&options, url, NK_ACH_HOST, "POST", type, post, strlen(post), &response)) {
+        player_online_check_unopened(job, &response);
+        return;
+    }
+    if (!response.final_url || !nk_ach_url_allowed(response.final_url)) {
+        player_online_check_result(job, PLAYER_ONLINE_CHECK_BAD_ANSWER, "OTHER_HOST");
+    } else {
+        bool whole = false;
+        while (response.read && used < sizeof(body)) {
+            size_t got = 0u;
+            if (!response.read(response.context, body + used, sizeof(body) - used, &got)) break;
+            if (got == 0u) {
+                whole = !response.has_content_length || response.content_length == used;
+                break;
+            }
+            used += got;
+        }
+        snprintf(code, sizeof(code), "HTTP_%d", response.http_status);
+        if (whole && nk_ach_check_answer_ok((const char *)body, used, response.http_status)) {
+            player_online_check_result(job, PLAYER_ONLINE_CHECK_OK, NULL);
+        } else {
+            player_online_check_result(job, PLAYER_ONLINE_CHECK_BAD_ANSWER,
+                                       response.http_status != 200 ? code
+                                       : whole ? "UNREADABLE" : "CUT_SHORT_OR_TOO_LARGE");
+        }
+    }
+    if (response.close) response.close(response.context);
+}
+
+static void player_online_check_news(PlayerOnlineCheckJob *job) {
+    PlayerOnlineCheckGet get = {{NK_NEWS_USER_AGENT, job->cancel}, job};
+    NkNewsFeed feed;
+    const NkNewsStatus status = nk_news_fetch(player_online_check_get, &get, &feed, NULL, 0);
+    if (job->unopened) return;
+    player_online_check_result(job, status == NK_NEWS_OK ? PLAYER_ONLINE_CHECK_OK
+                                                         : PLAYER_ONLINE_CHECK_BAD_ANSWER,
+                               status == NK_NEWS_OK ? NULL : nk_news_status_name(status));
+}
+
+/* The check itself: its answer is read as Settings > Updates reads it, and dropped. */
+static void player_online_check_updates(PlayerOnlineCheckJob *job) {
+    PlayerOnlineCheckGet get = {{NK_UPDATE_USER_AGENT, job->cancel}, job};
+    NkUpdateCheckResult found;
+    NkUpdateError error;
+    if (nk_update_check(NULL, player_online_check_get, &get, NK_PLAYER_VERSION, &found, &error) ||
+        strcmp(error.code, "UPDATE_NO_RELEASES") == 0) {
+        player_online_check_result(job, PLAYER_ONLINE_CHECK_OK, NULL);
+    } else if (!job->unopened) {
+        player_online_check_result(job, PLAYER_ONLINE_CHECK_BAD_ANSWER,
+                                   strcmp(error.code, "UPDATE_OFFLINE") == 0 ? "CUT_SHORT"
+                                                                             : error.code);
+    }
+}
+
+/* Connects to the server the Online play card named and closes again; it never logs in, so no
+   name, console ID or game is sent (nk_relay_probe). */
+static void player_online_check_relay(PlayerOnlineCheckJob *job) {
+    const NkAdhocRelayConfig server = {job->host, job->lobby_port, job->data_port, 0u};
+    if (!player_ui_test_relay_check_allowed(job->host, job->lobby_port)) {
+        player_online_check_result(job, PLAYER_ONLINE_CHECK_NOT_REACHED, "NOT_REACHED");
+        return;
+    }
+    const NkRelayProbe result = nk_relay_probe(&server, job->limit_ms,
+                                               player_online_check_cancelled, job);
+    player_online_check_result(job, result == NK_RELAY_PROBE_OK ? PLAYER_ONLINE_CHECK_OK
+                                    : result == NK_RELAY_PROBE_TIMED_OUT
+                                        ? PLAYER_ONLINE_CHECK_TIMED_OUT
+                                    : result == NK_RELAY_PROBE_CANCELLED
+                                        ? PLAYER_ONLINE_CHECK_CANCELLED
+                                        : PLAYER_ONLINE_CHECK_NOT_REACHED,
+                               result == NK_RELAY_PROBE_OK ? NULL : nk_relay_probe_name(result));
+}
+
+static int SDLCALL player_online_check_thread(void *context) {
+    PlayerOnlineCheckJob *job = context;
+    switch (job->feature) {
+        case PLAYER_ONLINE_CHECK_ONLINE_PLAY: player_online_check_relay(job); break;
+        case PLAYER_ONLINE_CHECK_COVER_ART: player_online_check_cover(job); break;
+        case PLAYER_ONLINE_CHECK_CHEAT_DB: player_online_check_cheat_db(job); break;
+        case PLAYER_ONLINE_CHECK_ACHIEVEMENTS: player_online_check_achievements(job); break;
+        case PLAYER_ONLINE_CHECK_NEWS: player_online_check_news(job); break;
+        case PLAYER_ONLINE_CHECK_UPDATES: player_online_check_updates(job); break;
+        case PLAYER_ONLINE_CHECK_COUNT: break;
+    }
+    SDL_SetAtomicInt(&job->done, 1);
+    player_online_check_release(job);
+    return 0;
+}
+
+/* Whether RetroAchievements has a stored sign-in. The token is read only to be wiped. */
+static bool player_online_check_signed_in(void) {
+    char username[256] = "";
+    char token[1024] = "";
+    const bool stored = player_ach_credential_read(username, sizeof username, token, sizeof token);
+    nk_secure_zero(token, sizeof token);
+    nk_secure_zero(username, sizeof username);
+    return stored;
+}
+
+/* What the feature needs before its worker may start. READY starts it; any other state is the
+   line's, and nothing is sent. */
+static PlayerOnlineCheckState player_online_check_prepare(const PlayerApp *app,
+                                                          PlayerOnlineCheckJob *job) {
+    if (!player_app_online_check_on(app, job->feature)) return PLAYER_ONLINE_CHECK_OFF;
+    switch (job->feature) {
+        case PLAYER_ONLINE_CHECK_ONLINE_PLAY:
+            return nk_adhoc_relay_parse_server(app->settings.online_play_server, job->host,
+                                               sizeof(job->host), &job->lobby_port,
+                                               &job->data_port)
+                       ? PLAYER_ONLINE_CHECK_READY : PLAYER_ONLINE_CHECK_NOT_REACHED;
+        case PLAYER_ONLINE_CHECK_ACHIEVEMENTS: {
+            char system[NK_ACH_USER_AGENT_SYSTEM_MAX];
+            if (!app->achievements_store_available) return PLAYER_ONLINE_CHECK_UNAVAILABLE;
+            if (!player_online_check_signed_in()) return PLAYER_ONLINE_CHECK_NOT_SIGNED_IN;
+            if (!nk_platform_os_description(system, sizeof system)) system[0] = '\0';
+            return nk_ach_user_agent(NK_PLAYER_VERSION, system, job->user_agent,
+                                     sizeof job->user_agent)
+                       ? PLAYER_ONLINE_CHECK_READY : PLAYER_ONLINE_CHECK_NOT_STARTED;
+        }
+        case PLAYER_ONLINE_CHECK_COVER_ART:
+            job->transport = player_ui_test_cover_art_transport();
+            if (!job->transport) job->transport = package_builder_native_transport();
+            break;
+        case PLAYER_ONLINE_CHECK_CHEAT_DB:
+            job->transport = player_ui_test_cheat_db_transport();
+            if (!job->transport && package_builder_native_transport()) {
+                job->transport = player_cheat_db_native_get;
+            }
+            break;
+        case PLAYER_ONLINE_CHECK_NEWS:
+            if (!app->news_available) return PLAYER_ONLINE_CHECK_UNAVAILABLE;
+            job->transport = player_ui_test_news_transport();
+            if (!job->transport) job->transport = player_news_native_get;
+            break;
+        case PLAYER_ONLINE_CHECK_UPDATES:
+            job->transport = player_ui_test_update_transport();
+            if (!job->transport) job->transport = package_builder_native_transport();
+            break;
+        case PLAYER_ONLINE_CHECK_COUNT: break;
+    }
+    return job->transport ? PLAYER_ONLINE_CHECK_READY : PLAYER_ONLINE_CHECK_UNAVAILABLE;
+}
+
+static void player_online_check_start(PlayerApp *app) {
+    const uint32_t limit = player_ui_test_online_check_limit_ms(PLAYER_ONLINE_CHECK_LIMIT_MS);
+    if (app->online_check.running) return;
+    player_app_online_check_reset(app);
+    for (int i = 0; i < PLAYER_ONLINE_CHECK_COUNT; i++) {
+        PlayerOnlineCheckLine *line = &app->online_check.lines[i];
+        SDL_Thread *thread = NULL;
+        PlayerOnlineCheckJob *job = calloc(1, sizeof(*job));
+        line->state = PLAYER_ONLINE_CHECK_NOT_STARTED;
+        if (!job) continue;
+        job->feature = (PlayerOnlineCheckFeature)i;
+        job->limit_ms = limit;
+        const PlayerOnlineCheckState ready = player_online_check_prepare(app, job);
+        if (ready == PLAYER_ONLINE_CHECK_READY &&
+            (job->cancel = package_http_cancel_create()) != NULL) {
+            SDL_SetAtomicInt(&job->refs, 2);
+            job->deadline_ms = SDL_GetTicks() + limit;
+            thread = SDL_CreateThread(player_online_check_thread, "nakagawa-online-check", job);
+        }
+        if (!thread) {
+            if (ready != PLAYER_ONLINE_CHECK_READY) line->state = ready;
+            package_http_cancel_destroy(job->cancel);
+            free(job);
+            continue;
+        }
+        SDL_DetachThread(thread);
+        s_online_check_jobs[i] = job;
+        line->state = PLAYER_ONLINE_CHECK_RUNNING;
+        app->online_check.running = true;
+    }
+}
+
+/* Ends one worker's part in the page: its request is cancelled and its result never read. */
+static void player_online_check_drop(int index) {
+    PlayerOnlineCheckJob *job = s_online_check_jobs[index];
+    if (!job) return;
+    s_online_check_jobs[index] = NULL;
+    SDL_SetAtomicInt(&job->cancelled, 1);
+    package_http_cancel(job->cancel);
+    player_online_check_release(job);
+}
+
+/* The frame's half: a press, each result as it comes, and the time limit. Leaving the page, by
+   whatever way, cancels what is still running. */
+static void player_online_check_tick(PlayerApp *app) {
+    const bool cancel = app->online_check.cancel_requested ||
+                        app->active_view != VIEW_ONLINE_CHECK;
+    if (app->online_check.start_requested && !cancel) player_online_check_start(app);
+    app->online_check.start_requested = false;
+    app->online_check.cancel_requested = false;
+    if (!app->online_check.running) return;
+    app->online_check.running = false;
+    for (int i = 0; i < PLAYER_ONLINE_CHECK_COUNT; i++) {
+        PlayerOnlineCheckJob *job = s_online_check_jobs[i];
+        PlayerOnlineCheckLine *line = &app->online_check.lines[i];
+        if (!job) continue;
+        if (SDL_GetAtomicInt(&job->done) != 0) {
+            *line = job->line;
+        } else if (cancel) {
+            line->state = PLAYER_ONLINE_CHECK_CANCELLED;
+        } else if (SDL_GetTicks() >= job->deadline_ms) {
+            line->state = PLAYER_ONLINE_CHECK_TIMED_OUT;
+        } else {
+            app->online_check.running = true;
+            continue;
+        }
+        player_online_check_drop(i);
+        player_dev_log_add(app, "online check", "%s: %s%s%s",
+                           player_online_check_name((PlayerOnlineCheckFeature)i),
+                           player_online_check_text((PlayerOnlineCheckFeature)i, line->state),
+                           line->detail[0] ? " " : "", line->detail);
+    }
+}
+
+/* Closing the player never waits for a check. */
+static void player_online_check_shutdown(void) {
+    for (int i = 0; i < PLAYER_ONLINE_CHECK_COUNT; i++) player_online_check_drop(i);
+}
+
 /* The picker's row: the shipped servers, then the list's. */
 static const char *player_online_play_row_host(const PlayerApp *app, int row) {
     size_t presets = nk_adhoc_server_preset_count();
@@ -3166,6 +3566,16 @@ static void player_ui_settings_apply(PlayerApp *app, PlayerUiSettingsOp op, size
         case PLAYER_UI_SETTINGS_OPEN_CHEAT_DB:
             player_cheat_db_open(app);
             break;
+        case PLAYER_UI_SETTINGS_OPEN_ONLINE_CHECK:
+            player_app_online_check_reset(app);
+            player_app_set_view(app, VIEW_ONLINE_CHECK);
+            break;
+        case PLAYER_UI_SETTINGS_START_ONLINE_CHECK:
+            if (app->active_view == VIEW_ONLINE_CHECK) app->online_check.start_requested = true;
+            break;
+        case PLAYER_UI_SETTINGS_CANCEL_ONLINE_CHECK:
+            app->online_check.cancel_requested = true;
+            break;
         case PLAYER_UI_SETTINGS_FETCH_CHEAT_DB_SOURCES:
             if (app->active_view == VIEW_CHEAT_DB && app->cheat_db.download_available) {
                 player_cheat_db_start(app, PLAYER_CHEAT_DB_LIST);
@@ -3290,7 +3700,8 @@ static void player_ui_settings_apply(PlayerApp *app, PlayerUiSettingsOp op, size
             else if (app->active_view == VIEW_PSP_FONTS) player_app_close_fonts_page(app);
             else if (app->active_view == VIEW_CHEAT_DB || app->active_view == VIEW_CHEAT_DB_BUSY ||
                      app->active_view == VIEW_CHEAT_DB_CONFIRM) player_cheat_db_close(app);
-            else if (app->active_view == VIEW_ONLINE_PLAY_SETTINGS) {
+            else if (app->active_view == VIEW_ONLINE_PLAY_SETTINGS ||
+                     app->active_view == VIEW_ONLINE_CHECK) {
                 player_app_set_view(app, VIEW_ONLINE_SETTINGS);
             } else if (app->active_view == VIEW_ONLINE_PLAY_CARD) {
                 player_app_online_play_not_now(app);
@@ -9566,6 +9977,7 @@ static void player_frame_begin(PlayerRun *run) {
     player_news_poll(app);
     player_online_play_list_poll(app);
     player_cheat_db_poll(app);
+    player_online_check_tick(app);
     player_report_poll(app);
     player_ui_test_report_update_phase(&run->ui_test, app);
     /* A worker that could not queue its own completion has no other way
@@ -10404,6 +10816,7 @@ static int player_shutdown(PlayerRun *run) {
     player_news_shutdown(app);
     player_online_play_list_shutdown();
     player_cheat_db_shutdown();
+    player_online_check_shutdown();
     player_report_shutdown();
     player_app_close_license_document(app);
     player_app_discord_shutdown(app);

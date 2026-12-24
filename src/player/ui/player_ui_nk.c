@@ -888,7 +888,8 @@ static bool player_ui_settings_view(PlayerView view) {
            view == VIEW_ACE_SETTINGS || view == VIEW_PROBLEM_REPORT ||
            view == VIEW_ONLINE_PLAY_CARD || view == VIEW_ONLINE_PLAY_SERVERS ||
            view == VIEW_ACHIEVEMENTS_CARD || view == VIEW_ACHIEVEMENTS_SIGN_IN ||
-           view == VIEW_CHEAT_DB || view == VIEW_CHEAT_DB_BUSY || view == VIEW_CHEAT_DB_CONFIRM;
+           view == VIEW_CHEAT_DB || view == VIEW_CHEAT_DB_BUSY || view == VIEW_CHEAT_DB_CONFIRM ||
+           view == VIEW_ONLINE_CHECK;
 }
 
 /* The views the next UI draws: the library (router screens), the setup wizard,
@@ -1667,6 +1668,7 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
         case VIEW_CHEAT_DB:
         case VIEW_CHEAT_DB_BUSY: model.page = PLAYER_UI_SETTINGS_PAGE_CHEAT_DB; break;
         case VIEW_CHEAT_DB_CONFIRM: model.page = PLAYER_UI_SETTINGS_PAGE_CHEAT_DB_CONFIRM; break;
+        case VIEW_ONLINE_CHECK: model.page = PLAYER_UI_SETTINGS_PAGE_ONLINE_CHECK; break;
         case VIEW_ONLINE_PLAY_SETTINGS: model.page = PLAYER_UI_SETTINGS_PAGE_ONLINE_PLAY; break;
         case VIEW_ONLINE_PLAY_CARD: model.page = PLAYER_UI_SETTINGS_PAGE_ONLINE_PLAY_CARD; break;
         case VIEW_ONLINE_PLAY_SERVERS:
@@ -1933,6 +1935,44 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
     model.cheat_db_download_available = app->cheat_db.download_available;
     model.cheat_db_busy = app->cheat_db.busy || app->cheat_db.picking;
     model.cheat_db_fetching_sources = app->cheat_db.fetching_sources;
+    _Static_assert(PLAYER_UI_ONLINE_CHECK_LINES == PLAYER_ONLINE_CHECK_COUNT,
+                   "one line per feature of Check online features");
+    for (int i = 0; i < PLAYER_ONLINE_CHECK_COUNT; i++) {
+        const PlayerOnlineCheckLine *line = &app->online_check.lines[i];
+        PlayerUiOnlineCheckLine *row = &model.online_check[i];
+        row->name = player_online_check_name((PlayerOnlineCheckFeature)i);
+        row->text = player_online_check_text((PlayerOnlineCheckFeature)i, line->state);
+        row->detail = line->detail;
+        switch (line->state) {
+            case PLAYER_ONLINE_CHECK_OK: row->tone = PLAYER_UI_ONLINE_CHECK_GOOD; break;
+            case PLAYER_ONLINE_CHECK_NOT_SIGNED_IN: row->tone = PLAYER_UI_ONLINE_CHECK_PLAIN; break;
+            case PLAYER_ONLINE_CHECK_OFF:
+            case PLAYER_ONLINE_CHECK_READY:
+            case PLAYER_ONLINE_CHECK_RUNNING:
+            case PLAYER_ONLINE_CHECK_UNAVAILABLE:
+            case PLAYER_ONLINE_CHECK_CANCELLED: row->tone = PLAYER_UI_ONLINE_CHECK_QUIET; break;
+            default: row->tone = PLAYER_UI_ONLINE_CHECK_BAD; break;
+        }
+    }
+    model.online_check_running = app->online_check.running;
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+    if (app->active_view == VIEW_ONLINE_CHECK) {
+        /* Each line of Check online features when it changes. */
+        static PlayerOnlineCheckLine reported[PLAYER_ONLINE_CHECK_COUNT];
+        static bool any_reported;
+        for (int i = 0; i < PLAYER_ONLINE_CHECK_COUNT; i++) {
+            const PlayerOnlineCheckLine *line = &app->online_check.lines[i];
+            if (any_reported && reported[i].state == line->state &&
+                strcmp(reported[i].detail, line->detail) == 0) continue;
+            reported[i] = *line;
+            printf("[PLAYER_UI_TEST] next_ui_online_check %s: %s|%s\n",
+                   player_online_check_name((PlayerOnlineCheckFeature)i),
+                   player_online_check_text((PlayerOnlineCheckFeature)i, line->state),
+                   line->detail);
+        }
+        any_reported = true;
+    }
+#endif
     /* An empty label is "Measuring…" while its result is on the way, else unknown. */
     model.shared_cache_size = app->shared_cache_size_label[0] || !app->build_storage_measuring
                                   ? app->shared_cache_size_label : NK_UI_STR(SETTINGS_MEASURING);
@@ -2860,10 +2900,13 @@ static void player_ui_flow_focus(PlayerUiNk *player, const PlayerApp *app) {
                 } else if (player->last_view == VIEW_CHEAT_DB ||
                            player->last_view == VIEW_CHEAT_DB_BUSY) {
                     focus = PLAYER_UI_ID_SETTINGS_CHEAT_DB;
+                } else if (player->last_view == VIEW_ONLINE_CHECK) {
+                    focus = PLAYER_UI_ID_SETTINGS_ONLINE_CHECK;
                 } else {
                     focus = PLAYER_UI_ID_SETTINGS_DEVELOPER;
                 }
                 break;
+            case VIEW_ONLINE_CHECK: focus = PLAYER_UI_ID_ONLINE_CHECK_START; break;
             case VIEW_CHEAT_DB:
                 focus = app->cheat_db.download_available && !app->cheat_db.busy
                     ? PLAYER_UI_ID_CHEAT_DB_DOWNLOAD : PLAYER_UI_ID_CHEAT_DB_IMPORT;

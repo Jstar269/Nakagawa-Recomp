@@ -37,6 +37,26 @@ const char *nk_relay_client_last_error(const NkAdhocRelayClient *client);
 void nk_relay_client_shutdown(NkAdhocRelayClient *client, const char *reason);
 bool nk_relay_client_is_shut_down(const NkAdhocRelayClient *client);
 
+/* Whether a relay server answers, for "Check online features" (#4759). Resolves the name and
+ * opens one plain TCP connection to the lobby port and then one to the data port of the address
+ * that answered, and closes each: no login or any other byte is sent, so the server learns the
+ * address that connected and nothing else. Blocks for at most about timeout_ms: call it from a
+ * worker thread. cancelled may be NULL; it is asked between short waits. A lookup still on its
+ * way when this returns ends by itself. */
+typedef enum NkRelayProbe {
+    NK_RELAY_PROBE_OK = 0,
+    NK_RELAY_PROBE_BAD_SERVER,       /* no host, or one too long */
+    NK_RELAY_PROBE_NAME_NOT_FOUND,
+    NK_RELAY_PROBE_LOBBY_REFUSED,    /* no address accepted a lobby connection */
+    NK_RELAY_PROBE_DATA_REFUSED,     /* the lobby answered; the data port did not */
+    NK_RELAY_PROBE_TIMED_OUT,
+    NK_RELAY_PROBE_CANCELLED
+} NkRelayProbe;
+/* Its stable name, "RELAY_LOBBY_REFUSED" and so on. */
+const char *nk_relay_probe_name(NkRelayProbe result);
+NkRelayProbe nk_relay_probe(const NkAdhocRelayConfig *cfg, uint32_t timeout_ms,
+                            bool (*cancelled)(void *ctx), void *ctx);
+
 typedef bool (*NkRelayTestResolveFn)(const char *host, uint8_t out_ipv4[4], void *ctx);
 void nk_relay_client_set_resolve_hook_for_test(NkRelayTestResolveFn fn, void *ctx);
 /* Resolver jobs not yet freed, across all clients: a destroyed client's pending lookup runs on

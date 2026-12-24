@@ -35,19 +35,19 @@ unsigned g_ui_test_wait_package_failure_target;
 
 /* A view's name is the one the frame record prints (player_ui_test_view_name),
    so every view a record can report can be waited for or asserted. */
-static bool player_ui_test_parse_views(char *names, uint32_t *mask) {
+static bool player_ui_test_parse_views(char *names, uint64_t *mask) {
     if (!names || !names[0] || !mask) return false;
-    uint32_t parsed_mask = 0;
+    uint64_t parsed_mask = 0;
     char *name = names;
     while (name) {
         char *next = strchr(name, '|');
         if (next) *next++ = '\0';
         if (!name[0]) return false;
         bool found = false;
-        for (int view = VIEW_LIBRARY; view <= VIEW_CHEAT_DB_BUSY; view++) {
+        for (int view = VIEW_LIBRARY; view <= VIEW_ONLINE_CHECK; view++) {
             if (strcmp(name, player_ui_test_view_name((PlayerView)view)) == 0) {
-                if ((unsigned)view >= 32) return false;
-                parsed_mask |= UINT32_C(1) << (unsigned)view;
+                if ((unsigned)view >= 64) return false;
+                parsed_mask |= UINT64_C(1) << (unsigned)view;
                 found = true;
                 break;
             }
@@ -57,6 +57,21 @@ static bool player_ui_test_parse_views(char *names, uint32_t *mask) {
     }
     *mask = parsed_mask;
     return parsed_mask != 0;
+}
+
+/* A scripted event's view mask: the low half in windowID, the high half in data1. */
+static void player_ui_test_put_views(SDL_Event *event, uint64_t mask) {
+    event->user.windowID = (Uint32)mask;
+    event->user.data1 = (void *)(uintptr_t)(Uint32)(mask >> 32);
+}
+
+static uint64_t player_ui_test_get_views(const SDL_Event *event) {
+    return (uint64_t)event->user.windowID |
+           (uint64_t)(Uint32)(uintptr_t)event->user.data1 << 32;
+}
+
+static uint64_t player_ui_test_view_bit(PlayerView view) {
+    return (unsigned)view < 64u ? UINT64_C(1) << (unsigned)view : 0u;
 }
 
 bool player_ui_test_parse_positive_u64(const char *text, uint64_t *value) {
@@ -386,14 +401,14 @@ int player_ui_test_next_event(const char *script, size_t *cursor,
         char *comma = strchr(token + 10, ',');
         if (!comma) return -1;
         *comma = '\0';
-        uint32_t target_mask = 0;
+        uint64_t target_mask = 0;
         uint64_t timeout = 0;
         if (!player_ui_test_parse_views(token + 10, &target_mask) ||
             !player_ui_test_parse_positive_u64(comma + 1, &timeout) ||
             timeout > UINT32_MAX) return -1;
         event->type = SDL_EVENT_USER;
         event->user.code = PLAYER_UI_TEST_ACTION_WAIT_VIEW;
-        event->user.windowID = target_mask;
+        player_ui_test_put_views(event, target_mask);
         event->user.timestamp = timeout;
         return 1;
     }
@@ -578,12 +593,12 @@ int player_ui_test_next_event(const char *script, size_t *cursor,
         return 1;
     }
     if (strncmp(token, "ASSERT_VIEW=", 12) == 0) {
-        uint32_t target_mask = 0;
+        uint64_t target_mask = 0;
         if (!player_ui_test_parse_views(token + 12, &target_mask) ||
             (target_mask & (target_mask - 1)) != 0) return -1;
         event->type = SDL_EVENT_USER;
         event->user.code = PLAYER_UI_TEST_ACTION_ASSERT_VIEW;
-        event->user.windowID = target_mask;
+        player_ui_test_put_views(event, target_mask);
         return 1;
     }
     if (strncmp(token, "GAME_EXIT=", 10) == 0) {
@@ -996,6 +1011,7 @@ const char *player_ui_test_view_name(PlayerView view) {
     case VIEW_CHEAT_DB: return "cheat_db";
     case VIEW_CHEAT_DB_CONFIRM: return "cheat_db_confirm";
     case VIEW_CHEAT_DB_BUSY: return "cheat_db_busy";
+    case VIEW_ONLINE_CHECK: return "online_check";
     case VIEW_UPDATES: return "updates";
     case VIEW_CONFIRM_FACTORY_RESET: return "confirm_factory_reset";
     case VIEW_ACCESSIBILITY_SETTINGS: return "accessibility_settings";
@@ -1478,7 +1494,7 @@ void player_ui_test_init(PlayerUiTest *t) {
     s_ui_test_main_thread = SDL_GetCurrentThreadID();
     t->events = "";
     t->wait_package_status_target = NK_RUNTIME_PACKAGE_UNKNOWN;
-    t->wait_view_mask = UINT32_C(1) << VIEW_LIBRARY;
+    t->wait_view_mask = player_ui_test_view_bit(VIEW_LIBRARY);
 }
 
 bool player_ui_test_parse_arg(PlayerUiTest *t, const char *arg) {
@@ -1935,7 +1951,7 @@ void player_ui_test_report_startup(const PlayerUiTest *t, const PlayerUiNk *next
         player_ui_nk_test_report_compatibility();
     }
     if (t->mode && getenv("NK_UI_TEST_REPORT_VIEWS") != NULL) {
-        for (int view = (int)VIEW_LIBRARY; view <= (int)VIEW_CHEAT_DB_BUSY; ++view) {
+        for (int view = (int)VIEW_LIBRARY; view <= (int)VIEW_ONLINE_CHECK; ++view) {
             printf("[PLAYER_UI_TEST] view_coverage value=%d name=%s nk=%d\n", view,
                    player_ui_test_view_name((PlayerView)view),
                    player_ui_nk_draws_view(view) ? 1 : 0);
@@ -2103,9 +2119,7 @@ void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *win
         }
     }
     if (t->waiting_for_view) {
-        uint32_t current_view_mask = (unsigned)app->active_view < 32
-            ? UINT32_C(1) << (unsigned)app->active_view : 0;
-        if (t->wait_view_mask & current_view_mask) {
+        if (t->wait_view_mask & player_ui_test_view_bit(app->active_view)) {
             printf("[PLAYER_UI_TEST] wait_view actual=%s result=PASS\n",
                    player_ui_test_view_name(app->active_view));
             t->waiting_for_view = false;
@@ -2512,7 +2526,7 @@ void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *win
             t->waiting_for_music = true;
         } else if (scripted_event.type == SDL_EVENT_USER &&
                    scripted_event.user.code == PLAYER_UI_TEST_ACTION_WAIT_VIEW) {
-            t->wait_view_mask = scripted_event.user.windowID;
+            t->wait_view_mask = player_ui_test_get_views(&scripted_event);
             t->wait_deadline = ui_test_now + scripted_event.user.timestamp;
             t->waiting_for_view = true;
         } else if (scripted_event.type == SDL_EVENT_USER &&
@@ -2558,9 +2572,8 @@ void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *win
             }
         } else if (scripted_event.type == SDL_EVENT_USER &&
                    scripted_event.user.code == PLAYER_UI_TEST_ACTION_ASSERT_VIEW) {
-            uint32_t current_view_mask = (unsigned)app->active_view < 32
-                ? UINT32_C(1) << (unsigned)app->active_view : 0;
-            bool matches = (scripted_event.user.windowID & current_view_mask) != 0;
+            bool matches = (player_ui_test_get_views(&scripted_event) &
+                            player_ui_test_view_bit(app->active_view)) != 0;
             printf("[PLAYER_UI_TEST] assert_view result=%s actual=%s\n",
                    matches ? "PASS" : "FAIL",
                    player_ui_test_view_name(app->active_view));
@@ -3508,6 +3521,22 @@ static bool player_cheat_db_test_open(void *context, const char *url, const char
         path = getenv("NK_UI_TEST_CHEAT_DB_FILE");
     }
     return path && path[0] && player_ui_test_file_response(path, url, out);
+}
+
+/* "Check online features" (#4759) opens its one plain-TCP connection only to this PC: a test's
+   own relay on 127.0.0.1. Any other server is reported and refused. */
+bool player_ui_test_relay_check_allowed(const char *host, unsigned lobby_port) {
+    const bool allowed = host && strcmp(host, "127.0.0.1") == 0;
+    printf("[PLAYER_UI_TEST] relay_check host=%s port=%u allowed=%d\n", host ? host : "(none)",
+           lobby_port, allowed ? 1 : 0);
+    fflush(stdout);
+    return allowed;
+}
+
+uint32_t player_ui_test_online_check_limit_ms(uint32_t limit_ms) {
+    uint64_t value = 0;
+    return player_ui_test_parse_positive_u64(getenv("NK_UI_TEST_ONLINE_CHECK_LIMIT_MS"), &value) &&
+                   value < limit_ms ? (uint32_t)value : limit_ms;
 }
 
 PackageHttpOpen player_ui_test_cheat_db_transport(void) {

@@ -392,7 +392,7 @@ $(error the update-signing keys $(NK_UPDATE_KEY_FILE) and $(NK_UPDATE_KEY_PQ_FIL
 endif
 NK_UPDATE_KEY_DEFS := $(if $(NK_UPDATE_KEY_LINE),-DNK_UPDATE_SIGNING_KEY=\"$(NK_UPDATE_KEY_LINE)\" -DNK_UPDATE_SIGNING_KEY_PQ=\"$(NK_UPDATE_KEY_PQ_LINE)\",)
 NK_UPDATE_KEY_DEPS := $(wildcard $(NK_UPDATE_KEY_FILE) $(NK_UPDATE_KEY_PQ_FILE))
-PLAYER_SRCS := src/player/main.c src/player/player_host.c src/player/player_state.c src/player/input_settings.c src/player/iso_reader.c src/player/setup_staging.c src/player/package_builder.c src/player/update_check.c src/player/discord_presence.c $(PLAYER_ACHIEVEMENTS_SOURCES) src/player/cover_art.c src/player/adhoc_servers.c src/core/nk_adhoc_lan_host.c src/player/cheat_db.c src/player/news.c $(UPDATE_SIG_SRCS) $(PLAYER_NK_UI_SRCS) $(PLAYER_CORE_SRCS)
+PLAYER_SRCS := src/player/main.c src/player/player_host.c src/player/player_state.c src/player/input_settings.c src/player/iso_reader.c src/player/setup_staging.c src/player/package_builder.c src/player/update_check.c src/player/discord_presence.c $(PLAYER_ACHIEVEMENTS_SOURCES) src/player/cover_art.c src/player/adhoc_servers.c src/core/nk_adhoc_lan_host.c src/core/nk_adhoc_relay_client.c src/player/cheat_db.c src/player/news.c $(UPDATE_SIG_SRCS) $(PLAYER_NK_UI_SRCS) $(PLAYER_CORE_SRCS)
 # The UI regression tests and pseudo launcher use the same scripted-event harness.
 PLAYER_UI_TEST_SRCS := src/player/player_ui_test.c
 PLAYER_INCLUDES := -Isrc/player -Isrc/player/ui -Isrc/ui -Ithird_party/clay -Isrc/core -Isrc/core/generated -Isrc/rt -Ithird_party/monocypher -Ithird_party/rcheevos/include -Ithird_party/rcheevos/src $(SDL3_INC_FLAGS) $(PLAYER_VULKAN_INC)

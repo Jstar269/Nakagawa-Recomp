@@ -1097,6 +1097,59 @@ static void test_lobby_tries_each_resolved_address(void) {
     srv_destroy(&srv);
 }
 
+static bool probe_cancel_now(void *ctx) {
+    (void)ctx;
+    return true;
+}
+
+/* #4759: nk_relay_probe, "Check online features" for Online play. It connects to the lobby and
+ * the data port once each and closes, and the server reads no byte on either. */
+static void test_probe_connects_and_sends_nothing(void) {
+    uint16_t lobby_port = 0u;
+    uint16_t data_port = 0u;
+    TSock lobby = t_listen_loopback(&lobby_port);
+    TSock data = t_listen_loopback(&data_port);
+    CHECK(lobby != T_INV && data != T_INV, "probe: two loopback listeners");
+    const NkAdhocRelayConfig cfg = {"127.0.0.1", lobby_port, data_port, 0u};
+    CHECK(nk_relay_probe(&cfg, 5000u, NULL, NULL) == NK_RELAY_PROBE_OK, "probe: both ports answer");
+    const TSock listeners[2] = {lobby, data};
+    for (int i = 0; i < 2; i++) {
+        TSock peer = T_INV;
+        for (uint64_t end = test_now_ms() + 5000u; peer == T_INV && test_now_ms() < end;) {
+            peer = accept(listeners[i], NULL, NULL);
+            if (peer == T_INV) test_sleep_ms(2u);
+        }
+        CHECK(peer != T_INV, "probe: listener %d saw a connection", i);
+        if (peer == T_INV) continue;
+        t_nonblock(peer);
+        char byte = 0;
+        int got = -1;
+        for (uint64_t end = test_now_ms() + 5000u; got < 0 && test_now_ms() < end;) {
+            got = (int)recv(peer, &byte, 1, 0);
+            if (got < 0 && !t_would_block()) break;
+            if (got < 0) test_sleep_ms(2u);
+        }
+        CHECK(got == 0, "probe: listener %d read the end and no byte before it (%d)", i, got);
+        t_close(peer);
+        CHECK(accept(listeners[i], NULL, NULL) == T_INV, "probe: listener %d saw one", i);
+    }
+
+    CHECK(nk_relay_probe(&cfg, 5000u, probe_cancel_now, NULL) == NK_RELAY_PROBE_CANCELLED,
+          "probe: cancelled before it starts");
+    t_close(data);
+    CHECK(nk_relay_probe(&cfg, 5000u, NULL, NULL) == NK_RELAY_PROBE_DATA_REFUSED,
+          "probe: a server whose data port does not answer is named");
+    t_close(lobby);
+    CHECK(nk_relay_probe(&cfg, 5000u, NULL, NULL) == NK_RELAY_PROBE_LOBBY_REFUSED,
+          "probe: a server that does not answer is named");
+    const NkAdhocRelayConfig none = {"", 0u, 0u, 0u};
+    CHECK(nk_relay_probe(&none, 5000u, NULL, NULL) == NK_RELAY_PROBE_BAD_SERVER &&
+              nk_relay_probe(NULL, 5000u, NULL, NULL) == NK_RELAY_PROBE_BAD_SERVER,
+          "probe: no server");
+    CHECK(strcmp(nk_relay_probe_name(NK_RELAY_PROBE_TIMED_OUT), "RELAY_TIMED_OUT") == 0,
+          "probe: results have names");
+}
+
 /* Audit 2026-11-17 (F-23278c14): a descriptor can reach FD_SETSIZE only when the open-file
  * limit allows it, and a stock Linux shell's soft limit is 1024 (macOS: 256). The case raises
  * the soft limit within the hard limit first and restores it after; where even the hard limit
@@ -1177,6 +1230,28 @@ static bool async_dns_test_hook(const char *host, uint8_t out_ipv4[4], void *ctx
     out_ipv4[2] = 0u;
     out_ipv4[3] = 1u;
     return true;
+}
+
+/* #4759: a name that is not found, and a lookup slower than the time the probe has: the probe
+ * returns on time and the lookup ends by itself. */
+static void test_probe_name_lookup(void) {
+    static AsyncDnsHookCtx ctx; /* the detached lookup may outlive this call */
+    const NkAdhocRelayConfig cfg = {"slow.example.invalid", 1u, 1u, 0u};
+    memset(&ctx, 0, sizeof(ctx));
+    nk_relay_client_set_resolve_hook_for_test(async_dns_test_hook, &ctx);
+    CHECK(nk_relay_probe(&cfg, 5000u, NULL, NULL) == NK_RELAY_PROBE_NAME_NOT_FOUND,
+          "probe: an unknown name is named");
+    ctx.delay_ms = 1500u;
+    const uint64_t began = test_now_ms();
+    CHECK(nk_relay_probe(&cfg, 50u, NULL, NULL) == NK_RELAY_PROBE_TIMED_OUT,
+          "probe: a lookup slower than the limit times out");
+    CHECK(test_now_ms() - began < 1400u, "probe: it did not wait for the lookup");
+    for (uint64_t end = test_now_ms() + 5000u;
+         nk_relay_client_resolve_jobs_live_for_test() != 0u && test_now_ms() < end;) {
+        test_sleep_ms(5u);
+    }
+    CHECK(nk_relay_client_resolve_jobs_live_for_test() == 0u, "probe: the lookup freed its job");
+    nk_relay_client_set_resolve_hook_for_test(NULL, NULL);
 }
 
 static void test_async_dns_resolve_nonblocking_and_failure(void) {
@@ -1364,6 +1439,8 @@ int main(void) {
     test_pdp_burst_waits_for_queue_room();
     test_ptp_port_reuse();
     test_lobby_tries_each_resolved_address();
+    test_probe_connects_and_sends_nothing();
+    test_probe_name_lookup();
     test_posix_high_fd_above_fd_setsize();
     test_async_dns_resolve_nonblocking_and_failure();
     test_destroy_detaches_pending_resolve();

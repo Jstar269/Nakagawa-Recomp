@@ -720,6 +720,7 @@ typedef enum {
     PLAYER_UI_SETTINGS_PAGE_ACHIEVEMENTS_SIGN_IN, /* VIEW_ACHIEVEMENTS_SIGN_IN */
     PLAYER_UI_SETTINGS_PAGE_CHEAT_DB,
     PLAYER_UI_SETTINGS_PAGE_CHEAT_DB_CONFIRM,
+    PLAYER_UI_SETTINGS_PAGE_ONLINE_CHECK,  /* VIEW_ONLINE_CHECK: Check online features (#4759) */
     PLAYER_UI_SETTINGS_PAGE_LICENSE_DOC
 } PlayerUiSettingsPage;
 
@@ -730,6 +731,22 @@ typedef enum {
     PLAYER_UI_LICENSE_DOC_CREDITS,
     PLAYER_UI_LICENSE_DOC_COUNT
 } PlayerUiLicenseDoc;
+
+/* One line of Check online features (#4759): "name: text" in its tone's colour, and a failure's
+   code small under it. */
+#define PLAYER_UI_ONLINE_CHECK_LINES 6u
+typedef enum {
+    PLAYER_UI_ONLINE_CHECK_QUIET = 0,
+    PLAYER_UI_ONLINE_CHECK_PLAIN,
+    PLAYER_UI_ONLINE_CHECK_GOOD,
+    PLAYER_UI_ONLINE_CHECK_BAD
+} PlayerUiOnlineCheckTone;
+typedef struct {
+    const char *name;
+    const char *text;
+    const char *detail;
+    PlayerUiOnlineCheckTone tone;
+} PlayerUiOnlineCheckLine;
 
 /* What a Settings control asks for (PLAYER_UI_ACTION_SETTINGS). main.c runs the
    player_state handler for each. */
@@ -815,6 +832,9 @@ typedef enum {
     PLAYER_UI_SETTINGS_FETCH_CHEAT_DB_SOURCES,
     PLAYER_UI_SETTINGS_CHOOSE_CHEAT_DB_FILE,
     PLAYER_UI_SETTINGS_CONFIRM_CHEAT_DB,
+    PLAYER_UI_SETTINGS_OPEN_ONLINE_CHECK,    /* Check online features (#4759): its page */
+    PLAYER_UI_SETTINGS_START_ONLINE_CHECK,
+    PLAYER_UI_SETTINGS_CANCEL_ONLINE_CHECK,
     PLAYER_UI_SETTINGS_TOGGLE_LAUNCHER_MUSIC, /* launcher background music (#2207) */
     PLAYER_UI_SETTINGS_MUSIC_VOLUME_DOWN,
     PLAYER_UI_SETTINGS_MUSIC_VOLUME_UP,
@@ -1053,6 +1073,9 @@ typedef struct {
     bool cheat_db_download_available;
     bool cheat_db_busy;
     bool cheat_db_fetching_sources;
+    /* Check online features (#4759): one line per feature, unused ones with a NULL name. */
+    PlayerUiOnlineCheckLine online_check[PLAYER_UI_ONLINE_CHECK_LINES];
+    bool online_check_running;
     const char *current_version;    /* "0.0.4" */
     const char *update_version;     /* "0.1.0", once checked */
     bool update_prerelease;
@@ -1713,6 +1736,8 @@ enum {
     PLAYER_UI_ID_SETTINGS_DOC_LICENSE = 0x45BEu,      /* notices: open bundled LICENSE (#4642) */
     PLAYER_UI_ID_SETTINGS_DOC_NOTICE = 0x45BFu,       /* notices: open bundled NOTICE.md */
     PLAYER_UI_ID_SETTINGS_DOC_CREDITS = 0x45C1u,      /* notices: open bundled CREDITS.md */
+    PLAYER_UI_ID_SETTINGS_ONLINE_CHECK = 0x45C2u,     /* Online and developer: the last row */
+    PLAYER_UI_ID_ONLINE_CHECK_START = 0x45C3u,        /* its page: CHECK NOW, or CANCEL */
     PLAYER_UI_ID_CONTROLLER_BUTTON_BASE = 0x4600u,   /* + the control, 0-18 */
     PLAYER_UI_ID_CONTROLLER_DEADZONE_DOWN = 0x4621u,
     PLAYER_UI_ID_CONTROLLER_DEADZONE_UP = 0x4622u,
