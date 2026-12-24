@@ -2918,6 +2918,7 @@ static uint64_t s_quit_stop_deadline_us;
 int sr_exit_request_stop_due(void) {
     if (!s_quit_stop_armed) {
         s_quit_stop_armed = 1;
+        sr_replay_quit_requested();
         s_quit_stop_deadline_us = sched_vtime_us() + SR_EXIT_REQUEST_WINDOW_US;
     }
     /* One window from the request: a callback the guest registers later is still notified,
@@ -3539,8 +3540,9 @@ uint64_t rtc_now_tick(void) {
         uint64_t host_tick = RTC_FILETIME_EPOCH_TICK + sr_host_filetime_ticks() / 10u;
         /* A deterministic run (#2037) starts the calendar at a fixed date, so two identical
          * runs see the same time of day: a game that seeds a random generator from the RTC, or
-         * shows the date, does the same thing each time. */
-        if (sched_clock_deterministic())
+         * shows the date, does the same thing each time. A run a person plays for a recording
+         * keeps the real date, which the recording holds for its replay (#4969). */
+        if (sched_clock_deterministic() && !sr_replay_calendar(&host_tick))
             host_tick = RTC_UNIX_EPOCH_TICK + 1325376000ull * 1000000ull;   /* 2012-01-01 00:00:00 UTC */
         uint64_t elapsed = now_usec();
         s_rtc_epoch_tick = host_tick >= elapsed ? host_tick - elapsed : 0u;

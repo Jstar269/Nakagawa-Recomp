@@ -5034,6 +5034,45 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertTrue(back, f"Up never came back to the first control: {states}")
         self.assertEqual(back[-1], (0, True, first))
 
+    def assert_up_from_the_foot_reaches(self, first: str, disc: str, view_options: dict[str, object],
+                                        achievements: bool = False) -> None:
+        """#4969: at 960 x 540 and large text, down a game's page that shows the result of a
+        cut-short recording, then up: the first control comes back before the tab strip does."""
+        env = {"NK_UI_TEST_RECORDING": disc}
+        settings: dict[str, object] = {"fps_cap": -1}
+        if achievements:
+            env["NK_UI_TEST_ACHIEVEMENTS"] = f"list:{disc}"
+            settings["achievements_enabled"] = True
+        for text_size in (150, 125):
+            with self.subTest(text_size=text_size):
+                run = self.next_ui_run(
+                    "ready", ("WAIT_MS=300", "KEY_RETURN", "WAIT_MS=800") +
+                    ("KEY_DOWN", "WAIT_MS=100") * 9 + ("KEY_UP", "WAIT_MS=100") * 10,
+                    width=960, height=540, wait_background=True, env_extra=env,
+                    settings={**settings, "text_size": text_size}, **view_options)
+                states = self.title_scroll_states(run)
+                foot = max(range(len(states)), key=lambda i: states[i][0])
+                trail = [focus for _, _, focus in states[foot:]]
+                self.assertIn(self.TITLE_RECORD, trail, f"Up passed the recording switch by: {states}")
+                strip = next((i for i, focus in enumerate(trail)
+                              if int(focus) in self.TAB_STRIP), len(trail))
+                self.assertIn((0, True, first), states[foot:foot + strip],
+                              f"Up took the tab strip first: {states}")
+
+    def test_next_ui_up_from_the_foot_of_a_large_text_page_reaches_play(self) -> None:
+        self.assert_up_from_the_foot_reaches(self.TITLE_PRIMARY, "TEST00006",
+                                             {"post_build_ready": True})
+
+    def test_next_ui_up_from_the_foot_of_a_page_with_achievements_reaches_play(self) -> None:
+        self.assert_up_from_the_foot_reaches(self.TITLE_PRIMARY, "TEST00006",
+                                             {"post_build_ready": True}, achievements=True)
+
+    def test_next_ui_up_from_the_foot_of_a_build_package_page_reaches_saves(self) -> None:
+        """BUILD PACKAGE is off here, so the page's first control is Saves; with it on,
+        test_title_up_from_the_foot_reaches_the_main_button (test_player_screens.c)."""
+        self.assert_up_from_the_foot_reaches(str(0x2003), "TEST00009",
+                                             {"experimental_build_ready": True})
+
     def test_next_ui_right_stick_scrolls_a_games_page_to_its_title(self) -> None:
         """#5337: the right stick alone scrolls a game's page to its top over several frames and
         leaves the focus where it was; the next move brings the focus back into view."""
@@ -12084,6 +12123,8 @@ class NativePlayerUiTests(unittest.TestCase):
     # Enter presses it.
     PLAY_READY_TITLE = ("WAIT_MS=300", "KEY_RETURN", "WAIT_MS=300")
     TITLE_PRIMARY = str(0x2002)
+    TITLE_RECORD = str(0x2026)
+    TAB_STRIP = range(0xF00, 0xF10)
 
     def test_play_keeps_drawing_through_a_slow_start(self) -> None:
         """#1298: PLAY answers at once and the launcher keeps drawing while the game starts.
@@ -12422,11 +12463,9 @@ class NativePlayerUiTests(unittest.TestCase):
 
     # Remove from library is the title page's lowest control, beside Report a
     # problem: Down presses reach that row whichever action-row buttons are
-    # enabled. Down lands on whichever of the two lies nearest the button above
-    # (the ENHANCEMENTS card's Play mode label is wide enough to lead to either),
-    # so Left settles on Report a problem and Right ends on Remove.
-    DOWN_TO_REMOVE = (("KEY_DOWN", "WAIT_MS=80") * 6 +
-                      ("KEY_LEFT", "WAIT_MS=80", "KEY_RIGHT", "WAIT_MS=80"))
+    # enabled. Down from the SESSION RECORDING card's switch, at the column's left
+    # edge, lands on Report a problem, and Right ends on Remove.
+    DOWN_TO_REMOVE = ("KEY_DOWN", "WAIT_MS=80") * 6 + ("KEY_RIGHT", "WAIT_MS=80")
 
     def remove_run(self, events: tuple[str, ...],
                    runtime_root_arg: str | None = None) -> list[dict[str, str]]:
@@ -12635,7 +12674,7 @@ class NativePlayerUiTests(unittest.TestCase):
         its own game when the library changes before the ordinary frame applies it, and opens
         nothing (and says so) when that game is gone. Failing-before: it reported the game
         then at the position the page was drawn for."""
-        events = (*self.OPEN_FIRST, *("KEY_DOWN", "WAIT_MS=80") * 6, "KEY_LEFT", "WAIT_MS=80",
+        events = (*self.OPEN_FIRST, *("KEY_DOWN", "WAIT_MS=80") * 6,
                   "MODAL_EXPOSE_AFTER_RETURN", "WAIT_MS=400")
         for change in ("unchanged", "insert", "reorder", "remove"):
             with self.subTest(change=change):
@@ -12695,10 +12734,11 @@ class NativePlayerUiTests(unittest.TestCase):
         Nothing is built: the press on Build is never made."""
         apk = str(ROOT / "build" / "synthetic-nakagawa.apk")
         # One game the user added (SCAL00000): the samples offer no Build for Android. Its
-        # page opens on Saves; Down passes Fonts and Play mode to Build for Android, beside Add to
-        # Steam in the row under the cards.
+        # page opens on Saves; Down passes Fonts, Play mode and Record the next session to Add to
+        # Steam, the first in the row under the cards, with Build for Android on its right.
         to_android = ("WAIT_MS=1000", "KEY_RETURN", "WAIT_MS=300",
-                      *self.DOWN_PAST_FONTS, "KEY_DOWN", "WAIT_MS=80")
+                      *self.DOWN_PAST_FONTS, *("KEY_DOWN", "WAIT_MS=80") * 2,
+                      "KEY_RIGHT", "WAIT_MS=80")
         run = self.run_player(
             "library", (*to_android, "KEY_RETURN", "WAIT_MS=200", f"PICK_FILE={apk}",
                         "KEY_RETURN", "WAIT_MS=300", "KEY_ESCAPE", "WAIT_MS=200"),
@@ -12923,9 +12963,10 @@ class NativePlayerUiTests(unittest.TestCase):
         an APK: Choose APK keeps the focus and the log names the dropped reply.
         Failing before: any APK reply filled whichever dialog was open, and Build took the focus."""
         apk = str(ROOT / "build" / "synthetic-late-nakagawa.apk")
-        # As the test above: Down passes Fonts and Play mode to Build for Android.
+        # As the test above: Down to Add to Steam, then Right to Build for Android.
         to_android = ("WAIT_MS=1000", "KEY_RETURN", "WAIT_MS=300",
-                      *self.DOWN_PAST_FONTS, "KEY_DOWN", "WAIT_MS=80")
+                      *self.DOWN_PAST_FONTS, *("KEY_DOWN", "WAIT_MS=80") * 2,
+                      "KEY_RIGHT", "WAIT_MS=80")
         run = self.run_player(
             "library", (*to_android, "KEY_RETURN", "WAIT_MS=200",  # the dialog opens
                         "KEY_RETURN", "WAIT_MS=200",               # Choose APK: no answer yet
@@ -13267,10 +13308,12 @@ class NativePlayerUiTests(unittest.TestCase):
                          f"sha1=\"{hashlib.sha1(iso).hexdigest()}\"/></game>\n</datafile>\n")
             down, up = ("KEY_DOWN", "WAIT_MS=120"), ("KEY_UP", "WAIT_MS=120")
             # Add the disc, open its page (the library's third tile), then down into the
-            # ENHANCEMENTS card and back up to Play mode, the card's first row.
+            # ENHANCEMENTS card, back up to Enhanced options and left to Play mode, in the card's
+            # first row.
             opened = ("WAIT_VIEW=experimental|unsupported|supported|error,15000", "WAIT_MS=100",
                       "KEY_RETURN", "WAIT_MS=400", "KEY_RIGHT", "WAIT_MS=100", "KEY_RIGHT",
-                      "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=400") + down * 4 + up * 2
+                      "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=400") + down * 4 + up * 2 + (
+                          "KEY_LEFT", "WAIT_MS=120")
             # Ace saved for the title with 60 FPS off, and every Enhanced part set, so the
             # card's description runs to several lines.
             parts = {"ssaa": "2", "texscale": "2", "depth": "32", "upscale": "fsr1",
@@ -13362,8 +13405,8 @@ class NativePlayerUiTests(unittest.TestCase):
                   "KEY_RETURN", "WAIT_MS=400", "KEY_RIGHT", "WAIT_MS=100", "KEY_RIGHT",
                   "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=400")
         # Down past the action row's wrapped line to the Fonts card's GET FONTS FROM MY PSP,
-        # below the action row since PLAY first (#4890), up to the action row and down again.
-        before = ("PAD_DPAD_DOWN", pause) * 2 + ("PAD_DPAD_UP", pause, "PAD_DPAD_DOWN", pause)
+        # below the action row since PLAY first (#4890), up to BUILD PACKAGE and down again.
+        before = ("PAD_DPAD_DOWN", pause) * 2 + ("PAD_DPAD_UP", pause) + ("PAD_DPAD_DOWN", pause) * 2
         # The declaration arrives; the held disc check reads it and the offer replaces the
         # Fonts card while focus sits on GET FONTS. Then down the whole page and back up.
         # The wait is on the check's end and a frame drawn after it, however long the check
@@ -13448,9 +13491,9 @@ class NativePlayerUiTests(unittest.TestCase):
             self.assertEqual(self.title_play(run)["TEST00006"],
                              {"mode": "library", "ace_offer": "shown"}, label)
 
-        # 960x540 at 150 %: six Tabs reach REPORT A PROBLEM, at the foot of the page's card
-        # column, and the game ends. The offer appears above the view; the wheel over that
-        # column scrolls back up to it.
+        # 960x540 at 150 %: six Tabs reach REPORT A PROBLEM (the recording switch is off while
+        # a game runs), at the foot of the page's card column, and the game ends. The offer
+        # appears above the view; the wheel over that column scrolls back up to it.
         deep = opened + ("KEY_TAB", "WAIT_MS=150") * 6 + ended
         settings = {"fps_cap": -1, "text_size": 150, **self.LIBRARY_ENHANCED}
         unseen = self.next_ui_run("ready", deep, width=960, height=540, settings=settings,
@@ -13459,7 +13502,8 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertNotIn("next_ui_ace_offer", str(unseen["stdout"]), "scrolled past is not seen")
         self.assertEqual(self.title_play(unseen)["TEST00006"],
                          {"mode": "library", "ace_offer": "pending"})
-        up = ("MOUSE_MOVE=660,330", "WAIT_MS=100", "MOUSE_WHEEL=8", "WAIT_MS=700")
+        up = ("MOUSE_MOVE=660,330", "WAIT_MS=100", "MOUSE_WHEEL=8", "WAIT_MS=100",
+              "MOUSE_WHEEL=8", "WAIT_MS=700")
         walked = self.next_ui_run("ready", deep + up, width=960, height=540, settings=settings,
                                   **common)  # type: ignore[arg-type]
         counted_after(walked, len(deep) + 3, "scrolled up to the offer")

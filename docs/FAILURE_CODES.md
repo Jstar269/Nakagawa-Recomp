@@ -350,6 +350,8 @@ Do not rename, remove or rewrite modules in the original image.
 | `NATIVE_RUNTIME_CRASH` | report | The native runtime reported a crash. |
 | `NO_FRAME_SUBMISSIONS` | report | No checked frame reached the presenter. |
 | `PROCESS_SPAWN_FAILED` | player | The game could not be started: a last check before start refused it, or the operating system did not start the process. |
+| `RECORDING_FOLDER_UNAVAILABLE` | player | **Record the next session** is on and its folder, `logs/recordings`, could not be created or used, so the game was not started. Free some space or fix the folder's permissions, or turn the switch off to play without a recording. |
+| `RECORDING_NEEDS_REBUILD` | player | **Record the next session** is on and the game's package was built before Nakagawa could record a session, so the game was not started. Rebuild the package, or turn the switch off. |
 | `RUNTIME_ARGUMENT_FAILURE` | report | The runtime refused its launch arguments. |
 | `RUNTIME_ELF_REJECTED` | report | The runtime refused the executable's load layout. |
 | `RUNTIME_ERROR_EXIT` | player | The game's process exited with a non-zero code at or after 500 ms, without naming a stop boundary. |

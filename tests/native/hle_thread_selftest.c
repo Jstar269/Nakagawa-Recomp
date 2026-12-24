@@ -513,6 +513,7 @@ static uint32_t vblank_delivered(uint32_t no, uint32_t *arg) {
 
 /* White-box fixture hook defined in hle.c under SR_HLE_THREAD_SELFTEST. */
 extern void sr_hle_test_reset_rtc_epoch(void);
+extern void sr_hle_test_exit_request_reset(void);
 #define NID_SCE_KERNEL_LIBC_TIME 0x27cc57f0u
 #define NID_SCE_KERNEL_LIBC_GETTIMEOFDAY 0x71ec4271u
 #define NID_SCE_KERNEL_CPU_SUSPEND_INTR 0x092968f4u
@@ -21663,6 +21664,132 @@ static void dialog_draw_fail_clear_pause(void) {
     s_pause_source = (SrPauseSource)0;
 }
 
+/* ---- a recording a person plays keeps their dialog answers and the date (#4969) ---------------
+ * The production path from the utility calls to the file and back: a message dialog answered No
+ * after two frames and a LISTLOAD whose second row is chosen, recorded with SR_RECORD_PLAYED=1,
+ * then replayed with nobody at a window. The replay opens nothing, keeps each dialog RUNNING for
+ * the same number of Updates, and hands the game the same answers and the same date. */
+static void played_recording_dialogs(CpuState *cpu, int replaying, unsigned polls[2], int *opened) {
+    static const char *const listed[] = { "SLOT1", "SLOT2", NULL };
+    *opened = 0;
+    polls[0] = polls[1] = 0u;
+    s_osk_test_pulse = 0u;
+    msg_ui_block(0x2c4u, 0x10u, "Go on?");
+    expect(msg_ui_open(cpu) == 2u, "played recording: the question stays RUNNING");
+    *opened |= sr_dialog_ui_active();
+    sr_dialog_ui_drawn(1);
+    while (msg_ui_pressed() == 0x5a5a5a5au && polls[0] < 50u) {
+        if (!replaying) {
+            s_osk_test_pulse = polls[0] == 2u ? NK_PSP_BTN_CIRCLE_BIT : 0u;
+            sr_dialog_ui_pad(0u, s_osk_test_pulse);
+        }
+        (void)utility_call(cpu, NID_MSG_DIALOG_UPDATE, 0u);
+        polls[0]++;
+    }
+    s_osk_test_pulse = 0u;
+    sr_hle_test_osk_slot_reset();
+    sdt_list(4u /* LISTLOAD */, 1u /* FIRSTLIST */, "", listed);
+    expect(sd_ui_open(cpu) == 2u, "played recording: the save list stays RUNNING");
+    *opened |= sr_dialog_ui_active();
+    while (sdt_loaded()[0] == '\0' && polls[1] < 50u) {
+        if (!replaying) {
+            sr_dialog_ui_pad(0u, polls[1] == 1u ? NK_PSP_BTN_DOWN_BIT : polls[1] == 3u ? NK_PSP_BTN_CROSS_BIT : 0u);
+        }
+        (void)utility_call(cpu, NID_SAVEDATA_DIALOG_UPDATE, 0u);
+        polls[1]++;
+    }
+    sr_hle_test_osk_slot_reset();
+}
+
+static void gamedata_block_fill(uint32_t addr, uint32_t size);
+
+static void test_played_recording_dialogs_and_date(void) {
+    static const char root[] = HLE_BUILD_ROOT "/hle_played_recording";
+    static const char file[] = HLE_BUILD_ROOT "/hle_played_recording.nkrec";
+    char *old = sdt_root_begin(root);
+    const int saved_det = s_det_clock;
+    unsigned recorded[2], replayed[2];
+    int opened = 0;
+    CpuState cpu;
+    sr_hle_init();
+    sr_hle_test_register_iofilemgr();
+    sr_hle_test_osk_slot_reset();
+    sr_dialog_ui_reset_draw_failed();
+    expect(sdt_plant_list(root, "SLOT1", "ONE", (time_t)1100000000) &&
+               sdt_plant_list(root, "SLOT2", "TWO", (time_t)1500000000),
+           "played recording: synthetic saves planted");
+    (void)sched_clock_deterministic();
+    s_det_clock = 1;
+
+    s_test_dialog_host = 1;
+    hle_test_setenv("SR_RECORD", file);
+    hle_test_setenv("SR_RECORD_PLAYED", "1");
+    sr_replay_test_restart();
+    sr_hle_test_reset_rtc_epoch();
+    const uint64_t played_date = sr_savedata_guest_rtc_tick();
+    sr_replay_checkpoint_vblank(0u);
+    played_recording_dialogs(&cpu, 0, recorded, &opened);
+    expect(opened && recorded[0] == 3u && msg_ui_pressed() == 2u && !strcmp(sdt_loaded(), "TWO"),
+           "played recording: the person's No and second save reach the game");
+    /* LoadExec with a question open: it ends in the recording as abandoned, so the next program's
+     * first dialog has a number of its own. That one is the gamedata notice, which abandons nothing
+     * before it opens. */
+    msg_ui_block(0x2c4u, 0x10u, "Start the next program?");
+    expect(msg_ui_open(&cpu) == 2u && sr_dialog_ui_active(), "played recording: a question is open at LoadExec");
+    (void)utility_call(&cpu, NID_MSG_DIALOG_UPDATE, 0u);
+    sr_hle_loadexec_reset_guest_state();
+    expect(!sr_dialog_ui_active(), "played recording: LoadExec closes the question");
+    gamedata_block_fill(UTILITY_OTHER_PARAM_ADDR, 0x598u);
+    expect(utility_call(&cpu, NID_GAMEDATA_DIALOG_INIT, UTILITY_OTHER_PARAM_ADDR) == 0u,
+           "played recording: the next program starts a gamedata install");
+    for (int frame = 0; frame < 4 && utility_status(&cpu, NID_GAMEDATA_DIALOG_STATUS) != 2u; frame++) { }
+    (void)utility_call(&cpu, NID_GAMEDATA_DIALOG_UPDATE, 0u);
+    expect(sr_dialog_ui_active(), "played recording: the gamedata notice opens in the window");
+    sr_hle_test_exit_request_reset();
+    (void)sr_exit_request_stop_due();          /* the person quits: the recording ends */
+    sr_hle_test_exit_request_reset();
+    char end[64] = "";
+    int abandoned = 0, notice = 0;
+    FILE *f = fopen(file, "rb");
+    if (f) {
+        for (char line[4096]; fgets(line, sizeof line, f);) {
+            snprintf(end, sizeof end, "%.60s", line);
+            abandoned += !strcmp(line, "NKDLG v=1 request=2 pending=1 result=abandoned name=-\n");
+            notice += !strcmp(line, "NKDLG v=1 request=3 pending=0 result=open name=-\n");
+        }
+        fclose(f);
+    }
+    expect(abandoned == 1 && notice == 1,
+           "played recording: the question LoadExec closed is abandoned and the next dialog has its own number");
+    sr_hle_test_osk_slot_reset();
+    sr_msgdialog_overlay_abandon();
+    expect(!strcmp(end, "NKREC_END frame=0\n"), "played recording: asking to quit writes the end of the recording");
+
+    s_test_dialog_host = 0;
+    hle_test_setenv("SR_RECORD", NULL);
+    hle_test_setenv("SR_RECORD_PLAYED", NULL);
+    hle_test_setenv("SR_REPLAY", file);
+    sr_replay_test_restart();
+    sr_hle_test_reset_rtc_epoch();
+    expect(sr_savedata_guest_rtc_tick() == played_date, "played recording: the replay starts at the recorded date");
+    played_recording_dialogs(&cpu, 1, replayed, &opened);
+    expect(!opened && msg_ui_pressed() == 2u && !strcmp(sdt_loaded(), "TWO"),
+           "played recording: the replay hands the game the recorded answers and opens no dialog");
+    expect(recorded[0] == replayed[0] && recorded[1] == replayed[1],
+           "played recording: each dialog stays RUNNING for as many Updates as in the recorded run");
+
+    hle_test_setenv("SR_REPLAY", NULL);
+    sr_replay_test_restart();
+    sr_hle_test_reset_rtc_epoch();
+    const uint64_t fixed_date = sr_savedata_guest_rtc_tick();
+    expect(fixed_date < played_date, "played recording: with none, the deterministic clock keeps its fixed 2012 date");
+    s_det_clock = saved_det;
+    sched_set_savestate_host_paced(0);
+    sr_hle_test_reset_rtc_epoch();
+    remove(file);
+    sdt_root_end(root, old);
+}
+
 /* ---- undrawable utility dialogs must not hold the pad or refuse the pause (#3507) ------------
  * When a message dialog or savedata list opens for a person (gui_dialog_host == 1) and the
  * presenter then reports a failed draw (sr_dialog_ui_drawn(0)), the open overlay is abandoned
@@ -40835,7 +40962,6 @@ static void test_quit_request_notifies_registered_exit_callback(void) {
  * exit callback is notified once and gets the window; a savedata dialog the guest started holds
  * the stop inside the same window, which also bounds it; with neither the stop is due at once. */
 int sr_savedata_pause_busy(void);   /* hle.c: the savedata dialog is running */
-void sr_hle_test_exit_request_reset(void);
 
 static uint32_t quit_check_callback(void) {
     CpuState cpu;
@@ -85380,6 +85506,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_savedata_getsize_free_space();
     test_savedata_list_selection();
     test_savedata_list_in_window();
+    test_played_recording_dialogs_and_date();
     test_dialog_draw_failure_releases_pad_and_pause();
     test_savedata_list_acts_on_what_it_showed();
     test_savedata_listing_times();

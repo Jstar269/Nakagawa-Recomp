@@ -105,7 +105,8 @@ final class TitleLibrary {
      * The variables the launcher sets for a title: every name launch_start_child and
      * nk_launch_format_input_profile_env in src/core/nk_launch.c put in a launch's environment
      * (tools/test_android_build.py keeps the two lists the same), with the status files
-     * nk_platform_spawn_process_at_priority in src/core/nk_platform_posix.c adds.
+     * nk_platform_spawn_process_at_priority in src/core/nk_platform_posix.c adds. The names that
+     * record a session are left out: only a PC's launcher offers that.
      */
     private static final Set<String> LAUNCH_VARIABLES = Collections.unmodifiableSet(new HashSet<>(
             Arrays.asList(
