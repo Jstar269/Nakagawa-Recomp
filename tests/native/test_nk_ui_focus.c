@@ -995,17 +995,20 @@ typedef struct {
     float card_top, card_bottom;
     float button_top, button_h;
     bool inner;
+    float view_h;   /* the page's height on the window */
+    float list_top; /* the inner list's */
 } ContextPage;
 
-static const ContextPage k_context_page = {-100.0f, 60.0f, 20.0f, 40.0f, false};
+static const ContextPage k_context_page = {-100.0f, 60.0f, 20.0f, 40.0f, false,
+                                           200.0f, -100.0f};
 static ContextPage g_context_page;
 
 static bool context_rect(void *user, NkUiId id, NkUiRect *rect) {
     const ContextPage *p = &g_context_page;
     (void)user;
     switch (id) {
-        case 300u: *rect = (NkUiRect){0.0f, 0.0f, 600.0f, 200.0f}; return true;
-        case 301u: *rect = (NkUiRect){0.0f, -100.0f, 600.0f, 400.0f}; return p->inner;
+        case 300u: *rect = (NkUiRect){0.0f, 0.0f, 600.0f, p->view_h}; return true;
+        case 301u: *rect = (NkUiRect){0.0f, p->list_top, 600.0f, 400.0f}; return p->inner;
         case 500u: *rect = (NkUiRect){0.0f, p->card_top, 600.0f, p->card_bottom - p->card_top}; return true;
         case 501u: *rect = (NkUiRect){10.0f, p->button_top, 150.0f, p->button_h}; return true;
         case 502u: *rect = (NkUiRect){170.0f, p->button_top, 150.0f, p->button_h}; return true;
@@ -1024,8 +1027,8 @@ static bool context_scroll(void *user, NkUiId id, float *scroll_y, float *conten
 
 static void context_frame(NkUiFocusGraph *g, bool named) {
     const ContextPage *p = &g_context_page;
-    NkUiFocusScroller page = {300u, {0.0f, 0.0f, 600.0f, 200.0f}, 0.0f, 400.0f, 600.0f, 1000.0f, 0u};
-    NkUiFocusScroller list = {301u, {0.0f, -100.0f, 600.0f, 400.0f}, 0.0f, 0.0f, 600.0f, 400.0f, 300u};
+    NkUiFocusScroller page = {300u, {0.0f, 0.0f, 600.0f, p->view_h}, 0.0f, 400.0f, 600.0f, 1000.0f, 0u};
+    NkUiFocusScroller list = {301u, {0.0f, p->list_top, 600.0f, 400.0f}, 0.0f, 0.0f, 600.0f, 400.0f, 300u};
     NkUiId in = p->inner ? 301u : 300u;
     nk_ui_focus_begin_frame(g);
     (void)nk_ui_focus_register_scroller(g, &page);
@@ -1154,6 +1157,41 @@ static int test_press_at_the_foot_moves_nothing(void) {
     CHECK(nk_ui_focus_press(g, 502u) && nk_ui_focus_take_scroll(g, &r) && r.scroll_y == 416.0f,
           "a press on a control the edge cuts still brings it into view");
     nk_ui_focus_graph_destroy(g);
+    return 1;
+}
+
+/* A window or text size change: the view gets shorter in the same layout that moves the pressed
+   button in its content. Held where it was, the button would be past the edge, so it is
+   brought into view; where it still fits there, it is only held. The same with the button in
+   an inner list that moves with it. */
+static int test_press_stays_in_a_shrinking_view(void) {
+    for (int inner = 0; inner < 2; ++inner) {
+        static const struct { float view_h, to; } views[] = {{100.0f, 500.0f}, {190.0f, 410.0f}};
+        for (size_t v = 0u; v < sizeof(views) / sizeof(views[0]); ++v) {
+            NkUiFocusGraph *g = nk_ui_focus_graph_create();
+            NkUiFocusScrollRequest r;
+            float to = -1.0f;
+            CHECK(g != NULL, "create graph");
+            g_context_page = k_context_page;
+            g_context_page.inner = inner != 0;
+            g_context_page.button_top = 150.0f;
+            context_frame(g, false);
+            CHECK(nk_ui_focus_press(g, 502u), "press the button");
+            for (int frame = 0; frame < 4; ++frame) {
+                CHECK(!nk_ui_focus_take_scroll(g, &r), "a press on a button in view scrolls nothing");
+                context_frame(g, false);
+            }
+            g_context_page.view_h = views[v].view_h;
+            g_context_page.button_top += 10.0f;
+            g_context_page.list_top += 10.0f;
+            context_frame(g, false);
+            while (nk_ui_focus_take_scroll(g, &r)) {
+                if (r.scroller == 300u) to = r.scroll_y;
+            }
+            CHECK(to == views[v].to, "the pressed button is held, and whole in the shorter view");
+            nk_ui_focus_graph_destroy(g);
+        }
+    }
     return 1;
 }
 
@@ -3068,7 +3106,8 @@ int main(int argc, char **argv) {
         !test_pointer_only_and_named_neighbours() || !test_named_beside() ||
         !test_ragged_row() || !test_scroll_into_view() || !test_scroll_into_view_shows_the_ring() ||
         !test_focus_shows_its_context() || !test_press_leaves_the_context() ||
-        !test_press_at_the_foot_moves_nothing() || !test_a_page_opens_at_its_top() ||
+        !test_press_at_the_foot_moves_nothing() ||
+        !test_press_stays_in_a_shrinking_view() || !test_a_page_opens_at_its_top() ||
         !test_down_takes_the_rows_before_the_foot() ||
         !test_place_follows_the_layout() || !test_place_follows_a_moved_focus() ||
         !test_nested_scrollers() || !test_scroller_showing_no_control() ||

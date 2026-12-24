@@ -84,6 +84,8 @@ struct NkUiFocusGraph {
     size_t context_count;
 };
 
+static bool nk_ui_focus_scroll_for(const NkUiFocusScroller *s, bool top, NkUiRect *rect,
+                                   NkUiFocusScrollRequest *request);
 static size_t nk_ui_focus_reveal(const NkUiFocusGraph *graph, NkUiId id, unsigned show,
                                  NkUiFocusScrollRequest *out, size_t cap);
 static void nk_ui_focus_commit(NkUiFocusGraph *graph, NkUiId id, int scope, unsigned show);
@@ -632,24 +634,36 @@ static void nk_ui_focus_show(NkUiFocusGraph *graph, unsigned show) {
 
 /* The layout moved the entry a pointer pressed in its containers' content, as a card that
    appears above it does: each container scrolls by as much, so the control stays under the
-   pointer. `top` is where this layout has them, as placed_top. */
+   pointer. One that would not show it whole there, because the same layout made its view
+   shorter (a window or text size change), scrolls on until it does. `top` is where this layout
+   has them, as placed_top. Returns 0 when the layout moved nothing. */
 static size_t nk_ui_focus_hold_pressed(const NkUiFocusGraph *graph, long idx, const float *top,
                                        NkUiFocusScrollRequest *out) {
     const NkUiFocusScroller *s = nk_ui_focus_scroller(graph->scrollers, graph->scroller_count,
                                                       graph->entries[idx].scroller);
+    NkUiRect rect = graph->entries[idx].rect; /* the part of it the containers so far show */
     size_t count = 0u;
+    bool held = false;
     int depth;
     for (depth = 0; s != NULL && depth < NK_UI_FOCUS_SCROLL_DEPTH; ++depth) {
         const float moved = top[depth] - graph->placed_top[depth];
         const float y = fmaxf(0.0f, fminf(s->scroll_y + moved, s->content_h - s->viewport.h));
+        NkUiFocusScroller at = *s;
+        NkUiFocusScrollRequest request = {s->id, s->scroll_x, s->scroll_y};
         if (fabsf(moved) > NK_UI_FOCUS_EPS && fabsf(y - s->scroll_y) > NK_UI_FOCUS_EPS) {
-            out[count].scroller = s->id;
-            out[count].scroll_x = s->scroll_x;
-            out[count++].scroll_y = y;
+            held = true;
+            at.scroll_y = request.scroll_y = y;
+            rect.y -= y - s->scroll_y;
+        }
+        if (rect.w > 0.0f && rect.h > 0.0f) {
+            (void)nk_ui_focus_scroll_for(&at, false, &rect, &request);
+        }
+        if (request.scroll_x != s->scroll_x || request.scroll_y != s->scroll_y) {
+            out[count++] = request;
         }
         s = nk_ui_focus_scroller(graph->scrollers, graph->scroller_count, s->parent);
     }
-    return count;
+    return held ? count : 0u;
 }
 
 void nk_ui_focus_place(NkUiFocusGraph *graph,
