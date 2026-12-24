@@ -2293,6 +2293,64 @@ static void test_ge_sprite_transform_corners(void) {
     expect(bad == 0, "sprite_transform_corners", "a sprite from -0.5 to 20 samples each pixel at its centre");
 }
 
+/* A sprite far larger than the screen (#5938) costs only the pixels the screen and the scissor let
+ * through, and each of those still samples the texel the whole sprite gives it: from -30000 to 30000 at
+ * one texel per pixel over a 32x32 repeating texture, pixel x samples texel (x + 30000) mod 32. The
+ * limit is on the pixels shaded (ge_sprite_selftest_shaded_pixels, #3407), not on time. */
+uint64_t ge_sprite_selftest_shaded_pixels(void);
+static void test_ge_sprite_huge(void) {
+    static const struct { uint32_t x1, y1, x2, y2; } clips[] = { { 0, 0, 479, 271 }, { 100, 50, 163, 60 } };
+    const uint32_t tex = WIDE_VERTS + 0x1000u;
+    const float half = 30000.0f;
+    const float v[2][5] = { { 0.0f, 0.0f, -half, -half, 0.0f }, { 2.0f * half, 2.0f * half, half, half, 0.0f } };
+    for (uint32_t i = 0; i < 1024u; i++) MEM_W32(tex + 4u * i, ((i / 32u + 1u) << 8) | (i % 32u + 1u));
+    for (size_t k = 0; k < sizeof clips / sizeof clips[0]; k++) {
+        const uint32_t area = (clips[k].x2 - clips[k].x1 + 1u) * (clips[k].y2 - clips[k].y1 + 1u);
+        memset(SR_HOST(WIDE_VRAM), 0, WIDE_VRAM_SIZE);
+        memcpy(SR_HOST(WIDE_VERTS), v, sizeof v);
+        s_pc = LIST_WIDE;
+        W(0x10, 0x080000u);
+        W(0x13, 0u);
+        W(0x9C, WIDE_FB & 0x00FFFFFFu);
+        W(0x9D, 512u);
+        W(0xD2, 3u);
+        W(0xD3, 0u);
+        W(0x15, 0u);
+        W(0x16, (271u << 10) | 479u);
+        W(0xD4, (clips[k].y1 << 10) | clips[k].x1);
+        W(0xD5, (clips[k].y2 << 10) | clips[k].x2);
+        for (uint32_t cmd = 0x17; cmd <= 0x28; cmd++) W(cmd, 0u);   /* every unit off */
+        W(0xE8, 0u);
+        W(0xE9, 0u);
+        W(0xA0, tex & 0x00FFFFFFu);
+        W(0xA8, ((tex >> 8) & 0x00FF0000u) | 32u);
+        W(0xB8, (5u << 8) | 5u);
+        W(0xC2, 0u); W(0xC3, 3u); W(0xC6, 0u); W(0xC7, 0u); W(0xC8, 0u);
+        W(0xC9, 3u);                                /* replace, RGB */
+        W(0x1E, 1u);
+        W(0x12, 3u | (3u << 7) | (1u << 23));       /* float UV and position, through mode */
+        prim(6u, 2u, WIDE_VERTS);
+        W(0x1E, 0u);
+        W(0x0F, 0u);
+        W(0x0C, 0u);
+        const uint64_t before = ge_sprite_selftest_shaded_pixels();
+        expect(ge_run_list(LIST_WIDE, 0) == 0, "sprite_huge", "list did not reach END");
+        const uint64_t shaded = ge_sprite_selftest_shaded_pixels() - before;
+        if (shaded != area) fprintf(stderr, "sprite_huge: %" PRIu64 " pixels shaded, want %u\n", shaded, (unsigned)area);
+        expect(shaded == area, "sprite_huge", "a sprite shades only the pixels that can be seen");
+        unsigned bad = 0;
+        for (uint32_t y = 0; y < 272u; y++)
+            for (uint32_t x = 0; x < 480u; x++) {
+                const int in = x >= clips[k].x1 && x <= clips[k].x2 && y >= clips[k].y1 && y <= clips[k].y2;
+                const uint32_t want = in ? (((y + 30000u) % 32u + 1u) << 8) | ((x + 30000u) % 32u + 1u) : 0u;
+                uint32_t got;   /* not a guest load: one of 0x04084000 reads a GE status */
+                memcpy(&got, SR_HOST(WIDE_FB + (y * 512u + x) * 4u), sizeof got);
+                bad += (got & 0x00FFFFFFu) != want;
+            }
+        expect(bad == 0, "sprite_huge", "each visible pixel samples the whole sprite's texel");
+    }
+}
+
 /* An RGB-only clear (#3492) that touches the screen's left edge, 32 pixels wide and 16 rows
  * high, is written in place on the frame, and its wing pass draws only the left wing: canvas
  * columns 0 to WIDE_D - 1 take its colour and keep their alpha, and guest VRAM must equal what
@@ -6517,6 +6575,7 @@ int main(int argc, char **argv) {
     test_ge_wide_fill();
     test_ge_wide_strips();
     test_ge_sprite_transform_corners();
+    test_ge_sprite_huge();
     test_ge_wide_rgb_clear();
     test_ge_wide_raster_timing();
     test_ge_raster_stride_bounds();
