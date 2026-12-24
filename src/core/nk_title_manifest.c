@@ -7952,9 +7952,10 @@ static bool package_runtime_source_digest(const char *source_root, char out_hex[
 }
 
 /* analyzer_sha256 covers every file that decides what the generated C looks like, except
- * codegen.py, the way package_cache.analyzer_sources_sha256 does: SHA-256 over each source's
- * path, NUL, the lowercase hex SHA-256 of its bytes, NUL. The list is
- * package_cache.ANALYZER_SOURCES, in its order; tools/test_package_cache.py compares the two. */
+ * codegen.py and the corpus of its developer option --name-imports, the way
+ * package_cache.analyzer_sources_sha256 does: SHA-256 over each source's path, NUL, the lowercase
+ * hex SHA-256 of its bytes, NUL. The list is package_cache.ANALYZER_SOURCES, in its order;
+ * tools/test_package_cache.py compares the two. */
 static bool package_analyzer_sources_digest(const char *source_root, char out_hex[65]) {
     static const char * const analyzer_sources[] = {
         "tools/analyze.py",

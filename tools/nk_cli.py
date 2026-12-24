@@ -4014,6 +4014,13 @@ def _package_extract(st):
         st.uses_decrypted_eboot,
     )
     reporter.report("extract", "START", "Preparing the game's program files")
+    # The build writes the identity record last, so a link there is refused before the compile.
+    identity_roots = [user_root]
+    if _android_export_build(args):
+        identity_roots.append(android_export_root(user_root, disc_id))
+    for identity_root in identity_roots:
+        _require_package_directory(
+            user_root, identity_root / package_cache.LOCAL_IDENTITIES_DIR / disc_id, "Title input identity")
     cache_dir = _require_package_directory(user_root, user_root / "cache" / "packages" / disc_id,
                                            "Package cache")
     cache_dir.mkdir(parents=True, exist_ok=True, mode=0o700)

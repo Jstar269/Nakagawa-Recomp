@@ -15,6 +15,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import textwrap
 import types
 import unittest
 from typing import Any
@@ -24,6 +25,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "tools"))
 
 import build_profile
+import import_fixtures
 import publication_policy
 import publish_audit
 import nk_cli
@@ -105,7 +107,9 @@ class PackageCacheTests(unittest.TestCase):
         cache_dir = root / "cache" / "packages" / disc
         pc_package = root / "packages" / disc
         android_package = nk_cli.android_export_root(root, disc) / "packages" / disc
-        for path in (cache_dir, pc_package, android_package):
+        identity = Path("title-input-identities") / disc
+        for path in (cache_dir, pc_package, android_package, root / identity,
+                     android_package.parents[1] / identity):
             path.mkdir(parents=True)
 
         state = types.SimpleNamespace(
@@ -125,6 +129,12 @@ class PackageCacheTests(unittest.TestCase):
             (android_package.parents[1], "android", nk_cli._package_cache_check),
             (cache_dir.parent, "host", nk_cli._package_extract),
             (cache_dir, "host", nk_cli._package_extract),
+            # The identity record is written after the compile, but its folder is checked first.
+            (root / identity.parent, "host", nk_cli._package_extract),
+            (root / identity, "host", nk_cli._package_extract),
+            (root / identity, "android", nk_cli._package_extract),
+            (android_package.parents[1] / identity.parent, "android", nk_cli._package_extract),
+            (android_package.parents[1] / identity, "android", nk_cli._package_extract),
         ):
             with self.subTest(target=target, component=candidate.relative_to(root)):
                 state.args = mock.Mock(target=target, code_hook_package=None, ace_cull=False)
@@ -148,7 +158,10 @@ class PackageCacheTests(unittest.TestCase):
                     # Keep the old path read-only if it gets past the guard.
                     restore.side_effect = read_key.side_effect = mkdir.side_effect = AssertionError(
                         "package route passed its directory guard")
-                    with self.assertRaisesRegex(nk_cli.PackageBuildError, "is a link to another folder"):
+                    with self.assertRaisesRegex(
+                            nk_cli.PackageBuildError,
+                            f"^{candidate.relative_to(root).as_posix()} in the Nakagawa data folder is a link "
+                            "to another folder. Replace it with a real folder, then build again.$"):
                         stage(state)
                     restore.assert_not_called()
                     read_key.assert_not_called()
@@ -2670,7 +2683,7 @@ class PackageCacheTests(unittest.TestCase):
         self.assertFalse(entries[1].exists())
         self.assertFalse(entries[3].exists())
 
-    def test_cache_cleanup_leaves_a_linked_folder_alone(self) -> None:
+    def check_cleanup_leaves_a_linked_folder_alone(self) -> None:
         """#5447: a junction is no symlink to Path.is_symlink(), so cleanup went through one."""
         for parent, prune in (("entries", package_cache.prune_cache),
                               ("aot-stages", package_cache.prune_aot_stages)):
@@ -2704,7 +2717,7 @@ class PackageCacheTests(unittest.TestCase):
             self.assertEqual(package_cache.prune_cache(cache_root), (0, 0))
         self.assertEqual(len(list((cache_root / "entries").iterdir())), 3)
 
-    def test_cleanup_is_skipped_when_a_package_folder_is_a_link(self) -> None:
+    def check_cleanup_is_skipped_when_a_package_folder_is_a_link(self) -> None:
         """#5447: the packages that protect cache entries are read from real folders only."""
         disc = "TEST00001"
         for linked in ("cache", "packages", "package", "export"):
@@ -2727,7 +2740,7 @@ class PackageCacheTests(unittest.TestCase):
                 self.assertIn("CACHE_PRUNE_SKIPPED", output.getvalue())
                 self.assertEqual(len(list((cache_dir / "entries").iterdir())), 3)
 
-    def test_the_input_identity_is_not_written_through_a_link(self) -> None:
+    def check_the_input_identity_is_not_written_through_a_link(self) -> None:
         """#5447: a link to another folder of the data folder passed the escape check."""
         disc = self.identity["disc"]["id"]
         for name in ("identities", "disc"):
@@ -2742,6 +2755,53 @@ class PackageCacheTests(unittest.TestCase):
                 with self.assertRaisesRegex(package_cache.PackageCacheError, "is a link"):
                     package_cache.write_local_title_input_identity(user_root, self.identity)
                 self.assertEqual(list(elsewhere.iterdir()), [])
+
+    def check_cleanup_looks_again_before_it_removes_an_entry(self) -> None:
+        """#5447: an entry that became a link after the scan is not removed through it."""
+        for parent, prune in (
+            ("entries", lambda root: package_cache.prune_cache(root, max_entries=1)),
+            ("aot-stages", lambda root: package_cache.prune_aot_stages(root, max_previous=1)),
+        ):
+            with self.subTest(folder=parent):
+                cache_root = self.root.resolve() / f"replaced-{parent}"
+                elsewhere = cache_root / "elsewhere"
+                old, new = (cache_root / parent / (digit * 16) for digit in "12")
+                for modified, folder in enumerate((elsewhere, old, new), start=1):
+                    folder.mkdir(parents=True)
+                    os.utime(folder, (modified, modified))
+                is_link_or_unreadable = package_cache.is_link_or_unreadable
+
+                def replace_after_the_look(path: Path, old: Path = old, elsewhere: Path = elsewhere,
+                                           look: Any = is_link_or_unreadable) -> bool:
+                    answer = bool(look(path))
+                    if path == old and not answer:
+                        old.rmdir()
+                        _link_folder(old, elsewhere)
+                    return answer
+
+                with (
+                    mock.patch.object(package_cache, "is_link_or_unreadable", replace_after_the_look),
+                    mock.patch.object(package_cache.shutil, "rmtree") as rmtree,
+                ):
+                    self.assertEqual(prune(cache_root), (0, 2))
+                rmtree.assert_not_called()
+
+    def check_linked_folders(self) -> None:
+        for check in (self.check_cleanup_leaves_a_linked_folder_alone,
+                      self.check_cleanup_is_skipped_when_a_package_folder_is_a_link,
+                      self.check_the_input_identity_is_not_written_through_a_link,
+                      self.check_cleanup_looks_again_before_it_removes_an_entry):
+            with self.subTest(check.__name__):
+                check()
+
+    # Two tests, because hosted Windows runs only the tests that skip on every other host.
+    @unittest.skipUnless(sys.platform == "win32", "WINDOWS_ONLY: a junction is a Windows link")
+    def test_cleanup_and_the_input_identity_leave_a_junction_alone(self) -> None:
+        self.check_linked_folders()
+
+    @unittest.skipIf(sys.platform == "win32", "the junction test covers Windows")
+    def test_cleanup_and_the_input_identity_leave_a_symlink_alone(self) -> None:
+        self.check_linked_folders()
 
     def test_runtime_package_v3_validates_without_generated_objects(self) -> None:
         package_dir, key, cache = self._new_package_dir("runtime-v3")
@@ -3668,14 +3728,15 @@ class ObjectCacheTests(unittest.TestCase):
             source = Path(scratch) / "a.o"
             source.write_bytes(b"object")
             key = format(1, "064x")
-            named_at_flush: list[bool] = []
+            at_flush: list[tuple[bool, int]] = []
 
-            def flush(_descriptor: int) -> None:
-                named_at_flush.append(cache.path_for(key).exists())
+            def flush(descriptor: int) -> None:
+                at_flush.append((cache.path_for(key).exists(), os.fstat(descriptor).st_size))
 
             with mock.patch.object(package_cache.os, "fsync", side_effect=flush):
                 self.assertTrue(cache.store(key, source))
-            self.assertEqual(named_at_flush, [False])
+            # Not named yet, and every byte is already written.
+            self.assertEqual(at_flush, [(False, len(b"object") + package_cache.OBJECT_CACHE_DIGEST_BYTES)])
             self.assertTrue(cache.path_for(key).is_file())
             with mock.patch.object(package_cache.os, "fsync", side_effect=OSError("synthetic")):
                 self.assertFalse(cache.store(format(2, "064x"), source))
@@ -3974,6 +4035,44 @@ class AnalyzerSourcesKeyTests(unittest.TestCase):
         used = modules | {Path(codegen.EVIDENCE_HEADER).resolve().relative_to(ROOT).as_posix()}
         # codegen.py is the key's own codegen_sha256.
         self.assertEqual(sorted(package_cache.ANALYZER_SOURCES), sorted(used - {"tools/codegen.py"}))
+
+    def test_a_translation_reads_no_other_project_file(self) -> None:
+        """The import list cannot see a data file, so this records what codegen.py opens."""
+        # An import opens its source or its .pyc; the test above covers those.
+        script = textwrap.dedent("""\
+            import json, os, sys
+            root, elf, out, *options = sys.argv[1:]
+            sys.path.insert(0, os.path.join(root, "tools"))
+            opened = set()
+            def record(event, args):
+                if event == "open" and isinstance(args[0], (str, bytes)):
+                    opened.add(os.path.realpath(os.fsdecode(args[0])))
+            sys.addaudithook(record)
+            import codegen
+            status = codegen.main(["codegen.py", elf, out, "--base=08804000", *options])
+            print("OPENED " + json.dumps(sorted(opened)))
+            sys.exit(status)
+            """)
+        covered = {*package_cache.ANALYZER_SOURCES, "tools/codegen.py"}
+        image, _stubs = import_fixtures.build_text_stub_run_elf(4)
+        # codegen reads the evidence header at a VFPU load: lv.s takes the place of the fixture's lw $ra.
+        load, vfpu_load = (word.to_bytes(4, "little") for word in (0x8FBF001C, 0xC8000000))
+        self.assertEqual(image.count(load), 1)
+        image = image.replace(load, vfpu_load)
+        root = Path(os.path.realpath(ROOT))
+        for options, uncovered in (((), set()), (("--name-imports",), {"tools/nid_corpus.json"})):
+            with self.subTest(options=options), tempfile.TemporaryDirectory() as scratch:
+                elf = Path(scratch) / "synthetic.elf"
+                elf.write_bytes(image)
+                done = subprocess.run(
+                    [sys.executable, "-c", script, str(ROOT), str(elf), str(Path(scratch) / "out.c"), *options],
+                    capture_output=True, text=True, encoding="utf-8", check=False, timeout=300)
+                self.assertEqual(done.returncode, 0, done.stderr)
+                opened = json.loads(done.stdout.rpartition("OPENED ")[2])
+                read = {Path(name).relative_to(root).as_posix() for name in opened
+                        if Path(name).is_relative_to(root) and not name.endswith(".pyc")}
+                self.assertIn("src/rt/hle_evidence.h", read)
+                self.assertEqual(read - covered, uncovered)
 
     def test_the_player_covers_the_same_files_in_the_same_order(self) -> None:
         source = (ROOT / "src" / "core" / "nk_title_manifest.c").read_text(encoding="utf-8")

@@ -2401,7 +2401,7 @@ class CompileObjectReuseTests(unittest.TestCase):
         returncode, log = self.compile("two")
         self.assertEqual(returncode, 0, log)
         self.assertIn("OBJECT_CACHE: reused 1 of 2 objects", log)
-        self.assertIn("OBJECT_CACHE: damaged objects removed and compiled again: 1", log)
+        self.assertIn("OBJECT_CACHE: damaged objects compiled again: 1", log)
         self.assertIn("OBJECT_CACHE: compiling a.o", log)
         self.assertEqual((self.root / "two" / "a.o").read_bytes(), (self.root / "one" / "a.o").read_bytes())
 

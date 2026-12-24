@@ -45,7 +45,7 @@ static void set_flush(BOOL(WINAPI *flush)(HANDLE)) {
 
 /* Only the errors that say the file system has no flush for a folder count as done (#5447). */
 static void test_directory_sync_errors(void) {
-    const DWORD last_error = 1999;
+    const DWORD last_error = 15999; /* the last system error code */
     int accepted = 0;
     BOOL(WINAPI *flush)(HANDLE) = __imp_FlushFileBuffers;
     set_flush(failing_flush);

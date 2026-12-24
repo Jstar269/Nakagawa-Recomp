@@ -139,6 +139,8 @@ def sha256_file(path: Path) -> str:
 # key component of its own: analyze.py, each project module that it or codegen.py imports, and the
 # table codegen.py reads (EVIDENCE_HEADER). A module one of them newly imports is added here and to
 # the list in src/core/nk_title_manifest.c; tools/test_package_cache.py fails until it is.
+# tools/nid_corpus.json is left out: codegen.py reads it only with --name-imports, which a
+# package build passes only when a developer sets it in CODEGEN_USER_ARGS.
 ANALYZER_SOURCES = (
     "tools/analyze.py",
     "tools/analyze_cfg.py",
