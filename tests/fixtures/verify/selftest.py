@@ -369,8 +369,12 @@ def exit_paths(_args: argparse.Namespace) -> None:
 
 def recomp_flags(args: argparse.Namespace) -> None:
     command = [*args.make.split(), "--no-print-directory", "compiler-info", "VERIFY=1",
-               "RECOMP_OPT=-O2", "NAN_TRAP=1", f"BUILD_DIR={args.build_dir}"]
-    done = subprocess.run(command, capture_output=True, text=True, timeout=120, check=False)
+               "RECOMP_OPT=-O2", "NAN_TRAP=1", f"BUILD_DIR={args.build_dir}", f"BUILD_ROOT={args.build_dir}"]
+    # The gate's caller may have overridden RECOMP_FLAGS (tools/compiler_compare.py does), and
+    # MAKEFLAGS would hand that to this Make, which is asked what the Makefile itself builds.
+    env = {name: value for name, value in os.environ.items()
+           if name not in ("MAKEFLAGS", "MFLAGS", "MAKEOVERRIDES", "RECOMP_FLAGS")}
+    done = subprocess.run(command, capture_output=True, text=True, timeout=120, check=False, env=env)
     flags = [line[len("RECOMP_FLAGS="):] for line in done.stdout.splitlines()
              if line.startswith("RECOMP_FLAGS=")]
     expect(done.returncode == 0 and len(flags) == 1,
