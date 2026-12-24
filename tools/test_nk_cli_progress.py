@@ -1365,8 +1365,10 @@ class NkCliProgressTests(unittest.TestCase):
         self.assertEqual(tuple(command[4:-1:2]), evals)
         self.assertEqual(command[-1], "nk-vulkan-build-probe")
         # The build's environment as it is (VULKAN_SDK, CC, LDFLAGS are Make's to read), in
-        # the folder whose Makefile the build runs.
-        self.assertEqual(kwargs["env"], environ)
+        # the folder whose Makefile the build runs. Only the language is set: the answer is read
+        # from the linker's English words.
+        self.assertEqual(kwargs["env"], {**environ, "LC_ALL": "C", "LANGUAGE": ""})
+        self.assertNotIn("LC_ALL", environ)
         self.assertEqual(Path(kwargs["cwd"]), ROOT)
         self.assertEqual(probe("NK_VULKAN_HEADER=found\n" + linked, environ, defined,
                                make_command="gmake"), (True, True))
@@ -1491,6 +1493,24 @@ class NkCliProgressTests(unittest.TestCase):
             with patch.dict(os.environ, environ, clear=True), \
                     patch.object(nk_doctor_checks, "linux_sdl3_gap", return_value=None):
                 title_codegen_plan._refuse_missing_build_libraries("host", None, sys.executable)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"),
+                         "LINUX_ONLY: the Vulkan probe runs the Linux build's own Make and compiler")
+    def test_the_real_vulkan_probe_reads_a_translated_linker(self) -> None:
+        """binutils prints in the desktop's language. The compiler here is the real one, its words
+        put into German unless the caller asks for the C locale, as gettext decides it."""
+        with self._loader_stand_in() as environ:
+            compiler = Path(environ["VULKAN_SDK"]) / "gcc"
+            compiler.write_text(
+                "#!/bin/sh\n"
+                f"real='{environ.get('CC') or 'gcc'}'\n"
+                'if [ "$LC_ALL" = C ] && [ -z "$LANGUAGE" ]; then exec $real "$@"; fi\n'
+                "$real \"$@\" 2>&1 | "
+                "sed 's/: reference to /: Referenz auf /; s/: definition of /: Definition von /'\n",
+                encoding="ascii")
+            compiler.chmod(0o755)
+            environ.update(CC=str(compiler), LC_ALL="de_DE.UTF-8", LANGUAGE="de", PYTHON=sys.executable)
+            self.assertEqual(nk_doctor_checks.linux_vulkan_gaps(environ), (True, True))
 
     @contextlib.contextmanager
     def _loader_stand_in(self):
