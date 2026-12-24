@@ -1284,9 +1284,15 @@ class NkCliProgressTests(unittest.TestCase):
                         damaged.unlink()
                 with self.subTest(name):
                     self.assertEqual(in_four_processes(copy, roots), [])
-                    for root in roots:
-                        cache = root / "cache" / f"{name}-sdl3"
-                        self.assertEqual(len(list(cache.iterdir())), 1)
+                    for index, root in enumerate(roots):
+                        folders = list((root / "cache" / f"{name}-sdl3").iterdir())
+                        shared = [path for path in folders if not path.name.startswith(".")]
+                        self.assertEqual(len(shared), 1)
+                        self.assertTrue(nk_cli.package_cache._folder_is_whole(shared[0], ""))
+                        # Windows refuses to replace a file that another build reads. A build
+                        # that it refuses for too long uses, and keeps, a folder of its own.
+                        if index < 10 or os.name != "nt":
+                            self.assertEqual(folders, shared)
 
     def test_the_installs_sdl3_is_not_used_when_another_is_named_present_or_none_is_carried(self) -> None:
         with tempfile.TemporaryDirectory(prefix="nk_cli_sdl3_test_") as tmpdir:

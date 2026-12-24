@@ -2280,6 +2280,11 @@ class PackageCacheTests(unittest.TestCase):
         for root in roots:
             self.assertEqual(sorted(path.name for path in (root / "build").iterdir()),
                              ["nk_decrypt_tool", "nk_disc_expand_tool"])
+            suffix = ".exe" if os.name == "nt" else ""
+            for tool in ("nk_decrypt", "nk_disc_expand"):
+                # No object file stays beside the tool.
+                self.assertEqual({path.name for path in (root / "build" / f"{tool}_tool").iterdir()},
+                                 {".complete", tool + suffix})
 
     def test_a_folder_in_use_is_kept_when_whole_and_passed_over_when_not(self) -> None:
         """#5958: Windows refuses to replace a folder or a file that somebody has open."""
@@ -2294,10 +2299,13 @@ class PackageCacheTests(unittest.TestCase):
 
         self.assertEqual(package_cache.make_folder_once(place, second), place)
         self.assertEqual([path.name for path in place.parent.iterdir()], ["shared"])
+        # Whoever may read the folder around it may read this one.
+        self.assertEqual(stat.S_IMODE(place.stat().st_mode), stat.S_IMODE(place.parent.stat().st_mode))
 
         (place / "file").write_bytes(b"half")
-        with mock.patch.object(package_cache.os, "replace",
-                               side_effect=PermissionError(13, "Access is denied")):
+        with mock.patch.object(package_cache, "_OPEN_FILE_RETRY_DELAYS_S", ()), \
+                mock.patch.object(package_cache.os, "replace",
+                                  side_effect=PermissionError(13, "Access is denied")):
             own = package_cache.make_folder_once(place, make)
         self.assertNotEqual(own, place)
         self.assertEqual((own / "file").read_bytes(), b"whole")
@@ -2309,6 +2317,46 @@ class PackageCacheTests(unittest.TestCase):
                                wraps=package_cache._copy_files_over) as copy:
             self.assertEqual(package_cache.make_folder_once(place, make, "newer"), place)
         copy.assert_called_once()
+
+    def _repair_a_folder_in_use(self, *, another_build_is_faster: bool) -> list[float]:
+        """Repair a folder whose damaged file is open at first; return how long it waited."""
+        place = self.root / "cache" / "shared"
+
+        def make(folder: Path) -> None:
+            for name in ("first", "second"):
+                (folder / name).write_bytes(b"whole")
+
+        real_replace = os.replace
+        replaced: list[str] = []
+        waited: list[float] = []
+
+        def replace(source: Path, target: Path) -> None:
+            if Path(target) == place or (Path(target).name == "second" and len(waited) < 2):
+                raise PermissionError(13, "Access is denied")
+            real_replace(source, target)
+            replaced.append(Path(target).name)
+
+        def wait(seconds: float) -> None:
+            waited.append(seconds)
+            if another_build_is_faster:
+                (place / "second").write_bytes(b"whole")
+
+        package_cache.make_folder_once(place, make)
+        (place / "second").write_bytes(b"half")
+        with mock.patch.object(package_cache, "_OPEN_FILE_RETRY_DELAYS_S", (0.1, 0.2, 0.3)), \
+                mock.patch.object(package_cache.time, "sleep", side_effect=wait), \
+                mock.patch.object(package_cache.os, "replace", side_effect=replace):
+            self.assertEqual(package_cache.make_folder_once(place, make), place)
+        self.assertEqual((place / "second").read_bytes(), b"whole")
+        self.assertEqual([path.name for path in place.parent.iterdir()], ["shared"])
+        # A file that is right already is left alone: somebody may be reading it.
+        self.assertNotIn("first", replaced)
+        return waited
+
+    def test_a_file_that_is_open_for_a_moment_costs_no_second_folder(self) -> None:
+        """#5958: a refused replace is tried again, unless another build was faster."""
+        self.assertEqual(self._repair_a_folder_in_use(another_build_is_faster=False), [0.1, 0.2])
+        self.assertEqual(self._repair_a_folder_in_use(another_build_is_faster=True), [0.1])
 
     def test_a_stopped_copy_leaves_nothing_and_a_killed_one_goes_a_day_later(self) -> None:
         """#5958: a work folder goes only when its process has ended and it is a day old."""

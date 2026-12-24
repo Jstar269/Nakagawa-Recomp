@@ -1916,6 +1916,9 @@ def _atomic_write(path: Path, data: bytes) -> None:
 _FOLDER_RECORD = ".complete"
 _WORK_FOLDER_RE = re.compile(r"\..+\.([0-9]{1,10})-[a-z0-9_]+\.new")
 _LEFT_OVER_WORK_AGE_S = 24 * 60 * 60
+# Windows refuses to replace a file that another build, or a virus scanner, has open. Both
+# read a file for a moment only, so make_folder_once tries again for about two seconds.
+_OPEN_FILE_RETRY_DELAYS_S = (0.1, 0.25, 0.5, 1.0) if os.name == "nt" else ()
 
 
 def make_folder_once(place: Path, make: Callable[[Path], None], key: str = "") -> Path:
@@ -1924,18 +1927,19 @@ def make_folder_once(place: Path, make: Callable[[Path], None], key: str = "") -
     Processes may call this for one place at the same time. Each makes the files in a folder
     of its own beside the place and moves that there in one step; one that comes second uses
     the finished folder. ``key`` names what the files were made from, when the name of the
-    place does not. A folder with another key, or with a missing or changed file, gets the new
-    files one by one and is never taken away, since another process may be reading it.
+    place does not. A folder with another key, or with a missing or changed file, gets the
+    files it lacks one by one and is never taken away, since another process may be reading it.
 
-    Windows refuses to replace what somebody has open. If the place cannot be made whole for
-    that reason, the caller gets its own finished folder instead.
+    Windows refuses to replace what somebody has open. If the place still cannot be made whole
+    after a few tries, the caller gets its own finished folder instead.
     """
     if _folder_is_whole(place, key):
         return place
     place.parent.mkdir(parents=True, exist_ok=True)
     _remove_left_over_work(place.parent)
-    work = Path(tempfile.mkdtemp(
-        prefix=f".{place.name}.{os.getpid()}-", suffix=".new", dir=place.parent))
+    # Not mkdtemp: its folder, which becomes the shared one, is closed to every other user.
+    work = place.parent / f".{place.name}.{os.getpid()}-{os.urandom(8).hex()}.new"
+    work.mkdir()
     result = place
     try:
         make(work)
@@ -1945,11 +1949,16 @@ def make_folder_once(place: Path, make: Callable[[Path], None], key: str = "") -
         try:
             os.replace(work, place)
         except OSError:
-            if not _folder_is_whole(place, key):
+            for delay in (*_OPEN_FILE_RETRY_DELAYS_S, None):
+                if _folder_is_whole(place, key):
+                    break
                 try:
                     _copy_files_over(work, place, (*files, _FOLDER_RECORD))
+                    break
                 except PermissionError:
-                    if not _folder_is_whole(place, key):
+                    if delay is not None:
+                        time.sleep(delay)
+                    elif not _folder_is_whole(place, key):
                         result = work
     finally:
         if result != work:
@@ -1967,9 +1976,14 @@ def _folder_is_whole(folder: Path, key: str) -> bool:
 
 
 def _copy_files_over(source: Path, target: Path, names: Iterable[str]) -> None:
-    """Copy the named files in order, each put in place in one step."""
+    """Copy the named files that differ, in order, each put in place in one step."""
     for name in names:
         file = target / name
+        try:
+            if sha256_file(file) == sha256_file(source / name):
+                continue
+        except OSError:
+            pass  # Missing or unreadable: it gets the new file.
         file.parent.mkdir(parents=True, exist_ok=True)
         part = file.with_name(f"{source.name}.{file.name}")
         try:
