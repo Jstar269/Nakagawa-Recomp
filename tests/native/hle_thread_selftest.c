@@ -22251,6 +22251,38 @@ static void test_savedata_list_unavailable_row_keeps_the_save(void) {
     sdt_root_end(root, old);
 }
 
+/* #5869: savedata mode 7 (LISTALLDELETE) opens the PSP's own screen for deleting saves, which is not
+ * there yet. The call is taken, shows and deletes nothing, and finishes CANCELLED (result 1, as the
+ * other list modes; UNMEASURED), with or without a person at the window. saveName names a save, so a
+ * mode 7 treated as a delete would remove it.
+ * MUTANT: leave mode 7 to savedata_dispatch's refusal -- the result is 0x80110300. */
+static void test_savedata_delete_screen_cancels(void) {
+    static const char root[] = HLE_BUILD_ROOT "/hle_savedata_delete_screen";
+    static const char *const listed[] = { "SLOT1", "SLOT2", NULL };
+    char *old = sdt_root_begin(root);
+    CpuState cpu;
+    sr_hle_init();
+    sr_hle_test_register_iofilemgr();
+    sr_hle_test_osk_slot_reset();
+    s_osk_test_pulse = 0u;
+    expect(sdt_plant_list(root, "SLOT3", "THREE", (time_t)1300000000) &&
+               sdt_plant_list(root, "SLOT1", "ONE", (time_t)1100000000) &&
+               sdt_plant_list(root, "SLOT2", "TWO", (time_t)1500000000) && sd_ui_stick_intact(root),
+           "three dated list saves can be planted");
+    for (int person = 0; person < 2; person++) {
+        s_test_dialog_host = person;
+        sdt_list(7u /* LISTALLDELETE */, 1u, "SLOT1", listed);
+        expect(sd_ui_open(&cpu) == 2u && !sr_savelist_overlay_active() && !sr_msgdialog_overlay_active(),
+               "the screen for deleting saves (mode 7) is taken and shows nothing");
+        (void)sd_ui_frame(&cpu, NK_PSP_BTN_CROSS_BIT);
+        expect(sd_ui_finished_cancelled(&cpu) && sd_ui_stick_intact(root),
+               "it finishes CANCELLED, as when a player leaves it, and no save is deleted");
+        sr_hle_test_osk_slot_reset();
+    }
+    s_test_dialog_host = 0;
+    sdt_root_end(root, old);
+}
+
 /* #1387: listing times are the same on every host. A save's time is its PARAM.SFO's
  * modification time; created, accessed and modified all carry it; and it is shown in the
  * console's time zone (here +9:00, no daylight saving), never the host's. 1000000000 is
@@ -24008,8 +24040,6 @@ static void test_savedata_nested_outputs(void) {
     expect(sr_savedata_execute(SDT_PARAM) == 0x801103c8u, "SIZES refuses an msFree block past the arena");
     sdt_param(23u, "NKNEST", "SLOT", "");
     expect(sr_savedata_execute(SDT_PARAM) == 0x80110300u, "an unknown savedata mode is refused, not a success");
-    sdt_param(7u /* LISTALLDELETE */, "NKNEST", "SLOT", "");
-    expect(sr_savedata_execute(SDT_PARAM) == 0x80110300u, "LISTALLDELETE, not implemented, is refused");
     sdt_root_end(root, old);
 }
 
@@ -85138,6 +85168,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_dialog_draw_failure_releases_pad_and_pause();
     test_savedata_list_acts_on_what_it_showed();
     test_savedata_list_unavailable_row_keeps_the_save();
+    test_savedata_delete_screen_cancels();
     test_savedata_listing_times();
     test_savedata_listing_time_extremes();
     test_savedata_encrypted_save_refused();

@@ -3584,6 +3584,16 @@ static uint32_t resolve_save(uint32_t param, uint32_t size, uint32_t mode, const
                              char *save, int cap, SaveChoice *choice) {
     memset(choice, 0, sizeof(*choice));
     rd_cstr(param + SDP_saveName, save, cap);
+    if (mode == SD_LISTALLDELETE) {
+        /* The PSP's own screen for deleting saves to make room (PSPSDK psputility_savedata.h names
+         * the mode, not its results). There is no such screen here yet (#5869), so the game hears
+         * that the player left it without deleting: the other list modes' cancel. What a PSP
+         * returns there is UNMEASURED. */
+        fprintf(stderr, "savedata: LISTALLDELETE (mode 7): the screen for deleting saves isn't there "
+                "yet; nothing was shown or deleted, and the game hears a cancel\n");
+        choice->cancel = 1;
+        return 0;
+    }
     const int isList = (mode == SD_LISTLOAD || mode == SD_LISTSAVE || mode == SD_LISTDELETE);
     if (!strcmp(save, "<>")) {
         save[0] = 0;
@@ -3657,7 +3667,7 @@ static uint32_t savedata_access_error(uint32_t mode) {
             return ERR_LOAD_ACCESS_ERROR_UNMEASURED;
         case SD_AUTOSAVE: case SD_SAVE: case SD_LISTSAVE:
             return ERR_SAVE_ACCESS_ERROR_UNMEASURED;
-        case SD_LISTDELETE: case SD_DELETE: case SD_AUTODELETE:
+        case SD_LISTDELETE: case SD_LISTALLDELETE: case SD_DELETE: case SD_AUTODELETE:
             return ERR_DELETE_ACCESS_ERROR_UNMEASURED;
         case SD_SIZES:
             return ERR_SIZES_ACCESS_ERROR_UNMEASURED;
@@ -3719,8 +3729,9 @@ static uint32_t savedata_dispatch(uint32_t param, uint32_t size, uint32_t mode, 
         case SD_GETSIZE:
             return do_getsize(param, size, game, save);
         default:
-            /* LISTALLDELETE (7) and any mode past 22 are not implemented: a named refusal, never a
-             * success that did nothing. The code is PPSSPP's SAVEDATA_ERROR_TYPE, UNMEASURED. */
+            /* Any mode past 22 is not implemented: a named refusal, never a success that did
+             * nothing. The code is PPSSPP's SAVEDATA_ERROR_TYPE, UNMEASURED. LISTALLDELETE (7)
+             * never gets here: resolve_save cancels it. */
             fprintf(stderr, "savedata: mode %" PRIu32 " is not implemented; refused with 0x%08x\n",
                     mode, (unsigned)ERR_TYPE_UNMEASURED);
             return ERR_TYPE_UNMEASURED;
