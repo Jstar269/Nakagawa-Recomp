@@ -7,9 +7,10 @@ The README embeds committed framebuffer snapshots. A missing file, a wrong
 pixel format, an oversized capture or a path the publication policy does not
 admit must fail here rather than ship a broken or unpublishable image.
 
-Status badges are the one kind of remote image allowed: HTTPS only, and only
-from the badge services listed in ``BADGE_URL_RES``, so the README cannot
-hot-link arbitrary third-party images or tracking pixels.
+The badges about the project itself are committed files (tools/gen_badges.py). Status
+badges are the one kind of remote image allowed: HTTPS only, and only from the
+badge services listed in ``BADGE_URL_RES``, so the README cannot hot-link
+arbitrary third-party images or tracking pixels.
 """
 
 from __future__ import annotations
@@ -29,7 +30,9 @@ from unittest import mock
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "tools"))
 
+import gen_badges  # noqa: E402
 import make_showcase_animation as animation  # noqa: E402
+
 README = ROOT / "README.md"
 IMAGES = ROOT / "docs" / "images"
 PROFILE = ROOT / "assets" / "public_source_profile.json"
@@ -101,6 +104,8 @@ BRAND_MARKS = {
     "docs/images/brand/nakagawa-mark-dark.svg",
     "docs/images/brand/nakagawa-mark-light.svg",
 }
+#: The badges tools/gen_badges.py draws, and the recorded figure one of them shows.
+BADGE_FILES = {f"docs/images/badges/{name}.svg" for name in gen_badges.BADGES} | {gen_badges.HST_RECORD.as_posix()}
 # The website's link-preview card: brand art, sized for Open Graph, not a framebuffer.
 SHARE_CARD = "docs/images/brand/og-card-2.png"
 SHARE_CARD_SIZE = (1200, 630)
@@ -111,7 +116,6 @@ REPOSITORY_RE = r"(?i:Jstar269/nakagawa-recomp)"
 # Remote images the README may show: status badges from these services only.
 BADGE_URL_RES = (
     re.compile(rf"https://github\.com/{REPOSITORY_RE}/actions/workflows/[\w.-]+\.ya?ml/badge\.svg(\?[\w=&%.-]*)?"),
-    re.compile(r"https://img\.shields\.io/[\w./%+-]+(\?[\w=&%.:/-]*)?"),
     re.compile(rf"https://api\.scorecard\.dev/projects/github\.com/{REPOSITORY_RE}/badge"),
     re.compile(r"https://www\.bestpractices\.dev/projects/\d+/(badge|baseline)"),
     re.compile(r"https://api\.reuse\.software/badge/github\.com/Jstar269/[\w.-]+"),
@@ -213,14 +217,14 @@ class ReadmeImageTests(unittest.TestCase):
 
     def test_remote_images_are_limited_to_status_badges(self) -> None:
         allowed = (
-            "https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg",
             "https://github.com/Jstar269/Nakagawa-Recomp/actions/workflows/ci.yml/badge.svg?branch=main",
             "https://github.com/Jstar269/nakagawa-recomp/actions/workflows/ci.yml/badge.svg?branch=main",
             "https://codecov.io/gh/Jstar269/Nakagawa-Recomp/graph/badge.svg?branch=main",
             "https://api.scorecard.dev/projects/github.com/Jstar269/Nakagawa-Recomp/badge",
         )
         refused = (
-            "http://img.shields.io/badge/x-y-blue.svg",
+            "https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg",
+            "http://github.com/Jstar269/Nakagawa-Recomp/actions/workflows/ci.yml/badge.svg?branch=main",
             "https://example.com/pixel.png",
             "https://github.com/someone-else/repo/actions/workflows/ci.yml/badge.svg",
             "https://github.com/Jstar269/Nakagawa-Recomp-fork/actions/workflows/ci.yml/badge.svg",
@@ -233,6 +237,17 @@ class ReadmeImageTests(unittest.TestCase):
         for url in refused:
             with self.subTest(url=url):
                 self.assertFalse(any(p.fullmatch(url) for p in BADGE_URL_RES))
+
+    def test_our_own_badges_say_what_their_sources_say(self) -> None:
+        """#5553: a badge file or its alt text that differs from its source fails here."""
+        text = README.read_text(encoding="utf-8")
+        badges = gen_badges.generate(ROOT)
+        fix = "run python tools/gen_badges.py"
+        self.assertEqual(gen_badges.with_alt_texts(text, badges), text, f"a badge's alt text is stale; {fix}")
+        for name, badge in badges.items():
+            with self.subTest(badge=name):
+                committed = (IMAGES / "badges" / f"{name}.svg").read_text(encoding="utf-8")
+                self.assertEqual(committed, gen_badges.draw(badge), f"{name}.svg is stale; {fix}")
 
     def test_every_remote_image_form_reaches_the_badge_allowlist(self) -> None:
         tracker = "https://tracker.example/p.gif"
@@ -313,6 +328,7 @@ class ReadmeImageTests(unittest.TestCase):
             for path in IMAGES.glob(pattern)
         }
         published.update(BRAND_MARKS)
+        published.update(BADGE_FILES)
         published.add(SHARE_CARD)
         self.assertEqual(
             sorted(path for path in include_paths if path.startswith("docs/images/")),

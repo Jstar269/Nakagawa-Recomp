@@ -62,6 +62,8 @@ MERGE_COMMAND = "python tools/regen_all.py --resolve-merge"
 HLE_INVENTORY = "docs/HLE_AND_WORKAROUND_INVENTORY.md"
 HLE_CENSUS_BEGIN = "<!-- BEGIN GENERATED HLE STATUS CENSUS -->"
 HLE_CENSUS_END = "<!-- END GENERATED HLE STATUS CENSUS -->"
+#: README.md holds the badges' alt texts, which only tools/gen_badges.py itself updates.
+BADGES = tuple(f"docs/images/badges/{name}.svg" for name in ("release", "license", "platform", "hst-decomp"))
 
 #: contrib_refresh refusals that mean "a maintainer route applies", not "stale".
 PROVENANCE_AUTHORITY_CODES = frozenset(
@@ -169,6 +171,11 @@ def _render_title_catalog(tmp: Path) -> dict[str, bytes]:
     }
 
 
+def _render_badges(tmp: Path) -> dict[str, bytes]:
+    _run(["tools/gen_badges.py", "--out-dir", str(tmp)])
+    return {path: _text_bytes(tmp / Path(path).name) for path in BADGES}
+
+
 def _render_pgf_vectors(tmp: Path) -> dict[str, bytes]:
     # The header's generator lives in its test module (`--regenerate`), which has no --out.
     sys.path.insert(0, str(TOOLS))
@@ -225,6 +232,12 @@ STEPS: tuple[Step, ...] = (
         "python tools/gen_credits_table.py",
         ("src/player/ui/love_all_credits.c",),
         _single_out("gen_credits_table.py", "src/player/ui/love_all_credits.c"),
+    ),
+    Step(
+        "README badges",
+        "python tools/gen_badges.py",
+        BADGES,
+        _render_badges,
     ),
     Step(
         "PGF golden vectors",

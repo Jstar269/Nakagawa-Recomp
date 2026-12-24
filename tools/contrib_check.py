@@ -445,11 +445,14 @@ SHARED_TOOL_TESTS = {
 #: Documents and media a test module checks that hosted CI routes as documentation only
 #: (``ci_paths._is_docs``), so no module named after them is selected.  A change under one
 #: of these paths selects the module on a local run, and the hosted quick checks run it too
-#: (``quick_checks`` in ``.github/workflows/ci.yml``).  Entries are exact paths or ``dir/``
-#: prefixes.
+#: (``quick_checks`` in ``.github/workflows/ci.yml``).  Entries are exact paths or
+#: ``fnmatch`` patterns.  docs/PLATFORMS.md and the release notes are sources of the README's
+#: badges (``tools/gen_badges.py``).
 DOC_TESTS = {
     "README.md": ("tools.test_readme_images",),
-    "docs/images/": ("tools.test_readme_images",),
+    "docs/images/*": ("tools.test_readme_images",),
+    "docs/PLATFORMS.md": ("tools.test_readme_images",),
+    "docs/RELEASE_NOTES_v*.md": ("tools.test_readme_images",),
 }
 
 #: Source trees whose files may be read, compiled, or mutated directly by a
@@ -2244,10 +2247,10 @@ def python_test_modules(paths: list[str]) -> list[str]:
     A changed ``tools/`` data file (JSON, TOML or ``tools/README.md``) selects the test modules
     that name it, as hosted CI runs the Python job for it.  A changed document selects the
     test modules that name its file name, as hosted CI runs the Python suite for it (#3361);
-    ``DOC_TESTS`` adds the module that checks ``docs/images/`` (#3351).  A changed ``src/`` or
-    ``tests/native/`` file selects the modules that name it and the cheap tree readers that
-    ``TREE_READER_TESTS`` declares for its path; the other tree readers are left to hosted CI
-    (``TREE_READER_HOSTED_ONLY``, #3609)."""
+    ``DOC_TESTS`` adds the module that checks ``docs/images/`` (#3351), and for the pages the
+    README's badges are drawn from.  A changed ``src/`` or ``tests/native/`` file selects the
+    modules that name it and the cheap tree readers that ``TREE_READER_TESTS`` declares for its
+    path; the other tree readers are left to hosted CI (``TREE_READER_HOSTED_ONLY``, #3609)."""
     modules = set(_python_test_modules_without_sources(paths))
     modules.update(_source_tests_for_paths(paths, ROOT))
     # A class whose whole module is selected already runs with it.
@@ -2266,7 +2269,7 @@ def _python_test_modules_without_sources(paths: list[str], *, documents: bool = 
         # A shared or differently named module outside tools/ still selects its tests.
         modules.update(SHARED_TOOL_TESTS.get(path, ()))
         for doc, doc_modules in DOC_TESTS.items():
-            if path == doc or (doc.endswith("/") and path.startswith(doc)):
+            if fnmatch.fnmatchcase(path, doc):
                 modules.update(doc_modules)
         if not path.startswith("tools/") or not name.endswith(".py"):
             continue

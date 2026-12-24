@@ -127,6 +127,7 @@ In the release commit, update every page that names the latest release (keep dow
 
 - `docs/FIRST_GAME.md`: update the latest release name, ZIP and `.sha256` names, `Get-FileHash` command and published hash, release-notes links, build-tools and update wording, and any `On main` or draft-notes references.
 - `README.md`: point both download links (the top line and **Download the latest release**) to the new release's tag, and the "how to check the download" link to its release notes.
+- `README.md` badges: once the release notes' `Status:` lines (below), the player's version and the Download column in `docs/PLATFORMS.md` are changed, run `python tools/gen_badges.py`. It redraws the badges in `docs/images/badges/` and updates their alt texts.
 - `ACCESSIBILITY.md`: update the current-release and next-release sentences near the top.
 - `docs/README.md`: point the current-release and latest-notes entries to the new release, update the status table (`DRAFT` to `CURRENT`, previous release to `HISTORICAL`), and change the example tag in the "Which version is this?" banner.
 - `docs/SETUP.md` and `docs/YOUR_OWN_GAMES.md`: change the example tag in the "Which version is this?" banner.

@@ -259,6 +259,13 @@ class TestDocFreshnessLinter(unittest.TestCase):
             self.assertTrue(any(error.endswith(f"missing repository-relative link target: {name}")
                                 for error in errors), (name, errors))
 
+    def test_a_linked_badge_whose_alt_text_ends_in_a_bracket_is_relocated_once(self) -> None:
+        """#5553: the packaged README got source/source/... for an image after "(Experimental)]"."""
+        badge = "[![Platform: A (Experimental)](docs/a.svg)](docs/B.md) ![C (d)](docs/c.svg)"
+        self.assertEqual(
+            lint_docs.relocate_doc_links(badge, "source"),
+            "[![Platform: A (Experimental)](source/docs/a.svg)](source/docs/B.md) ![C (d)](source/docs/c.svg)")
+
     def test_a_link_differing_only_in_letter_case_is_rejected(self) -> None:
         """Failing-before on a case-insensitive file system: docs/setup.md found docs/SETUP.md."""
         with tempfile.TemporaryDirectory() as temp_dir:

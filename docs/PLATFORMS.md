@@ -10,22 +10,22 @@ documents the current renderer and codec decisions.
 A tier says how far the port has come, not who can play on it. **Exists** means the project builds and tests
 it; the Scope column says what that covers. Only Windows 11 x64 has a player release to download and play on.
 
-| Tier | Target | Scope |
-| --- | --- | --- |
-| Exists | Windows x64 | Windows 11 player and runtime. |
-| Exists | Linux x64 | Runtime and player, built and tested in hosted CI. A player archive for glibc 2.39 or newer is Experimental: one title was imported, built and run through its scripted route from a test build of the archive, on Ubuntu 24.04 under WSL 2 without a display or a graphics card, and a window, a graphics card, sound and controllers on a real desktop are unreported ([install and what to check](SETUP.md#linux-x64-archive-experimental)). For development see [Linux development](LINUX_DEVELOPMENT.md). |
-| Untested | Steam Deck (SteamOS, x86_64 Linux) | The Linux x64 build is expected to apply, but no device result exists yet. |
-| In progress | Android arm64 | NDK/Gradle player and showcases. The x86_64 emulator is also a development route. See [Android development](ANDROID_DEVELOPMENT.md). |
-| In progress | New Nintendo 3DS Lite | Separate static homebrew build. The public gu-cube with the software GE has run once on a physical New 3DS, at `52ee761ed` ([#3533](https://github.com/Jstar269/Nakagawa-Recomp/pull/3533) records the run). See [Platform portability](PLATFORM_PORTABILITY.md#building-the-new-3ds-homebrew-cube). |
-| Exists | Linux arm64 | Runtime only: the [Linux arm64 canary](CI.md#linux-arm64-canary), a hosted CI job that does not block a merge, builds and runs the native core tests, the FPU conversion and H.264 media selftests and the headless display smoke on an arm64 runner. No Linux arm64 player release. Still planned: reuse the Linux providers on Raspberry Pi 4/5 and ARM handhelds, and qualify OpenGL ES presentation independently of hardware GE. |
-| Planned | Windows ARM64 | Reuse Win32 providers. Validate the calling convention, PE machine and arm64 dependencies. |
-| Planned | macOS arm64 and x86_64 | Reuse POSIX/SDL3. Qualify MoltenVK portability or GL on each architecture through a dedicated hosted CI change. |
-| Planned | Nintendo Switch homebrew | devkitA64/libnx adapter, initially with software GE and a statically linked showcase. |
-| Planned | PS Vita homebrew | VitaSDK adapter. Prove the 32-bit ABI, memory budget and software GE showcase. |
-| In progress in the iOS lane | iOS sideloading | First candidate is iPod touch (7th generation, A10 Fusion, about 2 GB RAM, iOS 15). The sixth generation is arm64 and ends on iOS 12. Start with a signed source-owned showcase and measure device memory. See [issue #3489](https://github.com/Jstar269/Nakagawa-Recomp/issues/3489). |
-| Planned, design only | tvOS sideloading | Establish the tvOS app lifecycle, signed-code route and storage contract before bring-up. |
-| Planned, design only | Xbox Dev Mode | Establish sandbox and lifecycle requirements before choosing build and presentation routes. |
-| Planned, design only | WebAssembly | Account for browser scheduling, persistent storage, memory and workers. Coordinate with the WebAssembly lane. |
+| Tier | Target | Download | Scope |
+| --- | --- | --- | --- |
+| Exists | Windows x64 | Release | Windows 11 player and runtime. |
+| Exists | Linux x64 | None | Runtime and player, built and tested in hosted CI. A player archive for glibc 2.39 or newer is Experimental: one title was imported, built and run through its scripted route from a test build of the archive, on Ubuntu 24.04 under WSL 2 without a display or a graphics card, and a window, a graphics card, sound and controllers on a real desktop are unreported ([install and what to check](SETUP.md#linux-x64-archive-experimental)). For development see [Linux development](LINUX_DEVELOPMENT.md). |
+| Untested | Steam Deck (SteamOS, x86_64 Linux) | None | The Linux x64 build is expected to apply, but no device result exists yet. |
+| In progress | Android arm64 | None | NDK/Gradle player and showcases. The x86_64 emulator is also a development route. See [Android development](ANDROID_DEVELOPMENT.md). |
+| In progress | New Nintendo 3DS Lite | None | Separate static homebrew build. The public gu-cube with the software GE has run once on a physical New 3DS, at `52ee761ed` ([#3533](https://github.com/Jstar269/Nakagawa-Recomp/pull/3533) records the run). See [Platform portability](PLATFORM_PORTABILITY.md#building-the-new-3ds-homebrew-cube). |
+| Exists | Linux arm64 | None | Runtime only: the [Linux arm64 canary](CI.md#linux-arm64-canary), a hosted CI job that does not block a merge, builds and runs the native core tests, the FPU conversion and H.264 media selftests and the headless display smoke on an arm64 runner. No Linux arm64 player release. Still planned: reuse the Linux providers on Raspberry Pi 4/5 and ARM handhelds, and qualify OpenGL ES presentation independently of hardware GE. |
+| Planned | Windows ARM64 | None | Reuse Win32 providers. Validate the calling convention, PE machine and arm64 dependencies. |
+| Planned | macOS arm64 and x86_64 | None | Reuse POSIX/SDL3. Qualify MoltenVK portability or GL on each architecture through a dedicated hosted CI change. |
+| Planned | Nintendo Switch homebrew | None | devkitA64/libnx adapter, initially with software GE and a statically linked showcase. |
+| Planned | PS Vita homebrew | None | VitaSDK adapter. Prove the 32-bit ABI, memory budget and software GE showcase. |
+| In progress in the iOS lane | iOS sideloading | None | First candidate is iPod touch (7th generation, A10 Fusion, about 2 GB RAM, iOS 15). The sixth generation is arm64 and ends on iOS 12. Start with a signed source-owned showcase and measure device memory. See [issue #3489](https://github.com/Jstar269/Nakagawa-Recomp/issues/3489). |
+| Planned, design only | tvOS sideloading | None | Establish the tvOS app lifecycle, signed-code route and storage contract before bring-up. |
+| Planned, design only | Xbox Dev Mode | None | Establish sandbox and lifecycle requirements before choosing build and presentation routes. |
+| Planned, design only | WebAssembly | None | Account for browser scheduling, persistent storage, memory and workers. Coordinate with the WebAssembly lane. |
 
 Big-endian Wii, Wii U, GameCube, PS3 and Xbox 360 are excluded because the
 runtime assumes little-endian guest storage. Old Nintendo 3DS, Nintendo DS,
