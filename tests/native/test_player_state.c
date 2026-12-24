@@ -29621,6 +29621,7 @@ typedef struct {
     char path[NK_MAX_PATH];
     bool copy_existed;          /* the checked copy was there while the unpacker ran */
     bool refuse;                /* the fake unpacker refuses */
+    bool copy_sticks;           /* the unpacker leaves a copy that cannot be removed */
     const char *refusal;        /* with this sentence (NULL: none) */
     unsigned copy_calls;
     bool options_as_wanted;     /* the job handed the copy the options the contract asks for */
@@ -29688,6 +29689,12 @@ static bool test_android_file_unpack(const char *file_path, const char *disc_id,
     snprintf(t->path, sizeof(t->path), "%s", file_path);
     t->copy_existed = nk_platform_file_exists(file_path);
     assert(strcmp(inbox, g_test_android_inbox) == 0);
+    if (t->copy_sticks) {
+        /* A folder with a file in it under the copy's name: no host removes it as a file. */
+        assert(nk_remove_utf8(file_path) == 0 && nk_platform_mkdir_p(file_path));
+        test_content_uri_path(file, file_path, "held");
+        write_text_file(file, "held");
+    }
     if (t->refuse) {
         if (t->refusal) snprintf(error, error_size, "%s", t->refusal);
         return false;
@@ -29839,6 +29846,56 @@ static void test_android_file_job(void) {
     t.refuse = true;
     assert(!player_android_file_run(&job, error, sizeof(error)));
     assert(error[0] != '\0' && test_android_file_left_over(dest) == 0u);
+
+    /* #5575: a copy that cannot be removed afterwards changes neither result. Failing before:
+       the unpacked file was refused with "could not clear the temporary font copy", and a refused
+       one lost its own sentence to it. */
+    char log_path[NK_MAX_PATH];
+    test_content_uri_path(log_path, root, "leftover.log");
+    FILE *log = nk_fopen_utf8(log_path, "wb");
+    assert(log && fflush(stderr) == 0);
+    const int console = test_dup(test_fileno(stderr));
+    assert(console >= 0 && test_dup2(test_fileno(log), test_fileno(stderr)) >= 0);
+    for (int refused = 0; refused < 2; ++refused) {
+        char held[NK_MAX_PATH];
+        job.disc_id = refused ? "STICKS0002" : "STICKS0001";
+        memset(&t, 0, sizeof(t));
+        t.claim_bytes = -1;
+        t.copy_sticks = true;
+        t.refuse = refused != 0;
+        t.refusal = "That file is for another game.";
+        assert(player_android_file_run(&job, error, sizeof(error)) == !refused);
+        assert(strcmp(error, refused ? t.refusal : "") == 0);
+        assert(test_android_file_inbox_has(job.disc_id) == !refused);
+        assert(test_android_file_left_over(dest) == 1u);
+        test_content_uri_path(held, t.path, "held");
+        assert(nk_remove_utf8(held) == 0 && nk_platform_remove_empty_dir(t.path));
+    }
+#ifdef NK_PLAYER_STATE_TEST_SEAMS
+    /* The same when the copy is gone but its folder cannot be synced: the third sync, after the
+       copy's own and the one that put it in place. */
+    job.disc_id = "STICKS0003";
+    memset(&t, 0, sizeof(t));
+    t.claim_bytes = -1;
+    player_stage_import_test_fail_sync(3);
+    bool unsynced = player_android_file_run(&job, error, sizeof(error));
+    player_stage_import_test_fail_sync(0);
+#endif
+    assert(fflush(stderr) == 0 && test_dup2(console, test_fileno(stderr)) >= 0);
+    assert(test_close(console) == 0 && fclose(log) == 0);
+    /* The player is told nothing, so the log is where a leftover copy shows. */
+    char *leftover_log = read_text_file(log_path);
+    assert(leftover_log);
+    const char *first = strstr(leftover_log, "[STAGE_IMPORT_LEFTOVER] The temporary copy of "
+                                             "TEST.nkandroid could not be removed");
+    assert(first && strstr(first + 1, "TEST.nkandroid could not be removed"));
+#ifdef NK_PLAYER_STATE_TEST_SEAMS
+    assert(unsynced && error[0] == '\0' && test_android_file_inbox_has("STICKS0003"));
+    assert(test_android_file_left_over(dest) == 0u);
+    assert(strstr(leftover_log, "TEST.nkandroid was removed, but its folder could not be synced"));
+#endif
+    free(leftover_log);
+    job.disc_id = "TEST12345";
 
     /* A file over the size cap is refused before the unpacker is called. */
     memset(&t, 0, sizeof(t));
@@ -41219,6 +41276,66 @@ int main(int argc, char **argv) {
         assert(dev_log_contains(rep, "after 5000 ms; still waiting"));
         assert(dev_log_contains(rep, "after 15000 ms; stopping it"));
 
+        /* A start that timed out and could not be stopped: the card says so once, the game still
+           counts as running, and the watch does not stop it again on every tick. */
+        {
+            NkProcessHandle real;
+            assert(player_app_launch_game(rep, 0));
+            rep->launch_time_ms = 20000;
+            native_test_make_unstoppable(&rep->launch_session.process, &real);
+            bool raised = !player_app_monitor_game_session(rep, 35000) && rep->is_game_running &&
+                          rep->active_view == VIEW_ERROR &&
+                          strcmp(rep->last_error.error_code, "GAME_STOP_FAILED") == 0;
+            player_app_error_recover(rep);
+            bool once = !player_app_monitor_game_session(rep, 36000) && rep->is_game_running &&
+                        rep->active_view == VIEW_LIBRARY;
+            native_test_make_stoppable(&rep->launch_session.process, &real);
+            player_app_stop_game(rep);
+            assert(raised && once && !rep->is_game_running);
+
+            /* It ends while that card is up: nobody asked for this stop, so the card then says
+               that the game didn't start, with Restart game. */
+            assert(player_app_launch_game(rep, 0));
+            rep->launch_time_ms = 20000;
+            native_test_make_unstoppable(&rep->launch_session.process, &real);
+            raised = !player_app_monitor_game_session(rep, 35000) &&
+                     strcmp(rep->last_error.error_code, "GAME_STOP_FAILED") == 0;
+            native_test_make_stoppable(&rep->launch_session.process, &real);
+            rep->launch_session.is_running = true;
+            nk_platform_terminate_process(&rep->launch_session.process);
+            assert(player_app_monitor_game_session(rep, 36000));
+            assert(raised && !rep->is_game_running && rep->active_view == VIEW_ERROR);
+            assert(strcmp(rep->last_error.error_code, "RUNTIME_START_TIMEOUT") == 0);
+            assert(strcmp(player_error_retry_label(&rep->last_error), "Restart game") == 0);
+
+            /* It started late after all: its end is that of any game the player was told to quit. */
+            assert(player_app_launch_game(rep, 0));
+            rep->launch_time_ms = 20000;
+            native_test_make_unstoppable(&rep->launch_session.process, &real);
+            raised = !player_app_monitor_game_session(rep, 35000) &&
+                     strcmp(rep->last_error.error_code, "GAME_STOP_FAILED") == 0;
+            assert(append_runtime_event(rep->boot_event_file_path,
+                                        "BOOT_EVENT phase=init public_safe=1\n"));
+            native_test_make_stoppable(&rep->launch_session.process, &real);
+            rep->launch_session.is_running = true;
+            nk_platform_terminate_process(&rep->launch_session.process);
+            assert(player_app_monitor_game_session(rep, 36000));
+            assert(raised && !rep->is_game_running && rep->active_view == VIEW_LIBRARY);
+
+            /* With no process number the game never said it started (Android), so there is
+               nothing to follow: the timeout ends the session as before. */
+            assert(player_app_launch_game(rep, 0));
+            rep->launch_time_ms = 20000;
+            native_test_make_unstoppable(&rep->launch_session.process, &real);
+            rep->launch_session.process.process_id = 0;
+            bool ended = player_app_monitor_game_session(rep, 35000) && !rep->is_game_running &&
+                         strcmp(rep->last_error.error_code, "RUNTIME_START_TIMEOUT") == 0;
+            native_test_make_stoppable(&rep->launch_session.process, &real);
+            nk_platform_terminate_process(&rep->launch_session.process);
+            nk_platform_close_process(&rep->launch_session.process);
+            assert(ended);
+        }
+
         /* A child whose first boot event is in the session file is starting,
            however long its window takes: the deadline no longer applies. The
            test appends the event the runtime would write. */
@@ -41434,6 +41551,53 @@ int main(int argc, char **argv) {
             assert(!rep->stalled_game_notice_visible);
         }
         set_environment_value("NK_REPEAT_LAUNCH_STOP_REASON", "");
+
+        /* A game that Stop could not end may still write its save: it goes on counting as running,
+           which keeps its saves and files closed to changes, and the player is told. Failing
+           before: every one of these opened while the game ran on. */
+        set_environment_value("NK_REPEAT_LAUNCH_HOLD_OPEN", "1");
+        for (int stalled = 0; stalled < 2; ++stalled) {
+            NkProcessHandle real;
+            assert(player_app_launch_game(rep, first_index));
+            assert(!player_app_monitor_game_session(rep, 12000));
+            assert(append_runtime_event(rep->boot_event_file_path,
+                "BOOT_EVENT phase=stalled observation=no_new_flip "
+                "no_frame_vblanks=1800 seconds=30 ready=1 delay=2 wait=3 spin=4\n"));
+            assert(!player_app_monitor_game_session(rep, 43000));
+            bool noticed = rep->stalled_game_notice_visible;
+            native_test_make_unstoppable(&rep->launch_session.process, &real);
+            if (stalled) player_app_stop_stalled_game(rep);
+            else player_app_stop_game(rep);
+            bool kept = rep->is_game_running && rep->launch_session.is_running &&
+                        rep->launch_session.shared_stick_lock.held &&
+                        nk_platform_file_exists(rep->boot_event_file_path) &&
+                        rep->stalled_game_notice_visible;
+            bool blocked = player_app_removal_blocker(rep, first_index) != NULL &&
+                           player_app_saves_blocker(rep, first_index) != NULL;
+            bool told = rep->active_view == VIEW_ERROR &&
+                        strcmp(rep->last_error.error_code, "GAME_STOP_FAILED") == 0 &&
+                        strcmp(rep->last_error.title, "Couldn't stop the game") == 0 &&
+                        strstr(rep->last_error.message, "may still be running") != NULL &&
+                        strcmp(player_error_badge(&rep->last_error), "Game not stopped") == 0 &&
+                        rep->last_error.retry == PLAYER_ERROR_RETRY_NONE;
+            bool followed = !player_app_monitor_game_session(rep, 43500) && rep->is_game_running;
+            native_test_make_stoppable(&rep->launch_session.process, &real);
+            rep->launch_session.is_running = true;
+            if (stalled) {
+                /* Stop again, once it can end. */
+                player_app_stop_stalled_game(rep);
+                assert(strcmp(rep->last_error.error_code, "RUNTIME_NO_NEW_FRAMES") == 0);
+            } else {
+                /* It ends by itself while the card is up: no crash card for a stop asked for. */
+                nk_platform_terminate_process(&rep->launch_session.process);
+                assert(player_app_monitor_game_session(rep, 44000));
+                assert(rep->active_view == VIEW_LIBRARY);
+            }
+            assert(noticed && kept && blocked && told && followed);
+            assert(!rep->is_game_running && !rep->launch_session.shared_stick_lock.held);
+            assert(player_app_saves_blocker(rep, first_index) == NULL);
+        }
+        set_environment_value("NK_REPEAT_LAUNCH_HOLD_OPEN", "");
 
         /* #1289: a live synthetic runtime presents, then stops presenting.
            Its watchdog event must surface a notice at 30 seconds, clear on a
