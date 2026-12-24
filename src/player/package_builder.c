@@ -4701,8 +4701,13 @@ NkResult package_builder_start(
 #ifdef NK_APP_IDENTITY_RENAMED
     /* The Android app's identity is its Gradle project's, and the Makefile refuses the two
        for Android (APP_IDENTITY_UNSUPPORTED_TARGET), so that build gets neither (#5956). */
-    envp[envc++] = android ? "NK_APP_NAME" : "NK_APP_NAME=" NK_APP_NAME;
-    envp[envc++] = android ? "NK_APP_ID" : "NK_APP_ID=" NK_APP_USER_MODEL_ID;
+    if (android) {
+        envp[envc++] = "NK_APP_NAME"; /* no '=': removed, as above */
+        envp[envc++] = "NK_APP_ID";
+    } else {
+        envp[envc++] = "NK_APP_NAME=" NK_APP_NAME;
+        envp[envc++] = "NK_APP_ID=" NK_APP_USER_MODEL_ID;
+    }
 #endif
 
     /* Background starts the whole build tree low: Python, Make and every compiler
