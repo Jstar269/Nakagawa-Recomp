@@ -38431,6 +38431,19 @@ int main(int argc, char **argv) {
         player_app_set_online_play(s_app2, false);
         assert(!s_app2->settings.online_play && s_app2->settings.online_play_consent[0] == '\0');
         assert(s_app2->online_play_notice[0] != '\0');
+        /* #5842: the server is asked how many people play while Online play is on, by a build that
+           can ask. */
+        for (int can_ask = 0; can_ask < 2; can_ask++) {
+            player_app_init(s_app2);
+            s_app2->online_play_list_downloadable = can_ask != 0;
+            assert(!player_app_online_counts_allowed(s_app2));
+            player_app_set_online_play(s_app2, true);
+            assert(!player_app_online_counts_allowed(s_app2));
+            assert(player_app_online_play_turn_on(s_app2));
+            assert(player_app_online_counts_allowed(s_app2) == (can_ask != 0));
+            player_app_set_online_play(s_app2, false);
+            assert(!player_app_online_counts_allowed(s_app2));
+        }
         write_text_file(test_settings_path,
                         "{\"schema_version\": 2, \"network_mode\": \"online\", "
                         "\"online_play\": true, \"online_play_server\": \"not a host\"}");
@@ -38477,6 +38490,8 @@ int main(int argc, char **argv) {
             assert(player_app_load_settings(s_app2, test_settings_path) == NK_OK);
             s_app2->settings_path[0] = '\0';
             assert(s_app2->settings.online_play == (newer == 1));
+            s_app2->online_play_list_downloadable = true;
+            assert(player_app_online_counts_allowed(s_app2) == (newer == 1));
             player_app_apply_settings_to_session(&s_app2->settings, &launch);
             assert(launch.online_play == (newer == 1) && launch.online_play_name_mark == (newer == 1));
             assert(strcmp(s_app2->settings.online_play_server, "relay.example.org") == 0);

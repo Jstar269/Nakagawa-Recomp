@@ -3830,6 +3830,12 @@ bool player_ui_nk_about_open(const PlayerUiNk *player) {
            nk_ui_router_current(player->router) == PLAYER_UI_ROUTE_ABOUT;
 }
 
+bool player_ui_nk_player_counts_open(const PlayerUiNk *player) {
+    if (player == NULL || !player->ready) return false;
+    return nk_ui_router_current(player->router) == PLAYER_UI_ROUTE_LIBRARY ||
+           nk_ui_router_current(player->router) == PLAYER_UI_ROUTE_TITLE;
+}
+
 size_t player_ui_nk_shown_titles(const PlayerUiNk *player, int *out, size_t cap) {
     size_t count;
     if (player == NULL || out == NULL) return 0u;
@@ -6104,6 +6110,9 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
         games = player->library_grid_count;
         /* While finding, the box takes TEST THIS PC's room, and the grid is the
            matches alone, without the add card. */
+        const NkAdhocStatusReport *online = player->find_open ? NULL
+            : nk_adhoc_counts_now(app->online_counts, SDL_GetTicks());
+        const unsigned online_players = online != NULL ? online->players : 0u;
         page_size = player_ui_library_page_size_at(scale.logical_w, scale.logical_h,
                                                    nk_ui_text_scale(player->ui),
                                                    player->find_open, demo_count, &columns);
@@ -6171,6 +6180,8 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
         }
         player_ui_library_page_art(player, app, count, player->library_page, page_size);
         PlayerUiLibraryModel model = view;
+        model.online_players = online_players;
+        model.online_nakagawa = online != NULL ? online->nakagawa : 0u;
         model.sort_label = player_library_sort_label(app->settings.library_sort);
         model.find_open = player->find_open;
         model.find_query = player->find_query;
@@ -6489,6 +6500,8 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                 if (model.offer_ace && !kept) player->ace_offer_unseen = index;
             }
             if (!model.offer_ace) player->ace_offer_disc[0] = '\0';
+            model.online_players = nk_adhoc_status_players(
+                nk_adhoc_counts_now(app->online_counts, SDL_GetTicks()), game->disc_id);
             /* Local play (#4085): the game this page runs hosts the room, only while the
                runtime says the room is open (#4747). */
             if (player->titles[index].package_state == PLAYER_UI_PACKAGE_RUNNING &&

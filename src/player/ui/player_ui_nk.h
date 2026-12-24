@@ -531,6 +531,11 @@ typedef struct {
        image's path that tells the two apart (player_app_image_labels), which its card shows
        in place of the disc ID; else NULL. A NULL array shows every disc ID. */
     const char *const *image_labels;
+    /* How many people play on the selected server (#5842); 0 shows no line. And how many of them
+       play on Nakagawa, shown from PLAYER_UI_NAKAGAWA_PLAYERS_MIN on, so that nobody thinks that
+       they are alone. */
+    unsigned online_players;
+    unsigned online_nakagawa;
 } PlayerUiLibraryModel;
 
 /* What a setup wizard control asks for (PLAYER_UI_ACTION_WIZARD; the op rides
@@ -1450,6 +1455,8 @@ typedef struct {
     /* Local play (#4085): while this title's running game hosts the room, the sentence that
        says so and names the address the others join; NULL otherwise. */
     const char *local_play_line;
+    /* How many people play this game on the selected server (#5842); 0 shows no line. */
+    unsigned online_players;
     /* The font note (player_app_font_note): in Authentic, the sentence that the game's text uses
        stand-in fonts, with Get fonts from my PSP and Hide; NULL hides it. */
     const char *font_note_text;
@@ -1826,6 +1833,7 @@ size_t player_ui_library_page_size_with_demos(float logical_width, float logical
 size_t player_ui_library_page_size_at(float logical_width, float logical_height,
                                       float text_scale, bool finding, size_t demo_count,
                                       size_t *columns_out);
+#define PLAYER_UI_NAKAGAWA_PLAYERS_MIN 10u
 /* How many titles are demos (PlayerUiTitle.is_demo). */
 size_t player_ui_library_demo_count(const PlayerUiTitle *titles, size_t count);
 /* The grid of the user's games, as the model orders it: how many it holds, the
@@ -2282,6 +2290,8 @@ bool player_ui_nk_update_question_open(const PlayerUiNk *player);
 bool player_ui_nk_at_library_root(const PlayerUiNk *player);
 /* True when the latest frame drew About and its route is still current. */
 bool player_ui_nk_about_open(const PlayerUiNk *player);
+/* The launcher shows the library or a game's page, which have the player count (#5842). */
+bool player_ui_nk_player_counts_open(const PlayerUiNk *player);
 /* The most titles one frame shows: a library page's cards and its demos. */
 #define PLAYER_UI_SHOWN_TITLES_MAX 256u
 /* The library indices of the titles the last frame showed (the cards of the

@@ -1418,6 +1418,9 @@ struct PlayerApp {
     bool online_play_list_live;     /* the downloaded list, not the shipped copy */
     bool online_play_list_downloadable; /* this build has a transport for it (main.c, at start) */
     bool online_play_list_busy;     /* a download is running */
+    /* What the server said of how many people play (main.c, #5842); NULL while Online play is
+       off or its card did not say so. */
+    const NkAdhocCountBoard *online_counts;
     /* The console ID the page shows (main.c reads it on opening the page), and the last
        New console ID's result. */
     char online_play_console_id[24];
@@ -3999,7 +4002,8 @@ void player_app_set_developer_mode(PlayerApp *app, bool on);
    Online play off at once and, while a game runs, ends its connection (SR_ADHOC_OFF_FILE). */
 void player_app_set_online_play(PlayerApp *app, bool on);
 /* The version of what the Online play card says is sent. It goes up when the card names something
-   new, and an answer to an older card no longer counts. 2: Nakagawa's mark on the name (#5842). */
+   new, and an answer to an older card no longer counts. 2: Nakagawa's mark on the name
+   and the player count (#5842). */
 #define PLAYER_ONLINE_PLAY_CARD 2
 /* Opens the card for the server in use when the answer on file is to an older card. True once,
    then false, in later sessions too; false when there is nothing new to ask. */
@@ -4016,6 +4020,9 @@ void player_app_online_play_not_now(PlayerApp *app);
 bool player_app_set_online_play_port_offset(PlayerApp *app, const char *text);
 /* Whether the settings let a game launched now connect: on, with consent for the server. */
 bool player_app_online_play_consented(const PlayerSettings *settings);
+/* Whether the server may be asked how many people play (#5842): Online play is on, and this build
+   can ask. */
+bool player_app_online_counts_allowed(const PlayerApp *app);
 /* Local play (#4085, Experimental): a home network's devices play together, one hosting the
    room (src/core/nk_adhoc_lan_host.h) and the others joining it by its address. Its consent
    card (VIEW_ONLINE_PLAY_CARD with local_play_card set) is the only way to turn it on and names
