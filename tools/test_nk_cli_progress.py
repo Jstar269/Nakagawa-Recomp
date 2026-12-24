@@ -1140,6 +1140,7 @@ class NkCliProgressTests(unittest.TestCase):
                     "--game-elf", str(elf), "--output-dir", str(output), *argv_extra,
                 ])
             self.assertFalse(output.exists())
+        self.probed_environ = probes.call_args.args[0] if probes.called else {}
         return status, stderr.getvalue(), probes.called, later.called, refusal
 
     def test_the_planner_refuses_a_linux_build_without_the_development_files_by_name(self) -> None:
@@ -1461,8 +1462,56 @@ class NkCliProgressTests(unittest.TestCase):
                 patch.object(title_codegen_plan.os, "environ", planner_environ), \
                 patch.object(nk_doctor_checks, "linux_build_library_gaps",
                              return_value=None) as gaps:
-            title_codegen_plan._refuse_missing_build_libraries("host", "gmake")
-        gaps.assert_called_once_with(planner_environ, make_command="gmake")
+            title_codegen_plan._refuse_missing_build_libraries("host", "gmake", "/nk/python3.14")
+        # With the Python the build hands Make: a Linux system may have no `python` command.
+        gaps.assert_called_once_with({**planner_environ, "PYTHON": "/nk/python3.14"},
+                                     make_command="gmake")
+
+    def test_the_planner_checks_the_libraries_with_its_own_python(self) -> None:
+        self._planner_library_check(["--check-build-libraries", "--python-command", "/nk/python3.14"])
+        self.assertEqual(self.probed_environ["PYTHON"], "/nk/python3.14")
+
+    @unittest.skipUnless(sys.platform.startswith("linux"),
+                         "LINUX_ONLY: the Vulkan probe runs the Linux build's own Make and compiler")
+    def test_the_real_library_check_needs_no_python_command(self) -> None:
+        """Ubuntu 24.04 has no `python` command. Make runs its tools with $(PYTHON), so without
+        the planner's Python every new game build was refused."""
+        import shutil
+        import title_codegen_plan
+
+        with self._loader_stand_in() as environ:
+            commands = Path(environ["VULKAN_SDK"]) / "commands"
+            commands.mkdir()
+            for folder in environ["PATH"].split(os.pathsep):
+                for tool in Path(folder).glob("*"):
+                    if tool.name not in ("python", "python3") and not (commands / tool.name).is_symlink():
+                        (commands / tool.name).symlink_to(tool)
+            environ["PATH"] = str(commands)
+            self.assertIsNone(shutil.which("python", path=environ["PATH"]))
+            with patch.dict(os.environ, environ, clear=True), \
+                    patch.object(nk_doctor_checks, "linux_sdl3_gap", return_value=None):
+                title_codegen_plan._refuse_missing_build_libraries("host", None, sys.executable)
+
+    @contextlib.contextmanager
+    def _loader_stand_in(self):
+        """An environment whose VULKAN_SDK holds a stand-in header and loader library."""
+        import shutil
+
+        compiler = os.environ.get("CC") or "gcc"
+        if shutil.which("make") is None or shutil.which(compiler) is None:
+            self.skipTest("TOOLCHAIN_MISSING: the Vulkan probe needs make and a C compiler")
+        with tempfile.TemporaryDirectory(prefix="nk_cli_vulkan_test_") as tmpdir:
+            sdk = Path(tmpdir)
+            (sdk / "lib").mkdir()
+            (sdk / "include" / "vulkan").mkdir(parents=True)
+            (sdk / "include" / "vulkan" / "vulkan.h").write_text("/* scratch */\n", encoding="ascii")
+            subprocess.run([compiler, "-shared", "-fPIC", "-x", "c", "-", "-o",
+                            str(sdk / "lib" / "libvulkan_nk_4053.so")],
+                           input="void *vkGetInstanceProcAddr(void *i, const char *n) "
+                                 "{ (void)i; (void)n; return 0; }\n", text=True, check=True)
+            environ = {name: value for name, value in os.environ.items()
+                       if name not in {"PYTHON", "LDFLAGS", "CFLAGS"}}
+            yield {**environ, "VULKAN_SDK": str(sdk), "LIBS": "-lvulkan_nk_4053 -lm"}
 
     @unittest.skipUnless(sys.platform.startswith("linux"),
                          "LINUX_ONLY: the Vulkan probe runs the Linux build's own Make and compiler")
