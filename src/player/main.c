@@ -324,6 +324,7 @@ typedef struct {
     bool font;
     bool ok;
     bool line_shown;  /* its progress line is on the page */
+    bool waited;      /* fonts that waited for another copy: no page's end cancels them */
     PlayerView origin;
     WizardStep wizard_step;
     unsigned flow_serial;
@@ -582,10 +583,22 @@ static void content_import_pick_disc(PlayerApp *app, const char *path) {
 }
 
 static void content_import_start_next(PlayerApp *app) {
-    if (!s_next_disc.path || s_content_import) return;
+    if (!s_next_disc.path) return;
+    const bool setup = s_next_disc.view == VIEW_SETUP_WIZARD;
+    if (s_content_import) {
+        /* Behind a font import, which has its line on its own page only. */
+        if (s_content_import->font &&
+            (setup ? player_app_content_flow_current(app, s_next_disc.view, s_next_disc.step,
+                                                     s_next_disc.flow_serial)
+                   : player_view_is_library(app->active_view))) {
+            player_app_content_import_progress(app, false, -1);
+        }
+        return;
+    }
     const PlayerImportPlace place = player_app_content_import_place(
         app, s_next_disc.view, s_next_disc.step, s_next_disc.flow_serial);
     if (place == PLAYER_IMPORT_WAITS) return;
+    player_app_content_import_line_end(app, false, setup, place == PLAYER_IMPORT_LEFT);
     char *path = s_next_disc.path;
     s_next_disc.path = NULL;
     if (place == PLAYER_IMPORT_OPENS) {
@@ -597,14 +610,15 @@ static void content_import_start_next(PlayerApp *app) {
 }
 
 /* The copy goes on while the player opens other pages (#5923). Only leaving the setup, or the page
-   of a font import, ends it, and that page then says so. */
+   of a font import, ends it, and that page then says so. Fonts that waited for a disc's copy were
+   promised on the fonts page and may start on any other, so they go on to their end. */
 static void content_import_poll(PlayerApp *app) {
     PlayerContentImport *job = s_content_import;
     if (!job) return;
     const bool current = player_app_content_flow_current(app, job->origin, job->wizard_step,
                                                          job->flow_serial);
     const bool setup = job->origin == VIEW_SETUP_WIZARD;
-    const bool left = !current && (job->font || setup);
+    const bool left = !current && (job->font ? !job->waited : setup);
     if (left) SDL_SetAtomicInt(&job->cancelled, 1);
     const bool cancelled = content_import_cancelled(job);
     const bool done = SDL_GetAtomicInt(&job->state) == CONTENT_IMPORT_DONE;
@@ -612,7 +626,7 @@ static void content_import_poll(PlayerApp *app) {
     if (done || (cancelled && !s_next_disc.path)) {
         if (job->line_shown) player_app_content_import_line_end(app, job->font, setup, left);
         job->line_shown = false;
-    } else if (current || (!left && player_view_is_library(app->active_view))) {
+    } else if (current || (!left && (job->font || player_view_is_library(app->active_view)))) {
         player_app_content_import_progress(app, job->font,
                                            cancelled ? -1 : SDL_GetAtomicInt(&job->percent));
         job->line_shown = true;
@@ -659,6 +673,8 @@ static void content_import_show_ready(PlayerApp *app, bool picker_open) {
  * path, including encoded URIs longer than any local pathname. */
 static void *s_disc_pick;
 static void *s_font_pick;
+/* The font pick had to wait for another copy; the main thread's own (#5923). */
+static bool s_font_pick_waited;
 static char s_pick_allocation_failed;
 
 /* The disc picker's reply with the number of the request it answers (player_app_pick_begin),
@@ -835,13 +851,16 @@ static void on_font_files_dialog_callback(void *userdata, const char *const *fil
 
 static void player_take_font_pick(PlayerApp *app) {
     if (s_content_import) {
-        if (!s_content_import->font && SDL_GetAtomicPointer(&s_font_pick)) {
-            player_app_note_fonts_wait(app);
+        if (SDL_GetAtomicPointer(&s_font_pick)) {
+            s_font_pick_waited = true;
+            if (!s_content_import->font) player_app_note_fonts_wait(app);
         }
         return;
     }
     void *taken = SDL_SetAtomicPointer(&s_font_pick, NULL);
     if (!taken) return;
+    const bool waited = s_font_pick_waited;
+    s_font_pick_waited = false;
     if (taken == &s_pick_allocation_failed) {
         content_import_refused(app, true, "Out of memory retaining the picked fonts.");
         return;
@@ -850,6 +869,7 @@ static void player_take_font_pick(PlayerApp *app) {
     char folder[NK_MAX_PATH];
     if (player_stage_is_content_uri(pick->paths[0])) {
         content_import_start(app, NULL, pick);
+        if (s_content_import) s_content_import->waited = waited;
         return;
     } else if (player_path_parent_folder(pick->paths[0], folder, sizeof(folder))) {
         player_ui_test_report_pick_taken("fonts");
@@ -1178,10 +1198,25 @@ static void android_file_start(PlayerApp *app, const char *uri) {
     player_app_android_file_begin(app);
 }
 
+/* Leaving the page now would lose a pick (#5923): a copy ends with it, or the disc picker's answer
+   counts for it only. */
+static bool content_import_needs_page(const PlayerApp *app) {
+    const PlayerContentImport *job = s_content_import ? s_content_import : s_import_ready;
+    if (s_disc_picker_open) return true;
+    if (job && !job->waited && (job->font || job->origin == VIEW_SETUP_WIZARD) &&
+        player_app_content_flow_current(app, job->origin, job->wizard_step, job->flow_serial)) {
+        return true;
+    }
+    return s_next_disc.path && s_next_disc.view == VIEW_SETUP_WIZARD &&
+           player_app_content_flow_current(app, s_next_disc.view, s_next_disc.step,
+                                           s_next_disc.flow_serial);
+}
+
 /* Its card opens on whatever page the player is by then (#5923), once it hides no other card or
-   question. */
+   question and ends no other import. */
 static void android_file_show_failure(PlayerApp *app) {
-    if (!s_android_file_failure[0] || !player_app_card_may_open(app)) return;
+    if (!s_android_file_failure[0] || content_import_needs_page(app) ||
+        !player_app_failure_may_open(app)) return;
     android_file_refused(app, s_android_file_failure);
     s_android_file_failure[0] = '\0';
 }

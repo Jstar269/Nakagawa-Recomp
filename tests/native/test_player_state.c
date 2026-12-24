@@ -29977,6 +29977,23 @@ static void test_disc_copy_line_and_place(void) {
     assert(PLACE() == PLAYER_IMPORT_WAITS);
     app->wizard.is_extracting = false;
 #undef PLACE
+    /* A disc's card gives way to a disc chosen from it, but not to the card about an exported file,
+       which also waits while a copied disc is not added yet, on whatever page of the setup. */
+    const PlayerView cards[] = {VIEW_SUPPORTED_TITLE, VIEW_EXPERIMENTAL_TITLE, VIEW_UNSUPPORTED_TITLE};
+    assert(player_app_failure_may_open(app));
+    for (size_t i = 0; i < sizeof(cards) / sizeof(cards[0]); ++i) {
+        player_app_set_view(app, cards[i]);
+        assert(player_app_content_import_place(app, cards[i], WIZARD_STEP_WELCOME,
+                                               app->content_flow_serial) == PLAYER_IMPORT_OPENS);
+        assert(!player_app_failure_may_open(app));
+    }
+    player_app_set_view(app, VIEW_SETTINGS);
+    assert(player_app_failure_may_open(app));
+    app->active_view = VIEW_SETUP_WIZARD;
+    app->pending_content_import = (PlayerStageImportLease *)app; /* only asked whether there is one */
+    assert(!player_app_failure_may_open(app));
+    app->pending_content_import = NULL;
+    assert(player_app_failure_may_open(app));
     /* One the setup asked for ends with that step. */
     app->active_view = VIEW_SETUP_WIZARD;
     app->wizard.step = WIZARD_STEP_SELECT_GAME;

@@ -220,6 +220,8 @@ typedef struct UiTestPickCall {
 /* The picker on screen, from player_ui_test_open_picker until the script answers it. */
 static UiTestPickCall s_ui_test_open_picker;
 static bool s_ui_test_open_picker_is_disc;
+/* CONTENT_RELEASE=<document>: the one to release, or empty for the hold on all of them. */
+static char s_ui_test_release[64];
 static SDL_AtomicInt s_ui_test_cheat_db_background;
 static SDL_ThreadID s_ui_test_main_thread;
 /* ENHANCEMENT_ARRIVES=<disc ID>: the title whose declaration appears, and whether it has
@@ -674,8 +676,12 @@ int player_ui_test_next_event(const char *script, size_t *cursor,
         event->user.code = PLAYER_UI_TEST_ACTION_PICK_FILE;
         return 1;
     }
-    if (strcmp(token, "CONTENT_RELEASE") == 0) {
-        /* The slow document provider answers from here on (NK_UI_TEST_CONTENT_HOLD). */
+    if (strcmp(token, "CONTENT_RELEASE") == 0 || strncmp(token, "CONTENT_RELEASE=", 16) == 0) {
+        /* The slow document provider answers from here on (NK_UI_TEST_CONTENT_HOLD), or with
+           =<document> that one does (its .hold file in NK_UI_TEST_CONTENT_DIR). */
+        const char *document = token[15] ? token + 16 : "";
+        if ((token[15] && !*document) || strlen(document) >= sizeof(s_ui_test_release)) return -1;
+        snprintf(s_ui_test_release, sizeof(s_ui_test_release), "%s", document);
         event->type = SDL_EVENT_USER;
         event->user.code = PLAYER_UI_TEST_ACTION_CONTENT_RELEASE;
         return 1;
@@ -2356,6 +2362,12 @@ void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *win
         } else if (scripted_event.type == SDL_EVENT_USER &&
                    scripted_event.user.code == PLAYER_UI_TEST_ACTION_CONTENT_RELEASE) {
             const char *hold = getenv("NK_UI_TEST_CONTENT_HOLD");
+            const char *dir = getenv("NK_UI_TEST_CONTENT_DIR");
+            char path[NK_MAX_PATH];
+            if (s_ui_test_release[0]) {
+                (void)snprintf(path, sizeof(path), "%s/%s.hold", dir ? dir : "", s_ui_test_release);
+                hold = path;
+            }
             printf("[PLAYER_UI_TEST] content_release ok=%d\n", hold && nk_remove_utf8(hold) == 0);
         } else if (scripted_event.type == SDL_EVENT_USER &&
                    scripted_event.user.code == PLAYER_UI_TEST_ACTION_CLIPBOARD) {

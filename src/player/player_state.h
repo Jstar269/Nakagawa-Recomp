@@ -3428,9 +3428,13 @@ void player_app_content_import_progress(PlayerApp *app, bool font, int percent);
 /* The copy ended, however it did: the line above goes (in_setup: it stood on the setup's disc
    step). left: the player left the page it belonged to, which then says that it was canceled. */
 void player_app_content_import_line_end(PlayerApp *app, bool font, bool in_setup, bool left);
-/* A card may open by itself over what the player sees: no other card, question, sign-in or running
-   setup would be lost under it. */
+/* The card of a disc picked here may open by itself over what the player sees: no question, sign-in,
+   running setup or other card would be lost under it. A disc's own card gives way to it: Choose
+   another disc asks from there. */
 bool player_app_card_may_open(const PlayerApp *app);
+/* So may a card about something else (an exported file that can't be added), which must not hide a
+   disc's card either, nor drop a copied disc that is not added yet: Esc on it goes to the library. */
+bool player_app_failure_may_open(const PlayerApp *app);
 /* A picked disc whose copy ended, or that waits for one to end, for the page it was picked on
    (view, step and content_flow_serial then) (#5923). */
 typedef enum {

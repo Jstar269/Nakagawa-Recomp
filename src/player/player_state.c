@@ -15685,6 +15685,13 @@ bool player_app_card_may_open(const PlayerApp *app) {
     }
 }
 
+bool player_app_failure_may_open(const PlayerApp *app) {
+    return player_app_card_may_open(app) && !app->pending_content_import &&
+           app->active_view != VIEW_SUPPORTED_TITLE &&
+           app->active_view != VIEW_EXPERIMENTAL_TITLE &&
+           app->active_view != VIEW_UNSUPPORTED_TITLE;
+}
+
 unsigned player_app_pick_begin(PlayerApp *app, PlayerPickKind kind, unsigned nav_serial) {
     if (!app || (unsigned)kind >= (unsigned)PLAYER_PICK_KIND_COUNT) return 0u;
     if (++app->pick_serial == 0u) ++app->pick_serial;
