@@ -195,8 +195,10 @@ the innermost first, each to show what the one inside it shows of the control. A
 it, such as its card (`nk_ui_focus_shows`): focus moved to it then shows the whole element where it fits, else the
 control and as much of the element above it as fits. What lies above a page's first
 control takes no focus, so a move or Tab to that control shows the page's top with it when both fit, and Up from there,
-whether it leaves the page or finds nothing, scrolls the page to its top (#5337). A click shows the control alone, so
-it stays under the pointer. A move is judged on the layout
+whether it leaves the page or finds nothing, scrolls the page to its top (#5337). A click never moves a page whose
+control is whole in view, though the ring around it is cut (`nk_ui_focus_press`), and a layout that moves the control
+after it, as a card that appears above does, is followed so the control stays under the pointer (#4833); a control the
+edge cuts is shown alone. A move is judged on the layout
 before it, and a page that describes its focused control changes height with the focus, so the two layouts after a
 focus change bring the focused control into view again where they put it (`NK_UI_FOCUS_REVEAL_FRAMES`). Later, a
 page can still change shape under the focused control on its own (a card appears above it, or a library refresh

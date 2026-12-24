@@ -1111,13 +1111,48 @@ static int test_press_leaves_the_context(void) {
         CHECK(!nk_ui_focus_take_scroll(g, &r), "a press on a button in view scrolls nothing");
         context_frame(g, true);
     }
-    /* The page grows by 220 px above the button, which the last frame showed whole. */
+    /* The page grows by 220 px above the button, which the last frame showed whole: the page
+       scrolls by as much, so the button is where the pointer is (#4833). */
     g_context_page.card_top += 220.0f;
     g_context_page.card_bottom += 220.0f;
     g_context_page.button_top += 220.0f;
     context_frame(g, true);
-    CHECK(nk_ui_focus_take_scroll(g, &r) && r.scroller == 300u && r.scroll_y == 480.0f,
-          "a button that was in view under a hidden card top is followed");
+    CHECK(nk_ui_focus_take_scroll(g, &r) && r.scroller == 300u && r.scroll_y == 620.0f,
+          "a pressed button that was in view stays where it was on screen");
+    nk_ui_focus_graph_destroy(g);
+    return 1;
+}
+
+/* #4833: Back at the foot of a page, whole in view with its ring past the edge. A press, and
+   the release that follows, scroll nothing; a key that brings focus there shows the ring. A
+   button the edge cuts is brought into view by a press as before. */
+static int test_press_at_the_foot_moves_nothing(void) {
+    NkUiFocusGraph *g = nk_ui_focus_graph_create();
+    NkUiFocusScrollRequest r;
+    int frame;
+    CHECK(g != NULL, "create graph");
+    nk_ui_focus_set_reveal_margin(g, 6.0f);
+    g_context_page = k_context_page;
+    g_context_page.button_top = 160.0f; /* to 200, the page's edge */
+    context_frame(g, false);
+    for (int press = 0; press < 2; ++press) {
+        CHECK(nk_ui_focus_press(g, 502u) && nk_ui_focus_current(g) == 502u, "press Back");
+        for (frame = 0; frame < 3; ++frame) {
+            CHECK(!nk_ui_focus_take_scroll(g, &r), "a press on a control whole in view moves nothing");
+            context_frame(g, false);
+        }
+    }
+    CHECK(nk_ui_focus_set(g, 502u) && !nk_ui_focus_take_scroll(g, &r),
+          "nor does the page setting the focus where the press put it");
+    CHECK(nk_ui_focus_cycle(g, true) == 501u && nk_ui_focus_take_scroll(g, &r) &&
+              r.scroll_y == 406.0f,
+          "a key's move shows the control with its ring");
+    g_context_page.button_top = 170.0f;
+    context_frame(g, false);
+    while (nk_ui_focus_take_scroll(g, &r)) {
+    }
+    CHECK(nk_ui_focus_press(g, 502u) && nk_ui_focus_take_scroll(g, &r) && r.scroll_y == 416.0f,
+          "a press on a control the edge cuts still brings it into view");
     nk_ui_focus_graph_destroy(g);
     return 1;
 }
@@ -2969,6 +3004,7 @@ int main(int argc, char **argv) {
         !test_pointer_only_and_named_neighbours() || !test_named_beside() ||
         !test_ragged_row() || !test_scroll_into_view() || !test_scroll_into_view_shows_the_ring() ||
         !test_focus_shows_its_context() || !test_press_leaves_the_context() ||
+        !test_press_at_the_foot_moves_nothing() ||
         !test_place_follows_the_layout() || !test_place_follows_a_moved_focus() ||
         !test_nested_scrollers() || !test_scroller_showing_no_control() ||
         !test_move_to_the_first_control_shows_the_top() ||
