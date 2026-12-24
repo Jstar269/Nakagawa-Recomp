@@ -4046,6 +4046,14 @@ class AndroidTitleLibraryTests(unittest.TestCase):
                                      "boundary=unsupported-interpreter-form issue=308\n"),
                          ["WAIT", "WAIT", "STOP"])
 
+    def test_a_title_is_never_covered_by_the_launcher_at_startup(self) -> None:
+        """A SEMANTIC_BOUNDARY line before the first frame can be an error the game handles, so
+        onCreate leaves the watcher off; the tests around this one keep its own rules."""
+        source = (ANDROID / "app/src/main/java/io/github/jstar269/nakagawa/TitleActivity.java").read_text(
+            encoding="utf-8")
+        code = re.sub(r"/\*.*?\*/|//[^\n]*", "", source, flags=re.S)
+        self.assertEqual(re.findall(r"[^\n]*\bwatchStartup\(", code), ["    private void watchStartup("])
+
     def test_startup_stop_handoff_rechecks_recovery(self) -> None:
         for sequence, requests in (("live", "1"), ("focus", "0"), ("queued", "0")):
             with self.subTest(sequence=sequence):
