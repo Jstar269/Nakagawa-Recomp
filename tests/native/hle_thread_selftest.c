@@ -63286,6 +63286,52 @@ static uint32_t wb_tlspl_create(const char *nm, uint32_t partition, uint32_t att
     return selftest_tlspl_create(nm ? TLSPL_NAMEBUF : 0u, partition, attr, block_size, count, options);
 }
 
+/* pspautotests tests/threads/tls/get.expected "Objects" at 49ed32cd5890d3817d18d253fa7ea95b7faa8279
+ * (recorded on a PSP), one cell per row: a thread holding a block of each of two pools. */
+static void test_tls_addr_by_slot_number(void) {
+    extern void sr_hle_test_partition_reset(void);
+    reset_fixture();
+    sr_hle_test_partition_reset();
+    sr_hle_init();
+    TCB *ta = fixture_thread(0x33b1u, TH_RUNNING, 32);
+    TCB *tb = fixture_thread(0x33b2u, TH_READY, 32);
+    if (!ta || !tb) { expect(0, "tls/get.expected: the fixture creates two threads"); return; }
+    s_cur = (int)(ta - s_tcb);
+    const uint32_t tls1 = wb_tlspl_create("tls1", 2u, 0u, 0x10u, 8u, 0xdeadbeefu);
+    const uint32_t tls2 = wb_tlspl_create("tls2", 2u, 0u, 0x10u, 8u, 0xdeadbeefu);
+    expect(selftest_tlspl_get_addr(0u) == 0u && selftest_tlspl_get_addr(0xfu) == 0u,
+           "tls: a slot number gives a thread that holds no block none (allocate.expected \"Zero\")");
+    const uint32_t a1 = selftest_tlspl_get_addr(tls1), a2 = selftest_tlspl_get_addr(tls2);
+    expect(a1 != 0u && a2 - a1 == 0x100u && selftest_tlspl_get_addr(tls1) == a1,
+           "tls/get.expected \"Normal\", \"Twice\", \"Second\": +0000, +0000, +0100");
+    const struct { uint32_t id, want; } cells[] = {
+        {0u, a1}, {1u, a1}, {0xffffffffu, 0u}, {0xfu, a2}, {0x10u, 0u}, {0x17u, 0u}, {0x18u, 0u},
+        {0xdeadbeefu, 0u},
+    };
+    for (size_t i = 0; i < sizeof cells / sizeof cells[0]; i++) {
+        char msg[160];
+        const uint32_t got = selftest_tlspl_get_addr(cells[i].id);
+        snprintf(msg, sizeof msg, "tls/get.expected id 0x%x: want 0x%08x, got 0x%08x", cells[i].id,
+                 cells[i].want, got);
+        expect(got == cells[i].want, msg);
+    }
+    MEM_W32(TLSPL_INFO, 60u);
+    expect(selftest_tlspl_refer(tls1, TLSPL_INFO) == 0u && MEM_R32(TLSPL_INFO + 52u) == 7u &&
+               selftest_tlspl_refer(1u, TLSPL_INFO) == 0x800201d0u,
+           "tls/get.expected: the calls by slot number take no block, and the status call knows no such id");
+    s_cur = (int)(tb - s_tcb);
+    expect(selftest_tlspl_get_addr(0u) == 0u && selftest_tlspl_get_addr(0xfu) == 0u,
+           "tls: a slot number never gives one thread another thread's block");
+    s_cur = (int)(ta - s_tcb);
+    expect(selftest_tlspl_simple(tls1, NID_TLSPL_FREE) == 0u &&
+               selftest_tlspl_simple(tls1, NID_TLSPL_DELETE) == 0u &&
+               selftest_tlspl_get_addr(tls1) == 0u && selftest_tlspl_get_addr(0u) == 0u &&
+               selftest_tlspl_get_addr(0xfu) == a2,
+           "tls/get.expected \"Deleted\": NULL for the deleted pool, by id and by slot number");
+    (void)selftest_tlspl_simple(tls2, NID_TLSPL_FREE);
+    (void)selftest_tlspl_simple(tls2, NID_TLSPL_DELETE);
+}
+
 static void test_wb_tlspl_vpl_cells(void) {
     extern void sr_hle_test_partition_reset(void);
     reset_fixture();
@@ -85809,6 +85855,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_vpl_block_count_bounded_by_pool_size();
     test_tlspl_lifecycle_and_thread_isolation();
     test_wb_tlspl_vpl_cells();
+    test_tls_addr_by_slot_number();
     test_tlspl_highmem_pool();
     test_psp_measured_safe_scalar_tls_20261117();
     test_vpl_blocking_waits();
