@@ -612,6 +612,8 @@ _SAVE_TREE_PROBE = r"""
         }
     }
 
+    static File inbox;
+
     static final class Provider implements SaveTree.Source {
         final String mode;
         final SaveTree owner;
@@ -639,6 +641,8 @@ _SAVE_TREE_PROBE = r"""
             }
         }
         public SaveTree.OpenFile open(String id) throws IOException {
+            // The copy's folder goes before the file is made, so it cannot be created.
+            if (mode.equals("storage")) for (File work : inbox.listFiles()) SaveTree.remove(work);
             if (id.equals("a")) return new SaveTree.OpenFile(new java.io.ByteArrayInputStream(new byte[]{1, 2}), 2);
             if (id.equals("b") || id.equals("e")) {
                 return new SaveTree.OpenFile(new java.io.ByteArrayInputStream(new byte[0]), 0);
@@ -684,6 +688,7 @@ _SAVE_TREE_PROBE = r"""
             case "missing": return "param-sfo";
             case "invalid": return "file-name";
             case "depth": case "count": case "bytes": return "too-large";
+            case "storage": return "storage";
             case "short": case "long": case "descriptor": case "conflict": case "changed": return "changed";
             default: return "read";
         }
@@ -693,6 +698,10 @@ _SAVE_TREE_PROBE = r"""
         // The log keeps why, never a picked document's address or folders.
         assert NakagawaHost.reason(new IOException("Missing PARAM.SFO")).equals("IOException: Missing PARAM.SFO");
         assert NakagawaHost.reason(new IOException()).equals("IOException");
+        // A java.nio error names its path before its reason: only the reason is kept.
+        assert NakagawaHost.reason(new FileSystemException("/data/Jane Doe", null, "No space left on device"))
+                .equals("FileSystemException: No space left on device");
+        assert NakagawaHost.reason(new FileSystemException("/data/Jane Doe")).equals("FileSystemException");
         for (String address : new String[]{"content://docs/tree/primary%3AJane%20Doe", "primary:Jane Doe/save",
                                            "/storage/emulated/0/Jane Doe", "Jane%20Doe"}) {
             String logged = NakagawaHost.reason(new IOException("Missing file for " + address + " at x"));
@@ -709,10 +718,10 @@ _SAVE_TREE_PROBE = r"""
                 throw new AssertionError("Provider marked a partial document");
             } catch (IOException expected) {}
         }
-        File inbox = new File(args[0], "owned");
+        inbox = new File(args[0], "owned");
         for (String mode : new String[]{"root", "missing", "listing", "duplicate", "invalid", "cycle",
                                        "short", "long", "denied", "close", "depth", "count", "bytes",
-                                       "descriptor", "conflict", "changed", "cancel", "late", "ok"}) {
+                                       "descriptor", "conflict", "changed", "storage", "cancel", "late", "ok"}) {
             SaveTree tree = new SaveTree(mode.equals("depth") ? 1 : 2, mode.equals("count") ? 3
                                          : mode.matches("duplicate|invalid|cycle") ? 5 : 4,
                                          mode.equals("bytes") ? 4 : mode.equals("ok") ? 5 : 6);
@@ -738,6 +747,8 @@ _SAVE_TREE_PROBE = r"""
                 String logged = Log.lines.get(Log.lines.size() - 1);
                 assert logged.startsWith("SAVE_NOT_COPIED check=" + check(mode) + " ") : logged;
                 assert !logged.contains("Jane") && !logged.contains("content:") : logged;
+                assert !mode.equals("storage")
+                        || logged.endsWith("Refused: Cannot write the copy: NoSuchFileException") : logged;
             }
             assert tree.cancel() == null : mode;
             assert !inbox.exists() || inbox.list().length == 0 : mode;
@@ -1546,6 +1557,10 @@ class AndroidAppContractTests(unittest.TestCase):
         version = re.search(r"VULKAN_1_1 = (0x[0-9a-f]+);", host)
         assert version is not None
         self.assertIn(f'android.hardware.vulkan.version" android:version="{version.group(1)}"', manifest)
+        # "1" for a device that has it: the other way round tells every good device it can't run games.
+        self.assertRegex(_java_method(host, "    static String vulkanAnswer(Context context)"),
+                         r"return context\.getPackageManager\(\)\.hasSystemFeature\(\s*"
+                         r"PackageManager\.FEATURE_VULKAN_HARDWARE_VERSION, VULKAN_1_1\) \? \"1\" : \"0\";")
         name = "NK_ANDROID_VULKAN_1_1"
         self.assertLess(launcher.index(f'NakagawaHost.setenv("{name}", NakagawaHost.vulkanAnswer(this));'),
                         launcher.index("super.onCreate(savedInstanceState);"))
@@ -1582,7 +1597,8 @@ class AndroidAppContractTests(unittest.TestCase):
         assert address is not None
         stub = ("    static final class NakagawaHost {\n    static final String TAG = \"test\";\n" + address.group(0)
                 + _java_method(host, "    static String reason(Throwable failure)") + "\n    }\n")
-        imports += ["import java.util.regex.Matcher;", "import java.util.regex.Pattern;"]
+        imports += ["import java.nio.file.FileSystemException;", "import java.util.regex.Matcher;",
+                    "import java.util.regex.Pattern;"]
         probe = "\n".join(imports) + "\nclass SaveProbe {\n" + worker + entry + pool + stub + _SAVE_TREE_PROBE
         with tempfile.TemporaryDirectory(prefix="save-tree-") as directory:
             source = Path(directory) / "SaveProbe.java"

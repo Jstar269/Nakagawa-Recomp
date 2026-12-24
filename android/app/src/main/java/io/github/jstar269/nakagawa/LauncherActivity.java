@@ -39,6 +39,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
 import java.nio.file.StandardOpenOption;
 import java.security.MessageDigest;
@@ -245,7 +246,7 @@ public class LauncherActivity extends SDLActivity {
         }
 
         private static Refused storage(IOException e) {
-            Refused refused = new Refused("storage", "Cannot write the copy: " + e.getMessage());
+            Refused refused = new Refused("storage", "Cannot write the copy: " + NakagawaHost.reason(e));
             refused.initCause(e);
             return refused;
         }
@@ -271,6 +272,16 @@ public class LauncherActivity extends SDLActivity {
             });
         }
 
+        private static OutputStream create(File file) throws IOException {
+            try {
+                return Files.newOutputStream(file.toPath(), StandardOpenOption.CREATE_NEW);
+            } catch (FileAlreadyExistsException e) {
+                throw e;   // the provider listed one name twice, not a storage failure
+            } catch (IOException e) {
+                throw storage(e);
+            }
+        }
+
         private void copyFile(Source source, Entry entry, File file) throws IOException {
             if (entry.size > remainingBytes) throw new Refused("too-large", "Save too large");
             MessageDigest digest;
@@ -281,7 +292,7 @@ public class LauncherActivity extends SDLActivity {
             }
             long count = 0;
             try (OpenFile in = source.open(entry.id);
-                 OutputStream out = Files.newOutputStream(file.toPath(), StandardOpenOption.CREATE_NEW)) {
+                 OutputStream out = create(file)) {
                 if (in == null) throw new IOException("Cannot open document");
                 if (in.length >= 0 && entry.size >= 0 && in.length != entry.size) {
                     throw new Refused("changed", "Document length changed");

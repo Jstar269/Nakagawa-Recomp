@@ -34,6 +34,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.RandomAccessFile;
 import java.nio.channels.FileChannel;
+import java.nio.file.FileSystemException;
 import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.List;
@@ -266,11 +267,13 @@ final class NakagawaHost {
     /**
      * Why something failed, for the log (#4872): the exception's kind and its message, cut before
      * the first address or path. A document provider's message can name the picked document, whose
-     * address and folders can hold a person's name.
+     * address and folders can hold a person's name. A FileSystemException's message starts with its
+     * path, so its reason is taken alone.
      */
     static String reason(Throwable failure) {
         String kind = failure.getClass().getSimpleName();
-        String message = failure.getMessage();
+        String message = failure instanceof FileSystemException
+                ? ((FileSystemException) failure).getReason() : failure.getMessage();
         if (message == null) return kind;
         Matcher address = ADDRESS.matcher(message);
         return kind + ": " + (address.find()
