@@ -2459,6 +2459,21 @@ void sr_hle_test_data_set_archive_walk_hook(void (*hook)(const wchar_t *dir)) {
 }
 #endif
 
+/* A "." part names the folder it stands in, as the disc reader takes it (iso_resolve). */
+static void data_key_drop_dots(char *key) {
+    char *out = key;
+    for (const char *part = key; *part;) {
+        const size_t length = strcspn(part, "/");
+        const size_t step = length + (part[length] == '/');
+        if (length != 1u || part[0] != '.') {
+            memmove(out, part, step);
+            out += step;
+        }
+        part += step;
+    }
+    *out = '\0';
+}
+
 char *data_normalize_guest_key(const char *guest_path, int *wanted_variant) {
     if (!guest_path || !wanted_variant) return NULL;
     /* Strip device prefix the same way iso_lookup does. */
@@ -2517,6 +2532,7 @@ char *data_normalize_guest_key(const char *guest_path, int *wanted_variant) {
     /* A Shift-JIS pair keeps its trail byte, so 0x83 0x41 and 0x83 0x61 are two keys
      * (audit 2026-11-17 F-27cbd9cd). */
     sr_vfs_fold_guest_key(key);
+    data_key_drop_dots(key);
     free(localized);
     return key;
 }

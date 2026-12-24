@@ -32137,13 +32137,14 @@ static void test_folder_calls_agree_between_places(void) {
            "sceIoGetstat finds a folder that only an archive has, as sceIoDread lists it");
     static const char *const spellings[] = {
         FOLDER_DATA "/loose/inner/", FOLDER_DATA "/menu/nested/", "disc0:/psp_game/usrdir/DATA/Loose",
-        "DISC0:/PSP_GAME/USRDIR/DATA/MENU/NESTED", "disc0:/PSP_GAME/USRDIR/", "disc0:/PSP_GAME/USRDIR"
+        "DISC0:/PSP_GAME/USRDIR/DATA/MENU/NESTED", "disc0:/PSP_GAME/USRDIR/", "disc0:/PSP_GAME/USRDIR",
+        FOLDER_DATA "/loose/./inner", FOLDER_DATA "/menu/./nested/."
     };
     for (size_t i = 0; i < sizeof(spellings) / sizeof(spellings[0]); i++)
         expect(ms_cell_path_call(MS_CELL_GETSTAT, spellings[i], 0u) == 0u &&
                    MEM_R32(MS_CELL_STAT) == 0x1124u &&
                    hle_archive_route_dopen_result(spellings[i]) == 0u,
-               "a slash at the end and capital letters name the same folder in stat and listing");
+               "a slash at the end, a . part and capital letters name the same folder in stat and listing");
     expect(folder_test_dread("disc0:/PSP_GAME/USRDIR", "data", 0x09108000u),
            "the top folder without a slash at the end lists the unpacked files");
     expect(ms_cell_path_call(MS_CELL_GETSTAT, FOLDER_DATA "/menu/overridden.to", 0u) == 0u &&
