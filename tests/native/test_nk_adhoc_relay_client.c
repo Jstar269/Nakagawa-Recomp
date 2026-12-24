@@ -1254,6 +1254,90 @@ static void test_probe_name_lookup(void) {
     nk_relay_client_set_resolve_hook_for_test(NULL, NULL);
 }
 
+/* True from the third time it is asked. */
+static bool probe_cancel_third(void *ctx) {
+    unsigned *asked = (unsigned *)ctx;
+    return ++*asked >= 3u;
+}
+
+/* #4759: CANCEL while the probe waits, here for a slow lookup, ends it at once. */
+static void test_probe_cancelled_while_waiting(void) {
+    static AsyncDnsHookCtx ctx; /* the detached lookup may outlive this call */
+    const NkAdhocRelayConfig cfg = {"slow.example.invalid", 1u, 1u, 0u};
+    unsigned asked = 0u;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.delay_ms = 1500u;
+    nk_relay_client_set_resolve_hook_for_test(async_dns_test_hook, &ctx);
+    const uint64_t began = test_now_ms();
+    CHECK(nk_relay_probe(&cfg, 10000u, probe_cancel_third, &asked) == NK_RELAY_PROBE_CANCELLED,
+          "probe: cancelled while it waits");
+    CHECK(asked == 3u, "probe: it did not go on after the cancel (asked %u times)", asked);
+    CHECK(test_now_ms() - began < 1400u, "probe: the cancel did not wait for the lookup");
+    for (uint64_t end = test_now_ms() + 5000u;
+         nk_relay_client_resolve_jobs_live_for_test() != 0u && test_now_ms() < end;) {
+        test_sleep_ms(5u);
+    }
+    CHECK(nk_relay_client_resolve_jobs_live_for_test() == 0u, "probe: the lookup freed its job");
+    nk_relay_client_set_resolve_hook_for_test(NULL, NULL);
+}
+
+/* 127.0.0.2, where the server is not, and then 127.0.0.1, where it is. */
+static bool probe_two_addresses(const char *host, uint8_t *out_ipv4, void *ctx) {
+    static const uint8_t both[8] = {127u, 0u, 0u, 2u, 127u, 0u, 0u, 1u};
+    (void)host;
+    (void)ctx;
+    memcpy(out_ipv4, both, sizeof(both));
+    return true;
+}
+
+/* #4759: a name with two addresses whose first one does not serve, as with an IPv6 address this
+ * network can't reach. The probe goes on to the second, both when the first refuses and when it
+ * never answers. For the latter a listener on the first address takes no connection and its queue
+ * is full, so Linux drops the probe's request; a system that refuses it instead, or that has no
+ * 127.0.0.2, must reach the second address just the same. */
+static void test_probe_tries_each_address(void) {
+    enum { FILLERS = 4 };
+    uint16_t lobby_port = 0u;
+    uint16_t data_port = 0u;
+    TSock lobby = t_listen_loopback(&lobby_port);
+    TSock data = t_listen_loopback(&data_port);
+    TSock fillers[FILLERS];
+    CHECK(lobby != T_INV && data != T_INV, "probe: two loopback listeners");
+    const NkAdhocRelayConfig cfg = {"two.example.invalid", lobby_port, data_port, 0u};
+    nk_relay_client_set_resolve_hook_for_test(probe_two_addresses, NULL);
+    CHECK(nk_relay_probe(&cfg, 10000u, NULL, NULL) == NK_RELAY_PROBE_OK,
+          "probe: the second address answers after the first refused");
+
+    struct sockaddr_in first;
+    memset(&first, 0, sizeof(first));
+    first.sin_family = AF_INET;
+    first.sin_addr.s_addr = htonl(INADDR_LOOPBACK + 1u);
+    first.sin_port = htons(lobby_port);
+    TSock silent = socket(AF_INET, SOCK_STREAM, 0);
+    CHECK(silent != T_INV, "probe: a socket for the silent address");
+    if (silent != T_INV && bind(silent, (struct sockaddr *)&first, sizeof(first)) == 0) {
+        CHECK(listen(silent, 0) == 0, "probe: the silent address listens");
+    }
+    for (int i = 0; i < FILLERS; i++) {
+        fillers[i] = socket(AF_INET, SOCK_STREAM, 0);
+        if (fillers[i] == T_INV) continue;
+        t_nonblock(fillers[i]);
+        (void)connect(fillers[i], (struct sockaddr *)&first, sizeof(first));
+    }
+    test_sleep_ms(50u);
+    const uint64_t began = test_now_ms();
+    CHECK(nk_relay_probe(&cfg, 4000u, NULL, NULL) == NK_RELAY_PROBE_OK,
+          "probe: the second address answers after the first said nothing");
+    /* Its share is half of the 4 seconds; a probe that spent them all would end after them. */
+    CHECK(test_now_ms() - began < 3500u,
+          "probe: an address that never answers leaves time for the next");
+    nk_relay_client_set_resolve_hook_for_test(NULL, NULL);
+    for (int i = 0; i < FILLERS; i++) t_close(fillers[i]);
+    t_close(silent);
+    t_close(lobby);
+    t_close(data);
+}
+
 static void test_async_dns_resolve_nonblocking_and_failure(void) {
     TestServer srv;
     srv_init(&srv);
@@ -1441,6 +1525,8 @@ int main(void) {
     test_lobby_tries_each_resolved_address();
     test_probe_connects_and_sends_nothing();
     test_probe_name_lookup();
+    test_probe_cancelled_while_waiting();
+    test_probe_tries_each_address();
     test_posix_high_fd_above_fd_setsize();
     test_async_dns_resolve_nonblocking_and_failure();
     test_destroy_detaches_pending_resolve();

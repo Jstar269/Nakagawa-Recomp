@@ -8586,6 +8586,12 @@ class NativePlayerUiTests(unittest.TestCase):
                            "Cheat database": f"{answer}|CHEAT_DB_REDIRECT_REFUSED",
                            "News": f"{answer}|NEWS_REDIRECT_REFUSED",
                            "Update check": f"{answer}|UPDATE_REDIRECT_REJECTED"},
+            "http-503": {name: f"{answer}|HTTP_503"
+                         for name in ("Cover art", "Cheat database", "News", "Update check")},
+            # GitHub answers 404 while the repository has no full release: the check works.
+            "http-404": {"Cover art": f"{answer}|HTTP_404",
+                         "Cheat database": f"{answer}|HTTP_404",
+                         "News": f"{answer}|HTTP_404", "Update check": "Working|"},
         }
         kept = b"_S TEST-00002\n_C0 Kept\n"
         with self.online_check_answers() as env:

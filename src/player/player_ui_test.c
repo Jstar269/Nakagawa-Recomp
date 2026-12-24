@@ -3320,7 +3320,8 @@ static void player_update_test_close(void *context) {
    as a native transport reports it: "unreachable" (no answer), "cut" (the body ends a byte
    before its declared length), "wrong-content" (a web page in the file's place), "too-large"
    (1 GiB announced) and "other-host" (the bytes come from another address); "stall" answers
-   only after 30 seconds. An unknown name is an unreachable host, and is reported. */
+   only after 30 seconds, and "http-404" and the like answer with that HTTP error. An unknown
+   name is an unreachable host, and is reported. */
 static bool player_ui_test_file_response(const char *path, const char *url,
                                          PackageHttpResponse *out) {
     const char *failure = getenv("NK_UI_TEST_HTTP_FAILURE");
@@ -3331,6 +3332,11 @@ static bool player_ui_test_file_response(const char *path, const char *url,
     const bool other = failure && strcmp(failure, "other-host") == 0;
     if (failure && strcmp(failure, "stall") == 0) {
         SDL_Delay(30000u);
+        return false;
+    }
+    if (failure && strncmp(failure, "http-", 5) == 0) {
+        memset(out, 0, sizeof(*out));
+        out->http_status = atoi(failure + 5);
         return false;
     }
     if (failure && !cut && !wrong && !large && !other) {

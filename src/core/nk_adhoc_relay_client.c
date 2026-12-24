@@ -529,16 +529,19 @@ static bool resolve_host_addrs(const char *host, uint16_t lobby_port, uint16_t d
                                RelayAddrList *out) {
     out->count = 0u;
     if (hook_fn) {
-        uint8_t ip4[4] = {0};
-        if (!hook_fn(host, ip4, hook_ctx)) return false;
-        struct sockaddr_in sin;
-        memset(&sin, 0, sizeof(sin));
-        sin.sin_family = AF_INET;
-        memcpy(&sin.sin_addr, ip4, 4u);
-        assign_sockaddr_ports((const struct sockaddr *)&sin, (socklen_t)sizeof(sin),
-                              lobby_port, data_port, &out->lobby[0], &out->lobby_len[0],
-                              &out->data[0], &out->data_len[0]);
-        out->count = 1u;
+        static const uint8_t none[4] = {0};
+        uint8_t ip4[2][4] = {{0}};
+        if (!hook_fn(host, ip4[0], hook_ctx)) return false;
+        for (unsigned i = 0u; i < 2u && (i == 0u || memcmp(ip4[i], none, 4u) != 0); i++) {
+            struct sockaddr_in sin;
+            memset(&sin, 0, sizeof(sin));
+            sin.sin_family = AF_INET;
+            memcpy(&sin.sin_addr, ip4[i], 4u);
+            assign_sockaddr_ports((const struct sockaddr *)&sin, (socklen_t)sizeof(sin),
+                                  lobby_port, data_port, &out->lobby[i], &out->lobby_len[i],
+                                  &out->data[i], &out->data_len[i]);
+            out->count = i + 1u;
+        }
         return true;
     }
     struct addrinfo hints;

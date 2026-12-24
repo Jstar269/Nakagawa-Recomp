@@ -57,7 +57,9 @@ const char *nk_relay_probe_name(NkRelayProbe result);
 NkRelayProbe nk_relay_probe(const NkAdhocRelayConfig *cfg, uint32_t timeout_ms,
                             bool (*cancelled)(void *ctx), void *ctx);
 
-typedef bool (*NkRelayTestResolveFn)(const char *host, uint8_t out_ipv4[4], void *ctx);
+/* out_ipv4 arrives zeroed and holds two addresses, four bytes each; a second one left at 0.0.0.0
+ * is not used. */
+typedef bool (*NkRelayTestResolveFn)(const char *host, uint8_t *out_ipv4, void *ctx);
 void nk_relay_client_set_resolve_hook_for_test(NkRelayTestResolveFn fn, void *ctx);
 /* Resolver jobs not yet freed, across all clients: a destroyed client's pending lookup runs on
  * detached and frees its job itself, so a test can wait for that. */
