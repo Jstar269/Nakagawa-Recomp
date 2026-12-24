@@ -3585,6 +3585,67 @@ class ObjectCacheTests(unittest.TestCase):
                       builder)
 
 
+class SharedBuildRootTests(unittest.TestCase):
+    """The folder every package build shares the project fonts in (#5697)."""
+
+    def test_the_name_follows_what_the_fonts_are_made_from(self) -> None:
+        with tempfile.TemporaryDirectory() as scratch:
+            program, user = Path(scratch) / "program", Path(scratch) / "user"
+            for name in package_cache.SHARED_BUILD_INPUT_FILES:
+                (program / name).parent.mkdir(parents=True, exist_ok=True)
+                (program / name).write_bytes(b"first")
+            face = program / "assets" / "fonts" / "face.ttf"
+            face.parent.mkdir(parents=True)
+            face.write_bytes(b"first")
+            first = package_cache.shared_build_root(user, program)
+            self.assertEqual(first.parent, user.resolve().joinpath("cache", "build-shared"))
+            self.assertFalse(user.exists(), "naming the folder writes nothing")
+            # Another release: other bytes with an older file time, which Make can't see.
+            for path in (face, program / "tools" / "ttf2pgf.py"):
+                path.write_bytes(b"other")
+                os.utime(path, (1, 1))
+                other = package_cache.shared_build_root(user, program)
+                self.assertNotEqual(other, first)
+                path.write_bytes(b"first")
+                self.assertEqual(package_cache.shared_build_root(user, program), first)
+
+    def test_every_prerequisite_of_a_shared_font_names_the_folder(self) -> None:
+        make = shutil.which("mingw32-make") or shutil.which("make")
+        if make is None:
+            self.skipTest("NOT_RUN: needs GNU Make to read the font rules")
+        with tempfile.TemporaryDirectory(prefix="nk-font-rules-") as scratch:
+            # The rules alone: a stub Makefile, so that nothing is looked up or built.
+            stub = Path(scratch) / "stub.mk"
+            stub.write_text("BUILD_ROOT := shared\nMAKECMDGOALS := clean-preview\n"
+                            "include mk/housekeeping.mk\n", encoding="utf-8")
+            listed = subprocess.run([make, "-pnq", "-f", str(stub), "project-fonts"], cwd=ROOT,
+                                    capture_output=True, text=True, errors="replace").stdout
+        fonts = re.findall(r"(?m)^shared/project-font/\S+\.pgf: (.+)$", listed)
+        self.assertEqual(len(fonts), 18, listed[-2000:])
+        for prerequisite in {name for font in fonts for name in font.split()}:
+            self.assertTrue(
+                prerequisite in package_cache.SHARED_BUILD_INPUT_FILES
+                or any(prerequisite.startswith(f"{directory}/")
+                       for directory in package_cache.SHARED_BUILD_INPUT_DIRECTORIES),
+                f"shared_build_root does not cover {prerequisite}")
+
+    def test_the_folder_is_no_part_of_the_package_key(self) -> None:
+        manifest_path = ROOT / "assets" / "titles" / "synthetic.json"
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        identity = package_cache.build_title_input_identity(
+            manifest=manifest, executable_name="synthetic.elf", executable_sha256="a" * 64, modules=[])
+        keys = []
+        with mock.patch.object(package_cache, "compiler_identity", return_value="gcc:fixture"), \
+                mock.patch.object(package_cache, "compiler_target", return_value="fixture"):
+            for root in ({}, {"BUILD_ROOT": "/one"}, {"BUILD_ROOT": "/two"}):
+                environment = {k: v for k, v in os.environ.items() if k != "BUILD_ROOT"} | root
+                with mock.patch.dict(os.environ, environment, clear=True):
+                    keys.append(nk_cli._current_package_cache_key(
+                        manifest, manifest_path, "a" * 64, None, None, identity, target="host"))
+        self.assertEqual(keys[0], keys[1])
+        self.assertEqual(keys[1], keys[2])
+
+
 class PackageOptimizationTests(unittest.TestCase):
     """A package build compiles the runtime at -O2 and generated code at one measured level
     for every title unless the caller sets one (#1296, #1730); the key names what Make used."""

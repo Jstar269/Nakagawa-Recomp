@@ -2404,6 +2404,34 @@ _DEPENDENCY_OPTIONS = frozenset({"-M", "-MM", "-MD", "-MMD", "-MP", "-MG"})
 _DEPENDENCY_VALUE_OPTIONS = frozenset({"-MF", "-MT", "-MQ"})
 
 
+# What the shared project fonts are made from (the prerequisites of mk/housekeeping.mk's font
+# rules): these folders and files name the folder a package build shares them in.
+SHARED_BUILD_ROOT_PARTS = ("cache", "build-shared")
+SHARED_BUILD_INPUT_DIRECTORIES = ("assets/fonts", "tests/fixtures/fonts")
+SHARED_BUILD_INPUT_FILES = ("docs/cleanroom/PGF_CONVERTER_SPEC.md", "mk/housekeeping.mk",
+                            "tools/pgf_writer.py", "tools/ttf2pgf.py")
+
+
+def shared_build_root(user_data_root: Path | str, repository_root: Path | str) -> Path:
+    """Make's ``BUILD_ROOT`` for package builds: a folder in the player's data folder (#5697).
+
+    Make keeps there what every game's build shares, the project fonts and the SDL3 lookup, so
+    a build writes nothing into the program's own folder. The name is a digest of the bytes the
+    fonts are made from. Make compares file times only, and a newer release's files can be older
+    than the fonts an earlier release made, so each release with other fonts gets its own folder.
+    It is no part of the package cache key.
+    """
+    repository = Path(repository_root)
+    files = [repository / name for name in SHARED_BUILD_INPUT_FILES]
+    for directory in SHARED_BUILD_INPUT_DIRECTORIES:
+        files.extend(path for path in (repository / directory).rglob("*") if path.is_file())
+    digest = hashlib.sha256()
+    for relative, path in sorted((path.relative_to(repository).as_posix(), path) for path in files):
+        digest.update(relative.encode("utf-8") + b"\0" + sha256_file(path).encode("ascii") + b"\0")
+    root = Path(user_data_root).expanduser().resolve(strict=False)
+    return root.joinpath(*SHARED_BUILD_ROOT_PARTS, f"fonts-{digest.hexdigest()[:32]}")
+
+
 def object_cache_root(user_data_root: Path | str) -> Path:
     root = Path(user_data_root).expanduser().resolve(strict=False)
     return root.joinpath(*OBJECT_CACHE_ROOT_PARTS)

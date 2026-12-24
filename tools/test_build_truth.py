@@ -4143,6 +4143,75 @@ class StrbufSafetyTests(unittest.TestCase):
         self.assertIn("strbuf_selftest.c", makefile_text)
 
 
+class SharedBuildFileTests(unittest.TestCase):
+    """Files two builds share are put in place whole (#5697)."""
+
+    def setUp(self) -> None:
+        sys.path.insert(0, str(ROOT / "tools"))
+        import build_profile
+        self.build_profile = build_profile
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.shared = Path(temporary.name) / "shared" / "font.pgf"
+
+    def test_a_reader_never_finds_a_part_of_the_file(self) -> None:
+        self.build_profile.put_in_place(self.shared, b"old")
+        replace = os.replace
+
+        def look_then_replace(source, target):
+            self.assertEqual(self.shared.read_bytes(), b"old")
+            self.assertEqual(Path(source).read_bytes(), b"new font")
+            replace(source, target)
+
+        with mock.patch.object(self.build_profile.os, "replace", side_effect=look_then_replace) as moved:
+            self.build_profile.put_in_place(self.shared, b"new font")
+        self.assertEqual(moved.call_count, 1)
+        self.assertEqual(self.shared.read_bytes(), b"new font")
+        self.assertEqual(list(self.shared.parent.iterdir()), [self.shared])
+
+    def test_a_file_another_build_reads_is_kept_when_it_is_the_same(self) -> None:
+        """Windows refuses the rename then. Make must still see a fresh file, or it runs again."""
+        self.build_profile.put_in_place(self.shared, b"font")
+        os.utime(self.shared, (1, 1))
+        with mock.patch.object(self.build_profile.os, "replace", side_effect=PermissionError):
+            self.build_profile.put_in_place(self.shared, b"font")
+        self.assertGreater(self.shared.stat().st_mtime, 1)
+        self.assertEqual(list(self.shared.parent.iterdir()), [self.shared])
+
+    def test_a_held_file_with_other_bytes_is_tried_again_and_then_refused(self) -> None:
+        self.build_profile.put_in_place(self.shared, b"old")
+        replace = os.replace
+        with mock.patch.object(self.build_profile.time, "sleep"):
+            with mock.patch.object(self.build_profile.os, "replace",
+                                   side_effect=[PermissionError, mock.DEFAULT], wraps=replace):
+                self.build_profile.put_in_place(self.shared, b"new")
+            self.assertEqual(self.shared.read_bytes(), b"new")
+            with mock.patch.object(self.build_profile.os, "replace", side_effect=PermissionError):
+                with self.assertRaises(PermissionError):
+                    self.build_profile.put_in_place(self.shared, b"newer")
+        self.assertEqual(self.shared.read_bytes(), b"new")
+        self.assertEqual(list(self.shared.parent.iterdir()), [self.shared])
+
+    def test_the_sdl3_lookup_and_the_font_files_are_put_in_place(self) -> None:
+        import nk_doctor_checks as ndc
+        with mock.patch.object(ndc, "sdl3_make_fragment", return_value="A := 1\n"), \
+                mock.patch.object(ndc, "put_in_place") as put:
+            ndc.write_sdl3_make_fragment(str(self.shared))
+            ndc.write_build_discovery_make_fragment(str(self.shared), explicit_vulkan="sdk")
+        self.assertEqual(put.call_count, 2)
+        # Make takes a font as done once its PGF is there: the licence text and the manifest
+        # another build copies with it must be there first.
+        rules = (ROOT / "mk" / "housekeeping.mk").read_text(encoding="utf-8").splitlines()
+        converters = [index for index, line in enumerate(rules) if "tools/ttf2pgf.py \"$" in line]
+        self.assertEqual(len(converters), 3)
+        for index in converters:
+            self.assertIn("put_in_place('$(PROJECT_FONT_GENERATED_DIR_PY)/", rules[index - 1])
+            self.assertIn("-OFL.txt'", rules[index - 1])
+        converter = (ROOT / "tools" / "ttf2pgf.py").read_text(encoding="utf-8")
+        self.assertLess(converter.index("put_in_place(args.manifest, manifest)"),
+                        converter.index("put_in_place(args.output, conversion.image)"))
+
+
 class Sdl3MakeFragmentTests(unittest.TestCase):
     """The Makefile reads SDL3 and Vulkan variables from one discovery pass."""
 

@@ -201,6 +201,56 @@ class AceDeclarationSnapshotTests(unittest.TestCase):
             self.assertFalse(snapshots[0].exists())
             self.assertEqual(guest_map.read_bytes(), b"fixture = 0x08804040;\n")
 
+    def test_make_gets_the_shared_build_root_under_a_name_it_can_take(self) -> None:
+        """#5697: the folder nk_cli names reaches Make, a space or another letter above it or not."""
+        class StopAtMake(Exception):
+            pass
+
+        manifest_path = ROOT / "assets" / "titles" / "synthetic.json"
+        manifest = title_manifest.load_manifest(manifest_path)
+        run = subprocess.run
+        plain = _make_safe_temp_dir("nk-shared-")
+        self.addCleanup(shutil.rmtree, plain)
+        with tempfile.TemporaryDirectory() as directory:
+            elf = Path(directory) / "fixture.elf"
+            elf.write_bytes(b"synthetic executable")
+            for number, (given, expected) in enumerate((
+                (str(plain / "data" / "fonts-1"), (plain / "data" / "fonts-1").as_posix()),
+                (str(plain / "José's data" / "fonts-1"), (plain / "safe" / "fonts-1").as_posix()),
+                ("build/scratch", "build/scratch"),
+                (None, None),
+            )):
+                seen: list[str | None] = []
+
+                def inspect_make(command, seen=seen, **kwargs):
+                    if "pipeline" not in command:
+                        return run(command, **kwargs)
+                    seen.append(kwargs["env"].get("BUILD_ROOT"))
+                    raise StopAtMake
+
+                environment = {"CC": "gcc", "NK_BUILD_ROOT": str(plain / "safe"),
+                               "PATH": os.environ.get("PATH", "")}
+                if given is not None:
+                    environment["BUILD_ROOT"] = given
+                with (
+                    self.subTest(given=given),
+                    mock.patch.dict(os.environ, environment, clear=True),
+                    mock.patch.object(title_codegen_plan, "_make_input_images",
+                                      return_value=([], {}, [], [])),
+                    mock.patch.object(title_codegen_plan, "_version_identity",
+                                      return_value=("tool", "tool 1")),
+                    mock.patch.object(title_codegen_plan.shutil, "which", return_value="tool"),
+                    mock.patch.object(title_codegen_plan, "_cache_key_for_build",
+                                      return_value=({}, {}, {})),
+                    mock.patch.object(title_codegen_plan.subprocess, "run", side_effect=inspect_make),
+                ):
+                    with self.assertRaises(StopAtMake):
+                        title_codegen_plan.build_package(
+                            manifest, manifest_path=manifest_path, game_elf=elf,
+                            output_dir=plain / f"out-{number}", game_name="synthetic", aot_stage=True,
+                        )
+                    self.assertEqual(seen, [expected])
+
     def test_ignored_adjacent_maps_are_not_read_or_copied(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
