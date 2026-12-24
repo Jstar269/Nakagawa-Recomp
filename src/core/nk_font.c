@@ -1428,22 +1428,36 @@ void nk_font_test_on_manifest_read(void (*hook)(void *), void *ctx) {
 }
 #endif
 
+/* A file that is there, but whose bytes cannot be read now: another program may hold it. */
+static bool font_file_unreadable(const char *path) {
+    char byte;
+    if (nk_platform_path_missing(path) || nk_platform_dir_exists(path)) return false;
+    FILE *f = nk_fopen_utf8(path, "rb");
+    if (!f) return true;
+    bool failed = fread(&byte, 1u, 1u, f) != 1u && ferror(f);
+    fclose(f);
+    return failed;
+}
+
 /* An earlier import may have stopped between naming an entry's next bytes and dropping them. Keep
- * the ones its file holds. An entry whose file is neither, or cannot be read, stays as it is. */
-static void font_settle_entry(const char *cache_dir, const char *name, uint64_t *size,
+ * the ones its file holds. An entry whose file is neither, or cannot be read, stays as it is.
+ * False when the file cannot be read now, so either of the two may be its own: an import must not
+ * put another font's bytes in the place of one of them. */
+static bool font_settle_entry(const char *cache_dir, const char *name, uint64_t *size,
                               char sha256[65], FontNext *next) {
     char path[NK_MAX_PATH * 2];
     NkFontInspection inspection;
-    if (next->size == 0u) return;
+    if (next->size == 0u) return true;
     font_join(path, sizeof(path), cache_dir, name);
-    if (!nk_font_inspect_pgf(path, &inspection, NULL, 0)) return;
+    if (!nk_font_inspect_pgf(path, &inspection, NULL, 0)) return !font_file_unreadable(path);
     if (font_is_next(&inspection, next)) {
         *size = next->size;
         memcpy(sha256, next->sha256, sizeof(next->sha256));
     } else if (inspection.size != *size || strcmp(inspection.sha256, sha256) != 0) {
-        return;
+        return true;
     }
     memset(next, 0, sizeof(*next));
+    return true;
 }
 
 /* Name the bytes that are about to replace an entry's file. False when they are already its own. */
@@ -1688,12 +1702,22 @@ static bool font_import(const char *user_data_root, const char *folder, const ch
         for (int slot = 0; slot < NK_FONT_SLOT_COUNT; slot++) free(bytes_for_slot[slot]);
         goto unlock;
     }
-    for (int slot = 0; slot < NK_FONT_SLOT_COUNT; slot++)
-        font_settle_entry(cache_dir, kSlotFile[slot], &manifest.size[slot], manifest.sha256[slot],
-                          &manifest.next[slot]);
-    for (int index = 0; index < NK_FONT_LATIN_INDEX_COUNT; index++)
-        font_settle_entry(cache_dir, kLatinIndexFile[index], &manifest.latin_index_size[index],
-                          manifest.latin_index_sha256[index], &manifest.latin_index_next[index]);
+    bool settled = true;
+    for (int slot = 0; slot < NK_FONT_SLOT_COUNT; slot++) {
+        if (!font_settle_entry(cache_dir, kSlotFile[slot], &manifest.size[slot], manifest.sha256[slot],
+                               &manifest.next[slot]) && selected[slot] >= 0) settled = false;
+    }
+    for (int index = 0; index < NK_FONT_LATIN_INDEX_COUNT; index++) {
+        if (!font_settle_entry(cache_dir, kLatinIndexFile[index], &manifest.latin_index_size[index],
+                               manifest.latin_index_sha256[index], &manifest.latin_index_next[index]) &&
+            latin_selected[index] >= 0) settled = false;
+    }
+    if (!settled) {
+        font_copy_text(out_error, error_len,
+                       "one of your imported fonts couldn't be read. Nothing was changed. Try again");
+        for (int slot = 0; slot < NK_FONT_SLOT_COUNT; slot++) free(bytes_for_slot[slot]);
+        goto unlock;
+    }
 #ifdef NK_PLAYER_STATE_TEST_SEAMS
     if (s_font_manifest_read) s_font_manifest_read(s_font_manifest_read_ctx);
 #endif

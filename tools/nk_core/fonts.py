@@ -1610,6 +1610,8 @@ def _import_fonts_unlocked(
                     files[index]["imported"] = True
                     files[index]["detail"] = f"imported as Latin index {latin_index + 1}"
                 if selected or selected_latin:
+                    # The renames too, so the last manifest never outlives them.
+                    _sync_folder(cache_dir)
                     _write_manifest(cache_dir, entries)
             except OSError as exc:
                 rollback_error: OSError | None = None

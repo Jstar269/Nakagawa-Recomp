@@ -481,6 +481,42 @@ class FontProvisioningTests(unittest.TestCase):
                 self.assertNotIn('"next_', (cache / "manifest.json").read_text(encoding="utf-8"))
                 self.assertEqual(inspect_font_cache(user_data_root=user_data)[0], "OK")
 
+    def test_a_replacement_puts_its_names_on_the_disk_before_the_last_manifest(self) -> None:
+        user_data = self.temp_path / "ud"
+        import_fonts(self._folder("old", {"b.pgf": latin_pgf()}), user_data_root=user_data)
+        real_replace = os.replace
+        order: list[str] = []
+
+        def replace(source, target) -> None:
+            order.append(Path(target).name)
+            real_replace(source, target)
+
+        changed = self._folder("new", {"b.pgf": latin_strike_pgf("Nakagawa Latin New", 8 * 64)})
+        with (mock.patch.object(fonts_module.os, "replace", replace),
+              mock.patch.object(fonts_module, "_sync_folder", lambda _folder: order.append("sync"))):
+            import_fonts(changed, user_data_root=user_data)
+        self.assertEqual(order, ["manifest.json", "sync", "nkltn.pgf", "sync", "manifest.json"])
+
+    def test_half_of_an_entry_s_next_bytes_is_refused(self) -> None:
+        user_data = self.temp_path / "ud"
+        import_fonts(self._folder("old", {"b.pgf": latin_pgf(), "ltn3.pgf": latin_pgf()}), user_data_root=user_data)
+        manifest = get_font_cache_dir(user_data) / "manifest.json"
+        pair = {"next_size": 1, "next_sha256": "0" * 64}
+        for group, name in (("files", "nkltn.pgf"), ("latin_indices", "ltn3.pgf")):
+            for keys, status in ((("next_size", "next_sha256"), "OK"), (("next_size",), "INVALID"),
+                                 (("next_sha256",), "INVALID")):
+                with self.subTest(name=name, keys=keys):
+                    data = json.loads(manifest.read_text(encoding="utf-8"))
+                    for key in pair:
+                        data[group][name].pop(key, None)
+                    data[group][name].update({key: pair[key] for key in keys})
+                    manifest.write_text(json.dumps(data), encoding="utf-8")
+                    fonts_module._load_manifest_cached.cache_clear()
+                    self.assertEqual(inspect_font_cache(user_data_root=user_data)[0], status)
+            for key in pair:
+                data[group][name].pop(key, None)
+            manifest.write_text(json.dumps(data), encoding="utf-8")
+
     def test_a_failed_replacement_puts_the_old_manifest_back(self) -> None:
         user_data = self.temp_path / "ud"
         import_fonts(self._folder("old", {"a.pgf": japanese_pgf(), "b.pgf": latin_pgf()}), user_data_root=user_data)
