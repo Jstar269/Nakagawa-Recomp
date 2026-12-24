@@ -450,7 +450,7 @@ class BundleTests(unittest.TestCase):
     def test_no_file_holds_a_name_that_is_not_plain_ascii(self) -> None:
         """JSON escapes such a name, and the escaped text hid only a part of it. Every file is
         checked as written and, when it is JSON, with its strings and keys decoded."""
-        for name in ("J\u00fcrgen", "Andr\u00e9", "\u00dcrsula", "\u674e\u660e",
+        for name in ("J\u00fcrgen", "Andr\u00e9", "\u00dcrsula", "\u674e", "\u674e\u660e",
                      "\u0418\u0432\u0430\u043d", "O'Brien", "Ren\u00e9 O'Neil"):
             for home in (f"C:{BS}{USERS}{BS}{name}", f"/{HOMEDIR}/{name}", f"D:{BS}Profiles{BS}{name}"):
                 with self.subTest(name=name, home=home), tempfile.TemporaryDirectory() as temporary:

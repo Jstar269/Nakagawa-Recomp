@@ -170,12 +170,14 @@ def _path_regex(path: str) -> re.Pattern[str] | None:
 
 
 def _name_regex(name: str) -> re.Pattern[str] | None:
-    """A name of two characters or more as a whole word in any case, as Copy details masks it
-    (#5038): a single letter is left, so the words "a" and "I" stay."""
+    """A name of two UTF-8 bytes or more as a whole word in any case, as Copy details masks it
+    (#5038): a single ASCII letter is left, so the words "a" and "I" stay. The player's
+    player_dev_log_redact counts bytes too, so a name of one Chinese character is masked."""
     name = name.strip()
-    if len(name) < 2:
+    size = len(name.encode("utf-8", "surrogatepass"))
+    if size < 2:
         return None
-    if len(name) < 3:
+    if size < 3:
         return re.compile(r"(?<![A-Za-z0-9])" + re.escape(name) + r"(?![A-Za-z0-9])", re.IGNORECASE)
     return re.compile(r"(?<![A-Za-z0-9_])" + re.escape(name) + r"(?![A-Za-z0-9_])", re.IGNORECASE)
 
