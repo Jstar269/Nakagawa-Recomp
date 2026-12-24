@@ -86,7 +86,9 @@ static bool overlay_fonts_from_working_folder(void) {
 }
 
 /* The design system's eight font slots, from the first folder that has the face: the
-   player's, the runtime's own, then (a test build only) the working directory. The roots are
+   player's, the runtime's own, then (a test build only) the working directory. The Japanese
+   face, read later, keeps every folder's copy, so a copy that cannot be read then is passed
+   over for the next (#5934). The roots are
    UTF-8 (SDL's base path, the launcher's SR_UI_ROOT), so the probe reads them as UTF-8, as
    SDL_LoadFile does; a narrow fopen would read them in the ANSI code page and miss a
    non-ASCII folder. Every face falls back to Geist for Latin and to Noto Sans JP for Japanese
@@ -104,8 +106,9 @@ static bool register_fonts(NkUiTtf *ttf, const char *const *roots, size_t root_c
         bool added = false;
         size_t r;
         unreadable[0] = '\0';
-        for (r = 0; r < search_count && !added; ++r) {
+        for (r = 0; r < search_count && (!added || font == NK_UI_FONT_CJK); ++r) {
             const char *candidate = path;
+            bool taken;
             if (r == root_count) {
                 candidate = relative;
             } else if (!join(roots[r], relative, path, sizeof(path))) {
@@ -113,9 +116,10 @@ static bool register_fonts(NkUiTtf *ttf, const char *const *roots, size_t root_c
             }
             if (!nk_platform_file_exists(candidate)) continue;
             /* The Japanese face is read when a text first needs it (#4027). */
-            added = font == NK_UI_FONT_CJK ? nk_ui_ttf_add_font_deferred(ttf, font, candidate)
+            taken = font == NK_UI_FONT_CJK ? nk_ui_ttf_add_font_deferred(ttf, font, candidate)
                                            : nk_ui_ttf_add_font(ttf, font, candidate);
-            if (!added && unreadable[0] == '\0') {
+            added = added || taken;
+            if (!taken && unreadable[0] == '\0') {
                 snprintf(unreadable, sizeof(unreadable), "%s", candidate);
             }
         }

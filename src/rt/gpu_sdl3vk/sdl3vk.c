@@ -4480,7 +4480,8 @@ static int draw_hud_overlay(VkCommandBuffer cmd, PresentFrame *f, VkImage dst_im
     if (profile) {
         /* The graph ends inside the profile panel, above any slowdown notice. */
         draw_profile_hud(s_hud_ren, hud_w, PROFILE_HUD_H, game_fps, per_frame, vblank_hz);
-    } else {
+    } else if (with_hud) {
+        /* The performance HUD's own lines: a notice alone has its box to itself (#5934). */
         const float step = show_updates ? 16.0f : 20.0f;
         /* -1: no backend query registered, so the status is unknown. */
         int audio_active = s_audio_active_cb ? (s_audio_active_cb() ? 1 : 0) : -1;

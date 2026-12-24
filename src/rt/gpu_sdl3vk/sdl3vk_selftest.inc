@@ -4820,6 +4820,33 @@ static int cap_test_update_unit(void) {
     return 1;
 }
 
+/* The box last drawn holds the slowed-logic notice and nothing else (#5934): the same pixels as
+ * its background, border and words drawn here alone. */
+static int cap_test_notice_alone(unsigned rate) {
+    char words[64];
+    const SDL_FRect box = { 0, 0, HUD_W, LOGIC_NOTICE_H };
+    if (!s_hud_surf || s_hud_surf->w != HUD_W || s_hud_surf->h != LOGIC_NOTICE_H) return 0;
+    SDL_Surface *want = SDL_CreateSurface(HUD_W, LOGIC_NOTICE_H, s_hud_surf->format);
+    SDL_Renderer *ren = want ? SDL_CreateSoftwareRenderer(want) : NULL;
+    int same = ren != NULL;
+    if (ren) {
+        SDL_SetRenderDrawColor(ren, 20, 24, 32, 230);
+        SDL_RenderFillRect(ren, &box);
+        SDL_SetRenderDrawColor(ren, 70, 90, 130, 255);
+        SDL_RenderRect(ren, &box);
+        SDL_SetRenderDrawColor(ren, 255, 90, 80, 255);
+        SDL_RenderDebugText(ren, 12, 6, sdl3vk_logic_notice_text(words, sizeof(words), rate));
+        SDL_RenderPresent(ren);
+        for (int y = 0; same && y < LOGIC_NOTICE_H; y++)
+            same = memcmp((const uint8_t *)want->pixels + y * want->pitch,
+                          (const uint8_t *)s_hud_surf->pixels + y * s_hud_surf->pitch,
+                          HUD_W * 4u) == 0;
+        SDL_DestroyRenderer(ren);
+    }
+    if (want) SDL_DestroySurface(want);
+    return same;
+}
+
 /* The slowed-logic notice's route: a pass that records nothing, answers `s_test_logic_drew`, and
  * keeps what the presenter asked of it. */
 static int s_test_logic_drew, s_test_logic_asked, s_test_logic_calls;
@@ -6257,6 +6284,11 @@ static int sdl3vk_capture_selftest_body(void) {
                 fprintf(stderr, "logic notice: %s: %u box copies (want %u), last %dx%d (want %dx%d)\n",
                         cases[c].what, s_hud_last.copies - before, cases[c].copies, s_hud_last.w,
                         s_hud_last.h, HUD_W, want_h);
+                ok = 0;
+            }
+            if (cases[c].copies && !cases[c].hud && !cap_test_notice_alone(52u)) {
+                fprintf(stderr, "logic notice: %s: other text is drawn into the notice's box\n",
+                        cases[c].what);
                 ok = 0;
             }
             if (cases[c].pass && (s_test_logic_calls != calls + 1 || s_test_logic_asked != cases[c].asked ||
