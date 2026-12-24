@@ -562,8 +562,10 @@ client already speaks, so the same client serves Local play and Online play.
   down, and what still comes is read and dropped until the other end closes, for two seconds at most. A player whose
   game ends stays in the room until its data connections have ended, half a second at most; a login that brings the
   same player back waits for that. When hosting stops, all connections share one limit of a quarter of a second: PTP
-  streams that still move are relayed for the first 200 ms of it, and the rest is for the ends. The hosting game's own
-  sockets have a quarter of a second of their own before that.
+  streams that still move are relayed for the first 200 ms of it, and the rest is for the ends. An open PTP stream
+  that brings nothing for 50 ms counts as finished, so a block that takes longer than that to reach the host is lost;
+  without an open stream the host relays for 5 ms. Both times are choices, not measured on a Wi-Fi network. The hosting
+  game's own sockets have a quarter of a second of their own before that.
 - **A connect before the listener** ([#5895](https://github.com/Jstar269/nakagawa-recomp/issues/5895)). A PTP connect
   waits up to 300 ms on the host for the other game to listen, at most eight for each player, and is refused after
   that. The 300 ms are a choice: how long a PSP tries has not been measured.

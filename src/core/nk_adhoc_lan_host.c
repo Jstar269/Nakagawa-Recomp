@@ -214,9 +214,11 @@ static void host_list_ipv4(void (*fn)(uint32_t address, uint32_t mask, void *ctx
 #define LAN_HOST_STOP_MS UINT64_C(250)  /* nk_lan_host_stop, for every connection together */
 #define LAN_HOST_STOP_RELAY_MS UINT64_C(200) /* of which relaying what still arrives may take this
                                               * much; the rest is for the ends */
-#define LAN_HOST_SETTLE_MS UINT64_C(5)  /* relaying stops this long after a PTP stream last moved, and
-                                         * lasts at least as long: the hosting game's own last bytes
-                                         * may still cross loopback */
+#define LAN_HOST_SETTLE_MS UINT64_C(5)  /* relaying lasts at least this long, and as long after a PTP
+                                         * stream last moved: the hosting game's own last bytes may
+                                         * still cross loopback */
+#define LAN_HOST_SETTLE_STREAM_MS UINT64_C(50) /* the same while a PTP stream is open: another player's
+                                                * next block may still cross the network */
 #define LAN_HOST_END_READS 16u          /* reads thrown away per ending connection and pump */
 
 /* Why a connection closed or was refused: each has a stats counter and logs its first few. */
@@ -1703,6 +1705,17 @@ static bool stream_moves(const NkLanHost *h) {
     return false;
 }
 
+/* How long relaying goes on without a stream that moves. Only a room with an open PTP stream waits for
+ * the network: a stream whose sender has closed has nothing more to come. */
+static uint64_t settle_ms(const NkLanHost *h) {
+    for (unsigned i = 0u; i < NK_LAN_HOST_MAX_DATA; i++) {
+        const DataConn *d = &h->data[i];
+        if (d->state == DATA_STREAM && !d->link.closing && !d->link.drain && !d->link.eof)
+            return LAN_HOST_SETTLE_STREAM_MS;
+    }
+    return LAN_HOST_SETTLE_MS;
+}
+
 /* The end of hosting (#5894): what the players have sent is relayed, then every connection ends as
  * Ending says, within LAN_HOST_STOP_MS for all of them together. */
 static void finish_all(NkLanHost *h) {
@@ -1715,7 +1728,7 @@ static void finish_all(NkLanHost *h) {
     for (unsigned n = 0u; more && n < LAN_HOST_STOP_RELAY_MS && spent < LAN_HOST_STOP_RELAY_MS; n++) {
         nk_lan_host_pump(h);
         if (stream_moves(h)) moved = spent;
-        more = spent - moved < LAN_HOST_SETTLE_MS || h->budget_out_at >= 0;
+        more = spent - moved < settle_ms(h) || h->budget_out_at >= 0;
         for (unsigned i = 0u; i < NK_LAN_HOST_MAX_LOBBY; i++) more = more || h->players[i].leaving;
         if (more) host_sleep_1ms();
         spent = host_now_ms() - begin;

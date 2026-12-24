@@ -802,6 +802,73 @@ static void test_back_at_once(void) {
     rig_stop(&r);
 }
 
+/* As above, with two things the host meets only in one pump: the player also opened a socket, sent on it
+ * and closed it since the last pump, and the new login stands before the old one in the host's table. */
+static void test_back_with_a_short_socket(void) {
+    Rig r;
+    if (!rig_start(&r, NULL)) return;
+    Raw spare, a, b, pb, brief, again;
+    CHECK(raw_login(&r, &spare, MAC_C, "Spare", PRODUCT, 0u) && raw_login(&r, &a, MAC_A, "Again", PRODUCT, 0u) &&
+              raw_login(&r, &b, MAC_B, "Reader", PRODUCT, 0u),
+          "short socket: three log in");
+    raw_data(&r, &pb, NK_RELAY_INIT_PDP, MAC_B, 0x5000u, NULL, 0u, 0u, 0);
+    SPIN_UNTIL(&r, stats(&r).data_conns == 1u, 1000u);
+    raw_close(&spare); /* leaves the first place in the table free */
+    SPIN_UNTIL(&r, stats(&r).players == 2u, 1000u);
+    rig_spin(&r, 5u);
+
+    raw_data(&r, &brief, NK_RELAY_INIT_PDP, MAC_A, 0x5000u, NULL, 0u, 0u, 0);
+    CHECK(raw_pdp_send(&r, &brief, MAC_B, 0x5000u, "brief", 5u), "short socket: A sends on a new socket");
+    raw_close(&brief);
+    raw_close(&a);
+    raw_open(&again, nk_lan_host_lobby_port(r.h), 0u, 0);
+    uint8_t login[NK_LOBBY_LOGIN_SIZE];
+    (void)nk_lobby_login(login, MAC_A, "Again", PRODUCT);
+    CHECK(raw_send(&r, &again, login, sizeof login), "short socket: A logs in again");
+    test_sleep_ms(20u); /* all of it reaches the host before its next pump */
+    SPIN_UNTIL(&r, raw_has(&pb, NK_RELAY_PDP_HEADER_SIZE + 5u), 1000u);
+    CHECK(pb.in_len == NK_RELAY_PDP_HEADER_SIZE + 5u && memcmp(pb.in + NK_RELAY_PDP_HEADER_SIZE, "brief", 5) == 0,
+          "short socket: B gets what A sent on it (%u bytes)", (unsigned)pb.in_len);
+    rig_spin(&r, 20u);
+    CHECK(!raw_closed(&again) && stats(&r).players == 2u && stats(&r).lobby_conns == 2u &&
+              stats(&r).closed_bad_login == 0u,
+          "short socket: the new login is not taken for another player");
+    raw_close(&again);
+    raw_close(&pb);
+    raw_close(&b);
+    rig_stop(&r);
+}
+
+/* One player connects from one port to three listeners: these are three sockets, and none replaces
+ * another. */
+static void test_one_port_to_three_listeners(void) {
+    Rig r;
+    if (!rig_start(&r, NULL)) return;
+    Raw a, b, c, l[3], s[3];
+    CHECK(raw_login(&r, &a, MAC_A, "Caller", PRODUCT, 0u) && raw_login(&r, &b, MAC_B, "One", PRODUCT, 0u) &&
+              raw_login(&r, &c, MAC_C, "Two", PRODUCT, 0u),
+          "one port: three log in");
+    const uint8_t *const mac[3] = {MAC_B, MAC_B, MAC_C};
+    const uint16_t port[3] = {0x3000u, 0x3001u, 0x3000u};
+    for (unsigned i = 0u; i < 3u; i++) raw_data(&r, &l[i], NK_RELAY_INIT_PTP_LISTEN, mac[i], port[i], NULL, 0u, 0u, 0);
+    SPIN_UNTIL(&r, stats(&r).data_conns == 3u, 1000u);
+    rig_spin(&r, 5u);
+    for (unsigned i = 0u; i < 3u; i++) raw_data(&r, &s[i], NK_RELAY_INIT_PTP_CONNECT, MAC_A, 0x4001u, mac[i], port[i], 0u, 0);
+    for (unsigned i = 0u; i < 3u; i++) SPIN_UNTIL(&r, raw_has(&l[i], NK_RELAY_PTP_CONNECT_SIZE), 1000u);
+    rig_spin(&r, 20u);
+    for (unsigned i = 0u; i < 3u; i++)
+        CHECK(raw_has(&l[i], NK_RELAY_PTP_CONNECT_SIZE) && !raw_closed(&s[i]),
+              "one port: connect %u reaches its listener and stays", i);
+    for (unsigned i = 0u; i < 3u; i++) {
+        raw_close(&s[i]);
+        raw_close(&l[i]);
+    }
+    raw_close(&a);
+    raw_close(&b);
+    raw_close(&c);
+    rig_stop(&r);
+}
+
 /* The new connection of a reopened socket may stand before the old one in the host's table: what
  * waits on the old one still goes first. */
 static void test_reopened_socket_order(void) {
@@ -2689,6 +2756,17 @@ static void test_stop_lets_a_stream_finish(void) {
         const bool started = pthread_create(&th, NULL, moving_thread, &m) == 0;
 #endif
         CHECK(started, "stop with a stream: the players' thread");
+        /* The stop starts once the stream moves: a busy machine may run the thread late. */
+        const uint64_t until = test_now_ms() + 2000u;
+        bool moves = false;
+        while (started && !moves && test_now_ms() < until) {
+            nk_lan_host_pump(r.h);
+            NkLanHostWorkForTest work;
+            nk_lan_host_work_for_test(r.h, &work);
+            moves = work.frames_last_pump > 0u;
+            if (!moves) test_sleep_ms(1u);
+        }
+        CHECK(moves, "stop with a stream: it moves when the host stops");
         const uint64_t begin = test_now_ms();
         nk_lan_host_stop(r.h);
         const uint64_t took = test_now_ms() - begin;
@@ -2714,6 +2792,90 @@ static void test_stop_lets_a_stream_finish(void) {
     rig_stop(&r);
 }
 
+/* Another device's blocks that are still on their way when the host stops: two, each `gap_ms` after the
+ * last. The thread notes when the second was sent. */
+typedef struct Late {
+    Raw *snd;
+    unsigned gap_ms;
+    int sent;
+    uint64_t sent_at;
+} Late;
+
+static void late_run(Late *l) {
+    uint8_t block[NK_RELAY_PTP_DATA_HEADER_SIZE + 4u];
+    (void)nk_relay_ptp_data_header(block, 4u);
+    memcpy(block + NK_RELAY_PTP_DATA_HEADER_SIZE, "late", 4u);
+    for (unsigned i = 0u; i < 2u; i++) {
+        test_sleep_ms(l->gap_ms);
+        if (raw_send_some(l->snd, block, sizeof block) == (long)sizeof block) l->sent++;
+    }
+    l->sent_at = test_now_ms();
+}
+#ifdef _WIN32
+static DWORD WINAPI late_thread(LPVOID arg) {
+    late_run((Late *)arg);
+    return 0u;
+}
+#else
+static void *late_thread(void *arg) {
+    late_run((Late *)arg);
+    return NULL;
+}
+#endif
+
+/* Blocks that reach the host a little after the stop began are still relayed. The host waits 50 ms for
+ * them (LAN_HOST_SETTLE_STREAM_MS). Only a try whose blocks were really sent within 40 ms can tell; on a
+ * busy machine another try follows. */
+static void test_stop_waits_for_the_network(void) {
+    const size_t want = 2u * (NK_RELAY_PTP_DATA_HEADER_SIZE + 4u);
+    bool told = false;
+    for (unsigned n = 0u; n < 40u && !told; n++) {
+        Rig r;
+        if (!rig_start(&r, NULL)) return;
+        Raw a = {.fd = T_INV}, b = {.fd = T_INV}, lb = {.fd = T_INV};
+        Raw snd = {.fd = T_INV}, rcv = {.fd = T_INV};
+        const bool opened = open_stream(&r, &a, &b, &lb, &snd, &rcv, 0);
+        CHECK(opened, "stop, late blocks: the stream opens");
+        if (opened) {
+            Late l = {&snd, 12u, 0, 0u};
+            const uint64_t begin = test_now_ms();
+#ifdef _WIN32
+            HANDLE th = CreateThread(NULL, 0u, late_thread, &l, 0u, NULL);
+            const bool started = th != NULL;
+#else
+            pthread_t th;
+            const bool started = pthread_create(&th, NULL, late_thread, &l) == 0;
+#endif
+            CHECK(started, "stop, late blocks: the other device's thread");
+            nk_lan_host_stop(r.h);
+            r.h = NULL;
+            if (started) {
+#ifdef _WIN32
+                WaitForSingleObject(th, INFINITE);
+                CloseHandle(th);
+#else
+                pthread_join(th, NULL);
+#endif
+            }
+            if (started && l.sent_at - begin <= 40u) {
+                told = true;
+                const bool ended = raw_closed(&rcv);
+                CHECK(l.sent == 2 && ended && rcv.in_len == want,
+                      "stop, late blocks: B reads both, then the end (%u of %u bytes)", (unsigned)rcv.in_len,
+                      (unsigned)want);
+            }
+        }
+        raw_close(&rcv);
+        raw_close(&snd);
+        raw_close(&lb);
+        raw_close(&a);
+        raw_close(&b);
+        rig_stop(&r);
+        if (!opened) return;
+    }
+    CHECK(told, "stop, late blocks: one try sent them in time");
+}
+
 int main(void) {
 #ifdef _WIN32
     WSADATA wsa;
@@ -2730,6 +2892,8 @@ int main(void) {
     test_last_message(false, false);
     test_last_message(false, true);
     test_back_at_once();
+    test_back_with_a_short_socket();
+    test_one_port_to_three_listeners();
     test_reopened_socket_order();
     test_leaving_is_bounded();
     test_same_address();
@@ -2758,6 +2922,7 @@ int main(void) {
     test_stop_ends_everything();
     test_stop_sends_what_waits();
     test_stop_lets_a_stream_finish();
+    test_stop_waits_for_the_network();
 #ifdef _WIN32
     WSACleanup();
 #endif
