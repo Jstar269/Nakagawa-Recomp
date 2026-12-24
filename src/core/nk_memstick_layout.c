@@ -1649,7 +1649,8 @@ static NkMemstickCollisionResult unit_publish(const char *source, const uint8_t 
     } else if (!unit_matches_kind(copy, expected, kind)) {
         result = NK_MEMSTICK_COLLISION_COPY_MISMATCH;
     } else {
-        int renamed = nk_rename_noreplace_utf8(copy, target);
+        /* A virus scanner may still have a file of the new copy open. */
+        int renamed = nk_rename_wait_utf8(copy, target);
         if (renamed == 0) {
             if (!tree) (void)nk_platform_remove_empty_dir(scratch);
             bool synced = nk_platform_sync_dir(parent) && nk_platform_sync_dir(migration);
@@ -3133,7 +3134,7 @@ static bool move_promote(const NkMemstickPaths *paths, const NkMemstickSavePlan 
         LayoutText sealed = move_format_progress(hash, plan->unit_count);
         bool written = move_write_once(directory, marker, &sealed);
         free(sealed.bytes);
-        if (!written || nk_rename_noreplace_utf8(paths->staging, paths->stick) != 0 ||
+        if (!written || nk_rename_wait_utf8(paths->staging, paths->stick) != 0 ||
             !nk_platform_sync_dir(paths->saves)) {
             layout_error(err, err_size, "MIGRATION_PROMOTION_IO");
             return false;
