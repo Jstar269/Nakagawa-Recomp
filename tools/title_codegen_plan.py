@@ -1382,6 +1382,14 @@ def _disk_full(path: Path, needed_bytes: int, free_bytes: int) -> PackageRouteEr
     )
 
 
+def _require_room_for_package(build_workspace: Path, destination: Path) -> None:
+    """Refuse a finished build that does not fit beside its destination, before it is copied."""
+    needed = sum(path.stat().st_size for path in build_workspace.rglob("*") if path.is_file())
+    free = shutil.disk_usage(destination.parent).free
+    if free < needed:
+        raise _disk_full(destination.parent, needed, free)
+
+
 def _new_work_folder(output_dir: Path, data_root: Path | None, needed_bytes: int) -> Path | None:
     """A new folder to build in, with a path Make can read and room for the build (#5707).
 
@@ -1471,14 +1479,6 @@ def _resolve_make_safe_build_root(
         f"Move {'your Nakagawa data' if data_root else 'the output'} to a folder "
         f"{'without spaces in its path' if spaced else 'with a shorter path'}.",
     )
-
-
-def _require_room_for_package(build_workspace: Path, destination: Path) -> None:
-    """Refuse a finished build that does not fit beside its destination, before it is copied."""
-    needed = sum(path.stat().st_size for path in build_workspace.rglob("*") if path.is_file())
-    free = shutil.disk_usage(destination.parent).free
-    if free < needed:
-        raise _disk_full(destination.parent, needed, free)
 
 
 def _promote_package(build_workspace: Path, destination: Path) -> None:
