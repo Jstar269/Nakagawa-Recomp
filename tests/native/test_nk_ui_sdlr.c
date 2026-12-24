@@ -2419,8 +2419,8 @@ int main(void) {
     RUN(test_image_commands);
     RUN(test_ttf_measure_and_kerning);
     RUN(test_ttf_japanese_shaping);
-    RUN(test_ttf_deferred_fallback);
     RUN(test_ttf_failed_fallback_is_tried_again);
+    RUN(test_ttf_deferred_fallback);
     RUN(test_scissor_and_custom);
     RUN(test_rounded_corner_fringe);
     RUN(test_rounded_border_and_waves);
