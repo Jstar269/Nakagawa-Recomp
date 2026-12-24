@@ -11250,20 +11250,42 @@ static NkUiId list_row_hovered(const NkUi *ui, FlowCase which) {
     return 0u;
 }
 
-/* The value box or arrow of an Enhanced row that shows as pressed, or 0. */
-static NkUiId enhanced_pressed_value(const NkUi *ui) {
+/* The value box or arrow of an Enhanced row that `is` (nk_ui_pressed, nk_ui_hovered) is true
+   of, or 0. */
+static NkUiId enhanced_value_that(const NkUi *ui, bool (*is)(const NkUi *, NkUiId)) {
     for (int part = 0; part < PLAYER_PART_COUNT; ++part) {
         for (int choice = 0; choice < 8; ++choice) {
-            if (nk_ui_pressed(ui, ENHANCED_TEST_CHOICE_ID(part, choice))) {
+            if (is(ui, ENHANCED_TEST_CHOICE_ID(part, choice))) {
                 return ENHANCED_TEST_CHOICE_ID(part, choice);
             }
         }
         for (uint32_t arrow = 5u; arrow <= 6u; ++arrow) {
             const NkUiId id = nk_ui_child_id(PLAYER_UI_ID_ENHANCED_PART(part), arrow);
-            if (nk_ui_pressed(ui, id)) return id;
+            if (is(ui, id)) return id;
         }
     }
     return 0u;
+}
+
+/* Lets the pointer go where it is and draws five frames; whether the page asked for anything. */
+static bool enhanced_let_go(NkUi *ui, FlowCase which, const NkUiScale *scale, NkUiEvent *pointer,
+                            double *clock_s) {
+    bool acted = false;
+    pointer->down = false;
+    nk_ui_push_event(ui, pointer);
+    g_flow_width = scale->logical_w;
+    g_flow_height = scale->logical_h;
+    for (int frame = 0; frame < 5; ++frame) {
+        PlayerUiAction action;
+        *clock_s += 0.25;
+        nk_ui_begin(ui, *clock_s);
+        action = draw_flow_case(ui, which);
+        (void)nk_ui_end(ui);
+        if (action.kind != PLAYER_UI_ACTION_NONE) acted = true;
+    }
+    g_flow_width = 1280.0f;
+    g_flow_height = 800.0f;
+    return acted;
 }
 
 /* #5908: a pressed value of an Enhanced row hands the focus to its row. In a row the list's edge
@@ -11301,11 +11323,10 @@ static void test_enhanced_cut_value_click(void) {
         for (float offset = 3.0f; offset < state.max_offset; offset += 9.0f) {
             for (int side = 0; side < 2; ++side) {
                 for (float x = view.w * 0.5f; x < view.w; x += 28.0f) {
-                    PlayerUiAction action;
                     NkUiId value;
                     float at;
                     bool cut;
-                    bool acted = false;
+                    bool acted;
                     nk_ui_scroll_to(ui, list, offset);
                     (void)enhanced_more_frames(ui, which, &scale, 2, &clock_s);
                     (void)nk_ui_scroll_state(ui, list, &state);
@@ -11315,7 +11336,7 @@ static void test_enhanced_cut_value_click(void) {
                     pointer.down = true;
                     nk_ui_push_event(ui, &pointer);
                     (void)enhanced_more_frames(ui, which, &scale, 1, &clock_s);
-                    value = enhanced_pressed_value(ui);
+                    value = enhanced_value_that(ui, nk_ui_pressed);
                     cut = value != 0u && !(nk_ui_element_rect(ui, nk_ui_focused(ui), &rect) &&
                                            rect_inside(rect, view));
                     if (cut) {
@@ -11327,19 +11348,7 @@ static void test_enhanced_cut_value_click(void) {
                         CHECK(state.offset == at && nk_ui_pressed(ui, value), what);
                         CHECK(nk_ui_focused(ui) != value, "and its row has the focus");
                     }
-                    pointer.down = false;
-                    nk_ui_push_event(ui, &pointer);
-                    g_flow_width = scale.logical_w;
-                    g_flow_height = scale.logical_h;
-                    for (int frame = 0; frame < 5; ++frame) {
-                        clock_s += 0.25;
-                        nk_ui_begin(ui, clock_s);
-                        action = draw_flow_case(ui, which);
-                        (void)nk_ui_end(ui);
-                        if (action.kind != PLAYER_UI_ACTION_NONE) acted = true;
-                    }
-                    g_flow_width = 1280.0f;
-                    g_flow_height = 800.0f;
+                    acted = enhanced_let_go(ui, which, &scale, &pointer, &clock_s);
                     if (!cut) continue;
                     if (value >= ENHANCED_TEST_CHOICE_ID(0, 0) &&
                         value < ENHANCED_TEST_CHOICE_ID(PLAYER_PART_COUNT, 0)) {
@@ -11360,6 +11369,113 @@ static void test_enhanced_cut_value_click(void) {
         CHECK(boxes > 10, what);
         nk_ui_destroy(ui);
     }
+    CHECK(arrows > 0, "and the arrows of a row too narrow for its boxes");
+    g_flow_text_size_pct = saved_text;
+    g_enhanced_tab = saved_tab;
+}
+
+/* #5908: at rest the Enhanced list draws the row its edge cuts blank unless the row has the
+   focus. A press on a value of that row gives the value the focus for a moment: the row stays
+   drawn, so a still click on the few pixels that show sets the value too. */
+static void test_enhanced_cut_value_click_at_rest(void) {
+    static const struct { FlowCase which; int w; int h; int text; } windows[] = {
+        {FLOW_SETTINGS_ACE, 1280, 800, 100}, {FLOW_SETTINGS_ACE, 960, 540, 100},
+        {FLOW_SETTINGS_ACE_TITLE, 960, 540, 125}};
+    const int saved_text = g_flow_text_size_pct;
+    const int saved_tab = g_enhanced_tab;
+    int boxes = 0;
+    int arrows = 0;
+    g_enhanced_mode_index = -1;
+    g_enhanced_tab = PLAYER_UI_ENHANCED_GROUP_PICTURE;
+    for (size_t i = 0u; i < sizeof(windows) / sizeof(windows[0]); ++i) {
+        const FlowCase which = windows[i].which;
+        const NkUiId list = ENHANCED_TEST_LIST_ID(g_enhanced_tab);
+        NkUiViewport viewport = launcher_viewport(windows[i].w, windows[i].h, 1.0f);
+        NkUiScale scale = nk_ui_scale_for_viewport(&viewport);
+        NkUiScrollState state = {0.0f, 0.0f, 0.0f};
+        NkUiEvent pointer = {0};
+        NkUiRect view = {0.0f, 0.0f, 0.0f, 0.0f};
+        NkUiRect rect;
+        NkUi *ui = NULL;
+        double clock_s = 0.0;
+        float pitch = 0.0f;
+        char what[160];
+        g_flow_text_size_pct = windows[i].text;
+        pointer.type = NK_UI_EV_POINTER;
+        (void)flow_case_layout(which, windows[i].w, windows[i].h, &ui);
+        CHECK(ui != NULL, "create the Enhanced page");
+        if (ui == NULL) continue;
+        (void)enhanced_more_frames(ui, which, &scale, 3, &clock_s);
+        for (int part = 0; pitch == 0.0f && part < PLAYER_PART_COUNT; ++part) {
+            /* A row and the 1 px divider under it. */
+            if (nk_ui_element_rect(ui, PLAYER_UI_ID_ENHANCED_PART(part), &rect)) {
+                pitch = rect.h + 1.0f;
+            }
+        }
+        CHECK(pitch > 1.0f && nk_ui_element_rect(ui, list, &view) &&
+                  nk_ui_scroll_state(ui, list, &state) && state.max_offset > pitch,
+              "the Enhanced list scrolls by more than a row");
+        if (pitch <= 1.0f) {
+            nk_ui_destroy(ui);
+            continue;
+        }
+        const float end = state.max_offset;
+        for (int side = 0; side < 2; ++side) {
+            for (float offset = 0.0f; offset <= end; offset += pitch) {
+                const float edge = side == 0 ? view.y + 1.5f : view.y + view.h - 1.5f;
+                NkUiId row = 0u;
+                nk_ui_scroll_to(ui, list, offset);
+                (void)enhanced_more_frames(ui, which, &scale, 2, &clock_s);
+                for (int part = 0; part < PLAYER_PART_COUNT; ++part) {
+                    if (nk_ui_element_rect(ui, PLAYER_UI_ID_ENHANCED_PART(part), &rect) &&
+                        rect.y < edge && rect.y + rect.h > edge) {
+                        row = PLAYER_UI_ID_ENHANCED_PART(part);
+                    }
+                }
+                if (row == 0u) continue;
+                for (float x = view.w * 0.4f; x < view.w; x += 28.0f) {
+                    NkUiId value;
+                    bool acted;
+                    /* The row takes the focus and comes into view; then the wheel's way back. */
+                    nk_ui_focus(ui, row);
+                    (void)enhanced_more_frames(ui, which, &scale, 5, &clock_s);
+                    nk_ui_scroll_to(ui, list, offset);
+                    pointer.x = view.x + x;
+                    pointer.y = edge;
+                    pointer.down = false;
+                    nk_ui_push_event(ui, &pointer);
+                    (void)enhanced_more_frames(ui, which, &scale, 2, &clock_s);
+                    nk_ui_push_event(ui, &pointer);
+                    (void)enhanced_more_frames(ui, which, &scale, 1, &clock_s);
+                    value = enhanced_value_that(ui, nk_ui_hovered);
+                    if (value == 0u) continue;
+                    pointer.down = true;
+                    nk_ui_push_event(ui, &pointer);
+                    (void)enhanced_more_frames(ui, which, &scale, 4, &clock_s);
+                    (void)nk_ui_scroll_state(ui, list, &state);
+                    snprintf(what, sizeof(what), "%dx%d, list at rest at %.0f: a press on value "
+                             "%08X of the row its edge cuts holds it", windows[i].w, windows[i].h,
+                             (double)offset, (unsigned)value);
+                    CHECK(fabsf(state.offset - offset) < 0.5f && nk_ui_pressed(ui, value) &&
+                              nk_ui_focused(ui) == row, what);
+                    acted = enhanced_let_go(ui, which, &scale, &pointer, &clock_s);
+                    snprintf(what, sizeof(what), "%dx%d, list at rest at %.0f: a still click on "
+                             "value %08X acts, and its row then shows whole", windows[i].w,
+                             windows[i].h, (double)offset, (unsigned)value);
+                    CHECK(acted && nk_ui_focused(ui) == row &&
+                              nk_ui_element_rect(ui, row, &rect) && rect_inside(rect, view), what);
+                    if (value >= ENHANCED_TEST_CHOICE_ID(0, 0) &&
+                        value < ENHANCED_TEST_CHOICE_ID(PLAYER_PART_COUNT, 0)) {
+                        ++boxes;
+                    } else {
+                        ++arrows;
+                    }
+                }
+            }
+        }
+        nk_ui_destroy(ui);
+    }
+    CHECK(boxes > 10, "the presses reach value boxes in the rows a list at rest cuts");
     CHECK(arrows > 0, "and the arrows of a row too narrow for its boxes");
     g_flow_text_size_pct = saved_text;
     g_enhanced_tab = saved_tab;
@@ -22461,6 +22577,7 @@ int main(int argc, char **argv) {
     test_online_play_picker_cut_row_click();
     test_settings_lists_wait_for_the_release();
     test_enhanced_cut_value_click();
+    test_enhanced_cut_value_click_at_rest();
     test_online_play_port_offset_walk();
     test_online_play_own_server_shown();
     test_online_play_list_heading_gaps();

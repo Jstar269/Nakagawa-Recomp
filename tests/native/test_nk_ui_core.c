@@ -2272,6 +2272,36 @@ static int test_focus_given_under_a_press_waits(void) {
                       scroll_offset(ui) == 32.0f + NK_UI_FOCUS_RING_OUTSET, what);
             nk_ui_destroy(ui);
         }
+        /* A press that holds no control has no click to lose, and its release shows nothing: focus
+           given under it shows at once. So it is beside every control (0), and in a drag (1). */
+        for (end = 0; end < 2; ++end) {
+            NkUi *ui = nk_ui_create(&config);
+            int clicks = 0;
+            int frame;
+            CHECK(ui != NULL, "create given focus context");
+            set_test_window(ui);
+            for (frame = 0; frame < 3; ++frame) (void)glide_frame(ui, &clicks);
+            push_pointer(ui, end == 0 ? 400.0f : 50.0f, 94.0f, true);
+            (void)glide_frame(ui, &clicks);
+            if (end == 1) {
+                push_pointer(ui, 50.0f, 84.0f, true);
+                (void)glide_frame(ui, &clicks);
+            }
+            CHECK(scroll_offset(ui) == (end == 0 ? 0.0f : 10.0f) && !nk_ui_pressed(ui, 42u),
+                  "the press holds no control");
+            g_scroll_focus_first = first != 0;
+            g_scroll_focus = 43u;
+            (void)glide_frame(ui, &clicks);
+            g_scroll_focus = 0u;
+            for (frame = 0; frame < 3; ++frame) (void)glide_frame(ui, &clicks);
+            (void)snprintf(what, sizeof(what), "focus given %s the rows, under a press %s, shows "
+                           "at once (%.1f)", first ? "before" : "after",
+                           end == 0 ? "beside them" : "that became a drag",
+                           (double)scroll_offset(ui));
+            CHECK(nk_ui_focused(ui) == 43u && nk_ui_pointer_held(ui) &&
+                      scroll_offset(ui) == 76.0f + NK_UI_FOCUS_RING_OUTSET, what);
+            nk_ui_destroy(ui);
+        }
     }
     return 1;
 }
