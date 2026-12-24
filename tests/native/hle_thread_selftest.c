@@ -16539,7 +16539,7 @@ static void d3_main_fn(CpuState *cpu) {
     for (uint32_t i = 0u; i < 4u; i++) MEM_W8(ADH_ID + i, 0u);
     for (uint32_t i = 0u; i < 9u; i++) MEM_W8(ADH_ID + 4u + i, (uint8_t)product[i]);
 
-    /* 1. Lobby closes on Create: guest gets DISCONNECT event instead of hanging in flight. */
+    /* 1. Lobby closes on Create: the request ends as one nobody answered, instead of hanging in flight. */
     s_adh_events = 0u;
     s_d3_srv->drop_lobby_on_connect = 1;
     expect(net_call(ADH_NID_NET_INIT, 0x20000u, 0x20u, 0x1000u, 0x20u, 0x1000u) == 0u &&
@@ -16548,7 +16548,7 @@ static void d3_main_fn(CpuState *cpu) {
            "d3.1: Net/Adhocctl init");
     expect(adh(ADH_NID_CREATE, adh_name(0, "D3DROP1"), 0u, 0u) == 0u, "d3.1: Create returns 0");
     expect(!adh_ff_works(), "d3.1: no fast forward once a room is asked for");
-    for (int w = 0; w < 100 && s_adh_events == 0u; w++) {
+    for (int w = 0; w < 400 && s_adh_events == 0u; w++) {
 #ifdef _WIN32
         Sleep(1u);
 #else
@@ -16558,16 +16558,21 @@ static void d3_main_fn(CpuState *cpu) {
         (void)sr_syscall(cpu, NID_SCE_KERNEL_DELAY_THREAD);
     }
     snprintf(msg, sizeof(msg),
-             "d3.1: dead lobby ends Create with DISCONNECT (events=%u ev=%d err=0x%08x state=%u)",
+             "d3.1: dead lobby ends Create with the error of an unanswered request (events=%u ev=%d err=0x%08x state=%u)",
              s_adh_events, s_adh_events ? ADH_AT(0).event : -1,
              s_adh_events ? ADH_AT(0).error : 0u, adh_state());
-    expect(s_adh_events == 1u && ADH_AT(0).event == 2 &&
-           ADH_AT(0).error == 0x80410b09u && adh_state() == 0u, msg);
+    expect(s_adh_events == 1u && ADH_AT(0).event == 0 &&
+           ADH_AT(0).error == 0x80410b05u && adh_state() == 0u, msg);
     expect(adh_ff_works(), "d3.1: fast forward works again after a lobby lost before the join ended");
     const uint32_t after_dead = adh(ADH_NID_SCAN, 0u, 0u, 0u);
-    snprintf(msg, sizeof(msg), "d3.1: Scan after dead lobby returns DISCONNECTED, not BUSY (0x%08x)", after_dead);
-    expect(after_dead == 0x80410b09u, msg);
-    expect(adh_ff_works(), "d3.1: a refused Scan holds nothing");
+    /* A game that looks only at the events must get one for a request made after the loss, too. */
+    for (int w = 0; w < 400 && s_adh_events < 2u; w++) d3_step(cpu);
+    snprintf(msg, sizeof(msg), "d3.1: Scan after dead lobby returns 0 and ends with an error (0x%08x events=%u "
+             "ev=%d err=0x%08x)", after_dead, s_adh_events, s_adh_events > 1u ? ADH_AT(1).event : -1,
+             s_adh_events > 1u ? ADH_AT(1).error : 0u);
+    expect(after_dead == 0u && s_adh_events == 2u && ADH_AT(1).event == 0 && ADH_AT(1).error == 0x80410b05u &&
+           adh_state() == 0u, msg);
+    expect(adh_ff_works(), "d3.1: a Scan holds nothing");
     expect(adh(ADH_NID_TERM, 0u, 0u, 0u) == 0u &&
            net_call(ADH_NID_NET_TERM, 0u, 0u, 0u, 0u, 0u) == 0u, "d3.1: cleanup");
 
@@ -17205,8 +17210,7 @@ static bool d9_slow_resolve_hook(const char *host, uint8_t out_ipv4[4], void *ct
 }
 
 /* The failing lookup is held the same way (#2995): released at once, it can fail and be pumped
- * before Create, which then answers 0x80410b09 itself instead of queuing the request whose
- * DISCONNECT callback D8.3 checks. */
+ * before Create, and D8.3 checks a request that was queued before the failure. */
 static bool d9_fail_resolve_hook(const char *host, uint8_t out_ipv4[4], void *ctx) {
     (void)host; (void)out_ipv4; (void)ctx;
     if (d9_hold_resolve()) atomic_store(&s_d9_slow_gate, D9_SLOW_ACKNOWLEDGED);
@@ -17332,7 +17336,7 @@ static void d89_main_fn(CpuState *cpu) {
            "d9: async DNS resolved once and Create delivered the CONNECT callback");
     expect(adh(ADH_NID_TERM, 0u, 0u, 0u) == 0u, "d9: Term");
 
-    /* D8.3 + D9: failing async DNS ends lobby with DISCONNECT and logs nk_relay_client_last_error().
+    /* D8.3 + D9: failing async DNS ends the request with an error event and logs nk_relay_client_last_error().
      * The failure is held until Create has returned, so that it arrives for a queued request. */
     s_adh_events = 0u;
     atomic_store(&s_d9_slow_calls, 0u);
@@ -17355,7 +17359,7 @@ static void d89_main_fn(CpuState *cpu) {
              "(init=0x%08x handler=0x%08x create=0x%08x)",
              fail_init_rc, fail_handler_rc, fail_create_rc);
     expect(fail_init_rc == 0u && fail_handler_rc == 0u && fail_create_rc == 0u, msg);
-    for (int w = 0; fail_finished && w < 80 && s_adh_events == 0u; w++) {
+    for (int w = 0; fail_finished && w < 400 && s_adh_events == 0u; w++) {
 #ifdef _WIN32
         Sleep(2u);
 #else
@@ -17365,9 +17369,9 @@ static void d89_main_fn(CpuState *cpu) {
         (void)sr_syscall(cpu, NID_SCE_KERNEL_DELAY_THREAD);
     }
     snprintf(msg, sizeof(msg),
-             "d8.3/d9: failed DNS surfaces DISCONNECT event and clears state (events=%u ev=%d err=0x%08x)",
+             "d8.3/d9: failed DNS ends Create with an error event and clears state (events=%u ev=%d err=0x%08x)",
              s_adh_events, s_adh_events ? ADH_AT(0).event : -1, s_adh_events ? ADH_AT(0).error : 0u);
-    expect(s_adh_events == 1u && ADH_AT(0).event == 2 && ADH_AT(0).error == 0x80410b09u, msg);
+    expect(s_adh_events == 1u && ADH_AT(0).event == 0 && ADH_AT(0).error == 0x80410b05u, msg);
     nk_relay_client_set_resolve_hook_for_test(NULL, NULL);
     expect(adh(ADH_NID_TERM, 0u, 0u, 0u) == 0u &&
            net_call(ADH_NID_NET_TERM, 0u, 0u, 0u, 0u, 0u) == 0u, "d89: cleanup");
