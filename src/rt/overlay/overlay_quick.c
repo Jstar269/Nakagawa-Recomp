@@ -203,7 +203,10 @@ NkOverlayAction nk_overlay_page_settings(NkUi *ui, NkOverlayState *state,
     static const char *const pacings[NK_OVERLAY_PACING_COUNT] = {
         NK_UI_STR(OVERLAY_SETTINGS_PACING_PSP), NK_UI_STR(OVERLAY_SETTINGS_PACING_UNCAPPED)
     };
-    static const char *const render_scales[NK_OVERLAY_RENDER_SCALE_MAX] = {"1x", "2x", "3x", "4x"};
+    static const char *const render_scales[NK_OVERLAY_RENDER_SCALE_MAX] = {
+        NK_UI_STR(OVERLAY_SETTINGS_RENDER_SCALE_1X), NK_UI_STR(OVERLAY_SETTINGS_RENDER_SCALE_2X),
+        NK_UI_STR(OVERLAY_SETTINGS_RENDER_SCALE_3X), NK_UI_STR(OVERLAY_SETTINGS_RENDER_SCALE_4X)
+    };
     const NkUiTheme *theme = nk_ui_theme(ui);
     NkOverlayAction result = nk_overlay_action(NK_OVERLAY_ACT_NONE, 0);
     int scaling = model->scaling >= 0 && model->scaling < NK_OVERLAY_SCALING_COUNT
