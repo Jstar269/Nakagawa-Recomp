@@ -37,7 +37,7 @@ does not make this file stale. `--details` prints them to stdout.
 ## Summary
 
 - helpers: **583** (declared in `recomp.h`: 498)
-- reach class: emitter-reached 97, production-runtime-only 443, selftest-only 0, address-only 8, none 35
+- reach class: emitter-reached 97, production-runtime-only 446, selftest-only 0, address-only 5, none 35
 - provenance class of the home definition: declared-only 1, project_authored_attested 85, upstream_derived 497
 
 ## Helpers
@@ -110,9 +110,9 @@ does not make this file stale. `--details` prints them to stdout.
 | `gui_pad_present` | `platform/n3ds/lite_present.c`, `rt/gui.c` | yes | production-runtime-only | `platform/n3ds/lite_present.c`: project_authored_attested; `rt/gui.c`: upstream_derived |
 | `gui_pad_pulses_take` | `platform/n3ds/lite_present.c`, `rt/gui.c` | yes | production-runtime-only | `platform/n3ds/lite_present.c`: project_authored_attested; `rt/gui.c`: upstream_derived |
 | `gui_pause_busy_reason` | `platform/n3ds/lite_present.c`, `rt/gui.c` | yes | production-runtime-only | `platform/n3ds/lite_present.c`: project_authored_attested; `rt/gui.c`: upstream_derived |
-| `gui_pause_enter` | `platform/n3ds/lite_present.c`, `rt/gui.c` | yes | address-only | `platform/n3ds/lite_present.c`: project_authored_attested; `rt/gui.c`: upstream_derived |
-| `gui_pause_frame` | `platform/n3ds/lite_present.c`, `rt/gui.c` | yes | address-only | `platform/n3ds/lite_present.c`: project_authored_attested; `rt/gui.c`: upstream_derived |
-| `gui_pause_leave` | `platform/n3ds/lite_present.c`, `rt/gui.c` | yes | address-only | `platform/n3ds/lite_present.c`: project_authored_attested; `rt/gui.c`: upstream_derived |
+| `gui_pause_enter` | `platform/n3ds/lite_present.c`, `rt/gui.c` | yes | production-runtime-only | `platform/n3ds/lite_present.c`: project_authored_attested; `rt/gui.c`: upstream_derived |
+| `gui_pause_frame` | `platform/n3ds/lite_present.c`, `rt/gui.c` | yes | production-runtime-only | `platform/n3ds/lite_present.c`: project_authored_attested; `rt/gui.c`: upstream_derived |
+| `gui_pause_leave` | `platform/n3ds/lite_present.c`, `rt/gui.c` | yes | production-runtime-only | `platform/n3ds/lite_present.c`: project_authored_attested; `rt/gui.c`: upstream_derived |
 | `gui_pause_presenter` | `platform/n3ds/lite_present.c`, `rt/gui.c` | yes | production-runtime-only | `platform/n3ds/lite_present.c`: project_authored_attested; `rt/gui.c`: upstream_derived |
 | `gui_present` | `platform/n3ds/lite_present.c`, `rt/gui.c` | yes | production-runtime-only | `platform/n3ds/lite_present.c`: project_authored_attested; `rt/gui.c`: upstream_derived |
 | `gui_pump` | `platform/n3ds/lite_present.c`, `rt/gui.c` | yes | production-runtime-only | `platform/n3ds/lite_present.c`: project_authored_attested; `rt/gui.c`: upstream_derived |
@@ -197,7 +197,7 @@ does not make this file stale. `--details` prints them to stdout.
 | `sched_pause_count` | `rt/sched.c` | yes | production-runtime-only | `rt/sched.c`: upstream_derived |
 | `sched_pause_pending` | `rt/sched.c` | yes | production-runtime-only | `rt/sched.c`: upstream_derived |
 | `sched_pause_request` | `rt/gui.c`, `rt/sched.c` | yes | production-runtime-only | `rt/gui.c`: upstream_derived; `rt/sched.c`: upstream_derived |
-| `sched_pause_source` | `rt/sched.c` | yes | production-runtime-only | `rt/sched.c`: upstream_derived |
+| `sched_pause_source` | `rt/gui.c`, `rt/sched.c` | yes | production-runtime-only | `rt/gui.c`: upstream_derived; `rt/sched.c`: upstream_derived |
 | `sched_pause_total_ns` | `rt/sched.c` | yes | none | `rt/sched.c`: upstream_derived |
 | `sched_pending_interrupts` | `rt/sched.c` | yes | none | `rt/sched.c`: upstream_derived |
 | `sched_preempt` | `rt/sched.c` | yes | production-runtime-only | `rt/sched.c`: upstream_derived |
