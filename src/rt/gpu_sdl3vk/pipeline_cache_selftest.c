@@ -9,6 +9,8 @@
  *
  * usage: pipeline_cache_selftest <scratch folder>   (it creates and removes its own files there)
  */
+#define _POSIX_C_SOURCE 200809L   /* setenv under -std=c11 */
+
 #include "pipeline_cache.h"
 
 static int s_fail = 0;
