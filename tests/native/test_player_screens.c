@@ -266,14 +266,14 @@ static const PlayerUiTitle k_titles[] = {
      NK_UI_ART_SHOWCASE_SCENE, NULL, NULL, NULL, PLAYER_UI_PACKAGE_READY,
      PLAYER_UI_TIER_PLAYABLE, false, false, false, false, false, false, false, "",
      false, NULL, false, false, NULL, NULL, NULL, false, false, NULL, false, false, false, false,
-     NULL, NULL, false, false, 0ul, 0ul, false},
+     NULL, NULL, false, false, 0ul, 0ul, false, NULL},
     {"Synthetic Showcase Breakout", "TEST00008", "Needs setup", "",
      "Showcase profile-zero acceptance remains open.", "", NULL, "",
      "", "", NK_UI_EN_ADAPTER_TITLE_ACTION_BUILD_PACKAGE, "▲", 0xDBB024FFu, PLAYER_UI_PRIMARY_BUILD, true, true,
      NK_UI_ART_SHOWCASE_BREAKOUT, NULL, NULL, NULL, PLAYER_UI_PACKAGE_MISSING,
      PLAYER_UI_TIER_PLAYABLE, false, false, false, false, false, false, false, "",
      false, NULL, false, false, NULL, NULL, NULL, false, false, NULL, false, false, false, false,
-     NULL, NULL, false, false, 0ul, 0ul, false},
+     NULL, NULL, false, false, 0ul, 0ul, false, NULL},
     {"Synthetic Experimental Fixture", "TEST00006", "Experimental", "",
      "Source-owned compatibility fixture.", "", NULL, "", "", "",
      NK_UI_EN_ADAPTER_TITLE_ACTION_RETRY_PACKAGE_CHECK, "◆", 0xC29AF4FFu,
@@ -281,35 +281,35 @@ static const PlayerUiTitle k_titles[] = {
      0u, NULL, NULL, NULL, PLAYER_UI_PACKAGE_MISSING,
      PLAYER_UI_TIER_NONE, true, false, false, false, false, false, false, "",
      false, NULL, false, false, NULL, NULL, NULL, false, false, NULL, false, false, false, false,
-     NULL, NULL, false, false, 0ul, 0ul, false},
+     NULL, NULL, false, false, 0ul, 0ul, false, NULL},
     {"Synthetic Untested Fixture", "TEST00005", "Untested", "",
      "No compatibility record exists.", "", NULL, "", "", "",
      NK_UI_EN_ADAPTER_TITLE_ACTION_BUILD_PACKAGE, "?", 0x9AA4B2FFu, PLAYER_UI_PRIMARY_BUILD, true, true,
      0u, NULL, NULL, NULL, PLAYER_UI_PACKAGE_MISSING,
      PLAYER_UI_TIER_NONE, true, false, false, false, false, false, false, "",
      false, NULL, false, false, NULL, NULL, NULL, false, false, NULL, false, false, false, false,
-     NULL, NULL, false, false, 0ul, 0ul, false},
+     NULL, NULL, false, false, 0ul, 0ul, false, NULL},
     {"Synthetic Phase Five", "TEST00004", "Needs setup", "",
      NK_UI_EN_ADAPTER_COMPAT_CANNOT_RUN, "", NULL, "",
      "", "", NK_UI_EN_ADAPTER_TITLE_ACTION_BUILD_PACKAGE, "▲", 0xDBB024FFu, PLAYER_UI_PRIMARY_BUILD, true, true,
      0u, NULL, NULL, NULL, PLAYER_UI_PACKAGE_MISSING,
      PLAYER_UI_TIER_WONT_BOOT, true, false, false, false, false, false, false, "",
      false, NULL, false, false, NULL, NULL, NULL, false, false, NULL, false, false, false, false,
-     NULL, NULL, false, false, 0ul, 0ul, false},
+     NULL, NULL, false, false, 0ul, 0ul, false, NULL},
     {"Synthetic Title Two", "TEST00002", "Needs setup", "",
      "Source-owned runtime fixture.", "", NULL, "", "", "",
      NK_UI_EN_ADAPTER_TITLE_ACTION_BUILD_PACKAGE, "▲", 0xDBB024FFu, PLAYER_UI_PRIMARY_BUILD, true, true,
      0u, NULL, NULL, NULL, PLAYER_UI_PACKAGE_MISSING,
      PLAYER_UI_TIER_PERFECT, true, false, false, false, false, false, false, "",
      false, NULL, false, false, NULL, NULL, NULL, false, false, NULL, false, false, false, false,
-     NULL, NULL, false, false, 0ul, 0ul, false},
+     NULL, NULL, false, false, 0ul, 0ul, false, NULL},
     {"Synthetic Profile", "TEST00001", "Ready", "",
      "Source-owned runtime fixture.", "", NULL, "", "", "",
      "PLAY", "●", 0x2DD4BFFFu, PLAYER_UI_PRIMARY_PLAY, true, true,
      0u, NULL, NULL, NULL, PLAYER_UI_PACKAGE_READY,
      PLAYER_UI_TIER_PERFECT, true, false, false, false, false, false, false, "",
      false, NULL, false, false, NULL, NULL, NULL, false, false, NULL, false, false, false, false,
-     NULL, NULL, false, false, 0ul, 0ul, false}
+     NULL, NULL, false, false, 0ul, 0ul, false, NULL}
 };
 
 /* A library with the demos that come with Nakagawa among the user's games, in
@@ -321,28 +321,28 @@ static const PlayerUiTitle k_demo_titles[] = {
      NK_UI_ART_SHOWCASE_BREAKOUT, "Showcase demo", NULL, NULL, PLAYER_UI_PACKAGE_READY,
      PLAYER_UI_TIER_PLAYABLE, false, true, false, false, false, false, false, "",
      false, NULL, false, false, NULL, NULL, NULL, false, false, NULL, false, false, false, false,
-     NULL, NULL, false, false, 0ul, 0ul, false},
+     NULL, NULL, false, false, 0ul, 0ul, false, NULL},
     {"Synthetic Title Two", "TEST00002", "Needs setup", "",
      "Source-owned runtime fixture.", "", NULL, "", "", "",
      NK_UI_EN_ADAPTER_TITLE_ACTION_BUILD_PACKAGE, "▲", 0xDBB024FFu, PLAYER_UI_PRIMARY_BUILD, true, true,
      0u, NULL, NULL, NULL, PLAYER_UI_PACKAGE_MISSING,
      PLAYER_UI_TIER_PERFECT, true, false, false, false, false, false, false, "",
      false, NULL, false, false, NULL, NULL, NULL, false, false, NULL, false, false, false, false,
-     NULL, NULL, false, false, 0ul, 0ul, false},
+     NULL, NULL, false, false, 0ul, 0ul, false, NULL},
     {"Synthetic Scene Demo", "TEST00007", "Ready", "",
      "Shows a synthetic cube with sound.", "", NULL, "", "", "",
      "PLAY", "●", 0x2DD4BFFFu, PLAYER_UI_PRIMARY_PLAY, true, true,
      NK_UI_ART_SHOWCASE_SCENE, "Showcase demo", NULL, NULL, PLAYER_UI_PACKAGE_READY,
      PLAYER_UI_TIER_PLAYABLE, false, true, false, false, false, false, false, "",
      false, NULL, false, false, NULL, NULL, NULL, false, false, NULL, false, false, false, false,
-     NULL, NULL, false, false, 0ul, 0ul, false},
+     NULL, NULL, false, false, 0ul, 0ul, false, NULL},
     {"Synthetic Profile", "TEST00001", "Ready", "",
      "Source-owned runtime fixture.", "", NULL, "", "", "",
      "PLAY", "●", 0x2DD4BFFFu, PLAYER_UI_PRIMARY_PLAY, true, true,
      0u, NULL, NULL, NULL, PLAYER_UI_PACKAGE_READY,
      PLAYER_UI_TIER_PERFECT, true, false, false, false, false, false, false, "",
      false, NULL, false, false, NULL, NULL, NULL, false, false, NULL, false, false, false, false,
-     NULL, NULL, false, false, 0ul, 0ul, false}
+     NULL, NULL, false, false, 0ul, 0ul, false, NULL}
 };
 
 /* The demos alone: a first start with nothing added yet. */
@@ -353,14 +353,14 @@ static const PlayerUiTitle k_demo_only_titles[] = {
      NK_UI_ART_SHOWCASE_BREAKOUT, "Showcase demo", NULL, NULL, PLAYER_UI_PACKAGE_READY,
      PLAYER_UI_TIER_PLAYABLE, false, true, false, false, false, false, false, "",
      false, NULL, false, false, NULL, NULL, NULL, false, false, NULL, false, false, false, false,
-     NULL, NULL, false, false, 0ul, 0ul, false},
+     NULL, NULL, false, false, 0ul, 0ul, false, NULL},
     {"Synthetic Scene Demo", "TEST00007", "Ready", "",
      "Shows a synthetic cube with sound.", "", NULL, "", "", "",
      "PLAY", "●", 0x2DD4BFFFu, PLAYER_UI_PRIMARY_PLAY, true, true,
      NK_UI_ART_SHOWCASE_SCENE, "Showcase demo", NULL, NULL, PLAYER_UI_PACKAGE_READY,
      PLAYER_UI_TIER_PLAYABLE, false, true, false, false, false, false, false, "",
      false, NULL, false, false, NULL, NULL, NULL, false, false, NULL, false, false, false, false,
-     NULL, NULL, false, false, 0ul, 0ul, false}
+     NULL, NULL, false, false, 0ul, 0ul, false, NULL}
 };
 
 /* What-to-expect cards: a player tier with plain words, with known issues, the
@@ -1516,6 +1516,8 @@ static PlayerUiAction draw_page_case(NkUi *ui, FlowCase which) {
         fixture.status_rgba = 0xDBB024FFu;
         fixture.library_status_detail = "Built by an older Nakagawa. It still plays; rebuild "
                                         "it to use this version's fixes.";
+        fixture.older_save_detail = "Saved by the older Nakagawa on September 30, 2026. Open "
+                                    "the game's Saves page to bring it in.";
         fixture.rebuild_offered = true;
         fixture.ace_shown = true;
         fixture.ace_label = ace ? "Play mode: Ace"
@@ -19159,6 +19161,28 @@ static void test_rebuild_prompt_reminder_and_banner(void) {
         CHECK(strstr(dump, "Built by an older Nakagawa. Rebuild for the latest fixes.") != NULL,
               "the package card gives the label");
         CHECK(nk_ui_focused(ui) == PLAYER_UI_ID_TITLE_PRIMARY, "PLAY keeps the default focus");
+        CHECK(strstr(dump, "SAVE TO BRING IN") == NULL, "no older save, no hint");
+        /* #5919: a save to bring in has its own heading and sentence, one after the other, and
+           the build keeps its own. */
+        title.older_save_detail = "Saved by the older Nakagawa on December 15, 2025.";
+        for (int frame = 0; frame < 2; ++frame) {
+            nk_ui_begin(ui, 0.0);
+            (void)player_ui_screen_title(ui, &detail);
+            (void)end_frame(ui);
+        }
+        (void)dump_frame(ui, dump, sizeof(dump));
+        {
+            const char *heading = strstr(dump, "SAVE TO BRING IN");
+            const char *sentence = strstr(dump, title.older_save_detail);
+            CHECK(heading != NULL && sentence != NULL && heading < sentence,
+                  "the save's heading stands over its sentence");
+            CHECK(strstr(dump, "OLDER BUILD") != NULL &&
+                      strstr(dump, "Built by an older Nakagawa. Rebuild for the latest fixes.") !=
+                          NULL,
+                  "the build's heading and sentence stay");
+            CHECK(nk_ui_focused(ui) == PLAYER_UI_ID_TITLE_PRIMARY, "PLAY still has the focus");
+        }
+        title.older_save_detail = NULL;
         title.rebuild_offered = false;
         for (int frame = 0; frame < 2; ++frame) {
             nk_ui_begin(ui, 0.0);

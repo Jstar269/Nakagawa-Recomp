@@ -1500,10 +1500,18 @@ static void unit_free_entries(UnitEntries *entries) {
     free(entries->items);
 }
 
+/* A reading walk's latest write time so far and, for a check that can be stopped, whom it asks
+   before every entry and every block it reads. A stopped walk fails like an unreadable one. */
 typedef struct {
     NkFileWriteTime value;
     bool present;
+    const NkMemstickChangedLook *look;
 } UnitWriteTime;
+
+static bool unit_stopped(const UnitWriteTime *latest) {
+    const NkMemstickChangedLook *look = latest ? latest->look : NULL;
+    return look && look->stop && look->stop(look->context);
+}
 
 static int unit_compare_times(NkFileWriteTime a, NkFileWriteTime b) {
     if (a.seconds != b.seconds) return a.seconds < b.seconds ? -1 : 1;
@@ -1527,6 +1535,10 @@ static bool unit_file_digest(const char *path, const char *copy, uint8_t digest[
     nk_sha256_init(&hash);
     unsigned char buffer[8192];
     while (ok) {
+        if (unit_stopped(latest)) {
+            ok = false;
+            break;
+        }
         size_t count = fread(buffer, 1u, sizeof(buffer), source);
         nk_sha256_update(&hash, buffer, count);
         if (target && fwrite(buffer, 1u, count, target) != count) ok = false;
@@ -1536,8 +1548,10 @@ static bool unit_file_digest(const char *path, const char *copy, uint8_t digest[
     if (ok && latest) {
         NkFileWriteTime after;
         ok = nk_platform_file_write_time(source, &after) && !unit_compare_times(after, modified);
-        if (ok && (!latest->present || unit_compare_times(modified, latest->value) > 0))
-            *latest = (UnitWriteTime){modified, true};
+        if (ok && (!latest->present || unit_compare_times(modified, latest->value) > 0)) {
+            latest->value = modified;
+            latest->present = true;
+        }
     }
     ok = fclose(source) == 0 && ok;
     if (target) {
@@ -1560,7 +1574,7 @@ static bool unit_tree_fingerprint(const char *path, const char *copy, uint8_t di
     for (size_t i = 0; ok && i < entries.count; ++i) {
         const UnitEntry *entry = &entries.items[i];
         char source[NK_MAX_PATH], target[NK_MAX_PATH];
-        if (!layout_join(path, entry->name, source) ||
+        if (unit_stopped(latest) || !layout_join(path, entry->name, source) ||
             (copy && !layout_join(copy, entry->name, target))) {
             ok = false;
             break;
@@ -1968,6 +1982,7 @@ typedef struct {
     PlanCandidates *candidates;
     bool full;
     bool allocation_failed;
+    const NkMemstickChangedLook *look; /* a check that can be stopped, or NULL */
 } PlanWalk;
 
 static bool plan_seed_owner(const PlanWalk *walk, const char *name) {
@@ -1999,6 +2014,7 @@ static bool plan_scan_units(PlanWalk *walk, const char *folder, const char *rela
         } else {
             const char *parent = savedata ? "PSP/SAVEDATA" : game ? "PSP/GAME" : relative;
             PlanCandidate item = {0};
+            item.latest.look = walk->look;
             ok = nk_shared_text_copy(item.unit.slot, sizeof(item.unit.slot), walk->slot,
                                       NK_SHARED_TEXT_COPY_REQUIRE_FIT) &&
                  nk_shared_text_copy(item.unit.parent, sizeof(item.unit.parent), parent,
@@ -2024,7 +2040,8 @@ static bool plan_scan_units(PlanWalk *walk, const char *folder, const char *rela
 
 static bool plan_read_source(const char *saves, const NkMemstickPlanInput *input,
                              NkMemstickPlanSource *source, bool full, PlanCandidates *candidates,
-                             const NkMemstickHomebrewOwner *homebrew, size_t homebrew_count) {
+                             const NkMemstickHomebrewOwner *homebrew, size_t homebrew_count,
+                             const NkMemstickChangedLook *look) {
     char slot[NK_MAX_PATH], psp[NK_MAX_PATH], parent[NK_MAX_PATH];
     if (!layout_join(saves, source->slot, slot)) {
         source->status = NK_MEMSTICK_PLAN_SOURCE_UNREADABLE;
@@ -2039,7 +2056,7 @@ static bool plan_read_source(const char *saves, const NkMemstickPlanInput *input
     source->status = NK_MEMSTICK_PLAN_SOURCE_UNREADABLE;
     if (!unit_plain_directory(slot)) return true;
     const size_t before = candidates->count;
-    PlanWalk walk = {input, source->slot, homebrew, homebrew_count, candidates, full, false};
+    PlanWalk walk = {input, source->slot, homebrew, homebrew_count, candidates, full, false, look};
     bool readable;
     if (full) {
         readable = plan_scan_units(&walk, slot, "");
@@ -2089,7 +2106,8 @@ static bool plan_elect(PlanCandidates *candidates, NkMemstickSavePlan *out) {
 
 static bool plan_legacy_impl(const char *saves_root, const NkMemstickPlanInput *inputs,
                               size_t input_count, const NkMemstickHomebrewOwner *homebrew,
-                              size_t homebrew_count, bool full, NkMemstickSavePlan *out) {
+                              size_t homebrew_count, bool full,
+                              const NkMemstickChangedLook *look, NkMemstickSavePlan *out) {
     if (!out) return false;
     memset(out, 0, sizeof(*out));
     if (input_count > NK_MEMSTICK_LAYOUT_MAX_SOURCES || (input_count && !inputs)) return false;
@@ -2135,7 +2153,7 @@ static bool plan_legacy_impl(const char *saves_root, const NkMemstickPlanInput *
     }
     for (size_t i = 0; ok && i < input_count; ++i) {
         ok = plan_read_source(saves, &sorted[i], &out->sources[i], full, &candidates,
-                              homebrew, homebrew_count);
+                              homebrew, homebrew_count, look);
     }
     if (ok) ok = plan_elect(&candidates, out);
     free(candidates.items);
@@ -2146,13 +2164,14 @@ static bool plan_legacy_impl(const char *saves_root, const NkMemstickPlanInput *
 
 bool nk_memstick_plan_savedata(const char *saves_root, const NkMemstickPlanInput *inputs,
                                size_t input_count, NkMemstickSavePlan *out) {
-    return plan_legacy_impl(saves_root, inputs, input_count, NULL, 0u, false, out);
+    return plan_legacy_impl(saves_root, inputs, input_count, NULL, 0u, false, NULL, out);
 }
 
 bool nk_memstick_plan_legacy(const char *saves_root, const NkMemstickPlanInput *inputs,
                              size_t input_count, const NkMemstickHomebrewOwner *homebrew,
                              size_t homebrew_count, NkMemstickSavePlan *out) {
-    return plan_legacy_impl(saves_root, inputs, input_count, homebrew, homebrew_count, true, out);
+    return plan_legacy_impl(saves_root, inputs, input_count, homebrew, homebrew_count, true, NULL,
+                            out);
 }
 
 /* ---- "Start without these saves": folders the user left out of the first move ---- */
@@ -2173,7 +2192,7 @@ static LayoutText leave_record_text(const char *saves, const char *slot) {
     snprintf(mark, sizeof(mark), "unreadable");
     if (layout_join(saves, slot, path)) {
         uint8_t digest[32];
-        UnitWriteTime latest;
+        UnitWriteTime latest = {{0, 0u}, false, NULL};
         FILE *file;
         if (nk_platform_path_missing(path)) {
             snprintf(mark, sizeof(mark), "absent");
@@ -2769,7 +2788,7 @@ static bool move_rescan(const NkMemstickPaths *paths, const NkMemstickSavePlan *
     bool scanned = plan->includes_stock_discovery
         ? stock_plan_impl(paths->saves, inputs, plan->source_count, NULL, 0u, true, current)
         : plan_legacy_impl(paths->saves, inputs, plan->source_count, NULL, 0u,
-                           plan->complete_legacy_scope, current);
+                           plan->complete_legacy_scope, NULL, current);
     free(inputs);
     return scanned;
 }
@@ -3026,7 +3045,7 @@ NkMemstickCollisionResult nk_memstick_savedata_move_resume(const char *saves_roo
 static bool move_verify_store(const char *directory, const NkMemstickSavePlan *plan) {
     const NkMemstickPlanInput input = {"", NULL};
     PlanCandidates found = {0};
-    PlanWalk walk = {&input, "", NULL, 0u, &found, true, false};
+    PlanWalk walk = {&input, "", NULL, 0u, &found, true, false, NULL};
     bool ok = plan_scan_units(&walk, directory, "");
     if (ok && found.count > 1u)
         qsort(found.items, found.count, sizeof(*found.items), plan_candidate_order);
@@ -4002,10 +4021,10 @@ static NkMemstickCollisionResult changed_moved_at(const NkMemstickPaths *paths,
 
 /* The latest write of any file in the unit, or none for an empty folder. */
 static bool changed_unit_written(const NkMemstickPaths *paths, const NkMemstickPlanUnit *unit,
-                                 UnitWriteTime *latest) {
+                                 const NkMemstickChangedLook *look, UnitWriteTime *latest) {
     char path[NK_MAX_PATH];
     uint8_t digest[32];
-    *latest = (UnitWriteTime){{0, 0u}, false};
+    *latest = (UnitWriteTime){{0, 0u}, false, look};
     if (!plan_unit_source(paths, unit, path)) return false;
     return unit->kind == NK_MEMSTICK_UNIT_TREE ? unit_tree_fingerprint(path, NULL, digest, latest)
                                                : unit_file_digest(path, NULL, digest, latest);
@@ -4016,6 +4035,7 @@ static bool changed_unit_written(const NkMemstickPaths *paths, const NkMemstickP
 static NkMemstickCollisionResult changed_source(const NkMemstickPaths *paths,
                                                 const NkMemstickSource *source,
                                                 const NkMemstickSavePlan *history,
+                                                const NkMemstickChangedLook *look,
                                                 NkMemstickChangedSource *entry, bool *changed) {
     *changed = false;
     memset(entry, 0, sizeof(*entry));
@@ -4031,7 +4051,7 @@ static NkMemstickCollisionResult changed_source(const NkMemstickPaths *paths,
         return NK_MEMSTICK_COLLISION_JOURNAL_DAMAGED;
     NkMemstickSavePlan current = {0};
     const NkMemstickPlanInput input = {.slot = source->slot};
-    if (!nk_memstick_plan_savedata(paths->saves, &input, 1u, &current) ||
+    if (!plan_legacy_impl(paths->saves, &input, 1u, NULL, 0u, false, look, &current) ||
         current.sources[0].status == NK_MEMSTICK_PLAN_SOURCE_UNREADABLE) {
         nk_memstick_save_plan_free(&current);
         return NK_MEMSTICK_COLLISION_SOURCE_UNREADABLE;
@@ -4044,7 +4064,7 @@ static NkMemstickCollisionResult changed_source(const NkMemstickPaths *paths,
         if (result != NK_MEMSTICK_COLLISION_JOURNAL_MISSING) break;
         result = NK_MEMSTICK_COLLISION_COPIED;
         UnitWriteTime latest;
-        if (!changed_unit_written(paths, unit, &latest)) {
+        if (!changed_unit_written(paths, unit, look, &latest)) {
             result = NK_MEMSTICK_COLLISION_SOURCE_UNREADABLE;
             break;
         }
@@ -4073,6 +4093,14 @@ NkMemstickCollisionResult nk_memstick_find_changed_after_move(const char *saves_
                                                               NkMemstickChangedSource **out,
                                                               size_t *count,
                                                               bool *record_current) {
+    return nk_memstick_look_changed_after_move(saves_root, NULL, out, count, record_current);
+}
+
+NkMemstickCollisionResult nk_memstick_look_changed_after_move(const char *saves_root,
+                                                              const NkMemstickChangedLook *look,
+                                                              NkMemstickChangedSource **out,
+                                                              size_t *count,
+                                                              bool *record_current) {
     if (!out || !count) return NK_MEMSTICK_COLLISION_INVALID;
     *out = NULL;
     *count = 0u;
@@ -4091,6 +4119,11 @@ NkMemstickCollisionResult nk_memstick_find_changed_after_move(const char *saves_
         if (source->status != NK_MEMSTICK_SOURCE_MOVED &&
             source->status != NK_MEMSTICK_SOURCE_CHANGED_AFTER_MOVE)
             continue;
+        if (look && look->slot && !ascii_equal_ignoring_case(source->slot, look->slot)) continue;
+        if (look && look->stop && look->stop(look->context)) {
+            result = NK_MEMSTICK_COLLISION_SOURCE_UNREADABLE;
+            break;
+        }
         if (!history_read) {
             result = bring_read_history(&paths, &history);
             history_read = true;
@@ -4098,7 +4131,7 @@ NkMemstickCollisionResult nk_memstick_find_changed_after_move(const char *saves_
         }
         NkMemstickChangedSource entry;
         bool changed;
-        result = changed_source(&paths, source, &history, &entry, &changed);
+        result = changed_source(&paths, source, &history, look, &entry, &changed);
         if (result != NK_MEMSTICK_COLLISION_COPIED) break;
         if (changed != (source->status == NK_MEMSTICK_SOURCE_CHANGED_AFTER_MOVE)) current = false;
         if (!changed) continue;
@@ -4163,7 +4196,7 @@ NkMemstickLayoutResult nk_memstick_mark_changed_after_move(const char *saves_roo
 /* The unit's latest write, in Unix seconds; 0 for an empty folder. */
 static bool bring_written_seconds(const char *path, NkMemstickUnitKind kind, int64_t *seconds) {
     uint8_t digest[32];
-    UnitWriteTime latest = {{0, 0u}, false};
+    UnitWriteTime latest = {{0, 0u}, false, NULL};
     bool ok = kind == NK_MEMSTICK_UNIT_TREE ? unit_tree_fingerprint(path, NULL, digest, &latest)
                                             : unit_file_digest(path, NULL, digest, &latest);
     *seconds = ok && latest.present ? latest.value.seconds : 0;

@@ -41,9 +41,6 @@
    says how many more there were. */
 #define PLAYER_SAVE_REFUSED_MAX 4u
 
-/* The most old save folders the player keeps as changed after the move (#4585); the library
-   notice says how many more games there were. */
-#define PLAYER_OLDER_SAVES_MAX 32u
 /* The library notice names at most this many games, then how many more. */
 #define PLAYER_OLDER_SAVES_NOTICE_GAMES 3u
 
@@ -53,6 +50,13 @@ typedef struct {
     char slot[NK_MAX_DISC_ID_LEN];
     int64_t saved_at; /* Unix seconds */
 } PlayerOlderSave;
+
+/* What app->older_saves says of a game that is not in it (#5919). */
+typedef enum {
+    PLAYER_OLDER_SAVES_UNKNOWN = 0, /* not looked yet, or looking: the launcher's worker checks */
+    PLAYER_OLDER_SAVES_FAILED,      /* the check could not read a folder; a later start tries again */
+    PLAYER_OLDER_SAVES_KNOWN        /* it has no such save */
+} PlayerOlderSavesState;
 
 
 #define MAX_LIBRARY_GAMES NK_MAX_GAMES
@@ -827,9 +831,11 @@ typedef enum {
                                          library (player_app_delete_kept_homebrew) */
     PLAYER_ERROR_RETRY_WITHOUT_PACK,  /* "Play without the pack": launch subject_disc_id once with
                                          its texture pack left out; the stored choice is kept */
-    PLAYER_ERROR_RETRY_WITHOUT_SAVES  /* "Start without these saves" (#2744): launch
+    PLAYER_ERROR_RETRY_WITHOUT_SAVES, /* "Start without these saves" (#2744): launch
                                          subject_disc_id again, leaving the old save folders the
                                          card names (leave_out_saves) out of the first move */
+    PLAYER_ERROR_RETRY_PLAY           /* "Play anyway" (#5919): launch subject_disc_id, whose save
+                                         to bring in the card names */
 } PlayerErrorRetry;
 
 typedef struct {
@@ -1671,10 +1677,13 @@ struct PlayerApp {
     char cancel_notice[192];
     bool cancel_notice_visible; /* the library has shown it; leaving it clears it */
     /* The old save folders an older Nakagawa wrote to after the move (#4585), as
-     * player_app_check_older_saves last found them: the library marks those games, and
-     * older_saves_notice names them once on the library after the player starts. */
-    PlayerOlderSave older_saves[PLAYER_OLDER_SAVES_MAX];
+     * player_app_older_saves_check_finish last kept them, every one, ordered by folder name
+     * without case: the library marks those games, and older_saves_notice names them once on the
+     * library after the player starts. Freed by player_app_free_older_saves. */
+    PlayerOlderSave *older_saves;
     size_t older_save_count;
+    PlayerOlderSavesState older_saves_state;
+    bool older_saves_announced; /* the notice of this start was made, or found nothing to name */
     char older_saves_notice[768];
     bool older_saves_notice_visible; /* the library has shown it; leaving it clears it */
     /* The save folders the running launch's boot events name as refused and not recovered
@@ -2078,14 +2087,41 @@ NkMemstickCollisionResult player_app_bring_in(const PlayerApp *app, int game_ind
  * words without it. */
 void player_app_bring_in_words(const NkMemstickPlanUnit *offer, char *question,
                                size_t question_size, char *note, size_t note_size);
-/* Find the old save folders an older Nakagawa wrote to after the move (#4585) and keep them in
- * app->older_saves: player_app_init calls it with `announce`, and the Saves page again after a
- * Bring In. When the record's statuses differ from the finding and the stick's lock is
- * free, the record is updated ("changed-after-move" or "moved" again); nothing else is written,
- * and no save is moved. With `announce`, older_saves_notice names the library games among
- * them. A stick that is not ready finds none; a check that cannot read the saves keeps none
- * and says so in the output with its named code. */
+/* One look for old save folders an older Nakagawa wrote to after the move (#4585). It reads
+ * whole save folders, so it has a slow part that leaves the UI thread (#5919):
+ * player_older_saves_check_run touches only the check, only reads, takes no lock, and may run on
+ * any thread; player_app_older_saves_check_finish (UI thread) keeps the finding and frees it. A
+ * stopped check is no answer: player_older_saves_check_release drops it. */
+typedef struct {
+    char slot[NK_MAX_DISC_ID_LEN]; /* the one old folder to read, or "" for all */
+    bool (*stop)(void *context);   /* asked before each folder and block read, or NULL */
+    void *stop_context;
+    /* Results. */
+    char saves[NK_MAX_PATH]; /* "" when there is no shared stick, so no such save */
+    NkMemstickCollisionResult result;
+    bool record_current;
+    NkMemstickChangedSource *found;
+    size_t count;
+} PlayerOlderSavesCheck;
+void player_older_saves_check_run(PlayerOlderSavesCheck *check);
+/* A check of all folders replaces app->older_saves; one of a single folder changes only that
+ * folder's entry. After one of all folders, when the record's statuses differ from the finding
+ * and the stick's lock is free, the record is updated ("changed-after-move" or "moved" again);
+ * nothing else is written, and no save is moved. With `announce`, older_saves_notice names the
+ * library games among them. A stick that is not ready has none; a check that could not read the
+ * saves says so in the output with its named code, and the games are not called free of one. */
+void player_app_older_saves_check_finish(PlayerApp *app, PlayerOlderSavesCheck *check,
+                                         bool announce);
+void player_older_saves_check_release(PlayerOlderSavesCheck *check);
+/* The check of all folders in one call, on this thread. */
 void player_app_check_older_saves(PlayerApp *app, bool announce);
+/* After a Bring In: the game's own entry is read again now, and the launcher's worker checks all
+ * folders again, for the record. */
+void player_app_recheck_older_save(PlayerApp *app, int game_index);
+/* Whether the launcher's worker should check the folders now: nobody has an answer yet, the
+ * window has shown `frames_shown` frames, at least one, and no game starts or runs. */
+bool player_app_older_saves_check_due(const PlayerApp *app, uint32_t frames_shown);
+void player_app_free_older_saves(PlayerApp *app);
 /* The game's entry in app->older_saves, or NULL. */
 const PlayerOlderSave *player_app_older_save(const PlayerApp *app, int game_index);
 /* The older-saves notice's sentence for the games it does not name: "1 more game has one
@@ -3045,6 +3081,7 @@ void player_app_consume_render_path_line(PlayerApp *app, const char *line);
  * all three in a row. */
 typedef enum {
     PLAYER_LAUNCH_STEP_NONE = 0,
+    PLAYER_LAUNCH_STEP_OLDER_SAVE, /* held for a save to bring in, or stopped while looking */
     PLAYER_LAUNCH_STEP_PACKAGE,
     PLAYER_LAUNCH_STEP_DATA_ROOT,
     PLAYER_LAUNCH_STEP_PREPARE,
@@ -3099,6 +3136,13 @@ typedef struct {
     bool stick_leave_out_unreadable;
     bool (*stick_move_step)(void *context, size_t groups_done, size_t groups_total);
     void *stick_move_context;
+    /* PLAY came before the check for saves of an older Nakagawa had an answer for this game
+       (#5919): the work looks in its old folder first. `hold` stops the start when it finds one,
+       so the player reads of it as they would have on the library. A command-line start has
+       nobody to ask and only says so in the output. */
+    bool check_older_save;
+    bool hold_for_older_save;
+    PlayerOlderSavesCheck older_save;
     NkLaunchSession session;
 } PlayerLaunchWork;
 

@@ -238,8 +238,8 @@ void player_app_init(PlayerApp *app) {
     }
 
     (void)player_saves_recover(NULL, 0u);
-    /* Told once at start: a game whose old folder an older Nakagawa saved to after the move. */
-    player_app_check_older_saves(app, true);
+    /* Old folders an older Nakagawa saved to after the move are looked for once the window
+       shows (player_ui_nk_update_older_saves, #5919). */
 
     /* Initialize controller input settings (#357) */
     input_settings_init(&app->input_settings);
@@ -6972,6 +6972,7 @@ static const struct { const char *code; const char *badge; } k_error_badges[] = 
     {"PACKAGE_BUILD_FAILED", "Build stopped"},
     {"PACKAGE_BUILD_REFUSED", "Build not started"},
     {"STICK_IN_USE", "Memory Stick in use"},
+    {"OLDER_SAVE_FOUND", "Game not started"},
     {"HOMEBREW_FOLDER_TAKEN", "Homebrew folder in use"},
     {"MEMSTICK_ROOT_REFUSED", "Save folder needed"},
     {"SAVES_NOT_MOVED", "Saves not moved"},
@@ -7119,6 +7120,7 @@ const char *player_error_retry_label(const ErrorState *error) {
         case PLAYER_ERROR_RETRY_WITHOUT_PACK: return "Play without the pack";
         case PLAYER_ERROR_RETRY_WITHOUT_SAVES:
             return error->leave_out_saves[0] ? NK_UI_STR(ERROR_SAVES_START_WITHOUT) : NULL;
+        case PLAYER_ERROR_RETRY_PLAY: return NK_UI_STR(REBUILD_PLAY_ANYWAY);
         case PLAYER_ERROR_RETRY_NONE:
         default: return NULL;
     }
@@ -7140,6 +7142,7 @@ bool player_app_retry_from_error(PlayerApp *app) {
                        retry == PLAYER_ERROR_RETRY_RESTART_GAME    ? "restart"
                        : retry == PLAYER_ERROR_RETRY_WITHOUT_PACK  ? "play without the texture pack"
                        : retry == PLAYER_ERROR_RETRY_WITHOUT_SAVES ? "start without the named saves"
+                       : retry == PLAYER_ERROR_RETRY_PLAY          ? "play without bringing the save in"
                                                                    : "build again",
                        app->last_error.subject_disc_id);
     app->selected_game_index = index;
@@ -7172,7 +7175,7 @@ bool player_app_retry_from_error(PlayerApp *app) {
         }
         return true;
     }
-    if (retry == PLAYER_ERROR_RETRY_RESTART_GAME) {
+    if (retry == PLAYER_ERROR_RETRY_RESTART_GAME || retry == PLAYER_ERROR_RETRY_PLAY) {
         /* The same launch PLAY runs, on the event loop's launch worker. */
         player_app_request_launch(app, index);
         return true;
@@ -8516,6 +8519,11 @@ bool player_app_launch_begin(PlayerApp *app, int game_index, PlayerLaunchWork *w
     app->launch_session.config.gui_mode = !app->launch_headless;
     work->game_index = game_index;
     player_app_select_launch_game(app, game, &work->game);
+    work->check_older_save = game->disc_id[0] && app->older_saves_state != PLAYER_OLDER_SAVES_KNOWN &&
+                             !player_app_older_save(app, game_index);
+    work->hold_for_older_save = work->check_older_save;
+    if (work->check_older_save)
+        snprintf(work->older_save.slot, sizeof(work->older_save.slot), "%s", game->disc_id);
     if (work->game.enhancement_package_id[0]) {
         player_app_enhancement_sources(app, &work->enhancement_sources);
     }
@@ -8584,6 +8592,24 @@ void player_launch_work_release(PlayerLaunchWork *work) {
     free(work->save_backup_library);
     work->save_backup_library = NULL;
     work->save_backup_library_count = 0u;
+    player_older_saves_check_release(&work->older_save);
+}
+
+/* Before anything of the start is done: an older Nakagawa's save in this game's old folder that
+   nobody has been told of (#5919). False when the start ends here. */
+static bool player_launch_check_older_save(PlayerLaunchWork *work) {
+    PlayerOlderSavesCheck *check = &work->older_save;
+    if (!work->check_older_save) return true;
+    player_older_saves_check_run(check);
+    /* The launcher closes. */
+    if (check->stop && check->stop(check->stop_context)) {
+        player_older_saves_check_release(check);
+        return false;
+    }
+    if (!check->count) return true;
+    printf("[PLAYER] OLDER_SAVES_AFTER_MOVE: %s has a save an older Nakagawa wrote to its old "
+           "folder after the move\n", work->game.disc_id);
+    return !work->hold_for_older_save;
 }
 
 static void player_save_backup_before_launch(PlayerLaunchWork *work);
@@ -8825,6 +8851,10 @@ void player_launch_work_run(PlayerLaunchWork *work) {
     work->result = NK_OK;
     work->save_backup_error[0] = '\0';
     work->save_backup_redirected = false;
+    if (!player_launch_check_older_save(work)) {
+        work->failed_step = PLAYER_LAUNCH_STEP_OLDER_SAVE;
+        return;
+    }
     if (!package_root) {
         if (nk_platform_get_app_data_dir(default_root, sizeof(default_root))) {
             package_root = default_root;
@@ -9311,8 +9341,34 @@ static bool player_game_data_comes_from_disc(const PlayerApp *app, const GameRec
     return from_disc;
 }
 
+/* The card for a start held because of an older Nakagawa's save: it names the day, and the
+   player chooses. */
+static void player_app_set_older_save_card(PlayerApp *app, const PlayerLaunchWork *work,
+                                           int64_t saved_at) {
+    char date[64], message[512];
+    if (player_app_save_date_text(saved_at, date, sizeof(date)))
+        snprintf(message, sizeof(message), NK_UI_STR(ERROR_OLDER_SAVE_MESSAGE_FORMAT), date);
+    else
+        snprintf(message, sizeof(message), "%s", NK_UI_STR(ADAPTER_LIBRARY_OLDER_SAVE));
+    player_app_set_error(app, "OLDER_SAVE_FOUND", NK_UI_STR(ADAPTER_LIBRARY_OLDER_SAVE), message,
+                         "Back to library", VIEW_LIBRARY);
+    player_error_set_launch_subject(app, &work->game, PLAYER_ERROR_RETRY_PLAY);
+}
+
 bool player_app_launch_finish(PlayerApp *app, PlayerLaunchWork *work) {
     if (!app || !work) return false;
+    if (work->check_older_save) {
+        const bool found = work->older_save.count != 0u;
+        const int64_t saved_at = found ? work->older_save.found[0].saved_at : 0;
+        /* A stopped look has no answer to keep. */
+        if (work->failed_step != PLAYER_LAUNCH_STEP_OLDER_SAVE || found)
+            player_app_older_saves_check_finish(app, &work->older_save, false);
+        if (work->failed_step == PLAYER_LAUNCH_STEP_OLDER_SAVE) {
+            player_launch_work_release(work);
+            if (found) player_app_set_older_save_card(app, work, saved_at);
+            return false;
+        }
+    }
     player_launch_work_release(work);
     /* A refused replace can still have changed the installed package (its reason says how). */
     if (work->installed_android_package || work->replace_refused)
@@ -9495,6 +9551,7 @@ bool player_app_launch_game(PlayerApp *app, int game_index) {
     if (!work) return false;
     bool started = player_app_launch_begin(app, game_index, work);
     if (started) {
+        work->hold_for_older_save = false;
         player_launch_work_run(work);
         started = player_app_launch_finish(app, work);
     }
@@ -14073,16 +14130,26 @@ bool player_app_save_date_text(int64_t when, char *out, size_t out_size) {
     return true;
 }
 
+/* Where `slot` is in the ordered list, or belongs. The slot is the old folder's own spelling,
+   which Bring In matches without case. The library asks for every game on every frame. */
+static size_t player_older_save_place(const PlayerApp *app, const char *slot) {
+    size_t low = 0u, high = app->older_save_count;
+    while (low < high) {
+        const size_t middle = low + (high - low) / 2u;
+        if (nk_ascii_casecmp(app->older_saves[middle].slot, slot) < 0) low = middle + 1u;
+        else high = middle;
+    }
+    return low;
+}
+
 const PlayerOlderSave *player_app_older_save(const PlayerApp *app, int game_index) {
     if (!app || game_index < 0 || game_index >= app->game_count ||
         !app->games[game_index].disc_id[0])
         return NULL;
-    for (size_t i = 0u; i < app->older_save_count; ++i) {
-        /* The slot is the old folder's own spelling, which Bring In matches without case. */
-        if (nk_ascii_casecmp(app->older_saves[i].slot, app->games[game_index].disc_id) == 0)
-            return &app->older_saves[i];
-    }
-    return NULL;
+    const size_t at = player_older_save_place(app, app->games[game_index].disc_id);
+    return at < app->older_save_count &&
+           nk_ascii_casecmp(app->older_saves[at].slot, app->games[game_index].disc_id) == 0
+        ? &app->older_saves[at] : NULL;
 }
 
 /* The notice's closing sentence for the `extra` games it does not name (#4585). */
@@ -14133,55 +14200,136 @@ static void player_app_set_older_saves_notice(PlayerApp *app) {
                "to their old folder after the move\n", games);
 }
 
-void player_app_check_older_saves(PlayerApp *app, bool announce) {
-    if (!app) return;
-    app->older_save_count = 0u;
-    if (announce) {
-        app->older_saves_notice[0] = '\0';
-        app->older_saves_notice_visible = false;
-    }
+void player_older_saves_check_release(PlayerOlderSavesCheck *check) {
+    if (!check) return;
+    free(check->found);
+    check->found = NULL;
+    check->count = 0u;
+}
+
+void player_older_saves_check_run(PlayerOlderSavesCheck *check) {
+    if (!check) return;
+    player_older_saves_check_release(check);
+    check->saves[0] = '\0';
+    check->record_current = true;
+    check->result = NK_MEMSTICK_COLLISION_LAYOUT_BLOCKED;
     NkMemstickPaths paths;
     if (!nk_memstick_layout_resolve_paths(&paths) || nk_platform_path_missing(paths.record))
         return;
-    NkMemstickChangedSource *found = NULL;
+    const NkMemstickChangedLook look = {check->slot[0] ? check->slot : NULL, check->stop,
+                                        check->stop_context};
+    snprintf(check->saves, sizeof(check->saves), "%s", paths.saves);
+    check->result = nk_memstick_look_changed_after_move(paths.saves, &look, &check->found,
+                                                        &check->count, &check->record_current);
+}
+
+/* The record follows the finding while the stick is free; a busy stick keeps its record until a
+   later check, and the finding is shown either way. Only the UI thread takes the lock for it, so
+   it is never in the way of the launcher's own work on the stick. */
+static void player_older_saves_record(const PlayerOlderSavesCheck *check) {
+    NkMemstickPaths paths;
+    NkFileLock lock;
+    bool io = true;
+    if (nk_memstick_layout_paths(check->saves, &paths) &&
+        player_stick_take_lock(&paths, &lock, &io)) {
+        NkMemstickLayoutResult marked =
+            nk_memstick_mark_changed_after_move(paths.saves, check->found, check->count, NULL, 0u);
+        nk_platform_file_lock_release(&lock);
+        if (marked != NK_MEMSTICK_LAYOUT_OK)
+            printf("[PLAYER] OLDER_SAVES_NOT_RECORDED: %s\n",
+                   nk_memstick_layout_result_code(marked));
+    } else {
+        printf("[PLAYER] OLDER_SAVES_NOT_RECORDED: %s\n",
+               io ? "SAVES_LAYOUT_IO" : "STICK_IN_USE");
+    }
+}
+
+static int player_older_save_order(const void *left, const void *right) {
+    return nk_ascii_casecmp(((const PlayerOlderSave *)left)->slot,
+                            ((const PlayerOlderSave *)right)->slot);
+}
+
+/* The finding becomes the list. False, with the list as it was, without the memory for it. */
+static bool player_app_keep_older_saves(PlayerApp *app, const PlayerOlderSavesCheck *check) {
+    const bool one = check->slot[0] != '\0';
+    const size_t kept = one ? app->older_save_count : 0u;
+    PlayerOlderSave *list = (PlayerOlderSave *)calloc(kept + check->count + 1u, sizeof(*list));
     size_t count = 0u;
-    bool current = true;
-    NkMemstickCollisionResult result =
-        nk_memstick_find_changed_after_move(paths.saves, &found, &count, &current);
-    if (result == NK_MEMSTICK_COLLISION_LAYOUT_BLOCKED) return;
-    if (result != NK_MEMSTICK_COLLISION_COPIED) {
+    if (!list) return false;
+    for (size_t i = 0u; i < kept; ++i) {
+        if (nk_ascii_casecmp(app->older_saves[i].slot, check->slot) != 0)
+            list[count++] = app->older_saves[i];
+    }
+    for (size_t i = 0u; i < check->count; ++i) {
+        const size_t length = strlen(check->found[i].slot);
+        /* A library game's folder is its disc ID; a longer name is no game's. */
+        if (length >= sizeof(list[0].slot)) continue;
+        memcpy(list[count].slot, check->found[i].slot, length + 1u);
+        list[count++].saved_at = check->found[i].saved_at;
+    }
+    qsort(list, count, sizeof(*list), player_older_save_order);
+    free(app->older_saves);
+    app->older_saves = list;
+    app->older_save_count = count;
+    return true;
+}
+
+void player_app_older_saves_check_finish(PlayerApp *app, PlayerOlderSavesCheck *check,
+                                         bool announce) {
+    if (!app || !check) return;
+    const bool all = !check->slot[0];
+    bool answered = check->result == NK_MEMSTICK_COLLISION_COPIED ||
+                    check->result == NK_MEMSTICK_COLLISION_LAYOUT_BLOCKED;
+    if (!answered) {
         printf("[PLAYER] OLDER_SAVES_UNCHECKED: %s: the old save folders could not be checked "
                "for saves an older Nakagawa wrote after the move\n",
-               nk_memstick_bring_in_result_code(result));
-        return;
+               nk_memstick_bring_in_result_code(check->result));
+    } else if (!player_app_keep_older_saves(app, check)) {
+        answered = false;
+        printf("[PLAYER] OLDER_SAVES_UNCHECKED: out of memory\n");
+    } else if (all && !check->record_current) {
+        player_older_saves_record(check);
     }
-    /* The record follows the finding while the stick is free; a busy stick keeps its record
-       until a later check, and the finding is shown either way. */
-    if (!current) {
-        NkFileLock lock;
-        bool io;
-        if (player_stick_take_lock(&paths, &lock, &io)) {
-            NkMemstickLayoutResult marked =
-                nk_memstick_mark_changed_after_move(paths.saves, found, count, NULL, 0u);
-            nk_platform_file_lock_release(&lock);
-            if (marked != NK_MEMSTICK_LAYOUT_OK)
-                printf("[PLAYER] OLDER_SAVES_NOT_RECORDED: %s\n",
-                       nk_memstick_layout_result_code(marked));
-        } else {
-            printf("[PLAYER] OLDER_SAVES_NOT_RECORDED: %s\n",
-                   io ? "SAVES_LAYOUT_IO" : "STICK_IN_USE");
+    if (all) {
+        app->older_saves_state = answered ? PLAYER_OLDER_SAVES_KNOWN : PLAYER_OLDER_SAVES_FAILED;
+        if (announce) {
+            player_app_set_older_saves_notice(app);
+            app->older_saves_announced = true;
         }
     }
-    for (size_t i = 0u; i < count && app->older_save_count < PLAYER_OLDER_SAVES_MAX; ++i) {
-        size_t length = strlen(found[i].slot);
-        /* A library game's folder is its disc ID; a longer name is no game's. */
-        if (length >= sizeof(app->older_saves[0].slot)) continue;
-        PlayerOlderSave *older = &app->older_saves[app->older_save_count++];
-        memcpy(older->slot, found[i].slot, length + 1u);
-        older->saved_at = found[i].saved_at;
-    }
-    free(found);
-    if (announce) player_app_set_older_saves_notice(app);
+    player_older_saves_check_release(check);
+}
+
+void player_app_check_older_saves(PlayerApp *app, bool announce) {
+    PlayerOlderSavesCheck check;
+    if (!app) return;
+    memset(&check, 0, sizeof(check));
+    player_older_saves_check_run(&check);
+    player_app_older_saves_check_finish(app, &check, announce);
+}
+
+void player_app_recheck_older_save(PlayerApp *app, int game_index) {
+    PlayerOlderSavesCheck check;
+    if (!app || game_index < 0 || game_index >= app->game_count ||
+        !app->games[game_index].disc_id[0])
+        return;
+    memset(&check, 0, sizeof(check));
+    snprintf(check.slot, sizeof(check.slot), "%s", app->games[game_index].disc_id);
+    player_older_saves_check_run(&check);
+    player_app_older_saves_check_finish(app, &check, false);
+    app->older_saves_state = PLAYER_OLDER_SAVES_UNKNOWN;
+}
+
+bool player_app_older_saves_check_due(const PlayerApp *app, uint32_t frames_shown) {
+    return app && frames_shown != 0u && app->older_saves_state == PLAYER_OLDER_SAVES_UNKNOWN &&
+           !app->launch_pending && !app->is_game_running && !app->should_quit;
+}
+
+void player_app_free_older_saves(PlayerApp *app) {
+    if (!app) return;
+    free(app->older_saves);
+    app->older_saves = NULL;
+    app->older_save_count = 0u;
 }
 
 void player_app_bring_in_words(const NkMemstickPlanUnit *offer, char *question,

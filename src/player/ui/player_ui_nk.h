@@ -455,6 +455,11 @@ typedef struct {
     /* BUILD FOR ANDROID (EXPERIMENTAL) is offered (#3956): one of the user's own games, on
        a PC. Last, so positional fixture lists stay valid. */
     bool can_build_for_android;
+    /* An older Nakagawa saved to the game's old folder after the move: when, and the way to
+       bring the save in (#5919). NULL or empty for none. The library card then shows it as its
+       status; the title's page shows it beside library_status, which stays the game's own.
+       Last, as above. */
+    const char *older_save_detail;
 } PlayerUiTitle;
 
 /* The adapter and state share this decision. When the on-device builder
@@ -2356,6 +2361,13 @@ void player_ui_nk_note_window_focus(PlayerUiNk *player, bool focused);
    whether a game is starting or running, and the window's focus (#2207). */
 void player_ui_nk_update_music(PlayerUiNk *player, PlayerApp *app);
 void player_ui_nk_update_inbox(PlayerUiNk *player, const PlayerApp *app);
+/* Once per loop: looks for saves an older Nakagawa wrote after the move on a worker, once the
+   window has shown a frame, and keeps what it found (#5919). The worker only reads. */
+void player_ui_nk_update_older_saves(PlayerUiNk *player, PlayerApp *app);
+/* Stops that worker and waits for it, one file block at most: called before anything that
+   writes or moves saves, starts a game, or closes. A later loop looks again from the start.
+   NULL player is a no-op. */
+void player_ui_nk_stop_older_saves(PlayerUiNk *player);
 /* True when neither the launcher music, an open game page's clip nor the UI sounds
    hold an audio stream and no worker is decoding a track or clip: a game may start.
    True for a NULL player. */

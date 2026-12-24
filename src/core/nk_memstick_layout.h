@@ -363,6 +363,22 @@ NkMemstickCollisionResult nk_memstick_find_changed_after_move(const char *saves_
                                                               NkMemstickChangedSource **out,
                                                               size_t *count,
                                                               bool *record_current);
+/* The same look for one folder, or one that can be stopped. `slot`, when not NULL, is the only
+ * old folder read, matched without ASCII case; *record_current then speaks for that folder alone,
+ * so never pass the finding to nk_memstick_mark_changed_after_move. `stop`, when not NULL, is
+ * asked before each folder, each entry and each block of a file: once it says true the look ends
+ * with a refusal and nothing in *out, and the caller, which stopped it, knows that this is no
+ * answer. A NULL look is nk_memstick_find_changed_after_move. */
+typedef struct {
+    const char *slot;
+    bool (*stop)(void *context);
+    void *context;
+} NkMemstickChangedLook;
+NkMemstickCollisionResult nk_memstick_look_changed_after_move(const char *saves_root,
+                                                              const NkMemstickChangedLook *look,
+                                                              NkMemstickChangedSource **out,
+                                                              size_t *count,
+                                                              bool *record_current);
 /* Write the finding into the layout record, with the caller holding the stick lock: each
  * "moved" or "changed-after-move" source is "changed-after-move" when `changed` lists its slot
  * and "moved" otherwise, with its record kept. Nothing is written when no status changes, and

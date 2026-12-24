@@ -3563,6 +3563,8 @@ static bool player_ui_action_names_game(const PlayerUiAction *action) {
     }
 }
 
+static void player_run_stop_older_saves(PlayerRun *run);
+
 static void player_ui_nk_apply_action(PlayerRun *run, PlayerApp *app,
                                      const PlayerUiAction *action) {
     int index;
@@ -3852,6 +3854,7 @@ static void player_ui_nk_apply_action(PlayerRun *run, PlayerApp *app,
         unsigned also = ((picked & PLAYER_UI_REMOVE_ALSO_SAVES) ? PLAYER_REMOVE_ALSO_SAVES : 0u) |
                         ((picked & PLAYER_UI_REMOVE_ALSO_DISC_COPY) ? PLAYER_REMOVE_ALSO_DISC_COPY
                                                                     : 0u);
+        player_run_stop_older_saves(run); /* it reads in the old folders */
         if (!player_app_remove_game_and_data(app, index, also, reason, sizeof(reason))) {
             player_app_set_error(app, "REMOVE_FAILED", "The game was not removed", reason,
                                  "Back to library", VIEW_LIBRARY);
@@ -5901,6 +5904,7 @@ static PlayerLaunchJob *player_launch_job_start(PlayerApp *app, int game_index,
     }
     job->work.stick_move_step = player_launch_job_move_step;
     job->work.stick_move_context = job;
+    job->work.older_save.stop = player_closing;
     app->stick_move_active = false;
     app->stick_move_cancel_requested = false;
     player_achievements_prepare_launch(run, &job->work);
@@ -6797,6 +6801,10 @@ struct PlayerRun {
     /* One launcher per data folder (#2006). */
     NkSingleInstance instance;
 };
+
+static void player_run_stop_older_saves(PlayerRun *run) {
+    player_ui_nk_stop_older_saves(run->next_ui);
+}
 
 struct PlayerAchHttpJob {
     SDL_Thread *thread;
@@ -10158,6 +10166,7 @@ static void player_frame_game_session(PlayerRun *run) {
        the worker below waits until it has let go of the audio device (#2207). */
     player_ui_nk_update_music(run->next_ui, app);
     player_ui_nk_update_inbox(run->next_ui, app);
+    player_ui_nk_update_older_saves(run->next_ui, app);
     /* A launch the worker finished becomes the running game, or its card. */
     run->launch_job = player_launch_job_poll(app, run->launch_job, false,
                                              player_ui_nk_launcher_audio_closed(run->next_ui),
@@ -10279,6 +10288,9 @@ static void player_frame_render(PlayerRun *run) {
     int launch_index = player_app_take_launch_request(app, run->launch_job != NULL);
     if (launch_index >= 0) {
         player_note_launcher_display(app, run->window);
+        /* The start takes the stick's lock and may move saves: the check for older saves gives
+           way, and the launch worker looks in this game's old folder itself (#5919). */
+        player_ui_nk_stop_older_saves(run->next_ui);
         run->launch_job = player_launch_job_start(
             app, launch_index, player_ui_nk_launcher_audio_closed(run->next_ui), run);
         /* The inline fallback can fail before launch_begin takes the choices. */
@@ -10286,6 +10298,7 @@ static void player_frame_render(PlayerRun *run) {
     }
     if (app->request_factory_reset) {
         app->request_factory_reset = false;
+        player_ui_nk_stop_older_saves(run->next_ui); /* it reads in the folders that move */
         /* Cancelled, never joined here; a batch still writing its last PNG
            holds the cache mutex, and the reset waits for it like any worker. */
         player_cover_art_retire(&run->cover_art);
@@ -10353,6 +10366,7 @@ static int player_shutdown(PlayerRun *run) {
        window does not hang until every startup check is done. */
     SDL_SetAtomicInt(&s_player_closing, 1);
     player_ui_test_package_gate_release();
+    player_ui_nk_stop_older_saves(run->next_ui);
     run->outdated_scan_job = player_outdated_scan_poll(app, run->outdated_scan_job, true);
 
     /* A launch still on its worker finishes first, so its game is stopped. */
@@ -10436,6 +10450,7 @@ static int player_shutdown(PlayerRun *run) {
     }
     player_ui_test_destroy_target(&run->ui_test, run->renderer);
     player_ui_nk_destroy(run->next_ui);
+    player_app_free_older_saves(app);
     SDL_DestroyRenderer(run->renderer);
     SDL_DestroyWindow(run->window);
     if (app->factory_reset_done) {

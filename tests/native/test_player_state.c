@@ -5030,7 +5030,7 @@ static void test_every_error_code_has_a_friendly_card(void) {
         "DISC_IMAGE_TRUNCATED", "PBP_PACKAGE_UNSUPPORTED", "PREREQUISITE_FETCH_START_FAILED",
         "PYTHON_BOOTSTRAP_FAILED", "DISK_FULL", "OFFLINE_OR_NETWORK_ERROR", "HASH_MISMATCH",
         "ENHANCEMENT_UNAVAILABLE", "PACKAGE_REBUILD_NOT_INCOMPATIBLE", "LAUNCH_DETAILS_UNAVAILABLE",
-        "TEXTURE_PACK_REFUSED", "PATH_TOO_LONG",
+        "TEXTURE_PACK_REFUSED", "PATH_TOO_LONG", "OLDER_SAVE_FOUND",
         /* Raised through a variable or from the player's UI, and a picked file refused by name. */
         "RUNTIME_NOT_FOUND", "STAGED_EXECUTABLE_INVALID", "MANIFEST_MISMATCH", "REMOVE_PLAN_FAILED",
         "IO_FAILURE", "HOMEBREW_KEY_TAKEN", "HOMEBREW_FOLDER_UNSUPPORTED",
@@ -30916,8 +30916,202 @@ static void test_older_saves_after_move(void) {
     assert(stick_test_has_text(s.paths.stick, own_file, "own old"));
 
     assert(nk_platform_remove_tree(left_path, NULL));
+    player_app_free_older_saves(app);
     stick_fixture_free(&s);
     puts("[PLAYER_STATE_TEST] OLDER SAVES AFTER THE MOVE PASSED");
+}
+
+/* Counts how often a check of the old folders asks whether to go on, which it does before each
+   folder and each block of a file it reads, and stops it at the `stop_at`th time (from 1). */
+typedef struct {
+    size_t asked;
+    size_t stop_at; /* 0: never */
+} OlderSavesSeam;
+
+static bool older_saves_seam(void *context) {
+    OlderSavesSeam *seam = (OlderSavesSeam *)context;
+    ++seam->asked;
+    return seam->stop_at != 0u && seam->asked >= seam->stop_at;
+}
+
+#define OLDER_SAVES_MANY 40
+
+/* The folder of the `i`th game. */
+static void older_saves_many_slot(char out[16], int i) {
+    snprintf(out, 16, "OLD%05d", (i * 7) % OLDER_SAVES_MANY + 1); /* not in name order */
+}
+
+/* #5919: forty games' old folders hold a save newer than the move, and the launcher finds them
+   after its window shows. The start reads none of them; the check can be stopped at any folder
+   or block and then claims nothing; every game gets its hint and the note counts them all; and a
+   PLAY before the check has an answer looks in that game's folder first and asks.
+   Failing-before: player_app_init read every folder, the list ended at the 32nd game, and the
+   note said 29 more games instead of 37. */
+static void test_older_saves_found_after_the_window(void) {
+    const uint32_t moved = 1765000000u, saved = 1765800000u;
+    static MemstickOldFile late[OLDER_SAVES_MANY];
+    static char slots[OLDER_SAVES_MANY][16];
+    NkMemstickPlanInput inputs[OLDER_SAVES_MANY];
+    char saves[NK_MAX_PATH], folder[NK_MAX_PATH * 2], file[96], error[512], date[64];
+    NkMemstickSavePlan plan;
+    NkMemstickPaths paths;
+    NkMemstickLayout layout;
+    NkFileLock lock;
+    assert(nk_platform_get_path(NK_PATH_SAVES, saves, sizeof(saves)));
+    assert(nk_memstick_layout_paths(saves, &paths) && nk_platform_path_missing(paths.record));
+    for (int i = 0; i < OLDER_SAVES_MANY; ++i) {
+        older_saves_many_slot(slots[i], i);
+        inputs[i].slot = inputs[i].disc_id = slots[i];
+        stick_test_path(folder, sizeof(folder), saves, slots[i]);
+        snprintf(file, sizeof(file), "PSP/SAVEDATA/%sDATA00/DATA.BIN", slots[i]);
+        stick_test_file(folder, file, "moved save");
+    }
+    assert(nk_memstick_plan_legacy(saves, inputs, OLDER_SAVES_MANY, NULL, 0u, &plan));
+    assert(nk_platform_file_lock_acquire(&lock, paths.lock, 0u));
+    assert(nk_memstick_prepare_shared(saves, &plan, "test", error, sizeof(error)) ==
+           NK_MEMSTICK_SHARED_READY);
+    nk_platform_file_lock_release(&lock);
+    nk_memstick_save_plan_free(&plan);
+    assert(nk_memstick_layout_read(saves, &layout, NULL, 0u) == NK_MEMSTICK_LAYOUT_OK);
+    for (size_t i = 0u; i < layout.source_count; ++i) {
+        stick_test_path(folder, sizeof(folder), saves, layout.sources[i].record);
+        memstick_age_path(folder, moved);
+    }
+    nk_memstick_layout_free(&layout);
+    for (int i = 0; i < OLDER_SAVES_MANY; ++i) {
+        stick_test_path(folder, sizeof(folder), saves, slots[i]);
+        snprintf(file, sizeof(file), "PSP/SAVEDATA/%sDATA01/DATA.BIN", slots[i]);
+        memstick_aged_file(&late[i], folder, file, "older player's progress", saved);
+    }
+
+    /* The start itself asks nothing of the old folders and claims nothing. */
+    PlayerApp *app = (PlayerApp *)calloc(1, sizeof(PlayerApp));
+    assert(app);
+    char *ready = read_text_file(paths.record);
+    player_app_init(app);
+    assert(app->older_saves_state == PLAYER_OLDER_SAVES_UNKNOWN && !app->older_save_count &&
+           !app->older_saves_notice[0]);
+    assert(saves_test_has_text(paths.record, ready));
+    /* The check waits for the first frame, and for a game that starts or runs. */
+    assert(!player_app_older_saves_check_due(app, 0u) && player_app_older_saves_check_due(app, 1u));
+    app->launch_pending = true;
+    assert(!player_app_older_saves_check_due(app, 1u));
+    app->launch_pending = false;
+    app->is_game_running = true;
+    assert(!player_app_older_saves_check_due(app, 1u));
+    app->is_game_running = false;
+    app->active_view = VIEW_LIBRARY;
+    app->game_count = OLDER_SAVES_MANY;
+    for (int i = 0; i < OLDER_SAVES_MANY; ++i) {
+        memset(&app->games[i], 0, sizeof(app->games[i]));
+        snprintf(app->games[i].disc_id, sizeof(app->games[i].disc_id), "%s", slots[i]);
+        snprintf(app->games[i].title_name, sizeof(app->games[i].title_name), "Game %d", i);
+    }
+
+    /* The worker's part, with the stick's lock held by a game: it needs no lock. */
+    OlderSavesSeam seam = {0u, 0u};
+    PlayerOlderSavesCheck check;
+    memset(&check, 0, sizeof(check));
+    check.stop = older_saves_seam;
+    check.stop_context = &seam;
+    assert(nk_platform_file_lock_acquire(&lock, paths.lock, 0u));
+    player_older_saves_check_run(&check);
+    nk_platform_file_lock_release(&lock);
+    assert(check.result == NK_MEMSTICK_COLLISION_COPIED && check.count == OLDER_SAVES_MANY);
+    assert(!check.record_current && saves_test_has_text(paths.record, ready));
+    const size_t whole = seam.asked;
+    assert(whole > 2u * OLDER_SAVES_MANY); /* the folders and the files in them */
+    player_older_saves_check_release(&check);
+
+    /* Stopped anywhere, from the first folder to the last block, it ends at once with nothing. */
+    for (size_t at = 1u; at <= whole; at += at < 8u ? 1u : whole / 9u) {
+        seam = (OlderSavesSeam){0u, at};
+        player_older_saves_check_run(&check);
+        assert(check.result != NK_MEMSTICK_COLLISION_COPIED && !check.count && !check.found);
+        assert(seam.asked <= at + 4u); /* the walk only unwinds */
+    }
+    assert(app->older_saves_state == PLAYER_OLDER_SAVES_UNKNOWN);
+
+    /* PLAY before there is an answer: the launch looks in this game's folder alone. */
+    PlayerLaunchWork *work = (PlayerLaunchWork *)malloc(sizeof(*work));
+    assert(work && player_app_launch_begin(app, 5, work));
+    assert(work->check_older_save && work->hold_for_older_save &&
+           !strcmp(work->older_save.slot, slots[5]));
+    seam = (OlderSavesSeam){0u, 0u};
+    work->older_save.stop = older_saves_seam;
+    work->older_save.stop_context = &seam;
+    player_launch_work_run(work);
+    assert(seam.asked > 0u && seam.asked < whole / 10u);
+    assert(work->failed_step == PLAYER_LAUNCH_STEP_OLDER_SAVE);
+    assert(!player_app_launch_finish(app, work) && !app->is_game_running);
+    assert(player_app_save_date_text((int64_t)saved, date, sizeof(date)));
+    assert(!strcmp(app->last_error.error_code, "OLDER_SAVE_FOUND") &&
+           strstr(app->last_error.message, date) && app->active_view == VIEW_ERROR);
+    assert(player_app_older_save(app, 5) && app->older_save_count == 1u &&
+           app->older_saves_state == PLAYER_OLDER_SAVES_UNKNOWN);
+    /* The player has read of it now: Play anyway asks for the launch, which no longer looks. */
+    assert(!strcmp(player_error_retry_label(&app->last_error), NK_UI_STR(REBUILD_PLAY_ANYWAY)));
+    assert(player_app_retry_from_error(app) && app->request_launch &&
+           app->request_launch_index == 5);
+    assert(player_app_launch_begin(app, 5, work) && !work->check_older_save);
+    player_launch_work_release(work);
+    /* The launcher closes during the look: no start, no card, no claim. */
+    player_app_set_view(app, VIEW_LIBRARY);
+    app->last_error.error_code[0] = '\0';
+    assert(player_app_launch_begin(app, 6, work));
+    seam = (OlderSavesSeam){0u, 1u};
+    work->older_save.stop = older_saves_seam;
+    work->older_save.stop_context = &seam;
+    player_launch_work_run(work);
+    assert(work->failed_step == PLAYER_LAUNCH_STEP_OLDER_SAVE);
+    assert(!player_app_launch_finish(app, work) && !app->last_error.error_code[0] &&
+           !player_app_older_save(app, 6));
+    /* A command-line start has nobody to ask: it goes on (here to its missing package). */
+    assert(!player_app_launch_game(app, 7));
+    assert(!strcmp(app->last_error.error_code, "RUNTIME_PACKAGE_NOT_READY") &&
+           player_app_older_save(app, 7) && app->older_save_count == 2u);
+    free(work);
+    player_app_set_view(app, VIEW_LIBRARY);
+
+    /* The whole answer: every game, the right count, and the record. */
+    player_app_check_older_saves(app, true);
+    assert(app->older_saves_state == PLAYER_OLDER_SAVES_KNOWN && app->older_saves_announced &&
+           app->older_save_count == OLDER_SAVES_MANY &&
+           !player_app_older_saves_check_due(app, 1u));
+    for (int i = 0; i < OLDER_SAVES_MANY; ++i) {
+        const PlayerOlderSave *older = player_app_older_save(app, i);
+        assert(older && !strcmp(older->slot, slots[i]) && older->saved_at == (int64_t)saved);
+    }
+    assert(strstr(app->older_saves_notice, "Game 0 ") && strstr(app->older_saves_notice, "Game 2 ") &&
+           strstr(app->older_saves_notice, "37 more games have"));
+    assert(!saves_test_has_text(paths.record, ready));
+    char *marked = read_text_file(paths.record);
+    assert(marked && strstr(marked, "changed-after-move") && !strstr(marked, "\"moved\""));
+    free(marked);
+    /* After one game's save is in, its hint goes at once and the record waits for the worker. */
+    NkMemstickPlanUnit offer;
+    assert(player_app_bring_in_offer(app, 5, &offer) == NK_MEMSTICK_COLLISION_COPIED);
+    assert(player_app_bring_in(app, 5, &offer) == NK_MEMSTICK_COLLISION_COPIED);
+    player_app_recheck_older_save(app, 5);
+    assert(!player_app_older_save(app, 5) && player_app_older_save(app, 6) &&
+           app->older_save_count == OLDER_SAVES_MANY - 1u);
+    assert(player_app_older_saves_check_due(app, 1u));
+
+    memstick_old_files_unchanged(late, OLDER_SAVES_MANY);
+    for (int i = 0; i < OLDER_SAVES_MANY; ++i) {
+        stick_test_path(folder, sizeof(folder), saves, slots[i]);
+        assert(nk_platform_remove_tree(folder, NULL));
+    }
+    assert(nk_platform_remove_tree(paths.stick, NULL) &&
+           nk_platform_remove_tree(paths.migration, NULL));
+    (void)nk_platform_remove_tree(paths.kept_copies, NULL);
+    (void)nk_remove_utf8(paths.record);
+    (void)nk_remove_utf8(paths.lock);
+    free(ready);
+    player_app_free_older_saves(app);
+    assert(!app->older_saves && !app->older_save_count);
+    free(app);
+    puts("[PLAYER_STATE_TEST] OLDER SAVES FOUND AFTER THE WINDOW PASSED");
 }
 
 /* The step callback that changes an old folder during the copy: at its `s_change_call`th call
@@ -33068,6 +33262,7 @@ int main(int argc, char **argv) {
         native_test_create_root("older-saves-after-move");
         native_test_isolate_user_data_roots();
         test_older_saves_after_move();
+        test_older_saves_found_after_the_window();
         test_library_notices_all_fit();
         return 0;
     }
@@ -33382,6 +33577,7 @@ int main(int argc, char **argv) {
     test_saves_ready_stick_restore_stops_part_way();
 #endif
     test_older_saves_after_move();
+    test_older_saves_found_after_the_window();
     test_older_saves_more_text();
     test_library_notices_all_fit();
     test_single_instance_per_data_folder();

@@ -685,7 +685,13 @@ and the legacy folder's copy goes to Kept copies; the note gives the stick save'
 says which of the two copies is the later one (#4585). An interrupted copy can be confirmed
 again. When an older Nakagawa saved into a title's legacy folder after the first move, the
 library says so once after the player starts, naming the title and the date, and the
-title's card shows "Save to bring in" until that save is brought in (#4585). BRING IN leaves the older player's folder
+title's card shows "Save to bring in" until that save is brought in (#4585), whatever the state of its
+build: the title's page shows the build's status and, in a block of its own, the save with its date (#5919).
+The folders are read on a worker once the window has shown its first frame. The worker only reads and
+takes no lock; the UI thread keeps the finding and writes the layout record. Anything that writes or moves
+saves, a game's start, Factory reset and closing stop the worker first, and it starts again later. PLAY
+before it is done looks in that title's old folder first, and a save there stops the start with a card
+(`OLDER_SAVE_FOUND`) that offers PLAY ANYWAY. BRING IN leaves the older player's folder
 in place. This action requires a ready stick. First migration and the switch to shared
 storage for ordinary launches are separate.
 
