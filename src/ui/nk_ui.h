@@ -652,7 +652,8 @@ bool nk_ui_layout_debug(const NkUi *ui);
 NkUiId nk_ui_focused(const NkUi *ui);
 /* Whether the mouse button or a finger is down. A page that scrolls a list by itself, to show
    the row that took the focus or to settle it, waits until this is false: under a held press the
-   row would leave the pointer and lose its click, and a drag would be pulled back. */
+   row would leave the pointer and lose its click, and a drag would be pulled back. Focus that
+   nk_ui_focus gives while a control is held down is scrolled into view at the release too. */
 bool nk_ui_pointer_held(const NkUi *ui);
 /* Whether something floats over rect (logical px) in the last frame: it declared a modal card
    (nk_ui_begin_modal), or an overlay (nk_ui_begin_overlay) laid out over any part of rect.
@@ -663,8 +664,7 @@ bool nk_ui_floating_over(const NkUi *ui, NkUiRect rect);
    (a move, or a layout that moved the focused control). Read after nk_ui_end. */
 bool nk_ui_scroll_settled(const NkUi *ui);
 /* Focuses control id. Id 0 drops the focus, and what the active scope
-   remembers, so the frame ends on the scope's default control. The control is
-   scrolled into view; while a pointer holds a control down, once it lets go. */
+   remembers, so the frame ends on the scope's default control. */
 void nk_ui_focus(NkUi *ui, NkUiId id);
 size_t nk_ui_dump(const NkUi *ui, char *out, size_t cap);
 

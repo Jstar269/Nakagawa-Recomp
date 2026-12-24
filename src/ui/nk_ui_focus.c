@@ -874,15 +874,6 @@ bool nk_ui_focus_press(NkUiFocusGraph *graph, NkUiId id) {
     return nk_ui_focus_take(graph, id, 0u);
 }
 
-bool nk_ui_focus_hold(NkUiFocusGraph *graph, NkUiId id) {
-    if (!nk_ui_focus_press(graph, id)) {
-        return false;
-    }
-    graph->scroll_count = 0u;
-    graph->reveal_frames = 0;
-    return true;
-}
-
 bool nk_ui_focus_owns_horizontal(const NkUiFocusGraph *graph) {
     long cur;
     if (graph == NULL) {
@@ -891,6 +882,15 @@ bool nk_ui_focus_owns_horizontal(const NkUiFocusGraph *graph) {
     cur = nk_ui_focus_find(graph->entries, graph->count, graph->focused);
     return cur >= 0 && nk_ui_focus_enabled(&graph->entries[cur]) &&
            (graph->entries[cur].flags & NK_UI_FOCUS_OWNS_HORIZONTAL) != 0u;
+}
+
+bool nk_ui_focus_hold(NkUiFocusGraph *graph, NkUiId id) {
+    if (!nk_ui_focus_press(graph, id)) {
+        return false;
+    }
+    graph->scroll_count = 0u;
+    graph->reveal_frames = 0;
+    return true;
 }
 
 NkUiId nk_ui_focus_move(NkUiFocusGraph *graph, NkUiNavDir direction) {
