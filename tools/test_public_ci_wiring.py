@@ -1636,6 +1636,7 @@ class JobTimeLimitTests(unittest.TestCase):
         "linux_gcc16": 35,
         "linux_arm64": 35,
         "c_coverage": 105,
+        "windows_vulkan": 75,
     }
 
     def test_each_job_holds_its_own_limit(self) -> None:
@@ -6552,6 +6553,126 @@ class LinuxArm64CanaryWiringTests(unittest.TestCase):
                 self.assertIn(fact, section)
 
 
+class WindowsVulkanWiringTests(unittest.TestCase):
+    """windows_vulkan draws with Vulkan on Windows, on MSYS2's lavapipe, and blocks nothing (#5739)."""
+
+    REGISTER = "Register the lavapipe Vulkan driver and the validation layer"
+    DEVICE = "Check for lavapipe and run the launcher's drawing test on it"
+    SELFTESTS = "Run the graphics selftests on lavapipe"
+    DISPLAY = "Run the display smoke on lavapipe"
+    WINDOW = "Show a built package in a Vulkan window"
+
+    def setUp(self) -> None:
+        self.blocks = _ci_job_blocks()
+        self.block = self.blocks["windows_vulkan"]
+        self.text = "\n".join(self.block)
+
+    def _step_text(self, name: str) -> str:
+        return "\n".join(_required(_ci_step(self.block, name), f"windows_vulkan lost its step {name!r}"))
+
+    def test_is_nightly_hosted_and_read_by_no_gate(self) -> None:
+        self.assertIn("    runs-on: windows-2025", self.text)
+        self.assertIn("    permissions:\n      contents: read\n    needs: [classify]\n", self.text)
+        for event, expected in (("schedule", True), ("workflow_dispatch", True), ("pull_request", False),
+                                ("merge_group", False), ("push", False)):
+            with self.subTest(event=event):
+                context = {"github": {"event_name": event}, "needs": {"classify": {
+                    "result": "success", "outputs": {"allow_substantive": "true", "run_windows": "true"}}}}
+                self.assertEqual(bool(_actions_eval(_job_if(self.block), context)), expected)
+        for name, block in self.blocks.items():
+            if name != "windows_vulkan":
+                self.assertNotIn("windows_vulkan", _uncommented("\n".join(block)), name)
+        self.assertNotIn("windows_vulkan", (ROOT / "tools" / "ci_required.py").read_text(encoding="utf-8"))
+        self.assertNotIn("continue-on-error", self.text)
+
+    def test_installs_the_windows_jobs_packages_with_the_driver_and_the_layer(self) -> None:
+        def packages(job: list[str]) -> set[str]:
+            step = _required(_ci_step(job, "Set up MSYS2 UCRT64"), "no MSYS2 step")
+            return {line.strip().removeprefix("mingw-w64-ucrt-x86_64-") for line in step
+                    if line.strip().startswith("mingw-w64-ucrt-x86_64-")}
+        runtime = self.blocks["windows_runtime"]
+        self.assertEqual(packages(self.block),
+                         (packages(runtime) - {"ccache"}) | {"mesa", "vulkan-validation-layers"})
+        for name in ("Set up Windows CPython 3.15.3", "Pin the Windows Python toolchain (CPython 3.15.3)"):
+            with self.subTest(step=name):
+                self.assertEqual(_uncommented(self._step_text(name)).strip(), _uncommented("\n".join(
+                    _required(_ci_step(runtime, name), f"windows_runtime has no {name!r}"))).strip())
+
+    def test_the_driver_is_registered_where_an_elevated_process_finds_it(self) -> None:
+        # The Vulkan loader ignores these variables in an elevated process, as a hosted runner's is:
+        # a job that relied on one would find no driver.
+        code = _uncommented(self.text)
+        for variable in ("VK_DRIVER_FILES", "VK_ICD_FILENAMES", "VK_LAYER_PATH", "VK_ADD_DRIVER_FILES"):
+            self.assertNotIn(variable, code)
+        text = self._step_text(self.REGISTER)
+        self.assertIn("driver=/ucrt64/share/vulkan/icd.d/lvp_icd.x86_64.json", text)
+        self.assertIn("reg.exe add 'HKLM\\SOFTWARE\\Khronos\\Vulkan\\Drivers' "
+                      "/v \"$driver\" /t REG_DWORD /d 0 /f", text)
+        self.assertIn("reg.exe add 'HKLM\\SOFTWARE\\Khronos\\Vulkan\\ExplicitLayers' "
+                      "/v \"$layer\" /t REG_DWORD /d 0 /f", text)
+        self.assertLess(text.index("cygpath -w"), text.index("export MSYS2_ARG_CONV_EXCL='*'"))
+        self.assertLess(text.index("export MSYS2_ARG_CONV_EXCL='*'"), text.index("reg.exe add"))
+
+    def test_the_device_check_comes_first_and_every_skip_fails(self) -> None:
+        order = [self.REGISTER, self.DEVICE, self.SELFTESTS, self.DISPLAY, self.WINDOW]
+        indexes = [_ci_step_index(self.block, name) for name in order]
+        self.assertEqual(indexes, sorted(indexes))
+        device = self._step_text(self.DEVICE)
+        self.assertIn("NK_UI_VK_REQUIRE=1 mingw32-make", device)
+        self.assertIn("""grep -E '^nk_ui_vk: device "llvmpipe .*", validation layer on$'""", device)
+        selftests = self._step_text(self.SELFTESTS)
+        self.assertEqual(selftests.count("NK_UI_VK_REQUIRE=1 mingw32-make"), 2)
+        self.assertIn("if grep '^SKIP ' \"$log\"; then", selftests)
+        for name in order:
+            self.assertNotIn("        if:", self._step_text(name), name)
+            self.assertIn("          set -euo pipefail", self._step_text(name), name)
+
+    def test_runs_every_selftest_that_honours_the_device_switch(self) -> None:
+        # Failing when a new graphics selftest takes NK_UI_VK_REQUIRE and this job does not run it.
+        makefiles = "".join((ROOT / "mk" / name).read_text(encoding="utf-8")
+                            for name in ("native_ui_tests.mk", "selftests.mk"))
+        targets = set(re.findall(r'echo "FAIL ([a-z0-9-]+) \([^"]*NK_UI_VK_REQUIRE=1', makefiles))
+        self.assertEqual(len(targets), 7, targets)
+        ran = self._step_text(self.DEVICE) + self._step_text(self.SELFTESTS)
+        for target in sorted(targets):
+            with self.subTest(target=target):
+                self.assertRegex(ran, rf"(?<![\w-]){target}(?![\w-])")
+
+    def test_the_display_smoke_needs_the_three_parts_that_draw_with_vulkan(self) -> None:
+        text = self._step_text(self.DISPLAY)
+        patterns = re.findall(r"^ +'(DISPLAY_SMOKE_[^']+)'", text, re.M)
+        self.assertEqual(len(patterns), 3)
+        passes = ("DISPLAY_SMOKE_VRAMDUMP status=PASS bounded_sidecars=1..8 first_present_vblank=1 "
+                  "present_bytes=IDENTICAL png_pixels=IDENTICAL pipeline_cache_exit=PASS",
+                  "DISPLAY_SMOKE_CHEATS-WINDOWED status=PASS frames=6 gdi=PASS vulkan=PASS",
+                  "DISPLAY_SMOKE_DISPLAY_REFUSAL status=PASS reads=8 exit=2 event=display-unsupported guest_started=0")
+        skips = (passes[0].replace("exit=PASS", "exit=SKIP"),
+                 passes[1].replace("vulkan=PASS", "vulkan=NOT_RUN(no_vulkan_device_or_window)"),
+                 "DISPLAY_SMOKE_DISPLAY_REFUSAL status=NOT_RUN reason=no_vulkan_device_or_window exit=0")
+        for pattern, passed, skipped in zip(patterns, passes, skips, strict=True):
+            with self.subTest(pattern=pattern):
+                self.assertRegex(passed, "^" + pattern)
+                self.assertNotRegex(skipped, "^" + pattern)
+
+    def test_the_shown_window_must_be_the_vulkan_one(self) -> None:
+        text = self._step_text(self.WINDOW)
+        test = re.search(r"test_player_package_route\.TestPlayerPackageRoute\.(\w+)", text)
+        self.assertIn('          NK_REQUIRE_VULKAN_WINDOW: "1"', text)
+        self.assertIn("grep -qx 'OK'", text)
+        source = (ROOT / "tools" / "test_player_package_route.py").read_text(encoding="utf-8")
+        body = source.split(f"    def {_matched(test).group(1)}(self)", 1)[1].split("\n    def ", 1)[0]
+        self.assertIn('os.environ.get("NK_REQUIRE_VULKAN_WINDOW") == "1"', body)
+        self.assertIn('"BOOT_EVENT phase=window_ready backend=vulkan"', body)
+
+    def test_docs_describe_the_job(self) -> None:
+        section = _markdown_section((ROOT / "docs" / "CI.md").read_text(encoding="utf-8"),
+                                    "### Windows drawing on lavapipe")
+        for fact in ("`windows_vulkan`", "`mingw-w64-ucrt-x86_64-mesa`", "`VK_DRIVER_FILES`", "elevated",
+                     "`NK_REQUIRE_VULKAN_WINDOW=1`", "Not required", "#5739"):
+            with self.subTest(fact=fact):
+                self.assertIn(fact, section)
+
+
 class MergeQueueTriggerWiringTests(unittest.TestCase):
     """``merge_group`` is additive: it adds a trigger and changes no existing event's behaviour."""
 
@@ -6752,8 +6873,9 @@ class CiRunHarness(unittest.TestCase):
     HEAVY = frozenset({"python_tools", "native_tools", "linux_gcc16", "linux_arm64", "android_build",
                        "windows_runtime", "windows_installer", "coverage_upload", "guest_fixtures"})
     #: Routed like a heavy job, but only on the nightly schedule and a manual run, so it never holds
-    #: back a pull request's or a landing batch's verdict (c_coverage, docs/CI.md "Coverage").
-    NIGHTLY = frozenset({"c_coverage"})
+    #: back a pull request's or a landing batch's verdict (c_coverage, docs/CI.md "Coverage";
+    #: windows_vulkan, "Windows drawing on lavapipe").
+    NIGHTLY = frozenset({"c_coverage", "windows_vulkan"})
     NIGHTLY_EVENTS = frozenset({"schedule", "workflow_dispatch"})
     LIGHT = QUICK | LIGHT_ONLY
     FULL = QUICK | FULL_ONLY

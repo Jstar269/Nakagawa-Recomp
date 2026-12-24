@@ -3565,6 +3565,8 @@ class TestPlayerPackageRoute(unittest.TestCase):
         # On the real driver: the runtime opened a window backend, not the offscreen one.
         self.assertIn("BOOT_EVENT phase=window_ready backend=", events)
         self.assertNotIn("backend=offscreen", events)
+        if os.environ.get("NK_REQUIRE_VULKAN_WINDOW") == "1":  # set where CI provides a driver (#5739)
+            self.assertIn("BOOT_EVENT phase=window_ready backend=vulkan", events)
         self.assertIn(f"BOOT_EVENT phase=headless_acceptance status=PASS presented_frames={FRAMES}",
                       events)
         try:

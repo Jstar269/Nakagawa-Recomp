@@ -4664,6 +4664,177 @@ jobs:
             throw 'The two Setup.exe builds are not byte-identical.'
           }
 
+  windows_vulkan:
+    name: Windows Vulkan on lavapipe (informational)
+    # The Windows drawing tests that need a Vulkan device (#5739). A hosted Windows machine has
+    # none, so in windows_runtime they skip. This job installs MSYS2's Mesa, whose lavapipe is a
+    # Vulkan driver in software, and here a skip fails. It is not required (ci_required does not
+    # need it) and runs only on the nightly schedule and on a manual run, like c_coverage and for
+    # its reason: a pull request's verdict waits for the whole CI run. A job of its own, because
+    # Mesa's opengl32.dll and the registered driver would change what windows_runtime tests
+    # (docs/CI.md, "Windows drawing on lavapipe").
+    runs-on: windows-2025
+    permissions:
+      contents: read
+    needs: [classify]
+    if: >-
+      ${{ always() && needs.classify.result == 'success' &&
+          needs.classify.outputs.allow_substantive == 'true' &&
+          needs.classify.outputs.run_windows == 'true' &&
+          (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}
+    timeout-minutes: 75
+    # The build identity, as in windows_runtime.
+    env:
+      SR_SOURCE_COMMIT: ${{ github.sha }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Windows CPython 3.15.3
+        id: windows-cpython
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.15.3"
+          architecture: x64
+
+      - name: Set up MSYS2 UCRT64
+        uses: msys2/setup-msys2@44f5200f40cc9c28b5d3fdc83540783f92d61f5e # v2.35.0
+        with:
+          msystem: UCRT64
+          # windows_runtime's packages without ccache, plus Mesa's lavapipe driver and the
+          # validation layer, which the FSR 3 selftest needs. Like that job's, they are the
+          # current MSYS2 packages, and setup-msys2 keeps its own cache of them.
+          update: false
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-make
+            mingw-w64-ucrt-x86_64-mesa
+            mingw-w64-ucrt-x86_64-python
+            mingw-w64-ucrt-x86_64-sdl3
+            mingw-w64-ucrt-x86_64-sdl3-ttf
+            mingw-w64-ucrt-x86_64-vulkan-headers
+            mingw-w64-ucrt-x86_64-vulkan-loader
+            mingw-w64-ucrt-x86_64-vulkan-validation-layers
+
+      # As in windows_runtime.
+      - name: Pin the Windows Python toolchain (CPython 3.15.3)
+        shell: pwsh
+        env:
+          PYTHON_EXE: ${{ steps.windows-cpython.outputs.python-path }}
+        run: |
+          $version = & $env:PYTHON_EXE -c "import sys; print('.'.join(map(str, sys.version_info[:3])))"
+          if ($LASTEXITCODE -ne 0 -or $version -ne "3.15.3") {
+            throw "Expected Windows CPython 3.15.3, got '$version'"
+          }
+          $pythonPath = $env:PYTHON_EXE.Replace('\', '/')
+          $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+          [System.IO.File]::AppendAllText($env:GITHUB_ENV, "PYTHON=$pythonPath`n", $utf8NoBom)
+
+      # The driver goes into the registry, not into VK_DRIVER_FILES: the hosted runner is elevated,
+      # and the Vulkan loader ignores VK_DRIVER_FILES, VK_ICD_FILENAMES and VK_LAYER_PATH in an
+      # elevated process. HKLM is the place it reads there. Only lavapipe is registered, not the
+      # package's second driver (dzn, over Direct3D 12), so no test can choose another device.
+      - name: Register the lavapipe Vulkan driver and the validation layer
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          driver=/ucrt64/share/vulkan/icd.d/lvp_icd.x86_64.json
+          layer=/ucrt64/bin/VkLayer_khronos_validation.json
+          for manifest in "$driver" "$layer"; do
+            if [ ! -f "$manifest" ]; then
+              echo "MSYS2's packages did not install $manifest" >&2
+              exit 1
+            fi
+          done
+          driver="$(cygpath -w "$driver")"
+          layer="$(cygpath -w "$layer")"
+          # reg.exe's /v, /t, /d and /f are options, not paths to convert.
+          export MSYS2_ARG_CONV_EXCL='*'
+          reg.exe add 'HKLM\SOFTWARE\Khronos\Vulkan\Drivers' /v "$driver" /t REG_DWORD /d 0 /f
+          reg.exe add 'HKLM\SOFTWARE\Khronos\Vulkan\ExplicitLayers' /v "$layer" /t REG_DWORD /d 0 /f
+
+      # The device check, before anything else runs: the launcher's own drawing test names the device
+      # it drew on, and with NK_UI_VK_REQUIRE=1 it fails, with its reason, when there is none.
+      # VK_LOADER_DEBUG has the loader say which drivers it found and why one did not load.
+      - name: Check for lavapipe and run the launcher's drawing test on it
+        shell: msys2 {0}
+        env:
+          VK_LOADER_DEBUG: error,warn,driver
+        run: |
+          set -euo pipefail
+          log="$(cygpath -u "$RUNNER_TEMP")/vulkan-device.log"
+          NK_UI_VK_REQUIRE=1 mingw32-make --no-print-directory CC=gcc VULKAN_SDK=/ucrt64 \
+            nk-ui-vk-selftest 2>&1 | tee "$log"
+          if ! tr -d '\r' < "$log" | grep -E '^nk_ui_vk: device "llvmpipe .*", validation layer on$'; then
+            echo "the drawing test did not run on lavapipe with the validation layer" >&2
+            exit 1
+          fi
+
+      # The other six tests that skip in windows_runtime's native core suite: the pause menu's
+      # drawing, smooth motion, Anime4K, FSR 1 and FSR 3's two. Frame generation runs its refusal
+      # cell alone, as on Linux: it needs 32-lane subgroups, which lavapipe does not have.
+      - name: Run the graphics selftests on lavapipe
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          log="$(cygpath -u "$RUNNER_TEMP")/vulkan-selftests.log"
+          NK_UI_VK_REQUIRE=1 mingw32-make --no-print-directory CC=gcc VULKAN_SDK=/ucrt64 \
+            ace-ui-selftest ace-smooth-selftest anime4k-selftest fsr1-selftest \
+            fsr3-pass-selftest 2>&1 | tee "$log"
+          NK_UI_VK_REQUIRE=1 mingw32-make --no-print-directory CC=gcc VULKAN_SDK=/ucrt64 \
+            fsr3-fg-pass-selftest FSR3FG_PASS_ARGS="--cell G-R" 2>&1 | tee -a "$log"
+          if grep '^SKIP ' "$log"; then
+            echo "a graphics selftest skipped on lavapipe" >&2
+            exit 1
+          fi
+
+      # The smoke's own exit code stays 0 when a part finds no Vulkan window, so each of the three
+      # parts that need one must have printed its PASS: the shader cache, the cheats marker and
+      # the refused display.
+      - name: Run the display smoke on lavapipe
+        shell: msys2 {0}
+        env:
+          MSYS2_PATH_TYPE: inherit
+        run: |
+          set -euo pipefail
+          command -v pwsh
+          log="$(cygpath -u "$RUNNER_TEMP")/vulkan-display-smoke.log"
+          mingw32-make --no-print-directory -j4 CC=gcc VULKAN_SDK=/ucrt64 display-smoke-run 2>&1 | tee "$log"
+          for passed in \
+              'DISPLAY_SMOKE_VRAMDUMP status=PASS .* pipeline_cache_exit=PASS' \
+              'DISPLAY_SMOKE_CHEATS-WINDOWED status=PASS .* gdi=PASS vulkan=PASS' \
+              'DISPLAY_SMOKE_DISPLAY_REFUSAL status=PASS '; do
+            if ! grep -E "^$passed" "$log"; then
+              echo "no line '$passed': that part of the display smoke did not run on Vulkan" >&2
+              exit 1
+            fi
+          done
+
+      # #4976's test builds a package and shows it in a real window on a desktop of its own. It
+      # accepts any window (without a driver, the GDI fallback's); NK_REQUIRE_VULKAN_WINDOW=1 makes
+      # it need the Vulkan one. It checks the pictures the window presented, pixel for pixel.
+      - name: Show a built package in a Vulkan window
+        shell: msys2 {0}
+        timeout-minutes: 25
+        env:
+          MSYS2_PATH_TYPE: inherit
+          VULKAN_SDK: /ucrt64
+          MAKEFLAGS: -j4
+          NK_REQUIRE_VULKAN_WINDOW: "1"
+        run: |
+          set -euo pipefail
+          command -v git >/dev/null || export PATH="$PATH:/c/Program Files/Git/cmd"
+          command -v pwsh
+          command -v git
+          py="$(cygpath -u "$PYTHON")"
+          log="$(cygpath -u "$RUNNER_TEMP")/vulkan-window.log"
+          PYTHONPATH=tools "$py" -m unittest -v \
+            test_player_package_route.TestPlayerPackageRoute.test_built_package_presents_in_a_shown_window_on_a_desktop_of_its_own \
+            2>&1 | tee "$log"
+          tail -n 1 "$log" | tr -d '\r' | grep -qx 'OK'
+
   ci_quick:
     # The aggregate of a light run (docs/CI.md, "Quick and full checks"). Green means
     # the quick checks passed and nothing more: `CI required` below does not run on a

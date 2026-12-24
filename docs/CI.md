@@ -33,9 +33,9 @@ case-insensitive `true` or `false`; missing or malformed control state is red.
 | Mixed documentation/native changes | classification, hygiene/security, Python tooling, native/translation, Windows, Windows installer, CI required | none of the applicable product gates |
 | Ordinary push to `main` after a validated merge, including one with a path the classifier does not recognise | classification, hygiene/security with its Markdown step when needed and its compact main smoke steps, CI required | expensive platform matrix; the merged PR (or batch) carried it, and an unrecognised path already forced the full matrix there |
 | Workflow push to `main` (a changed workflow, action, CI classifier, aggregate or shard planner), or a push whose change set cannot be read | the full applicable validation above; the main smoke commands run in the `core` part of `native_tools`, so hygiene's main smoke steps skip | none of the substantive public gates |
-| Manual `workflow_dispatch` ([not on a pull request's branch](#a-manual-run-on-a-pull-requests-branch-blocks-its-commit)) | the full matrix, Windows installer, full Python tier, C coverage and the release prerequisites route, regardless of paths | none |
-| Nightly schedule (`17 3 * * *` UTC) | the full matrix, Windows installer, full Python tier, C coverage and the release prerequisites route | none |
-| Merge-queue group (`merge_group`, `checks_requested`) | the full matrix, as for a manual dispatch but without C coverage or the release prerequisites route, regardless of paths; every required check reports on the group commit | none |
+| Manual `workflow_dispatch` ([not on a pull request's branch](#a-manual-run-on-a-pull-requests-branch-blocks-its-commit)) | the full matrix, Windows installer, full Python tier, C coverage, the Windows drawing job and the release prerequisites route, regardless of paths | none |
+| Nightly schedule (`17 3 * * *` UTC) | the full matrix, Windows installer, full Python tier, C coverage, the Windows drawing job and the release prerequisites route | none |
+| Merge-queue group (`merge_group`, `checks_requested`) | the full matrix, as for a manual dispatch but without C coverage, the Windows drawing job or the release prerequisites route, regardless of paths; every required check reports on the group commit | none |
 
 ### A manual run on a pull request's branch blocks its commit
 
@@ -78,7 +78,7 @@ beside them), make 23, a fifth and a sixth Python shard (#3166) make 25, and ins
 Windows-runtime changes add one path-gated Windows installer job. The nightly schedule and a manual
 run add the informational C coverage job (`c_coverage`): 27 jobs in all, with the installer job
 they also run. The Linux arm64 canary (`linux_arm64`, [#3444](https://github.com/Jstar269/nakagawa-recomp/issues/3444))
-makes 28. Nothing was dropped and no
+makes 28, and the nightly and manual Windows drawing job (`windows_vulkan`, #5739) 29. Nothing was dropped and no
 command changed; jobs were merged and their steps run one after another. Three things differ in
 when or how a step runs, and none of them skips a step
 where it ran before:
@@ -109,6 +109,7 @@ The jobs:
 | `native_tools` | 3 parts, 7.9-9.2 min | 5 parts since #3166 ([Native gates in parallel parts](#native-gates-in-parallel-parts)): `core`, `translation`, `gpu`, `player`, `routes`, medians 7.0-15.1 min over 12 successful full runs (measured 2026-11-27 to 2026-11-28: core 15.1, translation 9.1, gpu 12.9, player 12.3, routes 7.0), against 6.4-12.9 expected from the step medians |
 | `python_tools` | 6 shards, 4.2-18.2 min | 6 shards since #3166, `test_production_smoke` planned class by class. With the weights of 2026-12-21 each plans to 622 s (about 10.4 min; expected, no hosted run has measured this plan yet). With the weights before those, shard 0 took 0.7-0.9 min and the slowest shard 11.5-19.8 min in three full runs. Before #3166, 4 shards of whole modules: `test_production_smoke` alone, planned at about 16 min, and three planned at about 14 min; medians 16.4-19.7 min a shard over 50 successful full runs (measured 2026-11-26 to 2026-11-28: the `test_production_smoke` shard 18.5, the others 16.4, 19.7 and 18.4) |
 | `windows_runtime` | 6 parts, 4.2-9.7 min (4.5-12.0 in run 42258417250) | 6 groups of parts since #3166, medians 8.9-13.3 min over 21 completed full runs (measured 2026-11-27 to 2026-11-28: smoke-ladder-fuzz 10.9, player 10.0, homebrew 10.2, routes 13.3, cosim 8.9, selftests 11.3), against 9.3-13.6 expected (smoke-ladder-fuzz 13.1, player 10.1, homebrew 10.5, cosim 9.3, selftests 12.4, each the sum of its steps' medians, about half a minute under a whole job; routes at its measured 13.6). Before #3166, 4 groups, 8.1-13.9 min in run 43055225113 (smoke 8.1, routes 13.9, selftests 9.3, ladder-fuzz 9.7), medians 7.3-25.0 min over the 20 full runs of 2026-11-25 to 2026-11-26 (smoke 25.0, selftests 20.1, routes 13.6, ladder-fuzz 7.3) |
+| `windows_vulkan` ("Windows Vulkan on lavapipe (informational)") | not present | 1 `windows-2025` job, added later, on the nightly schedule and a manual run only (not required; [Windows drawing on lavapipe](#windows-drawing-on-lavapipe)) |
 | `windows_installer` | — | 1 `windows-2025` job on installer and Windows-runtime routes; reuses the Windows player package artifact |
 | `android_build` ("Android launcher build") | not present | 1 job, added later |
 | `ci_required` | 1 job | unchanged on a full run; does not run on a quick one |
@@ -1278,6 +1279,42 @@ CI.
   `tools/test_public_ci_wiring.py` (`LinuxArm64CanaryWiringTests`) pins this. Making it
   required follows the same criteria as the GCC 16 canary, judged on this job's own runs.
 
+### Windows drawing on lavapipe
+
+The hosted Windows machines have no Vulkan driver, so in `windows_runtime` everything that draws with
+Vulkan skips, though nearly every Windows PC plays that way. The `windows_vulkan` job
+([#5739](https://github.com/Jstar269/nakagawa-recomp/issues/5739)) installs MSYS2's
+`mingw-w64-ucrt-x86_64-mesa`, whose lavapipe is a Vulkan driver in software, and
+`mingw-w64-ucrt-x86_64-vulkan-validation-layers`, and runs what skips there:
+
+- the seven graphics selftests that take `NK_UI_VK_REQUIRE=1`: the launcher's drawing
+  (`nk-ui-vk-selftest`), the pause menu's (`ace-ui-selftest`), smooth motion, Anime4K, FSR 1 and FSR 3's
+  two. Frame generation runs its refusal cell (G-R) alone, as on Linux;
+- `display-smoke-run`, whose log must hold the PASS lines of its three parts that need Vulkan: the shader
+  cache, the cheats marker and the refused display;
+- the test of #4976, which builds a package and shows it in a real window. With
+  `NK_REQUIRE_VULKAN_WINDOW=1` that window must be the Vulkan one, not the GDI fallback.
+
+A skip fails the job. The first test is also the device check: its log must name `llvmpipe` and the
+validation layer before anything else runs.
+
+The job writes the driver and the layer into the registry (`HKLM\SOFTWARE\Khronos\Vulkan`) instead of
+setting `VK_DRIVER_FILES`. A hosted runner is elevated, and the Vulkan loader ignores that variable in an
+elevated process ([the loader's own
+documentation](https://github.com/KhronosGroup/Vulkan-Loader/blob/main/docs/LoaderDriverInterface.md#exception-for-elevated-privileges)).
+On your own PC, use the variable from a terminal that is not elevated and leave the registry alone.
+
+It is a separate job because Mesa also installs an `opengl32.dll`, and a registered driver would change
+what `windows_runtime` tests. Its packages come as that job's do: current MSYS2 packages, kept by
+`setup-msys2`'s own cache. It has no compiler cache.
+
+Not required: `ci_required` neither needs nor reads it. It runs on the nightly schedule and on a manual
+run only, because a pull request's verdict waits for the whole CI run. Its limit is 75 minutes. No hosted
+run has measured the job yet.
+
+It does not run the GE's own GPU selftests (`gpu-coherence-selftest` and the others of the Linux `gpu`
+part) and shows nothing about a real graphics card's driver.
+
 ## Local readiness before opening a pull request
 
 Discover the available build and verification surfaces first:
@@ -2122,7 +2159,7 @@ as described below.
 
 | Check the verdict judges | Behaviour on a group commit |
 | --- | --- |
-| `CI required` | `ci.yml` runs the complete matrix, as for a manual dispatch, except the informational C coverage job and the release prerequisites route. `hygiene` and `public_export` run ungated. |
+| `CI required` | `ci.yml` runs the complete matrix, as for a manual dispatch, except the informational C coverage and Windows drawing jobs and the release prerequisites route. `hygiene` and `public_export` run ungated. |
 | `Hygiene and security` | Ungated, as on every event. |
 | `OSV Vulnerability Scan` | `osv-scanner.yml` already triggers on `merge_group`. |
 | `dependency-review` | Passes `base-ref` and `head-ref` from the group payload. On a pull request they are empty, which the action reads as unset. |
@@ -2897,6 +2934,7 @@ first on `PATH` (#294). The contract is explicit:
 | Linux jobs (`hygiene`, `public_export`, `guest_fixtures`, `python_tools`, `native_tools`) | `actions/setup-python` CPython 3.15.3 |
 | `classify` and `ci_required` | the runner image's own `python`: these two jobs have no `actions/setup-python` step |
 | `windows_runtime` (MSYS2 UCRT64 shell) | Windows CPython 3.15.3 from `actions/setup-python`, passed through `PYTHON`; MSYS2's UCRT64 Python 3.14.11 is not used for repository tools |
+| `windows_vulkan` (MSYS2 UCRT64 shell) | as `windows_runtime` |
 | Local Windows runs | Windows CPython 3.15.x from the python.org installer; set `PYTHON` explicitly when MSYS2 comes first on `PATH` |
 
 Stages that invoke the repository's PowerShell asset-copy script opt into
