@@ -3008,6 +3008,8 @@ static const struct {
     {"alice", "", "<alice> and <ALICE>", "<<user>> and <<user>>"},
     {"path", "", "path> and <path and <PATH>", "<user>> and <<user> and <<user>>"},
     {"host", "user", "<host> <user> host user", "<host> <user> <user> <host>"},
+    {"\u674e", "", "\u674e, \u674e.iso and \u674e_run", "<user>, <user>.iso and \u674e_run"},
+    {"\u00e9", "\u0416", "\u00e9_run on \u0416", "<user>_run on <host>"},
 };
 
 /* Report this game: the discussion link, the search link, the known causes

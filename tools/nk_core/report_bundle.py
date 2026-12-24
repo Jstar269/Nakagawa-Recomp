@@ -170,12 +170,14 @@ def _path_regex(path: str) -> re.Pattern[str] | None:
 
 
 def _name_regex(name: str) -> re.Pattern[str] | None:
-    """A name of two characters or more as a whole word in any case, as Copy details masks it
-    (#5038): a single letter is left, so the words "a" and "I" stay."""
+    """A name of two UTF-8 bytes or more as a whole word in any case, as Copy details masks it
+    (#5038): a single ASCII letter is left, so the words "a" and "I" stay. The player's
+    player_dev_log_redact counts bytes too, so a name of one Chinese character is masked."""
     name = name.strip()
-    if len(name) < 2:
+    size = len(name.encode("utf-8", "surrogatepass"))
+    if size < 2:
         return None
-    if len(name) < 3:
+    if size < 3:
         return re.compile(r"(?<![A-Za-z0-9])" + re.escape(name) + r"(?![A-Za-z0-9])", re.IGNORECASE)
     return re.compile(r"(?<![A-Za-z0-9_])" + re.escape(name) + r"(?![A-Za-z0-9_])", re.IGNORECASE)
 
@@ -221,6 +223,13 @@ def _marker_or(replacement: str) -> Callable[[re.Match[str]], str]:
     return replace
 
 
+def _spellings(values: Iterable[str]) -> list[str]:
+    """Each value as it is and as JSON escapes it (``\\u00fc`` for u-umlaut), longest first, so a
+    JSON line quoted in a log hides a name like any other line."""
+    found = [spelling for value in values for spelling in (value, json.dumps(value)[1:-1])]
+    return sorted(dict.fromkeys(found), key=len, reverse=True)
+
+
 def redact_text(text: str, identity: Identity) -> str:
     """The text with the home folder as ``~``, the account name as ``<user>`` and the machine
     name as ``<host>``. The home folder is found both as the known value and by shape
@@ -229,7 +238,7 @@ def redact_text(text: str, identity: Identity) -> str:
     too. A path on another drive or a UNC share is ``<path>``, the rest of its line too (#4327).
     The sound device an ``audio:`` line names is ``<device>``."""
     text = _AUDIO_DEVICE.sub(_mask_audio_device, text)
-    for home in sorted(identity.home_dirs, key=len, reverse=True):
+    for home in _spellings(identity.home_dirs):
         pattern = _path_regex(home)
         if pattern is not None:
             text = pattern.sub("~", text)
@@ -240,15 +249,36 @@ def redact_text(text: str, identity: Identity) -> str:
     text = _USERS_DIR.sub(users_dir, text)
     text = _POSIX_HOME.sub(users_dir, text)
     text = _redact_outside_paths(text)
-    for name in sorted(identity.user_names, key=len, reverse=True):
+    for name in _spellings(identity.user_names):
         pattern = _name_regex(name)
         if pattern is not None:
             text = pattern.sub(_marker_or("<user>"), text)
-    for host in sorted(identity.host_names, key=len, reverse=True):
+    for host in _spellings(identity.host_names):
         pattern = _name_regex(host)
         if pattern is not None:
             text = pattern.sub(_marker_or("<host>"), text)
     return text
+
+
+def _redact_json(value: object, identity: Identity) -> object:
+    """Parsed JSON with every string redacted, keys included. The values are redacted, never the
+    serialized text: its escapes split a name that is not plain ASCII, so only part of it matched.
+    Keys that become equal are numbered, so none is lost."""
+    if isinstance(value, str):
+        return redact_text(value, identity)
+    if isinstance(value, list):
+        return [_redact_json(item, identity) for item in value]
+    if isinstance(value, dict):
+        out: dict[str, object] = {}
+        for key, item in value.items():
+            shown = base = redact_text(str(key), identity)
+            count = 1
+            while shown in out:
+                count += 1
+                shown = f"{base} ({count})"
+            out[shown] = _redact_json(item, identity)
+        return out
+    return value
 
 
 # --------------------------------------------------------------------------------------------
@@ -376,8 +406,9 @@ def _slug(text: str, fallback: str) -> str:
 
 
 def _read_allowed(path: Path, limit: int, plan: BundlePlan, label: str,
-                  identity: Identity) -> BundleEntry | None:
-    """Read one allow-listed file: refuse it by rule, require plain text, keep a tail, redact."""
+                  identity: Identity | None) -> BundleEntry | None:
+    """Read one allow-listed file: refuse it by rule, require plain text, keep a tail, redact.
+    With no ``identity`` the text comes back as read, for a caller that redacts it as JSON."""
     # The rules judge the name inside the bundle, not the folders above the source file.
     reason = exclusion_reason(label)
     if reason:
@@ -404,7 +435,8 @@ def _read_allowed(path: Path, limit: int, plan: BundlePlan, label: str,
     if not looks_like_text(text.encode("utf-8") if encoding else raw):
         plan.skipped.append((label, "is not plain text"))
         return None
-    text = redact_text(text, identity)
+    if identity is not None:
+        text = redact_text(text, identity)
     note = f"first {cut} bytes left out" if cut else ""
     if cut:
         text = f"[{cut} earlier bytes left out]\n" + text
@@ -439,7 +471,7 @@ def flight_recorder_summary(path: Path, identity: Identity) -> str:
                 summary[f"{key}_count"] = len(value)
     else:
         summary["note"] = "the file is not a JSON object"
-    return redact_text(json.dumps(_scrub_json(summary), indent=2, sort_keys=True), identity)
+    return json.dumps(_redact_json(_scrub_json(summary), identity), indent=2, sort_keys=True)
 
 
 def _newest(paths: Iterable[Path]) -> list[Path]:
@@ -729,11 +761,12 @@ def build_plan(inputs: ReportInputs, identity: Identity, project_root: Path,
             if (logs / name).is_file():
                 take(logs / name, f"logs/{name}", MAX_LOG_BYTES)
     for path in settings_files(inputs.config_dir):
-        entry = _read_allowed(path, MAX_SMALL_BYTES, plan, f"settings/{path.name}", identity)
+        entry = _read_allowed(path, MAX_SMALL_BYTES, plan, f"settings/{path.name}", None)
         if entry is None:
             continue
         try:
-            scrubbed = json.dumps(_scrub_json(json.loads(entry.data.decode("utf-8"))), indent=2, sort_keys=True)
+            settings = _scrub_json(json.loads(entry.data.decode("utf-8")))
+            scrubbed = json.dumps(_redact_json(settings, identity), indent=2, sort_keys=True)
             entry = BundleEntry(entry.arcname, (scrubbed + "\n").encode("utf-8"), entry.note)
         except ValueError:
             # Not valid JSON, so its keys cannot be found to redact: it could carry the nickname
@@ -762,7 +795,12 @@ def build_plan(inputs: ReportInputs, identity: Identity, project_root: Path,
             except (OSError, ValueError) as exc:
                 plan.skipped.append(("flight-recorder summary", f"could not be summarised ({exc})"))
 
-    doctor_text = redact_text(doctor(project_root), identity)
+    # nk_doctor prints JSON; a sentence saying why there are no results is plain text.
+    doctor_text = doctor(project_root)
+    try:
+        doctor_text = json.dumps(_redact_json(json.loads(doctor_text), identity), indent=2, sort_keys=True)
+    except ValueError:
+        doctor_text = redact_text(doctor_text, identity)
     plan.entries.append(BundleEntry("nk_doctor.txt", (doctor_text.rstrip() + "\n").encode("utf-8")))
     about = build_about(inputs, plan.entries, project_root, now, gpu, memory,
                         lambda text: redact_text(text, identity))
