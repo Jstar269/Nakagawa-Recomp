@@ -13,10 +13,8 @@ carries no frozen counts: verify current state on the linked live issue.
 
 ## Releases and the development version
 
-The latest release is v0.0.4, a pre-release ([notes](RELEASE_NOTES_v0.0.4.md)). `main` is the development line
-toward v0.1.0, and its builds call themselves `0.1.0-dev`. The
-[v0.1.0 milestone](https://github.com/Jstar269/nakagawa-recomp/milestone/3) lists the work planned for it; this
-summary names none of it.
+The first full release is [v0.1.0](RELEASE_NOTES_v0.1.0.md). The player and release manifest both use
+`0.1.0` at the freeze. Development continues on `main`.
 
 ## Live work areas
 
