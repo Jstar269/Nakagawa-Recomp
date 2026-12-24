@@ -3845,6 +3845,62 @@ static void test_every_page_opens_at_its_top(void) {
     g_flow_text_size_pct = saved_text_size_pct;
 }
 
+/* The pages whose text scrolls in a box of its own, and the two the box or the foot was made
+   for: the last button is where it stays from the first frame on, in view (#4837). */
+static void test_card_buttons_stay_put_as_the_page_opens(void) {
+    static const struct { FlowCase which; NkUiId button; } pages[] = {
+        {FLOW_SETTINGS_ONLINE_PLAY_CARD, PLAYER_UI_ID_ONLINE_PLAY_CHANGE_SERVER},
+        {FLOW_SETTINGS_ACHIEVEMENTS_CARD, PLAYER_UI_ID_ACHIEVEMENTS_NOT_NOW},
+        {FLOW_SETTINGS_ONLINE, PLAYER_UI_ID_SETTINGS_BACK},
+        {FLOW_ERROR_REASON_2047, PLAYER_UI_ID_ERROR_COPY},
+        {FLOW_SETTINGS_ACCESSIBILITY, PLAYER_UI_ID_SETTINGS_BACK},
+        {FLOW_SETTINGS_FONTS, PLAYER_UI_ID_SETTINGS_BACK}
+    };
+    const int saved_text_size_pct = g_flow_text_size_pct;
+    for (size_t z = 0u; z < sizeof(k_opening_sizes) / sizeof(k_opening_sizes[0]); ++z) {
+        const int w = k_opening_sizes[z].w, h = k_opening_sizes[z].h;
+        const NkUiViewport viewport = launcher_viewport(w, h, 1.0f);
+        const NkUiScale scale = nk_ui_scale_for_viewport(&viewport);
+        g_flow_text_size_pct = k_opening_sizes[z].pct;
+        for (size_t p = 0u; p < sizeof(pages) / sizeof(pages[0]); ++p) {
+            NkUiRect first = {0}, now = {0}, bar = {0};
+            NkUiScrollState card = {0.0f, 0.0f, 0.0f};
+            bool still = true;
+            NkUi *ui = NULL;
+            (void)flow_case_layout(FLOW_SETTINGS, w, h, &ui);
+            CHECK(ui != NULL, "lay the page before out");
+            if (ui == NULL) continue;
+            g_flow_width = scale.logical_w;
+            g_flow_height = scale.logical_h;
+            nk_ui_open_page(ui);
+            for (int frame = 0; frame < 5 && still; ++frame) {
+                nk_ui_begin(ui, 0.0);
+                if (frame == 0) nk_ui_focus(ui, pages[p].button);
+                (void)draw_flow_case(ui, pages[p].which);
+                (void)end_frame(ui);
+                still = nk_ui_element_rect(ui, pages[p].button, &now) &&
+                        nk_ui_element_rect(ui, FLOW_ID_PROMPTS, &bar) &&
+                        now.y + now.h <= bar.y && nk_ui_scroll_state(ui, FLOW_ID_CARD, &card) &&
+                        card.offset < 0.5f;
+                if (frame == 0) first = now;
+                /* The room a last layout gives is in whole px (scr_flow_text_max). */
+                still = still && fabsf(now.y - first.y) <= 1.0f;
+                if (!still) {
+                    fprintf(stderr, "  page %d at %d x %d, %d%% text: the button at %.1f in frame 1 "
+                            "is at %.1f in frame %d, the card scrolled %.1f\n", (int)pages[p].which,
+                            w, h, k_opening_sizes[z].pct, (double)first.y, (double)now.y,
+                            frame + 1, (double)card.offset);
+                }
+            }
+            CHECK(still, "a card's buttons are in place from its first frame");
+            g_flow_width = 1280.0f;
+            g_flow_height = 800.0f;
+            nk_ui_destroy(ui);
+        }
+    }
+    g_flow_text_size_pct = saved_text_size_pct;
+}
+
 static bool dump_flow_case_sized(FlowCase which, int width, int height, char *dump, size_t cap) {
     NkUi *ui = NULL;
     const NkUiDrawList *draw = flow_case_layout(which, width, height, &ui);
@@ -10794,8 +10850,8 @@ static bool online_play_card_reads(int width, int height, int text_pct, bool mus
         page.type = NK_UI_EV_PAGE;
         page.down = true;
         page.dir = NK_UI_DIR_RIGHT;
-        stage = "Page Down";
         if (ok) {
+            stage = "Page Down";
             nk_ui_push_event(ui, &page);
             draw = flow_case_redraw(ui, FLOW_SETTINGS_ONLINE_PLAY_CARD, width, height);
             ok = nk_ui_scroll_state(ui, PLAYER_UI_ID_ONLINE_PLAY_CONSENT_TEXT, &state) &&
@@ -10803,14 +10859,14 @@ static bool online_play_card_reads(int width, int height, int text_pct, bool mus
                  draw_shows(draw, "NOT NOW");
         }
         page.dir = NK_UI_DIR_LEFT;
-        stage = "Page Up";
+        if (ok) stage = "Page Up";
         for (int i = 0; ok && i < 8; ++i) {
             nk_ui_push_event(ui, &page);
             draw = flow_case_redraw(ui, FLOW_SETTINGS_ONLINE_PLAY_CARD, width, height);
         }
         ok = ok && nk_ui_scroll_state(ui, PLAYER_UI_ID_ONLINE_PLAY_CONSENT_TEXT, &state) &&
              state.offset < 0.5f && draw_shows(draw, "Online play lets this game");
-        stage = "wheel";
+        if (ok) stage = "wheel";
         if (ok && nk_ui_element_rect(ui, PLAYER_UI_ID_ONLINE_PLAY_CONSENT_TEXT, &box)) {
             NkUiEvent wheel;
             memset(&wheel, 0, sizeof(wheel));
@@ -22328,6 +22384,7 @@ int main(int argc, char **argv) {
     test_build_bar_shows_compiled_parts();
     test_up_shows_the_top_of_the_page();
     test_every_page_opens_at_its_top();
+    test_card_buttons_stay_put_as_the_page_opens();
     test_library_demos();
     test_library_render_notices();
     test_title_render_notice_full_text();

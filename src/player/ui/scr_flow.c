@@ -187,10 +187,25 @@ bool scr_flow_foot(NkUi *ui) {
                          : nk_ui_begin_container(ui, FLOW_ID_FOOT, &column, NULL);
 }
 
+/* A column that holds a card whose long text (`text`) scrolls in its own box between the title
+   and the buttons. The text's room comes from the last layout (scr_flow_text_max); in a card's
+   first frame there is none, so the column is held to the card's room and the layout itself
+   shrinks the box, the only part that can give way. The first frame then has the buttons where
+   the next ones do (#4837). Ends with nk_ui_end_container. */
+bool scr_flow_fit_begin(NkUi *ui, NkUiId text, float height) {
+    NkUiLayout column = layout_make(NK_UI_LAYOUT_COLUMN, sizing_grow(), sizing_fit(),
+                                    NK_UI_DIALOG_GAP);
+    NkUiScrollState state;
+    if (!nk_ui_scroll_state(ui, text, &state)) {
+        column.height.max = scr_flow_room(height) - NK_UI_DIALOG_PAD_TOP - NK_UI_DIALOG_PAD_BOTTOM;
+    }
+    return nk_ui_begin_container(ui, FLOW_ID_FIT, &column, NULL);
+}
+
 /* The most a card's scrolling text may take: what the card, at most the room between the bars,
    leaves after its other lines and buttons, as the last layout measured them (the card's
-   content less the text's own height). Before a first layout,
-   half the card. Never under three lines of `role`, so a window too small for
+   content less the text's own height). No limit before a first layout, whose column
+   (scr_flow_fit_begin) sets it. Never under three lines of `role`, so a window too small for
    that scrolls the card too. */
 float scr_flow_text_max(NkUi *ui, NkUiId text, float height, NkUiTypeRole role) {
     const NkUiTextStyle style = nk_ui_type(role, 0u);
@@ -199,10 +214,9 @@ float scr_flow_text_max(NkUi *ui, NkUiId text, float height, NkUiTypeRole role) 
     NkUiScrollState box;
     float room;
     if (!nk_ui_scroll_state(ui, text, &box) || !nk_ui_scroll_state(ui, FLOW_ID_CARD, &card)) {
-        room = scr_flow_room(height) * 0.5f;
-    } else {
-        room = scr_flow_room(height) - (card.viewport + card.max_offset - box.viewport);
+        return 0.0f;
     }
+    room = scr_flow_room(height) - (card.viewport + card.max_offset - box.viewport);
     return room > least ? floorf(room) : least;
 }
 

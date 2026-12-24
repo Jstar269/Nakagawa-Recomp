@@ -2972,38 +2972,29 @@ static NkUiId settings_online_down(const SettingsOnlineNav *nav, NkUiId id) {
 
 /* The Online play card leads with the server and who can see you above its list. When even that
    does not fit the window (the smallest window or Larger text), the card would scroll as one
-   piece and focus on its buttons would scroll it to the foot, so those two lines go in the
-   list's box instead, where they are its first lines. Decided from a layout that overflowed and
-   kept while the card stays open at that window and text size, so it never flips between
-   frames. A card not drawn last frame (its text box has no state) starts again with them
-   above, and no other page's layout counts. */
-static bool settings_online_play_card_compact(NkUi *ui, NkUiId text, float width, float height,
-                                              float inner) {
-    static struct {
-        const NkUi *ui;
-        float width;
-        float height;
-        float inner;
-        float line;
-        bool compact;
-    } seen;
+   piece, so those two lines go in the list's box instead, where they are its first lines.
+   Decided from the text itself, not from a layout, so the card's first frame has them where
+   they stay (#4837): the lines above the list, three of the list's own (the least
+   scr_flow_text_max leaves it) and the buttons against the card's room. `above` is what else
+   heads the card, the gap under it included. */
+static bool settings_online_play_card_compact(NkUi *ui, const char *server_line, float height,
+                                              float inner, float above) {
     const NkUiTextStyle body = nk_ui_type(NK_UI_TYPE_BODY_S, 0u);
-    const float line = nk_ui_line_height(ui, &body);
-    NkUiScrollState card;
-    NkUiScrollState box;
-    if (!nk_ui_scroll_state(ui, text, &box) || seen.ui != ui || seen.width != width ||
-        seen.height != height || seen.inner != inner || seen.line != line) {
-        seen.ui = ui;
-        seen.width = width;
-        seen.height = height;
-        seen.inner = inner;
-        seen.line = line;
-        seen.compact = false;
-    } else if (!seen.compact && nk_ui_scroll_state(ui, FLOW_ID_CARD, &card) &&
-               card.max_offset > 0.5f) {
-        seen.compact = true;
-    }
-    return seen.compact;
+    const NkUiTextStyle eyebrow = nk_ui_type(NK_UI_TYPE_EYEBROW, 0u);
+    NkUiLayout button;
+    NkUiStyle style;
+    float need = ENHANCED_CARD_PAD + above + nk_ui_line_height(ui, &eyebrow) +
+                 settings_enhanced_text_height(ui, NK_UI_STR(SETTINGS_ONLINE_PLAY),
+                                               NK_UI_TYPE_TITLE, inner) +
+                 settings_enhanced_text_height(ui, NK_UI_STR(SETTINGS_ONLINE_CONSENT_LEAD),
+                                               NK_UI_TYPE_BODY_S, inner) +
+                 settings_enhanced_text_height(ui, server_line, NK_UI_TYPE_BODY_S, inner) +
+                 settings_enhanced_text_height(ui, NK_UI_STR(SETTINGS_ONLINE_CONSENT_SEEN_SUMMARY),
+                                               NK_UI_TYPE_BODY_S, inner) +
+                 3.0f * nk_ui_line_height(ui, &body) + 6.0f * NK_UI_DIALOG_GAP;
+    nk_ui_button_configuration(ui, NK_UI_BUTTON_PRIMARY, &button, &style);
+    need += NK_UI_SPACE_1 + button.height.value;
+    return need > scr_flow_room(height);
 }
 
 /* The server the card connects to and who can see you, as the card's second and third lines. */
@@ -3048,6 +3039,7 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
     float inner = footed ? scr_flow_begin_footed(ui, width, height, card_width)
                          : scr_flow_begin(ui, width, height, card_width);
     if (inner <= 0.0f) return;
+    const bool fit = text != 0u && scr_flow_fit_begin(ui, text, height);
     /* A warning about the settings file or the launcher window heads every page while it
        stands, as it heads the main page (#4797). Build tools and cache and Enhanced draw it
        themselves, among their rows. */
@@ -3555,8 +3547,7 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
         const char *server = safe_text(model->online_play_card_server, NK_ADHOC_DEFAULT_SERVER);
         const NkUiId consent_text = PLAYER_UI_ID_ONLINE_PLAY_CONSENT_TEXT;
         const bool scrolls = settings_card_scroll(ui, consent_text);
-        const bool compact = settings_online_play_card_compact(ui, consent_text, width, height,
-                                                               inner);
+        bool compact;
         const NkUiTextStyle eyebrow_style = nk_ui_type(NK_UI_TYPE_EYEBROW, 0u);
         const NkUiTextStyle line_style = nk_ui_type(NK_UI_TYPE_BODY_S, 0u);
         NkUiLayout text_box = layout_make(NK_UI_LAYOUT_COLUMN, sizing_grow(), sizing_fit(),
@@ -3579,6 +3570,13 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                          NK_UI_STR(SETTINGS_ONLINE_CONSENT_HOST_FORMAT), server);
             }
         }
+        /* A standing warning heads the card too (settings_dialog). */
+        compact = settings_online_play_card_compact(
+            ui, server_line, height, inner,
+            model->notice != NULL && model->notice[0] != '\0'
+                ? settings_enhanced_text_height(ui, model->notice, NK_UI_TYPE_BODY_S, inner) +
+                      NK_UI_DIALOG_GAP
+                : 0.0f);
         /* The login sends the console nickname, the registry's owner_name: this setting unless
            a game saved its own there (hle_network.c adhoc_fill_nickname). */
         snprintf(nickname_line, sizeof(nickname_line),
@@ -4547,6 +4545,7 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
         }
         break;
     }
+    if (fit) nk_ui_end_container(ui);
     if (model->page == PLAYER_UI_SETTINGS_PAGE_ACE) {
         scr_flow_end(ui, "", enhanced_prompts,
                      sizeof(enhanced_prompts) / sizeof(enhanced_prompts[0]));
