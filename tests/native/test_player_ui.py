@@ -14316,6 +14316,21 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual(frames[-1]["next_route"], self.LIBRARY_VIEW[1])
         self.assertEqual(frames[-1]["next_focus"], before)
 
+    def test_a_card_over_the_leave_question_is_its_cancel(self) -> None:
+        """#5916: an error card that opens over the quit question answers it with Cancel: once
+        the card is closed, the library is back on the game it was on. Failing before: the
+        question was there again."""
+        run = self.next_ui_run(
+            "library", ("WAIT_MS=300", "KEY_RIGHT", "WAIT_MS=60", "KEY_ESCAPE", "WAIT_MS=100",
+                        "BUILD_RUNNING_CARD=pc", "WAIT_MS=100", "KEY_ESCAPE", "WAIT_MS=100"),
+            library_titles=4)
+        self.assertEqual(self.screens(run)[:2], [("library", "1"), self.LEAVE_VIEW])
+        self.assertEqual(self.screens(run)[-2:], [("error", "1"), ("library", "1")])
+        trail = self.focus_trail(run)
+        asked_from = trail[trail.index(self.LEAVE_CANCEL) - 1]
+        self.assertGreater(int(asked_from), 0x10000, "the second game's card")
+        self.assertEqual(trail[-1], asked_from)
+
     def test_android_offers_no_leave_full_screen(self) -> None:
         """#5343: Android's full-screen setting hides the system bars, so it has Cancel and Quit
         only: one Right from Cancel is Quit."""

@@ -5816,6 +5816,14 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
     }
     route = nk_ui_router_current(player->router);
     player_ui_flow_focus(player, app);
+    if (route == PLAYER_UI_ROUTE_LEAVE && player_ui_nk_flow_view(app->active_view)) {
+        /* A card or another view over the quit question is Cancel: once it closes, the library
+           is back on the control the question was asked from (#5916). */
+        (void)nk_ui_router_pop(player->router);
+        player->pre_flow_focus = nk_ui_router_take_focus_restore(player->router);
+        player->leave_focus_pending = false;
+        route = nk_ui_router_current(player->router);
+    }
     if (!player_ui_nk_flow_view(app->active_view)) {
         /* Games an older Nakagawa built: player_state says when the prompt or
            a launch's reminder is up, and the route follows it, over the
