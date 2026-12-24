@@ -1274,6 +1274,7 @@ class TitleCodegenPlanTests(unittest.TestCase):
                 self.assertEqual(missing.exception.code, "PACKAGE_TOOLCHAIN_MISSING")
                 self.assertIn("ANDROID_SDL3_LIBDIR", str(missing.exception))
                 output = io.StringIO()
+                build_began = time.perf_counter()
                 with contextlib.redirect_stdout(output):
                     package = title_codegen_plan.build_package(
                         self.synthetic,
@@ -1284,10 +1285,14 @@ class TitleCodegenPlanTests(unittest.TestCase):
                         make_command="make",
                         target="android",
                     )
+                build_took = time.perf_counter() - build_began
             times = re.search(r"(?m)^PACKAGE_BUILD_TIMES: analysis \S+ s, compile \S+ s, storing objects (\S+) s, "
-                              r"checking \S+ s, total \S+ s; .*; \d+ compile jobs \(limit: \w+\)$", output.getvalue())
+                              r"checking \S+ s, total (\S+) s; .*; \d+ compile jobs \(limit: \w+\)$", output.getvalue())
             assert times is not None, output.getvalue()
             self.assertGreaterEqual(float(times[1]), 0.3)
+            # The time to store counts once: counted in "compile" as well, it would put the
+            # total over what the build took. The line rounds the total to 0.1 s.
+            self.assertLessEqual(float(times[2]), build_took + 0.05)
             self.assertEqual(package["executable"]["path"], "libsynthetic.so")
             # #3957 hosted Android run: the notices treat the linked title library as the
             # project's output, which the real notice step then accepts without a third-party record.
