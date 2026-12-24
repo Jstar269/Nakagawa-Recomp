@@ -21455,6 +21455,110 @@ static int coherence_run_stacked_pictures(void) {
     return ok;
 }
 
+/* A clear-mode box of `w` x `h` pixels at (x, y) of the 8888 target at `fba`. */
+static int dkp_box(uint32_t fba, uint32_t stride, float x, float y, float w, float h, uint32_t raw) {
+    memset(s_ge, 0, sizeof(*s_ge));
+    s_ge->fbp = 0x04000000u | fba;
+    s_ge->fbw = stride;
+    s_ge->fbfmt = 3u;
+    s_ge->zbp = TCH_ZBP;
+    s_ge->zbw = 512u;
+    s_ge->scis_x2 = (int)stride - 1;
+    s_ge->scis_y2 = FB_H - 1;
+    s_ge->maxz = 65535;
+    s_ge->clear = 1;
+    s_ge->clear_mode = 0x301;
+    ge_state_note_external_write();
+    GeVtx p0 = { x, y, 1.0f, 1.0f, 0.0f, 0.0f, 1.0f, (int)(raw & 0xffu), (int)((raw >> 8) & 0xffu),
+                 (int)((raw >> 16) & 0xffu), (int)(raw >> 24) };
+    GeVtx p1 = p0;
+    p1.x = x + w;
+    p1.y = y + h;
+    return hook_sprite(&p0, &p1, 0) == 1;
+}
+
+/* detail-kept (#5937): picture X holds stripes half a pixel wide, which guest VRAM cannot, and is written back.
+ * Another picture over the same bytes, or the CPU, then writes rows of it that do not touch. Above 1x the pixels
+ * written take the guest's value, whole, and every device pixel of the others stays as it was. Before, the bytes
+ * between two rows came from guest VRAM too. At 1x the pieces taken are as many as before.
+ * Cells: a box and a tall box of a tile 128 pixels into X's rows; boxes at rows 1 and 100 of one; a box over the
+ * end of X's rows; one of a picture with rows half as long; and the CPU's writes to rows 0 and 100. */
+static int coherence_run_detail_kept(void) {
+    const char *name = "detail-kept";
+    enum { X = 0x100000, ROWS = 140, STRIDE = 512 };
+    static const struct { const char *name; uint32_t off, stride; int x, y[2], w, h; unsigned long at_1x; } cells[] = {
+        { "tile", 0x200u, 512u, 10, { 10, -1 }, 8, 8, 1u },
+        { "tall-tile", 0x200u, 512u, 10, { 4, -1 }, 100, 128, 1u },
+        { "rows-1-and-100", 0x200u, 512u, 10, { 1, 100 }, 300, 1, 1u },
+        { "row-end", 500u * 4u, 512u, 8, { 10, -1 }, 8, 8, 1u },
+        { "half-stride", 0x200u, 256u, 10, { 10, -1 }, 8, 8, 1u },
+        { "cpu-rows-0-and-100", 0u, 0u, 0, { 0, 100 }, 512, 1, 2u },
+    };
+    uint32_t *was = (uint32_t *)malloc((size_t)SCL_W * SCL_H * 4u), *dev = (uint32_t *)malloc((size_t)SCL_W * SCL_H * 4u);
+    uint8_t *wrote = (uint8_t *)malloc((size_t)ROWS * STRIDE);
+    const int ok = was && dev && wrote;
+    int failed = !ok;
+    const uint32_t colour = 0xFF2040E0u;
+    GeState saved = *s_ge;
+    for (size_t c = 0; ok && c < sizeof cells / sizeof cells[0]; c++) {
+        coherence_reset_targets();
+        coherence_reset_depths();
+        memset(SR_HOST(0x04000000u), 0, GEGPU_VRAM_BYTES);
+        memset(wrote, 0, (size_t)ROWS * STRIDE);
+        const uint32_t base = 0x04000000u | X;
+        int drew = 1;
+        for (int i = 0; drew && i < STRIDE; i++)
+            drew = dkp_box(X, STRIDE, (float)i + 0.5f, 0.0f, 0.5f, (float)ROWS, 0xFF000000u | (uint32_t)(i * 37 + 11));
+        drew = drew && submit_pending();
+        (void)MEM_R32(base);                                       /* X is written back */
+        Target *t = target_find_by_fba(X);
+        drew = drew && t && t->clean_gen == t->render_gen &&
+               coherence_read_device(t->img, VK_IMAGE_ASPECT_COLOR_BIT, &t->layout,
+                                     VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 4u, was);
+        const unsigned long patch0 = s_cnt_patch;
+        const uint32_t y_base = 0x04000000u | (X + cells[c].off), ystride = cells[c].stride ? cells[c].stride : STRIDE;
+        for (int b = 0; drew && b < 2 && cells[c].y[b] >= 0; b++) {
+            if (cells[c].stride)
+                drew = dkp_box(X + cells[c].off, ystride, (float)cells[c].x, (float)cells[c].y[b], (float)cells[c].w,
+                               (float)cells[c].h, colour);
+            for (int v = 0; v < cells[c].h; v++)
+                for (int u = 0; u < cells[c].w; u++) {
+                    const uint32_t at = (uint32_t)(cells[c].y[b] + v) * ystride + (uint32_t)(cells[c].x + u);
+                    if (!cells[c].stride) MEM_W32(base + at * 4u, colour);
+                    wrote[cells[c].off / 4u + at] = 1;
+                }
+        }
+        drew = drew && submit_pending();
+        if (cells[c].stride) (void)MEM_R32(y_base + ((uint32_t)cells[c].y[0] * ystride + (uint32_t)cells[c].x) * 4u);
+        drew = drew && target_sync_cpu_writes(t) && t->gpu_valid &&
+               coherence_read_device(t->img, VK_IMAGE_ASPECT_COLOR_BIT, &t->layout,
+                                     VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 4u, dev);
+        const unsigned long patches = s_cnt_patch - patch0;
+        int lost = 0, stale = 0;
+        const uint32_t s = (uint32_t)s_scale;
+        for (uint32_t y = 0; drew && y < ROWS * s; y++)
+            for (uint32_t x = 0; x < STRIDE * s; x++) {
+                const size_t at = (size_t)y * SCL_W + x;
+                if (wrote[(size_t)(y / s) * STRIDE + x / s]) stale += dev[at] != colour;
+                else lost += dev[at] != was[at];
+            }
+        if (!drew || lost || stale || (s_tscale == 1 && patches != cells[c].at_1x)) {
+            fprintf(stderr, "gpu coherence selftest [%s %s]: FAIL scale=%d drawn=%d: %d device pixels nobody wrote "
+                    "changed, %d written ones do not show the write, %lu pieces taken (at 1x want %lu)\n", name,
+                    cells[c].name, s_scale, drew, lost, stale, patches, cells[c].at_1x);
+            failed = 1;
+        } else {
+            printf("gpu coherence selftest: PASS %s %s scale=%d: every pixel nobody wrote kept its detail (%lu pieces)\n",
+                   name, cells[c].name, s_scale, patches);
+        }
+    }
+    *s_ge = saved;
+    free(was); free(dev); free(wrote);
+    coherence_reset_targets();
+    coherence_reset_depths();
+    return !failed;
+}
+
 static int coherence_run_xfer_stride(void) {
     const char *name = "xfer-stride";
     const uint32_t stride = 480u;
@@ -21645,6 +21749,7 @@ static int coherence_selftest_cases(void) {
         if (strcmp(only, "depth-view-dirty") == 0) return coherence_run_depth_view_dirty();
         if (strcmp(only, "write-back-order") == 0) return coherence_run_write_back_order();
         if (strcmp(only, "stacked-pictures") == 0) return coherence_run_stacked_pictures();
+        if (strcmp(only, "detail-kept") == 0) return coherence_run_detail_kept();
         if (strcmp(only, "xfer-stride") == 0) return coherence_run_xfer_stride();
         if (strcmp(only, "tex-make-fail") == 0) return coherence_run_tex_make_fail();
         if (strcmp(only, "pcache-shader-set") == 0) return coherence_run_pcache_shader_set();
@@ -21732,6 +21837,7 @@ static int coherence_selftest_cases(void) {
     if (!coherence_run_depth_view_dirty()) ok = 0;
     if (!coherence_run_write_back_order()) ok = 0;
     if (!coherence_run_stacked_pictures()) ok = 0;
+    if (!coherence_run_detail_kept()) ok = 0;
     if (!coherence_run_xfer_stride()) ok = 0;
     if (!coherence_run_tex_make_fail()) ok = 0;
     if (!coherence_run_pcache_shader_set()) ok = 0;
