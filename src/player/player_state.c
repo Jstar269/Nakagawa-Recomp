@@ -818,7 +818,12 @@ bool player_merge_readded_game(const GameRecord *existing, GameRecord *incoming)
         strcmp(existing->disc_version, incoming->disc_version) != 0 ||
         existing->iso_size_bytes != incoming->iso_size_bytes) return false;
     bool merged = false;
-    if (existing->assets_staged && !incoming->assets_staged && existing->prepared_root[0]) {
+    /* An image patched in place or replaced by one of the same size has other files (#5570).
+       With the same checksum it is the same image, whatever its write time says. */
+    const bool same_content = existing->content_sha1[0] &&
+                              strcmp(existing->content_sha1, incoming->content_sha1) == 0;
+    if (existing->assets_staged && !incoming->assets_staged && existing->prepared_root[0] &&
+        (same_content || !player_stage_image_changed(existing->prepared_root, incoming->iso_path))) {
         incoming->assets_staged = true;
         incoming->is_prepared = existing->is_prepared;
         snprintf(incoming->prepared_root, sizeof(incoming->prepared_root), "%s",
@@ -6185,14 +6190,16 @@ bool player_app_plan_game_removal(const PlayerApp *app, int game_index,
            discs/expanded references only point at it; a missing image is expanded again. */
         ok = player_removal_add(plan, PLAYER_REMOVAL_EXTRACTED, PLAYER_REMOVAL_DISC_COPY, NULL,
                                 data_root, "discs", disc, NULL) && ok;
-        /* A disc copy that stopped part way leaves these beside it. */
+        /* A disc copy that stopped part way leaves these beside it. The saves can be in one of
+           them until the next setup puts it back (#5614). */
         char staging[NK_MAX_DISC_ID_LEN + 24];
-        snprintf(staging, sizeof(staging), ".staging_%s", disc);
-        ok = player_removal_add(plan, PLAYER_REMOVAL_EXTRACTED, PLAYER_REMOVAL_ALWAYS, NULL,
-                                data_root, "games", staging, NULL) && ok;
-        snprintf(staging, sizeof(staging), ".staging_%s.retired", disc);
-        ok = player_removal_add(plan, PLAYER_REMOVAL_EXTRACTED, PLAYER_REMOVAL_ALWAYS, NULL,
-                                data_root, "games", staging, NULL) && ok;
+        for (int retired = 0; retired < 2; retired++) {
+            snprintf(staging, sizeof(staging), ".staging_%s%s", disc, retired ? ".retired" : "");
+            ok = player_removal_add(plan, PLAYER_REMOVAL_EXTRACTED, PLAYER_REMOVAL_ALWAYS,
+                                    "memstick", data_root, "games", staging, NULL) && ok;
+            ok = player_removal_add(plan, PLAYER_REMOVAL_EXTRACTED, PLAYER_REMOVAL_SAVES, NULL,
+                                    data_root, "games", staging, "memstick") && ok;
+        }
     }
     if (have_saves) {
         PlayerSaveUnitSummary units;
