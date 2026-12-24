@@ -453,8 +453,9 @@ default 10000).
     culling, Stick dead zone, Late pad sampling, Soft shadows) are off. That holds for this start only; the game's Play
     mode and the Cheats setting do not change. PLAY is unchanged.
   - The launcher knows a game has ad hoc play from the build report of its installed package, which counts the imports
-    that open an ad hoc socket or a peer search (`coverage.ad_hoc_play_import_count`). A package built before that count,
-    or none at all, says nothing, so there is no button.
+    that open an ad hoc socket or a peer search (`coverage.ad_hoc_play_import_count`). The original
+    game's package and the Ace package answer for each other, as both come from the same disc. A package built before
+    that count says nothing; when no installed package has the count, there is no button.
   - With only the Ace package installed, the button builds the original game's package first, on the build page.
 - **Two connections, both unencrypted.** The protocol is plain TCP. It has no encryption and no sign-in.
   - **Lobby** (port 27312): log in, find groups, join one, and learn who is in it.

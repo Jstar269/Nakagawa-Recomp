@@ -481,7 +481,7 @@ def synthetic_ready_package(
     title_id: str = "display-smoke-v1",
     built_by: str | None = None,
     ace: bool = False,
-    ad_hoc_play: bool = False,
+    ad_hoc_play: int | None = None,
 ) -> None:
     """Write a source-owned package accepted by the real native validator.
 
@@ -604,7 +604,7 @@ def synthetic_ready_package(
         "cache": cache,
         "input_hashes": inputs,
         "tools": {},
-        "coverage": {"ad_hoc_play_import_count": 3} if ad_hoc_play else {},
+        "coverage": {} if ad_hoc_play is None else {"ad_hoc_play_import_count": ad_hoc_play},
         "unsupported": {"imports": [], "instructions": [], "regions": []},
         "analysis_diagnostics": [],
         "artifacts": {},
@@ -2442,7 +2442,7 @@ class NativePlayerUiTests(unittest.TestCase):
         experimental_build_ready: bool = False,
         post_build_ready: bool = False,
         ace_ready: bool | None = None,
-        ad_hoc_play: bool = False,
+        ad_hoc_play: int | None = None,
         original_package: bool = True,
         downloaded_tool_payload: bool = False,
         shared_cache: dict[str, bytes] | None = None,
@@ -13518,7 +13518,7 @@ class NativePlayerUiTests(unittest.TestCase):
     TITLE_PLAY_ONLINE = str(0x2031)
     ORIGINAL_GAME = "variant=none mode=Enhanced cheats=0"
 
-    def play_online_run(self, events: tuple[str, ...], *, ad_hoc_play: bool = True,
+    def play_online_run(self, events: tuple[str, ...], *, ad_hoc_play: int | None = 3,
                         settings: dict[str, object] | None = None,
                         **kwargs: object) -> tuple[dict[str, object], list[str]]:
         """A game on Ace with 60 FPS game logic and cheats on, both its packages built: the run
@@ -13600,12 +13600,15 @@ class NativePlayerUiTests(unittest.TestCase):
                                  run["stdout"])
 
     def test_next_ui_play_online_needs_ad_hoc_play(self) -> None:
-        """#5842: a game whose packages count no ad hoc import shows no Play online."""
-        run, started = self.play_online_run(
-            ("KEY_RETURN", "WAIT_LAID_OUT=5000", *("KEY_DOWN", "WAIT_LAID_OUT=5000") * 3),
-            ad_hoc_play=False)
-        self.assertNotIn(self.TITLE_PLAY_ONLINE, self.focus_trail(run))
-        self.assertEqual(started, [])
+        """#5842: a game whose packages count no ad hoc import, or have no count, shows no Play
+        online."""
+        for count in (0, None):
+            with self.subTest(count=count):
+                run, started = self.play_online_run(
+                    ("KEY_RETURN", "WAIT_LAID_OUT=5000", *("KEY_DOWN", "WAIT_LAID_OUT=5000") * 3),
+                    ad_hoc_play=count)
+                self.assertNotIn(self.TITLE_PLAY_ONLINE, self.focus_trail(run))
+                self.assertEqual(started, [])
 
     def test_next_ui_right_from_enhanced_options_reaches_the_60_fps_switch(self) -> None:
         """#4530 review: the game page's 60 FPS switch is not as wide as the button it

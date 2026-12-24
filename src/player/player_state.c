@@ -20302,11 +20302,12 @@ PlayerOnlineStart player_app_online_start(const PlayerApp *app, int game_index) 
     /* A good package that can't start is missing the game's own files, whichever package it is. */
     if (entry->status == NK_RUNTIME_PACKAGE_OK && !entry->runtime_available)
         return PLAYER_ONLINE_START_NONE;
+    /* Either package answers for both, as they translate the same disc. The original game's may
+       be from before the count: a rebuild makes the package PLAY starts, here the Ace one. */
     if (entry->online.original_available) {
-        return entry->online.original_ad_hoc ? PLAYER_ONLINE_START_READY
-                                             : PLAYER_ONLINE_START_NONE;
+        return entry->online.original_ad_hoc || entry->online.selected_ad_hoc
+            ? PLAYER_ONLINE_START_READY : PLAYER_ONLINE_START_NONE;
     }
-    /* The Ace package says what the original game's would: both translate the same disc. */
     return game->enhancement_package_id[0] && entry->online.selected_ad_hoc &&
                    title_page_can_build_here(nk_platform_host_kind())
         ? PLAYER_ONLINE_START_BUILD : PLAYER_ONLINE_START_NONE;

@@ -1672,6 +1672,8 @@ class TitleCodegenPlanTests(unittest.TestCase):
                 for row in hle_manifest.build_manifest()["registrations"]}
         for name, library, count in (
             ("sceNetAdhocPdpCreate", b"sceNetAdhoc", 1),
+            ("sceNetAdhocPtpOpen", b"sceNetAdhoc", 1),
+            ("sceNetAdhocPtpListen", b"sceNetAdhoc", 1),
             ("sceNetAdhocMatchingCreate", b"sceNetAdhocMatching", 1),
             ("sceNetAdhocctlGetState", b"sceNetAdhocctl", 0),
             ("sceCtrlReadBufferPositive", b"sceCtrl", 0),
@@ -1687,6 +1689,30 @@ class TitleCodegenPlanTests(unittest.TestCase):
                 _sources, summary, _imports, _diagnostics = title_codegen_plan._make_input_images(
                     self.synthetic, elf_path, None, None, set())
                 self.assertEqual(summary["ad_hoc_play_import_count"], count)
+
+    def test_ad_hoc_play_counts_with_the_games_own_ad_hoc_library(self) -> None:
+        """#5842: a disc's ad hoc library with an export the runtime does not serve is part of the
+        build. The runtime still serves its ad hoc calls, so the game still has ad hoc play.
+        Failing before: an import that a module of the build exports was left out of the count."""
+        nids = {row["name"]: int(row["nid"], 16)
+                for row in hle_manifest.build_manifest()["registrations"]}
+        create = nids["sceNetAdhocPdpCreate"]
+        manifest = copy.deepcopy(self.synthetic)
+        manifest["modules"] = [{"name": "adhoc.prx", "required": True, "role": "guest-prx",
+                                "placement": "runtime"}]
+        with tempfile.TemporaryDirectory(prefix="title_codegen_ad_hoc_") as temp_dir:
+            root = Path(temp_dir)
+            main = root / "EBOOT.elf"
+            main.write_bytes(build_module_elf(
+                [("main", 0x4001, [0x51000001], [])], imports=[("sceNetAdhoc", [create])],
+                e_type=2, base_vaddr=manifest["executable"]["base"]))
+            (root / "adhoc.prx").write_bytes(build_module_elf(
+                [("sceNetAdhoc", 0x4001, [create, 0x52000001], [])],
+                imports=[("sceCtrl", [nids["sceCtrlReadBufferPositive"]])]))
+            sources, summary, _imports, _diagnostics = title_codegen_plan._make_input_images(
+                manifest, main, root, None, set())
+        self.assertEqual([source["name"] for source in sources], ["executable", "adhoc.prx"])
+        self.assertEqual(summary["ad_hoc_play_import_count"], 1)
 
     def test_player_and_planner_cache_keys_include_planner_source(self) -> None:
         captured = []

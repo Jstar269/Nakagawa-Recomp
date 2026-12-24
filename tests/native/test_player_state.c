@@ -1776,8 +1776,8 @@ static const NkEnhancementDeclarationIdentity *g_fixture_hook_declaration = NULL
    record (NULL: none, as an authentic build records), the way
    tools/nk_core/package_cache.py writes them; <timing id>+<hook id> records the timing
    package and the code-hook package beside it (contract section 9.9). */
-/* Whether the build report counts ad hoc play imports, as one does for a game that has them. */
-static bool g_fixture_ad_hoc;
+/* The build report's count of ad hoc play imports. Below 0: none, as an older Nakagawa's. */
+static int g_fixture_ad_hoc = -1;
 
 static void write_runtime_package_fixture_variant(
     const char *user_root, const char *disc_id, const char *title_id,
@@ -2002,6 +2002,10 @@ static void write_runtime_package_fixture_variant(
         "\"current_epoch\":%d,\"generated_code_reusable\":true}}",
         cache_key_json, codegen_options_json, NK_AOT_RUNTIME_ABI_EPOCH);
     assert(cache_length > 0 && (size_t)cache_length < sizeof(cache_json));
+    char coverage_json[64] = "{}";
+    if (g_fixture_ad_hoc >= 0)
+        snprintf(coverage_json, sizeof(coverage_json), "{\"ad_hoc_play_import_count\":%d}",
+                 g_fixture_ad_hoc);
     int report_length = snprintf(report_json, sizeof(report_json),
         "{\"format\":\"nakagawa-build-report\",\"schema_version\":1,"
         "\"title_id\":\"%s\",\"runtime_abi\":{\"name\":\"CpuState\",\"version\":%u},"
@@ -2011,7 +2015,7 @@ static void write_runtime_package_fixture_variant(
         "\"tools\":{},\"coverage\":%s,\"unsupported\":{\"imports\":[],"
         "\"instructions\":[],\"regions\":[]},\"analysis_diagnostics\":[],\"artifacts\":{}%s}\n",
         title_id, (unsigned)abi_version, cache_json, manifest_hash, input_executable_sha256, input_modules,
-        g_fixture_ad_hoc ? "{\"ad_hoc_play_import_count\":3}" : "{}", g_fixture_report_extra);
+        coverage_json, g_fixture_report_extra);
     assert(report_length > 0 && (size_t)report_length < sizeof(report_json));
     char report_path[1100];
     snprintf(report_path, sizeof(report_path), "%s%cbuild-report.json", package_dir,
@@ -4776,7 +4780,7 @@ static int player_state_package_builder_child(int argc, char **argv) {
         const char *title_id = getenv("NAKAGAWA_TEST_PACKAGE_REBUILD_TITLE_ID");
         const char *source_media = getenv("NAKAGAWA_TEST_PACKAGE_REBUILD_SOURCE_MEDIA");
         const char *ad_hoc = getenv("NAKAGAWA_TEST_PACKAGE_REBUILD_AD_HOC");
-        g_fixture_ad_hoc = ad_hoc && strcmp(ad_hoc, "1") == 0;
+        g_fixture_ad_hoc = ad_hoc && strcmp(ad_hoc, "1") == 0 ? 3 : -1;
         if (!title_id || !title_id[0]) return 92;
         /* A real build records the Nakagawa it ran from: the source tree above
            tools/nk_cli.py (argv[1]). A tree without the tool files records
@@ -11145,14 +11149,81 @@ static PlayerOnlineStart read_online_start(PlayerApp *app, const char *user_root
     return player_app_online_start(app, 0);
 }
 
+/* #5842: Play online asks before it starts an outdated original package, and Play anyway then
+ * starts the original game, with no cheats, as the button itself does. PLAY's own Play anyway
+ * keeps the player's choices. */
+static void test_play_online_play_anyway(PlayerApp *app, const char *user_root, const char *media,
+                                         const NkPackageBuildIdentity *older, const char *ace) {
+    GameRecord *game = &app->games[0];
+    const PlayerSettings saved_settings = app->settings;
+    PlayerLaunchWork *work = (PlayerLaunchWork *)calloc(1, sizeof(*work));
+    assert(work != NULL);
+    g_fixture_ad_hoc = 3;
+    g_fixture_build_identity = older;
+    write_runtime_package_fixture_with_source_media(user_root, game->disc_id, game->title_id,
+        SR_CPUSTATE_ABI_VERSION, "experimental-ulus99998.exe", FIXTURE_SHA256, NULL, media);
+    g_fixture_build_identity = NULL;
+    g_fixture_ad_hoc = -1;
+    game->enhancement_package_id[0] = '\0';
+    assert(read_online_start(app, user_root) == PLAYER_ONLINE_START_READY);
+    app->settings.cheats = true;
+    app->settings.save_backup_keep = 0;
+    app->settings.online_play = true;
+    snprintf(app->settings.online_play_server, sizeof(app->settings.online_play_server), "%s",
+             NK_ADHOC_DEFAULT_SERVER);
+    snprintf(app->settings.online_play_consent, sizeof(app->settings.online_play_consent), "%s",
+             NK_ADHOC_DEFAULT_SERVER);
+    assert(player_app_online_play_consented(&app->settings));
+    app->active_view = VIEW_LIBRARY;
+
+    for (int online = 1; online >= 0; --online) {
+        app->outdated.played_anyway_count = 0;
+        app->request_launch = false;
+        assert(!(online ? player_app_play_online(app, 0) : player_app_request_play(app, 0)));
+        assert(player_app_rebuild_reminder_visible(app) && !app->request_launch);
+        player_app_rebuild_reminder_play_anyway(app);
+        assert(app->request_launch && app->request_launch_index == 0);
+        assert(player_app_take_launch_request(app, false) == 0);
+        assert(player_app_launch_begin(app, 0, work));
+        assert(work->settings.cheats == !online && "Play anyway keeps what was pressed");
+        player_launch_work_release(work);
+    }
+
+    /* On an Ace page Rebuild now would build the Ace package, so the original starts at once. */
+    snprintf(game->enhancement_package_id, sizeof(game->enhancement_package_id), "%s", ace);
+    app->outdated.played_anyway_count = 0;
+    assert(read_online_start(app, user_root) == PLAYER_ONLINE_START_READY);
+    assert(player_app_play_online(app, 0) && !player_app_rebuild_reminder_visible(app));
+    app->request_launch = false;
+    app->launch_online[0] = '\0';
+    app->settings = saved_settings;
+    free(work);
+}
+
 /* #5842: a package says whether its game has ad hoc play (its build report counts the imports),
  * and Play online starts the original game's package, whichever one PLAY starts. With only the
  * Ace package there, it builds the original one as BUILD GAME does, and PLAY keeps Ace.
  *
  * Failing before: nothing recorded ad hoc play, and a build always followed PLAY's choice. */
 static void test_play_online_reads_and_builds_packages(PlayerApp *app, const char *user_root,
-                                                       const char *media, const char *ace) {
+                                                       const char *media,
+                                                       const NkPackageBuildIdentity *older,
+                                                       const char *ace) {
     static const char exe[] = "experimental-ulus99998.exe";
+    /* The counts of the original package and the Ace one beside it (below 0: none), and the
+       button on a page in Ace and on one that is not. */
+    static const struct {
+        int original, ace;
+        PlayerOnlineStart on_ace, on_original;
+    } counts[] = {
+        /* A game without ad hoc play. */
+        {0, 0, PLAYER_ONLINE_START_NONE, PLAYER_ONLINE_START_NONE},
+        /* Only the package PLAY starts was rebuilt since the count: it answers for both. */
+        {-1, 3, PLAYER_ONLINE_START_READY, PLAYER_ONLINE_START_NONE},
+        {-1, 0, PLAYER_ONLINE_START_NONE, PLAYER_ONLINE_START_NONE},
+        {3, -1, PLAYER_ONLINE_START_READY, PLAYER_ONLINE_START_READY},
+        {3, 3, PLAYER_ONLINE_START_READY, PLAYER_ONLINE_START_READY},
+    };
     GameRecord *game = &app->games[0];
     GameRecord built;
     char path[NATIVE_TEST_PATH_MAX + 192];
@@ -11164,15 +11235,20 @@ static void test_play_online_reads_and_builds_packages(PlayerApp *app, const cha
     game->enhancement_package_id[0] = '\0';
     assert(read_online_start(app, user_root) == PLAYER_ONLINE_START_NONE);
 
-    g_fixture_ad_hoc = true;
-    write_runtime_package_fixture_with_source_media(user_root, game->disc_id, game->title_id,
-        SR_CPUSTATE_ABI_VERSION, exe, FIXTURE_SHA256, NULL, media);
-    write_runtime_package_fixture_for_ace(user_root, game->disc_id, game->title_id, exe, media,
-                                          ace, false);
-    g_fixture_ad_hoc = false;
-    assert(read_online_start(app, user_root) == PLAYER_ONLINE_START_READY);
-    snprintf(game->enhancement_package_id, sizeof(game->enhancement_package_id), "%s", ace);
-    assert(read_online_start(app, user_root) == PLAYER_ONLINE_START_READY);
+    for (size_t i = 0; i < sizeof(counts) / sizeof(counts[0]); ++i) {
+        g_fixture_ad_hoc = counts[i].original;
+        write_runtime_package_fixture_with_source_media(user_root, game->disc_id, game->title_id,
+            SR_CPUSTATE_ABI_VERSION, exe, FIXTURE_SHA256, NULL, media);
+        g_fixture_ad_hoc = counts[i].ace;
+        write_runtime_package_fixture_for_ace(user_root, game->disc_id, game->title_id, exe, media,
+                                              ace, false);
+        game->enhancement_package_id[0] = '\0';
+        assert(read_online_start(app, user_root) == counts[i].on_original);
+        snprintf(game->enhancement_package_id, sizeof(game->enhancement_package_id), "%s", ace);
+        assert(read_online_start(app, user_root) == counts[i].on_ace);
+    }
+    g_fixture_ad_hoc = -1;
+    test_play_online_play_anyway(app, user_root, media, older, ace);
 
     /* Only the Ace package is left: the press builds the original, on the build's own page. */
     assert(nk_platform_remove_tree(path, NULL));
@@ -11200,6 +11276,15 @@ static void test_play_online_reads_and_builds_packages(PlayerApp *app, const cha
     assert(!app->build_session.enhancement_package_id[0]);
     poll_player_package_build_to_terminal(app);
     nk_ps_set_env("NAKAGAWA_TEST_PACKAGE_REBUILD_AD_HOC", NULL);
+    /* So does the build that waited for the build tools' download. */
+    app->prerequisites.from_queue = false;
+    app->prerequisites.pinned = true;
+    snprintf(app->prerequisites.disc_id, sizeof(app->prerequisites.disc_id), "%s", game->disc_id);
+    snprintf(app->prerequisites.iso_path, sizeof(app->prerequisites.iso_path), "%s", game->iso_path);
+    assert(player_app_prereq_resume_build(app) && player_app_build_is_original(app));
+    assert(!app->build_session.enhancement_package_id[0]);
+    poll_player_package_build_to_terminal(app);
+    app->prerequisites.pinned = false;
     /* The next ordinary build is not taken for it. */
     assert(player_app_start_package_build(app, 0) && !player_app_build_is_original(app));
     assert(strcmp(app->build_session.enhancement_package_id, ace) == 0);
@@ -11400,7 +11485,7 @@ static void test_outdated_judges_the_selected_package(PlayerApp *app, const char
     assert(!queue->active);
     game->enhancement_package_id[0] = '\0';
     test_rebuild_package_choice(app, user_root, source_media_json, current, older, ace);
-    test_play_online_reads_and_builds_packages(app, user_root, source_media_json, ace);
+    test_play_online_reads_and_builds_packages(app, user_root, source_media_json, older, ace);
     *game = saved_game;
     nk_ps_set_env("NAKAGAWA_TEST_PACKAGE_REBUILD_ENHANCEMENT_ID",
                   had_enhancement_env ? saved_enhancement_env : NULL);
