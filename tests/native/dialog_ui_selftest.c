@@ -315,6 +315,9 @@ static void test_session(void) {
 
     /* Whatever the window has not shown yet asks for a present (#5907): a message without Yes and
      * No, the list's rows, its question, and the rows again when the question went away. */
+    CHECK(sr_dialog_ui_awaiting_draw() && !sr_dialog_ui_msg_awaiting_draw(),
+          "session: a drawn dialog that closed asks for one present without it");
+    sr_dialog_ui_drawn(1);
     CHECK(!sr_dialog_ui_awaiting_draw(), "session: with no dialog open nothing asks for a present");
     CHECK(sr_dialog_ui_msg_open(units("Saved."), 0, 0u, 0u, 0) == 1 && sr_dialog_ui_awaiting_draw() &&
               !sr_dialog_ui_msg_awaiting_draw(),
@@ -328,6 +331,13 @@ static void test_session(void) {
           "session: the undrawn rows ask for a present");
     sr_dialog_ui_drawn(1);
     CHECK(!sr_dialog_ui_awaiting_draw(), "session: the drawn rows ask for nothing more");
+    sr_dialog_ui_key(MSGDIALOG_KEY_DOWN);
+    CHECK(sr_savelist_overlay_view()->cursor == 1 && sr_dialog_ui_awaiting_draw(),
+          "session: a move to another row asks for a present");
+    sr_dialog_ui_drawn(1);
+    CHECK(!sr_dialog_ui_awaiting_draw(), "session: the drawn row asks for nothing more");
+    sr_dialog_ui_key(MSGDIALOG_KEY_UP);
+    sr_dialog_ui_drawn(1);
     sr_dialog_ui_key(MSGDIALOG_KEY_SELECT);
     CHECK(sr_savelist_overlay_view()->status == SAVELIST_OVERLAY_CONFIRM &&
               sr_dialog_ui_awaiting_draw() && sr_dialog_ui_msg_awaiting_draw(),
@@ -335,11 +345,22 @@ static void test_session(void) {
     sr_dialog_ui_drawn(1);
     CHECK(!sr_dialog_ui_awaiting_draw() && !sr_dialog_ui_msg_awaiting_draw(),
           "session: the drawn Overwrite question asks for nothing more");
+    sr_dialog_ui_key(MSGDIALOG_KEY_LEFT);
+    CHECK(sr_savelist_overlay_view()->confirm.cursor == 0 && sr_dialog_ui_awaiting_draw() &&
+              !sr_dialog_ui_msg_awaiting_draw(),
+          "session: a move to Yes asks for a present and drops no later press");
+    sr_dialog_ui_drawn(1);
+    CHECK(!sr_dialog_ui_awaiting_draw(), "session: the drawn Yes asks for nothing more");
     sr_dialog_ui_key(MSGDIALOG_KEY_CANCEL);
     CHECK(sr_savelist_overlay_view()->status == SAVELIST_OVERLAY_OPEN && sr_dialog_ui_awaiting_draw(),
           "session: the rows are drawn again once the question went away");
     sr_savelist_overlay_abandon();
-    CHECK(!sr_dialog_ui_awaiting_draw(), "session: an abandoned list asks for nothing");
+    CHECK(sr_dialog_ui_awaiting_draw(), "session: an abandoned list leaves the window with one present");
+    sr_dialog_ui_drawn(1);
+    CHECK(!sr_dialog_ui_awaiting_draw(), "session: after it an abandoned list asks for nothing");
+    CHECK(sr_dialog_ui_msg_open(units("Unseen."), 0, 0u, 0u, 0) == 1, "session: a message opens");
+    sr_msgdialog_overlay_abandon();
+    CHECK(!sr_dialog_ui_awaiting_draw(), "session: a message that was never drawn leaves nothing to clear");
 
     /* A failed draw abandons any open dialog at once and keeps later dialogs from opening (#3507). */
     sr_dialog_ui_reset_draw_failed();

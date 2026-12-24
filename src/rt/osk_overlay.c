@@ -345,6 +345,13 @@ int osk_overlay_cells(const OskOverlay *o, OskCell *out, int max) {
     return count;
 }
 
+int osk_overlay_same_picture(const OskOverlay *a, const OskOverlay *b) {
+    const int open = a->status == OSK_OVERLAY_OPEN;
+    if (open != (b->status == OSK_OVERLAY_OPEN)) return 0;
+    return !open || (a->field == b->field && a->cursor == b->cursor && a->lower == b->lower &&
+                     a->len == b->len && memcmp(a->text, b->text, (size_t)a->len * sizeof a->text[0]) == 0);
+}
+
 /* ---- session --------------------------------------------------------------------------------
  * One keyboard per process, like the other runtime services. Scheduler thread only. */
 

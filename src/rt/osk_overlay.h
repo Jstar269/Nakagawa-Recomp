@@ -146,6 +146,10 @@ int osk_overlay_answer(const OskOverlay *o, uint16_t *out, int cap);
 /* The grid as drawn now: fills up to max entries and returns how many there are. */
 int osk_overlay_cells(const OskOverlay *o, OskCell *out, int max);
 
+/* 1 when the presenter draws the same for both: neither is open, or both are the same field with
+ * the same text, highlighted key and letter case. */
+int osk_overlay_same_picture(const OskOverlay *a, const OskOverlay *b);
+
 /* Whether the input type allows this code point (osk_overlay_type's rule, exposed for
  * tests). */
 int osk_overlay_allows(const OskOverlay *o, uint32_t codepoint);

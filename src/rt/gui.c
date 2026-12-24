@@ -473,8 +473,12 @@ static int present_slot_due_at(uint64_t now) {
     return 1;
 }
 
+/* gui_present_again's present is running: gui_present shows the picture and counts nothing. */
+static int s_present_again;
+
+/* A picture repeated for a dialog is always due and leaves the slot to the title's next frame. */
 static int present_slot_due(void) {
-    return present_slot_due_at(SDL_GetTicksNS());
+    return s_present_again || present_slot_due_at(SDL_GetTicksNS());
 }
 
 /* Whether the run is paced to real time by someone other than gui_present: the scheduler's paced
@@ -1915,6 +1919,8 @@ static void gui_ace_ui_done(int presented, int terminal) {
         }
         gui_dialog_draw_result(asked, drawn);
         if (drawn) sr_dialog_ui_drawn(1);
+    } else if (presented && !sr_dialog_ui_active()) {
+        sr_dialog_ui_drawn(1);   /* a dialog that closed is off the window */
     }
 }
 #endif /* SR_SDL3VK */
@@ -3063,10 +3069,7 @@ void gui_ace_vblank(uint32_t vcount) {
 
 #ifndef SR_GUI_PRESENT_SELFTEST
 
-/* gui_present_again's present is running: gui_present shows the picture and counts nothing. */
-static int s_present_again;
-
-/* The picture on screen once more, so that a dialog the window has not drawn yet appears over it
+/* The picture on screen once more, so that the window shows the system dialog over it as it stands
  * (recomp.h). Smooth motion's show pass steps aside: it works on the title's frames, and would
  * keep this one or pair it with the next. */
 int gui_present_again(uint32_t fbaddr, int fmt, uint32_t stride) {
@@ -3098,7 +3101,7 @@ int gui_present(uint32_t fbaddr, int fmt, uint32_t stride) {
         return 0;
     }
 
-    if (!s_present_again && !present_slot_due()) {
+    if (!present_slot_due()) {
         /* No presenter runs, so an armed capture stays unserviced; the caller resolves it
          * as "nothing attempted" when this returns (fbcap.h). */
         if (sr_perf_enabled) sr_perf_present_skip();
@@ -6529,6 +6532,16 @@ static void selftest_dialog_host_wiring(void) {
         assert(s_stub_dialog_draw_oks == 1u && s_stub_dialog_draw_fails == 0u &&
                gui_dialog_host() == 1);
 
+        /* A present without a dialog says so once it is shown: a closed one is off the window. */
+        s_stub_msg_active = 0;
+        (void)gui_ace_ui_pass(&pass);
+        gui_ace_ui_done(0, 0);
+        assert(s_stub_dialog_draw_oks == 1u);
+        gui_ace_ui_done(1, 0);
+        assert(s_stub_dialog_draw_oks == 2u && s_stub_dialog_draw_fails == 0u);
+        s_stub_dialog_draw_oks = 1u;
+        s_stub_msg_active = 1;
+
         /* A presented frame that missed the message dialog releases the pad and pause. */
         s_stub_ace_ui_record_result = 0;
         assert(gui_ace_ui_pass(&pass) == 0);
@@ -7043,6 +7056,16 @@ int main(int argc, char **argv) {
      * same scanout is dropped. */
     assert(present_slot_due());
     assert(!present_slot_due());
+    /* A repeat for a dialog is shown in a slot already taken, and takes none itself. */
+    {
+        const uint64_t next = s_present_next_ns;
+        s_present_again = 1;
+        assert(present_slot_due() && s_present_next_ns == next);
+        s_present_next_ns = 0;
+        assert(present_slot_due() && s_present_next_ns == 0);
+        s_present_next_ns = next;
+        s_present_again = 0;
+    }
 
     s_present_cap = present_cap_from_value("0");
     assert(present_slot_due());

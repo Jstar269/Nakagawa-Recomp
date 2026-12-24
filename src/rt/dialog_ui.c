@@ -152,6 +152,14 @@ static int s_msg_shown;          /* the current message was presented whole */
 static uint32_t s_unseen_msg_pad; /* held before presentation, until released */
 static int s_draw_failed;        /* a present failed to draw an open dialog (#3507) */
 static int s_list_shown;         /* the list's rows or its question, whichever is up, was presented */
+static int s_shown_choice;       /* dialog_choice() at the last present that drew the dialog */
+static int s_on_window;          /* the window still shows a dialog, open or not */
+
+/* What the open dialog marks: a message's or a question's button, or the list's row. */
+static int dialog_choice(void) {
+    if (sr_msgdialog_overlay_active()) return sr_msgdialog_overlay_view()->cursor;
+    return s_list.status == SAVELIST_OVERLAY_CONFIRM ? s_list.confirm.cursor : s_list.cursor;
+}
 
 static void list_idle(void) {
     const uint32_t held = s_list.pad_prev;
@@ -208,8 +216,9 @@ int sr_dialog_ui_msg_awaiting_draw(void) {
 }
 
 int sr_dialog_ui_awaiting_draw(void) {
-    if (sr_msgdialog_overlay_active()) return !s_msg_shown;
-    return sr_savelist_overlay_active() && !s_list_shown;
+    if (!sr_dialog_ui_active()) return s_on_window;
+    if (!(sr_msgdialog_overlay_active() ? s_msg_shown : s_list_shown)) return 1;
+    return dialog_choice() != s_shown_choice;
 }
 
 /* Apply one key to the session's save list. A destructive confirmation (Overwrite / Delete) must
@@ -264,6 +273,8 @@ void sr_dialog_ui_drawn(int drawn) {
     if (drawn) {
         if (sr_msgdialog_overlay_active()) s_msg_shown = 1;
         if (sr_savelist_overlay_active()) s_list_shown = 1;
+        s_shown_choice = dialog_choice();
+        s_on_window = sr_dialog_ui_active();
         return;
     }
     sr_dialog_ui_abandon("the in-game UI pass drew no dialog");
@@ -279,6 +290,7 @@ void sr_dialog_ui_abandon(const char *why) {
         s_msg_no_cancel = 0;
     }
     if (had_list) sr_savelist_overlay_abandon();
+    s_on_window = 0;   /* the failed present replaced it, or no present can */
     if (!s_draw_failed) {
         s_draw_failed = 1;
         if (had_msg || had_list) {
@@ -299,5 +311,6 @@ void sr_dialog_ui_reset_draw_failed(void) {
     s_msg_shown = 0;
     s_unseen_msg_pad = 0;
     s_list_shown = 0;
+    s_on_window = 0;
 }
 #endif

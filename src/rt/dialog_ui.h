@@ -164,9 +164,11 @@ int sr_dialog_ui_active(void);
  * takes no Yes yet, and input from before that presentation is dropped. */
 int sr_dialog_ui_msg_awaiting_draw(void);
 
-/* 1 while the open dialog has not been presented as it stands: a message of any kind, the list's
- * rows, or its question, each time one of them takes the other's place. The display then shows the
- * current picture again (hle_display.c), because the title may show no new one while it waits. */
+/* 1 while the window does not show the dialogs as they stand: a message of any kind, the list's
+ * rows or its question was not presented yet, its cursor moved since, or a dialog that closed is
+ * still on screen. The display then shows the current picture again (hle_display.c), because the
+ * title may show no new one while it waits. A moved cursor does not hold input back: only a
+ * question's first presentation does (sr_dialog_ui_msg_awaiting_draw). */
 int sr_dialog_ui_awaiting_draw(void);
 
 /* Pad and keyboard input for whichever dialog is open. The pad is fed every vblank, open or
@@ -179,7 +181,8 @@ void sr_dialog_ui_key(MsgDialogKey key);
  * dialog and save list at once so the pad returns to the title and the pause is no longer refused,
  * marks dialog drawing unavailable for the rest of the run so later dialogs answer at once, and
  * logs the failure once by name. On a successful presentation (drawn != 0), marks the open
- * message, list or list question as presented, so a question may take Yes. */
+ * message, list or list question as presented as it stands, so a question may take Yes; with
+ * none open, that the window no longer shows one. */
 void sr_dialog_ui_drawn(int drawn);
 /* Latch the reason the host cannot show dialogs and abandon any open dialog. */
 void sr_dialog_ui_abandon(const char *why);

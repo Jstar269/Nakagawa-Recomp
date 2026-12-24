@@ -1140,9 +1140,10 @@ for the drawing), and a person answers them:
   question only takes input after a frame records its message and both labels and presents
   successfully. The text check rejects missing glyphs and truncated messages. A partially
   clipped draw can still count as recorded. Input from before presentation is discarded.
-- **A still picture.** A dialog, a list question or a keyboard field that the window has not shown
-  yet is drawn over the picture already there at the next VBLANK, so a game that shows no new
-  picture while it waits can still be answered. A refused present is tried again at the VBLANK after.
+- **A still picture.** When a dialog, a list question or a keyboard field opens, its cursor or text
+  changes, or it closes, the picture already there is shown again at the next VBLANK, so a game that
+  shows no new picture while it waits can still be answered, and the marked button is the one Cross
+  gives. A refused present is tried again at the VBLANK after.
   The repeat is no game frame: no frame count, capture or recording includes it.
 - **Save list.** Up and Down choose a row, Cross confirms, Circle cancels the dialog. Saving
   onto a row that already holds a save asks "Overwrite this save data?" first, and a delete

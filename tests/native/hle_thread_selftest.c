@@ -893,8 +893,8 @@ int gui_present(uint32_t fbaddr, int fmt, uint32_t stride) {
         memcpy(&s_test_gui_first_pixel, SR_HOST_LINEAR(fbaddr), sizeof s_test_gui_first_pixel);
     return 1;
 }
-/* The window's repeat of the picture for a system dialog it has not drawn yet (#5907): a taken one
- * draws the open dialog, as gui_ace_ui_done reports it. */
+/* The window's repeat of the picture for a system dialog it does not show as it stands (#5907): a
+ * taken one draws the open dialog, or none, as gui_ace_ui_done reports it. */
 static unsigned long s_test_gui_again_calls;
 static int s_test_gui_again_refuse, s_test_gui_again_draw_fails;
 int gui_present_again(uint32_t fbaddr, int fmt, uint32_t stride) {
@@ -908,7 +908,7 @@ int gui_present_again(uint32_t fbaddr, int fmt, uint32_t stride) {
 #else
     if (s_test_gui_again_refuse) return 0;
     if (s_test_gui_again_draw_fails) sr_dialog_ui_drawn(0);
-    else if (sr_dialog_ui_active()) sr_dialog_ui_drawn(1);
+    else sr_dialog_ui_drawn(1);
     return 1;
 #endif
 }
@@ -19761,8 +19761,8 @@ static uint32_t msg_ui_still_frame(CpuState *cpu, uint32_t pad) {
     return utility_status(cpu, NID_MSG_DIALOG_STATUS);
 }
 
-/* #5907: the picture stands still under the dialog, so the display shows it again until the dialog
- * was drawn, and never after that. */
+/* #5907: the picture stands still under the dialog, so the display shows it again until the window
+ * shows the dialog as it stands, and never without a change. */
 static void test_msg_dialog_shown_over_still_picture(void) {
     extern uint32_t s_last_flip_vcount;
     CpuState cpu;
@@ -19809,7 +19809,29 @@ static void test_msg_dialog_shown_over_still_picture(void) {
     expect(msg_ui_still_frame(&cpu, NK_PSP_BTN_CROSS_BIT) == 2u && msg_ui_pressed() == 1u &&
                msg_ui_still_frame(&cpu, 0u) == 3u,
            "still picture: a press after the draw answers the question");
+    expect(s_test_gui_again_calls == again + 4u && !sr_dialog_ui_awaiting_draw(),
+           "still picture: the answered question is taken off the window, once");
     sr_hle_test_osk_slot_reset();
+
+    /* A move is drawn before the press that follows it, also when the window refuses it at first. */
+    again = s_test_gui_again_calls;
+    msg_ui_block(0x2c4u, 0x110u, "Delete this data?");
+    expect(msg_ui_open(&cpu) == 2u && msg_ui_still_frame(&cpu, 0u) == 2u &&
+               s_test_gui_again_calls == again + 1u && sr_msgdialog_overlay_view()->cursor == 1,
+           "still picture: a default-No question is drawn with No marked");
+    s_test_gui_again_refuse = 1;
+    expect(msg_ui_still_frame(&cpu, NK_PSP_BTN_RIGHT_BIT) == 2u && sr_msgdialog_overlay_view()->cursor == 0,
+           "still picture: Right moves to Yes");
+    (void)msg_ui_still_frame(&cpu, 0u);
+    unsigned long moved = s_test_gui_again_calls;
+    s_test_gui_again_refuse = 0;
+    for (int frame = 0; frame < 30; frame++) (void)msg_ui_still_frame(&cpu, 0u);
+    expect(moved > again + 1u && s_test_gui_again_calls == moved + 1u && !sr_dialog_ui_awaiting_draw(),
+           "still picture: the moved cursor is presented until taken, and once taken no more");
+    expect(msg_ui_still_frame(&cpu, NK_PSP_BTN_CROSS_BIT) == 2u && msg_ui_pressed() == 1u,
+           "still picture: Cross then gives the button the window marks");
+    sr_hle_test_osk_slot_reset();
+    (void)msg_ui_still_frame(&cpu, 0u);
 
     /* A message without Yes and No is shown the same way. */
     again = s_test_gui_again_calls;
@@ -19857,6 +19879,30 @@ static void test_msg_dialog_shown_over_still_picture(void) {
         sr_osk_overlay_key(OSK_KEY_CONFIRM);
         expect(sr_osk_overlay_poll(L"Name", L"", text, 16, 0u) == 1, "still picture: the field is answered");
     }
+
+    /* So are its cursor, its text and its end, each until the window took it. */
+    sr_vblank_tick();
+    again = s_test_gui_again_calls;
+    (void)sr_osk_overlay_poll(L"Name", L"", text, 16, 0u);
+    s_test_gui_again_refuse = 1;
+    sr_vblank_tick();
+    sr_vblank_tick();
+    expect(s_test_gui_again_calls == again + 2u, "still picture: a refused keyboard is tried again");
+    s_test_gui_again_refuse = 0;
+    for (int change = 0; change < 6; change++) {
+        if (change == 1) sr_osk_overlay_key(OSK_KEY_RIGHT);
+        if (change == 2) sr_osk_overlay_type('a');
+        if (change == 3) {                                    /* another letter, the same length */
+            sr_osk_overlay_key(OSK_KEY_BACKSPACE);
+            sr_osk_overlay_type('b');
+        }
+        if (change == 4) sr_osk_overlay_key(OSK_KEY_CASE);
+        if (change == 5) sr_osk_overlay_key(OSK_KEY_CANCEL);
+        again = s_test_gui_again_calls;
+        for (int frame = 0; frame < 3; frame++) sr_vblank_tick();
+        expect(s_test_gui_again_calls == again + 1u, "still picture: each keyboard change is shown once");
+    }
+    expect(sr_osk_overlay_poll(L"Name", L"", text, 16, 0u) == 0, "still picture: the field is cancelled");
 
     /* With the display off there is no picture to show the dialog over. */
     msg_ui_block(0x2c4u, 0x10u, "Dark?");
@@ -22000,8 +22046,26 @@ static int test_message_dialog_renderer(const char *which) {
         expect(msg_ui_frame(&cpu, 0u) == 2u && sr_msgdialog_overlay_active() &&
                    msg_ui_pressed() == 0x5a5a5a5au,
                "renderer message: keys queued before and during the first complete present are discarded");
+        if (still) {
+            dialog_render_key(SDLK_RIGHT);
+            dialog_render_drain_keys();
+            sr_vblank_tick();
+            sr_vblank_tick();
+            expect(sr_msgdialog_overlay_view()->cursor == 1 && s_test_gui_again_calls == 2u &&
+                       !sr_dialog_ui_awaiting_draw(),
+                   "renderer message: the real window draws a moved cursor once");
+            dialog_render_key(SDLK_LEFT);
+            dialog_render_drain_keys();
+            sr_vblank_tick();
+        }
         dialog_render_key(SDLK_RETURN);
         dialog_render_drain_keys();
+        if (still) {
+            sr_vblank_tick();
+            sr_vblank_tick();
+            expect(s_test_gui_again_calls == 4u && !sr_dialog_ui_awaiting_draw(),
+                   "renderer message: the real window drops the answered question with one present");
+        }
     } else {
         gui_dialog_render_test_keys();
         expect(!sr_dialog_ui_active() && sr_dialog_ui_draw_failed(),

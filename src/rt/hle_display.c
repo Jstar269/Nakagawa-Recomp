@@ -348,12 +348,9 @@ static int display_static_scanout_changed(void) {
     return 0;
 }
 
-/* The keyboard field (OskOverlay.field) the window last showed; a field's number is never 0. */
-static uint64_t s_osk_shown_field;
-
-static void display_note_osk_shown(void) {
-    if (sr_osk_overlay_active()) s_osk_shown_field = sr_osk_overlay_view()->field;
-}
+/* The keyboard as the window last showed it. It is taken before the present: the present hands the
+ * window's keys to the keyboard after drawing it. */
+static OskOverlay s_osk_shown;
 
 /* Bytes of the visible picture, 272 rows of the stride. */
 static uint32_t display_scanout_bytes(const DisplayFrameState *fb) {
@@ -377,11 +374,12 @@ static void display_present_frame(void) {
      * is replaced below. */
     if (sr_perf_enabled && display_static_scanout_changed()) sr_perf_note_render(s_display_active.addr, 1u);
     s_present_used_gpu = 0;
+    const OskOverlay osk = *sr_osk_overlay_view();
     int presented = gui_present(s_display_active.addr, s_display_active.fmt,
                                 (uint32_t)s_display_active.stride);
     if (presented) {
         display_remember_scanout();
-        display_note_osk_shown();
+        s_osk_shown = osk;
         if (sr_perf_enabled) sr_perf_present_frame(s_display_active.addr, display_scanout_bytes(&s_display_active),
                                                    s_vcount);
         SR_FLIGHT_RECORD_CLASS(SR_FLIGHT_CLASS_PRESENT, SR_FLIGHT_KIND_PRESENT_FRAME,
@@ -1339,17 +1337,19 @@ static uint32_t h_DisplayGetFramePerSec(CpuState *s) {
 void ge_set_frame(uint32_t frame);
 
 /* A system dialog is drawn with a picture, and a title may show no new one while it waits for the
- * answer. So a dialog or keyboard field the window has not shown yet has the current picture
- * presented again at this VBLANK, and at the next ones until the window took it (#5907). Once it
- * was shown, nothing more is presented for it. This is no picture of the title's: no flip, frame
- * or capture is counted, and the baseline of the shown scanout stays (gui_present_again). */
+ * answer. So while the window does not show the dialog or keyboard as it stands (it opened, its cursor
+ * or text changed, or it closed), the current picture is presented again at this VBLANK, and at the
+ * next ones until the window took it (#5907). Without a change nothing more is presented. This is no
+ * picture of the title's: no flip, frame or capture is counted, and the baseline of the shown
+ * scanout stays (gui_present_again). */
 static void display_show_waiting_dialog(void) {
-    const int osk_waits = sr_osk_overlay_active() && sr_osk_overlay_view()->field != s_osk_shown_field;
-    if (!osk_waits && !sr_dialog_ui_awaiting_draw()) return;
+    const OskOverlay *osk = sr_osk_overlay_view();
+    if (osk_overlay_same_picture(osk, &s_osk_shown) && !sr_dialog_ui_awaiting_draw()) return;
     if (!gui_on() || !s_display_configured || !s_display_active.addr ||
         !display_host_span_valid(&s_display_active)) return;
+    const OskOverlay drawn = *osk;
     if (gui_present_again(s_display_active.addr, s_display_active.fmt, (uint32_t)s_display_active.stride))
-        display_note_osk_shown();
+        s_osk_shown = drawn;
 }
 
 void sr_vblank_tick(void) {
