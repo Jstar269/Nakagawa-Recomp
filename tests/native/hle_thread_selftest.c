@@ -25518,6 +25518,136 @@ static void test_audio_regular_output_refuses_bad_channels(void) {
     reset_fixture();
 }
 
+/* sceAudioOneshotOutput (#5802): each point of PSPAutotests tests/audio/blocking/oneshot.expected at
+ * 49ed32cd5890d3817d18d253fa7ea95b7faa8279 (recorded on a PSP; corroborative here), through the
+ * production NID, and what the call hands the host. HOST_TESTED, not PSP_HARDWARE evidence.
+ *
+ * MUTANT: reserve the channel -- the release right after answers 0.
+ * MUTANT: round the count up to 64 -- the one-sample buffer pushes 64 frames.
+ * MUTANT: prime the device hold as a reserved output does -- the rest length counts the silence. */
+static uint32_t audio_oneshot(uint32_t ch, uint32_t samples, uint32_t format, uint32_t left, uint32_t right,
+                              uint32_t buf) {
+    CpuState cpu;
+    memset(&cpu, 0, sizeof(cpu));
+    cpu.r[4] = ch; cpu.r[5] = samples; cpu.r[6] = format; cpu.r[7] = left;
+    cpu.r[8] = right; cpu.r[9] = buf;
+    return sr_syscall(&cpu, 0x41efade7u);
+}
+
+static void test_audio_oneshot_output(void) {
+    const uint32_t BUF = 0x08a00000u, AUTO = 0xffffffffu, VOL = 0x7fffu;
+    const uint32_t NOT_RESERVED = 0x80260008u, INVALID_CH = 0x80260003u, INVALID_SIZE = 0x80260006u;
+    const uint32_t INVALID_FORMAT = 0x80260007u, INVALID_VOL = 0x8026000bu, OUTPUT_BUSY = 0x80260002u;
+    CpuState cpu;
+    int reserved = -1;
+    reset_fixture();
+    sr_hle_init();
+    sr_hle_test_audio_wait_reset();
+    s_det_clock = 1;   /* the queue the guest sees drains in guest time */
+    s_vtime_us = 1000u;
+    for (uint32_t i = 0; i < 1024u; i++) MEM_W32(BUF + 4u * i, ((0x2000u + i) << 16) | (0x1000u + i));
+
+    /* Basic: played, not reserved, and reservable while it plays. */
+    expect(audio_oneshot(0u, 1024u, 0u, VOL, 0x4000u, BUF) == 0u, "oneshot on channel 0 returns the channel");
+    expect(s_audio_push_calls == 1u && s_audio_push_frames == 1024 && s_audio_push_vol_l == 0x7fff &&
+               s_audio_push_vol_r == 0x4000 && s_audio_push_first_l == 0x1000 && s_audio_push_first_r == 0x2000 &&
+               s_audio_push_last_l == 0x13ff && s_audio_push_last_r == 0x23ff,
+           "the whole stereo buffer reaches the mixer once, at its two volumes");
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_GET_CHANNEL_REST_LENGTH, 0u, 0u, 0u) == 1024u,
+           "the rest length right after counts the buffer");
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_CH_RELEASE, 0u, 0u, 0u) == NOT_RESERVED,
+           "a release right after a oneshot finds nothing reserved");
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_CH_RESERVE, 0u, 1024u, 0u) == 0u,
+           "the channel can be reserved while the oneshot plays");
+    memset(&cpu, 0, sizeof(cpu));
+    cpu.r[5] = VOL; cpu.r[6] = VOL; cpu.r[7] = BUF;
+    expect(sr_syscall(&cpu, 0xe2d56b2du) == OUTPUT_BUSY,
+           "a non-blocking output on it is busy while the oneshot plays");
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_CH_RELEASE, 0u, 0u, 0u) == 0u, "the reservation releases");
+    s_vtime_us += 200000u;
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_GET_CHANNEL_REST_LENGTH, 0u, 0u, 0u) == 0u,
+           "the oneshot plays out in guest time");
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_CH_RESERVE, AUTO, 1024u, 0u) == 7u &&
+               audio_dispatch(&cpu, NID_SCE_AUDIO_CH_RELEASE, 7u, 0u, 0u) == 0u,
+           "after it drained an automatic reserve takes channel 7");
+
+    /* Automatic channel, a reserved channel, and two in a row. */
+    expect(audio_oneshot(AUTO, 1024u, 0u, VOL, VOL, BUF) == 7u, "oneshot on channel -1 takes channel 7");
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_CH_RESERVE, 6u, 1024u, 0u) == 6u &&
+               audio_oneshot(AUTO, 1024u, 0u, VOL, VOL, BUF) == 5u,
+           "with 7 playing and 6 reserved the automatic choice is 5 (UNMEASURED)");
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_CH_RELEASE, 6u, 0u, 0u) == 0u, "channel 6 releases");
+    s_vtime_us += 200000u;
+    s_audio_push_calls = 0u;
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_CH_RESERVE, 3u, 1024u, 0u) == 3u &&
+               audio_oneshot(3u, 1024u, 0u, VOL, VOL, BUF) == INVALID_CH && s_audio_push_calls == 0u,
+           "oneshot on a reserved channel is refused and plays nothing");
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_CH_RELEASE, 3u, 0u, 0u) == 0u,
+           "the refused oneshot leaves the reservation");
+    expect(audio_oneshot(1u, 2048u, 0u, VOL, VOL, BUF) == 1u && audio_oneshot(1u, 2048u, 0u, VOL, VOL, BUF) == 1u &&
+               s_audio_push_calls == 2u,
+           "a second oneshot while the first plays is taken too");
+    s_vtime_us += 200000u;
+
+    /* Arguments. */
+    static const struct { uint32_t ch, ret; } channels[] = {
+        {0xfffffffeu, 7u}, {0xffffffffu, 7u}, {0u, 0u}, {7u, 7u}, {8u, INVALID_CH}, {9u, INVALID_CH}};
+    for (size_t i = 0; i < sizeof(channels) / sizeof(channels[0]); i++) {
+        expect(audio_oneshot(channels[i].ch, 64u, 0u, VOL, VOL, BUF) == channels[i].ret,
+               "oneshot channel argument matches the recording");
+        s_vtime_us += 5000u;
+    }
+    static const struct { uint32_t samples, ret; } counts[] = {
+        {0xffffffc0u, INVALID_SIZE}, {0u, INVALID_SIZE}, {1u, 2u}, {63u, 2u}, {64u, 2u},
+        {100u, 2u}, {1024u, 2u}, {65472u, 2u}, {65536u, 2u}};
+    for (size_t i = 0; i < sizeof(counts) / sizeof(counts[0]); i++) {
+        s_audio_push_calls = 0u;
+        expect(audio_oneshot(2u, counts[i].samples, 0u, VOL, VOL, BUF) == counts[i].ret,
+               "oneshot sample count matches the recording");
+        expect(counts[i].ret == 2u ? s_audio_push_calls == 1u && s_audio_push_frames == (int)counts[i].samples
+                                   : s_audio_push_calls == 0u,
+               "an accepted count is played as given, a refused one not at all");
+        s_vtime_us += 2000000u;
+    }
+    static const struct { uint32_t format, ret; } formats[] = {
+        {0xffffffffu, INVALID_FORMAT}, {0u, 2u}, {1u, INVALID_FORMAT}, {2u, INVALID_FORMAT},
+        {15u, INVALID_FORMAT}, {16u, 2u}, {17u, INVALID_FORMAT}};
+    for (size_t i = 0; i < sizeof(formats) / sizeof(formats[0]); i++) {
+        expect(audio_oneshot(2u, 64u, formats[i].format, VOL, VOL, BUF) == formats[i].ret,
+               "oneshot format matches the recording");
+        s_vtime_us += 5000u;
+    }
+    expect(audio_oneshot(2u, 2u, 16u, VOL, VOL, BUF) == 2u && s_audio_push_first_l == 0x1000 &&
+               s_audio_push_first_r == 0x1000 && s_audio_push_last_l == 0x2000 && s_audio_push_last_r == 0x2000,
+           "a mono buffer plays each sample on both sides");
+    s_vtime_us += 5000u;
+    s_audio_push_calls = 0u;
+    expect(audio_oneshot(2u, 64u, 0u, 0x10000u, VOL, BUF) == INVALID_VOL &&
+               audio_oneshot(2u, 64u, 0u, VOL, 0x10000u, BUF) == INVALID_VOL &&
+               audio_oneshot(2u, 64u, 0u, 0xffffffffu, VOL, BUF) == INVALID_VOL,
+           "oneshot refuses a volume of 0x10000 on either side and -1");
+    expect(audio_oneshot(2u, 64u, 0u, VOL, VOL, 0u) == 2u, "oneshot takes a NULL buffer");
+    expect(audio_oneshot(2u, 64u, 0u, VOL, VOL, BUF + 0x08000000u) == 0x80000103u,
+           "an unreadable buffer is refused as in the other outputs (UNMEASURED)");
+    expect(s_audio_push_calls == 0u, "a refused call and a NULL buffer hand the mixer nothing");
+    for (uint32_t ch = 0u; ch < 8u; ch++)
+        expect(sr_hle_test_audio_state(ch, &reserved, NULL, NULL) && reserved == 0, "no oneshot reserves a channel");
+    for (uint32_t ch = 0u; ch < 8u; ch++) (void)audio_dispatch(&cpu, NID_SCE_AUDIO_CH_RESERVE, ch, 64u, 0u);
+    expect(audio_oneshot(AUTO, 64u, 0u, VOL, VOL, BUF) == 0x80260005u,
+           "with every channel reserved the automatic choice finds none, as in a reserve (UNMEASURED)");
+    expect(sr_hle_test_audio_wait_total_us() == 0u, "oneshot never waits");
+
+    /* A host device that wants frames held for it: a one-sample buffer stays one sample. */
+    s_det_clock = 0;
+    reset_fixture();
+    s_audio_sim_pull = 1024;
+    s_audio_sim_dry[2] = 1;
+    expect(audio_oneshot(2u, 1u, 0u, VOL, VOL, BUF) == 2u && s_audio_silence_calls == 0u && s_audio_sim_q[2] == 1 &&
+               audio_dispatch(&cpu, NID_SCE_AUDIO_GET_CHANNEL_REST_LENGTH, 2u, 0u, 0u) == 1u,
+           "a one-sample buffer is queued as one sample, with no silence around it");
+    reset_fixture();
+}
+
 /* Regular output volumes above 0xFFFF are refused with INVALID_VOL before the channel check and
  * nothing is played (audit 2026-11-17). PPSSPP-derived, not PSP-measured (hrydgard/ppsspp
  * caa91b54b53585811b0fd84405ea04aec72a952b, Core/HLE/sceAudio.cpp); PSPAutotests
@@ -38368,7 +38498,7 @@ static void test_sysclib_memory_imports(void) {
  * one the C++ standard gives for std::mt19937.
  *
  * MUTANT: advance the words in the first draw instead of the init -- the first word is the seed.
- * MUTANT: index the words with the guest's count as it is -- the count 0xffffffff reads far away. */
+ * MUTANT: bound the guest's count by 1024 -- the counts of 624 and more reach past the words. */
 static void test_utils_mt19937(void) {
     enum { INIT = 0xe860e75eu, UINT = 0x06fb8a63u, CTX = 0x08302000u, COPY = 0x08303000u, BYTES = 2500u };
     static const struct { uint32_t seed, draws; uint32_t out[8]; } recorded[] = {
@@ -85189,6 +85319,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_audio_regular_contract_safety();
     test_audio_reserve_auto_channel_order();
     test_audio_regular_output_refuses_bad_channels();
+    test_audio_oneshot_output();
     test_audio_regular_output_refuses_bad_volumes();
     test_audio_output_panned_blocking_unreserved_channel();
     test_audio_output2_release_refuses_while_queued();

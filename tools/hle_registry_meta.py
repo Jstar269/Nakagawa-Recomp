@@ -1507,6 +1507,16 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         ],
         "limitation": "the cells exercise two maximum-volume outputs with a valid silent stereo buffer and record timing and rest-length values, not audible output; mono, other volumes, invalid buffers, and error precedence are unmeasured; a channel of 8 or more (0x80260003) and an unreserved channel (0x80260001) are refused following PPSSPP caa91b54b535, corroborated by PSPAutotests output.expected for channel -1 and unreserved channel 5 (#341)",
     },
+    "h_AudioOneshotOutput": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/audio/blocking/oneshot.expected (49ed32cd5890d3817d18d253fa7ea95b7faa8279, recorded on a PSP): the returned "
+            "channel, no reservation, and the channel, sample count, format and volume codes",
+            "tests/native/hle_thread_selftest.c:test_audio_oneshot_output",
+        ],
+        "limitation": "which code a call with two faults gets, an unreadable buffer, whether a second buffer follows the "
+                      "first or replaces it, and the automatic channel while some are taken are not measured",
+    },
     # sceAudioOutputPannedBlocking (#341): no PSP record measures this API. The refusal codes
     # follow PPSSPP as a behaviour reference; PSPAutotests output.expected corroborates the
     # volume cells and the reserved-channel length it records for this NID, and nothing more.

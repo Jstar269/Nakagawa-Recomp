@@ -1248,6 +1248,12 @@
     "name": "sceNetAdhocMatchingGetPoolMaxAlloc",
     "status": "partial"
   },
+  "0x41efade7": {
+    "classification": "dedicated",
+    "handler": "h_AudioOneshotOutput",
+    "name": "sceAudioOneshotOutput",
+    "status": "partial"
+  },
   "0x42560f23": {
     "classification": "dedicated",
     "handler": "h_MpegRegistStream",
