@@ -14650,7 +14650,7 @@ static void test_saves_not_read_whole_are_not_missing(void) {
     removal_test_tree(save, "DATA.BIN", 7);
     assert(!player_app_measure_saves(root, &bytes) && bytes == 7u);
     assert(nk_platform_remove_tree(root, NULL));
-#if defined(_WIN32) || defined(_WIN64)
+#if (defined(_WIN32) || defined(_WIN64)) && defined(NK_PLAYER_STATE_TEST_SEAMS)
     nk_platform_test_set_no_file_ids(true);
     removal_test_tree(save, "DATA.BIN", 7);
     removal_test_tree(root, "TOP.BIN", 5);
@@ -14669,7 +14669,7 @@ static void test_saves_not_read_whole_are_not_missing(void) {
     printf("PASS: saves that could not be read whole are told apart from no saves\n");
 }
 
-#if defined(__linux__)
+#if defined(__linux__) && defined(NK_PLAYER_STATE_TEST_SEAMS)
 /* #5948: a btrfs subvolume has another device number than the folder it is in, as a mounted
    drive has. Only the drive's top folder, which the mount table names, is refused. */
 static void test_subvolume_is_not_a_drive(void) {
@@ -33588,7 +33588,7 @@ int main(int argc, char **argv) {
     test_hard_links_count_once();
     test_tree_tally_keeps_what_it_can_read();
     test_saves_not_read_whole_are_not_missing();
-#if defined(__linux__)
+#if defined(__linux__) && defined(NK_PLAYER_STATE_TEST_SEAMS)
     test_subvolume_is_not_a_drive();
 #endif
 #if defined(_WIN32) || defined(_WIN64)
