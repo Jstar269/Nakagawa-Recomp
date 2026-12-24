@@ -3834,6 +3834,15 @@ uint32_t hle_io_raw_device_boundary(IoRawDeviceBoundary operation,
 uint32_t hle_io_raw_fd_boundary(uint32_t fd, IoRawDeviceBoundary operation,
                                        const char *api) {
     if (!hle_fd_is_raw_device(fd)) return 0u;
+    if (io_raw_device_path(s_fds[fd].guest_path) == IO_RAW_DEVICE_NONE) {
+        /* A folder opened with sceIoOpen (io_open_disc_folder). */
+        static atomic_uint reported;
+        const unsigned bit = 1u << (unsigned)operation;
+        if (!(atomic_fetch_or_explicit(&reported, bit, memory_order_acq_rel) & bit))
+            nk_guest_log("SEMANTIC_BOUNDARY: IO_FOLDER_OPERATION: %s on the folder '%s', opened as a "
+                         "file, is not supported yet (0x80010086)\n", api, s_fds[fd].guest_path);
+        return 0x80010086u;
+    }
     return hle_io_raw_device_boundary(operation, api, s_fds[fd].guest_path, fd);
 }
 

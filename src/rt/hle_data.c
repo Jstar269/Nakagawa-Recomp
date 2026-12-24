@@ -2005,6 +2005,115 @@ int data_loose_file_open(const char *key, FILE **file_out,
     return 0;
 }
 
+/* The folder at `key` in the primary data root, reached as a loose file is: a link below the root
+ * is refused, never followed. `path_out` (malloc'd) and `fd_out` may be NULL and are set only for
+ * SR_DATA_FOLDER_FOUND. On POSIX the descriptor is the folder that was checked, for the caller to
+ * read and close; elsewhere it is -1. */
+int data_loose_folder_find(const char *key, char **path_out, int *fd_out) {
+    static const char outside[] =
+        "host_data: LOOSE_DATA_OUTSIDE_ROOT: a link leads a loose folder's path out of its data root; "
+        "refused\n";
+    if (path_out) *path_out = NULL;
+    if (fd_out) *fd_out = -1;
+    char *path = data_loose_path_alloc(s_data_root_utf8, key ? key : "");
+    if (!path) return SR_DATA_FOLDER_REFUSED;
+    int result = SR_DATA_FOLDER_FOUND;
+#ifdef _WIN32
+    wchar_t *wide = NULL;
+    WIN32_FILE_ATTRIBUTE_DATA attributes;
+    if (!sr_wide_path_alloc(path, &wide)) {
+        result = SR_DATA_FOLDER_REFUSED;
+    } else if (!GetFileAttributesExW(wide, GetFileExInfoStandard, &attributes)) {
+        result = SR_DATA_FOLDER_MISSING;
+    } else if (!(attributes.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+        result = SR_DATA_FOLDER_NOT_FOLDER;
+    } else if (attributes.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) {
+        fputs(outside, stderr);
+        result = SR_DATA_FOLDER_REFUSED;
+    } else {
+        /* The attributes are the last part's; a link in a middle folder shows in the final path. */
+        wchar_t *root = data_root_final_path_alloc(s_data_root_utf8);
+        wchar_t *final = root ? data_root_final_path_alloc(path) : NULL;
+        if (!final) {
+            fputs("host_data: LOOSE_DATA_PATH_UNVERIFIED: the final path of a loose folder or of its "
+                  "data root could not be read; refused\n", stderr);
+            result = SR_DATA_FOLDER_REFUSED;
+        } else if (wcscmp(root, final) != 0 && !data_final_path_inside(root, final)) {
+            fputs(outside, stderr);
+            result = SR_DATA_FOLDER_REFUSED;
+        }
+        free(root);
+        free(final);
+    }
+    free(wide);
+#elif defined(SR_CD_BACKEND_3DS)
+    /* The SD card's FAT has no links. */
+    struct stat st;
+    (void)outside;
+    if (stat(path, &st) != 0) result = SR_DATA_FOLDER_MISSING;
+    else if (!S_ISDIR(st.st_mode)) result = SR_DATA_FOLDER_NOT_FOLDER;
+#else
+    /* The root itself may be reached through a link: the operator chose it. */
+    int fd = open(s_data_root_utf8, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd < 0) result = errno == ENOENT ? SR_DATA_FOLDER_MISSING : SR_DATA_FOLDER_REFUSED;
+    const char *rest = path + strlen(s_data_root_utf8);
+    while (result == SR_DATA_FOLDER_FOUND && *(rest += strspn(rest, "/"))) {
+        char part[NAME_MAX + 1];
+        const size_t length = strcspn(rest, "/");
+        if (length >= sizeof(part)) {
+            result = SR_DATA_FOLDER_MISSING;
+            break;
+        }
+        memcpy(part, rest, length);
+        part[length] = '\0';
+        rest += length;
+        const int child = openat(fd, part, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        if (child >= 0) {
+            close(fd);
+            fd = child;
+        } else if (errno == ENOENT) {
+            result = SR_DATA_FOLDER_MISSING;
+        } else if (errno == ELOOP || errno == ENOTDIR) {
+            struct stat st;
+            if (fstatat(fd, part, &st, AT_SYMLINK_NOFOLLOW) == 0 && S_ISLNK(st.st_mode)) {
+                fputs(outside, stderr);
+                result = SR_DATA_FOLDER_REFUSED;
+            } else {
+                result = rest[strspn(rest, "/")] ? SR_DATA_FOLDER_MISSING : SR_DATA_FOLDER_NOT_FOLDER;
+            }
+        } else {
+            result = SR_DATA_FOLDER_REFUSED;
+        }
+    }
+    if (result == SR_DATA_FOLDER_FOUND && fd_out) *fd_out = fd;
+    else if (fd >= 0) close(fd);
+#endif
+    if (result == SR_DATA_FOLDER_FOUND && path_out) *path_out = path;
+    else free(path);
+    return result;
+}
+
+/* 1 when the unpacked files or the archives have a folder at `path`, looked for where sceIoDopen
+ * lists it and in the same order; 0 when they have none, or a file of that name comes first;
+ * -1 when the folder is refused. The disc and the Memory Stick are the caller's to ask before. */
+int data_guest_folder(const char *path) {
+    if (sr_ms0_device_path(path) ||
+        atomic_load_explicit(&s_data_state, memory_order_acquire) != SR_DATA_STATE_READY) return 0;
+    int variant = -2;
+    char *key = data_normalize_guest_key(path, &variant);
+    if (!key) return 0;
+    const int archives = s_data_archive_mode && data_archive_guest_path_allowed(path);
+    int found = archives ? data_loose_folder_find(key, NULL, NULL) : SR_DATA_FOLDER_MISSING;
+    if (found == SR_DATA_FOLDER_MISSING) {
+        SrArchiveFile file;
+        found = sr_asset_index_has_dir(&s_data_index, key) ||
+                (archives && sr_archive_vfs_has_dir(&s_archive_vfs, key) && !host_data_lookup(path) &&
+                 !sr_archive_vfs_lookup(&s_archive_vfs, key, variant, &file));
+    }
+    free(key);
+    return found == SR_DATA_FOLDER_NOT_FOLDER ? 0 : found;
+}
+
 /* Build the extracted-data index ONCE, before guest execution starts.
  *
  * Applicability predicate: the route applies iff an operator explicitly
@@ -2371,6 +2480,8 @@ char *data_normalize_guest_key(const char *guest_path, int *wanted_variant) {
      * property of the PSP path grammar. */
     if (sr_vfs_strnicmp(p, "PSP_GAME/", 9) == 0 || sr_vfs_strnicmp(p, "PSP_GAME\\", 9) == 0) p += 9;
     if (sr_vfs_strnicmp(p, "USRDIR/", 7) == 0 || sr_vfs_strnicmp(p, "USRDIR\\", 7) == 0) p += 7;
+    /* The folder itself, named without a slash at the end. */
+    else if (io_path_equals_ci(p, "USRDIR")) p += 6;
     /* Localized roots are selected by the game itself.  For this build the table is
      * data_00_USE, data_02_FRE, data_03_SPA, ... and the matching archives are .xb0,
      * .xb2, .xb3, ... with internal paths rooted at plain data/. */
@@ -3277,7 +3388,39 @@ static int hle_enhancement_attach(int slot, const char *path, uint32_t flags) {
     return -1;
 }
 
+/* sceIoOpen of a folder of the disc for reading gives a descriptor, and sceIoClose of it 0; the
+ * disc's root gives 0x80010002 (PSP-UMDIO-001, io-open for disc0:/PSP_GAME, its SYSDIR and
+ * disc0:/). A folder that only the unpacked files or the archives have stands for one of the disc.
+ * Nothing else was measured on such a descriptor, so every other call stops at a named boundary
+ * (hle_io_raw_fd_boundary). 1 with the call's result in *rc, 0 when `path` is no such folder. */
+static int io_open_disc_folder(const char *path, uint32_t flags, int forced_slot, uint32_t *rc) {
+    if (flags != 0x00000001u || !io_path_is_disc_device(path) ||
+        io_raw_device_path(path) != IO_RAW_DEVICE_NONE) return 0;
+    const char *name = strchr(path, ':') + 1;
+    if (!name[strspn(name, "/\\")]) return 0;
+    uint32_t lba, size;
+    IsoDirEntry first;
+    if (iso_lookup(path, &lba, &size) == 0 ||
+        (iso_list(path, 0u, &first) < 0 && data_guest_folder(path) <= 0)) return 0;
+    const int slot = forced_slot >= 0 ? forced_slot : hle_fd_allocate();
+    if (slot < 3 || slot >= (int)(sizeof(s_fds) / sizeof(s_fds[0]))) {
+        *rc = SCE_ERROR_KERNEL_TOO_MANY_OPEN_FILES;
+        return 1;
+    }
+    Fd *f = &s_fds[slot];
+    memset(f, 0, sizeof(*f));
+    f->used = 1;
+    f->kind = FD_KIND_RAW_DEVICE;
+    if (strlen(path) < sizeof(f->guest_path)) memcpy(f->guest_path, path, strlen(path) + 1u);
+    s_closed_res[slot] = 0;
+    s_closed_async_state[slot] = IO_ASYNC_IDLE;
+    *rc = (uint32_t)slot;
+    return 1;
+}
+
 uint32_t h_io_open_path(const char *path, uint32_t flags, int forced_slot) {
+    uint32_t folder_rc;
+    if (io_open_disc_folder(path, flags, forced_slot, &folder_rc)) return folder_rc;
     /* Write access, append, create or truncate (PSP_O_WRONLY 0x2, PSP_O_APPEND 0x100,
      * PSP_O_CREAT 0x200, PSP_O_TRUNC 0x400) can change a user file (save states, #2146). */
     if (flags & 0x0702u) sr_savestate_user_write("sceIoOpen-write");

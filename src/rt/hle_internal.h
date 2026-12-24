@@ -1489,6 +1489,15 @@ int io_path_equals_ci(const char *path, const char *expected);
 int io_path_is_disc_device(const char *path);
 IoRawDevicePath io_raw_device_path(const char *path);
 int data_archive_guest_path_allowed(const char *guest_path);
+/* What data_loose_folder_find found at a key of the primary data root. */
+enum {
+    SR_DATA_FOLDER_REFUSED = -1,   /* behind a link, or unreadable; stderr says why for a link */
+    SR_DATA_FOLDER_MISSING = 0,
+    SR_DATA_FOLDER_FOUND = 1,
+    SR_DATA_FOLDER_NOT_FOLDER = 2  /* something else stands there */
+};
+int data_loose_folder_find(const char *key, char **path_out, int *fd_out);
+int data_guest_folder(const char *path);
 uint32_t h_io_open_path(const char *path, uint32_t flags, int forced_slot);
 uint32_t hle_io_probe_open(const char *path);
 int io_host_seek(FILE *host, uint32_t offset);
