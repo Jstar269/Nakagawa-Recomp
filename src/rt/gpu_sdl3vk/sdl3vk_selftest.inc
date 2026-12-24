@@ -3096,6 +3096,44 @@ static int sdl3vk_touch_controls_selftest(void) {
                     view.ly == 128, "the pad's view shows the stick at %u,%u", view.lx, view.ly);
         touch_test_finger(SDL_EVENT_FINGER_UP, screen, 22, 0.0f, 0.0f);
         (void)mbtn_test_sample(&lx, &ly);
+        /* The stick starts under the thumb and is drawn there (#5858): one that lands beside the
+         * middle moves nothing, one that slides past the rim draws the stick along, turning back
+         * acts at once, and lifted the stick is back in its zone. */
+        {
+            const NkTouchZone *st = &z[NK_TOUCH_ZONE_STICK];
+            const float tx = st->cx + 0.8f * st->r, ty = st->cy - 0.5f * st->r;
+            touch_test_finger(SDL_EVENT_FINGER_DOWN, screen, 27, tx / 2400.0f, ty / 1080.0f);
+            (void)mbtn_test_sample(&lx, &ly);
+            TOUCH_CHECK(lx == 128 && ly == 128, "a thumb off the stick's middle steered (%u,%u)", lx, ly);
+            TOUCH_CHECK(sdl3vk_touch_pad_view(1200, 540, &half) == 1 && half.stick_down &&
+                        SDL_fabsf(half.stick_x - 0.5f * tx) < 0.5f && SDL_fabsf(half.stick_y - 0.5f * ty) < 0.5f,
+                        "the stick is drawn at %.1f,%.1f, the thumb is at %.1f,%.1f", (double)half.stick_x,
+                        (double)half.stick_y, (double)(0.5f * tx), (double)(0.5f * ty));
+            touch_test_finger(SDL_EVENT_FINGER_MOTION, screen, 27, (tx + 3.0f * st->r) / 2400.0f, ty / 1080.0f);
+            (void)mbtn_test_sample(&lx, &ly);
+            TOUCH_CHECK(sdl3vk_touch_pad_view(2400, 1080, &view) == 1 && lx == 255 && ly == 128 &&
+                        SDL_fabsf(view.stick_x - (tx + 2.0f * st->r)) < 0.5f,
+                        "past the rim the stick gives %u,%u and is drawn at %.1f", lx, ly, (double)view.stick_x);
+            touch_test_finger(SDL_EVENT_FINGER_MOTION, screen, 27, (tx + 1.5f * st->r) / 2400.0f, ty / 1080.0f);
+            (void)mbtn_test_sample(&lx, &ly);
+            TOUCH_CHECK(lx < 70 && ly == 128, "a turn back past the rim gave %u,%u", lx, ly);
+            touch_test_finger(SDL_EVENT_FINGER_UP, screen, 27, 0.0f, 0.0f);
+            (void)mbtn_test_sample(&lx, &ly);
+            TOUCH_CHECK(sdl3vk_touch_pad_view(2400, 1080, &view) == 1 && !view.stick_down && lx == 128 && ly == 128,
+                        "the lifted stick is not back in its zone (%u,%u)", lx, ly);
+        }
+        /* A finger that moves a little over Cross's rim still holds it. */
+        touch_test_finger(SDL_EVENT_FINGER_DOWN, screen, 28, (c->cx + c->r - 1.0f) / 2400.0f, c->cy / 1080.0f);
+        (void)mbtn_test_sample(&lx, &ly);
+        touch_test_finger(SDL_EVENT_FINGER_MOTION, screen, 28, (c->cx + c->r + 10.0f) / 2400.0f, c->cy / 1080.0f);
+        seen = mbtn_test_sample(&lx, &ly);
+        TOUCH_CHECK(seen & cross, "a small movement over Cross's rim let go of it (0x%x)", seen);
+        touch_test_finger(SDL_EVENT_FINGER_MOTION, screen, 28, (c->cx + c->r + c->slack + 2.0f) / 2400.0f,
+                          c->cy / 1080.0f);
+        seen = mbtn_test_sample(&lx, &ly);
+        TOUCH_CHECK((seen & cross) == 0, "a finger well off Cross still holds it (0x%x)", seen);
+        touch_test_finger(SDL_EVENT_FINGER_UP, screen, 28, 0.0f, 0.0f);
+        (void)mbtn_test_sample(&lx, &ly);
         /* A finger in the cutout strip, level with L, presses nothing. */
         touch_test_finger(SDL_EVENT_FINGER_DOWN, screen, 23, 55.0f / 2400.0f,
                           z[NK_TOUCH_ZONE_L].cy / 1080.0f);

@@ -824,8 +824,13 @@ void nk_input_gate_apply(NkInputGate *gate, uint32_t *held, uint32_t *pressed,
  * the right-hand ones from the right edge. An aspect that is not above 0 stands
  * for the PSP screen's, NK_TOUCH_DEFAULT_ASPECT.
  *
- * The first finger to go down in the stick zone is the stick until it lifts,
- * wherever it moves; another finger there presses nothing. Up to
+ * The first finger to go down in the stick zone, or beside it and clear of every
+ * other zone, is the stick until it lifts, wherever it moves; another finger
+ * there presses nothing. The stick is centred where that finger lands, and its
+ * centre comes along when the finger goes past the rim, so the stick stays fully
+ * pushed that way and a turn back acts at once (#5858). A finger lets go of a
+ * button a little outside its edge; one that slides onto another button holds
+ * that one instead. Up to
  * NK_TOUCH_MAX_FINGERS fingers are tracked at once, and a further finger is
  * ignored. A DOWN for a finger already down (its UP was lost) starts that
  * finger over. A finger whose UP never comes stays down until the next DOWN
@@ -846,8 +851,10 @@ typedef struct {
     bool active;
     bool is_stick;
     int64_t finger_id;
+    int zone;           /* the zone it holds (NkTouchZoneId), NK_TOUCH_ZONE_COUNT for none */
     uint32_t buttons;
-    uint8_t lx, ly;     /* the stick finger's stick bytes */
+    float cx, cy;       /* the stick finger: the stick's centre, in window heights */
+    uint8_t lx, ly;     /* and the stick bytes */
 } NkTouchFinger;
 
 typedef struct {
@@ -863,6 +870,8 @@ void nk_touch_controls_finger_motion(NkTouchControls *tc, int64_t finger_id, flo
 void nk_touch_controls_finger_up(NkTouchControls *tc, int64_t finger_id);
 void nk_touch_controls_sample(const NkTouchControls *tc, uint32_t *out_buttons,
                               uint8_t *out_lx, uint8_t *out_ly);
+/* Whether a finger is the stick; then its centre, in window heights from the left and top edges. */
+bool nk_touch_controls_stick_centre(const NkTouchControls *tc, float *cx, float *cy);
 
 /* ---- the touch pad's zones (#4211) -------------------------------------------
  * Where each zone of the layout above lies. nk_touch_zones is the one table: the
@@ -928,14 +937,19 @@ typedef struct {
     float x, y, w, h;   /* its bounds; a disc's are its square */
     float cx, cy, r;    /* a disc's middle and radius */
     float dead_r;       /* the D-pad: the disc of this radius in its middle presses nothing */
+    float slack;        /* how far past its edge a finger that holds it still does, always short of
+                         * the next zone; the stick: how far past its rim a finger may land on it */
 } NkTouchZone;
 
 /* What the in-game UI draws the pad from (src/rt/gpu_sdl3vk/ace_ui.h): the area in the image's
- * pixels, the buttons fingers hold, and the stick's bytes (128, 128 at rest). */
+ * pixels, the buttons fingers hold, the stick's bytes (128, 128 at rest), and while a finger is
+ * the stick its centre in the image's pixels, where the stick is drawn then. */
 typedef struct {
     NkTouchArea area;
     uint32_t pressed;
     uint8_t lx, ly;
+    bool stick_down;
+    float stick_x, stick_y;
 } NkTouchPadView;
 
 static inline NkTouchZone nk_touch_zone_disc_(uint32_t buttons, float cx, float cy, float r,
@@ -951,6 +965,7 @@ static inline NkTouchZone nk_touch_zone_disc_(uint32_t buttons, float cx, float 
     z.w = 2.0f * z.r;
     z.h = 2.0f * z.r;
     z.dead_r = 0.0f;
+    z.slack = 0.0f;
     return z;
 }
 
@@ -967,6 +982,7 @@ static inline NkTouchZone nk_touch_zone_rect_(uint32_t buttons, float x, float y
     z.cy = y + 0.5f * h;
     z.r = 0.0f;
     z.dead_r = 0.0f;
+    z.slack = 0.0f;
     return z;
 }
 
@@ -982,6 +998,7 @@ static inline void nk_touch_zones(const NkTouchArea *area, NkTouchZone out[NK_TO
     const float stick_x = 0.26f, stick_y = 0.22f, stick_r = 0.14f;
     const float face_x = 0.26f, face_y = 0.44f, face_arm = 0.15f, face_r = 0.075f;
     const float menu_near = 0.04f, menu_far = 0.22f, menu_h = 0.16f;
+    const float let_go = 0.03f, stick_land = 0.12f;
     /* The pad fits its area with a gap between any two zones: it is at most this much higher than
      * the area (the D-pad then comes up towards L), and the area at least this many pad heights
      * wide (Select would reach the stick). */
@@ -1034,6 +1051,9 @@ static inline void nk_touch_zones(const NkTouchArea *area, NkTouchZone out[NK_TO
     out[NK_TOUCH_ZONE_DPAD].dead_r = dpad_dead_r * u;
     out[NK_TOUCH_ZONE_STICK] = nk_touch_zone_disc_(0u, left + stick_x * u, bottom - stick_y * u,
                                                    stick_r, u);
+    for (int i = 0; i < NK_TOUCH_ZONE_COUNT; i++) out[i].slack = let_go * u;
+    out[NK_TOUCH_ZONE_PAUSE].slack = 0.0f;   /* a press, never held */
+    out[NK_TOUCH_ZONE_STICK].slack = stick_land * u;
 }
 
 /* A finger at (x, y) in the normalised coordinates of a window win_w x win_h (in the area's

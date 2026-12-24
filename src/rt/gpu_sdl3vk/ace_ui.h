@@ -144,7 +144,8 @@ void ace_ui_keyboard_hits(OskHitMap *hits, const NkUiDrawList *list, int width, 
 
 /* The touch pad's shapes for `view`, in the image's pixels (CPU only; ace_ui_layout draws them
  * over the whole image). Shape i below NK_TOUCH_ZONE_COUNT is zone i's ground: its disc or its
- * rectangle exactly as nk_touch_zones gives it. Writes at most `max` and returns how many
+ * rectangle exactly as nk_touch_zones gives it, but the stick's round its held centre while a
+ * thumb has it. Writes at most `max` and returns how many
  * (ACE_UI_TOUCH_PAD_SHAPES is enough); 0 for no view. */
 #define ACE_UI_TOUCH_PAD_SHAPES 96u
 size_t ace_ui_touch_pad_shapes(const NkTouchPadView *view, NkUiShape *out, size_t max);

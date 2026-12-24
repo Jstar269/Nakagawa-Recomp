@@ -1317,6 +1317,27 @@ static void cell_touch_pad(void) {
                   fabsf(middle - (c->area.x + 0.5f * c->area.w)) < 0.01f,
               "%s: Pause is not midway between L and R", c->name);
         touch_pad_symbols(c, z, shapes, n);
+        /* A held stick is drawn round the thumb (#5858), its knob in it; no other shape moves. */
+        {
+            NkUiShape moved[ACE_UI_TOUCH_PAD_SHAPES];
+            const NkTouchZone *q = &z[NK_TOUCH_ZONE_STICK];
+            view.stick_down = true;
+            view.stick_x = q->cx + 0.7f * q->r;
+            view.stick_y = q->cy - 0.4f * q->r;
+            const size_t m = ace_ui_touch_pad_shapes(&view, moved, ACE_UI_TOUCH_PAD_SHAPES);
+            CHECK(m == n, "%s: a held stick changes the number of shapes", c->name);
+            for (size_t i = 0; i < n && m == n; i++) {
+                const int stick = i == (size_t)NK_TOUCH_ZONE_STICK || i + 1u == n;
+                const float x = stick ? view.stick_x : shapes[i].v[0];
+                const float y = stick ? view.stick_y : shapes[i].v[1];
+                CHECK(fabsf(moved[i].v[0] - x) < 0.01f && fabsf(moved[i].v[1] - y) < 0.01f &&
+                          moved[i].v[2] == shapes[i].v[2],
+                      "%s: with the stick held at %.1f,%.1f shape %u is at %.1f,%.1f", c->name,
+                      (double)view.stick_x, (double)view.stick_y, (unsigned)i, (double)moved[i].v[0],
+                      (double)moved[i].v[1]);
+            }
+            view.stick_down = false;
+        }
         touch_pad_label_fit(&k_blocks, c, c->name, 0);
         static const int named[] = {NK_TOUCH_ZONE_L, NK_TOUCH_ZONE_R, NK_TOUCH_ZONE_SELECT,
                                     NK_TOUCH_ZONE_START};
@@ -2156,7 +2177,8 @@ static int touch_pad_frame_at(int w, int h, float x, float y, uint32_t frame_col
  * covers the frame two pixels inside each edge (the disc's rim, the rectangle's sides) and
  * leaves it alone two pixels outside, a strip outside the area is the frame's, and nothing is
  * drawn outside the list's commands. Then, at the phone's size, with Cross, Up and Start held
- * and the stick pushed up and right. Each picture is written to
+ * and the stick pushed up and right, drawn under a thumb that landed beside its middle (#5858).
+ * Each picture is written to
  * <dir>/ace_ui_selftest_touch_<case>.ppm for review. */
 static void touch_pad_picture(AceUi *ui, const NkUiTextBackend *text, const TouchPadCase *c,
                               uint32_t pressed, uint8_t lx, uint8_t ly, const char *suffix,
@@ -2166,6 +2188,14 @@ static void touch_pad_picture(AceUi *ui, const NkUiTextBackend *text, const Touc
     NkTouchZone z[NK_TOUCH_ZONE_COUNT];
     AceUiFrame f = frame_touch_pad(c, &view, pressed, lx, ly);
     nk_touch_zones(&view.area, z);
+    if (lx != 128 || ly != 128) {
+        NkTouchZone *q = &z[NK_TOUCH_ZONE_STICK];
+        q->cx += 0.9f * q->r;
+        q->cy += 0.2f * q->r;
+        view.stick_down = true;
+        view.stick_x = q->cx;
+        view.stick_y = q->cy;
+    }
     CHECK(present(ui, &f, w, h, 0) == 1, "%s%s: the touch pad did not draw", c->name, suffix);
     for (int i = 0; i < NK_TOUCH_ZONE_COUNT; i++) {
         const NkTouchZone *q = &z[i];

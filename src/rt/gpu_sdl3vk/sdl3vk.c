@@ -2972,6 +2972,10 @@ int sdl3vk_touch_pad_view(int pixel_w, int pixel_h, NkTouchPadView *out) {
     out->area.h = area.h * sy;
     out->area.per_mm = area.per_mm * sy;
     nk_touch_controls_sample(&s_touch, &out->pressed, &out->lx, &out->ly);
+    float cx = 0.0f, cy = 0.0f;
+    out->stick_down = nk_touch_controls_stick_centre(&s_touch, &cx, &cy);
+    out->stick_x = out->stick_down ? out->area.x + cx * out->area.h : 0.0f;
+    out->stick_y = out->stick_down ? out->area.y + cy * out->area.h : 0.0f;
     return 1;
 }
 

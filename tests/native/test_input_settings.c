@@ -2064,6 +2064,17 @@ static void test_binding_glyphs(void) {
     printf("[INPUT_SETTINGS_TEST] Subtest 13 PASSED!\n");
 }
 
+/* This test links no maths library. */
+static float touch_abs(float v) { return v < 0.0f ? -v : v; }
+static float touch_min(float a, float b) { return a < b ? a : b; }
+static float touch_max(float a, float b) { return a > b ? a : b; }
+static float touch_length(float x, float y) {
+    const float sq = x * x + y * y;
+    float r = touch_abs(x) + touch_abs(y);
+    for (int i = 0; r > 0.0f && i < 20; i++) r = 0.5f * (r + sq / r);
+    return r;
+}
+
 /* A point of the touch layout (nk_input_profile.h) in a window's normalised coordinates, for a
  * window of shape `s`: `h` window heights from its left edge, its right edge or its
  * middle. */
@@ -2132,7 +2143,7 @@ static void test_touch_controls(void) {
     }
 
     /* The stick: 0.4 of the zone's radius (0.14 heights) is 179 right and 77 left (128 is
-     * the middle, and the low side has one step more), and a drag past the ring stays at the
+     * the middle, and the low side has one step more), and a drag past the rim stays at the
      * edge. A stick finger dragged over another zone still presses nothing. */
     {
         const float sx = 0.26f, sy = 0.78f, d = 0.4f * 0.14f;
@@ -2142,15 +2153,106 @@ static void test_touch_controls(void) {
         touch_expect(&tc, 0u, 179, 179, "stick 0.4 right and down");
         nk_touch_controls_finger_motion(&tc, 1, touch_from_left(wide, sx - d), sy - d, wide);
         touch_expect(&tc, 0u, 77, 77, "stick 0.4 left and up");
-        nk_touch_controls_finger_motion(&tc, 1, touch_from_left(wide, sx + 0.3f), sy + 0.2f, wide);
-        touch_expect(&tc, 0u, 255, 255, "stick past the ring, right and down");
-        nk_touch_controls_finger_motion(&tc, 1, touch_from_left(wide, sx - 0.24f), sy, wide);
-        touch_expect(&tc, 0u, 0, 128, "stick past the ring, left");
         /* Up into the D-pad's zone: the stick is pushed up, and no D-pad button is pressed. */
         nk_touch_controls_finger_motion(&tc, 1, touch_from_left(wide, sx), 0.39f, wide);
         touch_expect(&tc, 0u, 128, 0, "stick dragged up over the D-pad");
         nk_touch_controls_finger_up(&tc, 1);
         touch_expect(&tc, 0u, 128, 128, "stick finger lifted");
+    }
+
+    /* The stick starts under the thumb (#5858): wherever it lands in the stick's zone or beside it
+     * is the middle. Past the rim the centre comes along, so the stick stays fully pushed that way
+     * and keeps the thumb's direction, and a turn back acts at once, not after the way back to
+     * where the thumb landed. Lifted, the next thumb starts anew. */
+    {
+        const float r = 0.14f;
+        const float lands[][2] = {{0.26f, 0.78f}, {0.36f, 0.72f}, {0.17f, 0.85f}, {0.49f, 0.80f},
+                                  {0.44f, 0.93f}, {0.42f, 0.62f}};
+        float cx = 0.0f, cy = 0.0f;
+        for (size_t i = 0; i < sizeof(lands) / sizeof(lands[0]); i++) {
+            const float x = lands[i][0], y = lands[i][1];
+            assert(!nk_touch_controls_stick_centre(&tc, &cx, &cy));
+            nk_touch_controls_finger_down(&tc, 6, touch_from_left(wide, x), y, wide);
+            touch_expect(&tc, 0u, 128, 128, "a thumb that lands off the stick's middle");
+            assert(nk_touch_controls_stick_centre(&tc, &cx, &cy));
+            assert(touch_abs(cx - x) < 0.001f && touch_abs(cy - y) < 0.001f);
+            nk_touch_controls_finger_motion(&tc, 6, touch_from_left(wide, x + 0.4f * r), y, wide);
+            touch_expect(&tc, 0u, 179, 128, "0.4 of the way to the rim");
+            nk_touch_controls_finger_motion(&tc, 6, touch_from_left(wide, x + 3.0f * r), y, wide);
+            touch_expect(&tc, 0u, 255, 128, "far past the rim");
+            assert(nk_touch_controls_stick_centre(&tc, &cx, &cy));
+            assert(touch_abs(cx - (x + 2.0f * r)) < 0.001f && touch_abs(cy - y) < 0.001f);
+            nk_touch_controls_finger_motion(&tc, 6, touch_from_left(wide, x + 2.6f * r), y, wide);
+            touch_expect(&tc, 0u, 204, 128, "a turn back of 0.4 radii");
+            nk_touch_controls_finger_motion(&tc, 6, touch_from_left(wide, x + r), y, wide);
+            touch_expect(&tc, 0u, 0, 128, "a turn back past the rim on the other side");
+            nk_touch_controls_finger_up(&tc, 6);
+            touch_expect(&tc, 0u, 128, 128, "the thumb lifted");
+        }
+        /* Direction: three right and one and a half up stays two to one, the longer axis full. */
+        nk_touch_controls_finger_down(&tc, 6, touch_from_left(wide, 0.26f), 0.78f, wide);
+        nk_touch_controls_finger_motion(&tc, 6, touch_from_left(wide, 0.26f + 3.0f * r), 0.78f - 1.5f * r, wide);
+        touch_expect(&tc, 0u, 255, 64, "a slide past the rim keeps its direction");
+        /* Another finger presses and lifts meanwhile: the stick stays as it is. */
+        nk_touch_controls_finger_down(&tc, 7, touch_from_right(wide, 0.26f), 0.71f, wide);
+        touch_expect(&tc, cross, 255, 64, "Cross with the stick held past its rim");
+        nk_touch_controls_finger_down(&tc, 8, touch_from_left(wide, 0.26f), 0.78f, wide);
+        touch_expect(&tc, cross, 255, 64, "a second finger where the stick was");
+        nk_touch_controls_finger_up(&tc, 7);
+        touch_expect(&tc, 0u, 255, 64, "Cross lifted, the stick still held");
+        nk_touch_controls_init(&tc);
+        /* A thumb that lands close to the screen's edge still gets the stick fully pushed that
+         * way before it runs off the glass, and past the edge of the zone's room it is no stick. */
+        nk_touch_controls_finger_down(&tc, 6, touch_from_left(wide, 0.10f), 0.90f, wide);
+        touch_expect(&tc, 0u, 128, 128, "a thumb near the corner");
+        nk_touch_controls_finger_motion(&tc, 6, touch_from_left(wide, 0.02f), 0.98f, wide);
+        touch_expect(&tc, 0u, 0, 255, "a push into the corner");
+        nk_touch_controls_init(&tc);
+        const float beside[][2] = {{0.54f, 0.78f}, {0.45f, 0.58f}, {0.26f, 0.60f}, {0.26f, 0.585f}};
+        for (size_t i = 0; i < sizeof(beside) / sizeof(beside[0]); i++) {
+            nk_touch_controls_finger_down(&tc, 6, touch_from_left(wide, beside[i][0]), beside[i][1], wide);
+            /* 0.60 is in the free strip under the D-pad: the last point is beside the D-pad. */
+            assert(nk_touch_controls_stick_centre(&tc, &cx, &cy) == (i == 2));
+            nk_touch_controls_init(&tc);
+        }
+    }
+
+    /* A finger lets go of a button only a little outside its edge (#5858): 0.02 heights outside it
+     * holds, 0.04 it does not, and back at 0.02 it still does not, as a finger that lands there
+     * presses nothing. One that slides to the next face button holds that one as soon as it is on
+     * it. The D-pad, whose middle stays, does the same. */
+    {
+        const float cx = 0.26f, cy = 0.71f, r = 0.075f;
+        for (int side = 0; side < 4; side++) {
+            const float ux = side == 0 ? 1.0f : side == 1 ? -1.0f : 0.0f;
+            const float uy = side == 2 ? 1.0f : side == 3 ? -1.0f : 0.0f;
+            nk_touch_controls_finger_down(&tc, 9, touch_from_right(wide, cx + ux * (r - 0.01f)),
+                                          cy + uy * (r - 0.01f), wide);
+            touch_expect(&tc, cross, 128, 128, "at Cross's edge");
+            nk_touch_controls_finger_motion(&tc, 9, touch_from_right(wide, cx + ux * (r + 0.02f)),
+                                            cy + uy * (r + 0.02f), wide);
+            touch_expect(&tc, cross, 128, 128, "a small movement over Cross's edge");
+            nk_touch_controls_finger_motion(&tc, 9, touch_from_right(wide, cx + ux * (r + 0.04f)),
+                                            cy + uy * (r + 0.04f), wide);
+            touch_expect(&tc, 0u, 128, 128, "well off Cross");
+            nk_touch_controls_finger_motion(&tc, 9, touch_from_right(wide, cx + ux * (r + 0.02f)),
+                                            cy + uy * (r + 0.02f), wide);
+            touch_expect(&tc, 0u, 128, 128, "back beside Cross, let go before");
+            nk_touch_controls_finger_up(&tc, 9);
+        }
+        nk_touch_controls_finger_down(&tc, 9, touch_from_right(wide, 0.26f), 0.71f, wide);
+        /* From Cross to Circle, 0.212 apart: 0.10 along only Cross, 0.14 along only Circle. */
+        nk_touch_controls_finger_motion(&tc, 9, touch_from_right(wide, 0.26f - 0.0707f), 0.71f - 0.0707f, wide);
+        touch_expect(&tc, cross, 128, 128, "on the way from Cross to Circle");
+        nk_touch_controls_finger_motion(&tc, 9, touch_from_right(wide, 0.26f - 0.099f), 0.71f - 0.099f, wide);
+        touch_expect(&tc, circle, 128, 128, "slid from Cross onto Circle");
+        nk_touch_controls_finger_up(&tc, 9);
+        nk_touch_controls_finger_down(&tc, 9, touch_from_left(wide, 0.37f), 0.45f, wide);
+        nk_touch_controls_finger_motion(&tc, 9, touch_from_left(wide, 0.40f), 0.45f, wide);
+        touch_expect(&tc, NK_PSP_BTN_RIGHT_BIT, 128, 128, "a small movement over the D-pad's edge");
+        nk_touch_controls_finger_motion(&tc, 9, touch_from_left(wide, 0.42f), 0.45f, wide);
+        touch_expect(&tc, 0u, 128, 128, "well off the D-pad");
+        nk_touch_controls_init(&tc);
     }
 
     /* The window's shape (S1): on a 2400 x 1080 phone a 45-degree drag is 45 degrees on the
@@ -2200,7 +2302,9 @@ static void test_touch_controls(void) {
         nk_touch_controls_finger_up(&tc, 20);
         touch_expect(&tc, 0u, 128, 128, "the stick finger lifted, the second still down");
         nk_touch_controls_finger_down(&tc, 22, touch_from_left(wide, 0.26f - d), 0.78f, wide);
-        touch_expect(&tc, 0u, 77, 128, "a new finger takes the free stick");
+        touch_expect(&tc, 0u, 128, 128, "a new finger takes the free stick");
+        nk_touch_controls_finger_motion(&tc, 22, touch_from_left(wide, 0.26f - 2.0f * d), 0.78f, wide);
+        touch_expect(&tc, 0u, 77, 128, "the new stick finger moved");
         nk_touch_controls_init(&tc);
     }
 
@@ -2212,7 +2316,9 @@ static void test_touch_controls(void) {
         nk_touch_controls_finger_motion(&tc, 30, touch_from_left(wide, 0.26f + d), 0.78f, wide);
         touch_expect(&tc, 0u, 179, 128, "stick finger before its DOWN anew");
         nk_touch_controls_finger_down(&tc, 30, touch_from_left(wide, 0.26f - d), 0.78f, wide);
-        touch_expect(&tc, 0u, 77, 128, "stick finger after its DOWN anew");
+        touch_expect(&tc, 0u, 128, 128, "stick finger after its DOWN anew");
+        nk_touch_controls_finger_motion(&tc, 30, touch_from_left(wide, 0.26f - 2.0f * d), 0.78f, wide);
+        touch_expect(&tc, 0u, 77, 128, "that finger moved");
         nk_touch_controls_finger_down(&tc, 31, touch_from_right(wide, 0.26f), 0.71f, wide);
         nk_touch_controls_finger_down(&tc, 31, touch_from_right(wide, 0.11f), 0.56f, wide);
         touch_expect(&tc, circle, 77, 128, "a Cross finger down anew on Circle");
@@ -2255,6 +2361,20 @@ static void touch_probe(const NkTouchArea *area, float ww, float wh, float px, f
     nk_touch_controls_sample(&tc, buttons, lx, ly);
 }
 
+/* Whether that finger is the stick; it presses nothing, and the stick is centred under it. */
+static bool touch_probe_stick(const NkTouchArea *area, float ww, float wh, float px, float py) {
+    NkTouchControls tc;
+    float x = 0.0f, y = 0.0f, cx = 0.0f, cy = 0.0f;
+    NkTouchShape shape;
+    nk_touch_controls_init(&tc);
+    nk_touch_area_point(area, ww, wh, px / ww, py / wh, &x, &y, &shape);
+    nk_touch_controls_finger_down(&tc, 1, x, y, shape);
+    touch_expect(&tc, 0u, 128, 128, "a finger on or beside the stick");
+    if (!nk_touch_controls_stick_centre(&tc, &cx, &cy)) return false;
+    assert(touch_abs(area->x + cx * area->h - px) < 0.5f && touch_abs(area->y + cy * area->h - py) < 0.5f);
+    return true;
+}
+
 static void touch_probe_expect(const NkTouchArea *area, float ww, float wh, float px, float py,
                                uint32_t want, uint32_t mask, const char *what, int zone) {
     uint32_t b = 0;
@@ -2274,7 +2394,8 @@ static bool touch_zones_equal(const NkTouchZone *a, const NkTouchZone *b) {
     for (int i = 0; i < NK_TOUCH_ZONE_COUNT; i++) {
         if (a[i].round != b[i].round || a[i].buttons != b[i].buttons || a[i].x != b[i].x ||
             a[i].y != b[i].y || a[i].w != b[i].w || a[i].h != b[i].h || a[i].cx != b[i].cx ||
-            a[i].cy != b[i].cy || a[i].r != b[i].r || a[i].dead_r != b[i].dead_r)
+            a[i].cy != b[i].cy || a[i].r != b[i].r || a[i].dead_r != b[i].dead_r ||
+            a[i].slack != b[i].slack)
             return false;
     }
     return true;
@@ -2355,20 +2476,16 @@ static void test_touch_zones(void) {
             touch_probe_expect(&area, ww, wh, q->cx - out, q->cy, 0u, dpad, "past the left", NK_TOUCH_ZONE_DPAD);
             touch_probe_expect(&area, ww, wh, q->cx + out, q->cy, 0u, dpad, "past the right", NK_TOUCH_ZONE_DPAD);
         }
-        /* The stick: a finger half a pixel inside its rim takes it and deflects it towards the
-         * rim; one half a pixel outside is not the stick. */
+        /* The stick: a finger inside its rim, or as far outside as its slack, is the stick, centred
+         * there (#5858); one half a pixel further out is not. */
         {
             const NkTouchZone *q = &z[NK_TOUCH_ZONE_STICK];
-            uint32_t b = 0;
-            uint8_t lx = 0, ly = 0;
-            touch_probe(&area, ww, wh, q->cx + q->r - 0.5f, q->cy, &b, &lx, &ly);
-            assert(b == 0u && lx > 240 && ly == 128);
-            touch_probe(&area, ww, wh, q->cx, q->cy - q->r + 0.5f, &b, &lx, &ly);
-            assert(b == 0u && lx == 128 && ly < 16);
-            touch_probe(&area, ww, wh, q->cx + q->r + 0.5f, q->cy, &b, &lx, &ly);
-            assert(lx == 128 && ly == 128);
-            touch_probe(&area, ww, wh, q->cx - q->r - 0.5f, q->cy, &b, &lx, &ly);
-            assert(lx == 128 && ly == 128);
+            assert(touch_probe_stick(&area, ww, wh, q->cx + q->r - 0.5f, q->cy));
+            assert(touch_probe_stick(&area, ww, wh, q->cx, q->cy - q->r + 0.5f));
+            assert(touch_probe_stick(&area, ww, wh, q->cx + q->r + q->slack - 0.5f, q->cy));
+            assert(!touch_probe_stick(&area, ww, wh, q->cx + q->r + q->slack + 0.5f, q->cy));
+            assert(!touch_probe_stick(&area, ww, wh, z[NK_TOUCH_ZONE_DPAD].cx,
+                                      z[NK_TOUCH_ZONE_DPAD].cy + z[NK_TOUCH_ZONE_DPAD].r + 0.5f));
         }
         /* A finger in a strip outside the area, beside a zone at that edge, presses nothing. */
         if (area.x > 1.0f) {
@@ -2402,17 +2519,6 @@ static void test_touch_zones(void) {
         assert(x == 0.25f && y == 0.75f && shape.aspect == 1920.0f / 1080.0f && shape.height_mm == 0.0f);
     }
     printf("[INPUT_SETTINGS_TEST] Subtest 15 PASSED!\n");
-}
-
-/* This test links no maths library. */
-static float touch_abs(float v) { return v < 0.0f ? -v : v; }
-static float touch_min(float a, float b) { return a < b ? a : b; }
-static float touch_max(float a, float b) { return a > b ? a : b; }
-static float touch_length(float x, float y) {
-    const float sq = x * x + y * y;
-    float r = touch_abs(x) + touch_abs(y);
-    for (int i = 0; r > 0.0f && i < 20; i++) r = 0.5f * (r + sq / r);
-    return r;
 }
 
 /* The gap between two zones on the glass's plane, below 0 where they overlap. */
@@ -2478,6 +2584,11 @@ static void test_touch_sizes(void) {
                "%.1f), smallest gap %.1f mm\n", screens[s].name, unit, furthest, menu, gap);
         assert(touch_abs(unit - screens[s].unit_mm) < 0.1f);
         assert(furthest <= 55.0f && menu <= 70.0f && gap >= 1.5f);
+        /* A finger that holds a zone lets go before it is on another. */
+        for (int i = 0; i < NK_TOUCH_ZONE_COUNT; i++) {
+            for (int k = 0; i != NK_TOUCH_ZONE_STICK && k < NK_TOUCH_ZONE_COUNT; k++)
+                assert(i == k || touch_zone_gap(&z[i], &z[k]) > z[i].slack);
+        }
         /* Pressed where drawn at every size: a finger on each zone's middle, the pad's own shape. */
         for (int i = NK_TOUCH_ZONE_L; i <= NK_TOUCH_ZONE_CIRCLE; i++) {
             if (i == NK_TOUCH_ZONE_DPAD) continue;
