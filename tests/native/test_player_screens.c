@@ -7105,6 +7105,8 @@ static void test_psp_fonts_page(void) {
                   strstr(dump, "\"REMOVE FONTS\"") != NULL &&
                   strstr(dump, "\"CANCEL\"") < strstr(dump, "\"REMOVE FONTS\""),
               "the question offers Cancel, then Remove fonts");
+        CHECK(strstr(dump, "BACK TO SETTINGS") == NULL,
+              "the question says Back is Cancel: it may have come from the setup wizard");
         CHECK(settings_op_is(activate_flow_button(PLAYER_UI_ID_SETTINGS_BACK,
                                                   FLOW_SETTINGS_REMOVE_FONTS),
                              PLAYER_UI_SETTINGS_KEEP_FONTS),
