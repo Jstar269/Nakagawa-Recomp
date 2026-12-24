@@ -599,7 +599,8 @@ int  sdl3vk_input_claimed(void);
 /* The pause presenter draws the window itself while the game is stopped: one image at the
  * swapchain's pixel size, composed by the caller. sdl3vk_overlay_extent gives that size and
  * its byte order (rgba 1: R,G,B,A in memory; 0: B,G,R,A); it returns 1 with the size, 0 when
- * no image can be shown now (minimised, no swapchain, or a surface format with another layout),
+ * no image can be shown now (minimised, a window with no pixels, no swapchain, or a surface format
+ * with another layout),
  * and -1 when the renderer is terminal, as when the lost window surface it replaces first
  * cannot be replaced (#360). */
 int  sdl3vk_overlay_extent(int *w, int *h, int *rgba);
@@ -628,6 +629,9 @@ int  sdl3vk_present_overlay_scaled(const void *px, int pitch, int w, int h);
 int  sdl3vk_present_overlay_layers(const void *base_px, int base_pitch,
                                    const void *menu_px, int menu_pitch,
                                    int w, int h);
+/* 1 when the device can draw those layers (Vulkan 1.1); 0 when only sdl3vk_present_overlay_scaled
+ * can show the pause (#5925). */
+int  sdl3vk_overlay_layers_supported(void);
 /* Frees the overlay images (single-image and layered) when the pause ends. */
 void sdl3vk_overlay_release(void);
 int  sdl3vk_window_minimized(void);

@@ -4673,6 +4673,61 @@ static int sdl3vk_surface_selftest(void) {
         cases++;
     }
 
+    /* (u) The graphics device is lost as the pause overlay uploads its picture, in layers or as
+     * one image (#5925): the present fails, the renderer is terminal with one line naming it, and
+     * the extent query says so, so the pause ends. Failing before: no line and no terminal
+     * renderer, and the pause tried again with every picture. An upload that fails with the
+     * device still there fails that present alone. */
+    for (int c = 0; ok && c < 4; c++) {
+        const int layers = c & 1, lost_device = c < 2;
+        if (!sdl3vk_init("Nakagawa GPU surface selftest")) {
+            fprintf(stderr, "surface: init before the overlay upload case %d failed\n", c);
+            ok = 0;
+            break;
+        }
+        const int verr0 = sdl3vk_validation_error_count();
+        const int warm = surface_test_warm(px);
+        int ow = 0, oh = 0, orgba = 0, shown = 0, failed = 0, used = 0, after = 0, next = 0;
+        uint32_t *opx = NULL;
+        if (sdl3vk_overlay_extent(&ow, &oh, &orgba) > 0 &&
+            (opx = (uint32_t *)calloc((size_t)ow * (size_t)oh, 4u)) != NULL) {
+            for (int step = 0; step < 3; step++) {
+                s_pstep_fault = step == 1 ? PSTEP_OVERLAY_SUBMIT : PSTEP_NONE;
+                s_pstep_fault_result = lost_device ? VK_ERROR_DEVICE_LOST
+                                                   : VK_ERROR_OUT_OF_DEVICE_MEMORY;
+                const int r = layers ? sdl3vk_present_overlay_layers(opx, ow * 4, opx, ow * 4, ow, oh)
+                                     : sdl3vk_present_overlay(opx, ow * 4);
+                if (step == 0) shown = r;
+                if (step == 1) {
+                    failed = r;
+                    used = s_pstep_fault == PSTEP_NONE;
+                    after = sdl3vk_overlay_extent(&ow, &oh, &orgba);
+                }
+                if (step == 2) next = r;
+            }
+            s_pstep_fault = PSTEP_NONE;
+        }
+        free(opx);
+        const int terminal = sdl3vk_renderer_terminal();
+        const unsigned lines = s_terminal_lines;
+        sdl3vk_overlay_release();
+        const int verrors = sdl3vk_validation_error_count() - verr0;
+        sdl3vk_shutdown();
+        const int live = lifecycle_live_objects();
+        if (!warm || shown != 1 || failed != -1 || !used || after != (lost_device ? -1 : 1) ||
+            next != (lost_device ? -1 : 1) || terminal != lost_device ||
+            lines != (lost_device ? 1u : 0u) || verrors != 0 || live != 0) {
+            fprintf(stderr, "surface: pause overlay upload %s, %s: warm=%d shown=%d (want 1) "
+                            "failed=%d (want -1) fault used=%d extent=%d next=%d terminal=%d "
+                            "(want %d) in %u line(s), %d validation error(s), %d object(s) alive\n",
+                    layers ? "in layers" : "as one image",
+                    lost_device ? "device lost" : "out of memory", warm, shown, failed, used, after,
+                    next, terminal, lost_device, lines, verrors, live);
+            ok = 0;
+        }
+        cases++;
+    }
+
     /* (w) The frame-rate request's window (#5089): the window the live surface was made from,
      * never the one SDL holds now. SDL changing its window leaves the request on the surface's
      * window, which that surface keeps alive; a replacement surface records its own; a window that
@@ -5911,6 +5966,80 @@ static int sdl3vk_capture_selftest_body(void) {
                     shown_blit.dstOffsets[0].x, shown_blit.dstOffsets[0].y,
                     shown_blit.dstOffsets[1].x, shown_blit.dstOffsets[1].y, (int)shown_filter, cw,
                     ch, ow, oh);
+            ok = 0;
+        }
+    }
+
+    /* ---- the pause without its layers, and in a window with no pixels (#5925) -----------
+     * Layers that cannot be made fail their present and nothing else: the same picture as one
+     * image is shown next. A Vulkan 1.0 device is known to have none before one is tried. A
+     * window dragged to no height when a rebuild is due ends nothing: the extent query says 0
+     * until it has pixels, then the swapchain is new. Failing before: the renderer was terminal
+     * after a present, and each present in between came back as a failure. */
+    {
+        int ow = 0, oh = 0, orgba = 0, layers = -9, terminal = 0, one = -9;
+        const int verr0 = sdl3vk_validation_error_count();
+        uint32_t *opx = NULL;
+        if (sdl3vk_overlay_extent(&ow, &oh, &orgba) > 0 &&
+            (opx = (uint32_t *)calloc((size_t)ow * (size_t)oh, 4u)) != NULL) {
+            s_pstep_fault = PSTEP_OVERLAY_LAYERS;
+            s_pstep_fault_result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+            layers = sdl3vk_present_overlay_layers(opx, ow * 4, opx, ow * 4, ow, oh);
+            s_pstep_fault = PSTEP_NONE;
+            terminal = sdl3vk_renderer_terminal();
+            one = sdl3vk_present_overlay_scaled(opx, ow * 4, ow, oh);
+        }
+        const uint32_t saved_api = s_pdev_api_version;
+        const int with_layers = sdl3vk_overlay_layers_supported();
+        s_pdev_api_version = VK_API_VERSION_1_0;
+        const int without = sdl3vk_overlay_layers_supported();
+        s_pdev_api_version = saved_api;
+        if (layers != -1 || terminal || one != 1 || !with_layers || without) {
+            fprintf(stderr, "pause fallback: layers that cannot be made present=%d (want -1) "
+                            "terminal=%d (want 0), then one image=%d (want 1); layers offered=%d "
+                            "(want 1), on Vulkan 1.0=%d (want 0)\n", layers, terminal, one,
+                    with_layers, without);
+            ok = 0;
+        }
+        static const struct { int step; VkResult result; } due[] = {
+            { PSTEP_ACQUIRE, VK_ERROR_OUT_OF_DATE_KHR }, { PSTEP_PRESENT, VK_ERROR_OUT_OF_DATE_KHR },
+            { PSTEP_PRESENT, VK_SUBOPTIMAL_KHR }, { PSTEP_PRESENT, VK_ERROR_OUT_OF_HOST_MEMORY },
+        };
+        for (size_t c = 0; opx && c < 2u * (sizeof due / sizeof due[0]); c++) {
+            const size_t d = c / 2u;
+            const int in_layers = (int)(c & 1u);
+            const uint64_t gen = sdl3vk_swapchain_generation();
+            s_swap_rotated_by_compositor = 0;   /* a suboptimal present always asks for a rebuild */
+            s_pstep_fault = due[d].step;
+            s_pstep_fault_result = due[d].result;
+            s_swap_extent_zero_fault = 1;
+            const int r = in_layers ? sdl3vk_present_overlay_layers(opx, ow * 4, opx, ow * 4, ow, oh)
+                                    : sdl3vk_present_overlay_scaled(opx, ow * 4, ow, oh);
+            s_pstep_fault = PSTEP_NONE;
+            const int reached = s_swap_extent_zero_fault == 0;
+            const int ended = sdl3vk_renderer_terminal();
+            s_swap_extent_zero_fault = 1;
+            const int none = sdl3vk_overlay_extent(&ow, &oh, &orgba);
+            const int back = sdl3vk_overlay_extent(&ow, &oh, &orgba);
+            const int made = sdl3vk_swapchain_generation() == gen + 1u;
+            const int again = sdl3vk_present_overlay_scaled(opx, ow * 4, ow, oh);
+            const int want = due[d].result == VK_ERROR_OUT_OF_HOST_MEMORY ? -1 : 2;
+            if (r != want || !reached || ended || none != 0 || back != 1 || !made || again != 1) {
+                fprintf(stderr, "pause overlay %s, a window with no pixels (step %d, result %d): "
+                                "present=%d (want %d) rebuild tried=%d terminal=%d (want 0) "
+                                "extent=%d (want 0), with pixels again=%d (want 1) rebuilt=%d "
+                                "present=%d (want 1)\n", in_layers ? "in layers" : "as one image",
+                        due[d].step, (int)due[d].result, r, want, reached, ended, none, back, made,
+                        again);
+                ok = 0;
+                break;
+            }
+        }
+        free(opx);
+        sdl3vk_overlay_release();
+        const int verrors = sdl3vk_validation_error_count() - verr0;
+        if (!opx || verrors != 0) {
+            fprintf(stderr, "pause fallback: ran=%d, %d validation error(s)\n", opx != NULL, verrors);
             ok = 0;
         }
     }

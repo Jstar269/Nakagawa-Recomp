@@ -1256,6 +1256,12 @@ Clock ownership:
   library) with nk_ui (`src/rt/overlay/`,
   [#1159](https://github.com/Jstar269/nakagawa-recomp/issues/1159)); v0.0.1 had no pages, and `Esc`, `F1`,
   Guide or the controller's back button (East) only resumed.
+  The menu and the frozen frame are two layers the GPU puts together. When the layers cannot be
+  shown, or the device has only Vulkan 1.0, the menu is shown as one image instead. When the menu
+  cannot be drawn five times in a row, a plain notice names the keys that resume; when that cannot
+  be shown either, the game goes on, with an `SR_PAUSE:` line and a short message
+  ([#5925](https://github.com/Jstar269/nakagawa-recomp/issues/5925)). A lost graphics device ends
+  the pause, and a window with no pixels is waited for.
 - **libc time/gettimeofday** — seconds/usec since the standard Unix epoch, converted from the RTC
   tick. The PSP timezone is a console setting, not the host process timezone. It lives in the
   virtual system registry (`/CONFIG/DATE/time_zone_offset` and `summer_time`), the same keys

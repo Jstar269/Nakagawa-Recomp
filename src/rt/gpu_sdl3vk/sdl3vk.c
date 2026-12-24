@@ -213,7 +213,7 @@ static VkResult s_present_fault_result = VK_SUCCESS;
  * VK_SUCCESS. One-shot; PSTEP_NONE is disarmed. */
 enum { PSTEP_NONE, PSTEP_FRAME_WAIT, PSTEP_ACQUIRE, PSTEP_IMAGE_WAIT, PSTEP_RESET_CMD,
        PSTEP_BEGIN_CMD, PSTEP_END_CMD, PSTEP_RESET_FENCE, PSTEP_SUBMIT, PSTEP_CAP_ALLOC,
-       PSTEP_PRESENT };
+       PSTEP_PRESENT, PSTEP_OVERLAY_LAYERS, PSTEP_OVERLAY_SUBMIT };
 static int      s_pstep_fault = PSTEP_NONE;
 static VkResult s_pstep_fault_result = VK_SUCCESS;
 
@@ -619,6 +619,10 @@ static int wait_swapchain_unused(void) {
  * minimized window. One-shot; 0 in production. */
 static int s_swap_extent_zero_fault = 0;
 
+/* Set while the window has no pixels (minimized, or dragged to zero height): the last
+ * create_swapchain made none for that reason alone, so nothing failed and a later one can. */
+static int s_swap_no_pixels = 0;
+
 /* Window-surface seams for the surface selftest (#360), file-static like the ones above. While
  * s_no_window_surface_fault is set the platform has no window surface, as Android has none
  * between its surfaceDestroyed and the next surfaceCreated; s_surface_create_fault fails the next
@@ -885,6 +889,7 @@ static void swap_refused(const char *line, const char *detail, int display) {
  * one and destroyed once its images are no longer in use, and its present semaphores with it. */
 static int create_swapchain(void) {
     VkSurfaceCapabilitiesKHR caps;
+    s_swap_no_pixels = 0;
     const VkResult capr = swap_surface_lost_fault(SWAP_LOST_CAPS)
                         ? VK_ERROR_SURFACE_LOST_KHR
                         : vkGetPhysicalDeviceSurfaceCapabilitiesKHR(s_pdev, s_surf, &caps);
@@ -922,6 +927,7 @@ static int create_swapchain(void) {
     ext.height = xh;
     s_swap_rotated_by_compositor = pre_xform != cur_xform;
     if (s_swap_extent_zero_fault) { s_swap_extent_zero_fault = 0; ext.width = ext.height = 0; }
+    s_swap_no_pixels = ext.width == 0 || ext.height == 0;
     /* Minimized: the old swapchain is kept, so nothing waits for its frames or the queue. A
      * present to a minimized window comes back here every frame. */
     if (ext.width == 0 || ext.height == 0) return 0;
@@ -5473,8 +5479,11 @@ int sdl3vk_overlay_extent(int *w, int *h, int *rgba) {
     if (s_dev && !s_renderer_terminal) (void)apply_pending_resize();
     if (s_dev && !s_renderer_terminal && (s_app_background || s_surface_lost || !s_swap))
         (void)surface_ready();
+    /* A window that had no pixels when a rebuild was due gets its swapchain once it has (#5925). */
+    else if (s_dev && !s_renderer_terminal && s_swap_no_pixels)
+        (void)create_swapchain();
     if (s_renderer_terminal) return -1;
-    if (!s_dev || !s_swap || sdl3vk_window_minimized() ||
+    if (!s_dev || !s_swap || s_surface_lost || s_swap_no_pixels || sdl3vk_window_minimized() ||
         !s_swap_ext.width || !s_swap_ext.height || !overlay_format_order(s_swap_fmt, &order))
         return 0;
     if (w) *w = (int)s_swap_ext.width;
@@ -5560,6 +5569,66 @@ void sdl3vk_overlay_release(void) {
     s_ovl_layer_valid = 0;
 }
 
+/* A step of a pause overlay's upload or present failed: said in one line, and a lost device ends
+ * the renderer, so the pause ends too (gui_pause_frame, #5925). Always -1. */
+static int overlay_step_failed(const char *step, VkResult r) {
+    if (r == VK_ERROR_DEVICE_LOST) {
+        terminal_line("sdl3vk: pause overlay: %s found the graphics device lost; the renderer is "
+                      "terminal\n", step);
+        s_renderer_terminal = 1;
+    } else {
+        fprintf(stderr, "sdl3vk: pause overlay: %s failed: %d\n", step, (int)r);
+    }
+    return -1;
+}
+
+/* The swapchain a pause overlay's acquire or present (`presented`) found out of date. 2: compose
+ * again, now or, for a window with no pixels, once sdl3vk_overlay_extent says it has some
+ * (#5925); -1: it could not be rebuilt, which after a present ends the renderer. */
+static int overlay_rebuild_swapchain(int presented) {
+    if (create_swapchain()) return 2;
+    /* The rebuild found the surface lost: it is replaced here (#360). */
+    if (s_surface_lost) return surface_ready() > 0 ? 2 : -1;
+    if (s_swap_no_pixels || sdl3vk_window_minimized()) return 2;
+    if (presented) {
+        s_renderer_terminal = 1;
+        fprintf(stderr, "sdl3vk: pause overlay: swapchain rebuild failed\n");
+    }
+    return -1;
+}
+
+/* An overlay upload's commands go into s_cmd between these two; both name a call that failed. */
+static int overlay_upload_begin(const VkCommandBufferBeginInfo *bi) {
+    VkResult r = vkResetCommandBuffer(s_cmd, 0);
+    if (r == VK_SUCCESS) r = vkBeginCommandBuffer(s_cmd, bi);
+    if (r == VK_SUCCESS) return 1;
+    (void)overlay_step_failed("starting the upload", r);
+    return 0;
+}
+
+static int overlay_upload_submit(void) {
+    VkResult r = vkEndCommandBuffer(s_cmd);
+    VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO };
+    si.commandBufferCount = 1;
+    si.pCommandBuffers = &s_cmd;
+    if (r == VK_SUCCESS) r = vkResetFences(s_dev, 1, &s_fence);
+    if (r == VK_SUCCESS)
+        r = PSTEP_VK(PSTEP_OVERLAY_SUBMIT, vkQueueSubmit(s_queue, 1, &si, s_fence));
+    if (r != VK_SUCCESS) {
+        (void)overlay_step_failed("the upload", r);
+        return 0;
+    }
+    r = vkWaitForFences(s_dev, 1, &s_fence, VK_TRUE, UINT64_MAX);
+    if (r != VK_SUCCESS) {
+        /* The upload may still be running: s_cmd and s_fence cannot be reused (#1377). */
+        terminal_line("sdl3vk: pause overlay upload fence wait failed: %d; the renderer is "
+                      "terminal\n", (int)r);
+        s_renderer_terminal = 1;
+        return 0;
+    }
+    return 1;
+}
+
 static int overlay_ensure(uint32_t w, uint32_t h) {
     if (s_ovl_img && s_ovl_w == w && s_ovl_h == h && s_ovl_fmt == s_swap_fmt) return 1;
     sdl3vk_overlay_release();
@@ -5618,8 +5687,7 @@ static int overlay_upload(const void *px, int pitch) {
                    row);
     VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    if (vkResetCommandBuffer(s_cmd, 0) != VK_SUCCESS) return 0;
-    if (vkBeginCommandBuffer(s_cmd, &bi) != VK_SUCCESS) return 0;
+    if (!overlay_upload_begin(&bi)) return 0;
     barrier(s_cmd, s_ovl_img, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
             0, VK_ACCESS_TRANSFER_WRITE_BIT,
             VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
@@ -5631,18 +5699,7 @@ static int overlay_upload(const void *px, int pitch) {
     barrier(s_cmd, s_ovl_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
             VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
             VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
-    if (vkEndCommandBuffer(s_cmd) != VK_SUCCESS) return 0;
-    VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO };
-    si.commandBufferCount = 1;
-    si.pCommandBuffers = &s_cmd;
-    if (vkResetFences(s_dev, 1, &s_fence) != VK_SUCCESS) return 0;
-    if (vkQueueSubmit(s_queue, 1, &si, s_fence) != VK_SUCCESS) return 0;
-    if (vkWaitForFences(s_dev, 1, &s_fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) {
-        /* The upload may still be running: s_cmd and s_fence cannot be reused (#1377). */
-        fprintf(stderr, "sdl3vk: pause overlay upload fence wait failed; the renderer is terminal\n");
-        s_renderer_terminal = 1;
-        return 0;
-    }
+    if (!overlay_upload_submit()) return 0;
     s_ovl_valid = 1;
     return 1;
 }
@@ -5700,11 +5757,7 @@ int sdl3vk_present_overlay_scaled(const void *px, int pitch, int iw, int ih) {
     VkResult ar = PSTEP_VK(PSTEP_ACQUIRE, vkAcquireNextImageKHR(s_dev, s_swap, UINT64_MAX, f->sem_acq,
                                                                 VK_NULL_HANDLE, &idx));
     if (ar == VK_ERROR_OUT_OF_DATE_KHR) {
-        if (!create_swapchain()) {
-            if (s_surface_lost) return surface_ready() > 0 ? 2 : -1;   /* #360 */
-            if (!sdl3vk_window_minimized()) return -1;
-        }
-        return 2;
+        return overlay_rebuild_swapchain(0);
     }
     /* A lost surface acquired nothing and is replaced, as in present_common (#360). */
     if (ar == VK_ERROR_SURFACE_LOST_KHR) {
@@ -5715,8 +5768,7 @@ int sdl3vk_present_overlay_scaled(const void *px, int pitch, int iw, int ih) {
      * reports it again and the swapchain is rebuilt there. A lost device is terminal; any
      * other failed acquire acquired nothing. */
     if (ar != VK_SUCCESS && ar != VK_SUBOPTIMAL_KHR) {
-        if (ar == VK_ERROR_DEVICE_LOST) s_renderer_terminal = 1;
-        return -1;
+        return overlay_step_failed("the acquire", ar);
     }
     /* From here to the submit a failure leaves the image acquired and f->sem_acq to be
      * signalled, as in present_common: the renderer is terminal (#1377). */
@@ -5796,21 +5848,13 @@ int sdl3vk_present_overlay_scaled(const void *px, int pitch, int iw, int ih) {
     case PRESENT_OUT_OF_DATE:
         s_frame_cursor = (s_frame_cursor + 1) % PRESENT_FRAMES;
         if (disp == PRESENT_ENQUEUED_REBUILD && !swap_suboptimal_needs_rebuild()) return 1;
-        if (!create_swapchain()) {
-            /* The rebuild found the surface lost: it is replaced here (#360). */
-            if (s_surface_lost) return surface_ready() > 0 ? 2 : -1;
-            if (!sdl3vk_window_minimized()) {
-                s_renderer_terminal = 1;
-                fprintf(stderr, "sdl3vk: pause overlay: swapchain rebuild failed\n");
-                return -1;
-            }
-        }
-        return 2;
+        return overlay_rebuild_swapchain(1);
     case PRESENT_NOT_ENQUEUED:
         /* The image is still acquired: recover the frame and rebuild the swapchain to hand it
          * back, as present_common does (#1377); a rebuild that found the surface lost leaves
          * that to the surface replacement (#360). */
-        if (!recover_unenqueued_present(f, idx) || (!create_swapchain() && !s_surface_lost))
+        if (!recover_unenqueued_present(f, idx) ||
+            (!create_swapchain() && !s_surface_lost && !s_swap_no_pixels))
             s_renderer_terminal = 1;
         fprintf(stderr, "sdl3vk: pause overlay present failed: %s\n", why ? why : "not enqueued");
         return -1;
@@ -5889,6 +5933,11 @@ static int overlay_create_view(VkImage img, VkFormat fmt, VkImageView *out_view)
     return vkCreateImageView(s_dev, &ivci, NULL, out_view) == VK_SUCCESS;
 }
 
+/* The embedded shaders that lay the menu over the frame are SPIR-V 1.3, which needs Vulkan 1.1. */
+int sdl3vk_overlay_layers_supported(void) {
+    return s_pdev_api_version >= VK_API_VERSION_1_1;
+}
+
 static int overlay_layers_ensure(uint32_t w, uint32_t h) {
     if (s_ovl_layer_comp_img && s_ovl_layer_w == w && s_ovl_layer_h == h &&
         s_ovl_layer_fmt == s_swap_fmt)
@@ -5896,7 +5945,8 @@ static int overlay_layers_ensure(uint32_t w, uint32_t h) {
     sdl3vk_overlay_release();
     int rgba = 0;
     if (!overlay_format_order(s_swap_fmt, &rgba)) goto fail;
-    if (s_pdev_api_version < VK_API_VERSION_1_1) {
+    if (pstep_skips(PSTEP_OVERLAY_LAYERS)) goto fail;
+    if (!sdl3vk_overlay_layers_supported()) {
         fprintf(stderr, "sdl3vk: pause overlay layers need Vulkan 1.1+ for embedded SPIR-V 1.3\n");
         goto fail;
     }
@@ -6161,8 +6211,7 @@ static int overlay_upload_layers(const void *base_px, int base_pitch,
 
     VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    if (vkResetCommandBuffer(s_cmd, 0) != VK_SUCCESS) return 0;
-    if (vkBeginCommandBuffer(s_cmd, &bi) != VK_SUCCESS) return 0;
+    if (!overlay_upload_begin(&bi)) return 0;
     VkBufferImageCopy bic = {0};
     bic.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
     bic.imageSubresource.layerCount = 1;
@@ -6191,17 +6240,7 @@ static int overlay_upload_layers(const void *base_px, int base_pitch,
                 VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
                 VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
     }
-    if (vkEndCommandBuffer(s_cmd) != VK_SUCCESS) return 0;
-    VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO };
-    si.commandBufferCount = 1;
-    si.pCommandBuffers = &s_cmd;
-    if (vkResetFences(s_dev, 1, &s_fence) != VK_SUCCESS) return 0;
-    if (vkQueueSubmit(s_queue, 1, &si, s_fence) != VK_SUCCESS) return 0;
-    if (vkWaitForFences(s_dev, 1, &s_fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) {
-        fprintf(stderr, "sdl3vk: pause overlay layer upload fence wait failed; the renderer is terminal\n");
-        s_renderer_terminal = 1;
-        return 0;
-    }
+    if (!overlay_upload_submit()) return 0;
     if (base_px) s_ovl_layer_base_valid = 1;
     if (menu_px) s_ovl_layer_menu_valid = 1;
     s_ovl_layer_composed = 0;
@@ -6279,19 +6318,14 @@ int sdl3vk_present_overlay_layers(const void *base_px, int base_pitch,
     VkResult ar = PSTEP_VK(PSTEP_ACQUIRE, vkAcquireNextImageKHR(s_dev, s_swap, UINT64_MAX, f->sem_acq,
                                                                 VK_NULL_HANDLE, &idx));
     if (ar == VK_ERROR_OUT_OF_DATE_KHR) {
-        if (!create_swapchain()) {
-            if (s_surface_lost) return surface_ready() > 0 ? 2 : -1;
-            if (!sdl3vk_window_minimized()) return -1;
-        }
-        return 2;
+        return overlay_rebuild_swapchain(0);
     }
     if (ar == VK_ERROR_SURFACE_LOST_KHR) {
         s_surface_lost = 1;
         return surface_ready() > 0 ? 2 : -1;
     }
     if (ar != VK_SUCCESS && ar != VK_SUBOPTIMAL_KHR) {
-        if (ar == VK_ERROR_DEVICE_LOST) s_renderer_terminal = 1;
-        return -1;
+        return overlay_step_failed("the acquire", ar);
     }
     const char *fail_why = NULL;
     const VkFence image_fence = present_image_claim(idx, f);
@@ -6371,17 +6405,10 @@ int sdl3vk_present_overlay_layers(const void *base_px, int base_pitch,
     case PRESENT_OUT_OF_DATE:
         s_frame_cursor = (s_frame_cursor + 1) % PRESENT_FRAMES;
         if (disp == PRESENT_ENQUEUED_REBUILD && !swap_suboptimal_needs_rebuild()) return 1;
-        if (!create_swapchain()) {
-            if (s_surface_lost) return surface_ready() > 0 ? 2 : -1;
-            if (!sdl3vk_window_minimized()) {
-                s_renderer_terminal = 1;
-                fprintf(stderr, "sdl3vk: pause overlay: swapchain rebuild failed\n");
-                return -1;
-            }
-        }
-        return 2;
+        return overlay_rebuild_swapchain(1);
     case PRESENT_NOT_ENQUEUED:
-        if (!recover_unenqueued_present(f, idx) || (!create_swapchain() && !s_surface_lost))
+        if (!recover_unenqueued_present(f, idx) ||
+            (!create_swapchain() && !s_surface_lost && !s_swap_no_pixels))
             s_renderer_terminal = 1;
         fprintf(stderr, "sdl3vk: pause overlay present failed: %s\n", why ? why : "not enqueued");
         return -1;
@@ -6525,6 +6552,7 @@ static void shutdown_on_this_stack(void *unused) {
         s_sdl_subsystems = 0;
     }
     s_renderer_terminal = 0;
+    s_swap_no_pixels = 0;
     s_terminal_reported = 0;
     s_terminal_lines = 0;
     s_swap_extent_zero_fault = 0;

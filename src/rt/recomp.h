@@ -2650,7 +2650,7 @@ int      gui_interactive(void);                  /* 1 when a person is at a real
 int      gui_dialog_host(void);
 /* A short message from the runtime itself, for the person at the window: `head` (a caption)
  * over `text` (one or two sentences), in the top-right toast the player's own messages use, for
- * 3 s. For a refusal the game is told about with a PSP error (a refused save, a protected disc
+ * 3 s from its first shown picture. For a refusal the game is told about with a PSP error (a refused save, a protected disc
  * file that could not be read; #4850, #4948, #4939); the caller's own log line stays the record.
  * Any thread may call it. The SDL3/Vulkan presenter shows it, making the in-game UI on first use;
  * a run that cannot show it (hidden, headless, the GDI or offscreen presenter, no UI) says so in
