@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from contextlib import ExitStack, contextmanager
 import errno
+import filecmp
 import json
 import os
 from pathlib import Path
@@ -370,14 +371,19 @@ def _own_disc_reference(path: Path, iso: Path) -> bool:
     """Whether ``disc/game.iso`` or ``disc/iso_path.txt`` can go without losing a disc image.
 
     This route only ever links an image, so a ``game.iso`` that no other name shares is the
-    person's own copy, or the last one left of an image they deleted elsewhere.
+    person's own copy, or the last one left of an image they deleted elsewhere. One with the
+    same bytes as ``iso`` on the same drive can go: the new install links that image instead.
     """
     try:
         info = path.lstat()
         if not stat.S_ISREG(info.st_mode):
             return False
-        return (os.path.normcase(path.name) == "iso_path.txt" or info.st_nlink > 1
-                or (path != iso and path.samefile(iso)))
+        if os.path.normcase(path.name) == "iso_path.txt" or info.st_nlink > 1:
+            return True
+        if path == iso:
+            return False
+        return path.samefile(iso) or (info.st_dev == iso.stat().st_dev
+                                      and filecmp.cmp(path, iso, shallow=False))
     except OSError:
         return False
 

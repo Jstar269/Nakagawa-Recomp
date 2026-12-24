@@ -149,6 +149,29 @@ def _run_tool_member(tool: Path, iso: Path, member: str, destination: Path) -> t
     return proc.returncode, lines[-1][-300:] if lines else ""
 
 
+def _move_without_replacing(staged: Path, destination: Path) -> bool:
+    """Put a finished file at ``destination`` unless something is there; whether it was put there.
+
+    ``staged`` can still exist afterwards, for the caller to remove.
+    """
+    try:
+        if os.name == "nt":
+            os.rename(staged, destination)  # refuses a name that is taken, on Windows only
+        else:
+            os.link(staged, destination)
+        return True
+    except FileExistsError:
+        return False
+    except OSError:
+        if os.name == "nt":
+            raise
+    # A drive without hard links: look right before the move, as the player does.
+    if os.path.lexists(destination):
+        return False
+    os.replace(staged, destination)
+    return True
+
+
 def decrypt_disc(iso_path: Union[Path, str], user_data_root: Union[Path, str], disc_id: str,
                  tool: Union[Path, str, Callable[[], Path], None] = None, *,
                  runner: Optional[Callable[[Path, Path], tuple[int, str]]] = None) -> list[dict]:
@@ -157,8 +180,9 @@ def decrypt_disc(iso_path: Union[Path, str], user_data_root: Union[Path, str], d
     This is the player's disc check run from the tools, with the same engine: an encrypted
     ``EBOOT.BIN`` becomes ``titles/<disc>/decrypted/EBOOT.elf`` and each encrypted guest module
     keeps its own name there, where ``inspect_compatibility_preflight`` and the bring-up look
-    for them. A file already there is kept, the person's own included: a usable one serves, and
-    one that isn't usable is a row with status -1, code ``OUTPUT_EXISTS`` and the reason (#5957).
+    for them. A file already there is kept, the person's own and one that came while the engine
+    ran included: a usable one serves, and one that isn't usable is a row with status -1, code
+    ``OUTPUT_EXISTS`` and the reason (#5957).
     A decrypted file that fails the same check is not saved: status -1 and code
     ``VALIDATION_FAILURE``. Returns one row per encrypted file: the
     disc member, the name written, the engine's exit status (0 for a kept copy), its decrypt
@@ -227,6 +251,19 @@ def decrypt_disc(iso_path: Union[Path, str], user_data_root: Union[Path, str], d
                      "message": str(exc)[:300]})
     if not items:
         return rows
+
+    def existing(destination: Path, kind: str) -> dict:
+        """The result for a name that is taken: the file there serves, or is named with why not."""
+        found = ii._classify_decrypted_elf_file(destination, module=kind == "module")
+        if found == "PLAIN_MIPS_ELF32":
+            return {"status": 0, "code": None, "kept": True,
+                    "message": "kept the decrypted copy already there"}
+        reason = ("it is empty" if found == "EMPTY_OR_ZERO_FILLED"
+                  else f"it isn't a working PSP {kind}")
+        return {"status": -1, "code": "OUTPUT_EXISTS",
+                "message": f"the file already at {destination} was kept, but it can't be used: "
+                           f"{reason}. Replace or remove it, then try again"}
+
     out_dir.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="nk-decrypt-", dir=out_dir) as staging:
         for members, name in items:
@@ -235,17 +272,7 @@ def decrypt_disc(iso_path: Union[Path, str], user_data_root: Union[Path, str], d
             kind = "module" if module else "program"
             row = {"member": "/".join(members), "name": name}
             if os.path.lexists(destination):
-                found = ii._classify_decrypted_elf_file(destination, module=module)
-                if found == "PLAIN_MIPS_ELF32":
-                    rows.append({**row, "status": 0, "code": None, "kept": True,
-                                 "message": "kept the decrypted copy already there"})
-                    continue
-                reason = ("it is empty" if found == "EMPTY_OR_ZERO_FILLED"
-                          else f"it isn't a working PSP {kind}")
-                rows.append({**row, "status": -1, "code": "OUTPUT_EXISTS",
-                             "message": f"the file already at {destination} was kept, but it "
-                                        f"can't be used: {reason}. Replace or remove it, then "
-                                        "try again"})
+                rows.append({**row, **existing(destination, kind)})
                 continue
             with iso.open("rb") as stream:
                 extent = ii._lookup_iso_file(stream, size, members)
@@ -274,9 +301,10 @@ def decrypt_disc(iso_path: Union[Path, str], user_data_root: Union[Path, str], d
                         staged_output, module=module) != "PLAIN_MIPS_ELF32":
                     status, code = -1, "VALIDATION_FAILURE"
                     message = f"the decrypted file isn't a working PSP {kind}, so it wasn't saved"
-                if status == 0:
-                    os.replace(staged_output, destination)
+                result = {"status": status, "code": code, "message": message}
+                if status == 0 and not _move_without_replacing(staged_output, destination):
+                    result = existing(destination, kind)
             finally:
                 staged_output.unlink(missing_ok=True)
-            rows.append({**row, "status": status, "code": code, "message": message})
+            rows.append({**row, **result})
     return rows

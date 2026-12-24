@@ -788,6 +788,56 @@ class LibraryBuildTests(unittest.TestCase):
                 self.assertIn("wasn't saved", rows[0]["message"])
                 self.assertEqual(list(folder.iterdir()), [])
 
+    def test_a_file_that_comes_while_the_engine_runs_is_kept(self) -> None:
+        """#5957: the look before a decryption that takes seconds said the name was free."""
+        encrypted = self.discs / "late-file.iso"
+        create_test_iso_with_executables(encrypted, b"~PSP" + b"\0" * 60, disc_id="TEST70072")
+        folder = self.data / "titles" / "TEST70072" / "decrypted"
+        target = folder / "EBOOT.elf"
+        usable = build_plain_mips_elf() + b"mine"
+        no_links = mock.patch.object(os, "link", side_effect=OSError("no hard links here"))
+        for mine, expected, links in (
+                (b"MINE", (-1, "OUTPUT_EXISTS", None), contextlib.nullcontext()),
+                (usable, (0, None, True), contextlib.nullcontext()),
+                (b"MINE", (-1, "OUTPUT_EXISTS", None), no_links)):
+            target.unlink(missing_ok=True)
+
+            def runner(_source: Path, out: Path, mine: bytes = mine) -> tuple[int, str]:
+                target.write_bytes(mine)
+                out.write_bytes(build_plain_mips_elf())
+                return 0, "ok"
+
+            with self.subTest(mine=mine, links=links), links:
+                (row,) = decrypt_tool.decrypt_disc(
+                    encrypted, self.data, "TEST70072", runner=runner)
+                self.assertEqual((row["status"], row["code"], row.get("kept")), expected)
+                self.assertEqual(target.read_bytes(), mine)
+                self.assertEqual(list(folder.iterdir()), [target])
+        # A drive without hard links still gets the decrypted file.
+        target.unlink()
+        with no_links:
+            (row,) = decrypt_tool.decrypt_disc(
+                encrypted, self.data, "TEST70072",
+                runner=lambda _source, out: (out.write_bytes(build_plain_mips_elf()) * 0, "ok"))
+        self.assertEqual(row["status"], 0)
+        self.assertEqual(target.read_bytes(), build_plain_mips_elf())
+        self.assertEqual(list(folder.iterdir()), [target])
+
+    def test_a_link_to_a_missing_file_is_kept_and_nothing_is_decrypted(self) -> None:
+        """#5957: the link is the person's, whatever became of the file it names."""
+        encrypted = self.discs / "dangling.iso"
+        create_test_iso_with_executables(encrypted, b"~PSP" + b"\0" * 60, disc_id="TEST70073")
+        target = self.data / "titles" / "TEST70073" / "decrypted" / "EBOOT.elf"
+        target.parent.mkdir(parents=True)
+        try:
+            target.symlink_to(self.root / "missing.elf")
+        except OSError as exc:
+            self.skipTest(f"no symbolic links here: {exc}")
+        runner = mock.Mock(side_effect=AssertionError("nothing to decrypt"))
+        (row,) = decrypt_tool.decrypt_disc(encrypted, self.data, "TEST70073", runner=runner)
+        self.assertEqual((row["status"], row["code"]), (-1, "OUTPUT_EXISTS"))
+        self.assertTrue(target.is_symlink())
+
     def test_inspect_keeps_my_own_file_and_says_why_it_cannot_be_used(self) -> None:
         """#5957: a file in the title's folder is never overwritten, usable or not."""
         import nk_cli
@@ -841,6 +891,10 @@ class LibraryBuildTests(unittest.TestCase):
         self.assertIn("This run decrypted nothing (--no-decrypt).", markdown)
         log = next(self.work.rglob("bringup-stdout.log")).read_text(encoding="utf-8")
         self.assertIn("Nothing on this disc was decrypted (--no-decrypt).", log)
+        # The closing line tells the same story: no check ran, so it names none.
+        self.assertIn("EXECUTABLE_UNSUPPORTED", log)
+        self.assertNotIn("disc check", log)
+        self.assertIn("run this again without --no-decrypt", log)
 
     def test_a_run_without_decryption_drops_an_earlier_decryption_result(self) -> None:
         self.disc("fail-test70071.iso", "TEST70071")
@@ -886,8 +940,10 @@ class LibraryBuildTests(unittest.TestCase):
         ]
 
         def runner(source: Path, destination: Path) -> tuple[int, str]:
-            destination.write_bytes(build_plain_mips_elf() if source.name.startswith("EBOOT.elf")
-                                    else build_plain_mips_elf(e_type=0xFFA0, vaddr=0))
+            # A PRX with no usable e_entry is a working module and not a working program.
+            destination.write_bytes(
+                build_plain_mips_elf() if source.name.startswith("EBOOT.elf")
+                else build_plain_mips_elf(e_type=0xFFA0, vaddr=0, entry=0xFFFFFFFF))
             return 0, "ok"
 
         with mock.patch.object(iso_inspect, "list_disc_module_candidates",

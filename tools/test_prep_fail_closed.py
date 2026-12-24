@@ -1171,6 +1171,68 @@ class InterruptedPreparationTests(PreparationFailClosedCase):
             self.assertEqual((folder / "memstick" / "save.bin").read_bytes(), folder.name.encode())
         self.assertTrue((retired / "notes.txt").is_file(), "nothing moves unless everything can")
 
+    def test_a_note_in_both_folders_is_never_replaced_by_the_older_one(self) -> None:
+        """#5957: a rename replaces a plain file without a word where it refuses a folder."""
+        self._assert_ready_and_clean(self._prepare())
+        target = self.dest_root / RAW_ISO
+        retired = self.dest_root / f"{RAW_ISO}.retired-1765000000-0123abcd"
+        retired.mkdir()
+        (retired / "notes.txt").write_bytes(b"older note")
+        (target / "notes.txt").write_bytes(b"current note")
+        result = self._prepare()
+        self.assertFalse(result.success)
+        self.assertEqual(result.error_code, "PREPARATION_RECOVERY_REQUIRED")
+        self.assertIn("notes.txt", result.error_message)
+        self.assertEqual((target / "notes.txt").read_bytes(), b"current note")
+        self.assertEqual((retired / "notes.txt").read_bytes(), b"older note")
+
+    def test_the_new_install_gets_the_current_save_not_an_older_one(self) -> None:
+        """#5957: an incomplete install beside a retired one, a save in each."""
+        self._assert_ready_and_clean(self._prepare())
+        target = self.dest_root / RAW_ISO
+        retired = self.dest_root / f"{RAW_ISO}.retired-1765000000-0123abcd"
+        shutil.rmtree(target / "disc")  # the install is prepare's own, and not complete
+        for folder, save in ((target, b"current save"), (retired, b"older save")):
+            (folder / "memstick").mkdir(parents=True)
+            (folder / "memstick" / "save.bin").write_bytes(save)
+        result = self._prepare()
+        self.assertFalse(result.success)
+        self.assertEqual(result.error_code, "PREPARATION_RECOVERY_REQUIRED")
+        self.assertIn(str(retired.resolve()), result.error_message)
+        self._assert_new_install_in_place()
+        self.assertEqual((target / "memstick" / "save.bin").read_bytes(), b"current save")
+        self.assertEqual((retired / "memstick" / "save.bin").read_bytes(), b"older save")
+
+    def test_a_restored_folder_prepare_did_not_make_is_not_replaced(self) -> None:
+        """#5957: the folder is put back at the game's name, then left alone and named."""
+        target = self.dest_root / RAW_ISO
+        retired = self.dest_root / f"{RAW_ISO}.retired-1765000000-0123abcd"
+        retired.mkdir(parents=True)
+        (retired / "notes.txt").write_bytes(b"my note")
+        result = self._prepare()
+        self.assertFalse(result.success)
+        self.assertEqual(result.error_code, "PREPARATION_RECOVERY_REQUIRED")
+        self.assertIn(str(target.resolve()), result.error_message)
+        self.assertEqual(self._tree(self.dest_root),
+                         {RAW_ISO: None, f"{RAW_ISO}/notes.txt": b"my note"})
+
+    def test_a_disc_image_put_back_with_the_same_bytes_does_not_stop_prepare(self) -> None:
+        """#5957: the old link is then the last of its file, but the image itself is not lost."""
+        self._assert_ready_and_clean(self._prepare())
+        image = self.iso_file.read_bytes()
+        self.iso_file.unlink()
+        self.iso_file.write_bytes(image)
+        self._assert_ready_and_clean(self._prepare())
+        # One changed byte of the same length, with the same time: that image is the last copy.
+        times = self.iso_file.stat()
+        self.iso_file.unlink()
+        self.iso_file.write_bytes(image[:-1] + bytes([image[-1] ^ 1]))
+        os.utime(self.iso_file, ns=(times.st_atime_ns, times.st_mtime_ns))
+        result = self._prepare()
+        self.assertFalse(result.success)
+        self.assertIn("disc/game.iso", result.error_message)
+        self.assertEqual((self.dest_root / RAW_ISO / "disc" / "game.iso").read_bytes(), image)
+
     def test_ordinary_replacement_is_not_reported_as_an_interrupted_preparation(self) -> None:
         self._assert_ready_and_clean(self._prepare())
         events: list[ProgressEvent] = []
