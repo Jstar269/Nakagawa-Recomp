@@ -855,17 +855,11 @@ class TestHleFontSpecTable(unittest.TestCase):
 
     def test_window_caption_wiring(self):
         """The launcher hands the title over as Unicode. The narrow getenv would give the PC's code
-        page on Windows, whose bytes the sanitiser drops, so every reader takes the UTF-8 value (#5636)."""
-        narrow = re.compile(r'(?<!\w)(?:secure_)?getenv\s*\(\s*"SR_GAME_TITLE"')
-        readers = []
-        for path in sorted((ROOT / "src").rglob("*")):
-            if path.suffix not in (".c", ".h", ".inc", ".cpp"):
-                continue
-            source = path.read_text(encoding="utf-8")
-            self.assertIsNone(narrow.search(source), f"{path.name} reads SR_GAME_TITLE in the code page")
-            if 'sr_utf8_env_alloc(L"SR_GAME_TITLE"' in source:
-                readers.append(path.name)
-        self.assertEqual(readers, ["driver.c", "gui.c"])
+        page on Windows, whose bytes the sanitiser drops, so both readers take the UTF-8 value
+        (#5636; test_env_registry refuses a narrow read anywhere in the runtime)."""
+        for name in ("driver.c", "gui.c"):
+            source = (ROOT / "src" / "rt" / name).read_text(encoding="utf-8")
+            self.assertIn('sr_utf8_env_alloc(L"SR_GAME_TITLE"', source, name)
         launch = (ROOT / "src" / "core" / "nk_launch.c").read_text(encoding="utf-8")
         self.assertIn('"SR_GAME_TITLE=%s", session->game_title', launch)
         self.assertIn('"%s", game->title_name', launch)
