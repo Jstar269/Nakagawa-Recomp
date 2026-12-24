@@ -13699,6 +13699,23 @@ static NkUiId settings_main_move(int w, int h, int pct, NkUiId from, NkUiNavDir 
     return to;
 }
 
+/* Up from a page button under the GAME card is the card's last row, Performance mode, and Down
+   from that row is a page button: no walk passes the row by (#5339). */
+static void test_settings_main_last_row_is_reached(int w, int h, int pct) {
+    static const NkUiId buttons[] = {PLAYER_UI_ID_SETTINGS_DONE, PLAYER_UI_ID_SETTINGS_ONLINE};
+    for (size_t i = 0; i < sizeof(buttons) / sizeof(buttons[0]); ++i) {
+        const NkUiId up = settings_main_move(w, h, pct, buttons[i], NK_UI_DIR_UP);
+        if (up != PLAYER_UI_ID_SETTINGS_PERFORMANCE) {
+            fprintf(stderr, "FAIL: %dx%d at %d%%: Up from 0x%X gave 0x%X, not Performance mode\n", w, h,
+                    pct, (unsigned)buttons[i], (unsigned)up);
+            ++failures;
+        }
+    }
+    CHECK(settings_main_move(w, h, pct, PLAYER_UI_ID_SETTINGS_SAVE_BACKUPS_DOWN, NK_UI_DIR_DOWN) ==
+              PLAYER_UI_ID_SETTINGS_PERFORMANCE,
+          "Down from Auto save backups is Performance mode");
+}
+
 static void test_settings_main_rows_stay_level(int w, int h, int pct) {
     static const struct { NkUiId game, launcher; const char *what; } rows[] = {
         {PLAYER_UI_ID_SETTINGS_RESOLUTION, PLAYER_UI_ID_SETTINGS_VOLUME_DOWN, "Resolution and Game volume"},
@@ -14694,6 +14711,7 @@ static void test_settings_main_page_keeps_its_shape(void) {
     for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); ++i) {
         test_settings_main_opens_at_top(sizes[i].w, sizes[i].h, sizes[i].pct);
         test_settings_main_rows_stay_level(sizes[i].w, sizes[i].h, sizes[i].pct);
+        test_settings_main_last_row_is_reached(sizes[i].w, sizes[i].h, sizes[i].pct);
         test_settings_switch_held_press(sizes[i].w, sizes[i].h, sizes[i].pct, false);
         test_settings_switch_held_press(sizes[i].w, sizes[i].h, sizes[i].pct, true);
         test_settings_switch_slides(sizes[i].w, sizes[i].h, sizes[i].pct);
@@ -14701,6 +14719,7 @@ static void test_settings_main_page_keeps_its_shape(void) {
     /* The smallest window at the design text size: its cards open whole and the page buttons
        scroll into view, as on main; Left and Right keep to the row beside all the same. */
     test_settings_main_rows_stay_level(960, 540, 100);
+    test_settings_main_last_row_is_reached(960, 540, 100);
     test_settings_switch_held_press(960, 540, 100, false);
     test_settings_main_keeps_main_layout();
     for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); ++i) {

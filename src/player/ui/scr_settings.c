@@ -428,9 +428,19 @@ static void settings_main(NkUi *ui, const PlayerUiSettingsModel *model, float wi
                     model->build_unavailable) continue;
                 nk_ui_flow_item(ui, &flow,
                                 nk_ui_button_width(ui, actions[i].label, actions[i].flags));
+                /* Up from the first line of buttons, where one sits under the GAME card, is that
+                   card's last row: by position alone the small - above it, nearer to the
+                   button's middle, would win over the full-width button. */
+                NkUiRect first, own, game;
+                const bool under_game =
+                    nk_ui_element_rect(ui, actions[0].id, &first) &&
+                    nk_ui_element_rect(ui, actions[i].id, &own) &&
+                    nk_ui_element_rect(ui, SET_ID_GAME, &game) && fabsf(own.y - first.y) < 1.0f &&
+                    own.x + own.w * 0.5f < game.x + game.w;
                 /* Left and Right stay on this row: the cards' last rows end just above it. */
-                if (nk_ui_button(ui, actions[i].id, actions[i].label,
-                                 actions[i].flags | NK_UI_BUTTON_ROW)) {
+                if (nk_ui_button_between(ui, actions[i].id, actions[i].label,
+                                         actions[i].flags | NK_UI_BUTTON_ROW,
+                                         under_game ? PLAYER_UI_ID_SETTINGS_PERFORMANCE : 0u, 0u)) {
                     *result = settings_op(actions[i].op);
                 }
             }
