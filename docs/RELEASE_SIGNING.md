@@ -77,9 +77,10 @@ commit carry the same keys. A file that is there but is not a minisign public ke
 ("is not a minisign public key"; for the SLH-DSA file the Makefile says "is not a minisign 2 SLH-DSA public
 key"), and so does one file without the other ("committed together or not at all").
 
-Until the owner commits both files, the build carries no key. Such a player still checks for updates and shows
-the newer version, but says "This build can't check update signatures" and offers only the release page; a
-download it is asked for fails with `UPDATE_NO_SIGNING_KEY` before any request. There is no placeholder key:
+Both files are in the repository since v0.1.0. A build without them, as v0.0.4 and earlier are, carries no key.
+Such a player still checks for updates and shows the newer version, but says "This build can't check update
+signatures" and offers only the release page; a download it is asked for fails with `UPDATE_NO_SIGNING_KEY`
+before any request. There is no placeholder key:
 each file holds the owner's real public key or does not exist.
 
 `mingw32-make --no-print-directory native-core-tests` runs `test_update_check`, which, when the files are
