@@ -4818,9 +4818,14 @@ def _cache_aot_stage(
             raise PackageBuildError(
                 f"Generated-code stage failed its own check ({decision.detail})."
             )
-        _replace_package_folder(temporary, stage_dir)
-    except BaseException:
+        package_cache.replace_folder(temporary, stage_dir)
+    except BaseException as exc:
         shutil.rmtree(temporary, ignore_errors=True)
+        if isinstance(exc, package_cache.FolderInUseError):
+            # The copy only makes a later rebuild faster: the finished build goes on without it.
+            print("AOT_STAGE_NOT_CACHED: another program kept the generated code's folder in use, "
+                  f"so a later rebuild generates it again ({exc.__cause__})")
+            return None
         raise
     return stage_dir
 

@@ -1356,6 +1356,7 @@ int main(int argc, char **argv) {
         self.assertEqual(candidates[0]["kind"], "unsupported")
         self.assertIn("code-overlay header is malformed", candidates[0]["reason"])
         self.assertIn("names an entry point", candidates[0]["reason"])
+        nk_cli._remove_module_stage(staged)  # lets go of its lock file
 
     @staticmethod
     def _build_prx_without_module_info() -> bytes:
@@ -1397,6 +1398,7 @@ int main(int argc, char **argv) {
             "placement": "runtime", "guest_path": "disc0:/PSP_GAME/USRDIR/901_menu.bin",
         }])
         self.assertEqual((staged / "901_menu.bin").read_bytes(), prx)
+        nk_cli._remove_module_stage(staged)  # lets go of its lock file
 
     def test_prx_packed_in_a_disc_file_is_declared_by_its_sector_extent(self) -> None:
         # A game can pack its modules in one archive and load each by the sectors it
@@ -1450,6 +1452,7 @@ int main(int argc, char **argv) {
             iso_file, {"modules": declared}, work / "package", None,
         )
         self.assertEqual((copied / f"{extents[1]}.prx").read_bytes(), prx)
+        nk_cli._remove_module_stage(staged)  # lets go of its lock file
 
     def _archive_of_prx_headers(
         self, sectors: int, header_sectors: tuple[int, ...] | range, *,
@@ -1622,6 +1625,7 @@ int main(int argc, char **argv) {
         candidates = nk_cli._discover_iso_module_candidates(bad_iso, "EBOOT.BIN")
         self.assertEqual(candidates[0]["kind"], "unsupported")
         self.assertIn("code-overlay header is malformed", candidates[0]["reason"])
+        nk_cli._remove_module_stage(staged)  # lets go of its lock file
 
     def test_non_congruent_valid_module_is_accepted(self) -> None:
         # p_offset (84) and p_vaddr (0) differ modulo p_align 0x10. The loader copies segment

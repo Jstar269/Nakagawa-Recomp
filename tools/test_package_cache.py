@@ -4,7 +4,9 @@
 from __future__ import annotations
 
 import ast
+import contextlib
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -2944,6 +2946,43 @@ class PackageCacheTests(unittest.TestCase):
             title_codegen_plan._read_static_coverage(rebuild / "synthetic_recomp_coverage.json"),
             {"functions": 3},
         )
+
+    def test_a_stage_another_program_holds_costs_no_finished_build(self) -> None:
+        """#5694: the copy of the generated code only makes a later rebuild faster."""
+        package_dir, key, _cache = self._runtime_v3_package("held-stage")
+        self._write_build_outputs(package_dir)
+        build_outputs = nk_cli._package_build_output_paths(package_dir)
+        stage_dir = package_cache.aot_stage_root(self.root / "cache", key)
+        real_replace = os.replace
+
+        def replace(source, target) -> None:
+            if Path(target) == stage_dir:
+                tries.append(target)
+                raise PermissionError(13, "Access is denied")
+            real_replace(source, target)
+
+        tries: list[object] = []
+        out = io.StringIO()
+        with (
+            mock.patch.object(package_cache, "FOLDER_RENAME_RETRY_DELAYS_S", (0.0, 0.0)),
+            mock.patch.object(package_cache.os, "replace", side_effect=replace),
+            contextlib.redirect_stdout(out),
+        ):
+            stage = nk_cli._cache_aot_stage(
+                package_dir, build_outputs, stage_dir, key, self.identity, "synthetic",
+                planner_accepted=False,
+            )
+        self.assertIsNone(stage)
+        self.assertEqual(len(tries), 3)
+        self.assertIn("AOT_STAGE_NOT_CACHED: another program kept", out.getvalue())
+        self.assertEqual(list(stage_dir.parent.iterdir()), [], "nothing half-made stays")
+        nk_cli._trim_runtime_package(package_dir, "synthetic", stage, build_outputs)
+        package_cache.write_completion_manifest(
+            package_dir, key, title_input_identity=self.identity)
+        valid, reason = package_cache.validate_package_cache(package_dir, expected_key=key)
+        self.assertTrue(valid, reason)
+        for name in ("synthetic.exe", "synthetic_image.bin", "synthetic_recomp_stubs.txt"):
+            self.assertTrue((package_dir / name).is_file(), name)
 
     def test_damaged_or_refused_stage_is_replaced_never_re_signed(self) -> None:
         for planner_accepted in (True, False):
