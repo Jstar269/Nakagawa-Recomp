@@ -2469,6 +2469,7 @@ class NativePlayerUiTests(unittest.TestCase):
         cover_cache: dict[str, bytes] | None = None,
         save_backups: dict[str, tuple[str, ...]] | None = None,
         save_fixture: dict[str, bytes] | None = None,
+        save_times: dict[str, int] | None = None,
         hold_stick_lock: bool = False,
         expect_failure: bool = False,
         runtime_root_arg: str | None = None,
@@ -2873,6 +2874,8 @@ class NativePlayerUiTests(unittest.TestCase):
                     path = saves / name
                     path.parent.mkdir(parents=True, exist_ok=True)
                     path.write_bytes(data)
+                    if save_times and name in save_times:
+                        os.utime(path, (save_times[name], save_times[name]))
 
             # Arguments a shortcut, "Open with" or a dragged file put on the command line.
             args.extend(extra_args)
@@ -4938,6 +4941,144 @@ class NativePlayerUiTests(unittest.TestCase):
                 self.assertEqual(observed[f"{retained}/PARAM.SFO"], b"old metadata")
                 self.assertEqual(set(observed) - set(fixture),
                                  {intent, receipts[0], f"{retained}/DATA.BIN", f"{retained}/PARAM.SFO"})
+
+    OLDER_SAVE_SENTENCE = catalog_text("ADAPTER_LIBRARY_OLDER_SAVE_DETAIL").replace(
+        "%s", "December 15, 2025")
+
+    @staticmethod
+    def older_save_fixture(*discs: str) -> dict[str, dict]:
+        """A ready shared stick whose first move ended on 2025-12-06, and in each game's old
+        folder a save an older Nakagawa wrote there on 2025-12-15 (#5919)."""
+        moved, saved = 1765000000, 1765800000
+        slots = sorted(discs)
+        plan = ('{"schema_version":2,"complete_legacy_scope":true,"includes_stock_discovery":false,'
+                '"sources":[' + ",".join(f'["{slot}",0]' for slot in slots) + '],"units":[]}\n')
+        journal = ".nakagawa-migration/psp-savedata"
+        files = {"nakagawa-saves.json": json.dumps({
+            "schema_version": 1, "layout": "shared-memory-stick", "stick": "Memory Stick",
+            "state": "ready", "written_by": "0.1.0-dev",
+            "sources": [{"slot": slot, "status": "moved", "record": f"{journal}/plan.json"}
+                        for slot in slots],
+        }).encode("utf-8"), f"{journal}/plan.json": plan.encode("utf-8"),
+            "Memory Stick/PSP/SAVEDATA/OTHER00001/DATA.BIN": b"on the stick"}
+        times = {f"{journal}/plan.json": moved}
+        for slot in slots:
+            name = f"{slot}/PSP/SAVEDATA/{slot}_SLOT/DATA.BIN"
+            files[name] = b"older player's progress"
+            times[name] = saved
+        return {"save_fixture": files, "save_times": times}
+
+    @staticmethod
+    def page_texts(run: dict[str, object], route: str) -> list[str]:
+        """What each frame of a route drew (NK_UI_TEST_PAGE_TEXT), without its line breaks."""
+        texts, page = [], ""
+        for line in str(run["stdout"]).splitlines():
+            if line.startswith("[PLAYER_UI_TEST] page_text "):
+                page = " ".join(line[len("[PLAYER_UI_TEST] page_text "):].split())
+            elif line.startswith("[PLAYER_UI_TEST] frame=") and f" next_route={route} " in line:
+                texts.append(page)
+        return texts
+
+    def test_next_ui_older_save_shows_beside_the_state_of_the_games_build(self) -> None:
+        """#5919: a save an older Nakagawa wrote after the move is on the library card, and on the
+        game's page beside what the page says of the build, each heading with its own sentence.
+        Failing-before: with an older build the save was named nowhere, and with a build that
+        cannot be used its heading stood above the sentence about the build."""
+        hint = catalog_text("ADAPTER_LIBRARY_OLDER_SAVE")
+        builds = (
+            ("older build", {"post_build_ready": True, "package_built_by": "v0.0.1",
+                             "env": self.CLI_INSTALL_ROOT, "outdated": True},
+             "Older build", self.OUTDATED_LABEL.replace("_", " ")),
+            ("unusable build", {"incompatible_package": True, "env": {}, "outdated": False},
+             "Needs setup", None),
+        )
+        for name, options, word, sentence in builds:
+            with self.subTest(build=name):
+                options = dict(options)
+                env = {"NK_UI_TEST_PAGE_TEXT": "1", **options.pop("env")}
+                outdated = options.pop("outdated")
+                first = ((f"WAIT_OUTDATED_SCAN={self.OUTDATED_SCAN_LIMIT_MS}", "KEY_ESCAPE")
+                         if outdated else ())
+                run = self.next_ui_run(
+                    "ready", (*first, "WAIT_MS=600", "KEY_RETURN", "WAIT_MS=600"),
+                    wait_background=True, dedicated_data_root=True, env_extra=env,
+                    **self.older_save_fixture("TEST00005", "TEST00006", "TEST00007", "TEST00008",
+                                              "TEST00009"), **options)
+                library = self.page_texts(run, "1")[-1]
+                page = self.page_texts(run, "2")[-1]
+                self.assertIn(hint.upper(), library.upper())
+                self.assertIn(f"{hint} {self.OLDER_SAVE_SENTENCE}".upper(), page.upper())
+                self.assertIn(word.upper(), page.upper())
+                if sentence:
+                    self.assertIn(sentence, page)
+
+    # The check for older saves stays at its first folder until the player stops it.
+    HOLD_OLDER_SAVES = {"NK_UI_TEST_HOLD_OLDER_SAVES": "1", "NK_UI_TEST_PAGE_TEXT": "1"}
+
+    def test_next_ui_window_shows_before_the_old_save_folders_are_read(self) -> None:
+        """#5919: the first folder is read after the window's first frame, the hint comes when the
+        check is done, and closing during it does not wait for the rest. Failing-before: the
+        folders were read before there was a window."""
+        fixture = self.older_save_fixture("TEST00005", "TEST00006")
+        hint = catalog_text("ADAPTER_LIBRARY_OLDER_SAVE").upper()
+        read = self.next_ui_run("library", ("WAIT_MS=500",), wait_background=True,
+                                dedicated_data_root=True,
+                                env_extra={"NK_UI_TEST_PAGE_TEXT": "1"}, **fixture)
+        stdout = str(read["stdout"])
+        started = re.findall(r"older_saves reading frames=(\d+)", stdout)
+        self.assertEqual(len(started), 1, stdout)
+        self.assertGreaterEqual(int(started[0]), 1)
+        self.assertLess(stdout.index("page_text "), stdout.index("older_saves reading"))
+        self.assertIn("older_saves found=2", stdout)
+        self.assertEqual(self.page_texts(read, "1")[-1].upper().count(hint), 2)
+        self.assertIn(b"changed-after-move", read["save_fixture"]["nakagawa-saves.json"])
+
+        held = self.next_ui_run("library", ("WAIT_MS=500",), dedicated_data_root=True,
+                                env_extra=self.HOLD_OLDER_SAVES, **fixture)
+        stdout = str(held["stdout"])
+        self.assertIn("older_saves reading", stdout)
+        self.assertIn("older_saves stopped", stdout)
+        self.assertNotIn("older_saves found", stdout)
+        self.assertNotIn(hint, " ".join(self.page_texts(held, "1")).upper())
+        self.assertEqual(held["save_fixture"], fixture["save_fixture"], "a stopped check wrote")
+
+    def test_next_ui_play_before_the_older_save_check_ends_asks_first(self) -> None:
+        """#5919: PLAY while the folders are still read looks in this game's folder first. A newer
+        save there stops the start with a card, and Play anyway starts the game."""
+        run = self.next_ui_run(
+            "ready", ("WAIT_MS=600", "KEY_RETURN", "WAIT_MS=400", "KEY_RETURN", "WAIT_MS=1000",
+                      "KEY_RIGHT", "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=1500"),
+            post_build_ready=True, dedicated_data_root=True, env_extra=self.HOLD_OLDER_SAVES,
+            **self.older_save_fixture("TEST00005", "TEST00006"))
+        stdout = str(run["stdout"])
+        self.assertIn("older_saves stopped", stdout)
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        errors = [frame["error"] for frame in frames]
+        self.assertIn("OLDER_SAVE_FOUND", errors, stdout)
+        card = errors.index("OLDER_SAVE_FOUND")
+        self.assertIn("1", [frame["launch_pending"] for frame in frames[:card]])
+        self.assertIn("December 15, 2025", stdout)
+        self.assertIn("1", [frame["launch_pending"] for frame in frames[card + 1:]],
+                      "Play anyway starts the game")
+        # The synthetic package has no real program: the start ends on the launch's own card.
+        self.assertNotIn(errors[-1], ("NONE", "OLDER_SAVE_FOUND"))
+
+    def test_next_ui_bring_in_stops_the_older_save_check_and_drops_the_hint(self) -> None:
+        """#5919: Bring in during the check stops it and is never refused as busy; the brought-in
+        save's hint is gone at once, and the check starts again."""
+        run = self.next_ui_run(
+            "library", ("WAIT_MS=500", "KEY_RETURN", "WAIT_MS=200", "KEY_RETURN", "WAIT_MS=300",
+                        "KEY_RETURN", "WAIT_MS=200", "KEY_RIGHT", "WAIT_MS=200", "KEY_RETURN",
+                        "WAIT_MS=500"),
+            dedicated_data_root=True, env_extra=self.HOLD_OLDER_SAVES,
+            **self.older_save_fixture("TEST00005"))
+        self.assertIn("SAVES_BRING_IN BRING_IN_OK", str(run["stderr"]))
+        stdout = str(run["stdout"])
+        self.assertGreaterEqual(stdout.count("older_saves reading"), 2, stdout)
+        self.assertGreaterEqual(stdout.count("older_saves stopped"), 2, stdout)
+        self.assertEqual(run["save_fixture"]["Memory Stick/PSP/SAVEDATA/TEST00005_SLOT/DATA.BIN"],
+                         b"older player's progress")
 
     def test_next_ui_settings_tab_opens_by_mouse_keyboard_and_controller(self) -> None:
         """#1281: Settings has a visible SETTINGS tab, and the menu prompt opens it."""

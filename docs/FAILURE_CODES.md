@@ -349,6 +349,7 @@ Do not rename, remove or rewrite modules in the original image.
 | `MODULE_SELF_UNLOAD_BEFORE_FRAMEBUFFER_SETUP` | report | The game module unloaded itself before it set up its display. |
 | `NATIVE_RUNTIME_CRASH` | report | The native runtime reported a crash. |
 | `NO_FRAME_SUBMISSIONS` | report | No checked frame reached the presenter. |
+| `OLDER_SAVE_FOUND` | player | The game was not started, because an older Nakagawa saved to its old folder after the saves moved to the shared Memory Stick, and **Play** was pressed before the launcher had said so. Open the game's Saves page and choose **Bring in**, or choose **Play anyway** to start without that save. |
 | `PROCESS_SPAWN_FAILED` | player | The game could not be started: a last check before start refused it, or the operating system did not start the process. |
 | `RUNTIME_ARGUMENT_FAILURE` | report | The runtime refused its launch arguments. |
 | `RUNTIME_ELF_REJECTED` | report | The runtime refused the executable's load layout. |

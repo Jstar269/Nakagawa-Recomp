@@ -6721,6 +6721,15 @@ static void test_memstick_changed_new_folder(const char *base) {
     }
 }
 
+typedef struct {
+    size_t calls, allowed;
+} MemstickLookStop;
+
+static bool memstick_look_stop(void *context) {
+    MemstickLookStop *stop = context;
+    return stop->calls++ >= stop->allowed;
+}
+
 /* An old folder made after the move that cannot be read is named and passed over: the later saves
    of a moved folder and of another new one beside it are still found (#5946). */
 static void test_memstick_changed_unreadable_new_folder(const char *base) {
@@ -6786,6 +6795,42 @@ static void test_memstick_changed_unreadable_new_folder(const char *base) {
                found[i].saved_at == (int64_t)later && found[i].count == 1u);
     free(found);
 
+    /* A look for one folder hides nobody else's save, so it says what is wrong with that one. */
+    NkMemstickChangedLook look = {"TEST02302", NULL, NULL};
+    assert(nk_memstick_look_changed_after_move(saves, &look, &found, &count, NULL) ==
+           NK_MEMSTICK_COLLISION_SOURCE_UNREADABLE && !found);
+    look.slot = "TEST02309";
+    assert(nk_memstick_look_changed_after_move(saves, &look, &found, &count, NULL) ==
+           NK_MEMSTICK_COLLISION_COPIED && count == 1u && !strcmp(found[0].slot, "TEST02309"));
+    free(found);
+
+    /* A look stopped at any point is a refusal, never a shorter answer: a stop inside a new folder
+       does not count as one that cannot be read (#5919). The one new folder left is read last, so
+       nothing after it can notice the stop. */
+    static const char *const unreadable[] = {"TEST02302", "TEST02303", "TEST02304"};
+    for (size_t i = 0u; i < 3u; ++i) {
+        memstick_fixture_path(path, saves, unreadable[i]);
+#if !defined(_WIN32) && !defined(_WIN64)
+        if (i == 2u) {
+            memstick_fixture_path(file, path, "PSP/SAVEDATA/LINKED01");
+            assert(unlink(file) == 0);
+        }
+#endif
+        if (!nk_platform_path_missing(path)) assert(nk_platform_remove_tree(path, NULL));
+    }
+    MemstickLookStop stop = {0u, SIZE_MAX};
+    look = (NkMemstickChangedLook){NULL, memstick_look_stop, &stop};
+    assert(nk_memstick_look_changed_after_move(saves, &look, &found, &count, NULL) ==
+           NK_MEMSTICK_COLLISION_COPIED && count == 2u);
+    free(found);
+    const size_t asked = stop.calls;
+    assert(asked > 5u);
+    for (size_t allowed = 0u; allowed < asked; ++allowed) {
+        stop = (MemstickLookStop){0u, allowed};
+        assert(nk_memstick_look_changed_after_move(saves, &look, &found, &count, NULL) !=
+               NK_MEMSTICK_COLLISION_COPIED);
+        assert(!found && count == 0u);
+    }
     /* A moved folder was readable once, so one that is not still stops the look by name. */
     memstick_fixture_path(path, saves, "TEST02301");
     assert(nk_platform_remove_tree(path, NULL) && nk_platform_mkdir_p(path));

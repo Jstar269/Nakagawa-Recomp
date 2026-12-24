@@ -42,6 +42,9 @@
 #define TITLE_ID_DISC TITLE_ID(0x000004u)
 #define TITLE_ID_CHIPS TITLE_ID(0x000027u)
 #define TITLE_ID_CHIP_STATUS TITLE_ID(0x000028u)
+#define TITLE_ID_OLDER_SAVE TITLE_ID(0x0000D8u)
+#define TITLE_ID_OLDER_SAVE_PILL TITLE_ID(0x0000D9u)
+#define TITLE_ID_OLDER_SAVE_DETAIL TITLE_ID(0x0000DAu)
 #define TITLE_ID_CHIP_BADGE TITLE_ID(0x000029u)
 #define TITLE_ID_ACTIONS TITLE_ID(0x00002Au)
 #define TITLE_ID_BUILD_PREFLIGHT TITLE_ID(0x000030u)
@@ -830,6 +833,19 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                           safe_text(title->badge, title->art_kind != NK_UI_ART_NONE
                                                       ? NK_UI_STR(TITLE_SHOWCASE_BADGE) : NK_UI_STR(TITLE_YOUR_DISC)));
                 nk_ui_end_container(ui);
+            }
+            /* An older Nakagawa's save waits: its heading and its sentence in a block of their
+               own, beside what the page says of the game's build (#5919). */
+            if (title->older_save_detail != NULL && title->older_save_detail[0] != '\0') {
+                NkUiLayout save = layout_make(NK_UI_LAYOUT_COLUMN, sizing_grow(), sizing_fit(),
+                                              NK_UI_SPACE_2);
+                if (nk_ui_begin_container(ui, TITLE_ID_OLDER_SAVE, &save, NULL)) {
+                    nk_ui_status_pill(ui, TITLE_ID_OLDER_SAVE_PILL, "\xE2\x96\xB2",
+                                      NK_UI_STR(ADAPTER_LIBRARY_OLDER_SAVE), theme->warning);
+                    nk_ui_text_role(ui, TITLE_ID_OLDER_SAVE_DETAIL, title->older_save_detail,
+                                    NK_UI_TYPE_BODY_S, theme->paper);
+                    nk_ui_end_container(ui);
+                }
             }
             /* Disc verification: what the badge's Verified retail, Modified
                disc or Unknown dump means for this image. */
