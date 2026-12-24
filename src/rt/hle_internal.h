@@ -1191,7 +1191,7 @@ extern uint32_t sr_last_alloc_addr;
 void user_partition_init(void);
 extern Block s_blocks[HLE_MAX_PARTITION_BLOCKS];
 uint32_t user_partition_top(void);
-uint32_t partition_largest_gap(void);
+uint32_t partition_gap_bytes(uint32_t *largest);
 extern int s_nblocks;
 extern HleMemoryBlock s_memory_blocks[HLE_MAX_MEMORY_BLOCKS];
 extern FreeBlock s_free_blocks[HLE_MAX_FREE_BLOCKS];

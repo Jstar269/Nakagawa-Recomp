@@ -65183,6 +65183,12 @@ static uint32_t pp_largest_free(void) {
     return sr_syscall(&cpu, 0xa291f107u);                 /* sceKernelMaxFreeMemSize */
 }
 
+static uint32_t pp_total_free(void) {
+    CpuState cpu;
+    memset(&cpu, 0, sizeof cpu);
+    return sr_syscall(&cpu, 0xf919f628u);                 /* sceKernelTotalFreeMemSize */
+}
+
 /* #5927: a request takes whole 256-byte slots, so the largest free size after a block of 1000 bytes
  * counts from the end of that block's slot, and a request for exactly that size is given.
  *
@@ -65215,7 +65221,8 @@ static void test_largest_free_size_is_given(void) {
  * first free range in address order (PSP-KERNEL-PARTITION-002).
  *
  * MUTANT: partition_gap_alloc_low returns 0xFFFFFFFFu -- the requests for the gap are refused.
- * MUTANT: partition_largest_gap returns 0 -- with the bump region taken the largest size is 0. */
+ * MUTANT: partition_gap_bytes sets *largest to 0 -- with the bump region taken the largest size is 0.
+ * MUTANT: partition_free leaves partition_gap_bytes out -- the total does not grow by the freed gap. */
 static void test_low_block_takes_a_gap_above_a_live_high_block(void) {
     extern void sr_hle_test_partition_reset(void);
     const uint32_t loaded_end = s_fixture_loaded_end;
@@ -65227,7 +65234,9 @@ static void test_low_block_takes_a_gap_above_a_live_high_block(void) {
     const uint32_t upper = pp_alloc(1u, 0x8000u, 0u), lower = pp_alloc(1u, 0x4000u, 0u);
     const uint32_t gap = pp_head(upper), lower_head = pp_head(lower);
     expect(gap != 0u && lower_head == gap - 0x4000u, "two High blocks lie one below the other");
+    const uint32_t total = pp_total_free();
     pp_release(upper);
+    expect(pp_total_free() == total + 0x8000u, "the total free size grows by the freed upper block");
     const uint32_t small = pp_alloc(0u, 0x8000u, 0u);
     expect(pp_head(small) == lower_head - (whole - 0xc000u),
            "a Low block that fits below the live High block lands there, not in the gap");
@@ -65257,16 +65266,71 @@ static void test_low_block_takes_a_gap_above_a_live_high_block(void) {
     CpuState cpu;
     memset(&cpu, 0, sizeof cpu);
     cpu.r[4] = top_thread;
+    const uint32_t stack_total = pp_total_free();
     expect(sr_syscall(&cpu, 0x9fa03cd3u) == 0u, "the thread with the upper stack is deleted");
+    expect(pp_total_free() == stack_total + 0x40000u,
+           "the total free size grows by exactly the freed stack (PSP-MODULE-START-001)");
     (void)pp_alloc(0u, pp_largest_free(), 0u);
+    /* The total keeps a tail of 0x100 bytes for the one block record in use (#4728). */
+    expect(pp_total_free() <= 0x40000u && pp_total_free() >= 0x40000u - 0x100u,
+           "with the memory below taken the total free size is the freed stack");
     expect(pp_largest_free() == 0x40000u && pp_head(pp_alloc(0u, 0x40000u, 0u)) == top_stack,
            "a Low block takes the freed stack above the live one");
     s_fixture_loaded_end = loaded_end;
     sr_hle_test_partition_reset();
 }
 
+/* #5927: the two limits of those gaps. The memory from the partition's top to the end of the arena is
+ * not the partition's, so no Low block goes there; and a partition based below the runtime's stacks
+ * has no gaps, its free sizes and Low blocks keep to the bump region (#2640).
+ *
+ * MUTANT: partition_gap_next takes the arena's end for the ceiling -- the Low block lands at the
+ *   partition's top.
+ * MUTANT: partition_gap_start does not ask partition_high_modelled -- the low-based partition reports
+ *   the arena as its largest free size. */
+static void test_gaps_keep_to_the_partition(void) {
+    extern void sr_hle_test_partition_reset(void);
+    const uint32_t loaded_end = s_fixture_loaded_end;
+    reset_fixture();
+    s_fixture_loaded_end = 0x08a00000u;
+    hle_test_setenv("SR_PARTITION_TOP", "09ff0000");
+    sr_hle_test_partition_reset();
+    sr_hle_init();
+    expect(pp_head(pp_alloc(1u, 0x4000u, 0u)) == 0x09fec000u, "a High block ends at the partition's top");
+    (void)pp_alloc(0u, pp_largest_free(), 0u);
+    expect(pp_largest_free() == 0u && pp_total_free() == 0u,
+           "with the memory below it taken nothing is free above the partition's top");
+    expect(pp_alloc(0u, 0x8000u, 0u) == 0x800200d9u && pp_alloc(3u, 0x8000u, 0x1000u) == 0x800200d9u,
+           "Low and LowAligned blocks are refused rather than placed above the partition's top");
+    hle_test_setenv("SR_PARTITION_TOP", NULL);
+
+#ifndef SR_LITE_COMPACT_MEMORY   /* its partition always starts in user RAM */
+    reset_fixture();
+    s_fixture_loaded_end = 0x00400000u;
+    sr_hle_test_partition_reset();
+    sr_hle_init();
+    uint32_t high[2];
+    for (int i = 0; i < 2; i++) {
+        CpuState cpu;
+        memset(&cpu, 0, sizeof cpu);
+        cpu.r[4] = TLSPL_NAMEBUF; cpu.r[5] = 1u; cpu.r[6] = i ? 0x4000u : 0x8000u;
+        high[i] = sr_syscall(&cpu, NID_SCE_KERNEL_ALLOC_MEMORY_BLOCK);
+        expect(high[i] != 0u && high[i] < 0x80000000u, "a High block is made above a low-based partition");
+    }
+    const uint32_t total = pp_total_free();
+    expect(sstls_high_free(high[0]) == 0u && pp_total_free() == total,
+           "a freed High block does not change a low-based partition's total");
+    (void)pp_alloc(0u, pp_largest_free(), 0u);
+    expect(pp_largest_free() == 0u && pp_total_free() == 0u && pp_alloc(0u, 0x100u, 0u) == 0x800200d9u,
+           "a low-based partition is full when its own memory is taken");
+#endif
+    s_fixture_loaded_end = loaded_end;
+    sr_hle_test_partition_reset();
+}
+
 /* #5927: random requests of all five types and frees in a 1 MiB partition. Before each step the
- * largest free size is given and one byte more is refused. With whole-slot fixed blocks every
+ * largest free size is given and one byte more is refused. With whole-slot fixed blocks the total
+ * free size is that of the free slots, less at most its tail for each block record (#4728), and every
  * address is also checked against a map of the slots: Low types take the lowest free range that
  * holds the block, High types the highest. `moved` counts blocks that landed anywhere else; the code
  * before #5927 passes that check too, and fails only on `refused` and on the largest size, so a
@@ -65282,7 +65346,7 @@ static void test_random_blocks_and_largest_free_size(void) {
     sr_hle_test_alloc_env_reset();
     for (int exact = 0; exact < 2; exact++) {
         struct { uint32_t uid, addr, size; } live[LIVE] = {{0u, 0u, 0u}};
-        int moved = 0, refused = 0, wrong_size = 0, overlapping = 0, placed = 0;
+        int moved = 0, refused = 0, wrong_size = 0, wrong_total = 0, overlapping = 0, placed = 0;
         uint32_t seed = 5927u;
         reset_fixture();
         s_fixture_loaded_end = base;
@@ -65290,6 +65354,12 @@ static void test_random_blocks_and_largest_free_size(void) {
         sr_hle_init();
         memset(used, 0, sizeof used);
         for (int step = 0; step < STEPS; step++) {
+            if (!exact) {
+                uint32_t free_bytes = 0u;
+                for (int i = 0; i < SLOTS; i++) free_bytes += used[i] ? 0u : 0x100u;
+                const uint32_t total = pp_total_free();
+                if (total > free_bytes || free_bytes - total > (LIVE + 1u) * 0x100u) wrong_total++;
+            }
             const uint32_t largest = pp_largest_free();
             const uint32_t all = largest ? pp_alloc(0u, largest, 0u) : 0u;
             if (largest && all >= 0x80000000u) wrong_size++;
@@ -65348,6 +65418,9 @@ static void test_random_blocks_and_largest_free_size(void) {
                  "byte more is refused (%d of %d steps wrong)", exact ? "unaligned" : "whole-slot",
                  wrong_size, STEPS);
         expect(wrong_size == 0, msg);
+        snprintf(msg, sizeof msg, "random blocks: the total free size is that of the free slots (%d of %d "
+                 "steps wrong)", wrong_total, STEPS);
+        expect(wrong_total == 0, msg);
         for (int i = 0; i < LIVE; i++) pp_release(live[i].uid);
         /* A fixed block placed above one that ends inside a slot loses the rest of that slot
          * (sr_alloc_block_at), so only the whole-slot run gets every byte back. */
@@ -85896,6 +85969,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_psp_measured_partition_frag();
     test_largest_free_size_is_given();
     test_low_block_takes_a_gap_above_a_live_high_block();
+    test_gaps_keep_to_the_partition();
     test_random_blocks_and_largest_free_size();
     test_partition_low_refused_when_block_records_full();
     test_partition_low_from_unaligned_free_block_is_aligned();

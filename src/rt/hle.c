@@ -891,17 +891,19 @@ uint32_t alloc_block_high_aligned(uint32_t size, uint32_t align) {
 }
 
 /* The free ranges of the arena above the bump region: what a freed High block or thread stack
- * leaves while a lower one is live (#5927). Gives the next one at or above *cursor, whole 256-byte
- * slots, lowest first, and moves *cursor past it; 0 when there is none. *cursor starts at 0. A
- * partition based below the runtime's stacks has none: its free sizes and Low blocks keep to the
- * bump region (partition_high_modelled). */
-static int partition_gap_next(uint32_t *cursor, uint32_t *lo, uint32_t *hi) {
-    if (!partition_high_modelled()) return 0;
-    const uint32_t ceiling = user_partition_ceiling() & ~0xFFu;
+ * leaves while a lower one is live (#5927). A walk starts at partition_gap_start(), and each call of
+ * partition_gap_next() gives the next one at or above *cursor, whole 256-byte slots, lowest first,
+ * and moves *cursor past it; 0 when there is none. A partition based below the runtime's stacks has
+ * none: its free sizes and Low blocks keep to the bump region (partition_high_modelled). */
+static uint32_t partition_gap_start(void) {
+    if (!partition_high_modelled()) return UINT32_MAX;
     const uint32_t top = user_partition_top(), heap = (s_heap + 0xFFu) & ~0xFFu;
+    return heap > top ? heap : top;   /* a fixed block can lie above a live stack */
+}
+
+static int partition_gap_next(uint32_t *cursor, uint32_t *lo, uint32_t *hi) {
+    const uint32_t ceiling = user_partition_ceiling() & ~0xFFu;
     uint32_t cur = *cursor;
-    if (cur < top) cur = top;
-    if (cur < heap) cur = heap;   /* a fixed block can lie above a live stack */
     while (cur < ceiling) {
         uint32_t stop;
         const int is_free = sched_stack_arena_free_at(cur, &stop);
@@ -913,11 +915,16 @@ static int partition_gap_next(uint32_t *cursor, uint32_t *lo, uint32_t *hi) {
     return 0;
 }
 
-uint32_t partition_largest_gap(void) {
-    uint32_t cursor = 0u, lo, hi, largest = 0u;
-    while (partition_gap_next(&cursor, &lo, &hi))
-        if (hi - lo > largest) largest = hi - lo;
-    return largest;
+/* The bytes in all of those gaps together, and in the largest one. No gap shares a byte with the
+ * free list or the span below user_partition_top(), so the free sizes add them. */
+uint32_t partition_gap_bytes(uint32_t *largest) {
+    uint32_t cursor = partition_gap_start(), lo, hi, total = 0u;
+    *largest = 0u;
+    while (partition_gap_next(&cursor, &lo, &hi)) {
+        total += hi - lo;
+        if (hi - lo > *largest) *largest = hi - lo;
+    }
+    return total;
 }
 
 /* A Low or LowAligned request that neither the free list nor the bump region holds: the lowest gap
@@ -927,7 +934,7 @@ uint32_t partition_largest_gap(void) {
  * arena like a High block and goes back there when freed. 0xFFFFFFFFu when no gap holds it. */
 static uint32_t partition_gap_alloc_low(uint32_t size, uint32_t align) {
     const uint64_t slot_size = ((uint64_t)size + 0xFFu) & ~(uint64_t)0xFFu;
-    uint32_t cursor = 0u, lo, hi;
+    uint32_t cursor = partition_gap_start(), lo, hi;
     while (partition_gap_next(&cursor, &lo, &hi)) {
         const uint64_t end = (((uint64_t)lo + align - 1u) & ~((uint64_t)align - 1u)) + slot_size;
         if (end <= hi) return partition_arena_block(size, 1u, (uint32_t)end, 0);
