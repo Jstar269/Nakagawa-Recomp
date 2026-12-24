@@ -1821,8 +1821,8 @@ class _SpNotes:
     into $sp of a register that holds a loaded word on some ways to it and not on others.
     ``sources`` are the registers such a word can come from, and ``loads`` the words that load
     one of them; ``links`` maps a transfer that links in one to it, and ``calls`` are the calls.
-    ``foreign`` is _sp_exit_walk's third set. The walk's own pass fills ``again`` and ``mixed``
-    with every word that may belong there, and _sp_notes with those that do.
+    ``foreign`` is _sp_exit_walk's third set. The walk's own pass puts in ``mixed`` every move
+    that may belong there, and _sp_notes those that do.
     """
     again: set = dataclass_field(default_factory=set)
     mixed: set = dataclass_field(default_factory=set)
@@ -1839,7 +1839,7 @@ class _SpNotes:
         return frozenset({*self.foreign, *self.again, *marked})
 
 
-def _sp_exit_walk(elf, start, insns, labels, work=None, *, ranges, notes=None):
+def _sp_exit_walk(elf, start, insns, labels, work=None, *, ranges):
     """(the exits of a body that leave $sp as the guest set it, all of its exits, the
     addresses of the $sp loads and register writes of $sp that made them the guest's).
 
@@ -1897,7 +1897,7 @@ def _sp_exit_walk(elf, start, insns, labels, work=None, *, ranges, notes=None):
     The known values depend on nothing the second pass decides. `work` counts the second.
 
     A move into $sp of a register that only some ways to it loaded is such a load too, checked
-    when it runs with what the way taken left in the register (_SpNotes, given as ``notes``).
+    when it runs with what the way taken left in the register (_sp_notes).
     """
     explicit_sp_write = any(
         ((w := read32(elf, addr)) or 0) >> 26 == 0x23 and rt(w) == 29
@@ -1909,34 +1909,35 @@ def _sp_exit_walk(elf, start, insns, labels, work=None, *, ranges, notes=None):
             or _may_raise_sp_by_a_known_register(elf, insns)):
         return frozenset(), frozenset(), frozenset()
     may_raise = _may_raise_sp_by_a_known_register(elf, insns)
-    known = ({}, {})
-    if may_raise:
-        words, slots = _sp_walk_pass(elf, start, insns, labels, ranges, None, None)[3]
-        # A word that is both a delay slot and reached on its own (a branch into a slot) is
-        # one address, checked or not as a whole: it keeps only what both ways agree on.
-        for addr, before in slots.items():
-            if addr + 4 in words:
-                met = {k: v for k, v in before.items() if words[addr + 4].get(k) == v}
-                slots[addr] = words[addr + 4] = met
-        known = (words, slots)
+    known = _sp_known_values(elf, start, insns, labels, ranges) if may_raise else ({}, {})
     maybe = _SpNotes()
     guest, exits, foreign = _sp_walk_pass(elf, start, insns, labels, ranges, known, work, maybe)[:3]
-    notes = _SpNotes() if notes is None else notes
-    if maybe.again or maybe.mixed:
-        _sp_notes(elf, start, insns, labels, ranges, known, notes)
-        if notes.mixed:
-            guest, exits, foreign = _sp_walk_pass(elf, start, insns, labels, ranges, known, None,
-                                                  _SpNotes(), frozenset(notes.mixed))[:3]
+    if maybe.mixed and (mixed := _sp_notes(elf, start, insns, labels, ranges, known).mixed):
+        guest, exits, foreign = _sp_walk_pass(elf, start, insns, labels, ranges, known, None,
+                                              mixed=mixed)[:3]
     # A body whose only $sp writes are moves that load nothing gets the answer it had before
     # #3700: none. A body that may raise $sp by a subu keeps the walk's answer (#3858).
     if not (explicit_sp_write or may_raise or foreign):
         return frozenset(), frozenset(), frozenset()
-    notes.foreign = foreign
     return guest, exits, foreign
 
 
-def _sp_notes(elf, start, insns, labels, ranges, known, notes):
-    """Fill ``notes`` by a pass of its own over a body that may have one of its shapes (#5961).
+def _sp_known_values(elf, start, insns, labels, ranges):
+    """The GPR values known before each word and each delay slot of a body that may raise $sp by
+    one of them (_may_raise_sp_by_a_known_register): the first pass of _sp_exit_walk."""
+    words, slots = _sp_walk_pass(elf, start, insns, labels, ranges, None, None)[3]
+    # A word that is both a delay slot and reached on its own (a branch into a slot) is
+    # one address, checked or not as a whole: it keeps only what both ways agree on.
+    for addr, before in slots.items():
+        if addr + 4 in words:
+            met = {k: v for k, v in before.items() if words[addr + 4].get(k) == v}
+            slots[addr] = words[addr + 4] = met
+    return words, slots
+
+
+def _sp_notes(elf, start, insns, labels, ranges, known=None, foreign=frozenset()):
+    """The _SpNotes of a body, by a pass of its own (#5961). ``foreign`` is what _sp_exit_walk
+    answered for it.
 
     The walk lets a computed jump land on every label. That is safe for its answer, but here it
     would join the state of an epilogue's `jr t9`, a tail call with the frame gone, with that of
@@ -1944,10 +1945,14 @@ def _sp_notes(elf, start, insns, labels, ranges, known, notes):
     body that lowers $sp, a computed jump that frees the frame in its slot, or is made at the
     entry $sp, only leaves the body.
     """
-    notes.sources = _sp_move_sources(elf, insns)
+    if known is None:
+        known = (_sp_known_values(elf, start, insns, labels, ranges)
+                 if _may_raise_sp_by_a_known_register(elf, insns) else ({}, {}))
+    notes = _SpNotes(sources=_sp_move_sources(elf, insns), foreign=foreign)
     lowers = any(_moves_sp_by_a_constant(read32(elf, addr)) < 0 for addr in insns)
     _sp_walk_pass(elf, start, insns, labels, ranges, known, None, notes, exact=True,
                   epilogues_leave=lowers)
+    return notes
 
 
 def _sp_walk_pass(elf, start, insns, labels, ranges, known, work, notes=None,
@@ -1980,8 +1985,9 @@ def _sp_walk_pass(elf, start, insns, labels, ranges, known, work, notes=None,
             notes.again.add(addr)
         if (moves and source not in regs and _LOADED + source not in regs
                 and _UNLOADED + source not in regs):
-            notes.mixed.add(addr)
-            if exact or addr in mixed:
+            if not exact or source in notes.sources:
+                notes.mixed.add(addr)
+            if addr in (notes.mixed if exact else mixed):
                 foreign.add(addr)
                 after.pop(_OWN_SP, None)
         if not exact:
@@ -5879,11 +5885,12 @@ def emit_function(elf, start, ranges, known, resume_owners=None, resumable=False
     # An exit that a load of $sp, or a write of it from registers, reaches leaves $sp to the
     # guest, as a resume body's do. A body whose emission is certain to be refused gives the
     # same refusal without the walk.
-    notes = _SpNotes()
     guest_exits, exits, foreign_loads = (
         (frozenset(), frozenset(), frozenset())
         if resumable or _frame_walk_discarded(elf, insns, options)
-        else _sp_exit_walk(elf, start, insns, labels, ranges=ranges, notes=notes))
+        else _sp_exit_walk(elf, start, insns, labels, ranges=ranges))
+    notes = (_sp_notes(elf, start, insns, labels, ranges, foreign=foreign_loads) if guest_exits
+             else _SpNotes())
     # Whether a $sp load, or a register write of $sp (#3576), left the frame is known only
     # when it runs (#1935): a body with guest-owned exits keeps its entry $sp and checks each.
     # A TAIL record owes the restore exactly when every one it ran was an alloca free, and
@@ -6016,8 +6023,8 @@ def emit_function(elf, start, ranges, known, resume_owners=None, resumable=False
                 if out is before:
                     STATE_RESUME_STATS["plain_bodies"] += 1
     finally:
-        _BODY_SP_CHECKS.clear()
         _BODY_SP_NOTES = None
+        _BODY_SP_CHECKS.clear()
     return out
 
 _STATE_RESUME_ENTRY = re.compile(r"^    SR_YIELD\(s, (0x[0-9a-f]{8}u)\);$")
