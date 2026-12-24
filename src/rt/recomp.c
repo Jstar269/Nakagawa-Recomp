@@ -2501,7 +2501,7 @@ static int dispatch_run_interp(
      * interrupt-enable word. PSP-CPU-EDGES-001 measured it in kernel mode: one state with
      * Status.IE, and with sceKernelCpuSuspendIntr. It stays unmodelled: the runtime runs no
      * kernel-mode program and holds no privilege for a thread, so a game that ran into data
-     * would change its interrupt state silently where a PSP refuses. */
+     * would change its interrupt state silently. What a PSP does in user mode is not measured. */
     if (fault.opcode_valid && (fault.opcode & 0xFFE007FDu) == 0x70000024u)
         fprintf(stderr,
                 "  INTERRUPT_WORD: %s at 0x%08" PRIx32 " is kernel code's access to the "
