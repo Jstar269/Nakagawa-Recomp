@@ -19193,14 +19193,13 @@ static void test_homebrew_stop_cards_name_their_limit(void) {
     assert(player_error_offers_report(&app->last_error));
 
     /* #5083: no presenter could open the game window, so the game was not started. The card
-       says so and says what to check (a display, a graphics driver with Vulkan), never a feature
-       the game needed or a lost device, and still offers Restart game and a report; Copy
-       details carries the log (the owner's wording, 2026-12-19). */
+       has this host's words (each host's are pinned below), never a feature the game needed or
+       a lost device, and still offers Restart game and a report; Copy details carries the log. */
     player_app_set_game_stop_error(app, "RUNTIME_SEMANTIC_BOUNDARY", "window-unavailable", 0u,
                                    2, 300u, "ULUS10041", NULL);
-    assert(strcmp(app->last_error.title, "Game window couldn't open") == 0);
-    assert(strstr(app->last_error.message, "didn't start") != NULL);
-    assert(strstr(app->last_error.message, "display is connected") != NULL);
+    const PlayerCardText here = player_window_unavailable_card_for_host(nk_platform_host_kind());
+    assert(strcmp(app->last_error.title, here.title) == 0);
+    assert(strcmp(app->last_error.message, here.message) == 0);
     assert(strstr(app->last_error.message, "Vulkan") != NULL);
     assert(strstr(app->last_error.message, "Restart game") != NULL);
     assert(strstr(app->last_error.message, "can't run yet") == NULL);
@@ -19211,13 +19210,17 @@ static void test_homebrew_stop_cards_name_their_limit(void) {
     assert(app->last_error.retry == PLAYER_ERROR_RETRY_RESTART_GAME);
     assert(player_error_offers_report(&app->last_error));
 
-    /* Android has its own words (the owner's wording, 2026-12-22): a phone has no window to
-       open or display to connect. Every PC host keeps the card above. */
+    /* A PC's card says to check a display and a graphics driver with Vulkan (the owner's
+       wording, 2026-12-19). Android has its own words (2026-12-22): a phone has no window to
+       open or display to connect. */
     static const NkHostKind pcs[] = { NK_HOST_WINDOWS, NK_HOST_LINUX, NK_HOST_MACOS };
     for (size_t i = 0; i < sizeof(pcs) / sizeof(pcs[0]); i++) {
         const PlayerCardText pc = player_window_unavailable_card_for_host(pcs[i]);
-        assert(strcmp(pc.title, app->last_error.title) == 0);
-        assert(strcmp(pc.message, app->last_error.message) == 0);
+        assert(strcmp(pc.title, "Game window couldn't open") == 0);
+        assert(strcmp(pc.message,
+                      "Nakagawa couldn't open a window for the game, so it didn't start. Check "
+                      "that a display is connected and your graphics driver supports Vulkan, then "
+                      "select Restart game.") == 0);
     }
     const PlayerCardText phone = player_window_unavailable_card_for_host(NK_HOST_ANDROID);
     assert(strcmp(phone.title, "Game graphics couldn't start") == 0);
