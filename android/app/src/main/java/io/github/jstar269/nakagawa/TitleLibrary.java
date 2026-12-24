@@ -34,9 +34,9 @@ final class TitleLibrary {
     /** The launcher's session file, up to first_frame. Only the launcher draws the notice.
      * Ignore partial and oversized lines just as player_read_boot_events does. */
     static final class Startup {
+        // Not SEMANTIC_BOUNDARY: the runtime writes it for an error it returns to the game too.
         private static final Pattern STOP = Pattern.compile(
-                "[ \\t]*SEMANTIC_BOUNDARY: [A-Za-z0-9_-]{1,95}([:;].*)?"
-                + "|BOOT_EVENT phase=stop reason=semantic-boundary boundary=[a-z0-9-]{1,95}"
+                "BOOT_EVENT phase=stop reason=semantic-boundary boundary=[a-z0-9-]{1,95}"
                 + "( issue=[1-9][0-9]{0,3})?");
         // gui.c emits one of these two records, optionally timestamped by the shared writer.
         private static final Pattern FRAME = Pattern.compile(
@@ -112,8 +112,8 @@ final class TitleLibrary {
             Arrays.asList(
                     "NK_INPUT_PROFILE", "PSP_ISO", "PSP_VFPU_TABLES", "SDL_VIDEODRIVER",
                     "SDL_VIDEO_DRIVER", "SR_ACE", "SR_ACE_LOAD_AUTO", "SR_ACE_REPORT",
-                    "SR_ADHOC_ENABLED", "SR_ADHOC_OFF_FILE", "SR_ADHOC_PORT_OFFSET",
-                    "SR_ADHOC_SERVER", "SR_BOOT_EVENT_FILE", "SR_BOOT_PATH", "SR_CHEATS",
+                    "SR_ADHOC_ENABLED", "SR_ADHOC_NAME_MARK", "SR_ADHOC_OFF_FILE",
+                    "SR_ADHOC_PORT_OFFSET", "SR_ADHOC_SERVER", "SR_BOOT_EVENT_FILE", "SR_BOOT_PATH", "SR_CHEATS",
                     "SR_CHEATS_CHOICES", "SR_CHEATS_FILE", "SR_CODE_CAPTURE", "SR_DATAROOT",
                     "SR_DEBUG", "SR_DEVELOPER_MODE", "SR_DISC_ID", "SR_EXPERIMENTAL_60HZ",
                     "SR_FONTDIR", "SR_FPS_CAP", "SR_FSDIR", "SR_FULLSCREEN", "SR_GAME_TITLE",

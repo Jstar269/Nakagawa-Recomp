@@ -139,6 +139,11 @@ bool nk_launch_runtime_reads_cheat_choices(const char *executable_path) {
     return launch_runtime_names(executable_path, "SR_CHEATS_" "CHOICES");
 }
 
+/* The key's own name, in the runtime's table of the line's keys (src/rt/ace.c). */
+bool nk_launch_runtime_reads_wide_shape(const char *executable_path) {
+    return launch_runtime_names(executable_path, "wide" "shape");
+}
+
 /* The cheat file a launch with cheats on names (#2639): the one the session names, else
    <user_data_root>/cheats/<DISC>.ini with the disc ID as the package folders spell it
    (ULUS12345), or, when that file does not exist, <user_data_root>/cheats/cheat.db if that
@@ -2894,6 +2899,9 @@ static NkResult launch_start_child(NkLaunchSession *session) {
         snprintf(env_local_play_host, sizeof(env_local_play_host), "SR_LOCAL_PLAY_HOST=%s",
                  hosting ? session->config.local_play_host : "");
         envp[env_count++] = env_adhoc_enabled;
+        /* Nakagawa's mark on the name (#5842): never for a game that hosts Local play. */
+        envp[env_count++] = adhoc_ok && session->config.online_play_name_mark && !hosting
+            ? "SR_ADHOC_NAME_MARK=1" : "SR_ADHOC_NAME_MARK=0";
         envp[env_count++] = env_adhoc_server;
         envp[env_count++] = env_adhoc_offset;
         envp[env_count++] = env_adhoc_off_file;
