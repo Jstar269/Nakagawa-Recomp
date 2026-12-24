@@ -1770,6 +1770,11 @@ class AndroidAppContractTests(unittest.TestCase):
                 self.assertRegex(game, r"nk_overlay_system_choice\(motion, false\) \|\|\s*"
                                  r"\(nk_overlay_system_choice\(motion, true\) &&\s*"
                                  r"nk_platform_prefers_reduced_motion\(\)\)")
+        # The launcher decides that from the host it runs on; test_player_state tests each host.
+        player = (ROOT / "src" / "player" / "player_state.c").read_text(encoding="utf-8")
+        self.assertIn("void player_app_read_system_preferences(PlayerApp *app) {\n"
+                      "    player_app_read_system_preferences_for_host(app, nk_platform_host_kind());\n}",
+                      player)
 
     def test_the_player_starts_after_the_toolchain_variables_reach_native_code(self) -> None:
         """Under an ARM translation layer the player library has its own libc, which took the

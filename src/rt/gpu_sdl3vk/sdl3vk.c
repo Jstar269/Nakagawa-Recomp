@@ -2941,12 +2941,15 @@ static void touch_window_area(float *win_w, float *win_h, NkTouchArea *area) {
     }
 }
 
-/* A finger's position in the pad's area, and the area's aspect, for the touch controls. */
+/* A finger's position in the pad's area, and the area's aspect, for the touch controls. SDL
+ * divides an Android position, which has a fraction, by the window's size less one and does not
+ * clamp it, so a finger inside the last pixel comes a little past 1 (#5951): it is on the edge. */
 static void touch_area_point(const SDL_TouchFingerEvent *t, float *x, float *y, float *aspect) {
     float ww = 0.0f, wh = 0.0f;
     NkTouchArea area;
     touch_window_area(&ww, &wh, &area);
-    nk_touch_area_point(&area, ww, wh, t->x, t->y, x, y, aspect);
+    nk_touch_area_point(&area, ww, wh, SDL_clamp(t->x, 0.0f, 1.0f), SDL_clamp(t->y, 0.0f, 1.0f),
+                        x, y, aspect);
 }
 
 int sdl3vk_touch_routed(void) {

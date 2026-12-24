@@ -3701,10 +3701,14 @@ const char *player_system_choice_label(PlayerSystemChoice choice) {
 }
 
 void player_app_read_system_preferences(PlayerApp *app) {
+    player_app_read_system_preferences_for_host(app, nk_platform_host_kind());
+}
+
+void player_app_read_system_preferences_for_host(PlayerApp *app, NkHostKind host) {
     if (!app) return;
     app->system_reduced_motion = nk_platform_prefers_reduced_motion();
     app->system_high_contrast = nk_platform_high_contrast();
-    app->game_takes_system_motion = nk_platform_host_kind() == NK_HOST_ANDROID;
+    app->game_takes_system_motion = host == NK_HOST_ANDROID;
 }
 
 static bool player_system_choice_resolve(PlayerSystemChoice choice, bool system) {

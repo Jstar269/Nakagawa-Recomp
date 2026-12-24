@@ -40595,21 +40595,23 @@ int main(int argc, char **argv) {
            stays Automatic. Any other game asks the system itself. */
         {
             static const struct {
-                bool told, system;
+                NkHostKind host;
+                bool system;
                 PlayerSystemChoice choice;
                 const char *want;
             } cases[] = {
-                {true, true, PLAYER_SYSTEM_CHOICE_AUTO, "on"},
-                {true, false, PLAYER_SYSTEM_CHOICE_AUTO, "off"},
-                {true, true, PLAYER_SYSTEM_CHOICE_OFF, "off"},
-                {true, false, PLAYER_SYSTEM_CHOICE_ON, "on"},
-                {false, true, PLAYER_SYSTEM_CHOICE_AUTO, "system"},
+                {NK_HOST_ANDROID, true, PLAYER_SYSTEM_CHOICE_AUTO, "on"},
+                {NK_HOST_ANDROID, false, PLAYER_SYSTEM_CHOICE_AUTO, "off"},
+                {NK_HOST_ANDROID, true, PLAYER_SYSTEM_CHOICE_OFF, "off"},
+                {NK_HOST_ANDROID, false, PLAYER_SYSTEM_CHOICE_ON, "on"},
+                {NK_HOST_WINDOWS, true, PLAYER_SYSTEM_CHOICE_AUTO, "system"},
+                {NK_HOST_LINUX, true, PLAYER_SYSTEM_CHOICE_AUTO, "system"},
             };
             const PlayerSystemChoice kept = rep->settings.reduce_motion_choice;
             player_app_read_system_preferences(rep);
             assert(!rep->game_takes_system_motion);   /* this test's host is no Android */
             for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
-                rep->game_takes_system_motion = cases[i].told;
+                player_app_read_system_preferences_for_host(rep, cases[i].host);
                 rep->system_reduced_motion = cases[i].system;
                 rep->settings.reduce_motion_choice = cases[i].choice;
                 repeat_launch_and_settle(rep, 0, 3000, 3500, memstick1);

@@ -2648,6 +2648,9 @@ const char *player_system_choice_label(PlayerSystemChoice choice);
 /* Reads the operating system's display preferences into the app (nk_platform); the
  * launcher calls it every frame, so a change in Windows applies at once. */
 void player_app_read_system_preferences(PlayerApp *app);
+/* The same for a named host (nk_platform_host_kind): it decides whether a game is told the
+ * launcher's reduced motion, so every host's answer is tested on every host. */
+void player_app_read_system_preferences_for_host(PlayerApp *app, NkHostKind host);
 /* The effective settings: the user's On or Off, or for Automatic the operating
  * system's preference as last read. */
 bool player_app_reduce_motion(const PlayerApp *app);
