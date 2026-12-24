@@ -10456,6 +10456,13 @@ static void player_refused_save_drop(PlayerApp *app, size_t at) {
             (app->refused_save_count - at) * sizeof(app->refused_saves[0]));
 }
 
+/* The library's notice goes when it is about this game. */
+static void player_refused_notice_end(PlayerApp *app, const char *disc_id) {
+    if (!disc_id[0] || nk_ascii_casecmp(app->save_refused_notice_disc, disc_id) != 0) return;
+    app->save_refused_notice[0] = '\0';
+    app->save_refused_notice_visible = false;
+}
+
 /* The run's refusals replace what an earlier run of the same game left. With no room, the oldest
    entry goes: that save is offered again after the next run that refuses it. */
 static void player_refused_saves_remember(PlayerApp *app) {
@@ -10494,10 +10501,7 @@ static void player_refused_save_settled(PlayerApp *app, const char *disc_id, con
         player_refused_save_drop(app, i);
         settled = true;
     }
-    if (settled && left == 0u && nk_ascii_casecmp(app->save_refused_notice_disc, disc_id) == 0) {
-        app->save_refused_notice[0] = '\0';
-        app->save_refused_notice_visible = false;
-    }
+    if (settled && left == 0u) player_refused_notice_end(app, disc_id);
 }
 
 /* A save written to PSP/SAVEDATA took the place of a refused one of that name. */
@@ -10532,7 +10536,11 @@ static void player_app_publish_save_refusals(PlayerApp *app) {
         used += (size_t)n;
     }
     player_save_refusals_clear(app);
-    if (total == 0ul) return;
+    if (total == 0ul) {
+        /* What an earlier run of this game said is no longer so. */
+        player_refused_notice_end(app, app->launch_session.disc_id);
+        return;
+    }
     /* Only a folder the list had no memory left to keep can stay refused with no name. */
     const int more = used == 0u
         ? snprintf(names, sizeof(names), "%s", NK_UI_STR(SAVE_RECOVERY_REFUSED_SOME))
@@ -15452,6 +15460,7 @@ size_t player_app_list_refused_saves(PlayerApp *app, int game_index,
                                      size_t *total) {
     size_t written = 0u, found = 0u;
     char root[NK_MAX_PATH], relative[NK_MAX_PATH], error[256];
+    char saves[NK_MAX_PATH], marker[NK_MAX_PATH + 64];
     PlayerStick stick;
     if (total) *total = 0u;
     if (!app || game_index < 0 || game_index >= app->game_count || app->refused_save_count == 0u)
@@ -15469,9 +15478,14 @@ size_t player_app_list_refused_saves(PlayerApp *app, int game_index,
         if (!player_stick_open(NULL, app, game_index, false, &stick, "", NULL, error,
                                sizeof(error))) return 0u;
         memcpy(root, stick.paths.stick, sizeof(root));
-    } else if (!player_app_save_folder(game, root, sizeof(root))) {
+        memcpy(saves, stick.paths.saves, sizeof(saves));
+    } else if (!player_app_save_folder(game, root, sizeof(root)) ||
+               !player_path_parent_folder(root, saves, sizeof(saves))) {
         return 0u;
     }
+    /* While a swap waits for its recovery, a save it moved only looks gone. */
+    const bool settled = player_stick_join(saves, PLAYER_SWAP_MARKER, marker, sizeof(marker)) &&
+                         nk_platform_path_missing(marker);
     for (size_t i = 0u; i < app->refused_save_count;) {
         const PlayerRefusedSave save = app->refused_saves[i];
         bool gone = false;
@@ -15481,7 +15495,7 @@ size_t player_app_list_refused_saves(PlayerApp *app, int game_index,
         }
         const bool there = player_refused_save_find(root, save.name, relative, sizeof(relative),
                                                     &gone);
-        if (gone) {
+        if (gone && settled) {
             /* What stands there later is another save. */
             player_refused_save_settled(app, save.disc_id, save.name);
             continue;

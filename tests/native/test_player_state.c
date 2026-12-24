@@ -16444,7 +16444,12 @@ static void aside_test_make(const char *folder, const char *text) {
 
    MUTANT: player_app_publish_save_refusals does not remember the names -- nothing is offered.
    MUTANT: a finished restore does not settle them -- a restored save is offered.
-   MUTANT: player_swap_live does not know "-aside-" -- no move starts. */
+   MUTANT: player_swap_live does not know "-aside-" -- no move starts.
+   MUTANT: a run that refuses nothing leaves the library's notice -- it names a save that works.
+   MUTANT: a save that a waiting swap moved is forgotten -- it is not offered once it is back.
+   MUTANT: player_swap_is_for does not know "-aside-" -- the page names no old folder.
+   MUTANT: a refused save's place (on_stick) is ignored -- the stick's save of that name is offered.
+   MUTANT: a name with a '/' is remembered. */
 static void test_saves_set_aside(void) {
     for (int shared = 1; shared >= 0; --shared) {
         StickFixture s = {0};
@@ -16484,6 +16489,20 @@ static void test_saves_set_aside(void) {
         aside_test_run(&s, false, other, refused, 2u);
         assert(app->save_refused_notice[0]);
         assert(player_app_list_refused_saves(app, 0, names, 4u, &total) == 0u);
+
+        /* A name that is a path is not remembered. */
+        static const char *const path_name[] = {"..%2FSAVEDATA%2FSVE04850DATA00"};
+        aside_test_run(&s, shared, root, path_name, 1u);
+        assert(app->save_refused_notice[0] && app->refused_save_count == 0u);
+        if (shared) {
+            /* Refused in the game's own folder, before the first move: not the stick's save. */
+            aside_test_run(&s, false, s.f.saves, refused, 1u);
+            assert(app->refused_save_count == 1u);
+            assert(player_app_list_refused_saves(app, 0, names, 4u, &total) == 0u && total == 0u);
+            assert(player_app_set_save_aside(app, 0, refused[0], "20261224-101400", NULL, 0u, error,
+                                             sizeof(error)) == PLAYER_SAVES_FAILED);
+            assert(aside_test_whole(live[0], "first"));
+        }
 
         aside_test_run(&s, shared, root, refused, shared ? 3u : 2u);
         assert(player_app_list_refused_saves(app, 0, names, 4u, &total) == 2u && total == 2u);
@@ -16557,6 +16576,16 @@ static void test_saves_set_aside(void) {
                         "SVE04850-aside-20261224-101500/PSP/SAVEDATA/SVE04850DATA00");
         assert(nk_platform_path_missing(live[0]) && aside_test_whole(taken, "first"));
         assert(nk_platform_file_exists(marker));
+        /* The recovery fails too: the page says where the save is, and the save, which only looks
+           gone, is not offered but not forgotten either. */
+        player_saves_test_fail_renames_from(1u);
+        (void)player_app_list_save_units(app, 0, NULL, 0u, &summary);
+        player_saves_test_fail_rename(0u);
+        assert(summary.place == PLAYER_SAVES_REFUSED &&
+               summary.problem_kind == (shared ? PLAYER_SAVE_UNITS_RECOVERY_SHARED
+                                               : PLAYER_SAVE_UNITS_RECOVERY_OLD));
+        assert(player_app_list_refused_saves(app, 0, names, 4u, &total) == 1u && total == 1u &&
+               strcmp(names[0], refused[1]) == 0);
         (void)player_app_list_save_units(app, 0, NULL, 0u, &summary);
         assert(summary.place == (shared ? PLAYER_SAVES_SHARED_STICK : PLAYER_SAVES_OLD_FOLDER));
         assert(aside_test_whole(live[0], "first") && nk_platform_path_missing(taken) &&
@@ -16621,11 +16650,21 @@ static void test_saves_set_aside(void) {
         assert(player_app_list_refused_saves(app, 0, names, 4u, &total) == 0u);
         stick_test_file(live[0], "DATA.BIN", "another");
         assert(player_app_list_refused_saves(app, 0, names, 4u, &total) == 0u);
-        /* And the next run of the game that refuses nothing ends it. */
+        /* And the next run of the game that refuses nothing ends it, the library's notice too,
+           which a run of another game leaves. */
         aside_test_run(&s, shared, root, refused, 1u);
+        assert(player_app_list_refused_saves(app, 0, names, 4u, &total) == 1u);
+        char notice[sizeof(app->save_refused_notice)], disc[sizeof(app->games[0].disc_id)];
+        memcpy(notice, app->save_refused_notice, sizeof(notice));
+        memcpy(disc, app->games[0].disc_id, sizeof(disc));
+        snprintf(app->games[0].disc_id, sizeof(app->games[0].disc_id), "%s", "SVE04851");
+        aside_test_run(&s, shared, root, NULL, 0u);
+        memcpy(app->games[0].disc_id, disc, sizeof(disc));
+        assert(notice[0] && strcmp(app->save_refused_notice, notice) == 0);
         assert(player_app_list_refused_saves(app, 0, names, 4u, &total) == 1u);
         aside_test_run(&s, shared, root, NULL, 0u);
         assert(player_app_list_refused_saves(app, 0, names, 4u, &total) == 0u);
+        assert(!app->save_refused_notice[0] && !app->save_refused_notice_visible);
 #undef ASIDE
         (void)nk_platform_remove_tree(other, NULL);
         /* Every folder this test left beside the game's own. */

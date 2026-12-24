@@ -2082,8 +2082,9 @@ size_t player_app_list_kept_copies(const PlayerApp *app, int game_index,
                                    char (*out)[NK_MAX_PATH], size_t cap, size_t *total);
 /* The saves the title's last run left refused (#4584, #4850) that Set this save aside can move: a
    folder that is still there and that no other game uses. Up to `cap` names in out; *total counts
-   all of them. A save that is gone is forgotten; a restore, Add a save and a set-aside forget
-   theirs too. Nothing on the disk changes. */
+   all of them. A save that is gone is forgotten, but not while a swap record waits for its
+   recovery, which may put it back; a restore, Add a save and a set-aside forget theirs too.
+   Nothing on the disk changes. */
 size_t player_app_list_refused_saves(PlayerApp *app, int game_index,
                                      char (*out)[NK_SAVEDATA_EVENT_NAME_MAX], size_t cap,
                                      size_t *total);

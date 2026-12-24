@@ -3225,7 +3225,6 @@ static void player_ui_saves_reload(PlayerUiNk *player, PlayerApp *app, int index
         for (size_t i = 0u; i < player->saves_kept_count; ++i)
             player->saves_kept[i] = player->saves_kept_text[i];
         player->saves_kept_more = total - player->saves_kept_count;
-        /* Not while a swap waits for its recovery: a save it moved only looks gone. */
         player->saves_refused_count = player_app_list_refused_saves(
             app, index, player->saves_refused_text, PLAYER_UI_SAVES_UNIT_CAP, &total);
         for (size_t i = 0u; i < player->saves_refused_count; ++i)
