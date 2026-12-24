@@ -22,6 +22,7 @@ import textwrap
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
@@ -82,8 +83,10 @@ class HleSelftestLinkOnceTests(unittest.TestCase):
         if gcc is not None:
             source = cls.tmp / "standin.c"
             source.write_text(
-                "#include <stdio.h>\n#include <string.h>\nint main(int c, char **v) { printf(\"standin-ran\"); "
+                "#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n"
+                "int main(int c, char **v) { printf(\"standin-ran\"); "
                 "for (int i = 1; i < c; i++) printf(\" %s\", v[i]); puts(\"\"); "
+                "if (c == 1 && getenv(\"NK_STANDIN_FAIL\")) return 7; "
                 "return c > 1 && strcmp(v[1], \"fail\") == 0 ? 7 : 0; }\n",
                 encoding="utf-8",
             )
@@ -280,6 +283,14 @@ class HleSelftestLinkOnceTests(unittest.TestCase):
         self.assertEqual(calls.count(shared), 1, [call for call in calls if call.startswith("link ")])
         ran = [line for line in result.stdout.splitlines() if line.startswith("standin-ran")]
         self.assertEqual(ran[:2], ["standin-ran", "standin-ran --title-config"], ran)
+        # The order alone does not show the wait, because the stand-in ends at once. A thread run that
+        # fails does: the title goal, named first, starts no program unless it did not wait.
+        with mock.patch.dict(os.environ, {"NK_STANDIN_FAIL": "1"}):
+            result, _calls = self.run_build("together", extra=(
+                "-j4", f"NK_STUB_EXE={self.standin.as_posix()}", "hle-title-selftest", "hle-thread-selftest"))
+        self.assertNotEqual(result.returncode, 0)
+        ran = [line for line in result.stdout.splitlines() if line.startswith("standin-ran")]
+        self.assertEqual(ran, ["standin-ran"], "the title programs ran without waiting for the thread program")
 
     def test_a_dry_run_records_nothing(self) -> None:
         self.build("dry", extra=("-n",))

@@ -256,6 +256,36 @@ class TestRouting(unittest.TestCase):
             self.assertNotIn(contrib_check.UNTESTED_GATE, text)
             self.assertNotIn("NOT CHECKED", text)
 
+    def test_a_build_file_or_script_no_test_covers_is_not_run_by_name(self) -> None:
+        """Failing-before (#5963): only Python tooling files were named, so a change to a Make fragment
+        or a PowerShell tool chose no test and ended OK with no word about it."""
+        unseen = ["Makefile", "mk/smoke_gates.mk", "tools/manager.ps1", "CMakeLists.txt",
+                  ".devcontainer/Dockerfile", "android/app/build.gradle.kts", ".github/workflows/ci.yml",
+                  "android/app/gone.c", "third_party/shade.comp", "mk/test_gone.py"]
+        reported = ["docs/a.md", "PUBLIC_EXPORT.json", "assets/public_provenance_ledger.json",
+                    "assets/public_source_profile.json", "src/rt/unit.c", "src/rt/unit.h"]
+        with tempfile.TemporaryDirectory() as scratch:
+            root = self._tool_root(scratch)
+            (root / "src" / "rt").mkdir(parents=True)
+            for name in ("unit.c", "unit.h"):
+                (root / "src" / "rt" / name).write_text("", encoding="utf-8")
+            for path in unseen:
+                with self.subTest(path=path):
+                    gates, text = self._run_on([path], root)
+                    line = next(gate for gate in gates if gate.name == "python-unittest")
+                    self.assertEqual(line.status, contrib_check.NOT_RUN)
+                    self.assertEqual(line.detail, f"{path}: no test module was chosen for it")
+                    self.assertIn("NOT CHECKED here, although the change touches it: python-unittest", text)
+            # Beside a file whose tests did run, and beside those another gate reports.
+            gates, text = self._run_on([*unseen, *reported, "tools/maker.py"], root)
+            by_name = {gate.name: gate for gate in gates}
+            self.assertEqual(by_name["python-unittest"].status, contrib_check.PASS)
+            self.assertEqual([note.partition(": ")[0] for note in
+                              by_name[contrib_check.UNTESTED_GATE].detail.split("; ")], sorted(unseen))
+            self.assertIn(f"touches it: {contrib_check.UNTESTED_GATE}", text)
+            _gates, text = self._run_on(reported, root)
+            self.assertNotIn("NOT CHECKED", text)
+
     def test_an_unknown_base_is_the_named_stop_not_a_traceback(self) -> None:
         """Failing-before: `git merge-base` exiting non-zero raised CalledProcessError."""
         with self.assertRaises(SystemExit) as raised:
@@ -2345,6 +2375,18 @@ class TestUnittestFailureReporting(unittest.TestCase):
             self.assertEqual(contrib_check._tools_data_tests_for_paths(["tools/table.json"], root),
                              {"tools.test_broken"})
 
+    def test_a_broken_module_that_reads_a_document_runs_whole(self) -> None:
+        """Failing-before (#5963): only a module with a document review is parsed for a document, and a
+        syntax error in it ended the check."""
+        reviewed = next(name for name, review in contrib_check.NARROWABLE_MODULES.items()
+                        if review.document_drop and not review.sole_document)
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            (root / "tools").mkdir()
+            (root / (reviewed.replace(".", "/") + ".py")).write_text(
+                "PAGE = 'docs/SETUP.md'\ndef oops(:\n", encoding="utf-8")
+            self.assertEqual(contrib_check._document_test_classes(["docs/SETUP.md"], root), {reviewed: None})
+
     def test_names_real_failures_outside_the_summary_tail(self) -> None:
         with mock.patch.dict(os.environ, {"PYTHON_COLORS": "1"}):
             status, output = self.invoke({
@@ -4113,6 +4155,18 @@ class TestStrictCompileUnavailableInputs(unittest.TestCase):
                     "No such file or directory\ncompilation terminated.",
                 )
                 self.assertEqual(gate.status, contrib_check.FAIL)
+
+    def test_a_header_beside_a_compiled_source_is_named(self) -> None:
+        """A pass over the changed sources does not cover a changed header none of them includes."""
+        source, header = "src/core/nk_achievements.c", "src/core/nk_achievements.h"
+        self.assertTrue((ROOT / source).is_file() and (ROOT / header).is_file())
+        with mock.patch.object(contrib_check, "find_tool", return_value="gcc"), \
+                mock.patch.object(contrib_check, "strict_compile_command", return_value=(["gcc"], "")), \
+                mock.patch.object(contrib_check, "_run", return_value=contrib_check.Gate("cc", contrib_check.PASS)):
+            both, alone = contrib_check.c_gate([source, header]), contrib_check.c_gate([source])
+        self.assertEqual((both.status, alone.status), (contrib_check.PASS, contrib_check.PASS))
+        self.assertIn(header, both.detail)
+        self.assertEqual(alone.detail, "1 file(s)")
 
     def test_a_real_error_beside_a_missing_sdk_header_still_fails(self) -> None:
         for header in ("pspkernel.h", "vulkan/vulkan.h", "3ds.h"):

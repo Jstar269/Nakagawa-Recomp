@@ -2138,10 +2138,21 @@ def _tool_readers(paths: list[str], root: Path | None = None) -> dict[str, ToolR
 UNTESTED_GATE = "python-tests-left-out"
 
 
+def _another_gate_reports(path: str) -> bool:
+    """True for a changed file a gate other than the Python step opens or names: a document
+    (``markdown_gate``, ``docs_gate``), a C source or header that is still there (``c_gate``) and the
+    three provenance controls (``publication_gate``).  That gate audits every file for publication
+    only, so for any other file its pass says nothing about what the file does."""
+    if ci_paths._is_markdown(path) or path in ci_paths.GENERATED_PUBLIC_METADATA:
+        return True
+    return PurePosixPath(path).suffix.lower() in (".c", ".h", ".hpp") and (ROOT / path).is_file()
+
+
 def untested_changes(paths: list[str], modules: list[str]) -> list[str]:
-    """What the Python step, running *modules*, does not test of a change, each entry starting with
-    the changed file's name (#5963): a file of the Python tooling no test module was chosen for, and
-    a tool whose test modules were too many to run here."""
+    """What this run, with the test modules *modules*, does not check of a change, each entry starting
+    with the changed file's name (#5963): a file no test module was chosen for and no other gate
+    reports (a Python tool, which ruff only lints, a build file, a script, a workflow), and a tool
+    whose test modules were too many to run here."""
     notes: list[str] = []
     readers = _tool_readers(paths, ROOT)
     for path in sorted(set(map(_normalise_repo_path, paths))):
@@ -2153,8 +2164,9 @@ def untested_changes(paths: list[str], modules: list[str]) -> list[str]:
                              f"({', '.join(left)})")
             elif not readers[path].run and not readers[path].left:
                 notes.append(f"{path}: no test module imports or runs it")
-        elif ci_paths._is_python_tool(path) or (path.startswith("tests/fixtures/") and path.endswith(".py")):
-            if name.startswith("test_") and not (ROOT / path).is_file():
+        elif not _another_gate_reports(path):
+            if path == f"tools/{name}" and name.startswith("test_") and name.endswith(".py") \
+                    and not (ROOT / path).is_file():
                 continue  # a deleted test module leaves nothing to test
             if not python_test_modules([path]):
                 notes.append(f"{path}: no test module was chosen for it")
@@ -3191,7 +3203,10 @@ def c_gate(paths: list[str]) -> Gate:
         summary = " || ".join(named + others)
         return Gate("strict-c-compile", status, f"{summary} || {passed} other file(s) passed"
                     if passed else summary)
-    return Gate("strict-c-compile", PASS, f"{len(sources)} file(s)")
+    # Beside a source, a header is compiled only where that source includes it, so the pass names it.
+    headers = [p for p in paths if PurePosixPath(p).suffix.lower() in (".h", ".hpp") and (ROOT / p).is_file()]
+    return Gate("strict-c-compile", PASS, f"{len(sources)} file(s)" + (
+        f"; changed header(s) compiled only where these include them: {', '.join(headers)}" if headers else ""))
 
 
 def docs_gate(paths: list[str]) -> Gate:
