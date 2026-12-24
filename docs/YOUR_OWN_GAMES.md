@@ -390,7 +390,7 @@ The details, including what a pack made for an emulator cannot match here, are i
 ## Cheats
 
 The player can apply a CWCheat file you supply for a game, such as one you already use with
-PPSSPP. Cheats are off until you turn them on, the game's window marks a run that applies one,
+PPSSPP. Cheats are **Experimental** and off until you turn them on, the game's window marks a run that applies one,
 and a code that would patch the game's instructions is refused by name, because a recompiled
 game does not read its code from memory again. Where the file goes, the code forms that run and
 what is refused are in [`SETUP.md`](SETUP.md#cheats-cwcheat-files).

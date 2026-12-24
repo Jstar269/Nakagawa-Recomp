@@ -394,7 +394,7 @@ struct PlayerUiNk {
     char cheats_note[256];
     char cheats_status[NK_CHEATS_REASON_MAX + 96];
     PlayerUiNoteKind cheats_status_kind;
-    char cheats_label[48];
+    char cheats_label[64];
     bool cheats_offered;                /* the title page shown last offers Cheats */
     char cheats_label_disc[NK_MAX_DISC_ID_LEN];
     bool cheats_label_stale;

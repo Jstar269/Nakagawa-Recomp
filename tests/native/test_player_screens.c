@@ -637,6 +637,8 @@ static PlayerUiAction draw_disc_case(NkUi *ui, FlowCase which) {
 static const char *const k_font_lines[18];
 static bool g_fonts_missing;
 static bool g_fonts_none_imported;
+/* The Cheats button's words on FLOW_PAGE_TITLE_LONGEST_ENHANCED (#5548), or NULL for no button. */
+static const char *g_flow_title_cheats;
 static bool g_fonts_disc_added;
 static bool g_fonts_details;
 /* A failed import's message on the PSP fonts page, in place of the done one, when set. */
@@ -1544,6 +1546,8 @@ static PlayerUiAction draw_page_case(NkUi *ui, FlowCase which) {
         fixture.enhancement_enabled = ace;
         fixture.enhancement_on = ace;
         memset(&title, 0, sizeof(title));
+        title.cheats_shown = g_flow_title_cheats != NULL;
+        title.cheats_label = g_flow_title_cheats;
         title.title = &fixture;
         title.title_index = 6u;
         title.logical_width = g_flow_width;
@@ -4032,6 +4036,10 @@ static int pseudo_layout_report(bool pseudo) {
             g_storage_measuring = true;
             pseudo_check_flow(FLOW_SETTINGS_BUILD_CACHE, report_case + 2);
             g_storage_measuring = false;
+            /* A game's page with its Cheats button (#5548). */
+            g_flow_title_cheats = NK_UI_STR(TITLE_CHEATS);
+            pseudo_check_flow(FLOW_PAGE_TITLE_LONGEST_ENHANCED, report_case + 7);
+            g_flow_title_cheats = NULL;
             g_enhanced_focus_id = 0u;
             g_enhanced_mode_index = -1;
             g_enhanced_mode_count = 0;
@@ -8402,6 +8410,48 @@ static void test_tall_title_page_scrolls(void) {
     /* A tall window has room for all of it: nothing to scroll. */
     CHECK(tall_title_shows(1920, 1200, 0u, &scrolls) && !scrolls,
           "the tallest title page fits a 1920 x 1200 window with nothing to scroll");
+}
+
+/* #5548: Cheats says Experimental on the game's page, with cheats on too, as the panel's heading
+   and as the first word of its row in Settings, each whole at every text size. */
+static void test_cheats_say_experimental(void) {
+    static char dump[CASE_DUMP_CAP];
+    static const struct { int w; int h; } sizes[] = {{1280, 720}, {960, 540}};
+    static const char *const row[] = {"Experimental.", "CWCheat", "file", "shows", "a", "marker."};
+    const NkUiId sentence = NK_UI_ID(NK_UI_ID_SCREEN_SETTINGS, 0x0010BEu);
+    const NkUiId ids[] = {sentence, sentence, sentence, sentence, sentence, sentence};
+    char on[64];
+    const int saved = g_flow_text_size_pct;
+    (void)snprintf(on, sizeof(on), NK_UI_STR(TITLE_CHEATS_ON_FORMAT), 12ul);
+    for (int pct = 100; pct <= 150; pct += 25) {
+        g_flow_text_size_pct = pct;
+        for (size_t s = 0u; s < sizeof(sizes) / sizeof(sizes[0]); ++s) {
+            const int w = sizes[s].w, h = sizes[s].h;
+            g_flow_title_cheats = NK_UI_STR(TITLE_CHEATS);
+            CHECK(flow_case_fits(FLOW_PAGE_TITLE_LONGEST_ENHANCED, w, h, dump, sizeof(dump)) &&
+                      flow_case_shows_whole(FLOW_PAGE_TITLE_LONGEST_ENHANCED, w, h,
+                                            "CHEATS (EXPERIMENTAL)"),
+                  "the game's page shows Cheats (Experimental) whole");
+            g_flow_title_cheats = on;
+            CHECK(flow_case_fits(FLOW_PAGE_TITLE_LONGEST_ENHANCED, w, h, dump, sizeof(dump)) &&
+                      flow_case_shows_whole(FLOW_PAGE_TITLE_LONGEST_ENHANCED, w, h,
+                                            "CHEATS (EXPERIMENTAL, 12 ON)"),
+                  "the button still says it, and whole, with cheats on");
+            g_flow_title_cheats = NULL;
+            CHECK(flow_case_shows(FLOW_PAGE_CHEATS, w, h, "CHEATS (EXPERIMENTAL)"),
+                  "the panel's heading says it");
+            /* At 100% some other rows end in an ellipsis on purpose, so only this one is read. */
+            CHECK(pct == 100
+                      ? flow_case_text_holds(FLOW_SETTINGS_ONLINE, w, h, sentence, "Experimental. ") &&
+                            flow_case_text_holds(FLOW_SETTINGS_ONLINE, w, h, sentence,
+                                                 "shows a marker.")
+                      : flow_case_text_whole_by_id(
+                            FLOW_SETTINGS_ONLINE, w, h, NK_UI_ID(NK_UI_ID_SCREEN_SETTINGS, 0x000560u),
+                            row, sizeof(row) / sizeof(row[0]), ids),
+                  "the Cheats row in Settings says it, with its sentence whole");
+        }
+    }
+    g_flow_text_size_pct = saved;
 }
 
 static bool title_end_shows_after_scroll(FlowCase which, int width, int height,
@@ -14294,7 +14344,8 @@ static void test_settings_switch_slides(int w, int h, int pct) {
    switch, the developer log and Settings > Enhanced (the library's rows on every tab), each
    switch, and the card it sits in, keeps the top and bottom that origin/main gave the button
    or row there, at four window and text sizes. The numbers are origin/main's own (b903b0e6f):
-   except Build tools and cache, measured on 51a6af322 after #4594 added the size rows.
+   except Build tools and cache, measured on 51a6af322 after #4594 added the size rows, and the
+   Cheats and Achievements rows, measured after #5548 made the Cheats sentence shorter.
    The probes used this file's flow cases and this selftest's flags (-O2: at -O0 one
    Enhanced card at 960x540/150% rounds a pixel differently), in device pixels (x0, y0, x1,
    y1); only the tops and bottoms are compared, since a switch reads ON or OFF where the button had a longer
@@ -14321,8 +14372,8 @@ static const SwitchPagePlace k_switch_page_places[] = {
     {FLOW_SETTINGS_ONLINE, -1, 1280, 720, 100, 0x004515u, 304, 225, 551, 269},
     {FLOW_SETTINGS_ONLINE, -1, 1280, 720, 100, 0x004556u, 304, 275, 551, 319},
     {FLOW_SETTINGS_ONLINE, -1, 1280, 720, 100, 0x004563u, 304, 475, 551, 519},
-    {FLOW_SETTINGS_ONLINE, -1, 1280, 720, 100, 0x004565u, 304, 643, 551, 687},
-    {FLOW_SETTINGS_ONLINE, -1, 1280, 720, 100, 0x00455Cu, 304, 702, 551, 746},
+    {FLOW_SETTINGS_ONLINE, -1, 1280, 720, 100, 0x004565u, 304, 633, 551, 677},
+    {FLOW_SETTINGS_ONLINE, -1, 1280, 720, 100, 0x00455Cu, 304, 683, 551, 727},
     {FLOW_SETTINGS_ONLINE, -1, 1280, 720, 100, 0x60000021u, 260, 80, 1020, 648},
     {FLOW_SETTINGS_ONLINE_PLAY, -1, 1280, 720, 100, 0x00456Du, 304, 246, 524, 290},
     {FLOW_SETTINGS_ONLINE_PLAY, -1, 1280, 720, 100, 0x60000021u, 260, 80, 1020, 648},
@@ -14428,7 +14479,7 @@ static const SwitchPagePlace k_switch_page_places[] = {
     {FLOW_SETTINGS_ONLINE, -1, 960, 540, 150, 0x004556u, 228, 290, 497, 323},
     {FLOW_SETTINGS_ONLINE, -1, 960, 540, 150, 0x004563u, 228, 704, 497, 737},
     {FLOW_SETTINGS_ONLINE, -1, 960, 540, 150, 0x004565u, 228, 899, 497, 932},
-    {FLOW_SETTINGS_ONLINE, -1, 960, 540, 150, 0x00455Cu, 228, 1021, 497, 1054},
+    {FLOW_SETTINGS_ONLINE, -1, 960, 540, 150, 0x00455Cu, 228, 997, 497, 1030},
     {FLOW_SETTINGS_ONLINE, -1, 960, 540, 150, 0x60000021u, 195, 60, 765, 486},
     {FLOW_SETTINGS_ONLINE_PLAY, -1, 960, 540, 150, 0x00456Du, 228, 241, 430, 274},
     {FLOW_SETTINGS_ONLINE_PLAY, -1, 960, 540, 150, 0x60000021u, 195, 60, 765, 486},
@@ -14481,7 +14532,7 @@ static const SwitchPagePlace k_switch_page_places[] = {
     {FLOW_SETTINGS_ONLINE, -1, 640, 480, 150, 0x004556u, 152, 194, 335, 216},
     {FLOW_SETTINGS_ONLINE, -1, 640, 480, 150, 0x004563u, 152, 470, 335, 492},
     {FLOW_SETTINGS_ONLINE, -1, 640, 480, 150, 0x004565u, 152, 600, 335, 622},
-    {FLOW_SETTINGS_ONLINE, -1, 640, 480, 150, 0x00455Cu, 152, 681, 335, 703},
+    {FLOW_SETTINGS_ONLINE, -1, 640, 480, 150, 0x00455Cu, 152, 665, 335, 687},
     {FLOW_SETTINGS_ONLINE, -1, 640, 480, 150, 0x60000021u, 130, 40, 510, 444},
     {FLOW_SETTINGS_ONLINE_PLAY, -1, 640, 480, 150, 0x00456Du, 152, 177, 289, 199},
     {FLOW_SETTINGS_ONLINE_PLAY, -1, 640, 480, 150, 0x60000021u, 130, 40, 510, 444},
@@ -22126,6 +22177,7 @@ int main(int argc, char **argv) {
     test_error_card_hint_shows_whole();
     test_every_screen_fits_the_window();
     test_tall_title_page_scrolls();
+    test_cheats_say_experimental();
     test_page_scroll_bar();
     test_title_page_lists_256_achievements();
     test_small_text_colours();

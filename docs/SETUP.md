@@ -1796,7 +1796,7 @@ The full `make verify` command needs external trace data that is not in the repo
 
 ### Cheats (CWCheat files)
 
-Cheats are off unless you turn them on ([#2639](https://github.com/Jstar269/nakagawa-recomp/issues/2639)).
+**Experimental.** Cheats are off unless you turn them on ([#2639](https://github.com/Jstar269/nakagawa-recomp/issues/2639)).
 The project ships no cheats: you supply the file, as text in the CWCheat format that PPSSPP's
 per-game cheat files and `cheat.db` use, or you ask the player to download a community database
 (below).
@@ -1846,7 +1846,7 @@ size limit is refused as too large.
 
 #### The Cheats panel
 
-**Cheats** on a game's page lists the cheats a start would read for that game, from its own
+**Cheats (Experimental)** on a game's page lists the cheats a start would read for that game, from its own
 `<DISC_ID>.ini` or, without one, from its section of the database, four to a page. Each cheat
 shows On or Off and has **Turn on** or **Turn off**. A cheat that cannot run says so and gives
 the reason with the file's line (an unsupported code type, for example); its **Turn on** is off,
