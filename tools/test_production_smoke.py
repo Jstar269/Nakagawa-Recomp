@@ -990,10 +990,19 @@ class TestProductionSmokePackage(unittest.TestCase):
     @unittest.skipUnless(sys.platform == "win32", "SKIP: Windows only")
     def test_make_gets_only_plain_names(self):
         """#5618: Make itself, the folder it runs in and every path it is given, below such a folder."""
+        for folder in ("Łukasz", "Иван", "O'Brien", "R&D", "Zoë"):
+            with self.subTest(folder=folder):
+                # GCC would put the folder's own name in a dependency file, for Make to read.
+                for command in self.assert_make_gets_only_plain_names(folder):
+                    self.assertIn("DEPFLAGS=", command)
+        for command in self.assert_make_gets_only_plain_names("Lukas"):
+            self.assertNotIn("DEPFLAGS=", command)
+
+    def assert_make_gets_only_plain_names(self, folder):
         import _winapi
         from nk_core import plain_names
 
-        base = self.root / "Łukasz"
+        base = self.root / folder
         (base / "tools").mkdir(parents=True)
         for name in ("make.exe", "gcc.exe"):
             (base / "tools" / name).write_bytes(b"")
@@ -1032,6 +1041,8 @@ class TestProductionSmokePackage(unittest.TestCase):
         for command, cwd, environment in calls:
             for text in (*command, cwd, *(environment[key] for key in ("BUILD_DIR", "GAME_ELF", "PYTHON"))):
                 self.assertTrue(text.isascii(), text)
+                self.assertFalse(plain_names.needs_plain_name(text.replace("DEPFLAGS=", "")), text)
+        return [command for command, _cwd, _environment in calls]
 
     @unittest.skipUnless(sys.platform == "win32", "SKIP: Windows only")
     def test_cleanup_does_not_follow_a_link_in_place_of_the_workspace(self):

@@ -2029,6 +2029,38 @@ class PlainNamesTests(unittest.TestCase):
                 self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
                 self.assertTrue((output / "x.exe").is_file())
 
+    def test_make_reads_no_dependency_file_with_the_folders_own_name(self) -> None:
+        """GCC writes the shorter of a source's two names into its dependency file, and below
+        ``C:/Users/Łukasz`` that is the folder's own. The cache's keys write those files before
+        Make compiles, so Make then had no rule for a source it could not read (#5618)."""
+        from nk_core import package_cache
+
+        make, compiler = shutil.which("mingw32-make"), shutil.which("gcc")
+        if make is None or compiler is None:
+            self.skipTest("TOOLCHAIN_MISSING: gcc and mingw32-make are needed")
+        folders = ["Łukasz", "Иван", "O'Brien", "R&D, 1"]
+        for folder in folders:
+            with self.subTest(folder=folder), \
+                    mock.patch.object(self.names, "PREFIX", "nakagawa-build-longer-than-the-folder-"), \
+                    mock.patch.object(plain_names, "windows_short_path", return_value=None):
+                build = self.names.name(self.root / folder)
+                self.assertGreater(len(build.as_posix()), len(str(self.root / folder)))
+                (build / "unit.c").write_text("int unit;\n", encoding="ascii")
+                makefile = self.root / "Makefile"
+                makefile.write_text(
+                    f"include {(title_codegen_plan.ROOT / 'mk' / 'build_common.mk').as_posix()}\n"
+                    f"compile-inputs: ;\ncompile: {build.as_posix()}/unit.o\n"
+                    f"{build.as_posix()}/unit.o: {build.as_posix()}/unit.c\n"
+                    f"\tgcc $(DEPFLAGS) -c $< -o $@\n-include {build.as_posix()}/unit.d\n",
+                    encoding="ascii")
+                done = title_codegen_plan._run_compile_phase(
+                    make, env=dict(os.environ), jobs=1, progress_file=None, cwd=self.root,
+                    object_cache=package_cache.ObjectCache(self.root / "objects"),
+                    build_dir=build.as_posix(), make_overrides=("DEPFLAGS=",))
+                self.assertEqual(done, 0)
+                self.assertTrue((self.root / folder / "unit.o").is_file())
+                self.assertFalse((self.root / folder / "unit.d").exists())
+
     def test_a_helper_program_gives_make_the_plain_name(self) -> None:
         """The SDL search resolves its folder, which gave Make the folder's own name again (#5682)."""
         import nk_doctor_checks
