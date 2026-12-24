@@ -655,6 +655,15 @@ static uint32_t audio_output_mode(CpuState *s, uint32_t ch, uint32_t buf, int vo
         if (out_started) sr_perf_audio_output(out_started, n);
     }
     if (!blocking) return n;
+    /* An Output2 output with a NULL buffer waits for the queued sound to play: PSPAutotests
+     * tests/audio/sceaudio/output.expected at 49ed32cd5890d3817d18d253fa7ea95b7faa8279 (recorded on a
+     * PSP; corroborative, not measured by this project; #5800), the NULL rows under
+     * sceAudioOutput2OutputBlocking, reads 0 samples remaining after each. SRC and Vaudio come here
+     * too and are not changed. */
+    if (!buf && ch == AUDIO_OUTPUT2_CHANNEL && s_audio_src_owned == AUDIO_SRC_FREE) {
+        audio_wait_until_played(ch);
+        return n;
+    }
     audio_block_until_two_periods(ch, n, n);
     return n;
 }
@@ -770,8 +779,15 @@ static int audio_output2_reserved(void) {
     return s_audio_ch[AUDIO_OUTPUT2_CHANNEL] && !s_audio_src_owned;
 }
 
+/* The sample count of an Output2 or SRC reserve without its top bit, which a PSP does not look at.
+ * PSPAutotests tests/audio/output2/reserve.expected at 49ed32cd5890d3817d18d253fa7ea95b7faa8279
+ * (recorded on a PSP; corroborative, not measured by this project; #5800) takes -2147479537 (4111 and
+ * the top bit) and -2147483631 (17 and the top bit) through both calls and refuses -2147483632 (16 and
+ * the top bit), -1 and 1073745935 (4111 and bit 30). UNMEASURED: the length such a reservation plays;
+ * here the count without the bit. */
+#define AUDIO_RESERVE_COUNT_MASK 0x7FFFFFFFu
 static uint32_t h_AudioOutput2Reserve(CpuState *s) {
-    uint32_t samples = A0;
+    uint32_t samples = A0 & AUDIO_RESERVE_COUNT_MASK;
     /* A slot held through sceAudioSRCChReserve refuses this with 0x80268002 (measured,
      * PSP-HLE-AUDIO-SRC-001). A second Output2 reserve over an Output2 one returns the same
      * code, and a sample count outside 17..4111 returns 0x80000104 (SCE_KERNEL_ERROR_INVALID_SIZE),
@@ -933,7 +949,7 @@ static uint32_t audio_src_output(CpuState *s, int owner, uint32_t vol, uint32_t 
 }
 
 static uint32_t h_AudioSRCChReserve(CpuState *s) {
-    return audio_src_reserve(AUDIO_SRC_BY_SRC, A0, A1, A2);
+    return audio_src_reserve(AUDIO_SRC_BY_SRC, A0 & AUDIO_RESERVE_COUNT_MASK, A1, A2);
 }
 /* With samples still queued the release returns 0x80268002 and the reservation stays, as an Output2
  * release does: PSPAutotests tests/audio/output2/release.expected at

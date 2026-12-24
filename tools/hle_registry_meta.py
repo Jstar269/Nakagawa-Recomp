@@ -1448,7 +1448,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "tests/fixtures/psp_oracle/probe.c:run_audio_query",
             "PSP-AUDIO-001 cell: audio-out2-output-blocking",
         ],
-        "limitation": "audio-out2-output-blocking measures one valid silent 1024-sample block at volume 0x8000 and makes no acoustic claim; volumes above 0xFFFFF are refused with 0x8026000b following PPSSPP caa91b54b535 Core/HLE/sceAudio.cpp, unmeasured; an unreadable buffer returns audio_output's 0x80000103 to the guest, a host contract that is unmeasured; the not-reserved code is not covered (#341)",
+        "limitation": "audio-out2-output-blocking measures one valid silent 1024-sample block at volume 0x8000 and makes no acoustic claim; volumes above 0xFFFFF are refused with 0x8026000b following PPSSPP caa91b54b535 Core/HLE/sceAudio.cpp, unmeasured; an unreadable buffer returns audio_output's 0x80000103 to the guest, a host contract that is unmeasured; a NULL buffer waits until the queued samples have played, as PSPAutotests tests/audio/sceaudio/output.expected (49ed32cd, corroboration only) records (#5800); the not-reserved code is not covered (#341)",
     },
     "h_AudioOutput2Release": {
         "status": "partial",
@@ -1467,7 +1467,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "tests/fixtures/psp_oracle/probe.c:run_audio_query",
             "PSP-AUDIO-001 cell: audio-out2-reserve",
         ],
-        "limitation": "audio-out2-reserve measures a valid 1024-sample reservation; duplicate Output2 reservation behavior and invalid size bounds are unmeasured (#341)",
+        "limitation": "audio-out2-reserve measures a valid 1024-sample reservation; a second reservation (0x80268002), the bounds 17..4111 (0x80000104 outside) and the top bit of the count being ignored follow PSPAutotests tests/audio/output2/reserve.expected (49ed32cd, corroboration only) (#5800); the length played after a count with that bit is unmeasured (#341)",
     },
     "h_AudioOutputBlocking": {
         "status": "partial",

@@ -26028,6 +26028,49 @@ static void test_audio_output2_reserve_codes(void) {
            "Output2Reserve accepts 4111 samples");
 }
 
+/* The sample-count rows of PSPAutotests tests/audio/output2/reserve.expected at
+ * 49ed32cd5890d3817d18d253fa7ea95b7faa8279 (recorded on a PSP; corroborative here; #5800), which gives
+ * the same words for sceAudioOutput2Reserve and for sceAudioSRCChReserve at 44100 Hz, stereo. 4111 is
+ * the highest count taken; the top bit of a count is not looked at. The recording does not show the
+ * length such a count plays: the last checks pin this runtime's choice.
+ *
+ * MUTANT: pass the count on with its top bit, in either call -- its two negative rows are refused.
+ * MUTANT: mask with 0x3FFFFFFF -- the 1073745935 row is taken. */
+static void test_audio_output2_and_src_reserve_sample_counts(void) {
+    static const struct { uint32_t samples, want; } rows[] = {
+        {0u, 0x80000104u}, {0xffffffffu, 0x80000104u}, {16u, 0x80000104u}, {17u, 0u}, {18u, 0u},
+        {2048u, 0u}, {2049u, 0u}, {4110u, 0u}, {4111u, 0u}, {4112u, 0x80000104u}, {8222u, 0x80000104u},
+        {0x80000000u | 4111u, 0u}, {0x40000000u | 4111u, 0x80000104u},
+        {0x80000000u | 16u, 0x80000104u}, {0x80000000u | 17u, 0u},
+    };
+    static const struct { uint32_t reserve, release, output; const char *name; } calls[] = {
+        {NID_SCE_AUDIO_OUTPUT2_RESERVE, NID_SCE_AUDIO_OUTPUT2_RELEASE, NID_SCE_AUDIO_OUTPUT2_OUTPUT_BLOCKING, "Output2"},
+        {NID_SCE_AUDIO_SRC_CH_RESERVE, NID_SCE_AUDIO_SRC_CH_RELEASE, NID_SCE_AUDIO_SRC_OUTPUT_BLOCKING, "SRC"},
+    };
+    CpuState cpu;
+    reset_fixture();
+    sr_hle_init();
+    sr_hle_test_audio_reset();
+    audio_fixture_reset();
+    for (size_t c = 0; c < sizeof(calls) / sizeof(calls[0]); c++) {
+        for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
+            char what[96];
+            snprintf(what, sizeof(what), "%s reserve: %d samples returns the recorded word", calls[c].name,
+                     (int)rows[i].samples);
+            expect(audio_dispatch(&cpu, calls[c].reserve, rows[i].samples, 44100u, 2u) == rows[i].want, what);
+            snprintf(what, sizeof(what), "%s reserve: %d samples reserves only when taken", calls[c].name,
+                     (int)rows[i].samples);
+            expect(audio_dispatch(&cpu, calls[c].release, 0u, 0u, 0u) == (rows[i].want ? 0x80260008u : 0u), what);
+        }
+        (void)audio_dispatch(&cpu, calls[c].reserve, 0x80000000u | 17u, 44100u, 2u);
+        (void)audio_dispatch(&cpu, calls[c].output, 0x8000u, 0x08a00000u, 0u);
+        expect(s_audio_push_frames == 17, "a count with the top bit plays its other bits (unmeasured)");
+        expect(audio_dispatch(&cpu, calls[c].release, 0u, 0u, 0u) == 0u, "and releases");
+    }
+    sr_hle_test_audio_reset();
+    audio_fixture_reset();
+}
+
 /* sceAudioOutput2ChangeLength (HLE test-gap audit 2026-11-30). PPSSPP-derived, not PSP-measured:
  * hrydgard/ppsspp caa91b54b53585811b0fd84405ea04aec72a952b, Core/HLE/sceAudio.cpp,
  * sceAudioOutput2ChangeLength refuses an unreserved channel with 0x80260008 and a length outside
@@ -26752,6 +26795,79 @@ static void audio_sim_run(AudioSimApi api, uint32_t frames, int pull, uint32_t l
                           AudioSimRun *r) {
     audio_sim_begin(api, frames, pull, -1, late_us, r);
     audio_sim_outputs(outputs, r);
+    audio_sim_end();
+}
+
+/* sceAudioOutput2OutputBlocking with a NULL buffer waits for the queued sound (#5800). The rows are the
+ * NULL ones under sceAudioOutput2OutputBlocking in PSPAutotests tests/audio/sceaudio/output.expected at
+ * 49ed32cd5890d3817d18d253fa7ea95b7faa8279 (recorded on a PSP; corroborative here): 0x0 each time; the
+ * first took the time of the queued sound, the next very little; 0x0 samples remain after each.
+ *
+ * The wait is for the sound queued when the call came (project behaviour, not recorded): with another
+ * output added at every wait it still ends.
+ *
+ * MUTANT: let the NULL output fall through to audio_block_until_two_periods -- samples remain.
+ * MUTANT: wait for an empty queue in audio_wait_until_played, whatever was added -- the fed channel
+ *   is still waited for when the fixture stops feeding it. */
+enum { OUT2_NULL_FEED_MAX = 64 };
+static unsigned s_out2_null_feeds;
+static int s_out2_null_feeding;
+static void audio_out2_null_feed(uint32_t us) {
+    CpuState cpu;
+    audio_sim_advance(us);
+    if (s_out2_null_feeding || s_out2_null_feeds >= OUT2_NULL_FEED_MAX) return;
+    s_out2_null_feeding = 1;
+    s_out2_null_feeds++;
+    (void)audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT2_OUTPUT_BLOCKING, 0x8000u, AUDIO_SIM_BUF, 0u);
+    s_out2_null_feeding = 0;
+}
+
+static void test_audio_output2_null_output_waits_for_the_queue(void) {
+    static const int pulls[] = {64, 1024};
+    for (size_t i = 0; i < sizeof(pulls) / sizeof(pulls[0]); i++) {
+        CpuState cpu;
+        AudioSimRun r;
+        audio_sim_begin(AUDIO_SIM_OUTPUT2, 4096u, pulls[i], -1, 0u, &r);
+        for (int k = 0; k < 2; k++)
+            (void)audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT2_OUTPUT_BLOCKING, 0x8000u, AUDIO_SIM_BUF, 0u);
+        const uint32_t queued = audio_sim_rest();
+        const uint64_t before = sr_hle_test_audio_wait_total_us(), pushed = s_audio_sim_pushed_frames;
+        expect(queued > 4096u, "Output2 NULL: two blocks are queued ahead of it");
+        expect(audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT2_OUTPUT_BLOCKING, 0x8000u, 0u, 0u) == 0u &&
+                   audio_sim_rest() == 0u,
+               "Output2 NULL returns 0 with 0 samples remaining");
+        const uint64_t after = sr_hle_test_audio_wait_total_us();
+        const uint64_t sound_us = (uint64_t)queued * 1000000u / 44100u;
+        const uint64_t pull_us = (uint64_t)pulls[i] * 1000000u / 44100u;
+        expect(after - before + 1u >= sound_us && after - before <= sound_us + 2u * pull_us,
+               "Output2 NULL took the time of the queued sound");
+        expect(s_audio_sim_pushed_frames == pushed, "Output2 NULL hands the mixer nothing");
+        for (int k = 0; k < 2; k++)
+            expect(audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT2_OUTPUT_BLOCKING, 0x8000u, 0u, 0u) == 0u &&
+                       audio_sim_rest() == 0u && sr_hle_test_audio_wait_total_us() == after,
+                   "Output2 NULL with nothing queued returns 0 at once");
+        expect(audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT2_RELEASE, 0u, 0u, 0u) == 0u,
+               "Output2 releases right after a NULL output");
+        audio_sim_end();
+    }
+
+    CpuState cpu;
+    AudioSimRun r;
+    audio_sim_begin(AUDIO_SIM_OUTPUT2, 256u, 64, -1, 0u, &r);
+    for (int k = 0; k < 2; k++)
+        (void)audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT2_OUTPUT_BLOCKING, 0x8000u, AUDIO_SIM_BUF, 0u);
+    s_out2_null_feeds = 0u;
+    s_out2_null_feeding = 0;
+    sr_hle_test_audio_wait_hook(audio_out2_null_feed);
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT2_OUTPUT_BLOCKING, 0x8000u, 0u, 0u) == 0u &&
+               s_out2_null_feeds > 0u && s_out2_null_feeds < OUT2_NULL_FEED_MAX,
+           "Output2 NULL ends on a channel that another output keeps fed");
+    s_audio_sim_pull = 0;   /* the host's sound is off: no queue to read */
+    s_audio_queue_result = -1;
+    sr_hle_test_audio_wait_reset();
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT2_OUTPUT_BLOCKING, 0x8000u, 0u, 0u) == 0u &&
+               sr_hle_test_audio_wait_total_us() == 0u,
+           "Output2 NULL with no host queue returns 0 at once");
     audio_sim_end();
 }
 
@@ -85533,12 +85649,14 @@ static int hle_selftest_main(int argc, char **argv) {
     test_audio_src_release_refuses_while_queued();
     test_vaudio_release_waits_for_the_queued_sound();
     test_audio_output2_reserve_codes();
+    test_audio_output2_and_src_reserve_sample_counts();
     test_audio_output2_change_length();
     test_audio_resampler_quality_and_streaming();
     test_audio_src_matches_the_measured_contract();
     test_audio_output2_and_src_accept_volumes_to_0xfffff();
     test_vaudio_plays_through_the_src_slot();
     test_audio_drift_window_reports_the_pacing_value();
+    test_audio_output2_null_output_waits_for_the_queue();
     test_audio_host_hold_covers_a_device_pull();
     test_audio_host_hold_covers_a_late_wake();
     test_audio_src_48k_paces_against_the_host_queue();
