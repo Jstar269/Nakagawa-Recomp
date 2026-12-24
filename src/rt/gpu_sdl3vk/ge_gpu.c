@@ -10413,12 +10413,13 @@ static int strip_join(LineSeg *p, LineSeg *n) {
     return 1;
 }
 
+#define POLY_MAX 9                         /* a quad cut four times, and room for one more */
 /* Keep the part of the convex polygon (x, y)[0, n) where axis `k` is above `edge` (sign 1) or below it
  * (sign -1); returns its points. */
 static int poly_keep(float v[][2], int n, int k, float edge, float sign) {
-    float out[8][2];
+    float out[POLY_MAX][2];
     int m = 0;
-    for (int i = 0; i < n && m < 7; i++) {
+    for (int i = 0; i < n && m < POLY_MAX - 1; i++) {
         const float *a = v[i], *b = v[(i + 1) % n];
         const float da = (a[k] - edge) * sign, db = (b[k] - edge) * sign;
         if (da >= 0.0f) { out[m][0] = a[0]; out[m++][1] = a[1]; }
@@ -10432,24 +10433,26 @@ static int poly_keep(float v[][2], int n, int k, float edge, float sign) {
 }
 
 /* Take the squares the strip meets at its `end` out of it. Their edges lie between device pixels, so
- * the pieces need no shared points. The strip is cut along the edge that shortens it least, and what it
+ * the pieces need no shared points. The strip is cut along the edge that moves its corners least, and what it
  * loses beside the squares is queued as triangles: the caller has room for STRIP_CUT_VERTS. */
-#define STRIP_CUT_VERTS 24u
+#define STRIP_CUT_VERTS 39u               /* two pieces of at most six corners and one of seven */
+#define STRIP_REACH 2.0f                   /* a joint moves no corner farther than this past its end */
 static void strip_cut_at_cells(LineSeg *s, int end, const float cell[4]) {
     const float dir[2] = { s->dx, s->dy };
     float best[2][2] = { { 0.0f, 0.0f }, { 0.0f, 0.0f } }, quad[4][2], least = 1e9f;
     int axis = -1;
     for (int k = 0; k < 2; k++) {
         const float edge = cell[k + ((dir[k] > 0.0f) == (end == 0) ? 2 : 0)];   /* the side it leaves them by */
-        float c[2][2], most = -1e9f;
+        float c[2][2], most = 0.0f;
+        if (dir[k] == 0.0f) continue;
         for (int side = 0; side < 2; side++) {
             strip_square_corner(s, end, side, &c[side][0], &c[side][1]);
             const float along = (edge - c[side][k]) / dir[k];
             c[side][!k] += dir[!k] * along;
             c[side][k] = edge;
             const float inset = strip_inset(s, end, c[side][0], c[side][1]);
-            if (!strip_has_room(s, end, side, inset)) { most = 1e9f; break; }
-            most = fmaxf(most, inset);
+            if (!strip_has_room(s, end, side, inset) || inset < -STRIP_REACH) { most = 1e9f; break; }
+            most = fmaxf(most, fabsf(inset));
         }
         if (most < least) { least = most; axis = k; memcpy(best, c, sizeof best); }
     }
@@ -10457,12 +10460,17 @@ static void strip_cut_at_cells(LineSeg *s, int end, const float cell[4]) {
     static const uint8_t at[4] = { 0, 1, 2, 5 };                       /* corners A0, B0, B1, A1 */
     for (int i = 0; i < 4; i++) { quad[i][0] = s_vcpu[s->first + at[i]].x; quad[i][1] = s_vcpu[s->first + at[i]].y; }
     for (int side = 0; side < 2; side++) strip_corner(s, end, side, best[side][0], best[side][1]);
+    /* Short of the cut and not on the squares: past either of their sides, or level with them on the
+     * side away from the strip. */
+    const int other = !axis;
     const float before = (dir[axis] > 0.0f) == (end == 0) ? -1.0f : 1.0f;
-    for (int beyond = 0; beyond < 2; beyond++) {
-        float v[8][2];
+    const float away = cell[axis + (before < 0.0f ? 0 : 2)];
+    for (int piece = 0; piece < 3; piece++) {
+        float v[POLY_MAX][2];
         memcpy(v, quad, sizeof quad);
-        int n = poly_keep(v, 4, axis, best[0][axis], before);
-        n = poly_keep(v, n, !axis, cell[!axis + (beyond ? 2 : 0)], beyond ? 1.0f : -1.0f);
+        int n = poly_keep(v, 4, axis, piece == 2 ? away : best[0][axis], before);
+        if (piece != 1) n = poly_keep(v, n, other, cell[other + 2], piece == 0 ? 1.0f : -1.0f);
+        if (piece != 0) n = poly_keep(v, n, other, cell[other], piece == 1 ? -1.0f : 1.0f);
         for (int i = 1; i + 1 < n; i++) {
             const uint32_t t = s_nverts;
             for (int q = 0; q < 3; q++) put_vert(0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 1.0f, 0, 0, 0, 0);
@@ -10473,8 +10481,7 @@ static void strip_cut_at_cells(LineSeg *s, int end, const float cell[4]) {
     }
 }
 
-/* The guest pixels a strip can touch, joints included (they move a corner at most 1.5 pixels past
- * its end), for dst_batch_place: y * FB_W + x. */
+/* The guest pixels a strip can touch, joints included, for dst_batch_place: y * FB_W + x. */
 #define STRIP_PX_MAX (FB_W * 5u)
 static int strip_pixels(const LineSeg *s, uint32_t *at) {
     const float dx = (s->bx - s->ax) / s->len, dy = (s->by - s->ay) / s->len;
@@ -10482,7 +10489,7 @@ static int strip_pixels(const LineSeg *s, uint32_t *at) {
     const float d = ymajor ? dy : dx, slope = (ymajor ? dx : dy) / d, half = 0.5f / fabsf(d);
     const float a0 = ymajor ? s->ay : s->ax, a1 = ymajor ? s->by : s->bx, n0 = ymajor ? s->ax : s->ay;
     const int major_n = (int)(ymajor ? FB_H : FB_W), minor_n = (int)(ymajor ? FB_W : FB_H);
-    int p0 = (int)floorf(fminf(a0, a1) - 2.0f), p1 = (int)floorf(fmaxf(a0, a1) + 2.0f), n = 0;
+    int p0 = (int)floorf(fminf(a0, a1) - 0.5f - STRIP_REACH), p1 = (int)floorf(fmaxf(a0, a1) + 0.5f + STRIP_REACH), n = 0;
     if (p0 < 0) p0 = 0;
     if (p1 > major_n - 1) p1 = major_n - 1;
     for (int p = p0; p <= p1; p++) {

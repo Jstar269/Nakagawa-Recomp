@@ -7101,8 +7101,8 @@ static int dro_interlock_refused(void);
  *    horizontal and vertical ones are the squares they are without the part.
  *  - once: chains drawn by additive blending, so that a device pixel holds how many times it was drawn:
  *    a graph, gentle and tight curves in tiny steps, sharp corners, closed outlines, and chains that mix
- *    sloped, horizontal and vertical segments. No pixel is drawn twice, and none within 0.4 of a sloped
- *    segment is missing. On 5650 (blended in the shader) two chains that cross are drawn as on 8888.
+ *    sloped, horizontal and vertical segments, eight of them random. No pixel is drawn twice, none lies off
+ *    its chain, and none within 0.4 of a sloped segment is missing. On 5650 (blended in the shader) two chains that cross are drawn as on 8888.
  *  - values: colour, depth, fog and texel along a line, each device pixel against the value at its
  *    place, and the same across the line.
  *  - plotted: a one-pixel line keeps its square, unless a line of its own state goes on from it.
@@ -7255,7 +7255,7 @@ static int sml_check_fan(uint32_t *dev, uint32_t *off, int drawing) {
     return !bad;
 }
 
-enum { SML_CHAINS = 13, SML_CHAIN_MAX = 200 };
+enum { SML_CHAINS = 21, SML_CHAIN_MAX = 200 };
 
 /* Chain `c`'s points; returns how many. */
 static uint32_t sml_chain(int c, SmlPt *p) {
@@ -7277,6 +7277,26 @@ static uint32_t sml_chain(int c, SmlPt *p) {
         for (; n < k_fixed[c].n; n++) p[n] = k_fixed[c].p[n];
     } else if (c == 7) {                                       /* a graph */
         for (; n < 24u; n++) p[n] = (SmlPt){ 2.0f * (float)n, 24.0f + (float)(int)(wrap_hash(0x6EA9u + n) % 97u) / 16.0f };
+    } else if (c >= 13) {                                      /* any slope, level and upright ones often, left to right */
+        float x = 0.0f, y = 28.0f;
+        int upright = 0, level = 0;
+        while (n < 9u) {
+            const uint32_t h = wrap_hash(0x51A7u + (uint32_t)c * 64u + n);
+            const int was_upright = upright, was_level = level, kind = (int)(h % 4u);
+            float dy = (float)((h >> 16) % 321u) - 160.0f;     /* in sixteenths */
+            p[n++] = (SmlPt){ x, y };
+            if (kind == 1) dy = 0.0f;
+            if (kind == 2) dy = floorf(dy / 16.0f);            /* nearly level */
+            upright = kind == 3 && !was_upright && !was_level;
+            if (upright) dy = dy < 0.0f ? -80.0f : 80.0f;
+            /* No level line meets an upright one: both keep the PSP's pixels, and its own rule can draw the
+             * corner's twice. */
+            if (was_upright && dy == 0.0f) dy = 16.0f;
+            level = dy == 0.0f;
+            if (y + dy / 16.0f < 0.0f || y + dy / 16.0f > 56.0f) dy = -dy;
+            if (!upright) x += 4.0f + (float)((h >> 8) % 32u) / 16.0f;
+            y += dy / 16.0f;
+        }
     } else {                                                   /* circles and a spiral, from long steps to tiny ones */
         static const float k_radius[5] = { 22.0f, 20.0f, 4.0f, 18.0f, 20.0f };
         static const uint32_t k_steps[5] = { 12u, 60u, 40u, 160u, 90u };
@@ -7320,6 +7340,17 @@ static int sml_check_once(uint32_t *dev, uint32_t *other) {
             if (got > 0x404040u && bad++ < 8)
                 fprintf(stderr, "gpu coherence selftest [%s]: once: chain %d: device pixel (%u,%u) = %06x was drawn "
                         "more than once\n", name, c, X, Y, got);
+            if (got) {                                         /* no part of a joint strays off its chain */
+                int near_it = 0;
+                for (uint32_t i = 0; c < SML_CHAINS && !near_it && i + 1u < n[c]; i++) {
+                    const float dx = p[c][i + 1u].x - p[c][i].x, dy = p[c][i + 1u].y - p[c][i].y, d2 = dx * dx + dy * dy;
+                    const float t = d2 > 0.0f ? line_clamp01(((gx - p[c][i].x) * dx + (gy - p[c][i].y) * dy) / d2) : 0.0f;
+                    near_it = hypotf(gx - p[c][i].x - t * dx, gy - p[c][i].y - t * dy) < 1.42f;   /* a square's diagonal */
+                }
+                if (!near_it && bad++ < 8)
+                    fprintf(stderr, "gpu coherence selftest [%s]: once: chain %d: device pixel (%u,%u) lies off the chain\n",
+                            name, c, X, Y);
+            }
             if (got || gx >= 462.0f || c >= SML_CHAINS) continue;
             for (uint32_t i = 0; i + 1u < n[c]; i++) {
                 const SmlPt *a = &p[c][i], *b = &p[c][i + 1u];
