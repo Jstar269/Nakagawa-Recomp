@@ -1445,6 +1445,7 @@ int64_t ace_work_limit_present(AceWorkLimit *l, AceRate rate, int smooth, uint64
     if (cpu_ns > 0) l->cpu_ns = cpu_ns;
     l->pictures = pictures;
     l->work_ns += since;
+    l->picture_work_ns += since;
     int64_t work = l->work_ns;
     int due = new_picture;
     if (new_picture) {
@@ -1461,7 +1462,7 @@ int64_t ace_work_limit_present(AceWorkLimit *l, AceRate rate, int smooth, uint64
             l->seen = l->fitting = 0;
             l->means_it = 0;
         } else if (new_picture) {
-            work_limit_judge(l, work, now_ns);
+            work_limit_judge(l, l->picture_work_ns, now_ns);
         }
         if (want < l->ns) {
             l->ns = want;
@@ -1473,6 +1474,7 @@ int64_t ace_work_limit_present(AceWorkLimit *l, AceRate rate, int smooth, uint64
             l->means_it_ns = now_ns;
         }
     }
+    if (new_picture) l->picture_work_ns = 0;
     if (l->ns > shortest && now_ns - l->means_it_ns >= ACE_WORK_LIMIT_HOLD_NS) {
         l->ns = shortest;
         l->means_it = 0;

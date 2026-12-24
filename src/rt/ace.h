@@ -541,7 +541,8 @@ uint64_t ace_title_pictures(void);
  * second VBLANK and reads as 30 too, and with a longer limit nothing would tell the system that
  * it is late. So:
  *  - A longer limit needs ACE_WORK_LIMIT_PICTURES in a row at the class, most of them with less
- *    work than the 59.94 limit: such a game could have shown more pictures, and did not.
+ *    work than the 59.94 limit: such a game could have shown more pictures, and did not. All the
+ *    work since the picture before counts, however often the title set its buffer meanwhile.
  *  - It is dropped when that has not been seen again for ACE_WORK_LIMIT_HOLD_NS. With the longer
  *    limit the system may slow the thread until the pictures no longer fit; under the short one
  *    a game that means its rate then shows it again within a second or two, and one that has
@@ -556,7 +557,8 @@ uint64_t ace_title_pictures(void);
 typedef struct {
     int64_t ns;              /* the limit in force; 0 before the first present */
     int64_t cpu_ns;          /* the thread's processor time at the last present */
-    int64_t work_ns;         /* the work since the last new picture */
+    int64_t work_ns;         /* the work not reported yet */
+    int64_t picture_work_ns; /* all work since the last new picture, reported or not */
     uint64_t pictures;       /* ace_title_pictures at the last present, */
     uint64_t picture_ns;     /* and when it last changed */
     AceRate judged;          /* the class the pictures below came at */

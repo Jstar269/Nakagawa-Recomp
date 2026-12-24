@@ -1792,6 +1792,7 @@ typedef struct {
     int64_t cpu;
     double work_ms;
     unsigned changes, reports, late, presents, held_short;
+    int64_t reported;
 } WorkRun;
 
 static void work_present(WorkRun *r) {
@@ -1800,6 +1801,7 @@ static void work_present(WorkRun *r) {
     const int64_t work = ace_work_limit_present(&r->limit, ace_title_rate(), 0, ace_title_pictures(), r->ns, r->cpu);
     r->changes += before != 0 && r->limit.ns != before;
     r->reports += work > 0;
+    r->reported += work;
     r->late += work > r->limit.ns;
     r->presents++;
     r->held_short += r->limit.ns < 17000000;
@@ -1813,6 +1815,24 @@ static double work_run(WorkRun *r, uint32_t every, int again, uint32_t vblanks) 
         if (flip) {
             r->fb ^= 0x44000u;
             r->cpu += (int64_t)(r->work_ms * 1e6);
+        }
+        work_present(r);
+    }
+    return (double)r->limit.ns / 1e6;
+}
+
+/* A buffer set at every VBLANK, a new picture every `every` of them. The thread starts on a picture
+ * at the flip before it and works on it without a pause, or a part of it in each VBLANK. */
+static double work_each_vblank(WorkRun *r, uint32_t every, int in_parts, uint32_t vblanks) {
+    const int64_t picture = (int64_t)(r->work_ms * 1e6);
+    int64_t left = 0;
+    for (uint32_t i = 0; i < vblanks; i++, r->vc++, r->ns += 16683333u) {
+        const int64_t most = in_parts ? picture / (int64_t)every : 16683333, part = left < most ? left : most;
+        r->cpu += part;
+        left -= part;
+        if (i % every == 0) {
+            r->fb ^= 0x44000u;
+            left = picture;
         }
         work_present(r);
     }
@@ -1887,6 +1907,19 @@ static void cell_work_limit(void) {
                                                  1 + (int64_t)i * 4000000) > 0;
     CHECK(limit_near((double)r.limit.ns / 1e6, 16.68) && smooth_reports == 399u,
           "smooth motion at 30: %.2f ms, %u reports", (double)r.limit.ns / 1e6, smooth_reports);
+    /* The pictures judged at one class say nothing about the next. */
+    memset(&r.limit, 0, sizeof(r.limit));
+    for (uint32_t i = 0; i < 53u; i++) {
+        (void)ace_work_limit_present(&r.limit, i < 20u ? ACE_RATE_K2 : ACE_RATE_K3, 0, i + 1u, i * 33366667ull,
+                                     1 + (int64_t)i * 4000000);
+        CHECK(limit_near((double)r.limit.ns / 1e6, i < 52u ? 16.68 : 50.05), "picture %u of two classes: %.2f ms", i,
+              (double)r.limit.ns / 1e6);
+    }
+    /* A thread whose processor time cannot be read has shown nothing. */
+    r = work_start(0.0);
+    r.cpu = 0;
+    CHECK(limit_near(work_run(&r, 2, 1, 600), 16.68) && r.reports == 0u, "no processor time: %.2f ms, %u reports",
+          (double)r.limit.ns / 1e6, r.reports);
     /* With Ace on the rate is its detector's, which sees one buffer drawn anew. */
     (void)ace_init_spec(k_good, NULL);
     for (uint32_t vc = 1; vc <= 400; vc++) {
@@ -1912,6 +1945,30 @@ static void cell_work_limit_slow_game(void) {
               "a 60 FPS game with %.0f ms a picture: limit %.2f ms, %u changes, %u of %u reports late", slow[i].ms,
               (double)r.limit.ns / 1e6, r.changes, r.late, r.reports);
     }
+    /* The same when the game sets its buffer at every VBLANK: a picture is judged by all of its
+     * work, also when it takes longer than two of the short limits. */
+    static const struct { double ms; uint32_t every; AceRate rate; } each[] = {
+        {20.0, 2, ACE_RATE_K2}, {36.0, 3, ACE_RATE_K3}, {52.0, 4, ACE_RATE_K4}};
+    for (size_t i = 0; i < 2u * sizeof(each) / sizeof(each[0]); i++) {
+        const size_t c = i / 2u;
+        WorkRun s = work_start(each[c].ms);
+        (void)work_each_vblank(&s, each[c].every, (int)(i % 2u), 7200);
+        CHECK(ace_title_rate() == each[c].rate, "%.0f ms, set at every VBLANK, reads %s", each[c].ms,
+              ace_rate_name(ace_title_rate()));
+        CHECK(s.changes == 0u && limit_near((double)s.limit.ns / 1e6, 16.68),
+              "%.0f ms a picture %s, set at every VBLANK: limit %.2f ms, %u changes", each[c].ms,
+              i % 2u ? "in parts" : "at a stretch", (double)s.limit.ns / 1e6, s.changes);
+    }
+    /* A 30 FPS game that does so has its longer limit, and one report a picture with all its work. */
+    WorkRun parts = work_start(12.0);
+    CHECK(limit_near(work_each_vblank(&parts, 2, 1, 600), 33.37), "6 and 6 ms a picture: %.2f ms",
+          (double)parts.limit.ns / 1e6);
+    /* The first of these 100 flips ends a picture of which only the second part ran. */
+    parts.reports = 0;
+    parts.reported = 0;
+    (void)work_each_vblank(&parts, 2, 1, 200);
+    CHECK(parts.reports == 100u && parts.reported == 6000000ll + 99 * 12000000ll, "100 pictures of 6 and 6 ms: %u reports, %.1f ms",
+          parts.reports, (double)parts.reported / 1e6);
     /* A 30 FPS scene first, then 60 FPS play on a thread that has been slowed: it never reaches
      * 60, and still has its short limit back within about half a minute, for good. */
     WorkRun r = work_start(10.0);
@@ -1958,7 +2015,8 @@ static void cell_work_limit_still(void) {
     CHECK(r.reports >= 115u, "a still picture gave %u reports in 120 presents", r.reports);
     work_still(&r, 1800, 5.0);
     CHECK(limit_near((double)r.limit.ns / 1e6, 16.68), "one picture for half a minute: %.2f ms", (double)r.limit.ns / 1e6);
-    CHECK(limit_near(work_run(&r, 2, 1, 130), 33.37), "and the game goes on: %.2f ms", (double)r.limit.ns / 1e6);
+    CHECK(limit_near(work_run(&r, 2, 1, 4), 16.68), "the game goes on, not yet judged: %.2f ms", (double)r.limit.ns / 1e6);
+    CHECK(limit_near(work_run(&r, 2, 1, 126), 33.37), "and the game goes on: %.2f ms", (double)r.limit.ns / 1e6);
 }
 
 static void cell_detector(void) {
