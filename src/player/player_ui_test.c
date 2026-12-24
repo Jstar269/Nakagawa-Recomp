@@ -3338,7 +3338,13 @@ static bool player_update_test_open(void *context, const char *url, const char *
     /* A busy machine: each download request (not the release list) answers only
        after NK_UI_TEST_UPDATE_REQUEST_DELAY_MS, so a script that waits a fixed
        time instead of for the update phase presses on before the step ends. */
-    if (strcmp(url, NK_UPDATE_RELEASES_URL) != 0) {
+    if (strcmp(url, NK_UPDATE_RELEASES_URL) == 0) {
+        /* A check GitHub answers late (#5839). */
+        uint64_t check_ms = 0;
+        const char *check_text = getenv("NK_UI_TEST_UPDATE_CHECK_DELAY_MS");
+        if (check_text && player_ui_test_parse_positive_u64(check_text, &check_ms) &&
+            check_ms <= 60000u) SDL_Delay((Uint32)check_ms);
+    } else {
         const char *delay_text = getenv("NK_UI_TEST_UPDATE_REQUEST_DELAY_MS");
         uint64_t delay_ms = 0;
         if (delay_text && player_ui_test_parse_positive_u64(delay_text, &delay_ms) &&

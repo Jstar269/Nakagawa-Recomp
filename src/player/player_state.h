@@ -551,6 +551,9 @@ typedef struct {
     /* The server the player chose TURN ON for on the consent card. Online play is on only
        while it names online_play_server: a server the card did not name never connects. */
     char online_play_consent[NK_ADHOC_SERVER_MAX_LEN + 1u];
+    /* TURN ON was chosen on a card that also said a game's start asks GitHub for a newer
+       version (#5839). False for a yes from before that sentence: the card shows once more. */
+    bool online_play_update_check;
     /* Added to the game's ports on the wire (0-65535, default NK_RELAY_PORT_OFFSET).
        Players who want to play together need the same value. */
     uint32_t online_play_port_offset;
@@ -639,6 +642,11 @@ typedef struct {
     PlayerUpdatePhase phase;
     PlayerUpdatePhase failed_step;   /* CHECKING, DOWNLOADING or INSTALLING */
     bool from_start;                 /* the check at start: a failure stays quiet */
+    bool from_launch;                /* a game started with Online play on (#5839): quiet too, and
+                                        until it answers the page's last result stands */
+    bool asked;                      /* a check ran since Nakagawa started, at asked_ms */
+    uint64_t asked_ms;
+    uint64_t answered_ms;            /* when the last check ended, by its own thread's clock */
     bool notice;                     /* the library says a newer version is out */
     bool can_verify;                 /* this build has an update-signing key to check with */
     NkUpdateCheckResult check;
@@ -651,6 +659,28 @@ typedef struct {
     char refused_tag[sizeof(((NkUpdateRelease *)0)->tag)];
     NkUpdateError error;
 } PlayerUpdateState;
+
+/* Starting a game with Online play on (#5839): everyone in a room needs the same version, so the
+   event loop first looks whether a newer one is out. It keeps request_launch waiting meanwhile,
+   so the launch's one-time choices stay with it, and any end of the request ends this too. */
+typedef enum {
+    PLAYER_ONLINE_START_NONE = 0,
+    PLAYER_ONLINE_START_CARD,        /* the Online play card, for a yes from before it said this */
+    PLAYER_ONLINE_START_CHECKING,    /* waiting for the check, never past the limit */
+    PLAYER_ONLINE_START_ASKING,      /* "Nakagawa 0.1.2 is out": Update or Play anyway */
+    PLAYER_ONLINE_START_CLEARED      /* answered: the game starts */
+} PlayerOnlineStartPhase;
+
+typedef struct {
+    PlayerOnlineStartPhase phase;
+    uint64_t since_ms;               /* when this launch began to wait for the check */
+    char played_tag[sizeof(((NkUpdateRelease *)0)->tag)]; /* Play anyway's release, until restart */
+} PlayerOnlineStart;
+
+/* The game is held for less than two seconds: the event loop looks every 50 ms. */
+#define PLAYER_ONLINE_START_LIMIT_MS 1900u
+/* A launch asks GitHub only when no check of any kind ran in the last hour. */
+#define PLAYER_ONLINE_START_AGAIN_MS (60u * 60u * 1000u)
 
 /* Whether the release the Updates page shows is the refused one: the page then offers no
    release page and no address, while Download and Check again stay. */
@@ -1507,6 +1537,8 @@ struct PlayerApp {
        like launch_without_pack. Without it no launch installs a build from the inbox. */
     char launch_add_build[PLAYER_DISC_ID_KEY_LEN];
     PlayerAddBuildAsk add_build_ask;
+    PlayerOnlineStart online_start;
+    bool update_check_available;   /* this build has a transport for it (main.c, at start) */
     /* "Start without these saves" (#2744), armed by the SAVES_NOT_MOVED card with its
        request_launch and taken by that launch alone, like launch_without_pack: the game's key
        and the old folders the user chose to leave out of the first move, one per line. */
@@ -3175,6 +3207,27 @@ void player_launch_work_release(PlayerLaunchWork *work);
 void player_app_request_launch(PlayerApp *app, int game_index);
 /* Take a queued launch index, or discard the request and its choices if it cannot start. */
 int player_app_take_launch_request(PlayerApp *app, bool launch_job_outstanding);
+/* What the event loop does with request_launch now (#5839), before it takes the request. */
+typedef enum {
+    PLAYER_ONLINE_START_GO = 0,      /* take the request */
+    PLAYER_ONLINE_START_WAIT,        /* leave it: a check runs or a question is open */
+    PLAYER_ONLINE_START_ASK_GITHUB   /* start one check for this launch, and leave it */
+} PlayerOnlineStartStep;
+/* With Online play off, no transport or no request, always GO. A yes from before the card named
+   this check opens the card first, and nothing is asked until TURN ON. */
+PlayerOnlineStartStep player_app_online_start_step(PlayerApp *app, uint64_t now_ms);
+/* The launch waits for the check: its game shows as starting, and Back cancels it. */
+bool player_app_online_start_waiting(const PlayerApp *app);
+bool player_app_online_update_asked(const PlayerApp *app);
+typedef enum {
+    PLAYER_ONLINE_UPDATE_CANCEL = 0, /* the game doesn't start */
+    PLAYER_ONLINE_UPDATE_UPDATE,     /* nor here: Settings > Updates opens, or the release page */
+    PLAYER_ONLINE_UPDATE_PLAY        /* it starts, and this release isn't offered again */
+} PlayerOnlineUpdateAnswer;
+/* True when the caller must open the release page: Update, where this copy can't update itself
+   (`updates_itself` false). */
+bool player_app_online_update_answer(PlayerApp *app, PlayerOnlineUpdateAnswer answer,
+                                     bool updates_itself);
 /* End the request and clear both of its one-launch choices. */
 void player_app_discard_launch_request(PlayerApp *app);
 
@@ -3993,6 +4046,9 @@ bool player_app_online_play_turn_on(PlayerApp *app);
 void player_app_online_play_not_now(PlayerApp *app);
 /* Port offset (advanced): decimal digits only, 0 to 65535. Applies from the next game. */
 bool player_app_set_online_play_port_offset(PlayerApp *app, const char *text);
+/* Back on the card. Like NOT NOW, except on the card a launch opened: there NOT NOW turns Online
+   play off and starts the game, and Back only cancels the launch. */
+void player_app_online_play_card_back(PlayerApp *app);
 /* Whether the settings let a game launched now connect: on, with consent for the server. */
 bool player_app_online_play_consented(const PlayerSettings *settings);
 /* Local play (#4085, Experimental): a home network's devices play together, one hosting the

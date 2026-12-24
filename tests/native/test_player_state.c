@@ -25975,6 +25975,201 @@ static void test_texture_pack_path_rules(void) {
  * line as texpack=on with its folder in NkRuntimeConfig.texpack_dir, refused whole when it does not
  * read (on choosing and again at launch), and off for Authentic, a title without a pack, the part
  * off and the acceptance checkpoint. */
+/* What main.c's update job hands back: a release, or none (a broken answer), at `at_ms`. */
+static void online_start_answer(PlayerApp *app, const char *tag, bool newer, uint64_t at_ms) {
+    app->update.phase = tag == NULL ? PLAYER_UPDATE_IDLE
+                      : newer ? PLAYER_UPDATE_AVAILABLE : PLAYER_UPDATE_CURRENT;
+    app->update.answered_ms = at_ms;
+    if (tag == NULL) return;
+    snprintf(app->update.check.newest.tag, sizeof(app->update.check.newest.tag), "%s", tag);
+    app->update.check.newer = newer;
+}
+
+/* A launch as Play asks for it, up to the check the event loop starts for it. */
+static void online_start_ask(PlayerApp *app, uint64_t now_ms) {
+    player_app_request_launch(app, 0);
+    assert(player_app_online_start_step(app, now_ms) == PLAYER_ONLINE_START_ASK_GITHUB);
+    app->update.phase = PLAYER_UPDATE_CHECKING;
+    app->update.asked = true;
+    app->update.asked_ms = now_ms;
+    assert(player_app_online_start_waiting(app) && app->request_launch);
+    assert(player_app_online_start_step(app, now_ms + 1u) == PLAYER_ONLINE_START_WAIT);
+}
+
+/* #5839: a game started with Online play on waits for one version check, less than two seconds,
+   and asks when a newer version is out. No thread and no network here: the clock is passed in. */
+static void test_online_start_update_check(void) {
+    const uint64_t hour = PLAYER_ONLINE_START_AGAIN_MS;
+    uint64_t now = 5000u;
+    PlayerApp *app = calloc(1u, sizeof(*app));
+    NkGameEntry entry = {0};
+    assert(app && PLAYER_ONLINE_START_LIMIT_MS < 2000u);
+    player_app_init(app);
+    app->settings_path[0] = '\0';
+    snprintf(entry.disc_id, sizeof(entry.disc_id), "%s", "TEST95839");
+    snprintf(entry.iso_path, sizeof(entry.iso_path), "%s", "synthetic.iso");
+    nk_library_init(&app->library);
+    assert(nk_library_add_or_update(&app->library, &entry) == NK_OK);
+    player_app_sync_library(app);
+    assert(app->game_count == 1);
+    app->active_view = VIEW_LIBRARY;
+    app->update_check_available = true;
+
+    /* Online play off, or Local play on: nothing is asked. */
+    player_app_request_launch(app, 0);
+    assert(player_app_online_start_step(app, now) == PLAYER_ONLINE_START_GO);
+    snprintf(app->settings.local_play_address, sizeof(app->settings.local_play_address), "192.168.1.20");
+    snprintf(app->settings.local_play_consent, sizeof(app->settings.local_play_consent), "192.168.1.20");
+    app->settings.local_play = true;
+    assert(player_app_online_start_step(app, now) == PLAYER_ONLINE_START_GO);
+    app->settings.local_play = false;
+    assert(player_app_take_launch_request(app, false) == 0);
+
+    /* A yes from before the card named the check: the card opens and keeps the launch. */
+    app->settings.online_play = true;
+    snprintf(app->settings.online_play_server, sizeof(app->settings.online_play_server), "socom.cc");
+    snprintf(app->settings.online_play_consent, sizeof(app->settings.online_play_consent), "socom.cc");
+    player_app_request_launch(app, 0);
+    assert(player_app_online_start_step(app, now) == PLAYER_ONLINE_START_WAIT);
+    assert(app->active_view == VIEW_ONLINE_PLAY_CARD && app->request_launch);
+    assert(strcmp(app->online_play_card_server, "socom.cc") == 0);
+    assert(player_app_online_start_step(app, now + hour) == PLAYER_ONLINE_START_WAIT);
+    /* Back: no launch, and Online play as it was. Any other page ends it too. */
+    player_app_online_play_card_back(app);
+    assert(app->active_view == VIEW_LIBRARY && !app->request_launch && app->settings.online_play &&
+           !app->settings.online_play_update_check);
+    player_app_request_launch(app, 0);
+    assert(player_app_online_start_step(app, now) == PLAYER_ONLINE_START_WAIT);
+    player_app_set_view(app, VIEW_ONLINE_PLAY_SERVERS);
+    assert(!app->request_launch && app->online_start.phase == PLAYER_ONLINE_START_NONE);
+    player_app_set_view(app, VIEW_LIBRARY);
+    /* NOT NOW: the game starts with Online play off, and nothing was asked. */
+    player_app_request_launch(app, 0);
+    assert(player_app_online_start_step(app, now) == PLAYER_ONLINE_START_WAIT);
+    player_app_online_play_not_now(app);
+    assert(app->active_view == VIEW_LIBRARY && app->request_launch && !app->settings.online_play);
+    assert(player_app_online_start_step(app, now) == PLAYER_ONLINE_START_GO);
+    assert(player_app_take_launch_request(app, false) == 0 && !app->update.asked);
+    /* TURN ON: the launch goes on, with its one-launch choices, to the check. */
+    app->settings.online_play = true;
+    snprintf(app->settings.online_play_consent, sizeof(app->settings.online_play_consent), "socom.cc");
+    player_app_request_launch(app, 0);
+    snprintf(app->launch_without_pack, sizeof(app->launch_without_pack), "TEST95839");
+    assert(player_app_online_start_step(app, now) == PLAYER_ONLINE_START_WAIT);
+    assert(player_app_online_play_turn_on(app) && app->settings.online_play_update_check);
+    assert(app->active_view == VIEW_LIBRARY && app->request_launch && app->launch_without_pack[0]);
+    assert(player_app_online_start_step(app, now) == PLAYER_ONLINE_START_ASK_GITHUB);
+    player_app_discard_launch_request(app);
+
+    /* The same version, an older one and a broken answer start the game, and within the hour the
+       next launch asks nothing. */
+    for (int kind = 0; kind < 3; ++kind) {
+        now += hour;
+        online_start_ask(app, now);
+        online_start_answer(app, kind == 2 ? NULL : "v0.1.0", false, now + 100u);
+        assert(player_app_online_start_step(app, now + 120u) == PLAYER_ONLINE_START_GO);
+        assert(player_app_take_launch_request(app, false) == 0);
+        player_app_request_launch(app, 0);
+        assert(player_app_online_start_step(app, now + hour - 1u) == PLAYER_ONLINE_START_GO);
+        assert(player_app_take_launch_request(app, false) == 0);
+    }
+
+    /* No answer in time: the game starts at the limit. The answer that comes later is there for
+       the next launch, with no second request. */
+    now += hour;
+    online_start_ask(app, now);
+    assert(player_app_online_start_step(app, now + PLAYER_ONLINE_START_LIMIT_MS - 1u) ==
+           PLAYER_ONLINE_START_WAIT);
+    assert(player_app_online_start_step(app, now + PLAYER_ONLINE_START_LIMIT_MS) ==
+           PLAYER_ONLINE_START_GO);
+    assert(player_app_take_launch_request(app, false) == 0);
+    online_start_answer(app, "v0.1.2", true, now + 9000u);
+    player_app_request_launch(app, 0);
+    assert(player_app_online_start_step(app, now + 10000u) == PLAYER_ONLINE_START_WAIT);
+    assert(player_app_online_update_asked(app) && !player_app_online_start_waiting(app));
+    /* Cancel: no launch, and the version is offered again. */
+    assert(!player_app_online_update_answer(app, PLAYER_ONLINE_UPDATE_CANCEL, true));
+    assert(!app->request_launch && app->active_view == VIEW_LIBRARY);
+    /* Update: Settings > Updates, or the release page (the caller's) where this copy can't. */
+    player_app_request_launch(app, 0);
+    assert(player_app_online_start_step(app, now) == PLAYER_ONLINE_START_WAIT);
+    assert(player_app_online_update_answer(app, PLAYER_ONLINE_UPDATE_UPDATE, false));
+    assert(!app->request_launch && app->active_view == VIEW_LIBRARY);
+    player_app_request_launch(app, 0);
+    assert(player_app_online_start_step(app, now) == PLAYER_ONLINE_START_WAIT);
+    assert(!player_app_online_update_answer(app, PLAYER_ONLINE_UPDATE_UPDATE, true));
+    assert(!app->request_launch && app->active_view == VIEW_UPDATES);
+    /* Another page over the question ends the launch. */
+    player_app_set_view(app, VIEW_LIBRARY);
+    player_app_request_launch(app, 0);
+    assert(player_app_online_start_step(app, now) == PLAYER_ONLINE_START_WAIT);
+    player_app_set_view(app, VIEW_SETTINGS);
+    assert(!app->request_launch && !player_app_online_update_asked(app));
+    player_app_set_view(app, VIEW_LIBRARY);
+    /* So does a view that is set without that call: over the question, and over the card. */
+    for (int card = 0; card < 2; ++card) {
+        app->settings.online_play_update_check = card == 0;
+        player_app_request_launch(app, 0);
+        assert(player_app_online_start_step(app, now) == PLAYER_ONLINE_START_WAIT);
+        app->active_view = card == 0 ? VIEW_DEVELOPER_LOG : VIEW_LIBRARY;
+        assert(app->request_launch);
+        assert(player_app_online_start_step(app, now) == PLAYER_ONLINE_START_WAIT);
+        assert(!app->request_launch && app->online_start.phase == PLAYER_ONLINE_START_NONE);
+        app->active_view = VIEW_LIBRARY;
+    }
+    app->settings.online_play_update_check = true;
+    /* A release whose files were refused is not offered. */
+    snprintf(app->update.refused_tag, sizeof(app->update.refused_tag), "v0.1.2");
+    player_app_request_launch(app, 0);
+    assert(player_app_online_start_step(app, now + 10u) == PLAYER_ONLINE_START_GO);
+    app->update.refused_tag[0] = '\0';
+    /* Play anyway: it starts, and that version isn't offered again; a newer one is. */
+    player_app_request_launch(app, 0);
+    assert(player_app_online_start_step(app, now) == PLAYER_ONLINE_START_WAIT);
+    assert(!player_app_online_update_answer(app, PLAYER_ONLINE_UPDATE_PLAY, true));
+    assert(player_app_online_start_step(app, now) == PLAYER_ONLINE_START_GO);
+    assert(player_app_take_launch_request(app, false) == 0);
+    player_app_request_launch(app, 0);
+    assert(player_app_online_start_step(app, now + 10u) == PLAYER_ONLINE_START_GO);
+    now += hour;
+    online_start_ask(app, now);
+    /* The limit is on the check's own clock: an answer in time counts though a slow frame
+       brings the launcher back late, and one after the limit does not. */
+    online_start_answer(app, "v0.1.3", true, now + 1000u);
+    assert(player_app_online_start_step(app, now + 60000u) == PLAYER_ONLINE_START_WAIT);
+    assert(player_app_online_update_asked(app));
+    player_app_discard_launch_request(app);
+    online_start_answer(app, "v0.1.0", false, now);
+    now += hour;
+    online_start_ask(app, now);
+    online_start_answer(app, "v0.1.4", true, now + PLAYER_ONLINE_START_LIMIT_MS + 1u);
+    assert(player_app_online_start_step(app, now + 60000u) == PLAYER_ONLINE_START_GO);
+    player_app_discard_launch_request(app);
+
+    /* A check already under way is waited for, not repeated; a finished download is kept. */
+    online_start_answer(app, "v0.1.0", false, now);
+    now += hour;
+    app->update.phase = PLAYER_UPDATE_CHECKING;
+    player_app_request_launch(app, 0);
+    assert(player_app_online_start_step(app, now) == PLAYER_ONLINE_START_WAIT);
+    assert(player_app_online_start_waiting(app));
+    player_app_discard_launch_request(app);
+    app->update.phase = PLAYER_UPDATE_DOWNLOADED;
+    player_app_request_launch(app, 0);
+    assert(player_app_online_start_step(app, now) == PLAYER_ONLINE_START_GO);
+    player_app_discard_launch_request(app);
+    app->update.phase = PLAYER_UPDATE_IDLE;
+    /* A build that can't ask never holds a game, and its card's yes is none to the check. */
+    app->update_check_available = false;
+    player_app_request_launch(app, 0);
+    assert(player_app_online_start_step(app, now) == PLAYER_ONLINE_START_GO);
+    player_app_discard_launch_request(app);
+    assert(player_app_open_online_play_card(app, "socom.cc") && player_app_online_play_turn_on(app));
+    assert(app->settings.online_play && !app->settings.online_play_update_check);
+    free(app);
+    printf("[PLAYER_STATE_TEST] an online game's version check, its card and its question PASS\n");
+}
+
 static void test_play_mode_texpack_settings(void) {
     char sep = nk_platform_path_separator();
     char cache_root[512], root[700], path[800], good[800], bad[800], file[900];
@@ -33480,6 +33675,7 @@ int main(int argc, char **argv) {
     test_play_mode_line_parses_in_runtime();
     test_play_mode_line_room();
     test_play_mode_upscale_settings();
+    test_online_start_update_check();
     test_play_mode_texpack_settings();
     test_texture_pack_path_rules();
     test_play_mode_texscale_settings();
@@ -38242,6 +38438,9 @@ int main(int argc, char **argv) {
         assert(strcmp(s_app2->settings.online_play_server, "127.0.0.1:27312,27313") == 0);
         assert(strcmp(s_app2->settings.online_play_consent, "127.0.0.1:27312,27313") == 0);
         assert(player_app_online_play_consented(&s_app2->settings));
+        /* The yes to the version check (#5839) is kept with it, and only where the card named it. */
+        assert(!s_app2->settings.online_play_update_check);
+        s_app2->settings.online_play_update_check = true;
         /* While on, NOT NOW on a card for another server changes nothing. */
         assert(player_app_open_online_play_card(s_app2, "relay.arenaanywhere.site"));
         player_app_online_play_not_now(s_app2);
@@ -38267,8 +38466,19 @@ int main(int argc, char **argv) {
         assert(strcmp(s_app2->settings.online_play_server, "127.0.0.1:27312,27313") == 0);
         assert(strcmp(s_app2->settings.online_play_consent, "127.0.0.1:27312,27313") == 0);
         assert(s_app2->settings.online_play_port_offset == 12345u);
+        assert(s_app2->settings.online_play_update_check);
         assert(s_app2->settings.network_mode == NK_NETWORK_MODE_OFFLINE);
         /* Turning it off forgets the answer: on again needs the card again. */
+        s_app2->settings_path[0] = '\0';
+        player_app_set_online_play(s_app2, false);
+        assert(!s_app2->settings.online_play_update_check);
+        /* Online play from a file without it stays on: only the check's yes is missing. */
+        write_text_file(test_settings_path,
+                        "{\"schema_version\": 2, \"online_play\": true, "
+                        "\"online_play_server\": \"socom.cc\", \"online_play_consent\": \"socom.cc\"}");
+        player_app_init(s_app2);
+        assert(player_app_load_settings(s_app2, test_settings_path) == NK_OK);
+        assert(s_app2->settings.online_play && !s_app2->settings.online_play_update_check);
         s_app2->settings_path[0] = '\0';
         player_app_set_online_play(s_app2, false);
         assert(!s_app2->settings.online_play && s_app2->settings.online_play_consent[0] == '\0');
