@@ -541,6 +541,7 @@ static AceStepStats s_step_stats;
 static uint32_t s_step_trouble;    /* late or without an in-between since the last new frame */
 static uint64_t s_step_shown;      /* real frames that reached the screen */
 static uint64_t s_step_lost;       /* and those that never did, as last counted */
+static int s_step_unseen;          /* the window showed nothing at the newest flip's present */
 static int s_step_notice;          /* 1: the player is to be told, 2: they were */
 static uint64_t s_first_flip_ns, s_step_aside_from;
 /* The first steps down, for the report: when, why, what was left and the pause before a try. */
@@ -578,6 +579,7 @@ static void observation_reset(void) {
     memset(&s_step_stats, 0, sizeof(s_step_stats));
     s_step_trouble = 0;
     s_step_shown = s_step_lost = 0;
+    s_step_unseen = 0;
     s_step_notice = 0;
     s_first_flip_ns = s_step_aside_from = 0;
     s_step_events = 0;
@@ -1365,7 +1367,7 @@ static int step_flip(int new_frame, int hold, uint64_t now_ns) {
         if (lost > s_step_lost) trouble += (uint32_t)(lost - s_step_lost);
         s_step_lost = lost;
         s_step_trouble = 0;
-        if (!hold || !s_display_host_paced) {
+        if (!hold || !s_display_host_paced || s_step_unseen) {
             ace_step_break(&s_step);
         } else {
             const uint32_t before = s_step.now;
@@ -1854,23 +1856,33 @@ AceMatchShow ace_match_present(AceMatch *m) {
         return s;
     }
     const double due = (double)(m->shown + 1u);   /* the next real frame to show */
+    /* Halfway to `due`, give or take a rounding error, is an in-between still: `due` is shown a refresh
+     * later, half a step past it. Shown at once, it would leave the refresh after it halfway to a
+     * frame that has not arrived. */
+    const double tie = m->step * 1e-6, near_due = due - half + tie;
     double x = m->x + m->step;
-    if (m->newest > m->shown && x > due + half) x = due;   /* a longer step after a change of rate */
-    if (x > newest + half) {             /* the next frame is not here: asked again at the next refresh */
+    if (m->shown && x <= (double)m->shown + half + tie) {   /* the first frame stays until x is past it */
+        m->tick = m->every - 1u;
+        m->x = x;
+        return s;
+    }
+    if (m->newest == m->shown) {         /* the next frame is not here: asked again at the next refresh */
         if (m->newest) m->late++;
         return s;
     }
+    if (x > due + half + tie) x = due;   /* a longer step after a change of rate */
     if (newest - x >= 2.0) {             /* far behind: more frames came than can be kept */
         m->tick = m->every - 1u;
         return match_real(m, m->newest, newest);
     }
-    if ((m->skip || newest - x > 1.0 + half) && x < due - half) {
+    if ((m->skip || newest - x > 1.0 + half) && x < near_due) {
         x += m->step;
         m->skip = 0;
         m->skipped++;
     }
     m->tick = m->every - 1u;
-    if (x >= due - half) return match_real(m, m->shown + 1u, x);
+    /* The first frame has none before it to make an in-between of, so it is shown at once. */
+    if (x >= near_due || !m->shown) return match_real(m, m->shown + 1u, x);
     m->x = x;
     s.kind = ACE_MATCH_BETWEEN;
     s.frame = m->shown + 1u;
@@ -1882,6 +1894,10 @@ void ace_smooth_note_dropped(void) {
     if (!g_ace_on) return;
     s_step_stats.dropped++;
     s_step_trouble++;
+}
+
+void ace_smooth_note_unseen(int unseen) {
+    if (g_ace_on) s_step_unseen = unseen;
 }
 
 void ace_smooth_note_cost(uint64_t gpu_ns) {

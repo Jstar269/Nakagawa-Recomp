@@ -1184,11 +1184,12 @@ refused (`ACE_HAS_SMOOTH_MATCH` is 0). The first stage is two pure rules in `src
 with a fake clock.
 
 - *Which picture each refresh shows* (`AceMatch`). For any refresh rate it names a real frame, or a pair of real frames
-  and a position between them. Each real frame has one refresh of its own, in the game's order, and the positions between
-  never repeat or run backward. A display within 1% of a multiple of the game's rate counts as that multiple: such a
-  display is a little too fast or too slow, so now and then a refresh has no new picture, or an in-between is left out. A
-  late frame leaves the real frame before it on the screen. A title that holds no steady rate gets its real frames as
-  they come. The tests cover 30 and 60 FPS on 59.94, 60, 90, 120, 144, 165, 240 and 360 Hz.
+  that have both arrived and a position between them. Each real frame has one refresh of its own, in the game's order,
+  and the positions between never repeat or run backward. A display within 1% of a multiple of the game's rate counts as
+  that multiple: such a display is a little too fast or too slow, so now and then a refresh has no new picture, or an
+  in-between is left out. A late frame leaves the real frame before it on the screen. A title that holds no steady
+  rate gets its real frames as they come. The tests cover 30 and 60 FPS on 59.94, 60, 90, 120, 144, 165, 240 and 360
+  Hz.
 - *Fewer in-betweens on a slow device.* The rule that steps aside (section 10.6) halves the number between two real
   frames at each step, 11, 5, 2, 1, then none, and goes back up the same way.
 
@@ -1309,6 +1310,9 @@ below). The code is `src/rt/gpu_sdl3vk/ace_smooth.c`, its shaders and the pure p
   in-betweens took the graphics chip more than 8.3 ms each on average: half of a refresh, since the game's own drawing
   needs the rest. Three such slices of the newest four, for the same reason, and no in-betweens are made. So a steady
   shortage is answered in about a second, and one hitch of up to a quarter second never is.
+  - A window that can show nothing (minimized, without a surface, or the app in the background;
+    `sdl3vk_present_unseen`) says nothing about the device. Its frames are not judged, the slices before it are
+    dropped, and no try is made until it shows again.
   - While aside, each frame is shown at its flip and the pass copies nothing, as with the feature off. A frame held or
     owed at that moment is still shown first. On a display that takes no present but the flips', each flip then goes on
     showing the frame before its own.

@@ -266,6 +266,9 @@ static int      s_surface_proven = 1;
  * held-back count when it began. */
 static int      s_surface_withheld = 0;
 static uint64_t s_withheld_from = 0;
+/* The newest game-frame present found the window without a surface or without pixels
+ * (sdl3vk_present_unseen). */
+static int      s_present_unseen = 0;
 
 /* Fence-status seam for the same selftest: it stands in a frame slot whose submission is still
  * pending. NULL in production, like s_acquire_fn below. */
@@ -936,7 +939,7 @@ static int create_swapchain(void) {
     if (s_swap_extent_zero_fault) { s_swap_extent_zero_fault = 0; ext.width = ext.height = 0; }
     /* Minimized: the old swapchain is kept, so nothing waits for its frames or the queue. A
      * present to a minimized window comes back here every frame. */
-    if (ext.width == 0 || ext.height == 0) return 0;
+    if (ext.width == 0 || ext.height == 0) { s_present_unseen = 1; return 0; }
     if (s_swap && !wait_swapchain_unused()) return 0;
 
     /* The images are drawn by transfers (the frame blit, the clear, the HUD and pause-overlay
@@ -4720,6 +4723,7 @@ static int present_common(VkImage src, int srcw, int srch, const uint32_t *uploa
     static OskHitMap ace_keyboard;
     const int movie = s_present_movie;   /* for this present only, whatever happens to it */
     s_present_movie = 0;
+    s_present_unseen = 0;
     if (s_renderer_terminal) {
         if (s_ui_done) s_ui_done(0, 1);
         sr_capture_fail("renderer is terminal");
@@ -4751,6 +4755,7 @@ static int present_common(VkImage src, int srcw, int srch, const uint32_t *uploa
                         : "the window has no pixels now (minimized)");
             }
             s_present_busy_surface++;
+            s_present_unseen = 1;
             goto display_busy;
         }
         if (s_surface_withheld) {
@@ -5409,6 +5414,10 @@ int sdl3vk_window_minimized(void) {
     if (s_window_minimized_fault) return 1;
 #endif
     return s_app_background || (s_win && (SDL_GetWindowFlags(s_win) & SDL_WINDOW_MINIMIZED) != 0);
+}
+
+int sdl3vk_present_unseen(void) {
+    return s_present_unseen || sdl3vk_window_minimized();
 }
 
 int sdl3vk_fullscreen(void) {
@@ -6554,6 +6563,7 @@ static void shutdown_on_this_stack(void *unused) {
 #endif
     s_surface_withheld = 0;
     s_withheld_from = 0;
+    s_present_unseen = 0;
     s_swap_surface_lost_fault = SWAP_LOST_NONE;
     s_surface_gen = 0;
     android_requests_reset();

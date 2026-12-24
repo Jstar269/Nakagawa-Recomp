@@ -3525,6 +3525,12 @@ static int sdl3vk_display_awake_selftest(void) {
     return ok;
 }
 
+/* A display that still holds every frame slot. */
+static VkResult lifecycle_fence_pending(VkDevice dev, VkFence fence) {
+    (void)dev; (void)fence;
+    return VK_NOT_READY;
+}
+
 /* Init unwind, repeated shutdown and re-init (#1377). A failure injected at each fallible step
  * of sdl3vk_init in turn must leave no Vulkan object, window or SDL subsystem alive and raise no
  * validation error (with validation on, vkDestroyDevice and vkDestroyInstance report any child
@@ -3795,6 +3801,42 @@ static int sdl3vk_lifecycle_selftest(void) {
             ok = 0;
         }
     }
+    /* A minimized window that keeps its surface: the acquire finds the swapchain out of date and the
+     * rebuild finds no pixels, so the present fails, and it says that the window showed nothing. A
+     * busy display with the window there does not. */
+    if (ok && sdl3vk_init("Nakagawa GPU lifecycle selftest")) {
+        int warm = 1;
+        for (int k = 0; k < PRESENT_FRAMES; k++) warm &= sdl3vk_present_rgba(px) == 1;
+        const int seen = !sdl3vk_present_unseen();
+        sdl3vk_set_present_nowait(1);
+        s_fence_status_fn = lifecycle_fence_pending;
+        const int busy = sdl3vk_present_rgba(px);
+        const int busy_unseen = sdl3vk_present_unseen();
+        s_fence_status_fn = NULL;
+        sdl3vk_set_present_nowait(0);
+        s_swap_extent_zero_fault = 1;
+        s_pstep_fault = PSTEP_ACQUIRE;
+        s_pstep_fault_result = VK_ERROR_OUT_OF_DATE_KHR;
+        const int got = sdl3vk_present_rgba(px);
+        const int reached = s_pstep_fault == PSTEP_NONE && s_swap_extent_zero_fault == 0;
+        s_pstep_fault = PSTEP_NONE;
+        s_swap_extent_zero_fault = 0;
+        const int unseen = sdl3vk_present_unseen();
+        const int terminal = sdl3vk_renderer_terminal();
+        const int after = sdl3vk_present_rgba(px) == 1;
+        sdl3vk_shutdown();
+        if (!warm || !seen || !reached || got != -1 || !unseen || busy != SDL3VK_PRESENT_DISPLAY_BUSY ||
+            busy_unseen || terminal || !after) {
+            fprintf(stderr, "lifecycle: a present to a minimized window: warm=%d seen before=%d reached=%d "
+                            "present=%d (want -1) unseen=%d (want 1), a busy display=%d (want %d) unseen=%d "
+                            "(want 0), terminal=%d, next shown=%d\n", warm, seen, reached, got, unseen, busy,
+                    SDL3VK_PRESENT_DISPLAY_BUSY, busy_unseen, terminal, after);
+            ok = 0;
+        }
+    } else if (ok) {
+        fprintf(stderr, "lifecycle: init before the minimized present failed\n");
+        ok = 0;
+    }
     /* A file capture's fence wait is the present's own (wait_present_frame). With
      * SR_GPU_TIMESTAMPS the captured frame's GPU time is read like any other present's. A failed
      * wait leaves the renderer terminal, as the copy into the readback buffer may still be
@@ -4061,6 +4103,7 @@ static int sdl3vk_surface_selftest(void) {
             const int held_terminal = sdl3vk_renderer_terminal();
             const uint64_t held_surfaces = s_surface_gen - surf0;
             const int held_marked = s_surface_withheld;   /* the line marking the start was printed */
+            const int held_unseen = sdl3vk_present_unseen();
             if (c == 0) {
                 pushed &= surface_test_push(SDL_EVENT_WILL_ENTER_FOREGROUND) &&
                           surface_test_push(SDL_EVENT_DID_ENTER_FOREGROUND);
@@ -4068,9 +4111,15 @@ static int sdl3vk_surface_selftest(void) {
                 s_no_window_surface_fault = 0;
             }
             const int back = sdl3vk_present_rgba(px);
+            const int back_unseen = sdl3vk_present_unseen();
             const uint64_t surfaces = s_surface_gen - surf0;
             const uint64_t chains = sdl3vk_swapchain_generation() - sc0;
             const int after = surface_test_warm(px);
+            if (!held_unseen || back_unseen) {
+                fprintf(stderr, "surface: '%s' (round %d): the window can show nothing read %d, and %d on "
+                                "return (want 1 and 0)\n", name, rep + 1, held_unseen, back_unseen);
+                ok = 0;
+            }
             const int want_got = c == 0 ? SDL3VK_PRESENT_DISPLAY_BUSY : -1;
             const uint64_t want_busy = c == 0 ? 4u : 3u;
             if (!warm || !pushed || !reached || got != want_got || !busy || busy_n != want_busy ||

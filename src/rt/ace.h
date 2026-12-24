@@ -737,7 +737,8 @@ AceStepWhy ace_step_frame(AceStep *s, uint64_t now_ns, uint32_t trouble);
 /* An in-between took the graphics chip `ns`. */
 void ace_step_cost(AceStep *s, uint64_t ns);
 /* The frames that come next say nothing about the ones before (another frame rate, a pause, fast
- * forward): the open slice and the ones kept are dropped. The pause goes on. */
+ * forward, a window that shows nothing): the open slice and the ones kept are dropped. The pause
+ * goes on. */
 void ace_step_break(AceStep *s);
 /* What an in-between may take now. */
 uint64_t ace_step_share_ns(const AceStep *s);
@@ -749,13 +750,14 @@ uint64_t ace_step_share_ns(const AceStep *s);
  *
  * Real frames are numbered from 1 as they arrive. A point x runs through them by the same step at
  * each refresh: the refresh over the time between two real frames, or 1/n exactly when the display
- * is within 1% of n times the game (29.97 on 60 is 2, on 90 is 3). x never passes the newest frame,
- * so nothing is predicted. A refresh whose x is within half a step of a real frame shows that
- * frame itself, so each real frame has one refresh of its own, in order; any other shows the
- * in-between at x. When the next frame is late, the screen keeps the real frame it has, and x goes
- * on from there: the pictures then run one refresh later, which also takes up a jitter of the
- * arrivals. Once ACE_MATCH_WINDOW frames in a row have come with most of a refresh to spare, or
- * more than one whole frame waits, an in-between is left out to catch up, never a real frame.
+ * is within 1% of n times the game (29.97 on 60 is 2, on 90 is 3). Nothing is predicted: an in-between
+ * is named only once both of its frames have arrived, so the first frame has none. A refresh whose x
+ * is within half a step of a real frame shows that frame itself, so each real frame has one refresh of
+ * its own, in order; any other shows the in-between at x. When the next frame is late, the screen
+ * keeps the real frame it has, and x goes on from there: the pictures then run one refresh later,
+ * which also takes up a jitter of the arrivals. Once ACE_MATCH_WINDOW frames in a row have come with
+ * most of a refresh to spare, or more than one whole frame waits, an in-between is left out to catch
+ * up, never a real frame.
  *
  * With one in-between allowed on a 60 Hz display this is what smooth=x2 shows. */
 #define ACE_MATCH_WINDOW 32u
@@ -809,6 +811,10 @@ void ace_smooth_note_cost(uint64_t gpu_ns);
 void ace_smooth_note_present_time(uint64_t host_ns);
 /* 1 once in a run, after smooth motion first stepped aside: the player is told then. */
 int ace_smooth_aside_notice(void);
+/* After every flip's present: whether the window can show nothing now (sdl3vk_present_unseen).
+ * While it can't, a frame that is not shown is no evidence about the device, so nothing is judged
+ * and no try is made. */
+void ace_smooth_note_unseen(int unseen);
 typedef struct {
     uint64_t steps[ACE_STEP_WHYS];
     uint64_t dropped;

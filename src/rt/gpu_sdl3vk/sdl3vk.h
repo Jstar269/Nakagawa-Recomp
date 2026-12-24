@@ -471,6 +471,11 @@ int  sdl3vk_renderer_terminal(void);
 void     sdl3vk_set_present_nowait(int on);
 /* Game-frame presents that returned SDL3VK_PRESENT_DISPLAY_BUSY since sdl3vk_init. */
 uint64_t sdl3vk_present_busy_count(void);
+/* 1 when the newest game-frame present met a window that can show nothing: it is minimized or has
+ * no pixels, it has no surface, or the app is in the background. Such a present may report any
+ * result (a minimized window's swapchain is out of date, so it fails), and none of them says that
+ * the device is too slow. */
+int      sdl3vk_present_unseen(void);
 
 /* Test-only present fault injection seam for selftests. Takes an int so this header
  * stays vulkan.h-free (pass VkResult value). */

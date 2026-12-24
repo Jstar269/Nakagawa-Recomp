@@ -723,6 +723,7 @@ static void gui_ace_presented(int accepted, int display_busy) {
         if (s_ace_smooth && s_ace_present_kind == ACE_PRESENT_BETWEEN) sr_videorec_frame_keep();
     }
     if (display_busy) ace_smooth_flip_busy();
+    ace_smooth_note_unseen(sdl3vk_present_unseen());
     if (ace_smooth_aside_notice())
         gui_toast("Smooth motion is off for now", "This device can't keep up with it. It will be tried again later.");
 }
@@ -5003,6 +5004,10 @@ uint64_t ace_smooth_between_serial(const AceBetween *s) { (void)s; return s_stub
 const AceSmoothAux *ace_hud_take(VkImage src) { (void)src; return NULL; }
 void ace_hud_stats(AceSmoothAuxStats *out) { (void)out; }
 uint64_t sdl3vk_present_completed(void) { return s_stub_smooth.completed; }
+/* The window shows nothing at the present's VBLANK, when a run sets it. */
+static int (*s_stub_unseen_at)(uint32_t v);
+int sdl3vk_present_unseen(void) { return s_stub_unseen_at && s_busy && s_stub_unseen_at(s_busy->vcount); }
+static uint64_t s_stub_gpu_ns;   /* what each in-between took the graphics chip; 0: no timestamps */
 /* The GPU's backlog at the present's VBLANK, when a run sets one. */
 static int (*s_stub_backlog_at)(uint32_t v);
 int sdl3vk_present_backlog(void) { return s_stub_backlog_at && s_busy ? s_stub_backlog_at(s_busy->vcount) : 0; }
@@ -5021,6 +5026,7 @@ int ace_smooth_motion(const AceBetween *s, uint64_t serial, AceSmoothMotion *out
     out->moving = 100u;
     out->sum_old = 300u;
     out->sum_new = 300u;
+    out->gpu_ns = s_stub_gpu_ns;
     return 1;
 }
 
@@ -5192,6 +5198,8 @@ static void busy_run(BusyRun *r, int reflip, int (*busy_at)(uint32_t), uint32_t 
 static int busy_never(uint32_t v) { (void)v; return 0; }
 static int backlog_one_held(uint32_t v) { return v == 401u ? 2 : 1; }    /* frame 200's held present */
 static int backlog_from_300(uint32_t v) { return v >= 300u ? 2 : 1; }
+static int backlog_none(uint32_t v) { (void)v; return 0; }
+static int busy_from_240_to_359(uint32_t v) { return v >= 240u && v < 360u; }
 static int busy_one_held(uint32_t v) { return v == 401u; }          /* frame 200's held present */
 static int busy_keyboard_held(uint32_t v) { return v == 401u || v == 403u || v == 405u; }
 static int busy_every_odd(uint32_t v) { return v >= 301u && (v & 1u); }
@@ -5711,8 +5719,39 @@ static void selftest_smooth_steps_aside(void) {
         assert(s_stub_smooth.newest < 150 + 40);
         assert(gui_toast_take(head, sizeof head, text, sizeof text));
         assert(strcmp(head, "Smooth motion is off for now") == 0);
+        assert(strcmp(text, "This device can't keep up with it. It will be tried again later.") == 0);
         assert(!gui_toast_take(head, sizeof head, text, sizeof text));
         busy_check_motion(&r, 0u);
+
+        /* Two seconds in which no present reaches the screen. A minimized window says nothing about
+         * the device: no step, no message, and in-betweens as soon as the window is back. The same
+         * stretch with the window there is a device that can't keep up. */
+        s_stub_backlog_at = backlog_none;
+        for (int minimized = 0; minimized <= 1; minimized++) {
+            s_stub_unseen_at = minimized ? busy_from_240_to_359 : NULL;
+            busy_run(&r, reflip, busy_from_240_to_359, BUSY_NO_FAIL, 0, 0u);
+            ace_step_stats(&step);
+            assert(r.order_ok && !busy_count(r.real, 121, 179));
+            assert(step.steps[ACE_STEP_SLOW] == !minimized && step.aside == !minimized);
+            assert(gui_toast_take(head, sizeof head, text, sizeof text) == !minimized);
+            assert(busy_count(r.between, 182, BUSY_FRAMES) == (minimized ? BUSY_FRAMES - 182 : 0));
+        }
+        s_stub_unseen_at = NULL;
+
+        /* The graphics time measured for each in-between reaches the rule and the report. */
+        s_stub_gpu_ns = 2000000u;
+        busy_run(&r, reflip, busy_never, BUSY_NO_FAIL, 0, 0u);
+        ace_step_stats(&step);
+        AceMotionStats m;
+        ace_motion_stats(&m);
+        assert(m.measured && step.cost_count == m.measured && step.cost_sum_ns == 2000000u * step.cost_count);
+        assert(!step.aside && !gui_toast_take(head, sizeof head, text, sizeof text));
+        s_stub_gpu_ns = 9000000u;
+        busy_run(&r, reflip, busy_never, BUSY_NO_FAIL, 0, 0u);
+        ace_step_stats(&step);
+        assert(step.aside && step.steps[ACE_STEP_DEAR] == 1u && !step.steps[ACE_STEP_SLOW]);
+        assert(gui_toast_take(head, sizeof head, text, sizeof text));
+        s_stub_gpu_ns = 0;
     }
     s_stub_backlog_at = NULL;
     g_ace_on = 0;
