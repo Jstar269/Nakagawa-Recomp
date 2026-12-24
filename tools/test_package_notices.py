@@ -154,7 +154,7 @@ class TestPackageNotices(unittest.TestCase):
             fake_repo = Path(temp)
             for tree in ("third_party", "src/rt/xr", "src/rt/atrac3p", "src/rt/minimp3", "src/rt/h264_ffmpeg_sub"):
                 shutil.copytree(ROOT / tree, fake_repo / tree)
-            (fake_repo / "assets").mkdir()
+            shutil.copytree(ROOT / "assets/fonts/ui", fake_repo / "assets/fonts/ui", ignore=shutil.ignore_patterns("*.ttf"))
             shutil.copy2(ROOT / "assets" / "third_party_components.json", fake_repo / "assets" / "third_party_components.json")
             shutil.copy2(ROOT / "LICENSE", fake_repo / "LICENSE")
             shutil.copy2(ROOT / "Makefile", fake_repo / "Makefile")

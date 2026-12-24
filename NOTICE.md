@@ -280,7 +280,12 @@ SBOM, and the release gate all read that one file.
   licenses from the same file, so the SBOM cannot drift from the notices.
 - `tools/test_third_party_notices.py` is the gate: it fails when a DLL a
   packaging route can copy, or any component in the source of truth, lacks a
-  license record or a license text.
+  license record or a license text, and when a build copies an
+  `assets/` file that no record covers.
+
+One shipped file has no record there: the Redump disc list in `assets/redump/`. Its
+upstream calls the data public domain but names no license, so there is no SPDX
+identifier to record; `assets/redump/PROVENANCE.md` quotes the terms.
 
 ## Staged host runtime libraries (#421)
 
