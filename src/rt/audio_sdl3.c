@@ -2447,12 +2447,12 @@ static void test_push_silence_is_not_a_push(void) {
     printf("test_push_silence_is_not_a_push: PASS\n");
 }
 
-/* Master-volume gain mapping (SR_MASTER_VOLUME): pure, window-free. */
 /* #5856: the streams play as much faster as the game's pace does. SDL's own conversion is asked,
  * on a stream like the output's: ten seconds of device time take 441441 frames at a 60 Hz screen's
  * rate, 441000 at the PSP's, and the rate goes on across a pause and a new open.
  *
- * MUTANT: drop the half Hz in sr_audio_apply_rate -- 44101 Hz plays as 44100. */
+ * MUTANT: drop the half Hz in sr_audio_apply_rate -- 44102 Hz, one of the rates whose ratio falls
+ * just short as a float, plays as 44101. */
 static double test_rate_frames_taken(void) {
     static const int16_t block[4410 * 2];
     static int16_t out[441 * 2];
@@ -2477,15 +2477,16 @@ static void test_rate_follows_the_pace(void) {
     SDL_UnbindAudioStream(s_streams[3]);   /* the test pulls in the device's place */
     assert(SDL_SetAudioStreamFormat(s_streams[3], &spec, &spec));
     assert(test_rate_frames_taken() == 441000.0);
-    static const int hz[] = { 44101, 44144, 43900, 44099 };
+    static const int hz[] = { 44102, 44144, 43900, 44099 };
     for (size_t i = 0; i < sizeof hz / sizeof hz[0]; i++) {
         sr_audio_set_rate((double)hz[i] / 44100.0);
-        assert(fabs(test_rate_frames_taken() - 10.0 * hz[i]) < 12.0);
+        const double took = test_rate_frames_taken();
+        assert(fabs(took - 10.0 * hz[i]) < 3.0);   /* one Hz is 10 frames */
     }
     sr_audio_set_rate(1.001);
     sr_audio_pause_enter();
     sr_audio_pause_leave();
-    assert(fabs(test_rate_frames_taken() - 441441.0) < 12.0);
+    assert(fabs(test_rate_frames_taken() - 441441.0) < 3.0);
     sr_audio_set_rate(1.0);
     assert(SDL_GetAudioStreamFrequencyRatio(s_streams[3]) == 1.0f);
 
@@ -2498,6 +2499,7 @@ static void test_rate_follows_the_pace(void) {
     printf("test_rate_follows_the_pace: PASS\n");
 }
 
+/* Master-volume gain mapping (SR_MASTER_VOLUME): pure, window-free. */
 static void test_master_volume_gain(void) {
     assert(sr_audio_master_gain(0) == 0.0f);
     assert(sr_audio_master_gain(-5) == 0.0f);

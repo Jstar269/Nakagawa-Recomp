@@ -1869,6 +1869,7 @@ static uint64_t host_now_ns(void) {
  * the screen (pace_follow_screen, #5856); guest time counts 60000/1001 VBLANKs a second always. */
 #define PACE_PSP_PERIOD3 50050000u
 static uint32_t s_pace_period3 = PACE_PSP_PERIOD3;
+static int      s_pace_follows;   /* the period is the screen's, whatever `lean` makes of it */
 static uint32_t s_ff_speed = 1u;
 static uint64_t s_ff_host_anchor_ns;
 static uint64_t s_ff_pace_anchor_ns;
@@ -1939,6 +1940,16 @@ static void pace_set_speed(uint32_t speed) {
  * before one a little jitter shows every few pictures late, for good. So the pace also leans
  * towards handing them over two thirds of a period ahead of a refresh (`lean`, at most 0.1 %).
  *
+ * With one refresh a VBLANK the pictures that wait for the screen never get fewer by themselves: one
+ * late picture, or an unlucky start, would leave every later one a whole refresh longer in the queue.
+ * So the lean counts the whole wait, and works a refresh too many off in about half a minute; no
+ * picture stays longer for it, since the next one is always waiting. Some screens hold every picture
+ * longer (a compositor, or a GPU that needs most of a refresh). There the wait does not get shorter:
+ * a picture handed over on time misses its refresh. Two such misses at the same wait make that wait
+ * the least this screen has (`least`), and the pace keeps two thirds of a period above it. Pictures
+ * that come less often than the refreshes empty the queue themselves; for them only the place
+ * between two refreshes counts.
+ *
  * A screen with a variable rate shows a picture when it comes, so it measures as the pace itself:
  * a period within SCREEN_SAME of the PSP's is not followed. Pictures off the line, a period that
  * moves by more than SCREEN_MOVED while it is followed, and another screen, mode or swapchain all
@@ -1950,6 +1961,9 @@ static void pace_set_speed(uint32_t speed) {
 #define SCREEN_MOVED  0.0002
 #define SCREEN_LEAN_MAX 0.001
 #define SCREEN_LEAN_NS 8e9             /* a phase error is worked off at this rate */
+#define SCREEN_AHEAD (2.0 / 3.0)       /* refreshes a picture should wait, above the least */
+#define SCREEN_EXCESS 0.1              /* waiting this much longer, the pictures are being drained */
+#define SCREEN_SAME_WAIT 0.15          /* two misses this near each other are at the same wait */
 enum { SCREEN_PICTURES = 2048, SCREEN_MIN_PICTURES = 50, SCREEN_STRAYS_IN_A_ROW = 8 };
 
 typedef struct {
@@ -1961,12 +1975,15 @@ typedef struct {
     double   period_ns;                  /* what the pace follows; 0: nothing */
     double   first_ns;                   /* the period it began to follow */
     double   lean;                       /* the share the pace is slower by, to move the phase */
+    double   excess;                     /* refreshes the pictures waited too long at the last fit */
+    double   missed;                     /* the wait at which one last missed its refresh; 0: none */
+    double   least;                      /* the shortest wait this screen has, in refreshes */
 } ScreenMeter;
 static ScreenMeter s_screen;
 
 static void screen_restart(ScreenMeter *m) {
     m->n = m->fitted = m->strays = m->strays_in_a_row = 0u;
-    m->lean = 0.0;
+    m->lean = m->excess = 0.0;
 }
 
 static void screen_forget(ScreenMeter *m) {
@@ -1980,8 +1997,8 @@ static double screen_refreshes(double period_ns) {
 }
 
 /* Least squares over the pictures. Returns the period, or 0 when they do not lie on one, and in
- * *ahead how long before a refresh the pictures since the last fit were handed over, in periods. */
-static double screen_fit(const ScreenMeter *m, double *ahead) {
+ * *wait how long the pictures since the last fit waited for the screen, in periods. */
+static double screen_fit(const ScreenMeter *m, double *wait) {
     const double n = (double)m->n, named = (double)m->screen.period_ns;
     const uint64_t t0 = m->pic[0].shown_ns, r0 = m->refresh[0];
     double mx = 0.0, my = 0.0, sxx = 0.0, sxy = 0.0, off = 0.0;
@@ -2006,9 +2023,10 @@ static double screen_fit(const ScreenMeter *m, double *ahead) {
 
     /* The phase is a position on a circle: each picture's is taken as near the first one's as it
      * goes, so that pictures on both sides of a refresh do not average out to the middle. */
-    double base = 0.0, sum = 0.0;
+    double base = 0.0, sum = 0.0, waits = 0.0;
     for (unsigned i = m->fitted; i < m->n; i++) {
         double p = ((double)(int64_t)(m->pic[i].queued_ns - t0) - my) / period + mx;
+        waits += (double)(m->refresh[i] - r0) - p;
         if (i == m->fitted) base = p;
         p -= base;
         p -= (double)(int64_t)p;
@@ -2016,14 +2034,24 @@ static double screen_fit(const ScreenMeter *m, double *ahead) {
     }
     double at = base + sum / (double)(m->n - m->fitted);
     at -= (double)(int64_t)at;
-    *ahead = at > 0.0 ? 1.0 - at : -at;
+    const double ahead = at > 0.0 ? 1.0 - at : -at;
+    /* The whole refreshes before that one. */
+    const double whole = waits / (double)(m->n - m->fitted) - ahead;
+    *wait = ahead + (whole > 0.0 ? (double)(unsigned)(whole + 0.5) : 0.0);
     return period;
 }
 
+/* Too long a wait: a longer period brings the next pictures nearer to their refresh. */
+static void screen_set_lean(ScreenMeter *m, double excess) {
+    m->lean = excess * m->period_ns / SCREEN_LEAN_NS;
+    if (m->lean > SCREEN_LEAN_MAX) m->lean = SCREEN_LEAN_MAX;
+    if (m->lean < -SCREEN_LEAN_MAX) m->lean = -SCREEN_LEAN_MAX;
+}
+
 static void screen_measure(ScreenMeter *m) {
-    double ahead = 0.0;
+    double wait = 0.0;
     const double period = m->n - m->fitted >= SCREEN_MIN_PICTURES && m->strays * 10u <= m->n
-                              ? screen_fit(m, &ahead) : 0.0;
+                              ? screen_fit(m, &wait) : 0.0;
     const double pace = screen_refreshes(period > 0.0 ? period : 1e9) * period * 3.0 / PACE_PSP_PERIOD3 - 1.0;
     const double moved = m->period_ns > 0.0 ? period / m->first_ns - 1.0 : 0.0;
     m->strays = 0u;
@@ -2035,12 +2063,34 @@ static void screen_measure(ScreenMeter *m) {
     }
     if (m->period_ns <= 0.0) m->first_ns = period;
     m->period_ns = period;
+    /* Below the least wait there is only the way up: the short way across a refresh is the uneven
+     * picture this is here to avoid. */
+    double above = wait - m->least;
+    const int every = (m->refresh[m->n - 1u] - m->refresh[m->fitted]) * 2u < (m->n - m->fitted) * 3u;
+    if (!every) {
+        above -= (double)(int64_t)above;
+        if (above < 0.0) above += 1.0;
+    }
     m->fitted = m->n;
-    /* Too far ahead: a longer period brings the next pictures nearer to the refresh. Never the
-     * short way across one: that crossing is the uneven picture this is here to avoid. */
-    m->lean = (ahead - 2.0 / 3.0) * period / SCREEN_LEAN_NS;
-    if (m->lean > SCREEN_LEAN_MAX) m->lean = SCREEN_LEAN_MAX;
-    if (m->lean < -SCREEN_LEAN_MAX) m->lean = -SCREEN_LEAN_MAX;
+    m->excess = every ? above - SCREEN_AHEAD : 0.0;
+    screen_set_lean(m, above - SCREEN_AHEAD);
+}
+
+/* While the pictures are drained, `pic` came `refreshes` after the one before it: did it miss its
+ * refresh although it was handed over on time? */
+static void screen_watch_drain(ScreenMeter *m, SrShown pic, uint64_t refreshes) {
+    if (m->excess < SCREEN_EXCESS || refreshes < 2u) return;
+    const SrShown last = m->pic[m->n - 1u];
+    const double before = (double)(int64_t)(last.shown_ns - last.queued_ns) / m->period_ns;
+    const double now = (double)(int64_t)(pic.shown_ns - pic.queued_ns) / m->period_ns;
+    if (now - before < 0.5) return;
+    const double apart = before - m->missed;
+    if (m->missed > 0.0 && apart > -SCREEN_SAME_WAIT && apart < SCREEN_SAME_WAIT) {
+        m->least = before;
+        m->excess = 0.0;
+        screen_set_lean(m, now - before - SCREEN_AHEAD);
+    }
+    m->missed = before;
 }
 
 static void screen_shown(ScreenMeter *m, SrShown pic) {
@@ -2061,6 +2111,7 @@ static void screen_shown(ScreenMeter *m, SrShown pic) {
         }
     }
     m->strays_in_a_row = 0u;
+    if (m->n) screen_watch_drain(m, pic, refreshes);
     if (m->n == SCREEN_PICTURES) {   /* the older half goes */
         const unsigned half = SCREEN_PICTURES / 2u;
         memmove(m->pic, m->pic + half, half * sizeof(m->pic[0]));
@@ -2082,12 +2133,13 @@ static uint32_t screen_pace_period3(const ScreenMeter *m) {
     return (uint32_t)(3.0 * screen_refreshes(m->period_ns) * m->period_ns * (1.0 + m->lean) + 0.5);
 }
 
-static void pace_set_period(uint32_t period3) {
+static void pace_set_period(uint32_t period3, int follows) {
+    if (follows != s_pace_follows) {
+        s_pace_follows = follows;
+        if (follows) fprintf(stderr, "PACE: follows the screen, measured at %.3f Hz\n", 1e9 / s_screen.period_ns);
+        else         fprintf(stderr, "PACE: the PSP's own rate\n");
+    }
     if (period3 == s_pace_period3) return;
-    if (period3 == PACE_PSP_PERIOD3)
-        fprintf(stderr, "PACE: the PSP's own rate\n");
-    else if (s_pace_period3 == PACE_PSP_PERIOD3)
-        fprintf(stderr, "PACE: follows the screen, measured at %.3f Hz\n", 1e9 / s_screen.period_ns);
     pace_rebase();
     s_pace_period3 = period3;
     sched_preempt_timer_rearm();   /* its deadline is a host time converted at the old rate */
@@ -2105,7 +2157,7 @@ static int sched_room_play(void) {
  * at the same speed) keep the PSP's period; the presenter reports no screen without VSync or while
  * a video is recorded; the deterministic and turbo clocks never come here. */
 static void pace_follow_screen(void) {
-    uint32_t period3 = PACE_PSP_PERIOD3;
+    int follows = 0;
     if (g_ace_on && sr_sched_pause_host && sr_sched_pause_host->take_shown) {
         SrShown shown[32];
         SrScreen screen;
@@ -2114,14 +2166,15 @@ static void pace_follow_screen(void) {
             n = sr_sched_pause_host->take_shown(shown, 32u, &screen);
             if (screen.period_ns != s_screen.screen.period_ns || screen.epoch != s_screen.screen.epoch) {
                 s_screen.screen = screen;
+                s_screen.missed = s_screen.least = 0.0;
                 screen_forget(&s_screen);
             }
             for (unsigned i = 0; screen.period_ns && i < n; i++) screen_shown(&s_screen, shown[i]);
         } while (n == 32u);
-        if (s_ff_speed == 1u && !s_det_clock && !s_pause_active && !sched_room_play())
-            period3 = screen_pace_period3(&s_screen);
+        follows = s_screen.period_ns > 0.0 && s_ff_speed == 1u && !s_det_clock && !s_pause_active &&
+                  !sched_room_play();
     }
-    pace_set_period(period3);
+    pace_set_period(follows ? screen_pace_period3(&s_screen) : PACE_PSP_PERIOD3, follows);
 }
 
 int sched_fast_forward_on(void) { return s_ff_speed > 1u; }

@@ -2454,6 +2454,11 @@ is no setting. An Authentic run keeps the PSP's rate exactly.
   one line give the first figure, and it is fitted again every four seconds. The pace also leans, by at most 0.1 %,
   towards handing pictures over two thirds of a refresh ahead of the one that shows them; an equal rate alone could
   hold them right at a refresh, where a little jitter makes every few pictures late.
+- **How long a picture waits.** With one refresh to a VBLANK, a late picture leaves every later one a refresh longer
+  in the queue, 16.7 ms on a 60 Hz screen. The lean works that off in about half a minute, without an uneven
+  picture, and pictures then wait about 11 ms again. A screen can hold every picture longer (a compositor, or a GPU
+  that needs most of a refresh): two missed refreshes at the same wait show that, and the pace then keeps that wait
+  until the screen, its mode or the swapchain changes.
 - **When it does not apply.** VSync off, a graphics driver without `VK_KHR_present_id` and `VK_KHR_present_wait`,
   another rate (59, 61, 144 Hz), a screen with a variable rate, fast forward, online ad hoc play (both sides run at the
   same speed), a video recording, and the deterministic and turbo clocks. Another screen, mode or swapchain puts the
@@ -2461,8 +2466,8 @@ is no setting. An Authentic run keeps the PSP's rate exactly.
 - **Log.** `PACE: follows the screen, measured at <n> Hz` and `PACE: the PSP's own rate`, at each change.
 - **Evidence.** `sched-selftest` plays ten minutes on made-up screens at 59, 59.94, 59.99, 60, 61, 119.95, 120, 144
   and 240 Hz and on variable ones: no uneven picture on a followed screen, about 35 at the PSP's rate on a 60 Hz
-  one. `gui-present-selftest`, `audio-selftest` and `gpu-capture-selftest` check the present cap, the sound's rate
-  and the measuring thread. A real screen is not measured yet.
+  one. It also bounds the wait after a late picture and on screens that hold pictures. `gui-present-selftest`,
+  `audio-selftest` and `gpu-capture-selftest` check the present cap, the sound's rate and the measuring thread. A real screen is not measured yet.
 
 ### 10.16. Smooth Far Textures (Host Mip Chains)
 
