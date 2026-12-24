@@ -26135,14 +26135,22 @@ static void test_audio_src_matches_the_measured_contract(void) {
         {1024u, 48000u, 2u, 0u},            /* 48000 Hz accepted */
         {1024u, 44100u, 1u, 0x80000104u},   /* one channel */
         {1024u, 44100u, 4u, 0x80000003u},   /* four channels */
+        /* The other channel counts (#5800): PSPAutotests tests/audio/output2/reserve.expected at
+         * 49ed32cd5890d3817d18d253fa7ea95b7faa8279, recorded on a PSP. */
+        {1024u, 44100u, 0u, 0x80000104u},
+        {1024u, 44100u, 3u, 0x80000104u},
+        {1024u, 44100u, 5u, 0x80000104u},
+        {1024u, 44100u, 8u, 0x80000104u},
+        {1024u, 44100u, 0xffffffffu, 0x80000104u},
+        {1024u, 44100u, 0x80000002u, 0x80000104u},
     };
     for (unsigned i = 0; i < sizeof(shapes) / sizeof(shapes[0]); i++) {
         const uint32_t got = audio_dispatch(&cpu, NID_SCE_AUDIO_SRC_CH_RESERVE, shapes[i].samples,
                                             shapes[i].freq, shapes[i].channels);
-        expect(got == shapes[i].want, "SRC reserve shape returns the measured word");
-        if (got == 0u)
-            expect(audio_dispatch(&cpu, NID_SCE_AUDIO_SRC_CH_RELEASE, 0u, 0u, 0u) == 0u,
-                   "an accepted SRC shape is released at once");
+        expect(got == shapes[i].want, "SRC reserve shape returns the recorded word");
+        expect(audio_dispatch(&cpu, NID_SCE_AUDIO_SRC_CH_RELEASE, 0u, 0u, 0u) ==
+                   (got == 0u ? 0u : 0x80260008u),
+               "an accepted SRC shape is released at once, and a refused one reserved nothing");
     }
 
     /* Output2 and SRC exclude each other in both orders, and each release frees the slot. */
@@ -26540,6 +26548,74 @@ static void test_audio_src_48k_paces_against_the_host_queue(void) {
            "the hold is queued once, as silence ahead of the first push");
     expect(r.max_rest <= 2u * 236u, "the guest is shown at most its two periods in mixer frames");
     expect(r.at_once == 2u, "two outputs return at once at the channel's start, and the third waits");
+}
+
+/* An SRC output with a NULL buffer (#5800) plays nothing, waits until the guest sees nothing queued
+ * and returns 0; with nothing queued it returns at once. PSPAutotests
+ * tests/audio/sceaudio/output.expected at 49ed32cd5890d3817d18d253fa7ea95b7faa8279, recorded on a
+ * PSP, has these answers at 44100 Hz (0 samples remaining after each) and the 0 at 48000 Hz.
+ * No recording covers Vaudio, which shares the code: it keeps returning the sample count, with its
+ * two periods still queued.
+ *
+ * MUTANT: the NULL output waits for two periods only -- frames are left queued.
+ * MUTANT: the NULL branch takes a Vaudio reservation too -- it returns 0 and drains the queue. */
+static void test_audio_src_null_output_waits_for_the_queue(void) {
+    extern int hle_audio_queued(int ch);
+    static const struct {
+        uint32_t reserve, output, release, freq;
+        int pull;
+    } cases[] = {
+        { NID_SCE_AUDIO_SRC_CH_RESERVE, NID_SCE_AUDIO_SRC_OUTPUT_BLOCKING, NID_SCE_AUDIO_SRC_CH_RELEASE, 44100u, 64 },
+        { NID_SCE_AUDIO_SRC_CH_RESERVE, NID_SCE_AUDIO_SRC_OUTPUT_BLOCKING, NID_SCE_AUDIO_SRC_CH_RELEASE, 44100u, 1024 },
+        { NID_SCE_AUDIO_SRC_CH_RESERVE, NID_SCE_AUDIO_SRC_OUTPUT_BLOCKING, NID_SCE_AUDIO_SRC_CH_RELEASE, 48000u, 64 },
+        { NID_SCE_VAUDIO_CH_RESERVE, NID_SCE_VAUDIO_OUTPUT_BLOCKING, NID_SCE_VAUDIO_CH_RELEASE, 44100u, 64 },
+        { NID_SCE_VAUDIO_CH_RESERVE, NID_SCE_VAUDIO_OUTPUT_BLOCKING, NID_SCE_VAUDIO_CH_RELEASE, 48000u, 64 },
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        const int src = cases[i].reserve == NID_SCE_AUDIO_SRC_CH_RESERVE;
+        const uint32_t want = src ? 0u : 256u;
+        CpuState cpu;
+        AudioSimRun r;
+        audio_sim_begin(AUDIO_SIM_REGULAR, 256u, cases[i].pull, -1, 0u, &r);
+        expect(audio_dispatch(&cpu, cases[i].reserve, 256u, cases[i].freq, 2u) == 0u,
+               "the NULL output fixture reserves 256 samples");
+        expect(audio_dispatch(&cpu, cases[i].output, 0x8000u, 0u, 0u) == want &&
+                   sr_hle_test_audio_wait_total_us() == 0u,
+               "a NULL output with nothing queued returns at once, 0 on SRC and the count on Vaudio");
+        for (int k = 0; k < 2; k++)
+            expect(audio_dispatch(&cpu, cases[i].output, 0x8000u, AUDIO_SIM_BUF, 0u) == 256u,
+                   "a played block returns the sample count");
+        const uint64_t waited = sr_hle_test_audio_wait_total_us();
+        const uint64_t pushed = s_audio_sim_pushed_frames;
+        const int queued = hle_audio_queued(8);
+        expect(queued > 256, "two blocks are queued ahead of the NULL output");
+        expect(audio_dispatch(&cpu, cases[i].output, 0x8000u, 0u, 0u) == want,
+               "a NULL output behind queued sound returns 0 on SRC and the count on Vaudio");
+        expect(s_audio_sim_pushed_frames == pushed, "a NULL output hands the mixer nothing");
+        const uint64_t drained = sr_hle_test_audio_wait_total_us();
+        if (src) {
+            expect(hle_audio_queued(8) == 0 && drained > waited,
+                   "the SRC NULL output returned after the queued sound had played");
+            expect(audio_dispatch(&cpu, cases[i].output, 0x8000u, 0u, 0u) == 0u &&
+                       sr_hle_test_audio_wait_total_us() == drained,
+                   "a second one finds nothing queued and returns at once");
+        } else {
+            expect(hle_audio_queued(8) == queued && drained == waited,
+                   "the Vaudio NULL output still returns with its two periods queued");
+        }
+        if (src) {
+            s_audio_sim_pull = 0;        /* the host has no output for the channel */
+            s_audio_queue_result = -1;
+            expect(audio_dispatch(&cpu, cases[i].output, 0x8000u, 0u, 0u) == 0u &&
+                       sr_hle_test_audio_wait_total_us() == drained,
+                   "with no host queue an SRC NULL output returns 0 at once");
+            s_audio_queue_result = 0;
+        }
+        expect(audio_dispatch(&cpu, cases[i].output, 0x100000u, 0u, 0u) == 0x8026000bu,
+               "a volume above 0xFFFFF is refused with a NULL buffer too");
+        expect(audio_dispatch(&cpu, cases[i].release, 0u, 0u, 0u) == 0u, "the reservation releases");
+        audio_sim_end();
+    }
 }
 
 /* A channel whose two periods already cover a pull and a display period is paced exactly as
@@ -85066,6 +85142,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_audio_host_hold_covers_a_device_pull();
     test_audio_host_hold_covers_a_late_wake();
     test_audio_src_48k_paces_against_the_host_queue();
+    test_audio_src_null_output_waits_for_the_queue();
     test_audio_host_hold_leaves_long_periods_alone();
     test_audio_host_hold_starts_as_the_psp_does();
     test_audio_host_hold_restarts_as_the_psp_does();

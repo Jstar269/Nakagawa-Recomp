@@ -573,6 +573,18 @@ static void audio_block_until_two_periods(uint32_t ch, uint32_t period, uint32_t
     audio_note_lead((int)ch, q);
 }
 
+/* The wait of an SRC output with a NULL buffer: until the guest sees nothing queued on `ch`. With
+ * an empty queue, or none to read (-1: the outputs before it waited out their own blocks), it
+ * returns at once. */
+static void audio_block_until_played(uint32_t ch) {
+    int q = hle_audio_queued((int)ch);
+    while (q > 0) {
+        audio_wait(audio_frames_to_us(ch, (uint32_t)q));
+        q = hle_audio_queued((int)ch);
+    }
+    audio_note_lead((int)ch, q);
+}
+
 static const int32_t *sas_wide_for_output(uint32_t buf, uint32_t n, const int16_t *lr);
 
 /* `ch` is a regular channel the caller checked (audio_regular_output_refusal) or the
@@ -816,18 +828,23 @@ static uint32_t h_AudioOutput2Rest(CpuState *s) {
  * of 48000 Hz are accepted; and Output2 and SRC refuse each other's Reserve with 0x80268002 in
  * both orders.
  *
+ * Recorded on a PSP by PSPAutotests at 49ed32cd5890d3817d18d253fa7ea95b7faa8279 (corroborative,
+ * not measured by this project; #5800): every channel count other than 2 and 4, among them 0, 3, 5,
+ * 8 and negative ones, returns 0x80000104 (tests/audio/output2/reserve.expected), and an output
+ * with a NULL buffer returns 0 once the queued sound has played (audio_src_output).
+ *
  * Not measured, so held to what is already modelled or refused in the open: the upper
- * sample-count bound (the Output2 range 17..4111 is reused), channel counts other than 1, 2
- * and 4 (refused with the code measured for 4), the volume bound (SCE_AUDIO_OUTPUT2_VOLUME_MAX,
- * shared with Output2), and rates other than 44100 and 48000 (refused with the code measured for an
- * unsupported channel count, and a message). The host mixer runs at 44100 Hz; 48000 Hz SRC
- * blocks pass through a streaming band-limited converter, and their blocking output paces against
- * the mixer queue as audio_output does, a period counted in mixer frames (audio_mixer_period). */
+ * sample-count bound (the Output2 range 17..4111 is reused), the volume bound
+ * (SCE_AUDIO_OUTPUT2_VOLUME_MAX, shared with Output2), and rates other than 44100 and 48000
+ * (refused with the code of four channels, and a message). The host mixer runs at 44100 Hz;
+ * 48000 Hz SRC blocks pass through a streaming band-limited converter, and their blocking output
+ * paces against the mixer queue as audio_output does, a period counted in mixer frames
+ * (audio_mixer_period). */
 static uint32_t audio_src_reserve(int owner, uint32_t samples, uint32_t freq, uint32_t channels) {
     if (s_audio_ch[AUDIO_OUTPUT2_CHANNEL]) return SCE_AUDIO_ERROR_OUTPUT2_BUSY;
     if (samples < 17u || samples > 4111u) return SCE_AUDIO_ERROR_SRC_INVALID_SIZE;
-    if (channels == 1u) return SCE_AUDIO_ERROR_SRC_INVALID_SIZE;
-    if (channels != 2u) return SCE_AUDIO_ERROR_SRC_INVALID_CHANNELS;
+    if (channels == 4u) return SCE_AUDIO_ERROR_SRC_INVALID_CHANNELS;
+    if (channels != 2u) return SCE_AUDIO_ERROR_SRC_INVALID_SIZE;
     if (freq != 44100u && freq != 48000u) {
         fprintf(stderr, "AUDIOSRC+ unsupported sample rate %u Hz: only 44100 and 48000 Hz are "
                 "modelled, the reservation is refused\n", freq);
@@ -855,10 +872,19 @@ static uint32_t audio_src_release(int owner) {
     sr_audio_resampler_destroy(&s_audio_src_resampler);
     return 0;
 }
-/* (vol, buf) blocking output: returns the reserved sample count. */
+/* (vol, buf) blocking output: returns the reserved sample count. An SRC output with a NULL buffer
+ * plays nothing, waits for the queued sound to end and returns 0: PSPAutotests
+ * tests/audio/sceaudio/output.expected at 49ed32cd5890d3817d18d253fa7ea95b7faa8279 (recorded on a
+ * PSP; corroborative, not measured by this project) shows it at 44100 Hz, with 0 samples remaining
+ * after each, and the 0 at 48000 Hz (#5800). It has no Vaudio line, so a NULL Vaudio output keeps
+ * the sample count and the two-period wait, unmeasured. */
 static uint32_t audio_src_output(CpuState *s, int owner, uint32_t vol, uint32_t buf) {
     if (s_audio_src_owned != owner) return SCE_AUDIO_ERROR_NOT_RESERVED;
     if (vol > SCE_AUDIO_OUTPUT2_VOLUME_MAX) return SCE_AUDIO_ERROR_INVALID_VOL;
+    if (!buf && owner == AUDIO_SRC_BY_SRC) {
+        audio_block_until_played(AUDIO_OUTPUT2_CHANNEL);
+        return 0;
+    }
     if (s_audio_src_freq == 44100u)
         return audio_output(s, AUDIO_OUTPUT2_CHANNEL, buf, (int)vol, (int)vol);
 
