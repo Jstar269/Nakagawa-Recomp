@@ -4814,10 +4814,10 @@ static void draw_line_vtx(const Vtx *A, const Vtx *B, int persp) {
     /* The pixels the PSP draws (ge_line_span, ge_shared.h): one per major-axis pixel the segment
      * crosses, each the pixel whose diamond it leaves before its end, so the first and the last
      * can be left out and a segment that leaves no diamond draws nothing (#3340). The minor
-     * coordinate is the line's value at the centre of each major-axis pixel, truncated. */
+     * coordinate is the line's value at the centre of each major-axis pixel, truncated (ge_line_row). */
     const int xmajor = ge_line_xmajor(A->x, A->y, B->x, B->y);
     float a_major = xmajor ? A->x : A->y, d_major = xmajor ? dx : dy;
-    float a_minor = xmajor ? A->y : A->x, d_minor = xmajor ? dy : dx;
+    float a_minor = xmajor ? A->y : A->x;
     const int dir = d_major < 0.0f ? -1 : 1;
 #if SR_GE_AA_LINE_MUTANT == 15
     int p0 = (int)floorf(a_major), steps = (int)len;   /* (int)len pixels from the first vertex's */
@@ -4834,8 +4834,10 @@ static void draw_line_vtx(const Vtx *A, const Vtx *B, int persp) {
     for (int i=0; i<steps; i++) {
         int p = p0 + i * dir;
         float t = d_major != 0.0f ? ((float)p + 0.5f - a_major) / d_major : 0.0f;
-        const float minor_at = a_minor + d_minor * t;
-        int q = (int)floorf(minor_at);
+#if SR_GE_AA_LINE_MUTANT == 10
+        const float minor_at = a_minor + (xmajor ? dy : dx) * t;
+#endif
+        const int q = ge_line_row(A->x, A->y, B->x, B->y, xmajor, p);
         t = clampf01(t);
         int x = xmajor ? p : q, y = xmajor ? q : p;
         float u=0, fv=0;

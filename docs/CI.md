@@ -712,7 +712,10 @@ exact 45-degree lines to the on-the-line texel, and pins one unmeasured choice: 
 the coverage alpha. It checks which pixels lines and line strips draw against the
 diamond-exit rule fitted to the same measurements (#3340): a line that ends on a pixel's diamond
 leaves that pixel out, zero-length and sub-pixel lines can draw nothing, and a pixel two strip
-segments both leave is drawn twice. `ge-aa-line-mutants` compiles `src/rt/ge.c`
+segments both leave is drawn twice. Lines that run exactly between two pixels, 1000 strips with their
+corners on halves of a pixel, and lines shorter than a tenth of a pixel must each be drawn, leave no gap
+and lie where the line is (#5935; `line-ties` of `gpu_coherence_selftest` holds the Vulkan renderer to
+the same pixels). `ge-aa-line-mutants` compiles `src/rt/ge.c`
 fifteen more times with `SR_GE_AA_LINE_MUTANT` (1: the enable ignored, 2: the vertex alpha kept,
 3: the texel moved the other way, 4: a centre on the line moved +1, 5: bilinear forced, 6: the
 pixel's centre sampled, 7: no size / 512 scale, 8: the texel moved along the line, 9: the coverage

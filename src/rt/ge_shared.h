@@ -303,13 +303,27 @@ static inline void ge_sprite_axis(float a, float b, float ca, float cb,
  * A segment draws pixel (x, y) exactly when it leaves the pixel's diamond
  * |X - (x + 0.5)| + |Y - (y + 0.5)| < 1/2 before its end: the exit point lies on the segment, past
  * its start and strictly before its end. Exact ties are broken as if both vertices sat an
- * infinitesimal step toward +x and +y; a tie that step leaves a tie (the segment ends on a diamond
- * edge parallel to that step) counts as not before the end. A strip draws each segment on its own.
+ * infinitesimal step toward +x and +y; a tie that step leaves a tie (a diamond edge parallel to that
+ * step) is broken by a second, infinitely smaller step toward +x (#5935). A strip draws each segment
+ * on its own.
  * PSP measurement (PSP-3000, system software 6.61; #3340, issuecomments 7290360090 and 7291340849):
  * the rule predicts every marked draw of the ge-aa-line probe (lines, strips, end pixels by direction
  * and end fraction, short and zero-length segments) and the e-line cells of PSP-GE-RASTER-001. The
  * vertices of those draws lie on the 1/16 grid, so taking a position to the nearest 1/16 (ge.c
  * line_aa_grid) is this file's choice, not a measurement.
+ *
+ * What is known of the second step, which only a tie of the first one needs:
+ *   - Two measured segments decide one. The probe's line py13 ends on a lower left edge and leaves the
+ *     pixel out: the step toward +x gives that, one toward -x does not. A flat line that runs left from
+ *     exactly a pixel's left corner leaves that pixel out too (ln-long-back of PSP-GE-FAMILY-001, which
+ *     arrives with #5718): the step would draw it, so ge_line_draws makes that case an exception.
+ *   - UNMEASURED: the side a segment at exactly 45 degrees falls on when it runs between two pixels at
+ *     every step, (100.5, 100) to (140.5, 140), and whether a segment that runs left draws the pixel
+ *     whose left corner it ends on. This file draws both: with the step toward +x for every other
+ *     segment, segments that share a corner then leave no gap, whichever way they run.
+ *     A probe settles it with four lines in both directions, vertices as drawn here, each blended so
+ *     that a pixel drawn twice shows: (4.5, 4) to (12.5, 12), (4, 4.5) to (12, 12.5), (12, 6.5) to
+ *     (4, 6.5) and (12, 4.5) to (4, 12.5); and the strip (12, 6.5), (8, 6.5), (4, 6.5).
  *
  * Along its major axis a segment draws one pixel per pixel column (or row) it crosses, and only
  * the first and last can be left out, so the rule reduces to a first pixel and a count. All
@@ -321,20 +335,40 @@ static inline int64_t ge_line_floordiv(int64_t a, int64_t b) {   /* b > 0 */
     return (a % b != 0 && a < 0) ? q - 1 : q;
 }
 
-/* v + v1 * eps > 0 for an infinitesimal eps > 0. */
-static inline int ge_line_lexpos(int64_t v, int64_t v1) { return v > 0 || (v == 0 && v1 > 0); }
+/* v + v1 * eps + v2 * delta > 0 for infinitesimal eps > 0 and, infinitely smaller, delta > 0: the first
+ * step and the second. */
+static inline int ge_line_lexpos(int64_t v, int64_t v1, int64_t v2) {
+    return v > 0 || (v == 0 && (v1 > 0 || (v1 == 0 && v2 > 0)));
+}
 
-/* Does the exit (v + v1 * eps before the end) lie strictly before the end? SR_GE_AA_LINE_MUTANT 14
- * (ge-aa-line-mutants, ge.c) counts a tie the step leaves a tie as before the end. */
-static inline int ge_line_before_end(int64_t v, int64_t v1) {
+/* Does the exit (v + v1 * eps + v2 * delta before the end) lie strictly before the end?
+ * SR_GE_AA_LINE_MUTANT 14 (ge-aa-line-mutants, ge.c) counts a tie the first step leaves a tie as before
+ * the end. */
+static inline int ge_line_before_end(int64_t v, int64_t v1, int64_t v2) {
 #if defined(SR_GE_AA_LINE_MUTANT) && SR_GE_AA_LINE_MUTANT == 14
     if (v == 0 && v1 == 0) return 1;
 #endif
-    return ge_line_lexpos(v, v1);
+    return ge_line_lexpos(v, v1, v2);
 }
 
 /* The position on the 1/16 grid (nearest), in 1/32 pixel. */
 static inline int64_t ge_line_grid32(float v) { return 2 * (int64_t)floorf(v * 16.0f + 0.5f); }
+
+/* The minor index of the pixel the segment passes through at the centre of major index p (see
+ * ge_line_draws for the arguments), and in *E its offset there from that pixel's centre, times L. */
+static inline int64_t ge_line_minor(int64_t am, int64_t an, int64_t bm, int64_t bn, int xmajor, int64_t p,
+                                    int64_t *E) {
+    const int64_t dm = bm - am, dn = bn - an;
+    const int64_t s = dm > 0 ? 1 : -1, L = dm > 0 ? dm : -dm;
+    const int64_t a = s * (am - (32 * p + 16)), b = s * (bm - (32 * p + 16));
+    /* The minor coordinate at the centre, times L, from the nearer vertex (smaller products). */
+    const int64_t fn = (a > -b) ? an * L - dn * a : bn * L - dn * b;
+    int64_t n = ge_line_floordiv(fn, 32 * L);
+    /* Exactly between two pixels: the one the steps move it into. */
+    if (!ge_line_lexpos(fn - 32 * n * L, L - s * dn, xmajor ? -s * dn : L)) n--;
+    *E = fn - (32 * n + 16) * L;
+    return n;
+}
 
 /* Does the segment from (am, an) to (bm, bn), major then minor coordinate in 1/32 pixel with
  * |bn - an| <= |bm - am| and bm != am, draw the pixel of major index p? Its minor index is the
@@ -342,27 +376,34 @@ static inline int64_t ge_line_grid32(float v) { return 2 * (int64_t)floorf(v * 1
  * minor offset from the diamond's centre is e(u) = e0 + (dn / L) u at major offset u from the
  * centre, and it leaves the diamond at u = min((R - e0) / (1 + dn / L), (R + e0) / (1 - dn / L)),
  * R = 1/2: so it draws p when it meets the diamond (|e0| < R), that exit lies past the start
- * (both terms above it) and before the end (either term below it). E is e0 * L, and each *1 term
- * is the infinitesimal step's coefficient: the vertices move by +eps on both axes, so a and b move
- * by s * eps and E by (L - s * dn) * eps. */
-static inline int ge_line_draws(int64_t am, int64_t an, int64_t bm, int64_t bn, int64_t p) {
+ * (both terms above it) and before the end (either term below it). E is e0 * L, and each *1 and *2
+ * term is a step's coefficient: the vertices move by +eps on both axes, so a and b move by s * eps and
+ * E by (L - s * dn) * eps, and then by +delta along x, so a and b move by a2 * delta and E by
+ * E2 * delta. */
+static inline int ge_line_draws(int64_t am, int64_t an, int64_t bm, int64_t bn, int xmajor, int64_t p) {
     const int64_t dm = bm - am, dn = bn - an;
     const int64_t s = dm > 0 ? 1 : -1, L = dm > 0 ? dm : -dm, RL = 16 * L;
     const int64_t cm = 32 * p + 16;
     const int64_t a = s * (am - cm), b = s * (bm - cm);
-    /* The minor coordinate at the centre, times L, from the nearer vertex (smaller products). */
-    const int64_t fn = (a > -b) ? an * L - dn * a : bn * L - dn * b;
-    const int64_t cn = 32 * ge_line_floordiv(fn, 32 * L) + 16;
-    const int64_t E = fn - cn * L, E1 = L - s * dn;
-    if (!ge_line_lexpos(RL - E, -E1) || !ge_line_lexpos(RL + E, E1)) return 0;
+    int64_t E;
+    const int64_t cn = 32 * ge_line_minor(am, an, bm, bn, xmajor, p, &E) + 16;
+    const int64_t E1 = L - s * dn, a2 = xmajor ? s : 0, E2 = xmajor ? -s * dn : L;
+    if (!ge_line_lexpos(RL - E, -E1, -E2) || !ge_line_lexpos(RL + E, E1, E2)) return 0;
     int after_start = 1, before_end = 0;
+    /* The left corner of the pixel's diamond, for an x-major segment that runs left: it starts there
+     * outside the diamond (measured, flat lines only; at 45 degrees the steps decide), and so has left
+     * the diamond when it ends there (not measured; without it a strip would have a gap). */
+    if (xmajor && s < 0) {
+        if (a == 16 && an == cn && dn != L && dn != -L) return 0;
+        before_end = b == 16 && bn == cn;
+    }
     if (L + dn > 0) {
-        after_start &= ge_line_lexpos(RL - E - a * (L + dn), -E1 - s * (L + dn));
-        before_end |= ge_line_before_end(b * (L + dn) - (RL - E), s * (L + dn) + E1);
+        after_start &= ge_line_lexpos(RL - E - a * (L + dn), -E1 - s * (L + dn), -E2 - a2 * (L + dn));
+        before_end |= ge_line_before_end(b * (L + dn) - (RL - E), s * (L + dn) + E1, a2 * (L + dn) + E2);
     }
     if (L - dn > 0) {
-        after_start &= ge_line_lexpos(RL + E - a * (L - dn), E1 - s * (L - dn));
-        before_end |= ge_line_before_end(b * (L - dn) - (RL + E), s * (L - dn) - E1);
+        after_start &= ge_line_lexpos(RL + E - a * (L - dn), E1 - s * (L - dn), E2 - a2 * (L - dn));
+        before_end |= ge_line_before_end(b * (L - dn) - (RL + E), s * (L - dn) - E1, a2 * (L - dn) - E2);
     }
     return after_start && before_end;
 }
@@ -388,11 +429,22 @@ static inline void ge_line_span(float ax, float ay, float bx, float by, int xmaj
     if (bm == am) return;
     const int64_t dir = bm > am ? 1 : -1, last = ge_line_floordiv(bm, 32);
     int64_t lo = 0, hi = last;
-    while (lo != hi && !ge_line_draws(am, an, bm, bn, lo)) lo += dir;
-    if (!ge_line_draws(am, an, bm, bn, lo)) return;
-    while (hi != lo && !ge_line_draws(am, an, bm, bn, hi)) hi -= dir;
+    while (lo != hi && !ge_line_draws(am, an, bm, bn, xmajor, lo)) lo += dir;
+    if (!ge_line_draws(am, an, bm, bn, xmajor, lo)) return;
+    while (hi != lo && !ge_line_draws(am, an, bm, bn, xmajor, hi)) hi -= dir;
     *first = (int)(pm + lo);
     *count = (int)((hi - lo) * dir + 1);
+}
+
+/* The minor index of the pixel that segment draws at major index p, one of ge_line_span's. Both come from
+ * the vertices on the 1/16 grid: from the exact ones a segment shorter than a grid step can have any slope,
+ * and its pixel would lie rows away (#5935). */
+static inline int ge_line_row(float ax, float ay, float bx, float by, int xmajor, int p) {
+    int64_t am = ge_line_grid32(xmajor ? ax : ay), an = ge_line_grid32(xmajor ? ay : ax);
+    int64_t bm = ge_line_grid32(xmajor ? bx : by), bn = ge_line_grid32(xmajor ? by : bx), E;
+    const int64_t pm = ge_line_floordiv(am, 32), pn = ge_line_floordiv(an, 32);
+    if (bm == am) return (int)pn;
+    return (int)(pn + ge_line_minor(am - 32 * pm, an - 32 * pn, bm - 32 * pm, bn - 32 * pn, xmajor, p - pm, &E));
 }
 
 typedef enum GeCpuPhase {

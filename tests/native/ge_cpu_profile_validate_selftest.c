@@ -2674,7 +2674,111 @@ static void test_ge_line_pixels_mode(int transform, int aa) {
     s_aal_transform = 0;
 }
 
+/* The pixels one white line draws alone, in a 64x64 corner of the target: *n of them, in the order of
+ * its major axis, from its start to its end. */
+static int line_alone(const float v[4], int px[80][2]) {
+    for (int y = 0; y < 64; y++) memset(SR_HOST(AAL_FB + (uint32_t)y * 512u * 4u), 0, 64u * 4u);
+    aal_begin(0);
+    aal_line(0xFFFFFFFFu, v[0], v[1], v[2], v[3]);
+    aal_end("line_ties");
+    const int xmajor = fabsf(v[2] - v[0]) >= fabsf(v[3] - v[1]);
+    const int back = xmajor ? v[2] < v[0] : v[3] < v[1];
+    int n = 0;
+    for (int i = 0; i < 64; i++)
+        for (int j = 0; j < 64; j++) {
+            const int p = back ? 63 - i : i, x = xmajor ? p : j, y = xmajor ? j : p;
+            if (aal_px(x, y) == 0u || n == 80) continue;
+            px[n][0] = x; px[n][1] = y; n++;
+        }
+    return n;
+}
+
+/* Lines that run exactly between two pixels (#5935), which the 1/16 grid makes common: every one is
+ * drawn, and lines that share a corner leave no gap. The side such a line falls on is this project's
+ * choice, not a PSP measurement (ge_line_draws). */
+static void test_ge_line_ties(void) {
+    /* Start, end, and the first and last pixel of a line that draws one pixel per column or row. */
+    static const struct { const char *name; float v[4]; int n, first[2], last[2]; } lines[] = {
+        {"down-right between pixels", {10.5f, 10.0f, 50.5f, 50.0f}, 40, {11, 10}, {50, 49}},
+        {"up-left between pixels", {50.5f, 50.0f, 10.5f, 10.0f}, 40, {50, 49}, {11, 10}},
+        {"down-right, a half lower", {10.0f, 10.5f, 50.0f, 50.5f}, 40, {10, 10}, {49, 49}},
+        {"up-left, a half lower", {50.0f, 50.5f, 10.0f, 10.5f}, 41, {50, 50}, {10, 10}},
+        {"up-right", {10.5f, 50.0f, 50.5f, 10.0f}, 40, {11, 49}, {50, 10}},
+        {"down-left", {50.5f, 10.0f, 10.5f, 50.0f}, 40, {50, 10}, {11, 49}},
+        {"on whole pixels", {10.0f, 10.0f, 50.0f, 50.0f}, 40, {10, 10}, {49, 49}},
+        {"on whole pixels, back", {50.0f, 50.0f, 10.0f, 10.0f}, 40, {49, 49}, {10, 10}},
+        /* ln-long-back of PSP-GE-FAMILY-001 (#5718): a PSP leaves out the pixel whose left corner a
+         * flat line starts on when it runs left. The far end lies off the screen there. */
+        {"left from a pixel's left corner", {50.0f, 9.5f, 10.0f, 9.5f}, 40, {49, 9}, {10, 9}},
+        {"up from a pixel's top corner", {9.5f, 50.0f, 9.5f, 10.0f}, 40, {9, 49}, {9, 10}},
+    };
+    int px[80][2], before[80][2];
+    char name[96];
+    s_aal_transform = 0;
+    for (size_t k = 0; k < sizeof lines / sizeof lines[0]; k++) {
+        const int n = line_alone(lines[k].v, px);
+        snprintf(name, sizeof name, "line_ties[%s]", lines[k].name);
+        const int ok = n == lines[k].n && px[0][0] == lines[k].first[0] && px[0][1] == lines[k].first[1] &&
+                       px[n - 1][0] == lines[k].last[0] && px[n - 1][1] == lines[k].last[1];
+        if (!ok)
+            fprintf(stderr, "%s: %d pixels, (%d,%d) to (%d,%d)\n", name, n, n ? px[0][0] : -1, n ? px[0][1] : -1,
+                    n ? px[n - 1][0] : -1, n ? px[n - 1][1] : -1);
+        expect(ok, name, "the line does not draw its pixels");
+    }
+
+    /* 1000 strips of four lines with their corners on halves of a pixel, half of them within 2 pixels
+     * of each other. A line next to one that draws nothing is held to the last pixel drawn. */
+    uint32_t seed = 5935u;
+    int gaps = 0;
+    for (int strip = 0; strip < 1000; strip++) {
+        const uint32_t span = (strip & 1) ? 5u : 61u;
+        float v[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+        int nb = 0;
+        for (int i = 0; i < 5; i++) {
+            v[0] = v[2]; v[1] = v[3];
+            seed = seed * 1664525u + 1013904223u; v[2] = 16.0f + 0.5f * (float)((seed >> 16) % span);
+            seed = seed * 1664525u + 1013904223u; v[3] = 16.0f + 0.5f * (float)((seed >> 16) % span);
+            if (i == 0) continue;
+            const int n = line_alone(v, px);
+            for (int j = 0; j < n; j++) {
+                const int *q = j ? px[j - 1] : nb ? before[nb - 1] : px[0];
+                if (abs(px[j][0] - q[0]) <= 1 && abs(px[j][1] - q[1]) <= 1) continue;
+                if (!gaps++)
+                    fprintf(stderr, "line_ties[strips]: strip %d line %d, (%.1f,%.1f) to (%.1f,%.1f): (%d,%d) follows "
+                                    "(%d,%d)\n", strip, i, (double)v[0], (double)v[1], (double)v[2], (double)v[3],
+                            px[j][0], px[j][1], q[0], q[1]);
+            }
+            if (n) { nb = n; memcpy(before, px, sizeof before); }
+        }
+    }
+    if (gaps) fprintf(stderr, "line_ties[strips]: %d gaps\n", gaps);
+    expect(gaps == 0, "line_ties[strips]", "lines that share a corner leave a gap");
+
+    /* Lines shorter than a tenth of a pixel, off the 1/16 grid: a pixel one draws is the one it lies in,
+     * to within the 1/32 that rounding to the grid can move an end. */
+    int drawn = 0, away = 0;
+    for (int i = 0; i < 4000; i++) {
+        float r[4], v[4];
+        for (int j = 0; j < 4; j++) { seed = seed * 1664525u + 1013904223u; r[j] = (float)(seed >> 12) / 1048576.0f; }
+        v[0] = 30.0f + r[0]; v[1] = 30.0f + r[1];
+        v[2] = v[0] + (r[2] - 0.5f) * 0.14f; v[3] = v[1] + (r[3] - 0.5f) * 0.14f;
+        const int n = line_alone(v, px);
+        drawn += n;
+        for (int j = 0; j < n; j++) {
+            const float lx = fminf(v[0], v[2]), hx = fmaxf(v[0], v[2]), ly = fminf(v[1], v[3]), hy = fmaxf(v[1], v[3]);
+            if ((float)px[j][0] <= hx + 0.03125f && (float)px[j][0] + 1.0f >= lx - 0.03125f &&
+                (float)px[j][1] <= hy + 0.03125f && (float)px[j][1] + 1.0f >= ly - 0.03125f) continue;
+            if (!away++)
+                fprintf(stderr, "line_ties[tiny]: (%.4f,%.4f) to (%.4f,%.4f) draws (%d,%d)\n", (double)v[0], (double)v[1],
+                        (double)v[2], (double)v[3], px[j][0], px[j][1]);
+        }
+    }
+    if (away) fprintf(stderr, "line_ties[tiny]: %d of %d pixels lie elsewhere\n", away, drawn);
+    expect(drawn > 100 && away == 0, "line_ties[tiny]", "a tiny line's pixel is not where the line is");
+}
+
 static void test_ge_line_pixels(void) {
+    test_ge_line_ties();
     for (int transform = 0; transform < 2; transform++)
         for (int aa = 0; aa < 2; aa++) test_ge_line_pixels_mode(transform, aa);
 }
@@ -2964,19 +3068,18 @@ static void test_ge_aa_lines(void) {
                 y = 62;
                 break;
             }
-    /* a centre more than half a pixel off the line takes alpha 0, not less: on the grid the line
-     * (100, 51.03125) to (116, 50.02) passes (100, 50)'s centre 0.53 below it, and an alpha test
-     * that passes alpha 0 alone draws that pixel */
+    /* the row and the coverage come from the same line, the one on the grid (#5935): (100, 51.03125) to
+     * (116, 50.02) is (100, 51.0625) to (116, 50) there, which lies in row 51 at column 100's centre,
+     * 0.4707 above the pixel's own (alpha 8), though the exact line lies in row 50 */
     aal_fill(aal_black, 272);
     aal_begin(1);
-    W(0x22, 1u);
-    W(0xDB, 2u | (0xFFu << 16));                                  /* alpha test: equal to 0 */
+    aal_alpha_readout();
     aal_line(0xFFFFFFFFu, 100.0f, 51.03125f, 116.0f, 50.02f);
-    aal_end("aa_line[choice-alpha-clamp]");
-    if ((aal_px(100, 50) & 0x00FFFFFFu) != 0x00FFFFFFu) {
-        fprintf(stderr, "aa_line[choice-alpha-clamp]: pixel (100,50) is %08x, the rule's alpha 0 draws it\n",
-                aal_px(100, 50));
-        expect(0, "aa_line[choice-alpha-clamp]", "a coverage alpha below 0 was not clamped to 0");
+    aal_end("aa_line[choice-row-grid]");
+    if ((aal_px(100, 51) & 0xFFu) != 8u || (aal_px(100, 50) & 0x00FFFFFFu) != 0u) {
+        fprintf(stderr, "aa_line[choice-row-grid]: pixel (100,51) is %08x and (100,50) %08x, the rule draws the "
+                        "first with alpha 8\n", aal_px(100, 51), aal_px(100, 50));
+        expect(0, "aa_line[choice-row-grid]", "a line's row and coverage do not come from the same line");
     }
     /* 0x25 reads its bit 0 alone, as the other enables do: 2 leaves antialiasing off */
     aal_fill(aal_black, 272);
