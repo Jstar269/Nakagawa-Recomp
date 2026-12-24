@@ -2812,7 +2812,7 @@ static int sr_aot_return_boundary_unwind_to(CpuState *s, uint32_t target) {
  * runs the target as its continuation (sr_aot_return_boundary_end). The callee that
  * returned must have left its own frame: a jump within it is not a return. Never crosses a
  * callback or interrupt floor or an unchecked dispatch_call frame. A frame no linked call
- * encloses (a thread's or callback's own entry function, which no resume PC follows) has no
+ * encloses (an interpreted function the host entered, which has no record) has no
  * continuation to run in, so a longjmp into it stays the named mismatch stop. */
 static int sr_aot_return_boundary_resume_live_frame(CpuState *s,
                                                     const SrAotReturnBoundary *returned,
@@ -2838,7 +2838,8 @@ static int sr_aot_return_boundary_resume_live_frame(CpuState *s,
     return 0;
 }
 
-int sr_aot_return_boundary_end(CpuState *s) {
+/* The call that ends now: the top record, or NULL once its loss was reported as fatal. */
+static SrAotReturnBoundary *sr_aot_return_boundary_ending(CpuState *s) {
     if (sr_aot_return_boundary_depth <= sr_aot_return_boundary_floor) {
         const uint32_t call_pc = s->pc;
         if (sr_aot_return_boundary_floor != 0u) {
@@ -2855,7 +2856,7 @@ int sr_aot_return_boundary_end(CpuState *s) {
         s->flow_kind = SR_FLOW_FATAL;
         s->flow_target = call_pc;
         sr_flight_fatal(SR_FLIGHT_KIND_FATAL_DISPATCH, call_pc, 0u, 0u);
-        return 1;
+        return NULL;
     }
     SrAotReturnBoundary *boundary = sr_aot_return_boundary_top;
     if (boundary == NULL ||
@@ -2870,11 +2871,64 @@ int sr_aot_return_boundary_end(CpuState *s) {
         s->flow_kind = SR_FLOW_FATAL;
         s->flow_target = call_pc;
         sr_flight_fatal(SR_FLIGHT_KIND_FATAL_DISPATCH, call_pc, 0u, 0u);
-        return 1;
+        return NULL;
     }
+    return boundary;
+}
+
+/* The live frame a longjmp or an unwinder returned into (sr_aot_return_boundary_resume_live_frame).
+ * Its native body was abandoned mid-way, so the rest of the frame runs as this call's
+ * continuation, from the target with the $sp the guest restored, until it returns to
+ * this call's resume PC. The interpreter floor runs it; the native calls it makes
+ * run natively as usual. A callable native body at the target (a landing pad that
+ * discovery registered, #3576) is handed the frame at once and restores the $sp it
+ * was entered at, the frame's, over the one the frame's epilogue released, so the
+ * continuation owes this call's $sp, as the callee's structural return would.
+ *
+ * The call's record stays on the stack meanwhile, as a checked site's does, because the frame
+ * is still inside that call (#4301): a landing pad that runs a destructor ends in
+ * _Unwind_Resume, whose return leaves for a frame further out, and it is resolved here like any
+ * callee's. The caller of this function looks at the record again afterwards. */
+static void sr_aot_return_boundary_run_live_frame(CpuState *s, SrAotReturnBoundary *boundary) {
+    /* The continuation's own calls may move the record, so everything it needs is read now. */
+    const uint32_t target = (uint32_t)boundary->observed_target;
+    const uint32_t resume_pc = boundary->resume_pc;
+    const SrGuestInterpCallBoundary call = { .resume_pc = resume_pc,
+                                             .entry_sp = boundary->call_sp,
+                                             .owes_entry_sp = 1u,
+                                             .site_boundary = 1u };
+    /* A host wrapper of an abandoned body (the stack census) may have restored its own
+     * entry $sp on the way out; the frame runs on the $sp the guest restored. */
+    s->r[29] = boundary->resume_sp;
+    /* The record waits for a return again. It no longer describes the body its call entered,
+     * so a direct save state refuses the thread (sr_resume_describe). */
+    boundary->observed_target = 0u;
+    boundary->unwinding = 0u;
+    boundary->flags = 0u;
+    /* Generated code does not maintain s->pc; the interpreter's is its own. */
+    const uint32_t native_pc = s->pc;
+    const int result = dispatch_run_interp(s, target, &call, SR_DRAIN_CHAIN);
+    if (result >= 0 && s->flow_kind == SR_FLOW_NONE) s->pc = native_pc;
+    if (result < 0 && s->flow_kind != SR_FLOW_FATAL) {
+        s->flow_kind = SR_FLOW_FATAL;
+        s->flow_target = target;
+        sr_flight_fatal(SR_FLIGHT_KIND_FATAL_DISPATCH, resume_pc - 8u, target, resume_pc);
+    }
+}
+
+int sr_aot_return_boundary_end(CpuState *s) {
+    SrAotReturnBoundary *boundary = sr_aot_return_boundary_ending(s);
+    if (boundary == NULL) return 1;
 #ifdef SR_VERIFY
     sr_verify_end(s, boundary);
 #endif
+    /* A loop, not a nested call: a guest that throws and catches in a loop lands in the same
+     * frame each time, and each landing has unwound the one before it. */
+    while (boundary->unwinding == 3u && s->flow_kind != SR_FLOW_FATAL) {
+        sr_aot_return_boundary_run_live_frame(s, boundary);
+        boundary = sr_aot_return_boundary_ending(s);
+        if (boundary == NULL) return 1;
+    }
     sr_aot_return_boundary_depth--;
     sr_aot_return_boundary_top = sr_aot_return_boundary_depth
         ? &sr_aot_return_boundaries[sr_aot_return_boundary_depth - 1u] : NULL;
@@ -2890,36 +2944,6 @@ int sr_aot_return_boundary_end(CpuState *s) {
          * would have restored the callee's entry $sp, so the unwind restores it too. */
         s->r[29] = boundary->call_sp;
         return 0;
-    }
-    if (boundary->unwinding == 3u) {
-        /* The live frame a longjmp returned into (sr_aot_return_boundary_resume_live_frame).
-         * Its native body was abandoned mid-way, so the rest of the frame runs as this call's
-         * continuation, from the target with the $sp the guest restored, until it returns to
-         * this call's resume PC. The interpreter floor runs it; the native calls it makes
-         * run natively as usual. A callable native body at the target (a landing pad that
-         * discovery registered, #3576) is handed the frame at once and restores the $sp it
-         * was entered at, the frame's, over the one the frame's epilogue released, so the
-         * continuation owes this call's $sp, as the callee's structural return would. */
-        /* `boundary` was popped: the continuation's own calls reuse (and may move) its slot,
-         * so everything it needs is read now. */
-        const uint32_t target = (uint32_t)boundary->observed_target;
-        const uint32_t resume_pc = boundary->resume_pc;
-        const SrGuestInterpCallBoundary call = { .resume_pc = resume_pc,
-                                                 .entry_sp = boundary->call_sp,
-                                                 .owes_entry_sp = 1u };
-        /* A host wrapper of an abandoned body (the stack census) may have restored its own
-         * entry $sp on the way out; the frame runs on the $sp the guest restored. */
-        s->r[29] = boundary->resume_sp;
-        /* Generated code does not maintain s->pc; the interpreter's is its own. */
-        const uint32_t native_pc = s->pc;
-        const int result = dispatch_run_interp(s, target, &call, SR_DRAIN_CHAIN);
-        if (result >= 0 && s->flow_kind == SR_FLOW_NONE) s->pc = native_pc;
-        if (result < 0 && s->flow_kind != SR_FLOW_FATAL) {
-            s->flow_kind = SR_FLOW_FATAL;
-            s->flow_target = target;
-            sr_flight_fatal(SR_FLIGHT_KIND_FATAL_DISPATCH, resume_pc - 8u, target, resume_pc);
-        }
-        return s->flow_kind == SR_FLOW_FATAL;
     }
     if (!boundary->has_resume_pc || s->flow_kind != SR_FLOW_NONE ||
         boundary->observed_target == 0u) {

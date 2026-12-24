@@ -719,6 +719,92 @@ def _eh_return_into_a_landing_pad(*, computed_call: bool = False,
     return u, words
 
 
+def _throw_through_cleanups(levels: int = 1, *, loops: bool = False, pad_throws: bool = False,
+                            pad_catches: bool = False, over_release: int = 0
+                            ) -> tuple[dict[str, int], tuple[int, ...]]:
+    """A throw that passes ``levels`` frames with a destructor before F catches it (#4301).
+
+    F (frame 0x40) calls M1, M1 calls M2, the last M calls T, and T calls the unwinder U, which
+    sets a0 = 7 and returns into the last M's cleanup pad LC through eh_return's epilogue, as in
+    _eh_return_into_a_landing_pad. Each pad adds 0x10 to a0 and calls its own R
+    (_Unwind_Resume), whose eh_return epilogue returns into the pad of the frame outside it,
+    M1's into F's landing pad L (v0 = a0 + 0x100). So v0 = 0x107 + 0x10 * levels and
+    v1 = _PROBE_SP. With one level the labels are the ones #4301 names.
+
+    ``loops``: F throws and catches again until it did so a0 times (at least once).
+    ``pad_throws``: M1's pad calls T2, whose unwinder U2 throws a new exception, a0 = 0x20, to L.
+    ``pad_catches``: the same throw lands in a second pad of M1, which then calls R1: M1's
+    frame is landed in twice. ``over_release``: R1 also releases that many bytes above F's
+    frame. Returns (labels, words).
+    """
+    labels: dict[str, int] = {}
+    s0 = 16
+    for _pass in range(2):   # the first pass places the labels, the second uses them
+        at = labels.get
+        words: list[int] = []
+
+        def here(name: str | None = None, words: list[int] = words) -> int:
+            address = 0x1010 + 4 * len(words)
+            if name is not None:
+                labels[name] = address
+            return address
+
+        def enter(frame: int, words: list[int] = words) -> None:
+            words.extend([_addiu(_SP, _SP, -frame), _sw(_RA, frame - 4, _SP)])
+
+        def leave(frame: int, words: list[int] = words) -> None:
+            words.extend([_lw(_RA, frame - 4, _SP), _jr(_RA), _addiu(_SP, _SP, frame)])
+
+        def unwinder(name: str, pad: str, exception: int | None, moves: int,
+                     words: list[int] = words) -> None:
+            here(name)
+            enter(0x30)
+            words.extend([_lui(_T8, 0), _ori(_T8, _T8, labels.get(pad, 0)), _sw(_T8, 0x2C, _SP),
+                          _addiu(_T9, 0, moves), _sw(_T9, 0x10, _SP)])
+            if exception is not None:
+                words.append(_addiu(_A0, 0, exception))
+            words.extend([_lw(_V1, 0x10, _SP), _lw(_RA, 0x2C, _SP), _addiu(_SP, _SP, 0x30),
+                          _jr(_RA), _addu(_SP, _SP, _V1)])
+
+        here("F")
+        enter(0x40)
+        if loops:
+            words.append(_addu(s0, _A0, 0))
+        again = here()
+        words.extend([_jal(at("M1", 0)), _NOP, _j(at("DONE", 0)), _addiu(_V0, 0, 0x0DE0)])
+        here("L")
+        if loops:
+            words.append(_addiu(s0, s0, -1))
+            words.extend([_i(0x07, s0, 0, (again - (here() + 4)) >> 2), _NOP])   # bgtz s0, again
+        words.append(_addiu(_V0, _A0, 0x100))
+        here("DONE")
+        leave(0x40)
+        for level in range(1, levels + 1):
+            here(f"M{level}")
+            enter(0x20)
+            words.extend([_jal(at("T" if level == levels else f"M{level + 1}", 0)), _NOP])
+            leave(0x20)
+            here(f"LC{level}")
+            if level == 1 and (pad_throws or pad_catches):
+                words.extend([_jal(at("T2", 0)), _NOP, _BREAK, _NOP])
+                here("LC1B")
+            words.extend([_addiu(_A0, _A0, 0x10), _jal(at(f"R{level}", 0)), _NOP, _BREAK, _NOP])
+        thrower = [("T", "U", f"LC{levels}", 7, 0x20)]
+        if pad_throws or pad_catches:
+            thrower.append(("T2", "U2", "LC1B" if pad_catches else "L", 0x20,
+                            0x20 if pad_catches else 0x40))
+        for t, u, pad, exception, moves in thrower:
+            here(t)
+            enter(0x20)
+            words.extend([_jal(at(u, 0)), _NOP])
+            leave(0x20)
+            unwinder(u, pad, exception, moves)
+        for level in range(1, levels + 1):
+            unwinder(f"R{level}", "L" if level == 1 else f"LC{level - 1}", None,
+                     0x20 + (over_release if level == 1 else 0))
+    return labels, _probe_program(words)
+
+
 # _inline_call_into_a_piece: H's `jal K` (K unregistered, so the interpreter runs it inline),
 # K's `j P` (P native) and P's return into the rest of H, at H's resume after `jal K`.
 _INLINE_H, _INLINE_K, _INLINE_P = 0x1030, 0x1050, 0x1058
@@ -1569,6 +1655,7 @@ static CpuState g_probe_state;
 static size_t g_probe_top;
 static int g_probe_ran;
 static uint32_t g_probe_host_entry;
+static int g_probe_in_callback;
 
 /* "neighbour": the second stack runs once, to its first switch, and records its top, so the
  * probe can report whether that stack lies directly below its own (0: not measured). */
@@ -1585,7 +1672,19 @@ static void probe_body(void *arg) {
     if (g_probe_host_entry) {
         /* "host-entry ADDR": enter ADDR as thread start does, whichever tier runs it. */
         if (sr_coro_stack_remaining(&g_probe_top)) {
+            SrAotReturnBoundaryScope scope;
+            if (g_probe_in_callback) {
+                /* "callback ADDR": as the kernel runs a callback over an interrupted thread.
+                 * The thread is inside a call its code at PROBE_BASE made, in a frame of 0x40. */
+                if (sr_aot_return_boundary_begin(&g_probe_state, PROBE_BASE + 8u, PROBE_BASE, 1u))
+                    exit(25);
+                g_probe_state.r[29] -= 0x40u;
+                sr_aot_return_boundary_scope_begin(&scope);
+            }
             dispatch_from_host(&g_probe_state, g_probe_host_entry);
+            if (g_probe_in_callback &&
+                sr_aot_return_boundary_scope_end(&g_probe_state, &scope, "probe callback"))
+                exit(26);
             g_probe_ran = 1;
         }
     } else if (sr_coro_stack_remaining(&g_probe_top) && fn) {
@@ -1657,7 +1756,8 @@ int main(int argc, char **argv) {
     const int pair = argc > 2 && strncmp(argv[2], "pair", 4) == 0;
     /* "no-bounds": the scheduler is on but no stack-bounds query is installed. */
     const int no_bounds = argc > 2 && strcmp(argv[2], "no-bounds") == 0;
-    g_probe_host_entry = argc > 3 && strcmp(argv[2], "host-entry") == 0
+    g_probe_in_callback = argc > 3 && strcmp(argv[2], "callback") == 0;
+    g_probe_host_entry = argc > 3 && (g_probe_in_callback || strcmp(argv[2], "host-entry") == 0)
         ? (uint32_t)strtoul(argv[3], NULL, 0) : 0u;
 #ifdef PROBE_RUNTIME_MODULE
     const SrModuleCode *module = sr_module_code_at(0);
@@ -3566,14 +3666,12 @@ class GeneratedCallDepthTests(unittest.TestCase):
 
     def test_eh_return_mutants_fail_for_their_semantic(self):
         u, words = _eh_return_into_a_landing_pad()
-        pad = " " * 49
-        owed = ("const SrGuestInterpCallBoundary call = { .resume_pc = resume_pc,\n"
-                f"{pad}.entry_sp = boundary->call_sp,\n"
-                f"{pad}.owes_entry_sp = 1u }};")
+        pad = " " * 45
+        owed = f"{pad}.entry_sp = boundary->call_sp,\n{pad}.owes_entry_sp = 1u,\n"
         # E1: the continuation owes nothing, as before #3576: L's exit leaves F's frame.
         self._assert_mutant_fails(
             "E1-continuation-owes-no-sp", words, (0,),
-            {"recomp.c": (owed, "const SrGuestInterpCallBoundary call = { .resume_pc = resume_pc };")},
+            {"recomp.c": (owed, "")},
             lambda r: r[0][0] != 0 or r[0][2].get("v1") != _PROBE_SP,
         )
         # E2: the continuation owes the $sp the guest restored (F's frame), not the call's.
@@ -3581,6 +3679,116 @@ class GeneratedCallDepthTests(unittest.TestCase):
             "E2-continuation-owes-the-resume-sp", words, (0,),
             {"recomp.c": (".entry_sp = boundary->call_sp,", ".entry_sp = boundary->resume_sp,")},
             lambda r: r[0][0] != 0 or r[0][2].get("v1") != _PROBE_SP,
+        )
+
+    # --- a rethrow: a cleanup pad calls _Unwind_Resume, which returns further out (#4301) ----
+
+    def _run_throw(self, program, *omitted, mode=(), n=0):
+        """Build and run one _throw_through_cleanups program with the named bodies interpreted."""
+        labels, words = program
+        with scratch_dir.TemporaryDirectory(prefix="depth_probe_") as tmp:
+            exe, output = _build_depth_probe(
+                words, Path(tmp),
+                codegen_args=tuple(f"--omit-aot=0x{labels[name]:08x}" for name in omitted))
+            self.assertIsNotNone(exe, output)
+            return _run_depth_probe(exe, n, *(hex(labels[m]) if m in labels else m for m in mode),
+                                    timeout=60)
+
+    def _assert_caught(self, result, v0):
+        rc, output, fields = result
+        self.assertEqual(rc, 0, output)
+        self.assertEqual(fields.get("v0"), v0, output)
+        self.assertEqual(fields.get("sp"), _PROBE_SP, output)
+        self.assertGreater(fields.get("unwinds", 0), 0, output)
+
+    def test_a_rethrow_from_a_cleanup_pad_lands_in_the_outer_frame(self):
+        # U returns into M's cleanup pad LC, which runs as the rest of M's call. LC calls R,
+        # and R's return leaves M for F's landing pad. Before (#4301): M's call was off the
+        # boundary stack while LC ran, a dispatch-owned one stood in its place, and the
+        # second unwind stopped there: AOT_RETURN_TARGET_MISMATCH, 0x1058 to 0x1028.
+        program = _throw_through_cleanups()
+        self.assertEqual([program[0][name] for name in ("L", "M1", "LC1", "T", "U", "R1")],
+                         [0x1028, 0x1038, 0x1054, 0x1068, 0x1084, 0x10B8])
+        for omitted in ((), ("R1",), ("M1",), ("LC1",), ("U",)):
+            with self.subTest(interpreted=omitted):
+                self._assert_caught(self._run_throw(program, *omitted), 0x117)
+
+    def test_nested_rethrows_reach_the_catching_frame(self):
+        three = _throw_through_cleanups(3)
+        # The pad's own throw replaces the first exception: a0 = 0x20, straight to L.
+        throws = _throw_through_cleanups(pad_throws=True)
+        # The same throw lands in M1's frame again, whose second pad then rethrows: M's call
+        # is landed in twice, the second time out of its own continuation.
+        catches = _throw_through_cleanups(pad_catches=True)
+        for name, program, omitted, v0 in (
+                ("three levels", three, (), 0x137),
+                ("three levels, pads interpreted", three, ("LC1", "LC2", "LC3"), 0x137),
+                ("three levels, frames interpreted", three, ("M1", "M2", "M3"), 0x137),
+                ("three levels, a resume interpreted", three, ("R2",), 0x137),
+                ("the pad throws", throws, (), 0x120),
+                ("the pad throws, interpreted", throws, ("LC1",), 0x120),
+                ("the pad catches", catches, (), 0x130),
+                ("the pad catches, interpreted", catches, ("LC1",), 0x130)):
+            with self.subTest(name):
+                self._assert_caught(self._run_throw(program, *omitted), v0)
+
+    def test_a_rethrow_lands_in_a_threads_own_entry_frame(self):
+        # The host enters F as thread start does, so F's own call is the host's.
+        for loops, n, v0 in ((False, 0, 0x117), (True, 50, 0x117)):
+            for omitted in ((), ("LC1",)):
+                with self.subTest(loops=loops, interpreted=omitted):
+                    self._assert_caught(
+                        self._run_throw(_throw_through_cleanups(loops=loops), *omitted,
+                                        mode=("host-entry", "F"), n=n), v0)
+        # An interpreted F that the host enters has no call record to land on: a named stop.
+        rc, output, _fields = self._run_throw(_throw_through_cleanups(), "F",
+                                              mode=("host-entry", "F"))
+        self.assertEqual(rc, 1, output)
+        self.assertIn("AOT_RETURN_TARGET_MISMATCH: linked call at 0x00001058", output)
+
+    def test_a_rethrow_with_no_outer_frame_stops_by_name(self):
+        # R releases a frame no live call encloses. The stop is the one it always was: it
+        # names the call to R.
+        program = _throw_through_cleanups(over_release=0x40)
+        rc, output, _fields = self._run_throw(program)
+        self.assertEqual(rc, 1, output)
+        self.assertIn("SEMANTIC_BOUNDARY: AOT_RETURN_TARGET_MISMATCH: linked call at 0x00001058 "
+                      "resumed at 0x00001060 but its guest jr $ra target was 0x00001028; "
+                      "stopping before the AOT continuation", output)
+
+    def test_a_rethrow_never_leaves_a_callback(self):
+        # The kernel runs M as a callback over a thread whose frame is F's size. The pad's
+        # rethrow aims at that interrupted frame, below the callback's floor.
+        rc, output, _fields = self._run_throw(_throw_through_cleanups(), mode=("callback", "M1"))
+        self.assertEqual(rc, 1, output)
+        self.assertIn("AOT_RETURN_TARGET_MISMATCH: linked call at 0x00001058", output)
+
+    def test_throwing_in_a_loop_needs_no_more_host_stack(self):
+        # Every landing ends the one before it, so 100,000 throws need the stack of three.
+        labels, words = _throw_through_cleanups(loops=True)
+        for omitted in ((), ("LC1",), ("M1",)):
+            args = tuple(f"--omit-aot=0x{labels[name]:08x}" for name in omitted)
+            with self.subTest(interpreted=omitted):
+                _generated, (few, many) = self._probe(words, (3, 100000), codegen_args=args)
+                self._assert_caught(few, 0x117)
+                self._assert_caught(many, 0x117)
+                self.assertEqual(many[2]["unwinds"], 200000, many[1])
+                self.assertEqual(many[2]["native_bytes"], few[2]["native_bytes"], many[1])
+
+    def test_rethrow_mutants_fail_for_their_semantic(self):
+        # R1: the call is a wall while its frame's pad runs, as before the fix.
+        self._assert_mutant_fails(
+            "R1-a-continued-call-walls-the-rethrow", _throw_through_cleanups()[1], (0,),
+            {"recomp.c": ("    boundary->unwinding = 0u;\n    boundary->flags = 0u;",
+                          "    boundary->unwinding = 0u;\n    boundary->dispatch_owned = 1u;")},
+            lambda r: r[0][0] == 1 and "linked call at 0x00001058 resumed at 0x00001060 but its "
+            "guest jr $ra target was 0x00001028" in r[0][1],
+        )
+        # R2: a frame is landed in only once: the pad's second landing never runs.
+        self._assert_mutant_fails(
+            "R2-a-frame-is-landed-in-once", _throw_through_cleanups(pad_catches=True)[1], (0,),
+            {"recomp.c": ("    while (boundary->unwinding == 3u &&", "    if (boundary->unwinding == 3u &&")},
+            lambda r: r[0][0] != 0 or r[0][2].get("v0") != 0x130,
         )
 
     def test_an_interpreted_longjmp_reaches_the_setjmp_frame(self):

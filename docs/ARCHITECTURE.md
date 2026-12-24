@@ -813,7 +813,13 @@ return (`sr_aot_return_boundary_capture_tail_return`), and the call site's end c
 frames in between. Only the innermost live call with that resume PC counts, and never past a
 dispatch-owned call or a callback or interrupt floor. A linked call the interpreter makes from a
 TAIL step, or from a run a checked generated site began, is a checked call too, so such a return
-can unwind through it. A move of a loaded word into `$sp` (`lw a1, ...; move sp, a1`) is a load
+can unwind through it. A `jr $ra` into the middle of a live frame (a longjmp, or a C++ throw that
+lands in a landing pad) runs the rest of that frame as the continuation of the call the frame is
+in, `sr_aot_return_boundary_run_live_frame`. That call's record stays on the boundary stack
+meanwhile, so a landing pad that runs a destructor and calls `_Unwind_Resume` can return into a
+frame further out (#4301). When the continuation ends, the call's end check looks at the record
+again; a second landing in the same frame is another turn of that loop, so a guest that throws
+and catches in a loop uses no more host stack. A move of a loaded word into `$sp` (`lw a1, ...; move sp, a1`) is a load
 of `$sp`, in generated code and in the interpreter alike. A link write replaces any loaded word
 in its destination register before the delay slot can read it.
 
