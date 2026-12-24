@@ -74368,6 +74368,112 @@ static void test_pad_late_through_the_boundary(void) {
     pad_late_teardown();
 }
 
+/* #4715: the refused display waits under late pad sampling, each through its own handler with interrupts
+ * and dispatch turned off one at a time by the guest calls that do it. This records what the runtime
+ * does today; which refusals should end the update's measurement is the issue's open decision, and
+ * `ends` is the column that decision changes. Whatever it says, the results and their order stay: an
+ * invalid Multi count answers first, then the wait-context refusal, and a refused call never parks.
+ * A refusal that leaves the update open costs its sample only if the next boundary comes before a
+ * wait that is granted. */
+typedef struct {
+    uint32_t nid, arg0;
+    int off;                             /* 0 nothing, 1 interrupts, 2 dispatch */
+    int then_wait;                       /* a granted wait follows, or the next update's boundary */
+    uint32_t ret;
+    int called, open_after;
+} PadRefusedWait;
+static PadRefusedWait s_pad_refused;
+
+static void pad_refused_wait_body(void *arg) {
+    (void)arg;
+    PadRefusedWait *r = &s_pad_refused;
+    CpuState cpu;
+    sr_enhancement_update_begin();       /* held; the test resumes it at the end of the hold */
+    s_pad_host_ns = s_pad_vblank_ns + 18u * PAD_MS;   /* the work ran past its VBLANK */
+    memset(&cpu, 0, sizeof(cpu));
+    uint32_t token = 0u;
+    if (r->off == 1) token = sr_syscall(&cpu, NID_SCE_KERNEL_CPU_SUSPEND_INTR);
+    if (r->off == 2) token = sr_syscall(&cpu, NID_SCE_KERNEL_SUSPEND_DISPATCH_THREAD);
+    memset(&cpu, 0, sizeof(cpu));
+    cpu.r[4] = r->arg0;
+    r->ret = sr_syscall(&cpu, r->nid);
+    r->called = 1;
+    r->open_after = ace_pad_plan()->open;
+    memset(&cpu, 0, sizeof(cpu));
+    cpu.r[4] = token;
+    if (r->off == 1) (void)sr_syscall(&cpu, NID_SCE_KERNEL_CPU_RESUME_INTR);
+    if (r->off == 2) (void)sr_syscall(&cpu, NID_SCE_KERNEL_RESUME_DISPATCH_THREAD);
+    memset(&cpu, 0, sizeof(cpu));
+    if (r->then_wait) (void)sr_syscall(&cpu, NID_CNW_WAIT_VBLANK_START);
+    else sr_enhancement_update_begin();
+    s_ctrlc_parks++;
+    selftest_park_on_scheduler();
+}
+
+static void test_pad_late_refused_display_waits(void) {
+    static const struct {
+        const char *name;
+        uint32_t nid, arg0;
+        int off;
+        uint32_t ret;
+        int ends;
+    } cells[] = {
+        {"WaitVblankStart, interrupts off", NID_CNW_WAIT_VBLANK_START, 0u, 1, CNW_ERR, 1},
+        {"WaitVblankStart, dispatch off", NID_CNW_WAIT_VBLANK_START, 0u, 2, CNW_ERR, 1},
+        {"WaitVblank, interrupts off", NID_CNW_WAIT_VBLANK, 0u, 1, CNW_ERR, 0},
+        {"WaitVblank, dispatch off", NID_CNW_WAIT_VBLANK, 0u, 2, CNW_ERR, 0},
+        {"WaitVblankStartCB, interrupts off", NID_SCE_DISPLAY_WAIT_VBLANK_START_CB, 0u, 1, CNW_ERR, 0},
+        {"WaitVblankStartCB, dispatch off", NID_SCE_DISPLAY_WAIT_VBLANK_START_CB, 0u, 2, CNW_ERR, 0},
+        {"WaitVblankCB, interrupts off", NID_SCE_DISPLAY_WAIT_VBLANK_CB, 0u, 1, CNW_ERR, 0},
+        {"WaitVblankCB, dispatch off", NID_SCE_DISPLAY_WAIT_VBLANK_CB, 0u, 2, CNW_ERR, 0},
+        {"StartMulti(1), interrupts off", NID_SCE_DISPLAY_WAIT_VBLANK_START_MULTI, 1u, 1, CNW_ERR, 0},
+        {"StartMulti(1), dispatch off", NID_SCE_DISPLAY_WAIT_VBLANK_START_MULTI, 1u, 2, CNW_ERR, 0},
+        {"StartMultiCB(1), interrupts off", NID_SCE_DISPLAY_WAIT_VBLANK_START_MULTI_CB, 1u, 1, CNW_ERR, 0},
+        {"StartMultiCB(1), dispatch off", NID_SCE_DISPLAY_WAIT_VBLANK_START_MULTI_CB, 1u, 2, CNW_ERR, 0},
+        {"StartMulti(0)", NID_SCE_DISPLAY_WAIT_VBLANK_START_MULTI, 0u, 0, 0x800001feu, 0},
+        {"StartMulti(0), interrupts off", NID_SCE_DISPLAY_WAIT_VBLANK_START_MULTI, 0u, 1, 0x800001feu, 0},
+        {"StartMulti(-1), dispatch off", NID_SCE_DISPLAY_WAIT_VBLANK_START_MULTI, 0xffffffffu, 2, 0x800001feu, 0},
+        {"StartMultiCB(0x80000000)", NID_SCE_DISPLAY_WAIT_VBLANK_START_MULTI_CB, 0x80000000u, 0, 0x800001feu, 0},
+        {"StartMultiCB(-1), interrupts off", NID_SCE_DISPLAY_WAIT_VBLANK_START_MULTI_CB, 0xffffffffu, 1, 0x800001feu, 0},
+        {"StartMultiCB(0), dispatch off", NID_SCE_DISPLAY_WAIT_VBLANK_START_MULTI_CB, 0u, 2, 0x800001feu, 0},
+    };
+    for (size_t i = 0; i < sizeof cells / sizeof cells[0]; i++)
+        for (int then_wait = 0; then_wait < 2; then_wait++) {
+            pad_late_fixture();
+            const AcePadPlan *p = ace_pad_plan();
+            const uint64_t t = s_pad_vblank_ns, measured = p->measured;
+            s_pad_refused = (PadRefusedWait){cells[i].nid, cells[i].arg0, cells[i].off, then_wait, 0u, 0, 0};
+            TCB *u = liveness_start_waiter(pad_refused_wait_body, 0x2d25u, 30);
+            s_cur = -1;
+            char msg[224];
+            snprintf(msg, sizeof msg, "pad refusal, %s: the update is held first", cells[i].name);
+            expect(u && u->state == TH_WAIT_DELAY && p->held_updates == 1u, msg);
+            s_pad_host_ns = t + 12u * PAD_MS;
+            vm_run(u);
+            s_cur = -1;
+            snprintf(msg, sizeof msg, "pad refusal, %s: answers 0x%08x at once (got 0x%08x)", cells[i].name,
+                     cells[i].ret, s_pad_refused.ret);
+            expect(s_pad_refused.called && s_pad_refused.ret == cells[i].ret, msg);
+            snprintf(msg, sizeof msg, "pad refusal, %s: the measurement %s", cells[i].name,
+                     cells[i].ends ? "ends there" : "stays open");
+            expect(s_pad_refused.open_after == !cells[i].ends, msg);
+            if (then_wait) {
+                snprintf(msg, sizeof msg, "pad refusal, %s: with a granted wait after it the update is "
+                         "measured once, late, and none is lost", cells[i].name);
+                expect(u->state == TH_WAIT_OBJ && u->wait_obj == VBLANK_WAIT_OBJ && !p->open &&
+                           p->measured == measured + 1u && p->late_held == 1u && p->unmeasured == 0u, msg);
+            } else {
+                snprintf(msg, sizeof msg, "pad refusal, %s: with the next boundary after it %s",
+                         cells[i].name, cells[i].ends ? "no sample is lost" : "its sample and the warm count are lost");
+                expect(p->unmeasured == (cells[i].ends ? 0u : 1u) &&
+                           p->measured == measured + (cells[i].ends ? 1u : 0u) &&
+                           p->warm == (cells[i].ends ? ACE_PAD_WARM : 0u), msg);
+            }
+            liveness_finish_waiter(u);
+            pad_late_teardown();
+        }
+}
+
 /* #4656: a VBLANK wait reports how many VBLANKs its own service point delivered before the
  * thread registered, so a wait that found an edge due and undelivered is told from one that did
  * not. Counting only: the wait still blocks for the next edge either way.
@@ -85376,6 +85482,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_bulk_clock_reads_are_side_effect_free();
     test_display_queries_do_not_progress_display();
     test_vcount_tracks_elapsed_source_periods();
+    test_pad_late_refused_display_waits();
     test_vblank_wait_reports_owed_episodes();
     test_flip_wait_cost_is_counted();
     test_vcount_freezes_while_cpu_interrupts_are_masked();
