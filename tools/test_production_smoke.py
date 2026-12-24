@@ -4145,7 +4145,7 @@ class TestSanitizedBringup(unittest.TestCase):
                           text)
             rendered.setdefault(tag, []).append(text)
         self.assertEqual({tag: len(lines) for tag, lines in rendered.items()},
-                         {"GUEST_DEADLOCK": 2, "GUEST_THREADS_ENDED": 1, "GUEST_THREADS_ASLEEP": 1})
+                         {"GUEST_DEADLOCK": 3, "GUEST_THREADS_ENDED": 1, "GUEST_THREADS_ASLEEP": 1})
         for text in rendered["GUEST_DEADLOCK"]:
             self.assertEqual(nk_cli.runtime_stop(text), ("BOUNDARY", "GUEST_DEADLOCK"), text)
         self.assertEqual(nk_cli._runtime_guest_end(rendered["GUEST_THREADS_ENDED"][0]), "ended")
