@@ -404,8 +404,10 @@ go on decides the transition:
   query replaces a lost surface first; when that turns the renderer terminal the query returns
   -1, and the pause ends so the game meets the terminal renderer, as after a failed overlay
   present.
+- A lost device (`VK_ERROR_DEVICE_LOST`) makes the renderer terminal until the graphics are made
+  again ([below](#a-lost-graphics-device-5857)); the rest of this list is terminal for good.
 - The renderer turns terminal (`sdl3vk_renderer_terminal()`; every later present returns -1 at
-  once) when the device is lost, a fence wait fails (the frame's work may still run),
+  once) when a fence wait fails (the frame's work may still run),
   or any step between a successful acquire and the submit fails (the image stays acquired and its
   semaphore stays to be signalled, and neither can be handed back without a present). It also
   turns terminal when the swapchain cannot be rebuilt: the queue-idle wait fails,
@@ -470,7 +472,8 @@ go on decides the transition:
   (`sdl3vk: <reason>; the renderer is terminal`): the line of the step that failed (a fence
   wait with its `VkResult`, a swapchain rebuild step), or the present's own reason when no step
   below it printed one. The lifecycle and terminal-fault cells count these lines.
-- Only `sdl3vk_shutdown` leaves the terminal state, and a later `sdl3vk_init` starts afresh.
+- Only `sdl3vk_shutdown`, after which a later `sdl3vk_init` starts afresh, and the restart of a
+  lost device leave the terminal state.
 
 `sdl3vk_lifecycle_selftest` (inside `gpu-capture-selftest`) checks two kinds of fault with the
 validation layer on, and expects no leaked object and no validation error from either:
@@ -498,6 +501,46 @@ the selftest build (`SR_VIDEOREC_SELFTEST`), so that case runs on every host. Th
 `surface-lost` leg of `gpu-capture-selftest` checks that a present that met the loss is not
 shown, the renderer is not terminal and the next present is shown. These run on desktop
 drivers; they do not show what an Android device does.
+
+## A lost graphics device (#5857)
+
+A driver that restarts (an update, a crash, a graphics card taken away) loses the device and all
+that was made on it. The game goes on:
+
+- **One answer.** Every call that can return `VK_ERROR_DEVICE_LOST` reports it to
+  `sdl3vk_device_lost_at` with the step that saw it: the presents, the pause overlay's and their
+  waits in `sdl3vk.c`; every `VKC` call, submit, wait, readback and memory allocation in `ge_gpu.c`;
+  and the waits of the in-game UI, smooth motion, FSR 1 and Anime4K, which get theirs through
+  `sdl3vk_get_vk`'s `get_instance_proc_addr`. The first report prints one line with the step and
+  the last work given to the graphics card (`sdl3vk_note_gpu_work`), so a draw of ours that loses
+  the device is not hidden by the restart.
+- **Until the restart** nothing is recorded, submitted, waited for or read back. Vulkan counts
+  everything on a lost device as finished ("Lost Device" in the specification), so objects are
+  destroyed without a wait. A CPU read of pixels only the lost device had gets what guest VRAM
+  holds, said once for each loss; the game's next frames draw the rest anew.
+- **The restart** (`sdl3vk_device_restart`, called by `gui_renderer_lost_check` at the end of a
+  present, before the next one, in the pause menu and before a dialog opens) releases the users'
+  objects and the presenter's, then makes a new instance and surface, picks the graphics card again,
+  and makes the device, the swapchain and the users' objects. The GE's pictures come from guest
+  VRAM; textures and pipelines are made again when a draw needs them. The pipeline cache file is
+  read again if the card and driver still match its header, and is not written from the lost device.
+- **Tries.** One at once, then at most one a second, ten in all; the count starts over only after 30
+  seconds without a loss, so a driver that loses the device again at once ends the tries. In the
+  first five a card of a lower kind than the run had is not taken: the driver may still be on its
+  way back. While the app is in the background no try is spent. After the last try the run ends at
+  the `graphics-device-lost` stop.
+- **Meanwhile** the guest's time and the sound stand still (`sched_host_pump_held`), and presses
+  made then reach neither the game nor a dialog. A window closed then ends the run.
+- **Who comes back.** The GE and the in-game UI must, or the try failed. Smooth motion and the
+  upscalers say so and stay off when the new device cannot run them; a texture dump ends with its
+  exit line and can be started again; the recorder goes on in the size it had, without the pictures
+  the lost device still held.
+
+The restart cells of `gpu-capture-selftest` (`sdl3vk_restart_selftest`) and the `device-lost` cell
+of `gpu-coherence-selftest` make the loss up at each place, under the validation layer. A made-up
+loss leaves a working device with work on it, so `sdl3vk_device_lost_at` waits for that work, once,
+and only then: from there on both look the same. A real driver restart has to be tried by hand: on
+Windows, `Win+Ctrl+Shift+B` restarts the graphics driver.
 
 ## Render scale and render targets read as textures (#2052)
 

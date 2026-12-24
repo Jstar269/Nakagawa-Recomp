@@ -2377,6 +2377,10 @@ the storing pc (`arg0`), the store address (`arg1`), the width and a known bit (
 (`arg3`). `watch` fires at the first change, which may be the first write seen. Use
 `checkpoint:31:N:0` to stop at a later one. The `SR_WATCH:` stderr line is unchanged.
 
+A lost graphics device ([#5857](../src/rt/gpu_sdl3vk/README.md#a-lost-graphics-device-5857)) is kind
+32 in the `present` class: `arg0` numbers the loss in this run, and `arg1` is 0 when it was seen, 1
+when the graphics were made again and 2 when that was given up.
+
 A mode check is arithmetic on the event being recorded. It never sleeps, yields, takes a lock,
 reads the environment or touches the heap. The only extra host work is the one bundle write at
 the freeze. With `SR_FLIGHT_TRIGGER` unset no mode is armed.
@@ -2506,6 +2510,8 @@ When the program crashes (access violation, etc.), the crash reporter dumps:
 5. **Guest registers** — Full PSP CpuState (PC, SP, RA, all GPRs, HI/LO, FCR31)
 6. **Guest symbols** — `PC symbol:` and `RA symbol:` lines, only in a build with a symbol map
    ([below](#naming-generated-functions-from-a-symbol-map))
+7. **Lost graphics** — how often the graphics device was lost in this run, with the step that saw the
+   last loss and the last work given to the graphics card; only when it was lost
 
 Example output:
 

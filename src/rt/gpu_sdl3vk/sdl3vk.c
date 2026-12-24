@@ -6732,8 +6732,8 @@ static void restart_on_this_stack(void *arg) {
     fflush(stderr);
 }
 
-/* Making a surface and a window's teardown reach Java on Android, and a driver's start wants more
- * stack than a guest coroutine has, so all of it runs on the thread stack (as the shutdown does). */
+/* Taking the window's events reaches Java on Android, and this can run on a guest coroutine, so all
+ * of it runs on the thread stack, as the shutdown does (sr_coro_call_on_thread_stack). */
 int sdl3vk_device_restart(const Sdl3VkDeviceUsers *users) {
     RestartCall call = { users, -1 };
     if (!users || !s_win || !sdl3vk_device_lost()) return -1;

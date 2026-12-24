@@ -3046,7 +3046,8 @@ static int display_cpu_source_current(uint32_t fbaddr, int fmt, uint32_t stride)
 #if defined(SR_SDL3VK) && !defined(SR_GUI_DIALOG_RENDER_SELFTEST)
 /* gui_present's end with the SDL3 presenter, after whichever present ran (the GPU's, the CPU's
  * or none): Ace's pacing step, the render-fallback window, and the restart of lost graphics (#5857)
- * or the stop of a renderer that has turned terminal (#3741). One step, so the selftest runs the code every flip ends with. */
+ * or the stop of a renderer that has turned terminal (#3741). One step, so the selftest runs the
+ * code every flip ends with. */
 static void gui_present_end(int accepted, int display_busy) {
     gui_ace_presented(accepted, display_busy);
     gui_render_fallback_presented(accepted);
@@ -4142,9 +4143,9 @@ static int gui_dialog_automation(void) {
 
 #if defined(SR_SDL3VK) && !defined(SR_GUI_DIALOG_RENDER_SELFTEST)
 /* A renderer that has turned terminal (sdl3vk_renderer_terminal: the graphics device was lost and
- * could not be made again, or presenting could not be recovered) never shows another frame, so the game would go on
- * running behind a frozen picture (#3741). The first present that finds it so makes it a named
- * stop: one RENDERER_LOST line, the stop event the player names the run's end by
+ * could not be made again, or presenting could not be recovered) never shows another frame, so the
+ * game would go on running behind a frozen picture (#3741). The first present that finds it so makes
+ * it a named stop: one RENDERER_LOST line, the stop event the player names the run's end by
  * (player_read_semantic_stop; written with no t_ns, the shape that reader accepts), and then the
  * orderly quit that closing the window makes (gui_quit_request), so the guest's exit callback is
  * still notified and the driver returns. The window closes, and the launcher shows the stop as

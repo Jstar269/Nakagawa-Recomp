@@ -336,7 +336,8 @@ typedef struct {
     struct OskHitMap *keyboard_hits; /* optional output in swapchain pixels */
 } Sdl3VkUiPass;
 void sdl3vk_set_ui_pass(int (*pass)(const Sdl3VkUiPass *frame));
-/* Whether the frame reached the presentation engine, and whether the renderer stopped.
+/* Whether the frame reached the presentation engine, and whether the renderer stopped for good (a
+ * lost device that may be made again, sdl3vk_device_lost, has not).
  * Called after a present with a UI pass, or when a present encounters a terminal renderer. */
 void sdl3vk_set_ui_done(void (*done)(int presented, int terminal));
 
@@ -631,7 +632,7 @@ int  sdl3vk_input_claimed(void);
  * its byte order (rgba 1: R,G,B,A in memory; 0: B,G,R,A); it returns 1 with the size, 0 when
  * no image can be shown now (minimised, no swapchain, or a surface format with another layout),
  * and -1 when the renderer is terminal, as when the lost window surface it replaces first
- * cannot be replaced (#360). */
+ * cannot be replaced (#360), or until a lost device is made again (sdl3vk_device_restart). */
 int  sdl3vk_overlay_extent(int *w, int *h, int *rgba);
 /* Shows the overlay image. px (w*h pixels of `pitch` bytes per row, at the current extent)
  * replaces the uploaded image; NULL shows the last one again. These presents are not game
