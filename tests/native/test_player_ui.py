@@ -4807,6 +4807,29 @@ class NativePlayerUiTests(unittest.TestCase):
                 path = shown[len(before):-len(after)].replace("\\", "/")
                 self.assertTrue(path.endswith("/dedicated-data-root/saves/" + "".join(record.split())), path)
 
+    def test_next_ui_saves_say_when_the_stick_has_no_record(self) -> None:
+        """#5943: with a shared stick but no nakagawa-saves.json, the Saves page names the folder
+        the file goes in. Enter on the control it opens on (Back) changes nothing."""
+        fixture = {
+            "Memory Stick/PSP/SAVEDATA/TEST00005_SLOT/DATA.BIN": b"on the stick",
+            "TEST00005/PSP/SAVEDATA/TEST00005_SLOT/DATA.BIN": b"older",
+        }
+        run = self.next_ui_run(
+            "library",
+            ("WAIT_MS=200", "KEY_RETURN", "WAIT_MS=200", "KEY_RETURN", "WAIT_MS=300", "KEY_RETURN",
+             "WAIT_MS=200"),
+            dedicated_data_root=True, save_fixture=dict(fixture))
+        stdout = run["stdout"]
+        assert isinstance(stdout, str)
+        prefix = "[PLAYER_UI_TEST] saves_problem text="
+        drawn = {"".join(line[len(prefix):].split()) for line in stdout.splitlines()
+                 if line.startswith(prefix)}
+        self.assertEqual(len(drawn), 1, stdout)
+        shown = drawn.pop().replace("\\", "/")
+        self.assertTrue(shown.startswith("Thefilenakagawa-saves.jsonismissingfromyoursaves."), shown)
+        self.assertTrue(shown.endswith("/dedicated-data-root/saves"), shown)
+        self.assertEqual(run["save_fixture"], fixture)
+
     def test_next_ui_add_save_picker_and_replacement(self) -> None:
         """A desktop pick is borrowed through the entire confirmation and survives either answer."""
         name = "TEST00005_SLOT"

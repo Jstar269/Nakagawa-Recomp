@@ -364,16 +364,8 @@ static bool launch_resolve_loose_content_roots(
     return true;
 }
 
-/* Confirm a directory exists and can actually be written to.
- *
- * nk_platform_dir_exists answers a different question: a directory under
- * Program Files or /usr/lib exists and is still unwritable for the user the
- * runtime runs as. Save data that silently fails to persist is worse than a
- * launch that reports it has nowhere to write, so this probes for real. */
-static bool ensure_writable_dir(const char *path) {
-    if (!path || !*path) return false;
-    if (!nk_platform_dir_exists(path) && !nk_platform_mkdir_p(path)) return false;
-
+/* Whether a file can be made in the folder `path`: one is made and removed again. */
+static bool dir_takes_a_file(const char *path) {
     char probe[NK_MAX_PATH * 2];
     int w = snprintf(probe, sizeof(probe), "%s%c.nk_write_probe", path, nk_platform_path_separator());
     if (w <= 0 || (size_t)w >= sizeof(probe)) return false;
@@ -387,6 +379,18 @@ static bool ensure_writable_dir(const char *path) {
     fclose(f);
     nk_remove_utf8(probe);
     return true;
+}
+
+/* Confirm a directory exists and can actually be written to.
+ *
+ * nk_platform_dir_exists answers a different question: a directory under
+ * Program Files or /usr/lib exists and is still unwritable for the user the
+ * runtime runs as. Save data that silently fails to persist is worse than a
+ * launch that reports it has nowhere to write, so this probes for real. */
+static bool ensure_writable_dir(const char *path) {
+    if (!path || !*path) return false;
+    if (!nk_platform_dir_exists(path) && !nk_platform_mkdir_p(path)) return false;
+    return dir_takes_a_file(path);
 }
 
 /* One rule for every Memory Stick candidate: the directory is created or found
@@ -2484,6 +2488,17 @@ static void launch_stick_keep_codes(char *text) {
     else text[keep] = '\0';
 }
 
+/* The write test of every other save folder (ensure_writable_dir) for the READY stick, whose
+   folders are never made here: the stick itself and, once a game has saved, its PSP/SAVEDATA.
+   The caller holds the stick lock, so no game sees the test's file. */
+static bool launch_stick_writable(const NkMemstickPaths *paths) {
+    char savedata[NK_MAX_PATH + 16];
+    const char sep = nk_platform_path_separator();
+    snprintf(savedata, sizeof(savedata), "%s%cPSP%cSAVEDATA", paths->stick, sep, sep);
+    return dir_takes_a_file(paths->stick) &&
+           (!nk_platform_dir_exists(savedata) || dir_takes_a_file(savedata));
+}
+
 /* Take the stick lock with no wait, then make the shared stick READY: open or resume the first
    move, plan it when it has not begun, copy it in bounded steps and promote it. */
 static bool launch_stick_acquire(NkLaunchSession *session, const NkMemstickPaths *paths) {
@@ -2543,6 +2558,12 @@ static bool launch_stick_acquire(NkLaunchSession *session, const NkMemstickPaths
     }
     if (ready != NK_MEMSTICK_SHARED_READY) {
         launch_stick_keep_codes(session->last_error);
+        return false;
+    }
+    /* A stick that takes no file (restored from a backup as somebody else's, for example) is
+       refused here: the game would run and lose its saves. */
+    if (!launch_stick_writable(paths)) {
+        snprintf(session->last_error, sizeof(session->last_error), "SAVES_STICK_NOT_WRITABLE");
         return false;
     }
     if (first_move) launch_stick_report_kept(session, paths);

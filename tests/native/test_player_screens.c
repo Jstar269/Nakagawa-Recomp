@@ -17510,6 +17510,25 @@ static void test_saves_dialog(void) {
     CHECK(strncmp(shown, "Check", 5u) == 0 &&
               strcmp(shown + 5u, problem + 6u) == 0,
           "the complete Saves recovery path reaches the draw list");
+    /* #5943: a shared stick without its record. The page says so and every button that would
+       use the old saves is off; it does not say that there are none. */
+    saves.unusable = true;
+    saves.has_saves = false;
+    nk_ui_begin(ui, 0.0);
+    (void)player_ui_screen_saves(ui, &saves);
+    (void)end_frame(ui);
+    (void)dump_frame(ui, dump, sizeof(dump));
+    CHECK(strstr(dump, "BACK UP SAVES") != NULL && strstr(dump, "WWWW") != NULL &&
+              strstr(dump, NK_UI_STR(REMOVE_SAVES_EMPTY)) == NULL,
+          "saves that can't be used give the reason, not 'no saves'");
+    CHECK(saves_op(activate_saves_button(PLAYER_UI_ID_SAVES_BACK_UP, &saves)) == 0u &&
+              saves_op(activate_saves_button(PLAYER_UI_ID_SAVES_ADD, &saves)) == 0u &&
+              saves_op(activate_saves_button((NkUiId)PLAYER_UI_ID_SAVES_RESTORE_BASE, &saves)) == 0u,
+          "Back up, Add a save and Restore are off for saves that can't be used");
+    CHECK(activate_saves_button(PLAYER_UI_ID_SAVES_BACK, &saves).kind == PLAYER_UI_ACTION_BACK,
+          "Back still leaves the page");
+    saves.unusable = false;
+    saves.has_saves = true;
     saves.units_problem = NULL;
     saves.total = 9u;
     saves.first_row = 4u;

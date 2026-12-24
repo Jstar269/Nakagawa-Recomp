@@ -16139,6 +16139,70 @@ static void test_saves_shared_folder_not_made_names_a_step(void) {
     stick_fixture_free(&s);
 }
 
+/* #5943: a shared stick without its record (only Memory Stick was copied here, or the record is
+   lost). The game's old folder holds older saves, so every action refuses, names the saves folder
+   and leaves that folder as it was, and Remove from library does not offer it. Failing before:
+   each action worked on the old folder. */
+static void test_saves_refuse_a_stick_without_its_record(void) {
+    StickFixture s;
+    PlayerSaveUnitSummary summary;
+    char error[NK_MAX_PATH * 2 + 512], sentence[NK_MAX_PATH + 256];
+    char backup[NK_MAX_PATH], made[NK_MAX_PATH], aside[NK_MAX_PATH * 2];
+    char folder[NK_MAX_PATH * 2], pick[NK_MAX_PATH * 2], own_data[96], added[72], kept[NK_MAX_PATH];
+    const char *code = NULL;
+    size_t total = 0u;
+    stick_fixture_make(&s, "SVN05943");
+    snprintf(own_data, sizeof(own_data), "%s/DATA.BIN", s.own);
+    assert(player_app_back_up_saves(s.app, 0, "20261223-100000", PLAYER_SAVE_BACKUP_MANUAL, backup,
+                                    sizeof(backup), error, sizeof(error)) == PLAYER_SAVES_DONE);
+    stick_test_file(s.f.saves, own_data, "older than the stick");
+    stick_test_path(aside, sizeof(aside), s.paths.saves, "record-kept-by-the-test");
+    assert(nk_rename_utf8(s.paths.record, aside) == 0);
+    snprintf(sentence, sizeof(sentence), NK_UI_STR(REMOVE_SAVES_RECORD_MISSING_FORMAT),
+             s.f.saves_root);
+
+    assert(player_app_saves_place(&code) == PLAYER_SAVES_REFUSED);
+    assert(code && strcmp(code, "SAVES_LAYOUT_RECORD_MISSING") == 0);
+    assert(player_app_list_save_units(s.app, 0, NULL, 0u, &summary) == 0u);
+    assert(summary.place == PLAYER_SAVES_REFUSED && summary.record_missing &&
+           strcmp(summary.problem, code) == 0);
+
+    assert(player_app_back_up_saves(s.app, 0, "20261223-100100", PLAYER_SAVE_BACKUP_MANUAL, made,
+                                    sizeof(made), error, sizeof(error)) == PLAYER_SAVES_FAILED);
+    assert(strstr(error, sentence) && strstr(error, code) && made[0] == '\0');
+    (void)player_app_list_save_backups(s.app, 0, NULL, 0u, &total);
+    assert(total == 1u);
+    assert(player_app_restore_saves(s.app, 0, backup, "20261223-100200", kept, sizeof(kept), error,
+                                    sizeof(error)) == PLAYER_SAVES_FAILED);
+    assert(strstr(error, sentence) && strstr(error, "Nothing was restored."));
+    removal_test_path(pick, sizeof(pick), native_test_get_root(), "pick5943", "SVN05943DATA09",
+                      NULL);
+    stick_test_file(pick, "PARAM.SFO", "PSF picked");
+    assert(player_app_add_save(s.app, 0, pick, false, false, "20261223-100300", added,
+                               sizeof(added), error, sizeof(error)) == PLAYER_SAVES_FAILED);
+    assert(strstr(error, sentence) && strstr(error, "No save was added."));
+    assert(!player_app_open_save_folder_path(s.app, 0, folder, sizeof(folder), error,
+                                             sizeof(error)));
+    assert(strstr(error, sentence) && folder[0] == '\0');
+    PlayerRemovalPlan plan;
+    assert(player_app_plan_game_removal(s.app, 0, &plan) && !plan.has_saves);
+    assert(!player_app_remove_game_and_data(s.app, 0, PLAYER_REMOVE_ALSO_SAVES, error,
+                                            sizeof(error)));
+    assert(strstr(error, sentence) && s.app->game_count == 2);
+
+    assert(stick_test_has_text(s.f.saves, own_data, "older than the stick"));
+    assert(stick_test_has_text(s.paths.stick, own_data, "own old"));
+    assert(nk_platform_path_missing(s.paths.record));
+
+    /* With the record back, the stick is the saves again. */
+    assert(nk_rename_utf8(aside, s.paths.record) == 0);
+    assert(player_app_saves_place(&code) == PLAYER_SAVES_SHARED_STICK && code == NULL);
+    removal_test_path(pick, sizeof(pick), native_test_get_root(), "pick5943", NULL, NULL);
+    (void)nk_platform_remove_tree(pick, NULL);
+    (void)nk_platform_remove_tree(s.backups, NULL);
+    stick_fixture_free(&s);
+}
+
 static void test_saves_refuse_while_the_stick_is_moving(void) {
     RemovalFixture f;
     PlayerApp *app;
@@ -30610,12 +30674,22 @@ static void test_memstick_stock_entry(const char *self) {
     assert(observed.valid && strcmp(observed.memstick, paths.stick) == 0);
     assert(strcmp(observed.claims, claims) == 0);
 
+    /* The start's write test (#5943) left nothing on the stick. */
+    char probe[NK_MAX_PATH + 64], probe_save[NK_MAX_PATH + 64];
+    snprintf(probe, sizeof(probe), "%s%c.nk_write_probe", paths.stick, sep);
+    snprintf(probe_save, sizeof(probe_save), "%s%cPSP%cSAVEDATA%c.nk_write_probe", paths.stick, sep,
+             sep, sep);
+    assert(nk_platform_path_missing(probe) && nk_platform_path_missing(probe_save));
+
     /* Two launches contending: the second is refused at once, with the first game's title, in
-       this process and in another one. Never a wait. */
+       this process and in another one. Never a wait, and no write test on the first one's stick:
+       the test would empty and delete this file. */
+    write_text_file(probe, "the running game's");
     memstick_stock_prepare(&second, &game, root);
     time_t asked = time(NULL);
     assert(nk_launch_start(&second) != NK_OK);
     assert(time(NULL) - asked < 5);
+    assert(run_log_contains(probe, "the running game's") && nk_remove_utf8(probe) == 0);
     assert(strstr(second.last_error, "STICK_IN_USE: Stock Stick Fixture"));
     assert(!second.is_running && !second.shared_stick_lock.held);
     assert(nk_launch_is_running(&first));
@@ -32057,6 +32131,59 @@ static void test_memstick_refusal_cards(const char *self) {
     free(after);
     assert(!strstr(app->last_error.title, "record is damaged"));
     assert(!strstr(app->last_error.message, "is damaged"));
+
+    /* #5943: the stick is there and takes no file: at its top, then only in PSP/SAVEDATA. A
+       folder with the write test's own name stops the test for every user, root included; a
+       folder without write permission does for any other. The start is refused before the game
+       runs, the card names the folder, and nothing is left behind. Failing before: the game
+       started. */
+    {
+        char savedata[NK_MAX_PATH + 32], message[NK_MAX_PATH + 512];
+        snprintf(savedata, sizeof(savedata), "%s%cPSP%cSAVEDATA", paths.stick, sep, sep);
+        assert(nk_platform_mkdir_p(savedata));
+        snprintf(message, sizeof(message), NK_UI_STR(ERROR_SAVES_NOT_WRITABLE_MESSAGE_FORMAT),
+                 paths.stick);
+        assert(strlen(message) < sizeof(app->last_error.message));
+        for (int in_savedata = 0; in_savedata < 2; ++in_savedata) {
+            const char *refusing = in_savedata ? savedata : paths.stick;
+            char probe[NK_MAX_PATH + 64];
+            snprintf(probe, sizeof(probe), "%s%c.nk_write_probe", refusing, sep);
+            assert(nk_platform_mkdir_p(probe));
+            assert(!player_app_launch_game(app, 0));
+            memstick_refusal_card_is(app, "SAVES_STICK_NOT_WRITABLE",
+                                     NK_UI_STR(ERROR_SAVES_NOT_WRITABLE_TITLE), message);
+            assert(!strstr(app->last_error.boundary_text, saves));
+            assert(!app->launch_session.shared_stick_lock.held &&
+                   nk_platform_path_missing(paths.owner));
+            assert(nk_platform_remove_empty_dir(probe));
+#if !defined(_WIN32) && !defined(_WIN64)
+            if (geteuid() != 0) {
+                assert(chmod(refusing, 0555) == 0);
+                assert(!player_app_launch_game(app, 0));
+                assert(chmod(refusing, 0755) == 0);
+                memstick_refusal_card_is(app, "SAVES_STICK_NOT_WRITABLE",
+                                         NK_UI_STR(ERROR_SAVES_NOT_WRITABLE_TITLE), message);
+                assert(nk_platform_path_missing(probe));
+            } else {
+                puts("[PLAYER_STATE_TEST] SKIP a read-only shared stick: running as root");
+            }
+#endif
+        }
+
+        /* The same stick with its record gone: the card names the folder the record goes in, as
+           the Saves page does, and no record, lock or copy is made. */
+        assert(nk_remove_utf8(paths.record) == 0);
+        if (!nk_platform_path_missing(paths.lock)) assert(nk_remove_utf8(paths.lock) == 0);
+        snprintf(message, sizeof(message), NK_UI_STR(ERROR_SAVES_RECORD_MISSING_MESSAGE_FORMAT),
+                 paths.saves);
+        assert(!player_app_launch_game(app, 0));
+        memstick_refusal_card_is(app, "SAVES_LAYOUT_RECORD_MISSING",
+                                 NK_UI_STR(ERROR_SAVES_LAYOUT_DAMAGED_TITLE), message);
+        assert(!strstr(app->last_error.boundary_text, saves));
+        assert(nk_platform_path_missing(paths.record) && nk_platform_path_missing(paths.lock) &&
+               nk_platform_path_missing(paths.migration));
+        assert(nk_platform_dir_exists(savedata));
+    }
 
     /* An interrupted copy can lose a staged file without leaving a second copy. */
     char retired[sizeof(own)], staged[NK_MAX_PATH + 32];
@@ -33501,6 +33628,7 @@ int main(int argc, char **argv) {
     test_saves_change_nothing_without_a_whole_backup();
 #endif
     test_saves_on_a_ready_shared_stick();
+    test_saves_refuse_a_stick_without_its_record();
     test_remove_stick_notice("SVS03511", true, false);
     test_remove_stick_notice("SVU03511", false, true);
     test_remove_stick_notice("SVZ03511", false, false);

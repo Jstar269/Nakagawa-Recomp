@@ -7097,8 +7097,8 @@ static void memstick_one_legacy_save(const char *saves, const char *slot, const 
     write_file_utf8(file, bytes);
 }
 
-/* A stick or a staging folder that no journal accounts for is refused before the first
-   record is written, with or without a plan. */
+/* A stick without its record, or a staging folder that no journal accounts for, is refused
+   before the first record is written, with or without a plan. */
 static void test_memstick_first_move_refuses_an_unjournalled_stick(const char *base) {
     puts("[LAUNCH_TEST] First move refuses an unjournalled stick or staging folder, writing no record");
     for (int staging = 0; staging < 2; ++staging) {
@@ -7122,9 +7122,12 @@ static void test_memstick_first_move_refuses_an_unjournalled_stick(const char *b
             assert(nk_memstick_prepare_shared(saves, with_plan ? &plan : NULL,
                                               with_plan ? "test" : NULL, error, sizeof(error)) ==
                    NK_MEMSTICK_SHARED_REFUSED);
-            if (strcmp(error, "MIGRATION_DESTINATION_CONFLICT") != 0)
+            const char *want = staging ? "MIGRATION_DESTINATION_CONFLICT"
+                                       : "SAVES_LAYOUT_RECORD_MISSING: ";
+            const size_t compared = staging ? strlen(want) + 1u : strlen(want);
+            if (strncmp(error, want, compared) != 0)
                 fprintf(stderr, "unjournalled %s: %s\n", staging ? "staging" : "stick", error);
-            assert(strcmp(error, "MIGRATION_DESTINATION_CONFLICT") == 0);
+            assert(strncmp(error, want, compared) == 0);
             assert(nk_platform_path_missing(paths.record) &&
                    nk_platform_path_missing(paths.record_temp) &&
                    nk_platform_path_missing(paths.migration) &&
@@ -7454,6 +7457,12 @@ static void test_memstick_layout(const char *base, char sep) {
     assert(nk_memstick_layout_read(saves, &layout, err, sizeof(err)) == NK_MEMSTICK_LAYOUT_ABSENT);
     assert(strstr(err, "SAVES_LAYOUT_ABSENT") != NULL);
     assert(layout.sources == NULL && layout.schema_version == 0);
+    /* A stick without its record (#5943) is not "the move has never run". */
+    assert(nk_platform_mkdir_p(paths.stick));
+    assert(nk_memstick_layout_read(saves, &layout, err, sizeof(err)) ==
+           NK_MEMSTICK_LAYOUT_RECORD_MISSING);
+    assert(strstr(err, "SAVES_LAYOUT_RECORD_MISSING") != NULL && layout.sources == NULL);
+    assert(nk_platform_remove_empty_dir(paths.stick));
 
     /* A record round-trips byte for byte, through a temporary sibling that does not stay. */
     memstick_layout_sample(&layout);

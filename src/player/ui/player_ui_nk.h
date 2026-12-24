@@ -1997,6 +1997,8 @@ typedef struct {
     const char *status;         /* what the last action did, or NULL */
     PlayerUiNoteKind status_kind;
     const char *blocked;        /* why the saves can't change now, or NULL */
+    bool unusable;              /* the saves can't be used at all, and units_problem says why:
+                                   every button that reads or changes them is off */
     float logical_width;
     float logical_height;
 } PlayerUiSavesModel;

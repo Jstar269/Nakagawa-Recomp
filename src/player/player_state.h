@@ -1960,7 +1960,8 @@ typedef enum {
 
 /* Where the Saves page works (#2744), by the layout record of the saves folder
  * (nk_memstick_layout.h):
- * - OLD_FOLDER: there is no record. Every action works on <saves>/<slot>, as before.
+ * - OLD_FOLDER: there is no record and no shared stick. Every action works on <saves>/<slot>, as
+ *   before.
  * - MOVING: the first move to the shared stick is under way. Back up and Open save folder work
  *   on the old folder; Restore, Add a save and Remove with saves refuse with SAVES_NOT_MOVED,
  *   since a write there would change a folder the move has planned to copy.
@@ -1980,8 +1981,9 @@ typedef enum {
  *   - Open save folder opens the stick's PSP/SAVEDATA.
  *   - Remove from library with saves backs up the game's units, then deletes only its own.
  *   The old per-game folders are only read in this state: nothing here changes or deletes one.
- * - REFUSED: the record is newer, damaged or unreadable. Every action refuses with the record's
- *   code (SAVES_LAYOUT_NEWER, SAVES_LAYOUT_DAMAGED, SAVES_LAYOUT_IO). */
+ * - REFUSED: the record is newer, damaged or unreadable, or a stick is there without it. Every
+ *   action refuses with the record's code (SAVES_LAYOUT_NEWER, SAVES_LAYOUT_DAMAGED,
+ *   SAVES_LAYOUT_IO, SAVES_LAYOUT_RECORD_MISSING). */
 typedef enum {
     PLAYER_SAVES_OLD_FOLDER = 0,
     PLAYER_SAVES_MOVING,
@@ -2011,6 +2013,7 @@ typedef struct {
     uint64_t own_bytes;      /* the size of its own ones: what Remove with saves deletes */
     size_t unclaimed_count;  /* units on the stick no library game claims */
     char problem[160];       /* why the units could not be read ("SAVES_CLAIMS_DAMAGED"), or "" */
+    bool record_missing;     /* place is REFUSED: a stick is there, but its record is not */
     PlayerSaveUnitsProblemKind problem_kind;
     char recovery_path[NK_MAX_PATH * 2]; /* the whole path of a failed swap recovery, or "" */
 } PlayerSaveUnitSummary;
@@ -2045,8 +2048,8 @@ bool player_disc_keys_load(struct NkKeystore *keys, bool module, char *error, si
 
 /* The title's old Memory Stick folder (not created): <saves>/<disc ID>, or the title ID or
  * "unidentified" for a record without one, as nk_launch.c chooses. The Saves page works on it
- * when the saves folder has no layout record (PLAYER_SAVES_OLD_FOLDER), and while the first move
- * runs; Bring In reads it on a READY stick. */
+ * when the saves folder has no layout record and no stick (PLAYER_SAVES_OLD_FOLDER), and while the
+ * first move runs; Bring In reads it on a READY stick. */
 bool player_app_save_folder(const GameRecord *game, char *out, size_t out_size);
 /* Where the Saves page works now (PlayerSavesPlace above). For REFUSED, *code (when given) is
    the record's code; otherwise NULL. */

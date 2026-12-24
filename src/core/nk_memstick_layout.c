@@ -37,6 +37,7 @@ const char *nk_memstick_layout_result_code(NkMemstickLayoutResult result) {
         case NK_MEMSTICK_LAYOUT_DAMAGED: return "SAVES_LAYOUT_DAMAGED";
         case NK_MEMSTICK_LAYOUT_IO: return "SAVES_LAYOUT_IO";
         case NK_MEMSTICK_LAYOUT_INVALID: return "SAVES_LAYOUT_INVALID";
+        case NK_MEMSTICK_LAYOUT_RECORD_MISSING: return "SAVES_LAYOUT_RECORD_MISSING";
     }
     return "SAVES_LAYOUT_INVALID";
 }
@@ -753,8 +754,17 @@ NkMemstickLayoutResult nk_memstick_layout_read(const char *saves_root, NkMemstic
         return NK_MEMSTICK_LAYOUT_DAMAGED;
     }
     if (!nk_platform_file_exists(paths.record)) {
-        layout_error(err, err_size, "SAVES_LAYOUT_ABSENT: %s does not exist", paths.record);
-        return NK_MEMSTICK_LAYOUT_ABSENT;
+        if (nk_platform_path_missing(paths.stick)) {
+            layout_error(err, err_size, "SAVES_LAYOUT_ABSENT: %s does not exist", paths.record);
+            return NK_MEMSTICK_LAYOUT_ABSENT;
+        }
+        /* The first move writes the record before it makes the stick, so a move in another
+           window can finish between the two looks above: look for the record once more. */
+        if (!nk_platform_file_exists(paths.record)) {
+            layout_error(err, err_size, "SAVES_LAYOUT_RECORD_MISSING: %s does not exist, but %s does",
+                         paths.record, paths.stick);
+            return NK_MEMSTICK_LAYOUT_RECORD_MISSING;
+        }
     }
     char *bytes = NULL;
     size_t length = 0u;
@@ -798,7 +808,8 @@ NkMemstickLayoutResult nk_memstick_layout_write(const char *saves_root,
     NkMemstickLayout current;
     NkMemstickLayoutResult found = nk_memstick_layout_read(saves_root, &current, err, err_size);
     nk_memstick_layout_free(&current);
-    if (found != NK_MEMSTICK_LAYOUT_OK && found != NK_MEMSTICK_LAYOUT_ABSENT) {
+    if (found != NK_MEMSTICK_LAYOUT_OK && found != NK_MEMSTICK_LAYOUT_ABSENT &&
+        found != NK_MEMSTICK_LAYOUT_RECORD_MISSING) {
         size_t used = err ? strlen(err) : 0u;
         if (err && used < err_size) {
             layout_error(err + used, err_size - used, "; it is kept and not replaced");
