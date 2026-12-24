@@ -416,6 +416,41 @@ static void settings_main(NkUi *ui, const PlayerUiSettingsModel *model, float wi
     nk_ui_end_container(ui);
 }
 
+/* Settings > Problem report on Android. The ZIP is written by a Python tool the app does not have,
+   so the page offers what the error card does: Copy details, with the log's newest lines, which it
+   shows first so that they can be read before they are shared. */
+static void settings_problem_report_device(NkUi *ui, const PlayerUiSettingsModel *model,
+                                           float inner, PlayerUiAction *result) {
+    const NkUiTheme *theme = nk_ui_theme(ui);
+    nk_ui_text_role(ui, FLOW_ID_LEAD, NK_UI_STR(SETTINGS_REPORT_DEVICE_LEAD), NK_UI_TYPE_BODY_S,
+                    theme->muted);
+    if (scr_wizard_box_begin(ui, 0u)) {
+        NkUiTextStyle data = nk_ui_type(NK_UI_TYPE_DATA, theme->muted);
+        for (size_t i = 0u; i < model->report_line_count && i < PLAYER_UI_REPORT_LOG_LINES; ++i) {
+            nk_ui_text(ui, (NkUiId)(SET_ID_TEXT + 0x320u + (NkUiId)i),
+                       nk_ui_text_clamp(ui, safe_text(model->report_lines[i], ""), &data,
+                                        inner - 32.0f, 1), &data);
+        }
+        if (model->report_line_count == 0u) {
+            nk_ui_text(ui, SET_ID_TEXT + 0x300u, NK_UI_STR(DEVLOG_NO_ENTRIES), &data);
+        }
+        nk_ui_end_container(ui);
+    }
+    NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(), NK_UI_SPACE_3);
+    row.padding_top = NK_UI_SPACE_1;
+    if (nk_ui_begin_container(ui, FLOW_ID_ACTIONS, &row, NULL)) {
+        if (nk_ui_button(ui, PLAYER_UI_ID_REPORT_COPY,
+                         model->report_copied ? NK_UI_STR(ERROR_DETAILS_COPIED)
+                                              : NK_UI_STR(ERROR_COPY_DETAILS), NK_UI_BUTTON_PRIMARY)) {
+            *result = settings_op(PLAYER_UI_SETTINGS_COPY_REPORT);
+        }
+        if (nk_ui_button(ui, PLAYER_UI_ID_SETTINGS_BACK, NK_UI_STR(SETTINGS_BACK), 0u)) {
+            *result = settings_op(PLAYER_UI_SETTINGS_BACK);
+        }
+        nk_ui_end_container(ui);
+    }
+}
+
 /* Settings > Problem report (#1849): what the bundle would hold, then one click to write
    it on this PC. Nothing is uploaded; the page says the issue tracker is public. */
 static void settings_problem_report(NkUi *ui, const PlayerUiSettingsModel *model, float inner,
@@ -427,6 +462,10 @@ static void settings_problem_report(NkUi *ui, const PlayerUiSettingsModel *model
     uint32_t lead_rgba = theme->muted;
     scr_flow_eyebrow(ui, FLOW_MARK_DIAMOND, NK_UI_STR(SETTINGS_SECTION), theme->accent_dark);
     nk_ui_text_role(ui, FLOW_ID_TITLE, NK_UI_STR(SETTINGS_PROBLEM_REPORT), NK_UI_TYPE_TITLE, theme->paper);
+    if (!player_ui_host_is_pc(model->host)) {
+        settings_problem_report_device(ui, model, inner, result);
+        return;
+    }
     switch (step) {
         case PLAYER_UI_REPORT_PREVIEWING:
             lead = NK_UI_STR(SETTINGS_REPORT_LISTING);
@@ -1917,8 +1956,17 @@ static void settings_enhanced_details(NkUi *ui, const SettingsEnhancedDetail *de
     nk_ui_end_container(ui);
 }
 
+/* A texture pack is a folder the player picks, and Android's file picker gives no folder: there
+   the page has no Choose, and no Texture pack switch without a pack for it to draw. */
+static bool settings_texpack_choosable(const PlayerUiSettingsModel *model) {
+    return model->texpack_row && player_ui_host_is_pc(model->host);
+}
+
 static bool settings_enhanced_row_visible(const PlayerUiSettingsModel *model, int index) {
     const PlayerUiEnhancedRow *row = &model->enhanced_rows[index];
+    if (row->part == PLAYER_PART_TEXPACK) {
+        return player_ui_host_is_pc(model->host) || model->texpack_chosen;
+    }
     if (row->part != PLAYER_PART_WIDE_SHAPE) return true;
     for (int i = 0; i < model->enhanced_row_count && i < PLAYER_UI_ENHANCED_ROWS; ++i) {
         if (model->enhanced_rows[i].part == PLAYER_PART_WIDE) {
@@ -2166,11 +2214,13 @@ static void settings_ace(NkUi *ui, const PlayerUiSettingsModel *model, float inn
     }
     if (first_row == 0u && active_group == PLAYER_UI_ENHANCED_GROUP_PICTURE &&
         model->texpack_row) {
-        first_row = PLAYER_UI_ID_SETTINGS_TEXPACK_CHOOSE;
+        first_row = settings_texpack_choosable(model) ? PLAYER_UI_ID_SETTINGS_TEXPACK_CHOOSE
+            : model->texpack_chosen ? PLAYER_UI_ID_SETTINGS_TEXPACK_REMOVE : 0u;
     }
     ++tab_rows[PLAYER_UI_ENHANCED_GROUP_MOTION];
     if (model->texpack_row) {
-        tab_rows[PLAYER_UI_ENHANCED_GROUP_PICTURE] += model->texpack_chosen ? 2 : 1;
+        tab_rows[PLAYER_UI_ENHANCED_GROUP_PICTURE] += (settings_texpack_choosable(model) ? 1 : 0) +
+                                                      (model->texpack_chosen ? 1 : 0);
     }
     for (int i = 0; i < PLAYER_UI_ENHANCED_GROUP_COUNT; ++i) {
         if (tab_rows[i] > most_rows) most_rows = tab_rows[i];
@@ -2370,28 +2420,32 @@ static void settings_ace(NkUi *ui, const PlayerUiSettingsModel *model, float inn
                         if (active_group == PLAYER_UI_ENHANCED_GROUP_PICTURE &&
                             model->texpack_row) {
                             const char *pack = safe_text(model->texpack_value, NK_UI_STR(SETTINGS_NONE));
+                            const bool choose = settings_texpack_choosable(model);
                             NkUiId id = PLAYER_UI_ID_SETTINGS_TEXPACK_CHOOSE;
                             bool focused;
-                            settings_enhanced_list_divider(ui, &placed);
-                            focused = settings_enhanced_action_row(
-                                ui, id, NK_UI_STR(SETTINGS_TEXTURE_PACK_FOLDER), model->texpack_value,
-                                    NK_UI_STR(SETTINGS_CHOOSE),
-                                row_width, row_height, placed.listed == 0 ? active_tab_id : 0u,
-                                settings_enhanced_row_blank(ui, &window, placed.listed, id),
-                                result, PLAYER_UI_SETTINGS_CHOOSE_TEXPACK);
-                            if (focused) {
-                                settings_enhanced_control_detail(&detail, NK_UI_STR(SETTINGS_TEXTURE_PACK_FOLDER),
-                                                                 pack, model->texpack_sentence,
-                                                                 NULL, NK_UI_STR(SETTINGS_THIS_GAME));
-                                have_detail = true;
+                            if (choose) {
+                                settings_enhanced_list_divider(ui, &placed);
+                                focused = settings_enhanced_action_row(
+                                    ui, id, NK_UI_STR(SETTINGS_TEXTURE_PACK_FOLDER),
+                                    model->texpack_value, NK_UI_STR(SETTINGS_CHOOSE),
+                                    row_width, row_height, placed.listed == 0 ? active_tab_id : 0u,
+                                    settings_enhanced_row_blank(ui, &window, placed.listed, id),
+                                    result, PLAYER_UI_SETTINGS_CHOOSE_TEXPACK);
+                                if (focused) {
+                                    settings_enhanced_control_detail(
+                                        &detail, NK_UI_STR(SETTINGS_TEXTURE_PACK_FOLDER), pack,
+                                        model->texpack_sentence, NULL, NK_UI_STR(SETTINGS_THIS_GAME));
+                                    have_detail = true;
+                                }
+                                settings_enhanced_list_added(&placed, id, focused);
                             }
-                            settings_enhanced_list_added(&placed, id, focused);
                             if (model->texpack_chosen) {
                                 id = PLAYER_UI_ID_SETTINGS_TEXPACK_REMOVE;
                                 settings_enhanced_list_divider(ui, &placed);
                                 focused = settings_enhanced_action_row(
-                                    ui, id, NK_UI_STR(SETTINGS_REMOVE_TEXTURE_PACK), NULL,
-                                        NK_UI_STR(SETTINGS_REMOVE), row_width, row_height, 0u,
+                                    ui, id, NK_UI_STR(SETTINGS_REMOVE_TEXTURE_PACK),
+                                    choose ? NULL : model->texpack_value, NK_UI_STR(SETTINGS_REMOVE),
+                                    row_width, row_height, placed.listed == 0 ? active_tab_id : 0u,
                                     settings_enhanced_row_blank(ui, &window, placed.listed, id),
                                     result, PLAYER_UI_SETTINGS_REMOVE_TEXPACK);
                                 if (focused) {
@@ -4111,10 +4165,15 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
             {PLAYER_UI_ID_SETTINGS_DOC_CREDITS, NK_UI_STR(SETTINGS_DOC_CREDITS),
              PLAYER_UI_SETTINGS_OPEN_DOC_CREDITS}
         };
-        scr_flow_eyebrow(ui, FLOW_MARK_DIAMOND, NK_UI_STR(SETTINGS_THIRD_PARTY_NOTICES), theme->accent_dark);
-        nk_ui_text_role(ui, FLOW_ID_TITLE, NK_UI_STR(SETTINGS_BUILD_TOOLS_AND_THEIR_LICENCES), NK_UI_TYPE_TITLE,
-                        theme->paper);
-        if (scr_wizard_box_begin(ui, 0u)) {
+        /* No build tools are downloaded on Android, so the page is only the app's own notices. */
+        const bool pc = player_ui_host_is_pc(model->host);
+        scr_flow_eyebrow(ui, FLOW_MARK_DIAMOND,
+                         pc ? NK_UI_STR(SETTINGS_THIRD_PARTY_NOTICES) : NK_UI_STR(SETTINGS_SECTION),
+                         theme->accent_dark);
+        nk_ui_text_role(ui, FLOW_ID_TITLE,
+                        pc ? NK_UI_STR(SETTINGS_BUILD_TOOLS_AND_THEIR_LICENCES)
+                           : NK_UI_STR(SETTINGS_THIRD_PARTY_NOTICES), NK_UI_TYPE_TITLE, theme->paper);
+        if (pc && scr_wizard_box_begin(ui, 0u)) {
             NkUiTextStyle data = nk_ui_type(NK_UI_TYPE_DATA, theme->paper);
             for (size_t i = 0u; i < model->tool_count && i < PLAYER_UI_SETTINGS_TOOLS; ++i) {
                 nk_ui_text(ui, (NkUiId)(SET_ID_TEXT + 0xA0u + (NkUiId)i),

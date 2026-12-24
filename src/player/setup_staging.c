@@ -1861,7 +1861,7 @@ static bool stage_import_copy(PlayerStageReadFn read_fn, void *read_ctx,
         }
         if (got == 0) break;
         if ((uint64_t)got > options->max_bytes - total) {
-            failure = "The picked file is larger than the supported import limit.";
+            failure = PLAYER_STAGE_IMPORT_TOO_LARGE;
             break;
         }
         if (fwrite(buf, 1, (size_t)got, out) != (size_t)got) {
@@ -2173,7 +2173,7 @@ bool player_stage_import_stream_verified(PlayerStageReadFn read_fn, void *read_c
         return stage_import_refuse(error, error_size, "The picked file name or destination folder is invalid.");
     }
     if (options->expected_bytes >= 0 && (uint64_t)options->expected_bytes > options->max_bytes) {
-        return stage_import_refuse(error, error_size, "The picked file is larger than the supported import limit.");
+        return stage_import_refuse(error, error_size, PLAYER_STAGE_IMPORT_TOO_LARGE);
     }
 
     char final[NK_MAX_PATH], temp[NK_MAX_PATH], digest[NK_MAX_PATH], digest_temp[NK_MAX_PATH];

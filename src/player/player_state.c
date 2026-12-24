@@ -6443,6 +6443,9 @@ bool player_app_remove_game_and_data(PlayerApp *app, int game_index, unsigned al
             if (entry->saves && !delete_saves) continue;
             if (entry->disc_copy && !delete_disc_copy) continue;
             const char *keep = entry->keep_child[0] && !delete_saves ? entry->keep_child : NULL;
+            /* First what makes the folder a build, so that a removal that stops here leaves none
+               that looks installed (#5924). */
+            if (entry->kind == PLAYER_REMOVAL_PACKAGE) nk_title_manifest_retire_package(entry->path);
             if (!nk_platform_remove_tree(entry->path, keep)) {
                 if (error && error_size) {
                     snprintf(error, error_size, "%s could not be deleted. Close any program "
@@ -7692,6 +7695,26 @@ size_t player_app_format_error_report_for(const PlayerApp *app, const char *vers
     return strlen(out);
 }
 
+size_t player_app_format_log_report(const PlayerApp *app, const char *version,
+                                    char *out, size_t out_size) {
+    size_t used = player_app_format_error_report(app, version, out, out_size);
+    const size_t count = player_dev_log_count(app);
+    size_t first = count, room;
+    if (used == 0u || count == 0u) return used;
+    player_report_append(out, out_size, &used, "", "Latest log lines:");
+    room = out_size - used - 1u;
+    while (first > 0u && count - first < PLAYER_LOG_REPORT_LINES) {
+        const size_t length = strlen(player_dev_log_line(app, first - 1u)) + 3u;
+        if (length > room) break;
+        room -= length;
+        --first;
+    }
+    for (; first < count; ++first) {
+        player_report_append(out, out_size, &used, "  ", player_dev_log_line(app, first));
+    }
+    return used;
+}
+
 /* ---- Report this game -------------------------------------------------------
    Links the user opens in their own browser: a new discussion in Compatibility
    reports, the reports already there for a disc, and the issue behind a known
@@ -8646,11 +8669,9 @@ static const char *player_android_package_inbox(const char *root, const GameReco
         game->is_sample || player_game_is_showcase(game) || !game->iso_path[0] ||
         game->enhancement_package_id[0]) return NULL;
     const char *inbox = player_android_inbox_folder();
-    char disc[PLAYER_DISC_ID_KEY_LEN], relative[64], path[NK_MAX_PATH];
-    if (!inbox || !player_disc_id_key(game->disc_id, disc)) return NULL;
-    snprintf(relative, sizeof(relative), "packages/%s", disc);
-    if (!player_join_path(path, sizeof(path), root, relative) ||
-        !nk_platform_path_missing(path)) return NULL;
+    char disc[PLAYER_DISC_ID_KEY_LEN];
+    if (!inbox || !player_disc_id_key(game->disc_id, disc) ||
+        !nk_title_manifest_no_package(root, disc)) return NULL;
     return nk_title_manifest_inbox_ready(inbox, disc) ? inbox : NULL;
 }
 
@@ -8737,6 +8758,13 @@ void player_app_add_build_answer(PlayerApp *app, bool add) {
     if (replace) memcpy(app->launch_replace_package, key, sizeof(app->launch_replace_package));
 }
 
+/* The results the page offers Replace and play for: a different build, and the same build when the
+   installed copy of it has lost files, which nothing else on the page could put right (#5924). */
+static bool player_android_inbox_offers(const NkAndroidInboxReport *report) {
+    return report->result == NK_ANDROID_INBOX_DIFFERENT ||
+           (report->result == NK_ANDROID_INBOX_SAME && !report->installed_plays);
+}
+
 /* THE RULE for the inbox notice (#4498). The page offers Replace and play only when every
  * fact the offer depends on
  *   1. was read successfully, from the sources Replace itself reads: the inbox as Import
@@ -8759,7 +8787,7 @@ NkAndroidInboxComparison player_android_package_recheck(
         game->selected_executable, game->disc_version, game->iso_path, SR_CPUSTATE_ABI_VERSION,
         cancel, rechecking, cancel_user, previous, out);
     out->library_shared = false;
-    if (result != NK_ANDROID_INBOX_DIFFERENT) return result;
+    if (!player_android_inbox_offers(out)) return result;
     /* Clause 1 for the library file: another image of this disc in it shares the package,
        which Replace would change for that entry too, so it is not offered; a file that
        cannot be read offers nothing. Not part of the stamp, so it is read on every check
@@ -8784,12 +8812,22 @@ NkAndroidInboxComparison player_android_package_probe(
                                           previous, out);
 }
 
+NkInboxCopy player_android_inbox_check(
+    const char *inbox, const char *root, const char *library, const GameRecord *game,
+    bool (*cancel)(void *user), void (*rechecking)(void *user), void *cancel_user,
+    const NkAndroidInboxReport *previous, NkAndroidInboxReport *out) {
+    if (player_android_package_recheck(inbox, root, library, game, cancel, rechecking, cancel_user,
+                                       previous, out) == NK_ANDROID_INBOX_CANCELLED)
+        return NK_INBOX_PENDING;
+    return nk_title_manifest_inspect_inbox(inbox, game->disc_id);
+}
+
 bool player_android_inbox_library_path(const PlayerApp *app, char *out, size_t out_size) {
     return app && out && out_size && player_library_file_path(app, out, out_size);
 }
 
 bool player_android_inbox_pending(NkAndroidInboxReport *report) {
-    if (!report->inbox_imported && report->result != NK_ANDROID_INBOX_DIFFERENT &&
+    if (!report->inbox_imported && !player_android_inbox_offers(report) &&
         report->result != NK_ANDROID_INBOX_BLOCKED &&
         report->result != NK_ANDROID_INBOX_UNUSABLE) return false;
     report->result = NK_ANDROID_INBOX_UNKNOWN;
@@ -8821,13 +8859,16 @@ bool player_android_inbox_notice(const GameRecord *checked, const GameRecord *sh
         out->state = NK_UI_STR(TITLE_INBOX_IMPORTED);
         return true;
     }
+    if (report->result == NK_ANDROID_INBOX_SAME && !player_android_inbox_offers(report)) return false;
     switch (report->result) {
+    case NK_ANDROID_INBOX_SAME:
     case NK_ANDROID_INBOX_DIFFERENT:
     case NK_ANDROID_INBOX_BLOCKED:
         /* A refused identity record may differ only in its formatting: the build is not
            called different. */
         out->state = report->result == NK_ANDROID_INBOX_BLOCKED ? NK_UI_STR(TITLE_INBOX_BLOCKED)
-                                                                : NK_UI_STR(TITLE_INBOX_DIFFERENT);
+                     : report->result == NK_ANDROID_INBOX_SAME ? NK_UI_STR(TITLE_INBOX_REPAIR)
+                                                               : NK_UI_STR(TITLE_INBOX_DIFFERENT);
         if (report->result == NK_ANDROID_INBOX_BLOCKED) {
             out->reason = NK_UI_STR(TITLE_INBOX_BLOCKED_RECORD);
         } else if (disc_id_shared || report->library_shared) {
@@ -9334,6 +9375,23 @@ static bool player_app_stick_start_failure(PlayerApp *app, const PlayerLaunchWor
     return true;
 }
 
+const char *player_android_import_refusal_text(const char *reason) {
+    static const struct { const char *code, *text; } refusals[] = {
+        {"ANDROID_IMPORT_NO_BUILD", NK_UI_STR(ADAPTER_IMPORT_NO_BUILD)},
+        {"ANDROID_IMPORT_INSTALLED", NK_UI_STR(ADAPTER_IMPORT_INSTALLED)},
+        {"ANDROID_IMPORT_STAGING", NK_UI_STR(ADAPTER_IMPORT_SPACE)},
+        {"ANDROID_IMPORT_COPY", NK_UI_STR(ADAPTER_IMPORT_COPY)},
+        {"ANDROID_IMPORT_PROFILE", NK_UI_STR(ADAPTER_IMPORT_PROFILE)},
+        {"ANDROID_IMPORT_UNUSABLE", NK_UI_STR(ADAPTER_IMPORT_UNUSABLE)},
+        {"ANDROID_IMPORT_RECORD", NK_UI_STR(ADAPTER_IMPORT_RECORD)},
+        {"ANDROID_IMPORT_SAVE", NK_UI_STR(ADAPTER_IMPORT_SPACE)},
+    };
+    for (size_t i = 0u; reason && i < sizeof(refusals) / sizeof(refusals[0]); ++i) {
+        if (player_launch_code_is(reason, refusals[i].code)) return refusals[i].text;
+    }
+    return NULL;
+}
+
 const char *player_package_not_ready_text(NkHostKind host) {
     return host == NK_HOST_ANDROID ? NK_UI_STR(ADAPTER_IMPORT_FAILED)
                                    : NK_UI_STR(ADAPTER_PACKAGE_NOT_READY);
@@ -9366,9 +9424,11 @@ bool player_app_launch_finish(PlayerApp *app, PlayerLaunchWork *work) {
                            work->game.disc_id, save_backup_redirected);
     }
     if (work->failed_step == PLAYER_LAUNCH_STEP_PACKAGE) {
+        const char *import = player_android_import_refusal_text(work->package_error);
         player_app_set_error(app, "RUNTIME_PACKAGE_NOT_READY", "Game not ready",
                              work->replace_refused
                                  ? NK_UI_STR(ADAPTER_REPLACE_REFUSED)
+                                 : import ? import
                                  : player_package_not_ready_text(nk_platform_host_kind()),
                              "Back to library", VIEW_LIBRARY);
         player_set_boundary_text(app, work->package_error[0] ? work->package_error :

@@ -193,6 +193,9 @@ int nk_ui_input_last_device(const NkUiInput *input);
    controller. Keyboard and mouse give NK_UI_PROMPT_KEYCAPS; a pad gives its
    family's set (nk_ui_prompt_style_for_family). */
 NkUiPromptStyle nk_ui_input_prompt_style(const NkUiInput *input);
+/* A touch was the last press, made where this model did not see it: the game had the input until
+   the pause menu opened. No event. */
+void nk_ui_input_touched_elsewhere(NkUiInput *input);
 /* True while a touch was the last press: the prompt bar draws its actions as buttons to
    tap (NkUiPrefs.touch). nk_ui_input_prompt_style then gives NK_UI_PROMPT_KEYCAPS, the
    keyboard and mouse set the next key would use. */

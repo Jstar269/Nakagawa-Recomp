@@ -378,6 +378,10 @@ void nk_overlay_host_open(NkOverlayHost *host, NkOverlayOpenReason reason, uint3
     }
 }
 
+void nk_overlay_host_opened_by_touch(NkOverlayHost *host) {
+    if (host != NULL) nk_ui_input_touched_elsewhere(&host->input.input);
+}
+
 void nk_overlay_host_close(NkOverlayHost *host) {
     if (host == NULL) return;
     nk_overlay_close(&host->state);
@@ -477,6 +481,8 @@ bool nk_overlay_host_draw(NkOverlayHost *host, SDL_Renderer *renderer, float dis
     scale = nk_ui_scale_for_viewport(&host->viewport);
     memset(&prefs, 0, sizeof(prefs));
     prefs.prompt_style = nk_ui_input_prompt_style(&host->input.input);
+    /* With touch the prompt bar has buttons to tap, not the keys nobody there can press. */
+    prefs.touch = nk_ui_input_touch_active(&host->input.input);
     /* The player's choice, or with it on Automatic the system's setting as it is now. */
     prefs.reduce_motion = nk_overlay_system_choice(getenv("SR_REDUCE_MOTION"),
                                                    nk_platform_prefers_reduced_motion());
@@ -516,6 +522,15 @@ bool nk_overlay_host_draw(NkOverlayHost *host, SDL_Renderer *renderer, float dis
         host->page_frames = 0;
     } else if (host->page_frames < 2) {
         ++host->page_frames;
+    }
+    /* A tapped Back or Resume is the next frame's Back, as Esc is, and that frame is due now. */
+    if (nk_ui_take_prompt_back(host->ui)) {
+        NkUiEvent back;
+        memset(&back, 0, sizeof(back));
+        back.type = NK_UI_EV_BACK;
+        back.down = true;
+        nk_ui_push_event(host->ui, &back);
+        host->page_frames = 0;
     }
     if (list == NULL) return false;
     return nk_ui_sdlr_render_changes(host->backend, list);

@@ -311,12 +311,23 @@ typedef enum {
     NK_INBOX_NESTED,
     NK_INBOX_MISSING_IDENTITY,
     NK_INBOX_MISSING_MANIFEST,
-    NK_INBOX_READY
+    NK_INBOX_READY,
+    /* The page's, never nk_title_manifest_inspect_inbox's: the inbox has a build, but an installed
+       one with files missing is in Import's way (player_ui_inbox_answer). */
+    NK_INBOX_INSTALLED_INCOMPLETE
 } NkInboxCopy;
 
 NkInboxCopy nk_title_manifest_inspect_inbox(const char *inbox, const char *disc_id);
 /* The same two records, without searching subfolders, for the launch gate. */
 bool nk_title_manifest_inbox_ready(const char *inbox, const char *disc_id);
+
+/* True when `root` has no installed build of the disc: no packages/<DISC> folder, or one without
+ * the package.json every build has. A removal that was stopped leaves such a folder, since
+ * nk_title_manifest_retire_package goes first; Import takes its place. */
+bool nk_title_manifest_no_package(const char *root, const char *disc_id);
+/* Before a package folder is deleted: deletes its package.json, so what a stopped deletion leaves
+ * is no build. A link, a file or a folder without one is left alone. */
+void nk_title_manifest_retire_package(const char *package_dir);
 
 /* The single exported file (#4212): <disc-id>.nkandroid, one uncompressed archive of the two
  * folders the PC export writes (packages/<disc>/ and title-input-identities/<disc>/). The file is
@@ -332,8 +343,11 @@ bool nk_title_manifest_unpack_android_file(const char *file_path, const char *di
 /* Import a stock PC-built arm64 Android package for an existing library disc.
  * The inbox mirrors packages/ and title-input-identities/. Validate a private
  * staging copy against the live disc before publishing it, without replacing a
- * package or a different identity already in the library. Once it is in place, the
- * import record (imported-packages/<DISC>.json) names it for the title page (#4942). */
+ * package or a different identity already in the library. What a stopped removal left of a
+ * package (nk_title_manifest_no_package) is not one, and goes. Once the new one is in place, the
+ * import record (imported-packages/<DISC>.json) names it for the title page (#4942).
+ * On false `reason` is "ANDROID_IMPORT_<WHAT>: <detail>", for the details; the player's sentence
+ * for each code is player_android_import_refusal_text's. */
 bool nk_title_manifest_import_android_package(
     const char *inbox, const char *user_data_root, const char *disc_id,
     const char *title_id, bool is_experimental, const char *selected_executable,

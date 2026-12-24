@@ -684,6 +684,7 @@ typedef struct {
     int file_total;             /* every file the ZIP holds, kept or not */
     char file_names[PLAYER_REPORT_MAX_FILES][PLAYER_REPORT_FILE_NAME];
     unsigned long long file_bytes[PLAYER_REPORT_MAX_FILES];
+    bool copied;                /* Android's Copy details put its text on the clipboard */
 } PlayerReportState;
 
 typedef enum {
@@ -2294,6 +2295,12 @@ size_t player_app_format_error_report(const PlayerApp *app, const char *version,
 size_t player_app_format_error_report_for(const PlayerApp *app, const char *version,
                                           const char *profile, const char *user,
                                           const char *host, char *out, size_t out_size);
+/* Settings > Problem report's Copy details on Android, which has no Python to write the ZIP
+   with: the report above, of the last problem if there was one, then the newest developer log
+   lines that fit, at most this many. The log's lines are redacted as they are logged. */
+#define PLAYER_LOG_REPORT_LINES 40u
+size_t player_app_format_log_report(const PlayerApp *app, const char *version,
+                                    char *out, size_t out_size);
 
 /* Report this game (docs/ONLINE_FEATURES.md "Reports"). These are links the user
    opens in their own browser; the player makes no network call for them. */
@@ -3153,6 +3160,16 @@ NkAndroidInboxComparison player_android_package_recheck(
     const char *inbox, const char *root, const char *library, const GameRecord *game,
     bool (*cancel)(void *user), void (*rechecking)(void *user), void *cancel_user,
     const NkAndroidInboxReport *previous, NkAndroidInboxReport *out);
+/* What the title page's background check does: player_android_package_recheck, and what is in the
+   inbox for this game, whatever the comparison said (#5924). NK_INBOX_PENDING only for a check
+   that was stopped, whose answer nobody shows. */
+NkInboxCopy player_android_inbox_check(
+    const char *inbox, const char *root, const char *library, const GameRecord *game,
+    bool (*cancel)(void *user), void (*rechecking)(void *user), void *cancel_user,
+    const NkAndroidInboxReport *previous, NkAndroidInboxReport *out);
+/* The player's sentence for a refused Import and play, from the code its reason starts with
+   (nk_title_manifest_import_android_package); NULL for any other reason. */
+const char *player_android_import_refusal_text(const char *reason);
 bool player_android_inbox_library_path(const PlayerApp *app, char *out, size_t out_size);
 /* What the page shows while a check that found a change runs: a result that offered
    Replace and play or a refusal, or that called the inbox copy an older one

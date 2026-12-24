@@ -3907,6 +3907,7 @@ void gui_pause_enter(void) {
     nk_overlay_host_open(s_pause_host, sched_pause_source() == SR_PAUSE_SRC_PAD_LOST
                                            ? NK_OVERLAY_OPEN_PAD_LOST : NK_OVERLAY_OPEN_USER,
                          sdl3vk_pad_in_use());
+    if (sdl3vk_last_input_touch()) nk_overlay_host_opened_by_touch(s_pause_host);
 #endif
 }
 

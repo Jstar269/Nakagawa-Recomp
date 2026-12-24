@@ -912,6 +912,13 @@ bool player_ui_nk_draws_view(int view_value) {
            player_ui_nk_flow_view(view);
 }
 
+NkHostKind player_ui_nk_host(void) {
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+    if (getenv("NK_UI_TEST_ANDROID_HOST")) return NK_HOST_ANDROID;
+#endif
+    return nk_platform_host_kind();
+}
+
 bool player_ui_nk_view_active(const PlayerUiNk *player, const PlayerApp *app) {
     return player != NULL && player->ready && app != NULL &&
            player_ui_nk_draws_view(app->active_view);
@@ -1659,7 +1666,7 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
                                                 NkUiScale scale) {
     PlayerUiSettingsModel model;
     memset(&model, 0, sizeof(model));
-    model.host = nk_platform_host_kind();
+    model.host = player_ui_nk_host();
     /* Settings > Online and developer builds its Discord status row from these (#4896); they
        are set for every page, not only Updates. */
     model.discord_presence = app->settings.discord_presence;
@@ -2101,6 +2108,16 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
             model.report_lines[model.report_line_count++] = player->report_lines[i];
         }
         model.report_file_total = report->file_total > 0 ? (size_t)report->file_total : 0u;
+        if (!player_ui_host_is_pc(model.host)) {
+            /* No ZIP: the page shows the log's newest lines, which Copy details takes along. */
+            const size_t count = player_dev_log_count(app);
+            const size_t shown = count < PLAYER_UI_REPORT_LOG_LINES ? count : PLAYER_UI_REPORT_LOG_LINES;
+            model.report_copied = report->copied;
+            for (size_t i = 0u; i < shown; ++i) {
+                model.report_lines[i] = player_dev_log_line(app, count - shown + i);
+            }
+            model.report_line_count = model.report_file_total = shown;
+        }
 #ifdef NK_PLAYER_UI_REGRESSION_TEST
         {
             static size_t reported_more = (size_t)-1;
@@ -2854,7 +2871,8 @@ static void player_ui_flow_focus(PlayerUiNk *player, const PlayerApp *app) {
                 }
                 break;
             case VIEW_PROBLEM_REPORT:
-                focus = app->report.phase == PLAYER_REPORT_PREVIEWED
+                focus = !player_ui_host_is_pc(player_ui_nk_host()) ? PLAYER_UI_ID_REPORT_COPY
+                    : app->report.phase == PLAYER_REPORT_PREVIEWED
                     ? PLAYER_UI_ID_REPORT_CREATE : PLAYER_UI_ID_SETTINGS_BACK;
                 break;
             case VIEW_ONLINE_SETTINGS:
@@ -4665,12 +4683,10 @@ static void player_ui_nk_inbox_rechecking(void *user) {
 
 static int SDLCALL player_ui_nk_inbox_worker(void *userdata) {
     PlayerUiInboxJob *job = userdata;
-    (void)player_android_package_recheck(job->inbox, job->root, job->library, &job->game,
-                                         player_ui_nk_inbox_cancelled,
-                                         player_ui_nk_inbox_rechecking, job,
-                                         &job->previous, &job->report);
-    if (job->report.result == NK_ANDROID_INBOX_NONE)
-        job->copy = nk_title_manifest_inspect_inbox(job->inbox, job->game.disc_id);
+    job->copy = player_android_inbox_check(job->inbox, job->root, job->library, &job->game,
+                                           player_ui_nk_inbox_cancelled,
+                                           player_ui_nk_inbox_rechecking, job,
+                                           &job->previous, &job->report);
     SDL_SetAtomicInt(&job->done, 1);
     return 0;
 }
@@ -4764,8 +4780,7 @@ static NkInboxCopy player_ui_inbox_copy(const PlayerUiNk *player, const GameReco
     if (!player->inbox_check.checked_this_visit ||
         !player_android_inbox_same_game(&player->inbox_check.game, game))
         return NK_INBOX_PENDING;
-    NkInboxCopy copy = player->inbox_check.copy;
-    return copy == NK_INBOX_READY ? NK_INBOX_UNAVAILABLE : copy;
+    return player_ui_inbox_answer(player->inbox_check.report.result, player->inbox_check.copy);
 }
 
 static PlayerUiPrimaryAction player_ui_fill_title(PlayerUiNk *player,

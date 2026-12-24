@@ -35,6 +35,9 @@ void nk_overlay_host_destroy(NkOverlayHost *host);
    was played with (sdl3vk_pad_in_use), 0 for none: the prompts follow it from the first
    frame (#4981). Only the pads the game's input opened count as connected. */
 void nk_overlay_host_open(NkOverlayHost *host, NkOverlayOpenReason reason, uint32_t pad_in_use);
+/* Called after nk_overlay_host_open when the game's last input was a finger
+   (sdl3vk_last_input_touch): the prompts are buttons to tap from the first frame. */
+void nk_overlay_host_opened_by_touch(NkOverlayHost *host);
 void nk_overlay_host_close(NkOverlayHost *host);
 bool nk_overlay_host_is_open(const NkOverlayHost *host);
 
