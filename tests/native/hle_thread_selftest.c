@@ -9039,11 +9039,205 @@ static void test_posix_host_path_components(void) {
 }
 #endif
 
+extern uint32_t sr_savedata_execute(uint32_t param);
+
+/* The sceIo file calls below go through sr_syscall, as a game's do. `a1` is the second path's
+ * address, the flags or the mode, by call. */
+enum {
+    NAMES_PATH = 0x09032000u, NAMES_PATH2 = 0x09032200u, NAMES_STAT = 0x09032400u,
+    NAMES_DATA = 0x09032600u,
+    NAMES_OPEN = 0x109f50bcu, NAMES_CLOSE = 0x810c4bc3u, NAMES_READ = 0x6a638d83u,
+    NAMES_WRITE = 0x42ec03acu, NAMES_GETSTAT = 0xace946e8u, NAMES_CHSTAT = 0xb8a740f4u,
+    NAMES_REMOVE = 0xf27a9c51u, NAMES_MKDIR = 0x06a70004u, NAMES_RMDIR = 0x1117c65fu,
+    NAMES_RENAME = 0x779103a0u, NAMES_CHDIR = 0x55f4717du, NAMES_DOPEN = 0xb29ddf9cu,
+    NAMES_DCLOSE = 0xeb092469u,
+    NAMES_CREATE = 0x0602u, NAMES_RDONLY = 0x0001u
+};
+
+static uint32_t names_call(uint32_t nid, const char *path, uint32_t a1, uint32_t a2) {
+    CpuState cpu;
+    memset(&cpu, 0, sizeof(cpu));
+    fd_guest_copy(NAMES_PATH, path, strlen(path) + 1u);
+    cpu.r[4] = NAMES_PATH;
+    cpu.r[5] = a1;
+    cpu.r[6] = a2;
+    return sr_syscall(&cpu, nid);
+}
+
+static uint32_t names_fd_call(uint32_t nid, uint32_t fd, uint32_t a1, uint32_t a2) {
+    CpuState cpu;
+    memset(&cpu, 0, sizeof(cpu));
+    cpu.r[4] = fd;
+    cpu.r[5] = a1;
+    cpu.r[6] = a2;
+    return sr_syscall(&cpu, nid);
+}
+
+static uint32_t names_rename(const char *from, const char *to) {
+    fd_guest_copy(NAMES_PATH2, to, strlen(to) + 1u);
+    return names_call(NAMES_RENAME, from, NAMES_PATH2, 0u);
+}
+
+/* Creates or cuts the file and writes TEXT: 1 when every call succeeded. */
+static int names_write(const char *path, const char *text) {
+    const uint32_t len = (uint32_t)strlen(text), fd = names_call(NAMES_OPEN, path, NAMES_CREATE, 0777u);
+    if (fd >= 64u) return 0;
+    fd_guest_copy(NAMES_DATA, text, len);
+    const uint32_t wrote = names_fd_call(NAMES_WRITE, fd, NAMES_DATA, len);
+    return names_fd_call(NAMES_CLOSE, fd, 0u, 0u) == 0u && wrote == len;
+}
+
+/* 1 when the file opens for reading and holds exactly TEXT. */
+static int names_read_is(const char *path, const char *text) {
+    const uint32_t len = (uint32_t)strlen(text), fd = names_call(NAMES_OPEN, path, NAMES_RDONLY, 0u);
+    if (fd >= 64u) return 0;
+    const uint32_t got = names_fd_call(NAMES_READ, fd, NAMES_DATA, 64u);
+    (void)names_fd_call(NAMES_CLOSE, fd, 0u, 0u);
+    return got == len && memcmp(SR_HOST_LINEAR(NAMES_DATA), text, len) == 0;
+}
+
+static uint32_t names_stat(const char *path) {
+    return names_call(NAMES_GETSTAT, path, NAMES_STAT, 0u);
+}
+
+typedef struct {
+    const char *name;
+    int count;
+} NamesCount;
+static bool names_count_entry(const char *name, bool is_dir, void *ctx) {
+    (void)is_dir;
+    ((NamesCount *)ctx)->count += sr_vfs_strcasecmp(name, ((NamesCount *)ctx)->name) == 0;
+    return true;
+}
+
+/* How many entries of guest folder `dir` answer to `name` when letter case is ignored. */
+static int names_spellings(const char *dir, const char *name) {
+    char host[512];
+    NamesCount c = {name, 0};
+    fd_host_path(host, sizeof(host), dir);
+    return nk_platform_list_dir(host, names_count_entry, &c) ? c.count : -1;
+}
+
+#ifndef _WIN32
+static void names_put_host(const char *host, const char *text) {
+    FILE *f = fopen(host, "wb");
+    if (!f) return;
+    fputs(text, f);
+    fclose(f);
+}
+#endif
+
+/* #5623: on every host a Memory Stick name is found when it differs only in letter case, and a
+ * folder can be renamed. */
+static void test_ms0_letter_case_and_folder_rename(void) {
+    static const char ms_root[] = HLE_BUILD_ROOT "/hle_ms0_letter_case";
+    char *saved_ms = hle_test_env_save("SR_MEMSTICK");
+    nk_platform_remove_tree(ms_root, NULL);
+    nk_platform_mkdir_p(ms_root);
+    hle_test_setenv("SR_MEMSTICK", ms_root);
+    sr_hle_init();
+
+    expect(names_call(NAMES_MKDIR, "ms0:/App", 0777u, 0u) == 0u &&
+               names_write("ms0:/App/CONFIG.INI", "first"), "the letter-case fixture is made");
+    expect(names_read_is("ms0:/app/config.ini", "first"),
+           "#5623 sceIoOpen finds a file whose name differs only in case");
+    expect(names_stat("ms0:/APP/Config.ini") == 0u && MEM_R32(NAMES_STAT + 8u) == 5u &&
+               names_stat("ms0:/APP") == 0u && names_stat("ms0:/APP/NONE.INI") == 0x80010002u,
+           "#5623 sceIoGetstat agrees with sceIoOpen about letter case");
+    const uint32_t dir = names_call(NAMES_DOPEN, "ms0:/aPP", 0u, 0u);
+    expect(dir < 64u && names_fd_call(NAMES_DCLOSE, dir, 0u, 0u) == 0u,
+           "#5623 sceIoDopen agrees with sceIoOpen about letter case");
+    MEM_W32(NAMES_STAT, 0x2000u | 0777u);
+    expect(names_call(NAMES_CHSTAT, "ms0:/app/config.INI", NAMES_STAT, 1u) == 0u,
+           "#5623 sceIoChstat agrees with sceIoOpen about letter case");
+    expect(names_call(NAMES_CHDIR, "ms0:/app", 0u, 0u) == 0u && names_read_is("config.ini", "first") &&
+               names_call(NAMES_CHDIR, "ms0:/", 0u, 0u) == 0u,
+           "#5623 sceIoChdir and a bare name agree with sceIoOpen about letter case");
+    expect(names_write("ms0:/app/config.ini", "second") && names_read_is("ms0:/App/CONFIG.INI", "second") &&
+               names_spellings("ms0:/App", "config.ini") == 1 && names_spellings("ms0:/", "app") == 1,
+           "#5623 a create over a name that differs only in case writes that file and makes no second one");
+    expect(names_call(NAMES_OPEN, "ms0:/app/config.ini", 0x0a02u, 0777u) == 0x80010011u,
+           "#5623 PSP_O_EXCL refuses a name that differs only in case");
+    expect(names_call(NAMES_MKDIR, "ms0:/aPP", 0777u, 0u) == 0x80010011u &&
+               names_spellings("ms0:/", "app") == 1,
+           "#5623 sceIoMkdir refuses a name that differs only in case");
+    expect(names_call(NAMES_REMOVE, "ms0:/app/Config.Ini", 0u, 0u) == 0u &&
+               names_spellings("ms0:/App", "config.ini") == 0,
+           "#5623 sceIoRemove finds a file whose name differs only in case");
+
+    /* PSP-HLE-IO-NAMES-001 io-rename-dir and -dir-back. */
+    expect(names_call(NAMES_MKDIR, "ms0:/App/D1", 0777u, 0u) == 0u && names_write("ms0:/App/D1/A.TXT", "a"),
+           "the folder-rename fixture is made");
+    expect(names_rename("ms0:/App/D1", "ms0:/App/D2") == 0u && names_read_is("ms0:/App/D2/A.TXT", "a") &&
+               names_stat("ms0:/App/D1") == 0x80010002u,
+           "#5623 sceIoRename renames a folder with its files");
+    expect(names_rename("ms0:/app/d2", "ms0:/App/D1") == 0u && names_read_is("ms0:/App/D1/A.TXT", "a") &&
+               names_spellings("ms0:/App", "d2") == 0,
+           "#5623 sceIoRename finds a folder whose name differs only in case");
+#ifndef _WIN32
+    /* The recorded rule for the new name; Windows keeps its own until #5620. */
+    expect(names_call(NAMES_CHDIR, "ms0:/App/D1", 0u, 0u) == 0u && names_rename("ms0:/App/D1", "D2") == 0u &&
+               names_read_is("ms0:/App/D2/A.TXT", "a") && names_call(NAMES_CHDIR, "ms0:/", 0u, 0u) == 0u,
+           "#5623 a folder renamed to a bare name stays in its own parent, not the current directory");
+    expect(names_rename("ms0:/App/D2", "ms0:/D1") == 0u && names_rename("ms0:/App/D1", "ms0:/NONE/D2") == 0u &&
+               names_rename("ms0:/App/D2", "ms0:/App/D2/D1") == 0u && names_read_is("ms0:/App/D1/A.TXT", "a"),
+           "#5623 only the last part of a folder's new name counts: another, a missing or its own folder");
+    expect(names_call(NAMES_MKDIR, "ms0:/App/TAKEN", 0777u, 0u) == 0u && names_write("ms0:/App/FILE", "f") &&
+               names_rename("ms0:/App/D1", "ms0:/App/TAKEN") == 0x80010011u &&
+               names_rename("ms0:/App/D1", "ms0:/App/taken") == 0x80010011u &&
+               names_rename("ms0:/App/D1", "ms0:/App/FILE") == 0x80010011u &&
+               names_rename("ms0:/App/D1", "ms0:/App/D1") == 0x80010011u &&
+               names_rename("ms0:/App/D1", "ms0:/App/d1") == 0x80010011u &&
+               names_read_is("ms0:/App/D1/A.TXT", "a") && names_read_is("ms0:/App/FILE", "f"),
+           "#5623 a folder's new name that is taken, its own included, is 0x80010011 and changes nothing");
+    expect(names_rename("ms0:/App/D1", "host0:/D2") == 0x80020322u &&
+               names_rename("ms0:/App/D1", "fatms0:/App/D2") == 0u && names_read_is("ms0:/App/D2/A.TXT", "a"),
+           "#5623 a folder's new name on another device is 0x80020322, and fatms0: is the same device");
+
+    /* Two host files that differ only in case, as someone's own copy can hold: the exact name. */
+    char host[512];
+    fd_host_path(host, sizeof(host), "ms0:/App/twin.txt");
+    names_put_host(host, "lower");
+    fd_host_path(host, sizeof(host), "ms0:/App/TWIN.TXT");
+    names_put_host(host, "upper");
+    if (names_spellings("ms0:/App", "twin.txt") == 2) {
+        expect(names_read_is("ms0:/App/twin.txt", "lower") && names_read_is("ms0:/App/TWIN.TXT", "upper") &&
+                   names_read_is("ms0:/App/Twin.txt", "upper"),
+               "#5623 the exact name wins, else the first in byte order");
+    }
+
+    /* A save copied in with other letters stays one save. */
+    enum { PARAM = 0x08800000u, SAVE_DATA = 0x08900000u };
+    char sfo[512];
+    fd_host_path(host, sizeof(host), "ms0:/PSP/savedata/nkcase000slot0");
+    nk_platform_mkdir_p(host);
+    for (int pass = 0; pass < 2; pass++) {
+        memset(SR_HOST_LINEAR(PARAM), 0, 0x600);
+        fd_guest_copy(PARAM + 0x3cu, "NKCASE000", sizeof("NKCASE000"));
+        fd_guest_copy(PARAM + 0x4cu, "SLOT0", sizeof("SLOT0"));
+        fd_guest_copy(PARAM + 0x64u, "DATA.BIN", sizeof("DATA.BIN"));
+        MEM_W32(PARAM + 0x30u, pass ? 2u : 3u);   /* LOAD : SAVE */
+        MEM_W32(PARAM + 0x74u, SAVE_DATA);
+        MEM_W32(PARAM + 0x78u, 4u);
+        MEM_W32(PARAM + 0x7cu, 4u);
+        MEM_W32(SAVE_DATA, pass ? 0u : 0x31323334u);
+        expect(sr_savedata_execute(PARAM) == 0u && MEM_R32(SAVE_DATA) == 0x31323334u,
+               pass ? "#5623 LOAD reads the save back from the folder in other case"
+                    : "#5623 SAVE writes into the save folder that is there in other case");
+    }
+    fd_host_path(sfo, sizeof(sfo), "ms0:/PSP/savedata/nkcase000slot0/PARAM.SFO");
+    expect(nk_platform_file_exists(sfo) && names_spellings("ms0:/PSP", "savedata") == 1 &&
+               names_spellings("ms0:/PSP/savedata", "nkcase000slot0") == 1,
+           "#5623 the save's folder and PARAM.SFO stay the same files");
+#endif
+    nk_platform_remove_tree(ms_root, NULL);
+    hle_test_env_restore("SR_MEMSTICK", saved_ms);
+    sr_hle_init();
+}
+
 /* Issue #334: ordinary sceIo* and savedata must share one canonical host
  * Memory Stick root and one path resolver. Fails before the unification (flat
  * fs/ vs hierarchical memstick/) and passes after. */
-extern uint32_t sr_savedata_execute(uint32_t param);
-
 static void test_ms0_unified_namespace(void) {
     enum {
         PARAM_ADDR = 0x08800000u,
@@ -47139,6 +47333,7 @@ static void test_saves_claims_record(void) {
     snprintf(host, sizeof(host), "%s/PSP/SAVEDATA/NKCLAIMASLOT0", ms_root);
     expect(claims_test_open("ms0:/PSP/COMMON/NKNEW.BIN", 0x602u) < 0x80000000u &&
                claims_test_open("ms0:/PSP/COMMON/OLD.BIN", 0x602u) < 0x80000000u &&
+               claims_test_open("ms0:/psp/common/old.bin", 0x602u) < 0x80000000u &&
                claims_test_open("ms0:/PSP/SAVEDATA/NKCLAIMASLOT0/EXTRA.BIN", 0x602u) < 0x80000000u &&
                claims_test_save("NKCLAIMA") == save_plain,
            "the reopen, the old file, the PSP/SAVEDATA file and the second SAVE succeed");
@@ -84887,6 +85082,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_fd_host_progress();
     test_main_function_exports_link_from_boot();
     test_umd_io_console_model();
+    test_ms0_letter_case_and_folder_rename();
     test_ms0_unified_namespace();
 #ifdef _WIN32
     test_ms0_rename_open_handle();

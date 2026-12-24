@@ -2569,12 +2569,19 @@ static uint32_t ms0_rename_by_handle(const wchar_t *w_old, const wchar_t *w_new,
 }
 #endif /* _WIN32 */
 
+#define IO_ERROR_CROSS_DEVICE 0x80020322u
+
 /* sceIoRename(oldname, newname). Both names resolve beneath the unified
  * Memory Stick root, never the disc. POSIX uses the descriptor-relative
  * renameat extension in vfs_contained.h; Windows keeps its verified-root
  * by-name checks, then renames the pinned source into the pinned destination
  * folder (ms0_rename_by_handle). Foreign devices and traversal fail closed
- * with EINVAL (0x80010016). */
+ * with EINVAL (0x80010016).
+ *
+ * A folder on POSIX follows the recorded PSP rule (PSP-HLE-IO-NAMES-001): it gets the last part
+ * of the new name inside its own parent, whatever folder the new name gives; a name taken there,
+ * its own included, is 0x80010011, and another device 0x80020322. Files, and folders on Windows,
+ * still move to where the new name points (#5620). */
 #ifdef _WIN32
 #ifdef SR_HLE_THREAD_SELFTEST
 /* Test-only seam (#3743): runs once the by-name checks have passed and before the rename
@@ -2696,7 +2703,49 @@ static uint32_t h_IoMkdir(CpuState *s) {
 }
 #endif /* _WIN32 */
 
+/* Whether the path names a device this runtime knows a PSP to have, by its name without the unit
+ * number; a path without a device counts too. Two records answer for a name that is no device
+ * (PSPAutotests io/file/file.expected "Bad device", PSP-HLE-IO-NAMES-001 io-openasync-device);
+ * none covers a write to the other devices named here, so they keep the answers they had. */
+static int io_path_device_known(const char *path) {
+    static const char *const names[] = {
+        "ms", "fatms", "msfat", "msstor", "disc", "umd", "isofs", "flash", "flashfat", "lflash",
+        "host", "usbhost", "irda", "tty",
+    };
+    const size_t device = strcspn(path, ":/\\");
+    if (device == 0u || path[device] != ':') return 1;
+    const size_t stem = strcspn(path, "0123456789:");
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++)
+        if (strlen(names[i]) == stem && sr_vfs_strnicmp(path, names[i], stem) == 0) return 1;
+    return 0;
+}
+
 #ifndef _WIN32
+#ifdef SR_CD_BACKEND_POSIX_AT
+/* sceIoRename of a folder. 1 with *result set when old_rel is a folder, 0 when it is not. */
+static int ms0_posix_rename_folder(const char *old_rel, const char *new_guest, uint32_t *result) {
+    char new_rel[SR_CD_REL_MAX];
+    sr_cd_root root;
+    if (ms0_posix_root_open(&root) != SR_CD_OK) return 0;
+    if (sr_cd_dir_is_contained(&root, old_rel) != SR_CD_OK) {
+        sr_cd_root_close(&root);
+        return 0;
+    }
+    if (sr_ms0_classify(new_guest, NULL) != SR_MS0_OWNED && io_path_device_known(new_guest)) {
+        *result = IO_ERROR_CROSS_DEVICE;
+    } else {
+        sr_cd_status st = ms0_posix_guest_relpath(new_guest, new_rel, sizeof(new_rel));
+        if (st == SR_CD_OK) {
+            const char *slash = strrchr(new_rel, '/');
+            st = sr_cd_rename_dir(&root, old_rel, slash ? slash + 1 : new_rel);
+        }
+        *result = ms0_posix_psp_error(st);
+    }
+    sr_cd_root_close(&root);
+    return 1;
+}
+#endif
+
 static uint32_t h_IoRename(CpuState *s) {
     sr_savestate_user_write("sceIoRename");
     char old_guest[256], new_guest[256];
@@ -2709,6 +2758,11 @@ static uint32_t h_IoRename(CpuState *s) {
         return sr_flash0_font_refuse_write(
             sr_flash0_font_is_device_path(old_guest) ? old_guest : new_guest, "rename");
     sr_cd_status st = ms0_posix_guest_relpath(old_guest, old_rel, sizeof(old_rel));
+#ifdef SR_CD_BACKEND_POSIX_AT
+    uint32_t folder_rc;
+    if (st == SR_CD_OK && ms0_posix_rename_folder(old_rel, new_guest, &folder_rc))
+        return folder_rc;
+#endif
     if (st == SR_CD_OK)
         st = ms0_posix_guest_relpath(new_guest, new_rel, sizeof(new_rel));
     if (st != SR_CD_OK) return ms0_posix_psp_error(st);
@@ -3038,7 +3092,9 @@ static int ms0_stat_contained(const char *path, int *is_dir, uint64_t *size, uin
         int dir_fd = -1;
         st = sr_cd__at_walk(root.fd, parent, &dir_fd);
         if (st == SR_CD_OK) {
-            if (fstatat(dir_fd, leaf, &info, AT_SYMLINK_NOFOLLOW) != 0)
+            if (fstatat(dir_fd, leaf, &info, AT_SYMLINK_NOFOLLOW) != 0 &&
+                !(sr_cd__at_respell(dir_fd, leaf) &&
+                  fstatat(dir_fd, leaf, &info, AT_SYMLINK_NOFOLLOW) == 0))
                 st = errno == ENOENT ? SR_CD_NOT_FOUND : SR_CD_IO_ERROR;
             close(dir_fd);
         }

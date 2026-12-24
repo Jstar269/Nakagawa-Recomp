@@ -39,6 +39,7 @@
  * pull dirent.h in only when a real backend is selected, so the
  * force-unsupported build needs it named here. */
 #include <dirent.h>
+#include <strings.h>
 #include <unistd.h>
 #define t_mkdir(p) mkdir((p), 0700)
 #define t_rmdir(p) rmdir(p)
@@ -1148,6 +1149,169 @@ static void case_posix_guest_file_operations(void) {
 #endif
 }
 
+#if defined(SR_CD_BACKEND_POSIX_AT)
+/* How many entries of `dir` answer to `name` when letter case is ignored. */
+static int count_spellings(const char *dir, const char *name) {
+    DIR *d = opendir(dir);
+    int n = 0;
+    for (struct dirent *de; d && (de = readdir(d)) != NULL;) n += strcasecmp(de->d_name, name) == 0;
+    if (d) closedir(d);
+    return n;
+}
+
+/* 1 when the leaf opens with `mode` and holds exactly TEXT. */
+static int opens_with(const sr_cd_root *r, const char *dir, const char *leaf, sr_cd_file_mode mode,
+                      const char *text) {
+    char buf[64];
+    FILE *f = NULL;
+    if (sr_cd_open_file(r, dir, leaf, mode, &f) != SR_CD_OK || !f) return 0;
+    size_t got = fread(buf, 1, sizeof(buf), f);
+    fclose(f);
+    return got == strlen(text) && memcmp(buf, text, got) == 0;
+}
+
+/* #5623: the exact name first, then one that differs only in ASCII case, for every operation of
+ * the seam, and no create that leaves two such names. */
+static void case_posix_letter_case(void) {
+    char root[1100], sd[1200], save[1250], path[1500], other[1500], spelled[SR_CD_REL_MAX];
+    CHECK(build_save("t_case", "GameData", SAVE_FILES, 3, root, sizeof(root)), "fixture t_case");
+    fp(sd, sizeof(sd), "%s/PSP/SAVEDATA", root);
+    fp(save, sizeof(save), "%s/GameData", sd);
+    fp(path, sizeof(path), "%s/data.bin", save);
+    if (exists(path)) {
+        printf("NOTE: this file system ignores letter case itself; the case rule is not exercised\n");
+        nuke(root);
+        return;
+    }
+    sr_cd_root r;
+    CHECK_ST(sr_cd_root_open(root, &r), SR_CD_OK);
+    FILE *f = NULL;
+
+    /* Reading: folders and file spelled otherwise. */
+    CHECK(opens_with(&r, "psp/SaveData/GAMEDATA", "data.bin", SR_CD_FILE_READ, "payload"),
+          "a file opens through names that differ only in case");
+    CHECK_ST(sr_cd_dir_is_contained(&r, "psp/savedata/gamedata"), SR_CD_OK);
+    CHECK_ST(sr_cd_spell(&r, "psp/savedata/gamedata/DATA.bin", spelled), SR_CD_OK);
+    CHECK(!strcmp(spelled, "PSP/SAVEDATA/GameData/DATA.BIN"), "spelled as the host has it: %s",
+          spelled);
+    CHECK_ST(sr_cd_spell(&r, "psp/savedata/gamedata/NONE.BIN", spelled), SR_CD_NOT_FOUND);
+    CHECK_ST(sr_cd_open_file(&r, "psp/savedata/gamedata", "NONE.BIN", SR_CD_FILE_READ, &f),
+             SR_CD_NOT_FOUND);
+
+    /* Creating: every creating mode uses the file that is there or refuses it. */
+    CHECK(opens_with(&r, "PSP/SAVEDATA/GameData", "Data.Bin", SR_CD_FILE_READ_WRITE_APPEND, "payload"),
+          "an append create opens the file that is there");
+    CHECK_ST(sr_cd_open_file(&r, "PSP/SAVEDATA/GameData", "data.bin", SR_CD_FILE_READ_WRITE_NEW, &f),
+             SR_CD_ALREADY_EXISTS);
+    CHECK_ST(sr_cd_open_file(&r, "PSP/SAVEDATA/GameData", "data.bin",
+                             SR_CD_FILE_READ_WRITE_NEW_APPEND, &f), SR_CD_ALREADY_EXISTS);
+    CHECK(opens_with(&r, "PSP/SAVEDATA/GameData", "data.bin", SR_CD_FILE_READ_WRITE_TRUNCATE, ""),
+          "a truncating create cuts the file that is there");
+    CHECK_ST(sr_cd_open_file(&r, "PSP/SAVEDATA/GameData", "param.sfo", SR_CD_FILE_WRITE_TRUNCATE, &f),
+             SR_CD_OK);
+    if (f) fclose(f);
+    CHECK(count_spellings(save, "data.bin") == 1 && count_spellings(save, "param.sfo") == 1,
+          "no create added a second name that differs only in case");
+    CHECK_ST(sr_cd_mkdir_leaf(&r, "psp/savedata/GAMEDATA"), SR_CD_ALREADY_EXISTS);
+    CHECK_ST(sr_cd_mkdirs(&r, "psp/savedata/gamedata/Sub"), SR_CD_OK);
+    CHECK_ST(sr_cd_mkdirs(&r, "PSP/SAVEDATA/GameData/SUB/Deep"), SR_CD_OK);
+    fp(path, sizeof(path), "%s/Sub/Deep", save);
+    CHECK(is_dir(path) && count_spellings(root, "psp") == 1 && count_spellings(sd, "gamedata") == 1 &&
+              count_spellings(save, "sub") == 1,
+          "sr_cd_mkdirs reuses every folder that differs only in case");
+
+    /* Mode, rename and removal. */
+    CHECK_ST(sr_cd_set_mode(&r, "psp/savedata/gamedata/icon0.png", 0x2000u | 0444u), SR_CD_OK);
+    CHECK_ST(sr_cd_rename_file(&r, "psp/savedata/gamedata/icon0.png",
+                               "psp/savedata/gamedata/Icon1.png"), SR_CD_OK);
+    CHECK_ST(sr_cd_rename_file_ex(&r, "PSP/SAVEDATA/GameData/Icon1.png",
+                                  "PSP/SAVEDATA/GameData/data.BIN", 0), SR_CD_ALREADY_EXISTS);
+    CHECK_ST(sr_cd_rename_file(&r, "PSP/SAVEDATA/GameData/Icon1.png",
+                               "PSP/SAVEDATA/GameData/data.BIN"), SR_CD_OK);
+    fp(path, sizeof(path), "%s/DATA.BIN", save);
+    CHECK(read_file_equals(path, "payload") && count_spellings(save, "data.bin") == 1,
+          "a replacing rename replaces the file that differs only in case");
+    CHECK_ST(sr_cd_rename_file(&r, "PSP/SAVEDATA/GameData/DATA.BIN",
+                               "psp/savedata/gamedata/Data.bin"), SR_CD_OK);
+    fp(path, sizeof(path), "%s/Data.bin", save);
+    CHECK(exists(path) && count_spellings(save, "data.bin") == 1,
+          "a rename that changes only the case changes the case");
+    CHECK_ST(sr_cd_delete_file(&r, "psp/savedata/gamedata/DATA.BIN"), SR_CD_OK);
+    CHECK_ST(sr_cd_delete_leaf(&r, "psp/savedata/gamedata", "Param.Sfo"), SR_CD_OK);
+    CHECK(count_spellings(save, "data.bin") == 0 && count_spellings(save, "param.sfo") == 0,
+          "both removals found the file");
+    CHECK_ST(sr_cd_remove_dir_empty(&r, "psp/savedata/gamedata/sub/DEEP"), SR_CD_OK);
+    CHECK_ST(sr_cd_remove_dir_empty(&r, "psp/savedata/gamedata/sub"), SR_CD_OK);
+    CHECK_ST(sr_cd_delete_dir_shallow(&r, "psp/savedata/GAMEDATA"), SR_CD_OK);
+    CHECK(!exists(save), "the save folder went with its last names");
+
+    /* Two host names that differ only in case: the exact one, else the first in byte order,
+     * whatever order they were made in. */
+    CHECK_ST(sr_cd_mkdirs(&r, "PSP/TWO"), SR_CD_OK);
+    static const char *const twins[] = { "abc.txt", "aBC.txt", "ABc.txt" };
+    for (int i = 0; i < 3; i++) {
+        fp(path, sizeof(path), "%s/PSP/TWO/%s", root, twins[i]);
+        CHECK(write_file(path, twins[i]), "plant %s", twins[i]);
+    }
+    CHECK(opens_with(&r, "PSP/TWO", "abc.txt", SR_CD_FILE_READ, "abc.txt") &&
+              opens_with(&r, "PSP/TWO", "aBC.txt", SR_CD_FILE_READ, "aBC.txt"),
+          "the exact name wins");
+    CHECK(opens_with(&r, "PSP/TWO", "ABC.TXT", SR_CD_FILE_READ, "ABc.txt"),
+          "without an exact name the first in byte order is used");
+
+    /* Only ASCII letters fold: U+00C9 and U+00E9 stay two names. */
+    fp(path, sizeof(path), "%s/PSP/TWO/\xc3\x89.TXT", root);
+    CHECK(write_file(path, "upper"), "plant a non-ASCII name");
+    CHECK_ST(sr_cd_open_file(&r, "PSP/TWO", "\xc3\xa9.txt", SR_CD_FILE_READ, &f), SR_CD_NOT_FOUND);
+    CHECK(opens_with(&r, "PSP/TWO", "\xc3\x89.txt", SR_CD_FILE_READ, "upper"),
+          "the ASCII part of the same name still folds");
+
+    /* A link is not followed under another spelling either. */
+    char outside[1100];
+    fp(outside, sizeof(outside), "%s/t_case_outside", g_tmp);
+    nuke(outside);
+    CHECK(t_mkdir(outside) == 0, "outside folder");
+    fp(path, sizeof(path), "%s/SECRET.TXT", outside);
+    CHECK(write_file(path, "secret"), "outside file");
+    fp(other, sizeof(other), "%s/PSP/LINK.TXT", root);
+    CHECK(make_file_link(other, path), "plant a file link");
+    fp(other, sizeof(other), "%s/PSP/LINKDIR", root);
+    CHECK(make_dir_link(other, outside), "plant a folder link");
+    CHECK_ST(sr_cd_open_file(&r, "PSP", "link.txt", SR_CD_FILE_READ, &f), SR_CD_NOT_CONTAINED);
+    CHECK_ST(sr_cd_open_file(&r, "PSP", "link.txt", SR_CD_FILE_WRITE_TRUNCATE, &f),
+             SR_CD_NOT_CONTAINED);
+    CHECK_ST(sr_cd_open_file(&r, "PSP/linkdir", "secret.txt", SR_CD_FILE_READ, &f),
+             SR_CD_NOT_CONTAINED);
+    CHECK_ST(sr_cd_delete_file(&r, "PSP/link.txt"), SR_CD_NOT_CONTAINED);
+    CHECK_ST(sr_cd_rename_dir(&r, "PSP/linkdir", "MOVED"), SR_CD_NOT_CONTAINED);
+    CHECK(read_file_equals(path, "secret"), "the outside file is untouched");
+
+    /* sr_cd_rename_dir: inside its own parent, open files and all, never over a name. */
+    CHECK_ST(sr_cd_mkdirs(&r, "PSP/DIRS/One"), SR_CD_OK);
+    CHECK_ST(sr_cd_mkdirs(&r, "PSP/DIRS/Three"), SR_CD_OK);
+    f = NULL;
+    CHECK_ST(sr_cd_open_file(&r, "PSP/DIRS/One", "KEEP.TXT", SR_CD_FILE_WRITE_TRUNCATE, &f), SR_CD_OK);
+    CHECK_ST(sr_cd_rename_dir(&r, "psp/dirs/ONE", "Two"), SR_CD_OK);
+    if (f) {
+        fputs("kept", f);
+        fclose(f);
+    }
+    CHECK(opens_with(&r, "PSP/DIRS/Two", "KEEP.TXT", SR_CD_FILE_READ, "kept"),
+          "the folder kept its open file under the new name");
+    CHECK_ST(sr_cd_dir_is_contained(&r, "PSP/DIRS/One"), SR_CD_NOT_FOUND);
+    CHECK_ST(sr_cd_rename_dir(&r, "PSP/DIRS/Two", "THREE"), SR_CD_ALREADY_EXISTS);
+    CHECK_ST(sr_cd_rename_dir(&r, "PSP/DIRS/Two", "Two"), SR_CD_ALREADY_EXISTS);
+    CHECK_ST(sr_cd_rename_dir(&r, "PSP/DIRS/Two", "TWO"), SR_CD_ALREADY_EXISTS);
+    CHECK_ST(sr_cd_rename_dir(&r, "PSP/DIRS/None", "Four"), SR_CD_NOT_FOUND);
+    CHECK_ST(sr_cd_rename_dir(&r, "PSP/DIRS/Two", "../Four"), SR_CD_INVALID_PATH);
+    CHECK_ST(sr_cd_rename_dir(&r, "PSP/DIRS/Two", ".."), SR_CD_INVALID_PATH);
+
+    sr_cd_root_close(&r);
+    nuke(root);
+    nuke(outside);
+}
+#endif
+
 /* ---- final-directory object identity ----------------------------------- */
 
 /* Deterministic replacement of the save directory, driven by the seam's own
@@ -1601,6 +1765,9 @@ int main(void) {
     case_host_policy_end_to_end();
     case_guest_relpath_device_names();
     case_posix_guest_file_operations();
+#if defined(SR_CD_BACKEND_POSIX_AT)
+    case_posix_letter_case();
+#endif
     case_final_dir_replacement();
     case_residual_window_is_bounded();
     case_normal_leaf_delete();
