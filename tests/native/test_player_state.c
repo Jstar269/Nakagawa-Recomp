@@ -6775,6 +6775,19 @@ static NkAndroidInboxReport assert_android_inbox_probe(const char *inbox, const 
     return assert_android_inbox_probe_with(inbox, root, game, save, NULL, NULL, expected);
 }
 
+static int android_staging_left(const char *destination);
+
+#if defined(NK_TITLE_MANIFEST_TEST_SEAMS)
+/* The free space Import is told, or a device that cannot say. */
+static uint64_t g_import_available;
+static bool g_import_available_known;
+static bool import_available_bytes(const char *path, uint64_t *available) {
+    assert(nk_platform_dir_exists(path));
+    if (g_import_available_known) *available = g_import_available;
+    return g_import_available_known;
+}
+#endif
+
 static void test_android_inbox_copy(void) {
     const char *disc = "TEST00042";
     char root[NK_MAX_PATH], inbox[NK_MAX_PATH + 32], path[NK_MAX_PATH + 128];
@@ -7325,19 +7338,6 @@ static uint8_t *bundle_test_pack(const char *source, const char *disc, size_t *o
     }
     return buf;
 }
-
-static int android_staging_left(const char *destination);
-
-#if defined(NK_TITLE_MANIFEST_TEST_SEAMS)
-/* The free space Import is told, or a device that cannot say. */
-static uint64_t g_import_available;
-static bool g_import_available_known;
-static bool import_available_bytes(const char *path, uint64_t *available) {
-    assert(nk_platform_dir_exists(path));
-    if (g_import_available_known) *available = g_import_available;
-    return g_import_available_known;
-}
-#endif
 
 static void test_android_package_import_validates_before_publish(void) {
     const NkTitleEntry *title = NULL;
