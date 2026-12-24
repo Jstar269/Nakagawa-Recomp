@@ -323,6 +323,12 @@ class TestProjectFontInterruptedBuild(unittest.TestCase):
                  "$(LIBERATION)/LiberationSans-Regular.ttf,$(LIBERATION)/LiberationSans-Regular.pin.json,"
                  "$(LIBERATION)/OFL.txt,Geist,Liberation Sans))\n",
     }
+    #: The licence text beside each font: its source's own, or both under their fonts' names.
+    LICENCES = {
+        "nkone": (("", "tests/fixtures/fonts/gowundodum/OFL.txt"),),
+        "nktwo": (("Geist:\n\n", "assets/fonts/ui/geist/OFL.txt"),
+                  ("\n\nLiberation Sans (the characters Geist lacks):\n\n", "tests/fixtures/fonts/liberation/OFL.txt")),
+    }
     #: Runs the converter and ends the process, as a killed build does, at the n-th rename: argv[1]
     #: is n, argv[2] is whether that rename still happens.
     STOPPER = (
@@ -367,6 +373,10 @@ class TestProjectFontInterruptedBuild(unittest.TestCase):
             self._make(target)
             whole = self._files()
             self.assertEqual(set(whole), {f"{stem}.pgf", f"{stem}.json", f"{stem}-OFL.txt"})
+            self.assertEqual(
+                whole[f"{stem}-OFL.txt"],
+                "".join(head + (ROOT / text).read_text(encoding="utf-8")
+                        for head, text in self.LICENCES[stem]).encode())
             # Stopped before anything is written, before and after each of the three renames, first in
             # an empty folder and then over a font an older version left without its licence text.
             for old_font in (False, True):

@@ -707,6 +707,38 @@ class RefusalTests(CliRefusalMixin):
         self.assertFalse(self.output.exists())
         self.assertEqual(list(self.tmp.glob("out.pgf*")), [])
 
+    def test_a_font_that_cannot_be_written_takes_its_companions_with_it(self) -> None:
+        manifest, licence, text = self.tmp / "out.json", self.tmp / "out-OFL.txt", self.tmp / "in.txt"
+        text.write_bytes(b"licence")
+        written: list[bool] = []
+
+        def fill_the_disk(_descriptor: int) -> None:
+            written.append(manifest.exists() and licence.exists())
+            if len(written) == 3:
+                raise OSError("disk full")
+
+        with mock.patch.object(ttf2pgf.os, "fsync", fill_the_disk):
+            code = ttf2pgf._main([
+                str(self.output), str(FONT), "--codes", "0x41-0x41", "--pin", str(PIN), "--manifest", str(manifest),
+                "--licence", str(text), "--licence-output", str(licence)])
+        self.assertEqual(code, 1)
+        self.assertEqual(written, [False, False, True], "both companions are there when the font is written")
+        self.assertEqual(list(self.tmp.glob("out*")), [])
+
+    def test_the_licence_text_of_a_font_drawn_from_two_sources(self) -> None:
+        """Each text under its own font's name, in order, as UTF-8 with LF line ends (OFL section 2)."""
+        first, second, licence = self.tmp / "first.txt", self.tmp / "second.txt", self.tmp / "out-OFL.txt"
+        first.write_bytes("© One\r\nline 2\r\n".encode())
+        second.write_bytes("© Two\nline 2\n".encode())
+        code = ttf2pgf._main([
+            str(self.output), str(FONT), "--codes", "0x41-0x41", "--licence", str(first),
+            "--fallback-licence", str(second), "--licence-names", "Font One", "Font Two",
+            "--licence-output", str(licence)])
+        self.assertEqual(code, 0)
+        self.assertEqual(
+            licence.read_bytes(),
+            "Font One:\n\n© One\nline 2\n\n\nFont Two (the characters Font One lacks):\n\n© Two\nline 2\n".encode())
+
 
 class CompositeRefusalTests(unittest.TestCase):
     """Crafted composite mutations exercise the named unsupported paths."""
