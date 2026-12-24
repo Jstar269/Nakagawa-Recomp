@@ -2402,7 +2402,7 @@ class TestNetworkEgressAllowlist(unittest.TestCase):
         for port in ADHOC_RELAY_PORTS:
             self.assertIn(f"`{port}`", setup)
         # The "Network use" row names the shipped servers and no other host.
-        rows = [line for line in setup.splitlines() if line.startswith("| Online play (ad hoc relay) |")]
+        rows = [line for line in setup.splitlines() if line.startswith("| Online play (ad hoc relay, Experimental) |")]
         self.assertEqual(len(rows), 1)
         def quoted_hosts(text: str) -> tuple[str, ...]:
             names = re.findall(r"`([a-z0-9-]+(?:\.[a-z0-9-]+)+)`", text)

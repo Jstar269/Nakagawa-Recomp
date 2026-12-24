@@ -45,11 +45,6 @@ static PlayerUiAction settings_op(PlayerUiSettingsOp op) {
     return result;
 }
 
-static const char *settings_online_play_name(const PlayerUiSettingsModel *model) {
-    return player_ui_host_is_pc(model->host) ? NK_UI_STR(SETTINGS_ONLINE_PLAY)
-                                             : NK_UI_STR(SETTINGS_ONLINE_PLAY_DEVICE);
-}
-
 /* Keep each size next to the action that changes it. An unfinished or
    incomplete measurement must never look like an empty folder. */
 /* A size line with its button at the right edge. `up` and `down` name where an up or a down move
@@ -3084,7 +3079,7 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
         if (model->online_play && model->online_play_server && model->online_play_server[0]) {
             char label[320];
             (void)snprintf(label, sizeof label, NK_UI_STR(FORM_NAME_VALUE_FORMAT),
-                settings_online_play_name(model), online_play_value);
+                NK_UI_STR(SETTINGS_ONLINE_PLAY), online_play_value);
             if (nk_ui_button_width(ui, label, 0u) > (inner - 32.0f) * 0.5f) {
                 char sentence[512];
                 (void)snprintf(sentence, sizeof sentence, NK_UI_STR(SETTINGS_ONLINE_PLAY_ON_WITH_HOST_FORMAT),
@@ -3142,7 +3137,7 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                                                 discord_sentence};
             }
             rows[row_count++] = (WizardRow){NK_UI_STR(SETTINGS_NICKNAME), "", SCR_NICKNAME_SENTENCE};
-            rows[row_count++] = (WizardRow){settings_online_play_name(model), online_play_value,
+            rows[row_count++] = (WizardRow){NK_UI_STR(SETTINGS_ONLINE_PLAY), online_play_value,
                                             online_play_sentence};
             rows[row_count++] = (WizardRow){NK_UI_STR(SETTINGS_LOCAL_PLAY),
                                             settings_on_off(model->local_play), local_play_sentence};
@@ -3230,7 +3225,7 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
             }
             column.down = settings_online_down(&nav, PLAYER_UI_ID_SETTINGS_ONLINE_PLAY);
             if (scr_wizard_value(ui, PLAYER_UI_ID_SETTINGS_ONLINE_PLAY, SET_ID_TEXT + 0xA8u,
-                                 settings_online_play_name(model), online_play_value, online_play_sentence,
+                                 NK_UI_STR(SETTINGS_ONLINE_PLAY), online_play_value, online_play_sentence,
                                  model->online_play, inner - 32.0f, &column)) {
                 *result = settings_op(PLAYER_UI_SETTINGS_OPEN_ONLINE_PLAY);
             }

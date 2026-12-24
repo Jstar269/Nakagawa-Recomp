@@ -251,7 +251,7 @@ rebuild with SDL3_ttf installed.
 ### Online play and ad hoc multiplayer on Linux
 
 **Online play** (ad hoc multiplayer through a relay server) and **Local play** (devices on one home
-network, Experimental) are both in the Linux build, and both are off by default. They work as on Windows:
+network) are both in the Linux build, both Experimental and both off by default. They work as on Windows:
 each has its own switch on **Settings > Online and developer**, and nothing connects or listens until
 you choose **TURN ON** on the card that names the server or address. Turning one on turns the other off.
 The game traffic is unencrypted; the server list is downloaded over HTTPS.

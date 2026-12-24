@@ -42,6 +42,7 @@
 #define ENHANCED_TEST_LEFT_ID NK_UI_ID(NK_UI_ID_SCREEN_SETTINGS, 0x000542u)
 /* The picker's scrolling list and its scroll bar (scr_settings.c SET_ID_ONLINE_PLAY_*). */
 #define ONLINE_PLAY_TEST_LIST NK_UI_ID(NK_UI_ID_SCREEN_SETTINGS, 0x001000u + 0x7E1u)
+#define ONLINE_ROWS_TEST_BOX NK_UI_ID(NK_UI_ID_SCREEN_SETTINGS, 0x000560u) /* SET_ID_ONLINE_ROWS */
 #define ONLINE_PLAY_TEST_TRACK NK_UI_ID(NK_UI_ID_SCREEN_SETTINGS, 0x001000u + 0x7E2u)
 /* The own server's row, its note the last line inside it (scr_settings.c). */
 #define ONLINE_PLAY_TEST_OWN_CAPTION PLAYER_UI_ID_SETTINGS_ONLINE_PLAY_SERVER
@@ -5896,15 +5897,13 @@ static void test_settings_pages(void) {
               strstr(dump, "aren't built") == NULL &&
               strstr(dump, "ONLINE MODE") == NULL &&
               strstr(dump, "REPORTS:") == NULL && strstr(dump, "\"DEVELOPER MODE: ") != NULL &&
-              strstr(dump, "\"ONLINE PLAY: ") != NULL,
+              strstr(dump, "\"ONLINE PLAY (EXPERIMENTAL): ") != NULL,
           "Online and developer shows one plain line instead of an inert online switch");
     CHECK(dump_flow_case(FLOW_SETTINGS_ONLINE, dump, sizeof(dump)) &&
-              strstr(dump, "\"ONLINE PLAY: OFF\"") != NULL &&
-              strstr(dump, "ONLINE PLAY (EXPERIMENTAL)") == NULL,
-          "Online play stays plain on PC");
-    CHECK(dump_flow_case(FLOW_SETTINGS_ONLINE_DEVICE, dump, sizeof(dump)) &&
+              strstr(dump, "\"ONLINE PLAY (EXPERIMENTAL): OFF\"") != NULL &&
+              dump_flow_case(FLOW_SETTINGS_ONLINE_DEVICE, dump, sizeof(dump)) &&
               strstr(dump, "\"ONLINE PLAY (EXPERIMENTAL): OFF\"") != NULL,
-          "Online play carries the Experimental label on Android");
+          "Online play carries the Experimental label on a PC and on a device (#5833)");
     CHECK(flow_case_fits(FLOW_SETTINGS_ONLINE_PLAY, 960, 540, dump, sizeof(dump)) &&
               strstr(dump, "isn't encrypted") != NULL && strstr(dump, "SOCOM.CC") != NULL &&
               strstr(dump, "a4:c1:b2:c3:d4:e5") != NULL &&
@@ -5990,10 +5989,19 @@ static void test_settings_pages(void) {
        a build that cannot; and a stored On there keeps its row so it can be turned off. */
     CHECK(flow_case_fits(FLOW_SETTINGS_ONLINE, 960, 540, dump, sizeof(dump)) &&
               strstr(dump, "\"DISCORD STATUS: OFF\"") != NULL &&
-              strstr(dump, "through the Discord app on this") != NULL &&
+              strstr(dump, "long in Discord, through the Discord") != NULL &&
               strstr(dump, "\"DOWNLOAD COVER ART: OFF\"") != NULL &&
               strstr(dump, "thumbnails.libretro.com") != NULL,
           "Online and developer offers Discord status and opt-in cover art, off by default");
+    {
+        /* At 100% text the row's two lines may cut the sentence; larger text shows it whole. */
+        const int saved_pct = g_flow_text_size_pct;
+        g_flow_text_size_pct = 125;
+        CHECK(flow_case_fits(FLOW_SETTINGS_ONLINE, 960, 540, dump, sizeof(dump)) &&
+                  dump_says(dump, NK_UI_STR(SHARED_DISCORD_DESCRIPTION)),
+              "at 125% text Discord status says all it does");
+        g_flow_text_size_pct = saved_pct;
+    }
     CHECK(dump_flow_case(FLOW_SETTINGS_ONLINE, dump, sizeof(dump)) &&
               strstr(dump, "\"LOCAL PLAY: OFF\"") != NULL &&
               dump_says(dump, "Off: nothing listens or connects."),
@@ -6080,7 +6088,7 @@ static void test_settings_pages(void) {
             }
             CHECK(draw != NULL && nk_ui_dump(ui, dump, sizeof(dump)) > 0u &&
                       strstr(dump, "\"ONLINE MODE") == NULL &&
-                      strstr(dump, "\"ONLINE PLAY: ON (SOCOM.CC)\"") != NULL &&
+                      strstr(dump, "\"ONLINE PLAY (EXPERIMENTAL): ON (SOCOM.CC)\"") != NULL &&
                       strstr(dump, "\"DOWNLOAD COVER ART: ON\"") != NULL &&
                       strstr(dump, "\"SHOW NEWS: ON\"") != NULL &&
                       strstr(dump, "\"CHEAT DATABASE: OPEN\"") != NULL,
@@ -11844,13 +11852,13 @@ static void test_online_page_on_state_and_lead(void) {
         }
         CHECK(draw != NULL && nk_ui_dump(ui, dump, sizeof(dump)) > 0u, "Online page dumps");
         if (!long_host) {
-            CHECK(strstr(dump, "\"ONLINE PLAY: ON (SOCOM.CC)\"") != NULL &&
+            CHECK(strstr(dump, "\"ONLINE PLAY (EXPERIMENTAL): ON (SOCOM.CC)\"") != NULL &&
                       strstr(dump, "ON: SOCOM") == NULL,
                   "Online play's button names its server in parentheses, one colon");
             CHECK(dump_says(dump, k_warning), "the RetroAchievements warning shows while it is off");
         } else {
-            CHECK(strstr(dump, "\"ONLINE PLAY: ON\"") != NULL,
-                  "a host too wide for the button leaves it reading ONLINE PLAY: ON");
+            CHECK(strstr(dump, "\"ONLINE PLAY (EXPERIMENTAL): ON\"") != NULL,
+                  "a host too wide for the button leaves it reading ON");
             {
                 /* The sentence breaks inside the host only at line ends: the dump's quoted
                    lines, joined without their spaces, read the host whole. */
@@ -11995,8 +12003,8 @@ static void test_cheat_db_page_draws_its_status(void) {
     if (ui != NULL) nk_ui_destroy(ui);
 }
 
-/* #5068: on a device Online play's row is named "Online play (Experimental)", so a host that fits
-   on the button beside "Online play" may not fit beside that name. The button reads "On" and the
+/* #5068, #5833: Online play's row is named "Online play (Experimental)", so a host that fits on
+   the button beside "Online play" may not fit beside that name. The button reads "On" and the
    host moves to the row's sentence where it does not fit beside the name the row shows. */
 static bool online_page_host_on_button(NkHostKind host, const char *server, const char *button) {
     PlayerUiSettingsModel model;
@@ -12022,17 +12030,50 @@ static bool online_page_host_on_button(NkHostKind host, const char *server, cons
     return on_button;
 }
 
-static void test_online_play_device_row_measures_its_own_name(void) {
-    /* Wide enough to leave "Online play (Experimental)" and narrow enough to fit beside
+static void test_online_play_row_measures_its_own_name(void) {
+    /* Wide enough to leave "Online play (Experimental)" and narrow enough to fit beside a bare
        "Online play", at 1280 x 720 with the test font. */
     static const char k_host[] = "league-relay.test";
-    CHECK(online_page_host_on_button(NK_HOST_WINDOWS, k_host,
-                                     "\"ONLINE PLAY: ON (LEAGUE-RELAY.TEST)\""),
-          "on a PC the host fits on the button beside Online play");
-    CHECK(online_page_host_on_button(NK_HOST_ANDROID, k_host,
-                                     "\"ONLINE PLAY (EXPERIMENTAL): ON\"") &&
-              !online_page_host_on_button(NK_HOST_ANDROID, k_host, "(LEAGUE-RELAY"),
-          "on a device the same host leaves the button, which reads On beside its longer name");
+    static const NkHostKind hosts[] = {NK_HOST_WINDOWS, NK_HOST_LINUX, NK_HOST_ANDROID};
+    for (size_t h = 0u; h < sizeof(hosts) / sizeof(hosts[0]); ++h) {
+        CHECK(online_page_host_on_button(hosts[h], k_host,
+                                         "\"ONLINE PLAY (EXPERIMENTAL): ON\"") &&
+                  !online_page_host_on_button(hosts[h], k_host, "(LEAGUE-RELAY"),
+              "a host too wide beside the row's whole name leaves the button on every platform");
+    }
+}
+
+/* #5833: the row, its page, the consent card and the server picker say Experimental on one whole
+   line, at every text size and in the narrowest window the launcher tests. */
+static void test_online_play_says_experimental_whole(void) {
+    static const struct { int w; int h; } sizes[] = {{640, 480}, {800, 480}, {960, 540}, {1280, 720}};
+    static const int text_sizes[] = {100, 125, 150};
+    static const char *const row[] = {"ONLINE PLAY (EXPERIMENTAL): OFF"};
+    static const char *const title[] = {"Online play (Experimental)"};
+    static const char *const eyebrow[] = {"ONLINE PLAY (EXPERIMENTAL)"};
+    static const struct { FlowCase which; NkUiId scroller; const char *const *says; } at[] = {
+        {FLOW_SETTINGS_ONLINE, ONLINE_ROWS_TEST_BOX, row},
+        {FLOW_SETTINGS_ONLINE_DEVICE, ONLINE_ROWS_TEST_BOX, row},
+        {FLOW_SETTINGS_ONLINE_PLAY, FLOW_ID_CARD, title},
+        {FLOW_SETTINGS_ONLINE_PLAY, FLOW_ID_CARD, row},
+        {FLOW_SETTINGS_ONLINE_PLAY_CARD, PLAYER_UI_ID_ONLINE_PLAY_CONSENT_TEXT, title},
+        {FLOW_SETTINGS_ONLINE_PLAY_SERVERS, ONLINE_PLAY_TEST_LIST, eyebrow},
+    };
+    const int saved = g_flow_text_size_pct;
+    for (size_t t = 0u; t < sizeof(text_sizes) / sizeof(text_sizes[0]); ++t) {
+        g_flow_text_size_pct = text_sizes[t];
+        for (size_t z = 0u; z < sizeof(sizes) / sizeof(sizes[0]); ++z) {
+            for (size_t p = 0u; p < sizeof(at) / sizeof(at[0]); ++p) {
+                char message[160];
+                (void)snprintf(message, sizeof(message),
+                               "\"%s\" (place %d) is drawn whole at %d x %d, %d%% text",
+                               at[p].says[0], (int)p, sizes[z].w, sizes[z].h, text_sizes[t]);
+                CHECK(flow_case_lines_drawn_whole(at[p].which, sizes[z].w, sizes[z].h,
+                                                  at[p].scroller, at[p].says, 1u), message);
+            }
+        }
+    }
+    g_flow_text_size_pct = saved;
 }
 
 static void test_online_play_list_heading_gaps(void) {
@@ -14265,6 +14306,8 @@ static void test_settings_switch_slides(int w, int h, int pct) {
 typedef struct { FlowCase which; int tab, w, h, pct; NkUiId id; int x0, y0, x1, y1; } SwitchPagePlace;
 static const SwitchPagePlace k_switch_page_places[] = {
 /* SWITCH_PAGE_PLACES_BEGIN (generated by the probe of origin/main) */
+/* The Online page rows were measured again for #5833: "Online play (Experimental)" widens the
+   button column, so at 100 % text the sentences beside the buttons wrap sooner. */
 /* The Online page rows 0x455C, 0x4563 and 0x4565 sit one row lower than before the Local play
    switch (#4085), a row above them; 0x455C and 0x4565 sit lower again than on origin/main: the
    news switch (#4897) is a new row above them. Enhanced tab 0's rows 0x4544, 0x454C, 0x454F,
@@ -14276,11 +14319,11 @@ static const SwitchPagePlace k_switch_page_places[] = {
     {FLOW_CONTROLLER_AIM_ON, -1, 1280, 720, 100, 0x60000021u, 280, 109, 1000, 619},
     {FLOW_WIZ_OPTIONS, -1, 1280, 720, 100, 0x004308u, 254, 361, 474, 405},
     {FLOW_WIZ_OPTIONS, -1, 1280, 720, 100, 0x60000021u, 210, 193, 1070, 536},
-    {FLOW_SETTINGS_ONLINE, -1, 1280, 720, 100, 0x004515u, 304, 225, 551, 269},
-    {FLOW_SETTINGS_ONLINE, -1, 1280, 720, 100, 0x004556u, 304, 275, 551, 319},
-    {FLOW_SETTINGS_ONLINE, -1, 1280, 720, 100, 0x004563u, 304, 475, 551, 519},
-    {FLOW_SETTINGS_ONLINE, -1, 1280, 720, 100, 0x004565u, 304, 643, 551, 687},
-    {FLOW_SETTINGS_ONLINE, -1, 1280, 720, 100, 0x00455Cu, 304, 702, 551, 746},
+    {FLOW_SETTINGS_ONLINE, -1, 1280, 720, 100, 0x004515u, 304, 225, 609, 269},
+    {FLOW_SETTINGS_ONLINE, -1, 1280, 720, 100, 0x004556u, 304, 275, 609, 319},
+    {FLOW_SETTINGS_ONLINE, -1, 1280, 720, 100, 0x004563u, 304, 475, 609, 519},
+    {FLOW_SETTINGS_ONLINE, -1, 1280, 720, 100, 0x004565u, 304, 633, 609, 677},
+    {FLOW_SETTINGS_ONLINE, -1, 1280, 720, 100, 0x00455Cu, 304, 683, 609, 727},
     {FLOW_SETTINGS_ONLINE, -1, 1280, 720, 100, 0x60000021u, 260, 80, 1020, 648},
     {FLOW_SETTINGS_ONLINE_PLAY, -1, 1280, 720, 100, 0x00456Du, 304, 246, 524, 290},
     {FLOW_SETTINGS_ONLINE_PLAY, -1, 1280, 720, 100, 0x60000021u, 260, 80, 1020, 648},
@@ -14329,11 +14372,11 @@ static const SwitchPagePlace k_switch_page_places[] = {
     {FLOW_CONTROLLER_AIM_ON, -1, 960, 540, 100, 0x60000021u, 210, 82, 750, 464},
     {FLOW_WIZ_OPTIONS, -1, 960, 540, 100, 0x004308u, 191, 270, 356, 303},
     {FLOW_WIZ_OPTIONS, -1, 960, 540, 100, 0x60000021u, 158, 144, 803, 402},
-    {FLOW_SETTINGS_ONLINE, -1, 960, 540, 100, 0x004515u, 228, 169, 420, 202},
-    {FLOW_SETTINGS_ONLINE, -1, 960, 540, 100, 0x004556u, 228, 206, 420, 239},
-    {FLOW_SETTINGS_ONLINE, -1, 960, 540, 100, 0x004563u, 228, 356, 420, 389},
-    {FLOW_SETTINGS_ONLINE, -1, 960, 540, 100, 0x004565u, 228, 475, 420, 508},
-    {FLOW_SETTINGS_ONLINE, -1, 960, 540, 100, 0x00455Cu, 228, 512, 420, 545},
+    {FLOW_SETTINGS_ONLINE, -1, 960, 540, 100, 0x004515u, 228, 176, 459, 209},
+    {FLOW_SETTINGS_ONLINE, -1, 960, 540, 100, 0x004556u, 228, 221, 459, 254},
+    {FLOW_SETTINGS_ONLINE, -1, 960, 540, 100, 0x004563u, 228, 371, 459, 404},
+    {FLOW_SETTINGS_ONLINE, -1, 960, 540, 100, 0x004565u, 228, 489, 459, 522},
+    {FLOW_SETTINGS_ONLINE, -1, 960, 540, 100, 0x00455Cu, 228, 527, 459, 560},
     {FLOW_SETTINGS_ONLINE, -1, 960, 540, 100, 0x60000021u, 195, 60, 765, 486},
     {FLOW_SETTINGS_ONLINE_PLAY, -1, 960, 540, 100, 0x00456Du, 228, 185, 393, 218},
     {FLOW_SETTINGS_ONLINE_PLAY, -1, 960, 540, 100, 0x60000021u, 195, 60, 765, 486},
@@ -14382,11 +14425,11 @@ static const SwitchPagePlace k_switch_page_places[] = {
     {FLOW_CONTROLLER_AIM_ON, -1, 960, 540, 150, 0x60000021u, 210, 53, 750, 493},
     {FLOW_WIZ_OPTIONS, -1, 960, 540, 150, 0x004308u, 191, 247, 402, 280},
     {FLOW_WIZ_OPTIONS, -1, 960, 540, 150, 0x60000021u, 158, 100, 803, 446},
-    {FLOW_SETTINGS_ONLINE, -1, 960, 540, 150, 0x004515u, 228, 193, 497, 226},
-    {FLOW_SETTINGS_ONLINE, -1, 960, 540, 150, 0x004556u, 228, 290, 497, 323},
-    {FLOW_SETTINGS_ONLINE, -1, 960, 540, 150, 0x004563u, 228, 704, 497, 737},
-    {FLOW_SETTINGS_ONLINE, -1, 960, 540, 150, 0x004565u, 228, 899, 497, 932},
-    {FLOW_SETTINGS_ONLINE, -1, 960, 540, 150, 0x00455Cu, 228, 1021, 497, 1054},
+    {FLOW_SETTINGS_ONLINE, -1, 960, 540, 150, 0x004515u, 228, 193, 556, 226},
+    {FLOW_SETTINGS_ONLINE, -1, 960, 540, 150, 0x004556u, 228, 290, 556, 323},
+    {FLOW_SETTINGS_ONLINE, -1, 960, 540, 150, 0x004563u, 228, 704, 556, 737},
+    {FLOW_SETTINGS_ONLINE, -1, 960, 540, 150, 0x004565u, 228, 899, 556, 932},
+    {FLOW_SETTINGS_ONLINE, -1, 960, 540, 150, 0x00455Cu, 228, 1021, 556, 1054},
     {FLOW_SETTINGS_ONLINE, -1, 960, 540, 150, 0x60000021u, 195, 60, 765, 486},
     {FLOW_SETTINGS_ONLINE_PLAY, -1, 960, 540, 150, 0x00456Du, 228, 241, 430, 274},
     {FLOW_SETTINGS_ONLINE_PLAY, -1, 960, 540, 150, 0x60000021u, 195, 60, 765, 486},
@@ -14435,11 +14478,11 @@ static const SwitchPagePlace k_switch_page_places[] = {
     {FLOW_CONTROLLER_AIM_ON, -1, 640, 480, 150, 0x60000021u, 140, 96, 500, 389},
     {FLOW_WIZ_OPTIONS, -1, 640, 480, 150, 0x004308u, 127, 225, 271, 247},
     {FLOW_WIZ_OPTIONS, -1, 640, 480, 150, 0x60000021u, 105, 127, 535, 357},
-    {FLOW_SETTINGS_ONLINE, -1, 640, 480, 150, 0x004515u, 152, 129, 335, 151},
-    {FLOW_SETTINGS_ONLINE, -1, 640, 480, 150, 0x004556u, 152, 194, 335, 216},
-    {FLOW_SETTINGS_ONLINE, -1, 640, 480, 150, 0x004563u, 152, 470, 335, 492},
-    {FLOW_SETTINGS_ONLINE, -1, 640, 480, 150, 0x004565u, 152, 600, 335, 622},
-    {FLOW_SETTINGS_ONLINE, -1, 640, 480, 150, 0x00455Cu, 152, 681, 335, 703},
+    {FLOW_SETTINGS_ONLINE, -1, 640, 480, 150, 0x004515u, 152, 129, 374, 151},
+    {FLOW_SETTINGS_ONLINE, -1, 640, 480, 150, 0x004556u, 152, 194, 374, 216},
+    {FLOW_SETTINGS_ONLINE, -1, 640, 480, 150, 0x004563u, 152, 470, 374, 492},
+    {FLOW_SETTINGS_ONLINE, -1, 640, 480, 150, 0x004565u, 152, 600, 374, 622},
+    {FLOW_SETTINGS_ONLINE, -1, 640, 480, 150, 0x00455Cu, 152, 681, 374, 703},
     {FLOW_SETTINGS_ONLINE, -1, 640, 480, 150, 0x60000021u, 130, 40, 510, 444},
     {FLOW_SETTINGS_ONLINE_PLAY, -1, 640, 480, 150, 0x00456Du, 152, 177, 289, 199},
     {FLOW_SETTINGS_ONLINE_PLAY, -1, 640, 480, 150, 0x60000021u, 130, 40, 510, 444},
@@ -22125,7 +22168,8 @@ int main(int argc, char **argv) {
     test_settings_pages();
     test_settings_notice_on_every_page();
     test_cheat_db_page_draws_its_status();
-    test_online_play_device_row_measures_its_own_name();
+    test_online_play_row_measures_its_own_name();
+    test_online_play_says_experimental_whole();
     test_display_settings_reach_the_design_system();
     test_accessibility_settings_reach_the_design_system();
     test_controller_back_prompt();

@@ -28,9 +28,9 @@ for the hosts and data each feature uses.
   no log, report or request carries it ([Console-bound content](SETUP.md#console-bound-content-your-psps-fuse-id)).
 - **Offline stays complete.** The library, local problem reports and games work with the opt-in features off.
   Network failures never block the library or a game.
-- **Games stay offline.** The PSP network services a game calls stay fail-closed. Only two separate opt-ins
-  connect a game's ad hoc networking: [Online play](#online-play), only to the server its card names, and the
-  Experimental [Local play](#local-play), only to the home-network address its card names.
+- **Games stay offline.** The PSP network services a game calls stay fail-closed. Only two separate opt-ins,
+  both Experimental, connect a game's ad hoc networking: [Online play](#online-play), only to the server its card
+  names, and [Local play](#local-play), only to the home-network address its card names.
 
 ## Setup wizard step: "Developer mode"
 
@@ -39,10 +39,10 @@ Developer mode switch starts off. Skipping the step keeps developer mode off.
 
 ## Settings > Online and developer
 
-The rows include **Developer mode**, **Discord status** in a build that can show it, **Nickname**, **Online play**,
-**Local play**, **Download cover art**, **Show news** in a build that can load the news, **Cheats**,
-**Achievements** where it can run, and **Cheat database**. The page says "Turn on online features in Settings."
-Where RetroAchievements can run, it instead says "RetroAchievements stays off until you turn it on and agree to
+The rows include **Developer mode**, **Discord status** in a build that can show it, **Nickname**,
+**Online play (Experimental)**, **Local play**, **Download cover art**, **Show news** in a build that can load
+the news, **Cheats**, **Achievements** where it can run, and **Cheat database**. The page says "Turn on online
+features in Settings." Where RetroAchievements can run, it instead says "RetroAchievements stays off until you turn it on and agree to
 what is sent." When **Achievements** is on, the page shows the account row and skips the hint.
 
 | Switch or setting | Default | What it does |
@@ -403,7 +403,7 @@ The plan below is the later in-player report.
 
 ## Online play
 
-Status: opt-in implementation ([#1139](https://github.com/Jstar269/nakagawa-recomp/issues/1139)),
+Status: Experimental on every platform, opt-in ([#1139](https://github.com/Jstar269/nakagawa-recomp/issues/1139)),
 off by default (`online_play: false` in `settings.json`, `SR_ADHOC_ENABLED=0` in runtime). It is on only while
 `online_play_consent` names the server in `online_play_server`, which only the card's **TURN ON** writes; a file
 that says on without it is read as off. With Online play and [Local play](#local-play) both off,
@@ -411,14 +411,14 @@ zero host sockets open; lone-console `sceNetAdhocctl` follows PSP measurements a
 ad hoc imports stay named refusals (`0x80010086`). With Online play off and Local play on, those imports run,
 but only to the home-network room Local play's card names.
 
-A separate switch, **Online play** (**Settings > Online and developer > Online play**), lets games use
-the PSP's ad hoc multiplayer over the internet. It lets games reach other
+A separate switch, on its own page (**Settings > Online and developer > Online play (Experimental)**), lets
+games use the PSP's ad hoc multiplayer over the internet. It lets games reach other
 players through a community relay server, says on its consent card that the connection is not encrypted, and is off by
 default. The page also shows the random console ID with **New console ID** (refused while a game runs, since the
 game keeps the ID it started with), and the advanced **Port offset** (`online_play_port_offset`, 0 to 65535,
 default 10000).
 
-- **Android (Experimental).** Choose a server from the list included with the app or enter its address.
+- **Android.** Choose a server from the list included with the app or enter its address.
   Android builds cannot download the live list. Check the server on the card before you choose **TURN ON**.
   The next time you start a game, it can connect to that server when it uses ad hoc play. The connection is
   unencrypted. With Online play off, neither the picker nor the game opens a socket for Online play.
