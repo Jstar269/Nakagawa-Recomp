@@ -21789,6 +21789,44 @@ static bool dialog_render_raster_question_mark(void *user, int font, int px, uin
     return dialog_render_raster(user, font, px, glyph, out);
 }
 
+/* After a question that could not be shown whole, an ordinary question and a save list are drawn
+ * and wait for the person as before. */
+static void dialog_render_later_dialogs(CpuState *cpu, const uint32_t *pixels) {
+    static const char root[] = HLE_BUILD_ROOT "/hle_dialog_later";
+    static const char *const listed[] = { "SLOT1", "SLOT2", NULL };
+    s_test_gui_buttons = 0u;
+    sr_ctrl_sample();
+    msg_ui_block(0x2c4u, 0x10u, "Delete this data?");
+    expect(msg_ui_open(cpu) == 2u && sr_msgdialog_overlay_active(), "renderer later: a question opens");
+    gui_dialog_render_test_keys();
+    expect(sdl3vk_present_rgba(pixels) == 1 && msg_ui_frame(cpu, 0u) == 2u &&
+               sr_msgdialog_overlay_active() && !sr_dialog_ui_msg_awaiting_draw(),
+           "renderer later: the question is shown and waits for the person");
+    dialog_render_key(SDLK_RETURN);
+    dialog_render_drain_keys();
+    expect(msg_ui_frame(cpu, 0u) == 2u && msg_ui_pressed() == 1u && msg_ui_frame(cpu, 0u) == 3u,
+           "renderer later: the person's Yes is the answer");
+    sr_hle_test_osk_slot_reset();
+
+    char *old = sdt_root_begin(root);
+    sr_hle_test_register_iofilemgr();
+    expect(sdt_plant_list(root, "SLOT1", "ONE", (time_t)1100000000) &&
+               sdt_plant_list(root, "SLOT2", "TWO", (time_t)1500000000),
+           "renderer later: synthetic saves planted");
+    sdt_list(4u /* LISTLOAD */, 1u /* FIRSTLIST */, "", listed);
+    expect(sd_ui_open(cpu) == 2u && sr_savelist_overlay_active(), "renderer later: a save list opens");
+    gui_dialog_render_test_keys();
+    expect(sdl3vk_present_rgba(pixels) == 1 && sd_ui_frame(cpu, 0u) == 2u && sr_savelist_overlay_active(),
+           "renderer later: the save list is shown and waits for the person");
+    dialog_render_key(SDLK_DOWN);
+    dialog_render_key(SDLK_RETURN);
+    dialog_render_drain_keys();
+    expect(sd_ui_frame(cpu, 0u) == 2u && sd_ui_frame(cpu, 0u) == 3u && !strcmp(sdt_loaded(), "TWO"),
+           "renderer later: the row the person chose is loaded");
+    sr_hle_test_osk_slot_reset();
+    sdt_root_end(root, old);
+}
+
 /* Use the actual queue and present path, including input polled by the first present and
  * delivered to the dialog afterward. An unread Yes never reaches buttonPressed. */
 static int test_message_dialog_renderer(const char *which) {
@@ -21833,8 +21871,8 @@ static int test_message_dialog_renderer(const char *which) {
         dialog_render_drain_keys();
     } else {
         gui_dialog_render_test_keys();
-        expect(!sr_dialog_ui_active() && sr_dialog_ui_draw_failed(),
-               "renderer message: an unreadable question is abandoned");
+        expect(!sr_dialog_ui_active() && !sr_dialog_ui_draw_failed(),
+               "renderer message: an unreadable question is abandoned, and only it");
         expect(gui_pause_busy_reason() == 0, "renderer message: unreadable question releases pause");
         s_test_gui_buttons = NK_PSP_BTN_START_BIT;
         sr_ctrl_sample();
@@ -21846,6 +21884,7 @@ static int test_message_dialog_renderer(const char *which) {
            complete ? "renderer message: a fresh Return after the full present answers Yes"
                     : "renderer message: the unreadable question returns No like Circle");
     sr_hle_test_osk_slot_reset();
+    if (truncated) dialog_render_later_dialogs(&cpu, pixels);
     gui_dialog_render_test_stop();
     sdl3vk_shutdown();
     fprintf(stderr, "dialog-renderer %s: %d checks, %d failures\n", which, s_checks, s_failures);
@@ -21933,7 +21972,7 @@ static int test_dialog_renderer(const char *which) {
         dialog_render_drain_keys();
     }
     if (!deletes) {
-        expect(!sr_dialog_ui_active() && sr_dialog_ui_draw_failed(),
+        expect(!sr_dialog_ui_active() && sr_dialog_ui_draw_failed() == terminal,
                "renderer dialog: losing the confirmation abandons the dialog");
         expect(gui_pause_busy_reason() == (terminal ? SR_PAUSE_REFUSED_STOPPING : 0),
                "renderer dialog: pause reports the renderer stop after terminal loss");

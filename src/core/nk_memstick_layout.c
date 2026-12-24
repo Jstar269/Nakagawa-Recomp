@@ -3059,6 +3059,27 @@ static bool move_write_once(const char *directory, const char *path, const Layou
     return ok;
 }
 
+/* Whether the record at `path` is `expected` with another plan's hash: a whole record of the same
+   slot, which differs in its 64 hex digits only. */
+static bool move_is_older_record(const char *path, const LayoutText *expected) {
+    static const char end[] = "\"}\n";
+    const size_t tail = sizeof(end) - 1u, digits = 64u;
+    unsigned char *bytes;
+    size_t length;
+    bool ok = move_read(path, NK_MEMSTICK_LAYOUT_MAX_BYTES, &bytes, &length) ==
+                  NK_MEMSTICK_COLLISION_COPIED &&
+              !expected->failed && length == expected->length && length > digits + tail &&
+              !move_same_text(expected, bytes, length);
+    if (ok) {
+        const size_t head = length - digits - tail;
+        ok = !memcmp(bytes, expected->bytes, head) && !memcmp(bytes + head + digits, end, tail);
+        for (size_t i = head; ok && i < head + digits; ++i)
+            ok = (bytes[i] >= '0' && bytes[i] <= '9') || (bytes[i] >= 'a' && bytes[i] <= 'f');
+    }
+    free(bytes);
+    return ok;
+}
+
 static bool move_record_sources(const NkMemstickPaths *paths, const NkMemstickSavePlan *plan,
                                 const char *hash, NkMemstickLayout *layout) {
     for (size_t i = 0; i < plan->source_count; ++i) {
@@ -3076,6 +3097,12 @@ static bool move_record_sources(const NkMemstickPaths *paths, const NkMemstickSa
         text_string(&text, hash);
         text_literal(&text, "}\n");
         bool written = move_write_once(paths->migration, output, &text);
+        /* An earlier move that was cleared by hand (docs/FAILURE_CODES.md,
+           MIGRATION_DESTINATION_CONFLICT) left its record here. The stick is in place and
+           verified for this plan, so that record names nothing any more. */
+        if (!written && move_is_older_record(output, &text))
+            written = move_write(paths->migration, output, &text, true) ==
+                      NK_MEMSTICK_COLLISION_COPIED;
         free(text.bytes);
         if (!written || nk_memstick_layout_put_source(layout, source->slot,
                          NK_MEMSTICK_SOURCE_MOVED, relative, NULL, NULL, 0u) != NK_MEMSTICK_LAYOUT_OK)

@@ -4041,7 +4041,8 @@ void player_dev_log_add(PlayerApp *app, const char *source, const char *fmt, ...
 size_t player_dev_log_count(const PlayerApp *app);
 const char *player_dev_log_line(const PlayerApp *app, size_t index); /* 0 = oldest */
 /* Replaces the profile path (both slash styles, case-insensitive) with
-   %USERPROFILE% and the user name, as a whole word, with <user>. profile or
+   %USERPROFILE%, the user name, as a whole word, with <user>, and the sound
+   device names quoted on an "audio:" line with <device>. profile or
    user may be NULL or empty. Returns false when out was too small (out is
    still terminated). */
 bool player_dev_log_redact(const char *in, const char *profile, const char *user,

@@ -198,7 +198,16 @@ def _redact_outside_paths(text: str) -> str:
     return "".join(parts)
 
 
-_MARKERS = frozenset({"<path>", "<user>", "<host>"})
+_MARKERS = frozenset({"<path>", "<user>", "<host>", "<device>"})
+
+# The quoted names on an "audio:" log line (src/rt/audio_sdl3.c, audio_device_line), up to the
+# line's last quote since a name can hold quotes itself, or to its end when none closes it.
+_AUDIO_DEVICE = re.compile(r'(\baudio: [^"\r\n]*)"(?:([^\r\n]*)"|[^\r\n]*)')
+
+
+def _mask_audio_device(match: re.Match[str]) -> str:
+    was = '" (was "' in (match.group(2) or "")
+    return match.group(1) + ('"<device>" (was "<device>"' if was else '"<device>"')
 
 
 def _marker_or(replacement: str) -> Callable[[re.Match[str]], str]:
@@ -217,7 +226,9 @@ def redact_text(text: str, identity: Identity) -> str:
     name as ``<host>``. The home folder is found both as the known value and by shape
     (a Windows profile folder with or without a drive or ``/mnt/c`` mount, a Linux ``home`` or
     macOS ``Users`` folder), so a report from another account on the same machine is covered
-    too. A path on another drive or a UNC share is ``<path>``, the rest of its line too (#4327)."""
+    too. A path on another drive or a UNC share is ``<path>``, the rest of its line too (#4327).
+    The sound device an ``audio:`` line names is ``<device>``."""
+    text = _AUDIO_DEVICE.sub(_mask_audio_device, text)
     for home in sorted(identity.home_dirs, key=len, reverse=True):
         pattern = _path_regex(home)
         if pattern is not None:

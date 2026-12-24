@@ -7057,6 +7057,102 @@ static void test_memstick_first_move_names_a_damaged_journal(const char *base) {
     assert_file_text(file, "legacy save");
 }
 
+static NkMemstickSharedResult memstick_start_move(const char *saves, char *error, size_t size) {
+    NkMemstickSavePlan plan;
+    NkMemstickSharedResult result = nk_memstick_prepare_shared(saves, NULL, NULL, error, size);
+    if (result != NK_MEMSTICK_SHARED_NEEDS_PLAN) return result;
+    assert(nk_memstick_plan_stock_legacy(saves, NULL, 0u, NULL, 0u, &plan));
+    result = nk_memstick_prepare_shared(saves, &plan, "test", error, size);
+    nk_memstick_save_plan_free(&plan);
+    return result;
+}
+
+/* A move that stopped with one of two folders recorded. Finishing it leaves that record as it is
+   (its write time says when the folder moved). When the stick no longer matches instead, the
+   by-hand steps of docs/FAILURE_CODES.md, MIGRATION_DESTINATION_CONFLICT, move the stick and its
+   journal away but not that record, and a save changed since gives the next move another plan:
+   it replaces the record and ends READY. Failing before: every start ended with
+   MIGRATION_SOURCE_RECORD_IO. A record of another slot is still refused. */
+static void test_memstick_move_again_after_the_by_hand_steps(const char *base) {
+    puts("[LAUNCH_TEST] A move started again by hand replaces the earlier move's folder records");
+    for (int by_hand = 0; by_hand < 2; ++by_hand) {
+        char saves[NK_MAX_PATH], file[NK_MAX_PATH], other[NK_MAX_PATH], path[NK_MAX_PATH];
+        char first[NK_MAX_PATH], second[NK_MAX_PATH], aside[NK_MAX_PATH], error[512];
+        memstick_fixture_path(saves, base, by_hand ? "memstick-by-hand" : "memstick-recorded");
+        memstick_one_legacy_save(saves, "TEST05101", "first save", file);
+        memstick_one_legacy_save(saves, "TEST05102", "second save", other);
+        memstick_fixture_path(path, saves, "TEST05102/PSP/SAVEDATA/SAVE");
+        memstick_fixture_path(aside, saves, "TEST05102/PSP/SAVEDATA/SAVE2");
+        assert(nk_rename_noreplace_utf8(path, aside) == 0);
+        NkMemstickPaths paths;
+        assert(nk_memstick_layout_paths(saves, &paths));
+        NkFileLock lock;
+        assert(nk_platform_file_lock_acquire(&lock, paths.lock, 0u));
+        assert(nk_platform_mkdir_p(paths.migration));
+        memstick_fixture_path(first, paths.migration, "TEST05101.json");
+        memstick_fixture_path(second, paths.migration, "TEST05102.json");
+        write_file_utf8(second, "existing unrelated record");
+        assert(memstick_start_move(saves, error, sizeof(error)) == NK_MEMSTICK_SHARED_REFUSED);
+        assert(strstr(error, "MIGRATION_SOURCE_RECORD_IO"));
+        memstick_fixture_path(aside, saves, "fixture-prior-record");
+        assert(nk_rename_noreplace_utf8(second, aside) == 0);
+        char *recorded = read_text_file(first);
+        assert(recorded && strstr(recorded, "\"slot\":\"TEST05101\""));
+        memstick_write_aged_file(first, recorded, 1600000000u);
+
+        if (by_hand) {
+            memstick_fixture_path(path, paths.stick, "PSP/SAVEDATA/SAVE/DATA.BIN");
+            write_file_utf8(path, "changed since");
+            assert(memstick_start_move(saves, error, sizeof(error)) == NK_MEMSTICK_SHARED_REFUSED);
+            assert(strcmp(error, "MIGRATION_DESTINATION_CONFLICT") == 0);
+            char hand[NK_MAX_PATH], journal[NK_MAX_PATH];
+            memstick_fixture_path(hand, paths.migration, "moved-by-hand");
+            assert(nk_platform_mkdir_p(hand));
+            memstick_fixture_path(path, hand, "Memory Stick");
+            assert(nk_rename_noreplace_utf8(paths.stick, path) == 0);
+            memstick_fixture_path(journal, paths.migration, "psp-savedata");
+            memstick_fixture_path(path, hand, "psp-savedata");
+            assert(nk_rename_noreplace_utf8(journal, path) == 0);
+            assert(nk_platform_path_missing(paths.staging) &&
+                   nk_platform_path_missing(paths.kept_copies));
+            write_file_utf8(file, "first save, played on");
+
+            char *foreign = read_text_file(first);
+            assert(foreign);
+            char *slot = strstr(foreign, "TEST05101");
+            assert(slot);
+            slot[8] = '9';
+            write_file_utf8(first, foreign);
+            assert(memstick_start_move(saves, error, sizeof(error)) == NK_MEMSTICK_SHARED_REFUSED);
+            assert(strstr(error, "MIGRATION_SOURCE_RECORD_IO"));
+            assert_file_text(first, foreign);
+            free(foreign);
+            memstick_write_aged_file(first, recorded, 1600000000u);
+        }
+
+        snprintf(error, sizeof(error), "unset");
+        const NkMemstickSharedResult result = memstick_start_move(saves, error, sizeof(error));
+        if (result != NK_MEMSTICK_SHARED_READY) fprintf(stderr, "started again: %s\n", error);
+        assert(result == NK_MEMSTICK_SHARED_READY);
+        assert(memstick_record_state(saves) == (int)NK_MEMSTICK_STATE_READY);
+        nk_platform_file_lock_release(&lock);
+        char *now = read_text_file(first);
+        assert(now && strlen(now) == strlen(recorded) &&
+               (strcmp(now, recorded) == 0) == !by_hand);
+        free(now);
+        free(recorded);
+        FILE *stream = nk_platform_open_regular_file(first);
+        NkFileWriteTime when = {0};
+        assert(stream && nk_platform_file_write_time(stream, &when));
+        assert(fclose(stream) == 0);
+        assert((when.seconds == 1600000000) == !by_hand);
+        memstick_fixture_path(path, paths.stick, "PSP/SAVEDATA/SAVE/DATA.BIN");
+        assert_file_text(path, by_hand ? "first save, played on" : "first save");
+        memstick_fixture_path(path, paths.stick, "PSP/SAVEDATA/SAVE2/DATA.BIN");
+        assert_file_text(path, "second save");
+    }
+}
+
 /* The whole staged stick is compared with the plan before the rename, and the promoted stick
    again when a call finds the rename done and READY not yet written. */
 static void test_memstick_promotion_verifies_the_whole_stick(const char *base) {
@@ -8823,6 +8919,7 @@ int main(int argc, char **argv) {
     test_memstick_ownership(base);
     test_memstick_first_move_refuses_an_unjournalled_stick(base);
     test_memstick_first_move_names_a_damaged_journal(base);
+    test_memstick_move_again_after_the_by_hand_steps(base);
     test_memstick_promotion_verifies_the_whole_stick(base);
     test_memstick_first_move_names_a_stale_plan(base);
     test_memstick_set_aside_unfinished_move(base);

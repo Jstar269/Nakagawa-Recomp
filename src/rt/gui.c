@@ -929,12 +929,18 @@ static int render_notice_draw_result(RenderNotice *n, int asked, int drawn, char
 static int s_dialog_ui_unavailable;
 #if defined(SR_SDL3VK) || defined(SR_GUI_PRESENT_SELFTEST)
 /* A presented frame's UI pass asked to draw a message dialog or save list (`asked`) and did or did
- * not record draws for it (`drawn`, ace_ui_record; #3507). On a failed draw, mark the dialog UI
- * unavailable so gui_dialog_host answers 0 for later dialogs, and abandon the open dialog at once
- * so the pad returns to the title and the pause is no longer refused. A successful record is
- * acknowledged to dialog_ui only after vkQueuePresentKHR succeeds (gui_ace_ui_done). */
-static void gui_dialog_draw_result(int asked, int drawn) {
+ * not record draws for it (`drawn`, ace_ui_record; #3507). On a failed draw, abandon the open
+ * dialog at once so the pad returns to the title and the pause is no longer refused. When the
+ * pass itself drew nothing (`pass_drew` 0), also mark the dialog UI unavailable so gui_dialog_host
+ * answers 0 for later dialogs; when it drew, only this dialog could not be shown whole. A
+ * successful record is acknowledged to dialog_ui only after vkQueuePresentKHR succeeds
+ * (gui_ace_ui_done). */
+static void gui_dialog_draw_result(int asked, int drawn, int pass_drew) {
     if (!asked || drawn) return;
+    if (pass_drew) {
+        sr_dialog_ui_not_whole();
+        return;
+    }
     s_dialog_ui_unavailable = 1;
     sr_dialog_ui_drawn(0);
 }
@@ -1436,6 +1442,7 @@ static NkUiImage s_host_toast_badge;
 static int s_host_toast_has_badge;
 static int s_ui_dialog_asked; /* the in-progress present asked to draw a dialog (#3507) */
 static int s_ui_dialog_drawn; /* ... and ace_ui_record recorded at least one draw for it */
+static int s_ui_pass_drew;    /* ... and ace_ui_record recorded any draw at all */
 /* The toast shows one of the runtime's own messages (gui_toast): its caption. */
 static int s_host_toast_is_runtime;
 static char s_runtime_toast_head[GUI_TOAST_HEAD_MAX];
@@ -1760,6 +1767,7 @@ static int gui_ace_ui_pass(const Sdl3VkUiPass *p) {
     uint64_t now = SDL_GetTicksNS();
     s_ui_dialog_asked = 0;
     s_ui_dialog_drawn = 0;
+    s_ui_pass_drew = 0;
     s_memory_notice.drawn = 0;
     memset(&f, 0, sizeof(f));
     f.pixel_w = (int)p->width;
@@ -1881,6 +1889,7 @@ static int gui_ace_ui_pass(const Sdl3VkUiPass *p) {
         if (f.cheats_marker) sr_cheats_marker_drawn(drawn);
         /* Keep this frame's dialog result until the presenter reports its disposition. */
         s_ui_dialog_drawn = dialog_drawn;
+        s_ui_pass_drew = drawn;
         s_memory_notice.drawn = memory_shown && notice_drawn;
         /* The same for the render notice: the run said at start that it is shown, so it says
          * once when a present could not draw it (#2151). */
@@ -1913,7 +1922,7 @@ static void gui_ace_ui_done(int presented, int terminal) {
             while (sdl3vk_take_key_events(queued, 32) == 32) { }
             (void)sdl3vk_take_pad_pulses();
         }
-        gui_dialog_draw_result(asked, drawn);
+        gui_dialog_draw_result(asked, drawn, s_ui_pass_drew);
         if (drawn) sr_dialog_ui_drawn(1);
     }
 }
@@ -6239,12 +6248,19 @@ void sr_dialog_ui_drawn(int drawn) {
     }
     sr_dialog_ui_abandon(NULL);
 }
+static unsigned s_stub_dialog_not_whole;
+void sr_dialog_ui_not_whole(void) {
+    s_stub_dialog_not_whole++;
+    s_stub_msg_active = 0;
+    s_stub_list_active = 0;
+}
 
 #ifdef SR_SDL3VK
 static MsgDialogOverlay s_stub_msg_view;
 static SaveListOverlay s_stub_list_view;
 static int s_stub_ace_ui_record_result = 1;
 static int s_stub_ace_ui_omits_notice;
+static int s_stub_ace_ui_omits_dialog;   /* the pass draws, but not the dialog whole */
 static unsigned s_stub_ace_ui_record_calls;
 static int s_stub_ace_ui_last_had_dialog;
 static int s_stub_ace_ui_last_had_list;
@@ -6300,7 +6316,7 @@ int ace_ui_record(AceUi *ui, const AceUiTarget *target, const AceUiFrame *frame,
              frame->host_toast_head ? frame->host_toast_head : "");
     snprintf(s_stub_ace_ui_last_toast, sizeof s_stub_ace_ui_last_toast, "%s",
              frame->host_toast ? frame->host_toast : "");
-    *dialog_drawn = s_stub_ace_ui_record_result;
+    *dialog_drawn = s_stub_ace_ui_record_result && !s_stub_ace_ui_omits_dialog;
     *notice_drawn = frame->host_notice && s_stub_ace_ui_record_result && !s_stub_ace_ui_omits_notice;
     return s_stub_ace_ui_record_result;
 }
@@ -6427,13 +6443,18 @@ static void selftest_dialog_host_wiring(void) {
     s_stub_dialog_draw_fails = 0u;
     s_stub_dialog_draw_oks = 0u;
     assert(gui_pause_busy_reason() == 0);
-    gui_dialog_draw_result(0, 0);
+    gui_dialog_draw_result(0, 0, 0);
     assert(gui_dialog_host() == 1 && s_stub_dialog_draw_fails == 0u);
-    gui_dialog_draw_result(1, 1);
+    gui_dialog_draw_result(1, 1, 1);
     assert(gui_dialog_host() == 1 && s_stub_dialog_draw_fails == 0u && s_stub_dialog_draw_oks == 0u);
     s_stub_msg_active = 1;
     assert(gui_pause_busy_reason() == SR_PAUSE_REFUSED_DIALOG);
-    gui_dialog_draw_result(1, 0);
+    /* A dialog that could not be drawn whole is the only one given up: later ones are shown. */
+    gui_dialog_draw_result(1, 0, 1);
+    assert(gui_dialog_host() == 1 && s_stub_dialog_not_whole == 1u && s_stub_dialog_draw_fails == 0u &&
+           gui_pause_busy_reason() == 0);
+    s_stub_msg_active = 1;
+    gui_dialog_draw_result(1, 0, 0);
     assert(gui_dialog_host() == 0 && s_stub_dialog_draw_fails == 1u &&
            gui_pause_busy_reason() == 0);
     s_dialog_ui_unavailable = 0;
@@ -6468,12 +6489,26 @@ static void selftest_dialog_host_wiring(void) {
         assert(s_stub_dialog_draw_oks == 1u && s_stub_dialog_draw_fails == 0u &&
                gui_dialog_host() == 1);
 
+        /* A present that drew, but not this dialog whole, gives up only this dialog: the next one
+         * is asked for and drawn (a message over the panel's lines, an empty one, #3507). */
+        s_stub_dialog_not_whole = 0u;
+        s_stub_ace_ui_omits_dialog = 1;
+        assert(gui_ace_ui_pass(&pass) == 1);
+        gui_ace_ui_done(1, 0);
+        assert(s_stub_dialog_not_whole == 1u && s_stub_dialog_draw_fails == 0u &&
+               gui_pause_busy_reason() == 0 && gui_dialog_host() == 1);
+        s_stub_ace_ui_omits_dialog = 0;
+        s_stub_msg_active = 1;
+        assert(gui_ace_ui_pass(&pass) == 1 && s_stub_ace_ui_last_had_dialog);
+        gui_ace_ui_done(1, 0);
+        assert(s_stub_dialog_draw_oks == 2u && gui_dialog_host() == 1 && s_stub_msg_active);
+
         /* A presented frame that missed the message dialog releases the pad and pause. */
         s_stub_ace_ui_record_result = 0;
         assert(gui_ace_ui_pass(&pass) == 0);
         gui_ace_ui_done(1, 0);
         assert(gui_dialog_host() == 0 && s_stub_dialog_draw_fails == 1u &&
-               gui_pause_busy_reason() == 0 && s_stub_dialog_draw_oks == 1u);
+               gui_pause_busy_reason() == 0 && s_stub_dialog_draw_oks == 2u);
 
         /* Same for an open save list. */
         s_dialog_ui_unavailable = 0;

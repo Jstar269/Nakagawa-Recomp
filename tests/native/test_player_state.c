@@ -16139,6 +16139,50 @@ static void test_saves_shared_folder_not_made_names_a_step(void) {
     stick_fixture_free(&s);
 }
 
+/* The record says the shared stick is ready, but its folder was moved or renamed: Open save
+   folder refuses with what Play says and makes nothing. Failing before: it made an empty stick,
+   and the next Play started without the saves. With the stick there, or with no record yet (a
+   first start), the folder is still made. */
+static void test_saves_folder_refuses_when_the_stick_is_gone(void) {
+    static const char said[] = "Nakagawa couldn't verify the shared Memory Stick or its save "
+                               "record. Leave your save folders in place and use Copy details for "
+                               "help.";
+    StickFixture s;
+    char savedata[NK_MAX_PATH * 2];
+    char moved[NK_MAX_PATH * 2];
+    char record[NK_MAX_PATH * 2];
+    char opened[NK_MAX_PATH * 2];
+    char error[NK_MAX_PATH * 2 + 512];
+    stick_fixture_make(&s, "SVG00022");
+    stick_test_path(savedata, sizeof(savedata), s.paths.stick, "PSP/SAVEDATA");
+    snprintf(moved, sizeof(moved), "%s moved", s.paths.stick);
+    snprintf(record, sizeof(record), "%s.aside", s.paths.record);
+    assert(nk_rename_utf8(s.paths.stick, moved) == 0);
+    assert(!player_app_open_save_folder_path(s.app, 0, opened, sizeof(opened), error,
+                                             sizeof(error)));
+    assert(opened[0] == '\0' && nk_platform_path_missing(s.paths.stick));
+    assert(strstr(error, "SAVES_LAYOUT_DAMAGED: ") == error && strstr(error, said) != NULL);
+    assert(strstr(NK_UI_STR(ERROR_SAVES_LAYOUT_DAMAGED_MESSAGE), said) != NULL);
+
+    /* No record: nothing was there before, so the game's folder is made as on a first start. */
+    assert(nk_rename_utf8(s.paths.record, record) == 0);
+    assert(nk_platform_remove_tree(s.f.saves, NULL));
+    assert(player_app_open_save_folder_path(s.app, 0, opened, sizeof(opened), error,
+                                            sizeof(error)));
+    assert(strcmp(opened, s.f.saves) == 0 && nk_platform_dir_exists(opened));
+    assert(nk_platform_path_missing(s.paths.stick));
+
+    /* The stick is back: its folder opens, and is made when only it is missing. */
+    assert(nk_rename_utf8(record, s.paths.record) == 0 && nk_rename_utf8(moved, s.paths.stick) == 0);
+    assert(player_app_open_save_folder_path(s.app, 0, opened, sizeof(opened), error,
+                                            sizeof(error)));
+    assert(strcmp(opened, savedata) == 0 && nk_platform_remove_tree(savedata, NULL));
+    assert(player_app_open_save_folder_path(s.app, 0, opened, sizeof(opened), error,
+                                            sizeof(error)));
+    assert(strcmp(opened, savedata) == 0 && nk_platform_dir_exists(savedata));
+    stick_fixture_free(&s);
+}
+
 static void test_saves_refuse_while_the_stick_is_moving(void) {
     RemovalFixture f;
     PlayerApp *app;
@@ -33388,6 +33432,7 @@ int main(int argc, char **argv) {
     test_remove_stick_notice("SVZ03511", false, false);
     test_saves_refuse_while_the_stick_is_moving();
     test_saves_shared_folder_not_made_names_a_step();
+    test_saves_folder_refuses_when_the_stick_is_gone();
 #if defined(NK_SAVES_TEST_SEAMS)
     test_saves_interrupted_swaps();
     test_saves_ready_stick_restore_stops_part_way();
@@ -39041,6 +39086,46 @@ int main(int argc, char **argv) {
         assert(strcmp(out, "D:/<user>/Games/x.iso") == 0);
         assert(player_dev_log_redact("a b", NULL, "a", out, sizeof(out)));
         assert(strcmp(out, "a b") == 0);
+        /* The sound device names of the game log's "audio:" lines are hidden, whatever they
+           hold: an apostrophe, quotes, brackets, letters outside ASCII. The rest stays. */
+        {
+            static const char name[] = "Headphones (Synth's \"Best\" [Pods] \xC3\xA9\xE3\x81\x82)";
+            static const char *const forms[][2] = {
+                { "audio: playing on \"%s\" (the system's default output)\nsay \"hi\"",
+                  "audio: playing on \"<device>\" (the system's default output)\nsay \"hi\"" },
+                { "[game] audio: the system's default output changed: now playing on \"%s\" "
+                  "(was \"Old %s\")\r\nnext",
+                  "[game] audio: the system's default output changed: now playing on \"<device>\" "
+                  "(was \"<device>\")\r\nnext" },
+                { "audio: the system's default output changed to a device SDL does not name "
+                  "(was \"%s\")",
+                  "audio: the system's default output changed to a device SDL does not name "
+                  "(was \"<device>\")" },
+                { "audio: playing on \"Synth's Pods", "audio: playing on \"<device>\"" },
+                { "audio: playing on the system's default output, which SDL does not name",
+                  "audio: playing on the system's default output, which SDL does not name" },
+                { "my_audio: \"kept\"", "my_audio: \"kept\"" },
+            };
+            char line[512];
+            char masked[512];
+            for (size_t i = 0; i < sizeof(forms) / sizeof(forms[0]); ++i) {
+                size_t used = 0;
+                for (const char *c = forms[i][0]; *c != '\0';) {
+                    if (c[0] == '%' && c[1] == 's') {
+                        memcpy(line + used, name, sizeof(name) - 1u);
+                        used += sizeof(name) - 1u;
+                        c += 2;
+                    } else {
+                        line[used++] = *c++;
+                    }
+                }
+                line[used] = '\0';
+                assert(player_dev_log_redact(line, NULL, "synth", masked, sizeof(masked)));
+                assert(strcmp(masked, forms[i][1]) == 0);
+            }
+            assert(player_dev_log_redact("on \"<device>\"", NULL, "device", masked, sizeof(masked)));
+            assert(strcmp(masked, "on \"<device>\"") == 0);
+        }
         /* A profile folder that is the start of another folder's name is not the profile:
            the other folder's path is left whole, not cut to "%USERPROFILE%ice". */
 #if defined(_WIN32) || defined(_WIN64)
