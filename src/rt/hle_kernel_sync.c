@@ -346,18 +346,27 @@ static uint32_t msg_pipe_reserve_receiver(MsgPipe *p, uint32_t buffer, uint32_t 
     return direct;
 }
 
+/* Whether a pipe call is refused for its arguments. Such a call leaves the caller's result word
+ * as it was: pspautotests tests/threads/msgpipe send, trysend, receive and tryreceive.expected
+ * (PSP-recorded, bytes=1337) for an unknown pipe, a wait mode above 1, a negative size and a size
+ * above the buffer's. A call that waits and times out writes 0 there, as before. */
+static int msg_pipe_call_refused(uint32_t uid, uint32_t size, uint32_t wait_mode) {
+    const MsgPipe *p = msg_pipe_find(uid);
+    return !p || wait_mode > 1u || (int32_t)size < 0 || (p->capacity && size > p->capacity);
+}
+
 static uint32_t h_TrySendMsgPipe(CpuState *s) {
     /* a0=uid, a1=source, a2=size, a3=waitMode, t0=resultSize. */
     uint32_t resultp = stack_arg(s, 0);
     /* Issue #178: preflight the complete writable resultSize span BEFORE any
      * write, so an invalid result pointer is rejected with no side effect
      * instead of being silently no-op'd mid-send.  Historical semantics are
-     * preserved: resultSize is zeroed before the pipe lookup, but only once
+     * preserved: resultSize is zeroed before the transfer, but only once
      * its span has been validated. */
     if (resultp && !sr_guest_span_writable(resultp, 4u))
         return SCE_KERNEL_ERROR_ILLEGAL_ADDR;
     uint32_t saved_result = resultp ? MEM_R32(resultp) : 0u;
-    if (resultp) MEM_W32(resultp, 0);
+    if (resultp && !msg_pipe_call_refused(A0, A2, A3)) MEM_W32(resultp, 0);
     MsgPipe *p = msg_pipe_find(A0);
     if (!p) return SCE_KERNEL_ERROR_UNKNOWN_MPPID;
     /* Measured on a PSP-3000, firmware 6.61 (PSP-B3-01, docs/HARDWARE_ORACLE.md):
@@ -413,11 +422,15 @@ static uint32_t h_TryReceiveMsgPipe(CpuState *s) {
     uint32_t resultp = stack_arg(s, 0);
     /* Issue #178: preflight the complete writable resultSize span BEFORE any
      * write (see h_TrySendMsgPipe).  Historical semantics are preserved:
-     * resultSize is zeroed before the pipe lookup, but only once its span has
+     * resultSize is zeroed before the transfer, but only once its span has
      * been validated. */
     if (resultp && !sr_guest_span_writable(resultp, 4u))
         return SCE_KERNEL_ERROR_ILLEGAL_ADDR;
-    if (resultp) MEM_W32(resultp, 0);
+    /* tryreceive.expected (as above): a poll for all of its bytes that finds too few leaves the
+     * word alone too (0x800201B4, bytes=1337), and one that gets them writes it itself. The
+     * partial mode writes 0. No recording covers an unwritable destination: it still writes 0. */
+    const int polls_for_all = A3 == 0u && A2 != 0u && sr_guest_span_writable(A1, A2);
+    if (resultp && !polls_for_all && !msg_pipe_call_refused(A0, A2, A3)) MEM_W32(resultp, 0);
     MsgPipe *p = msg_pipe_find(A0);
     if (!p) return SCE_KERNEL_ERROR_UNKNOWN_MPPID;
     /* Measured (PSP-B3-01): wait mode 2 is ILLEGAL_MODE (0x80020195). */
@@ -515,7 +528,7 @@ static uint32_t msg_pipe_blocking_common(CpuState *s, int is_send, int is_cb) {
     uint32_t toptr = stack_arg(s, 1);
     if (resultp && !sr_guest_span_writable(resultp, 4u))
         return SCE_KERNEL_ERROR_ILLEGAL_ADDR;
-    if (resultp) MEM_W32(resultp, 0u);
+    if (resultp && !msg_pipe_call_refused(A0, A2, A3)) MEM_W32(resultp, 0u);
     MsgPipe *p = msg_pipe_find(A0);
     if (!p) return SCE_KERNEL_ERROR_UNKNOWN_MPPID;
     if (toptr && !sr_guest_span_writable(toptr, 4u))

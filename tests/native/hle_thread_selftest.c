@@ -58322,6 +58322,89 @@ static void test_msgpipe_safety(void) {
     expect(sr_syscall(&cpu, NID_SCE_KERNEL_DELETE_MSG_PIPE) == 0u, "ceiling pipe deletes cleanly");
 }
 
+/* What a failed pipe call does to the caller's result word: pspautotests tests/threads/msgpipe
+ * send, trysend, receive and tryreceive.expected (PSP-recorded). A call refused for its arguments
+ * and a poll for all of its bytes that finds too few leave it alone (bytes=1337); a partial poll of a
+ * pipe without a buffer and a call that timed out write 0. */
+static void test_msgpipe_failed_call_result_word(void) {
+    enum { NAME = 0x08030000u, BUF = 0x08010000u, RES = 0x08040000u, TMO = 0x08050000u, KEPT = 1337u };
+    static const struct { uint32_t nid; const char *who; int send, poll; } call[] = {
+        { NID_SCE_KERNEL_TRY_SEND_MSG_PIPE, "TrySendMsgPipe", 1, 1 },
+        { NID_SCE_KERNEL_TRY_RECEIVE_MSG_PIPE, "TryReceiveMsgPipe", 0, 1 },
+        { NID_SCE_KERNEL_SEND_MSG_PIPE, "SendMsgPipe", 1, 0 },
+        { NID_SCE_KERNEL_RECEIVE_MSG_PIPE, "ReceiveMsgPipe", 0, 0 },
+        { NID_SCE_KERNEL_SEND_MSG_PIPE_CB, "SendMsgPipeCB", 1, 0 },
+        { NID_SCE_KERNEL_RECEIVE_MSG_PIPE_CB, "ReceiveMsgPipeCB", 0, 0 },
+    };
+    reset_fixture();
+    sr_hle_init();
+    TCB *self = fixture_thread(0x206u, TH_RUNNING, 32);
+    self->started = 1;
+    s_cur = (int)(self - s_tcb);
+    title_hle_write_cstr(NAME, "result-word");
+    const uint32_t gone = b1_call(NID_SCE_KERNEL_CREATE_MSG_PIPE, NAME, 2u, 0u, 16u);
+    (void)b1_call(NID_SCE_KERNEL_DELETE_MSG_PIPE, gone, 0u, 0u, 0u);
+    const uint32_t pipe = b1_call(NID_SCE_KERNEL_CREATE_MSG_PIPE, NAME, 2u, 0u, 16u);
+    const uint32_t direct = b1_call(NID_SCE_KERNEL_CREATE_MSG_PIPE, NAME, 2u, 0u, 0u);
+    const struct { uint32_t uid, size, mode, rc; const char *what; } refused[] = {
+        { 0u, 8u, 0u, SCE_KERNEL_ERROR_UNKNOWN_MPPID, "pipe 0" },
+        { 0xdeadbeefu, 8u, 0u, SCE_KERNEL_ERROR_UNKNOWN_MPPID, "an invalid pipe" },
+        { gone, 8u, 0u, SCE_KERNEL_ERROR_UNKNOWN_MPPID, "a deleted pipe" },
+        { pipe, 17u, 0u, SCE_KERNEL_ERROR_ILLEGAL_SIZE, "a size above the buffer's" },
+        { pipe, 17u, 1u, SCE_KERNEL_ERROR_ILLEGAL_SIZE, "a partial size above the buffer's" },
+        /* Recorded as 0x800200D3, which is another code than this one. */
+        { pipe, 0xffffffffu, 0u, SCE_KERNEL_ERROR_ILLEGAL_ADDR, "a negative size" },
+        { direct, 0xffffffffu, 0u, SCE_KERNEL_ERROR_ILLEGAL_ADDR, "a negative size without a buffer" },
+        { pipe, 8u, 2u, 0x80020195u, "wait mode 2" },
+        { pipe, 8u, 0xffffffffu, 0x80020195u, "wait mode -1" },
+        { pipe, 8u, 0x101u, 0x80020195u, "wait mode 0x101" },
+    };
+    char msg[192];
+    CpuState cpu;
+    for (size_t i = 0; i < sizeof call / sizeof call[0]; i++) {
+        for (size_t k = 0; k < sizeof refused / sizeof refused[0]; k++) {
+            MEM_W32(RES, KEPT);
+            MEM_W32(TMO, 1000u);
+            msgpipe_wait_setup(&cpu, refused[k].uid, BUF, refused[k].size, refused[k].mode, RES,
+                               call[i].poll ? 0u : TMO);
+            const uint32_t rc = sr_syscall(&cpu, call[i].nid);
+            snprintf(msg, sizeof msg, "%s with %s leaves the result word alone (0x%08x, word %u)",
+                     call[i].who, refused[k].what, rc, MEM_R32(RES));
+            expect(rc == refused[k].rc && MEM_R32(RES) == KEPT, msg);
+        }
+        /* Nothing to receive, no room to send. */
+        if (call[i].send) {
+            msgpipe_setup(&cpu, pipe, BUF, 16u, 0u, RES);
+            expect(sr_syscall(&cpu, NID_SCE_KERNEL_TRY_SEND_MSG_PIPE) == 0u && MEM_R32(RES) == 16u,
+                   "pipe result word: a send that fills the pipe writes its size");
+        }
+        for (int buffered = 0; buffered < 2; buffered++) {
+            for (uint32_t mode = 0; mode < 2u; mode++) {
+                if (call[i].poll && buffered && mode) continue;   /* not recorded */
+                const uint32_t want = call[i].poll && mode == 0u ? KEPT : 0u;
+                const uint32_t want_rc = !call[i].poll ? 0x800201a8u : call[i].send ? 0x800201b3u : 0x800201b4u;
+                MEM_W32(RES, KEPT);
+                MEM_W32(TMO, 0u);   /* "0us: Failed (800201a8, bytes=0)" */
+                msgpipe_wait_setup(&cpu, buffered ? pipe : direct, BUF, 8u, mode, RES, call[i].poll ? 0u : TMO);
+                const uint32_t rc = sr_syscall(&cpu, call[i].nid);
+                snprintf(msg, sizeof msg, "%s that moves nothing (%s, wait mode %u) leaves %u in the "
+                         "result word (0x%08x, word %u)", call[i].who, buffered ? "buffer" : "no buffer",
+                         (unsigned)mode, (unsigned)want, rc, MEM_R32(RES));
+                expect(rc == want_rc && MEM_R32(RES) == want, msg);
+            }
+        }
+        if (call[i].send) {
+            MEM_W32(RES, KEPT);
+            msgpipe_setup(&cpu, pipe, BUF, 16u, 0u, RES);
+            expect(sr_syscall(&cpu, NID_SCE_KERNEL_TRY_RECEIVE_MSG_PIPE) == 0u && MEM_R32(RES) == 16u,
+                   "pipe result word: a poll that gets all of its bytes writes its size");
+        }
+    }
+    (void)b1_call(NID_SCE_KERNEL_DELETE_MSG_PIPE, pipe, 0u, 0u, 0u);
+    (void)b1_call(NID_SCE_KERNEL_DELETE_MSG_PIPE, direct, 0u, 0u, 0u);
+    s_cur = -1;
+}
+
 typedef struct {
     TCB *tcb;
     uint32_t pipe_uid, buffer, size, wait_mode, resultp, toptr;
@@ -58412,8 +58495,8 @@ static void test_msgpipe_blocking(void) {
     msgpipe_wait_setup(&cpu, 0x7ffffffeu, GUEST_BUF, 1u, 0u, GUEST_RES, 0u);
     expect(sr_syscall(&cpu, NID_SCE_KERNEL_SEND_MSG_PIPE) == SCE_KERNEL_ERROR_UNKNOWN_MPPID,
            "blocking send preserves unknown-pipe lookup error");
-    expect(MEM_R32(GUEST_RES) == 0u,
-           "blocking send zeros resultSize before pipe lookup");
+    expect(MEM_R32(GUEST_RES) == 0xaabbccddu,
+           "blocking send of an unknown pipe leaves resultSize alone (send.expected)");
     msgpipe_wait_setup(&cpu, 0x7ffffffeu, GUEST_BUF, 1u, 0u, GUEST_RES, ARENA_END - 1u);
     expect(sr_syscall(&cpu, NID_SCE_KERNEL_RECEIVE_MSG_PIPE) == SCE_KERNEL_ERROR_UNKNOWN_MPPID,
            "blocking receive looks up the pipe before validating timeout");
@@ -58424,8 +58507,8 @@ static void test_msgpipe_blocking(void) {
     msgpipe_wait_setup(&cpu, pipe, GUEST_BUF, 1u, 2u, GUEST_RES, 0u);
     expect(sr_syscall(&cpu, NID_SCE_KERNEL_RECEIVE_MSG_PIPE) == 0x80020195u,
            "blocking receive rejects an illegal wait mode");
-    expect(MEM_R32(GUEST_RES) == 0u,
-           "blocking receive zeros resultSize before parameter rejection");
+    expect(MEM_R32(GUEST_RES) == 0xaabbccddu,
+           "blocking receive with a refused mode leaves resultSize alone (receive.expected)");
     msgpipe_wait_setup(&cpu, pipe, GUEST_BUF, 0u, 0u, GUEST_RES, 0u);
     expect(sr_syscall(&cpu, NID_SCE_KERNEL_SEND_MSG_PIPE) == SCE_KERNEL_ERROR_ILLEGAL_SIZE,
            "blocking send rejects size zero");
@@ -85805,6 +85888,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_sas_mix_psp_sas_003_pitch_cells();
     test_msgpipe_rendezvous();
     test_msgpipe_safety();
+    test_msgpipe_failed_call_result_word();
     test_msgpipe_blocking();
     test_psp_oracle_refusal_is_a_fail_record();
     test_guest_module_fixture_path_needs_its_directory();
