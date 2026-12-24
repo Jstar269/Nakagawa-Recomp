@@ -2319,25 +2319,23 @@ static int test_drag_starts_at_its_press(void) {
     CHECK(scroll_offset(ui) == 20.0f, "a second press drags from where it went down");
     push_pointer(ui, 50.0f, 30.0f, false);
 
-    /* Pressed at the end of the list, which then becomes shorter: the next drag owes nothing to
-       the end that is gone. */
+    /* Held at the end of the list while it becomes a row shorter, then let go and pressed again
+       between two frames: the new drag owes nothing to the end that is gone. */
     for (frame = 0; frame < 200; ++frame) (void)glide_frame(ui, &clicks);
     nk_ui_scroll_to(ui, 30u, 340.0f);
     (void)glide_frame(ui, &clicks);
     push_pointer(ui, 50.0f, 50.0f, true);
     (void)glide_frame(ui, &clicks);
-    push_pointer(ui, 50.0f, 50.0f, false);
-    g_scroll_rows = 5u;
+    g_scroll_rows = 9u;
     for (frame = 0; frame < 3; ++frame) (void)glide_frame(ui, &clicks);
-    nk_ui_scroll_to(ui, 30u, 120.0f);
-    (void)glide_frame(ui, &clicks);
-    CHECK(scroll_offset(ui) == 120.0f, "the shorter list is at its new end");
+    CHECK(scroll_offset(ui) == 296.0f, "the shorter list is at its new end");
+    push_pointer(ui, 50.0f, 50.0f, false);
     push_pointer(ui, 50.0f, 50.0f, true);
     (void)glide_frame(ui, &clicks);
     push_pointer(ui, 50.0f, 70.0f, true);
     (void)glide_frame(ui, &clicks);
     g_scroll_rows = 10u;
-    CHECK(scroll_offset(ui) == 100.0f, "and a drag moves it at once");
+    CHECK(scroll_offset(ui) == 276.0f, "and the second press moves it at once");
     nk_ui_destroy(ui);
     return 1;
 }
