@@ -1756,7 +1756,10 @@ bool nk_font_has_imports(const char *user_data_root) {
         font_join(path, sizeof(path), cache_dir, kLatinIndexFile[index]);
         if (nk_platform_file_exists(path)) return true;
     }
-    return false;
+    /* A manifest whose files are gone, or that cannot be read, still stops an import from a
+       disc, and the removal clears it: font_load_manifest accepts none without an entry. */
+    font_join(path, sizeof(path), cache_dir, NK_FONT_MANIFEST_NAME);
+    return nk_platform_file_exists(path);
 }
 
 int nk_font_remove_imports(const char *user_data_root,

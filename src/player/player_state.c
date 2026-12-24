@@ -18885,14 +18885,22 @@ bool player_app_fonts_remove_imports(PlayerApp *app) {
     char error[NK_FONT_DETAIL_MAX] = "";
     char root[NK_MAX_PATH];
     int removed;
+    bool had_imports;
     if (!app) return false;
     for (int slot = 0; slot < NK_FONT_SLOT_COUNT; slot++) remove[slot] = true;
     if (!player_app_font_root(root, sizeof(root))) root[0] = '\0';
+    had_imports = nk_font_has_imports(root);
     removed = nk_font_remove_imports(root, remove, error, sizeof(error));
     if (removed < 0) {
         snprintf(app->wizard.font_message, sizeof(app->wizard.font_message),
                  "Could not remove the imported fonts: %s.", error);
         app->wizard.font_message_kind = PLAYER_NOTE_ERROR;
+    } else if (removed == 0 && had_imports) {
+        /* The files were gone already; the manifest that still listed them was cleared. */
+        snprintf(app->wizard.font_message, sizeof(app->wizard.font_message),
+                 "No imported PSP font files were left. Their record is cleared, so you can "
+                 "import fonts again.");
+        app->wizard.font_message_kind = PLAYER_NOTE_DONE;
     } else if (removed == 0) {
         snprintf(app->wizard.font_message, sizeof(app->wizard.font_message),
                  "No imported PSP font to remove.");

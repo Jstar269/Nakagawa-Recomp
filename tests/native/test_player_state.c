@@ -32894,6 +32894,23 @@ static void test_disc_font_import_steps(void) {
     puts("Player disc font import steps PASS");
 }
 
+/* Delete every font file of the import cache by hand, as a user would, and leave its record. */
+static void remove_cached_font_files(const char *data_root) {
+    static const char *const slots[NK_FONT_SLOT_COUNT] = {
+        NK_FONT_SLOT_JAPANESE_FILE, NK_FONT_SLOT_LATIN_FILE, NK_FONT_SLOT_KOREAN_FILE
+    };
+    for (int i = 0; i < NK_FONT_SLOT_COUNT + NK_FONT_LATIN_INDEX_COUNT; i++) {
+        char path[NK_MAX_PATH + 32];
+        snprintf(path, sizeof(path), "%s%c" NK_FONT_CACHE_PARENT "%c" NK_FONT_CACHE_SUBDIR "%c%s",
+                 data_root, nk_platform_path_separator(), nk_platform_path_separator(),
+                 nk_platform_path_separator(),
+                 i < NK_FONT_SLOT_COUNT ? slots[i]
+                                        : nk_font_latin_index_filename(i - NK_FONT_SLOT_COUNT));
+        (void)remove(path);
+        assert(!nk_platform_file_exists(path));
+    }
+}
+
 static void test_fonts_disc_action(const char *updater_iso) {
     PlayerApp *app = (PlayerApp *)calloc(1, sizeof(*app));
     assert(app != NULL);
@@ -33002,6 +33019,52 @@ static void test_fonts_disc_action(const char *updater_iso) {
         assert(player_app_fonts_import_from_disc(app));
         assert(app->wizard.font_own_count == NK_FONT_PSP_FONT_COUNT);
         assert(app->wizard.font_message_kind == PLAYER_NOTE_DONE);
+
+        /* The record of the imports alone, listing files that are gone or unreadable, stops the
+           import with the same step, so the button that clears it stays on. */
+        char manifest[NK_MAX_PATH + 32];
+        snprintf(manifest, sizeof(manifest),
+                 "%s%c" NK_FONT_CACHE_PARENT "%c" NK_FONT_CACHE_SUBDIR "%c" NK_FONT_MANIFEST_NAME,
+                 data_root, nk_platform_path_separator(), nk_platform_path_separator(),
+                 nk_platform_path_separator());
+        for (int malformed = 0; malformed < 2; malformed++) {
+            remove_cached_font_files(data_root);
+            if (malformed) write_text_file(manifest, "not a manifest");
+            assert(!player_app_fonts_import_from_disc(app));
+            assert_disc_font_failure(app, NK_UI_STR(SETTINGS_PSP_FONTS_FAILED_IMPORTED),
+                                     "PSAR_FONT_CACHE_CONFLICT", "Check your imported fonts");
+            assert(nk_platform_file_exists(manifest));
+            assert(app->wizard.font_own_count == 0);
+            assert(app->wizard.font_imports_present);
+            player_app_ask_remove_fonts(app);
+            player_app_answer_remove_fonts(app, true);
+            assert(!nk_platform_file_exists(manifest));
+            assert(!app->wizard.font_imports_present);
+            assert(strcmp(app->wizard.font_message,
+                          "No imported PSP font files were left. Their record is cleared, so "
+                          "you can import fonts again.") == 0);
+            assert(app->wizard.font_message_kind == PLAYER_NOTE_DONE);
+            /* With nothing left, a second removal says so. */
+            assert(player_app_fonts_remove_imports(app));
+            assert(strcmp(app->wizard.font_message, "No imported PSP font to remove.") == 0);
+            assert(player_app_fonts_import_from_disc(app));
+            assert(app->wizard.font_own_count == NK_FONT_PSP_FONT_COUNT);
+        }
+
+        /* A Latin index font alone, with no record and no slot font, is an import to remove. */
+        remove_cached_font_files(data_root);
+        assert(remove(manifest) == 0);
+        player_app_refresh_font_status(app);
+        assert(!app->wizard.font_imports_present);
+        snprintf(slot, sizeof(slot),
+                 "%s%c" NK_FONT_CACHE_PARENT "%c" NK_FONT_CACHE_SUBDIR "%c%s",
+                 data_root, nk_platform_path_separator(), nk_platform_path_separator(),
+                 nk_platform_path_separator(), nk_font_latin_index_filename(3));
+        write_text_file(slot, "a Latin index font");
+        player_app_refresh_font_status(app);
+        assert(app->wizard.font_imports_present);
+        assert(player_app_fonts_remove_imports(app));
+        assert(!nk_platform_file_exists(slot) && !app->wizard.font_imports_present);
     }
     app->fonts_page_details = true;
     player_app_close_fonts_page(app);

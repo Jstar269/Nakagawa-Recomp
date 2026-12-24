@@ -4368,6 +4368,21 @@ class NativePlayerUiTests(unittest.TestCase):
                 self.assertNotIn(self.focus_trail(gone)[-1], (button, cancel, confirm),
                                  "the button has nothing left to remove, so focus is elsewhere")
 
+    def test_remove_imported_fonts_clears_a_record_without_fonts(self) -> None:
+        """#5592: an unreadable record of the imports with no font file stops Get fonts from a
+        game disc, which names Remove imported fonts, so that button works on both pages.
+        Failing before: the button was off, because it looked for font files only."""
+        record = "fonts/v2/manifest.json"
+        for view, button in (("psp-fonts", str(0x451F)), ("wizard4", str(0x4306))):
+            with self.subTest(view=view):
+                run = self.next_ui_run(
+                    view, ("WAIT_LAID_OUT=5000", f"MOUSE_ON={button}", "WAIT_MS=50", "MOUSE_DOWN",
+                           "WAIT_MS=50", "MOUSE_UP", "WAIT_MS=200", "KEY_RIGHT", "WAIT_MS=50",
+                           "KEY_RETURN", "WAIT_MS=200"),
+                    invalid_font_cache=True)
+                self.assertIn(str(0x4519), self.focus_trail(run), "the question was asked")
+                self.assertNotIn(record, run["data_folder_files"], run["stdout"])
+
     @unittest.skipUnless(sys.platform == "win32", "the Windows shell's Open folder (player_host.c)")
     def test_open_folder_reports_a_folder_the_shell_could_not_open(self) -> None:
         """Audit 2026-11-17: Open folder handed the UTF-8 path to ShellExecuteA, which reads
