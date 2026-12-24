@@ -4622,6 +4622,10 @@ static void test_remove_tools_lock_scan_sees_every_entry(void) {
            lock. The card does not ask the player to work out which it was. */
         assert(strstr(message, "Check that you can open its folder.") != NULL);
         assert(strstr(message, "delete this lock file and try again") != NULL);
+        /* The words around the path: the temporary folder's own name can hold either word. */
+        char *path_in_message = strstr(message, entry);
+        assert(path_in_message != NULL);
+        memset(path_in_message, '*', strlen(entry));
         assert(strstr(message, "link") == NULL && strstr(message, "permission") == NULL);
     } else {
         printf("[PACKAGE_BUILDER_TEST] a build lock that is a link refuses the removal SKIP "

@@ -861,6 +861,27 @@ static void copy_executable_file(const char *source_path,
     assert(fclose(source) == 0);
 }
 
+/* This run's own scratch folder, made on first use and removed at the end: two runs at once in
+   one checkout shared fixed names, and one of them could fail (#5852). It is below
+   NK_TEST_SCRATCH_DIR, which CMake points into its binary tree so that an out-of-source build
+   never depends on <source>/build existing, else below SR_SELFTEST_BUILD_ROOT. */
+static char s_run_scratch[NK_MAX_PATH - 64];
+static void remove_run_scratch(void) {
+    (void)nk_platform_remove_tree(s_run_scratch, NULL);
+}
+static const char *run_scratch_root(void) {
+    if (!s_run_scratch[0]) {
+        const char *base = getenv("NK_TEST_SCRATCH_DIR");
+        if (base == NULL || base[0] == '\0') base = SR_SELFTEST_BUILD_ROOT;
+        int n = snprintf(s_run_scratch, sizeof(s_run_scratch), "%s/player-state-%lu", base,
+                         nk_platform_process_id());
+        assert(n > 0 && (size_t)n < sizeof(s_run_scratch));
+        assert(nk_platform_mkdir_p(s_run_scratch));
+        assert(atexit(remove_run_scratch) == 0);
+    }
+    return s_run_scratch;
+}
+
 /* Cases this build leaves out because it was compiled without a test seam they need. Each prints
    a LEFT OUT line with its reason, and the run then ends in exit 77 rather than ALL PASSED. A
    build with every seam leaves none out, which main() asserts (#5852). */
@@ -2884,7 +2905,7 @@ static void test_bundled_license_documents(void) {
         {PLAYER_LICENSE_DOC_CREDITS, "CREDITS.md", "# Credits\nThe Nakagawa Recomp authors.\n"}
     };
     int n = snprintf(base, sizeof(base), "%s%ctest_bundled_licenses_%lu",
-                     SR_SELFTEST_BUILD_ROOT, sep, (unsigned long)time(NULL));
+                     run_scratch_root(), sep, (unsigned long)time(NULL));
     assert(n > 0 && (size_t)n < sizeof(base));
     n = snprintf(android_dir, sizeof(android_dir), "%s%candroid_app%cassets%clicenses",
                  base, sep, sep, sep);
@@ -3145,7 +3166,8 @@ static void test_report_this_game(void) {
                  "Report Fixture");
         snprintf(app->games[0].disc_version, sizeof(app->games[0].disc_version), "1.00");
         app->game_count = 1;
-        const char *run_log = SR_SELFTEST_BUILD_ROOT "/player_state_report_link-last.txt";
+        char run_log[NK_MAX_PATH];
+        snprintf(run_log, sizeof(run_log), "%s/player_state_report_link-last.txt", run_scratch_root());
         write_text_file(run_log,
                         "loading " RP_HOME RP_SEP "Games" RP_SEP "disc.iso for Synthetic Example\n"
                         "BOOT_EVENT phase=window_ready backend=vulkan\n"
@@ -3245,7 +3267,9 @@ static void test_report_this_game(void) {
 #define RP_USERS "Us" "ers"
 #define RP_HOMEDIR "ho" "me"
             ErrorState saved_error = app->last_error;
-            const char *outside_log = SR_SELFTEST_BUILD_ROOT "/player_state_outside_mask-last.txt";
+            char outside_log[NK_MAX_PATH];
+            snprintf(outside_log, sizeof(outside_log), "%s/player_state_outside_mask-last.txt",
+                     run_scratch_root());
             char long_event[PLAYER_DEV_LOG_LINE_MAX + 96];
             size_t prefix_len = (size_t)snprintf(long_event, sizeof(long_event),
                                                  "BOOT_EVENT phase=long path=D:\\MorganVale\\");
@@ -6141,7 +6165,9 @@ static void test_error_cards_are_plain(void) {
        run's boot events; the report lists only the ones in this run's log. */
     player_dev_log_add(app, "runtime",
                        "BOOT_EVENT phase=boot reason=entry entry=0x08a9c92c");
-    const char *report_run_log = SR_SELFTEST_BUILD_ROOT "/player_state_report_TEST00042-last.txt";
+    char report_run_log[NK_MAX_PATH];
+    snprintf(report_run_log, sizeof(report_run_log), "%s/player_state_report_TEST00042-last.txt",
+             run_scratch_root());
     write_text_file(report_run_log,
                     "synthetic runtime output\n"
                     "BOOT_EVENT phase=boot reason=entry entry=0x08804000\n"
@@ -6550,7 +6576,7 @@ static void test_skipped_showcase_logs_its_reason(void) {
     char images[NK_MAX_PATH + 32];
     char iso[NK_MAX_PATH + 96];
     char sep = nk_platform_path_separator();
-    snprintf(exe_dir, sizeof(exe_dir), "%s%cshowcase_skip_fixture%c", SR_SELFTEST_BUILD_ROOT,
+    snprintf(exe_dir, sizeof(exe_dir), "%s%cshowcase_skip_fixture%c", run_scratch_root(),
              sep, sep);
     (void)nk_platform_remove_tree(exe_dir, NULL);
     snprintf(images, sizeof(images), "%sdemos%cimages", exe_dir, sep);
@@ -6604,7 +6630,7 @@ static void write_android_demo_fixture(const char *case_name, const NkTitleEntry
     char path[NK_MAX_PATH + 192];
     char renamed[NK_MAX_PATH + 192];
     int written = snprintf(base, base_size, "%s%candroid_demo_fixture%c%s%c",
-                           SR_SELFTEST_BUILD_ROOT, sep, sep, case_name, sep);
+                           run_scratch_root(), sep, sep, case_name, sep);
     assert(written > 0 && (size_t)written < base_size);
     (void)nk_platform_remove_tree(base, NULL);
     snprintf(demos, sizeof(demos), "%sdemos", base);
@@ -9456,7 +9482,7 @@ static void test_android_demo_packages_use_the_desktop_discovery(void) {
 
     /* A launcher-only APK: no demos folder at all. Nothing is listed and no error is raised. */
     snprintf(base, sizeof(base), "%s%candroid_demo_fixture%claunch-only%c",
-             SR_SELFTEST_BUILD_ROOT, sep, sep, sep);
+             run_scratch_root(), sep, sep, sep);
     (void)nk_platform_remove_tree(base, NULL);
     assert(nk_platform_mkdir_p(base));
     app = (PlayerApp *)calloc(1, sizeof(PlayerApp));
@@ -11748,6 +11774,11 @@ static void test_remove_tools_between_queued_builds(PlayerApp *app, const char *
         assert_tools_removed_notice_shown(app, paused_notice);
         printf("[PLAYER_STATE_TEST] a paused or held build queue lets the build tools go, and "
                "the notice says what Resume needs PASS\n");
+#if defined(_WIN32) || defined(_WIN64)
+        /* The builds below use the fixture's tools again, never the PC's own on PATH. */
+        write_tree_file(user_root, "prerequisites/msys64/ucrt64/bin/gcc.exe", "fixture\n");
+        write_tree_file(user_root, "prerequisites/msys64/ucrt64/bin/mingw32-make.exe", "fixture\n");
+#endif
     }
 
     assert(player_app_build_queue_remove(app, "ULUS99998"));
@@ -17778,6 +17809,7 @@ static void test_build_tools_cards_name_only_their_buttons(void) {
  * without it the developer search would start the outside one. */
 static void test_release_install_build_starts_no_outside_python(const char *self_executable) {
 #if defined(_WIN32) || defined(_WIN64)
+    if (!can_hide_build_tools("a release install starts no outside Python")) return;
     char sep = nk_platform_path_separator();
     char root[NK_MAX_PATH + 32];
     char release[NK_MAX_PATH + 48];
@@ -33397,6 +33429,8 @@ int main(int argc, char **argv) {
     }
     native_test_assert_cache_root_isolated();
     native_test_assert_config_root_isolated();
+    /* A developer's own Memory Stick folder would replace the one every launch below uses. */
+    native_test_set_env("SR_MEMSTICK", "");
 #if defined(NK_PLAYER_STATE_TEST_SEAMS)
     nk_launch_test_set_spawn_guard(placeholder_spawn_guard, NULL);
     test_placeholder_spawn_guard_tells_a_program_apart();
@@ -34096,17 +34130,9 @@ int main(int argc, char **argv) {
         assert(mapped != NULL);
         nk_library_init(&mapped->library);
         input_settings_init(&mapped->input_settings);
-        /* Scratch root: CMake points NK_TEST_SCRATCH_DIR into its binary tree so
-         * an out-of-source build never depends on <source>/build existing; the
-         * Makefile target runs from the source tree, where build/ is the
-         * conventional scratch directory. */
-        const char *scratch_dir = getenv("NK_TEST_SCRATCH_DIR");
-        if (scratch_dir == NULL || scratch_dir[0] == '\0') scratch_dir = SR_SELFTEST_BUILD_ROOT;
         char global_profile[NK_MAX_PATH];
         snprintf(global_profile, sizeof(global_profile),
-                 "%s/test_launch_global_profile.json", scratch_dir);
-        assert(nk_platform_mkdir_p(scratch_dir));
-        remove(global_profile); /* what a run that stopped part way left */
+                 "%s/test_launch_global_profile.json", run_scratch_root());
         snprintf(mapped->input_settings.profile_path,
                  sizeof(mapped->input_settings.profile_path),
                  "%s", global_profile);
@@ -39684,8 +39710,10 @@ int main(int argc, char **argv) {
            launch, and the reason names what fixes it. Passing no info would report OK. */
         {
             char long_root[1024];
-            assert(nk_platform_mkdir_p(SR_SELFTEST_BUILD_ROOT "/tps_long_package"));
-            assert(nk_platform_absolute_path(SR_SELFTEST_BUILD_ROOT "/tps_long_package",
+            char long_base[NK_MAX_PATH + 32];
+            snprintf(long_base, sizeof(long_base), "%s/tps_long_package", run_scratch_root());
+            assert(nk_platform_mkdir_p(long_base));
+            assert(nk_platform_absolute_path(long_base,
                                              long_root, sizeof(long_root)));
             /* <root>/packages/<DISC_ID> fits NK_MAX_PATH; the executable inside does not. */
             const size_t root_length = 480u;

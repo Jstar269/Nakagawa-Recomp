@@ -298,6 +298,16 @@ static bool native_temp_directory(char *out, size_t max_len) {
     while (length > 1 && (out[length - 1] == '\\' || out[length - 1] == '/')) {
         out[--length] = '\0';
     }
+#if !defined(_WIN32) && !defined(_WIN64)
+    /* The folder itself, not a link to it (macOS's /tmp is one): the player shows and records
+     * resolved paths, and a test compares them with paths it makes below this folder. */
+    char resolved[NATIVE_TEST_PATH_MAX];
+    if (length > 0 && nk_platform_real_path(out, resolved, sizeof(resolved)) &&
+        strlen(resolved) < max_len) {
+        length = strlen(resolved);
+        memcpy(out, resolved, length + 1);
+    }
+#endif
     return length > 0;
 }
 
@@ -320,6 +330,12 @@ static int create_exclusive_directory(const char *path) {
 
 void native_test_create_root(const char *tag) {
     native_test_capture_real_config_probe();
+    /* A run that starts a second root is done with its first one, which nothing would name
+     * at exit any more. */
+    if (g_test_root_owned && !native_test_remove_tree(g_test_root)) {
+        fprintf(stderr, "NATIVE_TEST_WARNING: could not remove the temporary root '%s'\n", g_test_root);
+    }
+    g_test_root_owned = false;
     char temp_dir[NATIVE_TEST_PATH_MAX];
     assert(native_temp_directory(temp_dir, sizeof(temp_dir)));
 #if defined(_WIN32) || defined(_WIN64)
@@ -335,6 +351,10 @@ void native_test_create_root(const char *tag) {
                                process_id, attempt);
         assert(written > 0 && (size_t)written < sizeof(g_test_root));
         int result = create_exclusive_directory(g_test_root);
+        if (result < 0) {
+            fprintf(stderr, "NATIVE_TEST_ERROR: the test needs a temporary folder it can write to, "
+                    "and could not make '%s'\n", g_test_root);
+        }
         assert(result >= 0);
         created = result == 1;
     }
