@@ -1731,6 +1731,12 @@ class AndroidAppContractTests(unittest.TestCase):
         self.assertIn("sdl3vk_present_plan_inset(sdl3vk_present_scaling(), PSP_W, PSP_H, w, h,\n"
                       "                                                               "
                       "sdl3vk_present_inset(w, h), INT32_MAX)", pause)
+        # A turned phone keeps its size, so the pause loop asks after each poll whether the cutout
+        # moved (#5939). gui-present-selftest checks the answer and the picture, not this call.
+        frame = gui[gui.index("SrPauseFrame gui_pause_frame(void) {"):]
+        frame = frame[:frame.index("\n}\n")]
+        self.assertRegex(frame, r"(?s)sdl3vk_poll\(\).*gui_pause_cutout_moved\(\)\) \{\s*s_pause_dirty = 1;"
+                                r"\s*s_pause_base_dirty = 1;\s*s_pause_next_ns = 0;\s*\}.*now < s_pause_next_ns")
 
     def test_reduce_motion_follows_remove_animations(self) -> None:
         """#4027: on Android, Reduce motion "Automatic" follows the system's Remove animations.
