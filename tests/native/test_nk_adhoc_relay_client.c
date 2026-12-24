@@ -1112,9 +1112,9 @@ static void test_ptp_port_reuse(void) {
 
 /* Audit 2026-11-17 (F-45cfed21): a host name that resolves to more than one address is tried in
  * order until the lobby connects. "localhost" resolves through the hosts table, with no network
- * use; Windows lists ::1 before 127.0.0.1, and the test server listens on 127.0.0.1 only, so the
- * first address is refused and the client must go on to the IPv4 one. Where localhost resolves to
- * 127.0.0.1 alone (a stock Ubuntu hosts file) the case passes on its first address. */
+ * use, to ::1 and 127.0.0.1 on Windows and to 127.0.0.1 alone on a stock Ubuntu. The test server
+ * listens on 127.0.0.1 only. The IPv4 addresses come first, so this connects on its first address;
+ * going on to a later one is test_lobby_passes_over_a_silent_address's. */
 static void test_lobby_tries_each_resolved_address(void) {
     TestServer srv;
     srv_init(&srv);
@@ -1158,6 +1158,109 @@ static void test_lobby_tries_each_resolved_address(void) {
     t->ops->logout(t);
     nk_relay_client_destroy(c);
     srv_destroy(&srv);
+}
+
+/* socom.cc has an IPv6 address whose lobby port drops connections without an answer, so a device
+ * with IPv6 never got into a room. A silent address may cost no time when it is an IPv6 one, and
+ * about two seconds when it is an IPv4 one; the game waits five. The address that connects gets the
+ * login queued before any did, and the data sockets go to it, not to the silent one.
+ * MUTANT: the queued login is dropped on the way to the next address.
+ * MUTANT: the data sockets keep the first address, or do not wait for the lobby. */
+static void test_lobby_passes_over_a_silent_address(void) {
+    static const struct {
+        NkRelayTestSilentAddr kind;
+        uint64_t least_ms, most_ms;
+        const char *what;
+    } cases[] = {{NK_RELAY_TEST_SILENT_IPV6, 0u, 1500u, "a silent IPv6 address"},
+                 {NK_RELAY_TEST_SILENT_IPV4, 1500u, 4500u, "a silent IPv4 address"}};
+    static const uint8_t mac[6] = {0x02, 0x41, 0x42, 0x43, 0x44, 0x45};
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        TestServer srv;
+        srv_init(&srv);
+        NkAdhocRelayConfig cfg = {"127.0.0.1", srv.lobby_port, srv.data_port, NK_RELAY_PORT_OFFSET};
+        NkAdhocRelayClient *c = nk_relay_client_create(&cfg);
+        CHECK(c != NULL, "%s: client created", cases[i].what);
+        NkAdhocTransport *t = nk_relay_client_transport(c);
+        nk_relay_client_set_silent_addr_for_test(cases[i].kind);
+        const uint64_t start = test_now_ms();
+        CHECK(t->ops->login(t, mac, "Silent", "ULUS10003") == NK_NET_OK, "%s: login queued",
+              cases[i].what);
+        CHECK(t->ops->pdp_open(t, 0x3200u) >= 0, "%s: PDP socket opened before the lobby connects",
+              cases[i].what);
+        while (test_now_ms() - start < 6000u && !nk_relay_client_lobby_connected(c) &&
+               !nk_relay_client_lobby_dead(c)) {
+            srv_pump(&srv);
+            t->ops->pump(t);
+            test_sleep_ms(2u);
+        }
+        const uint64_t took = test_now_ms() - start;
+        nk_relay_client_set_silent_addr_for_test(NK_RELAY_TEST_SILENT_NONE);
+        CHECK(nk_relay_client_lobby_connected(c), "%s: the lobby connected (error '%s')",
+              cases[i].what, nk_relay_client_last_error(c));
+        CHECK(took >= cases[i].least_ms && took <= cases[i].most_ms, "%s: took %u ms",
+              cases[i].what, (unsigned)took);
+        bool login = false, pdp = false;
+        for (const uint64_t end = test_now_ms() + 3000u; test_now_ms() < end && !(login && pdp);) {
+            srv_pump(&srv);
+            t->ops->pump(t);
+            for (int k = 0; k < 8; k++)
+                if (srv.peers[k].logged_in && memcmp(srv.peers[k].mac, mac, 6u) == 0) login = true;
+            for (int k = 0; k < MAX_SRV_CONNS; k++)
+                if (srv.conns[k].active && srv.conns[k].kind == 0 &&
+                    memcmp(srv.conns[k].src_mac, mac, 6u) == 0) pdp = true;
+            test_sleep_ms(2u);
+        }
+        CHECK(login, "%s: the address that connected got the queued login", cases[i].what);
+        CHECK(pdp, "%s: the PDP socket went to the address that connected", cases[i].what);
+        t->ops->logout(t);
+        nk_relay_client_destroy(c);
+        srv_destroy(&srv);
+    }
+}
+
+/* A server given as numbers is connected inside the login. With no network that connect fails at once,
+ * and the login failed with it: Hot Shots Tennis ignored the failed start and stood in an empty room.
+ * By name the same failure comes after the login. Both now take the login and leave a dead lobby, and
+ * the next login connects again. The system refuses a TCP connect to 255.255.255.255 itself, so nothing
+ * is sent: POSIX hosts in the call, Windows just after it, which is the end a name already had.
+ * MUTANT: the login answers NK_NET_DEAD, as before. */
+static void test_numeric_address_that_cannot_connect(void) {
+    static const uint8_t mac[6] = {0x02, 0x51, 0x52, 0x53, 0x54, 0x55};
+    static const uint8_t grp[8] = {'N', 'O', 'N', 'E', 'T', 0, 0, 0};
+#ifdef _WIN32
+    static const char reason[] = "lobby connection failed";
+#else
+    static const char reason[] = "could not connect to lobby server";
+#endif
+    NkAdhocRelayConfig cfg = {"255.255.255.255", 27312u, 27313u, NK_RELAY_PORT_OFFSET};
+    NkAdhocRelayClient *c = nk_relay_client_create(&cfg);
+    CHECK(c != NULL, "no network: client created");
+    NkAdhocTransport *t = nk_relay_client_transport(c);
+    CHECK(t->ops->login(t, mac, "NoNet", "bad") == NK_NET_BAD_ARG,
+          "no network: a bad product code is still refused");
+    for (int round = 0; round < 2; round++) {
+        CHECK(t->ops->login(t, mac, "NoNet", "ULUS10003") == NK_NET_OK, "no network: the login is taken");
+        for (const uint64_t end = test_now_ms() + 3000u;
+             test_now_ms() < end && !nk_relay_client_lobby_dead(c);) {
+            test_sleep_ms(2u);
+            t->ops->pump(t);
+        }
+        CHECK(nk_relay_client_lobby_dead(c) && !nk_relay_client_lobby_connected(c),
+              "no network: the lobby is dead");
+        t->ops->pump(t);
+        CHECK(strcmp(nk_relay_client_last_error(c), reason) == 0,
+              "no network: the reason is kept (got '%s')", nk_relay_client_last_error(c));
+        CHECK(t->ops->scan(t) == NK_NET_DEAD && t->ops->connect(t, grp) == NK_NET_DEAD,
+              "no network: a scan and a join are refused");
+        CHECK(t->ops->pdp_open(t, 0x3300u) == NK_NET_DEAD && t->ops->ptp_listen(t, 0x3301u, 1) == NK_NET_DEAD &&
+                  t->ops->ptp_open(t, 0x3302u, mac, 0x3303u) == NK_NET_CONNECTION_REFUSED,
+              "no network: no socket opens");
+        CHECK(t->ops->logout(t) == NK_NET_OK, "no network: logout ends the session");
+    }
+    nk_relay_client_shutdown(c, "turned off");
+    CHECK(t->ops->login(t, mac, "NoNet", "ULUS10003") == NK_NET_DEAD,
+          "no network: a client that was shut down still refuses");
+    nk_relay_client_destroy(c);
 }
 
 /* Audit 2026-11-17 (F-23278c14): a descriptor can reach FD_SETSIZE only when the open-file
@@ -1428,6 +1531,8 @@ int main(void) {
     test_pdp_burst_waits_for_queue_room();
     test_ptp_port_reuse();
     test_lobby_tries_each_resolved_address();
+    test_lobby_passes_over_a_silent_address();
+    test_numeric_address_that_cannot_connect();
     test_posix_high_fd_above_fd_setsize();
     test_async_dns_resolve_nonblocking_and_failure();
     test_destroy_detaches_pending_resolve();

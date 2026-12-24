@@ -153,7 +153,7 @@ def player_accepted_python() -> str | None:
         if not os.path.isfile(candidate):
             continue
         try:
-            probe = subprocess.run([candidate, "-c", PLAYER_PYTHON_PROBE], capture_output=True,
+            probe = subprocess.run([candidate, "-I", "-c", PLAYER_PYTHON_PROBE], capture_output=True,
                                    timeout=30, check=False)
         except (OSError, subprocess.TimeoutExpired):
             continue
@@ -14497,6 +14497,9 @@ class NativePlayerUiTests(unittest.TestCase):
     STOP_ROUTE = "6"  # PLAYER_UI_ROUTE_STOP
     STOP_KEEP = str(0x4411)  # PLAYER_UI_ID_STOP_KEEP
 
+    STARTUP_STOP = ("BOOT_EVENT phase=stop reason=semantic-boundary "
+                    "boundary=unsupported-import-scetest issue=308")
+
     def startup_stop_draws(self, events: str, *, android: bool = False) -> tuple[str, str]:
         """The same session file receives desktop stderr or Android's title log pump."""
         with tempfile.TemporaryDirectory(dir=ROOT) as tmp:
@@ -14524,18 +14527,26 @@ class NativePlayerUiTests(unittest.TestCase):
         for source, ending in (("Windows", "\r\n"), ("Android title log", "\n")):
             with self.subTest(source=source):
                 live, ended = self.startup_stop_draws(
-                    "SEMANTIC_BOUNDARY: PGD_SETUP_UNAVAILABLE: synthetic detail" + ending,
-                    android=source != "Windows")
+                    "SEMANTIC_BOUNDARY: PGD_SETUP_UNAVAILABLE: synthetic detail" + ending
+                    + self.STARTUP_STOP + ending, android=source != "Windows")
                 with self.subTest(view="notice"):
                     self.assertIn("This game needs something Nakagawa can't do yet", live)
                     self.assertIn("DETAILS", live.upper())
-                    self.assertIn("PGD_SETUP_UNAVAILABLE", live)
+                    self.assertIn("unsupported-import-scetest", live)
                     self.assertIn("QUIT TO LIBRARY", live.upper())
                     self.assertNotIn("synthetic detail", live)
                 with self.subTest(view="page"):
                     self.assertIn("STOPPED", ended.upper())
                     self.assertNotIn("READY", ended.upper())
-                    self.assertIn("PGD_SETUP_UNAVAILABLE", ended)
+                    self.assertIn("unsupported-import-scetest", ended)
+
+    def test_a_diagnostic_alone_does_not_stop_a_starting_game(self) -> None:
+        """The runtime writes SEMANTIC_BOUNDARY for an error it returns to the game too. The
+        launcher covered that game, with Quit to library as the only button."""
+        live, ended = self.startup_stop_draws("SEMANTIC_BOUNDARY: PGD_SETUP_UNAVAILABLE: synthetic detail\n")
+        self.assertNotIn("QUIT TO LIBRARY", live.upper())
+        self.assertNotIn("PGD_SETUP_UNAVAILABLE", live)
+        self.assertIn("READY", ended.upper())
 
     def test_startup_stop_opens_the_games_page_from_the_library(self) -> None:
         """#5593: the page was opened without naming its game, so with no page opened before it
@@ -14543,15 +14554,17 @@ class NativePlayerUiTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(dir=ROOT) as tmp:
             path = Path(tmp) / "session.txt"
             path.write_bytes(b"BOOT_EVENT phase=window_ready backend=vulkan\n"
-                             b"SEMANTIC_BOUNDARY: PGD_SETUP_UNAVAILABLE: synthetic detail\n")
+                             + self.STARTUP_STOP.encode() + b"\n")
             run = self.run_player(
                 "ready", ("WAIT_MS=1100", "GAME_EXIT=0", "WAIT_MS=500", "CLOSE"),
                 post_build_ready=True, wait_background=True,
                 env_extra={"NK_UI_TEST_GAME_RUNNING": "TEST00006", "NK_UI_TEST_GAME_EVENTS": str(path),
                            "NK_UI_TEST_GAME_EVENTS_IN_LIBRARY": "1"})
-        self.assertEqual(self.screens(run)[-1], ("ready_library", self.TITLE_VIEW[1]))
-        draws = re.findall(r"title_draw running=0 (.*)", str(run["stdout"]))
-        self.assertTrue(draws and "PGD_SETUP_UNAVAILABLE" in draws[-1], draws[-1:])
+        # The page is up until the game ends; then the card of a stopped game takes over.
+        screens = self.screens(run)
+        self.assertEqual([screens[-2], screens[-1][0]], [("ready_library", self.TITLE_VIEW[1]), "error"])
+        draws = re.findall(r"title_draw running=1 (.*)", str(run["stdout"]))
+        self.assertTrue(draws and "unsupported-import-scetest" in draws[-1], draws[-1:])
 
     def test_startup_stop_rejects_malformed_issue(self) -> None:
         stop = "BOOT_EVENT phase=stop reason=semantic-boundary boundary=unsupported-interpreter-form"
@@ -14564,7 +14577,7 @@ class NativePlayerUiTests(unittest.TestCase):
     def test_startup_stop_diagnostic_is_not_a_frame(self) -> None:
         live, ended = self.startup_stop_draws(
             "SEMANTIC_BOUNDARY: PGD_SETUP_UNAVAILABLE: diagnostic BOOT_EVENT phase=first_frame\n"
-            "BOOT_EVENT phase=first_frame source=gpu presented=1 extra\n")
+            + self.STARTUP_STOP + "\nBOOT_EVENT phase=first_frame source=gpu presented=1 extra\n")
         self.assertIn("QUIT TO LIBRARY", live.upper())
         self.assertIn("STOPPED", ended.upper())
 
@@ -14582,6 +14595,10 @@ class NativePlayerUiTests(unittest.TestCase):
                 live, ended = self.startup_stop_draws(lines)
                 self.assertNotIn("QUIT TO LIBRARY", live.upper())
                 self.assertIn("READY", ended.upper())
+        # A frame after the stop event takes the notice away.
+        live, _ = self.startup_stop_draws(
+            self.STARTUP_STOP + "\nBOOT_EVENT phase=first_frame source=gpu presented=1\n")
+        self.assertNotIn("QUIT TO LIBRARY", live.upper())
 
     def test_stop_game_asks_first(self) -> None:
         """The walkthrough: STOP GAME ended the game at once. It asks first.

@@ -1060,6 +1060,8 @@ bool player_app_add_game(PlayerApp *app, const GameRecord *game) {
     memcpy(before, &app->library, sizeof(*before));
     NkResult add_res = nk_library_add_fresh(&app->library, game);
     if (add_res != NK_OK) {
+        player_dev_log_add(app, "library", "%s was not added: the library is full, or the path of its "
+                           "file is not valid UTF-8", game->disc_id);
         free(before);
         player_app_sync_library(app);
         return false;
@@ -2027,8 +2029,13 @@ static void play_settings_read_legacy(PlayerSettings *settings, const NkJsonNode
     }
 }
 
-/* Writes `src` as a JSON string, every control character escaped, streamed so nothing is cut. */
+static bool texpack_utf8_valid(const char *s);
+
+/* Writes `src` as a JSON string, every control character escaped, streamed so nothing is cut. The
+   loader refuses a file with a byte that is not UTF-8, and with it every setting, so a value that
+   is not UTF-8 has a '?' for each byte outside ASCII. */
 static void settings_write_json_string(FILE *f, const char *src) {
+    const bool utf8 = !src || texpack_utf8_valid(src);
     fputc('"', f);
     for (size_t i = 0; src && src[i]; i++) {
         unsigned char c = (unsigned char)src[i];
@@ -2038,7 +2045,7 @@ static void settings_write_json_string(FILE *f, const char *src) {
         } else if (c < 0x20) {
             fprintf(f, "\\u%04x", (unsigned)c);
         } else {
-            fputc((int)c, f);
+            fputc(c < 0x80u || utf8 ? (int)c : '?', f);
         }
     }
     fputc('"', f);
@@ -2893,6 +2900,8 @@ void player_app_remember_picker_folder(PlayerApp *app, const char *picked, bool 
     } else if (!player_path_parent_folder(picked, folder, sizeof(folder))) {
         return;
     }
+    /* settings.json holds UTF-8 only, and a Linux folder's name can be any bytes. */
+    if (!texpack_utf8_valid(folder)) return;
     if (strcmp(folder, app->settings.picker_folder) == 0) return;
     snprintf(app->settings.picker_folder, sizeof(app->settings.picker_folder), "%s", folder);
     (void)player_app_save_settings(app, NULL);
@@ -3511,7 +3520,7 @@ static bool player_monitor_game_start(PlayerApp *app, uint64_t now_ms) {
     }
     /* A runtime diagnostic also proves the child reached main. Leave Quit to
        library to the player even when the first boot marker is missing. */
-    if (app->child_boot_event_seen || app->startup_stop[0]) return false;
+    if (app->child_boot_event_seen || app->startup_stop[0] || app->startup_reason[0]) return false;
     if (player_session_has_boot_event(app->boot_event_file_path)) {
         app->child_boot_event_seen = true;
         player_dev_log_add(app, "runtime", "first boot event seen after %llu ms",
@@ -5257,8 +5266,15 @@ bool player_app_online_play_consented(const PlayerSettings *settings) {
            nk_adhoc_relay_parse_server(settings->online_play_server, NULL, 0u, NULL, NULL);
 }
 
+/* A game that runs, or one whose launch has begun: that one already has a copy of the
+   settings (player_app_launch_begin), so a change here reaches it as it reaches a running game. */
+static bool player_game_has_settings(const PlayerApp *app) {
+    return app->is_game_running || app->launch_pending;
+}
+
 /* While a game runs, turning Online play off creates the file the runtime watches
-   (SR_ADHOC_OFF_FILE, nk_launch_adhoc_off_path): every relay connection ends. A file that
+   (SR_ADHOC_OFF_FILE, nk_launch_adhoc_off_path): every relay connection ends. A game that is
+   starting finds the file before its first connection and makes none. A file that
    cannot be made is said on the page, as the connection then lasts until the game ends. */
 static bool player_online_play_end_running(PlayerApp *app) {
     char off_path[MAX_PATH_LEN + 32u];
@@ -5299,10 +5315,12 @@ void player_app_set_online_play(PlayerApp *app, bool on) {
     app->settings.online_play = false;
     app->settings.online_play_consent[0] = '\0';
     app->online_play_card_server[0] = '\0';
-    if (app->is_game_running) {
+    if (player_game_has_settings(app)) {
         if (player_online_play_end_running(app)) {
             snprintf(app->online_play_notice, sizeof(app->online_play_notice), "%s",
-                     "Online play is off. The running game's connection has ended.");
+                     app->is_game_running
+                         ? "Online play is off. The running game's connection has ended."
+                         : "Online play is off. Nothing connects.");
         } else {
             snprintf(app->online_play_notice, sizeof(app->online_play_notice), "%s",
                      "Online play is off from the next game. The running game could not be told, "
@@ -5360,9 +5378,10 @@ bool player_app_online_play_turn_on(PlayerApp *app) {
     app->settings.online_play = true;
     app->online_play_card_server[0] = '\0';
     snprintf(app->online_play_notice, sizeof(app->online_play_notice),
-             app->is_game_running ? "Online play is on with %s from the next game you start."
-                                  : "Online play is on with %s. It connects when a game uses "
-                                    "ad hoc play.",
+             player_game_has_settings(app)
+                 ? "Online play is on with %s from the next game you start."
+                 : "Online play is on with %s. It connects when a game uses "
+                   "ad hoc play.",
              app->settings.online_play_server);
     player_dev_log_add(app, "settings", "online play on: TURN ON for %s",
                        app->settings.online_play_server);
@@ -5539,12 +5558,14 @@ void player_app_set_local_play(PlayerApp *app, bool on) {
     app->settings.local_play_consent[0] = '\0';
     app->local_play_card = false;
     app->local_play_card_address[0] = '\0';
-    if (app->is_game_running) {
+    if (player_game_has_settings(app)) {
         /* The same file Online play's switch uses: the running game leaves its room, and a
            hosting game stops serving it. */
         if (player_online_play_end_running(app)) {
             snprintf(app->local_play_notice, sizeof(app->local_play_notice), "%s",
-                     "Local play is off. The running game has left its room.");
+                     app->is_game_running
+                         ? "Local play is off. The running game has left its room."
+                         : "Local play is off. Nothing listens or connects.");
         } else {
             snprintf(app->local_play_notice, sizeof(app->local_play_notice), "%s",
                      "Local play is off from the next game; the running game keeps its room "
@@ -5577,12 +5598,12 @@ bool player_app_local_play_turn_on(PlayerApp *app) {
     snprintf(shown, sizeof(shown), "%s", app->settings.local_play_address);
     if (strchr(shown, '/') != NULL) *strchr(shown, '/') = '\0';
     snprintf(app->local_play_notice, sizeof(app->local_play_notice),
-             hosting ? (app->is_game_running
+             hosting ? (player_game_has_settings(app)
                             ? "Local play is on from the next game you start: this device "
                               "hosts the room at %s."
                             : "Local play is on: this device hosts the room at %s. The others "
                               "join with that address.")
-                     : (app->is_game_running
+                     : (player_game_has_settings(app)
                             ? "Local play is on from the next game you start: this device "
                               "joins the room at %s."
                             : "Local play is on: this device joins the room at %s."),
@@ -5632,9 +5653,29 @@ static bool player_dev_log_word_char(char c, size_t name_len) {
 /* The name at `at` is the word inside one of the redaction's own markers, which stay as
    they are whatever the account or machine is called (#4648). */
 static bool player_redact_in_marker(const char *start, const char *at, size_t len) {
-    return at > start && at[-1] == '<' && at[len] == '>' && len == 4u &&
-           (memcmp(at, "path", 4u) == 0 || memcmp(at, "user", 4u) == 0 ||
-            memcmp(at, "host", 4u) == 0);
+    if (at == start || at[-1] != '<' || at[len] != '>') return false;
+    return (len == 4u && (memcmp(at, "path", 4u) == 0 || memcmp(at, "user", 4u) == 0 ||
+                          memcmp(at, "host", 4u) == 0)) ||
+           (len == 6u && memcmp(at, "device", 6u) == 0);
+}
+
+/* The quoted sound device names from the quote at `at` on an "audio:" line, as in the report
+   ZIP (_AUDIO_DEVICE): up to the line's last quote, since a name can hold quotes itself, or to
+   the line's end when none closes it. Returns what to write instead, and its length in *skip. */
+static const char *player_redact_audio_device(const char *at, size_t *skip) {
+    static const char was[] = "\" (was \"";
+    size_t end = strcspn(at, "\r\n");
+    size_t last = end;
+    bool two = false;
+    while (last > 1u && at[last - 1u] != '"') --last;
+    if (last <= 1u) {
+        *skip = end;
+        return "\"<device>\"";
+    }
+    *skip = last;
+    for (size_t i = 1; !two && i + sizeof(was) - 1u < last; ++i)
+        two = memcmp(at + i, was, sizeof(was) - 1u) == 0;
+    return two ? "\"<device>\" (was \"<device>\"" : "\"<device>\"";
 }
 
 bool player_dev_log_redact(const char *in, const char *profile, const char *user,
@@ -5644,6 +5685,7 @@ bool player_dev_log_redact(const char *in, const char *profile, const char *user
     size_t profile_len = profile ? strlen(profile) : 0;
     size_t user_len = user ? strlen(user) : 0;
     const char *p = in ? in : "";
+    bool audio = false;   /* past "audio: " on this line, before its first quote */
     if (!out || out_size == 0) return false;
     /* A trailing separator on the profile path would stop a match at the end
        of a line; trim it. */
@@ -5653,10 +5695,17 @@ bool player_dev_log_redact(const char *in, const char *profile, const char *user
     while (*p != '\0') {
         const char *put = NULL;
         size_t skip = 0;
+        if (*p == '\n') audio = false;
+        else if (strncmp(p, "audio: ", 7u) == 0 &&
+                 (p == (in ? in : "") || !player_dev_log_word_char(p[-1], 5u))) audio = true;
+        if (audio && *p == '"') {
+            put = player_redact_audio_device(p, &skip);
+            audio = false;
+        }
         /* The profile folder as whole path components only: a profile that is the start
            of another folder's name (a profile folder "Al" beside a folder "Alice") is not it
            (player_display_home_matches; audit 2026-11-17). */
-        if (profile_len >= 3 && player_display_home_matches(p, profile, profile_len)) {
+        if (put == NULL && profile_len >= 3 && player_display_home_matches(p, profile, profile_len)) {
             skip = profile_len;
             put = "%USERPROFILE%";
         }
@@ -8349,6 +8398,7 @@ static bool player_prepare_boot_event_file(PlayerApp *app) {
 
     app->boot_event_read_offset = 0;
     app->startup_stop[0] = '\0';
+    app->startup_reason[0] = '\0';
     app->startup_stop_open_page = false;
     player_clear_stalled_game_notice(app, false);
     app->stalled_game_restore_game_front_requested = false;
@@ -9936,11 +9986,10 @@ static bool player_semantic_stop_line(const char *line, char *boundary, size_t b
     return true;
 }
 
-/* Only the code at the start of a runtime diagnostic belongs in the UI.
-   The rest of the line can include file names and guest data. */
-static bool player_startup_stop_line(const char *line, char *code, size_t capacity) {
-    unsigned int issue;
-    if (player_semantic_stop_line(line, code, capacity, &issue)) return true;
+/* The code of a SEMANTIC_BOUNDARY diagnostic, which is no stop by itself: a run that stops writes
+   its stop event (player_semantic_stop_line) or ends. Only the code at the start belongs in the UI:
+   the rest of the line can include file names and guest data. */
+static bool player_startup_reason_line(const char *line, char *code, size_t capacity) {
     static const char prefix[] = "SEMANTIC_BOUNDARY: ";
     while (*line == ' ' || *line == '\t') ++line;
     if (strncmp(line, prefix, sizeof(prefix) - 1u) != 0) return false;
@@ -10545,6 +10594,7 @@ static void player_read_boot_events(PlayerApp *app, bool live) {
         return;
     }
 
+    unsigned int issue = 0u;
     uint64_t offset = app->boot_event_read_offset;
     const uint64_t snapshot_end = (uint64_t)file_end;
     char line[PLAYER_BOOT_EVENT_LINE_MAX];
@@ -10560,19 +10610,24 @@ static void player_read_boot_events(PlayerApp *app, bool live) {
                 line[used] = '\0';
                 if (player_boot_event_is_first_frame(line)) {
                     app->child_first_frame = true;
+                    app->startup_reason[0] = '\0';
                     if (app->startup_stop[0]) {
                         app->startup_stop[0] = '\0';
                         app->startup_stop_open_page = false;
                         player_clear_stalled_game_notice(app, live);
                     }
                 } else if (!app->child_first_frame && !app->startup_stop[0] &&
-                           player_startup_stop_line(line, app->startup_stop, sizeof(app->startup_stop))) {
+                           player_semantic_stop_line(line, app->startup_stop,
+                                                     sizeof(app->startup_stop), &issue)) {
                     if (live) {
                         app->stalled_game_notice_visible = true;
                         app->stalled_game_notice_raise_requested = true;
                         app->stalled_game_restore_game_front_requested = false;
                         app->startup_stop_open_page = true;
                     }
+                } else if (!app->child_first_frame) {
+                    (void)player_startup_reason_line(line, app->startup_reason,
+                                                     sizeof(app->startup_reason));
                 }
                 if (live && !app->startup_stop[0]) player_consume_stall_event_line(app, line);
                 player_app_consume_render_path_line(app, line);
@@ -10594,17 +10649,21 @@ static void player_read_boot_events(PlayerApp *app, bool live) {
     fclose(events);
 }
 
+/* The game's page says how its last run stopped while starting. */
+static void player_keep_startup_stop(PlayerApp *app) {
+    if (!app->startup_stop[0]) return;
+    int index = player_app_find_built_game(app, app->launch_session.disc_id, app->running_iso_path);
+    if (index >= 0) {
+        memcpy(app->games[index].last_startup_stop, app->startup_stop, strlen(app->startup_stop) + 1u);
+    }
+}
+
 /* The last read of a run's boot events, once its child has ended or was stopped, and what the
    run leaves the library to say about its saves (#4584). */
 static void player_drain_boot_events(PlayerApp *app) {
     player_read_boot_events(app, false);
     app->startup_stop_open_page = false;
-    if (app->startup_stop[0]) {
-        int index = player_app_find_built_game(app, app->launch_session.disc_id, app->running_iso_path);
-        if (index >= 0) {
-            memcpy(app->games[index].last_startup_stop, app->startup_stop, strlen(app->startup_stop) + 1u);
-        }
-    }
+    player_keep_startup_stop(app);
     player_app_publish_save_refusals(app);
 }
 
@@ -10684,6 +10743,11 @@ bool player_app_monitor_game_session(PlayerApp *app, uint64_t now_ms) {
        window_ready alone is not that: it is written before guest code runs. */
     bool premature_exit = elapsed_ms < 500 && (code != 0 || !app->child_first_frame);
     bool runtime_failed = premature_exit || code != 0 || has_semantic_stop;
+    /* The run failed before its first frame without a stop event: its last diagnostic names why. */
+    if (runtime_failed && !app->startup_stop[0] && app->startup_reason[0]) {
+        memcpy(app->startup_stop, app->startup_reason, sizeof(app->startup_stop));
+        player_keep_startup_stop(app);
+    }
     if (!runtime_failed && app->child_first_frame) player_offer_ace_after_play(app);
     /* Restart game on the card relaunches this one. */
     char stopped_disc_id[sizeof(app->last_error.subject_disc_id)];
@@ -14457,6 +14521,18 @@ bool player_app_open_save_folder_path(const PlayerApp *app, int game_index, char
             return false;
         }
         if (nk_platform_dir_exists(out)) return true;
+        /* The record says the stick is ready, but its folder is gone (moved or renamed). A new
+           empty one here would let the next Play start without the saves, so this refuses as
+           Play does (ERROR_SAVES_LAYOUT_DAMAGED_MESSAGE). */
+        if (!nk_platform_dir_exists(paths.stick)) {
+            player_saves_error(error, error_size,
+                               "%s: Nakagawa couldn't verify the shared Memory Stick or its save "
+                               "record. Leave your save folders in place and use Copy details for "
+                               "help. The save folder was not opened.",
+                               nk_memstick_layout_result_code(NK_MEMSTICK_LAYOUT_DAMAGED));
+            out[0] = '\0';
+            return false;
+        }
         /* Making the folder is a write on the stick: it holds the lock. */
         bool io = false;
         if (!player_stick_take_lock(&paths, &lock, &io)) {
