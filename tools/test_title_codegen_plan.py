@@ -2390,6 +2390,25 @@ class CompileObjectReuseTests(unittest.TestCase):
         self.assertEqual(returncode, 0, log)
         self.assertIn("OBJECT_CACHE: reused 0 of 2 objects", log)
 
+    def test_keys_are_taken_concurrently_when_make_runs_one_job(self) -> None:
+        # A key only preprocesses, so a build that memory limits to one Make job still
+        # keys its objects on several CPUs: each key here waits for the other one.
+        together = threading.Barrier(2, timeout=20)
+        take_key = title_codegen_plan.CompiledObjectReuse._key
+
+        def key_together(reuse, command):
+            together.wait()
+            return take_key(reuse, command)
+
+        with mock.patch.object(title_codegen_plan.CompiledObjectReuse, "_key", key_together),                 mock.patch("title_codegen_plan.os.process_cpu_count", return_value=4):
+            returncode, log = self.compile("one", jobs=1)
+        self.assertEqual(returncode, 0, log)
+        self.assertIn("OBJECT_CACHE: reused 0 of 2 objects", log)
+        self.assertIn("OBJECT_CACHE: stored 2 objects", log)
+        returncode, log = self.compile("two", jobs=1)
+        self.assertEqual(returncode, 0, log)
+        self.assertIn("OBJECT_CACHE: reused 2 of 2 objects", log)
+
     def test_a_second_build_with_clang_reuses_its_objects(self) -> None:
         if shutil.which("clang") is None:
             self.skipTest("clang is not on PATH")
@@ -2443,25 +2462,6 @@ class CompileObjectReuseTests(unittest.TestCase):
                 rows = (folder / "one.jsonl").read_text(encoding="utf-8").splitlines()
                 last = json.loads(rows[-1])
                 self.assertEqual((last["completed"], last["total"]), (2, 2))
-
-    def test_keys_are_taken_concurrently_when_make_runs_one_job(self) -> None:
-        # A key only preprocesses, so a build that memory limits to one Make job still
-        # keys its objects on several CPUs: each key here waits for the other one.
-        together = threading.Barrier(2, timeout=20)
-        take_key = title_codegen_plan.CompiledObjectReuse._key
-
-        def key_together(reuse, command):
-            together.wait()
-            return take_key(reuse, command)
-
-        with mock.patch.object(title_codegen_plan.CompiledObjectReuse, "_key", key_together),                 mock.patch("title_codegen_plan.os.process_cpu_count", return_value=4):
-            returncode, log = self.compile("one", jobs=1)
-        self.assertEqual(returncode, 0, log)
-        self.assertIn("OBJECT_CACHE: reused 0 of 2 objects", log)
-        self.assertIn("OBJECT_CACHE: stored 2 objects", log)
-        returncode, log = self.compile("two", jobs=1)
-        self.assertEqual(returncode, 0, log)
-        self.assertIn("OBJECT_CACHE: reused 2 of 2 objects", log)
 
     def test_system_libraries_use_their_own_cache_and_are_named(self) -> None:
         library = "nk_lib_0123456789abcdef"
