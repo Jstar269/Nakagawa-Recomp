@@ -314,7 +314,7 @@ static inline void ge_sprite_axis(float a, float b, float ca, float cb,
  *
  * What is known of the second step, which only a tie of the first one needs:
  *   - Two measured segments decide one. The probe's line py13 ends on a lower left edge and leaves the
- *     pixel out: the step toward +x gives that, one toward -x does not. A flat line that runs left from
+ *     pixel out: the step toward +x gives that, one toward -x does not. A horizontal line that runs left from
  *     exactly a pixel's left corner leaves that pixel out too (ln-long-back of PSP-GE-FAMILY-001, which
  *     arrives with #5718): the step would draw it, so ge_line_draws makes that case an exception.
  *   - UNMEASURED: the side a segment at exactly 45 degrees falls on when it runs between two pixels at
@@ -391,8 +391,8 @@ static inline int ge_line_draws(int64_t am, int64_t an, int64_t bm, int64_t bn, 
     if (!ge_line_lexpos(RL - E, -E1, -E2) || !ge_line_lexpos(RL + E, E1, E2)) return 0;
     int after_start = 1, before_end = 0;
     /* The left corner of the pixel's diamond, for an x-major segment that runs left: it starts there
-     * outside the diamond (measured, flat lines only; at 45 degrees the steps decide), and so has left
-     * the diamond when it ends there (not measured; without it a strip would have a gap). */
+     * outside the diamond (measured for a horizontal line, taken for every slope below 45 degrees), and so
+     * has left the diamond when it ends there (not measured; without it a strip would have a gap). */
     if (xmajor && s < 0) {
         if (a == 16 && an == cn && dn != L && dn != -L) return 0;
         before_end = b == 16 && bn == cn;
@@ -406,6 +406,17 @@ static inline int ge_line_draws(int64_t am, int64_t an, int64_t bm, int64_t bn, 
         before_end |= ge_line_before_end(b * (L - dn) - (RL + E), s * (L - dn) - E1, a2 * (L - dn) - E2);
     }
     return after_start && before_end;
+}
+
+/* The minor index of the pixel the segment from (ax, ay) to (bx, by) draws at major index p, one of
+ * ge_line_span's. Both come from the vertices on the 1/16 grid: from the exact ones a segment shorter than
+ * a grid step can have any slope, and its pixel would lie rows away (#5935). */
+static inline int ge_line_row(float ax, float ay, float bx, float by, int xmajor, int p) {
+    int64_t am = ge_line_grid32(xmajor ? ax : ay), an = ge_line_grid32(xmajor ? ay : ax);
+    int64_t bm = ge_line_grid32(xmajor ? bx : by), bn = ge_line_grid32(xmajor ? by : bx), E;
+    const int64_t pm = ge_line_floordiv(am, 32), pn = ge_line_floordiv(an, 32);
+    if (bm == am) return (int)pn;
+    return (int)(pn + ge_line_minor(am - 32 * pm, an - 32 * pn, bm - 32 * pm, bn - 32 * pn, xmajor, p - pm, &E));
 }
 
 /* Is the segment x-major? Its length on the 1/16 grid decides, and a 45-degree segment steps along
@@ -434,17 +445,6 @@ static inline void ge_line_span(float ax, float ay, float bx, float by, int xmaj
     while (hi != lo && !ge_line_draws(am, an, bm, bn, xmajor, hi)) hi -= dir;
     *first = (int)(pm + lo);
     *count = (int)((hi - lo) * dir + 1);
-}
-
-/* The minor index of the pixel that segment draws at major index p, one of ge_line_span's. Both come from
- * the vertices on the 1/16 grid: from the exact ones a segment shorter than a grid step can have any slope,
- * and its pixel would lie rows away (#5935). */
-static inline int ge_line_row(float ax, float ay, float bx, float by, int xmajor, int p) {
-    int64_t am = ge_line_grid32(xmajor ? ax : ay), an = ge_line_grid32(xmajor ? ay : ax);
-    int64_t bm = ge_line_grid32(xmajor ? bx : by), bn = ge_line_grid32(xmajor ? by : bx), E;
-    const int64_t pm = ge_line_floordiv(am, 32), pn = ge_line_floordiv(an, 32);
-    if (bm == am) return (int)pn;
-    return (int)(pn + ge_line_minor(am - 32 * pm, an - 32 * pn, bm - 32 * pm, bn - 32 * pn, xmajor, p - pm, &E));
 }
 
 typedef enum GeCpuPhase {

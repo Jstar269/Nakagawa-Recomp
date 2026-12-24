@@ -21600,9 +21600,9 @@ static int coherence_selftest_cases(void) {
         if (strcmp(only, "rtt-palette") == 0) return coherence_run_rtt_palette();
         if (strcmp(only, "rtt-depth-alias") == 0) return coherence_run_rtt_depth_alias();
         if (strcmp(only, "rtt-vram-view") == 0) return coherence_run_rtt_vram_view();
+        if (strcmp(only, "line-ties") == 0) return coherence_run_line_ties();
         if (strcmp(only, "color-test") == 0) return coherence_run_color_test();
         if (strcmp(only, "lines") == 0) return coherence_run_lines();
-        if (strcmp(only, "line-ties") == 0) return coherence_run_line_ties();
         if (strcmp(only, "points") == 0) return coherence_run_points();
         if (strcmp(only, "rtt-1x-reads") == 0) return coherence_run_rtt_1x_reads();
         if (strcmp(only, "fallback-counts") == 0) return coherence_run_fallback_counts();
@@ -21751,9 +21751,9 @@ static int coherence_selftest_cases(void) {
     if (!coherence_run_stencil_parity()) ok = 0;
     if (!coherence_run_logic_op()) ok = 0;
     if (!coherence_run_stencil_constant()) ok = 0;
+    if (!coherence_run_line_ties()) ok = 0;
     if (!coherence_run_color_test()) ok = 0;
     if (!coherence_run_lines()) ok = 0;
-    if (!coherence_run_line_ties()) ok = 0;
     if (!coherence_run_points()) ok = 0;
     if (!coherence_run_dst_read()) ok = 0;
     if (!coherence_run_stencil_once()) ok = 0;
