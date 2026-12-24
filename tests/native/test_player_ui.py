@@ -4430,6 +4430,119 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertIn("DISC_PICKER_FAILED: the file picker could not open: No portal is available",
                       str(run["stderr"]))
 
+    # A picked document whose provider is slow (#5923): its copy runs until CONTENT_RELEASE.
+    DOCUMENT = "content://com.example/document/"
+    CARD = ("WAIT_VIEW=supported|experimental|error,15000", "WAIT_LAID_OUT=5000")
+
+    def slow_document_run(self, *events: str, view: str = "library", titles: int = 1,
+                          **env: str) -> tuple[dict[str, object], list[str]]:
+        """The run, and the text of each page it drew. Documents first.iso (TEST00002), second.iso
+        (TEST00003) and broken.iso are on offer, with an Android game's page and package inbox."""
+        sys.path.insert(0, str(ROOT / "tools"))
+        from test_iso_parity import create_test_iso
+
+        with tempfile.TemporaryDirectory(prefix=".slow-document-", dir=ROOT) as tmp:
+            scratch = Path(tmp)
+            (scratch / "inbox").mkdir()
+            (scratch / "hold").write_bytes(b"")
+            for name, disc_id in (("first", "TEST00002"), ("second", "TEST00003")):
+                create_test_iso(scratch / f"{name}.iso", disc_id=disc_id, title=f"The {name} game",
+                                volume_id="TEST00001")
+            (scratch / "broken.iso").write_bytes(b"synthetic, not a disc image")
+            (scratch / "broken.nkandroid").write_bytes(b"synthetic, not an exported file")
+            run = self.run_player(
+                view, ("WAIT_MS=1000", *events), wait_background=True, library_titles=titles,
+                timeout=120.0, dedicated_data_root=True,
+                env_extra={"NK_UI_TEST_ANDROID_TITLE": "1", "NK_UI_TEST_PAGE_TEXT": "1",
+                           "NK_UI_TEST_CONTENT_DIR": str(scratch),
+                           "NK_UI_TEST_CONTENT_HOLD": str(scratch / "hold"),
+                           "NK_UI_TEST_PACKAGE_INBOX": str(scratch / "inbox"), **env})
+        left = [name for name in run["dedicated_files"]  # type: ignore[attr-defined]
+                if name.endswith((".iso", ".tmp"))]
+        self.assertEqual(left, [], "no copy stays that no game uses")
+        return run, [" ".join(text.split()) for text in re.findall(
+            r"^\[PLAYER_UI_TEST\] page_text (.*)$", str(run["stdout"]), re.MULTILINE)]
+
+    def last_frame(self, run: dict[str, object]) -> dict[str, str]:
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        return frames[-1]
+
+    def test_the_last_picked_disc_wins_over_the_one_being_copied(self) -> None:
+        """#5923: a disc is picked by mistake and the right one while the first is still copied. The
+        first copy is cancelled and the second disc's card opens, whether the answer comes during
+        the copy or after it, when the copy ended under the open picker. A picker closed with
+        nothing chosen leaves the first disc its card.
+        Failing before: the first disc's card opened and the second pick was forgotten."""
+        first = ("KEY_O", "WAIT_MS=100", f"PICK_FILE={self.DOCUMENT}first.iso", "WAIT_MS=300",
+                 "KEY_O", "WAIT_MS=100")
+        second = f"PICK_FILE={self.DOCUMENT}second.iso"
+        for name, answer, expected in (
+                ("during the copy", (second, "WAIT_MS=300", "CONTENT_RELEASE"), "TEST00003"),
+                ("after it", ("CONTENT_RELEASE", "WAIT_MS=1000", second), "TEST00003"),
+                ("nothing chosen", ("CONTENT_RELEASE", "WAIT_MS=1000", "PICK_CANCEL"), "TEST00002")):
+            with self.subTest(answer=name):
+                run, texts = self.slow_document_run(*first, *answer, *self.CARD)
+                self.assertIn(expected, texts[-1], run["stderr"])
+                other = "TEST00002" if expected == "TEST00003" else "TEST00003"
+                self.assertFalse(any(other in text for text in texts), "only one card opens")
+
+    def test_a_second_tap_while_the_disc_picker_is_open_changes_nothing(self) -> None:
+        """#5923: Android opens one file picker at a time. A double tap on Add a disc opens one, no
+        card says it did not open, and the disc then chosen is used.
+        Failing before: the card came at once and the chosen disc was ignored."""
+        run, texts = self.slow_document_run(
+            "CONTENT_RELEASE", "KEY_O", "KEY_O", "WAIT_MS=200", "ASSERT_VIEW=library",
+            f"PICK_FILE={self.DOCUMENT}first.iso", *self.CARD)
+        self.assertNotIn("DISC_PICKER_FAILED", str(run["stderr"]))
+        self.assertNotIn("PICK_DROPPED", str(run["stderr"]))
+        self.assertEqual(self.last_frame(run)["view"], "supported", run["stderr"])
+        self.assertIn("TEST00002", texts[-1])
+
+    def test_a_copy_goes_on_while_another_page_is_open(self) -> None:
+        """#5923: Settings is opened while a picked disc is copied. The copy goes on, nothing opens
+        over Settings, and back in the library its card comes: the disc's, or why it can't be used.
+        Failing before: opening Settings ended the copy without a word."""
+        for document, view in (("first.iso", "supported"), ("missing.iso", "error")):
+            with self.subTest(document=document):
+                run, texts = self.slow_document_run(
+                    "KEY_O", "WAIT_MS=100", f"PICK_FILE={self.DOCUMENT}{document}", "WAIT_MS=300",
+                    "KEY_S", "WAIT_VIEW=settings,5000", "CONTENT_RELEASE", "WAIT_MS=1000",
+                    "ASSERT_VIEW=settings", "KEY_ESCAPE", *self.CARD)
+                self.assertEqual(self.last_frame(run)["view"], view, run["stderr"])
+                self.assertFalse(any("Copying the picked file" in text for text in texts[-1:]))
+
+    def test_a_copy_ended_by_leaving_the_setup_step_says_so(self) -> None:
+        """#5923: Back in the setup ends the copy that its disc step started. Next shows the step
+        again: the copy's line is gone and it says that the import was canceled.
+        Failing before: "Copying the picked file..." stayed on the step."""
+        run, texts = self.slow_document_run(
+            "KEY_RETURN", "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=100",
+            "KEY_RETURN", "WAIT_MS=100", f"PICK_FILE={self.DOCUMENT}first.iso", "WAIT_MS=300",
+            "KEY_ESCAPE", "WAIT_MS=300", "KEY_RETURN", "WAIT_MS=300", "WAIT_LAID_OUT=5000",
+            view="empty", titles=0)
+        self.assertEqual(self.last_frame(run)["wizard_step"], "select_game", run["stdout"])
+        self.assertTrue(any("Copying the picked file" in text for text in texts))
+        self.assertNotIn("Copying the picked file", texts[-1])
+        self.assertIn("Import canceled.", texts[-1])
+
+    def test_an_exported_file_that_fails_says_so_on_another_page(self) -> None:
+        """#5923: the exported file picked on a game's page can't be added. The card comes on
+        whatever page the player is by then, but a question about another game is answered first.
+        Failing before: nothing was said once the game's page was left."""
+        pick = ("KEY_RETURN", "WAIT_MS=500", "KEY_LEFT", "WAIT_MS=200", "KEY_RETURN", "WAIT_MS=200",
+                f"PICK_FILE={self.DOCUMENT}broken.nkandroid", "WAIT_MS=300", "KEY_ESCAPE",
+                "WAIT_MS=200")
+        settings, _ = self.slow_document_run(
+            *pick, "KEY_S", "WAIT_VIEW=settings,5000", "CONTENT_RELEASE", *self.CARD)
+        asked, _ = self.slow_document_run(
+            *pick, "KEY_RIGHT", "WAIT_MS=200", "ASK_ADD_BUILD=import", "WAIT_MS=200",
+            "CONTENT_RELEASE", "WAIT_MS=1000", "ASSERT_VIEW=library", "KEY_ESCAPE", *self.CARD,
+            titles=2)
+        for run in (settings, asked):
+            self.assertEqual((self.last_frame(run)["view"], self.last_frame(run)["error"]),
+                             ("error", "ANDROID_FILE_FAILED"), run["stderr"])
+
     def test_a_font_pick_of_several_documents_reaches_the_import_whole(self) -> None:
         """#4031: Android's picker answers Choose font files with several content://
         documents, and the launcher imported only the first. The regression build answers

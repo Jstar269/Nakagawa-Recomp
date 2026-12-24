@@ -29,6 +29,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdlib.h>
 
 #ifdef NK_PLAYER_UI_REGRESSION_TEST
 #define PLAYER_UI_TEST_BUILD 1
@@ -68,6 +69,7 @@ enum {
     PLAYER_UI_TEST_ACTION_WAIT_LAID_OUT = -20261110,
     PLAYER_UI_TEST_ACTION_WAIT_MUSIC = -20261112,
     PLAYER_UI_TEST_ACTION_PICK_FILE = -20261117,
+    PLAYER_UI_TEST_ACTION_CONTENT_RELEASE = -20261118,
     PLAYER_UI_TEST_ACTION_ASSERT_DEVICE_RESETS = -20261120,
     PLAYER_UI_TEST_ACTION_WAIT_OUTDATED_SCAN = -20261204,
     PLAYER_UI_TEST_ACTION_MODAL_EXPOSE = -20261208,
@@ -254,6 +256,14 @@ void player_ui_test_hold_disc_check(void);
    callback runs on a thread of its own, as SDL's dialog thread calls it on Windows. False, and
    the picker stays open, until the script has picked a file. */
 bool player_ui_test_answer_picker(SDL_DialogFileCallback callback, void *userdata);
+/* A picker that opened, kept until a later player_ui_test_answer_open_picker finds the script's
+   answer. As on Android, a second one is refused at once while it is open. */
+void player_ui_test_open_picker(SDL_DialogFileCallback callback, void *userdata, bool disc);
+void player_ui_test_answer_open_picker(void);
+/* A PC has no Android package inbox: the folder that stands for it in this run, or NULL. */
+static inline const char *player_ui_test_package_inbox(void) {
+    return getenv("NK_UI_TEST_PACKAGE_INBOX");
+}
 /* A picked file reached the player's own handling; says whether that ran on the main thread. */
 void player_ui_test_report_pick_taken(const char *what);
 void player_ui_test_delay_screenshot(void);
@@ -408,6 +418,12 @@ static inline bool player_ui_test_answer_picker(SDL_DialogFileCallback callback,
     (void)callback; (void)userdata;
     return false;
 }
+static inline void player_ui_test_open_picker(SDL_DialogFileCallback callback, void *userdata,
+                                              bool disc) {
+    (void)callback; (void)userdata; (void)disc;
+}
+static inline void player_ui_test_answer_open_picker(void) {}
+static inline const char *player_ui_test_package_inbox(void) { return NULL; }
 static inline void player_ui_test_report_pick_taken(const char *what) { (void)what; }
 static inline void player_ui_test_delay_screenshot(void) {}
 static inline const char *player_ui_test_slow_start_text(void) { return NULL; }

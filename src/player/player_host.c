@@ -339,6 +339,27 @@ static ptrdiff_t player_host_sdl_io_read(void *ctx, void *buf, size_t cap) {
     return SDL_GetIOStatus(stream->io) == SDL_IO_STATUS_EOF ? 0 : -1;
 }
 
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+/* A PC has no content:// provider. The regression run's documents are files in
+   NK_UI_TEST_CONTENT_DIR, by name, and wait to open while the file NK_UI_TEST_CONTENT_HOLD
+   names is there, as a slow provider does. */
+static SDL_IOStream *player_host_open_document(const char *uri, const char *name,
+                                               const PlayerStageImportOptions *options) {
+    const char *dir = getenv("NK_UI_TEST_CONTENT_DIR");
+    const char *hold = getenv("NK_UI_TEST_CONTENT_HOLD");
+    char path[NK_MAX_PATH];
+    if (!dir || !player_stage_is_content_uri(uri)) return SDL_IOFromFile(uri, "rb");
+    while (hold && nk_platform_file_exists(hold) &&
+           !(options->cancelled && options->cancelled(options->callback_ctx))) {
+        SDL_Delay(10u);
+    }
+    (void)snprintf(path, sizeof(path), "%s/%s", dir, name);
+    return SDL_IOFromFile(path, "rb");
+}
+#else
+#define player_host_open_document(uri, name, options) SDL_IOFromFile((uri), "rb")
+#endif
+
 bool player_host_import_content_uri(const char *uri, const char *dest_dir, bool font,
                                     PlayerStageImportOptions options,
                                     char *out_path, size_t out_path_size, char out_sha256[65],
@@ -362,7 +383,7 @@ bool player_host_import_content_uri(const char *uri, const char *dest_dir, bool 
     if (!named) return false;
     if (options.cancelled && options.cancelled(options.callback_ctx)) return false;
 
-    SDL_IOStream *io = SDL_IOFromFile(uri, "rb");
+    SDL_IOStream *io = player_host_open_document(uri, filename, &options);
     if (!io) {
         if (error && error_size) {
             snprintf(error, error_size, "Nakagawa could not open the picked file (%s).", SDL_GetError());

@@ -15654,16 +15654,51 @@ bool player_app_content_flow_current(const PlayerApp *app, PlayerView view,
            (view != VIEW_SETUP_WIZARD || app->wizard.step == step);
 }
 
+PlayerImportPlace player_app_content_import_place(const PlayerApp *app, PlayerView view,
+                                                  WizardStep step, unsigned serial) {
+    const bool current = player_app_content_flow_current(app, view, step, serial);
+    if (view == VIEW_SETUP_WIZARD && !current) return PLAYER_IMPORT_LEFT;
+    return player_app_card_may_open(app) &&
+           (current || player_view_shows_library(app->active_view)) ? PLAYER_IMPORT_OPENS
+                                                                    : PLAYER_IMPORT_WAITS;
+}
+
+bool player_app_card_may_open(const PlayerApp *app) {
+    if (app->wizard.is_extracting || app->psn_conversion_active || app->add_build_ask.visible)
+        return false;
+    switch (app->active_view) {
+        case VIEW_ERROR:
+        case VIEW_INSPECTING:
+        case VIEW_BUILDING_PACKAGE:
+        case VIEW_PREREQ_CONSENT:
+        case VIEW_PREREQ_PROGRESS:
+        case VIEW_CONFIRM_REMOVE_TOOLS:
+        case VIEW_CONFIRM_FACTORY_RESET:
+        case VIEW_ONLINE_PLAY_CARD:
+        case VIEW_ACHIEVEMENTS_CARD:
+        case VIEW_ACHIEVEMENTS_SIGN_IN:
+        case VIEW_CHEAT_DB_CONFIRM:
+        case VIEW_CHEAT_DB_BUSY:
+            return false;
+        default:
+            return true;
+    }
+}
+
 unsigned player_app_pick_begin(PlayerApp *app, PlayerPickKind kind, unsigned nav_serial) {
     if (!app || (unsigned)kind >= (unsigned)PLAYER_PICK_KIND_COUNT) return 0u;
     if (++app->pick_serial == 0u) ++app->pick_serial;
+    app->pick_ticket[kind].serial = app->pick_serial;
+    player_app_pick_ask_again(app, kind, nav_serial);
+    return app->pick_serial;
+}
+
+void player_app_pick_ask_again(PlayerApp *app, PlayerPickKind kind, unsigned nav_serial) {
     PlayerPickTicket *ticket = &app->pick_ticket[kind];
-    ticket->serial = app->pick_serial;
     ticket->view = (int)app->active_view;
     ticket->wizard_step = (int)app->wizard.step;
     ticket->flow_serial = app->content_flow_serial;
     ticket->nav_serial = nav_serial;
-    return ticket->serial;
 }
 
 bool player_app_pick_accept(PlayerApp *app, PlayerPickKind kind, unsigned serial,
@@ -15708,6 +15743,7 @@ void player_app_disc_picker_failed(PlayerApp *app, const char *reason) {
 bool player_pick_reply_begin(PlayerPickReply *reply, unsigned serial) {
     const bool dropped = reply->state != PLAYER_PICK_REPLY_NONE;
     reply->latest = serial;
+    reply->open = true;
     reply->serial = 0u;
     reply->state = PLAYER_PICK_REPLY_NONE;
     reply->path[0] = '\0';
@@ -15734,6 +15770,7 @@ PlayerPickReplyState player_pick_reply_take(PlayerPickReply *reply, unsigned *se
                                             char *text, size_t text_size) {
     PlayerPickReplyState state = reply->state;
     if (state == PLAYER_PICK_REPLY_NONE) return state;
+    reply->open = false;
     if (serial) *serial = reply->serial;
     if (text && text_size) {
         snprintf(text, text_size, "%s",
@@ -15766,8 +15803,10 @@ void player_app_android_file_end(PlayerApp *app, bool unpacked) {
     app->android_file.percent = -1;
     if (unpacked) {
         ++app->android_file.finished_serial;
-        /* The question was about the build this file replaced in the inbox. */
-        app->add_build_ask.visible = false;
+        /* A question about this game was about the build this file replaced in the inbox; one
+           about another game stays (#5923). */
+        if (strcmp(app->add_build_ask.game.disc_id, app->android_file.disc_id) == 0)
+            app->add_build_ask.visible = false;
     }
 }
 
@@ -15857,6 +15896,25 @@ void player_app_content_import_progress(PlayerApp *app, bool font, int percent) 
     if (percent == 100) snprintf(status, size, "Checking the copied file...");
     else if (percent >= 0) snprintf(status, size, "Copying the picked file (%d%%)...", percent);
     else snprintf(status, size, "Copying the picked file...");
+}
+
+void player_app_content_import_line_end(PlayerApp *app, bool font, bool in_setup, bool left) {
+    const char *text = left ? "Import canceled." : "";
+    if (font) {
+        snprintf(app->wizard.font_message, sizeof(app->wizard.font_message), "%s", text);
+        app->wizard.font_message_kind = PLAYER_NOTE_NEUTRAL;
+        return;
+    }
+    app->content_import_notice[0] = '\0';
+    if (in_setup) {
+        snprintf(app->wizard.status_message, sizeof(app->wizard.status_message), "%s", text);
+    }
+}
+
+void player_app_note_fonts_wait(PlayerApp *app) {
+    snprintf(app->wizard.font_message, sizeof(app->wizard.font_message), "%s",
+             NK_UI_STR(SETTINGS_PSP_FONTS_AFTER_COPY));
+    app->wizard.font_message_kind = PLAYER_NOTE_NEUTRAL;
 }
 
 bool player_app_content_import_matches(const PlayerApp *app, const char *path) {
