@@ -129,7 +129,9 @@ Interrupts and dispatch: `SEAM: sched_suspend_interrupts` (returns the
 previous enable state), `SEAM: sched_resume_interrupts` (restores a prior
 state), `SEAM: sched_interrupts_enabled`,
 `SEAM: sched_suspend_dispatch`, `SEAM: sched_resume_dispatch`,
-`SEAM: sched_dispatch_enabled`, `SEAM: sched_wait_permitted` (state-only
+`SEAM: sched_dispatch_enabled`, `SEAM: sched_current_suspended_dispatch`
+(dispatch is off and the running thread turned it off),
+`SEAM: sched_wait_permitted` (state-only
 query: interrupts enabled AND dispatch enabled; carries no blocking policy
 itself — each handler asks at its own point [C1]),
 `SEAM: sched_raise_interrupt` (latch a source; delivery happens at a

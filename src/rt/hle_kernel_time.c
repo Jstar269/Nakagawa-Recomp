@@ -105,8 +105,9 @@ static uint32_t h_StopVTimer(CpuState *s) {
 
 static uint32_t h_DeleteVTimer(CpuState *s) {
     /* a0=uid. pspautotests tests/threads/vtimers/interrupt (issue #5681): refused inside an interrupt
-     * handler, uid 0 too, so the context comes before the uid. */
-    if (sched_servicing_interrupts()) return SCE_KERNEL_ERROR_ILLEGAL_CONTEXT;
+     * handler, uid 0 too, so the context comes before the uid. That a GE handler gets the same
+     * code is inferred from its interrupt context (hle_in_interrupt_handler). */
+    if (hle_in_interrupt_handler()) return SCE_KERNEL_ERROR_ILLEGAL_CONTEXT;
     /* The UID is never reissued (sr_alloc_uid), so a deleted UID stays unknown. */
     VTimer *t = vtimer_lookup(A0);
     if (!t) return VTIMER_BAD_ID;

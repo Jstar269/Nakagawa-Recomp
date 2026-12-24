@@ -53,9 +53,11 @@ static uint32_t h_CreateThread(CpuState *s) {
     uint32_t uid = sched_create_thread_ex(A1, (int)A2, A3, attr, name);
     if (uid) sched_mark_code_pointer_entry(uid);   /* the entry is a guest code pointer (#1375) */
     /* pspautotests tests/threads/scheduling/dispatch, as read in issue #5681: a create from a thread
-     * that suspended dispatch turns it back on. A refused create and one with the CPU's interrupts
-     * off are not in the record and change nothing. */
-    if (uid && !sched_dispatch_enabled() && !sched_is_intr_context()) (void)sched_resume_dispatch(1u);
+     * that suspended dispatch turns it back on. Not in the record, so they change nothing: a refused
+     * create, one with the CPU's interrupts off, one inside an interrupt or GE handler, and one
+     * from a thread that runs while another thread's suspension is in force. */
+    if (uid && sched_current_suspended_dispatch() && !hle_in_interrupt_handler())
+        (void)sched_resume_dispatch(1u);
     return uid ? uid : 0x80020190u;   /* SCE_KERNEL_ERROR_NO_MEMORY */
 }
 static uint32_t h_StartThread(CpuState *s) {

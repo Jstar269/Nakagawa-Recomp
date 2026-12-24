@@ -2690,6 +2690,19 @@ static void ge_finish_callback_now(CpuState *s, uint32_t cbid, uint32_t finish_i
  * completion that would be delivered then. */
 int ge_signal_handler_running(void) { return s_ge_signal_depth != 0; }
 
+/* 1 when the caller is inside an interrupt handler as a PSP counts one: an interrupt episode, or a
+ * GE finish or signal handler, which a PSP runs in the GE interrupt and this runtime runs on the
+ * thread that ran the list. The records: a finish handler waits for the CPU's interrupts
+ * (display-ge-mask, docs/ARCHITECTURE.md) and gets the interrupt-context code 0x80020064 from both
+ * GE waits (pspautotests tests/gpu/ge/intrsuspend, as read in the review of issue #5681). That a
+ * signal handler counts too is inferred: the GE driver calls it from the same interrupt. Another
+ * thread that runs while such a handler blocks is not inside it. */
+int hle_in_interrupt_handler(void) {
+    const uint32_t uid = sched_current_uid();
+    return sched_servicing_interrupts() || ge_finish_run_of(uid) != NULL ||
+           (s_ge_signal_depth && s_ge_signal_owner == uid);
+}
+
 int ge_signal_callback_run(CpuState *s, uint32_t cbid, uint32_t behaviour, uint32_t id, uint32_t a2) {
     const char *name = behaviour == 0x01u ? "GE SIGNAL HANDLER_SUSPEND" : "GE SIGNAL HANDLER_CONTINUE";
     const size_t cb_max = sizeof(s_ge_cb) / sizeof(s_ge_cb[0]);

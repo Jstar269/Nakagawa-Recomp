@@ -1582,6 +1582,8 @@ void ge_finish_release_owner(uint32_t owner);
  * while one runs (on any thread: a handler that blocks lets others run). */
 int ge_signal_callback_run(CpuState *s, uint32_t cbid, uint32_t behaviour, uint32_t id, uint32_t a2);
 int ge_signal_handler_running(void);
+/* 1 while the caller is inside an interrupt handler, a GE finish or signal handler included. */
+int hle_in_interrupt_handler(void);
 int ge_finish_masked_pending(void);
 void ge_finish_deliver_masked(CpuState *s);
 void ge_finish_from_ge_interrupt(void);

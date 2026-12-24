@@ -438,6 +438,7 @@ static uint32_t s_watchdog_spin_observations;
  * false, an interrupt-disabled state cannot migrate to another guest thread. */
 static int      s_interrupts_enabled = 1;
 static int      s_dispatch_enabled = 1;
+static uint32_t s_dispatch_suspender;      /* UID that last turned dispatch off; 0 outside a thread */
 /* At least one display source period elapsed while the CPU interrupt bit was
  * clear, and its single coalesced delivery has not been credited yet.  This is
  * a flag rather than a count on purpose: the measured resume credit is one
@@ -1219,6 +1220,7 @@ uint32_t sched_suspend_dispatch(void) {
     if (!s_interrupts_enabled) return 0x80020066u; /* SCE_KERNEL_ERROR_CPUDI */
     uint32_t previous = s_dispatch_enabled ? 1u : 0u;
     s_dispatch_enabled = 0;
+    s_dispatch_suspender = sched_current_uid();
     return previous;
 }
 
@@ -1227,12 +1229,18 @@ uint32_t sched_resume_dispatch(uint32_t state) {
     s_dispatch_enabled = state ? 1 : 0;
     if (s_dispatch_enabled) {
         sched_preempt();
+    } else {
+        s_dispatch_suspender = sched_current_uid();
     }
     return 0u;
 }
 
 int sched_dispatch_enabled(void) {
     return s_dispatch_enabled;
+}
+
+int sched_current_suspended_dispatch(void) {
+    return s_cur >= 0 && !s_dispatch_enabled && s_dispatch_suspender == s_tcb[s_cur].uid;
 }
 
 /* Is the CPU in a state where a thread is allowed to enter a genuine wait?

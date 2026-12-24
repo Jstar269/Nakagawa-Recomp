@@ -3146,6 +3146,7 @@ int      sched_interrupts_enabled(void);
 uint32_t sched_suspend_dispatch(void);              /* sceKernelSuspendDispatchThread */
 uint32_t sched_resume_dispatch(uint32_t state);     /* sceKernelResumeDispatchThread */
 int      sched_dispatch_enabled(void);
+int      sched_current_suspended_dispatch(void);    /* 1 when dispatch is off and the running thread turned it off */
 /* State-only query: interrupts enabled AND dispatch enabled. Carries no policy --
  * each blocking handler asks it at its own point, after its own validation. See the
  * definition in sched.c for why a universal pre-handler gate is ruled out. */

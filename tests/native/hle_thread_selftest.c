@@ -37529,8 +37529,19 @@ static void test_create_thread_contract(void) {
     /* pspautotests tests/threads/scheduling/dispatch (issue #5681): a create while thread switching
      * is suspended turns it back on. A refused create is not in the record and leaves it off. */
     expect(sched_suspend_dispatch() == 1u && ctc_create(0u, CTC_ENTRY, 0x20u, 0x10000u, 0u) == 0x80020001u &&
+               ctc_create(CTC_NAME, CTC_ENTRY, 0x78u, 0x10000u, 0u) == 0x80020193u &&
+               ctc_create(CTC_NAME, CTC_ENTRY, 0x20u, 0x100u, 0u) == 0x80020194u &&
                !sched_dispatch_enabled(),
            "a refused CreateThread leaves suspended dispatch off");
+    /* Nor is a create by another thread that runs while the suspension is in force. */
+    TCB *other = fixture_thread(0x196u, TH_RUNNING, 40);
+    s_cur = (int)(other - s_tcb);
+    uid = ctc_create(CTC_NAME, CTC_ENTRY, 0x20u, 0x10000u, 0u);
+    expect((int32_t)uid > 0 && !sched_dispatch_enabled(),
+           "CreateThread from another thread leaves dispatch as the suspending thread set it");
+    ctc_remove(uid);
+    s_cur = (int)(cur - s_tcb);
+    other->state = TH_DORMANT;
     uid = ctc_create(CTC_NAME, CTC_ENTRY, 0x20u, 0x10000u, 0u);
     expect((int32_t)uid > 0 && sched_dispatch_enabled() && sched_wait_permitted(),
            "CreateThread while dispatch is suspended turns dispatch back on");
@@ -47753,8 +47764,15 @@ static uint32_t s_gsh_fin_id;
 static int s_gsh_mode;              /* 0: record only; >0: the handler also calls a list API */
 static int s_gsh_fin_enqueue;       /* the finish callback enqueues GSH_LIST2 */
 static uint32_t s_gsh_cbid;
+static void (*s_gsh_probe)(void);   /* when set, both handlers call it and nothing else */
 
 static void gsh_sig_fn(CpuState *cpu) {
+    if (s_gsh_probe) {
+        s_gsh_sig_calls++;
+        s_gsh_probe();
+        cpu->r[2] = 0u;
+        return;
+    }
     const uint32_t id = cpu->r[4], arg = cpu->r[5], a2 = cpu->r[6];
     if (s_gsh_sig_calls < GSH_MAX_CALLS) s_gsh_id[s_gsh_sig_calls] = id;
     if (s_gsh_sig_calls == 0u) {
@@ -47782,6 +47800,12 @@ static void gsh_sig_fn(CpuState *cpu) {
 }
 
 static void gsh_fin_fn(CpuState *cpu) {
+    if (s_gsh_probe) {
+        s_gsh_fin_calls++;
+        s_gsh_probe();
+        cpu->r[2] = 0u;
+        return;
+    }
     s_gsh_fin_calls++;
     s_gsh_fin_id = cpu->r[4];
     s_gsh_fin_seq = ++s_gsh_seq;
@@ -79725,6 +79749,84 @@ static void test_vtimer_delete_inside_a_handler_is_refused(void) {
     s_pace_on = saved_pace;
 }
 
+/* A GE finish or signal handler runs in the GE interrupt on a PSP and on the thread that ran the
+ * list here, so sceKernelDeleteVTimer and sceKernelCreateThread must know it for an interrupt
+ * handler (issue #5681): the delete is refused, and the create leaves the dispatch its thread
+ * suspended off. A thread that runs while the handler blocks is not inside it. */
+static uint32_t s_gih_timer, s_gih_other_timer, s_gih_delete_rc, s_gih_zero_rc, s_gih_other_rc;
+static uint32_t s_gih_thread;
+static int s_gih_other_thread, s_gih_dispatch;
+
+static void gih_probe(void) {
+    const int owner = s_cur;
+    s_gih_delete_rc = vt_call(NID_VT_DELETE, s_gih_timer, 0u);
+    s_gih_zero_rc = vt_call(NID_VT_DELETE, 0u, 0u);
+    s_gih_thread = ctc_create(CTC_NAME, CTC_ENTRY, 0x30u, 0x1000u, 0u);
+    s_gih_dispatch = sched_dispatch_enabled();
+    s_cur = s_gih_other_thread;
+    s_gih_other_rc = vt_call(NID_VT_DELETE, s_gih_other_timer, 0u);
+    s_cur = owner;
+}
+
+static void test_ge_handlers_count_as_interrupt_handlers(void) {
+    char msg[160];
+    reset_fixture();
+    sr_hle_init();
+    sr_hle_test_ge_lists_reset();
+    sr_test_guest_fn_reset();
+    sr_test_register_guest_fn(GSH_SIG_FN, gsh_sig_fn);
+    sr_test_register_guest_fn(GSH_FIN_FN, gsh_fin_fn);
+    TCB *self = fixture_thread(0x2c21u, TH_RUNNING, 32);
+    TCB *other = fixture_thread(0x2c22u, TH_READY, 40);
+    self->started = other->started = 1;
+    s_cur = (int)(self - s_tcb);
+    s_gih_other_thread = (int)(other - s_tcb);
+    title_hle_write_cstr(CTC_NAME, "create");
+    s_gsh_probe = gih_probe;
+    for (int signal = 0; signal < 2; signal++) {
+        const char *kind = signal ? "signal" : "finish";
+        MEM_W32(GSH_CB, signal ? GSH_SIG_FN : 0u);
+        MEM_W32(GSH_CB + 4u, GSH_SIG_ARG);
+        MEM_W32(GSH_CB + 8u, signal ? 0u : GSH_FIN_FN);
+        MEM_W32(GSH_CB + 12u, GSH_FIN_ARG);
+        s_gsh_cbid = gsw_call(NID_SCE_GE_SET_CALLBACK, GSH_CB, 0u, 0u, 0u);
+        gsh_reset_counts();
+        gsh_write_list(GSH_LIST, 2u);
+        s_gih_timer = vt_create_named("gih-timer");
+        s_gih_other_timer = vt_create_named("gih-other");
+        s_gih_delete_rc = s_gih_zero_rc = s_gih_other_rc = 0xffffffffu;
+        s_gih_thread = 0u;
+        s_gih_dispatch = -1;
+        expect(gsw_call(NID_SCE_KERNEL_SUSPEND_DISPATCH_THREAD, 0u, 0u, 0u, 0u) == 1u,
+               "GE handler context: the thread suspends dispatch");
+        (void)gsw_call(NID_SCE_GE_LIST_ENQUEUE, GSH_LIST, 0u, s_gsh_cbid, 0u);
+        snprintf(msg, sizeof msg, "DeleteVTimer inside a GE %s handler returns 0x80020064, uid 0 too, "
+                 "and keeps the timer", kind);
+        expect(s_gsh_sig_calls + s_gsh_fin_calls == 1u && s_gih_delete_rc == 0x80020064u &&
+                   s_gih_zero_rc == 0x80020064u && vt_refer(s_gih_timer, VT_INFO_SIZE) == 0u, msg);
+        snprintf(msg, sizeof msg, "CreateThread inside a GE %s handler creates and leaves the "
+                 "interrupted thread's dispatch suspended", kind);
+        expect((int32_t)s_gih_thread > 0 && s_gih_dispatch == 0 && !sched_dispatch_enabled(), msg);
+        snprintf(msg, sizeof msg, "DeleteVTimer from another thread while a GE %s handler runs deletes", kind);
+        expect(s_gih_other_rc == 0u, msg);
+
+        /* After the handler the thread is a thread again. */
+        ctc_remove(s_gih_thread);
+        const uint32_t made = ctc_create(CTC_NAME, CTC_ENTRY, 0x30u, 0x1000u, 0u);
+        snprintf(msg, sizeof msg, "after a GE %s handler its thread deletes the timer, and its create "
+                 "turns dispatch back on", kind);
+        expect(vt_call(NID_VT_DELETE, s_gih_timer, 0u) == 0u && (int32_t)made > 0 &&
+                   sched_dispatch_enabled(), msg);
+        ctc_remove(made);
+        (void)sched_resume_dispatch(1u);
+        (void)gsw_call(NID_SCE_GE_UNSET_CALLBACK, s_gsh_cbid, 0u, 0u, 0u);
+    }
+    s_gsh_probe = NULL;
+    sr_hle_test_ge_lists_reset();
+    sr_test_guest_fn_reset();
+    s_cur = -1;
+}
+
 /* PSP-HLE-INTR-001, vtimer-ret-1us (PSP-3000 6.6.1, 2026-10-29): a handler scheduled at 10000 us
  * that returned 1 four times and then 0 was called with scheduled times 10000, 10100, 10200,
  * 10300 and 10400: a return below 100 us reschedules 100 us on. vtimer-ret-mixed (returns 5000,
@@ -85082,6 +85184,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_vtimer_handler_runs_at_its_schedule_and_reschedules();
     test_vtimer_handler_catches_up_and_refuses_cancel_inside();
     test_vtimer_delete_inside_a_handler_is_refused();
+    test_ge_handlers_count_as_interrupt_handlers();
     test_vtimer_handler_return_below_100us_reschedules_100us_on();
     test_lwmutex_hardware_codes();
     test_trylock600_cells();
