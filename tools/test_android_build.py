@@ -6319,6 +6319,11 @@ public final class PermissionProbe {
         check(!showsSentence(false, false, true, false), "no second sentence while one is on screen");
         check(!showsSentence(false, true, false, true), "Not now holds even when a reason would help");
         check(!showsSentence(true, false, false, false), "the old rule still applies");
+        check(!answered(false, false, true, true), "an interrupted request is no answer");
+        check(!answered(true, false, false, false), "a question closed without a choice is no answer");
+        check(answered(true, false, false, true), "the first no turns the rationale on");
+        check(answered(true, false, true, false), "the second no turns it off again");
+        check(answered(true, true, false, false), "a yes is an answer");
         // One build moving from 0 to 100 percent, ending, then a second build: two starts.
         boolean[] states = { true, true, true, true, false, false, true, true };
         boolean was = false;
@@ -6331,6 +6336,150 @@ public final class PermissionProbe {
         check(firstAskedOn(NOTIFICATIONS) == 33, "notifications are asked for from Android 13");
         check(firstAskedOn(LOCAL_NETWORK) == 37, "the home network is asked for from Android 17");
         System.out.println("PERMISSION_PROBE_OK");
+    }
+}
+"""
+
+# LauncherActivity's own ask and onRequestPermissionsResult, with stand-ins for the Android classes
+# they call. The stand-in Android keeps a permission's state as developer.android.com describes it:
+# a closed question changes nothing, and it asks no more after the second no.
+_PERMISSION_ASK_PROBE = """
+import java.util.*;
+
+public class PermissionAskProbe extends Base {
+    static final String NOTIFICATIONS = "android.permission.POST_NOTIFICATIONS";
+    static final String LOCAL_NETWORK = "android.permission.ACCESS_LOCAL_NETWORK";
+    static final int ASK_NOTIFICATIONS = 0x5103;
+    static final int ASK_LOCAL_NETWORK = 0x5104;
+    static final String ASKED = "permissions-asked";
+    static PermissionAskProbe sCurrent;
+// FIELDS
+// METHODS
+    static void check(boolean ok, String what) {
+        if (!ok) throw new AssertionError(what);
+    }
+
+    /** A new installation, with the app just started. */
+    static PermissionAskProbe installed() {
+        SharedPreferences.kept.clear();
+        noes = 0;
+        blocked = false;
+        granted = false;
+        return started();
+    }
+
+    static PermissionAskProbe started() {
+        sNotNow.clear();
+        return sCurrent = new PermissionAskProbe();
+    }
+
+    /** A feature needs the permission: whether the sentence shows. */
+    boolean needs() {
+        AlertDialog.shown = null;
+        ask(LOCAL_NETWORK);
+        return AlertDialog.shown != null;
+    }
+
+    /** The same, then Continue, and what the person does with Android's question. */
+    boolean needs(String person) {
+        if (!needs()) return false;
+        AlertDialog.shown.press(true);
+        check(requests == 1, "Continue asks Android once");
+        check(!needs(), "no second sentence while Android's question is open");
+        requests = 0;
+        String[] names = { LOCAL_NETWORK };
+        if (person.equals("interrupted")) {
+            onRequestPermissionsResult(ASK_LOCAL_NETWORK, new String[0], new int[0]);
+            return true;
+        }
+        if (!blocked && person.equals("no")) noes++;
+        if (!blocked && person.equals("yes")) granted = true;
+        onRequestPermissionsResult(ASK_LOCAL_NETWORK, names, new int[] { granted ? 0 : -1 });
+        return true;
+    }
+
+    public static void main(String[] args) {
+        PermissionAskProbe app = installed();
+        check(app.needs("closed"), "the first need asks");
+        check(app.needs("closed"), "a closed question comes back the next time");
+        check(app.needs("interrupted"), "and again");
+        check(app.needs("no"), "an interrupted one comes back too");
+        check(app.needs("closed"), "after one no Android still gives a reason to ask");
+        check(app.needs("no"), "and still after that question was closed");
+        check(!app.needs(), "two noes: the app asks no more");
+        check(!started().needs(), "nor after a restart");
+
+        app = installed();
+        blocked = true;
+        for (int i = 0; i < 3; i++) {
+            check(app.needs("no"), "a blocked permission: one sentence for each need");
+            check(AlertDialog.shown == null, "and none by itself after the result");
+        }
+        check(app.needs(), "the sentence shows");
+        AlertDialog.shown.press(false);
+        check(!app.needs(), "Not now holds");
+        check(started().needs(), "until the app starts again");
+
+        app = installed();
+        check(app.needs("yes"), "asked");
+        check(!app.needs(), "allowed: nothing to ask");
+        System.out.println("PERMISSION_ASK_PROBE_OK");
+    }
+}
+
+class Base {
+    static final int MODE_PRIVATE = 0;
+    static int noes, requests;
+    static boolean blocked, granted;
+    boolean isFinishing() { return false; }
+    boolean isDestroyed() { return false; }
+    int checkSelfPermission(String permission) { return granted ? 0 : -1; }
+    boolean shouldShowRequestPermissionRationale(String permission) { return !granted && noes == 1; }
+    void requestPermissions(String[] permissions, int code) { requests++; }
+    SharedPreferences getSharedPreferences(String name, int mode) { return new SharedPreferences(); }
+    public void onRequestPermissionsResult(int code, String[] permissions, int[] results) {}
+}
+
+class SharedPreferences {
+    static final Map<String, Boolean> kept = new HashMap<>();
+    boolean getBoolean(String key, boolean other) { return kept.getOrDefault(key, other); }
+    SharedPreferences edit() { return this; }
+    SharedPreferences putBoolean(String key, boolean value) { kept.put(key, value); return this; }
+    void apply() {}
+}
+
+class AlertDialog {
+    interface Click { void onClick(AlertDialog dialog, int which); }
+    interface Gone { void on(AlertDialog dialog); }
+    static AlertDialog shown;
+    Click yes, no;
+    Gone gone;
+
+    void press(boolean positive) {
+        shown = null;
+        (positive ? yes : no).onClick(this, 0);
+        gone.on(this);
+    }
+
+    static class Builder {
+        final AlertDialog made = new AlertDialog();
+        Builder(Object context) {}
+        Builder setMessage(int text) { return this; }
+        Builder setPositiveButton(int text, Click click) { made.yes = click; return this; }
+        Builder setNegativeButton(int text, Click click) { made.no = click; return this; }
+        Builder setOnCancelListener(Gone cancelled) { return this; }
+        Builder setOnDismissListener(Gone gone) { made.gone = gone; return this; }
+        void show() { shown = made; }
+    }
+}
+
+class Build { static class VERSION { static final int SDK_INT = 37; } }
+class PackageManager { static final int PERMISSION_GRANTED = 0; }
+class NakagawaHost { static final String TAG = ""; }
+class Log { static void i(String tag, String text) {} }
+class R {
+    static class string {
+        static final int ask_notifications = 0, ask_local_network = 1, ask_continue = 2, ask_not_now = 3;
     }
 }
 """
@@ -6633,7 +6782,8 @@ class AndroidPermissionTests(unittest.TestCase):
                         build_state.index("mBuildRunning = running;"))
         # One sentence at a time, and Not now (or closing it) holds until the app restarts.
         ask_method = _java_method(launcher, "    private void ask(String permission)")
-        self.assertIn("mShowing.contains(permission), sNotNow.contains(permission)", ask_method)
+        self.assertRegex(ask_method, r"mShowing\.contains\(permission\) \|\| mAsking\.containsKey\(permission\),"
+                                     r"\s+sNotNow\.contains\(permission\)")
         self.assertLess(ask_method.index("mShowing.add(permission);"), ask_method.index(".show();"))
         self.assertEqual(launcher.count("ask(LOCAL_NETWORK)"), 1)
         self.assertIn("ask(LOCAL_NETWORK)", _java_method(launcher, "    private void askLocalNetwork()"))
@@ -6710,15 +6860,49 @@ class AndroidPermissionTests(unittest.TestCase):
             if (node.get("name") or "").startswith(("build_", "ask_")):
                 self.assertNotIn("phone", (node.text or "").lower(), node.get("name"))
 
-    def test_the_java_decisions(self) -> None:
-        """BuildService's reading of /proc/<id>/stat and its percent, and when the launcher asks:
-        the methods themselves, compiled and run with the host JDK."""
+    def _run_probe(self, name: str, text: str, passed: str) -> None:
+        """Compiles and runs `text`, a public class `name`, with the host JDK."""
         home = os.environ.get("JAVA_HOME", "")
         javac = shutil.which("javac") or (shutil.which("javac", path=str(Path(home) / "bin")) if home else None)
         if not javac:
             self.skipTest("a JDK (javac) is required")
         java = shutil.which("java", path=str(Path(javac).parent)) or shutil.which("java")
         assert java
+        with tempfile.TemporaryDirectory(prefix="nk-permission-") as directory:
+            source = Path(directory) / f"{name}.java"
+            source.write_text(text, encoding="utf-8")
+            built = subprocess.run([javac, "-encoding", "UTF-8", str(source)],
+                                   capture_output=True, text=True, timeout=120)
+            self.assertEqual(built.returncode, 0, built.stderr)
+            result = subprocess.run([java, "-cp", directory, name],
+                                    capture_output=True, text=True, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(passed, result.stdout)
+
+    def test_a_question_closed_without_an_answer_comes_back(self) -> None:
+        """#5903: the launcher's own ask and onRequestPermissionsResult, run against stand-ins for
+        Android. Failing before: Continue counted as the answer, so a question closed with Back
+        never came back."""
+        launcher = self._java("LauncherActivity.java")
+        fields = "".join(
+            line + "\n" for line in launcher.splitlines()
+            if re.match(r"    private (static )?final (Set|Map)<.*> (sNotNow|mShowing|mAsking) =", line))
+        methods = "".join(_java_method(launcher, signature) for signature in (
+            "    static int firstAskedOn(String permission)",
+            "    static boolean shouldAsk(boolean askedBefore, boolean rationale)",
+            "    static boolean showsSentence(boolean askedBefore",
+            "    static boolean answered(boolean delivered",
+            "    boolean allowed(String permission)",
+            "    private void ask(String permission)",
+            "    public void onRequestPermissionsResult(",
+        ))
+        self._run_probe("PermissionAskProbe",
+                        _PERMISSION_ASK_PROBE.replace("// FIELDS", fields).replace("// METHODS", methods),
+                        "PERMISSION_ASK_PROBE_OK")
+
+    def test_the_java_decisions(self) -> None:
+        """BuildService's reading of /proc/<id>/stat and its percent, and when the launcher asks:
+        the methods themselves, compiled and run with the host JDK."""
         service = self._java("BuildService.java")
         launcher = self._java("LauncherActivity.java")
         methods = "".join((
@@ -6727,17 +6911,11 @@ class AndroidPermissionTests(unittest.TestCase):
             _java_method(launcher, "    static int firstAskedOn(String permission)"),
             _java_method(launcher, "    static boolean shouldAsk(boolean askedBefore, boolean rationale)"),
             _java_method(launcher, "    static boolean showsSentence(boolean askedBefore"),
+            _java_method(launcher, "    static boolean answered(boolean delivered"),
             _java_method(launcher, "    static boolean buildStarts(boolean wasRunning, boolean running)"),
         ))
-        with tempfile.TemporaryDirectory(prefix="nk-permission-") as directory:
-            source = Path(directory) / "PermissionProbe.java"
-            source.write_text(_PERMISSION_PROBE.replace("// METHODS", methods), encoding="utf-8")
-            subprocess.run([javac, "-encoding", "UTF-8", str(source)], check=True,
-                           capture_output=True, text=True, timeout=120)
-            result = subprocess.run([java, "-cp", directory, "PermissionProbe"],
-                                    capture_output=True, text=True, timeout=60)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("PERMISSION_PROBE_OK", result.stdout)
+        self._run_probe("PermissionProbe", _PERMISSION_PROBE.replace("// METHODS", methods),
+                        "PERMISSION_PROBE_OK")
 
 
 if __name__ == "__main__":

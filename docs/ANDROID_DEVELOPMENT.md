@@ -1306,6 +1306,13 @@ sentence shows at a time, and **Not now** (or closing the sentence) holds until 
 show its prompt: after a second refusal Android answers no by itself, and the app does not ask again
 (`LauncherActivity.shouldAsk`). The answer is changed in Android's settings for the app.
 
+Only an answer counts. Android's prompt closed without one, for example with Back, comes back the next time the
+feature needs the permission ([#5903](https://github.com/Jstar269/nakagawa-recomp/issues/5903)). Android reports a
+closed prompt as refused, so the launcher compares `shouldShowRequestPermissionRationale` from before and after:
+false both times means that no choice was made, and an empty result means that the request was interrupted
+(`LauncherActivity.answered`). A permission that Android blocks without a prompt looks the same, so there the
+sentence shows once each time the feature needs it.
+
 **A build on the device.** The build is a child process of the launcher's process (`nk_platform_spawn_tool`). With
 the screen off or another app in front, Android may freeze or end that process, and the processor sleeps. While a
 build runs, `BuildService` keeps it going: a foreground service of type `dataSync`, whose uses Android lists
