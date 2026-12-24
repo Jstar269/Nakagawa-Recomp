@@ -451,21 +451,24 @@ it does not promise a stable API to other projects.
 
 **Usable alone** means that the unit and every project header it includes reach no guest state
 (`recomp.h`, `hle_internal.h`), no player state (`player_state.h`) and no SDL3 or Vulkan header.
-`TestHostNeutralSeamMap` in `tools/test_lint_docs.py` checks that for each file in this table.
+`TestHostNeutralSeamMap` in `tools/test_lint_docs.py` checks that for each file in this table. On
+Linux it also links each unit with only the files its row names (libchdr itself is left out).
 
 | Part | Unit | Interface | Also needs at link time |
 | --- | --- | --- | --- |
-| Disc image | `src/core/nk_iso.c` | `nk_iso.h`: `nk_iso_reader_open`, `_lookup`, `_read`, `_list`, `_close` | The platform layer and `nk_shared_helpers.c`; the title catalog too, unless built with `NK_ISO_NO_PLAYER_EXTRAS` |
-| Disc image | `src/core/nk_disc_expand.c` | `nk_disc_expand.h`: `nk_disc_expand_file`, `nk_disc_file_identity` | `nk_iso.c` and what it needs, and the inflater (`nk_psp_inflate.c`) |
-| Disc image | `src/core/nk_disc_chd.c` | `nk_disc_chd.h`: registers the CHD backend | `nk_disc_expand.c` and the vendored libchdr |
-| Disc image | `src/core/nk_disc_verify.c` | `nk_disc_verify.h`: `nk_disc_hash_file` and the disc list | The inflater, `nk_json.c`, `nk_shared_helpers.c`, the platform layer |
-| Input | `src/core/nk_input_profile.c` | `nk_input_profile.h`: the profile file and the `nk_input_profile_eval_*` functions | `nk_json.c`, the platform layer |
+| Disc image | `src/core/nk_iso.c` | `nk_iso.h`: `nk_iso_reader_open`, `_lookup`, `_read`, `_list`, `_close` | `nk_shared_helpers.c`, the platform layer; `nk_title_catalog.c` too, unless built with `NK_ISO_NO_PLAYER_EXTRAS` |
+| Disc image | `src/core/nk_disc_expand.c` | `nk_disc_expand.h`: `nk_disc_expand_file`, `nk_disc_file_identity` | `nk_iso.c` built without `NK_ISO_NO_PLAYER_EXTRAS`, `nk_title_catalog.c`, `nk_psp_inflate.c`, `nk_psp_sha1.c`, `nk_shared_helpers.c`, the platform layer |
+| Disc image | `src/core/nk_disc_chd.c` | `nk_disc_chd.h`: registers the CHD backend | `nk_disc_expand.c` and every file its row names, and the vendored libchdr |
+| Disc image | `src/core/nk_disc_verify.c` | `nk_disc_verify.h`: `nk_disc_hash_file` and the disc list | `nk_psp_inflate.c`, `nk_json.c`, `nk_shared_helpers.c`, the platform layer |
+| Input | `src/core/nk_input_profile.c` | `nk_input_profile.h`: the profile file and the `nk_input_profile_eval_*` functions | `nk_json.c`, `nk_shared_helpers.c`, the platform layer |
 | Input | `src/player/input_settings.c` | `input_settings.h`: capture, conflicts, calibration | `nk_input_profile.c`, `nk_json.c`, `nk_shared_helpers.c`, the platform layer |
-| Presentation | `src/rt/fbcap.c` | `fbcap.h`: `sr_png_encode_rgba`, `sr_png_encode_bound`, `sr_file_publish_new` | The platform layer |
+| Presentation | `src/rt/fbcap.c` | `fbcap.h`: `sr_png_encode_rgba`, `sr_png_encode_bound`, `sr_file_publish_new` | `nk_shared_helpers.c`, the platform layer |
 | Audio | `src/rt/audio_resample.c` | `audio_resample.h`: `sr_audio_resampler_init`, `_push`, `_pull`, `_reset`, `_destroy` | Nothing |
 
 The platform layer is `nk_platform.h` with `nk_platform_win32.c`, `nk_platform_posix.c` or
-`nk_platform_n3ds.c`.
+`nk_platform_n3ds.c`. `nk_title_catalog.c` is generated, in `src/core/generated/`. `nk_psp_sha1.c`,
+which the `nk_disc_expand.c` and `nk_disc_chd.c` rows need, is labelled GPL-3.0-only; the other
+project files in the table carry an "or later" label.
 
 What stays with its present owner, and what is still tied:
 

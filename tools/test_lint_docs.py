@@ -9,6 +9,7 @@ import json
 import os
 import pathlib
 import re
+import shutil
 import sys
 import subprocess
 import tempfile
@@ -654,36 +655,115 @@ class TestHostNeutralSeamMap(unittest.TestCase):
     HEADING = "### Host-neutral parts and their seams\n"
     #: Headers that tie a unit to the guest, the player or a host window, GPU or audio device.
     TIED = re.compile(r"(?:^|/)(?:recomp|hle_internal|player_state)\.h$|^(?:SDL3|vulkan)/")
-    INCLUDE = re.compile(r'^[ \t]*#[ \t]*include[ \t]*[<"]([^>"]+)[>"]', re.MULTILINE)
+    INCLUDE = re.compile(r'^[ \t]*#[ \t]*include[ \t]*([<"])([^>"]+)[>"]', re.MULTILINE)
 
-    def mapped_units(self) -> list[str]:
+    def mapped_rows(self) -> dict[str, str]:
+        """Each mapped unit with its "Also needs at link time" cell."""
         text = (ROOT / "docs" / "ARCHITECTURE.md").read_text(encoding="utf-8")
         self.assertEqual(text.count(self.HEADING), 1, "the seam map is missing")
         section = re.split(r"^#{2,3} ", text.split(self.HEADING)[1], maxsplit=1, flags=re.MULTILINE)[0]
-        return re.findall(r"^\| [^|]+ \| `(src/[^`]+\.c)` \|", section, re.MULTILINE)
+        return dict(re.findall(r"^\| [^|]+ \| `(src/[^`]+\.c)` \| [^|]+ \| ([^|]+) \|$", section, re.MULTILINE))
 
-    def ties(self, unit: str) -> list[str]:
-        """Each tied header that ``unit`` reaches through project includes, with its includer."""
+    def include_folders(self) -> list[str]:
+        """The project folders the player's build searches for headers (PLAYER_INCLUDES)."""
+        makefile = (ROOT / "mk" / "pipeline.mk").read_text(encoding="utf-8")
+        flags = re.search(r"^PLAYER_INCLUDES := (.+)$", makefile, re.MULTILINE)
+        assert flags is not None, "mk/pipeline.mk no longer sets PLAYER_INCLUDES on one line"
+        return re.findall(r"-I(\S+)", flags[1])
+
+    def ties(self, unit: str, root: pathlib.Path = ROOT) -> list[str]:
+        """Each tied header that ``unit`` reaches through project includes, with its includer.
+
+        A quoted include that no searched folder holds is reported too: the scan cannot follow it.
+        """
+        root = root.resolve()
+        folders = [root / folder for folder in self.include_folders()]
         found: list[str] = []
         seen: set[pathlib.Path] = set()
-        queue = [ROOT / unit]
+        queue = [root / unit]
         while queue:
             path = queue.pop().resolve()
             if path in seen:
                 continue
             seen.add(path)
-            for name in self.INCLUDE.findall(path.read_text(encoding="utf-8")):
+            where = path.relative_to(root).as_posix()
+            for quote, name in self.INCLUDE.findall(path.read_text(encoding="utf-8")):
                 if self.TIED.search(name):
-                    found.append(f"{path.relative_to(ROOT).as_posix()} includes {name}")
+                    found.append(f"{where} includes {name}")
                     continue
-                for folder in (path.parent, ROOT / "src/core", ROOT / "src/rt"):
-                    if (folder / name).is_file():
-                        queue.append(folder / name)
-                        break
+                header = next((f / name for f in (path.parent, *folders) if (f / name).is_file()), None)
+                if header is not None:
+                    queue.append(header)
+                elif quote == '"':
+                    found.append(f"{where} includes {name}, which no include folder holds")
         return found
 
+    def link_errors(self, compiler: str, unit: str, needs: str, scratch: pathlib.Path, *flags: str) -> list[str]:
+        """What is missing when ``unit`` is linked with only the files ``needs`` names."""
+        names = re.findall(r"`(\w+\.c)`", needs)
+        if "platform layer" in needs:
+            names.append("nk_platform_posix.c")
+        sources = [ROOT / unit]
+        for name in dict.fromkeys(names):
+            sources += [folder / name for folder in (ROOT / "src/core", ROOT / "src/core/generated")
+                        if (folder / name).is_file()]
+        self.assertEqual(len(sources), 1 + len(set(names)), f"{unit}: a file its row names is missing: {needs}")
+        includes = [f"-I{ROOT / folder}" for folder in self.include_folders()]
+        includes.append(f"-I{ROOT / 'third_party/libchdr/include'}")
+        objects: list[str] = []
+        for source in sources:
+            obj = scratch / f"{source.stem}{''.join(flags)}.o"
+            if not obj.is_file():
+                built = subprocess.run([compiler, "-std=c99", "-O0", *flags, *includes, "-c", str(source), "-o", str(obj)],
+                                       capture_output=True, text=True, check=False)
+                self.assertEqual(built.returncode, 0, built.stderr)
+            objects.append(str(obj))
+        main = scratch / "main.c"
+        main.write_text("int main(void) { return 0; }\n", encoding="utf-8")
+        linked = subprocess.run([compiler, str(main), *objects, "-lm", "-o", str(scratch / "linked")],
+                                capture_output=True, text=True, check=False, env={**os.environ, "LC_ALL": "C"})
+        missing = sorted(set(re.findall(r"undefined reference to [`']([^`']+)'", linked.stderr)))
+        if linked.returncode and not missing:
+            return [linked.stderr]
+        # libchdr is a library of its own, so its row is held to everything but libchdr's functions.
+        return [name for name in missing if not ("libchdr" in needs and name.startswith("chd_"))]
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "links with nk_platform_posix.c on Linux")
+    def test_every_mapped_unit_links_with_only_what_its_row_names(self) -> None:
+        compiler = shutil.which("gcc") or shutil.which("cc")
+        if not compiler:
+            self.skipTest("TOOLCHAIN_MISSING: no C compiler on PATH")
+        rows = self.mapped_rows()
+        expand = rows["src/core/nk_disc_expand.c"]
+        with tempfile.TemporaryDirectory() as temp_dir:
+            scratch = pathlib.Path(temp_dir)
+            for unit, needs in rows.items():
+                if "every file its row names" in needs:
+                    needs = f"{needs}, {expand}"
+                with self.subTest(unit=unit):
+                    self.assertEqual(self.link_errors(compiler, unit, needs, scratch), [], needs)
+            alone = rows["src/core/nk_iso.c"].split(";")[0]
+            with self.subTest(unit="src/core/nk_iso.c without the player's extras"):
+                self.assertNotIn("nk_title_catalog.c", alone)
+                self.assertEqual(self.link_errors(
+                    compiler, "src/core/nk_iso.c", alone, scratch, "-DNK_ISO_NO_PLAYER_EXTRAS"), [], alone)
+
+    def test_the_scan_follows_the_players_include_folders_and_reports_what_it_cannot_find(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = pathlib.Path(temp_dir)
+            for name, text in (
+                ("src/core/unit.c", '#include "iso_reader.h"\n#include <stdio.h>\n'),
+                ("src/player/iso_reader.h", '#include "player_state.h"\n'),
+                ("src/core/lost.c", '#include "nowhere.h"\n'),
+            ):
+                (root / name).parent.mkdir(parents=True, exist_ok=True)
+                (root / name).write_text(text, encoding="utf-8")
+            self.assertEqual(self.ties("src/core/unit.c", root), ["src/player/iso_reader.h includes player_state.h"])
+            self.assertEqual(self.ties("src/core/lost.c", root),
+                             ["src/core/lost.c includes nowhere.h, which no include folder holds"])
+
     def test_every_mapped_unit_is_free_of_guest_player_and_device_headers(self) -> None:
-        units = self.mapped_units()
+        units = self.mapped_rows()
         self.assertGreaterEqual(len(units), 8, units)
         for unit in units:
             with self.subTest(unit=unit):
