@@ -2082,6 +2082,20 @@ NkMemstickCollisionResult player_app_bring_in_offer(const PlayerApp *app, int ga
                                                     NkMemstickPlanUnit *offer);
 NkMemstickCollisionResult player_app_bring_in(const PlayerApp *app, int game_index,
                                               const NkMemstickPlanUnit *offer);
+/* The step after a save file or folder that could not be used (#4886). On Android the saves are
+ * in the app's private storage: no drive to connect and no folder to open. */
+typedef enum {
+    PLAYER_SAVES_STEP_NONE = 0,
+    PLAYER_SAVES_STEP_WRITE,  /* it could not be made or written */
+    PLAYER_SAVES_STEP_READ,   /* it could not be found or read: free space would not help */
+    PLAYER_SAVES_STEP_IN_USE  /* it could not be moved, as when a program has it open */
+} PlayerSavesStep;
+const char *player_saves_step(NkHostKind host, PlayerSavesStep step);
+/* What the Saves page says when looking for an older save (`checking`) or bringing it in ended
+ * with `result`: what to do next (#4886). The code is in the sentence only when the step is to
+ * report it, as the page has no Copy details; the log always has it. */
+void player_bring_in_problem(NkHostKind host, NkMemstickCollisionResult result, bool checking,
+                             char *out, size_t out_size);
 /* The Bring In question and its note for `offer`, with the date each copy was saved (#4585):
  * the copy in the game's old folder is the one the older Nakagawa saved, and the note says
  * which copy is the later one and which stays active. A date that cannot be read leaves the

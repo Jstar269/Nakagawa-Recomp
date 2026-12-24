@@ -1511,7 +1511,7 @@ bool nk_pbp_homebrew_write_view(const char *pbp_path, const char *view_root,
         !hb_join(manifest_path, sizeof(manifest_path), staging, HB_MANIFEST_NAME) ||
         !hb_record_path(view_root, record_path, sizeof(record_path)) ||
         !hb_parent(view_root, parent, sizeof(parent))) {
-        hb_problem(problem, problem_size, "%s", "The path to Nakagawa's data folder is too long.");
+        hb_problem(problem, problem_size, "%s", NK_DATA_FOLDER_PATH_LONG_TEXT);
         return false;
     }
     /* The record first: whatever view or staging copy is on the disk from here on came from
@@ -1923,7 +1923,7 @@ bool nk_pbp_homebrew_delete_import(const char *iso_path, char *problem, size_t p
         snprintf(converting, sizeof(converting), "%s.converting", iso_path) >=
             (int)sizeof(converting) ||
         snprintf(record_temp, sizeof(record_temp), "%s.tmp", record) >= (int)sizeof(record_temp)) {
-        hb_problem(problem, problem_size, "%s", "The path to Nakagawa's data folder is too long.");
+        hb_problem(problem, problem_size, "%s", NK_DATA_FOLDER_PATH_LONG_TEXT);
         return false;
     }
     if (nk_platform_path_missing(folder)) return true;
