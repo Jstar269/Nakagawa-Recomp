@@ -2326,25 +2326,6 @@ static const char *launch_stick_copy_code(NkMemstickCollisionResult result) {
     }
 }
 
-/* A refusal of the frozen plan's copy because old folders changed or cannot be read: it names
-   them, for the card that offers to start without them. */
-static NkMemstickSharedResult launch_stick_copy_refused(NkLaunchSession *session,
-                                                        const NkMemstickPaths *paths,
-                                                        const char *code) {
-    NkMemstickSavePlan frozen, now;
-    session->stick_move_folders[0] = '\0';
-    if (nk_memstick_savedata_move_rescan(paths->saves, &frozen, &now) ==
-        NK_MEMSTICK_COLLISION_COPIED) {
-        launch_stick_changed(&frozen, &now, !strcmp(code, "MIGRATION_SOURCE_UNREADABLE"),
-                             session->stick_move_folders,
-                             sizeof(session->stick_move_folders));
-        nk_memstick_save_plan_free(&now);
-        nk_memstick_save_plan_free(&frozen);
-    }
-    snprintf(session->last_error, sizeof(session->last_error), "SAVES_NOT_MOVED: %s", code);
-    return NK_MEMSTICK_SHARED_REFUSED;
-}
-
 /* Look at the old folders again after the copy's first check refused them. UNREADABLE: one can't be
    read. That says nothing about its saves, and a new plan would be refused for it too, so what is
    already copied stays. COPIED: they are as planned after all, and one was only held for a moment.
@@ -2369,6 +2350,25 @@ static NkMemstickCollisionResult launch_stick_look_again(const NkMemstickPaths *
     nk_memstick_save_plan_free(&now);
     nk_memstick_save_plan_free(&frozen);
     return result;
+}
+
+/* A refusal of the frozen plan's copy because old folders changed or cannot be read: it names
+   them, for the card that offers to start without them. */
+static NkMemstickSharedResult launch_stick_copy_refused(NkLaunchSession *session,
+                                                        const NkMemstickPaths *paths,
+                                                        const char *code) {
+    NkMemstickSavePlan frozen, now;
+    session->stick_move_folders[0] = '\0';
+    if (nk_memstick_savedata_move_rescan(paths->saves, &frozen, &now) ==
+        NK_MEMSTICK_COLLISION_COPIED) {
+        launch_stick_changed(&frozen, &now, !strcmp(code, "MIGRATION_SOURCE_UNREADABLE"),
+                             session->stick_move_folders,
+                             sizeof(session->stick_move_folders));
+        nk_memstick_save_plan_free(&now);
+        nk_memstick_save_plan_free(&frozen);
+    }
+    snprintf(session->last_error, sizeof(session->last_error), "SAVES_NOT_MOVED: %s", code);
+    return NK_MEMSTICK_SHARED_REFUSED;
 }
 
 /* The frozen plan's copy, one group at a time, with the step callback before each group and once

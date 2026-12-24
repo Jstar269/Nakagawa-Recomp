@@ -6964,6 +6964,35 @@ static int memstick_record_state(const char *saves) {
     return state;
 }
 
+typedef struct {
+    const char *migration;
+    const char *relative;
+    const char *text;
+    size_t found;
+} MemstickAside;
+
+static bool memstick_aside_entry(const char *name, bool is_dir, void *ctx) {
+    MemstickAside *aside = ctx;
+    char folder[NK_MAX_PATH], path[NK_MAX_PATH];
+    if (!is_dir || strncmp(name, "set-aside-", 10u) != 0) return true;
+    memstick_fixture_path(folder, aside->migration, name);
+    memstick_fixture_path(path, folder, aside->relative);
+    if (nk_platform_path_missing(path)) return true;
+    assert_file_text(path, aside->text);
+    ++aside->found;
+    return true;
+}
+
+/* Exactly one set-aside folder holds `relative`, with these bytes. */
+static void memstick_find_aside(const NkMemstickPaths *paths, const char *relative,
+                                const char *text) {
+    MemstickAside aside = {paths->migration, relative, text, 0u};
+    assert(nk_platform_list_dir(paths->migration, memstick_aside_entry, &aside));
+    if (aside.found != 1u) fprintf(stderr, "%s: set aside %u times\n", relative,
+                                   (unsigned)aside.found);
+    assert(aside.found == 1u);
+}
+
 static void memstick_one_legacy_save(const char *saves, const char *slot, const char *bytes,
                                      char file[NK_MAX_PATH]) {
     char folder[NK_MAX_PATH], path[NK_MAX_PATH];
@@ -7055,35 +7084,6 @@ static void test_memstick_first_move_names_a_damaged_journal(const char *base) {
     nk_memstick_save_plan_free(&plan);
     nk_platform_file_lock_release(&lock);
     assert_file_text(file, "legacy save");
-}
-
-typedef struct {
-    const char *migration;
-    const char *relative;
-    const char *text;
-    size_t found;
-} MemstickAside;
-
-static bool memstick_aside_entry(const char *name, bool is_dir, void *ctx) {
-    MemstickAside *aside = ctx;
-    char folder[NK_MAX_PATH], path[NK_MAX_PATH];
-    if (!is_dir || strncmp(name, "set-aside-", 10u) != 0) return true;
-    memstick_fixture_path(folder, aside->migration, name);
-    memstick_fixture_path(path, folder, aside->relative);
-    if (nk_platform_path_missing(path)) return true;
-    assert_file_text(path, aside->text);
-    ++aside->found;
-    return true;
-}
-
-/* Exactly one set-aside folder holds `relative`, with these bytes. */
-static void memstick_find_aside(const NkMemstickPaths *paths, const char *relative,
-                                const char *text) {
-    MemstickAside aside = {paths->migration, relative, text, 0u};
-    assert(nk_platform_list_dir(paths->migration, memstick_aside_entry, &aside));
-    if (aside.found != 1u) fprintf(stderr, "%s: set aside %u times\n", relative,
-                                   (unsigned)aside.found);
-    assert(aside.found == 1u);
 }
 
 /* The whole staged stick is compared with the plan before the rename, and the promoted stick

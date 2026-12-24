@@ -2217,7 +2217,7 @@ static LayoutText leave_record_text(const char *saves, const char *slot) {
     snprintf(mark, sizeof(mark), "unreadable");
     if (layout_join(saves, slot, path)) {
         uint8_t digest[32];
-        UnitWriteTime latest;
+        UnitWriteTime latest = {0};
         FILE *file;
         if (nk_platform_path_missing(path)) {
             snprintf(mark, sizeof(mark), "absent");
