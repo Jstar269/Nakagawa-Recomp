@@ -1028,6 +1028,8 @@ static void player_library_restore(NkLibrary *lib, const NkLibrary *before) {
     lib->newer_schema_version = newer_schema_version;
 }
 
+static void player_rebuild_queue_disc_added(PlayerApp *app, const GameRecord *game);
+
 bool player_app_add_game(PlayerApp *app, const GameRecord *game) {
     if (!app || !game || game->disc_id[0] == '\0') return false;
     /* A sample is shown, never added to the user's library. */
@@ -1076,6 +1078,7 @@ bool player_app_add_game(PlayerApp *app, const GameRecord *game) {
             player_app_content_import_matches(app, game->source_image_path)) {
             player_app_finish_content_import(app, true);
         }
+        player_rebuild_queue_disc_added(app, game);
         (void)player_app_disc_check_queue(app, game);
         for (int i = 0; i < app->library.count; i++) {
             const GameRecord *other = &app->library.entries[i];
@@ -20510,6 +20513,31 @@ static void player_rebuild_queue_drop(PlayerRebuildQueue *queue, int index) {
     queue->count--;
 }
 
+/* The disc of `game` was added to the library. A game the queue skipped for its missing disc
+   waits again, behind the rest, while the queue runs; a finished queue forgets the skip, so
+   the card no longer asks for the disc (#5910). */
+static void player_rebuild_queue_disc_added(PlayerApp *app, const GameRecord *game) {
+    PlayerRebuildQueue *queue = &app->rebuild_queue;
+    int added = player_app_find_added_game(app, game);
+    if (added < 0 || !nk_platform_file_exists(game->iso_path)) return;
+    bool changed = false;
+    for (int i = 0, left = queue->count; left > 0; left--) {
+        PlayerRebuildEntry entry = queue->entries[i];
+        if (entry.state != PLAYER_REBUILD_NO_DISC ||
+            player_rebuild_entry_game(app, &entry) != added) {
+            i++;
+            continue;
+        }
+        player_rebuild_queue_drop(queue, i);
+        changed = true;
+        if (!queue->active) continue;
+        entry.state = PLAYER_REBUILD_PENDING;
+        queue->entries[queue->count++] = entry;
+        player_dev_log_add(app, "rebuild", "%s: its disc is back; it waits again", entry.disc_id);
+    }
+    if (changed && queue->active) (void)player_app_rebuild_queue_save(app);
+}
+
 /* Adds (or re-queues) one title, last in the queue, to build from the image at iso_path
    (NULL: the first card with the disc ID). */
 static bool player_rebuild_queue_add(PlayerApp *app, const char *disc_id, const char *iso_path,
@@ -21141,7 +21169,9 @@ bool player_app_rebuild_card(const PlayerApp *app, const GameRecord *game,
                           "disc again to build it.";
             return true;
         }
-        if (entry->state == PLAYER_REBUILD_FAILED) {
+        /* The note goes once the game was built some other way (#5910). */
+        if (entry->state == PLAYER_REBUILD_FAILED &&
+            !player_app_cached_game_has_runtime(app, game)) {
             out->word = "Build failed";
             out->detail = "The queued build did not finish, and the queue went on. Build it "
                           "again to see what stopped it.";

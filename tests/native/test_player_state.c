@@ -12599,6 +12599,49 @@ static void test_queue_case_build_during_check(const char *root) {
     puts("[PLAYER_STATE_TEST] a build by hand waits for the queue's package check PASS");
 }
 
+/* "Build failed" and "Disc missing" stayed on the card after the game was built or its disc
+   was added again. With the queue still running, the game whose disc is back waits again. */
+static void test_queue_case_old_notes_go(const char *root) {
+    PlayerApp *app = queue_case_begin(root, 3);
+    PlayerRebuildQueue *queue = &app->rebuild_queue;
+    PlayerRebuildCard card;
+    for (int i = 0; i < 3; ++i)
+        assert(player_app_build_queue_add(app, queue_case_game(app, i)));
+    GameRecord gone = app->games[queue_case_game(app, 0)];
+    assert(nk_remove_utf8(gone.iso_path) == 0);
+    player_app_rebuild_queue_step(app);
+    assert(queue->entries[0].state == PLAYER_REBUILD_NO_DISC && queue_case_builds(app, 1));
+    assert(player_app_rebuild_card(app, &gone, &card) && strcmp(card.word, "Disc missing") == 0);
+    write_player_package_preflight_iso(gone.iso_path, gone.disc_id, gone.title_name, false);
+    assert(player_app_add_game(app, &gone));
+    assert(queue->count == 3 && queue->entries[2].state == PLAYER_REBUILD_PENDING &&
+           strcmp(queue->entries[2].disc_id, gone.disc_id) == 0);
+    assert(player_app_rebuild_card(app, &gone, &card) && strcmp(card.word, "Queued") == 0);
+    assert(card.queue_place == 3 && card.queue_total == 3);
+
+    queue_case_finish_build(app, false);
+    player_app_rebuild_queue_step(app);
+    assert(queue_case_builds(app, 2));
+    queue_case_finish_build(app, true);
+    assert(nk_remove_utf8(gone.iso_path) == 0);
+    player_app_rebuild_queue_step(app);
+    assert(!queue->active && !app->build_session.is_building);
+    assert(player_app_rebuild_card(app, &gone, &card) && strcmp(card.word, "Disc missing") == 0);
+    write_player_package_preflight_iso(gone.iso_path, gone.disc_id, gone.title_name, false);
+    assert(player_app_add_game(app, &gone));
+    assert(!queue->active && !player_app_rebuild_card(app, &gone, &card));
+
+    int failed = queue_case_game(app, 1);
+    assert(player_app_rebuild_card(app, &app->games[failed], &card) &&
+           strcmp(card.word, "Build failed") == 0);
+    player_app_runtime_package_cache_store(app, failed, &app->games[failed], false, NULL,
+                                           NK_RUNTIME_PACKAGE_OK, true, 0);
+    assert(!player_app_rebuild_card(app, &app->games[failed], &card));
+    queue_case_end(app);
+    puts("[PLAYER_STATE_TEST] the queue's notes go when the game is built or its disc is back "
+         "PASS");
+}
+
 /* Rebuild all took a game whose own rebuild was still checked, and built it again: the list
    of outdated games names it until the next scan has ended. */
 static void test_queue_case_not_built_twice(const char *root) {
@@ -12687,6 +12730,7 @@ static void test_queue_removed_during_check(const char *self) {
         test_queue_check_case(root, (QueueCheckCase)scenario);
     test_queue_case_build_during_check(root);
     test_queue_case_not_built_twice(root);
+    test_queue_case_old_notes_go(root);
     restore_environment_value("PATH", old_path, had_path);
     restore_environment_value("PYTHON", old_python, had_python);
     restore_environment_value("NAKAGAWA_TEST_PACKAGE_REBUILD_MODE", old_mode, had_mode);
