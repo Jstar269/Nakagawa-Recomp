@@ -610,12 +610,25 @@ typedef struct PackageHttpCallSlot {
 bool package_http_call_begin(PackageHttpCancel *cancel, PackageHttpCallSlot *slot);
 bool package_http_call_end(PackageHttpCancel *cancel, PackageHttpCallSlot *slot);
 void package_http_call_release(PackageHttpCancel *cancel, PackageHttpCallSlot *slot);
+#if defined(_WIN32) || defined(_WIN64)
+/* package_http_call_end for a call that returned `worked`, which also keeps why it failed: error
+ * is GetLastError's number, read before anything else can change it, or 0 when the call worked.
+ * False when the call failed or a cancel came. */
+bool package_http_call_finish(PackageHttpCancel *cancel, PackageHttpCallSlot *slot, bool worked,
+                              uint32_t *error);
+#endif
 
 /* The reason a request that failed with WinHTTP's `error` (GetLastError) gives the developer log
  * as PackageHttpResponse.failure: fixed words for a timeout, a host name not found, no
  * connection, a closed connection and a certificate that is not accepted, else the number,
  * written into text. It never holds an address. */
 const char *package_http_winhttp_failure(uint32_t error, char *text, size_t text_size);
+
+/* Says in a zeroed response why a WinHTTP request gave no usable answer, as one of three:
+ * refused for a cancel, else http_status when an answer arrived that cannot be used (a redirect
+ * that is not followed), else (http_status 0) failure, the words for WinHTTP's error. */
+void package_http_winhttp_open_failure(PackageHttpResponse *response, bool cancelled,
+                                       int http_status, uint32_t error);
 
 /* What the native transport's context may say; a NULL context keeps its defaults. */
 typedef struct {
@@ -700,7 +713,8 @@ typedef bool (*PackageHttpGetOnce)(void *context, const char *url, const char *u
    that is not handed back is closed. When it fails, response->http_status is the status that
    failed it (0 when no answer arrived), and refused and failure are the client's. An address
    from a Location that the client refuses is the redirect's failure: http_status is the
-   redirect's and refused is NULL, as the request before it was sent. */
+   redirect's and refused is NULL, as the request before it was sent. A cancel is the exception:
+   it is refused between two hops too. */
 bool package_http_open_following(PackageHttpGetOnce get_once, void *get_context,
                                  const PackageHttpOptions *options, const char *url,
                                  const char *allowed_hosts, PackageHttpResponse *response);

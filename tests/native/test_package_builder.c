@@ -5111,6 +5111,77 @@ static void test_allowed_hosts_overflow_is_named(void) {
     assert(strcmp(error, "PREREQUISITE_MANIFEST_INVALID: the allow-listed hosts are too long.") == 0);
 }
 
+/* #5540: the words a failed WinHTTP request leaves for the developer log, by its error number, so
+ * that a certificate that is not accepted reads differently from a missing network. The numbers
+ * are Microsoft's; the Windows build checks them against winhttp.h, and every host the words. */
+static void test_winhttp_failure_words(void) {
+    static const struct {
+        uint32_t error;
+        const char *words;
+    } k_cases[] = {
+        {12002u, "the request timed out"},
+        {12007u, "the host name was not found"},
+        {12029u, "the connection was refused or the host could not be reached"},
+        {12030u, "the connection was closed"},
+        {12037u, "the host's certificate was not accepted"}, /* out of date */
+        {12038u, "the host's certificate was not accepted"}, /* another host's */
+        {12045u, "the host's certificate was not accepted"}, /* an unknown issuer */
+        {12057u, "the host's certificate was not accepted"}, /* revocation not checked */
+        {12169u, "the host's certificate was not accepted"},
+        {12170u, "the host's certificate was not accepted"}, /* revoked */
+        {12175u, "the host's certificate was not accepted"},
+        {12179u, "the host's certificate was not accepted"}, /* not for a server */
+        {12152u, "WinHTTP error 12152"},
+        {12157u, "WinHTTP error 12157"},
+        {0u, "WinHTTP error 0"},
+        {UINT32_MAX, "WinHTTP error 4294967295"},
+    };
+    PackageHttpResponse response;
+    printf("[PACKAGE_BUILDER_TEST] Subtest: a failed WinHTTP request names its reason\n");
+    for (size_t i = 0; i < sizeof(k_cases) / sizeof(k_cases[0]); i++) {
+        memset(&response, 0, sizeof(response));
+        const char *words = package_http_winhttp_failure(k_cases[i].error, response.failure_text,
+                                                         sizeof(response.failure_text));
+        printf("   %lu: %s\n", (unsigned long)k_cases[i].error, words);
+        assert(strcmp(words, k_cases[i].words) == 0);
+    }
+    assert(strcmp(package_http_winhttp_failure(12152u, NULL, 0u), "WinHTTP failed") == 0);
+}
+
+/* #5540: what such a request leaves in its response: a cancel, else the status of an answer that
+ * can't be used, else the error's words, and only one of the three. */
+static void test_winhttp_open_failure_says_one_reason(void) {
+    static const struct {
+        bool cancelled;
+        int http_status;
+        uint32_t error;
+        const char *refused;
+        int status;
+        const char *failure;
+    } k_cases[] = {
+        {true, 0, 12017u, "refused: the request was canceled", 0, NULL},
+        {true, 302, 0u, "refused: the request was canceled", 0, NULL},
+        {false, 302, 0u, NULL, 302, NULL},
+        {false, 302, 12005u, NULL, 302, NULL}, /* the address a redirect names is not usable */
+        {false, 0, 12175u, NULL, 0, "the host's certificate was not accepted"},
+        {false, 0, 12152u, NULL, 0, "WinHTTP error 12152"},
+    };
+    printf("[PACKAGE_BUILDER_TEST] Subtest: a failed WinHTTP request says one reason\n");
+    for (size_t i = 0; i < sizeof(k_cases) / sizeof(k_cases[0]); i++) {
+        PackageHttpResponse response;
+        memset(&response, 0, sizeof(response));
+        package_http_winhttp_open_failure(&response, k_cases[i].cancelled, k_cases[i].http_status,
+                                          k_cases[i].error);
+        printf("   %s, status %d, %s\n", response.refused ? response.refused : "(not refused)",
+               response.http_status, response.failure ? response.failure : "(no failure)");
+        assert(!response.refused == !k_cases[i].refused);
+        assert(!response.refused || strcmp(response.refused, k_cases[i].refused) == 0);
+        assert(response.http_status == k_cases[i].status);
+        assert(!response.failure == !k_cases[i].failure);
+        assert(!response.failure || strcmp(response.failure, k_cases[i].failure) == 0);
+    }
+}
+
 #if defined(_WIN32) || defined(_WIN64)
 /* Review 2026-11-20: the WinHTTP user agent was a 64-unit buffer while nk_ach_user_agent
  * writes up to NK_ACH_USER_AGENT_MAX - 1 bytes, so a long RetroAchievements user agent failed
@@ -5163,41 +5234,19 @@ static void test_native_transport_user_agent_limit(void) {
     assert(!response.refused); /* refused for its host, which names no user agent */
 }
 
-/* #5540: the words a failed WinHTTP request leaves for the developer log, by its error number, so
- * that a certificate that is not accepted reads differently from a missing network. The numbers
- * are Microsoft's; the Windows build checks them against winhttp.h. */
-static void test_winhttp_failure_words(void) {
-    static const struct {
-        uint32_t error;
-        const char *words;
-    } k_cases[] = {
-        {12002u, "the request timed out"},
-        {12007u, "the host name was not found"},
-        {12029u, "the connection was refused or the host could not be reached"},
-        {12030u, "the connection was closed"},
-        {12037u, "the host's certificate was not accepted"}, /* out of date */
-        {12038u, "the host's certificate was not accepted"}, /* another host's */
-        {12045u, "the host's certificate was not accepted"}, /* an unknown issuer */
-        {12057u, "the host's certificate was not accepted"}, /* revocation not checked */
-        {12169u, "the host's certificate was not accepted"},
-        {12170u, "the host's certificate was not accepted"}, /* revoked */
-        {12175u, "the host's certificate was not accepted"},
-        {12179u, "the host's certificate was not accepted"}, /* not for a server */
-        {12152u, "WinHTTP error 12152"},
-        {12157u, "WinHTTP error 12157"},
-        {0u, "WinHTTP error 0"},
-        {UINT32_MAX, "WinHTTP error 4294967295"},
-    };
+/* #5540: the native transport names its failure. The address passes the host's check but is not
+ * UTF-8, so WinHTTP's session opens and the request ends before it connects: nothing is sent. */
+static void test_native_transport_names_its_failure(void) {
+    printf("[PACKAGE_BUILDER_TEST] Subtest: a failed native request names its reason\n");
     PackageHttpResponse response;
-    printf("[PACKAGE_BUILDER_TEST] Subtest: a failed WinHTTP request names its reason\n");
-    for (size_t i = 0; i < sizeof(k_cases) / sizeof(k_cases[0]); i++) {
-        memset(&response, 0, sizeof(response));
-        const char *words = package_http_winhttp_failure(k_cases[i].error, response.failure_text,
-                                                         sizeof(response.failure_text));
-        printf("   %lu: %s\n", (unsigned long)k_cases[i].error, words);
-        assert(strcmp(words, k_cases[i].words) == 0);
-    }
-    assert(strcmp(package_http_winhttp_failure(12152u, NULL, 0u), "WinHTTP failed") == 0);
+    assert(!package_builder_native_transport_request(NULL, "https://example.invalid/\xff",
+                                                     "example.invalid", "GET", NULL, NULL, 0u,
+                                                     &response));
+    printf("   an address that can't be used: %s\n",
+           response.failure ? response.failure : "(none)");
+    assert(response.failure && strcmp(response.failure, "WinHTTP error 12005") == 0);
+    assert(!response.refused && response.http_status == 0);
+    assert(!response.context && !response.read && !response.close);
 }
 
 /* Audit F-32444050: the player's shutdown waited for a RetroAchievements request on its way,
@@ -5245,6 +5294,36 @@ static void fake_handle_close(void *handle) {
     FakeHandleLog *log = (FakeHandleLog *)handle;
     log->closes++;
     strncat(log->order, "x", sizeof log->order - strlen(log->order) - 1u);
+}
+
+/* #5540: a call that failed keeps Windows' own number, and one that worked keeps none, with and
+ * without a cancel object. */
+static void test_native_transport_call_keeps_its_error(void) {
+    printf("[PACKAGE_BUILDER_TEST] Subtest: a failed call on a request keeps its error\n");
+    for (int with_cancel = 0; with_cancel < 2; with_cancel++) {
+        PackageHttpCancel *cancel = with_cancel ? package_http_cancel_create() : NULL;
+        assert(!with_cancel || cancel != NULL);
+        memset(&s_fake_handle_log, 0, sizeof s_fake_handle_log);
+        PackageHttpCallSlot slot = {&s_fake_handle_log, fake_handle_close, false};
+        uint32_t error = 1u;
+        assert(package_http_call_begin(cancel, &slot));
+        SetLastError(12029u);
+        assert(!package_http_call_finish(cancel, &slot, false, &error));
+        assert(error == 12029u);
+        assert(package_http_call_begin(cancel, &slot)); /* the call before has ended */
+        SetLastError(12029u);
+        assert(package_http_call_finish(cancel, &slot, true, &error));
+        assert(error == 0u);
+        if (cancel) {
+            /* It worked, but a cancel came during it: no call follows. */
+            assert(package_http_call_begin(cancel, &slot));
+            package_http_cancel(cancel);
+            assert(!package_http_call_finish(cancel, &slot, true, &error));
+        }
+        package_http_call_release(cancel, &slot);
+        assert(s_fake_handle_log.closes == 1);
+        package_http_cancel_destroy(cancel);
+    }
 }
 
 /* One call on the slot, as the transport makes it: the cancel may come during it. */
@@ -5519,10 +5598,13 @@ int main(int argc, char *argv[]) {
     test_prereq_lookup_refused_is_not_missing();
     test_gcc_folder_reads_the_pinned_version();
     test_host_state_follows_the_build();
+    test_winhttp_failure_words();
+    test_winhttp_open_failure_says_one_reason();
 #if defined(_WIN32) || defined(_WIN64)
     test_native_download_verification();
     test_native_transport_user_agent_limit();
-    test_winhttp_failure_words();
+    test_native_transport_names_its_failure();
+    test_native_transport_call_keeps_its_error();
     test_native_transport_cancel();
     test_native_transport_cancel_ordering();
 #else

@@ -1065,6 +1065,18 @@ const char *package_http_winhttp_failure(uint32_t error, char *text, size_t text
     return text;
 }
 
+void package_http_winhttp_open_failure(PackageHttpResponse *response, bool cancelled,
+                                       int http_status, uint32_t error) {
+    if (cancelled) {
+        response->refused = k_request_cancelled;
+    } else if (http_status != 0) {
+        response->http_status = http_status;
+    } else {
+        response->failure = package_http_winhttp_failure(error, response->failure_text,
+                                                         sizeof(response->failure_text));
+    }
+}
+
 /* The rule of package_http_open_following (follow, and 200 required), of
    package_http_open_following_any (follow) and of package_http_open_once. */
 static bool http_open_hops(PackageHttpGetOnce get_once, void *get_context,
@@ -1217,6 +1229,13 @@ bool package_http_call_end(PackageHttpCancel *cancel, PackageHttpCallSlot *slot)
     return open;
 }
 
+bool package_http_call_finish(PackageHttpCancel *cancel, PackageHttpCallSlot *slot, bool worked,
+                              uint32_t *error) {
+    *error = worked ? 0u : (uint32_t)GetLastError(); /* before anything else can change it */
+    const bool open = package_http_call_end(cancel, slot);
+    return worked && open;
+}
+
 void package_http_call_release(PackageHttpCancel *cancel, PackageHttpCallSlot *slot) {
     if (!slot) return;
     bool closed = slot->closed_by_cancel;
@@ -1249,7 +1268,7 @@ typedef struct WinHttpDownload {
     PackageHttpCallSlot request; /* WinHTTP's request handle, used only between a begin and an end */
     char final_url[2048];
     PackageHttpCancel *cancel; /* the options', or NULL */
-    DWORD error; /* GetLastError's number for the last call on the request; 0 when it worked */
+    uint32_t error; /* GetLastError's number for the last call on the request; 0 when it worked */
 } WinHttpDownload;
 
 #define WINHTTP_ERROR_IS(name) (NK_WINHTTP_##name == ERROR_WINHTTP_##name)
@@ -1264,16 +1283,11 @@ typedef char winhttp_error_numbers_match[
 
 /* One WinHTTP call on the request, between package_http_call_begin and _end: false when it was
    not made, failed, or a cancel came. `call` is evaluated only after the begin succeeded. */
-#define WINHTTP_REQUEST_CALL(state, call)                                     \
-    (package_http_call_begin((state)->cancel, &(state)->request) &&           \
-     winhttp_request_call_end((state), (call) != FALSE))
+#define WINHTTP_REQUEST_CALL(state, call)                                             \
+    (package_http_call_begin((state)->cancel, &(state)->request) &&                   \
+     package_http_call_finish((state)->cancel, &(state)->request, (call) != FALSE,    \
+                              &(state)->error))
 #define WINHTTP_REQUEST(state) ((HINTERNET)(state)->request.handle)
-
-static bool winhttp_request_call_end(WinHttpDownload *state, bool result) {
-    state->error = result ? 0u : GetLastError(); /* before anything else can change it */
-    const bool open = package_http_call_end(state->cancel, &state->request);
-    return result && open;
-}
 
 static void winhttp_close_request(WinHttpDownload *state) {
     package_http_call_release(state->cancel, &state->request);
@@ -1389,21 +1403,14 @@ const char *package_builder_native_session_user_agent(const PackageHttpOptions *
     return NULL;
 }
 
-/* Closes a request that gave no usable answer and says why in the response: a cancel, else the
-   status of an answer that cannot be used, else (http_status 0) WinHTTP's error. False, for the
-   caller to return. */
+/* Closes a request that gave no usable answer and says why in the response
+   (package_http_winhttp_open_failure). False, for the caller to return. */
 static bool winhttp_open_failed(WinHttpDownload *state, PackageHttpResponse *response,
                                 int http_status, DWORD error) {
     PackageHttpCancel *cancel = state->cancel;
     winhttp_close(state);
-    if (http_cancel_requested(cancel)) {
-        response->refused = k_request_cancelled;
-    } else if (http_status != 0) {
-        response->http_status = http_status;
-    } else {
-        response->failure = package_http_winhttp_failure((uint32_t)error, response->failure_text,
-                                                         sizeof(response->failure_text));
-    }
+    package_http_winhttp_open_failure(response, http_cancel_requested(cancel), http_status,
+                                      (uint32_t)error);
     return false;
 }
 
