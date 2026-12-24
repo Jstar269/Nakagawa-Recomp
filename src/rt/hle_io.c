@@ -1589,9 +1589,10 @@ static uint32_t io_memstick_card_clusters(void) {
 }
 
 /* Adds the clusters of every regular file under `dir` (a host path); links are not followed, so
- * the walk ends and has no depth cap. A directory or file that cannot be read returns 0: the
+ * the walk ends and has no depth cap. A stick folder that cannot be read returns 0: the
  * caller then reports the query as failed, which the guest sees as a host I/O error rather than a
- * guessed figure.
+ * guessed figure. A folder inside it that cannot be read to its end counts for what was read, and
+ * is named once: one such folder must not refuse every save.
  *
  * A file or folder that vanishes during the walk, as another program's temporary files do, counts
  * for nothing (#5630).
@@ -1610,6 +1611,33 @@ static void io_virtual_ms_listed(void) {
 }
 #else
 static void io_virtual_ms_listed(void) {}
+#endif
+/* Names a folder the walk left out, once per folder and for the first 32 of them. */
+static void io_virtual_ms_skipped(const char *dir) {
+    static char *named[32];
+    static unsigned count;
+    for (unsigned i = 0; i < count; i++)
+        if (!strcmp(named[i], dir)) return;
+    if (count == sizeof(named) / sizeof(named[0])) return;
+    const size_t size = strlen(dir) + 1u;
+    char *copy = (char *)malloc(size);
+    if (!copy) return;
+    memcpy(copy, dir, size);
+    named[count++] = copy;
+    fprintf(stderr, "HLE: the Memory Stick folder \"%s\" could not be read; its files do not count "
+                    "toward the card's used space\n", dir);
+}
+#ifdef SR_HLE_THREAD_SELFTEST
+/* Test-only seam: a folder whose host path ends in this name cannot be listed, as one that belongs
+ * to another account. */
+static const char *s_test_unlistable;
+void sr_hle_test_set_memstick_unlistable(const char *name) { s_test_unlistable = name; }
+static int io_virtual_ms_unlistable(const char *dir) {
+    const size_t n = strlen(dir), tail = s_test_unlistable ? strlen(s_test_unlistable) : 0u;
+    return tail > 0u && n >= tail && !strcmp(dir + n - tail, s_test_unlistable);
+}
+#else
+static int io_virtual_ms_unlistable(const char *dir) { (void)dir; return 0; }
 #endif
 #ifdef _WIN32
 /* The size of the file `name` in `dir` as the file itself has it. The size a directory listing
@@ -1637,6 +1665,7 @@ static void io_virtual_ms_open_file_size(const char *dir, const wchar_t *name, u
 
 static int io_virtual_ms_walk(const char *dir, uint64_t *clusters) {
     wchar_t *wide = NULL, *pattern = NULL;
+    if (io_virtual_ms_unlistable(dir)) return 0;
     if (!sr_wide_path_alloc(dir, &wide) || !sr_wide_join_alloc(wide, L"*", &pattern)) {
         free(wide);
         free(pattern);
@@ -1660,9 +1689,10 @@ static int io_virtual_ms_walk(const char *dir, uint64_t *clusters) {
         if (child.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
             char *name = NULL, *sub = NULL;
             if (!sr_wide_to_utf8_alloc(child.cFileName, &name) ||
-                !(sub = sr_utf8_join_alloc(dir, name, SR_HOST_PATH_SEP)) ||
-                (!io_virtual_ms_walk(sub, clusters) && !nk_platform_path_missing(sub)))
+                !(sub = sr_utf8_join_alloc(dir, name, SR_HOST_PATH_SEP)))
                 ok = 0;
+            else if (!io_virtual_ms_walk(sub, clusters) && !nk_platform_path_missing(sub))
+                io_virtual_ms_skipped(sub);
             free(name);
             free(sub);
         } else {
@@ -1677,7 +1707,7 @@ static int io_virtual_ms_walk(const char *dir, uint64_t *clusters) {
 }
 #else
 static int io_virtual_ms_walk(const char *dir, uint64_t *clusters) {
-    DIR *d = opendir(dir);
+    DIR *d = io_virtual_ms_unlistable(dir) ? NULL : opendir(dir);
     if (!d) return 0;
     const uint64_t cluster_bytes = (uint64_t)IO_VIRTUAL_MS_SECTOR_BYTES *
                                    IO_VIRTUAL_MS_SECTORS_PER_CLUSTER;
@@ -1696,7 +1726,8 @@ static int io_virtual_ms_walk(const char *dir, uint64_t *clusters) {
         if (!child || lstat(child, &st) != 0) {
             if (!child || errno != ENOENT) ok = 0;
         } else if (S_ISDIR(st.st_mode)) {
-            if (!io_virtual_ms_walk(child, clusters) && !nk_platform_path_missing(child)) ok = 0;
+            if (!io_virtual_ms_walk(child, clusters) && !nk_platform_path_missing(child))
+                io_virtual_ms_skipped(child);
         } else if (S_ISREG(st.st_mode)) {
             *clusters += ((uint64_t)st.st_size + cluster_bytes - 1u) / cluster_bytes;
         }

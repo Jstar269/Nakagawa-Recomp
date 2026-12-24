@@ -382,8 +382,11 @@ the diff: every changed entry should belong to a dependency the change moved. Ne
 The app's native libraries build two upstream projects from source, at fixed commits
 (`android/app/deps.cmake`). `libSDL3.so` is SDL3; `libSDL3_ttf.so` is SDL3_ttf with four
 libraries it vendors as Git submodules, all compiled in (`SDLTTF_VENDORED`, with HarfBuzz and
-plutosvg on). The APK carries the licence texts of SDL3_ttf and the four
-(`assets/licenses/`); SDL3's zlib licence asks for no notice in a binary.
+plutosvg on). The APK carries the licence texts of SDL3_ttf and the four, and of the yuv2rgb code
+inside `libSDL3.so` (`assets/licenses/`); SDL3's own zlib licence asks for no notice in a binary.
+The texts of the components inside `libmain.so`, such as libchdr, Zstandard, miniz, rcheevos and
+FFmpeg's ATRAC decoder, are in `assets/licenses/THIRD_PARTY_NOTICES/`, which the build generates with
+`tools/package_notices.py`, as the Windows packages do.
 
 | Source | Folder under `nk.depsDir` | Repository | Commit | Version | Licence |
 | --- | --- | --- | --- | --- | --- |
