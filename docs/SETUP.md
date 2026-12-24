@@ -1540,8 +1540,8 @@ To verify that system fonts are in place:
 
 ## 3. Build
 
-**Quick start.** A checkout of `main` is the development version. To build the released version, check out the
-`v0.1.0` tag, whose player calls itself `0.1.0`.
+**Quick start.** A checkout of `main` is the development version, whose player calls itself `0.1.1-dev`. To build
+the released version, check out the `v0.1.0` tag, whose player calls itself `0.1.0`.
 
 1. Get the source and build the player from its folder:
    `git clone https://github.com/Jstar269/Nakagawa-Recomp.git`, then `cd Nakagawa-Recomp`, then
