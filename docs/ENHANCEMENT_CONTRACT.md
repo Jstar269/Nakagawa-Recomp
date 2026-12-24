@@ -2401,7 +2401,8 @@ window's keys turn it on, and it never runs in an Authentic run.
   forward runs no faster than the display's refresh allows: about 1x on a 60 Hz display. Under the default PSP
   timing, presents beyond the scanout rate are dropped and the guest never waits on them.
 - **Never.** It is off in an Authentic run, under the deterministic clock (`SR_DETERMINISTIC_CLOCK`, and with it
-  recordings and replays), on the turbo clock (`SR_NOVBPACE=1`) and during the pause. Until it first starts, the paced
+  recordings and replays), on the turbo clock (`SR_NOVBPACE=1`), during the pause and in an online room
+  (`ace_online_room` in `src/rt/ace.h`, [#5841](https://github.com/Jstar269/nakagawa-recomp/issues/5841)). Until it first starts, the paced
   clock is the host clock exactly. Each start and stop prints one `FAST_FORWARD: on` or `FAST_FORWARD: off` line.
 - **Tests.** `sched-selftest` pins the rate, the continuity, the VBLANK wait, the pause, and the refusals in an
   Authentic run, on the turbo clock and by the gate's deterministic term (a deterministic run has no paced clock, so
@@ -4042,7 +4043,7 @@ The `load` Ace part of section 9.8, for a title that paces a loading screen with
   The site's delay slot runs as stock. Generated code then asks `nk_ace_load_skip_wait()` (`src/rt/hle_display.c`). It
   skips the call only where the stock call would block: waits are permitted (interrupts and thread dispatch are
   enabled), the run's line carries `load=fast` (`nk_ace_load_fast()`, `src/rt/ace.c`, which counts the skip), and
-  the pacing guard (below) has not fired. Then the call is not made. The thread instead blocks for 1 µs, the shortest delay wait the scheduler has (that of
+  the pacing guard (below) has not fired; in an online room no wait is skipped. Then the call is not made. The thread instead blocks for 1 µs, the shortest delay wait the scheduler has (that of
   `sceKernelDelayThread(1)`); for that moment it is visibly in a delay wait, not a display wait. Ready threads of any
   priority, lower ones included, can then run as they would during the stock wait, and the waiter resumes at its
   next scheduling point instead of the next VBLANK. The decision its block causes always runs another ready thread

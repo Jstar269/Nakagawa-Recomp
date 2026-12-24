@@ -1915,6 +1915,9 @@ notes it, and the `_L` lines after it stay with the cheat before it.
 be hidden. It is drawn on the window only, not into captures, recordings or the game's own frame.
 The run's log says what the file held and names every refusal on lines that start `CHEATS:`.
 
+**Not online.** A game whose cheats have been applied does not connect in Online play or Local play until you turn
+cheats off and start it again. A message in the game says so.
+
 **When they apply.** The cheats that are on are applied once per VBLANK, 59.94 times a second,
 after that VBLANK's interrupt handlers and its pad sample. A button condition reads that sample,
 which is the one the game reads next. The one exception is an Ace run with late pad sampling
@@ -2263,7 +2266,9 @@ that random ID. The advanced **Port offset** (default `10000`, the value PPSSPP 
 game's ports on the relay; players who want to play together need the same value. Turning Online
 play off ends every connection of a running game within a moment (the lobby and each of the
 game's data streams, even after the lobby was lost), and the game opens no new one until it is
-started again. Custom server entries stay local in `settings.json`. When Online play and Local play are
+started again. A game with 60 FPS game logic or cheats on does not connect, in Online play or Local play: online,
+everyone plays the original game ([`ONLINE_FEATURES.md`](ONLINE_FEATURES.md#online-play)). The check runs on your
+own device, so it cannot stop a person who changes the program. Custom server entries stay local in `settings.json`. When Online play and Local play are
 both off, no host socket opens and strictly-online ad hoc imports stay fail-closed.
 
 The card, the turn-off and the masking of inherited values are the player's. It always sets

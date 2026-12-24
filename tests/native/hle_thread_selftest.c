@@ -82702,6 +82702,167 @@ static void test_cheats_refused_for_the_whole_run(void) {
     cheats_end(path);
 }
 
+/* Online, everyone plays the original game (#5841): a run with 60 FPS game logic or with cheats that
+ * have been applied connects to nothing, in Online play and as Local play's host, and the player
+ * reads why once per try; a stock run joins as before, and nothing can switch cheats on or fast
+ * forward the game while it is in the room.
+ * MUTANT: adhoc_stock_only_refusal returns NULL -- the refused runs connect or open the listeners.
+ * MUTANT: adhoc_stock_only_try always shows the message -- the polls of one try each show it.
+ * MUTANT: sr_cheats_set_hardcore asks nothing -- the cheats apply in the session.
+ * MUTANT: adhocctl_start calls no ace_online_room -- fast forward works in the room. */
+#define STOCK_ONLY_HEAD "Can't play online"
+#define STOCK_ONLY_TEXT \
+    "Turn off 60 FPS and cheats for this game first. Online, everyone plays the original game."
+static struct {
+    int hold_cheats;    /* cheats held back by the hardcore seam: try to let them loose in the room */
+    int done, connected, in_room_ff, left_room_ff, in_room_cheats;
+    unsigned first_try, polls, second_try, after_switch;
+    uint32_t init, create, scan, connect, pdp, late;
+} s_stock_only;
+
+static void stock_only_main_fn(CpuState *cpu) {
+    const char product[9] = {'T', 'E', 'S', 'T', '0', '0', '0', '0', '1'};
+    SrCheatsStatus status;
+    for (uint32_t i = 0u; i < 4u; i++) MEM_W8(ADH_ID + i, 0u);
+    for (uint32_t i = 0u; i < 9u; i++) MEM_W8(ADH_ID + 4u + i, (uint8_t)product[i]);
+    (void)net_call(ADH_NID_NET_INIT, 0x20000u, 0x20u, 0x1000u, 0x20u, 0x1000u);
+    (void)adh(0x0c622081u /* sceWlanGetEtherAddr */, ADH_P2_SELF_MAC, 0u, 0u);
+    (void)adh(0xe1d621d7u /* sceNetAdhocInit */, 0u, 0u, 0u);
+    s_stock_only.init = adh_init(0x2000u, 0x30u, ADH_ID);
+    (void)adh(ADH_NID_ADD_HANDLER, ADH_HANDLER, 0u, 0u);
+    s_stock_only.create = adh(ADH_NID_CREATE, adh_name(0, "STOCKGRP"), 0u, 0u);
+    s_stock_only.first_try = s_test_toasts;
+    if (s_stock_only.create == 0u) {
+        adh_p2_wait_state(cpu, 1u, 1u);
+        s_stock_only.connected = adh_state() == 1u;
+        ace_ff_hold(1);
+        s_stock_only.in_room_ff = ace_ff_requested();
+        if (s_stock_only.hold_cheats) sr_cheats_set_hardcore(0);
+        s_stock_only.after_switch = s_test_toasts;
+        sr_cheats_status(&status);
+        s_stock_only.in_room_cheats = status.applying;
+        (void)adh(ADH_NID_DISCONNECT, 0u, 0u, 0u);
+        s_stock_only.left_room_ff = ace_ff_requested();
+        ace_ff_hold(0);
+        adh_p2_wait_state(cpu, 0u, 2u);
+    } else {
+        /* The same try goes on asking every 5 s, then the player tries again after 20 s. */
+        cpu->r[4] = 5000000u;
+        (void)sr_syscall(cpu, NID_SCE_KERNEL_DELAY_THREAD);
+        s_stock_only.scan = adh(ADH_NID_SCAN, 0u, 0u, 0u);
+        cpu->r[4] = 7000000u;
+        (void)sr_syscall(cpu, NID_SCE_KERNEL_DELAY_THREAD);
+        s_stock_only.connect = adh(ADH_NID_CONNECT, adh_name(0, "STOCKGRP"), 0u, 0u);
+        s_stock_only.polls = s_test_toasts;
+        s_stock_only.pdp = adh_call5(0x6f92741bu /* sceNetAdhocPdpCreate */, ADH_P2_SELF_MAC, 0x1234u, 0x400u,
+                                     0u, 0u);
+        cpu->r[4] = 20000000u;
+        (void)sr_syscall(cpu, NID_SCE_KERNEL_DELAY_THREAD);
+        s_stock_only.late = adh(ADH_NID_CREATE, adh_name(0, "STOCKGRP"), 0u, 0u);
+        s_stock_only.second_try = s_test_toasts;
+    }
+    (void)adh(0xa62c6f57u /* sceNetAdhocTerm */, 0u, 0u, 0u);
+    (void)adh(ADH_NID_TERM, 0u, 0u, 0u);
+    (void)net_call(ADH_NID_NET_TERM, 0u, 0u, 0u, 0u, 0u);
+    s_stock_only.done = 1;
+}
+
+/* One run against `server`, hosting when `host` is given. */
+static void stock_only_run(const char *server, const char *host) {
+    const int hold = s_stock_only.hold_cheats;
+    memset(&s_stock_only, 0, sizeof(s_stock_only));
+    s_stock_only.hold_cheats = hold;
+    s_test_toasts = 0u;
+    s_test_toast_head[0] = s_test_toast_text[0] = '\0';
+    const uint32_t loaded_end = adh_fixture_begin();
+    hle_test_setenv("SR_ADHOC_ENABLED", "1");
+    hle_test_setenv("SR_ADHOC_SERVER", server);
+    hle_test_setenv("SR_LOCAL_PLAY_HOST", host);
+    adh_run(ADH_P2_MAIN, stock_only_main_fn);
+    hle_net_reset();
+    hle_test_setenv("SR_ADHOC_ENABLED", NULL);
+    hle_test_setenv("SR_ADHOC_SERVER", NULL);
+    hle_test_setenv("SR_LOCAL_PLAY_HOST", NULL);
+    adh_fixture_end(loaded_end);
+}
+
+static void stock_only_expect_refused(const char *what, adh_p2_sock_t watch, const char *server) {
+    static const char *const hosts[] = { NULL, "127.0.0.1/8" };
+    char msg[256];
+    for (size_t i = 0u; i < 2u; i++) {
+        const char *kind = i ? "Local play's host" : "Online play";
+        const unsigned attempts = nk_relay_client_socket_attempts_for_test();
+        const unsigned opened = nk_lan_host_listeners_opened();
+        stock_only_run(server, hosts[i]);
+        snprintf(msg, sizeof(msg), "stock only: %s, %s: no socket, no listener and no connection", kind, what);
+        expect(s_stock_only.done && nk_relay_client_socket_attempts_for_test() == attempts &&
+               nk_lan_host_listeners_opened() == opened && !lp_inbound(watch), msg);
+        snprintf(msg, sizeof(msg), "stock only: %s, %s: the game gets a lost lobby's answers (init 0x%08x create "
+                 "0x%08x scan 0x%08x connect 0x%08x pdp 0x%08x late 0x%08x)", kind, what, s_stock_only.init,
+                 s_stock_only.create, s_stock_only.scan, s_stock_only.connect, s_stock_only.pdp, s_stock_only.late);
+        expect(s_stock_only.init == 0u && s_stock_only.create == 0x80410b09u &&
+               s_stock_only.scan == 0x80410b09u && s_stock_only.connect == 0x80410b09u &&
+               (int32_t)s_stock_only.pdp < 0 && s_stock_only.late == 0x80410b09u, msg);
+        snprintf(msg, sizeof(msg), "stock only: %s, %s: the player reads why once per try (%u, %u, %u)", kind, what,
+                 s_stock_only.first_try, s_stock_only.polls, s_stock_only.second_try);
+        expect(s_stock_only.first_try == 1u && s_stock_only.polls == 1u && s_stock_only.second_try == 2u &&
+               strcmp(s_test_toast_head, STOCK_ONLY_HEAD) == 0 && strcmp(s_test_toast_text, STOCK_ONLY_TEXT) == 0,
+               msg);
+    }
+}
+
+static void test_online_play_is_stock_only(void) {
+#ifdef _WIN32
+    WSADATA wsa;
+    expect(WSAStartup(MAKEWORD(2, 2), &wsa) == 0, "stock only: WSAStartup");
+#endif
+    char path[MAX_PATH], spec[64];
+    uint16_t lobby = 0u, data = 0u;
+    SrCheatsStatus status;
+    adh_p2_sock_t watch = lp_listen(&lobby), spare = lp_listen(&data);
+    reset_fixture();
+    expect(watch != ADH_P2_BAD_SOCK && spare != ADH_P2_BAD_SOCK &&
+           cheats_file_write(path, sizeof(path), "stock_only", "_C1 Write\n_L 0x00000100 0x000000AB\n"),
+           "stock only: the test's listeners and cheat file are ready");
+    if (watch == ADH_P2_BAD_SOCK || spare == ADH_P2_BAD_SOCK) return;
+    snprintf(spec, sizeof(spec), "127.0.0.1:%u,%u", (unsigned)lobby, (unsigned)data);
+
+    g_timing_package_on = 1;
+    stock_only_expect_refused("60 FPS game logic on", watch, spec);
+    g_timing_package_on = 0;
+    cheats_start("1", path);
+    stock_only_expect_refused("cheats on", watch, spec);
+    /* Stopped cheats leave what they wrote: such a run stays offline. */
+    cheats_start("1", path);
+    cheats_tick(1);
+    sr_cheats_set_hardcore(1);
+    stock_only_expect_refused("cheats applied, then stopped", watch, spec);
+    adh_p2_close_listener(watch);
+    adh_p2_close_listener(spare);
+
+    /* A stock run hosts and joins as before. Its cheats were held back from the start and nothing
+     * was written, and they can't be let loose in the session. */
+    cheats_start("1", path);
+    sr_cheats_set_hardcore(1);
+    s_stock_only.hold_cheats = 1;
+    stock_only_run(spec, "127.0.0.1/8");
+    expect(s_stock_only.done && s_stock_only.connected && s_stock_only.first_try == 0u,
+           "stock only: a stock run joins the room it hosts, and no message shows");
+    expect(!s_stock_only.in_room_ff && s_stock_only.left_room_ff,
+           "stock only: fast forward's keys do nothing in the room and work again after it");
+    expect(!s_stock_only.in_room_cheats && s_stock_only.after_switch == 1u &&
+           strcmp(s_test_toast_head, STOCK_ONLY_HEAD) == 0 && strcmp(s_test_toast_text, STOCK_ONLY_TEXT) == 0,
+           "stock only: cheats can't be switched on in the session, with the same message");
+    sr_cheats_set_hardcore(0);
+    sr_cheats_status(&status);
+    expect(status.applying && s_test_toasts == 1u, "stock only: after the session the switch works again");
+    s_stock_only.hold_cheats = 0;
+    cheats_end(path);
+#ifdef _WIN32
+    WSACleanup();
+#endif
+}
+
 /* AGENTS.md section 7: the meaning of the code forms is PPSSPP's, not measured on a PSP, and a
  * run that uses it says so once, at first use. For cheats that is the first VBLANK that applies
  * them: not the start, not a VBLANK that applies nothing, and no later VBLANK. */
@@ -84691,6 +84852,7 @@ static int hle_selftest_main(int argc, char **argv) {
         test_adhoc_audit_20261117_u02_scan();
         test_adhoc_online_real_tcp_loopback_e2e();
         test_local_play_host_lifecycle();
+        test_online_play_is_stock_only();
         test_adhoc_d2_d12_regressions();
         test_adhoc_d1_lifetime_across_term();
         test_adhoc_d4_ptp_open_connect_regression();
@@ -85463,6 +85625,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_cheats_every_code_type_at_vblank();
     test_cheats_refuse_code_writes_and_bad_lines_by_name();
     test_cheats_refused_for_the_whole_run();
+    test_online_play_is_stock_only();
     test_cheats_say_their_origin_once_at_first_use();
     test_cheats_on_an_image_below_psp_memory();
     test_cheats_refused_for_an_image_moved_in_psp_memory();

@@ -8319,6 +8319,14 @@ static void test_fast_forward_paces_the_guest_clock(void) {
     vblank_pace();
     expect(sched_fast_forward_on() && sched_fast_forward_epoch() == 2u,
            "fast forward: the toggle starts it again");
+    /* In an online room the game runs at a PSP's speed (#5841). */
+    ace_online_room(1);
+    vblank_pace();
+    expect(!sched_fast_forward_on(), "fast forward: joining an online room stops it");
+    ace_online_room(0);
+    vblank_pace();
+    expect(sched_fast_forward_on() && sched_fast_forward_epoch() == 3u,
+           "fast forward: the toggle that was on works again after the room");
     ace_ff_toggle();
     vblank_pace();
     expect(!sched_fast_forward_on(), "fast forward: the toggle stops it");

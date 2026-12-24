@@ -2656,6 +2656,10 @@ int      gui_dialog_host(void);
  * a run that cannot show it (hidden, headless, the GDI or offscreen presenter, no UI) says so in
  * one TOAST: line per message. Four messages wait at most; a fifth passes over the oldest. */
 void     gui_toast(const char *head, const char *text);
+/* 1 while this game's ad hoc session is connected to Online play or Local play: `what`, something
+ * that would change the game, must not be switched on then (#5841). The refusal is logged by that
+ * name and the player is told. 0, with nothing said, otherwise (hle_network.c). */
+int      sr_net_refuses_during_session(const char *what);
 uint32_t gui_buttons(void);
 uint32_t gui_consume_button_pulses(void);          /* after one PSP VBLANK sample: the pulses it cleared */
 uint64_t gui_input_poll_ns(void);                  /* host clock of the last input poll (ace.h) */
@@ -2917,9 +2921,10 @@ int sched_clock_deterministic(void);
 /* Fast forward (docs/ENHANCEMENT_CONTRACT.md section 10.15). While the game window's keys ask
  * for it (ace_ff_requested(), ace.h) in an Enhanced or Ace run on the paced clock, guest time,
  * VBLANKs and timed waits run SCHED_FAST_FORWARD_SPEED times as fast as the host clock, and the
- * host audio device is given no audio. It is off during the pause, and it never runs in an
- * Authentic run or under the deterministic or turbo clocks: there the keys change nothing and
- * pacing is as before. The scheduler applies a change at its next VBLANK. */
+ * host audio device is given no audio. It is off during the pause and in an online room
+ * (ace_online_room, ace.h), and it never runs in an Authentic run or under the deterministic or
+ * turbo clocks: there the keys change nothing and pacing is as before. The scheduler applies a
+ * change at its next VBLANK. */
 #define SCHED_FAST_FORWARD_SPEED 3u
 /* 1 while guest time runs fast. */
 int sched_fast_forward_on(void);

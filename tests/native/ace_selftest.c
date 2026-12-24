@@ -1205,6 +1205,9 @@ static void cell_switch(void) {
           "load feature words: '%s'", words);
     CHECK(load_fast() == 1 && load_fast() == 1 && load_fast() == 1 &&
           ace_load_waits_skipped() == 3, "each call skips one wait and is counted");
+    ace_online_room(1);
+    CHECK(load_fast() == 0 && ace_load_waits_skipped() == 3u, "in an online room every load wait runs (#5841)");
+    ace_online_room(0);
     CHECK(ace_report_json(json, sizeof(json)) > 0 && strstr(json, "\"load\": true") != NULL &&
           strstr(json, "\"load_waits_skipped\": 3") != NULL, "the report counts skipped waits:\n%s", json);
     ace_finish();   /* reached: confirmed, stays on */

@@ -445,6 +445,15 @@ default 10000).
   ends every connection of a running game within a moment, the lobby and each data stream, even after the lobby
   was lost (the launcher leaves a marker file the runtime checks while it pumps the lobby and the game's sockets and
   before it opens a socket); the game opens none again in that run. Turning it on takes effect at the next launch.
+- **Only the original game goes online** ([#5841](https://github.com/Jstar269/nakagawa-recomp/issues/5841)).
+  With 60 FPS game logic on, or with cheats that have been applied in this run, a game does not connect, in Online
+  play or [Local play](#local-play), and a device that hosts opens no room. The game gets the answers of a lobby
+  that is gone, and a message over it says why: "Can't play online. Turn off 60 FPS and cheats for this game first.
+  Online, everyone plays the original game." It shows once per try. Cheats cannot be switched on during an online
+  session, and 60 FPS game logic is chosen only when a game starts. In a room, fast forward's keys and Ace's
+  shorter loads do nothing. Playing alone is as before, with Online play turned on too, and picture settings
+  (resolution, widescreen, textures, smooth motion, VSync) are not affected. The check runs on the player's own
+  device, so a person who changes the program can still cheat, and players on other programs are not checked.
 - **Two connections, both unencrypted.** The protocol is plain TCP. It has no encryption and no sign-in.
   - **Lobby** (port 27312): log in, find groups, join one, and learn who is in it.
   - **Data relay** (port 27313): one connection per ad hoc socket, carrying the game's own packets.
