@@ -263,13 +263,41 @@ static inline int ge_vtx_finite(const GeVtx *v) {
     return isfinite(v->x) && isfinite(v->y) && isfinite(v->z) && isfinite(v->rw);
 }
 
-/* A sprite corner on the 28.4 grid, rounded as raster_tri rounds a triangle's vertices. */
-static inline float ge_sprite_snap(float v) { return floorf(v * 16.0f + 0.375f) * (1.0f / 16.0f); }
+/* ---- Where the corner of a triangle or sprite goes on the grid of sixteenths of a pixel (#5832) ----
+ * Measured on a PSP-3000 (PSP-GE-FAMILY-003; the record arrives with #5718): 48 cells of left, top, right
+ * and bottom edges, triangles and sprites, through mode and transform mode with w 1, viewport centres 1000,
+ * 2048 and 3000 and a negative scale.
+ *   - Through mode: a corner is rounded down to a sixteenth (ge_corner_snap).
+ *   - Transform mode: line_end_grid, once for x and once for y.
+ *   - A pixel is lit when its centre is not before the left or top edge and lies before the right or bottom
+ *     one, except that the left edge of a sprite still lights a pixel whose centre it is one sixteenth past
+ *     (ge_sprite_columns).
+ * Not measured: a corner with a w other than 1. It keeps floor(16 x + 0.375), taken from PPSSPP, and such a
+ * sprite keeps its whole-pixel corners. Both renderers, psp_tnl.vert and motion_tap.c follow this. */
+
+/* `from_centre`, the position times the viewport's scale, is added to the viewport's centre with 16
+ * significant bits, which cuts it off (towards the centre) at the last bit of the larger of the two, and the
+ * sum is rounded down to a sixteenth. With a centre from 2048 to 4095 that bit is a sixteenth itself. */
+static inline float line_end_grid(float from_centre, float centre) {
+    const float larger = fmaxf(fabsf(from_centre), fabsf(centre));
+    int e = 0;
+    (void)frexpf(larger, &e);                       /* larger is in [2^(e-1), 2^e) */
+    const float bit = ldexpf(1.0f, e - 16);
+    return floorf((truncf(from_centre / bit) * bit + centre) * 16.0f) / 16.0f;
+}
+
+/* A corner's screen position, in whole sixteenths and in pixels. `rw` is the vertex's 1/w: through mode has
+ * 1, and a transform-mode corner with 1 is on the grid already (line_end_grid). */
+static inline float ge_corner16(float v, float rw) { return floorf(v * 16.0f + (rw == 1.0f ? 0.0f : 0.375f)); }
+static inline float ge_corner_snap(float v, float rw) { return ge_corner16(v, rw) * (1.0f / 16.0f); }
+
+/* A through-mode sprite's corner. */
+static inline float ge_sprite_snap(float v) { return ge_corner_snap(v, 1.0f); }
 
 /* One axis of a through-mode sprite, shared by the software rasterizer (ge.c fill_sprite) and the
  * Vulkan one (gpu_sdl3vk/ge_gpu.c hook_sprite) so the two paths cover and sample the same pixels
- * (#1300). The corners `a` and `b` (either order) are snapped to the 28.4 grid as raster_tri snaps
- * a triangle's vertices. A pixel k is covered when its centre lies in [lo, hi): a centre on the
+ * (#1300). The corners `a` and `b` (either order) are rounded down to the 28.4 grid as raster_tri
+ * rounds a triangle's. A pixel k is covered when its centre lies in [lo, hi): a centre on the
  * first edge is covered and one on the last is not, the top-left rule raster_tri applies. The
  * texture coordinate runs linearly from the low corner's (`ca` or `cb`) to the high corner's, and
  * the pixel samples it at its centre (PSP-GE-SAMPLE-001), so a corner off the pixel grid moves both
@@ -278,16 +306,19 @@ static inline float ge_sprite_snap(float v) { return floorf(v * 16.0f + 0.375f) 
  * a whole pixel keeps its own coordinate exactly, so a sprite with integer corners draws as it did
  * when the corners were truncated.
  *
- * Evidence: PSP-GE-SAMPLE-001 measured integer rectangles only (a sprite and a triangle pair over
- * the same rectangle gave the same pixels). The sub-pixel case is not PSP-measured; it treats a
- * sprite as that triangle pair, and the reference it matches is PPSSPP's software renderer
- * (v1.20.4-3761-gda92d72d81) on Hot Shots Tennis's dialog text, reference evidence only. */
+ * Evidence: which pixels are covered is PSP-GE-FAMILY-003's. Where an off-grid corner moves the texel
+ * each one samples is not PSP-measured (PSP-GE-SAMPLE-001 has integer rectangles only: a sprite and a
+ * triangle pair over the same rectangle gave the same pixels); it treats a sprite as that triangle
+ * pair, and the reference it matches is PPSSPP's software renderer (v1.20.4-3761-gda92d72d81) on Hot
+ * Shots Tennis's dialog text, reference evidence only.
+ *
+ * This is the rule of a sprite's rows; its columns are ge_sprite_columns's. */
 static inline void ge_sprite_axis(float a, float b, float ca, float cb,
                                   int *first, int *end, float *c_first, float *c_end) {
     const float lo = a <= b ? a : b, hi = a <= b ? b : a;
     const float clo = a <= b ? ca : cb, chi = a <= b ? cb : ca;
-    const long long lo16 = (long long)floorf(lo * 16.0f + 0.375f);
-    const long long hi16 = (long long)floorf(hi * 16.0f + 0.375f);
+    const long long lo16 = (long long)ge_corner16(lo, 1.0f);
+    const long long hi16 = (long long)ge_corner16(hi, 1.0f);
     /* ceil(e - 0.5) in sixteenths: the first pixel whose centre is at or past edge e */
     const long long f = (lo16 + 7) >= 0 ? (lo16 + 7) / 16 : -((-(lo16 + 7) + 15) / 16);
     const long long e = (hi16 + 7) >= 0 ? (hi16 + 7) / 16 : -((-(hi16 + 7) + 15) / 16);
@@ -298,6 +329,21 @@ static inline void ge_sprite_axis(float a, float b, float ca, float cb,
     *c_first = (float)*first == slo ? clo : clo + ((float)*first - slo) * slope;
     *c_end = (float)*end == shi ? chi : clo + ((float)*end - slo) * slope;
 }
+
+/* ge_sprite_axis for a sprite's columns: a left edge one sixteenth past a pixel's centre still lights
+ * that pixel. Which texel a PSP shows in that extra column is not measured; here it is the one the same
+ * line gives at the pixel's centre, a sixteenth of a pixel before the corner's own. */
+static inline void ge_sprite_columns(float a, float b, float ca, float cb,
+                                     int *first, int *end, float *c_first, float *c_end) {
+    ge_sprite_axis(a, b, ca, cb, first, end, c_first, c_end);
+    const float lo16 = ge_corner16(a <= b ? a : b, 1.0f), hi16 = ge_corner16(a <= b ? b : a, 1.0f);
+    if (hi16 <= lo16 || lo16 != (float)*first * 16.0f - 7.0f) return;
+    *first -= 1;
+    *c_first -= (a <= b ? cb - ca : ca - cb) * 16.0f / (hi16 - lo16);
+}
+
+/* Is a transform-mode sprite's place on the grid measured (w 1 at both corners)? */
+static inline int ge_sprite_on_grid(const GeVtx *p0, const GeVtx *p1) { return p0->rw == 1.0f && p1->rw == 1.0f; }
 
 /* ---- Which pixels a line segment draws (#3340) ----
  * A segment draws pixel (x, y) exactly when it leaves the pixel's diamond

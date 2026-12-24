@@ -1,6 +1,6 @@
 {
   "compiler": {
-    "name": "glslc.exe",
+    "name": "glslc",
     "options": [
       "--target-env=vulkan1.1"
     ],
@@ -41,11 +41,11 @@
     },
     {
       "embedded": "psp_tnl_vert.inc",
-      "embedded_sha256": "400bf51cb15cc92cbc063cd7af8f09599d5f9f45403f4d5f84f7a729ca4a13c3",
+      "embedded_sha256": "e53bd40d10311dade4c80c97b5cd7fdf02c720990da6808f688d4adbf4192911",
       "source": "shaders/psp_tnl.vert",
-      "source_sha256": "fd36683226295712d127f660d640f5600bea4067e638583ff73d1e9e3b000120",
-      "spirv_bytes": 74668,
-      "spirv_sha256": "af506d243c856101869fbab71d80854b81fb1b9a21d767bdcd86b5a4c8d92d7e",
+      "source_sha256": "464914c842f192bd526873dd4a73bea27c7e8f5a0338dd21a42229fad489c727",
+      "spirv_bytes": 76900,
+      "spirv_sha256": "b9f8ef62114f442704c41c7fefbee88d90cf4f8626258b719a498d4a957178f3",
       "stage": "vert"
     },
     {

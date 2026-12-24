@@ -1661,7 +1661,12 @@ static void build_wide_list(int flags) {
     W(0x12, transform);
     if (flags & WF_CAPTURE) {
         /* Corners off the 1/16 grid (guest x about -50.3, 39.6, 520.4 and -10.3), so the
-         * 28.4 snap before the wing shift is visible in what the wing hook receives. */
+         * 28.4 snap before the wing shift is visible in what the wing hook receives. With w 1 the
+         * projection puts them on that grid (#5832), so w is 2 here. */
+        float half[16];
+        for (int i = 0; i < 16; i++) half[i] = 2.0f * ident44[i];
+        half[10] = 1.0f;
+        wide_matrix(0x3E, half, 16);
         at = s_wide_vc;
         wide_vtx(WIDE_QUAD, -1.2095833f, 0.5f); wide_vtx(WIDE_QUAD, -0.835f, 0.5f);
         wide_vtx(WIDE_QUAD, -1.2095833f, -0.5f);
@@ -1740,7 +1745,7 @@ static size_t wide_check_canvas(const char *name, int wing, int flags, const uin
     const uint32_t d = (uint32_t)wing;
     if (!(flags & WF_FADE)) {
         static const struct { int gx, y, shape; } spots[] = {
-            { -40, 10, 0 }, { -12, 45, 2 }, { -1, 60, 3 }, { 520, 215, 4 }, { 491, 250, 6 }, { 480, 263, 7 },
+            { -40, 10, 0 }, { -11, 45, 2 }, { -1, 60, 3 }, { 520, 215, 4 }, { 491, 250, 6 }, { 480, 263, 7 },
         };
         for (size_t i = 0; i < sizeof spots / sizeof spots[0]; i++) {
             const uint32_t x = (uint32_t)(spots[i].gx < 0 ? spots[i].gx + wing : spots[i].gx - 480 + wing);
@@ -1752,9 +1757,9 @@ static size_t wide_check_canvas(const char *name, int wing, int flags, const uin
                 bad++;
             }
         }
-        /* The sprite from -11.25 covers guest column -12, not -13 (floor, not truncation). */
-        if (d >= 13u && !((c[45u * GE_WIDE_CANVAS_W + d - 13u] ^ k_wide_shapes[2].c1) & 0x00FFFFFFu)) {
-            fprintf(stderr, "wide_fill: %s sprite reaches guest column -13\n", name);
+        /* The sprite from -11.25 covers guest column -11, not -12, whose centre lies before it. */
+        if (d >= 12u && !((c[45u * GE_WIDE_CANVAS_W + d - 12u] ^ k_wide_shapes[2].c1) & 0x00FFFFFFu)) {
+            fprintf(stderr, "wide_fill: %s sprite reaches guest column -12\n", name);
             bad++;
         }
     }
@@ -2266,6 +2271,202 @@ static void test_ge_raster_stride_bounds(void) {
     W(0xD3, 0u);
     rsb_end("raster_stride_depth_clear");
     rsb_check_depth("raster_stride_depth_clear", 256u, rsb_want_scissored_clear);
+}
+
+/* Where the corners of triangles and sprites go (#5832; the rule is in ge_shared.h). The 48 cells of the
+ * probe case ge-corner-grid, PSP-GE-FAMILY-003, with the count of pixels a PSP-3000 lit in each. A cell
+ * draws 16 rectangles in a 64x32 window. One edge of rectangle i lies (i - 8) / 64 of a pixel past a
+ * pixel's centre, the other three on whole pixels, so the count gives the first i whose pixel by that
+ * edge changes, and with it the whole picture. arg: bit 0 through mode, bit 1 sprites, bit 2 the top or
+ * bottom edge instead of the left or right one, bit 3 the far side of the viewport's centre (x 32, y 16),
+ * bit 4 a negative viewport scale, bits 5 and 6 the centre's x at 1000 or 3000 instead of 2048, bit 7 the
+ * right or bottom edge. */
+static const struct { uint8_t arg; uint16_t lit; } k_corner_cells[48] = {
+    {0u, 242u}, {8u, 248u}, {4u, 356u}, {12u, 368u}, {1u, 248u}, {9u, 248u}, {5u, 368u}, {13u, 368u},
+    {2u, 250u}, {10u, 256u}, {6u, 356u}, {14u, 368u}, {3u, 256u}, {11u, 256u}, {7u, 368u}, {15u, 368u},
+    {16u, 242u}, {24u, 248u}, {20u, 356u}, {28u, 368u}, {32u, 248u}, {40u, 248u}, {64u, 242u}, {72u, 248u},
+    {128u, 206u}, {136u, 200u}, {132u, 156u}, {140u, 144u}, {129u, 200u}, {137u, 200u}, {133u, 144u},
+    {141u, 144u}, {130u, 206u}, {138u, 200u}, {134u, 156u}, {142u, 144u}, {131u, 200u}, {139u, 200u},
+    {135u, 144u}, {143u, 144u}, {18u, 250u}, {26u, 256u}, {34u, 256u}, {42u, 256u}, {146u, 206u}, {154u, 200u},
+    {162u, 200u}, {170u, 200u},
+};
+#define CORNER_COLOR 0xff4080c0u
+
+/* The rectangle i of a cell, in pixels of the window. */
+static void corner_rect(uint32_t arg, uint32_t i, float r[4]) {
+    const int down = (arg & 4u) != 0u, high = (arg & 8u) != 0u, end = (arg & 128u) != 0u;
+    const float edge = (down ? high ? 20.5f : 4.5f : high ? 44.5f : 12.5f) + ((float)i - 8.0f) / 64.0f;
+    const float whole = end ? down ? high ? 18.0f : 2.0f : high ? 38.0f : 6.0f
+                            : down ? high ? 26.0f : 10.0f : high ? 52.0f : 20.0f;
+    const float from = down ? 4.0f * (float)i : 2.0f * (float)i, to = from + (down ? 4.0f : 2.0f);
+    r[0] = down ? from : end ? whole : edge;
+    r[1] = down ? end ? whole : edge : from;
+    r[2] = down ? to : end ? edge : whole;
+    r[3] = down ? end ? edge : whole : to;
+}
+
+/* Is pixel (x, y) of the window lit on a PSP? */
+static int corner_lit(uint32_t arg, uint32_t lit, uint32_t x, uint32_t y) {
+    const int down = (arg & 4u) != 0u, high = (arg & 8u) != 0u, end = (arg & 128u) != 0u;
+    const uint32_t i = down ? x / 4u : y / 2u, at = down ? y : x;
+    const uint32_t centre = down ? high ? 20u : 4u : high ? 44u : 12u;   /* the pixel by the edge */
+    const uint32_t deep = down ? end ? 2u : 5u : end ? 6u : 7u;          /* the pixels beside it */
+    const uint32_t wide = down ? 4u : 2u, n = lit / wide - 16u * deep;   /* rectangles that light it */
+    if (at == centre) return end ? i >= 16u - n : i < n;
+    return end ? at < centre && at + deep >= centre : at > centre && at <= centre + deep;
+}
+
+/* A mesh of 10 x 6 quads over x 20..460, y 16..256, its inner points moved by up to a third of a quad and
+ * each quad cut along either diagonal, wound either way. Vertex k of triangle t; form 0 through mode, 1
+ * transform mode with w 1, 2 with w 1 and 2 in the same triangles (the model z). */
+#define MESH_TRIS 120u
+#define MESH_FORMS 3
+static uint32_t mesh_hash(uint32_t seed, uint32_t i) {
+    uint32_t x = seed * 0x9e3779b9u + i * 0x85ebca6bu + 0x165667b1u;
+    x ^= x >> 15; x *= 0x2c1b3c6du; x ^= x >> 12; x *= 0x297a2d39u; x ^= x >> 15;
+    return x;
+}
+static void mesh_vertex(uint32_t seed, int form, uint32_t t, uint32_t k, float pos[3]) {
+    static const uint8_t cut[2][6] = { { 0, 1, 2, 2, 1, 3 }, { 0, 1, 3, 3, 2, 0 } };
+    const uint32_t quad = t / 2u, h = mesh_hash(seed, 1000u + quad);
+    if (((h >> (1u + t % 2u)) & 1u) != 0u) k = 2u - k;                  /* the other winding */
+    const uint32_t corner = cut[h & 1u][(t % 2u) * 3u + k];
+    const uint32_t gx = quad % 10u + (corner & 1u), gy = quad / 10u + (corner >> 1), g = gy * 11u + gx;
+    float x = 20.0f + 44.0f * (float)gx, y = 16.0f + 40.0f * (float)gy;
+    if (gx > 0u && gx < 10u) x += ((float)(mesh_hash(seed, 2u * g) & 0xffffu) / 32768.0f - 1.0f) * 14.6f;
+    if (gy > 0u && gy < 6u) y += ((float)(mesh_hash(seed, 2u * g + 1u) & 0xffffu) / 32768.0f - 1.0f) * 13.3f;
+    const float w = form == 2 && (mesh_hash(seed, 500u + g) & 1u) != 0u ? 2.0f : 1.0f;
+    pos[0] = form ? (x - 240.0f) / 240.0f * w : x;
+    pos[1] = form ? (136.0f - y) / 136.0f * w : y;
+    pos[2] = form ? w - 1.0f : 0.0f;
+}
+
+/* Transform mode over the rsb_begin target: identity world and view, a projection whose w is 1 plus the
+ * model z, and a viewport that puts pixel (0, 0) of the drawing at the target's first. */
+static void corner_viewport(float sx, float sy, float cx, float cy, float half_w, float half_h) {
+    static const float ident43[12] = { 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0 };
+    static const float proj[16] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1 };
+    wide_matrix(0x3A, ident43, 12);
+    wide_matrix(0x3C, ident43, 12);
+    wide_matrix(0x3E, proj, 16);
+    W(0x42, f24(sx)); W(0x43, f24(sy)); W(0x44, 0u);
+    W(0x45, f24(cx)); W(0x46, f24(cy)); W(0x47, f24(32768.0f));
+    W(0x4C, (uint32_t)((cx - half_w) * 16.0f));
+    W(0x4D, (uint32_t)((cy - half_h) * 16.0f));
+    W(0x12, (7u << 2) | (3u << 7));
+}
+
+static void test_ge_corner_cells(void) {
+    for (uint32_t c = 0; c < sizeof k_corner_cells / sizeof k_corner_cells[0]; c++) {
+        const uint32_t arg = k_corner_cells[c].arg;
+        const int through = (arg & 1u) != 0u, sprite = (arg & 2u) != 0u, down = (arg & 4u) != 0u;
+        const float neg = (arg & 16u) != 0u ? -1.0f : 1.0f;
+        memset(SR_HOST(RSB_FB), 0, 512u * 33u * 4u);
+        rsb_begin(512u, 512u, 479u);
+        if (!through)
+            corner_viewport(down ? 32.0f : 32.0f * neg, down ? 16.0f * neg : 16.0f,
+                            (arg & 32u) ? 1000.0f : (arg & 64u) ? 3000.0f : 2048.0f, 2048.0f, 32.0f, 16.0f);
+        const uint32_t at = s_wide_vc;
+        for (uint32_t i = 0; i < 16u; i++) {
+            float q[4];
+            corner_rect(arg, i, q);
+            for (uint32_t k = 0; k < 4u && !through; k++) {
+                q[k] = (k & 1u) ? (q[k] - 16.0f) / 16.0f : (q[k] - 32.0f) / 32.0f;
+                if ((int)(k & 1u) == down) q[k] *= neg;
+            }
+            static const uint8_t corner[8] = { 0, 1, 2, 2, 1, 3, 0, 3 };
+            for (uint32_t k = sprite ? 6u : 0u; k < (sprite ? 8u : 6u); k++)
+                rsb_vtx(CORNER_COLOR, q[(corner[k] & 1u) * 2u], q[(corner[k] >> 1) * 2u + 1u], 0.0f);
+        }
+        W(0x01, at & 0x00FFFFFFu);
+        W(0x04, sprite ? (6u << 16) | 32u : (3u << 16) | 96u);
+        rsb_end("corner_cells");
+        uint32_t lit = 0, bad = 0;
+        for (uint32_t i = 0; i < 512u * 33u; i++) {
+            const uint32_t x = i % 512u, y = i / 512u, on = (rsb_fb(i) & 0x00FFFFFFu) != 0u;
+            const int want = x < 64u && y < 32u && corner_lit(arg, k_corner_cells[c].lit, x, y);
+            lit += on;
+            bad += (int)on != want;
+        }
+        if (bad || lit != k_corner_cells[c].lit) {
+            fprintf(stderr, "corner_cells: cell %u (arg %u): %u pixels lit, %u on a PSP; %u differ\n", (unsigned)c,
+                    (unsigned)arg, (unsigned)lit, (unsigned)k_corner_cells[c].lit, (unsigned)bad);
+            expect(0, "corner_cells", "an edge lies where a PSP puts it");
+        }
+    }
+}
+
+/* Triangles that share an edge light each pixel along it once: every pixel of the mesh's rectangle is
+ * counted by adding 1 to it. */
+static void test_ge_corner_mesh(void) {
+    for (int form = 0; form < MESH_FORMS; form++)
+        for (uint32_t seed = 1; seed <= 12u; seed++) {
+            memset(SR_HOST(RSB_FB), 0, 512u * 272u * 4u);
+            rsb_begin(512u, 512u, 479u);
+            W(0x21, 1u);                             /* add: FIX white times source and destination */
+            W(0xDF, 0xAAu);
+            W(0xE0, 0xFFFFFFu);
+            W(0xE1, 0xFFFFFFu);
+            if (form) corner_viewport(240.0f, -136.0f, 2048.0f, 2048.0f, 240.0f, 136.0f);
+            const uint32_t at = s_wide_vc;
+            for (uint32_t t = 0; t < MESH_TRIS; t++)
+                for (uint32_t k = 0; k < 3u; k++) {
+                    float pos[3];
+                    mesh_vertex(seed, form, t, k, pos);
+                    rsb_vtx(0xff010101u, pos[0], pos[1], pos[2]);
+                }
+            W(0x01, at & 0x00FFFFFFu);
+            W(0x04, (3u << 16) | (3u * MESH_TRIS));
+            rsb_end("corner_mesh");
+            uint32_t gaps = 0, twice = 0, outside = 0;
+            for (uint32_t i = 0; i < 512u * 272u; i++) {
+                const uint32_t x = i % 512u, y = i / 512u, n = rsb_fb(i) & 0xFFu;
+                if (x < 20u || x >= 460u || y < 16u || y >= 256u) outside += n != 0u;
+                else if (n != 1u) { if (n) twice++; else gaps++; }
+            }
+            if (gaps || twice || outside) {
+                fprintf(stderr, "corner_mesh: form %d seed %u: %u pixels missing, %u drawn twice, %u outside\n", form,
+                        (unsigned)seed, (unsigned)gaps, (unsigned)twice, (unsigned)outside);
+                expect(0, "corner_mesh", "triangles that share an edge neither overlap nor leave a gap");
+            }
+        }
+}
+
+/* Rectangles on whole pixels keep their pixels: in through mode, and through the 480x272 orthographic
+ * projection games use, whose float arithmetic puts a corner a hair beside its pixel. */
+static void test_ge_corner_whole_pixels(void) {
+    static const float ident43[12] = { 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0 };
+    static const float ortho[16] = { 2.0f / 480.0f, 0, 0, 0, 0, -2.0f / 272.0f, 0, 0, 0, 0, 1, 0, -1, 1, 0, 1 };
+    static const int rects[][4] = { { 0, 0, 480, 272 }, { 1, 1, 479, 271 }, { 239, 135, 241, 137 }, { 7, 11, 300, 201 },
+                                    { 299, 60, 433, 61 }, { 100, 100, 101, 230 }, { 453, 253, 480, 272 } };
+    for (size_t c = 0; c < 4u * (sizeof rects / sizeof rects[0]); c++) {
+        const int *q = rects[c / 4u], transform = (c & 1u) != 0u, sprite = (c & 2u) != 0u;
+        memset(SR_HOST(RSB_FB), 0, 512u * 272u * 4u);
+        rsb_begin(512u, 512u, 479u);
+        if (transform) {
+            corner_viewport(240.0f, -136.0f, 2048.0f, 2048.0f, 240.0f, 136.0f);
+            wide_matrix(0x3A, ident43, 12);
+            wide_matrix(0x3E, ortho, 16);
+        }
+        const uint32_t at = s_wide_vc;
+        static const uint8_t corner[8] = { 0, 1, 2, 2, 1, 3, 0, 3 };
+        for (uint32_t k = sprite ? 6u : 0u; k < (sprite ? 8u : 6u); k++)
+            rsb_vtx(CORNER_COLOR, (float)q[(corner[k] & 1u) * 2u], (float)q[(corner[k] >> 1) * 2u + 1u], 0.0f);
+        W(0x01, at & 0x00FFFFFFu);
+        W(0x04, sprite ? (6u << 16) | 2u : (3u << 16) | 6u);
+        rsb_end("corner_whole_pixels");
+        uint32_t bad = 0;
+        for (int i = 0; i < 512 * 272; i++) {
+            const int x = i % 512, y = i / 512;
+            const uint32_t want = x >= q[0] && x < q[2] && y >= q[1] && y < q[3];
+            bad += ((rsb_fb((uint32_t)i) & 0x00FFFFFFu) != 0u) != want;
+        }
+        if (bad) {
+            fprintf(stderr, "corner_whole_pixels: (%d,%d)-(%d,%d) %s %s: %u pixels differ\n", q[0], q[1], q[2], q[3],
+                    transform ? "transform" : "through", sprite ? "sprite" : "triangles", (unsigned)bad);
+            expect(0, "corner_whole_pixels", "a rectangle on whole pixels covers exactly those pixels");
+        }
+    }
 }
 
 /* Antialiased lines (ANTIALIASENABLE, 0x25; #3325). The expected values are the published PSP
@@ -6214,6 +6415,9 @@ int main(int argc, char **argv) {
     test_ge_wide_rgb_clear();
     test_ge_wide_raster_timing();
     test_ge_raster_stride_bounds();
+    test_ge_corner_cells();
+    test_ge_corner_mesh();
+    test_ge_corner_whole_pixels();
     test_ge_aa_lines();
     build_lists();
     expect_api_contract();
