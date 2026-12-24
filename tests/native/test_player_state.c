@@ -19214,6 +19214,99 @@ static void test_homebrew_stop_cards_name_their_limit(void) {
     free(app);
 }
 
+/* Import the program in `source` (its EBOOT.PBP written here with `title`) and put it in the
+   library under its own key; key gets that key. */
+static void homebrew_stick_version(PlayerApp *app, const char *source, const char *title,
+                                   const uint8_t *program, char iso[NK_MAX_PATH],
+                                   char key[NK_MAX_DISC_ID_LEN]) {
+    char path[NK_MAX_PATH * 2], code[64], message[512];
+    PlayerPsnPackage package;
+    PlayerPsnConvertCallbacks hooks = { NULL, psn_test_never, NULL };
+    NkGameEntry entry;
+    size_t pbp_len = 0;
+    uint8_t *pbp = homebrew_pbp(title, program, 88u, NULL, 0, &pbp_len);
+    assert(nk_platform_mkdir_p(source));
+    stick_test_path(path, sizeof(path), source, "EBOOT.PBP");
+    write_binary_file(path, pbp, pbp_len);
+    free(pbp);
+    assert(player_psn_package_inspect(path, &package, code, sizeof(code), message,
+                                      sizeof(message)));
+    assert(package.homebrew && !package.iso_ready);
+    assert(player_psn_package_convert(&package, &hooks, code, sizeof(code), message,
+                                      sizeof(message)));
+    seed_entry(&entry, package.disc_id, title);
+    snprintf(entry.iso_path, sizeof(entry.iso_path), "%s", package.iso_path);
+    assert(nk_library_add_or_update(&app->library, &entry) == NK_OK);
+    player_app_sync_library(app);
+    snprintf(iso, NK_MAX_PATH, "%s", package.iso_path);
+    snprintf(key, NK_MAX_DISC_ID_LEN, "%s", package.disc_id);
+}
+
+/* The one PSP/GAME unit a homebrew title has on the stick: whether another title has it too. */
+static void homebrew_stick_expect_unit(const PlayerApp *app, const char *key, bool shared) {
+    PlayerSaveUnit units[2];
+    PlayerSaveUnitSummary summary;
+    memset(units, 0, sizeof(units));
+    assert(player_app_list_save_units(app, player_app_find_game_by_disc_id(app, key), units, 2u,
+                                      &summary) == 1u);
+    assert(!summary.problem[0] && summary.shared_count == (size_t)shared);
+    assert(strcmp(units[0].path, "PSP/GAME/COOL") == 0 && units[0].shared == shared);
+}
+
+/* #5947: two versions of one homebrew program use one PSP/GAME folder, so it is both titles'
+   while both are in the library. Failing before: the version started last owned it alone, and
+   removing that version with its saves deleted the other one's. */
+static void test_homebrew_versions_share_their_stick_folder(void) {
+    static const char save[] = "PSP/GAME/COOL/PROGRESS.SAV";
+    StickFixture s;
+    char source[NK_MAX_PATH * 2], iso1[NK_MAX_PATH], iso2[NK_MAX_PATH];
+    char key1[NK_MAX_DISC_ID_LEN], key2[NK_MAX_DISC_ID_LEN], error[NK_MAX_PATH * 2 + 512];
+    char backups[NK_MAX_PATH], path[NK_MAX_PATH * 2];
+    StickTestFind backup = {.text = "-before-remove"};
+    uint8_t program[128];
+    printf("[PLAYER_STATE_TEST] Subtest: two versions of a homebrew program share its folder\n");
+    memset(program, 0, sizeof(program));
+    build_synthetic_mips_elf(program);
+    memset(program + 64, 0, 4); /* as above: the program declares no module info */
+    stick_fixture_make(&s, "SVH05947");
+    stick_test_path(source, sizeof(source), native_test_get_root(), "hb-versions-5947/COOL");
+
+    homebrew_stick_version(s.app, source, "Cool 1", program, iso1, key1);
+    assert(nk_pbp_homebrew_seed_memstick(iso1, "COOL", s.paths.stick, error, sizeof(error)));
+    stick_test_file(s.paths.stick, save, "the save of version 1");
+    homebrew_stick_expect_unit(s.app, key1, false);
+
+    program[84] ^= 1u;
+    homebrew_stick_version(s.app, source, "Cool 2", program, iso2, key2);
+    assert(strcmp(key1, key2) != 0);
+    assert(nk_pbp_homebrew_seed_memstick(iso2, "COOL", s.paths.stick, error, sizeof(error)));
+    homebrew_stick_expect_unit(s.app, key1, true);
+    homebrew_stick_expect_unit(s.app, key2, true);
+
+    /* The version started last goes with its saves: a backup, but the folder stays. */
+    assert(player_app_remove_game_and_data(s.app, player_app_find_game_by_disc_id(s.app, key2),
+                                           PLAYER_REMOVE_ALSO_SAVES, error, sizeof(error)));
+    assert(player_app_find_game_by_disc_id(s.app, key2) < 0);
+    assert(stick_test_has_text(s.paths.stick, save, "the save of version 1"));
+    homebrew_stick_expect_unit(s.app, key1, false);
+
+    /* A program that changed its own EBOOT.PBP keeps its folder, and its backup holds it. */
+    stick_test_file(s.paths.stick, "PSP/GAME/COOL/EBOOT.PBP", "changed by the program");
+    homebrew_stick_expect_unit(s.app, key1, false);
+    int left = player_app_find_game_by_disc_id(s.app, key1);
+    assert(player_app_save_backup_folder(&s.app->games[left], backups, sizeof(backups)));
+    assert(player_app_remove_game_and_data(s.app, left, PLAYER_REMOVE_ALSO_SAVES, error,
+                                           sizeof(error)));
+    assert(stick_test_missing(s.paths.stick, "PSP/GAME/COOL"));
+    assert(nk_platform_list_dir(backups, stick_test_find_named, &backup) && backup.found == 1u);
+    removal_test_path(path, sizeof(path), backups, backup.names[0], NULL, NULL);
+    assert(stick_test_zip_text(path, save, "the save of version 1"));
+
+    assert(nk_pbp_homebrew_delete_import(iso1, error, sizeof(error)));
+    assert(nk_pbp_homebrew_delete_import(iso2, error, sizeof(error)));
+    stick_fixture_free(&s);
+}
+
 /* #2143: an unencrypted homebrew EBOOT.PBP imports as a small private disc image holding its
    program (and icon) under the library key of that image: the same program and title is the
    same game, a different title is another. The folder the package was picked from comes with
@@ -33372,6 +33465,7 @@ int main(int argc, char **argv) {
     test_saves_change_nothing_without_a_whole_backup();
 #endif
     test_saves_on_a_ready_shared_stick();
+    test_homebrew_versions_share_their_stick_folder();
     test_remove_stick_notice("SVS03511", true, false);
     test_remove_stick_notice("SVU03511", false, true);
     test_remove_stick_notice("SVZ03511", false, false);

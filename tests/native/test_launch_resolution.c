@@ -191,6 +191,9 @@ static void copy_field(char *field, size_t field_size, const char *src) {
 
 static char *read_text_file(const char *path);
 static void homebrew_import(const char *key, const char *source_folder, char iso[NK_MAX_PATH]);
+static void homebrew_first_move_launch(NkLaunchSession *session, const char *root,
+                                       const char *report_path, char *observed,
+                                       size_t observed_cap);
 static void launch_join_path(char *out, size_t out_size, const char *dir,
                              char sep, const char *name);
 
@@ -1567,6 +1570,7 @@ static void test_no_iso_child_environment(const char *test_executable,
                 write_file(hb_pbp, "PBP program");
                 copy_field(session.iso_path, sizeof(session.iso_path), hb_iso);
             }
+            homebrew_first_move_launch(&session, root, report_path, observed, sizeof(observed));
             session.shared_stick_saves[0] = '\0';
         }
         copy_field(session.memstick_root, sizeof(session.memstick_root), hb_stick);
@@ -5309,6 +5313,113 @@ static void homebrew_start_on(const char *iso, const char *stick, NkPbpHomebrewS
     char problem[512];
     assert(nk_pbp_homebrew_stick_owner(iso, "COOL", stick) == owner);
     assert(nk_pbp_homebrew_seed_memstick(iso, "COOL", stick, problem, sizeof(problem)));
+}
+
+/* #5947: the launch plans the first move from two old folders of one name. The one whose program
+   changed its own EBOOT.PBP there is still that program's, so it goes on the shared stick before
+   a newer one no program has. Failing before: the newer one took the place, and the start was
+   refused as HOMEBREW_FOLDER_TAKEN. */
+static void homebrew_first_move_launch(NkLaunchSession *session, const char *root,
+                                       const char *report_path, char *observed,
+                                       size_t observed_cap) {
+    static const char other[] = "ULUS59470";
+    char source[NK_MAX_PATH], saves[NK_MAX_PATH], iso[NK_MAX_PATH], path[NK_MAX_PATH];
+    char folder[NK_MAX_PATH], problem[512];
+    char saved_iso[sizeof(session->iso_path)];
+    char saved_stick[sizeof(session->memstick_root)];
+    char saved_saves[sizeof(session->shared_stick_saves)];
+    NkMemstickPaths layout;
+    copy_field(saved_iso, sizeof(saved_iso), session->iso_path);
+    copy_field(saved_stick, sizeof(saved_stick), session->memstick_root);
+    copy_field(saved_saves, sizeof(saved_saves), session->shared_stick_saves);
+    memstick_fixture_path(source, root, "hb-first-source/COOL");
+    memstick_fixture_path(saves, root, "hb-first-saves");
+    homebrew_release(source, "the program", "its data");
+    homebrew_import("XHBT00003", source, iso);
+    homebrew_old_start(saves, session->disc_id, iso, "the program", "its data");
+    memstick_fixture_path(folder, saves, session->disc_id);
+    memstick_fixture_path(path, folder, "PSP/GAME/COOL/EBOOT.PBP");
+    write_file_utf8(path, "changed by the program");
+    memstick_fixture_path(folder, saves, other);
+    memstick_fixture_path(path, folder, "PSP/GAME/COOL");
+    assert(nk_platform_mkdir_p(path));
+    memstick_fixture_path(path, folder, "PSP/GAME/COOL/EBOOT.PBP");
+    memstick_write_aged_file(path, "no program's", 4000000000u);
+
+    assert(nk_memstick_layout_paths(saves, &layout));
+    copy_field(session->iso_path, sizeof(session->iso_path), iso);
+    copy_field(session->shared_stick_saves, sizeof(session->shared_stick_saves), saves);
+    copy_field(session->memstick_root, sizeof(session->memstick_root), layout.stick);
+    run_probe(session, report_path, observed, observed_cap);
+    assert(strstr(observed, "SR_BOOT_PATH=ms0:/PSP/GAME/COOL/EBOOT.PBP\n") != NULL);
+    memstick_fixture_path(path, layout.stick, "PSP/GAME/COOL/EBOOT.PBP");
+    assert_file_text(path, "changed by the program");
+    memstick_fixture_path(path, layout.stick, "PSP/GAME/COOL/DATA.TXT");
+    assert_file_text(path, "its data");
+
+    assert(nk_pbp_homebrew_delete_import(iso, problem, sizeof(problem)));
+    copy_field(session->iso_path, sizeof(session->iso_path), saved_iso);
+    copy_field(session->memstick_root, sizeof(session->memstick_root), saved_stick);
+    copy_field(session->shared_stick_saves, sizeof(session->shared_stick_saves), saved_saves);
+}
+
+/* #5947: what the records of another program say never makes its files or its folder this
+   program's. */
+static void test_homebrew_other_records_give_nothing(const char *base) {
+    puts("[LAUNCH_TEST] Another homebrew program's records give this one nothing");
+    char mine[NK_MAX_PATH], theirs[NK_MAX_PATH], stick[NK_MAX_PATH], saves[NK_MAX_PATH];
+    char iso[NK_MAX_PATH], other[NK_MAX_PATH], path[NK_MAX_PATH], data[NK_MAX_PATH];
+    char problem[512];
+    memstick_fixture_path(mine, base, "hb-mine/COOL");
+    memstick_fixture_path(theirs, base, "hb-theirs/COOL");
+    homebrew_release(mine, "my program", "my data");
+    homebrew_release(theirs, "their program", "their data");
+    homebrew_import("XHBX00001", mine, iso);
+    homebrew_import("XHBX00002", theirs, other);
+
+    /* The folder record is the other program's, whose EBOOT.PBP is gone: the start goes on, and
+       a file that was put there for the other program is not replaced. */
+    memstick_fixture_path(stick, base, "hb-other-record/Memory Stick");
+    homebrew_start_on(other, stick, NK_PBP_HB_STICK_EMPTY);
+    memstick_fixture_path(path, stick, "PSP/GAME/COOL/EBOOT.PBP");
+    memstick_fixture_path(data, stick, "PSP/GAME/COOL/DATA.TXT");
+    assert(nk_remove_utf8(path) == 0);
+    homebrew_start_on(iso, stick, NK_PBP_HB_STICK_EMPTY);
+    assert_file_text(path, "my program");
+    assert_file_text(data, "their data");
+
+    /* Records up to v0.0.4 only. Both programs were put in this folder, and no import has the
+       bytes there now: it is neither one's. */
+    memstick_fixture_path(saves, base, "hb-both-saves");
+    memstick_fixture_path(stick, saves, "SLOT");
+    homebrew_old_start(saves, "SLOT", iso, "my program", "my data");
+    memstick_fixture_path(path, stick, "PSP/GAME/COOL/EBOOT.PBP");
+    write_file_utf8(path, "bytes no import has");
+    assert(nk_pbp_homebrew_stick_owner(iso, "COOL", stick) == NK_PBP_HB_STICK_SAME_PROGRAM);
+    homebrew_old_start(saves, "SLOT", other, "their program", "their data");
+    write_file_utf8(path, "bytes no import has");
+    assert(nk_pbp_homebrew_stick_owner(iso, "COOL", stick) == NK_PBP_HB_STICK_OTHER_PROGRAM);
+    assert(nk_pbp_homebrew_stick_owner(other, "COOL", stick) == NK_PBP_HB_STICK_OTHER_PROGRAM);
+
+    /* Each program had an old folder of its own, and changed its EBOOT.PBP there. The one on the
+       shared stick is the one whose old folder holds the same EBOOT.PBP. */
+    memstick_fixture_path(saves, base, "hb-each-saves");
+    homebrew_old_start(saves, "XHBX00001", iso, "my program", "my data");
+    homebrew_old_start(saves, "XHBX00002", other, "their program", "their data");
+    memstick_fixture_path(path, saves, "XHBX00001/PSP/GAME/COOL/EBOOT.PBP");
+    write_file_utf8(path, "changed by mine");
+    memstick_fixture_path(path, saves, "XHBX00002/PSP/GAME/COOL/EBOOT.PBP");
+    write_file_utf8(path, "changed by theirs");
+    memstick_fixture_path(stick, saves, "Memory Stick");
+    memstick_fixture_path(path, stick, "PSP/GAME/COOL");
+    assert(nk_platform_mkdir_p(path));
+    memstick_fixture_path(path, stick, "PSP/GAME/COOL/EBOOT.PBP");
+    write_file_utf8(path, "changed by theirs");
+    assert(nk_pbp_homebrew_stick_owner(iso, "COOL", stick) == NK_PBP_HB_STICK_OTHER_PROGRAM);
+    assert(nk_pbp_homebrew_stick_owner(other, "COOL", stick) == NK_PBP_HB_STICK_SAME_PROGRAM);
+
+    assert(nk_pbp_homebrew_delete_import(iso, problem, sizeof(problem)));
+    assert(nk_pbp_homebrew_delete_import(other, problem, sizeof(problem)));
 }
 
 /* #5947: a program is known by its contents, so version 2 copied over version 1 is another
@@ -9079,6 +9190,7 @@ int main(int argc, char **argv) {
     test_memstick_full_legacy(base);
     test_homebrew_new_version_takes_the_folder(base);
     test_homebrew_old_records_follow_the_move(base);
+    test_homebrew_other_records_give_nothing(base);
     test_memstick_loose_occupant_blocks_resume(base);
     test_memstick_bring_in_after_full_move(base);
     test_memstick_changed_after_move(base);

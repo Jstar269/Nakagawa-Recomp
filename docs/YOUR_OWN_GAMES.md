@@ -257,8 +257,10 @@ Then copy the changed files into the program folder and pick its `EBOOT.PBP` aga
 files it seeded that the program left unchanged, while keeping the files the program changed or wrote.
 A release whose program changed is another title, with its own key and
 its own library entry. Picked from the same folder as the version before, it takes over that version's `PSP/GAME`
-folder the same way: files Nakagawa put there are replaced, and what the program wrote stays. A program picked from
-another folder is another program, even if its `PSP/GAME` folder would have the same name. A program added
+folder the same way: files Nakagawa put there are replaced, and what the program wrote stays. While both versions are
+in the library, that folder is shared by both: removing one of them with its saves leaves it, and so does restoring a
+backup. A program picked from another folder is another program, even if its `PSP/GAME` folder would have the same
+name. A program added
 before its folder came along stops with a message asking you to pick it again.
 Keep each program in its own folder, as `PSP/GAME/<folder>/` on a PSP's Memory Stick has it, and named
 `EBOOT.PBP` in capitals, the one name a PSP starts a program from; a package with another name is refused with
