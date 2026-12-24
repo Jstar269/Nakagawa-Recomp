@@ -686,7 +686,9 @@ each unit's fallback from `<game>_recomp_opt.mk`, and compiles generated C with 
 `RECOMP_FLAGS`, `-fno-strict-aliasing` included. Both Android title routes compile every object
 with `-fvisibility=hidden` and link with `-Wl,-Bsymbolic`, so calls between generated bodies and
 reads of runtime globals bind inside the library instead of through the PLT and GOT
-(`tools/test_android_build.py` checks a built library).
+(`tools/test_android_build.py` checks a built library). On arm64 both also pass
+`-mno-outline-atomics`, so an atomic operation is inline and not a call to a helper that picks the
+instructions at run time; the library still runs on every arm64 CPU (#4665).
 Runtime, generated-code, and codegen profile changes have separate content-addressed invalidation
 stamps. C objects emit `-MMD -MP` dependency files so transitive headers participate in freshness.
 The [`Makefile`](../Makefile) is the source of truth for the current optimization split and

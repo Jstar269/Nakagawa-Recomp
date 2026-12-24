@@ -1683,6 +1683,11 @@ function(nk_add_title_runtime target package_dir title_id)
     set(elf_visibility "")
     if(NOT WIN32 AND NOT APPLE)
         set(elf_visibility -fvisibility=hidden)
+        # Every object takes this list, and so the Makefile's third Android flag: atomic operations
+        # inline instead of a helper call each (#4665). An x86-64 Clang has no such option.
+        if(ANDROID AND ANDROID_ABI STREQUAL "arm64-v8a")
+            list(APPEND elf_visibility -mno-outline-atomics)
+        endif()
     endif()
 
     # The runtime proper: the Makefile's CFLAGS, with RT_NK_UI_FLAGS and HLE_INCLUDES, which add

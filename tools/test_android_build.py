@@ -565,6 +565,9 @@ class AndroidRuntimeInventoryTests(unittest.TestCase):
         self.assertIn("set(elf_visibility -fvisibility=hidden)", self.cmake)
         self.assertIn("target_compile_options(${target} PRIVATE ${elf_visibility})", self.cmake)
         self.assertIn("target_link_options(${target} PRIVATE -Wl,-Bsymbolic)", self.cmake)
+        # #4665: on arm64 the same list, so every object, keeps atomic operations inline.
+        self.assertRegex(self.cmake, r'if\(ANDROID AND ANDROID_ABI STREQUAL "arm64-v8a"\)\s+'
+                                     r"list\(APPEND elf_visibility -mno-outline-atomics\)")
 
     def test_ge_compile_definitions_match_the_makefile(self) -> None:
         """The `${target}_ge` object is the Makefile's RT_GE_O (GE_CFLAGS). A macro the
@@ -2910,6 +2913,8 @@ class AndroidMakeTargetTests(unittest.TestCase):
         self.assertEqual([c for c in compiles if "-fPIC" not in c.split()], [])
         # #3968: and hidden, so the title library exports only its declared entry points.
         self.assertEqual([c for c in compiles if "-fvisibility=hidden" not in c.split()], [])
+        # #4665: and with atomic operations inline, not a helper call each.
+        self.assertEqual([c for c in compiles if "-mno-outline-atomics" not in c.split()], [])
         generated = [c for c in compiles if re.search(r" -c \S+/demo_recomp_0\.c ", c)]
         self.assertEqual(len(generated), 1)
         self.assertIn("-fno-strict-aliasing", generated[0].split())
