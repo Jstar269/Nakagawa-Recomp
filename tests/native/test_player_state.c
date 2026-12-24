@@ -2507,6 +2507,25 @@ static int repeat_launch_child_mode(void) {
 #endif
         return 99;
     }
+#if !defined(_WIN32) && !defined(_WIN64)
+    /* A runtime that outlives Stop (#5952): it leaves the process group the launch gave it for
+       the test's, so the terminate's group signals find nobody, as for a program stuck in a
+       driver. It says so in "<path>.ready" and ends, with its scripted code, once <path> exists.
+       The 60 s bound only keeps a failed test from leaving it behind. */
+    const char *outlive_stop = getenv("NK_REPEAT_LAUNCH_OUTLIVE_STOP");
+    if (outlive_stop && *outlive_stop) {
+        char ready[NK_MAX_PATH + 8];
+        snprintf(ready, sizeof(ready), "%s.ready", outlive_stop);
+        if (setpgid(0, getpgid(getppid())) != 0) return 9;
+        FILE *mark = fopen(ready, "wb");
+        if (!mark || fclose(mark) != 0) return 9;
+        for (int i = 0; i < 6000 && nk_platform_path_missing(outlive_stop); i++) {
+            const struct timespec delay = { 0, 10000000L };
+            (void)nanosleep(&delay, NULL);
+        }
+        return exit_code;
+    }
+#endif
     const char *hold_open = getenv("NK_REPEAT_LAUNCH_HOLD_OPEN");
     if (hold_open && strcmp(hold_open, "1") == 0) {
         if (boot_event_path && *boot_event_path) {
@@ -30337,6 +30356,104 @@ static void memstick_stock_request_choices(const char *root, const NkGameEntry *
     free(app);
 }
 
+#if !defined(_WIN32) && !defined(_WIN64)
+/* #5952: Stop counted a game's program as ended although it still ran, and gave the stick free.
+   Failing before: is_game_running is false right after the stop, and the owner's name is gone
+   from the refusal. A real program outlives the stop here; the stick's own lock says when the
+   stick is free. `next` is another game's prepared session. */
+static void memstick_stop_outlived(PlayerApp *app, NkLaunchSession *next,
+                                   const NkMemstickPaths *paths, const char *root) {
+    char release[NK_MAX_PATH + 32], ready[NK_MAX_PATH + 40];
+    snprintf(release, sizeof(release), "%s/outlive-stop", root);
+    snprintf(ready, sizeof(ready), "%s.ready", release);
+    native_test_set_env("NK_REPEAT_LAUNCH_OUTLIVE_STOP", release);
+    native_test_set_env("NK_REPEAT_LAUNCH_EXIT_CODE", "7");
+    memset(&app->last_error, 0, sizeof(app->last_error));
+    app->active_view = VIEW_LIBRARY;
+    assert(player_app_launch_game(app, 0));
+    native_test_set_env("NK_REPEAT_LAUNCH_OUTLIVE_STOP", "");
+    native_test_set_env("NK_REPEAT_LAUNCH_EXIT_CODE", "0");
+    for (int i = 0; i < 400 && nk_platform_path_missing(ready); ++i) memstick_pause();
+    assert(!nk_platform_path_missing(ready));
+    const pid_t pid = (pid_t)app->launch_session.process.process_id;
+    char events[NK_MAX_PATH];
+    snprintf(events, sizeof(events), "%s", app->boot_event_file_path);
+    assert(!player_app_game_stopping(app));
+    assert(player_app_close_decision(app, false) == PLAYER_CLOSE_CONFIRM_REQUIRED);
+
+    player_app_stop_game(app);
+    assert(kill(pid, 0) == 0);
+    assert(app->is_game_running && player_app_game_stopping(app));
+    assert(app->launch_session.is_running && app->launch_session.stop_pending);
+    assert(app->launch_session.process.process_id == (int)pid);
+    assert(app->launch_session.shared_stick_lock.held);
+    assert(!nk_platform_path_missing(events));
+
+    /* The launcher closes without a question and without a second wait. */
+    assert(player_app_close_decision(app, false) == PLAYER_CLOSE_QUIT);
+    struct timespec before, after;
+    assert(clock_gettime(CLOCK_MONOTONIC, &before) == 0);
+    player_app_stop_game(app);
+    assert(!player_app_monitor_game_session(app, 1000000u));
+    assert(clock_gettime(CLOCK_MONOTONIC, &after) == 0);
+    assert(after.tv_sec - before.tv_sec < 2);
+    assert(player_app_game_stopping(app));
+
+    /* Another game: not taken by the launcher, and refused by the stick itself. */
+    NkFileLock lock;
+    assert(!nk_platform_file_lock_acquire(&lock, paths->lock, 0u));
+    assert(nk_launch_start(next) != NK_OK);
+    assert(strstr(next->last_error, "STICK_IN_USE: "));
+    app->request_launch = true;
+    app->request_launch_index = 0;
+    assert(player_app_take_launch_request(app, false) == -1);
+
+    /* Restore, Bring in, Remove and Factory reset: a running game's own reasons. */
+    NkMemstickPlanUnit unit;
+    memset(&unit, 0, sizeof(unit));
+    const char *saves_blocker = player_app_saves_blocker(app, 0);
+    const char *removal_blocker = player_app_removal_blocker(app, 0);
+    assert(saves_blocker && strstr(saves_blocker, "Stop the game first"));
+    assert(removal_blocker && strstr(removal_blocker, "Stop the game first"));
+    assert(player_app_bring_in(app, 0, &unit) == NK_MEMSTICK_COLLISION_STICK_IN_USE);
+    assert(!player_app_factory_reset(app, "20261224-000000"));
+    assert(strcmp(app->last_error.error_code, "FACTORY_RESET_BUSY") == 0);
+    assert(!nk_platform_path_missing(paths->stick));
+    memset(&app->last_error, 0, sizeof(app->last_error));
+    app->active_view = VIEW_LIBRARY;
+
+    write_text_file(release, "end");
+    bool ended = false;
+    for (int i = 0; i < 400 && !ended; ++i) {
+        ended = player_app_monitor_game_session(app, 1000100u + (uint64_t)i);
+        if (!ended) memstick_pause();
+    }
+    assert(ended && !app->is_game_running && !player_app_game_stopping(app));
+    assert(!app->launch_session.is_running && !app->launch_session.stop_pending);
+    assert(!app->launch_session.shared_stick_lock.held);
+    assert(app->launch_session.process.native_handle == NULL);
+    /* The real end's code; a stop the player asked for is no crash, whatever the code. */
+    assert(app->launch_session.exit_code == 7);
+    assert(dev_log_contains(app, "stopped game ended with code 7"));
+    assert(!app->last_error.error_code[0] && app->active_view == VIEW_LIBRARY);
+    assert(nk_platform_path_missing(events));   /* kept in the logs folder, once it was whole */
+    errno = 0;
+    assert(kill(pid, 0) != 0 && errno == ESRCH);
+    assert(nk_platform_path_missing(paths->owner));
+    assert(!player_app_saves_blocker(app, 0) && !player_app_removal_blocker(app, 0));
+
+    assert(nk_launch_start(next) == NK_OK && next->shared_stick_lock.held);
+    /* The first game's session gave the stick back once: it cannot take the next one's. */
+    player_app_stop_game(app);
+    nk_launch_stop(&app->launch_session);
+    assert(next->shared_stick_lock.held && !nk_platform_path_missing(paths->owner));
+    assert(nk_launch_wait(next, 10000) == 0 && !next->shared_stick_lock.held);
+    nk_launch_stop(next);
+    assert(nk_remove_utf8(release) == 0 && nk_remove_utf8(ready) == 0);
+    puts("[PLAYER_STATE_TEST] a stop its program outlives keeps the stick in use PASS");
+}
+#endif
+
 static void test_memstick_stock_entry(const char *self) {
     native_test_create_root("memstick-stock-entry");
     native_test_isolate_user_data_roots();
@@ -30721,6 +30838,14 @@ static void test_memstick_stock_entry(const char *self) {
         memstick_old_files_unchanged(old, 4u);
         assert(run_log_contains(old[0].path, "first save"));
     }
+
+#if !defined(_WIN32) && !defined(_WIN64)
+    memstick_stock_prepare(&second, &game, root);
+    memstick_stop_outlived(app, &second, &paths, root);
+#else
+    puts("[PLAYER_STATE_TEST] a stop its program outlives: NOT_RUN (Windows ends every program it "
+         "is asked to)");
+#endif
 
     /* Start without these saves is reversible: once the left-out folder holds a save that can
        be read, Bring In offers it. */

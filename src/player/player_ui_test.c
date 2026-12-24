@@ -1709,11 +1709,14 @@ void player_ui_test_prepare_app(PlayerUiTest *t, PlayerApp *app) {
     }
     if (t->fake_game_running) {
         /* "1": some game runs. A disc ID names the running game, whose window
-           is up; "starting:<disc ID>" is that game before its window opens. */
+           is up; "starting:<disc ID>" is that game before its window opens, and
+           "stopping:<disc ID>" is it stopped, with its program still ending. */
         const char *fake = getenv("NK_UI_TEST_GAME_RUNNING");
         bool starting = strncmp(fake, "starting:", 9) == 0;
-        const char *disc = starting ? fake + 9 : fake;
+        bool stopping = strncmp(fake, "stopping:", 9) == 0;
+        const char *disc = starting || stopping ? fake + 9 : fake;
         app->is_game_running = true;
+        if (stopping) app->game_stop = PLAYER_GAME_STOP_REQUESTED;
         if (strcmp(disc, "1") != 0) {
             snprintf(app->launch_session.disc_id, sizeof(app->launch_session.disc_id),
                      "%s", disc);

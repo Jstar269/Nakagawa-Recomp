@@ -16775,9 +16775,10 @@ static void test_title_unknown_game_has_no_expect_card(void) {
     memset(&config, 0, sizeof(config));
     config.host = NK_UI_HOST_LAUNCHER;
     for (size_t i = 0u; i < sizeof(cases) / sizeof(cases[0]); ++i) {
-        for (int state = PLAYER_UI_PACKAGE_MISSING; state <= PLAYER_UI_PACKAGE_RUNNING; ++state) {
+        for (int state = PLAYER_UI_PACKAGE_MISSING; state <= PLAYER_UI_PACKAGE_STOPPING; ++state) {
             for (int android = 0; android < 2; ++android) {
-                const bool wanted = !cases[i].known && state != PLAYER_UI_PACKAGE_RUNNING;
+                const bool wanted = !cases[i].known && state != PLAYER_UI_PACKAGE_RUNNING &&
+                                    state != PLAYER_UI_PACKAGE_STOPPING;
                 PlayerUiTitle title = k_titles[0];
                 PlayerUiTitleModel model;
                 const NkUiDrawList *draw;
@@ -16938,6 +16939,31 @@ static void test_title_with_a_running_game(void) {
     CHECK(dump_says(dump, NK_UI_EN_TITLE_PACKAGE_STARTING) &&
               strstr(dump, "decrypts this game's program") == NULL,
           "a starting game gets the starting card and no decryption note");
+    /* #5952: stopped, and its program has not ended: the page says so and offers no button. */
+    running.package_state = PLAYER_UI_PACKAGE_STOPPING;
+    running.library_status = NK_UI_EN_ADAPTER_LIBRARY_STOPPING;
+    running.primary_action_label = NK_UI_EN_ADAPTER_TITLE_ACTION_STOPPING;
+    running.primary_action = PLAYER_UI_PRIMARY_NONE;
+    running.primary_action_enabled = false;
+    nk_ui_begin(ui, 0.0);
+    (void)player_ui_screen_title(ui, &model);
+    (void)end_frame(ui);
+    (void)dump_frame(ui, dump, sizeof(dump));
+    CHECK(dump_says(dump, NK_UI_EN_TITLE_PACKAGE_STOPPING) &&
+              strstr(dump, "decrypts this game's program") == NULL &&
+              strstr(dump, "STOP GAME") == NULL && strstr(dump, "Starting Synthetic") == NULL,
+          "a stopped game that still ends says so, with no Stop and no starting card");
+    CHECK(activate_title_button(PLAYER_UI_ID_TITLE_PRIMARY, &model).kind == PLAYER_UI_ACTION_NONE,
+          "nothing can be pressed while the game ends");
+    running.library_status = "Running";
+    running.primary_action_label = "STOP GAME";
+    running.primary_action = PLAYER_UI_PRIMARY_STOP_GAME;
+    running.primary_action_enabled = k_titles[0].primary_action_enabled;
+    running.package_state = PLAYER_UI_PACKAGE_STARTING;
+    nk_ui_begin(ui, 0.0);
+    (void)player_ui_screen_title(ui, &model);
+    (void)end_frame(ui);
+    (void)dump_frame(ui, dump, sizeof(dump));
     /* The showcase walkthrough: the first start waited 7 to 9 s with only a
        chip and that line. The main column names the game being started. */
     CHECK(strstr(dump, "Starting Synthetic Showcase Scene\xE2\x80\xA6") != NULL &&

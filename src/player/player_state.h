@@ -1271,6 +1271,15 @@ typedef struct {
 typedef struct PlayerApp PlayerApp;
 #endif
 
+/* What stopped the running game: the player's own Stop, or a notice or limit with a card. */
+typedef enum {
+    PLAYER_GAME_STOP_NONE = 0,
+    PLAYER_GAME_STOP_REQUESTED,
+    PLAYER_GAME_STOP_NO_NEW_FRAMES,
+    PLAYER_GAME_STOP_NO_PICTURE,
+    PLAYER_GAME_STOP_START_TIMEOUT
+} PlayerGameStop;
+
 typedef enum {
     PLAYER_COVER_UNCHECKED = 0,
     PLAYER_COVER_CACHED,
@@ -1403,6 +1412,11 @@ struct PlayerApp {
     GameRecord showcase_games[MAX_SHOWCASE_GAMES];
     int showcase_count;
     bool is_game_running;
+    /* Why the running game was stopped, while its program still ends (player_app_game_stopping),
+       and what its card says once it is gone. NONE otherwise. */
+    PlayerGameStop game_stop;
+    char game_stop_details[384];
+    uint64_t game_stop_elapsed_ms;
     /* Online play (#1139): the server the consent card names while it is open, and the
        page's last notice (what changed and when it applies), empty when none. */
     char online_play_card_server[NK_ADHOC_SERVER_MAX_LEN + 1u];
@@ -2997,7 +3011,12 @@ void player_app_next_boot_event_path(char *out, size_t out_size);
 void player_app_select_launch_game(const PlayerApp *app, const GameRecord *game,
                                    GameRecord *launch_game);
 bool player_app_launch_game(PlayerApp *app, int game_index);
+/* Stops the running game. Its program normally ends within the bounded wait; when it has not,
+ * the game still counts as running (is_game_running), player_app_game_stopping is true, and
+ * player_app_monitor_game_session ends the session once the program is gone (#5952). */
 void player_app_stop_game(PlayerApp *app);
+/* Whether the running game was stopped and its program has not ended yet. */
+bool player_app_game_stopping(const PlayerApp *app);
 /* Like Stop, returning the path actually kept for a command-line launch, or an empty string. */
 void player_app_stop_game_with_log(PlayerApp *app, char *path, size_t size);
 void player_app_stop_stalled_game(PlayerApp *app);
@@ -3224,6 +3243,8 @@ NkResult player_app_apply_input_profile_to_session(PlayerApp *app, const GameRec
  * RUNTIME_ERROR_EXIT. A child still running PLAYER_GAME_START_TIMEOUT_MS
  * after launch without a boot event or a named stop never started: the
  * tick stops it, reports RUNTIME_START_TIMEOUT and returns true (#1290).
+ * After a stop whose program had not ended, the tick returns false until it has, then
+ * finishes that stop (its log and card) and returns true.
  * Either way the session's process handles are released and is_game_running
  * is false before returning, so a subsequent launch starts from clean state.
  * Pure state logic (no SDL): the caller supplies the clock so tests can drive

@@ -11969,6 +11969,7 @@ class NativePlayerUiTests(unittest.TestCase):
     PACKAGE_READY = "1"
     PACKAGE_STARTING = "5"
     PACKAGE_RUNNING = "6"
+    PACKAGE_STOPPING = "7"
 
     # Open the ready title: its PLAY has focus (launcher review B6), so the next
     # Enter presses it.
@@ -14289,6 +14290,8 @@ class NativePlayerUiTests(unittest.TestCase):
         cases = {
             "TEST00006": ("STOP_GAME", self.PACKAGE_RUNNING),
             "starting:TEST00006": ("STOP_GAME", self.PACKAGE_STARTING),
+            # #5952: stopped, but its program has not ended yet.
+            "stopping:TEST00006": ("disabled:ENDING…", self.PACKAGE_STOPPING),
         }
         for running, (label, state) in cases.items():
             with self.subTest(running=running):

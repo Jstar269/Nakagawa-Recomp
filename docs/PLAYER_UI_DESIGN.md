@@ -597,6 +597,10 @@ first focus and Back closes the card as it does; STOP GAME is a `DANGER` button,
 closes by itself if the game ends meanwhile. Prompt bar: MOVE, SELECT, KEEP PLAYING. The no-new-frames card's own
 STOP GAME is already that choice, so it stops the game without a second question.
 
+A game's program that has not ended a few seconds after the stop still counts as running (#5952): its page has the
+badge ENDING, the line "The game is still ending." and a disabled ENDING… in place of STOP GAME, until the program is
+gone. What a running game holds back stays held back, with the same reasons; closing Nakagawa then asks nothing.
+
 ### Quit Nakagawa? (built)
 
 Back (Esc, Backspace, the pad's east button, the mouse's back button or Android's Back) goes back one page. In the
