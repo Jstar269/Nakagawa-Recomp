@@ -5501,7 +5501,7 @@ int main(int argc, char **argv) {
 
     def test_stored_names_are_the_same_in_python_and_c(self) -> None:
         native = self._native_stage_names(list(self.STAGE_NAMES))
-        for (name, stored), answer in zip(self.STAGE_NAMES.items(), native):
+        for (name, stored), answer in zip(self.STAGE_NAMES.items(), native, strict=True):
             with self.subTest(name=name):
                 self.assertEqual(iso_inspect.stage_host_name(name), stored)
                 self.assertEqual(iso_inspect.disc_name_from_stage(stored), name)
@@ -5512,7 +5512,7 @@ int main(int argc, char **argv) {
         alphabet = b"%%%22558348cCaA41\x83\x95\xc3\x41\x5c."
         names = [bytes(rng.choices(alphabet, k=rng.randint(1, 12))) for _ in range(20000)]
         names += [b"A" * 255, b"A" * 256, b"\xb1" * 85, b"\xb1" * 86, b"\xb1" * 84 + b"AAAA"]
-        for name, answer in zip(names, self._native_stage_names(names)):
+        for name, answer in zip(names, self._native_stage_names(names), strict=True):
             stored = iso_inspect.stage_host_name(name)
             if stored is None:
                 self.assertIsNone(answer, name)
