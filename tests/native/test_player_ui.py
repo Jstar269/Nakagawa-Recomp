@@ -5953,8 +5953,9 @@ class NativePlayerUiTests(unittest.TestCase):
                   + "</group></game>")
             run = self.next_ui_run("library", ("WAIT_MS=600",), settings=on, env_extra=env,
                                    **library)
-            self.assertIn("12 playing online now \u00b7 10 on Nakagawa",
-                          drawn(run).replace("\\xc2\\xb7", "\u00b7"))
+            # The middle dot's two bytes, as a Linux and as a Windows host reads them.
+            self.assertRegex(drawn(run), r"12 playing online now (?:\u00b7|\u00c2\u00b7|\\xc2\\xb7) "
+                                         r"10 on Nakagawa")
             self.assertNotIn("SECRETNICK", str(run["stdout"]))
 
             for name, settings in (
