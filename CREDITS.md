@@ -7,6 +7,7 @@ Nakagawa has since substantially extended and modified that codebase. This repos
 ## Primary upstreams
 
 - **PSP Recompilation Project — sal063 / psp-recomp authors** — GPL-2.0-or-later. Immediate upstream and original basis of this repository. The upstream attribution document is preserved at [`third_party/licenses/SAL063_CREDITS.txt`](third_party/licenses/SAL063_CREDITS.txt).
+  The idea of comparing two traces at function entries is also sal063's; no code was taken for it.
 - **PPSSPP — Henrik Rydgård and contributors** — GPL-2.0-or-later plus its own third-party notices. A significant part of the immediate upstream itself derives from, ports, or models PPSSPP subsystems; Nakagawa also retains and extends some of that downstream lineage. The per-file lineage is in [`src/rt/PROVENANCE.md`](src/rt/PROVENANCE.md).
 
 ## Other upstreams
@@ -17,9 +18,6 @@ Nakagawa has since substantially extended and modified that codebase. This repos
   [Upstream revision `0a506b81`](https://github.com/TeamGDB/Yakumo/tree/0a506b81af44f4c70a3a197e81795891f5567968).
 - **psprecomp — sp00nznet** — MIT. Its write-watch context inspired Nakagawa's; no code was taken.
   [Upstream revision `5ca18fac`](https://github.com/sp00nznet/psprecomp/tree/5ca18fac1691a4a7b40ae683dabdf72a5703d2b8).
-- **Ace Combat X Recompilation — sal063** — GPL-2.0-or-later. Its function-entry trace comparison inspired
-  Nakagawa's; no code was taken.
-  [Upstream revision `f6268e95`](https://github.com/sal063/Ace-Combat-X-Recompilation/tree/f6268e959cac75481989077a94305b22e55ec8ad).
 - **Ridge Racer PSP Static Recomp — SpeedyJustice2** — idea only, no code taken: the power state and refresh rate
   in a problem report.
   [Upstream revision `42f4de75`](https://github.com/SpeedyJustice2/Ridge-Racer-PSP-Static-Recomp/tree/42f4de75b3955465309557dc7007753dee1a2090).

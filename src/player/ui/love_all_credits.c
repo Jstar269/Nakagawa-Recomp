@@ -19,8 +19,6 @@ const LoveAllCredit g_love_all_credits[] = {
      "TeamGDB"},
     {LOVE_ALL_ENTRY, "psprecomp",
      "sp00nznet"},
-    {LOVE_ALL_ENTRY, "Ace Combat X Recompilation",
-     "sal063"},
     {LOVE_ALL_ENTRY, "Ridge Racer PSP Static Recomp",
      "SpeedyJustice2"},
     {LOVE_ALL_ENTRY, "FFmpeg n4.4",
