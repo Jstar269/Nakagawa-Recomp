@@ -231,7 +231,7 @@ Semantic handler census: **660** handlers across **30** API families, covering *
   - Evidence: tests/native/hle_thread_selftest.c:test_td24c_atrac_info_batch
   - Evidence: tests/native/hle_thread_selftest.c:test_atrac_set_entry_points_1379
 - **`h_AtracReinit`** (`sceAtrac`): `sceAtracReinit` (0x132f1eca)
-  - Limitation: the recorded budget and codes are reproduced; the memory the library takes for its contexts is not modeled
+  - Limitation: the recorded budget, grants and busy code are reproduced; a request beyond the budget answers 0x80020190 here where the PSP recorded 0x80000022, and the memory the library takes for its contexts is not modeled
   - Evidence: PSPAutotests tests/audio/atrac/ids.expected (e37443a6, recorded on a PSP): 0 inside the budget, 0x80000022 beyond it with the ids that fit, 0x80000021 while an id is in use
   - Evidence: tests/native/hle_thread_selftest.c:test_atrac_aa3_and_reinit_1379
 - **`h_AtracReleaseAtracID`** (`sceAtrac`): `sceAtracReleaseAtracID` (0x61eb33f5)
@@ -1239,7 +1239,7 @@ Semantic handler census: **660** handlers across **30** API families, covering *
   - Limitation: the cited cell covers a blocked receiver served by a sender; empty/short receive result sizes, invalid pointers, timeout precedence, and multiple-receiver ordering are not established
   - Evidence: docs/HARDWARE_ORACLE.md (Kernel-object semantics, PSP-B3-01: blocked receiver is served directly by a sender)
 - **`h_ReceiveMsgPipeCB`** (`sceKernel`): `sceKernelReceiveMsgPipeCB` (0xfbfa697d)
-  - Limitation: the test pins the immediate transfer, the zero-timeout 0x800201A8, the size and buffer refusals and the unchanged pipe after a refusal; the callback cells of the recording and the order of several receivers have no test through this NID
+  - Limitation: a negative size answers 0x80000103 here where the PSP recorded 0x800200D3 for a bad size; the test pins the immediate transfer, the zero-timeout 0x800201A8, the size and buffer refusals and the unchanged pipe after a refusal; the callback cells of the recording and the order of several receivers have no test through this NID
   - Evidence: PSPAutotests tests/intr/waits.expected (e37443a6, recorded on a PSP): a bad size answers 0x800200D3 before the context check, a valid pipe 0x800201A7 with interrupts or dispatch disabled
   - Evidence: PSPAutotests tests/threads/callbacks/waittypes.expected (e37443a6, recorded on a PSP): msgpipe receive block: release, delete, cancel and timeout around a callback
   - Evidence: tests/native/hle_thread_selftest.c:test_msgpipe_blocking
@@ -1337,7 +1337,7 @@ Semantic handler census: **660** handlers across **30** API families, covering *
   - Limitation: the cited cells cover no-room refusal, oversize refusal, and a receiver served by a sender; result-size pointers, timeout behavior, multi-waiter ordering, and all mode/error-precedence combinations are not established
   - Evidence: docs/HARDWARE_ORACLE.md (Kernel-object semantics, PSP-B3-01: no-room, oversize, and blocked-receiver message-pipe cells)
 - **`h_SendMsgPipeCB`** (`sceKernel`): `sceKernelSendMsgPipeCB` (0x7c41f2c2)
-  - Limitation: the test pins the immediate transfer, a callback-aware block on a full pipe and its wake by a receiver; the callback cells of the recording and the order of several senders have no test through this NID
+  - Limitation: a negative size answers 0x80000103 here where the PSP recorded 0x800200D3 for a bad size; the test pins the immediate transfer, a callback-aware block on a full pipe and its wake by a receiver; the callback cells of the recording and the order of several senders have no test through this NID
   - Evidence: PSPAutotests tests/intr/waits.expected (e37443a6, recorded on a PSP): a bad size answers 0x800200D3 before the context check, a valid pipe 0x800201A7 with interrupts or dispatch disabled
   - Evidence: PSPAutotests tests/threads/callbacks/waittypes.expected (e37443a6, recorded on a PSP): msgpipe send block: release, delete, cancel and timeout around a callback
   - Evidence: tests/native/hle_thread_selftest.c:test_msgpipe_blocking
@@ -2381,7 +2381,7 @@ Semantic handler census: **660** handlers across **30** API families, covering *
   - Evidence: tests/native/hle_thread_selftest.c:test_sas_adsr_mode_psp_sas_002_table
   - Evidence: tests/native/hle_thread_selftest.c:test_sas_adsr_psp_sas_002_curve_runs
 - **`h_SasSetGrain`** (`sceSas`): `__sceSasSetGrain` (0xd1e0a01e)
-  - Limitation: no PSP cell measures the argument check: the grains and the code 0x80420001 are those recorded for __sceSasInit; the next __sceSasCore writes that many frames
+  - Limitation: no PSP cell measures the argument check: the grains and the code 0x80420001 are those recorded for `__sceSasInit`; the next `__sceSasCore` writes that many frames
   - Evidence: PPSSPP caa91b54b53585811b0fd84405ea04aec72a952b Core/HLE/sceSas.cpp sceSasSetGrain, the bounds of the init; derived, not PSP-measured
   - Evidence: tests/native/hle_thread_selftest.c:test_sas_init_codes_and_set_grain
 - **`h_SasSetKeyOff`** (`sceSas`): `__sceSasSetKeyOff` (0xa0cf2fa4)

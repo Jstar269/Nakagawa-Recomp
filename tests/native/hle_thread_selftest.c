@@ -33299,6 +33299,12 @@ static void test_can_not_wait_semantics(void) {
         expect(self->state == TH_RUNNING, msg);
         snprintf(msg, sizeof msg, "%s: rejected call armed no wake deadline", who);
         expect(self->wake == (uint64_t)-1, msg);
+        if (delays[i].a0 == TEST_SYSCLOCK_DELAY_ADDR) {
+            /* Which refusal wins for a NULL clock is this runtime's order, not measured. */
+            memset(&cpu, 0, sizeof cpu);
+            snprintf(msg, sizeof msg, "%s checks the context before a NULL clock pointer", who);
+            expect(sr_syscall(&cpu, nid) == CNW_ERR, msg);
+        }
         cnw_end(0, token);
     }
 
@@ -35513,8 +35519,9 @@ static void test_lwmutex_delete_schedules_released_waiter(int waiter_priority) {
 }
 
 /* ---- LockLwMutexCB runs the thread's callbacks while it waits ----------------------
- * PPSSPP-derived, not PSP-measured: a callback pending when the lock would block runs
- * before the block, the wait is callback-capable, and the lock is still granted after.
+ * PSPAutotests tests/threads/lwmutex/callbacks.expected (e37443a6, recorded on a PSP): a
+ * callback pending when the lock would block runs before the block, and the lock is still
+ * granted after. That the wait is marked callback-capable is this runtime's own state.
  * MUTANT: route h_LockLwMutexCB through the plain wait -- the callback never runs and the
  * wait is not marked callback-capable. */
 #define RV_CB_ENTRY 0x089b8000u
@@ -53901,7 +53908,9 @@ static void test_atrac_set_entry_points_1379(void) {
  * check the OMA/AA3 header and fail closed for a well-formed one (the AA3
  * container is not modelled). sceAtracReinit(at3Count, at3plusCount) ignored
  * its counts; it now reserves ID slots per codec. Error codes and the Reinit
- * budget come from the public PPSSPP reference and are not measured on a PSP. */
+ * budget come from the public PPSSPP reference. The NO_MEMORY pinned here is this
+ * runtime's answer: PSPAutotests tests/audio/atrac/ids.expected (e37443a6, recorded
+ * on a PSP) has 0x80000022 beyond the budget (#2807). */
 #define NID_SCE_ATRAC_SET_AA3_DATA_AND_GET_ID             0x5622b7c1u
 #define NID_SCE_ATRAC_SET_AA3_HALFWAY_BUFFER_AND_GET_ID   0x5dd66588u
 #define AT1379_NID_REINIT          0x132f1ecau
