@@ -62,7 +62,7 @@ void flash0_user_data_root(char *dst, size_t capacity);
 #ifdef SR_GUI_PRESENT_SELFTEST
 #include "overlay/nk_overlay.h"  /* the pause display rows' actions and pacing choices */
 #ifdef SR_SDL3VK
-bool nk_overlay_system_choice(const char *choice, bool system);
+#include "overlay/overlay_host.h" /* the pause loop's pages, stubbed at the end of this file */
 #endif
 #endif
 #ifdef _WIN32
@@ -3291,12 +3291,16 @@ pace:
     return accepted;
 }
 
+#endif /* !SR_GUI_PRESENT_SELFTEST */
+
+#ifndef SR_GUI_DIALOG_RENDER_SELFTEST
 /* ---- in-game pause presenter (#1159) -------------------------------------------------
  * The scheduler stops the game at a switch point and calls these from its pause loop
  * (SrPauseHost, sched.c). While paused the window shows the frame the guest last had
- * displayed under the overlay scrim, redrawn at the display rate, and only waits on events
- * while minimised. The overlay owns all input: the game reads a released pad, and a button
- * held when the overlay closes stays hidden from the game until it is let go (sdl3vk.h).
+ * displayed under the overlay scrim. A picture is drawn and presented when something on it
+ * changed or the window may have lost the last one, at most once per display period; a still
+ * menu waits on events (#5042). The overlay owns all input: the game reads a released pad, and a
+ * button held when the overlay closes stays hidden from the game until it is let go (sdl3vk.h).
  * These repeat presents are not guest presents: they never reach the frame capture, the
  * headless acceptance count, the first-frame milestone or the guest frame rate. */
 #ifdef SR_SDL3VK
@@ -3307,13 +3311,26 @@ static int          s_pause_base_dirty;  /* the frozen frame under the scrim mus
 static int          s_pause_base_upload; /* s_pause_base changed and must be uploaded to the GPU */
 static int          s_pause_have_frame;  /* s_px holds the frozen game frame */
 static int          s_pause_failure_reported;
-static uint64_t     s_pause_next_ns;
+static uint64_t     s_pause_next_ns;     /* the next pass is due; 0 is now */
+static uint64_t     s_pause_refresh_ns;  /* a still menu is drawn again (PAUSE_REFRESH_NS) */
+static uint64_t     s_pause_shown_gen;   /* the swapchain the last picture was presented on */
 static SDL_Surface  *s_pause_base;       /* the frozen frame under the scrim, at the canvas size */
 static SDL_Surface  *s_pause_surface;    /* transparent premultiplied-alpha menu layer (#5041) */
 static SDL_Renderer *s_pause_ren;        /* draws the pages into s_pause_surface */
 
+/* A still menu is drawn and presented again this long after its last picture (#5042). That a
+ * display keeps an unchanged picture is not checked on every Android driver, and a few things on
+ * the menu change with no event: the texture dump's count of files, which its writer still raises,
+ * and the system's contrast and motion settings. Once a second costs next to nothing. */
+#define PAUSE_REFRESH_NS 1000000000ull
+/* The longest one wait for events lasts, minimised or still: between two passes the scheduler's
+ * pause loop looks for a stop and for the end of a scripted pause (sched_pause_run). */
+#define PAUSE_WAIT_MAX_NS 100000000ull
+
 /* Numeric pause-loop timing summary (#5041): reset on enter, logged once on leave.
- * Prints numbers and dimensions only (no title, disc ID, path or device serial). */
+ * Prints numbers and dimensions only (no title, disc ID, path or device serial). The interval
+ * figures and `late` compare presents that followed each other at the display rate; the time a
+ * still menu rests between two pictures is not one of them (#5042). */
 #define PAUSE_STATS_BINS 64u   /* 0.5 ms per bin up to 32 ms, plus one overflow bin */
 typedef struct PauseStats {
     int      canvas_w, canvas_h;
@@ -3381,18 +3398,7 @@ static void gui_pause_stats_log(void) {
 static NkOverlayHost *s_pause_host;      /* the pages; NULL shows the base and the notice (no SDL3_ttf or fonts) */
 static int          s_pause_host_tried;
 static char         s_pause_host_error[256];  /* why the pages could not load: the notice's why */
-static int          s_pause_notice_unfit_reported;
-static NkOverlayControls s_pause_controls;
-/* The developer pages (#314), filled only in developer mode. */
-static NkOverlayVram s_pause_vram;
-static NkOverlayVramCapture s_pause_vram_captures[NK_OVERLAY_VRAM_CAPTURES];
-static NkUiImage     s_pause_vram_image;
-static uint32_t     *s_pause_vram_px;    /* the decoded window, GE_VRAM_VIEW_MAX_* words */
-static NkOverlayProfile s_pause_profile;
-static SrPerfLiveRow s_pause_profile_rows[SR_PERF_LIVE_ROWS];
-static char          s_pause_profile_top[2][64];
-
-int sr_savedata_pause_busy(void);   /* hle.c: a save is in progress, so quitting is refused */
+static NkOverlayVram s_pause_vram;       /* the developer pages' (#314) */
 
 static void gui_pause_free_canvas(void) {
     nk_overlay_host_unbind(s_pause_host);
@@ -3403,6 +3409,36 @@ static void gui_pause_free_canvas(void) {
     s_pause_surface = NULL;
     s_pause_base = NULL;
 }
+
+#ifdef SR_GUI_PRESENT_SELFTEST
+/* The pause loop's test drives the loop below: it has its own clock and stands in for the frozen
+ * frame, the drawing and the run's stop (pause_test_*, at the end of this file). */
+#define gui_pause_now_ns       pause_test_now_ns
+#define gui_ui_root            pause_test_ui_root
+#define gui_pause_freeze       pause_test_freeze
+#define gui_pause_compose      pause_test_compose
+#define gui_stop_requested     pause_test_stop_requested
+#define sdl3vk_set_play_paused pause_test_play_paused
+static uint64_t pause_test_now_ns(void);
+static const char *pause_test_ui_root(char *out, size_t cap);
+static int pause_test_freeze(void);
+static int pause_test_compose(int w, int h, int rgba);
+static int pause_test_stop_requested(void);
+static void pause_test_play_paused(int paused);
+#else
+static uint64_t gui_pause_now_ns(void) { return SDL_GetTicksNS(); }
+
+static int          s_pause_notice_unfit_reported;
+static NkOverlayControls s_pause_controls;
+/* The developer pages (#314), filled only in developer mode. */
+static NkOverlayVramCapture s_pause_vram_captures[NK_OVERLAY_VRAM_CAPTURES];
+static NkUiImage     s_pause_vram_image;
+static uint32_t     *s_pause_vram_px;    /* the decoded window, GE_VRAM_VIEW_MAX_* words */
+static NkOverlayProfile s_pause_profile;
+static SrPerfLiveRow s_pause_profile_rows[SR_PERF_LIVE_ROWS];
+static char          s_pause_profile_top[2][64];
+
+int sr_savedata_pause_busy(void);   /* hle.c: a save is in progress, so quitting is refused */
 
 /* The frame under the overlay is the displayed framebuffer as it is now. A framebuffer the
  * GPU rasterizer drew is brought back to guest memory first, the coherence step the keyboard
@@ -3826,6 +3862,8 @@ static int gui_pause_compose(int w, int h, int rgba) {
     return 1;
 }
 
+#endif /* !SR_GUI_PRESENT_SELFTEST */
+
 /* Every input and window event while the overlay is open (sdl3vk_set_input_claim). Guide
  * closes it from any page. The pages take the rest: Esc and the pad's back button go back a
  * page (and resume from the menu), F1 and the pad's Start resume. Without the pages, Esc,
@@ -3842,11 +3880,19 @@ static void gui_pause_input(const void *event, void *user) {
         }
         break;
     case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
+    case SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED:
         s_pause_dirty = 1;
         s_pause_base_dirty = 1;
         s_pause_next_ns = 0;
         break;
+    /* The window is back, was covered or was turned (on Android a turned screen gets a new
+     * swapchain): it may have lost the picture. */
     case SDL_EVENT_WINDOW_EXPOSED:
+    case SDL_EVENT_WINDOW_SHOWN:
+    case SDL_EVENT_WINDOW_RESTORED:
+    case SDL_EVENT_DID_ENTER_FOREGROUND:
+    case SDL_EVENT_DISPLAY_ORIENTATION:
+        s_pause_dirty = 1;
         s_pause_next_ns = 0;
         break;
     default:
@@ -3882,6 +3928,7 @@ void gui_pause_enter(void) {
     s_pause_base_dirty = 1;
     s_pause_base_upload = 0;
     s_pause_next_ns = 0;
+    s_pause_refresh_ns = 0;
     memset(&s_pause_stats, 0, sizeof(s_pause_stats));
     sdl3vk_set_input_claim(gui_pause_input, NULL);
     s_buttons = 0;
@@ -3919,19 +3966,37 @@ static SrPauseFrame gui_pause_quit(void) {
     gui_quit_request();
     return gui_stop_requested() ? SR_PAUSE_FRAME_CONTINUE : SR_PAUSE_FRAME_RESUME;
 }
+
+/* When the pass after the one at `now` is due. A picture still owed, and one the pages change by
+ * themselves (a held direction's next repeat, a transition), is due no sooner than the display
+ * takes it; a still menu waits for its refresh. An event that changes the picture makes the pass
+ * due at once (gui_pause_input). */
+static uint64_t gui_pause_next_due(uint64_t now, uint64_t period) {
+    uint64_t due = s_pause_refresh_ns;
+    double at_s = 0.0;
+    if (s_pause_dirty) return now + period;
+    if (nk_overlay_host_next_wake(s_pause_host, (double)now / 1e9, &at_s)) {
+        /* A microsecond late, so rounding never makes the pass early for its repeat. */
+        const uint64_t at_ns = (uint64_t)(at_s * 1e9) + 1000u;
+        if (at_ns < due) due = at_ns;
+    }
+    return due > now + period ? due : now + period;
+}
 #endif
 
 SrPauseFrame gui_pause_frame(void) {
 #ifdef SR_SDL3VK
     if (!s_sdl3 || !s_pause_open) return SR_PAUSE_FRAME_RESUME;
-    uint64_t now = SDL_GetTicksNS();
-    uint32_t wait_ms = 100u;   /* minimised: wait on events, waking for the stop hook */
-    if (!sdl3vk_window_minimized())
-        wait_ms = s_pause_next_ns > now ? (uint32_t)((s_pause_next_ns - now + 999999u) / 1000000u) : 0u;
-    if (wait_ms) sdl3vk_wait_events(wait_ms);
+    uint64_t now = gui_pause_now_ns();
+    uint64_t wait_ns = PAUSE_WAIT_MAX_NS;
+    if (!sdl3vk_window_minimized()) {
+        const uint64_t due_ns = s_pause_next_ns > now ? s_pause_next_ns - now : 0u;
+        if (due_ns < wait_ns) wait_ns = due_ns;
+    }
+    if (wait_ns) sdl3vk_wait_events((uint32_t)((wait_ns + 999999u) / 1000000u));
     if (!sdl3vk_poll()) return gui_pause_quit();
     if (s_pause_resume) return SR_PAUSE_FRAME_RESUME;
-    now = SDL_GetTicksNS();
+    now = gui_pause_now_ns();
     if (sdl3vk_window_minimized() || now < s_pause_next_ns) return SR_PAUSE_FRAME_CONTINUE;
     s_pause_stats.loops++;
     uint64_t period = sdl3vk_display_period_ns();
@@ -3939,7 +4004,8 @@ SrPauseFrame gui_pause_frame(void) {
     s_pause_next_ns = now + eff_period;
     s_pause_stats.period_us = eff_period / 1000u;
     /* A held direction repeats, and a new page's second frame navigates by its layout. */
-    if (nk_overlay_host_due(s_pause_host, (double)now / 1e9)) s_pause_dirty = 1;
+    if (nk_overlay_host_due(s_pause_host, (double)now / 1e9) || now >= s_pause_refresh_ns)
+        s_pause_dirty = 1;
 
     int w = 0, h = 0, rgba = 0;
     const int extent = sdl3vk_overlay_extent(&w, &h, &rgba);
@@ -3947,42 +4013,47 @@ SrPauseFrame gui_pause_frame(void) {
      * pause as a failed overlay present below does: the game meets the same terminal renderer. */
     if (extent < 0) return SR_PAUSE_FRAME_RESUME;
     if (extent == 0) return SR_PAUSE_FRAME_CONTINUE;
+    /* A new swapchain (a resize, a replaced window surface) has no picture yet. */
+    if (sdl3vk_swapchain_generation() != s_pause_shown_gen) s_pause_dirty = 1;
+    if (!s_pause_dirty) {
+        s_pause_next_ns = gui_pause_next_due(now, eff_period);
+        s_pause_stats.last_present_ns = 0;
+        return SR_PAUSE_FRAME_CONTINUE;
+    }
     s_pause_stats.display_w = w;
     s_pause_stats.display_h = h;
-    const void *base_px = NULL, *menu_px = NULL;
-    int base_pitch = 0, menu_pitch = 0, pw = 0, ph = 0;
-    if (s_pause_dirty) {
-        s_pause_dirty = 0;
-        const uint64_t t_comp0 = SDL_GetTicksNS();
-        const int composed = gui_pause_compose(w, h, rgba);
-        s_pause_stats.compose_ns += SDL_GetTicksNS() - t_comp0;
-        s_pause_stats.changed++;
-        if (!composed) {
-            if (!s_pause_failure_reported) {
-                s_pause_failure_reported = 1;
-                fprintf(stderr, "SR_PAUSE: the overlay image (%dx%d) could not be drawn: %s\n",
-                        w, h, SDL_GetError());
-            }
-            s_pause_dirty = 1;
-            /* A Resume chosen on the frame that failed is still carried out. */
-            return s_pause_resume ? SR_PAUSE_FRAME_RESUME : SR_PAUSE_FRAME_CONTINUE;
+    s_pause_dirty = 0;
+    const uint64_t t_comp0 = gui_pause_now_ns();
+    const int composed = gui_pause_compose(w, h, rgba);
+    s_pause_stats.compose_ns += gui_pause_now_ns() - t_comp0;
+    s_pause_stats.changed++;
+    if (!composed) {
+        if (!s_pause_failure_reported) {
+            s_pause_failure_reported = 1;
+            fprintf(stderr, "SR_PAUSE: the overlay image (%dx%d) could not be drawn: %s\n",
+                    w, h, SDL_GetError());
         }
-        if (s_pause_resume) return SR_PAUSE_FRAME_RESUME;
-        base_px = s_pause_base_upload ? s_pause_base->pixels : NULL;
-        base_pitch = s_pause_base_upload ? s_pause_base->pitch : 0;
-        menu_px = s_pause_surface->pixels;
-        menu_pitch = s_pause_surface->pitch;
-        pw = s_pause_surface->w;
-        ph = s_pause_surface->h;
-        s_pause_stats.canvas_w = pw;
-        s_pause_stats.canvas_h = ph;
+        s_pause_dirty = 1;
+        /* A Resume chosen on the frame that failed is still carried out. */
+        return s_pause_resume ? SR_PAUSE_FRAME_RESUME : SR_PAUSE_FRAME_CONTINUE;
     }
-    const uint64_t t_pres0 = SDL_GetTicksNS();
+    if (s_pause_resume) return SR_PAUSE_FRAME_RESUME;
+    const void *base_px = s_pause_base_upload ? s_pause_base->pixels : NULL;
+    const int base_pitch = s_pause_base_upload ? s_pause_base->pitch : 0;
+    const void *menu_px = s_pause_surface->pixels;
+    const int menu_pitch = s_pause_surface->pitch;
+    const int pw = s_pause_surface->w;
+    const int ph = s_pause_surface->h;
+    s_pause_stats.canvas_w = pw;
+    s_pause_stats.canvas_h = ph;
+    const uint64_t t_pres0 = gui_pause_now_ns();
     int presented = sdl3vk_present_overlay_layers(base_px, base_pitch, menu_px, menu_pitch, pw, ph);
-    const uint64_t t_pres1 = SDL_GetTicksNS();
+    const uint64_t t_pres1 = gui_pause_now_ns();
     s_pause_stats.present_ns += t_pres1 - t_pres0;
     if (presented == 1) {
         s_pause_base_upload = 0;
+        s_pause_shown_gen = sdl3vk_swapchain_generation();
+        s_pause_refresh_ns = t_pres1 + PAUSE_REFRESH_NS;
         s_pause_stats.presents++;
         if (s_pause_stats.last_present_ns) {
             const uint64_t dt = t_pres1 - s_pause_stats.last_present_ns;
@@ -3996,6 +4067,8 @@ SrPauseFrame gui_pause_frame(void) {
             s_pause_stats.hist[bin]++;
         }
         s_pause_stats.last_present_ns = t_pres1;
+        s_pause_next_ns = gui_pause_next_due(now, eff_period);
+        if (s_pause_next_ns > now + eff_period) s_pause_stats.last_present_ns = 0;   /* a rest */
     }
     if (presented == 0) return gui_pause_quit();
     if (presented == 2) {
@@ -4033,6 +4106,9 @@ void gui_pause_leave(void) {
 #endif
 }
 
+#endif /* !SR_GUI_DIALOG_RENDER_SELFTEST */
+
+#ifndef SR_GUI_PRESENT_SELFTEST
 #if defined(SR_SDL3VK) || defined(_WIN32)
 /* Releases the presenter in reverse of gui_init: the pause canvas, the GPU GE (its objects live
  * on the presenter's device), the SDL3/Vulkan presenter, then the GDI window and the frame copy.
@@ -4929,6 +5005,291 @@ static void selftest_picture_shape_reaches_the_wings(void) {
     gui_wide_release();
     s_stub_wide_window_known = 0;
     g_ace_on = 0;
+}
+
+/* ---- the pause loop (gui_pause_frame, #5042) ------------------------------------------------
+ * The real enter, input claim, frame and leave run on a clock of the test's own. Stubbed are the
+ * presenter, whose wait for events moves that clock and whose poll hands the events that have come
+ * to the claim; the drawing; and the pages, which ask for two frames as they open, as
+ * overlay_host.c's do, and repeat a held Down 400 ms after its press and every 100 ms from then. */
+enum { PAUSE_TEST_EVENTS = 8 };
+static struct {
+    uint64_t now;
+    uint64_t run_end;        /* pause_test_run's: a wait ends there too */
+    uint64_t period;
+    Sdl3VkInputSink sink;
+    void *sink_user;
+    struct { uint64_t at; SDL_Event ev; } events[PAUSE_TEST_EVENTS];
+    int event_count;
+    int play_paused;         /* sdl3vk_set_play_paused's last word */
+    int minimized;
+    int extent;              /* sdl3vk_overlay_extent's answer */
+    uint64_t generation;     /* the swapchain's */
+    int present_result;
+    unsigned presents;       /* asked for */
+    unsigned base_uploads;   /* of those, with a new base layer */
+    unsigned composes;
+    int page_open;
+    int page_frames;
+    int moving_frames;       /* a transition's frames still to draw */
+    int held;
+    double repeat_at;
+    unsigned repeats;        /* moves the held direction made */
+    uint64_t repeat_ns[32];
+} s_pt;
+
+static uint64_t pause_test_now_ns(void) { return s_pt.now; }
+static const char *pause_test_ui_root(char *out, size_t cap) { (void)out; (void)cap; return NULL; }
+static int pause_test_freeze(void) { return 0; }
+static int pause_test_stop_requested(void) { return 0; }
+static void pause_test_play_paused(int paused) { s_pt.play_paused = paused; }
+SrPauseSource sched_pause_source(void) { return SR_PAUSE_SRC_USER; }
+uint32_t sdl3vk_pad_in_use(void) { return 0; }
+void sdl3vk_overlay_release(void) {}
+int sdl3vk_window_minimized(void) { return s_pt.minimized; }
+uint64_t sdl3vk_display_period_ns(void) { return s_pt.period; }
+uint64_t sdl3vk_swapchain_generation(void) { return s_pt.generation; }
+void sdl3vk_set_input_claim(Sdl3VkInputSink sink, void *user) {
+    s_pt.sink = sink;
+    s_pt.sink_user = user;
+}
+void sdl3vk_wait_events(uint32_t timeout_ms) {
+    uint64_t until = s_pt.now + timeout_ms * SELFTEST_MS_NS;
+    /* The scheduler looks for a stop between two frames, so no wait is long. */
+    assert(timeout_ms >= 1u && timeout_ms <= 100u);
+    if (s_pt.event_count && s_pt.events[0].at < until) until = s_pt.events[0].at;
+    if (until > s_pt.run_end) until = s_pt.run_end;
+    if (until > s_pt.now) s_pt.now = until;
+}
+int sdl3vk_poll(void) {
+    while (s_pt.event_count && s_pt.events[0].at <= s_pt.now) {
+        SDL_Event ev = s_pt.events[0].ev;
+        s_pt.event_count--;
+        memmove(&s_pt.events[0], &s_pt.events[1],
+                (size_t)s_pt.event_count * sizeof(s_pt.events[0]));
+        s_pt.sink(&ev, s_pt.sink_user);
+    }
+    return 1;
+}
+int sdl3vk_overlay_extent(int *w, int *h, int *rgba) {
+    *w = 64;
+    *h = 32;
+    *rgba = 1;
+    return s_pt.extent;
+}
+int sdl3vk_present_overlay_layers(const void *base_px, int base_pitch, const void *menu_px,
+                                  int menu_pitch, int w, int h) {
+    (void)base_pitch;
+    (void)menu_pitch;
+    assert(menu_px && w > 0 && h > 0);
+    s_pt.presents++;
+    s_pt.base_uploads += base_px != NULL;
+    return s_pt.present_result;
+}
+
+static bool pause_test_wake(double now_s, double *at_s) {
+    if (s_pt.page_frames < 2 || s_pt.moving_frames > 0) {
+        *at_s = now_s;
+        return true;
+    }
+    if (s_pt.held) *at_s = s_pt.repeat_at;
+    return s_pt.held != 0;
+}
+NkOverlayHost *nk_overlay_host_create(const char *ui_root, char *error, size_t error_size) {
+    (void)ui_root;
+    (void)error;
+    (void)error_size;
+    return (NkOverlayHost *)&s_pt;   /* any non-NULL handle: never dereferenced */
+}
+void nk_overlay_host_open(NkOverlayHost *host, NkOverlayOpenReason reason, uint32_t pad_in_use) {
+    (void)reason;
+    (void)pad_in_use;
+    s_pt.page_open = host != NULL;
+    s_pt.page_frames = 0;
+}
+void nk_overlay_host_close(NkOverlayHost *host) { (void)host; s_pt.page_open = 0; }
+void nk_overlay_host_unbind(NkOverlayHost *host) { (void)host; }
+bool nk_overlay_host_is_open(const NkOverlayHost *host) { return host && s_pt.page_open; }
+bool nk_overlay_host_next_wake(const NkOverlayHost *host, double now_s, double *at_s) {
+    return nk_overlay_host_is_open(host) && pause_test_wake(now_s, at_s);
+}
+bool nk_overlay_host_due(const NkOverlayHost *host, double now_s) {
+    double at = 0.0;
+    return nk_overlay_host_next_wake(host, now_s, &at) && now_s >= at;
+}
+bool nk_overlay_host_event(NkOverlayHost *host, const union SDL_Event *event) {
+    (void)host;
+    if (event->type != SDL_EVENT_KEY_DOWN && event->type != SDL_EVENT_KEY_UP) return false;
+    s_pt.held = event->type == SDL_EVENT_KEY_DOWN && event->key.key == SDLK_DOWN;
+    s_pt.repeat_at = (double)s_pt.now / 1e9 + 0.4;
+    return event->type == SDL_EVENT_KEY_DOWN;
+}
+
+static int pause_test_compose(int w, int h, int rgba) {
+    (void)rgba;
+    if (!s_pause_surface) {
+        s_pause_surface = SDL_CreateSurface(w, h, SDL_PIXELFORMAT_RGBA32);
+        s_pause_base = SDL_CreateSurface(w, h, SDL_PIXELFORMAT_RGBA32);
+        assert(s_pause_surface && s_pause_base);
+        s_pause_base_dirty = 1;
+    }
+    if (s_pause_base_dirty) {
+        s_pause_base_dirty = 0;
+        s_pause_base_upload = 1;
+    }
+    s_pt.composes++;
+    if (s_pt.page_frames < 2) s_pt.page_frames++;
+    else if (s_pt.moving_frames > 0) s_pt.moving_frames--;
+    while (s_pt.held && (double)s_pt.now / 1e9 >= s_pt.repeat_at) {
+        assert(s_pt.repeats < sizeof(s_pt.repeat_ns) / sizeof(s_pt.repeat_ns[0]));
+        s_pt.repeat_ns[s_pt.repeats++] = s_pt.now;
+        s_pt.repeat_at += 0.1;
+    }
+    return 1;
+}
+
+/* Runs the scheduler's pause loop for `ms`; returns the presents it made. */
+static unsigned pause_test_run(uint64_t ms) {
+    const unsigned before = s_pt.presents;
+    unsigned passes = 0;
+    s_pt.run_end = s_pt.now + ms * SELFTEST_MS_NS;
+    while (s_pt.now < s_pt.run_end) {
+        assert(gui_pause_frame() == SR_PAUSE_FRAME_CONTINUE);
+        assert(++passes < 100000u);   /* a loop that waits for nothing spins */
+    }
+    return s_pt.presents - before;
+}
+
+static SDL_Event *pause_test_event(uint64_t in_ms, SDL_EventType type) {
+    assert(s_pt.event_count < PAUSE_TEST_EVENTS);
+    s_pt.events[s_pt.event_count].at = s_pt.now + in_ms * SELFTEST_MS_NS;
+    SDL_Event *ev = &s_pt.events[s_pt.event_count++].ev;
+    memset(ev, 0, sizeof(*ev));
+    ev->type = type;
+    return ev;
+}
+
+/* Opens the menu afresh and draws its first frames. */
+static void pause_test_open(uint64_t period) {
+    memset(&s_pt, 0, sizeof(s_pt));
+    s_pt.now = SELFTEST_T0_NS;
+    s_pt.period = period;
+    s_pt.extent = 1;
+    s_pt.generation = 7;
+    s_pt.present_result = 1;
+    gui_pause_enter();
+    assert(s_pause_open && s_pt.play_paused && s_pt.sink == gui_pause_input);
+    /* The pages lay themselves out on the first frame and navigate from the second. */
+    assert(pause_test_run(100) == 2u && s_pt.base_uploads == 1u);
+}
+
+static void selftest_pause_loop_presents_only_changes(void) {
+    static const uint64_t periods[] = { 8333333ull, 16683333ull };   /* a 120 Hz screen, the PSP's */
+    static const SDL_EventType exposing[] = {
+        SDL_EVENT_WINDOW_EXPOSED, SDL_EVENT_WINDOW_SHOWN, SDL_EVENT_WINDOW_RESTORED,
+        SDL_EVENT_DID_ENTER_FOREGROUND, SDL_EVENT_DISPLAY_ORIENTATION,
+    };
+    const int sdl3 = s_sdl3;
+    s_sdl3 = 1;
+    for (size_t p = 0; p < sizeof(periods) / sizeof(periods[0]); p++) {
+        const uint64_t period = periods[p];
+
+        /* A still menu presents nothing; its refresh is one picture a second. */
+        pause_test_open(period);
+        assert(pause_test_run(800) == 0u);
+        assert(pause_test_run(5000) == 5u);
+        /* Those rests are not late frames. */
+        assert(s_pause_stats.late == 0u && s_pause_stats.interval_count == 1u);
+        gui_pause_leave();
+
+        /* A key is one picture, at once and not at the next refresh or tick. */
+        pause_test_open(period);
+        pause_test_event(50, SDL_EVENT_KEY_DOWN)->key.key = SDLK_RETURN;
+        assert(pause_test_run(49) == 0u);
+        assert(pause_test_run(2) == 1u);
+        assert(pause_test_run(500) == 0u);
+        /* An event that changes nothing is no picture. */
+        pause_test_event(10, SDL_EVENT_MOUSE_MOTION);
+        assert(pause_test_run(100) == 0u);
+        gui_pause_leave();
+
+        /* A resize is one picture with a new base; a window that may have lost its picture gets
+         * one with the base it has. */
+        pause_test_open(period);
+        pause_test_event(10, SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED);
+        assert(pause_test_run(500) == 1u && s_pt.base_uploads == 2u);
+        for (size_t i = 0; i < sizeof(exposing) / sizeof(exposing[0]); i++) {
+            pause_test_event(10, exposing[i]);
+            assert(pause_test_run(500) == 1u && s_pt.base_uploads == 2u);
+        }
+        gui_pause_leave();
+
+        /* A new swapchain has no picture yet: the next pass gives it one. */
+        pause_test_open(period);
+        assert(pause_test_run(100) == 0u);
+        s_pt.generation++;
+        s_pause_next_ns = 0;
+        assert(pause_test_run(500) == 1u);
+        gui_pause_leave();
+
+        /* Minimised, nothing is presented, not even the refresh. */
+        pause_test_open(period);
+        s_pt.minimized = 1;
+        assert(pause_test_run(3000) == 0u);
+        s_pt.minimized = 0;
+        pause_test_event(0, SDL_EVENT_WINDOW_RESTORED);
+        assert(pause_test_run(500) == 1u);
+        gui_pause_leave();
+
+        /* A transition is drawn at the display's rate until it ends. */
+        pause_test_open(period);
+        s_pt.moving_frames = 10;
+        pause_test_event(10, SDL_EVENT_KEY_DOWN)->key.key = SDLK_RETURN;
+        assert(pause_test_run(500) == 10u && s_pt.moving_frames == 0);
+        assert(s_pause_stats.late == 0u && s_pause_stats.interval_count == 1u + 9u);
+        gui_pause_leave();
+
+        /* A held direction repeats as often as before: each move is on screen within one display
+         * period of its time, and there is no picture between two moves. */
+        pause_test_open(period);
+        pause_test_event(10, SDL_EVENT_KEY_DOWN)->key.key = SDLK_DOWN;
+        const uint64_t pressed = s_pt.events[0].at;
+        pause_test_event(1460, SDL_EVENT_KEY_UP)->key.key = SDLK_DOWN;
+        assert(pause_test_run(1500) == 1u + 11u && s_pt.repeats == 11u);
+        for (unsigned i = 0; i < s_pt.repeats; i++) {
+            const uint64_t want = pressed + (400u + 100u * i) * SELFTEST_MS_NS;
+            assert(s_pt.repeat_ns[i] + 1000u >= want && s_pt.repeat_ns[i] <= want + period + SELFTEST_MS_NS);
+        }
+        assert(pause_test_run(800) == 0u);
+        gui_pause_leave();
+
+        /* A picture that did not reach the screen is owed: drawn again at the display's rate. */
+        pause_test_open(period);
+        s_pt.present_result = -1;
+        pause_test_event(10, SDL_EVENT_KEY_DOWN)->key.key = SDLK_RETURN;
+        const unsigned tries = pause_test_run(500);
+        assert(tries > 10u && tries <= 490u * SELFTEST_MS_NS / period + 2u);
+        s_pt.present_result = 1;
+        assert(pause_test_run(500) == 1u);
+        /* Composed for another extent: composed again, base and all. */
+        s_pt.present_result = 2;
+        const unsigned bases = s_pt.base_uploads;
+        pause_test_event(0, SDL_EVENT_KEY_DOWN)->key.key = SDLK_RETURN;
+        assert(gui_pause_frame() == SR_PAUSE_FRAME_CONTINUE);
+        s_pt.present_result = 1;
+        assert(pause_test_run(500) == 1u && s_pt.base_uploads == bases + 1u);
+        /* No image can be shown for a while: the picture is shown once one can. */
+        s_pt.extent = 0;
+        pause_test_event(0, SDL_EVENT_KEY_DOWN)->key.key = SDLK_RETURN;
+        assert(pause_test_run(300) == 0u);
+        s_pt.extent = 1;
+        assert(pause_test_run(500) == 1u);
+        gui_pause_leave();
+        assert(!s_pause_open && !s_pt.play_paused && s_pt.sink == NULL);
+    }
+    s_pause_host = NULL;
+    s_pause_host_tried = 0;
+    s_sdl3 = sdl3;
 }
 
 /* ---- a held frame the display could not take (SDL3VK_PRESENT_DISPLAY_BUSY) ---------------
@@ -6329,7 +6690,6 @@ static char s_stub_ace_ui_last_toast_head[64], s_stub_ace_ui_last_toast[256];
 
 int sr_msgdialog_overlay_active(void) { return s_stub_msg_active; }
 int sr_dialog_ui_msg_awaiting_draw(void) { return 0; }
-int sdl3vk_poll(void) { return 1; }
 uint32_t sdl3vk_take_pad_pulses(void) { return 0u; }
 const MsgDialogOverlay *sr_msgdialog_overlay_view(void) { return &s_stub_msg_view; }
 int sr_savelist_overlay_active(void) { return s_stub_list_active; }
@@ -7092,6 +7452,7 @@ int main(int argc, char **argv) {
     selftest_display_unsupported_is_a_named_stop(argv[0]);
     selftest_stick_dead_zone_from_profile();
     selftest_picture_shape_reaches_the_wings();
+    selftest_pause_loop_presents_only_changes();
     selftest_busy_display_keeps_real_frames();
     selftest_consecutive_flips_are_not_held();
     selftest_render_fallback_rule(argc, argv);
