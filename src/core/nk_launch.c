@@ -3363,9 +3363,7 @@ void nk_launch_stop(NkLaunchSession *session) {
         if (nk_launch_is_running(session)) return;
     } else if (session->is_running) {
         nk_platform_terminate_process(&session->process);
-        /* No process ID yet (Android, before the title's process exists): there is no
-           program to wait for. Desktop children always have one. */
-        if (session->process.is_active && session->process.process_id > 0) {
+        if (session->process.is_active) {
             fprintf(stderr, "[LAUNCH] Stop: the game's process %d had not ended after it was "
                             "stopped; it may still be writing\n", session->process.process_id);
             session->stop_pending = true;

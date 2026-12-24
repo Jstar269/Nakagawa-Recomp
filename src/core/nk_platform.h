@@ -813,6 +813,9 @@ typedef struct {
        child and a title is another app process: the process calls below take this handle
        down the fork/exec route instead of the title route. False everywhere else. */
     bool tool_child;
+    /* Set by nk_platform_terminate_process for an Android title, whose process may not exist
+       yet: every later look at it ends it, or keeps it from starting. False everywhere else. */
+    bool stop_requested;
 } NkProcessHandle;
 
 /* What the OS error a refused process start carries says about the refusal.
@@ -970,7 +973,8 @@ bool nk_platform_bring_process_window_to_front(const NkProcessHandle *process);
    and reaps the child (up to about 3 s). Win32 terminates its job and the process and waits
    up to NK_PLATFORM_TERMINATE_WAIT_MS. On both, is_active stays true when it had not ended
    by then, and the handle stays valid for a later nk_platform_is_process_running. The
-   caller's thread blocks for that wait. */
+   caller's thread blocks for that wait. An Android title gets SIGKILL and up to 1 s; one whose
+   process does not exist yet is told not to start, and counts as ended only once it is. */
 #define NK_PLATFORM_TERMINATE_WAIT_MS 2000
 void nk_platform_terminate_process(NkProcessHandle *process);
 void nk_platform_close_process(NkProcessHandle *process);

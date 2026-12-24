@@ -93,6 +93,17 @@ static int child_main(int argc, char **argv) {
         return 0;
     }
     if (strcmp(argv[1], "--child-exit") == 0 && argc >= 3) return atoi(argv[2]);
+    /* --child-term ends with code 6 on SIGTERM, once the named file says it waits for one. */
+    if (strcmp(argv[1], "--child-term") == 0 && argc >= 3) {
+        sigset_t term;
+        int got = 0;
+        if (sigemptyset(&term) != 0 || sigaddset(&term, SIGTERM) != 0 ||
+            sigprocmask(SIG_BLOCK, &term, NULL) != 0) return 92;
+        FILE *rf = fopen(argv[2], "w");
+        if (!rf || fclose(rf) != 0) return 91;
+        alarm(60);   /* a failed test does not leave it behind */
+        return sigwait(&term, &got) == 0 ? 6 : 90;
+    }
     if (strcmp(argv[1], "--child-tree") == 0 && argc >= 3) {
         pid_t grandchild = fork();
         if (grandchild < 0) return 98;
@@ -728,6 +739,23 @@ int main(int argc, char **argv) {
 
     nk_platform_terminate_process(&slow);
     nk_platform_close_process(&slow);
+
+    /* 1b. A child that ends itself on the stop's SIGTERM keeps its own code (#5952). */
+    printf("[POSIX_PROCESS_TEST] Subtest 1b: a stopped child's own exit code\n");
+    fflush(stdout);
+    char term_root[NK_MAX_PATH], term_ready[NK_MAX_PATH];
+    scratch_root(term_root, sizeof(term_root), "term");
+    in_dir(term_ready, term_root, "ready");
+    NkProcessHandle term;
+    memset(&term, 0, sizeof(term));
+    assert(spawn_self("--child-term", term_ready, &term));
+    for (int i = 0; i < 1000 && access(term_ready, F_OK) != 0; ++i) pause_ms(10);
+    assert(access(term_ready, F_OK) == 0);
+    nk_platform_terminate_process(&term);
+    assert(!nk_platform_is_process_running(&term));
+    assert(nk_platform_wait_process(&term, 0) == 6);
+    nk_platform_close_process(&term);
+    assert(unlink(term_ready) == 0 && rmdir(term_root) == 0);
 
     /* 2. A child that finishes inside the timeout reports its real code. */
     printf("[POSIX_PROCESS_TEST] Subtest 2: exit code within the timeout\n");

@@ -14301,6 +14301,13 @@ class NativePlayerUiTests(unittest.TestCase):
                 self.assertEqual(last["next_primary_label"], label)
                 self.assertEqual(last["next_package"], state)
                 self.assertNotIn("boundary", last["next_expect"])
+        # Its library badge too, and it is not said to be starting although no window came.
+        run = self.run_player(
+            "ready", ("WAIT_MS=300", "KEY_RETURN", "WAIT_MS=300", "CLOSE"),
+            post_build_ready=True, wait_background=True,
+            env_extra={"NK_UI_TEST_GAME_RUNNING": "stopping:TEST00006"})
+        self.assertIn("status=Ending", re.findall(r"next_ui_library_status index=\d+ (status=[^\r\n]+)",
+                                                  str(run["stdout"])))
         # Another game running leaves this title's package card alone.
         other = self.title_frame_with_a_game_running("TEST00001")
         self.assertEqual(other["next_package"], self.PACKAGE_READY)
@@ -14416,6 +14423,10 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertIn("Nakagawa Test Program is still running. Quitting closes it, and anything "
                       "since the game's last save is lost.", drawn(run))
         run, _, _ = self.leave_run("PAD_EAST", "WAIT_MS=100")
+        self.assertNotIn("is still running", drawn(run))
+        # #5952: a game already stopped was answered for, although its program still ends.
+        run, _, _ = self.leave_run("PAD_EAST", "WAIT_MS=100",
+                                   env_extra={"NK_UI_TEST_GAME_RUNNING": "stopping:TEST00005"})
         self.assertNotIn("is still running", drawn(run))
 
     def test_back_in_the_find_box_closes_only_its_keyboard(self) -> None:
@@ -14630,6 +14641,22 @@ class NativePlayerUiTests(unittest.TestCase):
         # The game stopped from the question, which then closed.
         self.assertEqual(steps[stopped[0] - 1][0], self.STOP_ROUTE)
         self.assertEqual(steps[stopped[0]][0], "2")
+
+    def test_the_stop_question_closes_once_the_game_is_stopped(self) -> None:
+        """#5952: a stop from elsewhere (the start limit) leaves nothing to ask, although the
+        game's program still ends and counts as running."""
+        run = self.run_player(
+            "ready",
+            ("WAIT_MS=300", "KEY_RETURN", "WAIT_MS=300", "KEY_RETURN", "WAIT_MS=300",
+             "GAME_STOPPING", "WAIT_MS=300", "CLOSE"),
+            post_build_ready=True, wait_background=True,
+            env_extra={"NK_UI_TEST_GAME_RUNNING": "TEST00006"})
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        routes = [frame["next_route"] for frame in frames]
+        self.assertIn(self.STOP_ROUTE, routes)
+        self.assertEqual((routes[-1], frames[-1]["game_running"], frames[-1]["next_package"]),
+                         (self.TITLE_VIEW[1], "1", self.PACKAGE_STOPPING))
 
     def game_exit_steps(self, exit_code: int,
                         before_exit: tuple[str, ...] = ()) -> list[tuple[str, str, str, str, str]]:

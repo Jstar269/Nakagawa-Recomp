@@ -597,6 +597,12 @@ int player_ui_test_next_event(const char *script, size_t *cursor,
         event->user.windowID = (Uint32)code;
         return 1;
     }
+    if (strcmp(token, "GAME_STOPPING") == 0) {
+        /* The faked game is stopped, and its program still ends (#5952). */
+        event->type = SDL_EVENT_USER;
+        event->user.code = PLAYER_UI_TEST_ACTION_GAME_STOPPING;
+        return 1;
+    }
     if (strcmp(token, "ASSERT_GAME_RUNNING") == 0) {
         event->type = SDL_EVENT_USER;
         event->user.code = PLAYER_UI_TEST_ACTION_ASSERT_GAME_RUNNING;
@@ -1710,7 +1716,8 @@ void player_ui_test_prepare_app(PlayerUiTest *t, PlayerApp *app) {
     if (t->fake_game_running) {
         /* "1": some game runs. A disc ID names the running game, whose window
            is up; "starting:<disc ID>" is that game before its window opens, and
-           "stopping:<disc ID>" is it stopped, with its program still ending. */
+           "stopping:<disc ID>" is it stopped before that window (the start limit),
+           with its program still ending. */
         const char *fake = getenv("NK_UI_TEST_GAME_RUNNING");
         bool starting = strncmp(fake, "starting:", 9) == 0;
         bool stopping = strncmp(fake, "stopping:", 9) == 0;
@@ -1728,8 +1735,8 @@ void player_ui_test_prepare_app(PlayerUiTest *t, PlayerApp *app) {
                          sizeof(app->launch_session.game_title), "%s",
                          app->games[running_index].title_name);
             }
-            app->child_window_ready = !starting;
-            app->child_first_frame = !starting;
+            app->child_window_ready = !starting && !stopping;
+            app->child_first_frame = !starting && !stopping;
         }
     }
     /* A running game or a bound executable has completed library discovery. */
@@ -2606,6 +2613,9 @@ void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *win
                 t->quit_queued = true;
                 *running = false;
             }
+        } else if (scripted_event.type == SDL_EVENT_USER &&
+                   scripted_event.user.code == PLAYER_UI_TEST_ACTION_GAME_STOPPING) {
+            if (app->is_game_running) app->game_stop = PLAYER_GAME_STOP_REQUESTED;
         } else if (scripted_event.type == SDL_EVENT_USER &&
                    scripted_event.user.code == PLAYER_UI_TEST_ACTION_ASSERT_GAME_RUNNING) {
             printf("[PLAYER_UI_TEST] assert_game_running result=%s\n",

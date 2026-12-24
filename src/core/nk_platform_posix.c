@@ -2039,6 +2039,11 @@ void nk_platform_close_process(NkProcessHandle *process) {
  * both are per-launch files in the cache folder. A title process that dies without recording a
  * status (killed, or a crash) reads as exit -1, as a signalled POSIX child does.
  *
+ * A stop can come before that process exists, and Android may still start it later (#5952). The
+ * launcher then leaves a ".stop" file beside the pid file and looks for the pid once more.
+ * TitleActivity records its pid first and looks for the ".stop" file next, before it loads any
+ * game code. Whichever comes second sees the other, so the title is killed or ends itself.
+ *
  * The app's own tool programs are the exception (nk_platform_spawn_tool). The APK ships them as
  * lib*.so files in its native library folder, the one place an app may execute from (measured on
  * an Android 16 device for #360: a program there runs, a program the app wrote is denied
@@ -2332,6 +2337,8 @@ bool nk_platform_spawn_process_at_priority(
     }
     (void)unlink(pid_file);
     (void)unlink(exit_file);
+    char stop_file[NK_MAX_PATH];
+    if (android_launch_file(serial, "stop", stop_file, sizeof(stop_file))) (void)unlink(stop_file);
     snprintf(pid_env, sizeof(pid_env), "NK_ANDROID_PID_FILE=%s", pid_file);
     snprintf(exit_env, sizeof(exit_env), "NK_ANDROID_EXIT_FILE=%s", exit_file);
 
@@ -2384,6 +2391,29 @@ static bool android_read_int(const char *path, int *out) {
     return ok;
 }
 
+static bool android_learn_pid(NkProcessHandle *process) {
+    char path[NK_MAX_PATH];
+    int value = 0;
+    if (process->process_id <= 0 &&
+        android_launch_file((unsigned)(uintptr_t)process->native_handle, "pid", path, sizeof(path)) &&
+        android_read_int(path, &value) && value > 0) {
+        process->process_id = value;
+    }
+    return process->process_id > 0;
+}
+
+/* Tells a title whose process does not exist yet not to start. The file outlives the handle:
+   the title that finds it removes it, and so does a launch of the same name. */
+static bool android_refuse_start(const NkProcessHandle *process) {
+    char path[NK_MAX_PATH];
+    if (!android_launch_file((unsigned)(uintptr_t)process->native_handle, "stop", path,
+                             sizeof(path))) return false;
+    int fd = open(path, O_WRONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0) return false;
+    close(fd);
+    return true;
+}
+
 bool nk_platform_process_priority(const NkProcessHandle *process, NkProcessPriority *out) {
     if (android_tool_child(process)) return posix_child_priority(process, out);
     return false;
@@ -2401,15 +2431,20 @@ bool nk_platform_is_process_running(NkProcessHandle *process) {
         process->is_active = false;
         return false;
     }
-    if (process->process_id <= 0) {
-        if (android_launch_file(serial, "pid", path, sizeof(path)) &&
-            android_read_int(path, &value) && value > 0) {
-            process->process_id = value;
-        } else {
-            return true;   /* the title process has not started yet */
+    if (!android_learn_pid(process)) {
+        /* The title process has not started yet. After a stop it must not start any more; while
+           that cannot be recorded it still counts as running, and the next look tries again. */
+        if (!process->stop_requested || !android_refuse_start(process)) return true;
+        if (!android_learn_pid(process)) {
+            process->cached_exit_code = -1;
+            process->has_cached_exit = true;
+            process->is_active = false;
+            return false;
         }
     }
-    if (kill((pid_t)process->process_id, 0) == 0 || errno == EPERM) return true;
+    /* After a stop each look sends the kill, so a pid learned late is not missed. */
+    if (kill((pid_t)process->process_id, process->stop_requested ? SIGKILL : 0) == 0 ||
+        errno == EPERM) return true;
     /* Gone. It may have recorded its status between the first check and now. */
     if (android_launch_file(serial, "exit", path, sizeof(path)) && android_read_int(path, &value)) {
         process->cached_exit_code = value;
@@ -2453,8 +2488,7 @@ void nk_platform_terminate_process(NkProcessHandle *process) {
         return;
     }
     if (!process || !process->is_active) return;
-    if (process->process_id <= 0) (void)nk_platform_is_process_running(process);
-    if (process->process_id > 0) (void)kill((pid_t)process->process_id, SIGKILL);
+    process->stop_requested = true;   /* nk_platform_is_process_running sends the kill */
     (void)nk_platform_wait_process(process, 1000);
 }
 
@@ -2474,6 +2508,7 @@ void nk_platform_close_process(NkProcessHandle *process) {
     process->is_active = false;
     process->has_cached_exit = false;
     process->cached_exit_code = 0;
+    process->stop_requested = false;
 }
 
 /* stdout and stderr of an app process go nowhere; copy them, line by line, to the system log

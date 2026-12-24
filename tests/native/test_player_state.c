@@ -30452,6 +30452,64 @@ static void memstick_stop_outlived(PlayerApp *app, NkLaunchSession *next,
     assert(nk_remove_utf8(release) == 0 && nk_remove_utf8(ready) == 0);
     puts("[PLAYER_STATE_TEST] a stop its program outlives keeps the stick in use PASS");
 }
+
+/* #5952: a stop with a card (a stall, the 15 s start limit) whose program outlives it shows the
+   card at the real end, with the first stop's reason and details, whatever is asked meanwhile. */
+static void memstick_stop_card_outlived(PlayerApp *app, const char *root, bool stalled) {
+    char release[NK_MAX_PATH + 32], ready[NK_MAX_PATH + 40];
+    snprintf(release, sizeof(release), "%s/outlive-card", root);
+    snprintf(ready, sizeof(ready), "%s.ready", release);
+    native_test_set_env("NK_REPEAT_LAUNCH_OUTLIVE_STOP", release);
+    native_test_set_env("NK_REPEAT_LAUNCH_EXIT_CODE", "7");
+    memset(&app->last_error, 0, sizeof(app->last_error));
+    app->active_view = VIEW_LIBRARY;
+    assert(player_app_launch_game(app, 0));
+    native_test_set_env("NK_REPEAT_LAUNCH_OUTLIVE_STOP", "");
+    native_test_set_env("NK_REPEAT_LAUNCH_EXIT_CODE", "0");
+    assert(!player_app_game_stopping(app));   /* the stop before this one has left nothing */
+    for (int i = 0; i < 400 && nk_platform_path_missing(ready); ++i) memstick_pause();
+    assert(!nk_platform_path_missing(ready));
+
+    app->launch_time_ms = 20000u;
+    if (stalled) {
+        append_boot_event_to_session(app, "BOOT_EVENT phase=stalled observation=no_new_flip "
+            "no_frame_vblanks=1800 seconds=30 ready=1 delay=2 wait=3 spin=4\n");
+        assert(!player_app_monitor_game_session(app, 50000u));
+        assert(app->stalled_game_notice_visible);
+        player_app_stop_stalled_game(app);
+    } else {
+        assert(!player_app_monitor_game_session(app, 35000u));
+    }
+    assert(player_app_game_stopping(app) && !app->last_error.error_code[0]);
+    assert(!app->stalled_game_notice_visible);
+
+    /* What it still writes opens no window and no notice; a second Stop keeps the reason. */
+    append_boot_event_to_session(app, "BOOT_EVENT phase=window_ready backend=synthetic\n");
+    append_boot_event_to_session(app, "BOOT_EVENT phase=stalled observation=no_new_flip "
+        "no_frame_vblanks=2400 seconds=40 ready=5 delay=6 wait=7 spin=8\n");
+    assert(!player_app_child_window_ready(app) && !app->stalled_game_notice_visible);
+    player_app_stop_game(app);
+    assert(player_app_game_stopping(app) && !app->last_error.error_code[0]);
+    assert(app->active_view == VIEW_LIBRARY);
+
+    write_text_file(release, "end");
+    bool ended = false;
+    for (int i = 0; i < 400 && !ended; ++i) {
+        ended = player_app_monitor_game_session(app, 60000u + (uint64_t)i);
+        if (!ended) memstick_pause();
+    }
+    assert(ended && !app->is_game_running && !player_app_game_stopping(app));
+    assert(app->active_view == VIEW_ERROR);
+    assert(strcmp(app->last_error.error_code,
+                  stalled ? "RUNTIME_NO_NEW_FRAMES" : "RUNTIME_START_TIMEOUT") == 0);
+    assert(strstr(app->last_error.details,
+                  stalled ? "no_frame_vblanks=1800 seconds=30" : "15000 ms"));
+    memset(&app->last_error, 0, sizeof(app->last_error));
+    app->active_view = VIEW_LIBRARY;
+    assert(nk_remove_utf8(release) == 0 && nk_remove_utf8(ready) == 0);
+    printf("[PLAYER_STATE_TEST] the %s card waits for the program's end PASS\n",
+           stalled ? "stall" : "start limit");
+}
 #endif
 
 static void test_memstick_stock_entry(const char *self) {
@@ -30842,6 +30900,8 @@ static void test_memstick_stock_entry(const char *self) {
 #if !defined(_WIN32) && !defined(_WIN64)
     memstick_stock_prepare(&second, &game, root);
     memstick_stop_outlived(app, &second, &paths, root);
+    memstick_stop_card_outlived(app, root, true);
+    memstick_stop_card_outlived(app, root, false);
 #else
     puts("[PLAYER_STATE_TEST] a stop its program outlives: NOT_RUN (Windows ends every program it "
          "is asked to)");

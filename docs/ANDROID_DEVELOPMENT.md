@@ -113,7 +113,10 @@ title screen measured ran at about 12 frames per second; gameplay speed remains 
   activity instead, with the same arguments and environment a desktop child gets
   (`nk_platform_spawn_process`, Android section of `src/core/nk_platform_posix.c`). The activity
   loads the title's runtime library, `libnk_title_<id>.so`, runs the runtime's `main()`, and its
-  process ends when the run ends, as a desktop child's does. The guest sees no difference.
+  process ends when the run ends, as a desktop child's does. The guest sees no difference. A stop
+  that comes before Android has started that process leaves a `title-launch-<pid>-<serial>.stop`
+  file in the app's cache folder; the activity records its process ID, finds the file and ends
+  before it loads the library (#5952).
 - **A title's window** is always fullscreen on Android, whatever Settings > Fullscreen says
   (`sdl3vk_wants_fullscreen` in `src/rt/gpu_sdl3vk/sdl3vk.c`). SDL turns it into sticky
   immersive mode: the status bar and the navigation bar or gesture line are hidden (a swipe from
