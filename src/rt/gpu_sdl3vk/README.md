@@ -382,7 +382,10 @@ go on decides the transition:
 - A lost window surface (`VK_ERROR_SURFACE_LOST_KHR` from an acquire or a present, or SDL's
   background events: Android destroys the window's surface in the background) is replaced
   (#360): once the queue is idle the swapchain and the `VkSurfaceKHR` are destroyed, a new
-  surface is made for the same window with `SDL_Vulkan_CreateSurface`, its present support is
+  surface is made for the same window with `SDL_Vulkan_CreateSurface` (on Android from the
+  activity's `Surface`, whose `ANativeWindow` the presenter holds with a reference of its own until
+  the `VkSurfaceKHR` is destroyed, because SDL can release its window at any time, #5435), its
+  present support is
   checked, and a swapchain is built on it. The device and everything made on it stay. The
   present that met the loss returns -1 and the next one is shown. While the app is in the
   background (`SDL_EVENT_WILL_ENTER_BACKGROUND` or `SDL_EVENT_DID_ENTER_BACKGROUND` until
@@ -488,7 +491,8 @@ loss at the rebuild's capabilities query and at its `vkCreateSwapchainKHR`, afte
 present and after a present that was not enqueued (a game frame and the pause overlay); a new
 surface lost at once as the window goes; a surface lost again as the window goes, and lost and
 shown in turn; a loss followed by a background and return in one event poll; the pause overlay
-alone losing its surface, showing a frame and losing it again; and the terminal cases (a new
+alone losing its surface, showing a frame and losing it again; the window changing before, while
+and after a surface is made from it, with every reference to it counted; and the terminal cases (a new
 surface that cannot be made, after a lost acquire, a lost present, in the pause overlay or in
 the pause overlay's extent query after a background and return, cannot be presented to (also
 in that query), or is lost at once with the window still there or minimized; a surface

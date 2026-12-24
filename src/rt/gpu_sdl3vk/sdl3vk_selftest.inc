@@ -3922,16 +3922,62 @@ static int surface_test_push(Uint32 type) {
 
 /* #5089: stand-ins for the platform window SDL holds (the ANativeWindow on Android), which can
  * change at any read. Each surface is really made from the selftest's own SDL window; these
- * pointers are only compared. A read returns `first` for the first `switch_at` reads after
- * surface_test_windows, then `then`. */
+ * pointers are only compared, and our references to them counted (#5435). A read returns `first` for the first
+ * `switch_at` reads after surface_test_windows, then `then`. The activity's window is the one SDL
+ * last read, unless g_surface_activity_window says otherwise. */
 static char g_surface_test_windows[4];
 static void *g_surface_window_first, *g_surface_window_then;
 static unsigned g_surface_window_switch_at, g_surface_window_reads;
 
+static void *g_surface_window_read, *g_surface_activity_window;
+static int g_surface_activity_none, g_surface_make_fault;
+static int g_surface_window_refs[4];     /* ours, by window */
+static int g_surface_window_misuse;      /* a second reference, one too many given back, one given
+                                          * back under a live surface, or a window used without one */
+
 static void *surface_test_window(void) {
-    return g_surface_window_reads++ < g_surface_window_switch_at ? g_surface_window_first
-                                                                 : g_surface_window_then;
+    g_surface_window_read = g_surface_window_reads++ < g_surface_window_switch_at
+                                ? g_surface_window_first : g_surface_window_then;
+    return g_surface_window_read;
 }
+
+static int *surface_test_refs(const void *w) {
+    for (unsigned i = 0; i < 4u; i++)
+        if (w == &g_surface_test_windows[i]) return &g_surface_window_refs[i];
+    g_surface_window_misuse++;
+    return &g_surface_window_refs[0];
+}
+
+static int surface_test_held(void) {
+    int held = 0;
+    for (unsigned i = 0; i < 4u; i++) held += g_surface_window_refs[i];
+    return held;
+}
+
+static void *surface_test_take(void) {
+    void *const w = g_surface_activity_window ? g_surface_activity_window : g_surface_window_read;
+    if (g_surface_activity_none || !w) return NULL;
+    if (surface_test_held() != 0) g_surface_window_misuse++;
+    (*surface_test_refs(w))++;
+    return w;
+}
+
+static void surface_test_give_back(void *w) {
+    if (--*surface_test_refs(w) != 0 || s_surf != VK_NULL_HANDLE) g_surface_window_misuse++;
+}
+
+static VkResult surface_test_make(void *w, VkSurfaceKHR *out) {
+    if (*surface_test_refs(w) != 1) g_surface_window_misuse++;
+    if (g_surface_make_fault) {
+        g_surface_make_fault = 0;
+        return VK_ERROR_NATIVE_WINDOW_IN_USE_KHR;
+    }
+    return SDL_Vulkan_CreateSurface(s_win, s_inst, NULL, out) ? VK_SUCCESS : VK_ERROR_UNKNOWN;
+}
+
+static const SurfaceWindowCalls s_surface_test_calls = {
+    surface_test_window, surface_test_take, surface_test_give_back, surface_test_make,
+};
 
 static const char *surface_test_window_name(const void *w) {
     static const char *const names[4] = { "a", "b", "c", "d" };
@@ -4674,13 +4720,14 @@ static int sdl3vk_surface_selftest(void) {
 
     /* (w) The frame-rate request's window (#5089): the window the live surface was made from,
      * never the one SDL holds now. SDL changing its window leaves the request on the surface's
-     * window, which that surface keeps alive; a replacement surface records its own; a window that
-     * changes while the surface is made is not known, and the request waits for the next surface;
-     * shutdown forgets it. */
+     * window, which our reference keeps alive; a replacement surface records its own; when the
+     * window changes while the surface is made, no surface is made from either, and the next present
+     * makes it from the new one; shutdown forgets it. */
     if (ok) {
         void *const a = &g_surface_test_windows[0], *const b = &g_surface_test_windows[1];
         void *const c = &g_surface_test_windows[2], *const d = &g_surface_test_windows[3];
-        s_surface_window_fn = surface_test_window;
+        const SurfaceWindowCalls *const calls = s_window_calls;
+        s_window_calls = &s_surface_test_calls;
         surface_test_windows(a, UINT_MAX, a);
         int inited = sdl3vk_init("Nakagawa GPU surface selftest");
         const int verr0 = sdl3vk_validation_error_count();
@@ -4688,42 +4735,129 @@ static int sdl3vk_surface_selftest(void) {
         void *const at_init = frame_rate_window();
         surface_test_windows(b, UINT_MAX, b);   /* SDL let a go and holds b; the surface is a's */
         void *const sdl_changed = frame_rate_window();
-        void *got[3] = { NULL, NULL, NULL };
+        void *got[3] = { NULL, NULL, NULL }, *between = a;
         uint64_t made[3] = { 0, 0, 0 };
         int shown[3] = { 0, 0, 0 };
         for (int k = 0; inited && k < 3; k++) {
-            if (k == 1) surface_test_windows(c, 1u, d);   /* c at the first read, d at the second */
+            if (k == 1) {   /* c when the replacement starts and as it reads the window, then d */
+                surface_test_windows(c, 2u, d);
+                g_surface_activity_window = d;
+            }
             if (k == 2) surface_test_windows(d, UINT_MAX, d);
             const uint64_t surf0 = s_surface_gen;
             s_pstep_fault = PSTEP_ACQUIRE;
             s_pstep_fault_result = VK_ERROR_SURFACE_LOST_KHR;
             (void)sdl3vk_present_rgba(px);
             s_pstep_fault = PSTEP_NONE;
+            if (k == 1) between = frame_rate_window();
             shown[k] = sdl3vk_present_rgba(px);
             made[k] = s_surface_gen - surf0;
             got[k] = frame_rate_window();
+            g_surface_activity_window = NULL;
         }
         const int verrors = sdl3vk_validation_error_count() - verr0;
         if (inited) sdl3vk_shutdown();
         void *const after_shutdown = frame_rate_window();
         const char *const recorded = surface_test_window_name(s_surf_window);
-        s_surface_window_fn = NULL;
+        s_window_calls = calls;
         const int live = lifecycle_live_objects();
-        if (!inited || !warm || at_init != a || sdl_changed != a || got[0] != b || got[1] != NULL ||
+        if (!inited || !warm || at_init != a || sdl_changed != a || got[0] != b || between != NULL || got[1] != d ||
             got[2] != d || made[0] != 1 || made[1] != 1 || made[2] != 1 || shown[0] != 1 ||
             shown[1] != 1 || shown[2] != 1 || after_shutdown != NULL || s_surf_window != NULL ||
             verrors != 0 || live != 0) {
             fprintf(stderr, "surface: 'frame-rate window': init=%d warm=%d; window at init %s "
                             "(want a), after SDL changed its window %s (want a), after a "
-                            "replacement %s (want b), after one made while the window changed %s "
-                            "(want none), after the next %s (want d); surfaces made %llu %llu %llu "
+                            "replacement %s (want b), as the window changed under one %s (want "
+                            "none) and then %s (want d), after the next %s (want d); surfaces made %llu %llu %llu "
                             "(want 1 each), next presents %d %d %d (want 1 each); after shutdown "
                             "%s, recorded %s (want none for both); %d validation error(s), %d object(s) alive\n",
                     inited, warm, surface_test_window_name(at_init), surface_test_window_name(sdl_changed),
-                    surface_test_window_name(got[0]), surface_test_window_name(got[1]),
+                    surface_test_window_name(got[0]), surface_test_window_name(between),
+                    surface_test_window_name(got[1]),
                     surface_test_window_name(got[2]), (unsigned long long)made[0],
                     (unsigned long long)made[1], (unsigned long long)made[2], shown[0], shown[1],
                     shown[2], surface_test_window_name(after_shutdown), recorded, verrors, live);
+            ok = 0;
+        }
+        cases++;
+    }
+
+    /* (y) Whose window a surface is made from (#5435): one reference of ours is taken before the
+     * surface is made and given back after it is destroyed, on every way out. The platform changing
+     * its window under a creation, or after it, means a later present tries again; a failure with
+     * the window unchanged is terminal. `reads` is how often SDL's window is read as a before it is
+     * `then`: a replacement reads it when it starts, as it makes the surface, and after a failure or
+     * when the new surface is lost at once. */
+    static const struct {
+        const char *name;
+        int none, other, make_fault, chain_lost, unproven;
+        unsigned reads;
+        int then_b, want_terminal, want_held;
+    } own[] = {
+        { "the window is replaced",                         0, 0, 0, 0, 0, UINT_MAX, 0, 0, 1 },
+        { "SDL lets the window go before it is taken",      0, 0, 0, 0, 0, 1u, 0, 0, 0 },
+        { "the activity's window goes, SDL's follows",      1, 0, 0, 0, 0, 2u, 0, 0, 0 },
+        { "the activity's window goes, a new one is there", 1, 0, 0, 0, 0, 2u, 1, 0, 0 },
+        { "the activity has a new window, SDL's follows",   0, 1, 0, 0, 0, 2u, 1, 0, 0 },
+        { "the surface fails as the window goes",           0, 0, 1, 0, 0, 2u, 0, 0, 0 },
+        { "the surface fails as a new window comes",        0, 0, 1, 0, 0, 2u, 1, 0, 0 },
+        { "lost at once as a new window comes",             0, 0, 0, 1, 0, 2u, 1, 0, 1 },
+        { "lost before a frame, on a window replaced since", 0, 0, 0, 0, 1, 0u, 1, 0, 1 },
+        { "the surface fails, same window",                 0, 0, 1, 0, 0, UINT_MAX, 0, 1, 0 },
+        { "the activity has no window, SDL's stays",        1, 0, 0, 0, 0, UINT_MAX, 0, 1, 0 },
+        { "the activity's window is never SDL's",           0, 1, 0, 0, 0, UINT_MAX, 0, 1, 0 },
+    };
+    const SurfaceWindowCalls *const real_calls = s_window_calls;
+    for (size_t i = 0; ok && i < sizeof own / sizeof own[0]; i++) {
+        void *const a = &g_surface_test_windows[0], *const b = &g_surface_test_windows[1];
+        s_window_calls = &s_surface_test_calls;
+        g_surface_window_misuse = 0;
+        surface_test_windows(a, UINT_MAX, a);
+        const int inited = sdl3vk_init("Nakagawa GPU surface selftest");
+        const int verr0 = sdl3vk_validation_error_count();
+        const int warm = inited && surface_test_warm(px);
+        const int held_first = surface_test_held();
+        if (inited && own[i].unproven) {   /* a replacement on a, which shows nothing */
+            s_pstep_fault = PSTEP_ACQUIRE;
+            s_pstep_fault_result = VK_ERROR_SURFACE_LOST_KHR;
+            (void)sdl3vk_present_rgba(px);
+        }
+        surface_test_windows(a, own[i].reads, own[i].then_b ? b : own[i].reads == UINT_MAX ? a : NULL);
+        g_surface_activity_none = own[i].none;
+        g_surface_activity_window = own[i].other ? b : NULL;
+        g_surface_make_fault = own[i].make_fault;
+        if (own[i].chain_lost) s_swap_surface_lost_fault = SWAP_LOST_CAPS;
+        s_pstep_fault = PSTEP_ACQUIRE;
+        s_pstep_fault_result = VK_ERROR_SURFACE_LOST_KHR;
+        const int got = inited ? sdl3vk_present_rgba(px) : 0;
+        s_pstep_fault = PSTEP_NONE;
+        s_swap_surface_lost_fault = SWAP_LOST_NONE;
+        const int held = surface_test_held(), terminal = sdl3vk_renderer_terminal();
+        const unsigned lines = s_terminal_lines;
+        g_surface_activity_none = g_surface_make_fault = 0;
+        g_surface_activity_window = NULL;
+        surface_test_windows(b, UINT_MAX, b);
+        const int back = inited ? sdl3vk_present_rgba(px) : 0;
+        const int after = inited && surface_test_warm(px);
+        const int held_back = surface_test_held();
+        const int verrors = sdl3vk_validation_error_count() - verr0;
+        if (inited) sdl3vk_shutdown();
+        const int left = surface_test_held(), misuse = g_surface_window_misuse;
+        memset(g_surface_window_refs, 0, sizeof g_surface_window_refs);
+        s_window_calls = real_calls;
+        const int live = lifecycle_live_objects();
+        const int want = !own[i].want_terminal;
+        if (!warm || held_first != 1 || got != -1 || held != own[i].want_held ||
+            terminal != own[i].want_terminal || lines != (unsigned)own[i].want_terminal ||
+            back != (want ? 1 : -1) || after != want || held_back != want || left != 0 || misuse != 0 ||
+            verrors != 0 || live != 0) {
+            fprintf(stderr, "surface: '%s': warm=%d references held %d (want 1) present=%d (want -1), "
+                            "then held %d (want %d) terminal=%d in %u line(s) (want %d) next "
+                            "present=%d (want %d) later shown=%d held %d (want %d both) after "
+                            "shutdown %d, misused %d (want 0 both); %d validation error(s), %d "
+                            "object(s) alive\n", own[i].name, warm, held_first, got, held,
+                    own[i].want_held, terminal, lines, own[i].want_terminal, back, want ? 1 : -1, after,
+                    held_back, want, left, misuse, verrors, live);
             ok = 0;
         }
         cases++;

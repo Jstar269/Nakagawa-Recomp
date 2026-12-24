@@ -38,6 +38,11 @@
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_vulkan.h>
 #include <vulkan/vulkan.h>
+#ifdef SDL_PLATFORM_ANDROID
+#include <android/native_window_jni.h>
+#include <jni.h>
+#include <vulkan/vulkan_android.h>
+#endif
 
 #include <limits.h>
 #include <math.h>
@@ -1148,40 +1153,122 @@ static int create_swapchain(void) {
  * when it comes back. In SDL 3.4.20 SDLSurface.surfaceDestroyed queues the pause and releases
  * the ANativeWindow SDL holds, clearing SDL_PROP_WINDOW_ANDROID_WINDOW_POINTER;
  * surfaceCreated fetches the new one before the resume, whose handling sends
- * SDL_EVENT_DID_ENTER_FOREGROUND. SDL_Vulkan_CreateSurface refuses while there is no native
+ * SDL_EVENT_DID_ENTER_FOREGROUND. No surface can be made while there is no native
  * window. A VkSurfaceKHR made on the old window can present nothing more, so it is replaced, not
  * treated as a lost renderer; the device and everything made on it stay. */
 
-/* The platform window a VkSurfaceKHR is made from, as SDL holds it now: on Android the
- * ANativeWindow in SDL_PROP_WINDOW_ANDROID_WINDOW_POINTER, which SDL releases on the Java UI
- * thread when the surface is destroyed, with no lock the presenter can take; NULL elsewhere. The
- * surface selftest stands in its own windows (s_surface_window_fn, NULL in production).
- * s_surf_window is the window s_surf was made from, NULL when that is not known. */
-static void *(*s_surface_window_fn)(void) = NULL;
-static void *s_surf_window = NULL;
+/* How a VkSurfaceKHR is made from a window the presenter holds itself (#5435). SDL releases its
+ * ANativeWindow on the Java UI thread under a mutex of its own, which SDL_Vulkan_CreateSurface does
+ * not take, so SDL could release the window between its read and Vulkan's reference. On Android the
+ * window comes from the activity's Surface with a reference of ours instead. Everywhere else, NULL:
+ * SDL makes the surface. The surface selftest stands in its own windows. */
+typedef struct SurfaceWindowCalls {
+    void *(*sdl_window)(void);          /* the window SDL holds now: only compared, never used */
+    void *(*take)(void);                /* the activity's window with a reference of ours, or NULL */
+    void (*give_back)(void *window);    /* that reference */
+    VkResult (*create)(void *window, VkSurfaceKHR *out);
+} SurfaceWindowCalls;
 
-static void *surface_native_window(void) {
-    if (s_surface_window_fn) return s_surface_window_fn();
 #ifdef SDL_PLATFORM_ANDROID
+static void *android_sdl_window(void) {
     return SDL_GetPointerProperty(SDL_GetWindowProperties(s_win),
                                   SDL_PROP_WINDOW_ANDROID_WINDOW_POINTER, NULL);
-#else
-    return NULL;
-#endif
 }
 
-/* Makes a VkSurfaceKHR from the window and records the window it was made from (#5089). A
- * surface holds its window: vkCreateAndroidSurfaceKHR takes a reference to the ANativeWindow and
- * vkDestroySurfaceKHR gives it back (VK_KHR_android_surface), so the recorded window stays valid
- * while the surface lives, whatever SDL does with its own reference. SDL reads the window inside
- * SDL_Vulkan_CreateSurface, so it is the window read both before and after the call; when the two
- * reads differ, the window the surface was made from is not known and none is recorded. */
+/* SDLActivity.getNativeSurface(), where SDL gets its window too. SDL_GetAndroidJNIEnv attaches the
+ * thread; ANativeWindow_fromSurface takes the reference, or gives NULL for a released Surface. */
+static void android_take_window_on_this_stack(void *out) {
+    JNIEnv *env = (JNIEnv *)SDL_GetAndroidJNIEnv();
+    if (!env) return;
+    if ((*env)->PushLocalFrame(env, 4) != 0) {
+        (*env)->ExceptionClear(env);
+        return;
+    }
+    jobject activity = (jobject)SDL_GetAndroidActivity();
+    jclass cls = activity ? (*env)->GetObjectClass(env, activity) : NULL;
+    jmethodID get = cls ? (*env)->GetStaticMethodID(env, cls, "getNativeSurface",
+                                                    "()Landroid/view/Surface;") : NULL;
+    jobject surface = get ? (*env)->CallStaticObjectMethod(env, cls, get) : NULL;
+    if (!(*env)->ExceptionCheck(env) && surface)
+        *(ANativeWindow **)out = ANativeWindow_fromSurface(env, surface);
+    if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+    (*env)->PopLocalFrame(env, NULL);
+}
+
+/* A present can run on a guest coroutine's stack, where Java cannot be called (sr_coro.h). */
+static void *android_take_window(void) {
+    ANativeWindow *window = NULL;
+    sr_coro_call_on_thread_stack(android_take_window_on_this_stack, &window);
+    return window;
+}
+
+static void android_give_window_back(void *window) { ANativeWindow_release((ANativeWindow *)window); }
+
+static VkResult android_create_surface(void *window, VkSurfaceKHR *out) {
+    const VkAndroidSurfaceCreateInfoKHR ci = {
+        .sType = VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR,
+        .window = (ANativeWindow *)window,
+    };
+    return vkCreateAndroidSurfaceKHR(s_inst, &ci, NULL, out);
+}
+
+static const SurfaceWindowCalls s_android_window_calls = {
+    android_sdl_window, android_take_window, android_give_window_back, android_create_surface,
+};
+static const SurfaceWindowCalls *s_window_calls = &s_android_window_calls;
+#else
+static const SurfaceWindowCalls *s_window_calls = NULL;
+#endif
+
+/* The window s_surf was made from, with our reference to it; NULL where SDL makes the surface. The
+ * reference is taken before the surface is made and given back once it is destroyed
+ * (destroy_window_surface), so while the surface lives no other window can have this address. */
+static void *s_surf_window = NULL;
+/* The last surface could not be made because the platform changed its window meanwhile. */
+static int s_window_missed = 0;
+
+static void *surface_native_window(void) { return s_window_calls ? s_window_calls->sdl_window() : NULL; }
+
+/* Makes a VkSurfaceKHR from the window and, where the window is ours, records it (#5089). Only the
+ * window SDL holds is taken: another one is on its way out, or not SDL's yet. On a failure *out is
+ * VK_NULL_HANDLE, no reference is kept and SDL_GetError() says why; s_window_missed then says
+ * that the platform changed the window under the call, so a later one can work. */
 static bool create_window_surface(VkSurfaceKHR *out) {
     void *const before = surface_native_window();
-    const bool created = SDL_Vulkan_CreateSurface(s_win, s_inst, NULL, out);
-    void *const after = surface_native_window();
-    s_surf_window = created && before && before == after ? before : NULL;
-    return created;
+    s_window_missed = 0;
+    if (!s_window_calls) return SDL_Vulkan_CreateSurface(s_win, s_inst, NULL, out);
+    void *const window = before ? s_window_calls->take() : NULL;
+    if (window && window == before) {
+        const VkResult r = s_window_calls->create(window, out);
+        if (r == VK_SUCCESS) {
+            s_surf_window = window;
+            return true;
+        }
+        (void)SDL_SetError("vkCreateAndroidSurfaceKHR failed: %d", (int)r);
+    } else {
+        (void)SDL_SetError(window ? "the activity's window is not the one SDL holds"
+                                  : "the activity has no window to make a surface from");
+    }
+    *out = VK_NULL_HANDLE;
+    s_window_missed = surface_native_window() != before;
+    if (window) s_window_calls->give_back(window);
+    return false;
+}
+
+/* The surface goes first, then our reference to its window. */
+static void destroy_window_surface(void) {
+    if (s_surf) vkDestroySurfaceKHR(s_inst, s_surf, NULL);
+    s_surf = VK_NULL_HANDLE;
+    if (s_surf_window) s_window_calls->give_back(s_surf_window);
+    s_surf_window = NULL;
+}
+
+/* 1 when SDL holds another window than the one the surface was made from: the platform replaced
+ * the window, so the loss of this surface says nothing about the next one. */
+static int window_surface_superseded(void) {
+    if (!s_surf_window) return 0;
+    void *const now = surface_native_window();
+    return now && now != s_surf_window;
 }
 
 /* The window the Android frame-rate request goes to (#4815): the one the live surface was made
@@ -1192,18 +1279,17 @@ static void *frame_rate_window(void) { return s_surf != VK_NULL_HANDLE ? s_surf_
 /* 1 while the platform has no window surface to make a VkSurfaceKHR from. */
 static int window_surface_absent(void) {
     if (s_app_background || s_no_window_surface_fault) return 1;
-#ifdef SDL_PLATFORM_ANDROID
-    return SDL_GetPointerProperty(SDL_GetWindowProperties(s_win),
-                                  SDL_PROP_WINDOW_ANDROID_WINDOW_POINTER, NULL) == NULL;
-#else
-    return 0;
-#endif
+    return s_window_calls && surface_native_window() == NULL;
 }
 
-/* window_surface_absent() for the replacement paths: the platform taking the window away also
- * lets the next surface be replaced (s_surface_proven), as a new window brings a new surface. */
+/* window_surface_absent() for the replacement paths, also 1 once after a creation the platform
+ * changed the window under, when a new one may be there already: the platform taking the window
+ * away also lets the next surface be replaced (s_surface_proven), as a new window brings a new
+ * surface. */
 static int window_surface_gone(void) {
-    if (!window_surface_absent()) return 0;
+    const int missed = s_window_missed;
+    s_window_missed = 0;
+    if (!missed && !window_surface_absent()) return 0;
     s_surface_proven = 1;
     return 1;
 }
@@ -1217,7 +1303,7 @@ static int window_surface_gone(void) {
  * with the window in the foreground the new surface cannot be made or presented to. */
 static int replace_surface(void) {
     if (window_surface_gone()) return 0;
-    if (!s_surface_proven) {
+    if (!s_surface_proven && !window_surface_superseded()) {
         terminal_line("sdl3vk: the window's new surface was lost before any frame was shown on "
                       "it; the renderer is terminal\n");
         s_renderer_terminal = 1;
@@ -1228,11 +1314,7 @@ static int replace_surface(void) {
     destroy_present_semaphores();
     s_swap_n = 0;
     memset(s_swap_img_fence, 0, sizeof(s_swap_img_fence));
-    if (s_surf) {
-        vkDestroySurfaceKHR(s_inst, s_surf, NULL);
-        s_surf = VK_NULL_HANDLE;
-    }
-    s_surf_window = NULL;
+    destroy_window_surface();
     VkSurfaceKHR made = VK_NULL_HANDLE;
     bool created;
     if (s_surface_create_fault) {
@@ -1256,7 +1338,8 @@ static int replace_surface(void) {
         can_present = VK_FALSE;
     }
     if (sr != VK_SUCCESS || !can_present) {
-        if (window_surface_gone()) return 0;   /* the next replacement destroys this one */
+        /* The next replacement destroys this one. */
+        if (window_surface_gone() || window_surface_superseded()) return 0;
         terminal_line("sdl3vk: the window's new surface cannot be presented to from queue family "
                       "%u (VkResult %d); the renderer is terminal\n", (unsigned)s_qfam, (int)sr);
         s_renderer_terminal = 1;
@@ -1290,7 +1373,7 @@ static int surface_ready(void) {
      * window again. A window still there means every new surface would be lost the same way, so
      * that is terminal instead of a new surface on every present. */
     if (s_surface_lost) {
-        if (window_surface_gone()) return 0;
+        if (window_surface_gone() || window_surface_superseded()) return 0;
     } else {
         int w = 0, h = 0;
         if (window_surface_gone() || sdl3vk_window_minimized() ||
@@ -4736,6 +4819,7 @@ static int present_common(VkImage src, int srcw, int srch, const uint32_t *uploa
                                 "them again\n",
                         s_app_background ? "the app is in the background"
                         : window_surface_absent() ? "the platform has no window surface now"
+                        : s_surface_lost ? "the platform is replacing the window's surface"
                         : "the window has no pixels now (minimized)");
             }
             s_present_busy_surface++;
@@ -6500,9 +6584,8 @@ static void shutdown_on_this_stack(void *unused) {
     memset(&s_feature_support, 0, sizeof(s_feature_support));
     s_requested_af = 0;
     s_interlock_asked = false;
-    if (s_surf)        vkDestroySurfaceKHR(s_inst, s_surf, NULL);
-    s_surf = VK_NULL_HANDLE;
-    s_surf_window = NULL;
+    destroy_window_surface();
+    s_window_missed = 0;
     if (s_validation_msgr && s_validation_destroy) {
         s_validation_destroy(s_inst, s_validation_msgr, NULL);
         s_validation_msgr = VK_NULL_HANDLE;

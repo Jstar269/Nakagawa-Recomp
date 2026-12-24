@@ -736,6 +736,166 @@ _SAVE_TREE_PROBE = r"""
 """
 
 
+#: A stand-in JNI for the functions test_a_launch_reaches_java_whole_or_not_at_all cuts from
+#: nk_platform_posix.c: strings are UTF-16 units, the call numbered s_fail_at fails as Java does,
+#: with an exception pending, and any call but the ones JNI allows then ends the program.
+_JAVA_TEXT_HARNESS = r"""
+#include "nk_platform.h"
+#include "nk_shared_helpers.h"
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define ANDROID_LOG_ERROR 6
+#define __android_log_print(priority, tag, ...) ((void)(priority), (void)(tag), printf(__VA_ARGS__), puts(""))
+
+typedef uint16_t jchar;
+typedef int32_t jsize;
+typedef unsigned char jboolean;
+#define JNI_TRUE 1
+typedef struct Object { size_t count; jchar units[1024]; struct Object *items[16]; } Object;
+typedef Object *jobject, *jstring, *jclass, *jobjectArray, *jmethodID;
+typedef const struct Jni *JNIEnv;
+
+static int s_calls, s_fail_at, s_pending, s_frames;
+static Object s_class, s_method, *s_activity_environment;
+static jclass s_android_launcher_class = &s_class;
+static jmethodID s_android_start_title = &s_method;
+
+static void clean(void) { if (s_pending) { puts("JNI call with an exception pending"); exit(3); } }
+static int fails(void) { clean(); if (++s_calls != s_fail_at) return 0; s_pending = 1; return 1; }
+
+static jclass FindClass(JNIEnv *e, const char *name) { (void)e; (void)name; return fails() ? NULL : &s_class; }
+static jmethodID GetStaticMethodID(JNIEnv *e, jclass c, const char *n, const char *s) {
+    (void)e; (void)c; (void)n; (void)s; clean(); return &s_method;
+}
+static jobject CallStaticObjectMethod(JNIEnv *e, jclass c, jmethodID m, ...) {
+    (void)e; (void)c; (void)m; clean(); return s_activity_environment;
+}
+static jstring NewString(JNIEnv *e, const jchar *units, jsize count) {
+    (void)e;
+    if (fails()) return NULL;
+    Object *s = calloc(1, sizeof *s);
+    s->count = (size_t)count;
+    memcpy(s->units, units, (size_t)count * sizeof *units);
+    return s;
+}
+static jobjectArray NewObjectArray(JNIEnv *e, jsize count, jclass c, jobject o) {
+    (void)e; (void)c; (void)o;
+    if (fails()) return NULL;
+    Object *a = calloc(1, sizeof *a);
+    a->count = (size_t)count;
+    return a;
+}
+static void SetObjectArrayElement(JNIEnv *e, jobjectArray a, jsize at, jobject o) {
+    (void)e; clean();
+    if ((size_t)at >= a->count) { puts("array index out of bounds"); exit(3); }
+    a->items[at] = o;
+}
+static jobject GetObjectArrayElement(JNIEnv *e, jobjectArray a, jsize at) { (void)e; clean(); return a->items[at]; }
+static jsize GetArrayLength(JNIEnv *e, jobjectArray a) { (void)e; clean(); return (jsize)a->count; }
+static jsize GetStringLength(JNIEnv *e, jstring s) { (void)e; clean(); return (jsize)s->count; }
+static void GetStringRegion(JNIEnv *e, jstring s, jsize first, jsize count, jchar *out) {
+    (void)e; clean(); memcpy(out, s->units + first, (size_t)count * sizeof *out);
+}
+static jboolean ExceptionCheck(JNIEnv *e) { (void)e; return s_pending != 0; }
+static void ExceptionClear(JNIEnv *e) { (void)e; s_pending = 0; }
+static void DeleteLocalRef(JNIEnv *e, jobject o) { (void)e; (void)o; }
+static int PushLocalFrame(JNIEnv *e, int n) { (void)e; (void)n; if (fails()) return -1; s_frames++; return 0; }
+static jobject PopLocalFrame(JNIEnv *e, jobject o) { (void)e; s_frames--; return o; }
+
+static void show(const char *name, const Object *s) {
+    char text[4096] = "(null)";
+    if (s && !nk_utf16_to_utf8(s->units, s->count, text, sizeof text)) strcpy(text, "(not valid)");
+    printf("%s=%s\n", name, text);
+}
+static jboolean CallStaticBooleanMethod(JNIEnv *e, jclass c, jmethodID m, ...) {
+    (void)e; (void)c; clean();
+    va_list ap;
+    va_start(ap, m);
+    show("library", va_arg(ap, Object *));
+    const Object *args = va_arg(ap, Object *), *env = va_arg(ap, Object *);
+    for (size_t i = 0; i < args->count; i++) show("arg", args->items[i]);
+    for (size_t i = 0; i < env->count; i++) show("env", env->items[i]);
+    show("cwd", va_arg(ap, Object *));
+    show("log", va_arg(ap, Object *));
+    va_end(ap);
+    return JNI_TRUE;
+}
+
+struct Jni {
+    __typeof__(&FindClass) FindClass;
+    __typeof__(&GetStaticMethodID) GetStaticMethodID;
+    __typeof__(&CallStaticObjectMethod) CallStaticObjectMethod;
+    __typeof__(&NewString) NewString;
+    __typeof__(&NewObjectArray) NewObjectArray;
+    __typeof__(&SetObjectArrayElement) SetObjectArrayElement;
+    __typeof__(&GetObjectArrayElement) GetObjectArrayElement;
+    __typeof__(&GetArrayLength) GetArrayLength;
+    __typeof__(&GetStringLength) GetStringLength;
+    __typeof__(&GetStringRegion) GetStringRegion;
+    __typeof__(&ExceptionCheck) ExceptionCheck;
+    __typeof__(&ExceptionClear) ExceptionClear;
+    __typeof__(&DeleteLocalRef) DeleteLocalRef;
+    __typeof__(&PushLocalFrame) PushLocalFrame;
+    __typeof__(&PopLocalFrame) PopLocalFrame;
+    __typeof__(&CallStaticBooleanMethod) CallStaticBooleanMethod;
+};
+static const struct Jni s_table = {
+    FindClass, GetStaticMethodID, CallStaticObjectMethod, NewString, NewObjectArray, SetObjectArrayElement,
+    GetObjectArrayElement, GetArrayLength, GetStringLength, GetStringRegion, ExceptionCheck, ExceptionClear,
+    DeleteLocalRef, PushLocalFrame, PopLocalFrame, CallStaticBooleanMethod
+};
+
+"""
+_JAVA_TEXT_MAIN = r"""
+/* "\\u" in an argument stands for a surrogate without its other half, which UTF-8 cannot say. */
+static Object *java_string(const char *text) {
+    if (strcmp(text, "(null)") == 0) return NULL;
+    Object *s = calloc(1, sizeof *s);
+    const char *lone = strstr(text, "\\u");
+    char head[1024];
+    (void)snprintf(head, sizeof head, "%.*s", lone ? (int)(lone - text) : (int)strlen(text), text);
+    if (!nk_utf8_to_utf16(head, false, s->units, 1024u, &s->count)) exit(4);
+    if (lone) {
+        size_t rest = 0;
+        s->units[s->count++] = 0xD83Cu;
+        if (!nk_utf8_to_utf16(lone + 2, false, s->units + s->count, 512u, &rest)) exit(4);
+        s->count += rest;
+    }
+    return s;
+}
+
+int main(int argc, char **argv) {
+    JNIEnv env = &s_table;
+    if (strcmp(argv[1], "import") == 0) {
+        Object list = { .count = (size_t)(argc - 2) };
+        for (int i = 2; i < argc; i++) list.items[i - 2] = java_string(argv[i]);
+        s_activity_environment = &list;
+        const bool applied = android_import_environment(&env);
+        for (int i = 2; i < argc; i++) {
+            char name[512];
+            const char *eq = strchr(argv[i], '=');
+            (void)snprintf(name, sizeof name, "%.*s", eq ? (int)(eq - argv[i]) : 0, argv[i]);
+            const char *value = name[0] && !strstr(name, "\\u") ? getenv(name) : NULL;
+            if (value) printf("%s=%s\n", name, value);
+        }
+        printf("applied=%d\n", applied);
+        return 0;
+    }
+    s_fail_at = atoi(argv[2]);
+    const char *const args[] = { "/program", argv[4], argv[5], NULL };
+    const char *const vars[] = { argv[6], argv[7], NULL };
+    const bool started = android_start_title(&env, argv[3], args, vars, argv[8], argv[9], "P=pid", "E=exit");
+    if (s_pending || s_frames) { puts("left an exception or a local frame"); return 3; }
+    printf("started=%d\n", started);
+    return 0;
+}
+"""
+
+
 class AndroidAppContractTests(unittest.TestCase):
     # SDL calls that enter Java on Android (SDL3's src/core/android/SDL_android.c): event pumping
     # polls the input and haptic devices, a gamepad's open and close reach the HIDAPI device
@@ -753,6 +913,7 @@ class AndroidAppContractTests(unittest.TestCase):
         "SDL_MinimizeWindow", "SDL_ShowSimpleMessageBox", "SDL_ShowMessageBox", "SDL_OpenURL",
         "SDL_GetClipboardText", "SDL_SetClipboardText", "SDL_GetPrefPath",
         "SDL_EnableScreenSaver", "SDL_DisableScreenSaver",
+        "ANativeWindow_fromSurface",
     )
 
     def test_presenter_calls_that_reach_java_run_on_the_thread_stack(self) -> None:
@@ -1296,6 +1457,23 @@ class AndroidAppContractTests(unittest.TestCase):
                          ["(ANativeWindow *)frame_rate_window()"])
         self.assertIn("s_adr.set_rate(window, hz,", match.group(1))
         self.assertNotIn("SDL_PROP_WINDOW_ANDROID_WINDOW_POINTER", match.group(1))
+
+    def test_the_surface_is_made_from_a_window_with_our_own_reference(self) -> None:
+        """#5435: SDL can release its window while SDL_Vulkan_CreateSurface reads it, so on Android
+        the presenter takes the window from the activity's Surface with a reference of its own.
+        The surface selftest's cases (w) and (y) check who holds it and when; only Android compiles
+        these calls, so this checks which ones they are."""
+        source = (ROOT / "src" / "rt" / "gpu_sdl3vk" / "sdl3vk.c").read_text(encoding="utf-8")
+        source = re.sub(r"/\*.*?\*/", "", source, flags=re.S)
+        self.assertRegex(source, r"s_android_window_calls = \{\s*android_sdl_window, android_take_window, "
+                                 r"android_give_window_back, android_create_surface,\s*\};\s*"
+                                 r"static const SurfaceWindowCalls \*s_window_calls = &s_android_window_calls;\s*#else")
+        self.assertIn('"getNativeSurface",', source)
+        self.assertIn("if (!s_window_calls) return SDL_Vulkan_CreateSurface(s_win, s_inst, NULL, out);", source)
+        # One place each: a surface is never destroyed past its window's reference.
+        self.assertEqual(source.count("SDL_Vulkan_CreateSurface(s_win"), 1)
+        self.assertEqual(source.count("vkDestroySurfaceKHR(s_inst"), 1)
+        self.assertEqual(source.count("SDL_PROP_WINDOW_ANDROID_WINDOW_POINTER"), 1)
 
     def test_the_swapchain_line_is_not_added_to_desktop_output(self) -> None:
         """Every desktop swapchain replacement printed a new line: it is now Android's, and a
@@ -4963,166 +5141,6 @@ class AndroidPinnedDependencyTests(unittest.TestCase):
         self.assertIn("SDL_ttf", fetches[0])
         status, fetches = self._configure(submodules_fail=False)
         self.assertEqual((status, fetches), (0, []), "a completed checkout is reused with no fetch")
-
-
-#: A stand-in JNI for the functions test_a_launch_reaches_java_whole_or_not_at_all cuts from
-#: nk_platform_posix.c: strings are UTF-16 units, the call numbered s_fail_at fails as Java does,
-#: with an exception pending, and any call but the ones JNI allows then ends the program.
-_JAVA_TEXT_HARNESS = r"""
-#include "nk_platform.h"
-#include "nk_shared_helpers.h"
-#include <stdarg.h>
-#include <stdint.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-
-#define ANDROID_LOG_ERROR 6
-#define __android_log_print(priority, tag, ...) ((void)(priority), (void)(tag), printf(__VA_ARGS__), puts(""))
-
-typedef uint16_t jchar;
-typedef int32_t jsize;
-typedef unsigned char jboolean;
-#define JNI_TRUE 1
-typedef struct Object { size_t count; jchar units[1024]; struct Object *items[16]; } Object;
-typedef Object *jobject, *jstring, *jclass, *jobjectArray, *jmethodID;
-typedef const struct Jni *JNIEnv;
-
-static int s_calls, s_fail_at, s_pending, s_frames;
-static Object s_class, s_method, *s_activity_environment;
-static jclass s_android_launcher_class = &s_class;
-static jmethodID s_android_start_title = &s_method;
-
-static void clean(void) { if (s_pending) { puts("JNI call with an exception pending"); exit(3); } }
-static int fails(void) { clean(); if (++s_calls != s_fail_at) return 0; s_pending = 1; return 1; }
-
-static jclass FindClass(JNIEnv *e, const char *name) { (void)e; (void)name; return fails() ? NULL : &s_class; }
-static jmethodID GetStaticMethodID(JNIEnv *e, jclass c, const char *n, const char *s) {
-    (void)e; (void)c; (void)n; (void)s; clean(); return &s_method;
-}
-static jobject CallStaticObjectMethod(JNIEnv *e, jclass c, jmethodID m, ...) {
-    (void)e; (void)c; (void)m; clean(); return s_activity_environment;
-}
-static jstring NewString(JNIEnv *e, const jchar *units, jsize count) {
-    (void)e;
-    if (fails()) return NULL;
-    Object *s = calloc(1, sizeof *s);
-    s->count = (size_t)count;
-    memcpy(s->units, units, (size_t)count * sizeof *units);
-    return s;
-}
-static jobjectArray NewObjectArray(JNIEnv *e, jsize count, jclass c, jobject o) {
-    (void)e; (void)c; (void)o;
-    if (fails()) return NULL;
-    Object *a = calloc(1, sizeof *a);
-    a->count = (size_t)count;
-    return a;
-}
-static void SetObjectArrayElement(JNIEnv *e, jobjectArray a, jsize at, jobject o) {
-    (void)e; clean();
-    if ((size_t)at >= a->count) { puts("array index out of bounds"); exit(3); }
-    a->items[at] = o;
-}
-static jobject GetObjectArrayElement(JNIEnv *e, jobjectArray a, jsize at) { (void)e; clean(); return a->items[at]; }
-static jsize GetArrayLength(JNIEnv *e, jobjectArray a) { (void)e; clean(); return (jsize)a->count; }
-static jsize GetStringLength(JNIEnv *e, jstring s) { (void)e; clean(); return (jsize)s->count; }
-static void GetStringRegion(JNIEnv *e, jstring s, jsize first, jsize count, jchar *out) {
-    (void)e; clean(); memcpy(out, s->units + first, (size_t)count * sizeof *out);
-}
-static jboolean ExceptionCheck(JNIEnv *e) { (void)e; return s_pending != 0; }
-static void ExceptionClear(JNIEnv *e) { (void)e; s_pending = 0; }
-static void DeleteLocalRef(JNIEnv *e, jobject o) { (void)e; (void)o; }
-static int PushLocalFrame(JNIEnv *e, int n) { (void)e; (void)n; if (fails()) return -1; s_frames++; return 0; }
-static jobject PopLocalFrame(JNIEnv *e, jobject o) { (void)e; s_frames--; return o; }
-
-static void show(const char *name, const Object *s) {
-    char text[4096] = "(null)";
-    if (s && !nk_utf16_to_utf8(s->units, s->count, text, sizeof text)) strcpy(text, "(not valid)");
-    printf("%s=%s\n", name, text);
-}
-static jboolean CallStaticBooleanMethod(JNIEnv *e, jclass c, jmethodID m, ...) {
-    (void)e; (void)c; clean();
-    va_list ap;
-    va_start(ap, m);
-    show("library", va_arg(ap, Object *));
-    const Object *args = va_arg(ap, Object *), *env = va_arg(ap, Object *);
-    for (size_t i = 0; i < args->count; i++) show("arg", args->items[i]);
-    for (size_t i = 0; i < env->count; i++) show("env", env->items[i]);
-    show("cwd", va_arg(ap, Object *));
-    show("log", va_arg(ap, Object *));
-    va_end(ap);
-    return JNI_TRUE;
-}
-
-struct Jni {
-    __typeof__(&FindClass) FindClass;
-    __typeof__(&GetStaticMethodID) GetStaticMethodID;
-    __typeof__(&CallStaticObjectMethod) CallStaticObjectMethod;
-    __typeof__(&NewString) NewString;
-    __typeof__(&NewObjectArray) NewObjectArray;
-    __typeof__(&SetObjectArrayElement) SetObjectArrayElement;
-    __typeof__(&GetObjectArrayElement) GetObjectArrayElement;
-    __typeof__(&GetArrayLength) GetArrayLength;
-    __typeof__(&GetStringLength) GetStringLength;
-    __typeof__(&GetStringRegion) GetStringRegion;
-    __typeof__(&ExceptionCheck) ExceptionCheck;
-    __typeof__(&ExceptionClear) ExceptionClear;
-    __typeof__(&DeleteLocalRef) DeleteLocalRef;
-    __typeof__(&PushLocalFrame) PushLocalFrame;
-    __typeof__(&PopLocalFrame) PopLocalFrame;
-    __typeof__(&CallStaticBooleanMethod) CallStaticBooleanMethod;
-};
-static const struct Jni s_table = {
-    FindClass, GetStaticMethodID, CallStaticObjectMethod, NewString, NewObjectArray, SetObjectArrayElement,
-    GetObjectArrayElement, GetArrayLength, GetStringLength, GetStringRegion, ExceptionCheck, ExceptionClear,
-    DeleteLocalRef, PushLocalFrame, PopLocalFrame, CallStaticBooleanMethod
-};
-
-"""
-_JAVA_TEXT_MAIN = r"""
-/* "\\u" in an argument stands for a surrogate without its other half, which UTF-8 cannot say. */
-static Object *java_string(const char *text) {
-    if (strcmp(text, "(null)") == 0) return NULL;
-    Object *s = calloc(1, sizeof *s);
-    const char *lone = strstr(text, "\\u");
-    char head[1024];
-    (void)snprintf(head, sizeof head, "%.*s", lone ? (int)(lone - text) : (int)strlen(text), text);
-    if (!nk_utf8_to_utf16(head, false, s->units, 1024u, &s->count)) exit(4);
-    if (lone) {
-        size_t rest = 0;
-        s->units[s->count++] = 0xD83Cu;
-        if (!nk_utf8_to_utf16(lone + 2, false, s->units + s->count, 512u, &rest)) exit(4);
-        s->count += rest;
-    }
-    return s;
-}
-
-int main(int argc, char **argv) {
-    JNIEnv env = &s_table;
-    if (strcmp(argv[1], "import") == 0) {
-        Object list = { .count = (size_t)(argc - 2) };
-        for (int i = 2; i < argc; i++) list.items[i - 2] = java_string(argv[i]);
-        s_activity_environment = &list;
-        const bool applied = android_import_environment(&env);
-        for (int i = 2; i < argc; i++) {
-            char name[512];
-            const char *eq = strchr(argv[i], '=');
-            (void)snprintf(name, sizeof name, "%.*s", eq ? (int)(eq - argv[i]) : 0, argv[i]);
-            const char *value = name[0] && !strstr(name, "\\u") ? getenv(name) : NULL;
-            if (value) printf("%s=%s\n", name, value);
-        }
-        printf("applied=%d\n", applied);
-        return 0;
-    }
-    s_fail_at = atoi(argv[2]);
-    const char *const args[] = { "/program", argv[4], argv[5], NULL };
-    const char *const vars[] = { argv[6], argv[7], NULL };
-    const bool started = android_start_title(&env, argv[3], args, vars, argv[8], argv[9], "P=pid", "E=exit");
-    if (s_pending || s_frames) { puts("left an exception or a local frame"); return 3; }
-    printf("started=%d\n", started);
-    return 0;
-}
-"""
 
 
 #: A stub runtime for the title shim (nk_android_title.c), built on Linux by
