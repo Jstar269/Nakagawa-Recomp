@@ -84112,6 +84112,23 @@ static int run_end_child(const char *self, const char *root, const char *route, 
     return status;
 }
 
+/* An import finds the same handler through its recent-NID slot as through the registry (#4665):
+ * every registered NID, from an empty slot, from one another NID holds (more handlers than slots,
+ * so many share one) and from its own. An unknown NID is not found and takes no slot.
+ * MUTANT: return a taken slot's entry without comparing its NID -- the shared slots answer with
+ * another import's handler. */
+static void test_import_lookup_matches_the_registry(void) {
+    extern int sr_hle_test_registered_count(void);
+    extern int sr_hle_test_import_lookup_misses(void);
+    extern int sr_hle_test_import_lookup_unknown(uint32_t nid);
+    expect(sr_hle_test_registered_count() > 256, "some registered NIDs share a slot");
+    expect(sr_hle_test_import_lookup_misses() == 0, "every registered import finds its own handler");
+    expect(sr_hle_test_import_lookup_unknown(0x7e570000u) &&
+               sr_hle_test_import_lookup_unknown(0x7e570000u) &&
+               sr_hle_test_import_lookup_misses() == 0,
+           "an unknown import stays unknown and changes no slot");
+}
+
 /* A registration past HLE_CAP is named as it is refused, and sr_hle_init stops by name when
  * one was (audit 2026-11-17, F-dc2bea8c); the registry this build fills stays below the cap. */
 static void test_registry_full_is_named(const char *self) {
@@ -85359,6 +85376,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_mp3_loadexec_reset();
     test_mp3_notify_past_area_end_reported();
     test_texdump_finished_by_run_stops(argc > 0 ? argv[0] : NULL);
+    test_import_lookup_matches_the_registry();
     test_registry_full_is_named(argc > 0 ? argv[0] : NULL);
     test_watchdog_stop_runs_the_run_end(argc > 0 ? argv[0] : NULL);
     test_fbdump_exits_after_a_nextframe_flip(argc > 0 ? argv[0] : NULL);
