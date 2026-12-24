@@ -52933,7 +52933,10 @@ static void td24c_build_track(uint32_t base, uint32_t fileSize, uint32_t avgByte
  * frame. It exercises the real FFmpeg decoder and HLE bookkeeping without
  * title/game bytes. `frames` such frames follow a 76-byte header; the 8-byte
  * fact chunk carries `factSamples` and the delay word `factDelay`. */
-enum { TD1096_HEADER = 76u, TD1096_FRAME = 304u };
+enum { TD1096_HEADER = 76u, TD1096_FRAME = 304u, TD1096_TRACK = TD1096_HEADER + 2u * TD1096_FRAME };
+/* The most samples `frames` AT3 frames hold with fact delay 0 or 1024 (one frame and the decoder's 69
+ * samples come before them): a track that claims one more is refused (atrac_parse_track). */
+#define TD1096_FIT(frames) ((frames) * ATRAC3_FRAME_SAMPLES - 1093u)
 extern unsigned sr_hle_test_atrac_prime_decodes(int reset);
 extern uint32_t sr_hle_test_atrac_last_block_us(void);
 extern uint32_t sr_hle_test_atrac_block_us_for(uint32_t codec, int channels, uint32_t bytes_per_frame);
@@ -52977,7 +52980,7 @@ static void td1096_build_at3_frames(uint32_t base, uint16_t formatTag,
     }
 }
 static void td1096_build_at3_track(uint32_t base, uint16_t formatTag) {
-    td1096_build_at3_frames(base, formatTag, 1u, ATRAC3_FRAME_SAMPLES, 0u);
+    td1096_build_at3_frames(base, formatTag, 2u, TD1096_FIT(2u), 0u);   /* TD1096_TRACK bytes */
 }
 /* One sceAtracDecodeData through the production NID with sentinel outputs. */
 static uint32_t td1096_decode(uint32_t id, uint32_t pcm, uint32_t outN,
@@ -53025,7 +53028,7 @@ static void td_put_at3_mono_tone(uint8_t *frame) {
 enum { TD_MONO_FRAME = 96u };
 static uint32_t td_build_at3_mono(uint32_t base, uint32_t frames) {
     const uint32_t file_size = TD1096_HEADER + frames * TD_MONO_FRAME;
-    td1096_build_at3_frames(base, 0x0270u, 0u, frames * ATRAC3_FRAME_SAMPLES, 0u);
+    td1096_build_at3_frames(base, 0x0270u, 0u, TD1096_FIT(frames), 0u);
     td24c_wr32(base + 4u, file_size - 8u);
     td24c_wr16(base + 22u, 1u);                   /* channels */
     td24c_wr32(base + 28u, 4134u);                /* nAvgBytesPerSec */
@@ -53062,7 +53065,7 @@ static void test_atrac_mono_track_decodes_stereo(void) {
     for (int mout = 0; mout <= 1; mout++) {
         reset_fixture();
         sr_hle_init();
-        const uint32_t size = td_build_at3_mono(TRACK, 2u);
+        const uint32_t size = td_build_at3_mono(TRACK, 3u);
         const uint32_t id = td24b_dispatch4(mout ? 0x472e3825u /* sceAtracSetMOutDataAndGetID */
                                                  : NID_SCE_ATRAC_SET_DATA_AND_GET_ID,
                                             TRACK, size, 0u, 0u);
@@ -53147,13 +53150,13 @@ static void test_at3_synthetic_decode_bookkeeping(void) {
     if (id >= 8u) return;
 
     td1096_build_at3_track(TRACK, 0x1001u);
-    expect(td24b_dispatch4(NID_SCE_ATRAC_SET_DATA, id, TRACK, 380u, 0u) ==
+    expect(td24b_dispatch4(NID_SCE_ATRAC_SET_DATA, id, TRACK, TD1096_TRACK, 0u) ==
                ATRAC_ERROR_UNKNOWN_FORMAT,
            "AT3 SetData rejects internal codec ID 0x1001 as a RIFF fmt tag");
 
     td1096_build_at3_track(TRACK, 0x0270u);
     td24c_wr16(TRACK + 36u, 12u);
-    expect(td24b_dispatch4(NID_SCE_ATRAC_SET_DATA, id, TRACK, 380u, 0u) ==
+    expect(td24b_dispatch4(NID_SCE_ATRAC_SET_DATA, id, TRACK, TD1096_TRACK, 0u) ==
                ATRAC_ERROR_UNKNOWN_FORMAT,
            "AT3 SetData rejects a fmt extension whose cbSize is not 14");
 
@@ -53165,14 +53168,14 @@ static void test_at3_synthetic_decode_bookkeeping(void) {
         td1096_build_at3_track(TRACK, 0x0270u);
         td24c_wr32(TRACK + 40u, 1024u);
         expect(id2 < 8u &&
-                   td24b_dispatch4(NID_SCE_ATRAC_SET_DATA, id2, TRACK, 380u, 0u) == 0u,
+                   td24b_dispatch4(NID_SCE_ATRAC_SET_DATA, id2, TRACK, TD1096_TRACK, 0u) == 0u,
                "AT3 SetData accepts the upstream samples-per-channel reading of word [2-5]");
         if (id2 < 8u)
             (void)td24b_dispatch4(NID_SCE_ATRAC_RELEASE_ID, id2, 0u, 0u, 0u);
     }
 
     td1096_build_at3_track(TRACK, 0x0270u);
-    expect(td24b_dispatch4(NID_SCE_ATRAC_SET_DATA, id, TRACK, 380u, 0u) == 0u,
+    expect(td24b_dispatch4(NID_SCE_ATRAC_SET_DATA, id, TRACK, TD1096_TRACK, 0u) == 0u,
            "AT3 SetData accepts RIFF tag 0x0270 with cbSize 14 and stereo flags");
     MEM_W32(OUT_N, 0xdeadbeefu);
     expect(td24b_dispatch4(NID_SCE_ATRAC_GET_MAX_SAMPLE, id, OUT_N, 0u, 0u) == 0u &&
@@ -53225,20 +53228,20 @@ static void test_at3_synthetic_decode_bookkeeping(void) {
      * delay 0 or 955..1797 gives 1024 - ((delay + 69) mod 1024) samples, a
      * delay of 1..954 is refused by every decode with 0x80630002 and 0 samples,
      * and the next-sample query before the call already reports the length.
-     * The position after the call is the samples returned. From delay 1387 the
-     * fact samples + delay + 69 must fit the data frames (#3703), so those rows
-     * use the frame and sample counts of the measured tracks. */
+     * The position after the call is the samples returned. The fact samples
+     * + delay + 69 must fit the data frames (test_atrac_fact_fit_3703); the rows
+     * from 1387 use the frame and sample counts of the #3703 tracks. */
     {
         static const struct { uint32_t delay, ret, samples, frames, fact; const char *what; } rows[] = {
-            {0u, 0u, 955u, 1u, 1024u, "AT3 fact delay 0 gives a 955-sample first call"},
-            {1024u, 0u, 955u, 1u, 1024u, "AT3 fact delay 1024 gives a 955-sample first call"},
-            {955u, 0u, 1024u, 1u, 1024u, "AT3 fact delay 955 gives a 1024-sample first call"},
-            {956u, 0u, 1023u, 1u, 1024u, "AT3 fact delay 956 gives a 1023-sample first call"},
+            {0u, 0u, 955u, 2u, 955u, "AT3 fact delay 0 gives a 955-sample first call"},
+            {1024u, 0u, 955u, 2u, 955u, "AT3 fact delay 1024 gives a 955-sample first call"},
+            {955u, 0u, 1024u, 2u, 1024u, "AT3 fact delay 955 gives a 1024-sample first call"},
+            {956u, 0u, 1023u, 2u, 1023u, "AT3 fact delay 956 gives a 1023-sample first call"},
             {1387u, 0u, 592u, 3u, 1024u, "AT3 fact delay 1387 (a retail track's) gives a 592-sample first call"},
             {1797u, 0u, 182u, 4u, 2048u, "AT3 fact delay 1797 gives a 182-sample first call"},
-            {500u, 0x80630002u, 0u, 1u, 1024u, "AT3 fact delay 500 is refused by the first decode with 0x80630002"},
-            {100u, 0x80630002u, 0u, 1u, 1024u, "AT3 fact delay 100 is refused by the first decode with 0x80630002"},
-            {1u, 0x80630002u, 0u, 1u, 1024u, "AT3 fact delay 1 is refused by the first decode with 0x80630002"},
+            {500u, 0x80630002u, 0u, 2u, 1024u, "AT3 fact delay 500 is refused by the first decode with 0x80630002"},
+            {100u, 0x80630002u, 0u, 2u, 1024u, "AT3 fact delay 100 is refused by the first decode with 0x80630002"},
+            {1u, 0x80630002u, 0u, 2u, 1024u, "AT3 fact delay 1 is refused by the first decode with 0x80630002"},
         };
         for (unsigned r = 0; r < sizeof(rows) / sizeof(rows[0]); r++) {
             uint32_t rid = td24b_dispatch4(NID_SCE_ATRAC_GET_ID, ATRAC_CODEC_AT3,
@@ -53283,7 +53286,7 @@ static void test_at3_synthetic_decode_bookkeeping(void) {
         expect(sid < 8u, "AT3 streamed leg allocates a context");
         if (sid >= 8u) return;
         td1096_build_at3_frames(SRC, 0x0270u, FRAMES,
-                                FRAMES * ATRAC3_FRAME_SAMPLES, 0u);
+                                TD1096_FIT(FRAMES), 0u);
         for (uint32_t b = 0; b < prefix; b++)
             MEM_W8(TRACK + b, MEM_R8(SRC + b));
         expect(td24b_dispatch4(NID_SCE_ATRAC_SET_DATA, sid, TRACK, prefix, 0u) == 0u,
@@ -53533,8 +53536,8 @@ static void test_at3_set_data_delay_2048_1096(void) {
            "#1096: the DecodeData after the refused SetData returns 0x80630010");
 
     /* The same context takes a track the PSP accepts. */
-    td1096_build_at3_frames(TRACK, 0x0270u, 1u, ATRAC3_FRAME_SAMPLES, 1024u);
-    expect(td24b_dispatch4(NID_SCE_ATRAC_SET_DATA, id, TRACK, 380u, 0u) == 0u,
+    td1096_build_at3_frames(TRACK, 0x0270u, 2u, TD1096_FIT(2u), 1024u);
+    expect(td24b_dispatch4(NID_SCE_ATRAC_SET_DATA, id, TRACK, TD1096_TRACK, 0u) == 0u,
            "#1096: the context accepts a delay-1024 track after the refusal");
     expect(td1096_decode(id, PCM_OUT, OUT_N, OUT_END, OUT_REMAIN) == 0u &&
                MEM_R32(OUT_N) == 955u,
@@ -53617,22 +53620,6 @@ static void test_at3_set_data_delay_2048_1096(void) {
         }
     }
 
-    /* Where the rule starts: from 1387, the lowest delay of the #3703 sweep, an overrun is
-     * refused (measured from 1797; at 1387 .. 1796 it follows from the rule holding at every
-     * delay tried). Below 1387 the rule is not applied: the #3703 synthetic delay-0 tracks were
-     * refused for a reason not yet established, so a low delay keeps its acceptance. */
-    id = td24b_dispatch4(NID_SCE_ATRAC_GET_ID, ATRAC_CODEC_AT3, 0u, 0u, 0u);
-    td1096_build_at3_frames(TRACK, 0x0270u, 1u, ATRAC3_FRAME_SAMPLES, 1386u);
-    expect(id < 8u && td24b_dispatch4(NID_SCE_ATRAC_SET_DATA, id, TRACK, 380u, 0u) == 0u,
-           "#1096: delay 1386, below the fit rule, is accepted whatever the data length");
-    if (id < 8u) (void)td24b_dispatch4(NID_SCE_ATRAC_RELEASE_ID, id, 0u, 0u, 0u);
-    id = td24b_dispatch4(NID_SCE_ATRAC_GET_ID, ATRAC_CODEC_AT3, 0u, 0u, 0u);
-    td1096_build_at3_frames(TRACK, 0x0270u, 1u, ATRAC3_FRAME_SAMPLES, 1387u);
-    expect(id < 8u && td24b_dispatch4(NID_SCE_ATRAC_SET_DATA, id, TRACK, 380u, 0u) ==
-                          AT1096_BAD_CODEC_PARAMS,
-           "#3703: delay 1387 whose samples overrun the one frame is refused with 0x80630008");
-    if (id < 8u) (void)td24b_dispatch4(NID_SCE_ATRAC_RELEASE_ID, id, 0u, 0u, 0u);
-
     /* The measured 2026-10-31 stream's shape (#1096): 52964 bytes, frames from byte 76, so 52888
      * data bytes, 173.97 frames of 304. With its 176256 fact samples 1797 was accepted and 1855
      * refused on the PSP. Counting the partial last frame (174 frames, 178176 samples) keeps
@@ -53658,14 +53645,19 @@ static void test_at3_set_data_delay_2048_1096(void) {
             expect(big[r].ret ? rid == big[r].ret : rid < 8u, big[r].what);
             if (rid < 8u) (void)td24b_dispatch4(NID_SCE_ATRAC_RELEASE_ID, rid, 0u, 0u, 0u);
         }
-        /* A data chunk claiming more bytes than the RIFF holds counts only up to the RIFF end
-         * (a project-authored bound). */
+        /* A data chunk that claims more bytes than the RIFF holds counts as claimed. PSP-recorded
+         * for ATRAC3 (headerfields.expected, RIFF size 1; c0mono.expected). */
         td1096_build_at3_frames(TRACK, 0x0270u, FIT_FRAMES, FIT_SAMPLES + 1024u, FIT_DELAY);
         td24c_wr32(TRACK + 72u, (FIT_FRAMES + 1u) * TD1096_FRAME);
+        id = td24b_dispatch4(NID_SCE_ATRAC_SET_DATA_AND_GET_ID, TRACK,
+                             TD1096_HEADER + FIT_FRAMES * TD1096_FRAME, 0u, 0u);
+        expect(id < 8u, "#5930: the data chunk's own size counts, also past the RIFF end");
+        if (id < 8u) (void)td24b_dispatch4(NID_SCE_ATRAC_RELEASE_ID, id, 0u, 0u, 0u);
+        td24c_wr32(TRACK + 60u, FIT_SAMPLES + 1025u);
         expect(td24b_dispatch4(NID_SCE_ATRAC_SET_DATA_AND_GET_ID, TRACK,
                                TD1096_HEADER + FIT_FRAMES * TD1096_FRAME, 0u, 0u) ==
                    AT1096_BAD_CODEC_PARAMS,
-               "#1096: a data chunk size past the RIFF end does not let a delay-1914 overrun through");
+               "#5930: one sample more than the claimed data chunk holds is refused");
         id = td24b_dispatch4(NID_SCE_ATRAC_GET_ID, ATRAC_CODEC_AT3, 0u, 0u, 0u);
         expect(id == 0u, "#1096: the refused overrun tracks left every ID free");
         if (id < 8u) (void)td24b_dispatch4(NID_SCE_ATRAC_RELEASE_ID, id, 0u, 0u, 0u);
@@ -53680,6 +53672,74 @@ static void test_at3_set_data_delay_2048_1096(void) {
     id = td24b_dispatch4(NID_SCE_ATRAC_GET_ID, ATRAC_CODEC_AT3, 0u, 0u, 0u);
     expect(id == 0u, "#1096: the refused sceAtracSetDataAndGetID left every ID free");
     if (id < 8u) (void)td24b_dispatch4(NID_SCE_ATRAC_RELEASE_ID, id, 0u, 0u, 0u);
+}
+
+/* headerfields.expected and getsoundsample.expected of hrydgard/pspautotests
+ * 49ed32cd5890d3817d18d253fa7ea95b7faa8279 (tests/audio/atrac), recorded on a PSP: which fact chunks the
+ * Set calls take, and the end sample sceAtracGetSoundSample then gives. The tracks have that file's frame
+ * counts and synthetic frames; no game data. */
+static void test_atrac_fact_fit_3703(void) {
+    enum { TRACK = 0x08100000u, OUT = 0x08004100u, HALFWAY = 0x0fae370eu, BAD_PARAMS = 0x80630008u,
+           NO_DATA = 0x80630010u, FACT_END = 68u };
+    static const uint32_t offsets[2][6] = {{0u, 1u, 0x200u, 0x400u, 0x500u, 0x1000u},
+                                           {0u, 1u, 0x400u, 0x800u, 0x900u, 0x1000u}};
+    reset_fixture();
+    sr_hle_init();
+    sr_hle_test_atrac_caps_reset();
+    for (unsigned plus = 0; plus < 2u; plus++) {
+        const uint16_t tag = plus ? 0xFFFEu : 0x0270u;
+        const uint32_t frames = plus ? 123u : 70u, spf = plus ? 2048u : 1024u, delay = plus ? 368u : 69u;
+        const uint32_t size = TD1096_HEADER + frames * TD1096_FRAME;
+        char what[160];
+        for (unsigned o = 0; o < 6u; o++) {
+            const uint32_t offset = offsets[plus][o];
+            const uint32_t limit = frames * spf - delay - (offset ? offset : spf);
+            for (uint32_t over = 0; over < 2u; over++) {
+                td1096_build_at3_frames(TRACK, tag, frames, limit + over, offset);
+                int ok = 1;
+                for (int halfway = 0; halfway < 2; halfway++) {
+                    const uint32_t id = halfway
+                        ? td24b_dispatch4(HALFWAY, TRACK, size, size, 0u)
+                        : td24b_dispatch4(NID_SCE_ATRAC_SET_DATA_AND_GET_ID, TRACK, size, 0u, 0u);
+                    if (over) {
+                        ok = ok && id == BAD_PARAMS;
+                    } else {
+                        ok = ok && id < 8u &&
+                             td24b_dispatch4(NID_SCE_ATRAC_GET_SOUND_SAMPLE, id, OUT, OUT + 4u, OUT + 8u) == 0u &&
+                             MEM_R32(OUT) == limit - 1u && MEM_R32(OUT + 4u) == 0xffffffffu &&
+                             MEM_R32(OUT + 8u) == 0xffffffffu;
+                    }
+                    if (id < 8u) (void)td24b_dispatch4(NID_SCE_ATRAC_RELEASE_ID, id, 0u, 0u, 0u);
+                }
+                snprintf(what, sizeof(what), "#3703: %s offset 0x%x, %s", plus ? "ATRAC3+" : "ATRAC3", offset,
+                         over ? "one sample over: refused with 0x80630008"
+                              : "exact fit: accepted, and the end sample is the last one");
+                expect(ok, what);
+            }
+        }
+        /* No record covers a 12-byte fact chunk, or a first piece that ends before the data chunk. */
+        const uint32_t overrun = frames * spf;
+        td1096_build_at3_frames(TRACK, tag, frames, overrun, 0x400u);
+        uint32_t id = td24b_dispatch4(NID_SCE_ATRAC_SET_DATA_AND_GET_ID, TRACK, FACT_END, 0u, 0u);
+        expect(id < 8u, plus ? "ATRAC3+: a piece without the data chunk header is not measured against it"
+                             : "ATRAC3: a piece without the data chunk header is not measured against it");
+        if (id < 8u) (void)td24b_dispatch4(NID_SCE_ATRAC_RELEASE_ID, id, 0u, 0u, 0u);
+        uint8_t *track = &g_mem[TRACK - 0x08000000u];
+        memmove(track + FACT_END + 4u, track + FACT_END, size - FACT_END);
+        fixture_wr32(track + 4u, size + 4u - 8u);
+        fixture_wr32(track + 56u, 12u);
+        fixture_wr32(track + FACT_END, 0x400u);
+        id = td24b_dispatch4(NID_SCE_ATRAC_SET_DATA_AND_GET_ID, TRACK, size + 4u, 0u, 0u);
+        expect(id < 8u, plus ? "ATRAC3+: a 12-byte fact chunk keeps its acceptance (not measured)"
+                             : "ATRAC3: a 12-byte fact chunk keeps its acceptance (not measured)");
+        if (id < 8u) (void)td24b_dispatch4(NID_SCE_ATRAC_RELEASE_ID, id, 0u, 0u, 0u);
+    }
+    const uint32_t empty = td24b_dispatch4(NID_SCE_ATRAC_GET_ID, ATRAC_CODEC_AT3PLUS, 0u, 0u, 0u);
+    MEM_W32(OUT, 0xdeadbeefu);
+    expect(empty == 0u && td24b_dispatch4(NID_SCE_ATRAC_GET_SOUND_SAMPLE, empty, OUT, OUT, OUT) == NO_DATA &&
+               MEM_R32(OUT) == 0xdeadbeefu,
+           "sceAtracGetSoundSample on an ID with no track returns 0x80630010 and writes nothing");
+    if (empty < 8u) (void)td24b_dispatch4(NID_SCE_ATRAC_RELEASE_ID, empty, 0u, 0u, 0u);
 }
 
 /* ---- issue #1379: the halfway and MOut set calls get their own signatures ----
@@ -53733,7 +53793,7 @@ static void test_atrac_set_entry_points_1379(void) {
         AT1379_OUT = 0x08000224u,
         AT1379_DEC = 0x08000230u, AT1379_FIN = 0x08000234u, AT1379_REM = 0x08000238u,
         AT1379_AT3_TRACK = 0x08002000u,
-        AT1379_AT3_SIZE = 380u,
+        AT1379_AT3_SIZE = TD1096_TRACK,
     };
     const uint32_t READ = AT_BUFSIZE;      /* filled prefix of the track */
     const uint32_t BUF = AT_FILESIZE;      /* buffer large enough for the file */
@@ -54092,7 +54152,7 @@ static void test_atrac_guest_context_322(void) {
            "a second call returns the same context");
 
     /* SetData: a streamed prefix shorter than the file. */
-    td1096_build_at3_frames(SRC, 0x0270u, FRAMES, FRAMES * ATRAC3_FRAME_SAMPLES, 0u);
+    td1096_build_at3_frames(SRC, 0x0270u, FRAMES, TD1096_FIT(FRAMES), 0u);
     for (uint32_t b = 0; b < prefix; b++) MEM_W8(TRACK + b, MEM_R8(SRC + b));
     expect(td24b_dispatch4(NID_SCE_ATRAC_SET_DATA, id, TRACK, prefix, 0u) == 0u,
            "context fixture: SetData takes the streamed prefix");
@@ -54312,7 +54372,7 @@ static void test_atrac_context_state_write_322(void) {
     sr_hle_test_partition_reset();
     sr_hle_init();
     const uint32_t file_size = TD1096_HEADER + FRAMES * TD1096_FRAME;
-    td1096_build_at3_frames(SRC, 0x0270u, FRAMES, FRAMES * ATRAC3_FRAME_SAMPLES, 0u);
+    td1096_build_at3_frames(SRC, 0x0270u, FRAMES, TD1096_FIT(FRAMES), 0u);
     for (uint32_t b = 0; b < file_size; b++) MEM_W8(TRACK + b, MEM_R8(SRC + b));
     uint32_t id = td24b_dispatch4(NID_SCE_ATRAC_GET_ID, ATRAC_CODEC_AT3, 0u, 0u, 0u);
     uint32_t set = id < 8u ? td24b_dispatch4(NID_SCE_ATRAC_SET_DATA, id, TRACK, file_size, 0u) : 1u;
@@ -85636,6 +85696,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_at3_synthetic_decode_bookkeeping();
     test_atrac_mono_track_decodes_stereo();
     test_at3_set_data_delay_2048_1096();
+    test_atrac_fact_fit_3703();
     test_atrac_set_entry_points_1379();
     test_atrac_aa3_and_reinit_1379();
     test_atrac_guest_context_322();
