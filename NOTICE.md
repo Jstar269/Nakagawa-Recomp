@@ -280,7 +280,8 @@ SBOM, and the release gate all read that one file.
   licenses from the same file, so the SBOM cannot drift from the notices.
 - `tools/test_third_party_notices.py` is the gate: it fails when a DLL a
   packaging route can copy, or any component in the source of truth, lacks a
-  license record or a license text, and when a build copies an
+  license record or a license text, and when the player build, the Windows
+  staging tool (`tools/stage_runtime_dlls.py`) or the Android app copies an
   `assets/` file that no record covers.
 
 One shipped file has no record there: the Redump disc list in `assets/redump/`. Its

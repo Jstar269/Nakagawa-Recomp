@@ -768,6 +768,9 @@
           "Copyright (c) 2012- PPSSPP Project and contributors"
         ],
         "note": "The 15 byte-verified assets/vfpu/*.dat files recorded in assets/vfpu/PROVENANCE.json (licence field GPL-2.0-or-later). They are read by src/rt/vfpu_tables.c as data rather than compiled in; statically_linked_subset is the closest documented disposition for upstream GPL data that ships with the runtime.",
+        "source_paths": [
+          "assets/vfpu/"
+        ],
         "license_texts": [
           {
             "file": "third_party/licenses/GPL-2.0.txt",
