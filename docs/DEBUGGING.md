@@ -73,7 +73,7 @@ In a run with a 60 FPS game logic package a second line, `PERF_UPDATE_WAITS` (#4
 logic updates by the first VBLANK wait that blocked in each. `on_time` waited for the VBLANK after its
 boundary. `overrun` had crossed a VBLANK the game had already been handed, so its own work was too
 long; `owed` had crossed one that was due but that only the wait itself delivered; `both` had crossed
-some of each. Each of those three waited a period more than it would have at once. `no_wait`
+some of each. The last three waited for another VBLANK although one had come. `no_wait`
 reached the next update with no wait that blocked (`vblank_wait_test_first` skipped it, or it was
 refused), and `owed_multi` counts the updates of `owed` and `both` whose wait delivered two or more.
 `updates` is the sum of the first five. The line comes once a second (`scope=second`), at the end of

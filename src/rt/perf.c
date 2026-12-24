@@ -1169,8 +1169,8 @@ void sr_perf_window_route_loaded(const uint8_t digest[32], uint32_t observable_s
 
 /* PERF_UPDATE_WAITS (#4656): the 60 FPS logic updates that ended in `m` since `base` (NULL: since
  * zero), by the first VBLANK wait that blocked in each. on_time waited for the VBLANK after its
- * boundary. overrun, owed and both waited a period more: a VBLANK had come since the boundary, and
- * the guest had been handed it (overrun: the update's own work crossed it), had not (owed: it was
+ * boundary. overrun, owed and both waited for another although one had come since the boundary, and
+ * the guest had been handed that one (overrun: the update's own work crossed it), had not (owed: it was
  * due, and the wait's own service point delivered it), or some of each. owed_multi of the last two
  * delivered two or more there. no_wait updates reached the next boundary with no wait that blocked
  * (a skipped or refused one, or none). A run with no update boundary writes no such line. */
