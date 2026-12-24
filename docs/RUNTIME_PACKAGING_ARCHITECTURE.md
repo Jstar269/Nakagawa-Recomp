@@ -560,7 +560,8 @@ What the player does (it suggests a rebuild and never forces one):
   at the next start while outdated games remain.
 * Each outdated card says "Built by an older Nakagawa. Rebuild for the latest
   fixes.", and the title page offers Rebuild beside PLAY. PLAY asks once a
-  session (Rebuild now or Play anyway); Play anyway launches as before.
+  session (Rebuild now or Play anyway); Play anyway launches as before. PLAY pressed
+  before the first scan has ended starts the game without asking.
 * Rebuild all queues the outdated games in the build queue, which builds one
   game at a time, behind whatever the user is doing, through the same package
   builder as BUILD GAME. On Windows, after the tools finish installing, a queued build stays in the background.

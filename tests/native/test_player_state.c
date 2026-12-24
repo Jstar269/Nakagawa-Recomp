@@ -10975,6 +10975,22 @@ static void test_rebuild_package_choice(PlayerApp *app, const char *user_root, c
         app->outdated.scan_requested = scan_requested;
         app->outdated.identity_known = true;
     }
+    {
+        /* No scan is due and none gave an identity (no source tree was found, or it could not be
+           read): the queue has no answer to wait for. It lets both rebuilds go and still does not
+           hash the source tree on the launcher's thread. */
+        const PlayerRebuildQueue waiting = *queue;
+        size_t hashed = files_hashed();
+        app->outdated.identity_known = false;
+        app->outdated.scan_requested = false;
+        player_app_rebuild_queue_step(app);
+        assert(!app->outdated.identity_known && files_hashed() == hashed);
+        assert(!app->build_session.is_building && queue->count == 0 && !queue->active);
+        *queue = waiting;
+        app->outdated.scan_requested = scan_requested;
+        app->outdated.identity_known = true;
+        assert(player_app_rebuild_queue_save(app));
+    }
 
     /* Build Ace first, while PLAY still selects Authentic. Then switch to Ace
        before Authentic starts. Neither check may adopt the other package. */
