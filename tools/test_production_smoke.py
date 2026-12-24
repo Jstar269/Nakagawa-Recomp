@@ -3106,6 +3106,27 @@ class TestPresenterContract(unittest.TestCase):
         self.assertIn("formats[0].format = VK_FORMAT_B8G8R8A8_SRGB;", source)
         self.assertIn("return VK_INCOMPLETE;", source)
 
+    def test_the_refusal_links_stay_short_below_a_long_build_folder(self):
+        """Failing-before (#5963): both links spelled every runtime object on the command line, over
+        20000 characters below a 60-letter folder, so display-smoke-run failed there on Windows."""
+        make = shutil.which("mingw32-make") or shutil.which("make")
+        if make is None:
+            self.skipTest("TOOLCHAIN_MISSING: no make on PATH")
+        for name in ("twin", "display"):
+            with self.subTest(route=name), tempfile.TemporaryDirectory() as scratch:
+                root = f"{Path(scratch).as_posix()}/{'l' * 60}"
+                printed = subprocess.run(
+                    [make, "-n", "GAME_NAME=display_smoke", f"BUILD_ROOT={root}",
+                     f"BUILD_DIR={root}/display_smoke", "CC=gcc", f"display-smoke-{name}-refusal-link"],
+                    cwd=ROOT, capture_output=True, text=True, timeout=120)
+                self.assertEqual(printed.returncode, 0, printed.stderr)
+                lines = printed.stdout.replace("\\\n", " ").splitlines()
+                link = [line for line in lines if f"/{name}-refusal-title.c" in line]
+                self.assertEqual(len(link), 1, link)
+                self.assertIn(f"@{root}/display_smoke/{name}-refusal-title.rsp", link[0])
+                self.assertLess(len(link[0]), 8191)   # the longest line cmd.exe runs
+                self.assertEqual(list(Path(root).rglob("*.rsp")), [], "a dry run wrote the response file")
+
     def test_display_refusal_judgement_needs_a_named_stop_before_the_game(self):
         """#4545: a window launch whose surface format list never settles passes only with status 2,
         the DISPLAY_UNSUPPORTED line, one display-unsupported stop event and no start of the game

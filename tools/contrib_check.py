@@ -3468,7 +3468,7 @@ def main(argv: list[str] | None = None) -> int:
               "each gate's line above gives its reason.")
     if unchecked:
         print(f"  NOT CHECKED here, although the change touches it: {', '.join(unchecked)} -- "
-              "hosted CI checks it; OK does not cover it.")
+              "hosted CI may check it; OK does not cover it.")
     print(f"\ncontrib-check: {'FAIL (' + ', '.join(failed) + ')' if failed else 'OK'}")
     return 1 if failed else 0
 
