@@ -41230,7 +41230,9 @@ int main(int argc, char **argv) {
            watchdog interval nor a nonzero exit is needed to raise the card.
            A diagnostic alone is no stop: the runtime writes it for an error it returns to the
            game, which goes on. Nothing is raised, and stopping that game leaves no stop on its page.
-           MUTANT: the diagnostic counts as a stop: the launcher covers a game that runs. */
+           A frame ends the start, so the diagnostic no longer names a failure that comes later.
+           MUTANT: the diagnostic counts as a stop: the launcher covers a game that runs.
+           MUTANT: a frame leaves the diagnostic's code. */
         set_environment_value("NK_REPEAT_LAUNCH_STOP_REASON", "hold-without-boot-event");
         const char *startup_events[] = {
             "SEMANTIC_BOUNDARY: PGD_SETUP_UNAVAILABLE: synthetic detail\n",
@@ -41244,6 +41246,13 @@ int main(int argc, char **argv) {
             bool raised = rep->stalled_game_notice_visible && rep->stalled_game_notice_raise_requested;
             bool live = !player_app_monitor_game_session(rep, 28000) &&
                         rep->is_game_running && !rep->child_first_frame;
+            if (i == 0u) {
+                assert(strcmp(rep->startup_reason, "PGD_SETUP_UNAVAILABLE") == 0);
+                assert(append_runtime_event(rep->boot_event_file_path,
+                                            "BOOT_EVENT phase=first_frame source=gpu presented=1\n"));
+                assert(!player_app_monitor_game_session(rep, 29000));
+                assert(rep->child_first_frame && rep->startup_reason[0] == '\0');
+            }
             player_app_stop_game(rep);
             assert(fresh && wrote && !ended && live);
             assert(raised == (i == 1u));

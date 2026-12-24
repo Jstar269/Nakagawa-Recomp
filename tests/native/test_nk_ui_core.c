@@ -1782,6 +1782,7 @@ static int test_scroll_container(void) {
 /* A 200 x 300 scroll container (31) around a 100 px one (30) with ten rows, with `tail` px more in
    the outer one than it has room for. Clay keeps its scroll containers in the order it first met
    them, so a frame in which the outer box does not scroll yet (with_outer false) puts it last. */
+static unsigned g_nested_rows = 10u; /* 2 rows leave the inner box no room to scroll */
 static void draw_nested_scroll(NkUi *ui, float tail, bool with_outer) {
     NkUiLayout outer, inner;
     NkUiId id;
@@ -1796,7 +1797,8 @@ static void draw_nested_scroll(NkUi *ui, float tail, bool with_outer) {
     nk_ui_begin(ui, g_scroll_now);
     if (nk_ui_begin_container(ui, 31u, &outer, NULL)) {
         if (nk_ui_begin_container(ui, 30u, &inner, NULL)) {
-            for (id = 40u; id < 50u; ++id) (void)nk_ui_button(ui, id, "Row", NK_UI_BUTTON_GROW);
+            for (id = 40u; id < 40u + g_nested_rows; ++id)
+                (void)nk_ui_button(ui, id, "Row", NK_UI_BUTTON_GROW);
             nk_ui_end_container(ui);
         }
         nk_ui_spacer(ui, 32u, (NkUiSizing){NK_UI_SIZE_FIXED, 10.0f, 0.0f, 0.0f},
@@ -1813,9 +1815,10 @@ static float outer_offset(NkUi *ui) {
 
 /* The innermost box under the pointer that can scroll takes the wheel and the drag, whether the box
    around it has room (tail 400) or none (tail 0), and whichever of the two Clay met first. Over the
-   outer box alone, the outer one takes them. On Settings > Online and developer the page around the
+   outer box alone, or over an inner one with no room, the outer one takes them. On Settings > Online and developer the page around the
    list had no room and took both, so nothing moved.
-   MUTANT: Clay's own choice: the outer box takes them where it was met last. */
+   MUTANT: Clay's own choice: the outer box takes them where it was met last.
+   MUTANT: the innermost box takes them whether it has room or not. */
 static int test_nested_scroll_containers(void) {
     NkUiTextBackend fixed = nk_ui_text_fixed();
     NkUiConfig config;
@@ -1847,6 +1850,15 @@ static int test_nested_scroll_containers(void) {
         draw_nested_scroll(ui, tail, true);
         CHECK(outer_offset(ui) == (tail > 0.0f ? 48.0f : 0.0f),
               "beside the inner box the outer one scrolls, if it can");
+        g_nested_rows = 2u;
+        for (frame = 0; frame < 2; ++frame) draw_nested_scroll(ui, tail, true);
+        nk_ui_scroll_to(ui, 31u, 0.0f);
+        draw_nested_scroll(ui, tail, true);
+        push_wheel(ui, 50.0f, 50.0f, NK_UI_DIR_DOWN);
+        draw_nested_scroll(ui, tail, true);
+        g_nested_rows = 10u;
+        CHECK(outer_offset(ui) == (tail > 0.0f ? 48.0f : 0.0f),
+              "over an inner box with no room the outer one scrolls, if it can");
         nk_ui_destroy(ui);
     }
     return 1;
