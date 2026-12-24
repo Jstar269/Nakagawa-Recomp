@@ -209,9 +209,10 @@ PlayerUiAction player_ui_screen_wizard(NkUi *ui, const PlayerUiWizardModel *mode
                 wizard_text(ui, 3u, model->iso_detail, NK_UI_TYPE_DATA, theme->muted);
                 {
                     NkUiTextStyle path = nk_ui_type(NK_UI_TYPE_DATA, theme->paper);
+                    path.wrap = true;
                     nk_ui_text(ui, WIZ_ID_TEXT + 4u,
-                               nk_ui_text_clamp(ui, safe_text(model->iso_path, ""), &path,
-                                                inner - 32.0f, 2), &path);
+                               nk_ui_text_clamp_path(ui, safe_text(model->iso_path, ""), &path,
+                                                     inner - 32.0f, 2), &path);
                 }
                 wizard_text(ui, 5u, safe_text(model->status_message, NK_UI_STR(WIZARD_READY_TO_VERIFY)),
                             NK_UI_TYPE_BODY_S, theme->ready);

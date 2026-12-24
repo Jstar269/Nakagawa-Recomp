@@ -18399,7 +18399,11 @@ void player_app_refresh_font_status(PlayerApp *app) {
     }
 }
 
-bool player_app_fonts_import_folder(PlayerApp *app, const char *folder) {
+static bool player_font_import_note(PlayerApp *app, const NkFontImportResult *result,
+                                    const char *error, size_t reserve);
+
+/* As player_app_fonts_import_folder; the message leaves `reserve` bytes for words before it. */
+static bool player_fonts_import_folder(PlayerApp *app, const char *folder, size_t reserve) {
     NkFontImportResult result;
     char error[NK_FONT_DETAIL_MAX] = "";
     char root[NK_MAX_PATH];
@@ -18411,7 +18415,11 @@ bool player_app_fonts_import_folder(PlayerApp *app, const char *folder) {
     }
     if (!player_app_font_root(root, sizeof(root))) root[0] = '\0';
     bool ok = nk_font_import_folder(root, folder, NULL, &result, error, sizeof(error));
-    return player_app_note_font_import(app, ok ? &result : NULL, error);
+    return player_font_import_note(app, ok ? &result : NULL, error, reserve);
+}
+
+bool player_app_fonts_import_folder(PlayerApp *app, const char *folder) {
+    return player_fonts_import_folder(app, folder, 0u);
 }
 
 const GameRecord *player_app_fonts_disc(const PlayerApp *app) {
@@ -18523,7 +18531,9 @@ static void player_font_list_close(char *list, size_t list_size, int left_out) {
     player_font_append(list, list_size, more);
 }
 
-bool player_app_note_font_import(PlayerApp *app, const NkFontImportResult *result, const char *error) {
+/* The outcome's message, short enough to leave `reserve` bytes for words put before it. */
+static bool player_font_import_note(PlayerApp *app, const NkFontImportResult *result,
+                                    const char *error, size_t reserve) {
     if (!app) return false;
     if (!result) {
         snprintf(app->wizard.font_message, sizeof(app->wizard.font_message),
@@ -18538,6 +18548,7 @@ bool player_app_note_font_import(PlayerApp *app, const NkFontImportResult *resul
        design (not_game_font) is none, and is only named, unless nothing at all was imported.
        The lists are sized so that the whole message fits font_message: nothing is cut. */
     char failed_list[600] = "";
+    const size_t failed_size = sizeof(failed_list) - reserve;
     char unneeded_list[200] = "";
     int failed = 0;
     int failed_left_out = 0;
@@ -18564,11 +18575,11 @@ bool player_app_note_font_import(PlayerApp *app, const NkFontImportResult *resul
         if (strncmp(why, "not imported: ", 14) == 0) why += 14;
         snprintf(entry, sizeof(entry), "%.*s (%.*s)", player_font_utf8_fit(name, 100u), name,
                  player_font_utf8_fit(why, 200u), why);
-        player_font_list_add(failed_list, sizeof(failed_list), entry, &failed_left_out);
+        player_font_list_add(failed_list, failed_size, entry, &failed_left_out);
         failed++;
     }
     if (failed + unneeded > 0) fflush(stderr);
-    player_font_list_close(failed_list, sizeof(failed_list), failed_left_out);
+    player_font_list_close(failed_list, failed_size, failed_left_out);
     player_font_list_close(unneeded_list, sizeof(unneeded_list), unneeded_left_out);
     if (none && result->file_count > 0) {
         snprintf(app->wizard.font_message, sizeof(app->wizard.font_message),
@@ -18614,6 +18625,10 @@ bool player_app_note_font_import(PlayerApp *app, const NkFontImportResult *resul
     }
     player_app_refresh_font_status(app);
     return result->imported_count > 0;
+}
+
+bool player_app_note_font_import(PlayerApp *app, const NkFontImportResult *result, const char *error) {
+    return player_font_import_note(app, result, error, 0u);
 }
 
 PlayerFontPick *player_font_pick_from_list(const char *const *filelist) {
@@ -18866,6 +18881,7 @@ bool player_app_fonts_import_from_psp_roots(PlayerApp *app, const char *const *r
                                             int root_count) {
     char folder[NK_MAX_PATH];
     char source[128];
+    char lead[sizeof(source) + 64u];
     char outcome[NK_FONT_TEXT_MAX];
     int found;
     bool imported;
@@ -18879,11 +18895,15 @@ bool player_app_fonts_import_from_psp_roots(PlayerApp *app, const char *const *r
         player_app_refresh_font_status(app);
         return false;
     }
-    imported = player_app_fonts_import_folder(app, folder);
     psp_font_source_words(folder, source, sizeof(source));
+    snprintf(lead, sizeof(lead), "From %s%s: ", source,
+             found > 1 ? ", the first of several drives with PSP fonts" : "");
+    /* The outcome names whole files only and counts the rest, so it is told the lead's length
+       and goes after it uncut. */
+    imported = player_fonts_import_folder(app, folder, strlen(lead));
     snprintf(outcome, sizeof(outcome), "%s", app->wizard.font_message);
-    snprintf(app->wizard.font_message, sizeof(app->wizard.font_message), "From %s%s: %.400s",
-             source, found > 1 ? ", the first of several drives with PSP fonts" : "", outcome);
+    snprintf(app->wizard.font_message, sizeof(app->wizard.font_message), "%s", lead);
+    player_font_append(app->wizard.font_message, sizeof(app->wizard.font_message), outcome);
     return imported;
 }
 

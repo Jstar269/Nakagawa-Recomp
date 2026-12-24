@@ -31,8 +31,7 @@ PlayerUiAction player_ui_screen_stop(NkUi *ui, const PlayerUiStopModel *model) {
     scr_flow_eyebrow(ui, FLOW_MARK_TRIANGLE, NK_UI_STR(STOP_ACTION), theme->warning);
     (void)snprintf(text, sizeof(text), NK_UI_STR(STOP_QUESTION_FORMAT),
                    safe_text(model->title, NK_UI_STR(STOP_UNTITLED_GAME)));
-    nk_ui_text_role(ui, FLOW_ID_TITLE, nk_ui_frame_text(ui, text), NK_UI_TYPE_TITLE,
-                    theme->paper);
+    scr_flow_title(ui, text, inner);
     nk_ui_text_role(ui, FLOW_ID_LEAD,
                     NK_UI_STR(STOP_CONSEQUENCE),
                     NK_UI_TYPE_BODY_S, theme->muted);

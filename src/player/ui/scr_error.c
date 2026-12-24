@@ -113,10 +113,10 @@ PlayerUiAction player_ui_screen_error(NkUi *ui, const PlayerUiErrorModel *model)
                 }
             }
             if (model->log_path != NULL && model->log_path[0] != '\0') {
-                char log[600];
+                char log[NK_MAX_PATH + sizeof(NK_UI_STR(ERROR_LOG_FILE_FORMAT))];
                 (void)snprintf(log, sizeof(log), NK_UI_STR(ERROR_LOG_FILE_FORMAT), model->log_path);
                 nk_ui_text(ui, FLOW_ID_DETAILS + 3u,
-                           nk_ui_text_clamp(ui, log, &data, inner - 28.0f, 2), &data);
+                           nk_ui_text_clamp_path(ui, log, &data, inner - 28.0f, 2), &data);
             }
             nk_ui_end_container(ui);
         }

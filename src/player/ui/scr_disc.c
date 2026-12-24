@@ -197,9 +197,10 @@ PlayerUiAction player_ui_screen_disc(NkUi *ui, const PlayerUiDiscModel *model) {
     }
     if (model->kind == PLAYER_UI_DISC_CHECKING) {
         NkUiTextStyle path = nk_ui_type(NK_UI_TYPE_DATA, theme->muted);
+        path.wrap = true;
         if (model->iso_path != NULL && model->iso_path[0] != '\0') {
             nk_ui_text(ui, DISC_ID_TEXT + 4u,
-                       nk_ui_text_clamp(ui, model->iso_path, &path, inner, 2), &path);
+                       nk_ui_text_clamp_path(ui, model->iso_path, &path, inner, 2), &path);
         }
         nk_ui_progress_bar(ui, DISC_ID_TEXT + 5u, inner, -1.0f, model->now_s);
     } else if (!guided && (model->kind != PLAYER_UI_DISC_BLOCKED || height >= 680.0f)) {

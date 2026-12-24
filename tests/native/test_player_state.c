@@ -36044,6 +36044,35 @@ int main(int argc, char **argv) {
             assert(player_app_font_note(back, 1) == NULL);
             free(back);
 
+            /* #5917: a folder of many refused fonts: each name in the message is whole, and the
+               ones without room are counted. */
+            {
+                char named[64];
+                int whole = 0;
+                int more = 0;
+                const char *tail;
+                for (int i = 0; i < 30; i++) {
+                    snprintf(named, sizeof(named), "refused-test-font-number-%02d-end.pgf", i);
+                    snprintf(path, sizeof(path), "%s%c%s", folder[3], sep, named);
+                    write_binary_file(path, kGoldenLatinPgf, 8u);
+                }
+                (void)player_app_fonts_import_from_psp_roots(psp_app, roots + 3, 1);
+                for (const char *at = psp_app->wizard.font_message;
+                     (at = strstr(at, "refused-test-font-number-")) != NULL; at++) {
+                    assert(strncmp(at + 27, "-end.pgf (", 10) == 0);
+                    whole++;
+                }
+                tail = strstr(psp_app->wizard.font_message, "; and ");
+                assert(whole > 0 && tail != NULL && sscanf(tail, "; and %d more.", &more) == 1);
+                assert(whole + more == 30);
+                assert(strncmp(psp_app->wizard.font_message, "From your PSP's ", 16) == 0);
+                for (int i = 0; i < 30; i++) {
+                    snprintf(path, sizeof(path), "%s%crefused-test-font-number-%02d-end.pgf",
+                             folder[3], sep, i);
+                    remove(path);
+                }
+            }
+
             /* All 18 the user's own: no note in any mode. */
             assert(player_app_fonts_import_from_psp_roots(psp_app, roots + 2, 1));
             assert(psp_app->wizard.font_own_count == NK_FONT_PSP_FONT_COUNT);

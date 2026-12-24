@@ -463,8 +463,12 @@ static void settings_problem_report(NkUi *ui, const PlayerUiSettingsModel *model
                        nk_ui_text_clamp(ui, safe_text(model->report_message, ""), &text,
                                         inner - 32.0f, 3), &text);
         } else if (step == PLAYER_UI_REPORT_DONE) {
-            nk_ui_text_role(ui, SET_ID_TEXT + 0x300u, safe_text(model->report_path, ""),
-                            NK_UI_TYPE_DATA, theme->paper);
+            /* Whole, across lines: its end is the ZIP's own name. */
+            NkUiTextStyle path = nk_ui_type(NK_UI_TYPE_DATA, theme->paper);
+            path.wrap = true;
+            nk_ui_text(ui, SET_ID_TEXT + 0x300u,
+                       nk_ui_text_break_path(ui, safe_text(model->report_path, ""), &path,
+                                             inner - 32.0f), &path);
         }
         if (model->report_line_count > 0u) {
             size_t shown = model->report_line_count < PLAYER_UI_REPORT_SHOWN
@@ -3053,10 +3057,11 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                                      : 760.0f);
     if (inner <= 0.0f) return;
     /* A warning about the settings file or the launcher window heads every page while it
-       stands, as it heads the main page (#4797). Build tools and cache and Enhanced draw it
-       themselves, among their rows. */
+       stands, as it heads the main page (#4797). Build tools and cache, Enhanced and the
+       server list draw it themselves, among their rows. */
     if (model->notice != NULL && model->notice[0] != '\0' &&
         model->page != PLAYER_UI_SETTINGS_PAGE_BUILD_CACHE &&
+        model->page != PLAYER_UI_SETTINGS_PAGE_ONLINE_PLAY_SERVERS &&
         model->page != PLAYER_UI_SETTINGS_PAGE_ACE) {
         NkUiTextStyle notice = nk_ui_type(NK_UI_TYPE_BODY_S, theme->warning);
         nk_ui_text(ui, SET_ID_TEXT + 0x9F0u,
@@ -3867,10 +3872,21 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                                                         NK_UI_TYPE_BODY_S, inner) -
                           4.0f * NK_UI_DIALOG_GAP - 12.0f - NK_UI_SPACE_1 -
                           nk_ui_line_box(ui, NK_UI_CONTROL_HEIGHT, &label) - 1.0f;
-        if (list_room < 2.0f * ENHANCED_LIST_PAD + 2.0f * settings_online_play_row_height(ui) +
-                            nk_ui_line_height(ui, &eyebrow)) {
-            list_room = 0.0f;
+        const float list_least = 2.0f * ENHANCED_LIST_PAD +
+                                 2.0f * settings_online_play_row_height(ui) +
+                                 nk_ui_line_height(ui, &eyebrow);
+        /* The warning that heads the card takes its lines from the list, never from Back. Where
+           the list would be left with less than two rows, the warning is its first item. */
+        const bool has_notice = model->notice != NULL && model->notice[0] != '\0';
+        bool notice_listed = false;
+        if (has_notice) {
+            const float left = list_room - NK_UI_DIALOG_GAP -
+                               settings_enhanced_text_height(ui, model->notice, NK_UI_TYPE_BODY_S,
+                                                             inner);
+            notice_listed = left < list_least && list_room >= list_least;
+            if (!notice_listed) list_room = left;
         }
+        if (list_room < list_least) list_room = 0.0f;
         if (count > PLAYER_UI_ONLINE_PLAY_SERVERS_MAX) count = PLAYER_UI_ONLINE_PLAY_SERVERS_MAX;
         own_current = model->online_play && server[0] != '\0';
         for (size_t i = 0u; i < count; ++i) {
@@ -3936,9 +3952,10 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
         box_layout.padding_left = box_layout.padding_right = 8.0f;
         settings_online_play_reveal_row(ui, count);
         {
-            NkUiId items[PLAYER_UI_ONLINE_PLAY_SERVERS_MAX + 12u];
+            NkUiId items[PLAYER_UI_ONLINE_PLAY_SERVERS_MAX + 13u];
             size_t item_count = 0u;
             items[item_count++] = SET_ID_ONLINE_PLAY_OWN_LINE;
+            if (notice_listed) items[item_count++] = SET_ID_TEXT + 0x9F0u;
             if (model->online_play) {
                 items[item_count++] = SET_ID_ONLINE_PLAY_HEADING + 2u;
                 items[item_count++] = SET_ID_TEXT + 0x7F4u;
@@ -3953,6 +3970,11 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                 }
             }
             settings_online_play_snap(ui, items, item_count);
+        }
+        if (has_notice && !notice_listed) {
+            const NkUiTextStyle notice = nk_ui_type(NK_UI_TYPE_BODY_S, theme->warning);
+            nk_ui_text(ui, SET_ID_TEXT + 0x9F0u,
+                       nk_ui_text_break(ui, model->notice, &notice, inner), &notice);
         }
         scr_flow_eyebrow(ui, FLOW_MARK_DIAMOND, NK_UI_STR(SETTINGS_ONLINE_PLAY), theme->accent_dark);
         nk_ui_text_role(ui, FLOW_ID_TITLE, NK_UI_STR(SETTINGS_CHOOSE_A_SERVER), NK_UI_TYPE_TITLE, theme->paper);
@@ -3973,6 +3995,14 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
             if (nk_ui_begin_container(ui, SET_ID_ONLINE_PLAY_LIST_ROW, &list_row, NULL)) {
                 if (nk_ui_begin_container(ui, SET_ID_ONLINE_PLAY_LIST, &list, NULL)) {
                     bool first_in_section = true;
+                    if (notice_listed) {
+                        const NkUiTextStyle notice = nk_ui_type(NK_UI_TYPE_BODY_S, 0u);
+                        settings_online_play_text(ui, SET_ID_TEXT + 0x9F0u,
+                                                  nk_ui_text_break(ui, model->notice, &notice,
+                                                                   row_width - 2.0f * NK_UI_SPACE_3),
+                                                  NK_UI_TYPE_BODY_S, theme->warning, 0.0f,
+                                                  ONLINE_PLAY_HEADING_GAP);
+                    }
                     /* No row carries a tag that every row near it would carry too: the
                        shipped servers come first, with no heading or chip, and PPSSPP's list
                        says once, in its heading, where it came from. Only Current marks a row. */
@@ -4471,6 +4501,7 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                         NK_UI_TYPE_BODY, theme->muted);
         if (scr_wizard_box_begin(ui, 0u)) {
             NkUiTextStyle data = nk_ui_type(NK_UI_TYPE_DATA, theme->paper);
+            data.wrap = true;
             nk_ui_text_role(ui, SET_ID_TEXT + 0x200u,
                             model->reset_folder_count > 0u
                                 ? NK_UI_STR(SETTINGS_FACTORY_RESET_BACKUP_FOLDERS)
@@ -4478,13 +4509,11 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                             NK_UI_TYPE_BODY_S, theme->muted);
             for (size_t i = 0u; i < model->reset_folder_count && i < PLAYER_UI_RESET_FOLDERS;
                  ++i) {
-                /* The folders differ at their ends (config, data, cache,
-                   saves), so a long one keeps its end and loses its middle. */
-                char folder[600];
-                settings_shorten_words(ui, safe_text(model->reset_folders[i], ""), folder,
-                                       sizeof(folder), 72u);
+                /* Whole, across lines: folders that look alike can differ anywhere, and
+                   these are the ones the reset moves. */
                 nk_ui_text(ui, (NkUiId)(SET_ID_TEXT + 0x201u + (NkUiId)i),
-                           nk_ui_text_clamp(ui, folder, &data, inner - 32.0f, 1), &data);
+                           nk_ui_text_break_path(ui, safe_text(model->reset_folders[i], ""), &data,
+                                                 inner - 32.0f), &data);
             }
             if (model->reset_folder_count > 0u) {
                 nk_ui_text_role(ui, SET_ID_TEXT + 0x20Fu,

@@ -460,6 +460,113 @@ static const NkUiDrawList *broken_lines_frame(NkUi *ui, const char *text, float 
     return list;
 }
 
+/* #5917: nk_ui_text_clamp cuts a word wider than its box between letters, so every line it gives
+   fits: never inside a UTF-8 letter, nor between a letter and its accent. Failing before: a
+   long word was given back uncut wherever a line was still free. A path cut by
+   nk_ui_text_clamp_path keeps its end. In columns from 40 to 420 px, one to three lines. */
+static int test_text_clamp_cuts_a_long_word(void) {
+    static const char *const texts[] = {
+        "Donaudampfschifffahrtsgesellschaftskapitaensmuetze",
+        "\xE3\x83\x86\xE3\x82\xB9\xE3\x83\x88\xE3\x82\xB2\xE3\x83\xBC\xE3\x83\xA0"
+        "\xE3\x81\xAE\xE9\x95\xB7\xE3\x81\x84\xE5\x90\x8D\xE5\x89\x8D\xE3\x81\xA7",
+        /* Accents and a Japanese voicing mark as characters of their own. */
+        "e\xCC\x81" "e\xCC\x81" "e\xCC\x81" "e\xCC\x81" "e\xCC\x81" "e\xCC\x81" "e\xCC\x81"
+        "\xE3\x81\x8B\xE3\x82\x99" "\xE3\x81\x8B\xE3\x82\x99" "\xE3\x81\x8B\xE3\x82\x99",
+        "Two words Donaudampfschifffahrtsgesellschaft and more",
+        "First line\nSecond line with Donaudampfschifffahrtsgesellschaft",
+    };
+    static const char path[] = "D:\\Games\\Nakagawa data\\reports\\nakagawa-report-2026.zip";
+    NkUiConfig config;
+    NkUiTextBackend whole = nk_ui_text_fixed();
+    const NkUiTextStyle body = nk_ui_type(NK_UI_TYPE_BODY_S, 0u);
+    NkUi *ui;
+    whole.measure = whole_pixel_measure;
+    memset(&config, 0, sizeof(config));
+    config.host = NK_UI_HOST_LAUNCHER;
+    config.text = &whole;
+    ui = nk_ui_create(&config);
+    CHECK(ui != NULL, "create a context that measures in whole pixels");
+    CHECK(nk_ui_text_clamp_path(ui, path, &body, 100.0f, 1)[0] == '\0',
+          "no path without an open frame");
+    nk_ui_begin(ui, 0.0);
+    for (int width = 40; width <= 420; width += 5) {
+        for (int most = 1; most <= 3; ++most) {
+            char message[300];
+            for (size_t t = 0u; t <= sizeof(texts) / sizeof(texts[0]); ++t) {
+                const bool is_path = t == sizeof(texts) / sizeof(texts[0]);
+                const char *text = is_path ? path : texts[t];
+                const char *shown = is_path
+                    ? nk_ui_text_clamp_path(ui, text, &body, (float)width, most)
+                    : nk_ui_text_clamp(ui, text, &body, (float)width, most);
+                const char *line = shown;
+                int lines = 0;
+                (void)snprintf(message, sizeof(message), "%d px, %d lines: \"%.200s\"", width, most,
+                               shown);
+                /* A line the clamp starts is a line break or the layout's own wrap at a space:
+                   wrapped here as the layout wraps it. */
+                while (*line != '\0') {
+                    size_t end = strcspn(line, "\n");
+                    size_t fits = 0u;
+                    size_t at = 0u;
+                    while (at < end) {
+                        size_t word = at;
+                        while (word < end && line[word] != ' ') ++word;
+                        if (whole_pixel_measure(NULL, body.font, body.size_px, line, word).width >
+                            (float)width) {
+                            break;
+                        }
+                        fits = word;
+                        at = word < end ? word + 1u : word;
+                    }
+                    CHECK(fits > 0u, message); /* a word wider than the box */
+                    ++lines;
+                    line += fits;
+                    while (*line == ' ') ++line;
+                    if (*line == '\n') ++line;
+                    CHECK(((unsigned char)*line & 0xC0u) != 0x80u &&
+                              strncmp(line, "\xCC\x81", 2u) != 0 &&
+                              strncmp(line, "\xE3\x82\x99", 3u) != 0, message);
+                }
+                CHECK(lines <= most, message);
+                if (is_path) {
+                    /* The end, read across the line breaks. */
+                    const char *tail = shown + strlen(shown);
+                    size_t match = 4u;
+                    while (match > 0u && tail > shown) {
+                        --tail;
+                        if (*tail == '\n') continue;
+                        if (*tail != ".zip"[match - 1u]) break;
+                        --match;
+                    }
+                    CHECK(width < 100 || match == 0u, message);
+                } else {
+                    const char *cut = strstr(shown, "\xE2\x80\xA6");
+                    if (cut != NULL) {
+                        /* What is left out starts with a letter, not with its accent. */
+                        size_t kept = 0u;
+                        size_t from = 0u;
+                        for (const char *c = shown; c < cut; ++c) {
+                            if (*c != '\n' && *c != ' ') ++kept;
+                        }
+                        while (kept > 0u) {
+                            if (text[from] != ' ' && text[from] != '\n') --kept;
+                            ++from;
+                        }
+                        CHECK(cut[3] == '\0' && ((unsigned char)text[from] & 0xC0u) != 0x80u &&
+                                  strncmp(text + from, "\xCC\x81", 2u) != 0 &&
+                                  strncmp(text + from, "\xE3\x82\x99", 3u) != 0, message);
+                    }
+                }
+            }
+        }
+    }
+    CHECK(strcmp(nk_ui_text_clamp(ui, texts[3], &body, 2000.0f, 1), texts[3]) == 0,
+          "text that fits is given back as it is");
+    (void)nk_ui_end(ui);
+    nk_ui_destroy(ui);
+    return 1;
+}
+
 /* nk_ui_text_break (#2643, the follow-up to #2644): a word wider than its box is broken onto
    lines that each fit the box, so wrapped text never runs past it, and nothing is lost: the
    lines together are the text, spaces aside. A path breaks after a '/' or '-' where one keeps
@@ -4057,6 +4164,7 @@ int main(int argc, char **argv) {
     if (!test_no_platform_headers() || !test_theme_tokens() || !test_scale_model() ||
         !test_text_size_scales_type_only() ||
         !test_wrapped_lines_fit_their_box() || !test_text_break_keeps_every_line_in_its_box() ||
+        !test_text_clamp_cuts_a_long_word() ||
         !test_word_measure_reads_a_bounded_context() ||
         !test_explicit_ui_scale_values() || !test_typed_prefs_and_events() ||
         !test_theme_access() || !test_overlay_rejects_waves() ||

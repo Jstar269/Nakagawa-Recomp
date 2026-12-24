@@ -673,15 +673,23 @@ bool player_ui_title_offer_seen(const NkUi *ui, const NkUiDrawList *list, bool w
     return drawn;
 }
 
+/* The play mode's button always names the mode in effect. Where the whole label does not fit
+   beside the buttons before it, it starts a row of its own (nk_ui_flow_item). Where it is wider
+   than a row, it leaves out that the mode is the library's default, then the words "Play mode". */
 static bool title_mode_button(NkUi *ui, NkUiFlowRow *flow, const PlayerUiTitle *title,
                               uint32_t size) {
     const char *label = safe_text(title->ace_label, NK_UI_STR(TITLE_PLAY_MODE));
+    const char *mode = safe_text(title->play_badge, NK_UI_STR(ADAPTER_MODE_AUTHENTIC));
+    char named[96];
     uint32_t flags = size | NK_UI_BUTTON_NOT_DEFAULT |
         (title->ace_in_effect ? NK_UI_BUTTON_PRIMARY : 0u) |
         (title->ace_enabled ? 0u : NK_UI_BUTTON_DISABLED);
-    float room = flow->width;
-    if (flow->used >= 0.0f) room -= flow->used + flow->layout.gap;
-    if (nk_ui_button_width(ui, label, flags) > room) label = NK_UI_STR(TITLE_PLAY_MODE);
+    if (nk_ui_button_width(ui, label, flags) > flow->width) {
+        (void)snprintf(named, sizeof(named), NK_UI_STR(FORM_NAME_VALUE_FORMAT),
+                       NK_UI_STR(TITLE_PLAY_MODE), mode);
+        label = named;
+        if (nk_ui_button_width(ui, label, flags) > flow->width) label = mode;
+    }
     nk_ui_flow_item(ui, flow, nk_ui_button_width(ui, label, flags));
     return nk_ui_button(ui, PLAYER_UI_ID_TITLE_ACE, label, flags);
 }
@@ -814,8 +822,15 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
         if (nk_ui_begin_container(ui, TITLE_ID_MAIN, &layout, NULL)) {
             NkUiLayout row;
             nk_ui_eyebrow(ui, TITLE_ID_CRUMB, NK_UI_STR(TITLE_BREADCRUMB));
-            nk_ui_text_role(ui, TITLE_ID_NAME, safe_text(title->title, NK_UI_STR(TITLE_UNTITLED_GAME)),
-                            NK_UI_TYPE_TITLE_XL, theme->paper);
+            {
+                /* The one place that shows the whole name, so it takes the lines it needs. */
+                const NkUiTextStyle name = nk_ui_type(NK_UI_TYPE_TITLE_XL, theme->paper);
+                nk_ui_text(ui, TITLE_ID_NAME,
+                           nk_ui_text_break(ui, safe_text(title->title,
+                                                          NK_UI_STR(TITLE_UNTITLED_GAME)),
+                                            &name, width - 2.0f * gutter - NK_UI_DETAIL_GAP - aside),
+                           &name);
+            }
             if (title->disc_id != NULL && title->disc_id[0] != '\0') {
                 nk_ui_text_role(ui, TITLE_ID_DISC, title->disc_id, NK_UI_TYPE_DATA,
                                 theme->muted);

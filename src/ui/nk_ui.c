@@ -1293,19 +1293,90 @@ float nk_ui_line_box(const NkUi *ui, float height, const NkUiTextStyle *style) {
     return need > height ? need : height;
 }
 
+/* Whether `cp` belongs to the letter before it: a combining accent (a Japanese voicing mark
+   too), a variation selector, an emoji's skin tone, or a joiner. */
+static bool nk_ui_joins_before(uint32_t cp) {
+    static const struct { uint32_t first, last; } marks[] = {
+        {0x0300u, 0x036Fu}, {0x1AB0u, 0x1AFFu}, {0x1DC0u, 0x1DFFu}, {0x200Du, 0x200Du},
+        {0x20D0u, 0x20FFu}, {0x3099u, 0x309Au}, {0xFE00u, 0xFE0Fu}, {0xFE20u, 0xFE2Fu},
+        {0xFF9Eu, 0xFF9Fu}, {0x1F3FBu, 0x1F3FFu}, {0xE0100u, 0xE01EFu},
+    };
+    for (size_t i = 0u; i < sizeof(marks) / sizeof(marks[0]); ++i) {
+        if (cp >= marks[i].first && cp <= marks[i].last) return true;
+    }
+    return false;
+}
+
+/* Whether text[start, end) may be cut before the byte at `at`: never inside a UTF-8 character
+   and never between a letter and what belongs to it. */
+static bool nk_ui_cut_ok(const char *text, size_t start, size_t at, size_t end) {
+    const char *next = text + at;
+    if (at <= start || at >= end) return true;
+    if (((unsigned char)text[at] & 0xC0u) == 0x80u) return false;
+    if (at - start >= 3u && memcmp(text + at - 3u, "\xE2\x80\x8D", 3u) == 0) return false;
+    return !nk_ui_joins_before(nk_ui_utf8_next(&next, text + end));
+}
+
+/* The end of the longest piece of text[start, end) that fits max_width, at a place it may be
+   cut; `start` when not even the first letter fits. */
+static size_t nk_ui_fit_end(const NkUi *ui, const NkUiTextStyle *style, const char *text,
+                            size_t start, size_t end, float max_width) {
+    size_t fits = start;
+    size_t over = end;
+    if (nk_ui_measure_logical(ui, style, text + start, end - start) <= max_width) return end;
+    for (;;) {
+        size_t mid = fits + (over - fits) / 2u;
+        while (mid > fits && !nk_ui_cut_ok(text, start, mid, end)) --mid;
+        if (mid == fits) {
+            mid = fits + 1u;
+            while (mid < over && !nk_ui_cut_ok(text, start, mid, end)) ++mid;
+            if (mid >= over) return fits;
+        }
+        if (nk_ui_measure_logical(ui, style, text + start, mid - start) <= max_width) {
+            fits = mid;
+        } else {
+            over = mid;
+        }
+    }
+}
+
+/* Where text[start, end), wider than max_width, is broken: after the last character that
+   fits from start (at least one, so a box too narrow for any glyph still moves on), or after
+   the last path or name separator before that which keeps at least half of those bytes. */
+static size_t nk_ui_break_point(const NkUi *ui, const NkUiTextStyle *style, const char *text,
+                                size_t start, size_t end, float max_width) {
+    size_t fits = nk_ui_fit_end(ui, style, text, start, end, max_width);
+    size_t at;
+    if (fits == start) {
+        fits = start + 1u;
+        while (fits < end && !nk_ui_cut_ok(text, start, fits, end)) ++fits;
+        return fits;
+    }
+    for (at = fits; at > start + 1u; --at) {
+        char c = text[at - 1u];
+        if (c == '/' || c == '\\' || c == '_' || c == '-' || c == '.') {
+            if (2u * (at - start) >= fits - start && nk_ui_cut_ok(text, start, at, end)) return at;
+            break;
+        }
+    }
+    return fits;
+}
+
 const char *nk_ui_text_clamp(NkUi *ui, const char *text, const NkUiTextStyle *style,
                              float max_width, int max_lines) {
     static const char ellipsis[] = "\xE2\x80\xA6";
-    char out[2048]; /* a details box can carry a few install paths */
-    char shown[sizeof(out)];
+    char shown[2048];             /* a details box can carry a few install paths */
+    char out[2u * sizeof(shown)]; /* each break adds one byte, after at least one character */
     const char *given = text; /* the caller's text, the only pointer returned unchanged */
     bool displayed = false;
     size_t length;
-    size_t line_start = 0u;
+    size_t line_start = 0u; /* where the last line starts in out */
     size_t cursor = 0u;
     size_t used = 0u;
+    size_t breaks = 0u; /* line breaks added inside words */
     int line = 1;
     bool truncated = false;
+    bool full = false; /* the last allowed line has filled */
     if (ui == NULL || text == NULL || style == NULL || max_lines < 1 ||
         !(max_width > 0.0f)) {
         return text != NULL ? text : "";
@@ -1321,90 +1392,94 @@ const char *nk_ui_text_clamp(NkUi *ui, const char *text, const NkUiTextStyle *st
     /* Only what the buffer holds is measured. A longer text (or one the
        display rules had to cut to fit `shown`) is cut there, on a character
        boundary, and always ends with the ellipsis. */
-    if (length >= sizeof(out) - sizeof(ellipsis)) {
-        length = sizeof(out) - sizeof(ellipsis) - 1u;
-        while (length > 0u && ((unsigned char)text[length] & 0xC0u) == 0x80u) --length;
+    if (length >= sizeof(shown) - sizeof(ellipsis)) {
+        const size_t whole = length;
+        length = sizeof(shown) - sizeof(ellipsis) - 1u;
+        while (length > 0u && !nk_ui_cut_ok(text, 0u, length, whole)) --length;
         truncated = true;
     }
-    /* Greedy word wrap, as Clay wraps; stop when the last allowed line fills. */
-    while (cursor < length) {
+    /* Greedy word wrap, as Clay wraps, with a word wider than the box broken as
+       nk_ui_text_break breaks it; stop when the last allowed line fills. */
+    while (cursor < length && !full) {
         size_t word_end = cursor;
-        while (word_end < length && text[word_end] != ' ') ++word_end;
-        if (nk_ui_measure_logical(ui, style, text + line_start, word_end - line_start) >
-                max_width && cursor > line_start) {
+        bool wide;
+        while (word_end < length && text[word_end] != ' ' && text[word_end] != '\n') ++word_end;
+        memcpy(out + used, text + cursor, word_end - cursor);
+        wide = nk_ui_measure_logical(ui, style, text + cursor, word_end - cursor) > max_width;
+        if (used > line_start &&
+            nk_ui_measure_logical(ui, style, out + line_start,
+                                  used - line_start + word_end - cursor) > max_width) {
             if (line == max_lines) {
+                /* A word that would fit a line of its own is left out whole. One that fits
+                   no line gives this one its first letters. */
+                if (wide) used += word_end - cursor;
+                full = true;
                 break;
             }
             ++line;
-            line_start = cursor;
+            line_start = used;
         }
-        cursor = word_end < length ? word_end + 1u : word_end;
+        while (wide && nk_ui_measure_logical(ui, style, text + cursor, word_end - cursor) >
+                           max_width) {
+            size_t cut;
+            if (line == max_lines) {
+                full = true;
+                break;
+            }
+            cut = nk_ui_break_point(ui, style, text, cursor, word_end, max_width);
+            if (cut >= word_end) break;
+            used += cut - cursor;
+            out[used++] = '\n';
+            ++breaks;
+            ++line;
+            line_start = used;
+            cursor = cut;
+            memcpy(out + used, text + cursor, word_end - cursor);
+        }
+        used += word_end - cursor;
+        cursor = word_end;
+        if (full || cursor >= length) break;
+        if (text[cursor] == '\n') {
+            if (line == max_lines) {
+                full = cursor + 1u < length;
+                break;
+            }
+            ++line;
+            line_start = used + 1u;
+        }
+        out[used++] = text[cursor++];
     }
-    if (!truncated && cursor >= length && (line < max_lines ||
-        nk_ui_measure_logical(ui, style, text + line_start, length - line_start) <= max_width)) {
+    if (!truncated && !full) {
+        out[used] = '\0';
+        if (breaks > 0u) return nk_ui_frame_text(ui, out);
         /* Never `text` itself: it may point at `shown`, which dies with this call. */
         return displayed ? nk_ui_frame_text(ui, shown) : given;
     }
     /* Cut the last line back until it and the ellipsis fit. */
-    used = cursor > line_start ? cursor : line_start;
-    while (used > line_start) {
-        size_t end = used;
-        while (end > line_start && text[end - 1u] == ' ') --end;
-        memcpy(out, text, end);
-        memcpy(out + end, ellipsis, sizeof(ellipsis));
-        if (nk_ui_measure_logical(ui, style, out + line_start,
-                                  end - line_start + sizeof(ellipsis) - 1u) <= max_width) {
-#ifdef NK_UI_PSEUDO_LAYOUT_TEST
-            nk_ui_pseudo_clamped(text, end);
-#endif
-            return nk_ui_frame_text(ui, out);
+    {
+        const size_t line_end = used;
+        used = nk_ui_fit_end(ui, style, out, line_start, line_end, max_width);
+        while (used > line_start) {
+            size_t end = used;
+            char kept[sizeof(ellipsis)];
+            while (end > line_start && out[end - 1u] == ' ') --end;
+            memcpy(kept, out + end, sizeof(kept));
+            memcpy(out + end, ellipsis, sizeof(ellipsis));
+            if (nk_ui_measure_logical(ui, style, out + line_start,
+                                      end - line_start + sizeof(ellipsis) - 1u) <= max_width) {
+                used = end;
+                break;
+            }
+            memcpy(out + end, kept, sizeof(kept));
+            --used;
+            while (used > line_start && !nk_ui_cut_ok(out, line_start, used, line_end)) --used;
         }
-        --used;
-        while (used > line_start && ((unsigned char)text[used] & 0xC0u) == 0x80u) --used;
     }
-    memcpy(out, text, line_start);
-    memcpy(out + line_start, ellipsis, sizeof(ellipsis));
+    memcpy(out + used, ellipsis, sizeof(ellipsis));
 #ifdef NK_UI_PSEUDO_LAYOUT_TEST
-    nk_ui_pseudo_clamped(text, line_start);
+    nk_ui_pseudo_clamped(text, used - breaks);
 #endif
     return nk_ui_frame_text(ui, out);
-}
-
-/* Where text[start, end), wider than max_width, is broken: after the last character that
-   fits from start (at least one, so a box too narrow for any glyph still moves on), or after
-   the last path or name separator before that which keeps at least half of those bytes. */
-static size_t nk_ui_break_point(const NkUi *ui, const NkUiTextStyle *style, const char *text,
-                                size_t start, size_t end, float max_width) {
-    size_t fits = start; /* a character boundary whose piece fits */
-    size_t over = end;   /* one whose piece does not */
-    size_t at;
-    for (;;) {
-        size_t mid = fits + (over - fits) / 2u;
-        while (mid > fits && ((unsigned char)text[mid] & 0xC0u) == 0x80u) --mid;
-        if (mid == fits) {
-            mid = fits + 1u;
-            while (mid < over && ((unsigned char)text[mid] & 0xC0u) == 0x80u) ++mid;
-            if (mid >= over) break;
-        }
-        if (nk_ui_measure_logical(ui, style, text + start, mid - start) <= max_width) {
-            fits = mid;
-        } else {
-            over = mid;
-        }
-    }
-    if (fits == start) {
-        fits = start + 1u;
-        while (fits < end && ((unsigned char)text[fits] & 0xC0u) == 0x80u) ++fits;
-        return fits;
-    }
-    for (at = fits; at > start + 1u; --at) {
-        char c = text[at - 1u];
-        if (c == '/' || c == '\\' || c == '_' || c == '-' || c == '.') {
-            if (2u * (at - start) >= fits - start) return at;
-            break;
-        }
-    }
-    return fits;
 }
 
 const char *nk_ui_text_break(NkUi *ui, const char *text, const NkUiTextStyle *style,
@@ -1463,6 +1538,36 @@ const char *nk_ui_text_break(NkUi *ui, const char *text, const NkUiTextStyle *st
     return out;
 }
 
+/* Where the line of a path that starts at `start` ends, at most at line_end: there when it
+   fits, else after its last separator that fits, else inside a word. */
+static size_t nk_ui_path_cut(const NkUi *ui, const NkUiTextStyle *style, const char *shown,
+                             size_t start, size_t line_end, float max_width) {
+    const size_t fits = nk_ui_fit_end(ui, style, shown, start, line_end, max_width);
+    size_t cut;
+    size_t at;
+    if (fits == line_end) return line_end;
+    /* Break after the last separator that fits, unless the next line would start
+       with a space. */
+    for (at = fits; at > start; --at) {
+        char c = shown[at - 1u];
+        if ((c == '/' || c == '\\' || c == '_' || c == '-' || c == '.') && shown[at] != ' ' &&
+            nk_ui_cut_ok(shown, start, at, line_end)) {
+            return at;
+        }
+    }
+    /* No separator to break at: break inside a word where neither side of the
+       cut is a space, so every space stays between two drawn characters. */
+    cut = fits > start ? fits : start + 1u;
+    while (cut < line_end && !nk_ui_cut_ok(shown, start, cut, line_end)) ++cut;
+    for (at = cut; at > start; --at) {
+        if (nk_ui_cut_ok(shown, start, at, line_end) && shown[at - 1u] != ' ' &&
+            shown[at] != ' ') {
+            return at;
+        }
+    }
+    return cut;
+}
+
 const char *nk_ui_text_break_path(NkUi *ui, const char *text, const NkUiTextStyle *style,
                                   float max_width) {
     const char *shown;
@@ -1486,9 +1591,7 @@ const char *nk_ui_text_break_path(NkUi *ui, const char *text, const NkUiTextStyl
     }
     while (start < length) {
         size_t line_end;
-        size_t fits;
         size_t cut;
-        bool after_separator = false;
         if (shown[start] == '\n') {
             out[used++] = '\n';
             ++start;
@@ -1496,69 +1599,94 @@ const char *nk_ui_text_break_path(NkUi *ui, const char *text, const NkUiTextStyl
         }
         line_end = start;
         while (line_end < length && shown[line_end] != '\n') ++line_end;
-        if (nk_ui_measure_logical(ui, style, shown + start, line_end - start) <= max_width) {
-            memcpy(out + used, shown + start, line_end - start);
-            used += line_end - start;
-            start = line_end;
-            continue;
-        }
-        /* The longest byte prefix of this line that fits, on a character boundary. */
-        fits = start;
-        {
-            size_t over = line_end;
-            for (;;) {
-                size_t mid = fits + (over - fits) / 2u;
-                while (mid > fits && ((unsigned char)shown[mid] & 0xC0u) == 0x80u) --mid;
-                if (mid == fits) {
-                    mid = fits + 1u;
-                    while (mid < over && ((unsigned char)shown[mid] & 0xC0u) == 0x80u) ++mid;
-                    if (mid >= over) break;
-                }
-                if (nk_ui_measure_logical(ui, style, shown + start, mid - start) <= max_width) {
-                    fits = mid;
-                } else {
-                    over = mid;
-                }
-            }
-        }
-        cut = fits;
-        /* Break after the last separator that fits, unless the next line would start
-           with a space. */
-        for (size_t at = fits; at > start; --at) {
-            char c = shown[at - 1u];
-            if ((c == '/' || c == '\\' || c == '_' || c == '-' || c == '.') &&
-                shown[at] != ' ') {
-                cut = at;
-                after_separator = true;
-                break;
-            }
-        }
-        if (!after_separator) {
-            /* No separator to break at: break inside a word where neither side of the
-               cut is a space, so every space stays between two drawn characters. */
-            size_t at;
-            cut = fits > start ? fits : start + 1u;
-            while (cut < line_end && ((unsigned char)shown[cut] & 0xC0u) == 0x80u) ++cut;
-            if (cut >= line_end) cut = line_end;
-            for (at = cut; at > start; --at) {
-                if (((unsigned char)shown[at] & 0xC0u) != 0x80u &&
-                    shown[at - 1u] != ' ' && shown[at] != ' ') {
-                    cut = at;
-                    break;
-                }
-            }
-        }
-        if (cut <= start) cut = start + 1u;
-        if (cut > line_end) cut = line_end;
+        cut = nk_ui_path_cut(ui, style, shown, start, line_end, max_width);
         memcpy(out + used, shown + start, cut - start);
         used += cut - start;
-        out[used++] = '\n';
+        if (cut < line_end) out[used++] = '\n';
         start = cut;
     }
     out[used] = '\0';
     /* What the breaks did not take goes back to the block, as nk_ui_frame_text does. */
     ui->text_block->used -= cap - (used + 1u);
     return out;
+}
+
+/* How many lines nk_ui_text_break_path gives `text`, counted no further than `most` + 1. */
+static int nk_ui_path_lines(const NkUi *ui, const NkUiTextStyle *style, const char *text,
+                            float max_width, int most) {
+    const size_t length = strlen(text);
+    size_t start = 0u;
+    int lines = 1;
+    while (start < length && lines <= most) {
+        size_t line_end = start;
+        while (line_end < length && text[line_end] != '\n') ++line_end;
+        start = nk_ui_path_cut(ui, style, text, start, line_end, max_width);
+        if (start < length) ++lines;
+        if (start == line_end) ++start;
+    }
+    return lines;
+}
+
+const char *nk_ui_text_clamp_path(NkUi *ui, const char *text, const NkUiTextStyle *style,
+                                  float max_width, int max_lines) {
+    static const char ellipsis[] = "\xE2\x80\xA6";
+    const char *shown;
+    char *out;
+    size_t length;
+    size_t head;
+    size_t over;
+    size_t fits;
+    size_t at;
+    if (ui == NULL || !ui->frame_open || text == NULL) return "";
+    shown = nk_ui_frame_text(ui, text);
+    if (style == NULL || !(max_width > 0.0f) || max_lines < 1 ||
+        nk_ui_path_lines(ui, style, shown, max_width, max_lines) <= max_lines) {
+        return nk_ui_text_break_path(ui, shown, style, max_width);
+    }
+    length = strlen(shown);
+    out = nk_ui_frame_bytes(ui, length + sizeof(ellipsis));
+    if (out == NULL) {
+        nk_ui_fail(ui, NK_UI_ERROR_FRAME_TEXT, "FRAME_TEXT_FULL",
+                   "No memory was left for the frame's text.");
+        return "";
+    }
+    /* The start keeps at most a third of a line, up to a separator where there is one. */
+    head = nk_ui_fit_end(ui, style, shown, 0u, length, max_width / 3.0f);
+    for (at = head; at > 0u; --at) {
+        if (shown[at - 1u] == '/' || shown[at - 1u] == '\\') {
+            head = at;
+            break;
+        }
+    }
+    memcpy(out, shown, head);
+    memcpy(out + head, ellipsis, sizeof(ellipsis));
+    /* The end takes the rest: the longest one that fits, from a folder's start where that
+       keeps at least half of it. */
+    over = head;
+    fits = length;
+    for (;;) {
+        size_t mid = over + (fits - over) / 2u;
+        while (mid > over && !nk_ui_cut_ok(shown, 0u, mid, length)) --mid;
+        if (mid == over) {
+            mid = over + 1u;
+            while (mid < fits && !nk_ui_cut_ok(shown, 0u, mid, length)) ++mid;
+            if (mid >= fits) break;
+        }
+        memcpy(out + head + sizeof(ellipsis) - 1u, shown + mid, length - mid + 1u);
+        if (nk_ui_path_lines(ui, style, out, max_width, max_lines) <= max_lines) {
+            fits = mid;
+        } else {
+            over = mid;
+        }
+    }
+    for (at = fits; at < length && 2u * (length - at) >= length - fits; ++at) {
+        if (shown[at] != '/' && shown[at] != '\\') continue;
+        memcpy(out + head + sizeof(ellipsis) - 1u, shown + at, length - at + 1u);
+        if (nk_ui_path_lines(ui, style, out, max_width, max_lines) <= max_lines) fits = at;
+        break;
+    }
+    memcpy(out + head + sizeof(ellipsis) - 1u, shown + fits, length - fits + 1u);
+    return nk_ui_text_break_path(ui, out, style, max_width);
 }
 
 /* A list's items are joined by a middle dot between two spaces. */
