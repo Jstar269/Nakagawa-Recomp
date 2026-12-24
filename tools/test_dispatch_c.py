@@ -213,6 +213,10 @@ class TestDispatchWiring(unittest.TestCase):
             "BOOT_EVENT phase=stop reason=semantic-boundary boundary=%s issue=%u",
             RECOMP_C,
         )
+        # A stop for want of host memory is recorded too: the recorder opens no stdio stream.
+        recorder = _strip_comments(RECOMP_C).split(
+            "static void dispatch_record_semantic_stop_issue(", 1)[1].split("\n}\n", 1)[0]
+        self.assertNotRegex(recorder, r"\b(?:_?w?fopen|fprintf|malloc|calloc)\s*\(")
         self.assertIn("dispatch_record_semantic_stop_issue(boundary, 308u);", RECOMP_C)
         self.assertIn("dispatch_record_semantic_stop_issue(boundary, 855u);", RECOMP_C)
         self.assertIn(
