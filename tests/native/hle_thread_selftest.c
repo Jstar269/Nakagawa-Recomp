@@ -15160,13 +15160,37 @@ static void lp_twin_main_fn(CpuState *cpu) {
     lp_twin_wait(cpu, 1u);
     expect(s_adh_events == 1u && adh_state() == 0u && ADH_AT(0).error != 0u,
            "same address: the game hears that it is disconnected, as before");
-    const bool told = s_test_toasts == 1u && strcmp(s_test_toast_head, "Can't join the room") == 0 &&
-                     strstr(s_test_toast_text, "same console ID") != NULL &&
+    const bool told = s_test_toasts == 1u && strcmp(s_test_toast_head, "Another player has your console ID") == 0 &&
+                     strstr(s_test_toast_text, "Settings > Online and developer > Online play") != NULL &&
                      strstr(s_test_toast_text, "New console ID") != NULL;
     expect(told, "same address: the player reads the cause and the way out");
     expect(adh(ADH_NID_CREATE, adh_name(0, "LOCALGRP"), 0u, 0u) != 0u && s_test_toasts == 1u,
            "same address: a second try in the session says it no second time");
     (void)adh(ADH_NID_TERM, 0u, 0u, 0u);
+
+    /* A new session. This time a socket call reads the refusal, without the control thread's turn, and
+     * the game's own request is the first to meet the dead lobby. */
+    s_test_toasts = 0u;
+    s_test_toast_head[0] = '\0';
+    expect(adh(0xe1d621d7u /* sceNetAdhocInit */, 0u, 0u, 0u) == 0u && adh_init(0x2000u, 0x30u, ADH_ID) == 0u,
+           "same address: a new session");
+    MEM_W32(ADH_P2_LEN, 0u);
+    nk_lan_host_stats(s_lp_twin_host, &st);
+    const uint32_t refused = st.closed_bad_login;
+    unsigned after = 0u; /* reads after the host refused, for the answer to cross loopback */
+    for (int i = 0; i < 400 && after < 50u; i++) {
+        nk_lan_host_pump(s_lp_twin_host);
+        (void)adh(0xc7c1fc57u /* GetPdpStat */, ADH_P2_LEN, 0u, 0u);
+        nk_lan_host_stats(s_lp_twin_host, &st);
+        if (st.closed_bad_login > refused) after++;
+        adh_p2_usleep(1000ul);
+    }
+    expect(s_test_toasts == 0u, "same address: nothing is said before the game asks");
+    expect(adh(ADH_NID_CREATE, adh_name(0, "LOCALGRP"), 0u, 0u) != 0u && s_test_toasts == 1u &&
+               strcmp(s_test_toast_head, "Another player has your console ID") == 0,
+           "same address: a request that meets the refusal first tells the player too");
+    (void)adh(ADH_NID_TERM, 0u, 0u, 0u);
+    (void)adh(0xa62c6f57u /* sceNetAdhocTerm */, 0u, 0u, 0u);
     (void)net_call(ADH_NID_NET_TERM, 0u, 0u, 0u, 0u, 0u);
     if (twin != ADH_P2_BAD_SOCK) adh_p2_close_sock(twin);
     s_lp_twin_done = 1;

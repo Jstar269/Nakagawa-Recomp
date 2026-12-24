@@ -701,8 +701,7 @@ static void adhoc_lan_host_stop(const char *why) {
  * is disconnected, so the player is told what to do. */
 static void adhoc_tell_login_refused(void) {
     if (nk_relay_client_login_refused(s_adhoc_relay_client) != NK_LOBBY_REFUSED_SAME_ADDRESS) return;
-    gui_toast("Can't join the room", "Another player has the same console ID. Quit the game, then choose "
-                                     "New console ID in Settings > Online and developer > Online play.");
+    gui_toast(NK_LOCAL_PLAY_SAME_ID_HEAD, NK_LOCAL_PLAY_SAME_ID_TEXT);
 }
 
 /* 1 when this run does not host, or hosts already, or the host has just started on `address`
