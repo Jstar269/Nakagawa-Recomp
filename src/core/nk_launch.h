@@ -49,12 +49,18 @@ enum {
 
 /* The presentation upscaler (SR_PRESENT_UPSCALE, #1273). Always exported: "off" for an authentic
    session whatever the setting, so neither the setting nor an inherited value can turn it on
-   there; an enhanced or Ace Mode session exports the setting. The movie upscaler
-   (SR_MOVIE_UPSCALE, anime4k_pass.h) has no setting: an authentic session exports it "off", and
-   any other session keeps the inherited value. */
+   there; an enhanced or Ace Mode session exports the setting. */
 enum {
     NK_PRESENT_UPSCALE_OFF = 0,   /* SR_PRESENT_UPSCALE=off: the frame scaling alone */
     NK_PRESENT_UPSCALE_FSR1 = 1,  /* SR_PRESENT_UPSCALE=fsr1: AMD FSR 1 EASU + RCAS */
+};
+
+/* The movie upscaler (SR_MOVIE_UPSCALE, src/rt/gpu_sdl3vk/anime4k_pass.h, #1273 and #2111), exported
+   by the same rule: "off" for an authentic session, the setting for any other, never inherited. */
+enum {
+    NK_MOVIE_UPSCALE_OFF = 0,      /* SR_MOVIE_UPSCALE=off: a movie is enlarged as any frame is */
+    NK_MOVIE_UPSCALE_FSR1 = 1,     /* SR_MOVIE_UPSCALE=fsr1 */
+    NK_MOVIE_UPSCALE_ANIME4K = 2,  /* SR_MOVIE_UPSCALE=anime4k: Anime4K's CNN x2, then FSR 1 */
 };
 
 /* The player's Reduce motion choice, as the runtime's in-game overlay is told it
@@ -78,6 +84,7 @@ typedef struct {
     int resolution_scale;
     int present_scaling;  /* NK_PRESENT_SCALING_*; prepare_session defaults to SHARP */
     int present_upscale;  /* NK_PRESENT_UPSCALE_*; prepare_session defaults to OFF */
+    int movie_upscale;    /* NK_MOVIE_UPSCALE_*; prepare_session defaults to OFF */
     int fps_cap; /* -1 = PSP scanout pacing, 0 = uncapped host presentation */
     bool fullscreen;
     bool vsync;

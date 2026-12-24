@@ -7526,7 +7526,7 @@ class NativePlayerUiTests(unittest.TestCase):
     # Settings > Enhanced as the page shows it: each tab's name on the strip and the parts on
     # it from the top (PlayerEnhancedPart numbers), with each part's settings key.
     ENHANCED_GROUPS = (
-        ("Picture", (0, 4, 9, 15, 12, 13, 14, 19, 20, 21, 1)),
+        ("Picture", (0, 4, 9, 15, 12, 13, 14, 19, 20, 21, 1, 23, 24)),
         ("Motion", (5,)),
         ("Sound", (6, 18)),
         ("Controls", (10,)),
@@ -7537,7 +7537,10 @@ class NativePlayerUiTests(unittest.TestCase):
                      "enhanced_controls", "enhanced_on_screen", "enhanced_advanced")
     ENHANCED_PART_KEYS = ("af", "text", "readout", "notice", "wide", "smooth", "sas", "tess",
                           "cull", "upscale", "stick", "load", "twin", "ssaa", "mips", "texpack",
-                          "pad", "shadow", "peak", "texscale", "smart2d", "depth")
+                          "pad", "shadow", "peak", "texscale", "smart2d", "depth", "wideshape", "glyphs",
+                          "movie")
+    # Shown only while Widescreen is on (test_next_ui_enhanced_wide_picture_shape_row_only_when_wide_on).
+    ENHANCED_HIDDEN_PARTS = (22,)
     OPEN_ENHANCED = ("WAIT_MS=100",) + ("KEY_DOWN",) * 4 + ("KEY_RETURN", "WAIT_MS=150")
 
     def test_next_ui_enhanced_preset_edit_uses_the_displayed_value(self) -> None:
@@ -7603,7 +7606,7 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual(
             layouts[-1]["groups"].split(";"),
             [
-                "Picture:af,wide,upscale,texpack,twin,ssaa,mips,texscale,smart2d,depth,text",
+                "Picture:af,wide,upscale,texpack,twin,ssaa,mips,texscale,smart2d,depth,text,glyphs,movie",
                 "Motion:smooth",
                 "Sound:sas,peak",
                 "Controls:stick",
@@ -7619,7 +7622,8 @@ class NativePlayerUiTests(unittest.TestCase):
             "the table the walks use is that order")
         flattened = [part for _, parts in self.ENHANCED_GROUPS for part in parts]
         self.assertEqual(len(flattened), len(set(flattened)), "a part is assigned once")
-        self.assertEqual(set(flattened), set(range(len(self.ENHANCED_PART_KEYS))),
+        self.assertEqual(set(flattened),
+                         set(range(len(self.ENHANCED_PART_KEYS))) - set(self.ENHANCED_HIDDEN_PARTS),
                          "the table covers every part")
         pages = self.enhanced_pages(run)
         self.assertTrue(pages, run["stdout"])
@@ -7712,7 +7716,8 @@ class NativePlayerUiTests(unittest.TestCase):
             "enhanced": {
                 "default": "enhanced", "af": "16", "wide": "off", "wideshape": "adaptive", "upscale": "off",
                 "texpack": "off", "twin": "off", "ssaa": "off", "mips": "off",
-                "texscale": "off", "smart2d": "off", "depth": "off", "text": "off",
+                "texscale": "off", "smart2d": "off", "depth": "off", "text": "off", "glyphs": "off",
+                "movie": "off",
                 "smooth": "off",
                 "sas": "off", "peak": "off", "stick": "off", "tess": "off",
                 "cull": "off", "load": "off", "pad": "off", "shadow": "off",

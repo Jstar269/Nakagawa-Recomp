@@ -18253,13 +18253,39 @@ static int mvc_notes_rules(void) {
                 SR_MOVIE_NOTES);
         ok = 0;
     }
-    /* A picture behind a swizzled VRAM view is never noted; one behind the linear 0x044 view is, at
-     * its canonical address. */
+    /* A picture behind one of the two reordering VRAM views is noted at its address in that view and
+     * read through it: a byte that is not the picture's leaves it (the first row past its width), one
+     * of its own ends it, wherever the view keeps it. A span that leaves its view is no picture. */
+    static const uint32_t views[2] = { 0x04240000u, 0x04640000u };
+    for (int v = 0; v < 2; v++) {
+        const uint32_t at = views[v];
+        sr_movie_note_picture(MVC_OWNER, at, 512u, 3u, 48u, 16u);
+        const uint64_t noted = sr_movie_clock();
+        MEM_W8(at + 48u * 4u, MEM_R8(at + 48u * 4u) ^ 1u);
+        if (!sr_movie_find_pixel(at + 2048u + 4u, 512u, 3u, &pic, &x, &y) || pic.addr != at || pic.seq != noted ||
+            x != 1u || y != 1u || sr_movie_find_pixel(0x04040000u, 512u, 3u, NULL, NULL, NULL)) {
+            fprintf(stderr, "gpu coherence selftest [%s]: the 0x%08x view's picture is not found at its address there, "
+                            "or is found at another view's\n", cell, at);
+            ok = 0;
+        }
+        MEM_W8(at + 47u * 4u, MEM_R8(at + 47u * 4u) ^ 1u);
+        if (sr_movie_find_pixel(at, 512u, 3u, NULL, NULL, NULL)) {
+            fprintf(stderr, "gpu coherence selftest [%s]: a write through the 0x%08x view kept its picture\n", cell, at);
+            ok = 0;
+        }
+        /* Written over through the linear view: the picture's blocks are the same VRAM. */
+        sr_movie_note_picture(MVC_OWNER, at, 512u, 3u, 48u, 16u);
+        const uint64_t covered = sr_movie_clock();
+        sr_movie_note_picture(MVC_OWNER, 0x04040000u, 512u, 3u, 48u, 16u);
+        if (sr_movie_alive(covered)) {
+            fprintf(stderr, "gpu coherence selftest [%s]: a picture decoded over the 0x%08x view's kept it\n", cell, at);
+            ok = 0;
+        }
+    }
     const uint64_t before = sr_movie_clock();
-    sr_movie_note_picture(MVC_OWNER, 0x04240000u, 512u, 3u, 16u, 16u);
-    sr_movie_note_picture(MVC_OWNER, 0x04640000u, 512u, 3u, 16u, 16u);
+    sr_movie_note_picture(MVC_OWNER, 0x043FFFC0u, 512u, 3u, 16u, 16u);
     if (sr_movie_clock() != before) {
-        fprintf(stderr, "gpu coherence selftest [%s]: a picture behind a swizzled view was noted\n", cell);
+        fprintf(stderr, "gpu coherence selftest [%s]: a picture that leaves its view was noted\n", cell);
         ok = 0;
     }
     sr_movie_note_picture(MVC_OWNER, 0x04440000u, 512u, 3u, 16u, 16u);
@@ -18766,6 +18792,188 @@ static int coherence_run_movie_texture(void) {
     coherence_reset_targets();
     if (ok) printf("gpu coherence selftest: PASS %-22s drawn picture found; 9 ways it is not; guest VRAM unchanged\n",
                    cell);
+    return ok;
+}
+
+/* Notes `height` rows from row `first` of a 272-row decoded picture, as sceMpegAvcCsc does when the
+ * YCbCr header's plane pointers name those rows: 8 bytes of a luma plane a row (mpeg.c). */
+static void mvc_note_rows(uint32_t owner, uint32_t addr, uint32_t width, uint32_t height, uint32_t first) {
+    enum { MVC_LUMA = MVC_PIC + 0x200000u };   /* a key: nothing reads it */
+    const SrMovieRows rows = { MVC_LUMA + first * 8u, MVC_LUMA + (first + height) * 8u, FB_H };
+    sr_movie_note_strip(owner, addr, 512u, 3u, width, height, &rows);
+}
+
+/* A decoded picture converted in 17 strips of 16 rows, top to bottom: strips `first` to `end` - 1,
+ * each written, then noted. */
+static void mvc_write_strips(uint32_t addr, uint32_t frame, unsigned int first, unsigned int end) {
+    for (unsigned int i = first; i < end; i++) {
+        uint32_t *p = (uint32_t *)SR_HOST(addr + i * 16u * 2048u);
+        for (uint32_t y = 0; y < 16u; y++)
+            for (uint32_t x = 0; x < DRAW_W; x++) p[y * 512u + x] = mvc_pixel(x, i * 16u + y, frame);
+        if (sr_vram_cpu_aperture(addr)) sr_gpu_vram_dirty(addr + i * 16u * 2048u, 16u * 2048u);
+        mvc_note_rows(MVC_OWNER, addr + i * 16u * 2048u, DRAW_W, 16u, i * 16u);
+    }
+}
+
+/* Which rows join a note, at the notes themselves with no draw: the ones right below it, of the same
+ * decoder and width, in the decoded picture and in memory alike, up to the picture's height; and what
+ * the joined note knows of its colours. */
+static int mvc_strip_rules(void) {
+    const char *cell = "movie-forms";
+    enum { AT = MVC_PIC + 0x100000u, COPY = MVC_PIC + 0x140000u, W = 48, ROWS = 16, PITCH = 2048 };
+    static const struct {
+        const char *step;
+        uint32_t owner, at, width, height, first, joined;   /* the second strip, and the note it leaves */
+    } joins[] = {
+        { "the next rows",                     MVC_OWNER,      AT + ROWS * PITCH,      W,      ROWS, ROWS, 2 * ROWS },
+        { "another decoder's rows",            MVC_OWNER + 4u, AT + ROWS * PITCH,      W,      ROWS, ROWS, ROWS },
+        { "rows put lower",                    MVC_OWNER,      AT + 2 * ROWS * PITCH,  W,      ROWS, ROWS, ROWS },
+        { "the same rows again",               MVC_OWNER,      AT + ROWS * PITCH,      W,      ROWS, 0,    ROWS },
+        { "rows further down the picture",     MVC_OWNER,      AT + ROWS * PITCH,      W,      ROWS, 32,   ROWS },
+        { "narrower rows",                     MVC_OWNER,      AT + ROWS * PITCH,      W - 16, ROWS, ROWS, ROWS },
+        { "more rows than the picture has",    MVC_OWNER,      AT + ROWS * PITCH,      W,      FB_H, ROWS, FB_H },
+    };
+    int ok = 1;
+    for (unsigned int i = 0; i < sizeof(joins) / sizeof(joins[0]); i++) {
+        SrMoviePicture top = {0}, low = {0};
+        uint32_t y = 0;
+        sr_movie_set_tracking(0);
+        sr_movie_set_tracking(1);
+        mvc_note_rows(MVC_OWNER, AT, W, ROWS, 0u);
+        mvc_note_rows(joins[i].owner, joins[i].at, joins[i].width, joins[i].height, joins[i].first);
+        const int joined = i == 0u;
+        if (!sr_movie_find_pixel(AT, 512u, 3u, &top, NULL, NULL) ||
+            !sr_movie_find_pixel(joins[i].at, 512u, 3u, &low, NULL, &y) || low.height != joins[i].joined ||
+            (top.seq == low.seq) != joined || y != (joined ? (uint32_t)ROWS : 0u) || low.owner != joins[i].owner) {
+            fprintf(stderr, "gpu coherence selftest [%s]: %s: a note of %u rows (want %u), %s the first\n", cell,
+                    joins[i].step, low.height, joins[i].joined, top.seq == low.seq ? "joined to" : "apart from");
+            ok = 0;
+        }
+    }
+    /* A copy is found when the whole picture shows two colours, in whichever strips they lie. */
+    static const struct { const char *step; uint32_t top, low, dot; int found; } colours[] = {
+        { "two black strips",                         0xFF000000u, 0xFF000000u, 0xFF000000u, 0 },
+        { "a black strip over one with a picture",    0xFF000000u, 0xFF000000u, 0xFF4080C0u, 1 },
+        { "two plain strips of different colours",    0xFF000000u, 0xFFFFFFFFu, 0xFFFFFFFFu, 1 },
+    };
+    for (unsigned int i = 0; i < sizeof(colours) / sizeof(colours[0]); i++) {
+        SrMoviePicture pic = {0};
+        for (uint32_t y = 0; y < 2u * ROWS; y++) {
+            uint32_t *p = (uint32_t *)SR_HOST(AT + y * PITCH);
+            for (uint32_t x = 0; x < W; x++) p[x] = y < ROWS ? colours[i].top : colours[i].low;
+            if (y == ROWS + 5u) p[7] = colours[i].dot;
+            memcpy(SR_HOST(COPY + y * PITCH), p, W * 4u);
+        }
+        sr_movie_set_tracking(0);
+        sr_movie_set_tracking(1);
+        mvc_note_rows(MVC_OWNER, AT, W, ROWS, 0u);
+        mvc_note_rows(MVC_OWNER, AT + ROWS * PITCH, W, ROWS, ROWS);
+        const int found = sr_movie_find_copy(COPY, 512u, 3u, W, 2 * ROWS, &pic);
+        if (found != colours[i].found || (found && (pic.addr != AT || pic.height != 2u * ROWS))) {
+            fprintf(stderr, "gpu coherence selftest [%s]: a copy of %s was %s\n", cell, colours[i].step,
+                    found ? "found" : "not found");
+            ok = 0;
+        }
+    }
+    sr_movie_set_tracking(0);
+    return ok;
+}
+
+/* The forms a decoded picture reaches the GE in, each settled one way (docs/ENHANCEMENT_CONTRACT.md
+ * 2.2): strips of one picture are one picture, however many; a picture written and drawn through a
+ * reordering VRAM view is that picture; a picture of one colour is not found in another texture;
+ * a GE-swizzled read and a copy without the last row are GE frames. */
+static int coherence_run_movie_forms(void) {
+    const char *cell = "movie-forms";
+    enum { MVC_VIEW = 0x04310000u, MVC_SECOND = MVC_PIC + 272u * 2048u };
+    static uint32_t on[512u * FB_H], off[512u * FB_H];
+    static uint32_t rows[512u * FB_H];
+    int ok = 1;
+    s_mvc_pass_runs = 0;
+    sdl3vk_set_upscale_pass(mvc_upscale_pass);
+    for (int tracking = 1; ok && tracking >= 0; tracking--) {
+        const int movie = tracking ? SDL3VK_FRAME_MOVIE : SDL3VK_FRAME_GE;
+        coherence_reset_targets();
+        sr_movie_set_tracking(0);
+        sr_movie_set_tracking(tracking);
+        memset(SR_HOST(MVC_BASE), 0, 512u * FB_H * 4u);
+        sr_gpu_vram_dirty(MVC_BASE, 512u * FB_H * 4u);
+        mvc_state();
+        /* Two buffers one after the other in memory, each decoded in 17 strips: more than the notes held. */
+        mvc_write_strips(MVC_PIC, 1u, 0u, 17u);
+        const uint64_t one = sr_movie_clock();
+        mvc_write_strips(MVC_SECOND, 2u, 0u, 17u);
+        ok = mvc_tex_frame(480.0f, 272.0f, 0, 0) && mvc_present(cell, "seventeen strips, drawn whole", movie);
+        if (ok && tracking && (!sr_movie_alive(one) || !sr_movie_alive(sr_movie_clock()))) {
+            fprintf(stderr, "gpu coherence selftest [%s]: the second buffer's strips joined the first's picture\n", cell);
+            ok = 0;
+        }
+        s_ge->tex_addr = MVC_SECOND;
+        ok = ok && mvc_tex_frame(480.0f, 272.0f, 1, 0) && mvc_present(cell, "the second buffer", movie);
+        ok = ok && mvc_guest_frame(tracking ? on : off);
+        /* A byte of an early strip changed: the whole picture ends. */
+        ((uint8_t *)SR_HOST(MVC_SECOND + 40u * 2048u))[8] ^= 1u;
+        sr_gpu_vram_dirty(MVC_SECOND + 40u * 2048u, 16u);
+        ok = ok && mvc_tex_frame(480.0f, 272.0f, 0, 0) && mvc_present(cell, "an early strip overwritten", SDL3VK_FRAME_GE);
+        /* The picture read as a GE-swizzled texture is other texels. */
+        s_ge->tex_addr = MVC_PIC;
+        s_ge->tex_swizzle = 1;
+        ok = ok && mvc_tex_frame(480.0f, 272.0f, 0, 0) && mvc_present(cell, "read as swizzled", SDL3VK_FRAME_GE);
+        s_ge->tex_swizzle = 0;
+        /* A copy without the picture's last row, whose texture ends there. */
+        memcpy(SR_HOST(MVC_COPY), SR_HOST(MVC_PIC), 271u * 2048u);
+        memset(SR_HOST(MVC_COPY + 271u * 2048u), 0x55, 2048u);
+        sr_gpu_vram_dirty(MVC_COPY, FB_H * 2048u);
+        s_ge->tex_addr = MVC_COPY;
+        ok = ok && mvc_tex_frame(480.0f, 272.0f, 0, 0) && mvc_present(cell, "a copy without the last row", SDL3VK_FRAME_GE);
+        /* Hot Shots Tennis's buffer: written through the 0x042 view and drawn through it. Its bytes read
+         * through the linear view are another picture. */
+        for (uint32_t y = 0; y < FB_H; y++)
+            for (uint32_t x = 0; x < DRAW_W; x++) rows[y * 512u + x] = mvc_pixel(x, y, 3u);
+        (void)sr_guest_copy_out(MVC_VIEW, rows, sizeof(rows));
+        sr_movie_note_picture(MVC_OWNER, MVC_VIEW, 512u, 3u, DRAW_W, FB_H);
+        s_ge->tex_addr = MVC_VIEW;
+        ok = ok && mvc_tex_frame(480.0f, 272.0f, 0, 0) && mvc_present(cell, "through the 0x042 view", movie);
+        if (ok && mvc_guest_frame(rows) &&
+            (rows[70u * 512u + 33u] & 0xFFFFFFu) != (mvc_pixel(33u, 70u, 3u) & 0xFFFFFFu)) {
+            fprintf(stderr, "gpu coherence selftest [%s]: the view's picture is not what the frame shows\n", cell);
+            ok = 0;
+        }
+        s_ge->tex_addr = MVC_VIEW - 0x00200000u;
+        ok = ok && mvc_tex_frame(480.0f, 272.0f, 0, 0) &&
+             mvc_present(cell, "its bytes through the linear view", SDL3VK_FRAME_GE);
+        /* A fade to black: the picture itself is a movie picture, a black texture elsewhere is not. */
+        for (uint32_t i = 0; i < 512u * FB_H; i++) {
+            ((uint32_t *)SR_HOST(MVC_PIC))[i] = 0xFF000000u;
+            ((uint32_t *)SR_HOST(MVC_COPY))[i] = 0xFF000000u;
+        }
+        sr_gpu_vram_dirty(MVC_PIC, FB_H * 2048u);
+        sr_gpu_vram_dirty(MVC_COPY, FB_H * 2048u);
+        sr_movie_note_picture(MVC_OWNER, MVC_PIC, 512u, 3u, DRAW_W, FB_H);
+        s_ge->tex_addr = MVC_PIC;
+        ok = ok && mvc_tex_frame(480.0f, 272.0f, 0, 0) && mvc_present(cell, "a black picture", movie);
+        s_ge->tex_addr = MVC_COPY;
+        ok = ok && mvc_tex_frame(480.0f, 272.0f, 0, 0) &&
+             mvc_present(cell, "a black background beside a black picture", SDL3VK_FRAME_GE);
+        /* Strips decoded into the displayed target; then again with a GE draw between two of them. */
+        mvc_write_strips(MVC_BASE, 4u, 0u, 17u);
+        ok = ok && mvc_present(cell, "seventeen strips into the target", movie);
+        mvc_write_strips(MVC_BASE, 5u, 0u, 9u);
+        ok = ok && mvc_sprite(8.0f, 8.0f, 24.0f, 24.0f, 0, 0xFFFFFFFFu);
+        ok = ok && (s_nbatch == 0 || submit_pending());
+        mvc_write_strips(MVC_BASE, 5u, 9u, 17u);
+        ok = ok && mvc_present(cell, "a GE draw between two strips", SDL3VK_FRAME_GE);
+    }
+    if (ok && memcmp(on, off, sizeof(on)) != 0) {
+        fprintf(stderr, "gpu coherence selftest [%s]: guest VRAM differs with tracking on and off\n", cell);
+        ok = 0;
+    }
+    ok = ok && mvc_pass_ran(cell) && mvc_strip_rules();
+    sr_movie_set_tracking(0);
+    sdl3vk_set_upscale_pass(NULL);
+    coherence_reset_targets();
+    if (ok) printf("gpu coherence selftest: PASS %-22s strips, a reordering view and a black picture settled; "
+                   "guest VRAM unchanged\n", cell);
     return ok;
 }
 
@@ -21476,6 +21684,7 @@ static int coherence_selftest_cases(void) {
         if (strcmp(only, "movie-texture") == 0) return coherence_run_movie_texture();
         if (strcmp(only, "movie-target") == 0) return coherence_run_movie_target();
         if (strcmp(only, "movie-strip-coverage") == 0) return coherence_run_movie_strip_coverage();
+        if (strcmp(only, "movie-forms") == 0) return coherence_run_movie_forms();
         if (strcmp(only, "psp-raster") == 0) return coherence_run_psp_raster();
         if (strcmp(only, "psp-dxt") == 0) return coherence_run_psp_dxt();
         if (strcmp(only, "clear-masks") == 0) return coherence_run_clear_masks();
@@ -21554,6 +21763,9 @@ static int coherence_selftest_cases(void) {
     if (!coherence_run_upload_sequence()) ok = 0;
     if (!coherence_run_texture_dirty_same_state()) ok = 0;
     if (!coherence_run_texture_clean_page_index()) ok = 0;
+    /* After texture-clean-page-index: its strips are notified a strip at a time into the pages of
+     * that case's textures, whose first store must find them unmarked. */
+    if (!coherence_run_movie_forms()) ok = 0;
     if (!coherence_run_texture_ram_unnotified_change()) ok = 0;
     if (!coherence_run_texture_ram_dcache_line()) ok = 0;
     if (!coherence_run_texture_ram_linear_tail()) ok = 0;
