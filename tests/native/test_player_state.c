@@ -43099,6 +43099,17 @@ int main(int argc, char **argv) {
         /* A picked folder (the fonts picker's file's folder) is kept as it is. */
         player_app_remember_picker_folder(reloaded, cache_dir, true);
         assert(strcmp(reloaded->settings.picker_folder, cache_dir) == 0);
+        /* A folder whose name is not UTF-8 is not remembered, and a value that is not UTF-8 never
+           reaches the file: the next start reads its settings.
+           MUTANT: the bytes are written as they are: the load refuses the file. */
+        player_app_remember_picker_folder(reloaded, "/games/Pok\xE9", true);
+        assert(strcmp(reloaded->settings.picker_folder, cache_dir) == 0);
+        snprintf(reloaded->settings.picker_folder, sizeof(reloaded->settings.picker_folder), "%s",
+                 "/games/Pok\xE9");
+        assert(player_app_save_settings(reloaded, NULL) == NK_OK);
+        player_app_settings_init_default(&picker->settings);
+        assert(player_app_load_settings(picker, NULL) == NK_OK);
+        assert(strcmp(picker->settings.picker_folder, "/games/Pok?") == 0);
         reloaded->settings.picker_folder[0] = '\0';
         assert(player_app_save_settings(reloaded, NULL) == NK_OK);
         free(reloaded);

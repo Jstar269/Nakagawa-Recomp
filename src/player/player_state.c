@@ -1055,6 +1055,8 @@ bool player_app_add_game(PlayerApp *app, const GameRecord *game) {
     memcpy(before, &app->library, sizeof(*before));
     NkResult add_res = nk_library_add_fresh(&app->library, game);
     if (add_res != NK_OK) {
+        player_dev_log_add(app, "library", "%s was not added: the library is full, or the path of its "
+                           "file is not valid UTF-8", game->disc_id);
         free(before);
         player_app_sync_library(app);
         return false;
@@ -2021,8 +2023,13 @@ static void play_settings_read_legacy(PlayerSettings *settings, const NkJsonNode
     }
 }
 
-/* Writes `src` as a JSON string, every control character escaped, streamed so nothing is cut. */
+static bool texpack_utf8_valid(const char *s);
+
+/* Writes `src` as a JSON string, every control character escaped, streamed so nothing is cut. The
+   loader refuses a file with a byte that is not UTF-8, and with it every setting, so a value that
+   is not UTF-8 has a '?' for each byte outside ASCII. */
 static void settings_write_json_string(FILE *f, const char *src) {
+    const bool utf8 = !src || texpack_utf8_valid(src);
     fputc('"', f);
     for (size_t i = 0; src && src[i]; i++) {
         unsigned char c = (unsigned char)src[i];
@@ -2032,7 +2039,7 @@ static void settings_write_json_string(FILE *f, const char *src) {
         } else if (c < 0x20) {
             fprintf(f, "\\u%04x", (unsigned)c);
         } else {
-            fputc((int)c, f);
+            fputc(c < 0x80u || utf8 ? (int)c : '?', f);
         }
     }
     fputc('"', f);
@@ -2870,6 +2877,8 @@ void player_app_remember_picker_folder(PlayerApp *app, const char *picked, bool 
     } else if (!player_path_parent_folder(picked, folder, sizeof(folder))) {
         return;
     }
+    /* settings.json holds UTF-8 only, and a Linux folder's name can be any bytes. */
+    if (!texpack_utf8_valid(folder)) return;
     if (strcmp(folder, app->settings.picker_folder) == 0) return;
     snprintf(app->settings.picker_folder, sizeof(app->settings.picker_folder), "%s", folder);
     (void)player_app_save_settings(app, NULL);
