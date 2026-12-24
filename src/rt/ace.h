@@ -534,24 +534,45 @@ void ace_note_title_flip(uint32_t fb, uint32_t vcount);
 AceRate ace_title_rate(void);
 uint64_t ace_title_pictures(void);
 
-/* The work limit a presenter gives the system for one picture (Android's performance hint, #4578).
- * It follows the rate the screen gets pictures at (ace_display_rate_hz), and is that of 59.94
- * while no rate is steady. A shorter limit holds at once, so a game that speeds up never has too
- * much time; a longer one waits until the limit has not changed for ACE_WORK_LIMIT_HOLD_NS, so a
- * game that goes back and forth, such as a 30 FPS game with a menu at 60, does not send one change
- * after another. */
+/* The work limit a presenter gives the system for one picture (Android's performance hint, #4578),
+ * and the work it reports against it. The limit is that of 59.94, or that of the rate the screen
+ * gets pictures at (ace_display_rate_hz) while that is slower and the work shows that the game
+ * means it. The rate alone does not: a 60 FPS game that needs 20 ms for a picture misses every
+ * second VBLANK and reads as 30 too, and with a longer limit nothing would tell the system that
+ * it is late. So:
+ *  - A longer limit needs ACE_WORK_LIMIT_PICTURES in a row at the class, most of them with less
+ *    work than the 59.94 limit: such a game could have shown more pictures, and did not.
+ *  - It is dropped when that has not been seen again for ACE_WORK_LIMIT_HOLD_NS. With the longer
+ *    limit the system may slow the thread until the pictures no longer fit; under the short one
+ *    a game that means its rate then shows it again within a second or two, and one that has
+ *    since become a slow 60 FPS game does not.
+ *  - A faster class, or none, takes it away at once, and then a longer one waits for the same
+ *    time, so a game that goes back and forth does not send one change after another.
+ *  - STATIC says nothing about the game's rate, so a still picture leaves the limit alone.
+ * The work is the thread's own processor time. A 60 FPS game held back by something else, such as
+ * the GPU, still reads as one that means its rate. */
 #define ACE_WORK_LIMIT_HOLD_NS 30000000000ull
+#define ACE_WORK_LIMIT_PICTURES 32u
 typedef struct {
-    int64_t ns;              /* the limit in force; 0 before the first call */
-    int changed;             /* it has changed since then, at changed_ns */
-    uint64_t changed_ns;
-    uint64_t pictures;       /* ace_title_pictures at the last report */
+    int64_t ns;              /* the limit in force; 0 before the first present */
+    int64_t cpu_ns;          /* the thread's processor time at the last present */
+    int64_t work_ns;         /* the work since the last new picture */
+    uint64_t pictures;       /* ace_title_pictures at the last present, */
+    uint64_t picture_ns;     /* and when it last changed */
+    AceRate judged;          /* the class the pictures below came at */
+    uint32_t seen, fitting;  /* pictures judged so far, and those within the 59.94 limit */
+    int means_it;            /* the last ACE_WORK_LIMIT_PICTURES fitted */
+    uint64_t means_it_ns;    /* when that was last so with the longer limit in force */
+    int held;                /* a faster class took a longer limit away, at held_ns */
+    uint64_t held_ns;
 } AceWorkLimit;
-int64_t ace_work_limit_ns(AceWorkLimit *l, AceRate rate, int smooth, uint64_t now_ns);
-/* Whether the work since the last report is one picture's, at a present after `pictures` new ones.
- * A title may hand the window the same picture again, so with a longer limit only a present of a
- * new one is; with the shortest, every present is. */
-int ace_work_limit_due(AceWorkLimit *l, uint64_t pictures);
+/* One present at now_ns, after `pictures` new ones, with the thread's processor time at cpu_ns (0
+ * when it cannot be read). Sets l->ns and returns the work to report against it, or 0 for none: a
+ * title may hand the window the same picture again, so with a longer limit the work of such a
+ * present belongs to the next new picture. A picture that stands for longer than two limits is no
+ * longer being worked on: from then on each present counts for itself. */
+int64_t ace_work_limit_present(AceWorkLimit *l, AceRate rate, int smooth, uint64_t pictures,
+                               uint64_t now_ns, int64_t cpu_ns);
 
 /* ---- smooth motion: which frame each present shows ------------------------------------------- */
 

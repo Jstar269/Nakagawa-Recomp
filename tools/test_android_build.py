@@ -1305,9 +1305,11 @@ class AndroidAppContractTests(unittest.TestCase):
         hint = re.search(r"^static void android_hint_frame\(void\) \{\n(.*?)^\}$", source, re.S | re.M)
         rate = re.search(r"^static float android_title_rate_hz\(void\) \{\n(.*?)^\}$", source, re.S | re.M)
         assert hint is not None and rate is not None
-        self.assertIn("ace_work_limit_ns(&s_adr.hint_limit, ace_title_rate(),", hint.group(1))
-        self.assertLess(hint.group(1).index("ace_work_limit_due(&s_adr.hint_limit, ace_title_pictures())"),
-                        hint.group(1).index("android_thread_cpu_ns()"))
+        self.assertIn("AceWorkLimit *limit = &s_adr.hint_limit;", hint.group(1))
+        self.assertRegex(hint.group(1), r"work_ns = ace_work_limit_present\(limit, ace_title_rate\(\), [^;]*"
+                                        r"ace_title_pictures\(\), SDL_GetTicksNS\(\),\s*android_thread_cpu_ns\(\)\);")
+        self.assertIn("s_adr.hint_update(s_adr.hint_session, limit->ns)", hint.group(1))
+        self.assertIn("if (work_ns > 0) (void)s_adr.hint_report(s_adr.hint_session, work_ns);", hint.group(1))
         self.assertIn("ace_display_rate_hz(ace_rate_stable(),", rate.group(1))
 
     def test_the_swapchain_line_is_not_added_to_desktop_output(self) -> None:

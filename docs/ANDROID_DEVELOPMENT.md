@@ -1089,12 +1089,19 @@ system answered once per change (the `nakagawa-title` lines of the capture above
   and the frame rate the system chose.
 - **A performance hint for the game thread.** An `APerformanceHint` session (Android 13) with the
   frame period as its target, reported the thread's CPU time per picture, so the system can place
-  the thread on a larger core and raise its clock when a picture runs long. The period is the
-  game's own, with Ace off too: 33.37 ms for a game that shows 30 pictures a second, and 16.68 ms
-  until the rate is steady, or when the game redraws one buffer instead of changing between two. A
-  shorter period is sent at once, a longer one only when the last change is 30 seconds old. The log
-  says once whether the session was granted, and names each new period. The scheduler's own raise to high priority also says, once per
-  thread, the nice value it got (`sched: the host granted high priority`).
+  the thread on a larger core and raise its clock when a picture runs long. The period is
+  16.68 ms. It becomes the game's own, with Ace off too (33.37 ms for a game that shows 30 pictures
+  a second), when the rate is steady and most of the last 32 pictures needed less than 16.68 ms. The
+  rate alone is not enough, because a 60 FPS game that is too slow for the phone shows 30 too. The
+  longer period ends when that has not been seen again for 30 seconds, and at once when the game
+  gets faster; after that it comes back 30 seconds later at the earliest. A picture that stands
+  still does not change it. A game that redraws one buffer instead of changing between two counts
+  as such a picture, so with Ace off it keeps 16.68 ms. Not known, because nothing here was measured
+  on a device: what the longer period does to the clocks. A 30 FPS game that always needs more than
+  16.68 ms keeps the shorter period, and a 60 FPS game that waits for the GPU can get the longer
+  one. The log says once whether the session was granted, and names each new period.
+  The scheduler's own raise to high priority also says, once per thread, the nice value it got
+  (`sched: the host granted high priority`).
 
 With `SR_PERF=1` the `PERF_PACING` line (see [`DEBUGGING.md`](DEBUGGING.md)) carries the present's
 acquire, fence and queue time, the VBLANK waits that had a VBLANK owed first, and the core the game

@@ -4577,9 +4577,9 @@ static int draw_hud_overlay(VkCommandBuffer cmd, PresentFrame *f, VkImage dst_im
  * thread tells the system the thread's period and, once a present, how much CPU time it used since
  * the one before (CLOCK_THREAD_CPUTIME_ID, which leaves out its waits), so it can place the thread
  * on a larger core and raise the clock when it runs over the period (#4578: the game thread sat on
- * the two smallest cores). Its period is the game's own, with Ace off too (ace_title_rate,
- * ace_work_limit_ns; #5939): a 30 FPS game has 33.4 ms for a picture. The frame rate request does
- * not follow a title with Ace off, because such a title may present each picture twice, and what a
+ * the two smallest cores). Its period is the game's own, with Ace off too, once the game's work
+ * shows that it means its rate (ace_title_rate, ace_work_limit_present; #5939): a 30 FPS game has
+ * 33.4 ms for a picture. The frame rate request does not follow a title with Ace off, because such a title may present each picture twice, and what a
  * display asked for 30 does with 60 presents has not been measured. What was granted, and a new
  * period, is said once. */
 #ifdef SDL_PLATFORM_ANDROID
@@ -4604,9 +4604,8 @@ static struct {
     void *hint_session;               /* NULL until granted */
     AndroidHintTimeFn hint_update, hint_report;
     pid_t hint_tid;                   /* the thread the session covers; only it reports */
-    AceWorkLimit hint_limit;          /* the period, from the rate the game shows pictures at */
+    AceWorkLimit hint_limit;          /* the period, from the game's rate and its work */
     int64_t hint_target_ns;
-    int64_t hint_cpu_ns;              /* that thread's CPU time at the last report; 0 before one */
 } s_adr;
 
 static int64_t android_thread_cpu_ns(void) {
@@ -4676,22 +4675,20 @@ static void android_hint_open(int64_t target_ns) {
 
 static void android_hint_frame(void) {
     const AceConfig *cfg = ace_effective();
-    const int64_t target_ns = ace_work_limit_ns(&s_adr.hint_limit, ace_title_rate(),
-                                                cfg && cfg->smooth != ACE_SMOOTH_OFF, SDL_GetTicksNS());
-    if (!s_adr.hint_tried) android_hint_open(target_ns);
-    if (!s_adr.hint_session || gettid() != s_adr.hint_tid) return;
-    if (target_ns != s_adr.hint_target_ns) {
-        s_adr.hint_target_ns = target_ns;
-        (void)s_adr.hint_update(s_adr.hint_session, target_ns);
+    AceWorkLimit *limit = &s_adr.hint_limit;
+    if (s_adr.hint_tried && (!s_adr.hint_session || gettid() != s_adr.hint_tid)) return;
+    const int64_t work_ns = ace_work_limit_present(limit, ace_title_rate(), cfg && cfg->smooth != ACE_SMOOTH_OFF,
+                                                   ace_title_pictures(), SDL_GetTicksNS(),
+                                                   android_thread_cpu_ns());
+    if (!s_adr.hint_tried) android_hint_open(limit->ns);
+    if (!s_adr.hint_session) return;
+    if (limit->ns != s_adr.hint_target_ns) {
+        s_adr.hint_target_ns = limit->ns;
+        (void)s_adr.hint_update(s_adr.hint_session, limit->ns);
         fprintf(stderr, "sdl3vk: performance hint for the game thread: period %.2f ms\n",
-                (double)target_ns / 1.0e6);
+                (double)limit->ns / 1.0e6);
     }
-    /* The work of a present that shows the same picture again belongs to the next one's report. */
-    if (!ace_work_limit_due(&s_adr.hint_limit, ace_title_pictures())) return;
-    const int64_t cpu = android_thread_cpu_ns();
-    if (s_adr.hint_cpu_ns > 0 && cpu > s_adr.hint_cpu_ns)
-        (void)s_adr.hint_report(s_adr.hint_session, cpu - s_adr.hint_cpu_ns);
-    if (cpu > 0) s_adr.hint_cpu_ns = cpu;
+    if (work_ns > 0) (void)s_adr.hint_report(s_adr.hint_session, work_ns);
 }
 
 static void present_android_requests(void) {
