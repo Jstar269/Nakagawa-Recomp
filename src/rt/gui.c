@@ -2051,6 +2051,9 @@ static void gui_ace_smooth_init(void) {
     ace_confirm(ACE_FEATURE_SMOOTH);
 }
 
+#endif /* !SR_GUI_PRESENT_SELFTEST */
+
+#ifndef SR_GUI_DIALOG_RENDER_SELFTEST
 /* Widescreen Fill (#1881, wide=fill): the 3D scene continues into wings beside the PSP picture,
  * which gegpu_present (the GPU renderer) or gui_wide_compose (the software one) puts on either
  * side of the frame. Smooth motion's HUD mask and depth are sized to the 480-wide frame, so in
@@ -2095,7 +2098,19 @@ static void gui_wide_release(void) {
     s_wide_on = 0;
     s_wide_shape = ACE_WIDE_SHAPE_ADAPTIVE;
 }
-#endif /* !SR_GUI_PRESENT_SELFTEST */
+
+/* Each present with Fill on: the wing width follows the window's shape (a change clears the
+ * canvases), and the shown display buffer keeps a canvas. */
+static void gui_wide_update(uint32_t fbaddr) {
+    int w = 0, h = 0;
+    if (!s_wide_on) return;
+    if (s_wide_shape != ACE_WIDE_SHAPE_ADAPTIVE || sdl3vk_window_pixel_size(&w, &h)) {
+        (void)ge_wide_set_wing(ge_wide_wing_for_shape(s_wide_shape, w, h));
+    }
+    gui_cull_sync();
+    ge_wide_note_display(fbaddr);
+}
+#endif /* !SR_GUI_DIALOG_RENDER_SELFTEST */
 
 static unsigned long long s_fsr1_presents;  /* presents the upscaler made, said at shutdown */
 
@@ -2841,18 +2856,6 @@ static void convert_fb_pixels(uint32_t fbaddr, int fmt, uint32_t stride) {
 }
 
 #if defined(SR_SDL3VK) && !defined(SR_GUI_PRESENT_SELFTEST)
-/* Each present with Fill on: the wing width follows the window's shape (a change clears the
- * canvases), and the shown display buffer keeps a canvas. */
-static void gui_wide_update(uint32_t fbaddr) {
-    int w = 0, h = 0;
-    if (!s_wide_on) return;
-    if (s_wide_shape != ACE_WIDE_SHAPE_ADAPTIVE || sdl3vk_window_pixel_size(&w, &h)) {
-        (void)ge_wide_set_wing(ge_wide_wing_for_shape(s_wide_shape, w, h));
-    }
-    gui_cull_sync();
-    ge_wide_note_display(fbaddr);
-}
-
 /* The software renderer's Fill picture in s_wide_px (ge_wide_picture): the left wing, s_px
  * (the frame, with anything drawn over it), then the right wing, converted like the frame.
  * Wings the shown frame did not draw are black, never an earlier frame's; so are the wings of a
@@ -4853,6 +4856,79 @@ static void selftest_stick_dead_zone_from_profile(void) {
     (void)selftest_game_sample();
     assert(gui_stick_dead_zone() == 0);
     s_sdl3 = sdl3;
+}
+
+/* #5040: the picture shape on the launch line reaches the wings. The real gui_wide_init reads it
+ * from the effective Ace settings and each present's gui_wide_update hands it on. The renderer
+ * is stubbed: its wing rule answers with a width of its own for each shape. */
+static int s_stub_wide_window_known;
+static int s_stub_wide_shape, s_stub_wide_w, s_stub_wide_h;   /* what the wing rule was asked */
+static unsigned s_stub_wide_wing_sets;
+static int s_stub_wide_wing;
+static uint32_t s_stub_wide_shown_fb;
+
+int sdl3vk_window_pixel_size(int *w, int *h) {
+    if (!s_stub_wide_window_known) return 0;
+    *w = 2000;
+    *h = 1000;
+    return 1;
+}
+int ge_wide_wing_for_shape(int shape, int window_w, int window_h) {
+    s_stub_wide_shape = shape;
+    s_stub_wide_w = window_w;
+    s_stub_wide_h = window_h;
+    return 100 + 4 * shape;
+}
+int ge_wide_set_wing(int wing) {
+    s_stub_wide_wing_sets++;
+    s_stub_wide_wing = wing;
+    return wing;
+}
+void ge_wide_set_cull(int on) { (void)on; }
+unsigned long ge_wide_cull_calls(void) { return 0; }
+unsigned long ge_wide_cull_untracked(void) { return 0; }
+void ge_wide_note_display(uint32_t fb_addr) { s_stub_wide_shown_fb = fb_addr; }
+
+static void selftest_picture_shape_reaches_the_wings(void) {
+    static const struct { const char *name; int shape; } shapes[] = {
+        { "adaptive", ACE_WIDE_SHAPE_ADAPTIVE }, { "16:9", ACE_WIDE_SHAPE_16_9 },
+        { "21:9", ACE_WIDE_SHAPE_21_9 }, { "32:9", ACE_WIDE_SHAPE_32_9 },
+    };
+    char line[160];
+    for (size_t i = 0; i < sizeof(shapes) / sizeof(shapes[0]); i++) {
+        const int adaptive = shapes[i].shape == ACE_WIDE_SHAPE_ADAPTIVE;
+        (void)snprintf(line, sizeof(line), "v1;af=0;text=off;readout=off;notice=off;wide=fill;"
+                       "wideshape=%s;smooth=off;sas=off;tess=off;twin=off", shapes[i].name);
+        assert(ace_init_spec(line, NULL));
+        gui_wide_init();
+        /* A window whose size is known: the shape and that size reach the wing rule, and the
+         * width it gives is set. */
+        s_stub_wide_window_known = 1;
+        s_stub_wide_shape = -1;
+        s_stub_wide_wing_sets = 0;
+        gui_wide_update(0x44000u + (uint32_t)i);
+        assert(s_stub_wide_shape == shapes[i].shape);
+        assert(!adaptive || (s_stub_wide_w == 2000 && s_stub_wide_h == 1000));
+        assert(s_stub_wide_wing_sets == 1u && s_stub_wide_wing == 100 + 4 * shapes[i].shape);
+        assert(s_stub_wide_shown_fb == 0x44000u + (uint32_t)i);
+        /* No size to follow: Adaptive leaves the wings alone, a chosen shape needs none. */
+        s_stub_wide_window_known = 0;
+        gui_wide_update(0x44000u);
+        assert(s_stub_wide_wing_sets == (adaptive ? 1u : 2u));
+        gui_wide_release();
+        assert(s_stub_wide_wing == 0);
+    }
+    /* Fill off: a present asks for no wings. */
+    assert(ace_init_spec("v1;af=0;text=off;readout=off;notice=off;wide=off;smooth=off;sas=off;"
+                         "tess=off;twin=off", NULL));
+    gui_wide_init();
+    s_stub_wide_window_known = 1;
+    s_stub_wide_wing_sets = 0;
+    gui_wide_update(0x44000u);
+    assert(s_stub_wide_wing_sets == 0u);
+    gui_wide_release();
+    s_stub_wide_window_known = 0;
+    g_ace_on = 0;
 }
 
 /* ---- a held frame the display could not take (SDL3VK_PRESENT_DISPLAY_BUSY) ---------------
@@ -7015,6 +7091,7 @@ int main(int argc, char **argv) {
     selftest_renderer_lost_is_a_named_stop(argv[0]);
     selftest_display_unsupported_is_a_named_stop(argv[0]);
     selftest_stick_dead_zone_from_profile();
+    selftest_picture_shape_reaches_the_wings();
     selftest_busy_display_keeps_real_frames();
     selftest_consecutive_flips_are_not_held();
     selftest_render_fallback_rule(argc, argv);
