@@ -5229,8 +5229,15 @@ bool player_app_online_play_consented(const PlayerSettings *settings) {
            nk_adhoc_relay_parse_server(settings->online_play_server, NULL, 0u, NULL, NULL);
 }
 
+/* A game that runs, or one whose launch has begun: that one already has a copy of the
+   settings (player_app_launch_begin), so a change here reaches it as it reaches a running game. */
+static bool player_game_has_settings(const PlayerApp *app) {
+    return app->is_game_running || app->launch_pending;
+}
+
 /* While a game runs, turning Online play off creates the file the runtime watches
-   (SR_ADHOC_OFF_FILE, nk_launch_adhoc_off_path): every relay connection ends. A file that
+   (SR_ADHOC_OFF_FILE, nk_launch_adhoc_off_path): every relay connection ends. A game that is
+   starting finds the file before its first connection and makes none. A file that
    cannot be made is said on the page, as the connection then lasts until the game ends. */
 static bool player_online_play_end_running(PlayerApp *app) {
     char off_path[MAX_PATH_LEN + 32u];
@@ -5271,10 +5278,12 @@ void player_app_set_online_play(PlayerApp *app, bool on) {
     app->settings.online_play = false;
     app->settings.online_play_consent[0] = '\0';
     app->online_play_card_server[0] = '\0';
-    if (app->is_game_running) {
+    if (player_game_has_settings(app)) {
         if (player_online_play_end_running(app)) {
             snprintf(app->online_play_notice, sizeof(app->online_play_notice), "%s",
-                     "Online play is off. The running game's connection has ended.");
+                     app->is_game_running
+                         ? "Online play is off. The running game's connection has ended."
+                         : "Online play is off. Nothing connects.");
         } else {
             snprintf(app->online_play_notice, sizeof(app->online_play_notice), "%s",
                      "Online play is off from the next game. The running game could not be told, "
@@ -5323,9 +5332,10 @@ bool player_app_online_play_turn_on(PlayerApp *app) {
     app->settings.online_play = true;
     app->online_play_card_server[0] = '\0';
     snprintf(app->online_play_notice, sizeof(app->online_play_notice),
-             app->is_game_running ? "Online play is on with %s from the next game you start."
-                                  : "Online play is on with %s. It connects when a game uses "
-                                    "ad hoc play.",
+             player_game_has_settings(app)
+                 ? "Online play is on with %s from the next game you start."
+                 : "Online play is on with %s. It connects when a game uses "
+                   "ad hoc play.",
              app->settings.online_play_server);
     player_dev_log_add(app, "settings", "online play on: TURN ON for %s",
                        app->settings.online_play_server);
@@ -5502,12 +5512,14 @@ void player_app_set_local_play(PlayerApp *app, bool on) {
     app->settings.local_play_consent[0] = '\0';
     app->local_play_card = false;
     app->local_play_card_address[0] = '\0';
-    if (app->is_game_running) {
+    if (player_game_has_settings(app)) {
         /* The same file Online play's switch uses: the running game leaves its room, and a
            hosting game stops serving it. */
         if (player_online_play_end_running(app)) {
             snprintf(app->local_play_notice, sizeof(app->local_play_notice), "%s",
-                     "Local play is off. The running game has left its room.");
+                     app->is_game_running
+                         ? "Local play is off. The running game has left its room."
+                         : "Local play is off. Nothing listens or connects.");
         } else {
             snprintf(app->local_play_notice, sizeof(app->local_play_notice), "%s",
                      "Local play is off from the next game; the running game keeps its room "
@@ -5540,12 +5552,12 @@ bool player_app_local_play_turn_on(PlayerApp *app) {
     snprintf(shown, sizeof(shown), "%s", app->settings.local_play_address);
     if (strchr(shown, '/') != NULL) *strchr(shown, '/') = '\0';
     snprintf(app->local_play_notice, sizeof(app->local_play_notice),
-             hosting ? (app->is_game_running
+             hosting ? (player_game_has_settings(app)
                             ? "Local play is on from the next game you start: this device "
                               "hosts the room at %s."
                             : "Local play is on: this device hosts the room at %s. The others "
                               "join with that address.")
-                     : (app->is_game_running
+                     : (player_game_has_settings(app)
                             ? "Local play is on from the next game you start: this device "
                               "joins the room at %s."
                             : "Local play is on: this device joins the room at %s."),
