@@ -7092,137 +7092,6 @@ static uint32_t ltp_list(uint32_t base, int kind) {
 
 static int dro_interlock_refused(void);
 
-static int coherence_run_lines(void) {
-    static const char *const names[LTP_KINDS] = { "flat-8888", "gouraud-8888", "gouraud-5650",
-                                                  "gouraud-4444", "depth-8888", "strip-8888",
-                                                  "color-test-8888", "aa-8888", "clear-8888", "textured-8888",
-                                                  "tex-clamp-8888",
-                                                  "tex-min-linear-8888", "tex-mag-linear-8888",
-                                                  "tex-transform-8888", "tex-blend-twice-5551",
-                                                  "tex-feedback-8888", "tex-linear-8888" };
-    const uint32_t base = 0x04000000u | 0x00140000u, bytes = FB_W * FB_H * 4u;
-    uint8_t *gpu_out = (uint8_t *)malloc(bytes), *sw_out = (uint8_t *)malloc(bytes);
-    uint16_t *gpu_z = (uint16_t *)malloc(FB_W * FB_H * 2u);
-    if (!gpu_out || !sw_out || !gpu_z) { free(gpu_out); free(sw_out); free(gpu_z); return 0; }
-    if (dro_interlock_refused()) {
-        free(gpu_out); free(sw_out); free(gpu_z);
-        printf("gpu coherence selftest: SKIP lines (SR_GPU_DST_READ=interlock was refused; the reason "
-               "is printed above)\n");
-        return 1;
-    }
-    GeState saved = *s_ge;
-    int ok = 1;
-    unsigned differing = 0, min_drawn = UINT32_MAX, clear_writes = 0;
-    for (int kind = 0; kind < LTP_KINDS; kind++) {
-        const uint32_t fmt = ltp_fmt(kind), bpp = fmt == 3u ? 4u : 2u;
-        const int stays = ltp_stays(kind), clear = kind == LTP_CLEAR_8888;
-        const int zkind = kind == LTP_DEPTH_8888 || clear || ltp_transform(kind);
-        const char *name = names[kind];
-        const GeGpuReplayStats before = s_replay_stats;
-        const unsigned long long line_before = s_fallback_sw_prims[GEGPU_FALLBACK_LINE];
-        const int sync = ctp_run(base, fmt, ltp_list(base, kind), 1, gpu_out);
-        const GeGpuReplayStats after = s_replay_stats;
-        const unsigned long long line_fell = s_fallback_sw_prims[GEGPU_FALLBACK_LINE] - line_before;
-        const unsigned long long line_reads = after.fallback_readbacks[GEGPU_FALLBACK_LINE] -
-                                              before.fallback_readbacks[GEGPU_FALLBACK_LINE];
-        /* The depth lists' lines write depth: read the GPU's back into s_zbuf and keep it. After
-         * the clear-mode list's handover no GPU target is left, and ge.c's depth buffer holds the
-         * GPU-drawn fill under the lines ge.c drew. */
-        int zok = 1;
-        if (zkind && sync == GEGPU_SYNC_OK) {
-            Target *t = target_find_by_fba(vram_off(base));
-            zok = t && t->dep && depth_to_cpu(t->dep);
-            if (zok) memcpy(gpu_z, s_zbuf, FB_W * FB_H * 2u);
-        } else if (zkind) {
-            const uint16_t *z = clear && sync == GEGPU_SYNC_NO_TARGET ? ge_zbuf_ptr() : NULL;
-            zok = z != NULL;
-            if (zok) memcpy(gpu_z, z, FB_W * FB_H * 2u);
-        }
-        (void)ctp_run(base, fmt, ltp_list(base, kind), 0, sw_out);
-        if (zkind) {
-            unsigned zdiff = 0;
-            for (uint32_t i = 0; zok && i < FB_W * FB_H; i++)
-                if (i % FB_W < 480u && gpu_z[i] != s_zbuf[i]) {
-                    if (!zdiff++)
-                        fprintf(stderr, "gpu coherence selftest [lines]: %s depth x=%u y=%u gpu=%04x ge_c=%04x\n",
-                                name, i % FB_W, i / FB_W, gpu_z[i], s_zbuf[i]);
-                }
-            if (!zok || zdiff) {
-                fprintf(stderr, "gpu coherence selftest [lines]: %s: %s, %u depth values differ\n", name,
-                        zok ? "read back" : "no GPU depth to read back", zdiff);
-                ok = 0;
-            }
-        }
-        const unsigned long long fell = after.fallback_prims - before.fallback_prims;
-        if (stays ? (fell != LTP_LINES || line_fell != LTP_LINES) : (fell != 0u || line_fell != 0u)) {
-            fprintf(stderr, "gpu coherence selftest [lines]: %s list took the software fallback for "
-                            "%llu primitives (%llu for the line reason), want %s\n", name, fell, line_fell,
-                    stays ? "all" : "0");
-            ok = 0;
-        }
-        if ((!stays || clear) && sync != GEGPU_SYNC_OK && !(clear && sync == GEGPU_SYNC_NO_TARGET)) {
-            fprintf(stderr, "gpu coherence selftest [lines]: %s list: the GPU target did not sync "
-                            "(status %d)\n", name, sync);
-            ok = 0;
-            break;
-        }
-        /* The first clear-mode line hands the GPU-drawn fill to ge.c; the target is not the GPU's
-         * after that, so the later lines read nothing back. */
-        if (clear && line_reads != 1u) {
-            fprintf(stderr, "gpu coherence selftest [lines]: %s list read the target back %llu times for "
-                            "the line reason, want 1\n", name, line_reads);
-            ok = 0;
-        }
-        unsigned drawn = 0, kind_diff = 0;
-        for (uint32_t i = 0; i < FB_W * FB_H; i++) {
-            uint32_t g = 0, w = 0;
-            memcpy(&w, sw_out + i * bpp, bpp);
-            const uint32_t bg = fmt == 3u ? wrap_hash(0x3C1u + i * 40503u)
-                                          : (uint32_t)(uint16_t)wrap_hash(0x3C1u + i * 40503u);
-            if (w != bg) drawn++;
-            /* The clear-mode lines' own writes: a pixel whose colour and depth both differ from the
-             * fill's (the lines that pass ge.c's depth test). */
-            if (clear && i % FB_W < 480u && (w & 0xFFFFFFu) != 0x808080u &&
-                s_zbuf[i] != (((i % FB_W) & 4u) ? 49152u : 16384u))
-                clear_writes++;
-            /* ge.c drew it: nothing to compare, except the clear-mode list, whose guest picture is
-             * the GPU-drawn fill handed to ge.c and ge.c's lines over it. */
-            if (stays && !clear && sync != GEGPU_SYNC_OK) continue;
-            memcpy(&g, gpu_out + i * bpp, bpp);
-            if (i % FB_W >= 480u || g == w) continue;
-            if (!kind_diff++)
-                fprintf(stderr, "gpu coherence selftest [lines]: %s x=%u y=%u gpu=%08x ge_c=%08x\n",
-                        name, i % FB_W, i / FB_W, g, w);
-        }
-        if (clear && !clear_writes) {
-            fprintf(stderr, "gpu coherence selftest [lines]: %s list's lines wrote no colour and depth\n", name);
-            ok = 0;
-        }
-        if (kind_diff) {
-            fprintf(stderr, "gpu coherence selftest [lines]: %s: %u pixels differ from ge.c\n", name, kind_diff);
-            differing += kind_diff;
-            ok = 0;
-        }
-        if (drawn < 2000u) {
-            fprintf(stderr, "gpu coherence selftest [lines]: %s list drew only %u pixels\n", name, drawn);
-            ok = 0;
-        }
-        if (drawn < min_drawn) min_drawn = drawn;
-        coherence_reset_targets();
-    }
-    free(gpu_out); free(sw_out); free(gpu_z);
-    *s_ge = saved;
-    if (!ok) {
-        fprintf(stderr, "gpu coherence selftest [lines]: %u pixels differ from ge.c\n", differing);
-        return 0;
-    }
-    printf("gpu coherence selftest: PASS %-22s lists=%d on the GPU: fallback_prims=0, exact (depth too "
-           "where written); linear-textured, own-framebuffer-textured and antialiased lists on ge.c; "
-           "clear-mode list on ge.c after one readback, colour and depth exact (%u line writes); "
-           "min drawn=%u\n", "lines", LTP_KINDS - 4, clear_writes, min_drawn);
-    return 1;
-}
-
 /* smooth-lines: the Ace part lines=smooth (ge_gpu.c line_strip), measured on the device image. The
  * recipe runs it on an Ace line with the key at scales 1, 2 and 4 (`--smooth-lines on`), and at scale 4
  * without it (`off`). With the part drawing (the key, above 1x):
@@ -7694,6 +7563,137 @@ static int coherence_run_smooth_lines(void) {
     if (ok) printf("gpu coherence selftest: PASS %-22s scale=%d, the part %s\n", "smooth-lines", s_scale,
                    drawing ? "draws strips" : asked ? "is on and draws squares" : "is off");
     return ok;
+}
+
+static int coherence_run_lines(void) {
+    static const char *const names[LTP_KINDS] = { "flat-8888", "gouraud-8888", "gouraud-5650",
+                                                  "gouraud-4444", "depth-8888", "strip-8888",
+                                                  "color-test-8888", "aa-8888", "clear-8888", "textured-8888",
+                                                  "tex-clamp-8888",
+                                                  "tex-min-linear-8888", "tex-mag-linear-8888",
+                                                  "tex-transform-8888", "tex-blend-twice-5551",
+                                                  "tex-feedback-8888", "tex-linear-8888" };
+    const uint32_t base = 0x04000000u | 0x00140000u, bytes = FB_W * FB_H * 4u;
+    uint8_t *gpu_out = (uint8_t *)malloc(bytes), *sw_out = (uint8_t *)malloc(bytes);
+    uint16_t *gpu_z = (uint16_t *)malloc(FB_W * FB_H * 2u);
+    if (!gpu_out || !sw_out || !gpu_z) { free(gpu_out); free(sw_out); free(gpu_z); return 0; }
+    if (dro_interlock_refused()) {
+        free(gpu_out); free(sw_out); free(gpu_z);
+        printf("gpu coherence selftest: SKIP lines (SR_GPU_DST_READ=interlock was refused; the reason "
+               "is printed above)\n");
+        return 1;
+    }
+    GeState saved = *s_ge;
+    int ok = 1;
+    unsigned differing = 0, min_drawn = UINT32_MAX, clear_writes = 0;
+    for (int kind = 0; kind < LTP_KINDS; kind++) {
+        const uint32_t fmt = ltp_fmt(kind), bpp = fmt == 3u ? 4u : 2u;
+        const int stays = ltp_stays(kind), clear = kind == LTP_CLEAR_8888;
+        const int zkind = kind == LTP_DEPTH_8888 || clear || ltp_transform(kind);
+        const char *name = names[kind];
+        const GeGpuReplayStats before = s_replay_stats;
+        const unsigned long long line_before = s_fallback_sw_prims[GEGPU_FALLBACK_LINE];
+        const int sync = ctp_run(base, fmt, ltp_list(base, kind), 1, gpu_out);
+        const GeGpuReplayStats after = s_replay_stats;
+        const unsigned long long line_fell = s_fallback_sw_prims[GEGPU_FALLBACK_LINE] - line_before;
+        const unsigned long long line_reads = after.fallback_readbacks[GEGPU_FALLBACK_LINE] -
+                                              before.fallback_readbacks[GEGPU_FALLBACK_LINE];
+        /* The depth lists' lines write depth: read the GPU's back into s_zbuf and keep it. After
+         * the clear-mode list's handover no GPU target is left, and ge.c's depth buffer holds the
+         * GPU-drawn fill under the lines ge.c drew. */
+        int zok = 1;
+        if (zkind && sync == GEGPU_SYNC_OK) {
+            Target *t = target_find_by_fba(vram_off(base));
+            zok = t && t->dep && depth_to_cpu(t->dep);
+            if (zok) memcpy(gpu_z, s_zbuf, FB_W * FB_H * 2u);
+        } else if (zkind) {
+            const uint16_t *z = clear && sync == GEGPU_SYNC_NO_TARGET ? ge_zbuf_ptr() : NULL;
+            zok = z != NULL;
+            if (zok) memcpy(gpu_z, z, FB_W * FB_H * 2u);
+        }
+        (void)ctp_run(base, fmt, ltp_list(base, kind), 0, sw_out);
+        if (zkind) {
+            unsigned zdiff = 0;
+            for (uint32_t i = 0; zok && i < FB_W * FB_H; i++)
+                if (i % FB_W < 480u && gpu_z[i] != s_zbuf[i]) {
+                    if (!zdiff++)
+                        fprintf(stderr, "gpu coherence selftest [lines]: %s depth x=%u y=%u gpu=%04x ge_c=%04x\n",
+                                name, i % FB_W, i / FB_W, gpu_z[i], s_zbuf[i]);
+                }
+            if (!zok || zdiff) {
+                fprintf(stderr, "gpu coherence selftest [lines]: %s: %s, %u depth values differ\n", name,
+                        zok ? "read back" : "no GPU depth to read back", zdiff);
+                ok = 0;
+            }
+        }
+        const unsigned long long fell = after.fallback_prims - before.fallback_prims;
+        if (stays ? (fell != LTP_LINES || line_fell != LTP_LINES) : (fell != 0u || line_fell != 0u)) {
+            fprintf(stderr, "gpu coherence selftest [lines]: %s list took the software fallback for "
+                            "%llu primitives (%llu for the line reason), want %s\n", name, fell, line_fell,
+                    stays ? "all" : "0");
+            ok = 0;
+        }
+        if ((!stays || clear) && sync != GEGPU_SYNC_OK && !(clear && sync == GEGPU_SYNC_NO_TARGET)) {
+            fprintf(stderr, "gpu coherence selftest [lines]: %s list: the GPU target did not sync "
+                            "(status %d)\n", name, sync);
+            ok = 0;
+            break;
+        }
+        /* The first clear-mode line hands the GPU-drawn fill to ge.c; the target is not the GPU's
+         * after that, so the later lines read nothing back. */
+        if (clear && line_reads != 1u) {
+            fprintf(stderr, "gpu coherence selftest [lines]: %s list read the target back %llu times for "
+                            "the line reason, want 1\n", name, line_reads);
+            ok = 0;
+        }
+        unsigned drawn = 0, kind_diff = 0;
+        for (uint32_t i = 0; i < FB_W * FB_H; i++) {
+            uint32_t g = 0, w = 0;
+            memcpy(&w, sw_out + i * bpp, bpp);
+            const uint32_t bg = fmt == 3u ? wrap_hash(0x3C1u + i * 40503u)
+                                          : (uint32_t)(uint16_t)wrap_hash(0x3C1u + i * 40503u);
+            if (w != bg) drawn++;
+            /* The clear-mode lines' own writes: a pixel whose colour and depth both differ from the
+             * fill's (the lines that pass ge.c's depth test). */
+            if (clear && i % FB_W < 480u && (w & 0xFFFFFFu) != 0x808080u &&
+                s_zbuf[i] != (((i % FB_W) & 4u) ? 49152u : 16384u))
+                clear_writes++;
+            /* ge.c drew it: nothing to compare, except the clear-mode list, whose guest picture is
+             * the GPU-drawn fill handed to ge.c and ge.c's lines over it. */
+            if (stays && !clear && sync != GEGPU_SYNC_OK) continue;
+            memcpy(&g, gpu_out + i * bpp, bpp);
+            if (i % FB_W >= 480u || g == w) continue;
+            if (!kind_diff++)
+                fprintf(stderr, "gpu coherence selftest [lines]: %s x=%u y=%u gpu=%08x ge_c=%08x\n",
+                        name, i % FB_W, i / FB_W, g, w);
+        }
+        if (clear && !clear_writes) {
+            fprintf(stderr, "gpu coherence selftest [lines]: %s list's lines wrote no colour and depth\n", name);
+            ok = 0;
+        }
+        if (kind_diff) {
+            fprintf(stderr, "gpu coherence selftest [lines]: %s: %u pixels differ from ge.c\n", name, kind_diff);
+            differing += kind_diff;
+            ok = 0;
+        }
+        if (drawn < 2000u) {
+            fprintf(stderr, "gpu coherence selftest [lines]: %s list drew only %u pixels\n", name, drawn);
+            ok = 0;
+        }
+        if (drawn < min_drawn) min_drawn = drawn;
+        coherence_reset_targets();
+    }
+    free(gpu_out); free(sw_out); free(gpu_z);
+    *s_ge = saved;
+    if (!ok) {
+        fprintf(stderr, "gpu coherence selftest [lines]: %u pixels differ from ge.c\n", differing);
+        return 0;
+    }
+    printf("gpu coherence selftest: PASS %-22s lists=%d on the GPU: fallback_prims=0, exact (depth too "
+           "where written); linear-textured, own-framebuffer-textured and antialiased lists on ge.c; "
+           "clear-mode list on ge.c after one readback, colour and depth exact (%u line writes); "
+           "min drawn=%u\n", "lines", LTP_KINDS - 4, clear_writes, min_drawn);
+    return 1;
 }
 
 /* Points on the GPU path (#3239). hook_point draws ge.c draw_point_vtx's pixel with ge.c's
@@ -21938,8 +21938,8 @@ static int coherence_selftest_cases(void) {
         if (strcmp(only, "rtt-depth-alias") == 0) return coherence_run_rtt_depth_alias();
         if (strcmp(only, "rtt-vram-view") == 0) return coherence_run_rtt_vram_view();
         if (strcmp(only, "color-test") == 0) return coherence_run_color_test();
-        if (strcmp(only, "lines") == 0) return coherence_run_lines();
         if (strcmp(only, "smooth-lines") == 0) return coherence_run_smooth_lines();
+        if (strcmp(only, "lines") == 0) return coherence_run_lines();
         if (strcmp(only, "points") == 0) return coherence_run_points();
         if (strcmp(only, "rtt-1x-reads") == 0) return coherence_run_rtt_1x_reads();
         if (strcmp(only, "fallback-counts") == 0) return coherence_run_fallback_counts();
@@ -22089,8 +22089,8 @@ static int coherence_selftest_cases(void) {
     if (!coherence_run_logic_op()) ok = 0;
     if (!coherence_run_stencil_constant()) ok = 0;
     if (!coherence_run_color_test()) ok = 0;
-    if (!coherence_run_lines()) ok = 0;
     if (!coherence_run_smooth_lines()) ok = 0;
+    if (!coherence_run_lines()) ok = 0;
     if (!coherence_run_points()) ok = 0;
     if (!coherence_run_dst_read()) ok = 0;
     if (!coherence_run_stencil_once()) ok = 0;

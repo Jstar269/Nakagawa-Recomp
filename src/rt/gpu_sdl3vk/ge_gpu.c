@@ -98,7 +98,6 @@
  *    quads (hook_line), a textured one at the texel each pixel samples in ge.c. A point is a
  *    one-pixel quad with ge.c's values (hook_point). Lines whose filter pick is linear,
  *    textures with mip levels on a line or a point, and clear-mode lines and points fall back to ge.c.
- *    An Ace run with lines=smooth draws a sloped line above 1x as one strip instead (line_strip).
  *  - Render scale (default 1): SR_RESOLUTION_SCALE carries the player's Settings >
  *    Internal Render Resolution choice (1..4); SR_GPU_SCALE overrides it as an
  *    explicit diagnostic (sr_parse_render_scale in ge_gpu.h). Targets/depth/snapshot images are
