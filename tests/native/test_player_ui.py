@@ -14634,6 +14634,40 @@ class NativePlayerUiTests(unittest.TestCase):
                          "A game is still running.\nQuitting closes it, and anything "
                          "since the game's last save is lost.")
 
+    def test_close_notice_fits_small_windows_and_ends_with_the_game(self) -> None:
+        """#4901: at 640x480 and 960x540 with 150 % text the "A game is still running" notice is
+        drawn whole (only lines drawn inside the window are reported), and it goes away when the
+        game ends by itself: the next close then quits without a question."""
+        for width, height in ((640, 480), (960, 540)):
+            with self.subTest(window=f"{width}x{height}"):
+                run = self.next_ui_run(
+                    "library",
+                    # GAME_EXIT needs a game that ran for a second (player_ui_test.c).
+                    ("WAIT_MS=1100", "CLOSE", "WAIT_LAID_OUT=60000", "GAME_EXIT=0",
+                     "WAIT_LAID_OUT=60000", "CLOSE"),
+                    width=width, height=height, settings={"text_size": 150},
+                    env_extra={"NK_UI_TEST_GAME_RUNNING": "1", "NK_UI_TEST_MESSAGEBOX_FAIL": "1"},
+                )
+                stdout = str(run["stdout"])
+                self.assertIn("game_exit code=0 result=PASS", stdout)
+                # A frame's notice lines are printed before its own record.
+                shown: list[tuple[str, str]] = []
+                lines: list[str] = []
+                for line in stdout.splitlines():
+                    if line.startswith("[PLAYER_UI_TEST] quit_notice text="):
+                        lines.append(line.split("text=", 1)[1].strip())
+                    elif line.startswith("[PLAYER_UI_TEST] frame="):
+                        state = (parse_frames(line)[0]["game_running"], " ".join(lines))
+                        if not shown or shown[-1] != state:
+                            shown.append(state)
+                        lines = []
+                self.assertEqual(shown, [
+                    ("1", ""),
+                    ("1", "A game is still running. Close again to quit and lose anything it "
+                          "hasn't saved."),
+                    ("0", "")], stdout)
+                self.assertEqual(len(self.quit_dialogs(stdout)), 1, "only the first close asked")
+
     def test_close_without_a_game_needs_no_confirmation(self) -> None:
         run = self.run_player("library", ("CLOSE",), env_extra={"NK_UI_TEST_MESSAGEBOX_FAIL": "1"})
         frames = run["frames"]
@@ -14808,6 +14842,66 @@ class FirstRunRouteTests(unittest.TestCase):
                 messages[operation] = box[1]
         self.assertEqual(len(set(messages.values())), 3, messages)
 
+    def test_startup_failure_after_sdl_started_reaches_sdls_own_box(self) -> None:
+        """#4901: without SR_WINDOW_HIDDEN the box is SDL's. Here SDL has started and chosen its
+        dummy video driver, which has no message box, so SDL itself answers that it can't show
+        one, and the player reports that. Failing when the call to SDL is left out."""
+        for operation, failure in (
+            ("SDL_CreateWindow", {"NK_UI_TEST_WINDOW_FAIL": "1"}),
+            ("SDL_CreateRenderer", {"SDL_RENDER_DRIVER": "missing-render-driver"}),
+        ):
+            with self.subTest(operation=operation), tempfile.TemporaryDirectory(dir=ROOT) as tmp:
+                scratch = Path(tmp)
+                result = self.run_route(
+                    scratch, [f"--user-data-root={scratch / 'data'}"],
+                    env_extra={"SDL_VIDEO_DRIVER": "dummy", "SR_WINDOW_HIDDEN": "0", **failure})
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertRegex(result.stderr, rf"(?m)^{operation} failed: \S.*$")
+                self.assertNotIn("DIALOG_HIDDEN", result.stderr)
+                self.assertRegex(
+                    result.stderr, r"(?m)^\[PLAYER\] The message box \"Nakagawa Recomp can't start\" "
+                                   r"could not be shown: No message system available\r?$")
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "SDL opens its Linux box with zenity")
+    def test_startup_failure_opens_a_box_through_sdls_backend(self) -> None:
+        """#4901: SDL can't start on a Wayland display that isn't there, and its Wayland backend
+        still opens the box, with the zenity program. A stand-in zenity records what it was
+        asked to show, so nothing opens and no display is needed."""
+        if "wayland" not in self.sdl_video_drivers():
+            self.skipTest("this SDL3 has no Wayland backend, so it can open no box without a display")
+        with tempfile.TemporaryDirectory(dir=ROOT) as tmp:
+            scratch = Path(tmp)
+            shown = scratch / "shown.txt"
+            zenity = scratch / "bin" / "zenity"
+            zenity.parent.mkdir()
+            zenity.write_text("#!/bin/sh\nif [ \"$1\" = --version ]; then echo 4.0.1; exit 0; fi\n"
+                              f"printf '%s\\n' \"$@\" >> '{shown}'\n", encoding="utf-8")
+            zenity.chmod(0o755)
+            result = self.run_route(
+                scratch, [f"--user-data-root={scratch / 'data'}"],
+                env_extra={"SDL_VIDEO_DRIVER": "wayland", "SR_WINDOW_HIDDEN": "0",
+                           "WAYLAND_DISPLAY": str(scratch / "no-display"),
+                           "XDG_RUNTIME_DIR": str(scratch),
+                           "PATH": f"{zenity.parent}{os.pathsep}{os.environ['PATH']}"})
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertIn("SDL_Init failed:", result.stderr)
+            self.assertNotIn("could not be shown", result.stderr)
+            self.assertTrue(shown.is_file(), f"SDL opened no box: {result.stderr}")
+            asked = shown.read_text(encoding="utf-8")
+            self.assertIn("Nakagawa Recomp can't start", asked)
+            self.assertIn("If it keeps happening, report it", asked)
+
+    @staticmethod
+    def sdl_video_drivers() -> list[str]:
+        """The video drivers in the SDL3 the player loads."""
+        import ctypes
+        listed = subprocess.run(["ldd", str(PLAYER_EXE)], capture_output=True, text=True, check=True)
+        found = re.search(r"libSDL3\.so\S* => (\S+)", listed.stdout)
+        assert found is not None, listed.stdout
+        sdl = ctypes.CDLL(found[1])
+        sdl.SDL_GetVideoDriver.restype = ctypes.c_char_p
+        return [sdl.SDL_GetVideoDriver(i).decode() for i in range(sdl.SDL_GetNumVideoDrivers())]
+
     def test_window_startup_failure_stays_quiet_for_captures_and_scripts(self) -> None:
         for option in ("--screenshot", "--ui-test-events=CLOSE"):
             with self.subTest(option=option), tempfile.TemporaryDirectory(dir=ROOT) as tmp:
@@ -14853,6 +14947,29 @@ class FirstRunRouteTests(unittest.TestCase):
             self.assertNotIn("SDL_Init failed", result.stderr)
             self.assertNotIn("SDL_CreateRenderer failed", result.stderr)
             self.assertNotIn("DIALOG_HIDDEN", result.stderr)
+            self.assertEqual(library_disc_ids(scratch), [], "the refused disc was not added")
+
+    def test_headless_unsupported_disc_exits_without_the_launcher(self) -> None:
+        """#4901: a disc that is neither supported nor Experimental (here one with no PARAM.SFO)
+        ends a --launch-now --headless-launch run with exit code 3 and a line that says so.
+        Failing before: no line, and the run went on to open the launcher."""
+        from test_iso_parity import create_test_iso
+
+        with tempfile.TemporaryDirectory(dir=ROOT) as tmp:
+            scratch = Path(tmp)
+            iso = scratch / "no-metadata.iso"
+            create_test_iso(iso, disc_id="ULUS99998")
+            data = iso.read_bytes()
+            self.assertIn(b"PARAM.SFO", data)
+            iso.write_bytes(data.replace(b"PARAM.SFO", b"OTHER.SFO"))
+            result = self.run_route(
+                scratch, [f"--iso={iso}", "--launch-now", "--headless-launch"],
+                env_extra={"SDL_VIDEO_DRIVER": "dummy",
+                           "SDL_RENDER_DRIVER": "missing-render-driver",
+                           "SR_WINDOW_HIDDEN": "1"})
+            self.assertEqual(result.returncode, 3, result.stderr)
+            self.assertIn("[PLAYER] --launch-now could not start UNKNOWN: ", result.stderr)
+            self.assertNotIn("SDL_CreateRenderer failed", result.stderr)
             self.assertEqual(library_disc_ids(scratch), [], "the refused disc was not added")
 
     def test_a_missing_startup_iso_says_so(self) -> None:

@@ -8687,6 +8687,11 @@ static int player_load_library(PlayerRun *run) {
                     }
                 }
             } else {
+                if (run->launch_now && app->launch_headless) {
+                    fprintf(stderr, "[PLAYER] --launch-now could not start %s: %s\n",
+                            app->inspecting_game.disc_id, NK_UI_STR(DISC_UNSUPPORTED_DETAILS));
+                    return 3;
+                }
                 player_app_set_view(app, VIEW_UNSUPPORTED_TITLE);
             }
             }
