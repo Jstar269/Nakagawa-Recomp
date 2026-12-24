@@ -24642,7 +24642,9 @@ static void save_refused_append(char *events, size_t size, const char *phase, co
  * MUTANT: a recovered line leaves its save in the list -- the notice names a save that works.
  * MUTANT: only the first PLAYER_SAVE_REFUSED_MAX names are kept -- the fifth save, left alone
  * refused, is not named.
- * MUTANT: the list stops growing at 64 names -- the 66th, left alone refused, is not named. */
+ * MUTANT: the list stops growing at 64 names -- the 66th, left alone refused, is not named.
+ * MUTANT: with no memory to grow the list (#4851), the notice counts the kept names and not the
+ * runtime's refused= -- "and 2 more" is gone, and a save with no kept name is not mentioned. */
 static void test_save_recovery_refused_notice(void) {
     static const char title[] = "Save recovery fixture";
     static const char refused_events[] =
@@ -24777,6 +24779,43 @@ static void test_save_recovery_refused_notice(void) {
     save_refused_run(app, work, events);
     player_app_stop_game(app);
     save_refused_expect(app, "", "all 66 recovered: nothing is said");
+
+    /* The same runs with no memory for a 65th name (#4851): the two folders without a kept name
+     * still count, from the refused= the runtime writes. */
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+    g_player_state_test_save_refused_rows_max = 64u;
+    save_refused_run(app, work, events);
+    player_app_stop_game(app);
+    save_refused_expect(app, "", "all 66 recovered, two of them never named: nothing is said");
+    char *recovered_63rd = strstr(events, "BOOT_EVENT phase=savedata_recovered save=NKMANY62");
+    assert(recovered_63rd != NULL);
+    *recovered_63rd = '\0';
+    save_refused_run(app, work, events);
+    player_app_stop_game(app);
+    notice = app->save_refused_notice;
+    n = snprintf(names, sizeof(names), NK_UI_STR(SAVE_RECOVERY_REFUSED_MORE_FORMAT) ".", 2ul);
+    assert(n > 0 && (size_t)n < sizeof(names));
+    if (!strstr(notice, "NKMANY62") || !strstr(notice, "NKMANY63") || strstr(notice, "NKMANY64") ||
+        strstr(notice, "NKMANY65") || !strstr(notice, names)) {
+        fprintf(stderr, "[PLAYER_STATE_TEST] FAIL 66 refused, 62 recovered: two kept names and two "
+                "more\n  got:  \"%s\"\n", notice);
+        exit(1);
+    }
+    save_refused_dismiss(app);
+
+    /* No memory for even the first name. */
+    g_player_state_test_save_refused_rows_max = 0u;
+    save_refused_run(app, work,
+                     "BOOT_EVENT phase=savedata_recovery_refused save=NKSAVEA refused=1\n");
+    player_app_stop_game(app);
+    save_refused_notice_for(expected, sizeof(expected), title, NK_UI_STR(SAVE_RECOVERY_REFUSED_SOME));
+    save_refused_expect(app, expected, "one refused save with no kept name: some of its saves");
+    save_refused_dismiss(app);
+    g_player_state_test_save_refused_rows_max = SIZE_MAX;
+#else
+    printf("[PLAYER_STATE_TEST] refused saves with no memory for their names NOT_RUN: built "
+           "without NK_PLAYER_STATE_TEST_SEAMS\n");
+#endif
     free(events);
     free(app);
     free(work);

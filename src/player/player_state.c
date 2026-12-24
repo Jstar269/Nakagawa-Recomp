@@ -10390,6 +10390,19 @@ static void player_save_refusals_clear(PlayerApp *app) {
     app->save_refused_total = 0ul;
 }
 
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+size_t g_player_state_test_save_refused_rows_max = SIZE_MAX;
+#endif
+
+/* The list with room for cap rows, or NULL, the list unchanged, when there is no memory. */
+static void *player_save_refusals_grow(PlayerApp *app, size_t cap) {
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+    if (cap > g_player_state_test_save_refused_rows_max) return NULL;
+#endif
+    return cap > SIZE_MAX / sizeof(*app->save_refused)
+        ? NULL : realloc(app->save_refused, cap * sizeof(*app->save_refused));
+}
+
 /* The save folders the running launch's save recovery refused (#4584): a refused line adds one, a
    recovered line drops the same folder, so the run's end names only the ones still refused. The
    list grows with the run, so every folder still refused keeps its name. Each line also carries
@@ -10410,8 +10423,7 @@ static void player_consume_savedata_event_line(PlayerApp *app, const char *line)
         if (i < app->save_refused_count) return;
         if (app->save_refused_count == app->save_refused_cap) {
             const size_t cap = app->save_refused_cap ? app->save_refused_cap * 2u : 8u;
-            void *grown = cap > SIZE_MAX / sizeof(*app->save_refused)
-                ? NULL : realloc(app->save_refused, cap * sizeof(*app->save_refused));
+            void *grown = player_save_refusals_grow(app, cap);
             if (grown) {
                 app->save_refused = (char (*)[NK_SAVEDATA_EVENT_NAME_MAX])grown;
                 app->save_refused_cap = cap;

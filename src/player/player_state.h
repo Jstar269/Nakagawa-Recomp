@@ -2013,6 +2013,9 @@ extern void (*g_player_state_test_after_live_read)(PlayerApp *app);
 /* Test seam: the first move's step callback of a start whose caller sets none (a start
    through player_app_launch_game), so a test can change an old folder during the copy. */
 extern bool (*g_player_state_test_stick_move_step)(void *context, size_t done, size_t total);
+/* Test seam: the most rows the list of refused saves may grow to; growing past it fails as it
+   does when memory runs out (#4851). */
+extern size_t g_player_state_test_save_refused_rows_max;
 #endif
 
 #if defined(NK_SAVES_TEST_SEAMS)
