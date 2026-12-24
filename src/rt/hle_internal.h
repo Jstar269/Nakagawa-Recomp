@@ -125,8 +125,9 @@ typedef struct { uint32_t nid, target; } LateImportEntry;
 /* Partition metadata is kernel-owned. sceKernelGetBlockHeadAddr returns the first
  * caller-usable byte, so keep bookkeeping host-side: retail newlib immediately
  * writes malloc chunk metadata at the start of its UserSbrk block. */
-/* `high` marks a High block (sceKernelAllocMemoryBlock placement 1): it lives in the top-down
- * arena the thread stacks share (sched_partition_alloc_high) and goes back there when freed. */
+/* `high` marks a High block (sceKernelAllocMemoryBlock placement 1), or a Low block in a gap between
+ * High blocks (hle.c partition_gap_alloc_low): it lives in the top-down arena the thread stacks
+ * share (sched_partition_alloc_high) and goes back there when freed. */
 /* `part5` marks a block of partition 5, the volatile region (volatile_part_alloc). */
 typedef struct { uint32_t uid, addr, size, slot_size, prev, next; int high, part5; } Block;
 /* How many live partition blocks this runtime can record. A host table, not a PSP limit: a PSP
@@ -1190,6 +1191,7 @@ extern uint32_t sr_last_alloc_addr;
 void user_partition_init(void);
 extern Block s_blocks[HLE_MAX_PARTITION_BLOCKS];
 uint32_t user_partition_top(void);
+uint32_t partition_largest_gap(void);
 extern int s_nblocks;
 extern HleMemoryBlock s_memory_blocks[HLE_MAX_MEMORY_BLOCKS];
 extern FreeBlock s_free_blocks[HLE_MAX_FREE_BLOCKS];

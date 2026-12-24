@@ -65177,6 +65177,189 @@ static void test_psp_measured_partition_frag(void) {
     sr_hle_test_partition_reset();
 }
 
+static uint32_t pp_largest_free(void) {
+    CpuState cpu;
+    memset(&cpu, 0, sizeof cpu);
+    return sr_syscall(&cpu, 0xa291f107u);                 /* sceKernelMaxFreeMemSize */
+}
+
+/* #5927: a request takes whole 256-byte slots, so the largest free size after a block of 1000 bytes
+ * counts from the end of that block's slot, and a request for exactly that size is given.
+ *
+ * MUTANT: h_MaxFreeMemSize returns max_free unrounded -- it reports 24 bytes too many and the
+ *   request for them is refused. */
+static void test_largest_free_size_is_given(void) {
+    extern void sr_hle_test_partition_reset(void);
+    const uint32_t loaded_end = s_fixture_loaded_end;
+    char msg[160];
+    reset_fixture();
+    s_fixture_loaded_end = 0x08a00000u;   /* a main image in user RAM, as a game's is */
+    sr_hle_test_partition_reset();
+    sr_hle_init();
+    const uint32_t whole = pp_largest_free();
+    const uint32_t first = pp_alloc(0u, 1000u, 0u);
+    const uint32_t largest = pp_largest_free();
+    const uint32_t rest = pp_alloc(0u, largest, 0u);
+    snprintf(msg, sizeof msg, "after a 1000-byte block the largest free size (0x%x of 0x%x) is given "
+             "(0x%08x)", largest, whole, rest);
+    expect(largest == whole - 0x400u && pp_head(rest) == pp_head(first) + 0x400u, msg);
+    expect(pp_largest_free() == 0u, "with every slot taken the largest free size is 0");
+    pp_release(rest); pp_release(first);
+    expect(pp_largest_free() == whole, "freeing both blocks gives the whole size back");
+    s_fixture_loaded_end = loaded_end;
+    sr_hle_test_partition_reset();
+}
+
+/* #5927: the gap a freed High block or thread stack leaves above a live one is free memory. A Low
+ * block still takes the bump region while that holds it, and the gap when nothing lower does: the
+ * first free range in address order (PSP-KERNEL-PARTITION-002).
+ *
+ * MUTANT: partition_gap_alloc_low returns 0xFFFFFFFFu -- the requests for the gap are refused.
+ * MUTANT: partition_largest_gap returns 0 -- with the bump region taken the largest size is 0. */
+static void test_low_block_takes_a_gap_above_a_live_high_block(void) {
+    extern void sr_hle_test_partition_reset(void);
+    const uint32_t loaded_end = s_fixture_loaded_end;
+    reset_fixture();
+    s_fixture_loaded_end = 0x08a00000u;
+    sr_hle_test_partition_reset();
+    sr_hle_init();
+    const uint32_t whole = pp_largest_free();
+    const uint32_t upper = pp_alloc(1u, 0x8000u, 0u), lower = pp_alloc(1u, 0x4000u, 0u);
+    const uint32_t gap = pp_head(upper), lower_head = pp_head(lower);
+    expect(gap != 0u && lower_head == gap - 0x4000u, "two High blocks lie one below the other");
+    pp_release(upper);
+    const uint32_t small = pp_alloc(0u, 0x8000u, 0u);
+    expect(pp_head(small) == lower_head - (whole - 0xc000u),
+           "a Low block that fits below the live High block lands there, not in the gap");
+    const uint32_t rest = pp_alloc(0u, pp_largest_free(), 0u);
+    expect(pp_head(rest) == pp_head(small) + 0x8000u && pp_largest_free() == 0x8000u,
+           "with the memory below taken the gap is the largest free size");
+    expect(pp_alloc(0u, 0x8001u, 0u) == 0x800200d9u, "a Low block larger than the gap is refused");
+    uint32_t in_gap = pp_alloc(0u, 0x8000u, 0u);
+    expect(pp_head(in_gap) == gap && pp_largest_free() == 0u, "a Low block of its size takes the gap");
+    pp_release(in_gap);
+    in_gap = pp_alloc(0u, 0x100u, 0u);
+    const uint32_t aligned = pp_alloc(3u, 0x1000u, 0x2000u);
+    expect(pp_head(in_gap) == gap && pp_head(aligned) == ((gap + 0x100u + 0x1fffu) & ~0x1fffu),
+           "Low and LowAligned blocks lie at the gap's lowest free address that fits");
+    pp_release(aligned); pp_release(rest); pp_release(small); pp_release(lower);
+    expect(pp_largest_free() == gap - (gap + 0x8000u - whole) &&
+               pp_head(pp_alloc(1u, 0x7f00u, 0u)) == gap + 0x100u,
+           "the block in the gap ends the memory below it, and a High block still takes the top");
+
+    /* The stack of an ended thread above a live one, the layout of PSP-MODULE-START-001. */
+    reset_fixture();
+    sr_hle_test_partition_reset();
+    sr_hle_init();
+    const uint32_t top_thread = sched_create_thread(0x2000u, 32, 0x40000u);
+    const uint32_t top_stack = sched_guest_stack_floor();
+    expect(top_thread != 0u && sched_create_thread(0x2004u, 32, 0x4000u) != 0u, "two threads are created");
+    CpuState cpu;
+    memset(&cpu, 0, sizeof cpu);
+    cpu.r[4] = top_thread;
+    expect(sr_syscall(&cpu, 0x9fa03cd3u) == 0u, "the thread with the upper stack is deleted");
+    (void)pp_alloc(0u, pp_largest_free(), 0u);
+    expect(pp_largest_free() == 0x40000u && pp_head(pp_alloc(0u, 0x40000u, 0u)) == top_stack,
+           "a Low block takes the freed stack above the live one");
+    s_fixture_loaded_end = loaded_end;
+    sr_hle_test_partition_reset();
+}
+
+/* #5927: random requests of all five types and frees in a 1 MiB partition. Before each step the
+ * largest free size is given and one byte more is refused. With whole-slot fixed blocks every
+ * address is also checked against a map of the slots: Low types take the lowest free range that
+ * holds the block, High types the highest. `moved` counts blocks that landed anywhere else; the code
+ * before #5927 passes that check too, and fails only on `refused` and on the largest size, so a
+ * request that did not need a gap lands where it did. */
+static void test_random_blocks_and_largest_free_size(void) {
+    extern void sr_hle_test_partition_reset(void);
+    extern void sr_hle_test_alloc_env_reset(void);
+    enum { LIVE = 64, STEPS = 6000, SLOTS = 4096 };
+    const uint32_t base = 0x09f00000u, loaded_end = s_fixture_loaded_end;
+    static uint8_t used[SLOTS];
+    char msg[200];
+    hle_test_setenv("SR_ALLOC_GUARD", "0");   /* only silences the refusal lines */
+    sr_hle_test_alloc_env_reset();
+    for (int exact = 0; exact < 2; exact++) {
+        struct { uint32_t uid, addr, size; } live[LIVE] = {{0u, 0u, 0u}};
+        int moved = 0, refused = 0, wrong_size = 0, overlapping = 0, placed = 0;
+        uint32_t seed = 5927u;
+        reset_fixture();
+        s_fixture_loaded_end = base;
+        sr_hle_test_partition_reset();
+        sr_hle_init();
+        memset(used, 0, sizeof used);
+        for (int step = 0; step < STEPS; step++) {
+            const uint32_t largest = pp_largest_free();
+            const uint32_t all = largest ? pp_alloc(0u, largest, 0u) : 0u;
+            if (largest && all >= 0x80000000u) wrong_size++;
+            pp_release(all);
+            const uint32_t more = pp_alloc(0u, largest + 1u, 0u);
+            if (more < 0x80000000u) wrong_size++;
+            pp_release(more);
+
+            uint32_t r[4];
+            for (int i = 0; i < 4; i++) r[i] = (seed = seed * 1664525u + 1013904223u) >> 8;
+            const int k = (int)(r[0] % LIVE);
+            if (live[k].uid) {
+                pp_release(live[k].uid);
+                if (!exact)
+                    memset(used + (live[k].addr - base) / 0x100u, 0, (live[k].size + 0xffu) / 0x100u);
+                live[k].uid = 0u;
+                continue;
+            }
+            const uint32_t type = r[1] % 16u == 0u ? 2u : (r[1] >> 4) % 4u + ((r[1] >> 4) % 4u >= 2u);
+            uint32_t size = 1u + r[2] % ((r[2] >> 12) % 4u ? 0x3000u : 0x20000u);
+            uint32_t arg = 0x100u << (r[3] % 7u);
+            if (type == 2u) {
+                arg = base + (r[3] % SLOTS) * 0x100u + (exact ? 0x10u * (r[1] >> 12 & 15u) : 0u);
+                if (!exact) size = (size + 0xffu) & ~0xffu;
+            }
+            /* The address the map gives, 0 when no range holds the block. */
+            uint32_t want = 0u;
+            const uint32_t n = (size + 0xffu) / 0x100u, step_slots = type >= 3u ? arg / 0x100u : 1u;
+            const int high = type == 1u || type == 4u;
+            for (uint32_t lo = 0u, hi; !exact && lo < SLOTS; lo = hi + 1u) {
+                for (hi = lo; hi < SLOTS && !used[hi];) hi++;
+                if (hi - lo < n) continue;
+                const uint32_t at = type == 2u ? (arg - base) / 0x100u
+                                    : high     ? (hi - n) & ~(step_slots - 1u)
+                                               : (lo + step_slots - 1u) & ~(step_slots - 1u);
+                if (at < lo || at + n > hi) continue;
+                want = base + at * 0x100u;
+                if (!high) break;
+            }
+            const uint32_t uid = pp_alloc(type, size, arg), addr = pp_head(uid);
+            if (!exact && addr == 0u && want != 0u) refused++;
+            if (!exact && addr != 0u && addr != want) moved++;
+            if (addr == 0u) continue;
+            placed++;
+            for (int i = 0; i < LIVE; i++)
+                if (live[i].uid && addr < live[i].addr + live[i].size && live[i].addr < addr + size)
+                    overlapping++;
+            live[k].uid = uid; live[k].addr = addr; live[k].size = size;
+            if (!exact) memset(used + (addr - base) / 0x100u, 1, n);
+        }
+        snprintf(msg, sizeof msg, "random blocks, %s fixed blocks: %d placed, %d moved, %d refused beside "
+                 "a range that holds them, %d overlap", exact ? "unaligned" : "whole-slot", placed, moved,
+                 refused, overlapping);
+        expect(placed > 1000 && moved == 0 && refused == 0 && overlapping == 0, msg);
+        snprintf(msg, sizeof msg, "random blocks, %s fixed blocks: the largest free size is given and one "
+                 "byte more is refused (%d of %d steps wrong)", exact ? "unaligned" : "whole-slot",
+                 wrong_size, STEPS);
+        expect(wrong_size == 0, msg);
+        for (int i = 0; i < LIVE; i++) pp_release(live[i].uid);
+        /* A fixed block placed above one that ends inside a slot loses the rest of that slot
+         * (sr_alloc_block_at), so only the whole-slot run gets every byte back. */
+        if (!exact)
+            expect(pp_largest_free() == 0x0a000000u - base, "freeing every block gives the partition back");
+    }
+    hle_test_setenv("SR_ALLOC_GUARD", NULL);
+    sr_hle_test_alloc_env_reset();
+    s_fixture_loaded_end = loaded_end;
+    sr_hle_test_partition_reset();
+}
+
 /* Audit 2026-11-17 (F-6f7cbaae, F-9331313c): with every partition block record live, a Low
  * request used to take its memory and return a UID it never recorded, whose head address read 0
  * (an FPL or VPL built on it sat at guest address 0). It is now refused before any memory is
@@ -85711,6 +85894,9 @@ static int hle_selftest_main(int argc, char **argv) {
     test_psp_measured_partition_place_20261208();
     test_partition_place_inferred_rules();
     test_psp_measured_partition_frag();
+    test_largest_free_size_is_given();
+    test_low_block_takes_a_gap_above_a_live_high_block();
+    test_random_blocks_and_largest_free_size();
     test_partition_low_refused_when_block_records_full();
     test_partition_low_from_unaligned_free_block_is_aligned();
     test_partition_alloc_guard_off_still_refuses();

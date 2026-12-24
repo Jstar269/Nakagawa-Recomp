@@ -143,7 +143,8 @@ static uint32_t volatile_part_alloc(uint32_t type, uint32_t size, uint32_t arg) 
  * Type dispatch, measured on a PSP-3000 6.61 in partition 2 by PSP-KERNEL-PARTITION-001
  * (docs/HARDWARE_ORACLE.md, 2026-12-08):
  *   0 Low        -> alloc_block first-fit/bump: bottom-up and packed, a gap below a later block
- *                   reused; the 5th argument is ignored.
+ *                   reused; the 5th argument is ignored. When neither holds it, the lowest gap
+ *                   between High blocks and thread stacks (partition_gap_alloc_low).
  *   1 High       -> alloc_block_high: top-down and packed, the end of the highest free range
  *                   that holds the size rounded up to 256 bytes (two 0x100 blocks 0x100 apart, the
  *                   second below; 0x101 takes 0x200); the 5th argument is ignored.
@@ -318,11 +319,16 @@ static uint32_t h_MaxFreeMemSize(CpuState *s) {
     uint32_t top = user_partition_top();
     uint32_t max_free = s_heap < top ? top - s_heap : 0u;
     for (int i = 0; i < s_nfree_blocks; i++) {
-        if (s_free_blocks[i].size > max_free) {
-            max_free = s_free_blocks[i].size;
-        }
+        /* Beside a fixed block a free block can start or end inside a 256-byte slot. */
+        const uint32_t start = (s_free_blocks[i].addr + 0xffu) & ~0xffu;
+        const uint32_t end = (s_free_blocks[i].addr + s_free_blocks[i].size) & ~0xffu;
+        if (end > start && end - start > max_free) max_free = end - start;
     }
-    return max_free;
+    const uint32_t gap = partition_largest_gap();
+    if (gap > max_free) max_free = gap;
+    /* A block takes whole 256-byte slots (memblock.expected, recorded on a PSP, quoted in hle.c
+     * above partition_high_modelled), so bytes past the last whole slot are free to no request (#5927). */
+    return max_free & ~0xffu;
 }
 /* PSP-measured 2026-10-15 (PSP-3000, firmware 6.61, probe on e45e667b; docs/HARDWARE_ORACLE.md
  * 2026-10-15 entry, PR #1003): an unknown or deleted FPL id returns SCE_KERNEL_ERROR_UNKNOWN_FPLID,

@@ -360,6 +360,7 @@ uint32_t sr_last_alloc_addr = 0;     /* last heap allocation rounded address */
 static int partition_hole_alloc_high(uint32_t size, uint32_t *base_out);
 static void partition_hole_release(uint32_t base, uint32_t size);
 static void partition_arena_released(uint32_t base, uint32_t size);
+static uint32_t partition_gap_alloc_low(uint32_t size, uint32_t align);
 /* Start the user partition after the complete flat image, including zero-filled BSS.
  * tools/prxload.py preserves the original ~PSP header's segment-memory sizes when a
  * stripped ELF has lost them. An explicit override may move the base higher, but may
@@ -701,6 +702,8 @@ uint32_t alloc_block(uint32_t size) {
         uint32_t top = user_partition_top();
         int overflow = (aligned < s_heap) || (aligned + size < aligned) || (aligned + size > top);
         if (overflow) {
+            const uint32_t gap_uid = partition_gap_alloc_low(size, 0x100u);
+            if (gap_uid != 0xFFFFFFFFu) return gap_uid;
             if (guard) {
                 fprintf(stderr, "ALLOC_BLOCK_REJECT: size=%u (0x%x) heap=0x%08x top=0x%08x max=0x%08x\n",
                         size, size, s_heap, user_partition_top(), max_req);
@@ -844,10 +847,10 @@ static void partition_hole_release(uint32_t base, uint32_t size) { partition_fre
 
 uint32_t alloc_block_high(uint32_t size) { return alloc_block_high_aligned(size, 1u); }
 
-/* A High block whose low address is rounded down to `align` (a power of two; 1 for none): the
- * HighAligned (4) rule measured by PSP-KERNEL-PARTITION-001, (top - size) rounded down, the size
- * rounded up to 256 bytes first as for every High block. */
-uint32_t alloc_block_high_aligned(uint32_t size, uint32_t align) {
+/* A block at the highest address below `ceiling` in the arena the thread stacks share, its low
+ * address rounded down to `align` (a power of two; 1 for none). With `holes`, a free block below the
+ * bump pointer is tried next. */
+static uint32_t partition_arena_block(uint32_t size, uint32_t align, uint32_t ceiling, int holes) {
     user_partition_init();
     if (size == 0u || size > UINT32_MAX - 0xffu) return 0xFFFFFFFFu;
     if (align == 0u || (align & (align - 1u)) != 0u) return 0xFFFFFFFFu;
@@ -860,9 +863,9 @@ uint32_t alloc_block_high_aligned(uint32_t size, uint32_t align) {
         slot = s_nblocks;
     }
     uint32_t addr = 0u;
-    int in_arena = sched_partition_alloc_high_aligned(slot_size, align, user_partition_ceiling(), &addr);
+    int in_arena = sched_partition_alloc_high_aligned(slot_size, align, ceiling, &addr);
     if (!in_arena &&
-        !partition_hole_alloc_high_aligned(slot_size, align < 0x100u ? 0x100u : align, &addr))
+        (!holes || !partition_hole_alloc_high_aligned(slot_size, align < 0x100u ? 0x100u : align, &addr)))
         return 0xFFFFFFFFu;
     if (slot == s_nblocks) s_nblocks++;
     sr_last_alloc_addr = addr;
@@ -877,6 +880,59 @@ uint32_t alloc_block_high_aligned(uint32_t size, uint32_t align) {
     s_blocks[slot].high      = in_arena;
     s_blocks[slot].part5     = 0;
     return uid;
+}
+
+/* A High block whose low address is rounded down to `align` (a power of two; 1 for none): the
+ * HighAligned (4) rule measured by PSP-KERNEL-PARTITION-001, (top - size) rounded down, the size
+ * rounded up to 256 bytes first as for every High block. */
+uint32_t alloc_block_high_aligned(uint32_t size, uint32_t align) {
+    user_partition_init();
+    return partition_arena_block(size, align, user_partition_ceiling(), 1);
+}
+
+/* The free ranges of the arena above the bump region: what a freed High block or thread stack
+ * leaves while a lower one is live (#5927). Gives the next one at or above *cursor, whole 256-byte
+ * slots, lowest first, and moves *cursor past it; 0 when there is none. *cursor starts at 0. A
+ * partition based below the runtime's stacks has none: its free sizes and Low blocks keep to the
+ * bump region (partition_high_modelled). */
+static int partition_gap_next(uint32_t *cursor, uint32_t *lo, uint32_t *hi) {
+    if (!partition_high_modelled()) return 0;
+    const uint32_t ceiling = user_partition_ceiling() & ~0xFFu;
+    const uint32_t top = user_partition_top(), heap = (s_heap + 0xFFu) & ~0xFFu;
+    uint32_t cur = *cursor;
+    if (cur < top) cur = top;
+    if (cur < heap) cur = heap;   /* a fixed block can lie above a live stack */
+    while (cur < ceiling) {
+        uint32_t stop;
+        const int is_free = sched_stack_arena_free_at(cur, &stop);
+        if (stop > ceiling) stop = ceiling;
+        *lo = cur;
+        *hi = *cursor = cur = stop;
+        if (is_free) return 1;
+    }
+    return 0;
+}
+
+uint32_t partition_largest_gap(void) {
+    uint32_t cursor = 0u, lo, hi, largest = 0u;
+    while (partition_gap_next(&cursor, &lo, &hi))
+        if (hi - lo > largest) largest = hi - lo;
+    return largest;
+}
+
+/* A Low or LowAligned request that neither the free list nor the bump region holds: the lowest gap
+ * above them that does (partition_gap_next), at its lowest address with that alignment (at least
+ * 0x100). Every gap lies above the bump region, so the order is the measured one, the first free
+ * range in address order that holds the block (PSP-KERNEL-PARTITION-002). The block belongs to the
+ * arena like a High block and goes back there when freed. 0xFFFFFFFFu when no gap holds it. */
+static uint32_t partition_gap_alloc_low(uint32_t size, uint32_t align) {
+    const uint64_t slot_size = ((uint64_t)size + 0xFFu) & ~(uint64_t)0xFFu;
+    uint32_t cursor = 0u, lo, hi;
+    while (partition_gap_next(&cursor, &lo, &hi)) {
+        const uint64_t end = (((uint64_t)lo + align - 1u) & ~((uint64_t)align - 1u)) + slot_size;
+        if (end <= hi) return partition_arena_block(size, 1u, (uint32_t)end, 0);
+    }
+    return 0xFFFFFFFFu;
 }
 
 /* A LowAligned (3) block: the lowest free address rounded up to `align` (a power of two) that holds
@@ -900,7 +956,7 @@ uint32_t alloc_block_low_aligned(uint32_t size, uint32_t align) {
         if (base + slot_size <= f_end) return sr_alloc_block_at((uint32_t)base, slot_size, NULL);
     }
     const uint64_t base = ((uint64_t)s_heap + a - 1u) & ~(a - 1u);
-    if (base + slot_size > user_partition_top()) return 0xFFFFFFFFu;
+    if (base + slot_size > user_partition_top()) return partition_gap_alloc_low(slot_size, (uint32_t)a);
     return sr_alloc_block_at((uint32_t)base, slot_size, NULL);
 }
 
