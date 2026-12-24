@@ -2179,6 +2179,29 @@ static void dispatch_record_semantic_stop(const char *boundary) {
     dispatch_record_semantic_stop_issue(boundary, 308u);
 }
 
+/* One stop has one name, its first (#5913). A stop whose fatal flow is still pending returns
+ * through every caller, and an interpreted caller's dispatch sees that flow as a rejection of
+ * its own. The name noted here belongs to exactly that flow: its state and its target. Once
+ * the flow is cleared, or another one is raised, the next stop is named and recorded again. */
+static struct {
+    const CpuState *state;
+    uint32_t target;
+    const char *boundary;
+} s_pending_stop;
+
+static void dispatch_note_pending_stop(const CpuState *s, const char *boundary) {
+    if (s->flow_kind != SR_FLOW_FATAL) return;
+    s_pending_stop.state = s;
+    s_pending_stop.target = s->flow_target;
+    s_pending_stop.boundary = boundary;
+}
+
+static const char *dispatch_pending_stop_name(const CpuState *s) {
+    return s->flow_kind == SR_FLOW_FATAL && s_pending_stop.state == s &&
+                   s_pending_stop.target == s->flow_target
+               ? s_pending_stop.boundary : NULL;
+}
+
 static void dispatch_report_host_stack_boundary(int result) {
     const char *boundary = dispatch_semantic_boundary_name((SrGuestInterpResult)result);
     if (result == SR_GUEST_INTERP_HOST_STACK_EXHAUSTED) {
@@ -2488,6 +2511,7 @@ static int dispatch_run_interp(
         dispatch_record_semantic_stop_issue("aot-return-target-mismatch", 1034u);
         s->flow_kind = SR_FLOW_FATAL;
         s->flow_target = fault.address;
+        dispatch_note_pending_stop(s, "aot-return-target-mismatch");
         return (int)interp_result;
     }
     fprintf(stderr,
@@ -2495,6 +2519,15 @@ static int dispatch_run_interp(
             "opcode=%s0x%08" PRIx32 " address=0x%08" PRIx32 "\n",
             target, sr_guest_interp_result_name(interp_result), fault.pc,
             fault.opcode_valid ? "" : "unavailable/", fault.opcode, fault.address);
+    /* The flow of a stop that already has its name: this result is only a detail of it. */
+    const char *first = interp_result == SR_GUEST_INTERP_FLOW_FATAL
+        ? dispatch_pending_stop_name(s) : NULL;
+    if (first != NULL) {
+        fprintf(stderr, "  STOP_DETAIL: %s; this stop is already named %s\n",
+                dispatch_semantic_boundary_name(interp_result), first);
+        dump_dispatch_trace();
+        return (int)interp_result;
+    }
     fprintf(stderr, "  SEMANTIC_BOUNDARY: %s; in the works: #308\n",
             dispatch_semantic_boundary_name(interp_result));
     if (interp_result == SR_GUEST_INTERP_NOT_EXECUTABLE) {
@@ -2509,6 +2542,7 @@ static int dispatch_run_interp(
         code_capture_note(fault.pc, s->pc, s->r[31]);
     }
     dispatch_record_semantic_stop(dispatch_semantic_boundary_name(interp_result));
+    dispatch_note_pending_stop(s, dispatch_semantic_boundary_name(interp_result));
     dump_dispatch_trace();
     return (int)interp_result;
 }
@@ -2950,6 +2984,7 @@ int sr_aot_return_boundary_end(CpuState *s) {
     dispatch_record_semantic_stop_issue("aot-return-target-mismatch", 1034u);
     s->flow_kind = SR_FLOW_FATAL;
     s->flow_target = actual_target;
+    dispatch_note_pending_stop(s, "aot-return-target-mismatch");
     sr_flight_fatal(SR_FLIGHT_KIND_FATAL_DISPATCH, boundary->resume_pc - 8u,
                     actual_target, boundary->resume_pc);
     return 1;

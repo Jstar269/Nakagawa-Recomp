@@ -755,10 +755,36 @@ bool player_app_game_has_runtime(const PlayerApp *app, const GameRecord *game) {
     return player_runtime_available(status, game, player_package_root(app, game));
 }
 
+/* The same disc ID and the same image: its hash when both records have one, else its file. A
+   translation shares its retail disc's ID and is another game. */
+static bool player_game_same_image(const GameRecord *a, const GameRecord *b) {
+    if (strcmp(a->disc_id, b->disc_id) != 0) return false;
+    if (a->content_sha1[0] && b->content_sha1[0]) {
+        return strcmp(a->content_sha1, b->content_sha1) == 0;
+    }
+    return strcmp(a->iso_path, b->iso_path) == 0;
+}
+
+/* The games whose last start stopped, copied before games[] is read again. NULL for none. */
+static GameRecord *player_games_with_a_stop(const PlayerApp *app, int *count) {
+    *count = 0;
+    int stopped = 0;
+    for (int i = 0; i < app->game_count; i++) stopped += app->games[i].last_startup_stop[0] != '\0';
+    if (stopped == 0) return NULL;
+    GameRecord *kept = (GameRecord *)malloc((size_t)stopped * sizeof(*kept));
+    if (!kept) return NULL;
+    for (int i = 0; i < app->game_count; i++) {
+        if (app->games[i].last_startup_stop[0]) kept[(*count)++] = app->games[i];
+    }
+    return kept;
+}
+
 void player_app_sync_library(PlayerApp *app) {
     if (!app) return;
     player_app_runtime_package_cache_invalidate(app);
     memset(app->cover_art_state, 0, sizeof(app->cover_art_state));
+    int stopped_count = 0;
+    GameRecord *stopped = player_games_with_a_stop(app, &stopped_count);
     app->game_count = 0;
     for (int i = 0; i < app->library.count && i < MAX_LIBRARY_GAMES; i++) {
         app->games[i] = app->library.entries[i];
@@ -774,6 +800,19 @@ void player_app_sync_library(PlayerApp *app) {
         }
         if (!already_present) app->games[app->game_count++] = app->showcase_games[i];
     }
+    /* The library file never holds the reason a start stopped, and a record stored from
+       games[] may hold an old one: only the list just replaced knows it (#5913). */
+    for (int i = 0; i < app->game_count; i++) {
+        GameRecord *game = &app->games[i];
+        game->last_startup_stop[0] = '\0';
+        for (int j = 0; j < stopped_count; j++) {
+            if (!player_game_same_image(game, &stopped[j])) continue;
+            memcpy(game->last_startup_stop, stopped[j].last_startup_stop,
+                   sizeof(game->last_startup_stop));
+            break;
+        }
+    }
+    free(stopped);
     if (app->game_count <= 0) {
         app->selected_game_index = -1;
     } else {
@@ -7955,6 +7994,45 @@ bool player_app_report_url(const PlayerApp *app, int game_index, const ErrorStat
     return player_report_discussion_url(&facts, profile, user, host, out, out_size);
 }
 
+bool player_app_open_problem_report(PlayerApp *app, bool job_running, PlayerReportGame *start) {
+    memset(start, 0, sizeof(*start));
+    if (app->selected_game_index >= 0 && app->selected_game_index < app->game_count) {
+        const GameRecord *game = &app->games[app->selected_game_index];
+        snprintf(start->disc_id, sizeof(start->disc_id), "%s", game->disc_id);
+        snprintf(start->title_name, sizeof(start->title_name), "%s", game->title_name);
+    }
+    player_app_set_view(app, VIEW_PROBLEM_REPORT);
+    app->report_next_waiting = job_running &&
+        (strcmp(start->disc_id, app->report.game.disc_id) != 0 ||
+         strcmp(start->title_name, app->report.game.title_name) != 0);
+    if (app->report_next_waiting) app->report_next = *start;
+    return !job_running;
+}
+
+void player_app_begin_problem_report(PlayerApp *app, const PlayerReportGame *start, bool create) {
+    const PlayerReportGame game = *start;   /* start may be app->report.game */
+    if (!create) memset(&app->report, 0, sizeof(app->report));
+    else app->report.message[0] = '\0';
+    app->report.game = game;
+    app->report.phase = create ? PLAYER_REPORT_CREATING : PLAYER_REPORT_PREVIEWING;
+}
+
+bool player_app_finish_problem_report(PlayerApp *app, const PlayerReportState *result,
+                                      bool created, PlayerReportGame *start) {
+    const PlayerReportGame game = app->report.game;
+    app->report = *result;
+    app->report.game = game;
+    if (app->active_view != VIEW_PROBLEM_REPORT) app->report_next_waiting = false;
+    return !created && player_app_next_problem_report(app, start);
+}
+
+bool player_app_next_problem_report(PlayerApp *app, PlayerReportGame *start) {
+    if (!app->report_next_waiting) return false;
+    app->report_next_waiting = false;
+    *start = app->report_next;
+    return true;
+}
+
 const char *player_plain_reason(const char *text) {
     if (!text) return "";
     const char *p = text;
@@ -8170,16 +8248,15 @@ void player_app_set_game_stop_error(PlayerApp *app, const char *code,
         }
         app->last_error.retry = PLAYER_ERROR_RETRY_RESTART_GAME;
     }
-    /* What Report this game names: the boundary only in the alphabet the
-       boot-event parser accepts, so it can never carry a path. */
+    /* What Report this game names: the whole boundary or none of it. A code is a letter and
+       then letters, digits, '_' and '-' (as player_startup_stop_line reads it), so it can never
+       carry a path, an address or a sentence. */
     if (strcmp(code, "RUNTIME_SEMANTIC_BOUNDARY") == 0 && boundary) {
-        size_t n = 0;
-        while (boundary[n] && n + 1u < sizeof(app->last_error.stop_boundary) &&
-               ((boundary[n] >= 'a' && boundary[n] <= 'z') ||
-                (boundary[n] >= '0' && boundary[n] <= '9') || boundary[n] == '-')) {
-            n++;
-        }
-        if (boundary[n] == '\0') {
+        static const char letters[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+        size_t n = strspn(boundary, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+                                    "0123456789_-");
+        if (strspn(boundary, letters) > 0u && boundary[n] == '\0' &&
+            n < sizeof(app->last_error.stop_boundary)) {
             memcpy(app->last_error.stop_boundary, boundary, n);
             app->last_error.stop_boundary[n] = '\0';
         }
@@ -9935,7 +10012,10 @@ static bool player_read_semantic_stop(const char *path, char *boundary,
         if (!chunk_at_start) continue;
         if (!at_line_start && !feof(events)) continue;
         if (!player_semantic_stop_line(line, boundary, boundary_size, issue_number)) continue;
+        /* The first stop is the reason (#5913). Packages built before the runtime kept one
+           name per stop wrote a second line for the same stop on its way out. */
         found = true;
+        break;
     }
     fclose(events);
     return found;

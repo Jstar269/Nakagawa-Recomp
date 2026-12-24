@@ -566,11 +566,13 @@ static void register_exit(void) {
 
 void sr_flight_set_enhancements(const char *ace_line) {
     size_t n = 0;
-    /* The launch line is "off" or "v1;key=value;...": copy only those characters, so the
-     * bundle's JSON string needs no escaping. */
+    /* The launch line is "off" or "v1;key=value;...", and a fixed picture shape's value has a
+     * colon (wideshape=21:9): copy only those characters, the ones the bundle's schema allows,
+     * so its JSON string needs no escaping. */
     for (; ace_line && ace_line[n] && n + 1 < sizeof(s_flight_ace); n++) {
         char ch = ace_line[n];
-        int plain = (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == ';' || ch == '=';
+        int plain = (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == ';' || ch == '=' ||
+                    ch == ':';
         s_flight_ace[n] = plain ? ch : '?';
     }
     s_flight_ace[n] = '\0';

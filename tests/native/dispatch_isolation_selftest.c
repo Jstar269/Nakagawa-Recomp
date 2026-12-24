@@ -2703,6 +2703,18 @@ static void set_boot_event_file(const char *path) {
 #endif
 }
 
+/* The stop events in the file: the player names a run's end from them. */
+static int boot_event_file_stops(const char *path) {
+    static const char stop[] = "BOOT_EVENT phase=stop ";
+    char line[256];
+    int stops = 0;
+    FILE *events = fopen(path, "rb");
+    if (!events) return 0;
+    while (fgets(line, sizeof line, events)) stops += strncmp(line, stop, sizeof stop - 1u) == 0;
+    fclose(events);
+    return stops;
+}
+
 static void test_null_code_pointer_is_not_the_offset0_function(const char *self_path) {
     sr_mem_init();
     sr_exec_span_reset();
@@ -2921,7 +2933,9 @@ static void test_null_code_pointer_is_not_the_offset0_function(const char *self_
 /* The outer caller's site: jal HOSTRET_INTERP_RET ; nop. Only the recursive check runs it. */
 #define HOSTRET_OUTER_CALL_PC (HOSTRET_EXEC_START + 0x50u)
 #define HOSTRET_OUTER_RESUME (HOSTRET_OUTER_CALL_PC + 8u)   /* addiu v1, v1, 0x100 ; jr t1 ; nop */
-#define HOSTRET_EXEC_END     (HOSTRET_EXEC_START + 0x68u)
+/* #5913: an interpreted caller of the stray body: jal HOSTRET_STRAY_ENTRY ; nop. */
+#define HOSTRET_STRAY_CALL_PC (HOSTRET_EXEC_START + 0x70u)
+#define HOSTRET_EXEC_END     (HOSTRET_EXEC_START + 0x80u)
 
 static void hostret_aot_body(CpuState *s) {
     s->r[2] = 0x11u;
@@ -3017,6 +3031,8 @@ static void hostret_setup(void) {
     MEM_W32(HOSTRET_OUTER_RESUME, 0x24630100u);
     MEM_W32(HOSTRET_OUTER_RESUME + 4u, 0x01200008u);
     MEM_W32(HOSTRET_OUTER_RESUME + 8u, 0x00000000u);
+    MEM_W32(HOSTRET_STRAY_CALL_PC, 0x0c000000u | ((HOSTRET_STRAY_ENTRY >> 2) & 0x03ffffffu));
+    MEM_W32(HOSTRET_STRAY_CALL_PC + 4u, 0x00000000u);
     CHECK(sr_exec_span_register(HOSTRET_EXEC_START, HOSTRET_EXEC_END),
           "host-return executable span registration failed");
 }
@@ -3067,6 +3083,37 @@ static void test_host_entries_return_through_the_host_return_address(const char 
           "a host-entered body that returned past the host was accepted (result=%d flow=%u)",
           result, s.flow_kind);
     sr_cpu_clear_flow(&s);
+
+    /* #5913: the same bad return under an interpreted caller is one stop with one name. The
+     * interpreter hands the fatal flow on, and its dispatch recorded that as a second stop,
+     * invalid-control-flow, which was the name left at the end. */
+    remove(event_path);
+    set_boot_event_file(event_path);
+    s = hostret_state();
+    result = dispatch_try(&s, HOSTRET_STRAY_CALL_PC);
+    CHECK(result == SR_GUEST_INTERP_FLOW_FATAL && s.flow_kind == SR_FLOW_FATAL &&
+              s.flow_target == PROBE_RA && sr_aot_return_boundary_top == NULL,
+          "a bad return under an interpreted caller did not stop (result=%d flow=%u target=0x%08x)",
+          result, s.flow_kind, s.flow_target);
+    CHECK(boot_event_file_stops(event_path) == 1 &&
+              boot_event_file_names(event_path, "boundary=aot-return-target-mismatch issue=1034"),
+          "one bad return recorded %d stops", boot_event_file_stops(event_path));
+    /* Two separate stops are both seen, the second one with the same target too. */
+    sr_cpu_clear_flow(&s);
+    s = hostret_state();
+    result = dispatch_try(&s, HOSTRET_STRAY_CALL_PC);
+    CHECK(result < 0 && boot_event_file_stops(event_path) == 2,
+          "a second, separate bad return left %d stops", boot_event_file_stops(event_path));
+    sr_cpu_clear_flow(&s);
+    /* And a stop of another kind after a named one keeps its own name. */
+    s = hostret_state();
+    result = dispatch_try(&s, HOSTRET_EXEC_END + 0x100u);
+    set_boot_event_file("");
+    CHECK(result == SR_GUEST_INTERP_NOT_EXECUTABLE && boot_event_file_stops(event_path) == 3 &&
+              boot_event_file_names(event_path, "boundary=target-not-executable issue=308"),
+          "a later stop was not recorded under its own name (result=%d stops=%d)", result,
+          boot_event_file_stops(event_path));
+    remove(event_path);
 
     /* Interpreted body (an AOT gap at the entry): the same return, at the call boundary. */
     s = hostret_state();

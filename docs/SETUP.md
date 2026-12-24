@@ -2674,7 +2674,9 @@ credentials in free text, and game-derived details can remain. Keep the ZIP and 
 relevant lines after reviewing them and removing private details.
 
 In the launcher, **Settings > Problem report** previews the entries and their sizes, with a count for entries
-that do not fit on the card. **Create the report** writes the ZIP; **Open folder** opens its containing folder. The launcher runs the command above with the
+that do not fit on the card. The page names the game the report is about. Opened for another game while a report
+runs, it lets that one finish: a file list then gives way to the new game's, and a written ZIP stays on the page with
+**Start next report** beside it. **Create the report** writes the ZIP; **Open folder** opens its containing folder. The launcher runs the command above with the
 Python of its build tools: the release ZIP's own, or the one the player downloaded. A copy from the release ZIP uses no
 other Python, even one on `PATH`; a player built from source also tries `PYTHON` and `PATH`. With none it shows the
 command to run yourself instead of failing quietly. Creating

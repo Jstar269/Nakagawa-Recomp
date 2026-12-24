@@ -416,6 +416,16 @@ static void settings_main(NkUi *ui, const PlayerUiSettingsModel *model, float wi
     nk_ui_end_container(ui);
 }
 
+/* "Game: <name>" or "Next: <name>" on one line. */
+static void settings_report_game_line(NkUi *ui, NkUiId id, const char *format, const char *game,
+                                      uint32_t rgba, float inner) {
+    char line[192];
+    NkUiTextStyle text = nk_ui_type(NK_UI_TYPE_BODY_S, rgba);
+    if (!game || !game[0]) return;
+    (void)snprintf(line, sizeof(line), format, game);
+    nk_ui_text(ui, id, nk_ui_text_clamp(ui, line, &text, inner, 1), &text);
+}
+
 /* Settings > Problem report (#1849): what the bundle would hold, then one click to write
    it on this PC. Nothing is uploaded; the page says the issue tracker is public. */
 static void settings_problem_report(NkUi *ui, const PlayerUiSettingsModel *model, float inner,
@@ -452,7 +462,11 @@ static void settings_problem_report(NkUi *ui, const PlayerUiSettingsModel *model
             lead = NK_UI_STR(SETTINGS_REPORT_LEAD);
             break;
     }
+    settings_report_game_line(ui, SET_ID_TEXT + 0x303u, NK_UI_STR(SETTINGS_REPORT_GAME_FORMAT),
+                              model->report_game, theme->paper, inner);
     nk_ui_text_role(ui, FLOW_ID_LEAD, lead, NK_UI_TYPE_BODY_S, lead_rgba);
+    settings_report_game_line(ui, SET_ID_TEXT + 0x304u, NK_UI_STR(SETTINGS_REPORT_NEXT_FORMAT),
+                              model->report_next_game, theme->muted, inner);
     if (scr_wizard_box_begin(ui, 0u)) {
         NkUiTextStyle text = nk_ui_type(NK_UI_TYPE_CAPTION, theme->muted);
         if (step == PLAYER_UI_REPORT_NO_PYTHON) {
@@ -521,6 +535,10 @@ static void settings_problem_report(NkUi *ui, const PlayerUiSettingsModel *model
             if (step == PLAYER_UI_REPORT_DONE &&
                 nk_ui_button(ui, PLAYER_UI_ID_REPORT_FOLDER, NK_UI_STR(SETTINGS_OPEN_FOLDER), NK_UI_BUTTON_PRIMARY)) {
                 *result = settings_op(PLAYER_UI_SETTINGS_OPEN_REPORT_FOLDER);
+            }
+            if (!busy && model->report_next_game &&
+                nk_ui_button(ui, PLAYER_UI_ID_REPORT_NEXT, NK_UI_STR(SETTINGS_REPORT_NEXT), 0u)) {
+                *result = settings_op(PLAYER_UI_SETTINGS_NEXT_REPORT);
             }
             if (nk_ui_button(ui, PLAYER_UI_ID_SETTINGS_BACK, NK_UI_STR(SETTINGS_BACK),
                              busy || step == PLAYER_UI_REPORT_NO_PYTHON ? NK_UI_BUTTON_PRIMARY : 0u)) {

@@ -672,8 +672,15 @@ typedef enum {
 #define PLAYER_REPORT_MAX_FILES 24
 #define PLAYER_REPORT_FILE_NAME 72
 
+/* The game a problem report is about: empty strings for a report about no game. */
+typedef struct {
+    char disc_id[NK_MAX_DISC_ID_LEN];
+    char title_name[NK_MAX_TITLE_LEN];
+} PlayerReportGame;
+
 typedef struct {
     PlayerReportPhase phase;
+    PlayerReportGame game;      /* the page names it, and Create writes its report */
     char path[NK_MAX_PATH];     /* the written ZIP */
     char message[480];          /* why it failed */
     char command[160];          /* what to run by hand */
@@ -859,7 +866,8 @@ typedef struct {
     /* Copy details has put this card's report on the clipboard. */
     bool details_copied;
     /* A game that ended on its own (player_app_set_game_stop_error): the named
-       stop boundary, [a-z0-9-] only, "" for none, and the child's exit code.
+       stop boundary, a letter and then [A-Za-z0-9_-] only, "" for none, and the
+       child's exit code.
        Report this game names them; they never hold a path. */
     char stop_boundary[96];
     int stop_exit_code;
@@ -1352,6 +1360,9 @@ struct PlayerApp {
     char news_error[128];
     struct PlayerNewsJob *news_job;
     PlayerReportState report;
+    /* The game whose page was opened while another game's report ran (#5913). */
+    PlayerReportGame report_next;
+    bool report_next_waiting;
     /* Live RetroAchievements status; credentials and the rc_client stay in PlayerRun, never in
        settings.json or PlayerApp's persisted state. */
     bool achievements_store_available;
@@ -2354,7 +2365,20 @@ void player_app_set_game_stop_error(PlayerApp *app, const char *code,
                                     int exit_code, uint64_t elapsed_ms,
                                     const char *disc_id, const char *log_file_path);
 void player_app_populate_sample_games(PlayerApp *app);
+/* Reads the library into games[]. A game keeps last_startup_stop, which only games[]
+   holds, as long as its image is the same. */
 void player_app_sync_library(PlayerApp *app);
+/* Settings > Problem report (#5913). One report runs at a time, and the caller runs it.
+   Open shows the page for the selected game. It is true when that game's file list is to be
+   started now; a job of the same game goes on, and one of another game makes this game next.
+   Begin marks start's job as running. Finish takes a job's result and is true when the next
+   game's list is to be started: a list gives way to it, while a written report stays on the
+   page and the next game is offered (player_app_next_problem_report takes the offer). */
+bool player_app_open_problem_report(PlayerApp *app, bool job_running, PlayerReportGame *start);
+void player_app_begin_problem_report(PlayerApp *app, const PlayerReportGame *start, bool create);
+bool player_app_finish_problem_report(PlayerApp *app, const PlayerReportState *result,
+                                      bool created, PlayerReportGame *start);
+bool player_app_next_problem_report(PlayerApp *app, PlayerReportGame *start);
 bool player_app_discover_showcase(PlayerApp *app, const char *executable_directory);
 
 /* True when a disc directory entry name is safe to write under the private

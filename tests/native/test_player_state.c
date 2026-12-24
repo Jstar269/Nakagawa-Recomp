@@ -3136,6 +3136,38 @@ static void test_report_this_game(void) {
         assert(strstr(url, "player_state_report_link") == NULL);
         assert(player_app_report_url(app, 0, &app->last_error, "v0.0.2-dev", url, sizeof(url)));
         assert(strstr(url, "player_state_report_link") == NULL && strstr(url, "%5C") == NULL);
+        /* #5913: the reason reaches the link however the runtime spells it. */
+        const ErrorState card = app->last_error;
+        static const char *const codes[] = {
+            "PGD_SETUP_UNAVAILABLE", "VRAM_DEPTH_BIT6_UNRESOLVED", "aot-return-target-mismatch"
+        };
+        for (size_t c = 0; c < sizeof(codes) / sizeof(codes[0]); ++c) {
+            char stopped[128];
+            snprintf(stopped, sizeof(stopped), "stopped at %s", codes[c]);
+            player_app_set_game_stop_error(app, "RUNTIME_SEMANTIC_BOUNDARY", codes[c], 0u, 9,
+                                           9000u, "TEST00042", run_log);
+            assert(player_app_report_url(app, 0, &app->last_error, "v0.0.2-dev", url, sizeof(url)));
+            assert(report_query_value(url, "title", value, sizeof(value)));
+            assert(strstr(value, stopped) != NULL);
+        }
+        /* A path, a name, an address or a text without an end is no code: none of it is taken. */
+        char endless[200];
+        memset(endless, 'A', sizeof(endless) - 1u);
+        endless[sizeof(endless) - 1u] = '\0';
+        const char *const refused[] = {
+            RP_HOME RP_SEP "PGD_SETUP", "PGD_SETUP_UNAVAILABLE at " RP_HOME, "PGD_SETUP/x",
+            "C:", "Synthetic Example", "someone@example.invalid", "192.0.2.7", "0x08801234",
+            "08801234", "_PGD", "PGD_SETUP\n", "PGD\xC3\x89", "", endless
+        };
+        for (size_t c = 0; c < sizeof(refused) / sizeof(refused[0]); ++c) {
+            player_app_set_game_stop_error(app, "RUNTIME_SEMANTIC_BOUNDARY", refused[c], 0u, 9,
+                                           9000u, "TEST00042", run_log);
+            assert(app->last_error.stop_boundary[0] == '\0');
+            assert(player_app_report_url(app, 0, &app->last_error, "v0.0.2-dev", url, sizeof(url)));
+            assert(report_query_value(url, "title", value, sizeof(value)));
+            assert(strcmp(value, "Report Fixture (TEST00042): RUNTIME_SEMANTIC_BOUNDARY") == 0);
+        }
+        app->last_error = card;
         /* A user name that is also part of the game's own title is still redacted. */
         PlayerReportFacts named = from_card;
         named.title_name = "Synthetic Example Tennis";
@@ -27578,6 +27610,132 @@ static void test_pending_play_follows_its_image(void) {
     free(app);
 }
 
+/* #5913: a sync of the library kept nothing of why a game's last start stopped, so its page looked
+   ready again as soon as a disc check ended. The reason stays with its own image: a translation
+   that shares the disc ID never takes it, and another image in the same file's place starts clean. */
+static void test_last_stop_survives_a_library_sync(void) {
+    PlayerApp *app = steam_test_app();
+    strcpy(app->games[1].iso_path, "retail.iso");
+    strcpy(app->games[2].iso_path, "translation.iso");
+    assert(strcmp(app->games[1].disc_id, app->games[2].disc_id) == 0);
+    strcpy(app->games[1].last_startup_stop, "PGD_SETUP_UNAVAILABLE");
+    /* The two records change places, and the first is a copy made before its stop. */
+    app->library.entries[0] = app->games[2];
+    app->library.entries[1] = app->games[1];
+    app->library.entries[1].last_startup_stop[0] = '\0';
+    app->library.count = 2;
+    player_app_sync_library(app);
+    assert(app->games[0].last_startup_stop[0] == '\0');
+    assert(strcmp(app->games[1].last_startup_stop, "PGD_SETUP_UNAVAILABLE") == 0);
+
+    /* The disc check fills in the hash of a file that had none. */
+    app->games[1].content_sha1[0] = '\0';
+    player_app_sync_library(app);
+    assert(app->games[1].content_sha1[0] != '\0');
+    assert(strcmp(app->games[1].last_startup_stop, "PGD_SETUP_UNAVAILABLE") == 0);
+    /* The same image from another folder is still that game. */
+    strcpy(app->library.entries[1].iso_path, "moved.iso");
+    player_app_sync_library(app);
+    assert(strcmp(app->games[1].last_startup_stop, "PGD_SETUP_UNAVAILABLE") == 0);
+
+    /* A new start cleared the reason: an old copy in the library does not bring it back. */
+    strcpy(app->library.entries[1].last_startup_stop, "PGD_SETUP_UNAVAILABLE");
+    app->games[1].last_startup_stop[0] = '\0';
+    player_app_sync_library(app);
+    assert(app->games[1].last_startup_stop[0] == '\0');
+
+    /* Another image under the same name is another game. */
+    strcpy(app->games[1].last_startup_stop, "PGD_SETUP_UNAVAILABLE");
+    memset(app->library.entries[1].content_sha1, 'e', 40u);
+    player_app_sync_library(app);
+    assert(app->games[1].last_startup_stop[0] == '\0');
+    free(app);
+    printf("[PLAYER_STATE_TEST] a game's last stop survives a library sync, for its own image PASS\n");
+}
+
+/* #5913: the Problem report page belongs to one game and names it. Opened for another game while a
+   job runs, it neither shows the first game's report as the new one's nor drops the job. */
+static void test_problem_report_page_belongs_to_its_game(void) {
+    PlayerApp *app = steam_test_app();
+    PlayerReportGame start;
+    PlayerReportState result;
+    strcpy(app->games[0].title_name, "Synthetic Game A");
+    strcpy(app->games[1].title_name, "Synthetic Game B");
+
+    /* A's page starts A's listing. */
+    app->selected_game_index = 0;
+    assert(player_app_open_problem_report(app, false, &start));
+    assert(app->active_view == VIEW_PROBLEM_REPORT);
+    assert(strcmp(start.title_name, "Synthetic Game A") == 0 &&
+           strcmp(start.disc_id, app->games[0].disc_id) == 0);
+    player_app_begin_problem_report(app, &start, false);
+    assert(app->report.phase == PLAYER_REPORT_PREVIEWING);
+    assert(strcmp(app->report.game.title_name, "Synthetic Game A") == 0);
+
+    /* B's page while A's listing runs: the job goes on under A's name, and B is next. */
+    app->selected_game_index = 1;
+    assert(!player_app_open_problem_report(app, true, &start));
+    assert(app->report.phase == PLAYER_REPORT_PREVIEWING);
+    assert(strcmp(app->report.game.title_name, "Synthetic Game A") == 0);
+    assert(app->report_next_waiting &&
+           strcmp(app->report_next.title_name, "Synthetic Game B") == 0);
+    /* Back on A's page nothing waits; B's page again makes B next. */
+    app->selected_game_index = 0;
+    assert(!player_app_open_problem_report(app, true, &start) && !app->report_next_waiting);
+    app->selected_game_index = 1;
+    assert(!player_app_open_problem_report(app, true, &start) && app->report_next_waiting);
+    /* A's listing ends: B's starts at once, whatever is selected by then. */
+    memset(&result, 0, sizeof(result));
+    result.phase = PLAYER_REPORT_PREVIEWED;
+    result.file_count = 1;
+    app->selected_game_index = 2;
+    assert(player_app_finish_problem_report(app, &result, false, &start));
+    assert(strcmp(start.title_name, "Synthetic Game B") == 0 && !app->report_next_waiting);
+    player_app_begin_problem_report(app, &start, false);
+    assert(strcmp(app->report.game.title_name, "Synthetic Game B") == 0 &&
+           app->report.file_count == 0);
+
+    /* The ZIP is written for the game the page names. */
+    assert(!player_app_finish_problem_report(app, &result, false, &start));
+    assert(app->report.phase == PLAYER_REPORT_PREVIEWED &&
+           strcmp(app->report.game.title_name, "Synthetic Game B") == 0);
+    start = app->report.game;
+    player_app_begin_problem_report(app, &start, true);
+    assert(app->report.phase == PLAYER_REPORT_CREATING && app->report.file_count == 1);
+
+    /* A ZIP that was asked for ends with a word: its result stays, and the next game is offered. */
+    app->selected_game_index = 0;
+    assert(!player_app_open_problem_report(app, true, &start));
+    result.phase = PLAYER_REPORT_DONE;
+    strcpy(result.path, "report.zip");
+    assert(!player_app_finish_problem_report(app, &result, true, &start));
+    assert(app->report.phase == PLAYER_REPORT_DONE && strcmp(app->report.path, "report.zip") == 0);
+    assert(strcmp(app->report.game.title_name, "Synthetic Game B") == 0);
+    assert(app->report_next_waiting &&
+           strcmp(app->report_next.title_name, "Synthetic Game A") == 0);
+    /* The offer is taken: the page starts for the game it named, not for the selection. */
+    app->selected_game_index = 2;
+    assert(player_app_next_problem_report(app, &start));
+    assert(strcmp(start.title_name, "Synthetic Game A") == 0 && !app->report_next_waiting);
+    assert(!player_app_next_problem_report(app, &start));
+
+    /* A page that was left starts nothing. */
+    player_app_begin_problem_report(app, &start, false);
+    app->selected_game_index = 1;
+    assert(!player_app_open_problem_report(app, true, &start));
+    player_app_set_view(app, VIEW_SETTINGS);
+    result.phase = PLAYER_REPORT_PREVIEWED;
+    assert(!player_app_finish_problem_report(app, &result, false, &start));
+    assert(!app->report_next_waiting);
+    /* With no game at all the report is a general one and names none. */
+    app->selected_game_index = -1;
+    assert(player_app_open_problem_report(app, false, &start) && start.disc_id[0] == '\0' &&
+           start.title_name[0] == '\0');
+    free(app);
+    printf("[PLAYER_STATE_TEST] the problem report page names its game, and a running report is "
+           "never dropped PASS\n");
+}
+
 static void test_launch_title_names_one_game(void) {
     PlayerApp *app = steam_test_app();
     char value[PLAYER_LAUNCH_TITLE_VALUE_MAX];
@@ -33359,6 +33517,8 @@ int main(int argc, char **argv) {
     test_automatic_launch_save_backups(self_executable);
     test_automatic_launch_save_backups_shared_stick(self_executable);
     test_pending_play_follows_its_image();
+    test_last_stop_survives_a_library_sync();
+    test_problem_report_page_belongs_to_its_game();
     test_launch_title_names_one_game();
     test_android_export_follows_its_host_and_image();
     test_add_to_steam_outcomes();
@@ -40885,9 +41045,13 @@ int main(int argc, char **argv) {
             {NK4442_STOP "unsupported-import-scenetinetinit issue=4323",
              "unsupported-import-scenetinetinit", 4323u, 4323u},
             {NK4442_STOP "synthetic-new-boundary issue=9001", "synthetic-new-boundary", 0u, 9001u},
+            /* The first stop is the reason (#5913); the report lists the later one too. */
             {NK4442_STOP "synthetic-new-boundary issue=9001|"
              NK4442_STOP "unsupported-import-scenetadhocinit issue=308",
-             "unsupported-import-scenetadhocinit", 1139u, 1139u},
+             "synthetic-new-boundary", 0u, 9001u},
+            {NK4442_STOP "aot-return-target-mismatch issue=1034|"
+             NK4442_STOP "invalid-control-flow issue=308",
+             "aot-return-target-mismatch", 0u, 1034u},
         };
 #undef NK4442_STOP
         set_environment_value("NK_REPEAT_LAUNCH_STOP_REASON", "stop-events");

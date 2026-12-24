@@ -415,7 +415,8 @@ typedef enum { FLOW_NONE = 0, FLOW_BUILD, FLOW_BUILT, FLOW_BUILD_PARTS, FLOW_CON
                FLOW_SETTINGS_UPDATE_DISTRUSTED, FLOW_SETTINGS_UPDATE_AGAIN,
                FLOW_SETTINGS_ACCESSIBILITY, FLOW_SETTINGS_ACE, FLOW_SETTINGS_ACE_OFF,
                FLOW_SETTINGS_ACE_TITLE,
-               FLOW_SETTINGS_REPORT, FLOW_SETTINGS_REPORT_NO_PYTHON, FLOW_SETTINGS_REFRESH,
+               FLOW_SETTINGS_REPORT, FLOW_SETTINGS_REPORT_NEXT, FLOW_SETTINGS_REPORT_NO_PYTHON,
+               FLOW_SETTINGS_REFRESH,
                FLOW_SETTINGS_PRESET,
                FLOW_CONTROLLER,
                FLOW_CONTROLLER_GAME, FLOW_CONTROLLER_KEYS,
@@ -706,7 +707,8 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
         : which == FLOW_SETTINGS_ACE || which == FLOW_SETTINGS_ACE_OFF ||
                 which == FLOW_SETTINGS_ACE_TITLE
             ? PLAYER_UI_SETTINGS_PAGE_ACE
-        : which == FLOW_SETTINGS_REPORT || which == FLOW_SETTINGS_REPORT_NO_PYTHON
+        : which == FLOW_SETTINGS_REPORT || which == FLOW_SETTINGS_REPORT_NEXT ||
+                which == FLOW_SETTINGS_REPORT_NO_PYTHON
             ? PLAYER_UI_SETTINGS_PAGE_PROBLEM_REPORT
         : which == FLOW_SETTINGS_UPDATES || which == FLOW_SETTINGS_UPDATE_FAILED ||
           which == FLOW_SETTINGS_UPDATE_NO_KEY || which == FLOW_SETTINGS_UPDATE_REFUSED ||
@@ -955,9 +957,20 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
     if (which == FLOW_SETTINGS_REPORT) {
         /* The listing the preview found, before the click that writes the ZIP. */
         settings.report_step = PLAYER_UI_REPORT_PREVIEWED;
+        settings.report_game = "Synthetic Game A";
         settings.report_lines[settings.report_line_count++] = "about.txt  (1 KB)";
         settings.report_lines[settings.report_line_count++] = "logs/developer-log.txt  (4 KB)";
         settings.report_lines[settings.report_line_count++] = "nk_doctor.txt  (2 KB)";
+    }
+    if (which == FLOW_SETTINGS_REPORT_NEXT) {
+        /* One game's ZIP is written, and another game's report waited for it (#5913). */
+        settings.report_step = PLAYER_UI_REPORT_DONE;
+        settings.report_game = "Synthetic Game A";
+        settings.report_next_game = "Synthetic Game B";
+        settings.report_path = "~/reports/report.zip";
+        for (size_t i = 0u; i < 16u; ++i)
+            settings.report_lines[settings.report_line_count++] = "logs/developer-log.txt  (4 KB)";
+        settings.report_file_total = 24u;
     }
     if (which == FLOW_SETTINGS_REPORT_NO_PYTHON) {
         settings.report_step = PLAYER_UI_REPORT_NO_PYTHON;
@@ -5233,6 +5246,8 @@ static void test_settings_pages(void) {
          PLAYER_UI_SETTINGS_OPEN_PROBLEM_REPORT, "Problem report opens its page"},
         {FLOW_SETTINGS_REPORT, PLAYER_UI_ID_REPORT_CREATE, PLAYER_UI_SETTINGS_CREATE_REPORT,
          "Create the report writes the ZIP, only when pressed"},
+        {FLOW_SETTINGS_REPORT_NEXT, PLAYER_UI_ID_REPORT_NEXT, PLAYER_UI_SETTINGS_NEXT_REPORT,
+         "a report that waited for another game's is offered once that one is written"},
         {FLOW_SETTINGS, PLAYER_UI_ID_SETTINGS_ONLINE, PLAYER_UI_SETTINGS_OPEN_ONLINE,
          "Online and developer opens its page"},
         {FLOW_SETTINGS, PLAYER_UI_ID_SETTINGS_NOTICES, PLAYER_UI_SETTINGS_OPEN_NOTICES,
@@ -5327,7 +5342,8 @@ static void test_settings_pages(void) {
                                      FLOW_SETTINGS_UPDATE_DISTRUSTED, FLOW_SETTINGS_UPDATE_AGAIN,
                                      FLOW_SETTINGS_ACCESSIBILITY, FLOW_SETTINGS_ACE,
                                      FLOW_SETTINGS_ACE_OFF, FLOW_SETTINGS_ACE_TITLE,
-                                     FLOW_SETTINGS_REPORT, FLOW_SETTINGS_REPORT_NO_PYTHON};
+                                     FLOW_SETTINGS_REPORT, FLOW_SETTINGS_REPORT_NEXT,
+                                     FLOW_SETTINGS_REPORT_NO_PYTHON};
     for (size_t i = 0u; i < sizeof(cases) / sizeof(cases[0]); ++i) {
         CHECK(settings_op_is(activate_flow_button(cases[i].id, cases[i].which), cases[i].op),
               cases[i].what);
@@ -5452,6 +5468,14 @@ static void test_settings_pages(void) {
               strstr(dump, "nk_doctor.txt  (2 KB)") != NULL &&
               strstr(dump, "\"CREATE THE REPORT\"") != NULL,
           "Problem report lists every file with its size");
+    CHECK(flow_case_fits(FLOW_SETTINGS_REPORT, 960, 540, dump, sizeof(dump)) &&
+              strstr(dump, "\"Game: Synthetic Game A\"") != NULL &&
+              strstr(dump, "Next: ") == NULL && strstr(dump, "Start next report") == NULL,
+          "the problem report page names its game, and nothing waits for it (#5913)");
+    CHECK(flow_case_fits(FLOW_SETTINGS_REPORT_NEXT, 960, 540, dump, sizeof(dump)) &&
+              strstr(dump, "\"Game: Synthetic Game A\"") != NULL &&
+              strstr(dump, "\"Next: Synthetic Game B\"") != NULL,
+          "a full written report still fits with its game and the next one named (#5913)");
     CHECK(flow_case_fits(FLOW_SETTINGS_REPORT_NO_PYTHON, 960, 540, dump, sizeof(dump)) &&
               strstr(dump, "python tools/nk_cli.py report --title TEST00001") != NULL &&
               strstr(dump, "\"CREATE THE REPORT\"") == NULL,

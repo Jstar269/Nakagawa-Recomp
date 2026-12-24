@@ -2865,11 +2865,10 @@ typedef struct {
     char logs_dir[NK_MAX_PATH];
     char config_dir[NK_MAX_PATH];
     char output_path[NK_MAX_PATH];
-    char title_id[64];
-    char title_name[128];
+    PlayerReportGame game;
     /* The name travels as one "--title-name=<name>" argument: argparse would read a
        separate value that starts with '-' (a homebrew title) as an option. */
-    char title_name_arg[sizeof("--title-name=") + 128];
+    char title_name_arg[sizeof("--title-name=") + NK_MAX_TITLE_LEN];
     PlayerReportState result;
 } PlayerReportJob;
 
@@ -2971,7 +2970,7 @@ static int SDLCALL player_report_thread_main(void *userdata) {
     NkProcessHandle process;
     int exit_code;
     memset(&process, 0, sizeof(process));
-    player_report_command(job->title_id, out->command, sizeof(out->command));
+    player_report_command(job->game.disc_id, out->command, sizeof(out->command));
     if (!package_builder_find_python_in_root(job->install_root, job->data_root, python_path,
                                              sizeof(python_path))) {
         out->phase = PLAYER_REPORT_NO_PYTHON;
@@ -2995,12 +2994,12 @@ static int SDLCALL player_report_thread_main(void *userdata) {
         argv[argc++] = "--build-commit";
         argv[argc++] = NK_PLAYER_BUILD_COMMIT;
     }
-    if (job->title_id[0] != '\0') {
+    if (job->game.disc_id[0] != '\0') {
         argv[argc++] = "--title";
-        argv[argc++] = job->title_id;
-        if (job->title_name[0] != '\0') {
+        argv[argc++] = job->game.disc_id;
+        if (job->game.title_name[0] != '\0') {
             (void)snprintf(job->title_name_arg, sizeof(job->title_name_arg), "--title-name=%s",
-                           job->title_name);
+                           job->game.title_name);
             argv[argc++] = job->title_name_arg;
         }
     }
@@ -3041,7 +3040,7 @@ finished:
     return 0;
 }
 
-static void player_report_start(PlayerApp *app, bool create) {
+static void player_report_start(PlayerApp *app, const PlayerReportGame *game, bool create) {
     PlayerReportJob *job;
     if (s_report_job != NULL) return;   /* one at a time */
     job = (PlayerReportJob *)calloc(1, sizeof(*job));
@@ -3062,16 +3061,13 @@ static void player_report_start(PlayerApp *app, bool create) {
     if (!nk_platform_get_path(NK_PATH_CONFIG, job->config_dir, sizeof(job->config_dir))) {
         job->config_dir[0] = '\0';
     }
-    if (app->selected_game_index >= 0 && app->selected_game_index < app->game_count) {
-        const GameRecord *game = &app->games[app->selected_game_index];
-        snprintf(job->title_id, sizeof(job->title_id), "%s", game->disc_id);
-        snprintf(job->title_name, sizeof(job->title_name), "%s", game->title_name);
-    }
+    job->game = *game;
     if (job->data_root[0] == '\0' || job->logs_dir[0] == '\0' || job->config_dir[0] == '\0' ||
         snprintf(job->output_path, sizeof(job->output_path), "%s%creport-output.json",
                  job->data_root, nk_platform_path_separator()) >= (int)sizeof(job->output_path)) {
         memset(&app->report, 0, sizeof(app->report));
-        player_report_command(job->title_id, app->report.command, sizeof(app->report.command));
+        app->report.game = job->game;
+        player_report_command(job->game.disc_id, app->report.command, sizeof(app->report.command));
         app->report.phase = PLAYER_REPORT_FAILED;
         snprintf(app->report.message, sizeof(app->report.message),
                  "Nakagawa's folders are not available. Run this in a terminal: %s",
@@ -3083,7 +3079,8 @@ static void player_report_start(PlayerApp *app, bool create) {
         ? NULL : SDL_CreateThread(player_report_thread_main, "nakagawa-report", job);
     if (!job->thread) {
         memset(&app->report, 0, sizeof(app->report));
-        player_report_command(job->title_id, app->report.command, sizeof(app->report.command));
+        app->report.game = job->game;
+        player_report_command(job->game.disc_id, app->report.command, sizeof(app->report.command));
         app->report.phase = PLAYER_REPORT_FAILED;
         snprintf(app->report.message, sizeof(app->report.message),
                  "The report could not be started. Run this in a terminal: %s",
@@ -3092,10 +3089,8 @@ static void player_report_start(PlayerApp *app, bool create) {
         return;
     }
     s_report_job = job;
-    if (!create) memset(&app->report, 0, sizeof(app->report));
-    else app->report.message[0] = '\0';
-    app->report.phase = create ? PLAYER_REPORT_CREATING : PLAYER_REPORT_PREVIEWING;
-    player_report_command(job->title_id, app->report.command, sizeof(app->report.command));
+    player_app_begin_problem_report(app, &job->game, create);
+    player_report_command(job->game.disc_id, app->report.command, sizeof(app->report.command));
     player_dev_log_add(app, "report", "problem report %s started", create ? "create" : "preview");
 }
 
@@ -3104,10 +3099,12 @@ static void player_report_poll(PlayerApp *app) {
     if (!job || !SDL_GetAtomicInt(&job->done)) return;
     SDL_WaitThread(job->thread, NULL);
     s_report_job = NULL;
-    app->report = job->result;
+    PlayerReportGame next;
+    const bool start_next = player_app_finish_problem_report(app, &job->result, job->create, &next);
     player_dev_log_add(app, "report", "problem report finished (state %d, %d files)",
                        (int)app->report.phase, app->report.file_count);
     free(job);
+    if (start_next) player_report_start(app, &next, false);
 }
 
 static void player_report_shutdown(void) {
@@ -3130,14 +3127,24 @@ static void player_ui_settings_apply(PlayerApp *app, PlayerUiSettingsOp op, size
             app->update.from_start = false;
             player_update_start(app, PLAYER_UPDATE_JOB_CHECK);
             break;
-        case PLAYER_UI_SETTINGS_OPEN_PROBLEM_REPORT:
-            player_app_set_view(app, VIEW_PROBLEM_REPORT);
-            if (s_report_job == NULL) player_report_start(app, false);
+        case PLAYER_UI_SETTINGS_OPEN_PROBLEM_REPORT: {
+            PlayerReportGame game;
+            if (player_app_open_problem_report(app, s_report_job != NULL, &game)) {
+                player_report_start(app, &game, false);
+            }
             break;
+        }
+        case PLAYER_UI_SETTINGS_NEXT_REPORT: {
+            PlayerReportGame game;
+            if (s_report_job == NULL && player_app_next_problem_report(app, &game)) {
+                player_report_start(app, &game, false);
+            }
+            break;
+        }
         case PLAYER_UI_SETTINGS_CREATE_REPORT:
             if (app->report.phase != PLAYER_REPORT_PREVIEWING &&
                 app->report.phase != PLAYER_REPORT_CREATING) {
-                player_report_start(app, true);
+                player_report_start(app, &app->report.game, true);
             }
             break;
         case PLAYER_UI_SETTINGS_OPEN_REPORT_FOLDER: {
@@ -8953,8 +8960,10 @@ static void player_apply_test_view(PlayerApp *app, const char *test_view) {
         } else if (strcmp(test_view, "build-cache") == 0) {
             player_app_set_view(app, VIEW_BUILD_CACHE);
         } else if (strcmp(test_view, "problem-report") == 0) {
-            player_app_set_view(app, VIEW_PROBLEM_REPORT);
-            player_report_start(app, false);
+            PlayerReportGame game;
+            if (player_app_open_problem_report(app, false, &game)) {
+                player_report_start(app, &game, false);
+            }
         } else if (strcmp(test_view, "updates") == 0) {
             player_app_set_view(app, VIEW_UPDATES);
         } else if (strcmp(test_view, "factory-reset") == 0) {
