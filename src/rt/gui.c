@@ -4236,7 +4236,7 @@ static int gui_running_window_hidden(void) { return sdl3vk_window_minimized(); }
 static void gui_running_claim(int on) {
     if (!on) {
         /* What was pressed in the menu goes to the menu, up to the moment it closes. */
-        if (!sdl3vk_poll()) gui_quit_request();
+        gui_pump();
         sdl3vk_set_input_claim(NULL, NULL);
         return;
     }

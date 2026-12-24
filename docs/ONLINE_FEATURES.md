@@ -463,6 +463,19 @@ default 10000).
   shorter loads do nothing. Playing alone is as before, with Online play turned on too, and picture settings
   (resolution, widescreen, textures, smooth motion, VSync) are not affected. The check runs on the player's own
   device, so a person who changes the program can still cheat, and players on other programs are not checked.
+- **The menu in a room** ([#5853](https://github.com/Jstar269/nakagawa-recomp/issues/5853)). In a room, in
+  Online play and in [Local play](#local-play), Esc, F1 and Guide open the pause menu over the running game: the
+  others don't wait, and the picture, the sound and the network go on behind it.
+  - The game gets no button and no stick while the menu is open. What the player holds is let go for the game when
+    the menu opens, and nothing pressed in the menu reaches it.
+  - A controller that switches off doesn't stop the game either. The menu opens and says so.
+  - What needs a paused game is off in the menu, with the reason. Today that is only the VRAM viewer of developer
+    mode.
+  - When the room ends while the menu is open, the game goes on until the player closes the menu.
+  - A game is in a room from the moment it asks to open or join one until it leaves or the connection to the server
+    is lost. While it only looks for rooms, and when playing alone, the menu pauses the game as always.
+  - Some things still stop a game in a room: on Android, the app in the background; on Windows, holding the window
+    by its title bar.
 - **Two connections, both unencrypted.** The protocol is plain TCP. It has no encryption and no sign-in.
   - **Lobby** (port 27312): log in, find groups, join one, and learn who is in it.
   - **Data relay** (port 27313): one connection per ad hoc socket, carrying the game's own packets.
@@ -600,6 +613,8 @@ client already speaks, so the same client serves Local play and Online play.
   Every byte from a socket is hostile: a state machine per connection, bounded packet sizes, peers (16 players),
   connections, queued bytes and rates, handshake, idle and slow-reader timeouts, and no path from a packet to a
   file, a host call, guest memory or an outbound connection.
+- **The menu.** In the room the game goes on behind the pause menu, as in [Online play](#online-play), the hosting
+  game too. The next paragraph is about what still pauses a game.
 - **Pauses.** The host is pumped with the game's own ad hoc threads, and its clock advances at most 250 ms a pump,
   so while the hosting game is paused the room waits and nobody is timed out for it. A joining player whose game
   stays paused longer than the idle limit (15 seconds) leaves the room, as a PSP that stops answering does.

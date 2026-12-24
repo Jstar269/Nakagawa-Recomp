@@ -1187,15 +1187,16 @@ int sdl3vk_pause_input_selftest(void) {
     (void)pause_test_sample();
     (void)sdl3vk_take_pad_pulses();
 
-    /* The claim of a menu over a running game (#5853). A Circle tap and a click waiting for the
-     * game as the menu opens are gone, not delivered as it closes; what is held then, and what is
+    /* The claim of a menu over a running game (#5853). A Square tap waiting for the game as
+     * the menu opens is gone, not delivered as it closes; what is held then, and what is
      * pressed in the menu and still held at its end, stays hidden until it is let go; Tab in the
      * menu is not fast forward, and is again once the menu is closed. */
+    const uint32_t square = gamepad_button(SDL_GAMEPAD_BUTTON_WEST);
     sink = (PauseTestSink){0};
     SDL_SetJoystickVirtualButton(joy, SDL_GAMEPAD_BUTTON_SOUTH, true);
     PAUSE_CHECK(pause_test_sample() & cross, "cross is not held before the running game's menu");
-    s_button_pulse |= circle;
-    s_pad_pulse |= circle;
+    s_button_pulse |= square;
+    s_pad_pulse |= square;
     sdl3vk_set_input_claim(pause_test_sink, &sink);
     sdl3vk_claim_over_running_game();
     PAUSE_CHECK(sdl3vk_buttons() == 0, "a held button shows through the running game's menu");
