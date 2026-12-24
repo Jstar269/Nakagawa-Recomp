@@ -20960,6 +20960,12 @@ static bool player_prerequisite_flow_active(const PlayerApp *app) {
            phase == PLAYER_PREREQ_DOWNLOAD || app->prerequisites.resume_build_pending;
 }
 
+/* A disc is being set up: the wizard, or the page of a disc that was just opened. */
+static bool player_view_sets_up_disc(PlayerView view) {
+    return view == VIEW_SETUP_WIZARD || view == VIEW_INSPECTING || view == VIEW_SUPPORTED_TITLE ||
+           view == VIEW_EXPERIMENTAL_TITLE || view == VIEW_UNSUPPORTED_TITLE;
+}
+
 /* The game an entry builds is being played: its package is in use, so it waits until the
    game ends, and the queue goes on with the ones behind it (#5910). */
 static bool player_rebuild_entry_played(const PlayerApp *app, const PlayerRebuildEntry *entry) {
@@ -20983,6 +20989,12 @@ void player_app_rebuild_queue_step(PlayerApp *app) {
     player_rebuild_reminder_close_if_building(app);
     if (!app->rebuild_queue.active) return;
     PlayerRebuildQueue *queue = &app->rebuild_queue;
+    /* The build tools question is still open, but another card took its place and then went
+       back to the library: ask again, since the queue waits for the answer (#5910). */
+    if (app->prerequisites.phase == PLAYER_PREREQ_CONSENT &&
+        player_view_shows_library(app->active_view)) {
+        player_app_set_view(app, VIEW_PREREQ_CONSENT);
+    }
     int active = player_rebuild_active_index(queue);
     /* The queue's finished build whose game left the library: no check can report for it,
        so the queue would wait for good (#4485). A held queue or its last entry can leave
@@ -21058,6 +21070,8 @@ void player_app_rebuild_queue_step(PlayerApp *app) {
         app->build_session.stop_pending ||
         player_app_build_check_outstanding(app) ||
         app->launch_pending || player_prerequisite_flow_active(app)) return;
+    if (queue->tools_after_setup && !player_view_shows_library(app->active_view)) return;
+    queue->tools_after_setup = false;
     /* First, every waiting game the queue has nothing to build for leaves the
        run, wherever it stands: gone from the library, or built some other way
        since (Rebuild all can take a game whose own rebuild still runs or is
@@ -21128,12 +21142,13 @@ void player_app_rebuild_queue_step(PlayerApp *app) {
         (void)player_app_rebuild_queue_save(app);
         player_dev_log_add(app, "rebuild", "%s: %s started", entry->disc_id,
                            entry->kind == PLAYER_QUEUE_BUILD ? "build" : "rebuild");
-        bool in_setup = app->active_view == VIEW_SETUP_WIZARD;
+        const PlayerView before = app->active_view;
+        bool in_setup = player_view_sets_up_disc(before);
         uint64_t previous_generation = app->build_session.session_generation;
         if (!player_app_start_package_build_view(app, index, false, NULL, entry)) {
             if (in_setup && app->active_view == VIEW_ERROR) {
                 queue->deferred_start_error = app->last_error;
-                app->active_view = VIEW_SETUP_WIZARD;
+                app->active_view = before;
                 /* A failed spawn also marks the new session failed. Its card
                    is already saved; don't report it again next frame. A
                    refusal before session creation leaves the old outcome alone. */
@@ -21145,6 +21160,17 @@ void player_app_rebuild_queue_step(PlayerApp *app) {
             entry->state = PLAYER_REBUILD_PENDING;
             queue->paused = true;
             (void)player_app_rebuild_queue_save(app);
+            return;
+        }
+        if (in_setup && app->active_view == VIEW_PREREQ_CONSENT) {
+            /* The build needs the tools download. Its question waits until the disc is set
+               up: this start is undone, and the next one, over the library, asks (#5910). */
+            memset(&app->prerequisites, 0, sizeof(app->prerequisites));
+            app->active_view = before;
+            entry->state = PLAYER_REBUILD_PENDING;
+            queue->tools_after_setup = true;
+            player_dev_log_add(app, "rebuild", "%s: the build tools question waits for the disc "
+                               "setup", entry->disc_id);
             return;
         }
         if (app->build_session.is_building) {

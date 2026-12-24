@@ -12731,6 +12731,65 @@ static void test_queue_case_tools_try_again(const char *root) {
     puts("[PLAYER_STATE_TEST] Try again on the queue's build tools card resumes the queue PASS");
 }
 
+/* The queue's build tools question took the place of a disc setup, and could go away
+   unanswered when the setup ended, with the queue waiting for it. */
+static void test_queue_case_tools_question_in_setup(const char *root) {
+    PlayerApp *app = queue_case_begin(root, 1);
+    PlayerRebuildQueue *queue = &app->rebuild_queue;
+    char tools[NATIVE_TEST_PATH_MAX];
+    snprintf(tools, sizeof(tools), "%s%cprerequisites", root, nk_platform_path_separator());
+    write_tree_file(root, "assets/prereq_manifest.json", queue_case_manifest);
+    write_tree_file(root, "prerequisites/installed.json", "{}\n");   /* an incomplete install */
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+    package_builder_test_download_available = true;
+#endif
+    assert(player_app_build_queue_add(app, queue_case_game(app, 0)));
+    player_app_start_setup_wizard(app);
+    player_app_wizard_begin_extraction(app);
+    assert(player_app_wizard_take_extraction_request(app));
+    player_app_wizard_set_extraction_progress(app, 30, 3, 10, "synthetic.bin");
+    uint64_t asked = 0;
+    for (int frame = 0; frame < 3; ++frame) {
+        player_app_rebuild_queue_step(app);
+        assert(app->active_view == VIEW_SETUP_WIZARD && app->wizard.extraction_percent == 30);
+        assert(queue->active && !queue->paused);
+        assert(queue->entries[0].state == PLAYER_REBUILD_PENDING);
+        assert(app->prerequisites.phase != PLAYER_PREREQ_CONSENT);
+        /* It tried once, not on every frame. */
+        assert(!frame || app->build_session.session_generation == asked);
+        asked = app->build_session.session_generation;
+    }
+    app->inspecting_game.assets_staged = true;
+    snprintf(app->inspecting_game.prepared_root, sizeof(app->inspecting_game.prepared_root), "%s",
+             root);
+    player_app_wizard_finish_extraction(app, NK_OK, NULL);
+    assert(app->active_view == PLAYER_VIEW_READY_LIBRARY);
+    player_app_rebuild_queue_step(app);
+    assert(app->active_view == VIEW_PREREQ_CONSENT &&
+           app->prerequisites.phase == PLAYER_PREREQ_CONSENT && app->prerequisites.from_queue);
+    assert(queue->entries[0].state == PLAYER_REBUILD_ACTIVE);
+
+    /* Another card takes the question's place, and Back leads to the library. */
+    player_app_set_error(app, "CARD_FIXTURE", "Fixture", "Fixture", "Back to library",
+                         VIEW_LIBRARY);
+    player_app_rebuild_queue_step(app);
+    assert(app->active_view == VIEW_ERROR);
+    player_app_error_recover(app);
+    assert(app->active_view == VIEW_LIBRARY);
+    player_app_rebuild_queue_step(app);
+    assert(app->active_view == VIEW_PREREQ_CONSENT);
+    player_app_prereq_cancel(app);
+    player_app_rebuild_queue_step(app);
+    assert(app->active_view == VIEW_LIBRARY && queue->paused);
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+    package_builder_test_download_available = false;
+#endif
+    assert(test_remove_tree(tools));
+    write_tree_file(root, "assets/prereq_manifest.json", "{}");
+    queue_case_end(app);
+    puts("[PLAYER_STATE_TEST] the queue's build tools question waits for a disc setup PASS");
+}
+
 /* Rebuild all took a game whose own rebuild was still checked, and built it again: the list
    of outdated games names it until the next scan has ended. */
 static void test_queue_case_not_built_twice(const char *root) {
@@ -12822,6 +12881,7 @@ static void test_queue_removed_during_check(const char *self) {
     test_queue_case_old_notes_go(root);
     test_queue_case_next_game_is_played(root);
     test_queue_case_tools_try_again(root);
+    test_queue_case_tools_question_in_setup(root);
     restore_environment_value("PATH", old_path, had_path);
     restore_environment_value("PYTHON", old_python, had_python);
     restore_environment_value("NAKAGAWA_TEST_PACKAGE_REBUILD_MODE", old_mode, had_mode);

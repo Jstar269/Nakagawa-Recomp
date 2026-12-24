@@ -1230,6 +1230,9 @@ typedef struct {
     /* Setup keeps the screen until the library returns. Keep its queued start
        error separate from any error setup itself needs to show. Session only. */
     ErrorState deferred_start_error;
+    /* The next build has to ask for the build tools download, and a disc is being set up:
+       nothing starts until the library shows. Session only. */
+    bool tools_after_setup;
     /* The person paused it (the queue screen's Pause): the build that runs
        finishes, and no next one starts until Resume. Saved as the
        rebuild-queue-paused marker, so it stays paused after a restart; Add to
