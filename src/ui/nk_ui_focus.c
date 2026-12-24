@@ -22,6 +22,9 @@
 /* Layouts after a focus change that bring the focused entry into view again: the one the
    change itself shapes, and the one after the scroll that answers it. */
 #define NK_UI_FOCUS_REVEAL_FRAMES 2
+/* How far one up or down move scrolls a list to read (NK_UI_FOCUS_READS): about one of its
+   rows, so each comes past whole. */
+#define NK_UI_FOCUS_READ_STEP 72.0f
 /* Entries a frame may name a context for (nk_ui_focus_reveal_with). */
 #define NK_UI_FOCUS_MAX_CONTEXTS 16
 /* What a scroll into view shows besides the entry: its context (#4521), and the top of a
@@ -82,6 +85,15 @@ static bool nk_ui_focus_rect_valid(NkUiRect r) {
 
 static float nk_ui_focus_cx(NkUiRect r) { return r.x + r.w * 0.5f; }
 static float nk_ui_focus_cy(NkUiRect r) { return r.y + r.h * 0.5f; }
+
+/* Where an up or down move measures entry e: its centre, or the edge the move meets or leaves
+   a list to read by, whose centre can be pages away. */
+static float nk_ui_focus_edge_y(const NkUiFocusEntry *e, bool foot) {
+    if ((e->flags & NK_UI_FOCUS_READS) == 0u) {
+        return nk_ui_focus_cy(e->rect);
+    }
+    return foot ? e->rect.y + e->rect.h : e->rect.y;
+}
 
 static bool nk_ui_focus_overlap(float a0, float a1, float b0, float b1) {
     return a0 < b1 && b0 < a1;
@@ -203,7 +215,7 @@ static long nk_ui_focus_pick(const NkUiFocusEntry *entries, size_t count,
                              const NkUiFocusScroller *scrollers, size_t scroller_count) {
     const NkUiFocusEntry *from = &entries[current];
     float from_cx = nk_ui_focus_cx(from->rect);
-    float from_cy = nk_ui_focus_cy(from->rect);
+    float from_cy = nk_ui_focus_edge_y(from, dir == NK_UI_DIR_DOWN);
     bool horizontal = dir == NK_UI_DIR_LEFT || dir == NK_UI_DIR_RIGHT;
     long best = -1;
     float best_score = 0.0f;
@@ -241,14 +253,14 @@ static long nk_ui_focus_pick(const NkUiFocusEntry *entries, size_t count,
             continue;
         }
         dx = nk_ui_focus_cx(cand->rect) - from_cx;
-        dy = nk_ui_focus_cy(cand->rect) - from_cy;
+        dy = nk_ui_focus_edge_y(cand, dir == NK_UI_DIR_UP) - from_cy;
         switch (dir) {
         case NK_UI_DIR_RIGHT: in_half_plane = dx > NK_UI_FOCUS_EPS; break;
         case NK_UI_DIR_LEFT: in_half_plane = dx < -NK_UI_FOCUS_EPS; break;
         case NK_UI_DIR_DOWN: in_half_plane = dy > NK_UI_FOCUS_EPS; break;
         default: in_half_plane = dy < -NK_UI_FOCUS_EPS; break;
         }
-        if (!in_half_plane) {
+        if (!in_half_plane || (horizontal && (cand->flags & NK_UI_FOCUS_READS) != 0u)) {
             continue;
         }
         if (horizontal) {
@@ -811,8 +823,75 @@ static size_t nk_ui_focus_reveal(const NkUiFocusGraph *graph, NkUiId id, unsigne
 /* A move found nowhere to go: the focused entry, which the right stick, the wheel or a drag
    may have scrolled away, comes back into view, and stays where it is when it is in view. */
 static void nk_ui_focus_stay(NkUiFocusGraph *graph) {
+    long idx = nk_ui_focus_find(graph->entries, graph->count, graph->focused);
+    const NkUiFocusScroller *s = idx >= 0
+        ? nk_ui_focus_scroller(graph->scrollers, graph->scroller_count, graph->entries[idx].scroller)
+        : NULL;
+    if (s != NULL && (graph->entries[idx].flags & NK_UI_FOCUS_READS) != 0u &&
+        nk_ui_focus_in_viewport(graph->entries[idx].rect, s)) {
+        graph->scroll_count = 0u; /* read to its end, and nothing comes after it */
+        return;
+    }
     graph->scroll_count = nk_ui_focus_reveal(graph, graph->focused, 0u, graph->scroll,
                                              NK_UI_FOCUS_SCROLL_DEPTH);
+}
+
+/* Asks for one scroll that moves container s by dy, and drops what the last focus change still
+   had to show. False when s is at its end that way. */
+static bool nk_ui_focus_scroll_by(NkUiFocusGraph *graph, const NkUiFocusScroller *s, float dy) {
+    float y = fmaxf(0.0f, fminf(s->scroll_y + dy, s->content_h - s->viewport.h));
+    if (fabsf(y - s->scroll_y) <= NK_UI_FOCUS_EPS) {
+        return false;
+    }
+    graph->scroll[0].scroller = s->id;
+    graph->scroll[0].scroll_x = s->scroll_x;
+    graph->scroll[0].scroll_y = y;
+    graph->scroll_count = 1u;
+    graph->reveal_frames = 0;
+    return true;
+}
+
+/* An up or down move from entry idx, a list to read: scrolls on while more of it lies that
+   way, and brings one the user scrolled out of view back first. False when idx is no such
+   list or shows its end that way, and the move leaves it. */
+static bool nk_ui_focus_read_on(NkUiFocusGraph *graph, long idx, NkUiNavDir direction) {
+    const NkUiFocusEntry *e = &graph->entries[idx];
+    const NkUiFocusScroller *s = nk_ui_focus_scroller(graph->scrollers, graph->scroller_count,
+                                                      e->scroller);
+    float rest;
+    if ((e->flags & NK_UI_FOCUS_READS) == 0u || s == NULL ||
+        (direction != NK_UI_DIR_UP && direction != NK_UI_DIR_DOWN)) {
+        return false;
+    }
+    rest = direction == NK_UI_DIR_UP
+        ? s->viewport.y - (e->rect.y - graph->reveal_margin)
+        : e->rect.y + e->rect.h + graph->reveal_margin - (s->viewport.y + s->viewport.h);
+    if (rest <= NK_UI_FOCUS_EPS) {
+        return false;
+    }
+    if (!nk_ui_focus_in_viewport(e->rect, s)) {
+        nk_ui_focus_stay(graph);
+        return true;
+    }
+    rest = fminf(rest, NK_UI_FOCUS_READ_STEP);
+    return nk_ui_focus_scroll_by(graph, s, direction == NK_UI_DIR_UP ? -rest : rest);
+}
+
+/* An up move landed on entry idx: a list to read taller than its container shows its end, the
+   part the move came from, and not its top. */
+static void nk_ui_focus_read_from_end(NkUiFocusGraph *graph, long idx) {
+    const NkUiFocusEntry *e = &graph->entries[idx];
+    const NkUiFocusScroller *s = nk_ui_focus_scroller(graph->scrollers, graph->scroller_count,
+                                                      e->scroller);
+    if ((e->flags & NK_UI_FOCUS_READS) == 0u || s == NULL ||
+        e->rect.h + 2.0f * graph->reveal_margin <= s->viewport.h) {
+        return;
+    }
+    if (!nk_ui_focus_scroll_by(graph, s, e->rect.y + e->rect.h + graph->reveal_margin -
+                                             (s->viewport.y + s->viewport.h))) {
+        graph->scroll_count = 0u;
+        graph->reveal_frames = 0;
+    }
 }
 
 /* An up move from entry idx left its containers, or found nothing above: each container
@@ -907,6 +986,9 @@ NkUiId nk_ui_focus_move(NkUiFocusGraph *graph, NkUiNavDir direction) {
         nk_ui_focus_commit(graph, first, top, NK_UI_FOCUS_SHOW_BY_MOVE);
         return graph->focused;
     }
+    if (nk_ui_focus_read_on(graph, cur, direction)) {
+        return 0u;
+    }
     next = nk_ui_focus_pick(graph->entries, graph->count, (size_t)cur, direction,
                             graph->scrollers, graph->scroller_count);
     if (next < 0) {
@@ -921,6 +1003,7 @@ NkUiId nk_ui_focus_move(NkUiFocusGraph *graph, NkUiNavDir direction) {
     }
     nk_ui_focus_commit(graph, graph->entries[next].id, top, NK_UI_FOCUS_SHOW_BY_MOVE);
     if (direction == NK_UI_DIR_UP) {
+        nk_ui_focus_read_from_end(graph, next);
         nk_ui_focus_leave_up(graph, cur, graph->focused);
     }
     return graph->focused;
@@ -1006,5 +1089,6 @@ bool nk_ui_focus_accepts_pointer(const NkUiFocusGraph *graph, NkUiId id) {
     }
     index = nk_ui_focus_find(graph->entries, graph->count, id);
     return index >= 0 && nk_ui_focus_enabled(&graph->entries[index]) &&
+           (graph->entries[index].flags & NK_UI_FOCUS_READS) == 0u &&
            (int)graph->entries[index].scope == nk_ui_focus_top_scope(graph->entries, graph->count);
 }

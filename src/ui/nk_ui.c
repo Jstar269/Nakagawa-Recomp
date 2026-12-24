@@ -2701,6 +2701,9 @@ void nk_ui_register_button_between(NkUi *ui, NkUiId id, uint32_t flags, NkUiId u
     if ((flags & NK_UI_BUTTON_POINTER_ONLY) != 0u) {
         entry.flags |= NK_UI_FOCUS_POINTER_ONLY;
     }
+    if ((flags & NK_UI_BUTTON_READS) != 0u) {
+        entry.flags |= NK_UI_FOCUS_READS | NK_UI_FOCUS_OWNS_HORIZONTAL | NK_UI_FOCUS_NO_DEFAULT;
+    }
     /* A destructive action is never the default focus (PLAYER_UI_DESIGN.md). */
     if ((flags & NK_UI_BUTTON_DANGER) != 0u) {
         entry.flags |= NK_UI_FOCUS_NO_DEFAULT;
@@ -2711,7 +2714,7 @@ void nk_ui_register_button_between(NkUi *ui, NkUiId id, uint32_t flags, NkUiId u
        PACKAGE), not on the first control drawn (a top-bar tab). */
     if ((entry.flags & NK_UI_FOCUS_DISABLED) == 0u && ui->focus_entry_count == 0u &&
         (flags & (NK_UI_BUTTON_NOT_DEFAULT | NK_UI_BUTTON_DANGER |
-                  NK_UI_BUTTON_POINTER_ONLY)) == 0u) {
+                  NK_UI_BUTTON_POINTER_ONLY | NK_UI_BUTTON_READS)) == 0u) {
         entry.flags |= NK_UI_FOCUS_DEFAULT;
     }
     entry.scope = NK_UI_SCOPE_ROOT;

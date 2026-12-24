@@ -460,7 +460,7 @@ static void title_achievements_notice(NkUi *ui, const char *reason, float inner)
    RetroAchievements formerly called Softcore), the set's progress (how
    many are unlocked, the points earned of the total, and a bar), the notice when nothing is
    earned now, the status line while no set is listed, then every achievement the player
-   keeps, unlocked first. */
+   keeps, unlocked first. The rows are one focus stop: Up and Down read through them (#5916). */
 static void title_achievements_card(NkUi *ui, const PlayerUiTitleModel *model, float inner) {
     const NkUiTheme *theme = nk_ui_theme(ui);
     if (!nk_ui_card_begin(ui, TITLE_ID_ACHIEVEMENTS, sizing_grow(), sizing_fit(),
@@ -515,6 +515,8 @@ static void title_achievements_card(NkUi *ui, const PlayerUiTitleModel *model, f
         if (nk_ui_begin_container(ui, TITLE_ID_ACHIEVEMENTS_LIST, &list, NULL)) {
             for (size_t i = 0; i < model->achievement_count && i < TITLE_ACH_ROWS_MAX; i++)
                 title_achievement_row(ui, i, &model->achievement_rows[i], inner);
+            nk_ui_register_button(ui, TITLE_ID_ACHIEVEMENTS_LIST, NK_UI_BUTTON_READS);
+            nk_ui_focus_ring(ui, TITLE_ID_ACHIEVEMENTS_LIST, NK_UI_RADIUS_CONTROL);
             nk_ui_end_container(ui);
         }
     }
@@ -686,6 +688,22 @@ static bool title_mode_button(NkUi *ui, NkUiFlowRow *flow, const PlayerUiTitle *
     return nk_ui_button(ui, PLAYER_UI_ID_TITLE_ACE, label, flags);
 }
 
+/* Page Up and Page Down (the pad's triggers) scroll the page a view less one line, as on the
+   cards. The focused control stays focused. */
+static void title_page_scroll(NkUi *ui) {
+    const NkUiTextStyle text = nk_ui_type(NK_UI_TYPE_BODY, 0u);
+    const float line = nk_ui_line_height(ui, &text);
+    NkUiScrollState state;
+    NkUiNavDir page;
+    const bool known = nk_ui_scroll_state(ui, TITLE_ID_BODY, &state);
+    while (nk_ui_take_event(ui, NK_UI_EV_PAGE, &page)) {
+        if (!known) continue;
+        state.offset += (page == NK_UI_DIR_RIGHT ? 1.0f : -1.0f) *
+                        (state.viewport > 2.0f * line ? state.viewport - line : line);
+        nk_ui_scroll_to(ui, TITLE_ID_BODY, state.offset);
+    }
+}
+
 PlayerUiAction player_ui_screen_title(NkUi *ui,
                                       const PlayerUiTitleModel *model) {
     const NkUiTheme *theme;
@@ -731,6 +749,7 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
        scroll pushed the prompt bar out of the window. A page that fits does not move. */
     layout.scroll = SCR_PAGE_BODY_SCROLLS;
     layout.scroll_bar = SCR_PAGE_BODY_SCROLLS;
+    title_page_scroll(ui);
     if (nk_ui_begin_container(ui, TITLE_ID_BODY, &layout, NULL)) {
         /* Left column: the art and what the package needs. */
         layout = layout_make(NK_UI_LAYOUT_COLUMN, sizing_fixed(aside), sizing_grow(),

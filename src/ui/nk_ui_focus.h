@@ -25,9 +25,14 @@ enum {
                                          action): reached only by moving to it */
     NK_UI_FOCUS_OWNS_HORIZONTAL = 1u << 4, /* left and right change this control (a segmented
                                               control, a slider): they never move focus off it */
-    NK_UI_FOCUS_POINTER_ONLY = 1u << 5     /* a pointer target inside a control that takes the keys
+    NK_UI_FOCUS_POINTER_ONLY = 1u << 5,    /* a pointer target inside a control that takes the keys
                                               (one choice in a row of choices): a press focuses
                                               it, but no move, Tab or first focus lands on it */
+    NK_UI_FOCUS_READS = 1u << 6            /* a list to read, with no control of its own and often
+                                              taller than its container: up and down scroll it
+                                              through before they leave it at its ends. For keys
+                                              only: no pointer press and no left or right move
+                                              lands on it */
 };
 
 /* Scopes stack from the bottom: root, overlay, drawer, dialog. The highest scope that

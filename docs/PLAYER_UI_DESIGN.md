@@ -209,6 +209,9 @@ The pad's right stick scrolls without moving focus, up to 1200 px a second in pr
 (`NK_UI_EV_SCROLL`): the innermost container around the focused control that has room that way, or the largest one on
 the screen when the focus is in none that scrolls, and never a page behind a card. The next move brings the focus back
 into view, one with nowhere to go too.
+A list that is only read (a game's achievements) is one focus stop (`NK_UI_BUTTON_READS`): Up and Down scroll it
+through before they leave it at its ends, Up from below enters it at its end, and a click never focuses it. Page Up and
+Page Down (the pad's triggers) scroll a game's page (#5916).
 The launcher draws at 60 Hz while a list, or anything else, still moves (`player_ui_nk_wait_ms`) and waits for input
 again once it settles. A wheel over anything else is
 the screen's own: the library turns its page with it. Only the lines a long list shows are laid out, with spacers

@@ -8437,6 +8437,109 @@ static void test_title_page_lists_256_achievements(void) {
     g_flow_text_size_pct = saved;
 }
 
+/* One key or none on the 256-row page, then a frame; how far the page is scrolled after it.
+   seen[i] is set once row i's title was drawn whole. */
+static float achievements_frame(NkUi *ui, NkUiEventType type, NkUiNavDir dir, bool *seen) {
+    const NkUiId rows = NK_UI_ID(NK_UI_ID_SCREEN_TITLE, 0x001000u);
+    const NkUiDrawList *draw;
+    NkUiScrollState state = {0.0f, 0.0f, 0.0f};
+    if (dir != NK_UI_DIR_NONE) {
+        NkUiEvent key;
+        memset(&key, 0, sizeof(key));
+        key.type = type;
+        key.dir = dir;
+        key.down = true;
+        nk_ui_push_event(ui, &key);
+    }
+    nk_ui_begin(ui, 0.0);
+    (void)draw_flow_case(ui, FLOW_PAGE_TITLE_ACH_256);
+    draw = end_frame(ui);
+    for (uint32_t i = 0u; draw != NULL && seen != NULL && i < draw->ncmd; ++i) {
+        const NkUiDrawCmd *cmd = &draw->cmd[i];
+        const NkUiId part = cmd->element_id - rows;
+        if (cmd->kind == NK_UI_DRAW_TEXT && cmd->element_id >= rows && part < 256u * 16u &&
+            part % 16u == 4u && memcmp(cmd->clip, cmd->bounds, sizeof(cmd->clip)) == 0) {
+            seen[part / 16u] = true;
+        }
+    }
+    (void)nk_ui_scroll_state(ui, NK_UI_ID(NK_UI_ID_SCREEN_TITLE, 0x000020u), &state);
+    return state.offset;
+}
+
+/* #5916: the achievements of a game's page are one focus stop. Down reads through all 256 and
+   then goes on to the control under them, Up comes back to the last of them, Page Down and
+   Page Up scroll the page, and a click on a row moves nothing. Failing before: Down went past
+   the list to that control, and the page keys did nothing. */
+static void test_title_achievements_read_with_the_keys(void) {
+    const NkUiId list = NK_UI_ID(NK_UI_ID_SCREEN_TITLE, 0x00008Du);
+    const int saved = g_flow_text_size_pct;
+    for (int text_size = 100; text_size <= 150; text_size += 50) {
+        NkUi *ui = NULL;
+        bool seen[256] = {false};
+        NkUiRect rows, next;
+        float offset, before;
+        int moves = 0, reads = 0;
+        size_t whole = 0u;
+        g_flow_text_size_pct = text_size;
+        CHECK(flow_case_layout(FLOW_PAGE_TITLE_ACH_256, 1280, 720, &ui) != NULL, "page drawn");
+        if (ui == NULL) break;
+        g_flow_height = 720.0f;
+        while (nk_ui_focused(ui) != list && moves++ < 30) {
+            (void)achievements_frame(ui, NK_UI_EV_NAV, NK_UI_DIR_DOWN, seen);
+        }
+        CHECK(nk_ui_focused(ui) == list, "Down reaches the achievements");
+        for (int frame = 0; frame < 3; ++frame)
+            offset = achievements_frame(ui, NK_UI_EV_NAV, NK_UI_DIR_NONE, seen);
+        while (nk_ui_focused(ui) == list && reads++ < 600) {
+            before = offset;
+            offset = achievements_frame(ui, NK_UI_EV_NAV, NK_UI_DIR_DOWN, seen);
+            if (nk_ui_focused(ui) == list) {
+                CHECK(offset > before && offset - before <= 72.5f, "each Down reads one step on");
+            }
+        }
+        for (size_t i = 0u; i < 256u; ++i) whole += seen[i];
+        CHECK(whole == 256u, "Down shows every achievement's title whole");
+        CHECK(nk_ui_element_rect(ui, list, &rows) &&
+                  nk_ui_element_rect(ui, nk_ui_focused(ui), &next) && next.y > rows.y + rows.h &&
+                  next.y < rows.y + rows.h + 200.0f,
+              "at the list's end Down goes on to the control under it");
+        for (int frame = 0; frame < 3; ++frame)
+            before = achievements_frame(ui, NK_UI_EV_NAV, NK_UI_DIR_NONE, NULL);
+        (void)achievements_frame(ui, NK_UI_EV_NAV, NK_UI_DIR_UP, NULL);
+        for (int frame = 0; frame < 3; ++frame)
+            offset = achievements_frame(ui, NK_UI_EV_NAV, NK_UI_DIR_NONE, NULL);
+        CHECK(nk_ui_focused(ui) == list && offset > before - 200.0f,
+              "Up from there comes back to the list's last rows");
+        before = offset;
+        offset = achievements_frame(ui, NK_UI_EV_NAV, NK_UI_DIR_UP, NULL);
+        CHECK(nk_ui_focused(ui) == list && offset < before && before - offset <= 72.5f,
+              "and the next Up reads back one step");
+        before = offset;
+        offset = achievements_frame(ui, NK_UI_EV_PAGE, NK_UI_DIR_LEFT, NULL);
+        CHECK(before - offset > 300.0f, "Page Up scrolls the page about a view");
+        before = offset;
+        offset = achievements_frame(ui, NK_UI_EV_PAGE, NK_UI_DIR_RIGHT, NULL);
+        CHECK(offset - before > 300.0f && nk_ui_focused(ui) == list,
+              "Page Down scrolls it back, and the focus stays");
+        before = offset;
+        for (int press = 1; press >= 0; --press) {
+            NkUiEvent click;
+            memset(&click, 0, sizeof(click));
+            click.type = NK_UI_EV_POINTER;
+            click.x = 800.0f;
+            click.y = 360.0f;
+            click.down = press != 0;
+            nk_ui_push_event(ui, &click);
+            offset = achievements_frame(ui, NK_UI_EV_NAV, NK_UI_DIR_NONE, NULL);
+        }
+        offset = achievements_frame(ui, NK_UI_EV_NAV, NK_UI_DIR_NONE, NULL);
+        CHECK(offset == before, "a click on a row moves nothing");
+        nk_ui_destroy(ui);
+        g_flow_height = 800.0f;
+    }
+    g_flow_text_size_pct = saved;
+}
+
 /* Where Settings > Enhanced drew each row of the active tab, in window pixels: the row's name
    (left, top) and its value box or boxes (left, right, top), -1 where a row drew none. Rows
    0 and 1 are Graphics preset and Play mode, then a row a part, then Frame pacing. */
@@ -22085,6 +22188,7 @@ int main(int argc, char **argv) {
     test_tall_title_page_scrolls();
     test_page_scroll_bar();
     test_title_page_lists_256_achievements();
+    test_title_achievements_read_with_the_keys();
     test_small_text_colours();
     test_enhanced_rows_stay_put();
     test_enhanced_target_sizes();
