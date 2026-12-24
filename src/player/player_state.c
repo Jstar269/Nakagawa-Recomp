@@ -10500,6 +10500,18 @@ static void player_refused_save_settled(PlayerApp *app, const char *disc_id, con
     }
 }
 
+/* A save written to PSP/SAVEDATA took the place of a refused one of that name. */
+static void player_refused_unit_settled(PlayerApp *app, const char *disc_id, const char *unit) {
+    static const char savedata[] = "PSP/SAVEDATA/";
+    const size_t length = sizeof(savedata) - 1u;
+    char parent[sizeof(savedata)];
+    if (strlen(unit) <= length) return;
+    memcpy(parent, unit, length);
+    parent[length] = '\0';
+    if (nk_ascii_casecmp(parent, savedata) == 0)
+        player_refused_save_settled(app, disc_id, unit + length);
+}
+
 /* At the end of a run (#4584): the save folders it left refused become the library's one notice
    about them, which names the game and up to PLAYER_SAVE_REFUSED_MAX saves, never a path, says
    how many more there are, that every file was kept and what to do. The named line goes to
@@ -12523,6 +12535,12 @@ void player_saves_test_fail_renames_from(unsigned nth) {
     s_saves_rename_fail_after = nth != 0u;
 }
 
+static bool s_saves_swap_finish_fails;
+
+void player_saves_test_fail_swap_finish(bool fails) {
+    s_saves_swap_finish_fails = fails;
+}
+
 static int player_saves_move(const char *from, const char *to, bool replace) {
     if (s_saves_rename_fail_at != 0u) {
         ++s_saves_rename_calls;
@@ -12535,12 +12553,6 @@ static int player_saves_move(const char *from, const char *to, bool replace) {
 }
 #define player_saves_rename(from, to) player_saves_move(from, to, false)
 #define player_saves_publish(from, to) player_saves_move(from, to, true)
-
-static bool s_saves_swap_finish_fails;
-
-void player_saves_test_fail_swap_finish(bool fails) {
-    s_saves_swap_finish_fails = fails;
-}
 
 static unsigned s_saves_sync_dir_calls;
 static unsigned s_saves_sync_dir_fail_at;
@@ -14771,18 +14783,6 @@ static void player_saves_name_note_end(char *note, size_t note_size, size_t name
     if (named > 6u) {
         (void)snprintf(note + used, note_size - used, " and %lu more", (unsigned long)(named - 6u));
     }
-}
-
-/* A save written to PSP/SAVEDATA took the place of a refused one of that name. */
-static void player_refused_unit_settled(PlayerApp *app, const char *disc_id, const char *unit) {
-    static const char savedata[] = "PSP/SAVEDATA/";
-    const size_t length = sizeof(savedata) - 1u;
-    char parent[sizeof(savedata)];
-    if (strlen(unit) <= length) return;
-    memcpy(parent, unit, length);
-    parent[length] = '\0';
-    if (nk_ascii_casecmp(parent, savedata) == 0)
-        player_refused_save_settled(app, disc_id, unit + length);
 }
 
 /* Restore on a READY stick (player_state.h). Takes the verified reader and closes it. */

@@ -2037,11 +2037,11 @@ void player_saves_test_fail_rename(unsigned nth);
 /* The same, but the nth rename and every one after it fail, as a crash at that point would
    leave the folders. */
 void player_saves_test_fail_renames_from(unsigned nth);
-/* The same for the folder syncs the saves code makes (not nk_zip's own): the nth from now
-   fails, as a folder that cannot be put on the disk would; 0 turns it off. */
-void player_saves_test_fail_sync_dir(unsigned nth);
 /* While set, the swap record stays when a swap ends, as a stop before its removal leaves it. */
 void player_saves_test_fail_swap_finish(bool fails);
+/* As the renames, for the folder syncs the saves code makes (not nk_zip's own): the nth from now
+   fails, as a folder that cannot be put on the disk would; 0 turns it off. */
+void player_saves_test_fail_sync_dir(unsigned nth);
 #endif
 
 struct NkKeystore;
