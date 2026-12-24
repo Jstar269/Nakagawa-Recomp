@@ -1680,6 +1680,7 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
         case VIEW_ACCESSIBILITY_SETTINGS: model.page = PLAYER_UI_SETTINGS_PAGE_ACCESSIBILITY; break;
         case VIEW_ACE_SETTINGS: model.page = PLAYER_UI_SETTINGS_PAGE_ACE; break;
         case VIEW_PREREQ_ABOUT:
+            model.notices_from_about = app->notices_from_about;
             if (app->license_doc.open) {
                 model.page = PLAYER_UI_SETTINGS_PAGE_LICENSE_DOC;
                 model.license_doc_kind = (PlayerUiLicenseDoc)app->license_doc.kind;

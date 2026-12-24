@@ -1468,10 +1468,9 @@ static void player_go_back(PlayerApp *app, SDL_Window *window, bool *running,
         player_app_achievements_card_not_now(app);
     } else if (app->active_view == VIEW_ACHIEVEMENTS_SIGN_IN) {
         player_app_close_achievements_sign_in(app);
-    } else if (app->active_view == VIEW_PREREQ_ABOUT && app->license_doc.open) {
-        player_app_close_license_document(app);
-    } else if (app->active_view == VIEW_PREREQ_ABOUT ||
-               app->active_view == VIEW_BUILD_CACHE ||
+    } else if (app->active_view == VIEW_PREREQ_ABOUT) {
+        player_app_close_notices(app);
+    } else if (app->active_view == VIEW_BUILD_CACHE ||
                app->active_view == VIEW_UPDATES ||
                app->active_view == VIEW_CONFIRM_FACTORY_RESET ||
                app->active_view == VIEW_ONLINE_SETTINGS ||
@@ -3342,8 +3341,8 @@ static void player_ui_settings_apply(PlayerApp *app, PlayerUiSettingsOp op, size
                 player_app_achievements_card_not_now(app);
             } else if (app->active_view == VIEW_ACHIEVEMENTS_SIGN_IN) {
                 player_app_close_achievements_sign_in(app);
-            } else if (app->active_view == VIEW_PREREQ_ABOUT && app->license_doc.open) {
-                player_app_close_license_document(app);
+            } else if (app->active_view == VIEW_PREREQ_ABOUT) {
+                player_app_close_notices(app);
             } else player_app_set_view(app, VIEW_SETTINGS);
             break;
         case PLAYER_UI_SETTINGS_OPEN_ONLINE_PLAY: player_online_play_open_page(app); break;
@@ -3874,9 +3873,7 @@ static void player_ui_nk_apply_action(PlayerRun *run, PlayerApp *app,
         return;
     }
     if (action->kind == PLAYER_UI_ACTION_OPEN_NOTICES) {
-        /* The third-party notices are the existing licences screen. */
-        player_app_close_license_document(app);
-        player_app_set_view(app, VIEW_PREREQ_ABOUT);
+        (void)player_app_open_notices_from_about(app);
         return;
     }
     if (action->title_index >= (size_t)app->game_count) return;

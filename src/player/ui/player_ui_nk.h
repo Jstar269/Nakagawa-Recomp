@@ -1132,6 +1132,7 @@ typedef struct {
     /* Bundled project licence documents present on disk (LICENSE, NOTICE.md, CREDITS.md),
        and the open document's lines when page == PLAYER_UI_SETTINGS_PAGE_LICENSE_DOC (#4642). */
     bool bundled_license_docs[PLAYER_UI_LICENSE_DOC_COUNT];
+    bool notices_from_about;    /* Back leaves the notices for About, not Settings */
     PlayerUiLicenseDoc license_doc_kind;
     const char *const *license_doc_lines;
     size_t license_doc_line_count;

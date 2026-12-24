@@ -6507,6 +6507,7 @@ void player_app_set_view(PlayerApp *app, PlayerView view) {
         app->fonts_page_from_title = false;
         app->fonts_page_details = false;
     }
+    if (view != VIEW_PREREQ_ABOUT) app->notices_from_about = false;
     if (view == VIEW_BUILD_CACHE) player_app_request_storage_sizes(app, true, true);
     /* What an action on Build tools and cache reported is for that page and shown once: it goes
        when the player leaves. The removal card hands its result to the page it returns to. */
@@ -11744,6 +11745,15 @@ bool player_app_open_prerequisite_about(PlayerApp *app) {
                              unavailable, "Back to settings", VIEW_SETTINGS);
         return false;
     }
+    if (!title_page_can_build_here(nk_platform_host_kind())) {
+        /* A device that never builds has no tools to list: the page shows its own documents. */
+        memset(&app->prerequisites.items, 0, sizeof(app->prerequisites.items));
+        app->prerequisites.bundle_root[0] = '\0';
+        app->prerequisites.item_count = 0;
+        player_app_close_license_document(app);
+        player_app_set_view(app, VIEW_PREREQ_ABOUT);
+        return true;
+    }
     if (!package_builder_find_cli(app->install_root, cli_path, sizeof(cli_path))) {
         player_app_set_cli_not_found_error(app, "Back to settings",
                                            VIEW_SETTINGS);
@@ -11796,6 +11806,25 @@ bool player_app_open_prerequisite_about(PlayerApp *app) {
     player_app_close_license_document(app);
     player_app_set_view(app, VIEW_PREREQ_ABOUT);
     return true;
+}
+
+bool player_app_open_notices_from_about(PlayerApp *app) {
+    if (!app) return false;
+    if (player_app_open_prerequisite_about(app)) {
+        app->notices_from_about = true;
+        return true;
+    }
+    /* About is still the library's screen under the card. */
+    snprintf(app->last_error.recovery_action_label, sizeof(app->last_error.recovery_action_label),
+             "%s", "Back to About");
+    app->last_error.return_view = VIEW_LIBRARY;
+    return false;
+}
+
+void player_app_close_notices(PlayerApp *app) {
+    if (!app) return;
+    if (app->license_doc.open) player_app_close_license_document(app);
+    else player_app_set_view(app, app->notices_from_about ? VIEW_LIBRARY : VIEW_SETTINGS);
 }
 
 bool player_app_request_open_folder(PlayerApp *app, const char *path) {

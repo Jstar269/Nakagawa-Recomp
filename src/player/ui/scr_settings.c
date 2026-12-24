@@ -3037,6 +3037,10 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
         {NK_UI_PROMPT_ACT_MOVE, NK_UI_STR(SETTINGS_MOVE)}, {NK_UI_PROMPT_ACT_CONFIRM, NK_UI_STR(SETTINGS_SELECT)},
         {NK_UI_PROMPT_ACT_BACK, NK_UI_STR(SETTINGS_BACK_TO_SETTINGS)}
     };
+    static const NkUiPromptItem from_about_prompts[] = {
+        {NK_UI_PROMPT_ACT_MOVE, NK_UI_STR(SETTINGS_MOVE)}, {NK_UI_PROMPT_ACT_CONFIRM, NK_UI_STR(SETTINGS_SELECT)},
+        {NK_UI_PROMPT_ACT_BACK, NK_UI_STR(SETTINGS_BACK)}
+    };
     static const NkUiPromptItem enhanced_prompts[] = {
         {NK_UI_PROMPT_ACT_MOVE, NK_UI_STR(SETTINGS_MOVE)}, {NK_UI_PROMPT_ACT_TAB_PREV, NK_UI_STR(SETTINGS_PREV_TAB)},
         {NK_UI_PROMPT_ACT_TAB_NEXT, NK_UI_STR(SETTINGS_NEXT_TAB)},
@@ -4540,6 +4544,9 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
     if (model->page == PLAYER_UI_SETTINGS_PAGE_ACE) {
         scr_flow_end(ui, "", enhanced_prompts,
                      sizeof(enhanced_prompts) / sizeof(enhanced_prompts[0]));
+    } else if (model->notices_from_about) {
+        scr_flow_end(ui, "", from_about_prompts,
+                     sizeof(from_about_prompts) / sizeof(from_about_prompts[0]));
     } else {
         scr_flow_end(ui, "", prompts, sizeof(prompts) / sizeof(prompts[0]));
     }

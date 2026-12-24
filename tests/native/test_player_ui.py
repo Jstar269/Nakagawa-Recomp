@@ -4583,6 +4583,21 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual(self.screens(from_title), [library, title, about, title, library],
                          "Back from About returns to the title page it was opened from")
 
+    def test_next_ui_notices_opened_from_about_go_back_to_about(self) -> None:
+        """#5920: Esc, the pad's B and the page's own Back leave the third-party notices for
+        About when About opened them. Failing before: each went to Settings."""
+        open_notices = (*self.news_click(0x0F02), *self.news_click(0x3001),
+                        "WAIT_VIEW=prereq_about,5000", "WAIT_LAID_OUT=5000")
+        for back in ("KEY_ESCAPE", "PAD_EAST", "KEY_RETURN"):  # Back has the page's focus
+            with self.subTest(back=back):
+                run = self.next_ui_run(
+                    "library", (*open_notices, back, "WAIT_MS=200"),
+                    env_extra={**self.CLI_INSTALL_ROOT, "NK_UI_TEST_PAGE_TEXT": "1"})
+                self.assertNotIn("BACK TO SETTINGS", str(run["stdout"]))
+                self.assertEqual(self.screens(run)[-2:], [("prereq_about", "3"), ("library", "3")])
+                self.assertEqual(self.focus_trail(run)[-1], str(0x3001),
+                                 "the button that opened the notices has the focus again")
+
     NEWS_GET = ("url=https://raw.githubusercontent.com/Jstar269/nakagawa-recomp/main/assets/news.json "
                 "allow=raw.githubusercontent.com user_agent=NakagawaRecomp/News")
     NEWS_LINK = "https://github.com/Jstar269/nakagawa-recomp/releases"

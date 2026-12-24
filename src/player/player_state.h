@@ -1582,6 +1582,8 @@ struct PlayerApp {
     /* Settings > PSP fonts was opened from a game's page (its font note's Get fonts from my
        PSP), so Back goes to that page rather than to Settings. Any other view clears it. */
     bool fonts_page_from_title;
+    /* The third-party notices were opened from About, so Back goes there. Any other view clears it. */
+    bool notices_from_about;
     bool fonts_page_details;
     /* The build whose written card shows its output lines (its session_generation; 0 for
        none), so the next build's card starts with them hidden (#5357). */
@@ -3856,7 +3858,13 @@ bool player_app_apply_android_export_outcome(PlayerApp *app);
    ("ANDROID_NDK_MISSING: ..."); *rest (optional) gets the plain sentence after it. NULL, *rest
    the whole message, when the message starts with no code the player knows. */
 const char *player_android_export_code(const char *message, const char **rest);
+/* The third-party notices with the build tools there are, read from disk now; false, with an
+   error card, when they cannot be read. A device that never builds shows its documents alone. */
 bool player_app_open_prerequisite_about(PlayerApp *app);
+/* The same from About, where Back and the error card's button then return. */
+bool player_app_open_notices_from_about(PlayerApp *app);
+/* Back on the notices: an open document closes, else the page they were opened from shows. */
+void player_app_close_notices(PlayerApp *app);
 /* Asks the main loop to open the downloaded tools' licence texts folder. Asks
    nothing, and returns false, when the per-user data folder can't be found. */
 bool player_app_request_open_folder(PlayerApp *app, const char *path);

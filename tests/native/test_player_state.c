@@ -17185,6 +17185,15 @@ static void test_tools_cards_lead_with_cause_from_settings(void) {
                       "folder is gone, choose Remove build tools in Settings.") == 0);
         assert(strstr(app->last_error.details, "cannot be found; is its drive connected?"));
         assert(player_error_retry_label(&app->last_error) == NULL);
+        assert(strcmp(app->last_error.recovery_action_label, "Back to settings") == 0);
+        /* #5920: from About the card is the same, and its button goes back to About. */
+        player_app_set_view(app, VIEW_LIBRARY);
+        assert(!player_app_open_notices_from_about(app));
+        assert(app->active_view == VIEW_ERROR && !app->notices_from_about);
+        assert(strcmp(app->last_error.error_code, "BUILD_TOOLS_BLOCKED") == 0);
+        assert(strcmp(app->last_error.recovery_action_label, "Back to About") == 0);
+        player_app_error_recover(app);
+        assert(app->active_view == VIEW_LIBRARY);
         /* The link is something to remove: it goes, and the notice says only the link went. */
         player_app_set_view(app, VIEW_CONFIRM_REMOVE_TOOLS);
         player_app_remove_prerequisites(app);
@@ -17196,6 +17205,21 @@ static void test_tools_cards_lead_with_cause_from_settings(void) {
         assert(strcmp(app->settings_result, "There are no downloaded build tools to remove.") == 0);
     }
 #endif
+    /* #5920: About and Settings open the notices the same way, with the tools read from disk, and
+       Back returns to the one they were opened from; an open document closes first. */
+    for (int from_about = 0; from_about < 2; ++from_about) {
+        const PlayerView from = from_about ? VIEW_LIBRARY : VIEW_SETTINGS;
+        memset(&app->prerequisites.items, 0, sizeof(app->prerequisites.items));
+        player_app_set_view(app, from);
+        assert(from_about ? player_app_open_notices_from_about(app)
+                          : player_app_open_prerequisite_about(app));
+        assert(app->active_view == VIEW_PREREQ_ABOUT && app->prerequisites.items.count == 1u);
+        app->license_doc.open = true;
+        player_app_close_notices(app);
+        assert(app->active_view == VIEW_PREREQ_ABOUT && !app->license_doc.open);
+        player_app_close_notices(app);
+        assert(app->active_view == from && !app->notices_from_about);
+    }
     free(app);
     assert(test_remove_tree(root));
     puts("[PLAYER_STATE_TEST] tools cards lead with the cause from Settings PASS");
@@ -17491,6 +17515,10 @@ static void test_bundled_prerequisite_build(const char *self_executable) {
     assert(player_app_open_prerequisite_about(app));
     assert(app->prerequisites.item_count == 1);
     assert(strcmp(app->prerequisites.bundle_root, expected_root) == 0);
+    app->prerequisites.item_count = 0;
+    app->prerequisites.items.items[0].installed = false;
+    assert(player_app_open_notices_from_about(app)); /* #5920: About lists it too */
+    assert(app->prerequisites.item_count == 1 && app->prerequisites.items.items[0].installed);
     assert(player_app_request_license_folder(app));
     snprintf(path, sizeof(path), "%s%cnotices", expected_root, sep);
     assert(strcmp(app->requested_open_path, path) == 0);
