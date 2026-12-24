@@ -30472,8 +30472,8 @@ static void memstick_stop_card_outlived(PlayerApp *app, const char *root, bool s
 
     app->launch_time_ms = 20000u;
     if (stalled) {
-        append_boot_event_to_session(app, "BOOT_EVENT phase=stalled observation=no_new_flip "
-            "no_frame_vblanks=1800 seconds=30 ready=1 delay=2 wait=3 spin=4\n");
+        assert(append_runtime_event(app->boot_event_file_path, "BOOT_EVENT phase=stalled observation=no_new_flip "
+            "no_frame_vblanks=1800 seconds=30 ready=1 delay=2 wait=3 spin=4\n"));
         assert(!player_app_monitor_game_session(app, 50000u));
         assert(app->stalled_game_notice_visible);
         player_app_stop_stalled_game(app);
@@ -30484,9 +30484,9 @@ static void memstick_stop_card_outlived(PlayerApp *app, const char *root, bool s
     assert(!app->stalled_game_notice_visible);
 
     /* What it still writes opens no window and no notice; a second Stop keeps the reason. */
-    append_boot_event_to_session(app, "BOOT_EVENT phase=window_ready backend=synthetic\n");
-    append_boot_event_to_session(app, "BOOT_EVENT phase=stalled observation=no_new_flip "
-        "no_frame_vblanks=2400 seconds=40 ready=5 delay=6 wait=7 spin=8\n");
+    assert(append_runtime_event(app->boot_event_file_path, "BOOT_EVENT phase=window_ready backend=synthetic\n"));
+    assert(append_runtime_event(app->boot_event_file_path, "BOOT_EVENT phase=stalled observation=no_new_flip "
+        "no_frame_vblanks=2400 seconds=40 ready=5 delay=6 wait=7 spin=8\n"));
     assert(!player_app_child_window_ready(app) && !app->stalled_game_notice_visible);
     player_app_stop_game(app);
     assert(player_app_game_stopping(app) && !app->last_error.error_code[0]);
