@@ -3083,8 +3083,11 @@ static uint32_t do_files(uint32_t param, uint32_t size, const char *game, const 
 }
 
 /* The utility's size text: divide by 1024 through B, KB, MB and GB until the
- * value is below 1024, then "<n> <unit>" ("1 GB" on the PSP in getsize.expected).
- * Free space rounds down; needed and overwrite space round up. */
+ * value is below 1024, then "<n> <unit>". PSP recordings show "96 KB" and "128 KB"
+ * (sizes.expected) and "922 MB" (PSP-HLE-SAVEDATA-GETSIZE-001). The step to GB is
+ * PPSSPP's: the "1 GB" and "15 GB" free space in pspautotests is the emulator's own
+ * (commits d833ba8 and 071a2a6), and the PSP recording before it (b2d726c) reads
+ * "1834 MB". Free space rounds down; needed, overwrite and used space round up. */
 static void savedata_space_text(uint64_t bytes, int round_up, char *out, size_t cap) {
     static const char *const units[] = { "B", "KB", "MB", "GB" };
     for (size_t i = 0; i < sizeof(units) / sizeof(units[0]); i++) {
@@ -3122,6 +3125,21 @@ static int savedata_free_space(SavedataFree *f) {
 #define SAVEDATA_MSFREE_BYTES   20u     /* SceUtilitySavedataMsFreeInfo */
 #define SAVEDATA_MSDATA_BYTES   64u     /* SceUtilitySavedataMsDataInfo: names + used info */
 #define SAVEDATA_USEDDATA_BYTES 28u     /* SceUtilitySavedataUsedDataInfo */
+
+/* SceUtilitySavedataUsedDataInfo for `bytes`, a whole number of clusters: clusters, KB, the KB as
+ * text, then KB and text again counted in 32 KB clusters, which CLUSTER already is. The texts are
+ * in pspautotests tests/utility/savedata/sizes.expected (revision 071a2a6f, recorded on a PSP).
+ * UNMEASURED: the rounding from 1 MB up, which is PPSSPP's (SavedataParam::GetSizes). The longest
+ * text, "1023 MB", fits the 8-byte field with its NUL. */
+static void wr_used_space(uint32_t info, uint64_t bytes) {
+    char text[24];
+    savedata_space_text(bytes, 1, text, sizeof(text));
+    MEM_W32(info + 0, (uint32_t)(bytes / CLUSTER));
+    MEM_W32(info + 4, (uint32_t)(bytes / 0x400u));
+    wr_fixed(info + 8, text, 8);
+    MEM_W32(info + 16, (uint32_t)(bytes / 0x400u));
+    wr_fixed(info + 20, text, 8);
+}
 
 static uint32_t do_sizes(uint32_t param, uint32_t size, const char *game) {
     uint32_t msFree = savedata_optional_pointer(param, size, SDP_msFree);
@@ -3163,10 +3181,12 @@ static uint32_t do_sizes(uint32_t param, uint32_t size, const char *game) {
     }
     int sizes_no_data = 0;
     if (msData) {
-        /* info block at +36: used clusters/KB of the named save (0 if absent) */
+        /* info block at +36: the used space of the named save (0 if absent) */
         if (data_state > 0) {
             if (!savedata_recover(dir)) return ERR_SIZES_ACCESS_ERROR_UNMEASURED;
-            uint64_t used = 0;
+            /* The save's folder takes a cluster of its own: three small files are 4 clusters
+             * (PSP: sizes.expected). */
+            uint64_t used = CLUSTER;
             char **names = NULL;
             size_t name_count = 0;
             /* A save that cannot be listed in full has no known size: an access error, as for
@@ -3183,11 +3203,7 @@ static uint32_t do_sizes(uint32_t param, uint32_t size, const char *game) {
                 used += (fsize + CLUSTER - 1) / CLUSTER * CLUSTER;
             }
             free_names(names, name_count);
-            MEM_W32(msData + 36, (uint32_t)(used / CLUSTER));
-            MEM_W32(msData + 40, (uint32_t)(used / 0x400));
-            wr_fixed(msData + 44, "", 8);
-            MEM_W32(msData + 52, (uint32_t)(used / 0x400));
-            wr_fixed(msData + 56, "", 8);
+            wr_used_space(msData + 36, used);
         } else {
             /* PPSSPP SavedataParam::GetSizes: a SIZES query for a save that does NOT exist
              * zeroes the used-space block and returns SIZES_NO_DATA — that's how the game
@@ -3214,11 +3230,7 @@ static uint32_t do_sizes(uint32_t param, uint32_t size, const char *game) {
         uint64_t sizes[4] = { MEM_R32(param + SDP_icon0 + 8), MEM_R32(param + SDP_icon1 + 8),
                               MEM_R32(param + SDP_pic1 + 8), MEM_R32(param + SDP_snd0 + 8) };
         for (int i = 0; i < 4; i++) total += ((sizes[i] + CLUSTER - 1) / CLUSTER) * CLUSTER;
-        MEM_W32(ud + 0, (uint32_t)(total / CLUSTER));
-        MEM_W32(ud + 4, (uint32_t)(total / 0x400));
-        wr_fixed(ud + 8, "", 8);
-        MEM_W32(ud + 16, (uint32_t)(total / 0x400));
-        wr_fixed(ud + 20, "", 8);
+        wr_used_space(ud, total);
     }
     return sizes_no_data ? ERR_SIZES_NO_DATA : 0;
 }

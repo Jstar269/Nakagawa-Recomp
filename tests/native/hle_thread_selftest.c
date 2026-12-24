@@ -23910,6 +23910,68 @@ static uint32_t sdt_sizes_slot1(void) {
     return sr_savedata_execute(SDT_PARAM);
 }
 
+/* A SceUtilitySavedataUsedDataInfo: clusters, KB and text, then the 32 KB cluster's KB and text,
+ * each text zero-filled to its 8 bytes. */
+static int sdt_used_space_is(uint32_t info, uint32_t clusters, const char *text) {
+    char field[8] = { 0 };
+    memcpy(field, text, strlen(text) < 8u ? strlen(text) : 8u);
+    return MEM_R32(info) == clusters && MEM_R32(info + 4u) == clusters * 32u &&
+           getsize_guest_bytes_are(info + 8u, field) && MEM_R32(info + 16u) == clusters * 32u &&
+           getsize_guest_bytes_are(info + 20u, field);
+}
+
+/* SIZES of <NKSIZES><save> through msData, and of a save to be made with `size` bytes of data
+ * through usedData. Both output blocks and the words after them are preset to 0x5a. */
+static uint32_t sdt_sizes_of(const char *save, uint32_t size) {
+    sdt_param(8u /* SIZES */, "NKSIZES", "OTHER", "NEW.BIN");
+    memset(SR_HOST_LINEAR(SDT_BLOBS), 0x5a, 0x200u);
+    fd_guest_copy(SDT_BLOBS + 0u, "NKSIZES", 8u);
+    fd_guest_copy(SDT_BLOBS + 16u, save, (uint32_t)strlen(save) + 1u);
+    MEM_W32(SDT_PARAM + 0x7cu, size);
+    MEM_W32(SDT_PARAM + 0x5d4u, SDT_BLOBS);
+    MEM_W32(SDT_PARAM + 0x5d8u, SDT_BLOBS + 0x100u);
+    return sr_savedata_execute(SDT_PARAM);
+}
+
+/* #5624: the used space SIZES reports, for the save that exists (msData) and for the one to be
+ * made (usedData). The first case is pspautotests tests/utility/savedata/sizes (revision
+ * 071a2a6f, recorded on a PSP): a save made with MAKEDATASECURE and WRITEDATA, 16 bytes each. */
+static void test_savedata_sizes_used_space(void) {
+    static const char root[] = HLE_BUILD_ROOT "/hle_savedata_sizes";
+    const uint32_t made = SDT_BLOBS + 0x100u;
+    char *old = sdt_root_begin(root);
+    sr_hle_init();
+    sr_hle_test_register_iofilemgr();
+    sdt_param(13u /* MAKEDATASECURE */, "NKSIZES", "ABC", "DATA.BIN");
+    MEM_W32(SDT_PARAM + 0x7cu, 16u);
+    expect(sr_savedata_execute(SDT_PARAM) == 0u, "MAKEDATASECURE makes the save to be sized");
+    sdt_param(18u /* WRITEDATA */, "NKSIZES", "ABC", "OTHER.BIN");
+    MEM_W32(SDT_PARAM + 0x7cu, 16u);
+    expect(sr_savedata_execute(SDT_PARAM) == 0u, "WRITEDATA adds a second file to it");
+
+    /* MUTANT: the folder's cluster is not counted -- 3 clusters, "96 KB", for msData. */
+    expect(sdt_sizes_of("ABC", 16u) == 0u && sdt_used_space_is(SDT_BLOBS + 36u, 4u, "128 KB"),
+           "SIZES of a save with three small files is 4 clusters and \"128 KB\" (PSP: sizes)");
+    expect(sdt_used_space_is(made, 3u, "96 KB"),
+           "SIZES of a save to be made with 16 bytes is 3 clusters and \"96 KB\" (PSP: sizes)");
+    expect(MEM_R32(SDT_BLOBS + 64u) == 0x5a5a5a5au && MEM_R32(made + 28u) == 0x5a5a5a5au,
+           "SIZES writes nothing after either used-space block");
+
+    /* A save that does not exist has no folder to count. The zeroed block is PPSSPP's. */
+    expect(sdt_sizes_of("NONE", 16u) == 0x801103c7u && sdt_used_space_is(SDT_BLOBS + 36u, 0u, "") &&
+               sdt_used_space_is(made, 3u, "96 KB"),
+           "SIZES of a save that does not exist is SIZES_NO_DATA with no used space, and still "
+           "sizes the save to be made");
+
+    /* From 1 MB up (UNMEASURED, rounded up as PPSSPP does), and the longest text the field takes. */
+    expect(sdt_sizes_of("ABC", 0x100000u) == 0u && sdt_used_space_is(made, 34u, "2 MB"),
+           "SIZES of a save to be made with 1 MB rounds its text up to \"2 MB\"");
+    expect(sdt_sizes_of("ABC", 0x3fef0000u) == 0u && sdt_used_space_is(made, 32736u, "1023 MB") &&
+               MEM_R32(made + 28u) == 0x5a5a5a5au,
+           "the longest size text, \"1023 MB\", fits its field with the NUL");
+    sdt_root_end(root, old);
+}
+
 static void test_savedata_directory_read_error(void) {
     static const char root[] = HLE_BUILD_ROOT "/hle_savedata_dir_read";
     static const char *const any[] = { "<>", NULL };
@@ -23965,8 +24027,9 @@ static void test_savedata_directory_read_error(void) {
 
     /* SIZES: listing 1 of the save is the one that counts its files. */
     sr_savedata_test_dir_read_error(NULL, 0, 0);
-    expect(sdt_sizes_slot1() == 0u && MEM_R32(SDT_BLOBS + 36u) == 3u,
-           "SIZES with no read error counts the save's three clusters");
+    expect(sdt_sizes_slot1() == 0u && MEM_R32(SDT_BLOBS + 36u) == 4u,
+           "SIZES with no read error counts a cluster for each of the save's three files and one "
+           "for its folder");
     sr_savedata_test_dir_read_error("NKRDERRSLOT1", 1, 3);
     expect(sdt_sizes_slot1() == 0x801103c5u && MEM_R32(SDT_BLOBS + 36u) == 0x5a5a5a5au,
            "SIZES whose file listing fails partway is SIZES_ACCESS_ERROR, not a smaller size");
@@ -85020,6 +85083,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_savedata_recovery_refused_named();
     test_savedata_refused_names_kept_apart();
     test_savedata_nested_outputs();
+    test_savedata_sizes_used_space();
     test_savedata_directory_read_error();
     test_utility_dialog_measured_states();
     test_osk_nested_ranges();
