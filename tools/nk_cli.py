@@ -2264,7 +2264,7 @@ def _android_sdl3_include(environ: Mapping[str, str]) -> Path | None:
 
     SDL3's public headers are the same on every platform, so the host's own (the player's
     toolchain, or the distribution's) serve: SDL3_DIR, then the include folder beside the gcc
-    on PATH, then the system folders.
+    on PATH, then the system folders, then whatever a build for this PC would use (#5956).
     """
     candidates: list[Path] = []
     if environ.get("SDL3_DIR"):
@@ -2273,6 +2273,24 @@ def _android_sdl3_include(environ: Mapping[str, str]) -> Path | None:
     if gcc:
         candidates.append(Path(gcc).resolve().parent.parent / "include")
     candidates.extend(_SYSTEM_INCLUDE_DIRS)
+    found = next((folder for folder in candidates if _sdl3_include_has_headers(folder)), None)
+    return found if found is not None else _pc_build_sdl3_include()
+
+
+def _pc_build_sdl3_include() -> Path | None:
+    """The SDL3 headers a package build for this PC compiles against, or None.
+
+    The build's own discovery comes first: on Windows it also looks in MSYS_PATH and MSYS2's
+    default folder when no gcc is on PATH, and on Linux it asks pkg-config. An unpacked Linux
+    release on a system without SDL3 then has the headers beside its player.
+    """
+    import nk_doctor_checks
+
+    candidates: list[Path] = []
+    with contextlib.suppress(nk_doctor_checks.Sdl3ProviderError, OSError):
+        candidates.append(nk_doctor_checks.discover_sdl3_provider().include_dir)
+    if _linux_host():
+        candidates.append(_linux_install_bin() / "include")
     return next((folder for folder in candidates if _sdl3_include_has_headers(folder)), None)
 
 

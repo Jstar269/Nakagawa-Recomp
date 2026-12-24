@@ -616,7 +616,8 @@ the export after a restart, so then Build replaces the folder without that note.
   `ANDROID_SDK_ROOT`, or the SDK manager's default folder). Another NDK version is used only
   when named.
 - **SDL3's headers** come from the PC's build tools (the player's toolchain, or the
-  distribution's SDL3 development package). The build copies the `SDL3/` and `SDL3_ttf/`
+  distribution's SDL3 development package), found where a build for the PC finds them. In an
+  unpacked Linux release on a system without SDL3 they are the ones beside the player. The build copies the `SDL3/` and `SDL3_ttf/`
   header folders alone into `cache/android-sdl3/`, so the host's own C library headers never
   shadow the NDK's.
 

@@ -3523,8 +3523,48 @@ class AndroidPackageExportTests(unittest.TestCase):
                                                     self.user, environ)
         # Without SDL3 headers it stops by name.
         with self.assertRaisesRegex(self.nk_cli.PackageBuildError, "ANDROID_SDL3_HEADERS_MISSING"), \
-                mock.patch.object(self.nk_cli, "_SYSTEM_INCLUDE_DIRS", ()):
+                mock.patch.object(self.nk_cli, "_SYSTEM_INCLUDE_DIRS", ()), \
+                mock.patch.object(self.nk_cli, "_pc_build_sdl3_include", return_value=None):
             self.nk_cli._android_export_environment(args, self.user, {"ANDROID_HOME": str(sdk), "PATH": ""})
+
+    def test_an_export_finds_the_sdl3_headers_a_pc_build_uses(self) -> None:
+        """#5956: with no SDL3 beside a gcc on PATH, an export asks the PC build's own discovery,
+        and in an unpacked Linux release it takes the headers beside the player."""
+        import nk_doctor_checks  # noqa: PLC0415
+
+        missing = nk_doctor_checks.Sdl3ProviderError("SDL3 dependency is missing.")
+        include = self._host_include()
+        release = self.root / "release" / "bin"
+        (release / "include" / "SDL3").mkdir(parents=True)
+        (release / "include" / "SDL3" / "SDL_version.h").touch()
+        for name, linux, provider, expected in (
+            ("MSYS2 off PATH", False, mock.Mock(include_dir=include), include),
+            ("a Linux release", True, missing, release / "include"),
+            ("a Linux PC with its own SDL3", True, mock.Mock(include_dir=include), include),
+            ("a Windows PC without MSYS2", False, missing, None),
+        ):
+            with self.subTest(case=name), \
+                    mock.patch.object(self.nk_cli, "_SYSTEM_INCLUDE_DIRS", ()), \
+                    mock.patch.object(self.nk_cli, "_linux_host", return_value=linux), \
+                    mock.patch.object(self.nk_cli, "_linux_install_bin", return_value=release), \
+                    mock.patch.object(nk_doctor_checks, "discover_sdl3_provider",
+                                      side_effect=[provider]):
+                self.assertEqual(self.nk_cli._android_sdl3_include({"PATH": ""}), expected)
+
+    @unittest.skipUnless(os.name == "nt", "SKIP: MSYS2 is a Windows toolchain")
+    def test_msys2_is_found_without_being_on_the_path(self) -> None:
+        import nk_doctor_checks  # noqa: PLC0415
+
+        include = self._host_include()
+        root = include.parent
+        (include / "SDL3" / "SDL.h").touch()
+        for name in ("lib/libSDL3.dll.a", "bin/SDL3.dll"):
+            (root / name).parent.mkdir()
+            (root / name).touch()
+        with mock.patch.dict(os.environ, {"PATH": "", "MSYS_PATH": str(root / "bin"),
+                                          "SDL3_DIR": "", "SDL3_PATH": ""}), \
+                mock.patch.object(nk_doctor_checks, "_validate_pe_x64", return_value=(True, "")):
+            self.assertEqual(self.nk_cli._android_sdl3_include(os.environ), include)
 
     def test_both_package_routes_key_the_apk_sdl3_alike(self) -> None:
         """#3967: nk_cli and the planner derive one cache key for an Android build, and it
