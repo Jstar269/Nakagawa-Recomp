@@ -9113,6 +9113,17 @@ static void test_android_exported_file_replaces_an_installed_build(void) {
     NkAndroidInboxReport changing = report;
     assert(player_android_inbox_pending(&changing) && !player_android_inbox_pending(&changing));
     assert(!player_android_inbox_notice(&game, &game, &changing, false, &notice));
+    /* That copy with a damaged file under its intact completion record: the import record names it,
+       but it is the installed build and not an older one (#5423). Failing before: "an older one". */
+    char damaged[NK_MAX_PATH * 3];
+    assert(snprintf(damaged, sizeof(damaged), "%s/packages/%s/%s", inbox, disc, ANDROID_DEMO_LIBRARY) <
+           (int)sizeof(damaged));
+    assert(nk_platform_file_exists(damaged));
+    write_text_file(damaged, "damaged");
+    report = assert_android_inbox_probe(inbox, destination, &game, save, NK_ANDROID_INBOX_UNUSABLE);
+    assert(report.installed_plays && !report.inbox_imported);
+    assert(player_android_inbox_notice(&game, &game, &report, false, &notice) &&
+           strcmp(notice.state, NK_UI_EN_TITLE_INBOX_UNUSABLE) == 0 && notice.plays && !notice.replace);
     puts("[PLAYER_STATE_TEST] A newer exported file replaces the installed build PASS");
     assert(nk_platform_remove_tree(pc, NULL));
     assert(nk_platform_remove_tree(inbox, NULL));

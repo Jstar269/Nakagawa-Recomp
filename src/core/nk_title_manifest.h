@@ -426,7 +426,8 @@ typedef struct {
     /* DIFFERENT or UNUSABLE, with an installed package that plays: the inbox copy is the one
        Import last installed (its import record, imported-packages/<DISC>.json), so it is not
        needed: the installed build has replaced it since (#4942), or this version of the app
-       refuses the copy and not the installed build (#5423). */
+       refuses the copy and not the installed build (#5423). Never a copy of the build that is
+       installed now. */
     bool inbox_imported;
     /* SAME, or `inbox_imported`, with an installed package that plays: the space the inbox copy
        takes, which nothing needs (#4577). 0 otherwise, or when it could not be read. */

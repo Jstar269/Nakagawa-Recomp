@@ -7096,8 +7096,11 @@ NkAndroidInboxComparison nk_title_manifest_compare_android_package(
         snprintf(inbox_completion, sizeof(inbox_completion), "%s", packages[1].completion_digest);
     /* A refused copy that the record names is the old one too, for example after an app update
        (#5423). Its files may really be damaged under an intact completion record: it is still a
-       copy this app imported once and no longer needs, so it is not reported as a problem. */
+       copy this app imported once and no longer needs, so it is not reported as a problem. The
+       record names the installed build too until another replaces it: a refused copy of that one
+       is no older build but a damaged copy, and keeps its notice. */
     out->inbox_imported = out->installed_plays && inbox_completion[0] &&
+                          strcmp(inbox_completion, packages[0].completion_digest) != 0 &&
                           android_record_names(root, ANDROID_IMPORT_RECORDS, disc, inbox_completion);
     if (out->installed_plays && (result == NK_ANDROID_INBOX_SAME || out->inbox_imported))
         out->inbox_bytes = android_inbox_copy_bytes(inbox, disc);
