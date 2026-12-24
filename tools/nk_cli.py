@@ -5114,6 +5114,9 @@ def _package_promote(st: Any) -> int:
         else:
             print("CACHE: AOT regenerated for changed cache key")
     reporter.log(f"PACKAGE: {target_dir}")
+    # Beside the planner's own PACKAGE_BUILD_TIMES line, which ends before this step.
+    reporter.log(f"PACKAGE_CHECK_TIME: {time.perf_counter() - package_started:.1f} s to copy, check "
+                 "and install the package")
     reporter.report("package", "PASS", f"Package checked and ready: {target_dir}")
     if stage_observer is not None:
         stage_observer(

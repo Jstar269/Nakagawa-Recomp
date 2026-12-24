@@ -395,6 +395,41 @@ def _host_package_build_jobs(chunk_target_bytes: str | None = None,
     return plan.jobs, plan.reason
 
 
+def _compile_steps(
+    build_dir: Path, executable: Path, font_dir: Path, began_ns: int, ended_ns: int
+) -> tuple[dict[str, float], str]:
+    """How long the parts of ``make compile`` took, read from the times of the files it wrote.
+
+    Make writes the link's object list when every object and font is there and then links, so that
+    list ends the compiling and the executable ends the link; the copy step follows. A list from an
+    earlier build means that nothing was linked. The second value says how many fonts were made
+    beside the compiling, and when the last one was ready.
+    """
+    def written(path: Path) -> int:
+        try:
+            return path.stat().st_mtime_ns
+        except OSError:
+            return 0
+
+    linking = written(build_dir / "link-objects.rsp")
+    if linking < began_ns:
+        steps = {"compile": ended_ns - began_ns}
+    else:
+        linked = max(linking, written(executable))
+        steps = {"compile": linking - began_ns, "link": linked - linking, "copy": ended_ns - linked}
+    fonts = [made for made in map(written, font_dir.glob("*.pgf")) if made >= began_ns]
+    note = (f"{len(fonts)} fonts made beside the compiling, the last after "
+            f"{(max(fonts) - began_ns) / 1e9:.1f} s" if fonts else "no fonts made")
+    return {name: max(0, spent) / 1e9 for name, spent in steps.items()}, note
+
+
+def _build_times_line(steps: Mapping[str, float], fonts: str, plan: PackageBuildPlan) -> str:
+    """The build log's one line on where the time went and what bound the compile jobs (#4265)."""
+    spent = ", ".join(f"{name} {seconds:.1f} s" for name, seconds in steps.items())
+    return (f"PACKAGE_BUILD_TIMES: {spent}, total {sum(steps.values()):.1f} s; {fonts}; "
+            f"{plan.jobs} compile jobs (limit: {plan.limit})")
+
+
 def _make_build_targets(*, native_only: bool, aot_stage: bool = False) -> tuple[str, ...]:
     """Return the Make targets a package build runs, in order.
 
@@ -2389,6 +2424,14 @@ def build_package(
     """
     from nk_core import package_cache
 
+    step_began = time.perf_counter()
+    steps: dict[str, float] = {}
+
+    def step_ended(name: str) -> None:
+        nonlocal step_began
+        now = time.perf_counter()
+        steps[name], step_began = now - step_began, now
+
     if target not in PACKAGE_TARGETS:
         raise PackageRouteError(
             "PACKAGE_INVALID_TARGET",
@@ -2817,7 +2860,10 @@ def build_package(
             build_environment["CODEGEN_USER_ARGS"] = codegen_args
             build_environment["SYMBOL_MAP"] = snapshot
             make_overrides = (f"SYMBOL_MAP={snapshot}", f"CODEGEN_USER_ARGS={codegen_args}")
+        fonts_made = "no fonts made"
+        step_ended("analysis")
         for make_target in _make_build_targets(native_only=pregenerated, aot_stage=aot_stage):
+            make_began_ns = time.time_ns()
             jobs = build_jobs
             job_plan = jobs_plan
             if make_target == "compile":
@@ -2861,6 +2907,13 @@ def build_package(
                 raise PackageRouteError(
                     "PACKAGE_BUILD_FAILED", f"{make_display_name} exited with status {returncode}"
                 )
+            step_ended("translation" if make_target == "pipeline" else make_target)
+            if make_target == "compile":
+                parts, fonts_made = _compile_steps(
+                    build_workspace, build_workspace / package_executable_name(selected_name, target),
+                    make_root / build_environment.get("BUILD_ROOT", "build") / "project-font",
+                    make_began_ns, time.time_ns())
+                steps.update(parts)
 
         current_input_hashes = _hash_package_inputs(
             manifest_path, game_elf, selected_modules, module_input_paths, psp_header
@@ -3052,6 +3105,8 @@ def build_package(
             raise PackageRouteError("PACKAGE_BUILD_INCOMPLETE", package_reason)
         if build_workspace != output_dir:
             _promote_package(build_workspace, output_dir)
+        step_ended("checking")
+        print(_build_times_line(steps, fonts_made, job_plan), flush=True)
         return package
     finally:
         if own_ace_stage:

@@ -270,6 +270,42 @@ class TitleCodegenPlanTests(unittest.TestCase):
         self.assertEqual(targets(native_only=False, aot_stage=True), ("pipeline",))
         self.assertEqual(targets(native_only=True, aot_stage=True), ("pipeline",))
 
+    def test_the_compile_steps_are_read_from_the_files_make_wrote(self) -> None:
+        """#4265: one build's log says how long compiling, linking and the fonts took."""
+        second = 1_000_000_000
+        began = 1_000 * second
+        with tempfile.TemporaryDirectory() as temporary:
+            build = Path(temporary)
+            fonts = build / "project-font"
+            fonts.mkdir()
+
+            def write(name: str, after_seconds: float) -> None:
+                path = build / name
+                path.write_bytes(b"x")
+                made = began + int(after_seconds * second)
+                os.utime(path, ns=(made, made))
+
+            def steps() -> tuple[dict[str, float], str]:
+                return title_codegen_plan._compile_steps(
+                    build, build / "game", fonts, began, began + 100 * second)
+
+            # Nothing linked: the list, the program and the fonts are an earlier build's.
+            for name in ("link-objects.rsp", "game", "project-font/old.pgf"):
+                write(name, -5)
+            self.assertEqual(steps(), ({"compile": 100.0}, "no fonts made"))
+            write("link-objects.rsp", 80)
+            write("game", 95)
+            write("project-font/one.pgf", 20)
+            write("project-font/two.pgf", 50.5)
+            measured, note = steps()
+            self.assertEqual(measured, {"compile": 80.0, "link": 15.0, "copy": 5.0})
+            self.assertEqual(note, "2 fonts made beside the compiling, the last after 50.5 s")
+        plan = title_codegen_plan.package_build_plan(cpu_count=24, available_bytes=64 * 1024**3)
+        self.assertEqual(
+            title_codegen_plan._build_times_line({"analysis": 1.0, **measured}, note, plan),
+            "PACKAGE_BUILD_TIMES: analysis 1.0 s, compile 80.0 s, link 15.0 s, copy 5.0 s, total 101.0 s; "
+            "2 fonts made beside the compiling, the last after 50.5 s; 8 compile jobs (limit: max)")
+
     def test_package_build_jobs_follow_memory_and_cpus(self) -> None:
         gib = 1024**3
         jobs = title_codegen_plan.package_build_jobs
@@ -1229,15 +1265,19 @@ class TitleCodegenPlanTests(unittest.TestCase):
                         target="android")
                 self.assertEqual(missing.exception.code, "PACKAGE_TOOLCHAIN_MISSING")
                 self.assertIn("ANDROID_SDL3_LIBDIR", str(missing.exception))
-                package = title_codegen_plan.build_package(
-                    self.synthetic,
-                    manifest_path=manifest_path,
-                    game_elf=game_elf,
-                    output_dir=output_dir,
-                    game_name="synthetic",
-                    make_command="make",
-                    target="android",
-                )
+                output = io.StringIO()
+                with contextlib.redirect_stdout(output):
+                    package = title_codegen_plan.build_package(
+                        self.synthetic,
+                        manifest_path=manifest_path,
+                        game_elf=game_elf,
+                        output_dir=output_dir,
+                        game_name="synthetic",
+                        make_command="make",
+                        target="android",
+                    )
+            self.assertRegex(output.getvalue(), r"(?m)^PACKAGE_BUILD_TIMES: analysis \S+ s, compile \S+ s, "
+                             r"checking \S+ s, total \S+ s; .*; \d+ compile jobs \(limit: \w+\)$")
             self.assertEqual(package["executable"]["path"], "libsynthetic.so")
             # #3957 hosted Android run: the notices treat the linked title library as the
             # project's output, which the real notice step then accepts without a third-party record.
