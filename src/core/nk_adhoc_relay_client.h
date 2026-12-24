@@ -39,6 +39,14 @@ bool nk_relay_client_is_shut_down(const NkAdhocRelayClient *client);
 
 typedef bool (*NkRelayTestResolveFn)(const char *host, uint8_t out_ipv4[4], void *ctx);
 void nk_relay_client_set_resolve_hook_for_test(NkRelayTestResolveFn fn, void *ctx);
+/* Puts one address in front of the resolved ones whose connect never ends, as a server that drops
+ * connections without an answer. */
+typedef enum NkRelayTestSilentAddr {
+    NK_RELAY_TEST_SILENT_NONE = 0,
+    NK_RELAY_TEST_SILENT_IPV4,
+    NK_RELAY_TEST_SILENT_IPV6
+} NkRelayTestSilentAddr;
+void nk_relay_client_set_silent_addr_for_test(NkRelayTestSilentAddr kind);
 /* Resolver jobs not yet freed, across all clients: a destroyed client's pending lookup runs on
  * detached and frees its job itself, so a test can wait for that. */
 unsigned nk_relay_client_resolve_jobs_live_for_test(void);

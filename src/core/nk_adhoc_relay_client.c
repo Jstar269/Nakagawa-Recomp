@@ -25,6 +25,7 @@
  *     literal fast path, and PTP slot reservation before consuming connect frames.
  *   - 2026-11-17: the lobby tries each resolved server address in turn; the DNS worker holds
  *     its own Winsock reference and a destroyed client's pending lookup runs on detached.
+ *     Since 2026-12-23 IPv4 ones come first, and one without an answer gives way to the next.
  *   - 2026-11-20: a PDP socket whose queue is full leaves the rest of its stream unread instead
  *     of dropping datagrams; nk_relay_client_is_shut_down.
  */
@@ -143,15 +144,22 @@ static unsigned relay_counter_read(RelayCounter *c) {
 #define NK_RELAY_PING_INTERVAL_MS UINT64_C(5000)
 #define NK_RELAY_MAX_ADDRS 8u
 
-/* The addresses a server name resolved to, in resolver order, each with the lobby and data
- * ports. The lobby tries them in turn until one connects (a name with AAAA and A records on a
- * host with no IPv6 route still reaches the server over IPv4). */
+/* A lobby connect that has not ended after this long gives way to the next address, if one is
+ * left: a server may drop the connections to one of its addresses without an answer, and the system
+ * waits about two minutes for one, long after the game has given up. */
+#define NK_RELAY_ADDR_WAIT_MS UINT64_C(2000)
+
+/* The addresses a server name resolved to, the IPv4 ones first and else in resolver order, each
+ * with the lobby and data ports. The lobby tries them in turn until one connects. IPv4 comes first
+ * because the protocol is an IPv4 one, and a server can have an IPv6 address on which its lobby does
+ * not answer (socom.cc, measured 2026-12-23). */
 typedef struct RelayAddrList {
     unsigned count;
     struct sockaddr_storage lobby[NK_RELAY_MAX_ADDRS];
     socklen_t lobby_len[NK_RELAY_MAX_ADDRS];
     struct sockaddr_storage data[NK_RELAY_MAX_ADDRS];
     socklen_t data_len[NK_RELAY_MAX_ADDRS];
+    bool silent[NK_RELAY_MAX_ADDRS]; /* tests only: a connect that never ends */
 } RelayAddrList;
 
 enum {
@@ -223,6 +231,7 @@ struct NkAdhocRelayClient {
     socklen_t data_addr_len;
     RelayAddrList addrs;
     unsigned addr_next;
+    uint64_t addr_since_ms; /* when the lobby's present connect started */
     int resolved;
     struct RelayResolveJob *resolve_job;
 
@@ -519,10 +528,51 @@ static void assign_sockaddr_ports(const struct sockaddr *src, socklen_t src_len,
     (void)src_len;
 }
 
+static NkRelayTestSilentAddr s_test_silent_addr;
+
+void nk_relay_client_set_silent_addr_for_test(NkRelayTestSilentAddr kind) { s_test_silent_addr = kind; }
+
+static void addr_list_copy(RelayAddrList *to, const RelayAddrList *from, unsigned i) {
+    const unsigned at = to->count++;
+    to->lobby[at] = from->lobby[i];
+    to->lobby_len[at] = from->lobby_len[i];
+    to->data[at] = from->data[i];
+    to->data_len[at] = from->data_len[i];
+    to->silent[at] = from->silent[i];
+}
+
+/* IPv4 before IPv6, each in the order it came. */
+static void addr_list_ipv4_first(RelayAddrList *list) {
+    RelayAddrList sorted;
+    memset(&sorted, 0, sizeof(sorted));
+    for (int v6 = 0; v6 < 2; v6++) {
+        for (unsigned i = 0u; i < list->count; i++) {
+            if ((list->lobby[i].ss_family == AF_INET6) == (v6 != 0)) addr_list_copy(&sorted, list, i);
+        }
+    }
+    *list = sorted;
+}
+
+/* Tests: one more address in front, of the asked family, whose connect never ends. */
+static void addr_list_add_silent(RelayAddrList *list, uint16_t lobby_port, uint16_t data_port) {
+    RelayAddrList with;
+    struct sockaddr_storage ss;
+    memset(&with, 0, sizeof(with));
+    memset(&ss, 0, sizeof(ss));
+    ss.ss_family = s_test_silent_addr == NK_RELAY_TEST_SILENT_IPV6 ? AF_INET6 : AF_INET;
+    assign_sockaddr_ports((const struct sockaddr *)&ss, (socklen_t)sizeof(ss), lobby_port, data_port,
+                          &with.lobby[0], &with.lobby_len[0], &with.data[0], &with.data_len[0]);
+    with.silent[0] = true;
+    with.count = 1u;
+    for (unsigned i = 0u; i < list->count && with.count < NK_RELAY_MAX_ADDRS; i++)
+        addr_list_copy(&with, list, i);
+    *list = with;
+}
+
 static bool resolve_host_addrs(const char *host, uint16_t lobby_port, uint16_t data_port,
                                int extra_flags, NkRelayTestResolveFn hook_fn, void *hook_ctx,
                                RelayAddrList *out) {
-    out->count = 0u;
+    memset(out, 0, sizeof(*out));
     if (hook_fn) {
         uint8_t ip4[4] = {0};
         if (!hook_fn(host, ip4, hook_ctx)) return false;
@@ -557,6 +607,9 @@ static bool resolve_host_addrs(const char *host, uint16_t lobby_port, uint16_t d
         }
     }
     freeaddrinfo(res);
+    if (s_test_silent_addr != NK_RELAY_TEST_SILENT_NONE)
+        addr_list_add_silent(out, lobby_port, data_port);
+    addr_list_ipv4_first(out);
     return out->count > 0u;
 }
 
@@ -798,6 +851,11 @@ static bool lobby_connect_next(NkAdhocRelayClient *c) {
         c->lobby.remote_eof = 0;
         c->lobby.dead = 0;
         c->lobby.rx_len = 0u;
+        c->addr_since_ms = monotonic_ms();
+        if (c->addrs.silent[i]) {
+            c->lobby.connecting = 1;
+            return true;
+        }
         if (chan_connect_existing_tx(&c->lobby, (const struct sockaddr *)&c->lobby_addr,
                                      c->lobby_addr_len))
             return true;
@@ -806,9 +864,13 @@ static bool lobby_connect_next(NkAdhocRelayClient *c) {
     return false;
 }
 
-/* A lobby connect that failed before it ever connected moves on to the next address. */
+/* A lobby connect that failed before it ever connected, or that has had no answer for
+ * NK_RELAY_ADDR_WAIT_MS, moves on to the next address. The last address is waited for. */
 static void lobby_fall_back(NkAdhocRelayClient *c) {
-    if (c->lobby.dead && lobby_has_fallback(c)) (void)lobby_connect_next(c);
+    if (!lobby_has_fallback(c)) return;
+    if (c->lobby.dead || (c->lobby.connecting &&
+                          monotonic_ms() - c->addr_since_ms >= NK_RELAY_ADDR_WAIT_MS))
+        (void)lobby_connect_next(c);
 }
 
 static bool ensure_data_chan_connected(NkAdhocRelayClient *c, TcpChan *ch) {
