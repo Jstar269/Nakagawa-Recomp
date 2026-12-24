@@ -54,6 +54,7 @@
 #include "nk_json.h"
 #include "player_host.h"
 #include "nk_achievements.h"
+#include "nk_cheats.h"
 #include "nk_psp_keystore.h"
 #include "nk_ui_image.h"
 #include "nk_ui_text.h"
