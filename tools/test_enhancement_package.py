@@ -10366,7 +10366,8 @@ static int pad_refresh_live(void) { return 1; }
 static void vtime_refresh(void) {}
 static uint64_t s_vblank_episodes_served;
 int sr_perf_enabled;
-void sr_perf_vblank_wait(uint32_t owed_episodes) { (void)owed_episodes; }
+void sr_perf_vblank_wait(uint32_t uid, uint32_t owed) { (void)uid; (void)owed; }
+void sr_perf_update_begin(uint32_t uid) { (void)uid; }
 static void scheduler_service_pending(void) {
     while (next_vblank <= now) { counter++; s_vblank_episodes_served++; next_vblank += PERIOD_NS; }
 }

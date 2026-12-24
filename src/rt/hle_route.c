@@ -2125,6 +2125,8 @@ void sr_enhancement_update_begin(void) {
         sr_perf_hud_publish_updates(1, s_enh_hud_total);
     }
 #endif
+    /* Before a late pad hold: a VBLANK the hold runs across is one this update crossed. */
+    if (sr_perf_enabled) sr_perf_update_begin(sched_current_uid());
     if (!ace_pad_requested()) return;
     AcePadPlan *plan = ace_pad_plan();
     const int late = ace_effective()->pad != 0;

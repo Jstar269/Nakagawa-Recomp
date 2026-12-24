@@ -69,6 +69,19 @@ elsewhere). An owed wait is an update that reached its wait a period or more aft
 follows, whatever made it late; the existing `PERF_ATTRIB vblank_late` lines say which phase the
 late latches were in. Nothing here changes when a VBLANK is delivered.
 
+In a run with a 60 FPS game logic package a second line, `PERF_UPDATE_WAITS` (#4656), counts the
+logic updates by the first VBLANK wait that blocked in each. `on_time` waited for the VBLANK after its
+boundary. `overrun` had crossed a VBLANK the game had already been handed, so its own work was too
+long; `owed` had crossed one that was due but that only the wait itself delivered; `both` had crossed
+some of each. Each of those three waited a period more than it would have at once. `no_wait`
+reached the next update with no wait that blocked (`vblank_wait_test_first` skipped it, or it was
+refused), and `owed_multi` counts the updates of `owed` and `both` whose wait delivered two or more.
+`updates` is the sum of the first five. The line comes once a second (`scope=second`), at the end of
+each route window (`scope=window-<n>`, see [the route windows](#route-load-windows-and-same-run-ab-2574))
+and at the end of the run (`scope=run`). For the count of one match, give the route's steps that
+begin and end the match as a window. A pause or fast forward inside a window moves the VBLANKs under
+the updates, so leave both out of it.
+
 The CSV's `fps` and `present_submits` columns count presents, re-presents of one finished frame
 included. `new_frames` counts new game frames as the overlay does: a present of a framebuffer other
 than the previous present's, or of one the GE drew to (a clear-only draw counts), blitted into or the

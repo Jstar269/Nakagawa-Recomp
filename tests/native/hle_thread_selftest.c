@@ -1047,9 +1047,18 @@ void sr_perf_vblank_service(uint32_t delivered) { (void)delivered; }
  * VBLANKs its own service point delivered first (#4656). */
 unsigned g_vblank_wait_calls;
 uint32_t g_vblank_wait_owed[8];
-void sr_perf_vblank_wait(uint32_t owed_episodes) {
+uint32_t g_vblank_wait_uid;          /* the last wait's thread */
+void sr_perf_vblank_wait(uint32_t uid, uint32_t owed_episodes) {
     if (g_vblank_wait_calls < 8u) g_vblank_wait_owed[g_vblank_wait_calls] = owed_episodes;
     g_vblank_wait_calls++;
+    g_vblank_wait_uid = uid;
+}
+/* The same for a 60 FPS logic update's boundary. */
+unsigned g_update_begin_calls;
+uint32_t g_update_begin_uid;
+void sr_perf_update_begin(uint32_t uid) {
+    g_update_begin_calls++;
+    g_update_begin_uid = uid;
 }
 void sr_perf_phase_report(int force) { (void)force; }
 void sr_perf_shutdown(void) {}
@@ -74395,7 +74404,34 @@ static void test_vblank_wait_reports_owed_episodes(void) {
     expect(b && b->state == TH_WAIT_OBJ && b->wait_obj == VBLANK_WAIT_OBJ &&
                g_vblank_wait_calls == 1u && g_vblank_wait_owed[0] == 3u && s_vbl_count == 3u,
            "vblank wait: the wait's service point delivers the 3 owed and reports them");
+    expect(g_vblank_wait_uid == 0x2d22u, "vblank wait: the report names the waiting thread");
     liveness_finish_waiter(b);
+    /* A 60 FPS logic update's boundary is reported with its thread, with late pad sampling off and
+     * on alike, so its wait can be told from another thread's (PERF_UPDATE_WAITS).
+     * MUTANT: report it after the pad=late test -- the off case fails. */
+    for (int late = 0; late < 2; late++) {
+        if (late) {
+            pad_late_fixture();
+        } else {
+            reset_fixture();
+            sr_hle_init();
+        }
+        g_update_begin_calls = g_vblank_wait_calls = 0;
+        TCB *u = liveness_start_waiter(pad_update_then_wait_body, 0x2d23u, 30);
+        s_cur = -1;
+        expect(g_update_begin_calls == 1u && g_update_begin_uid == 0x2d23u,
+               "vblank wait: the update's boundary is reported with its thread");
+        if (late) vm_run(u);           /* the hold ends; the thread waits */
+        s_cur = -1;
+        expect(u && u->state == TH_WAIT_OBJ && g_vblank_wait_calls == 1u && g_vblank_wait_uid == 0x2d23u,
+               "vblank wait: the update's own wait is reported with the same thread");
+        liveness_finish_waiter(u);
+        if (late) pad_late_teardown();
+    }
+    sr_perf_enabled = 0;
+    g_update_begin_calls = 0;
+    sr_enhancement_update_begin();
+    expect(g_update_begin_calls == 0u, "vblank wait: with the counters off no boundary is reported");
     sr_perf_enabled = saved_enabled;
 }
 

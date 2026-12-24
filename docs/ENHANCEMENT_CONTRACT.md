@@ -730,8 +730,8 @@ declares.
   a scheduler service point. A VBLANK whose time has passed but that still waits for service is not in the count
   yet. The update then waits, the wait delivers that VBLANK before the thread registers, and the thread waits for
   the next one (`sched_vblank_block`, PSP-DISPLAY-002), as before the site. The runs do not
-  separate those updates from updates whose own guest and GE work overran the period; putting the rest down to
-  either needs a measurement that counts each case.
+  separate those updates from updates whose own guest and GE work overran the period. The `PERF_UPDATE_WAITS`
+  line ([`DEBUGGING.md`](DEBUGGING.md), #4656) counts each case for a match; no run of the title has recorded it yet.
 - **Package 17.0.0-pre1** (#5600, #5612) adds no site to 16.0.0-pre1 and gives options to two gated calls.
   - S1084, the guide who talks to the player outside a match (`gate_30hz_alt`), declares `runs_on_press` and
     `follows_gate`. Before, a CROSS that fell on an update the gate skips was lost, so the greeting after New Game took
