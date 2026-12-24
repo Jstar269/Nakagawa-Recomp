@@ -32188,8 +32188,14 @@ static void test_folder_calls_agree_between_places(void) {
                folder_test_path_call(sr_hle_test_io_dopen, "SYSDIR") < 64u,
            "a failed sceIoChdir, also one above the device, leaves the current folder");
     expect(ms_cell_path_call(MS_CELL_GETSTAT, "ms0:/ONE", 0u) == 0u &&
-               ms_cell_path_call(MS_CELL_GETSTAT, "ms0:/", 0u) == 0x80010016u,
+               ms_cell_path_call(MS_CELL_GETSTAT, "ms0:/", 0u) == 0x80010016u &&
+               ms_cell_path_call(MS_CELL_GETSTAT, "ms0:", 0u) == 0x80010016u,
            "the Memory Stick's top folder has no stat, as on a PSP");
+    expect(ms_cell_path_call(MS_CELL_GETSTAT, "ms0:/ONE/", 0u) == 0x80010016u &&
+               ms_cell_path_call(MS_CELL_GETSTAT, "ms0:/ONE/A.TXT", 0u) == 0u &&
+               ms_cell_path_call(MS_CELL_GETSTAT, "ms0:/ONE/A.TXT/", 0u) == 0x80010016u &&
+               ms_cell_path_call(MS_CELL_GETSTAT, "ms0:/NONE/", 0u) == 0x80010002u,
+           "a Memory Stick folder or file named with a slash at the end is refused, as on a PSP");
 
     char link[MAX_PATH + 32];
     snprintf(link, sizeof(link), "%s/data/loose/link", root);

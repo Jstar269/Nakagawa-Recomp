@@ -3130,12 +3130,18 @@ static uint32_t h_IoGetstat(CpuState *s) {
         int is_dir = 0;
         uint64_t fsize = 0;
         uint32_t refused = 0;
-        const int ms0 = ms0_stat_contained(path, &is_dir, &fsize, &refused);
+        /* Looked up without the slash at the end, which Windows takes for a missing file. */
+        char ms0_path[sizeof(path)];
+        size_t ms0_length = strlen(path);
+        memcpy(ms0_path, path, ms0_length + 1u);
+        while (ms0_length > 0u && path[ms0_length - 1u] == '/') ms0_path[--ms0_length] = '\0';
+        const int ms0 = ms0_stat_contained(ms0_path, &is_dir, &fsize, &refused);
         if (ms0 < 0) return refused;
-        /* The Memory Stick's top folder has no stat (stat.expected, "the volume root"). */
-        const char *ms0_name = NULL;
-        if (ms0 > 0 && sr_ms0_device_path(path) && sr_ms0_classify(path, &ms0_name) == SR_MS0_OWNED &&
-            ms0_name && !ms0_name[strspn(ms0_name, "/\\")])
+        /* A PSP answers EINVAL for the Memory Stick's top folder (stat.expected, "the volume root")
+         * and for a folder or file named with a slash at the end (PSP-3000, #5619 and #5622; on
+         * fatms0: inferred). A missing name with such a slash is unmeasured and stays not found. */
+        if (ms0 > 0 && sr_ms0_device_path(path) &&
+            (path[ms0_length] || ms0_path[ms0_length - 1u] == ':'))
             return 0x80010016u;
         if (ms0 > 0) {
             ms0_stat_write(path, st, is_dir, fsize);

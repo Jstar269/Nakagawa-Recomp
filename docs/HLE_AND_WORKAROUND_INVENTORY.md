@@ -494,6 +494,7 @@ Semantic handler census: **660** handlers across **30** API families, covering *
   - Limitation: only the Memory Stick host leg is held to the recorded shape; the PSP's ctime/atime/mtime are written as zero, the disc, data-archive and flash0 legs have no recorded stat cell, and the SceIoStat pointer is not validated (#341)
   - Evidence: PSPAutotests tests/io/stat/stat.expected (1a9e6c31, recorded on a PSP): an ms0 file reports mode 0x21ff attr 0x0020 and its size, a directory mode 0x11ff attr 0x0010, bytes [0..63] are written and st_private is left untouched
   - Evidence: PSPAutotests tests/io/stat/stat.expected (1a9e6c31, recorded on a PSP): the ms0 volume root returns 0x80010016
+  - Evidence: PSP-3000 6.61, probe case hle-io-names (#5619, #5622): an ms0 folder or file named with a slash at the end returns 0x80010016
   - Evidence: tests/native/hle_thread_selftest.c:test_ms0_unified_namespace
   - Evidence: tests/native/hle_thread_selftest.c:test_folder_calls_agree_between_places
 - **`h_IoIoctl`** (`sceIo`): `sceIoIoctl` (0x63632449)
