@@ -16809,6 +16809,21 @@ static bool lost_by_silence(CpuState *cpu, int conns) {
     return closed;
 }
 
+/* A pause of LOST_PAUSE_MS of host time, longer than the server lets a player be silent. The other
+ * player's game goes on. */
+enum { LOST_PAUSE_LIMIT_MS = 8000, LOST_PAUSE_MS = 9000 };
+static uint64_t s_lost_pause_end;
+static SrPauseFrame lost_pause_frame(void) {
+    if (!s_lost_pause_end) s_lost_pause_end = sr_host_monotonic_ms() + (uint64_t)LOST_PAUSE_MS;
+    s_lost_peer->ops->pump(s_lost_peer);
+#ifdef _WIN32
+    Sleep(10u);
+#else
+    adh_p2_usleep(10000ul);
+#endif
+    return sr_host_monotonic_ms() >= s_lost_pause_end ? SR_PAUSE_FRAME_RESUME : SR_PAUSE_FRAME_CONTINUE;
+}
+
 static void lost_main_fn(CpuState *cpu) {
     static const uint8_t peer_mac[6] = {0x02u, 0x54u, 0x54u, 0x54u, 0x54u, 0x54u};
     const uint8_t grp[8] = {'L', 'O', 'S', 'T', 'G', 'R', 'P', '1'};
@@ -16851,6 +16866,30 @@ static void lost_main_fn(CpuState *cpu) {
              "ptp=%d connect=0x%08x)", adh_state(), s_adh_events, pdp, lsn, ptp, conn_rc);
     expect(in_match, msg);
     if (!in_match) goto cleanup;
+
+    /* A paused game keeps its place: the server closes a lobby silent for 8 seconds, the pause takes 9.
+     * MUTANT: no sr_sched_pause_keep_alive -- the server closes the game's lobby in the pause. */
+    static const SrPauseHost pause_host = {.frame = lost_pause_frame};
+    const SrPauseHost *old_host = sr_sched_pause_host;
+    const int drops0 = atomic_load(&s_lost_srv->silence_drops);
+    const uint64_t pauses0 = sched_pause_count();
+    s_lost_pause_end = 0u;
+    atomic_store(&s_lost_srv->silence_limit_ms, LOST_PAUSE_LIMIT_MS);
+    sr_sched_pause_host = &pause_host;
+    const SrPauseVerdict asked = sched_pause_request(SR_PAUSE_SRC_SCRIPT);
+    for (int w = 0; w < 20 && sched_pause_count() == pauses0; w++) lost_step(cpu);
+    sr_sched_pause_host = old_host;
+    atomic_store(&s_lost_srv->silence_limit_ms, 0);
+    for (int w = 0; w < 20; w++) lost_step(cpu);
+    const int drops = atomic_load(&s_lost_srv->silence_drops) - drops0;
+    snprintf(msg, sizeof(msg), "lost: a paused game keeps its place in the match (verdict %d pauses %u closed %d "
+             "state %u events %u)", (int)asked, (unsigned)(sched_pause_count() - pauses0), drops, adh_state(),
+             s_adh_events);
+    expect(asked == SR_PAUSE_ACCEPTED && sched_pause_count() == pauses0 + 1u && drops == 0 && adh_state() == 1u &&
+               s_adh_events == 1u, msg);
+    expect(lost_pdp_works(cpu, peer_pdp, self_mac, pdp, 'p') && lost_pdp_send(cpu, pdp) == 0u,
+           "lost: its socket still works after the pause");
+    if (drops) goto cleanup;
 
     /* The server closes the silent lobby and leaves the data streams open. The game gets its event
      * and, if it ignores that, the answer of a lost data stream from every socket. What a PDP socket
@@ -16924,6 +16963,7 @@ cleanup:
     (void)adh(0xa62c6f57u /* AdhocTerm */, 0u, 0u, 0u);
     (void)adh(ADH_NID_TERM, 0u, 0u, 0u);
     (void)net_call(ADH_NID_NET_TERM, 0u, 0u, 0u, 0u, 0u);
+    expect(sr_sched_pause_keep_alive == NULL, "lost: no pause calls into an ended session");
     s_lost_done = 1;
 }
 

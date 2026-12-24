@@ -885,6 +885,20 @@ static void adhoc_apply_turn_off(void) {
 
 #endif
 
+/* A pause stops the game's ad hoc threads, which pump the connection, and a relay drops a player it
+ * has not heard from for about 30 seconds. PPSSPP keeps pinging from a thread of its own
+ * (AdhocctlKeepalive, Core/HLE/proAdhoc.cpp); here the pause loop calls this on every turn (#5661).
+ * What arrives waits in the relay client's own buffers for the game. Local play's host is not
+ * pumped: its room stands still while the hosting game is paused. */
+#ifndef __3DS__
+static void adhoc_pause_keep_alive(void) {
+    if (!s_adhoc_relay_client) return;
+    adhoc_apply_turn_off();
+    NkAdhocTransport *t = nk_relay_client_transport(s_adhoc_relay_client);
+    t->ops->pump(t);
+}
+#endif
+
 static void adhoc_release_transport(void) {
     adhocctl_set_lobby_group(0);
     adhoc_detach_transport_slots();
@@ -893,6 +907,7 @@ static void adhoc_release_transport(void) {
         (void)s_adhoc_active_transport->ops->logout(s_adhoc_active_transport);
     }
 #ifndef __3DS__
+    sr_sched_pause_keep_alive = NULL;
     if (s_adhoc_relay_client) {
         nk_relay_client_destroy(s_adhoc_relay_client);
         s_adhoc_relay_client = NULL;
@@ -1461,6 +1476,7 @@ static int adhocctl_attach_online_transport(const uint8_t id13[13], uint32_t *ou
             (void)atexit(adhoc_process_exit);
         }
         t = nk_relay_client_transport(s_adhoc_relay_client);
+        sr_sched_pause_keep_alive = adhoc_pause_keep_alive;
     }
     s_adhoc_active_transport = t;
     s_adhocctl.stock_only_refused = stock_only != NULL;

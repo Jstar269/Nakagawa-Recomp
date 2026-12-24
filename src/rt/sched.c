@@ -286,6 +286,7 @@ static int sched_flight_thread_source(uint32_t index, SrFlightThread *out);
 
 int (*sr_sched_stop_requested)(void) = NULL;
 const SrPauseHost *sr_sched_pause_host = NULL;
+void (*sr_sched_pause_keep_alive)(void) = NULL;
 
 static int sched_backgrounded(void) {
     return sr_sched_pause_host && sr_sched_pause_host->backgrounded &&
@@ -6866,6 +6867,7 @@ static int sched_pause_run(void) {
             reason = SR_PAUSE_EXIT_STOP;
             break;
         }
+        if (sr_sched_pause_keep_alive) sr_sched_pause_keep_alive();
         /* Neither the menu nor the guest gets input while away. Keep the
          * same audio hold and time interval even if Resume was just chosen. */
         if (away) {
