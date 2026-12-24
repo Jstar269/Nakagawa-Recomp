@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import ast
-import concurrent.futures
 import hashlib
 import json
 import multiprocessing
@@ -16,10 +15,9 @@ import stat
 import subprocess
 import sys
 import tempfile
-import time
 import types
 import unittest
-from typing import Any, Callable
+from typing import Any
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -108,7 +106,7 @@ def _use_barrier(barrier: Any) -> None:
     _barrier = barrier
 
 
-def _run_rounds(work: Callable[[Path], None], roots: list[Path]) -> list[str]:
+def _run_rounds(work: types.FunctionType, roots: list[Path]) -> list[str]:
     errors = []
     for root in roots:
         _barrier.wait(60)
@@ -119,16 +117,15 @@ def _run_rounds(work: Callable[[Path], None], roots: list[Path]) -> list[str]:
     return errors
 
 
-def in_four_processes(work: Callable[[Path], None], roots: list[Path]) -> list[str]:
+def in_four_processes(work: types.FunctionType, roots: list[Path]) -> list[str]:
     """Run ``work``, a function of a module, on each root in four processes at once.
 
     Returns what went wrong in any of them.
     """
     context = multiprocessing.get_context("spawn")
-    with concurrent.futures.ProcessPoolExecutor(
-            4, mp_context=context, initializer=_use_barrier, initargs=(context.Barrier(4),)) as pool:
-        runs = [pool.submit(_run_rounds, work, roots) for _ in range(4)]
-        return [error for run in runs for error in run.result()]
+    with context.Pool(4, _use_barrier, (context.Barrier(4),)) as pool:
+        runs = pool.starmap_async(_run_rounds, [(work, roots)] * 4, chunksize=1)
+        return [error for errors in runs.get(120) for error in errors]
 
 
 TOOL_BYTES = b"synthetic tool " * 4096
@@ -2327,13 +2324,13 @@ class PackageCacheTests(unittest.TestCase):
 
         ended = subprocess.Popen([sys.executable, "-c", ""])
         ended.wait()
-        day_old = time.time() - 25 * 60 * 60
         folders = {}
-        for name, pid, when in (("killed", ended.pid, day_old), ("just killed", ended.pid, time.time()),
-                                ("running", os.getpid(), day_old)):
+        for name, pid, hours in (("killed", ended.pid, 25), ("just killed", ended.pid, 0),
+                                 ("running", os.getpid(), 25)):
             folders[name] = place.parent / f".other.{pid}-{name.replace(' ', '_')}.new"
             folders[name].mkdir()
-            os.utime(folders[name], (when, when))
+            made = folders[name].stat().st_mtime - hours * 60 * 60
+            os.utime(folders[name], (made, made))
         package_cache.make_folder_once(place, lambda folder: None)
         self.assertEqual({name for name, folder in folders.items() if folder.exists()},
                          {"just killed", "running"})
