@@ -2766,7 +2766,8 @@ class NativePlayerUiTests(unittest.TestCase):
                 )
             if settings is not None:
                 # A settings.json saved before this run, where the player reads it.
-                config = (localappdata / "Nakagawa" / "config" if os.name == "nt"
+                config = (scratch / "dedicated-data-root" / "config" if dedicated_data_root
+                          else localappdata / "Nakagawa" / "config" if os.name == "nt"
                           else userprofile / "data" / "Nakagawa" / "config")
                 config.mkdir(parents=True, exist_ok=True)
                 (config / "settings.json").write_text(
@@ -4896,6 +4897,50 @@ class NativePlayerUiTests(unittest.TestCase):
                         "TEST00006/PSP/SAVEDATA/NEWERSAVE/PARAM.SFO": b"NEWERSAVE"})
                     self.assertEqual(self.picks_dropped(run, "save"), 1, run["stderr"])
 
+    def test_a_late_save_picker_answer_adds_nothing_to_another_games_page(self) -> None:
+        """#4651: Add a save is asked for one game and answered when another game's Saves page is
+        showing, with no request of its own. Nothing is added to either."""
+        with tempfile.TemporaryDirectory(prefix="late-save-pick-") as folder:
+            picked = Path(folder) / "LATESAVE"
+            picked.mkdir()
+            (picked / "PARAM.SFO").write_bytes(b"late")
+            run = self.next_ui_run(
+                "library",
+                ("WAIT_LAID_OUT=60000", *self.ADD_SAVE, "KEY_ESCAPE", "WAIT_LAID_OUT=60000",
+                 "KEY_ESCAPE", "WAIT_LAID_OUT=60000", "KEY_RIGHT", "WAIT_LAID_OUT=60000",
+                 "KEY_RETURN", "WAIT_LAID_OUT=60000", "KEY_RETURN", "WAIT_LAID_OUT=60000",
+                 f"PICK_HELD=0:{picked}", "WAIT_LAID_OUT=60000"),
+                dedicated_data_root=True, save_fixture={})
+        self.assertIn("pick_held request=0 answered", str(run["stdout"]))
+        self.assertIn("PICK_DROPPED: a late save picker reply was not used", str(run["stderr"]))
+        self.assertEqual(run["save_fixture"], {})
+        self.assertEqual(self.screens(run)[-1], ("library", "8"), "the Saves page stays open")
+
+    def test_a_save_picked_under_the_developer_log_leaves_the_page_usable(self) -> None:
+        """#4651: the picker answers while F12's developer log covers the Saves page. The answer
+        is not used, and Add a save works when the log is closed again.
+        Failing before: the page still waited for that answer and took no press but Back."""
+        with tempfile.TemporaryDirectory(prefix="covered-save-pick-") as folder:
+            picked = Path(folder) / "TEST00005_SLOT"
+            picked.mkdir()
+            (picked / "PARAM.SFO").write_bytes(b"covered")
+            for answer in ("", str(picked)):
+                with self.subTest(answer="picked" if answer else "cancelled"):
+                    run = self.next_ui_run(
+                        "library",
+                        ("WAIT_LAID_OUT=60000", *self.ADD_SAVE, "KEY_F12",
+                         "WAIT_VIEW=developer_log,60000", f"PICK_HELD=0:{answer}",
+                         "WAIT_LAID_OUT=60000", "ASSERT_VIEW=developer_log", "KEY_F12",
+                         "WAIT_VIEW=library,60000", "WAIT_LAID_OUT=60000",
+                         "PICK_HOLD", "KEY_RETURN", "WAIT_LAID_OUT=60000",
+                         f"PICK_HELD=1:{picked}", "WAIT_LAID_OUT=60000"),
+                        dedicated_data_root=True, save_fixture={}, settings={"developer_mode": True})
+                    self.assertIn("PICK_DROPPED: a late save picker reply was not used",
+                                  str(run["stderr"]))
+                    self.assertEqual(run["save_fixture"], {
+                        ".nakagawa-stick.lock": b"",
+                        "TEST00005/PSP/SAVEDATA/TEST00005_SLOT/PARAM.SFO": b"covered"})
+
     @staticmethod
     def ready_stick_bring_in_fixture() -> dict[str, bytes]:
         unit = "PSP/SAVEDATA/TEST00005_SLOT"
@@ -4931,6 +4976,70 @@ class NativePlayerUiTests(unittest.TestCase):
                 self.assertIn((saves, cancel), states, run["stdout"])
                 self.assertEqual(states[-1], (saves, bring_in), run["stdout"])
                 self.assertEqual(run["save_fixture"], fixture)
+
+    @staticmethod
+    def moved_stick_fixture() -> dict[str, bytes]:
+        """A ready shared stick with no saves, as the first move leaves it for TEST00005's empty
+        old folder: the journal tells whose saves are on it, so Add a save can ask about a name."""
+        plan = (b'{"schema_version":2,"complete_legacy_scope":true,"includes_stock_discovery":false,'
+                b'"sources":[["TEST00005",0]],"units":[]}\n')
+        digest = hashlib.sha256(plan).hexdigest()
+        done = f'{{"schema_version":1,"plan_sha256":"{digest}","next_unit":0}}\n'.encode()
+        journal = ".nakagawa-migration/psp-savedata"
+        record = ".nakagawa-migration/TEST00005.json"
+        return {
+            "nakagawa-saves.json": json.dumps({
+                "schema_version": 1, "layout": "shared-memory-stick", "stick": "Memory Stick",
+                "state": "ready", "written_by": "test",
+                "sources": [{"slot": "TEST00005", "status": "moved", "record": record}],
+            }).encode("utf-8"),
+            record: f'{{"schema_version":1,"slot":"TEST00005","plan_sha256":"{digest}"}}\n'.encode(),
+            f"{journal}/plan.json": plan,
+            f"{journal}/progress.json": done,
+            f"{journal}/promotion.json": done,
+            "Memory Stick/PSP/SYSTEM/README.TXT": b"synthetic",
+        }
+
+    def test_f12_over_a_saves_question_neither_answers_nor_loses_it(self) -> None:
+        """#4651: F12's developer log over Bring In, Replace and Other Name takes the keys while it
+        is open: Right and Enter close the log, where on the question they would confirm it. The
+        question is still there after it with Cancel focused, and no save changed."""
+        with tempfile.TemporaryDirectory(prefix="f12-question-") as folder:
+            for name in ("TEST00005_SLOT", "OTHERNAME"):
+                (Path(folder) / name).mkdir()
+                (Path(folder) / name / "PARAM.SFO").write_bytes(b"picked")
+            pick = f"PICK_FILE={folder}{os.sep}"
+            questions = {
+                "Bring In": (self.ready_stick_bring_in_fixture(), ("KEY_RETURN",)),
+                "Replace": ({"TEST00005/PSP/SAVEDATA/TEST00005_SLOT/PARAM.SFO": b"kept"},
+                            ("KEY_RIGHT", "WAIT_LAID_OUT=60000", "KEY_RETURN",
+                             "WAIT_LAID_OUT=60000", f"{pick}TEST00005_SLOT")),
+                "Other Name": (self.moved_stick_fixture(),
+                               ("KEY_RETURN", "WAIT_LAID_OUT=60000", f"{pick}OTHERNAME")),
+            }
+            for name, (fixture, ask) in questions.items():
+                with self.subTest(question=name):
+                    run = self.next_ui_run(
+                        "library",
+                        ("WAIT_LAID_OUT=60000", "KEY_RETURN", "WAIT_LAID_OUT=60000", "KEY_RETURN",
+                         "WAIT_LAID_OUT=60000", *ask, "WAIT_LAID_OUT=60000", "WAIT_LAID_OUT=60000",
+                         "KEY_F12", "WAIT_VIEW=developer_log,60000", "WAIT_LAID_OUT=60000",
+                         "KEY_RIGHT", "WAIT_LAID_OUT=60000", "KEY_RETURN", "WAIT_VIEW=library,60000",
+                         "WAIT_LAID_OUT=60000", "KEY_RETURN", "WAIT_LAID_OUT=60000"),
+                        dedicated_data_root=True, save_fixture=fixture,
+                        settings={"developer_mode": True})
+                    frames = run["frames"]
+                    assert isinstance(frames, list)
+                    cancel = str(0x4426)
+                    log = [i for i, frame in enumerate(frames) if frame["view"] == "developer_log"]
+                    self.assertEqual(frames[log[0] - 1]["next_focus"], cancel, "the question asked")
+                    after = [frame["next_focus"] for frame in frames[log[-1] + 1:]]
+                    self.assertIn(cancel, after, "the question is still there")
+                    self.assertNotEqual(after[-1], cancel, "Enter on Cancel closed it")
+                    saves = run["save_fixture"]
+                    assert isinstance(saves, dict)
+                    saves.pop(".nakagawa-stick.lock", None)
+                    self.assertEqual(saves, fixture)
 
     def test_next_ui_bring_in_confirm_keeps_legacy_whole_and_refuses_busy_stick(self) -> None:
         """Confirm is the write boundary and the real interprocess lock applies there."""
