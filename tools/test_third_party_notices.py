@@ -753,6 +753,70 @@ class TestEveryUpstreamComponentHasARecord(unittest.TestCase):
             self.assertEqual(_vendored_directories(), [directory])
 
 
+class TestNoticeNamesWhatTheFilesSay(unittest.TestCase):
+    """NOTICE.md names each linked component and the origins the files' own headers state (#5829)."""
+
+    def setUp(self) -> None:
+        self.notice = " ".join((ROOT / "NOTICE.md").read_text(encoding="utf-8").split())
+
+    @staticmethod
+    def names_file(notice: str, relative: str) -> bool:
+        """A backticked name, path, `<stem>.*` or `<stem>.c/.h` in the notice covers the file."""
+        for token in re.findall(r"`([^`]+)`", notice):
+            for pattern in (token, *([token[:-3], token[:-5] + ".h"] if token.endswith(".c/.h") else [])):
+                if fnmatch.fnmatchcase(relative, pattern) or fnmatch.fnmatchcase(relative.rsplit("/", 1)[-1], pattern):
+                    return True
+        return False
+
+    @staticmethod
+    def names_component(notice: str, record: dict) -> bool:
+        """The notice has the upstream repository's name, or the vendored directory of a licence text."""
+        repository = record["upstream_origin"].split()[0].rstrip("/").rsplit("/", 1)[-1]
+        if re.search(rf"\b{re.escape(repository.replace('-', ' '))}\b", notice.replace("-", " "), re.IGNORECASE):
+            return True
+        parts = [entry["file"].split("/") for entry in record["license_texts"]]
+        return any(
+            "/".join(names[:end]) + "/" in notice
+            for names in parts for end in range(2, len(names))
+            if "/".join(names[:end]) not in _STOP_DIRECTORIES
+        )
+
+    def test_every_linked_component_is_in_the_notice(self) -> None:
+        for record in inventory()["native"]["linked_components"]:
+            with self.subTest(component=record["id"]):
+                self.assertTrue(self.names_component(self.notice, record), f"NOTICE.md does not name {record['name']}")
+
+    def test_every_file_with_a_ppsspp_copyright_is_in_the_notice(self) -> None:
+        named = 0
+        for path in _tracked_source_files():
+            relative = path.relative_to(ROOT).as_posix()
+            # A notice line, not prose that cites one: "(GPL-2.0-or-later, Copyright (c) 2013- PPSSPP Project)".
+            notice_line = r"(?im)^[\s/*]*copyright \(c\).*PPSSPP Project(?!\))"
+            if relative.startswith("src/") and re.search(notice_line, "".join(_header(path))):
+                named += 1
+                with self.subTest(file=relative):
+                    self.assertTrue(self.names_file(self.notice, relative), f"NOTICE.md does not name {relative}")
+        self.assertGreater(named, 0, "no PPSSPP copyright line was found")
+
+    def test_holders_and_licences_inside_vendored_files_are_in_the_notice(self) -> None:
+        """A notice further down a vendored file, which that component's licence text does not repeat."""
+        for relative, statement, name in (
+            ("third_party/libchdr/deps/miniz-3.1.2/miniz.c", "Copyright 2016 Martin Raiber", "Martin Raiber"),
+            ("src/rt/h264_ffmpeg_sub/libavutil/libm.h", "Copyright (c) 2006 John Maddock", "John Maddock"),
+            ("src/rt/h264_ffmpeg_sub/libavutil/libm.h", "Boost Software License, Version 1.0", "Boost Software License 1.0"),
+        ):
+            with self.subTest(file=relative, statement=statement):
+                self.assertIn(statement, (ROOT / relative).read_text(encoding="utf-8"))
+                self.assertIn(name, self.notice)
+
+    def test_an_unnamed_component_or_file_is_reported(self) -> None:
+        record = {"upstream_origin": "https://example.invalid/foo/bar", "license_texts": [{"file": "third_party/bar/LICENSE"}]}
+        self.assertFalse(self.names_component("Foo", record))
+        self.assertTrue(self.names_component("under `third_party/bar/`", record))
+        self.assertFalse(self.names_file("`other.c`", "src/rt/one.c"))
+        self.assertTrue(self.names_file("`one.c/.h`", "src/rt/one.h"))
+
+
 class TestNativePackageNoticesGate(unittest.TestCase):
     """The native package gate fails closed for an unrecorded or textless DLL."""
 
