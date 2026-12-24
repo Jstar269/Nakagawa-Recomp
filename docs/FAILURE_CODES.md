@@ -126,7 +126,7 @@ message and code, and puts both in the developer log.
 | `PSAR_FONT_NAME` | decrypt, player | A record name is unsafe, ambiguous, duplicated or resembles a system font without matching it exactly. |
 | `PSAR_FONT_NONE` | decrypt, player | No named font passed both the PGF and script checks. |
 | `PSAR_FONT_NO_UPDATER` | decrypt, player | The disc lookup found no updater file at the required path. |
-| `PSAR_FONT_READ_FAILED` | decrypt, player | The selected file could not be opened or sized. |
+| `PSAR_FONT_READ_FAILED` | decrypt, player | The selected file could not be opened, or a read of it failed part way. |
 | `PSAR_FONT_RECOVERY_REQUIRED` | decrypt, player | No new fonts were committed. Retry the import to recover unlisted files. If recovery still fails, check the cache and its pending record. |
 | `PSAR_FONT_VERSION` | decrypt, player | The archive revision or declared updater version is missing, unsafe or unsupported. The import reads updaters up to version 3.52; try a disc with version 3.52 or older. |
 | `PSAR_FONT_WRITE_FAILED` | decrypt, player | A folder, lock, recovery, staging or publication step failed before the cache manifest was committed. Check the message before retrying. |

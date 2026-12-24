@@ -33,6 +33,7 @@
 #include "nk_platform.h"
 #include "generated/nk_title_catalog.h"
 #include "native_test_isolation.h"
+#include "pgf_golden_vectors.h"
 #include "nk_shared_helpers.h"
 #include "nk_title_manifest.h"
 #include <time.h>
@@ -836,6 +837,148 @@ static void test_nk_font_classify_verdict(void) {
     assert(strcmp(small_buf, "cove") == 0);
 }
 
+/* ---- The list of imported fonts (#5949) ---- */
+typedef struct {
+    char root[NATIVE_TEST_PATH_MAX];
+    char folder[NATIVE_TEST_PATH_MAX + 16];
+    char cache[NATIVE_TEST_PATH_MAX + 32];
+    char manifest[NATIVE_TEST_PATH_MAX + 64];
+} FontListTest;
+
+static void font_list_write(const char *folder, const char *name, const void *bytes, size_t length) {
+    char path[NATIVE_TEST_PATH_MAX + 64];
+    snprintf(path, sizeof(path), "%s/%s", folder, name);
+    FILE *f = fopen(path, "wb");
+    assert(f != NULL);
+    assert(fwrite(bytes, 1, length, f) == length);
+    assert(fclose(f) == 0);
+}
+
+static bool font_list_import(const FontListTest *test, const char *name, char *error, size_t error_len) {
+    static NkFontImportResult result;
+    error[0] = '\0';
+    return nk_font_import_named_file(test->root, test->folder, name, &result, error, error_len) &&
+           result.imported_count == 1;
+}
+
+/* A Japanese and a Latin font are imported, and a Korean one is ready to be added. */
+static void font_list_begin(FontListTest *test, const char *name) {
+    char error[NK_FONT_DETAIL_MAX];
+    library_test_path(test->root, sizeof(test->root), name);
+    snprintf(test->folder, sizeof(test->folder), "%s/source", test->root);
+    assert(nk_platform_mkdir_p(test->folder));
+    font_list_write(test->folder, "jpn0.pgf", kGoldenJapanesePgf, sizeof(kGoldenJapanesePgf));
+    font_list_write(test->folder, "latin.pgf", kGoldenLatinPgf, sizeof(kGoldenLatinPgf));
+    font_list_write(test->folder, "kr0.pgf", kGoldenKoreanPgf, sizeof(kGoldenKoreanPgf));
+    assert(font_list_import(test, "jpn0.pgf", error, sizeof(error)));
+    assert(font_list_import(test, "latin.pgf", error, sizeof(error)));
+    assert(nk_font_get_cache_dir(test->root, test->cache, sizeof(test->cache)));
+    snprintf(test->manifest, sizeof(test->manifest), "%s/%s", test->cache, NK_FONT_MANIFEST_NAME);
+}
+
+/* Which of the three slots the user's own fonts serve; the list itself must be valid. */
+static void font_list_expect(const FontListTest *test, bool korean) {
+    char message[NK_FONT_TEXT_MAX];
+    static NkFontSlotState states[NK_FONT_SLOT_COUNT];
+    assert(nk_font_check_cache(test->root, message, sizeof(message)) == NK_FONT_STATUS_OK);
+    nk_font_slot_states(test->root, NULL, states);
+    assert(states[NK_FONT_SLOT_JAPANESE].source == NK_FONT_SOURCE_USER);
+    assert(states[NK_FONT_SLOT_LATIN].source == NK_FONT_SOURCE_USER);
+    assert((states[NK_FONT_SLOT_KOREAN].source == NK_FONT_SOURCE_USER) == korean);
+}
+
+/* While the list is there and cannot be read, adding a font and removing one font both stop
+ * and change nothing. Afterwards both old fonts load, and the third is added beside them. */
+static void font_list_check_blocked(const FontListTest *test, bool (*block)(const char *, bool)) {
+    const bool remove_latin[NK_FONT_SLOT_COUNT] = { false, true, false };
+    char error[NK_FONT_DETAIL_MAX];
+    char removal[NK_FONT_DETAIL_MAX] = "";
+    assert(block(test->manifest, true));
+    bool imported = font_list_import(test, "kr0.pgf", error, sizeof(error));
+    int removed = nk_font_remove_imports(test->root, remove_latin, removal, sizeof(removal));
+    assert(block(test->manifest, false));
+    assert(!imported);
+    assert(strstr(error, "couldn't be read") != NULL);
+    assert(removed == -1);
+    assert(strstr(removal, "couldn't be read") != NULL);
+    font_list_expect(test, false);
+    assert(font_list_import(test, "kr0.pgf", error, sizeof(error)));
+    font_list_expect(test, true);
+}
+
+#if !defined(_WIN32) && !defined(_WIN64)
+/* The list's name leads to itself, so it is there and no open of it works, for root too. */
+static bool font_list_block_by_loop(const char *path, bool block) {
+    char aside[NATIVE_TEST_PATH_MAX + 80];
+    snprintf(aside, sizeof(aside), "%s.aside", path);
+    if (block) return rename(path, aside) == 0 && symlink(path, path) == 0;
+    return rename(aside, path) == 0;
+}
+#endif
+
+static void test_nk_font_import_keeps_an_unreadable_list(void) {
+    printf("[NATIVE_TEST] Testing a font import while the font list cannot be read...\n");
+    static FontListTest test;
+    font_list_begin(&test, "font-list-blocked");
+    if (library_block_reading(test.manifest, true)) {
+        assert(library_block_reading(test.manifest, false));
+        font_list_check_blocked(&test, library_block_reading);
+    } else {
+        printf("[NATIVE_TEST] SKIP: this host reads any file (root); the held font list is not run\n");
+    }
+#if !defined(_WIN32) && !defined(_WIN64)
+    font_list_begin(&test, "font-list-loop");
+    font_list_check_blocked(&test, font_list_block_by_loop);
+#endif
+}
+
+/* A damaged list is not replaced by an import either. The refusal names the way out, and that
+ * way works: removing the imported fonts clears the list. */
+static void test_nk_font_import_refuses_a_damaged_list(void) {
+    printf("[NATIVE_TEST] Testing a font import over a damaged font list...\n");
+    static const char *const damaged[] = { "", "{ \"schema_version\": 2, \"files\": {" };
+    const bool remove_all[NK_FONT_SLOT_COUNT] = { true, true, true };
+    static FontListTest test;
+    char error[NK_FONT_DETAIL_MAX];
+    char text[256];
+    font_list_begin(&test, "font-list-damaged");
+    for (size_t i = 0; i < sizeof(damaged) / sizeof(damaged[0]); i++) {
+        library_write_text(test.manifest, damaged[i]);
+        assert(!font_list_import(&test, "kr0.pgf", error, sizeof(error)));
+        assert(strstr(error, "is damaged") != NULL);
+        assert(strstr(error, "Remove imported fonts") != NULL);
+        FILE *f = fopen(test.manifest, "rb");
+        assert(f != NULL);
+        size_t length = fread(text, 1, sizeof(text), f);
+        assert(fclose(f) == 0);
+        assert(length == strlen(damaged[i]) && memcmp(text, damaged[i], length) == 0);
+        assert(nk_font_remove_imports(test.root, remove_all, error, sizeof(error)) == 2);
+        assert(!nk_platform_file_exists(test.manifest));
+        assert(font_list_import(&test, "jpn0.pgf", error, sizeof(error)));
+        assert(font_list_import(&test, "latin.pgf", error, sizeof(error)));
+        font_list_expect(&test, false);
+    }
+}
+
+#if !defined(_WIN32) && !defined(_WIN64)
+/* A font whose bytes cannot be put on the disk is not listed. The staged name leads to
+ * /dev/null, which takes every write and refuses the sync. */
+static void test_nk_font_import_refuses_an_unsynced_font(void) {
+    printf("[NATIVE_TEST] Testing a font that cannot be synced is not listed...\n");
+    static FontListTest test;
+    char error[NK_FONT_DETAIL_MAX];
+    char staged[NATIVE_TEST_PATH_MAX + 64];
+    struct stat st;
+    font_list_begin(&test, "font-list-unsynced");
+    snprintf(staged, sizeof(staged), "%s/%s.tmp", test.cache, NK_FONT_SLOT_KOREAN_FILE);
+    assert(symlink("/dev/null", staged) == 0);
+    assert(!font_list_import(&test, "kr0.pgf", error, sizeof(error)));
+    assert(strstr(error, "could not be written") != NULL);
+    assert(lstat(staged, &st) != 0);
+    font_list_expect(&test, false);
+}
+#endif
+
 /* ---- Source media: the display memo and the full check (audit 2026-11-17, F-6e4d1bc2) ----
  * A synthetic image (no game data): PSP_GAME/SYSDIR/EBOOT.BIN, a little over 2.5 MiB so
  * the 1 MiB reads end part way, and PSP_GAME/USRDIR/MOD.PRX. The record names the
@@ -1110,6 +1253,11 @@ int main(void) {
     test_nk_library_save_refuses_unsynced_file();
 #endif
     test_nk_font_classify_verdict();
+    test_nk_font_import_keeps_an_unreadable_list();
+    test_nk_font_import_refuses_a_damaged_list();
+#if !defined(_WIN32) && !defined(_WIN64)
+    test_nk_font_import_refuses_an_unsynced_font();
+#endif
     test_source_media_display_memo_and_full_check();
 
     /* Catalog SIZE is deliberately not asserted here. It is a literal that every

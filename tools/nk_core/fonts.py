@@ -34,6 +34,8 @@ MANIFEST_NAME = "manifest.json"
 MANIFEST_SCHEMA_VERSION = 2
 MANIFEST_SOURCE_USER = "user"
 MANIFEST_MAX_BYTES = 1024 * 1024  # Inclusive, as in src/core/nk_font.c.
+#: The way out of a damaged manifest: an import refuses to replace it, and a removal clears it.
+MANIFEST_DAMAGED_STEP = "remove the imported fonts, then import them again."
 READER_VERSION = 1
 PROJECT_SUBDIR = "font"
 PGF_MAX_BYTES = 16 * 1024 * 1024
@@ -905,25 +907,26 @@ def _load_manifest_uncached(path: Path) -> Tuple[str, str, Dict[str, Dict[str, A
 
     Status is MISSING (no manifest), INVALID (malformed, or an entry this build does not
     accept), or OK. The entries are the manifest's own values; file checks are separate.
+    A manifest that is there and cannot be read raises OSError.
     """
-    if not path.is_file():
-        return "MISSING", "No imported PSP font.", {}
+    with path.open("rb") as stream:
+        data = stream.read(MANIFEST_MAX_BYTES + 1)
+    if not data:
+        return "INVALID", f"PSP font manifest is empty; {MANIFEST_DAMAGED_STEP}", {}
+    if len(data) > MANIFEST_MAX_BYTES:
+        return "INVALID", f"PSP font manifest is larger than 1 MiB; {MANIFEST_DAMAGED_STEP}", {}
     try:
-        with path.open("rb") as stream:
-            data = stream.read(MANIFEST_MAX_BYTES + 1)
-        if len(data) > MANIFEST_MAX_BYTES:
-            return "INVALID", "PSP font manifest is larger than 1 MiB; run fonts import <folder>.", {}
         manifest = json.loads(data.decode("utf-8"), object_pairs_hook=_reject_duplicate_keys)
-    except (OSError, ValueError):
-        return "INVALID", "PSP font manifest is malformed; run fonts import <folder>.", {}
+    except ValueError:
+        return "INVALID", f"PSP font manifest is malformed; {MANIFEST_DAMAGED_STEP}", {}
     if not isinstance(manifest, dict):
-        return "INVALID", "PSP font manifest is malformed; run fonts import <folder>.", {}
+        return "INVALID", f"PSP font manifest is malformed; {MANIFEST_DAMAGED_STEP}", {}
     schema = manifest.get("schema_version")
     if type(schema) is not int or schema != MANIFEST_SCHEMA_VERSION:
-        return "INVALID", "PSP font manifest schema is not version 2; run fonts import <folder>.", {}
+        return "INVALID", f"PSP font manifest schema is not version 2; {MANIFEST_DAMAGED_STEP}", {}
     files = manifest.get("files")
     if not isinstance(files, dict):
-        return "INVALID", "PSP font manifest lists no files; run fonts import <folder>.", {}
+        return "INVALID", f"PSP font manifest lists no files; {MANIFEST_DAMAGED_STEP}", {}
     entries: Dict[str, Dict[str, Any]] = {}
     for name, entry in files.items():
         slot = next((s for s in SLOTS if SLOT_FILES[s] == name), None)
@@ -943,12 +946,12 @@ def _load_manifest_uncached(path: Path) -> Tuple[str, str, Dict[str, Dict[str, A
         )
         if not ok or slot is None:
             return "INVALID", (
-                "PSP font manifest has an entry this build does not accept; run fonts import <folder>."
+                f"PSP font manifest has an entry this build does not accept; {MANIFEST_DAMAGED_STEP}"
             ), {}
         entries[slot] = {"size": size, "sha256": sha}
     latin_indices = manifest.get("latin_indices", {})
     if not isinstance(latin_indices, dict):
-        return "INVALID", "PSP font manifest has invalid Latin index entries; run fonts import <folder>.", {}
+        return "INVALID", f"PSP font manifest has invalid Latin index entries; {MANIFEST_DAMAGED_STEP}", {}
     for name, entry in latin_indices.items():
         index = latin_index_from_filename(name)
         size = entry.get("size") if isinstance(entry, dict) else None
@@ -970,11 +973,11 @@ def _load_manifest_uncached(path: Path) -> Tuple[str, str, Dict[str, Dict[str, A
         )
         if not ok:
             return "INVALID", (
-                "PSP font manifest has a Latin index entry this build does not accept; run fonts import <folder>."
+                f"PSP font manifest has a Latin index entry this build does not accept; {MANIFEST_DAMAGED_STEP}"
             ), {}
         entries[f"latin_index_{index}"] = {"index": index, "size": size, "sha256": sha}
     if not entries:
-        return "INVALID", "PSP font manifest lists no files; run fonts import <folder>.", {}
+        return "INVALID", f"PSP font manifest lists no files; {MANIFEST_DAMAGED_STEP}", {}
     return "OK", "Imported PSP fonts are listed in the manifest.", entries
 
 
@@ -985,20 +988,35 @@ def _load_manifest_cached(path: str, size: int, modified_ns: int
     return _load_manifest_uncached(Path(path))
 
 
-def _load_manifest(cache_dir: Path) -> Tuple[str, str, Dict[str, Dict[str, Any]]]:
-    """Load one manifest version, reusing parsing until its file identity changes."""
+def _read_manifest(cache_dir: Path) -> Tuple[str, str, Dict[str, Dict[str, Any]]]:
+    """Load one manifest version, reusing parsing until its file identity changes.
+
+    Only a name the system says is not there is MISSING. A manifest that is there and cannot
+    be read raises OSError (font_load_manifest in src/core/nk_font.c marks it unreadable), and
+    the next call reads it again: a failed read is not cached.
+    """
     path = cache_dir / MANIFEST_NAME
-    if not path.is_file():
+    try:
+        path.lstat()
+    except (FileNotFoundError, NotADirectoryError):
         return "MISSING", "No imported PSP font.", {}
     try:
         resolved = path.resolve(strict=True)
-        info = resolved.stat()
-        status, message, entries = _load_manifest_cached(
-            str(resolved), info.st_size, info.st_mtime_ns
-        )
-    except (OSError, RuntimeError):
-        return "INVALID", "PSP font manifest is malformed; run fonts import <folder>.", {}
+    except RuntimeError as exc:
+        raise OSError(str(exc)) from exc
+    info = resolved.stat()
+    status, message, entries = _load_manifest_cached(
+        str(resolved), info.st_size, info.st_mtime_ns
+    )
     return status, message, {key: dict(entry) for key, entry in entries.items()}
+
+
+def _load_manifest(cache_dir: Path) -> Tuple[str, str, Dict[str, Dict[str, Any]]]:
+    """_read_manifest for a caller that only reports: an unreadable manifest is INVALID."""
+    try:
+        return _read_manifest(cache_dir)
+    except OSError:
+        return "INVALID", "PSP font manifest cannot be read; try again.", {}
 
 
 def _check_slot_file(cache_dir: Path, slot: str, entry: Dict[str, Any]) -> Tuple[bool, str]:
@@ -1448,7 +1466,18 @@ def _import_fonts_unlocked(
 
     cache_dir = get_font_cache_dir(user_data_root)
     cache_dir.mkdir(parents=True, exist_ok=True)
-    _, _, previous = _load_manifest(cache_dir)
+    # Only a manifest that is not there starts a new one, as in font_import (src/core/nk_font.c).
+    try:
+        previous_status, _, previous = _read_manifest(cache_dir)
+    except OSError as exc:
+        raise FontImportError(
+            "The list of your imported fonts couldn't be read. Nothing was changed. Try again."
+        ) from exc
+    if previous_status == "INVALID":
+        raise FontImportError(
+            "The list of your imported fonts is damaged. Nothing was changed. "
+            "Run fonts remove --all, then import them again."
+        )
 
     staged: List[Tuple[Path, Path]] = []
     try:
@@ -1588,6 +1617,8 @@ def remove_imports(user_data_root: Optional[Path] = None, slots: Optional[Iterab
     dropped, and removed when no entry is left, or when it is not usable and no named file
     stayed (an unusable manifest whose file could not be removed is left in place, since
     its entries cannot be rewritten faithfully; nk_font_remove_imports does the same).
+    A manifest that cannot be read now may name fonts that stay, so nothing is removed then
+    unless every slot is named.
     A slot named twice is processed once. Returns the number
     of slot files removed; raises FontImportError naming each slot whose file could not be
     removed, after the manifest is updated.
@@ -1597,7 +1628,14 @@ def remove_imports(user_data_root: Optional[Path] = None, slots: Optional[Iterab
     for slot in wanted:
         if slot not in SLOTS:
             raise FontImportError(f"Unknown font slot '{slot}'; use one of {', '.join(SLOTS)}.")
-    status, _, entries = _load_manifest(cache_dir)
+    try:
+        status, _, entries = _read_manifest(cache_dir)
+    except OSError as exc:
+        if set(wanted) != set(SLOTS):
+            raise FontImportError(
+                "The list of your imported fonts couldn't be read. Nothing was removed. Try again."
+            ) from exc
+        status, entries = "INVALID", {}
     removed = 0
     dropped = False
     failures: List[str] = []
@@ -1639,8 +1677,13 @@ def remove_imports(user_data_root: Optional[Path] = None, slots: Optional[Iterab
                     dropped = True
     manifest_path = cache_dir / MANIFEST_NAME
     if status != "OK":
-        if not failures and manifest_path.is_file():
-            manifest_path.unlink()
+        if not failures:
+            try:
+                manifest_path.unlink()
+            except (FileNotFoundError, NotADirectoryError):
+                pass
+            except OSError as exc:
+                failures.append(f"The font manifest could not be removed ({exc.strerror or exc}).")
             _load_manifest_cached.cache_clear()
     elif dropped:
         if entries:

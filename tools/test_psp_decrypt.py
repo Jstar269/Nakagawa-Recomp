@@ -3122,6 +3122,14 @@ class TestPsarFontReadAndPublishBoundaries(unittest.TestCase):
         self.folder = Path(tmp.name)
         self.data = self.folder / "data"
 
+    def run_disc(self, image: bytes, **env):
+        path = self.folder / "game.iso"
+        path.write_bytes(image)
+        return run_bounded(
+            [str(self.exe), "psar-fonts", "--iso", str(path), "--user-data-root", str(self.data)],
+            env={**os.environ, **env}, capture_output=True, text=True,
+        )
+
     def run_pbp(self, pbp: bytes, **env):
         path = self.folder / "EBOOT.PBP"
         path.write_bytes(pbp)
@@ -3159,6 +3167,34 @@ class TestPsarFontReadAndPublishBoundaries(unittest.TestCase):
                     self.assertIn("PSAR_FONT_PARTIAL", run.stdout + run.stderr)
                     cache = self.data / "fonts" / "v2"
                     self.assertEqual((cache / "ltn0.pgf").read_bytes(), fonts["ltn0.pgf"])
+
+    def test_a_failed_disc_read_is_named_a_read_error_wherever_it_fails(self):
+        archive, spans = synthetic_psar(psar_font_entries({"ltn0.pgf": psar_pgfs()["ltn0.pgf"]}))
+        update = wrap_psar(archive)
+        image = build_disc_image({PSAR_DISC_MEMBER: update})
+        updater = image.index(update)
+        start = updater + struct.unpack_from("<I", update, 0x24)[0]
+        font = start + spans[b"flash0:/font/ltn0.pgf"][0]
+        points = {
+            "volume descriptor": 16 * NP_SECTOR,
+            "root directory": struct.unpack_from("<I", image, 16 * NP_SECTOR + 158)[0] * NP_SECTOR,
+            "update directory": image.index(b"DATA.BIN;1"),
+            "package start": updater,
+            "package header": updater + 8,
+            "archive header": start,
+            "archive marker": start + 0x20,
+            "font": font,
+        }
+        for name, offset in points.items():
+            with self.subTest(point=name):
+                run = self.run_disc(image, NK_PSAR_FAIL_READ=f"{offset}:{offset + 1}")
+                self.assertEqual(run.returncode, 1, run.stderr)
+                self.assertIn("PSAR_FONT_READ_FAILED: Could not read the disc or updater\n", run.stderr)
+                self.assertFalse(self.data.exists())
+        # The same disc cut short is damaged, not unreadable, and a whole one imports.
+        cut = self.run_disc(image[:updater])
+        self.assertIn("PSAR_FONT_FORMAT", cut.stderr)
+        self.assertEqual(self.run_disc(image).returncode, 0)
 
     def test_failures_before_commit_restore_the_old_cache(self):
         pgfs = psar_pgfs()

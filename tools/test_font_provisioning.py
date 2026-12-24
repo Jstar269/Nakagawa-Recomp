@@ -380,6 +380,59 @@ class FontProvisioningTests(unittest.TestCase):
         self.assertEqual(states["korean"]["source"], "user")
         self.assertEqual(states["latin"]["source"], "none")
 
+    def test_a_failed_read_of_the_manifest_stops_an_import_and_loses_nothing(self) -> None:
+        first = self._folder("first", {"a.pgf": japanese_pgf(), "b.pgf": latin_pgf()})
+        third = self._folder("third", {"c.pgf": korean_pgf()})
+        user_data = self.temp_path / "ud"
+        import_fonts(first, user_data_root=user_data)
+        cache = get_font_cache_dir(user_data)
+        manifest = cache / "manifest.json"
+        before = {path.name: path.read_bytes() for path in cache.iterdir()}
+        fonts_module._load_manifest_cached.cache_clear()
+        real_open = Path.open
+
+        def held(path: Path, *args, **kwargs):
+            if path.name == "manifest.json":
+                raise PermissionError(13, "held by another program")
+            return real_open(path, *args, **kwargs)
+
+        with mock.patch.object(Path, "open", held):
+            with self.assertRaisesRegex(FontImportError, "couldn't be read. Nothing was changed"):
+                import_fonts(third, user_data_root=user_data)
+            # Naming one slot would drop the entries of the others with the manifest.
+            with self.assertRaisesRegex(FontImportError, "couldn't be read. Nothing was removed"):
+                remove_imports(user_data_root=user_data, slots=["latin"])
+            status, message = inspect_font_cache(user_data_root=user_data)
+            self.assertEqual((status, message), ("INVALID", "PSP font manifest cannot be read; try again."))
+        self.assertEqual({path.name: path.read_bytes() for path in cache.iterdir()}, before)
+        self.assertTrue(manifest.is_file())
+
+        # The failed read is not remembered, and the third font joins the other two.
+        self.assertEqual(inspect_font_cache(user_data_root=user_data)[0], "OK")
+        import_fonts(third, user_data_root=user_data)
+        states = slot_states(user_data_root=user_data)
+        self.assertEqual({slot: state["source"] for slot, state in states.items()},
+                         {"japanese": "user", "latin": "user", "korean": "user"})
+
+    def test_a_damaged_manifest_stops_an_import_until_the_fonts_are_removed(self) -> None:
+        first = self._folder("first", {"a.pgf": japanese_pgf(), "b.pgf": latin_pgf()})
+        third = self._folder("third", {"c.pgf": korean_pgf()})
+        user_data = self.temp_path / "ud"
+        manifest = get_font_cache_dir(user_data) / "manifest.json"
+        for damaged in ("", "{invalid json"):
+            with self.subTest(manifest=damaged):
+                import_fonts(first, user_data_root=user_data)
+                manifest.write_text(damaged, encoding="utf-8")
+                with self.assertRaisesRegex(FontImportError, "is damaged.*fonts remove --all"):
+                    import_fonts(third, user_data_root=user_data)
+                self.assertEqual(manifest.read_text(encoding="utf-8"), damaged)
+                self.assertFalse((manifest.parent / "nkkr.pgf").exists())
+                self.assertEqual(remove_imports(user_data_root=user_data), 2)
+                self.assertFalse(manifest.exists())
+                import_fonts(third, user_data_root=user_data)
+                self.assertEqual(inspect_font_cache(user_data_root=user_data)[0], "OK")
+                remove_imports(user_data_root=user_data)
+
     def test_project_font_serves_a_slot_with_no_user_font(self) -> None:
         user_data = self.temp_path / "ud"
         project = self.temp_path / "project"
@@ -488,7 +541,7 @@ class FontProvisioningTests(unittest.TestCase):
         (cache / "manifest.json").write_text("{invalid json", encoding="utf-8")
         status, message = inspect_font_cache(user_data_root=user_data)
         self.assertEqual(status, "INVALID")
-        self.assertIn("run fonts import <folder>", message)
+        self.assertIn("remove the imported fonts, then import them again", message)
         (cache / "manifest.json").write_text(json.dumps({"schema_version": 1, "files": {}}), encoding="utf-8")
         self.assertEqual(inspect_font_cache(user_data_root=user_data)[0], "INVALID")
         (cache / "manifest.json").write_text(json.dumps({
@@ -512,7 +565,7 @@ class FontProvisioningTests(unittest.TestCase):
         status, message = inspect_font_cache(user_data_root=user_data)
         self.assertEqual(status, "INVALID")
         self.assertIn("larger than 1 MiB", message)
-        self.assertIn("run fonts import <folder>", message)
+        self.assertIn("remove the imported fonts, then import them again", message)
         self.assertIsNone(resolve_font_directory(user_data_root=user_data))
 
         replacement = manifest.with_suffix(".replacement")

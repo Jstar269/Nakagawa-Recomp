@@ -90,12 +90,19 @@ static bool decode_failed(Archive *a) {
     return refuse(a->result, "PSAR_FONT_DECODE", "Could not decode the updater's font records");
 }
 
+static bool read_failed(Archive *a) {
+    return refuse(a->result, "PSAR_FONT_READ_FAILED", "Could not read the disc or updater");
+}
+
 static int read_at(void *file, uint64_t offset, void *buf, size_t len) {
 #ifdef NK_PSAR_FONT_TEST
     const char *range = getenv("NK_PSAR_FORBID_READ");
     unsigned long long begin, end;
     if (range && sscanf(range, "%llu:%llu", &begin, &end) == 2 &&
         offset < end && offset + len > begin) _Exit(85);
+    range = getenv("NK_PSAR_FAIL_READ");
+    if (range && sscanf(range, "%llu:%llu", &begin, &end) == 2 &&
+        offset < end && offset + len > begin) return -1;
 #endif
     return nk_fseek64(file, (int64_t)offset, SEEK_SET) == 0 &&
            fread(buf, 1, len, file) == len ? 0 : -1;
@@ -104,7 +111,7 @@ static int read_at(void *file, uint64_t offset, void *buf, size_t len) {
 /* NULL means skip. In particular no fread, prefetch, copy or CBC lookahead. */
 static bool take(Archive *a, void *out, size_t length) {
     if (a->pos > a->end || length > a->end - a->pos) return malformed(a);
-    if (out && read_at(a->file, a->pos, out, length) != 0) return malformed(a);
+    if (out && read_at(a->file, a->pos, out, length) != 0) return read_failed(a);
     a->pos += length;
     return true;
 }
@@ -114,10 +121,12 @@ static bool locate(Archive *a, bool disc) {
     if (disc) {
         NkPsarSource image = {read_at, a->file, a->end};
         uint32_t size;
-        int rc = nk_disc_updater_extent(&a->ctx, &image, &a->pos, &size);
-        if (rc == NK_PSP_ERR_INPUT)
-            return refuse(a->result, "PSAR_FONT_NO_UPDATER", "No readable updater on this disc");
+        int found = 0;
+        int rc = nk_disc_updater_extent(&a->ctx, &image, &found, &a->pos, &size);
+        if (rc == NK_PSP_ERR_INPUT) return read_failed(a);
         if (rc != NK_PSP_OK) return malformed(a);
+        if (!found)
+            return refuse(a->result, "PSAR_FONT_NO_UPDATER", "No readable updater on this disc");
         a->end = a->pos + size;
     }
     uint64_t start = a->pos;
@@ -126,8 +135,8 @@ static bool locate(Archive *a, bool disc) {
         a->pos = start;
         return true;
     }
-    if (memcmp(pbp, "\0PBP", 4) || !take(a, pbp + 4, sizeof(pbp) - 4))
-        return malformed(a);
+    if (memcmp(pbp, "\0PBP", 4)) return malformed(a);
+    if (!take(a, pbp + 4, sizeof(pbp) - 4)) return false;
     if (nk_read_le32(pbp + 4) != 0x00010001u)
         return refuse(a->result, "PSAR_FONT_VERSION", "Unsupported updater package version");
     uint32_t previous = sizeof(pbp);
@@ -197,7 +206,8 @@ static bool description(Archive *a, uint8_t desc[DESCRIPTION]) {
 static bool read_index(Archive *a, char version[5]) {
     uint8_t header[16], marker[4], first[DESCRIPTION];
     uint64_t start = a->pos;
-    if (!take(a, header, sizeof(header)) || memcmp(header, "PSAR", 4)) return malformed(a);
+    if (!take(a, header, sizeof(header))) return false;
+    if (memcmp(header, "PSAR", 4)) return malformed(a);
     if (header[4] != 2 && header[4] != 3)
         return refuse_version(a, NULL);
     uint32_t total = nk_read_le32(header + 8);
@@ -205,7 +215,7 @@ static bool read_index(Archive *a, char version[5]) {
     uint64_t padding = a->end - start - total;
     if (padding != 0 && padding != 16 && padding != 32) return malformed(a);
     a->end = start + total;
-    if (read_at(a->file, a->pos + 16, marker, sizeof(marker))) return malformed(a);
+    if (read_at(a->file, a->pos + 16, marker, sizeof(marker))) return read_failed(a);
     a->encrypted = memcmp(marker, "333,", 4) != 0;
     if (a->encrypted) {
         NkKeystore *ks = nk_keystore_create();
@@ -843,7 +853,7 @@ bool nk_psp_import_fonts(const char *input_path, bool disc, const char *data_roo
         size = nk_ftell64(archive.file);
     bool ok;
     if (size < 0) {
-        ok = refuse(result, "PSAR_FONT_READ_FAILED", "Could not read the disc or updater");
+        ok = read_failed(&archive);
     } else {
         archive.end = (uint64_t)size;
         ok = locate(&archive, disc) && read_index(&archive, version) && walk(&archive, fonts);
