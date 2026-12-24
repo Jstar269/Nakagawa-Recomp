@@ -7377,16 +7377,34 @@ static void android_inbox_add_after_move(const char *stage) {
     assert(n > 0 && (size_t)n < sizeof(added));
     write_text_file(added, "added meanwhile");
 }
+
+/* Another build of the same files takes the copy's place once Import has staged and checked the
+   first: only the completion record's bytes tell them apart. `after` is the inbox from then on. */
+typedef struct { const char *inbox, *record; char after[65]; int runs; } AndroidInboxSwap;
+static void android_inbox_swap_completion(void *ctx) {
+    AndroidInboxSwap *swap = ctx;
+    if (swap->runs++) return;
+    char *text = read_text_file(swap->record);
+    assert(text);
+    char *other = malloc(strlen(text) + 2u);
+    assert(other);
+    sprintf(other, "%s\n", text);
+    write_text_file(swap->record, other);
+    free(other);
+    free(text);
+    bundle_test_tree_digest(swap->inbox, swap->after);
+}
 #endif
 
 /* #4577: after an import that verified, the inbox copy this app unpacked itself goes, and only
    that game's two folders with their record. A copy a person put there stays, and so does a whole
-   copy with anything in it that is not on the package's own list, a link included.
+   copy with anything in it that is not on the package's own list, a link included, or whose build
+   changed after Import staged it.
    Failing before: every copy stayed. `file` is the exported file of the copy in `by_hand`. */
 static void android_inbox_copy_after_import(const char *by_hand, const char *inbox,
                                             const char *destination, const char *file,
                                             const char *disc, const char *title_id, const char *iso) {
-    enum { OWN, BY_HAND, OTHER_RECORD, EXTRA_FILE, EXTRA_FOLDER, EXTRA_IDENTITY, LINK, ADDED_LATE, CASES };
+    enum { OWN, BY_HAND, OTHER_RECORD, EXTRA_FILE, EXTRA_FOLDER, EXTRA_IDENTITY, LINK, ADDED_LATE, SWAPPED, CASES };
     static const char *const kinds[2] = {"packages", "title-input-identities"};
     char folders[2][NK_MAX_PATH * 2], record[NK_MAX_PATH * 2], unpack[NK_MAX_PATH * 2];
     char extra[NK_MAX_PATH * 2], neighbour[NK_MAX_PATH * 2], outside[NK_MAX_PATH * 2];
@@ -7436,14 +7454,22 @@ static void android_inbox_copy_after_import(const char *by_hand, const char *inb
 #if defined(NK_TITLE_MANIFEST_TEST_SEAMS)
         g_inbox_moved_disc = disc;
         nk_title_manifest_test_inbox_copy_moved = c == ADDED_LATE ? android_inbox_add_after_move : NULL;
+        assert(snprintf(extra, sizeof(extra), "%s/completion-manifest.json", folders[0]) > 0);
+        AndroidInboxSwap swap = {.inbox = inbox, .record = extra};
+        if (c == SWAPPED) nk_title_manifest_test_set_validation_checkpoint(android_inbox_swap_completion, &swap);
 #else
-        if (c == ADDED_LATE) continue;
+        if (c == ADDED_LATE || c == SWAPPED) continue;
 #endif
         bundle_test_tree_digest(inbox, before);
         bool imported = nk_title_manifest_import_android_package(inbox, destination, disc, title_id,
             false, "EBOOT.BIN", "1.00", iso, SR_CPUSTATE_ABI_VERSION, reason, sizeof(reason));
 #if defined(NK_TITLE_MANIFEST_TEST_SEAMS)
         nk_title_manifest_test_inbox_copy_moved = NULL;
+        nk_title_manifest_test_set_validation_checkpoint(NULL, NULL);
+        if (c == SWAPPED) {
+            assert(swap.runs != 0 && strcmp(before, swap.after) != 0);
+            strcpy(before, swap.after);
+        }
 #endif
         if (!imported) fprintf(stderr, "inbox copy case %d: %s\n", c, reason);
         assert(imported);
