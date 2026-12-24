@@ -6324,6 +6324,7 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                         model.android_file_working = NK_UI_STR(TITLE_ANDROID_FILE_WORKING);
                     }
                 }
+                model.android_file_busy = app->android_file.busy && model.android_file_working == NULL;
             }
             static PlayerAndroidInboxNotice inbox_notice; /* the model points at its space line */
             NkAndroidInboxReport inbox_report = player->inbox_check.report;

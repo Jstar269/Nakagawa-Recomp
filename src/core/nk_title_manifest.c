@@ -7421,22 +7421,42 @@ done:
     return result;
 }
 
+/* Why `name` or its folder could not be created under `stage`, which holds this file's entries
+ * and nothing else. A file where a folder belongs, or anything at the name itself, is an earlier
+ * entry: the file is damaged. With nothing in the way, the device could not save it. */
+static BundleResult bundle_create_failure(const char *stage, const char *name) {
+    char path[NK_MAX_PATH * 2], part[BUNDLE_MAX_NAME + 1u];
+    uint64_t size;
+    for (const char *slash = strchr(name, '/'); slash; slash = strchr(slash + 1, '/')) {
+        const size_t length = (size_t)(slash - name);
+        memcpy(part, name, length);
+        part[length] = '\0';
+        if (!package_join_path(path, sizeof(path), stage, part)) return BUNDLE_WRITE_FAILED;
+        const NkEntryKind kind = nk_platform_inspect_entry(path, &size);
+        if (kind == NK_ENTRY_FILE || kind == NK_ENTRY_OTHER) return BUNDLE_DAMAGED;
+    }
+    if (!package_join_path(path, sizeof(path), stage, name)) return BUNDLE_WRITE_FAILED;
+    const NkEntryKind kind = nk_platform_inspect_entry(path, &size);
+    return kind == NK_ENTRY_MISSING || kind == NK_ENTRY_UNKNOWN ? BUNDLE_WRITE_FAILED : BUNDLE_DAMAGED;
+}
+
 /* Write every entry into `stage` (created here), hashing the bytes as they are copied. */
 static BundleResult bundle_write_entries(FILE *in, const BundleEntry *entries, uint32_t count,
                                          const char *stage) {
     uint8_t buffer[32768];
     for (uint32_t i = 0u; i < count; i++) {
         char path[NK_MAX_PATH * 2], parent[NK_MAX_PATH * 2];
+        if (manifest_cancelled()) return BUNDLE_CANCELLED; /* also with only empty entries left */
         if (!package_join_path(path, sizeof(path), stage, entries[i].name)) return BUNDLE_WRITE_FAILED;
         const char *slash = strrchr(entries[i].name, '/');
         char folder[BUNDLE_MAX_NAME + 1u];
         size_t folder_length = (size_t)(slash - entries[i].name);
         memcpy(folder, entries[i].name, folder_length);
         folder[folder_length] = '\0';
-        if (!package_join_path(parent, sizeof(parent), stage, folder) ||
-            !nk_platform_mkdir_p_private(parent)) return BUNDLE_WRITE_FAILED;
+        if (!package_join_path(parent, sizeof(parent), stage, folder)) return BUNDLE_WRITE_FAILED;
+        if (!nk_platform_mkdir_p_private(parent)) return bundle_create_failure(stage, entries[i].name);
         FILE *out = nk_platform_fopen_private(path, "wbx");
-        if (!out) return BUNDLE_DAMAGED; /* the name clashes with an earlier file or folder */
+        if (!out) return bundle_create_failure(stage, entries[i].name);
         NkSha256 ctx;
         nk_sha256_init(&ctx);
         BundleResult result = BUNDLE_OK;
@@ -7749,6 +7769,14 @@ done:
         fprintf(stderr, "[PLAYER] The exported file's staging folder could not be removed.\n");
     if (result != BUNDLE_OK) bundle_say(error, error_size, result);
     return result == BUNDLE_OK;
+}
+
+void nk_title_manifest_clear_android_unpack(const char *inbox) {
+    char unpack[NK_MAX_PATH * 2];
+    if (!inbox || !*inbox || !package_join_path(unpack, sizeof(unpack), inbox, ".unpack") ||
+        nk_platform_path_missing(unpack)) return;
+    if (!nk_platform_remove_tree(unpack, NULL))
+        fprintf(stderr, "[PLAYER] An interrupted exported file's staging folder could not be removed.\n");
 }
 
 /* Import, or Replace (#4498): the inbox package is staged and checked exactly as Import checks

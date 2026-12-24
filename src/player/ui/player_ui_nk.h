@@ -1423,6 +1423,7 @@ typedef struct {
        package and for one whose package a newer file replaces (#5524). While a copy runs,
        android_file_working is its one line ("... 42%") and the button is not drawn. */
     bool android_file_offered;
+    bool android_file_busy; /* a file is being added for another game: the button is disabled */
     const char *android_file_working;
     size_t title_index;
     const char *achievements_status; /* the signed-in game's achievement status, or NULL */

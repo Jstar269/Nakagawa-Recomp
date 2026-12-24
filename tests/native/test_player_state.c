@@ -7225,7 +7225,48 @@ static void test_android_exported_file_unpacks_and_refuses(void) {
         };
         buf = bundle_test_build(clash, 3, "TEST00042", &size);
         bundle_test_refused("file and folder clash", buf, size, "TEST00042", inbox, file);
+        /* The file is at fault, not the device's space (#5085). Failing before: the space sentence. */
+        assert(!nk_title_manifest_unpack_android_file(file, "TEST00042", inbox, error, sizeof(error)));
+        assert(strcmp(error, NK_UI_EN_ANDROID_FILE_DAMAGED) == 0);
         free(buf);
+    }
+    {
+        /* A stop is seen between entries too, so a file of empty ones cannot run to its end after
+           it. Failing before: it was unpacked. */
+        static const BundleTestFile hollow[] = {
+            {"packages/TEST00042/completion-manifest.json", ""},
+            {"title-input-identities/TEST00042/title-input-identity.json", ""},
+        };
+        uint8_t *buf = bundle_test_build(hollow, 2, "TEST00042", &size);
+        nk_title_manifest_set_cancel_check(android_inbox_cancel_now, NULL);
+        bundle_test_refused("a stop with only empty entries", buf, size, "TEST00042", inbox, file);
+        assert(!nk_title_manifest_unpack_android_file(file, "TEST00042", inbox, error, sizeof(error)));
+        nk_title_manifest_set_cancel_check(NULL, NULL);
+        assert(strcmp(error, NK_UI_EN_ANDROID_FILE_CANCELLED) == 0);
+        free(buf);
+    }
+    {
+        /* What a killed unpack left goes at the next start, and nothing else in the inbox (#5085). */
+        char before[65], after[65], unpack[NK_MAX_PATH + 40];
+        bundle_test_tree_digest(inbox, before);
+        snprintf(unpack, sizeof(unpack), "%s/.unpack", inbox);
+        snprintf(path, sizeof(path), "%s/0123456789abcdef/packages/TEST00042", unpack);
+        assert(nk_platform_mkdir_p_private(path));
+        snprintf(path, sizeof(path), "%s/0123456789abcdef/packages/TEST00042/half.bin", unpack);
+        write_text_file(path, "half a file");
+        nk_title_manifest_clear_android_unpack(inbox);
+        assert(nk_platform_path_missing(unpack));
+#if !defined(_WIN32)
+        /* A link of that name goes itself; what it leads to stays. */
+        snprintf(path, sizeof(path), "%s/packages", inbox);
+        assert(symlink(path, unpack) == 0);
+        nk_title_manifest_clear_android_unpack(inbox);
+        assert(nk_platform_path_missing(unpack));
+#endif
+        nk_title_manifest_clear_android_unpack(inbox); /* nothing there, and no inbox at all */
+        nk_title_manifest_clear_android_unpack(NULL);
+        bundle_test_tree_digest(inbox, after);
+        assert(strcmp(before, after) == 0);
     }
 
 #if defined(NK_TITLE_MANIFEST_TEST_SEAMS)
@@ -29663,6 +29704,7 @@ typedef struct {
     char path[NK_MAX_PATH];
     bool copy_existed;          /* the checked copy was there while the unpacker ran */
     bool refuse;                /* the fake unpacker refuses */
+    bool hold_copy;
     const char *refusal;        /* with this sentence (NULL: none) */
     unsigned copy_calls;
     bool options_as_wanted;     /* the job handed the copy the options the contract asks for */
@@ -29730,6 +29772,9 @@ static bool test_android_file_unpack(const char *file_path, const char *disc_id,
     snprintf(t->path, sizeof(t->path), "%s", file_path);
     t->copy_existed = nk_platform_file_exists(file_path);
     assert(strcmp(inbox, g_test_android_inbox) == 0);
+    if (t->hold_copy) { /* a folder in the copy's place: deleting the copy fails */
+        assert(nk_remove_utf8(file_path) == 0 && nk_platform_mkdir_p(file_path));
+    }
     if (t->refuse) {
         if (t->refusal) snprintf(error, error_size, "%s", t->refusal);
         return false;
@@ -29881,6 +29926,20 @@ static void test_android_file_job(void) {
     t.refuse = true;
     assert(!player_android_file_run(&job, error, sizeof(error)));
     assert(error[0] != '\0' && test_android_file_left_over(dest) == 0u);
+
+    /* A private copy that cannot be deleted changes neither answer: what was unpacked is in the
+       inbox, and a refusal keeps its own sentence (#5085). Failing before: both said that the
+       temporary font copy could not be cleared, and the page that nothing was added. */
+    for (int refuse = 0; refuse < 2; ++refuse) {
+        memset(&t, 0, sizeof(t));
+        t.claim_bytes = -1;
+        t.hold_copy = true;
+        t.refuse = refuse != 0;
+        t.refusal = "That file is for another game.";
+        assert(player_android_file_run(&job, error, sizeof(error)) == !refuse);
+        assert(strcmp(error, refuse ? t.refusal : "") == 0);
+        assert(nk_platform_dir_exists(t.path) && nk_platform_remove_tree(t.path, NULL));
+    }
 
     /* A file over the size cap is refused before the unpacker is called. */
     memset(&t, 0, sizeof(t));

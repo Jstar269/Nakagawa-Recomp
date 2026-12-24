@@ -326,10 +326,13 @@ bool nk_title_manifest_inbox_ready(const char *inbox, const char *disc_id);
  * gets the inbox's unpack record (unpacked-packages/<DISC>.json), which says it is the app's own
  * (#4577). The archive is
  * never trusted: format in docs/ANDROID_DEVELOPMENT.md, "The exported file". */
-#define NK_ANDROID_FILE_EXTENSION ".nkandroid"
 #define NK_ANDROID_FILE_MAX_BYTES (2ULL * 1024ULL * 1024ULL * 1024ULL)
 bool nk_title_manifest_unpack_android_file(const char *file_path, const char *disc_id,
                                            const char *inbox, char *error, size_t error_size);
+/* Removes the inbox's .unpack folder, up to 2 GiB that a killed unpack left (#5085). Call it only
+ * while no unpack or import can run: at the start, once this launcher holds the data folder's
+ * single-instance lock. NULL (a host with no inbox) does nothing. */
+void nk_title_manifest_clear_android_unpack(const char *inbox);
 
 /* Import a stock PC-built arm64 Android package for an existing library disc.
  * The inbox mirrors packages/ and title-input-identities/. Validate a private

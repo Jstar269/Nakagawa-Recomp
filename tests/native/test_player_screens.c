@@ -19902,6 +19902,17 @@ static void test_android_exported_file_page(void) {
               "pressing it asks for the picker for that game");
     }
 
+    /* While a file is being added for another game the button is there and cannot be pressed
+       (#5085). Failing before: it looked ready and the press did nothing. */
+    model.android_file_busy = true;
+    nk_ui_focus(ui, 0u);
+    (void)android_fonts_frame(ui, &model, NULL, 0u, dump, sizeof(dump));
+    act = android_fonts_frame(ui, &model, NULL, PLAYER_UI_ID_TITLE_ANDROID_FILE, dump, sizeof(dump));
+    CHECK(strstr(dump, "\"CHOOSE EXPORTED FILE\"") != NULL,
+          "another game's page keeps the button while a file is added");
+    CHECK(act.kind != PLAYER_UI_ACTION_CHOOSE_ANDROID_FILE, "and a press on it asks for nothing");
+    model.android_file_busy = false;
+
     /* While a file is being added: the line with its percent, and no button to press again. */
     model.android_file_working = "Adding the exported file: 42%";
     (void)android_fonts_frame(ui, &model, NULL, 0u, dump, sizeof(dump));

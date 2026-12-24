@@ -1048,7 +1048,7 @@ static void android_file_start(PlayerApp *app, const char *uri, unsigned nav_ser
     }
     PlayerAndroidFileWork *work = (PlayerAndroidFileWork *)calloc(1, sizeof(*work));
     if (!work) {
-        android_file_refused(app, "Out of memory while starting.");
+        android_file_refused(app, NK_UI_STR(ANDROID_FILE_NO_MEMORY));
         return;
     }
     int n = nk_platform_get_app_data_dir(root, sizeof(root))
@@ -1056,7 +1056,7 @@ static void android_file_start(PlayerApp *app, const char *uri, unsigned nav_ser
     if (n <= 0 || (size_t)n >= sizeof(work->dir) ||
         strlen(inbox) >= sizeof(work->inbox) || strlen(uri) >= sizeof(work->uri)) {
         free(work);
-        android_file_refused(app, "Nakagawa could not locate its imports folder.");
+        android_file_refused(app, NK_UI_STR(ANDROID_FILE_NO_FOLDER));
         return;
     }
     memcpy(work->uri, uri, strlen(uri) + 1u);
@@ -1068,7 +1068,7 @@ static void android_file_start(PlayerApp *app, const char *uri, unsigned nav_ser
     work->thread = SDL_CreateThread(android_file_worker, "android-file", work);
     if (!work->thread) {
         free(work);
-        android_file_refused(app, "Nakagawa could not start the worker.");
+        android_file_refused(app, NK_UI_STR(ANDROID_FILE_NOT_STARTED));
         return;
     }
     s_android_file = work;
@@ -8315,6 +8315,9 @@ static int player_claim_single_instance(PlayerRun *run, const PlayerCli *cli) {
     if (!nk_platform_get_app_data_dir(data_root, sizeof(data_root))) return PLAYER_RUN_CONTINUE;
     switch (nk_platform_single_instance_acquire(&run->instance, data_root)) {
     case NK_INSTANCE_ACQUIRED:
+        /* No other launcher uses this folder and this one has started nothing yet, so a staging
+           folder in the inbox is an interrupted unpack's (#5085). */
+        nk_title_manifest_clear_android_unpack(nk_platform_android_package_inbox());
         return PLAYER_RUN_CONTINUE;
     case NK_INSTANCE_UNAVAILABLE:
         fprintf(stderr, "[PLAYER] Could not check for another open Nakagawa Recomp; "

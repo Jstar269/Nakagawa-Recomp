@@ -1015,13 +1015,15 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                     }
                     /* An exported file (#4212): the way in, for the first build and for a newer
                        one (#5524). While one is being added the line under the row says so
-                       instead. */
+                       instead; on another game's page the button waits, since only one file is
+                       added at a time (#5085). */
                     if (!player_ui_host_is_pc(model->host) && model->android_file_offered &&
                         model->android_file_working == NULL) {
                         const char *choose = NK_UI_STR(TITLE_CHOOSE_ANDROID_FILE);
-                        nk_ui_flow_item(ui, &flow, nk_ui_button_width(ui, choose, NK_UI_BUTTON_LARGE));
-                        if (nk_ui_button(ui, PLAYER_UI_ID_TITLE_ANDROID_FILE, choose,
-                                         NK_UI_BUTTON_LARGE | NK_UI_BUTTON_NOT_DEFAULT)) {
+                        const uint32_t choose_flags = NK_UI_BUTTON_LARGE | NK_UI_BUTTON_NOT_DEFAULT |
+                            (model->android_file_busy ? NK_UI_BUTTON_DISABLED : 0u);
+                        nk_ui_flow_item(ui, &flow, nk_ui_button_width(ui, choose, choose_flags));
+                        if (nk_ui_button(ui, PLAYER_UI_ID_TITLE_ANDROID_FILE, choose, choose_flags)) {
                             result = action(PLAYER_UI_ACTION_CHOOSE_ANDROID_FILE, model->title_index,
                                             PLAYER_UI_PRIMARY_NONE);
                         }

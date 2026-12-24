@@ -31,6 +31,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import struct
 import subprocess
 import tempfile
@@ -6177,6 +6178,29 @@ class AndroidBundleWriterTests(unittest.TestCase):
         except (OSError, NotImplementedError) as exc:
             self.skipTest(f"host cannot create symlinks: {exc}")
         with self.assertRaises(ValueError):
+            self.nk_cli.write_android_file(export_root, disc)
+        self.assertFalse((export_root / f"{disc}.nkandroid").exists())
+
+    def test_refuses_a_windows_junction(self) -> None:
+        # os.walk lists a junction as a folder and never enters it, so its files were left out of
+        # the exported file without a word (#5085). The tag is played here, as only Windows has it.
+        disc = GOLDEN_DISC_ID
+        export_root = self.root / "junction"
+        _write_tree(export_root, disc, {
+            f"packages/{disc}/completion-manifest.json": GOLDEN_COMPLETION,
+            f"title-input-identities/{disc}/title-input-identity.json": GOLDEN_IDENTITY,
+        })
+        junction = export_root / f"packages/{disc}/modules"
+        junction.mkdir()
+        lstat = Path.lstat
+
+        def inspect(path: Path) -> os.stat_result | types.SimpleNamespace:
+            if path == junction:
+                return types.SimpleNamespace(st_mode=stat.S_IFDIR, st_reparse_tag=0xA0000003)
+            return lstat(path)
+
+        with mock.patch.object(Path, "lstat", inspect), \
+                self.assertRaisesRegex(ValueError, "modules is a link"):
             self.nk_cli.write_android_file(export_root, disc)
         self.assertFalse((export_root / f"{disc}.nkandroid").exists())
 

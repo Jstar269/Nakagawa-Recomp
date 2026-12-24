@@ -4931,12 +4931,13 @@ def write_android_file(export_root: Path, disc_id: str) -> Path:
     names: dict[str, Path] = {}
     for folder in ANDROID_FILE_FOLDERS:
         base = export_root / folder / disc
-        if base.is_symlink() or not base.is_dir():
+        if _is_link(base) or not base.is_dir():
             continue
         for current, dirs, files in os.walk(base, followlinks=False):
             for entry in dirs + files:
                 path = Path(current) / entry
-                if path.is_symlink():
+                # os.walk lists a Windows junction as a folder and skips what it leads to.
+                if _is_link(path):
                     raise ValueError(f"{path.relative_to(export_root).as_posix()} is a link")
             for entry in files:
                 path = Path(current) / entry

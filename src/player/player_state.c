@@ -15805,6 +15805,7 @@ bool player_android_file_run(const PlayerAndroidFileJob *job, char *error, size_
         .cancelled = android_file_cancelled,
         .progress = android_file_progress,
         .consume = android_file_consume,
+        .copy_may_stay = true, /* what was unpacked is in the inbox either way (#5085) */
         .callback_ctx = &ctx,
     };
     const bool ok = job->copy(job->source, job->dest_dir, &options, error, error_size);

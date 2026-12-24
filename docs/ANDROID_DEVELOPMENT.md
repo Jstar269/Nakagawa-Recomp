@@ -572,6 +572,7 @@ the real file size with overflow-safe arithmetic before it reserves memory or wr
 `.unpack` folder inside the inbox while checking each entry's SHA-256, asks the inbox's own reader whether both
 records are there, and only then moves the two folders into place (a folder already there for that disc is
 replaced, and put back if anything fails). A file that fails any check adds nothing and leaves nothing behind.
+If the app is killed while it unpacks, the next start removes the `.unpack` folder.
 
 A copy the app unpacked this way is its own: `unpacked-packages/<DISC_ID>.json` in the inbox holds the SHA-256 of
 its completion record. When **Import and play** or **Replace and play** has checked that build and put it in place,
