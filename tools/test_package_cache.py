@@ -1900,6 +1900,28 @@ class PackageCacheTests(unittest.TestCase):
         native_change = self._stage_decision(stage, self.key(compiler="gcc:other"))
         self.assertTrue(native_change.accepted, native_change)
 
+    def test_a_change_to_any_generator_file_refuses_the_old_generated_code(self) -> None:
+        """An update that changes one file the generator uses translates the game again (#5696)."""
+        tools = self.root / "tools-copy"
+        tools.mkdir()
+        for name in package_cache.ANALYZER_SOURCES:
+            shutil.copyfile(ROOT / "tools" / name, tools / name)
+
+        def current():
+            return self.key(analyzer_sha256=package_cache.analyzer_sources_sha256(tools))
+
+        stage, _key = self._aot_stage("before-the-update", current())
+        self.assertTrue(self._stage_decision(stage, current()).accepted)
+        for name in package_cache.ANALYZER_SOURCES:
+            with self.subTest(name=name):
+                original = (tools / name).read_bytes()
+                (tools / name).write_bytes(original + b"# fixed\n")
+                decision = self._stage_decision(stage, current())
+                (tools / name).write_bytes(original)
+                self.assertFalse(decision.accepted)
+                self.assertEqual(decision.code, package_cache.AOT_STAGE_GENERATOR_CHANGED)
+                self.assertEqual(decision.reasons, ("aot:analyzer_sha256",))
+
     def test_every_aot_stage_refusal_is_named(self) -> None:
         stage, key = self._aot_stage("refusals")
 
@@ -3788,8 +3810,116 @@ class DecryptedElfRefusalTests(unittest.TestCase):
             self.assertEqual(sorted(path.name for path in cache.iterdir()), [])
 
 
+def _tools_imports(path: Path, tools: Path) -> set[str]:
+    """The files under ``tools`` that ``path`` imports anywhere in it, functions included.
+
+    Read from the source, not by running it. An ``if TYPE_CHECKING:`` body never runs, so it does
+    not count; its ``else`` does."""
+    names: set[str] = set()
+    pending: list[ast.AST] = [ast.parse(path.read_text(encoding="utf-8"), filename=str(path))]
+    while pending:
+        node = pending.pop()
+        if isinstance(node, ast.If) and ast.unparse(node.test) in ("TYPE_CHECKING", "typing.TYPE_CHECKING"):
+            pending.extend(node.orelse)
+            continue
+        pending.extend(ast.iter_child_nodes(node))
+        if isinstance(node, ast.Import):
+            names.update(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            package = path.relative_to(tools).parts[:-1]
+            parent = package[:len(package) - node.level + 1] if node.level else ()
+            module = ".".join((*parent, *([node.module] if node.module else [])))
+            names.add(module)
+            names.update(f"{module}.{alias.name}" if module else alias.name for alias in node.names)
+        elif isinstance(node, ast.Call) and ast.unparse(node.func) in (
+                "__import__", "import_module", "importlib.import_module", "runpy.run_path", "runpy.run_module"):
+            raise AssertionError(f"{path.name}:{node.lineno} imports by a computed name, which this walk cannot follow")
+    files: set[str] = set()
+    for name in names:
+        parts = name.removeprefix("tools.").split(".")
+        for end in range(1, len(parts) + 1):
+            module_path = tools.joinpath(*parts[:end])
+            for file in (module_path.with_suffix(".py"), module_path / "__init__.py"):
+                if file.is_file():
+                    files.add(file.relative_to(tools).as_posix())
+    return files
+
+
 class AnalyzerSourcesKeyTests(unittest.TestCase):
-    """The analyzer cache key covers every analyzer source file, not only analyze.py (#1531)."""
+    """The analyzer cache key covers every analyzer source file, not only analyze.py (#1531), and
+    every other file that decides the generated code (#5696)."""
+
+    TOOLS = Path(__file__).resolve().parent
+
+    #: The files with a digest of their own in the key (codegen_sha256, planner_sha256).
+    OWN_DIGEST = ("codegen.py", "title_codegen_plan.py")
+
+    #: What the generator imports that the digest leaves out on purpose, and why. The walk does not
+    #: go on through these.
+    LEFT_OUT = {
+        "codegen_llvm.py": "writes only --backend=llvm output, whose key names it (LLVM_BACKEND_SOURCES)",
+        "makefile_text.py": "read by compat_overrides' test-reference census, which codegen never calls",
+        "nk_core/__init__.py": "names the package's modules and holds no build step",
+        "nk_core/package_cache.py": "the key itself; the options and flags it picks are recorded in the key",
+        "nk_core/plain_names.py": "gives folders another name for Make; the files in them are the same",
+        "hle_manifest.py": "sorts imports for the build report's list of unsupported ones",
+        "import_audit.py": "sorts imports for the build report's list of unsupported ones",
+        "nk_doctor_checks.py": "checks for the PC's libraries before a build",
+        "nk_powershell.py": "sets the environment for PowerShell",
+        "package_notices.py": "writes the licence notices beside the package",
+        "publication_policy.py": "used by the public title catalog, not by a build",
+    }
+
+    def generator_files(self, *roots: str) -> tuple[set[str], set[str]]:
+        """What ``roots`` import, directly or through another file (themselves included), and the
+        LEFT_OUT files met on the way."""
+        found: set[str] = set()
+        left_out: set[str] = set()
+        pending = list(roots)
+        while pending:
+            name = pending.pop()
+            if name in self.LEFT_OUT:
+                left_out.add(name)
+            elif name not in found:
+                found.add(name)
+                pending.extend(_tools_imports(self.TOOLS / name, self.TOOLS))
+        return found, left_out
+
+    def test_the_key_names_every_file_the_generator_imports(self) -> None:
+        found, left_out = self.generator_files("analyze.py", *self.OWN_DIGEST)
+        self.assertEqual(
+            found, {*package_cache.ANALYZER_SOURCES, *self.OWN_DIGEST},
+            "add a missing file to package_cache.ANALYZER_SOURCES and to PACKAGE_ANALYZER_SOURCES in "
+            "src/core/nk_title_manifest.c, or to LEFT_OUT here with the reason it cannot change the code")
+        self.assertEqual(len(set(package_cache.ANALYZER_SOURCES)), len(package_cache.ANALYZER_SOURCES))
+        self.assertEqual(left_out, set(self.LEFT_OUT), "LEFT_OUT names a file nothing imports")
+
+    def test_the_walk_sees_an_import_inside_a_function(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tools = Path(tmp)
+            (tools / "pkg").mkdir()
+            for name in ("top.py", "inner.py", "typed.py", "live.py", "pkg/__init__.py", "pkg/part.py"):
+                (tools / name).write_text("", encoding="utf-8")
+            root = tools / "root.py"
+            root.write_text(
+                "import os, top\nif TYPE_CHECKING:\n    import typed\nelse:\n    import live\n"
+                "def f():\n    if os:\n        from inner import x\n    from pkg import part\n", encoding="utf-8")
+            self.assertEqual(_tools_imports(root, tools),
+                             {"top.py", "inner.py", "live.py", "pkg/__init__.py", "pkg/part.py"})
+            (tools / "pkg" / "part.py").write_text("from . import other\nfrom .. import top\n", encoding="utf-8")
+            (tools / "pkg" / "other.py").write_text("", encoding="utf-8")
+            self.assertEqual(_tools_imports(tools / "pkg" / "part.py", tools),
+                             {"pkg/__init__.py", "pkg/other.py", "top.py"})
+            root.write_text("def f(name):\n    return importlib.import_module(name)\n", encoding="utf-8")
+            with self.assertRaisesRegex(AssertionError, "computed name"):
+                _tools_imports(root, tools)
+
+    def test_the_make_rules_depend_on_every_file_codegen_imports(self) -> None:
+        text = (self.TOOLS.parent / "mk" / "pipeline.mk").read_text(encoding="utf-8").replace("\\\n", " ")
+        sources = re.search(r"^CODEGEN_SOURCES := \$\(addprefix tools/,([^)]*)\)$", text, re.M)
+        assert sources is not None
+        self.assertEqual(set(sources.group(1).split()), self.generator_files("codegen.py")[0])
+        self.assertRegex(text, r"(?m)^\$\(BUILD_DIR\)/\$\(GAME_NAME\)_recomp\.c: .*\$\(CODEGEN_SOURCES\)")
 
     def digest_after(self, edit_name: str | None) -> str:
         with tempfile.TemporaryDirectory() as tmp:
@@ -3807,11 +3937,6 @@ class AnalyzerSourcesKeyTests(unittest.TestCase):
         for name in package_cache.ANALYZER_SOURCES:
             with self.subTest(name=name):
                 self.assertNotEqual(base, self.digest_after(name))
-
-    def test_the_split_cfg_module_is_covered(self) -> None:
-        self.assertIn("analyze_cfg.py", package_cache.ANALYZER_SOURCES)
-        for name in package_cache.ANALYZER_SOURCES:
-            self.assertTrue((Path(__file__).resolve().parent / name).is_file(), name)
 
     def test_both_key_builders_use_the_analyzer_sources(self) -> None:
         for module in (nk_cli, title_codegen_plan):

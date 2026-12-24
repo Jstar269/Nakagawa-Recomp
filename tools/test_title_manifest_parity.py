@@ -191,6 +191,50 @@ class TitleManifestParityTests(unittest.TestCase):
                     capture_output=True, text=True, timeout=10)
                 self.assertEqual((native.returncode, native.stdout.strip()), (0, expected), native.stderr)
 
+    def test_native_analyzer_sources_are_the_python_ones(self) -> None:
+        """The player's list and the build tools' name the same files in the same order (#5696)."""
+        source = (ROOT / "src" / "core" / "nk_title_manifest.c").read_text(encoding="utf-8")
+        found = re.search(r"PACKAGE_ANALYZER_SOURCES\[\] = \{(.*?)\};", source, re.S)
+        self.assertIsNotNone(found)
+        self.assertEqual(tuple(re.findall(r'"([^"]+)"', found.group(1))), package_cache.ANALYZER_SOURCES)
+
+    def test_a_change_to_any_generator_file_moves_both_digests_alike(self) -> None:
+        """Edit each file the generator uses in a copy of the tree: the digests the player and the
+        build tools compute both change, and agree. Without the file the player has none (#5696)."""
+        own_digest = ("codegen.py", "title_codegen_plan.py")
+        with scratch_dir.TemporaryDirectory(prefix="nk_generator_digest_") as scratch:
+            tools = Path(scratch) / "tools"
+            tools.mkdir()
+            names = (*package_cache.ANALYZER_SOURCES, *own_digest)
+            for name in names:
+                shutil.copyfile(ROOT / "tools" / name, tools / name)
+
+            def native() -> tuple[int, list[str]]:
+                run = subprocess.run([str(self.native_exe), "--source-identity", scratch],
+                                     capture_output=True, text=True, timeout=30)
+                return run.returncode, run.stdout.split()
+
+            def python() -> list[str]:
+                return [package_cache.analyzer_sources_sha256(tools),
+                        *(package_cache.sha256_file(tools / name) for name in own_digest)]
+
+            base = python()
+            self.assertEqual(native(), (0, base))
+            for name in names:
+                with self.subTest(name=name):
+                    path = tools / name
+                    original = path.read_bytes()
+                    path.write_bytes(original + b"# edited\n")
+                    edited = python()
+                    changed = own_digest.index(name) + 1 if name in own_digest else 0
+                    self.assertEqual([i for i in range(3) if edited[i] != base[i]], [changed])
+                    self.assertEqual(native(), (0, edited))
+                    path.unlink()
+                    self.assertEqual(native(), (1, ["NO_IDENTITY"]))
+                    with self.assertRaises(FileNotFoundError):
+                        python()
+                    path.write_bytes(original)
+
     def _run_native(self, manifest_path: Path, allow_override: bool = False) -> tuple[bool, str]:
         cmd = [str(self.native_exe), "--check", str(manifest_path)]
         if allow_override:

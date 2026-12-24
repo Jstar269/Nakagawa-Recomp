@@ -9437,11 +9437,33 @@ static void write_tree_file(const char *root, const char *relative, const char *
     write_text_file(path, text);
 }
 
+/* The translator's files under tools/ (package_cache.ANALYZER_SOURCES, codegen.py and the
+ * planner). A tree without one of them has no build identity. */
+static const char *const k_translator_files[] = {
+    "tools/analyze.py", "tools/analyze_cfg.py", "tools/build_profile.py",
+    "tools/code_capture.py", "tools/codegen_hst_stubs.py", "tools/compat_overrides.py",
+    "tools/elf_bounds.py", "tools/enhancement_package.py", "tools/entry_frame_balance.py",
+    "tools/gen_nidnames.py", "tools/host_stubs.py", "tools/imports.py",
+    "tools/lowering_plan.py", "tools/miss_seeds.py", "tools/nid_name_proof.py",
+    "tools/prx_reloc_model.py", "tools/prxload.py", "tools/psp_import_table.py",
+    "tools/title_manifest.py", "tools/codegen.py", "tools/title_codegen_plan.py",
+};
+#define TRANSLATOR_FILE_COUNT (sizeof(k_translator_files) / sizeof(k_translator_files[0]))
+
+/* Each file holds its own path and then `text`. */
+static void write_translator_files(const char *root, const char *text) {
+    for (size_t i = 0; i < TRANSLATOR_FILE_COUNT; i++) {
+        char contents[128];
+        snprintf(contents, sizeof(contents), "%s%s", k_translator_files[i], text);
+        write_tree_file(root, k_translator_files[i], contents);
+    }
+}
+
 /* The identity a build records about its Nakagawa is computed twice: by
  * tools/nk_core/package_cache.py when a package is built, and by the player
  * when it asks whether a package is outdated. They must agree byte for byte,
  * or every package would look outdated. The expected digests come from
- * package_cache.source_tree_digest and hashlib.sha256 over this same tree:
+ * package_cache.source_tree_digest, analyzer_sources_sha256 and sha256_file over this same tree:
  * suffixes compared without case, hidden files counted, other files left out
  * of the source folders, every file of assets/vfpu counted, only the listed
  * third_party folders, the Makefile and mk/<name>.mk rules (src/player is not
@@ -9467,36 +9489,43 @@ static void test_build_identity_matches_the_python_digest(void) {
         {"mk/readme.txt", "not a rule\n"},
         {"assets/vfpu/lut.dat", "lut\n"},
         {"assets/vfpu/sub/more.bin", "more\n"},
-        {"tools/analyze.py", "analyzer\n"},
-        {"tools/analyze_cfg.py", "analyzer cfg\n"},
-        {"tools/codegen.py", "codegen\n"},
-        {"tools/title_codegen_plan.py", "planner\n"},
     };
     for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); i++) {
         write_tree_file(root, files[i][0], files[i][1]);
     }
+    write_translator_files(root, "\n");
     NkPackageBuildIdentity identity;
     assert(nk_title_manifest_source_build_identity(root, &identity));
     assert(strcmp(identity.runtime_source_digest,
                   "61aa969c1ec9460b856e36b5f4703a2f809bbd6d385d640f1ec930ade70da478") == 0);
     assert(strcmp(identity.analyzer_sha256,
-                  "26c67376bb3f60f0df716d10fc029e64949afe8adc5ed750b37267cfa588cb72") == 0);
+                  "8f1c38e632e4836c32f6c509fa51de37732ee5d8f2f5f113ad3439e475026b58") == 0);
     assert(strcmp(identity.codegen_sha256,
-                  "bd472cf656c14d9ac711ff39655f747c8d25f97d1f735905bd771a40d0054929") == 0);
+                  "e11c8fd1740ed0f4d16e62bf2780b8385ae7541a86b12ad89f3574ef47453bad") == 0);
     assert(strcmp(identity.planner_sha256,
-                  "a2b0739fba9eb7787e30e81257d6d7b0ecec03bcf377f0ad0a2888506fc3ab43") == 0);
+                  "7d133c8799bba354809aa220c3126ca37d07457828c3c09e4d8fa4937358c163") == 0);
     /* Any runtime source change is a different Nakagawa. */
     write_tree_file(root, "src/rt/a.c", "int a2;\n");
     NkPackageBuildIdentity changed;
     assert(nk_title_manifest_source_build_identity(root, &changed));
     assert(!nk_package_build_identity_equal(&identity, &changed));
     assert(strcmp(identity.analyzer_sha256, changed.analyzer_sha256) == 0);
-    /* Without the translator's files there is no build to compare with. */
-    char missing[NATIVE_TEST_PATH_MAX + 128];
-    snprintf(missing, sizeof(missing), "%s%ctools%ccodegen.py", root,
-             nk_platform_path_separator(), nk_platform_path_separator());
-    assert(nk_remove_utf8(missing) == 0);
-    assert(!nk_title_manifest_source_build_identity(root, &changed));
+    identity = changed;
+    /* So is a change to any one of the translator's files (#5696), and without one of them
+       there is no build to compare with. */
+    for (size_t i = 0; i < TRANSLATOR_FILE_COUNT; i++) {
+        write_tree_file(root, k_translator_files[i], "edited\n");
+        assert(nk_title_manifest_source_build_identity(root, &changed));
+        assert(!nk_package_build_identity_equal(&identity, &changed));
+        char missing[NATIVE_TEST_PATH_MAX + 128];
+        snprintf(missing, sizeof(missing), "%s%c%s", root, nk_platform_path_separator(),
+                 k_translator_files[i]);
+        assert(nk_remove_utf8(missing) == 0);
+        assert(!nk_title_manifest_source_build_identity(root, &changed));
+        write_translator_files(root, "\n");
+        assert(nk_title_manifest_source_build_identity(root, &changed));
+        assert(nk_package_build_identity_equal(&identity, &changed));
+    }
     assert(test_remove_tree(root));
     printf("[PLAYER_STATE_TEST] package build identity matches package_cache.py PASS\n");
 }
@@ -11989,10 +12018,7 @@ static void test_outdated_packages_rebuild(PlayerApp *app, const char *user_root
         assert(!player_source_root_from_cli("C:\\tree\\tools\\nk_cli.py", root, 3u));
     }
 
-    write_tree_file(install_root, "tools/analyze.py", "analyzer, this version\n");
-    write_tree_file(install_root, "tools/analyze_cfg.py", "analyzer cfg, this version\n");
-    write_tree_file(install_root, "tools/codegen.py", "codegen, this version\n");
-    write_tree_file(install_root, "tools/title_codegen_plan.py", "planner, this version\n");
+    write_translator_files(install_root, ", this version\n");
     write_tree_file(install_root, "src/rt/runtime.c", "int runtime_this_version;\n");
     NkPackageBuildIdentity current;
     assert(nk_title_manifest_source_build_identity(install_root, &current));

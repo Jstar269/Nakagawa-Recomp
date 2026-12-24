@@ -1197,6 +1197,18 @@ int main(int argc, char *argv[]) {
              ? declaration.symbol_map_sha256 : declaration.fingerprint);
         return 0;
     }
+    if (argc == 3 && strcmp(argv[1], "--source-identity") == 0) {
+        /* What a build from the source tree argv[2] records (#5696): the analyzer, codegen and
+           planner digests, one a line. */
+        NkPackageBuildIdentity identity;
+        if (!nk_title_manifest_source_build_identity(argv[2], &identity)) {
+            puts("NO_IDENTITY");
+            return 1;
+        }
+        printf("%s\n%s\n%s\n", identity.analyzer_sha256, identity.codegen_sha256,
+               identity.planner_sha256);
+        return 0;
+    }
     if (argc >= 2 && strcmp(argv[1], "--launch-loose-roots") == 0) {
         return launch_loose_roots_transport(argc, argv);
     }

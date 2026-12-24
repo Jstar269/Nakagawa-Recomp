@@ -108,12 +108,22 @@ def sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
-# The analyzer is analyze.py plus the modules split out of it; the cache key covers all of them.
-ANALYZER_SOURCES = ("analyze.py", "analyze_cfg.py")
+# Every tools/ file that decides what the generated code looks like, besides codegen.py and
+# title_codegen_plan.py, which the cache key names on their own (codegen_sha256, planner_sha256):
+# the analyzer and what those three import, directly or through another file (#5696).
+# test_package_cache walks the imports and fails when a file is missing here; it also lists the
+# imports left out on purpose, with the reason. PACKAGE_ANALYZER_SOURCES in
+# src/core/nk_title_manifest.c is the same list in the same order.
+ANALYZER_SOURCES = (
+    "analyze.py", "analyze_cfg.py", "build_profile.py", "code_capture.py", "codegen_hst_stubs.py",
+    "compat_overrides.py", "elf_bounds.py", "enhancement_package.py", "entry_frame_balance.py",
+    "gen_nidnames.py", "host_stubs.py", "imports.py", "lowering_plan.py", "miss_seeds.py",
+    "nid_name_proof.py", "prx_reloc_model.py", "prxload.py", "psp_import_table.py", "title_manifest.py",
+)
 
 
 def analyzer_sources_sha256(tools_dir: Path) -> str:
-    """One digest over every analyzer source file, so a change to any of them changes the cache key.
+    """One digest over every file in ANALYZER_SOURCES, so a change to any of them changes the cache key.
 
     SHA-256 over each source's name, NUL, the hex SHA-256 of its bytes, NUL, in ANALYZER_SOURCES order.
     ``package_analyzer_sources_digest`` in ``src/core/nk_title_manifest.c`` computes the same value for

@@ -34,12 +34,20 @@ ENHANCEMENT_PACKAGE_PATH := $(subst \,/,$(strip $(ENHANCEMENT_PACKAGE)))
 ENHANCEMENT_PACKAGE_PREREQ := $(ENHANCEMENT_PACKAGE_PATH) $(subst \,/,$(strip $(ENHANCEMENT_CODE_HOOK_PACKAGE))) \
 	$(if $(ENHANCEMENT_PACKAGE_PATH),$(wildcard $(basename $(ENHANCEMENT_PACKAGE_PATH)).symbols.json))
 
+# Every tools/ file codegen imports, so editing one regenerates (#5696): package_cache.ANALYZER_SOURCES
+# but for title_manifest.py, which only the package planner reads (test_package_cache compares them).
+CODEGEN_SOURCES := $(addprefix tools/,codegen.py \
+	analyze.py analyze_cfg.py build_profile.py code_capture.py codegen_hst_stubs.py \
+	compat_overrides.py elf_bounds.py enhancement_package.py entry_frame_balance.py \
+	gen_nidnames.py host_stubs.py imports.py lowering_plan.py miss_seeds.py \
+	nid_name_proof.py prx_reloc_model.py prxload.py psp_import_table.py)
+
 ifeq ($(NK_AOT_PREGENERATED),1)
 $(BUILD_DIR)/$(GAME_NAME)_recomp.c $(BUILD_DIR)/$(GAME_NAME)_recomp_funcs.h:
 	$(if $(wildcard $@),,$(error NK_AOT_PREGENERATED requires $@))
 else
 CODEGEN_RUN = "$(PYTHON)" $(CODEGEN_TOOL) --env-elf $(BUILD_DIR)/$(GAME_NAME)_recomp.c --base=$(GAME_BASE) $(CODEGEN_PROFILE_ARG) $(EXTRA_SPAN_ARG) $(EXTRA_ELF_ENV_ARG) --funcs-per-chunk=$(FUNCS_PER_CHUNK) $(CHUNK_BYTES_ARG) $(SYMBOL_MAP_ARG) $(NAME_IMPORTS_ARG) $(ENHANCEMENT_PACKAGE_ARG) $(CODEGEN_USER_ARGS)
-$(BUILD_DIR)/$(GAME_NAME)_recomp.c: $(GAME_INPUT_PREREQ) $(CODEGEN_TOOL) tools/codegen.py tools/analyze.py tools/analyze_cfg.py tools/entry_frame_balance.py tools/prxload.py tools/host_stubs.py tools/codegen_hst_stubs.py tools/imports.py $(CODEGEN_LLVM_PREREQ) $(CODEGEN_PROFILE_STAMP) $(SYMBOL_MAP) $(NAME_IMPORTS_PREREQ) $(ENHANCEMENT_PACKAGE_PREREQ)
+$(BUILD_DIR)/$(GAME_NAME)_recomp.c: $(GAME_INPUT_PREREQ) $(CODEGEN_TOOL) $(CODEGEN_SOURCES) $(CODEGEN_LLVM_PREREQ) $(CODEGEN_PROFILE_STAMP) $(SYMBOL_MAP) $(NAME_IMPORTS_PREREQ) $(ENHANCEMENT_PACKAGE_PREREQ)
 	$(CODEGEN_RUN)
 # Codegen keeps the shared header, like each chunk, when its bytes are unchanged (#3399), so a
 # regeneration recompiles only the chunks that changed. _recomp.c, which it always rewrites,
