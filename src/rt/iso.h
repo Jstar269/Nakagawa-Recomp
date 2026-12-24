@@ -15,6 +15,9 @@ int iso_init(void);
 /* Resolve a guest path to a physical LBA or opaque multi-extent token and
  * total byte size. Tokens last until the image changes. Returns 0 on success. */
 int iso_lookup(const char *guest_path, uint32_t *out_lba, uint32_t *out_size);
+/* 1 when the path names a folder on the disc, also with a slash at the end, or the root
+ * ("disc0:/"); 0 for a file or a name that is not there. The folder's entries are not read. */
+int iso_is_folder(const char *guest_path);
 /* Write the one spelling of a raw sector extent ("disc0:/sce_lbn0x<LBN>_size0x<SIZE>", lower
  * case, no leading zeros) that a disc path names. Returns 1, or 0 for any other path. */
 int iso_sector_extent_path(const char *guest_path, char *out, size_t out_size);

@@ -565,6 +565,29 @@ int main(int argc, char **argv) {
         fprintf(stderr, "FAIL: directory lookup should fail\n");
         return 1;
     }
+    /* A folder is told from a file, a name that is not there and another device's name, also with
+     * a slash at the end, and the root is one (#5890). */
+    {
+        static const char *const folders[] = {
+            "disc0:/PSP_GAME", "disc0:/PSP_GAME/", "umd1:/psp_game/sysdir//", "disc0:/",
+        };
+        static const char *const others[] = {
+            "disc0:/PSP_GAME/PARAM.SFO", "disc0:/PSP_GAME/PARAM.SFO/", "disc0:/NONE",
+            "disc0:/PSP_GAME/NONE/", "disc0:/PSP_GAME/..", "ms0:/PSP_GAME", "ms0:/",
+        };
+        for (size_t i = 0; i < sizeof(folders) / sizeof(folders[0]); i++) {
+            if (!iso_is_folder(folders[i])) {
+                fprintf(stderr, "FAIL: %s is a folder on the disc\n", folders[i]);
+                return 1;
+            }
+        }
+        for (size_t i = 0; i < sizeof(others) / sizeof(others[0]); i++) {
+            if (iso_is_folder(others[i])) {
+                fprintf(stderr, "FAIL: %s is no folder on the disc\n", others[i]);
+                return 1;
+            }
+        }
+    }
     if (iso_lookup("disc0:/PSP_GAME/SYSDIR/EBOOT.BIN/", &lba, &sz) == 0) {
         fprintf(stderr, "FAIL: trailing slash on file lookup should fail\n");
         return 1;

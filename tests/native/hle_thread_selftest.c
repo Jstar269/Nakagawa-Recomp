@@ -1242,6 +1242,14 @@ int iso_lookup(const char *guest_path, uint32_t *out_lba, uint32_t *out_size) {
     (void)guest_path; (void)out_lba; (void)out_size;
     return -1;
 }
+/* The synthetic disc's folders: its root and one folder in "disc0:/FOLDERS", which iso_list
+ * reports too. As the disc reader's, the answer covers a slash at the end. */
+int iso_is_folder(const char *guest_path) {
+    return s_umd_io_synthetic_enabled && guest_path &&
+           (strcmp(guest_path, "disc0:/") == 0 ||
+            strcmp(guest_path, "disc0:/FOLDERS/FOLDER") == 0 ||
+            strcmp(guest_path, "disc0:/FOLDERS/FOLDER/") == 0);
+}
 /* The umd-io test's synthetic disc, served only while that test enables it: 64 sectors, with
  * the ISO 9660 primary volume descriptor header at the start of sector 16 and every other byte
  * a function of its sector and offset, so a read from the wrong sector is visible. */
@@ -1306,6 +1314,15 @@ int iso_list(const char *guest_path, uint32_t index, IsoDirEntry *out) {
         (strcmp(guest_path, "disc0:/") == 0 ||
          strcmp(guest_path, "disc0:/PSP_GAME") == 0))
         return 0;
+    if (s_umd_io_synthetic_enabled && guest_path && strcmp(guest_path, "disc0:/FOLDERS") == 0) {
+        if (index > 0u) return 0;
+        memset(out, 0, sizeof(*out));
+        strcpy(out->name, "FOLDER");
+        out->lba = 0x2345u;
+        out->size = 2048u;
+        out->is_dir = 1;
+        return 1;
+    }
     if (guest_path && strcmp(guest_path, "disc0:/data/menu/text") == 0) {
         if (index > 0u) return 0;
         memset(out, 0, sizeof(*out));
@@ -6479,6 +6496,52 @@ finish:
     s_umd_io_synthetic_enabled = 0;
 }
 
+/* #5890: sceIoGetstat finds a folder on the disc, with and without a slash at the end, and the
+ * disc's root, and reports for it what sceIoDread reports for the same folder. */
+static void test_io_getstat_disc_folder(void) {
+    static const char *const folders[] = {
+        "disc0:/FOLDERS/FOLDER", "disc0:/FOLDERS/FOLDER/", "disc0:/",
+    };
+    static const uint32_t entry = MS_CELL_IOCTL_IN + 0x100u;
+    CpuState cpu;
+    sr_hle_init();
+    sr_hle_test_register_iofilemgr();
+    s_umd_io_synthetic_enabled = 1;
+    fd_guest_copy(MS_CELL_PATH, "disc0:/FOLDERS", sizeof("disc0:/FOLDERS"));
+    memset(&cpu, 0, sizeof(cpu));
+    cpu.r[4] = MS_CELL_PATH;
+    const uint32_t list = sr_hle_test_io_dopen(&cpu);
+    memset(&cpu, 0, sizeof(cpu));
+    cpu.r[4] = list;
+    cpu.r[5] = entry;
+    expect(list < 64u && sr_hle_test_io_dread(&cpu) == 1u, "sceIoDread lists the disc folder");
+    memset(&cpu, 0, sizeof(cpu));
+    cpu.r[4] = list;
+    (void)sr_hle_test_io_dclose(&cpu);
+    for (unsigned i = 0; i < sizeof(folders) / sizeof(folders[0]); i++) {
+        for (uint32_t b = 0; b < 0x60u; b++) MEM_W8(MS_CELL_STAT + b, 0xccu);
+        const uint32_t rc = ms_cell_path_call(MS_CELL_GETSTAT, folders[i], MS_CELL_STAT);
+        expect(rc == 0u && (MEM_R32(MS_CELL_STAT) & 0xf000u) == 0x1000u &&
+                   MEM_R32(MS_CELL_STAT + 4u) == 0x10u,
+               "sceIoGetstat says that a disc folder is a folder");
+        int same = 1;
+        for (uint32_t b = 0; b < 0x58u; b++)
+            if (MEM_R8(MS_CELL_STAT + b) != MEM_R8(entry + b)) same = 0;
+        expect(same && MEM_R32(MS_CELL_STAT + 0x58u) == 0xccccccccu,
+               "a disc folder's stat is sceIoDread's, and nothing after it is written");
+    }
+    expect(ms_cell_path_call(MS_CELL_GETSTAT, "disc0:/UMD_DATA.BIN", MS_CELL_STAT) == 0u &&
+               (MEM_R32(MS_CELL_STAT) & 0xf000u) == 0x2000u &&
+               MEM_R32(MS_CELL_STAT + 8u) == 2048u,
+           "sceIoGetstat still reports a disc file as a file");
+    expect(ms_cell_path_call(MS_CELL_GETSTAT, "disc0:/FOLDERS/NONE", MS_CELL_STAT) == 0x80010002u &&
+               ms_cell_path_call(MS_CELL_GETSTAT, "disc0:", MS_CELL_STAT) == 0x80010002u &&
+               ms_cell_path_call(MS_CELL_GETSTAT, "ms0:/FOLDERS/FOLDER", MS_CELL_STAT) ==
+                   0x80010002u,
+           "a name that is not there, and the same name on the Memory Stick, stay 0x80010002");
+    s_umd_io_synthetic_enabled = 0;
+}
+
 static void test_io_ioctl_disc0_seek_range_and_position(void) {
     sr_hle_init();
     sr_hle_test_register_iofilemgr();
@@ -7876,6 +7939,7 @@ static void test_fd_namespace(void) {
     test_loadstate_replay_writes_nothing();
     test_io_assign_through_syscall();
     test_io_memory_stick_cells_through_syscall();
+    test_io_getstat_disc_folder();
     test_io_ioctl_disc0_seek_range_and_position();
     test_io_ioctl_pgd();
     test_io_pgd_resetup_and_block_failure();

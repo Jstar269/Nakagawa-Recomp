@@ -3088,6 +3088,20 @@ static uint32_t h_io_getstat_flash0(const char *path, uint32_t st) {
     return data_stat_write(st, font_size, 0u) ? 0u : 0x80010005u;
 }
 
+/* sceIoGetstat for a folder on the disc (#5890): 1 when `path` is one and its stat was written.
+ * The fields are the ones sceIoDread writes for the same folder: mode 0x1124, attr 0x0010 and
+ * zero for the size, the dates and the start sector. No PSP record covers a disc folder's stat, one
+ * named with a slash at the end, or the disc's root. For the Memory Stick's top folder a PSP
+ * answers 0x80010016 instead (PSPAutotests io/stat). "disc0:" without a slash is not the root
+ * here, as in sceIoDopen. */
+static int io_getstat_disc_folder(const char *path, uint32_t st) {
+    if (!strchr(path, ':') || io_path_equals_ci(path, "disc0:") || !iso_is_folder(path)) return 0;
+    for (uint32_t i = 0; i < 0x58u; i++) MEM_W8(st + i, 0);
+    MEM_W32(st + 0x00u, 0x1000u | 0x0124u);
+    MEM_W32(st + 0x04u, 0x0010u);
+    return 1;
+}
+
 static uint32_t h_IoGetstat(CpuState *s) {
     /* a0=path, a1=SceIoStat*. SceIoStat layout: mode(+0), attr(+4), size(+8,64-bit),
      * ctime(+0x10), atime(+0x20), mtime(+0x30), st_private[6](+0x40). For UMD files PPSSPP
@@ -3115,6 +3129,7 @@ static uint32_t h_IoGetstat(CpuState *s) {
             ms0_stat_write(path, st, is_dir, fsize);
             return 0;
         }
+        if (io_getstat_disc_folder(path, st)) return 0;
         /* One archive key serves both the loose-file and the archive lookups. */
         char *key = NULL;
         int wanted_variant = -2;

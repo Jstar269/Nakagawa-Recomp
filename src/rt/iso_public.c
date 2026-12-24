@@ -492,9 +492,9 @@ static IsoMember *iso_find_member(const char *name) {
     return alternate;
 }
 
-/* Resolve under ISO_LOCK. A NULL output requests the directory itself.
- * Each descent consumes one component and keeps both child extents. */
-static bool iso_resolve(const char *path, IsoMember **file) {
+/* Resolve under ISO_LOCK, to a file, or with a NULL file to a folder's two extents, which are
+ * not read here. Each descent consumes one component and keeps both child extents. */
+static bool iso_resolve(const char *path, IsoMember **file, NkIsoExtent folder[2]) {
     char copy[sizeof(s_dir_path)];
     memcpy(copy, path, strlen(path) + 1);
     char *save = NULL, *part = strtok_r(copy, "/\\", &save);
@@ -537,7 +537,10 @@ static bool iso_resolve(const char *path, IsoMember **file) {
         prefix[end] = '\0';
         part = next;
     }
-    return !file && iso_directory(path, primary, joliet);
+    if (file) return false;
+    folder[0] = primary;
+    folder[1] = joliet;
+    return true;
 }
 
 int iso_lookup(const char *guest_path, uint32_t *out_lba, uint32_t *out_size) {
@@ -578,7 +581,7 @@ int iso_lookup(const char *guest_path, uint32_t *out_lba, uint32_t *out_size) {
     }
 
     IsoMember *member;
-    if (!iso_resolve(norm_path, &member) || !iso_token(member, out_lba)) {
+    if (!iso_resolve(norm_path, &member, NULL) || !iso_token(member, out_lba)) {
         ISO_UNLOCK();
         return -1;
     }
@@ -586,6 +589,16 @@ int iso_lookup(const char *guest_path, uint32_t *out_lba, uint32_t *out_size) {
     *out_size = member->info.size;
     ISO_UNLOCK();
     return 0;
+}
+
+int iso_is_folder(const char *guest_path) {
+    char path[512];
+    if (!iso_normalize_path(guest_path, path, sizeof(path))) return 0;
+    NkIsoExtent folder[2];
+    ISO_LOCK();
+    bool found = ensure_reader_locked() == 0 && iso_resolve(path, NULL, folder);
+    ISO_UNLOCK();
+    return found;
 }
 
 int iso_read(uint32_t lba, uint32_t offset, void *dst, uint32_t bytes) {
@@ -655,8 +668,10 @@ int iso_list(const char *guest_path, uint32_t index, IsoDirEntry *out) {
     if (!out || !iso_normalize_path(guest_path, path, sizeof(path))) return -1;
     ISO_LOCK();
     int rc = -1;
+    NkIsoExtent folder[2];
     if (ensure_reader_locked() == 0 &&
-        ((s_dir_valid && !strcmp(path, s_dir_path)) || iso_resolve(path, NULL))) {
+        ((s_dir_valid && !strcmp(path, s_dir_path)) ||
+         (iso_resolve(path, NULL, folder) && iso_directory(path, folder[0], folder[1])))) {
         rc = index < s_dir.count;
         if (rc && !iso_list_member(&s_dir.members[index], out)) rc = -1;
     }
