@@ -256,6 +256,7 @@
     X("SR_SMART_2D", "string", "unset", "ace.c", "Retired (the smart 2D filter is the SR_ACE line's smart2d=on key): any non-empty value refuses the run at start with a line that names the key.") \
     X("SR_STALE_DETECT", "flag-nonzero", "off", "stale_code.c", "When nonzero, enables stale translated-code detection.") \
     X("SR_STATLOG", "flag-presence", "off", "debug.h,hle_io.c", "Logs memory stick Getstat results to stderr.") \
+    X("SR_STOP_AT_FLOOR", "flag-nonzero", "off", "recomp.c", "Stops the run with INTERP_FLOOR_STOP at the first interpreter-floor entry, to show that a route runs only generated code (#3910).") \
     X("SR_STORE_CONTEXT_LIMIT", "number", "1", "debug.c", "Number of store-context entries kept, accepted from 1 to 1024.") \
     X("SR_STORE_CONTEXT_MEM", "string", "unset", "debug.c", "Debug spec naming a register, words and offset of memory to store as context, parsed with sscanf.") \
     X("SR_STORE_CONTEXT_PC", "number", "unset", "debug.c", "Guest PC (decimal or 0x hex) used as store context for the value watch logging.") \

@@ -540,7 +540,23 @@ function: the dispatcher reaches them only as a miss, which stops the run.
 - interpreter entries by reason (`dispatch_miss`, `stale_block`) and exits (`aot_handoff`,
   `call_return`, `other`);
 - interpreter instructions, distinct interpreter entry points, distinct miss targets, and entries
-  whose PC did not fit the 2048-entry set (`entry_points_overflow`).
+  whose PC did not fit the 2048-entry set (`entry_points_overflow`);
+- in a `PERF_AOT_INSTRUCTIONS=1` build only, at the end of the same line: `aot_instructions`, the guest
+  instructions generated code ran, and `interp_instruction_share`, interpreter instructions over both.
+  `SR_PERF` is not needed. A default build does not count them, so its line has neither field.
+
+**Stop at the first interpreter entry (#3910).** `SR_STOP_AT_FLOOR=1` ends the run with exit status 1
+before the interpreter floor runs its first instruction, and prints why:
+
+```text
+INTERP_FLOOR_STOP: entry=0x00010028 reason=dispatch_miss ra=0x00010014 uid=0x0; stopped by SR_STOP_AT_FLOOR
+```
+
+`reason` is `dispatch_miss` or `stale_block`, as in the report; a longjmp continuation, which the floor
+runs by design, counts as `dispatch_miss` there and here. A run that reaches its end with the switch on
+entered the floor nowhere on that route, and its line says `interp_entries=0`. The switch says nothing
+about the per-instruction VFPU fallback: generated code calls that helper without leaving its function,
+so it is no floor entry, its instructions count as generated, and `SR_PERF` counts them under `vfpu`.
 
 **Feeding misses back into analysis (#1848).** `miss_targets` counts guest addresses the dispatcher
 reached with no registered body. Setting `SR_MISS_SEEDS=<file>` makes the runtime also write those
@@ -677,9 +693,9 @@ overlay, 2,283 entries stay stubs and the package's codegen takes about 2,000 s 
 against 5,644 stubs and 9,698 s without the withdrawal. Remembering a failed walk across entries in codegen is the open follow-up; until
 then the time is the cost of the conservative rule, not a hang.
 
-The share is a time share. It overstates the interpreter's share of instructions, because the
-interpreter is slower per instruction. The exact instruction share still needs a
-`PERF_AOT_INSTRUCTIONS=1` build with `SR_PERF=1`. Time is charged to the tier that is running. A
+`interp_time_share` is a time share. It overstates the interpreter's share of instructions, because the
+interpreter is slower per instruction. The exact instruction share needs a
+`PERF_AOT_INSTRUCTIONS=1` build. Time is charged to the tier that is running. A
 dispatch reads the clock only when the tier changes, and a guest thread's tier is saved across
 scheduler switches. HLE work called from AOT code counts as AOT time.
 

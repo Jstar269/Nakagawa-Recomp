@@ -445,9 +445,9 @@ int main(int argc, char **argv) {
     s.r[31] = SR_HOST_RETURN_PC;
     s_cpu = &s;
     sr_exec_share_arm();
+    (void)atexit(sr_exec_share_report);   /* as driver.c does, so a stopped run reports too */
     dispatch_from_host(&s, entry);
     printf("RESULT v0=%u\n", (unsigned)s.r[2]);
-    sr_exec_share_report();
     return s.r[2] == 42u ? 0 : 1;
 }
 '''
@@ -1265,7 +1265,7 @@ class EndToEndTests(_Fixture):
         cls.harness = cls.work / "harness.c"
         cls.harness.write_text(HARNESS, encoding="ascii", newline="\n")
 
-    def build_and_run(self, name, *codegen_args, words=None, text_end=None):
+    def build_and_run(self, name, *codegen_args, words=None, text_end=None, census=0, **run_env):
         elf_path, image = self.elf_path, self.image
         if words is not None:
             elf_path, image = self.work / f"{name}.elf", self.work / f"{name}.bin"
@@ -1282,12 +1282,12 @@ class EndToEndTests(_Fixture):
         build = subprocess.run(
             [self.cc, "-O0", "-fno-strict-aliasing", f"-I{ROOT / 'src' / 'rt'}",
              f"-I{ROOT / 'src' / 'core'}", f"-I{out}", f"-I{self.config}",
-             "-DSR_FLIGHT_RECORDER_LINKED", "-DPERF_AOT_INSTRUCTIONS=0", "-DSR_PUBLIC_SAFE",
+             "-DSR_FLIGHT_RECORDER_LINKED", f"-DPERF_AOT_INSTRUCTIONS={census}", "-DSR_PUBLIC_SAFE",
              "-o", str(exe), *sources, "-lm"],
             cwd=ROOT, capture_output=True, text=True)
         self.assertEqual(build.returncode, 0, build.stderr[-3000:])
         miss_file = out / "miss.txt"
-        env = dict(os.environ, SR_MISS_SEEDS=str(miss_file))
+        env = dict(os.environ, SR_MISS_SEEDS=str(miss_file), **run_env)
         run = subprocess.run(
             [str(exe), str(image), f"{ENTRY:x}", f"{ENTRY:x}", f"{TARGET:x}"],
             cwd=out, capture_output=True, text=True, env=env)
@@ -1330,6 +1330,44 @@ class EndToEndTests(_Fixture):
         before = CodegenSeedTests.functions_line(first_gen)
         after = CodegenSeedTests.functions_line(second_gen)
         self.assertEqual(after, before + 1)
+
+    def test_a_census_build_counts_the_instructions_of_both_tiers(self):
+        # #3910. ENTRY runs its 8 words as generated code; the floor runs the 3 words of TARGET.
+        json_path = self.work / "census_share.json"
+        run, fields, _miss, _gen = self.build_and_run(
+            "census", census=1, SR_EXEC_SHARE_JSON=str(json_path))
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual((fields["aot_instructions"], fields["interp_instructions"]), ("8", "3"))
+        self.assertEqual(fields["interp_instruction_share"], "0.272727")
+        report = json.loads(json_path.read_text(encoding="ascii"))
+        self.assertEqual((report["aot_instructions"], report["interp_instructions"]), (8, 3))
+        self.assertEqual(report["interp_instruction_share"], 0.272727)
+
+        # A default build counts no generated instruction, and its line does not name one.
+        _run, fields, _miss, _gen = self.build_and_run("no_census", SR_EXEC_SHARE_JSON=str(json_path))
+        self.assertEqual(list(fields)[-1], "entry_points_overflow")
+        self.assertEqual(fields["interp_instructions"], "3")
+        self.assertEqual(list(json.loads(json_path.read_text(encoding="ascii")))[-1],
+                         "entry_points_overflow")
+
+    def test_the_floor_stop_names_the_first_interpreter_entry(self):
+        # #3910. The switch ends the run before the floor runs an instruction of TARGET.
+        run, fields, _miss, _gen = self.build_and_run("floor_stop", SR_STOP_AT_FLOOR="1")
+        self.assertEqual(run.returncode, 1, run.stderr)
+        self.assertNotIn("RESULT", run.stdout)
+        self.assertIn(f"INTERP_FLOOR_STOP: entry=0x{TARGET:08x} reason=dispatch_miss ", run.stderr)
+        self.assertEqual((fields["interp_entries"], fields["interp_instructions"]), ("0", "0"))
+
+        # "0" leaves it off; a route with a body for every target runs to its end with it on.
+        run, _fields, _miss, _gen = self.build_and_run("floor_stop_off", SR_STOP_AT_FLOOR="0")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertNotIn("INTERP_FLOOR_STOP", run.stderr)
+        seeds = self.write_seeds("floor_stop.txt", f"# nakagawa-miss-seeds-v1\n0x{TARGET:08x}\n")
+        run, fields, _miss, _gen = self.build_and_run(
+            "floor_stop_clean", f"--miss-seeds={seeds}", SR_STOP_AT_FLOOR="1")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertIn("RESULT v0=42", run.stdout)
+        self.assertEqual(fields["interp_entries"], "0")
 
     def test_a_seed_never_makes_a_miss_permissive(self):
         # The seed names an address no function can start at; the build ignores it, and the run
