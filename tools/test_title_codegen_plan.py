@@ -2291,6 +2291,87 @@ class FolderNamesTests(unittest.TestCase):
             self.assertEqual("BUILD_OPTION_MISSING: SDL3_ttf is installed in toolchain" in output.getvalue(),
                              toolchain is not None)
 
+    def test_an_android_build_finds_its_folders_below_any_user_folder(self) -> None:
+        """#5728: SDL3's headers, the APK's library and the NDK's compiler are below the user folder.
+
+        The lookup is the Makefile's own. Off Windows a link stands for the 8.3 name or junction
+        that Windows gives a folder, so a name outside the PC's code page is only tried there.
+        """
+        from test_android_build import _isolated_make_environment
+
+        make = shutil.which("mingw32-make") or shutil.which("make")
+        if make is None:
+            self.skipTest("SKIP: GNU Make is needed")
+        scratch = tempfile.TemporaryDirectory(prefix="nk-android-names-")
+        self.addCleanup(scratch.cleanup)
+        root = Path(scratch.name).resolve()
+        if " " in str(root) or not str(root).isascii():
+            self.skipTest("SKIP: the temporary folder needs a plain name")
+        windows = sys.platform == "win32"
+        for number, user in enumerate(("John Doe", "Łukasz", "O'Brien", "José")):
+            home, names = root / user, plain_names.PlainNames()
+            self.addCleanup(names.close)
+            header = home / "SDL" / "include" / "SDL3" / "SDL_version.h"
+            library = home / "sdl3" / "libSDL3.so"
+            text_headers = [home / "SDL_ttf" / "include" / "SDL3_ttf" / name
+                            for name in ("SDL_ttf.h", "SDL_textengine.h")]
+            compiler = home / "ndk" / "bin" / f"aarch64-linux-android29-clang{'.cmd' if windows else ''}"
+            for path in (header, library, *text_headers, compiler):
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("", encoding="ascii")
+            header.write_text("#define SDL_MAJOR_VERSION 3\n#define SDL_MINOR_VERSION 4\n"
+                              "#define SDL_MICRO_VERSION 22\n", encoding="ascii")
+            compiler.write_text("@echo compiler ran %1\n" if windows else '#!/bin/sh\necho compiler ran "$1"\n',
+                                encoding="ascii")
+            compiler.chmod(0o755)
+            link = root / f"PLAIN~{number}"
+            if not windows:
+                link.symlink_to(home, target_is_directory=True)
+
+            def short(path: Path, home: Path = home, link: Path = link) -> Path:
+                return link / path.relative_to(home)
+
+            def look(*goals: str, text: bool = True, home: Path = home, compiler: Path = compiler,
+                     names: plain_names.PlainNames = names) -> subprocess.CompletedProcess[str]:
+                here = {"CC": compiler.as_posix(), "NK_TARGET": "android",
+                        "ANDROID_SDL3_INCLUDE": (home / "SDL" / "include").as_posix(),
+                        "ANDROID_SDL3_LIBDIR": (home / "sdl3").as_posix(),
+                        "BUILD_ROOT": (root / "build").as_posix(),
+                        "PYTHON": Path(sys.executable).as_posix()}
+                if text:
+                    here["ANDROID_SDL3_TTF_INCLUDE"] = (home / "SDL_ttf" / "include").as_posix()
+                with contextlib.ExitStack() as stack:
+                    stack.enter_context(mock.patch.dict(
+                        os.environ, {**_isolated_make_environment(os.environ), **here}, clear=True))
+                    stack.enter_context(mock.patch.object(plain_names, "NAMES", names))
+                    if not text:
+                        os.environ.pop("ANDROID_SDL3_TTF_INCLUDE", None)
+                    with contextlib.ExitStack() as other:
+                        if not windows:
+                            other.enter_context(mock.patch.object(sys, "platform", "win32"))
+                            other.enter_context(mock.patch.object(plain_names, "windows_short_path", short))
+                        plain_names.use_for_tools()
+                    probe = ("nk-names-probe: ; @$(CC) $(or $(SDL3_VERSION),no-header)"
+                             "-$(or $(SDL3_TTF_AVAILABLE),no-text)")
+                    return subprocess.run([make, "--no-print-directory", "--eval", probe, *goals], cwd=ROOT,
+                                          capture_output=True, text=True, errors="replace", check=False)
+
+            with self.subTest(user=user):
+                found = look("sdl3-check", "nk-names-probe")
+                self.assertEqual(found.returncode, 0, found.stdout + found.stderr)
+                self.assertIn("compiler ran 3.4.22-yes", found.stdout)
+                if user != "John Doe":
+                    continue  # each look reads the whole Makefile, which is slow on Windows
+                # Not named, the text engine's headers are looked for beside SDL's.
+                found = look("nk-names-probe", text=False)
+                self.assertIn("compiler ran 3.4.22-yes", found.stdout, found.stderr)
+                # A missing file still stops the build by name.
+                for missing, variable in ((library, "ANDROID_SDL3_LIBDIR"), (header, "ANDROID_SDL3_INCLUDE")):
+                    missing.unlink()
+                    stopped = look("sdl3-check")
+                    self.assertNotEqual(stopped.returncode, 0, stopped.stdout)
+                    self.assertIn(f"NK_TARGET=android needs {variable}", stopped.stderr)
+
     def test_other_systems_keep_every_name(self) -> None:
         if sys.platform == "win32":
             self.skipTest("SKIP: Windows gives folders other names")
